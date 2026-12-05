@@ -1075,8 +1075,16 @@ kbd {
   .face-left   { transform: rotateY(-90deg) translateZ(95px); }
   .face-top    { transform: rotateX(90deg) translateZ(95px); }
   .face-bottom { transform: rotateX(-90deg) translateZ(95px); }
-  .game-card.featured .card-link { grid-template-columns: minmax(0, 1.05fr) minmax(300px, .95fr); }
-  .game-card.featured .card-cover { min-height: 330px; }
+}
+
+@media (max-width: 1160px) {
+  .game-card.featured .card-link { display: flex; }
+  .game-card.featured .card-cover {
+    min-height: 0;
+    aspect-ratio: 16 / 9;
+  }
+  .game-card.featured .card-body { padding: clamp(24px, 4vw, 36px); }
+  .game-card.featured .card-title { font-size: clamp(32px, 5vw, 46px); }
 }
 
 @media (max-width: 860px) {
@@ -1089,8 +1097,6 @@ kbd {
   .hero-art { min-height: 330px; margin-top: 6px; }
   .game-grid { grid-template-columns: minmax(0, 1fr); }
   .game-card.featured { grid-column: auto; }
-  .game-card.featured .card-link { display: flex; }
-  .game-card.featured .card-cover { min-height: 0; aspect-ratio: 16 / 9; }
   .game-card.featured .card-body { padding: 26px; }
   .game-card.featured .card-title { font-size: clamp(30px, 6vw, 42px); }
   .feature-grid { grid-template-columns: minmax(0, 1fr); }
