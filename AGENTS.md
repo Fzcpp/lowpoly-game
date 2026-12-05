@@ -13,6 +13,7 @@
 - `games/brick-breaker` → [Fzcpp/brick-breaker](https://github.com/Fzcpp/brick-breaker)（打砖块 · 霓虹弹球）
 - `games/crossy-road` → [Fzcpp/crossy-road](https://github.com/Fzcpp/crossy-road)（天天过马路 3D · Crossy Road 复刻）
 - `games/skyhill` → [Fzcpp/skyhill](https://github.com/Fzcpp/skyhill)（天空之山 · 100 层生存复刻）
+- `games/clash-royale` → [Fzcpp/clash-royale](https://github.com/Fzcpp/clash-royale)（皇室战争 3D · 八卡圣水卡牌对战）
 - 每个游戏自身的规则、构建和开发约束以该游戏目录的 `AGENTS.md` 为准；改某个游戏前先读那一份。
 
 ## 硬约束
@@ -87,6 +88,7 @@ site/                   生成产物，不提交
 - **游戏会话**（只改 `games/<id>`）：进入该子仓库，按它的 `AGENTS.md` 执行构建和浏览器 smoke test；确认 `git submodule status games/<id>` 正常、该游戏自己的 CI 成功、gitlink 指向的提交已推送。
 - **总站会话**（改 `hub/`、`scripts/`、`.gitmodules` 或做接入验收）：才执行全站 `npm run build`，并检查 `site/index.html`、`site/games.json`、`site/games/<id>/game.html`、`site/lowpoly.schema.json` 都存在。
 - **全站 smoke test**：打开总站，卡片出现；点击进入 iframe 游戏可玩；顶栏「返回游戏列表」、浏览器后退、`Esc` 都能返回且 iframe 停止；全屏、重载、新标签页、深链 `#/game/<id>` 可用；控制台无报错；窄屏不溢出。
+- **浏览器标签管理**：测试时不要一直开新网页/新标签堆叠。尽量复用当前标签页；确需打开新页面时，先把已经用完、不再需要的旧标签关掉（用 browser 的关闭标签能力），同一时间只保留必要的少数几个标签，避免标签越积越多、相互干扰。
 - 子仓库自己的 CI 必须成功。
 
 修改 boxhead 时，进入 `games/boxhead`，按它的 AGENTS.md 执行：single/coop/dm、18 关、血迹、连杀倍率、HUD、完整菜单流程。
