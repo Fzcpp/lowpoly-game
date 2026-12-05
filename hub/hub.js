@@ -363,6 +363,7 @@
     const image = $('.card-image', node);
     const fallback = $('.cover-fallback', node);
     const statusPill = $('.status-pill', node);
+    const featuredBadge = $('.featured-badge', node);
     const cardIndex = $('.card-index', node);
     const meta = $('.card-meta', node);
     const title = $('.card-title', node);
@@ -404,6 +405,7 @@
 
     statusPill.textContent = status.label;
     statusPill.classList.add(status.className);
+    featuredBadge.hidden = !game.featured;
     cardIndex.textContent = String(index + 1).padStart(2, '0');
 
     const metaItems = [game.genre, game.players, game.sizeLabel].filter(Boolean);
@@ -419,6 +421,7 @@
     subtitle.hidden = !game.subtitle;
     desc.textContent = game.description || '';
     desc.hidden = !game.description;
+    if (desc.textContent) desc.title = desc.textContent;
 
     tags.replaceChildren(...(game.tags || []).map((tag) => {
       const item = document.createElement('li');
