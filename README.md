@@ -21,6 +21,7 @@
 | 水果忍者 | [Fzcpp/fruit-ninja](https://github.com/Fzcpp/fruit-ninja) | 可玩 | 低多边形切水果复刻，经典 / 街机 / 禅意三种模式，连斩与特殊香蕉 |
 | 打砖块 | [Fzcpp/brick-breaker](https://github.com/Fzcpp/brick-breaker) | 可玩 | 低多边形霓虹打砖块，12 关三世界，Boss 战与无尽模式 |
 | 天天过马路 3D | [Fzcpp/crossy-road](https://github.com/Fzcpp/crossy-road) | 可玩 | Crossy Road 低多边形复刻，无尽跳跃、车流河流、8 名角色收集 |
+| 奇妙探险队 | [Fzcpp/curious-expedition](https://github.com/Fzcpp/curious-expedition) | 可玩 | 19 世纪远征 Roguelike，六边形迷雾探索、理智管理、骰子连招战斗与六次远征声望竞赛 |
 
 ## 本地运行
 
