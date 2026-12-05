@@ -1,3 +1,6 @@
 [submodule "games/boxhead"]
 	path = games/boxhead
 	url = https://github.com/Fzcpp/boxhead.git
+[submodule "games/metro-dash"]
+	path = games/metro-dash
+	url = https://github.com/Fzcpp/metro-dash.git
