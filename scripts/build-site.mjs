@@ -107,7 +107,7 @@ function loadManifest(dirName) {
   const gameDir = join(GAMES_DIR, dirName);
   const manifestPath = join(gameDir, 'lowpoly.json');
   if (!existsSync(manifestPath)) {
-    fail(`games/${dirName}/ 缺少 lowpoly.json；每个游戏目录都必须有接入清单`);
+    fail(`games/${dirName}/ 缺少 lowpoly.json；每个游戏目录都必须有接入清单。如果这是未初始化的 git submodule，请先运行 git submodule update --init --recursive`);
   }
 
   const raw = readJson(manifestPath, `games/${dirName}/lowpoly.json`);
@@ -251,6 +251,9 @@ function copyHub() {
     cpSync(hubAssets, join(SITE_DIR, 'assets'), { recursive: true });
   }
 
+  // 子游戏仓库里的 lowpoly.json 用公开 URL 引用这份 schema。
+  copyFileSync(join(ROOT, 'docs', 'lowpoly.schema.json'), join(SITE_DIR, 'lowpoly.schema.json'));
+
   writeFileSync(join(SITE_DIR, '.nojekyll'), '');
   writeFileSync(join(SITE_DIR, 'robots.txt'), 'User-agent: *\nAllow: /\n');
 }
@@ -267,7 +270,7 @@ function main() {
     .map((entry) => entry.name)
     .filter((name) => !name.startsWith('_') && !name.startsWith('.'));
 
-  if (dirs.length === 0) fail('games/ 下没有任何游戏目录');
+  if (dirs.length === 0) fail('games/ 下没有任何游戏目录。如果仓库使用子模块，请先运行 git submodule update --init --recursive');
 
   let selected = dirs;
   if (only) {

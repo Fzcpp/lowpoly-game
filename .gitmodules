@@ -1,0 +1,3 @@
+[submodule "games/boxhead"]
+	path = games/boxhead
+	url = https://github.com/Fzcpp/boxhead.git
