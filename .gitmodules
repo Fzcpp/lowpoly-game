@@ -16,6 +16,3 @@
 [submodule "games/crossy-road"]
 	path = games/crossy-road
 	url = https://github.com/Fzcpp/crossy-road.git
-[submodule "games/curious-expedition"]
-	path = games/curious-expedition
-	url = https://github.com/Fzcpp/curious-expedition.git
