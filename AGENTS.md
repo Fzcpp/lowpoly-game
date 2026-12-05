@@ -11,6 +11,7 @@
 - `games/popbomb` → [Fzcpp/popbomb](https://github.com/Fzcpp/popbomb)（泡泡堂 · 单人 vs AI）
 - `games/fruit-ninja` → [Fzcpp/fruit-ninja](https://github.com/Fzcpp/fruit-ninja)（水果忍者 · 三模式切水果）
 - `games/brick-breaker` → [Fzcpp/brick-breaker](https://github.com/Fzcpp/brick-breaker)（打砖块 · 霓虹弹球）
+- `games/crossy-road` → [Fzcpp/crossy-road](https://github.com/Fzcpp/crossy-road)（天天过马路 3D · Crossy Road 复刻）
 - 每个游戏自身的规则、构建和开发约束以该游戏目录的 `AGENTS.md` 为准；改某个游戏前先读那一份。
 
 ## 硬约束

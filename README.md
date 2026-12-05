@@ -20,6 +20,7 @@
 | 泡泡堂 | [Fzcpp/popbomb](https://github.com/Fzcpp/popbomb) | 可玩 | 单人 vs AI 水球对战，低多边形俯视角，放置水球、十字水柱、道具收集 |
 | 水果忍者 | [Fzcpp/fruit-ninja](https://github.com/Fzcpp/fruit-ninja) | 可玩 | 低多边形切水果复刻，经典 / 街机 / 禅意三种模式，连斩与特殊香蕉 |
 | 打砖块 | [Fzcpp/brick-breaker](https://github.com/Fzcpp/brick-breaker) | 可玩 | 低多边形霓虹打砖块，12 关三世界，Boss 战与无尽模式 |
+| 天天过马路 3D | [Fzcpp/crossy-road](https://github.com/Fzcpp/crossy-road) | 可玩 | Crossy Road 低多边形复刻，无尽跳跃、车流河流、8 名角色收集 |
 
 ## 本地运行
 
