@@ -17,6 +17,9 @@ games/*/node_modules/
 screenshots/
 *.zip
 
-# Env
+# Env / local secrets
 .env
 .env.*
+.github-token
+github_token
+*.token

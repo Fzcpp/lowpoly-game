@@ -7,7 +7,10 @@
 当前游戏：
 
 - `games/boxhead` → [Fzcpp/boxhead](https://github.com/Fzcpp/boxhead)（盒子头 3D）
-- 游戏自身的规则、构建和开发约束以 [`games/boxhead/AGENTS.md`](games/boxhead/AGENTS.md) 为准；改 boxhead 前先读那一份。
+- `games/metro-dash` → [Fzcpp/metro-dash](https://github.com/Fzcpp/metro-dash)（地铁疾跑 3D）
+- `games/popbomb` → [Fzcpp/popbomb](https://github.com/Fzcpp/popbomb)（泡泡堂 · 单人 vs AI）
+- `games/fruit-ninja` → [Fzcpp/fruit-ninja](https://github.com/Fzcpp/fruit-ninja)（水果忍者 · 三模式切水果）
+- 每个游戏自身的规则、构建和开发约束以该游戏目录的 `AGENTS.md` 为准；改某个游戏前先读那一份。
 
 ## 硬约束
 
@@ -19,6 +22,7 @@
 - 不提交 `node_modules/`、`site/`、构建缓存；各游戏子仓库的 `.gitignore` 继续生效。
 - 版权边界：总站和每个游戏分别说明素材来源；原作 SWF、反编译输出、参考图等研究资料不进 GitHub。
 - 游戏在 iframe 内通过 `postMessage({ type: 'lowpoly:exit' })` 请求返回列表；总站监听并负责关闭。不要让游戏直接改 `window.top.location`。
+- 建模优先用 forma：3D 角色、场景、道具尽量在游戏仓库的 `assets/models/src/*.forma`（或等价源文件）里维护，再用全局 `forma` 命令导出 GLB；少在 TypeScript 里手写几何或临时用程序化网格代替正式模型。具体流程见各游戏 AGENTS.md 的「资产生成」。
 
 ## 目录
 
@@ -47,6 +51,16 @@ site/                   生成产物，不提交
 - 添加：先在 GitHub 建独立仓库 `Fzcpp/<id>`，再在总站执行 `git submodule add https://github.com/Fzcpp/<id>.git games/<id>`，提交 `.gitmodules` 和 gitlink。
 - 更新：进入 `games/<id>` 拉取子仓库的新提交，回到总站 `git add games/<id>` 并提交；或者 `git submodule update --remote games/<id>` 后提交。
 - 总站部署的是 gitlink 指向的提交；子仓库推送后必须回来 bump，否则线上不会更新。
+
+## GitHub 凭证与发布
+
+- 所有会话统一通过用户级环境变量 `GH_TOKEN` / `GITHUB_TOKEN` 读取 GitHub 凭据（两者同值）。**禁止**把令牌明文写进仓库、`.env`、`lowpoly.json`、脚本、README/AGENTS、提交信息、日志、截图或对话输出；需要验证时只输出账号名或布尔值。
+- 设置或更换令牌：在总站根目录运行 `.\scripts\set-github-token.ps1`，按提示粘贴新的 PAT；脚本会先调用 `/user` 验证，再写入 Windows 用户环境变量，不落盘。移除用 `.\scripts\set-github-token.ps1 -Remove`。
+- OpenCode 的服务进程不会自动刷新用户环境变量：对已经运行的会话，在命令开头 dot-source `. .\scripts\use-github-token.ps1`；重启 OpenCode 后新会话自动继承。不要在仓库里寻找令牌。
+- 推荐使用 fine-grained PAT，只授权 `Fzcpp` 下的 Contents / Workflows 读写；需要临时建仓库时再开 Administration。当前令牌由用户维护，agent 只通过环境变量/脚本使用，不读取、复制或转存明文。
+- GitHub API 使用 `Authorization: Bearer $env:GH_TOKEN` 并带 `User-Agent`；git push 使用临时 Authorization header 或 credential helper，不要把 token 拼进 remote URL。
+- 建新仓库：`POST /user/repos`，`auto_init=false`，再 push 本地仓库，最后登记 `.gitmodules` 和 gitlink。发布流程：子仓库 commit/push → 总站 `git add games/<id>` bump gitlink → push main → `Deploy game hub`。
+- 安全事件：如果令牌出现在任何输出、日志或截图中，立即在 GitHub `Settings → Developer settings → Personal access tokens` 吊销，生成新的最小权限令牌，运行 `set-github-token.ps1` 更新，并清理泄露载体。
 
 ## 入口与接线
 
