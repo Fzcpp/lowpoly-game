@@ -158,14 +158,12 @@
 
   function requestClose() {
     if (!state.current) return;
+    // 直接关闭播放器并清 hash。不要用 history.back()：反复打开游戏后栈里会有
+    // 多条 #/game/<id>，一次 back() 可能只是回到另一条游戏记录，看起来像要点两次。
+    closePlayer();
     if (location.hash.startsWith('#/game/')) {
-      if (history.state && history.state.lowpolyGame) {
-        history.back();
-        return;
-      }
       history.replaceState(null, '', location.pathname + location.search);
     }
-    closePlayer();
   }
 
   async function openGame(id, { push = false, force = false } = {}) {
