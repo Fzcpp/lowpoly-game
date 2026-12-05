@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fzcpp.github.io/lowpoly-game/lowpoly.schema.json",
+  "title": "lowpoly.json",
+  "description": "lowpoly-game 子游戏元数据。",
+  "type": "object",
+  "required": ["id", "title", "description", "status"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "maxLength": 40
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40
+    },
+    "subtitle": {
+      "type": "string",
+      "maxLength": 80
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240
+    },
+    "tags": {
+      "type": "array",
+      "maxItems": 6,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 12
+      }
+    },
+    "status": {
+      "enum": ["playable", "wip", "coming-soon"]
+    },
+    "entry": {
+      "type": "string",
+      "pattern": "^[^/].*$"
+    },
+    "cover": {
+      "type": "string",
+      "pattern": "^[^/].*$"
+    },
+    "accent": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}$"
+    },
+    "featured": {
+      "type": "boolean"
+    },
+    "order": {
+      "type": "number"
+    },
+    "players": {
+      "type": "string",
+      "maxLength": 20
+    },
+    "genre": {
+      "type": "string",
+      "maxLength": 20
+    },
+    "repo": {
+      "type": "string",
+      "format": "uri"
+    },
+    "output": {
+      "type": "string",
+      "pattern": "^[^/].*$"
+    },
+    "build": {
+      "oneOf": [
+        {
+          "type": "boolean",
+          "const": false
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "install": {
+              "type": ["string", "null"]
+            },
+            "build": {
+              "type": ["string", "null"]
+            },
+            "stage": {
+              "type": ["string", "null"]
+            },
+            "output": {
+              "type": "string",
+              "pattern": "^[^/].*$"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "enum": ["playable", "wip"]
+          }
+        },
+        "required": ["status"]
+      },
+      "then": {
+        "required": ["entry"]
+      }
+    }
+  ]
+}

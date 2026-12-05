@@ -240,7 +240,16 @@
   $('#play-back').addEventListener('click', function () { BH.back.title(); });
 
   // ------------------------------------------------------------------ title
+  // 嵌入 lowpoly-game 总站时，把“退出游戏”交还给父页面；独立打开时保持原行为。
+  var embedded = false;
+  try { embedded = window.parent && window.parent !== window; } catch (e) { embedded = false; }
+  function postToHost(type) {
+    if (!embedded) return false;
+    try { window.parent.postMessage({ type: type, game: 'boxhead' }, '*'); } catch (e) { return false; }
+    return true;
+  }
   function quit() {
+    if (postToHost('lowpoly:exit')) return;
     window.close();
     // 浏览器标签页不允许脚本自行关闭；Electron 之类的壳里上面那行已经够了。
     setTimeout(function () { BH.toast('浏览器不允许页面自行关闭，请直接关闭游戏窗口。'); }, 250);
@@ -319,6 +328,11 @@
   });
 
   // ------------------------------------------------------------------ boot
+  if (embedded) {
+    var quitBtn = $('#main-menu [data-act="quit"]');
+    if (quitBtn) quitBtn.innerHTML = '<span data-icon="back"></span>返回游戏厅';
+    postToHost('lowpoly:ready');
+  }
   refresh();
   if (!root.classList.contains('in-game')) BH.screen.show('title');
 })();

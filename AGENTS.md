@@ -1,60 +1,59 @@
-# AGENTS.md
+# AGENTS.md — lowpoly-game 总站
+
+## 项目定位
+
+`lowpoly-game` 是一个单仓多游戏的总站：根目录负责「游戏列表 + 内嵌运行器 + 统一构建部署」，具体游戏放在 `games/<id>/`，各自维护源码、依赖和文档。
+
+当前游戏：`games/boxhead`（盒子头 3D）。它的规则、构建和开发约束以 [`games/boxhead/AGENTS.md`](games/boxhead/AGENTS.md) 为准；改 boxhead 前先读那一份。
 
 ## 硬约束
 
-- 这是非官方、非商业的 3D 复刻；原作 SWF、`decompiled/`、`assets/reference/` 留在本地作研究参考但**不进 GitHub**（体积 + 版权），也**不用于运行时**；`ruffle/`、JRE/FFDec 是可选工具，不提交。
-- 例外（本次需求指定）：`assets/sounds/` 里的 26 个 MP3 是原作音效的运行时拷贝，音源和触发规则照原作；公开发布前需确认授权。其余原作资源仍不用于运行时、不进 GitHub。
-- 运行时 UI/文案保持全中文。可选玩家角色只有 `swat/gijoe/bond/bambo`；僵尸和恶魔是敌人，不要加回角色选择。单人模式不显示 P2。
+- 总站 UI 和文案保持全中文。视觉风格是深色低多边形 / 街机，不引入前端框架和外部字体。
+- 总站只通过 `games.json` 和 `lowpoly.json` 发现游戏，不在 `hub.js` 里硬编码游戏列表。
+- 新游戏必须遵守 [`docs/GAME_SPEC.md`](docs/GAME_SPEC.md)：静态产物、相对路径、可 iframe 嵌入、构建输出到 `games/<id>/site/`。
+- 不提交 `node_modules/`、`site/`、构建缓存；各游戏目录的 `.gitignore` 继续生效。
+- 版权边界：总站和每个游戏分别说明素材来源；原作 SWF、反编译输出、参考图等研究资料不进 GitHub。
+- 游戏在 iframe 内通过 `postMessage({ type: 'lowpoly:exit' })` 请求返回列表；总站监听并负责关闭。不要让游戏直接改 `window.top.location`。
+
+## 目录
+
+```text
+hub/                  总站静态页面（index.html / hub.css / hub.js）
+scripts/build-site.mjs  发现 games/*、执行构建、组装 site/
+docs/GAME_SPEC.md     子游戏接入规范
+docs/lowpoly.schema.json
+games/<id>/           每个游戏一个独立子项目
+site/                 生成产物，不提交
+```
 
 ## 运行与构建
 
-- 启动：`python -m http.server 8765 --bind 127.0.0.1`，打开 `http://127.0.0.1:8765/game.html`；也可双击 `启动游戏.bat`。不要用 `file://` 打开。
-- `package.json` 固定 esbuild 0.28.2 与 three 0.160.0，先 `npm install`。没有 tsconfig.json、Vite、lint、typecheck 或测试脚本。
-- three.js 已打包进 `demo/game-demo.js`，`game.html` 不再需要 import map，运行时完全离线。
-- 打包：`npm run build`（或双击 `build-game.bat`）。`demo/*.js` 是**已提交的生成产物**，不要手改。改完 JS 要 bump `game.html` 里的 `demo/game-demo.js?v=NN`；改 `ui/game.css` 或 `ui/*.js` 要 bump 对应的 `?v=`；改关卡 JSON / 角色 GLB 要 bump `Game.ts` 的 `CACHE_BUST`，并同步 `src/demo/*.ts` 里的 `BUST`。
-- 关卡几何、血迹、缩略图和立绘都在运行时程序生成；关卡 JSON 只保留运行时字段，用 `python tools/compact_levels.py` 精简。
-- esbuild **不做类型检查**，未定义标识符或死代码可能保留到运行时才炸，不要假设构建通过等于正确。
-
-## 部署 / CI
-
-- `.github/workflows/deploy.yml`：push `main` 触发 `npm ci` → `npm run build` → `npm run stage` → `actions/deploy-pages`。
-- `npm run stage` 把运行时文件复制到 `site/` 并校验完整性；本地也能跑，产物和线上一致，约 1.4 MB（three.js 已打进 bundle）。
-- 仓库 Settings → Pages → Build and deployment → Source 选 **GitHub Actions**；站点地址 `https://<用户>.github.io/<仓库>/`。
-- `site/` 和研发资料都在 `.gitignore` 里，不进仓库。
+- 本地：`npm run build` → `npm run serve`，打开 `http://127.0.0.1:8765`。
+- 只重组总站：`npm run build:fast`（要求各游戏已有 `site/`）。
+- 校验目录：`npm run check`。
+- CI：push `main` 触发 `.github/workflows/deploy.yml`，`node scripts/build-site.mjs` 默认会执行各游戏的 `npm ci` / `npm run build` / `npm run stage`。
+- Node 20+；没有 lint、typecheck 或自动化测试。改完必须做浏览器 smoke test。
 
 ## 入口与接线
 
-- `src/demo/gameDemo.ts` 是应用外壳：创建 renderer / composer 和两个场景（菜单背景、对局），固定 1/60 累加循环，暴露 `window.__bh.start(launch)` / `stop()` / `renderer` 和 `window.__game`。开局**不刷新页面**，由 `start()` 换场景；带 `mode` 参数打开时直接开局。
-- `src/demo/menuStage.ts`：菜单背景里的 3D 角色台（加载失败时界面回退到静态立绘）。
-- `Game.create` 需要传入 renderer，因为血迹要渲染进房间级 RenderTarget；改签名必须同步 `gameDemo.ts`。
-- `src/game/Game.ts` 承载几乎全部玩法，但**不碰 DOM**：界面通过 `game.on(fn)` 事件和 `game.getHud()` 快照取数，用 `setPaused()` / `dispose()` 控制对局。`src/game/CharacterRig.ts` 是程序化骨骼。
-- UI 是原生 DOM/CSS，不是前端框架：`game.html`（结构）、`ui/game.css`、`ui/core.js`（设置、排行榜、弹层、键盘导航）、`ui/menu.js`（标题页、大厅）、`ui/hud.js`（HUD、暂停、结算）。
-- URL 验证参数：`mode,difficulty,level,p1,p2,speed,friendly,collisions,devils,games`；`p1/p2` 只接受上述 4 个角色 id。
-- 固定步长更新里 `dt *= gameSpeed`；原作计时基于 `LOGIC_FPS = 25`，不是 60。
-
-## 机制坑点
-
-- 升级按**连杀倍率** `mMultiplier` 的阈值 3/5/8… 解锁，**不是总击杀数**；倍率随时间衰减，已解锁升级不回退。
-- 击杀还会增加 `multipleKill`（约 0.5s 窗口）；每第 5 次快速连杀掉补给，恶魔击杀必掉。分数 = 基础分 × 击杀后倍率，因此首杀僵尸是 200 分/x2。
-- 击退位移按伤害推导后乘 `KNOCKBACK_SCALE = 0.5`；受击姿势用 `HIT_AMP = 0.4`。不要随意调回原作幅度，除非用户明确要求。
-- 僵尸步态是 `RigStyle = 'zombie'`：双手固定前伸、不摆臂；玩家/恶魔保持 `humanoid` 摆臂。
-- 血迹是单个房间级 RenderTarget + 地面 overlay + `InstancedMesh` 批量 stamp；`flushBlood()` 在 `Game.update` 每帧最多执行一次。不要改回每血斑一个 Mesh 或 450 个上限。
-- Bloom 是选择性的：只有 layer 1 的曳光/枪口火焰/爆炸发光；墙、地面、角色保持 layer 0。
-- 移动只用 A* + 圆/AABB 碰撞 + 质量分离；不要重新引入 RVO。
-
-## 资产生成
-
-- 模型：`python assets/scripts/build_manifest.py`，然后 `python assets/scripts/build_models.py`（需要全局 `forma` 命令，Windows 用 `forma.cmd`）。生成的预览 PNG 被 `assets/.gitignore` 忽略。
-- UI 图：`python tools/build_ui_assets.py`（立绘、地图缩略图）；血迹：`python tools/build_blood_textures.py`。
-- 关卡 JSON 驱动 `tools/gen_level_models.py`；原始设计图/精灵在已提交的 `decompiled/` 和 `assets/reference/`。
+- `hub/index.html` 是总站结构；`hub/hub.css` 是视觉；`hub/hub.js` 负责读取 `games.json`、渲染卡片、hash 路由、iframe 生命周期、返回按钮、全屏和键盘 Esc。
+- `scripts/build-site.mjs` 读取 `games/*/lowpoly.json`，按 `build` 配置或 `package.json` 默认脚本构建，复制到 `site/games/<id>/`，再生成 `site/games.json` 并复制 hub 资源。
+- 总站部署在 `/lowpoly-game/` 子路径下，所有资源必须用相对路径；不要写死 `/games/...`。
+- 修改 `hub/hub.css` 或 `hub/hub.js` 后，记得 bump `hub/index.html` 里对应的 `?v=`。
 
 ## 验证方式
 
-- 没有自动化测试。用浏览器 smoke test：启动服务器 → 打开 `game.html`（或带 URL 参数直接开局）→ 看控制台与画面。
-- `window.__game` 可直接检查 `players/zombies/devils/multiplier/bloodRT/bloodQueue/kills`，用于聚焦验证；`window.__bh` 可手动 `start()` / `stop()` / 读 `renderer.info`。
-- 必查项：single/coop/dm、18 关加载、鼠标瞄准命中、放油桶后玩家不消失、血迹持久、连杀倍率/升级/掉落、HUD 无报错。
-- 界面必查：标题页 → 大厅（单人无 P2）→ 开局 → 暂停 → 结算 → 排行榜 → 返回菜单，全程可用方向键 / Enter / Esc 操作，控制台无报错。
+浏览器 smoke test：
+
+1. `npm run build` 成功，`site/index.html`、`site/games.json`、`site/games/boxhead/game.html` 都存在。
+2. 打开总站，卡片出现；点击进入 iframe，游戏菜单可见。
+3. 顶栏「返回游戏列表」、浏览器后退、`Esc` 都能回到列表，且 iframe 停止运行。
+4. 全屏、重载、新标签页打开可用。
+5. 直接访问带 `#/game/boxhead` 的深链能自动打开游戏。
+6. 控制台无报错；窄屏下卡片和播放器顶栏不溢出。
+
+修改 boxhead 时，另外按它的 AGENTS.md 执行：single/coop/dm、18 关、血迹、连杀倍率、HUD、完整菜单流程。
 
 ## 进一步文档
 
-`README.md`、`docs/ARCHITECTURE.md`、`docs/ASSETS.md`、`docs/DEVELOPMENT.md`、`MECHANICS_AUDIT.md`（机制规则与缺口的当前事实来源）。
+`README.md`、`docs/GAME_SPEC.md`、`games/boxhead/README.md`、`games/boxhead/MECHANICS_AUDIT.md`。

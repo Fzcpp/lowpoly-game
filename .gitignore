@@ -5,33 +5,18 @@ Thumbs.db
 *.tmp
 *.bak
 
-# Python
-__pycache__/
-*.pyc
-.venv/
-venv/
-
 # Node
 node_modules/
 
-# Original SWF, decompiled output and extracted reference material are tracked
-# on purpose so research data survives a machine change. They are never used at
-# runtime. Only optional toolchains stay local.
-ruffle/
-tools/jre/
-tools/ffdec/
-tools/*.zip
-
-# One-off migration scripts (already applied)
-patch_*.py
-cleanup_shop.py
-
-# Local captures
-screenshots/
-
-# Original SWF, decompiled source and reference art stay on disk but are never
-# published to GitHub (size + copyright). The deployable site is staged here.
-decompiled/
-assets/reference/
-Boxhead_2Play.swf
+# Build output
 site/
+games/*/site/
+games/*/node_modules/
+
+# Local captures / experiments
+screenshots/
+*.zip
+
+# Env
+.env
+.env.*

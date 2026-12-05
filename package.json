@@ -1,14 +1,16 @@
 {
-  "name": "boxhead-3d",
-  "version": "1.0.0",
+  "name": "lowpoly-game",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
+  "description": "低多边形游戏厅：单仓多游戏，统一构建并部署到 GitHub Pages。",
   "scripts": {
-    "build": "esbuild src/demo/gameDemo.ts --bundle --format=esm --outfile=demo/game-demo.js",
-    "stage": "node tools/stage-site.mjs"
+    "build": "node scripts/build-site.mjs",
+    "build:fast": "node scripts/build-site.mjs --skip-game-build",
+    "check": "node scripts/build-site.mjs --check-only",
+    "serve": "python -m http.server 8765 --directory site --bind 127.0.0.1"
   },
-  "devDependencies": {
-    "esbuild": "0.28.2",
-    "three": "0.160.0"
+  "engines": {
+    "node": ">=20"
   }
 }

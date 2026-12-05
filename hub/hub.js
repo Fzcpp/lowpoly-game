@@ -1,0 +1,433 @@
+(() => {
+  'use strict';
+
+  const BASE_TITLE = document.title;
+  const STATUS = {
+    playable: { label: '可玩', className: 'is-playable', cta: '开始游戏' },
+    wip: { label: '开发中', className: 'is-wip', cta: '试玩' },
+    'coming-soon': { label: '即将上线', className: 'is-soon', cta: '即将上线' },
+  };
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+
+  const grid = $('#game-grid');
+  const template = $('#card-template');
+  const page = $('#page');
+  const player = $('#player');
+  const frame = $('#game-frame');
+  const playerName = $('#player-name');
+  const playerBack = $('#player-back');
+  const playerReload = $('#player-reload');
+  const playerFullscreen = $('#player-fullscreen');
+  const playerOpen = $('#player-open');
+  const playerClose = $('#player-close');
+  const playerLoading = $('#player-loading');
+  const playerError = $('#player-error');
+  const playerErrorDetail = $('#player-error-detail');
+  const playerErrorOpen = $('#player-error-open');
+  const playerRetry = $('#player-retry');
+  const statGames = $('#stat-games');
+  const toast = $('#toast');
+
+  const state = {
+    games: [],
+    ready: false,
+    current: null,
+    loadToken: 0,
+    loadTimer: 0,
+    expectingUrl: '',
+    lastFocus: null,
+    toastTimer: 0,
+    fullscreenLabel: '全屏',
+  };
+
+  function showToast(message) {
+    toast.textContent = message;
+    toast.hidden = false;
+    window.clearTimeout(state.toastTimer);
+    state.toastTimer = window.setTimeout(() => {
+      toast.hidden = true;
+    }, 2600);
+  }
+
+  function setLoading(loading) {
+    if (loading) {
+      playerLoading.hidden = false;
+      playerError.hidden = true;
+    } else {
+      playerLoading.hidden = true;
+      playerError.hidden = true;
+      window.clearTimeout(state.loadTimer);
+      state.loadTimer = 0;
+    }
+  }
+
+  function showError(detail) {
+    window.clearTimeout(state.loadTimer);
+    state.loadTimer = 0;
+    playerLoading.hidden = true;
+    playerError.hidden = false;
+    playerErrorDetail.textContent = detail || '可能被浏览器拦截，或构建产物缺失。';
+    if (state.current) {
+      playerErrorOpen.href = state.current.url;
+    }
+  }
+
+  function readGameId() {
+    const match = location.hash.match(/^#\/game\/([a-z0-9]+(?:-[a-z0-9]+)*)$/);
+    return match ? match[1] : '';
+  }
+
+  function absoluteUrl(url) {
+    return new URL(url, location.href).href;
+  }
+
+  function findGame(id) {
+    return state.games.find((game) => game.id === id) || null;
+  }
+
+  function updateFullscreenButton() {
+    const active = Boolean(document.fullscreenElement);
+    state.fullscreenLabel = active ? '退出全屏' : '全屏';
+    playerFullscreen.title = state.fullscreenLabel;
+    playerFullscreen.setAttribute('aria-label', state.fullscreenLabel);
+    const label = playerFullscreen.querySelector('span');
+    if (label) label.textContent = state.fullscreenLabel;
+  }
+
+  async function toggleFullscreen() {
+    const shell = player.querySelector('.player-shell');
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await shell.requestFullscreen();
+    } catch {
+      showToast('当前浏览器没有允许全屏');
+    }
+  }
+
+  function showPlayer(game) {
+    const wasHidden = player.hidden;
+    page.inert = true;
+    player.hidden = false;
+    player.setAttribute('aria-hidden', 'false');
+    document.body.classList.add('player-open');
+    playerName.textContent = game.title;
+    document.title = `${game.title} · LOWPOLY 游戏厅`;
+    playerOpen.href = game.url;
+    playerErrorOpen.href = game.url;
+    frame.title = `${game.title} · 游戏画面`;
+    if (wasHidden) {
+      window.requestAnimationFrame(() => playerBack.focus({ preventScroll: true }));
+    }
+  }
+
+  function closePlayer() {
+    if (!state.current) return;
+    state.current = null;
+    state.loadToken += 1;
+    state.expectingUrl = '';
+    window.clearTimeout(state.loadTimer);
+    state.loadTimer = 0;
+    player.hidden = true;
+    player.setAttribute('aria-hidden', 'true');
+    page.inert = false;
+    document.body.classList.remove('player-open');
+    playerLoading.hidden = true;
+    playerError.hidden = true;
+    playerName.textContent = '';
+    document.title = BASE_TITLE;
+    frame.src = 'about:blank';
+    if (state.lastFocus && document.contains(state.lastFocus)) {
+      state.lastFocus.focus({ preventScroll: true });
+    }
+    state.lastFocus = null;
+  }
+
+  function requestClose() {
+    if (!state.current) return;
+    if (location.hash.startsWith('#/game/')) {
+      if (history.state && history.state.lowpolyGame) {
+        history.back();
+        return;
+      }
+      history.replaceState(null, '', location.pathname + location.search);
+    }
+    closePlayer();
+  }
+
+  async function openGame(id, { push = false, force = false } = {}) {
+    const game = findGame(id);
+    if (!game) {
+      showToast('没有找到这个游戏');
+      return;
+    }
+    if (!game.url) {
+      showToast('这个游戏还没上线');
+      return;
+    }
+    if (!force && state.current && state.current.id === id && !player.hidden) {
+      return;
+    }
+
+    if (!state.current) {
+      const card = document.querySelector(`[data-game-id="${id}"] .card-link`);
+      state.lastFocus = card || document.activeElement;
+    } else if (state.current.id !== id) {
+      frame.src = 'about:blank';
+    }
+
+    state.current = game;
+    state.expectingUrl = '';
+    const token = ++state.loadToken;
+
+    showPlayer(game);
+    setLoading(true);
+
+    if (push && location.hash !== `#/game/${id}`) {
+      history.pushState({ lowpolyGame: id }, '', `#/game/${id}`);
+    }
+
+    try {
+      const response = await fetch(game.url, { cache: 'no-store' });
+      if (!response.ok) {
+        throw new Error(`入口文件返回 HTTP ${response.status}`);
+      }
+      if (token !== state.loadToken || !state.current || state.current.id !== id) return;
+
+      state.expectingUrl = absoluteUrl(game.url);
+      frame.src = game.url;
+      state.loadTimer = window.setTimeout(() => {
+        if (token !== state.loadToken) return;
+        showError('加载超时。请检查网络，或在新标签页打开看看。');
+      }, 20000);
+    } catch (error) {
+      if (token !== state.loadToken) return;
+      const detail = error instanceof Error ? error.message : String(error);
+      showError(`无法读取入口文件（${detail}）。请确认已经运行 npm run build。`);
+    }
+  }
+
+  function reloadGame() {
+    if (!state.current) return;
+    openGame(state.current.id, { force: true });
+  }
+
+  function syncFromLocation() {
+    if (!state.ready) return;
+    const id = readGameId();
+    if (!id) {
+      if (state.current) closePlayer();
+      return;
+    }
+
+    const game = findGame(id);
+    if (!game || !game.url) {
+      showToast('没有找到这个游戏');
+      history.replaceState(null, '', location.pathname + location.search);
+      if (state.current) closePlayer();
+      return;
+    }
+
+    if (!state.current || state.current.id !== id) {
+      openGame(id);
+    }
+  }
+
+  function statusOf(status) {
+    return STATUS[status] || STATUS.playable;
+  }
+
+  function createCard(game, index) {
+    const status = statusOf(game.status);
+    const node = template.content.firstElementChild.cloneNode(true);
+    const link = $('.card-link', node);
+    const image = $('.card-image', node);
+    const fallback = $('.cover-fallback', node);
+    const statusPill = $('.status-pill', node);
+    const cardIndex = $('.card-index', node);
+    const meta = $('.card-meta', node);
+    const title = $('.card-title', node);
+    const subtitle = $('.card-subtitle', node);
+    const desc = $('.card-desc', node);
+    const tags = $('.tag-list', node);
+    const cta = $('.card-cta', node);
+    const size = $('.card-size', node);
+    const playable = Boolean(game.url);
+
+    node.classList.toggle('featured', Boolean(game.featured));
+    node.classList.toggle('is-disabled', !playable);
+    node.style.setProperty('--accent', game.accent || '#65e6ff');
+    node.style.setProperty('--i', String(index));
+    node.dataset.gameId = game.id;
+
+    link.href = playable ? `#/game/${game.id}` : '#games';
+    link.setAttribute('aria-label', playable ? `开始游戏：${game.title}` : `${game.title}（即将上线）`);
+    if (!playable) {
+      link.setAttribute('aria-disabled', 'true');
+      link.tabIndex = -1;
+      link.title = '这个游戏还没上线';
+    }
+
+    if (game.cover) {
+      image.src = game.cover;
+      image.alt = `${game.title} 封面`;
+      image.loading = index === 0 ? 'eager' : 'lazy';
+      image.decoding = 'async';
+      image.addEventListener('error', () => {
+        image.hidden = true;
+        fallback.hidden = false;
+        fallback.firstElementChild.textContent = game.title.trim().slice(0, 1) || '?';
+      }, { once: true });
+    } else {
+      image.hidden = true;
+      fallback.hidden = false;
+      fallback.firstElementChild.textContent = game.title.trim().slice(0, 1) || '?';
+    }
+
+    statusPill.textContent = status.label;
+    statusPill.classList.add(status.className);
+    cardIndex.textContent = String(index + 1).padStart(2, '0');
+
+    const metaItems = [game.genre, game.players, game.sizeLabel].filter(Boolean);
+    meta.replaceChildren(...metaItems.map((item) => {
+      const span = document.createElement('span');
+      span.textContent = item;
+      return span;
+    }));
+    meta.hidden = metaItems.length === 0;
+
+    title.textContent = game.title;
+    subtitle.textContent = game.subtitle || '';
+    subtitle.hidden = !game.subtitle;
+    desc.textContent = game.description || '';
+    desc.hidden = !game.description;
+
+    tags.replaceChildren(...(game.tags || []).map((tag) => {
+      const item = document.createElement('li');
+      item.textContent = tag;
+      return item;
+    }));
+    tags.hidden = !game.tags || game.tags.length === 0;
+
+    cta.replaceChildren(
+      document.createTextNode(playable ? status.cta : '即将上线'),
+      document.createTextNode(playable ? ' →' : ''),
+    );
+    size.textContent = game.sizeLabel || '';
+    size.hidden = !game.sizeLabel;
+
+    link.addEventListener('click', (event) => {
+      if (!playable) {
+        event.preventDefault();
+        showToast('这个游戏还没上线');
+        return;
+      }
+      event.preventDefault();
+      openGame(game.id, { push: true });
+    });
+
+    return node;
+  }
+
+  function renderCatalog(games) {
+    grid.replaceChildren();
+    grid.setAttribute('aria-busy', 'false');
+
+    if (!games.length) {
+      const empty = document.createElement('p');
+      empty.className = 'catalog-status';
+      empty.textContent = '游戏目录还是空的。把游戏放进 games/<id> 后运行 npm run build。';
+      grid.append(empty);
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    games.forEach((game, index) => fragment.append(createCard(game, index)));
+    grid.append(fragment);
+
+    const playable = games.filter((game) => game.status !== 'coming-soon' && game.url).length;
+    statGames.textContent = String(playable).padStart(2, '0');
+  }
+
+  function renderCatalogError(message) {
+    grid.replaceChildren();
+    grid.setAttribute('aria-busy', 'false');
+
+    const box = document.createElement('div');
+    box.className = 'catalog-status is-error';
+
+    const title = document.createElement('p');
+    title.textContent = message;
+    const hint = document.createElement('p');
+    hint.innerHTML = '请先在仓库根目录运行 <code>npm run build</code>，再通过 <code>http://127.0.0.1:8765</code> 打开。';
+    const retry = document.createElement('button');
+    retry.className = 'btn btn-primary';
+    retry.type = 'button';
+    retry.textContent = '重新载入';
+    retry.addEventListener('click', () => location.reload());
+
+    box.append(title, hint, retry);
+    grid.append(box);
+  }
+
+  async function loadCatalog() {
+    try {
+      const response = await fetch('games.json', { cache: 'no-store' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      if (!data || !Array.isArray(data.games)) throw new Error('games.json 格式不正确');
+      state.games = data.games
+        .filter((game) => game && typeof game.id === 'string')
+        .sort((a, b) => (Number(a.order) || 100) - (Number(b.order) || 100)
+          || String(a.title).localeCompare(String(b.title), 'zh-CN'));
+      state.ready = true;
+      renderCatalog(state.games);
+      syncFromLocation();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      renderCatalogError(`游戏目录没有加载出来（${detail}）。`);
+    }
+  }
+
+  playerBack.addEventListener('click', requestClose);
+  playerClose.addEventListener('click', requestClose);
+  playerReload.addEventListener('click', reloadGame);
+  playerFullscreen.addEventListener('click', toggleFullscreen);
+  playerRetry.addEventListener('click', reloadGame);
+  document.addEventListener('fullscreenchange', updateFullscreenButton);
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && state.current) {
+      event.preventDefault();
+      requestClose();
+    }
+  });
+
+  frame.addEventListener('load', () => {
+    if (!state.current || !state.expectingUrl) return;
+    if (frame.src !== state.expectingUrl) return;
+    state.expectingUrl = '';
+    setLoading(false);
+  });
+
+  window.addEventListener('message', (event) => {
+    if (!state.current || event.source !== frame.contentWindow) return;
+    const data = event.data;
+    if (!data || typeof data !== 'object') return;
+    if (data.type === 'lowpoly:ready') setLoading(false);
+    if (data.type === 'lowpoly:exit') requestClose();
+  });
+
+  window.addEventListener('hashchange', syncFromLocation);
+  window.addEventListener('popstate', syncFromLocation);
+
+  window.__lowpolyHub = {
+    get games() { return state.games; },
+    open: (id) => openGame(id, { push: true }),
+    close: requestClose,
+  };
+
+  updateFullscreenButton();
+  loadCatalog();
+})();
