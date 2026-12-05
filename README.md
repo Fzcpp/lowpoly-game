@@ -16,6 +16,10 @@
 | 游戏 | 子仓库 | 状态 | 说明 |
 | --- | --- | --- | --- |
 | 盒子头 3D | [Fzcpp/boxhead](https://github.com/Fzcpp/boxhead) | 可玩 | Boxhead 2Play 的 3D 复刻，单人 / 合作 / 死斗 |
+| 地铁疾跑 3D | [Fzcpp/metro-dash](https://github.com/Fzcpp/metro-dash) | 可玩 | 原创低多边形三车道无尽跑酷，键盘 / 触摸操作 |
+| 泡泡堂 | [Fzcpp/popbomb](https://github.com/Fzcpp/popbomb) | 可玩 | 单人 vs AI 水球对战，低多边形俯视角，放置水球、十字水柱、道具收集 |
+| 水果忍者 | [Fzcpp/fruit-ninja](https://github.com/Fzcpp/fruit-ninja) | 可玩 | 低多边形切水果复刻，经典 / 街机 / 禅意三种模式，连斩与特殊香蕉 |
+| 打砖块 | [Fzcpp/brick-breaker](https://github.com/Fzcpp/brick-breaker) | 可玩 | 低多边形霓虹打砖块，12 关三世界，Boss 战与无尽模式 |
 
 ## 本地运行
 
@@ -67,7 +71,8 @@ lowpoly-game/
 │  ├─ hub.js
 │  └─ assets/
 ├─ games/
-│  └─ boxhead/                 git submodule → Fzcpp/boxhead
+│  ├─ boxhead/                 git submodule → Fzcpp/boxhead
+│  └─ metro-dash/              git submodule → Fzcpp/metro-dash
 ├─ scripts/
 │  └─ build-site.mjs           发现游戏、构建、组装 site/
 ├─ docs/

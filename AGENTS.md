@@ -10,6 +10,7 @@
 - `games/metro-dash` → [Fzcpp/metro-dash](https://github.com/Fzcpp/metro-dash)（地铁疾跑 3D）
 - `games/popbomb` → [Fzcpp/popbomb](https://github.com/Fzcpp/popbomb)（泡泡堂 · 单人 vs AI）
 - `games/fruit-ninja` → [Fzcpp/fruit-ninja](https://github.com/Fzcpp/fruit-ninja)（水果忍者 · 三模式切水果）
+- `games/brick-breaker` → [Fzcpp/brick-breaker](https://github.com/Fzcpp/brick-breaker)（打砖块 · 霓虹弹球）
 - 每个游戏自身的规则、构建和开发约束以该游戏目录的 `AGENTS.md` 为准；改某个游戏前先读那一份。
 
 ## 硬约束
@@ -23,6 +24,14 @@
 - 版权边界：总站和每个游戏分别说明素材来源；原作 SWF、反编译输出、参考图等研究资料不进 GitHub。
 - 游戏在 iframe 内通过 `postMessage({ type: 'lowpoly:exit' })` 请求返回列表；总站监听并负责关闭。不要让游戏直接改 `window.top.location`。
 - 建模优先用 forma：3D 角色、场景、道具尽量在游戏仓库的 `assets/models/src/*.forma`（或等价源文件）里维护，再用全局 `forma` 命令导出 GLB；少在 TypeScript 里手写几何或临时用程序化网格代替正式模型。具体流程见各游戏 AGENTS.md 的「资产生成」。
+
+## 并行开发边界
+
+- 多个会话可能同时开发不同游戏。每个会话只负责自己当前的游戏：只改 `games/<id>`、该游戏的子仓库和登记它所需的总站文件，不修改、不构建、不提交其他游戏。
+- 测试只针对自己负责的游戏：在 `games/<id>` 内按该游戏的 `AGENTS.md` 跑构建和浏览器 smoke test，并确认它自己的 CI 成功。只有改总站 `hub/`、`scripts/`、`.gitmodules` 或做接入验收时，才执行全站构建和总站 smoke test。
+- 推送前必须确认：子仓库的提交已经推到远端（`git log origin/main..HEAD` 为空）；总站 gitlink 指向的正是这个已推送的提交；自己的游戏能独立构建通过。总站 CI 会构建所有已登记的游戏，任何一个 gitlink 指向远端不存在的提交都会让整个部署失败。
+- 提交时使用明确的 pathspec，例如 `git add AGENTS.md games/<id>`；不要用 `git add -A` 或 `git commit -a`，避免把其他会话未完成的改动、未跟踪的游戏目录或别的游戏 gitlink 一起提交。
+- 发布顺序：子仓库 commit + push → 总站 `git add games/<id>` bump gitlink → push `main` → 等 `Deploy game hub` 成功。自己的游戏构建失败时先修好再推，不要绕过 CI。
 
 ## 目录
 
@@ -44,7 +53,7 @@ site/                   生成产物，不提交
 - 只重组总站：`npm run build:fast`（要求各游戏已有 `site/`）。
 - 校验目录：`npm run check`。
 - CI：push `main` 触发 `.github/workflows/deploy.yml`；checkout 使用 `submodules: recursive`，然后 `node scripts/build-site.mjs` 执行各游戏的 `npm ci` / `npm run build` / `npm run stage`。
-- Node 20+；没有 lint、typecheck 或自动化测试。改完必须做浏览器 smoke test。
+- Node 20+；没有 lint、typecheck 或自动化测试。改完必须做浏览器 smoke test；只测自己负责的游戏，全站 smoke test 只在改总站或做接入验收时执行。
 
 ## 添加 / 更新游戏
 
@@ -71,15 +80,12 @@ site/                   生成产物，不提交
 
 ## 验证方式
 
-浏览器 smoke test：
+按会话负责的范围验证，不要每次都跑全站：
 
-1. `git submodule status` 有 `games/boxhead`，`npm run build` 成功，`site/index.html`、`site/games.json`、`site/games/boxhead/game.html`、`site/lowpoly.schema.json` 都存在。
-2. 打开总站，卡片出现；点击进入 iframe，游戏菜单可见。
-3. 顶栏「返回游戏列表」、浏览器后退都能回到列表；顶栏聚焦时 `Esc` 也可返回，且 iframe 停止运行。
-4. 全屏、重载、新标签页打开可用。
-5. 直接访问带 `#/game/boxhead` 的深链能自动打开游戏。
-6. 控制台无报错；窄屏下卡片和播放器顶栏不溢出。
-7. 子仓库自己的 CI（`Fzcpp/boxhead` 的 Build check）成功。
+- **游戏会话**（只改 `games/<id>`）：进入该子仓库，按它的 `AGENTS.md` 执行构建和浏览器 smoke test；确认 `git submodule status games/<id>` 正常、该游戏自己的 CI 成功、gitlink 指向的提交已推送。
+- **总站会话**（改 `hub/`、`scripts/`、`.gitmodules` 或做接入验收）：才执行全站 `npm run build`，并检查 `site/index.html`、`site/games.json`、`site/games/<id>/game.html`、`site/lowpoly.schema.json` 都存在。
+- **全站 smoke test**：打开总站，卡片出现；点击进入 iframe 游戏可玩；顶栏「返回游戏列表」、浏览器后退、`Esc` 都能返回且 iframe 停止；全屏、重载、新标签页、深链 `#/game/<id>` 可用；控制台无报错；窄屏不溢出。
+- 子仓库自己的 CI 必须成功。
 
 修改 boxhead 时，进入 `games/boxhead`，按它的 AGENTS.md 执行：single/coop/dm、18 关、血迹、连杀倍率、HUD、完整菜单流程。
 

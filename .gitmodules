@@ -10,3 +10,6 @@
 [submodule "games/brick-breaker"]
 	path = games/brick-breaker
 	url = https://github.com/Fzcpp/brick-breaker.git
+[submodule "games/popbomb"]
+	path = games/popbomb
+	url = https://github.com/Fzcpp/popbomb.git
