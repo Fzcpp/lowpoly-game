@@ -29,6 +29,15 @@
   const playerRetry = $('#player-retry');
   const statGames = $('#stat-games');
   const toast = $('#toast');
+  const toolbar = $('#library-toolbar');
+  const searchInput = $('#game-search');
+  const searchClear = $('#game-search-clear');
+  const filterChips = $('#filter-chips');
+  const sortSelect = $('#game-sort');
+  const toolbarCount = $('#toolbar-count');
+
+  const RECENT_KEY = 'lowpoly:recent';
+  const RECENT_TAG = '__recent';
 
   const state = {
     games: [],
@@ -40,6 +49,8 @@
     lastFocus: null,
     toastTimer: 0,
     fullscreenLabel: '全屏',
+    filters: { query: '', tag: '', sort: 'recommended', showAllTags: false },
+    recent: [],
   };
 
   function showToast(message) {
@@ -112,6 +123,7 @@
     player.hidden = false;
     player.setAttribute('aria-hidden', 'false');
     document.body.classList.add('player-open');
+    rememberGame(game.id);
     playerName.textContent = game.title;
     document.title = `${game.title} · LOWPOLY 游戏厅`;
     playerOpen.href = game.url;
@@ -238,6 +250,112 @@
     return STATUS[status] || STATUS.playable;
   }
 
+  function loadRecent() {
+    try {
+      const value = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]');
+      return Array.isArray(value) ? value.filter((id) => typeof id === 'string') : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function rememberGame(id) {
+    state.recent = [id, ...state.recent.filter((item) => item !== id)].slice(0, 5);
+    try {
+      localStorage.setItem(RECENT_KEY, JSON.stringify(state.recent));
+    } catch {
+      // 隐私模式下无法保存，不影响本次游玩。
+    }
+    renderFilterChips();
+  }
+
+  function collectTags() {
+    const counts = new Map();
+    for (const game of state.games) {
+      for (const tag of game.tags || []) {
+        if (typeof tag === 'string' && tag.trim()) counts.set(tag, (counts.get(tag) || 0) + 1);
+      }
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'));
+  }
+
+  function visibleGames() {
+    const query = state.filters.query.trim().toLocaleLowerCase('zh-CN');
+    const tag = state.filters.tag;
+    const list = state.games.filter((game) => {
+      if (query) {
+        const text = [game.title, game.subtitle, game.description, ...(game.tags || [])]
+          .filter(Boolean).join(' ').toLocaleLowerCase('zh-CN');
+        if (!text.includes(query)) return false;
+      }
+      if (tag === RECENT_TAG) return state.recent.includes(game.id);
+      if (tag && !(game.tags || []).includes(tag)) return false;
+      return true;
+    });
+
+    if (state.filters.sort === 'title') {
+      return list.sort((a, b) => String(a.title).localeCompare(String(b.title), 'zh-CN'));
+    }
+    if (state.filters.sort === 'size') {
+      return list.sort((a, b) => (Number(a.size) || 0) - (Number(b.size) || 0));
+    }
+    return list;
+  }
+
+  function renderFilterChips() {
+    const allTags = collectTags();
+    const shown = state.filters.showAllTags ? allTags : allTags.filter(([, count]) => count >= 2);
+    const hiddenCount = allTags.length - shown.length;
+    const entries = [['', '全部']];
+    if (state.recent.length) entries.push([RECENT_TAG, '最近玩过']);
+    for (const [tag] of shown) entries.push([tag, tag]);
+    if (hiddenCount > 0 || state.filters.showAllTags) {
+      entries.push(['__more', state.filters.showAllTags ? '收起标签' : `更多标签 +${hiddenCount}`]);
+    }
+
+    filterChips.replaceChildren(...entries.map(([tag, label]) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = `filter-chip${tag === RECENT_TAG ? ' is-recent' : ''}${tag === '__more' ? ' is-more' : ''}`;
+      button.dataset.tag = tag;
+      button.textContent = label;
+      button.setAttribute('aria-pressed', String(state.filters.tag === tag));
+      if (tag === RECENT_TAG) button.title = '只看最近打开过的游戏';
+      if (tag === '__more') button.title = '展开或收起较少使用的标签';
+      return button;
+    }));
+  }
+
+  function resetFilters() {
+    state.filters.query = '';
+    state.filters.tag = '';
+    state.filters.sort = 'recommended';
+    searchInput.value = '';
+    searchClear.hidden = true;
+    sortSelect.value = 'recommended';
+    renderFilterChips();
+    renderCatalog();
+    searchInput.focus({ preventScroll: true });
+  }
+
+  function renderNoResults() {
+    const box = document.createElement('div');
+    box.className = 'catalog-status is-empty';
+
+    const title = document.createElement('p');
+    title.textContent = '没有找到符合条件的游戏。';
+    const hint = document.createElement('p');
+    hint.textContent = '换个关键词，或者清除筛选后再看看。';
+    const clear = document.createElement('button');
+    clear.className = 'btn btn-ghost';
+    clear.type = 'button';
+    clear.textContent = '清除筛选';
+    clear.addEventListener('click', resetFilters);
+
+    box.append(title, hint, clear);
+    grid.append(box);
+  }
+
   function createCard(game, index) {
     const status = statusOf(game.status);
     const node = template.content.firstElementChild.cloneNode(true);
@@ -262,7 +380,6 @@
     node.dataset.gameId = game.id;
 
     link.href = playable ? `#/game/${game.id}` : '#games';
-    link.setAttribute('aria-label', playable ? `开始游戏：${game.title}` : `${game.title}（即将上线）`);
     if (!playable) {
       link.setAttribute('aria-disabled', 'true');
       link.tabIndex = -1;
@@ -316,6 +433,7 @@
     );
     size.textContent = game.sizeLabel || '';
     size.hidden = !game.sizeLabel;
+    if (game.sizeLabel) size.title = '体积为 gzip 压缩后的估算下载大小，不含封面图';
 
     link.addEventListener('click', (event) => {
       if (!playable) {
@@ -330,24 +448,30 @@
     return node;
   }
 
-  function renderCatalog(games) {
+  function renderCatalog() {
+    const games = visibleGames();
     grid.replaceChildren();
     grid.setAttribute('aria-busy', 'false');
 
-    if (!games.length) {
+    const playable = state.games.filter((game) => game.status !== 'coming-soon' && game.url).length;
+    statGames.textContent = String(playable).padStart(2, '0');
+    toolbarCount.textContent = `共 ${state.games.length} 款游戏（${playable} 款可玩）· 当前显示 ${games.length} 款`;
+
+    if (!state.games.length) {
       const empty = document.createElement('p');
       empty.className = 'catalog-status';
       empty.textContent = '游戏目录还是空的。把游戏放进 games/<id> 后运行 npm run build。';
       grid.append(empty);
       return;
     }
+    if (!games.length) {
+      renderNoResults();
+      return;
+    }
 
     const fragment = document.createDocumentFragment();
     games.forEach((game, index) => fragment.append(createCard(game, index)));
     grid.append(fragment);
-
-    const playable = games.filter((game) => game.status !== 'coming-soon' && game.url).length;
-    statGames.textContent = String(playable).padStart(2, '0');
   }
 
   function renderCatalogError(message) {
@@ -382,7 +506,10 @@
         .sort((a, b) => (Number(a.order) || 100) - (Number(b.order) || 100)
           || String(a.title).localeCompare(String(b.title), 'zh-CN'));
       state.ready = true;
-      renderCatalog(state.games);
+      state.recent = loadRecent();
+      toolbar.hidden = false;
+      renderFilterChips();
+      renderCatalog();
       syncFromLocation();
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -395,6 +522,48 @@
   playerReload.addEventListener('click', reloadGame);
   playerFullscreen.addEventListener('click', toggleFullscreen);
   playerRetry.addEventListener('click', reloadGame);
+
+  searchInput.addEventListener('input', () => {
+    state.filters.query = searchInput.value;
+    searchClear.hidden = !searchInput.value;
+    renderCatalog();
+  });
+  searchInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && searchInput.value) {
+      event.preventDefault();
+      searchInput.value = '';
+      state.filters.query = '';
+      searchClear.hidden = true;
+      renderCatalog();
+    }
+  });
+  searchClear.addEventListener('click', () => {
+    searchInput.value = '';
+    state.filters.query = '';
+    searchClear.hidden = true;
+    renderCatalog();
+    searchInput.focus({ preventScroll: true });
+  });
+  sortSelect.addEventListener('change', () => {
+    state.filters.sort = sortSelect.value;
+    renderCatalog();
+  });
+  filterChips.addEventListener('click', (event) => {
+    const chip = event.target.closest('.filter-chip');
+    if (!chip || !filterChips.contains(chip)) return;
+    const tag = chip.dataset.tag || '';
+    if (tag === '__more') {
+      state.filters.showAllTags = !state.filters.showAllTags;
+      renderFilterChips();
+      return;
+    }
+    state.filters.tag = tag;
+    for (const button of $$('.filter-chip', filterChips)) {
+      button.setAttribute('aria-pressed', String(button === chip));
+    }
+    renderCatalog();
+  });
+
   document.addEventListener('fullscreenchange', updateFullscreenButton);
 
   document.addEventListener('keydown', (event) => {

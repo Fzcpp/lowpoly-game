@@ -21,12 +21,12 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { gzipSync } from 'node:zlib';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const GAMES_DIR = join(ROOT, 'games');
@@ -48,6 +48,11 @@ const ID_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const STATUSES = new Set(['playable', 'wip', 'coming-soon']);
 const COVER_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.svg', '.avif']);
 const MAX_SITE_BYTES = 32 * 1024 * 1024;
+
+// GitHub Pages 的 CDN 只对文本资源做 gzip；图片/字体/模型等二进制资源按原始字节计。
+const GZIP_EXTENSIONS = new Set([
+  '.html', '.htm', '.css', '.js', '.mjs', '.json', '.svg', '.xml', '.txt', '.map',
+]);
 
 const color = process.stdout.isTTY && !process.env.NO_COLOR;
 const paint = (code, text) => (color ? `\u001b[${code}m${text}\u001b[0m` : text);
@@ -211,14 +216,25 @@ function run(command, cwd, label) {
   if (result.status !== 0) fail(`${label} 失败（退出码 ${result.status}）`);
 }
 
-function dirSize(dir) {
+// bytes 是磁盘上的原始体积（用于总量上限），gzipBytes 是 CDN 传输时的估算体积（用于卡片展示）。
+function dirStats(dir) {
   let bytes = 0;
+  let gzipBytes = 0;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) bytes += dirSize(full);
-    else if (entry.isFile()) bytes += statSync(full).size;
+    if (entry.isDirectory()) {
+      const sub = dirStats(full);
+      bytes += sub.bytes;
+      gzipBytes += sub.gzipBytes;
+    } else if (entry.isFile()) {
+      const data = readFileSync(full);
+      bytes += data.length;
+      gzipBytes += GZIP_EXTENSIONS.has(extname(full).toLowerCase())
+        ? gzipSync(data).length
+        : data.length;
+    }
   }
-  return bytes;
+  return { bytes, gzipBytes };
 }
 
 function formatBytes(bytes) {
@@ -288,7 +304,7 @@ function main() {
 
     if (game.status === 'coming-soon') {
       log(`${yellow('○')} ${game.title}（${game.id}）· 即将上线，跳过构建`);
-      staged.push({ game, config, bytes: 0, cover: checkOnly ? null : stageCover(game) });
+      staged.push({ game, config, bytes: 0, gzipBytes: 0, cover: checkOnly ? null : stageCover(game) });
       continue;
     }
 
@@ -320,21 +336,21 @@ function main() {
       mkdirSync(dirname(target), { recursive: true });
       cpSync(game.outputDir, target, { recursive: true });
 
-      const bytes = dirSize(target);
-      staged.push({ game, config, bytes, cover: stageCover(game) });
+      const { bytes, gzipBytes } = dirStats(target);
+      staged.push({ game, config, bytes, gzipBytes, cover: stageCover(game) });
     } else {
       if (game.entry) {
         const entryPath = resolve(game.outputDir, game.entry);
         assertInside(game.outputDir, entryPath, `games/${dirName}: entry`);
       }
       log(`${green('✓')} ${game.title}（${game.id}）· 清单有效`);
-      staged.push({ game, config, bytes: 0, cover: null });
+      staged.push({ game, config, bytes: 0, gzipBytes: 0, cover: null });
     }
   }
 
   if (!checkOnly) {
     const games = staged
-      .map(({ game, bytes, cover }) => ({
+      .map(({ game, bytes, gzipBytes, cover }) => ({
         id: game.id,
         title: game.title,
         subtitle: game.subtitle,
@@ -350,8 +366,10 @@ function main() {
         players: game.players,
         genre: game.genre,
         repo: game.repo,
-        size: bytes,
-        sizeLabel: bytes ? formatBytes(bytes) : '',
+        // 卡片显示 gzip 后体积；rawSize 保留磁盘原始体积便于核对。
+        size: gzipBytes,
+        rawSize: bytes,
+        sizeLabel: gzipBytes ? formatBytes(gzipBytes) : '',
       }))
       .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title, 'zh-CN'));
 
@@ -362,7 +380,7 @@ function main() {
       games,
     }, null, 2)}\n`);
 
-    const total = dirSize(SITE_DIR);
+    const total = dirStats(SITE_DIR).bytes;
     if (total > MAX_SITE_BYTES) {
       fail(`site/ 体积 ${formatBytes(total)} 超过上限 ${formatBytes(MAX_SITE_BYTES)}`);
     }
