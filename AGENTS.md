@@ -8,7 +8,6 @@
 
 - `games/boxhead` → [Fzcpp/boxhead](https://github.com/Fzcpp/boxhead)（盒子头 3D）
 - `games/metro-dash` → [Fzcpp/metro-dash](https://github.com/Fzcpp/metro-dash)（地铁疾跑 3D）
-- `games/popbomb` → [Fzcpp/popbomb](https://github.com/Fzcpp/popbomb)（泡泡堂 · 单人 vs AI）
 - `games/fruit-ninja` → [Fzcpp/fruit-ninja](https://github.com/Fzcpp/fruit-ninja)（水果忍者 · 三模式切水果）
 - `games/brick-breaker` → [Fzcpp/brick-breaker](https://github.com/Fzcpp/brick-breaker)（打砖块 · 霓虹弹球）
 - `games/crossy-road` → [Fzcpp/crossy-road](https://github.com/Fzcpp/crossy-road)（天天过马路 3D · Crossy Road 复刻）
