@@ -4,3 +4,6 @@
 [submodule "games/metro-dash"]
 	path = games/metro-dash
 	url = https://github.com/Fzcpp/metro-dash.git
+[submodule "games/fruit-ninja"]
+	path = games/fruit-ninja
+	url = https://github.com/Fzcpp/fruit-ninja.git
