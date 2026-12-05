@@ -47,7 +47,7 @@ site/                 生成产物，不提交
 
 1. `npm run build` 成功，`site/index.html`、`site/games.json`、`site/games/boxhead/game.html` 都存在。
 2. 打开总站，卡片出现；点击进入 iframe，游戏菜单可见。
-3. 顶栏「返回游戏列表」、浏览器后退、`Esc` 都能回到列表，且 iframe 停止运行。
+3. 顶栏「返回游戏列表」、浏览器后退都能回到列表；顶栏聚焦时 `Esc` 也可返回，且 iframe 停止运行。
 4. 全屏、重载、新标签页打开可用。
 5. 直接访问带 `#/game/boxhead` 的深链能自动打开游戏。
 6. 控制台无报错；窄屏下卡片和播放器顶栏不溢出。
