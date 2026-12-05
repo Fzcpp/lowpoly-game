@@ -22,3 +22,6 @@
 [submodule "games/sheep-sheep"]
 	path = games/sheep-sheep
 	url = https://github.com/Fzcpp/sheep-sheep.git
+[submodule "games/random-dice"]
+	path = games/random-dice
+	url = https://github.com/Fzcpp/random-dice.git
