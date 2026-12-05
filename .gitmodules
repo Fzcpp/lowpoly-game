@@ -7,3 +7,6 @@
 [submodule "games/fruit-ninja"]
 	path = games/fruit-ninja
 	url = https://github.com/Fzcpp/fruit-ninja.git
+[submodule "games/brick-breaker"]
+	path = games/brick-breaker
+	url = https://github.com/Fzcpp/brick-breaker.git
