@@ -19,3 +19,6 @@
 [submodule "games/flippy-knife"]
 	path = games/flippy-knife
 	url = https://github.com/Fzcpp/flippy-knife.git
+[submodule "games/sheep-sheep"]
+	path = games/sheep-sheep
+	url = https://github.com/Fzcpp/sheep-sheep.git
