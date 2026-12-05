@@ -13,6 +13,7 @@
  *   --quiet                           少输出
  */
 
+import { createHash } from 'node:crypto';
 import {
   copyFileSync,
   cpSync,
@@ -243,6 +244,27 @@ function formatBytes(bytes) {
   return `${bytes} B`;
 }
 
+// Cache-busting versions are derived from file contents so a deploy can never
+// serve a stale game.js/styles.css just because someone forgot to bump ?v=.
+function contentVersion(file) {
+  return createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 10);
+}
+
+function stampHtml(html, resources) {
+  let result = html;
+  for (const [name, file] of Object.entries(resources)) {
+    if (!existsSync(file)) continue;
+    const escaped = name.replaceAll('.', '\\.');
+    const pattern = new RegExp(`(${escaped})\\?v=[^"'\\s<>]*`, 'g');
+    result = result.replace(pattern, `$1?v=${contentVersion(file)}`);
+  }
+  return result;
+}
+
+function stampFile(file, resources) {
+  writeFileSync(file, stampHtml(readFileSync(file, 'utf8'), resources));
+}
+
 function stageCover(game) {
   if (!game.coverPath) return null;
   const ext = game.coverExt === '.jpeg' ? '.jpg' : game.coverExt;
@@ -258,7 +280,11 @@ function copyHub() {
     if (!existsSync(join(HUB_DIR, file))) fail(`hub/${file} 不存在`);
   }
 
-  copyFileSync(join(HUB_DIR, 'index.html'), join(SITE_DIR, 'index.html'));
+  const hubHtml = readFileSync(join(HUB_DIR, 'index.html'), 'utf8');
+  writeFileSync(join(SITE_DIR, 'index.html'), stampHtml(hubHtml, {
+    'hub.css': join(HUB_DIR, 'hub.css'),
+    'hub.js': join(HUB_DIR, 'hub.js'),
+  }));
   copyFileSync(join(HUB_DIR, 'hub.css'), join(SITE_DIR, 'hub.css'));
   copyFileSync(join(HUB_DIR, 'hub.js'), join(SITE_DIR, 'hub.js'));
 
@@ -335,6 +361,13 @@ function main() {
       const target = join(SITE_DIR, 'games', game.id);
       mkdirSync(dirname(target), { recursive: true });
       cpSync(game.outputDir, target, { recursive: true });
+
+      const entryFile = resolve(target, game.entry);
+      const entryDir = dirname(entryFile);
+      stampFile(entryFile, {
+        'game.js': join(entryDir, 'game.js'),
+        'styles.css': join(entryDir, 'styles.css'),
+      });
 
       const { bytes, gzipBytes } = dirStats(target);
       staged.push({ game, config, bytes, gzipBytes, cover: stageCover(game) });
