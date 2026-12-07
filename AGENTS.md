@@ -53,9 +53,9 @@ site/                   生成产物，不提交
 ## switch 适配框架
 
 - 位置：`switch/`（submodule）。语料是同级的 `games/<id>/site`，由 `switch/tools/paths.mjs` 解析成 `../games`，代码里不要写死绝对路径；独立检出时用 `SWITCH_GAMES_ROOT` 覆盖。
-- 只跑它自己的检查：`cd switch; npm ci; node --test test/*.test.js`，对拍用 `node tools/verify-game.mjs <id>`（需要静态服务：参考页取 `/games/<id>/site/`，适配产物取 `/switch/build/<id>/`；可用 `SWITCH_REF_BASE` / `SWITCH_ADAPTED_BASE` 指向同一个服务器）。
+- 只跑它自己的检查：`cd switch; npm ci; node --test test/*.test.js`，对拍用 `node tools/verify-game.mjs <id>`（需要静态服务：参考页取 `/games/<id>/site/`，适配产物取 `/switch/build/<id>/`；可用 `SWITCH_REF_BASE` / `SWITCH_ADAPTED_BASE` 指向同一个服务器）。对拍输出两个像素比：`paint`（盖掉字形盒后的盒模型/绘制差，判定用它）和 `glyph`（含字形的整帧差，仅作参考——canvas 与 DOM 的栅格器不同）。
 - 总站构建调它时用 `--runtime-prefix ../src`：产物落在 `site/switch/<id>/`，运行时从同级的 `site/switch/src/` 导入。
-- 机制判定集：`cd switch; node tools/conformance.mjs`。一页一机制（`switch/conformance/cases/<id>/`），逐例输出像素差、矩形偏差、文本与结构差异；`--only=<id>` 只跑单个。新机制先加用例，再动实现。
+- 机制判定集：`cd switch; node tools/conformance.mjs`。一页一机制（`switch/conformance/cases/<id>/`），逐例输出 `paint`/`glyph` 两个像素比、矩形偏差、文本与结构差异；`--only=<id>` 只跑单个。新机制先加用例（跑到 FAIL 证明用例有牙齿），再改实现。
 - `switch/verify-output/`、`switch/build/`、`switch/build-conformance/` 是本地对拍产物，已在 switch 仓库里忽略；不要提交。
 - 不改游戏源码：兼容能力放共享层；确实要在游戏侧改的，先记一条阻断项。
 - 改 switch 只动 `switch/` 和登记它所需的总站文件，不碰其他游戏。
