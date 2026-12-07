@@ -61,7 +61,8 @@ site/                   生成产物，不提交
 - `switch/verify-output/`、`switch/build/`、`switch/build-conformance/` 是本地对拍产物，已在 switch 仓库里忽略；不要提交。
 - 不改游戏源码：兼容能力放共享层；确实要在游戏侧改的，先记一条阻断项。
 - 改 switch 只动 `switch/` 和登记它所需的总站文件，不碰其他游戏。
-- 发布顺序：switch 子仓库 commit + push → 总站 `git add switch` bump gitlink → 提交 `main`。
+- 发布顺序（仅发布节点）：switch 子仓库 commit + push → 总站 `git add switch` bump gitlink → 提交 `main` → 等 CI。
+- **迭代期不部署**：日常改 switch / typora 只提交子仓库，不 bump 总站、不推总站、不等 CI；线上看板允许滞后，本地用 `npm run build` + 本地静态服务看效果。发布节点由用户点名或里程碑达门（T0/T1…）决定，一次发布可以攒多个子仓库提交。
 - 总站 CI 不构建 switch 的测试；但会为声明了 `"switch": true` 的游戏生成适配版（`site/switch/<id>/` + `site/switch/src/`），并写进 `games.json` 的 `switchUrl`。
 - 播放器工具栏的 **Switch** 开关读这个字段：有适配版才能点，切换后重新载入页面，按原版 / 适配版渲染；选择记在 `localStorage` 的 `lowpoly:switch`。
 - 适配版只在游戏子仓库的 `lowpoly.json` 加 `"switch": true` 时才生成，目前是水果忍者与打砖块（其余 3D 游戏还缺 WebGL 宿主）。
