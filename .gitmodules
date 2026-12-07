@@ -25,3 +25,6 @@
 [submodule "games/random-dice"]
 	path = games/random-dice
 	url = https://github.com/Fzcpp/random-dice.git
+[submodule "switch"]
+	path = switch
+	url = https://github.com/Fzcpp/switch.git

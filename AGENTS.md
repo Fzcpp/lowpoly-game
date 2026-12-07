@@ -13,6 +13,7 @@
 - `games/crossy-road` → [Fzcpp/crossy-road](https://github.com/Fzcpp/crossy-road)（天天过马路 3D · Crossy Road 复刻）
 - `games/clash-royale` → [Fzcpp/clash-royale](https://github.com/Fzcpp/clash-royale)（皇室战争 3D · 八卡圣水卡牌对战）
 - `games/flippy-knife` → [Fzcpp/flippy-knife](https://github.com/Fzcpp/flippy-knife)（飞刀翻转 · 四模式时机挑战）
+- `switch/` → [Fzcpp/switch](https://github.com/Fzcpp/switch)（适配框架：同一份原版 HTML/CSS/JS 生成浏览器无 DOM 版与微信小游戏版）
 - 每个游戏自身的规则、构建和开发约束以该游戏目录的 `AGENTS.md` 为准；改某个游戏前先读那一份。
 
 ## 硬约束
@@ -23,6 +24,7 @@
 - 新游戏必须遵守 [`docs/GAME_SPEC.md`](docs/GAME_SPEC.md)：独立仓库、静态产物、相对路径、可 iframe 嵌入、构建输出到游戏仓库的 `site/`。
 - 总站的 CI、本地构建都依赖 submodule 已初始化；提交前确认 `git submodule status` 正常。
 - 不提交 `node_modules/`、`site/`、构建缓存；各游戏子仓库的 `.gitignore` 继续生效。
+- `switch/` 只放适配框架：不复制游戏源码，不提交它的 `build/`、`verify-output/`、`node_modules/`。
 - 版权边界：总站和每个游戏分别说明素材来源；原作 SWF、反编译输出、参考图等研究资料不进 GitHub。
 - 游戏在 iframe 内通过 `postMessage({ type: 'lowpoly:exit' })` 请求返回列表；总站监听并负责关闭。不要让游戏直接改 `window.top.location`。
 - 建模优先用 forma：3D 角色、场景、道具尽量在游戏仓库的 `assets/models/src/*.forma`（或等价源文件）里维护，再用全局 `forma` 命令导出 GLB；少在 TypeScript 里手写几何或临时用程序化网格代替正式模型。具体流程见各游戏 AGENTS.md 的「资产生成」。
@@ -43,9 +45,19 @@ scripts/build-site.mjs  发现 games/*、执行构建、组装 site/
 docs/GAME_SPEC.md       子游戏接入规范
 docs/lowpoly.schema.json
 games/<id>/             独立游戏仓库的 git submodule
+switch/                 适配框架的 git submodule（源码、工具、测试）
 site/                   生成产物，不提交
 .gitmodules             子仓库地址
 ```
+
+## switch 适配框架
+
+- 位置：`switch/`（submodule）。语料是同级的 `games/<id>/site`，由 `switch/tools/paths.mjs` 解析成 `../games`，代码里不要写死绝对路径；独立检出时用 `SWITCH_GAMES_ROOT` 覆盖。
+- 只跑它自己的检查：`cd switch; npm ci; node --test test/*.test.js`，对拍用 `node tools/verify-game.mjs <id>`（需要静态服务：参考页取 `/games/<id>/site/`，适配产物取 `/switch/build/<id>/`；可用 `SWITCH_REF_BASE` / `SWITCH_ADAPTED_BASE` 指向同一个服务器）。
+- 不改游戏源码：兼容能力放共享层；确实要在游戏侧改的，先记一条阻断项。
+- 改 switch 只动 `switch/` 和登记它所需的总站文件，不碰其他游戏。
+- 发布顺序：switch 子仓库 commit + push → 总站 `git add switch` bump gitlink → 提交 `main`。
+- 总站 CI 不构建 switch：它有自己的 workflow，适配产物不进 `site/`，不影响总站部署体积。
 
 ## 运行与构建
 
