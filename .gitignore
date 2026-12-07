@@ -23,3 +23,6 @@ screenshots/
 .github-token
 github_token
 *.token
+
+# Local verification artifacts (switch tools, probes)
+verify-output/
