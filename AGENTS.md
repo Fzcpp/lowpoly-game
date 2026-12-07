@@ -13,6 +13,7 @@
 - `games/crossy-road` → [Fzcpp/crossy-road](https://github.com/Fzcpp/crossy-road)（天天过马路 3D · Crossy Road 复刻）
 - `games/clash-royale` → [Fzcpp/clash-royale](https://github.com/Fzcpp/clash-royale)（皇室战争 3D · 八卡圣水卡牌对战）
 - `games/flippy-knife` → [Fzcpp/flippy-knife](https://github.com/Fzcpp/flippy-knife)（飞刀翻转 · 四模式时机挑战）
+- `games/switch-lab` → [Fzcpp/switch-lab](https://github.com/Fzcpp/switch-lab)（机制判定实验室 · 判定集看板，工具页而非游戏）
 - `switch/` → [Fzcpp/switch](https://github.com/Fzcpp/switch)（适配框架：同一份原版 HTML/CSS/JS 生成浏览器无 DOM 版与微信小游戏版）
 - 每个游戏自身的规则、构建和开发约束以该游戏目录的 `AGENTS.md` 为准；改某个游戏前先读那一份。
 
@@ -56,6 +57,7 @@ site/                   生成产物，不提交
 - 只跑它自己的检查：`cd switch; npm ci; node --test test/*.test.js`，对拍用 `node tools/verify-game.mjs <id>`（需要静态服务：参考页取 `/games/<id>/site/`，适配产物取 `/switch/build/<id>/`；可用 `SWITCH_REF_BASE` / `SWITCH_ADAPTED_BASE` 指向同一个服务器）。对拍输出两个像素比：`paint`（盖掉字形盒后的盒模型/绘制差，判定用它）和 `glyph`（含字形的整帧差，仅作参考——canvas 与 DOM 的栅格器不同）。
 - 总站构建调它时用 `--runtime-prefix ../src`：产物落在 `site/switch/<id>/`，运行时从同级的 `site/switch/src/` 导入。
 - 机制判定集：`cd switch; node tools/conformance.mjs`。一页一机制（`switch/conformance/cases/<id>/`），逐例输出 `paint`/`glyph` 两个像素比、矩形偏差、文本与结构差异；`--only=<id>` 只跑单个。新机制先加用例（跑到 FAIL 证明用例有牙齿），再改实现。
+- 判定集看板：`games/switch-lab`（总站里的「机制判定实验室」）。它只呈现结论：在 `switch/` 跑完判定集后，到该仓库 `npm run refresh`（或 `--collect-only` 只收集）把结论、截图与用例源码收进 `data/`，再 `npm run build` 出 `site/`。刷新过的 `data/` 要一起提交，否则总站构建会因缺少 `data/report.json` 失败。
 - `switch/verify-output/`、`switch/build/`、`switch/build-conformance/` 是本地对拍产物，已在 switch 仓库里忽略；不要提交。
 - 不改游戏源码：兼容能力放共享层；确实要在游戏侧改的，先记一条阻断项。
 - 改 switch 只动 `switch/` 和登记它所需的总站文件，不碰其他游戏。

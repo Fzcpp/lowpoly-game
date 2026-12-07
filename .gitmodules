@@ -28,3 +28,6 @@
 [submodule "switch"]
 	path = switch
 	url = https://github.com/Fzcpp/switch.git
+[submodule "games/switch-lab"]
+	path = games/switch-lab
+	url = https://github.com/Fzcpp/switch-lab.git
