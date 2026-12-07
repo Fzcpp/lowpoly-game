@@ -18,6 +18,7 @@
   const frame = $('#game-frame');
   const playerName = $('#player-name');
   const playerBack = $('#player-back');
+  const playerSwitch = $('#player-switch');
   const playerReload = $('#player-reload');
   const playerFullscreen = $('#player-fullscreen');
   const playerOpen = $('#player-open');
@@ -38,6 +39,8 @@
 
   const RECENT_KEY = 'lowpoly:recent';
   const RECENT_TAG = '__recent';
+  // 玩家选择用哪一份渲染：原版（false）还是 switch 适配版（true）。
+  const SWITCH_KEY = 'lowpoly:switch';
 
   const state = {
     games: [],
@@ -51,7 +54,30 @@
     fullscreenLabel: '全屏',
     filters: { query: '', tag: '', sort: 'recommended', showAllTags: false },
     recent: [],
+    switchOn: readSwitchPref(),
   };
+
+  function readSwitchPref() {
+    try {
+      return localStorage.getItem(SWITCH_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  function saveSwitchPref(value) {
+    try {
+      localStorage.setItem(SWITCH_KEY, value ? '1' : '0');
+    } catch {
+      /* 隐私模式下写不进去，按本次会话生效即可 */
+    }
+  }
+
+  /** 当前游戏实际要加载的地址：开了 Switch 且这款有适配版才走适配版。 */
+  function gameUrl(game) {
+    if (!game) return '';
+    return state.switchOn && game.switchUrl ? game.switchUrl : game.url;
+  }
 
   function showToast(message) {
     toast.textContent = message;
@@ -81,7 +107,7 @@
     playerError.hidden = false;
     playerErrorDetail.textContent = detail || '可能被浏览器拦截，或构建产物缺失。';
     if (state.current) {
-      playerErrorOpen.href = state.current.url;
+      playerErrorOpen.href = gameUrl(state.current);
     }
   }
 
@@ -107,6 +133,34 @@
     if (label) label.textContent = state.fullscreenLabel;
   }
 
+  function updateSwitchButton() {
+    const available = Boolean(state.current && state.current.switchUrl);
+    const active = available && state.switchOn;
+    playerSwitch.disabled = !available;
+    playerSwitch.setAttribute('aria-pressed', String(active));
+    const text = !available
+      ? '这款游戏还没有 Switch 适配版'
+      : active
+        ? '正在使用 Switch 适配版 · 点击切回原版'
+        : '使用 Switch 适配版 · 点击切换';
+    playerSwitch.title = text;
+    playerSwitch.setAttribute('aria-label', text);
+    playerSwitch.classList.toggle('is-on', active);
+  }
+
+  function toggleSwitchAdapter() {
+    if (!state.current) return;
+    if (!state.current.switchUrl) {
+      showToast('这款游戏还没有 Switch 适配版');
+      return;
+    }
+    state.switchOn = !state.switchOn;
+    saveSwitchPref(state.switchOn);
+    updateSwitchButton();
+    // 换渲染器要从干净状态开始；hash 里还是同一个游戏，重载后会自动重新打开。
+    location.reload();
+  }
+
   async function toggleFullscreen() {
     const shell = player.querySelector('.player-shell');
     try {
@@ -126,9 +180,10 @@
     rememberGame(game.id);
     playerName.textContent = game.title;
     document.title = `${game.title} · LOWPOLY 游戏厅`;
-    playerOpen.href = game.url;
-    playerErrorOpen.href = game.url;
+    playerOpen.href = gameUrl(game);
+    playerErrorOpen.href = gameUrl(game);
     frame.title = `${game.title} · 游戏画面`;
+    updateSwitchButton();
     if (wasHidden) {
       window.requestAnimationFrame(() => playerBack.focus({ preventScroll: true }));
     }
@@ -199,14 +254,15 @@
     }
 
     try {
-      const response = await fetch(game.url, { cache: 'no-store' });
+      const url = gameUrl(game);
+      const response = await fetch(url, { cache: 'no-store' });
       if (!response.ok) {
         throw new Error(`入口文件返回 HTTP ${response.status}`);
       }
       if (token !== state.loadToken || !state.current || state.current.id !== id) return;
 
-      state.expectingUrl = absoluteUrl(game.url);
-      frame.src = game.url;
+      state.expectingUrl = absoluteUrl(url);
+      frame.src = url;
       state.loadTimer = window.setTimeout(() => {
         if (token !== state.loadToken) return;
         showError('加载超时。请检查网络，或在新标签页打开看看。');
@@ -520,6 +576,7 @@
 
   playerBack.addEventListener('click', requestClose);
   playerClose.addEventListener('click', requestClose);
+  playerSwitch.addEventListener('click', toggleSwitchAdapter);
   playerReload.addEventListener('click', reloadGame);
   playerFullscreen.addEventListener('click', toggleFullscreen);
   playerRetry.addEventListener('click', reloadGame);

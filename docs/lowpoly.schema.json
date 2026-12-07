@@ -75,6 +75,10 @@
       "type": "string",
       "pattern": "^[^/].*$"
     },
+    "switch": {
+      "type": "boolean",
+      "description": "为 true 时总站构建会额外生成 switch 适配版（site/switch/<id>/），玩家可在播放器工具栏切换。"
+    },
     "build": {
       "oneOf": [
         {

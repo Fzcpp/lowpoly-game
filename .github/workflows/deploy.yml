@@ -29,7 +29,16 @@ jobs:
         with:
           node-version: 20
           cache: npm
-          cache-dependency-path: games/*/package-lock.json
+          cache-dependency-path: |
+            games/*/package-lock.json
+            switch/package-lock.json
+
+      # switch 适配版需要 esbuild 等构建依赖；playwright 只在本地对拍时用得到，
+      # CI 不下载浏览器。
+      - name: Install switch framework deps
+        run: npm ci --prefix switch
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
 
       - name: Build all games and the hub
         run: node scripts/build-site.mjs

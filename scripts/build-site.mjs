@@ -11,6 +11,7 @@
  *   --install                         即使本地已有 node_modules 也执行安装
  *   --only=boxhead[,other]            只处理指定游戏
  *   --quiet                           少输出
+ *   --skip-switch                     不生成 switch 适配版（site/switch/<id>/）
  */
 
 import { createHash } from 'node:crypto';
@@ -32,6 +33,8 @@ import { gzipSync } from 'node:zlib';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const GAMES_DIR = join(ROOT, 'games');
 const HUB_DIR = join(ROOT, 'hub');
+// switch 适配框架（子仓库）：只读取它的构建工具，产物写到 site/switch/。
+const SWITCH_DIR = join(ROOT, 'switch');
 const SITE_DIR = join(ROOT, 'site');
 
 const argv = process.argv.slice(2);
@@ -44,6 +47,7 @@ const skipGameBuild = flags.has('--skip-game-build') || flags.has('--skip-build'
 const checkOnly = flags.has('--check-only');
 const forceInstall = flags.has('--install');
 const quiet = flags.has('--quiet');
+const skipSwitch = flags.has('--skip-switch');
 
 const ID_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const STATUSES = new Set(['playable', 'wip', 'coming-soon']);
@@ -150,6 +154,8 @@ function loadManifest(dirName) {
     repo: raw.repo == null ? '' : requireString(raw.repo, `games/${dirName}: repo`, { max: 300 }),
     output: raw.output == null ? null : safeRelative(raw.output, `games/${dirName}: output`),
     build: raw.build,
+    // 是否生成 switch 适配版（site/switch/<id>/），由子仓库的 lowpoly.json 决定。
+    switch: raw.switch === true,
     gameDir,
   };
 
@@ -300,6 +306,48 @@ function copyHub() {
   writeFileSync(join(SITE_DIR, 'robots.txt'), 'User-agent: *\nAllow: /\n');
 }
 
+/**
+ * 给勾选了 "switch": true 的游戏生成适配版，输出到 site/switch/<id>/。
+ *
+ * 只有 switch/ 里装好依赖（npm ci）才会执行；缺依赖时降级为「没有适配版」，
+ * 播放器里的 Switch 开关会保持禁用，不影响总站其它部分。
+ */
+function stageSwitchBuilds(games) {
+  if (skipSwitch) return;
+  const wanted = games.filter((game) => game.switch === true);
+  if (!wanted.length) return;
+  if (!existsSync(join(SWITCH_DIR, 'tools', 'build-game.mjs'))) {
+    warn('switch/ 子模块没有初始化：跳过适配版（git submodule update --init）');
+    return;
+  }
+  if (!existsSync(join(SWITCH_DIR, 'node_modules'))) {
+    warn('switch/ 依赖未安装：跳过适配版（cd switch && npm ci）');
+    return;
+  }
+
+  let runtimeCopied = false;
+  for (const game of wanted) {
+    log(`\n${cyan('▶')} switch 适配 · ${game.id}`);
+    const target = join(SITE_DIR, 'switch', game.id);
+    const result = spawnSync(process.execPath, [
+      join(SWITCH_DIR, 'tools', 'build-game.mjs'),
+      game.id,
+      '--out', target,
+      // 适配产物与 site/switch/src/ 同级，运行时就从这个前缀导入。
+      '--runtime-prefix', '../src',
+    ], { cwd: SWITCH_DIR, stdio: 'inherit', env: process.env });
+    if (result.status !== 0) {
+      warn(`switch 适配构建失败：${game.id}（该游戏不显示 Switch 开关）`);
+      continue;
+    }
+    if (!runtimeCopied) {
+      cpSync(join(SWITCH_DIR, 'src'), join(SITE_DIR, 'switch', 'src'), { recursive: true });
+      runtimeCopied = true;
+    }
+    game.switchUrl = `switch/${game.id}/index.html`;
+  }
+}
+
 function main() {
   if (!existsSync(GAMES_DIR)) fail('games/ 目录不存在');
   if (!checkOnly) {
@@ -382,6 +430,8 @@ function main() {
   }
 
   if (!checkOnly) {
+    stageSwitchBuilds(staged.map((entry) => entry.game));
+
     const games = staged
       .map(({ game, bytes, gzipBytes, cover }) => ({
         id: game.id,
@@ -392,6 +442,8 @@ function main() {
         status: game.status,
         entry: game.entry,
         url: game.status === 'coming-soon' ? null : `games/${game.id}/${game.entry}`,
+        // switch 适配版地址；没有适配版时为 null，播放器据此禁用开关。
+        switchUrl: game.switchUrl || null,
         cover,
         accent: game.accent,
         featured: game.featured,

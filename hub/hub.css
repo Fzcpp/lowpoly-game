@@ -1111,6 +1111,20 @@ kbd {
 .icon-btn svg { width: 17px; height: 17px; }
 .icon-btn:hover { background: rgba(255, 255, 255, .075); border-color: var(--line-strong); }
 
+/* Switch 适配开关：关=原版，开=switch 适配版，切换后重新载入 */
+.icon-btn-switch .switch-knob { transition: transform .16s ease; }
+.icon-btn-switch[aria-pressed="true"] {
+  border-color: rgba(200, 255, 77, .55);
+  background: rgba(200, 255, 77, .12);
+  color: var(--accent);
+}
+.icon-btn-switch[aria-pressed="true"] .switch-knob { transform: translateX(7px); }
+.icon-btn[disabled] {
+  opacity: .45;
+  cursor: not-allowed;
+}
+.icon-btn[disabled]:hover { background: rgba(255, 255, 255, .025); border-color: var(--line); }
+
 .player-stage {
   position: relative;
   flex: 1;

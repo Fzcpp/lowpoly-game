@@ -54,10 +54,14 @@ site/                   生成产物，不提交
 
 - 位置：`switch/`（submodule）。语料是同级的 `games/<id>/site`，由 `switch/tools/paths.mjs` 解析成 `../games`，代码里不要写死绝对路径；独立检出时用 `SWITCH_GAMES_ROOT` 覆盖。
 - 只跑它自己的检查：`cd switch; npm ci; node --test test/*.test.js`，对拍用 `node tools/verify-game.mjs <id>`（需要静态服务：参考页取 `/games/<id>/site/`，适配产物取 `/switch/build/<id>/`；可用 `SWITCH_REF_BASE` / `SWITCH_ADAPTED_BASE` 指向同一个服务器）。
+- 总站构建调它时用 `--runtime-prefix ../src`：产物落在 `site/switch/<id>/`，运行时从同级的 `site/switch/src/` 导入。
+- `switch/verify-output/` 与 `switch/build/` 是本地对拍产物，已在 switch 仓库里忽略；不要提交。
 - 不改游戏源码：兼容能力放共享层；确实要在游戏侧改的，先记一条阻断项。
 - 改 switch 只动 `switch/` 和登记它所需的总站文件，不碰其他游戏。
 - 发布顺序：switch 子仓库 commit + push → 总站 `git add switch` bump gitlink → 提交 `main`。
-- 总站 CI 不构建 switch：它有自己的 workflow，适配产物不进 `site/`，不影响总站部署体积。
+- 总站 CI 不构建 switch 的测试；但会为声明了 `"switch": true` 的游戏生成适配版（`site/switch/<id>/` + `site/switch/src/`），并写进 `games.json` 的 `switchUrl`。
+- 播放器工具栏的 **Switch** 开关读这个字段：有适配版才能点，切换后重新载入页面，按原版 / 适配版渲染；选择记在 `localStorage` 的 `lowpoly:switch`。
+- 适配版只在游戏子仓库的 `lowpoly.json` 加 `"switch": true` 时才生成，目前是水果忍者与打砖块（其余 3D 游戏还缺 WebGL 宿主）。
 
 ## 运行与构建
 
