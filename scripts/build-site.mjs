@@ -379,6 +379,8 @@ function stageTyporaBuilds(games) {
 
   // 运行时：typora 的 src + switch 的兼容层（DOM shim / 级联 / 事件）。
   cpSync(join(TYPORA_DIR, 'src'), join(SITE_DIR, 'typora', 'src'), { recursive: true });
+  // 运行时长度的解析表（请求侧要用它把 vh/vw 解成 px）。
+  cpSync(join(TYPORA_DIR, 'runtime'), join(SITE_DIR, 'typora', 'runtime'), { recursive: true });
   copyFileSync(wasm, join(SITE_DIR, 'typora', 'layout_kernel.wasm'));
   // switch 适配版可能没开，但兼容层仍要在这里落一份。
   if (!existsSync(join(SITE_DIR, 'switch', 'src'))) {
