@@ -31,3 +31,6 @@
 [submodule "games/switch-lab"]
 	path = games/switch-lab
 	url = https://github.com/Fzcpp/switch-lab.git
+[submodule "typora"]
+	path = typora
+	url = https://github.com/Fzcpp/typora.git
