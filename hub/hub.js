@@ -39,7 +39,8 @@
 
   const RECENT_KEY = 'lowpoly:recent';
   const RECENT_TAG = '__recent';
-  // 玩家选择用哪一份渲染：原版（false）还是 switch 适配版（true）。
+  // 玩家选择用哪一份渲染：原版（false）还是适配版（true）。字段名沿用 switchUrl：
+  // switch 引擎已废弃，产物将来由 typora 生成，总站不必跟着改名。
   const SWITCH_KEY = 'lowpoly:switch';
 
   const state = {
@@ -139,10 +140,10 @@
     playerSwitch.disabled = !available;
     playerSwitch.setAttribute('aria-pressed', String(active));
     const text = !available
-      ? '这款游戏还没有 Switch 适配版'
+      ? '这款游戏还没有 Typora 适配版'
       : active
-        ? '正在使用 Switch 适配版 · 点击切回原版'
-        : '使用 Switch 适配版 · 点击切换';
+        ? '正在使用 Typora 适配版 · 点击切回原版'
+        : '使用 Typora 适配版 · 点击切换';
     playerSwitch.title = text;
     playerSwitch.setAttribute('aria-label', text);
     playerSwitch.classList.toggle('is-on', active);
@@ -151,7 +152,7 @@
   function toggleSwitchAdapter() {
     if (!state.current) return;
     if (!state.current.switchUrl) {
-      showToast('这款游戏还没有 Switch 适配版');
+      showToast('这款游戏还没有 Typora 适配版');
       return;
     }
     state.switchOn = !state.switchOn;
