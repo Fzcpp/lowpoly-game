@@ -35,6 +35,8 @@ const GAMES_DIR = join(ROOT, 'games');
 const HUB_DIR = join(ROOT, 'hub');
 // switch 适配框架（子仓库）：只读取它的构建工具，产物写到 site/switch/。
 const SWITCH_DIR = join(ROOT, 'switch');
+// typora 引擎：布局走 Rust 内核、绘制走 WebGL2；产物写到 site/typora/。
+const TYPORA_DIR = join(ROOT, 'typora');
 const SITE_DIR = join(ROOT, 'site');
 
 const argv = process.argv.slice(2);
@@ -156,6 +158,8 @@ function loadManifest(dirName) {
     build: raw.build,
     // 是否生成 switch 适配版（site/switch/<id>/），由子仓库的 lowpoly.json 决定。
     switch: raw.switch === true,
+    // typora 适配版（Rust 内核 + WebGL2）。独立于 switch：同一款游戏可以两者都开。
+    typora: raw.typora === true,
     gameDir,
   };
 
@@ -348,6 +352,60 @@ function stageSwitchBuilds(games) {
   }
 }
 
+/**
+ * 给勾选了 "typora": true 的游戏生成 typora 适配版，输出到 site/typora/<id>/。
+ *
+ * 与 switch 适配版同构：编译产物仍由 switch 的编译器产出（HTML/CSS → compiled.json），
+ * 差别是引导脚本换成 typora 的——布局用 Rust 内核、绘制用 WebGL2。
+ * 内核是预先编译好的 wasm（typora/layout-kernel/dist/），CI 不需要 Rust 工具链。
+ */
+function stageTyporaBuilds(games) {
+  if (skipSwitch) return;
+  const wanted = games.filter((game) => game.typora === true);
+  if (!wanted.length) return;
+  if (!existsSync(join(TYPORA_DIR, 'tools', 'build-game.mjs'))) {
+    warn('typora/ 子模块没有初始化：跳过 typora 适配版（git submodule update --init）');
+    return;
+  }
+  if (!existsSync(join(SWITCH_DIR, 'node_modules'))) {
+    warn('switch/ 依赖未安装：跳过 typora 适配版（cd switch && npm ci）');
+    return;
+  }
+  const wasm = join(TYPORA_DIR, 'layout-kernel', 'dist', 'layout_kernel.wasm');
+  if (!existsSync(wasm)) {
+    warn('typora 内核 wasm 缺失：跳过 typora 适配版（layout-kernel/dist/layout_kernel.wasm）');
+    return;
+  }
+
+  // 运行时：typora 的 src + switch 的兼容层（DOM shim / 级联 / 事件）。
+  cpSync(join(TYPORA_DIR, 'src'), join(SITE_DIR, 'typora', 'src'), { recursive: true });
+  copyFileSync(wasm, join(SITE_DIR, 'typora', 'layout_kernel.wasm'));
+  // switch 适配版可能没开，但兼容层仍要在这里落一份。
+  if (!existsSync(join(SITE_DIR, 'switch', 'src'))) {
+    cpSync(join(SWITCH_DIR, 'src'), join(SITE_DIR, 'switch', 'src'), { recursive: true });
+  }
+
+  for (const game of wanted) {
+    log(`\n${cyan('▶')} typora 适配 · ${game.id}`);
+    const target = join(SITE_DIR, 'typora', game.id);
+    const result = spawnSync(process.execPath, [
+      join(TYPORA_DIR, 'tools', 'build-game.mjs'),
+      game.id,
+      '--src', join(GAMES_DIR, game.id, 'site'),
+      '--out', target,
+      // 页面与 site/typora/src、site/switch/src 平级。
+      '--runtime-prefix', '../src',
+      '--compat-prefix', '../../switch/src',
+      '--wasm', '../layout_kernel.wasm'
+    ], { cwd: TYPORA_DIR, stdio: 'inherit', env: process.env });
+    if (result.status !== 0) {
+      warn(`typora 适配构建失败：${game.id}（该游戏不显示 Typora 开关）`);
+      continue;
+    }
+    game.typoraUrl = `typora/${game.id}/index.html`;
+  }
+}
+
 function main() {
   if (!existsSync(GAMES_DIR)) fail('games/ 目录不存在');
   if (!checkOnly) {
@@ -431,6 +489,7 @@ function main() {
 
   if (!checkOnly) {
     stageSwitchBuilds(staged.map((entry) => entry.game));
+  stageTyporaBuilds(staged.map((entry) => entry.game));
 
     const games = staged
       .map(({ game, bytes, gzipBytes, cover }) => ({
@@ -444,6 +503,8 @@ function main() {
         url: game.status === 'coming-soon' ? null : `games/${game.id}/${game.entry}`,
         // switch 适配版地址；没有适配版时为 null，播放器据此禁用开关。
         switchUrl: game.switchUrl || null,
+        // typora 适配版地址；没有适配版时为 null，播放器据此禁用 Typora 开关。
+        typoraUrl: game.typoraUrl || null,
         cover,
         accent: game.accent,
         featured: game.featured,

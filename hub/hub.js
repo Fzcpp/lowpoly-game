@@ -74,10 +74,19 @@
     }
   }
 
-  /** 当前游戏实际要加载的地址：开了 Switch 且这款有适配版才走适配版。 */
+  /**
+   * 适配版地址：优先 typora（Rust 内核 + WebGL2），没有 typora 产物时才退回 switch 的旧产物。
+   * 关掉开关就是原版页面。
+   */
+  function adapterUrl(game) {
+    if (!game) return null;
+    return game.typoraUrl || game.switchUrl || null;
+  }
+
+  /** 当前游戏实际要加载的地址：开了 Typora 且这款有适配版才走适配版。 */
   function gameUrl(game) {
     if (!game) return '';
-    return state.switchOn && game.switchUrl ? game.switchUrl : game.url;
+    return state.switchOn && adapterUrl(game) ? adapterUrl(game) : game.url;
   }
 
   function showToast(message) {
@@ -135,7 +144,7 @@
   }
 
   function updateSwitchButton() {
-    const available = Boolean(state.current && state.current.switchUrl);
+    const available = Boolean(adapterUrl(state.current));
     const active = available && state.switchOn;
     playerSwitch.disabled = !available;
     playerSwitch.setAttribute('aria-pressed', String(active));
@@ -151,7 +160,7 @@
 
   function toggleSwitchAdapter() {
     if (!state.current) return;
-    if (!state.current.switchUrl) {
+    if (!adapterUrl(state.current)) {
       showToast('这款游戏还没有 Typora 适配版');
       return;
     }
