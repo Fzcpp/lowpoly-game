@@ -10,7 +10,7 @@
 > - 悬浮效率修复：typora `5e46f9b` —— 纯绘制类（hover/active）切换不再把整树的 layout 标脏，只有命中含几何属性的规则才重排。实测 hover 到出帧从约 17ms 降到 2.4ms（原版样式生效约 0.6ms），`frame-budget` 点击中位 13.5ms；新增 `compat/test/dirty-layout.test.js` 守住“纯绘制不重排、布局类仍重排”。
 > - 绘制清单复用：typora `c0bca18` —— 静态 UI 的 items/textPlan/glyph quads 跨帧缓存，只有树里出现脏标记才重新收集。羊了个羊首页（415 节点 + 全屏 3D canvas）帧回调中位从 9.6ms 降到 **2.5ms**、p90 3.8ms，hover 到出帧 2.2ms；判定集 97/97、页面差 0.48% 不变。
 > - 布局修复：typora `8a2e992` —— Rust 内核 `layout_absolute` 在「只给 bottom、高度由内容决定」时先把元素顶到 bottom 位置再按内容往下长，导致羊了个羊左侧工具栏下移约 248px、底部卡槽下移 77px 并被截断。改为先在临时 y 上量出真实高度再按底边对齐。新增 98 号判定用例 `bottom-anchored-auto-height` 与 `test/bottom-anchor.test.mjs`（修复前 FAIL：下沿 366 应为 276），判定集 98/98、运行时表 97/98（已知 2px）。内核 wasm 已重建并随源码一起提交。
-> - 进度条圆角：typora `02f6c14` 新增 99 号判定用例 `progress-track-radius`（`border-radius:6px` 的 6px 高轨道 + `overflow:hidden` + 40% 填充），用原版 Chrome golden 对拍 **PASS**，等价机制已覆盖。当前构建下进度条区域与原版像素差约 0.14%（菜单态）/1.5%（游戏态，主要来自文字），没有可复现的圆角渲染缺陷；若用户仍看到差异，需要具体视口/状态或放大截图再定位。判定集 99/99、运行时表 98/99（已知 2px）。
+> - 进度条圆角：typora `02f6c14` 新增 99 号判定用例；`f2b4e45` 修复并强化该用例（30px 高轨道 + `border-radius:40px` + `overflow:hidden`，黑底白条）。根因是 `renderer.js:radiusOf` 把圆角半径按 x/y **分别**钳到半宽/半高，Chrome 是按同一比例缩放全部半径；于是短边上的半圆被画成半椭圆。修复前 99 号 FAIL（paint 0.03%、连通块 50px、rects 4/4），修复后 PASS（paint 0.00%、连通块 0）。判定集 99/99、运行时表 98/99（已知 2px）。
 > - 遗留：本节下面的旧内容仅作历史参考；`docs/HANDOFF.md` 的 §7 PAT 轮换仍未完成；`games/{sheep-sheep,brick-breaker,fruit-ninja}` 的 `lowpoly.json` 里 `"switch": true` 的清理留在本地工作区（未提交、不影响线上，因为构建已忽略该字段）。
 
 > 给下一个会话看。读完这一份就能接着干，不需要重新测量。
