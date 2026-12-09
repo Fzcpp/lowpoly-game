@@ -8,6 +8,7 @@
 > - 线上 `games.json` 无 `switchUrl`，三款游戏有 `typoraUrl`；页面加载 `/typora/compat/src/*`，不再请求 `/switch/*`。
 > - 验收读数：`npm test` 8/8、判定集 97/97、运行时表 96/97（已知 `grid-row-span` 2px）、hover PASS、页面差 0.36%/0.48%、帧预算 PASS、视口自适应 PASS。模拟 `SWITCH_DIR` 不存在时门仍全绿。
 > - 悬浮效率修复：typora `5e46f9b` —— 纯绘制类（hover/active）切换不再把整树的 layout 标脏，只有命中含几何属性的规则才重排。实测 hover 到出帧从约 17ms 降到 2.4ms（原版样式生效约 0.6ms），`frame-budget` 点击中位 13.5ms；新增 `compat/test/dirty-layout.test.js` 守住“纯绘制不重排、布局类仍重排”。
+> - 绘制清单复用：typora `c0bca18` —— 静态 UI 的 items/textPlan/glyph quads 跨帧缓存，只有树里出现脏标记才重新收集。羊了个羊首页（415 节点 + 全屏 3D canvas）帧回调中位从 9.6ms 降到 **2.5ms**、p90 3.8ms，hover 到出帧 2.2ms；判定集 97/97、页面差 0.48% 不变。
 > - 遗留：本节下面的旧内容仅作历史参考；`docs/HANDOFF.md` 的 §7 PAT 轮换仍未完成；`games/{sheep-sheep,brick-breaker,fruit-ninja}` 的 `lowpoly.json` 里 `"switch": true` 与 `games/switch-lab` 的路径改动留在本地工作区（未提交、不影响线上，因为构建已忽略该字段）。
 
 > 给下一个会话看。读完这一份就能接着干，不需要重新测量。
