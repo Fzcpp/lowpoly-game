@@ -1,5 +1,14 @@
 # 交接文档 · typora 引擎（2026-12-09 · 第二轮）
 
+> **终态更新（2026-12-09 晚）**：本文档下面章节记录的是迁移**进行中**的状态；迁移现已完成并上线，最新状态见本节。
+>
+> - typora `fbcc834`：自带 `compat/`（编译器 + 19 个运行时文件）、`conformance/`（97 例）、`package.json` 依赖与锁文件、`compat/test/cascade-runtime.test.js`、`tools/reference.mjs`；所有工具不再读 `switch/`。已推送。
+> - 总站 `eaea160`：构建/CI/hub/schema/docs 改指向 typora，gitlink bump 到 `fbcc834`；CI run `48288855690` success。
+> - 总站 `f9d4c2d`：摘掉 `switch` 子模块并删掉 `.gitmodules` 条目；CI run `48289409152` success。GitHub 仓库 `Fzcpp/switch` 已删除（404），删除前已确认 typora 远端有 `compat/` 与 `conformance/`、`switch` 本地提交全部推送。
+> - 线上 `games.json` 无 `switchUrl`，三款游戏有 `typoraUrl`；页面加载 `/typora/compat/src/*`，不再请求 `/switch/*`。
+> - 验收读数：`npm test` 8/8、判定集 97/97、运行时表 96/97（已知 `grid-row-span` 2px）、hover PASS、页面差 0.36%/0.48%、帧预算 PASS、视口自适应 PASS。模拟 `SWITCH_DIR` 不存在时门仍全绿。
+> - 遗留：本节下面的旧内容仅作历史参考；`docs/HANDOFF.md` 的 §7 PAT 轮换仍未完成；`games/{sheep-sheep,brick-breaker,fruit-ninja}` 的 `lowpoly.json` 里 `"switch": true` 与 `games/switch-lab` 的路径改动留在本地工作区（未提交、不影响线上，因为构建已忽略该字段）。
+
 > 给下一个会话看。读完这一份就能接着干，不需要重新测量。
 > 位置：`docs/HANDOFF.md`（总站仓库）。判定集与待办机制的细节在 `typora/conformance/pending/README.md`（迁移后已搬进 typora）。
 
