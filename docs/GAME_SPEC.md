@@ -75,6 +75,8 @@ lowpoly-game/
 | `repo` | string | 可选，游戏仓库链接 |
 | `output` | string | 可选，构建产物目录，默认 `site`，必须位于游戏仓库内 |
 | `build` | object / false | 可选，覆盖默认构建命令；`false` 表示纯静态、无需构建 |
+| `switch` | boolean | 可选，生成 v1 适配版（`site/switch/<id>/`），写进 `games.json` 的 `switchUrl` |
+| `typora` | boolean | 可选，生成 v2 适配版（`site/typora/<id>/`，Rust 内核 + WebGL2），写进 `typoraUrl`；总站工具栏的 **Typora** 按钮优先用它 |
 
 ### 构建字段
 

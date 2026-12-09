@@ -8,7 +8,8 @@
 
 - 线上地址：<https://fzcpp.github.io/lowpoly-game/>
 - 仓库地址：<https://github.com/Fzcpp/lowpoly-game>
-- 适配框架：<https://github.com/Fzcpp/switch>（挂在 `switch/`，把同一份原版站点编译成无 DOM 运行时）
+- 适配框架 v1：<https://github.com/Fzcpp/switch>（挂在 `switch/`，把同一份原版站点编译成无 DOM 运行时）
+- 适配框架 v2：<https://github.com/Fzcpp/typora>（挂在 `typora/`，Rust 布局内核 + WebGL2；总站工具栏的 **Typora** 按钮切它）
 
 ## 现有游戏
 
@@ -23,7 +24,7 @@
 | 天天过马路 3D | [Fzcpp/crossy-road](https://github.com/Fzcpp/crossy-road) | 可玩 | Crossy Road 低多边形复刻，无尽跳跃、车流河流、8 名角色收集 |
 | 皇室战争 3D | [Fzcpp/clash-royale](https://github.com/Fzcpp/clash-royale) | 可玩 | 非官方低模卡牌塔防复刻，八卡圣水循环、双塔与国王塔、三档 AI、完整加时赛 |
 
-## 适配框架 switch
+## 适配框架 switch / typora
 
 `switch/` 是本仓库的子模块，目标是把 `games/<id>/site` 里的原版 HTML/CSS/JS 直接跑在没有 DOM 的宿主上（先浏览器 canvas，再微信小游戏），而不是改写游戏源码。
 
@@ -35,6 +36,17 @@ node tools/verify-game.mjs brick-breaker   # 构建 + 与参考页对拍
 ```
 
 对拍需要一个静态服务器：参考页用 `/games/<id>/site/`，适配产物用 `/switch/build/<id>/`，默认地址可用 `SWITCH_REF_BASE`、`SWITCH_ADAPTED_BASE` 覆盖。switch 有自己的 CI，总站构建不会碰它。
+
+`typora/` 是 v2：布局换成 Rust 内核（`layout-kernel/`，编译成 wasm）、绘制换成 WebGL2，兼容层仍复用 `switch/src`。已在羊了个羊、打砖块、水果忍者三款上线，页面级像素差（1440×900）分别是 0.36% / 1.89% / 11.86%。
+
+```powershell
+cd typora
+node tools/conformance-typora.mjs     # 判定集结论（97/97）
+node tools/frame-budget.mjs           # 帧预算门
+node tools/viewport-adapt.mjs         # 视口自适应门（多尺寸 + 真实 resize）
+```
+
+改 `typora/layout-kernel/` 后必须重建 wasm 并一起提交；判定语料在 `switch/conformance/`（编号只追加，未登记用例会被 runner 拒绝）。详见 `typora/README.md` 与根目录 `AGENTS.md` 的「typora 引擎」一节。
 
 ## 本地运行
 
