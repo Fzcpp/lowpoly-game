@@ -39,8 +39,8 @@
 
   const RECENT_KEY = 'lowpoly:recent';
   const RECENT_TAG = '__recent';
-  // 玩家选择用哪一份渲染：原版（false）还是适配版（true）。字段名沿用 switchUrl：
-  // switch 引擎已废弃，产物将来由 typora 生成，总站不必跟着改名。
+  // 玩家选择用哪一份渲染：原版（false）还是适配版（true）。localStorage 键沿用旧名，
+  // 改名会丢掉玩家已有偏好；它现在只控制 typora 适配版。
   const SWITCH_KEY = 'lowpoly:switch';
 
   const state = {
@@ -75,12 +75,11 @@
   }
 
   /**
-   * 适配版地址：优先 typora（Rust 内核 + WebGL2），没有 typora 产物时才退回 switch 的旧产物。
-   * 关掉开关就是原版页面。
+   * 适配版地址：typora（Rust 内核 + WebGL2）。关掉开关就是原版页面。
    */
   function adapterUrl(game) {
     if (!game) return null;
-    return game.typoraUrl || game.switchUrl || null;
+    return game.typoraUrl || null;
   }
 
   /** 当前游戏实际要加载的地址：开了 Typora 且这款有适配版才走适配版。 */

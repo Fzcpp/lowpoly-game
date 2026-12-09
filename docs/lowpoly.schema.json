@@ -75,10 +75,6 @@
       "type": "string",
       "pattern": "^[^/].*$"
     },
-    "switch": {
-      "type": "boolean",
-      "description": "为 true 时总站构建会额外生成 switch 适配版（site/switch/<id>/），玩家可在播放器工具栏切换。"
-    },
     "typora": {
       "type": "boolean",
       "description": "为 true 时总站构建会额外生成 typora 适配版（site/typora/<id>/，Rust 布局内核 + WebGL2）；播放器工具栏的 Typora 按钮优先用它。"

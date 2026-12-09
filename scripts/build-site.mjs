@@ -11,7 +11,6 @@
  *   --install                         即使本地已有 node_modules 也执行安装
  *   --only=boxhead[,other]            只处理指定游戏
  *   --quiet                           少输出
- *   --skip-switch                     不生成 switch 适配版（site/switch/<id>/）
  */
 
 import { createHash } from 'node:crypto';
@@ -33,9 +32,7 @@ import { gzipSync } from 'node:zlib';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const GAMES_DIR = join(ROOT, 'games');
 const HUB_DIR = join(ROOT, 'hub');
-// switch 适配框架（子仓库）：只读取它的构建工具，产物写到 site/switch/。
-const SWITCH_DIR = join(ROOT, 'switch');
-// typora 引擎：布局走 Rust 内核、绘制走 WebGL2；产物写到 site/typora/。
+// typora 引擎：自带兼容层、Rust 布局内核与 WebGL2 渲染；产物写到 site/typora/。
 const TYPORA_DIR = join(ROOT, 'typora');
 const SITE_DIR = join(ROOT, 'site');
 
@@ -49,7 +46,6 @@ const skipGameBuild = flags.has('--skip-game-build') || flags.has('--skip-build'
 const checkOnly = flags.has('--check-only');
 const forceInstall = flags.has('--install');
 const quiet = flags.has('--quiet');
-const skipSwitch = flags.has('--skip-switch');
 
 const ID_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const STATUSES = new Set(['playable', 'wip', 'coming-soon']);
@@ -156,9 +152,7 @@ function loadManifest(dirName) {
     repo: raw.repo == null ? '' : requireString(raw.repo, `games/${dirName}: repo`, { max: 300 }),
     output: raw.output == null ? null : safeRelative(raw.output, `games/${dirName}: output`),
     build: raw.build,
-    // 是否生成 switch 适配版（site/switch/<id>/），由子仓库的 lowpoly.json 决定。
-    switch: raw.switch === true,
-    // typora 适配版（Rust 内核 + WebGL2）。独立于 switch：同一款游戏可以两者都开。
+    // typora 适配版（Rust 内核 + WebGL2），由子仓库的 lowpoly.json 决定。
     typora: raw.typora === true,
     gameDir,
   };
@@ -311,64 +305,20 @@ function copyHub() {
 }
 
 /**
- * 给勾选了 "switch": true 的游戏生成适配版，输出到 site/switch/<id>/。
+ * 给勾选了 "typora": true 的游戏生成适配版，输出到 site/typora/<id>/。
  *
- * 只有 switch/ 里装好依赖（npm ci）才会执行；缺依赖时降级为「没有适配版」，
- * 播放器里的 Switch 开关会保持禁用，不影响总站其它部分。
- */
-function stageSwitchBuilds(games) {
-  if (skipSwitch) return;
-  const wanted = games.filter((game) => game.switch === true);
-  if (!wanted.length) return;
-  if (!existsSync(join(SWITCH_DIR, 'tools', 'build-game.mjs'))) {
-    warn('switch/ 子模块没有初始化：跳过适配版（git submodule update --init）');
-    return;
-  }
-  if (!existsSync(join(SWITCH_DIR, 'node_modules'))) {
-    warn('switch/ 依赖未安装：跳过适配版（cd switch && npm ci）');
-    return;
-  }
-
-  let runtimeCopied = false;
-  for (const game of wanted) {
-    log(`\n${cyan('▶')} switch 适配 · ${game.id}`);
-    const target = join(SITE_DIR, 'switch', game.id);
-    const result = spawnSync(process.execPath, [
-      join(SWITCH_DIR, 'tools', 'build-game.mjs'),
-      game.id,
-      '--out', target,
-      // 适配产物与 site/switch/src/ 同级，运行时就从这个前缀导入。
-      '--runtime-prefix', '../src',
-    ], { cwd: SWITCH_DIR, stdio: 'inherit', env: process.env });
-    if (result.status !== 0) {
-      warn(`switch 适配构建失败：${game.id}（该游戏不显示 Switch 开关）`);
-      continue;
-    }
-    if (!runtimeCopied) {
-      cpSync(join(SWITCH_DIR, 'src'), join(SITE_DIR, 'switch', 'src'), { recursive: true });
-      runtimeCopied = true;
-    }
-    game.switchUrl = `switch/${game.id}/index.html`;
-  }
-}
-
-/**
- * 给勾选了 "typora": true 的游戏生成 typora 适配版，输出到 site/typora/<id>/。
- *
- * 与 switch 适配版同构：编译产物仍由 switch 的编译器产出（HTML/CSS → compiled.json），
- * 差别是引导脚本换成 typora 的——布局用 Rust 内核、绘制用 WebGL2。
- * 内核是预先编译好的 wasm（typora/layout-kernel/dist/），CI 不需要 Rust 工具链。
+ * 编译器、兼容层、判定语料都在 typora 子仓库里；内核是预先编译好的 wasm
+ * （typora/layout-kernel/dist/），CI 不需要 Rust 工具链。
  */
 function stageTyporaBuilds(games) {
-  if (skipSwitch) return;
   const wanted = games.filter((game) => game.typora === true);
   if (!wanted.length) return;
   if (!existsSync(join(TYPORA_DIR, 'tools', 'build-game.mjs'))) {
     warn('typora/ 子模块没有初始化：跳过 typora 适配版（git submodule update --init）');
     return;
   }
-  if (!existsSync(join(SWITCH_DIR, 'node_modules'))) {
-    warn('switch/ 依赖未安装：跳过 typora 适配版（cd switch && npm ci）');
+  if (!existsSync(join(TYPORA_DIR, 'node_modules'))) {
+    warn('typora/ 依赖未安装：跳过 typora 适配版（cd typora && npm ci）');
     return;
   }
   const wasm = join(TYPORA_DIR, 'layout-kernel', 'dist', 'layout_kernel.wasm');
@@ -377,15 +327,12 @@ function stageTyporaBuilds(games) {
     return;
   }
 
-  // 运行时：typora 的 src + switch 的兼容层（DOM shim / 级联 / 事件）。
+  // 页面运行时：typora 的 src + 自带兼容层（DOM shim / 级联 / 事件）。
   cpSync(join(TYPORA_DIR, 'src'), join(SITE_DIR, 'typora', 'src'), { recursive: true });
+  cpSync(join(TYPORA_DIR, 'compat', 'src'), join(SITE_DIR, 'typora', 'compat', 'src'), { recursive: true });
   // 运行时长度的解析表（请求侧要用它把 vh/vw 解成 px）。
   cpSync(join(TYPORA_DIR, 'runtime'), join(SITE_DIR, 'typora', 'runtime'), { recursive: true });
   copyFileSync(wasm, join(SITE_DIR, 'typora', 'layout_kernel.wasm'));
-  // switch 适配版可能没开，但兼容层仍要在这里落一份。
-  if (!existsSync(join(SITE_DIR, 'switch', 'src'))) {
-    cpSync(join(SWITCH_DIR, 'src'), join(SITE_DIR, 'switch', 'src'), { recursive: true });
-  }
 
   for (const game of wanted) {
     log(`\n${cyan('▶')} typora 适配 · ${game.id}`);
@@ -395,9 +342,9 @@ function stageTyporaBuilds(games) {
       game.id,
       '--src', join(GAMES_DIR, game.id, 'site'),
       '--out', target,
-      // 页面与 site/typora/src、site/switch/src 平级。
+      // 页面在 site/typora/<id>/，运行时与兼容层分别在 site/typora/src 与 site/typora/compat/src。
       '--runtime-prefix', '../src',
-      '--compat-prefix', '../../switch/src',
+      '--compat-prefix', '../compat/src',
       '--wasm', '../layout_kernel.wasm'
     ], { cwd: TYPORA_DIR, stdio: 'inherit', env: process.env });
     if (result.status !== 0) {
@@ -490,8 +437,7 @@ function main() {
   }
 
   if (!checkOnly) {
-    stageSwitchBuilds(staged.map((entry) => entry.game));
-  stageTyporaBuilds(staged.map((entry) => entry.game));
+    stageTyporaBuilds(staged.map((entry) => entry.game));
 
     const games = staged
       .map(({ game, bytes, gzipBytes, cover }) => ({
@@ -503,8 +449,6 @@ function main() {
         status: game.status,
         entry: game.entry,
         url: game.status === 'coming-soon' ? null : `games/${game.id}/${game.entry}`,
-        // switch 适配版地址；没有适配版时为 null，播放器据此禁用开关。
-        switchUrl: game.switchUrl || null,
         // typora 适配版地址；没有适配版时为 null，播放器据此禁用 Typora 开关。
         typoraUrl: game.typoraUrl || null,
         cover,

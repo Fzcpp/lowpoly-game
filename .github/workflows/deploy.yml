@@ -31,12 +31,12 @@ jobs:
           cache: npm
           cache-dependency-path: |
             games/*/package-lock.json
-            switch/package-lock.json
+            typora/package-lock.json
 
-      # switch 适配版需要 esbuild 等构建依赖；playwright 只在本地对拍时用得到，
+      # typora 适配版需要 esbuild 等构建依赖；playwright 只在本地对拍时用得到，
       # CI 不下载浏览器。
-      - name: Install switch framework deps
-        run: npm ci --prefix switch
+      - name: Install typora engine deps
+        run: npm ci --prefix typora
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
 
