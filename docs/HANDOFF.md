@@ -65,7 +65,7 @@
 
 `switch` 现在只提供三样东西给 typora 用：**兼容层源码**（`switch/src`，8 个运行时模块 + 构建期编译器）、**判定语料**（`switch/conformance`，97 例）、**编译工具**（`switch/tools/build-game.mjs`）。typora 自己的 `src/` 只有 10 个文件（GL 渲染 + Rust 后端 + 页面宿主），**不含**上面任何一样。所以必须先搬。
 
-### 2.2 已搬完（typora `009035f`，已提交、未推送）
+### 2.2 已搬完（typora `009035f`，已提交、已推送）
 
 | switch | typora | 状态 |
 | --- | --- | --- |
@@ -153,7 +153,7 @@
 
 #### I. 摘子模块、删远端仓库（**不可逆，需要用户明确点头**）
 
-1. 迁移全部验证通过后，先推 typora 与（如果还要留）switch。
+1. 迁移全部验证通过后，两个子仓库的提交都已在远端（typora `009035f`、switch `0bb4c7e`），可以直接摘子模块。
 2. 总站：`git rm --cached switch`、改 `.gitmodules`、删本地 `switch/` 目录、提交并推送 —— **这一步是总站改动，会触发 CI**，按纪律要用户点名发布节点。
 3. 删 GitHub 仓库 `Fzcpp/switch`：**不可逆**，且令牌需要 Administration 权限。删之前确认 typora 的 `compat/`、`conformance/` 已经在远端。
 
