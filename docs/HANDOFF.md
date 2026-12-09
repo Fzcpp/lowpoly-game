@@ -1,153 +1,251 @@
-# 交接文档 · typora 引擎（2026-12-09）
+# 交接文档 · typora 引擎（2026-12-09 · 第二轮）
 
 > 给下一个会话看。读完这一份就能接着干，不需要重新测量。
-> 位置：`docs/HANDOFF.md`（总站仓库）。判定集与待办机制的细节在 `switch/conformance/pending/README.md`。
+> 位置：`docs/HANDOFF.md`（总站仓库）。判定集与待办机制的细节在 `typora/conformance/pending/README.md`（迁移后已搬进 typora）。
 
 ## 0. 一句话现状
 
-三款游戏已接入 typora（羊了个羊 / 打砖块 / 水果忍者），总站工具栏的 **Typora** 按钮可切换；
-页面级像素差在 1440×900 下是 **0.36% / 1.89% / 11.86%**，判定集 **97/97**，四道门全绿，线上 CI success。
+两件事并行：
 
-| 仓库 | HEAD | 同步 | 工作区 |
+1. **羊了个羊「开始闯关」按钮悬浮无反应** —— 已定位**两个独立根因**并修好，提交在 typora `c0a6f8d` 与 switch `0bb4c7e`，**都还没推送**。
+2. **用户决定删掉 switch（v1 中间版本）**，先把它的兼容层与判定集搬进 typora —— **搬了一半**：源码已复制过来，但 13 个工具、总站构建、switch-lab 还没改指向，**现在跑任何 typora 门都还依赖 switch 仓库存在**。
+
+### 0.1 仓库状态（★ 未推送的提交是本轮最容易丢的东西）
+
+| 仓库 | HEAD | 与远端 | 工作区 |
 | --- | --- | --- | --- |
-| 总站 | `689a5c6` | 与远端一致 | 只有其它会话的 `games/*`（不要提交） |
-| switch | `a68d461` | 与远端一致 | 干净 |
-| typora | `de759e0` | 与远端一致 | 干净 |
+| 总站 | `c3f2021` | 一致 | 只有其它会话的 `games/*`（**不要提交**） |
+| typora | `009035f` | **领先 2 个提交（未推送）** | 干净 |
+| switch | `0bb4c7e` | **领先 41 个提交（全部未推送）** | 干净 |
 
-## 1. 立刻要做的三件事（按优先级）
+- switch 那 41 个未推送提交里的**内容**（兼容层、97 例判定集、编译器改进、级联修复）**已经复制进 `typora/compat` 与 `typora/conformance`**，所以删 GitHub 仓库不会丢代码；但仓库历史会随之消失（用户已同意删）。
+- typora `c0a6f8d`、`009035f` 与 switch `0bb4c7e` 必须先推送再摘子模块 —— 总站 CI 按 gitlink 取子仓库提交，gitlink 指向远端不存在的提交会让**整个部署失败**。
+- 已推送的历史：typora `3a72c92`（外阴影三次盒式）、switch-lab 数据 `b7894ec`、总站 `c3f2021`（含 CI run 48266580082 success、线上看板 97/97）。
 
-### 1.1 羊了个羊：`br` 之后那行低 1px（最确定，最小）
+## 1. 本轮已完成：悬浮无反应
 
-现状（连测两次一致，页面完全静态，所以一次测量就能判定）：
+### 1.1 两个独立根因（互不相干，必须都修）
 
-- `.game-boxes` 0.2px 阈值下只剩两个节点：`p[3]/br[1]` 的 y 差 **1.00px**、`p[1]/span[1].dot` 的 y 差 **0.28px**
-- `p[3]` 自身的盒子是**对的**，所以不是容器高度问题，而是**首行 ascent/descent 的拆分**比 Chrome 大了 1px
-- 段落是 `font-size: 12px` + `line-height: normal`
-
-**已排除**：给 `br` 补 `line_metrics`（按容器 strut）——实测零效果，已回退。
-**下一步**：在 `inline_fill` 的行循环里临时打印该段每行的 `line_height` / `line_top` / 基线，与 Chrome 首行基线对比；
-若首行就低 1px，问题在 `strut_of` 对 12px + `normal` 的上下沿拆分（平台给的 `normal_line_height` 或半行距公式）。
-
-验收：`node typora/out/game-boxes.mjs --game sheep-sheep --top 3` 在 0.2px 阈值下**归零**，且 `page-diff` 从 0.50% 下降。
-
-### 1.2 打砖块：`.title-slash` 的变换与阴影绘制
-
-- 差异图显示页面几乎全黑，残留集中在标题的斜杠与「块」
-- `.title-solid`（「块」）的**盒子与 Chrome 完全一致**（x=295.9），所以它是文字外观（描边/辉光抗锯齿）差异
-- `.title-slash` 是**位移**：Chrome 的变换盒 x=237.2 宽 40.8，我们报 x=249.1 宽 20（布局盒）
-
-**方向**：`skewX(-18deg)` 与 `box-shadow: 0 0 32px` 是否真的作用在背景盒上（变换矩阵 + 阴影跟随变换），
-按**绘制**问题修，不要动布局、也不要改对照口径。
-
-### 1.3 水果忍者：`.eyebrow` 内容宽
-
-- `.eyebrow` 宽 **212.9**，Chrome **205.2**（差 7.65 ≈ 一个 `gap`）
-- 属于 `intrinsic_width` 对 `inline-flex` 的 max-content 计算多算一段
-- 它是纯盒差（无背景/边框），不影响像素，但影响父级对齐判断
-
-## 2. 当前指标（可信基线）
-
-| 游戏 | 1440×900 | 800×997 | 说明 |
-| --- | --- | --- | --- |
-| 羊了个羊 | **0.36%** | 0.50% | 完全静态，读数确定性 |
-| 打砖块 | 1.89% | 1.92% | 抖动 0.06pp |
-| 水果忍者 | **11.86%** | 13.38% | 其动画画布自身噪声 1.94% |
-
-门的当前状态（最近一次全量）：
-
-- 判定集 `conformance-typora`：**97/97**
-- 运行时表 `runtime-layout --all`：**96/97**（只差 `grid-row-span` 已知 2px）
-- 帧预算 `frame-budget`：PASS（空闲重排 0/s、空闲帧中位 ~7.9ms、点击中位 ~18.7ms，原版约 17ms）
-- 视口自适应 `viewport-adapt`：PASS（800×997 / 1440×900 / 1100×700 + 真实 resize）
-- v1 `switch/tools/conformance.mjs`：**86/97**（其余为历史已知缺口，见 `switch/conformance/known-failures.json`）
-
-## 3. 已经做完的事（本阶段，按机制）
-
-| 机制 | 落点 | 效果 |
+| | 根因 | 症状 |
 | --- | --- | --- |
-| 视口自适应：实时 `window.innerWidth/Height` + resize 重排重绘 | `typora/src/page/boot.js` | 总站里不再固定 800×997（原来右侧整片黑、3D 画布错位） |
-| 视口守卫（多尺寸 + 真实 resize，`--break` 可复现失败） | `typora/tools/viewport-adapt.mjs` | 新门，实测 `--break` FAIL 8 项 |
-| `page-diff` 等首帧再截图 | `typora/tools/page-diff.mjs` | 消除 0.00% ↔ 13.90% 的假读数 |
-| 网格跨行项：第一趟跳过 + 均摊 + 落位后跳过 | `typora/layout-kernel/src/layout.rs` | `.mode-card` 89 → **80.3**（与 Chrome 一致） |
-| 块容器里的行内级子盒按匿名块建 IFC | 同上（`block_fill`） | `.brand` 的 6.5px 归零，打砖块 8.81% → 1.64% |
-| `min/max-height` 按 box-sizing 折算（边框盒） | 同上 | 模式卡 118 → 84 |
-| flex 主轴 `margin:auto` 吸收剩余空间（§9.5）；块级 auto 居中只作用于非 flex/grid 项 | 同上 | `.progress-note` 807.6 → **685** |
-| 纯空白行内段的行盒贡献用容器 strut | 同上 | 标题行盒 108.32 → 80.64 |
-| 表单控件 fit-content 只对行内级或非 flex/grid 项 | 同上 | 块流里的 `<button>` 恢复 56px |
-| 判定用例 #94–#97 | `switch/conformance/cases/` | 97 例（`next: 98`，编号只追加） |
-| 待入册机制两条 | `switch/conformance/pending/README.md` | 匿名行内块（typora 已实现）、跨行行高 |
-| 文档全面更新 | `typora/README.md`、`switch/README.md`、`AGENTS.md`、根 `README.md`、`docs/GAME_SPEC.md`、`docs/lowpoly.schema.json` | schema 原先缺 `typora` 键，已补；`npm run check` 10/10 有效 |
+| A | 页面路径（typora）**从来没画过 `transform`**：`typora/src/page/scene.js` 一路传 `IDENTITY`，`:hover` 的位移/缩放全被忽略 | 悬浮时按钮不动、颜色不变 |
+| B | 级联层被压死：`switch/src/boot.js` 把命中的规则**摊平成内联**写进 `node.style`，运行时加的类（`.hover`）再也盖不住它 | 即使画了 transform，样式也改不了 |
 
-## 4. 方法论与纪律（血泪教训，按这个来）
+### 1.2 修法与落点
 
-1. **先验证量具，再相信读数。** 本阶段最大的坑是诊断脚本的参数解析把 `--game` 前缀加了两次，
-   `indexOf` 永远 -1 → 一直按默认值测水果忍者，把「打砖块 63px 越界」追了好几轮。
-2. **`page-diff` 必须至少两个尺寸 + 连测两次**，并确认适配页真的渲染了（`__typora.lastFrame` 存在、`texts > 0`、截图非空白）。
-   曾经一直只跑 800×997，恰好等于构建时烘焙的 `compiled.viewport`，视口不自适应的问题完全不可见。
-3. **布局正确性以盒子为主证据**：`typora/out/game-boxes.mjs`（可把阈值调到 0.2px）。像素数受动画与栅格化影响。
-4. **`out/dump-request.mjs` 的导出与运行时请求不一致**（同一页面 h1 都能差出三行）。要查请求内容，
-   用 `runtime-layout` 的 emit 路径或直接在运行时树里读。
-5. **`out/`、`site/`、`dist/` 被 .gitignore 忽略**，`tools.grep` 看不到它们；搜这些目录要用 `Select-String`。
-6. **内核改动必须走完**：改 → 重建 wasm（wasm32 + 拷 dist）→ 判定集 + 运行时表 + 页面差（两个尺寸）+ 帧预算 → 提交。
-   未验证或让指标变差的改动**整体回退**（本阶段回退过：`br` 行盒、1/64 量化、只分可长行、匿名块前的多次尝试）。
-7. **判定用例编号只追加**（`cases.json` 的 `next`），未登记用例会让 runner 退出码 2；v1 会失败的机制放 `pending/`。
+| 根因 | 落点 | 内容 |
+| --- | --- | --- |
+| A | `typora/src/page/scene.js` | `collect()` 逐级累乘父级变换矩阵；新增 `worldOf(style, geometry, parentWorld)` 用 `transformMatrix`/`transformOrigin` 求世界矩阵；每个 item 带 `transform`；`ownClip` 也带 `world` |
+| A | `typora/src/page/boot.js` | `loadCompat` 额外导入 `css/transform.js`，把 `transformMatrix`/`transformOrigin` 传给 `createScenePainter`（两处调用点都改了） |
+| B | `switch/src/boot.js` | `applyBaselineStyle` 记录 `node._bootRuleKeys`（哪些键来自规则而不是作者内联） |
+| B | `switch/src/ui/tree.js` | `resolveComputedStyle` 把规则派生键与作者内联**分开**再合并；运行时 `style.set` 会从 `_bootRuleKeys` 里删掉该键；`cloneNode` 复制这份集合 |
 
-## 5. 命令速查
+### 1.3 新增的门
+
+`typora/tools/hover-check.mjs` + 夹具 `typora/tools/fixtures/hover-state/`（`index.html` / `style.css` / `case.js`）。
+
+- 夹具里 `.mover:hover { transform: translateX(80px) }` 是**故意做大位移**的：位移小的话 0.5% 的像素阈值会把它吞掉，门就成了没牙齿的摆设（**确实发生过**：2px 位移时门照样 PASS，A 没修也过）。
+- 判据：idle ≤0.5% → hover 帧必须与 idle 不同 → hover ≤0.5% → 移开后 ≤0.5%（回到 idle）。
+- 复现旧行为的开关：把 `site/typora/src/page/boot.js` 里 `transformMatrix` 传 `null` 即可。
+
+### 1.4 证据（可复现）
+
+- 真实羊了个羊页面：typora 悬浮前后像素差 **0 → 12285 px**；原版 13328 px。
+- 回归：typora 判定集 **97/97**、runtime-layout **96/97**（1 例已知 2px）、frame-budget **PASS**、viewport-adapt **PASS**、page-diff 羊了个羊 **0.36% / 0.48%**。
+- switch 自测 **130/132**（2 例是既有失败，在干净 HEAD 工作树上复现过）。
+- ⚠️ **水果忍者 page-diff 读数漂到 14%**（基线本来就是 13.3–13.9%），**不是**本轮改动造成：同时把 `site/typora/src/page/boot.js` 的 transformMatrix 关掉、`site/switch/src/boot.js` 的 `_bootRuleKeys` 关掉，读数一样是 13.29–13.87%。别的会话在动 `games/fruit-ninja`。
+
+## 2. 进行中：switch → typora 迁移（**下一个会话的主线**）
+
+### 2.1 为什么不能直接删 switch
+
+`switch` 现在只提供三样东西给 typora 用：**兼容层源码**（`switch/src`，8 个运行时模块 + 构建期编译器）、**判定语料**（`switch/conformance`，97 例）、**编译工具**（`switch/tools/build-game.mjs`）。typora 自己的 `src/` 只有 10 个文件（GL 渲染 + Rust 后端 + 页面宿主），**不含**上面任何一样。所以必须先搬。
+
+### 2.2 已搬完（typora `009035f`，已提交、未推送）
+
+| switch | typora | 状态 |
+| --- | --- | --- |
+| `src/`（25 文件） | `compat/src/`（19 文件） | ✅ 已复制。去掉 v1 专属：`switch.js`、`runtime.js`、`platform/wx.js`、`ui/layout.js`、`ui/tween.js`、`ui/widgets.js` |
+| `tools/build-game.mjs` | `compat/tools/build-game.mjs` | ✅ 已改写：去 v1 引导脚本与 `switch-boot.js`、改用 `./paths.mjs`、`INDEX_TEMPLATE` 主体留空由调用方写引导脚本 |
+| `tools/paths.mjs` | `compat/tools/paths.mjs` | ✅ 已改写：`COMPAT_ROOT`/`TYPORA_ROOT`/`HUB_ROOT`/`GAMES_ROOT`/`BUILD_ROOT`/`VERIFY_ROOT = typora/verify-output` |
+| `conformance/`（97 例 + `cases.json` + `known-failures.json` + `pending/`） | `conformance/` | ✅ **逐字节一致**（`diff -rq` 无差异；`cases.json` 的 `next: 98`） |
+
+`compat/src` 里**没有任何裸模块名 import**（`taffy-layout` 是 `await import()` 且有兜底），所以可以直接被浏览器动态 `import()`，不需要打包。
+
+### 2.3 还差什么（照着做，顺序别乱）
+
+#### A. typora 的 13 个工具改指向
+
+统一改法：
+
+| 旧 | 新 |
+| --- | --- |
+| `path.join(project, "switch")` | `path.join(project, "compat")`（兼容层源码根） |
+| `path.join(switchDir, "conformance")` | `path.join(project, "conformance")` |
+| `path.join(switchDir, "verify-output")` | `path.join(project, "verify-output")`（`typora/.gitignore` 已忽略 `verify-output/`） |
+| `createRequire(path.join(switchDir, "package.json"))` | `createRequire(path.join(project, "package.json"))` |
+| `path.join(switchDir, "tools", "build-game.mjs")` | `path.join(project, "compat", "tools", "build-game.mjs")` |
+
+逐文件（行号是本次 grep 的结果，改完行号会漂，按变量名 `switchDir` / `SWITCH_DIR` 找更稳）：
+
+1. `typora/tools/build-game.mjs` —— 16（`switchDir`）、19（`import` 兼容层编译器）、47（用法文案）、60（默认 `--compat-prefix`）、76（写 `switch-boot.js` 的废行，可整段删）
+2. `typora/tools/build-page.mjs` —— 16、36–40（`--layout switch` 分支是 v1 专属，**整块删**）、66、74、79、89
+3. `typora/tools/conformance-typora.mjs` —— 23、26（产物目录）、44（`cases.json`）
+4. `typora/tools/golden.mjs` —— 8（注释）、17–19（`casesDir`/`require`/`cases.json`）、50
+5. `typora/tools/hover-check.mjs` —— 27–28、53、57、61、71（删 `switch-boot.js`）、75（`compatBase: "../../../switch/src"` → typora 自己的）、99（静态服务根）
+6. `typora/tools/measure-check.mjs` —— 17–18、46
+7. `typora/tools/render-golden.mjs` —— 17–18、51（参考图目录）
+8. `typora/tools/runtime-cascade.mjs` —— 21–22、51–52、59、82–83、216
+9. `typora/tools/runtime-layout.mjs` —— 22–23、58、65
+10. `typora/tools/smoke.mjs` —— 18–19
+11. `typora/tools/frame-budget.mjs` —— 31
+12. `typora/tools/page-diff.mjs` —— 19
+13. `typora/tools/viewport-adapt.mjs` —— 25
+
+顺带把注释里「switch 的…」改成「兼容层的…」：`typora/src/page/boot.js:5,56,57`、`typora/src/layout/rust-backend.js:4,35,61,67,192,197,264`、`typora/src/page/css.js:4,59,71`。
+
+#### B. `typora/package.json` 补依赖与脚本
+
+现在 typora **没有 `node_modules`**，所有工具都借 `switch/node_modules` 的 playwright/pngjs/pixelmatch/esbuild。照 `switch/package.json` 的 devDependencies 搬（`esbuild`、`pixelmatch`、`playwright`、`pngjs`；`taffy-layout` 只有在跑兼容层单测碰到 taffy 后端时才需要，`yoga-layout` 大概用不上），然后 `cd typora && npm install`。
+
+脚本建议：`check:conformance`、`check:runtime`、`check:hover`、`check:boxes` 已有、`test`（兼容层单测）、`build:game`。
+
+#### C. 兼容层单测搬过来
+
+`switch/test/*.test.js` 搬进 `typora/compat/test/`（或 `typora/test/`），import 路径改成 `../src/...`。**丢掉 v1 宿主专属的**（依赖 canvas2d 宿主 / 微信端的）。至少要保留本轮新增的 `cascade-runtime.test.js`（4 个用例：运行时类能覆盖规则值、作者内联仍然赢、运行时内联仍然赢、`!important` 赢）。
+
+#### D. 参考图（reference.png）的生产工具
+
+`typora/tools/render-golden.mjs:51` 现在读 `switch/verify-output/conformance/<id>/reference.png`。那个目录是**本地产物**（gitignore），由 v1 的 `switch/tools/verify-game.mjs` 用 Chrome 截图生成。迁移后要在 typora 侧重新产出，建议新写一个 `typora/tools/reference.mjs`：起静态服务 → Chrome 打开 `conformance/cases/<id>/index.html` → 按 `cases.json` 里的 `clicks` 序列点一遍 → 截图存 `typora/verify-output/conformance/<id>/reference.png`。
+
+> **纪律**：黄金/参考样本只能由**原版 Chrome** 生成，任何实现都不能自己产出期望值。
+
+#### E. 总站 `scripts/build-site.mjs`
+
+| 位置 | 改法 |
+| --- | --- |
+| 14、52 | `--skip-switch` 旗标删掉 |
+| 160 | `switch: raw.switch === true` 删掉（`lowpoly.json` 的 `switch` 字段作废） |
+| 319–353 | `stageSwitchBuilds()` 整个函数删掉 |
+| 362–409 | `stageTyporaBuilds()`：依赖检查从 `SWITCH_DIR/node_modules` 改成 typora 自己的 `node_modules`；复制 `TYPORA_DIR/compat/src` → `site/typora/compat/src`；`--compat-prefix` 从 `../../switch/src` 改成 `../../compat/src`（页面在 `site/typora/<id>/index.html`，兼容层在 `site/typora/compat/src`）；删掉 386–388 那段「补一份 switch/src」 |
+| 507 | `games.json` 里不再输出 `switchUrl` |
+
+#### F. `hub/hub.js`
+
+- 83 行 `game.typoraUrl || game.switchUrl` → 只留 `game.typoraUrl`。
+- 42–43 行注释：`switchUrl` 字段名沿用的说法要改。
+- 播放器工具栏的按钮标题仍是「Typora」，`lowpoly:switch` 这个 localStorage key 可保留（改名会丢用户偏好）。
+
+#### G. `games/switch-lab`
+
+- `tools/refresh.mjs`：18（`switchDir`）、43（`verify-output/conformance-typora`）、52（`verify-output/conformance`）、54（`conformance/cases`）改成 typora 路径。
+- README / 页面文案可以改成「typora-lab」（仓库名 `switch-lab` 保留也行，用户说过「switch-lab 实际上是 typora-lab」）。
+- `data/` 已经刷过（97/97），迁移后**要重刷一次**并一起提交 —— 否则总站构建会因缺 `data/report.json` 失败。
+
+#### H. 根 `AGENTS.md` / `README.md` / `docs/GAME_SPEC.md` / `docs/lowpoly.schema.json`
+
+- AGENTS.md 里「switch 适配框架」整章改成「typora 兼容层（在 typora/compat）」，删掉 `switch/` 目录条目与发布顺序里 `git add switch`。
+- `docs/lowpoly.schema.json` 里 `switch` 键作废（`typora` 键保留）。
+
+#### I. 摘子模块、删远端仓库（**不可逆，需要用户明确点头**）
+
+1. 迁移全部验证通过后，先推 typora 与（如果还要留）switch。
+2. 总站：`git rm --cached switch`、改 `.gitmodules`、删本地 `switch/` 目录、提交并推送 —— **这一步是总站改动，会触发 CI**，按纪律要用户点名发布节点。
+3. 删 GitHub 仓库 `Fzcpp/switch`：**不可逆**，且令牌需要 Administration 权限。删之前确认 typora 的 `compat/`、`conformance/` 已经在远端。
+
+### 2.4 迁移后的目录对照
+
+```text
+typora/
+  compat/src/            ← 原 switch/src（19 文件）
+  compat/tools/          ← 原 switch/tools/{build-game,paths}.mjs
+  compat/test/           ← 原 switch/test（搬一部分）
+  conformance/           ← 原 switch/conformance（97 例）
+  src/                   ← typora 自己的：GL 渲染 / Rust 后端 / 页面宿主
+  layout-kernel/         ← Rust 内核
+  tools/                 ← 13 个门与工具（改指向后不再依赖 switch）
+  verify-output/         ← 本地产物（gitignore）
+```
+
+## 3. 迁移的验收门（全部必须绿）
+
+在 `typora/` 下：
 
 ```powershell
 $env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 
-# 构建站点（改 switch / typora 源码后必须跑）
-node D:/Projects2027/lowpoly-game/scripts/build-site.mjs --only=sheep-sheep,brick-breaker,fruit-ninja
-
-# 四道门（在 typora/ 下）
-node tools/runtime-layout.mjs --all --emit-dir out/runtime
-node tools/conformance-typora.mjs
-node tools/frame-budget.mjs
-node tools/viewport-adapt.mjs
-
-# 页面差（两个尺寸都要）与盒子对照
+node tools/conformance-typora.mjs                      # 判定集，目标 97/97
+node tools/runtime-layout.mjs --all --emit-dir out/runtime   # 目标 96/97（1 例已知）
+node tools/frame-budget.mjs                             # PASS
+node tools/viewport-adapt.mjs                           # PASS
 node tools/page-diff.mjs --game sheep-sheep --width 1440 --height 900
-node tools/page-diff.mjs --game sheep-sheep
-node out/game-boxes.mjs --game sheep-sheep --top 20
+node tools/page-diff.mjs --game sheep-sheep             # 两个尺寸都要
+node tools/hover-check.mjs                              # 新门
+node --test test/*.test.js                              # 兼容层单测
+```
 
-# v1 判定集（只在改 switch 时需要）
-node D:/Projects2027/lowpoly-game/switch/tools/conformance.mjs
+然后总站（改了 `scripts/build-site.mjs` 之后）：
+
+```powershell
+node scripts/build-site.mjs --only=sheep-sheep,brick-breaker,fruit-ninja
+```
+
+检查 `site/typora/sheep-sheep/index.html`、`site/typora/compat/src/boot.js`、`site/typora/src/page/boot.js`、`site/games.json`（**不应再有 switchUrl**）都在。
+
+## 4. 命令速查（其余同上）
+
+```powershell
+# 推送子仓库（令牌只从环境变量读，绝不写进命令行或 URL）
+$env:GIT_TERMINAL_PROMPT = 0
+git -c credential.helper= -c "credential.helper=!f() { echo username=x-access-token; echo password=$env:GH_TOKEN; }; f" push origin main
 
 # 改内核后重建 wasm
 cargo build --release --target wasm32-unknown-unknown --manifest-path D:/Projects2027/lowpoly-game/typora/layout-kernel/Cargo.toml
 Copy-Item D:/Projects2027/lowpoly-game/typora/layout-kernel/target/wasm32-unknown-unknown/release/layout_kernel.wasm -Destination D:/Projects2027/lowpoly-game/typora/layout-kernel/dist/layout_kernel.wasm -Force
 ```
 
-发布顺序：子仓库 commit + push → 总站 `git add switch typora` bump → push `main` → 等 `Deploy game hub` 成功。
-注意：总站把子仓库产物复制到 `site/typora/<id>/`，bump 前必须确认子仓库已推送，否则 CI 会取不到 gitlink 指向的提交。
+## 5. 纪律与已知坑
+
+1. **令牌只从环境变量读**（`GH_TOKEN` / `GITHUB_TOKEN`，同值）。绝不写进仓库、`.env`、脚本、文档、提交信息、日志、截图、对话输出。泄露了立刻去 GitHub 吊销重发。
+2. **提交用显式 pathspec**（`git add AGENTS.md games/<id>`），不要 `git add -A` / `git commit -a` —— 总站工作区里还有别的会话的 `games/*` 改动。
+3. **迭代期不部署**：日常只提交子仓库，不 bump 总站、不推总站、不等 CI。发布节点由用户点名。
+4. **先验证量具，再相信读数。** 本阶段最大的坑是诊断脚本给 `--game` 加了两次前缀，一直按默认值测错游戏。
+5. **`page-diff` 必须至少两个尺寸 + 连测两次**，并确认适配页真的渲染了（`__typora.lastFrame` 存在、`texts > 0`、截图非空白）。曾经只跑 800×997，恰好等于构建时烘焙的 `compiled.viewport`，视口不自适应的问题完全不可见。
+6. **布局正确性以盒子为主证据**（`typora/out/game-boxes.mjs`，阈值可调到 0.2px）；像素数受动画与栅格化影响。
+7. **`out/dump-request.mjs` 的导出与运行时请求不一致**，别拿它下结论；要查请求内容用 `runtime-layout` 的 emit 路径。
+8. **`out/`、`site/`、`verify-output/`、`dist/` 被 gitignore**，搜这些目录要用 `Select-String`。
+9. **判定用例编号只追加**（`cases.json` 的 `next: 98`），未登记用例会让 runner 退出码 2；v1 还会失败的机制放 `pending/`。
+10. **内核改动必须走完**：改 → 重建 wasm（wasm32 + 拷 dist）→ 判定集 + 运行时表 + 页面差（两个尺寸）+ 帧预算 → 提交。指标变差的改动整体回退。
+11. **门要有牙齿**：像素差门在 0.5% 阈值下会吞掉小位移 —— 新门必须用大位移夹具（见 §1.3）。
 
 ## 6. 关键文件
 
 - `typora/layout-kernel/src/layout.rs` —— 布局内核（盒模型 / 块流 / flex / grid / IFC / 行盒 / 网格轨道）
-- `typora/src/page/boot.js` —— 页面运行时（视口、GL 画布、帧循环、resize）
-- `typora/src/layout/rust-backend.js` —— `buildRequest` / `applyBoxes`（请求与结果的桥）
-- `typora/src/text/measure.js` —— 文字度量与字形图集（`normalLineHeight` 在这里产生）
-- `typora/src/gl/renderer.js`、`typora/src/page/scene.js` —— WebGL2 绘制
-- `switch/conformance/cases.json` —— 用例编号表（`next: 98`）
-- `switch/conformance/pending/README.md` —— 待办机制与「为什么暂时不入册」
-- `typora/tools/` —— golden / page-diff / frame-budget / viewport-adapt / conformance-typora / runtime-layout
+- `typora/src/page/boot.js` —— 页面运行时（视口、GL 画布、帧循环、resize、兼容层加载）
+- `typora/src/page/scene.js` —— 绘制编排（含本轮新增的变换矩阵累乘）
+- `typora/src/gl/renderer.js` —— WebGL2 渲染器（本来就支持变换，是页面路径没喂给它）
+- `typora/src/layout/rust-backend.js` —— `buildRequest` / `applyBoxes`
+- `typora/src/text/measure.js` —— 文字度量与字形图集（`normalLineHeight` 在这里）
+- `typora/compat/src/boot.js` —— 兼容层启动（`_bootRuleKeys` 规则/内联分离）
+- `typora/compat/src/ui/tree.js` —— 树与级联（`resolveComputedStyle`）
+- `typora/compat/src/css/transform.js` —— 变换矩阵与原点
+- `typora/conformance/cases.json` —— 用例编号表（`next: 98`）
+- `typora/conformance/pending/README.md` —— 待办机制与「为什么暂时不入册」
+- `typora/tools/` —— golden / reference / render-golden / page-diff / frame-budget / viewport-adapt / conformance-typora / runtime-layout / hover-check
 
-## 6.5 本地诊断脚本（未提交，`typora/out/`）
+### 本地诊断脚本（未提交，`typora/out/`）
 
-`typora/out/` 被 .gitignore 忽略，里面是调试用的脚本，**同一台机器上换会话仍然可用**，但换机器就没有：
+`typora/out/` 被 gitignore，但**同一台机器换会话仍然可用**：
 
-- `game-boxes.mjs --game <id> [--top N]` —— 按路径逐节点对照 DOM `getBoundingClientRect` 与适配树 `node.layout`；
-  源码里把 `d > 1` 改成 `d > 0.2` 就能看到亚像素差异（当前默认已被改成 0.2）。
-- `probe-game.mjs --game <id>` —— 截图 + 收集页面报错 + `lastFrame`（排除「没渲染出来」的第一手段）。
-- `shot-size.mjs --game <id> --width W --height H` —— 指定尺寸截原版/适配版两张图。
-- `dump-request.mjs --game <id>` —— 导出内核请求；**注意它与运行时请求不一致**，别拿它下结论。
+- `game-boxes.mjs --game <id> [--top N]` —— 逐节点对照 DOM `getBoundingClientRect` 与适配树 `node.layout`（默认阈值已改成 0.2px）
+- `probe-game.mjs --game <id>` —— 截图 + 收集页面报错 + `lastFrame`（排除「没渲染出来」的第一手段）
+- `shot-size.mjs --game <id> --width W --height H` —— 指定尺寸截原版/适配版两张图
+- `dump-request.mjs --game <id>` —— 导出内核请求（**与运行时请求不一致**）
 
-如果在别的机器上开工，`probe-game` / `game-boxes` 这两个脚本要重新写（各约 60 行：起静态服务 → playwright 打开
-`/typora/<id>/index.html` 等 `__typora.lastFrame` → 遍历 `__typora.root` 读 `node.layout`）。
-## 7. 挂起事项（不属于本轮代码）
+换机器要重写（各约 60 行：起静态服务 → playwright 打开 `/typora/<id>/index.html` 等 `__typora.lastFrame` → 遍历 `__typora.root` 读 `node.layout`）。
 
-- **GitHub PAT 需要轮换**：曾在会话中泄露过（明文出现在输出里），一直没换。
-  在总站根目录运行 `.\scripts\set-github-token.ps1` 按提示粘贴新 PAT（建议 fine-grained，只授权 `Fzcpp` 的 Contents / Workflows）。
-- **还有 7 款没接 typora**：boxhead、metro-dash、crossy-road、clash-royale、flippy-knife、random-dice、switch-lab。
-  其中 3D 类要先解决 WebGL 宿主与游戏渲染循环的协作（现只在 2D/静态首页上验证过）。
+## 7. 挂起事项
+
+- **GitHub PAT 需要轮换**：曾在会话中泄露过（明文出现在输出里），一直没换。在总站根目录运行 `.\scripts\set-github-token.ps1` 按提示粘贴新 PAT（建议 fine-grained，只授权 `Fzcpp` 的 Contents / Workflows；删仓库还要 Administration）。
+- **还有 7 款没接 typora**：boxhead、metro-dash、crossy-road、clash-royale、flippy-knife、random-dice、switch-lab。3D 类要先解决 WebGL 宿主与游戏渲染循环的协作（现只在 2D/静态首页上验证过）。
+- 上一轮列的三条待办（羊了个羊 `br` 后那行低 1px、打砖块 `.title-slash` 变换与阴影、水果忍者 `.eyebrow` 内容宽 7.65px）在 `typora/README.md` 与 `docs/RENDER-GAPS.md` 里还有记录，**优先级低于本次迁移**。
