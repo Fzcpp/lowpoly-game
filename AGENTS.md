@@ -13,6 +13,8 @@
 - `games/crossy-road` → [Fzcpp/crossy-road](https://github.com/Fzcpp/crossy-road)（天天过马路 3D · Crossy Road 复刻）
 - `games/clash-royale` → [Fzcpp/clash-royale](https://github.com/Fzcpp/clash-royale)（皇室战争 3D · 八卡圣水卡牌对战）
 - `games/flippy-knife` → [Fzcpp/flippy-knife](https://github.com/Fzcpp/flippy-knife)（飞刀翻转 · 四模式时机挑战）
+- `games/sheep-sheep` → [Fzcpp/sheep-sheep](https://github.com/Fzcpp/sheep-sheep)（羊了个羊 3D · 叠层三消、七格卡槽、飞牌/消除/道具）
+- `games/random-dice` → [Fzcpp/random-dice](https://github.com/Fzcpp/random-dice)（随机骰子 3D · 回合制骰子对战）
 - `games/switch-lab` → [Fzcpp/switch-lab](https://github.com/Fzcpp/switch-lab)（机制判定实验室 · 判定集看板，工具页而非游戏）
 - `typora/` → [Fzcpp/typora](https://github.com/Fzcpp/typora)（适配引擎：自带兼容层 + Rust 布局内核 + WebGL2；已接入羊了个羊、打砖块、水果忍者）
 - 每个游戏自身的规则、构建和开发约束以该游戏目录的 `AGENTS.md` 为准；改某个游戏前先读那一份。
@@ -71,14 +73,24 @@ site/                   生成产物，不提交（site/typora/<id>/ 是适配�
 - 接入：游戏仓库 `lowpoly.json` 加 `"typora": true`。总站构建为它生成 `site/typora/<id>/` + `site/typora/src/` + `site/typora/compat/src/` + `site/typora/layout_kernel.wasm`，并写进 `games.json` 的 `typoraUrl`；播放器工具栏的 **Typora** 按钮据此切换。
 - 视口取实时 `window.innerWidth/Height`，窗口变化会重排重绘；不要再用构建时烘焙的 `compiled.viewport` 当默认值（那会让内嵌页面永远按构建尺寸排）。
 - 只跑它自己的门（在 `typora/` 下，`$env:CHROME` 指向本机 Chrome）：
-  - `node tools/conformance-typora.mjs` —— 判定集结论（当前 **97/97**）
-  - `node tools/runtime-layout.mjs --all --emit-dir out/runtime` —— 运行时请求回路（真字体真度量，当前 96/97）
+  - `node tools/conformance-typora.mjs` —— 判定集结论（当前 **116/116**）
+  - `node tools/runtime-layout.mjs --all --emit-dir out/runtime` —— 运行时请求回路（真字体真度量，当前 115/116，已知 `grid-row-span` 2px）
+  - `node tools/pixel-probes.mjs` —— 定点像素探针（当前 **63/63**）
   - `node tools/page-diff.mjs [--game <id>] [--width W --height H]` —— 页面级像素差；**必须至少跑两个尺寸**（曾经只跑 800×997，恰好等于构建时烘焙的尺寸，视口不自适应的问题完全不可见）
   - `node tools/frame-budget.mjs` —— 帧预算门：空闲不得重排、点击延迟要对得上原版
   - `node tools/viewport-adapt.mjs` —— 视口自适应门：多尺寸 + 真实 resize；`--break` 可复现旧行为的失败
+  - `node tools/hover-check.mjs` —— 真实鼠标悬浮逐像素门
+  - `node tools/fly-animation.mjs` —— 飞牌动画门；同时跑 `no-preference` 和 `prefers-reduced-motion: reduce`
+  - `node tools/layer-check.mjs` —— 静态段纹理与直接绘制逐像素门
+  - `node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2` —— 压力/降频门
+  - `node tools/wx-smoke.mjs <game>` —— 微信小游戏包冒烟（浏览器 mock wx；三款适配游戏都要 PASS）
+  - `npm test` —— 兼容层/动画/脏布局单测（当前 55/55）
+- 当前性能基线（1000×900，真实鼠标连点）：p99 20ms、max 21ms（原版 20/21ms）；点牌首次 5.1ms、首帧 5.3ms；空闲 CPU 0.7–0.9ms、GPU 2.4–2.8ms；首屏热启动 381–389ms。`lastFrame` 里有 `frameMs/layoutMs/paintMs/gpuMs/syncLayoutMs/collectMs/drawMs` 可直接定位。
+- 已知残差：`runtime-layout` 的 `grid-row-span` 2px；水果忍者页面对拍 3–4% 基线漂移（其画布动画自身噪声约 2%）；高 DPR、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传尚未落地。
 - 判定语料在 `typora/conformance/`；`conformance/pending/` 放「机制已确诊但还没实现」的用例（登记会让判定集变红），补齐后移进 `cases/` 并按 `next` 取号。
 - `typora/golden/` 是原版 Chrome 生成的黄金样本，任何实现都不能自己产出期望值；`typora/out/`、`typora/verify-output/` 是本地产物，不要提交。
-- 发布顺序：typora 子仓库 commit + push → 总站 `git add typora` bump gitlink → 提交 `main` → 等 CI。
+- 微信小游戏：入口 `src/page/wx-entry.js`，打包 `node tools/build-wx.mjs <game>`；`compat/src/platform/wx.js` 与 `src/page/wx-globals.js` 提供平台/全局 shim。小游戏 `fetch` 不是标准 Response，wasm 加载必须保留 `arrayBuffer + instantiate` 兜底。
+- 发布顺序：typora 子仓库 commit + push → 总站 `git add typora` bump gitlink → 提交 `main` → 等 CI。性能基线、测量入口与优化清单见 `typora/docs/PERFORMANCE.md`。
 ## 运行与构建
 
 - 新克隆：`git clone --recurse-submodules ...`。
@@ -88,7 +100,7 @@ site/                   生成产物，不提交（site/typora/<id>/ 是适配�
 - 校验目录：`npm run check`。
 - 建模工具：`npm i -g sculta-3d`（命令 `sculta`，仓库 https://github.com/wrong-nebula/sculta）；旧包 `forma-3d` / 命令 `forma` 已弃用。只有改 `.forma` 源文件时才需要它，CI 和普通构建不依赖。
 - CI：push `main` 触发 `.github/workflows/deploy.yml`；checkout 使用 `submodules: recursive`，然后 `node scripts/build-site.mjs` 执行各游戏的 `npm ci` / `npm run build` / `npm run stage`。
-- Node 20+；没有 lint、typecheck 或自动化测试。改完必须做浏览器 smoke test；只测自己负责的游戏，全站 smoke test 只在改总站或做接入验收时执行。
+- Node 20+；总站没有 lint/typecheck；typora 有自己的 `npm test`（55/55）和浏览器门。改完必须做浏览器 smoke test；只测自己负责的游戏，全站 smoke test 只在改总站或做接入验收时执行。
 
 ## 添加 / 更新游戏
 
@@ -118,7 +130,7 @@ site/                   生成产物，不提交（site/typora/<id>/ 是适配�
 按会话负责的范围验证，不要每次都跑全站：
 
 - **游戏会话**（只改 `games/<id>`）：进入该子仓库，按它的 `AGENTS.md` 执行构建和浏览器 smoke test；确认 `git submodule status games/<id>` 正常、该游戏自己的 CI 成功、gitlink 指向的提交已推送。
-- **typora 会话**（只改 `typora/`）：跑它自己的四道门（判定集 / 运行时表 / 帧预算 / 视口自适应），页面差至少两个尺寸；改内核必须重建 wasm 并一起提交；判定语料要动时改 `typora/conformance/`（编号只追加）。
+- **typora 会话**（只改 `typora/`）：至少跑判定集、像素探针、页面差两个尺寸、帧预算、视口自适应、悬浮、飞牌、图层门和三款 wx-smoke；改内核必须重建 wasm 并一起提交；判定语料要动时改 `typora/conformance/`（编号只追加）。压力门在改布局/绘制/事件路径时也要跑。
 - **总站会话**（改 `hub/`、`scripts/`、`.gitmodules` 或做接入验收）：才执行全站 `npm run build`，并检查 `site/index.html`、`site/games.json`、`site/games/<id>/game.html`、`site/lowpoly.schema.json` 都存在。
 - **全站 smoke test**：打开总站，卡片出现；点击进入 iframe 游戏可玩；顶栏「返回游戏列表」、浏览器后退、`Esc` 都能返回且 iframe 停止；全屏、重载、新标签页、深链 `#/game/<id>` 可用；控制台无报错；窄屏不溢出。
 - **浏览器标签管理**：测试时不要一直开新网页/新标签堆叠。尽量复用当前标签页；确需打开新页面时，先把已经用完、不再需要的旧标签关掉（用 browser 的关闭标签能力），同一时间只保留必要的少数几个标签，避免标签越积越多、相互干扰。

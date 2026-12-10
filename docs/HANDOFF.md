@@ -1,6 +1,16 @@
 # 交接文档 · typora 引擎（2026-12-09 · 第二轮）
 
-> **终态更新（2026-12-09 晚）**：本文档下面章节记录的是迁移**进行中**的状态；迁移现已完成并上线，最新状态见本节。
+> **当前状态（2026-12-11，优先读这一节）**：typora `2194596`（文档；性能代码 `32a8f62`，含同宽文本跳过重排、fixed 子树分段、画布上传跳过、wasm 流式编译、GPU 计时、飞牌 reduced-motion 修复）。
+>
+> - 绑定：`games/sheep-sheep`、`games/brick-breaker`、`games/fruit-ninja` 的 `lowpoly.json` 声明 `"typora": true`；总站播放器 Typora 按钮切换。
+> - 性能：真实鼠标连点 p99 **20ms** / max **21ms**（原版 20/21ms）；点牌首次 **5.1ms**、首帧 **5.3ms**；空闲 CPU **0.7–0.9ms** / GPU **2.4–2.8ms**；UI draw call 6、segments 6；首屏热启动 **381–389ms**、冷启动约 **1.05s**；压力门 800 卡 + DPR2 + CPU 4× 降频 p99 **20.5ms**。
+> - 判定：判定集 **116/116**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.38%/0.30%**、打砖块 **1.38%**、水果忍者 **3–4%（已知基线漂移）**；`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`stress-check` 全 PASS；三款 `wx-smoke` PASS。
+> - 关键实现：`layoutPlan` 局部布局、`recollectScopes` 原地刷新、fixed 子树分段、`textContent` 同宽跳过重排、`classList` 无变化不标脏、未被 CSS 引用的 `data-*` 不失效样式、小画布 `willReadFrequently` + 快速 PNG、画布绘制版本跳过整张上传、wasm `instantiateStreaming`、GPU 计时。
+> - 已知缺口：`runtime-layout` 的 `grid-row-span` 2px；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
+>
+> ---
+>
+> **历史（2026-12-09）**：下面章节记录迁移**进行中**与早期收尾状态，数字为当时读数；当前状态以上面的「当前状态（2026-12-11）」和 `typora/docs/PERFORMANCE.md` 为准。
 >
 > - typora `fbcc834`：自带 `compat/`（编译器 + 19 个运行时文件）、`conformance/`（97 例）、`package.json` 依赖与锁文件、`compat/test/cascade-runtime.test.js`、`tools/reference.mjs`；所有工具不再读 `switch/`。已推送。
 > - 总站 `eaea160`：构建/CI/hub/schema/docs 改指向 typora，gitlink bump 到 `fbcc834`；CI run `48288855690` success。
@@ -45,7 +55,7 @@
 > 给下一个会话看。读完这一份就能接着干，不需要重新测量。
 > 位置：`docs/HANDOFF.md`（总站仓库）。判定集与待办机制的细节在 `typora/conformance/pending/README.md`（迁移后已搬进 typora）。
 
-## 0. 一句话现状
+## 0. 一句话现状（历史，2026-12-09）
 
 两件事并行：
 
@@ -206,10 +216,10 @@ typora/
   compat/src/            ← 原 switch/src（19 文件）
   compat/tools/          ← 原 switch/tools/{build-game,paths}.mjs
   compat/test/           ← 原 switch/test（搬一部分）
-  conformance/           ← 原 switch/conformance（97 例）
-  src/                   ← typora 自己的：GL 渲染 / Rust 后端 / 页面宿主
+  conformance/           ← 116 例判定语料
+  src/                   ← typora 自己的：GL 渲染 / Rust 后端 / 页面宿主 / wx 入口
   layout-kernel/         ← Rust 内核
-  tools/                 ← 13 个门与工具（改指向后不再依赖 switch）
+  tools/                 ← 判定/像素/页面差/帧预算/视口/悬浮/飞牌/图层/压力/wx 等门
   verify-output/         ← 本地产物（gitignore）
 ```
 
@@ -220,14 +230,19 @@ typora/
 ```powershell
 $env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 
-node tools/conformance-typora.mjs                      # 判定集，目标 97/97
-node tools/runtime-layout.mjs --all --emit-dir out/runtime   # 目标 96/97（1 例已知）
-node tools/frame-budget.mjs                             # PASS
-node tools/viewport-adapt.mjs                           # PASS
+node tools/conformance-typora.mjs                      # 判定集 116/116
+node tools/runtime-layout.mjs --all --emit-dir out/runtime   # 115/116（grid-row-span 2px 已知）
+node tools/pixel-probes.mjs                            # 63/63
+node tools/frame-budget.mjs                            # PASS
+node tools/viewport-adapt.mjs                          # PASS
+node tools/hover-check.mjs                             # PASS
+node tools/fly-animation.mjs                           # no-preference + reduce 两模式 PASS
+node tools/layer-check.mjs                             # 0 差异
+node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/page-diff.mjs --game sheep-sheep --width 1440 --height 900
 node tools/page-diff.mjs --game sheep-sheep             # 两个尺寸都要
-node tools/hover-check.mjs                              # 新门
-node --test test/*.test.js                              # 兼容层单测
+node tools/wx-smoke.mjs sheep-sheep                     # 三款各跑一次
+npm test                                                # 55/55
 ```
 
 然后总站（改了 `scripts/build-site.mjs` 之后）：
@@ -254,7 +269,7 @@ Copy-Item D:/Projects2027/lowpoly-game/typora/layout-kernel/target/wasm32-unknow
 
 1. **令牌只从环境变量读**（`GH_TOKEN` / `GITHUB_TOKEN`，同值）。绝不写进仓库、`.env`、脚本、文档、提交信息、日志、截图、对话输出。泄露了立刻去 GitHub 吊销重发。
 2. **提交用显式 pathspec**（`git add AGENTS.md games/<id>`），不要 `git add -A` / `git commit -a` —— 总站工作区里还有别的会话的 `games/*` 改动。
-3. **迭代期不部署**：日常只提交子仓库，不 bump 总站、不推总站、不等 CI。发布节点由用户点名。
+3. **默认迭代期不部署**：日常只提交子仓库，不 bump 总站、不推总站、不等 CI；发布节点由用户点名或里程碑达门。用户明确要求“每批上线”时按批发布（本轮连续优化即如此）。
 4. **先验证量具，再相信读数。** 本阶段最大的坑是诊断脚本给 `--game` 加了两次前缀，一直按默认值测错游戏。
 5. **`page-diff` 必须至少两个尺寸 + 连测两次**，并确认适配页真的渲染了（`__typora.lastFrame` 存在、`texts > 0`、截图非空白）。曾经只跑 800×997，恰好等于构建时烘焙的 `compiled.viewport`，视口不自适应的问题完全不可见。
 6. **布局正确性以盒子为主证据**（`typora/out/game-boxes.mjs`，阈值可调到 0.2px）；像素数受动画与栅格化影响。
