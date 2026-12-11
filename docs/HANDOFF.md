@@ -1,10 +1,10 @@
 # 交接文档 · typora 引擎（2026-12-09 · 第二轮）
 
-> **当前状态（2026-12-12，优先读这一节）**：typora `c4d2e60`（字体 variant：tabular/oldstyle/slashed-zero、kerning、feature-settings + 判定用例 #131；看板 `30b3dd9`；此前含滚动容器/sticky、网格命名区域 / auto-flow / place-self、auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。
+> **当前状态（2026-12-12，优先读这一节）**：typora `e0e49f3`（内联 SVG 替换元素序列化绘制 + 内核固有宽/行内收缩宽修复；此前含字体 variant 与判定用例 #131、看板 `30b3dd9`、滚动容器/sticky、网格命名区域 / auto-flow / place-self、auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。
 >
 > - 绑定：`games/sheep-sheep`、`games/brick-breaker`、`games/fruit-ninja` 的 `lowpoly.json` 声明 `"typora": true`；总站播放器 Typora 按钮切换。
 > - 性能：真实鼠标连点 p99 **20ms** / max **21ms**（原版 20/21ms）；首点 **5–8ms（空闲；负载下 11–15ms）**、首帧 **10–11ms**，稳定点牌 **3.4–6.3ms**；空闲 CPU **1.2–1.6ms** / GPU **1.7–2.9ms**；UI draw call 4、segments 8；首屏热启动 **381–389ms**、冷启动约 **1.05s**；压力门 800 卡 + DPR2 + CPU 4× 降频 p99 **20.2ms**。
-> - 判定：判定集 **127/127**、像素探针 **63/63**、图层门 **0 差异**、运行时表 **125/127**（已知 `grid-row-span` 2px / `dom-api` 零尺寸盒缺盒）、页面对拍羊了个羊 **0.43%/0.34%**、打砖块 **1.37%**、水果忍者 **3–4%（已知基线漂移）**；`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`check:scroll`/`check:font`/`stress-check` 全 PASS；三款 `wx-smoke` PASS。
+> - 判定：判定集 **127/127**、像素探针 **63/63**、图层门 **0 差异**、运行时表 **125/127**（已知 `grid-row-span` 2px / `dom-api` 零尺寸盒缺盒）、页面对拍羊了个羊 **0.44%/0.34%**、打砖块 **1.37%**、水果忍者 **3–4%（已知基线漂移）**；`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`check:scroll`/`check:font`/`check:svg`/`stress-check` 全 PASS；三款 `wx-smoke` PASS。
 > - 关键实现：`layoutPlan` 局部布局、`recollectScopes` 原地刷新、fixed 子树分段、`textContent` 同宽跳过重排、`classList` 无变化不标脏、未被 CSS 引用的 `data-*` 不失效样式、小画布 `willReadFrequently` + 快速 PNG、画布绘制版本跳过整张上传、wasm `instantiateStreaming`、GPU 计时。
 > - 飞牌落点（typora `1c96964`）：`getBoundingClientRect` 改为复用命中测试的 `visualRectOf`，累积祖先 transform；矩阵按根→叶组合，transform-origin 随祖先矩阵移动，修正「祖先平移 + 自身缩放/旋转」。羊了个羊卡槽面板 `translateX(-50%)` 曾让 7 个卡槽整体右移 225px，飞牌落在卡槽外。新增 `compat/test/bounding-rect-transform.test.js`（58/58），`fly-animation` 增加原版 Chrome 卡槽几何对拍（≤1px）与落点误差（≤6px）；修复前该门 `refΔ 225px / landingErr 359px` FAIL。
 > - 落槽瞬移（typora `817f20c`）：`scene.refreshItem` 原先把「最近有文字的父 item」当结构父级，卡槽这类无文字元素在增量刷新时丢掉 `.tray-panel` 的 `translateX(-50%)`，牌飞到正确位置后又被画到布局坐标（右移半个面板）。改为沿真实 DOM 祖先链重算世界矩阵与累计 opacity。`fly-animation` 增加落点像素检查（首槽亮度 ≥120、其余槽 ≤80）；旧实现 `slot#0 38.1 / empty max 161` FAIL，修复后 `214.4 / 36.9` PASS。
@@ -20,7 +20,8 @@
 > - 隐藏再显示文字丢失（分析报告 `#103`）：`scene.refreshItem()` 的文字计划缓存键只含字体/原文，不含 `node.lines`；`hidden` 期间内核清空文本行，返回后行恢复但键不变 → `entry.lines` 一直是 `[]`，`glyphsFor()` 产出 0 个 quad。把 `node.lines` 的 start/end/文本纳入键（首次 collect 也写入键）后修复。新增 `tools/screen-cycle.mjs`（`npm run check:screens`）：原版与适配版各走「玩法说明 → 返回」，旧实现差异 **2.14%** FAIL，修复后 **0.15%** PASS；连续三次切换差异 0.02/0.01/0.00%，关分段图层也一样。
 > - 滚动与 sticky（typora `8848132`）：`scrollTop/scrollLeft` 按内容范围钳制并派发 `scroll`，`scrollTo/scrollBy/scrollIntoView` 可用；绘制端把滚动偏移作为祖先矩阵反向平移子子树，`position: sticky` 在滚动时按 `top/bottom/left/right` 平移并夹在父块内。命中测试改为「视觉盒优先 + 扣掉祖先滚动偏移的布局盒兜底」，既保留 hover transform 的防抖，也不会让滚走的行在旧位置仍能点到；文档根的 0 高度不再剪掉绝对定位子树。真实滚轮优先滚动最近的滚动容器，没有容器才把 `wheel` 派发给游戏。新增 `compat/test/scroll.test.js`（5 例：钳制、scroll API、sticky、0 高度文档根命中、滚动后视觉命中）和 `tools/scroll-check.mjs`（`npm run check:scroll`：原版对拍滚动后的 sticky/内容位置、滚轮、sticky 文字更新后位置与像素 0.32%）；单测 **73/73**。
 > - 字体 variant（typora `c4d2e60`、看板 `30b3dd9`）：`font-variant-numeric`（tabular/oldstyle/lining/proportional/slashed-zero/ordinal）、`font-feature-settings`、`font-kerning` 贯通编译层分类、级联继承、内核请求白名单、DOM 探针长属性与图集光栅。canvas 没有 `fontVariantNumeric` setter（赋值只是 expando），实测要靠「画布挂进 `<html>` + 元素样式 + 重设 `ctx.font`」Skia 才真整形（脱离文档的画布恒为比例宽，Arial「111」60.8→66.74px）；`fontKerning` 必须在设完 `ctx.font` 之后设（简写会重置回 auto）。画布挂 `<html>` 而不是 `<body>`，否则从真 DOM 建树的 runtime-layout 会把量宽画布当成一个 canvas 元素排进版式（全量 121 例 body 高度漂移）。判定真值表逐字符步进按 variant 分键，同一串文本不同 variant 不再互相覆盖（正确认前连通块 86px 来自错误步进）。行内字形缩放区分两种偏差：整行总宽吻合 ±1% 时逐字差只能来自 kerning 分布，字形钳 ±3%、位置由步进承载；总宽不吻合（字体不同源）时逐字符全量。新增 `test/font-variant.test.mjs`（5 例）、`tools/font-variant-check.mjs`（`npm run check:font`：8 项宽度 ≤1px、像素 0.21%）与判定用例 **#131 `font-variant-numeric`**（判定集 **127/127**、`next = 132`；像素探针 63/63 不退化）；单测 **78/78**。
-> - 已知缺口：`runtime-layout` 的 `grid-row-span` 2px、`dom-api` 零尺寸盒缺盒；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
+> - 内联 SVG（typora `e0e49f3`）：`<svg>` 当替换元素——内核请求修剪子树并给固有尺寸（width/height 属性 → viewBox → 300×150），绘制端把子树序列化成独立 SVG 文档当图片解码（`src/page/svg-markup.js`：编译期走原始标记串并替换 `currentColor`，运行时子树注回计算出的 fill/stroke 等表现属性，补 xmlns 并按绘制尺寸的 2 倍改写 width/height 栅格）。静态 SVG 靠**类名 CSS** 的 fill 不进独立文档（表现属性已在标记里的、currentColor、运行时子树注回的都覆盖）。连带修内核两处量宽：替换元素无 CSS 宽时 max-content 取固有宽（此前行内项按 0 宽推进、图标叠在一起）；行内容器的收缩宽按行内项求和而非取最宽子项（绝对定位图标排此前被挤成竖排）。新增 `test/svg-markup.test.mjs`（9 例，含 buildRequest 修剪断言）与页面路径门 `tools/svg-check.mjs`（`npm run check:svg`：静态/运行时五种形态盒子 ≤1px、像素 0.13%）。未登记判定集用例：golden 不捕获图形属性且 SVG 子元素在 Chrome 没有 CSS 盒，浏览器门是更强的对拍面；单测 **87/87**。
+> - 已知缺口：`runtime-layout` 的 `grid-row-span` 2px、`dom-api` 零尺寸盒缺盒；静态 SVG 的类名 CSS fill；嵌套行内元素（span 里再放 vertical-align 图形）的基线扁平化；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
 >
 > ---
 >
@@ -254,12 +255,13 @@ node tools/fly-animation.mjs                           # 两模式 PASS；卡槽
 node tools/screen-cycle.mjs                            # 菜单 → 玩法说明 → 返回；文字不丢
 node tools/scroll-check.mjs                            # 滚动容器 + sticky；滚轮/位置/像素对拍
 node tools/font-variant-check.mjs                      # tabular/kerning/liga 宽度与像素对拍
+node tools/svg-check.mjs                               # 内联 SVG 五种形态对拍
 node tools/layer-check.mjs                             # 0 差异
 node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/page-diff.mjs --game sheep-sheep --width 1440 --height 900
 node tools/page-diff.mjs --game sheep-sheep             # 两个尺寸都要
 node tools/wx-smoke.mjs sheep-sheep                     # 三款各跑一次
-npm test                                                # 78/78
+npm test                                                # 87/87
 ```
 
 然后总站（改了 `scripts/build-site.mjs` 之后）：
@@ -309,7 +311,7 @@ Copy-Item D:/Projects2027/lowpoly-game/typora/layout-kernel/target/wasm32-unknow
 - `typora/compat/src/css/transform.js` —— 变换矩阵与原点
 - `typora/conformance/cases.json` —— 用例编号表（`next: 131`）
 - `typora/conformance/pending/README.md` —— 待办机制与「为什么暂时不入册」
-- `typora/tools/` —— golden / reference / render-golden / page-diff / frame-budget / viewport-adapt / conformance-typora / runtime-layout / hover-check / screen-cycle / scroll-check / font-variant-check
+- `typora/tools/` —— golden / reference / render-golden / page-diff / frame-budget / viewport-adapt / conformance-typora / runtime-layout / hover-check / screen-cycle / scroll-check / font-variant-check / svg-check
 
 ### 本地诊断脚本（未提交，`typora/out/`）
 
