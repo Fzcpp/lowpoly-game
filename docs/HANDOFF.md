@@ -1,12 +1,13 @@
 # 交接文档 · typora 引擎（2026-12-09 · 第二轮）
 
-> **当前状态（2026-12-11，优先读这一节）**：typora `1c96964`（飞牌落点几何修复；此前性能代码 `32a8f62` 含同宽文本跳过重排、fixed 子树分段、画布上传跳过、wasm 流式编译、GPU 计时、飞牌 reduced-motion 修复）。
+> **当前状态（2026-12-11，优先读这一节）**：typora `817f20c`（飞牌落点几何 + 落槽刷新修复；此前性能代码 `32a8f62` 含同宽文本跳过重排、fixed 子树分段、画布上传跳过、wasm 流式编译、GPU 计时、飞牌 reduced-motion 修复）。
 >
 > - 绑定：`games/sheep-sheep`、`games/brick-breaker`、`games/fruit-ninja` 的 `lowpoly.json` 声明 `"typora": true`；总站播放器 Typora 按钮切换。
 > - 性能：真实鼠标连点 p99 **20ms** / max **21ms**（原版 20/21ms）；点牌首次 **5.1ms**、首帧 **5.3ms**；空闲 CPU **0.7–0.9ms** / GPU **2.4–2.8ms**；UI draw call 6、segments 6；首屏热启动 **381–389ms**、冷启动约 **1.05s**；压力门 800 卡 + DPR2 + CPU 4× 降频 p99 **20.5ms**。
 > - 判定：判定集 **116/116**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.38%/0.30%**、打砖块 **1.38%**、水果忍者 **3–4%（已知基线漂移）**；`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`stress-check` 全 PASS；三款 `wx-smoke` PASS。
 > - 关键实现：`layoutPlan` 局部布局、`recollectScopes` 原地刷新、fixed 子树分段、`textContent` 同宽跳过重排、`classList` 无变化不标脏、未被 CSS 引用的 `data-*` 不失效样式、小画布 `willReadFrequently` + 快速 PNG、画布绘制版本跳过整张上传、wasm `instantiateStreaming`、GPU 计时。
 > - 飞牌落点（typora `1c96964`）：`getBoundingClientRect` 改为复用命中测试的 `visualRectOf`，累积祖先 transform；矩阵按根→叶组合，transform-origin 随祖先矩阵移动，修正「祖先平移 + 自身缩放/旋转」。羊了个羊卡槽面板 `translateX(-50%)` 曾让 7 个卡槽整体右移 225px，飞牌落在卡槽外。新增 `compat/test/bounding-rect-transform.test.js`（58/58），`fly-animation` 增加原版 Chrome 卡槽几何对拍（≤1px）与落点误差（≤6px）；修复前该门 `refΔ 225px / landingErr 359px` FAIL。
+> - 落槽瞬移（typora `817f20c`）：`scene.refreshItem` 原先把「最近有文字的父 item」当结构父级，卡槽这类无文字元素在增量刷新时丢掉 `.tray-panel` 的 `translateX(-50%)`，牌飞到正确位置后又被画到布局坐标（右移半个面板）。改为沿真实 DOM 祖先链重算世界矩阵与累计 opacity。`fly-animation` 增加落点像素检查（首槽亮度 ≥120、其余槽 ≤80）；旧实现 `slot#0 38.1 / empty max 161` FAIL，修复后 `214.4 / 36.9` PASS。
 > - 已知缺口：`runtime-layout` 的 `grid-row-span` 2px；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
 >
 > ---
@@ -237,7 +238,7 @@ node tools/pixel-probes.mjs                            # 63/63
 node tools/frame-budget.mjs                            # PASS
 node tools/viewport-adapt.mjs                          # PASS
 node tools/hover-check.mjs                             # PASS
-node tools/fly-animation.mjs                           # 两模式 PASS；卡槽几何对拍 + 落点误差
+node tools/fly-animation.mjs                           # 两模式 PASS；卡槽几何对拍 + 落点误差 + 落点像素
 node tools/layer-check.mjs                             # 0 差异
 node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/page-diff.mjs --game sheep-sheep --width 1440 --height 900

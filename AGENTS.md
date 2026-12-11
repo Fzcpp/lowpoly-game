@@ -80,7 +80,7 @@ site/                   生成产物，不提交（site/typora/<id>/ 是适配�
   - `node tools/frame-budget.mjs` —— 帧预算门：空闲不得重排、点击延迟要对得上原版
   - `node tools/viewport-adapt.mjs` —— 视口自适应门：多尺寸 + 真实 resize；`--break` 可复现旧行为的失败
   - `node tools/hover-check.mjs` —— 真实鼠标悬浮逐像素门
-  - `node tools/fly-animation.mjs` —— 飞牌动画门；同时跑 `no-preference` 和 `prefers-reduced-motion: reduce`，并把卡槽矩形与原版 Chrome 对拍（≤1px）、检查落点误差（≤6px）
+  - `node tools/fly-animation.mjs` —— 飞牌动画门；同时跑 `no-preference` 和 `prefers-reduced-motion: reduce`，并把卡槽矩形与原版 Chrome 对拍（≤1px）、检查落点误差（≤6px）和落点像素（首槽亮、其余槽暗）
   - `node tools/layer-check.mjs` —— 静态段纹理与直接绘制逐像素门
   - `node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2` —— 压力/降频门
   - `node tools/wx-smoke.mjs <game>` —— 微信小游戏包冒烟（浏览器 mock wx；三款适配游戏都要 PASS）
