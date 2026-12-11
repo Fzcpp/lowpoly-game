@@ -81,6 +81,7 @@ site/                   生成产物，不提交（site/typora/<id>/ 是适配�
   - `node tools/viewport-adapt.mjs` —— 视口自适应门：多尺寸 + 真实 resize；`--break` 可复现旧行为的失败
   - `node tools/hover-check.mjs` —— 真实鼠标悬浮逐像素门
   - `node tools/fly-animation.mjs` —— 飞牌动画门；同时跑 `no-preference` 和 `prefers-reduced-motion: reduce`，并把卡槽矩形与原版 Chrome 对拍（≤1px）、检查落点误差（≤6px）和落点像素（首槽亮、其余槽暗）
+  - `node tools/screen-cycle.mjs` —— 页面路径门：菜单 → 玩法说明 → 返回，逐像素确认隐藏/再显示后文字没有丢
   - `node tools/layer-check.mjs` —— 静态段纹理与直接绘制逐像素门
   - `node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2` —— 压力/降频门
   - `node tools/wx-smoke.mjs <game>` —— 微信小游戏包冒烟（浏览器 mock wx；三款适配游戏都要 PASS）
@@ -130,7 +131,7 @@ site/                   生成产物，不提交（site/typora/<id>/ 是适配�
 按会话负责的范围验证，不要每次都跑全站：
 
 - **游戏会话**（只改 `games/<id>`）：进入该子仓库，按它的 `AGENTS.md` 执行构建和浏览器 smoke test；确认 `git submodule status games/<id>` 正常、该游戏自己的 CI 成功、gitlink 指向的提交已推送。
-- **typora 会话**（只改 `typora/`）：至少跑判定集、像素探针、页面差两个尺寸、帧预算、视口自适应、悬浮、飞牌、图层门和三款 wx-smoke；改内核必须重建 wasm 并一起提交；判定语料要动时改 `typora/conformance/`（编号只追加）。压力门在改布局/绘制/事件路径时也要跑。
+- **typora 会话**（只改 `typora/`）：至少跑判定集、像素探针、页面差两个尺寸、帧预算、视口自适应、悬浮、飞牌、页面路径（`check:screens`）、图层门和三款 wx-smoke；改内核必须重建 wasm 并一起提交；判定语料要动时改 `typora/conformance/`（编号只追加）。压力门在改布局/绘制/事件路径时也要跑。
 - **总站会话**（改 `hub/`、`scripts/`、`.gitmodules` 或做接入验收）：才执行全站 `npm run build`，并检查 `site/index.html`、`site/games.json`、`site/games/<id>/game.html`、`site/lowpoly.schema.json` 都存在。
 - **全站 smoke test**：打开总站，卡片出现；点击进入 iframe 游戏可玩；顶栏「返回游戏列表」、浏览器后退、`Esc` 都能返回且 iframe 停止；全屏、重载、新标签页、深链 `#/game/<id>` 可用；控制台无报错；窄屏不溢出。
 - **浏览器标签管理**：测试时不要一直开新网页/新标签堆叠。尽量复用当前标签页；确需打开新页面时，先把已经用完、不再需要的旧标签关掉（用 browser 的关闭标签能力），同一时间只保留必要的少数几个标签，避免标签越积越多、相互干扰。
