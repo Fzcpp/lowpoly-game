@@ -80,11 +80,11 @@ site/                   生成产物，不提交（site/typora/<id>/ 是适配�
   - `node tools/frame-budget.mjs` —— 帧预算门：空闲不得重排、点击延迟要对得上原版
   - `node tools/viewport-adapt.mjs` —— 视口自适应门：多尺寸 + 真实 resize；`--break` 可复现旧行为的失败
   - `node tools/hover-check.mjs` —— 真实鼠标悬浮逐像素门
-  - `node tools/fly-animation.mjs` —— 飞牌动画门；同时跑 `no-preference` 和 `prefers-reduced-motion: reduce`
+  - `node tools/fly-animation.mjs` —— 飞牌动画门；同时跑 `no-preference` 和 `prefers-reduced-motion: reduce`，并把卡槽矩形与原版 Chrome 对拍（≤1px）、检查落点误差（≤6px）
   - `node tools/layer-check.mjs` —— 静态段纹理与直接绘制逐像素门
   - `node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2` —— 压力/降频门
   - `node tools/wx-smoke.mjs <game>` —— 微信小游戏包冒烟（浏览器 mock wx；三款适配游戏都要 PASS）
-  - `npm test` —— 兼容层/动画/脏布局单测（当前 55/55）
+  - `npm test` —— 兼容层/动画/脏布局单测（当前 58/58）
 - 当前性能基线（1000×900，真实鼠标连点）：p99 20ms、max 21ms（原版 20/21ms）；点牌首次 5.1ms、首帧 5.3ms；空闲 CPU 0.7–0.9ms、GPU 2.4–2.8ms；首屏热启动 381–389ms。`lastFrame` 里有 `frameMs/layoutMs/paintMs/gpuMs/syncLayoutMs/collectMs/drawMs` 可直接定位。
 - 已知残差：`runtime-layout` 的 `grid-row-span` 2px；水果忍者页面对拍 3–4% 基线漂移（其画布动画自身噪声约 2%）；高 DPR、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传尚未落地。
 - 判定语料在 `typora/conformance/`；`conformance/pending/` 放「机制已确诊但还没实现」的用例（登记会让判定集变红），补齐后移进 `cases/` 并按 `next` 取号。
@@ -100,7 +100,7 @@ site/                   生成产物，不提交（site/typora/<id>/ 是适配�
 - 校验目录：`npm run check`。
 - 建模工具：`npm i -g sculta-3d`（命令 `sculta`，仓库 https://github.com/wrong-nebula/sculta）；旧包 `forma-3d` / 命令 `forma` 已弃用。只有改 `.forma` 源文件时才需要它，CI 和普通构建不依赖。
 - CI：push `main` 触发 `.github/workflows/deploy.yml`；checkout 使用 `submodules: recursive`，然后 `node scripts/build-site.mjs` 执行各游戏的 `npm ci` / `npm run build` / `npm run stage`。
-- Node 20+；总站没有 lint/typecheck；typora 有自己的 `npm test`（55/55）和浏览器门。改完必须做浏览器 smoke test；只测自己负责的游戏，全站 smoke test 只在改总站或做接入验收时执行。
+- Node 20+；总站没有 lint/typecheck；typora 有自己的 `npm test`（58/58）和浏览器门。改完必须做浏览器 smoke test；只测自己负责的游戏，全站 smoke test 只在改总站或做接入验收时执行。
 
 ## 添加 / 更新游戏
 
