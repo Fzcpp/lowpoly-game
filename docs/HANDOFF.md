@@ -1,6 +1,6 @@
 # 交接文档 · typora 引擎（2026-12-09 · 第二轮）
 
-> **当前状态（2026-12-12，优先读这一节）**：typora `c112d93`（网格 authored 语法 + 4 项判定机制；此前含隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。
+> **当前状态（2026-12-12，优先读这一节）**：typora `c796761`（网格命名区域 / auto-flow / place-self + authored 单测；此前含 auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。
 >
 > - 绑定：`games/sheep-sheep`、`games/brick-breaker`、`games/fruit-ninja` 的 `lowpoly.json` 声明 `"typora": true`；总站播放器 Typora 按钮切换。
 > - 性能：真实鼠标连点 p99 **20ms** / max **21ms**（原版 20/21ms）；首点 **5–8ms（空闲；负载下 11–15ms）**、首帧 **10–11ms**，稳定点牌 **3.4–6.3ms**；空闲 CPU **1.2–1.6ms** / GPU **1.7–2.9ms**；UI draw call 4、segments 8；首屏热启动 **381–389ms**、冷启动约 **1.05s**；压力门 800 卡 + DPR2 + CPU 4× 降频 p99 **20.2ms**。
@@ -12,7 +12,7 @@
 > - CSS 全局关键字（typora `2e9b155`）：`resolveComputedStyle` 在级联结束后解析 `inherit / initial / unset / revert / revert-layer`。羊了个羊的 `button { color: inherit }` 曾把字面量 "inherit" 留在计算样式里，画笔交给 canvas 后被忽略，文字沿用上一个图形的 `fillStyle`；`renderMenu()` 重建关卡卡后，选中关卡的标题/小字会随机变黑。新增 `compat/test/css-wide-keywords.test.js`（3 例），单测 **61/61**。
 > - 判定集扩容（typora `f3e53a1`、看板 `ee4ba73`）：新增 6 例并全绿（编号 117–120、122、125：CSS 全局关键字、祖先 transform 下的背景图、currentColor、flex gap/basis、transform-origin、多层渐变），判定集 **116 → 122/122**，`next = 126`。同时发现 5 项机制缺口并放进 `conformance/pending/`：`grid-auto-fill`（span 2 轨道宽度错 108px）、`text-decorations`（GL 文字路径无装饰线/阴影）、`opacity-group-transform`（旋转组合成差 12.22%）、`inline-text-align-element`（inline 子元素不随 text-align 居中，131px）、`flex-column-text-ink`（纵向 flex 文字墨重 1.4×）。看板 `data/` 已刷新到 122 例。
 > - **4 项机制补实现**（typora `dad52a1`、看板 `02e9eec`）：
->   - 网格 `grid-column/grid-row: span N` 的跨度写在**起点**时被 `parse_line` 漏掉；补上后 `grid-auto-fill` 盒全对。内核另外补齐 authored 的 `repeat(auto-fill/auto-fit, minmax())` 轨道数、`auto-fit` 空轨道塌缩和 `grid-auto-rows/columns` 隐式轨道；新增 `test/grid-authored.test.mjs`（3 例）直接喂 authored CSS，补上“判定集只看 Chrome 计算后样式”的盲区。
+>   - 网格 `grid-column/grid-row: span N` 的跨度写在**起点**时被 `parse_line` 漏掉；补上后 `grid-auto-fill` 盒全对。内核另外补齐 authored 的 `repeat(auto-fill/auto-fit, minmax())` 轨道数、`auto-fit` 空轨道塌缩、`grid-auto-rows/columns` 隐式轨道、`grid-template-areas`/`grid-area` 命名区域、`grid-auto-flow: column / row dense`，以及 `justify-self`/`align-self` 覆盖容器 `place-items`；新增 `test/grid-authored.test.mjs`（3 例）与 `test/grid-named-flow.test.mjs`（4 例）直接喂 authored CSS，补上“判定集只看 Chrome 计算后样式”的盲区。
 >   - 块容器混有块级兄弟时，裸 inline 元素被 `block_fill` 一律贴左边；按父级 `text-align`/`direction` 计算匿名行偏移。
 >   - GL 文字路径补装饰线（underline/overline/line-through、厚度/offset/颜色）、`text-shadow`（阴影色单独进图集、先贴后盖）和 stroke；`golden.mjs` 补采 `textShadow` 等样式键。
 >   - 透明度按**子树组**合成：元素自己的 opacity 也进入祖先组，组内背景/文字/子元素先离屏再整体乘 alpha；判定出图把 opacity 子树设为 atomic，避免分阶段绘制把组拆开（#65 的 98,117,147 因此恢复 90,95,101）。
@@ -254,7 +254,7 @@ node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/page-diff.mjs --game sheep-sheep --width 1440 --height 900
 node tools/page-diff.mjs --game sheep-sheep             # 两个尺寸都要
 node tools/wx-smoke.mjs sheep-sheep                     # 三款各跑一次
-npm test                                                # 64/64
+npm test                                                # 68/68
 ```
 
 然后总站（改了 `scripts/build-site.mjs` 之后）：
