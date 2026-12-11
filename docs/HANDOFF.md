@@ -1,14 +1,15 @@
 # 交接文档 · typora 引擎（2026-12-09 · 第二轮）
 
-> **当前状态（2026-12-11，优先读这一节）**：typora `2deacdf`（首击预热 + PNG 直接写 buffer + 卡槽面板独立分段；此前含飞牌落点几何与落槽刷新修复，性能代码 `32a8f62` 含同宽文本跳过重排、fixed 子树分段、画布上传跳过、wasm 流式编译、GPU 计时、飞牌 reduced-motion 修复）。
+> **当前状态（2026-12-11，优先读这一节）**：typora `58a9d76`（CSS 全局关键字修复 + 首击预热 + PNG 直接写 buffer + 卡槽面板独立分段；此前含飞牌落点几何与落槽刷新修复）。
 >
 > - 绑定：`games/sheep-sheep`、`games/brick-breaker`、`games/fruit-ninja` 的 `lowpoly.json` 声明 `"typora": true`；总站播放器 Typora 按钮切换。
-> - 性能：真实鼠标连点 p99 **20ms** / max **21ms**（原版 20/21ms）；首点 **11–13ms**（首张图标 PNG + 3D 材质准备）、首帧 **10–11ms**，稳定点牌 **3.4–6.3ms**；空闲 CPU **1.2–1.6ms** / GPU **1.7–2.9ms**；UI draw call 4、segments 8；首屏热启动 **381–389ms**、冷启动约 **1.05s**；压力门 800 卡 + DPR2 + CPU 4× 降频 p99 **20.2ms**。
+> - 性能：真实鼠标连点 p99 **20ms** / max **21ms**（原版 20/21ms）；首点 **5–8ms（空闲；负载下 11–15ms）**、首帧 **10–11ms**，稳定点牌 **3.4–6.3ms**；空闲 CPU **1.2–1.6ms** / GPU **1.7–2.9ms**；UI draw call 4、segments 8；首屏热启动 **381–389ms**、冷启动约 **1.05s**；压力门 800 卡 + DPR2 + CPU 4× 降频 p99 **20.2ms**。
 > - 判定：判定集 **116/116**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.38%/0.30%**、打砖块 **1.38%**、水果忍者 **3–4%（已知基线漂移）**；`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`stress-check` 全 PASS；三款 `wx-smoke` PASS。
 > - 关键实现：`layoutPlan` 局部布局、`recollectScopes` 原地刷新、fixed 子树分段、`textContent` 同宽跳过重排、`classList` 无变化不标脏、未被 CSS 引用的 `data-*` 不失效样式、小画布 `willReadFrequently` + 快速 PNG、画布绘制版本跳过整张上传、wasm `instantiateStreaming`、GPU 计时。
 > - 飞牌落点（typora `1c96964`）：`getBoundingClientRect` 改为复用命中测试的 `visualRectOf`，累积祖先 transform；矩阵按根→叶组合，transform-origin 随祖先矩阵移动，修正「祖先平移 + 自身缩放/旋转」。羊了个羊卡槽面板 `translateX(-50%)` 曾让 7 个卡槽整体右移 225px，飞牌落在卡槽外。新增 `compat/test/bounding-rect-transform.test.js`（58/58），`fly-animation` 增加原版 Chrome 卡槽几何对拍（≤1px）与落点误差（≤6px）；修复前该门 `refΔ 225px / landingErr 359px` FAIL。
 > - 落槽瞬移（typora `817f20c`）：`scene.refreshItem` 原先把「最近有文字的父 item」当结构父级，卡槽这类无文字元素在增量刷新时丢掉 `.tray-panel` 的 `translateX(-50%)`，牌飞到正确位置后又被画到布局坐标（右移半个面板）。改为沿真实 DOM 祖先链重算世界矩阵与累计 opacity。`fly-animation` 增加落点像素检查（首槽亮度 ≥120、其余槽 ≤80）；旧实现 `slot#0 38.1 / empty max 161` FAIL，修复后 `214.4 / 36.9` PASS。
 > - 首击预热（typora `2deacdf`）：`fastPngDataUrl` 直接写最终 PNG（省掉 IDAT 的 37KB CRC 拷贝和多次 chunk 分配），96×96 首张编码约 **4.0 → 3.1ms**；脚本启动 180ms 后用 96×96 画布预热 `toDataURL`、图像解码、纹理上传、WAAPI 和 `getBoundingClientRect`；卡槽面板（绝对定位 + transform、直接子元素 ≥2）单独分段，首点只重建卡槽段而不是 play-ui 的 30 个 item。12 次 A/B 中位：首点 **12.8 → 11.7ms**、首帧 **11.1 → 10.6ms**。剩余 6–8ms 在 three.js 首次 dim 材质/VAO 绑定和 96px 图标绘制，属游戏侧，需单独批准才能继续压。
+> - CSS 全局关键字（typora `2e9b155`）：`resolveComputedStyle` 在级联结束后解析 `inherit / initial / unset / revert / revert-layer`。羊了个羊的 `button { color: inherit }` 曾把字面量 "inherit" 留在计算样式里，画笔交给 canvas 后被忽略，文字沿用上一个图形的 `fillStyle`；`renderMenu()` 重建关卡卡后，选中关卡的标题/小字会随机变黑。新增 `compat/test/css-wide-keywords.test.js`（3 例），单测 **61/61**。
 > - 已知缺口：`runtime-layout` 的 `grid-row-span` 2px；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
 >
 > ---
@@ -245,7 +246,7 @@ node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/page-diff.mjs --game sheep-sheep --width 1440 --height 900
 node tools/page-diff.mjs --game sheep-sheep             # 两个尺寸都要
 node tools/wx-smoke.mjs sheep-sheep                     # 三款各跑一次
-npm test                                                # 58/58
+npm test                                                # 61/61
 ```
 
 然后总站（改了 `scripts/build-site.mjs` 之后）：
