@@ -1,10 +1,10 @@
 # 交接文档 · typora 引擎（2026-12-09 · 第二轮）
 
-> **当前状态（2026-12-12，优先读这一节）**：typora `c796761`（网格命名区域 / auto-flow / place-self + authored 单测；此前含 auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。
+> **当前状态（2026-12-12，优先读这一节）**：typora `8848132`（滚动容器 + `position: sticky` + 滚轮/视觉命中；此前含网格命名区域 / auto-flow / place-self、auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。
 >
 > - 绑定：`games/sheep-sheep`、`games/brick-breaker`、`games/fruit-ninja` 的 `lowpoly.json` 声明 `"typora": true`；总站播放器 Typora 按钮切换。
 > - 性能：真实鼠标连点 p99 **20ms** / max **21ms**（原版 20/21ms）；首点 **5–8ms（空闲；负载下 11–15ms）**、首帧 **10–11ms**，稳定点牌 **3.4–6.3ms**；空闲 CPU **1.2–1.6ms** / GPU **1.7–2.9ms**；UI draw call 4、segments 8；首屏热启动 **381–389ms**、冷启动约 **1.05s**；压力门 800 卡 + DPR2 + CPU 4× 降频 p99 **20.2ms**。
-> - 判定：判定集 **126/126**、像素探针 **63/63**、图层门 **0 差异**、运行时表 **124/126**（已知 `grid-row-span` 2px / `dom-api` 零尺寸盒缺盒）、页面对拍羊了个羊 **0.43%/0.33%**、打砖块 **1.37%**、水果忍者 **3–4%（已知基线漂移）**；`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`stress-check` 全 PASS；三款 `wx-smoke` PASS。
+> - 判定：判定集 **126/126**、像素探针 **63/63**、图层门 **0 差异**、运行时表 **124/126**（已知 `grid-row-span` 2px / `dom-api` 零尺寸盒缺盒）、页面对拍羊了个羊 **0.44%/0.34%**、打砖块 **1.37%**、水果忍者 **3–4%（已知基线漂移）**；`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`check:scroll`/`stress-check` 全 PASS；三款 `wx-smoke` PASS。
 > - 关键实现：`layoutPlan` 局部布局、`recollectScopes` 原地刷新、fixed 子树分段、`textContent` 同宽跳过重排、`classList` 无变化不标脏、未被 CSS 引用的 `data-*` 不失效样式、小画布 `willReadFrequently` + 快速 PNG、画布绘制版本跳过整张上传、wasm `instantiateStreaming`、GPU 计时。
 > - 飞牌落点（typora `1c96964`）：`getBoundingClientRect` 改为复用命中测试的 `visualRectOf`，累积祖先 transform；矩阵按根→叶组合，transform-origin 随祖先矩阵移动，修正「祖先平移 + 自身缩放/旋转」。羊了个羊卡槽面板 `translateX(-50%)` 曾让 7 个卡槽整体右移 225px，飞牌落在卡槽外。新增 `compat/test/bounding-rect-transform.test.js`（58/58），`fly-animation` 增加原版 Chrome 卡槽几何对拍（≤1px）与落点误差（≤6px）；修复前该门 `refΔ 225px / landingErr 359px` FAIL。
 > - 落槽瞬移（typora `817f20c`）：`scene.refreshItem` 原先把「最近有文字的父 item」当结构父级，卡槽这类无文字元素在增量刷新时丢掉 `.tray-panel` 的 `translateX(-50%)`，牌飞到正确位置后又被画到布局坐标（右移半个面板）。改为沿真实 DOM 祖先链重算世界矩阵与累计 opacity。`fly-animation` 增加落点像素检查（首槽亮度 ≥120、其余槽 ≤80）；旧实现 `slot#0 38.1 / empty max 161` FAIL，修复后 `214.4 / 36.9` PASS。
@@ -18,6 +18,7 @@
 >   - 透明度按**子树组**合成：元素自己的 opacity 也进入祖先组，组内背景/文字/子元素先离屏再整体乘 alpha；判定出图把 opacity 子树设为 atomic，避免分阶段绘制把组拆开（#65 的 98,117,147 因此恢复 90,95,101）。
 >   - 判定集 **126/126**（新增 126–129），`next = 131`；`flex-column-text-ink` 复核为 LCD 次像素 AA 的判定口径盲区，留在 `pending/` 作为观察。
 > - 隐藏再显示文字丢失（分析报告 `#103`）：`scene.refreshItem()` 的文字计划缓存键只含字体/原文，不含 `node.lines`；`hidden` 期间内核清空文本行，返回后行恢复但键不变 → `entry.lines` 一直是 `[]`，`glyphsFor()` 产出 0 个 quad。把 `node.lines` 的 start/end/文本纳入键（首次 collect 也写入键）后修复。新增 `tools/screen-cycle.mjs`（`npm run check:screens`）：原版与适配版各走「玩法说明 → 返回」，旧实现差异 **2.14%** FAIL，修复后 **0.15%** PASS；连续三次切换差异 0.02/0.01/0.00%，关分段图层也一样。
+> - 滚动与 sticky（typora `8848132`）：`scrollTop/scrollLeft` 按内容范围钳制并派发 `scroll`，`scrollTo/scrollBy/scrollIntoView` 可用；绘制端把滚动偏移作为祖先矩阵反向平移子子树，`position: sticky` 在滚动时按 `top/bottom/left/right` 平移并夹在父块内。命中测试改为「视觉盒优先 + 扣掉祖先滚动偏移的布局盒兜底」，既保留 hover transform 的防抖，也不会让滚走的行在旧位置仍能点到；文档根的 0 高度不再剪掉绝对定位子树。真实滚轮优先滚动最近的滚动容器，没有容器才把 `wheel` 派发给游戏。新增 `compat/test/scroll.test.js`（5 例：钳制、scroll API、sticky、0 高度文档根命中、滚动后视觉命中）和 `tools/scroll-check.mjs`（`npm run check:scroll`：原版对拍滚动后的 sticky/内容位置、滚轮、sticky 文字更新后位置与像素 0.32%）；单测 **73/73**。
 > - 已知缺口：`runtime-layout` 的 `grid-row-span` 2px、`dom-api` 零尺寸盒缺盒；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
 >
 > ---
@@ -249,12 +250,14 @@ node tools/frame-budget.mjs                            # PASS
 node tools/viewport-adapt.mjs                          # PASS
 node tools/hover-check.mjs                             # PASS
 node tools/fly-animation.mjs                           # 两模式 PASS；卡槽几何对拍 + 落点误差 + 落点像素
+node tools/screen-cycle.mjs                            # 菜单 → 玩法说明 → 返回；文字不丢
+node tools/scroll-check.mjs                            # 滚动容器 + sticky；滚轮/位置/像素对拍
 node tools/layer-check.mjs                             # 0 差异
 node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/page-diff.mjs --game sheep-sheep --width 1440 --height 900
 node tools/page-diff.mjs --game sheep-sheep             # 两个尺寸都要
 node tools/wx-smoke.mjs sheep-sheep                     # 三款各跑一次
-npm test                                                # 68/68
+npm test                                                # 73/73
 ```
 
 然后总站（改了 `scripts/build-site.mjs` 之后）：
@@ -295,16 +298,16 @@ Copy-Item D:/Projects2027/lowpoly-game/typora/layout-kernel/target/wasm32-unknow
 
 - `typora/layout-kernel/src/layout.rs` —— 布局内核（盒模型 / 块流 / flex / grid / IFC / 行盒 / 网格轨道）
 - `typora/src/page/boot.js` —— 页面运行时（视口、GL 画布、帧循环、resize、兼容层加载）
-- `typora/src/page/scene.js` —— 绘制编排（含本轮新增的变换矩阵累乘）
+- `typora/src/page/scene.js` —— 绘制编排（变换矩阵累乘、滚动偏移、sticky、透明度组）
 - `typora/src/gl/renderer.js` —— WebGL2 渲染器（本来就支持变换，是页面路径没喂给它）
 - `typora/src/layout/rust-backend.js` —— `buildRequest` / `applyBoxes`
 - `typora/src/text/measure.js` —— 文字度量与字形图集（`normalLineHeight` 在这里）
 - `typora/compat/src/boot.js` —— 兼容层启动（`_bootRuleKeys` 规则/内联分离）
 - `typora/compat/src/ui/tree.js` —— 树与级联（`resolveComputedStyle`）
 - `typora/compat/src/css/transform.js` —— 变换矩阵与原点
-- `typora/conformance/cases.json` —— 用例编号表（`next: 98`）
+- `typora/conformance/cases.json` —— 用例编号表（`next: 131`）
 - `typora/conformance/pending/README.md` —— 待办机制与「为什么暂时不入册」
-- `typora/tools/` —— golden / reference / render-golden / page-diff / frame-budget / viewport-adapt / conformance-typora / runtime-layout / hover-check
+- `typora/tools/` —— golden / reference / render-golden / page-diff / frame-budget / viewport-adapt / conformance-typora / runtime-layout / hover-check / screen-cycle / scroll-check
 
 ### 本地诊断脚本（未提交，`typora/out/`）
 
