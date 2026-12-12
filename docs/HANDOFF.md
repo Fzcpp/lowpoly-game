@@ -1,6 +1,6 @@
 # 交接文档 · typora 引擎（2026-12-09 · 第二轮）
 
-> **当前状态（2026-12-12，优先读这一节）**：typora `5d1a7f2`（`background-clip:text` 墨重修复 + 判定用例 #133；看板 `39be877`；此前 `4f2870c` `-webkit-text-fill-color` 与判定用例 #132、看板 `7a153cf`、`6fa4d9c` 命名网格线 + 负数线号、`f0586bd` SVG 类名 fill 注入、`e0e49f3` SVG 序列化绘制 + 内核固有宽/行内收缩宽修复、字体 variant 与判定用例 #131、看板 `30b3dd9`、滚动容器/sticky、网格命名区域 / auto-flow / place-self、auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。注：另一会话正在 typora 里诊断分析报告 #104（用例 `opacity-group-clip-first` 已登记为 #134 但尚未转绿、未随本批发布），其文件保持未提交原样，勿裹进别的提交。
+> **当前状态（2026-12-12，优先读这一节）**：typora `06858a6`（CSS mask 整子树合成 + 渲染器统一组栈；此前 `5d1a7f2` `background-clip:text` 墨重修复 + 判定用例 #133、看板 `39be877`、`4f2870c` `-webkit-text-fill-color` 与判定用例 #132、看板 `7a153cf`、`6fa4d9c` 命名网格线 + 负数线号、`f0586bd` SVG 类名 fill 注入、`e0e49f3` SVG 序列化绘制 + 内核固有宽/行内收缩宽修复、字体 variant 与判定用例 #131、看板 `30b3dd9`、滚动容器/sticky、网格命名区域 / auto-flow / place-self、auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。注：另一会话正在 typora 里诊断分析报告 #104（用例 `opacity-group-clip-first` 已登记为 #134 但尚未转绿、未随本批发布），其文件保持未提交原样，勿裹进别的提交。
 >
 > - 绑定：`games/sheep-sheep`、`games/brick-breaker`、`games/fruit-ninja` 的 `lowpoly.json` 声明 `"typora": true`；总站播放器 Typora 按钮切换。
 > - 性能：真实鼠标连点 p99 **20ms** / max **21ms**（原版 20/21ms）；首点 **5–8ms（空闲；负载下 11–15ms）**、首帧 **10–11ms**，稳定点牌 **3.4–6.3ms**；空闲 CPU **1.2–1.6ms** / GPU **1.7–2.9ms**；UI draw call 4、segments 8；首屏热启动 **381–389ms**、冷启动约 **1.05s**；压力门 800 卡 + DPR2 + CPU 4× 降频 p99 **20.2ms**。
@@ -24,7 +24,8 @@
 > - 命名网格线（typora `6fa4d9c`）：模板里的 `[name]` 标记进内核（`parse_named_tracks`，repeat 内随复制展开，区域名生成 `<name>-start`/`<name>`/`<name>-end` 隐式命名线）；放置解析换成 `resolve_grid_axis`，认整数（含负数线号，`-1` 为最后一条显式线，此前负数被当 auto）、`span N`、`name`、`name 2` / `name -1`、`span name`。旧 `parse_line` 删除。判定集仍读不到命名线（Chrome computedStyle 会把名字展开掉），覆盖靠 `test/grid-named-flow.test.mjs` 新增 7 例 authored 直喂；单测 **96/96**，运行时表/判定集/像素探针读数不变（125/127、127/127、63/63）。
 > - `-webkit-text-fill-color`（typora `4f2870c`、看板 `7a153cf`）：编译层从 DEFERRED 挪回 IMPLEMENTED 并进可继承属性，`textFillOf` 按「background-clip:text 遮罩白 > fill 属性 > color」取色（三种键名写法都认），透明 fill 只剩描边。新增判定用例 **#132 `text-fill-color`**（判定集 **128/128**、`next = 133`）：覆盖、透明+描边、未设置回退三行。渐变字行（clip:text + 透明 fill）单独试过墨重 ×1.19 超门，已在下一批 clip 墨重修复里解决并登记为 #133。`check:font` 夹具同步加了两行并点名采样（原版与适配版双侧断言）；单测 **98/98**。
 > - `background-clip:text` 墨重修复（typora `5d1a7f2`、看板 `39be877`）：渐变/纯色 clip 文字墨重 ×1.19 超 15% 门，拆开是两层：其一，遮罩字形此前用纯白光栅，Skia 覆盖率随填充亮度分档（canvas 实测白字 alpha 总和比同字纯色高 ~4%、边缘像素差更多），改按背景色光栅（`clipPaintColor`：纯色直用、渐变取色标按 alpha 加权平均、图片背景回退白）后降到 ×1.145；其二，剩余部分是 gamma：按 ref 覆盖率分箱测得 act ≈ ref^0.46 全程幂律一致（canvas alpha 是 gamma 膨胀值），而 Chrome clip:text 走线性覆盖，clip 着色器给 mask 加 `pow(·, 2.2)` 后墨重 ×1.045。顺带给 `fillTextureClipped` 入口补 `applyBlend()`（防御性，与其它绘制入口一致；实测单独不改变读数）。新增判定用例 **#133 `text-clip`**（判定集 **129/129**）与 `clipPaintColor` 单测；`check:font`/`check:svg` 门全绿，单测 **99/99**。
-> - 已知缺口：`runtime-layout` 的 `grid-row-span` 2px、`dom-api` 零尺寸盒缺盒；嵌套行内元素（span 里再放 vertical-align 图形）的基线扁平化；`subgrid`；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
+> - CSS mask（typora `06858a6`）：`mask-image`/`-webkit-mask-image` 的 linear/radial 渐变与 url() 按 alpha 模式整子树合成——`src/page/mask.js` 解析（尺寸/位置/重复/原点盒）并把渐变光栅成纹理（url 走图片缓存异步解码），场景侧 collect 维护组链（opacity 级别 + mask 级别按节点身份），渲染器组栈统一：旧 `syncGroups` 值栈改为链同步，mask 级别合成时按元素逆世界矩阵采样 tile；判定出图仍走旧 ancestorOpacity 口径（mask 暂不在判定路径）。多层 mask 只取第一层，luminance 按 alpha 近似，repeating 渐变按普通渐变。新增 `test/mask.test.mjs`（6 例）与页面路径门 `tools/mask-check.mjs`（`npm run check:mask`：线性淡出/径向/url 三种形态六处语义采样双侧断言、像素 0.21%）；单测 **105/105**，判定集 129/129 不变（#134 为另一会话 #104 的复现例，读数与本次改动前完全一致，非本次回归）。
+> - 已知缺口：`runtime-layout` 的 `grid-row-span` 2px、`dom-api` 零尺寸盒缺盒；嵌套行内元素（span 里再放 vertical-align 图形）的基线扁平化；`subgrid`；mask 多层/luminance/repeating 与判定路径；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
 >
 > ---
 >
@@ -259,12 +260,13 @@ node tools/screen-cycle.mjs                            # 菜单 → 玩法说明
 node tools/scroll-check.mjs                            # 滚动容器 + sticky；滚轮/位置/像素对拍
 node tools/font-variant-check.mjs                      # tabular/kerning/liga 宽度与像素对拍
 node tools/svg-check.mjs                               # 内联 SVG 五种形态对拍
+node tools/mask-check.mjs                              # CSS mask 三种形态对拍
 node tools/layer-check.mjs                             # 0 差异
 node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/page-diff.mjs --game sheep-sheep --width 1440 --height 900
 node tools/page-diff.mjs --game sheep-sheep             # 两个尺寸都要
 node tools/wx-smoke.mjs sheep-sheep                     # 三款各跑一次
-npm test                                                # 99/99
+npm test                                                # 105/105
 ```
 
 然后总站（改了 `scripts/build-site.mjs` 之后）：
@@ -314,7 +316,7 @@ Copy-Item D:/Projects2027/lowpoly-game/typora/layout-kernel/target/wasm32-unknow
 - `typora/compat/src/css/transform.js` —— 变换矩阵与原点
 - `typora/conformance/cases.json` —— 用例编号表（`next: 131`）
 - `typora/conformance/pending/README.md` —— 待办机制与「为什么暂时不入册」
-- `typora/tools/` —— golden / reference / render-golden / page-diff / frame-budget / viewport-adapt / conformance-typora / runtime-layout / hover-check / screen-cycle / scroll-check / font-variant-check / svg-check
+- `typora/tools/` —— golden / reference / render-golden / page-diff / frame-budget / viewport-adapt / conformance-typora / runtime-layout / hover-check / screen-cycle / scroll-check / font-variant-check / svg-check / mask-check
 
 ### 本地诊断脚本（未提交，`typora/out/`）
 
