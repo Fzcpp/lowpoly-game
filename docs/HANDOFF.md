@@ -1,6 +1,6 @@
 # 交接文档 · typora 引擎（2026-12-09 · 第二轮）
 
-> **当前状态（2026-12-12，优先读这一节）**：typora `42b302b`（隐藏子树骨架条目，`dom-api` 缺盒关闭，运行时表 129/129 全绿；此前 `3c478d3` 字体盒 DOM 探针，`grid-row-span` 2px 残差关闭；更早 `1ee2e75` `subgrid`、`06858a6` CSS mask 整子树合成 + 渲染器统一组栈、`5d1a7f2` `background-clip:text` 墨重修复 + 判定用例 #133、看板 `39be877`、`4f2870c` `-webkit-text-fill-color` 与判定用例 #132、看板 `7a153cf`、`6fa4d9c` 命名网格线 + 负数线号、`f0586bd` SVG 类名 fill 注入、`e0e49f3` SVG 序列化绘制 + 内核固有宽/行内收缩宽修复、字体 variant 与判定用例 #131、看板 `30b3dd9`、滚动容器/sticky、网格命名区域 / auto-flow / place-self、auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。注：另一会话正在 typora 里诊断分析报告 #104（用例 `opacity-group-clip-first` 已登记为 #134 但尚未转绿、未随本批发布），其文件保持未提交原样，勿裹进别的提交。
+> **当前状态（2026-12-12，优先读这一节）**：typora `97da321`（嵌套行内扁平化单子透传；此前 `42b302b` 隐藏子树骨架条目，`dom-api` 缺盒关闭、运行时表 129/129 全绿；更早 `3c478d3` 字体盒 DOM 探针，`grid-row-span` 2px 残差关闭；更早 `1ee2e75` `subgrid`、`06858a6` CSS mask 整子树合成 + 渲染器统一组栈、`5d1a7f2` `background-clip:text` 墨重修复 + 判定用例 #133、看板 `39be877`、`4f2870c` `-webkit-text-fill-color` 与判定用例 #132、看板 `7a153cf`、`6fa4d9c` 命名网格线 + 负数线号、`f0586bd` SVG 类名 fill 注入、`e0e49f3` SVG 序列化绘制 + 内核固有宽/行内收缩宽修复、字体 variant 与判定用例 #131、看板 `30b3dd9`、滚动容器/sticky、网格命名区域 / auto-flow / place-self、auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。注：另一会话正在 typora 里诊断分析报告 #104（用例 `opacity-group-clip-first` 已登记为 #134 但尚未转绿、未随本批发布），其文件保持未提交原样，勿裹进别的提交。
 >
 > - 绑定：`games/sheep-sheep`、`games/brick-breaker`、`games/fruit-ninja` 的 `lowpoly.json` 声明 `"typora": true`；总站播放器 Typora 按钮切换。
 > - 性能：真实鼠标连点 p99 **20ms** / max **21ms**（原版 20/21ms）；首点 **5–8ms（空闲；负载下 11–15ms）**、首帧 **10–11ms**，稳定点牌 **3.4–6.3ms**；空闲 CPU **1.2–1.6ms** / GPU **1.7–2.9ms**；UI draw call 4、segments 8；首屏热启动 **381–389ms**、冷启动约 **1.05s**；压力门 800 卡 + DPR2 + CPU 4× 降频 p99 **20.2ms**。
@@ -28,7 +28,8 @@
 > - subgrid（typora `1ee2e75`）：父网格定尺寸后把解析轨道尺寸与命名线压栈（`GridInfo`），子容器 `grid-template-*: subgrid` 按自身在父格中的起源与跨度切片成 Fixed 轨道（含关键字后附加线名并入首线）；起源在父格自动放置定型时登记（`subgrid_origins`），定尺寸探针阶段即可用。双轴、命名线继承、附加线名都有 authored 用例（`test/grid-named-flow.test.mjs` 新增 5 例）；单测 **110/110**。
 > - 字体盒 DOM 探针（typora `3c478d3`）：关掉纠缠多年的 `grid-row-span` 2px 残差。根因是度量不同源——`measure()` 的 ascent/descent 走 canvas 显式字体串（解析到显式命名的字面），而版式里继承来的泛型族解析到另一张脸（9px 继承 serif 元素矩形高 12、显式 "Times New Roman" 量出 10）；内核行内盒报高吃 ascent+descent，于是差 2px。修法：有宿主时用 DOM 探针量字体盒总高（同探针 span 的元素矩形高，实测恒等于版式字体盒；Range 高在大字号下是墨迹高不能用），拆分沿用 canvas 比例。`whitespace-line-box`/`tight-line-height` 一并验证不回归；运行时表 **128/129**（仅剩 `dom-api` 缺盒）。
 > - 隐藏子树骨架条目（typora `42b302b`）：关掉最后一个运行时残差 `dom-api` 缺盒。根因是 buildRequest 对 display:none 子树整棵剪掉、响应里连路径都没有（内核本来就对没排到的节点补零盒，只是请求里没有这个节点）。现在剪枝时仍发只有路径/tag/display:none 的骨架条目（后代计数与主 walk 同口径，含伪元素路径），不付样式/度量成本；内核兜底给零盒，判定侧不再误报。运行时表 **129/129** 全绿；单测 **111/111**。
-> - 已知缺口：嵌套行内元素（span 里再放 vertical-align 图形）的基线扁平化；mask 多层/luminance/repeating 与判定路径；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
+> - 嵌套行内扁平化（typora `97da321`）：`display:inline` 包装无自身文本且只有一个行内子项时，子项的 vertical-align 与基线透穿到外层行（累计包装层的边框/内边距顶边），`line_metrics` 清空走原子项口径。`<span><svg vertical-align:middle>` 此前按 span 小行盒排、整体偏低 16.5px，现与 Chrome 逐像素一致（`check:svg` 的 i5 已从 inline-block 宿主改回 inline span 覆盖此路径）；全量行内用例与运行时表无回归。
+> - 已知缺口：mask 多层/luminance/repeating 与判定路径；多列布局；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
 >
 > ---
 >
