@@ -1,6 +1,6 @@
 # 交接文档 · typora 引擎（2026-12-09 · 第二轮）
 
-> **当前状态（2026-12-12，优先读这一节）**：typora `00298ae`（机制补强批：mask 判定路径、表格全套、匿名行内块转正，新增 #138/#139/#140；看板 `a11227a`；此前 `25ae48d` 修复 #104/#128/#132 三份分析报告：组切换裁剪重放、判定路径嵌套组链 + 组目标 MSAA、kernLike 含空格/中位数判定且高度不缩放，#134 转绿；看板 `b33cf6d`；此前 `4d340cf` 多列布局探针排版 + 平衡分发、列断点底 margin 截断 + 判定用例 #137；看板 `f3661b2`；此前 `2260c93` 容器查询 `@container` 两趟收敛 + 尺寸 containment + 判定用例 #136；看板 `3f80d05`；此前 `02163aa` mask 第二批、`0fe7fe2` `:has()` 相对选择器 + 裸行内半行距报盒修复、看板 `3945aa7`；更早 `97da321` 嵌套行内扁平化、`42b302b` 隐藏子树骨架条目，`dom-api` 缺盒关闭、运行时表 129/129 全绿；更早 `3c478d3` 字体盒 DOM 探针，`grid-row-span` 2px 残差关闭；更早 `1ee2e75` `subgrid`、`06858a6` CSS mask 整子树合成 + 渲染器统一组栈、`5d1a7f2` `background-clip:text` 墨重修复 + 判定用例 #133、看板 `39be877`、`4f2870c` `-webkit-text-fill-color` 与判定用例 #132、看板 `7a153cf`、`6fa4d9c` 命名网格线 + 负数线号、`f0586bd` SVG 类名 fill 注入、`e0e49f3` SVG 序列化绘制 + 内核固有宽/行内收缩宽修复、字体 variant 与判定用例 #131、看板 `30b3dd9`、滚动容器/sticky、网格命名区域 / auto-flow / place-self、auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。注：分析报告已随 typora `41d6675` 收录（#104/#128/#132 入库、15 份已结案旧报告删除），工作区无未提交报告。
+> **当前状态（2026-12-12，优先读这一节）**：typora `047b9e2`（持久 Rust 布局树一期：session 增量协议；此前 `00298ae` 机制补强批：mask 判定路径、表格全套、匿名行内块转正，新增 #138/#139/#140；看板 `a11227a`；此前 `25ae48d` 修复 #104/#128/#132 三份分析报告：组切换裁剪重放、判定路径嵌套组链 + 组目标 MSAA、kernLike 含空格/中位数判定且高度不缩放，#134 转绿；看板 `b33cf6d`；此前 `4d340cf` 多列布局探针排版 + 平衡分发、列断点底 margin 截断 + 判定用例 #137；看板 `f3661b2`；此前 `2260c93` 容器查询 `@container` 两趟收敛 + 尺寸 containment + 判定用例 #136；看板 `3f80d05`；此前 `02163aa` mask 第二批、`0fe7fe2` `:has()` 相对选择器 + 裸行内半行距报盒修复、看板 `3945aa7`；更早 `97da321` 嵌套行内扁平化、`42b302b` 隐藏子树骨架条目，`dom-api` 缺盒关闭、运行时表 129/129 全绿；更早 `3c478d3` 字体盒 DOM 探针，`grid-row-span` 2px 残差关闭；更早 `1ee2e75` `subgrid`、`06858a6` CSS mask 整子树合成 + 渲染器统一组栈、`5d1a7f2` `background-clip:text` 墨重修复 + 判定用例 #133、看板 `39be877`、`4f2870c` `-webkit-text-fill-color` 与判定用例 #132、看板 `7a153cf`、`6fa4d9c` 命名网格线 + 负数线号、`f0586bd` SVG 类名 fill 注入、`e0e49f3` SVG 序列化绘制 + 内核固有宽/行内收缩宽修复、字体 variant 与判定用例 #131、看板 `30b3dd9`、滚动容器/sticky、网格命名区域 / auto-flow / place-self、auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。注：分析报告已随 typora `41d6675` 收录（#104/#128/#132 入库、15 份已结案旧报告删除），工作区无未提交报告。
 >
 > - 绑定：`games/sheep-sheep`、`games/brick-breaker`、`games/fruit-ninja` 的 `lowpoly.json` 声明 `"typora": true`；总站播放器 Typora 按钮切换。
 > - 性能：真实鼠标连点 p99 **20ms** / max **21ms**（原版 20/21ms）；首点 **5–8ms（空闲；负载下 11–15ms）**、首帧 **10–11ms**，稳定点牌 **3.4–6.3ms**；空闲 CPU **1.2–1.6ms** / GPU **1.7–2.9ms**；UI draw call 4、segments 8；首屏热启动 **381–389ms**、冷启动约 **1.05s**；压力门 800 卡 + DPR2 + CPU 4× 降频 p99 **20.2ms**。
@@ -35,6 +35,7 @@
 > - 多列布局（typora `4d340cf`、看板 `f3661b2`）：内核 `multicol_layout` 先按列宽探针排版，再按行（行内）/ 子盒（块）平衡装箱并整棵平移子树；列高 = max(总高/列数, 最小可行)（Chrome 平衡口径，非最小可行），列断点处底 margin 截断（`box_h`），行单元按基线间距累计定行顶。golden 行生成同步修多列同行双矩形（横向不相交各自成行、字符双轴包含归属、行序改阅读序；全量重生成验证对其它 131 例无行级变化，未提交的仅是样式键/时间戳 churn）。新增 `test/multicol.test.mjs`（4 例）、`tools/multicol-check.mjs`（`npm run check:multicol`，像素 1.15% / 阈值 1.5% 为正文 AA 基线）与判定用例 **#137 `multicol`**（判定集 **132/132**、`next = 138`）；单测 **124/124**。长 inline 元素跨列折行仍是已知限制。
 > - 修复 #104/#128/#132（typora `25ae48d`、看板 `b33cf6d`）：①#104 组首元素丢盒——`draw()` 在 `syncChain/syncGroups` 前捕获目标，切组后与最终目标比较并重放裁剪链到新组 FBO；②#128 嵌套组偏色 + 斜边锯齿——判定出图改走节点身份组链（与 scene 同口径，不再数值猜进退），组目标（makeGroupTarget）改多重采样附件 + 合成前 resolve（popLevel/sealOwnGroup/endLayer/captureLayer 四处落点）；③#132 第二个 L 偏小——kernLike 的 totalScale 改含空格、判据加逐字比值中位数（系统偏移 vs 孤立 kern），且 kernLike 时高度不缩放。判定 **#134 转绿（133/133）**，`tools/pixel-probes.mjs` 新增 #128/#132 共 6 条定点断言（探针 **69/69**）；菜单第二关边框行均色与原版差 2、蓝块中心精确命中 (52,47,70)、#132 第二个 L 恢复 20px 高；page-diff 改善到 **0.28%/0.24%**。
 > - 机制补强批（mask 判定路径 + 表格全套 + pending 转正）：①判定路径补 mask 组链（golden 采集 mask 长属性，render-golden 按节点建 mask 描述符并在开画前解析纹理，masked 元素走 atomic 单趟），新增 **#139 `mask`**；②`pending/anonymous-inline-block` 机制本已实现，补成标准用例文档后转正 **#138**；③内核 `table_layout` 重写：网格放置（colspan/rowspan 占位跳格）、border-spacing（separate）、border-collapse（半边框外宽 + 整表半边补齐，绘制端每格只画半边）、table-layout:fixed（首行指定宽 + 其余均分）、caption 上下与文本居中（`-webkit-center` 归一化）、表格 auto 宽 shrink-to-fit；compat UA 补 table 系显示值与 `border-spacing: 2px`、`caption` 居中（此前真实页面里 `<table>` 按块堆叠）；新增 **#140 `table-spans`** 与 `test/table.test.mjs`（5 例）。判定 **136/136**、`next = 141`；单测 **129/129**。
+> - 持久 Rust 布局树一期（session 增量）：内核 session 按 tree 存、增量合并（remove 子树/upsert 按 path 覆盖，orderIndex 重建兄弟序）后整树重排；JS 侧按「计算样式身份+直系浅签名+父字号+视口+固有尺寸/跨格/svg 属性」签名剪枝，未变节点不构建不发送，内核报错自愈退回无状态全量。实测（`tools/bench-layout.mjs`）：scoped 增量帧 build+kernel ≈0.5ms，整树变更帧 kernel 0.1–0.5ms、build 7–12ms（仍是全树 walk，下一步二进制协议+节点版本号）；新增 `test/delta-layout.test.mjs`（3 例：无变化零发送、文本/样式变更等价、删加节点等价）。单测 **132/132**。
 > - 已知缺口：长 inline 元素跨列折行（多列）；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
 >
 > ---
@@ -260,7 +261,7 @@ typora/
 $env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 
 node tools/conformance-typora.mjs                      # 判定集 126/126
-node tools/runtime-layout.mjs --all --emit-dir out/runtime   # 129/129
+node tools/runtime-layout.mjs --all --emit-dir out/runtime   # 136/136
 node tools/pixel-probes.mjs                            # 69/69
 node tools/frame-budget.mjs                            # PASS
 node tools/viewport-adapt.mjs                          # PASS
@@ -278,7 +279,7 @@ node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/page-diff.mjs --game sheep-sheep --width 1440 --height 900
 node tools/page-diff.mjs --game sheep-sheep             # 两个尺寸都要
 node tools/wx-smoke.mjs sheep-sheep                     # 三款各跑一次
-npm test                                                # 129/129
+npm test                                                # 132/132
 ```
 
 然后总站（改了 `scripts/build-site.mjs` 之后）：
