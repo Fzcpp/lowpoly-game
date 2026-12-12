@@ -73,9 +73,9 @@ site/                   生成产物，不提交（site/typora/<id>/ 是适配�
 - 接入：游戏仓库 `lowpoly.json` 加 `"typora": true`。总站构建为它生成 `site/typora/<id>/` + `site/typora/src/` + `site/typora/compat/src/` + `site/typora/layout_kernel.wasm`，并写进 `games.json` 的 `typoraUrl`；播放器工具栏的 **Typora** 按钮据此切换。
 - 视口取实时 `window.innerWidth/Height`，窗口变化会重排重绘；不要再用构建时烘焙的 `compiled.viewport` 当默认值（那会让内嵌页面永远按构建尺寸排）。
 - 只跑它自己的门（在 `typora/` 下，`$env:CHROME` 指向本机 Chrome）：
-  - `node tools/conformance-typora.mjs` —— 判定集结论（当前 **132/132**，新增用例从 `next = 138` 取号；`flex-column-text-ink` 作为 LCD 次像素 AA 的观察留在 `conformance/pending/`）
-  - `node tools/runtime-layout.mjs --all --emit-dir out/runtime` —— 运行时请求回路（真字体真度量，当前 132/132）
-  - `node tools/pixel-probes.mjs` —— 定点像素探针（当前 **63/63**）
+  - `node tools/conformance-typora.mjs` —— 判定集结论（当前 **133/133**，新增用例从 `next = 138` 取号；`flex-column-text-ink` 作为 LCD 次像素 AA 的观察留在 `conformance/pending/`）
+  - `node tools/runtime-layout.mjs --all --emit-dir out/runtime` —— 运行时请求回路（真字体真度量，当前 133/133）
+  - `node tools/pixel-probes.mjs` —— 定点像素探针（当前 **69/69**）
   - `node tools/page-diff.mjs [--game <id>] [--width W --height H]` —— 页面级像素差；**必须至少跑两个尺寸**（曾经只跑 800×997，恰好等于构建时烘焙的尺寸，视口不自适应的问题完全不可见）
   - `node tools/frame-budget.mjs` —— 帧预算门：空闲不得重排、点击延迟要对得上原版
   - `node tools/viewport-adapt.mjs` —— 视口自适应门：多尺寸 + 真实 resize；`--break` 可复现旧行为的失败
