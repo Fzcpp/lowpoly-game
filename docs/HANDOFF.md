@@ -30,7 +30,8 @@
 > - 隐藏子树骨架条目（typora `42b302b`）：关掉最后一个运行时残差 `dom-api` 缺盒。根因是 buildRequest 对 display:none 子树整棵剪掉、响应里连路径都没有（内核本来就对没排到的节点补零盒，只是请求里没有这个节点）。现在剪枝时仍发只有路径/tag/display:none 的骨架条目（后代计数与主 walk 同口径，含伪元素路径），不付样式/度量成本；内核兜底给零盒，判定侧不再误报。运行时表 **129/129** 全绿；单测 **111/111**。
 > - 嵌套行内扁平化（typora `97da321`）：`display:inline` 包装无自身文本且只有一个行内子项时，子项的 vertical-align 与基线透穿到外层行（累计包装层的边框/内边距顶边），`line_metrics` 清空走原子项口径。`<span><svg vertical-align:middle>` 此前按 span 小行盒排、整体偏低 16.5px，现与 Chrome 逐像素一致（`check:svg` 的 i5 已从 inline-block 宿主改回 inline span 覆盖此路径）；全量行内用例与运行时表无回归。
 > - `:has()` 与裸行内报盒（typora `0fe7fe2`、看板 `3945aa7`）：`:has()` 相对选择器（后代/子/邻接/兄弟）按作用域匹配实现（匹配链限锚点子树、首段化合物命中锚点本身），后代的类名/属性/结构变化经 `invalidateAncestorComputed` 向上清祖先计算样式缓存，运行时翻转正确；编译器本来就保留 `:has` 规则（specificity 也已按最强参数算）。同批修 block 流裸行内元素报盒漏半行距：`block_fill` 分支此前直接用行盒顶当字体盒顶（inline_fill 路径有 `content_top` 偏移、这条没有），`lh > 自然高` 时差 (lh−自然高)/2。新增 `compat/test/has-selector.test.js`（5 例）与判定用例 **#135 `has-selector`**（判定集 **130/130**、`next = 136`，构建期已提交口径）；单测 **116/116**。
-> - 已知缺口：mask 多层/luminance/repeating 与判定路径；多列布局；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
+> - mask 第二批（typora `02163aa`）：多层 mask 按 `mask-composite` 合成一张 origin 画布（add/intersect/subtract，exclude 近似 add），`mask-mode: luminance` 走亮度采样，repeating 渐变按周期展开色标（含双位置语法），编译层补齐 `maskComposite`/`WebkitMaskMode` 保留。顺带修静态段烘焙丢尾：段尾若还有开着的 opacity/mask 组，内容留在组 FBO 里、捕获图层会把它吞掉（mask 门最后一行整行消失即此），`captureLayer` 捕获前先冲刷 ownGroup 与组栈。`check:mask` 扩到六种形态（像素 0.12%）；单测 **118/118**。
+> - 已知缺口：mask 判定路径、多列布局；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
 >
 > ---
 >
@@ -271,7 +272,7 @@ node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/page-diff.mjs --game sheep-sheep --width 1440 --height 900
 node tools/page-diff.mjs --game sheep-sheep             # 两个尺寸都要
 node tools/wx-smoke.mjs sheep-sheep                     # 三款各跑一次
-npm test                                                # 116/116
+npm test                                                # 118/118
 ```
 
 然后总站（改了 `scripts/build-site.mjs` 之后）：
