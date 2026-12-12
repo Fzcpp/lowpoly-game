@@ -1,10 +1,10 @@
 # 交接文档 · typora 引擎（2026-12-09 · 第二轮）
 
-> **当前状态（2026-12-12，优先读这一节）**：typora `1ee2e75`（`subgrid` 沿父轨道/命名线切片；此前 `06858a6` CSS mask 整子树合成 + 渲染器统一组栈、`5d1a7f2` `background-clip:text` 墨重修复 + 判定用例 #133、看板 `39be877`、`4f2870c` `-webkit-text-fill-color` 与判定用例 #132、看板 `7a153cf`、`6fa4d9c` 命名网格线 + 负数线号、`f0586bd` SVG 类名 fill 注入、`e0e49f3` SVG 序列化绘制 + 内核固有宽/行内收缩宽修复、字体 variant 与判定用例 #131、看板 `30b3dd9`、滚动容器/sticky、网格命名区域 / auto-flow / place-self、auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。注：另一会话正在 typora 里诊断分析报告 #104（用例 `opacity-group-clip-first` 已登记为 #134 但尚未转绿、未随本批发布），其文件保持未提交原样，勿裹进别的提交。
+> **当前状态（2026-12-12，优先读这一节）**：typora `3c478d3`（字体盒 DOM 探针，`grid-row-span` 2px 残差关闭；此前 `1ee2e75` `subgrid`、`06858a6` CSS mask 整子树合成 + 渲染器统一组栈、`5d1a7f2` `background-clip:text` 墨重修复 + 判定用例 #133、看板 `39be877`、`4f2870c` `-webkit-text-fill-color` 与判定用例 #132、看板 `7a153cf`、`6fa4d9c` 命名网格线 + 负数线号、`f0586bd` SVG 类名 fill 注入、`e0e49f3` SVG 序列化绘制 + 内核固有宽/行内收缩宽修复、字体 variant 与判定用例 #131、看板 `30b3dd9`、滚动容器/sticky、网格命名区域 / auto-flow / place-self、auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。注：另一会话正在 typora 里诊断分析报告 #104（用例 `opacity-group-clip-first` 已登记为 #134 但尚未转绿、未随本批发布），其文件保持未提交原样，勿裹进别的提交。
 >
 > - 绑定：`games/sheep-sheep`、`games/brick-breaker`、`games/fruit-ninja` 的 `lowpoly.json` 声明 `"typora": true`；总站播放器 Typora 按钮切换。
 > - 性能：真实鼠标连点 p99 **20ms** / max **21ms**（原版 20/21ms）；首点 **5–8ms（空闲；负载下 11–15ms）**、首帧 **10–11ms**，稳定点牌 **3.4–6.3ms**；空闲 CPU **1.2–1.6ms** / GPU **1.7–2.9ms**；UI draw call 4、segments 8；首屏热启动 **381–389ms**、冷启动约 **1.05s**；压力门 800 卡 + DPR2 + CPU 4× 降频 p99 **20.2ms**。
-> - 判定：判定集 **129/129**、像素探针 **63/63**、图层门 **0 差异**、运行时表 **127/129**（已知 `grid-row-span` 2px / `dom-api` 零尺寸盒缺盒）、页面对拍羊了个羊 **0.43%/0.33%**、打砖块 **1.37%**、水果忍者 **3–4%（已知基线漂移）**；`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`check:scroll`/`check:font`/`check:svg`/`stress-check` 全 PASS；三款 `wx-smoke` PASS。
+> - 判定：判定集 **129/129**、像素探针 **63/63**、图层门 **0 差异**、运行时表 **128/129**（已知 `dom-api` 零尺寸盒缺盒）、页面对拍羊了个羊 **0.43%/0.33%**、打砖块 **1.37%**、水果忍者 **3–4%（已知基线漂移）**；`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`check:scroll`/`check:font`/`check:svg`/`check:mask`/`stress-check` 全 PASS；三款 `wx-smoke` PASS。
 > - 关键实现：`layoutPlan` 局部布局、`recollectScopes` 原地刷新、fixed 子树分段、`textContent` 同宽跳过重排、`classList` 无变化不标脏、未被 CSS 引用的 `data-*` 不失效样式、小画布 `willReadFrequently` + 快速 PNG、画布绘制版本跳过整张上传、wasm `instantiateStreaming`、GPU 计时。
 > - 飞牌落点（typora `1c96964`）：`getBoundingClientRect` 改为复用命中测试的 `visualRectOf`，累积祖先 transform；矩阵按根→叶组合，transform-origin 随祖先矩阵移动，修正「祖先平移 + 自身缩放/旋转」。羊了个羊卡槽面板 `translateX(-50%)` 曾让 7 个卡槽整体右移 225px，飞牌落在卡槽外。新增 `compat/test/bounding-rect-transform.test.js`（58/58），`fly-animation` 增加原版 Chrome 卡槽几何对拍（≤1px）与落点误差（≤6px）；修复前该门 `refΔ 225px / landingErr 359px` FAIL。
 > - 落槽瞬移（typora `817f20c`）：`scene.refreshItem` 原先把「最近有文字的父 item」当结构父级，卡槽这类无文字元素在增量刷新时丢掉 `.tray-panel` 的 `translateX(-50%)`，牌飞到正确位置后又被画到布局坐标（右移半个面板）。改为沿真实 DOM 祖先链重算世界矩阵与累计 opacity。`fly-animation` 增加落点像素检查（首槽亮度 ≥120、其余槽 ≤80）；旧实现 `slot#0 38.1 / empty max 161` FAIL，修复后 `214.4 / 36.9` PASS。
@@ -26,7 +26,8 @@
 > - `background-clip:text` 墨重修复（typora `5d1a7f2`、看板 `39be877`）：渐变/纯色 clip 文字墨重 ×1.19 超 15% 门，拆开是两层：其一，遮罩字形此前用纯白光栅，Skia 覆盖率随填充亮度分档（canvas 实测白字 alpha 总和比同字纯色高 ~4%、边缘像素差更多），改按背景色光栅（`clipPaintColor`：纯色直用、渐变取色标按 alpha 加权平均、图片背景回退白）后降到 ×1.145；其二，剩余部分是 gamma：按 ref 覆盖率分箱测得 act ≈ ref^0.46 全程幂律一致（canvas alpha 是 gamma 膨胀值），而 Chrome clip:text 走线性覆盖，clip 着色器给 mask 加 `pow(·, 2.2)` 后墨重 ×1.045。顺带给 `fillTextureClipped` 入口补 `applyBlend()`（防御性，与其它绘制入口一致；实测单独不改变读数）。新增判定用例 **#133 `text-clip`**（判定集 **129/129**）与 `clipPaintColor` 单测；`check:font`/`check:svg` 门全绿，单测 **99/99**。
 > - CSS mask（typora `06858a6`）：`mask-image`/`-webkit-mask-image` 的 linear/radial 渐变与 url() 按 alpha 模式整子树合成——`src/page/mask.js` 解析（尺寸/位置/重复/原点盒）并把渐变光栅成纹理（url 走图片缓存异步解码），场景侧 collect 维护组链（opacity 级别 + mask 级别按节点身份），渲染器组栈统一：旧 `syncGroups` 值栈改为链同步，mask 级别合成时按元素逆世界矩阵采样 tile；判定出图仍走旧 ancestorOpacity 口径（mask 暂不在判定路径）。多层 mask 只取第一层，luminance 按 alpha 近似，repeating 渐变按普通渐变。新增 `test/mask.test.mjs`（6 例）与页面路径门 `tools/mask-check.mjs`（`npm run check:mask`：线性淡出/径向/url 三种形态六处语义采样双侧断言、像素 0.21%）；单测 **105/105**，判定集 129/129 不变（#134 为另一会话 #104 的复现例，读数与本次改动前完全一致，非本次回归）。
 > - subgrid（typora `1ee2e75`）：父网格定尺寸后把解析轨道尺寸与命名线压栈（`GridInfo`），子容器 `grid-template-*: subgrid` 按自身在父格中的起源与跨度切片成 Fixed 轨道（含关键字后附加线名并入首线）；起源在父格自动放置定型时登记（`subgrid_origins`），定尺寸探针阶段即可用。双轴、命名线继承、附加线名都有 authored 用例（`test/grid-named-flow.test.mjs` 新增 5 例）；单测 **110/110**。
-> - 已知缺口：`runtime-layout` 的 `grid-row-span` 2px、`dom-api` 零尺寸盒缺盒；嵌套行内元素（span 里再放 vertical-align 图形）的基线扁平化；mask 多层/luminance/repeating 与判定路径；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
+> - 字体盒 DOM 探针（typora `3c478d3`）：关掉纠缠多年的 `grid-row-span` 2px 残差。根因是度量不同源——`measure()` 的 ascent/descent 走 canvas 显式字体串（解析到显式命名的字面），而版式里继承来的泛型族解析到另一张脸（9px 继承 serif 元素矩形高 12、显式 "Times New Roman" 量出 10）；内核行内盒报高吃 ascent+descent，于是差 2px。修法：有宿主时用 DOM 探针量字体盒总高（同探针 span 的元素矩形高，实测恒等于版式字体盒；Range 高在大字号下是墨迹高不能用），拆分沿用 canvas 比例。`whitespace-line-box`/`tight-line-height` 一并验证不回归；运行时表 **128/129**（仅剩 `dom-api` 缺盒）。
+> - 已知缺口：`runtime-layout` 的 `dom-api` 零尺寸盒缺盒；嵌套行内元素（span 里再放 vertical-align 图形）的基线扁平化；mask 多层/luminance/repeating 与判定路径；水果忍者 3–4% 基线漂移；高 DPR/微信画质、120Hz 真机矩阵、持久 Rust 布局树、画布脏子矩形上传。
 >
 > ---
 >
@@ -251,7 +252,7 @@ typora/
 $env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 
 node tools/conformance-typora.mjs                      # 判定集 126/126
-node tools/runtime-layout.mjs --all --emit-dir out/runtime   # 124/126（grid-row-span 2px、dom-api 零尺寸盒）
+node tools/runtime-layout.mjs --all --emit-dir out/runtime   # 128/129（dom-api 零尺寸盒）
 node tools/pixel-probes.mjs                            # 63/63
 node tools/frame-budget.mjs                            # PASS
 node tools/viewport-adapt.mjs                          # PASS
