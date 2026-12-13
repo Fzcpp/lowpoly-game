@@ -25,9 +25,6 @@
 [submodule "games/random-dice"]
 	path = games/random-dice
 	url = https://github.com/Fzcpp/random-dice.git
-[submodule "games/switch-lab"]
-	path = games/switch-lab
-	url = https://github.com/Fzcpp/switch-lab.git
 [submodule "typora"]
 	path = typora
 	url = https://github.com/Fzcpp/typora.git
