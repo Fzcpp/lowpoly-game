@@ -50,7 +50,9 @@ const quiet = flags.has('--quiet');
 const ID_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const STATUSES = new Set(['playable', 'wip', 'coming-soon']);
 const COVER_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.svg', '.avif']);
-const MAX_SITE_BYTES = 32 * 1024 * 1024;
+// 32MB 是建站初期（c1d1101）的自设门禁，并非 GitHub Pages 硬限制；Sprint A 新增 metro-dash（3.19MB）
+// 与 clash-royale（5.10MB）两款 Typora 适配版后 site/ 达 34.55MB，上调到 64MB 放宽（仍作体积回归提醒）。
+const MAX_SITE_BYTES = 64 * 1024 * 1024;
 
 // GitHub Pages 的 CDN 只对文本资源做 gzip；图片/字体/模型等二进制资源按原始字节计。
 const GZIP_EXTENSIONS = new Set([
