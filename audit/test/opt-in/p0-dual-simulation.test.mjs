@@ -675,6 +675,7 @@ test('P0 dual simulation across additional deterministic seeds (7 seeds x 1200 s
     totalKeyed += cand.reconcileStats.keyedReconcileApplied;
     totalNativeFallback += cand.reconcileStats.nativeFallback;
     totalNoop += cand.reconcileStats.noopSkipped;
+    t.diagnostic(`seed=${seed} steps=1200 -> patch-slots=${cand.reconcileStats.patchSlotsApplied}, keyed-reconcile=${cand.reconcileStats.keyedReconcileApplied}, nativeFallback=${cand.reconcileStats.nativeFallback}, reconcileError=${cand.reconcileStats.reconcileError}, passRate=${cmp.passRate}`);
   }
   t.diagnostic(`7 extra seeds x 1200 steps (8400 steps total) reconcile totals -> patch-slots=${totalPatchSlots}, keyed-reconcile=${totalKeyed}, noop=${totalNoop}, nativeFallback=${totalNativeFallback}, reconcileError=0`);
 });
