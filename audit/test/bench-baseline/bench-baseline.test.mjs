@@ -42,6 +42,8 @@ import {
 import {
   computeFourBlockCoreSummary,
   buildCombinedReport,
+  buildCaveats,
+  renderCombinedMarkdown,
 } from '../../tools/bench-baseline/build-summary-report.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -377,6 +379,73 @@ test('收卷汇总：负载通过子集与全量样本子集区分、windowValid
   assert.equal(combined.summary.windowValid, false);
   assert.equal(combined.summary.formalAttemptsWindowValidTrue, 0);
   assert.equal(combined.summary.coldDeckFrameMsRefMedian, core.blocks['cold-deck'].frameMs.median);
+});
+
+test('P2 评审修正回归：Attempt-1 时间线不作伪干扰断言、pointerup 布局归因不作超证据定论', () => {
+  const cav = buildCaveats();
+  assert.equal(cav.length, 6);
+  assert.ok(cav[1].includes('maxLoadPctObserved=74.64%'));
+  assert.ok(cav[1].includes('loadPct>=60'));
+  assert.ok(cav[1].includes('maxDev=50.6%'));
+  assert.ok(cav[1].includes('0.9636'));
+  assert.ok(cav[1].includes('19:26:24.716'));
+  assert.ok(cav[1].includes('不作为第 7 对/postWindow 干扰窗证据'));
+  assert.ok(cav[1].includes('外部负载来源未完全定因'));
+  assert.ok(!cav[1].includes('19:26:27–19:30 间在本机另起 Chrome'));
+  assert.ok(cav[4].includes('syncLayoutMs 恒为 0'));
+
+  const statObj = (medianVal = 10) => ({ median: medianVal, p50: medianVal, p95: medianVal, min: medianVal, max: medianVal, n: 8 });
+  const makeTestBlocks = (medianVal = 10) => Object.fromEntries(
+    FOUR_BLOCKS.map((b) => [b, Object.fromEntries(
+      ['frameMs', 'layoutMs', 'collectMs', 'drawMs', 'D', 'remainderMs', 'syncMs', 'pointerUpSyncMs', 'rowT', 'wallToSettled'].map((k) => [k, statObj(medianVal)]),
+    )]),
+  );
+  const sample = {
+    schemaVersion: 1,
+    windowValid: false,
+    generatedAt: '2026-12-24T12:00:00.000Z',
+    caveats: cav,
+    referenceFourBlocks: {
+      blocks: makeTestBlocks(10),
+      loadPassingBlocks: Object.fromEntries(FOUR_BLOCKS.map((b) => [b, { frameMs: statObj(10) }])),
+      allFunctionalSamplesCount: 64,
+      loadPassingSamplesCount: 64,
+    },
+    comparisonVsEb90fb9: null,
+    attempts: [
+      {
+        outerMeta: { runTag: 'formal-attempt-1', windowValid: false, windowValidFailedChecks: ['probesPass'], windowValidChecks: {} },
+        fullOuterMeta: { lockReleaseInfo: {}, baselineIntegrityAfter: { commitMatch: true, gitStatusClean: true, wasmSha256Match: true } },
+        buildVerification: {},
+        referenceFourBlocks: {
+          blocks: makeTestBlocks(10),
+          loadPassingBlocks: Object.fromEntries(FOUR_BLOCKS.map((b) => [b, { frameMs: statObj(10) }])),
+          allFunctionalSamplesCount: 62,
+          loadPassingSamplesCount: 62,
+        },
+        traceDiagnosticSummary: null,
+      },
+      {
+        outerMeta: { runTag: 'formal-attempt-2', windowValid: false, windowValidFailedChecks: ['probesPass'], windowValidChecks: {} },
+        fullOuterMeta: {},
+        buildVerification: {},
+        referenceFourBlocks: {
+          blocks: makeTestBlocks(10),
+          loadPassingBlocks: Object.fromEntries(FOUR_BLOCKS.map((b) => [b, { frameMs: statObj(10) }])),
+          allFunctionalSamplesCount: 64,
+          loadPassingSamplesCount: 64,
+        },
+        traceDiagnosticSummary: null,
+      },
+    ],
+  };
+  const md = renderCombinedMarkdown(sample);
+  assert.ok(md.includes('非正式达标窗参考值，不作为 M0b 硬门通过证据'));
+  assert.ok(md.includes('不作为第 7 对或 `postWindow` 的干扰窗证据'));
+  assert.ok(md.includes('同步布局与 rAF 内布局的具体耗时占比不作定论') || md.includes('本次不作归因定论'));
+  assert.ok(md.includes('实际间隔与历史并不完全相同'));
+  assert.ok(!md.includes('卡组切换的重排大头发生在'));
+  assert.ok(!md.includes('与历史 `phase1-ab-rebench.mjs:1005-1007` 同轨迹'));
 });
 
 test('bench-baseline 工具代码无 eval( / new Function 字面量，不调用 npm install', () => {

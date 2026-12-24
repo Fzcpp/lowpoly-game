@@ -36,10 +36,10 @@
   },
   "caveats": [
     "两次正式持锁窗 windowValid 均为 false，按协议停止重跑，未放宽任何 docs/06 §4.3 硬门。",
-    "attempt-1 失败主因：M35 任务在 19:26:27–19:30 间在本机另起 Chrome（持普通 slot），造成外部负载峰值 74.64%（2 个冷样本按事先声明 loadPct>=60% 规则剔除）与 postWindow maxDev=50.6%。",
+    "Attempt-1 第 7 对附近 loads 出现 >30（maxLoadPctObserved=74.64%，按 loadPct>=60 规则剔除 2 个冷样本）且 postWindow 6 指标比值一致变慢 ~48%（maxDev=50.6%）；锁外纯 Node CPU post/pre=0.9636。关于外部进程干扰：早前转述的 M35 run-mountir 干扰区间「19:26:27–19:30」取自其槽位 acquiredAt 时间戳，晚于本次 Attempt-1 锁释放（19:26:24.716，postWindow 结束于本地 19:26:24.715、全部结束于 19:26:25.198），不作为第 7 对/postWindow 干扰窗证据（该 runner 进程本身启动于 19:22:56 并先等待槽位锁 210s，其在等待期的活动与当时系统其他负载是否构成干扰无法从现有落盘数据确证，如实记为外部负载来源未完全定因）。",
     "attempt-2 失败主因：foreignChromeMax=0、锁全程归属正确、负载峰值仅 34.77%、样本 0 剔除且全部功能断言通过，但跑完 7.5 分钟高负载测量后 postWindow 单次探针相对冻结基线 maxDev=51.2%（6 指标比值 1.459–1.512），锁内 post/pre 比值 1.2174（在 [0.75,1.25] 内），锁外纯 CPU 固定循环 post/pre 比值为 1.3069（超出 ±25%），probesPass 与 postDriftWithinThreshold 不成立。preWindow 本身已在基线 1.20 附近（maxDev 23.9%），锁尾热节流/功耗预算回落使比值越过 1.25 基线水位线。",
-    "互斥 Lp-K-C-D 说明：裸跑不开 __typoraLayoutTrace，lastFrame 无 kernelMs，报告互斥四项 layoutMs（含 K）+ C + D + 余量；插桩轮按 rAF 归并 trace，混入 pointerup 尾部同步 flushLayout 产生的 trace，导致部分 Lp 中位为负，仅作插桩诊断原始值展示、不作 Lp 账本。",
-    "真实鼠标 page.mouse.click 与历史 eb90fb9 页内 dispatchEvent 差异：真实 pointerup 在 click handler 结束后执行 refreshHover→flushLayout，同步布局大量发生在 click 之后的 pointerup 尾部（pointerUpSyncMs 远大于 click 派发 syncMs），因此裸跑峰值 rAF 的 layoutMs 在卡组块仅约 1.3–1.7ms。",
+    "互斥 Lp-K-C-D 说明：裸跑不开 __typoraLayoutTrace，lastFrame 无 kernelMs，报告互斥四项 layoutMs（含 K）+ C + D + 余量；插桩轮 drainTrace 把两次 rAF tick 之间产生的所有 trace（含事件循环同步处理期间发生的 layout 调用）归并到下一行，与该行峰值 layoutMs 未必属于同一次布局调用，因此不据其相减给出 Lp 账本，仅作插桩诊断原始值展示。",
+    "真实鼠标 page.mouse.click 与历史 eb90fb9 页内 dispatchEvent 差异：实测 pointerUpSyncMs（整个宿主 pointerup 同步段耗时）中位明显大于按钮 click 派发 syncMs，而卡组块 rAF 峰值行 layoutMs 中位仅约 1.3–1.7ms；宿主 pointerup 在 events.js:517 存在 click 后 refreshHover→flushLayout 路径，但本次未聚合可分离同步/rAF 布局占比的数据（且 layoutMs>0 的峰值行按 boot.js:2048 定义 syncLayoutMs 恒为 0），同步布局与 rAF 内布局的具体耗时占比不作定论。",
     "本文件只覆盖 clash-royale 菜单切屏四块子项，不替代 M0b 滚动基线、真实 GL 计数与 DPR=2 等其余硬门。"
   ],
   "referenceFourBlocks": {
