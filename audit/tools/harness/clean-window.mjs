@@ -32,6 +32,7 @@ export const CLEAN_WINDOW_DEFAULTS = Object.freeze({
   windowProbeMaxDeviation: 0.25,
   prePostDriftThreshold: 0.25,
   loadMaxPct: 60,
+  healthPollMs: 350,
   postChromeWaitMs: 15000,
   postChromePollMs: 250,
 });
@@ -49,6 +50,8 @@ function parseMaybeInt(value) {
   if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) return Number(value.trim());
   return value;
 }
+
+const LOCK_INT_KEYS = new Set(['pid', 'quiet', 'slotsBeforeLock', 'chromeBeforeLock']);
 
 /**
  * 解析 chrome.lock 内容（支持 `key=value; key=value` 与 JSON 两种形式）。
@@ -78,7 +81,8 @@ export function parseLockContent(text) {
     if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
       value = value.slice(1, -1);
     }
-    if (key) out[key] = parseMaybeInt(value);
+    // 只对白名单整型字段转 Number；token/owner/task/start/startIso 永远是字符串，防纯数字 token 丢精度。
+    if (key) out[key] = LOCK_INT_KEYS.has(key) ? parseMaybeInt(value) : value;
   }
   if (Object.keys(out).length === 0) return null;
   return normalizeLockObject(out);
@@ -88,10 +92,15 @@ function normalizeLockObject(obj) {
   const lock = { ...obj };
   if (lock.start === undefined && lock.startIso !== undefined) lock.start = lock.startIso;
   if (lock.startIso === undefined && lock.start !== undefined) lock.startIso = lock.start;
+  for (const key of LOCK_INT_KEYS) {
+    if (lock[key] !== undefined) lock[key] = parseMaybeInt(lock[key]);
+  }
   lock.pid = lock.pid === undefined ? null : parseMaybeInt(lock.pid);
   lock.token = lock.token === undefined ? null : String(lock.token);
   lock.owner = lock.owner === undefined ? null : String(lock.owner);
   lock.task = lock.task === undefined ? null : String(lock.task);
+  if (lock.start !== undefined && lock.start !== null) lock.start = String(lock.start);
+  if (lock.startIso !== undefined && lock.startIso !== null) lock.startIso = String(lock.startIso);
   return lock;
 }
 
@@ -324,19 +333,25 @@ export function countChromeProcesses(processes) {
   for (const proc of processes) {
     if (!proc || typeof proc !== 'object') continue;
     const name = proc.name ?? proc.comm ?? proc.image ?? proc.processName ?? '';
-    if (name === '' || isChromeProcessName(name)) count += 1;
+    if (isChromeProcessName(name)) count += 1;
   }
   return count;
 }
 
 /**
  * 浏览器 root PID 的 OS 进程树后代闭包（含 crashpad 等子进程）。
+ * 只统计进程表中真实存在且进程名为 chrome/chromium 的进程；rootPid 不在进程表中时不凭空认领任何 own；
+ * rootPid 本身若非 chrome（cmd/node 启动器）不计入 own，其真实 chrome 后代仍按树闭包统计。
  * @param {Array<{pid:number, ppid:number, name?:string}>} processes
  * @param {number} rootPid
  */
 export function computeOwnChromeProcessClosure(processes, rootPid) {
   if (!Array.isArray(processes) || rootPid === undefined || rootPid === null) {
-    return { pids: [], count: 0 };
+    return { pids: [], count: 0, rootPresent: false, rootIsChrome: false };
+  }
+  const root = Number(rootPid);
+  if (!Number.isFinite(root)) {
+    return { pids: [], count: 0, rootPresent: false, rootIsChrome: false };
   }
   const childrenByPpid = new Map();
   const byPid = new Map();
@@ -349,8 +364,12 @@ export function computeOwnChromeProcessClosure(processes, rootPid) {
     if (!childrenByPpid.has(ppid)) childrenByPpid.set(ppid, []);
     childrenByPpid.get(ppid).push(pid);
   }
+  if (!byPid.has(root)) {
+    return { pids: [], count: 0, rootPresent: false, rootIsChrome: false };
+  }
+  const procName = (proc) => proc.name ?? proc.comm ?? proc.image ?? proc.processName ?? '';
   const visited = new Set();
-  const queue = [Number(rootPid)];
+  const queue = [root];
   while (queue.length > 0) {
     const pid = queue.shift();
     if (visited.has(pid)) continue;
@@ -361,26 +380,28 @@ export function computeOwnChromeProcessClosure(processes, rootPid) {
   const ownPids = [];
   for (const pid of visited) {
     const proc = byPid.get(pid);
-    if (pid === Number(rootPid)) {
-      ownPids.push(pid);
-      continue;
-    }
     if (!proc) continue;
-    const name = proc.name ?? proc.comm ?? proc.image ?? '';
-    if (name === '' || isChromeProcessName(name)) ownPids.push(pid);
+    if (isChromeProcessName(procName(proc))) ownPids.push(pid);
   }
-  return { pids: ownPids, count: ownPids.length };
+  return {
+    pids: ownPids,
+    count: ownPids.length,
+    rootPresent: true,
+    rootIsChrome: isChromeProcessName(procName(byPid.get(root))),
+  };
 }
 
 export function computeForeignChromeCount({ totalChrome, ownChrome }) {
   if (!Number.isInteger(totalChrome) || totalChrome < 0) return null;
   if (!Number.isInteger(ownChrome) || ownChrome < 0) return null;
-  return Math.max(0, totalChrome - ownChrome);
+  if (ownChrome > totalChrome) return null;
+  return totalChrome - ownChrome;
 }
 
 /**
  * 把 probeChrome 的返回值归一成 { totalChrome, ownChrome, foreignChrome }。
  * 支持 number / processes 数组 / { totalChrome, ownChrome, foreignChrome }。
+ * ownChrome > totalChrome 或自相矛盾时返回 valid:false（不静默夹成 0）。
  */
 export function normalizeChromeProbeResult(probeValue, options = {}) {
   const rootPid = options.rootPid ?? null;
@@ -389,7 +410,9 @@ export function normalizeChromeProbeResult(probeValue, options = {}) {
       return { valid: false, totalChrome: null, ownChrome: null, foreignChrome: null };
     }
     const own = probeValue === 0 ? 0 : (Number.isInteger(options.ownChrome) ? options.ownChrome : 0);
-    return { valid: true, totalChrome: probeValue, ownChrome: own, foreignChrome: Math.max(0, probeValue - own) };
+    const foreign = computeForeignChromeCount({ totalChrome: probeValue, ownChrome: own });
+    if (foreign === null) return { valid: false, totalChrome: probeValue, ownChrome: own, foreignChrome: null };
+    return { valid: true, totalChrome: probeValue, ownChrome: own, foreignChrome: foreign };
   }
   if (Array.isArray(probeValue)) {
     const total = countChromeProcesses(probeValue);
@@ -400,7 +423,9 @@ export function normalizeChromeProbeResult(probeValue, options = {}) {
     } else if (Number.isInteger(options.ownChrome)) {
       own = options.ownChrome;
     }
-    return { valid: true, totalChrome: total, ownChrome: own, foreignChrome: Math.max(0, total - own) };
+    const foreign = computeForeignChromeCount({ totalChrome: total, ownChrome: own });
+    if (foreign === null) return { valid: false, totalChrome: total, ownChrome: own, foreignChrome: null };
+    return { valid: true, totalChrome: total, ownChrome: own, foreignChrome: foreign };
   }
   if (probeValue && typeof probeValue === 'object') {
     if (Array.isArray(probeValue.processes)) {
@@ -409,9 +434,13 @@ export function normalizeChromeProbeResult(probeValue, options = {}) {
         ownChrome: probeValue.ownChrome ?? options.ownChrome,
       });
       if (!fromProcesses.valid) return fromProcesses;
-      if (Number.isInteger(probeValue.totalChrome) || Number.isInteger(probeValue.totalChromeCount)) {
-        fromProcesses.totalChrome = probeValue.totalChrome ?? probeValue.totalChromeCount;
-        fromProcesses.foreignChrome = computeForeignChromeCount({ totalChrome: fromProcesses.totalChrome, ownChrome: fromProcesses.ownChrome });
+      if (probeValue.totalChrome !== undefined || probeValue.totalChromeCount !== undefined) {
+        const t = probeValue.totalChrome ?? probeValue.totalChromeCount;
+        if (!Number.isInteger(t) || t < 0) return { valid: false, totalChrome: null, ownChrome: null, foreignChrome: null };
+        const f = computeForeignChromeCount({ totalChrome: t, ownChrome: fromProcesses.ownChrome });
+        if (f === null) return { valid: false, totalChrome: t, ownChrome: fromProcesses.ownChrome, foreignChrome: null };
+        fromProcesses.totalChrome = t;
+        fromProcesses.foreignChrome = f;
       }
       return fromProcesses;
     }
@@ -422,13 +451,19 @@ export function normalizeChromeProbeResult(probeValue, options = {}) {
     if (total === null) return { valid: false, totalChrome: null, ownChrome: null, foreignChrome: null };
     if (Number.isInteger(ownRaw) && ownRaw >= 0) {
       const foreign = computeForeignChromeCount({ totalChrome: total, ownChrome: ownRaw });
-      return { valid: foreign !== null, totalChrome: total, ownChrome: ownRaw, foreignChrome: foreign };
+      if (foreign === null) return { valid: false, totalChrome: total, ownChrome: ownRaw, foreignChrome: null };
+      return { valid: true, totalChrome: total, ownChrome: ownRaw, foreignChrome: foreign };
     }
     if (Number.isInteger(foreignRaw) && foreignRaw >= 0) {
-      return { valid: true, totalChrome: total, ownChrome: Math.max(0, total - foreignRaw), foreignChrome: foreignRaw };
+      if (foreignRaw > total) return { valid: false, totalChrome: total, ownChrome: null, foreignChrome: foreignRaw };
+      const own = total - foreignRaw;
+      const foreign = computeForeignChromeCount({ totalChrome: total, ownChrome: own });
+      return { valid: foreign !== null, totalChrome: total, ownChrome: own, foreignChrome: foreign };
     }
     const own = total === 0 ? 0 : (Number.isInteger(options.ownChrome) ? options.ownChrome : 0);
-    return { valid: true, totalChrome: total, ownChrome: own, foreignChrome: Math.max(0, total - own) };
+    const foreign = computeForeignChromeCount({ totalChrome: total, ownChrome: own });
+    if (foreign === null) return { valid: false, totalChrome: total, ownChrome: own, foreignChrome: null };
+    return { valid: true, totalChrome: total, ownChrome: own, foreignChrome: foreign };
   }
   return { valid: false, totalChrome: null, ownChrome: null, foreignChrome: null };
 }
@@ -683,6 +718,8 @@ export function computeWindowValid(record = {}) {
   add('openContextsAfterClose', isZero(record.openContextsAfterClose), record.openContextsAfterClose, 0);
   add('contextsOpenAtEnd', isZero(record.contextsOpenAtEnd), record.contextsOpenAtEnd, 0);
   add('foreignChromeMax', isZero(record.foreignChromeMax), record.foreignChromeMax, 0);
+  add('foreignProbeInvalid', isFalse(record.foreignProbeInvalid), record.foreignProbeInvalid, false);
+  add('foreignLockDetected', record.foreignLockDetected !== true, record.foreignLockDetected, false);
   add('scriptExitCode', isZero(record.scriptExitCode), record.scriptExitCode, 0);
   add('fatalError', isFalse(record.fatalError), record.fatalError, false);
   add('pageErrorsTotal', isZero(record.pageErrorsTotal), record.pageErrorsTotal, 0);
@@ -803,6 +840,9 @@ export async function runCleanWindow(options = {}) {
   const loadMaxPct = options.loadMaxPct ?? CLEAN_WINDOW_DEFAULTS.loadMaxPct;
   const postChromeWaitMs = options.postChromeWaitMs ?? CLEAN_WINDOW_DEFAULTS.postChromeWaitMs;
   const postChromePollMs = options.postChromePollMs ?? CLEAN_WINDOW_DEFAULTS.postChromePollMs;
+  const healthPollMs = options.healthPollMs ?? CLEAN_WINDOW_DEFAULTS.healthPollMs;
+  const timerSet = typeof options.setTimeout === 'function' ? options.setTimeout : setTimeout;
+  const timerClear = typeof options.clearTimeout === 'function' ? options.clearTimeout : clearTimeout;
   const drainPollMs = options.drainPollMs ?? options.pollIntervalMs ?? CLEAN_WINDOW_DEFAULTS.drainPollMs;
   const drainMaxMs = options.drainMaxMs ?? options.maxWaitMs ?? CLEAN_WINDOW_DEFAULTS.drainMaxMs;
 
@@ -832,6 +872,8 @@ export async function runCleanWindow(options = {}) {
     openContextsAfterClose: null,
     contextsOpenAtEnd: null,
     foreignChromeMax: null,
+    foreignProbeInvalid: false,
+    foreignLockDetected: false,
     scriptExitCode: null,
     fatalError: false,
     pageErrorsTotal: null,
@@ -966,7 +1008,7 @@ export async function runCleanWindow(options = {}) {
   outerMeta.lockCreatedByWrapper = true;
   outerMeta.lockHeldThroughout = true;
 
-  const recordHealth = async (label, opts = {}) => {
+  const performHealthCheck = async (label, opts = {}) => {
     lockCheckCount += 1;
     const read = readLockFile(lockPath);
     const lockPresent = read.exists;
@@ -1005,6 +1047,61 @@ export async function runCleanWindow(options = {}) {
     };
     healthSamples.push(sample);
     return sample;
+  };
+
+  // 所有健康检查串行化，避免周期巡检与子进程 sampleHealth 并发交错破坏计数/顺序。
+  let healthChain = Promise.resolve();
+  const recordHealth = (label, opts = {}) => {
+    const run = healthChain.then(() => performHealthCheck(label, opts));
+    healthChain = run.then(() => {}, () => {});
+    return run;
+  };
+
+  // 持锁期间的主动周期巡检器（覆盖 preWindow、child 运行期、postWindow）。
+  let pollerStopped = true;
+  let pollerLoopPromise = null;
+  let pollerTimer = null;
+  let pollerWake = null;
+  const startPoller = () => {
+    if (pollerLoopPromise || !(healthPollMs > 0)) return;
+    pollerStopped = false;
+    pollerLoopPromise = (async () => {
+      while (!pollerStopped) {
+        await new Promise((resolve) => {
+          if (pollerStopped) {
+            resolve();
+            return;
+          }
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            if (pollerTimer !== null) {
+              timerClear(pollerTimer);
+              pollerTimer = null;
+            }
+            pollerWake = null;
+            resolve();
+          };
+          pollerWake = done;
+          pollerTimer = timerSet(done, healthPollMs);
+        });
+        if (pollerStopped) break;
+        await recordHealth('poll');
+      }
+    })().catch(() => {});
+  };
+  const stopPoller = async () => {
+    pollerStopped = true;
+    if (pollerWake) pollerWake();
+    if (pollerTimer !== null) {
+      timerClear(pollerTimer);
+      pollerTimer = null;
+    }
+    if (pollerLoopPromise) {
+      await pollerLoopPromise;
+      pollerLoopPromise = null;
+    }
   };
 
   // 建锁后立即复核（preChromeCount / preSlotsBeforeLock）
@@ -1098,6 +1195,8 @@ export async function runCleanWindow(options = {}) {
   };
 
   try {
+    startPoller();
+    await recordHealth('pre-window');
     preWindowProbe = await evaluatePhaseProbe('preWindow');
     outerMeta.preWindowProbeValue = preWindowProbe.value;
     outerMeta.preWindowDrift = preWindowProbe.deviation;
@@ -1125,16 +1224,19 @@ export async function runCleanWindow(options = {}) {
       sleep: sleepFn,
     };
     outerMeta.childStartedAt = nowFn();
-    if (typeof options.runChild === 'function') {
+    const childRunner = typeof options.runChild === 'function' ? options.runChild : options.spawnChild;
+    let childPromise = null;
+    try {
+      childPromise = Promise.resolve(childRunner(childCtx));
+    } catch (err) {
+      childError = err && err.message ? err.message : String(err);
+      childResult = { exitCode: 1, fatalError: true };
+    }
+    if (childPromise) {
+      // 短 child 也至少在其运行窗口内穿插一次即时巡检（周期 timer 可能尚未触发）。
+      await recordHealth('poll:child-start');
       try {
-        childResult = await options.runChild(childCtx);
-      } catch (err) {
-        childError = err && err.message ? err.message : String(err);
-        childResult = { exitCode: 1, fatalError: true };
-      }
-    } else {
-      try {
-        childResult = await options.spawnChild(childCtx);
+        childResult = await childPromise;
       } catch (err) {
         childError = err && err.message ? err.message : String(err);
         childResult = { exitCode: 1, fatalError: true };
@@ -1182,6 +1284,9 @@ export async function runCleanWindow(options = {}) {
       outerMeta.allLoadsOk = false;
     }
 
+    // 周期巡检覆盖到 postWindow 结束；进入尾态 postChrome 轮询前停止，避免与尾态探针交错。
+    await stopPoller();
+
     // postChromeCount：尾态实测 + 允许轮询等待归零最多 15s
     const postChildHealth = healthSamples[healthSamples.length - 1];
     const initialPostCount = postChildHealth && postChildHealth.chromeProbeValid ? postChildHealth.chromeTotal : null;
@@ -1210,6 +1315,8 @@ export async function runCleanWindow(options = {}) {
   } catch (err) {
     childError = childError || (err && err.message ? err.message : String(err));
     outerMeta.fatalError = true;
+  } finally {
+    await stopPoller();
   }
 
   // ---- 7. 收尾字段（即使异常也释放锁并落 outerMeta）----
@@ -1225,18 +1332,17 @@ export async function runCleanWindow(options = {}) {
   if (resultObj.fatalError !== undefined) {
     outerMeta.fatalError = Boolean(resultObj.fatalError) || outerMeta.fatalError === true;
   }
-  const pageErrorsTotalRaw = resultObj.pageErrorsTotal !== undefined
-    ? resultObj.pageErrorsTotal
-    : (Array.isArray(resultObj.pageErrors) ? resultObj.pageErrors.length : (typeof resultObj.pageErrors === 'number' ? resultObj.pageErrors : 0));
+  // 子进程未上报的页面错误/上下文泄漏字段保持 null（绝不默认 0 假绿）；computeWindowValid 对 null 判 false。
+  let pageErrorsTotalRaw = null;
+  if (resultObj.pageErrorsTotal !== undefined) pageErrorsTotalRaw = resultObj.pageErrorsTotal;
+  else if (Array.isArray(resultObj.pageErrors)) pageErrorsTotalRaw = resultObj.pageErrors.length;
+  else if (typeof resultObj.pageErrors === 'number') pageErrorsTotalRaw = resultObj.pageErrors;
   outerMeta.pageErrorsTotal = pageErrorsTotalRaw;
 
-  const openAfterRaw = resultObj.openContextsAfterClose !== undefined
-    ? resultObj.openContextsAfterClose
-    : (resultObj.contextsOpenAtEnd !== undefined ? resultObj.contextsOpenAtEnd : 0);
-  outerMeta.openContextsAfterClose = openAfterRaw;
-  const openAtEndRaw = resultObj.contextsOpenAtEnd !== undefined
-    ? resultObj.contextsOpenAtEnd
-    : (resultObj.openContextsAtEnd !== undefined ? resultObj.openContextsAtEnd : openAfterRaw);
+  outerMeta.openContextsAfterClose = resultObj.openContextsAfterClose !== undefined ? resultObj.openContextsAfterClose : null;
+  let openAtEndRaw = null;
+  if (resultObj.contextsOpenAtEnd !== undefined) openAtEndRaw = resultObj.contextsOpenAtEnd;
+  else if (resultObj.openContextsAtEnd !== undefined) openAtEndRaw = resultObj.openContextsAtEnd;
   outerMeta.contextsOpenAtEnd = openAtEndRaw;
 
   outerMeta.probesPass = Boolean(preWindowProbe.provided && preWindowProbe.pass && postWindowProbe.provided && postWindowProbe.pass && outerMeta.preLockProbePass !== false);
@@ -1439,10 +1545,11 @@ async function runCli(argv = process.argv.slice(2)) {
       done = true;
       resolve(result);
     };
-    child.on('error', (err) => finish({ exitCode: 1, fatalError: true, pageErrorsTotal: 0, openContextsAfterClose: 0, childError: err.message }));
+    child.on('error', (err) => finish({ exitCode: 1, fatalError: true, childError: err.message }));
     child.on('exit', (code, signal) => {
       const exitCode = code !== null && code !== undefined ? code : (signal ? 128 : 1);
-      finish({ exitCode, fatalError: false, pageErrorsTotal: 0, openContextsAfterClose: 0 });
+      // CLI 未测量页面错误/context 泄漏，不伪造 0：保持未上报（null），交由上层/未来 wrapper 注入。
+      finish({ exitCode, fatalError: false });
     });
   });
   const result = await runCleanWindow({

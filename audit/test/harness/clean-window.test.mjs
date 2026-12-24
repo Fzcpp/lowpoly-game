@@ -53,6 +53,10 @@ function makeClock(start = 1000000) {
   };
 }
 
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function makeValidRecord(overrides = {}) {
   return {
     drainTimedOut: false,
@@ -69,6 +73,8 @@ function makeValidRecord(overrides = {}) {
     openContextsAfterClose: 0,
     contextsOpenAtEnd: 0,
     foreignChromeMax: 0,
+    foreignProbeInvalid: false,
+    foreignLockDetected: false,
     scriptExitCode: 0,
     fatalError: false,
     pageErrorsTotal: 0,
@@ -298,7 +304,7 @@ test('chrome 进程名/树闭包/foreign 计算：crashpad 子进程计入 own�
   assert.equal(own.count, 4);
   assert.equal(computeForeignChromeCount({ totalChrome: 5, ownChrome: own.count }), 1);
   assert.equal(computeForeignChromeCount({ totalChrome: 4, ownChrome: 4 }), 0);
-  assert.equal(computeForeignChromeCount({ totalChrome: 5, ownChrome: 6 }), 0);
+  assert.equal(computeForeignChromeCount({ totalChrome: 5, ownChrome: 6 }), null, 'own>total 不得静默夹成 0');
   assert.equal(computeForeignChromeCount({ totalChrome: -1, ownChrome: 0 }), null);
   assert.equal(computeOwnChromeProcessClosure(processes, null).count, 0);
 
@@ -515,7 +521,8 @@ test('computeWindowValid：有效记录通过；逐项破坏任一硬条件必�
     'drainTimedOut', 'slotsBeforeLock', 'preSlotsBeforeLock', 'preChromeCount',
     'lockCreatedByWrapper', 'lockHeldThroughout', 'lockMissingDuringRunCount',
     'lockReleased', 'lockExistsAfterRelease', 'postChromeCount', 'postSlotsBeforeRelease',
-    'openContextsAfterClose', 'contextsOpenAtEnd', 'foreignChromeMax', 'scriptExitCode',
+    'openContextsAfterClose', 'contextsOpenAtEnd', 'foreignChromeMax', 'foreignProbeInvalid',
+    'foreignLockDetected', 'scriptExitCode',
     'fatalError', 'pageErrorsTotal', 'preLockProbePass', 'preWindowDrift', 'postWindowDrift',
     'prePostDriftMax', 'probesPass', 'loadAvgMaxPct', 'allLoadsOk',
   ]) {
@@ -538,6 +545,9 @@ test('computeWindowValid：有效记录通过；逐项破坏任一硬条件必�
     ['contextsOpenAtEnd', 1],
     ['foreignChromeMax', 1],
     ['foreignChromeMax', null],
+    ['foreignProbeInvalid', true],
+    ['foreignProbeInvalid', null],
+    ['foreignLockDetected', true],
     ['scriptExitCode', 1],
     ['scriptExitCode', null],
     ['fatalError', true],
@@ -560,7 +570,7 @@ test('computeWindowValid：有效记录通过；逐项破坏任一硬条件必�
   }
 
   // 缺字段 / undefined 不放行
-  for (const key of ['drainTimedOut', 'preChromeCount', 'lockHeldThroughout', 'lockReleased', 'postChromeCount', 'foreignChromeMax', 'scriptExitCode', 'probesPass', 'loadAvgMaxPct', 'allLoadsOk']) {
+  for (const key of ['drainTimedOut', 'preChromeCount', 'lockHeldThroughout', 'lockReleased', 'postChromeCount', 'foreignChromeMax', 'foreignProbeInvalid', 'scriptExitCode', 'probesPass', 'loadAvgMaxPct', 'allLoadsOk']) {
     const rec = { ...base };
     delete rec[key];
     assert.equal(computeWindowValid(rec).windowValid, false, `缺 ${key} 应 false`);
@@ -873,7 +883,7 @@ test('runCleanWindow：postChromeCount 轮询归零通过 / 超时保留非零�
     assert.equal(okRes.windowValid, true, JSON.stringify(okRes.outerMeta.windowValidFailed));
     assert.equal(okRes.outerMeta.postChromeCount, 0);
     assert.equal(okRes.outerMeta.postChromeWaitTimedOut, false);
-    assert.equal(okRes.outerMeta.postChromeWaitAttempts, 3);
+    assert.equal(okRes.outerMeta.postChromeWaitAttempts, 2);
 
     // 轮询超时：始终残留 2 个（own 2 → foreign 0，仅 postChrome 超门）
     let childDone2 = false;
@@ -957,11 +967,286 @@ test('runCleanWindow：退出码非 0 / 页面错误 / 上下文泄漏 / child �
   }
 });
 
+test('parseLockContent P2-3：仅白名单整型字段转 Number；32 位纯数字 token 保持字符串并可正常释放', () => {
+  const team = makeTempTeam();
+  try {
+    const token = '12345678901234567890123456789012';
+    const created = createExclusiveLock({
+      lockPath: team.lockPath,
+      owner: '12345',
+      task: '67890',
+      pid: 123,
+      token,
+      now: () => 1000,
+    });
+    assert.equal(created.ok, true);
+    const read = readLockFile(team.lockPath);
+    assert.strictEqual(read.lock.token, token);
+    assert.strictEqual(typeof read.lock.token, 'string');
+    assert.strictEqual(read.lock.owner, '12345');
+    assert.strictEqual(read.lock.task, '67890');
+    assert.strictEqual(read.lock.pid, 123);
+    assert.strictEqual(read.lock.quiet, 1);
+    assert.strictEqual(read.lock.slotsBeforeLock, 0);
+    assert.strictEqual(read.lock.chromeBeforeLock, 0);
+    assert.equal(lockMatchesOwner(read.lock, { pid: 123, token }), true);
+
+    const roundTrip = parseLockContent(formatLockContent({
+      owner: 'owner-1',
+      task: 'task-1',
+      pid: 55,
+      token,
+      startIso: '2026-01-01T00:00:00.000Z',
+      quiet: 1,
+      slotsBeforeLock: 0,
+      chromeBeforeLock: 0,
+    }));
+    assert.strictEqual(roundTrip.token, token);
+    assert.strictEqual(typeof roundTrip.startIso, 'string');
+    assert.strictEqual(roundTrip.quiet, 1);
+    assert.strictEqual(roundTrip.pid, 55);
+    assert.equal(lockMatchesOwner(roundTrip, { pid: 55, token }), true);
+
+    const released = releaseExclusiveLock({ lockPath: team.lockPath, pid: 123, token, now: () => 2000 });
+    assert.equal(released.released, true);
+    assert.equal(released.code, 'RELEASED');
+    assert.equal(released.lockExistsAfterRelease, false);
+    assert.equal(fs.existsSync(team.lockPath), false);
+  } finally {
+    team.cleanup();
+  }
+});
+
+test('chrome 进程闭包 P1-3：不存在/非 chrome rootPid 不凭空计入 own；own>total 归一 invalid', () => {
+  const processes = [
+    { pid: 100, ppid: 50, name: 'chrome.exe' },
+    { pid: 101, ppid: 100, name: 'chrome.exe' },
+    { pid: 200, ppid: 1, name: 'chrome.exe' },
+  ];
+  // rootPid=999999 不在进程表 → own 0
+  const missing = computeOwnChromeProcessClosure(processes, 999999);
+  assert.equal(missing.count, 0);
+  assert.deepEqual(missing.pids, []);
+  assert.equal(missing.rootPresent, false);
+  // rootPid=50 是未入表的 cmd/node 启动器 → 不得把不存在的 50 或孤儿 chrome 认作 own
+  const launcherAbsent = computeOwnChromeProcessClosure(processes, 50);
+  assert.equal(launcherAbsent.count, 0);
+  assert.equal(launcherAbsent.rootPresent, false);
+
+  const normMissing = normalizeChromeProbeResult(processes, { rootPid: 999999 });
+  assert.equal(normMissing.valid, true);
+  assert.equal(normMissing.totalChrome, 3);
+  assert.equal(normMissing.ownChrome, 0);
+  assert.equal(normMissing.foreignChrome, 3);
+  const normLauncherAbsent = normalizeChromeProbeResult(processes, { rootPid: 50 });
+  assert.equal(normLauncherAbsent.ownChrome, 0);
+  assert.equal(normLauncherAbsent.foreignChrome, 3);
+
+  // 进程表含 cmd.exe 50 且 chrome 100/101 是其树后代：own 仅实际 chrome 100/101，非 chrome 50 不计，foreign 检出 200
+  const withLauncher = [{ pid: 50, ppid: 1, name: 'cmd.exe' }, ...processes];
+  const closure = computeOwnChromeProcessClosure(withLauncher, 50);
+  assert.deepEqual(closure.pids.slice().sort((a, b) => a - b), [100, 101]);
+  assert.equal(closure.count, 2);
+  assert.equal(closure.rootPresent, true);
+  assert.equal(closure.rootIsChrome, false);
+  const normLauncher = normalizeChromeProbeResult(withLauncher, { rootPid: 50 });
+  assert.equal(normLauncher.valid, true);
+  assert.equal(normLauncher.totalChrome, 3);
+  assert.equal(normLauncher.ownChrome, 2);
+  assert.equal(normLauncher.foreignChrome, 1);
+
+  // own > total / total 自相矛盾 → valid:false，不静默夹成 foreign=0
+  const inconsistent = normalizeChromeProbeResult({ totalChrome: 3, ownChrome: 5 });
+  assert.equal(inconsistent.valid, false);
+  assert.equal(inconsistent.foreignChrome, null);
+  assert.equal(normalizeChromeProbeResult(3, { ownChrome: 5 }).valid, false);
+  assert.equal(normalizeChromeProbeResult({ totalChrome: 3, foreignChrome: 5 }).valid, false);
+  assert.equal(normalizeChromeProbeResult({ totalChrome: 3, ownChrome: 5, processes }).valid, false);
+});
+
+test('runCleanWindow P1-3 端到端：rootPid 为未入表启动器/不存在 PID 时 foreignChrome 正确检出并判 windowValid=false', async () => {
+  const chrome3 = [
+    { pid: 100, ppid: 50, name: 'chrome.exe' },
+    { pid: 101, ppid: 100, name: 'chrome.exe' },
+    { pid: 200, ppid: 1, name: 'chrome.exe' },
+  ];
+  const cases = [
+    { rootPid: 50, processes: chrome3, expectOwn: 0, expectForeign: 3 },
+    { rootPid: 999999, processes: chrome3, expectOwn: 0, expectForeign: 3 },
+    {
+      rootPid: 50,
+      processes: [{ pid: 50, ppid: 1, name: 'cmd.exe' }, ...chrome3],
+      expectOwn: 2,
+      expectForeign: 1,
+    },
+  ];
+  for (const item of cases) {
+    const team = makeTempTeam();
+    try {
+      let mid = false;
+      let sample = null;
+      const probeChrome = async () => (mid ? item.processes : []);
+      const res = await runCleanWindow(baseRunOptions(team, makeClock(), probeChrome, {
+        pid: 777,
+        token: 'tok-p1-3-foreign',
+        runChild: async (ctx) => {
+          ctx.setBrowserRootPid(item.rootPid);
+          mid = true;
+          sample = await ctx.sampleHealth('during-browser');
+          mid = false;
+          return defaultChildResult();
+        },
+      }));
+      assert.ok(sample, `rootPid=${item.rootPid} 应采样到健康状态`);
+      assert.equal(sample.chromeTotal, 3, `rootPid=${item.rootPid} totalChrome`);
+      assert.equal(sample.chromeOwn, item.expectOwn, `rootPid=${item.rootPid} ownChrome 不得把不存在/非 chrome pid 算入`);
+      assert.equal(sample.chromeForeign, item.expectForeign, `rootPid=${item.rootPid} foreignChrome`);
+      assert.equal(res.windowValid, false, `rootPid=${item.rootPid} 存在外来 Chrome 必须 invalid`);
+      assert.equal(res.outerMeta.foreignChromeMax, item.expectForeign);
+      assert.ok(res.outerMeta.windowValidFailed.includes('foreignChromeMax'));
+      assert.equal(res.outerMeta.foreignProbeInvalid, false);
+      assert.equal(res.outerMeta.lockReleased, true);
+      assert.equal(res.outerMeta.lockExistsAfterRelease, false);
+    } finally {
+      team.cleanup();
+    }
+  }
+});
+
+test('runCleanWindow P1-4：子进程未上报 pageErrorsTotal/openContexts/contextsOpenAtEnd 保持 null 并判 windowValid=false', async () => {
+  const team = makeTempTeam();
+  try {
+    const probeChrome = async () => ({ totalChrome: 0, ownChrome: 0 });
+    const missing = await runCleanWindow(baseRunOptions(team, makeClock(), probeChrome, {
+      runChild: async () => ({ exitCode: 0, hostLoadSamples: [20] }),
+    }));
+    assert.equal(missing.windowValid, false);
+    assert.equal(missing.outerMeta.pageErrorsTotal, null);
+    assert.equal(missing.outerMeta.openContextsAfterClose, null);
+    assert.equal(missing.outerMeta.contextsOpenAtEnd, null);
+    for (const key of ['pageErrorsTotal', 'openContextsAfterClose', 'contextsOpenAtEnd']) {
+      assert.ok(missing.outerMeta.windowValidFailed.includes(key), `缺省 ${key} 必须失败`);
+    }
+    assert.equal(missing.outerMeta.lockReleased, true);
+    assert.equal(missing.outerMeta.lockExistsAfterRelease, false);
+
+    const partial = await runCleanWindow(baseRunOptions(team, makeClock(), probeChrome, {
+      runChild: async () => ({ exitCode: 0, hostLoadSamples: [20], pageErrorsTotal: 0, openContextsAfterClose: 0 }),
+    }));
+    assert.equal(partial.windowValid, false);
+    assert.equal(partial.outerMeta.pageErrorsTotal, 0);
+    assert.equal(partial.outerMeta.openContextsAfterClose, 0);
+    assert.equal(partial.outerMeta.contextsOpenAtEnd, null);
+    assert.ok(partial.outerMeta.windowValidFailed.includes('contextsOpenAtEnd'));
+    assert.equal(partial.outerMeta.windowValidFailed.includes('pageErrorsTotal'), false);
+    assert.equal(partial.outerMeta.windowValidFailed.includes('openContextsAfterClose'), false);
+  } finally {
+    team.cleanup();
+  }
+});
+
+test('runCleanWindow P1-4：spawnChild 期间锁被移走再放回 → 外层周期巡检捕获并判 windowValid=false', async () => {
+  const team = makeTempTeam();
+  try {
+    const clock = makeClock();
+    const probeChrome = async () => ({ totalChrome: 0, ownChrome: 0 });
+    const res = await runCleanWindow(baseRunOptions(team, clock, probeChrome, {
+      healthPollMs: 10,
+      // 不走 runChild、不调用 ctx.sampleHealth：验证 CLI spawnChild 同样被外层自动巡检覆盖
+      spawnChild: async () => {
+        const backup = `${team.lockPath}.moved`;
+        fs.renameSync(team.lockPath, backup);
+        await delay(200);
+        fs.renameSync(backup, team.lockPath);
+        return { exitCode: 0 };
+      },
+    }));
+    assert.equal(res.windowValid, false);
+    assert.equal(res.outerMeta.pageErrorsTotal, null, '子进程未上报 pageErrorsTotal 必须保持 null');
+    assert.equal(res.outerMeta.openContextsAfterClose, null);
+    assert.equal(res.outerMeta.contextsOpenAtEnd, null);
+    assert.equal(res.outerMeta.lockHeldThroughout, false);
+    assert.ok(res.outerMeta.lockMissingDuringRunCount >= 1);
+    assert.ok(res.outerMeta.healthSamples.some((s) => s.label === 'poll' && s.lockPresent === false), '周期巡检应记录锁缺失');
+    assert.ok(res.outerMeta.windowValidFailed.includes('lockHeldThroughout'));
+    assert.ok(res.outerMeta.windowValidFailed.includes('lockMissingDuringRunCount'));
+    assert.ok(res.outerMeta.windowValidFailed.includes('pageErrorsTotal'));
+    // 锁在子进程结束前恢复，释放仍按归属成功改名
+    assert.equal(res.outerMeta.lockReleased, true);
+    assert.equal(res.outerMeta.lockExistsAfterRelease, false);
+    assert.equal(fs.existsSync(team.lockPath), false);
+    assert.equal(fs.existsSync(`${team.lockPath}.moved`), false);
+  } finally {
+    team.cleanup();
+  }
+});
+
+test('runCleanWindow P1-4：child 运行期无 sampleHealth 调用仍被周期巡检检出 foreignChrome；pre/postWindow 探针期间同样巡检', async () => {
+  const team = makeTempTeam();
+  try {
+    const processes = [
+      { pid: 100, ppid: 1, name: 'chrome.exe' },
+      { pid: 101, ppid: 100, name: 'chrome.exe' },
+      { pid: 200, ppid: 1, name: 'chrome.exe' },
+    ];
+    let childRunning = false;
+    const probeChrome = async () => (childRunning ? processes : []);
+    const res = await runCleanWindow(baseRunOptions(team, makeClock(), probeChrome, {
+      healthPollMs: 10,
+      spawnChild: async (ctx) => {
+        ctx.setBrowserRootPid(100);
+        await delay(30);
+        childRunning = true;
+        await delay(120);
+        childRunning = false;
+        return defaultChildResult();
+      },
+    }));
+    assert.equal(res.windowValid, false);
+    assert.ok(res.outerMeta.healthSamples.some((s) => s.label === 'poll' && s.chromeForeign > 0), '周期巡检应发现运行期外来 Chrome');
+    assert.equal(res.outerMeta.foreignChromeMax, 1);
+    assert.ok(res.outerMeta.windowValidFailed.includes('foreignChromeMax'));
+    assert.equal(res.outerMeta.lockReleased, true);
+    assert.equal(res.outerMeta.lockExistsAfterRelease, false);
+  } finally {
+    team.cleanup();
+  }
+
+  // preWindow / postWindow 探针执行期间锁被移走再恢复：周期巡检同样捕获
+  const team2 = makeTempTeam();
+  try {
+    const probeChrome = async () => ({ totalChrome: 0, ownChrome: 0 });
+    const res2 = await runCleanWindow(baseRunOptions(team2, makeClock(), probeChrome, {
+      healthPollMs: 10,
+      runChild: async () => defaultChildResult(),
+      runProbes: async (phase) => {
+        if (phase === 'preWindow' || phase === 'postWindow') {
+          const backup = `${team2.lockPath}.moved-${phase}`;
+          fs.renameSync(team2.lockPath, backup);
+          await delay(80);
+          fs.renameSync(backup, team2.lockPath);
+        }
+        return phase === 'postWindow' ? 92 : 98;
+      },
+    }));
+    assert.equal(res2.windowValid, false);
+    assert.equal(res2.outerMeta.lockHeldThroughout, false);
+    assert.ok(res2.outerMeta.lockMissingDuringRunCount >= 2, 'preWindow 与 postWindow 期间的缺失都应被捕获');
+    assert.ok(res2.outerMeta.healthSamples.some((s) => s.label === 'poll' && s.lockPresent === false));
+    assert.ok(res2.outerMeta.windowValidFailed.includes('lockHeldThroughout'));
+    assert.equal(res2.outerMeta.lockReleased, true);
+    assert.equal(res2.outerMeta.lockExistsAfterRelease, false);
+  } finally {
+    team2.cleanup();
+  }
+});
+
 test('runCleanWindow：默认 drain 参数来自 docs/06 常量（1500s / 15s）', () => {
   assert.equal(CLEAN_WINDOW_DEFAULTS.drainMaxMs, 1500000);
   assert.equal(CLEAN_WINDOW_DEFAULTS.drainPollMs, 15000);
   assert.equal(CLEAN_WINDOW_DEFAULTS.drainConsecutiveClean, 2);
   assert.equal(CLEAN_WINDOW_DEFAULTS.drainMinCleanIntervalMs, 5000);
+  assert.equal(CLEAN_WINDOW_DEFAULTS.healthPollMs, 350);
   assert.equal(CLEAN_WINDOW_DEFAULTS.preLockProbeMaxDeviation, 0.20);
   assert.equal(CLEAN_WINDOW_DEFAULTS.prePostDriftThreshold, 0.25);
   assert.equal(CLEAN_WINDOW_DEFAULTS.loadMaxPct, 60);

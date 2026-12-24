@@ -15,8 +15,8 @@ export const INTERNAL_MAX_DELTA = 2;
 export const INTERNAL_MAX_EXCESS_DIFF_PIXELS = 0;
 export const NATIVE_MIN_SAMPLES = 8;
 export const NATIVE_MIN_PAIR_FRACTION = 0.5;
-export const DEFAULT_TRAVEL_RATIO_MIN = 0.75;
-export const DEFAULT_TRAVEL_RATIO_MAX = 1.35;
+export const DEFAULT_TRAVEL_RATIO_MIN = 0.9;
+export const DEFAULT_TRAVEL_RATIO_MAX = 1.11;
 
 export const VS_CHROME_THRESHOLDS = Object.freeze({
   paint: 0.005,
@@ -422,17 +422,46 @@ function budgetFailure(code, message, extra = {}) {
   return { code, message, ...extra };
 }
 
+const MISSING_RULE_KEYS = [
+  'allowMissingRule',
+  'missingRule',
+  'missingPolicy',
+  'missingReason',
+  'allowMissingReason',
+  'missingAllowedReason',
+];
+
+function hasExplicitMissingRule(budget, options) {
+  if (isPlainObject(budget) && isPlainObject(budget.missing) && budget.missing.allowed === true) {
+    const nestedRule = budget.missing.rule ?? budget.missing.reason;
+    if (typeof nestedRule === 'string' && nestedRule.trim() !== '') return true;
+  }
+  if (isPlainObject(budget)) {
+    for (const key of MISSING_RULE_KEYS) {
+      if (typeof budget[key] === 'string' && budget[key].trim() !== '') return true;
+    }
+  }
+  return typeof options.allowMissingRule === 'string' && options.allowMissingRule.trim() !== '';
+}
+
 /**
  * 评估单条预算。返回详细结果，失败关闭。
+ * 默认 requireComplete=true：stats 中只要存在 null/invalid 样本或 validCount!==count 就拒绝；
+ * 仅当预算显式声明 requireComplete:false / allowMissing:true（或 options.requireCompleteSamples:false）
+ * 且提供明确允许规则字符串（allowMissingRule / missingRule 等）时才放宽。
  * @param {object} budget
  * @param {object} metrics
- * @param {{ minSamples?: number, allowNegativeMetric?: boolean, requireConfirmed?: boolean, requireCompleteSamples?: boolean, sampleCount?: number }} [options]
+ * @param {{ minSamples?: number, allowNegativeMetric?: boolean, requireConfirmed?: boolean, requireCompleteSamples?: boolean, allowMissingRule?: string, sampleCount?: number }} [options]
  */
 export function evaluateBudget(budget, metrics, options = {}) {
   const failures = [];
   const requireConfirmed = options.requireConfirmed !== false;
   const allowNegative = options.allowNegativeMetric === true || (isPlainObject(budget) && budget.allowNegative === true);
-  const requireComplete = options.requireCompleteSamples === true || (isPlainObject(budget) && budget.requireComplete === true);
+  const explicitRelax = (isPlainObject(budget) && (budget.requireComplete === false || budget.allowMissing === true))
+    || options.requireCompleteSamples === false
+    || options.allowMissing === true;
+  const missingRuleProvided = hasExplicitMissingRule(budget, options);
+  const requireComplete = !(explicitRelax && missingRuleProvided);
 
   if (!isPlainObject(budget)) {
     return {
@@ -513,8 +542,16 @@ export function evaluateBudget(budget, metrics, options = {}) {
         if (meta && meta.nonFiniteCount !== null && meta.nonFiniteCount > 0) {
           failures.push(budgetFailure('METRIC_NON_FINITE', `metric ${JSON.stringify(resolved.metricPath)} has ${meta.nonFiniteCount} non-finite sample(s)`));
         }
-        if (requireComplete && meta && meta.nullCount !== null && meta.nullCount > 0) {
-          failures.push(budgetFailure('METRIC_MISSING', `metric ${JSON.stringify(resolved.metricPath)} has ${meta.nullCount} missing/null sample(s)`));
+        if (requireComplete && meta) {
+          const nullCount = meta.nullCount !== null ? meta.nullCount : 0;
+          const invalidCount = meta.invalidCount !== null ? meta.invalidCount : 0;
+          const incomplete = meta.validCount !== null && meta.count !== null && meta.validCount !== meta.count;
+          if (nullCount > 0 || invalidCount > 0 || incomplete) {
+            failures.push(budgetFailure(
+              'METRIC_MISSING',
+              `metric ${JSON.stringify(resolved.metricPath)} has incomplete samples (validCount=${String(meta.validCount)}, count=${String(meta.count)}, nullCount=${String(meta.nullCount)}, invalidCount=${String(meta.invalidCount)}) and requireComplete is true`,
+            ));
+          }
         }
         if (!allowNegative) {
           if (value < 0) {
@@ -879,9 +916,9 @@ function evaluateSingleRenderCheck(check, index, options) {
   const pixelEvidenceValid = !pixel.failures.some((f) => f.code === 'PIXEL_METRIC_INVALID' || f.code === 'PIXEL_METRIC_MISSING');
 
   const evidenceValid = boxEvidenceValid && pixelEvidenceValid;
-  const explicitSuspect = check.renderRegressionSuspect === true || check.suspect === true;
+  const selfReportedSuspect = check.renderRegressionSuspect === true || check.suspect === true;
   const computedSuspect = (boxEvidenceValid && boxSuspect) || (pixelEvidenceValid && pixelSuspect);
-  const renderRegressionSuspect = computedSuspect || explicitSuspect;
+  const renderRegressionSuspect = computedSuspect || selfReportedSuspect;
 
   if (!isFakeNoop && !boxEvaluated && !pixel.pixelEvaluated) {
     failures.push(budgetFailure('NO_RENDER_EVIDENCE', `check ${JSON.stringify(id)} provides neither box nor pixel evidence; cannot verify render`));
@@ -889,9 +926,13 @@ function evaluateSingleRenderCheck(check, index, options) {
 
   let negativeControlMissed = false;
   if (expectSuspect) {
-    if (!renderRegressionSuspect || !evidenceValid) {
+    // 负例有牙只认经 computeBoxDelta / 像素阈值独立算出的 suspect，自报 flag 不能充当证据。
+    if (!computedSuspect || !evidenceValid) {
       negativeControlMissed = true;
-      failures.push(budgetFailure('NEGATIVE_CONTROL_NOT_SUSPECT', `negative control ${JSON.stringify(id)} was not judged suspect by valid render evidence`));
+      failures.push(budgetFailure(
+        'NEGATIVE_CONTROL_NOT_SUSPECT',
+        `negative control ${JSON.stringify(id)} was not judged suspect by computed render evidence (computedSuspect=${computedSuspect}, selfReportedSuspect=${selfReportedSuspect}, evidenceValid=${evidenceValid})`,
+      ));
     }
   } else if (!isFakeNoop && renderRegressionSuspect) {
     const detail = [];
@@ -920,6 +961,8 @@ function evaluateSingleRenderCheck(check, index, options) {
     expectEngaged,
     expectSuspect,
     renderRegressionSuspect,
+    computedSuspect,
+    selfReportedSuspect,
     excessMaxBoxDelta,
     maxBoxDelta,
     rectDiffCount,
@@ -1001,37 +1044,87 @@ function armPresent(arm) {
   return arm !== undefined && arm !== null && arm !== false;
 }
 
-function armIsValid(arm, options) {
-  if (!armPresent(arm)) return false;
-  if (arm === true) return true;
-  if (!isPlainObject(arm)) return false;
-  if (arm.valid === false || arm.functionalOk === false || arm.invalid === true) return false;
-  if (arm.workloadMismatch === true) return false;
-  if (arm.unpaired === true || arm.paired === false) return false;
-  if (arm.travelPx !== undefined) {
-    if (!isFiniteNumber(arm.travelPx) || arm.travelPx <= 0) return false;
-  }
-  if (arm.travelRatio !== undefined) {
-    if (!isFiniteNumber(arm.travelRatio)) return false;
-    const lo = options.minTravelRatio ?? DEFAULT_TRAVEL_RATIO_MIN;
-    const hi = options.maxTravelRatio ?? DEFAULT_TRAVEL_RATIO_MAX;
-    if (arm.travelRatio < lo || arm.travelRatio > hi) return false;
-  }
-  return true;
+function travelRequiredByOptions(options) {
+  return !(options.requireTravelPx === false || options.trajectory === false);
 }
 
-function nativeSampleIsValid(sample, options) {
-  if (!armPresent(sample)) return false;
-  if (sample === true) return true;
-  if (!isPlainObject(sample)) return false;
-  if (sample.valid === false || sample.functionalOk === false || sample.invalid === true) return false;
-  if (sample.workloadMismatch === true) return false;
-  if (sample.unpaired === true || sample.paired === false) return false;
-  if (options.requireNativePaired === true && sample.paired !== true) return false;
-  if (sample.travelPx !== undefined) {
-    if (!isFiniteNumber(sample.travelPx) || sample.travelPx <= 0) return false;
+function validateTravelPxValue(value) {
+  if (value === undefined || value === null) {
+    return { ok: false, code: 'TRAVEL_MISSING', message: 'travelPx is required (missing/null)' };
   }
-  return true;
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return { ok: false, code: 'TRAVEL_INVALID', message: `travelPx must be a finite number > 0, got ${String(value)}` };
+  }
+  if (value <= 0) {
+    return { ok: false, code: 'TRAVEL_INVALID', message: `travelPx must be > 0, got ${value}` };
+  }
+  return { ok: true, value };
+}
+
+function validateArm(arm, options, label) {
+  if (!armPresent(arm)) return { valid: false, category: 'sample', code: 'SAMPLE_INVALID', message: `${label} is missing` };
+  if (!isPlainObject(arm)) {
+    return { valid: false, category: 'sample', code: 'SAMPLE_INVALID', message: `${label} must be an object (boolean placeholder true/false is rejected)` };
+  }
+  if (arm.valid === false || arm.functionalOk === false || arm.invalid === true) {
+    return { valid: false, category: 'sample', code: 'SAMPLE_INVALID', message: `${label} is marked invalid/functionalOk=false` };
+  }
+  if (arm.workloadMismatch === true) {
+    return { valid: false, category: 'workload', code: 'WORKLOAD_MISMATCH', message: `${label} is marked workloadMismatch` };
+  }
+  if (arm.unpaired === true || arm.paired === false) {
+    return { valid: false, category: 'sample', code: 'SAMPLE_INVALID', message: `${label} is declared unpaired` };
+  }
+  const requireTravel = travelRequiredByOptions(options);
+  if (requireTravel || arm.travelPx !== undefined) {
+    const travel = validateTravelPxValue(arm.travelPx);
+    if (!travel.ok) {
+      return {
+        valid: false,
+        category: 'travel',
+        code: travel.code,
+        message: `${label} ${travel.message}${requireTravel ? ' (trajectory requires explicit travelPx)' : ''}`,
+      };
+    }
+  }
+  if (arm.travelRatio !== undefined) {
+    const lo = options.minTravelRatio ?? DEFAULT_TRAVEL_RATIO_MIN;
+    const hi = options.maxTravelRatio ?? DEFAULT_TRAVEL_RATIO_MAX;
+    if (!isFiniteNumber(arm.travelRatio) || arm.travelRatio < lo || arm.travelRatio > hi) {
+      return { valid: false, category: 'ratio', code: 'WORKLOAD_MISMATCH', message: `${label} travelRatio=${String(arm.travelRatio)} outside [${lo}, ${hi}]` };
+    }
+  }
+  return { valid: true, travelPx: arm.travelPx };
+}
+
+function validateNativeSample(sample, options, label) {
+  if (!armPresent(sample)) return { valid: false, code: 'SAMPLE_INVALID', message: `${label} is missing` };
+  if (!isPlainObject(sample)) {
+    return { valid: false, code: 'SAMPLE_INVALID', message: `${label} must be an object (boolean placeholder is rejected)` };
+  }
+  if (sample.valid === false || sample.functionalOk === false || sample.invalid === true) {
+    return { valid: false, code: 'SAMPLE_INVALID', message: `${label} is marked invalid/functionalOk=false` };
+  }
+  if (sample.workloadMismatch === true) {
+    return { valid: false, code: 'WORKLOAD_MISMATCH', message: `${label} is marked workloadMismatch` };
+  }
+  if (sample.unpaired === true || sample.paired === false) {
+    return { valid: false, code: 'NATIVE_UNPAIRED', message: `${label} is declared unpaired` };
+  }
+  if (options.requireNativePaired === true && sample.paired !== true) {
+    return { valid: false, code: 'NATIVE_UNPAIRED', message: `${label} is missing paired:true (requireNativePaired=true)` };
+  }
+  const requireTravel = travelRequiredByOptions(options);
+  if (requireTravel || sample.travelPx !== undefined) {
+    const travel = validateTravelPxValue(sample.travelPx);
+    if (!travel.ok) {
+      if (travel.code === 'TRAVEL_MISSING') {
+        return { valid: false, code: 'NATIVE_TRAVEL_MISSING', message: `${label} ${travel.message} (trajectory requires explicit travelPx)` };
+      }
+      return { valid: false, code: 'NATIVE_ZERO_TRAVEL', message: `${label} ${travel.message}` };
+    }
+  }
+  return { valid: true };
 }
 
 function extractPairArms(pair) {
@@ -1049,7 +1142,9 @@ function extractPairArms(pair) {
 /**
  * 样本有效性判定：native 样本数、未配对、行程/工作负载不一致、pair 缺失等 → valid=false。
  * @param {{ pairs?: object[], native?: object[]|object }} input
- * @param {{ minNativeSamples?: number, minNativeAdjacent?: number, requireNativePaired?: boolean, minTravelRatio?: number, maxTravelRatio?: number, minPairs?: number }} [options]
+ * @param {{ minNativeSamples?: number, minNativeAdjacent?: number, requireNativePaired?: boolean, minTravelRatio?: number, maxTravelRatio?: number, minPairs?: number, requireTravelPx?: boolean, trajectory?: boolean }} [options]
+ * 轨迹/滚动场景默认 requireTravelPx=true：每个 arm 与 native 必须提供有限数且 >0 的 travelPx；
+ * 仅当显式传 requireTravelPx:false（或 trajectory:false）时允许非轨迹样本省略 travelPx。
  */
 export function evaluateSampleValidity(input, options = {}) {
   const reasons = [];
@@ -1117,11 +1212,36 @@ export function evaluateSampleValidity(input, options = {}) {
       unpairedCount += 1;
       addReason('UNPAIRED_SAMPLE', `pair[${i}] is unpaired or missing an arm`, { index: i });
     } else {
-      const aValid = armIsValid(arms.a, options);
-      const bValid = armIsValid(arms.b, options);
-      if (!aValid || !bValid) {
+      const aRes = validateArm(arms.a, options, `pair[${i}].armA`);
+      const bRes = validateArm(arms.b, options, `pair[${i}].armB`);
+      if (!aRes.valid || !bRes.valid) {
         pairInvalid = true;
-        addReason('SAMPLE_INVALID', `pair[${i}] arm validity failed (armA=${aValid}, armB=${bValid})`, { index: i });
+        for (const [label, res] of [['armA', aRes], ['armB', bRes]]) {
+          if (res.valid) continue;
+          if (res.code === 'WORKLOAD_MISMATCH') {
+            addReason('WORKLOAD_MISMATCH', `pair[${i}].${label}: ${res.message}`, { index: i });
+          } else if (res.code === 'TRAVEL_MISSING' || res.code === 'TRAVEL_INVALID') {
+            addReason(res.code, `pair[${i}].${label}: ${res.message}`, { index: i });
+            addReason('SAMPLE_INVALID', `pair[${i}].${label}: ${res.message}`, { index: i });
+          } else {
+            addReason('SAMPLE_INVALID', `pair[${i}].${label}: ${res.message}`, { index: i });
+          }
+        }
+      } else {
+        // 两臂均有合法 travelPx 时，由两臂自行计算对称行程比（落在 [0,1]），防止自报 travelRatio 掩盖悬殊行程。
+        const aPx = arms.a.travelPx;
+        const bPx = arms.b.travelPx;
+        if (isFiniteNumber(aPx) && aPx > 0 && isFiniteNumber(bPx) && bPx > 0) {
+          const computedRatio = Math.min(aPx, bPx) / Math.max(aPx, bPx);
+          if (computedRatio < loRatio || computedRatio > hiRatio) {
+            pairInvalid = true;
+            addReason(
+              'WORKLOAD_MISMATCH',
+              `pair[${i}] computed arm travel ratio ${computedRatio} (armA.travelPx=${aPx}, armB.travelPx=${bPx}) outside [${loRatio}, ${hiRatio}]`,
+              { index: i },
+            );
+          }
+        }
       }
     }
     if (pairInvalid) invalidPairCount += 1;
@@ -1154,11 +1274,11 @@ export function evaluateSampleValidity(input, options = {}) {
     if (isPlainObject(sample) && (sample.paired === true || sample.pairId !== undefined)) {
       nativeAdjacentCount += 1;
     }
-    if (!nativeSampleIsValid(sample, options)) {
-      if (isPlainObject(sample) && sample.travelPx !== undefined && (!isFiniteNumber(sample.travelPx) || sample.travelPx <= 0)) {
-        addReason('NATIVE_ZERO_TRAVEL', `native sample[${i}] has invalid travelPx=${String(sample.travelPx)}`, { index: i });
-      } else {
-        addReason('SAMPLE_INVALID', `native sample[${i}] is invalid`, { index: i });
+    const nativeRes = validateNativeSample(sample, options, `native[${i}]`);
+    if (!nativeRes.valid) {
+      addReason(nativeRes.code, `native sample[${i}] is invalid: ${nativeRes.message}`, { index: i });
+      if (nativeRes.code === 'NATIVE_TRAVEL_MISSING' || nativeRes.code === 'NATIVE_ZERO_TRAVEL') {
+        addReason('SAMPLE_INVALID', `native sample[${i}] travel validation failed: ${nativeRes.message}`, { index: i });
       }
       continue;
     }
@@ -1191,6 +1311,7 @@ export function evaluateSampleValidity(input, options = {}) {
     }
   }
 
+  const travelRequired = travelRequiredByOptions(options);
   return {
     valid: reasons.length === 0,
     reasons,
@@ -1203,6 +1324,7 @@ export function evaluateSampleValidity(input, options = {}) {
     nativeRequired,
     nativeAdjacentCount,
     nativeUnpairedCount,
+    travelRequired,
     travelRatioRange: [loRatio, hiRatio],
   };
 }

@@ -11,6 +11,8 @@ import {
   DEFAULT_MARKERS,
   sha256Buffer,
   digestFile,
+  parseWasmUrlFromBoot,
+  classifyWasmUrl,
   verifyFreshBundles,
 } from '../../tools/harness/fresh-bundles.mjs';
 
@@ -33,7 +35,7 @@ function makeFixture(options = {}) {
 
   const runtimeText = options.runtimeText ?? '// runtime bundle\nexport function startTypora(){ return "ok"; }\n';
   const compatText = options.compatText ?? '// compat bundle\nexport function createBrowserPlatform(){}\nconst TREE_MUTATION_SUSPEND = 0;\n';
-  const bootText = options.bootText ?? 'import { startTypora } from "./typora-runtime.js";\nawait startTypora({ compatBundle: "./typora-compat.js" });\n';
+  const bootText = options.bootText ?? 'import { startTypora } from "./typora-runtime.js";\nawait startTypora({ compatBundle: "./typora-compat.js", wasmUrl: "../layout_kernel.wasm" });\n';
   const indexText = options.indexText ?? '<!doctype html><script type="module" src="./typora-boot.js"></script>\n';
   writeFileEnsured(path.join(gameSiteDir, 'typora-runtime.js'), runtimeText);
   writeFileEnsured(path.join(gameSiteDir, 'typora-compat.js'), compatText);
@@ -83,10 +85,17 @@ test('digestFile / verifyFreshBundles 正常夹具：sha256、wasm 源/站点一
     });
     assert.equal(result.ok, true, JSON.stringify(result.failures, null, 2));
     assert.equal(result.failures.length, 0);
+    assert.equal(result.level, 'self-consistent');
+    assert.equal(result.markerSelfConsistent, true);
+    assert.equal(result.matchedFreshBuild, null);
+    assert.equal(result.wasmUrl, '../layout_kernel.wasm');
+    assert.equal(result.wasmUrlKind, 'relative');
+    assert.equal(result.wasmUrlResolved, fx.siteWasm);
     assert.equal(result.expectedWasmSha256, fx.expectedSha);
     assert.equal(result.sourceWasm.sha256, fx.expectedSha);
     assert.equal(result.siteWasm.sha256, fx.expectedSha);
-    assert.equal(result.siteWasm.source, 'sibling');
+    assert.equal(result.siteWasm.source, 'wasmUrl');
+    assert.equal(result.siteWasm.resolvedPath, fx.siteWasm);
     assert.equal(result.digests['typora-runtime.js'].sha256, runtimeDigest.sha256);
     assert.equal(result.digests['typora-compat.js'].sha256.length, 64);
     assert.equal(result.digests['typora/layout-kernel/dist/layout_kernel.wasm'].sha256, fx.expectedSha);
@@ -138,6 +147,7 @@ test('verifyFreshBundles：标记字符串缺失或 boot 未引用 compatBundle 
     assert.ok(codes.some((c) => c.includes('typora-compat.js') && c.includes('TREE_MUTATION_SUSPEND')));
     assert.ok(codes.some((c) => c.includes('typora-boot.js') && c.includes('./typora-compat.js')));
     assert.ok(codes.some((c) => c.includes('typora-boot.js') && c.includes('compatBundle')));
+    assert.ok(codes.includes('WASM_URL_UNPARSEABLE'), 'boot 缺少 wasmUrl 时不得回退到邻目录 wasm');
   } finally {
     fx.cleanup();
   }
@@ -250,6 +260,184 @@ test('verifyFreshBundles：expectedHashes、自定义 markers（含 notContains�
   }
 });
 
+test('verifyFreshBundles P2-2：wasmUrl 解析真实目标（不找邻目录替身）；陈旧 wasm 指向 + 正确 wasm 诱饵必须 ok:false', () => {
+  assert.deepEqual(parseWasmUrlFromBoot('start({ wasmUrl: "../layout_kernel.wasm" })'), { found: true, value: '../layout_kernel.wasm' });
+  assert.deepEqual(parseWasmUrlFromBoot("start({ wasmUrl = 'a/b.wasm' })"), { found: true, value: 'a/b.wasm' });
+  assert.deepEqual(parseWasmUrlFromBoot('start({ compatBundle: "./typora-compat.js" })'), { found: false, value: null });
+  assert.equal(classifyWasmUrl('../layout_kernel.wasm'), 'relative');
+  assert.equal(classifyWasmUrl('D:/Projects2027/lowpoly-game/site/typora/layout_kernel.wasm'), 'absolute');
+  assert.equal(classifyWasmUrl('C:\\Users\\x\\layout_kernel.wasm'), 'absolute');
+  assert.equal(classifyWasmUrl('/srv/site/layout_kernel.wasm'), 'absolute');
+  assert.equal(classifyWasmUrl('https://cdn.example.com/layout_kernel.wasm'), 'remote');
+
+  // reviewer 反例：boot wasmUrl 指向 ../../actual-stale.wasm（篡改），邻目录/祖父目录放正确 wasm 诱饵
+  const fx = makeFixture({
+    bootText: 'import { startTypora } from "./typora-runtime.js";\nawait startTypora({ compatBundle: "./typora-compat.js", wasmUrl: "../../actual-stale.wasm" });\n',
+  });
+  try {
+    const actualTarget = path.resolve(fx.gameSiteDir, '../../actual-stale.wasm');
+    const staleBytes = Buffer.from('ACTUAL-STALE-WASM-TARGET');
+    fs.writeFileSync(actualTarget, staleBytes);
+    // 正确 wasm 仍在 sibling (fx.siteWasm) 与 grandparent
+    writeFileEnsured(path.join(fx.root, 'layout_kernel.wasm'), fx.wasmBytes);
+    const res = verifyFreshBundles({ typoraDir: fx.typoraDir, gameSiteDir: fx.gameSiteDir, baselinePath: fx.baselinePath });
+    assert.equal(res.ok, false);
+    assert.equal(res.siteWasm.resolvedPath, actualTarget, '必须校验 wasmUrl 真实解析目标，不能拿 sibling/祖父目录诱饵');
+    assert.equal(res.siteWasm.source, 'wasmUrl');
+    assert.equal(res.siteWasm.sha256, sha256Buffer(staleBytes));
+    assert.notEqual(res.siteWasm.sha256, fx.expectedSha);
+    assert.ok(failureCodes(res).includes('WASM_SITE_SOURCE_MISMATCH'));
+    assert.ok(failureCodes(res).includes('WASM_SITE_HASH_MISMATCH'));
+
+    // 机器绝对路径 wasmUrl：显式失败 + warning，且新鲜度不通过
+    const fxAbs = makeFixture({
+      bootText: 'import { startTypora } from "./typora-runtime.js";\nawait startTypora({ compatBundle: "./typora-compat.js", wasmUrl: "D:/Projects2027/lowpoly-game/site/typora/layout_kernel.wasm" });\n',
+    });
+    try {
+      const absRes = verifyFreshBundles({ typoraDir: fxAbs.typoraDir, gameSiteDir: fxAbs.gameSiteDir, baseline: fxAbs.baseline });
+      assert.equal(absRes.ok, false);
+      assert.equal(absRes.markerSelfConsistent, false);
+      assert.ok(failureCodes(absRes).includes('WASM_URL_ABSOLUTE_PATH'));
+      assert.equal(absRes.siteWasm.wasmUrlAbsolute, true);
+      assert.ok(absRes.warnings.some((w) => w.includes('machine-absolute')));
+      assert.equal(absRes.level, 'self-mismatch');
+    } finally {
+      fxAbs.cleanup();
+    }
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('verifyFreshBundles P2-2：referenceDir/--fresh-dir 区分 self-consistent 与 matchedFreshBuild（陈旧站点 vs 现打产物）', () => {
+  const fx = makeFixture();
+  try {
+    const freshDir = path.join(fx.root, 'fresh-build');
+    const siteRuntime = fs.readFileSync(path.join(fx.gameSiteDir, 'typora-runtime.js'), 'utf8');
+    const siteCompat = fs.readFileSync(path.join(fx.gameSiteDir, 'typora-compat.js'), 'utf8');
+    writeFileEnsured(path.join(freshDir, 'typora-runtime.js'), siteRuntime);
+    writeFileEnsured(path.join(freshDir, 'typora-compat.js'), siteCompat);
+
+    // 现打产物与站点一致 → matchedFreshBuild=true
+    const matched = verifyFreshBundles({
+      typoraDir: fx.typoraDir,
+      gameSiteDir: fx.gameSiteDir,
+      baselinePath: fx.baselinePath,
+      referenceDir: freshDir,
+    });
+    assert.equal(matched.ok, true, JSON.stringify(matched.failures));
+    assert.equal(matched.markerSelfConsistent, true);
+    assert.equal(matched.matchedFreshBuild, true);
+    assert.equal(matched.level, 'fresh-build-matched');
+    assert.equal(matched.referenceComparisons.length, 2);
+    assert.ok(matched.referenceComparisons.every((c) => c.ok));
+
+    // 现打 compat 与站点不同（站点是旧 bundle）：未传 referenceDir 只标 self-consistent；传了必须 fail
+    writeFileEnsured(path.join(freshDir, 'typora-compat.js'), '// fresh compat NEW BUILD\nexport function createBrowserPlatform(){}\nconst TREE_MUTATION_SUSPEND = 0;\n');
+    const selfOnly = verifyFreshBundles({ typoraDir: fx.typoraDir, gameSiteDir: fx.gameSiteDir, baselinePath: fx.baselinePath });
+    assert.equal(selfOnly.ok, true, '仅自洽模式：文件/标记/真实 wasmUrl 基线符合基线');
+    assert.equal(selfOnly.level, 'self-consistent');
+    assert.equal(selfOnly.matchedFreshBuild, null);
+    assert.equal(selfOnly.markerSelfConsistent, true);
+
+    const stale = verifyFreshBundles({
+      typoraDir: fx.typoraDir,
+      gameSiteDir: fx.gameSiteDir,
+      baselinePath: fx.baselinePath,
+      referenceDir: freshDir,
+    });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.markerSelfConsistent, true, '陈旧站点自身标记仍可能自洽，但 matchedFreshBuild 必须为 false');
+    assert.equal(stale.matchedFreshBuild, false);
+    assert.equal(stale.level, 'fresh-build-mismatch');
+    assert.ok(failureCodes(stale).some((c) => c.startsWith('FRESH_BUILD_MISMATCH:typora-compat.js')));
+
+    // referenceDir 缺文件 / 不存在目录
+    fs.rmSync(path.join(freshDir, 'typora-runtime.js'));
+    const missingRef = verifyFreshBundles({
+      typoraDir: fx.typoraDir,
+      gameSiteDir: fx.gameSiteDir,
+      baselinePath: fx.baselinePath,
+      referenceDir: freshDir,
+    });
+    assert.equal(missingRef.ok, false);
+    assert.equal(missingRef.matchedFreshBuild, false);
+    assert.ok(failureCodes(missingRef).some((c) => c.startsWith('REFERENCE_FILE_MISSING:typora-runtime.js')));
+
+    const badDir = verifyFreshBundles({
+      typoraDir: fx.typoraDir,
+      gameSiteDir: fx.gameSiteDir,
+      baselinePath: fx.baselinePath,
+      referenceDir: path.join(fx.root, 'no-such-fresh-dir'),
+    });
+    assert.equal(badDir.ok, false);
+    assert.equal(badDir.matchedFreshBuild, false);
+    assert.ok(failureCodes(badDir).includes('REFERENCE_DIR_NOT_DIR'));
+
+    // CLI --fresh-dir 与 --out 拒绝写进 fresh-dir
+    const cliOut = path.join(fx.root, 'out', 'fresh-match.json');
+    const matchCli = spawnSync(process.execPath, [
+      CLI_PATH,
+      '--typora', fx.typoraDir,
+      '--game-site', fx.gameSiteDir,
+      '--baseline', fx.baselinePath,
+      '--fresh-dir', freshDir,
+      '--out', cliOut,
+    ], { encoding: 'utf8' });
+    assert.equal(matchCli.status, 1, 'freshDir 缺 runtime 文件时 CLI 应失败');
+    const matchReport = JSON.parse(fs.readFileSync(cliOut, 'utf8'));
+    assert.equal(matchReport.ok, false);
+    assert.equal(matchReport.matchedFreshBuild, false);
+
+    // 补回匹配的 fresh runtime（compat 仍不匹配）→ CLI 仍失败但 reason 是 mismatch
+    writeFileEnsured(path.join(freshDir, 'typora-runtime.js'), siteRuntime);
+    const staleCliOut = path.join(fx.root, 'out', 'fresh-stale.json');
+    const staleCli = spawnSync(process.execPath, [
+      CLI_PATH,
+      '--typora', fx.typoraDir,
+      '--game-site', fx.gameSiteDir,
+      '--baseline', fx.baselinePath,
+      '--fresh-dir', freshDir,
+      '--out', staleCliOut,
+    ], { encoding: 'utf8' });
+    assert.equal(staleCli.status, 1);
+    const staleReport = JSON.parse(fs.readFileSync(staleCliOut, 'utf8'));
+    assert.equal(staleReport.matchedFreshBuild, false);
+    assert.ok(staleReport.failures.some((f) => f.code.startsWith('FRESH_BUILD_MISMATCH')));
+
+    // 匹配全部 fresh 产物 → CLI exit 0 且 level fresh-build-matched
+    writeFileEnsured(path.join(freshDir, 'typora-compat.js'), siteCompat);
+    const okCliOut = path.join(fx.root, 'out', 'fresh-ok.json');
+    const okCli = spawnSync(process.execPath, [
+      CLI_PATH,
+      '--typora', fx.typoraDir,
+      '--game-site', fx.gameSiteDir,
+      '--baseline', fx.baselinePath,
+      '--fresh-dir', freshDir,
+      '--out', okCliOut,
+    ], { encoding: 'utf8' });
+    assert.equal(okCli.status, 0, `stdout=${okCli.stdout} stderr=${okCli.stderr}`);
+    const okReport = JSON.parse(fs.readFileSync(okCliOut, 'utf8'));
+    assert.equal(okReport.ok, true);
+    assert.equal(okReport.matchedFreshBuild, true);
+    assert.equal(okReport.level, 'fresh-build-matched');
+
+    const insideFreshOut = path.join(freshDir, 'report.json');
+    const insideFresh = spawnSync(process.execPath, [
+      CLI_PATH,
+      '--typora', fx.typoraDir,
+      '--game-site', fx.gameSiteDir,
+      '--baseline', fx.baselinePath,
+      '--fresh-dir', freshDir,
+      '--out', insideFreshOut,
+    ], { encoding: 'utf8' });
+    assert.equal(insideFresh.status, 2);
+    assert.equal(fs.existsSync(insideFreshOut), false);
+  } finally {
+    fx.cleanup();
+  }
+});
+
 test('CLI --typora --game-site --out：只读核验写报告到临时目录；拒绝把 --out 写进被检目录', () => {
   const fx = makeFixture();
   try {
@@ -266,6 +454,9 @@ test('CLI --typora --game-site --out：只读核验写报告到临时目录；�
     assert.equal(fs.existsSync(outFile), true);
     const report = JSON.parse(fs.readFileSync(outFile, 'utf8'));
     assert.equal(report.ok, true);
+    assert.equal(report.level, 'self-consistent');
+    assert.equal(report.markerSelfConsistent, true);
+    assert.equal(report.matchedFreshBuild, null);
     assert.equal(report.typoraDir, path.resolve(fx.typoraDir));
     assert.equal(report.gameSiteDir, path.resolve(fx.gameSiteDir));
     assert.equal(report.sourceWasm.sha256, fx.expectedSha);

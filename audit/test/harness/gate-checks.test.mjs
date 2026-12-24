@@ -5,6 +5,8 @@ import {
   RENDER_BOX_TOLERANCE_PX,
   INTERNAL_MAX_DELTA,
   NATIVE_MIN_SAMPLES,
+  DEFAULT_TRAVEL_RATIO_MIN,
+  DEFAULT_TRAVEL_RATIO_MAX,
   VS_CHROME_THRESHOLDS,
   computeBoxDelta,
   resolveMetric,
@@ -14,6 +16,7 @@ import {
   evaluateSampleValidity,
   evaluateValidity,
 } from '../../tools/harness/gate-checks.mjs';
+import { buildReportMetrics } from '../../tools/harness/metrics-adapter.mjs';
 
 const FAILURE_CODES = (result) => result.failures.map((f) => f.code);
 const approx = (actual, expected, eps = 1e-9) => {
@@ -299,14 +302,73 @@ test('evaluateBudget：正常通过/超限失败；null/undefined/NaN/Infinity/�
   assert.equal(badMin.pass, false);
   assert.equal(badMin.code, 'INVALID_BUDGET');
 
-  // requireCompleteSamples 对 null 样本严格
+  // requireComplete 默认 true：null 样本/validCount!==count 必须拒绝；仅显式允许并写明规则才放宽
   const partialDefault = evaluateBudget({ metric: 'partialNull', stat: 'mean', op: '<=', limit: 15, confirmed: true }, metrics);
-  assert.equal(partialDefault.pass, true);
+  assert.equal(partialDefault.pass, false, '默认 requireComplete=true，null 样本必须失败');
+  assert.ok(FAILURE_CODES(partialDefault).includes('METRIC_MISSING'));
+  const partialExplicitNoRule = evaluateBudget({ metric: 'partialNull', stat: 'mean', op: '<=', limit: 15, confirmed: true, requireComplete: false }, metrics);
+  assert.equal(partialExplicitNoRule.pass, false, 'requireComplete:false 未写清允许规则仍不得放宽');
+  const partialAllowMissingNoRule = evaluateBudget({ metric: 'partialNull', stat: 'mean', op: '<=', limit: 15, confirmed: true, allowMissing: true }, metrics);
+  assert.equal(partialAllowMissingNoRule.pass, false);
+  const partialAllowedRule = evaluateBudget(
+    { metric: 'partialNull', stat: 'mean', op: '<=', limit: 15, confirmed: true, allowMissing: true, allowMissingRule: '只有点击帧提供 wallToSettled，非点击帧允许缺失' },
+    metrics,
+  );
+  assert.equal(partialAllowedRule.pass, true);
+  const partialAllowedRequireFalse = evaluateBudget(
+    { metric: 'partialNull', stat: 'mean', op: '<=', limit: 15, confirmed: true, requireComplete: false, missingRule: 'explicit non-click frames may omit' },
+    metrics,
+  );
+  assert.equal(partialAllowedRequireFalse.pass, true);
   const partialStrict = evaluateBudget({ metric: 'partialNull', stat: 'mean', op: '<=', limit: 15, confirmed: true, requireComplete: true }, metrics);
   assert.equal(partialStrict.pass, false);
   assert.ok(FAILURE_CODES(partialStrict).includes('METRIC_MISSING'));
 
+  const invalidCountStats = evaluateBudget(
+    { metric: 'invalidCountOnly', stat: 'max', op: '<=', limit: 0, confirmed: true },
+    { metrics: { invalidCountOnly: { mean: 0, max: 0, min: 0, validCount: 5, count: 5, nullCount: 0, nonFiniteCount: 0, invalidCount: 2 } } },
+  );
+  assert.equal(invalidCountStats.pass, false, 'invalidCount>0 默认必须失败');
+  assert.ok(FAILURE_CODES(invalidCountStats).includes('METRIC_MISSING'));
+
   assert.equal(evaluateBudget(null, metrics).pass, false);
+});
+
+test('evaluateBudget / evaluateGate P1-1 反例：100 帧仅 5 帧有 kernelStepCalls（95 null、max=0）必须 fail', () => {
+  const frames = Array.from({ length: 100 }, (_, i) => ({ frameMs: 10 + (i % 3), frameIndex: i }));
+  const domainFrames = Array.from({ length: 5 }, (_, i) => ({
+    frame: i + 1,
+    kernelStepCalls: 0,
+    canvasMeasureTextCalls: 0,
+  }));
+  const report = buildReportMetrics({
+    frames,
+    domainSnapshot: { frames: domainFrames },
+  });
+  const kStats = report.metrics.kernelStepCalls;
+  assert.equal(kStats.count, 100);
+  assert.equal(kStats.validCount, 5);
+  assert.equal(kStats.nullCount, 95);
+  assert.equal(kStats.max, 0);
+
+  const budgets = [
+    { id: 'kernel-step-zero', metric: 'kernelStepCalls', stat: 'max', op: '<=', limit: 0, confirmed: true },
+    { id: 'measure-text-zero', metric: 'canvasMeasureTextCalls', stat: 'max', op: '<=', limit: 0, confirmed: true },
+  ];
+  const single = evaluateBudget(budgets[0], report);
+  assert.equal(single.pass, false);
+  assert.ok(FAILURE_CODES(single).includes('METRIC_MISSING'));
+  assert.ok(single.message.includes('nullCount=95'));
+  const gate = evaluateGate(budgets, report);
+  assert.equal(gate.pass, false, '95% 帧未测到 kernel_step 的窗口不得通过 L1 kernel_step=0/measureText=0 门');
+  assert.equal(gate.failed, 2);
+
+  // 只有显式写入允许规则才可放宽（且仍需样本数/取值合法）
+  const explicitAllow = evaluateBudget(
+    { ...budgets[0], allowMissing: true, allowMissingRule: 'only 5 warm-up frames sampled in unit fixture' },
+    report,
+  );
+  assert.equal(explicitAllow.pass, true);
 });
 
 test('evaluateGate：空预算/未知指标/windowValid=false 全部失败，全过才 PASS', () => {
@@ -560,6 +622,124 @@ function validPairs(count) {
 function validNative(count) {
   return Array.from({ length: count }, (_, i) => ({ id: `native-${i}`, valid: true, travelPx: 100, paired: true }));
 }
+
+test('renderChecks 负例只信计算超差：自报 suspect/renderRegressionSuspect 不能单独让 fake-render-break 通过', () => {
+  const selfReported = evaluateRenderChecks([
+    { id: 'neg-self-report', kind: 'fake-render-break', engaged: true, suspect: true, excessMaxBoxDelta: 0, maxDelta: 0 },
+  ]);
+  assert.equal(selfReported.pass, false);
+  assert.equal(selfReported.checks[0].selfReportedSuspect, true);
+  assert.equal(selfReported.checks[0].computedSuspect, false);
+  assert.equal(selfReported.fakeRenderBreakMissed, true);
+  assert.ok(FAILURE_CODES(selfReported).includes('NEGATIVE_CONTROL_NOT_SUSPECT'));
+
+  const selfReportedWithEqualBoxes = evaluateRenderChecks([
+    {
+      id: 'neg-self-report-boxes',
+      kind: 'fake-render-break',
+      engaged: true,
+      renderRegressionSuspect: true,
+      boxes: { reference: stableBoxes, candidate: stableBoxes.map((b) => ({ ...b })) },
+    },
+  ]);
+  assert.equal(selfReportedWithEqualBoxes.pass, false);
+  assert.ok(FAILURE_CODES(selfReportedWithEqualBoxes).includes('NEGATIVE_CONTROL_NOT_SUSPECT'));
+
+  const computedTeeth = evaluateRenderChecks([
+    { id: 'neg-computed-10', kind: 'fake-render-break', engaged: true, excessMaxBoxDelta: 10, maxDelta: 0 },
+  ]);
+  assert.equal(computedTeeth.pass, true);
+  assert.equal(computedTeeth.checks[0].computedSuspect, true);
+
+  const computedRealBoxes = evaluateRenderChecks([
+    {
+      id: 'neg-computed-boxes',
+      kind: 'fake-render-break',
+      engaged: true,
+      boxes: { reference: stableBoxes, candidate: stableBoxes.map((b) => ({ ...b, y: b.y + 10 })) },
+    },
+  ]);
+  assert.equal(computedRealBoxes.pass, true);
+  assert.equal(computedRealBoxes.checks[0].computedSuspect, true);
+});
+
+test('evaluateSampleValidity：轨迹样本必须显式 travelPx>0；缺失/布尔占位/零负非数/悬殊两臂一律 invalid', () => {
+  assert.equal(DEFAULT_TRAVEL_RATIO_MIN, 0.9);
+  assert.equal(DEFAULT_TRAVEL_RATIO_MAX, 1.11);
+
+  // reviewer 反例 1：无 travelPx 的 {valid:true} 样本 + 全 true 占位
+  const noTravelPairs = Array.from({ length: 10 }, (_, i) => ({ id: `p${i}`, armA: { valid: true }, armB: { valid: true } }));
+  const noTravelNative = Array.from({ length: 10 }, () => ({ valid: true }));
+  const noTravel = evaluateSampleValidity({ pairs: noTravelPairs, native: noTravelNative });
+  assert.equal(noTravel.valid, false);
+  assert.ok(noTravel.reasons.some((r) => r.code === 'TRAVEL_MISSING'));
+  assert.ok(noTravel.reasons.some((r) => r.code === 'NATIVE_TRAVEL_MISSING'));
+  assert.equal(noTravel.nativeValidCount, 0);
+  assert.ok(noTravel.validPairCount === 0);
+
+  // 布尔 true 占位不接受
+  const boolPlaceholder = evaluateSampleValidity({
+    pairs: Array.from({ length: 8 }, () => ({ armA: true, armB: true })),
+    native: Array.from({ length: 8 }, () => true),
+  });
+  assert.equal(boolPlaceholder.valid, false);
+  assert.equal(boolPlaceholder.validPairCount, 0);
+  assert.equal(boolPlaceholder.nativeValidCount, 0);
+
+  // reviewer 反例 2：两臂 travelPx 100 vs 5000（行程比 0.02 远低于 [0.9,1.11]）
+  const widePairs = validPairs(8);
+  widePairs[0].armA.travelPx = 100;
+  widePairs[0].armB.travelPx = 5000;
+  const wide = evaluateSampleValidity({ pairs: widePairs, native: validNative(8) });
+  assert.equal(wide.valid, false);
+  assert.ok(wide.reasons.some((r) => r.code === 'WORKLOAD_MISMATCH'));
+
+  // 即使自报 pair.travelRatio=1，两臂悬殊仍由 compute ratio 抓出
+  const lyingRatio = validPairs(8);
+  lyingRatio[1].travelRatio = 1;
+  lyingRatio[1].armA.travelPx = 100;
+  lyingRatio[1].armB.travelPx = 5000;
+  const lying = evaluateSampleValidity({ pairs: lyingRatio, native: validNative(8) });
+  assert.equal(lying.valid, false);
+  assert.ok(lying.reasons.some((r) => r.code === 'WORKLOAD_MISMATCH'));
+
+  // 默认区间 [0.9, 1.11] 边界：100/90=0.9 通过，100/89 失败
+  const boundaryOk = validPairs(8);
+  boundaryOk[0].armA.travelPx = 100;
+  boundaryOk[0].armB.travelPx = 90;
+  assert.equal(evaluateSampleValidity({ pairs: boundaryOk, native: validNative(8) }).valid, true);
+  const boundaryBad = validPairs(8);
+  boundaryBad[0].armA.travelPx = 100;
+  boundaryBad[0].armB.travelPx = 89;
+  assert.equal(evaluateSampleValidity({ pairs: boundaryBad, native: validNative(8) }).valid, false);
+
+  // 缺失/null/0/负/NaN/字符串 travelPx 全 invalid
+  for (const bad of [undefined, null, 0, -1, NaN, Infinity, '100']) {
+    const badArmPairs = validPairs(8);
+    badArmPairs[0].armA.travelPx = bad;
+    const r = evaluateSampleValidity({ pairs: badArmPairs, native: validNative(8) });
+    assert.equal(r.valid, false, `arm travelPx=${String(bad)} 应 invalid`);
+    const r2 = evaluateSampleValidity({
+      pairs: validPairs(8),
+      native: validNative(8).map((s, i) => (i === 0 ? { ...s, travelPx: bad } : s)),
+    });
+    assert.equal(r2.valid, false, `native travelPx=${String(bad)} 应 invalid`);
+  }
+
+  // 显式 opt-out 非轨迹场景：requireTravelPx:false 时缺少 travelPx 可 valid
+  const optOut = evaluateSampleValidity(
+    { pairs: noTravelPairs, native: noTravelNative },
+    { requireTravelPx: false, minNativeSamples: 8 },
+  );
+  assert.equal(optOut.valid, true, JSON.stringify(optOut.reasons));
+  assert.equal(optOut.travelRequired, false);
+  // opt-out 下显式提供的非法 travelPx 仍 invalid
+  const optOutBad = evaluateSampleValidity(
+    { pairs: [{ armA: { valid: true, travelPx: 0 }, armB: { valid: true } }], native: validNative(8) },
+    { requireTravelPx: false },
+  );
+  assert.equal(optOutBad.valid, false);
+});
 
 test('evaluateSampleValidity：native 样本数要求 max(8, ceil(pairs/2))；不足/0 次即 valid=false', () => {
   assert.equal(evaluateValidity, evaluateSampleValidity);

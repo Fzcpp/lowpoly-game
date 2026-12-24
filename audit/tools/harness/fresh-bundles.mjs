@@ -73,18 +73,38 @@ function readBaseline(options, failures) {
   }
 }
 
-function resolveSiteWasm(gameSiteDir, typoraDir, explicitWasm) {
-  const candidates = [];
-  if (explicitWasm) candidates.push({ path: path.resolve(explicitWasm), source: 'explicit' });
-  candidates.push({ path: path.join(gameSiteDir, 'layout_kernel.wasm'), source: 'game-site' });
-  candidates.push({ path: path.resolve(gameSiteDir, '..', 'layout_kernel.wasm'), source: 'sibling' });
-  candidates.push({ path: path.resolve(gameSiteDir, '..', '..', 'layout_kernel.wasm'), source: 'grandparent' });
-  for (const candidate of candidates) {
-    try {
-      if (fs.statSync(candidate.path).isFile()) return candidate;
-    } catch { /* try next */ }
+const WASM_URL_RE = /wasmUrl\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`)/;
+
+/** 从 typora-boot.js 内容解析 wasmUrl（支持 `wasmUrl: "..."` / `wasmUrl = "..."`）。 */
+export function parseWasmUrlFromBoot(bootText) {
+  if (typeof bootText !== 'string' || bootText === '') {
+    return { found: false, value: null };
   }
-  return { path: candidates.length ? candidates[0].path : null, source: 'missing' };
+  const match = bootText.match(WASM_URL_RE);
+  if (!match) return { found: false, value: null };
+  const value = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+  if (!value) return { found: false, value: null };
+  return { found: true, value };
+}
+
+/** 写死机器绝对路径 / 远端 URL 的 wasmUrl 不可作为可移植新鲜度证据。 */
+export function classifyWasmUrl(wasmUrl) {
+  if (typeof wasmUrl !== 'string') return 'invalid';
+  const value = wasmUrl.trim();
+  if (/^[A-Za-z]:[\\/]/.test(value) || /^\\\\/.test(value) || /^\//.test(value) || /^file:/i.test(value)) {
+    return 'absolute';
+  }
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//i.test(value)) return 'remote';
+  return 'relative';
+}
+
+export function resolveWasmUrlTarget(gameSiteDir, wasmUrl) {
+  const clean = String(wasmUrl).trim().split('#')[0].split('?')[0];
+  let decoded = clean;
+  try { decoded = decodeURIComponent(clean); } catch { decoded = clean; }
+  const resolvedPath = path.resolve(gameSiteDir, decoded);
+  const relative = path.relative(gameSiteDir, resolvedPath).split(path.sep).join('/');
+  return { wasmUrl: String(wasmUrl), cleanUrl: decoded, resolvedPath, relative };
 }
 
 function normalizeMarkers(markersOption) {
@@ -178,6 +198,22 @@ export function verifyFreshBundles(options = {}) {
   const siteFiles = ['typora-runtime.js', 'typora-compat.js', 'typora-boot.js', 'index.html'];
   const requireBoot = options.requireBoot !== false;
   const requireIndex = options.requireIndex !== false;
+  const referenceDir = options.referenceDir ? path.resolve(options.referenceDir) : null;
+  const fileTextCache = new Map();
+  const readTextCached = (file) => {
+    if (!gameSiteDir || !file) return null;
+    if (fileTextCache.has(file)) return fileTextCache.get(file);
+    const abs = path.join(gameSiteDir, file);
+    let text = null;
+    try {
+      const stat = fs.statSync(abs);
+      if (stat.isFile()) text = fs.readFileSync(abs, 'utf8');
+    } catch {
+      text = null;
+    }
+    fileTextCache.set(file, text);
+    return text;
+  };
 
   if (gameSiteDir) {
     for (const file of siteFiles) {
@@ -223,32 +259,76 @@ export function verifyFreshBundles(options = {}) {
     }
   }
 
-  // 站点 wasm 副本
+  // 站点 wasm：必须从 typora-boot.js 的真实 wasmUrl 解析目标路径，不再去父/祖父目录找同名文件当替身。
   let siteWasmInfo = null;
+  let wasmUrlInfo = { found: false, value: null, kind: 'missing', resolvedPath: null, relativePath: null };
   if (gameSiteDir) {
-    const located = resolveSiteWasm(gameSiteDir, typoraDir, options.explicitSiteWasm);
-    if (!located.path || located.source === 'missing') {
-      addCheck('WASM_SITE_MISSING', false, `no layout_kernel.wasm found near game site ${gameSiteDir}`);
+    const bootText = readTextCached('typora-boot.js');
+    const parsedWasmUrl = parseWasmUrlFromBoot(bootText);
+    if (!bootText) {
+      addCheck('WASM_URL_BOOT_MISSING', false, `typora-boot.js missing/unreadable; cannot resolve wasmUrl under ${gameSiteDir}`);
+      addCheck('WASM_SITE_MISSING', false, `cannot resolve site wasm without typora-boot.js under ${gameSiteDir}`);
+      siteWasmInfo = { path: null, resolvedPath: null, exists: false, isFile: false, bytes: null, sha256: null, source: 'wasmUrl', wasmUrl: null, wasmUrlAbsolute: false };
+    } else if (!parsedWasmUrl.found) {
+      addCheck('WASM_URL_UNPARSEABLE', false, `typora-boot.js does not declare a parseable wasmUrl (expected wasmUrl: "..." or wasmUrl = "...")`);
+      addCheck('WASM_SITE_MISSING', false, `cannot resolve site wasm without parseable wasmUrl in typora-boot.js`);
+      siteWasmInfo = { path: null, resolvedPath: null, exists: false, isFile: false, bytes: null, sha256: null, source: 'wasmUrl', wasmUrl: null, wasmUrlAbsolute: false };
     } else {
-      const info = digestFile(located.path);
-      siteWasmInfo = { ...info, source: located.source, resolvedPath: located.path };
-      digests['site/layout_kernel.wasm'] = { ...info, file: 'layout_kernel.wasm', role: 'site-wasm', source: located.source };
-      if (!info.exists || !info.isFile) {
-        addCheck('WASM_SITE_MISSING', false, `site wasm not readable: ${located.path}`);
+      const wasmUrl = parsedWasmUrl.value;
+      const wasmKind = classifyWasmUrl(wasmUrl);
+      wasmUrlInfo = { found: true, value: wasmUrl, kind: wasmKind, resolvedPath: null, relativePath: null };
+      if (wasmKind === 'absolute' || wasmKind === 'remote') {
+        const code = wasmKind === 'absolute' ? 'WASM_URL_ABSOLUTE_PATH' : 'WASM_URL_REMOTE';
+        const message = wasmKind === 'absolute'
+          ? `wasmUrl is a machine-absolute path ${JSON.stringify(wasmUrl)}; portable site must use a relative wasmUrl`
+          : `wasmUrl is a remote URL ${JSON.stringify(wasmUrl)}; cannot hash local fresh wasm`;
+        warnings.push(message);
+        addCheck(code, false, message);
+        siteWasmInfo = {
+          path: null,
+          resolvedPath: null,
+          exists: false,
+          isFile: false,
+          bytes: null,
+          sha256: null,
+          source: 'wasmUrl',
+          wasmUrl,
+          wasmUrlAbsolute: wasmKind === 'absolute',
+          wasmUrlKind: wasmKind,
+        };
+        digests['site/layout_kernel.wasm'] = { ...siteWasmInfo, file: 'layout_kernel.wasm', role: 'site-wasm' };
       } else {
-        addCheck('WASM_SITE_PRESENT', true, `${located.path} (${located.source}) ${info.bytes} bytes sha256=${info.sha256}`);
-        if (sourceWasm && sourceWasm.exists && info.sha256 !== sourceWasm.sha256) {
-          addCheck('WASM_SITE_SOURCE_MISMATCH', false, `site wasm sha256 ${info.sha256} != source wasm ${sourceWasm.sha256}`);
-        } else if (sourceWasm && sourceWasm.exists) {
-          addCheck('WASM_SITE_SOURCE_MATCH', true, info.sha256);
-        }
-        if (expectedWasmSha256 && info.sha256 !== expectedWasmSha256) {
-          addCheck('WASM_SITE_HASH_MISMATCH', false, `site wasm sha256 ${info.sha256} != expected ${expectedWasmSha256}`);
-        } else if (expectedWasmSha256) {
-          addCheck('WASM_SITE_HASH_MATCH', true, expectedWasmSha256);
-        }
-        if (expectedWasmBytes !== null && info.bytes !== expectedWasmBytes) {
-          addCheck('WASM_SITE_BYTES_MISMATCH', false, `site wasm bytes ${info.bytes} != expected ${expectedWasmBytes}`);
+        const target = resolveWasmUrlTarget(gameSiteDir, wasmUrl);
+        wasmUrlInfo.resolvedPath = target.resolvedPath;
+        wasmUrlInfo.relativePath = target.relative;
+        const info = digestFile(target.resolvedPath);
+        siteWasmInfo = {
+          ...info,
+          path: target.resolvedPath,
+          resolvedPath: target.resolvedPath,
+          source: 'wasmUrl',
+          wasmUrl,
+          wasmUrlAbsolute: false,
+          resolvedRelative: target.relative,
+        };
+        digests['site/layout_kernel.wasm'] = { ...info, file: 'layout_kernel.wasm', role: 'site-wasm', source: 'wasmUrl', wasmUrl };
+        if (!info.exists || !info.isFile) {
+          addCheck('WASM_SITE_MISSING', false, `wasmUrl=${JSON.stringify(wasmUrl)} resolved to missing/unreadable ${target.resolvedPath}`);
+        } else {
+          addCheck('WASM_SITE_PRESENT', true, `${target.resolvedPath} (wasmUrl=${wasmUrl}) ${info.bytes} bytes sha256=${info.sha256}`);
+          if (sourceWasm && sourceWasm.exists && info.sha256 !== sourceWasm.sha256) {
+            addCheck('WASM_SITE_SOURCE_MISMATCH', false, `site wasm sha256 ${info.sha256} != source wasm ${sourceWasm.sha256}`);
+          } else if (sourceWasm && sourceWasm.exists) {
+            addCheck('WASM_SITE_SOURCE_MATCH', true, info.sha256);
+          }
+          if (expectedWasmSha256 && info.sha256 !== expectedWasmSha256) {
+            addCheck('WASM_SITE_HASH_MISMATCH', false, `site wasm sha256 ${info.sha256} != expected ${expectedWasmSha256}`);
+          } else if (expectedWasmSha256) {
+            addCheck('WASM_SITE_HASH_MATCH', true, expectedWasmSha256);
+          }
+          if (expectedWasmBytes !== null && info.bytes !== expectedWasmBytes) {
+            addCheck('WASM_SITE_BYTES_MISMATCH', false, `site wasm bytes ${info.bytes} != expected ${expectedWasmBytes}`);
+          }
         }
       }
     }
@@ -261,7 +341,7 @@ export function verifyFreshBundles(options = {}) {
       const lookupKey = name;
       let actual = null;
       if (digests[lookupKey] && digests[lookupKey].sha256) actual = digests[lookupKey];
-      else if (lookupKey === 'layout_kernel.wasm' && siteWasmInfo) actual = siteWasmInfo;
+      else if (lookupKey === 'layout_kernel.wasm' && siteWasmInfo && siteWasmInfo.sha256) actual = siteWasmInfo;
       else if (path.isAbsolute(name)) actual = digestFile(name);
       else if (gameSiteDir) {
         const candidate = digestFile(path.join(gameSiteDir, name));
@@ -280,21 +360,6 @@ export function verifyFreshBundles(options = {}) {
   // 标记字符串核验
   const markerSpecs = normalizeMarkers(options.markers);
   const markerResults = [];
-  const fileTextCache = new Map();
-  const readTextCached = (file) => {
-    if (!gameSiteDir || !file) return null;
-    if (fileTextCache.has(file)) return fileTextCache.get(file);
-    const abs = path.join(gameSiteDir, file);
-    let text = null;
-    try {
-      const stat = fs.statSync(abs);
-      if (stat.isFile()) text = fs.readFileSync(abs, 'utf8');
-    } catch {
-      text = null;
-    }
-    fileTextCache.set(file, text);
-    return text;
-  };
   for (const spec of markerSpecs) {
     const kind = spec.kind === 'notContains' ? 'notContains' : 'contains';
     const text = typeof spec.text === 'string' ? spec.text : '';
@@ -329,19 +394,74 @@ export function verifyFreshBundles(options = {}) {
     warnings.push('no marker specs configured; bundle content markers were not verified');
   }
 
+  // markerSelfConsistent：站点自身文件/标记/wasmUrl 目标与基线 sha256 自洽（尚未证明与现打产物一致）。
+  const markerSelfConsistent = failures.length === 0;
+
+  // 可选 referenceDir / --fresh-dir：与现打 fresh runtime/compat 逐一比对 sha256。
+  let matchedFreshBuild = null;
+  const referenceComparisons = [];
+  const referenceDigests = {};
+  if (referenceDir) {
+    let refDirOk = false;
+    try { refDirOk = fs.statSync(referenceDir).isDirectory(); } catch { refDirOk = false; }
+    if (!refDirOk) {
+      addCheck('REFERENCE_DIR_NOT_DIR', false, `referenceDir not found or not a directory: ${referenceDir}`);
+      matchedFreshBuild = false;
+    } else {
+      let allReferenceOk = true;
+      for (const file of ['typora-runtime.js', 'typora-compat.js']) {
+        const refInfo = digestFile(path.join(referenceDir, file));
+        referenceDigests[file] = { ...refInfo, file, role: 'reference-bundle' };
+        const siteInfo = digests[file];
+        if (!refInfo.exists || !refInfo.isFile) {
+          allReferenceOk = false;
+          addCheck(`REFERENCE_FILE_MISSING:${file}`, false, `fresh reference file missing: ${path.join(referenceDir, file)}`);
+          referenceComparisons.push({ file, ok: false, code: 'REFERENCE_FILE_MISSING', siteSha256: siteInfo && siteInfo.sha256 ? siteInfo.sha256 : null, referenceSha256: null, referencePath: path.join(referenceDir, file) });
+        } else if (!siteInfo || !siteInfo.sha256) {
+          allReferenceOk = false;
+          addCheck(`FRESH_BUILD_MISMATCH:${file}`, false, `site ${file} missing/unreadable; cannot match fresh reference ${refInfo.sha256}`);
+          referenceComparisons.push({ file, ok: false, code: 'FRESH_BUILD_MISMATCH', siteSha256: null, referenceSha256: refInfo.sha256, referencePath: refInfo.path });
+        } else if (siteInfo.sha256 !== refInfo.sha256) {
+          allReferenceOk = false;
+          addCheck(`FRESH_BUILD_MISMATCH:${file}`, false, `site ${file} sha256 ${siteInfo.sha256} != fresh reference ${refInfo.sha256} (${refInfo.path})`);
+          referenceComparisons.push({ file, ok: false, code: 'FRESH_BUILD_MISMATCH', siteSha256: siteInfo.sha256, referenceSha256: refInfo.sha256, referencePath: refInfo.path });
+        } else {
+          referenceComparisons.push({ file, ok: true, code: 'FRESH_BUILD_MATCH', siteSha256: siteInfo.sha256, referenceSha256: refInfo.sha256, referencePath: refInfo.path });
+          addCheck(`FRESH_BUILD_MATCH:${file}`, true, `${refInfo.sha256} (${refInfo.path})`);
+        }
+      }
+      matchedFreshBuild = allReferenceOk;
+    }
+  }
+  // 未传 referenceDir 时 ok 仅代表站点自洽（level='self-consistent'）；传了后才代表匹配现打产物。
+  const ok = markerSelfConsistent && (!referenceDir || matchedFreshBuild === true);
+  const level = referenceDir
+    ? (matchedFreshBuild ? 'fresh-build-matched' : 'fresh-build-mismatch')
+    : (markerSelfConsistent ? 'self-consistent' : 'self-mismatch');
+
   return {
     version: FRESH_BUNDLES_VERSION,
-    ok: failures.length === 0,
+    ok,
+    level,
+    markerSelfConsistent,
+    matchedFreshBuild,
     typoraDir,
     gameSiteDir,
+    referenceDir,
     baselinePath: baselineFile,
     baselineCommit: baseline && typeof baseline.commit === 'string' ? baseline.commit : null,
     expectedWasmSha256,
     expectedWasmBytes,
+    wasmUrl: wasmUrlInfo.value,
+    wasmUrlKind: wasmUrlInfo.kind,
+    wasmUrlResolved: wasmUrlInfo.resolvedPath,
+    wasmUrlRelativePath: wasmUrlInfo.relativePath,
     sourceWasm,
     siteWasm: siteWasmInfo,
     digests,
     markers: markerResults,
+    referenceComparisons,
+    referenceDigests,
     checks,
     failures,
     warnings,
@@ -349,7 +469,7 @@ export function verifyFreshBundles(options = {}) {
 }
 
 function parseCliArgs(argv) {
-  const args = { typora: null, gameSite: null, out: null, baseline: null, expectedHashes: null };
+  const args = { typora: null, gameSite: null, out: null, baseline: null, expectedHashes: null, freshDir: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--typora') args.typora = argv[++i];
@@ -357,6 +477,7 @@ function parseCliArgs(argv) {
     else if (arg === '--out') args.out = argv[++i];
     else if (arg === '--baseline') args.baseline = argv[++i];
     else if (arg === '--expected-hashes') args.expectedHashes = argv[++i];
+    else if (arg === '--fresh-dir' || arg === '--reference-dir' || arg === '--referenceDir') args.freshDir = argv[++i];
     else if (arg === '--help' || arg === '-h') args.help = true;
     else throw new Error(`unknown argument: ${arg}`);
   }
@@ -377,7 +498,7 @@ function runCli(argv = process.argv.slice(2)) {
     return 2;
   }
   if (args.help) {
-    console.log('usage: node tools/harness/fresh-bundles.mjs --typora <dir> --game-site <dir> [--out <file>] [--baseline <typora-baseline.json>] [--expected-hashes <file>]');
+    console.log('usage: node tools/harness/fresh-bundles.mjs --typora <dir> --game-site <dir> [--out <file>] [--baseline <typora-baseline.json>] [--expected-hashes <file>] [--fresh-dir <fresh-build-dir>]');
     return 0;
   }
   if (!args.typora || !args.gameSite) {
@@ -396,8 +517,8 @@ function runCli(argv = process.argv.slice(2)) {
   const baselinePath = args.baseline ? path.resolve(args.baseline) : path.join(AUDIT_ROOT, 'typora-baseline.json');
   if (args.out) {
     const outAbs = path.resolve(args.out);
-    if (isInside(args.typora, outAbs) || isInside(args.gameSite, outAbs)) {
-      console.error('[fresh-bundles] refusing to write --out inside a read-only typora/game-site directory');
+    if (isInside(args.typora, outAbs) || isInside(args.gameSite, outAbs) || (args.freshDir && isInside(args.freshDir, outAbs))) {
+      console.error('[fresh-bundles] refusing to write --out inside a read-only typora/game-site/fresh-build directory');
       return 2;
     }
   }
@@ -406,6 +527,7 @@ function runCli(argv = process.argv.slice(2)) {
     gameSiteDir: args.gameSite,
     baselinePath,
     expectedHashes,
+    referenceDir: args.freshDir || undefined,
   });
   const payload = JSON.stringify(result, null, 2) + '\n';
   if (args.out) {
