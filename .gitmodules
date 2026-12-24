@@ -31,3 +31,6 @@
 [submodule "games/switch-lab"]
 	path = games/switch-lab
 	url = https://github.com/Fzcpp/switch-lab.git
+[submodule "games/audit-lab"]
+	path = games/audit-lab
+	url = https://github.com/Fzcpp/audit-lab.git

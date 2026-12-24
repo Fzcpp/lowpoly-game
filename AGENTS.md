@@ -16,7 +16,9 @@
 - `games/sheep-sheep` → [Fzcpp/sheep-sheep](https://github.com/Fzcpp/sheep-sheep)（羊了个羊 3D · 叠层三消、七格卡槽、飞牌/消除/道具）
 - `games/random-dice` → [Fzcpp/random-dice](https://github.com/Fzcpp/random-dice)（随机骰子 3D · 回合制骰子对战）
 - `games/switch-lab` → [Fzcpp/switch-lab](https://github.com/Fzcpp/switch-lab)（机制判定实验室 · 判定集看板，工具页而非游戏）。它仍作为 game 子模块挂在总站；仅微信小游戏合集默认排除（`typora/tools/build-collection.mjs` 的 `COLLECTION_EXCLUDE`），不要为此从总站摘除它。
+- `games/audit-lab` → [Fzcpp/audit-lab](https://github.com/Fzcpp/audit-lab)（Audit 实验看板 · `audit` 引擎模板覆盖/分歧/门禁实测看板，工具页而非游戏）。它作为 `games/<id>` 子模块挂在总站 main 分支（用户明确拍板接入）；微信小游戏合集尚未在 `COLLECTION_EXCLUDE` 内置它，跑微信合集时用 `--games` 显式指定正式游戏列表，不要默认把 `audit-lab` 打进小游戏包。
 - `typora/` → [Fzcpp/typora](https://github.com/Fzcpp/typora)（适配引擎：自带兼容层 + Rust 布局内核 + WebGL2；已接入羊了个羊、打砖块、水果忍者）
+- `audit` 新一代渲染引擎是独立公开开源仓 [Fzcpp/audit](https://github.com/Fzcpp/audit)（PolyForm Noncommercial 1.0.0，与主仓许可证一致），不挂在总站 `games/*` 或 `typora/` 下；总站只挂载它的看板子模块 `games/audit-lab`。
 - 每个游戏自身的规则、构建和开发约束以该游戏目录的 `AGENTS.md` 为准；改某个游戏前先读那一份。
 
 ## 硬约束
