@@ -16,6 +16,33 @@ export const STRIDE_ALIGNMENT = 4;
 export const MAX_INSTANCE_STRIDE = 4096;
 export const MAX_INSTANCE_BUFFER_BYTES = 256 * 1024 * 1024;
 
+// Fixed, visibility-independent pool region bases. Slot byte offsets use the stable
+// slotId (or a caller-provided poolSlotIndexResolver) inside each stride region, so
+// culling a slot never shifts other slots or other stride regions.
+export const POOL_REGION_BASE_BY_STRIDE = Object.freeze({
+  [VEC_STRIDE]: 0,
+  [TEX_STRIDE]: 1 << 20,
+});
+
+export function resolvePoolRegionBase(stride, opts = {}) {
+  const s = validateStride(stride, opts);
+  const custom = opts.poolRegionBases;
+  if (custom !== undefined && custom !== null) {
+    let value;
+    if (custom instanceof Map) value = custom.get(s);
+    else if (typeof custom === 'object') value = custom[s];
+    if (value !== undefined) {
+      if (!Number.isInteger(value) || value < 0 || value % STRIDE_ALIGNMENT !== 0) {
+        throw new RangeError(`poolRegionBases[${s}]: must be ${STRIDE_ALIGNMENT}-byte aligned non-negative integer`);
+      }
+      return value;
+    }
+  }
+  if (s === VEC_STRIDE) return POOL_REGION_BASE_BY_STRIDE[VEC_STRIDE];
+  if (s === TEX_STRIDE) return POOL_REGION_BASE_BY_STRIDE[TEX_STRIDE];
+  return (2 * (1 << 20)) + s * 8192;
+}
+
 const DRAW_KINDS = new Set(['instanced', 'single', 'canvas', 'live']);
 
 function requireU32(value, label) {
@@ -171,7 +198,8 @@ export function buildOrderIb(plan, opts = {}) {
     totalInstances += slots.length;
   }
 
-  // Fixed slot pool: one non-overlapping region per stride, dense slots sorted ascending.
+  // Fixed slot pool: stable slot offsets (slotId * stride inside fixed per-stride regions);
+  // holes are allowed and culling slots never moves other slots or other stride regions.
   const slotsByStride = new Map();
   for (const record of records) {
     let list = slotsByStride.get(record.stride);
@@ -185,29 +213,56 @@ export function buildOrderIb(plan, opts = {}) {
   if (!Number.isInteger(poolBase) || poolBase < 0 || poolBase % STRIDE_ALIGNMENT !== 0) {
     throw new RangeError(`buildOrderIb: baseByteOffset must be a ${STRIDE_ALIGNMENT}-byte aligned non-negative integer`);
   }
+  const indexResolver = opts.poolSlotIndexResolver;
+  const poolIndexFor = (slotId) => {
+    if (typeof indexResolver === 'function') {
+      return requireU32(indexResolver(slotId), `poolSlotIndexResolver(${slotId})`);
+    }
+    if (indexResolver && typeof indexResolver === 'object') {
+      const mapped = indexResolver instanceof Map
+        ? (indexResolver.has(slotId) ? indexResolver.get(slotId) : slotId)
+        : (indexResolver[slotId] !== undefined ? indexResolver[slotId] : slotId);
+      return requireU32(mapped, `poolSlotIndexResolver[${slotId}]`);
+    }
+    return slotId;
+  };
   const strides = Array.from(slotsByStride.keys()).sort((a, b) => b - a);
-  let poolCursor = poolBase;
   const poolRegions = [];
   const poolSlot = new Map();
+  let poolEnd = 0;
   for (const stride of strides) {
     const slotList = slotsByStride.get(stride).slice().sort((a, b) => a - b);
-    const byteLength = slotList.length * stride;
-    validateBufferRange(poolCursor, byteLength, opts, `pool region stride ${stride}`);
+    const regionBase = poolBase + resolvePoolRegionBase(stride, opts);
+    let maxIndex = 0;
+    for (const slot of slotList) {
+      const poolIndex = poolIndexFor(slot);
+      if (poolIndex > maxIndex) maxIndex = poolIndex;
+      const byteOffset = computePoolSlotByteOffset(regionBase, poolIndex, stride, opts);
+      poolSlot.set(slot, { slotByteOffsetInPool: byteOffset, regionKey: String(stride), slotIndexInRegion: poolIndex, stride });
+    }
+    const regionSpanBytes = (maxIndex + 1) * stride;
+    validateBufferRange(regionBase, regionSpanBytes, opts, `pool region stride ${stride}`);
     const region = {
       key: String(stride),
       stride,
-      poolRegionByteBase: poolCursor,
-      byteStart: poolCursor,
-      byteEnd: poolCursor + byteLength,
+      poolRegionByteBase: regionBase,
+      byteStart: regionBase,
+      byteEnd: regionBase + regionSpanBytes,
       slotCount: slotList.length,
-      byteLength,
+      byteLength: regionSpanBytes,
     };
     poolRegions.push(region);
-    for (let i = 0; i < slotList.length; i += 1) {
-      const byteOffset = computePoolSlotByteOffset(poolCursor, i, stride, opts);
-      poolSlot.set(slotList[i], { slotByteOffsetInPool: byteOffset, regionKey: region.key, slotIndexInRegion: i, stride });
+    if (region.byteEnd > poolEnd) poolEnd = region.byteEnd;
+  }
+  const poolIntervals = [];
+  for (const [slotId, info] of poolSlot) {
+    poolIntervals.push({ start: info.slotByteOffsetInPool, end: info.slotByteOffsetInPool + info.stride, slotId });
+  }
+  poolIntervals.sort((a, b) => (a.start - b.start) || (a.slotId - b.slotId));
+  for (let i = 1; i < poolIntervals.length; i += 1) {
+    if (poolIntervals[i].start < poolIntervals[i - 1].end) {
+      throw new RangeError(`buildOrderIb: fixed pool ranges overlap for slots ${poolIntervals[i - 1].slotId} and ${poolIntervals[i].slotId}`);
     }
-    poolCursor += byteLength;
   }
 
   // Packed GPU buffer: runs laid out sequentially in plan order with non-overlapping byteStart.
@@ -262,7 +317,7 @@ export function buildOrderIb(plan, opts = {}) {
     packToSlot,
     runs,
     poolRegions,
-    poolByteLength: poolCursor,
+    poolByteLength: poolEnd,
     packedByteLength: packedCursor,
     poolBaseByteOffset: poolBase,
     packedBaseByteOffset: packedBase,
@@ -483,6 +538,15 @@ function resolveRelativeRange(start, end, meta, opts, entry) {
   if (coordinateSpace !== 'auto' && coordinateSpace !== 'instance' && coordinateSpace !== 'pool') {
     throw new RangeError(`buildPackedSubmissions: invalid coordinateSpace ${String(opts.coordinateSpace)}`);
   }
+  const explicitBase = entry.poolByteOffset !== undefined ? entry.poolByteOffset
+    : (opts.poolByteOffset !== undefined ? opts.poolByteOffset : undefined);
+  const tryBase = (base) => {
+    if (!Number.isInteger(base) || base < 0) return null;
+    const rs = start - base;
+    const re = end - base;
+    if (rs < 0 || re < rs || re > stride) return null;
+    return [rs, re];
+  };
   let relStart;
   let relEnd;
   if (coordinateSpace === 'instance') {
@@ -495,37 +559,46 @@ function resolveRelativeRange(start, end, meta, opts, entry) {
     if (!bases.includes(slotByteOffsetInPool)) bases.push(slotByteOffsetInPool);
     let chosen = null;
     for (const base of bases) {
-      const rs = start - base;
-      const re = end - base;
-      if (rs >= 0 && re >= rs && re <= stride) {
-        chosen = [rs, re];
-        break;
-      }
+      chosen = tryBase(base);
+      if (chosen) break;
     }
     if (chosen) {
       relStart = chosen[0];
       relEnd = chosen[1];
     } else {
-      const base = bases[0];
-      relStart = start - base;
-      relEnd = end - base;
+      relStart = start - bases[0];
+      relEnd = end - bases[0];
     }
-  } else if (opts.poolByteOffset !== undefined
-    && start >= opts.poolByteOffset && end <= opts.poolByteOffset + stride) {
-    relStart = start - opts.poolByteOffset;
-    relEnd = end - opts.poolByteOffset;
-  } else if (start >= 0 && end <= stride) {
-    relStart = start;
-    relEnd = end;
-  } else if (entry.poolByteOffset !== undefined
-    && start >= entry.poolByteOffset && end <= entry.poolByteOffset + stride) {
-    relStart = start - entry.poolByteOffset;
-    relEnd = end - entry.poolByteOffset;
-  } else if (start >= slotByteOffsetInPool && end <= slotByteOffsetInPool + stride) {
-    relStart = start - slotByteOffsetInPool;
-    relEnd = end - slotByteOffsetInPool;
+  } else if (explicitBase !== undefined) {
+    const chosen = tryBase(explicitBase);
+    if (chosen) {
+      relStart = chosen[0];
+      relEnd = chosen[1];
+    } else {
+      const fallback = tryBase(slotByteOffsetInPool);
+      if (fallback) {
+        relStart = fallback[0];
+        relEnd = fallback[1];
+      } else {
+        relStart = start - explicitBase;
+        relEnd = end - explicitBase;
+      }
+    }
   } else {
-    throw new RangeError(`buildPackedSubmissions: dirty range [${start}, ${end}) does not fit instance stride ${stride} or pool slot offset ${slotByteOffsetInPool}`);
+    const poolChosen = tryBase(slotByteOffsetInPool);
+    if (poolChosen && slotByteOffsetInPool > 0) {
+      relStart = poolChosen[0];
+      relEnd = poolChosen[1];
+    } else if (start >= 0 && end <= stride) {
+      relStart = start;
+      relEnd = end;
+    } else if (poolChosen) {
+      relStart = poolChosen[0];
+      relEnd = poolChosen[1];
+    } else {
+      relStart = start;
+      relEnd = end;
+    }
   }
   if (!Number.isInteger(relStart) || !Number.isInteger(relEnd) || relStart < 0 || relEnd < relStart || relEnd > stride) {
     throw new RangeError(`buildPackedSubmissions: invalid relative field range [${relStart}, ${relEnd}) for stride ${stride}`);

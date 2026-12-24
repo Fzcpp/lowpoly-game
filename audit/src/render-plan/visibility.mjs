@@ -87,12 +87,85 @@ export function isRectVisible(rect, viewport, cullMargin = DEFAULT_CULL_MARGIN) 
   return x0 <= v.x1 && x1 >= v.x0 && y0 <= v.y1 && y1 >= v.y0;
 }
 
+function readAffine(value) {
+  if (!Array.isArray(value) && !ArrayBuffer.isView(value)) return null;
+  if (value.length < 6) return null;
+  const out = [];
+  for (let i = 0; i < 6; i += 1) {
+    if (!isFiniteNumber(value[i])) return null;
+    out.push(value[i]);
+  }
+  return out;
+}
+
+function readOrigin(value) {
+  if (value === undefined || value === null) return [0, 0];
+  if ((!Array.isArray(value) && !ArrayBuffer.isView(value)) || value.length < 2) return null;
+  if (!isFiniteNumber(value[0]) || !isFiniteNumber(value[1])) return null;
+  return [value[0], value[1]];
+}
+
+function itemAffine(item) {
+  if (item.world !== undefined && item.world !== null) {
+    const matrix = readAffine(item.world);
+    if (!matrix) return { invalid: true };
+    return { matrix, origin: [0, 0] };
+  }
+  if (item.transform && typeof item.transform === 'object' && item.transform.matrix !== undefined && item.transform.matrix !== null) {
+    const matrix = readAffine(item.transform.matrix);
+    const origin = readOrigin(item.transform.origin);
+    if (!matrix || !origin) return { invalid: true };
+    return { matrix, origin };
+  }
+  return { matrix: null, origin: null };
+}
+
+function transformBoxAabb(box, matrix, origin) {
+  const [a, b, c, d, e, f] = matrix;
+  const [ox, oy] = origin;
+  const corners = [
+    [box.x0, box.y0],
+    [box.x1, box.y0],
+    [box.x0, box.y1],
+    [box.x1, box.y1],
+  ];
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [x, y] of corners) {
+    const lx = x - ox;
+    const ly = y - oy;
+    const tx = a * lx + c * ly + e + ox;
+    const ty = b * lx + d * ly + f + oy;
+    if (!isFiniteNumber(tx) || !isFiniteNumber(ty)) return null;
+    if (tx < minX) minX = tx;
+    if (ty < minY) minY = ty;
+    if (tx > maxX) maxX = tx;
+    if (ty > maxY) maxY = ty;
+  }
+  return Object.freeze({
+    x0: minX,
+    y0: minY,
+    x1: maxX,
+    y1: maxY,
+    width: maxX - minX,
+    height: maxY - minY,
+  });
+}
+
 function tryReadItemRect(item) {
   if (!item || typeof item !== 'object') return null;
-  const raw = item.rect !== undefined ? item.rect : item.geometry;
+  const hasRect = item.rect !== undefined && item.rect !== null;
+  const raw = hasRect ? item.rect : item.geometry;
   if (raw === undefined || raw === null) return null;
   try {
-    return normalizeRect(raw, 'item.rect');
+    const base = normalizeRect(raw, 'item.rect');
+    if (hasRect) return base;
+    const affine = itemAffine(item);
+    if (affine.invalid) return null;
+    if (!affine.matrix) return base;
+    return transformBoxAabb(base, affine.matrix, affine.origin);
   } catch {
     return null;
   }

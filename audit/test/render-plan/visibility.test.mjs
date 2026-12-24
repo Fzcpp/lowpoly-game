@@ -153,5 +153,45 @@ test('culled items keep their logical slot ids when consumed by draw plan and or
   const ib = buildOrderIb(plan);
   assert.deepEqual(Array.from(ib.orderIndex), [5, 7]);
   assert.equal(ib.slotRange.has(6), false);
-  assert.deepEqual(ib.slotRange.get(7), [1, 208, 208]);
+  assert.deepEqual(ib.slotRange.get(7), [1, 7 * 208, 208]);
+});
+
+test('P2-5 world / transform.matrix transforms geometry corners before culling', () => {
+  const moved = {
+    id: 'moved',
+    slotId: 1,
+    geometry: [300, 10, 50, 50],
+    world: [1, 0, 0, 1, -250, 0],
+    transform: { matrix: [1, 0, 0, 1, -250, 0], origin: [0, 0] },
+  };
+  const defaultResult = cullItemsByViewport([moved], { width: 100, height: 100 });
+  assert.equal(defaultResult.culledCount, 0);
+  assert.deepEqual(defaultResult.visible, [moved]);
+  const zeroMargin = cullItemsByViewport([moved], { width: 100, height: 100 }, { cullMargin: 0 });
+  assert.equal(zeroMargin.culledCount, 0, 'transformed box is x 50..100, y 10..60 inside viewport');
+
+  const matrixOnly = {
+    id: 'matrix-only',
+    slotId: 2,
+    geometry: [300, 10, 50, 50],
+    transform: { matrix: [1, 0, 0, 1, -250, 0], origin: [0, 0] },
+  };
+  assert.equal(cullItemsByViewport([matrixOnly], { width: 100, height: 100 }).culledCount, 0);
+
+  const movedAway = {
+    id: 'away',
+    slotId: 3,
+    geometry: [10, 10, 10, 10],
+    world: [1, 0, 0, 1, 500, 0],
+  };
+  assert.equal(cullItemsByViewport([movedAway], { width: 100, height: 100 }).culledCount, 1);
+
+  const rectWins = {
+    id: 'rect-wins',
+    slotId: 4,
+    rect: [10, 10, 10, 10],
+    geometry: [300, 10, 50, 50],
+    world: [1, 0, 0, 1, 500, 0],
+  };
+  assert.equal(cullItemsByViewport([rectWins], { width: 100, height: 100 }, { cullMargin: 0 }).culledCount, 0);
 });

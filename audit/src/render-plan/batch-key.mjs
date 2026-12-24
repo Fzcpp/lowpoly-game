@@ -843,11 +843,9 @@ export function canonicalizeClipEntry(entry, index = 0) {
   const rectWords = rect.map(f32ToU32);
   const worldWords = world.map(f32ToU32);
   const radiiWords = radii.map(f32ToU32);
-  const keyParts = [`${flags}`];
-  for (const word of rectWords) keyParts.push(`r${word}`);
-  for (const word of worldWords) keyParts.push(`w${word}`);
-  for (const word of radiiWords) keyParts.push(`d${word}`);
-  if (clipPath !== null) keyParts.push(`cp:${clipPath}`);
+  // Structured JSON encoding auto-escapes control chars (U+0001), '|' and backslashes,
+  // so a clipPath string can never inject another entry's canonical bytes.
+  const canonicalData = [flags, ...rectWords, ...worldWords, ...radiiWords, clipPath];
 
   return Object.freeze({
     flags,
@@ -858,7 +856,8 @@ export function canonicalizeClipEntry(entry, index = 0) {
     rectWords: Object.freeze(rectWords),
     worldWords: Object.freeze(worldWords),
     radiiWords: Object.freeze(radiiWords),
-    key: keyParts.join('|'),
+    canonicalData: Object.freeze(canonicalData),
+    key: JSON.stringify(canonicalData),
   });
 }
 
@@ -876,7 +875,7 @@ export function canonicalizeClipChain(clips) {
   for (let i = 0; i < clips.length; i += 1) entries.push(canonicalizeClipEntry(clips[i], i));
   return Object.freeze({
     entries: Object.freeze(entries),
-    key: entries.map((entry) => entry.key).join('\u0001'),
+    key: JSON.stringify(entries.map((entry) => entry.canonicalData)),
   });
 }
 

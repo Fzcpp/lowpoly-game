@@ -341,6 +341,21 @@ test('P1-2 baseline clipChain style.borderRadius / style.clipPath and [x,y,w,h] 
   assert.equal(nonePath, idRadius0, 'clipPath none is normalized to no clip shape');
 });
 
+test('P1-3 clipSet canonical key JSON encoding prevents U+0001 clipPath injection collisions', () => {
+  const c1 = { rect: [0, 0, 10, 10], clipPath: 'inset(1px)', clipPathOnly: true };
+  const c2 = { rect: [20, 0, 10, 10], clipPath: 'inset(2px)', clipPathOnly: true };
+  const k2 = canonicalizeClipChain([c2]).entries[0].key;
+  const injected = [{ rect: [0, 0, 10, 10], clipPath: `inset(1px)${k2}`, clipPathOnly: true }];
+  const interner = createClipSetInterner();
+  const idInjected = interner.internClipSet(injected);
+  const idTwoEntries = interner.internClipSet([c1, c2]);
+  assert.notEqual(idInjected, idTwoEntries, 'embedded canonical entry bytes must not collide with a two-entry chain');
+  assert.equal(interner.size, 2);
+  const injectedKey = canonicalizeClipChain(injected).entries[0].key;
+  assert.equal(injectedKey.includes(''), false, 'JSON key escapes control characters');
+  assert.notEqual(canonicalizeClipChain([c1]).entries[0].key, injectedKey);
+});
+
 test('P2-6 clipSet interning is insertion-order independent under a constant colliding primary hash', () => {
   const chains = [1, 2, 3, 4, 5, 6].map((n) => [{ flags: 1, rect: [n, 0, 10, 10], radii: [0, 0, 0, 0, 0, 0, 0, 0] }]);
   const forward = createClipSetInterner({ hash: () => 42 });

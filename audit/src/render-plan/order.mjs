@@ -1,5 +1,14 @@
 // Draw-plan builder: two-bucket / DFS-compatible ordering, pass-island stack (LIFO),
 // barrier segmentation, and adjacent same-batchKey instanced batching. Pure JS; input is never mutated.
+//
+// Input normalization boundary:
+// - renderGroupChain accepts string/number ids, or baseline scene.js-style
+//   {kind:'opacity'|'mask', key, value} entries (primitive key -> "kind:key"; object key ->
+//   stable WeakMap token). Callers translating scene.js items must map style.backdropFilter
+//   blur(...) to passIsland {kind:'backdrop', id} or an explicit barrier item; groupChain
+//   never inspects styles.
+// - Numeric orderPath (or explicit dfsIndex/localOrder) is the caller-supplied DFS position:
+//   within each positioned bucket items sort by that number directly, never re-phased by zClass.
 
 import {
   normalizeBatchKey,
@@ -36,11 +45,14 @@ function requireFiniteNumber(value, label) {
 
 function normalizeOrderPath(value, label, fallbackIndex = 0) {
   if (value === undefined || value === null) return Object.freeze([fallbackIndex]);
-  const list = typeof value === 'number' ? [value] : value;
-  if (!Array.isArray(list)) throw new TypeError(`${label}: orderPath must be an index or array of indices`);
+  if (typeof value === 'number') {
+    requireFiniteNumber(value, label);
+    return Object.freeze([value]);
+  }
+  if (!Array.isArray(value)) throw new TypeError(`${label}: orderPath must be an index or array of indices`);
   const out = [];
-  for (let i = 0; i < list.length; i += 1) {
-    const part = list[i];
+  for (let i = 0; i < value.length; i += 1) {
+    const part = value[i];
     if (typeof part !== 'number' || !Number.isInteger(part) || part < 0) {
       throw new RangeError(`${label}[${i}]: orderPath index must be a non-negative integer, got ${String(part)}`);
     }
@@ -53,12 +65,15 @@ function normalizeZInfo(raw, label) {
   const textPassFlag = raw.textPass === true || raw.textPassOnly === true || raw._textPassOnly === true;
   let zValue;
   let zClass;
+  let zSource;
   if (raw.zIndex !== undefined && raw.zIndex !== null) {
     zValue = requireFiniteNumber(raw.zIndex, `${label}.zIndex`);
     zClass = zValue < 0 ? Z_CLASS.NEGATIVE : (zValue > 0 ? Z_CLASS.POSITIVE : Z_CLASS.ZERO);
+    zSource = 'zIndex';
   } else if (typeof raw.zClass === 'number') {
     zValue = requireFiniteNumber(raw.zClass, `${label}.zClass`);
     zClass = zValue < 0 ? Z_CLASS.NEGATIVE : (zValue > 0 ? Z_CLASS.POSITIVE : Z_CLASS.ZERO);
+    zSource = 'zClassNumeric';
   } else if (typeof raw.zClass === 'string') {
     const key = raw.zClass.trim().toLowerCase();
     if (key === 'negative' || key === 'neg' || key === 'negative-z' || key === '-1') {
@@ -76,30 +91,50 @@ function normalizeZInfo(raw, label) {
     } else {
       throw new RangeError(`${label}: unsupported zClass ${JSON.stringify(raw.zClass)}`);
     }
+    zSource = 'zClassString';
   } else if (raw.zClass === undefined || raw.zClass === null) {
     zValue = 0;
     zClass = Z_CLASS.ZERO;
+    zSource = 'default';
   } else {
     throw new TypeError(`${label}: unsupported zClass ${String(raw.zClass)}`);
   }
   const isTextPass = textPassFlag || zClass === Z_CLASS.TEXT_PASS;
-  return { zValue, zClass, isTextPass };
+  return { zValue, zClass, isTextPass, zSource };
+}
+
+const GROUP_KEY_OBJECT_TOKENS = new WeakMap();
+let nextGroupKeyObjectToken = 1;
+
+function groupKeyObjectToken(key) {
+  if (!GROUP_KEY_OBJECT_TOKENS.has(key)) {
+    GROUP_KEY_OBJECT_TOKENS.set(key, nextGroupKeyObjectToken);
+    nextGroupKeyObjectToken += 1;
+  }
+  return GROUP_KEY_OBJECT_TOKENS.get(key);
+}
+
+function normalizeGroupToken(part, label) {
+  if (typeof part === 'string') return part;
+  if (typeof part === 'number' && Number.isFinite(part)) return part === 0 ? 0 : part;
+  if (part && typeof part === 'object') {
+    const kind = typeof part.kind === 'string' && part.kind.length > 0 ? part.kind : 'group';
+    const key = part.key !== undefined ? part.key : part;
+    if (typeof key === 'string') return `${kind}:${key}`;
+    if (typeof key === 'number' && Number.isFinite(key)) return `${kind}:${key === 0 ? 0 : key}`;
+    if (typeof key === 'boolean') return `${kind}:${String(key)}`;
+    if ((typeof key === 'object' && key !== null) || typeof key === 'function') {
+      return `${kind}:obj#${groupKeyObjectToken(key)}`;
+    }
+  }
+  throw new TypeError(`${label}: group token must be string, finite number, or {kind,key} object, got ${typeof part}`);
 }
 
 function normalizeGroupChain(value, label) {
   if (value === undefined || value === null) return Object.freeze([]);
   const list = Array.isArray(value) ? value : [value];
   const out = [];
-  for (let i = 0; i < list.length; i += 1) {
-    const part = list[i];
-    if (typeof part === 'string') {
-      out.push(part);
-    } else if (typeof part === 'number' && Number.isFinite(part)) {
-      out.push(part === 0 ? 0 : part);
-    } else {
-      throw new TypeError(`${label}[${i}]: group id must be string or finite number, got ${typeof part}`);
-    }
-  }
+  for (let i = 0; i < list.length; i += 1) out.push(normalizeGroupToken(list[i], `${label}[${i}]`));
   return Object.freeze(out);
 }
 
@@ -138,20 +173,85 @@ function groupTokenPrefix(tokens, count) {
 }
 
 function islandKey(island) {
-  return island ? `i${island.kindCode}:${island.slot}` : 'g';
+  if (!island) return 'none';
+  return `i${island.kindCode}:${island.slot}`;
 }
 
 function makeFrame(island, groupToken, groupChain) {
+  if (!island) throw new RangeError('makeFrame: pass island frame must resolve to a non-null island');
   return Object.freeze({
     key: `${groupToken !== null ? `t${groupToken}` : 'n'}@${islandKey(island)}`,
-    island: island || null,
+    island,
     groupToken: groupToken || null,
     groupChain: groupChain ? Object.freeze(groupChain.slice()) : null,
   });
 }
 
-function buildTargetFrames(entry, stack) {
+function buildGroupIslandMap(entries) {
+  const prefixes = new Set();
+  const explicitCandidates = new Map();
+  for (const entry of entries) {
+    if (entry.explicitBarrier !== null) continue;
+    if (!entry.groupChain || entry.groupChain.length === 0) continue;
+    const standaloneBackdrop = entry.explicitPassIsland && entry.explicitPassIsland.kind === 'backdrop'
+      && !(entry.islandChain && entry.islandChain.length > 0);
+    if (standaloneBackdrop) continue;
+    for (let k = 1; k <= entry.groupChain.length; k += 1) prefixes.add(groupTokenPrefix(entry.groupChain, k));
+    const explicit = entry.islandChain && entry.islandChain.length > 0
+      ? entry.islandChain[entry.islandChain.length - 1]
+      : entry.explicitPassIsland;
+    if (explicit) {
+      const fullKey = groupTokenPrefix(entry.groupChain, entry.groupChain.length);
+      let list = explicitCandidates.get(fullKey);
+      if (!list) {
+        list = [];
+        explicitCandidates.set(fullKey, list);
+      }
+      list.push({ entry, island: explicit });
+    }
+  }
+  const map = new Map();
+  for (const [key, list] of explicitCandidates) {
+    list.sort((a, b) => {
+      const idCmp = compareIds(a.entry.id, b.entry.id);
+      if (idCmp !== 0) return idCmp;
+      return a.entry.subOrder - b.entry.subOrder;
+    });
+    map.set(key, list[0].island);
+  }
+  const usedSlots = new Set();
+  for (const island of map.values()) usedSlots.add(island.slot);
+  let nextSlot = 1;
+  const missing = Array.from(prefixes).filter((key) => !map.has(key)).sort();
+  for (const key of missing) {
+    while (nextSlot <= 63 && usedSlots.has(nextSlot)) nextSlot += 1;
+    if (nextSlot > 63) throw new RangeError('renderGroupChain: cannot allocate synthetic pass island slot (>63 group prefixes)');
+    const slot = nextSlot;
+    usedSlots.add(slot);
+    nextSlot += 1;
+    map.set(key, Object.freeze({
+      kindCode: 1,
+      kind: 'group',
+      slot,
+      targetId: slot,
+      passIslandId: 64 + slot,
+    }));
+  }
+  return map;
+}
+
+function isBackdropIslandEntry(entry) {
+  if (entry.passIsland && entry.passIsland.kind === 'backdrop') return true;
+  if (entry.islandChain && entry.islandChain.some((island) => island.kind === 'backdrop')) return true;
+  return false;
+}
+
+function buildTargetFrames(entry, stack, groupIslandMap, context) {
   const tokens = entry.groupChain;
+  if (entry.passIsland && entry.passIsland.kind === 'backdrop'
+    && !(entry.islandChain && entry.islandChain.length > 0)) {
+    return [makeFrame(entry.passIsland, null, null)];
+  }
   if (entry.islandChain && entry.islandChain.length > 0) {
     return entry.islandChain.map((island, idx) => {
       const token = idx < tokens.length ? groupTokenPrefix(tokens, idx + 1) : null;
@@ -159,36 +259,27 @@ function buildTargetFrames(entry, stack) {
       return makeFrame(island, token, chain);
     });
   }
-  if (entry.passIsland) {
-    if (tokens.length > 1) {
-      const frames = [];
-      for (let i = 0; i < tokens.length - 1; i += 1) {
-        const prefixKey = groupTokenPrefix(tokens, i + 1);
-        const existing = stack && stack[i] && stack[i].groupToken === prefixKey ? stack[i] : null;
-        if (existing) {
-          frames.push(existing);
-        } else {
-          const chain = tokens.slice(0, i + 1);
-          frames.push(makeFrame(null, prefixKey, chain));
-        }
-      }
-      const lastPrefix = groupTokenPrefix(tokens, tokens.length);
-      frames.push(makeFrame(entry.passIsland, lastPrefix, tokens.slice()));
-      return frames;
-    }
-    if (tokens.length === 1) {
-      const prefixKey = groupTokenPrefix(tokens, 1);
-      return [makeFrame(entry.passIsland, prefixKey, tokens.slice())];
-    }
-    return [makeFrame(entry.passIsland, null, null)];
-  }
   if (tokens.length > 0) {
     const frames = [];
-    for (let i = 0; i < tokens.length; i += 1) {
-      const prefixKey = groupTokenPrefix(tokens, i + 1);
-      frames.push(makeFrame(null, prefixKey, tokens.slice(0, i + 1)));
+    for (let k = 1; k <= tokens.length; k += 1) {
+      const prefixKey = groupTokenPrefix(tokens, k);
+      const island = groupIslandMap.get(prefixKey);
+      if (!island) throw new RangeError(`renderGroupChain: unresolved group island for prefix ${prefixKey}`);
+      frames.push(makeFrame(island, prefixKey, tokens.slice(0, k)));
     }
     return frames;
+  }
+  if (entry.passIsland) {
+    if (stack && stack.length > 0) {
+      const id = islandKey(entry.passIsland);
+      for (let i = stack.length - 1; i >= 0; i -= 1) {
+        if (stack[i].island && islandKey(stack[i].island) === id) return stack.slice(0, i + 1);
+      }
+      if (!(context && context.pushNestedDisabled)) {
+        return [...stack, makeFrame(entry.passIsland, null, null)];
+      }
+    }
+    return [makeFrame(entry.passIsland, null, null)];
   }
   return [];
 }
@@ -198,6 +289,32 @@ function isHardBarrierEntry(entry) {
   if (entry.passIsland && entry.passIsland.kind === 'backdrop') return true;
   if (entry.islandChain && entry.islandChain.some((island) => island.kind === 'backdrop')) return true;
   return false;
+}
+
+function packEntryBatchKey(raw, index, island, clipSetId) {
+  const key = normalizeBatchKey({
+    programFamily: raw.programFamily,
+    programKind: raw.programKind,
+    samplerMode: raw.samplerMode,
+    blendMode: raw.blendMode,
+    blendState: raw.blendState,
+    textureSet: raw.textureSet,
+    texBinding: raw.texBinding,
+    auxTexId: raw.auxTexId,
+    passIsland: island !== null ? island : raw.passIsland,
+    targetId: raw.targetId,
+    clipSetId,
+    scissorId: raw.scissorId,
+    fragVariant: raw.fragVariant,
+    flags: raw.flags,
+    reserved: raw.reserved,
+    reserved0: raw.reserved0,
+    reserved2: raw.reserved2,
+  });
+  if (!Number.isInteger(key.clipSetId) || key.clipSetId < 0 || key.clipSetId > 0xffffffff) {
+    throw new RangeError(`items[${index}].clipSetId: invalid resolved clipSetId`);
+  }
+  return { key, packed: packBatchKey(key) };
 }
 
 function normalizeEntry(raw, index, ctx) {
@@ -218,6 +335,8 @@ function normalizeEntry(raw, index, ctx) {
   }
 
   const positioned = raw.positioned === undefined ? false : requireBoolean(raw.positioned, `items[${index}].positioned`);
+  const numericOrderPath = typeof raw.orderPath === 'number'
+    ? requireFiniteNumber(raw.orderPath, `items[${index}].orderPath`) : null;
   const orderPath = normalizeOrderPath(raw.orderPath, `items[${index}].orderPath`, index);
   const zInfo = normalizeZInfo(raw, `items[${index}]`);
   const subOrder = raw.subOrder === undefined ? 0 : requireFiniteNumber(raw.subOrder, `items[${index}].subOrder`);
@@ -271,6 +390,7 @@ function normalizeEntry(raw, index, ctx) {
     effectivePath: orderPath,
     zValue: zInfo.zValue,
     zClass: zInfo.zClass,
+    zSource: zInfo.zSource,
     isTextPass: zInfo.isTextPass,
     subOrder,
     groupChain,
@@ -281,6 +401,7 @@ function normalizeEntry(raw, index, ctx) {
     hostId,
     hostPath,
     explicitSeq,
+    sequenceOrder: explicitSeq !== null ? explicitSeq : numericOrderPath,
     explicitBarrier,
     liveBarrier,
     canvasBarrier,
@@ -309,26 +430,7 @@ function normalizeEntry(raw, index, ctx) {
     }
   }
 
-  const key = normalizeBatchKey({
-    programFamily: raw.programFamily,
-    programKind: raw.programKind,
-    samplerMode: raw.samplerMode,
-    blendMode: raw.blendMode,
-    blendState: raw.blendState,
-    textureSet: raw.textureSet,
-    texBinding: raw.texBinding,
-    auxTexId: raw.auxTexId,
-    passIsland: effectiveIsland !== null ? effectiveIsland : raw.passIsland,
-    targetId: raw.targetId,
-    clipSetId,
-    scissorId: raw.scissorId,
-    fragVariant: raw.fragVariant,
-    flags: raw.flags,
-    reserved: raw.reserved,
-    reserved0: raw.reserved0,
-    reserved2: raw.reserved2,
-  });
-  const packed = packBatchKey(key);
+  const { key, packed } = packEntryBatchKey(raw, index, effectiveIsland, clipSetId);
 
   let primitiveKind = 'unknown';
   if (raw.primitiveKind !== undefined && raw.primitiveKind !== null) {
@@ -346,6 +448,7 @@ function normalizeEntry(raw, index, ctx) {
     single,
     key,
     packed,
+    resolvedClipSetId: clipSetId,
     primitiveKind,
     primMode,
   };
@@ -355,6 +458,9 @@ function compareNodeDescriptor(a, b) {
   const ta = a.isTextPass ? 1 : 0;
   const tb = b.isTextPass ? 1 : 0;
   if (ta !== tb) return ta - tb;
+  const na = a.zValue < 0 ? 1 : 0;
+  const nb = b.zValue < 0 ? 1 : 0;
+  if (na !== nb) return na - nb;
   const za = a.zValue === 0 ? 0 : 1;
   const zb = b.zValue === 0 ? 0 : 1;
   if (za !== zb) return za - zb;
@@ -399,7 +505,7 @@ function prepareSortMetadata(entries) {
     while (true) {
       const bucket = entries.filter((e) => e !== entry && e.explicitBarrier === null
         && !e.isTextPass && samePath(e.orderPath, candidatePath));
-      if (bucket.some((e) => e.zValue === 0)) {
+      if (bucket.some((e) => e.zValue >= 0 || (entry.zValue !== 0 && e.zValue === entry.zValue))) {
         resolved = candidatePath;
         break;
       }
@@ -429,7 +535,9 @@ function prepareSortMetadata(entries) {
       const prefix = path.slice(0, depth + 1);
       const desc = nodeDescriptors.get(pathKey(prefix)) || null;
       const phase = entryBranchPhase(desc);
-      const zKey = (phase === 1 || phase === 4) ? (desc ? desc.zValue : 0) : 0;
+      let zKey = 0;
+      if (phase === 1) zKey = desc ? desc.zValue : 0;
+      else if (phase === 4 && desc && desc.zSource === 'zClassNumeric') zKey = desc.zValue;
       sortKey.push(phase, zKey, prefix[depth]);
     }
     sortKey.push(entry.isTextPass ? 2 : 0);
@@ -461,11 +569,11 @@ function compareSortKeys(a, b) {
   return a.length - b.length;
 }
 
-function makeComparator(useExplicitSeq) {
+function makeComparator(useSequence) {
   return (a, b) => {
     if (a.positioned !== b.positioned) return a.positioned ? 1 : -1;
-    if (useExplicitSeq) {
-      if (a.explicitSeq !== b.explicitSeq) return a.explicitSeq - b.explicitSeq;
+    if (useSequence) {
+      if (a.sequenceOrder !== b.sequenceOrder) return a.sequenceOrder - b.sequenceOrder;
     } else {
       const keyCmp = compareSortKeys(a.sortKey, b.sortKey);
       if (keyCmp !== 0) return keyCmp;
@@ -487,6 +595,7 @@ export function compareDrawItems(a, b) {
     const subOrder = raw.subOrder === undefined ? 0 : requireFiniteNumber(raw.subOrder, `compareDrawItems[${index}].subOrder`);
     const explicitSeq = raw.dfsIndex !== undefined ? requireFiniteNumber(raw.dfsIndex, 'dfsIndex')
       : (raw.localOrder !== undefined ? requireFiniteNumber(raw.localOrder, 'localOrder') : null);
+    const numericPath = typeof raw.orderPath === 'number' ? requireFiniteNumber(raw.orderPath, 'orderPath') : null;
     return {
       raw,
       inputIndex: index,
@@ -496,10 +605,12 @@ export function compareDrawItems(a, b) {
       effectivePath: orderPath,
       zValue: zInfo.zValue,
       zClass: zInfo.zClass,
+      zSource: zInfo.zSource,
       isTextPass: zInfo.isTextPass,
       subOrder,
       explicitBarrier: null,
       explicitSeq,
+      sequenceOrder: explicitSeq !== null ? explicitSeq : numericPath,
       hostPath: null,
       hostId: null,
     };
@@ -508,8 +619,8 @@ export function compareDrawItems(a, b) {
   const eb = make(b, 1);
   const entries = [ea, eb];
   prepareSortMetadata(entries);
-  const useExplicitSeq = ea.explicitSeq !== null && eb.explicitSeq !== null;
-  return makeComparator(useExplicitSeq)(ea, eb);
+  const useSequence = ea.sequenceOrder !== null && eb.sequenceOrder !== null;
+  return makeComparator(useSequence)(ea, eb);
 }
 
 function frameBarrier(kind, frame) {
@@ -607,12 +718,24 @@ export function buildDrawPlan(items, opts = {}) {
   }
 
   prepareSortMetadata(entries);
-  const useExplicitSeq = entries.length > 0 && entries.every((entry) => entry.explicitSeq !== null);
-  entries.sort(makeComparator(useExplicitSeq));
+  const useSequence = entries.length > 0 && entries.every((entry) => entry.sequenceOrder !== null && entry.sequenceOrder !== undefined);
+  entries.sort(makeComparator(useSequence));
+  const groupIslandMap = buildGroupIslandMap(entries);
+  for (const entry of entries) {
+    if (entry.explicitBarrier !== null || entry.groupChain.length === 0) continue;
+    if (entry.passIsland && entry.passIsland.kind === 'backdrop' && !(entry.islandChain && entry.islandChain.length > 0)) continue;
+    const resolvedIsland = groupIslandMap.get(groupTokenPrefix(entry.groupChain, entry.groupChain.length));
+    if (!resolvedIsland) continue;
+    entry.passIsland = resolvedIsland;
+    const repacked = packEntryBatchKey(entry.raw, entry.inputIndex, resolvedIsland, entry.resolvedClipSetId);
+    entry.key = repacked.key;
+    entry.packed = repacked.packed;
+  }
 
   const commands = [];
   let openRun = null;
   let islandStack = [];
+  let lastBackdropIsland = false;
 
   const flushRun = () => {
     if (!openRun) return;
@@ -645,6 +768,7 @@ export function buildDrawPlan(items, opts = {}) {
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i];
     const hard = isHardBarrierEntry(entry);
+    const context = { pushNestedDisabled: lastBackdropIsland };
 
     if (hard) {
       flushRun();
@@ -653,30 +777,35 @@ export function buildDrawPlan(items, opts = {}) {
         const extra = { itemId: entry.id };
         if (entry.slotId !== undefined) extra.slotId = entry.slotId;
         commands.push(explicitBarrierCommand(entry.explicitBarrier, entry.passIsland, extra));
+        lastBackdropIsland = false;
         continue;
       }
       if (entry.liveBarrier || entry.canvasBarrier) {
         const kind = entry.liveBarrier ? 'live' : 'canvas';
         commands.push(buildDrawCommand(kind, [entry], entry.packed, entry.passIsland, arrayMode));
+        lastBackdropIsland = false;
         continue;
       }
-      const frames = buildTargetFrames(entry, islandStack);
+      const frames = buildTargetFrames(entry, islandStack, groupIslandMap, context);
       openFramesTo(frames);
     } else {
-      const frames = buildTargetFrames(entry, islandStack);
+      const frames = buildTargetFrames(entry, islandStack, groupIslandMap, context);
       openFramesTo(frames);
     }
 
     if (entry.single) {
       flushRun();
       commands.push(buildDrawCommand('single', [entry], entry.packed, entry.passIsland, arrayMode));
+      lastBackdropIsland = isBackdropIslandEntry(entry);
       continue;
     }
     const topFrameKey = islandStack.length > 0 ? islandStack[islandStack.length - 1].key : '';
+    const textPassKey = entry.isTextPass ? pathKey(entry.effectivePath) : '';
     if (
       openRun
       && openRun.topFrameKey === topFrameKey
       && openRun.isTextPass === entry.isTextPass
+      && openRun.textPassKey === textPassKey
       && samePackedWords(openRun.packed, entry.packed)
     ) {
       openRun.entries.push(entry);
@@ -688,8 +817,10 @@ export function buildDrawPlan(items, opts = {}) {
         island: entry.passIsland,
         topFrameKey,
         isTextPass: entry.isTextPass,
+        textPassKey,
       };
     }
+    lastBackdropIsland = isBackdropIslandEntry(entry);
   }
   flushRun();
   closeAllFrames();
