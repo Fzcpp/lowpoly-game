@@ -225,7 +225,7 @@ HANDOVER `02`/`03` 写「#279 尚未跑正式 A/B」已成过去时。真实最�
 | 9 | [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) | 四维等价验收、工具链防假绿、干净窗正式 A/B 协议、真实 GL 计数包装器、audit 自有基准 harness、M0a→M3 完整里程碑门与止损规则 |
 | 10 | [`07-WEIXIN-PLATFORM-CONSTRAINTS.md`](07-WEIXIN-PLATFORM-CONSTRAINTS.md) | 微信包体/JSVM/wasm/WebGL 矩阵/纹理上传/字体度量/显存约束与证据分层官方依据 |
 | 11 | [`08-BASELINE-DIVERGENCES.md`](08-BASELINE-DIVERGENCES.md) | Part A：typora `c8b2f04` 静态审计 8 组缺陷与 M33 动态实测状态回填索引；Part B：历史防回潮全表与 audit 准入前提 |
-| 12 | [`DECISIONS.md`](DECISIONS.md) | ADR-001～ADR-021 拍板决策、理由、被否替代方案与可推翻条件（含 ADR-021 Rust 自有化与 ADR-002/010 修订关系） |
+| 12 | [`DECISIONS.md`](DECISIONS.md) | ADR-001～ADR-022 拍板决策、理由、被否替代方案与可推翻条件（含 ADR-021 Rust 自有化与 ADR-002/010 修订关系） |
 | 13 | [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) | MS1 里程碑停点（方案 A）与六道闸状态、26 个 `src/` 模块与工具/crate 资产清单、MS1 验收后待用户拍板的下一阶段候选方向（动态现状单一入口） |
 | 14 | [`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md) | 工程操作手册：本地与腾讯云 Linux 执行机环境、Chrome 锁/槽与远端单浏览器纪律、Git/凭证/LF 跨平台与远端认证查询规范 |
 | 15 | [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) | 证据台账：M0a/M0b/M21 与 M33/M47/M57/M34/M35/M71/M72/M50 等实测数字、证据层级、适用边界与原始 JSON/报告路径索引 |
