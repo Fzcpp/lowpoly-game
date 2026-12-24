@@ -1,62 +1,75 @@
 // mountIR own-kernel layout session (pure ESM, browser + Node, zero DOM / node:* dependencies).
 // Connects a mountIR bundle + component instances to the real own Rust layout kernel via
-// own-kernel-bridge.mjs:
-//   - mountIR components are expanded into a positioned component root tree:
-//       root (relative viewport)
-//         └── <componentKey> (absolute at item.x/item.y, fixed item layout box or template intrinsic box)
-//               ├── vector node (absolute left/top/width/height from node.box, or explicit node.style / layoutStyle)
-//               └── text node:
-//                    * L1-eligible (slot.intrinsicWidthIsolation !== false AND width constrained by fixed px)
-//                      -> fixed px width + height + whiteSpace: 'nowrap' (+ overflow hidden). Text updates
-//                         recompute glyph advances/packing locally and write M20 slot content WITHOUT calling kernel.updateDelta.
-//                    * non-fixed / natural width (textWidthMode: 'auto' or slot.intrinsicWidthIsolation === false
-//                      or explicit style width auto / percentage / intrinsicWidthIsolation:false)
-//                      -> intrinsic text box (no fixed px width; flex parent / wrap parent solves real geometry).
-//                         Text/width/structure changes go through real kernel updateDelta (L2).
-//   - Kernel rects (boxesSoA x/y/w/h and contentX/Y/W/H) drive draw-plan VecInstance local rects via
-//     drawPlan.applyKernelDrawList(...). Kernel coordinates are absolute viewport coordinates (or relative
-//     to component root if componentStyle.position !== 'absolute'); conversion to local component box
-//     subtracts the component root box position.
+// own-kernel-bridge.mjs.
+//
+// Authoritative model rule:
+//   The bridge's incremental session model (bridge.getTreeModel(treeKey)) is the ONLY source of truth
+//   for kernel node styles, positions, and non-L1 text. `this.tree` holds ONLY component/template
+//   metadata maps (`compMeta`, `nodeMeta`) plus a synced read-only mirror of `nodes` for inspection.
+//   - L1 text eligibility is evaluated LIVE on each updateSlot from the current bridge model node
+//     style (width must be a concrete px length, whiteSpace must be 'nowrap', slot & meta isolation flags valid),
+//     so switching width to 'auto' immediately routes to L2 kernel updateDelta, and restoring fixed px + nowrap
+//     restores L1.
+//   - Every text change (setTextByNodeKey, { nodes:[{text}] }, ops:SetText, L1/L2 updateSlot) keeps
+//     runtime slot text (`record.slotText` + contentId) and `comp.textValues` and pool glyph AUX0 in sync.
 
 import { MountIRKernelBridge } from './own-kernel-bridge.mjs';
 import { createAuditKernelSessionSync } from '../../kernel/session.mjs';
 import { createTextMeasurementProvider } from './font-metrics-provider.mjs';
 import { computeTextSlotGeometry, computeTextQuadsLocal, computeProgressBox } from './draw-plan.mjs';
-import { computeExpectedVecBoxes } from './expected-boxes.mjs';
+import { computeExpectedVecBoxes, compareLogicalBoxes } from './expected-boxes.mjs';
 import { glyphSlotIndex } from './text-atlas.mjs';
 import { normalizeBundle } from './template-compiler.mjs';
-import { compareLogicalBoxes } from './expected-boxes.mjs';
+import { V_STRIDE } from './batch/instance-layout.mjs';
 
 export const KERNEL_MODE_OWN_RUST = 'own-rust';
+
+let GLOBAL_CONTROLLER_SEQ = 1;
 
 function finite(v, fb = 0) {
   return typeof v === 'number' && Number.isFinite(v) ? v : fb;
 }
 
+export function parseFixedPxWidth(rawWidth) {
+  if (typeof rawWidth === 'number') {
+    return Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : null;
+  }
+  if (typeof rawWidth !== 'string') return null;
+  const s = rawWidth.trim();
+  if (!/^\d+(?:\.\d+)?px$/.test(s)) return null;
+  const n = Number.parseFloat(s.slice(0, -2));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 function styleHasExplicitFixedWidth(style) {
   if (!style || typeof style !== 'object') return false;
-  const w = style.width;
-  if (w === undefined || w === null || w === '' || w === 'auto') return false;
-  if (typeof w === 'number' && Number.isFinite(w)) return true;
-  return typeof w === 'string' && w.trim().endsWith('px') && Number.isFinite(Number.parseFloat(w));
+  return parseFixedPxWidth(style.width) !== null;
+}
+
+/**
+ * Live L1 layout-isolation check from current kernel-model node style (no snapshot boolean dependency).
+ */
+export function isModelNodeStyleL1Eligible(style, meta, l1Enabled = true) {
+  if (!l1Enabled || !meta || !meta.isText || meta.isolationEnabled === false) return false;
+  if (styleHasExplicitFixedWidth(style) === false) return false;
+  const ws = String(style.whiteSpace || '').toLowerCase();
+  if (ws !== 'nowrap') return false;
+  return true;
 }
 
 export function isTextNodeL1Eligible(compiledNode, textSlotDef, options = {}) {
   if (!textSlotDef || textSlotDef.type !== 'text') return false;
   if (compiledNode && compiledNode.prototypeTextBlock) return true;
   const layoutStyle = options.nodeLayoutStyle || {};
-  const slotStyle = layoutStyle.textStyle || {};
+  const slotStyle = (layoutStyle.style || layoutStyle.textStyle || {});
   const isolatedFlag = layoutStyle.intrinsicWidthIsolation !== undefined
     ? layoutStyle.intrinsicWidthIsolation
-    : (textSlotDef.intrinsicWidthIsolation !== false && (textSlotDef.fixedWidth > 0 || styleHasExplicitFixedWidth(slotStyle)));
+    : (textSlotDef.intrinsicWidthIsolation !== false);
   if (!isolatedFlag || isolatedFlag === false) return false;
   if (layoutStyle.textWidthMode === 'auto' || layoutStyle.textWidthMode === 'intrinsic') return false;
   if (textSlotDef.layoutIsolation === false) return false;
-  const fixedW = layoutStyle.fixedWidth !== undefined
-    ? layoutStyle.fixedWidth
-    : (styleHasExplicitFixedWidth(slotStyle) ? Number.parseFloat(slotStyle.width) : (textSlotDef.fixedWidth || (compiledNode ? compiledNode.box[2] : 0)));
-  if (!(Number.isFinite(fixedW) && fixedW > 0)) return false;
-  return true;
+  const fixedW = parseFixedPxWidth(slotStyle.width) || textSlotDef.fixedWidth || (compiledNode ? compiledNode.box[2] : 0);
+  return Number.isFinite(fixedW) && fixedW > 0;
 }
 
 /**
@@ -65,7 +78,6 @@ export function isTextNodeL1Eligible(compiledNode, textSlotDef, options = {}) {
  */
 export function expandComponentsToLayoutTree(componentsOrInstances, templatesByName, options = {}) {
   const viewport = options.viewport || { width: 390, height: 844, dpr: 1 };
-  const textProvider = options.textProvider || null;
   const rootKey = options.rootKey || '__mountir_root__';
   const l1ByDefault = options.l1ByDefault !== false;
   const layoutOverrides = options.layoutOverrides || {};
@@ -74,12 +86,6 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
   const compMeta = new Map();
   const nodeMeta = new Map();
 
-  const pushNode = (entry) => {
-    nodes.push(entry);
-    return entry;
-  };
-
-  const rootChildrenKeys = [];
   for (let ci = 0; ci < componentsOrInstances.length; ci += 1) {
     const item = componentsOrInstances[ci];
     const templateName = item.template || item.templateName || item.name;
@@ -104,8 +110,7 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
       const maxBottom = Math.max(0, ...compiled.nodes.map((n) => n.box[1] + n.box[3]));
       compStyle.height = `${maxBottom}px`;
     }
-    pushNode({ key: compKey, parentKey: rootKey, order: ci, tag: 'section', style: compStyle, kindHint: 'component' });
-    rootChildrenKeys.push(compKey);
+    nodes.push({ key: compKey, parentKey: rootKey, order: ci, tag: 'section', style: compStyle, kindHint: 'component' });
 
     const cm = {
       key: compKey,
@@ -125,7 +130,6 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
       const textSlotDef = (node.slots || []).find((s) => s.type === 'text');
       const isText = node.kind === 'text';
       const nStyle = {};
-      // Absolute positioning against the component root preserves negative local offsets (e.g. badge -5,-5).
       const positionOverride = nOverride.style && nOverride.style.position !== undefined ? nOverride.style.position : 'absolute';
       nStyle.position = positionOverride;
       if (positionOverride === 'absolute') {
@@ -133,28 +137,29 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
         nStyle.top = `${node.box[1]}px`;
       }
 
+      let isolationEnabled = false;
       let l1Eligible = false;
       if (isText) {
-        const slotStyle = (nOverride.style || {});
-        const mergedForCheck = { ...slotStyle };
-        const slotDefForCheck = textSlotDef ? { ...textSlotDef, ...nOverride.slotOverrides } : null;
-        l1Eligible = l1ByDefault && isTextNodeL1Eligible(node, slotDefForCheck, { nodeLayoutStyle: { ...nOverride, style: slotStyle } });
-        void mergedForCheck;
+        const slotDefForCheck = textSlotDef ? { ...textSlotDef, ...(nOverride.slotOverrides || {}) } : null;
+        isolationEnabled = l1ByDefault
+          && nOverride.intrinsicWidthIsolation !== false
+          && nOverride.textWidthMode !== 'auto'
+          && nOverride.textWidthMode !== 'intrinsic'
+          && isTextNodeL1Eligible(node, slotDefForCheck, { nodeLayoutStyle: { ...nOverride, intrinsicWidthIsolation: true } });
 
         nStyle.fontSize = `${node.fontSize || 16}px`;
         const lh = nOverride.lineHeight !== undefined ? nOverride.lineHeight : node.box[3];
         nStyle.lineHeight = `${lh}px`;
         nStyle.textAlign = node.align || 'center';
-        if (l1Eligible) {
+        if (isolationEnabled) {
           nStyle.width = `${node.box[2]}px`;
           nStyle.height = `${node.box[3]}px`;
           nStyle.whiteSpace = 'nowrap';
           nStyle.overflow = 'hidden';
         } else {
-          // Non-isolated natural-width text participates in real intrinsic sizing / wrapping.
           if (nOverride.style && nOverride.style.width !== undefined) nStyle.width = nOverride.style.width;
           else if (nOverride.textWidthMode === 'fixed' || (nOverride.style && styleHasExplicitFixedWidth(nOverride.style))) {
-            nStyle.width = nOverride.style.width || `${node.box[2]}px`;
+            nStyle.width = (nOverride.style && nOverride.style.width) || `${node.box[2]}px`;
           }
           if (nOverride.style && nOverride.style.height !== undefined) nStyle.height = nOverride.style.height;
           if (nOverride.style && nOverride.style.whiteSpace) nStyle.whiteSpace = nOverride.style.whiteSpace;
@@ -172,6 +177,12 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
         if (v !== undefined) nStyle[k] = v;
       }
 
+      if (isText) {
+        l1Eligible = isolationEnabled
+          && styleHasExplicitFixedWidth(nStyle)
+          && String(nStyle.whiteSpace || '').toLowerCase() === 'nowrap';
+      }
+
       const initText = textSlotDef
         ? (item.slots && item.slots[textSlotDef.name] !== undefined ? String(item.slots[textSlotDef.name]) : String(textSlotDef.initialValue !== undefined ? textSlotDef.initialValue : node.text || ''))
         : String(node.text || '');
@@ -185,7 +196,7 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
         kindHint: isText ? 'text' : node.kind,
       };
       if (isText && initText.length > 0) entry.text = initText;
-      pushNode(entry);
+      nodes.push(entry);
       cm.childNodeKeys.push(nodeKey);
 
       nodeMeta.set(nodeKey, {
@@ -195,9 +206,10 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
         nodeIndex: ni,
         compiledNode: node,
         isText,
+        isolationEnabled,
         l1Eligible,
         slotName: textSlotDef ? textSlotDef.name : null,
-        fixedWidthPx: l1Eligible ? node.box[2] : (styleHasExplicitFixedWidth(extraStyle) ? Number.parseFloat(extraStyle.width) : null),
+        fixedWidthPx: styleHasExplicitFixedWidth(nStyle) ? parseFixedPxWidth(nStyle.width) : (l1Eligible ? node.box[2] : null),
       });
       if (textSlotDef) cm.slots[textSlotDef.name] = { slotName: textSlotDef.name, nodeKey, l1Eligible };
     }
@@ -212,8 +224,7 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
     style: { position: 'relative', width: `${viewport.width}px`, height: `${viewport.height}px`, boxSizing: 'border-box', ...((options.rootStyle || {})) },
   };
   const allNodes = [rootNode, ...nodes];
-  // Parent-before-child order for LK2 payload builder convenience.
-  return { viewport: { ...viewport }, nodes: allNodes, rootKey, rootChildrenKeys, compMeta, nodeMeta };
+  return { viewport: { ...viewport }, nodes: allNodes, rootKey, compMeta, nodeMeta };
 }
 
 function rectFromXywh(x, y, w, h) {
@@ -230,12 +241,15 @@ export class OwnRustKernelMountController {
     this.viewport = viewport || { width: 390, height: 844, dpr: 1 };
     this.options = options;
     this.l1Enabled = options.l1Enabled !== false;
-    this.l1AdmissionMode = options.l1AdmissionMode || 'slot-isolation'; // 'slot-isolation' (default) or 'm20-strict-field-equality'
+    this.l1AdmissionMode = options.l1AdmissionMode || 'slot-isolation';
     this.textProvider = bridge.textProvider || options.textProvider || null;
-    this.treeKey = options.treeKey || `mountir-page-${Date.now() % 1000000}`;
-    this.tree = null;
+    this.treeKey = options.treeKey || `mountir-page-${GLOBAL_CONTROLLER_SEQ++}`;
+    this.tree = { viewport: { ...this.viewport }, rootKey: options.rootKey || '__mountir_root__', nodes: [], compMeta: new Map(), nodeMeta: new Map() };
     this.compInstanceByKey = new Map();
     this.lastKernelResult = null;
+    this.lastPoolDirtyByteRanges = [];
+    this.lastPoolFullRepack = false;
+    this._disposed = false;
     this.logicalBoxOracleMode = false;
     this.state = {
       mountedOnce: false,
@@ -248,7 +262,7 @@ export class OwnRustKernelMountController {
     };
   }
 
-  static async create({ kernelWasmBytes, exports: kernelExports, session, bundle, runtime, drawPlan, glyphMetrics, viewport, textProvider, textProviderOptions, fontBytes, fontShaperWasmBytes, baselineWasmBytes, options = {} }) {
+  static async create({ kernelWasmBytes, exports: kernelExports, session, bundle, runtime, drawPlan, glyphMetrics, viewport, textProvider, textProviderOptions, fontBytes, fontShaperWasmBytes, baselineWasmBytes, ownsSession, options = {} }) {
     let tp = textProvider || null;
     if (!tp) {
       const tpOpts = textProviderOptions || (fontBytes && fontShaperWasmBytes ? { fontBytes, fontShaperWasmBytes } : null);
@@ -256,23 +270,10 @@ export class OwnRustKernelMountController {
       else tp = createTextMeasurementProvider({ mode: 'synthetic' });
     }
 
-    // Pre-normalize bundle if needed so expandComponents can resolve templates.
-    const normalized = (bundle && bundle.templates && Array.isArray(bundle.order))
-      ? bundle
-      : normalizeBundle(bundle);
-
-    const controllerBox = {
-      current: null,
-    };
-
+    const normalized = (bundle && bundle.templates && Array.isArray(bundle.order)) ? bundle : normalizeBundle(bundle);
     const componentExpander = (list, expOpts) => {
-      if (controllerBox.current && controllerBox.current._ownedComponentKeys) {
-        const fromMounted = controllerBox.current.buildCurrentLayoutTree();
-        return { viewport: fromMounted.viewport, nodes: fromMounted.nodes };
-      }
       const expanded = expandComponentsToLayoutTree(list, normalized.templates, {
         viewport: (expOpts && expOpts.viewport) || viewport || { width: 390, height: 844, dpr: 1 },
-        textProvider: tp,
         layoutOverrides: options.layoutOverrides,
         l1ByDefault: options.l1ByDefault !== false,
       });
@@ -288,6 +289,7 @@ export class OwnRustKernelMountController {
       viewport: viewport || { width: 390, height: 844, dpr: 1 },
       baselineWasmBytes,
       componentExpander,
+      ownsSession: ownsSession !== undefined ? ownsSession : (session ? false : true),
     });
 
     const ctrl = new OwnRustKernelMountController({
@@ -299,21 +301,29 @@ export class OwnRustKernelMountController {
       viewport: viewport || { width: 390, height: 844, dpr: 1 },
       options: { ...options, textProvider: tp },
     });
-    controllerBox.current = ctrl;
     if (drawPlan) drawPlan.kernelController = ctrl;
-    bridge.componentExpander = (list, expOpts) => ctrl._expandComponentList(list, (expOpts && expOpts.viewport) || ctrl.viewport);
+    bridge.componentExpander = (list, expOpts) => {
+      const expanded = expandComponentsToLayoutTree(list, ctrl.bundle.templates, {
+        viewport: (expOpts && expOpts.viewport) || ctrl.viewport,
+        layoutOverrides: ctrl.options.layoutOverrides,
+        l1ByDefault: ctrl.options.l1ByDefault !== false,
+      });
+      return { viewport: expanded.viewport, nodes: expanded.nodes };
+    };
     return ctrl;
   }
 
   /** Synchronous creation when kernel session/exports and textProvider are already available. */
-  static createSync({ kernelSession, kernelExports, textProvider, bundle, runtime, drawPlan, glyphMetrics, viewport, options = {} }) {
+  static createSync({ kernelSession, kernelExports, textProvider, bundle, runtime, drawPlan, glyphMetrics, viewport, ownsSession, options = {} }) {
     const tp = textProvider || createTextMeasurementProvider({ mode: 'synthetic' });
     const normalized = (bundle && bundle.templates && Array.isArray(bundle.order)) ? bundle : normalizeBundle(bundle);
     const session = kernelSession || createAuditKernelSessionSync(kernelExports);
+    const effectiveOwnsSession = ownsSession !== undefined ? Boolean(ownsSession) : !kernelSession;
     const bridge = new MountIRKernelBridge({
       session,
       textProvider: tp,
       viewport: viewport || { width: 390, height: 844, dpr: 1 },
+      ownsSession: effectiveOwnsSession,
     });
     const ctrl = new OwnRustKernelMountController({
       bridge,
@@ -325,59 +335,81 @@ export class OwnRustKernelMountController {
       options: { ...options, textProvider: tp },
     });
     if (drawPlan) drawPlan.kernelController = ctrl;
-    bridge.componentExpander = (list, expOpts) => ctrl._expandComponentList(list, (expOpts && expOpts.viewport) || ctrl.viewport);
+    bridge.componentExpander = (list, expOpts) => {
+      const expanded = expandComponentsToLayoutTree(list, ctrl.bundle.templates, {
+        viewport: (expOpts && expOpts.viewport) || ctrl.viewport,
+        layoutOverrides: ctrl.options.layoutOverrides,
+        l1ByDefault: ctrl.options.l1ByDefault !== false,
+      });
+      return { viewport: expanded.viewport, nodes: expanded.nodes };
+    };
     return ctrl;
   }
 
   _expandComponentList(list, vp) {
     const expanded = expandComponentsToLayoutTree(list, this.bundle.templates, {
       viewport: vp,
-      textProvider: this.textProvider,
       layoutOverrides: this.options.layoutOverrides,
       l1ByDefault: this.options.l1ByDefault !== false,
     });
-    this.tree = expanded;
+    this.tree.viewport = expanded.viewport;
+    this.tree.rootKey = expanded.rootKey;
+    this.tree.compMeta = expanded.compMeta;
+    this.tree.nodeMeta = expanded.nodeMeta;
+    this.tree.nodes = expanded.nodes;
     return { viewport: expanded.viewport, nodes: expanded.nodes };
   }
 
-  buildCurrentLayoutTree() {
-    if (!this.tree) {
-      const items = [];
-      for (const comp of this.drawPlan.components) {
-        items.push({
-          template: comp.templateName,
-          key: comp.key,
-          x: comp.placement.x,
-          y: comp.placement.y,
-          slots: Object.fromEntries(comp.textValues),
-        });
-      }
-      this._expandComponentList(items, this.viewport);
-    } else {
-      // Refresh text values on non-L1 text nodes from current runtime state before rebuilding Full model.
-      for (const [nodeKey, meta] of this.tree.nodeMeta) {
-        if (!meta.isText) continue;
-        const comp = this.drawPlan.handlesByKey.get(meta.compKey);
-        if (!comp) continue;
-        const curText = comp.textValues.get(meta.slotName);
-        if (typeof curText === 'string') {
-          const entry = this.tree.nodes.find((n) => n.key === nodeKey);
-          if (entry) {
-            if (curText.length > 0) entry.text = curText;
-            else delete entry.text;
-          }
-        }
-      }
-      for (const comp of this.drawPlan.components) {
-        const entry = this.tree.nodes.find((n) => n.key === comp.key);
-        if (entry) {
-          const style = entry.style || {};
-          style.left = `${finite(comp.placement.x, 0)}px`;
-          style.top = `${finite(comp.placement.y, 0)}px`;
-        }
+  _bridgeModel() {
+    const m = this.bridge.getTreeModel(this.treeKey);
+    return m;
+  }
+
+  _syncLocalMirrorFromBridge() {
+    const model = this._bridgeModel();
+    if (!model) return;
+    this.tree.viewport = { ...model.viewport };
+    this.tree.nodes = model.nodes.map((n) => ({ ...n, style: { ...n.style } }));
+    for (const [key, meta] of this.tree.nodeMeta) {
+      const mn = model.byKey.get(key);
+      if (mn && meta.isText) {
+        meta.l1Eligible = isModelNodeStyleL1Eligible(mn.style, meta, this.l1Enabled);
+        meta.fixedWidthPx = parseFixedPxWidth(mn.style.width);
       }
     }
-    return { viewport: this.tree.viewport, nodes: this.tree.nodes };
+  }
+
+  /**
+   * Snapshot of current tree for inspection. Derived from the authoritative bridge model,
+   * with slot text values synced (never overwrites non-slot model text with stale defaults).
+   */
+  buildCurrentLayoutTree() {
+    const model = this._bridgeModel();
+    if (!model) {
+      const items = this.drawPlan.components.map((comp) => ({
+        template: comp.templateName,
+        key: comp.key,
+        x: comp.placement.x,
+        y: comp.placement.y,
+        slots: Object.fromEntries(comp.textValues),
+      }));
+      const expanded = expandComponentsToLayoutTree(items, this.bundle.templates, { viewport: this.viewport });
+      return { viewport: expanded.viewport, nodes: expanded.nodes };
+    }
+    const nodes = model.nodes.map((n) => {
+      const c = { ...n, style: { ...n.style } };
+      const meta = this.tree.nodeMeta.get(n.key);
+      if (meta && meta.isText && meta.slotName) {
+        const comp = this.drawPlan.handlesByKey.get(meta.compKey);
+        const curText = comp && comp.textValues.get(meta.slotName);
+        if (typeof curText === 'string') {
+          c.text = curText;
+          if (c.textBundle && c.textBundle.text !== curText) c.textBundle = undefined;
+        }
+      }
+      return c;
+    });
+    return { viewport: { ...model.viewport }, nodes };
   }
 
   attachTo({ bundle, runtime, drawPlan, glyphMetrics, viewport }) {
@@ -395,20 +427,21 @@ export class OwnRustKernelMountController {
   }
 
   mount(instancesData, mountOptions = {}) {
-    // Runs drawPlan.mount first (which mounts M20 slots with our advanceProvider if provided).
-    // During drawPlan.mount, initial text slot values go through updateTextSlot in drawPlan directly;
-    // then we run the kernel layoutFull and overwrite pool rects with kernel-solved geometry.
+    this._assertNotDisposed();
     const vp = mountOptions.width && mountOptions.height
       ? { width: mountOptions.width, height: mountOptions.height, dpr: mountOptions.dpr || 1 }
       : this.viewport;
     this.viewport = vp;
+    // If mounting on a bridge whose session already had this controller's previous tree, dispose it first.
+    if (this.bridge.hasTree(this.treeKey)) {
+      this.bridge.dispose(this.treeKey);
+    }
     const mounted = this.drawPlan.mount(instancesData);
     for (const item of instancesData) {
       const key = String(item.key !== undefined ? item.key : `${item.template || item.templateName || item.name}#0`);
       const comp = this.drawPlan.handlesByKey.get(key);
       if (comp) {
         this.compInstanceByKey.set(key, item);
-        // Ensure comp.textValues holds the effective initial values (even when no slot override given).
         for (const sd of comp.compiled.slots) {
           if (sd.type === 'text' && !comp.textValues.has(sd.name)) comp.textValues.set(sd.name, String(sd.initialValue || ''));
         }
@@ -422,12 +455,55 @@ export class OwnRustKernelMountController {
     const res = this.bridge.layoutFull(this.treeKey, { __mountIRComponents: true, __mountIRList: instancesData }, { viewport: vp });
     this.lastKernelResult = res;
     this.state.mountedOnce = true;
+    this._syncLocalMirrorFromBridge();
     this._syncPoolFromKernel(res, { fullUpload: true });
     return mounted;
   }
 
   _nodeEntryInTree(nodeKey) {
-    return this.tree ? this.tree.nodes.find((n) => n.key === nodeKey) : null;
+    const model = this._bridgeModel();
+    return model && model.byKey ? model.byKey.get(nodeKey) || null : null;
+  }
+
+  _internContentId(text) {
+    let contentId = this.runtime.contentIntern.get(text);
+    if (contentId === undefined) {
+      contentId = this.runtime.nextContentId;
+      this.runtime.nextContentId += 1;
+      this.runtime.contentIntern.set(text, contentId);
+    }
+    return contentId;
+  }
+
+  _writeRuntimeSlotText(comp, slotName, text, options = {}) {
+    const rtTpl = this.runtime.registry.get(comp.templateId);
+    const rtSlot = rtTpl.slotMap.get(slotName);
+    if (!rtSlot) return false;
+    const record = this.runtime.store._requireRecord(comp.handle);
+    const prevText = record.slotText[rtSlot.index];
+    if (prevText === text && record.views.u32[rtSlot.contentFieldIndex] !== undefined) {
+      comp.textValues.set(slotName, text);
+      return false;
+    }
+    const contentId = this._internContentId(text);
+    record.views.u32[rtSlot.contentFieldIndex] = contentId;
+    record.slotText[rtSlot.index] = text;
+    comp.textValues.set(slotName, text);
+    const u32Base = rtTpl.regions.u32.base + rtSlot.contentFieldOffset;
+    record.dirty.addFieldRange(u32Base, u32Base + 4);
+    if (options.recordMetrics !== false) this.runtime.metrics.recordSlotWrite(1);
+    return true;
+  }
+
+  _capturePoolDirtySnapshot() {
+    const ranges = [];
+    const offsets = this.drawPlan.dirtyOffsets;
+    const lengths = this.drawPlan.dirtyLengths;
+    for (let i = 0; i < this.drawPlan.dirtyCount; i += 1) {
+      ranges.push({ start: offsets[i], end: offsets[i] + lengths[i] });
+    }
+    this.lastPoolDirtyByteRanges = ranges;
+    this.lastPoolFullRepack = Boolean(this.drawPlan.pool.fullRepack);
   }
 
   _syncPoolFromKernel(kernelResult, options = {}) {
@@ -442,7 +518,6 @@ export class OwnRustKernelMountController {
       if (!rootBoxEntry) continue;
       const compScreenX = rootBoxEntry.x;
       const compScreenY = rootBoxEntry.y;
-      // Keep draw-plan G0 base placement aligned with kernel component root box.
       comp.placement.x = compScreenX;
       comp.placement.y = compScreenY;
       this.runtime.store.writeField(comp.handle, 'rect.x0', compScreenX);
@@ -464,8 +539,8 @@ export class OwnRustKernelMountController {
           const prog = comp.progressValues && slotDef && comp.progressValues.has(slotDef.name) ? comp.progressValues.get(slotDef.name) : n.initialProgress;
           const trackR = rectFromXywh(localBox[0], localBox[1], localBox[2], localBox[3]);
           const fillLocal = computeProgressBox({ ...n, box: localBox }, prog);
-          drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'track', kind: 'track', localRect: trackR, rect: [trackR[0] + comp.placement.offsetX, trackR[1] + comp.placement.offsetY, trackR[2] + comp.placement.offsetX, trackR[3] + comp.placement.offsetY], opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
-          drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'fill', kind: 'fill', localRect: fillLocal, rect: [fillLocal[0] + comp.placement.offsetX, fillLocal[1] + comp.placement.offsetY, fillLocal[2] + comp.placement.offsetX, fillLocal[3] + comp.placement.offsetY], opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
+          drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'track', kind: 'track', localRect: trackR, rect: trackR, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
+          drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'fill', kind: 'fill', localRect: fillLocal, rect: fillLocal, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
         } else if (n.kind === 'text') {
           const binding = n.slots.find((s) => s.type === 'text') ? comp.bindings.get(n.slots.find((s) => s.type === 'text').name) : null;
           if (binding) binding.kernelBox = localBox.slice();
@@ -474,9 +549,12 @@ export class OwnRustKernelMountController {
             drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'prototypeTextBlock', localRect: r, opacity: n.opacity * 0.55, baseOpacity: n.opacity * 0.55, kernelBox: localBox });
           } else {
             const geo = computeTextSlotGeometry({ ...n, box: localBox }, this.glyphMetrics);
-            const curText = (meta && meta.slotName && comp.textValues.get(meta.slotName)) !== undefined
+            const modelNode = kernelResult.model && kernelResult.model.byKey ? kernelResult.model.byKey.get(nodeKey) : null;
+            let curText = meta && meta.slotName && comp.textValues.has(meta.slotName)
               ? comp.textValues.get(meta.slotName)
-              : n.text;
+              : undefined;
+            if (curText === undefined && modelNode && modelNode.text !== undefined) curText = modelNode.text;
+            if (curText === undefined) curText = n.text;
             const { quads } = computeTextQuadsLocal(curText || '', geo);
             for (let q = 0; q < quads.length; q += 1) {
               drawItems.push({
@@ -505,6 +583,7 @@ export class OwnRustKernelMountController {
     }
 
     const stats = this.drawPlan.applyKernelDrawList(drawItems, options);
+    this._capturePoolDirtySnapshot();
     return { stats, drawItemCount: drawItems.length };
   }
 
@@ -514,9 +593,11 @@ export class OwnRustKernelMountController {
 
   _admissionForTextUpdate(comp, binding, value) {
     const nodeKey = `${comp.key}::${binding.node.id}`;
-    const meta = this.tree ? this.tree.nodeMeta.get(nodeKey) : null;
+    const meta = this.tree.nodeMeta.get(nodeKey);
+    const modelNode = this._nodeEntryInTree(nodeKey);
+    const style = (modelNode && modelNode.style) || {};
     const fixedW = binding.node.box[2];
-    const fontSize = binding.node.fontSize || 20;
+    const fontSize = parseFloat(style.fontSize) > 0 ? parseFloat(style.fontSize) : (binding.node.fontSize || 20);
 
     if (!this.l1Enabled) {
       return { allowed: false, tier: 2, reason: 'l1-disabled', fixedW, naturalWidth: NaN };
@@ -524,26 +605,37 @@ export class OwnRustKernelMountController {
     const rtTpl = this.runtime.registry.get(comp.templateId);
     const rtSlot = rtTpl.slotMap.get(binding.name);
     if (!rtSlot || rtSlot.intrinsicWidthIsolation !== true) {
+      if (meta) meta.l1Eligible = false;
+      return { allowed: false, tier: 2, reason: 'intrinsic-width-not-isolated', fixedW, naturalWidth: NaN };
+    }
+    if (!meta || meta.isolationEnabled === false) {
+      if (meta) meta.l1Eligible = false;
       return { allowed: false, tier: 2, reason: 'intrinsic-width-not-isolated', fixedW, naturalWidth: NaN };
     }
 
-    // Kernel-level intrinsic isolation: the node in the kernel tree must be fixed-width (not intrinsic width driven).
-    if (!meta || !meta.l1Eligible) {
-      return { allowed: false, tier: 2, reason: 'kernel-node-not-fixed-width', fixedW, naturalWidth: NaN };
+    // LIVE style check against the authoritative bridge model (never a mount-time snapshot boolean):
+    // width must be a concrete px length (no 'auto', undefined, %, etc.) and whiteSpace must be 'nowrap'.
+    const fixedPx = parseFixedPxWidth(style.width);
+    if (fixedPx === null) {
+      meta.l1Eligible = false;
+      return { allowed: false, tier: 2, reason: 'kernel-node-width-not-fixed', fixedW, naturalWidth: NaN };
     }
+    if (String(style.whiteSpace || '').toLowerCase() !== 'nowrap') {
+      meta.l1Eligible = false;
+      return { allowed: false, tier: 2, reason: 'kernel-node-white-space-not-nowrap', fixedW, naturalWidth: NaN };
+    }
+    meta.l1Eligible = true;
 
+    const lineHeightPx = parseFloat(style.height) > 0 ? parseFloat(style.height) : binding.node.box[3];
     if (this.textProvider && typeof this.textProvider.measureForSlot === 'function') {
       const m = this.textProvider.measureForSlot(value, {
         fontSize,
-        lineHeight: binding.node.box[3],
-        fixedWidth: fixedW,
+        lineHeight: lineHeightPx,
+        fixedWidth: fixedPx,
         intrinsicWidthIsolation: true,
         whiteSpace: 'nowrap',
-        textAlign: binding.node.align || 'left',
+        textAlign: style.textAlign || binding.node.align || 'left',
       });
-      // Slot width in kernel is fixed (l1Eligible=true): layout isolation holds as long as penRun
-      // stays single-line / doesn't demand layout. Natural ink advance width may vary freely inside
-      // the fixed box (this is the point of intrinsicWidthIsolation!).
       const layoutSafe = m.tier === 1 && m.lineCount <= 1;
       return {
         allowed: layoutSafe,
@@ -554,15 +646,14 @@ export class OwnRustKernelMountController {
         advances: m.advances,
         fontMetrics: m.fontMetrics,
         textMetrics: m.textMetrics,
-        fixedW,
+        fixedW: fixedPx,
         measured: m,
       };
     }
 
-    // Fallback: character advance estimate from glyph metrics when no FontShaper provider attached.
     let sum = 0;
     for (const ch of value) sum += this.textProvider ? this.textProvider.advanceFor(ch.codePointAt(0)) : (glyphSlotIndex(ch.charCodeAt(0)) >= 0 ? fontSize * 0.6 : fontSize);
-    return { allowed: true, tier: 1, reason: 'ok', naturalWidth: sum, fixedW };
+    return { allowed: true, tier: 1, reason: 'ok', naturalWidth: sum, fixedW: fixedPx };
   }
 
   _updateL1VisualOnly(comp, binding, value, admission) {
@@ -571,25 +662,11 @@ export class OwnRustKernelMountController {
     const record = this.runtime.store._requireRecord(handle);
     const views = record.views;
 
-    // Runtime store slot write: in M20 `slot.fieldIndex` stores the text intrinsic width (default = fixedWidth).
-    // Under `slot-isolation` admission (kernel already proved fixed-width box isolation), we update both
-    // content and measured ink width field so `width` stays an accurate metric, while kernel box is untouched.
-    // Under `m20-strict-field-equality` admission, only writes when provider returned fixedWidth.
-    let contentId = this.runtime.contentIntern.get(value);
-    if (contentId === undefined) {
-      contentId = this.runtime.nextContentId;
-      this.runtime.nextContentId += 1;
-      this.runtime.contentIntern.set(value, contentId);
-    }
+    const contentId = this._internContentId(value);
     const prevText = record.slotText[rtSlot.index];
     const isSame = prevText === value;
     views.u32[rtSlot.contentFieldIndex] = contentId;
-    if (this.l1AdmissionMode === 'm20-strict-field-equality') {
-      // Leave fieldIndex untouched — already equals width by admission.
-    } else if (admission.naturalWidth !== undefined && Number.isFinite(admission.naturalWidth)) {
-      // Do NOT change slot.fieldIndex: kernel box width is fixed and slot.fieldIndex was seeded with
-      // slot.fixedWidth by template-compiler. Keeping it equal to fixedW preserves box-size invariant
-      // AND matches M20 width equality on subsequent updates. Ink advance is recorded separately.
+    if (admission.naturalWidth !== undefined && Number.isFinite(admission.naturalWidth)) {
       binding.lastInkAdvanceWidth = Math.fround(admission.naturalWidth);
     }
     record.slotText[rtSlot.index] = value;
@@ -605,13 +682,14 @@ export class OwnRustKernelMountController {
     }
     this.runtime.tierController.recordTier(handle, 1, 0);
 
-    // Update glyph quads locally WITHOUT touching the kernel or box geometry.
+    binding.kernelBox = binding.kernelBox || binding.node.box.slice();
+    binding.geometry = computeTextSlotGeometry({ ...binding.node, box: binding.kernelBox }, this.glyphMetrics);
+    const beforeDirtyCount = this.drawPlan.dirtyCount;
     const glyphChanged = binding.prototypeTextBlock ? false : this.drawPlan._writeTextBinding(handle, comp, binding, value, true);
-    if (binding.prototypeTextBlock) {
-      // Prototype text block updates color/hash or leaves geometry untouched; refresh via kernel visual rect only if needed.
-      this.drawPlan.stats.prototypeTextBlockUpdates += 1;
-    }
+    if (binding.prototypeTextBlock) this.drawPlan.stats.prototypeTextBlockUpdates += 1;
     void glyphChanged;
+    this._capturePoolDirtySnapshotFrom(beforeDirtyCount);
+
     return {
       tier: 1,
       reason: isSame ? 'same-value' : 'ok',
@@ -630,7 +708,19 @@ export class OwnRustKernelMountController {
     };
   }
 
+  _capturePoolDirtySnapshotFrom(fromIndex) {
+    const ranges = [];
+    const offsets = this.drawPlan.dirtyOffsets;
+    const lengths = this.drawPlan.dirtyLengths;
+    for (let i = Math.max(0, fromIndex || 0); i < this.drawPlan.dirtyCount; i += 1) {
+      ranges.push({ start: offsets[i], end: offsets[i] + lengths[i] });
+    }
+    this.lastPoolDirtyByteRanges = ranges;
+    this.lastPoolFullRepack = Boolean(this.drawPlan.pool.fullRepack);
+  }
+
   updateSlot(handleOrKey, slotName, value, options = {}) {
+    this._assertNotDisposed();
     const comp = this._resolveComp(handleOrKey);
     const binding = comp.bindings.get(slotName);
     if (!binding) throw new Error(`updateSlot: unknown slot '${slotName}' on component '${comp.key}'`);
@@ -638,6 +728,7 @@ export class OwnRustKernelMountController {
     if (binding.type !== 'text') {
       const r = this.drawPlan.updateSlot(comp.handle, slotName, value, { ...options, __directSlotWrite: true });
       if (binding.type === 'progress' && r.tier === 1) comp.progressValues.set(slotName, value);
+      this._capturePoolDirtySnapshotFrom(0);
       return { ...r, kernelCalled: false, kernelRoute: 'L1-non-text-slot' };
     }
 
@@ -655,61 +746,19 @@ export class OwnRustKernelMountController {
       return this._updateL1VisualOnly(comp, binding, value, admission);
     }
 
-    // L2 path: real kernel updateDelta for this text node (and reflow of siblings/parent).
+    // L2 path: real kernel updateDelta for this text node's text on its current (non-fixed) model style.
     this.state.l2TriggeredCount += 1;
     this.state.lastL2Reason = admission.reason;
-
-    // Also update M20 slotText/content via generic runtime write if admission failed only due to box width,
-    // so slot values stay consistent with rendered glyphs (matching existing prototype tier-2 projection).
     const nodeKey = `${comp.key}::${binding.node.id}`;
-    const treeEntry = this._nodeEntryInTree(nodeKey);
-    const patchNodes = [];
-    const patchStyles = [];
-    if (treeEntry) {
-      patchNodes.push({ key: nodeKey, text: value });
-      if (admission.reason === 'intrinsic-width-not-isolated') {
-        // Transition node to intrinsic-width participation so width change really reflows kernel layout.
-        const curStyle = { ...treeEntry.style };
-        delete curStyle.width;
-        curStyle.height = treeEntry.style.height || `${binding.node.box[3]}px`;
-        curStyle.whiteSpace = 'normal';
-        treeEntry.style = curStyle;
-        if (this.tree && this.tree.nodeMeta.get(nodeKey)) this.tree.nodeMeta.get(nodeKey).l1Eligible = false;
-        patchStyles.push({ key: nodeKey, style: curStyle, replaceStyle: true });
-      }
-    }
 
     const countersBefore = this.bridge.snapshotCounters();
-    let kRes = null;
-    if (patchNodes.length > 0) {
-      const deltaPayload = { nodes: patchNodes.map((n, i) => {
-        const merged = { ...n };
-        if (patchStyles[i]) {
-          // Replace node style wholesale in local model by passing explicit width/height overrides:
-          merged.style = patchStyles[i].replaceStyle ? { ...patchStyles[i].style, width: 'auto' } : patchStyles[i].style;
-          if (patchStyles[i].replaceStyle && patchStyles[i].style.width === undefined) merged.style.width = undefined;
-        }
-        return merged;
-      }) };
-      if (patchStyles.length > 0 && treeEntry && patchStyles[0].replaceStyle && patchStyles[0].style.width === undefined) {
-        // Kernel merge keeps omitted keys, so explicitly set width to 'auto' to clear fixed px width.
-        deltaPayload.nodes[0].style = { ...deltaPayload.nodes[0].style, width: 'auto' };
-      }
-      kRes = this.bridge.layoutDelta(this.treeKey, deltaPayload);
-    }
+    const kRes = this.bridge.layoutDelta(this.treeKey, { nodes: [{ key: nodeKey, text: value }] });
     const countersDelta = this.bridge.counterDelta(countersBefore);
-    this.lastKernelResult = kRes || this.lastKernelResult;
+    this.lastKernelResult = kRes;
 
-    // Update runtime slot content to match new text (L2 applies after layout).
-    const rtSlot = this.runtime.registry.get(comp.templateId).slotMap.get(slotName);
-    const record = this.runtime.store._requireRecord(comp.handle);
-    let contentId = this.runtime.contentIntern.get(value);
-    if (contentId === undefined) { contentId = this.runtime.nextContentId++; this.runtime.contentIntern.set(value, contentId); }
-    record.slotText[rtSlot.index] = value;
-    record.views.u32[rtSlot.contentFieldIndex] = contentId;
-    comp.textValues.set(slotName, value);
+    this._writeRuntimeSlotText(comp, slotName, value, { recordMetrics: false });
     this.runtime.tierController.recordTier(comp.handle, 2, 1);
-
+    this._syncLocalMirrorFromBridge();
     if (kRes) this._syncPoolFromKernel(kRes);
 
     return {
@@ -725,77 +774,102 @@ export class OwnRustKernelMountController {
       kernelResyncRecovered: kRes ? kRes.resyncRecovered : false,
       kernelSteps: countersDelta.auditStepCalls,
       measureTextCalls: 0,
-      contentId,
+      contentId: this._internContentId(value),
       pinnedL3: this.runtime.tierController.isPinned(comp.handle),
+      dirtyByteRanges: this.lastPoolDirtyByteRanges.map((r) => ({ ...r })),
     };
   }
 
   /**
-   * Structural patch on the component tree (add/remove/move components or arbitrary layout nodes,
-   * or set layout style on nodes). Goes through real kernel updateDelta and syncs pool geometry.
+   * Structural / style / text patch on the mounted tree. Every branch routes through the real
+   * kernel bridge (`layoutDelta` / `updateDelta`) and keeps bridge model, runtime slot text,
+   * drawPlan glyph pool and Clean Full oracle in one authoritative state.
    */
   applyLayoutPatch(patch, options = {}) {
-    if (!this.tree) throw new Error('applyLayoutPatch called before mount');
-    let kernelPatch = patch;
-    let structuralKind = 'l2';
+    this._assertNotDisposed();
+    if (!this.lastKernelResult) throw new Error('applyLayoutPatch called before mount');
 
-    // High-level component structural operations:
+    // High-level component additions: patch bridge model with ONLY the new subtrees
+    // (existing nodes and their styles/text overrides are untouched), and extend metadata maps.
     if (patch && Array.isArray(patch.addComponents) && patch.addComponents.length > 0) {
+      const expandedNew = expandComponentsToLayoutTree(patch.addComponents, this.bundle.templates, {
+        viewport: this.viewport,
+        layoutOverrides: this.options.layoutOverrides,
+        l1ByDefault: this.options.l1ByDefault !== false,
+      });
       const newNodes = [];
-      const newInstances = [];
-      for (const item of patch.addComponents) {
-        const key = String(item.key);
-        if (this.tree.byKey && this.tree.byKey.has(key)) throw new Error(`addComponent: duplicate key '${key}'`);
-        if (this.tree.nodes.some((n) => n.key === key)) throw new Error(`addComponent: duplicate component key '${key}'`);
-        const single = expandComponentsToLayoutTree([item], this.bundle.templates, {
-          viewport: this.viewport,
-          textProvider: this.textProvider,
-          layoutOverrides: this.options.layoutOverrides,
-          l1ByDefault: this.options.l1ByDefault !== false,
-        });
-        for (const n of single.nodes) {
-          if (n.key === single.rootKey) continue;
-          if (n.key === key) newNodes.push({ ...n, parentKey: this.tree.rootKey });
-          else newNodes.push(n);
-        }
-        newInstances.push({ key, item, expanded: single });
+      for (const n of expandedNew.nodes) {
+        if (n.key === expandedNew.rootKey) continue;
+        if (n.key === '__mountir_root__') continue;
+        if (n.key === this.tree.rootKey) continue;
+        if (n.parentKey === expandedNew.rootKey) newNodes.push({ ...n, parentKey: this.tree.rootKey });
+        else newNodes.push(n);
       }
 
       const countersBefore = this.bridge.snapshotCounters();
       const res = this.bridge.layoutDelta(this.treeKey, { nodes: newNodes });
       const countersDelta = this.bridge.counterDelta(countersBefore);
 
-      // Rebuild local component instances via drawPlan mount for the added items only.
-      for (const { key, item } of newInstances) {
+      // Merge metadata for added components only (never overwrite existing components' nodeMeta).
+      for (const [ck, cm] of expandedNew.compMeta) {
+        this.tree.compMeta.set(ck, cm);
+      }
+      for (const [nk, meta] of expandedNew.nodeMeta) {
+        this.tree.nodeMeta.set(nk, meta);
+      }
+
+      for (const item of patch.addComponents) {
+        const key = String(item.key);
         const mounted = this.drawPlan.mount([item]);
         const comp = mounted[0].component;
         comp.index = this.drawPlan.components.length - 1;
         for (const sd of comp.compiled.slots) {
-          if (sd.type === 'text' && !comp.textValues.has(sd.name)) comp.textValues.set(sd.name, String(sd.initialValue || ''));
+          if (sd.type === 'text') {
+            const v = comp.textValues.has(sd.name) ? comp.textValues.get(sd.name) : String(sd.initialValue || '');
+            comp.textValues.set(sd.name, v);
+            this._writeRuntimeSlotText(comp, sd.name, v, { recordMetrics: false });
+          }
         }
         this.compInstanceByKey.set(key, item);
       }
-      this._appendExpandedToLocalTree();
+
       this.lastKernelResult = res;
+      this._syncLocalMirrorFromBridge();
       this._syncPoolFromKernel(res);
       this.state.structureDeltaCount += 1;
-      return { ok: res.ok, tier: 2, structural: true, kernelCalled: true, kernelUpdateDeltaDelta: countersDelta.updateDeltaCalls, kernelAuditStepDelta: countersDelta.auditStepCalls, kernelKind: res.kind, result: res };
+      return {
+        ok: res.ok,
+        tier: 2,
+        structural: true,
+        kernelCalled: true,
+        kernelUpdateDeltaDelta: countersDelta.updateDeltaCalls,
+        kernelMountTreeDelta: countersDelta.mountTreeCalls,
+        kernelAuditStepDelta: countersDelta.auditStepCalls,
+        kernelKind: res.kind,
+        result: res,
+        dirtyByteRanges: this.lastPoolDirtyByteRanges.map((r) => ({ ...r })),
+      };
     }
 
     if (patch && Array.isArray(patch.removeComponents) && patch.removeComponents.length > 0) {
       const keysToRemove = patch.removeComponents.map(String);
+      const removeSet = new Set(keysToRemove);
+      const model = this._bridgeModel();
       const removeNodeKeys = [];
-      for (const key of keysToRemove) {
-        for (const n of this.tree.nodes) {
-          if (n.key === key || String(n.parentKey) === key || String(n.key).startsWith(`${key}::`)) removeNodeKeys.push(n.key);
+      for (const n of model.nodes) {
+        if (removeSet.has(n.key)) { removeNodeKeys.push(n.key); continue; }
+        let pk = n.parentKey;
+        while (pk !== null && pk !== undefined) {
+          if (removeSet.has(pk)) { removeNodeKeys.push(n.key); break; }
+          const pn = model.byKey.get(pk);
+          pk = pn ? pn.parentKey : null;
         }
       }
+
       const countersBefore = this.bridge.snapshotCounters();
       const res = this.bridge.layoutDelta(this.treeKey, { remove: removeNodeKeys });
       const countersDelta = this.bridge.counterDelta(countersBefore);
 
-      const removeSet = new Set(keysToRemove);
-      // Unmount runtime handles for removed components.
       for (const comp of this.drawPlan.components.filter((c) => removeSet.has(c.key))) {
         try { this.runtime.unmountInstance(comp.handle); } catch { /* already unmounted */ }
         this.drawPlan.handlesByKey.delete(comp.key);
@@ -804,47 +878,121 @@ export class OwnRustKernelMountController {
       }
       this.drawPlan.components = this.drawPlan.components.filter((c) => !removeSet.has(c.key));
       this.drawPlan.components.forEach((c, i) => { c.index = i; });
-      const removedNodeSet = new Set(removeNodeKeys);
-      this.tree.nodes = this.tree.nodes.filter((n) => !removedNodeSet.has(n.key));
       for (const k of keysToRemove) {
         this.tree.compMeta.delete(k);
-        for (const nk of Array.from(this.tree.nodeMeta.keys())) if (nk.startsWith(`${k}::`)) this.tree.nodeMeta.delete(nk);
+      }
+      for (const nk of Array.from(this.tree.nodeMeta.keys())) {
+        const meta = this.tree.nodeMeta.get(nk);
+        if (removeSet.has(nk) || (meta && removeSet.has(meta.compKey))) this.tree.nodeMeta.delete(nk);
       }
 
       this.lastKernelResult = res;
+      this._syncLocalMirrorFromBridge();
       this._syncPoolFromKernel(res);
       this.state.structureDeltaCount += 1;
-      return { ok: res.ok, tier: 2, structural: true, kernelCalled: true, kernelUpdateDeltaDelta: countersDelta.updateDeltaCalls, kernelAuditStepDelta: countersDelta.auditStepCalls, kernelKind: res.kind, result: res };
+      return {
+        ok: res.ok,
+        tier: 2,
+        structural: true,
+        kernelCalled: true,
+        kernelUpdateDeltaDelta: countersDelta.updateDeltaCalls,
+        kernelMountTreeDelta: countersDelta.mountTreeCalls,
+        kernelAuditStepDelta: countersDelta.auditStepCalls,
+        kernelKind: res.kind,
+        result: res,
+        dirtyByteRanges: this.lastPoolDirtyByteRanges.map((r) => ({ ...r })),
+      };
     }
 
-    if (patch && Array.isArray(patch.setNodeStyles)) {
-      const knodes = patch.setNodeStyles.map((s) => {
-        const key = s.nodeKey || (s.componentKey && s.nodeId ? `${s.componentKey}::${s.nodeId}` : s.componentKey);
-        return { key, style: s.style || {} };
-      });
-      kernelPatch = { nodes: knodes };
-      // Update local tree styles too (bridge updates its own model).
-      for (const kn of knodes) {
-        const entry = this._nodeEntryInTree(kn.key);
-        if (entry) entry.style = { ...entry.style, ...kn.style };
+    // Unified node/style/text patch -> one bridge.layoutDelta call on the authoritative model.
+    const nodesList = [];
+    const opsList = [];
+    let removeList = [];
+    let viewportPatch = null;
+
+    if (Array.isArray(patch)) {
+      nodesList.push(...patch);
+    } else if (patch && typeof patch === 'object') {
+      if (Array.isArray(patch.nodes)) nodesList.push(...patch.nodes);
+      if (Array.isArray(patch.ops)) opsList.push(...patch.ops);
+      if (Array.isArray(patch.remove)) removeList = removeList.concat(patch.remove);
+      if (Array.isArray(patch.removeKeys)) removeList = removeList.concat(patch.removeKeys);
+      if (patch.viewport) viewportPatch = patch.viewport;
+      if (patch.forceFull === true) viewportPatch = viewportPatch || {};
+
+      const enrichTextIfPendingL1 = (entry) => {
+        if (!entry || typeof entry !== 'object' || !entry.key || entry.style === undefined || entry.text !== undefined) return entry;
+        const meta = this.tree.nodeMeta.get(entry.key);
+        if (!meta || !meta.slotName || !meta.isText) return entry;
+        const comp = this.drawPlan.handlesByKey.get(meta.compKey);
+        if (!comp || !comp.textValues.has(meta.slotName)) return entry;
+        const curText = String(comp.textValues.get(meta.slotName));
+        const modelNode = this._nodeEntryInTree(entry.key);
+        const modelText = modelNode ? (modelNode.text !== undefined ? String(modelNode.text) : (modelNode.textBundle ? String(modelNode.textBundle.text || '') : '')) : '';
+        if (curText !== modelText) return { ...entry, text: curText };
+        return entry;
+      };
+
+      if (Array.isArray(patch.setNodeStyles)) {
+        for (const s of patch.setNodeStyles) {
+          const key = s.nodeKey || (s.componentKey !== undefined && s.nodeId ? `${s.componentKey}::${s.nodeId}` : s.componentKey);
+          nodesList.push(enrichTextIfPendingL1({ key, style: s.style || {} }));
+        }
+      }
+      if (Array.isArray(patch.setTextByNodeKey)) {
+        for (const t of patch.setTextByNodeKey) {
+          const key = t.nodeKey || (t.componentKey !== undefined ? `${t.componentKey}::${t.nodeId}` : t.key);
+          nodesList.push({ key, text: String(t.text) });
+        }
       }
     }
 
-    if (patch && Array.isArray(patch.setTextByNodeKey)) {
-      kernelPatch = {
-        nodes: patch.setTextByNodeKey.map((t) => ({
-          key: t.nodeKey || `${t.componentKey}::${t.nodeId}`,
-          text: String(t.text),
-        })),
-      };
+    const kernelPatch = {};
+    if (nodesList.length > 0) {
+      kernelPatch.nodes = nodesList.map((n) => {
+        if (!n || typeof n !== 'object' || !n.key || n.style === undefined || n.text !== undefined) return n;
+        const meta = this.tree.nodeMeta.get(n.key);
+        if (!meta || !meta.slotName || !meta.isText) return n;
+        const comp = this.drawPlan.handlesByKey.get(meta.compKey);
+        if (!comp || !comp.textValues.has(meta.slotName)) return n;
+        const curText = String(comp.textValues.get(meta.slotName));
+        const modelNode = this._nodeEntryInTree(n.key);
+        const modelText = modelNode ? (modelNode.text !== undefined ? String(modelNode.text) : '') : '';
+        return curText !== modelText ? { ...n, text: curText } : n;
+      });
     }
+    if (opsList.length > 0) kernelPatch.ops = opsList;
+    if (removeList.length > 0) kernelPatch.remove = removeList;
+    if (viewportPatch) Object.assign(kernelPatch, viewportPatch, { viewport: viewportPatch });
+    if (patch && typeof patch === 'object' && patch.forceFull === true) kernelPatch.forceFull = true;
 
     const countersBefore = this.bridge.snapshotCounters();
     const res = this.bridge.layoutDelta(this.treeKey, kernelPatch, options);
     const countersDelta = this.bridge.counterDelta(countersBefore);
     this.lastKernelResult = res;
+
+    // Sync runtime text slots for every component text node from the updated bridge model
+    // (covers setTextByNodeKey, {nodes:[{text}]}, ops:SetText, textBundle updates).
+    if (res.ok) {
+      for (const [nodeKey, meta] of this.tree.nodeMeta) {
+        if (!meta.slotName || !meta.isText) continue;
+        const comp = this.drawPlan.handlesByKey.get(meta.compKey);
+        if (!comp) continue;
+        const modelNode = res.model.byKey.get(nodeKey);
+        if (!modelNode) continue;
+        let nextText;
+        if (modelNode.text !== undefined && modelNode.text !== null) nextText = String(modelNode.text);
+        else if (modelNode.textBundle && modelNode.textBundle.text !== undefined) nextText = String(modelNode.textBundle.text);
+        if (typeof nextText === 'string' && comp.textValues.get(meta.slotName) !== nextText) {
+          this._writeRuntimeSlotText(comp, meta.slotName, nextText, { recordMetrics: false });
+        }
+      }
+    }
+
+    this._syncLocalMirrorFromBridge();
     if (options.syncPool !== false) this._syncPoolFromKernel(res);
     this.state.l2TriggeredCount += 1;
+    let structuralKind = 'l2';
     if (res.kind !== 'delta' || countersDelta.updateDeltaCalls === 0) structuralKind = 'full-fallback';
     return {
       ok: res.ok,
@@ -858,42 +1006,13 @@ export class OwnRustKernelMountController {
       kernelResyncRecovered: res.resyncRecovered,
       pathKind: structuralKind,
       result: res,
+      dirtyByteRanges: this.lastPoolDirtyByteRanges.map((r) => ({ ...r })),
+      fullRepack: this.lastPoolFullRepack,
     };
   }
 
-  _appendExpandedToLocalTree() {
-    // Rebuild local meta maps from scratch using current component list for accuracy.
-    const itemsForMeta = this.drawPlan.components.map((c) => ({
-      template: c.templateName,
-      key: c.key,
-      x: c.placement.x,
-      y: c.placement.y,
-      slots: Object.fromEntries(c.textValues),
-    }));
-    const prevNodesByKey = new Map((this.tree ? this.tree.nodes : []).map((n) => [n.key, n]));
-    const rebuilt = expandComponentsToLayoutTree(itemsForMeta, this.bundle.templates, {
-      viewport: this.viewport,
-      textProvider: this.textProvider,
-      layoutOverrides: this.options.layoutOverrides,
-      l1ByDefault: this.options.l1ByDefault !== false,
-    });
-    for (const n of rebuilt.nodes) {
-      const prev = prevNodesByKey.get(n.key);
-      if (prev) {
-        if (prev.text !== undefined) n.text = prev.text;
-        else delete n.text;
-        if (prev.style && prev.style.width === 'auto') {
-          n.style.width = 'auto';
-          if (this.tree && this.tree.nodeMeta.has(n.key)) rebuilt.nodeMeta.get(n.key).l1Eligible = false;
-        }
-      }
-    }
-    this.tree = rebuilt;
-  }
-
   translateComponent(handleOrKey, absoluteOffsetX, absoluteOffsetY, guard) {
-    const res = this.drawPlan.translateComponent(handleOrKey, absoluteOffsetX, absoluteOffsetY, guard);
-    return res;
+    return this.drawPlan.translateComponent(handleOrKey, absoluteOffsetX, absoluteOffsetY, guard);
   }
 
   setComponentOrigin(handleOrKey, originX, originY) {
@@ -901,12 +1020,12 @@ export class OwnRustKernelMountController {
     const dx = originX - (comp.placement.x || 0);
     const dy = originY - (comp.placement.y || 0);
     if (dx === 0 && dy === 0) return { ok: true, kernelCalled: false };
-    // Position change goes through kernel layoutDelta (style left/top on component root).
     return this.applyLayoutPatch({ setNodeStyles: [{ componentKey: comp.key, nodeId: null, style: { left: `${originX}px`, top: `${originY}px` } }] });
   }
 
   setL1Enabled(enabled) {
     this.l1Enabled = Boolean(enabled);
+    this._syncLocalMirrorFromBridge();
   }
 
   getKernelCounters() {
@@ -917,19 +1036,36 @@ export class OwnRustKernelMountController {
     return this.bridge.counterDelta(before);
   }
 
-  /** Returns kernel-driven VecInstance logical boxes (same format as drawPlan.getLogicalBoxes()). */
   getKernelBoxes() {
     return this.drawPlan.getLogicalBoxes();
   }
 
   /**
-   * Builds expected boxes from the CURRENT kernel component boxes:
-   * - container/visual boxes come from kernel rects directly
-   * - glyph content quads inside fixed text boxes follow template slot geometry within the kernel rect.
+   * Clean Full oracle is the bridge's CURRENT authoritative incremental model
+   * (`bridge.getTreeModel(treeKey)` — the exact input the incremental kernel is solving).
+   * L1 slot text (which never alters fixed-width box rects) is overlaid onto the model copy
+   * for text parity, then `mountTree` is run fresh on a separate session treeKey and disposed.
    */
   computeKernelBoxReport() {
     const actual = this.drawPlan.getLogicalBoxes();
-    const clean = this.bridge.cleanFull(this.treeKey, this.buildCurrentLayoutTree(), { viewport: this.viewport });
+    const model = this._bridgeModel();
+    if (!model) {
+      return { ok: false, kernelVsCleanFull: { ok: false, maxAbsDiffPx: Infinity }, drawPlanVsKernel: { ok: false, maxAbsDiffPx: Infinity } };
+    }
+    // Model copy from getTreeModel is a fresh clone; safe to overlay current L1 text values for text parity.
+    for (const [nodeKey, meta] of this.tree.nodeMeta) {
+      if (!meta.isText || !meta.slotName) continue;
+      const mn = model.byKey.get(nodeKey);
+      if (!mn) continue;
+      const comp = this.drawPlan.handlesByKey.get(meta.compKey);
+      if (!comp) continue;
+      const curText = comp.textValues.get(meta.slotName);
+      if (typeof curText === 'string' && mn.text !== curText) {
+        mn.text = curText;
+        mn.textBundle = undefined;
+      }
+    }
+    const clean = this.bridge.cleanFull(this.treeKey, model, { viewport: model.viewport });
     const currentRects = this.lastKernelResult ? this.lastKernelResult.rects : new Map();
     let maxErr = 0;
     let compared = 0;
@@ -1023,8 +1159,15 @@ export class OwnRustKernelMountController {
   }
 
   dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
     if (this.bridge && !this.bridge._disposed) this.bridge.disposeAll();
+    if (this.drawPlan && this.drawPlan.kernelController === this) this.drawPlan.kernelController = null;
     this.compInstanceByKey.clear();
+  }
+
+  _assertNotDisposed() {
+    if (this._disposed || (this.bridge && this.bridge._disposed)) throw new Error('OwnRustKernelMountController is disposed');
   }
 }
 
@@ -1033,12 +1176,6 @@ function findPartByPoolSlot(comp, poolSlot) {
     for (const p of parts) if (p.poolSlot === poolSlot) return p;
   }
   return null;
-}
-
-function rtIntrinsicIsolation(binding, drawPlan, comp) {
-  const rtTpl = drawPlan.runtime.registry.get(comp.templateId);
-  const rtSlot = rtTpl ? rtTpl.slotMap.get(binding.name) : null;
-  return Boolean(rtSlot && rtSlot.intrinsicWidthIsolation === true);
 }
 
 export { compareLogicalBoxes };

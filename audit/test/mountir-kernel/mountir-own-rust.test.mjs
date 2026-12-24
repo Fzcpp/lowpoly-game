@@ -120,17 +120,29 @@ test('② fixed-width L1 text updates make ZERO own-kernel calls (audit_step=0, 
   assert.ok(neg1.updateDeltaCalls - neg0.updateDeltaCalls > 0, 'negative control A: disabling L1 calls JS updateDelta > 0');
   assert.ok(neg1.auditStepCalls - neg0.auditStepCalls > 0, 'negative control A: disabling L1 calls wasm audit_step > 0');
 
-  // Negative control B: restore L1, turn off intrinsicWidthIsolation / fixed width constraint on hand cost node -> kernel calls > 0
+  // Negative control B: PUBLIC API ONLY (no internal l1Eligible writes).
   ctrl.setL1Enabled(true);
   h.applyLayoutPatch({ setNodeStyles: [{ componentKey: 'hand-1', nodeId: 'costText', style: { width: 'auto', whiteSpace: 'normal' } }] });
-  ctrl.tree.nodeMeta.get('hand-1::costText').l1Eligible = false;
   const negB0 = ctrl.getKernelCounters();
   const negBRes = h.updateSlot('hand-1', 'cost', '9');
   const negB1 = ctrl.getKernelCounters();
-  assert.equal(negBRes.tier, 2);
+  assert.equal(negBRes.tier, 2, 'negative control B must not return tier 1 when width becomes auto');
   assert.ok(negB1.updateDeltaCalls - negB0.updateDeltaCalls > 0, 'negative control B: removing fixed-width constraint calls updateDelta > 0');
+  assert.ok(negB1.auditStepDeltaCalls - negB0.auditStepDeltaCalls > 0, 'negative control B: removing fixed-width constraint calls audit_step(DELTA) > 0');
+  const repB = ctrl.computeKernelBoxReport();
+  assert.equal(repB.ok, true, `negative control B Clean Full after L2: ${JSON.stringify(repB)}`);
+  assert.ok(repB.kernelVsCleanFull.maxAbsDiffPx <= 0.05);
 
-  h.ownKernelController.dispose();
+  // Restoring fixed px width + nowrap via public API recovers L1 eligibility.
+  h.applyLayoutPatch({ setNodeStyles: [{ componentKey: 'hand-1', nodeId: 'costText', style: { width: '24px', whiteSpace: 'nowrap' } }] });
+  const rest0 = ctrl.getKernelCounters();
+  const restRes = h.updateSlot('hand-1', 'cost', '7');
+  const rest1 = ctrl.getKernelCounters();
+  assert.equal(restRes.tier, 1, 'restoring fixed px width + nowrap restores L1');
+  assert.equal(rest1.updateDeltaCalls - rest0.updateDeltaCalls, 0);
+  assert.equal(rest1.auditStepCalls - rest0.auditStepCalls, 0);
+
+  h.dispose();
 });
 
 test('③ non-fixed text width change (text wrapping height + flex sibling squeeze) and structure changes go through real updateDelta, match Clean Full and baseline LK2 <=0.05px', async (t) => {

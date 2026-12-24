@@ -185,21 +185,36 @@ export async function runOwnKernelSummary(options = {}) {
     const d1 = ctrl.kernelCounterDelta(c0);
     ctrl.setL1Enabled(true);
 
-    // Negative control 2: drop fixed width constraint on hand-1 cost node
+    // Negative control 2: drop fixed width constraint on hand-1 cost node via PUBLIC API only.
     page.applyLayoutPatch({ setNodeStyles: [{ componentKey: 'hand-1', nodeId: 'costText', style: { width: 'auto', whiteSpace: 'normal' } }] });
-    ctrl.tree.nodeMeta.get('hand-1::costText').l1Eligible = false;
     const c1 = ctrl.getKernelCounters();
-    page.updateSlot('hand-1', 'cost', '8');
+    const resB = page.updateSlot('hand-1', 'cost', '8');
     const d2 = ctrl.kernelCounterDelta(c1);
+    const cleanAfterB = ctrl.computeKernelBoxReport().kernelVsCleanFull;
+
+    // Restore fixed width + nowrap via PUBLIC API only -> L1 recovers.
+    page.applyLayoutPatch({ setNodeStyles: [{ componentKey: 'hand-1', nodeId: 'costText', style: { width: '24px', whiteSpace: 'nowrap' } }] });
+    const cRestore0 = ctrl.getKernelCounters();
+    const resRestored = page.updateSlot('hand-1', 'cost', '7');
+    const dRestore = ctrl.kernelCounterDelta(cRestore0);
 
     summary.negativeControls = {
       l1Disabled: { jsUpdateDeltaDelta: d1.updateDeltaCalls, wasmAuditStepDelta: d1.auditStepCalls },
-      widthConstraintRemoved: { jsUpdateDeltaDelta: d2.updateDeltaCalls, wasmAuditStepDelta: d2.auditStepCalls },
+      widthConstraintRemoved: {
+        tier: resB.tier,
+        kernelRoute: resB.kernelRoute,
+        jsUpdateDeltaDelta: d2.updateDeltaCalls,
+        wasmAuditStepDelta: d2.auditStepCalls,
+        wasmAuditStepDeltaOnlyDelta: d2.auditStepDeltaCalls,
+        cleanFullMaxErrPx: cleanAfterB.maxAbsDiffPx,
+        cleanFullOk: cleanAfterB.ok,
+      },
+      widthConstraintRestored: {
+        tier: resRestored.tier,
+        jsUpdateDeltaDelta: dRestore.updateDeltaCalls,
+        wasmAuditStepDelta: dRestore.auditStepCalls,
+      },
     };
-
-    // Restore hand-1 fixed-width isolation after negative control 2 so it returns to clean L1 eligibility.
-    page.applyLayoutPatch({ setNodeStyles: [{ componentKey: 'hand-1', nodeId: 'costText', style: { width: '24px', whiteSpace: 'nowrap' } }] });
-    ctrl.tree.nodeMeta.get('hand-1::costText').l1Eligible = true;
   }
 
   // 3) Non-fixed text width / wrap + flex squeeze + structure
@@ -316,9 +331,9 @@ export async function runOwnKernelSummary(options = {}) {
       random100FinalMaxErrPx: lk2FinalMax,
     };
 
-    const freeBefore = ctrl.bridge.counters.auditSessionFreeCalls;
-    page.disposeOwnKernel ? page.disposeOwnKernel() : ctrl.dispose();
-    const freeAfter = ctrl.bridge.counters.auditSessionFreeCalls;
+    const freeBefore = ctrl.bridge.snapshotCounters().auditSessionFreeCalls;
+    ctrl.dispose();
+    const freeAfter = ctrl.bridge.snapshotCounters().auditSessionFreeCalls;
     summary.disposeCleanup = {
       sessionDisposed: Boolean(ctrl.bridge.session._disposed),
       auditSessionFreeCallsDelta: freeAfter - freeBefore,
@@ -334,6 +349,14 @@ export async function runOwnKernelSummary(options = {}) {
     && summary.negativeControls.l1Disabled.jsUpdateDeltaDelta > 0
     && summary.negativeControls.l1Disabled.wasmAuditStepDelta > 0
     && summary.negativeControls.widthConstraintRemoved.jsUpdateDeltaDelta > 0
+    && summary.negativeControls.widthConstraintRemoved.wasmAuditStepDelta > 0
+    && summary.negativeControls.widthConstraintRemoved.wasmAuditStepDeltaOnlyDelta > 0
+    && summary.negativeControls.widthConstraintRemoved.tier === 2
+    && summary.negativeControls.widthConstraintRemoved.cleanFullOk
+    && summary.negativeControls.widthConstraintRemoved.cleanFullMaxErrPx <= 0.05
+    && summary.negativeControls.widthConstraintRestored.tier === 1
+    && summary.negativeControls.widthConstraintRestored.jsUpdateDeltaDelta === 0
+    && summary.negativeControls.widthConstraintRestored.wasmAuditStepDelta === 0
     && summary.l2NonFixedAndStructure.textWrapHeightAfterPx > summary.l2NonFixedAndStructure.textWrapHeightBeforePx
     && summary.l2NonFixedAndStructure.siblingYAfterPx > summary.l2NonFixedAndStructure.siblingYBeforePx
     && summary.l2NonFixedAndStructure.l2UpdateDeltaDelta > 0

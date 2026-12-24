@@ -18,6 +18,13 @@ test('tools/mountir node-only own-kernel summary runs pure Node WebAssembly and 
   assert.ok(summary.negativeControls.l1Disabled.jsUpdateDeltaDelta > 0);
   assert.ok(summary.negativeControls.l1Disabled.wasmAuditStepDelta > 0);
   assert.ok(summary.negativeControls.widthConstraintRemoved.jsUpdateDeltaDelta > 0);
+  assert.ok(summary.negativeControls.widthConstraintRemoved.wasmAuditStepDelta > 0);
+  assert.ok(summary.negativeControls.widthConstraintRemoved.wasmAuditStepDeltaOnlyDelta > 0);
+  assert.equal(summary.negativeControls.widthConstraintRemoved.tier, 2);
+  assert.equal(summary.negativeControls.widthConstraintRemoved.cleanFullOk, true);
+  assert.ok(summary.negativeControls.widthConstraintRemoved.cleanFullMaxErrPx <= 0.05);
+  assert.equal(summary.negativeControls.widthConstraintRestored.tier, 1);
+  assert.equal(summary.negativeControls.widthConstraintRestored.jsUpdateDeltaDelta, 0);
   assert.ok(summary.l2NonFixedAndStructure.textWrapHeightAfterPx > summary.l2NonFixedAndStructure.textWrapHeightBeforePx);
   assert.equal(summary.random100StepSequence.steps, 100);
   assert.equal(summary.random100StepSequence.l1KernelCallMax, 0);

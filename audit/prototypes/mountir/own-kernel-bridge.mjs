@@ -717,10 +717,30 @@ export function buildLk2OpsBetweenModels(prevModel, nextModel, textProvider, lk2
   return ops;
 }
 
+const SHARED_SESSION_COUNTER_STATE = new WeakMap();
+let GLOBAL_CLEAN_FULL_SEQ = 1;
+
+function releaseLk2SessionKeys(lk2) {
+  if (!lk2 || typeof lk2.ownedTreeKeys !== 'function' || typeof lk2.releaseTreeKey !== 'function') return 0;
+  const keys = Array.from(lk2.ownedTreeKeys());
+  let released = 0;
+  for (const key of keys) {
+    try {
+      lk2.releaseTreeKey(key, { reset: true });
+    } catch {
+      try { lk2.releaseTreeKey(key, { reset: false }); } catch { /* already released */ }
+    }
+    if (!lk2.ownedTreeKeys().includes(key)) released += 1;
+  }
+  return released;
+}
+
 export class MountIRKernelBridge {
-  constructor({ session, exports: rawExports, sessionOptions, textProvider, textProviderOptions, viewport, baselineWasmBytes, baselineSession, baselineModule, componentExpander } = {}) {
+  constructor({ session, exports: rawExports, sessionOptions, textProvider, textProviderOptions, viewport, baselineWasmBytes, baselineSession, baselineModule, componentExpander, ownsSession } = {}) {
     if (!session && !rawExports) throw new TypeError('MountIRKernelBridge requires session or kernel exports');
     this.session = session;
+    this.ownsSession = ownsSession !== undefined ? Boolean(ownsSession) : !session;
+    this._ownedTreeKeys = new Set();
     this.textProvider = textProvider || createTextMeasurementProvider({ mode: 'synthetic' });
     this.textProviderOptions = textProviderOptions || null;
     this.componentExpander = componentExpander || null;
@@ -759,10 +779,11 @@ export class MountIRKernelBridge {
 
   static async create(options = {}) {
     const wasmSource = options.wasmBytes || options.wasmSource || options.exports;
-    if (!wasmSource) throw new TypeError('MountIRKernelBridge.create requires options.wasmBytes (Uint8Array/ArrayBuffer) or wasm exports');
+    if (!wasmSource && !options.session) throw new TypeError('MountIRKernelBridge.create requires options.wasmBytes (Uint8Array/ArrayBuffer), wasm exports, or options.session');
     let textProvider = options.textProvider || null;
     if (!textProvider && options.textProviderOptions) textProvider = await createTextMeasurementProvider(options.textProviderOptions);
     const session = options.session || await createAuditKernelSession(wasmSource, options.sessionOptions || {});
+    const ownsSession = options.ownsSession !== undefined ? Boolean(options.ownsSession) : !options.session;
     let baselineModule = options.baselineModule || null;
     if (!baselineModule && options.baselineWasmBytes) baselineModule = await WebAssembly.compile(options.baselineWasmBytes);
     const bridge = new MountIRKernelBridge({
@@ -774,47 +795,55 @@ export class MountIRKernelBridge {
       baselineModule,
       baselineSession: options.baselineSession,
       componentExpander: options.componentExpander || null,
+      ownsSession,
     });
     return bridge;
   }
 
   _installAuditStepProxy() {
     if (this._auditStepProxyInstalled || !this.session || !this.session.exports) return;
-    if (this.session.__m78JsMethodsWrapped) {
-      this._auditStepProxyInstalled = true;
-      return;
-    }
     const sess = this.session;
-    const origMountTree = sess.mountTree.bind(sess);
-    const origUpdateDelta = sess.updateDelta.bind(sess);
-    sess.mountTree = (...args) => {
-      this.counters.mountTreeCalls += 1;
-      return origMountTree(...args);
-    };
-    sess.updateDelta = (...args) => {
-      this.counters.updateDeltaCalls += 1;
-      return origUpdateDelta(...args);
-    };
-    Object.defineProperty(sess, '__m78JsMethodsWrapped', { value: true, enumerable: false });
+    let shared = SHARED_SESSION_COUNTER_STATE.get(sess);
+    if (!shared) {
+      const targets = new Set();
+      const bump = (field, delta = 1) => { for (const c of targets) c[field] += delta; };
+      const bumpKind = (kind) => {
+        for (const c of targets) {
+          c.auditStepCalls += 1;
+          if (kind === 0) c.auditStepFullCalls += 1;
+          else if (kind === 1) c.auditStepDeltaCalls += 1;
+        }
+      };
+      const origMountTree = sess.mountTree.bind(sess);
+      const origUpdateDelta = sess.updateDelta.bind(sess);
+      sess.mountTree = (...args) => {
+        bump('mountTreeCalls');
+        return origMountTree(...args);
+      };
+      sess.updateDelta = (...args) => {
+        bump('updateDeltaCalls');
+        return origUpdateDelta(...args);
+      };
 
-    const origExports = sess.exports;
-    const origStep = origExports.audit_step;
-    const origFree = origExports.audit_session_free;
-    if (typeof origStep === 'function') {
-      this.session.exports = {
+      const origExports = sess.exports;
+      const origStep = origExports.audit_step;
+      const origFree = origExports.audit_session_free;
+      sess.exports = {
         ...origExports,
-        audit_step: (...args) => {
-          this.counters.auditStepCalls += 1;
-          if (args[1] === 0) this.counters.auditStepFullCalls += 1;
-          else if (args[1] === 1) this.counters.auditStepDeltaCalls += 1;
+        audit_step: typeof origStep === 'function' ? (...args) => {
+          bumpKind(args[1]);
           return origStep.apply(origExports, args);
-        },
+        } : origStep,
         audit_session_free: typeof origFree === 'function' ? (...args) => {
-          this.counters.auditSessionFreeCalls += 1;
+          bump('auditSessionFreeCalls');
           return origFree.apply(origExports, args);
         } : origFree,
       };
+      shared = { targets };
+      SHARED_SESSION_COUNTER_STATE.set(sess, shared);
     }
+    shared.targets.add(this.counters);
+    this._sharedCounterTargets = shared.targets;
     this._auditStepProxyInstalled = true;
   }
 
@@ -874,6 +903,7 @@ export class MountIRKernelBridge {
     if (res.status !== AUDIT_STATUS_OK) this.counters.nonOkResultCount += 1;
     if (res.status === AUDIT_STATUS_OK) {
       this._trees.set(treeKey, { model: cloneModel(model), descriptor, kind: 'mount' });
+      this._ownedTreeKeys.add(treeKey);
     }
     const out = this._wrapResult(res, model, 'full', { descriptor });
     this._lastResults.set(treeKey, out);
@@ -908,6 +938,7 @@ export class MountIRKernelBridge {
       const res = this.session.mountTree(treeKey, descriptor);
       if (res.status !== AUDIT_STATUS_OK) this.counters.nonOkResultCount += 1;
       this._trees.set(treeKey, { model: cloneModel(nextModel), descriptor, kind: 'mount' });
+      this._ownedTreeKeys.add(treeKey);
       inputKind = 'full';
       const out = this._wrapResult(res, nextModel, 'full', { patch, appliedKernelPatch: kernelPatch, descriptor });
       out.kernelPatchKind = inputKind;
@@ -922,6 +953,7 @@ export class MountIRKernelBridge {
 
     if (res.status === AUDIT_STATUS_OK || res.resyncRecovered) {
       this._trees.set(treeKey, { model: cloneModel(nextModel), descriptor: modelToMountDescriptor(nextModel, this.textProvider), kind: 'delta' });
+      this._ownedTreeKeys.add(treeKey);
     }
     const out = this._wrapResult(res, nextModel, 'delta', { patch, appliedKernelPatch: kernelPatch, prevModel: rec.model });
     out.kernelPatchKind = res.kind || 'delta';
@@ -931,13 +963,16 @@ export class MountIRKernelBridge {
 
   cleanFull(treeKey, componentsOrDescriptor, options = {}) {
     this._assertAlive();
-    const cleanKey = `${String(treeKey)}::cleanfull::${this.counters.cleanFullMountCalls + 1}`;
-    const vp = options.viewport || (isPlainObject(componentsOrDescriptor) && componentsOrDescriptor.viewport) || (this._trees.get(treeKey) ? this._trees.get(treeKey).model.viewport : this.defaultViewport);
-    const model = this._toLayoutModel(componentsOrDescriptor, vp);
+    const cleanKey = `${String(treeKey)}::cleanfull::${GLOBAL_CLEAN_FULL_SEQ++}`;
+    const rec = this._trees.get(treeKey);
+    const vp = options.viewport || (isPlainObject(componentsOrDescriptor) && componentsOrDescriptor.viewport) || (rec ? rec.model.viewport : this.defaultViewport);
+    const modelInput = componentsOrDescriptor !== undefined && componentsOrDescriptor !== null
+      ? componentsOrDescriptor
+      : (rec ? rec.model : undefined);
+    const model = this._toLayoutModel(modelInput, vp);
     const descriptor = modelToMountDescriptor(model, this.textProvider);
     this.counters.cleanFullMountCalls += 1;
     const res = this.session.mountTree(cleanKey, descriptor);
-    this.counters.disposeTreeCalls += 1;
     this.session.dispose(cleanKey);
     const out = this._wrapResult(res, model, 'clean-full', { cleanTreeKey: cleanKey, descriptor, disposedAfter: true });
     this._cleanTrees.set(treeKey, out);
@@ -947,7 +982,10 @@ export class MountIRKernelBridge {
   compareWithCleanFull(treeKey, componentsOrDescriptor, options = {}) {
     const current = options.actualResult || this._lastResults.get(treeKey);
     if (!current) throw new Error(`compareWithCleanFull: no cached layout result for treeKey '${String(treeKey)}'`);
-    const modelInput = componentsOrDescriptor || current.model;
+    const rec = this._trees.get(treeKey);
+    const modelInput = componentsOrDescriptor !== undefined && componentsOrDescriptor !== null
+      ? componentsOrDescriptor
+      : (rec ? rec.model : current.model);
     const clean = this.cleanFull(treeKey, modelInput, options);
     const mode = options.mode || 'rect';
     const cmp = compareRectMaps(current.rects, clean.rects, options.tolerancePx || DEFAULT_TOLERANCE_PX, mode);
@@ -967,19 +1005,36 @@ export class MountIRKernelBridge {
     this.counters.disposeTreeCalls += 1;
     this._lastResults.delete(treeKey);
     this._trees.delete(treeKey);
+    this._ownedTreeKeys.delete(treeKey);
     if (this._disposed) return false;
     return this.session.dispose(treeKey);
   }
 
   disposeAll() {
     this.counters.disposeAllCalls += 1;
+    const ownedKeys = Array.from(this._ownedTreeKeys);
+    this._ownedTreeKeys.clear();
     this._trees.clear();
     this._lastResults.clear();
     this._cleanTrees.clear();
     if (this._disposed) return;
-    if (this.session && typeof this.session.disposeAll === 'function') this.session.disposeAll();
-    else if (this.session && typeof this.session.dispose === 'function') this.session.dispose();
     this._disposed = true;
+    try {
+      if (!this.session) return;
+      if (this.ownsSession) {
+        if (typeof this.session.disposeAll === 'function') this.session.disposeAll();
+        else if (typeof this.session.dispose === 'function') this.session.dispose();
+      } else {
+        for (const key of ownedKeys) {
+          try { this.session.dispose(key); } catch { /* tree already disposed */ }
+        }
+      }
+    } finally {
+      if (this._sharedCounterTargets) {
+        this._sharedCounterTargets.delete(this.counters);
+        this._sharedCounterTargets = null;
+      }
+    }
   }
 
   snapshotCounters() {
@@ -987,8 +1042,9 @@ export class MountIRKernelBridge {
   }
 
   counterDelta(before) {
+    const now = this.snapshotCounters();
     const out = {};
-    for (const k of Object.keys(this.counters)) out[k] = this.counters[k] - (before[k] || 0);
+    for (const k of Object.keys(now)) out[k] = now[k] - (before[k] || 0);
     return out;
   }
 
@@ -1100,12 +1156,17 @@ export class MountIRKernelBridge {
     return map;
   }
 
+  releaseBaselineSession(lk2) {
+    return releaseLk2SessionKeys(lk2);
+  }
+
   async compareOwnFullWithLk2(descriptorOrResult, options = {}) {
     let descriptor;
     if (descriptorOrResult.descriptor && Array.isArray(descriptorOrResult.descriptor.nodes)) descriptor = descriptorOrResult.descriptor;
     else if (descriptorOrResult.model) descriptor = modelToMountDescriptor(descriptorOrResult.model, this.textProvider);
     else descriptor = descriptorOrResult;
     const lk2 = options.lk2Session || await this.createBaselineSession({ poolSize: 2 });
+    let result = null;
     try {
       const tk = options.treeKey || lk2.poolKeys.find((k) => lk2.ownedTreeKeys().includes(k)) || lk2.activeTreeKey;
       this.counters.lk2SendFullCalls += 1;
@@ -1116,7 +1177,7 @@ export class MountIRKernelBridge {
       const ownMap = descriptorOrResult.rects instanceof Map ? descriptorOrResult.rects : soaToRectMap(descriptorOrResult.boxesSoA, descriptorOrResult.boxCount);
       const rectCmp = compareRectMaps(ownMap, lk2Map, options.tolerancePx || DEFAULT_TOLERANCE_PX, options.mode || 'rect');
       const contentCmp = compareRectMaps(ownMap, lk2Map, options.tolerancePx || DEFAULT_TOLERANCE_PX, 'content');
-      return {
+      result = {
         ok: rectCmp.ok,
         maxAbsDiffPx: rectCmp.maxAbsDiffPx,
         contentMaxAbsDiffPx: contentCmp.maxAbsDiffPx,
@@ -1130,10 +1191,10 @@ export class MountIRKernelBridge {
         lk2TreeKey: tk,
       };
     } finally {
-      if (lk2 !== options.lk2Session && lk2 && typeof lk2.dispose === 'function') {
-        try { lk2.dispose(); } catch { /* noop */ }
-      }
+      if (lk2 !== options.lk2Session) releaseLk2SessionKeys(lk2);
     }
+    result.lk2OwnedKeysAfterRelease = lk2.ownedTreeKeys().length;
+    return result;
   }
 
   /** Compares L2 own-kernel incremental delta against Clean Full and baseline LK2 delta. */
@@ -1141,6 +1202,7 @@ export class MountIRKernelBridge {
     const beforeModel = options.baseModel ? buildLayoutModel(options.baseModel, { textProvider: this.textProvider }) : this.getTreeModel(treeKey);
     const ownRes = this.layoutDelta(treeKey, patch);
     const lk2 = options.lk2Session || await this.createBaselineSession({ poolSize: 2 });
+    let result = null;
     try {
       const tk = options.lk2TreeKey || lk2.poolKeys.find((k) => lk2.ownedTreeKeys().includes(k)) || lk2.activeTreeKey;
       const beforeDesc = modelToMountDescriptor(beforeModel, this.textProvider);
@@ -1163,7 +1225,7 @@ export class MountIRKernelBridge {
       const cmpDeltaVsCleanOwn = compareRectMaps(ownRes.rects, cleanOwn.rects, options.tolerancePx || DEFAULT_TOLERANCE_PX);
       const cmpOwnVsLk2 = compareRectMaps(ownRes.rects, lk2Map, options.tolerancePx || DEFAULT_TOLERANCE_PX);
       const cmpCleanOwnVsLk2 = compareRectMaps(cleanOwn.rects, lk2Map, options.tolerancePx || DEFAULT_TOLERANCE_PX);
-      return {
+      result = {
         ok: cmpDeltaVsCleanOwn.ok && cmpOwnVsLk2.ok,
         ownDeltaResult: ownRes,
         ownDeltaKind: ownRes.kind,
@@ -1176,10 +1238,10 @@ export class MountIRKernelBridge {
         lk2Boxes: lk2Map,
       };
     } finally {
-      if (lk2 !== options.lk2Session && lk2 && typeof lk2.dispose === 'function') {
-        try { lk2.dispose(); } catch { /* noop */ }
-      }
+      if (lk2 !== options.lk2Session) releaseLk2SessionKeys(lk2);
     }
+    result.lk2OwnedKeysAfterRelease = lk2.ownedTreeKeys().length;
+    return result;
   }
 }
 

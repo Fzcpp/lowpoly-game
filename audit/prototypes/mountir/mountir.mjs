@@ -1201,6 +1201,7 @@ export function createMountIRPageApi(options = {}) {
       baselineWasmBytes: options.baselineWasmBytes,
       textProvider: options.textProvider,
       textProviderOptions: options.textProvider ? undefined : tpOpts,
+      ownsSession: options.ownsSession,
       options: options.ownKernelOptions || {},
     }).then((ctrl) => {
       apiState.ownKernelController = ctrl;
@@ -1216,6 +1217,7 @@ export function createMountIRPageApi(options = {}) {
       drawPlan: null,
       glyphMetrics,
       viewport: { width: cssWidth, height: cssHeight, dpr: 1 },
+      ownsSession: options.ownsSession,
       options: options.ownKernelOptions || {},
     });
     apiState.ownKernelController = ctrl;
@@ -1246,8 +1248,15 @@ export function createMountIRPageApi(options = {}) {
     applyLayoutPatch,
     get ownKernelController() { return apiState.ownKernelController; },
     getKernelCounters: () => (apiState.ownKernelController ? apiState.ownKernelController.getKernelCounters() : null),
+    kernelCounterDelta: (before) => (apiState.ownKernelController ? apiState.ownKernelController.kernelCounterDelta(before) : null),
     computeKernelBoxReport: () => (apiState.ownKernelController ? apiState.ownKernelController.computeKernelBoxReport() : null),
     setL1Enabled: (flag) => { if (apiState.ownKernelController) apiState.ownKernelController.setL1Enabled(flag); },
+    dispose: () => {
+      if (apiState.ownKernelController) {
+        apiState.ownKernelController.dispose();
+        apiState.ownKernelController = null;
+      }
+    },
     updateSlot: (handleOrKey, slotName, value) => updateSlot(resolveHandle(handleOrKey), slotName, value),
     resolveHandle,
     runColdMountScenario,
