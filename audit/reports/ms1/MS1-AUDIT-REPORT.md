@@ -10,10 +10,10 @@
 | --- | --- | --- | --- |
 | 闸 1 | 独立自包含与运行时零 node: 导入 | pass | 运行时 src/ 扫描 83 个文件，真实 node: 导入 **0** 处；git ls-files 中 target/ **0** 个、字体二进制 **0** 个 |
 | 闸 2 | 自有 Rust 内核与自有字体 shaping | pending-m71 | M71 自有布局内核 wasm=缺失、session.mjs=缺失；M72 字体 shaper wasm=缺失 |
-| 闸 3 | 端到端组装真实数据流（场景 A–D，纯 Node） | pass | 场景 A/B/C/D 通过：✓ / ✓ / ✓ / ✓ |
+| 闸 3 | 端到端组装真实数据流（场景 A–D，纯 Node） | pass | L2 模式 **real-lk2**；场景 A/B/C/D 通过：✓ / ✓ / ✓ / ✓ |
 | 闸 4 | 像素与行为已合入证据汇总 | evidence-collected-with-scope-limits | pixel-gates=collected、divergences=collected、golden-selftest=collected；注意 DPR2 irOriginal.irVsOld 未过内部增强门（详见 4.1 与闸 5） |
 | 闸 5 | 已知留门与未达标项清单 | open-items-documented | M34 windowValid 实际值 = **false**；已知未达标项 7 项；待正式浏览器窗清单 7 项 |
-| 闸 6 | Git 卫生（audit/ 与 audit-lab/ 无意外未跟踪垃圾） | pass | git status（-uall）变更/未跟踪文件共 9 个，M73 范围内 9 个，范围外意外文件 **0** 个 |
+| 闸 6 | Git 卫生（audit/ 与 audit-lab/ 无意外未跟踪垃圾） | pass | git status（-uall）变更/未跟踪文件共 4 个，M73 范围内 4 个，范围外意外文件 **0** 个 |
 
 ## 闸 1：独立自包含与运行时 `node:` 导入核查
 
@@ -27,16 +27,26 @@
 
 ## 闸 2：自有 Rust 布局内核（M71）与字体 Shaper（M72）
 
-当前状态：**pending-m71**（M71 尚未合入当前 checkout，按任务书如实标 pending-m71，测试 t.skip）
+当前状态：**pending-m71**（缺失组件：m71-layout-kernel, m72-font-shaper）
 
 | 组件 | crate 目录 | Cargo.toml | dist wasm | JS 绑定/入口 | 测试文件数 |
 | --- | --- | --- | --- | --- | --- |
 | audit-layout-kernel (M71) | 无 | 无 | 缺失 | 缺失 | 0 |
 | audit-font-shaper (M72) | 无 | 无 | 缺失 | 缺失 | 0 |
 
-- 条件测试补跑说明：`test/ms1/rust-kernel-integration.test.mjs` 已按真实 `session.mjs` 导出协议（`createAuditKernelSession` → `mountTree(treeKey, descriptor)` / `updateDelta(treeKey, patch)` / `dispose(treeKey)`，处理 `needsFull`/`status` 触发 `mountTree` 重建）实现。当前因文件不存在 `t.skip('M71 own Rust kernel not merged yet in this checkout')`。**待 M71 合入后由 Chief 在主工作树运行 `cd audit && AUDIT_TYPORA_ROOT=<typora-wt-audit路径> node --test test/ms1/rust-kernel-integration.test.mjs` 补跑**。严禁伪造 wasm。
+### 2.1 各测试文件实测结果（逐文件独立 node --test 运行）
+
+| 测试文件 | 已执行 | exitCode | tests | pass | fail | skipped | 文件级结论 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| — | false | — | — | — | — | — | 当前 checkout 无已合入的 M71/M72 测试可跑 |
+
+汇总：执行文件 0 个，tests=0，pass=0，fail=0，skipped=0。闸 2 status 严格由组件存在性与上述测试 exitCode 共同决定（全部齐备且 exitCode 全为 0 → pass；测试非 0 → fail；只缺 M71 → pending-m71；只缺 M72 → pending-m72）。
+
+- 条件测试补跑说明：`test/ms1/rust-kernel-integration.test.mjs` 已按真实 `session.mjs` 导出协议（`createAuditKernelSession` → `mountTree(treeKey, descriptor)` / `updateDelta(treeKey, patch)` / `dispose(treeKey)`，处理 `needsFull`/`status` 触发 `mountTree` 重建）实现；基线 `src/lk2/session.mjs` 每个 poolKey 在使用前先检查 `ownedTreeKeys()` 并按需 `acquireTreeKey(key)`。M71 未合入时该测试 `t.skip('M71 own Rust kernel not merged yet in this checkout')`。**待 M71 合入后由 Chief 在主工作树运行 `cd audit && AUDIT_TYPORA_ROOT=<typora-wt-audit路径> node --test test/ms1/rust-kernel-integration.test.mjs` 补跑**。严禁伪造 wasm。
 
 ## 闸 3：端到端组装真实数据流（纯 Node）
+
+L2 运行模式：**real-lk2**（l2Bridge 挂载=true；real-lk2 为真实 LK2 wasm + M48 bridge，fallback-stub 为无外部 typora wasm 时的优雅回退）。
 
 ### 1) AIR1 包校验与装载 + 场景组装与 draw plan
 
@@ -56,6 +66,7 @@
 | 对照：5 次含 class（稀有度/选中态）+ 文本变化的 innerHTML | 5 | **1** | 4 | 0.20 | 2/18 | 含 class 状态变化（非纯文本短路）：合并后走槽 patch（path=slot-patch），只提交最后一次选中的 class+text（2 次槽写），最终 DOM 包含最后一次文本=true |
 
 > 口径说明【代码实证】：`classifyFragmentUpdate` 在同骨架 class+text 变化时同样返回 `patch-slots`（而非 `planReconcile`）；纯文本差异与含 class 状态差异在上面分别标注，没有混为一谈。
+> 模板选择说明：胶水层在 `classifyFragmentUpdate` 中选择单动态 class 槽模板（`class="${cls}"`），只是为了显式确定走 `patch-slots` 还是 `keyed-reconcile` 分支；模块内 `matchesPartsPattern` 本身支持多 slot 分段匹配（多动态 class 槽同样返回 `patch-slots`），场景 A 结论与该模板选择无关。
 
 ### 3) 场景 B：L1 HUD 定宽数值槽更新（计时器 + 圣水共 600 次）
 
@@ -67,8 +78,8 @@
 | mock WebGL2 真实 bufferSubData 调用次数 / 上传字节 | 305 次 / **30480 B**（单次最大 256 B） | 仅上传脏字节区间 |
 | pipeline 统计 uploadedBytes 增量 | 30480 B（与 mock GL 记录完全一致=true） | — |
 | 增量上传总字节 / 每帧全量重传实例池基线（4096B × 600） | **1.2402%**（基线 2457600 B） | 远小于 100%（实测 <5%） |
-| 纯 L1 槽更新 K=100 同同步任务批摊薄均摊耗时 | **0.01162 ms/次**（批中位数折算 0.01123 ms） | M1 单槽 JS ≤0.05 ms（Node 内数据流口径，非浏览器正式窗【未证实待验】） |
-| 含 M53 text-pack 字形打包 + uploader staging 写入的管线 L1 路径均摊 | 0.41515 ms/次（K=100，20 批共 830.30 ms） | 如实列出，与纯 M20 槽更新分开 |
+| 纯 L1 槽更新 K=100 同同步任务批摊薄均摊耗时 | **0.01171 ms/次**（批中位数折算 0.01134 ms） | M1 单槽 JS ≤0.05 ms（Node 内数据流口径，非浏览器正式窗【未证实待验】） |
+| 含 M53 text-pack 字形打包 + uploader staging 写入的管线 L1 路径均摊 | 0.43605 ms/次（K=100，20 批共 872.11 ms） | 如实列出，与纯 M20 槽更新分开 |
 | M68 evaluateM1Gates 对 HUD L1 三项子集判定 | gateSubsetPass=true（passed 3/3，partial=true） | kernel-step / measureText / slotJsMs 按数值容差判定 |
 
 > Timer 精度说明：Node v20+ performance.now() 实际分辨率约 1us (0.001ms)，此处 timerResolutionMs 取保守 0.001ms；纯 L1 槽更新路径为 runtime.updateTextSlot（M20 定宽隔离槽 SET_F32/SET_U32 + content 字符串驻留表），管线级路径另含 M53 text-pack 字形实例打包与 uploader staging 写入（不含 GL flush）。measureBatchLoop 固定写同值会触发 same-value 短路，仅作探针记录不作均摊依据。
@@ -149,7 +160,7 @@
 | M34 c8b2f04 干净窗四块切屏基线 windowValid=false | `reports/baseline/c8b2f04-four-blocks.json` | `{"windowValid":false,"status":"invalid-windows-reference-only","formalAttemptsExecuted":2,"formalAttemptsWindowValidTrue":0,"coldDeckFrameMsRefMedian":76.85,"coldBattleFrameMsRefMedian":54.5,"steadyDeckFrameMsRefMedian":29.65,"steadyBattleFrameMsRefMedian":31.25,"attempt1FailedChecks":["probesPass","postWindowProbeWithin25Pct","postDriftWithinThreshold","allLoadsOk"],"attempt2FailedChecks":["probesPass","postWindowProbeWithin25Pct","postDriftWithinThreshold"]}` | 四块切屏不能引用当前 c8b2f04 实测作为干净基线，仍只能标历史 eb90fb9 参照并注明待重测 |
 | MS1 组装管线冷挂载正式窗与真实浏览器 L1/滚动/innerHTML 帧时序未达标/未测 | `reports/baseline/c8b2f04-four-blocks.json` | `{"status":"not-measured-in-formal-browser-window"}` | 纯 Node 数据流指标不能替代点击到完整上屏总墙钟 row.t / syncMs / frameMs 双口径 |
 | 自有 Rust 内核（M71）未合入当前 checkout | `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm` | `{"status":"pending-m71","wasmPresent":false,"sessionPresent":false}` | M71 条件测试 test/ms1/rust-kernel-integration.test.mjs 按设计 skip；需待 M71 合入后由 Chief 在主工作树补跑 |
-| 自有字体 shaping crate（M72）未合入当前 Tower checkout | `crates/audit-font-shaper/dist/audit_font_shaper.wasm` | `{"status":"missing-in-this-checkout","wasmPresent":false}` | 闸 2 如实标 pending-m71/未合入，不借用相邻内层 git 仓产物冒充本分支已合入 |
+| 自有字体 shaping crate（M72）未合入当前 checkout | `crates/audit-font-shaper/dist/audit_font_shaper.wasm` | `{"status":"missing-in-this-checkout","wasmPresent":false}` | 闸 2 如实标明缺少 M72（pending-m72 或 pending-m71），不借用相邻内层 git 仓产物冒充本分支已合入 |
 | M47 像素门为纯矢量夹具（无文本节点，ink/inkMass 为 notApplicable），非 MS1 组装场景像素达标证据 | `reports/pixel-gates/pixel-gates-results.json` | `{"fixtureScope":"vector-only fixture"}` | 组装管线的文本、真实游戏 DOM 与多场景像素对拍仍待浏览器窗完成 |
 | M33 8 组分歧中 6 组 confirmed、2 组在 pageChecks 下未复现，且 typora 仅通过 41/93（Chrome 通过 93/93） | `reports/divergences/results.json` | `{"status":"divergences-known-not-fixed-by-ms1-harness"}` | M33 证明分歧存在与 Chrome 原生行为基线，不代表 typora 已修复这些分歧 |
 | pixel-gates dpr2 irOriginal.irVsOld 未通过内部停稳门（delta>4 / maxDelta 超标） | `reports/pixel-gates/pixel-gates-results.json` | `{"dpr":"dpr2","arm":"irOriginal","deltaGt4":24331,"maxDelta":215,"diffPixels":29685,"pass":false}` | 原版未对齐模板臂在 DPR2 存在像素级偏移；对齐模板臂 irAlignedTemplate 在 DPR1/DPR2 达到内部 delta>4=0 / maxDelta=0 |
@@ -210,17 +221,12 @@
 ## 闸 6：Git 卫生
 
 - 检查范围：git status --short -uall 下 audit/ 与 audit-lab/（gitStatusAvailable=true）。
-- 变更/未跟踪文件总数：9，其中属于 M73 scope（tools/ms1、test/ms1、reports/ms1）的文件：**9**，范围外意外文件：**0**。
+- 变更/未跟踪文件总数：4，其中属于 M73 scope（tools/ms1、test/ms1、reports/ms1）的文件：**4**，范围外意外文件：**0**。
 - M73 范围文件清单：
-  - `??` audit/reports/ms1/MS1-AUDIT-REPORT.md
-  - `??` audit/reports/ms1/ms1-audit-results.json
-  - `??` audit/test/ms1/integration-assembly.test.mjs
-  - `??` audit/test/ms1/rust-kernel-integration.test.mjs
-  - `??` audit/tools/ms1/mock-gl.mjs
-  - `??` audit/tools/ms1/pipeline.mjs
-  - `??` audit/tools/ms1/run-ms1-audit.mjs
-  - `??` audit/tools/ms1/run-scenarios.mjs
-  - `??` audit/tools/ms1/rust-kernel-adapter.mjs
+  - ` M` audit/test/ms1/integration-assembly.test.mjs
+  - ` M` audit/test/ms1/rust-kernel-integration.test.mjs
+  - ` M` audit/tools/ms1/pipeline.mjs
+  - ` M` audit/tools/ms1/run-ms1-audit.mjs
 
 ---
 

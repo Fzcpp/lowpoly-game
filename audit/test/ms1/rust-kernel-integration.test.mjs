@@ -82,6 +82,7 @@ test('M71 own Rust kernel integration: mountTree/updateDelta block/flex/grid vs 
     treeKeys: scenarios.map((_, i) => `baseline-ms1-cmp:${i}`),
   });
 
+  const scenarioResults = [];
   try {
     for (let i = 0; i < scenarios.length; i += 1) {
       const sc = scenarios[i];
@@ -97,38 +98,52 @@ test('M71 own Rust kernel integration: mountTree/updateDelta block/flex/grid vs 
         assert.ok(Number.isFinite(rect[2]) && Number.isFinite(rect[3]) && rect[2] >= 0 && rect[3] >= 0, `${sc.name}: non-negative finite w/h`);
       }
 
+      let baselineMaxErr = null;
       if (baseline) {
         const lk2 = baseline.session;
-        const fullSummary = lk2.sendFull(toLk2FullPayload(lk2.poolKeys[i], sc));
+        const baselineKey = lk2.poolKeys[i];
+        if (!lk2.ownedTreeKeys().includes(baselineKey)) {
+          lk2.acquireTreeKey(baselineKey);
+        }
+        const fullSummary = lk2.sendFull(toLk2FullPayload(baselineKey, sc));
         assert.equal(fullSummary.status, 0, `${sc.name}: baseline sendFull status=0`);
         const baseBoxes = extractBaselineBoxesMap(lk2, fullSummary);
         const { maxErr, missingId } = maxRectDiff(baseBoxes, ownBoxes);
         assert.equal(missingId, null, `${sc.name}: missing box id ${missingId} in own kernel output`);
         assert.ok(maxErr <= 0.05, `${sc.name}: max box error ${maxErr}px must be <= 0.05px vs baseline`);
+        baselineMaxErr = maxErr;
       } else {
         t.diagnostic(`${sc.name}: baseline layout_kernel.wasm not found; asserted non-zero own kernel boxes only`);
       }
 
-      // Update delta on child width; handle needsFull/status via adapter Full-recovery path
       const childId = sc.nodes[1].id;
       const childKey = `k${childId}`;
       const updatedDescriptor = toOwnKernelDescriptor(sc);
       const deltaRes = adapter.updateDelta(treeKey, {
         nodes: [{ key: childKey, style: { width: '150px', height: sc.nodes[1].style.height || '40px' } }],
       }, updatedDescriptor);
-      if (deltaRes.recoveredViaFull) {
-        assert.ok(adapter.stats.resyncFullRebuilds >= 1);
-      } else {
-        const resAfter = deltaRes.result;
-        assert.equal(resAfter.status, 0, `${sc.name}: updateDelta status`);
-        const afterBoxes = extractOwnBoxesMap(resAfter);
+      assert.equal(deltaRes.result.status, 0, `${sc.name}: updateDelta result status must be 0`);
+      let updatedChildWidth = null;
+      if (!deltaRes.recoveredViaFull) {
+        const afterBoxes = extractOwnBoxesMap(deltaRes.result);
         const targetRect = afterBoxes.get(childId) || afterBoxes.get(childKey);
-        if (targetRect) assert.ok(Math.abs(targetRect[2] - 150) <= 0.05, `${sc.name}: child width updated to ~150px`);
+        assert.ok(targetRect, `${sc.name}: updated child box present after delta`);
+        assert.ok(Math.abs(targetRect[2] - 150) <= 0.05, `${sc.name}: child width updated to ~150px (got ${targetRect[2]})`);
+        updatedChildWidth = targetRect[2];
       }
 
+      scenarioResults.push({
+        kind: sc.kind,
+        name: sc.name,
+        boxCount: ownRes.boxCount,
+        baselineMaxErrPx: baselineMaxErr,
+        updateDeltaRecoveredViaFull: deltaRes.recoveredViaFull,
+        updatedChildWidthPx: updatedChildWidth,
+      });
       adapter.dispose(treeKey);
     }
   } finally {
     adapter.disposeAll();
   }
+  t.diagnostic(`M71 scenario results: ${JSON.stringify(scenarioResults)}`);
 });

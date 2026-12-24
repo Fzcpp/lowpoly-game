@@ -216,3 +216,62 @@ test('Scenario D: M50 idempotent state patches applied via M14 applySlotOps are 
     assert.equal(blocksByteIdentical(a, applyBakedPatchToBlock(p.defaultInstanceBlock, patch)), true);
   }
 });
+
+
+test('geometry-read numeric props (offsetWidth) and scroll/commitUnmergedSequence accounting return finite, real counts', async () => {
+  const p = await createMs1Pipeline({ useRealWasm: false });
+  assert.equal(p.l2Mode, 'fallback-stub');
+  assert.equal(p.snapshotCounters().l2Mode, 'fallback-stub');
+
+  p.applyWrite({ type: 'scroll', scrollTop: 40 });
+  const ow = p.applyWrite({ type: 'geometry-read', prop: 'offsetWidth', index: 0 });
+  assert.equal(typeof ow.value, 'number');
+  assert.ok(Number.isFinite(ow.value), 'offsetWidth value is finite number');
+  assert.ok(Number.isFinite(ow.errorPx), 'offsetWidth errorPx is finite');
+  assert.ok(Number.isFinite(ow.maxErrorPx), 'offsetWidth maxErrorPx is finite');
+  assert.ok(ow.maxErrorPx < 0.01, `offsetWidth value should match scheduler width (got ${ow.value}, err ${ow.maxErrorPx})`);
+  assert.equal(ow.rect.w, ow.value, 'offsetWidth rect view also consistent');
+  const lastScrollLog = p.scrollLog[p.scrollLog.length - 1];
+  assert.ok(Number.isFinite(lastScrollLog.kernelDeltaCalls) && lastScrollLog.kernelDeltaCalls === 0);
+
+  const h = p.buildHandHtml();
+  const h2 = p.buildHandHtml({ nameSuffixes: { 1: '·once' } });
+  const un = p.commitUnmergedSequence([h, h2]);
+  assert.equal(un.writes, 2, 'writes equals input write count');
+  assert.equal(un.commits, 2, 'commits reflects real DOM commits performed by stats.domCommitCalls delta');
+  const unWithSame = p.commitUnmergedSequence([h2]);
+  assert.equal(unWithSame.writes, 1, 'writes equals input array length even when element is noop');
+  assert.equal(unWithSame.nonNoopWrites, 0, 'nonNoopWrites excludes noop entries');
+  assert.equal(unWithSame.commits, 0, 'commits equals real stats.domCommitCalls delta (0 for noop)');
+
+  // In fallback-stub mode all four scenario dataflow invariants still hold with zero fail:
+  const pB = await createMs1Pipeline({ useRealWasm: false });
+  const b = await runScenarioB(() => Promise.resolve(pB));
+  assert.equal(b.l1WritesDelta, 600);
+  assert.equal(b.kernelStepCountDelta, 0);
+  assert.equal(b.layoutDeltaCallsDelta, 0);
+});
+
+test('real LK2 mode negative control: l2Bridge.applyDelta increments kernel counters (skipped only if external baseline wasm absent)', async (t) => {
+  const p = await createMs1Pipeline();
+  if (p.l2Mode !== 'real-lk2') {
+    t.skip('external read-only typora-wt-audit baseline not present');
+    return;
+  }
+  assert.ok(p.l2Bridge, 'l2Bridge must exist in real-lk2 mode');
+  const before = p.snapshotCounters();
+  for (let i = 0; i < 600; i += 1) {
+    p.applyWrite({ type: 'set-hud-text', target: 'timer', text: `${Math.floor((120 - (i % 120)) / 60)}:${String((120 - (i % 120)) % 60).padStart(2, '0')}` });
+  }
+  const mid = p.snapshotCounters();
+  assert.equal(mid.bridgeDeltaRequests - before.bridgeDeltaRequests, 0);
+  assert.equal(mid.bridgeKernelDeltaCalls - before.bridgeKernelDeltaCalls, 0);
+  assert.equal(mid.kernelStepCount - before.kernelStepCount, 0);
+
+  const res = p.l2Bridge.applyDelta(p.cardInstanceIds[0], [{ name: 'cardWidth', value: '146px' }]);
+  const after = p.snapshotCounters();
+  assert.equal(res.ok, true);
+  assert.ok(after.bridgeDeltaRequests - mid.bridgeDeltaRequests >= 1, 'deltaRequests counter increases on real L2 delta');
+  assert.ok(after.bridgeKernelDeltaCalls - mid.bridgeKernelDeltaCalls >= 1, 'bridgeKernelDeltaCalls increases on real L2 delta');
+  assert.ok(after.kernelStepCount - mid.kernelStepCount >= 1, 'wrapped lk2 session kernel step count increases on real delta');
+});

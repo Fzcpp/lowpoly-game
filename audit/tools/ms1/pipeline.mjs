@@ -43,6 +43,7 @@ import { createRuntime } from '../../src/runtime/slots-update.mjs';
 import { absoluteRect, relativeRect, setOffset } from '../../src/runtime/geometry.mjs';
 import { createLk2SessionFromWasm } from '../../src/lk2/session.mjs';
 import { createRecordingGL } from './mock-gl.mjs';
+import { resolveTyporaRoot } from '../m0/paths.mjs';
 
 export const MS1_TOOL_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_AUDIT_DIR = path.resolve(MS1_TOOL_DIR, '..', '..');
@@ -80,12 +81,28 @@ export function createDigitAtlasProvider() {
 }
 
 export function findTyporaWasmPath(options = {}) {
+  const auditDir = path.resolve(options.auditDir || DEFAULT_AUDIT_DIR);
   const candidates = [];
-  if (options.typoraRoot) candidates.push(path.resolve(options.typoraRoot));
-  if (process.env.AUDIT_TYPORA_ROOT) candidates.push(path.resolve(process.env.AUDIT_TYPORA_ROOT));
-  candidates.push(path.resolve(options.auditDir || DEFAULT_AUDIT_DIR, '..', 'typora-wt-audit'));
+  const pushRoot = (root) => {
+    if (root && !candidates.includes(root)) candidates.push(path.resolve(root));
+  };
+  if (options.typoraRoot) pushRoot(path.resolve(options.typoraRoot));
+  try {
+    pushRoot(resolveTyporaRoot(options.typoraRoot || undefined, { auditDir }));
+  } catch {
+    // Fall through to additional filesystem probes (e.g. non-git archive checkout).
+  }
+  if (process.env.AUDIT_TYPORA_ROOT) pushRoot(path.resolve(process.env.AUDIT_TYPORA_ROOT));
+  pushRoot(path.resolve(auditDir, "..", "typora-wt-audit"));
+  let cursor = auditDir;
+  for (let i = 0; i < 10; i += 1) {
+    pushRoot(path.join(cursor, "typora-wt-audit"));
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
   for (const root of candidates) {
-    const wasmPath = path.join(root, 'layout-kernel', 'dist', 'layout_kernel.wasm');
+    const wasmPath = path.join(root, "layout-kernel", "dist", "layout_kernel.wasm");
     if (fs.existsSync(wasmPath) && fs.statSync(wasmPath).isFile()) return wasmPath;
   }
   return null;
@@ -349,6 +366,7 @@ export async function createMs1Pipeline(options = {}) {
     return { width: b.textMetrics.width, advances: b.inline[0].advances, textMetrics: b.textMetrics, fontMetrics: b.fontMetrics };
   };
 
+  const l2Mode = lk2Session ? 'real-lk2' : 'fallback-stub';
   const l2Bridge = lk2Session
     ? createLk2LayoutBridge({
         lk2Session,
@@ -372,6 +390,33 @@ export async function createMs1Pipeline(options = {}) {
   const cardInstanceIds = cardIds.map((_, i) => `hand-card-inst-${i}`);
   const scrollInstanceIds = cardIds.map((_, i) => `scroll-card-inst-${i}`);
 
+  for (let i = 0; i < cardInstanceIds.length; i += 1) {
+    const tpl = {
+      templateId: `ms1-hand-card-l2-${i}`,
+      nodes: [{ tag: 'div', style: { display: 'block', width: '120px', height: '160px' } }],
+      slots: [{ name: 'cardWidth', type: 'style', targetLocalIndex: 0, prop: 'width' }],
+    };
+    const ox = listOrigin.x + i * 128;
+    const oy = listOrigin.y;
+    if (l2Bridge) {
+      l2Bridge.mount(cardInstanceIds[i], tpl, { originX: ox, originY: oy, cbW: 640, cbH: 900 });
+    } else {
+      l2Scheduler.registerInstance({
+        instanceId: cardInstanceIds[i],
+        templateId: tpl.templateId,
+        relativeRects: [0, 0, 120, 160],
+        originX: ox,
+        originY: oy,
+        width: 120,
+        height: 160,
+        cbW: 640,
+        cbH: 900,
+      });
+    }
+  }
+  l2Scheduler.setViewport(640, 900, 16);
+  l2Scheduler.flush('ms1-card-mount-init');
+
   let scrollBridge = null;
   let scrollScheduler = l2Scheduler;
   if (lk2Session) {
@@ -386,7 +431,7 @@ export async function createMs1Pipeline(options = {}) {
       scrollBridge.mount(scrollInstanceIds[i], {
         templateId: `ms1-scroll-card-${i}`,
         nodes: [{ tag: 'div', style: { display: 'block', width: '120px', height: '160px' } }],
-        slots: [],
+        slots: [{ name: 'cardWidth', type: 'style', targetLocalIndex: 0, prop: 'width' }],
       }, { originX: listOrigin.x, originY: listOrigin.y + i * 96, cbW: 640, cbH: 900 });
     }
   } else {
@@ -1086,6 +1131,7 @@ export async function createMs1Pipeline(options = {}) {
       stateCount: compiledCardPackage.states.length,
       package: compiledCardPackage,
     },
+    l2Mode,
     l2Bridge,
     l2Scheduler,
     runtime,
@@ -1161,6 +1207,7 @@ export async function createMs1Pipeline(options = {}) {
 
     snapshotCounters() {
       return {
+        l2Mode,
         domCommitCalls: stats.domCommitCalls,
         reconcileCalls: stats.reconcileCalls,
         layoutDeltaCalls: stats.layoutDeltaCalls,
@@ -1205,7 +1252,15 @@ export async function createMs1Pipeline(options = {}) {
             : op.isDisabled ? 'disabled'
               : op.isSelected ? 'selected' : 'normal');
         const info = applyCardStateFieldsOnly(cardId, stateKey, op.rarity);
-        const entry = { cardId, stateKey, rarity: op.rarity || null, patchIndex: info.patchIdx, m49Ops: info.m49Ops, m49DirtyClassMask: info.m49DirtyClassMask };
+        const idx = Math.max(0, cardIds.indexOf(cardId));
+        const instId = cardInstanceIds[idx];
+        let l2Delta = null;
+        if (l2Bridge && instId) {
+          const nextWidth = stateKey.includes('selected') ? '132px' : '120px';
+          const res = l2Bridge.applyDelta(instId, [{ name: 'cardWidth', value: nextWidth }]);
+          l2Delta = { kind: res.kind || null, ok: res.ok === true, kernelSteps: res.kernelSteps || 0 };
+        }
+        const entry = { cardId, stateKey, rarity: op.rarity || null, patchIndex: info.patchIdx, m49Ops: info.m49Ops, m49DirtyClassMask: info.m49DirtyClassMask, l2Delta };
         stateChangeLog.push(entry);
         return { op: type, ...entry };
       }
@@ -1246,11 +1301,11 @@ export async function createMs1Pipeline(options = {}) {
         if (op.scrollTop !== undefined) scrollCoord.scrollTop = Number(op.scrollTop);
         else if (op.dy !== undefined) scrollCoord.scrollTop = scrollCoord.scrollTop + Number(op.dy);
         const beforeKernel = kernelStepCalls;
-        const beforeBridgeDelta = l2Bridge ? l2Bridge.metrics.deltaKernelCalls : 0;
+        const beforeScrollKernelDelta = scrollScheduler.metrics.kernelDeltaCalls || 0;
         if (op.flush !== false) scrollCoord.flushOrigin();
         const entry = {
           scrollTop: scrollCoord.scrollTop,
-          kernelDeltaCalls: l2Bridge ? l2Bridge.metrics.deltaKernelCalls - beforeBridgeDelta : 0,
+          kernelDeltaCalls: (scrollScheduler.metrics.kernelDeltaCalls || 0) - beforeScrollKernelDelta,
           kernelSteps: kernelStepCalls - beforeKernel,
         };
         scrollLog.push(entry);
@@ -1276,6 +1331,48 @@ export async function createMs1Pipeline(options = {}) {
         else if (typeof syncReadGuard[prop] === 'function') value = syncReadGuard[prop]({ instanceId });
         else value = syncReadGuard.getBoundingClientRect({ instanceId });
 
+        if (typeof value === 'number') {
+          const schedRect = scrollScheduler.getRect(instanceId, 0);
+          const abs = absoluteRect(scrollHandles[cardIdx]);
+          let expectedValue;
+          if (prop === 'offsetWidth' || prop === 'clientWidth') expectedValue = schedRect.w;
+          else if (prop === 'offsetHeight' || prop === 'clientHeight') expectedValue = schedRect.h;
+          else if (prop === 'offsetLeft') expectedValue = schedRect.x;
+          else if (prop === 'offsetTop') expectedValue = schedRect.y;
+          else expectedValue = Number(value);
+          const errorPx = Math.abs(Number(value) - Number(expectedValue));
+          const guardSyncDelta = syncReadGuard.syncFlushCount - beforeGuardSync;
+          const layoutDeltaFromGuard = (scrollScheduler.metrics.kernelDeltaCalls || 0) - beforeSchedKernelDelta;
+          stats.layoutDeltaCalls += layoutDeltaFromGuard;
+          frameStats.layoutDeltaCalls += layoutDeltaFromGuard;
+          stats.kernelSteps += Math.max(0, kernelStepCalls - beforeKernel);
+          frameStats.kernelSteps += Math.max(0, kernelStepCalls - beforeKernel);
+          if (guardSyncDelta > 0) {
+            stats.layoutFlushes += 1;
+            frameStats.layoutFlushes += 1;
+          }
+          const entry = {
+            op: type,
+            prop,
+            valueKind: 'number',
+            value,
+            expectedValue,
+            errorPx,
+            maxErrorPx: Number.isFinite(errorPx) ? errorPx : 0,
+            rect: { x: schedRect.x, y: schedRect.y, w: schedRect.w, h: schedRect.h },
+            absoluteRect: abs,
+            scrollTop: scrollCoord.scrollTop,
+            guardFlushed: guardSyncDelta > 0,
+            guardSyncFlushDelta: guardSyncDelta,
+            guardSyncFlushCount: syncReadGuard.syncFlushCount,
+            schedulerSyncFlushDelta: (scrollScheduler.metrics.syncFlushCount || 0) - beforeSchedSync,
+            layoutDeltaCallsDuringRead: layoutDeltaFromGuard,
+            kernelStepsDuringRead: kernelStepCalls - beforeKernel,
+            domCommitsTriggeredByPendingFlush: stats.domCommitCalls - beforeDomCommit,
+          };
+          geometryReadLog.push(entry);
+          return entry;
+        }
         const abs = absoluteRect(scrollHandles[cardIdx]);
         const rel = relativeRect(scrollHandles[cardIdx]);
         const childRect = scrollCoord.model.readChildRect(targetKey);
@@ -1370,6 +1467,7 @@ export async function createMs1Pipeline(options = {}) {
 
     commitUnmergedSequence(htmlWrites, hostId = 'hand-list') {
       const perWrite = [];
+      const domCommitsBefore = stats.domCommitCalls;
       let totalDomOps = 0;
       let totalAttributeWrites = 0;
       let totalTextWrites = 0;
@@ -1397,9 +1495,16 @@ export async function createMs1Pipeline(options = {}) {
           kinds: d.slotUpdates ? d.slotUpdates.map((u) => u.kind) : [],
         });
       }
-      return { commits: perWrite.length, totalDomOps, totalAttributeWrites, totalTextWrites, perWrite };
+      return {
+        writes: htmlWrites.length,
+        nonNoopWrites: perWrite.filter((item) => item.action !== 'noop').length,
+        commits: stats.domCommitCalls - domCommitsBefore,
+        totalDomOps,
+        totalAttributeWrites,
+        totalTextWrites,
+        perWrite,
+      };
     },
-
     clearPendingCommits() {
       pendingTargetsByHost.clear();
       pendingCommitQueue.clear();

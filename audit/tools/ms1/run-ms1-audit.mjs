@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { createMs1Pipeline } from './pipeline.mjs';
@@ -122,6 +122,35 @@ function collectGate1(auditDir) {
   };
 }
 
+function runSingleNodeTestFile(auditDir, relFile, envExtra) {
+  const absFile = path.join(auditDir, relFile);
+  const res = spawnSync(process.execPath, ['--test', absFile], {
+    cwd: auditDir,
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+    timeout: 180000,
+    env: { ...process.env, ...(envExtra || {}) },
+  });
+  const out = toLf(String(res.stdout || '') + '\n' + String(res.stderr || ''));
+  const readMetric = (label) => {
+    const m = out.match(new RegExp('^ℹ ' + label + '\\s+(\\d+)', 'm')) || out.match(new RegExp('# ' + label + '\\s+(\\d+)', 'm'));
+    return m ? Number(m[1]) : null;
+  };
+  const exitCode = typeof res.status === 'number' ? res.status : 1;
+  const failedMatch = out.match(/(?:✖|not ok) ([^\n]+)/);
+  return {
+    file: relFile,
+    executed: true,
+    exitCode,
+    passed: exitCode === 0,
+    tests: readMetric('tests'),
+    pass: readMetric('pass'),
+    fail: readMetric('fail'),
+    skipped: readMetric('skipped'),
+    firstFailure: exitCode === 0 ? null : (failedMatch ? failedMatch[1].slice(0, 200) : out.slice(-400)),
+  };
+}
+
 function collectGate2(auditDir, options) {
   const kernelDir = path.join(auditDir, 'crates', 'audit-layout-kernel');
   const fontShaperDir = path.join(auditDir, 'crates', 'audit-font-shaper');
@@ -135,49 +164,50 @@ function collectGate2(auditDir, options) {
   ].filter((p) => fs.existsSync(p));
 
   const kernelTests = fs.existsSync(kernelTestsDir)
-    ? fs.readdirSync(kernelTestsDir).filter((f) => f.endsWith('.test.mjs')).map((f) => `test/kernel/${f}`)
+    ? fs.readdirSync(kernelTestsDir).filter((f) => f.endsWith('.test.mjs')).sort().map((f) => `test/kernel/${f}`)
     : [];
   const fontTestCandidates = [
     path.join(auditDir, 'test', 'font-shaper-rs'),
     path.join(auditDir, 'test', 'font-shaper'),
   ].filter((p) => fs.existsSync(p) && fs.statSync(p).isDirectory());
   const fontTests = fontTestCandidates.flatMap((dir) =>
-    fs.readdirSync(dir).filter((f) => f.endsWith('.test.mjs')).map((f) => path.relative(auditDir, path.join(dir, f)).replace(/\\/g, '/')));
-
-  let testRunSummary = null;
-  if (!options.skipGateTests && fs.existsSync(kernelSession)) {
-    const testFiles = [
-      ...kernelTests.map((rel) => path.join(auditDir, rel)),
-      ...fontTests.map((rel) => path.join(auditDir, rel)),
-    ];
-    if (testFiles.length > 0) {
-      const run = gitExec(['--version'], auditDir);
-      void run;
-      try {
-        const stdout = execFileSync(process.execPath, ['--test', ...testFiles], {
-          cwd: auditDir,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-          maxBuffer: 32 * 1024 * 1024,
-          timeout: 120000,
-        });
-        testRunSummary = { executed: true, exitCode: 0, tail: toLf(stdout).split('\n').filter((l) => /^ℹ (tests|pass|fail|skipped)/.test(l)).slice(-6) };
-      } catch (err) {
-        const stdout = err.stdout ? toLf(err.stdout.toString()) : '';
-        testRunSummary = {
-          executed: true,
-          exitCode: typeof err.code === 'number' ? err.code : 1,
-          tail: stdout.split('\n').filter((l) => /^ℹ (tests|pass|fail|skipped)/.test(l)).slice(-6),
-        };
-      }
-    }
-  }
+    fs.readdirSync(dir).filter((f) => f.endsWith('.test.mjs')).sort().map((f) => path.relative(auditDir, path.join(dir, f)).replace(/\\/g, '/')));
+  const ms1KernelTestRel = 'test/ms1/rust-kernel-integration.test.mjs';
+  const ms1KernelTestPresent = fs.existsSync(path.join(auditDir, ms1KernelTestRel));
 
   const kernelMerged = fs.existsSync(kernelWasm) && fs.existsSync(kernelSession);
   const fontMerged = fs.existsSync(fontWasm) && fontLoaderCandidates.length > 0;
-  const status = kernelMerged && fontMerged ? 'merged' : 'pending-m71';
 
-  // Read-only note if sibling main checkout inner repo has M72 artifact present (never used to fabricate pass)
+  const perFileResults = [];
+  if (!options.skipGateTests) {
+    const filesToRun = [];
+    if (kernelMerged) filesToRun.push(...kernelTests);
+    if (fontMerged) filesToRun.push(...fontTests);
+    if (kernelMerged && ms1KernelTestPresent) filesToRun.push(ms1KernelTestRel);
+    for (const rel of filesToRun) {
+      perFileResults.push(runSingleNodeTestFile(auditDir, rel, options.testEnv || null));
+    }
+  }
+
+  const crateTestFiles = perFileResults.filter((r) => r.file !== ms1KernelTestRel);
+  const ms1M71Result = perFileResults.find((r) => r.file === ms1KernelTestRel) || null;
+  const anyExecutedFailure = perFileResults.some((r) => r.exitCode !== 0 || (typeof r.fail === 'number' && r.fail > 0));
+  const totalPass = perFileResults.reduce((acc, r) => acc + (r.pass || 0), 0);
+  const totalFail = perFileResults.reduce((acc, r) => acc + (r.fail || 0), 0);
+  const totalSkipped = perFileResults.reduce((acc, r) => acc + (r.skipped || 0), 0);
+  const totalTests = perFileResults.reduce((acc, r) => acc + (r.tests || 0), 0);
+
+  let status;
+  const missingComponents = [];
+  if (!kernelMerged) missingComponents.push('m71-layout-kernel');
+  if (!fontMerged) missingComponents.push('m72-font-shaper');
+  if (!kernelMerged && !fontMerged) status = 'pending-m71';
+  else if (!kernelMerged) status = anyExecutedFailure ? 'fail' : 'pending-m71';
+  else if (!fontMerged) status = anyExecutedFailure ? 'fail' : 'pending-m72';
+  else {
+    status = !options.skipGateTests && perFileResults.length > 0 && !anyExecutedFailure ? 'pass' : 'fail';
+  }
+
   const siblingInnerAuditDir = path.resolve(auditDir, '..', '..', 'audit');
   const siblingFontWasm = path.join(siblingInnerAuditDir, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
   const siblingNote = !fontMerged && fs.existsSync(siblingFontWasm)
@@ -188,7 +218,8 @@ function collectGate2(auditDir, options) {
     id: 2,
     name: '自有 Rust 内核与自有字体 shaping',
     status,
-    pendingTag: status === 'pending-m71' ? 'pending-m71' : null,
+    missingComponents,
+    pendingTag: status.startsWith('pending-') ? status : null,
     layoutKernel: {
       crateDirPresent: fs.existsSync(kernelDir),
       cargoTomlPresent: fs.existsSync(path.join(kernelDir, 'Cargo.toml')),
@@ -196,6 +227,7 @@ function collectGate2(auditDir, options) {
       wasmRelativePath: 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm',
       jsSessionPresent: fs.existsSync(kernelSession),
       jsSessionRelativePath: 'kernel/session.mjs',
+      merged: kernelMerged,
       testFilesPresent: kernelTests,
       testFileCount: kernelTests.length,
     },
@@ -205,10 +237,30 @@ function collectGate2(auditDir, options) {
       wasmPresent: fs.existsSync(fontWasm),
       wasmRelativePath: 'crates/audit-font-shaper/dist/audit_font_shaper.wasm',
       jsLoaderRelativePaths: fontLoaderCandidates.map((p) => path.relative(auditDir, p).replace(/\\/g, '/')),
+      merged: fontMerged,
       testFilesPresent: fontTests,
       testFileCount: fontTests.length,
     },
-    crateTestsRun: testRunSummary,
+    crateTestsRun: {
+      executed: perFileResults.length > 0,
+      fileCount: perFileResults.length,
+      totalTests,
+      totalPass,
+      totalFail,
+      totalSkipped,
+      allExitZero: perFileResults.length > 0 && !anyExecutedFailure,
+      perFileResults,
+    },
+    crateOnlySummary: {
+      fileCount: crateTestFiles.length,
+      allExitZero: crateTestFiles.length > 0 && crateTestFiles.every((r) => r.exitCode === 0),
+    },
+    ms1KernelIntegrationTest: ms1M71Result || {
+      file: ms1KernelTestRel,
+      executed: false,
+      passed: false,
+      reason: kernelMerged ? (options.skipGateTests ? 'skipped by --skip-gate-tests' : 'file missing') : 'M71 kernel not merged in this checkout (condition test also skipped in test runner)',
+    },
     siblingCheckoutObservation: siblingNote,
     evidenceFiles: [
       'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm',
@@ -249,6 +301,8 @@ async function collectGate3(auditDir) {
     id: 3,
     name: '端到端组装真实数据流（场景 A–D，纯 Node）',
     status: aOk && bOk && cOk && dOk ? 'pass' : 'fail',
+    l2Mode: pipeline.l2Mode,
+    l2BridgePresent: Boolean(pipeline.l2Bridge),
     air1Loading: {
       compiledIr: {
         ok: pipeline.air1Packages.compiledIr.ok,
@@ -477,18 +531,7 @@ function collectGate5(auditDir, gate2, gate3) {
       actual: { status: 'not-measured-in-formal-browser-window' },
       impact: '纯 Node 数据流指标不能替代点击到完整上屏总墙钟 row.t / syncMs / frameMs 双口径',
     },
-    {
-      item: '自有 Rust 内核（M71）未合入当前 checkout',
-      evidenceFile: 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm',
-      actual: { status: gate2.status, wasmPresent: gate2.layoutKernel.wasmPresent, sessionPresent: gate2.layoutKernel.jsSessionPresent },
-      impact: 'M71 条件测试 test/ms1/rust-kernel-integration.test.mjs 按设计 skip；需待 M71 合入后由 Chief 在主工作树补跑',
-    },
-    {
-      item: '自有字体 shaping crate（M72）未合入当前 Tower checkout',
-      evidenceFile: 'crates/audit-font-shaper/dist/audit_font_shaper.wasm',
-      actual: { status: gate2.fontShaper.wasmPresent ? 'wasm-present' : 'missing-in-this-checkout', wasmPresent: gate2.fontShaper.wasmPresent },
-      impact: '闸 2 如实标 pending-m71/未合入，不借用相邻内层 git 仓产物冒充本分支已合入',
-    },
+
     {
       item: 'M47 像素门为纯矢量夹具（无文本节点，ink/inkMass 为 notApplicable），非 MS1 组装场景像素达标证据',
       evidenceFile: 'reports/pixel-gates/pixel-gates-results.json',
@@ -502,6 +545,31 @@ function collectGate5(auditDir, gate2, gate3) {
       impact: 'M33 证明分歧存在与 Chrome 原生行为基线，不代表 typora 已修复这些分歧',
     },
   ];
+
+  if (!gate2.layoutKernel.merged || gate2.status === 'pending-m71') {
+    knownUnmet.splice(2, 0, {
+      item: '自有 Rust 内核（M71）未合入当前 checkout',
+      evidenceFile: 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm',
+      actual: { status: gate2.status, wasmPresent: gate2.layoutKernel.wasmPresent, sessionPresent: gate2.layoutKernel.jsSessionPresent },
+      impact: 'M71 条件测试 test/ms1/rust-kernel-integration.test.mjs 按设计 skip；需待 M71 合入后由 Chief 在主工作树补跑',
+    });
+  }
+  if (!gate2.fontShaper.merged) {
+    knownUnmet.splice(gate2.layoutKernel.merged ? 2 : 3, 0, {
+      item: '自有字体 shaping crate（M72）未合入当前 checkout',
+      evidenceFile: 'crates/audit-font-shaper/dist/audit_font_shaper.wasm',
+      actual: { status: gate2.fontShaper.wasmPresent ? 'wasm-present-but-loader-missing' : 'missing-in-this-checkout', wasmPresent: gate2.fontShaper.wasmPresent },
+      impact: '闸 2 如实标明缺少 M72（pending-m72 或 pending-m71），不借用相邻内层 git 仓产物冒充本分支已合入',
+    });
+  }
+  if (gate2.layoutKernel.merged && gate2.fontShaper.merged && gate2.status === 'fail') {
+    knownUnmet.push({
+      item: '自有内核/字体 crate 测试或 M73 M71 集成测试未通过',
+      evidenceFile: 'kernel/session.mjs',
+      actual: gate2.crateTestsRun.perFileResults.filter((r) => !r.passed),
+      impact: '测试 exitCode 非 0 或 fail>0，闸 2 如实标 fail',
+    });
+  }
 
   const pgForGate5 = readJsonSafe(path.join(auditDir, 'reports', 'pixel-gates', 'pixel-gates-results.json'));
   if (pgForGate5.present && pgForGate5.data && pgForGate5.data.summary) {
@@ -656,7 +724,7 @@ function renderMarkdownReport(results) {
   push('| --- | --- | --- | --- |');
   push(`| 闸 1 | ${g1.name} | ${g1.status} | 运行时 src/ 扫描 ${g1.runtimeSrcScannedFileCount} 个文件，真实 node: 导入 **${g1.runtimeSrcNodeImportCount}** 处；git ls-files 中 target/ **${g1.trackedTargetPathCount}** 个、字体二进制 **${g1.trackedFontBinaryCount}** 个 |`);
   push(`| 闸 2 | ${g2.name} | ${g2.status} | M71 自有布局内核 wasm=${g2.layoutKernel.wasmPresent ? '存在' : '缺失'}、session.mjs=${g2.layoutKernel.jsSessionPresent ? '存在' : '缺失'}；M72 字体 shaper wasm=${g2.fontShaper.wasmPresent ? '存在' : '缺失'} |`);
-  push(`| 闸 3 | ${g3.name} | ${g3.status} | 场景 A/B/C/D 通过：${[g3.checks.scenarioA, g3.checks.scenarioB, g3.checks.scenarioC, g3.checks.scenarioD].map((v) => (v ? '✓' : '✗')).join(' / ')} |`);
+  push(`| 闸 3 | ${g3.name} | ${g3.status} | L2 模式 **${g3.l2Mode}**；场景 A/B/C/D 通过：${[g3.checks.scenarioA, g3.checks.scenarioB, g3.checks.scenarioC, g3.checks.scenarioD].map((v) => (v ? '✓' : '✗')).join(' / ')} |`);
   push(`| 闸 4 | ${g4.name} | ${g4.status} | pixel-gates=${g4.pixelGates.status}、divergences=${g4.divergences.status}、golden-selftest=${g4.goldenSelftest.status}；注意 DPR2 irOriginal.irVsOld 未过内部增强门（详见 4.1 与闸 5） |`);
   push(`| 闸 5 | ${g5.name} | ${g5.status} | M34 windowValid 实际值 = **${g5.m34WindowValidActual}**；已知未达标项 ${g5.knownUnmet.length} 项；待正式浏览器窗清单 ${g5.pendingBrowserWindowChecklist.length} 项 |`);
   push(`| 闸 6 | ${g6.name} | ${g6.status} | git status（-uall）变更/未跟踪文件共 ${g6.totalChangedOrUntrackedEntries} 个，M73 范围内 ${g6.ms1ScopeFileCount} 个，范围外意外文件 **${g6.unexpectedCount}** 个 |`);
@@ -675,21 +743,36 @@ function renderMarkdownReport(results) {
 
   push('## 闸 2：自有 Rust 布局内核（M71）与字体 Shaper（M72）');
   push('');
-  push(`当前状态：**${g2.status}**${g2.status === 'pending-m71' ? '（M71 尚未合入当前 checkout，按任务书如实标 pending-m71，测试 t.skip）' : ''}`);
+  push(`当前状态：**${g2.status}**${g2.missingComponents.length ? `（缺失组件：${g2.missingComponents.join(', ')}）` : ''}`);
   push('');
   push('| 组件 | crate 目录 | Cargo.toml | dist wasm | JS 绑定/入口 | 测试文件数 |');
   push('| --- | --- | --- | --- | --- | --- |');
   push(`| audit-layout-kernel (M71) | ${g2.layoutKernel.crateDirPresent ? '有' : '无'} | ${g2.layoutKernel.cargoTomlPresent ? '有' : '无'} | ${g2.layoutKernel.wasmPresent ? '存在' : '缺失'} | ${g2.layoutKernel.jsSessionPresent ? 'kernel/session.mjs 存在' : '缺失'} | ${g2.layoutKernel.testFileCount} |`);
   push(`| audit-font-shaper (M72) | ${g2.fontShaper.crateDirPresent ? '有' : '无'} | ${g2.fontShaper.cargoTomlPresent ? '有' : '无'} | ${g2.fontShaper.wasmPresent ? '存在' : '缺失'} | ${g2.fontShaper.jsLoaderRelativePaths.join(', ') || '缺失'} | ${g2.fontShaper.testFileCount} |`);
+  push('');
+  push('### 2.1 各测试文件实测结果（逐文件独立 node --test 运行）');
+  push('');
+  push('| 测试文件 | 已执行 | exitCode | tests | pass | fail | skipped | 文件级结论 |');
+  push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+  if (g2.crateTestsRun.perFileResults.length === 0) {
+    push('| — | false | — | — | — | — | — | 当前 checkout 无已合入的 M71/M72 测试可跑 |');
+  } else {
+    for (const r of g2.crateTestsRun.perFileResults) {
+      push(`| \`${r.file}\` | ${r.executed} | ${r.exitCode} | ${r.tests ?? '—'} | ${r.pass ?? '—'} | ${r.fail ?? '—'} | ${r.skipped ?? '—'} | ${r.passed ? 'pass' : 'fail'} |`);
+    }
+  }
+  push('');
+  push(`汇总：执行文件 ${g2.crateTestsRun.fileCount} 个，tests=${g2.crateTestsRun.totalTests}，pass=${g2.crateTestsRun.totalPass}，fail=${g2.crateTestsRun.totalFail}，skipped=${g2.crateTestsRun.totalSkipped}。闸 2 status 严格由组件存在性与上述测试 exitCode 共同决定（全部齐备且 exitCode 全为 0 → pass；测试非 0 → fail；只缺 M71 → pending-m71；只缺 M72 → pending-m72）。`);
   if (g2.siblingCheckoutObservation) {
     push('');
     push(`补充事实（只读观察，不用于判 pass）：${g2.siblingCheckoutObservation}。`);
   }
   push('');
-  push('- 条件测试补跑说明：`test/ms1/rust-kernel-integration.test.mjs` 已按真实 `session.mjs` 导出协议（`createAuditKernelSession` → `mountTree(treeKey, descriptor)` / `updateDelta(treeKey, patch)` / `dispose(treeKey)`，处理 `needsFull`/`status` 触发 `mountTree` 重建）实现。当前因文件不存在 `t.skip(\'M71 own Rust kernel not merged yet in this checkout\')`。**待 M71 合入后由 Chief 在主工作树运行 `cd audit && AUDIT_TYPORA_ROOT=<typora-wt-audit路径> node --test test/ms1/rust-kernel-integration.test.mjs` 补跑**。严禁伪造 wasm。');
+  push('- 条件测试补跑说明：`test/ms1/rust-kernel-integration.test.mjs` 已按真实 `session.mjs` 导出协议（`createAuditKernelSession` → `mountTree(treeKey, descriptor)` / `updateDelta(treeKey, patch)` / `dispose(treeKey)`，处理 `needsFull`/`status` 触发 `mountTree` 重建）实现；基线 `src/lk2/session.mjs` 每个 poolKey 在使用前先检查 `ownedTreeKeys()` 并按需 `acquireTreeKey(key)`。M71 未合入时该测试 `t.skip(\'M71 own Rust kernel not merged yet in this checkout\')`。**待 M71 合入后由 Chief 在主工作树运行 `cd audit && AUDIT_TYPORA_ROOT=<typora-wt-audit路径> node --test test/ms1/rust-kernel-integration.test.mjs` 补跑**。严禁伪造 wasm。');
   push('');
-
   push('## 闸 3：端到端组装真实数据流（纯 Node）');
+  push('');
+  push(`L2 运行模式：**${g3.l2Mode}**（l2Bridge 挂载=${g3.l2BridgePresent}；real-lk2 为真实 LK2 wasm + M48 bridge，fallback-stub 为无外部 typora wasm 时的优雅回退）。`);
   push('');
   push('### 1) AIR1 包校验与装载 + 场景组装与 draw plan');
   push('');
@@ -712,6 +795,7 @@ function renderMarkdownReport(results) {
   push(`| 对照：5 次含 class（稀有度/选中态）+ 文本变化的 innerHTML | ${a.mixedClassAndTextFiveWrites.unmergedDomCommitCalls} | **${a.mixedClassAndTextFiveWrites.mergedDomCommitCalls}** | ${a.mixedClassAndTextFiveWrites.mergedCoalescedCount} | ${formatNum(a.mixedClassAndTextFiveWrites.mergedDomCommitCalls / a.mixedClassAndTextFiveWrites.unmergedDomCommitCalls, 2)} | ${a.mixedClassAndTextFiveWrites.mergedDomOps}/${a.mixedClassAndTextFiveWrites.unmergedDomOps} | 含 class 状态变化（非纯文本短路）：合并后走槽 patch（path=${a.mixedClassAndTextFiveWrites.mergedPath}），只提交最后一次选中的 class+text（${a.mixedClassAndTextFiveWrites.mergedDomOps} 次槽写），最终 DOM 包含最后一次文本=${a.mixedClassAndTextFiveWrites.finalDomContainsLastSuffix} |`);
   push('');
   push('> 口径说明【代码实证】：`classifyFragmentUpdate` 在同骨架 class+text 变化时同样返回 `patch-slots`（而非 `planReconcile`）；纯文本差异与含 class 状态差异在上面分别标注，没有混为一谈。');
+  push('> 模板选择说明：胶水层在 `classifyFragmentUpdate` 中选择单动态 class 槽模板（`class="${cls}"`），只是为了显式确定走 `patch-slots` 还是 `keyed-reconcile` 分支；模块内 `matchesPartsPattern` 本身支持多 slot 分段匹配（多动态 class 槽同样返回 `patch-slots`），场景 A 结论与该模板选择无关。');
   push('');
 
   const b = g3.scenarios.B;
