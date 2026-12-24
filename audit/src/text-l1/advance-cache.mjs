@@ -86,7 +86,7 @@ function insertKernEntry(target, fontKeyId, pairKey, rawValue) {
   map.set(pairKey, value);
 }
 
-function buildKerningIndex(input) {
+export function buildKerningIndex(input) {
   const index = new Map();
   if (input == null) return index;
 
@@ -155,7 +155,7 @@ function buildKerningIndex(input) {
   return index;
 }
 
-function lookupCompactKern(index, fontKeyId, pairKey) {
+export function lookupCompactKern(index, fontKeyId, pairKey) {
   const direct = index.get(fontKeyId);
   if (direct && direct.has(pairKey)) return direct.get(pairKey);
   if (index.has(String(fontKeyId))) {
@@ -165,6 +165,54 @@ function lookupCompactKern(index, fontKeyId, pairKey) {
   const any = index.get(ANY_FONT);
   if (any && any.has(pairKey)) return any.get(pairKey);
   return undefined;
+}
+
+export function createKerningLookup(options = {}, maybeTable) {
+  let resolver = null;
+  let table = null;
+  let defaultFontKeyId = 0;
+  if (typeof options === 'function') {
+    resolver = options;
+    table = maybeTable ?? null;
+  } else if (options instanceof Map || (options != null && typeof options === 'object' && typeof options.get === 'function' && options.kerningTable === undefined && options.kerningResolver === undefined)) {
+    table = options;
+  } else if (options != null && typeof options === 'object') {
+    resolver = typeof options.kerningResolver === 'function' ? options.kerningResolver : null;
+    table = options.kerningTable ?? options.kerning ?? options.kerningPairs ?? options.compactKerning ?? options.kernTable ?? null;
+    defaultFontKeyId = options.fontKeyId !== undefined ? options.fontKeyId : 0;
+  }
+  const usableTable = table != null && typeof table !== 'boolean' && typeof table !== 'number' ? table : null;
+  let builtIndex = null;
+  const getIndex = () => {
+    if (!builtIndex) builtIndex = buildKerningIndex(usableTable);
+    return builtIndex;
+  };
+
+  return (leftCp, rightCp, fontKeyId) => {
+    const left = normalizeCodePoint(leftCp);
+    const right = normalizeCodePoint(rightCp);
+    if (left < 0 || right < 0) return 0;
+    const fk = fontKeyId !== undefined ? fontKeyId : defaultFontKeyId;
+    let value;
+    if (resolver) {
+      try {
+        if (resolver.length >= 3) {
+          value = numericOrUndefined(resolver(fk, left, right));
+          if (value === undefined) value = numericOrUndefined(resolver(left, right));
+        } else {
+          value = numericOrUndefined(resolver(left, right));
+        }
+      } catch {
+        value = undefined;
+      }
+      if (value !== undefined) return value;
+    }
+    if (usableTable) {
+      const v = lookupCompactKern(getIndex(), fk, left * CODE_POINT_RADIX + right);
+      if (v !== undefined) return v;
+    }
+    return 0;
+  };
 }
 
 function readInnerAdvance(inner, fontKeyId, codePoint) {
@@ -217,28 +265,86 @@ function binarySearchAdvances(table, codePoint) {
   return undefined;
 }
 
-export function callAdvanceResolver(fn, fontKeyId, codePoint, prevCodePoint) {
+export const ADVANCE_RESOLVER_ARG_KINDS = Object.freeze([
+  'ch',
+  'ch_prev',
+  'cp',
+  'cp_prev',
+  'fontKeyId_cp',
+  'fontKeyId_cp_prev',
+]);
+
+function resolveArgKind(fn, argKindOrOptions) {
+  if (typeof argKindOrOptions === 'string') return argKindOrOptions;
+  if (argKindOrOptions != null && typeof argKindOrOptions === 'object') {
+    const k = argKindOrOptions.advanceResolverArg ?? argKindOrOptions.argKind ?? argKindOrOptions.resolverArg;
+    if (typeof k === 'string') return k;
+  }
+  if (fn && typeof fn.advanceResolverArg === 'string') return fn.advanceResolverArg;
+  return null;
+}
+
+export function callAdvanceResolver(fn, fontKeyId, codePoint, prevCodePoint, argKindOrOptions) {
+  if (typeof fn !== 'function') return undefined;
   const prev = prevCodePoint === undefined || prevCodePoint === null ? -1 : prevCodePoint;
   const ch = String.fromCodePoint(codePoint);
   const prevCh = prev >= 0 && prev <= MAX_CODE_POINT ? String.fromCodePoint(prev) : '';
-  let v;
-  if (fn.length >= 3) {
-    v = numericOrUndefined(fn(fontKeyId, codePoint, prev));
-    if (v === undefined) v = numericOrUndefined(fn(codePoint, prev, fontKeyId));
-  } else if (fn.length === 2) {
-    v = numericOrUndefined(fn(fontKeyId, codePoint));
-    if (v === undefined) v = numericOrUndefined(fn(codePoint, prev));
-    if (v === undefined) v = numericOrUndefined(fn(ch, prevCh));
-  } else {
-    v = numericOrUndefined(fn(codePoint));
-    if (v === undefined) v = numericOrUndefined(fn(ch));
+  const kind = resolveArgKind(fn, argKindOrOptions);
+  try {
+    let v;
+    switch (kind) {
+      case 'cp':
+      case 'codePoint':
+        v = fn(codePoint);
+        break;
+      case 'cp_prev':
+      case 'codePoint_prev':
+        v = fn(codePoint, prev);
+        break;
+      case 'fontKeyId_cp':
+      case 'fontKey_cp':
+        v = fn(fontKeyId, codePoint);
+        break;
+      case 'fontKeyId_cp_prev':
+      case 'fontKey_cp_prev':
+        v = fn(fontKeyId, codePoint, prev);
+        break;
+      case 'ch_prev':
+      case 'char_prev':
+        v = fn(ch, prevCh);
+        break;
+      case 'ch':
+      case 'char':
+        try {
+          return numericOrUndefined(fn(ch));
+        } catch {
+          return undefined;
+        }
+      default:
+        try {
+          const vCh = numericOrUndefined(fn(ch));
+          if (vCh !== undefined) return vCh;
+        } catch {
+          // fall through to numeric codePoint fallback for 1-arg lookup tables
+        }
+        if (fn.length <= 1) {
+          try {
+            return numericOrUndefined(fn(codePoint));
+          } catch {
+            return undefined;
+          }
+        }
+        return undefined;
+    }
+    return numericOrUndefined(v);
+  } catch {
+    return undefined;
   }
-  return v;
 }
 
-export function readGlyphAdvanceFromSource(source, fontKeyId, codePoint, prevCodePoint) {
+export function readGlyphAdvanceFromSource(source, fontKeyId, codePoint, prevCodePoint, argKindOrOptions) {
   if (source == null || codePoint < 0 || codePoint > MAX_CODE_POINT) return undefined;
-  if (typeof source === 'function') return callAdvanceResolver(source, fontKeyId, codePoint, prevCodePoint);
+  if (typeof source === 'function') return callAdvanceResolver(source, fontKeyId, codePoint, prevCodePoint, argKindOrOptions);
 
   if (typeof source.getCharAdvance === 'function') {
     return numericOrUndefined(source.getCharAdvance(fontKeyId, codePoint));
@@ -275,7 +381,7 @@ export function readGlyphAdvanceFromSource(source, fontKeyId, codePoint, prevCod
       const outer = source.tables || source.byFont || source.advancesByFont;
       const sub = outer[fontKeyId] !== undefined ? outer[fontKeyId] : outer[String(fontKeyId)];
       if (sub !== undefined) {
-        const v = readGlyphAdvanceFromSource(sub, fontKeyId, codePoint, prevCodePoint);
+        const v = readGlyphAdvanceFromSource(sub, fontKeyId, codePoint, prevCodePoint, argKindOrOptions);
         if (v !== undefined) return v;
       }
     }
@@ -285,7 +391,7 @@ export function readGlyphAdvanceFromSource(source, fontKeyId, codePoint, prevCod
     if (fontKeyId !== undefined && fontKeyId !== null) {
       const nested = source[fontKeyId];
       if (nested != null && typeof nested === 'object') {
-        const v = readGlyphAdvanceFromSource(nested, fontKeyId, codePoint, prevCodePoint);
+        const v = readGlyphAdvanceFromSource(nested, fontKeyId, codePoint, prevCodePoint, argKindOrOptions);
         if (v !== undefined) return v;
       }
     }
@@ -338,6 +444,7 @@ export class AdvanceCache {
     this._advanceResolver = typeof options.advanceResolver === 'function'
       ? options.advanceResolver
       : (typeof options.glyphAdvanceProvider === 'function' ? options.glyphAdvanceProvider : null);
+    this._advanceResolverArg = options.advanceResolverArg ?? options.resolverArg ?? null;
     this._kerningResolver = typeof options.kerningResolver === 'function' ? options.kerningResolver : null;
     const rawKernTable = options.kerningTable ?? options.kerning ?? options.kerningPairs ?? options.compactKerning ?? options.kerningMap ?? options.kernTable ?? null;
     const usableKernTable = rawKernTable != null && typeof rawKernTable !== 'boolean' && typeof rawKernTable !== 'number' ? rawKernTable : null;
@@ -385,6 +492,14 @@ export class AdvanceCache {
 
   get generation() {
     return this._generationSource;
+  }
+
+  get boundEpoch() {
+    return this._lastEpoch;
+  }
+
+  get boundMetricsRev() {
+    return this._boundMetricsRev;
   }
 
   get hasKerning() {
@@ -651,9 +766,9 @@ export class AdvanceCache {
     const cached = this.getCharAdvance(fontKeyId, cp);
     if (cached !== undefined) return cached;
 
-    let base = readGlyphAdvanceFromSource(this._advanceTable, fontKeyId, cp, -1);
+    let base = readGlyphAdvanceFromSource(this._advanceTable, fontKeyId, cp, -1, this._advanceResolverArg);
     if (base === undefined && this._advanceResolver) {
-      base = callAdvanceResolver(this._advanceResolver, fontKeyId, cp, -1);
+      base = callAdvanceResolver(this._advanceResolver, fontKeyId, cp, -1, this._advanceResolverArg);
     }
     if (base !== undefined) {
       this.setCharAdvance(fontKeyId, cp, base);
@@ -815,10 +930,18 @@ export class AdvanceCache {
       throw new TypeError('fillAdvances requires a preallocated typed array or array out');
     }
     const value = text == null ? '' : String(text);
+    let codePointCount = 0;
+    for (let i = 0; i < value.length; ) {
+      i += value.codePointAt(i) > 0xffff ? 2 : 1;
+      codePointCount += 1;
+    }
+    if (out.length < codePointCount) {
+      throw new RangeError(`fillAdvances: out length ${out.length} is smaller than text codePoint count ${codePointCount}`);
+    }
     const letterSpacing = Number(options.letterSpacing || 0);
     let count = 0;
     let prev = -1;
-    for (let i = 0; i < value.length && count < out.length; ) {
+    for (let i = 0; i < value.length; ) {
       const cp = value.codePointAt(i);
       const step = options.rawAdvances ? this.resolveBaseAdvance(fontKeyId, cp) : this.advanceOf(fontKeyId, cp, prev);
       if (step === undefined) return -1;
@@ -855,7 +978,7 @@ export class AdvanceCache {
     if (bucket) {
       for (let i = 0; i < bucket.length; i += 1) {
         const entry = bucket[i];
-        if (entry.spacing === args.spacing && (!args.hasExplicitRev || entry.metricsRev === args.metricsRev)) {
+        if (entry.spacing === args.spacing && entry.metricsRev === args.metricsRev) {
           lruTouch(this._runOrder, entry);
           this._stats.hits += 1;
           this._stats.runHits += 1;

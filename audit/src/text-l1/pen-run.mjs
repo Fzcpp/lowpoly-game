@@ -1,4 +1,4 @@
-import { readGlyphAdvanceFromSource, kerningPairKey } from './advance-cache.mjs';
+import { readGlyphAdvanceFromSource, createKerningLookup } from './advance-cache.mjs';
 
 const DEFAULT_WHITE_SPACE = 'normal';
 
@@ -137,69 +137,29 @@ function isBreakBetween(prevCp, nextCp) {
 }
 
 function makeKernLookup(spec) {
-  const resolver = typeof spec.kerningResolver === 'function' ? spec.kerningResolver : null;
-  const table = spec.kerningTable ?? spec.kerning ?? spec.compactKerning ?? spec.kernTable ?? null;
-  const fontKeyId = spec.fontKeyId;
-  if (!resolver && !table) return null;
-
-  return (left, right) => {
-    if (left == null || left < 0) return 0;
-    let value;
-    if (resolver) {
-      if (resolver.length >= 3) {
-        value = resolver(fontKeyId, left, right);
-        if (value === undefined) value = resolver(left, right, fontKeyId);
-      } else {
-        value = resolver(left, right);
-      }
-      if (typeof value === 'number' && Number.isFinite(value)) return value;
-    }
-    if (table) {
-      if (table instanceof Map || (typeof table.get === 'function' && typeof table.has === 'function')) {
-        const pk = kerningPairKey(left, right);
-        if (table.has(pk)) {
-          const v = Number(table.get(pk));
-          if (Number.isFinite(v)) return v;
-        }
-        const colon = left + ':' + right;
-        if (table.has(colon)) {
-          const v = Number(table.get(colon));
-          if (Number.isFinite(v)) return v;
-        }
-        const comma = left + ',' + right;
-        if (table.has(comma)) {
-          const v = Number(table.get(comma));
-          if (Number.isFinite(v)) return v;
-        }
-        const sub = table.get(left);
-        if (sub && typeof sub.get === 'function' && sub.has(right)) {
-          const v = Number(sub.get(right));
-          if (Number.isFinite(v)) return v;
-        }
-      } else if (typeof table === 'object') {
-        const sub = table[left];
-        if (sub != null && typeof sub === 'object' && sub[right] !== undefined) {
-          const v = Number(sub[right]);
-          if (Number.isFinite(v)) return v;
-        }
-        const direct = table[left + ':' + right] !== undefined ? table[left + ':' + right] : table[kerningPairKey(left, right)];
-        if (direct !== undefined) {
-          const v = Number(direct);
-          if (Number.isFinite(v)) return v;
-        }
-      }
-    }
-    return 0;
-  };
+  const hasExplicitKern = spec.kerningTable != null || spec.kerning != null || spec.compactKerning != null || spec.kernTable != null || typeof spec.kerningResolver === 'function';
+  if (hasExplicitKern) {
+    return createKerningLookup({
+      kerningResolver: spec.kerningResolver,
+      kerningTable: spec.kerningTable ?? spec.kerning ?? spec.compactKerning ?? spec.kernTable,
+      fontKeyId: spec.fontKeyId,
+    });
+  }
+  const ref = spec.advancesRef;
+  if (ref != null && typeof ref === 'object' && ref.hasKerning && typeof ref.getKerning === 'function') {
+    return (left, right, fk) => ref.getKerning(fk !== undefined ? fk : spec.fontKeyId, left, right);
+  }
+  return null;
 }
 
-function baseAdvanceOf(spec, fontKeyId, cp, prevCp) {
+function baseAdvanceOf(spec, fontKeyId, cp) {
   const ref = spec.advancesRef ?? spec.advanceProvider ?? spec.cache ?? spec.advanceTable ?? spec.glyphAdvances ?? null;
   if (ref == null) return undefined;
   if (typeof ref !== 'function' && typeof ref.resolveBaseAdvance === 'function') {
     return ref.resolveBaseAdvance(fontKeyId, cp);
   }
-  return readGlyphAdvanceFromSource(ref, fontKeyId, cp, prevCp);
+  const argKind = spec.advanceResolverArg ?? spec.advanceProviderArg ?? spec.resolverArg;
+  return readGlyphAdvanceFromSource(ref, fontKeyId, cp, -1, argKind);
 }
 
 function resolvePenOut(spec, count) {
@@ -258,43 +218,41 @@ export function penRun(spec = {}) {
   const widths = outBuf.widths;
   codePoints.set(cps, 0);
 
-  const baseAdv = new Float32Array(n);
-  const kernAppliedByCache = new Uint8Array(n);
-  const kernTable = makeKernLookup(spec);
-  const cacheRef = spec.advancesRef && typeof spec.advancesRef === 'object' && typeof spec.advancesRef.advanceOf === 'function'
-    ? spec.advancesRef
-    : null;
-  const useCacheAdvanceOf = Boolean(cacheRef && !kernTable);
+  const adv0 = new Float32Array(n);
+  const kernPrev = new Float32Array(n);
+  const kernNext = new Float32Array(n);
+  const kernLookup = makeKernLookup(spec);
 
   let missingAdvance = false;
-  let prevCp = -1;
   for (let i = 0; i < n; i += 1) {
-    const cp = codePoints[i];
-    let step;
-    if (useCacheAdvanceOf) {
-      const v = cacheRef.advanceOf(fontKeyId, cp, i === 0 ? -1 : prevCp);
-      if (typeof v === 'number' && Number.isFinite(v)) {
-        step = v;
-        kernAppliedByCache[i] = 1;
-      }
+    const base = baseAdvanceOf(spec, fontKeyId, codePoints[i]);
+    if (typeof base === 'number' && Number.isFinite(base)) {
+      adv0[i] = Math.fround(base);
     } else {
-      const base = baseAdvanceOf(spec, fontKeyId, cp, prevCp);
-      if (typeof base === 'number' && Number.isFinite(base)) {
-        const kern = kernTable && prevCp >= 0 ? kernTable(prevCp, cp) : 0;
-        step = Math.fround(base + kern);
-      }
-    }
-    if (step !== undefined && Number.isFinite(step)) {
-      baseAdv[i] = Math.fround(step + letterSpacingToAdd);
-    } else {
-      baseAdv[i] = 0;
+      adv0[i] = 0;
       missingAdvance = true;
     }
-    prevCp = cp;
+  }
+  if (kernLookup) {
+    for (let i = 1; i < n; i += 1) {
+      const k = kernLookup(codePoints[i - 1], codePoints[i], fontKeyId);
+      kernPrev[i] = Number.isFinite(k) ? Math.fround(k) : 0;
+    }
+    for (let i = 0; i + 1 < n; i += 1) {
+      const k = kernLookup(codePoints[i], codePoints[i + 1], fontKeyId);
+      kernNext[i] = Number.isFinite(k) ? Math.fround(k) : 0;
+    }
   }
 
+  const ls = Math.fround(letterSpacingToAdd);
+  const glyphAdv = new Float32Array(n);
+  for (let i = 0; i < n; i += 1) {
+    glyphAdv[i] = Math.fround(adv0[i] + ls);
+  }
   let naturalPen = 0;
-  for (let i = 0; i < n; i += 1) naturalPen = Math.fround(naturalPen + baseAdv[i]);
+  for (let i = 0; i < n; i += 1) {
+    naturalPen = Math.fround(naturalPen + glyphAdv[i] + (i > 0 ? kernPrev[i] : 0));
+  }
   const naturalWidth = Math.max(0, naturalPen);
 
   let fastPathFailReason = null;
@@ -355,7 +313,7 @@ export function penRun(spec = {}) {
         if (j > lineStart && isBreakBetween(codePoints[j - 1], cp)) {
           lastBreak = j;
         }
-        const advJ = lineAdvFor(cp, prev, j, baseAdv, spec, fontKeyId, kernTable, useCacheAdvanceOf, kernAppliedByCache, letterSpacingToAdd);
+        const advJ = j === lineStart ? glyphAdv[j] : Math.fround(glyphAdv[j] + kernPrev[j]);
         const candidateW = Math.fround(curW + advJ);
         if (candidateW > wrapLimit && j > lineStart) {
           nextStart = lastBreak > lineStart ? lastBreak : j;
@@ -385,6 +343,7 @@ export function penRun(spec = {}) {
     ? fixedWidthNum
     : (availWidth !== undefined ? availWidth : naturalWidth);
 
+  const stepOrigins = new Float32Array(n);
   let by = firstBaseline;
   let firstLineOriginX = boxLeftF32;
   for (let li = 0; li < lineCount; li += 1) {
@@ -398,27 +357,24 @@ export function penRun(spec = {}) {
       while (contentEnd > s && codePoints[contentEnd - 1] === 0x20) contentEnd -= 1;
     }
 
-    let linePen = 0;
-    let prev = -1;
     for (let i = s; i < e; i += 1) {
-      let w;
-      if (li === 0 && lineCount === 1) {
-        w = baseAdv[i];
-      } else {
-        w = lineAdvFor(codePoints[i], prev, i, baseAdv, spec, fontKeyId, kernTable, useCacheAdvanceOf, kernAppliedByCache, letterSpacingToAdd);
-      }
-      widths[i] = w;
-      if (i < contentEnd) linePen = Math.fround(linePen + w);
-      prev = codePoints[i];
+      const kFromPrev = i > s ? kernPrev[i] : 0;
+      const kToNext = i + 1 < e ? kernNext[i] : 0;
+      widths[i] = Math.fround(glyphAdv[i] + kFromPrev);
+      stepOrigins[i] = Math.fround(glyphAdv[i] + kToNext);
     }
-    const lineW = Math.max(0, linePen);
+    let prefixAdvWidth = 0;
+    for (let i = s; i < e; i += 1) {
+      prefixAdvWidth = Math.fround(prefixAdvWidth + widths[i]);
+    }
+    const lineW = Math.max(0, prefixAdvWidth);
     lineWidths.push(lineW);
     const offset = alignOffsetFor(textAlign, alignBoxWidth, lineW);
     const originX = Math.fround(boxLeftF32 + offset);
     let penPos = 0;
     for (let i = s; i < e; i += 1) {
       xs[i] = Math.fround(originX + penPos);
-      penPos = Math.fround(penPos + widths[i]);
+      penPos = Math.fround(penPos + stepOrigins[i]);
     }
     if (li === 0) firstLineOriginX = originX;
   }
@@ -439,11 +395,15 @@ export function penRun(spec = {}) {
   } else if (spec.hasFirstLine || spec.hasFirstLineRule || spec.hasEmptySelector || spec.hasHasSelector) {
     needsLayout = true;
     layoutReason = 'pseudo-state-dependency';
-  } else if (spec.metricsRevMismatch || spec.fontProfileMismatch || spec.prebakedVerified === false) {
+  } else if (spec.fontGenerationMismatch || spec.metricsRevMismatch || spec.fontProfileMismatch || spec.prebakedFontUnverified || spec.prebakedVerified === false) {
     needsLayout = true;
-    layoutReason = spec.metricsRevMismatch
-      ? 'metrics-rev-mismatch'
-      : (spec.fontProfileMismatch ? 'font-profile-mismatch' : 'font-not-verified');
+    layoutReason = spec.fontGenerationMismatch
+      ? 'font-generation-mismatch'
+      : (spec.metricsRevMismatch
+        ? 'metrics-rev-mismatch'
+        : (spec.fontProfileMismatch
+          ? 'font-profile-mismatch'
+          : (spec.prebakedFontUnverified ? 'font-profile-unverified' : 'font-not-verified')));
   } else if (String(spec.direction || '').toLowerCase() === 'rtl') {
     needsLayout = true;
     layoutReason = 'direction-rtl';
@@ -473,6 +433,7 @@ export function penRun(spec = {}) {
     x: xs,
     widths,
     advances,
+    stepOrigins,
     count: n,
     glyphCount: n,
     naturalWidth,
@@ -492,22 +453,9 @@ export function penRun(spec = {}) {
     text,
     fontKeyId,
     metricsRev: spec.metricsRev,
-    epoch: spec.epoch,
+    epoch: spec.epoch !== undefined ? spec.epoch : spec.fontGeneration,
+    fontGeneration: spec.epoch !== undefined ? spec.epoch : spec.fontGeneration,
   };
-}
-
-function lineAdvFor(cp, prev, idx, baseAdv, spec, fontKeyId, kernTable, useCacheAdvanceOf, kernAppliedByCache, letterSpacingToAdd) {
-  if (useCacheAdvanceOf && spec.advancesRef && typeof spec.advancesRef.advanceOf === 'function') {
-    const v = spec.advancesRef.advanceOf(fontKeyId, cp, prev >= 0 ? prev : -1);
-    if (typeof v === 'number' && Number.isFinite(v)) {
-      return Math.fround(v + letterSpacingToAdd);
-    }
-    return baseAdv[idx];
-  }
-  let base = baseAdvanceOf(spec, fontKeyId, cp, prev);
-  if (base === undefined || !Number.isFinite(base)) base = baseAdv[idx];
-  const kern = kernTable && prev >= 0 && !kernAppliedByCache[idx] ? kernTable(prev, cp) : 0;
-  return Math.fround(Math.fround(base + kern) + letterSpacingToAdd);
 }
 
 export const computePenRun = penRun;
@@ -524,9 +472,43 @@ function unwrapPen(penOrResult) {
   return penOrResult;
 }
 
+function generationTag(pen) {
+  return pen.epoch !== undefined ? pen.epoch : (pen.fontGeneration !== undefined ? pen.fontGeneration : undefined);
+}
+
+function isGenerationChanged(prev, next) {
+  const ePrev = generationTag(prev);
+  const eNext = generationTag(next);
+  if (ePrev !== undefined && eNext !== undefined && ePrev !== eNext) return true;
+  if (prev.metricsRev !== undefined && next.metricsRev !== undefined && prev.metricsRev !== next.metricsRev) return true;
+  if (prev.fontProfileHash != null && next.fontProfileHash != null && prev.fontProfileHash !== next.fontProfileHash) return true;
+  return false;
+}
+
 export function diffPenPositions(prevPenOrResult, nextPenOrResult, options = {}) {
   const prev = unwrapPen(prevPenOrResult);
   const next = unwrapPen(nextPenOrResult);
+  if (prev && next && isGenerationChanged(prev, next)) {
+    return {
+      sameTopology: false,
+      topologyChanged: true,
+      canPatch: false,
+      changed: true,
+      xChanged: true,
+      translationOnly: false,
+      reason: 'generation-changed',
+      dx: 0,
+      uniformDx: 0,
+      start: 0,
+      end: prev.count !== undefined ? prev.count : (prev.codePoints ? prev.codePoints.length : 0),
+      glyphStart: 0,
+      glyphEnd: prev.count !== undefined ? prev.count : (prev.codePoints ? prev.codePoints.length : 0),
+      glyphCount: prev.count !== undefined ? prev.count : (prev.codePoints ? prev.codePoints.length : 0),
+      ranges: [],
+      byteRanges: [],
+      xDelta: null,
+    };
+  }
   if (!prev || !next || !prev.codePoints || !next.codePoints || !prev.x || !next.x) {
     return {
       sameTopology: false,
@@ -652,31 +634,74 @@ export function diffPenPositions(prevPenOrResult, nextPenOrResult, options = {})
 export const computePenDelta = diffPenPositions;
 export const diffGlyphPositions = diffPenPositions;
 
+function isStaticAdvanceTable(ref) {
+  if (ref == null || typeof ref === 'function') return false;
+  if (typeof ref.getCharAdvance === 'function' || typeof ref.resolveBaseAdvance === 'function') {
+    const hasRuntimeResolver = Boolean(ref._advanceResolver) || ref.isRuntimeCharCache === true;
+    const hasStaticTable = Boolean(ref._advanceTable);
+    if (hasStaticTable) return true;
+    if (hasRuntimeResolver) return false;
+    return ref.usesStaticPrebaked !== undefined ? Boolean(ref.usesStaticPrebaked) : false;
+  }
+  return true;
+}
+
+function epochOfSource(source) {
+  if (source == null || typeof source !== 'object') return undefined;
+  if (source.boundEpoch !== undefined) return source.boundEpoch;
+  if (source.prebakedEpoch !== undefined) return source.prebakedEpoch;
+  if (source.fontGeneration !== undefined) return source.fontGeneration;
+  if (source.epoch !== undefined) return source.epoch;
+  if (source.generation !== undefined && typeof source.generation === 'number') return source.generation;
+  return undefined;
+}
+
 export function measureSlotText(slotSpec, text, deps = {}) {
   const slot = slotSpec && typeof slotSpec === 'object' ? slotSpec : {};
   const d = deps && typeof deps === 'object' ? deps : {};
   const controller = d.generation ?? d.controller ?? d.generationController ?? null;
-  const metricsRevNow = controller && typeof controller === 'object' && controller.metricsRev !== undefined
+  const hasCtrl = Boolean(controller && typeof controller === 'object');
+  const epochNow = hasCtrl && controller.epoch !== undefined ? controller.epoch : (d.epoch !== undefined ? d.epoch : undefined);
+  const metricsRevNow = hasCtrl && controller.metricsRev !== undefined
     ? controller.metricsRev
     : (d.metricsRev !== undefined ? d.metricsRev : undefined);
-  const profileHashNow = controller && typeof controller === 'object'
+  const profileHashNow = hasCtrl
     ? controller.fontProfileHash
     : (d.fontProfileHash !== undefined ? d.fontProfileHash : undefined);
+
+  const providerKind = slot.providerKind ?? slot.advanceProviderKind ?? d.providerKind ?? d.advanceProviderKind;
+  const rawProvider = slot.advanceProvider ?? d.advanceProvider ?? null;
+  const explicitAdvances = slot.advancesRef ?? d.advancesRef ?? slot.advanceTable ?? d.advanceTable ?? slot.cache ?? d.cache ?? null;
+  const wholeTextProviderOnly = rawProvider != null && explicitAdvances == null && providerKind === 'text';
+
+  const advancesRef = explicitAdvances
+    ?? (providerKind === 'text' ? null : rawProvider);
+
+  const refEpochBefore = epochOfSource(advancesRef);
+  const slotEpoch = slot.fontGeneration ?? slot.epoch ?? slot.prebakedEpoch;
+  const declaredEpoch = slotEpoch !== undefined ? slotEpoch : refEpochBefore;
+  const fontGenerationMismatch = Boolean(
+    epochNow !== undefined
+    && (
+      (slotEpoch !== undefined && slotEpoch !== epochNow)
+      || (declaredEpoch !== undefined && declaredEpoch !== epochNow)
+    ),
+  );
 
   const slotMetricsRev = slot.fontMetricsRev !== undefined ? slot.fontMetricsRev : slot.metricsRev;
   const metricsRevMismatch = slotMetricsRev !== undefined && metricsRevNow !== undefined && slotMetricsRev !== metricsRevNow;
   const slotProfileHash = slot.fontProfileHash !== undefined ? slot.fontProfileHash : slot.profileHash;
   const fontProfileMismatch = slotProfileHash != null && profileHashNow != null && slotProfileHash !== profileHashNow;
 
-  const advancesRef = slot.advancesRef
-    ?? d.advancesRef
-    ?? slot.advanceTable
-    ?? d.advanceTable
-    ?? slot.cache
-    ?? d.cache
-    ?? slot.advanceProvider
-    ?? d.advanceProvider
-    ?? null;
+  const staticPrebaked = slot.usesStaticPrebaked !== undefined ? Boolean(slot.usesStaticPrebaked) : isStaticAdvanceTable(advancesRef);
+  const allowUnverified = (slot.allowUnverifiedAdvances === true || d.allowUnverifiedAdvances === true) && !staticPrebaked;
+  const hasUnverifiedFlag = hasCtrl && controller.prebakedVerified !== undefined;
+  const requireVerified = slot.requireVerifiedFont !== false && d.requireVerifiedFont !== false;
+  const prebakedFontUnverified = Boolean(
+    (hasUnverifiedFlag && controller.prebakedVerified === false && staticPrebaked && !allowUnverified && requireVerified)
+    || (slot.prebakedVerified === false)
+    || ((d.requireVerifiedFont === true || slot.requireVerifiedFont === true) && (hasCtrl ? controller.prebakedVerified !== true : true)),
+  );
 
   const fixedWidth = slot.fixedWidth !== undefined ? slot.fixedWidth : d.fixedWidth;
   const availWidth = slot.availWidth !== undefined
@@ -686,7 +711,8 @@ export function measureSlotText(slotSpec, text, deps = {}) {
   const penSpec = {
     text: text == null ? '' : String(text),
     fontKeyId: slot.fontKeyId !== undefined ? slot.fontKeyId : (d.fontKeyId !== undefined ? d.fontKeyId : 0),
-    advancesRef,
+    advancesRef: wholeTextProviderOnly ? null : advancesRef,
+    advanceResolverArg: slot.advanceResolverArg ?? slot.advanceProviderArg ?? d.advanceResolverArg ?? d.advanceProviderArg,
     letterSpacing: slot.letterSpacing !== undefined ? slot.letterSpacing : (d.letterSpacing !== undefined ? d.letterSpacing : 0),
     advancesIncludeLetterSpacing: slot.advancesIncludeLetterSpacing === true || d.advancesIncludeLetterSpacing === true,
     availWidth,
@@ -708,21 +734,40 @@ export function measureSlotText(slotSpec, text, deps = {}) {
     hasEmptySelector: Boolean(slot.hasEmptySelector ?? d.hasEmptySelector ?? false),
     hasHasSelector: Boolean(slot.hasHasSelector ?? d.hasHasSelector ?? false),
     metricsRev: metricsRevNow !== undefined ? metricsRevNow : slotMetricsRev,
-    epoch: controller && typeof controller === 'object' ? controller.epoch : d.epoch,
+    epoch: epochNow !== undefined ? epochNow : slotEpoch,
+    fontGeneration: epochNow !== undefined ? epochNow : slotEpoch,
+    fontProfileHash: profileHashNow,
+    fontGenerationMismatch,
     metricsRevMismatch,
     fontProfileMismatch,
-    prebakedVerified: slot.prebakedVerified !== undefined
-      ? slot.prebakedVerified
-      : ((d.requireVerifiedFont === true || slot.requireVerifiedFont === true)
-        ? (controller && typeof controller === 'object' ? controller.prebakedVerified === true : false)
-        : undefined),
+    prebakedFontUnverified,
   };
 
   const pen = penRun(penSpec);
-  const tier = pen.fastPath && !pen.needsLayout ? 1 : 2;
-  const width = pen.width;
-  const reason = tier === 1 ? 'ok' : (pen.reason || 'l1-rejected');
   const previousPen = slot.previousPen ?? slot.prevPen ?? d.previousPen ?? d.prevPen;
+  const previousPenMismatch = Boolean(previousPen && epochNow !== undefined && (
+    (generationTag(previousPen) !== undefined && generationTag(previousPen) !== epochNow)
+    || (previousPen.metricsRev !== undefined && metricsRevNow !== undefined && previousPen.metricsRev !== metricsRevNow)
+  ));
+
+  let tier = pen.fastPath && !pen.needsLayout ? 1 : 2;
+  let reason = tier === 1 ? 'ok' : (pen.reason || 'l1-rejected');
+  if (wholeTextProviderOnly) {
+    tier = 2;
+    reason = 'whole-text-provider-not-char-advance';
+    pen.tier = 2;
+    pen.needsLayout = true;
+    pen.reason = reason;
+  } else if (tier === 1 && previousPenMismatch) {
+    tier = 2;
+    reason = 'font-generation-mismatch';
+    pen.tier = 2;
+    pen.needsLayout = true;
+    pen.reason = 'font-generation-mismatch';
+    pen.layoutReason = 'font-generation-mismatch';
+  }
+
+  const width = pen.width;
   const delta = previousPen ? diffPenPositions(previousPen, pen, d.diffOptions || slot.diffOptions || {}) : null;
 
   return {

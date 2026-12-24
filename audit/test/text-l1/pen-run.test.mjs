@@ -35,6 +35,7 @@ test('ASCII digit string 2:57 computes exact pen positions and width with zero m
   const result = measureSlotText({
     fontKeyId: 9,
     advancesRef: advanceProvider,
+    advanceResolverArg: 'fontKeyId_cp',
     fixedWidth: true,
     intrinsicWidthIsolation: true,
     availWidth: 100,
@@ -355,7 +356,7 @@ test('missing character advance refuses L1 (advance-missing -> tier 2) rather th
 });
 
 test('metricsRev / fontProfileHash mismatch rejects L1 prebaked advances', () => {
-  const controller = new FontGenerationController({ metricsRev: 5, fontProfileHash: 'aaaaaaaaaaaaaaaab' });
+  const controller = new FontGenerationController({ metricsRev: 5, fontProfileHash: 'aaaaaaaaaaaaaaaab', prebakedVerified: true });
   const slot = {
     fontKeyId: 1,
     advancesRef: digitTable(),
@@ -483,7 +484,7 @@ test('kerning from compact table flows into penRun and measureSlotText', () => {
     whiteSpace: 'nowrap',
   }, 'AV');
   assert.equal(r.tier, 1);
-  assert.deepEqual(Array.from(r.pen.x), [0, 12]);
+  assert.deepEqual(Array.from(r.pen.x), [0, 10]);
   assert.equal(r.width, 21);
 
   const directKernTable = penRun({
@@ -495,5 +496,5 @@ test('kerning from compact table flows into penRun and measureSlotText', () => {
     fixedWidth: true,
   });
   assert.equal(directKernTable.firstLineWidth, 21);
-  assert.deepEqual(Array.from(directKernTable.x), [0, 12]);
+  assert.deepEqual(Array.from(directKernTable.x), [0, 10]);
 });

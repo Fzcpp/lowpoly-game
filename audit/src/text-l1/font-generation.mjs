@@ -307,7 +307,19 @@ function extractActualProbes(refProbes, actualOrOptions, expected, controller, r
 function runMatchFontProfile(expected, toleranceBitsOrEpsilon, actualOrOptions, controller) {
   const tol = normalizeTolerance(toleranceBitsOrEpsilon);
   const ref = extractReference(expected, controller);
-  const refProbes = ref.probes;
+  let refProbes = ref.probes;
+  let fallbackRefProbes = false;
+  if (refProbes.length === 0 && ref.profileHash != null) {
+    fallbackRefProbes = true;
+    if (controller && Array.isArray(controller.referenceProbes) && controller.referenceProbes.length > 0) {
+      refProbes = normalizeReferenceProbes(controller.referenceProbes);
+    } else if (actualOrOptions != null && typeof actualOrOptions === 'object' && Array.isArray(actualOrOptions.referenceProbes || actualOrOptions.probeStrings)) {
+      const probeList = actualOrOptions.referenceProbes || actualOrOptions.probeStrings;
+      refProbes = normalizeReferenceProbes(probeList.map((item) => (typeof item === 'string' ? { probeString: item, advance: 0 } : item)));
+    } else if (typeof actualOrOptions === 'function' && Array.isArray(actualOrOptions.probes)) {
+      refProbes = normalizeReferenceProbes(actualOrOptions.probes.map((item) => (typeof item === 'string' ? { probeString: item, advance: 0 } : item)));
+    }
+  }
   const actualProbes = extractActualProbes(refProbes, actualOrOptions, expected, controller, ref.profileHash);
 
   if (actualProbes == null || actualProbes === undefined) {
@@ -376,6 +388,33 @@ function runMatchFontProfile(expected, toleranceBitsOrEpsilon, actualOrOptions, 
       maxUlpError: Infinity,
       checkedCount: 0,
     };
+  }
+
+  if (fallbackRefProbes && ref.profileHash != null) {
+    const actualHash = computeReferenceProbesHash(actualProbes);
+    if (hashMatches(ref.profileHash, actualHash)) {
+      return {
+        match: true,
+        reason: 'ok',
+        failedProbeIndex: -1,
+        maxRelError: 0,
+        maxUlpError: 0,
+        checkedCount: refProbes.length,
+        profileHash: actualHash.profileHash,
+      };
+    }
+    const hasPositiveTol = tol.mode === 'bits' ? tol.bits > 0 : tol.epsilon > 0;
+    if (!hasPositiveTol) {
+      return {
+        match: false,
+        reason: 'profile-hash-mismatch',
+        failedProbeIndex: -1,
+        maxRelError: Infinity,
+        maxUlpError: Infinity,
+        checkedCount: refProbes.length,
+        profileHash: actualHash.profileHash,
+      };
+    }
   }
 
   let match = true;
