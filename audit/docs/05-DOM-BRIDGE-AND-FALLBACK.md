@@ -86,11 +86,11 @@
 - **统计口径与精确比例**：对 9 款 CSS 中所有 `@keyframes` 块逐 `from`/`to`/`N%` 步骤提取属性声明（每条步骤里的属性声明计一次，不在同帧内去重合并不同步骤）：9 款合计 **`transform` + `opacity` 声明 213 条，全部属性声明 223 条，`213 / 223 = 95.515% ≈ 95.5%`**。
   - **`opacity` 口径**：9 款 CSS 的 `@keyframes` 步骤中 `opacity` 共 **101 条**声明、出现在 **49 个**关键帧块（其中 38 块同时含 `transform`、11 块仅含 `opacity`；另有 11 块仅含 `transform`）。旧稿「26 个关键帧定义位置」无对应统计口径，已删除更正。
   - **非 transform/opacity 声明共 10 条** = `box-shadow` **8 条** + `color` **1 条** + `background` **1 条**，来自 **6 个**关键帧块（9 款 CSS 逐块核实）：
-    - `games/clash-royale/ui/game.css` `clockUrgent`：2 条 `box-shadow`（步骤 `100%`/`50%`）；
+    - `games/clash-royale/ui/game.css` `clockUrgent`：2 条 `box-shadow`（步骤 `0%, 100%`/`50%`）；
     - `games/boxhead/ui/game.css` `flash`：1 条 `color`（步骤 `0%`：`color: var(--accent)`，同块另有 `transform` 声明）；
     - `games/brick-breaker/styles.css` `combo-pulse`：2 条 `box-shadow`（`from`/`to`）；
     - `games/sheep-sheep/styles.css` `incoming-glow`：2 条 `box-shadow`（`from`/`to`）；
-    - `games/fruit-ninja/styles.css` `mark-pulse`：2 条 `box-shadow`（`100%`/`50%`）；
+    - `games/fruit-ninja/styles.css` `mark-pulse`：2 条 `box-shadow`（步骤 `0%, 100%`/`50%`）；
     - `games/fruit-ninja/styles.css` `life-lost`：1 条 `background`（步骤 `0%`：`background: var(--gold)`，同块另有 `transform` 声明）。
     - 恒等式核对：`transform` 112 + `opacity` 101 + `box-shadow` 8 + `color` 1 + `background` 1 = 223 条；非 TO 10 条 = 2+1+2+2+2+1 = 10。
 - **补充另一分母口径（防混读）**：若按「整个 `@keyframes` 块是否只含 transform/opacity」统计，9 款共 **66 个 `@keyframes` 块**，其中 **60 个纯 transform/opacity 块**（`60/66 = 90.909% ≈ 90.9%`）= 38 块 transform+opacity + 11 块仅 opacity + 11 块仅 transform；其余 **6 个**非纯 TO 块为 4 个仅 `box-shadow` 块（`clockUrgent`/`combo-pulse`/`incoming-glow`/`mark-pulse`）+ `flash`（`color`+`transform`）+ `life-lost`（`background`+`transform`）。**跨文档统一引用的 95.5% 指「213/223 条 keyframe 步进属性声明为 transform/opacity」这一口径**，文中引用时须写明分母。两种口径共同证明：9 款 CSS 动画负载压倒性是**合成属性（transform/opacity）**，不触发几何重排，优化重点应放在合成/实例属性批更新而非布局重算；6 个含 `box-shadow`/`color`/`background` 的关键帧属于 paint-only 动画，不得送进布局内核（与 `04-LAYOUT-AND-TEXT-PIPELINE.md` §5.2 绘制参数不进内核一致）。
@@ -308,7 +308,7 @@
   - `cardCollection.innerHTML = ''`（`:277`）→ 22 张可见卡（`CARDS` 实测 22 张，`games/clash-royale/src/core/cards.ts:64` 数组、`cardFilter` 默认 `'all'` `games/clash-royale/src/main.ts:134`）各 `cardElement` 新建 `<button>` 并 append（`:280-291`）→ 22 顶层按钮 + 132 内层 = **154 个元素**（`deckSlots` 56 + `cardCollection` 154 = **210**，与运行时探针实测 `dsAll=56, ccAll=154` 完全吻合）；
   - `presetList.innerHTML = ''`（`:299`）→ `DECK_PRESETS` 5 项（`games/clash-royale/src/core/cards.ts:224`）每项新建 `button` + `btn.innerHTML = <b>...</b><small>...</small>`（`games/clash-royale/src/main.ts:301-310`）→ 5 按钮 + 10 内层 = **15 个元素**；
   - 末尾 `renderCardDetail(detail)`（`:320-321` → `:379-382`）执行 `cardDetail.innerHTML = cardDetailMarkup(card)`，以及 `renderTitleDeck()`（`:322` → `:196-214`）执行 `titleDeckPreview.innerHTML = ''`（`:199`）+ 8 个 `slot = document.createElement('span')`（`:202`）+ 8 次 `slot.innerHTML = <img...><i>...</i>`（`:212`）→ 8 个 `span` + 16 内层 = **24 个元素**。
-  - `cardDetailMarkup`（`:343-377`）元素数 = 11 个固定标签 + 每条 stat 3 个标签（`div.detail-stat` + `span` + `b`，`:374`）。按 `games/clash-royale/src/core/cards.ts` 各卡字段（并对 9 款游戏各自仓库的卡牌数据文件静态统计）计算：6 张多单位 troop（`skeletons`/`goblins`/`archers`/`barbarians`/`skeleton-army`/`minions`，含 `CARDS[0]` `skeletons`）有 **8 条 stats** → 详情 **35** 元素；默认 `knight`（`DEFAULT_DECK[0]`）有 **7 条 stats** → 详情 **32** 元素（32 与 B4 preflight 实测 `cardDetailMarkup` 样本 `32el` 完全一致，`innerhtml-skeleton-preflight.md:79`）。
+  - `cardDetailMarkup`（`:343-377`）元素数 = 11 个固定标签 + 每条 stat 3 个标签（`div.detail-stat` + `span` + `b`，`:374`）。按 `games/clash-royale/src/core/cards.ts` 各卡字段计算（仅 `games/clash-royale` 有该卡牌数据文件 `src/core/cards.ts`，其余 8 款无此文件）：6 张多单位 troop（`skeletons`/`goblins`/`archers`/`barbarians`/`skeleton-army`/`minions`，含 `CARDS[0]` `skeletons`）有 **8 条 stats** → 详情 **35** 元素；默认 `knight`（`DEFAULT_DECK[0]`）有 **7 条 stats** → 详情 **32** 元素（32 与 B4 preflight 实测 `cardDetailMarkup` 样本 `32el` 完全一致，`innerhtml-skeleton-preflight.md:79`）。
   - **因此每遍新建元素总数 = 56 + 154 + 15 + 24 + (35 或 32) = 284（8-stat 详情卡）或 281（knight 详情卡）**；`openDeck` 一遍点击连调两次 `renderDeck`，合计新建元素 = **284 × 2 = 568**（8-stat 详情卡口径，正是任务书引用的 568 实证）或 562（默认 `knight` 详情口径）。两种数字关系与差异来源在此写明，杜绝口径含糊。
 - **按创建通道拆解 568（关键边界，防把外层按钮算到 innerHTML 头上）**：
   - 外层 `document.createElement` 新建元素：每遍 8 个 slot `button` + 22 个收藏 `button` + 5 个 preset `button` + 8 个标题预览 `span` = **43 个/遍**，两遍 = **86 个外层元素**——与运行时探针实测「显式 `document.createElement` 计数为 **86 次/窗**」（`.team/work/render/switch-peak-cause-probe.md:192`）**精确相等**！
