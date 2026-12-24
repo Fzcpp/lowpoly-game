@@ -2448,7 +2448,8 @@ export function renderMarkdownReport(report) {
   lines.push('');
   lines.push('裁决器另覆盖并拒绝：`allGlDrawCalls !== glDrawCallsUi + otherDrawCalls` 恒等式破坏、`Ui = Direct + BuildRun + OtherUiBucket` 子桶恒等式破坏、实例数与实例 draw 数矛盾（如 `instancesDrawnTotal=0` 而 `instanceDrawCalls>0`）、缺必需计数字段、`programSwitches > useProgramCalls`、`fboBindCalls` 分桶不平、非法阈值覆盖或试图放大阈值。');
   lines.push('');
-  lines.push('单场景 `pass` 仅代表该场景记录有效且参与 UI 绘制帧的 `mean` 与 `median` 同时 ≤ 阈值（硬门固定 `mean-and-median` 规则，传 `statRule:\'median\'` 或 `\'mean\'` 判 `stat-rule-not-allowed` / `invalid`）。四场景证书 `fullM1FourScenarioCertificate` 的签发条件与代码完全一致：默认（`requireAllScenarios` 未传或 `true`）、未指定单场景 `options.scenario`、四场景全部提供有效记录并同时 pass、所有窗口标志来自所有来源均为 `true` 且无冲突、`uiPassDepth` 每帧均为 `0`、无 `pageErrors`/`pageErrorsTotal>0`，此时 `fullM1FourScenarioCertificate=true`；显式传 `requireAllScenarios:false` 或 `scenario` 参数（单场景模式）时**永不签发**该证书（`fullM1FourScenarioCertificate` 恒为 `false`）。');
+  lines.push('窗口与错误元数据由单一递归收集器 `collectMetadataFromContainer` 统一扫描以下全部来源：① `options`（含嵌套 `window`/`windowInfo`）；② 顶层 envelope 及 `envelope.records` 解析后的内层对象（含 JSON 字符串形式）；③ 场景 map 容器本身（含其上附带的 `window`/`windowInfo`/窗口标志/`pageErrors`）；④ 每个场景值里的 `{ records, ... }` 场景级 envelope（含嵌套 `window`/`windowInfo`）；⑤ 每一帧原始记录的外层对象、`window`/`windowInfo` 子容器以及内层 `gl` 子对象。任一来源出现显式 `false`、非布尔标志值、跨来源 `true`/`false` 冲突、非空/非零 `pageErrors`/`pageErrorsTotal`/`pageerrorCount`，或非 plain object 的 `window`/`windowInfo` 容器（`window-container-invalid:*`）一律判 `invalid`（外层 `true`/`pageErrors: 0` 无法覆盖内层 `false`/非零错误；显式 `true` 标志与 `pageErrors: 0`/`[]` 合法放行）。任何 envelope 层级的对象若同时含 `records` 与任一已声明场景键/别名（包括场景级 envelope 里混放场景键），一律判 `ambiguous-input-shape`。');
+  lines.push('单场景 `pass` 仅代表该场景记录有效且参与 UI 绘制帧的 `mean` 与 `median` 同时 ≤ 阈值（硬门固定 `mean-and-median` 规则，传 `statRule:\'median\'` 或 `\'mean\'` 判 `stat-rule-not-allowed` / `invalid`）。四场景证书 `fullM1FourScenarioCertificate` 的签发条件与代码完全一致：默认（`requireAllScenarios` 未传或 `true`）、未指定单场景 `options.scenario`、四场景全部提供有效记录并同时 pass、上述所有递归来源收集到的窗口标志全部为 `true` 且无冲突、`uiPassDepth` 每帧均为 `0`、所有来源均无 `pageErrors` 非空或非零 `pageErrorsTotal`/`pageerrorCount`，此时 `fullM1FourScenarioCertificate=true`；显式传 `requireAllScenarios:false` 或 `scenario` 参数（单场景模式）时**永不签发**该证书（`fullM1FourScenarioCertificate` 恒为 `false`）。');
   lines.push('');
 
   if (report.localMockSummary) {
@@ -2743,9 +2744,11 @@ export async function main(argv = process.argv.slice(2)) {
   report.remoteCleanup = cleanupBox;
 
   // Run our own pure-Node unit tests locally (no browser, no network) and record exact summary in report.
-  const testFiles = ['gl-counter-init.test.mjs', 'gl-gate-evaluator.test.mjs', 'run-gl-gate-verify.test.mjs']
-    .map((f) => path.join(AUDIT_DIR, 'test', 'gl-gate', f))
-    .filter((p) => fs.existsSync(p));
+  const testDir = path.join(AUDIT_DIR, 'test', 'gl-gate');
+  const testFiles = (fs.existsSync(testDir) ? fs.readdirSync(testDir) : [])
+    .filter((f) => f.endsWith('.test.mjs'))
+    .sort()
+    .map((f) => path.join(testDir, f));
   let unitTestsSummary = { ran: false };
   if (testFiles.length > 0) {
     const ut = spawnSync(process.execPath, ['--test', ...testFiles], {

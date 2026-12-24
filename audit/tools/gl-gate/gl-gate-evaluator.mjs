@@ -200,84 +200,128 @@ function checkPageErrorsFields(container, sourceLabel) {
   return out;
 }
 
-// Collect window flag values across ALL symmetric metadata containers and enforce fail-closed semantics:
-// - containers scanned: envelope, envelope.window, envelope.windowInfo, options, options.window, options.windowInfo,
-//   and every scenario-level { records, ... } envelope (plus its .window / .windowInfo).
-// - If window or windowInfo is explicitly present on a container (value !== undefined && !== null) but is NOT
-//   a plain object (e.g. string, number, array), reject with `window-container-invalid:<label>`.
-// - Any explicit false, non-boolean / non-true value (e.g. 'yes'), or cross-source conflict invalidates the run.
-function evaluateWindowFlags(envelopeObj, options, extraSources = []) {
-  const reasonCodes = [];
+function createMetadataContext() {
   const flagValues = {};
   for (const k of WINDOW_FLAG_KEYS) flagValues[k] = [];
-
-  const visitedContainers = new WeakSet();
-
-  const inspectAndCollectContainer = (container, label) => {
-    if (!isPlainObject(container)) return;
-    if (visitedContainers.has(container)) return;
-    visitedContainers.add(container);
-
-    addPlainObject(container, label);
-    const pe = checkPageErrorsFields(container, label);
-    for (const r of pe) {
-      reasonCodes.push(r);
-      if (!reasonCodes.includes('page-errors-nonzero')) reasonCodes.push('page-errors-nonzero');
-    }
-
-    // Recursively inspect nested window / windowInfo containers of every depth.
-    for (const subKey of ['window', 'windowInfo']) {
-      if (hasOwn(container, subKey) && container[subKey] !== undefined && container[subKey] !== null) {
-        const subVal = container[subKey];
-        if (!isPlainObject(subVal)) {
-          reasonCodes.push('window-container-invalid:' + label + '.' + subKey);
-        } else {
-          inspectAndCollectContainer(subVal, label + '.' + subKey);
-        }
-      }
-    }
+  return {
+    flagValues,
+    reasonCodes: [],
+    visited: new WeakSet(),
+    maxDepth: 10,
   };
+}
 
-  const addPlainObject = (obj, label) => {
-    if (!isPlainObject(obj)) return;
-    for (const k of WINDOW_FLAG_KEYS) {
-      if (hasOwn(obj, k) && obj[k] !== undefined) {
-        flagValues[k].push({ value: obj[k], label });
+// Single unified recursive metadata scanner used for EVERY metadata-bearing position in the input:
+// - options and its nested window/windowInfo
+// - top-level envelope and envelope.records (parsed object or JSON string)
+// - scenario map containers themselves (window/windowInfo/pageErrors fields on a scenario map)
+// - scenario-level { records, ... } envelopes (and their .records plain-object metadata if any)
+// - every raw frame record (outer object, nested window/windowInfo, nested gl object)
+//
+// Guarantees:
+// 1. Window flags: explicit `false` or non-boolean (e.g. 'yes', 0, 1) recorded in flagValues & reasonCodes;
+//    explicit `true` recorded only as a true source (normal positive sources never conflict with each other).
+//    Cross-source conflicts are detected during finalizeMetadataContext from the union of all sources, so an
+//    outer `true` can NEVER overwrite an inner `false` (including inside `gl` or `window`/`windowInfo`).
+// 2. pageErrors/pageErrorsTotal/pageerrorCount: non-empty arrays, non-zero numbers, or invalid shapes produce
+//    reasons on that exact container and are NEVER overwritten by another container's `pageErrors: 0`.
+//    Explicit `pageErrors: 0` and `pageErrors: []` are accepted as clean.
+// 3. `window`/`windowInfo` explicitly present (non-null/undefined) but NOT a plain object => window-container-invalid.
+// 4. Any object carrying BOTH `records` and any scenario key/alias => `ambiguous-input-shape` (and with label).
+// 5. Cyclic objects / excessive nesting guarded by WeakSet and depth bound.
+function collectMetadataFromContainer(container, label, ctx, depth = 0) {
+  if (container === null || container === undefined) return;
+
+  if (typeof container === 'string') {
+    // Only recurse into JSON strings that represent objects (records fields or envelopes);
+    // broken JSON frames are reported by frame/scenario validators, not duplicated here as metadata errors.
+    try {
+      const parsed = JSON.parse(container);
+      if (isPlainObject(parsed)) {
+        collectMetadataFromContainer(parsed, label, ctx, depth);
       }
-    }
-  };
+    } catch { /* non-JSON or primitive string; handled by structural validators */ }
+    return;
+  }
 
-  inspectAndCollectContainer(envelopeObj, 'envelope');
-  inspectAndCollectContainer(options, 'options');
-  for (const src of extraSources) {
-    if (src && src.container !== undefined) {
-      inspectAndCollectContainer(src.container, src.label || 'extra-source');
-    } else if (src) {
-      inspectAndCollectContainer(src, 'extra-source');
+  if (!isPlainObject(container)) return;
+  if (ctx.visited.has(container)) return;
+  ctx.visited.add(container);
+
+  if (depth > ctx.maxDepth) {
+    ctx.reasonCodes.push('metadata-depth-exceeded:' + label);
+    return;
+  }
+
+  // a) Direct window flags and pageErrors on this plain object.
+  for (const k of WINDOW_FLAG_KEYS) {
+    if (hasOwn(container, k) && container[k] !== undefined) {
+      ctx.flagValues[k].push({ value: container[k], label });
     }
   }
 
+  const peReasons = checkPageErrorsFields(container, label);
+  for (const r of peReasons) {
+    ctx.reasonCodes.push(r);
+    if (r.startsWith('page-errors-nonzero')) ctx.reasonCodes.push('page-errors-nonzero');
+    if (r.startsWith('page-errors-invalid')) ctx.reasonCodes.push('page-errors-nonzero');
+  }
+
+  // b) Nested window / windowInfo containers.
+  for (const subKey of ['window', 'windowInfo']) {
+    if (hasOwn(container, subKey) && container[subKey] !== undefined && container[subKey] !== null) {
+      const subVal = container[subKey];
+      if (!isPlainObject(subVal)) {
+        ctx.reasonCodes.push('window-container-invalid:' + label + '.' + subKey);
+      } else {
+        collectMetadataFromContainer(subVal, label + '.' + subKey, ctx, depth + 1);
+      }
+    }
+  }
+
+  // c) Embedded `records` metadata + ambiguous-input-shape (records + scenario keys on the same object).
+  if (hasOwn(container, 'records') && container.records !== undefined && container.records !== null) {
+    if (hasAnyScenarioKeyOrAlias(container)) {
+      ctx.reasonCodes.push('ambiguous-input-shape');
+      ctx.reasonCodes.push('ambiguous-input-shape:' + label);
+    }
+    const recVal = container.records;
+    if (isPlainObject(recVal)) {
+      // Inner records container is itself a map / envelope object: recurse to inspect its window/pageErrors metadata.
+      collectMetadataFromContainer(recVal, label + '.records', ctx, depth + 1);
+    } else if (typeof recVal === 'string') {
+      collectMetadataFromContainer(recVal, label + '.records', ctx, depth + 1);
+    }
+  }
+
+  // d) Frame nested `gl` object metadata: scanned independently of outer fields so outer `true` / `pageErrors: 0`
+  //    never washes out inner `gl.windowValid: false` or `gl.pageErrors: ['boom']`.
+  if (hasOwn(container, 'gl') && isPlainObject(container.gl)) {
+    collectMetadataFromContainer(container.gl, label + '.gl', ctx, depth + 1);
+  }
+}
+
+function finalizeMetadataContext(ctx) {
+  const reasonCodes = dedupe(ctx.reasonCodes.slice());
   const normalizedFlags = {};
   for (const k of WINDOW_FLAG_KEYS) {
-    const list = flagValues[k];
+    const list = ctx.flagValues[k];
     const hasFalse = list.some((entry) => entry.value === false);
     const hasNonTrue = list.some((entry) => entry.value !== true);
     const hasTrue = list.some((entry) => entry.value === true);
     const conflict = hasTrue && hasFalse;
     const conflictNonBoolean = list.some((entry) => typeof entry.value !== 'boolean');
 
-    if (list.length === 0 || !hasTrue || hasFalse || hasNonTrue) {
-      normalizedFlags[k] = false;
-    } else {
-      normalizedFlags[k] = true;
-    }
+    normalizedFlags[k] = !(list.length === 0 || !hasTrue || hasFalse || hasNonTrue || conflictNonBoolean);
 
     if (conflict) reasonCodes.push('window-flag-conflict:' + k);
-    if (conflictNonBoolean) reasonCodes.push('window-flag-nonboolean:' + k);
+    if (conflictNonBoolean) {
+      reasonCodes.push('window-flag-nonboolean:' + k);
+      reasonCodes.push('window-flag-non-boolean:' + k);
+    }
     if (hasFalse) {
       reasonCodes.push('window-flag-false:' + k);
     } else if (list.length === 0 || !hasTrue) {
-      // Missing flag from envelope/options level -> invalid; specific well-known code per flag:
       if (k === 'windowValid') reasonCodes.push('window-valid-not-true');
       else if (k === 'chromeLockHeld') reasonCodes.push('chrome-lock-not-held');
       else if (k === 'uiPassDepthBalanced') reasonCodes.push('window-ui-pass-depth-unbalanced');
@@ -288,7 +332,6 @@ function evaluateWindowFlags(envelopeObj, options, extraSources = []) {
       if (!reasonCodes.includes('ui-pass-depth-not-zero')) reasonCodes.push('ui-pass-depth-not-zero');
     }
   }
-
   return { flags: normalizedFlags, reasonCodes: dedupe(reasonCodes) };
 }
 
@@ -614,7 +657,8 @@ function isHardInvalidReason(r) {
     || r === 'ui-pass-depth-not-zero'
     || r.startsWith('window-flag-')
     || r.startsWith('window-container-invalid:')
-    || r === 'ambiguous-input-shape'
+    || r === 'ambiguous-input-shape' || r.startsWith('ambiguous-input-shape:')
+    || r.startsWith('metadata-depth-exceeded:')
     || r.startsWith('page-errors-')
     || r.startsWith('invalid-frame:')
     || r.startsWith('missing-field:')
@@ -838,11 +882,14 @@ function evaluateOneScenario(scenarioKey, scenarioEntry, winFlags, thresholds, g
  *     top-level `pass` reflects only that scenario and `fullM1FourScenarioCertificate` is ALWAYS false.
  *   - Explicit `requireAllScenarios: false` allows evaluating a subset of scenarios, but `fullM1FourScenarioCertificate`
  *     is NEVER issued in that mode.
- * - Window flags are collected across envelope, envelope.window, envelope.windowInfo, options, options.windowInfo,
- *   options.window, every scenario-level `{ records, ... }` envelope (and its nested window/windowInfo), and frame records:
- *   ANY explicit `false`, non-boolean value, cross-source conflict, or invalid non-plain-object `window`/`windowInfo`
- *   container invalidates the whole run (never overwritten by a later `true`). An input object carrying BOTH `records`
- *   and any scenario key/alias at the same level is rejected as `ambiguous-input-shape`.
+ * - Window flags and pageErrors are collected by ONE unified recursive scanner `collectMetadataFromContainer`
+ *   over ALL sources: `options` (and its nested window/windowInfo), top-level envelope and inner `envelope.records`
+ *   (including JSON-stringified records), scenario map containers, every scenario-level `{ records, ... }` envelope,
+ *   and every raw frame record (outer object, nested `window`/`windowInfo`, and inner `gl` object). Explicit `false`,
+ *   non-boolean flag values, cross-source conflicts, non-zero pageErrors, or non-plain-object `window`/`windowInfo`
+ *   containers anywhere invalidate the whole run (outer `true` / `pageErrors: 0` never overwrite inner `false` /
+ *   non-zero pageErrors). Explicit `true` flags and `pageErrors: 0` / `[]` are accepted cleanly. Any object at any
+ *   envelope level carrying BOTH `records` and any scenario key/alias is rejected as `ambiguous-input-shape`.
  * - `pageErrors` non-empty array / >0 number, `pageErrorsTotal > 0` or `pageerrorCount > 0` anywhere => invalid.
  * - Stat rule is fixed to `'mean-and-median'`; passing `statRule: 'median'` or `'mean'` => `stat-rule-not-allowed` (invalid).
  * - Every record must explicitly include integer `uiPassDepth === 0`, `instanceDrawCalls`, `nonInstancedDrawCallsUi`.
@@ -851,6 +898,10 @@ export function evaluateGlGates(records, options = {}) {
   const opts = isPlainObject(options) ? options : {};
   const earlyReasons = [];
 
+  // Single unified metadata context: every envelope, inner records object, scenario map, scenario envelope,
+  // and raw frame record feeds into collectMetadataFromContainer (never merged field-by-field into one object).
+  const metaCtx = createMetadataContext();
+
   let rootInput = records;
   let envelopeObj = null;
   if (typeof rootInput === 'string') {
@@ -858,36 +909,36 @@ export function evaluateGlGates(records, options = {}) {
     rootInput = parsedStr;
   }
 
-  let ambiguousShape = false;
+  // ① options ② top-level rootInput (envelope or map) — scanned via unified scanner.
+  collectMetadataFromContainer(opts, 'options', metaCtx, 0);
+
   if (isPlainObject(rootInput)) {
     const isSingleFrame = hasOwn(rootInput, 'glDrawCallsUi') || hasOwn(rootInput, 'allGlDrawCalls')
       || (hasOwn(rootInput, 'gl') && isPlainObject(rootInput.gl));
     if (!isSingleFrame) {
       envelopeObj = rootInput;
+      collectMetadataFromContainer(envelopeObj, 'envelope', metaCtx, 0);
       if (hasOwn(envelopeObj, 'records')) {
-        // Reject ambiguous shape: an envelope carrying `records` MUST NOT simultaneously carry top-level
-        // scenario keys or aliases (which would otherwise be silently ignored or vice versa).
-        if (hasAnyScenarioKeyOrAlias(envelopeObj)) {
-          ambiguousShape = true;
-        }
         rootInput = envelopeObj.records;
+        // Parse inner records if JSON string (enables both structural evaluation and metadata scan).
+        if (typeof rootInput === 'string') {
+          rootInput = tryParseJson(rootInput, earlyReasons, 'records.records');
+        }
+        // Scan inner records object explicitly as its own label too (WeakSet prevents duplicate scans).
+        collectMetadataFromContainer(rootInput, 'envelope.records', metaCtx, 1);
       }
     }
   }
 
-  // Global reasons from thresholds, statRule, window flags, pageErrors and parse failures.
+  // Global reasons from thresholds, statRule and parse failures.
   const globalReasons = dedupe(earlyReasons);
   if (opts.statRule !== undefined && opts.statRule !== FIXED_STAT_RULE) {
     globalReasons.push('stat-rule-not-allowed');
-  }
-  if (ambiguousShape) {
-    globalReasons.push('ambiguous-input-shape');
   }
 
   const invalidReasonCodesGlobal = [];
   const thresholds = resolveThresholds(opts, globalReasons, invalidReasonCodesGlobal);
 
-  // Handle non-string rootInput that came from stringified non-array JSON (e.g. "123", "null")
   if (typeof records === 'string' && (rootInput === null || typeof rootInput !== 'object')) {
     if (rootInput === null && globalReasons.length === 0) globalReasons.push('records-invalid-shape');
   }
@@ -901,7 +952,6 @@ export function evaluateGlGates(records, options = {}) {
     kind = 'flat';
     flatRecords = rootInput;
   } else if (isPlainObject(rootInput)) {
-    // Frame nested `{ gl: {...} }` single frame support
     if (hasOwn(rootInput, 'glDrawCallsUi') || hasOwn(rootInput, 'allGlDrawCalls') || (hasOwn(rootInput, 'gl') && isPlainObject(rootInput.gl))) {
       kind = 'flat';
       flatRecords = [rootInput];
@@ -932,38 +982,33 @@ export function evaluateGlGates(records, options = {}) {
     globalReasons.push('records-invalid-shape');
   }
 
-  // Now that scenario map (and scenario-level { records, ... } envelopes) is parsed, collect window flags
-  // and pageErrors across ALL symmetric sources including scenario envelopes and their nested window/windowInfo.
-  const extraFlagSources = [];
-  if (mapInfo && Array.isArray(mapInfo.scenarioEnvelopeSources)) {
-    for (const s of mapInfo.scenarioEnvelopeSources) extraFlagSources.push(s);
+  // ③ Scan scenario map container itself ④ scan every scenario-level envelope & all raw frames across all
+  // present scenarios via the SAME unified collectMetadataFromContainer.
+  if (kind === 'map' && mapInfo) {
+    collectMetadataFromContainer(rootInput, 'scenario-map', metaCtx, 1);
+    if (Array.isArray(mapInfo.scenarioEnvelopeSources)) {
+      for (const s of mapInfo.scenarioEnvelopeSources) {
+        collectMetadataFromContainer(s.container, s.label || 'scenario-envelope', metaCtx, 1);
+      }
+    }
+    for (const [scenKey, entry] of Object.entries(mapInfo.scenarios)) {
+      if (entry && Array.isArray(entry.records)) {
+        for (let i = 0; i < entry.records.length; i += 1) {
+          collectMetadataFromContainer(entry.records[i], 'scenario.' + scenKey + '.frame[' + i + ']', metaCtx, 1);
+        }
+      }
+    }
+  } else if (kind === 'flat' && Array.isArray(flatRecords)) {
+    for (let i = 0; i < flatRecords.length; i += 1) {
+      collectMetadataFromContainer(flatRecords[i], 'frame[' + i + ']', metaCtx, 1);
+    }
   }
-  // Also collect envelopeObj.window explicitly inside evaluateWindowFlags via inspectAndCollectContainer.
-  const winEval = evaluateWindowFlags(envelopeObj, opts, extraFlagSources);
+
+  const winEval = finalizeMetadataContext(metaCtx);
   globalReasons.push(...winEval.reasonCodes);
 
   const dedupGlobal = dedupe(globalReasons);
   const winFlags = winEval.flags;
-
-  // Merge frame-level window flags & pageErrors into global check after scanning frames
-  const scanFramesForWindowAndPageErrors = (frameList) => {
-    if (!Array.isArray(frameList)) return [];
-    const extra = [];
-    for (let i = 0; i < frameList.length; i += 1) {
-      const norm = normalizeFrameRecord(frameList[i]);
-      if (norm.ok && isPlainObject(norm.record)) {
-        for (const k of WINDOW_FLAG_KEYS) {
-          if (hasOwn(norm.record, k) && norm.record[k] !== undefined && norm.record[k] !== true) {
-            extra.push('window-flag-false:' + k);
-            extra.push('window-flag-conflict:' + k);
-          }
-        }
-      }
-      const pe = checkPageErrorsFields(isPlainObject(frameList[i]) ? frameList[i] : {}, 'frame');
-      if (pe.length > 0) extra.push('page-errors-nonzero');
-    }
-    return dedupe(extra);
-  };
 
   const allReasonsSet = new Set(dedupGlobal);
   const scenarios = {};
@@ -987,8 +1032,7 @@ export function evaluateGlGates(records, options = {}) {
     }
     const relevantGlobalReasons = dedupe(Array.from(allReasonsSet).filter((r) =>
       !r.startsWith('scenario.') && !r.startsWith('duplicate-scenario-alias-conflict:') && r !== 'no-valid-scenario-records-provided'));
-    const extraFrameReasons = kind === 'flat' ? scanFramesForWindowAndPageErrors(flatRecords) : [];
-    const combinedGlobal = dedupe([...relevantGlobalReasons, ...extraFrameReasons]);
+    const combinedGlobal = dedupe(relevantGlobalReasons);
 
     const single = evaluateOneScenario(canonicalScenario, entry, winFlags, thresholds, combinedGlobal, opts);
     scenarios[canonicalScenario] = single;
