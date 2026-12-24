@@ -1317,12 +1317,8 @@ export function createDataset(node, ctx = {}) {
     return node._datasetProxy;
   }
 
-  const toAttrKey = (prop) => {
-    const s = String(prop);
-    if (s === '' || s.startsWith('data-')) return 'data-' + camelToKebab(s.startsWith('data-') ? s.slice(5) : s);
-    return 'data-' + camelToKebab(s);
-  };
-  const isValidDatasetName = (prop) => String(prop).indexOf('-') === -1;
+  const toAttrKey = (prop) => 'data-' + camelToKebab(String(prop));
+  const isValidDatasetName = (prop) => !/-[a-z]/.test(String(prop));
 
   const target = Object.create(null);
   Object.defineProperty(target, Symbol.toStringTag, { value: 'DOMStringMap', enumerable: false, configurable: true });
@@ -1357,7 +1353,7 @@ export function createDataset(node, ctx = {}) {
       if (!node.attrs) return [];
       const out = [];
       for (const key of Object.keys(node.attrs)) {
-        if (key.startsWith('data-') && key.length > 5) {
+        if (key.startsWith('data-') && key.length >= 5) {
           const camel = kebabToCamel(key.slice(5));
           if (isValidDatasetName(camel)) out.push(camel);
         }
@@ -1492,11 +1488,7 @@ export function createGuardedClassList(node, ctx = {}) {
         if (a !== b) {
           const rebuilt = new Set();
           for (const c of set) {
-            if (c === a) {
-              if (!cur.has(b)) rebuilt.add(b);
-            } else {
-              rebuilt.add(c);
-            }
+            rebuilt.add(c === a ? b : c);
           }
           return rebuilt;
         }

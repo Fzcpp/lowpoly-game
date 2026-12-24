@@ -457,6 +457,11 @@ test('P1-3 (real UINode): disabled boolean attribute preserves literal string an
 
   // Chrome: setAttribute('disabled', '') stores literal '' in getAttribute/outerHTML,
   // while hasAttribute('disabled') is true and boolean disabled IDL is true.
+  // Note on :disabled pseudo: attrs.disabled === '' is the spec literal string, and the
+  // out-of-scope host typora tree.js `matchPseudo` still checks `!!attrs.disabled`, so
+  // `btn.matches(':disabled')` is false for empty-string `disabled=""` on real UINode
+  // until a separate host-side task fixes tree.js matchPseudo to use presence semantics
+  // (tracked with Chief). We assert presence-based `[disabled]` here.
   setAttributeGuarded(btn, 'disabled', '');
   assert.equal(btn.getAttribute('disabled'), '');
   assert.equal(btn.hasAttribute('disabled'), true);

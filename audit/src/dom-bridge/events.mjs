@@ -36,11 +36,12 @@
 //   In `finally` we restore eventPhase=0, currentTarget=null and clear stop flags on
 //   `event`, and restore any pre-existing methods we shadowed, so event objects can
 //   be reused.
-// - Per-node listener list snapshot taken when each node begins processing (with
-//   `addedSeq > nodeStartSeq` guard) + `record.removed` / liveness checks: listeners
-//   removed during dispatch are skipped immediately; listeners added while an earlier
-//   node was processing are not fired on that earlier node, but listeners added to a
-//   node the propagation path has not reached yet DO fire when that node is reached;
+// - Per-phase-group listener list snapshot taken when that phase group begins
+//   processing on a node (with `addedSeq > nodeStartSeq` guard) + `record.removed` /
+//   liveness checks: listeners removed during dispatch are skipped immediately;
+//   AT_TARGET capture and bubble sub-stages take separate snapshots (a bubble
+//   listener added on target during its capture sub-stage fires in target bubble),
+//   and listeners added to a node/group the path has not reached yet DO fire;
 //   `once` removes ONLY that exact record before invoking; `addEventListener` dedups by
 //   `(type, handler, capture)` and `removeEventListener` matches `capture` and never
 //   touches other-capture or duplicate-removed entries. Records with `passive: true`
@@ -616,19 +617,23 @@ export function dispatchEventW3C(target, event, pathNodes) {
   defineField(evt, 'cancelBubble', false);
 
   // A node's listener list and `nodeStartSeq` are captured when that node begins
-  // processing a given visit (capture visit, AT_TARGET visit, or bubble visit), never
-  // globally at dispatch start. Listeners added to a node the propagation path has
-  // not reached for that visit yet DO fire; listeners added on a node already being
-  // processed in that visit do not. AT_TARGET capture and bubble sub-stages share a
-  // single snapshot so additions on target during capture do not run in target bubble.
+  // processing a given visit group (ancestor capture visit, AT_TARGET capture group,
+  // AT_TARGET bubble group, or ancestor bubble visit), never globally at dispatch
+  // start. Blink invokes capture and bubble listener groups on target as two separate
+  // passes with independent snapshots: a bubble listener added on target during its
+  // capture sub-stage DOES fire in the following bubble sub-stage (Chromium 140),
+  // whereas a bubble listener added during the bubble sub-stage waits until the next
+  // dispatch. Listeners removed before their turn never run (`removed` / liveness).
   const visitSnapshots = new Map();
   const invokeOnNodeGroup = (node, phaseKind, wantCapture) => {
     let entry = visitSnapshots.get(node);
     if (!entry) {
-      entry = { capture: null, bubble: null, target: null };
+      entry = { capture: null, bubble: null, targetCapture: null, targetBubble: null };
       visitSnapshots.set(node, entry);
     }
-    const slot = phaseKind === CAPTURING_PHASE ? 'capture' : (phaseKind === AT_TARGET ? 'target' : 'bubble');
+    const slot = phaseKind === CAPTURING_PHASE
+      ? 'capture'
+      : (phaseKind === AT_TARGET ? (wantCapture ? 'targetCapture' : 'targetBubble') : 'bubble');
     let snap = entry[slot];
     if (!snap) {
       snap = { list: entriesOfType(node, type), nodeStartSeq: ++globalListenerSeq };

@@ -56,18 +56,18 @@ function makeNode(tag = 'div') {
 }
 
 // ===========================================================================
-// Fix 1: D-DS-01 dataset DOMStringMap key validation (SyntaxError on '-')
+// Fix 1: D-DS-01 dataset DOMStringMap key validation (SyntaxError on /-[a-z]/)
 // ===========================================================================
 
-test('P0-D-DS-01: dataset set/defineProperty reject hyphen keys with SyntaxError and never write attrs', () => {
+test('P0-D-DS-01: dataset set/defineProperty reject /-[a-z]/ keys with SyntaxError and never write attrs', () => {
   const node = makeNode('div');
   const ds = createDataset(node);
 
-  for (const badKey of ['foo-bar', 'data-foo', '-foo', '-']) {
+  for (const badKey of ['foo-bar', 'data-foo', '-foo', '--aB']) {
     assert.throws(() => { ds[badKey] = '1'; }, (err) => err && err.name === 'SyntaxError', `${badKey} set must throw SyntaxError`);
     assert.throws(() => { Object.defineProperty(ds, badKey, { value: '1', configurable: true, enumerable: true, writable: true }); }, (err) => err && err.name === 'SyntaxError', `${badKey} defineProperty must throw SyntaxError`);
   }
-  assert.deepEqual(node.attrs, {}, 'no attribute may be written when a hyphen key is rejected');
+  assert.deepEqual(node.attrs, {}, 'no attribute may be written when an invalid key is rejected');
   assert.deepEqual(Object.keys(ds), []);
 
   // camelCase is still valid and maps to kebab-case data-* attributes.
@@ -77,7 +77,7 @@ test('P0-D-DS-01: dataset set/defineProperty reject hyphen keys with SyntaxError
   assert.equal(node.attrs['data-card-id'], '42');
   assert.equal(ds.fooBar, 'ok');
 
-  // get / has / delete on hyphen keys never create attributes and do not throw.
+  // get / has / delete on /-[a-z]/ keys never create or delete attributes and do not throw.
   assert.equal(ds['data-foo-bar'], undefined);
   assert.equal(ds['foo-bar'], undefined);
   assert.equal('data-foo' in ds, false);
@@ -90,6 +90,45 @@ test('P0-D-DS-01: dataset set/defineProperty reject hyphen keys with SyntaxError
   Object.defineProperty(ds, 'bazQux', { value: 7, configurable: true, enumerable: true, writable: true });
   assert.equal(node.attrs['data-baz-qux'], '7');
   assert.equal(ds.bazQux, '7');
+});
+
+test('P0-D-DS-01 (P2-3): dataset allows non-/-[a-z]/ hyphens (foo-1, foo-Bar, foo_-, foo-, -, -1, \'\') matching Chromium 140', () => {
+  const node = makeNode('div');
+  const ds = createDataset(node);
+
+  const allowed = [
+    ['foo-1', 'data-foo-1'],
+    ['foo-Bar', 'data-foo--bar'],
+    ['foo_-', 'data-foo_-'],
+    ['foo-', 'data-foo-'],
+    ['-', 'data--'],
+    ['-1', 'data--1'],
+    ['', 'data-'],
+  ];
+  for (const [key, attrName] of allowed) {
+    ds[key] = 'val:' + key;
+    assert.equal(node.attrs[attrName], 'val:' + key, `${key} -> ${attrName}`);
+    assert.equal(ds[key], 'val:' + key);
+    assert.equal(key in ds, true);
+    assert.deepEqual(Object.keys(ds).sort(), Object.keys(node.attrs).filter((a) => a.startsWith('data-')).map((a) => {
+      let s = a.slice(5);
+      return s.replace(/-([a-z])/g, (_m, ch) => ch.toUpperCase());
+    }).sort(), 'ownKeys round-trips all allowed dataset keys');
+  }
+
+  // External setAttribute('data-foo-1', ...) is visible through dataset['foo-1'] and ownKeys.
+  const n2 = makeNode('div');
+  const ds2 = createDataset(n2);
+  setAttributeGuarded(n2, 'data-foo-1', 'x');
+  setAttributeGuarded(n2, 'data-foo--bar', 'y');
+  assert.equal(ds2['foo-1'], 'x');
+  assert.equal('foo-1' in ds2, true);
+  assert.equal(ds2['foo-Bar'], 'y');
+  assert.deepEqual(Object.keys(ds2).sort(), ['foo-1', 'foo-Bar']);
+
+  // Symbols never throw or create data-* attributes.
+  assert.equal(ds[Symbol.toStringTag], 'DOMStringMap');
+  assert.throws(() => { ds[Symbol('s')] = '1'; }, TypeError, 'assigning symbol key returns false in strict mode -> TypeError (never creates data-* attr)');
 });
 
 // ===========================================================================
@@ -174,6 +213,26 @@ test('P0-D-CL-02: toggle returns post-state boolean and replace preserves token 
 
   assert.equal(cl.replace('z', 'c'), true, 'replace with existing token dedups');
   assert.deepEqual(Array.from(node._classes), ['b', 'c']);
+});
+
+test('P0-D-CL-02 (P2-2): classList.replace is in-place replace + first-occurrence dedup (Chromium 140 verified)', () => {
+  const cases = [
+    // [initial tokens, oldToken, newToken, returnValue, expected tokens]
+    [['a', 'b', 'c'], 'a', 'c', true, ['c', 'b']],
+    [['b', 'a', 'c'], 'a', 'b', true, ['b', 'c']],
+    [['a', 'b', 'c'], 'a', 'b', true, ['b', 'c']],
+    [['a', 'b'], 'a', 'a', true, ['a', 'b']],
+    [['absent'], 'missing', 'x', false, ['absent']],
+    [['a', 'b', 'a', 'c'], 'a', 'c', true, ['c', 'b']], // set dedups a upfront; a b c -> c b c -> c b
+  ];
+  for (const [init, oldTok, newTok, expectedRet, expectedTokens] of cases) {
+    const node = makeNode('div');
+    const cl = createGuardedClassList(node);
+    cl.add(...init);
+    const ret = cl.replace(oldTok, newTok);
+    assert.equal(ret, expectedRet, `replace(${oldTok}, ${newTok}) on ${init.join(' ')}`);
+    assert.deepEqual(Array.from(node._classes), expectedTokens, `tokens after replace(${oldTok}, ${newTok}) on ${init.join(' ')}`);
+  }
 });
 
 // ===========================================================================
@@ -383,7 +442,9 @@ test('P0-D-EVENT-03: listeners added to unreached ancestor/target fire, listener
     'body-bub-added-in-section',
   ]);
 
-  // (2) Target capture group adds bubble listener to same target -> does NOT fire this dispatch.
+  // (2) Target capture group adds bubble listener to same target -> DOES fire in target bubble sub-stage.
+  // Verified on Chromium 140.0.7339.16: ['T:cap', 'T:bub1', 'T:addedInTargetCap'] because Blink runs
+  // AT_TARGET capture and bubble listener groups as two separate passes with independent snapshots.
   const t2 = createEventTargetNode('button');
   const log2 = [];
   addEventListenerW3C(t2, 'x', () => {
@@ -392,7 +453,18 @@ test('P0-D-EVENT-03: listeners added to unreached ancestor/target fire, listener
   }, true);
   addEventListenerW3C(t2, 'x', () => log2.push('t-bub'), false);
   dispatchEventW3C(t2, { type: 'x', bubbles: true });
-  assert.deepEqual(log2, ['t-cap', 't-bub']);
+  assert.deepEqual(log2, ['t-cap', 't-bub', 'added-on-target-in-cap']);
+
+  // Non-bubbling events also run target capture then target bubble sub-stage with independent snapshots.
+  const t2nb = createEventTargetNode('button');
+  const log2nb = [];
+  addEventListenerW3C(t2nb, 'x', () => {
+    log2nb.push('t-cap');
+    addEventListenerW3C(t2nb, 'x', () => log2nb.push('added-in-cap'), false);
+  }, true);
+  addEventListenerW3C(t2nb, 'x', () => log2nb.push('t-bub'), false);
+  dispatchEventW3C(t2nb, { type: 'x', bubbles: false });
+  assert.deepEqual(log2nb, ['t-cap', 't-bub', 'added-in-cap']);
 
   // (3) Ancestor capture adds listener on current ancestor A -> not called in A's capture visit;
   // added bubble listener on A DOES fire when A's bubble visit starts (Chrome FireEventListeners per phase).
@@ -422,6 +494,82 @@ test('P0-D-EVENT-03: listeners added to unreached ancestor/target fire, listener
   addEventListenerW3C(target3, 'z', victim);
   dispatchEventW3C(target3, { type: 'z' });
   assert.deepEqual(log4, ['first']);
+});
+
+test('P0-D-EVENT-01/03 (P2-1): AT_TARGET independent capture/bubble snapshots — adjacent boundaries verified in Chromium 140', () => {
+  // Ancestor capture adds bubble listener on target -> fires in target bubble sub-stage.
+  {
+    const { nodes, target } = makeChain(['body', 'div']);
+    const [body] = nodes;
+    const log = [];
+    addEventListenerW3C(body, 'x', () => {
+      addEventListenerW3C(target, 'x', () => log.push('addedBubbleInAncestorCap'), false);
+    }, true);
+    addEventListenerW3C(target, 'x', () => log.push('t-cap'), true);
+    addEventListenerW3C(target, 'x', () => log.push('t-bub'), false);
+    dispatchEventW3C(target, { type: 'x', bubbles: true });
+    assert.deepEqual(log, ['t-cap', 't-bub', 'addedBubbleInAncestorCap']);
+  }
+
+  // Target capture removes a target bubble listener before bubble sub-stage -> removed listener does not fire.
+  {
+    const { target } = makeChain(['body', 'div']);
+    const log = [];
+    const victim = () => log.push('t-bub-victim');
+    addEventListenerW3C(target, 'x', (e) => {
+      log.push('t-cap');
+      removeEventListenerW3C(e.currentTarget, 'x', victim, false);
+    }, true);
+    addEventListenerW3C(target, 'x', victim, false);
+    addEventListenerW3C(target, 'x', () => log.push('t-bub2'), false);
+    dispatchEventW3C(target, { type: 'x', bubbles: true });
+    assert.deepEqual(log, ['t-cap', 't-bub2']);
+  }
+
+  // Target capture stopPropagation after adding listener -> capture group finishes, bubble sub-stage blocked.
+  {
+    const { target } = makeChain(['body', 'div']);
+    const log = [];
+    addEventListenerW3C(target, 'x', (e) => {
+      log.push('t-cap1');
+      addEventListenerW3C(e.currentTarget, 'x', () => log.push('t-cap-added'), true);
+      addEventListenerW3C(e.currentTarget, 'x', () => log.push('t-bub-added'), false);
+      e.stopPropagation();
+    }, true);
+    addEventListenerW3C(target, 'x', () => log.push('t-cap2'), true);
+    addEventListenerW3C(target, 'x', () => log.push('t-bub1'), false);
+    addEventListenerW3C(target.parentElement, 'x', () => log.push('p-bub'), false);
+    dispatchEventW3C(target, { type: 'x', bubbles: true });
+    assert.deepEqual(log, ['t-cap1', 't-cap2']);
+  }
+
+  // Adding bubble listener during target bubble sub-stage -> does NOT fire in current bubble sub-stage.
+  {
+    const { target } = makeChain(['body', 'div']);
+    const log = [];
+    addEventListenerW3C(target, 'x', (e) => {
+      log.push('t-bub1');
+      addEventListenerW3C(e.currentTarget, 'x', () => log.push('addedInBubble'), false);
+    }, false);
+    addEventListenerW3C(target, 'x', () => log.push('t-bub2'), false);
+    dispatchEventW3C(target, { type: 'x', bubbles: true });
+    assert.deepEqual(log, ['t-bub1', 't-bub2']);
+  }
+
+  // Target capture stopImmediatePropagation -> halts everything including bubble sub-stage.
+  {
+    const { target } = makeChain(['body', 'div']);
+    const log = [];
+    addEventListenerW3C(target, 'x', (e) => {
+      log.push('t-cap1');
+      addEventListenerW3C(e.currentTarget, 'x', () => log.push('t-bub-added'), false);
+      e.stopImmediatePropagation();
+    }, true);
+    addEventListenerW3C(target, 'x', () => log.push('t-cap2'), true);
+    addEventListenerW3C(target, 'x', () => log.push('t-bub1'), false);
+    dispatchEventW3C(target, { type: 'x', bubbles: true });
+    assert.deepEqual(log, ['t-cap1']);
+  }
 });
 
 // ===========================================================================
