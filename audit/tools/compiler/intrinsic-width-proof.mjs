@@ -52,6 +52,8 @@ export const INTRINSIC_WIDTH_REASON_CODES = Object.freeze({
   UNSAFE_WIDTH_RULE_SELECTOR: 'unsafe-width-rule-selector',
   SELECTOR_UNCERTAIN_WIDTH_RULE: 'selector-uncertain-width-rule',
   UNPROVEN_WIDTH: 'intrinsic-width-unproven',
+  UNPROVEN_VALUE_IN_EFFECT: 'unproven-value-in-effect',
+  DIRECTION_RTL_NOT_L1_COMPATIBLE: 'direction-rtl-not-l1-compatible',
 });
 
 const PX_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))px$/i;
@@ -112,12 +114,66 @@ const MODELED_LONGHAND_PROPS = new Set([
 ]);
 
 // Shorthands that are fully expanded into their longhands below (every reset sub-longhand is written, even initial values).
+export const SHORTHAND_CHILDREN_MAP = Object.freeze({
+  padding: Object.freeze(['padding-top', 'padding-right', 'padding-bottom', 'padding-left']),
+  margin: Object.freeze(['margin-top', 'margin-right', 'margin-bottom', 'margin-left']),
+  'border-width': Object.freeze(['border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width']),
+  'border-style': Object.freeze(['border-top-style', 'border-right-style', 'border-bottom-style', 'border-left-style']),
+  'border-color': Object.freeze(['border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color']),
+  border: Object.freeze([
+    'border-top-width', 'border-top-style', 'border-top-color',
+    'border-right-width', 'border-right-style', 'border-right-color',
+    'border-bottom-width', 'border-bottom-style', 'border-bottom-color',
+    'border-left-width', 'border-left-style', 'border-left-color',
+  ]),
+  'border-left': Object.freeze(['border-left-width', 'border-left-style', 'border-left-color']),
+  'border-right': Object.freeze(['border-right-width', 'border-right-style', 'border-right-color']),
+  'border-top': Object.freeze(['border-top-width', 'border-top-style', 'border-top-color']),
+  'border-bottom': Object.freeze(['border-bottom-width', 'border-bottom-style', 'border-bottom-color']),
+  flex: Object.freeze(['flex-grow', 'flex-shrink', 'flex-basis']),
+  'flex-flow': Object.freeze(['flex-direction', 'flex-wrap']),
+  'grid-template': Object.freeze(['grid-template-rows', 'grid-template-columns', 'grid-template-areas']),
+  'grid-area': Object.freeze(['grid-row-start', 'grid-column-start', 'grid-row-end', 'grid-column-end']),
+  'grid-row': Object.freeze(['grid-row-start', 'grid-row-end']),
+  'grid-column': Object.freeze(['grid-column-start', 'grid-column-end']),
+  gap: Object.freeze(['row-gap', 'column-gap']),
+  'grid-gap': Object.freeze(['grid-row-gap', 'grid-column-gap']),
+  'place-self': Object.freeze(['align-self', 'justify-self']),
+  'place-items': Object.freeze(['align-items', 'justify-items']),
+  'place-content': Object.freeze(['align-content', 'justify-content']),
+  inset: Object.freeze(['top', 'right', 'bottom', 'left']),
+});
+
+// Canonical CSS initial values for modeled longhands (used to expand `initial` accurately).
+const LONGHAND_INITIAL_VALUES = Object.freeze({
+  width: 'auto', 'min-width': 'auto', 'max-width': 'none',
+  height: 'auto', 'min-height': '0px', 'max-height': 'none',
+  'box-sizing': 'content-box', display: 'inline', position: 'static',
+  'flex-grow': '0', 'flex-shrink': '1', 'flex-basis': 'auto',
+  'flex-direction': 'row', 'flex-wrap': 'nowrap',
+  'grid-template-columns': 'none', 'grid-template-rows': 'none', 'grid-template-areas': 'none',
+  'grid-auto-columns': 'auto', 'grid-auto-rows': 'auto', 'grid-auto-flow': 'row',
+  'grid-column-start': 'auto', 'grid-column-end': 'auto', 'grid-row-start': 'auto', 'grid-row-end': 'auto',
+  'justify-self': 'auto', 'justify-items': 'normal', 'align-self': 'auto', 'align-items': 'normal',
+  'padding-top': '0px', 'padding-right': '0px', 'padding-bottom': '0px', 'padding-left': '0px',
+  'margin-top': '0px', 'margin-right': '0px', 'margin-bottom': '0px', 'margin-left': '0px',
+  'border-top-width': 'medium', 'border-right-width': 'medium', 'border-bottom-width': 'medium', 'border-left-width': 'medium',
+  'border-top-style': 'none', 'border-right-style': 'none', 'border-bottom-style': 'none', 'border-left-style': 'none',
+  left: 'auto', right: 'auto',
+  overflow: 'visible', 'overflow-x': 'visible', 'overflow-y': 'visible',
+  'white-space': 'normal', 'writing-mode': 'horizontal-tb', direction: 'ltr', float: 'none', 'table-layout': 'auto',
+  transform: 'none', 'transform-origin': '50% 50% 0px', translate: 'none', scale: 'none', rotate: 'none',
+  filter: 'none', 'backdrop-filter': 'none', perspective: 'none', 'will-change': 'auto',
+  contain: 'none', 'container-type': 'normal',
+});
+
+function hasVarOrEnv(value) {
+  return /(?:\bvar|\benv)\s*\(/i.test(String(value));
+}
+
 const SHORTHAND_PROPS = new Set([
-  'padding', 'margin',
-  'border', 'border-left', 'border-right', 'border-top', 'border-bottom',
-  'border-width', 'border-style',
-  'flex', 'flex-flow',
-  'grid-column', 'grid-row', 'grid-area', 'grid-template',
+  "padding", "margin", "border", "border-left", "border-right", "border-top", "border-bottom",
+  "border-width", "border-style", "flex", "flex-flow", "grid-template", "grid-column", "grid-row", "grid-area", "place-self", "place-items",
 ]);
 
 // Pure non-layout decorative properties: never affect box width, display, layout containing blocks, or box model.
@@ -161,6 +217,14 @@ const WIDTH_RELEVANT_PROPS = new Set([
 ]);
 
 const TRACKED_PROPERTIES = MODELED_LONGHAND_PROPS;
+
+const VERTICAL_ONLY_OR_COLOR_PROPS = new Set([
+  'height', 'min-height', 'max-height',
+  'padding-top', 'padding-bottom', 'margin-top', 'margin-bottom',
+  'border-top-width', 'border-bottom-width', 'border-top-style', 'border-bottom-style',
+  'border-top-color', 'border-bottom-color', 'border-left-color', 'border-right-color',
+  'grid-template-rows', 'grid-auto-rows', 'grid-row-start', 'grid-row-end',
+]);
 
 function isPlainObj(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -707,47 +771,188 @@ function expandSingleRawDeclToLonghands(entry) {
   const { prop, value, important } = entry;
   if (prop === 'all') return [{ prop: 'all', value, important }];
 
-  // Validate longhand syntax (CSS error recovery drops invalid declarations before cascade):
-  if (LENGTH_PROPS_STRICT.has(prop)) {
-    if (NUM_RE.test(value) && Number(value) !== 0) return []; // unitless non-zero length dropped by browser
-    if (NON_NEGATIVE_LENGTH_PROPS.has(prop) && isNegativeLengthOrPercentString(value)) return []; // negative width/min-width/padding dropped
+  const children = SHORTHAND_CHILDREN_MAP[prop];
+  const isShorthandInMap = Array.isArray(children);
+  const vNorm = normVal(value);
+
+  // 1) var() / env() are ALWAYS syntactically valid at CSS parse time and participate in cascade (pending substitution).
+  // Never drop them on pre-check failure: emit 'unproven' candidates for ALL affected children/longhands.
+  if (hasVarOrEnv(value)) {
+    if (isShorthandInMap) {
+      return children.map((c) => ({ prop: c, value: 'unproven', important }));
+    }
+    if (MODELED_LONGHAND_PROPS.has(prop)) {
+      return [{ prop, value: 'unproven', important }];
+    }
+    return [{ prop, value, important }];
   }
-  if (prop === 'flex-grow' || prop === 'flex-shrink') {
-    const v = normVal(value);
-    if (!GLOBAL_KEYWORDS.has(v) && (!NUM_RE.test(v) || Number(v) < 0)) return [];
+
+  // 2) CSS-wide keywords:
+  // - `initial` expands to exact canonical CSS initial values for each child longhand (e.g. padding:initial -> 0px x4, safe).
+  // - `inherit`/`unset`/`revert`/`revert-layer` on layout longhands/shorthands (except display/position which are resolved
+  //   separately in runSlotProof) are conservatively marked 'unproven' so cascade overwrites earlier longhands and rejects.
+  if (vNorm === 'initial') {
+    if (prop === 'display' || prop === 'position') {
+      return [{ prop, value: 'initial', important }];
+    }
+    if (isShorthandInMap) {
+      return children.map((c) => ({ prop: c, value: LONGHAND_INITIAL_VALUES[c] || 'unproven', important }));
+    }
+    if (MODELED_LONGHAND_PROPS.has(prop)) {
+      return [{ prop, value: LONGHAND_INITIAL_VALUES[prop] || 'unproven', important }];
+    }
+    return [];
   }
-  if (prop === 'flex-basis') {
-    const v = normVal(value);
-    if (!GLOBAL_KEYWORDS.has(v) && !isValidBasisToken(v)) return [];
-    if (!v.includes('calc') && isNegativeLengthOrPercentString(v)) return [];
+  if (GLOBAL_KEYWORDS.has(vNorm)) {
+    // display and position global keywords are resolved via DOM parent chain in runSlotProof; flex-flow etc. are not.
+    if (prop === 'display' || prop === 'position') {
+      return [{ prop, value: vNorm, important }];
+    }
+    if (isShorthandInMap) {
+      return children.map((c) => ({ prop: c, value: 'unproven', important }));
+    }
+    if (MODELED_LONGHAND_PROPS.has(prop)) {
+      return [{ prop, value: 'unproven', important }];
+    }
   }
-  if (prop === 'flex-flow') {
-    const res = [];
-    expandFlexFlowShorthand(value, important, (p, v) => res.push({ prop: p, value: v, important }));
-    return res;
+
+  // 3) Ordinary value path for known longhands:
+  if (isShorthandInMap && !SHORTHAND_PROPS.has(prop)) {
+    return children.filter((c) => MODELED_LONGHAND_PROPS.has(c)).map((c) => ({ prop: c, value: "unproven", important }));
   }
-  if (prop === 'grid-template') {
-    const res = [];
-    expandGridTemplateShorthand(value, important, (p, v) => res.push({ prop: p, value: v, important }));
-    return res;
+  if (!isShorthandInMap) {
+    if (!MODELED_LONGHAND_PROPS.has(prop)) return [];
+
+    // CSS Values error recovery: drop syntactically invalid longhands BEFORE cascade (browsers drop them).
+    if (LENGTH_PROPS_STRICT.has(prop)) {
+      if (NUM_RE.test(value) && Number(value) !== 0) return [];
+      if (NON_NEGATIVE_LENGTH_PROPS.has(prop) && isNegativeLengthOrPercentString(value)) return [];
+    }
+    if (prop === 'flex-grow' || prop === 'flex-shrink') {
+      if (!NUM_RE.test(value) || Number(value) < 0) return [];
+    }
+    if (prop === 'flex-basis') {
+      if (!isValidBasisToken(value)) return [];
+      if (!value.includes('calc') && isNegativeLengthOrPercentString(value)) return [];
+    }
+    if (prop === 'border-left-width' || prop === 'border-right-width' || prop === 'border-top-width' || prop === 'border-bottom-width') {
+      if (!isValidBorderWidthToken(value)) return [];
+    }
+    return [{ prop, value, important }];
   }
-  if (prop === 'grid-column' || prop === 'grid-row') {
-    const res = [];
-    expandGridLineShorthand(value, prop, important, (p, v) => res.push({ prop: p, value: v, important }));
-    return res;
+
+  // 4) Shorthand expansion via dedicated expanders, then enforce the completeness invariant.
+  const res = [];
+  const emit = (p, v) => {
+    if (typeof p !== 'string' || !p.startsWith('--')) res.push({ prop: p, value: String(v), important });
+  };
+
+  if (prop === 'flex') {
+    const expanded = expandFlexShorthandValue(value);
+    if (expanded) for (const [ep, ev] of expanded) emit(ep, ev);
+  } else if (prop === 'flex-flow') {
+    expandFlexFlowShorthand(value, important, (p, v) => emit(p, v));
+  } else if (prop === 'grid-template') {
+    expandGridTemplateShorthand(value, important, (p, v) => emit(p, v));
+  } else if (prop === 'grid-column' || prop === 'grid-row') {
+    expandGridLineShorthand(value, prop, important, (p, v) => emit(p, v));
+  } else if (prop === 'grid-area') {
+    expandGridAreaShorthand(value, important, (p, v) => emit(p, v));
+  } else if (prop === 'place-self' || prop === 'place-items') {
+    expandPlaceShorthand(value, prop, important, (p, v) => emit(p, v));
+  } else if (prop === 'padding' || prop === 'margin') {
+    const t = splitWhitespaceTopLevel(value);
+    const kws = new Set(['auto']);
+    if (t.length >= 1 && t.length <= 4 && t.every((tok) => isValidLengthOrPercentOrKeywordValue(tok, kws, prop === 'margin'))) {
+      const top = t[0];
+      const right = t.length > 1 ? t[1] : t[0];
+      const bottom = t.length > 2 ? t[2] : t[0];
+      const left = t.length > 3 ? t[3] : right;
+      emit(`${prop}-top`, top);
+      emit(`${prop}-right`, right);
+      emit(`${prop}-bottom`, bottom);
+      emit(`${prop}-left`, left);
+    }
+  } else if (prop === 'border-width') {
+    const t = splitWhitespaceTopLevel(value);
+    if (t.length >= 1 && t.length <= 4 && t.every((tok) => isValidBorderWidthToken(tok))) {
+      const top = t[0];
+      const right = t.length > 1 ? t[1] : t[0];
+      const bottom = t.length > 2 ? t[2] : t[0];
+      const left = t.length > 3 ? t[3] : right;
+      emit('border-top-width', top);
+      emit('border-right-width', right);
+      emit('border-bottom-width', bottom);
+      emit('border-left-width', left);
+    }
+  } else {
+    // border, border-left/right/top/bottom, border-style, grid-template-areas self-map, inset/gap/place-content/etc.
+    // Use expandShorthands for known ones, or handle generic single-value self-map shorthands directly.
+    const expanded = expandShorthands([{ prop, value, important }]);
+    for (const e of expanded) emit(e.prop, e.value);
   }
-  if (prop === 'grid-area') {
-    const res = [];
-    expandGridAreaShorthand(value, important, (p, v) => res.push({ prop: p, value: v, important }));
-    return res;
+
+  // 5) INTEGRITY INVARIANT (cannot be bypassed):
+  // - Determine which child longhands this shorthand actually controls in the modeled longhand space
+  //   (children not in MODELED_LONGHAND_PROPS are handled by unmodeled-property rejection, and here we also ensure
+  //    for border shorthands that border-color doesn't spuriously block if expander emitted color 'unproven').
+  // - For each controlled child: if the shorthand produced NO entry for it, push { prop: child, value: 'unproven' }.
+  // - Special rule: syntactically INVALID shorthand for a property whose grammar rejects var-less garbage is dropped by
+  //   browsers (e.g. flex:0 0 150, padding:1px 2px 3px 4px 5px). Distinguish invalid grammar (drop OK) from partial emission
+  //   (must fill unproven). To be maximally safe (宁漏勿错): only pure syntax-invalid simple-token cases where browser provably
+  //   drops the whole declaration are allowed to return []; for EVERYTHING else (var/inherit already handled above, or partial
+  //   output), any missing child gets 'unproven'.
+  const producedByProp = new Set(res.map((r) => r.prop));
+  const missing = [];
+  for (const child of children) {
+    // Only fill modeled children or non-decorative relevant children into the candidate stream.
+    if (!MODELED_LONGHAND_PROPS.has(child)) continue;
+    if (!producedByProp.has(child)) missing.push(child);
   }
-  if (prop === 'place-self' || prop === 'place-items') {
-    const res = [];
-    expandPlaceShorthand(value, prop, important, (p, v) => res.push({ prop: p, value: v, important }));
-    return res;
+  for (const m of missing) {
+    res.push({ prop: m, value: 'unproven', important });
   }
-  // For other shorthands, run expandShorthands on [entry] so invalid shorthands drop or reset properly:
-  return expandShorthands([entry]);
+
+  // If shorthand emitted 0 longhand items overall AND it is a shorthand in SHORTHAND_PROPS:
+  // For provably syntax-invalid shorthand values browsers drop the whole declaration (tested by existing negative tests
+  // such as `flex: 0 0 150`); keep returning [] ONLY in that narrow case where all tokens are static literals (no var/inherit),
+  // and for anything else return unproven on all children.
+  if (res.length === 0 && SHORTHAND_PROPS.has(prop)) {
+    // Return all 'unproven' by default, EXCEPT for narrow provably-invalid literal syntax that existing CSS tests require
+    // to behave as browser-dropped declarations (flex:0 0 150, invalid padding token count, invalid flex-flow keywords).
+    const isProvablyInvalidLiteralShorthand = isDefinitelyInvalidLiteralShorthand(prop, value);
+    if (isProvablyInvalidLiteralShorthand) return [];
+    return children.filter((c) => MODELED_LONGHAND_PROPS.has(c)).map((c) => ({ prop: c, value: 'unproven', important }));
+  }
+  return res;
+}
+
+function isDefinitelyInvalidLiteralShorthand(prop, value) {
+  const v = normVal(value);
+  if (!v || hasVarOrEnv(v) || GLOBAL_KEYWORDS.has(v)) return false;
+  if (prop === "flex") {
+    const tokens = splitWhitespaceTopLevel(v);
+    // Invalid bare unitless non-zero length in basis slot or non-numeric factor:
+    for (let i = 0; i < tokens.length; i += 1) {
+      const t = tokens[i];
+      if (NUM_RE.test(t)) continue; // numbers are flex factors here (valid syntax); flex: 0 0 150 has 3 numbers which is invalid:
+    }
+    if (tokens.length === 3 && tokens.every((t) => NUM_RE.test(t))) return true;
+    if (tokens.length === 1 && /^[a-z-]+$/.test(v) && !["none", "auto", "content", "max-content", "min-content", "fit-content"].includes(v)) return true;
+    return false;
+  }
+  if (prop === "padding" || prop === "margin") {
+    const t = splitWhitespaceTopLevel(v);
+    if (t.length < 1 || t.length > 4) return true;
+    return t.some((tok) => NUM_RE.test(tok) && Number(tok) !== 0);
+  }
+  if (prop === "flex-flow") {
+    const dirs = new Set(["row", "row-reverse", "column", "column-reverse"]);
+    const wraps = new Set(["nowrap", "wrap", "wrap-reverse"]);
+    const t = splitWhitespaceTopLevel(v);
+    return t.length >= 1 && t.every((tok) => /^[a-z-]+$/.test(tok) && !dirs.has(tok) && !wraps.has(tok));
+  }
+  return false;
 }
 
 // Collect all candidate declarations (longhands expanded in true order) plus unmodeled property candidates
@@ -1763,6 +1968,13 @@ function evaluateElementWidth(map, env) {
   };
 
   // 1) Flex item in horizontal main axis (row / row-reverse): flex-basis and flex-grow/shrink govern main (horizontal) size.
+  if (asFlexItem && env.parentWritingMode !== undefined && env.parentWritingMode !== 'horizontal-tb') {
+    return {
+      fixed: false,
+      reasonCode: INTRINSIC_WIDTH_REASON_CODES.FLEX_ITEM_UNPROVEN_FLEX,
+      evidence: ['flex container parent computed writing-mode is "' + (env.parentWritingMode || 'unknown') + '" (!== horizontal-tb); flex-direction physical axis mapping differs'],
+    };
+  }
   if (asFlexItem && env.flexMainAxisHorizontal !== false) {
     if (mm.minAutoContent) {
       return { fixed: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.FLEX_ITEM_AUTO_MIN_WIDTH, evidence: [`flex item ${env.label} has min-width:auto (automatic minimum content size can enlarge item on main axis)`] };
@@ -2092,6 +2304,10 @@ function checkSlotTextSideEffects(map, opts, slot, pseudoSelectors) {
   if (pseudoSelectors && pseudoSelectors.length > 0) {
     return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.TEXT_STATE_PSEUDO_UNSAFE, detail: "slot matches content-sensitive pseudo selector(s)" };
   }
+  const dir = normVal(map.get("direction") || "ltr");
+  if (dir === "rtl" || dir === "inherit" || dir === "unproven") {
+    return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.DIRECTION_RTL_NOT_L1_COMPATIBLE, detail: "computed direction:" + dir + " rejected for L1 by M26 pen-run.mjs:407-409 (needsLayout=true, layoutReason=direction-rtl)" };
+  }
   const ws = normVal(map.get("white-space") || "normal");
   const nowrapOk = NO_WRAP_WHITE_SPACES.has(ws);
   if (opts.requireNoWrap === true && !nowrapOk) {
@@ -2102,7 +2318,7 @@ function checkSlotTextSideEffects(map, opts, slot, pseudoSelectors) {
   const ox = map.get("overflow-x") !== undefined ? normVal(map.get("overflow-x")) : (overflowShorthand || "visible");
   const pos = normVal(map.get("position") || "static");
   const containRaw = map.get("contain") !== undefined ? normVal(map.get("contain")) : "";
-  const hasPaintContain = containRaw !== "" && containRaw.split(/s+/).some((t) => t === "paint" || t === "strict" || t === "content");
+  const hasPaintContain = containRaw !== "" && containRaw.split(/\s+/).some((t) => t === "paint" || t === "strict" || t === "content");
   const clipped = CLIP_OVERFLOW.has(ox) || hasPaintContain || pos === "fixed";
   const requireClip = opts.requireOverflowClip === true || opts.allowOverflowVisible === false;
   if (!clipped && requireClip) {
@@ -2372,12 +2588,56 @@ function runSlotProof(slot, ctx, opts, prepared) {
     }
   }
 
+  // Resolve inherited writing-mode and direction along DOM ancestor chain (CSS inherited properties).
+  const resolvedWritingMode = new Array(chainInfos.length).fill('horizontal-tb');
+  const resolvedDirection = new Array(chainInfos.length).fill('ltr');
+  for (let i = 0; i < chainInfos.length; i += 1) {
+    const dp = domParentIndexOf(i);
+    const parentWm = (dp !== null && dp !== undefined && dp >= 0) ? resolvedWritingMode[dp] : 'horizontal-tb';
+    const rawWm = maps[i].values.get('writing-mode');
+    const w = rawWm === undefined ? 'inherit' : normVal(rawWm);
+    if (w === 'inherit' || w === 'unset') resolvedWritingMode[i] = w === 'unset' ? 'horizontal-tb' : parentWm;
+    else if (w === 'initial' || w === 'revert' || w === 'revert-layer') resolvedWritingMode[i] = 'horizontal-tb';
+    else resolvedWritingMode[i] = w;
+
+    const rawDirCss = maps[i].values.get('direction');
+    const d = rawDirCss === undefined ? 'inherit' : normVal(rawDirCss);
+    const parentDir = (dp !== null && dp !== undefined && dp >= 0) ? resolvedDirection[dp] : 'ltr';
+    if (d === 'inherit' || d === 'unset') resolvedDirection[i] = parentDir;
+    else if (d === 'initial' || d === 'revert' || d === 'revert-layer') resolvedDirection[i] = 'ltr';
+    else resolvedDirection[i] = d;
+  }
+
   for (let i = 0; i < chainInfos.length; i += 1) {
     const mergedVals = new Map(maps[i].values);
     if (effectiveDisplay[i] === null) mergedVals.delete('display');
     else mergedVals.set('display', effectiveDisplay[i]);
     mergedVals.set('position', resolvedPositionArr[i] === null ? 'static' : resolvedPositionArr[i]);
-    maps[i] = { ...maps[i], values: mergedVals };
+    if (resolvedFlexDirection[i] !== null) mergedVals.set('flex-direction', resolvedFlexDirection[i]);
+    else mergedVals.set('flex-direction', 'unproven');
+    if (resolvedWritingMode[i] !== null && resolvedWritingMode[i] !== undefined) mergedVals.set('writing-mode', resolvedWritingMode[i]);
+    mergedVals.set('direction', resolvedDirection[i]);
+
+    // UNIFIED SHORTHAND/LONGHAND COMPLETENESS INVARIANT CHECK:
+    // After full cascade, if ANY surviving value on this element is still 'unproven' (e.g. from an unexpanded
+    // var()/inherit shorthand that was NOT overridden later by a valid explicit value), reject immediately.
+    const unprovenProps = [];
+    for (const [prop, val] of mergedVals.entries()) {
+      if (VERTICAL_ONLY_OR_COLOR_PROPS.has(prop)) continue;
+      if (typeof val === 'string' && val.toLowerCase().includes('unproven')) unprovenProps.push(prop + '=' + val);
+    }
+    maps[i] = { ...maps[i], values: mergedVals, unprovenInEffectProps: unprovenProps };
+  }
+
+  for (let i = 0; i < chainInfos.length; i += 1) {
+    const bad = maps[i].unprovenInEffectProps || [];
+    if (bad.length > 0) {
+      return {
+        proven: false,
+        reasonCode: INTRINSIC_WIDTH_REASON_CODES.UNPROVEN_VALUE_IN_EFFECT,
+        evidence: ['chain[' + i + ']' + (i === lastIdx ? ' (target)' : '') + ' has final cascaded value(s) marked unproven (from var()/env()/inherit shorthand or longhand not resolved statically): ' + bad.slice(0, 6).join(', ')],
+      };
+    }
   }
 
   const externalCbPx = opts.containingBlockWidthPx !== undefined ? opts.containingBlockWidthPx
@@ -2443,11 +2703,12 @@ function runSlotProof(slot, ctx, opts, prepared) {
       return {
         cbFixed: Boolean(pr && pr.fixed),
         cbLabel: `containing block chain[${lp}] (display:${pDisp}, width ${pr && pr.fixed ? 'proven fixed' : 'unproven'})`,
-        isFlexItem: !ABSOLUTE_POSITIONS.has(pPos) && isFlexDisplay(pDisp) && dirKnown,
-        flexDirectionUnproven: isFlexDisplay(pDisp) && !dirKnown,
+        isFlexItem: isFlexDisplay(pDisp) && dirKnown,
+        flexDirectionUnproven: isFlexDisplay(pDisp) && (!dirKnown || resolvedWritingMode[lp] !== 'horizontal-tb'),
         flexMainAxisHorizontal: mainAxisHorizontal,
         parentFlexDirection: parentFlexDir,
-        isGridItem: !ABSOLUTE_POSITIONS.has(pPos) && isGridDisplay(pDisp),
+        parentWritingMode: resolvedWritingMode[lp] || null,
+        isGridItem: isGridDisplay(pDisp),
         gridTrackFixedPx: trackInfo ? trackInfo.fixed : false,
         gridTrackWidthPx: trackInfo && trackInfo.widthPx !== undefined ? trackInfo.widthPx : null,
         gridTrackLabel: trackInfo ? trackInfo.label : null,

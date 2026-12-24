@@ -30,6 +30,9 @@ import {
 } from '../../src/ir-loader/load-template.mjs';
 import { decodeIntrinsicWidthIsolation } from '../../src/ir-loader/patch-codec.mjs';
 import { validateAir1Bytes } from '../../src/package-validator/validate-bundle.mjs';
+import { SHORTHAND_CHILDREN_MAP as PROVER_SHORTHAND_CHILDREN_MAP, parseDeclarations } from '../../tools/compiler/intrinsic-width-proof.mjs';
+import { INTRINSIC_WIDTH_PROOF_VERSION as PROVER_VERSION } from '../../tools/compiler/intrinsic-width-proof.mjs';
+import { compileM0aReportToAir1 as compileM0aR4 } from '../../tools/compiler/from-m0a.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
@@ -288,6 +291,12 @@ test('negative library: >= 26 conservative patterns all proven false (prevent te
     {
       label: 'unresolved var()/calc() width expression',
       slot: { type: 'text', style: { display: 'block', width: 'var(--slot-w, 150px)' } },
+      ctx: null,
+      reasonCode: 'unproven-value-in-effect',
+    },
+    {
+      label: 'unresolved calc() width expression',
+      slot: { type: 'text', style: { display: 'block', width: 'calc(100px + 2px)' } },
       ctx: null,
       reasonCode: 'width-unresolved-expression',
     },
@@ -1555,4 +1564,233 @@ test('R2 non-P1 observations & property fallback whitelist guards', () => {
     });
     assert.equal(r.proven, true, `'${flexDecl}' + width:150px; min-width:0px must remain proven true: ${JSON.stringify(r)}`);
   }
+});
+
+
+function assertStrictBitZero(templateAndStyle, label) {
+  const { template, styleRules, styleContext } = templateAndStyle;
+  const ab = compileAir1Package({
+    intrinsicWidthProof: 'strict',
+    styleRules: styleRules || [],
+    ...(styleContext ? { styleContext } : {}),
+    templates: [{
+      ...template,
+      slots: (template.slots || []).map((s, idx) => ({
+        intrinsicWidthIsolation: true,
+        ...s,
+        byteOffset: s.byteOffset !== undefined ? s.byteOffset : idx * 4,
+        kind: s.kind || 'text',
+        targetType: s.targetType || 'u32',
+      })),
+    }],
+  });
+  const descs = openTemplateDescriptors(ab);
+  for (let i = 0; i < descs[0].slots.length; i += 1) {
+    const slot = descs[0].slots[i];
+    if ((slot.slotKind || slot.kind || 1) === 1 || slot.type === 'text' || slot.slotKind === 1) {
+      assert.equal(slot.slotFlags & 1, 0, `${label}: strict AIR1 slot[${i}] bit0 must be 0, got ${slot.slotFlags & 1}`);
+    }
+  }
+}
+
+test('R3 review P1-1 reproductions: abs-positioned flex/grid parent items and vertical writing-mode flex main axis', () => {
+  // (a) Exact review ctxA: abs flex container -> in-flow child still flex item (default shrink 1, sibling text squeezes):
+  const ctxA = {
+    nodes: [
+      { tag: 'div', style: 'position: absolute; left: 0px; display: flex; width: 200px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'width: 150px; min-width: 0px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'flex: 0 1 auto' },
+    ],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctxA).proven, false, 'ctxA abs flex child must be proven false');
+  assertStrictBitZero({ template: { templateSourceId: 'ui/r3-ctxA', nodes: ctxA.nodes, slots: [{ name: 't', ownerNodeLocalIndex: 1 }] } }, 'ctxA');
+
+  // (b) Exact review ctxB: abs grid container + auto column track + child width:100%:
+  const ctxB = {
+    nodes: [
+      { tag: 'div', style: 'position: absolute; left: 0px; display: grid; width: 300px; grid-template-columns: auto' },
+      { tag: 'div', parentLocalIndex: 0, style: 'width: 100%; min-width: 0px' },
+    ],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctxB).proven, false, 'ctxB abs grid auto track must be proven false');
+  assertStrictBitZero({ template: { templateSourceId: 'ui/r3-ctxB', nodes: ctxB.nodes, slots: [{ name: 't', ownerNodeLocalIndex: 1 }] } }, 'ctxB');
+
+  // (c) Exact review ctxC: vertical-rl parent (inherited from grandparent) flex-direction:column -> physical main axis horizontal:
+  const ctxC = {
+    nodes: [
+      { tag: 'div', style: 'display: block; writing-mode: vertical-rl; width: 800px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'display: flex; flex-direction: column; width: 400px; height: 300px' },
+      { tag: 'div', parentLocalIndex: 1, style: 'writing-mode: horizontal-tb; width: 150px; min-width: 0px' },
+      { tag: 'div', parentLocalIndex: 1, style: 'writing-mode: horizontal-tb; height: 20px' },
+    ],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 2 }, ctxC).proven, false, 'ctxC vertical-rl parent flex main axis must be proven false');
+  assertStrictBitZero({ template: { templateSourceId: 'ui/r3-ctxC', nodes: ctxC.nodes, slots: [{ name: 't', ownerNodeLocalIndex: 2 }] } }, 'ctxC');
+
+  // Out-of-flow child (position:absolute itself) inside a flex container is NOT a flex item in normal flow
+  // (and our abs check checks its own left/right constraints, not parent flex):
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    nodes: [
+      { tag: 'div', style: 'display: flex; width: 200px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'position: absolute; left: 0px; width: 150px' },
+    ],
+  }).proven, true, 'position:absolute child inside flex container is out-of-flow, not flex item');
+});
+
+test('R3 review P1-2 & P1-3 reproductions: var() shorthands and inherit padding never revive prior longhands', () => {
+  // P1-2 ctx1: flex: var(--g) 0 150px after flex: 0 0 150px:
+  const ctx1 = {
+    nodes: [
+      { tag: 'div', style: 'display:flex; width:300px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'flex: 0 0 150px; flex: var(--g) 0 150px; min-width: 0px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'flex: 0 0 auto' },
+    ],
+    rules: [{ selector: '*', style: '--g: 1' }],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctx1).proven, false, 'ctx1 flex:var(--g) must be false');
+  assertStrictBitZero({
+    template: { templateSourceId: 'ui/r3-ctx1', nodes: ctx1.nodes, slots: [{ name: 't', ownerNodeLocalIndex: 1 }] },
+    styleRules: ctx1.rules,
+  }, 'ctx1');
+
+  // P1-2 ctx2: grid-column: var(--col) after grid-column-start:1:
+  const ctx2 = {
+    nodes: [
+      { tag: 'div', style: 'display: grid; width: 300px; grid-template-columns: 100px; grid-auto-columns: auto' },
+      { tag: 'div', parentLocalIndex: 0, style: 'grid-column-start: 1; grid-column: var(--col); width: 100%; min-width: 0px' },
+    ],
+    rules: [{ selector: '*', style: '--col: 2' }],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctx2).proven, false, 'ctx2 grid-column:var(--col) must be false');
+  assertStrictBitZero({
+    template: { templateSourceId: 'ui/r3-ctx2', nodes: ctx2.nodes, slots: [{ name: 't', ownerNodeLocalIndex: 1 }] },
+    styleRules: ctx2.rules,
+  }, 'ctx2');
+
+  // P1-2 (c): flex-flow: var(--dir):
+  {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+      nodes: [
+        { tag: 'div', style: 'display:flex; flex-direction: column; width:300px; flex-flow: var(--dir)' },
+        { tag: 'div', parentLocalIndex: 0, style: 'width:150px; min-width:0px' },
+      ],
+    });
+    assert.equal(r.proven, false, 'flex-flow:var(--dir) must be false');
+  }
+
+  // P1-3 exact review ctx: padding: inherit after padding-left/right:0px with parent % padding:
+  const ctx = {
+    nodes: [
+      { tag: 'div', style: 'display: block; width: 800px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'position: relative; display: inline-block; width: auto; padding-left: 20%; padding-right: 20%' },
+      { tag: 'div', parentLocalIndex: 1, style: 'position: absolute; left: 0px; box-sizing: content-box; width: 150px; padding-left: 0px; padding-right: 0px; padding: inherit' },
+    ],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 2 }, ctx).proven, false, 'padding:inherit must be false');
+  assertStrictBitZero({ template: { templateSourceId: 'ui/r3-pad-inherit', nodes: ctx.nodes, slots: [{ name: 't', ownerNodeLocalIndex: 2 }] } }, 'padding:inherit');
+
+  // Later valid explicit longhand DOES overwrite an earlier unresolved shorthand (true CSS cascade — no false negative):
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'padding: inherit; padding-left: 0px; padding-right: 0px; width: 150px; display: block' }, null).proven, true);
+});
+
+test('shorthand completeness invariant: parameterized sweep over SHORTHAND_CHILDREN_MAP x dangerous override values', () => {
+  const shorthands = Object.keys(PROVER_SHORTHAND_CHILDREN_MAP);
+  assert.ok(shorthands.length >= 15, `SHORTHAND_CHILDREN_MAP has ${shorthands.length} entries`);
+
+  const mustFailValues = ['var(--u)', 'var(--u, 10px)', 'inherit', 'unset', 'revert', 'revert-layer', 'env(safe-area-inset-left)'];
+  const priorLonghands = [
+    'width: 150px; display: block',
+    'padding-left: 0px; padding-right: 0px; padding-top: 0px; padding-bottom: 0px; width: 150px',
+    'margin-left: 0px; margin-right: 0px; width: 150px',
+    'border-left-width: 0px; border-right-width: 0px; border-left-style: solid; border-right-style: solid; width: 150px',
+    'grid-column-start: 1; width: 100%; min-width: 0px',
+    'flex: 0 0 150px; min-width: 0px',
+    'flex-direction: column; width: 150px',
+  ].join('; ');
+
+  let checkedCount = 0;
+  for (const prop of shorthands) {
+    for (const val of mustFailValues) {
+      const style = `${priorLonghands}; ${prop}: ${val}`;
+      const r = proveIntrinsicWidthIsolation(
+        { kind: 'text', node: { tag: 'div', style } },
+        { containingBlockWidthPx: 500, viewportWidthPx: 1280 },
+      );
+      assert.equal(r.proven, false, `shorthand sweep failed: '${prop}: ${val}' after prior longhands returned proven=true (${r.reasonCode})`);
+      checkedCount += 1;
+    }
+
+    // For `initial`: never allowed to leave surviving 'unproven'/'inherit' markers — children get real canonical initial values or clean defaults.
+    // Test that parseDeclarations expands `prop: initial` into child entries (or shorthand is unmodeled-rejected):
+    const initialDecls = parseDeclarations(`${prop}: initial`);
+    const children = PROVER_SHORTHAND_CHILDREN_MAP[prop];
+    const childSet = new Set(initialDecls.map((d) => d.prop));
+    const coveredChildren = children.filter((c) => childSet.has(c) || ['border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color', 'row-gap', 'column-gap', 'grid-row-gap', 'grid-column-gap', 'align-content', 'justify-content', 'top', 'right', 'bottom', 'left'].includes(c));
+    // Every modeled child controlled by this shorthand must appear in initial expansion:
+    const modeledKids = children.filter((c) => [
+      'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
+      'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
+      'border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width',
+      'border-top-style', 'border-right-style', 'border-bottom-style', 'border-left-style',
+      'flex-grow', 'flex-shrink', 'flex-basis', 'flex-direction', 'flex-wrap',
+      'grid-template-columns', 'grid-template-rows', 'grid-template-areas',
+      'grid-row-start', 'grid-column-start', 'grid-row-end', 'grid-column-end',
+      'align-self', 'justify-self', 'align-items', 'justify-items',
+    ].includes(c));
+    for (const c of modeledKids) {
+      assert.ok(childSet.has(c), `initial shorthand '${prop}: initial' must emit modeled child '${c}'`);
+    }
+    assert.ok(coveredChildren.length > 0);
+  }
+
+  // Explicit positive safety: `padding: initial` (0px x4) and `margin: initial` (0px x4) are real fixed resets -> true:
+  const pInit = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'display:block; width: 150px; padding-left: 20px; padding: initial' }, null);
+  assert.equal(pInit.proven, true, `padding:initial resets all 4 sides to 0px (independent of CB): ${JSON.stringify(pInit)}`);
+  const mInit = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; margin-left: auto; margin: initial' }, null);
+  assert.equal(mInit.proven, true, `margin:initial resets margins to 0px: ${JSON.stringify(mInit)}`);
+
+  console.log(`    [shorthand sweep] checked ${checkedCount} shorthand x dangerous-value combinations, all proven=false`);
+});
+
+test('R3 non-blocking items: direction rtl rejected for L1, contain /\\s+/ split fixed, from-m0a version constant aligned', () => {
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; direction: rtl' }, null).proven, false);
+  const rRtl = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; direction: rtl' }, null);
+  assert.equal(rRtl.reasonCode, 'direction-rtl-not-l1-compatible');
+  // direction inherit from rtl parent -> rtl -> false:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px' }, {
+    ancestors: [{ tag: 'div', style: 'direction: rtl; width: 300px' }],
+  }).proven, false);
+  // direction:ltr default positive unaffected:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; direction: ltr' }, null).proven, true);
+
+  // contain split(/\s+/) check: contain:'size paint' with requireOverflowClip:true passes paint containment check:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; contain: size paint' }, null, { requireOverflowClip: true }).proven, true);
+
+  // from-m0a manifest version matches INTRINSIC_WIDTH_PROOF_VERSION:
+  const loaded = loadM0aReport(DEFAULT_M0A_REPORT_PATH);
+  const res = compileM0aR4(loaded.report, { reportBytes: loaded.reportBytes, intrinsicWidthProof: true });
+  assert.equal(res.manifest.intrinsicProofSummary.version, PROVER_VERSION);
+});
+
+test('R3 previously approved positive cases remain proven true (no regression)', () => {
+  const pos = [
+    { kind: 'text', tag: 'div', style: 'width: 150px' },
+    { kind: 'text', tag: 'div', style: 'min-width: 100px; max-width: 100px' },
+    { kind: 'text', tag: 'div', style: 'display: block; width: 150px; padding: initial' },
+    { kind: 'text', tag: 'div', style: 'flex: none; width: 150px; min-width: 0px', flexParent: true },
+    { kind: 'text', tag: 'div', style: 'flex: 0 0 auto; width: 150px; min-width: 0px', flexParent: true },
+    { kind: 'text', tag: 'div', style: 'width: 150px; margin: initial' },
+  ];
+  for (const p of pos) {
+    const ctx = p.flexParent ? { ancestors: [{ tag: 'div', style: 'display: flex; width: 400px' }] } : { containingBlockWidthPx: 400 };
+    const r = proveIntrinsicWidthIsolation(p, ctx);
+    assert.equal(r.proven, true, `positive regression failed for ${p.style}: ${JSON.stringify(r)}`);
+  }
+  // Fixed transform CB ancestor -> fixed 100% positive:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    nodes: [
+      { tag: 'div', style: 'display: block; width: 400px; transform: translateZ(0)' },
+      { tag: 'div', parentLocalIndex: 0, style: 'position: fixed; width: 100%' },
+    ],
+  }, { viewportWidthPx: 1280 }).proven, true);
 });

@@ -12,6 +12,7 @@ import {
   MAGIC,
   FORMAT_VERSION,
   U32_NONE,
+  INTRINSIC_WIDTH_PROOF_VERSION,
   compileAir1Package,
   verifyCompiledPackage,
 } from './compile-templates.mjs';
@@ -631,7 +632,7 @@ export function compileM0aReportToAir1(m0aReport, options = {}) {
   const hasIntrinsicProofSummary = compiledGames.some((gm) => gm.intrinsicProofSummary != null);
   if (hasIntrinsicProofSummary) {
     manifest.intrinsicProofSummary = {
-      version: 'intrinsic-width-proof-1',
+      version: INTRINSIC_WIDTH_PROOF_VERSION,
       enabled: true,
       games: compiledGames.map((gm) => ({
         gameId: gm.gameId,
