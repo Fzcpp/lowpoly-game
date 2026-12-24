@@ -31,14 +31,18 @@ function buildZip(entries, options = {}) {
   for (const entry of entries) {
     const rawName = Buffer.from(entry.name, 'utf8');
     const isDir = entry.name.endsWith('/');
-    const data = isDir ? Buffer.alloc(0) : (Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data ?? '', 'utf8'));
+    const data = entry.data !== undefined
+      ? (Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, 'utf8'))
+      : Buffer.alloc(0);
     const method = entry.method !== undefined ? entry.method : (isDir ? 0 : 8);
     const compressed = method === 8 ? deflateRawSync(data) : data;
     const crc = entry.crcOverride !== undefined ? entry.crcOverride : crc32(data);
     const flags = entry.flags !== undefined ? entry.flags : (0x0800 | (entry.dataDescriptor ? 0x0008 : 0));
+    const defaultModeWord = isDir ? (0o40755 << 16) : (0o100644 << 16);
+    const defaultDosAttr = isDir ? 0x10 : 0x00;
     const externalAttrs = entry.externalAttrs !== undefined
       ? entry.externalAttrs
-      : ((3 << 8) | (isDir ? 0o40755 : 0o100644));
+      : ((defaultModeWord | defaultDosAttr) >>> 0);
     const localExtra = Buffer.alloc(0);
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0);
@@ -280,5 +284,244 @@ test('ZIP entry name non-ASCII without UTF-8 flag and unsupported compression me
     const methodCdIndex = methodZip.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
     methodZip.writeUInt16LE(14, methodCdIndex + 10); // 14 = LZMA，不支持
     assert.throws(() => parseZipArchive(methodZip), /method=14/);
+  });
+});
+
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const AUDIT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const CLI_PATH = path.join(AUDIT_DIR, 'tools', 'wx-package-gate', 'check-wx-package.mjs');
+
+function runCliZip(zipPath) {
+  return spawnSync(process.execPath, [CLI_PATH, '--zip', zipPath], {
+    cwd: AUDIT_DIR,
+    encoding: 'utf8',
+    timeout: 60000,
+  });
+}
+
+// 严格按评审 review-feat-...-r1.md 给出的逐字节布局构造（local header 仅写 offset 0/14/18/22/26，无 flags/method 显式写位）
+function buildReviewerExactReproZip(fileName, payload, modeWord = 0o040755, dosBits = 16) {
+  const name = Buffer.from(fileName);
+  const crc = crc32(payload);
+  const lh = Buffer.alloc(30);
+  lh.writeUInt32LE(0x04034b50, 0);
+  lh.writeUInt16LE(20, 4);
+  lh.writeUInt32LE(crc, 14);
+  lh.writeUInt32LE(payload.length, 18);
+  lh.writeUInt32LE(payload.length, 22);
+  lh.writeUInt16LE(name.length, 26);
+  const cd = Buffer.alloc(46);
+  cd.writeUInt32LE(0x02014b50, 0);
+  cd.writeUInt16LE((3 << 8) | 20, 4);
+  cd.writeUInt16LE(20, 6);
+  cd.writeUInt32LE(crc, 16);
+  cd.writeUInt32LE(payload.length, 20);
+  cd.writeUInt32LE(payload.length, 24);
+  cd.writeUInt16LE(name.length, 28);
+  cd.writeUInt32LE((((modeWord << 16) | dosBits) >>> 0), 38);
+  cd.writeUInt32LE(0, 42);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cd.length + name.length, 12);
+  eocd.writeUInt32LE(30 + name.length + payload.length, 16);
+  return Buffer.concat([lh, name, payload, cd, name, eocd]);
+}
+
+function buildReviewerLiteralReproZip(fileName, payload, modeWord = 0o040755, dosBits = 16) {
+  // 逐字节还原评审脚本原文：cdSize 写了 cd.length(46) 且未写 cdOffset(+16=0)
+  const name = Buffer.from(fileName);
+  const crc = crc32(payload);
+  const lh = Buffer.alloc(30);
+  lh.writeUInt32LE(0x04034b50, 0);
+  lh.writeUInt16LE(20, 4);
+  lh.writeUInt32LE(crc, 14);
+  lh.writeUInt32LE(payload.length, 18);
+  lh.writeUInt32LE(payload.length, 22);
+  lh.writeUInt16LE(name.length, 26);
+  const cd = Buffer.alloc(46);
+  cd.writeUInt32LE(0x02014b50, 0);
+  cd.writeUInt16LE((3 << 8) | 20, 4);
+  cd.writeUInt16LE(20, 6);
+  cd.writeUInt32LE(crc, 16);
+  cd.writeUInt32LE(payload.length, 20);
+  cd.writeUInt32LE(payload.length, 24);
+  cd.writeUInt16LE(name.length, 28);
+  cd.writeUInt32LE((((modeWord << 16) | dosBits) >>> 0), 38);
+  cd.writeUInt32LE(0, 42);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(30 + name.length + payload.length, 16);
+  eocd.writeUInt32LE(0, 16);
+  return Buffer.concat([lh, name, payload, cd, name, eocd]);
+}
+
+test('P1-1 ① reviewer exact repro: game.js without trailing slash + S_IFDIR 5MiB payload now exits 2 (never 0 B / exit 0)', () => {
+  withTempDir('m85-p1-repro-', (dir) => {
+    const zipPath = path.join(dir, 'repro.zip');
+    const payload = Buffer.alloc(5 * 1024 * 1024, 0x41);
+    fs.writeFileSync(zipPath, buildReviewerExactReproZip('game.js', payload));
+
+    const res = runCliZip(zipPath);
+    assert.equal(res.status, 2, `expected exit 2, got ${res.status}\nstdout=${res.stdout}\nstderr=${res.stderr}`);
+    assert.match(res.stderr, /STRUCTURAL\/INPUT ERROR/);
+    assert.match(res.stderr, /S_IFDIR/);
+
+    assert.throws(
+      () => runPackageGate({ zip: zipPath }),
+      (err) => err instanceof ZipPackageError && /S_IFDIR/.test(err.message),
+    );
+
+    // 评审原脚本逐字节布局（EOCD cdOffset 字段留 0）：也必须 exit 2，绝不允许 0 B / exit 0 放行
+    const literalZip = path.join(dir, 'literal-repro.zip');
+    fs.writeFileSync(literalZip, buildReviewerLiteralReproZip('game.js', payload));
+    const literalRes = runCliZip(literalZip);
+    assert.equal(literalRes.status, 2, `literal reviewer repro must exit 2, got ${literalRes.status}`);
+    assert.match(literalRes.stderr, /STRUCTURAL\/INPUT ERROR/);
+
+    // 即便 payload 很小（<=4MiB），只要「无尾斜杠 + S_IFDIR」歧义，也一律 exit 2 拒绝
+    const smallZip = path.join(dir, 'small-sifdir.zip');
+    fs.writeFileSync(smallZip, buildReviewerExactReproZip('small.js', Buffer.alloc(100, 0x42)));
+    assert.equal(runCliZip(smallZip).status, 2);
+
+    // hostOs=0 (Windows creator) 但高 16 位写 S_IFDIR 同样拒绝
+    const winHostSifdir = path.join(dir, 'win-sifdir.zip');
+    fs.writeFileSync(winHostSifdir, buildZip([
+      { name: 'game.js', data: payload, method: 0, hostOs: 0, externalAttrs: ((0o040755 << 16) | 0x10) >>> 0 },
+    ]));
+    assert.equal(runCliZip(winHostSifdir).status, 2);
+
+    // 无尾斜杠仅带 DOS 目录属性位 0x10 同样拒绝
+    const dosOnlyZip = path.join(dir, 'dos-dir.zip');
+    fs.writeFileSync(dosOnlyZip, buildZip([
+      { name: 'game.js', data: payload, method: 0, hostOs: 0, externalAttrs: 0x10 },
+    ]));
+    assert.equal(runCliZip(dosOnlyZip).status, 2);
+  });
+});
+
+test('P1-1 ② directory entries with non-zero payload (stored or deflate, or S_IFREG on trailing slash) are rejected with exit 2', () => {
+  withTempDir('m85-p1-dir-payload-', (dir) => {
+    // 目录名带尾斜杠但携带 5MiB 非零负载（stored）
+    const storedPayloadDir = path.join(dir, 'stored-payload.zip');
+    fs.writeFileSync(storedPayloadDir, buildZip([
+      { name: 'game.json', data: '{}' },
+      { name: 'assets/', data: Buffer.alloc(5 * 1024 * 1024, 0x55), method: 0 },
+    ]));
+    assert.equal(runCliZip(storedPayloadDir).status, 2);
+    assert.throws(() => parseZipArchive(storedPayloadDir), /uncompressedSize=/);
+
+    // 目录名带尾斜杠但携带 5MiB 非零负载（deflate 压缩后极小，uSize=5MiB）
+    const deflatePayloadDir = path.join(dir, 'deflate-payload.zip');
+    fs.writeFileSync(deflatePayloadDir, buildZip([
+      { name: 'assets/', data: Buffer.alloc(5 * 1024 * 1024, 0x55), method: 8 },
+    ]));
+    assert.equal(runCliZip(deflatePayloadDir).status, 2);
+
+    // 声明 uSize=0 但 deflate 流里塞了非零数据（伪造声明）
+    const fakeEmptyZip = path.join(dir, 'fake-empty.zip');
+    const forgedBuf = buildZip([{ name: 'hidden/', data: Buffer.from('SECRET'), method: 8 }]);
+    // 把中央目录的 uncompressedSize (+24) 与 local header (+22) 篡改为 0
+    forgedBuf.writeUInt32LE(0, 22);
+    const cdIdx = forgedBuf.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    forgedBuf.writeUInt32LE(0, cdIdx + 24);
+    fs.writeFileSync(fakeEmptyZip, forgedBuf);
+    assert.equal(runCliZip(fakeEmptyZip).status, 2);
+
+    // 根目录项 './' 携带非零负载 → exit 2
+    const rootDotSlashPayload = path.join(dir, 'dot-payload.zip');
+    fs.writeFileSync(rootDotSlashPayload, buildZip([
+      { name: './', data: 'unexpected-bytes', method: 0 },
+    ]));
+    assert.equal(runCliZip(rootDotSlashPayload).status, 2);
+
+    // 根目录项 './' 但声明 S_IFREG → exit 2
+    const rootDotSlashReg = path.join(dir, 'dot-sifreg.zip');
+    fs.writeFileSync(rootDotSlashReg, buildZip([
+      { name: './', method: 0, externalAttrs: (0o100644 << 16) >>> 0 },
+    ]));
+    assert.equal(runCliZip(rootDotSlashReg).status, 2);
+
+    // 有尾斜杠但声明 S_IFREG → exit 2
+    const slashWithReg = path.join(dir, 'slash-sifreg.zip');
+    fs.writeFileSync(slashWithReg, buildZip([
+      { name: 'fakedir/', method: 0, externalAttrs: ((0o100644 << 16)) >>> 0 },
+    ]));
+    assert.equal(runCliZip(slashWithReg).status, 2);
+  });
+});
+test('P1-1 ③ legitimate directory entries from Python zipfile (hostOs=0, externalAttrs=0 or mode-only, deflate cSize=2) are accepted', () => {
+  withTempDir('m85-p1-normal-dirs-', (dir) => {
+    const zipPath = path.join(dir, 'normal-python-like.zip');
+    const gameJson = JSON.stringify({ subpackages: [{ root: 'pkgA/' }] });
+    fs.writeFileSync(zipPath, buildZip([
+      { name: 'game.json', data: gameJson, method: 0, hostOs: 0, externalAttrs: (0o600 << 16) >>> 0 },
+      { name: 'pkgA/', data: Buffer.alloc(0), method: 0, hostOs: 0, externalAttrs: 0 },
+      { name: 'pkgA/nested/', data: Buffer.alloc(0), method: 8, hostOs: 0, externalAttrs: 0 },
+      { name: 'assets/', data: Buffer.alloc(0), method: 8, hostOs: 0, externalAttrs: 0x41fd0010 },
+      { name: 'pkgA/code.js', data: 'console.log(1);', method: 8, hostOs: 0, externalAttrs: (0o600 << 16) >>> 0 },
+    ]));
+
+    const r = runPackageGate({ zip: zipPath });
+    assert.equal(r.pass, true, JSON.stringify(r.failures));
+    assert.equal(r.actual.subpackages[0].bytes, Buffer.byteLength('console.log(1);'));
+    assert.equal(r.actual.mainBytes, Buffer.byteLength(gameJson));
+  });
+});
+
+test('P1-1 ④ root empty directory entry "./" is allowed and counted as 0 bytes', () => {
+  withTempDir('m85-p1-root-dot-', (dir) => {
+    const zipPath = path.join(dir, 'root-dot.zip');
+    fs.writeFileSync(zipPath, buildZip([
+      { name: './', method: 0, hostOs: 0, externalAttrs: 0x41fd0010 },
+      { name: '././', method: 8, hostOs: 3, externalAttrs: ((0o40775 << 16) | 0x10) >>> 0 },
+      { name: 'game.js', data: 'ok', method: 0 },
+    ]));
+    const r = runPackageGate({ zip: zipPath });
+    assert.equal(r.pass, true);
+    assert.equal(r.actual.mainBytes, 2);
+    assert.equal(r.breakdown.fileCount, 1);
+  });
+});
+
+test('P2-1 deflate method=8 zero-byte files (Python zipfile ZIP_DEFLATED empty.js) pass cleanly and count as 0 bytes', () => {
+  withTempDir('m85-p2-empty-deflate-', (dir) => {
+    const zipPath = path.join(dir, 'empty-deflate.zip');
+    const manifestText = JSON.stringify({ subpackages: [{ root: 'sub' }] });
+    fs.writeFileSync(zipPath, buildZip([
+      { name: 'game.json', data: manifestText, method: 8, hostOs: 0, externalAttrs: (0o600 << 16) >>> 0 },
+      { name: 'game.js', data: Buffer.from('console.log(1);'), method: 8 },
+      { name: 'empty.js', data: Buffer.alloc(0), method: 8 },
+      { name: 'sub/empty.air1', data: Buffer.alloc(0), method: 8 },
+    ]));
+
+    const archive = parseZipArchive(zipPath);
+    const emptyEntry = archive.files.find((f) => f.path === 'empty.js');
+    assert.equal(emptyEntry.method, 8);
+    assert.equal(emptyEntry.uncompressedSize, 0);
+    assert.ok(emptyEntry.compressedSize > 0, 'deflate empty stream should have compressed bytes');
+    assert.equal(readZipEntryData(archive, emptyEntry).length, 0);
+
+    const r = runPackageGate({ zip: zipPath });
+    assert.equal(r.pass, true, JSON.stringify(r.failures));
+    assert.equal(r.actual.mainBytes, Buffer.byteLength(manifestText) + Buffer.byteLength('console.log(1);'));
+
+    const cliRes = runCliZip(zipPath);
+    assert.equal(cliRes.status, 0, `expected exit 0, got ${cliRes.status}: ${cliRes.stderr}`);
+
+    const fakeEmptyFile = path.join(dir, 'fake-empty-file.zip');
+    const fbuf = buildZip([{ name: 'bad.js', data: Buffer.from('NONZERO-DATA'), method: 8 }]);
+    fbuf.writeUInt32LE(0, 22);
+    const cdIdx2 = fbuf.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    fbuf.writeUInt32LE(0, cdIdx2 + 24);
+    fs.writeFileSync(fakeEmptyFile, fbuf);
+    assert.throws(() => inspectWxPackageZip(fakeEmptyFile));
+    assert.equal(runCliZip(fakeEmptyFile).status, 2);
   });
 });

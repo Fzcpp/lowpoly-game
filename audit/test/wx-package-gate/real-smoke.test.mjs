@@ -31,7 +31,6 @@ function resolveGamesRoot() {
     // ignore git fallback failure
   }
   candidates.push(path.resolve(AUDIT_DIR, '..', 'games'));
-  candidates.push('D:/Projects2027/lowpoly-game/games');
   for (const candidate of candidates) {
     if (candidate && fs.existsSync(path.join(candidate, 'clash-royale', 'lowpoly.json'))) return candidate;
   }

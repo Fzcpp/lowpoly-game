@@ -530,7 +530,7 @@ export function inspectWxPackageZip(zipPath, options = {}) {
   try {
     archive = parseZipArchive(absZip);
   } catch (err) {
-    if (err instanceof PackageGateError) throw err;
+    if (err instanceof PackageGateError || err instanceof ZipPackageError) throw err;
     throw new PackageGateError(`读取 ZIP 失败：${err.message}`, err.code || 'INVALID_ZIP');
   }
 
@@ -805,7 +805,6 @@ export function evaluateIndependentReferences(packageFiles, subpackages, options
           continue;
         }
         if (!spec.startsWith('.')) {
-          // 裸模块说明符（如 'three'）在 wx 中需 npm 构建且分包自包含，提示性忽略 npm 裸包名？不，微信小游戏不支持直接 node_modules，若不是相对路径则检查是否是包根别名
           continue;
         }
         const resolvedBase = resolveRelativeRef(file.path, spec);

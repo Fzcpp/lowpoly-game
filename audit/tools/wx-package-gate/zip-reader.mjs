@@ -11,7 +11,9 @@ const MAX_COMMENT_SIZE = 0xffff;
 
 const S_IFMT = 0o170000;
 const S_IFDIR = 0o040000;
+const S_IFREG = 0o100000;
 const S_IFLNK = 0o120000;
+const DOS_ATTR_DIRECTORY = 0x10;
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -293,15 +295,41 @@ export function parseZipArchive(input) {
     }
 
     const hostOs = (versionMadeBy >>> 8) & 0xff;
-    const unixMode = hostOs === 3 ? (externalAttrs >>> 16) & 0xffff : 0;
-    const unixType = unixMode & S_IFMT;
     const { path: normalizedPath, isDirectory: dirMarker } = normalizeZipEntryName(rawName);
-    const isUnixDir = unixType === S_IFDIR;
-    const isSymlink = unixType === S_IFLNK;
+    const highModeWord = (externalAttrs >>> 16) & 0xffff;
+    // S_IFMT 位段（0xF000）高于普通权限位（≤0x0FFF），因此无论 hostOs 是否为 Unix(3)，
+    // 只要高 16 位声明了文件类型位（如 Python 在 Windows 下也会写 0o40755<<16 的目录项）就应一致处理。
+    const modeType = highModeWord & S_IFMT;
+    const hasDosDirAttr = (externalAttrs & DOS_ATTR_DIRECTORY) !== 0;
 
-    if (isSymlink) {
+    // 目录归属以文件名尾斜杠 '/' 为主（兼容 Python zipfile 在 Windows 上 create_system=0、externalAttrs 高 16 位为 0 或权限位的目录项）。
+    // normalizedPath === null 对应 './' 等指向包根目录的空目录条目。
+    const isDirectory = dirMarker || normalizedPath === null;
+
+    if (modeType === S_IFLNK) {
       throw new ZipPackageError(`ZIP 内包含符号链接条目，上传包结构非法（拒绝符号链接以免漏算/逃逸）：${rawName}`);
-    } else if (normalizedPath !== null && !dirMarker && !isUnixDir) {
+    }
+    if (modeType !== 0 && modeType !== S_IFDIR && modeType !== S_IFREG) {
+      throw new ZipPackageError(`ZIP 条目声明了非普通文件/目录的 Unix 特殊文件类型 mode=0o${modeType.toString(8)}：${rawName}`);
+    }
+
+    if (!isDirectory) {
+      // 文件名无尾斜杠（标准解压器如 .NET Expand-Archive / Python extractall 会落盘为真实文件），
+      // 若却声明 S_IFDIR 或 DOS 目录属性，标准解压器仍会解出实体文件——必须拒绝，杜绝以目录名义隐藏大文件漏算体积。
+      if (modeType === S_IFDIR) {
+        throw new ZipPackageError(`ZIP 条目文件名无尾斜杠 '/'（标准解压器落盘为文件）却声明 Unix S_IFDIR 目录属性，拒绝歧义/隐藏文件条目：${rawName}`);
+      }
+      if (hasDosDirAttr) {
+        throw new ZipPackageError(`ZIP 条目文件名无尾斜杠 '/' 却声明 DOS 目录属性位 (0x10)，拒绝歧义/隐藏文件条目：${rawName}`);
+      }
+    } else {
+      if (modeType === S_IFREG) {
+        throw new ZipPackageError(`ZIP 目录条目（尾斜杠或根目录项）声明了 Unix S_IFREG 普通文件类型位，属性冲突：${rawName}`);
+      }
+      assertEmptyDirectoryEntry(buffer, { rawName, method, crc, uncompressedSize, compressedSize, localHeaderOffset, flags });
+    }
+
+    if (!isDirectory) {
       if (seenPaths.has(normalizedPath)) {
         throw new ZipPackageError(`ZIP 内存在重复的规范化文件路径：${normalizedPath}`);
       }
@@ -356,6 +384,42 @@ export function parseZipArchive(input) {
   };
 }
 
+// 目录条目（含 './' 根目录项）不允许携带非零负载：
+// - uncompressedSize 必须为 0；
+// - method=0 (stored) 时 compressedSize 也必须为 0；
+// - method=8 (deflate) 时 Python zipfile 等生成器会写出 2 字节空 deflate 流（cSize=2, uSize=0），
+//   因此 compressedSize>0 时按 maxOutputLength=1 试解压并严格断言实际输出长度为 0 且 CRC32 匹配声明值。
+function assertEmptyDirectoryEntry(buffer, entry) {
+  const { rawName, method, crc, uncompressedSize, compressedSize } = entry;
+  if (uncompressedSize !== 0) {
+    throw new ZipPackageError(`ZIP 目录条目携带非零解压字节负载（uncompressedSize=${uncompressedSize}），拒绝静默丢弃字节：${rawName}`);
+  }
+  if (compressedSize === 0) return;
+  if (method !== 8) {
+    throw new ZipPackageError(`ZIP 目录条目为非 deflate 存储且 compressedSize=${compressedSize} 非零，拒绝携带负载的目录项：${rawName}`);
+  }
+
+  const localHeaderOffset = entry.localHeaderOffset;
+  assertRange(buffer, localHeaderOffset, 30, `目录条目 local header (${rawName})`);
+  if (buffer.readUInt32LE(localHeaderOffset) !== LOCAL_SIGNATURE) {
+    throw new ZipPackageError(`目录条目 local file header 签名错误：${rawName}`);
+  }
+  const localNameLength = buffer.readUInt16LE(localHeaderOffset + 26);
+  const localExtraLength = buffer.readUInt16LE(localHeaderOffset + 28);
+  const dataStart = localHeaderOffset + 30 + localNameLength + localExtraLength;
+  assertRange(buffer, dataStart, compressedSize, `目录条目数据区间 (${rawName})`);
+
+  let inflated;
+  try {
+    inflated = inflateRawSync(buffer.subarray(dataStart, dataStart + compressedSize), { maxOutputLength: 1 });
+  } catch (err) {
+    throw new ZipPackageError(`ZIP 目录条目压缩负载解压后非空或流损坏：${rawName}（${err.message}）`);
+  }
+  if (inflated.length !== 0 || crc32(inflated) !== crc) {
+    throw new ZipPackageError(`ZIP 目录条目携带隐藏非零负载或 CRC 不匹配：${rawName}`);
+  }
+}
+
 export function readZipEntryData(archive, entryOrPath) {
   const buffer = archive._buffer || archive;
   const entry = typeof entryOrPath === 'string'
@@ -391,7 +455,7 @@ export function readZipEntryData(archive, entryOrPath) {
     if (entry.method === 0) {
       data = Buffer.from(compressed);
     } else if (entry.method === 8) {
-      data = inflateRawSync(compressed, { maxOutputLength: entry.uncompressedSize });
+      data = inflateRawSync(compressed, { maxOutputLength: Math.max(1, entry.uncompressedSize) });
     } else {
       throw new ZipPackageError(`不支持的压缩方式 method=${entry.method}：${entry.path}`);
     }
