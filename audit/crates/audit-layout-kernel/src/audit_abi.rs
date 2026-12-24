@@ -1,0 +1,2078 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+use crate::input::{FirstLineText, FontMetrics, InlineEntry, LineBox, TextMetrics, Viewport};
+use crate::layout::{
+    run_layout_source, style_field_index, style_field_key, CacheScratch, CachedSubtree, CompiledStyle,
+    LayoutCache, LayoutSource, StyleRaw, TemplateMode, WASM_BODY10_FAST, WASM_BODY11_FAST,
+    STYLE_FIELD_COUNT, WASM_BODY9_FAST,
+};
+
+pub const AUDIT_STATUS_OK: u32 = 0;
+pub const AUDIT_STATUS_RESYNC: u32 = 1;
+pub const AUDIT_STATUS_PROTOCOL_ERROR: u32 = 2;
+
+pub const AUDIT_STEP_FULL: u32 = 0;
+pub const AUDIT_STEP_DELTA: u32 = 1;
+
+pub const AUDIT_NODE_STRIDE: u32 = 64;
+pub const AUDIT_NODE_OFF_NODE_ID: u32 = 0;
+pub const AUDIT_NODE_OFF_PARENT_LOCAL: u32 = 4;
+pub const AUDIT_NODE_OFF_STYLE_ID: u32 = 8;
+pub const AUDIT_NODE_OFF_FLAGS: u32 = 12;
+pub const AUDIT_NODE_OFF_TEXT_INDEX: u32 = 16;
+pub const AUDIT_NODE_OFF_TEXT_BYTE_OFFSET: u32 = 16;
+pub const AUDIT_NODE_OFF_ORDER: u32 = 20;
+pub const AUDIT_NODE_OFF_AUX_OFFSET: u32 = 24;
+pub const AUDIT_NODE_OFF_FIRST_FONT_METRICS_OFFSET: u32 = 24;
+pub const AUDIT_NODE_OFF_FIRST_STYLE_ID: u32 = 28;
+pub const AUDIT_NODE_OFF_INTRINSIC_W: u32 = 32;
+pub const AUDIT_NODE_OFF_INTRINSIC_H: u32 = 36;
+pub const AUDIT_NODE_OFF_COL_SPAN: u32 = 40;
+pub const AUDIT_NODE_OFF_ROW_SPAN: u32 = 44;
+pub const AUDIT_NODE_OFF_TAG_OFF: u32 = 48;
+pub const AUDIT_NODE_OFF_TAG_LEN: u32 = 52;
+pub const AUDIT_NODE_OFF_RESERVED_56: u32 = 56;
+pub const AUDIT_NODE_OFF_PARENT_NODE_ID: u32 = 56;
+pub const AUDIT_NODE_OFF_RESERVED_60: u32 = 60;
+
+pub const AUDIT_NODE_FLAG_REMOVE: u32 = 1 << 0;
+pub const AUDIT_NODE_FLAG_REPLACE_CHILDREN: u32 = 1 << 1;
+pub const AUDIT_NODE_FLAG_HAS_TEXT: u32 = 1 << 2;
+pub const AUDIT_NODE_FLAG_IS_NEW: u32 = 1 << 3;
+pub const AUDIT_NODE_FLAG_MOVE: u32 = 1 << 4;
+pub const AUDIT_NODE_FLAG_SET_STYLE: u32 = 1 << 5;
+pub const AUDIT_NODE_FLAG_SET_TEXT: u32 = 1 << 6;
+pub const AUDIT_NODE_FLAG_HAS_INTRINSIC: u32 = 1 << 7;
+pub const AUDIT_NODE_FLAG_TRANSFORM_CB: u32 = 1 << 8;
+pub const AUDIT_NODE_FLAG_FIRST_LINE: u32 = 1 << 9;
+pub const AUDIT_NODE_FLAG_KEEP_PARENT: u32 = 1 << 10;
+pub const AUDIT_NODE_FLAG_HAS_FONT_METRICS: u32 = 1 << 11;
+pub const AUDIT_NODE_FLAG_HAS_FIRST_FONT_METRICS: u32 = 1 << 12;
+pub const AUDIT_NODE_FLAG_NO_TEXT_METRICS: u32 = 1 << 13;
+pub const AUDIT_NODE_FLAG_PARENT_BY_ID: u32 = 1 << 14;
+
+pub const AUDIT_ROOT_LOCAL: i32 = -1;
+pub const AUDIT_PARENT_UNCHANGED: i32 = -2;
+pub const AUDIT_NO_CHANGE_U32: u32 = u32::MAX;
+
+pub const AUDIT_OUTPUT_STRIDE: u32 = 12;
+pub const AUDIT_OUT_NODE_ID: usize = 0;
+pub const AUDIT_OUT_X: usize = 1;
+pub const AUDIT_OUT_Y: usize = 2;
+pub const AUDIT_OUT_W: usize = 3;
+pub const AUDIT_OUT_H: usize = 4;
+pub const AUDIT_OUT_CONTENT_X: usize = 5;
+pub const AUDIT_OUT_CONTENT_Y: usize = 6;
+pub const AUDIT_OUT_CONTENT_W: usize = 7;
+pub const AUDIT_OUT_CONTENT_H: usize = 8;
+pub const AUDIT_OUT_BASELINE_Y: usize = 9;
+pub const AUDIT_OUT_BOX_FLAGS: usize = 10;
+pub const AUDIT_OUT_LINE_COUNT: usize = 11;
+
+pub const AUDIT_OUT_FLAG_RECT: u32 = 1;
+pub const AUDIT_OUT_FLAG_CONTENT: u32 = 2;
+
+const ROOT_SENTINEL: u32 = 0xFFFF_FFFF;
+const STYLE_TYPED_MARKER: u8 = 0xFF;
+const STYLE_SCHEMA_REV: u8 = 2;
+const INHERITED_MASK: u16 = crate::style::MASK_FONT | crate::style::MASK_TEXT;
+
+const FONT_METRICS_BYTES: usize = 35;
+const TEXT_METRICS_BYTES: usize = 33;
+
+#[derive(Clone, PartialEq)]
+struct TextBundle {
+    text: String,
+    inline: Option<Vec<InlineEntry>>,
+    text_metrics: Option<TextMetrics>,
+    font_metrics: Option<FontMetrics>,
+    metrics_rev: u32,
+}
+
+impl Default for TextBundle {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            inline: None,
+            text_metrics: None,
+            font_metrics: None,
+            metrics_rev: 0,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct FirstLineRef {
+    style_idx: usize,
+    font_metrics: Option<FontMetrics>,
+}
+
+#[derive(Clone, PartialEq)]
+struct NodeSlot {
+    node_id: u32,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    order: u32,
+    style_idx: usize,
+    text_ref: u32,
+    tag: String,
+    col_span: usize,
+    row_span: usize,
+    transform_containing_block: bool,
+    intrinsic: Option<[f32; 2]>,
+    first_line: Option<FirstLineRef>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct BoxFlags {
+    rect: bool,
+    content: bool,
+}
+
+#[derive(Default)]
+struct SessionTree {
+    slots: Vec<Option<NodeSlot>>,
+    id_to_slot: HashMap<u32, usize>,
+    live_slots: Vec<usize>,
+    roots: Vec<usize>,
+    fixed_slots: Vec<usize>,
+    styles: Vec<CompiledStyle>,
+    style_ids: HashMap<u32, usize>,
+    texts: HashMap<u32, TextBundle>,
+    text_refs: HashMap<u32, u32>,
+    next_text_ref: u32,
+    dirty: HashSet<usize>,
+    force_output: HashSet<usize>,
+    subtree_cache: HashMap<usize, Vec<CachedSubtree>>,
+    cache_scratch: CacheScratch,
+    last_viewport: Option<(u32, u32, u32)>,
+    awaiting_full: bool,
+}
+
+impl SessionTree {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            id_to_slot: HashMap::new(),
+            live_slots: Vec::new(),
+            roots: Vec::new(),
+            fixed_slots: Vec::new(),
+            styles: Vec::new(),
+            style_ids: HashMap::new(),
+            texts: HashMap::new(),
+            text_refs: HashMap::new(),
+            next_text_ref: 0,
+            dirty: HashSet::new(),
+            force_output: HashSet::new(),
+            subtree_cache: HashMap::new(),
+            cache_scratch: CacheScratch::default(),
+            last_viewport: None,
+            awaiting_full: false,
+        }
+    }
+
+    fn alloc_text_ref(&mut self, bundle: TextBundle) -> u32 {
+        self.next_text_ref = self.next_text_ref.wrapping_add(1);
+        if self.next_text_ref == 0 {
+            self.next_text_ref = 1;
+        }
+        let id = self.next_text_ref;
+        self.text_refs.insert(id, id);
+        self.texts.insert(id, bundle);
+        id
+    }
+
+    fn mark_dirty_with_ancestors(&mut self, slot: usize) {
+        let mut cursor = Some(slot);
+        let mut guard = 0usize;
+        while let Some(current) = cursor {
+            if guard > self.slots.len() {
+                break;
+            }
+            guard += 1;
+            let parent = match self.slots.get(current).and_then(|slot| slot.as_ref()) {
+                Some(node) => node.parent,
+                None => break,
+            };
+            if !self.dirty.insert(current) {
+                break;
+            }
+            cursor = parent;
+        }
+    }
+
+    fn mark_dirty_subtree(&mut self, slot: usize) {
+        if self.slots.get(slot).and_then(|entry| entry.as_ref()).is_none() {
+            return;
+        }
+        self.mark_dirty_with_ancestors(slot);
+        let slots_len = self.slots.len();
+        let mut stack: Vec<usize> = Vec::new();
+        if let Some(node) = self.slots.get(slot).and_then(|entry| entry.as_ref()) {
+            for &kid in node.children.iter().rev() {
+                stack.push(kid);
+            }
+        }
+        let Self { slots, dirty, .. } = self;
+        let mut steps = 0usize;
+        while let Some(current) = stack.pop() {
+            steps += 1;
+            if steps > slots_len.saturating_add(1) {
+                break;
+            }
+            let Some(node) = slots.get(current).and_then(|entry| entry.as_ref()) else {
+                continue;
+            };
+            dirty.insert(current);
+            for &kid in node.children.iter().rev() {
+                stack.push(kid);
+            }
+        }
+    }
+
+    fn mark_subtree_output(&mut self, slot: usize) {
+        if self.slots.get(slot).and_then(|entry| entry.as_ref()).is_none() {
+            return;
+        }
+        let mut stack = vec![slot];
+        while let Some(current) = stack.pop() {
+            let Some(node) = self.slots.get(current).and_then(|entry| entry.as_ref()) else {
+                continue;
+            };
+            self.force_output.insert(current);
+            for &kid in node.children.iter().rev() {
+                stack.push(kid);
+            }
+        }
+    }
+
+    fn mark_all_dirty(&mut self) {
+        self.dirty.extend(self.live_slots.iter().copied());
+    }
+
+    fn sort_children_of(&mut self, owner: usize) {
+        let Some(node) = self.slots.get_mut(owner).and_then(|slot| slot.as_mut()) else {
+            return;
+        };
+        let mut kids = std::mem::take(&mut node.children);
+        let slots = &self.slots;
+        kids.sort_by(|a, b| {
+            let sa = slots[*a].as_ref().expect("child slot");
+            let sb = slots[*b].as_ref().expect("child slot");
+            sa.order.cmp(&sb.order).then_with(|| sa.node_id.cmp(&sb.node_id))
+        });
+        if let Some(node) = self.slots.get_mut(owner).and_then(|slot| slot.as_mut()) {
+            node.children = kids;
+        }
+    }
+
+    fn sort_roots(&mut self) {
+        let slots = &self.slots;
+        self.roots.sort_by(|a, b| {
+            let sa = slots[*a].as_ref().expect("root slot");
+            let sb = slots[*b].as_ref().expect("root slot");
+            sa.order.cmp(&sb.order).then_with(|| sa.node_id.cmp(&sb.node_id))
+        });
+    }
+
+    fn rebuild_derived(&mut self) {
+        self.live_slots.clear();
+        self.live_slots.reserve(self.slots.len());
+        self.roots.clear();
+        self.fixed_slots.clear();
+        for (index, slot) in self.slots.iter().enumerate() {
+            if let Some(node) = slot {
+                self.live_slots.push(index);
+                if self.styles.get(node.style_idx).map(|s| s.is_fixed()).unwrap_or(false) {
+                    self.fixed_slots.push(index);
+                }
+            }
+        }
+        let parent_list: Vec<Option<usize>> = self
+            .slots
+            .iter()
+            .map(|entry| entry.as_ref().and_then(|node| node.parent))
+            .collect();
+        for entry in self.slots.iter_mut() {
+            if let Some(node) = entry {
+                node.children.clear();
+            }
+        }
+        let mut roots: Vec<usize> = Vec::new();
+        let snapshot_parents: Vec<Option<usize>> = self.slots.iter().map(|entry| entry.as_ref().and_then(|n| n.parent)).collect();
+        for index in 0..self.slots.len() {
+            if self.slots[index].is_none() {
+                continue;
+            }
+            match snapshot_parents[index] {
+                Some(parent) if parent < self.slots.len() && parent != index => {
+                    if self.slots[parent].is_some() {
+                        if let Some(Some(parent_node)) = self.slots.get_mut(parent) {
+                            parent_node.children.push(index);
+                        }
+                    } else {
+                        if let Some(Some(n)) = self.slots.get_mut(index) {
+                            n.parent = None;
+                        }
+                        roots.push(index);
+                    }
+                }
+                _ => {
+                    if snapshot_parents[index].is_some() {
+                        if let Some(Some(n)) = self.slots.get_mut(index) {
+                            n.parent = None;
+                        }
+                    }
+                    roots.push(index);
+                }
+            }
+        }
+        self.roots = roots;
+        let _ = parent_list;
+        for index in 0..self.slots.len() {
+            self.sort_children_of(index);
+        }
+        self.sort_roots();
+    }
+
+    fn validate_tree(&self) -> bool {
+        for &root in &self.roots {
+            if self.slots.get(root).and_then(|s| s.as_ref()).map_or(true, |n| n.parent.is_some()) {
+                return false;
+            }
+        }
+        let mut visited = vec![false; self.slots.len()];
+        let mut stack: Vec<usize> = self.roots.iter().rev().copied().collect();
+        while let Some(current) = stack.pop() {
+            if current >= self.slots.len() || visited[current] {
+                return false;
+            }
+            visited[current] = true;
+            let Some(node) = self.slots[current].as_ref() else { return false };
+            for &kid in &node.children {
+                stack.push(kid);
+            }
+        }
+        self.live_slots.iter().all(|&slot| visited[slot])
+    }
+
+    fn layout_and_write(&mut self, viewport: Viewport, full: bool, output: &mut Vec<f32>) -> Result<(), ()> {
+        let vp_key = (viewport.width.to_bits(), viewport.height.to_bits(), 0u32);
+        if self.last_viewport != Some(vp_key) {
+            self.mark_all_dirty();
+            self.subtree_cache.clear();
+            self.cache_scratch = CacheScratch::default();
+        }
+
+        let mut cache = LayoutCache::new_with_scratch(
+            std::mem::take(&mut self.dirty),
+            std::mem::take(&mut self.subtree_cache),
+            std::mem::take(&mut self.cache_scratch),
+        );
+        cache.configure_template(TemplateMode::Off, true);
+
+        let source = AuditSource { tree: self };
+        let (mut out_boxes, cache_out) =
+            run_layout_source(&viewport, source, &self.styles, Some(cache));
+
+        let (
+            entries,
+            _hits,
+            _misses,
+            _reflow_nodes,
+            _touched,
+            mut dirty_slots,
+            cache_scratch,
+        ) = cache_out.expect("cached layout returns cache").into_parts_with_scratch();
+
+        self.subtree_cache = entries;
+        self.cache_scratch = cache_scratch;
+
+        let mut ordered: Vec<usize> = self.live_slots.clone();
+        ordered.sort_unstable();
+        output.clear();
+        output.reserve(ordered.len() * AUDIT_OUTPUT_STRIDE as usize);
+        for slot_index in ordered {
+            let node_id = self.slots[slot_index].as_ref().map(|n| n.node_id).unwrap_or(0);
+            let (rect, content, baseline, lines_len, flags) =
+                match out_boxes.get(slot_index).and_then(|entry| entry.as_ref()) {
+                    Some(record) => (
+                        record.rect,
+                        record.content,
+                        record.lines.first().map(|line| line.baseline).unwrap_or(0.0),
+                        record.lines.len(),
+                        AUDIT_OUT_FLAG_RECT | AUDIT_OUT_FLAG_CONTENT,
+                    ),
+                    None => ([0.0; 4], [0.0; 4], 0.0, 0, 0u32),
+                };
+            push_box_row(output, node_id, rect, content, baseline, flags, lines_len);
+        }
+
+        dirty_slots.clear();
+        self.dirty = dirty_slots;
+        self.force_output.clear();
+
+        if WASM_BODY10_FAST {
+            for slot in out_boxes.iter_mut() {
+                if let Some(record) = slot.as_mut() {
+                    let lines = std::mem::take(&mut record.lines);
+                    self.cache_scratch.recycle_output_lines(lines);
+                }
+            }
+        }
+        if WASM_BODY11_FAST {
+            self.cache_scratch.put_engine_out(out_boxes);
+        }
+
+        self.last_viewport = Some(vp_key);
+        Ok(())
+    }
+}
+
+fn push_box_row(
+    output: &mut Vec<f32>,
+    node_id: u32,
+    rect: [f32; 4],
+    content: [f32; 4],
+    baseline: f32,
+    flags: u32,
+    lines_len: usize,
+) {
+    output.push(node_id as f32);
+    output.push(rect[0]);
+    output.push(rect[1]);
+    output.push(rect[2]);
+    output.push(rect[3]);
+    output.push(content[0]);
+    output.push(content[1]);
+    output.push(content[2]);
+    output.push(content[3]);
+    output.push(baseline);
+    output.push(flags as f32);
+    output.push(lines_len as f32);
+}
+
+#[derive(Clone, Copy)]
+struct AuditSource<'a> {
+    tree: &'a SessionTree,
+}
+
+impl<'a> LayoutSource<'a> for AuditSource<'a> {
+    fn slot_count(&self) -> usize {
+        self.tree.slots.len()
+    }
+    fn live_slots(&self) -> &'a [usize] {
+        self.tree.live_slots.as_slice()
+    }
+    fn roots(&self) -> &'a [usize] {
+        self.tree.roots.as_slice()
+    }
+    fn children(&self, index: usize) -> &'a [usize] {
+        self.tree.slots[index].as_ref().map(|n| n.children.as_slice()).unwrap_or(&[])
+    }
+    fn parent(&self, index: usize) -> Option<usize> {
+        self.tree.slots[index].as_ref().and_then(|n| n.parent)
+    }
+    fn lookup_path(&self, path: &str) -> Option<usize> {
+        let id: u32 = path.strip_prefix('n')?.parse().ok()?;
+        self.tree.id_to_slot.get(&id).copied()
+    }
+    fn style_index(&self, index: usize) -> usize {
+        self.tree.slots[index].as_ref().map(|n| n.style_idx).unwrap_or(0)
+    }
+    fn first_line_style_index(&self, index: usize) -> Option<usize> {
+        self.tree.slots[index].as_ref()?.first_line.as_ref().map(|f| f.style_idx)
+    }
+    fn first_line_font_metrics(&self, index: usize) -> Option<&'a FontMetrics> {
+        self.tree.slots[index].as_ref()?.first_line.as_ref()?.font_metrics.as_ref()
+    }
+    fn text(&self, index: usize) -> &'a str {
+        let text_ref = self.tree.slots[index].as_ref().map(|n| n.text_ref).unwrap_or(0);
+        self.tree.texts.get(&text_ref).map(|t| t.text.as_str()).unwrap_or("")
+    }
+    fn tag(&self, index: usize) -> &'a str {
+        self.tree.slots[index].as_ref().map(|n| n.tag.as_str()).unwrap_or("")
+    }
+    fn intrinsic(&self, index: usize) -> Option<[f32; 2]> {
+        self.tree.slots[index].as_ref().and_then(|n| n.intrinsic)
+    }
+    fn col_span(&self, index: usize) -> usize {
+        self.tree.slots[index].as_ref().map(|n| n.col_span).unwrap_or(1)
+    }
+    fn row_span(&self, index: usize) -> usize {
+        self.tree.slots[index].as_ref().map(|n| n.row_span).unwrap_or(1)
+    }
+    fn transform_containing_block(&self, index: usize) -> bool {
+        self.tree.slots[index].as_ref().map(|n| n.transform_containing_block).unwrap_or(false)
+    }
+    fn text_metrics(&self, index: usize) -> Option<&'a TextMetrics> {
+        let text_ref = self.tree.slots[index].as_ref().map(|n| n.text_ref).unwrap_or(0);
+        self.tree.texts.get(&text_ref).and_then(|t| t.text_metrics.as_ref())
+    }
+    fn font_metrics(&self, index: usize) -> Option<&'a FontMetrics> {
+        let text_ref = self.tree.slots[index].as_ref().map(|n| n.text_ref).unwrap_or(0);
+        self.tree.texts.get(&text_ref).and_then(|t| t.font_metrics.as_ref())
+    }
+    fn inline(&self, index: usize) -> Option<&'a Vec<InlineEntry>> {
+        let text_ref = self.tree.slots[index].as_ref().map(|n| n.text_ref).unwrap_or(0);
+        self.tree.texts.get(&text_ref).and_then(|t| t.inline.as_ref())
+    }
+    fn metrics_rev(&self, index: usize) -> u32 {
+        let text_ref = self.tree.slots[index].as_ref().map(|n| n.text_ref).unwrap_or(0);
+        self.tree.texts.get(&text_ref).map(|t| t.metrics_rev).unwrap_or(0)
+    }
+    fn fixed_slots(&self) -> Option<&'a [usize]> {
+        Some(self.tree.fixed_slots.as_slice())
+    }
+}
+
+struct ByteReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ()> {
+        if n > self.remaining() {
+            return Err(());
+        }
+        let out = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+    fn u8(&mut self) -> Result<u8, ()> {
+        Ok(self.take(1)?[0])
+    }
+    fn bool_(&mut self) -> Result<bool, ()> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(()),
+        }
+    }
+    fn u32le(&mut self) -> Result<u32, ()> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64le(&mut self) -> Result<u64, ()> {
+        let lo = self.u32le()? as u64;
+        let hi = self.u32le()? as u64;
+        Ok(lo | (hi << 32))
+    }
+    fn f32le(&mut self) -> Result<f32, ()> {
+        Ok(f32::from_bits(self.u32le()?))
+    }
+    fn varint(&mut self) -> Result<u32, ()> {
+        let mut value = 0u32;
+        for index in 0..5 {
+            let byte = self.u8()?;
+            if index == 4 && byte > 0x0F {
+                return Err(());
+            }
+            value |= ((byte & 0x7F) as u32) << (index * 7);
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err(())
+    }
+    fn count(&mut self) -> Result<usize, ()> {
+        let count = self.varint()? as usize;
+        if count > self.remaining() {
+            return Err(());
+        }
+        Ok(count)
+    }
+    fn opt_f32(&mut self) -> Result<Option<f32>, ()> {
+        if self.bool_()? {
+            Ok(Some(self.f32le()?))
+        } else {
+            Ok(None)
+        }
+    }
+    fn opt_u32(&mut self) -> Result<Option<u32>, ()> {
+        if self.bool_()? {
+            Ok(Some(self.varint()?))
+        } else {
+            Ok(None)
+        }
+    }
+    fn string_ref(&mut self) -> Result<&'a str, ()> {
+        let len = self.varint()? as usize;
+        if len > self.remaining() {
+            return Err(());
+        }
+        std::str::from_utf8(self.take(len)?).map_err(|_| ())
+    }
+    fn opt_string(&mut self) -> Result<Option<String>, ()> {
+        if self.bool_()? {
+            Ok(Some(self.string_ref()?.to_owned()))
+        } else {
+            Ok(None)
+        }
+    }
+    fn opt_f32_array(&mut self) -> Result<Option<Vec<f32>>, ()> {
+        if self.bool_()? {
+            let len = self.count()?;
+            let mut out = Vec::with_capacity(len.min(4096));
+            for _ in 0..len {
+                out.push(self.f32le()?);
+            }
+            Ok(Some(out))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn decode_style_value(r: &mut ByteReader) -> Result<StyleRaw, ()> {
+    match r.u8()? {
+        0 => Ok(StyleRaw::Null),
+        1 => Ok(StyleRaw::Str(r.string_ref()?.into())),
+        2 => {
+            let bits = r.u64le()?;
+            let number = f64::from_bits(bits);
+            if !number.is_finite() {
+                return Err(());
+            }
+            Ok(StyleRaw::Num(number))
+        }
+        3 => Ok(StyleRaw::Bool(r.bool_()?)),
+        _ => Err(()),
+    }
+}
+
+fn decode_style_value_arena(r: &mut ByteReader, arena: &mut String) -> Result<StyleRaw, ()> {
+    match r.u8()? {
+        0 => Ok(StyleRaw::Null),
+        1 => {
+            let text = r.string_ref()?;
+            let start = arena.len() as u32;
+            arena.push_str(text);
+            Ok(StyleRaw::Span(start, text.len() as u32))
+        }
+        2 => {
+            let bits = r.u64le()?;
+            let number = f64::from_bits(bits);
+            if !number.is_finite() {
+                return Err(());
+            }
+            Ok(StyleRaw::Num(number))
+        }
+        3 => Ok(StyleRaw::Bool(r.bool_()?)),
+        _ => Err(()),
+    }
+}
+
+fn decode_style_typed(r: &mut ByteReader) -> Result<CompiledStyle, ()> {
+    if r.u8()? != STYLE_TYPED_MARKER || r.u8()? != STYLE_SCHEMA_REV {
+        return Err(());
+    }
+    let wire_font_metrics_id = r.u32le()?;
+    let field_count = r.count()?;
+    if field_count > STYLE_FIELD_COUNT {
+        return Err(());
+    }
+    if !WASM_BODY9_FAST {
+        let mut entries: Vec<(Cow<'static, str>, StyleRaw)> = Vec::with_capacity(field_count);
+        let mut last_index: Option<usize> = None;
+        for _ in 0..field_count {
+            let index = r.varint()? as usize;
+            if index >= STYLE_FIELD_COUNT || last_index.map_or(false, |last| index <= last) {
+                return Err(());
+            }
+            last_index = Some(index);
+            let key = style_field_key(index).ok_or(())?;
+            let value = decode_style_value(r)?;
+            entries.push((Cow::Owned(key.to_string()), value));
+        }
+        let extra_count = r.count()?;
+        let mut seen_extra: HashSet<String> = HashSet::with_capacity(extra_count);
+        for _ in 0..extra_count {
+            let key = r.string_ref()?.to_owned();
+            if style_field_index(&key).is_some() || !seen_extra.insert(key.clone()) {
+                return Err(());
+            }
+            let value = decode_style_value(r)?;
+            entries.push((Cow::Owned(key), value));
+        }
+        let style = CompiledStyle::from_entries(entries);
+        if wire_font_metrics_id != style.font_metrics_id()
+            && !(wire_font_metrics_id == 0 && style.is_empty())
+        {
+            return Err(());
+        }
+        return Ok(style);
+    }
+    let mut arena = String::with_capacity(field_count.saturating_mul(10).max(16));
+    let mut fields: Vec<(u16, StyleRaw)> = Vec::with_capacity(field_count);
+    let mut last_index: Option<usize> = None;
+    for _ in 0..field_count {
+        let index = r.varint()? as usize;
+        if index >= STYLE_FIELD_COUNT || last_index.map_or(false, |last| index <= last) {
+            return Err(());
+        }
+        last_index = Some(index);
+        let value = decode_style_value_arena(r, &mut arena)?;
+        fields.push((index as u16, value));
+    }
+    let extra_count = r.count()?;
+    let mut extras: Vec<(Cow<'static, str>, StyleRaw)> = Vec::with_capacity(extra_count);
+    let mut seen_extra: HashSet<String> = HashSet::with_capacity(extra_count);
+    for _ in 0..extra_count {
+        let key = r.string_ref()?.to_owned();
+        if style_field_index(&key).is_some() || !seen_extra.insert(key.clone()) {
+            return Err(());
+        }
+        let value = decode_style_value_arena(r, &mut arena)?;
+        extras.push((Cow::Owned(key), value));
+    }
+    let style = CompiledStyle::from_typed_entries(arena, fields, extras);
+    if wire_font_metrics_id != style.font_metrics_id() && !(wire_font_metrics_id == 0 && style.is_empty()) {
+        return Err(());
+    }
+    Ok(style)
+}
+
+fn read_font_metrics_at(buf: &[u8]) -> Result<FontMetrics, ()> {
+    if buf.len() < FONT_METRICS_BYTES {
+        return Err(());
+    }
+    let mut r = ByteReader::new(buf);
+    Ok(FontMetrics {
+        ascent: r.f32le()?,
+        descent: r.f32le()?,
+        strut_ascent: r.f32le()?,
+        normal_line_height: r.opt_f32()?,
+        line_ascent: r.f32le()?,
+        line_box_height: r.f32le()?,
+        primary_normal_line_height: r.opt_f32()?,
+        primary_line_ascent: r.opt_f32()?,
+    })
+}
+
+fn read_text_metrics_at(buf: &[u8]) -> Result<TextMetrics, ()> {
+    if buf.len() < TEXT_METRICS_BYTES {
+        return Err(());
+    }
+    let mut r = ByteReader::new(buf);
+    Ok(TextMetrics {
+        width: r.f32le()?,
+        ascent: r.f32le()?,
+        descent: r.f32le()?,
+        normal_line_height: r.opt_f32()?,
+        x_height: r.f32le()?,
+        strut_ascent: r.f32le()?,
+        line_ascent: r.f32le()?,
+        line_box_height: r.f32le()?,
+    })
+}
+
+fn decode_first_line_text(r: &mut ByteReader) -> Result<FirstLineText, ()> {
+    Ok(FirstLineText {
+        width: r.f32le()?,
+        ascent: r.f32le()?,
+        descent: r.f32le()?,
+        normal_line_height: r.opt_f32()?,
+        trim_width: r.opt_f32()?,
+        strut_ascent: r.f32le()?,
+        natural_line_height: r.opt_f32()?,
+        line_ascent: r.f32le()?,
+        line_box_height: r.f32le()?,
+        advances: r.opt_f32_array()?,
+    })
+}
+
+fn decode_inline_entry(r: &mut ByteReader) -> Result<InlineEntry, ()> {
+    match r.u8()? {
+        0 => {
+            let width = r.f32le()?;
+            let ascent = r.f32le()?;
+            let descent = r.f32le()?;
+            let normal_line_height = r.opt_f32()?;
+            let trim_width = r.opt_f32()?;
+            let strut_ascent = r.f32le()?;
+            let text = r.opt_string()?;
+            let text_offset = r.opt_u32()?.map(|v| v as usize);
+            let advances = r.opt_f32_array()?;
+            let line_ascent = r.f32le()?;
+            let line_box_height = r.f32le()?;
+            let advance_only = r.bool_()?;
+            let natural_line_height = r.opt_f32()?;
+            let first_line = if r.bool_()? {
+                Some(decode_first_line_text(r)?)
+            } else {
+                None
+            };
+            Ok(InlineEntry::Text {
+                width,
+                ascent,
+                descent,
+                normal_line_height,
+                trim_width,
+                strut_ascent,
+                text,
+                text_offset,
+                advances,
+                line_ascent,
+                line_box_height,
+                advance_only,
+                natural_line_height,
+                first_line,
+            })
+        }
+        1 => {
+            let node_id = r.varint()?;
+            if node_id == 0 || node_id == ROOT_SENTINEL {
+                return Err(());
+            }
+            Ok(InlineEntry::Element { path: format!("n{node_id}") })
+        }
+        _ => Err(()),
+    }
+}
+
+fn decode_text_bundle(r: &mut ByteReader) -> Result<TextBundle, ()> {
+    let text = r.string_ref()?.to_owned();
+    let inline = if r.bool_()? {
+        let count = r.count()?;
+        let mut entries = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            entries.push(decode_inline_entry(r)?);
+        }
+        Some(entries)
+    } else {
+        None
+    };
+    let text_metrics = if r.bool_()? {
+        Some(read_text_metrics_at(r.take(TEXT_METRICS_BYTES)?)?)
+    } else {
+        None
+    };
+    let font_metrics = if r.bool_()? {
+        Some(read_font_metrics_at(r.take(FONT_METRICS_BYTES)?)?)
+    } else {
+        None
+    };
+    let metrics_rev = r.u32le()?;
+    Ok(TextBundle { text, inline, text_metrics, font_metrics, metrics_rev })
+}
+
+thread_local! {
+    static INPUT_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::new());
+    static STYLE_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::new());
+    static AUX_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::new());
+    static OUTPUT_BUF: RefCell<Vec<f32>> = RefCell::new(Vec::new());
+    static SESSIONS: RefCell<HashMap<u32, SessionTree>> = RefCell::new(HashMap::new());
+    static STATUS: RefCell<u32> = const { RefCell::new(AUDIT_STATUS_OK) };
+    static BOX_COUNT: RefCell<u32> = const { RefCell::new(0) };
+    static INPUT_CAPACITY_CACHE: RefCell<u32> = const { RefCell::new(0) };
+    static STYLE_CAPACITY_CACHE: RefCell<u32> = const { RefCell::new(0) };
+    static AUX_CAPACITY_CACHE: RefCell<u32> = const { RefCell::new(0) };
+}
+
+fn ensure_vec_capacity(slot: &'static std::thread::LocalKey<RefCell<Vec<u8>>>, cap_cache: &'static std::thread::LocalKey<RefCell<u32>>, bytes: u32) -> *mut u8 {
+    slot.with(|cell| {
+        let mut vec = cell.borrow_mut();
+        ensure_vec_inner(&mut vec, cap_cache, bytes)
+    })
+}
+
+fn ensure_vec_inner(vec: &mut Vec<u8>, cap_cache: &'static std::thread::LocalKey<RefCell<u32>>, bytes: u32) -> *mut u8 {
+    {
+    let target = (bytes as usize).max(64);
+    if vec.len() < target {
+        vec.resize(target, 0);
+    }
+    let ptr = vec.as_mut_ptr();
+    cap_cache.with(|c| *c.borrow_mut() = vec.len().min(u32::MAX as usize) as u32);
+    ptr
+    }
+}
+
+fn capacity_of(slot: &'static std::thread::LocalKey<RefCell<Vec<u8>>>, cap_cache: &'static std::thread::LocalKey<RefCell<u32>>) -> u32 {
+    cap_cache.with(|c| {
+        let cached = *c.borrow();
+        if cached != 0 {
+            return cached;
+        }
+        let value = slot.with(|cell| cell.borrow().len().min(u32::MAX as usize) as u32);
+        *c.borrow_mut() = value;
+        value
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn audit_input_ptr() -> *mut u8 {
+    INPUT_BUF.with(|cell| cell.borrow_mut().as_mut_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn audit_input_capacity() -> u32 {
+    capacity_of(&INPUT_BUF, &INPUT_CAPACITY_CACHE)
+}
+
+#[no_mangle]
+pub extern "C" fn audit_input_ensure_capacity(bytes: u32) -> *mut u8 {
+    ensure_vec_capacity(&INPUT_BUF, &INPUT_CAPACITY_CACHE, bytes)
+}
+
+#[no_mangle]
+pub extern "C" fn audit_style_ptr() -> *mut u8 {
+    STYLE_BUF.with(|cell| cell.borrow_mut().as_mut_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn audit_style_capacity() -> u32 {
+    capacity_of(&STYLE_BUF, &STYLE_CAPACITY_CACHE)
+}
+
+#[no_mangle]
+pub extern "C" fn audit_style_ensure_capacity(bytes: u32) -> *mut u8 {
+    ensure_vec_capacity(&STYLE_BUF, &STYLE_CAPACITY_CACHE, bytes)
+}
+
+#[no_mangle]
+pub extern "C" fn audit_aux_ptr() -> *mut u8 {
+    AUX_BUF.with(|cell| cell.borrow_mut().as_mut_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn audit_aux_capacity() -> u32 {
+    capacity_of(&AUX_BUF, &AUX_CAPACITY_CACHE)
+}
+
+#[no_mangle]
+pub extern "C" fn audit_aux_ensure_capacity(bytes: u32) -> *mut u8 {
+    ensure_vec_capacity(&AUX_BUF, &AUX_CAPACITY_CACHE, bytes)
+}
+
+#[no_mangle]
+pub extern "C" fn audit_output_ptr() -> *mut f32 {
+    OUTPUT_BUF.with(|cell| cell.borrow_mut().as_mut_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn audit_output_stride() -> u32 {
+    AUDIT_OUTPUT_STRIDE
+}
+
+#[no_mangle]
+pub extern "C" fn audit_status() -> u32 {
+    STATUS.with(|s| *s.borrow())
+}
+
+#[no_mangle]
+pub extern "C" fn audit_box_count() -> u32 {
+    BOX_COUNT.with(|s| *s.borrow())
+}
+
+#[no_mangle]
+pub extern "C" fn audit_session_new(session_id: u32, width: f32, height: f32, dpr: f32) -> i32 {
+    if !width.is_finite() || !height.is_finite() || !dpr.is_finite() || width <= 0.0 || height <= 0.0 || dpr <= 0.0 {
+        STATUS.with(|s| *s.borrow_mut() = AUDIT_STATUS_PROTOCOL_ERROR);
+        return 2;
+    }
+    SESSIONS.with(|s| {
+        s.borrow_mut().insert(session_id, SessionTree::new());
+    });
+    STATUS.with(|s| *s.borrow_mut() = AUDIT_STATUS_OK);
+    BOX_COUNT.with(|s| *s.borrow_mut() = 0);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn audit_session_free(session_id: u32) {
+    SESSIONS.with(|s| {
+        s.borrow_mut().remove(&session_id);
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn audit_session_exists(session_id: u32) -> u32 {
+    SESSIONS.with(|s| if s.borrow().contains_key(&session_id) { 1 } else { 0 })
+}
+
+#[no_mangle]
+pub extern "C" fn audit_session_count() -> u32 {
+    SESSIONS.with(|s| s.borrow().len().min(u32::MAX as usize) as u32)
+}
+
+fn read_u32le_at(buf: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
+}
+
+fn read_i32le_at(buf: &[u8], offset: usize) -> i32 {
+    i32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
+}
+
+fn read_f32le_at(buf: &[u8], offset: usize) -> f32 {
+    f32::from_bits(read_u32le_at(buf, offset))
+}
+
+struct RecordView<'a> {
+    buf: &'a [u8],
+    base: usize,
+    aux: &'a [u8],
+}
+
+impl<'a> RecordView<'a> {
+    fn u32_field(&self, offset: u32) -> u32 {
+        read_u32le_at(self.buf, self.base + offset as usize)
+    }
+    fn i32_field(&self, offset: u32) -> i32 {
+        read_i32le_at(self.buf, self.base + offset as usize)
+    }
+    fn f32_field(&self, offset: u32) -> f32 {
+        read_f32le_at(self.buf, self.base + offset as usize)
+    }
+
+    fn tag(&self) -> Result<String, ()> {
+        let off = self.u32_field(AUDIT_NODE_OFF_TAG_OFF) as usize;
+        let len = self.u32_field(AUDIT_NODE_OFF_TAG_LEN) as usize;
+        if len == 0 {
+            return Ok(String::new());
+        }
+        if off.checked_add(len).map_or(true, |end| end > self.aux.len()) {
+            return Err(());
+        }
+        std::str::from_utf8(&self.aux[off..off + len]).map(|s| s.to_owned()).map_err(|_| ())
+    }
+
+    fn font_metrics_at_aux(&self, flag: u32, byte_offset_in_aux: usize) -> Result<Option<FontMetrics>, ()> {
+        let flags = self.u32_field(AUDIT_NODE_OFF_FLAGS);
+        if flags & flag == 0 {
+            return Ok(None);
+        }
+        if byte_offset_in_aux.checked_add(FONT_METRICS_BYTES).map_or(true, |end| end > self.aux.len()) {
+            return Err(());
+        }
+        read_font_metrics_at(&self.aux[byte_offset_in_aux..byte_offset_in_aux + FONT_METRICS_BYTES]).map(Some)
+    }
+
+    fn text_bundle(&self) -> Result<TextBundle, ()> {
+        let off = self.u32_field(AUDIT_NODE_OFF_TEXT_INDEX) as usize;
+        if off >= self.aux.len() {
+            return Ok(TextBundle::default());
+        }
+        let mut r = ByteReader::new(&self.aux[off..]);
+        decode_text_bundle(&mut r)
+    }
+}
+
+impl SessionTree {
+    fn mark_roots_dirty(&mut self) {
+        let roots = self.roots.clone();
+        for root in roots {
+            self.mark_dirty_with_ancestors(root);
+        }
+    }
+
+    fn remove_subtree(&mut self, slot: usize) -> Result<(), ()> {
+        let parent = self.slots.get(slot).and_then(|s| s.as_ref()).and_then(|n| n.parent);
+        let mut removed = vec![slot];
+        let mut index = 0usize;
+        while index < removed.len() {
+            let current = removed[index];
+            index += 1;
+            if let Some(node) = self.slots.get(current).and_then(|s| s.as_ref()) {
+                for &kid in &node.children {
+                    if !removed.contains(&kid) {
+                        removed.push(kid);
+                    }
+                }
+            }
+        }
+        let removed_set: HashSet<usize> = removed.iter().copied().collect();
+        for &entry in &removed {
+            if let Some(node) = self.slots[entry].take() {
+                self.id_to_slot.remove(&node.node_id);
+            }
+            self.dirty.remove(&entry);
+            self.force_output.remove(&entry);
+            self.subtree_cache.remove(&entry);
+        }
+        self.live_slots.retain(|s| !removed_set.contains(s));
+        self.fixed_slots.retain(|s| !removed_set.contains(s));
+        match parent {
+            Some(parent) => {
+                if let Some(Some(p)) = self.slots.get_mut(parent) {
+                    p.children.retain(|kid| !removed_set.contains(kid));
+                }
+                self.mark_dirty_with_ancestors(parent);
+            }
+            None => {
+                self.roots.retain(|r| !removed_set.contains(r));
+                self.mark_all_dirty();
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_detached_slot(
+        &mut self,
+        node_id: u32,
+        order: u32,
+        style_idx: usize,
+        text_ref: u32,
+        tag: String,
+        flags: u32,
+        intrinsic_w: f32,
+        intrinsic_h: f32,
+        col_span: u32,
+        row_span: u32,
+        first_line: Option<FirstLineRef>,
+    ) -> Result<usize, ()> {
+        if node_id == 0 || node_id == ROOT_SENTINEL || self.id_to_slot.contains_key(&node_id) {
+            return Err(());
+        }
+        if first_line.as_ref().map_or(false, |f| f.style_idx >= self.styles.len()) {
+            return Err(());
+        }
+        let slot = self.slots.len();
+        self.slots.push(Some(NodeSlot {
+            node_id,
+            parent: None,
+            children: Vec::new(),
+            order,
+            style_idx,
+            text_ref,
+            tag,
+            col_span: col_span.max(1) as usize,
+            row_span: row_span.max(1) as usize,
+            transform_containing_block: flags & AUDIT_NODE_FLAG_TRANSFORM_CB != 0,
+            intrinsic: if flags & AUDIT_NODE_FLAG_HAS_INTRINSIC != 0 {
+                Some([intrinsic_w, intrinsic_h])
+            } else {
+                None
+            },
+            first_line,
+        }));
+        self.id_to_slot.insert(node_id, slot);
+        self.live_slots.push(slot);
+        if self.styles.get(style_idx).map(|s| s.is_fixed()).unwrap_or(false) {
+            self.fixed_slots.push(slot);
+        }
+        self.dirty.insert(slot);
+        Ok(slot)
+    }
+
+    fn apply_set_style(&mut self, slot: usize, style_id: u32) -> Result<(), ()> {
+        let new_style_idx = *self.style_ids.get(&style_id).ok_or(())?;
+        let old_style_idx = self.slots[slot].as_ref().ok_or(())?.style_idx;
+        if old_style_idx == new_style_idx {
+            return Ok(());
+        }
+        let changed_mask = self.styles[old_style_idx].changed_mask(&self.styles[new_style_idx]);
+        let old_display_none = self.styles[old_style_idx].display() == "none";
+        let new_display_none = self.styles[new_style_idx].display() == "none";
+        let old_fixed = self.styles[old_style_idx].is_fixed();
+        let new_fixed = self.styles[new_style_idx].is_fixed();
+        if let Some(node) = self.slots.get_mut(slot).and_then(|s| s.as_mut()) {
+            node.style_idx = new_style_idx;
+        }
+        if old_fixed != new_fixed {
+            if new_fixed {
+                if !self.fixed_slots.contains(&slot) {
+                    self.fixed_slots.push(slot);
+                }
+            } else {
+                self.fixed_slots.retain(|s| *s != slot);
+            }
+        }
+        if old_display_none != new_display_none {
+            self.mark_dirty_with_ancestors(slot);
+            self.mark_subtree_output(slot);
+        } else if changed_mask != 0 {
+            if changed_mask & INHERITED_MASK != 0 {
+                self.mark_dirty_subtree(slot);
+            } else {
+                self.mark_dirty_with_ancestors(slot);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_set_text(&mut self, slot: usize, bundle: TextBundle) {
+        let text_ref = self.alloc_text_ref(bundle);
+        if let Some(node) = self.slots.get_mut(slot).and_then(|s| s.as_mut()) {
+            node.text_ref = text_ref;
+        }
+        self.mark_dirty_subtree(slot);
+        self.subtree_cache.remove(&slot);
+    }
+}
+
+fn register_styles(session: &mut SessionTree, style_bytes: &[u8]) -> Result<(), u32> {
+    if style_bytes.is_empty() {
+        return Ok(());
+    }
+    if style_bytes.len() < 4 {
+        return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+    }
+    let count = read_u32le_at(style_bytes, 0) as usize;
+    let mut pos = 4usize;
+    for _ in 0..count {
+        if pos.checked_add(8).map_or(true, |end| end > style_bytes.len()) {
+            return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+        }
+        let style_id = read_u32le_at(style_bytes, pos);
+        let record_len = read_u32le_at(style_bytes, pos + 4) as usize;
+        pos += 8;
+        if style_id == 0 || pos.checked_add(record_len).map_or(true, |end| end > style_bytes.len()) {
+            return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+        }
+        let mut sub = ByteReader::new(&style_bytes[pos..pos + record_len]);
+        let style = decode_style_typed(&mut sub).map_err(|_| AUDIT_STATUS_PROTOCOL_ERROR)?;
+        if sub.remaining() != 0 {
+            return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+        }
+        match session.style_ids.get(&style_id).copied() {
+            Some(existing_idx) => {
+                if session.styles[existing_idx] != style {
+                    return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+                }
+            }
+            None => {
+                let idx = session.styles.len();
+                session.styles.push(style);
+                session.style_ids.insert(style_id, idx);
+            }
+        }
+        pos += record_len;
+    }
+    Ok(())
+}
+
+fn resolve_slot_of_id(session: &SessionTree, input_bytes: &[u8], local_index: u32, self_local: u32) -> Result<Option<usize>, u32> {
+    if local_index == self_local {
+        return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+    }
+    let base = local_index as usize * AUDIT_NODE_STRIDE as usize;
+    if base + 4 > input_bytes.len() {
+        return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+    }
+    let id = read_u32le_at(input_bytes, base);
+    session
+        .id_to_slot
+        .get(&id)
+        .copied()
+        .map(Some)
+        .ok_or(AUDIT_STATUS_RESYNC)
+}
+
+fn step_on_input(
+    session_id: u32,
+    kind: u32,
+    node_count: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+    input_bytes: &[u8],
+    style_bytes: &[u8],
+    aux_bytes: &[u8],
+    output: &mut Vec<f32>,
+) -> u32 {
+    let viewport = Viewport { width: viewport_w, height: viewport_h };
+    let required = (node_count as usize).saturating_mul(AUDIT_NODE_STRIDE as usize);
+    if node_count > 1_000_000 || input_bytes.len() < required {
+        return AUDIT_STATUS_PROTOCOL_ERROR;
+    }
+
+    if kind == AUDIT_STEP_FULL {
+        let mut session = SessionTree::new();
+        if let Err(code) = register_styles(&mut session, style_bytes) {
+            return code;
+        }
+        if build_full_session(&mut session, node_count, input_bytes, aux_bytes).is_err() {
+            return AUDIT_STATUS_PROTOCOL_ERROR;
+        }
+        match session.layout_and_write(viewport, true, output) {
+            Ok(()) => {
+                SESSIONS.with(|s| {
+                    s.borrow_mut().insert(session_id, session);
+                });
+                AUDIT_STATUS_OK
+            }
+            Err(()) => AUDIT_STATUS_PROTOCOL_ERROR,
+        }
+    } else if kind == AUDIT_STEP_DELTA {
+        let result: Result<usize, u32> = SESSIONS.with(|s| {
+            let mut map = s.borrow_mut();
+            let Some(session) = map.get_mut(&session_id) else {
+                return Err(AUDIT_STATUS_RESYNC);
+            };
+            if session.awaiting_full {
+                return Err(AUDIT_STATUS_RESYNC);
+            }
+            register_styles(session, style_bytes)?;
+
+            let vp_changed = session.last_viewport.map_or(false, |vp| {
+                vp.0 != viewport_w.to_bits() || vp.1 != viewport_h.to_bits()
+            });
+
+            let mut touched_records: Vec<usize> = Vec::with_capacity(node_count as usize);
+            let mut removed_ids: Vec<u32> = Vec::new();
+
+            for i in 0..node_count as usize {
+                let rec = RecordView { buf: input_bytes, base: i * AUDIT_NODE_STRIDE as usize, aux: aux_bytes };
+                let node_id = rec.u32_field(AUDIT_NODE_OFF_NODE_ID);
+                let flags = rec.u32_field(AUDIT_NODE_OFF_FLAGS);
+                if node_id == 0 || node_id == ROOT_SENTINEL {
+                    return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+                }
+                touched_records.push(i);
+                if flags & AUDIT_NODE_FLAG_REMOVE != 0 {
+                    removed_ids.push(node_id);
+                    continue;
+                }
+                if session.id_to_slot.get(&node_id).is_none() {
+                    let style_id = rec.u32_field(AUDIT_NODE_OFF_STYLE_ID);
+                    let Some(&style_idx) = session.style_ids.get(&style_id) else {
+                        return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+                    };
+                    let text_ref = session.alloc_text_ref(TextBundle::default());
+                    let tag = rec.tag().map_err(|_| AUDIT_STATUS_PROTOCOL_ERROR)?;
+                    let first_line = if flags & AUDIT_NODE_FLAG_FIRST_LINE != 0 {
+                        let fsid = rec.u32_field(AUDIT_NODE_OFF_FIRST_STYLE_ID);
+                        let Some(&fs_idx) = session.style_ids.get(&fsid) else {
+                            return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+                        };
+                        let fm = rec.font_metrics_at_aux(AUDIT_NODE_FLAG_HAS_FIRST_FONT_METRICS, rec.u32_field(AUDIT_NODE_OFF_AUX_OFFSET) as usize + 0)
+                            .map_err(|_| AUDIT_STATUS_PROTOCOL_ERROR)?;
+                        Some(FirstLineRef { style_idx: fs_idx, font_metrics: fm })
+                    } else {
+                        None
+                    };
+                    session.insert_detached_slot(
+                        node_id,
+                        rec.u32_field(AUDIT_NODE_OFF_ORDER),
+                        style_idx,
+                        text_ref,
+                        tag,
+                        flags,
+                        rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_W),
+                        rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_H),
+                        rec.u32_field(AUDIT_NODE_OFF_COL_SPAN),
+                        rec.u32_field(AUDIT_NODE_OFF_ROW_SPAN),
+                        first_line,
+                    ).map_err(|_| AUDIT_STATUS_PROTOCOL_ERROR)?;
+                }
+            }
+
+            for node_id in removed_ids {
+                if let Some(slot) = session.id_to_slot.get(&node_id).copied() {
+                    session.remove_subtree(slot).map_err(|_| AUDIT_STATUS_PROTOCOL_ERROR)?;
+                }
+            }
+
+            for i in touched_records {
+                let rec = RecordView { buf: input_bytes, base: i * AUDIT_NODE_STRIDE as usize, aux: aux_bytes };
+                let node_id = rec.u32_field(AUDIT_NODE_OFF_NODE_ID);
+                if rec.u32_field(AUDIT_NODE_OFF_FLAGS) & AUDIT_NODE_FLAG_REMOVE != 0 {
+                    continue;
+                }
+                let Some(slot) = session.id_to_slot.get(&node_id).copied() else {
+                    return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+                };
+                let flags = rec.u32_field(AUDIT_NODE_OFF_FLAGS);
+
+                if flags & AUDIT_NODE_FLAG_SET_STYLE != 0 {
+                    let style_id = rec.u32_field(AUDIT_NODE_OFF_STYLE_ID);
+                    session.apply_set_style(slot, style_id).map_err(|_| AUDIT_STATUS_PROTOCOL_ERROR)?;
+                }
+                if flags & AUDIT_NODE_FLAG_HAS_TEXT != 0 {
+                    let bundle = rec.text_bundle().map_err(|_| AUDIT_STATUS_PROTOCOL_ERROR)?;
+                    session.apply_set_text(slot, bundle);
+                }
+
+                let parent_local = rec.i32_field(AUDIT_NODE_OFF_PARENT_LOCAL);
+                let keep_parent = (flags & AUDIT_NODE_FLAG_KEEP_PARENT != 0 || parent_local == AUDIT_PARENT_UNCHANGED) && flags & AUDIT_NODE_FLAG_PARENT_BY_ID == 0;
+                let mut new_parent = session.slots[slot].as_ref().unwrap().parent;
+                if !keep_parent {
+                    if flags & AUDIT_NODE_FLAG_PARENT_BY_ID != 0 {
+                        let parent_node_id = rec.u32_field(AUDIT_NODE_OFF_PARENT_NODE_ID);
+                        new_parent = if parent_node_id == 0 || parent_node_id == ROOT_SENTINEL {
+                            None
+                        } else {
+                            match session.id_to_slot.get(&parent_node_id).copied() {
+                                Some(slot_index) => Some(slot_index),
+                                None => return Err(AUDIT_STATUS_RESYNC),
+                            }
+                        };
+                    } else {
+                        new_parent = if parent_local < 0 {
+                            None
+                        } else if (parent_local as u32) < node_count {
+                            resolve_slot_of_id(session, input_bytes, parent_local as u32, i as u32)?
+                        } else {
+                            return Err(AUDIT_STATUS_RESYNC);
+                        };
+                    }
+                }
+                let new_order = if keep_parent && flags & AUDIT_NODE_FLAG_MOVE == 0 {
+                    session.slots[slot].as_ref().unwrap().order
+                } else {
+                    rec.u32_field(AUDIT_NODE_OFF_ORDER)
+                };
+
+                let old_parent = session.slots[slot].as_ref().unwrap().parent;
+                let old_order = session.slots[slot].as_ref().unwrap().order;
+                if old_parent != new_parent || old_order != new_order {
+                    if let Some(Some(node)) = session.slots.get_mut(slot) {
+                        node.parent = new_parent;
+                        node.order = new_order;
+                    }
+                    if let Some(op) = old_parent {
+                        session.mark_dirty_with_ancestors(op);
+                    }
+                    if let Some(np) = new_parent {
+                        session.mark_dirty_with_ancestors(np);
+                    }
+                    session.mark_dirty_subtree(slot);
+                }
+
+                let old_intrinsic = session.slots[slot].as_ref().unwrap().intrinsic;
+                let old_tcb = session.slots[slot].as_ref().unwrap().transform_containing_block;
+                let new_intrinsic = if flags & AUDIT_NODE_FLAG_HAS_INTRINSIC != 0 {
+                    Some((rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_W), rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_H)))
+                } else {
+                    None
+                };
+                let new_tcb = flags & AUDIT_NODE_FLAG_TRANSFORM_CB != 0;
+                if old_intrinsic.map(|v| (v[0].to_bits(), v[1].to_bits())) != new_intrinsic.map(|v| (v.0.to_bits(), v.1.to_bits()))
+                    || old_tcb != new_tcb
+                {
+                    if let Some(Some(node)) = session.slots.get_mut(slot) {
+                        node.intrinsic = new_intrinsic.map(|(w, h)| [w, h]);
+                        node.transform_containing_block = new_tcb;
+                    }
+                    session.mark_dirty_subtree(slot);
+                }
+
+                if flags & (AUDIT_NODE_FLAG_REPLACE_CHILDREN | AUDIT_NODE_FLAG_MOVE) != 0 {
+                    session.mark_dirty_subtree(slot);
+                    if let Some(np) = new_parent {
+                        session.mark_dirty_with_ancestors(np);
+                    }
+                }
+            }
+
+            session.rebuild_derived();
+            if !session.validate_tree() {
+                session.awaiting_full = true;
+                return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+            }
+            if vp_changed {
+                session.mark_all_dirty();
+                session.subtree_cache.clear();
+            }
+            match session.layout_and_write(viewport, false, output) {
+                Ok(()) => Ok(output.len() / AUDIT_OUTPUT_STRIDE as usize),
+                Err(()) => {
+                    session.awaiting_full = true;
+                    Err(AUDIT_STATUS_PROTOCOL_ERROR)
+                }
+            }
+        });
+
+        match result {
+            Ok(_) => AUDIT_STATUS_OK,
+            Err(code) => {
+                output.clear();
+                code
+            }
+        }
+    } else {
+        AUDIT_STATUS_PROTOCOL_ERROR
+    }
+}
+
+fn build_full_session(
+    session: &mut SessionTree,
+    node_count: u32,
+    input_bytes: &[u8],
+    aux_bytes: &[u8],
+) -> Result<(), ()> {
+    session.slots.clear();
+    session.id_to_slot.clear();
+    session.live_slots.clear();
+    session.roots.clear();
+    session.fixed_slots.clear();
+    session.texts.clear();
+    session.text_refs.clear();
+    session.next_text_ref = 0;
+    session.dirty.clear();
+    session.force_output.clear();
+    session.subtree_cache.clear();
+    session.last_viewport = None;
+    let count = node_count as usize;
+
+    for i in 0..count {
+        let rec = RecordView { buf: input_bytes, base: i * AUDIT_NODE_STRIDE as usize, aux: aux_bytes };
+        let node_id = rec.u32_field(AUDIT_NODE_OFF_NODE_ID);
+        if node_id == 0 || node_id == ROOT_SENTINEL || session.id_to_slot.contains_key(&node_id) {
+            return Err(());
+        }
+        if rec.i32_field(AUDIT_NODE_OFF_PARENT_LOCAL) < -1 {
+            return Err(());
+        }
+        let style_id = rec.u32_field(AUDIT_NODE_OFF_STYLE_ID);
+        let style_idx = *session.style_ids.get(&style_id).ok_or(())?;
+        session.slots.push(Some(NodeSlot {
+            node_id,
+            parent: None,
+            children: Vec::new(),
+            order: rec.u32_field(AUDIT_NODE_OFF_ORDER),
+            style_idx,
+            text_ref: 0,
+            tag: String::new(),
+            col_span: rec.u32_field(AUDIT_NODE_OFF_COL_SPAN).max(1) as usize,
+            row_span: rec.u32_field(AUDIT_NODE_OFF_ROW_SPAN).max(1) as usize,
+            transform_containing_block: rec.u32_field(AUDIT_NODE_OFF_FLAGS) & AUDIT_NODE_FLAG_TRANSFORM_CB != 0,
+            intrinsic: if rec.u32_field(AUDIT_NODE_OFF_FLAGS) & AUDIT_NODE_FLAG_HAS_INTRINSIC != 0 {
+                Some([rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_W), rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_H)])
+            } else {
+                None
+            },
+            first_line: None,
+        }));
+        let slot = session.slots.len() - 1;
+        session.id_to_slot.insert(node_id, slot);
+    }
+
+    let mut children_map: HashMap<usize, Vec<(usize, u32)>> = HashMap::new();
+    let mut roots_local: Vec<usize> = Vec::new();
+    for i in 0..count {
+        let base = i * AUDIT_NODE_STRIDE as usize;
+        let rec = RecordView { buf: input_bytes, base, aux: aux_bytes };
+        let slot = i;
+        let parent_local = rec.i32_field(AUDIT_NODE_OFF_PARENT_LOCAL);
+        if parent_local == AUDIT_ROOT_LOCAL {
+            roots_local.push(slot);
+        } else {
+            if parent_local < 0 || parent_local as usize >= count || parent_local as usize == i {
+                return Err(());
+            }
+            children_map.entry(parent_local as usize).or_default().push((slot, rec.u32_field(AUDIT_NODE_OFF_ORDER)));
+        }
+    }
+
+    for children in children_map.values_mut() {
+        children.sort_by_key(|(_, order)| *order);
+    }
+
+    let mut visited = vec![false; count];
+    let mut stack: Vec<usize> = roots_local.iter().rev().copied().collect();
+    while let Some(current) = stack.pop() {
+        if visited[current] {
+            return Err(());
+        }
+        visited[current] = true;
+        if let Some(kids) = children_map.get(&current) {
+            for &(kid, _) in kids.iter().rev() {
+                stack.push(kid);
+            }
+        }
+    }
+    if visited.iter().any(|v| !*v) {
+        return Err(());
+    }
+
+    let mut roots_sorted = roots_local.clone();
+    roots_sorted.sort_by_key(|&idx| input_order(input_bytes, idx));
+    for (position, &slot) in roots_sorted.iter().enumerate() {
+        if let Some(node) = session.slots[slot].as_mut() {
+            node.order = position as u32;
+            node.parent = None;
+        }
+        session.roots.push(slot);
+    }
+
+    for i in 0..count {
+        let rec = RecordView { buf: input_bytes, base: i * AUDIT_NODE_STRIDE as usize, aux: aux_bytes };
+        let flags = rec.u32_field(AUDIT_NODE_OFF_FLAGS);
+        if flags & AUDIT_NODE_FLAG_REMOVE != 0 {
+            return Err(());
+        }
+        let tag = rec.tag()?;
+        let parent_local = rec.i32_field(AUDIT_NODE_OFF_PARENT_LOCAL);
+        if parent_local >= 0 {
+            let parent_slot = parent_local as usize;
+            let node_order = rec.u32_field(AUDIT_NODE_OFF_ORDER);
+            session.slots[i].as_mut().unwrap().parent = Some(parent_slot);
+            session.slots[parent_slot].as_mut().unwrap().children.push(i);
+            session.slots[i].as_mut().unwrap().order = node_order;
+        }
+        if let Some(node) = session.slots[i].as_mut() {
+            node.tag = tag;
+        }
+
+        let bundle = if flags & (AUDIT_NODE_FLAG_HAS_TEXT | AUDIT_NODE_FLAG_SET_TEXT) != 0 {
+            Some(rec.text_bundle()?)
+        } else {
+            None
+        };
+        if let Some(bundle) = bundle {
+            let text_ref = session.alloc_text_ref(bundle);
+            session.slots[i].as_mut().unwrap().text_ref = text_ref;
+        } else {
+            let text_ref = session.alloc_text_ref(TextBundle::default());
+            session.slots[i].as_mut().unwrap().text_ref = text_ref;
+        }
+
+        if flags & AUDIT_NODE_FLAG_FIRST_LINE != 0 {
+            let fsid = rec.u32_field(AUDIT_NODE_OFF_FIRST_STYLE_ID);
+            let fs_idx = *session.style_ids.get(&fsid).ok_or(())?;
+            let fm = rec.font_metrics_at_aux(AUDIT_NODE_FLAG_HAS_FIRST_FONT_METRICS, rec.u32_field(AUDIT_NODE_OFF_AUX_OFFSET) as usize + 0)?;
+            session.slots[i].as_mut().unwrap().first_line = Some(FirstLineRef { style_idx: fs_idx, font_metrics: fm });
+        }
+    }
+
+    for i in 0..count {
+        session.sort_children_of(i);
+        if let Some(node) = session.slots[i].as_ref() {
+            if session.styles.get(node.style_idx).map(|s| s.is_fixed()).unwrap_or(false) {
+                session.fixed_slots.push(i);
+            }
+            session.live_slots.push(i);
+        }
+    }
+
+    Ok(())
+}
+
+fn input_order(input_bytes: &[u8], index: usize) -> u32 {
+    read_u32le_at(input_bytes, index * AUDIT_NODE_STRIDE as usize + AUDIT_NODE_OFF_ORDER as usize)
+}
+
+#[no_mangle]
+pub extern "C" fn audit_step(session_id: u32, kind: u32, node_count: u32, viewport_w: f32, viewport_h: f32) -> i32 {
+    if !viewport_w.is_finite() || !viewport_h.is_finite() || viewport_w <= 0.0 || viewport_h <= 0.0 {
+        STATUS.with(|s| *s.borrow_mut() = AUDIT_STATUS_PROTOCOL_ERROR);
+        BOX_COUNT.with(|s| *s.borrow_mut() = 0);
+        return 2;
+    }
+    let code = INPUT_BUF.with(|input| {
+        let input_ref = input.borrow();
+        let required = (node_count as usize).saturating_mul(AUDIT_NODE_STRIDE as usize);
+        if required > input_ref.len() {
+            return AUDIT_STATUS_PROTOCOL_ERROR;
+        }
+        STYLE_BUF.with(|style| {
+            AUX_BUF.with(|aux| {
+                OUTPUT_BUF.with(|output| {
+                    let mut out = output.borrow_mut();
+                    let bytes = input_ref.as_slice();
+                    let style_bytes = style.borrow();
+                    let aux_bytes = aux.borrow();
+                    step_on_input(
+                        session_id,
+                        kind,
+                        node_count,
+                        viewport_w,
+                        viewport_h,
+                        &bytes[..required],
+                        style_bytes.as_slice(),
+                        aux_bytes.as_slice(),
+                        &mut out,
+                    )
+                })
+            })
+        })
+    });
+
+    STATUS.with(|s| *s.borrow_mut() = code);
+    let count = if code == AUDIT_STATUS_OK {
+        OUTPUT_BUF.with(|o| (o.borrow().len() / AUDIT_OUTPUT_STRIDE as usize) as u32)
+    } else {
+        OUTPUT_BUF.with(|o| o.borrow_mut().clear());
+        0
+    };
+    BOX_COUNT.with(|s| *s.borrow_mut() = count);
+    code as i32
+}
+
+#[cfg(test)]
+pub(crate) fn local_step_for_tests(
+    session_id: u32,
+    kind: u32,
+    node_count: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+    input_bytes: &[u8],
+    style_bytes: &[u8],
+    aux_bytes: &[u8],
+) -> u32 {
+    OUTPUT_BUF.with(|o| {
+        let mut out = o.borrow_mut();
+        let code = step_on_input(
+            session_id,
+            kind,
+            node_count,
+            viewport_w,
+            viewport_h,
+            input_bytes,
+            style_bytes,
+            aux_bytes,
+            &mut out,
+        );
+        STATUS.with(|s| *s.borrow_mut() = code);
+        let count = if code == AUDIT_STATUS_OK {
+            (out.len() / AUDIT_OUTPUT_STRIDE as usize) as u32
+        } else {
+            out.clear();
+            0
+        };
+        BOX_COUNT.with(|s| *s.borrow_mut() = count);
+        code
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::style_field_index_of;
+
+    fn write_varint(out: &mut Vec<u8>, mut value: u32) {
+        loop {
+            let mut byte = (value & 0x7F) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn write_style_value(out: &mut Vec<u8>, value: &str) {
+        out.push(1);
+        write_varint(out, value.len() as u32);
+        out.extend_from_slice(value.as_bytes());
+    }
+
+    fn typed_style_blob(styles: &[(u32, &[(&str, &str)])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(styles.len() as u32).to_le_bytes());
+        for &(id, fields) in styles {
+            let mut arena = String::new();
+            let mut sorted: Vec<(usize, &str)> = fields
+                .iter()
+                .map(|(key, value)| (style_field_index_of(key).expect("known field"), *value))
+                .collect();
+            sorted.sort_by_key(|(idx, _)| *idx);
+            let mut fvals: Vec<(u16, StyleRaw)> = Vec::new();
+            for (index, value) in &sorted {
+                let start = arena.len() as u32;
+                arena.push_str(value);
+                fvals.push((*index as u16, StyleRaw::Span(start, value.len() as u32)));
+            }
+            let font_id = CompiledStyle::from_typed_entries(arena.clone(), fvals, Vec::new()).font_metrics_id();
+
+            let mut body = Vec::new();
+            body.push(STYLE_TYPED_MARKER);
+            body.push(STYLE_SCHEMA_REV);
+            body.extend_from_slice(&font_id.to_le_bytes());
+            write_varint(&mut body, sorted.len() as u32);
+            for (index, value) in &sorted {
+                write_varint(&mut body, *index as u32);
+                write_style_value(&mut body, value);
+            }
+            write_varint(&mut body, 0);
+
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&body);
+        }
+        out
+    }
+
+    struct NodeSpec<'a> {
+        id: u32,
+        parent_local: i32,
+        style_id: u32,
+        flags: u32,
+        order: u32,
+        text: Option<&'a str>,
+        advances: Option<&'a [f32]>,
+        font_metrics: Option<(f32, f32, f32)>,
+        width: Option<f32>,
+    }
+
+    fn write_font_metrics_bytes(aux: &mut Vec<u8>, ascent: f32, descent: f32) {
+        for f in [ascent, descent, ascent] { aux.extend_from_slice(&f.to_le_bytes()); }
+        aux.push(1); aux.extend_from_slice(&20.0f32.to_le_bytes());
+        for f in [ascent, 20.0] { aux.extend_from_slice(&f.to_le_bytes()); }
+        aux.push(1); aux.extend_from_slice(&20.0f32.to_le_bytes());
+        aux.push(1); aux.extend_from_slice(&ascent.to_le_bytes());
+    }
+
+    fn write_opt_f32(aux: &mut Vec<u8>, value: Option<f32>) {
+        match value {
+            Some(v) => { aux.push(1); aux.extend_from_slice(&v.to_le_bytes()); }
+            None => aux.push(0),
+        }
+    }
+
+    fn write_text_bundle_bytes(aux: &mut Vec<u8>, text_str: &str, font_metrics: Option<(f32, f32, f32)>, advances: Option<&[f32]>) {
+        let bytes = text_str.as_bytes();
+        write_varint(aux, bytes.len() as u32);
+        aux.extend_from_slice(bytes);
+        if text_str.is_empty() {
+            aux.push(0);
+        } else {
+            aux.push(1);
+            write_varint(aux, 1);
+            let (ta, td) = font_metrics.map(|m| (m.0, m.1)).unwrap_or((14.0f32, 4.0f32));
+            let adv_sum: f32 = advances.map(|a| a.iter().sum()).unwrap_or(0.0);
+            let width = if adv_sum > 0.0 { adv_sum } else { ta * 3.0 };
+            inline_entry_text(aux, width, ta, td, text_str, advances);
+        }
+        let (ta, td) = font_metrics.map(|m| (m.0, m.1)).unwrap_or((14.0f32, 4.0f32));
+        let tm_w: f32 = advances.map(|a| a.iter().sum()).unwrap_or(ta * 3.0);
+        if text_str.trim().is_empty() {
+            aux.push(0);
+        } else {
+            aux.push(1);
+            for f in [tm_w, ta, td] { aux.extend_from_slice(&f.to_le_bytes()); }
+            aux.push(1); aux.extend_from_slice(&20.0f32.to_le_bytes());
+            for f in [ta * 0.5, ta, 20.0] { aux.extend_from_slice(&f.to_le_bytes()); }
+        }
+        if font_metrics.is_some() || !text_str.trim().is_empty() {
+            aux.push(1);
+            write_font_metrics_bytes(aux, ta, td);
+        } else {
+            aux.push(0);
+        }
+        aux.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    fn inline_entry_text(out: &mut Vec<u8>, width: f32, ta: f32, td: f32, text_str: &str, advances: Option<&[f32]>) {
+        out.push(0);
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&ta.to_le_bytes());
+        out.extend_from_slice(&td.to_le_bytes());
+        out.push(1); out.extend_from_slice(&20.0f32.to_le_bytes());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.push(1); out.extend_from_slice(&ta.to_le_bytes());
+        out.push(1);
+        write_varint(out, text_str.len() as u32);
+        out.extend_from_slice(text_str.as_bytes());
+        out.push(1); write_varint(out, 0);
+        match advances {
+            Some(adv) => {
+                out.push(1);
+                write_varint(out, adv.len() as u32);
+                for &a in adv { out.extend_from_slice(&a.to_le_bytes()); }
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&14.0f32.to_le_bytes());
+        out.extend_from_slice(&20.0f32.to_le_bytes());
+        out.push(0);
+        out.push(1); out.extend_from_slice(&20.0f32.to_le_bytes());
+        out.push(0);
+    }
+
+    fn encode_nodes(specs: &[NodeSpec]) -> (Vec<u8>, Vec<u8>) {
+        let mut input = vec![0u8; specs.len() * AUDIT_NODE_STRIDE as usize];
+        let mut aux = Vec::new();
+        for (i, spec) in specs.iter().enumerate() {
+            let base = i * AUDIT_NODE_STRIDE as usize;
+            let mut flags = spec.flags;
+            let tag_bytes: &[u8] = b"div";
+            let tag_off = aux.len();
+            aux.extend_from_slice(tag_bytes);
+            put_u32(&mut input, base + AUDIT_NODE_OFF_NODE_ID as usize, spec.id);
+            put_i32(&mut input, base + AUDIT_NODE_OFF_PARENT_LOCAL as usize, spec.parent_local);
+            put_u32(&mut input, base + AUDIT_NODE_OFF_STYLE_ID as usize, spec.style_id);
+            put_u32(&mut input, base + AUDIT_NODE_OFF_ORDER as usize, spec.order);
+            put_u32(&mut input, base + AUDIT_NODE_OFF_COL_SPAN as usize, 1);
+            put_u32(&mut input, base + AUDIT_NODE_OFF_ROW_SPAN as usize, 1);
+            put_u32(&mut input, base + AUDIT_NODE_OFF_TAG_OFF as usize, tag_off as u32);
+            put_u32(&mut input, base + AUDIT_NODE_OFF_TAG_LEN as usize, tag_bytes.len() as u32);
+
+            if spec.text.is_some() || spec.font_metrics.is_some() {
+                flags |= AUDIT_NODE_FLAG_HAS_TEXT;
+                let off = aux.len();
+                put_u32(&mut input, base + AUDIT_NODE_OFF_TEXT_INDEX as usize, off as u32);
+                write_text_bundle_bytes(&mut aux, spec.text.unwrap_or(""), spec.font_metrics, spec.advances);
+            }
+            if let Some(w) = spec.width {
+                flags |= AUDIT_NODE_FLAG_HAS_INTRINSIC;
+                put_f32(&mut input, base + AUDIT_NODE_OFF_INTRINSIC_W as usize, w);
+                put_f32(&mut input, base + AUDIT_NODE_OFF_INTRINSIC_H as usize, 20.0);
+            }
+            put_u32(&mut input, base + AUDIT_NODE_OFF_FLAGS as usize, flags);
+        }
+        (input, aux)
+    }
+
+    fn put_u32(buf: &mut [u8], offset: usize, value: u32) {
+        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    fn put_i32(buf: &mut [u8], offset: usize, value: i32) {
+        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    fn put_f32(buf: &mut [u8], offset: usize, value: f32) {
+        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn flex_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let styles = typed_style_blob(&[
+            (1, &[("display", "flex"), ("width", "300px"), ("height", "100px"), ("columnGap", "10px")]),
+            (2, &[("width", "50px"), ("height", "40px")]),
+            (3, &[("width", "80px"), ("height", "40px")]),
+        ]);
+        let (input, aux) = encode_nodes(&[
+            NodeSpec { id: 10, parent_local: -1, style_id: 1, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None },
+            NodeSpec { id: 11, parent_local: 0, style_id: 2, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None },
+            NodeSpec { id: 12, parent_local: 0, style_id: 3, flags: 0, order: 1, text: None, advances: None, font_metrics: None, width: None },
+        ]);
+        (input, styles, aux)
+    }
+
+    fn row_map() -> HashMap<u32, [f32; AUDIT_OUTPUT_STRIDE as usize]> {
+        OUTPUT_BUF.with(|o| {
+            let out = o.borrow();
+            let mut map = HashMap::new();
+            for chunk in out.chunks(AUDIT_OUTPUT_STRIDE as usize) {
+                let mut arr = [0.0f32; AUDIT_OUTPUT_STRIDE as usize];
+                arr.copy_from_slice(chunk);
+                map.insert(arr[0] as u32, arr);
+            }
+            map
+        })
+    }
+
+    #[test]
+    fn shared_buffers_grow_and_survive_without_freeing() {
+        let p1 = audit_input_ensure_capacity(1024);
+        assert!(!p1.is_null());
+        INPUT_BUF.with(|b| {
+            let mut v = b.borrow_mut();
+            v[10] = 0xAB;
+            assert_eq!(v.len(), 1024);
+        });
+        let p2 = audit_input_ensure_capacity(4096);
+        assert!(!p2.is_null());
+        assert!(audit_input_capacity() >= 4096);
+        INPUT_BUF.with(|b| {
+            let v = b.borrow();
+            assert_eq!(v[10], 0xAB, "resize must preserve previously written bytes");
+        });
+        let p3 = audit_input_ensure_capacity(256);
+        assert!(!p3.is_null());
+        assert!(audit_input_capacity() >= 4096, "capacity is retained across smaller requests");
+
+        let sp1 = audit_style_ensure_capacity(512);
+        assert!(!sp1.is_null());
+        let sp2 = audit_style_ensure_capacity(2048);
+        assert!(!sp2.is_null());
+        assert!(audit_style_capacity() >= 2048);
+
+        let ap1 = audit_aux_ensure_capacity(256);
+        assert!(!ap1.is_null());
+        let ap2 = audit_aux_ensure_capacity(1024);
+        assert!(!ap2.is_null());
+        assert!(audit_aux_capacity() >= 1024);
+    }
+
+    #[test]
+    fn soa_output_offsets_and_delta_preserve_siblings() {
+        let (input, styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(7001, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_box_count(), 3);
+        assert_eq!(audit_output_stride(), 12);
+        let map = row_map();
+        assert_eq!(map[&10][AUDIT_OUT_W], 300.0);
+        assert_eq!(map[&10][AUDIT_OUT_H], 100.0);
+        assert_eq!(map[&11][AUDIT_OUT_X], 0.0);
+        assert_eq!(map[&11][AUDIT_OUT_W], 50.0);
+        assert_eq!(map[&12][AUDIT_OUT_X], 60.0);
+        assert_eq!(map[&12][AUDIT_OUT_W], 80.0);
+        let sibling_before_x = map[&12][AUDIT_OUT_X];
+
+        let mut updated = input.clone();
+        put_u32(&mut updated, AUDIT_NODE_STRIDE as usize + AUDIT_NODE_OFF_STYLE_ID as usize, 3);
+        put_u32(
+            &mut updated,
+            AUDIT_NODE_STRIDE as usize + AUDIT_NODE_OFF_FLAGS as usize,
+            AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT,
+        );
+        assert_eq!(
+            local_step_for_tests(7001, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &updated[64..128], &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_box_count(), 3, "audit output is a full snapshot of live boxes");
+        let map2 = row_map();
+        assert_eq!(map2[&11][AUDIT_OUT_W], 80.0);
+        assert_eq!(map2[&12][AUDIT_OUT_W], 80.0, "untouched sibling width must not be cleared");
+        assert_eq!(map2[&12][AUDIT_OUT_X], 90.0, "sibling shifts right by +30px delta and keeps non-zero width");
+        let _ = sibling_before_x;
+        SESSIONS.with(|s| s.borrow_mut().remove(&7001));
+    }
+
+    #[test]
+    fn session_free_and_recreate_with_same_id_is_clean() {
+        assert_eq!(audit_session_new(9001, 300.0, 100.0, 1.0), 0);
+        let (input, styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(9001, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_box_count(), 3);
+
+        audit_session_free(9001);
+        assert_eq!(
+            local_step_for_tests(9001, AUDIT_STEP_DELTA, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_RESYNC,
+            "delta after session_free must report RESYNC"
+        );
+
+        assert_eq!(audit_session_new(9001, 300.0, 100.0, 1.0), 0);
+        assert_eq!(
+            local_step_for_tests(9001, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_box_count(), 3);
+        let map = row_map();
+        assert_eq!(map.len(), 3, "recreated session id must not inherit boxes from old session");
+        assert!(map.contains_key(&11) && map.contains_key(&12));
+        audit_session_free(9001);
+    }
+
+    #[test]
+    fn remove_and_resync_paths() {
+        let (input, styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(7002, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        let mut remove_rec = Vec::new();
+        remove_rec.extend_from_slice(&input[64..128]);
+        put_u32(&mut remove_rec, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_REMOVE);
+        assert_eq!(
+            local_step_for_tests(7002, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &remove_rec, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_box_count(), 2);
+        let map = row_map();
+        assert!(!map.contains_key(&11));
+        assert!(map.contains_key(&12));
+        audit_session_free(7002);
+    }
+}
