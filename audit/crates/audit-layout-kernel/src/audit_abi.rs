@@ -1429,13 +1429,13 @@ fn apply_delta_body(
             return Err(AUDIT_STATUS_PROTOCOL_ERROR);
         }
         touched_records.push(i);
-        if flags & AUDIT_NODE_FLAG_REMOVE != 0 {
-            removed_ids.push(node_id);
-            continue;
-        }
         let exists = session.id_to_slot.get(&node_id).map_or(false, |&slot| session.slots.get(slot).map_or(false, |s| s.is_some()));
         if !exists && flags & AUDIT_NODE_FLAG_IS_NEW == 0 {
             return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+        }
+        if flags & AUDIT_NODE_FLAG_REMOVE != 0 {
+            removed_ids.push(node_id);
+            continue;
         }
         if !exists {
             let style_id = rec.u32_field(AUDIT_NODE_OFF_STYLE_ID);
@@ -2490,5 +2490,46 @@ mod tests {
         );
         assert_eq!(row_map()[&11][AUDIT_OUT_W], 123.0);
         audit_session_free(7401);
+    }
+
+    #[test]
+    fn remove_unknown_node_without_is_new_returns_protocol_error() {
+        let (input, styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(7501, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_box_count(), 3);
+
+        let mut rem = input[64..128].to_vec();
+        put_u32(&mut rem, 0, 99977);
+        put_u32(&mut rem, 12, AUDIT_NODE_FLAG_REMOVE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        assert_eq!(
+            local_step_for_tests(7501, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &rem, &[], &aux),
+            AUDIT_STATUS_PROTOCOL_ERROR
+        );
+        assert_eq!(audit_box_count(), 0);
+
+        assert_eq!(
+            local_step_for_tests(7501, AUDIT_STEP_DELTA, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_RESYNC
+        );
+        assert_eq!(
+            local_step_for_tests(7501, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(row_map().len(), 3);
+
+        let mut ins = input[64..128].to_vec();
+        put_u32(&mut ins, 0, 70009);
+        put_i32(&mut ins, 4, -2);
+        put_u32(&mut ins, 12, AUDIT_NODE_FLAG_IS_NEW | AUDIT_NODE_FLAG_PARENT_BY_ID);
+        put_u32(&mut ins, 56, 10);
+        assert_eq!(
+            local_step_for_tests(7501, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &ins, &[], &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(row_map().len(), 4);
+        audit_session_free(7501);
     }
 }

@@ -797,6 +797,6 @@ test('P2-1 raw ABI control: count=0 STYLE_BUF is dramatically faster than replay
 
   setCount(0);
   t.diagnostic(`P2-1 A/B: stale count=200 mean=${staleMeanUs.toFixed(1)} us, fixed count=0 mean=${zeroMeanUs.toFixed(1)} us, speedup=${(staleMeanUs / Math.max(zeroMeanUs, 1)).toFixed(2)}x`);
-  assert.ok(zeroMeanUs <= staleMeanUs * 1.25, `zero-count path must not be slower than stale-count path: zero=${zeroMeanUs}us stale=${staleMeanUs}us`);
+  assert.ok(zeroMeanUs * 2 < staleMeanUs, `zero-count path must be < half of stale-count path: zero=${zeroMeanUs}us stale=${staleMeanUs}us`);
   audit.dispose('raw-p21');
 });

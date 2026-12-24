@@ -1357,9 +1357,15 @@ export class AuditKernelSession {
             const key = mapExternalFromRef(nodeRef);
             if (nodes.has(key)) {
               const prev = nodes.get(key);
-              applyNodeUpsert({ ...this._publicNodeToRaw(prev), invalidate: true }, false);
+              applyNodeUpsert({ ...this._publicNodeToRaw(prev) }, false);
               const n = nodes.get(key);
-              n._meta = { includeText: false, includeParent: false, extraFlags: AUDIT_NODE_FLAGS.REPLACE_CHILDREN };
+              if (!n._meta) n._meta = { includeText: false, includeParent: false, includeFirstLine: false, extraFlags: 0 };
+              n._meta = {
+                includeText: Boolean(n._meta.includeText),
+                includeParent: Boolean(n._meta.includeParent),
+                includeFirstLine: Boolean(n._meta.includeFirstLine),
+                extraFlags: (n._meta.extraFlags || 0) | AUDIT_NODE_FLAGS.REPLACE_CHILDREN,
+              };
             } else {
               forceFull = true;
             }
