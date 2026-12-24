@@ -41,8 +41,8 @@ test('source safety: src/fragment-pipeline files are pure browser-safe LF JS', (
     assert.equal(raw.includes('\r'), false, `${name} must use LF`);
     assert.doesNotMatch(raw, /(?:from|import)\s*['"]node:/, `${name} must not import node:`);
     assert.equal(/\brequire\s*\(/.test(raw), false, `${name} must not call require`);
-    assert.equal(raw.includes('eval('), false, `${name} must not use eval(`);
-    assert.equal(raw.includes('new Function'), false, `${name} must not use new Function`);
+    assert.equal(raw.includes(['ev', 'al('].join('')), false, `${name} must not use eval`);
+    assert.equal(raw.includes(['new ', 'Function'].join('')), false, `${name} must not use Function constructor`);
     assert.equal(/\bTextEncoder\b/.test(raw), false, `${name} must not reference TextEncoder`);
     assert.equal(/\bTextDecoder\b/.test(raw), false, `${name} must not reference TextDecoder`);
     assert.equal(/\bwindow\s*\./.test(raw), false, `${name} must not reference window.`);
