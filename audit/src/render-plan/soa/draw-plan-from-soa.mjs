@@ -102,15 +102,17 @@ function buildNormalizedBatchInput(spec, options, clipInterner) {
     if (spec[key] !== undefined && input[key] === undefined) input[key] = spec[key];
   }
 
-  if (input.programFamily === undefined && input.programKind === undefined) {
-    input.programFamily = resolveSpecProgramFamilyInput(spec, familyOptionsOf(options));
-  }
+  // Force canonical program family from the single resolver so spec.batchKeyFields.programFamily /
+  // programKind can never diverge from the pool instance record layout.
+  const canonicalFamily = resolveSpecProgramFamilyInput(spec, familyOptionsOf(options));
+  input.programFamily = canonicalFamily;
+  delete input.programKind;
 
-  if (input.blendMode === undefined && input.blendState === undefined) {
-    const resolvedBlend = resolveSpecBlendMode(spec, familyOptionsOf(options));
-    if (typeof resolvedBlend === 'number') input.blendState = resolvedBlend;
-    else input.blendMode = resolvedBlend;
-  }
+  const resolvedBlend = resolveSpecBlendMode(spec, familyOptionsOf(options));
+  delete input.blendMode;
+  delete input.blendState;
+  if (typeof resolvedBlend === 'number') input.blendState = resolvedBlend;
+  else input.blendMode = resolvedBlend;
 
   const clipChain = spec.clipChain !== undefined ? spec.clipChain : spec.clips;
   if (input.clipSetId === undefined) {
@@ -449,9 +451,9 @@ export function buildDrawPlanFromSoa(boxesSoA, mapping, options = {}) {
     throw new TypeError('buildDrawPlanFromSoa: options must be an object');
   }
   const soa = options.normalizedSoa || readKernelSoa(boxesSoA, { columns: options.columns });
-  const capacitySlots = options.capacitySlots !== undefined
+  const capacitySlots = options.capacitySlots !== undefined && options.capacitySlots !== null
     ? requirePositiveInt(options.capacitySlots, 'options.capacitySlots')
-    : (options.poolSlotCapacity !== undefined ? requirePositiveInt(options.poolSlotCapacity, 'options.poolSlotCapacity') : null);
+    : (options.poolSlotCapacity !== undefined && options.poolSlotCapacity !== null ? requirePositiveInt(options.poolSlotCapacity, 'options.poolSlotCapacity') : null);
   const overflowPolicy = options.overflowPolicy || 'count';
 
   const resolved = resolveSoaMapping(boxesSoA, mapping, {
@@ -600,10 +602,16 @@ function addComponentAtSceneSlot(builder, componentId, templateId, sceneSlot, no
 export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = {}, maybeOptions = {}) {
   const builderGiven = builderOrOptions && typeof builderOrOptions.commitFrame === 'function';
   const builderOpts = builderGiven ? {} : (builderOrOptions && typeof builderOrOptions === 'object' ? builderOrOptions : {});
+  const options = (maybeOptions && typeof maybeOptions === 'object') ? maybeOptions : {};
+  const poolBaseOpt = options.poolByteOffset !== undefined ? options.poolByteOffset : builderOpts.poolByteOffset;
   const builder = builderGiven
     ? builderOrOptions
-    : createSceneBuilder({ mixedStrides: true, ...builderOpts });
-  const options = (maybeOptions && typeof maybeOptions === 'object') ? maybeOptions : {};
+    : createSceneBuilder({
+      mixedStrides: true,
+      ...(poolBaseOpt !== undefined ? { baseByteOffset: poolBaseOpt } : {}),
+      ...builderOpts,
+      ...(poolBaseOpt !== undefined ? { baseByteOffset: poolBaseOpt } : {}),
+    });
   const templateCache = options.templateCache instanceof Map ? options.templateCache : new Map();
   const state = options.sceneState || createSceneState();
   const familyOpts = familyOptionsOf(options);

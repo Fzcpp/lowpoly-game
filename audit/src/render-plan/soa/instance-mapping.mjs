@@ -23,6 +23,8 @@ import {
 } from '../order-ib.mjs';
 import {
   normalizeProgramKind,
+  programFamilyName,
+  normalizeBlendState,
   BLEND_MODE,
 } from '../batch-key.mjs';
 import {
@@ -76,6 +78,11 @@ export const INSTANCE_FIELD_BYTE_OFFSETS = Object.freeze({
     r01: VEC_OFFSETS.R01,
     r23: VEC_OFFSETS.R23,
     insets: VEC_OFFSETS.INSETS,
+    hr01: VEC_OFFSETS.HR01,
+    hr23: VEC_OFFSETS.HR23,
+    holeCovParam: VEC_OFFSETS.HOLE_COV_PARAM,
+    holeOffset: VEC_OFFSETS.HOLE_COV_PARAM,
+    covPow: VEC_OFFSETS.HOLE_COV_PARAM + 8,
     paramRow: VEC_OFFSETS.PARAM_ROW,
     aux0: VEC_OFFSETS.AUX0,
     aux1: VEC_OFFSETS.AUX1,
@@ -132,13 +139,26 @@ function cleanF32(value, label) {
   return f === 0 ? 0 : f;
 }
 
+// Single source of truth for program family resolution (used by both pool field patches and
+// draw plan batchKey normalization so pool layout and batch/run family can never diverge).
+// Priority: spec.programFamily > spec.programKind > spec.batchKeyFields.programFamily >
+// spec.batchKeyFields.programKind > options.programFamily > options.defaultProgramFamily >
+// ('tex-b' for glyph/image primKind) > 'vec-a'.
+// Always returns the canonical M25 family name string ('vec-a' | 'tex-b' | 'clip-text-b' |
+// 'vec-filter-a' for programKind 0/1/2/3 per batch-key.mjs PROGRAM_FAMILY_NAMES).
 export function resolveSpecProgramFamilyInput(spec, options = {}) {
-  if (spec && spec.programFamily !== undefined && spec.programFamily !== null) return spec.programFamily;
-  if (spec && spec.programKind !== undefined && spec.programKind !== null) return spec.programKind;
-  if (options.programFamily !== undefined && options.programFamily !== null) return options.programFamily;
-  if (options.defaultProgramFamily !== undefined && options.defaultProgramFamily !== null) return options.defaultProgramFamily;
-  if (spec && (spec.primKind === 'glyph' || spec.primKind === 'image' || spec.primKind === 'text')) return 'tex-b';
-  return 'vec-a';
+  const s = spec || {};
+  const batchFields = s.batchKeyFields && typeof s.batchKeyFields === 'object' ? s.batchKeyFields : {};
+  let raw;
+  if (s.programFamily !== undefined && s.programFamily !== null) raw = s.programFamily;
+  else if (s.programKind !== undefined && s.programKind !== null) raw = s.programKind;
+  else if (batchFields.programFamily !== undefined && batchFields.programFamily !== null) raw = batchFields.programFamily;
+  else if (batchFields.programKind !== undefined && batchFields.programKind !== null) raw = batchFields.programKind;
+  else if (options.programFamily !== undefined && options.programFamily !== null) raw = options.programFamily;
+  else if (options.defaultProgramFamily !== undefined && options.defaultProgramFamily !== null) raw = options.defaultProgramFamily;
+  else if (s.primKind === 'glyph' || s.primKind === 'image' || s.primKind === 'text') raw = 'tex-b';
+  else raw = 'vec-a';
+  return programFamilyName(normalizeProgramKind(raw));
 }
 
 export function resolveInstanceFamily(programFamily) {
@@ -163,15 +183,76 @@ export function defaultBlendModeForFamily(programFamily) {
 }
 
 export function resolveSpecBlendMode(spec, options = {}) {
-  const batchFields = spec && spec.batchKeyFields && typeof spec.batchKeyFields === 'object' ? spec.batchKeyFields : {};
-  const explicitBlendMode = batchFields.blendMode !== undefined ? batchFields.blendMode
-    : (spec && spec.blendMode !== undefined ? spec.blendMode : undefined);
-  if (explicitBlendMode !== undefined) return explicitBlendMode;
-  const explicitBlendState = batchFields.blendState !== undefined ? batchFields.blendState
-    : (spec && spec.blendState !== undefined ? spec.blendState : undefined);
-  if (explicitBlendState !== undefined) return explicitBlendState;
-  const familyInput = resolveSpecProgramFamilyInput(spec, options);
+  const s = spec || {};
+  const batchFields = s.batchKeyFields && typeof s.batchKeyFields === 'object' ? s.batchKeyFields : {};
+  if (s.blendMode !== undefined && s.blendMode !== null) return s.blendMode;
+  if (s.blendState !== undefined && s.blendState !== null) return normalizeBlendState(s.blendState);
+  if (batchFields.blendMode !== undefined && batchFields.blendMode !== null) return batchFields.blendMode;
+  if (batchFields.blendState !== undefined && batchFields.blendState !== null) return normalizeBlendState(batchFields.blendState);
+  const familyInput = resolveSpecProgramFamilyInput(s, options);
   return defaultBlendModeForFamily(familyInput);
+}
+
+// Parses spec.insets into [left, top, right, bottom] matching packRingInstance / normalizeInsets.
+export function normalizeInsetsValue(insets, fallback = [0, 0, 0, 0]) {
+  if (insets === undefined || insets === null) return fallback.slice();
+  if (typeof insets === 'number') {
+    requireFiniteNumber(insets, 'insets');
+    return [insets, insets, insets, insets];
+  }
+  if (isArrayLikeSequence(insets)) {
+    if (insets.length !== 4) throw new RangeError('insets array must be [left, top, right, bottom]');
+    return Array.from(insets, (v) => requireFiniteNumber(v, 'insets'));
+  }
+  if (typeof insets === 'object') {
+    return [
+      requireFiniteNumber(insets.left || 0, 'insets.left'),
+      requireFiniteNumber(insets.top || 0, 'insets.top'),
+      requireFiniteNumber(insets.right || 0, 'insets.right'),
+      requireFiniteNumber(insets.bottom || 0, 'insets.bottom'),
+    ];
+  }
+  throw new TypeError('insets must be a number, [left, top, right, bottom] or {left, top, right, bottom}');
+}
+
+// Computes ring geometry patches matching prototypes/batch/instance-layout.mjs packFillInstance /
+// packRingInstance / packGradientInstance field-for-field (offsets and formulas).
+export function computeVecGeometryFields(spec, primMode) {
+  const rawRadii = spec.radii !== undefined ? spec.radii
+    : (spec.borderRadius !== undefined ? spec.borderRadius : 0);
+  const radiiInput = rawRadii === null ? 0 : rawRadii;
+  const flat = packRadiiFlat(radiiInput); // [r0x,r0y (TL), r1x,r1y (TR), r2x,r2y (BR), r3x,r3y (BL)]
+  const r01 = [flat[0], flat[1], flat[2], flat[3]];
+  const r23 = [flat[4], flat[5], flat[6], flat[7]];
+
+  const isRing = primMode === 1 || primMode === 3;
+  const insets = isRing ? normalizeInsetsValue(spec.insets) : [0, 0, 0, 0];
+  const [left, top, right, bottom] = insets;
+
+  let hr01 = [0, 0, 0, 0];
+  let hr23 = [0, 0, 0, 0];
+  let holeOffset = [0, 0];
+  if (isRing) {
+    // Matches computeRingGeometry: per-corner pairs [TL, TR, BR, BL] subtract matching side insets.
+    const hr = [
+      [Math.max(0, flat[0] - left), Math.max(0, flat[1] - top)],
+      [Math.max(0, flat[2] - right), Math.max(0, flat[3] - top)],
+      [Math.max(0, flat[4] - right), Math.max(0, flat[5] - bottom)],
+      [Math.max(0, flat[6] - left), Math.max(0, flat[7] - bottom)],
+    ];
+    hr01 = [hr[0][0], hr[0][1], hr[1][0], hr[1][1]];
+    hr23 = [hr[2][0], hr[2][1], hr[3][0], hr[3][1]];
+    holeOffset = [(left - right) / 2, (top - bottom) / 2];
+  }
+
+  const covPow = spec.covPow !== undefined && spec.covPow !== null
+    ? requireFiniteNumber(spec.covPow, 'spec.covPow')
+    : 1;
+  const paramRow = spec.paramRow !== undefined && spec.paramRow !== null
+    ? requireNonNegativeInt(spec.paramRow, 'spec.paramRow')
+    : 0;
+
+  return { r01, r23, insets, hr01, hr23, holeOffset, covPow, paramRow };
 }
 
 export function resolvePrimMode(spec = {}) {
@@ -709,11 +790,12 @@ export function computeSoaFieldPatches(soa, i, spec = {}, options = {}) {
   }
 
   if (family === 'vec') {
+    const primMode = resolvePrimMode(spec);
+    const geom = computeVecGeometryFields(spec, primMode);
     if (spec.writeOpacity !== false) {
       pushF32Patch(patches, familyOffsets.opacity, [spec.opacity !== undefined ? spec.opacity : 1], stride, 'opacity');
     }
     if (spec.writePrimParam !== false) {
-      const primMode = resolvePrimMode(spec);
       const subFlags = spec.subFlags !== undefined ? requireNonNegativeInt(spec.subFlags, 'spec.subFlags') : 0;
       pushF32Patch(patches, familyOffsets.primParam, [primMode + subFlags * 256], stride, 'primParam');
     }
@@ -721,23 +803,16 @@ export function computeSoaFieldPatches(soa, i, spec = {}, options = {}) {
       const color = spec.colorRgba !== undefined ? spec.colorRgba : (spec.color !== undefined ? spec.color : [1, 1, 1, 1]);
       pushF32Patch(patches, familyOffsets.color, normalizeColorValue(color, 'spec.color'), stride, 'color');
     }
-    if (spec.radii !== undefined || spec.borderRadius !== undefined) {
-      const flat = packRadiiFlat(spec.radii !== undefined ? spec.radii : spec.borderRadius);
-      pushF32Patch(patches, familyOffsets.r01, flat.slice(0, 4), stride, 'radii.r01');
-      pushF32Patch(patches, familyOffsets.r23, flat.slice(4, 8), stride, 'radii.r23');
-    }
-    if (spec.insets !== undefined) {
-      const insets = isArrayLikeSequence(spec.insets) && spec.insets.length === 4
-        ? Array.from(spec.insets)
-        : [spec.insets, spec.insets, spec.insets, spec.insets];
-      pushF32Patch(patches, familyOffsets.insets, insets, stride, 'insets');
-    }
-    if (spec.paramRow !== undefined && spec.paramRow !== null) {
-      pushF32Patch(patches, VEC_OFFSETS.PARAM_ROW, [spec.paramRow], stride, 'paramRow');
-    }
-    if (spec.covPow !== undefined && spec.covPow !== null) {
-      pushF32Patch(patches, VEC_OFFSETS.HOLE_COV_PARAM + 8, [spec.covPow], stride, 'covPow');
-    }
+    // Always write radii, insets, inner-hole radii and hole/cov/param vec4 so switching between
+    // fill/ring/gradient or dropping radii/insets zeroes stale fields and marks them dirty.
+    pushF32Patch(patches, familyOffsets.r01, geom.r01, stride, 'radii.r01');
+    pushF32Patch(patches, familyOffsets.r23, geom.r23, stride, 'radii.r23');
+    pushF32Patch(patches, familyOffsets.insets, geom.insets, stride, 'insets');
+    pushF32Patch(patches, familyOffsets.hr01, geom.hr01, stride, 'hr01');
+    pushF32Patch(patches, familyOffsets.hr23, geom.hr23, stride, 'hr23');
+    pushF32Patch(patches, familyOffsets.holeCovParam, [
+      geom.holeOffset[0], geom.holeOffset[1], geom.covPow, geom.paramRow,
+    ], stride, 'holeCovParam');
   } else {
     const uvRect = normalizeUvRectValue(spec);
     if (spec.uvRect !== undefined || spec.uv !== undefined || spec.writeUvRect !== false) {

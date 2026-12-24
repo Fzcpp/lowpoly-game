@@ -185,13 +185,19 @@ export class KernelSoaRenderBridge {
       : (this.mode === 'scene-builder'
         ? createSceneBuilder({
           slotSpan: this.slotSpan,
+          baseByteOffset: this.poolByteOffset,
           maxMergeGapBytes: this.maxMergeGapBytes,
           ...sceneBuilderOpts,
           mixedStrides: true,
+          baseByteOffset: sceneBuilderOpts.baseByteOffset !== undefined ? sceneBuilderOpts.baseByteOffset : this.poolByteOffset,
         })
         : null);
     if (this.sceneBuilder) {
       this.sceneBuilder.clipInterner = this.clipInterner;
+      this.poolByteOffset = this.sceneBuilder.baseByteOffset;
+      if (options.gpuByteOffset === undefined && options.poolByteOffset !== undefined) {
+        this.gpuByteOffset = options.poolByteOffset;
+      }
       this.slotSpan = this.sceneBuilder._poolSpan();
     }
 
@@ -241,6 +247,8 @@ export class KernelSoaRenderBridge {
     this._lastPlanSourceRevision = -1;
     this._lastColumns = this.columns;
     this._packedMirrorValid = false;
+    this._fixedMirror = new Uint32Array(0);
+    this._fixedMirrorValid = false;
     this._allocatedSlotHighWater = 0;
     this._poolSlotSpanCount = 0;
   }
@@ -262,6 +270,7 @@ export class KernelSoaRenderBridge {
       this.uploader = glOrUploader;
       this.gl = glOrUploader.gl || this.gl;
       this._packedMirrorValid = false;
+      this._fixedMirrorValid = false;
       return this.uploader;
     }
     if (!glOrUploader || typeof glOrUploader !== 'object') {
@@ -276,6 +285,7 @@ export class KernelSoaRenderBridge {
       ...(uploaderOptions || {}),
     });
     this._packedMirrorValid = false;
+    this._fixedMirrorValid = false;
     return this.uploader;
   }
 
@@ -285,12 +295,14 @@ export class KernelSoaRenderBridge {
       const capInstances = Math.max(64, Math.ceil((endByte || (this.capacitySlots * this.slotSpan)) / this.slotSpan) + 16);
       this.uploader.init(capInstances, this.slotSpan);
       this._packedMirrorValid = false;
+      this._fixedMirrorValid = false;
       return;
     }
     const requiredInstances = Math.max(1, Math.ceil(endByte / this.slotSpan));
     if (requiredInstances > this.uploader.capacityInstances) {
       this.uploader.grow(requiredInstances);
       this._packedMirrorValid = false;
+      this._fixedMirrorValid = false;
     }
   }
 
@@ -434,6 +446,7 @@ export class KernelSoaRenderBridge {
     const mapping = opts.mapping !== undefined ? opts.mapping : this.defaultMapping;
 
     const familyOptProvided = opts.programFamily !== undefined || opts.defaultProgramFamily !== undefined;
+    if (opts.mapping !== undefined) this.defaultMapping = opts.mapping;
     if (opts.boxesSoA !== undefined && opts.boxesSoA !== null) {
       if (this.mode === 'pool') {
         const optsWithColumns = { ...opts, columns };
@@ -445,7 +458,8 @@ export class KernelSoaRenderBridge {
         this._lastSoaSource = opts.boxesSoA;
         this._sourceRevision += 1;
       }
-    } else if (this.mode === 'pool' && this._lastSoaSource && (familyOptProvided || opts.columns !== undefined)) {
+    } else if (this.mode === 'pool' && this._lastSoaSource
+      && (opts.mapping !== undefined || familyOptProvided || opts.columns !== undefined || opts.mapUnmapped !== undefined)) {
       const optsWithColumns = { ...opts, columns };
       const written = this._updatePoolMode(this._lastSoaSource, mapping, optsWithColumns);
       this._lastWrite = written;
@@ -464,10 +478,10 @@ export class KernelSoaRenderBridge {
       programFamily: opts.programFamily,
       defaultProgramFamily: opts.defaultProgramFamily !== undefined ? opts.defaultProgramFamily : this.defaultProgramFamily,
       mapUnmapped,
-      capacitySlots: this.capacitySlots,
+      capacitySlots: this.overflowPolicy === 'grow' ? null : this.capacitySlots,
       overflowPolicy: this.overflowPolicy,
       slotSpan: opts.slotSpan !== undefined ? opts.slotSpan : this.slotSpan,
-      poolByteOffset: this.poolByteOffset,
+      poolByteOffset: this.mode === 'scene-builder' && this.sceneBuilder ? this.sceneBuilder.baseByteOffset : this.poolByteOffset,
       packedBaseByteOffset: this.packedBaseByteOffset,
       gpuByteOffset: this.gpuByteOffset,
       viewport: opts.viewport !== undefined ? opts.viewport : (opts.viewportRect !== undefined ? opts.viewportRect : null),
@@ -579,6 +593,95 @@ export class KernelSoaRenderBridge {
       drawSubmissions.push(sub);
     }
     return { all: submissions, draws: drawSubmissions };
+  }
+
+  // Builds drawSubmissions for fixed-slot GPU VBO layout: because fixed-slot slots sit at
+  // slotIndexInSpan * slotSpan and drawArraysInstanced can only draw consecutive instances with a
+  // constant stride (slotSpan), we segment the visible draw-order slot sequence into contiguous
+  // slot runs (splitting whenever consecutive drawn slots are not adjacent slot indices or cross
+  // batchKey commands). Executing the returned drawSubmissions with vertexAttribPointer stride
+  // = slotSpan and offset = byteOffset draws exactly the visible instances in draw order and
+  // never touches hidden slots' bytes.
+  _buildFixedSlotSubmissions(plan, ib, planResult) {
+    const submissions = [];
+    const draws = [];
+    const cpuPoolBase = this.mode === 'scene-builder' && this.sceneBuilder
+      ? this.sceneBuilder.baseByteOffset
+      : this.poolByteOffset;
+    const cpuSlotSpan = this.mode === 'scene-builder' && this.sceneBuilder
+      ? this.sceneBuilder._poolSpan()
+      : this.slotSpan;
+
+    const slotIndexOf = (slotId) => {
+      if (this.mode === 'pool') {
+        const p = this.slotIdToPoolIndex.get(slotId);
+        if (p !== undefined) return p;
+      } else if (planResult && planResult.slotIdToSceneSlot && planResult.slotIdToSceneSlot.has(slotId)) {
+        return planResult.slotIdToSceneSlot.get(slotId);
+      }
+      const tuple = ib.slotRange ? ib.slotRange.get(slotId) : null;
+      return tuple ? (tuple[1] - cpuPoolBase) / cpuSlotSpan : -1;
+    };
+
+    for (let ci = 0; ci < plan.commands.length; ci += 1) {
+      const cmd = plan.commands[ci];
+      if (cmd.kind === 'barrier') {
+        submissions.push({
+          kind: 'barrier',
+          barrierKind: cmd.barrierKind,
+          passIslandKind: cmd.passIslandKind,
+          passIslandId: cmd.passIslandId,
+          targetId: cmd.targetId,
+          count: 0,
+        });
+        continue;
+      }
+      const slotIds = Array.from(cmd.instanceIndices || []);
+      let segStart = 0;
+      while (segStart < slotIds.length) {
+        let segEnd = segStart + 1;
+        let prevSlot = slotIndexOf(slotIds[segStart]);
+        while (segEnd < slotIds.length) {
+          const nextSlot = slotIndexOf(slotIds[segEnd]);
+          if (nextSlot !== prevSlot + 1) break;
+          prevSlot = nextSlot;
+          segEnd += 1;
+        }
+        const firstSlotIndex = slotIndexOf(slotIds[segStart]);
+        const count = segEnd - segStart;
+        const byteOffset = this.gpuByteOffset + firstSlotIndex * cpuSlotSpan;
+        const sub = {
+          kind: cmd.kind,
+          model: 'fixed-slot',
+          mode: 'TRIANGLE_STRIP',
+          primitive: 5,
+          firstVertex: 0,
+          vertexCount: 4,
+          count,
+          instanceCount: count,
+          firstInstance: firstSlotIndex,
+          stride: cpuSlotSpan,
+          runStride: cpuSlotSpan,
+          slotSpan: cpuSlotSpan,
+          byteOffset,
+          byteStart: byteOffset,
+          byteEnd: byteOffset + cpuSlotSpan * count,
+          byteLength: cpuSlotSpan * count,
+          batchKeyWords: cmd.batchKeyWords,
+          programFamily: cmd.programFamily,
+          blendMode: cmd.blendMode,
+          textureSet: cmd.textureSet,
+          clipSetId: cmd.clipSetId,
+          scissorId: cmd.scissorId,
+          passIslandId: cmd.passIslandId,
+          slotIds: slotIds.slice(segStart, segEnd),
+        };
+        submissions.push(sub);
+        draws.push(sub);
+        segStart = segEnd;
+      }
+    }
+    return { all: submissions, draws };
   }
 
   getDirtyByteRanges(options = {}) {
@@ -781,7 +884,9 @@ export class KernelSoaRenderBridge {
 
     const plan = planResult.plan || planResult.drawPlan || planResult;
     const ib = planResult.ib || planResult.orderIb;
-    const drawSubmissionsObj = this._buildDrawSubmissions(plan, ib);
+    const drawSubmissionsObj = model === 'fixed-slot'
+      ? this._buildFixedSlotSubmissions(plan, ib, planResult)
+      : this._buildDrawSubmissions(plan, ib);
     const drawSubmissions = drawSubmissionsObj.draws;
     const allSubmissions = drawSubmissionsObj.all;
 
@@ -807,13 +912,45 @@ export class KernelSoaRenderBridge {
         { poolByteOffset: this.gpuByteOffset, gpuByteOffset: this.gpuByteOffset, mergeGapBytes: 0 },
       );
     } else {
-      const ranges = slotDirtyInfo.poolByteRanges;
-      for (const [s, e] of ranges) dirtySpanBytes += e - s;
-      const maxEnd = ranges.reduce((m, [, e]) => Math.max(m, e), 0);
-      this._ensureUploaderCapacityForBytes(maxEnd);
       const poolBytes = this.getPoolBytes();
-      instanceUpload = uploadPoolRangesWithBufferUploader(this.uploader, poolBytes, ranges, {
-        poolByteOffset: this.poolByteOffset,
+      const cpuPoolBase = this.mode === 'scene-builder' && this.sceneBuilder
+        ? this.sceneBuilder.baseByteOffset
+        : this.poolByteOffset;
+      const poolByteCount = poolBytes.byteLength;
+      if (this._fixedMirror.length * 4 < poolByteCount) {
+        this._fixedMirror = new Uint32Array(Math.ceil(poolByteCount / 4));
+        this._fixedMirrorValid = false;
+      }
+      const maxEnd = this.gpuByteOffset + poolByteCount;
+      this._ensureUploaderCapacityForBytes(maxEnd);
+
+      const curU32 = new Uint32Array(poolBytes.buffer, poolBytes.byteOffset, Math.floor(poolByteCount / 4));
+      let rangesRel;
+      if (!this._fixedMirrorValid) {
+        rangesRel = poolByteCount > 0 ? [[0, poolByteCount]] : [];
+        this._fixedMirror.set(curU32);
+        this._fixedMirrorValid = true;
+      } else {
+        const words = Math.floor(poolByteCount / 4);
+        const raw = [];
+        let openWord = -1;
+        for (let w = 0; w <= words; w += 1) {
+          const differs = w < words && curU32[w] !== this._fixedMirror[w];
+          if (differs && openWord === -1) openWord = w;
+          else if (!differs && openWord !== -1) {
+            raw.push([openWord * 4, w * 4]);
+            openWord = -1;
+          }
+        }
+        rangesRel = mergeByteRanges(raw, effectiveMergeGap);
+        for (const [rs, re] of rangesRel) {
+          this._fixedMirror.set(curU32.subarray(rs / 4, re / 4), rs / 4);
+        }
+      }
+      const absoluteRanges = rangesRel.map(([s, e]) => [cpuPoolBase + s, cpuPoolBase + e]);
+      for (const [s, e] of absoluteRanges) dirtySpanBytes += e - s;
+      instanceUpload = uploadPoolRangesWithBufferUploader(this.uploader, poolBytes, absoluteRanges, {
+        poolByteOffset: cpuPoolBase,
         gpuByteOffset: this.gpuByteOffset,
         mergeGapBytes: 0,
       });
@@ -835,11 +972,13 @@ export class KernelSoaRenderBridge {
 
     const poolByteLength = model === 'packed'
       ? (packedInfo ? packedInfo.packedByteLength : 0)
-      : (this.capacitySlots * this.slotSpan);
+      : this.getPoolBytes().byteLength;
 
+    const logicalDrawCalls = plan.stats ? plan.stats.drawCalls : (planResult.drawCalls || drawSubmissions.length);
     const stats = {
       model,
-      drawCalls: plan.stats ? plan.stats.drawCalls : (planResult.drawCalls || drawSubmissions.length),
+      drawCalls: model === 'fixed-slot' ? drawSubmissions.length : logicalDrawCalls,
+      logicalDrawCalls,
       instanceCount: plan.stats ? plan.stats.instanceCount : (planResult.instanceCount || 0),
       culledCount: plan.stats ? (plan.stats.culledCount || 0) : 0,
       drawSubmissions,
