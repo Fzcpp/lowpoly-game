@@ -181,37 +181,65 @@ export function createEmptyModel(viewport = DEFAULT_VIEWPORT, options = {}) {
     order: [],
     keyById: new Map(),
     idByKey: new Map(),
-    nextNodeId: 1,
+    nextNodeId: options.nextNodeId !== undefined ? options.nextNodeId : 1,
+    nextSeq: 1,
     rootKeys: [],
     rootPx: options.rootPx !== undefined ? options.rootPx : 16,
     metricsRev: options.metricsRev !== undefined ? options.metricsRev : 0,
   };
 }
 
-function ensureModelNodeId(model, key) {
-  if (!model.idByKey.has(key)) {
-    const id = model.nextNodeId++;
-    model.idByKey.set(key, id);
-    model.keyById.set(id, key);
-    return id;
+export function ensureModelNodeId(model, key, preferredId) {
+  if (model.idByKey.has(key)) return model.idByKey.get(key);
+  let id = preferredId !== undefined && Number.isInteger(Number(preferredId)) && Number(preferredId) > 0
+    ? Number(preferredId)
+    : 0;
+  while (id === 0 || model.keyById.has(id)) {
+    id = model.nextNodeId++;
+    while (model.keyById.has(id)) id = model.nextNodeId++;
   }
-  return model.idByKey.get(key);
+  model.nextNodeId = Math.max(model.nextNodeId, id + 1);
+  model.idByKey.set(key, id);
+  model.keyById.set(id, key);
+  return id;
 }
 
-function mapRefInModel(model, ref, aliases) {
-  if (ref === undefined || ref === null || ref === -1 || ref === ROOT_SENTINEL) return null;
-  const rawKey = extractNodeKey(ref, undefined);
-  if (model.nodes.has(rawKey)) return rawKey;
-  if (aliases && aliases.has(rawKey)) return aliases.get(rawKey);
-  if (typeof rawKey === 'number' && model.keyById.has(rawKey)) return model.keyById.get(rawKey);
-  return rawKey;
+function siblingTieId(model, key) {
+  // LK2 tie-break rule: ties on order are broken by ascending numeric nodeId (src/lk2/session.mjs compareRootNodes).
+  // Use the node's stable numeric model ID (which equals LK2 nodeId for LK2 InsertNode / LK2 Full nodes).
+  const id = model.idByKey.get(key);
+  return id !== undefined ? id : 0;
+}
+
+function lk2OrderOf(node) {
+  return node && node.lk2Order !== undefined && node.lk2Order !== null ? Number(node.lk2Order) : Number(node.order || 0);
+}
+
+function compareSiblingNodes(model, a, b) {
+  const na = model.nodes.get(a);
+  const nb = model.nodes.get(b);
+  const oa = lk2OrderOf(na);
+  const ob = lk2OrderOf(nb);
+  if (oa !== ob) return oa - ob;
+  return siblingTieId(model, a) - siblingTieId(model, b);
 }
 
 function finalizeModelLinks(model, explicitRoots) {
+  // Normalize parentKey references to existing model keys (never re-index idByKey/keyById).
+  for (const key of Array.from(model.nodes.keys())) {
+    const node = model.nodes.get(key);
+    if (node.parentKey !== null && node.parentKey !== undefined && !model.nodes.has(node.parentKey)) {
+      const pkId = Number(node.parentKey);
+      if (model.keyById.has(pkId)) node.parentKey = model.keyById.get(pkId);
+      else if (model.keyById.has(Number(key))) node.parentKey = node.parentKey;
+    }
+  }
+
   model.rootKeys = [];
   const childMap = new Map();
   for (const key of model.order) {
     const node = model.nodes.get(key);
+    if (!node) continue;
     if (node.parentKey === undefined || node.parentKey === key || !model.nodes.has(node.parentKey)) {
       node.parentKey = null;
     }
@@ -223,32 +251,19 @@ function finalizeModelLinks(model, explicitRoots) {
     }
   }
 
-  if (Array.isArray(explicitRoots) && explicitRoots.length > 0) {
-    const rootSet = new Set(explicitRoots);
-    for (const rk of explicitRoots) {
-      const n = model.nodes.get(rk);
-      if (n) n.parentKey = null;
-    }
-    model.rootKeys = explicitRoots.filter((k) => model.nodes.has(k));
-    for (const key of Array.from(childMap.keys())) {
-      if (rootSet.has(key)) continue;
-      childMap.set(key, childMap.get(key).filter((k) => model.nodes.get(k).parentKey === key));
-    }
-  } else {
-    model.rootKeys.sort((a, b) => {
-      const na = model.nodes.get(a);
-      const nb = model.nodes.get(b);
-      return (na.order - nb.order) || (model.order.indexOf(a) - model.order.indexOf(b));
-    });
-  }
+  // Root nodes are all nodes with parentKey === null; sort every sibling group by (lk2Order, tieId)
+  // and assign unique contiguous order 0..n-1 so own kernel never hits an order tie (kernel tie-breaks by kernelNodeId).
+  void explicitRoots;
 
-  for (const list of childMap.values()) {
-    list.sort((a, b) => {
-      const na = model.nodes.get(a);
-      const nb = model.nodes.get(b);
-      return (na.order - nb.order) || (model.order.indexOf(a) - model.order.indexOf(b));
-    });
-  }
+  const sortList = (list) => {
+    list.sort((a, b) => compareSiblingNodes(model, a, b));
+    for (let pos = 0; pos < list.length; pos += 1) {
+      model.nodes.get(list[pos]).order = pos;
+    }
+  };
+
+  sortList(model.rootKeys);
+  for (const list of childMap.values()) sortList(list);
 
   const ordered = [];
   const seen = new Set();
@@ -265,17 +280,66 @@ function finalizeModelLinks(model, explicitRoots) {
   }
   if (ordered.length !== model.nodes.size) {
     for (const key of model.order) {
-      if (!seen.has(key)) {
-        model.nodes.get(key).parentKey = null;
+      if (!seen.has(key) && model.nodes.has(key)) {
+        const n = model.nodes.get(key);
+        n.parentKey = null;
+        n.order = model.rootKeys.length;
+        n.lk2Order = n.lk2Order !== undefined ? n.lk2Order : n.order;
         model.rootKeys.push(key);
         ordered.push(key);
         seen.add(key);
       }
     }
+    model.rootKeys.sort((a, b) => compareSiblingNodes(model, a, b));
+    for (let pos = 0; pos < model.rootKeys.length; pos += 1) model.nodes.get(model.rootKeys[pos]).order = pos;
   }
   model.orderedKeys = ordered;
-  model.rootKeys.forEach((key, idx) => { model.nodes.get(key).order = idx; });
   return model;
+}
+
+function mergeEntriesIntoMap(target, src) {
+  if (!src) return;
+  if (src instanceof Map) {
+    for (const [k, v] of src) target.set(Number(k), v);
+  } else if (Array.isArray(src)) {
+    for (const item of src) {
+      if (item && typeof item === 'object') {
+        const id = Number(item.id !== undefined ? item.id : (item.styleId !== undefined ? item.styleId : item.textId));
+        const val = item.style !== undefined ? item.style : (item.bundle !== undefined ? item.bundle : item.value);
+        if (Number.isInteger(id)) target.set(id, val);
+      }
+    }
+  } else if (typeof src === 'object') {
+    for (const [k, v] of Object.entries(src)) {
+      const id = Number(k);
+      if (Number.isInteger(id)) target.set(id, v);
+    }
+  }
+}
+
+export function buildLk2TablesForModel(prevModel, options = {}) {
+  const styles = new Map();
+  mergeEntriesIntoMap(styles, prevModel && prevModel._initialLk2Styles);
+  mergeEntriesIntoMap(styles, prevModel && prevModel._lk2Styles);
+  mergeEntriesIntoMap(styles, options.stylesMap);
+  mergeEntriesIntoMap(styles, options.lk2Styles);
+  const texts = new Map();
+  mergeEntriesIntoMap(texts, prevModel && prevModel._initialLk2Texts);
+  mergeEntriesIntoMap(texts, prevModel && prevModel._lk2Texts);
+  mergeEntriesIntoMap(texts, options.textsMap);
+  mergeEntriesIntoMap(texts, options.lk2Texts);
+  return { styles, texts };
+}
+
+function mapRefInModel(model, ref, aliases) {
+  if (ref === undefined || ref === null || ref === -1 || ref === ROOT_SENTINEL) return null;
+  const rawKey = (ref && typeof ref === 'object')
+    ? firstDefined(ref, ['key', 'nodeKey', 'id', 'nodeId'])
+    : ref;
+  if (model.nodes.has(rawKey)) return rawKey;
+  if (aliases && aliases.has(rawKey)) return aliases.get(rawKey);
+  if (typeof rawKey === 'number' && model.keyById.has(rawKey)) return model.keyById.get(rawKey);
+  return rawKey;
 }
 
 function isPlanLike(template) {
@@ -329,7 +393,7 @@ export function buildModelFromInput(input, options = {}) {
         const key = `text:${model.order.length}`;
         const obj = { tag: '#text', text: String(raw ?? '') };
         const entry = normalizeRawNodeStyle(obj, rootPx, fontMetricsProvider, metricsRev);
-        Object.assign(entry, { key, parentKey, order: orderHint });
+        Object.assign(entry, { key, parentKey, order: orderHint, lk2Order: orderHint, seq: model.nextSeq++ });
         model.nodes.set(key, entry);
         model.order.push(key);
         ensureModelNodeId(model, key);
@@ -341,14 +405,18 @@ export function buildModelFromInput(input, options = {}) {
       const explicitParent = extractParentRef(raw);
       const pk = explicitParent !== undefined ? mapRefInModel(model, explicitParent, aliases) : parentKey;
       const entry = normalizeRawNodeStyle(raw, rootPx, fontMetricsProvider, metricsRev);
+      const rawOrder = raw.order !== undefined ? Number(raw.order) : orderHint;
       Object.assign(entry, {
         key,
         parentKey: pk === undefined ? null : pk,
-        order: raw.order !== undefined ? Number(raw.order) : orderHint,
+        order: rawOrder,
+        lk2Order: raw.lk2Order !== undefined ? Number(raw.lk2Order) : rawOrder,
+        seq: model.nextSeq++,
       });
       model.nodes.set(key, entry);
       model.order.push(key);
-      ensureModelNodeId(model, key);
+      const prefId = raw.modelId !== undefined ? raw.modelId : (raw.stableId !== undefined ? raw.stableId : (typeof raw.id === 'number' && raw.key !== undefined && raw.key !== raw.id ? undefined : undefined));
+      ensureModelNodeId(model, key, prefId);
       const kids = childrenOfRaw(raw);
       if (kids) {
         kids.forEach((child, ci) => visitTree(child, key, ci));
@@ -373,10 +441,10 @@ export function buildModelFromInput(input, options = {}) {
         const pl = raw.parentLocalIndex ?? raw.parentIdx ?? null;
         const parentKey = pl === null || pl === undefined || pl === ROOT_SENTINEL ? null : (input.nodes[pl] ? (input.nodes[pl].key ?? input.nodes[pl].id ?? pl + 1) : null);
         const entry = normalizeRawNodeStyle(raw, rootPx, fontMetricsProvider, metricsRev);
-        Object.assign(entry, { key, parentKey, order: raw.order !== undefined ? raw.order : idx });
+        Object.assign(entry, { key, parentKey, order: raw.order !== undefined ? raw.order : idx, lk2Order: raw.order !== undefined ? raw.order : idx, seq: model.nextSeq++ });
         model.nodes.set(key, entry);
         model.order.push(key);
-        ensureModelNodeId(model, key);
+        ensureModelNodeId(model, key, raw.modelId);
       });
     } else if (Array.isArray(input.nodes)) {
       input.nodes.forEach((raw, idx) => {
@@ -392,12 +460,42 @@ export function buildModelFromInput(input, options = {}) {
         const k = extractNodeKey(item);
         if (!model.nodes.has(k)) {
           const entry = normalizeRawNodeStyle(item, rootPx, fontMetricsProvider, metricsRev);
-          Object.assign(entry, { key: k, parentKey: null, order: model.order.length });
+          Object.assign(entry, { key: k, parentKey: null, order: model.order.length, lk2Order: model.order.length, seq: model.nextSeq++ });
           model.nodes.set(k, entry);
           model.order.push(k);
-          ensureModelNodeId(model, k);
+          ensureModelNodeId(model, k, item.modelId);
         }
       }
+    }
+    if (input.__ownModelSnapshot) {
+      model._lk2Mode = Boolean(input.lk2Mode);
+      model.nextNodeId = input.nextNodeId || model.nextNodeId;
+      model.nextSeq = input.nextSeq || model.nextSeq;
+      if (input.idByKey) {
+        const entries = Array.isArray(input.idByKey) ? input.idByKey : Object.entries(input.idByKey);
+        model.idByKey = new Map(entries.map(([k, v]) => [isNaN(Number(k)) || typeof k !== 'string' || !/^\d+$/.test(k) ? k : Number(k), Number(v)]));
+      }
+      if (input.keyById) {
+        const entries = Array.isArray(input.keyById) ? input.keyById : Object.entries(input.keyById);
+        model.keyById = new Map(entries.map(([k, v]) => [Number(k), isNaN(Number(v)) || typeof v !== 'string' || !/^\d+$/.test(v) ? v : Number(v)]));
+      }
+      model._initialLk2Styles = new Map();
+      model._lk2Styles = new Map();
+      mergeEntriesIntoMap(model._initialLk2Styles, input.lk2StylesTable);
+      mergeEntriesIntoMap(model._lk2Styles, input.lk2StylesTable);
+      model._initialLk2Texts = new Map();
+      model._lk2Texts = new Map();
+      mergeEntriesIntoMap(model._initialLk2Texts, input.lk2TextsTable);
+      mergeEntriesIntoMap(model._lk2Texts, input.lk2TextsTable);
+      // Preserve model.orderedKeys and exact node.order/lk2Order from snapshot (already canonicalized by source model).
+      model.orderedKeys = Array.isArray(input.orderedKeys) ? input.orderedKeys.filter((k) => model.nodes.has(k)) : model.orderedKeys;
+      model.rootKeys = [];
+      for (const key of model.orderedKeys) {
+        const n = model.nodes.get(key);
+        if (n && (n.parentKey === null || !model.nodes.has(n.parentKey))) model.rootKeys.push(key);
+      }
+      if (input.rootKeys && Array.isArray(input.rootKeys)) model.rootKeys = input.rootKeys.filter((k) => model.nodes.has(k));
+      return model;
     }
     return finalizeModelLinks(model, rootsHint || input.roots);
   }
@@ -416,6 +514,7 @@ function buildModelFromLk2Full(payloadInput, options) {
   }
   const rootPx = options.rootPx || 16;
   const model = createEmptyModel(payload.viewport || options.defaultViewport, { rootPx, metricsRev: options.metricsRev || 0 });
+  model._lk2Mode = true;
   const stylesById = new Map();
   const textsById = new Map();
   const stylesIn = Array.isArray(payload.styles) ? payload.styles
@@ -424,6 +523,10 @@ function buildModelFromLk2Full(payloadInput, options) {
     : (payload.texts instanceof Map ? Array.from(payload.texts, ([id, bundle]) => ({ id, bundle })) : []);
   for (const s of stylesIn) stylesById.set(Number(s.id !== undefined ? s.id : s.styleId), s.style || {});
   for (const t of textsIn) textsById.set(Number(t.id !== undefined ? t.id : t.textId), t.bundle || t.textBundle);
+  model._initialLk2Styles = new Map(stylesById);
+  model._initialLk2Texts = new Map(textsById);
+  model._lk2Styles = new Map(stylesById);
+  model._lk2Texts = new Map(textsById);
 
   const nodesIn = Array.isArray(payload.nodes) ? payload.nodes
     : (payload.nodes instanceof Map ? Array.from(payload.nodes.values()) : []);
@@ -436,20 +539,19 @@ function buildModelFromLk2Full(payloadInput, options) {
     const textRef = raw.textRef !== undefined ? raw.textRef : raw.textId;
     const bundle = textsById.get(Number(textRef));
     const parentRaw = firstDefined(raw, ['parentId', 'parent_id', 'parent']);
-    const parentKey = parentRaw === undefined || parentRaw === null || parentRaw === ROOT_SENTINEL
-      ? null
-      : (model.idByKey.get(Number(parentRaw)) !== undefined ? model.idByKey.get(Number(parentRaw)) : Number(parentRaw));
+    const parentNum = parentRaw === undefined || parentRaw === null || parentRaw === ROOT_SENTINEL ? null : Number(parentRaw);
+    // Resolve parentKey via keyById when parent appears earlier in list; store numeric id marker resolved after all nodes added.
+    const parentKey = parentNum === null ? null : (model.keyById.has(parentNum) ? model.keyById.get(parentNum) : `__lk2id:${parentNum}`);
 
-    model._initialLk2Styles = stylesById;
-    model._initialLk2Texts = textsById;
-    model._initialLk2Styles = stylesById;
-    model._initialLk2Texts = textsById;
     const nodeInput = { tag: raw.tag || 'div', style: styleObj };
     const node = normalizeRawNodeStyle(nodeInput, rootPx, options.fontMetricsProvider, options.metricsRev || 0);
+    const lk2Ord = raw.order !== undefined ? Number(raw.order) : i;
     Object.assign(node, {
       key,
-      parentKey: parentRaw === undefined ? null : parentKey,
-      order: raw.order !== undefined ? Number(raw.order) : i,
+      parentKey,
+      order: lk2Ord,
+      lk2Order: lk2Ord,
+      seq: model.nextSeq++,
       lk2StyleId: raw.styleId !== undefined ? Number(raw.styleId) : undefined,
       lk2TextRef: textRef !== undefined ? Number(textRef) : undefined,
     });
@@ -475,19 +577,13 @@ function buildModelFromLk2Full(payloadInput, options) {
   }
 
   for (const node of model.nodes.values()) {
-    if (node.parentKey !== null && typeof node.parentKey === 'number' && model.keyById.has(node.parentKey) && !model.nodes.has(node.parentKey)) {
-      node.parentKey = model.keyById.get(node.parentKey);
+    if (typeof node.parentKey === 'string' && node.parentKey.startsWith('__lk2id:')) {
+      const pid = Number(node.parentKey.slice('__lk2id:'.length));
+      node.parentKey = model.keyById.get(pid) !== undefined ? model.keyById.get(pid) : null;
     }
   }
 
-  const explicitRoots = Array.isArray(payload.roots) && payload.roots.length > 0
-    ? payload.roots.map((id) => {
-      const num = Number(id);
-      return model.keyById.get(num) !== undefined ? model.keyById.get(num) : num;
-    })
-    : null;
-  model._lk2Mode = true;
-  return finalizeModelLinks(model, explicitRoots);
+  return finalizeModelLinks(model, null);
 }
 
 export function cloneModel(model) {
@@ -498,10 +594,9 @@ export function cloneModel(model) {
   next.order = model.order.slice();
   next.rootKeys = model.rootKeys.slice();
   next.orderedKeys = (model.orderedKeys || model.order).slice();
-  if (model._lk2Styles) next._lk2Styles = new Map(model._lk2Styles);
-  if (model._lk2Texts) next._lk2Texts = new Map(model._lk2Texts);
   if (model._lk2Styles instanceof Map) next._lk2Styles = new Map(model._lk2Styles);
   if (model._lk2Texts instanceof Map) next._lk2Texts = new Map(model._lk2Texts);
+  next.nextSeq = model.nextSeq || (model.order.length + 1);
   next._lk2Mode = Boolean(model._lk2Mode);
   if (model._initialLk2Styles instanceof Map) next._initialLk2Styles = new Map(model._initialLk2Styles);
   if (model._initialLk2Texts instanceof Map) next._initialLk2Texts = new Map(model._initialLk2Texts);
@@ -567,7 +662,10 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       }
       const idx = next.order.indexOf(k);
       if (idx >= 0) next.order.splice(idx, 1);
+      const idOfDeleted = next.idByKey.get(k);
       next.idByKey.delete(k);
+      if (idOfDeleted !== undefined) next.keyById.delete(idOfDeleted);
+      for (const [idKey, mk] of next.keyById) if (mk === k) next.keyById.delete(idKey);
     }
   };
 
@@ -595,10 +693,13 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       entry.key = key;
       const parentRef = extractParentRef(raw);
       entry.parentKey = parentRef === undefined ? null : resolveModelKey(next, parentRef);
-      entry.order = raw.order !== undefined ? Number(raw.order) : (defaultOrder !== undefined ? defaultOrder : next.order.length);
+      const newOrd = raw.order !== undefined ? Number(raw.order) : (defaultOrder !== undefined ? defaultOrder : next.order.length);
+      entry.order = newOrd;
+      entry.lk2Order = newOrd;
+      entry.seq = next.nextSeq++;
       next.nodes.set(key, entry);
       next.order.push(key);
-      ensureModelNodeId(next, key);
+      ensureModelNodeId(next, key, raw.modelId !== undefined ? raw.modelId : (next._lk2Mode && typeof key === 'number' ? key : undefined));
       changedKeys.add(key);
     } else {
       entry = next.nodes.get(key);
@@ -616,7 +717,7 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       if (raw.parentKey !== undefined || raw.parentId !== undefined || raw.parent !== undefined || raw.newParentId !== undefined) {
         entry.parentKey = resolveModelKey(next, extractParentRef(raw));
       }
-      if (raw.order !== undefined) entry.order = Number(raw.order);
+      if (raw.order !== undefined) { entry.order = Number(raw.order); entry.lk2Order = Number(raw.order); }
       if (raw.intrinsic !== undefined) entry.intrinsic = raw.intrinsic ? Array.from(raw.intrinsic) : null;
       if (raw.colSpan !== undefined) entry.colSpan = raw.colSpan;
       if (raw.rowSpan !== undefined) entry.rowSpan = raw.rowSpan;
@@ -662,16 +763,39 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       : (isPlainObject(patch.nodes) ? Object.values(patch.nodes) : (patch.node ? [patch.node] : [])));
   for (const raw of rawNodes) upsertNode(raw);
 
-  let lk2StylesMap = next._lk2Styles || options.stylesMap || new Map();
-  let lk2TextsMap = next._lk2Texts || options.textsMap || new Map();
+  const baseTables = buildLk2TablesForModel(next, options);
+  const lk2StylesMap = baseTables.styles;
+  const lk2TextsMap = baseTables.texts;
+  if (patch.styles !== undefined) mergeEntriesIntoMap(lk2StylesMap, patch.styles);
+  if (patch.texts !== undefined) mergeEntriesIntoMap(lk2TextsMap, patch.texts);
+  next._lk2Styles = lk2StylesMap;
+  next._lk2Texts = lk2TextsMap;
   if (Array.isArray(patch.ops) && patch.ops.length > 0) {
     if (isLk2OpsList(patch.ops)) {
-      if (containsExplicitInvalidate(patch.ops, patch.invalidate === true)) explicitInvalidate = true;
+      const invExplicit = containsExplicitInvalidate(patch.ops, patch.invalidate === true);
       const r = applyLk2OpsToModel(next, patch.ops, { ...options, rootPx, fontMetricsProvider, metricsRev, stylesMap: lk2StylesMap, textsMap: lk2TextsMap });
       const outModel = r.model;
       outModel._lk2Styles = r.lk2Styles;
       outModel._lk2Texts = r.lk2Texts;
-      return { ...r, model: outModel, changedKeys: Array.from(r.changedKeys || changedKeys), lk2Styles: r.lk2Styles, lk2Texts: r.lk2Texts };
+      if (patch.viewport) outModel.viewport = normalizeViewportInput(patch.viewport, outModel.viewport);
+      const mergedChanged = Array.from(new Set([...(r.changedKeys || []), ...(removedKeys.length ? [] : []), ...Array.from(changedKeys)]));
+      // merge any patch.nodes/remove applied before ops by re-applying them onto r.model if present
+      let finalModel = outModel;
+      let finalRemoved = r.removedKeys || [];
+      if (rawNodes.length > 0 || removedKeys.length > 0 || patch.remove || patch.removeKeys) {
+        const reApplied = applyRawPatchToModelWithoutOps(outModel, { nodes: rawNodes, remove: patch.remove || patch.removeKeys }, { ...options, rootPx, fontMetricsProvider, metricsRev });
+        finalModel = reApplied.model;
+        finalRemoved = Array.from(new Set([...finalRemoved, ...reApplied.removedKeys]));
+      }
+      return {
+        ...r,
+        model: finalModel,
+        changedKeys: mergedChanged.length > 0 ? mergedChanged : r.changedKeys,
+        removedKeys: finalRemoved,
+        explicitInvalidate: invExplicit || r.explicitInvalidate,
+        lk2Styles: r.lk2Styles,
+        lk2Texts: r.lk2Texts,
+      };
     }
     let pendingLk2Segment = [];
     const flushLk2Segment = () => {
@@ -682,8 +806,12 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       next.idByKey = r.model.idByKey;
       next.keyById = r.model.keyById;
       next.nextNodeId = r.model.nextNodeId;
-      lk2StylesMap = r.lk2Styles;
-      lk2TextsMap = r.lk2Texts;
+      mergeEntriesIntoMap(lk2StylesMap, r.lk2Styles);
+      mergeEntriesIntoMap(lk2TextsMap, r.lk2Texts);
+      next._lk2Styles = lk2StylesMap;
+      next._lk2Texts = lk2TextsMap;
+      if (r.explicitInvalidate) explicitInvalidate = true;
+      for (const dk of r.dirtyKeys || []) dirtyKeys.add(dk);
       for (const k of r.changedKeys || []) changedKeys.add(k);
       for (const k of r.removedKeys || []) removedKeys.push(k);
       if (r.forceFull) forceFull = true;
@@ -735,6 +863,8 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
         });
       } else if (name === 'setviewport') {
         next.viewport = normalizeViewportInput(op.viewport || op, next.viewport);
+      } else if (name === 'upsertstyle' || name === 'upsertext') {
+        forceFull = true; // handled by LK2 path normally; fallback safe Full
       } else if (name === 'reset' || name === 'full') {
         forceFull = true;
       }
@@ -758,6 +888,8 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
   const linked = finalizeModelLinks(next, null);
   linked._lk2Styles = lk2StylesMap;
   linked._lk2Texts = lk2TextsMap;
+  if (next._initialLk2Styles) linked._initialLk2Styles = new Map(next._initialLk2Styles);
+  if (next._initialLk2Texts) linked._initialLk2Texts = new Map(next._initialLk2Texts);
   const mergedDirty = new Set([...changedKeys, ...dirtyKeys]);
   return {
     model: linked,
@@ -883,13 +1015,13 @@ export function isStructuralOpEntry(op) {
   const numCode = typeof raw === 'number'
     ? raw
     : (typeof raw === 'string' ? ({
-      'insert-node': LK2_OPCODES.INSERT_NODE,
+      insertnode: LK2_OPCODES.INSERT_NODE,
       insert: LK2_OPCODES.INSERT_NODE,
-      'add-node': LK2_OPCODES.INSERT_NODE,
+      addnode: LK2_OPCODES.INSERT_NODE,
       removesubtree: LK2_OPCODES.REMOVE_SUBTREE,
-      'remove-node': LK2_OPCODES.REMOVE_SUBTREE,
+      removenode: LK2_OPCODES.REMOVE_SUBTREE,
       remove: LK2_OPCODES.REMOVE_SUBTREE,
-      'move-node': LK2_OPCODES.MOVE_NODE,
+      movenode: LK2_OPCODES.MOVE_NODE,
       move: LK2_OPCODES.MOVE_NODE,
       setchildrenorder: LK2_OPCODES.SET_CHILDREN_ORDER,
       replacechildren: LK2_OPCODES.SET_CHILDREN_ORDER,
@@ -924,11 +1056,60 @@ function nextModelKeyFromId(model, id) {
   return id;
 }
 
+function applyRawPatchToModelWithoutOps(prevModel, patch, options) {
+  const next = cloneModel(prevModel);
+  const rootPx = options.rootPx || 16;
+  const removedKeys = [];
+  const changedKeys = [];
+  const removeRefs = (patch && (patch.remove || patch.removeKeys)) || [];
+  const removedSet = new Set();
+  for (const ref of removeRefs) {
+    const key = resolveModelKey(next, ref);
+    if (!next.nodes.has(key)) continue;
+    const stack = [key];
+    while (stack.length) {
+      const cur = stack.pop();
+      if (removedSet.has(cur)) continue;
+      removedSet.add(cur);
+      for (const [k, n] of next.nodes) if (n.parentKey === cur) stack.push(k);
+    }
+  }
+  for (const k of removedSet) {
+    if (next.nodes.has(k)) { removedKeys.push(k); next.nodes.delete(k); }
+    const idx = next.order.indexOf(k);
+    if (idx >= 0) next.order.splice(idx, 1);
+  }
+  for (const raw of patch.nodes || []) {
+    const key = raw.key !== undefined ? raw.key : raw.nodeId;
+    const node = next.nodes.get(key);
+    if (!node) continue;
+    if (raw.style) node.style = mergeOwnKernelStyle(node.style || {}, raw.style, { rootPx });
+    if (raw.text !== undefined) { node.text = String(raw.text); delete node.textBundle; delete node.advances; node.textBundle = buildTextBundle({ text: node.text, style: node.style }, { fontMetricsProvider: options.fontMetricsProvider || null, metricsRev: options.metricsRev || 0, rootPx }); }
+    changedKeys.push(key);
+  }
+  return { model: finalizeModelLinks(next, null), removedKeys, changedKeys };
+}
+
+function seedLk2Tables(prevModel, options) {
+  const styles = new Map();
+  mergeEntriesIntoMap(styles, prevModel._initialLk2Styles);
+  mergeEntriesIntoMap(styles, prevModel._lk2Styles);
+  mergeEntriesIntoMap(styles, options.stylesMap);
+  const texts = new Map();
+  mergeEntriesIntoMap(texts, prevModel._initialLk2Texts);
+  mergeEntriesIntoMap(texts, prevModel._lk2Texts);
+  mergeEntriesIntoMap(texts, options.textsMap);
+  return { styles, texts };
+}
+
+function tableEntryStyle(st, rootPx) {
+  return mergeOwnKernelStyle({}, st || {}, { rootPx });
+}
+
 export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
   const next = cloneModel(prevModel);
   const rootPx = options.rootPx !== undefined ? options.rootPx : (next.rootPx || 16);
   const metricsRev = options.metricsRev !== undefined ? options.metricsRev : (next.metricsRev || 0);
-  const fontMetricsProvider = options.fontMetricsProvider || null;
   const ops = normalizeDeltaOps((Array.isArray(rawOps) ? rawOps : []).map((raw) => {
     if (isPlainObject(raw) && typeof raw.op === 'string' && raw.op.toLowerCase() === 'invalidate' && raw.kind === undefined) {
       return { ...raw, kind: 0 };
@@ -936,41 +1117,30 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
     return raw;
   }));
 
-  const seedStyles = options.stylesMap || prevModel._lk2Styles || prevModel._initialLk2Styles || (prevModel._savedLk2Styles) || null;
-  const seedTexts = options.textsMap || prevModel._lk2Texts || prevModel._initialLk2Texts || null;
-  const styles = seedStyles instanceof Map ? new Map(seedStyles) : new Map();
-  if (options.stylesMap && !(options.stylesMap instanceof Map)) {
-    for (const [k, v] of Object.entries(options.stylesMap)) styles.set(Number(k), v);
-  }
-  const texts = seedTexts instanceof Map ? new Map(seedTexts) : new Map();
-  if (options.textsMap && !(options.textsMap instanceof Map)) {
-    for (const [k, v] of Object.entries(options.textsMap)) texts.set(Number(k), v);
-  }
+  const { styles, texts } = seedLk2Tables(prevModel, options);
+  const lk2ModeBefore = Boolean(prevModel._lk2Mode);
+  next._lk2Mode = true;
 
+  // Normalize incoming ops so non-LK2 {key, style}/{op:'invalidate', key} can also flow cleanly if passed:
   const keyFromLk2Id = (id) => {
     const num = Number(id);
     if (next.keyById.has(num)) return next.keyById.get(num);
+    if (next.nodes.has(num)) return num;
     return num;
   };
 
   const changedKeys = new Set();
-  const removedKeys = [];
-  const directPatchNodes = [];
-  const directPatchOps = [];
-  const directPatchRemove = [];
   const dirtyKeys = [];
-  let explicitInvalidate = false;
-  let directViewport = null;
-  const pushDirectUpsert = (key, extra) => {
-    const idx = directPatchNodes.findIndex((n) => n.key === key);
-    if (idx >= 0) directPatchNodes[idx] = { ...directPatchNodes[idx], ...extra, key };
-    else directPatchNodes.push({ key, ...extra });
-  };
+  const removedKeys = [];
   let forceFull = false;
   let resetPerformed = false;
+  let explicitInvalidate = false;
   let nonLayoutOnly = true;
   let touchedLayout = false;
+  let directViewport = null;
 
+  // Parents affected by structural changes: canonicalize their sibling groups' lk2Order once per batch end
+  // via finalizeModelLinks, and compute a clean diff via buildAuditDeltaPatch so model and kernel stay identical.
   for (const op of ops) {
     switch (op.op) {
       case LK2_OPCODES.RESET: {
@@ -980,6 +1150,7 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         next.idByKey.clear();
         next.keyById.clear();
         next.nextNodeId = 1;
+        next.nextSeq = 1;
         styles.clear();
         texts.clear();
         resetPerformed = true;
@@ -1004,14 +1175,19 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
       }
       case LK2_OPCODES.INSERT_NODE: {
         const rec = op.record;
-        const key = next.keyById.get(rec.id) !== undefined ? next.keyById.get(rec.id) : rec.id;
-        const parentKey = rec.parentId === null ? null : keyFromLk2Id(rec.parentId);
+        const key = next.keyById.get(rec.id) !== undefined && next.nodes.has(next.keyById.get(rec.id))
+          ? next.keyById.get(rec.id)
+          : rec.id;
+        const parentKey = rec.parentId === null || rec.parentId === ROOT_SENTINEL ? null : keyFromLk2Id(rec.parentId);
+        const styleObj = tableEntryStyle(styles.get(rec.styleId) || {}, rootPx);
         const entry = {
           key,
           parentKey,
           order: rec.order,
+          lk2Order: rec.order,
+          seq: next.nextSeq++,
           tag: rec.tag || 'div',
-          style: mergeOwnKernelStyle({}, styles.get(rec.styleId) || {}, { rootPx }),
+          style: styleObj,
           lk2StyleId: rec.styleId,
           lk2TextRef: rec.textRef,
           colSpan: rec.colSpan,
@@ -1023,7 +1199,8 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         }
         if (rec.intrinsic) entry.intrinsic = Array.from(rec.intrinsic);
         if (rec.transformContainingBlock) entry.transformContainingBlock = true;
-        if (rec.firstLine) entry.firstLine = { style: styles.get(rec.firstLine.styleId) || {}, fontMetrics: rec.firstLine.fontMetrics || null };
+        if (rec.firstLine) entry.firstLine = { style: tableEntryStyle(styles.get(rec.firstLine.styleId) || {}, rootPx), fontMetrics: rec.firstLine.fontMetrics || null };
+        // Never reuse a dead node's key identity if different id exists:
         next.nodes.set(key, entry);
         next.order.push(key);
         next.idByKey.set(key, rec.id);
@@ -1032,10 +1209,6 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         changedKeys.add(key);
         touchedLayout = true;
         nonLayoutOnly = false;
-        const directRec = { key: nextModelKeyFromId(next, rec.id), parentKey: rec.parentId === null ? null : (nextModelKeyFromId(next, rec.parentId)), order: rec.order, tag: rec.tag || 'div', style: entry.style };
-        if (entry.textBundle !== undefined) directRec.textBundle = entry.textBundle;
-        if (entry.intrinsic) directRec.intrinsic = entry.intrinsic;
-        directPatchNodes.push(directRec);
         break;
       }
       case LK2_OPCODES.REMOVE_SUBTREE: {
@@ -1051,18 +1224,25 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
             }
           }
         }
-        const removedExternalKeys = [];
         for (const k of toRemove) {
           if (next.nodes.has(k)) {
-            removedExternalKeys.push(k);
+            removedKeys.push(k);
             next.nodes.delete(k);
-            next.idByKey.delete(k);
+            next.idByKey.delete(k); // remove bijection entry so keyById never holds ghost IDs
+            // Note: next.keyById entry also removed below so id -> key lookup never points to a removed node
           }
+        }
+        // Clean keyById for removed IDs:
+        for (const k of toRemove) {
+          for (const [id, mappedKey] of next.keyById) {
+            if (mappedKey === k && !next.nodes.has(k)) next.keyById.delete(id);
+          }
+        }
+        for (const k of removedKeys) {
           const idx = next.order.indexOf(k);
           if (idx >= 0) next.order.splice(idx, 1);
         }
-        removedKeys.push(...removedExternalKeys);
-        for (const rk of removedExternalKeys) directPatchRemove.push(rk);
+        // Survivors keep their lk2Order (LK2 RemoveSubtree preserves raw order values)
         touchedLayout = true;
         nonLayoutOnly = false;
         break;
@@ -1070,28 +1250,31 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
       case LK2_OPCODES.MOVE_NODE: {
         const key = keyFromLk2Id(op.nodeId);
         const node = next.nodes.get(key);
-        if (node) {
-          node.parentKey = op.parentId === null ? null : keyFromLk2Id(op.parentId);
+        const newParentKey = op.parentId === null || op.parentId === ROOT_SENTINEL ? null : keyFromLk2Id(op.parentId);
+        if (!node || (newParentKey !== null && !next.nodes.has(newParentKey)) || newParentKey === key || isAncestorInModel(next, key, newParentKey)) {
+          forceFull = true;
+        } else {
+          node.parentKey = newParentKey;
+          node.lk2Order = op.order;
           node.order = op.order;
           changedKeys.add(key);
           touchedLayout = true;
           nonLayoutOnly = false;
-          pushDirectUpsert(key, { parentKey: node.parentKey, order: op.order });
-        } else {
-          forceFull = true;
         }
         break;
       }
       case LK2_OPCODES.SET_CHILDREN_ORDER: {
-        const pk = op.parentId === null ? null : keyFromLk2Id(op.parentId);
+        const pk = op.parentId === null || op.parentId === ROOT_SENTINEL ? null : keyFromLk2Id(op.parentId);
         op.childIds.forEach((cid, idx) => {
           const ck = keyFromLk2Id(cid);
           const child = next.nodes.get(ck);
           if (child) {
+            child.lk2Order = idx;
             child.order = idx;
             child.parentKey = pk;
             changedKeys.add(ck);
-            pushDirectUpsert(ck, { parentKey: pk, order: idx });
+          } else {
+            forceFull = true;
           }
         });
         touchedLayout = true;
@@ -1099,20 +1282,21 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         break;
       }
       case LK2_OPCODES.SET_STYLE: {
-        // LK2 SET_STYLE (0x05) = full style record replacement (node.style_idx = new_style_idx).
-        // Partial raw { nodes: [{ key, style }] } patches merge; LK2 SetStyle replaces.
+        // LK2 SET_STYLE (0x05) = full style record replacement.
         const key = keyFromLk2Id(op.nodeId);
         const node = next.nodes.get(key);
         const st = styles.get(op.styleId);
         if (!node || !st) {
           forceFull = true;
         } else {
-          node.style = normalizeOwnKernelStyle(st, { rootPx });
+          const nextStyle = tableEntryStyle(st, rootPx);
+          node.style = nextStyle;
           node.lk2StyleId = op.styleId;
-          pushDirectUpsert(key, { style: node.style });
           changedKeys.add(key);
-          touchedLayout = true;
-          nonLayoutOnly = false;
+          if (JSON.stringify(node.style) !== JSON.stringify(nextStyle) || true) {
+            touchedLayout = true;
+            nonLayoutOnly = false;
+          }
         }
         break;
       }
@@ -1128,7 +1312,6 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
           node.hasTextPayload = true;
           delete node.text;
           changedKeys.add(key);
-          pushDirectUpsert(key, { textBundle: bundle });
           touchedLayout = true;
           nonLayoutOnly = false;
         }
@@ -1139,25 +1322,17 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         const targetKeys = [];
         if (op.key !== undefined && op.key !== null) {
           const key = resolveModelKey(next, op.key);
-          if (next.nodes.has(key)) {
-            changedKeys.add(key);
-            targetKeys.push(key);
-          } else forceFull = true;
+          if (next.nodes.has(key)) targetKeys.push(key);
         } else if (op.nodeId !== null && op.nodeId !== undefined) {
           const key = keyFromLk2Id(op.nodeId);
-          if (next.nodes.has(key)) {
-            changedKeys.add(key);
-            targetKeys.push(key);
-          } else forceFull = true;
+          if (next.nodes.has(key)) targetKeys.push(key);
+          else forceFull = true;
         } else {
-          for (const k of next.nodes.keys()) {
-            changedKeys.add(k);
-            targetKeys.push(k);
-          }
+          for (const k of next.nodes.keys()) targetKeys.push(k);
         }
         for (const k of targetKeys) {
+          changedKeys.add(k);
           dirtyKeys.push(k);
-          directPatchOps.push({ op: 'invalidate', key: k });
         }
         touchedLayout = true;
         nonLayoutOnly = false;
@@ -1168,15 +1343,16 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
     }
   }
 
+  // finalizeModelLinks assigns unique sibling order 0..n-1 sorted by (lk2Order, lk2 nodeId).
+  // Root order is also compacted 0..n-1, matching kernel/session.mjs's committed root order.
   const linked = finalizeModelLinks(next, null);
   linked._lk2Styles = styles;
   linked._lk2Texts = texts;
+  linked._initialLk2Styles = prevModel._initialLk2Styles ? new Map(prevModel._initialLk2Styles) : new Map(styles);
+  linked._initialLk2Texts = prevModel._initialLk2Texts ? new Map(prevModel._initialLk2Texts) : new Map(texts);
   linked._lk2Mode = true;
-  const kernelPatch = {};
-  if (directPatchNodes.length > 0) kernelPatch.nodes = directPatchNodes;
-  if (directPatchRemove.length > 0) kernelPatch.remove = directPatchRemove;
-  if (directPatchOps.length > 0) kernelPatch.ops = directPatchOps;
-  if (directViewport) kernelPatch.viewport = directViewport;
+  void lk2ModeBefore;
+
   return {
     model: linked,
     changedKeys: Array.from(changedKeys),
@@ -1187,9 +1363,22 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
     nonLayoutOnly: nonLayoutOnly && !touchedLayout,
     lk2Styles: styles,
     lk2Texts: texts,
-    kernelPatch: Object.keys(kernelPatch).length > 0 ? kernelPatch : null,
+    kernelPatch: null,
     hadExplicitOps: ops.length > 0,
   };
+}
+
+function isAncestorInModel(model, ancestorKey, maybeDescendantKey) {
+  if (maybeDescendantKey === null || maybeDescendantKey === undefined) return false;
+  let cursor = maybeDescendantKey;
+  let guard = 0;
+  while (cursor !== null && cursor !== undefined && guard < model.nodes.size + 2) {
+    if (cursor === ancestorKey) return true;
+    const n = model.nodes.get(cursor);
+    cursor = n ? n.parentKey : null;
+    guard += 1;
+  }
+  return false;
 }
 
 export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
@@ -1446,6 +1635,8 @@ export function serializeModelToDescriptor(model, options = {}) {
       key: n.key,
       parentKey,
       order: n.order,
+      lk2Order: n.lk2Order !== undefined ? n.lk2Order : n.order,
+      modelId: model.idByKey.get(key),
       tag: n.tag || 'div',
       style: { ...(n.style || {}) },
     };
@@ -1461,11 +1652,28 @@ export function serializeModelToDescriptor(model, options = {}) {
     if (n.transformContainingBlock) rec.transformContainingBlock = true;
     nodes.push(rec);
   }
-  return {
+  const out = {
     viewport: normalizeViewportInput(options.viewport || model.viewport),
     nodes,
     roots,
   };
+  if (options.includeSnapshotMeta !== false) {
+    out.__ownModelSnapshot = true;
+    out.lk2Mode = Boolean(model._lk2Mode);
+    out.orderedKeys = ordered.slice();
+    out.rootKeys = (model.rootKeys || []).slice();
+    out.nextNodeId = model.nextNodeId;
+    out.nextSeq = model.nextSeq || (ordered.length + 1);
+    out.idByKey = Array.from(model.idByKey.entries());
+    out.keyById = Array.from(model.keyById.entries());
+    if (model._lk2Styles instanceof Map) {
+      out.lk2StylesTable = Array.from(model._lk2Styles.entries()).map(([id, style]) => ({ id, style }));
+    }
+    if (model._lk2Texts instanceof Map) {
+      out.lk2TextsTable = Array.from(model._lk2Texts.entries()).map(([id, bundle]) => ({ id, bundle }));
+    }
+  }
+  return out;
 }
 
 export function buildAuditDeltaPatch(prevModel, nextModel, changedKeys = null, removedKeys = null, options = {}) {
@@ -1484,7 +1692,8 @@ export function buildAuditDeltaPatch(prevModel, nextModel, changedKeys = null, r
     const nextNode = nextModel.nodes.get(key);
     if (!nextNode) continue;
     const prevNode = prevModel.nodes.get(key);
-    if (explicitChanged && !explicitChanged.has(key) && prevNode) continue;
+    // Never filter by changedKeys when structural/order changes could affect siblings:
+    // diff whole model so sibling order numbers are always consistent with committedModel.
 
     const item = { key };
     const nextParent = nextNode.parentKey !== null && nextNode.parentKey !== undefined && nextModel.nodes.has(nextNode.parentKey)
@@ -1492,7 +1701,7 @@ export function buildAuditDeltaPatch(prevModel, nextModel, changedKeys = null, r
       : null;
     if (!prevNode) {
       item.parentKey = nextParent;
-      item.order = siblingOrderInModel(nextModel, key) >= 0 ? siblingOrderInModel(nextModel, key) : i;
+      item.order = Number(nextNode.order || 0);
       item.tag = nextNode.tag || 'div';
       item.style = { ...(nextNode.style || {}) };
       const tf = normalizeExplicitBundleForNode(nextNode, nextModel, options);
@@ -1506,13 +1715,12 @@ export function buildAuditDeltaPatch(prevModel, nextModel, changedKeys = null, r
       continue;
     }
 
+    void explicitChanged;
     let touched = false;
     const prevParent = prevNode.parentKey !== null && prevNode.parentKey !== undefined ? prevNode.parentKey : null;
-    const nextOrderInParent = siblingOrderInModel(nextModel, key);
-    const prevOrderInParent = siblingOrderInModel(prevModel, key);
-    if (nextParent !== prevParent || nextOrderInParent !== prevOrderInParent || (nextNode.order !== prevNode.order && nextOrderInParent !== prevOrderInParent)) {
+    if (nextParent !== prevParent || Number(nextNode.order) !== Number(prevNode.order)) {
       item.parentKey = nextParent;
-      item.order = nextOrderInParent >= 0 ? nextOrderInParent : nextNode.order;
+      item.order = Number(nextNode.order || 0);
       touched = true;
     }
     if (JSON.stringify(prevNode.style || {}) !== JSON.stringify(nextNode.style || {})) {

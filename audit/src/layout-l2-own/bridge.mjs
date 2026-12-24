@@ -504,49 +504,43 @@ export function createOwnKernelLayoutBridge(options = {}) {
   }
 
   function rebuildEntryIndexMaps(entry, model, preferredNodeIds = null) {
-    const ordered = (model.orderedKeys || model.order).slice();
-    const nextNodeIds = [];
-    const nextKeyToId = new Map();
-    for (let i = 0; i < ordered.length; i += 1) {
-      const key = ordered[i];
-      let id = preferredNodeIds && preferredNodeIds[i] !== undefined ? preferredNodeIds[i] : undefined;
-      if (id === undefined) id = entry.keyToNodeId.get(key);
-      if (id === undefined) {
-        id = entry.nextLocalNodeId++;
-        while (nextNodeIds.includes(id)) id = entry.nextLocalNodeId++;
+    if (preferredNodeIds && preferredNodeIds.length === (model.orderedKeys || model.order).length) {
+      // Seed explicit preferred IDs into model.idByKey once if keys lack model IDs (e.g. external nodeIds spec).
+      for (let i = 0; i < (model.orderedKeys || model.order).length; i += 1) {
+        const k = (model.orderedKeys || model.order)[i];
+        const pid = preferredNodeIds[i];
+        if (pid !== undefined && Number.isInteger(Number(pid))) {
+          model.idByKey.set(k, Number(pid));
+          model.keyById.set(Number(pid), k);
+        }
       }
-      nextKeyToId.set(key, id);
-      nextNodeIds.push(id);
+      model.nextNodeId = Math.max(model.nextNodeId || 1, ...preferredNodeIds.map(Number).filter((n) => Number.isFinite(n)).map((n) => n + 1), 1);
     }
-    entry.orderedKeys = ordered;
-    entry.keyToNodeId = nextKeyToId;
-    entry.nodeIds = nextNodeIds;
-    entry.nodeCount = nextNodeIds.length;
-    entry.geometryTable.nodeIds = nextNodeIds.slice();
-    entry.geometryTable.localIndicesByKernelId = new Map(nextNodeIds.map((id, idx) => [id, idx]));
-    entry.kernelToLocal = new Map(nextNodeIds.map((id, idx) => [id, idx]));
-    entry.localToKernel = new Map(nextNodeIds.map((id, idx) => [idx, id]));
-    entry.nodeIdMapping = entry.localToKernel;
-    entry.nodeBaseId = nextNodeIds.length > 0 ? nextNodeIds[0] : null;
+    refreshEntryNodeListFromModel(entry, model);
   }
 
   function refreshEntryNodeListFromModel(entry, model) {
-    if (!entry.keyToNodeId) entry.keyToNodeId = new Map();
+    // Single source of truth: entry.orderedKeys and entry.nodeIds are derived from model.idByKey bijection.
+    // Surviving nodes NEVER get renumbered; their stable ID in model.idByKey never changes.
     const ordered = (model.orderedKeys || model.order).slice();
     const nextNodeIds = [];
     const nextKeyToId = new Map();
     for (const key of ordered) {
-      let id;
-      if (model._lk2Mode && model.idByKey && model.idByKey.get(key) !== undefined) {
-        id = model.idByKey.get(key);
-      } else {
-        id = entry.keyToNodeId.get(key);
-        if (id === undefined) id = entry.nextLocalNodeId++;
+      let id = model.idByKey ? model.idByKey.get(key) : undefined;
+      if (id === undefined) {
+        let candidate = entry.nextLocalNodeId || 1;
+        while (model.keyById && model.keyById.has(candidate)) candidate += 1;
+        id = candidate;
+        entry.nextLocalNodeId = candidate + 1;
+        if (!model.idByKey) model.idByKey = new Map();
+        if (!model.keyById) model.keyById = new Map();
+        model.idByKey.set(key, id);
+        model.keyById.set(id, key);
       }
-      entry.nextLocalNodeId = Math.max(entry.nextLocalNodeId, id + 1);
       nextKeyToId.set(key, id);
       nextNodeIds.push(id);
     }
+    entry.nextLocalNodeId = Math.max(entry.nextLocalNodeId || 1, model.nextNodeId || 1);
     entry.orderedKeys = ordered;
     entry.keyToNodeId = nextKeyToId;
     entry.nodeIds = nextNodeIds;
@@ -668,6 +662,8 @@ export function createOwnKernelLayoutBridge(options = {}) {
       const prevModel = entry.model;
       entry.committedModel = cloneModel(model);
       entry.model = cloneModel(model);
+      if (model._lk2Styles instanceof Map) entry.lk2Styles = new Map(model._lk2Styles);
+      if (model._lk2Texts instanceof Map) entry.lk2Texts = new Map(model._lk2Texts);
       entry.pendingModel = null;
       entry._stagedNextModel = null;
       entry.committedViewport = vp;
@@ -676,11 +672,17 @@ export function createOwnKernelLayoutBridge(options = {}) {
       entry.faulted = false;
       entry.lastFullError = null;
       entry.lastFullCause = cause;
+      entry.lastResult = null;
 
       refreshEntryNodeListFromModel(entry, model);
+      if (entry.schedulerRecord && Array.isArray(entry.schedulerRecord.nodeIds)) {
+        // Only align nodeIds on Full (node set may have changed structurally); do not touch rect arrays.
+        entry.schedulerRecord.nodeIds = entry.nodeIds.slice();
+      }
       if (!isFallback) metrics.attachFullCalls += 1;
 
       const soa = buildBridgeSoaFromKernel(entry, res, true);
+      entry.lastKernelSoA = res ? res.boxesSoA : null;
       syncEntryGeometry(entry, soa, true);
       const base = baseResultFields(entry, deltaMade, fullMade);
       return {
@@ -704,6 +706,7 @@ export function createOwnKernelLayoutBridge(options = {}) {
         soa,
         boxesSoA: soa,
         kernelSoA: res ? res.boxesSoA : undefined,
+        lastKernelSoA: res ? res.boxesSoA : undefined,
         response: res || undefined,
         previousModel: prevModel || null,
         ...geometryArrays(entry),
@@ -815,6 +818,8 @@ export function createOwnKernelLayoutBridge(options = {}) {
       refreshEntryNodeListFromModel(entry, nextModel);
       entry.committedModel = cloneModel(nextModel);
       entry.model = cloneModel(nextModel);
+      if (nextModel._lk2Styles instanceof Map) entry.lk2Styles = new Map(nextModel._lk2Styles);
+      if (nextModel._lk2Texts instanceof Map) entry.lk2Texts = new Map(nextModel._lk2Texts);
       entry.pendingModel = null;
       entry._stagedNextModel = null;
       entry.committedViewport = vp;
@@ -823,6 +828,7 @@ export function createOwnKernelLayoutBridge(options = {}) {
       metrics.deltaApplied += 1;
       const kind = res && res.kind === 'full' ? 'full' : 'delta';
       const soa = buildBridgeSoaFromKernel(entry, res, kind === 'full', { prevLiveIds, prevLiveKeys });
+      entry.lastKernelSoA = res ? res.boxesSoA : null;
       syncEntryGeometry(entry, soa, kind === 'full');
       const structureChanged = prevLiveNodeCount !== entry.nodeIds.length || !sameArray(prevLiveIds, entry.nodeIds);
       return {
@@ -844,6 +850,7 @@ export function createOwnKernelLayoutBridge(options = {}) {
         soa,
         boxesSoA: soa,
         kernelSoA: res ? res.boxesSoA : undefined,
+        lastKernelSoA: res ? res.boxesSoA : undefined,
         response: res || undefined,
         structureChanged,
         ...(structureChanged ? {} : geometryArrays(entry)),
@@ -903,8 +910,8 @@ export function createOwnKernelLayoutBridge(options = {}) {
       slotDefs: entry.slotDefs || [],
       instance: options2.instance || entry.handle || entry.instance || null,
       slotValues: options2.slotValues || entry.slotValues || undefined,
-      stylesMap: entry.lk2Styles,
-      textsMap: entry.lk2Texts,
+      stylesMap: entry.lk2Styles || (prevModel && prevModel._lk2Styles),
+      textsMap: entry.lk2Texts || (prevModel && prevModel._lk2Texts),
     };
 
     let nextModel;
@@ -928,7 +935,11 @@ export function createOwnKernelLayoutBridge(options = {}) {
       if (options2._precomputed.needsFullReason) needsFullReason = options2._precomputed.needsFullReason;
       if (options2._precomputed.kernelPatch || options2._precomputed.explicitInvalidate) {
         nextModel.viewport = vp;
-        const kPatch = Object.assign({}, options2._precomputed.kernelPatch || {});
+        const committedBase = entry.committedModel || prevModel;
+        const baseDiff = buildAuditDeltaPatch(committedBase, nextModel, null, null, { viewport: vp, fontMetricsProvider, metricsRev: getMetricsRev() });
+        const kPatch = Object.assign({}, baseDiff.patch);
+        if (nextModel._lk2Styles) entry.lk2Styles = new Map(nextModel._lk2Styles);
+        if (nextModel._lk2Texts) entry.lk2Texts = new Map(nextModel._lk2Texts);
         if (options2._precomputed.explicitInvalidate || options2.invalidate) {
           const rootKey = (nextModel.orderedKeys || nextModel.order || [])[0];
           kPatch.ops = (kPatch.ops || []).concat([{ op: 'invalidate', ...(rootKey !== undefined ? { key: rootKey } : {}) }]);
@@ -976,9 +987,9 @@ export function createOwnKernelLayoutBridge(options = {}) {
       dirtyKeys = r.dirtyKeys || null;
       removedKeys = r.removedKeys;
       if (r.explicitInvalidate) explicitInvalidate = true;
-      entry.lk2Styles = r.lk2Styles;
-      entry.lk2Texts = r.lk2Texts;
-      if (r.kernelPatch) directKernelPatch = r.kernelPatch;
+      entry.lk2Styles = new Map(r.lk2Styles || prevModel._lk2Styles || []);
+      entry.lk2Texts = new Map(r.lk2Texts || prevModel._lk2Texts || []);
+      directKernelPatch = null;
       if (opsList.some((o) => (typeof o.op === 'number' ? o.op : (String(o.op || '').toLowerCase() === 'invalidate' ? LK2_OPCODES.INVALIDATE : 0))) === LK2_OPCODES.INVALIDATE) {
         explicitInvalidate = true;
       }
@@ -1049,13 +1060,9 @@ export function createOwnKernelLayoutBridge(options = {}) {
 
     const kernelBaseModel = entry.committedModel || prevModel;
     const effectiveChangedKeys = kernelBaseModel === prevModel ? explicitChangedKeys : null;
-    const diff = directKernelPatch && !isStructuralInput(input) && Object.keys(directKernelPatch).length > 0
-      ? { patch: Object.assign({}, directKernelPatch), hasOps: Object.keys(directKernelPatch).length > 0 }
-      : buildAuditDeltaPatch(kernelBaseModel, nextModel, effectiveChangedKeys, removedKeys, { viewport: nextModel.viewport });
-    if (directKernelPatch && directKernelPatch.ops && diff.patch.ops === undefined && !containsExplicitInvalidate(directKernelPatch.ops)) {
-      diff.patch.ops = directKernelPatch.ops;
-      diff.hasOps = true;
-    }
+    void directKernelPatch;
+    void effectiveChangedKeys;
+    const diff = buildAuditDeltaPatch(kernelBaseModel, nextModel, null, removedKeys, { viewport: nextModel.viewport, fontMetricsProvider, metricsRev: getMetricsRev() });
 
     const kernelViewportChanged = vpChanged(prevKernelVp, nextModel.viewport) || vpChanged(kernelBaseModel.viewport, nextModel.viewport);
     if (kernelViewportChanged) diff.patch.viewport = normalizeViewportInput(nextModel.viewport);
@@ -1095,9 +1102,6 @@ export function createOwnKernelLayoutBridge(options = {}) {
     }
 
     const kernelPatch = Object.assign({}, diff.patch);
-    if (directKernelPatch && directKernelPatch.ops) {
-      kernelPatch.ops = (kernelPatch.ops || []).concat(directKernelPatch.ops.filter((o) => !isInvalidateOpLike(o)));
-    }
     if (explicitInvalidate || (fromScheduler && !diff.hasOps && !kernelViewportChanged)) {
       const ordered = nextModel.orderedKeys || nextModel.order;
       const targetKeys = dirtyKeys && dirtyKeys.length > 0
@@ -1297,6 +1301,8 @@ export function createOwnKernelLayoutBridge(options = {}) {
         templateId: spec.templateId !== undefined ? spec.templateId : (buildInput && buildInput.templateId) || (buildInput && buildInput.id),
         template: spec.template || spec.templateDescriptor || (templateInput && typeof templateInput === 'object' ? templateInput : null),
         templateInput: buildInput,
+        lk2Styles: null,
+        lk2Texts: null,
         slotDefs,
         slotValues: Object.assign({}, spec.slotValues || spec.initialSlotValues || {}),
         handle: spec.handle || (spec.instance && spec.instance.store ? spec.instance : null),
@@ -1376,30 +1382,12 @@ export function createOwnKernelLayoutBridge(options = {}) {
           }
         }
 
+        if (model._lk2Styles instanceof Map) entry.lk2Styles = new Map(model._lk2Styles);
+        if (model._lk2Texts instanceof Map) entry.lk2Texts = new Map(model._lk2Texts);
         entry.model = cloneModel(model);
         entry.committedModel = cloneModel(model);
         const initIds = entry.preferredInitialNodeIds || (spec.nodeIds && spec.nodeIds.length === model.nodes.size ? spec.nodeIds : null);
-        entry.nodeIds = [];
         rebuildEntryIndexMaps(entry, model, initIds);
-        if (model._lk2Mode && model.idByKey) {
-          entry.keyToNodeId = new Map(entry.orderedKeys.map((k) => [k, model.idByKey.get(k)]));
-          entry.nodeIds = entry.orderedKeys.map((k) => model.idByKey.get(k));
-          entry.geometryTable.nodeIds = entry.nodeIds.slice();
-          entry.geometryTable.localIndicesByKernelId = new Map(entry.nodeIds.map((id, i) => [id, i]));
-          entry.localToKernel = new Map(entry.nodeIds.map((id, i) => [i, id]));
-          entry.kernelToLocal = new Map(entry.nodeIds.map((id, i) => [id, i]));
-          entry.nodeBaseId = entry.nodeIds[0] || null;
-        } else if (!initIds) {
-          // Fill nodeIds 1..N for clean 1-based mapping by default.
-          const ids = Array.from({ length: model.nodes.size }, (_, i) => i + 1);
-          entry.keyToNodeId = new Map(entry.orderedKeys.map((k, i) => [k, ids[i]]));
-          entry.nodeIds = ids;
-          entry.geometryTable.nodeIds = ids.slice();
-          entry.geometryTable.localIndicesByKernelId = new Map(ids.map((id, i) => [id, i]));
-          entry.localToKernel = new Map(ids.map((id, i) => [i, id]));
-          entry.kernelToLocal = new Map(ids.map((id, i) => [id, i]));
-          entry.nodeBaseId = ids[0];
-        }
         entry.soa = createBridgeSoa(Math.max(64, model.nodes.size + 16));
 
         const summary = runKernelFull(entry, model, vp, spec.reason || 'mount-initial-full', false, { preserveNodeIds: true });
@@ -1557,10 +1545,7 @@ export function createOwnKernelLayoutBridge(options = {}) {
             ? buildModelFromInput(descSrc, { rootPx: entry.rootPx, viewport: vp, metricsRev: getMetricsRev(), fontMetricsProvider })
             : cloneModel(entry._stagedNextModel || entry.pendingModel || entry.model);
           model.viewport = vp;
-          if (record && Array.isArray(record.nodeIds) && record.nodeIds.length === model.nodes.size) {
-            rebuildEntryIndexMaps(entry, model, record.nodeIds);
-            if (entry.model) entry.nodeIds = Array.from(record.nodeIds);
-          }
+          // Keep model.idByKey stable IDs intact; do NOT overwrite with record.nodeIds (which M28 may store in a different order).
           entry.pendingModel = cloneModel(model);
           const hasExplicitCause = Boolean(ctx.cause || payload.cause || payload.fallback || ctx.fallback);
           const cause = ctx.cause || payload.cause || ctx.reason || payload.reason || 'sendFull';
@@ -1597,10 +1582,14 @@ export function createOwnKernelLayoutBridge(options = {}) {
           || (ctx.instanceId !== undefined && resolveEntry(ctx.instanceId))
           || (ctx.treeKey !== undefined && resolveEntry(ctx.treeKey))
           || (opts.defaultInstanceId !== undefined && resolveEntry(opts.defaultInstanceId))
-          || (instances.size === 1 ? firstLiveEntry() : null)
-          || firstLiveEntry();
+          || (instances.size === 1 ? firstLiveEntry() : null);
         if (!entry) {
-          return { ok: false, status: 1, needsFull: true, kind: 'delta', soa: null, boxesSoA: null, kernelSteps: 0, kernelDeltaCalls: metrics.kernelDeltaCalls, fullFallbacks: metrics.fullFallbacks, error: new Error('bridge.sendDelta: no mounted entry to route delta ops to') };
+          const liveCount = Array.from(instances.values()).filter((it) => !it.detached).length;
+          const ambErr = new Error(liveCount > 1
+            ? 'ambiguous multi-instance sendDelta without context/treeKey: pass { treeKey } or sessionAdapter: adapters.sessionAdapter or adapters.session.forInstance(instanceId)'
+            : 'bridge.sendDelta: no mounted entry to route delta ops to');
+          if (liveCount > 1) ambErr.code = 'AMBIGUOUS_INSTANCE_ROUTING';
+          throw ambErr;
         }
         return bridge.applyDelta(entry.instanceId, payload, { ...ctx, viewport: ctx.viewport || entry.viewport });
       }
@@ -1946,11 +1935,20 @@ export function createOwnKernelLayoutBridge(options = {}) {
       return null;
     },
 
-    schedulerBuildFullFn(record) {
+    schedulerBuildFullFn(record, info = {}) {
       const entry = record ? instances.get(record.instanceId) : null;
-      if (!entry) return record ? (record.treeDescriptor || {}) : {};
-      const model = entry._stagedNextModel || entry.pendingModel || entry.model;
-      return model ? serializeModelToDescriptor(model, { viewport: model.viewport }) : {};
+      if (!entry) return record ? (record.fullDescriptor || record.treeDescriptor || {}) : {};
+      const staged = entry._stagedNextModel || entry.pendingModel || entry.model;
+      const svp = info && info.scheduler && info.scheduler.viewport && info.scheduler.viewport.initialized
+        ? { width: info.scheduler.viewport.width, height: info.scheduler.viewport.height, dpr: info.scheduler.viewport.dpr || 1 }
+        : (info && info.viewport && info.viewport.width > 0 ? info.viewport : staged.viewport);
+      if (staged) {
+        const out = serializeModelToDescriptor(staged, { viewport: normalizeViewportInput(svp, staged.viewport) });
+        out.__fromSchedulerBuildFull = true;
+        // Preserve exact model.idByKey in entry before kernel mount:
+        return out;
+      }
+      return {};
     },
 
     createScheduler(deps = {}) {
@@ -2525,25 +2523,32 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
       }
     }
 
-    const opList = Array.isArray(payload) ? payload : (isPlainObject(payload) && Array.isArray(payload.ops) ? payload.ops : null);
-    if (opList && opList.length > 0) {
-      const idSet = new Set();
-      for (const op of opList) {
-        if (!op || typeof op !== 'object') continue;
-        if (typeof op.nodeId === 'number') idSet.add(op.nodeId);
-        if (op.record && typeof op.record.id === 'number') idSet.add(op.record.id);
-        if (Array.isArray(op.childIds)) for (const id of op.childIds) if (typeof id === 'number') idSet.add(id);
-      }
-      if (idSet.size > 0) {
-        for (const entry of bridge.instances.values()) {
-          if (entry.nodeIds && entry.nodeIds.some((id) => idSet.has(id))) return entry;
+    const liveEntries = [];
+    for (const entry of bridge.instances.values()) if (!entry.detached) liveEntries.push(entry);
+
+    if (liveEntries.length === 1) return liveEntries[0];
+
+    if (liveEntries.length > 1) {
+      const opList = Array.isArray(payload) ? payload : (isPlainObject(payload) && Array.isArray(payload.ops) ? payload.ops : null);
+      if (opList && opList.length > 0) {
+        const idSet = new Set();
+        for (const op of opList) {
+          if (!op || typeof op !== 'object') continue;
+          if (typeof op.nodeId === 'number') idSet.add(op.nodeId);
+          if (op.record && typeof op.record.id === 'number') idSet.add(op.record.id);
+          if (Array.isArray(op.childIds)) for (const id of op.childIds) if (typeof id === 'number') idSet.add(id);
+        }
+        if (idSet.size > 0) {
+          const matches = liveEntries.filter((entry) => entry.nodeIds && entry.nodeIds.some((id) => idSet.has(id)));
+          if (matches.length === 1) return matches[0];
         }
       }
+      // Ambiguous multi-instance without context/treeKey: refuse to guess and never corrupt another tree.
+      const err = new Error('ambiguous multi-instance sendDelta/sendFull without context: pass sessionAdapter: adapters.sessionAdapter, buildDeltaFn, or adapters.session.forInstance(instanceId)');
+      err.code = 'AMBIGUOUS_INSTANCE_ROUTING';
+      throw err;
     }
 
-    if (bridge.instances.size === 1) {
-      for (const entry of bridge.instances.values()) return entry;
-    }
     return null;
   }
 
@@ -2640,8 +2645,14 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
     const prevRecordNodeIds = record && Array.isArray(record.nodeIds) ? record.nodeIds.slice() : [];
     const sameNodesAsRecord = prevRecordNodeIds.length === entryIds.length && prevRecordNodeIds.every((v, i) => v === entryIds[i]);
 
-    // If delta changed node set/order, must commit via fullSnapshot so M28 rebuilds relativeRects from full snapshot.
+    // If delta changed node set/order, commit via fullSnapshot so M28 rebuilds relativeRects from full snapshot.
     const forceFullSnapshotCommit = Boolean(res.structureChanged) || (!fromFull && !sameNodesAsRecord && res.kind !== 'reused');
+    if (record && sameNodesAsRecord === false && !forceFullSnapshotCommit) {
+      record.nodeIds = entryIds.slice();
+    } else if (record) {
+      // Keep record.nodeIds pointing to the same stable IDs in the exact current order.
+      record.nodeIds = entryIds.slice();
+    }
 
     if (isFullSnapshot || forceFullSnapshotCommit) {
       const finalFull = isFullSnapshot || forceFullSnapshotCommit;
@@ -2749,7 +2760,35 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
     const viewport = viewportFor(entry, ctx.scheduler, ctx);
 
     if (!entry) {
-      return bridge.sendDelta(ops, { ...ctx, viewport });
+      // Unmounted M28 instance (e.g. registerInstance({ fullDescriptor }) without prior bridge.mount) has treeKey/instanceId on ctx.record.
+      if (ctx.record) {
+        if (ctx.record.instanceId !== undefined) {
+          const byId = bridge.instances.get(ctx.record.instanceId);
+          if (byId) return executeSchedulerDelta(byId, ops, ctx, viewport);
+        }
+        const fullSource = (ctx.record.fullDescriptor && typeof ctx.record.fullDescriptor === 'object' ? ctx.record.fullDescriptor : null)
+          || (ctx.record.treeDescriptor && typeof ctx.record.treeDescriptor === 'object' ? ctx.record.treeDescriptor : null);
+        if (fullSource && ctx.record.treeKey !== undefined) {
+          try {
+            bridge.mount(ctx.record.instanceId, fullSource, { treeKey: ctx.record.treeKey, viewport, originX: ctx.record.originX || 0, originY: ctx.record.originY || 0, registerInScheduler: false });
+            const mounted = bridge.instances.get(ctx.record.instanceId);
+            if (mounted) mounted.schedulerRecord = ctx.record;
+            // Apply the current ops on top of the freshly mounted model:
+            return executeSchedulerDelta(mounted, ops, ctx, viewport);
+          } catch (mErr) {
+            return { status: 2, ok: false, needsFull: true, kind: 'delta', error: mErr };
+          }
+        }
+      }
+      try {
+        return bridge.sendDelta(ops, { ...ctx, viewport });
+      } catch (err) {
+        if (err && err.code === 'AMBIGUOUS_INSTANCE_ROUTING') {
+          // Explicit needsFull signal to M28 rather than mutating an arbitrary tree.
+          return { status: 1, ok: false, needsFull: true, kind: 'delta', healed: false, fullSnapshot: false, kernelSteps: 0, error: err, code: err.code };
+        }
+        throw err;
+      }
     }
 
     if (entry._stagedKernelPatch && entry._stagedNextModel) {
@@ -2821,12 +2860,15 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
       const descModel = entry._stagedNextModel || entry.pendingModel || entry.model;
       entry._stagedNextModel = null;
 
-      // Keep entry.nodeIds aligned with record.nodeIds if M28 was given explicit nodeIds and lengths match model size.
-      const hasDescNodes = hasUsableDescPayload(desc);
+      // Prefer the live staged model snapshot (contains latest applied patches and exact model.idByKey).
+      // External explicit callers who pass a brand-new template (not from scheduler _buildFullDescriptor) use their desc.
+      const isSchedulerDescriptor = desc && desc.__ownModelSnapshot === true;
+      const callerExplicitNewTree = Boolean(desc && !isSchedulerDescriptor && (desc.skeleton || desc.root || desc.tree || (desc.templateId && !desc.__fromM28Descriptor)) && !ctx.fromSchedulerBuildFull);
+      void callerExplicitNewTree;
       const modelDesc = descModel ? serializeModelToDescriptor(descModel, { viewport }) : null;
-      const bodyToSend = hasDescNodes
-        ? { ...(desc.descriptor || desc), viewport, instanceId: entry.instanceId }
-        : (modelDesc ? { ...modelDesc, viewport, instanceId: entry.instanceId } : { viewport, instanceId: entry.instanceId });
+      const bodyToSend = modelDesc
+        ? { ...modelDesc, viewport, instanceId: entry.instanceId }
+        : { ...(desc.descriptor || desc || {}), viewport, instanceId: entry.instanceId };
       // Reset entry.needsFullPending before M28 fallback Full so runKernelFull attempts fresh mountTree once.
       if (ctx.cause && (String(ctx.cause).startsWith("delta-") || String(ctx.cause).startsWith("build-delta"))) {
         entry.needsFullPending = false;
@@ -2951,17 +2993,65 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
   // Simple-mode session proxy: M28 simple adapter calls session.sendDelta(ops) / session.sendFull(desc)
   // WITHOUT passing context (and _buildFullDescriptor wraps base with instanceId). To route precisely in simple mode,
   // buildDeltaFn/buildFullFn below also tag envelopes with treeKey/instanceId (non-enumerable so LK2 op checks ignore them).
+  function isAmbiguityError(err) {
+    return Boolean(err && err.code === 'AMBIGUOUS_INSTANCE_ROUTING');
+  }
+
+  function ambiguousFailure(err, kind) {
+    return {
+      status: 2,
+      ok: false,
+      kind: kind || 'delta',
+      healed: false,
+      fullSnapshot: false,
+      needsFull: true,
+      fallback: false,
+      kernelSteps: 0,
+      error: err,
+      code: err && err.code ? err.code : 'AMBIGUOUS_INSTANCE_ROUTING',
+    };
+  }
+
   const simpleSessionProxy = {
     __isOwnKernelSimpleSession: true,
     sendFull(descriptor, context) {
-      return sendFull(descriptor, context);
+      try {
+        return sendFull(descriptor, context);
+      } catch (err) {
+        if (isAmbiguityError(err)) return ambiguousFailure(err, 'full');
+        throw err;
+      }
     },
     sendDelta(ops, context) {
-      return sendDelta(ops, context);
+      try {
+        return sendDelta(ops, context);
+      } catch (err) {
+        if (isAmbiguityError(err)) return ambiguousFailure(err, 'delta');
+        throw err;
+      }
     },
+    // Bind a simple-mode session to one specific instance/treeKey for M28 single-tree routing.
+    forInstance(instanceIdOrTreeKey) {
+      const target = bridge.instances.get(instanceIdOrTreeKey)
+        || Array.from(bridge.instances.values()).find((e) => e.treeKey === instanceIdOrTreeKey);
+      if (!target) throw new Error(`adapters.session.forInstance: unknown instanceId/treeKey ${String(instanceIdOrTreeKey)}`);
+      const treeKey = target.treeKey;
+      return {
+        sendFull(descriptor) {
+          const desc = isPlainObject(descriptor) ? { ...descriptor, treeKey, instanceId: target.instanceId } : { treeKey, descriptor };
+          return sendFull(desc, { instanceId: target.instanceId, treeKey });
+        },
+        sendDelta(ops) {
+          return sendDelta(ops, { instanceId: target.instanceId, treeKey });
+        },
+      };
+    },
+    bindSession(instanceIdOrTreeKey) { return this.forInstance(instanceIdOrTreeKey); },
   };
 
   function simpleAwareBuildDeltaFn(record, info = {}) {
+    const entry = record ? bridge.instances.get(record.instanceId) : null;
+    if (record && entry && record.treeKey === undefined) record.treeKey = entry.treeKey;
     const out = bridge.schedulerBuildDeltaFn(record, info);
     if (Array.isArray(out)) {
       Object.defineProperty(out, '__ownTreeKey', { value: record.treeKey, enumerable: false, configurable: true });
