@@ -1,0 +1,247 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  CASE_IDS,
+  DEFAULT_CASES_ROOT,
+  DEFAULT_REPO_ROOT,
+  parseArgs,
+  validateOutDir,
+  computeDivergences,
+  renderMarkdownReport,
+  resolveStaticRequest,
+} from '../../tools/repro/run-divergence-cases.mjs';
+import { decodePng, samplePngRegion, makePngRgba } from '../../tools/repro/png-probe.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const auditRoot = path.resolve(here, '..', '..');
+
+test('parseArgs 纯函数解析参数且不进入浏览器分支', () => {
+  const def = parseArgs([]);
+  assert.equal(def.mode, 'chrome-only');
+  assert.ok(def.out.endsWith(path.join('audit', 'out', 'divergence-repro')));
+
+  const parsed = parseArgs([
+    '--mode', 'both',
+    '--chrome', '/usr/bin/chromium',
+    '--typora-root=/opt/typora',
+    '--out', path.join(auditRoot, 'out', 'custom-run'),
+    '--typora-runtime', '/tmp/rt.js',
+    '--timeout', '12345',
+    '--viewport', '800x600',
+    '--case', '01-dataset-delete-property,05-innerhtml-parser',
+  ]);
+  assert.equal(parsed.mode, 'both');
+  assert.equal(parsed.chrome, '/usr/bin/chromium');
+  assert.equal(parsed.typoraRoot, '/opt/typora');
+  assert.equal(parsed.typoRuntime, '/tmp/rt.js');
+  assert.equal(parsed.timeoutMs, 12345);
+  assert.equal(parsed.viewportWidth, 800);
+  assert.equal(parsed.viewportHeight, 600);
+  assert.deepEqual(parsed.caseFilter, ['01-dataset-delete-property', '05-innerhtml-parser']);
+
+  assert.equal(parseArgs(['--chrome']).chrome, 'auto');
+  assert.equal(parseArgs(['--mode', 'typora']).mode, 'both');
+  assert.equal(parseArgs(['--shim-inject']).mode, 'audit-shim');
+
+  assert.throws(() => parseArgs(['--mode', 'bogus']), /未知 --mode/);
+  assert.throws(() => parseArgs(['--out']), /需要一个值/);
+  assert.throws(() => parseArgs(['--unknown-flag']), /未知参数/);
+  assert.throws(() => parseArgs(['positional']), /未知位置参数/);
+});
+
+test('validateOutDir 拒绝仓库外路径、cases 目录、typora 目录及源码目录', () => {
+  const opts = {
+    repoRoot: DEFAULT_REPO_ROOT,
+    casesRoot: DEFAULT_CASES_ROOT,
+    typoraRoot: path.join(DEFAULT_REPO_ROOT, 'typora-wt-audit'),
+  };
+  const good = path.join(auditRoot, 'out', 'divergence-unit-safe');
+  assert.equal(validateOutDir(good, opts), path.resolve(good));
+
+  const badPaths = [
+    path.resolve(DEFAULT_REPO_ROOT, '..', 'escape-outside-repo'),
+    DEFAULT_REPO_ROOT,
+    DEFAULT_CASES_ROOT,
+    path.join(DEFAULT_CASES_ROOT, '01-dataset-delete-property', 'out'),
+    path.join(opts.typoraRoot, 'out', 'fixture'),
+    path.join(auditRoot, 'src', 'repro-out'),
+    path.join(auditRoot, 'docs', 'repro-out'),
+    path.join(DEFAULT_REPO_ROOT, '.git', 'repro-out'),
+    path.join(auditRoot, 'out', '..', 'src'),
+    '',
+  ];
+  for (const bad of badPaths) {
+    assert.throws(() => validateOutDir(bad, opts), (err) => err && err.code === 'ERR_INVALID_OUT_DIR', `应拒绝路径: ${bad}`);
+  }
+  assert.throws(() => validateOutDir(path.join(auditRoot, 'cases'), { ...opts, casesRoot: path.join(auditRoot, 'cases') }), (err) => err && err.code === 'ERR_INVALID_OUT_DIR');
+  assert.doesNotThrow(() => validateOutDir(path.join(auditRoot, 'out'), opts), 'out 本身作为夹具目录的父级目录是合法隔离目录');
+});
+
+test('computeDivergences 严格按 chromePass && !typoPass 判定 confirmed divergence，区分 both-fail / chrome-fail-only', () => {
+  const chromeReport = {
+    cases: [
+      {
+        caseId: 'case-a',
+        checks: [
+          { id: 'c1', claim: 'c1', expected: 1, actual: 1, pass: true },
+          { id: 'c2', claim: 'c2', expected: 2, actual: 2, pass: true },
+          { id: 'c3', claim: 'c3', expected: 3, actual: 99, pass: false },
+          { id: 'c4', claim: 'c4', expected: 4, actual: 4, pass: true },
+          { id: 'c5', claim: 'c5', expected: 5, actual: 5, pass: true },
+          { id: 'c7', claim: 'c7', expected: 7, actual: 7, pass: true },
+        ],
+        externalChecks: [
+          { id: 'ext1', claim: 'ext1', expected: true, actual: true, pass: true },
+        ],
+      },
+    ],
+  };
+  const typoReport = {
+    cases: [
+      {
+        caseId: 'case-a',
+        checks: [
+          { id: 'c1', claim: 'c1', expected: 1, actual: 'wrong', pass: false },
+          { id: 'c2', claim: 'c2', expected: 2, actual: 2, pass: true },
+          { id: 'c3', claim: 'c3', expected: 3, actual: 88, pass: false },
+          { id: 'c4', claim: 'c4', expected: 4, actual: 9, pass: false },
+          { id: 'c7', claim: 'c7', expected: 7, actual: 70, pass: false },
+          { id: 'c6', claim: 'typo-only', expected: 1, actual: 1, pass: true },
+        ],
+        externalChecks: [
+          { id: 'ext1', claim: 'ext1', expected: true, actual: false, pass: false },
+        ],
+      },
+    ],
+  };
+  const cmp = computeDivergences(chromeReport, typoReport);
+  const byId = new Map(cmp.comparisons.map((r) => [`${r.caseId}:${r.id}`, r]));
+
+  assert.equal(byId.get('case-a:c1').divergence, true);
+  assert.equal(byId.get('case-a:c1').status, 'divergence');
+  assert.equal(byId.get('case-a:c2').divergence, false);
+  assert.equal(byId.get('case-a:c2').bothPass, true);
+  assert.equal(byId.get('case-a:c3').divergence, false, 'Chrome 也 fail 的项不算 confirmed divergence');
+  assert.equal(byId.get('case-a:c3').bothFail, true);
+  assert.equal(byId.get('case-a:c4').divergence, true);
+  assert.equal(byId.get('case-a:c4').missingInTypo, false);
+  assert.equal(byId.get('case-a:c4').status, 'divergence');
+  assert.equal(byId.get('case-a:ext1').divergence, true, 'externalChecks 也按同一公式评估');
+  assert.equal(byId.get('case-a:c5').status, 'missing-in-typo');
+  assert.equal(byId.get('case-a:c5').divergence, true);
+
+  assert.equal(cmp.summary.divergenceCount, 5);
+  assert.equal(cmp.summary.invalidChromeFailCount, 1, '仅统计 chrome 存在且 fail 的 check（typo-only 的 c6 与缺失项不重复计入）');
+  assert.deepEqual(cmp.summary.chromeExpectedPassViolations, ['case-a:c3']);
+
+  const arrayInput = computeDivergences([{ caseId: 'x', checks: [{ id: 'k', pass: true }] }], [{ caseId: 'x', checks: [{ id: 'k', pass: false }] }]);
+  assert.equal(arrayInput.summary.divergenceCount, 1);
+});
+
+test('renderMarkdownReport 输出每案对比表与 divergence 列', () => {
+  const cmpInputChrome = { cases: [{ caseId: CASE_IDS[0], checks: [{ id: 'd1', claim: 'delete works | ok', expected: null, actual: null, pass: true }] }] };
+  const cmpInputTypo = { cases: [{ caseId: CASE_IDS[0], checks: [{ id: 'd1', claim: 'delete works | ok', expected: null, actual: '1', pass: false }] }] };
+  const report = { mode: 'both', generatedAt: '2026-12-24T00:00:00.000Z', chrome: cmpInputChrome, typo: cmpInputTypo };
+  const md = renderMarkdownReport(report);
+  assert.ok(md.includes('# Baseline divergences report'));
+  assert.ok(md.includes(CASE_IDS[0]));
+  assert.ok(md.includes('| check id | origin | claim | chromePass | typoPass | divergence |'));
+  assert.ok(md.includes('| true | false | **true** | divergence |'));
+  assert.ok(!md.includes('claim | delete works | ok'), '竖线需转义');
+});
+
+test('resolveStaticRequest 映射挂载目录并拒绝目录穿越', () => {
+  const mounts = [
+    { prefix: '/__cases__', root: DEFAULT_CASES_ROOT },
+    { prefix: '/__typora__', root: path.join(DEFAULT_REPO_ROOT, 'typora-wt-audit') },
+  ];
+  const ok = resolveStaticRequest('/__cases__/01-dataset-delete-property/index.html', mounts);
+  assert.ok(ok && ok.filePath.endsWith(path.join('01-dataset-delete-property', 'index.html')));
+  const dirIndex = resolveStaticRequest('/__cases__/02-filter-drop-shadow/', mounts);
+  assert.ok(dirIndex && dirIndex.filePath.endsWith('index.html'));
+  assert.equal(resolveStaticRequest('/__cases__/../../package.json', mounts), null);
+  assert.equal(resolveStaticRequest('/__cases__/%2e%2e%2f%2e%2e%2fpackage.json', mounts), null);
+  assert.equal(resolveStaticRequest('/outside/anything.html', mounts), null);
+});
+
+test('png-probe 编解码往返与 ROI 采样正确（纯 Node zlib）', () => {
+  for (const filterType of [0, 1, 2, 3, 4]) {
+    const buf = makePngRgba(8, 6, (x, y) => {
+      if (x >= 4 && y >= 2) return [20, 30, 40, 255];
+      return [255, 255, 255, 255];
+    }, filterType);
+    const decoded = decodePng(buf);
+    assert.equal(decoded.width, 8);
+    assert.equal(decoded.height, 6);
+    assert.equal(decoded.pixels.length, 8 * 6 * 4);
+    for (let y = 0; y < 6; y += 1) {
+      for (let x = 0; x < 8; x += 1) {
+        const idx = (y * 8 + x) * 4;
+        const expectedR = x >= 4 && y >= 2 ? 20 : 255;
+        assert.equal(decoded.pixels[idx], expectedR, `filterType=${filterType} 像素 (${x},${y})`);
+      }
+    }
+    const stat = samplePngRegion(decoded, { x: 4, y: 2, width: 4, height: 4 });
+    assert.equal(stat.pixelCount, 16);
+    assert.equal(stat.darkPixelCount, 16);
+    assert.deepEqual(stat.meanRgb, [20, 30, 40]);
+    const whiteStat = samplePngRegion(decoded, { x: 0, y: 0, width: 4, height: 2 });
+    assert.equal(whiteStat.darkPixelCount, 0);
+    assert.equal(whiteStat.nonWhitePixelCount, 0);
+  }
+});
+
+test('run-divergence-cases.mjs 直接 import 不执行浏览器主流程（CLI 守卫有效）', () => {
+  const script = path.join(auditRoot, 'tools', 'repro', 'run-divergence-cases.mjs');
+  const url = pathToFileURL(script).href;
+  const probe = [
+    `import(${JSON.stringify(url)}).then((m) => {`,
+    '  const out = m.computeDivergences([], []);',
+    '  process.stdout.write(JSON.stringify({ imported: true, divergenceCount: out.summary.divergenceCount }));',
+    '}).catch((e) => { process.stderr.write(String(e)); process.exit(1); });',
+  ].join('\n');
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', timeout: 10000 });
+  assert.equal(r.status, 0, `子进程 import 失败: ${r.stderr}`);
+  const parsed = JSON.parse(r.stdout.trim());
+  assert.equal(parsed.imported, true);
+  assert.equal(parsed.divergenceCount, 0);
+});
+
+test('外部只读基线核对（存在 typora-wt-audit 时校验关键行号锚点，不存在则 skip）', (t) => {
+  let mainRoot = DEFAULT_REPO_ROOT;
+  try {
+    const r = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8', timeout: 5000 });
+    if (r.status === 0 && r.stdout.trim()) mainRoot = path.dirname(path.resolve(r.stdout.trim()));
+  } catch { /* ignore */ }
+  const candidates = [process.env.AUDIT_TYPORA_ROOT, path.join(mainRoot, 'typora-wt-audit'), path.join(DEFAULT_REPO_ROOT, 'typora-wt-audit')].filter(Boolean);
+  const root = candidates.find((dir) => fs.existsSync(path.join(dir, 'compat', 'src', 'ui', 'tree.js')));
+  if (!root) {
+    t.skip('typora-wt-audit 基线目录不存在，跳过只读行号核对');
+    return;
+  }
+  const tree = fs.readFileSync(path.join(root, 'compat', 'src', 'ui', 'tree.js'), 'utf8');
+  const scene = fs.readFileSync(path.join(root, 'src', 'page', 'scene.js'), 'utf8');
+  const boot = fs.readFileSync(path.join(root, 'src', 'page', 'boot.js'), 'utf8');
+  const rustBackend = fs.readFileSync(path.join(root, 'src', 'layout', 'rust-backend.js'), 'utf8');
+
+  const datasetIdx = tree.indexOf('  get dataset() {');
+  assert.ok(datasetIdx > 0, '基线 tree.js 有 dataset getter');
+  const datasetBlock = tree.slice(datasetIdx, datasetIdx + 1200);
+  assert.ok(!datasetBlock.includes('deleteProperty'), '基线 dataset Proxy 确无 deleteProperty trap');
+
+  const shadowIdx = scene.indexOf('shadow.match(/-?\\d+');
+  assert.ok(shadowIdx > 0, '基线 scene.js buildRun 用数字正则抽 boxShadow margin');
+
+  assert.ok(boot.includes('let v2TemplateWarmController = null;'), '基线 boot.js 有恒 null 的 v2TemplateWarmController');
+  const styleKeysIdx = rustBackend.indexOf('const STYLE_KEYS = [');
+  const styleKeysBlock = rustBackend.slice(styleKeysIdx, rustBackend.indexOf('];', styleKeysIdx));
+  assert.ok(!styleKeysBlock.includes("'wordSpacing'"), '基线 STYLE_KEYS 确实不含 wordSpacing');
+  assert.ok(!styleKeysBlock.includes("'fontStretch'"), '基线 STYLE_KEYS 确实不含 fontStretch');
+
+  void os;
+});
