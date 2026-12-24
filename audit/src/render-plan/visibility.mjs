@@ -1,6 +1,9 @@
 // Conservative viewport culling. Items whose bounds cannot be proven outside the
 // viewport (missing/invalid rect) stay visible; culled items keep their logical slot ids.
 
+export const CULL_MARGIN = 96;
+export const DEFAULT_CULL_MARGIN = CULL_MARGIN;
+
 function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
 }
@@ -8,9 +11,9 @@ function isFiniteNumber(value) {
 function readRectParts(input, label) {
   if (Array.isArray(input) || ArrayBuffer.isView(input)) {
     if (input.length !== 4) throw new RangeError(`${label}: rect array must have length 4`);
-    const [a, b, c, d] = input;
-    if (![a, b, c, d].every(isFiniteNumber)) throw new RangeError(`${label}: rect values must be finite numbers`);
-    return [a, b, c, d];
+    const [x, y, w, h] = input;
+    if (![x, y, w, h].every(isFiniteNumber)) throw new RangeError(`${label}: rect values must be finite numbers`);
+    return [x, y, x + w, y + h];
   }
   if (input && typeof input === 'object') {
     if (input.x0 !== undefined || input.x1 !== undefined) {
@@ -62,18 +65,18 @@ export function normalizeViewport(viewport, label = 'viewport') {
   const h = viewport.height !== undefined ? viewport.height : viewport.h;
   if (![x, y, w, h].every(isFiniteNumber)) throw new RangeError(`${label}: viewport x/y/width/height must be finite numbers`);
   if (w < 0 || h < 0) throw new RangeError(`${label}: viewport width/height must be non-negative`);
-  return normalizeRect([x, y, x + w, y + h], label);
+  return normalizeRect({ x0: x, y0: y, x1: x + w, y1: y + h }, label);
 }
 
 export function validateCullMargin(cullMargin) {
-  if (cullMargin === undefined || cullMargin === null) return 0;
+  if (cullMargin === undefined || cullMargin === null) return DEFAULT_CULL_MARGIN;
   if (!isFiniteNumber(cullMargin) || cullMargin < 0) {
     throw new RangeError(`cullMargin: expected finite number >= 0, got ${String(cullMargin)}`);
   }
   return cullMargin;
 }
 
-export function isRectVisible(rect, viewport, cullMargin = 0) {
+export function isRectVisible(rect, viewport, cullMargin = DEFAULT_CULL_MARGIN) {
   const r = normalizeRect(rect, 'rect');
   const v = normalizeViewport(viewport);
   const margin = validateCullMargin(cullMargin);

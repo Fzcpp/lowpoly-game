@@ -8,8 +8,10 @@ import {
   VEC_STRIDE,
   buildFieldSubmissions,
   buildOrderIb,
+  buildPackedSubmissions,
   computeFixedSlotByteOffset,
   computePackedByteOffset,
+  computePoolSlotByteOffset,
   diffOrderIndex,
   resolveInstanceStride,
   validateStride,
@@ -33,64 +35,121 @@ function mk(overrides = {}) {
   };
 }
 
-test('buildOrderIb derives orderIndex and slotRange from shuffled slot ids in draw order', () => {
-  const items = [
-    mk({ id: 'slot30', slotId: 30, orderPath: [3], programFamily: 'tex-b' }),
-    mk({ id: 'slot10', slotId: 10, orderPath: [0], programFamily: 'vec-a' }),
-    mk({ id: 'slot50-hidden', slotId: 50, orderPath: [5], visible: false }),
-    mk({ id: 'slot20', slotId: 20, orderPath: [1], programFamily: 'vec-a' }),
-    mk({ id: 'slot40', slotId: 40, orderPath: [4], programFamily: 'tex-b' }),
-    mk({ id: 'slot25', slotId: 25, orderPath: [2], programFamily: 'vec-a' }),
-  ];
-  const plan = buildDrawPlan(items);
+function mixedPlan() {
+  return buildDrawPlan([
+    mk({ id: 'v1', slotId: 5, orderPath: [0], programFamily: 'vec-a' }),
+    mk({ id: 't1', slotId: 9, orderPath: [1], programFamily: 'tex-b' }),
+    mk({ id: 'v2', slotId: 8, orderPath: [2], programFamily: 'vec-a' }),
+  ]);
+}
+
+test('buildOrderIb lays out non-overlapping pool regions and packed runs for mixed vec/tex strides', () => {
+  const plan = mixedPlan();
   const ib = buildOrderIb(plan);
   assert.ok(ib.orderIndex instanceof Uint32Array);
-  assert.equal(ib.count, 5);
-  assert.deepEqual(Array.from(ib.orderIndex), [10, 20, 25, 30, 40]);
+  assert.deepEqual(Array.from(ib.orderIndex), [5, 9, 8]);
+  assert.equal(ib.count, 3);
 
-  assert.equal(ib.slotRange.size, 5);
-  assert.equal(ib.slotRange.has(50), false);
-  assert.deepEqual(ib.slotRange.get(10), [0, 10 * VEC_STRIDE, VEC_STRIDE]);
-  assert.deepEqual(ib.slotRange.get(20), [1, 20 * VEC_STRIDE, VEC_STRIDE]);
-  assert.deepEqual(ib.slotRange.get(25), [2, 25 * VEC_STRIDE, VEC_STRIDE]);
-  assert.deepEqual(ib.slotRange.get(30), [3, 30 * TEX_STRIDE, TEX_STRIDE]);
-  assert.deepEqual(ib.slotRange.get(40), [4, 40 * TEX_STRIDE, TEX_STRIDE]);
-  assert.deepEqual(ib.slotRange.get(10)[1], computeFixedSlotByteOffset(10, VEC_STRIDE));
+  assert.deepEqual(Array.from(ib.packToSlot), [5, 9, 8]);
+  assert.deepEqual([...ib.slotToPack.entries()], [[5, 0], [9, 1], [8, 2]]);
 
-  assert.equal(ib.runs.length, 2);
-  assert.deepEqual(ib.runs[0], {
-    commandIndex: 0,
-    kind: 'instanced',
-    firstInstance: 0,
-    count: 3,
-    stride: VEC_STRIDE,
-    programFamily: 'vec-a',
-    batchKeyWords: plan.commands[0].batchKeyWords,
-  });
-  assert.equal(ib.runs[1].firstInstance, 3);
-  assert.equal(ib.runs[1].count, 2);
-  assert.equal(ib.runs[1].stride, TEX_STRIDE);
-  assert.equal(ib.runs[1].programFamily, 'tex-b');
+  assert.deepEqual(ib.slotRange.get(5), [0, 0, 208]);
+  assert.deepEqual(ib.slotRange.get(8), [2, 208, 208]);
+  assert.deepEqual(ib.slotRange.get(9), [1, 416, 128]);
+  assert.equal(ib.slotRange.size, 3);
 
-  const shifted = buildOrderIb(plan, { baseByteOffset: 64 });
-  assert.deepEqual(shifted.slotRange.get(10), [0, 64 + 10 * VEC_STRIDE, VEC_STRIDE]);
+  assert.deepEqual(ib.poolRegions, [
+    { key: '208', stride: 208, poolRegionByteBase: 0, byteStart: 0, byteEnd: 416, slotCount: 2, byteLength: 416 },
+    { key: '128', stride: 128, poolRegionByteBase: 416, byteStart: 416, byteEnd: 544, slotCount: 1, byteLength: 128 },
+  ]);
+  assert.equal(ib.poolByteLength, 544);
+  assert.equal(ib.packedByteLength, 544);
 
-  const opaque = {
-    commands: [
-      { kind: 'barrier', barrierKind: 'pass-island-open', count: 0, instanceIndices: new Uint32Array(0) },
-      { kind: 'instanced', programFamily: 'vec-a', count: 2, instanceIndices: [7, 2], batchKeyWords: [1, 2, 3] },
-      { kind: 'canvas', programFamily: 'tex-b', count: 1, instanceIndices: [9], batchKeyWords: [4, 5, 6] },
-      { kind: 'live', programFamily: 'vec-a', count: 1, instanceIndices: new Uint32Array([4]), batchKeyWords: [7, 8, 9] },
-    ],
-  };
-  const built = buildOrderIb(opaque);
-  assert.deepEqual(Array.from(built.orderIndex), [7, 2, 9, 4]);
-  assert.deepEqual(built.runs.map((run) => run.kind), ['instanced', 'canvas', 'live']);
-  assert.deepEqual(built.runs.map((run) => run.firstInstance), [0, 2, 3]);
-  assert.deepEqual(built.slotRange.get(9), [2, 9 * TEX_STRIDE, TEX_STRIDE]);
+  assert.deepEqual(ib.runs.map((run) => ({
+    commandIndex: run.commandIndex,
+    kind: run.kind,
+    firstInstance: run.firstInstance,
+    count: run.count,
+    stride: run.stride,
+    runStride: run.runStride,
+    byteStart: run.byteStart,
+    byteLength: run.byteLength,
+    programFamily: run.programFamily,
+    batchKeyWords: run.batchKeyWords,
+  })), [
+    { commandIndex: 0, kind: 'instanced', firstInstance: 0, count: 1, stride: 208, runStride: 208, byteStart: 0, byteLength: 208, programFamily: 'vec-a', batchKeyWords: plan.commands[0].batchKeyWords },
+    { commandIndex: 1, kind: 'instanced', firstInstance: 1, count: 1, stride: 128, runStride: 128, byteStart: 208, byteLength: 128, programFamily: 'tex-b', batchKeyWords: plan.commands[1].batchKeyWords },
+    { commandIndex: 2, kind: 'instanced', firstInstance: 2, count: 1, stride: 208, runStride: 208, byteStart: 336, byteLength: 208, programFamily: 'vec-a', batchKeyWords: plan.commands[2].batchKeyWords },
+  ]);
+
+  // Fixed pool ranges per stride never overlap.
+  const poolIntervals = [];
+  for (const [, [, poolOffset, stride]] of ib.slotRange) {
+    poolIntervals.push([poolOffset, poolOffset + stride]);
+  }
+  poolIntervals.sort((a, b) => a[0] - b[0]);
+  for (let i = 1; i < poolIntervals.length; i += 1) {
+    assert.ok(poolIntervals[i][0] >= poolIntervals[i - 1][1], `pool ranges overlap: ${poolIntervals[i - 1]} vs ${poolIntervals[i]}`);
+  }
+
+  // Packed GPU ranges never overlap either, and differ from the fixed-pool layout.
+  const packedIntervals = [];
+  for (let packIndex = 0; packIndex < ib.count; packIndex += 1) {
+    const run = ib.runs.find((candidate) => packIndex >= candidate.firstInstance && packIndex < candidate.firstInstance + candidate.count);
+    const start = run.byteStart + (packIndex - run.firstInstance) * run.runStride;
+    packedIntervals.push([start, start + run.runStride]);
+  }
+  packedIntervals.sort((a, b) => a[0] - b[0]);
+  for (let i = 1; i < packedIntervals.length; i += 1) {
+    assert.ok(packedIntervals[i][0] >= packedIntervals[i - 1][1], `packed ranges overlap: ${packedIntervals[i - 1]} vs ${packedIntervals[i]}`);
+  }
+  assert.deepEqual(packedIntervals, [[0, 208], [208, 336], [336, 544]]);
+  assert.notDeepEqual(
+    ib.slotRange.get(8)[1],
+    ib.runs[2].byteStart,
+    'fixed pool offset and packed byteStart are distinct coordinate spaces for slot 8',
+  );
 });
 
-test('stride and fixed/packed offset helpers validate alignment and buffer limits', () => {
+test('buildOrderIb run byteStart equals firstInstance * runStride for uniform-stride runs and honours base offsets', () => {
+  const uniformPlan = {
+    commands: [
+      { kind: 'barrier', barrierKind: 'pass-island-open', count: 0, instanceIndices: [] },
+      { kind: 'instanced', programFamily: 'vec-a', count: 2, instanceIndices: [7, 2], batchKeyWords: [1, 2, 3] },
+      { kind: 'instanced', programFamily: 'vec-a', count: 1, instanceIndices: Uint32Array.of(4), batchKeyWords: [4, 5, 6] },
+    ],
+  };
+  const ib = buildOrderIb(uniformPlan);
+  assert.deepEqual(Array.from(ib.orderIndex), [7, 2, 4]);
+  assert.deepEqual(ib.runs.map((run) => [run.firstInstance, run.count, run.runStride, run.byteStart, run.byteLength]), [
+    [0, 2, 208, 0, 416],
+    [2, 1, 208, 416, 208],
+  ]);
+  for (const run of ib.runs) {
+    assert.equal(run.byteStart, run.firstInstance * run.runStride);
+  }
+  assert.equal(ib.packedByteLength, 624);
+  assert.deepEqual(ib.poolRegions, [
+    { key: '208', stride: 208, poolRegionByteBase: 0, byteStart: 0, byteEnd: 624, slotCount: 3, byteLength: 624 },
+  ]);
+  assert.deepEqual(ib.slotRange.get(7), [0, 416, 208]);
+  assert.deepEqual(ib.slotRange.get(2), [1, 0, 208]);
+  assert.deepEqual(ib.slotRange.get(4), [2, 208, 208]);
+
+  const shifted = buildOrderIb(mixedPlan(), { baseByteOffset: 64, packedBaseByteOffset: 32 });
+  assert.deepEqual(shifted.poolRegions.map((region) => [region.poolRegionByteBase, region.byteStart, region.byteEnd]), [
+    [64, 64, 480],
+    [480, 480, 608],
+  ]);
+  assert.equal(shifted.poolByteLength, 608);
+  assert.deepEqual(shifted.runs.map((run) => run.byteStart), [32, 240, 368]);
+  assert.equal(shifted.packedByteLength, 576);
+  assert.deepEqual(shifted.slotRange.get(5), [0, 64, 208]);
+  assert.deepEqual(shifted.slotRange.get(8), [2, 272, 208]);
+  assert.deepEqual(shifted.slotRange.get(9), [1, 480, 128]);
+});
+
+test('stride and pool/packed offset helpers validate alignment and buffer limits', () => {
   assert.equal(VEC_STRIDE, 208);
   assert.equal(TEX_STRIDE, 128);
   assert.equal(MAX_INSTANCE_STRIDE, 4096);
@@ -110,11 +169,15 @@ test('stride and fixed/packed offset helpers validate alignment and buffer limit
   assert.throws(() => resolveInstanceStride('kind-4'), RangeError);
   assert.equal(resolveInstanceStride(4, { reservedStride: 64 }), 64);
 
-  assert.equal(computeFixedSlotByteOffset(0, 208), 0);
+  assert.equal(computePoolSlotByteOffset(0, 0, 208), 0);
+  assert.equal(computePoolSlotByteOffset(416, 1, 128), 544);
+  assert.equal(computePoolSlotByteOffset(64, 3, 208), 688);
   assert.equal(computeFixedSlotByteOffset(3, 208), 624);
   assert.equal(computeFixedSlotByteOffset(3, 208, { baseByteOffset: 16 }), 640);
+  assert.equal(computeFixedSlotByteOffset(3, 208, { poolRegionByteBase: 64 }), 688);
   assert.equal(computePackedByteOffset(2, 128), 256);
-  assert.equal(computePackedByteOffset(2, 128, { baseByteOffset: 32 }), 288);
+  assert.equal(computePackedByteOffset(2, 128, { byteStart: 32, packedBaseByteOffset: 32 }), 288);
+  assert.throws(() => computePoolSlotByteOffset(2, 0, 208), RangeError);
   assert.throws(() => computeFixedSlotByteOffset(-1, 208), RangeError);
   assert.throws(() => computeFixedSlotByteOffset(1.5, 208), RangeError);
   assert.throws(() => computeFixedSlotByteOffset(1, 208, { baseByteOffset: 2 }), RangeError);
@@ -122,9 +185,10 @@ test('stride and fixed/packed offset helpers validate alignment and buffer limit
   assert.throws(() => computeFixedSlotByteOffset(0xffffffff, 208), RangeError);
   assert.throws(() => computeFixedSlotByteOffset(100, 208, { maxBufferBytes: 1000 }), RangeError);
   assert.throws(() => computePackedByteOffset(0xffffffff, 128), RangeError);
+  assert.throws(() => computePackedByteOffset(0, 128, { byteStart: 2 }), RangeError);
 });
 
-test('buildOrderIb rejects malformed plans and duplicate slot ids', () => {
+test('buildOrderIb rejects malformed plans, duplicate slot ids and over-limit layouts', () => {
   assert.throws(() => buildOrderIb(null), TypeError);
   assert.throws(() => buildOrderIb({ commands: 'nope' }), TypeError);
   assert.throws(() => buildOrderIb({ commands: [{ kind: 'bogus', count: 1, instanceIndices: [1] }] }), RangeError);
@@ -138,16 +202,144 @@ test('buildOrderIb rejects malformed plans and duplicate slot ids', () => {
   }), /duplicate slotId/);
   assert.throws(() => buildOrderIb({
     commands: [{ kind: 'instanced', programFamily: 'vec-a', count: 1, instanceIndices: [1] }],
-  }, { stride: 100, maxBufferBytes: 150 }), RangeError);
+  }, { stride: 100, maxBufferBytes: 50 }), RangeError);
   assert.throws(() => buildOrderIb({
     commands: [{ kind: 'instanced', programFamily: 'vec-a', count: 1, instanceIndices: [1] }],
   }, { strideResolver: () => 209 }), RangeError);
+  assert.throws(() => buildOrderIb({
+    commands: [{ kind: 'instanced', programFamily: 'vec-a', count: 1, instanceIndices: [1] }],
+  }, { baseByteOffset: 2 }), RangeError);
+  assert.throws(() => buildOrderIb({
+    commands: [{ kind: 'instanced', programFamily: 'vec-a', count: 1, instanceIndices: [1] }],
+  }, { packedBaseByteOffset: 2 }), RangeError);
 
   const resolved = buildOrderIb({
     commands: [{ kind: 'instanced', programFamily: 'vec-a', count: 1, instanceIndices: [1] }],
   }, { strideResolver: () => 256 });
   assert.equal(resolved.slotRange.get(1)[2], 256);
-  assert.equal(resolved.slotRange.get(1)[1], 256);
+  assert.equal(resolved.slotRange.get(1)[1], 0);
+  assert.equal(resolved.runs[0].byteStart, 0);
+});
+
+test('buildPackedSubmissions maps dirty fields to packed GPU bytes, merges adjacent instances, and accepts pool coordinates', () => {
+  const plan = mixedPlan();
+  const ib = buildOrderIb(plan);
+
+  const submissions = buildPackedSubmissions(ib, [
+    { slotId: 5, ranges: [[0, 4]] },
+    [9, 8, 24],
+    { slotId: 8, start: 200, end: 208 },
+    [8, [0, 8]],
+  ]);
+  assert.deepEqual(submissions, [
+    { byteOffset: 0, byteLength: 4, start: 0, end: 4 },
+    { byteOffset: 216, byteLength: 16, start: 216, end: 232 },
+    { byteOffset: 336, byteLength: 8, start: 336, end: 344 },
+    { byteOffset: 536, byteLength: 8, start: 536, end: 544 },
+  ]);
+
+  assert.deepEqual(buildPackedSubmissions(ib, new Map([[8, [[0, 4]]]])), [
+    { byteOffset: 336, byteLength: 4, start: 336, end: 340 },
+  ]);
+  assert.deepEqual(buildPackedSubmissions(ib, { 5: [{ byteOffset: 8, byteLength: 4 }] }), [
+    { byteOffset: 8, byteLength: 4, start: 8, end: 12 },
+  ]);
+  assert.deepEqual(buildPackedSubmissions(ib, [[5, 4, 12]]), [
+    { byteOffset: 4, byteLength: 8, start: 4, end: 12 },
+  ]);
+  assert.deepEqual(buildPackedSubmissions(ib, [0, 4], { slotId: 8 }), [
+    { byteOffset: 336, byteLength: 4, start: 336, end: 340 },
+  ]);
+  assert.deepEqual(buildPackedSubmissions(ib, [[0, 4], { offset: 4, length: 4 }], { slotId: 8 }), [
+    { byteOffset: 336, byteLength: 8, start: 336, end: 344 },
+  ]);
+
+  // Pool byte coordinates (slot 8 pool offset is 208, packed base is 336).
+  assert.deepEqual(buildPackedSubmissions(ib, [{ slotId: 8, start: 208 + 8, end: 208 + 24 }]), [
+    { byteOffset: 344, byteLength: 16, start: 344, end: 360 },
+  ]);
+  assert.deepEqual(buildPackedSubmissions(ib, [{ slotId: 8, start: 208 + 8, end: 208 + 24 }], { coordinateSpace: 'pool' }), [
+    { byteOffset: 344, byteLength: 16, start: 344, end: 360 },
+  ]);
+  assert.deepEqual(buildPackedSubmissions(ib, [{ slotId: 8, start: 108, end: 124 }], { coordinateSpace: 'pool', poolByteOffset: 100 }), [
+    { byteOffset: 344, byteLength: 16, start: 344, end: 360 },
+  ]);
+  assert.deepEqual(buildPackedSubmissions(ib, [{ slotId: 8, start: 108, end: 124 }], { poolByteOffset: 100 }), [
+    { byteOffset: 344, byteLength: 16, start: 344, end: 360 },
+  ]);
+  assert.deepEqual(buildPackedSubmissions(ib, [{ slotId: 9, ranges: [[8, 24]] }], { coordinateSpace: 'instance' }), [
+    { byteOffset: 216, byteLength: 16, start: 216, end: 232 },
+  ]);
+  assert.deepEqual(buildPackedSubmissions(ib, [{ slotId: 8, ranges: [[0, 0]] }]), []);
+  assert.deepEqual(buildPackedSubmissions(ib, []), []);
+
+  assert.throws(() => buildPackedSubmissions(ib, [{ slotId: 99, ranges: [[0, 4]] }]), /unknown slotId/);
+  assert.throws(() => buildPackedSubmissions(ib, [{ slotId: 5, ranges: [[0, 300]] }]), RangeError);
+  assert.throws(() => buildPackedSubmissions(ib, [{ slotId: 5, ranges: [[-4, 4]] }]), RangeError);
+  assert.throws(() => buildPackedSubmissions(ib, [{ slotId: 5, ranges: [[0, 2.5]] }]), RangeError);
+  assert.throws(() => buildPackedSubmissions(ib, [{ slotId: 5, ranges: [[0, 4]] }], { coordinateSpace: 'nonsense' }), RangeError);
+  assert.throws(() => buildPackedSubmissions(ib, [{ slotId: 5, ranges: [{ start: 0 }] }]), TypeError);
+  assert.throws(() => buildPackedSubmissions(ib, 'bad'), TypeError);
+  assert.throws(() => buildPackedSubmissions(null, []), TypeError);
+
+  const contiguous = buildDrawPlan([
+    mk({ id: 'a', slotId: 5, orderPath: [0] }),
+    mk({ id: 'b', slotId: 8, orderPath: [1] }),
+  ]);
+  const cib = buildOrderIb(contiguous);
+  assert.equal(cib.runs.length, 1);
+  assert.equal(cib.runs[0].count, 2);
+  assert.deepEqual(cib.slotRange.get(5), [0, 0, 208]);
+  assert.deepEqual(cib.slotRange.get(8), [1, 208, 208]);
+  assert.deepEqual(buildPackedSubmissions(cib, [
+    { slotId: 5, ranges: [[200, 208], [16, 24]] },
+    { slotId: 8, ranges: [[0, 8], [40, 60]] },
+  ]), [
+    { byteOffset: 16, byteLength: 8, start: 16, end: 24 },
+    { byteOffset: 200, byteLength: 16, start: 200, end: 216 },
+    { byteOffset: 248, byteLength: 20, start: 248, end: 268 },
+  ]);
+});
+
+test('buildFieldSubmissions aliases buildPackedSubmissions and keeps legacy single-slot descriptors packed-addressed', () => {
+  const plan = mixedPlan();
+  const ib = buildOrderIb(plan);
+  const dirty = [
+    { slotId: 5, ranges: [[0, 4]] },
+    { slotId: 8, ranges: [[0, 8]] },
+  ];
+  assert.deepEqual(buildFieldSubmissions(ib, dirty), buildPackedSubmissions(ib, dirty));
+
+  const legacyTuple = buildFieldSubmissions([1, 1456, 208], [[0, 16]], { slotId: 7 });
+  assert.deepEqual(legacyTuple, [
+    { byteOffset: 208, byteLength: 16, start: 208, end: 224, instanceOffset: 1, slotId: 7, stride: 208 },
+  ]);
+  const legacyTuplePool = buildFieldSubmissions([1, 1456, 208], [[1456, 1472]], { slotId: 7 });
+  assert.deepEqual(legacyTuplePool, legacyTuple);
+
+  const legacyDescriptor = buildFieldSubmissions({
+    slotId: 5,
+    instanceOffset: 2,
+    firstInstance: 1,
+    byteStart: 100,
+    stride: 208,
+    floatByteOffset: 500,
+  }, [[0, 8]]);
+  assert.deepEqual(legacyDescriptor, [
+    { byteOffset: 308, byteLength: 8, start: 308, end: 316, instanceOffset: 2, slotId: 5, stride: 208 },
+  ]);
+
+  const legacyNumeric = buildFieldSubmissions(3, [[0, 4]], { stride: 128 });
+  assert.equal(legacyNumeric[0].byteOffset, 3 * 128);
+  assert.equal(legacyNumeric[0].byteLength, 4);
+  assert.equal(legacyNumeric[0].stride, 128);
+
+  assert.deepEqual(buildFieldSubmissions([0, 2080, 208], []), []);
+  assert.throws(() => buildFieldSubmissions([0, 2080, 208], [[0, 209]]), RangeError);
+  assert.throws(() => buildFieldSubmissions([0, 2080, 207], [[0, 4]]), RangeError);
+  assert.throws(() => buildFieldSubmissions(null, [[0, 4]]), TypeError);
+  assert.throws(() => buildFieldSubmissions(3, [[0, 4]]), /stride/);
+  assert.throws(() => buildFieldSubmissions([0, 0, 208], [[0, 4]], { maxBufferBytes: 2 }), RangeError);
 });
 
 test('diffOrderIndex returns minimal changed ranges with index and byte offsets', () => {
@@ -193,68 +385,6 @@ test('diffOrderIndex returns minimal changed ranges with index and byte offsets'
 
   assert.throws(() => diffOrderIndex([1, -1], [1, 2]), RangeError);
   assert.throws(() => diffOrderIndex([1, 2.5], [1, 2]), RangeError);
+  assert.throws(() => diffOrderIndex([1, 2], [1, -2]), RangeError);
   assert.throws(() => diffOrderIndex('123', []), TypeError);
-});
-
-test('buildFieldSubmissions merges dirty field ranges through a fixed slot into bufferSubData submissions', () => {
-  const slot = [0, computeFixedSlotByteOffset(10, VEC_STRIDE), VEC_STRIDE];
-  const dirty = [
-    [0, 4],
-    { start: 4, end: 16 },
-    [40, 44],
-    { byteOffset: 52, byteLength: 4 },
-    [48, 52],
-    [60, 64],
-    { offset: 64, length: 4 },
-    [100, 104],
-  ];
-  const submissions = buildFieldSubmissions(slot, dirty);
-  assert.deepEqual(submissions, [
-    { byteOffset: 2080, byteLength: 16, start: 2080, end: 2096, instanceOffset: 0, slotId: null, stride: VEC_STRIDE },
-    { byteOffset: 2120, byteLength: 4, start: 2120, end: 2124, instanceOffset: 0, slotId: null, stride: VEC_STRIDE },
-    { byteOffset: 2128, byteLength: 8, start: 2128, end: 2136, instanceOffset: 0, slotId: null, stride: VEC_STRIDE },
-    { byteOffset: 2140, byteLength: 8, start: 2140, end: 2148, instanceOffset: 0, slotId: null, stride: VEC_STRIDE },
-    { byteOffset: 2180, byteLength: 4, start: 2180, end: 2184, instanceOffset: 0, slotId: null, stride: VEC_STRIDE },
-  ]);
-
-  const mergedOverlap = buildFieldSubmissions([2, 0, 208], [[24, 40], [32, 48], [16, 24]]);
-  assert.deepEqual(mergedOverlap, [
-    { byteOffset: 16, byteLength: 32, start: 16, end: 48, instanceOffset: 2, slotId: null, stride: 208 },
-  ]);
-
-  const full = buildFieldSubmissions(slot, [[0, 208]]);
-  assert.equal(full.length, 1);
-  assert.equal(full[0].byteOffset, 2080);
-  assert.equal(full[0].byteLength, 208);
-
-  const unalignedField = buildFieldSubmissions([0, 0, 208], [[2, 4]]);
-  assert.equal(unalignedField[0].byteOffset, 2);
-  assert.equal(unalignedField[0].byteLength, 2);
-
-  const objectSlot = buildFieldSubmissions(
-    { slotId: 10, instanceOffset: 0, floatByteOffset: 2080, stride: 208 },
-    [[48, 56]],
-  );
-  assert.deepEqual(objectSlot, [
-    { byteOffset: 2128, byteLength: 8, start: 2128, end: 2136, instanceOffset: 0, slotId: 10, stride: 208 },
-  ]);
-
-  const numericSlot = buildFieldSubmissions(3, [[0, 4]], { stride: TEX_STRIDE });
-  assert.equal(numericSlot[0].byteOffset, 3 * TEX_STRIDE);
-  assert.equal(numericSlot[0].stride, TEX_STRIDE);
-
-  assert.deepEqual(buildFieldSubmissions(slot, []), []);
-  assert.deepEqual(buildFieldSubmissions(slot, undefined), []);
-  assert.deepEqual(buildFieldSubmissions(slot, [[10, 10]]), [], 'empty range is a no-op');
-
-  assert.throws(() => buildFieldSubmissions([0, 2080, 208], [[0, 209]]), RangeError);
-  assert.throws(() => buildFieldSubmissions([0, 2080, 208], [[5, 3]]), RangeError);
-  assert.throws(() => buildFieldSubmissions([0, 2080, 208], [[-4, 4]]), RangeError);
-  assert.throws(() => buildFieldSubmissions([0, 2080, 208], [[0, 2.5]]), RangeError);
-  assert.throws(() => buildFieldSubmissions([0, 2081, 208], [[0, 4]]), RangeError);
-  assert.throws(() => buildFieldSubmissions([0, 2080, 207], [[0, 4]]), RangeError);
-  assert.throws(() => buildFieldSubmissions(null, [[0, 4]]), TypeError);
-  assert.throws(() => buildFieldSubmissions(3, [[0, 4]]), /opts.stride/);
-  assert.throws(() => buildFieldSubmissions([0, 2080, 208], [{ start: 0 }]), TypeError);
-  assert.throws(() => buildFieldSubmissions([0, 0, 208], [[0, 4]], { maxBufferBytes: 2 }), RangeError);
 });

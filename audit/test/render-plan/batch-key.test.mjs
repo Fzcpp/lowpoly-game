@@ -137,6 +137,9 @@ test('batchKey rejects out-of-range fields, conflicting aliases, and non-zero re
   assert.throws(() => normalizeBatchKey({ fragVariant: 1, flags: 2 }), RangeError);
   assert.throws(() => unpackBatchKey({ word0: 1 << 26, word1: 0, word2: 0 }), RangeError);
   assert.throws(() => unpackBatchKey({ word0: 0, word1: 0, word2: 1 << 24 }), RangeError);
+  assert.throws(() => packBatchKey({ word0: 1 << 26, word1: 0, word2: 0 }), RangeError);
+  assert.throws(() => packBatchKey({ word0: 0, word1: 0, word2: 1 << 24 }), RangeError);
+  assert.deepEqual(packBatchKey({ word0: 3, word1: 4, word2: 5 }), { word0: 3, word1: 4, word2: 5 });
   assert.throws(() => unpackBatchKey([1, 2]), RangeError);
   assert.throws(() => normalizeBatchKey(null), TypeError);
 });
@@ -276,31 +279,106 @@ test('clipSet interning canonicalizes rect/radii/world/clipPath values regardles
   assert.equal(interner.getKey(idA), canonical.key);
 });
 
-test('clipSet interning reports collisions and resolves them deterministically without id reuse', () => {
-  const interner = createClipSetInterner({ hash: () => 42 });
-  const chains = [1, 2, 3, 4, 5].map((n) => [{ flags: 1, rect: [n, 0, n + 10, 10], radii: [0, 0, 0, 0, 0, 0, 0, 0] }]);
-  const ids = chains.map((chain) => interner.internClipSet(chain));
-  assert.deepEqual(ids, [42, 43, 44, 45, 46]);
-  assert.equal(new Set(ids).size, 5);
-  assert.equal(interner.collisions, 4);
-  assert.equal(interner.probes, 10);
-  assert.deepEqual(interner.stats(), { count: 5, collisions: 4, probes: 10 });
-  assert.equal(interner.internClipSet(chains[2]), 44);
-  assert.equal(interner.collisions, 4, 'repeat lookup never increments collision counter');
-  assert.equal(interner.probes, 10, 'repeat lookup never probes');
+test('P1-2 baseline clipChain style.borderRadius / style.clipPath and [x,y,w,h] rect normalization', () => {
+  const interner = createClipSetInterner();
+  const baseRect = [10, 20, 100, 50];
+  const idArray = interner.internClipSet([{ flags: 1, rect: baseRect, style: { borderRadius: '0px' } }]);
+  const idObject = interner.internClipSet([{ flags: 1, rect: { x: 10, y: 20, width: 100, height: 50 }, style: { borderRadius: '0px' } }]);
+  const idEdges = interner.internClipSet([{ flags: 1, rect: { x0: 10, y0: 20, x1: 110, y1: 70 }, style: { borderRadius: '0px' } }]);
+  assert.equal(idArray, idObject, '[x,y,w,h] array and {x,y,width,height} are the same rect');
+  assert.equal(idArray, idEdges, 'normalized edges match [x,y,w,h]');
+  assert.notEqual(idArray, interner.internClipSet([{ flags: 1, rect: { x0: 10, y0: 20, x1: 100, y1: 50 } }]));
 
-  const zeroHashInterner = createClipSetInterner({ hash: () => 0 });
-  const firstId = zeroHashInterner.internClipSet(chains[0]);
-  assert.equal(firstId, 1, 'hash 0 is reserved for the empty clip chain and maps to id 1');
+  const idRadius0 = interner.internClipSet([{ rect: baseRect, style: { borderRadius: '0px' } }]);
+  const idRadius30 = interner.internClipSet([{ rect: baseRect, style: { borderRadius: '30px' } }]);
+  const idRadius30Again = interner.internClipSet([{ rect: baseRect, style: { borderRadius: 30 } }]);
+  assert.notEqual(idRadius30, idRadius0, 'style.borderRadius 30px must change clipSetId');
+  assert.equal(idRadius30, idRadius30Again);
 
+  const idLonghand = interner.internClipSet([{
+    rect: baseRect,
+    style: {
+      borderTopLeftRadius: '30px',
+      borderTopRightRadius: '30px',
+      borderBottomRightRadius: '30px',
+      borderBottomLeftRadius: '30px',
+    },
+  }]);
+  assert.equal(idLonghand, idRadius30, 'longhand corners equal shorthand for equal values');
+
+  const idScaled = interner.internClipSet([{ rect: baseRect, style: { borderRadius: '60px' } }]);
+  assert.equal(idScaled, idRadius30, 'radiusOf uniform overflow clamp scales 60px to 25px on 50px height like 30px->25px');
+  const idPercent = interner.internClipSet([{ rect: baseRect, style: { borderRadius: '50%' } }]);
+  assert.equal(
+    idPercent,
+    interner.internClipSet([{ rect: baseRect, radii: [[50, 25], [50, 25], [50, 25], [50, 25]] }]),
+    '50% resolves to [50,25] per corner like radiusOf',
+  );
+
+  const radiiFlat = interner.internClipSet([{ flags: 1, rect: baseRect, radii: [3, 4, 3, 4, 3, 4, 3, 4] }]);
+  const radiiNested = interner.internClipSet([{ flags: 1, rect: baseRect, radii: [[3, 4], [3, 4], [3, 4], [3, 4]] }]);
+  assert.equal(radiiNested, radiiFlat, '4 x [rx, ry] nested radii accept renderer.js radiusShape format');
+  const radiiRadiusField = interner.internClipSet([{ flags: 1, rect: baseRect, radius: 5 }]);
+  const radiiRadiusPairs = interner.internClipSet([{ flags: 1, rect: baseRect, radius: [5, 5] }]);
+  assert.equal(radiiRadiusPairs, radiiRadiusField);
+
+  const clipInset10 = interner.internClipSet([{ rect: baseRect, style: { clipPath: 'inset(10px)' }, clipPathOnly: true }]);
+  const clipInset30 = interner.internClipSet([{ rect: baseRect, style: { clipPath: 'inset(30px)' }, clipPathOnly: true }]);
+  const clipInset10Entry = interner.internClipSet([{ rect: baseRect, clipPath: 'inset( 10PX )', clipPathOnly: true }]);
+  assert.notEqual(clipInset10, clipInset30, 'style.clipPath inset(10px) vs inset(30px) must differ');
+  assert.equal(clipInset10, clipInset10Entry, 'clipPath whitespace/case normalization');
+  assert.equal(
+    interner.internClipSet([{ rect: baseRect, clipPath: { radius: 10, type: 'inset' }, clipPathOnly: true }]),
+    interner.internClipSet([{ rect: baseRect, clipPath: { type: 'inset', radius: 10 }, clipPathOnly: true }]),
+    'clipPath object key order is normalized',
+  );
+
+  const pathOnly0 = interner.internClipSet([{ rect: baseRect, style: { borderRadius: '0px', clipPath: 'inset(10px)' }, clipPathOnly: true }]);
+  const pathOnly30 = interner.internClipSet([{ rect: baseRect, style: { borderRadius: '30px', clipPath: 'inset(10px)' }, clipPathOnly: true }]);
+  assert.equal(pathOnly0, pathOnly30, 'clipPathOnly entries ignore style.borderRadius like clipShapesForClip radiusShape=null');
+
+  const nonePath = interner.internClipSet([{ rect: baseRect, style: { borderRadius: '0px', clipPath: 'none' } }]);
+  assert.equal(nonePath, idRadius0, 'clipPath none is normalized to no clip shape');
+});
+
+test('P2-6 clipSet interning is insertion-order independent under a constant colliding primary hash', () => {
+  const chains = [1, 2, 3, 4, 5, 6].map((n) => [{ flags: 1, rect: [n, 0, 10, 10], radii: [0, 0, 0, 0, 0, 0, 0, 0] }]);
+  const forward = createClipSetInterner({ hash: () => 42 });
+  const reverse = createClipSetInterner({ hash: () => 42 });
+  const forwardIds = chains.map((chain) => forward.internClipSet(chain));
+  const reverseRaw = chains.slice().reverse().map((chain) => reverse.internClipSet(chain));
+  const reverseIds = reverseRaw.slice().reverse();
+  assert.deepEqual(forwardIds, reverseIds, 'same chain gets same id regardless of intern order');
+  assert.equal(new Set(forwardIds).size, chains.length);
+  assert.ok(forwardIds.every((id) => id > 0));
+  assert.equal(forward.collisions, 0);
+  assert.equal(reverse.collisions, 0);
+
+  const sequence = [[chains[0][0]], [chains[1][0]], [chains[0][0]]];
   const freshA = createClipSetInterner();
   const freshB = createClipSetInterner();
-  const sequence = [[chains[0][0]], [chains[1][0]], [chains[0][0]]];
   assert.deepEqual(
     sequence.map((chain) => freshA.internClipSet(chain)),
     sequence.map((chain) => freshB.internClipSet(chain)),
   );
+});
+
+test('clipSet interning collision path probes deterministically and never reuses ids', () => {
+  const interner = createClipSetInterner({ hash: () => 42, secondaryHash: () => 7 });
+  const chains = [1, 2, 3, 4, 5].map((n) => [{ flags: 1, rect: [n, 0, 10, 10], radii: [0, 0, 0, 0, 0, 0, 0, 0] }]);
+  const ids = chains.map((chain) => interner.internClipSet(chain));
+  assert.equal(new Set(ids).size, 5);
+  assert.ok(ids.every((id) => id > 0));
+  assert.equal(interner.collisions, 4);
+  assert.equal(interner.probes, 10);
+  assert.deepEqual(interner.stats(), { count: 5, collisions: 4, probes: 10 });
+  const repeatId = interner.internClipSet(chains[2]);
+  assert.equal(repeatId, ids[2]);
+  assert.equal(interner.collisions, 4, 'repeat lookup never increments collision counter');
+  assert.equal(interner.probes, 10, 'repeat lookup never probes');
+  assert.equal(interner.lookup(chains[4]), ids[4]);
+  assert.equal(interner.getKey(ids[4]), canonicalizeClipChain(chains[4]).key);
+  assert.ok(new ClipSetInterner() instanceof ClipSetInterner);
   assert.equal(fnv1a32('abc'), fnv1a32('abc'));
   assert.notEqual(fnv1a32('abc'), fnv1a32('abd'));
-  assert.ok(new ClipSetInterner() instanceof ClipSetInterner);
 });

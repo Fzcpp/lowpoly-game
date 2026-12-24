@@ -458,10 +458,13 @@ export function normalizeBatchKey(input) {
 
 export function packBatchKey(input) {
   if (isPackedShape(input)) {
-    requireInteger(input.word0, 0, U32_MAX, 'word0');
-    requireInteger(input.word1, 0, U32_MAX, 'word1');
-    requireInteger(input.word2, 0, U32_MAX, 'word2');
-    return { word0: input.word0 >>> 0, word1: input.word1 >>> 0, word2: input.word2 >>> 0 };
+    const [word0, word1, word2] = readTriple(input);
+    const reserved0 = (word0 >>> 26) & 0x3f;
+    const reserved2 = (word2 >>> 24) & 0xff;
+    if (reserved0 !== 0 || reserved2 !== 0) {
+      throw new RangeError(`packBatchKey: reserved bits must be zero (reserved0=${reserved0}, reserved2=${reserved2})`);
+    }
+    return { word0, word1, word2 };
   }
   const k = normalizeBatchKey(input);
   const word0 = (
@@ -605,20 +608,31 @@ function f32ToU32(value) {
   return U32_BITS_VIEW[0] >>> 0;
 }
 
+// Rect arrays follow the baseline geometry convention [x, y, w, h] everywhere;
+// objects use either {x, y, width, height}/{x, y, w, h} or explicit edges
+// {x0, y0, x1, y1}. All inputs are normalized to canonical [x0, y0, x1, y1].
 function readRectLike(value, label) {
   if (value == null) throw new TypeError(`${label}: missing rect`);
   if (Array.isArray(value) || isTypedArray(value)) {
-    if (value.length !== 4) throw new RangeError(`${label}: rect array must have length 4`);
-    return [value[0], value[1], value[2], value[3]];
+    if (value.length !== 4) throw new RangeError(`${label}: rect array must be [x, y, w, h] of length 4`);
+    const [x, y, w, h] = value;
+    return [x, y, x + w, y + h];
   }
   if (typeof value === 'object') {
-    if (value.x0 !== undefined || value.y0 !== undefined) {
+    if (value.x0 !== undefined || value.y0 !== undefined || value.x1 !== undefined || value.y1 !== undefined) {
       return [value.x0, value.y0, value.x1, value.y1];
     }
-    if (value.x !== undefined || value.width !== undefined || value.w !== undefined) {
+    if (value.x !== undefined || value.left !== undefined) {
+      const x = value.x !== undefined ? value.x : value.left;
+      const y = value.y !== undefined ? value.y : value.top;
       const w = value.width !== undefined ? value.width : value.w;
       const h = value.height !== undefined ? value.height : value.h;
-      return [value.x, value.y, value.x + w, value.y + h];
+      return [x, y, x + w, y + h];
+    }
+    if (value.width !== undefined || value.w !== undefined) {
+      const w = value.width !== undefined ? value.width : value.w;
+      const h = value.height !== undefined ? value.height : value.h;
+      return [0, 0, w, h];
     }
   }
   throw new TypeError(`${label}: unsupported rect shape`);
@@ -686,6 +700,89 @@ function readVec(value, length, label) {
   return Array.from(value, (item, idx) => normalizeF32(item, `${label}[${idx}]`));
 }
 
+function parseCssRadiusToken(rawToken, width, height) {
+  const raw = String(rawToken === undefined || rawToken === null ? '0px' : rawToken).trim().split(/\s+/)[0] || '0px';
+  if (raw.endsWith('%')) {
+    const pct = (Number.parseFloat(raw) || 0) / 100;
+    return [pct * width, pct * height];
+  }
+  const value = Number.parseFloat(raw) || 0;
+  return [value, value];
+}
+
+// Mirrors renderer.js parseRadiusUncached/radiusOf: per-corner longhands fall
+// back to style.borderRadius; percentages use box width/height; all corners are
+// scaled together when the radius sums overflow the box.
+function radiiFromStyle(style, width, height, label) {
+  if (!style || typeof style !== 'object') return [0, 0, 0, 0, 0, 0, 0, 0];
+  const names = ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius'];
+  const pairs = names.map((name) => {
+    const raw = style[name] !== undefined && style[name] !== null ? style[name] : style.borderRadius;
+    if (raw === undefined || raw === null) return [0, 0];
+    if (typeof raw !== 'string' && typeof raw !== 'number') {
+      throw new TypeError(`${label}.style.${name}: expected CSS radius string or number`);
+    }
+    return parseCssRadiusToken(raw, width, height);
+  });
+  const sumsX = [pairs[0][0] + pairs[1][0], pairs[3][0] + pairs[2][0]];
+  const sumsY = [pairs[0][1] + pairs[3][1], pairs[1][1] + pairs[2][1]];
+  let scale = 1;
+  for (const sum of sumsX) if (sum > 0) scale = Math.min(scale, width / sum);
+  for (const sum of sumsY) if (sum > 0) scale = Math.min(scale, height / sum);
+  const flat = [];
+  for (const pair of pairs) flat.push(pair[0] * scale, pair[1] * scale);
+  return flat;
+}
+
+function readRadiiShapes(raw, label) {
+  if (!Array.isArray(raw) && !isTypedArray(raw)) {
+    throw new TypeError(`${label}: expected flat 8 numbers or 4 x [rx, ry] pairs`);
+  }
+  if (raw.length === 8 && !Array.isArray(raw[0]) && !isTypedArray(raw[0])) {
+    const flat = [];
+    for (let i = 0; i < 8; i += 1) flat.push(normalizeF32(raw[i], `${label}[${i}]`));
+    return flat;
+  }
+  if (raw.length === 4) {
+    const flat = [];
+    for (let i = 0; i < 4; i += 1) {
+      const pair = raw[i];
+      if (!Array.isArray(pair) && !isTypedArray(pair)) {
+        throw new TypeError(`${label}[${i}]: expected [rx, ry] pair`);
+      }
+      if (pair.length !== 2) throw new RangeError(`${label}[${i}]: radius pair must have length 2`);
+      flat.push(normalizeF32(pair[0], `${label}[${i}][0]`), normalizeF32(pair[1], `${label}[${i}][1]`));
+    }
+    return flat;
+  }
+  throw new RangeError(`${label}: expected 8 flat numbers or 4 x [rx, ry] pairs`);
+}
+
+function resolveEntryRadii(entry, width, height, clipPathOnly, label) {
+  if (entry.radii !== undefined && entry.radii !== null) return readRadiiShapes(entry.radii, `${label}.radii`);
+  if (entry.radius !== undefined && entry.radius !== null) {
+    const raw = entry.radius;
+    if (Array.isArray(raw) || isTypedArray(raw)) {
+      if (raw.length === 2 && !Array.isArray(raw[0]) && !isTypedArray(raw[0])) {
+        const pair = [normalizeF32(raw[0], `${label}.radius[0]`), normalizeF32(raw[1], `${label}.radius[1]`)];
+        return [...pair, ...pair, ...pair, ...pair];
+      }
+      return readRadiiShapes(raw, `${label}.radius`);
+    }
+    if (typeof raw === 'number') {
+      const v = normalizeF32(raw, `${label}.radius`);
+      return [v, v, v, v, v, v, v, v];
+    }
+    if (typeof raw === 'string') {
+      const pair = parseCssRadiusToken(raw, width, height);
+      return [...pair, ...pair, ...pair, ...pair];
+    }
+    throw new TypeError(`${label}.radius: unsupported value type ${typeof raw}`);
+  }
+  if (!clipPathOnly && entry.style) return radiiFromStyle(entry.style, width, height, label);
+  return [0, 0, 0, 0, 0, 0, 0, 0];
+}
+
 const IDENTITY_WORLD = Object.freeze([1, 0, 0, 1, 0, 0]);
 const IDENTITY_WORLD_U32 = Object.freeze(IDENTITY_WORLD.map((v) => f32ToU32(v)));
 
@@ -711,9 +808,13 @@ export function canonicalizeClipEntry(entry, index = 0) {
   setBit(2, entry.isClipShape !== undefined ? entry.isClipShape : entry.clipShape);
   if (entry.clipPathOnly !== undefined) setBit(2, Boolean(entry.clipPathOnly));
   if (entry.isClipPath !== undefined) setBit(2, Boolean(entry.isClipPath));
+  if (entry.pathOnly !== undefined) setBit(2, Boolean(entry.pathOnly));
 
-  const rectRaw = readRectLike(entry.rect, `${label}.rect`);
+  const rectRaw = readRectLike(entry.rect !== undefined ? entry.rect : entry.geometry, `${label}.rect`);
   const rect = rectRaw.map((v, idx) => normalizeF32(v, `${label}.rect[${idx}]`));
+  const boxWidth = Math.max(0, rect[2] - rect[0]);
+  const boxHeight = Math.max(0, rect[3] - rect[1]);
+  const clipPathOnly = (flags & 2) !== 0;
 
   let world = IDENTITY_WORLD.slice();
   if (entry.world !== undefined && entry.world !== null) {
@@ -723,20 +824,22 @@ export function canonicalizeClipEntry(entry, index = 0) {
   if (nonIdentityWorld) flags |= 4;
   else flags &= ~4;
 
-  let radii = [0, 0, 0, 0, 0, 0, 0, 0];
-  if (entry.radii !== undefined && entry.radii !== null) {
-    radii = readVec(entry.radii, 8, `${label}.radii`);
-  }
+  const radii = resolveEntryRadii(entry, boxWidth, boxHeight, clipPathOnly, label);
 
+  const styleClipPath = entry.style && typeof entry.style === 'object' ? entry.style.clipPath : undefined;
+  let clipPathRaw = entry.clipPath !== undefined ? entry.clipPath : styleClipPath;
+  if (typeof clipPathRaw === 'string' && clipPathRaw.trim().toLowerCase() === 'none') clipPathRaw = null;
   let clipPath = null;
-  if (entry.clipPath !== undefined && entry.clipPath !== null) {
-    const normalizedClipPath = canonicalizeClipPathValue(entry.clipPath, `${label}.clipPath`);
+  if (clipPathRaw !== undefined && clipPathRaw !== null) {
+    const normalizedClipPath = canonicalizeClipPathValue(clipPathRaw, `${label}.clipPath`);
     if (normalizedClipPath) {
       if (normalizedClipPath.flagOnly || normalizedClipPath.text !== null) flags |= 2;
       clipPath = normalizedClipPath.text;
     }
   }
 
+  // Canonical clip shape record: flags + rect[4] + world[6] + radii[8] = 19 f32 words
+  // (docs/03 §5.2 text says 18 f32; the listed fields actually sum to 19, tracked in M25 finding).
   const rectWords = rect.map(f32ToU32);
   const worldWords = world.map(f32ToU32);
   const radiiWords = radii.map(f32ToU32);
@@ -777,11 +880,21 @@ export function canonicalizeClipChain(clips) {
   });
 }
 
+function mixClipHash(base, secondary) {
+  let h = Math.imul(((base >>> 0) ^ 0x9e3779b9) >>> 0, 0x85ebca6b) >>> 0;
+  h = (h ^ (secondary >>> 0)) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
 export class ClipSetInterner {
   constructor(options = {}) {
     const hash = options.hash !== undefined ? options.hash : fnv1a32;
     if (typeof hash !== 'function') throw new TypeError('ClipSetInterner: hash must be a function');
+    const secondaryHash = options.secondaryHash !== undefined ? options.secondaryHash : fnv1a32;
+    if (typeof secondaryHash !== 'function') throw new TypeError('ClipSetInterner: secondaryHash must be a function');
     this._hash = hash;
+    this._secondaryHash = secondaryHash;
     this._keyToId = new Map();
     this._idToKey = new Map();
     this._collisions = 0;
@@ -821,7 +934,17 @@ export class ClipSetInterner {
     if (typeof digest !== 'number' || !Number.isInteger(digest) || digest < 0 || digest > U32_MAX) {
       throw new RangeError('ClipSetInterner: hash function must return a u32 integer');
     }
-    let candidate = digest === 0 ? 1 : digest;
+    const secondary = this._secondaryHash(key);
+    if (typeof secondary !== 'number' || !Number.isInteger(secondary) || secondary < 0 || secondary > U32_MAX) {
+      throw new RangeError('ClipSetInterner: secondaryHash function must return a u32 integer');
+    }
+    // Mix the caller hash with a content-derived secondary hash so constant/colliding
+    // primary hashes still assign stable ids independent of insertion order; collisions
+    // then walk a deterministic content-derived stride.
+    const start = mixClipHash(digest, secondary);
+    const step = ((secondary ^ 0x9e3779b9) | 1) >>> 0;
+    let attempt = 0;
+    let candidate = start === 0 ? 0x9e3779b9 : start;
     let collided = false;
     while (this._idToKey.has(candidate)) {
       if (!collided) {
@@ -829,7 +952,8 @@ export class ClipSetInterner {
         this._collisions += 1;
       }
       this._probes += 1;
-      candidate = (candidate + 1) >>> 0;
+      attempt += 1;
+      candidate = (start + Math.imul(attempt, step)) >>> 0;
       if (candidate === 0) candidate = 1;
     }
     this._keyToId.set(key, candidate);
