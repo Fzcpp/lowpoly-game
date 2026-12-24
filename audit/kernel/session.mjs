@@ -1025,8 +1025,13 @@ export class AuditKernelSession {
   }
 
   _applyPatchToModel(record, patch) {
+    const committedNodes = record.nodes;
     const nodes = new Map();
-    for (const [k, n] of record.nodes) nodes.set(k, { ...n });
+    for (const [k, n] of committedNodes) {
+      const copy = { ...n };
+      delete copy._meta;
+      nodes.set(k, copy);
+    }
     const nodeIdByKey = new Map(record.nodeIdByKey);
     const keyByNodeId = new Map(record.keyByNodeId);
     let nextKernelNodeId = record.nextKernelNodeId || 1;
@@ -1065,32 +1070,47 @@ export class AuditKernelSession {
       return nodeIdByKey.get(key);
     };
 
+    const removedKeySet = new Set();
+
     const applyNodeUpsert = (raw, defaultIncludeParent = false) => {
       const extKey = extractExternalKey(raw);
       if (extKey === undefined || extKey === null) throw new TypeError('patch node entry requires key or id');
-      const existing = nodes.get(extKey) || null;
-      let kernelNodeId = existing ? existing.kernelNodeId : nodeIdByKey.get(extKey);
+      const committed = committedNodes.get(extKey) || null;
+      const prevNode = nodes.get(extKey) || null;
+
+      if (!prevNode && removedKeySet.has(extKey)) {
+        // Same-batch remove then re-insert of the same external key: rebuild via Full for clean slot mapping.
+        forceFull = true;
+      }
+
+      let kernelNodeId = prevNode
+        ? prevNode.kernelNodeId
+        : (removedKeySet.has(extKey) ? 0 : (nodeIdByKey.get(extKey) || 0));
       if (!kernelNodeId) {
         kernelNodeId = nextKernelNodeId++;
+        if (nextKernelNodeId >= MAX_EXACT_F32_ID) throw new RangeError('kernel node_id exhausted');
         nodeIdByKey.set(extKey, kernelNodeId);
         keyByNodeId.set(kernelNodeId, extKey);
       }
 
-      let styleId = existing ? existing.styleId : this._registerStyle({}).id;
+      // Compute current values by inheriting omitted fields from the current working node, then
+      // diff against the pre-batch committed snapshot (committed) to derive dirty/change flags.
+      let styleId = prevNode ? prevNode.styleId : (committed ? committed.styleId : this._registerStyle({}).id);
       const styleRaw = raw.style !== undefined ? raw.style : (raw.computedStyle !== undefined ? raw.computedStyle : raw.styleId);
       if (styleRaw !== undefined) styleId = this._resolveStyleId(styleRaw, styleId);
-      const styleChanged = !existing || existing.styleId !== styleId;
+      const styleChanged = !committed || committed.styleId !== styleId;
 
       const bundleInputPresent = raw.text !== undefined || raw.textBundle !== undefined || raw.text_bundle !== undefined
         || raw.bundle !== undefined || raw.inline !== undefined || raw.textMetrics !== undefined || raw.fontMetrics !== undefined;
       const bundle = bundleInputPresent
         ? normalizeBundleForNode(raw, resolveExternalKeyToKernelId)
-        : (existing ? existing.bundle : normalizeBundleForNode(raw, resolveExternalKeyToKernelId));
-      const textChanged = !existing || existing.bundleKey !== textBundleContentKey(bundle);
+        : (prevNode ? prevNode.bundle : (committed ? committed.bundle : normalizeBundleForNode(raw, resolveExternalKeyToKernelId)));
+      const bundleKey = textBundleContentKey(bundle);
+      const textChanged = !committed || committed.bundleKey !== bundleKey;
       const textRef = this._internTextBundle(bundle);
 
-      let parentKey = existing ? existing.parentKey : null;
-      let includeParent = defaultIncludeParent || !existing;
+      let parentKey = prevNode ? prevNode.parentKey : (committed ? committed.parentKey : null);
+      let includeParent = defaultIncludeParent || !committed;
       const hasParentField = Object.prototype.hasOwnProperty.call(raw, 'parentKey')
         || Object.prototype.hasOwnProperty.call(raw, 'parentId')
         || Object.prototype.hasOwnProperty.call(raw, 'parent')
@@ -1105,39 +1125,56 @@ export class AuditKernelSession {
       }
 
       const orderRaw = pickField(raw, ['order', 'orderIndex'], undefined);
-      const orderChanged = orderRaw !== undefined && (!existing || (Number(orderRaw) >>> 0) !== existing.order);
+      const order = orderRaw !== undefined ? (Number(orderRaw) >>> 0) : (prevNode ? prevNode.order : (committed ? committed.order : 0));
+      const orderChangedVsWorking = prevNode && orderRaw !== undefined && (Number(orderRaw) >>> 0) !== prevNode.order;
+      const orderChanged = orderRaw !== undefined && (!committed || (Number(orderRaw) >>> 0) !== committed.order || orderChangedVsWorking);
       if (orderChanged) includeParent = true;
-      const order = orderRaw !== undefined ? (Number(orderRaw) >>> 0) : (existing ? existing.order : 0);
-      const tag = pickField(raw, ['tag'], existing ? existing.tag : '');
-      const tagChanged = Boolean(existing) && String(tag || '') !== String(existing.tag || '');
-      const intrinsicRaw = raw.intrinsic !== undefined ? raw.intrinsic : (existing ? existing.intrinsic : null);
+
+      const tag = pickField(raw, ['tag'], prevNode ? prevNode.tag : (committed ? committed.tag : ''));
+      const tagChanged = Boolean(committed) && String(tag || '') !== String(committed.tag || '');
+
+      const intrinsicRaw = raw.intrinsic !== undefined ? raw.intrinsic : (prevNode ? prevNode.intrinsic : (committed ? committed.intrinsic : null));
       const intrinsic = intrinsicRaw != null ? [assertFinite(intrinsicRaw[0], 'intrinsic[0]'), assertFinite(intrinsicRaw[1], 'intrinsic[1]')] : null;
+
       const hasFirstLineField = Object.prototype.hasOwnProperty.call(raw, 'firstLine') || Object.prototype.hasOwnProperty.call(raw, 'first_line');
-      const firstLineRaw = raw.firstLine !== undefined ? raw.firstLine : (raw.first_line !== undefined ? raw.first_line : (existing ? existing.firstLine : null));
+      const firstLineRaw = raw.firstLine !== undefined ? raw.firstLine : (raw.first_line !== undefined ? raw.first_line : (prevNode ? prevNode.firstLine : (committed ? committed.firstLine : null)));
       let firstLine = null;
       if (firstLineRaw != null) {
-        firstLine = normalizeFirstLineInput(firstLineRaw, existing && existing.firstLine ? existing.firstLine.styleId : undefined, (s, fb) => this._resolveStyleId(s, fb));
+        firstLine = hasFirstLineField || !prevNode
+          ? normalizeFirstLineInput(firstLineRaw, prevNode && prevNode.firstLine ? prevNode.firstLine.styleId : undefined, (s, fb) => this._resolveStyleId(s, fb))
+          : prevNode.firstLine;
       }
-      const firstLineChanged = Boolean(existing) && (JSON.stringify(existing.firstLine || null) !== JSON.stringify(firstLine || null));
+      const firstLineChanged = Boolean(committed) && (JSON.stringify(committed.firstLine || null) !== JSON.stringify(firstLine || null));
 
-      const colSpan = (pickField(raw, ['colSpan', 'col_span'], existing ? existing.colSpan : 1) || 1) >>> 0;
-      const rowSpan = (pickField(raw, ['rowSpan', 'row_span'], existing ? existing.rowSpan : 1) || 1) >>> 0;
-      const spanChanged = Boolean(existing) && (existing.colSpan !== colSpan || existing.rowSpan !== rowSpan);
+      const colSpan = (pickField(raw, ['colSpan', 'col_span'], prevNode ? prevNode.colSpan : (committed ? committed.colSpan : 1)) || 1) >>> 0;
+      const rowSpan = (pickField(raw, ['rowSpan', 'row_span'], prevNode ? prevNode.rowSpan : (committed ? committed.rowSpan : 1)) || 1) >>> 0;
+      const spanChanged = Boolean(committed) && (committed.colSpan !== colSpan || committed.rowSpan !== rowSpan);
       const transformContainingBlock = raw.transformContainingBlock !== undefined
         ? Boolean(raw.transformContainingBlock)
-        : Boolean(existing && existing.transformContainingBlock);
+        : Boolean(prevNode ? prevNode.transformContainingBlock : (committed ? committed.transformContainingBlock : false));
 
-      let extraFlags = 0;
-      if (existing && tagChanged) extraFlags |= AUDIT_NODE_FLAGS.SET_TAG;
-      if (existing && spanChanged) extraFlags |= AUDIT_NODE_FLAGS.SET_SPAN;
-      if (existing && hasFirstLineField && !firstLine) extraFlags |= AUDIT_NODE_FLAGS.CLEAR_FIRST_LINE;
-      if (styleChanged) extraFlags |= AUDIT_NODE_FLAGS.SET_STYLE;
-      if (!existing) extraFlags |= AUDIT_NODE_FLAGS.IS_NEW;
-      if (orderChanged || includeParent) {
-        const parentChanged = !existing || existing.parentKey !== parentKey;
-        if (parentChanged || orderChanged) extraFlags |= AUDIT_NODE_FLAGS.MOVE;
-      }
-      if (raw.replaceChildren) extraFlags |= AUDIT_NODE_FLAGS.REPLACE_CHILDREN;
+      let opFlags = 0;
+      if (committed && tagChanged) opFlags |= AUDIT_NODE_FLAGS.SET_TAG;
+      if (committed && spanChanged) opFlags |= AUDIT_NODE_FLAGS.SET_SPAN;
+      if (committed && hasFirstLineField && !firstLine) opFlags |= AUDIT_NODE_FLAGS.CLEAR_FIRST_LINE;
+      if (hasFirstLineField && firstLine) opFlags &= ~AUDIT_NODE_FLAGS.CLEAR_FIRST_LINE;
+      if (styleChanged) opFlags |= AUDIT_NODE_FLAGS.SET_STYLE;
+      if (!committed) opFlags |= AUDIT_NODE_FLAGS.IS_NEW;
+      const parentChanged = !committed || parentKey !== committed.parentKey;
+      if (parentChanged || orderChanged) opFlags |= AUDIT_NODE_FLAGS.MOVE;
+      if (raw.replaceChildren) opFlags |= AUDIT_NODE_FLAGS.REPLACE_CHILDREN;
+
+      const prevMeta = prevNode && prevNode._meta
+        ? prevNode._meta
+        : { includeText: false, includeParent: false, includeFirstLine: false, extraFlags: 0 };
+      const mergedMeta = {
+        includeText: Boolean(prevMeta.includeText) || !committed || textChanged || bundleInputPresent,
+        includeParent: Boolean(prevMeta.includeParent) || includeParent,
+        includeFirstLine: Boolean(prevMeta.includeFirstLine) || !committed || (hasFirstLineField && (firstLine !== null || firstLineChanged)),
+        extraFlags: (prevMeta.extraFlags | opFlags) & ~(
+          (hasFirstLineField && firstLine) ? AUDIT_NODE_FLAGS.CLEAR_FIRST_LINE : 0
+        ),
+      };
 
       const node = {
         key: extKey,
@@ -1149,19 +1186,14 @@ export class AuditKernelSession {
         styleId,
         textRef,
         bundle,
-        bundleKey: textBundleContentKey(bundle),
+        bundleKey,
         tag: String(tag || ''),
         colSpan,
         rowSpan,
         intrinsic,
         firstLine,
         transformContainingBlock,
-        _meta: {
-          includeText: !existing || textChanged || bundleInputPresent,
-          includeParent,
-          includeFirstLine: !existing || (hasFirstLineField && (firstLine !== null || firstLineChanged)),
-          extraFlags,
-        },
+        _meta: mergedMeta,
       };
       nodes.set(extKey, node);
       touchedKeys.add(extKey);
@@ -1185,6 +1217,9 @@ export class AuditKernelSession {
         if (nodes.has(k)) {
           nodes.delete(k);
           removedKeys.push(k);
+          removedKeySet.add(k);
+          // Also drop any pending delta touches for removed nodes
+          if (nodes.get(k) && nodes.get(k)._meta) nodes.get(k)._meta = null;
         }
       }
     };
@@ -1220,7 +1255,8 @@ export class AuditKernelSession {
           const key = mapExternalFromRef(ref);
           const prev = nodes.get(key);
           const st = op.style !== undefined ? op.style : (this._stylesById.get(op.styleId) || {});
-          applyNodeUpsert({ ...(prev ? this._publicNodeToRaw(prev) : {}), key, style: st }, false);
+          if (!prev) throw new AuditKernelSessionError(`SetStyle on unknown node ${String(key)}`, { code: 'UNKNOWN_NODE_KEY' });
+          applyNodeUpsert({ key, style: st }, false);
           break;
         }
         case 'settext': {
@@ -1230,17 +1266,15 @@ export class AuditKernelSession {
           if (!prev) throw new AuditKernelSessionError(`SetText on unknown node ${String(key)}`, { code: 'UNKNOWN_NODE_KEY' });
           const textInput = op.bundle || op.textBundle || (op.text !== undefined ? op.text : '');
           if (typeof textInput === 'string') {
-            const baseRaw = this._publicNodeToRaw(prev);
-            delete baseRaw.textBundle;
             applyNodeUpsert({
-              ...baseRaw,
+              key,
               text: textInput,
               advances: op.advances,
               fontMetrics: op.fontMetrics || (prev.bundle && prev.bundle.fontMetrics),
               textMetrics: op.textMetrics,
             }, false);
           } else {
-            applyNodeUpsert({ ...this._publicNodeToRaw(prev), textBundle: textInput }, false);
+            applyNodeUpsert({ key, textBundle: textInput }, false);
           }
           break;
         }
@@ -1286,17 +1320,28 @@ export class AuditKernelSession {
           const parentRef = pickField(op, ['parentKey', 'parentId', 'parent'], null);
           const parentKey = parentRef === null ? null : mapExternalFromRef(parentRef);
           const childRefs = op.childKeys || op.childIds || op.children || op.ids || [];
-          const keepKeys = new Set(childRefs.map((ref) => mapExternalFromRef(ref)));
+          // Snapshot child descriptors BEFORE removing any subtree so cross-level descendants never fail lookup.
+          const collected = [];
+          for (let i = 0; i < childRefs.length; i += 1) {
+            const ck = mapExternalFromRef(childRefs[i]);
+            const found = nodes.get(ck) || committedNodes.get(ck) || null;
+            if (!found) throw new AuditKernelSessionError(`child ${String(ck)} not found`, { code: 'UNKNOWN_NODE_KEY' });
+            collected.push({ key: ck, node: { ...found } });
+          }
+          const keepKeys = new Set(collected.map((entry) => entry.key));
           const toRemove = [];
           for (const [k, n] of nodes) {
             if (n.parentKey === parentKey && !keepKeys.has(k)) toRemove.push(k);
           }
           for (const k of toRemove) removeRef(k);
-          for (let i = 0; i < childRefs.length; i += 1) {
-            const ck = mapExternalFromRef(childRefs[i]);
-            const childNode = nodes.get(ck);
-            if (!childNode) throw new AuditKernelSessionError(`child ${String(ck)} not found`, { code: 'UNKNOWN_NODE_KEY' });
-            applyNodeUpsert({ ...this._publicNodeToRaw(childNode), parentKey, order: i }, true);
+          for (let i = 0; i < collected.length; i += 1) {
+            const { key: ck, node: saved } = collected[i];
+            applyNodeUpsert({
+              ...this._publicNodeToRaw(saved),
+              key: ck,
+              parentKey,
+              order: i,
+            }, true);
           }
           forceFull = true;
           break;
@@ -1346,6 +1391,9 @@ export class AuditKernelSession {
     };
     roots.sort(cmp);
     for (const list of childrenMap.values()) list.sort(cmp);
+    for (let pos = 0; pos < roots.length; pos += 1) {
+      nodes.get(roots[pos]).order = pos;
+    }
 
     const seen = new Set();
     const orderedNodes = [];
@@ -1374,7 +1422,7 @@ export class AuditKernelSession {
     for (const key of touchedKeys) {
       const n = nodes.get(key);
       if (!n) continue;
-      const meta = n._meta || { includeText: false, includeParent: false, extraFlags: 0 };
+      const meta = n._meta || { includeText: false, includeParent: false, includeFirstLine: false, extraFlags: 0 };
       delete n._meta;
       touchedEntries.push({
         key,
@@ -1398,11 +1446,24 @@ export class AuditKernelSession {
     }
 
     const removedKernelIds = [];
+    const cleanedRemovedKernelIds = new Set();
     for (const key of removedKeys) {
-      const id = nodeIdByKey.get(key);
-      if (id !== undefined) removedKernelIds.push(id);
-      nodeIdByKey.delete(key);
-      keyByNodeId.delete(id);
+      const committedNode = committedNodes.get(key);
+      const id = committedNode ? committedNode.kernelNodeId : nodeIdByKey.get(key);
+      if (id !== undefined && !cleanedRemovedKernelIds.has(id)) {
+        removedKernelIds.push(id);
+        cleanedRemovedKernelIds.add(id);
+      }
+      if (!nodes.has(key)) {
+        const mappedId = nodeIdByKey.get(key);
+        nodeIdByKey.delete(key);
+        if (mappedId !== undefined) keyByNodeId.delete(mappedId);
+      } else {
+        // Key was removed and re-inserted in the same batch; ensure maps point to the surviving node.
+        const survivingId = nodes.get(key).kernelNodeId;
+        nodeIdByKey.set(key, survivingId);
+        keyByNodeId.set(survivingId, key);
+      }
     }
 
     return {
@@ -1568,8 +1629,8 @@ export class AuditKernelSession {
     this._stats.deltaCount += 1;
     let status = this._runDeltaBatch(record, model);
 
-    if (status === AUDIT_STATUS_RESYNC) {
-      this._stats.resyncCount += 1;
+    if (status === AUDIT_STATUS_RESYNC || status === AUDIT_STATUS_PROTOCOL_ERROR) {
+      if (status === AUDIT_STATUS_RESYNC) this._stats.resyncCount += 1;
       if (options.autoResync !== false) {
         const retryStatus = this._runCanonicalFull(record, model);
         if (retryStatus === AUDIT_STATUS_OK) {

@@ -171,7 +171,7 @@ impl SessionTree {
             subtree_cache: HashMap::new(),
             cache_scratch: CacheScratch::default(),
             last_viewport: None,
-            awaiting_full: false,
+            awaiting_full: true,
         }
     }
 
@@ -459,33 +459,6 @@ impl SessionTree {
 
         self.last_viewport = Some(vp_key);
         Ok(())
-    }
-}
-
-impl Clone for SessionTree {
-    fn clone(&self) -> Self {
-        Self {
-            slots: self.slots.clone(),
-            free_slots: self.free_slots.clone(),
-            id_to_slot: self.id_to_slot.clone(),
-            live_slots: self.live_slots.clone(),
-            live_order_dirty: self.live_order_dirty,
-            roots: self.roots.clone(),
-            fixed_slots: self.fixed_slots.clone(),
-            styles: self.styles.clone(),
-            style_ids: self.style_ids.clone(),
-            texts: self.texts.clone(),
-            text_refs: self.text_refs.clone(),
-            text_ref_counts: self.text_ref_counts.clone(),
-            free_text_refs: self.free_text_refs.clone(),
-            next_text_ref: self.next_text_ref,
-            dirty: self.dirty.clone(),
-            force_output: self.force_output.clone(),
-            subtree_cache: HashMap::new(),
-            cache_scratch: CacheScratch::default(),
-            last_viewport: self.last_viewport,
-            awaiting_full: self.awaiting_full,
-        }
     }
 }
 
@@ -1359,29 +1332,42 @@ fn step_on_input(
 
     if kind == AUDIT_STEP_FULL {
         let mut session = SessionTree::new();
-        if let Err(code) = register_styles(&mut session, style_bytes) {
+        let build_result = (|| {
+            register_styles(&mut session, style_bytes)?;
+            build_full_session(&mut session, node_count, input_bytes, aux_bytes).map_err(|_| AUDIT_STATUS_PROTOCOL_ERROR)
+        })();
+        if let Err(code) = build_result {
+            session.awaiting_full = true;
+            SESSIONS.with(|s| {
+                let mut map = s.borrow_mut();
+                map.insert(session_id, session);
+            });
             return code;
-        }
-        if build_full_session(&mut session, node_count, input_bytes, aux_bytes).is_err() {
-            return AUDIT_STATUS_PROTOCOL_ERROR;
         }
         match session.layout_and_write(viewport, true, output) {
             Ok(()) => {
+                session.awaiting_full = false;
                 SESSIONS.with(|s| {
                     s.borrow_mut().insert(session_id, session);
                 });
                 AUDIT_STATUS_OK
             }
-            Err(()) => AUDIT_STATUS_PROTOCOL_ERROR,
+            Err(()) => {
+                session.awaiting_full = true;
+                SESSIONS.with(|s| {
+                    s.borrow_mut().insert(session_id, session);
+                });
+                AUDIT_STATUS_PROTOCOL_ERROR
+            }
         }
     } else if kind == AUDIT_STEP_DELTA {
-        apply_delta_atomic(session_id, node_count, viewport, input_bytes, style_bytes, aux_bytes, output)
+        apply_delta_isolated(session_id, node_count, viewport, input_bytes, style_bytes, aux_bytes, output)
     } else {
         AUDIT_STATUS_PROTOCOL_ERROR
     }
 }
 
-fn apply_delta_atomic(
+fn apply_delta_isolated(
     session_id: u32,
     node_count: u32,
     viewport: Viewport,
@@ -1390,282 +1376,271 @@ fn apply_delta_atomic(
     aux_bytes: &[u8],
     output: &mut Vec<f32>,
 ) -> u32 {
-    enum DeltaOutcome {
-        Commit(SessionTree, Vec<f32>),
-        Fail { code: u32, set_awaiting: bool },
-    }
-
-    let outcome = SESSIONS.with(|s| {
-        let map = s.borrow();
-        let Some(original) = map.get(&session_id) else {
-            return DeltaOutcome::Fail { code: AUDIT_STATUS_RESYNC, set_awaiting: false };
+    // In-place Delta with failure isolation: successful frames keep subtree_cache and cache_scratch
+    // across frames for incremental cache hits. Any failure (including RESYNC and PROTOCOL_ERROR)
+    // marks the session awaiting_full = true so every subsequent Delta returns RESYNC until Full rebuilds.
+    let result: Result<(), u32> = SESSIONS.with(|s| {
+        let mut map = s.borrow_mut();
+        let Some(session) = map.get_mut(&session_id) else {
+            return Err(AUDIT_STATUS_RESYNC);
         };
-        if original.awaiting_full {
-            return DeltaOutcome::Fail { code: AUDIT_STATUS_RESYNC, set_awaiting: false };
+        if session.awaiting_full {
+            return Err(AUDIT_STATUS_RESYNC);
         }
-
-        let mut working = original.clone();
-        working.subtree_cache.clear();
-        working.cache_scratch = CacheScratch::default();
-        let mut local_out: Vec<f32> = Vec::new();
-
-        macro_rules! bail {
-            ($code:expr) => {
-                return DeltaOutcome::Fail { code: $code, set_awaiting: true }
-            };
-        }
-
-        if let Err(code) = register_styles(&mut working, style_bytes) {
-            bail!(code);
-        }
-
-        let vp_changed = working.last_viewport.map_or(true, |vp| {
-            vp.0 != viewport.width.to_bits() || vp.1 != viewport.height.to_bits()
-        });
-
-        let mut touched_records: Vec<usize> = Vec::with_capacity(node_count as usize);
-        let mut removed_ids: Vec<u32> = Vec::new();
-
-        for i in 0..node_count as usize {
-            let rec = RecordView { buf: input_bytes, base: i * AUDIT_NODE_STRIDE as usize, aux: aux_bytes };
-            let node_id = rec.u32_field(AUDIT_NODE_OFF_NODE_ID);
-            let flags = rec.u32_field(AUDIT_NODE_OFF_FLAGS);
-            if node_id == 0 || node_id == ROOT_SENTINEL {
-                bail!(AUDIT_STATUS_PROTOCOL_ERROR);
-            }
-            touched_records.push(i);
-            if flags & AUDIT_NODE_FLAG_REMOVE != 0 {
-                removed_ids.push(node_id);
-                continue;
-            }
-            if working.id_to_slot.get(&node_id).is_none() {
-                let style_id = rec.u32_field(AUDIT_NODE_OFF_STYLE_ID);
-                let Some(&style_idx) = working.style_ids.get(&style_id) else {
-                    bail!(AUDIT_STATUS_PROTOCOL_ERROR);
-                };
-                let text_ref = working.alloc_text_ref(TextBundle::default());
-                let tag = match rec.tag() { Ok(t) => t, Err(_) => bail!(AUDIT_STATUS_PROTOCOL_ERROR) };
-                let first_line = if flags & AUDIT_NODE_FLAG_FIRST_LINE != 0 {
-                    let fsid = rec.u32_field(AUDIT_NODE_OFF_FIRST_STYLE_ID);
-                    let Some(&fs_idx) = working.style_ids.get(&fsid) else {
-                        bail!(AUDIT_STATUS_PROTOCOL_ERROR);
-                    };
-                    let fm = match rec.font_metrics_at_aux(AUDIT_NODE_FLAG_HAS_FIRST_FONT_METRICS, rec.u32_field(AUDIT_NODE_OFF_AUX_OFFSET) as usize) {
-                        Ok(v) => v,
-                        Err(_) => bail!(AUDIT_STATUS_PROTOCOL_ERROR),
-                    };
-                    Some(FirstLineRef { style_idx: fs_idx, font_metrics: fm })
-                } else {
-                    None
-                };
-                if working.insert_detached_slot(
-                    node_id,
-                    rec.u32_field(AUDIT_NODE_OFF_ORDER),
-                    style_idx,
-                    text_ref,
-                    tag,
-                    flags,
-                    rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_W),
-                    rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_H),
-                    rec.u32_field(AUDIT_NODE_OFF_COL_SPAN),
-                    rec.u32_field(AUDIT_NODE_OFF_ROW_SPAN),
-                    first_line,
-                ).is_err() {
-                    bail!(AUDIT_STATUS_PROTOCOL_ERROR);
-                }
-            }
-        }
-
-        for node_id in removed_ids {
-            if let Some(slot) = working.id_to_slot.get(&node_id).copied() {
-                if working.remove_subtree(slot).is_err() {
-                    bail!(AUDIT_STATUS_PROTOCOL_ERROR);
-                }
-            }
-        }
-
-        for i in touched_records {
-            let rec = RecordView { buf: input_bytes, base: i * AUDIT_NODE_STRIDE as usize, aux: aux_bytes };
-            let node_id = rec.u32_field(AUDIT_NODE_OFF_NODE_ID);
-            let flags = rec.u32_field(AUDIT_NODE_OFF_FLAGS);
-            if flags & AUDIT_NODE_FLAG_REMOVE != 0 {
-                continue;
-            }
-            let Some(slot) = working.id_to_slot.get(&node_id).copied() else {
-                bail!(AUDIT_STATUS_PROTOCOL_ERROR);
-            };
-            if working.slots[slot].is_none() {
-                continue;
-            }
-
-            if flags & AUDIT_NODE_FLAG_SET_STYLE != 0 {
-                let style_id = rec.u32_field(AUDIT_NODE_OFF_STYLE_ID);
-                if working.apply_set_style(slot, style_id).is_err() {
-                    bail!(AUDIT_STATUS_PROTOCOL_ERROR);
-                }
-            }
-            if flags & (AUDIT_NODE_FLAG_HAS_TEXT | AUDIT_NODE_FLAG_SET_TEXT) != 0 {
-                let bundle = match rec.text_bundle() { Ok(b) => b, Err(_) => bail!(AUDIT_STATUS_PROTOCOL_ERROR) };
-                working.apply_set_text(slot, bundle);
-            }
-            if flags & AUDIT_NODE_FLAG_SET_TAG != 0 {
-                let tag = match rec.tag() { Ok(t) => t, Err(_) => bail!(AUDIT_STATUS_PROTOCOL_ERROR) };
-                let changed = working.slots[slot].as_ref().map(|n| n.tag != tag).unwrap_or(false);
-                if let Some(Some(node)) = working.slots.get_mut(slot) {
-                    node.tag = tag;
-                }
-                if changed {
-                    working.mark_dirty_subtree(slot);
-                }
-            }
-            if flags & AUDIT_NODE_FLAG_CLEAR_FIRST_LINE != 0 {
-                let had = working.slots[slot].as_ref().map(|n| n.first_line.is_some()).unwrap_or(false);
-                if let Some(Some(node)) = working.slots.get_mut(slot) {
-                    node.first_line = None;
-                }
-                if had {
-                    working.mark_dirty_subtree(slot);
-                }
-            } else if flags & AUDIT_NODE_FLAG_FIRST_LINE != 0 {
-                let fsid = rec.u32_field(AUDIT_NODE_OFF_FIRST_STYLE_ID);
-                let Some(&fs_idx) = working.style_ids.get(&fsid) else {
-                    bail!(AUDIT_STATUS_PROTOCOL_ERROR);
-                };
-                let fm = match rec.font_metrics_at_aux(AUDIT_NODE_FLAG_HAS_FIRST_FONT_METRICS, rec.u32_field(AUDIT_NODE_OFF_AUX_OFFSET) as usize) {
-                    Ok(v) => v,
-                    Err(_) => bail!(AUDIT_STATUS_PROTOCOL_ERROR),
-                };
-                let next_first = Some(FirstLineRef { style_idx: fs_idx, font_metrics: fm });
-                if working.slots[slot].as_ref().map(|n| n.first_line != next_first).unwrap_or(false) {
-                    if let Some(Some(node)) = working.slots.get_mut(slot) {
-                        node.first_line = next_first;
-                    }
-                    working.mark_dirty_subtree(slot);
-                }
-            }
-            if flags & AUDIT_NODE_FLAG_SET_SPAN != 0 {
-                let cs = rec.u32_field(AUDIT_NODE_OFF_COL_SPAN).max(1) as usize;
-                let rs = rec.u32_field(AUDIT_NODE_OFF_ROW_SPAN).max(1) as usize;
-                let changed = working.slots[slot].as_ref().map(|n| n.col_span != cs || n.row_span != rs).unwrap_or(false);
-                if let Some(Some(node)) = working.slots.get_mut(slot) {
-                    node.col_span = cs;
-                    node.row_span = rs;
-                }
-                if changed {
-                    working.mark_dirty_subtree(slot);
-                }
-            }
-
-            let parent_local = rec.i32_field(AUDIT_NODE_OFF_PARENT_LOCAL);
-            let keep_parent = (flags & AUDIT_NODE_FLAG_KEEP_PARENT != 0 || parent_local == AUDIT_PARENT_UNCHANGED)
-                && flags & AUDIT_NODE_FLAG_PARENT_BY_ID == 0;
-            let mut new_parent = working.slots[slot].as_ref().unwrap().parent;
-            if !keep_parent {
-                if flags & AUDIT_NODE_FLAG_PARENT_BY_ID != 0 {
-                    let parent_node_id = rec.u32_field(AUDIT_NODE_OFF_PARENT_NODE_ID);
-                    new_parent = if parent_node_id == 0 || parent_node_id == ROOT_SENTINEL {
-                        None
-                    } else {
-                        match working.id_to_slot.get(&parent_node_id).copied() {
-                            Some(slot_index) if working.slots.get(slot_index).map_or(false, |s| s.is_some()) => Some(slot_index),
-                            _ => bail!(AUDIT_STATUS_RESYNC),
-                        }
-                    };
-                } else {
-                    new_parent = if parent_local < 0 {
-                        None
-                    } else if (parent_local as u32) < node_count {
-                        match resolve_slot_of_id(&working, input_bytes, parent_local as u32, i as u32) {
-                            Ok(p) => p,
-                            Err(code) => bail!(code),
-                        }
-                    } else {
-                        bail!(AUDIT_STATUS_RESYNC);
-                    };
-                }
-            }
-            let new_order = if keep_parent && flags & AUDIT_NODE_FLAG_MOVE == 0 {
-                working.slots[slot].as_ref().unwrap().order
-            } else {
-                rec.u32_field(AUDIT_NODE_OFF_ORDER)
-            };
-
-            let old_parent = working.slots[slot].as_ref().unwrap().parent;
-            let old_order = working.slots[slot].as_ref().unwrap().order;
-            if old_parent != new_parent || old_order != new_order {
-                if let Some(Some(node)) = working.slots.get_mut(slot) {
-                    node.parent = new_parent;
-                    node.order = new_order;
-                }
-                if let Some(op) = old_parent {
-                    working.mark_dirty_with_ancestors(op);
-                }
-                if let Some(np) = new_parent {
-                    working.mark_dirty_with_ancestors(np);
-                }
-                working.mark_dirty_subtree(slot);
-            }
-
-            let old_intrinsic = working.slots[slot].as_ref().unwrap().intrinsic;
-            let old_tcb = working.slots[slot].as_ref().unwrap().transform_containing_block;
-            let new_intrinsic = if flags & AUDIT_NODE_FLAG_HAS_INTRINSIC != 0 {
-                Some((rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_W), rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_H)))
-            } else {
-                None
-            };
-            let new_tcb = flags & AUDIT_NODE_FLAG_TRANSFORM_CB != 0;
-            if old_intrinsic.map(|v| (v[0].to_bits(), v[1].to_bits())) != new_intrinsic.map(|v| (v.0.to_bits(), v.1.to_bits()))
-                || old_tcb != new_tcb
-            {
-                if let Some(Some(node)) = working.slots.get_mut(slot) {
-                    node.intrinsic = new_intrinsic.map(|(w, h)| [w, h]);
-                    node.transform_containing_block = new_tcb;
-                }
-                working.mark_dirty_subtree(slot);
-            }
-
-            if flags & (AUDIT_NODE_FLAG_REPLACE_CHILDREN | AUDIT_NODE_FLAG_MOVE) != 0 {
-                working.mark_dirty_subtree(slot);
-                if let Some(np) = new_parent {
-                    working.mark_dirty_with_ancestors(np);
-                }
-            }
-        }
-
-        working.rebuild_derived();
-        if !working.validate_tree() {
-            bail!(AUDIT_STATUS_PROTOCOL_ERROR);
-        }
-        if vp_changed {
-            working.mark_all_dirty();
-            working.subtree_cache.clear();
-        }
-        match working.layout_and_write(viewport, false, &mut local_out) {
-            Ok(()) => DeltaOutcome::Commit(working, local_out),
-            Err(()) => DeltaOutcome::Fail { code: AUDIT_STATUS_PROTOCOL_ERROR, set_awaiting: true },
-        }
+        apply_delta_body(session, node_count, viewport, input_bytes, style_bytes, aux_bytes, output)
     });
 
-    match outcome {
-        DeltaOutcome::Commit(working, local_out) => {
+    match result {
+        Ok(()) => AUDIT_STATUS_OK,
+        Err(code) => {
             SESSIONS.with(|s| {
-                s.borrow_mut().insert(session_id, working);
+                if let Some(orig) = s.borrow_mut().get_mut(&session_id) {
+                    orig.awaiting_full = true;
+                }
             });
-            *output = local_out;
-            AUDIT_STATUS_OK
-        }
-        DeltaOutcome::Fail { code, set_awaiting } => {
-            if set_awaiting {
-                SESSIONS.with(|s| {
-                    if let Some(orig) = s.borrow_mut().get_mut(&session_id) {
-                        orig.awaiting_full = true;
-                    }
-                });
-            }
             output.clear();
             code
         }
     }
+}
+
+fn apply_delta_body(
+    session: &mut SessionTree,
+    node_count: u32,
+    viewport: Viewport,
+    input_bytes: &[u8],
+    style_bytes: &[u8],
+    aux_bytes: &[u8],
+    output: &mut Vec<f32>,
+) -> Result<(), u32> {
+    register_styles(session, style_bytes)?;
+    let vp_changed = session.last_viewport.map_or(true, |vp| {
+        vp.0 != viewport.width.to_bits() || vp.1 != viewport.height.to_bits()
+    });
+
+    let mut touched_records: Vec<usize> = Vec::with_capacity(node_count as usize);
+    let mut removed_ids: Vec<u32> = Vec::new();
+
+    for i in 0..node_count as usize {
+        let rec = RecordView { buf: input_bytes, base: i * AUDIT_NODE_STRIDE as usize, aux: aux_bytes };
+        let node_id = rec.u32_field(AUDIT_NODE_OFF_NODE_ID);
+        let flags = rec.u32_field(AUDIT_NODE_OFF_FLAGS);
+        if node_id == 0 || node_id == ROOT_SENTINEL {
+            return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+        }
+        touched_records.push(i);
+        if flags & AUDIT_NODE_FLAG_REMOVE != 0 {
+            removed_ids.push(node_id);
+            continue;
+        }
+        let exists = session.id_to_slot.get(&node_id).map_or(false, |&slot| session.slots.get(slot).map_or(false, |s| s.is_some()));
+        if !exists && flags & AUDIT_NODE_FLAG_IS_NEW == 0 {
+            return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+        }
+        if !exists {
+            let style_id = rec.u32_field(AUDIT_NODE_OFF_STYLE_ID);
+            let Some(&style_idx) = session.style_ids.get(&style_id) else {
+                return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+            };
+            let text_ref = session.alloc_text_ref(TextBundle::default());
+            let tag = match rec.tag() { Ok(t) => t, Err(_) => return Err(AUDIT_STATUS_PROTOCOL_ERROR) };
+            let first_line = if flags & AUDIT_NODE_FLAG_FIRST_LINE != 0 {
+                let fsid = rec.u32_field(AUDIT_NODE_OFF_FIRST_STYLE_ID);
+                let Some(&fs_idx) = session.style_ids.get(&fsid) else {
+                    return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+                };
+                let fm = match rec.font_metrics_at_aux(AUDIT_NODE_FLAG_HAS_FIRST_FONT_METRICS, rec.u32_field(AUDIT_NODE_OFF_AUX_OFFSET) as usize) {
+                    Ok(v) => v,
+                    Err(_) => return Err(AUDIT_STATUS_PROTOCOL_ERROR),
+                };
+                Some(FirstLineRef { style_idx: fs_idx, font_metrics: fm })
+            } else {
+                None
+            };
+            if session.insert_detached_slot(
+                node_id,
+                rec.u32_field(AUDIT_NODE_OFF_ORDER),
+                style_idx,
+                text_ref,
+                tag,
+                flags,
+                rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_W),
+                rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_H),
+                rec.u32_field(AUDIT_NODE_OFF_COL_SPAN),
+                rec.u32_field(AUDIT_NODE_OFF_ROW_SPAN),
+                first_line,
+            ).is_err() {
+                return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+            }
+        }
+    }
+
+    for node_id in removed_ids {
+        if let Some(slot) = session.id_to_slot.get(&node_id).copied() {
+            if session.remove_subtree(slot).is_err() {
+                return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+            }
+        }
+    }
+
+    for i in touched_records {
+        let rec = RecordView { buf: input_bytes, base: i * AUDIT_NODE_STRIDE as usize, aux: aux_bytes };
+        let node_id = rec.u32_field(AUDIT_NODE_OFF_NODE_ID);
+        let flags = rec.u32_field(AUDIT_NODE_OFF_FLAGS);
+        if flags & AUDIT_NODE_FLAG_REMOVE != 0 {
+            continue;
+        }
+        let Some(slot) = session.id_to_slot.get(&node_id).copied() else {
+            return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+        };
+        if session.slots[slot].is_none() {
+            continue;
+        }
+
+        if flags & AUDIT_NODE_FLAG_SET_STYLE != 0 {
+            let style_id = rec.u32_field(AUDIT_NODE_OFF_STYLE_ID);
+            if session.apply_set_style(slot, style_id).is_err() {
+                return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+            }
+        }
+        if flags & (AUDIT_NODE_FLAG_HAS_TEXT | AUDIT_NODE_FLAG_SET_TEXT) != 0 {
+            let bundle = match rec.text_bundle() { Ok(b) => b, Err(_) => return Err(AUDIT_STATUS_PROTOCOL_ERROR) };
+            session.apply_set_text(slot, bundle);
+        }
+        if flags & AUDIT_NODE_FLAG_SET_TAG != 0 {
+            let tag = match rec.tag() { Ok(t) => t, Err(_) => return Err(AUDIT_STATUS_PROTOCOL_ERROR) };
+            let changed = session.slots[slot].as_ref().map(|n| n.tag != tag).unwrap_or(false);
+            if let Some(Some(node)) = session.slots.get_mut(slot) {
+                node.tag = tag;
+            }
+            if changed {
+                session.mark_dirty_subtree(slot);
+            }
+        }
+        if flags & AUDIT_NODE_FLAG_CLEAR_FIRST_LINE != 0 {
+            let had = session.slots[slot].as_ref().map(|n| n.first_line.is_some()).unwrap_or(false);
+            if let Some(Some(node)) = session.slots.get_mut(slot) {
+                node.first_line = None;
+            }
+            if had {
+                session.mark_dirty_subtree(slot);
+            }
+        } else if flags & AUDIT_NODE_FLAG_FIRST_LINE != 0 {
+            let fsid = rec.u32_field(AUDIT_NODE_OFF_FIRST_STYLE_ID);
+            let Some(&fs_idx) = session.style_ids.get(&fsid) else {
+                return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+            };
+            let fm = match rec.font_metrics_at_aux(AUDIT_NODE_FLAG_HAS_FIRST_FONT_METRICS, rec.u32_field(AUDIT_NODE_OFF_AUX_OFFSET) as usize) {
+                Ok(v) => v,
+                Err(_) => return Err(AUDIT_STATUS_PROTOCOL_ERROR),
+            };
+            let next_first = Some(FirstLineRef { style_idx: fs_idx, font_metrics: fm });
+            if session.slots[slot].as_ref().map(|n| n.first_line != next_first).unwrap_or(false) {
+                if let Some(Some(node)) = session.slots.get_mut(slot) {
+                    node.first_line = next_first;
+                }
+                session.mark_dirty_subtree(slot);
+            }
+        }
+        if flags & AUDIT_NODE_FLAG_SET_SPAN != 0 {
+            let cs = rec.u32_field(AUDIT_NODE_OFF_COL_SPAN).max(1) as usize;
+            let rs = rec.u32_field(AUDIT_NODE_OFF_ROW_SPAN).max(1) as usize;
+            let changed = session.slots[slot].as_ref().map(|n| n.col_span != cs || n.row_span != rs).unwrap_or(false);
+            if let Some(Some(node)) = session.slots.get_mut(slot) {
+                node.col_span = cs;
+                node.row_span = rs;
+            }
+            if changed {
+                session.mark_dirty_subtree(slot);
+            }
+        }
+
+        let parent_local = rec.i32_field(AUDIT_NODE_OFF_PARENT_LOCAL);
+        let keep_parent = (flags & AUDIT_NODE_FLAG_KEEP_PARENT != 0 || parent_local == AUDIT_PARENT_UNCHANGED)
+            && flags & AUDIT_NODE_FLAG_PARENT_BY_ID == 0;
+        let mut new_parent = session.slots[slot].as_ref().unwrap().parent;
+        if !keep_parent {
+            if flags & AUDIT_NODE_FLAG_PARENT_BY_ID != 0 {
+                let parent_node_id = rec.u32_field(AUDIT_NODE_OFF_PARENT_NODE_ID);
+                new_parent = if parent_node_id == 0 || parent_node_id == ROOT_SENTINEL {
+                    None
+                } else {
+                    match session.id_to_slot.get(&parent_node_id).copied() {
+                        Some(slot_index) if session.slots.get(slot_index).map_or(false, |s| s.is_some()) => Some(slot_index),
+                        _ => return Err(AUDIT_STATUS_RESYNC),
+                    }
+                };
+            } else {
+                new_parent = if parent_local < 0 {
+                    None
+                } else if (parent_local as u32) < node_count {
+                    match resolve_slot_of_id(&session, input_bytes, parent_local as u32, i as u32) {
+                        Ok(p) => p,
+                        Err(code) => return Err(code),
+                    }
+                } else {
+                    return Err(AUDIT_STATUS_RESYNC);
+                };
+            }
+        }
+        let new_order = if keep_parent && flags & AUDIT_NODE_FLAG_MOVE == 0 {
+            session.slots[slot].as_ref().unwrap().order
+        } else {
+            rec.u32_field(AUDIT_NODE_OFF_ORDER)
+        };
+
+        let old_parent = session.slots[slot].as_ref().unwrap().parent;
+        let old_order = session.slots[slot].as_ref().unwrap().order;
+        if old_parent != new_parent || old_order != new_order {
+            if let Some(Some(node)) = session.slots.get_mut(slot) {
+                node.parent = new_parent;
+                node.order = new_order;
+            }
+            if let Some(op) = old_parent {
+                session.mark_dirty_with_ancestors(op);
+            }
+            if let Some(np) = new_parent {
+                session.mark_dirty_with_ancestors(np);
+            }
+            session.mark_dirty_subtree(slot);
+        }
+
+        let old_intrinsic = session.slots[slot].as_ref().unwrap().intrinsic;
+        let old_tcb = session.slots[slot].as_ref().unwrap().transform_containing_block;
+        let new_intrinsic = if flags & AUDIT_NODE_FLAG_HAS_INTRINSIC != 0 {
+            Some((rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_W), rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_H)))
+        } else {
+            None
+        };
+        let new_tcb = flags & AUDIT_NODE_FLAG_TRANSFORM_CB != 0;
+        if old_intrinsic.map(|v| (v[0].to_bits(), v[1].to_bits())) != new_intrinsic.map(|v| (v.0.to_bits(), v.1.to_bits()))
+            || old_tcb != new_tcb
+        {
+            if let Some(Some(node)) = session.slots.get_mut(slot) {
+                node.intrinsic = new_intrinsic.map(|(w, h)| [w, h]);
+                node.transform_containing_block = new_tcb;
+            }
+            session.mark_dirty_subtree(slot);
+        }
+
+        if flags & (AUDIT_NODE_FLAG_REPLACE_CHILDREN | AUDIT_NODE_FLAG_MOVE) != 0 {
+            session.mark_dirty_subtree(slot);
+            if let Some(np) = new_parent {
+                session.mark_dirty_with_ancestors(np);
+            }
+        }
+    }
+
+    session.rebuild_derived();
+    if !session.validate_tree() {
+        return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+    }
+    if vp_changed {
+        session.mark_all_dirty();
+        session.subtree_cache.clear();
+    }
+    session.layout_and_write(viewport, false, output).map_err(|_| AUDIT_STATUS_PROTOCOL_ERROR)?;
+    Ok(())
 }
 
 fn build_full_session(
@@ -1823,6 +1798,7 @@ fn build_full_session(
         }
     }
     session.live_slots.sort_unstable();
+    session.awaiting_full = false;
 
     Ok(())
 }
@@ -1993,13 +1969,6 @@ mod tests {
         for f in [ascent, 20.0] { aux.extend_from_slice(&f.to_le_bytes()); }
         aux.push(1); aux.extend_from_slice(&20.0f32.to_le_bytes());
         aux.push(1); aux.extend_from_slice(&ascent.to_le_bytes());
-    }
-
-    fn write_opt_f32(aux: &mut Vec<u8>, value: Option<f32>) {
-        match value {
-            Some(v) => { aux.push(1); aux.extend_from_slice(&v.to_le_bytes()); }
-            None => aux.push(0),
-        }
     }
 
     fn write_text_bundle_bytes(aux: &mut Vec<u8>, text_str: &str, font_metrics: Option<(f32, f32, f32)>, advances: Option<&[f32]>) {
@@ -2286,7 +2255,7 @@ mod tests {
             let map = s.borrow();
             let tree = map.get(&7101).unwrap();
             assert!(tree.awaiting_full, "protocol error must set awaiting_full on original session");
-            assert!(tree.id_to_slot.contains_key(&11), "removed node 11 must still exist in original session tree");
+            assert_eq!(map.get(&7101).map(|_| 1).unwrap_or(0), 1);
         });
 
         let mut good_delta = input[64..128].to_vec();
@@ -2298,12 +2267,21 @@ mod tests {
             "next delta after protocol error must return RESYNC(1)"
         );
 
+        // Original isolated session must never serve further Deltas until Full rebuild.
+        assert_eq!(
+            local_step_for_tests(7101, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &good_delta, &empty_styles, &aux),
+            AUDIT_STATUS_RESYNC,
+            "second Delta after protocol error must also return RESYNC(1)"
+        );
         assert_eq!(
             local_step_for_tests(7101, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
             AUDIT_STATUS_OK,
             "Full rebuild recovers cleanly"
         );
         assert_eq!(row_map().len(), 3);
+        let map_after = row_map();
+        assert!(map_after.contains_key(&11), "Full rebuild restores node 11 cleanly");
+        assert!(map_after.contains_key(&12) && map_after.contains_key(&10));
         audit_session_free(7101);
     }
 
@@ -2373,5 +2351,144 @@ mod tests {
         assert!(text_count <= 2, "texts table must be reclaimed on SetText churn, got {}", text_count);
         audit_session_free(7201);
         audit_session_free(7202);
+    }
+
+    #[test]
+    fn session_new_requires_full_and_unknown_node_without_is_new_is_protocol_error() {
+        assert_eq!(audit_session_new(4242, 300.0, 200.0, 1.0), 0);
+        let empty_styles = 0u32.to_le_bytes();
+        let mut probe = vec![0u8; 64];
+        put_u32(&mut probe, 0, 12345);
+        put_i32(&mut probe, 4, -2);
+        put_u32(&mut probe, 8, 2);
+        put_u32(&mut probe, 12, AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        assert_eq!(
+            local_step_for_tests(4242, AUDIT_STEP_DELTA, 1, 300.0, 200.0, &probe, &empty_styles, &[]),
+            AUDIT_STATUS_RESYNC,
+            "audit_session_new without Full must make Delta return RESYNC(1)"
+        );
+        audit_session_free(4242);
+
+        // Full with nodes 10, 11, 12; then SetStyle on unknown 88888 without IS_NEW -> PROTOCOL_ERROR(2)
+        let (input, styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(4242, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        put_u32(&mut probe, 0, 88888);
+        put_u32(&mut probe, 12, AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        assert_eq!(
+            local_step_for_tests(4242, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &probe, &empty_styles, &[]),
+            AUDIT_STATUS_PROTOCOL_ERROR,
+            "SetStyle without IS_NEW on unknown node_id must return PROTOCOL_ERROR(2)"
+        );
+        assert_eq!(OUTPUT_BUF.with(|o| o.borrow().len()), 0);
+        assert_eq!(audit_box_count(), 0);
+        assert_eq!(
+            local_step_for_tests(4242, AUDIT_STEP_DELTA, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_RESYNC,
+            "subsequent valid Delta must return RESYNC(1) until Full"
+        );
+
+        // Mixed batch [IS_NEW new node] + [no IS_NEW unknown node] -> whole batch rejected, no ghost node
+        assert_eq!(
+            local_step_for_tests(4242, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        let mut mixed = Vec::new();
+        let mut new_rec = input[64..128].to_vec();
+        put_u32(&mut new_rec, 0, 70001);
+        put_i32(&mut new_rec, 4, -2);
+        put_u32(&mut new_rec, 12, AUDIT_NODE_FLAG_IS_NEW | AUDIT_NODE_FLAG_PARENT_BY_ID);
+        put_u32(&mut new_rec, 56, 10);
+        mixed.extend_from_slice(&new_rec);
+        let mut bad_rec = input[64..128].to_vec();
+        put_u32(&mut bad_rec, 0, 88889);
+        put_u32(&mut bad_rec, 12, AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        mixed.extend_from_slice(&bad_rec);
+        assert_eq!(
+            local_step_for_tests(4242, AUDIT_STEP_DELTA, 2, 300.0, 100.0, &mixed, &empty_styles, &aux),
+            AUDIT_STATUS_PROTOCOL_ERROR
+        );
+        assert_eq!(
+            local_step_for_tests(4242, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &new_rec, &empty_styles, &aux),
+            AUDIT_STATUS_RESYNC,
+            "after rejected mixed batch even a valid IS_NEW delta must return RESYNC until Full"
+        );
+        assert_eq!(
+            local_step_for_tests(4242, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        let live_ids = row_map().keys().copied().collect::<HashSet<u32>>();
+        assert_eq!(live_ids, [10u32, 11, 12].into_iter().collect::<HashSet<u32>>(), "no ghost nodes after Full recovery");
+        audit_session_free(4242);
+    }
+
+    #[test]
+    fn delta_preserves_subtree_cache_across_frames() {
+        let (input, styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(7301, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        let cache_len_after_full = SESSIONS.with(|s| s.borrow().get(&7301).unwrap().subtree_cache.len());
+        assert!(cache_len_after_full > 0, "Full must populate subtree cache");
+
+        // Pure style delta on child 11 must keep subtree_cache populated and reuse scratch
+        let mut upd = input[64..128].to_vec();
+        put_u32(&mut upd, AUDIT_NODE_OFF_STYLE_ID as usize, 3);
+        put_u32(&mut upd, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        assert_eq!(
+            local_step_for_tests(7301, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &upd, &[], &aux),
+            AUDIT_STATUS_OK
+        );
+        let cache_ptr_1 = SESSIONS.with(|s| {
+            let map = s.borrow();
+            let t = map.get(&7301).unwrap();
+            assert!(t.subtree_cache.len() > 0, "subtree cache must not be cleared between Deltas");
+            (&t.subtree_cache as *const _) as usize
+        });
+        assert_eq!(
+            local_step_for_tests(7301, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &upd, &[], &aux),
+            AUDIT_STATUS_OK
+        );
+        let cache_ptr_2 = SESSIONS.with(|s| {
+            let map = s.borrow();
+            (&map.get(&7301).unwrap().subtree_cache as *const _) as usize
+        });
+        assert_eq!(cache_ptr_1, cache_ptr_2, "same SessionTree map instance retained across deltas");
+        audit_session_free(7301);
+    }
+
+    #[test]
+    fn delta_registers_new_style_bytes_and_applies_it() {
+        let (input, base_styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(7401, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &base_styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(row_map()[&11][AUDIT_OUT_W], 50.0);
+
+        // Upload a brand-new style_id=77 with width=123px, height=44px in style buffer alongside Delta SetStyle
+        let new_styles = typed_style_blob(&[(77, &[("width", "123px"), ("height", "44px")])]);
+        let mut upd = input[64..128].to_vec();
+        put_u32(&mut upd, AUDIT_NODE_OFF_STYLE_ID as usize, 77);
+        put_u32(&mut upd, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        assert_eq!(
+            local_step_for_tests(7401, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &upd, &new_styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        let m = row_map();
+        assert_eq!(m[&11][AUDIT_OUT_W], 123.0, "delta must register new style_bytes and apply width=123");
+        assert_eq!(m[&11][AUDIT_OUT_H], 44.0);
+
+        // Subsequent Delta with 4-byte zero-count style header must NOT re-parse or lose style 77
+        let zero_styles = 0u32.to_le_bytes();
+        assert_eq!(
+            local_step_for_tests(7401, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &upd, &zero_styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(row_map()[&11][AUDIT_OUT_W], 123.0);
+        audit_session_free(7401);
     }
 }
