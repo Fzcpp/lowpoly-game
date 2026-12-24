@@ -55,6 +55,9 @@ export const AUDIT_NODE_FLAGS = Object.freeze({
   HAS_FIRST_FONT_METRICS: 1 << 12,
   NO_TEXT_METRICS: 1 << 13,
   PARENT_BY_ID: 1 << 14,
+  SET_TAG: 1 << 15,
+  CLEAR_FIRST_LINE: 1 << 16,
+  SET_SPAN: 1 << 17,
 });
 
 export const AUDIT_ROOT_LOCAL = -1;
@@ -266,6 +269,29 @@ function normalizeBundleForNode(node, resolveExternalKeyToKernelId) {
     return normalizeTextBundle({ text: '', inline: null, textMetrics, fontMetrics, metricsRev: node.metricsRev || 0 });
   }
   return { ...EMPTY_TEXT_BUNDLE };
+}
+
+function normalizeFirstLineInput(firstLineRaw, fallbackStyleId, resolveStyleId) {
+  if (firstLineRaw == null) return null;
+  const hasStyleKey = firstLineRaw.fontSize !== undefined || firstLineRaw.lineHeight !== undefined
+    || firstLineRaw.fontWeight !== undefined || firstLineRaw.fontFamily !== undefined;
+  const styleObj = firstLineRaw.style !== undefined
+    ? firstLineRaw.style
+    : (hasStyleKey ? (() => {
+      const out = {};
+      for (const [k, v] of Object.entries(firstLineRaw)) {
+        if (k !== 'fontMetrics' && k !== 'font_metrics' && k !== 'styleId' && k !== 'style_id') out[k] = v;
+      }
+      return out;
+    })() : undefined);
+  const rawStyleId = firstLineRaw.styleId || firstLineRaw.style_id;
+  let styleId;
+  if (styleObj !== undefined) styleId = resolveStyleId(styleObj, undefined);
+  else styleId = resolveStyleId(rawStyleId, fallbackStyleId);
+  return {
+    styleId,
+    fontMetrics: buildFontMetrics(firstLineRaw.fontMetrics || firstLineRaw.font_metrics),
+  };
 }
 
 function extractExternalKey(raw) {
@@ -580,7 +606,13 @@ export class AuditKernelSession {
   }
 
   _writeStyleBuffer(styleIdsToUpload) {
-    if (styleIdsToUpload.length === 0) return 0;
+    if (styleIdsToUpload.length === 0) {
+      this._styleScratch[0] = 0;
+      this._styleScratch[1] = 0;
+      this._styleScratch[2] = 0;
+      this._styleScratch[3] = 0;
+      return 4;
+    }
     const encoded = styleIdsToUpload.map((id) => ({ id, bytes: encodeStyleRecord(this._stylesById.get(id)) }));
     let total = 4;
     for (const entry of encoded) total += 8 + entry.bytes.byteLength;
@@ -635,7 +667,7 @@ export class AuditKernelSession {
   _writeBuffersToWasm(inputByteLength, styleByteLength) {
     const api = this.exports;
     api.audit_input_ensure_capacity(Math.max(64, inputByteLength));
-    if (styleByteLength > 0) api.audit_style_ensure_capacity(Math.max(64, styleByteLength));
+    api.audit_style_ensure_capacity(Math.max(64, styleByteLength, 4));
     api.audit_aux_ensure_capacity(Math.max(64, this._auxLength));
 
     this._stats.maxInputCapacity = Math.max(this._stats.maxInputCapacity, api.audit_input_capacity() >>> 0);
@@ -647,9 +679,10 @@ export class AuditKernelSession {
       const inputPtr = api.audit_input_ptr() >>> 0;
       new Uint8Array(buffer, inputPtr, inputByteLength).set(this._inputScratch.subarray(0, inputByteLength));
     }
-    if (styleByteLength > 0) {
+    const styleWriteLen = Math.max(4, styleByteLength);
+    {
       const stylePtr = api.audit_style_ptr() >>> 0;
-      new Uint8Array(buffer, stylePtr, styleByteLength).set(this._styleScratch.subarray(0, styleByteLength));
+      new Uint8Array(buffer, stylePtr, styleWriteLen).set(this._styleScratch.subarray(0, styleWriteLen));
     }
     if (this._auxLength > 0) {
       const auxPtr = api.audit_aux_ptr() >>> 0;
@@ -774,14 +807,7 @@ export class AuditKernelSession {
       let firstLine = null;
       const firstLineRaw = pickField(raw, ['firstLine', 'first_line'], undefined);
       if (firstLineRaw != null) {
-        const flStyleId = this._resolveStyleId(
-          firstLineRaw.style !== undefined ? firstLineRaw.style : (firstLineRaw.styleId || firstLineRaw.style_id),
-          undefined,
-        );
-        firstLine = {
-          styleId: flStyleId,
-          fontMetrics: buildFontMetrics(firstLineRaw.fontMetrics || firstLineRaw.font_metrics),
-        };
+        firstLine = normalizeFirstLineInput(firstLineRaw, undefined, (s, fb) => this._resolveStyleId(s, fb));
       }
 
       const intrinsicRaw = raw.intrinsic;
@@ -1083,25 +1109,28 @@ export class AuditKernelSession {
       if (orderChanged) includeParent = true;
       const order = orderRaw !== undefined ? (Number(orderRaw) >>> 0) : (existing ? existing.order : 0);
       const tag = pickField(raw, ['tag'], existing ? existing.tag : '');
+      const tagChanged = Boolean(existing) && String(tag || '') !== String(existing.tag || '');
       const intrinsicRaw = raw.intrinsic !== undefined ? raw.intrinsic : (existing ? existing.intrinsic : null);
       const intrinsic = intrinsicRaw != null ? [assertFinite(intrinsicRaw[0], 'intrinsic[0]'), assertFinite(intrinsicRaw[1], 'intrinsic[1]')] : null;
-      const firstLineRaw = raw.firstLine !== undefined ? raw.firstLine : (existing ? existing.firstLine : null);
+      const hasFirstLineField = Object.prototype.hasOwnProperty.call(raw, 'firstLine') || Object.prototype.hasOwnProperty.call(raw, 'first_line');
+      const firstLineRaw = raw.firstLine !== undefined ? raw.firstLine : (raw.first_line !== undefined ? raw.first_line : (existing ? existing.firstLine : null));
       let firstLine = null;
       if (firstLineRaw != null) {
-        firstLine = {
-          styleId: this._resolveStyleId(
-            firstLineRaw.style !== undefined ? firstLineRaw.style : (firstLineRaw.styleId || firstLineRaw.style_id),
-            existing && existing.firstLine ? existing.firstLine.styleId : undefined,
-          ),
-          fontMetrics: buildFontMetrics(firstLineRaw.fontMetrics || firstLineRaw.font_metrics),
-        };
+        firstLine = normalizeFirstLineInput(firstLineRaw, existing && existing.firstLine ? existing.firstLine.styleId : undefined, (s, fb) => this._resolveStyleId(s, fb));
       }
+      const firstLineChanged = Boolean(existing) && (JSON.stringify(existing.firstLine || null) !== JSON.stringify(firstLine || null));
 
+      const colSpan = (pickField(raw, ['colSpan', 'col_span'], existing ? existing.colSpan : 1) || 1) >>> 0;
+      const rowSpan = (pickField(raw, ['rowSpan', 'row_span'], existing ? existing.rowSpan : 1) || 1) >>> 0;
+      const spanChanged = Boolean(existing) && (existing.colSpan !== colSpan || existing.rowSpan !== rowSpan);
       const transformContainingBlock = raw.transformContainingBlock !== undefined
         ? Boolean(raw.transformContainingBlock)
         : Boolean(existing && existing.transformContainingBlock);
 
       let extraFlags = 0;
+      if (existing && tagChanged) extraFlags |= AUDIT_NODE_FLAGS.SET_TAG;
+      if (existing && spanChanged) extraFlags |= AUDIT_NODE_FLAGS.SET_SPAN;
+      if (existing && hasFirstLineField && !firstLine) extraFlags |= AUDIT_NODE_FLAGS.CLEAR_FIRST_LINE;
       if (styleChanged) extraFlags |= AUDIT_NODE_FLAGS.SET_STYLE;
       if (!existing) extraFlags |= AUDIT_NODE_FLAGS.IS_NEW;
       if (orderChanged || includeParent) {
@@ -1122,14 +1151,15 @@ export class AuditKernelSession {
         bundle,
         bundleKey: textBundleContentKey(bundle),
         tag: String(tag || ''),
-        colSpan: (pickField(raw, ['colSpan', 'col_span'], existing ? existing.colSpan : 1) || 1) >>> 0,
-        rowSpan: (pickField(raw, ['rowSpan', 'row_span'], existing ? existing.rowSpan : 1) || 1) >>> 0,
+        colSpan,
+        rowSpan,
         intrinsic,
         firstLine,
         transformContainingBlock,
         _meta: {
           includeText: !existing || textChanged || bundleInputPresent,
           includeParent,
+          includeFirstLine: !existing || (hasFirstLineField && (firstLine !== null || firstLineChanged)),
           extraFlags,
         },
       };
@@ -1140,8 +1170,23 @@ export class AuditKernelSession {
     const removeRef = (ref) => {
       const key = mapExternalFromRef(ref);
       if (!nodes.has(key)) return;
-      nodes.delete(key);
-      removedKeys.push(key);
+      const subtreeKeys = new Set([key]);
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (const [k, node] of nodes) {
+          if (!subtreeKeys.has(k) && node.parentKey !== null && subtreeKeys.has(node.parentKey)) {
+            subtreeKeys.add(k);
+            grew = true;
+          }
+        }
+      }
+      for (const k of subtreeKeys) {
+        if (nodes.has(k)) {
+          nodes.delete(k);
+          removedKeys.push(k);
+        }
+      }
     };
 
     for (const ref of patch.remove || patch.removeKeys || []) removeRef(ref);
@@ -1184,15 +1229,19 @@ export class AuditKernelSession {
           const prev = nodes.get(key);
           if (!prev) throw new AuditKernelSessionError(`SetText on unknown node ${String(key)}`, { code: 'UNKNOWN_NODE_KEY' });
           const textInput = op.bundle || op.textBundle || (op.text !== undefined ? op.text : '');
-          const bundleRaw = typeof textInput === 'string'
-            ? {
+          if (typeof textInput === 'string') {
+            const baseRaw = this._publicNodeToRaw(prev);
+            delete baseRaw.textBundle;
+            applyNodeUpsert({
+              ...baseRaw,
               text: textInput,
               advances: op.advances,
               fontMetrics: op.fontMetrics || (prev.bundle && prev.bundle.fontMetrics),
               textMetrics: op.textMetrics,
-            }
-            : textInput;
-          applyNodeUpsert({ ...this._publicNodeToRaw(prev), textBundle: bundleRaw }, false);
+            }, false);
+          } else {
+            applyNodeUpsert({ ...this._publicNodeToRaw(prev), textBundle: textInput }, false);
+          }
           break;
         }
         case 'insertnode':
@@ -1221,8 +1270,7 @@ export class AuditKernelSession {
           }, true);
           break;
         }
-        case 'setchildrenorder':
-        case 'replacechildren': {
+        case 'setchildrenorder': {
           const parentRef = pickField(op, ['parentKey', 'parentId', 'parent'], null);
           const parentKey = parentRef === null ? null : mapExternalFromRef(parentRef);
           const childRefs = op.childKeys || op.childIds || op.children || op.ids || [];
@@ -1232,16 +1280,25 @@ export class AuditKernelSession {
             if (!childNode) throw new AuditKernelSessionError(`child ${String(ck)} not found`, { code: 'UNKNOWN_NODE_KEY' });
             applyNodeUpsert({ ...this._publicNodeToRaw(childNode), parentKey, order: i }, true);
           }
-          if (parentKey !== null && nodes.has(parentKey)) {
-            const p = nodes.get(parentKey);
-            const prevMeta = p._meta || { includeText: false, includeParent: false, extraFlags: 0 };
-            p._meta = {
-              includeText: prevMeta.includeText,
-              includeParent: prevMeta.includeParent,
-              extraFlags: prevMeta.extraFlags | AUDIT_NODE_FLAGS.REPLACE_CHILDREN,
-            };
-            touchedKeys.add(parentKey);
+          break;
+        }
+        case 'replacechildren': {
+          const parentRef = pickField(op, ['parentKey', 'parentId', 'parent'], null);
+          const parentKey = parentRef === null ? null : mapExternalFromRef(parentRef);
+          const childRefs = op.childKeys || op.childIds || op.children || op.ids || [];
+          const keepKeys = new Set(childRefs.map((ref) => mapExternalFromRef(ref)));
+          const toRemove = [];
+          for (const [k, n] of nodes) {
+            if (n.parentKey === parentKey && !keepKeys.has(k)) toRemove.push(k);
           }
+          for (const k of toRemove) removeRef(k);
+          for (let i = 0; i < childRefs.length; i += 1) {
+            const ck = mapExternalFromRef(childRefs[i]);
+            const childNode = nodes.get(ck);
+            if (!childNode) throw new AuditKernelSessionError(`child ${String(ck)} not found`, { code: 'UNKNOWN_NODE_KEY' });
+            applyNodeUpsert({ ...this._publicNodeToRaw(childNode), parentKey, order: i }, true);
+          }
+          forceFull = true;
           break;
         }
         case 'reset': {
@@ -1335,6 +1392,7 @@ export class AuditKernelSession {
         bundle: n.bundle,
         includeText: Boolean(meta.includeText),
         includeParent: Boolean(meta.includeParent),
+        includeFirstLine: Boolean(meta.includeFirstLine),
         extraFlags: meta.extraFlags || 0,
       });
     }
@@ -1383,7 +1441,7 @@ export class AuditKernelSession {
         flags |= AUDIT_NODE_FLAGS.HAS_TEXT;
       }
       let firstFontOff = 0;
-      if (entry.firstLine) {
+      if (entry.firstLine && entry.includeFirstLine !== false) {
         flags |= AUDIT_NODE_FLAGS.FIRST_LINE;
         if (entry.firstLine.fontMetrics) {
           flags |= AUDIT_NODE_FLAGS.HAS_FIRST_FONT_METRICS;
