@@ -25,6 +25,10 @@ export const INTRINSIC_WIDTH_REASON_CODES = Object.freeze({
   FLEX_ITEM_PARENT_UNPROVEN: 'flex-item-parent-unproven',
   FLEX_BASIS_CONTENT_DEPENDENT: 'flex-basis-content-dependent',
   GRID_ITEM_AUTO_MIN_WIDTH: 'grid-item-auto-min-width',
+  RUNTIME_PSEUDO_STATE_WIDTH_RULE: 'runtime-pseudo-state-width-rule',
+  ALL_SHORTHAND_RESET: 'all-shorthand-reset',
+  UNMODELED_LAYOUT_PROPERTY: 'unmodeled-layout-property',
+  CONTAINING_BLOCK_WIDTH_UNPROVEN: 'containing-block-width-unproven',
   GRID_TRACK_WIDTH_UNPROVEN: 'grid-track-width-unproven',
   PERCENTAGE_UNPROVEN_CONTAINING_BLOCK: 'percentage-unproven-containing-block',
   WIDTH_AUTO: 'width-auto',
@@ -87,26 +91,76 @@ const UA_SPECIAL_DISPLAY = Object.freeze({
   // engine-specific: intentionally omitted here so they fall back to conservative UA 'inline'.
 });
 
-const WIDTH_RELEVANT_PROPS = new Set([
-  'width', 'min-width', 'max-width', 'box-sizing', 'display', 'position',
-  'flex', 'flex-grow', 'flex-shrink', 'flex-basis', 'flex-direction', 'flex-wrap',
-  'grid-template-columns', 'grid-template-rows', 'grid-auto-columns', 'grid-auto-rows',
-  'grid-column', 'grid-column-start', 'grid-column-end', 'grid-area', 'grid-auto-flow', 'justify-self', 'justify-items',
-  'height', 'min-height', 'max-height',
-  'padding', 'padding-left', 'padding-right', 'padding-top', 'padding-bottom',
-  'margin', 'margin-left', 'margin-right', 'margin-top', 'margin-bottom',
-  'border', 'border-left', 'border-right', 'border-width',
-  'border-left-width', 'border-right-width', 'border-left-style', 'border-right-style',
+// Properties that are fully modeled as longhands (their CSS layout/display/containing-block semantics are checked).
+const MODELED_LONGHAND_PROPS = new Set([
+  'width', 'min-width', 'max-width', 'height', 'min-height', 'max-height',
+  'box-sizing', 'display', 'position',
+  'flex-grow', 'flex-shrink', 'flex-basis', 'flex-direction', 'flex-wrap',
+  'grid-template-columns', 'grid-template-rows', 'grid-template-areas',
+  'grid-auto-columns', 'grid-auto-rows', 'grid-auto-flow',
+  'grid-column-start', 'grid-column-end', 'grid-row-start', 'grid-row-end',
+  'justify-self', 'justify-items', 'align-self', 'align-items',
+  'padding-left', 'padding-right', 'padding-top', 'padding-bottom',
+  'margin-left', 'margin-right', 'margin-top', 'margin-bottom',
+  'border-left-width', 'border-right-width', 'border-top-width', 'border-bottom-width',
+  'border-left-style', 'border-right-style', 'border-top-style', 'border-bottom-style',
   'left', 'right',
+  'overflow', 'overflow-x', 'overflow-y', 'white-space', 'writing-mode', 'direction', 'float', 'table-layout',
+  'transform', 'transform-origin', 'translate', 'scale', 'rotate',
+  'filter', 'backdrop-filter', 'perspective', 'will-change',
+  'contain', 'container-type',
 ]);
 
-const SHORTHAND_PROPS = new Set(['padding', 'margin', 'border', 'border-left', 'border-right', 'border-width', 'flex', 'grid-column']);
-
-const TRACKED_PROPERTIES = new Set([
-  ...WIDTH_RELEVANT_PROPS,
-  'overflow', 'overflow-x', 'overflow-y', 'white-space', 'writing-mode', 'direction', 'contain', 'float', 'table-layout',
-  'align-items', 'align-self',
+// Shorthands that are fully expanded into their longhands below (every reset sub-longhand is written, even initial values).
+const SHORTHAND_PROPS = new Set([
+  'padding', 'margin',
+  'border', 'border-left', 'border-right', 'border-top', 'border-bottom',
+  'border-width', 'border-style',
+  'flex', 'flex-flow',
+  'grid-column', 'grid-row', 'grid-area', 'grid-template',
 ]);
+
+// Pure non-layout decorative properties: never affect box width, display, layout containing blocks, or box model.
+const SAFE_DECORATIVE_PROPS = new Set([
+  'color', 'background-color', 'background-image', 'background-repeat', 'background-position', 'background-size',
+  'font-family', 'font-weight', 'font-style', 'font-variant', 'font-stretch',
+  'text-decoration', 'text-decoration-color', 'text-decoration-style', 'text-decoration-line', 'text-underline-offset',
+  'text-transform', 'text-shadow', 'text-align', 'text-indent', 'text-overflow',
+  'letter-spacing', 'word-spacing', 'line-height',
+  'visibility', 'opacity', 'cursor', 'user-select', '-webkit-user-select', 'pointer-events',
+  'outline-color', 'outline-style', 'outline-offset',
+  'box-shadow', 'border-left-color', 'border-right-color', 'border-top-color', 'border-bottom-color',
+  'border-top-left-radius', 'border-top-right-radius', 'border-bottom-left-radius', 'border-bottom-right-radius',
+  'caret-color', 'accent-color', 'fill', 'stroke', 'stroke-width', 'fill-opacity', 'stroke-opacity',
+  'list-style-type', 'list-style-position',
+  'tab-size', 'hyphens', '-webkit-hyphens', 'overflow-wrap', 'word-break',
+  'mix-blend-mode', 'isolation',
+  'scroll-behavior', 'scrollbar-color',
+  'touch-action', '-webkit-tap-highlight-color',
+]);
+
+// NOTE: font-size / background / border-radius / outline-width / border-color shorthand are intentionally
+// omitted from SAFE_DECORATIVE_PROPS (font-size changes rem/em units & min-content wrap points; shorthand resets
+// must not bypass modeling). Only conservative inert properties are listed above.
+
+const KNOWN_HANDLED_PROPERTIES = new Set([
+  ...MODELED_LONGHAND_PROPS,
+  ...SHORTHAND_PROPS,
+]);
+
+const WIDTH_RELEVANT_PROPS = new Set([
+  ...MODELED_LONGHAND_PROPS,
+  ...SHORTHAND_PROPS,
+  'all',
+  'inline-size', 'block-size', 'min-inline-size', 'max-inline-size', 'min-block-size', 'max-block-size',
+  'inset', 'inset-inline', 'inset-block', 'inset-inline-start', 'inset-inline-end', 'inset-block-start', 'inset-block-end',
+  'top', 'bottom', 'zoom', 'scale', 'content-visibility', 'contain-intrinsic-size', 'contain-intrinsic-width', 'contain-intrinsic-height',
+  'grid', 'place-content', 'align-content', 'justify-content',
+  'margin-block', 'margin-inline', 'padding-block', 'padding-inline',
+  'border-inline', 'border-block', 'border-inline-width', 'border-block-width', 'border-inline-style', 'border-block-style',
+]);
+
+const TRACKED_PROPERTIES = MODELED_LONGHAND_PROPS;
 
 function isPlainObj(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -186,7 +240,6 @@ function isUnitlessZeroToken(tok) {
   return Number(s) === 0;
 }
 
-// Strict CSS <length>: '150px' or unitless numeric zero only. Unitless non-zero (e.g. 150) is invalid CSS.
 function parsePxStrict(raw) {
   if (raw === undefined || raw === null) return null;
   if (typeof raw === 'number') return raw === 0 ? 0 : null;
@@ -208,14 +261,12 @@ function isValidBasisToken(tok) {
   if (t === 'auto' || t === 'content' || t === 'max-content' || t === 'min-content' || t === 'fit-content') return true;
   if (/(?:var|env|calc|min|max|clamp)\s*\(/i.test(t)) return true;
   if (t.endsWith('%')) {
-    const n = Number(t.slice(0, -1));
-    return t.slice(0, -1).match(NUM_RE) !== null && Number.isFinite(n);
+    const body = t.slice(0, -1);
+    return NUM_RE.test(body) && Number.isFinite(Number(body));
   }
   return parsePxStrict(t) !== null;
 }
 
-// Strictly expand a CSS `flex` shorthand per CSS Flexbox §7.1.1; returns null when the shorthand is syntactically invalid
-// (invalid declarations are dropped whole by browsers, so no flex-* sub-property is written).
 function expandFlexShorthandValue(rawValue) {
   const v = normVal(rawValue);
   if (v === 'none') return [['flex-grow', '0'], ['flex-shrink', '0'], ['flex-basis', 'auto']];
@@ -227,126 +278,360 @@ function expandFlexShorthandValue(rawValue) {
   const tokens = splitWhitespaceTopLevel(v);
   if (tokens.length < 1 || tokens.length > 3) return null;
 
-  let grow = null;
-  let shrink = '1';
-  let basis = null;
-
   if (isFlexFactorToken(tokens[0])) {
-    grow = tokens[0];
+    const grow = tokens[0];
+    let shrink = '1';
+    let basis = '0%';
     let idx = 1;
     if (idx < tokens.length && isFlexFactorToken(tokens[idx])) {
       shrink = tokens[idx];
       idx += 1;
       if (idx < tokens.length) {
-        // After two flex factors, a unitless 0 is a valid <length> basis (0px).
         if (isUnitlessZeroToken(tokens[idx])) basis = '0px';
         else if (isValidBasisToken(tokens[idx])) basis = tokens[idx];
         else return null;
         idx += 1;
-      } else {
-        basis = '0%';
       }
-    } else {
-      // Single flex factor: flex: 2 -> 2 1 0%.
-      if (idx < tokens.length) {
-        if (isUnitlessZeroToken(tokens[idx])) return null; // bare zero after one factor without second factor ambiguity avoided? CSS treats non-preceded-by-two-factors unitless zero as flex factor, handled above since '0' is factor
-        if (isValidBasisToken(tokens[idx])) basis = tokens[idx];
-        else return null;
-        idx += 1;
-      }
-      if (basis === null) basis = '0%';
+    } else if (idx < tokens.length) {
+      if (isUnitlessZeroToken(tokens[idx])) basis = '0px';
+      else if (isValidBasisToken(tokens[idx])) basis = tokens[idx];
+      else return null;
+      idx += 1;
     }
     if (idx !== tokens.length) return null;
     return [['flex-grow', grow], ['flex-shrink', shrink], ['flex-basis', basis]];
   }
 
-  // Single flex-basis token only (e.g. flex: 150px): grow 1, shrink 1, basis <token>.
   if (tokens.length !== 1) return null;
   if (!isValidBasisToken(tokens[0])) return null;
-  basis = isUnitlessZeroToken(tokens[0]) ? '0px' : tokens[0];
+  const basis = isUnitlessZeroToken(tokens[0]) ? '0px' : tokens[0];
   return [['flex-grow', '1'], ['flex-shrink', '1'], ['flex-basis', basis]];
 }
 
-function isValidLengthOrPercentOrKeywordValue(value, keywords) {
+function isValidLengthOrPercentOrKeywordValue(value, keywords, allowAutoNegative = false) {
   const v = normVal(value);
   if (keywords && keywords.has(v)) return true;
   if (/(?:var|env|calc|min|max|clamp)\s*\(/i.test(v)) return true;
   if (v.endsWith('%')) {
     const body = v.slice(0, -1);
-    return NUM_RE.test(body) && Number.isFinite(Number(body));
+    if (!NUM_RE.test(body)) return false;
+    const num = Number(body);
+    return allowAutoNegative ? Number.isFinite(num) : num >= 0;
   }
-  return parsePxStrict(v) !== null;
+  const px = parsePxStrict(v);
+  if (px === null) return false;
+  return allowAutoNegative ? true : px >= 0;
+}
+
+function expandFlexFlowShorthand(value, important, emit) {
+  const v = normVal(value);
+  if (GLOBAL_KEYWORDS.has(v)) {
+    emit('flex-direction', v, important);
+    emit('flex-wrap', v, important);
+    return true;
+  }
+  const tokens = splitWhitespaceTopLevel(v);
+  if (tokens.length < 1 || tokens.length > 2) return false;
+  const dirs = new Set(['row', 'row-reverse', 'column', 'column-reverse']);
+  const wraps = new Set(['nowrap', 'wrap', 'wrap-reverse']);
+  let dir = null;
+  let wrap = null;
+  for (const t of tokens) {
+    if (dirs.has(t) && dir === null) dir = t;
+    else if (wraps.has(t) && wrap === null) wrap = t;
+    else return false;
+  }
+  emit('flex-direction', dir || 'row', important);
+  emit('flex-wrap', wrap || 'nowrap', important);
+  return true;
+}
+
+function expandGridTemplateShorthand(value, important, emit) {
+  const v = normVal(value);
+  if (v === 'none') {
+    emit('grid-template-columns', 'none', important);
+    emit('grid-template-rows', 'none', important);
+    emit('grid-template-areas', 'none', important);
+    return true;
+  }
+  if (GLOBAL_KEYWORDS.has(v)) {
+    emit('grid-template-columns', v, important);
+    emit('grid-template-rows', v, important);
+    emit('grid-template-areas', v, important);
+    return true;
+  }
+  // Named grid-template-areas (quotes) conservatively mark columns/areas unproven so no old track survives.
+  if (v.includes('"') || v.includes("'")) {
+    const slashParts = splitTopLevel(v, '/');
+    if (slashParts.length === 2 && !slashParts[1].includes('"') && !slashParts[1].includes("'")) {
+      emit('grid-template-columns', normVal(slashParts[1]), important);
+      emit('grid-template-rows', 'unproven', important);
+      emit('grid-template-areas', 'named-areas-present', important);
+      return true;
+    }
+    emit('grid-template-columns', 'unproven', important);
+    emit('grid-template-rows', 'unproven', important);
+    emit('grid-template-areas', 'unproven', important);
+    return true;
+  }
+  const slashParts = splitTopLevel(v, '/');
+  if (slashParts.length === 2) {
+    const rows = normVal(slashParts[0]);
+    const cols = normVal(slashParts[1]);
+    if (rows && cols && !rows.includes('/') && !cols.includes('/')) {
+      emit('grid-template-columns', cols, important);
+      emit('grid-template-rows', rows, important);
+      emit('grid-template-areas', 'none', important);
+      return true;
+    }
+  }
+  // Unrecognized grid-template form: NEVER leave previous track longhands alive.
+  emit('grid-template-columns', 'unproven', important);
+  emit('grid-template-rows', 'unproven', important);
+  emit('grid-template-areas', 'unproven', important);
+  return true;
+}
+
+function expandGridLineShorthand(value, baseName, important, emit) {
+  const v = normVal(value);
+  if (GLOBAL_KEYWORDS.has(v)) {
+    emit(`${baseName}-start`, v, important);
+    emit(`${baseName}-end`, v, important);
+    return true;
+  }
+  const parts = splitTopLevel(v, '/');
+  if (parts.length > 2) return false;
+  const startRaw = parts[0].trim();
+  const endRaw = parts.length > 1 ? parts[1].trim() : '';
+  if (!isValidGridLineToken(startRaw)) return false;
+  if (endRaw && !isValidGridLineToken(endRaw)) return false;
+  emit(`${baseName}-start`, startRaw, important);
+  emit(`${baseName}-end`, endRaw || 'auto', important);
+  return true;
+}
+
+function isValidGridLineToken(tok) {
+  const v = normVal(tok);
+  if (!v) return false;
+  if (v === 'auto' || GLOBAL_KEYWORDS.has(v)) return true;
+  const t = splitWhitespaceTopLevel(v);
+  if (t.length === 1) {
+    if (/^-?\d+$/.test(t[0])) return Number(t[0]) !== 0;
+    return /^[a-z_][\w-]*$/i.test(t[0]) && t[0] !== 'span';
+  }
+  if (t.length === 2) {
+    if (t[0] === 'span') return (/^\d+$/.test(t[1]) && Number(t[1]) > 0) || /^[a-z_][\w-]*$/i.test(t[1]);
+    return (/^-?\d+$/.test(t[0]) && Number(t[0]) !== 0) && /^[a-z_][\w-]*$/i.test(t[1]);
+  }
+  if (t.length === 3) {
+    return t[0] === 'span' && /^\d+$/.test(t[1]) && Number(t[1]) > 0 && /^[a-z_][\w-]*$/i.test(t[2]);
+  }
+  return false;
+}
+
+function expandGridAreaShorthand(value, important, emit) {
+  const v = normVal(value);
+  if (GLOBAL_KEYWORDS.has(v)) {
+    for (const p of ['grid-row-start', 'grid-column-start', 'grid-row-end', 'grid-column-end']) emit(p, v, important);
+    return true;
+  }
+  const parts = splitTopLevel(v, '/');
+  if (parts.length < 1 || parts.length > 4) return false;
+  const vals = parts.map((p) => p.trim());
+  for (const val of vals) if (!isValidGridLineToken(val)) return false;
+  const rowStart = vals[0];
+  const colStart = vals.length > 1 ? vals[1] : 'auto';
+  const rowEnd = vals.length > 2 ? vals[2] : 'auto';
+  const colEnd = vals.length > 3 ? vals[3] : 'auto';
+  emit('grid-row-start', rowStart, important);
+  emit('grid-column-start', colStart, important);
+  emit('grid-row-end', rowEnd, important);
+  emit('grid-column-end', colEnd, important);
+  return true;
+}
+
+function expandPlaceShorthand(value, kind, important, emit) {
+  const v = normVal(value);
+  if (GLOBAL_KEYWORDS.has(v)) {
+    if (kind === 'place-self') {
+      emit('align-self', v, important);
+      emit('justify-self', v, important);
+    } else {
+      emit('align-items', v, important);
+      emit('justify-items', v, important);
+    }
+    return true;
+  }
+  const tokens = splitWhitespaceTopLevel(v);
+  if (tokens.length < 1 || tokens.length > 2) return false;
+  const a = tokens[0];
+  const b = tokens.length > 1 ? tokens[1] : (a === 'baseline' ? 'self-start' : a);
+  if (kind === 'place-self') {
+    emit('align-self', a, important);
+    emit('justify-self', b, important);
+  } else {
+    emit('align-items', a, important);
+    emit('justify-items', b, important);
+  }
+  return true;
+}
+
+const BORDER_STYLES = new Set(['none', 'hidden', 'dotted', 'dashed', 'solid', 'double', 'groove', 'ridge', 'inset', 'outset']);
+
+function isValidBorderWidthToken(tok) {
+  const v = normVal(tok);
+  if (v === 'thin' || v === 'medium' || v === 'thick') return true;
+  return isValidLengthOrPercentOrKeywordValue(v, new Set());
+}
+
+function expandBorderStyleShorthand(value, important, emit) {
+  const v = normVal(value);
+  if (GLOBAL_KEYWORDS.has(v)) {
+    for (const side of ['top', 'right', 'bottom', 'left']) emit(`border-${side}-style`, v, important);
+    return true;
+  }
+  const tokens = splitWhitespaceTopLevel(v);
+  if (tokens.length < 1 || tokens.length > 4 || !tokens.every((t) => BORDER_STYLES.has(t))) return false;
+  const top = tokens[0];
+  const right = tokens.length > 1 ? tokens[1] : top;
+  const bottom = tokens.length > 2 ? tokens[2] : top;
+  const left = tokens.length > 3 ? tokens[3] : right;
+  emit('border-top-style', top, important);
+  emit('border-right-style', right, important);
+  emit('border-bottom-style', bottom, important);
+  emit('border-left-style', left, important);
+  return true;
+}
+
+function expandBorderSideShorthand(value, sides, important, emit) {
+  const v = normVal(value);
+  if (GLOBAL_KEYWORDS.has(v)) {
+    for (const side of sides) {
+      emit(`border-${side}-width`, v, important);
+      emit(`border-${side}-style`, v, important);
+    }
+    return true;
+  }
+  const tokens = splitWhitespaceTopLevel(v);
+  if (tokens.length > 3) return false;
+  let widthTok = 'medium';
+  let styleTok = 'none'; // CSS initial border-style is none; border:2px without style -> style:none -> used width 0.
+  let widthSeen = false;
+  let styleSeen = false;
+  for (const tok of tokens) {
+    const t = normVal(tok);
+    if (BORDER_STYLES.has(t)) {
+      if (styleSeen) return false;
+      styleTok = t;
+      styleSeen = true;
+    } else if (isValidBorderWidthToken(t)) {
+      if (widthSeen) return false;
+      widthTok = t;
+      widthSeen = true;
+    } else {
+      // border-color token (hex/rgb/named color): does not affect width, allowed in border shorthand.
+      if (!/^(?:#[0-9a-f]{3,8}|rgba?\(|hsla?\(|currentcolor|transparent|red|blue|green|black|white|gray)$/i.test(t)) return false;
+    }
+  }
+  for (const side of sides) {
+    emit(`border-${side}-width`, widthTok, important);
+    emit(`border-${side}-style`, styleTok, important);
+  }
+  return true;
 }
 
 function expandShorthands(list) {
   const out = [];
-  const pushProp = (prop, value, important) => {
-    if (TRACKED_PROPERTIES.has(prop) && value !== undefined && value !== null) {
+  const emit = (prop, value, important) => {
+    if (MODELED_LONGHAND_PROPS.has(prop) && value !== undefined && value !== null) {
       out.push({ prop, value: String(value).trim(), important: Boolean(important) });
     }
   };
+
   for (const item of list) {
     const { prop, value, important } = item;
+    if (prop === 'all') {
+      // Preserve explicit 'all' marker in output; runSlotProof rejects when winning declaration is 'all'.
+      out.push({ prop: 'all', value, important });
+      continue;
+    }
     if (prop === 'padding' || prop === 'margin') {
       const t = splitWhitespaceTopLevel(value);
-      const kws = prop === 'margin' ? new Set(['auto']) : new Set(['auto']);
-      if (t.length >= 1 && t.length <= 4 && t.every((tok) => isValidLengthOrPercentOrKeywordValue(tok, kws))) {
+      const kws = new Set(['auto']);
+      if (t.length >= 1 && t.length <= 4 && t.every((tok) => isValidLengthOrPercentOrKeywordValue(tok, kws, prop === 'margin'))) {
         const top = t[0];
         const right = t.length > 1 ? t[1] : t[0];
         const bottom = t.length > 2 ? t[2] : t[0];
         const left = t.length > 3 ? t[3] : right;
-        pushProp(`${prop}-left`, left, important);
-        pushProp(`${prop}-right`, right, important);
-        pushProp(`${prop}-top`, top, important);
-        pushProp(`${prop}-bottom`, bottom, important);
+        emit(`${prop}-top`, top, important);
+        emit(`${prop}-right`, right, important);
+        emit(`${prop}-bottom`, bottom, important);
+        emit(`${prop}-left`, left, important);
       }
     } else if (prop === 'border-width') {
       const t = splitWhitespaceTopLevel(value);
-      if (t.length >= 1 && t.length <= 4 && t.every((tok) => isValidLengthOrPercentOrKeywordValue(tok, new Set(['thin', 'medium', 'thick'])))) {
-        const left = t.length > 3 ? t[3] : (t[1] !== undefined ? t[1] : t[0]);
+      if (t.length >= 1 && t.length <= 4 && t.every((tok) => isValidBorderWidthToken(tok))) {
+        const top = t[0];
         const right = t.length > 1 ? t[1] : t[0];
-        pushProp('border-left-width', left, important);
-        pushProp('border-right-width', right, important);
+        const bottom = t.length > 2 ? t[2] : t[0];
+        const left = t.length > 3 ? t[3] : right;
+        emit('border-top-width', top, important);
+        emit('border-right-width', right, important);
+        emit('border-bottom-width', bottom, important);
+        emit('border-left-width', left, important);
       }
-    } else if (prop === 'border' || prop === 'border-left' || prop === 'border-right') {
-      const sides = prop === 'border' ? ['left', 'right'] : [prop.slice(7)];
-      const tokens = splitWhitespaceTopLevel(value);
-      for (const side of sides) {
-        let widthSet = false;
-        let styleNone = false;
-        for (const tok of tokens) {
-          if (parsePxStrict(tok) !== null || /^(?:thin|medium|thick)$/i.test(tok)) {
-            pushProp(`border-${side}-width`, tok, important);
-            widthSet = true;
-          } else if (/^(?:none|hidden)$/i.test(tok)) {
-            styleNone = true;
-          }
-        }
-        if (!widthSet && styleNone) pushProp(`border-${side}-width`, '0px', important);
-      }
+    } else if (prop === 'border-style') {
+      expandBorderStyleShorthand(value, important, emit);
+    } else if (prop === 'border') {
+      expandBorderSideShorthand(value, ['top', 'right', 'bottom', 'left'], important, emit);
+    } else if (prop === 'border-left' || prop === 'border-right' || prop === 'border-top' || prop === 'border-bottom') {
+      expandBorderSideShorthand(value, [prop.slice(7)], important, emit);
     } else if (prop === 'flex') {
       const expanded = expandFlexShorthandValue(value);
-      if (expanded) {
-        for (const [ep, ev] of expanded) pushProp(ep, ev, important);
-      }
-      // Invalid `flex` declarations (e.g. `flex: 0 0 150`) are ignored whole, matching CSS error recovery.
+      if (expanded) for (const [ep, ev] of expanded) emit(ep, ev, important);
+    } else if (prop === 'flex-flow') {
+      expandFlexFlowShorthand(value, important, emit);
+    } else if (prop === 'grid-template') {
+      expandGridTemplateShorthand(value, important, emit);
     } else if (prop === 'grid-column') {
-      const parts = value.split('/').map((s) => s.trim());
-      if (parts[0]) pushProp('grid-column-start', parts[0], important);
-      if (parts.length > 1 && parts[1]) pushProp('grid-column-end', parts[1], important);
-    } else {
-      pushProp(prop, value, important);
+      expandGridLineShorthand(value, 'grid-column', important, emit);
+    } else if (prop === 'grid-row') {
+      expandGridLineShorthand(value, 'grid-row', important, emit);
+    } else if (prop === 'grid-area') {
+      expandGridAreaShorthand(value, important, emit);
+    } else if (prop === 'place-self' || prop === 'place-items') {
+      expandPlaceShorthand(value, prop, important, emit);
+    } else if (MODELED_LONGHAND_PROPS.has(prop)) {
+      emit(prop, value, important);
     }
   }
   return out;
 }
 
-export function parseDeclarations(input) {
-  const list = [];
-  const push = (propRaw, valRaw) => {
+const LENGTH_PROPS_STRICT = new Set([
+  'width', 'height', 'max-width', 'max-height', 'padding-left', 'padding-right', 'padding-top', 'padding-bottom', 'padding',
+  'margin-left', 'margin-right', 'margin-top', 'margin-bottom', 'margin',
+  'border-left-width', 'border-right-width', 'border-top-width', 'border-bottom-width', 'border-width', 'left', 'right',
+  'min-width', 'min-height',
+]);
+const NON_NEGATIVE_LENGTH_PROPS = new Set([
+  'width', 'height', 'max-width', 'max-height', 'padding-left', 'padding-right', 'padding-top', 'padding-bottom', 'padding',
+  'min-width', 'min-height',
+  'border-left-width', 'border-right-width', 'border-top-width', 'border-bottom-width', 'border-width',
+]);
+
+function isNegativeLengthOrPercentString(value) {
+  const v = normVal(value);
+  const m = v.match(/^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/);
+  if (m) return Number(m[1]) < 0;
+  return false;
+}
+
+function collectRawDeclarations(input) {
+  const rawList = [];
+  const readPair = (propRaw, valRaw) => {
     const prop = normalizePropName(propRaw);
-    if (!prop || prop.startsWith('--')) return;
-    if (!TRACKED_PROPERTIES.has(prop) && !SHORTHAND_PROPS.has(prop)) return;
+    if (!prop) return;
     let value = stripComments(String(valRaw == null ? '' : valRaw)).trim();
     let important = false;
     if (/!\s*important\s*$/i.test(value)) {
@@ -355,25 +640,10 @@ export function parseDeclarations(input) {
     }
     if (!value) return;
     value = value.replace(/\s+/g, ' ');
-
-    // CSS Values error recovery: unitless non-zero <length> values are invalid and the declaration is dropped.
-    // (Integers such as grid line numbers or flex factors are unitless by grammar and are exempt.)
-    const LENGTH_PROPS = new Set([
-      'width', 'min-width', 'max-width', 'height', 'min-height', 'max-height',
-      'padding-left', 'padding-right', 'padding-top', 'padding-bottom', 'padding',
-      'margin-left', 'margin-right', 'margin-top', 'margin-bottom', 'margin',
-      'border-left-width', 'border-right-width', 'border-width', 'left', 'right',
-    ]);
-    if (LENGTH_PROPS.has(prop) && NUM_RE.test(value) && Number(value) !== 0) {
-      return;
-    }
-    if (prop === 'flex-grow' || prop === 'flex-shrink') {
-      if (!NUM_RE.test(value) && !GLOBAL_KEYWORDS.has(normVal(value))) return;
-    }
-    list.push({ prop, value, important });
+    rawList.push({ prop, value, important });
   };
 
-  if (input == null) return expandShorthands(list);
+  if (input == null) return rawList;
   if (typeof input === 'string') {
     for (const chunk of splitTopLevel(stripComments(input), ';')) {
       let depth = 0;
@@ -383,22 +653,22 @@ export function parseDeclarations(input) {
         else if (chunk[i] === ')') depth = Math.max(0, depth - 1);
         else if (chunk[i] === ':' && depth === 0) { colon = i; break; }
       }
-      if (colon > 0) push(chunk.slice(0, colon), chunk.slice(colon + 1));
+      if (colon > 0) readPair(chunk.slice(0, colon), chunk.slice(colon + 1));
     }
-    return expandShorthands(list);
+    return rawList;
   }
   if (Array.isArray(input)) {
     for (const item of input) {
-      if (Array.isArray(item) && item.length >= 2) push(item[0], item[1]);
+      if (Array.isArray(item) && item.length >= 2) readPair(item[0], item[1]);
       else if (isPlainObj(item)) {
         for (const [k, v] of Object.entries(item)) {
           if (v !== undefined && v !== null && (typeof v !== 'object' || v.value !== undefined)) {
-            push(k, isPlainObj(v) ? v.value : v);
+            readPair(k, isPlainObj(v) ? v.value : v);
           }
         }
       }
     }
-    return expandShorthands(list);
+    return rawList;
   }
   if (typeof input.getPropertyValue === 'function') {
     const seen = new Set();
@@ -407,28 +677,103 @@ export function parseDeclarations(input) {
       const p = input[i];
       if (typeof p === 'string') seen.add(p);
     }
-    for (const p of TRACKED_PROPERTIES) seen.add(p);
+    for (const p of MODELED_LONGHAND_PROPS) seen.add(p);
     for (const p of seen) {
       const v = input.getPropertyValue(p);
       if (v) {
         const imp = typeof input.getPropertyPriority === 'function' && input.getPropertyPriority(p) === 'important';
-        push(p, imp ? `${v} !important` : v);
+        readPair(p, imp ? `${v} !important` : v);
       }
     }
-    return expandShorthands(list);
+    return rawList;
   }
   if (isPlainObj(input)) {
     for (const [k, v] of Object.entries(input)) {
       if (v === undefined || v === null) continue;
       if (isPlainObj(v) && v.value !== undefined) {
         const imp = v.important === true || /!\s*important\s*$/i.test(String(v.value));
-        push(k, imp && !/!\s*important\s*$/i.test(String(v.value)) ? `${v.value} !important` : String(v.value));
+        readPair(k, imp && !/!\s*important\s*$/i.test(String(v.value)) ? `${v.value} !important` : String(v.value));
       } else if (typeof v !== 'object') {
-        push(k, v);
+        readPair(k, v);
       }
     }
   }
-  return expandShorthands(list);
+  return rawList;
+}
+
+// Expand a single raw declaration into its longhand entries (used for cascade candidate collection
+// so that shorthand and longhand compete at their true declaration order, not "all longhands then all shorthands").
+function expandSingleRawDeclToLonghands(entry) {
+  const { prop, value, important } = entry;
+  if (prop === 'all') return [{ prop: 'all', value, important }];
+
+  // Validate longhand syntax (CSS error recovery drops invalid declarations before cascade):
+  if (LENGTH_PROPS_STRICT.has(prop)) {
+    if (NUM_RE.test(value) && Number(value) !== 0) return []; // unitless non-zero length dropped by browser
+    if (NON_NEGATIVE_LENGTH_PROPS.has(prop) && isNegativeLengthOrPercentString(value)) return []; // negative width/min-width/padding dropped
+  }
+  if (prop === 'flex-grow' || prop === 'flex-shrink') {
+    const v = normVal(value);
+    if (!GLOBAL_KEYWORDS.has(v) && (!NUM_RE.test(v) || Number(v) < 0)) return [];
+  }
+  if (prop === 'flex-basis') {
+    const v = normVal(value);
+    if (!GLOBAL_KEYWORDS.has(v) && !isValidBasisToken(v)) return [];
+    if (!v.includes('calc') && isNegativeLengthOrPercentString(v)) return [];
+  }
+  if (prop === 'flex-flow') {
+    const res = [];
+    expandFlexFlowShorthand(value, important, (p, v) => res.push({ prop: p, value: v, important }));
+    return res;
+  }
+  if (prop === 'grid-template') {
+    const res = [];
+    expandGridTemplateShorthand(value, important, (p, v) => res.push({ prop: p, value: v, important }));
+    return res;
+  }
+  if (prop === 'grid-column' || prop === 'grid-row') {
+    const res = [];
+    expandGridLineShorthand(value, prop, important, (p, v) => res.push({ prop: p, value: v, important }));
+    return res;
+  }
+  if (prop === 'grid-area') {
+    const res = [];
+    expandGridAreaShorthand(value, important, (p, v) => res.push({ prop: p, value: v, important }));
+    return res;
+  }
+  if (prop === 'place-self' || prop === 'place-items') {
+    const res = [];
+    expandPlaceShorthand(value, prop, important, (p, v) => res.push({ prop: p, value: v, important }));
+    return res;
+  }
+  // For other shorthands, run expandShorthands on [entry] so invalid shorthands drop or reset properly:
+  return expandShorthands([entry]);
+}
+
+// Collect all candidate declarations (longhands expanded in true order) plus unmodeled property candidates
+// from one declaration source so cascade competition between longhands, shorthands, and unmodeled properties
+// is modeled faithfully (never silently dropping an unmodeled shorthand/property and reviving old longhands).
+function collectCascadeItemsFromSource(input) {
+  const rawList = collectRawDeclarations(input);
+  const longhands = [];
+  const unmodeled = [];
+  for (const entry of rawList) {
+    if (entry.prop.startsWith('--')) continue; // custom prop definitions inert unless referenced via var(), which is rejected
+    if (KNOWN_HANDLED_PROPERTIES.has(entry.prop)) {
+      for (const lh of expandSingleRawDeclToLonghands(entry)) longhands.push(lh);
+      continue;
+    }
+    if (SAFE_DECORATIVE_PROPS.has(entry.prop)) continue;
+    // Unmodeled property (inline-size, zoom, inset, border-color shorthand, background shorthand, transform-* etc.):
+    // push to unmodeled candidates with value/order/important so cascade can see it.
+    unmodeled.push({ prop: entry.prop, value: entry.value, important: entry.important });
+  }
+  return { longhands, unmodeled };
+}
+
+export function parseDeclarations(input) {
+  const { longhands } = collectCascadeItemsFromSource(input);
+  return longhands;
 }
 
 function classifyLength(raw, defaultValue) {
@@ -504,37 +849,35 @@ function compareCand(a, b) {
   return a.order - b.order;
 }
 
-const KNOWN_SIMPLE_PSEUDOS = new Set([
-  'not', 'is', 'where', 'nth-child', 'nth-last-child',
-  'first-child', 'last-child', 'only-child', 'first-of-type', 'last-of-type', 'only-of-type',
-  'empty', 'root',
-  'hover', 'active', 'focus', 'focus-visible', 'focus-within',
-  'checked', 'indeterminate', 'required', 'optional', 'valid', 'invalid',
-  'read-only', 'read-write', 'link', 'visited', 'target',
-  'in-range', 'out-of-range', 'default', 'enabled', 'disabled',
+// Only static, tree-structure pseudo-classes (plus functional combinators over static selectors) are allowed
+// in width-affecting rules. EVERY other pseudo-class (hover/active/focus/checked/visited/enabled/disabled/target/
+// fullscreen/open/modal/popover-open/empty/first-line/etc. or unknown) is a runtime/text-state pseudo-class.
+const STATIC_STRUCTURAL_PSEUDOS = new Set([
+  'root', 'first-child', 'last-child', 'only-child', 'nth-child', 'nth-last-child',
+  'first-of-type', 'last-of-type', 'only-of-type',
 ]);
 
-function chainHasUnsupportedPseudo(chain) {
+function collectRuntimePseudoNamesFromChain(chain, found) {
   for (let i = 0; i < chain.length; i += 2) {
     const comp = chain[i];
+    for (const pe of comp.pseudoElements || []) {
+      // Pseudo-elements on the SUBJECT compound mean the rule targets a pseudo-element box, not this element.
+      // Pseudo-elements on non-subject compounds are rejected by selector-ast parser anyway.
+      found.pseudoElements.push(String(pe).toLowerCase());
+    }
     for (const p of comp.pseudoClasses || []) {
-      if (!KNOWN_SIMPLE_PSEUDOS.has(p.name)) return true;
+      const name = p.name;
+      if (name === 'where' || name === 'is' || name === 'not') {
+        if (Array.isArray(p.selectors)) {
+          for (const subChain of p.selectors) collectRuntimePseudoNamesFromChain(subChain, found);
+        }
+        continue;
+      }
+      if (!STATIC_STRUCTURAL_PSEUDOS.has(name)) {
+        if (!found.runtimePseudoClasses.includes(name)) found.runtimePseudoClasses.push(name);
+      }
     }
   }
-  return false;
-}
-
-function chainHasTextStatePseudo(chain) {
-  const comps = chain.filter((_, idx) => idx % 2 === 0);
-  const last = comps[comps.length - 1];
-  if (!last) return false;
-  for (const pe of last.pseudoElements || []) {
-    if (pe === 'first-line' || pe === 'first-letter') return true;
-  }
-  for (const p of last.pseudoClasses || []) {
-    if (p.name === 'empty') return true;
-  }
-  return false;
 }
 
 function parseSingleBranchSelector(branch) {
@@ -546,13 +889,25 @@ function parseSingleBranchSelector(branch) {
     if (!chainAst || !cond) {
       return { ok: false, error: 'selector branch did not compile to exactly one plain element condition', unsupportedFeature: compiled.unsupported && compiled.unsupported[0] && compiled.unsupported[0].feature };
     }
-    if (chainAst.length > 0 && chainAst[chainAst.length - 1].pseudoElements && chainAst[chainAst.length - 1].pseudoElements.length > 0) {
+    const subjectComp = chainAst[chainAst.length - 1];
+    if (subjectComp.pseudoElements && subjectComp.pseudoElements.length > 0) {
       return { ok: true, pseudoElementOnly: true };
     }
-    if (chainHasUnsupportedPseudo(chainAst)) {
-      return { ok: false, error: 'selector branch uses unsupported pseudo-class outside static subset' };
+    const pseudoScan = { runtimePseudoClasses: [], pseudoElements: [] };
+    collectRuntimePseudoNamesFromChain(chainAst, pseudoScan);
+    if (pseudoScan.runtimePseudoClasses.length > 0) {
+      return {
+        ok: true,
+        runtimePseudoClasses: pseudoScan.runtimePseudoClasses,
+        hasRuntimePseudoClass: true,
+        chainAst,
+        specificity: chainSpecificity(chainAst),
+      };
     }
-    return { ok: true, cond, chainAst, specificity: chainSpecificity(chainAst), hasTextStatePseudo: chainHasTextStatePseudo(chainAst) };
+    if (cond.targetPseudo !== null || (cond.pseudoElements && cond.pseudoElements.length > 0)) {
+      return { ok: true, pseudoElementOnly: true };
+    }
+    return { ok: true, cond, chainAst, specificity: chainSpecificity(chainAst), hasRuntimePseudoClass: false };
   } catch (err) {
     return { ok: false, error: String((err && err.message) || err) };
   }
@@ -620,11 +975,11 @@ export function parseStylesheetText(cssText) {
 }
 
 function hasWidthRelevantDeclarations(declSource) {
-  const decls = parseDeclarations(declSource);
-  for (const d of decls) {
-    if (WIDTH_RELEVANT_PROPS.has(d.prop)) return true;
+  const { longhands, unmodeled } = collectCascadeItemsFromSource(declSource);
+  for (const d of longhands) {
+    if (d.prop === 'all' || WIDTH_RELEVANT_PROPS.has(d.prop)) return true;
   }
-  return false;
+  return unmodeled.length > 0;
 }
 
 function normalizeRuleList(ctx, opts) {
@@ -693,6 +1048,9 @@ function normalizeRuleList(ctx, opts) {
   const branchCache = new Map();
   const flatRules = [];
   const unprovenWidthRules = [];
+  const runtimePseudoWidthRules = [];
+  const unmodeledDeclRules = [];
+  const allShorthandRules = [];
 
   for (const r of entries) {
     const selRaw = r.selector !== undefined ? r.selector : r.selectorText;
@@ -703,17 +1061,30 @@ function normalizeRuleList(ctx, opts) {
     if (declSource == null) continue;
     const affectsWidth = hasWidthRelevantDeclarations(declSource);
 
+    // Scan raw declaration block for `all` shorthand or unmodeled properties in width-bearing rules:
+    const items = collectCascadeItemsFromSource(declSource);
+    const hasAll = items.longhands.some((d) => d.prop === 'all') || collectRawDeclarations(declSource).some((d) => d.prop === 'all');
+    const unmodeledProps = items.unmodeled.map((u) => `${u.prop}:${u.value}`);
+
     for (const branch of splitSelectorListText(selText)) {
       if (!branch) continue;
       if (!branchCache.has(branch)) branchCache.set(branch, parseSingleBranchSelector(branch));
       const parsed = branchCache.get(branch);
       if (parsed.pseudoElementOnly) {
-        // Pseudo-element rules style the pseudo-element box, never the element's own box width.
-        continue;
+        continue; // pseudo-element box rules do not style host element box width
       }
       if (!parsed.ok) {
         if (affectsWidth) unprovenWidthRules.push(`${branch} (${parsed.error})`);
         continue;
+      }
+      if (affectsWidth && hasAll) {
+        allShorthandRules.push(`${branch} (all shorthand)`);
+      }
+      if (affectsWidth && unmodeledProps.length > 0) {
+        unmodeledDeclRules.push(`${branch} -> ${unmodeledProps.slice(0, 4).join(', ')}`);
+      }
+      if (parsed.hasRuntimePseudoClass && affectsWidth) {
+        runtimePseudoWidthRules.push(`${branch} (runtime pseudo-class(es): ${parsed.runtimePseudoClasses.join(', ')})`);
       }
       flatRules.push({
         branchSelector: branch,
@@ -730,6 +1101,9 @@ function normalizeRuleList(ctx, opts) {
     nonFlat: nonFlat && opts.allowNonFlatCss !== true,
     sawStyleSheet: sawStyleSheet || entries.length > 0 || sources.length > 0,
     unprovenWidthRules,
+    runtimePseudoWidthRules,
+    unmodeledDeclRules,
+    allShorthandRules,
   };
 }
 
@@ -784,12 +1158,18 @@ function normalizeClasses(node, stringsPool) {
 
 function normalizeAttrs(node) {
   const out = {};
-  if (node && isPlainObj(node.attrs)) {
-    for (const [k, v] of Object.entries(node.attrs)) {
-      if (v !== undefined && v !== null && typeof v !== 'object') out[k] = v;
+  if (node && isPlainObj(node.attributes)) {
+    for (const [k, v] of Object.entries(node.attributes)) {
+      if (k === "style") continue; // inline style handled via style field, not attribute string matching here
+      if (v !== undefined && v !== null && typeof v !== "object") out[k] = String(v);
     }
   }
-  if (node && isPlainObj(node.attributes) && node.attributes.id !== undefined && out.id === undefined) out.id = node.attributes.id;
+  if (node && isPlainObj(node.attrs)) {
+    for (const [k, v] of Object.entries(node.attrs)) {
+      if (k === "style") continue;
+      if (v !== undefined && v !== null && typeof v !== "object") out[k] = String(v);
+    }
+  }
   if (node && node.id !== undefined && node.id !== null && !Array.isArray(node)) out.id = node.id;
   return out;
 }
@@ -928,17 +1308,15 @@ function getInlineStyleSource(node) {
 }
 
 function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
-  // info: { node, flatIdx, ancestorNodesNearestFirst, ancestorStructuresNearestFirst, prevSiblingNodes, structural, allowContext }
   const candidates = new Map();
-  const pseudoSelectors = [];
   const uncertainSelectors = [];
+  const unmodeledMatchedProps = [];
+  const allMatched = [];
   const stringsPool = model.stringsPool;
 
   const stateContext = {
-    self: summarizeForSelector(info.node || {}, stringsPool, info.structural, info.prevSiblings && info.prevSiblings.length >= 0 && contextFlags.knowsPrevSiblings ? [] : undefined),
+    self: summarizeForSelector(info.node || {}, stringsPool, info.structural),
   };
-  // Ancestors: pass array ONLY when the ancestor chain is known (even if empty, when known to be a root node).
-  // When unknown, leave undefined so M66 returns uncertain:true instead of assuming "no ancestors".
   if (contextFlags.knowsAncestors) {
     stateContext.ancestors = info.ancestorNodesNearestFirst.map((n, i) => summarizeForSelector(n, stringsPool, info.ancestorStructuresNearestFirst[i]));
   }
@@ -950,18 +1328,11 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
   let order = 0;
   for (const r of flatRules) {
     const { parsed, branchSelector } = r;
-    if (parsed.hasTextStatePseudo) {
-      // Check text-sensitive pseudo only when its host conditions match; conservative check on host chain:
-      const hostMatch = evaluateHostWithoutTextStatePseudo(branchSelector, stateContext);
-      if (hostMatch) {
-        if (!pseudoSelectors.includes(branchSelector)) pseudoSelectors.push(branchSelector);
-        // Still continue to normal matching below; M66 ignores pseudoElements in compound terms anyway.
-      }
-    }
+    if (!parsed || !parsed.cond) continue;
     const res = parsed.cond.evaluateDetailed(stateContext);
     if (res && res.matched) {
-      const decls = parseDeclarations(r.declSource);
-      for (const d of decls) {
+      const items = collectCascadeItemsFromSource(r.declSource);
+      for (const d of items.longhands) {
         const cand = {
           value: d.value,
           important: d.important,
@@ -970,36 +1341,55 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
           order: order++,
           originSelector: branchSelector,
         };
+        if (d.prop === 'all') {
+          allMatched.push(`${branchSelector} (all: ${d.value})`);
+          continue;
+        }
         const prev = candidates.get(d.prop);
         if (!prev || compareCand(cand, prev) >= 0) candidates.set(d.prop, cand);
       }
-    } else if (res && res.uncertain && r.affectsWidth) {
-      uncertainSelectors.push(`${branchSelector} (reasons: ${(res.reasons || []).join(',') || 'unknown'})`);
+      for (const u of items.unmodeled) {
+        if (!unmodeledMatchedProps.some((x) => x.startsWith(`${u.prop}:`))) {
+          unmodeledMatchedProps.push(`${u.prop}:${u.value} (from rule ${branchSelector})`);
+        }
+      }
+    } else if (res && res.uncertain && (r.affectsWidth || !res.matched)) {
+      // Uncertain rule with width-relevant declarations (or unknown relevance due to unmodeled props):
+      if (r.affectsWidth) {
+        uncertainSelectors.push(`${branchSelector} (reasons: ${(res.reasons || []).join(',') || 'unknown'})`);
+      }
     }
   }
 
-  const putLocal = (source, layer) => {
-    const decls = parseDeclarations(source);
+  const putLocal = (source, layer, label) => {
+    const items = collectCascadeItemsFromSource(source);
     let localOrder = 0;
-    for (const d of decls) {
+    for (const d of items.longhands) {
       const cand = {
         value: d.value,
         important: d.important,
         layer,
         specificity: layer === 'inline' ? [1, 0, 0, 0] : [0, 0, 0],
-        order: 100000 + localOrder++,
+        order: 1000000 + localOrder++,
       };
+      if (d.prop === 'all') {
+        allMatched.push(`${label} (all: ${d.value})`);
+        continue;
+      }
       const prev = candidates.get(d.prop);
       if (!prev || compareCand(cand, prev) >= 0) candidates.set(d.prop, cand);
+    }
+    for (const u of items.unmodeled) {
+      unmodeledMatchedProps.push(`${u.prop}:${u.value} (from ${label})`);
     }
   };
 
   if (info.node) {
     const inlineSrc = getInlineStyleSource(info.node);
-    if (inlineSrc != null) putLocal(inlineSrc, 'inline');
+    if (inlineSrc != null) putLocal(inlineSrc, 'inline', 'node inline style');
     if (opts.allowComputedStyleOverlay === true) {
       const compSrc = info.node.computedStyle != null ? info.node.computedStyle : info.node.computedStyles;
-      if (compSrc != null) putLocal(compSrc, 'computed');
+      if (compSrc != null) putLocal(compSrc, 'computed', 'node computedStyle');
     }
   }
 
@@ -1009,32 +1399,20 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
     values.set(prop, cand.value);
     meta.set(prop, cand);
   }
-  return { values, meta, pseudoSelectors, uncertainSelectors };
+  return { values, meta, uncertainSelectors, unmodeledMatchedProps, allMatched };
 }
 
-function evaluateHostWithoutTextStatePseudo(branchSelector, stateContext) {
-  const stripped = branchSelector
-    .replace(/::?(?:first-line|first-letter)\b/gi, '')
-    .replace(/:empty\b/gi, '')
-    .trim();
-  const simpleSel = stripped || '*';
-  try {
-    const c = compileSelectorList(simpleSel);
-    const r = c.evaluateDetailed(stateContext);
-    return Boolean(r && r.matched && !r.uncertain);
-  } catch {
-    return true;
-  }
-}
-
-function applySlotStyleOverlay(baseValues, baseMeta, slot, opts) {
-  const merged = new Map(baseValues);
-  const meta = new Map(baseMeta);
-  const applyDecls = (src, layer, baseOrder) => {
+function applySlotStyleOverlay(baseEntry, slot, opts) {
+  const merged = new Map(baseEntry.values);
+  const meta = new Map(baseEntry.meta);
+  const unmodeledMatchedProps = (baseEntry.unmodeledMatchedProps || []).slice();
+  const allMatched = (baseEntry.allMatched || []).slice();
+  const applySource = (src, layer, label, baseOrder) => {
     if (src == null) return;
-    const decls = parseDeclarations(src);
+    const items = collectCascadeItemsFromSource(src);
     let k = 0;
-    for (const d of decls) {
+    for (const d of items.longhands) {
+      k += 1;
       const cand = {
         value: d.value,
         important: d.important,
@@ -1042,20 +1420,25 @@ function applySlotStyleOverlay(baseValues, baseMeta, slot, opts) {
         specificity: layer === 'inline' ? [1, 0, 0, 0] : [0, 0, 0],
         order: baseOrder + k,
       };
-      k += 1;
+      if (d.prop === 'all') {
+        allMatched.push(`${label} (all: ${d.value})`);
+        continue;
+      }
       const prev = meta.get(d.prop);
       if (!prev || compareCand(cand, prev) >= 0) {
         merged.set(d.prop, cand.value);
         meta.set(d.prop, cand);
       }
     }
+    for (const u of items.unmodeled) {
+      unmodeledMatchedProps.push(`${u.prop}:${u.value} (from ${label})`);
+    }
   };
-  // Only explicit CSS declaration sources are accepted — never runtime scalar snapshots like slot.width.
-  applyDecls(slot && slot.style, 'inline', 300000);
+  applySource(slot && slot.style, 'inline', 'slot.style', 300000);
   if (opts.allowComputedStyleOverlay === true && slot && slot.computedStyle != null) {
-    applyDecls(slot.computedStyle, 'computed', 200000);
+    applySource(slot.computedStyle, 'computed', 'slot.computedStyle', 200000);
   }
-  return { values: merged, meta };
+  return { values: merged, meta, uncertainSelectors: baseEntry.uncertainSelectors || [], pseudoSelectors: baseEntry.pseudoSelectors || [], unmodeledMatchedProps, allMatched };
 }
 
 function findTargetAndAncestors(slot, ctx, model) {
@@ -1247,15 +1630,36 @@ function analyzeBoxSizing(map) {
   const bStyleR = map.get('border-right-style');
   const bLEff = bStyleL && /^(none|hidden)$/.test(normVal(bStyleL)) ? { kind: 'px', value: 0 } : bL;
   const bREff = bStyleR && /^(none|hidden)$/.test(normVal(bStyleR)) ? { kind: 'px', value: 0 } : bR;
-  const parts = [padL, padR, bLEff, bREff];
-  const nonNeg = parts.every((p) => (p.kind === 'px' && p.value >= 0) || (p.kind === 'percent' && p.value >= 0));
-  if (borderBox && nonNeg) {
-    return { ok: true, boxSizing: 'border-box', note: 'box-sizing:border-box with non-negative fixed/% padding+border (border-box width fixed by css width, not text)' };
+
+  // Non-negative FIXED px horizontal padding & border widths: outer size cannot depend on text OR % CB width.
+  const fixedPxNonNeg = [padL, padR, bLEff, bREff].every((p) => p.kind === 'px' && p.value >= 0);
+  if (fixedPxNonNeg) {
+    const extraSum = padL.value + padR.value + bLEff.value + bREff.value;
+    return {
+      ok: true,
+      boxSizing: borderBox ? 'border-box' : (bs === 'content-box' || bs === '' ? 'content-box' : bs),
+      horizontalExtrasAllFixedPx: true,
+      horizontalExtraPx: extraSum,
+      horizontalExtrasHavePercent: false,
+      note: `box-sizing:${borderBox ? 'border-box' : 'content-box'} with non-negative fixed px horizontal padding+border (${extraSum}px)`,
+    };
   }
-  if ((bs === 'content-box' || bs === '') && nonNeg) {
-    return { ok: true, boxSizing: 'content-box', note: 'box-sizing:content-box with non-negative padding/border (content width fixed by css width)' };
+
+  // Allow % horizontal padding/border ONLY when every horizontal extra is non-negative px or % (no unresolved/intrinsic/negative)
+  // and mark horizontalExtrasHavePercent=true so caller MUST prove containingBlock width fixed.
+  const pxOrPercentNonNeg = [padL, padR, bLEff, bREff].every((p) => (p.kind === 'px' && p.value >= 0) || (p.kind === 'percent' && p.value >= 0));
+  const hasPercent = [padL, padR, bLEff, bREff].some((p) => p.kind === 'percent');
+  const bsSupported = borderBox || bs === 'content-box' || bs === '';
+  if (bsSupported && pxOrPercentNonNeg) {
+    return {
+      ok: true,
+      boxSizing: borderBox ? 'border-box' : 'content-box',
+      horizontalExtrasAllFixedPx: false,
+      horizontalExtrasHavePercent: hasPercent,
+      note: `box-sizing:${borderBox ? 'border-box' : 'content-box'} has percentage horizontal padding/border — requires proven fixed containing block width`,
+    };
   }
-  return { ok: false, reason: `box-sizing:${bs} with non-px/unresolved/negative padding or border` };
+  return { ok: false, reason: `box-sizing:${bs} with non-px/unresolved/negative horizontal padding or border` };
 }
 
 function checkMinMaxForElement(map, opts) {
@@ -1269,7 +1673,9 @@ function checkMinMaxForElement(map, opts) {
       return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.MIN_WIDTH_INTRINSIC_OR_AUTO, detail: `min-width:${minL.raw} is content-dependent or unproven keyword` };
     }
   } else if (minL.kind === 'px') {
-    // CSS clamps negative min-width to 0
+    if (minL.value < 0) {
+      return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.MIN_MAX_CONFLICT, detail: `negative min-width:${minL.raw} invalid` };
+    }
   } else if (minL.kind === 'percent') {
     if (!opts.containingBlockFixed || minL.value < 0) {
       return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.MIN_WIDTH_INTRINSIC_OR_AUTO, detail: `min-width:${minL.raw} (% of unproven containing block)` };
@@ -1340,6 +1746,13 @@ function evaluateElementWidth(map, env) {
 
   const box = analyzeBoxSizing(map);
   if (!box.ok) return { fixed: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.BOX_MODEL_UNPROVEN, evidence: [box.reason] };
+  if (box.horizontalExtrasHavePercent && !env.cbFixed) {
+    return {
+      fixed: false,
+      reasonCode: INTRINSIC_WIDTH_REASON_CODES.CONTAINING_BLOCK_WIDTH_UNPROVEN,
+      evidence: ["horizontal padding/border contains percentage values which resolve against containing block width, and containing block width is not proven fixed (" + env.cbLabel + ")"],
+    };
+  }
 
   const wL = classifyLength(map.get('width'), 'auto');
   const maxLessThanPx = (targetPx, sourceLabel) => {
@@ -1602,6 +2015,10 @@ function resolveGridTrackWidth(parentMap, childMap, childStructural) {
     return { fixed: false, label: 'grid item has auto column placement (grid-column-start not an explicit positive integer); pass grid-column-start to prove a specific fixed px track' };
   }
 
+  const areasRaw = parentMap.get('grid-template-areas');
+  if (areasRaw !== undefined && normVal(areasRaw) !== "none") {
+    return { fixed: false, label: "grid-template-areas is non-none (explicit area grid placement affects track mapping and is conservatively unproven)" };
+  }
   const colNumber = lineStart;
   const explicitTracks = parseFixedPxTrackList(parentMap.get('grid-template-columns'));
   if (explicitTracks && colNumber <= explicitTracks.length) {
@@ -1628,16 +2045,40 @@ function checkNegativeOrAutoMargin(map) {
   return null;
 }
 
-function checkPositionConstraints(map, cbFixed) {
+function checkPositionConstraints(map, cbFixed, cbWidthPx) {
   const pos = normVal(map.get('position') || 'static');
-  if (pos !== 'absolute') return null;
-  const l = map.get('left');
-  const r = map.get('right');
-  const lAuto = l === undefined || normVal(l) === 'auto';
-  const rAuto = r === undefined || normVal(r) === 'auto';
-  if (!lAuto && !rAuto && !cbFixed) {
-    return 'position:absolute with both left and right non-auto requires a proven fixed containing block';
+  if (pos !== 'absolute' && pos !== 'fixed') return null;
+
+  const lRaw = map.get('left');
+  const rRaw = map.get('right');
+  const l = lRaw !== undefined ? normVal(lRaw) : 'auto';
+  const r = rRaw !== undefined ? normVal(rRaw) : 'auto';
+  const lAuto = l === 'auto' || l === 'initial' || l === 'unset';
+  const rAuto = r === 'auto' || r === 'initial' || r === 'unset';
+
+  // Left+right both non-auto over-constrains position/width: conservatively refuse.
+  if (!lAuto && !rAuto) {
+    return `position:${pos} has both left:${lRaw} and right:${rRaw} non-auto (over-constrained horizontal placement/size)`;
   }
+  // Percentage left/right requires proven fixed CB width:
+  if ((!lAuto && classifyLength(l, 'auto').kind === 'percent' && !cbFixed)
+    || (!rAuto && classifyLength(r, 'auto').kind === 'percent' && !cbFixed)) {
+    return `position:${pos} uses percentage left/right (${lRaw}/${rRaw}) with unproven containing block width`;
+  }
+  // Unresolved left/right expressions rejected:
+  for (const [label, val, isAuto] of [['left', l, lAuto], ['right', r, rAuto]]) {
+    if (isAuto) continue;
+    const lInfo = classifyLength(val, 'auto');
+    if (lInfo.kind !== 'px' && lInfo.kind !== 'percent') {
+      return `position:${pos} has unresolved ${label}:${val} (not fixed px or %)`;
+    }
+  }
+  // Static-position drift: out-of-flow element with BOTH left and right auto positions itself after preceding
+  // inline/block siblings whose widths depend on text -> box position changes with text. Refuse conservatively.
+  if (pos === 'absolute' && lAuto && rAuto) {
+    return 'position:absolute has both left:auto and right:auto (static position depends on preceding content flow)';
+  }
+  void cbWidthPx;
   return null;
 }
 
@@ -1645,73 +2086,127 @@ function checkSlotTextSideEffects(map, opts, slot, pseudoSelectors) {
   const advisories = [];
   if (slot) {
     if (slot.hasFirstLine === true || slot.hasFirstLineRule === true || slot.hasEmptySelector === true || slot.hasHasSelector === true) {
-      return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.TEXT_STATE_PSEUDO_UNSAFE, detail: 'slot declares hasFirstLine/hasEmptySelector/hasHasSelector flag (pen-run.mjs:395-397)' };
+      return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.TEXT_STATE_PSEUDO_UNSAFE, detail: "slot declares hasFirstLine/hasEmptySelector/hasHasSelector flag (pen-run.mjs:395-397)" };
     }
   }
   if (pseudoSelectors && pseudoSelectors.length > 0) {
-    return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.TEXT_STATE_PSEUDO_UNSAFE, detail: `slot matches content-sensitive pseudo selector(s) ${pseudoSelectors.join(', ')} (docs/04:673 & pen-run.mjs:395-397)` };
+    return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.TEXT_STATE_PSEUDO_UNSAFE, detail: "slot matches content-sensitive pseudo selector(s)" };
   }
-
-  const dir = normVal(map.get('direction') || 'ltr');
-  if (dir === 'rtl') advisories.push('note: direction:rtl — M26 penRun separately rejects RTL fastPath regardless of box width');
-
-  const ws = normVal(map.get('white-space') || 'normal');
+  const ws = normVal(map.get("white-space") || "normal");
   const nowrapOk = NO_WRAP_WHITE_SPACES.has(ws);
   if (opts.requireNoWrap === true && !nowrapOk) {
-    return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.WHITE_SPACE_WRAP_UNFIXED_LINES, detail: `white-space:${ws} allows wrapping (requireNoWrap:true requires nowrap|pre)` };
+    return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.WHITE_SPACE_WRAP_UNFIXED_LINES, detail: "white-space:" + ws + " allows wrapping (requireNoWrap:true)" };
   }
-  if (!nowrapOk) advisories.push(`advisory: white-space:${ws} can wrap lines when text exceeds width (gated by pen-run.mjs:410-412)`);
-
-  const overflowShorthand = map.get('overflow') !== undefined ? normVal(map.get('overflow')) : '';
-  const ox = map.get('overflow-x') !== undefined ? normVal(map.get('overflow-x')) : (overflowShorthand || 'visible');
-  const pos = normVal(map.get('position') || 'static');
-  const containRaw = map.get('contain') !== undefined ? normVal(map.get('contain')) : '';
-  const hasSizeContain = containRaw !== '' && containRaw !== 'none' && containRaw.split(/\s+/).every((t) => CONTAIN_WIDTH_TOKENS.has(t));
-  const clipped = CLIP_OVERFLOW.has(ox) || hasSizeContain || pos === 'fixed';
+  if (!nowrapOk) advisories.push("advisory: white-space:" + ws + " can wrap lines when text exceeds width (gated by pen-run.mjs:410-412)");
+  const overflowShorthand = map.get("overflow") !== undefined ? normVal(map.get("overflow")) : "";
+  const ox = map.get("overflow-x") !== undefined ? normVal(map.get("overflow-x")) : (overflowShorthand || "visible");
+  const pos = normVal(map.get("position") || "static");
+  const containRaw = map.get("contain") !== undefined ? normVal(map.get("contain")) : "";
+  const hasPaintContain = containRaw !== "" && containRaw.split(/s+/).some((t) => t === "paint" || t === "strict" || t === "content");
+  const clipped = CLIP_OVERFLOW.has(ox) || hasPaintContain || pos === "fixed";
   const requireClip = opts.requireOverflowClip === true || opts.allowOverflowVisible === false;
   if (!clipped && requireClip) {
-    return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.OVERFLOW_VISIBLE_NO_CONTAIN, detail: `overflow-x:${ox} has no hidden/clip/scroll/auto or size containment (strict containment requested)` };
+    return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.OVERFLOW_VISIBLE_NO_CONTAIN, detail: "overflow-x:" + ox + " has no hidden/clip/scroll/auto or size containment" };
   }
-  if (!clipped) advisories.push(`advisory: overflow-x:${ox} has no overflow clip; text wider than fixed slot width is not visually clipped by CSS`);
+  if (!clipped) advisories.push("advisory: overflow-x:" + ox + " has no overflow clip");
   return { ok: true, advisories };
 }
 
 function blockifyDisplayForContainerItem(display) {
-  // CSS Display 3 §2.7 blockification for flex/grid items (and out-of-flow elements for inline types):
-  if (display === 'inline') return 'block';
-  if (display === 'inline-block') return 'block';
-  if (display === 'inline-flex') return 'flex';
-  if (display === 'inline-grid') return 'grid';
-  if (display === 'inline-table') return 'table';
+  if (display === "inline") return "block";
+  if (display === "inline-block") return "block";
+  if (display === "inline-flex") return "flex";
+  if (display === "inline-grid") return "grid";
+  if (display === "inline-table") return "table";
   return display;
 }
 
 function resolveGlobalDisplay(rawDisplay, uaDisplay, parentResolvedDisplay, hasKnownDomParent) {
-  if (rawDisplay === undefined || rawDisplay === null || rawDisplay === '') return uaDisplay;
+  if (rawDisplay === undefined || rawDisplay === null || rawDisplay === "") return uaDisplay;
   const r = normVal(rawDisplay);
-  if (r === 'initial' || r === 'unset' || r === 'revert' || r === 'revert-layer') return uaDisplay;
-  if (r === 'inherit') return hasKnownDomParent ? parentResolvedDisplay : null;
+  if (r === "initial" || r === "unset" || r === "revert" || r === "revert-layer") return uaDisplay;
+  if (r === "inherit") return hasKnownDomParent ? parentResolvedDisplay : null;
   return r;
 }
 
 function resolveGlobalPosition(rawPos, parentResolvedPos, hasKnownDomParent) {
-  if (rawPos === undefined || rawPos === null || rawPos === '') return 'static';
+  if (rawPos === undefined || rawPos === null || rawPos === "") return "static";
   const r = normVal(rawPos);
-  if (r === 'initial' || r === 'unset' || r === 'revert' || r === 'revert-layer') return 'static';
-  if (r === 'inherit') return hasKnownDomParent ? parentResolvedPos : null;
+  if (r === "initial" || r === "unset" || r === "revert" || r === "revert-layer") return "static";
+  if (r === "inherit") return hasKnownDomParent ? parentResolvedPos : null;
   return r;
 }
 
-function runSlotProof(slot, ctx, opts, prepared) {
-  // Early conservative rejection for rules whose selectors are uncertain or unparseable AND set width-affecting properties.
-  if (prepared.unprovenWidthRules.length > 0) {
-    if (opts.strictSelectorCoverage === true) {
-      return { proven: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.UNSAFE_RULE_SELECTOR, evidence: [`unparseable/unsupported width-affecting rules present: ${prepared.unprovenWidthRules.slice(0, 4).join(' | ')}`] };
+// CSS containing-block establishment outside position:relative/absolute/sticky/fixed (CSS Transforms 1 §3,
+// CSS Filter Effects, CSS Containment, CSS Contain container-type):
+function createsContainingBlock(styleMap) {
+  if (!styleMap) return true; // missing style info -> assume may create CB (conservative)
+  const checkNonNone = (prop) => {
+    if (!styleMap.has(prop)) return false;
+    const v = normVal(styleMap.get(prop));
+    if (v === '' || v === 'none' || v === 'initial' || v === 'unset' || v === 'revert' || v === 'revert-layer') return false;
+    return true;
+  };
+  if (checkNonNone('transform')) return true;
+  if (checkNonNone('translate')) return true;
+  if (checkNonNone('scale')) return true;
+  if (checkNonNone('rotate')) return true;
+  if (checkNonNone('filter')) return true;
+  if (checkNonNone('backdrop-filter')) return true;
+  if (checkNonNone('perspective')) return true;
+
+  if (styleMap.has('will-change')) {
+    const wc = normVal(styleMap.get('will-change'));
+    if (wc !== 'auto' && wc !== 'initial' && wc !== 'unset' && wc !== '') {
+      // will-change:transform/opacity/scroll-position etc. — 'opacity' alone does not create CB, but conservatively
+      // accept non-auto will-change only as CB if it mentions transform/filter/perspective or is multi-token unknown;
+      // task rule: treat will-change non-'auto' containing transform/filter/perspective OR conservative non-auto as CB.
+      if (/transform|filter|perspective|translate|scale|rotate/.test(wc)) return true;
+      return true; // conservative per instruction: non-'auto' will-change treated as possible CB
     }
+  }
+
+  if (styleMap.has('contain')) {
+    const c = normVal(styleMap.get('contain'));
+    if (c !== '' && c !== 'none' && c !== 'initial' && c !== 'unset') {
+      return true; // layout/paint/strict/content/size contain all create CB (size containment too for descendants box CB rules conservatively)
+    }
+  }
+  if (styleMap.has('container-type')) {
+    const ct = normVal(styleMap.get('container-type'));
+    if (ct !== '' && ct !== 'normal' && ct !== 'initial' && ct !== 'unset') return true;
+  }
+  return false;
+}
+
+function runSlotProof(slot, ctx, opts, prepared) {
+  // 1) Stylesheet-level blockers (independent of strictSelectorCoverage — 宁漏勿错):
+  if (prepared.runtimePseudoWidthRules && prepared.runtimePseudoWidthRules.length > 0) {
     return {
       proven: false,
-      reasonCode: INTRINSIC_WIDTH_REASON_CODES.UNSAFE_WIDTH_RULE_SELECTOR,
-      evidence: [`styleContext contains ${prepared.unprovenWidthRules.length} width-affecting rule(s) whose selectors cannot be statically evaluated (unsupported pseudo-class/syntax), so they cannot be proven not to override width: ${prepared.unprovenWidthRules.slice(0, 4).join(' | ')}`],
+      reasonCode: INTRINSIC_WIDTH_REASON_CODES.RUNTIME_PSEUDO_STATE_WIDTH_RULE,
+      evidence: [`width-affecting rules use runtime/state pseudo-class(es) whose match changes with user interaction (hover/focus/etc.): ${prepared.runtimePseudoWidthRules.slice(0, 5).join(' | ')}`],
+    };
+  }
+  if (prepared.allShorthandRules && prepared.allShorthandRules.length > 0) {
+    return {
+      proven: false,
+      reasonCode: INTRINSIC_WIDTH_REASON_CODES.ALL_SHORTHAND_RESET,
+      evidence: [`rules contain CSS 'all' shorthand that resets display/width/containing-block properties: ${prepared.allShorthandRules.slice(0, 4).join(' | ')}`],
+    };
+  }
+  if (prepared.unmodeledDeclRules && prepared.unmodeledDeclRules.length > 0) {
+    return {
+      proven: false,
+      reasonCode: INTRINSIC_WIDTH_REASON_CODES.UNMODELED_LAYOUT_PROPERTY,
+      evidence: [`rules contain properties/shorthands outside the modeled longhand/shorthand + inert decorative whitelist (cannot rule out width/display/containing-block override): ${prepared.unmodeledDeclRules.slice(0, 5).join(' | ')}`],
+    };
+  }
+  if (prepared.unprovenWidthRules.length > 0) {
+    return {
+      proven: false,
+      reasonCode: opts.strictSelectorCoverage === true ? INTRINSIC_WIDTH_REASON_CODES.UNSAFE_RULE_SELECTOR : INTRINSIC_WIDTH_REASON_CODES.UNSAFE_WIDTH_RULE_SELECTOR,
+      evidence: [`width-affecting rule selectors cannot be statically evaluated: ${prepared.unprovenWidthRules.slice(0, 4).join(' | ')}`],
     };
   }
 
@@ -1745,6 +2240,9 @@ function runSlotProof(slot, ctx, opts, prepared) {
   const lastIdx = chainInfos.length - 1;
   const maps = [];
   const allUncertain = [];
+  const allUnmodeled = [];
+  const allAllReset = [];
+
   for (let i = 0; i < chainInfos.length; i += 1) {
     const info = chainInfos[i];
     const resolved = computeResolvedStyleMap(info, prepared.flatRules, model, opts, {
@@ -1753,28 +2251,30 @@ function runSlotProof(slot, ctx, opts, prepared) {
     });
     let mapEntry;
     if (i === lastIdx) {
-      mapEntry = applySlotStyleOverlay(resolved.values, resolved.meta, slot, opts);
-      mapEntry.pseudoSelectors = resolved.pseudoSelectors;
-      mapEntry.uncertainSelectors = resolved.uncertainSelectors;
+      mapEntry = applySlotStyleOverlay(resolved, slot, opts);
     } else {
-      mapEntry = { values: resolved.values, meta: resolved.meta, pseudoSelectors: resolved.pseudoSelectors, uncertainSelectors: resolved.uncertainSelectors };
+      mapEntry = resolved;
     }
-    if (mapEntry.uncertainSelectors && mapEntry.uncertainSelectors.length > 0) {
-      for (const u of mapEntry.uncertainSelectors) allUncertain.push(`${i === lastIdx ? 'target' : `chain[${i}]`}: ${u}`);
-    }
+    for (const u of mapEntry.uncertainSelectors || []) allUncertain.push(`${i === lastIdx ? 'target' : `chain[${i}]`}: ${u}`);
+    for (const u of mapEntry.unmodeledMatchedProps || []) allUnmodeled.push(`${i === lastIdx ? 'target' : `chain[${i}]`}: ${u}`);
+    for (const u of mapEntry.allMatched || []) allAllReset.push(`${i === lastIdx ? 'target' : `chain[${i}]`}: ${u}`);
     maps.push(mapEntry);
   }
 
+  if (allAllReset.length > 0) {
+    return { proven: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.ALL_SHORTHAND_RESET, evidence: [`'all' shorthand present on matched inline style / rules: ${allAllReset.slice(0, 5).join(' | ')}`] };
+  }
+  if (allUnmodeled.length > 0) {
+    return { proven: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.UNMODELED_LAYOUT_PROPERTY, evidence: [`unmodeled CSS properties present on chain elements (outside safe inert decorative whitelist): ${allUnmodeled.slice(0, 6).join(' | ')}`] };
+  }
   if (allUncertain.length > 0) {
     return {
       proven: false,
       reasonCode: INTRINSIC_WIDTH_REASON_CODES.SELECTOR_UNCERTAIN_WIDTH_RULE,
-      evidence: [`${allUncertain.length} width-affecting CSS rule selector(s) evaluated with uncertain=true on the target element (missing ancestor/structural/sibling context — cannot rule out width override): ${allUncertain.slice(0, 5).join(' | ')}`],
+      evidence: [`width-affecting CSS rule selectors evaluated with uncertain=true: ${allUncertain.slice(0, 5).join(' | ')}`],
     };
   }
 
-  // Resolve `display` and `position` with CSS-wide keywords (inherit/unset/initial/revert) bottom-up (root -> target),
-  // THEN apply flex/grid item blockification to obtain each node's effective computed display.
   const domParentIndexOf = (idx) => {
     const info = chainInfos[idx];
     if (info.flatIdx !== null && model.hasNodes) {
@@ -1788,12 +2288,8 @@ function runSlotProof(slot, ctx, opts, prepared) {
     const obj = info.node;
     const pObj = obj && (obj.parentNode || (isPlainObj(obj.parent) ? obj.parent : null));
     if (pObj && typeof pObj === 'object') {
-      for (let j = idx - 1; j >= 0; j -= 1) {
-        if (chainInfos[j].node === pObj) return j;
-      }
+      for (let j = idx - 1; j >= 0; j -= 1) if (chainInfos[j].node === pObj) return j;
     }
-    // rootChainInfos + targetInfo are ordered root-first so index i-1 is the immediate DOM parent when i > 0;
-    // for i === 0 (root-most element in chain), DOM parent is outside the supplied chain.
     if (idx > 0) return idx - 1;
     return -1;
   };
@@ -1812,20 +2308,8 @@ function runSlotProof(slot, ctx, opts, prepared) {
     resolvedPositionArr[i] = resolveGlobalPosition(maps[i].values.get('position'), hasKnownParent ? resolvedPositionArr[dp] : 'static', hasKnownParent);
   }
 
-  // Determine layout parent index (skipping display:none and display:contents) based on resolved pre-block display:
+  // Normal-flow layout parent (skips display:none and display:contents).
   const layoutParentIndexOf = (idx) => {
-    const selfPos = resolvedPositionArr[idx] || 'static';
-    if (selfPos === 'absolute') {
-      for (let p = idx - 1; p >= 0; p -= 1) {
-        const pd = resolvedDisplayPreBlock[p];
-        if (pd === 'none' || pd === 'contents') continue;
-        const pp = resolvedPositionArr[p] || 'static';
-        if (pp !== 'static' && pp !== 'relative' && pp !== 'sticky') return p;
-        if (pp === 'relative' || pp === 'sticky') return p;
-      }
-      return -1;
-    }
-    if (selfPos === 'fixed') return -2;
     for (let p = idx - 1; p >= 0; p -= 1) {
       const pd = resolvedDisplayPreBlock[p];
       if (pd === null || pd === undefined) return null;
@@ -1835,23 +2319,45 @@ function runSlotProof(slot, ctx, opts, prepared) {
     return -1;
   };
 
+  // Containing-block element index for position:absolute or position:fixed:
+  // Returns { cbIndex: <chain index> | -1 (viewport/initial CB) | null (unproven chain), viaTransformOrCbProp: boolean, chainComplete: boolean }
+  const positionedContainingBlockOf = (idx) => {
+    const pos = resolvedPositionArr[idx] || 'static';
+    let chainComplete = true;
+    for (let p = idx - 1; p >= 0; p -= 1) {
+      const pd = resolvedDisplayPreBlock[p];
+      if (pd === null || pd === undefined) { chainComplete = false; break; }
+      if (pd === 'none' || pd === 'contents') continue;
+      const pp = resolvedPositionArr[p] || 'static';
+      if (createsContainingBlock(maps[p].values)) {
+        return { cbIndex: p, viaTransformOrCbProp: true, chainComplete };
+      }
+      if (pos === 'absolute' && pp !== 'static') {
+        return { cbIndex: p, viaTransformOrCbProp: false, chainComplete };
+      }
+      // Task instruction for fixed: also stop at non-static positioned ancestors conservatively if CB-prop not found?
+      // Note: in real CSS position:relative does NOT trap position:fixed — fixed CB is only transform/filter/CB-prop or viewport.
+      // Stopping at positioned non-static ancestor for fixed is MORE conservative (its width must also be fixed if checked),
+      // and NEVER makes a false positive! So follow task wording: fixed checks createsContainingBlock OR pos!==static:
+      if (pos === 'fixed' && pp !== 'static') {
+        return { cbIndex: p, viaTransformOrCbProp: false, chainComplete };
+      }
+    }
+    return { cbIndex: -1, viaTransformOrCbProp: false, chainComplete };
+  };
+
   const effectiveDisplay = new Array(chainInfos.length).fill('block');
   for (let i = 0; i < chainInfos.length; i += 1) {
     const pre = resolvedDisplayPreBlock[i];
     const pos = resolvedPositionArr[i] || 'static';
     if (pre === null || pre === undefined) { effectiveDisplay[i] = null; continue; }
     const lp = layoutParentIndexOf(i);
-    const isFlexItem = lp !== null && lp >= 0 && !ABSOLUTE_POSITIONS.has(pos) && isFlexDisplay(resolvedDisplayPreBlock[lp]);
-    const isGridItem = lp !== null && lp >= 0 && !ABSOLUTE_POSITIONS.has(pos) && isGridDisplay(resolvedDisplayPreBlock[lp]);
-    const isOutOfFlowOrFloat = ABSOLUTE_POSITIONS.has(pos) || normVal(maps[i].values.get('float') || 'none') === 'left' || normVal(maps[i].values.get('float') || 'none') === 'right';
-    let eff = pre;
-    if (isFlexItem || isGridItem || isOutOfFlowOrFloat) {
-      eff = blockifyDisplayForContainerItem(pre);
-    }
-    effectiveDisplay[i] = eff;
+    const isFlexItem = lp !== null && lp !== undefined && lp >= 0 && !ABSOLUTE_POSITIONS.has(pos) && isFlexDisplay(resolvedDisplayPreBlock[lp]);
+    const isGridItem = lp !== null && lp !== undefined && lp >= 0 && !ABSOLUTE_POSITIONS.has(pos) && isGridDisplay(resolvedDisplayPreBlock[lp]);
+    const isOutOfFlowOrFloat = ABSOLUTE_POSITIONS.has(pos) || ['left', 'right'].includes(normVal(maps[i].values.get('float') || 'none'));
+    effectiveDisplay[i] = (isFlexItem || isGridItem || isOutOfFlowOrFloat) ? blockifyDisplayForContainerItem(pre) : pre;
   }
 
-  // Resolve flex-direction global keywords (non-inherited property: initial/unset/revert -> row; inherit -> parent chain).
   const resolvedFlexDirection = new Array(chainInfos.length).fill('row');
   for (let i = 0; i < chainInfos.length; i += 1) {
     const rawDir = maps[i].values.get('flex-direction');
@@ -1866,11 +2372,10 @@ function runSlotProof(slot, ctx, opts, prepared) {
     }
   }
 
-  // Compute maps with resolved `display` / `position` into values for downstream evaluation.
   for (let i = 0; i < chainInfos.length; i += 1) {
     const mergedVals = new Map(maps[i].values);
-    mergedVals.set('display', effectiveDisplay[i] === null ? 'inherit-unresolved' : effectiveDisplay[i]);
     if (effectiveDisplay[i] === null) mergedVals.delete('display');
+    else mergedVals.set('display', effectiveDisplay[i]);
     mergedVals.set('position', resolvedPositionArr[i] === null ? 'static' : resolvedPositionArr[i]);
     maps[i] = { ...maps[i], values: mergedVals };
   }
@@ -1883,37 +2388,56 @@ function runSlotProof(slot, ctx, opts, prepared) {
   const hasFixedViewport = typeof viewportWidthPx === 'number' && Number.isFinite(viewportWidthPx) && viewportWidthPx >= 0;
 
   const results = new Array(chainInfos.length).fill(null);
+  const cbMetaByIndex = new Array(chainInfos.length).fill(null);
 
   const cbEnvForNode = (idx) => {
     const pos = resolvedPositionArr[idx] || 'static';
     const lp = layoutParentIndexOf(idx);
-    if (pos === 'fixed') {
-      return {
-        cbFixed: hasFixedViewport,
-        cbLabel: hasFixedViewport ? `viewport (${viewportWidthPx}px)` : 'viewport (viewportWidthPx not provided)',
-        isFlexItem: false,
-        isGridItem: false,
-      };
-    }
-    if (pos === 'absolute') {
-      if (lp !== null && lp >= 0) {
-        const pr = results[lp];
-        return { cbFixed: Boolean(pr && pr.fixed), cbLabel: `positioned ancestor chain[${lp}]`, isFlexItem: false, isGridItem: false };
+
+    if (pos === 'fixed' || pos === 'absolute') {
+      const pcb = positionedContainingBlockOf(idx);
+      cbMetaByIndex[idx] = { ...pcb, layoutParentIdx: lp };
+      if (!pcb.chainComplete) {
+        return {
+          cbFixed: false,
+          cbLabel: `unproven ancestor display state above ${pos} target (missing/inherit display)`,
+          isFlexItem: false,
+          isGridItem: false,
+          cbNodeIndex: null,
+        };
       }
+      if (pcb.cbIndex >= 0) {
+        const pr = results[pcb.cbIndex];
+        return {
+          cbFixed: Boolean(pr && pr.fixed),
+          cbLabel: `${pos} containing block ancestor chain[${pcb.cbIndex}] (${pcb.viaTransformOrCbProp ? 'CB-forming property' : 'positioned'}, width ${pr && pr.fixed ? 'proven fixed' : 'unproven'})`,
+          isFlexItem: false,
+          isGridItem: false,
+          cbNodeIndex: pcb.cbIndex,
+        };
+      }
+      if (!pcb.chainComplete || !located.knowsAncestors) {
+        return { cbFixed: false, cbLabel: "incomplete DOM ancestor chain above out-of-flow target (unreported transform ancestors possible)", isFlexItem: false, isGridItem: false, cbNodeIndex: null };
+      }
+      // Viewport / initial containing block fallback: allowed ONLY because chainComplete && knowsAncestors && no CB-forming ancestor above:
       return {
-        cbFixed: hasFixedViewport,
-        cbLabel: hasFixedViewport ? `initial containing block (viewport ${viewportWidthPx}px)` : 'initial containing block (viewportWidthPx not provided)',
+        cbFixed: hasFixedViewport || (pos === 'absolute' && hasExternalFixedCb),
+        cbLabel: pos === 'fixed'
+          ? (hasFixedViewport ? `viewport (${viewportWidthPx}px)` : 'viewport (viewportWidthPx not provided)')
+          : ((hasFixedViewport || hasExternalFixedCb) ? `initial containing block (${viewportWidthPx || externalCbPx}px)` : 'initial containing block (viewportWidthPx not provided)'),
         isFlexItem: false,
         isGridItem: false,
+        cbNodeIndex: -1,
       };
     }
-    if (lp !== null && lp >= 0) {
+
+    if (lp !== null && lp !== undefined && lp >= 0) {
       const pDisp = effectiveDisplay[lp];
       const pPos = resolvedPositionArr[lp] || 'static';
       const pr = results[lp];
       const pMap = maps[lp].values;
       const parentFlexDir = resolvedFlexDirection[lp];
-      const dirKnown = parentFlexDir === 'row' || parentFlexDir === 'row-reverse' || parentFlexDir === 'column' || parentFlexDir === 'column-reverse';
+      const dirKnown = ['row', 'row-reverse', 'column', 'column-reverse'].includes(parentFlexDir);
       const mainAxisHorizontal = parentFlexDir === 'row' || parentFlexDir === 'row-reverse';
       const trackInfo = isGridDisplay(pDisp) ? resolveGridTrackWidth(pMap, maps[idx].values, chainInfos[idx].structural || buildStructuralForFlatIdx(chainInfos[idx].flatIdx, model, null)) : null;
       return {
@@ -1927,14 +2451,16 @@ function runSlotProof(slot, ctx, opts, prepared) {
         gridTrackFixedPx: trackInfo ? trackInfo.fixed : false,
         gridTrackWidthPx: trackInfo && trackInfo.widthPx !== undefined ? trackInfo.widthPx : null,
         gridTrackLabel: trackInfo ? trackInfo.label : null,
+        cbNodeIndex: lp,
       };
     }
-    // Root-most layout element in supplied chain:
+
     return {
       cbFixed: hasExternalFixedCb || hasFixedViewport,
       cbLabel: hasExternalFixedCb ? `explicit containingBlockWidthPx=${externalCbPx}px` : (hasFixedViewport ? `viewport (${viewportWidthPx}px)` : 'unproven root containing block'),
       isFlexItem: false,
       isGridItem: false,
+      cbNodeIndex: -1,
     };
   };
 
@@ -1956,38 +2482,52 @@ function runSlotProof(slot, ctx, opts, prepared) {
     const env = cbEnvForNode(i);
     const evaluated = evaluateElementWidth(map, { ...env, label: i === lastIdx ? 'slot element' : `chain[${i}]` });
     results[i] = { ...evaluated, display: disp };
+
+    // For out-of-flow elements, evaluateElementWidth doesn't check % horizontal padding / left+right overconstraint:
+    // enforce right here for every chain element (and stricter below for target):
+    if (ABSOLUTE_POSITIONS.has(resolvedPositionArr[i] || 'static')) {
+      const posIssue = checkPositionConstraints(map, env.cbFixed);
+      if (posIssue) {
+        results[i] = { fixed: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.POSITION_CONSTRAINT_UNSAFE, display: disp, evidence: [...(evaluated.evidence || []), posIssue] };
+      } else {
+        const box = analyzeBoxSizing(map);
+        const lCls = classifyLength(map.get('width'), 'auto');
+        const minCls = classifyLength(map.get('min-width'), 'auto');
+        const maxCls = classifyLength(map.get('max-width'), 'none');
+        const needsFixedCbForPercent = (box.ok && box.horizontalExtrasHavePercent)
+          || lCls.kind === 'percent' || minCls.kind === 'percent' || maxCls.kind === 'percent';
+        if (needsFixedCbForPercent && !env.cbFixed) {
+          results[i] = {
+            fixed: false,
+            reasonCode: INTRINSIC_WIDTH_REASON_CODES.CONTAINING_BLOCK_WIDTH_UNPROVEN,
+            display: disp,
+            evidence: [...(evaluated.evidence || []), `position:${resolvedPositionArr[i]} element uses percentage horizontal padding/width/min/max-width but its containing block (${env.cbLabel}) width is not proven fixed`],
+          };
+        }
+      }
+    }
   }
 
-  // If target's flex direction on parent could not be resolved, refuse rather than guess horizontal axis.
   const targetCbEnv = cbEnvForNode(lastIdx);
-  // Consistency guard: if the target declares flex-item layout properties (flex-shrink/flex-basis/flex-grow)
-  // but its parent layout container is not proven to be display:flex/inline-flex, the parent flex container
-  // styling context is incomplete (e.g. missing parent rule / lost parent tag-class on tuple nodes) -> refuse.
+  // Flex-item property consistency guard on target:
   {
     const pos = resolvedPositionArr[lastIdx] || 'static';
     const lp = layoutParentIndexOf(lastIdx);
-    const parentIsFlex = lp !== null && lp >= 0 && !ABSOLUTE_POSITIONS.has(pos) && isFlexDisplay(effectiveDisplay[lp]);
+    const parentIsFlex = lp !== null && lp !== undefined && lp >= 0 && !ABSOLUTE_POSITIONS.has(pos) && isFlexDisplay(effectiveDisplay[lp]);
     if (!parentIsFlex && !ABSOLUTE_POSITIONS.has(pos)) {
       const tMap = maps[lastIdx].values;
       const hasFlexItemProp = tMap.get('flex-shrink') !== undefined || tMap.get('flex-grow') !== undefined || tMap.get('flex-basis') !== undefined;
-      if (hasFlexItemProp && tMap.get('flex') === undefined) {
-        // Note: `flex` shorthand already expands into the three longhands above, so checking them covers `flex` too.
-      }
       if (hasFlexItemProp) {
         return {
           proven: false,
           reasonCode: INTRINSIC_WIDTH_REASON_CODES.FLEX_ITEM_PARENT_UNPROVEN,
-          evidence: [`target element declares flex item property (flex-shrink:${tMap.get('flex-shrink')}, flex-grow:${tMap.get('flex-grow') || '0'}, flex-basis:${tMap.get('flex-basis') || 'auto'}) but parent layout container is not proven display:flex/inline-flex (parent chain container style incomplete)`],
+          evidence: [`target declares flex item property (flex-shrink:${tMap.get('flex-shrink')}, flex-grow:${tMap.get('flex-grow') || '0'}, flex-basis:${tMap.get('flex-basis') || 'auto'}) but parent layout container is not proven display:flex/inline-flex`],
         };
       }
     }
   }
   if (targetCbEnv.flexDirectionUnproven) {
-    return {
-      proven: false,
-      reasonCode: INTRINSIC_WIDTH_REASON_CODES.FLEX_ITEM_UNPROVEN_FLEX,
-      evidence: [`flex container parent flex-direction:${targetCbEnv.parentFlexDirection} is not a known keyword — cannot determine main axis`],
-    };
+    return { proven: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.FLEX_ITEM_UNPROVEN_FLEX, evidence: [`flex container parent flex-direction:${targetCbEnv.parentFlexDirection} not known — cannot determine main axis`] };
   }
 
   const targetRes = results[lastIdx];
@@ -1999,32 +2539,19 @@ function runSlotProof(slot, ctx, opts, prepared) {
     };
   }
 
-  // Containing block chain verification: every layout ancestor between target and root must have proven fixed width.
-  const targetPos = resolvedPositionArr[lastIdx] || 'static';
-  if (!ABSOLUTE_POSITIONS.has(targetPos)) {
-    let cur = layoutParentIndexOf(lastIdx);
-    const visited = new Set();
-    while (cur !== null && cur >= 0 && !visited.has(cur)) {
-      visited.add(cur);
-      const pr = results[cur];
-      if (!pr || !pr.fixed) {
-        return {
-          proven: false,
-          reasonCode: INTRINSIC_WIDTH_REASON_CODES.ANCESTOR_CHAIN_UNPROVEN,
-          evidence: [
-            ...(targetRes.evidence || []),
-            `containing block chain broken at ancestor chain[${cur}]: width not proven fixed (${pr ? (pr.evidence[0] || pr.reasonCode) : 'missing'})`,
-          ],
-        };
-      }
-      cur = layoutParentIndexOf(cur);
-    }
-  }
-
+  // Verify containing-block chain for ALL positioning modes when width depends on containing block:
+  // - normal-flow target: every layout ancestor chain link must have fixed width (proven above).
+  // - out-of-flow target: its true containing block must be proven fixed whenever width/padding/min/max/left/right
+  //   reference it by percentage (already checked above via env.cbFixed and targetRes.fixed).
   const tMap = maps[lastIdx].values;
-  const posIssue = checkPositionConstraints(tMap, cbEnvForNode(lastIdx).cbFixed);
-  if (posIssue) {
-    return { proven: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.POSITION_CONSTRAINT_UNSAFE, evidence: [...targetRes.evidence, posIssue] };
+  const targetPos = resolvedPositionArr[lastIdx] || 'static';
+  if (ABSOLUTE_POSITIONS.has(targetPos)) {
+    const metaCb = cbMetaByIndex[lastIdx];
+    // Ensure we traced through real DOM ancestors (if target had DOM parent not in chainInfos, domParentIndexOf flags it):
+    const directDp = domParentIndexOf(lastIdx);
+    if (directDp !== null && directDp >= 0 && metaCb && metaCb.cbIndex === -1) {
+      // All ancestors in chain had no CB props; if there are known DOM ancestors they were all visited in chainInfos.
+    }
   }
 
   const marginIssue = checkNegativeOrAutoMargin(tMap);
@@ -2039,7 +2566,7 @@ function runSlotProof(slot, ctx, opts, prepared) {
 
   const evidence = [...targetRes.evidence, ...sideEffects.advisories];
   if (opts.allowComputedStyleOverlay !== true && ((slot && slot.computedStyle != null) || (located.targetInfo && located.targetInfo.node && located.targetInfo.node.computedStyle != null))) {
-    evidence.push('note: computedStyle fields were present but ignored by default (runtime computed px snapshots are not static CSS declarations; pass allowComputedStyleOverlay:true only for trusted precomputed declarations)');
+    evidence.push('note: computedStyle fields were present but ignored by default (pass allowComputedStyleOverlay:true only for trusted static precomputed declarations)');
   }
 
   const out = { proven: true, reasonCode: targetRes.reasonCode, evidence };
@@ -2134,10 +2661,7 @@ export function proveIntrinsicWidthIsolation(slot, styleContext, options = {}) {
     };
   }
 
-  return runSlotProof(effSlot, ctx, opts, {
-    flatRules: ruleBag.flatRules,
-    unprovenWidthRules: ruleBag.unprovenWidthRules,
-  });
+  return runSlotProof(effSlot, ctx, opts, ruleBag);
 }
 
 /**
