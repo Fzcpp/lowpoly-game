@@ -16,6 +16,7 @@ export {
   DEFAULT_KERNEL_SOA_STRIDE,
   PRIM_KIND_TO_MODE,
   PRIM_MODE,
+  createNumericClipInterner,
   VEC_STRIDE,
   TEX_STRIDE,
   DEFAULT_SLOT_SPAN,

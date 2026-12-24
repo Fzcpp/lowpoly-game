@@ -135,13 +135,10 @@ function cleanF32(value, label) {
 export function resolveSpecProgramFamilyInput(spec, options = {}) {
   if (spec && spec.programFamily !== undefined && spec.programFamily !== null) return spec.programFamily;
   if (spec && spec.programKind !== undefined && spec.programKind !== null) return spec.programKind;
-  if (spec && (spec.primKind === 'glyph' || spec.primKind === 'image' || spec.primKind === 'text')) {
-    return options.defaultProgramFamily !== undefined ? options.defaultProgramFamily : 'tex-b';
-  }
-  const fallback = options.defaultProgramFamily !== undefined
-    ? options.defaultProgramFamily
-    : (options.programFamily !== undefined ? options.programFamily : 'vec-a');
-  return fallback;
+  if (options.programFamily !== undefined && options.programFamily !== null) return options.programFamily;
+  if (options.defaultProgramFamily !== undefined && options.defaultProgramFamily !== null) return options.defaultProgramFamily;
+  if (spec && (spec.primKind === 'glyph' || spec.primKind === 'image' || spec.primKind === 'text')) return 'tex-b';
+  return 'vec-a';
 }
 
 export function resolveInstanceFamily(programFamily) {
@@ -275,10 +272,13 @@ export function unwrapBoxesSoA(source) {
 
 export function readKernelSoa(source, options = {}) {
   const soa = unwrapBoxesSoA(source);
+  const hasExplicitColumns = Boolean(options.columns || soa.columns);
   const rawColumns = options.columns || soa.columns || {};
-  const columns = { ...DEFAULT_KERNEL_SOA_COLUMNS, ...rawColumns };
+  // When caller supplies a custom column map, only use its declared column indices (never leak
+  // default stride-12 indices into a custom layout); without custom columns use kernel defaults.
+  const columns = hasExplicitColumns ? { ...rawColumns } : { ...DEFAULT_KERNEL_SOA_COLUMNS };
   const flagsColumn = rawColumns.flags !== undefined ? rawColumns.flags
-    : (columns.boxFlags !== undefined ? columns.boxFlags : 10);
+    : (rawColumns.boxFlags !== undefined ? rawColumns.boxFlags : (hasExplicitColumns ? undefined : 10));
   const stride = soa.stride !== undefined
     ? requirePositiveInt(soa.stride, 'soa.stride')
     : DEFAULT_KERNEL_SOA_STRIDE;
@@ -301,7 +301,7 @@ export function readKernelSoa(source, options = {}) {
       return (i) => vec4Array[i * 4 + vec4Index];
     }
     const colIdx = explicitColIndex !== undefined ? explicitColIndex : columns[name];
-    if (raw && raw.length >= boxCount * stride && colIdx !== undefined) {
+    if (raw && raw.length >= boxCount * stride && colIdx !== undefined && colIdx >= 0 && colIdx < stride) {
       return (i) => raw[i * stride + colIdx];
     }
     return () => fallbackValue;
@@ -495,7 +495,7 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
     const cached = slotCache && slotCache.has(key) ? slotCache.get(key) : undefined;
     const preferCached = !hadExplicit && inBounds(cached)
       && !claimedPoolSlots.has(cached)
-      && (!reservedSlots.has(cached) || explicitOwnerBySlot.get(cached) === key);
+      && !reservedSlots.has(cached);
     let chosen = preferCached ? cached : null;
     if (chosen === null) {
       let candidate = firstSlotIndex;
