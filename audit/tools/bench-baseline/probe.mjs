@@ -177,10 +177,17 @@ export function runKernelStepProbeV2(options = {}) {
   const tStartMs = nowMsMonotonic();
   const timesUs = new Float64Array(frames.length);
 
+  const createInstanceExports = typeof options.createInstance === 'function'
+    ? options.createInstance
+    : () => new WebAssembly.Instance(mod, {}).exports;
+  const runPassImpl = typeof options.runPassTimes === 'function'
+    ? options.runPassTimes
+    : (api) => runKernelPassTimes(api, frames, timesUs);
+
   const measureFreshInstancePass = () => {
-    const api = new WebAssembly.Instance(mod, {}).exports;
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (runKernelPassTimes(api, frames, timesUs)) {
+      const api = createInstanceExports();
+      if (runPassImpl(api, timesUs)) {
         return {
           timer: sumIdx(timesUs, IDX_TIMER) * 1000,
           elixir: sumIdx(timesUs, IDX_ELIXIR) * 1000,

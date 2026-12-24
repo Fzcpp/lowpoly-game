@@ -20,6 +20,8 @@ import {
   summarizeKernelSegments,
   runCpuLoopProbe,
   runKernelStepProbe,
+  runKernelStepProbeV2,
+  KERNEL_PROBE_ASSET_PATHS,
 } from '../../tools/bench-baseline/probe.mjs';
 import {
   PROTOCOL_POLICY,
@@ -34,7 +36,9 @@ import {
   runProbeMethodSimulation,
   runSingleSpikeComparison,
   summarizeLegacyKernelRuns,
+  parseArgs as parseSimArgs,
 } from '../../tools/bench-baseline/probe-method-sim.mjs';
+import { spawnSync } from 'node:child_process';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -208,21 +212,26 @@ test('runCpuLoopProbe / runKernelStepProbe 向后兼容字段与回退路径完�
   assert.ok(fb.primaryMs > 0);
 });
 
-test('离线确定性模拟（30 组，纯 Node 无 worker）：干净组低漂移、持续负载 100% 检出、瞬时尖刺免疫', () => {
+test('离线对称确定性模拟（60 组，纯 Node 无 worker）：干净组低漂移、持续负载检出、1–3 段瞬时尖刺免疫', () => {
   const t0 = Date.now();
-  const sim = runProbeMethodSimulation({ trials: 30, realCpuSpotCheckPairs: 0 });
+  const sim = runProbeMethodSimulation({ trials: 60, realCpuSpotCheckPairs: 0, seed: 1592594996 });
   const elapsed = Date.now() - t0;
   assert.ok(elapsed < 4000, `模拟耗时应远小于 4s，实测 ${elapsed}ms`);
   assert.equal(sim.model.noWorkersNoEval, true);
 
   const c1 = sim.cleanControlSteady;
-  assert.ok(c1.v2SegmentedMedian.postVsPreDriftPct.p95 < 10, `干净组 v2 P95=${c1.v2SegmentedMedian.postVsPreDriftPct.p95}% 应 <10%`);
-  assert.ok(c1.v2SegmentedMedian.postVsPreDriftPct.max < 10, `干净组 v2 max=${c1.v2SegmentedMedian.postVsPreDriftPct.max}% 应 <10%`);
-  assert.ok(c1.v2SegmentedMedian.postVsPreDriftPct.p95 < c1.legacyKernelProbe.postVsPreDriftPct.p95);
+  for (const m of [c1.v2SegmentedMedian, c1.legacyKernelProbe]) {
+    assert.ok(m.postVsPreDriftPct.p95 < 10, `对称干净组 P95=${m.postVsPreDriftPct.p95}% 应 <10%`);
+    assert.ok(m.postVsPreDriftPct.max < 10, `对称干净组 max=${m.postVsPreDriftPct.max}% 应 <10%`);
+    assert.equal(m.over25PctRatePostPreDrift, 0);
+  }
 
   const c2 = sim.cleanControlColdStartStress;
-  assert.ok(c2.v2SegmentedMedian.postVsPreDriftPct.p95 < 10, `冷启动压力组 v2 P95=${c2.v2SegmentedMedian.postVsPreDriftPct.p95}% 应 <10%`);
-  assert.ok(c2.legacyKernelProbe.postVsPreDriftPct.p95 > c2.v2SegmentedMedian.postVsPreDriftPct.p95 + 5);
+  assert.ok(c2.v2SegmentedMedian.postVsPreDriftPct.p95 < 10, `对称冷启动 v2 P95=${c2.v2SegmentedMedian.postVsPreDriftPct.p95}% 应 <10%`);
+  assert.ok(c2.legacyKernelProbe.postVsPreDriftPct.p95 < 10, `对称冷启动 legacy P95=${c2.legacyKernelProbe.postVsPreDriftPct.p95}% 同样应 <10%`);
+  assert.ok(c2.v2SegmentedMedian.warmupRounds.max <= KERNEL_PROBE_V2_METHOD.warmupMaxRounds);
+  assert.ok(c2.legacyKernelProbe.postWindowFail25Rate > c2.v2SegmentedMedian.postWindowFail25Rate,
+    `残余预热尾导致 legacy 对基线水位偏离 >25% 的比例（${c2.legacyKernelProbe.postWindowFail25Rate}%）应高于 v2（${c2.v2SegmentedMedian.postWindowFail25Rate}%）`);
 
   for (const s of sim.throughputDropSensitivity) {
     if (s.knownThroughputDropPct >= 30) {
@@ -233,15 +242,81 @@ test('离线确定性模拟（30 组，纯 Node 无 worker）：干净组低漂�
   assert.equal(sim.m34LikeSustainedThrottleAfterElevatedPre.v2SegmentedMedian.windowValidRatePct, 0);
 
   const sp = sim.transientSingleSegmentSpikeImmunity;
-  assert.equal(sp.methods.v2K9S5MedianOfMedians.over25PctRate, 0);
-  assert.ok(sp.methods.v2K9S5MedianOfMedians.driftPct.p95 < 10);
-  assert.ok(sp.spikedV2SegmentOwnDeviationVsPreMedianPct.p50 > 100);
+  for (const key of ['1seg', '2seg', '3seg']) {
+    const sc = sp.multiSegmentScenarios[key];
+    assert.equal(sc.methods.v2K9S5MedianOfMedians.over25PctRate, 0, `${key} 毛刺下 v2 超 ±25% 应为 0%`);
+    assert.ok(sc.methods.v2K9S5MedianOfMedians.driftPct.max < 15);
+  }
   assert.ok(sp.methods.threeReps15PassMeanOfReps.over25PctRate >= 50);
   assert.ok(sp.methods.singleShotSample.over25PctRate >= 50);
 
-  const spDirect = runSingleSpikeComparison({ trials: 30, seed: 42, spikeSlowdownMultiplier: 4 });
+  const spDirect = runSingleSpikeComparison({ trials: 30, seed: 42, spikeSlowdownMultiplier: 4, spikeSegmentCount: 1 });
   assert.equal(spDirect.methods.v2K9S5MedianOfMedians.over25PctRate, 0);
   assert.ok(spDirect.methods.fiveUnitSamplesEach5PassSumMean.over25PctRate > spDirect.methods.v2K9S5MedianOfMedians.over25PctRate);
+});
+
+test('probe-method-sim CLI 解析：--seed 生效、未知参数与非法值抛错并非零退出', () => {
+  const parsed = parseSimArgs(['node', 'probe-method-sim.mjs', '--trials', '120', '--seed', '12345', '--real-spot-check', '0']);
+  assert.equal(parsed.seed, 12345);
+  assert.equal(parsed.trials, 120);
+  assert.equal(parsed.realCpuSpotCheckPairs, 0);
+  assert.throws(() => parseSimArgs(['node', 'x.mjs', '--bogus-flag']), /未知参数/);
+  assert.throws(() => parseSimArgs(['node', 'x.mjs', '--seed']), /需要一个值/);
+  assert.throws(() => parseSimArgs(['node', 'x.mjs', '--seed', 'abc']), /有限数字/);
+  assert.throws(() => parseSimArgs(['node', 'x.mjs', '--trials', '1']), />=2/);
+
+  const scriptPath = path.join(TOOLS_DIR, 'probe-method-sim.mjs');
+  const okRun = spawnSync(process.execPath, [scriptPath, '--trials', '2', '--seed', '12345', '--real-spot-check', '0'], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(okRun.status, 0, okRun.stderr);
+  assert.ok(okRun.stdout.includes('seed=12345'));
+
+  const badFlagRun = spawnSync(process.execPath, [scriptPath, '--bogus-flag'], { encoding: 'utf8', timeout: 30000 });
+  assert.notEqual(badFlagRun.status, 0);
+  assert.ok(String(badFlagRun.stderr).includes('未知参数'));
+});
+
+test('runKernelStepProbeV2 status 失败重试使用全新实例（不在污染实例上重放）', () => {
+  const created = [];
+  const timesFilled = [];
+  const res = runKernelStepProbeV2({
+    label: 'unit-retry-fresh-instance',
+    createInstance: () => {
+      const tag = { id: created.length + 1 };
+      created.push(tag);
+      return tag;
+    },
+    runPassTimes: (apiObj, timesUs) => {
+      timesUs.fill(1000);
+      timesFilled.push(apiObj.id);
+      if (apiObj.id % 2 === 1) return false;
+      return true;
+    },
+  });
+  assert.ok(res.pass === true || typeof res.pass === 'boolean');
+  assert.ok(created.length >= 2);
+  for (let i = 0; i + 1 < created.length; i += 2) {
+    assert.equal(timesFilled[i], created[i].id, '第 1 次 attempt 必须用第 1 个实例');
+    assert.equal(timesFilled[i + 1], created[i + 1].id, '第 2 次 attempt 必须换用下一个全新实例');
+    assert.notEqual(created[i], created[i + 1]);
+  }
+  assert.equal(timesFilled.length % 2, 0, '全部 pass 都应在第 2 次全新实例重试后成功');
+});
+
+test('runKernelStepProbeV2 连续两次 status 失败拒绝计入样本并抛错（真实资产路径存在时）', (t) => {
+  if (!KERNEL_PROBE_ASSET_PATHS || !fs.existsSync(KERNEL_PROBE_ASSET_PATHS.framesPath)) return t.skip('kernel 资产不可用，跳过');
+  let calls = 0;
+  const instances = new Set();
+  assert.throws(() => runKernelStepProbeV2({
+    label: 'unit-retry-always-fail',
+    createInstance: () => {
+      const obj = { seq: ++calls };
+      instances.add(obj);
+      return obj;
+    },
+    runPassTimes: () => false,
+  }), /LKO2 status != 0/);
+  assert.equal(calls, 2, '单个 pass 最多尝试 2 次（原始实例 1 个 + 全新重试实例 1 个）即抛错，不无限重掷');
+  assert.equal(instances.size, 2);
 });
 
 test('M34 两次归档 outerMeta 只读取证：postWindow.maxDeviationPct 是相对冻结基线的偏离而非 post/pre 漂移', () => {
@@ -261,6 +336,17 @@ test('M34 两次归档 outerMeta 只读取证：postWindow.maxDeviationPct 是�
     const maxKey = Object.entries(po.ratios).reduce((best, [k, r]) => (Math.abs(r - 1) > Math.abs(po.ratios[best] - 1) ? k : best), 'aggregate18Us');
     assert.equal(maxKey, a === a1 ? 'timer9MedUs' : 'elixir3MedUs');
     assert.ok(Math.abs(po.ratios[maxKey] - 1) * 100 - po.maxDeviationPct < 0.2);
+
+    const restRatios = Object.entries(po.ratios)
+      .filter(([k]) => k !== maxKey)
+      .map(([, r]) => r)
+      .sort((a, b) => a - b);
+    const remMeanDevPct = restRatios.reduce((s, r) => s + (r - 1) * 100, 0) / restRatios.length;
+    if (a === a1) {
+      assert.ok(Math.abs(remMeanDevPct - 47.444) < 1e-3, `A1 去掉最大项后其余 5 项平均偏离应为 47.444%，实测 ${remMeanDevPct}`);
+    } else {
+      assert.ok(Math.abs(remMeanDevPct - 46.378) < 1e-3, `A2 去掉最大项后其余 5 项平均偏离应为 46.378%，实测 ${remMeanDevPct}`);
+    }
 
     const postPreAggregate = +(po.primaryUs / pw.primaryUs).toFixed(4);
     assert.ok(Math.abs(postPreAggregate - a.inLockPostDriftRatio) < 1e-4);

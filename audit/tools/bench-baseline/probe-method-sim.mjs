@@ -25,7 +25,7 @@ const PROBE_ORDERS = Object.freeze(['517a423', 'd1', 'd2', 'stageR', '41fca03'])
 const TARGET_WASM = '41fca03';
 
 export const SIM_FROZEN_DEFAULTS = Object.freeze({
-  trials: 30,
+  trials: 120,
   seed: 1592594996,
   thresholdPct: 25,
   ratioMin: 0.75,
@@ -123,7 +123,8 @@ export function createKernelTimingModel(baseline, options = {}) {
   const spikeExtraUs = Number(options.spikeExtraUs ?? SIM_FROZEN_DEFAULTS.cleanSpikeExtraUs);
   const jitAmp = Number(options.jitInitialSlowdownPct ?? SIM_FROZEN_DEFAULTS.jitInitialSlowdownPct);
   const jitTau = Number(options.jitDecayTauVersionCalls ?? SIM_FROZEN_DEFAULTS.jitDecayTauVersionCalls);
-  const versionCalls = Object.fromEntries(PROBE_ORDERS.map((n) => [n, 0]));
+  const initialVc = options.initialVersionCalls || {};
+  const versionCalls = Object.fromEntries(PROBE_ORDERS.map((n) => [n, Number(initialVc[n]) || 0]));
   const state = {
     throughputFactor: 1,
     extraSpikeNextPassFactor: 0,
@@ -167,7 +168,7 @@ export function createKernelTimingModel(baseline, options = {}) {
     };
   }
 
-  return { state, runOnePassUs };
+  return { state, runOnePassUs, versionCalls };
 }
 
 export function summarizeLegacyKernelRuns(runSummaries, baseline, thresholdPct = SIM_FROZEN_DEFAULTS.thresholdPct) {
@@ -278,7 +279,46 @@ function windowVerdictLikeLockLib(preK, postK, preOuterDriftRatio, postOuterDrif
   };
 }
 
-function evaluateScenario({ trials, seed, baseline, config }) {
+function runPreLockWarmupPhase(model, rng) {
+  for (const name of PROBE_ORDERS) {
+    model.runOnePassUs(rng, name);
+  }
+  for (let round = 0; round < 5; round += 1) {
+    for (const name of PROBE_ORDERS) model.runOnePassUs(rng, name);
+  }
+}
+
+function runOneSymmetricMethodSequence({ method, baseline, modelOpts, preRngSeed, postRngSeed, outerSeed, spec }) {
+  const preModel = createKernelTimingModel(baseline, modelOpts);
+  preModel.baseline = baseline;
+  preModel.state.throughputFactor = spec.preBaselineBias ? 1 / (1 + spec.preBaselineBias) : 1;
+
+  const preRng = makeRng(preRngSeed);
+  runPreLockWarmupPhase(preModel, preRng);
+  const pre = method === 'v2'
+    ? runV2KernelSim(preModel, preRng, { baseline })
+    : runLegacyKernelSim(preModel, preRng, { baseline, thresholdPct: SIM_FROZEN_DEFAULTS.thresholdPct });
+  const preVcAfter = { ...preModel.versionCalls };
+
+  const postModel = createKernelTimingModel(baseline, modelOpts);
+  postModel.baseline = baseline;
+  postModel.state.throughputFactor = spec.postThroughputFactor ?? (spec.postBaselineBias !== undefined ? 1 / (1 + spec.postBaselineBias) : 1);
+  if (spec.continueJitAcrossPrePost) {
+    for (const k of Object.keys(postModel.versionCalls)) postModel.versionCalls[k] = preVcAfter[k];
+  } else {
+    runPreLockWarmupPhase(postModel, makeRng(preRngSeed));
+  }
+
+  const postRng = makeRng(postRngSeed);
+  const post = method === 'v2'
+    ? runV2KernelSim(postModel, postRng, { baseline })
+    : runLegacyKernelSim(postModel, postRng, { baseline, thresholdPct: SIM_FROZEN_DEFAULTS.thresholdPct });
+  const outerRng = makeRng(outerSeed);
+  const outerRatio = 1 + outerRng.gauss() * 0.02;
+  return { pre, post, outerRatio };
+}
+
+export function evaluateScenario({ trials, seed, baseline, config }) {
   const cleanDriftV2 = [];
   const cleanDriftLegacy = [];
   const maxDevV2 = [];
@@ -303,29 +343,38 @@ function evaluateScenario({ trials, seed, baseline, config }) {
   };
 
   for (let t = 0; t < trials; t += 1) {
-    const rng = makeRng((seed + t * 7919) >>> 0);
-    const model = createKernelTimingModel(baseline, baseModelOpts);
-    model.baseline = baseline;
-    model.state.throughputFactor = spec.preBaselineBias ? 1 / (1 + spec.preBaselineBias) : 1;
-
-    const outerRatio = 1 + rng.gauss() * 0.02;
-    const preL = runLegacyKernelSim(model, rng, { baseline, thresholdPct: SIM_FROZEN_DEFAULTS.thresholdPct });
-    const preV = runV2KernelSim(model, rng, { baseline });
-
-    model.state.throughputFactor = spec.postThroughputFactor ?? (spec.postBaselineBias !== undefined ? 1 / (1 + spec.postBaselineBias) : 1);
-    const postL = runLegacyKernelSim(model, rng, { baseline });
-    const postV = runV2KernelSim(model, rng, { baseline });
-
-    const outerPostRatio = outerRatio;
-    const vVerdict = windowVerdictLikeLockLib(preV, postV, outerRatio, outerPostRatio);
-    const lVerdict = windowVerdictLikeLockLib(preL, postL, outerRatio, outerPostRatio);
+    const sV2 = runOneSymmetricMethodSequence({
+      method: 'v2',
+      baseline,
+      modelOpts: baseModelOpts,
+      preRngSeed: (seed + t * 7919 * 2) >>> 0,
+      postRngSeed: (seed + t * 7919 * 2 + 1) >>> 0,
+      outerSeed: (seed + t * 7919 + 5000003) >>> 0,
+      spec,
+    });
+    const sL = runOneSymmetricMethodSequence({
+      method: 'legacy',
+      baseline,
+      modelOpts: baseModelOpts,
+      preRngSeed: (seed + t * 7919 * 2) >>> 0,
+      postRngSeed: (seed + t * 7919 * 2 + 1) >>> 0,
+      outerSeed: (seed + t * 7919 + 5000003) >>> 0,
+      spec,
+    });
+    const preV = sV2.pre;
+    const postV = sV2.post;
+    const preL = sL.pre;
+    const postL = sL.post;
+    const outerRatio = sV2.outerRatio;
+    const vVerdict = windowVerdictLikeLockLib(preV, postV, outerRatio, outerRatio);
+    const lVerdict = windowVerdictLikeLockLib(preL, postL, outerRatio, outerRatio);
     cleanDriftV2.push(vVerdict.postVsPreAbsDeviationPct);
     cleanDriftLegacy.push(lVerdict.postVsPreAbsDeviationPct);
     maxDevV2.push(postV.maxDeviationPct);
     maxDevLegacy.push(postL.maxDeviationPct);
     v2WindowValid.push(vVerdict.windowValid ? 1 : 0);
     legacyWindowValid.push(lVerdict.windowValid ? 1 : 0);
-    v2WarmupRounds.push(postV.warmupRounds);
+    v2WarmupRounds.push(preV.warmupRounds);
     legacyPreWinMaxDev.push(preL.maxDeviationPct);
     v2PreWinMaxDev.push(preV.maxDeviationPct);
     if (postL.maxDeviationPct >= 25) legacyPostMaxDevGt25 += 1;
@@ -336,6 +385,7 @@ function evaluateScenario({ trials, seed, baseline, config }) {
 
   return {
     trials,
+    symmetryNote: 'pre 与 post 各自独立 model + 独立种子流；两种方法各自使用相同 preLock 预热阶段；默认 continueJitAcrossPrePost=false（post 起点 JIT 计数与 pre 起点相同），另设 continueJitAcrossPrePost=true 模拟不重置 JIT 的连续退化场景',
     v2SegmentedMedian: {
       postVsPreDriftPct: summarize(cleanDriftV2),
       postMaxDeviationPctVsFrozenBaseline: summarize(maxDevV2),
@@ -360,10 +410,12 @@ function evaluateScenario({ trials, seed, baseline, config }) {
   };
 }
 
-export function runSingleSpikeComparison({ trials = 30, seed = 1592594996, baseline = loadFrozenBaselineFields(), spikeSlowdownMultiplier = 4 } = {}) {
+export function runSingleSpikeComparison({ trials = 120, seed = 1592594996, baseline = loadFrozenBaselineFields(), spikeSlowdownMultiplier = 4, spikeSegmentCount = 1 } = {}) {
   const spec = KERNEL_PROBE_V2_METHOD;
   const segSpan = spec.passesPerSegment;
   const totalPasses = spec.segmentCount * segSpan;
+  const nSpikeSegs = Math.max(1, Math.min(4, Math.trunc(spikeSegmentCount)));
+  const spikePassLen = nSpikeSegs * segSpan;
 
   const methods = {};
   for (const key of [
@@ -387,32 +439,36 @@ export function runSingleSpikeComparison({ trials = 30, seed = 1592594996, basel
     for (let c = 0; c < nChunks; c += 1) out.push(meanOf(arr.slice(c * sz, (c + 1) * sz)));
     return out;
   };
+  const modelOpts = { ambientCv: 0.02, spikeProb: 0.01, spikeExtraUs: 20000 };
 
   for (let t = 0; t < trials; t += 1) {
-    const rng = makeRng((seed + t * 104729) >>> 0);
-    const model = createKernelTimingModel(baseline, { ambientCv: 0.02, spikeProb: 0.01, spikeExtraUs: 20000 });
-    const baseOnePassUs = () => {
-      const p = model.runOnePassUs(rng, TARGET_WASM);
+    const preModel = createKernelTimingModel(baseline, modelOpts);
+    const preRng = makeRng((seed + t * 104729 * 2) >>> 0);
+    const prePass = () => {
+      const p = preModel.runOnePassUs(preRng, TARGET_WASM);
       return p.idle16 + p.deck + p.battle;
     };
-    for (let i = 0; i < 25; i += 1) baseOnePassUs();
+    for (let i = 0; i < 25; i += 1) prePass();
+    const pre = [];
+    for (let i = 0; i < totalPasses; i += 1) pre.push(prePass());
 
-    const runTimeline = (spikeOffsetIdx, spikeLen) => {
-      const arr = [];
-      for (let i = 0; i < totalPasses; i += 1) {
-        const mult = i >= spikeOffsetIdx && i < spikeOffsetIdx + spikeLen ? spikeSlowdownMultiplier : 1;
-        arr.push(baseOnePassUs() * mult);
-      }
-      return arr;
+    const postModel = createKernelTimingModel(baseline, modelOpts);
+    const postRng = makeRng((seed + t * 104729 * 2 + 1) >>> 0);
+    const postPass = () => {
+      const p = postModel.runOnePassUs(postRng, TARGET_WASM);
+      return p.idle16 + p.deck + p.battle;
     };
+    for (let i = 0; i < 25; i += 1) postPass();
+    const realSpikeStart = ((t % (9 - nSpikeSegs + 1))) * segSpan;
+    const post = [];
+    for (let i = 0; i < totalPasses; i += 1) {
+      const mult = i >= realSpikeStart && i < realSpikeStart + spikePassLen ? spikeSlowdownMultiplier : 1;
+      post.push(postPass() * mult);
+    }
 
-    const pre = runTimeline(-1, 0);
     const preSegMeds = [];
     for (let s = 0; s < 9; s += 1) preSegMeds.push(median(pre.slice(s * segSpan, (s + 1) * segSpan)));
     const preV2 = median(preSegMeds);
-
-    const spikeStartIn45 = (t * segSpan) % totalPasses;
-    const post = runTimeline(spikeStartIn45, segSpan);
     const postSegMeds = [];
     for (let s = 0; s < 9; s += 1) postSegMeds.push(median(post.slice(s * segSpan, (s + 1) * segSpan)));
     const postV2 = median(postSegMeds);
@@ -423,12 +479,11 @@ export function runSingleSpikeComparison({ trials = 30, seed = 1592594996, basel
     const post3Chunks = chunkMeans(post, 3);
 
     const unitPre5 = chunkMeans(pre, 9).slice(0, 5);
-    const postU5 = unitPre5.slice();
-    const hitUnit = t % 5;
-    const oneUnitExtraSum = post.slice(spikeStartIn45, spikeStartIn45 + segSpan).reduce((acc, v, k) => acc + (v - pre[spikeStartIn45 + k]), 0);
-    postU5[hitUnit] += oneUnitExtraSum / segSpan;
+    const unitPost5 = chunkMeans(post, 9).slice(0, 5);
+    const hitUnit = Math.min(4, Math.floor(realSpikeStart / (totalPasses / 5)));
+    const postU5 = unitPost5.slice();
 
-    const spikedSegIdx = Math.floor(spikeStartIn45 / segSpan);
+    const spikedSegIdx = Math.floor(realSpikeStart / segSpan);
     const samplePair = (name, pPost, pPre) => {
       const d = devPct(pPost, pPre);
       methods[name].vals.push(d);
@@ -442,7 +497,7 @@ export function runSingleSpikeComparison({ trials = 30, seed = 1592594996, basel
     samplePair('threeReps15PassMeanOfReps', meanOf(post3Chunks), meanOf(pre3Chunks));
     samplePair('fiveUnitSamplesEach5PassSumUpperMedian', upperMedian(postU5), upperMedian(unitPre5));
     samplePair('fiveUnitSamplesEach5PassSumMean', meanOf(postU5), meanOf(unitPre5));
-    samplePair('singleShotSample', post[spikeStartIn45], pre[spikeStartIn45]);
+    samplePair('singleShotSample', post[realSpikeStart], pre[realSpikeStart]);
 
     spikedV2SegOwnDev.push(devPct(postSegMeds[spikedSegIdx], preV2));
     spiked5UnitSampleOwnDev.push(devPct(postU5[hitUnit], median(unitPre5)));
@@ -456,8 +511,9 @@ export function runSingleSpikeComparison({ trials = 30, seed = 1592594996, basel
     };
   }
   return {
-    description: '连续 5 个 pass（占 v2 测量工作量的 1/9）变慢 spikeSlowdownMultiplier 倍；并对比把尖刺集中作用于「5 次独立采样」中的 1 次（5 单位采样模型）',
+    description: 'pre 与 post 使用各自独立 model 与独立同分布随机流（均预热 25 次）；post 内连续 ' + spikePassLen + ' 个 pass（' + nSpikeSegs + ' 个 v2 小段）变慢 spikeSlowdownMultiplier 倍；所有对比口径都从同一 pre 数组与同一 post 数组切片计算',
     spikeSlowdownMultiplierInHitWindow: spikeSlowdownMultiplier,
+    spikedSegmentCount: nSpikeSegs,
     methods: out,
     spikedV2SegmentOwnDeviationVsPreMedianPct: summarize(spikedV2SegOwnDev),
     spiked5UnitSampleOwnDeviationVsPreMedianPct: summarize(spiked5UnitSampleOwnDev),
@@ -466,7 +522,7 @@ export function runSingleSpikeComparison({ trials = 30, seed = 1592594996, basel
 
 export function runProbeMethodSimulation(options = {}) {
   const tStart = Date.now();
-  const trials = Math.max(30, Math.trunc(options.trials ?? SIM_FROZEN_DEFAULTS.trials));
+  const trials = Math.max(2, Math.trunc(options.trials ?? SIM_FROZEN_DEFAULTS.trials));
   const seed = Math.trunc(options.seed ?? SIM_FROZEN_DEFAULTS.seed);
   const baseline = options.baseline || loadFrozenBaselineFields();
   const realCpuSpotCheckPairs = Math.max(0, Math.trunc(options.realCpuSpotCheckPairs ?? SIM_FROZEN_DEFAULTS.realCpuSpotCheckPairs));
@@ -507,6 +563,33 @@ export function runProbeMethodSimulation(options = {}) {
     seed: seed + 5050,
     baseline,
     spikeSlowdownMultiplier: 4.0,
+    spikeSegmentCount: 1,
+  });
+  const twoSegmentSpike = runSingleSpikeComparison({
+    trials,
+    seed: seed + 5060,
+    baseline,
+    spikeSlowdownMultiplier: 4.0,
+    spikeSegmentCount: 2,
+  });
+  const threeSegmentSpike = runSingleSpikeComparison({
+    trials,
+    seed: seed + 5070,
+    baseline,
+    spikeSlowdownMultiplier: 4.0,
+    spikeSegmentCount: 3,
+  });
+  const continuousJitWarmupCold = evaluateScenario({
+    trials,
+    seed: seed + 606,
+    baseline,
+    config: {
+      jitInitialSlowdownPct: 0.6,
+      jitDecayTauVersionCalls: 30,
+      ambientCv: 0.03,
+      spikeProb: 0.05,
+      continueJitAcrossPrePost: true,
+    },
   });
 
   const productionCpuProbeSpotCheck = { pairs: realCpuSpotCheckPairs, legacyPostPreDriftPct: null, v2PostPreDriftPct: null };
@@ -550,15 +633,20 @@ export function runProbeMethodSimulation(options = {}) {
       kind: 'deterministic-virtual-clock-kernel-frame-model',
       baseline405bc22: baseline,
       baseFrameConstruction: '按 405bc22 基线反推 38 帧基础耗时：IDX_TIMER(9 帧) 均值合计=timer9MedUs，IDX_ELIXIR(3 帧) 合计=elixir3MedUs，剩余 idle 4 帧(22..25) 合计=idle16TotalUs-timer9-elixir3，frame6=deckUs，frame7=battleUs，其余 20 帧各 600us（不计入上报指标但计入 pass 背景工作量）',
-      jitWarmupModel: `每 wasm 版本独立调用计数 vc：耗时乘子 (1 + A*exp(-vc/tau))，A=${SIM_FROZEN_DEFAULTS.jitInitialSlowdownPct}, tau=${SIM_FROZEN_DEFAULTS.jitDecayTauVersionCalls}（模拟 Liftoff→TurboFan 分层编译与堆分配器按实例/版本预热；legacy 交错 5 版本使 41fca03 在前 5 轮仅被调用 5 次，v2 预热全部打在 41fca03 自身上）`,
-      noiseAndSpikeModel: `对数外正态抖动 CV=${SIM_FROZEN_DEFAULTS.cleanAmbientCv}；每次 pass 以 p=${SIM_FROZEN_DEFAULTS.cleanSpikeProb} 概率在 IDX_IDLE16 随机一帧的 kernel_step 计时区间内注入额外 GC/OS 停顿（均值 ${SIM_FROZEN_DEFAULTS.cleanSpikeExtraUs}us，均匀 [0.5,1.5] 倍）——与真实 GC/调度中断发生在单次计时区间内的机制一致`,
+      jitWarmupModel: `每 wasm 版本独立调用计数 vc：耗时乘子 (1 + A*exp(-vc/tau))，A=${SIM_FROZEN_DEFAULTS.jitInitialSlowdownPct}, tau=${SIM_FROZEN_DEFAULTS.jitDecayTauVersionCalls}（模拟 Liftoff→TurboFan 分层编译与堆分配器按实例/版本预热）`,
+      symmetryProtocol: '每个 trial 内，v2 与 legacy 各自在独立的 createKernelTimingModel 实例与独立种子流上运行，互不推进对方的 versionCalls 或 rng；两种方法的 preWindow 之前都先执行相同的 preLock 预热阶段；pre 与 post 之间 JIT 计数默认对齐回 pre 起点（continueJitAcrossPrePost=false，隔离纯测量方差），continueJitAcrossPrePost=true 时 post 继承 pre 之后的 versionCalls（用于观察未完全收敛残余趋势，供补充参考）',
+      noiseAndSpikeModel: `正态抖动 CV=${SIM_FROZEN_DEFAULTS.cleanAmbientCv}；每次 pass 以 p=${SIM_FROZEN_DEFAULTS.cleanSpikeProb} 概率在 IDX_IDLE16 随机一帧的 kernel_step 计时区间内注入额外 GC/OS 停顿（均值 ${SIM_FROZEN_DEFAULTS.cleanSpikeExtraUs}us，均匀 [0.5,1.5] 倍）`,
       noWorkersNoEval: true,
     },
     cleanControlSteady: cleanSteady,
     cleanControlColdStartStress: cleanColdStart,
+    supplementaryContinuousJitColdStart: continuousJitWarmupCold,
     throughputDropSensitivity,
     m34LikeSustainedThrottleAfterElevatedPre: m34LikeSustainedThrottle,
-    transientSingleSegmentSpikeImmunity: oneSegmentSpike,
+    transientSingleSegmentSpikeImmunity: {
+      ...oneSegmentSpike,
+      multiSegmentScenarios: { '1seg': oneSegmentSpike, '2seg': twoSegmentSpike, '3seg': threeSegmentSpike },
+    },
     productionCpuProbeSpotCheck,
   };
 }
@@ -581,16 +669,24 @@ export function renderSimulationMarkdown(summary) {
   lines.push('|---|---:|---:|');
   lines.push(`| post/pre 漂移 P50 / P95 / max % | **${c1.v2SegmentedMedian.postVsPreDriftPct.p50} / ${c1.v2SegmentedMedian.postVsPreDriftPct.p95} / ${c1.v2SegmentedMedian.postVsPreDriftPct.max}** | ${c1.legacyKernelProbe.postVsPreDriftPct.p50} / ${c1.legacyKernelProbe.postVsPreDriftPct.p95} / ${c1.legacyKernelProbe.postVsPreDriftPct.max} |`);
   lines.push(`| post 相对冻结基线 maxDev P50 / P95 / max % | ${c1.v2SegmentedMedian.postMaxDeviationPctVsFrozenBaseline.p50} / ${c1.v2SegmentedMedian.postMaxDeviationPctVsFrozenBaseline.p95} / ${c1.v2SegmentedMedian.postMaxDeviationPctVsFrozenBaseline.max} | ${c1.legacyKernelProbe.postMaxDeviationPctVsFrozenBaseline.p50} / ${c1.legacyKernelProbe.postMaxDeviationPctVsFrozenBaseline.p95} / ${c1.legacyKernelProbe.postMaxDeviationPctVsFrozenBaseline.max} |`);
+  lines.push(`| post 对冻结基线偏离超 ±25%（postWindow.pass=false）比例 % | ${c1.v2SegmentedMedian.postWindowFail25Rate} | ${c1.legacyKernelProbe.postWindowFail25Rate} |`);
   lines.push(`| post/pre 超 ±25% 比例 % | ${c1.v2SegmentedMedian.over25PctRatePostPreDrift} | ${c1.legacyKernelProbe.over25PctRatePostPreDrift} |`);
   lines.push(`| 联合模拟 windowValid=true 比例 %（不含负载门） | ${c1.v2SegmentedMedian.windowValidRatePct} | ${c1.legacyKernelProbe.windowValidRatePct} |`);
   lines.push('');
-  lines.push('### 1B 冷启动强预热压力（初始慢 60%，tau=30 版本调用，CV=3%，5% GC 尖刺）');
+  lines.push('### 1B 对称冷启动（初始慢 60%，tau=30 版本调用，CV=3%，5% GC 尖刺，pre/post 起点 JIT 计数对称相等）');
   lines.push('');
   lines.push('| 指标 | v2 分段中位数（CV 门控预热） | legacy kernel 探针（固定 5 轮预热） |');
   lines.push('|---|---:|---:|');
   lines.push(`| post/pre 漂移 P50 / P95 / max % | **${c2.v2SegmentedMedian.postVsPreDriftPct.p50} / ${c2.v2SegmentedMedian.postVsPreDriftPct.p95} / ${c2.v2SegmentedMedian.postVsPreDriftPct.max}** | ${c2.legacyKernelProbe.postVsPreDriftPct.p50} / ${c2.legacyKernelProbe.postVsPreDriftPct.p95} / ${c2.legacyKernelProbe.postVsPreDriftPct.max} |`);
   lines.push(`| post 相对冻结基线 maxDev P50 / P95 / max % | ${c2.v2SegmentedMedian.postMaxDeviationPctVsFrozenBaseline.p50} / ${c2.v2SegmentedMedian.postMaxDeviationPctVsFrozenBaseline.p95} / ${c2.v2SegmentedMedian.postMaxDeviationPctVsFrozenBaseline.max} | ${c2.legacyKernelProbe.postMaxDeviationPctVsFrozenBaseline.p50} / ${c2.legacyKernelProbe.postMaxDeviationPctVsFrozenBaseline.p95} / ${c2.legacyKernelProbe.postMaxDeviationPctVsFrozenBaseline.max} |`);
-  lines.push(`| 预热轮数 P50 / max（v2 规则固定上限 20） | ${c2.v2SegmentedMedian.warmupRounds.p50} / ${c2.v2SegmentedMedian.warmupRounds.max}（收敛后固定） | 固定 5 轮交错（41fca03 仅 5 次自身调用） |`);
+  lines.push(`| **post 对冻结基线偏离超 ±25%（postWindow.pass=false）比例 %** | **${c2.v2SegmentedMedian.postWindowFail25Rate}** | **${c2.legacyKernelProbe.postWindowFail25Rate}** |`);
+  lines.push(`| 预热轮数 P50 / max（v2 规则固定上限 20） | ${c2.v2SegmentedMedian.warmupRounds.p50} / ${c2.v2SegmentedMedian.warmupRounds.max}（CV<3% 即提前停，有硬上限） | 固定 5 轮交错（41fca03 在热身期 5 次自身调用，正式 30 轮交错中推进到 vc≈35） |`);
+  lines.push('');
+  lines.push('**对称性诚实结论**：在 pre 与 post 起点 JIT 计数严格相等的对称条件下，legacy `upperMedian(30)` 的干净 post/pre 漂移同样很低（通常 P95 ~2–4% 量级），**并不会因为预热少就在干净对称条件下超过 ±25%**——原因是 legacy 的 35 轮×5 版本交错本身在采样阶段也把 41fca03 推进到了 vc≈35，且 30 次上中位数本身抗毛刺；v2 的 5 点滑动 CV<3% 在残余指数趋势下可能 6–11 轮就停，因此干净对称比较里 v2 的 post/pre 方差不必小于 legacy。v2 的真实优势在于：① 预热轮数有硬上限（[6,20] 写死，绝不无限延长）且规则事先冻结；② 对 1–3/9 个独立小段的集中毛刺通过 median-of-medians 吸收（相比均值/单次口径的 33–100% 漂移）；③ 单窗探针墙钟时间显著更短（实测安静环境约 3–4s vs legacy 12–22s）；④ 只跑单一目标 wasm 41fca03，避免 5 个不同 wasm 二进制交叉交错执行带来的代码/数据缓存与分支预测抖动。');
+  const cj = summary.supplementaryContinuousJitColdStart;
+  if (cj) {
+    lines.push(`- 补充参考（若假设宿主 JIT 计数跨 pre/post 持续累积不重置，continueJitAcrossPrePost=true）：v2 post/pre 漂移 P50/P95/max=${cj.v2SegmentedMedian.postVsPreDriftPct.p50}/${cj.v2SegmentedMedian.postVsPreDriftPct.p95}/${cj.v2SegmentedMedian.postVsPreDriftPct.max}%，legacy=${cj.legacyKernelProbe.postVsPreDriftPct.p50}/${cj.legacyKernelProbe.postVsPreDriftPct.p95}/${cj.legacyKernelProbe.postVsPreDriftPct.max}%。该场景度量的是「pre 比 post 多承受了一段 JIT 衰减」的非对称宿主状态漂移，不能归因于 legacy 算法本身的采样方差。`);
+  }
   lines.push('');
   lines.push('## ② 负对照：持续吞吐下降灵敏度（防止「木头探针」假绿）');
   lines.push('');
@@ -611,25 +707,37 @@ export function renderSimulationMarkdown(summary) {
   lines.push('## ③ 瞬时单次尖刺免疫对照（尖刺只落在 1/9 小段，不形成持续负载）');
   lines.push('');
   const sp = summary.transientSingleSegmentSpikeImmunity;
-  lines.push(`- 注入方式：连续 ${KERNEL_PROBE_V2_METHOD.passesPerSegment} 个 pass（占 v2 全部测量工作量的 1/9）变慢 **${sp.spikeSlowdownMultiplierInHitWindow} 倍**（模拟一次集中 GC/短时外部突发，仅持续 1 小段时长）。所有方法都基于同一模型评估，同时给出「尖刺集中命中 5 次独立采样中的 1 次」的 5 单位采样口径。`);
+  lines.push(`- 注入方式：连续 ${KERNEL_PROBE_V2_METHOD.passesPerSegment} 个 pass（占 v2 全部测量工作量的 1/9）变慢 **${sp.spikeSlowdownMultiplierInHitWindow} 倍**（模拟一次集中 GC/短时外部突发，仅持续 1 小段时长）。pre 与 post 使用各自独立 model 与独立同分布随机流，所有对比口径都从同一 pre 数组与同一 post 数组切片计算。`);
   lines.push('');
   lines.push('| 口径 | P50 漂移 % | P95 漂移 % | max 漂移 % | 超 ±25% 比例 % |');
   lines.push('|---|---:|---:|---:|---:|');
   const mRows = [
     ['v2K9S5MedianOfMedians', '**v2 K=9 段中位数的中位数（生产默认）**'],
     ['fiveReps9PassUpperMedian', '同一 45-pass 切 5 份（各 9 pass 求均值）取上中位数'],
-    ['fiveReps9PassMeanOfReps', '同一 45-pass 切 5 份取总均值'],
+    ['fiveReps9PassMeanOfReps', '同一 45-pass 切 5 份求均值后的总均值'],
     ['threeReps15PassUpperMedian', '同一 45-pass 切 3 份（各 15 pass 求均值）取上中位数'],
-    ['threeReps15PassMeanOfReps', '同一 45-pass 切 3 份取均值'],
-    ['fiveUnitSamplesEach5PassSumUpperMedian', '5 次独立采样（每次时长=5 pass）取上中位数（尖刺集中命中其中 1 次采样）'],
-    ['fiveUnitSamplesEach5PassSumMean', '5 次独立采样（每次时长=5 pass）取均值（尖刺集中命中其中 1 次采样）'],
-    ['singleShotSample', '单次测量（不重复，正好撞上尖刺）'],
+    ['threeReps15PassMeanOfReps', '同一 45-pass 全部求均值'],
+    ['fiveUnitSamplesEach5PassSumUpperMedian', '取前 5 个 5-pass 单位的均值后取上中位数（来自 post 数组真实切片）'],
+    ['fiveUnitSamplesEach5PassSumMean', '取前 5 个 5-pass 单位的均值后再取均值（来自 post 数组真实切片）'],
+    ['singleShotSample', '单次测量（不重复，正好撞上尖刺首帧）'],
   ];
   for (const [key, label] of mRows) {
     const s = sp.methods[key];
     lines.push(`| ${label} | ${s.driftPct.p50} | ${s.driftPct.p95} | ${s.driftPct.max} | ${s.over25PctRate} |`);
   }
   lines.push(`| 被尖刺命中的那 1 个 v2 小段自身中位数相对 pre 的偏差（证明尖刺确实发生了且很猛，是被 9 段中位数挡掉的） | ${sp.spikedV2SegmentOwnDeviationVsPreMedianPct.p50} | ${sp.spikedV2SegmentOwnDeviationVsPreMedianPct.p95} | ${sp.spikedV2SegmentOwnDeviationVsPreMedianPct.max} | — |`);
+  const ms = sp.multiSegmentScenarios || {};
+  lines.push('');
+  lines.push('#### 1 / 2 / 3 个连续小段被 4× 毛刺命中的吸收率汇总（v2 median-of-medians vs 全窗均值）');
+  lines.push('');
+  lines.push('| 毛刺段数 / 9 段 | v2 漂移 P50 / P95 / max % | v2 超 ±25% 比例 % | 全窗均值漂移 P50 / P95 % |');
+  lines.push('|---:|---:|---:|---:|');
+  for (const k of ['1seg', '2seg', '3seg']) {
+    if (!ms[k]) continue;
+    const v = ms[k].methods.v2K9S5MedianOfMedians.driftPct;
+    const mAll = ms[k].methods.threeReps15PassMeanOfReps.driftPct;
+    lines.push(`| ${ms[k].spikedSegmentCount}/9 | ${v.p50} / ${v.p95} / ${v.max} | ${ms[k].methods.v2K9S5MedianOfMedians.over25PctRate} | ${mAll.p50} / ${mAll.p95} |`);
+  }
   lines.push('');
   lines.push('## ④ 直接调用生产 `runCpuLoopProbe` 入口干净背靠背 pre → post 实测抽查（宿主真实时钟）');
   lines.push('');
@@ -639,28 +747,66 @@ export function renderSimulationMarkdown(summary) {
   return lines.join('\n') + '\n';
 }
 
-function parseArgs(argv) {
-  const out = { trials: SIM_FROZEN_DEFAULTS.trials, jsonOut: '', realCpuSpotCheckPairs: SIM_FROZEN_DEFAULTS.realCpuSpotCheckPairs };
+export function parseArgs(argv) {
+  const out = {
+    trials: SIM_FROZEN_DEFAULTS.trials,
+    seed: SIM_FROZEN_DEFAULTS.seed,
+    jsonOut: '',
+    realCpuSpotCheckPairs: SIM_FROZEN_DEFAULTS.realCpuSpotCheckPairs,
+  };
+  const needValue = (i, flag) => {
+    if (i + 1 >= argv.length || String(argv[i + 1]).startsWith('--')) {
+      throw new Error(`参数 ${flag} 需要一个值`);
+    }
+    return argv[i + 1];
+  };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--trials') out.trials = Number(argv[++i] || SIM_FROZEN_DEFAULTS.trials);
-    else if (a === '--json-out') out.jsonOut = argv[++i] || '';
-    else if (a === '--real-spot-check') out.realCpuSpotCheckPairs = Number(argv[++i] || 0);
+    if (a === '--trials') {
+      const raw = needValue(i, a);
+      i += 1;
+      const v = Number(raw);
+      if (!Number.isFinite(v) || v < 2) throw new Error(`--trials 必须是 >=2 的数字，收到 ${raw}`);
+      out.trials = Math.trunc(v);
+    } else if (a === '--seed') {
+      const raw = needValue(i, a);
+      i += 1;
+      const v = Number(raw);
+      if (!Number.isFinite(v)) throw new Error(`--seed 必须是有限数字，收到 ${raw}`);
+      out.seed = Math.trunc(v);
+    } else if (a === '--json-out') {
+      out.jsonOut = String(needValue(i, a));
+      i += 1;
+    } else if (a === '--real-spot-check') {
+      const raw = needValue(i, a);
+      i += 1;
+      const v = Number(raw);
+      if (!Number.isFinite(v) || v < 0) throw new Error(`--real-spot-check 必须是 >=0 的数字，收到 ${raw}`);
+      out.realCpuSpotCheckPairs = Math.trunc(v);
+    } else {
+      throw new Error(`未知参数: ${a}（支持 --trials, --seed, --json-out, --real-spot-check）`);
+    }
   }
   return out;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
-  const cli = parseArgs(process.argv);
+export function main(argv = process.argv) {
   try {
-    const res = runProbeMethodSimulation({ trials: cli.trials, realCpuSpotCheckPairs: cli.realCpuSpotCheckPairs });
+    const cli = parseArgs(argv);
+    const res = runProbeMethodSimulation({ trials: cli.trials, seed: cli.seed, realCpuSpotCheckPairs: cli.realCpuSpotCheckPairs });
     if (cli.jsonOut) {
       fs.mkdirSync(path.dirname(cli.jsonOut), { recursive: true });
       fs.writeFileSync(cli.jsonOut, JSON.stringify(res, null, 2) + '\n', 'utf8');
     }
     process.stdout.write(renderSimulationMarkdown(res));
+    return 0;
   } catch (e) {
     process.stderr.write(String((e && e.stack) || e) + '\n');
     process.exitCode = 1;
+    return 1;
   }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  main(process.argv);
 }
