@@ -193,8 +193,7 @@ test('events: preventDefault returns false on dispatchEvent and is ignored when 
 
 test('events: add during dispatch on current node does NOT fire this turn, on unreached bubble ancestor DOES fire; remove skips listener', () => {
   const { nodes, target } = makeChain(['body', 'div', 'button']);
-  const [body, div, button] = nodes;
-  void div;
+  const [body, , button] = nodes;
   const log = [];
 
   const lateOnButton = () => log.push('added-during-dispatch-on-target');
