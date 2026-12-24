@@ -65,6 +65,9 @@ export const PRIM_KIND_TO_MODE = Object.freeze({
   dashring: 3,
   shadow: 4,
   shadowTexture: 4,
+  glyph: 0,
+  text: 0,
+  image: 0,
 });
 
 export const INSTANCE_FIELD_BYTE_OFFSETS = Object.freeze({
@@ -142,10 +145,10 @@ function cleanF32(value, label) {
 // Single source of truth for program family resolution (used by both pool field patches and
 // draw plan batchKey normalization so pool layout and batch/run family can never diverge).
 // Priority: spec.programFamily > spec.programKind > spec.batchKeyFields.programFamily >
-// spec.batchKeyFields.programKind > options.programFamily > options.defaultProgramFamily >
-// ('tex-b' for glyph/image primKind) > 'vec-a'.
-// Always returns the canonical M25 family name string ('vec-a' | 'tex-b' | 'clip-text-b' |
-// 'vec-filter-a' for programKind 0/1/2/3 per batch-key.mjs PROGRAM_FAMILY_NAMES).
+// spec.batchKeyFields.programKind > options.programFamily >
+// ('tex-b' when spec.primKind is glyph/text/image) > options.defaultProgramFamily > 'vec-a'.
+// primKind texture inference precedes the bridge constructor default ('vec-a') so passing only
+// { primKind: 'glyph' } selects tex-b instead of being overridden by the default vec-a family.
 export function resolveSpecProgramFamilyInput(spec, options = {}) {
   const s = spec || {};
   const batchFields = s.batchKeyFields && typeof s.batchKeyFields === 'object' ? s.batchKeyFields : {};
@@ -155,8 +158,8 @@ export function resolveSpecProgramFamilyInput(spec, options = {}) {
   else if (batchFields.programFamily !== undefined && batchFields.programFamily !== null) raw = batchFields.programFamily;
   else if (batchFields.programKind !== undefined && batchFields.programKind !== null) raw = batchFields.programKind;
   else if (options.programFamily !== undefined && options.programFamily !== null) raw = options.programFamily;
-  else if (options.defaultProgramFamily !== undefined && options.defaultProgramFamily !== null) raw = options.defaultProgramFamily;
   else if (s.primKind === 'glyph' || s.primKind === 'image' || s.primKind === 'text') raw = 'tex-b';
+  else if (options.defaultProgramFamily !== undefined && options.defaultProgramFamily !== null) raw = options.defaultProgramFamily;
   else raw = 'vec-a';
   return programFamilyName(normalizeProgramKind(raw));
 }

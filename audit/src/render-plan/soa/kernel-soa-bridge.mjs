@@ -246,9 +246,13 @@ export class KernelSoaRenderBridge {
     this._sourceRevision = 0;
     this._lastPlanSourceRevision = -1;
     this._lastColumns = this.columns;
+    this._lastProgramFamily = this.defaultProgramFamily;
     this._packedMirrorValid = false;
     this._fixedMirror = new Uint32Array(0);
     this._fixedMirrorValid = false;
+    this._lastGpuModel = null;
+    this._lastGpuUploader = null;
+    this._lastGpuBuffer = null;
     this._allocatedSlotHighWater = 0;
     this._poolSlotSpanCount = 0;
   }
@@ -269,8 +273,7 @@ export class KernelSoaRenderBridge {
     if (glOrUploader && typeof glOrUploader.flushUploads === 'function' && typeof glOrUploader.writeBytes === 'function') {
       this.uploader = glOrUploader;
       this.gl = glOrUploader.gl || this.gl;
-      this._packedMirrorValid = false;
-      this._fixedMirrorValid = false;
+      this._invalidateGpuMirrors();
       return this.uploader;
     }
     if (!glOrUploader || typeof glOrUploader !== 'object') {
@@ -284,9 +287,13 @@ export class KernelSoaRenderBridge {
       alignBytes: uploaderOptions.alignBytes !== undefined ? uploaderOptions.alignBytes : 4,
       ...(uploaderOptions || {}),
     });
+    this._invalidateGpuMirrors();
+    return this.uploader;
+  }
+
+  _invalidateGpuMirrors() {
     this._packedMirrorValid = false;
     this._fixedMirrorValid = false;
-    return this.uploader;
   }
 
   _ensureUploaderCapacityForBytes(endByte) {
@@ -294,15 +301,13 @@ export class KernelSoaRenderBridge {
     if (!this.uploader.initialized || this.uploader.strideBytes !== this.slotSpan) {
       const capInstances = Math.max(64, Math.ceil((endByte || (this.capacitySlots * this.slotSpan)) / this.slotSpan) + 16);
       this.uploader.init(capInstances, this.slotSpan);
-      this._packedMirrorValid = false;
-      this._fixedMirrorValid = false;
+      this._invalidateGpuMirrors();
       return;
     }
     const requiredInstances = Math.max(1, Math.ceil(endByte / this.slotSpan));
     if (requiredInstances > this.uploader.capacityInstances) {
       this.uploader.grow(requiredInstances);
-      this._packedMirrorValid = false;
-      this._fixedMirrorValid = false;
+      this._invalidateGpuMirrors();
     }
   }
 
@@ -362,23 +367,35 @@ export class KernelSoaRenderBridge {
     };
   }
 
+  _resolveCallOptions(opts = {}) {
+    const columns = opts.columns !== undefined ? opts.columns : (this._lastColumns !== undefined ? this._lastColumns : this.columns);
+    const programFamily = opts.programFamily !== undefined ? opts.programFamily : undefined;
+    const defaultProgramFamily = opts.defaultProgramFamily !== undefined
+      ? opts.defaultProgramFamily
+      : (opts.programFamily !== undefined ? this.defaultProgramFamily : (this._lastProgramFamily !== undefined ? this._lastProgramFamily : this.defaultProgramFamily));
+    const poolWriteFamily = programFamily !== undefined ? programFamily : defaultProgramFamily;
+    this._lastColumns = columns;
+    this._lastProgramFamily = poolWriteFamily;
+    return { columns, programFamily, defaultProgramFamily };
+  }
+
   update(boxesSoA, mapping = undefined, updateOptions = {}) {
     this._lastSoaSource = boxesSoA;
     this._sourceRevision += 1;
     const effectiveMapping = mapping !== undefined ? mapping : this.defaultMapping;
     if (mapping !== undefined) this.defaultMapping = mapping;
     const opts = updateOptions || {};
-    if (opts.columns !== undefined) this._lastColumns = opts.columns;
+    const resolved = this._resolveCallOptions(opts);
+    const mapUnmapped = opts.mapUnmapped !== undefined ? Boolean(opts.mapUnmapped) : this.mapUnmapped;
 
     if (this.mode === 'scene-builder') {
-      const mapUnmapped = opts.mapUnmapped !== undefined ? Boolean(opts.mapUnmapped) : this.mapUnmapped;
       const committed = commitSceneBuilderFromSoa(boxesSoA, effectiveMapping, this.sceneBuilder, {
-        columns: opts.columns !== undefined ? opts.columns : this.columns,
+        columns: resolved.columns,
         mapUnmapped,
         capacitySlots: this.overflowPolicy === 'grow' ? null : this.capacitySlots,
         overflowPolicy: this.overflowPolicy,
-        programFamily: opts.programFamily,
-        defaultProgramFamily: opts.defaultProgramFamily !== undefined ? opts.defaultProgramFamily : this.defaultProgramFamily,
+        programFamily: resolved.programFamily,
+        defaultProgramFamily: resolved.defaultProgramFamily,
         clipInterner: this.clipInterner,
         templateCache: this._sceneTemplateCache,
         sceneState: this._sceneState,
@@ -404,7 +421,12 @@ export class KernelSoaRenderBridge {
       return wrapped;
     }
 
-    const written = this._updatePoolMode(boxesSoA, effectiveMapping, opts);
+    const written = this._updatePoolMode(boxesSoA, effectiveMapping, {
+      ...opts,
+      programFamily: resolved.programFamily,
+      defaultProgramFamily: resolved.defaultProgramFamily,
+      columns: resolved.columns,
+    });
     this._allocatedSlotHighWater = Math.max(this._allocatedSlotHighWater, this.capacitySlots);
     this._poolSlotSpanCount = this.capacitySlots;
     this._lastWrite = written;
@@ -441,28 +463,24 @@ export class KernelSoaRenderBridge {
     if (maybeOptions && typeof maybeOptions === 'object') opts = { ...opts, ...maybeOptions };
     this._frameSerial += 1;
 
-    const columns = opts.columns !== undefined ? opts.columns : this.columns;
-    if (columns !== undefined) this._lastColumns = columns;
+    const resolved = this._resolveCallOptions(opts);
+    const columns = resolved.columns;
     const mapping = opts.mapping !== undefined ? opts.mapping : this.defaultMapping;
+    const mapUnmapped = opts.mapUnmapped !== undefined ? Boolean(opts.mapUnmapped) : this.mapUnmapped;
 
-    const familyOptProvided = opts.programFamily !== undefined || opts.defaultProgramFamily !== undefined;
     if (opts.mapping !== undefined) this.defaultMapping = opts.mapping;
-    if (opts.boxesSoA !== undefined && opts.boxesSoA !== null) {
-      if (this.mode === 'pool') {
-        const optsWithColumns = { ...opts, columns };
-        const written = this._updatePoolMode(opts.boxesSoA, mapping, optsWithColumns);
-        this._lastWrite = written;
-        this._lastSoaSource = opts.boxesSoA;
-        this._sourceRevision += 1;
-      } else {
-        this._lastSoaSource = opts.boxesSoA;
-        this._sourceRevision += 1;
-      }
-    } else if (this.mode === 'pool' && this._lastSoaSource
-      && (opts.mapping !== undefined || familyOptProvided || opts.columns !== undefined || opts.mapUnmapped !== undefined)) {
-      const optsWithColumns = { ...opts, columns };
-      const written = this._updatePoolMode(this._lastSoaSource, mapping, optsWithColumns);
+    if (opts.boxesSoA !== undefined && opts.boxesSoA !== null) this._lastSoaSource = opts.boxesSoA;
+    if (this.mode === 'pool' && this._lastSoaSource) {
+      const written = this._updatePoolMode(this._lastSoaSource, mapping, {
+        ...opts,
+        programFamily: resolved.programFamily,
+        defaultProgramFamily: resolved.defaultProgramFamily,
+        columns,
+        mapUnmapped,
+      });
       this._lastWrite = written;
+      this._sourceRevision += 1;
+    } else if (opts.boxesSoA !== undefined && opts.boxesSoA !== null) {
       this._sourceRevision += 1;
     }
 
@@ -471,12 +489,11 @@ export class KernelSoaRenderBridge {
       throw new Error('commitFrame: no boxesSoA available; call update(boxesSoA, ...) first or pass { boxesSoA }');
     }
 
-    const mapUnmapped = opts.mapUnmapped !== undefined ? Boolean(opts.mapUnmapped) : this.mapUnmapped;
     const sharedPlanOpts = {
       clipInterner: this.clipInterner,
       columns,
-      programFamily: opts.programFamily,
-      defaultProgramFamily: opts.defaultProgramFamily !== undefined ? opts.defaultProgramFamily : this.defaultProgramFamily,
+      programFamily: resolved.programFamily,
+      defaultProgramFamily: resolved.defaultProgramFamily,
       mapUnmapped,
       capacitySlots: this.overflowPolicy === 'grow' ? null : this.capacitySlots,
       overflowPolicy: this.overflowPolicy,
@@ -854,12 +871,24 @@ export class KernelSoaRenderBridge {
       throw new RangeError(`syncGpu: model must be 'packed' or 'fixed-slot', got ${String(model)}`);
     }
 
+    // Fail-safe: switching the GPU layout model ('packed' vs 'fixed-slot') on the same VBO
+    // invalidates BOTH CPU byte mirrors, and so does replacing the uploader or its VBO object.
+    const currentUploader = this.uploader;
+    const currentBuffer = this.uploader ? this.uploader.buffer : null;
+    if (model !== this._lastGpuModel
+      || currentUploader !== this._lastGpuUploader
+      || currentBuffer !== this._lastGpuBuffer) {
+      this._invalidateGpuMirrors();
+    }
+    this._lastGpuModel = model;
+    this._lastGpuUploader = currentUploader;
+
     if (syncOptions.boxesSoA) {
       this.update(syncOptions.boxesSoA, syncOptions.mapping !== undefined ? syncOptions.mapping : this.defaultMapping, syncOptions);
     }
     let planResult = syncOptions.planResult || syncOptions.drawPlanResult || null;
     if (!planResult) {
-      const columnsNow = syncOptions.columns !== undefined ? syncOptions.columns : this.columns;
+      const columnsNow = syncOptions.columns !== undefined ? syncOptions.columns : (this._lastColumns !== undefined ? this._lastColumns : this.columns);
       const planIsFresh = this._lastPlanResult
         && this._lastPlanSourceRevision === this._sourceRevision
         && syncOptions.boxesSoA === undefined
@@ -873,7 +902,7 @@ export class KernelSoaRenderBridge {
           boxesSoA: syncOptions.boxesSoA !== undefined ? syncOptions.boxesSoA : undefined,
           mapping: syncOptions.mapping !== undefined ? syncOptions.mapping : this.defaultMapping,
           programFamily: syncOptions.programFamily,
-          columns: columnsNow,
+          columns: syncOptions.columns !== undefined ? syncOptions.columns : undefined,
           viewport: syncOptions.viewport,
           cull: syncOptions.cull,
         });
@@ -963,6 +992,13 @@ export class KernelSoaRenderBridge {
       this.sceneBuilder.consumeUploads();
     }
 
+    // Record current VBO reference after any capacity grow/re-init performed during upload.
+    this._lastGpuBuffer = this.uploader.buffer || null;
+    if (this._lastGpuUploader !== this.uploader) {
+      this._lastGpuUploader = this.uploader;
+      this._invalidateGpuMirrors();
+    }
+
     this._lastOrderIndex = planResult.orderIndex ? new Uint32Array(planResult.orderIndex) : this._lastOrderIndex;
 
     let unionSlotDirtyBytes = 0;
@@ -1009,6 +1045,7 @@ export class KernelSoaRenderBridge {
       dirtyRangesBySlot: slotDirtyInfo.dirtyRangesBySlot,
       uploadBatches: slotDirtyInfo.uploadBatches,
       overflowCount: planResult.overflowCount !== undefined ? planResult.overflowCount : 0,
+      overflowKeys: Array.isArray(planResult.overflowKeys) ? planResult.overflowKeys : [],
       allocatedSlotHighWater: this._allocatedSlotHighWater,
       poolSlotSpanCount: this._poolSlotSpanCount,
       slotMap: this.slotMap,

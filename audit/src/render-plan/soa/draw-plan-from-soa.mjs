@@ -40,6 +40,7 @@ import {
   resolveSpecProgramFamilyInput,
   resolveSpecBlendMode,
   computeSoaFieldPatches,
+  PRIM_KIND_TO_MODE,
   requireNonNegativeInt,
   requirePositiveInt,
 } from './instance-mapping.mjs';
@@ -53,7 +54,7 @@ const PRIMITIVE_KIND_BY_PRIM_MODE = Object.freeze({
 
 export { resolveInstanceStride, resolveSlotSpan, VEC_STRIDE, TEX_STRIDE, DEFAULT_SLOT_SPAN };
 
-function primitiveKindOf(spec) {
+function primitiveKindOf(spec, familyKind = 'vec') {
   if (spec.primitiveKind !== undefined) return String(spec.primitiveKind);
   if (spec.primKind !== undefined && typeof spec.primKind === 'string') {
     const lower = spec.primKind.toLowerCase();
@@ -63,8 +64,22 @@ function primitiveKindOf(spec) {
     }
     if (lower === 'glyph' || lower === 'text') return 'glyph';
     if (lower === 'image' || lower === 'texture') return 'image';
+    if (familyKind === 'tex') return 'image';
   }
+  if (familyKind === 'tex' && (spec.primMode === undefined || spec.primMode === null)) return 'image';
   return PRIMITIVE_KIND_BY_PRIM_MODE[resolvePrimMode(spec)] || 'rect';
+}
+
+function safePrimModeForItem(spec, familyKind) {
+  if (spec.primMode !== undefined && spec.primMode !== null) return spec.primMode;
+  if (familyKind === 'tex') {
+    if (spec.primKind === undefined || spec.primKind === null) return 0;
+    const key = typeof spec.primKind === 'string' ? spec.primKind.toLowerCase() : '';
+    if (key === 'glyph' || key === 'text' || key === 'image' || key === 'texture') return 0;
+    if (Object.prototype.hasOwnProperty.call(PRIM_KIND_TO_MODE, key)) return PRIM_KIND_TO_MODE[key];
+    return 0;
+  }
+  return resolvePrimMode(spec);
 }
 
 function familyOptionsOf(options = {}) {
@@ -148,7 +163,7 @@ function buildDrawItemForEntry(soa, entry, normalizedKey, idAllocator, options) 
   const family = resolveInstanceFamily(programFamily);
   const defaultId = `soa:${typeof entry.nodeKey}:${String(entry.nodeKey)}`;
   const id = idAllocator(spec.id !== undefined ? spec.id : defaultId);
-  const primMode = spec.primMode !== undefined ? spec.primMode : resolvePrimMode(spec);
+  const primMode = safePrimModeForItem(spec, family);
 
   const item = {
     id,
@@ -158,7 +173,7 @@ function buildDrawItemForEntry(soa, entry, normalizedKey, idAllocator, options) 
     nodeKey: entry.nodeKey,
     nodeId: entry.nodeId,
     soaIndex: i,
-    primitiveKind: primitiveKindOf(spec),
+    primitiveKind: primitiveKindOf(spec, family),
     primMode,
     programFamily,
     blendMode: blendModeName(key.blendState),
@@ -829,6 +844,9 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
     slotSpan,
     poolByteOffset: builder.baseByteOffset,
     poolSlotCount: aliveCandidates.length,
+    overflowCount,
+    overflowKeys: options.overflowPolicy === 'grow' ? [] : overflowKeys,
+    unmappedCount,
     allocatedSlotCount: aliveCandidates.length,
     allocatedSlotHighWater: state.highWater,
     poolSlotSpanCount: builder._poolSlotCount,
