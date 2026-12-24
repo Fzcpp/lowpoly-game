@@ -337,7 +337,7 @@ test('negative library: >= 26 conservative patterns all proven false (prevent te
       label: 'table-cell participates in auto table column sizing (content min-width expands column)',
       slot: { type: 'text', style: { display: 'table-cell', width: '150px' } },
       ctx: null,
-      reasonCode: 'shrink-to-fit',
+      reasonCode: 'display-unproven-type',
     },
     {
       label: 'display:table with default table-layout:auto widens with content',
@@ -400,7 +400,7 @@ test('positive composition: ancestor 100% chain, min=max px lock, box-sizing:bor
 
   // 2) min-width === max-width identical px lock with width:auto:
   const lock = proveIntrinsicWidthIsolation(
-    { type: 'text', computedStyle: { display: 'block', 'min-width': '120px', 'max-width': '120px', 'white-space': 'nowrap', overflow: 'hidden' } },
+    { type: 'text', style: { display: 'block', 'min-width': '120px', 'max-width': '120px', 'white-space': 'nowrap', overflow: 'hidden' } },
     { containingBlockWidthPx: 500 },
   );
   assert.equal(lock.proven, true);
@@ -663,4 +663,509 @@ test('intrinsic-width-proof module hygiene: browser-safe (no node:* imports), pu
   const r2 = proveIntrinsicWidthIsolation(slot, { rules: [{ selector: 'div', style: 'width: 150px' }] });
   assert.equal(JSON.stringify(slot), snap, 'input slot not mutated');
   assert.deepEqual(r1, r2, 'proof result is pure and deterministic');
+});
+
+test('R1 review P1-1 reproductions: flex-basis precedence, column flex-direction, grid auto tracks, slot.width, unitless non-px lengths', () => {
+  // 1. flex: 0 0 content with width:150px -> flex-basis non-auto overrides width -> false.
+  {
+    const nodes = [
+      { tag: 'div', style: 'display: flex; width: 400px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'width: 150px; flex: 0 0 content; min-width: 0px' },
+    ];
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, { nodes });
+    assert.equal(r.proven, false, `flex:0 0 content must be false, got ${JSON.stringify(r)}`);
+  }
+
+  // 1b. All intrinsic/percent flex-basis values override width:150px -> false.
+  for (const basis of ['max-content', 'min-content', 'fit-content', '50%', 'auto']) {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+      nodes: [
+        { tag: 'div', style: 'display: flex; width: 400px' },
+        { tag: 'div', parentLocalIndex: 0, style: `width: 150px; flex-basis: ${basis}; flex-shrink: 0; flex-grow: 0; min-width: 0px` },
+      ],
+    });
+    if (basis === 'auto') {
+      // auto basis falls back to width:150px (with shrink:0 grow:0 min-width:0) -> allowed fixed px.
+      assert.equal(r.proven, true, `auto flex-basis uses width:150px (should still be provable): ${JSON.stringify(r)}`);
+    } else {
+      assert.equal(r.proven, false, `flex-basis:${basis} must be false with width:150px, got ${r.reasonCode}`);
+    }
+  }
+
+  // 1c. Single-token flex:150px shorthand expands to flex-grow:1 flex-shrink:1 flex-basis:150px -> false (grow=1, shrink=1).
+  {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+      nodes: [
+        { tag: 'div', style: 'display:flex; width: 400px' },
+        { tag: 'div', parentLocalIndex: 0, style: 'flex: 150px; min-width: 0px' },
+      ],
+    });
+    assert.equal(r.proven, false, `flex:150px expands to 1 1 150px so must be false, got ${JSON.stringify(r)}`);
+  }
+
+  // 2. flex percentage width branch with flex-basis:max-content + flex-grow:1 -> false.
+  {
+    const nodes = [
+      { tag: 'div', style: 'display: flex; width: 400px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'width: 100%; flex-basis: max-content; flex-grow: 1; flex-shrink: 0; min-width: 0px' },
+    ];
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, { nodes });
+    assert.equal(r.proven, false, `P1-1.2 reproduction must be false, got ${r.reasonCode}`);
+  }
+
+  // 2b. flex-direction: column -> main axis vertical, flex-shrink/flex-basis apply to height, not width.
+  // width:150px flex-shrink:0 on column flex item must NOT rely on vertical flex-shrink for horizontal width,
+  // and width:auto cross-axis (align-self:auto -> stretch vs start) is conservatively false.
+  {
+    const rAuto = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+      nodes: [
+        { tag: 'div', style: 'display: flex; flex-direction: column; width: 400px' },
+        { tag: 'div', parentLocalIndex: 0, style: 'width: auto; flex-shrink: 0' },
+      ],
+    });
+    assert.equal(rAuto.proven, false, 'column-direction flex item with width:auto is unproven');
+
+    // Column flex item with explicit width:150px + min-width:0px: main axis is vertical so flex-shrink:1
+    // shrinks HEIGHT, not width — horizontal width is fixed 150px (cross-axis size set explicitly).
+    const rFixed = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+      nodes: [
+        { tag: 'div', style: 'display: flex; flex-direction: column; width: 400px' },
+        { tag: 'div', parentLocalIndex: 0, style: 'display:block; width: 150px; min-width: 0px' },
+      ],
+    });
+    assert.equal(rFixed.proven, true, `column flex item with explicit width:150px has fixed cross-axis width: ${JSON.stringify(rFixed)}`);
+  }
+
+  // 3. grid-template-columns: auto -> item width:100% must be false (text widens track from 400 to 900 in kernel).
+  {
+    const nodes = [
+      { tag: 'div', style: 'display: grid; width: 400px; grid-template-columns: auto' },
+      { tag: 'div', parentLocalIndex: 0, style: 'width: 100%; min-width: 0px' },
+    ];
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, { nodes });
+    assert.equal(r.proven, false, `grid auto track must be false, got ${JSON.stringify(r)}`);
+  }
+
+  // 3b. grid-template-columns omitted (default auto) -> false.
+  {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+      nodes: [
+        { tag: 'div', style: 'display: grid; width: 400px' },
+        { tag: 'div', parentLocalIndex: 0, style: 'width: 100%; min-width: 0px' },
+      ],
+    });
+    assert.equal(r.proven, false);
+    assert.equal(r.reasonCode, 'grid-track-width-unproven');
+  }
+
+  // 4. slot.width scalar override ignored -> inline-block width:auto stays false.
+  {
+    const r = proveIntrinsicWidthIsolation(
+      { kind: 'text', nodeIndex: 1, width: 150 },
+      {
+        nodes: [
+          { tag: 'div', style: 'display: block; width: 400px' },
+          { tag: 'div', parentLocalIndex: 0, style: 'display: inline-block; width: auto' },
+        ],
+      },
+    );
+    assert.equal(r.proven, false, `slot.width must not override CSS width:auto, got ${JSON.stringify(r)}`);
+  }
+
+  // 4b. computedStyle runtime pixel snapshot ignored by default (div{width:100%} inside auto container has computed width 150px now).
+  {
+    const r = proveIntrinsicWidthIsolation(
+      { kind: 'text', computedStyle: { width: '150px', display: 'block' } },
+      { node: { tag: 'div', style: 'width: auto' }, containingBlockWidthPx: 300 },
+    );
+    assert.equal(r.proven, false, `computedStyle snapshot must be ignored by default, got ${JSON.stringify(r)}`);
+    // Also even with allowComputedStyleOverlay:true, node.style width:auto is inline layer and still beats computed layer:
+    const r2 = proveIntrinsicWidthIsolation(
+      { kind: 'text', computedStyle: { width: '150px' } },
+      { node: { tag: 'div', style: 'width: auto' } },
+      { allowComputedStyleOverlay: true },
+    );
+    assert.equal(r2.proven, false, 'node.style width:auto (inline) must still beat computedStyle overlay');
+  }
+
+  // 5. Unitless non-zero CSS lengths invalid: inline-block + width:150 -> declaration dropped -> shrink-to-fit false.
+  {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', style: 'display: inline-block; width: 150' } });
+    assert.equal(r.proven, false, `unitless width:150 must be invalid CSS -> false, got ${JSON.stringify(r)}`);
+  }
+
+  // 5b. flex: 0 0 150 + min-width:0 -> invalid flex shorthand dropped -> default 0 1 auto -> false.
+  {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', style: 'flex: 0 0 150; min-width:0px' } }, {
+      ancestors: [{ tag: 'div', style: 'display:flex; width:400px' }],
+    });
+    assert.equal(r.proven, false, `flex:0 0 150 invalid shorthand must be false, got ${JSON.stringify(r)}`);
+  }
+
+  // 5c. Valid unitless zero '0' and '0px' are still accepted:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', style: 'display:block; width: 0' } }).proven, true);
+});
+
+test('R1 review P1-2 reproductions: display initial/unset/revert/inherit and UA default inline tags (white-list blocks only)', () => {
+  // 1. Exact reproduction from review:
+  {
+    const r = proveIntrinsicWidthIsolation(
+      { kind: 'text', node: { tag: 'span', style: 'display: unset; width: 150px' } },
+      { node: { tag: 'span', style: 'display: unset; width: 150px' } },
+    );
+    assert.equal(r.proven, false, `span display:unset must be inline -> false, got ${JSON.stringify(r)}`);
+  }
+
+  // initial / unset / revert / revert-layer on span or div -> UA default (span inline, div block):
+  for (const kw of ['initial', 'unset', 'revert', 'revert-layer']) {
+    const rs = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'span', style: `display: ${kw}; width: 150px` }, null);
+    assert.equal(rs.proven, false, `span display:${kw} -> UA inline -> false`);
+    assert.equal(rs.reasonCode, 'inline-non-blockified');
+    const rd = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: `display: ${kw}; width: 150px` }, null);
+    assert.equal(rd.proven, true, `div display:${kw} -> UA block -> fixed width true`);
+  }
+
+  // inherit from known parent display:inline -> false; inherit from display:block parent -> true; unknown parent -> false:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'display: inherit; width: 150px' }, {
+    ancestors: [{ tag: 'span', style: 'display: inline; width: 300px' }],
+    containingBlockWidthPx: 300,
+  }).proven, false);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'display: inherit; width: 150px' }, {
+    ancestors: [{ tag: 'div', style: 'display: block; width: 300px' }],
+  }).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'display: inherit; width: 150px' }, null).proven, false);
+
+  // 2. bdi & custom element exact reproductions from review:
+  {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'bdi', style: 'width: 150px' } }, { node: { tag: 'bdi', style: 'width: 150px' } });
+    assert.equal(r.proven, false, `<bdi> must default to inline, got ${r.reasonCode}`);
+  }
+  {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'score-badge', style: 'width: 150px' } }, { node: { tag: 'score-badge', style: 'width: 150px' } });
+    assert.equal(r.proven, false, `<score-badge> custom element must default to inline, got ${r.reasonCode}`);
+  }
+
+  // Broad UA inline / non-block tag sweep: every tag here must be false with width:150px alone:
+  const nonBlockTags = [
+    'wbr', 'output', 'meter', 'progress', 'data', 'dfn', 'var', 'b', 'i', 'em', 'strong', 'u', 's',
+    'span', 'a', 'label', 'code', 'small', 'sub', 'sup', 'time', 'abbr', 'cite', 'q', 'kbd', 'samp',
+    'ruby', 'rt', 'rp', 'bdo', 'ins', 'del', 'mark', 'font', 'nobr',
+    'my-widget', 'score-badge', 'hud-timer', 'x-anything', 'unknowncustomtag', 'img', 'svg', 'canvas', 'input',
+  ];
+  for (const tag of nonBlockTags) {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', node: { tag, style: 'width: 150px' } }, null);
+    assert.equal(r.proven, false, `<${tag}> with only width:150px must be proven=false`);
+  }
+
+  // And block tag whitelist does get UA block:
+  const blockTags = ['div', 'p', 'section', 'article', 'header', 'footer', 'main', 'nav', 'aside', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'h1', 'h6', 'form', 'fieldset', 'figure', 'figcaption', 'blockquote', 'pre', 'details'];
+  for (const tag of blockTags) {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', node: { tag, style: 'width: 150px' } }, null);
+    assert.equal(r.proven, true, `<${tag}> UA block with width:150px should be true, got ${r.reasonCode}`);
+  }
+
+  // Retain confirmed-good behavior: flex item blockifies inline tags AFTER UA default display:
+  assert.equal(proveIntrinsicWidthIsolation(
+    { kind: 'text', nodeIndex: 1 },
+    { nodes: [
+      { tag: 'div', style: 'display:flex; width:300px' },
+      { tag: 'span', parentLocalIndex: 0, style: 'width:150px; min-width:0px; flex-shrink:0' },
+    ] },
+  ).proven, true);
+  // vertical-rl still conservatively false:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width:150px; writing-mode: vertical-rl' }, null).proven, false);
+});
+
+test('R1 review P1-3 reproductions: uncertain selectors, :where/:is/:not specificity, tuple/tagStrIdx nodes, ownerNodeLocalIndex alignment, nested children', () => {
+  // 1. uncertain:true on width-affecting rules is rejected even without strictSelectorCoverage (and with it):
+  for (const opts of [{}, { strictSelectorCoverage: true }]) {
+    const r1 = proveIntrinsicWidthIsolation(
+      { kind: 'text', tag: 'div', staticClasses: ['score'], style: { width: '150px', display: 'block' } },
+      { rules: [{ selector: '.score', declarations: 'width: 150px' }, { selector: '.panel .score', declarations: 'width: auto' }] },
+      opts,
+    );
+    assert.equal(r1.proven, false, `uncertain .panel .score must be false (opts=${JSON.stringify(opts)}), got ${JSON.stringify(r1)}`);
+    assert.equal(r1.reasonCode, 'selector-uncertain-width-rule');
+
+    const r2 = proveIntrinsicWidthIsolation(
+      { kind: 'text', tag: 'div', staticClasses: ['score'], style: { width: '150px', display: 'block' } },
+      { rules: [{ selector: '.score:nth-child(2)', declarations: 'width: auto' }] },
+      opts,
+    );
+    assert.equal(r2.proven, false, `uncertain .score:nth-child(2) must be false, got ${r2.reasonCode}`);
+    assert.equal(r2.reasonCode, 'selector-uncertain-width-rule');
+  }
+
+  // Non-width uncertain rule (e.g. color) does NOT block width proof:
+  assert.equal(proveIntrinsicWidthIsolation(
+    { kind: 'text', tag: 'div', style: 'width: 150px' },
+    { rules: [{ selector: '.panel div', declarations: 'color: red' }] },
+  ).proven, true);
+
+  // 1b. Unsupported pseudo-class rule with width declarations (e.g. :has()) conservatively rejected:
+  {
+    const r = proveIntrinsicWidthIsolation(
+      { kind: 'text', tag: 'div', style: 'width: 150px' },
+      { cssText: '.panel:has(.x) > div { width: auto; } div { width: 150px; }' },
+    );
+    assert.equal(r.proven, false, `:has() width rule cannot be proven not to override -> false`);
+  }
+
+  // 2. Exact specificity reproduction 1 from review:
+  {
+    const r = proveIntrinsicWidthIsolation(
+      { kind: 'text', staticClasses: ['target', 'x'] },
+      {
+        node: { tag: 'div', staticClasses: ['target', 'x'] },
+        ancestors: [{ tag: 'div', staticClasses: ['app'], style: 'display:inline-block; width: 400px' }],
+        rules: [
+          { selector: '.x.target', declarations: 'width: auto' },
+          { selector: ':where(.app) .target', declarations: 'width: 150px' },
+        ],
+      },
+    );
+    assert.equal(r.proven, false, `:where(.app) .target (0,1,0) must lose to .x.target (0,2,0) width:auto, got ${JSON.stringify(r)}`);
+    assert.equal(r.reasonCode, 'width-auto');
+  }
+
+  // 2b. Exact specificity reproduction 2: :is(.a) .target { width:150px } vs .a .target { width:auto } -> (0,2,0) tie -> later wins (auto):
+  {
+    const r = proveIntrinsicWidthIsolation(
+      { kind: 'text', tag: 'div', staticClasses: ['target', 'a'], style: { display: 'block' } },
+      {
+        ancestors: [{ tag: 'div', staticClasses: ['a'], style: 'width: 400px' }],
+        rules: [
+          { selector: ':is(.a) .target', declarations: 'width: 150px' },
+          { selector: '.a .target', declarations: 'width: auto' },
+        ],
+      },
+    );
+    assert.equal(r.proven, false, `:is(.a) .target (0,2,0) vs .a .target (0,2,0) later width:auto wins, got ${JSON.stringify(r)}`);
+    assert.equal(r.reasonCode, 'width-auto');
+  }
+
+  // 2c. Exact specificity reproduction 3: :not(.other) .target { width:150px } vs .app .target { width:auto }:
+  {
+    const r = proveIntrinsicWidthIsolation(
+      { kind: 'text', tag: 'div', staticClasses: ['target', 'app'], style: { display: 'block' } },
+      {
+        ancestors: [{ tag: 'div', staticClasses: ['app'], style: 'width: 400px' }],
+        rules: [
+          { selector: ':not(.other) .target', declarations: 'width: 150px' },
+          { selector: '.app .target', declarations: 'width: auto' },
+        ],
+      },
+    );
+    assert.equal(r.proven, false, `:not(.other) .target (0,2,0) vs .app .target (0,2,0) later width:auto wins, got ${JSON.stringify(r)}`);
+    assert.equal(r.reasonCode, 'width-auto');
+  }
+
+  // Sanity: :is() with an ID argument does carry ID specificity when higher than competing selector:
+  assert.equal(proveIntrinsicWidthIsolation(
+    { kind: 'text', tag: 'div', staticClasses: ['target'], id: 'a', style: { display: 'block' } },
+    {
+      rules: [
+        { selector: ':is(#a) .target', declarations: 'width: 150px' },
+        { selector: '.target', declarations: 'width: auto' },
+      ],
+    },
+  ).proven, false, 'id needs to match :is(#a) .target descendant, target itself has id=a with no ancestor #a so not matched');
+
+  // 3a. Tuple 8-element nodes in compileAir1Package: node 0 is flex container, node 1 lacks min-width:0 -> strict mode bit0 MUST be 0.
+  // Test BOTH the verbatim snippet from the review report AND the variant with explicit display:flex on node 0:
+  for (const rules of [
+    [{ selector: '*', style: 'width: 150px; flex-shrink: 0' }], // verbatim review snippet (incomplete parent flex declaration)
+    [{ selector: '*', style: 'display: flex; width: 150px; flex-shrink: 0' }], // node 0 explicitly display:flex container
+  ]) {
+    const ab = compileAir1Package({
+      intrinsicWidthProof: 'strict',
+      styleRules: rules,
+      templates: [{
+        templateSourceId: 'ui/tuple',
+        nodes: [[0xffffffff, 0, 0, 1, 1, 0, 1, 0], [0, 0, 0, 0, 0, 0, 1, 0]],
+        slots: [{ name: 't', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: 1, intrinsicWidthIsolation: true }],
+      }],
+      stringsExtra: ['div'],
+    });
+    const desc = openTemplateDescriptors(ab)[0];
+    assert.equal(desc.slots[0].slotFlags & 1, 0, `ui/tuple flex item without min-width:0 must have bit0=0 (rules=${JSON.stringify(rules)}), got ${desc.slots[0].slotFlags & 1}`);
+    assert.equal(ab.intrinsicProofs[0].proven, false);
+  }
+
+  // 3b. Positive tuple case: node 0 fixed-width flex container (via string pool tags and class names), child 1 has min-width:0; flex-shrink:0 -> bit0 = 1.
+  {
+    const ab = compileAir1Package({
+      intrinsicWidthProof: 'strict',
+      styleRules: [
+        { selector: '.row', style: 'display: flex; width: 400px' },
+        { selector: '.it', style: 'width: 150px; min-width: 0px; flex-shrink: 0' },
+      ],
+      stringsExtra: ['div', 'row', 'it'],
+      templates: [{
+        templateSourceId: 'ui/tuple-pos',
+        nodes: [
+          [0xffffffff, 0, 1, 1, 1, 0, 1, 0],
+          [0, 0, 2, 1, 0, 0, 1, 0],
+        ],
+        slots: [{ name: 't', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: 1, intrinsicWidthIsolation: true }],
+      }],
+    });
+    assert.equal(openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1, 1, 'positive tuple with .row flex container and .it min-width:0 should prove true');
+  }
+
+  // 3c. tagStrIdx / staticClassListStrIdx and staticClassList fields in node objects:
+  {
+    const ab = compileAir1Package({
+      intrinsicWidthProof: 'strict',
+      styleRules: [
+        { selector: '.col-flex', style: 'display: flex; width: 300px' },
+        { selector: '.cell', style: 'width: 120px; flex-shrink: 0' }, // min-width missing -> false!
+      ],
+      stringsExtra: ['div', 'col-flex', 'cell'],
+      templates: [{
+        templateSourceId: 'ui/stridx',
+        nodes: [
+          { tagStrIdx: 0, staticClassListStrIdx: 1, parentLocalIndex: null },
+          { tagStrIdx: 0, staticClassList: 'cell', parentLocalIndex: 0 },
+        ],
+        slots: [{ name: 't', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: 1 }],
+      }],
+    });
+    assert.equal(openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1, 0, 'staticClassList resolved via strings and flex container recognized -> min-width:auto -> bit0=0');
+  }
+
+  // 3d. slot omits ownerNodeLocalIndex and supplies nodeIndex:1 (fixed px) while binary ownerNodeLocalIndex defaults to 0 (inline-block auto):
+  {
+    const ab = compileAir1Package({
+      intrinsicWidthProof: 'strict',
+      templates: [{
+        templateSourceId: 'ui/owner-align',
+        nodes: [
+          { tag: 'div', parentLocalIndex: null, style: 'display: inline-block; width: auto' },
+          { tag: 'div', parentLocalIndex: null, style: 'position: absolute; width: 150px' },
+        ],
+        slots: [{ name: 't', kind: 'text', byteOffset: 0, targetType: 'u32', nodeIndex: 1, intrinsicWidthIsolation: true }],
+      }],
+    });
+    const desc = openTemplateDescriptors(ab)[0];
+    assert.equal(desc.slots[0].ownerNodeLocalIndex, 0, 'binary ownerNodeLocalIndex defaults to 0');
+    assert.equal(desc.slots[0].slotFlags & 1, 0, `must prove on binary owner node 0 (inline-block auto), NOT node 1: ${JSON.stringify(ab.intrinsicProofs[0])}`);
+    assert.equal(ab.intrinsicProofs[0].proven, false);
+    assert.ok(ab.intrinsicProofs[0].nodeIndexMismatchWarning, 'warning recorded for nodeIndex mismatch');
+  }
+
+  // 3e. Nested `children` object tree input for proveIntrinsicWidthIsolation:
+  // Outer div fixed 300px -> inner wrapper class 'wrap-inner' (inline-block, width auto) -> slot at inner child width:100% must be false.
+  {
+    const rootTree = {
+      tag: 'div',
+      staticClasses: 'outer',
+      style: 'width: 300px',
+      children: [
+        {
+          tag: 'div',
+          staticClasses: 'wrap-inner',
+          style: 'display: inline-block; width: auto',
+          children: [
+            { tag: 'div', staticClasses: 'label-text', style: 'display: block; width: 100%' },
+          ],
+        },
+      ],
+    };
+    const nodes = [rootTree, rootTree.children[0], rootTree.children[0].children[0]];
+    const r = proveIntrinsicWidthIsolation(
+      { kind: 'text', ownerNodeLocalIndex: 2 },
+      { nodes, rules: [{ selector: '.outer .wrap-inner', declarations: 'display: inline-block; width: auto' }] },
+    );
+    assert.equal(r.proven, false, `nested children object tree parent chain must be walked (inner is shrink-to-fit) -> false, got ${JSON.stringify(r)}`);
+
+    // Positive nested tree: outer fixed 300px -> middle width:100% -> leaf width:100% must prove true:
+    const rPos = proveIntrinsicWidthIsolation(
+      { kind: 'text', ownerNodeLocalIndex: 2 },
+      {
+        nodes: [{
+          tag: 'div', style: 'width: 300px',
+          children: [{
+            tag: 'div', style: 'width: 100%',
+            children: [{ tag: 'div', style: 'display: block; width: 100%' }],
+          }],
+        }],
+      },
+    );
+    assert.equal(rPos.proven, true, `nested fixed 300px -> 100% -> 100% should prove true: ${JSON.stringify(rPos)}`);
+  }
+});
+
+test('R1 review positive cases still proven true (prover is strict, not degenerate all-false)', () => {
+  const positives = [
+    {
+      label: 'block div width:150px',
+      slot: { kind: 'text', node: { tag: 'div', style: 'width: 150px' } },
+      ctx: null,
+    },
+    {
+      label: 'min-width:100px; max-width:100px',
+      slot: { kind: 'text', node: { tag: 'div', style: 'min-width: 100px; max-width: 100px' } },
+      ctx: { containingBlockWidthPx: 400 },
+    },
+    {
+      label: 'flex:0 0 150px; min-width:0 in fixed flex container',
+      slot: { kind: 'text', nodeIndex: 1 },
+      ctx: {
+        nodes: [
+          { tag: 'div', style: 'display: flex; width: 400px' },
+          { tag: 'div', parentLocalIndex: 0, style: 'flex: 0 0 150px; min-width: 0' },
+        ],
+      },
+    },
+    {
+      label: 'width:100% inside fixed px ancestor chain',
+      slot: { kind: 'text', nodeIndex: 2 },
+      ctx: {
+        nodes: [
+          { tag: 'div', style: 'width: 300px' },
+          { tag: 'div', parentLocalIndex: 0, style: 'width: 50%' },
+          { tag: 'div', parentLocalIndex: 1, style: 'display: block; width: 100%' },
+        ],
+      },
+    },
+    {
+      label: 'flex item span blockified with min-width:0 flex-shrink:0 and fixed width',
+      slot: { kind: 'text', nodeIndex: 1 },
+      ctx: {
+        nodes: [
+          { tag: 'div', style: 'display: flex; width: 400px' },
+          { tag: 'span', parentLocalIndex: 0, style: 'width: 150px; min-width: 0px; flex-shrink: 0' },
+        ],
+      },
+    },
+    {
+      label: 'grid item width:100% in explicit fixed px track at grid-column:1 with min-width:0',
+      slot: { kind: 'text', nodeIndex: 1 },
+      ctx: {
+        nodes: [
+          { tag: 'div', style: 'display: grid; width: 400px; grid-template-columns: 120px 280px' },
+          { tag: 'div', parentLocalIndex: 0, style: 'width: 100%; min-width: 0px; grid-column: 1' },
+        ],
+      },
+    },
+  ];
+  for (const p of positives) {
+    const r = proveIntrinsicWidthIsolation(p.slot, p.ctx);
+    assert.equal(r.proven, true, `${p.label} must remain proven=true, got ${JSON.stringify(r)}`);
+  }
+
+  // And grid item fixed px track end-to-end compile -> M27 readback bit0=1:
+  const ab = compileAir1Package({
+    intrinsicWidthProof: true,
+    templates: [{
+      templateSourceId: 'ui/grid-pos',
+      nodes: [
+        { tag: 'div', style: 'display: grid; width: 400px; grid-template-columns: 120px 280px' },
+        { tag: 'div', parentLocalIndex: 0, style: 'width: 100%; min-width: 0px; grid-column: 1' },
+      ],
+      slots: [{ name: 't', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: 1 }],
+    }],
+  });
+  assert.equal(openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1, 1);
 });

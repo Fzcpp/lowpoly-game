@@ -68,7 +68,7 @@ function resolveIntrinsicWidthProofConfig(input) {
   };
 }
 
-function buildProofStyleContextForTemplate(rawTemplate, nodesInput, proofConfig) {
+function buildProofStyleContextForTemplate(rawTemplate, normalizedNodes, proofConfig) {
   const base = isPlainObject(proofConfig.styleContext) ? { ...proofConfig.styleContext } : {};
   if (Array.isArray(proofConfig.styleContext) || typeof proofConfig.styleContext === 'string') {
     if (!base.cssText && typeof proofConfig.styleContext === 'string') base.cssText = proofConfig.styleContext;
@@ -88,10 +88,130 @@ function buildProofStyleContextForTemplate(rawTemplate, nodesInput, proofConfig)
   if (Array.isArray(rawTemplate.rules) && base.rules === undefined) {
     base.rules = rawTemplate.rules;
   }
-  if (Array.isArray(nodesInput)) {
-    base.nodes = nodesInput;
+  if (Array.isArray(normalizedNodes)) {
+    base.nodes = normalizedNodes;
   }
   return base;
+}
+
+function applyIntrinsicWidthProofs({ input, proofConfig, templates, templateRanges, slotRows, nodeRows, strings }) {
+  const intrinsicProofs = [];
+  let provenCount = 0;
+
+  // Reconstruct full node objects from the exact normalized SEC_NODES rows + string pool so 8-tuples,
+  // tagStrIdx / staticClassListStrIdx and parentLocalIndex match emitted binary data 1:1.
+  const materializeNodeForProof = (nodeRow, rawNode, label, templateNodeCount) => {
+    const parentRaw = nodeRow[0];
+    const parentLocalIndex = parentRaw === U32_NONE ? null : parentRaw;
+    const tagStrIdx = nodeRow[1];
+    const clsStrIdx = nodeRow[2];
+    const tag = tagStrIdx < strings.length ? String(strings[tagStrIdx]) : '';
+    const staticClasses = clsStrIdx < strings.length ? String(strings[clsStrIdx]) : '';
+    const extra = isPlainObject(rawNode) ? rawNode : {};
+    const { tagStrIdx: _ignoredTagIdx, staticClassListStrIdx: _ignoredClsIdx, ...restExtra } = extra;
+    void _ignoredTagIdx; void _ignoredClsIdx;
+    void label;
+    return {
+      ...restExtra,
+      parentLocalIndex,
+      tag,
+      staticClasses,
+      nodeFlags: nodeRow[7],
+      childStartIndex: nodeRow[3],
+      childCount: nodeRow[4],
+      templateNodeCount,
+    };
+  };
+
+  for (let ti = 0; ti < templates.length; ti += 1) {
+    const t = templates[ti];
+    const tr = templateRanges[ti];
+    let normalizedNodes;
+    if (t.nodesInput) {
+      normalizedNodes = [];
+      for (let ni = 0; ni < t.nodesInput.length; ni += 1) {
+        const row = nodeRows[tr.firstNodeIndex + ni];
+        const rawNode = t.nodesInput[ni];
+        normalizedNodes.push(materializeNodeForProof(row, rawNode, `templates[${ti}].nodes[${ni}]`, t.nodesInput.length));
+      }
+    } else if (tr.nodeCount > 0) {
+      // Global input.nodes rows or placeholder node rows.
+      const globalNodes = Array.isArray(input.nodes) ? input.nodes : null;
+      normalizedNodes = [];
+      for (let ni = 0; ni < tr.nodeCount; ni += 1) {
+        const row = nodeRows[tr.firstNodeIndex + ni] || [U32_NONE, 0, 0, 0, 0, 0, 0, NODE_FLAG_PLACEHOLDER];
+        const rawNode = globalNodes && globalNodes[tr.firstNodeIndex + ni];
+        normalizedNodes.push(materializeNodeForProof(row, rawNode, `templates[${ti}].nodes[${ni}]`, tr.nodeCount));
+      }
+    } else {
+      normalizedNodes = null;
+    }
+
+    const tplProofStyleContext = buildProofStyleContextForTemplate(t.raw, normalizedNodes, proofConfig);
+
+    for (let si = 0; si < t.slots.length; si += 1) {
+      const sr = t.slots[si];
+      if (sr.slotKind !== 1) continue;
+      const globalSlotIdx = tr.firstSlotIndex + si;
+      const slotRow = slotRows[globalSlotIdx];
+      const rawSlot = isPlainObject(t.raw.slots[si]) ? t.raw.slots[si] : {};
+
+      // Binary truth: slotRow[1] is ownerNodeLocalIndex actually written into SEC_SLOTS.
+      const binaryOwnerNodeLocalIndex = slotRow[1];
+      const flagsBefore = slotRow[4];
+
+      // Strip runtime-only fields from slot overlay; slot.style stays a valid explicit CSS source, ownerNodeLocalIndex drives node lookup.
+      const proofSlotInput = { ...rawSlot, ownerNodeLocalIndex: binaryOwnerNodeLocalIndex };
+      const proofResult = proveIntrinsicWidthIsolation(proofSlotInput, tplProofStyleContext, proofConfig.options);
+      const proven = proofResult.proven === true;
+
+      if (proven) {
+        slotRow[4] |= SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION;
+      } else if (proofConfig.policy === INTRINSIC_WIDTH_PROOF_POLICIES.STRICT) {
+        slotRow[4] &= ~SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION;
+      }
+
+      const record = {
+        templateIndex: ti,
+        templateSourceId: t.templateSourceId,
+        slotIndex: si,
+        globalSlotIndex: globalSlotIdx,
+        name: sr.name,
+        slotKind: 'text',
+        ownerNodeLocalIndex: binaryOwnerNodeLocalIndex,
+        proven,
+        reasonCode: proofResult.reasonCode,
+        evidence: Array.isArray(proofResult.evidence) ? proofResult.evidence.slice() : [],
+        policy: proofConfig.policy,
+        slotFlagsBeforeProof: flagsBefore,
+        explicitIntrinsicWidthIsolation: rawSlot.intrinsicWidthIsolation === true,
+        flagsBitBeforeProof: (flagsBefore & SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION) !== 0,
+        appliedIntrinsicWidthIsolation: (slotRow[4] & SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION) !== 0,
+        flagChangedByProof: (flagsBefore & SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION) !== (slotRow[4] & SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION),
+      };
+      if (rawSlot.nodeIndex !== undefined && Number(rawSlot.nodeIndex) !== binaryOwnerNodeLocalIndex) {
+        record.nodeIndexMismatchWarning = `slot.nodeIndex=${rawSlot.nodeIndex} differs from binary ownerNodeLocalIndex=${binaryOwnerNodeLocalIndex}; proved on binary ownerNodeLocalIndex`;
+        record.evidence.push(record.nodeIndexMismatchWarning);
+      }
+      if (proofResult.provenWidthPx !== undefined) record.provenWidthPx = proofResult.provenWidthPx;
+      if (proofResult.widthPercentOfContainingBlock !== undefined) record.widthPercentOfContainingBlock = proofResult.widthPercentOfContainingBlock;
+      intrinsicProofs.push(record);
+      if (proven) provenCount += 1;
+    }
+  }
+
+  return {
+    intrinsicProofs,
+    intrinsicProofSummary: {
+      version: INTRINSIC_WIDTH_PROOF_VERSION,
+      enabled: true,
+      policy: proofConfig.policy,
+      textSlotCount: intrinsicProofs.length,
+      provenCount,
+      unprovenTextCount: intrinsicProofs.length - provenCount,
+      appliedFlagCount: intrinsicProofs.filter((p) => p.appliedIntrinsicWidthIsolation).length,
+    },
+  };
 }
 
 // Section numbering follows audit/docs/02-IR-SPEC-AND-SLOTS.md §8.4 verbatim, plus
@@ -612,8 +732,6 @@ function normalizeTemplatesInput(input, strings, intern, proofConfig = null) {
   const globalStatePatches = normalizeGlobalStates(input);
   const templates = [];
   const seenTemplateKeys = new Set();
-  const intrinsicProofs = [];
-  let intrinsicProofProvenCount = 0;
 
   for (let ti = 0; ti < rawTemplates.length; ti += 1) {
     const raw = rawTemplates[ti];
@@ -696,8 +814,6 @@ function normalizeTemplatesInput(input, strings, intern, proofConfig = null) {
     const occupied = { f32: [], u32: [], u16: [] };
     const slotRecords = [];
     const slotNames = new Set();
-    const proofEnabled = proofConfig !== null && proofConfig.enabled;
-    const tplProofStyleContext = proofEnabled ? buildProofStyleContextForTemplate(raw, nodesInput, proofConfig) : null;
 
     for (let si = 0; si < rawSlots.length; si += 1) {
       const s = rawSlots[si];
@@ -752,45 +868,7 @@ function normalizeTemplatesInput(input, strings, intern, proofConfig = null) {
 
       let slotFlags = s.flags !== undefined ? s.flags : (s.slotFlags !== undefined ? s.slotFlags : 0);
       assertU32(slotFlags, `${sl}.flags`);
-      const slotFlagsBeforeProof = slotFlags;
       if (s.intrinsicWidthIsolation === true) slotFlags |= SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION;
-
-      let intrinsicProofRecord = null;
-      if (proofEnabled && slotKind === 1) {
-        const proofSlotInput = (s.ownerNodeLocalIndex !== undefined && s.nodeIndex === undefined)
-          ? { ...s, nodeIndex: s.ownerNodeLocalIndex }
-          : s;
-        const proofResult = proveIntrinsicWidthIsolation(proofSlotInput, tplProofStyleContext, proofConfig.options);
-        const proven = proofResult.proven === true;
-        const flagBeforeProofPolicy = slotFlags;
-        if (proven) {
-          slotFlags |= SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION;
-        } else if (proofConfig.policy === INTRINSIC_WIDTH_PROOF_POLICIES.STRICT) {
-          slotFlags &= ~SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION;
-        }
-        intrinsicProofRecord = {
-          templateIndex: ti,
-          templateSourceId: raw.templateSourceId,
-          slotIndex: si,
-          name,
-          slotKind: 'text',
-          ownerNodeLocalIndex: s.ownerNodeLocalIndex !== undefined ? s.ownerNodeLocalIndex : (s.nodeIndex !== undefined ? s.nodeIndex : 0),
-          proven,
-          reasonCode: proofResult.reasonCode,
-          evidence: Array.isArray(proofResult.evidence) ? proofResult.evidence.slice() : [],
-          policy: proofConfig.policy,
-          slotFlagsBeforeProof,
-          explicitIntrinsicWidthIsolation: s.intrinsicWidthIsolation === true,
-          flagsBitBeforeProof: (slotFlagsBeforeProof & SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION) !== 0,
-          appliedIntrinsicWidthIsolation: (slotFlags & SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION) !== 0,
-          flagChangedByProof: (flagBeforeProofPolicy & SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION) !== (slotFlags & SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION),
-        };
-        if (proofResult.provenWidthPx !== undefined) intrinsicProofRecord.provenWidthPx = proofResult.provenWidthPx;
-        if (proofResult.widthPercentOfContainingBlock !== undefined) intrinsicProofRecord.widthPercentOfContainingBlock = proofResult.widthPercentOfContainingBlock;
-        intrinsicProofs.push(intrinsicProofRecord);
-        if (proven) intrinsicProofProvenCount += 1;
-      }
-
       if ((slotFlags & ~SLOT_ALLOWED_FLAGS) !== 0) {
         throw new RangeError(`${sl}.flags 0x${slotFlags.toString(16)} contains unknown slotFlags bits`);
       }
@@ -930,19 +1008,7 @@ function normalizeTemplatesInput(input, strings, intern, proofConfig = null) {
     });
   }
 
-  const intrinsicProofSummary = proofConfig !== null && proofConfig.enabled
-    ? {
-      version: INTRINSIC_WIDTH_PROOF_VERSION,
-      enabled: true,
-      policy: proofConfig.policy,
-      textSlotCount: intrinsicProofs.length,
-      provenCount: intrinsicProofProvenCount,
-      unprovenTextCount: intrinsicProofs.length - intrinsicProofProvenCount,
-      appliedFlagCount: intrinsicProofs.filter((p) => p.appliedIntrinsicWidthIsolation).length,
-    }
-    : null;
-
-  return { templates, globalStatePatches, intrinsicProofs, intrinsicProofSummary };
+  return { templates, globalStatePatches };
 }
 
 function normalizeGlobalStates(input) {
@@ -1167,7 +1233,7 @@ export function compileAir1Package(input = {}) {
   }
 
   const proofConfig = resolveIntrinsicWidthProofConfig(input);
-  const { templates, globalStatePatches, intrinsicProofs, intrinsicProofSummary } = normalizeTemplatesInput(input, strings, intern, proofConfig);
+  const { templates, globalStatePatches } = normalizeTemplatesInput(input, strings, intern, proofConfig);
   const templateCount = templates.length;
 
   // Resolve template ranges for slots, states, nodes, defaults.
@@ -1498,6 +1564,22 @@ export function compileAir1Package(input = {}) {
     for (let i = 0; i < envBindRows.length; i += 1) {
       if (envBindRows[i][7] !== 0) throw new Error(`envBind[${i}].reserved must be 0`);
     }
+  }
+
+  let intrinsicProofs = null;
+  let intrinsicProofSummary = null;
+  if (proofConfig.enabled) {
+    const proofRun = applyIntrinsicWidthProofs({
+      input,
+      proofConfig,
+      templates,
+      templateRanges,
+      slotRows,
+      nodeRows,
+      strings,
+    });
+    intrinsicProofs = proofRun.intrinsicProofs;
+    intrinsicProofSummary = proofRun.intrinsicProofSummary;
   }
 
   const tplU32 = new Uint32Array(templateCount * 8);
