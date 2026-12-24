@@ -48,6 +48,10 @@ const CACHE_VERIFICATION_PROBES = [
   ...Array.from({ length: 0x7f - 0x20 }, (_, i) => 0x20 + i),
   0x4e2d, 0x6587, 0x5b57,
 ];
+const CACHE_KERN_VERIFICATION_PAIRS = [
+  [0x41, 0x56], [0x56, 0x41], [0x54, 0x6f], [0x54, 0x61], [0x59, 0x61],
+  [0x57, 0x61], [0x4c, 0x54], [0x46, 0x41], [0x31, 0x32], [0x31, 0x30], [0x34, 0x2e],
+];
 
 export class FontAuthorityError extends Error {
   constructor(message, code = 'FONT_AUTHORITY_ERROR', details = undefined) {
@@ -377,6 +381,8 @@ export class FontMetricsAuthority {
       }
       if (extra.retireAll && binding.retired) {
         this._removeBindingFromIndexes(binding);
+        binding._authorityOracle = null;
+        binding._fontBytesVerified = null;
       } else {
         binding.epoch = this._generation;
       }
@@ -465,15 +471,60 @@ export class FontMetricsAuthority {
         }
       }
     }
-    const face = this._findMatchingFace(fontBytes ? fnv1a32(fontBytes) : -1, faceIndex);
-    if (face) {
-      try { return this._ensureFaceOpened(face, fontSizePx); } catch { return null; }
+    if (fontBytes) {
+      const face = this._findMatchingFace(fnv1a32(fontBytes), faceIndex);
+      if (face) {
+        try { return this._ensureFaceOpened(face, fontSizePx); } catch { /* fall through */ }
+      }
     }
-    if (this._activeFace) {
-      try { return this._ensureFaceOpened(this._activeFace, fontSizePx); } catch { return null; }
-    }
-    if (this._sharedShaper && this._sharedShaper.face) return this._sharedShaper;
     return null;
+  }
+
+  // Opens (and keeps alive on the binding) a FontShaper dedicated to the verified font bytes/hash/face/size.
+  // Returns closures that always re-check the shaper open face before querying so shared instances cannot
+  // drift to a different face or fontSizePx between calls.
+  _makeAuthoritativeFontShaperOracle(fontBytes, fontHash, faceIndex, fontSizePx) {
+    let shaper = null;
+    if (fontBytes) {
+      shaper = this._openVerificationShaper(fontBytes, faceIndex, fontSizePx);
+    }
+    if (!shaper && this._activeFace && this._activeFace.fontHash === (Number(fontHash) >>> 0) && this._activeFace.faceIndex === faceIndex) {
+      try {
+        shaper = this._ensureFaceOpened(this._activeFace, fontSizePx);
+      } catch {
+        shaper = null;
+      }
+    }
+    if (!shaper || typeof shaper.getAdvance !== 'function') return null;
+
+    const ensureFace = () => {
+      const f = shaper.face;
+      if (f
+        && f.fontHash === (Number(fontHash) >>> 0)
+        && f.faceIndex === faceIndex
+        && f.fontSizePx === fontSizePx) {
+        return true;
+      }
+      if (fontBytes && typeof shaper.openFont === 'function') {
+        shaper.openFont(fontBytes, { faceIndex, fontSizePx });
+        return true;
+      }
+      return false;
+    };
+
+    return {
+      shaper,
+      getBaseAdvance: (cp) => {
+        if (!ensureFace()) return undefined;
+        const v = shaper.getAdvance(cp);
+        return typeof v === 'number' && Number.isFinite(v) ? Math.fround(v) : undefined;
+      },
+      getKerning: (l, r) => {
+        if (!ensureFace() || typeof shaper.getKerning !== 'function') return 0;
+        const v = shaper.getKerning(l, r);
+        return Number.isFinite(v) ? Math.fround(v) : 0;
+      },
+    };
   }
 
   _allocateFontKeyId(requested, faceKey) {
@@ -584,25 +635,15 @@ export class FontMetricsAuthority {
         this._stats.bindRejects += 1;
         return rejectResult(REJECT_REASONS.FONT_HASH_MISMATCH, 'prebuilt advanceCache fontHash does not match target font face fontHash', { fontHash: fingerprint.fontHash }, { fontHash: probeFace });
       }
-      const cacheCheck = this._validatePrebuiltCachePayload(spec.advanceCache, {
-        fontHash: fingerprint.fontHash,
-        faceIndex,
-        fontSizePx,
-        letterSpacingPx,
-        fontKerning,
-        metricAlgoVersion,
-        fontBytes: fontBytesCopy,
-        contextStable: spec.contextStable,
-      });
-      if (!cacheCheck.ok) {
-        this._stats.bindRejects += 1;
-        return cacheCheck;
-      }
+      const bytesForVerification = fontBytesCopy
+        || (shaperInput && shaperInput.face && shaperInput.face.fontHash === fingerprint.fontHash && Array.isArray(shaperInput._fontBytesBacking)
+          ? shaperInput._fontBytesBacking
+          : null);
       const boundViaCache = this.registerSnapshot(spec.advanceCache, {
         kind: 'advance-cache',
         advanceCache: spec.advanceCache,
         fontHash: spec.fontHash !== undefined ? spec.fontHash : undefined,
-        fontBytes: fontBytesCopy || undefined,
+        fontBytes: bytesForVerification || undefined,
         fontSizePx,
         letterSpacingPx,
         fontKerning,
@@ -611,6 +652,7 @@ export class FontMetricsAuthority {
         fontKeyId: spec.fontKeyId,
         fontKey: spec.fontKey,
         glyphProvider: spec.glyphProvider || spec.glyphTable || spec.atlas,
+        contextStable: spec.contextStable !== undefined ? spec.contextStable : spec.advanceCache.contextStable,
         makeActive: spec.makeActive !== false,
       });
       if (!boundViaCache.ok) {
@@ -1069,7 +1111,7 @@ export class FontMetricsAuthority {
 
       // A bare fontHash label on a mutable cache object is not self-proving: require fontBytes or a live
       // FontShaper face already verified against expectedCtx.fontHash so prewarmed entries can be checked.
-      const oracleShaper = this._openVerificationShaper(expectedCtx.fontBytes, Number(expectedCtx.faceIndex || 0), Number(expectedCtx.fontSizePx || 16));
+      const oracleShaper = expectedCtx.oracleShaper || this._openVerificationShaper(expectedCtx.fontBytes, Number(expectedCtx.faceIndex || 0), Number(expectedCtx.fontSizePx || 16));
       if (!oracleShaper || typeof oracleShaper.getAdvance !== 'function') {
         return rejectResult(
           REJECT_REASONS.CACHE_PROVENANCE_UNVERIFIED,
@@ -1124,9 +1166,35 @@ export class FontMetricsAuthority {
           );
         }
       }
+
+      // Kern sampling: record discrepancies as diagnostics, never trust external kern after binding.
+      // Bound bindings always compute kern from the authority's FontShaper oracle.
+      const warnings = [];
+      if (cache.hasKerning && typeof cache.getKerning === 'function' && expectedCtx.fontKerning !== 'none') {
+        for (const [l, r] of CACHE_KERN_VERIFICATION_PAIRS) {
+          let externalKern;
+          try {
+            externalKern = cache.getKerning(fk, l, r);
+          } catch {
+            externalKern = undefined;
+          }
+          const oracleKern = oracleShaper.getKerning(l, r);
+          if (typeof externalKern !== 'number' || !Number.isFinite(externalKern) || Math.abs(externalKern - oracleKern) > 1e-4) {
+            warnings.push({
+              type: 'external-kern-mismatch-ignored',
+              code: 'EXTERNAL_KERN_MISMATCH_IGNORED',
+              leftCp: l,
+              rightCp: r,
+              externalKernPx: externalKern,
+              authorityKernPx: oracleKern,
+            });
+          }
+        }
+      }
+      return { ok: true, warnings };
     }
 
-    return { ok: true };
+    return { ok: true, warnings: [] };
   }
 
   registerSnapshot(snapshotInput, options = {}) {
@@ -1311,7 +1379,24 @@ export class FontMetricsAuthority {
       return rejectFail(REJECT_REASONS.FONT_SIZE_MISMATCH, `snapshot fontSizePx ${facts.fontSizePx} != binding fontSizePx ${fontSizePx}`, { fontSizePx }, { fontSizePx: facts.fontSizePx });
     }
 
+    let prebuiltOracle = null;
+    let cacheWarnings = [];
     if (isCacheKind || isStaticTableKind) {
+      if (isCacheKind) {
+        const matchedFaceForOracle = boundFace && boundFace.fontHash === (Number(effectiveFontHash) >>> 0) && boundFace.faceIndex === faceIndex
+          ? boundFace
+          : this._findMatchingFace(effectiveFontHash, faceIndex);
+        const bytesForOracle = fontBytesCopy || (matchedFaceForOracle ? matchedFaceForOracle.fontBytes : null);
+        prebuiltOracle = this._makeAuthoritativeFontShaperOracle(bytesForOracle, effectiveFontHash, faceIndex, fontSizePx);
+        if (!prebuiltOracle) {
+          return rejectFail(
+            REJECT_REASONS.CACHE_PROVENANCE_UNVERIFIED,
+            'prebuilt AdvanceCache binding contract requires fontBytes (or an already-bound matching live font face with fontBytes) so all advances and kerning come from an authoritative FontShaper; cache contents are never trusted as a dynamic metrics source',
+            { fontBytes: 'required for authoritative FontShaper oracle' },
+            { fontBytes: false },
+          );
+        }
+      }
       const cacheCheck = this._validatePrebuiltCachePayload(payload, {
         fontHash: effectiveFontHash,
         faceIndex,
@@ -1319,12 +1404,15 @@ export class FontMetricsAuthority {
         letterSpacingPx,
         fontKerning,
         metricAlgoVersion,
-        fontBytes: fontBytesCopy,
+        fontBytes: fontBytesCopy || (prebuiltOracle && fontBytesCopy) || undefined,
         expectedOptionFontHash: optFontHash,
         fontKeyId: mergedOpts.fontKeyId,
         staticTableOnly: isStaticTableKind,
+        // Pass the bound oracle shaper so validation and runtime use the exact same verified face/size.
+        oracleShaper: prebuiltOracle ? prebuiltOracle.shaper : undefined,
       });
       if (!cacheCheck.ok) return { ...cacheCheck, sourceKind: normSourceKind };
+      cacheWarnings = cacheCheck.warnings || [];
     }
 
     if (normSourceKind === 'fbm1-snapshot' && boundFontHash === undefined && snapFontHash === null) {
@@ -1453,35 +1541,23 @@ export class FontMetricsAuthority {
       retired: false,
       fontFaceDigest: fontFingerprint,
       glyph0AdvancePx: norm.table.glyph0AdvancePx,
+      _authorityOracle: prebuiltOracle,
+      _rawKernLookup: norm.rawKernOf || norm.kernOf,
+      _hasRawKernPairs: Boolean(norm.hasKernPairs),
+      _fontBytesVerified: fontBytesCopy || null,
+      warnings: cacheWarnings,
       stats: { baseAdvanceComputes: 0, kernComputes: 0 },
       advanceCache: null,
       advanceProvider: null,
     };
 
     const rawBase = norm.rawBaseAdvanceOf || norm.baseAdvanceOf;
-    const verifiedSnapshotValues = new Map();
-    const liveFaceOracle = faceMatch || boundFace;
     const baseCompute = (cp) => {
       if (binding.retired) return undefined;
       binding.stats.baseAdvanceComputes += 1;
-      let v;
-      if (isCacheKind) {
-        if (verifiedSnapshotValues.has(cp)) {
-          v = verifiedSnapshotValues.get(cp);
-        } else {
-          v = rawBase(cp);
-          if (v !== undefined && v !== null && Number.isFinite(v)) {
-            const oracle = liveFaceOracle ? this._ensureFaceOpened(liveFaceOracle, fontSizePx) : null;
-            if (oracle) {
-              const expectedOracle = oracle.getAdvance(cp);
-              if (typeof expectedOracle === 'number' && Number.isFinite(expectedOracle)) v = expectedOracle;
-            }
-            verifiedSnapshotValues.set(cp, v);
-          }
-        }
-      } else {
-        v = rawBase(cp);
-      }
+      // For prebuilt AdvanceCache sources, the external cache is only a pre-binding check artifact:
+      // all bound metrics come from the authoritative FontShaper oracle.
+      const v = prebuiltOracle ? prebuiltOracle.getBaseAdvance(cp) : rawBase(cp);
       if (v === undefined || v === null || !Number.isFinite(v)) {
         if (binding.defaultMissingGlyphPolicy === 'glyph0' && Number.isFinite(binding.glyph0AdvancePx)) return Math.fround(binding.glyph0AdvancePx);
         return undefined;
@@ -1491,7 +1567,7 @@ export class FontMetricsAuthority {
     const kernCompute = (left, right) => {
       if (binding.retired || !kerningEnabledFromMode(binding.fontKerning)) return 0;
       binding.stats.kernComputes += 1;
-      const v = norm.kernOf(left, right);
+      const v = prebuiltOracle ? prebuiltOracle.getKerning(left, right) : (norm.rawKernOf ? norm.rawKernOf(left, right) : norm.kernOf(left, right));
       return Number.isFinite(v) ? Math.fround(v) : 0;
     };
 
@@ -1559,6 +1635,7 @@ export class FontMetricsAuthority {
       advanceProvider: binding.provider,
       binding,
       contextStable: binding.contextStable,
+      warnings: binding.warnings || [],
     };
   }
 
@@ -1609,7 +1686,12 @@ export class FontMetricsAuthority {
     const letterSpacingPx = overrides.letterSpacingPx !== undefined ? overrides.letterSpacingPx : parentBinding.letterSpacingPx;
     const fontKerning = overrides.fontKerning !== undefined ? overrides.fontKerning : parentBinding.fontKerning;
     const metricAlgoVersion = overrides.metricAlgoVersion !== undefined ? overrides.metricAlgoVersion : parentBinding.metricAlgoVersion;
-    if (fontKerning !== parentBinding.fontKerning && !kerningEnabledFromMode(fontKerning) && fontKerning !== 'none') {
+
+    const wantsKern = kerningEnabledFromMode(fontKerning);
+    const hasShaperOracle = Boolean(parentBinding._authorityOracle)
+      || Boolean(parentBinding.face && this._canUseFaceShaperForKern(parentBinding.face));
+    const snapshotHasRawKern = Boolean(parentBinding._hasRawKernPairs && (norm.rawKernOf || norm.kernOf));
+    if (wantsKern && !snapshotHasRawKern && !hasShaperOracle) {
       return null;
     }
 
@@ -1637,7 +1719,7 @@ export class FontMetricsAuthority {
       fontKerning,
       metricAlgoVersion,
       lineHeight: parentBinding.lineHeight,
-      hasKerning: kerningEnabledFromMode(fontKerning),
+      hasKerning: wantsKern,
       retired: false,
       stats: { baseAdvanceComputes: 0, kernComputes: 0 },
       advanceCache: null,
@@ -1645,7 +1727,9 @@ export class FontMetricsAuthority {
       provider: null,
     };
 
-    const rawBase = norm.rawBaseAdvanceOf || norm.baseAdvanceOf;
+    const rawBase = parentBinding._authorityOracle
+      ? (cp) => parentBinding._authorityOracle.getBaseAdvance(cp)
+      : (norm.rawBaseAdvanceOf || norm.baseAdvanceOf);
     const baseCompute = (cp) => {
       if (binding.retired) return undefined;
       binding.stats.baseAdvanceComputes += 1;
@@ -1656,10 +1740,13 @@ export class FontMetricsAuthority {
       }
       return Math.fround(v);
     };
+    const kernLookup = parentBinding._authorityOracle
+      ? (l, r) => parentBinding._authorityOracle.getKerning(l, r)
+      : (snapshotHasRawKern ? (norm.rawKernOf || norm.kernOf) : null);
     const kernCompute = (left, right) => {
-      if (binding.retired || !kerningEnabledFromMode(binding.fontKerning)) return 0;
+      if (binding.retired || !kerningEnabledFromMode(binding.fontKerning) || !kernLookup) return 0;
       binding.stats.kernComputes += 1;
-      return Math.fround(norm.kernOf(left, right) || 0);
+      return Math.fround(kernLookup(left, right) || 0);
     };
     const cache = createAdvanceCache({
       fontKeyId: binding.fontKeyId,
@@ -1835,11 +1922,15 @@ export class FontMetricsAuthority {
     return null;
   }
 
+  _canUseFaceShaperForKern(face) {
+    return Boolean(face && !face.retired && (face.fontBytes || face.dedicatedShaper));
+  }
+
   _deriveSnapshotFromSpec(snapActive, spec) {
     if (spec.fontSizePx !== undefined || spec.fontSize !== undefined || spec.letterSpacingPx !== undefined || spec.letterSpacing !== undefined) return null;
     if (spec.fontKerning !== undefined || spec.includeKerning !== undefined || spec.kerning !== undefined) {
       const reqKern = normalizeFontKerningInput(spec, snapActive.fontKerning);
-      if (reqKern !== 'none' && !kerningEnabledFromMode(reqKern) && reqKern !== 'auto') return null;
+      if (reqKern !== 'normal' && reqKern !== 'none' && reqKern !== 'auto') return null;
       return this._deriveSnapshotBinding(snapActive, { fontKerning: reqKern });
     }
     return null;
@@ -2739,11 +2830,18 @@ export class FontMetricsAuthority {
     const glyphWidthScale = Number(opts.glyphWidthScale !== undefined ? opts.glyphWidthScale : (fontSpec.glyphWidthScale !== undefined ? fontSpec.glyphWidthScale : 1)) || 1;
 
     const sizeBucketExplicit = opts.sizeBucketPx !== undefined ? opts.sizeBucketPx : (fontSpec.sizeBucketPx !== undefined ? fontSpec.sizeBucketPx : undefined);
+    const kernSpecForProvider = opts.fontKerning !== undefined || opts.includeKerning !== undefined
+      ? opts
+      : fontSpec;
+    const providerKerningMode = (kernSpecForProvider.fontKerning !== undefined || kernSpecForProvider.includeKerning !== undefined || kernSpecForProvider.kerning !== undefined)
+      ? normalizeFontKerningInput(kernSpecForProvider, binding.fontKerning)
+      : binding.fontKerning;
     const provider = {
       fontKeyId: binding.fontKeyId,
       defaultFontKeyId: binding.fontKeyId,
       advancesIncludeLetterSpacing: false,
-      hasKerning: kerningEnabledFromMode(binding.fontKerning),
+      fontKerning: providerKerningMode,
+      hasKerning: kerningEnabledFromMode(providerKerningMode),
       bearingByCp: new Map(),
       defaultBearingX: bearingXDefault,
       resolveBaseAdvance: function resolveBaseAdvance(fontKeyId, cp) {
@@ -2756,9 +2854,11 @@ export class FontMetricsAuthority {
         return binding.getBaseAdvance(b !== undefined ? b : a);
       },
       getKerning: function getKerning(left, right) {
+        if (!kerningEnabledFromMode(providerKerningMode)) return 0;
         return binding.getKern(left, right);
       },
       kern: function kern(left, right) {
+        if (!kerningEnabledFromMode(providerKerningMode)) return 0;
         return binding.getKern(left, right);
       },
       sizeBucketOf: (sizePx) => (glyphTable && typeof glyphTable.sizeBucketOf === 'function' ? glyphTable.sizeBucketOf(sizePx) : 0),
@@ -2814,10 +2914,15 @@ export class FontMetricsAuthority {
   }
 
   createSlotPacker(options = {}) {
-    const { binding, error } = this._resolveBindingForRequest(options.fontSpec || options, { fontSpecMustMatch: false });
-    if (!binding) throw new FontAuthorityError('createSlotPacker: no bound font source', error ? error.reasonCode : REJECT_REASONS.FONT_NOT_BOUND);
-
     const baseOptions = { ...options };
+    const baseKernInput = {};
+    for (const key of ['fontKerning', 'includeKerning', 'kerning']) {
+      if (baseOptions[key] !== undefined) baseKernInput[key] = baseOptions[key];
+    }
+    const hasBaseKernInput = Object.keys(baseKernInput).length > 0;
+    const { binding, error } = this._resolveBindingForRequest(options.fontSpec || options, { fontSpecMustMatch: false });
+    if (!binding) throw new FontAuthorityError('createSlotPacker: no matching bound font source', error ? error.reasonCode : REJECT_REASONS.FONT_NOT_BOUND);
+
     const authority = this;
     let innerGeneration = -1;
     let innerFontHash = -1;
@@ -2825,49 +2930,81 @@ export class FontMetricsAuthority {
     let innerFontSizePx = binding.fontSizePx;
     let innerLetterSpacingPx = binding.letterSpacingPx;
     let innerFontKeyId = binding.fontKeyId;
+    let innerFontKerning = binding.fontKerning;
     let inner = null;
 
     const resolveCurrentTargetBinding = (callOpts = {}) => {
-      const lookupSpec = { ...(baseOptions.fontSpec || baseOptions) };
-      if (lookupSpec.fontKeyId === undefined && lookupSpec.fontKey === undefined && lookupSpec.fontFamily === undefined) {
-        if (binding.fontKey !== undefined) lookupSpec.fontKey = binding.fontKey;
+      const callKernInput = {};
+      for (const key of ['fontKerning', 'includeKerning', 'kerning']) {
+        if (callOpts[key] !== undefined) callKernInput[key] = callOpts[key];
       }
-      if (callOpts.fontSizePx !== undefined) lookupSpec.fontSizePx = callOpts.fontSizePx;
-      if (callOpts.fontKerning !== undefined) lookupSpec.fontKerning = callOpts.fontKerning;
-      const resolved = authority._resolveBindingForRequest(lookupSpec, { fontSpecMustMatch: false });
-      if (resolved.binding) return resolved.binding;
-      if (binding.face) {
-        const created = authority._resolveOrCreateFaceBinding(authority._activeFace || binding.face, {
-          fontSizePx: callOpts.fontSizePx || innerFontSizePx,
-          letterSpacing: innerLetterSpacingPx,
-          fontKerning: innerFontKerningFor(binding),
+      const effectiveKernInput = Object.keys(callKernInput).length > 0 ? callKernInput : baseKernInput;
+      const effectiveKern = Object.keys(effectiveKernInput).length > 0
+        ? normalizeFontKerningInput(effectiveKernInput, binding.fontKerning)
+        : binding.fontKerning;
+
+      // Prefer resolving within the current active face/source context so cross-font swaps follow _activeFace.
+      const activeNow = authority._activeBinding && !authority._activeBinding.retired ? authority._activeBinding : null;
+      const contextAnchor = activeNow && (activeNow.fontKeyId === binding.fontKeyId || activeNow.fontHash === binding.fontHash || activeNow.face) ? activeNow : binding;
+
+      if (contextAnchor.face && !contextAnchor.face.retired) {
+        const resolved = authority._resolveOrCreateFaceBinding(authority._activeFace || contextAnchor.face, {
+          fontSizePx: callOpts.fontSizePx !== undefined ? Number(callOpts.fontSizePx) : (Object.keys(callKernInput).length > 0 || !activeNow ? contextAnchor.fontSizePx : innerFontSizePx),
+          letterSpacingPx: callOpts.letterSpacingPx !== undefined ? Number(callOpts.letterSpacingPx) : contextAnchor.letterSpacingPx,
+          fontKerning: effectiveKern,
           makeActive: false,
         });
-        if (created && created.authorityId) return created;
+        if (resolved && resolved.authorityId && resolved.fontKerning === effectiveKern) return resolved;
+        return null;
       }
-      return authority._activeBinding && !authority._activeBinding.retired ? authority._activeBinding : null;
-    };
 
-    const innerFontKerningFor = (b) => (b && b.fontKerning !== undefined ? b.fontKerning : innerFontKerningForDefault());
-    const innerFontKerningForDefault = () => baseOptions.fontKerning || authority.defaultFontKerning || 'auto';
+      if (contextAnchor.normalizedSnapshot) {
+        if (contextAnchor.fontKerning === effectiveKern) {
+          const derived = contextAnchor.fontSizePx === (callOpts.fontSizePx !== undefined ? Number(callOpts.fontSizePx) : contextAnchor.fontSizePx)
+            ? contextAnchor
+            : null;
+          if (derived) return derived;
+        }
+        const derived = authority._deriveSnapshotBinding(contextAnchor, {
+          fontSizePx: callOpts.fontSizePx !== undefined ? Number(callOpts.fontSizePx) : contextAnchor.fontSizePx,
+          fontKerning: effectiveKern,
+        });
+        if (derived && derived.fontKerning === effectiveKern) return derived;
+        return null;
+      }
+
+      const lookupSpec = { ...(baseOptions.fontSpec || {}) };
+      for (const key of ['fontKeyId', 'fontKey', 'fontFamily']) {
+        if (callOpts[key] !== undefined) lookupSpec[key] = callOpts[key];
+      }
+      lookupSpec.fontKerning = effectiveKern;
+      const resolved = authority._resolveBindingForRequest(lookupSpec, { fontSpecMustMatch: false });
+      if (resolved.binding && resolved.binding.fontKerning === effectiveKern) return resolved.binding;
+      return null;
+    };
 
     const ensureInner = (callOpts = {}) => {
       authority._syncControllerState();
       const targetBinding = resolveCurrentTargetBinding(callOpts);
-      if (!targetBinding) throw new FontAuthorityError('createSlotPacker: no live authority binding available', REJECT_REASONS.FONT_NOT_BOUND);
-      const desiredSize = callOpts.fontSizePx !== undefined ? Number(callOpts.fontSizePx) : targetBinding.fontSizePx;
-      const desiredLs = callOpts.letterSpacingPx !== undefined ? Number(callOpts.letterSpacingPx) : targetBinding.letterSpacingPx;
-      const desiredFk = callOpts.fontKeyId !== undefined ? callOpts.fontKeyId : targetBinding.fontKeyId;
+      if (!targetBinding) {
+        throw new FontAuthorityError('createSlotPacker: cannot resolve a matching font binding for requested fontKerning/size context', REJECT_REASONS.FONT_KERNING_MISMATCH);
+      }
+      const desiredSize = targetBinding.fontSizePx;
+      const desiredLs = targetBinding.letterSpacingPx;
+      const desiredFk = targetBinding.fontKeyId;
+      const desiredKern = targetBinding.fontKerning;
       const needRebuild = !inner
         || innerGeneration !== authority._generation
         || innerFontHash !== targetBinding.fontHash
         || innerMetricsRev !== authority._controller.metricsRev
         || innerFontSizePx !== desiredSize
         || innerLetterSpacingPx !== desiredLs
-        || innerFontKeyId !== desiredFk;
+        || innerFontKeyId !== desiredFk
+        || innerFontKerning !== desiredKern;
 
       if (needRebuild) {
-        const glyphProvider = authority._createM53GlyphProvider(targetBinding, {}, baseOptions, { text: '' });
+        // Build glyphProvider bound to this exact binding; explicitly gate kern by desiredKern as well.
+        const glyphProvider = authority._createM53GlyphProvider(targetBinding, {}, { ...baseOptions, fontKerning: desiredKern }, { text: '' });
         const effectiveTarget = (callOpts.target || callOpts.targetF32 || baseOptions.target || baseOptions.pool || (inner && inner.f32)) || undefined;
         inner = createTextSlotPacker({
           ...baseOptions,
@@ -2876,7 +3013,7 @@ export class FontMetricsAuthority {
           fontKeyId: desiredFk,
           fontSizePx: desiredSize,
           letterSpacingPx: desiredLs,
-          fontKerning: targetBinding.fontKerning,
+          fontKerning: desiredKern,
           lineHeightPx: callOpts.lineHeightPx !== undefined ? Number(callOpts.lineHeightPx) : (baseOptions.lineHeightPx !== undefined ? baseOptions.lineHeightPx : (baseOptions.lineHeight !== undefined ? baseOptions.lineHeight : targetBinding.lineHeight)),
         });
         innerGeneration = authority._generation;
@@ -2885,6 +3022,7 @@ export class FontMetricsAuthority {
         innerFontSizePx = desiredSize;
         innerLetterSpacingPx = desiredLs;
         innerFontKeyId = desiredFk;
+        innerFontKerning = desiredKern;
       }
       return inner;
     };
@@ -2899,10 +3037,14 @@ export class FontMetricsAuthority {
       get _localFloatOffset() { return ensureInner()._localFloatOffset; },
       get _localByteOffset() { return ensureInner()._localByteOffset; },
       update(text, callOpts = {}) {
-        return ensureInner(callOpts).update(text, callOpts);
+        const safeOpts = { ...callOpts };
+        delete safeOpts.fontKerning;
+        return ensureInner(callOpts).update(text, safeOpts);
       },
       updateViaSlotOps(text, callOpts = {}) {
-        return ensureInner(callOpts).updateViaSlotOps(text, callOpts);
+        const safeOpts = { ...callOpts };
+        delete safeOpts.fontKerning;
+        return ensureInner(callOpts).updateViaSlotOps(text, safeOpts);
       },
       bindTarget(targetInput, poolByteOffset) {
         const p = ensureInner();
@@ -2969,13 +3111,15 @@ export class FontMetricsAuthority {
     for (const binding of this._bindings.values()) {
       if (binding.advanceCache && typeof binding.advanceCache.clear === 'function') binding.advanceCache.clear();
       binding.retired = true;
+      binding._authorityOracle = null;
+      binding._fontBytesVerified = null;
     }
+    this._snapshots.clear();
     this._bindings.clear();
     this._bindingsByFontKeyId.clear();
     this._faces.clear();
     this._facesByKey.clear();
     this._facesByFontKeyId.clear();
-    this._snapshots.clear();
     this._activeBinding = null;
     this._activeFace = null;
     this._sharedShaper = null;
@@ -3019,6 +3163,17 @@ function normalizeBindingVerticalMetrics(metrics, fontSizePx, lineHeightOverride
   };
 }
 
+// Prebuilt AdvanceCache binding contract (registerSnapshot / bindFontFace):
+// - A prebuilt AdvanceCache is NEVER trusted as a dynamic advance/kerning source after binding.
+// - Callers MUST provide the corresponding SFNT fontBytes (or an already-bound matching live font face that
+//   holds fontBytes) and the cache must carry its own intrinsic fontHash matching that fontBytes FNV-1a32.
+//   Bindings compute every base advance and kern pair from an authoritative FontShaper opened on those bytes.
+// - Pre-binding validation compares prewarmed entries and sampled code points against FontShaper; mismatches
+//   reject with CACHE_PROVENANCE_UNVERIFIED. External kern discrepancies are logged in warnings and ignored
+//   because kern is also computed by the authority's FontShaper.
+// - contextStable resolution: an explicit false on cache or options rejects (CONTEXT_UNSTABLE); otherwise
+//   an explicit true on cache or options.contextStable confirms stability; when neither is provided it defaults
+//   to unverified (false) and is rejected unless options.contextStable === true is passed.
 export function createFontMetricsAuthority(options = {}) {
   return new FontMetricsAuthority(options);
 }

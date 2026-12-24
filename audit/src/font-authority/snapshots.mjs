@@ -522,9 +522,25 @@ export function normalizeSnapshot(input, kindHint = undefined) {
         },
         baseAdvanceOf: (cp) => lookupBsearchU32(keys, advs, cp),
         rawBaseAdvanceOf: (cp) => lookupBsearchU32(keys, advs, cp),
+        hasKernPairs: kernL.length > 0,
+        rawKernOf: (l, r) => {
+          if (kernL.length === 0) return 0;
+          const n = kernL.length;
+          let lo = 0;
+          let hi = n - 1;
+          while (lo <= hi) {
+            const mid = (lo + hi) >>> 1;
+            if (kernL[mid] < l) lo = mid + 1;
+            else if (kernL[mid] > l) hi = mid - 1;
+            else if (kernR[mid] < r) lo = mid + 1;
+            else if (kernR[mid] > r) hi = mid - 1;
+            else return kernV[mid];
+          }
+          return 0;
+        },
         kernOf: (l, r) => {
           if (!kerningEnabledFromMode(fontKerning)) return 0;
-          if (table.kernCount === 0 || kernL.length === 0) return 0;
+          if (kernL.length === 0) return 0;
           const n = kernL.length;
           let lo = 0;
           let hi = n - 1;
@@ -616,6 +632,8 @@ export function normalizeSnapshot(input, kindHint = undefined) {
         bakedLetterSpacingPx: letterSpacingBasisPx,
         baseAdvanceOf: (cp) => lookupRunAdvance(runs, cp),
         rawBaseAdvanceOf: (cp) => lookupRunAdvance(runs, cp),
+        hasKernPairs: kernPairs.length > 0,
+        rawKernOf: (l, r) => kernMap.get(l * CODE_POINT_RADIX + r) || 0,
         kernOf: (l, r) => {
           if (!kerningEnabledFromMode(fontKerning)) return 0;
           return kernMap.get(l * CODE_POINT_RADIX + r) || 0;
@@ -672,6 +690,12 @@ export function normalizeSnapshot(input, kindHint = undefined) {
         bakedLetterSpacingPx: Number(meta.letterSpacingPx || 0),
         baseAdvanceOf,
         rawBaseAdvanceOf: baseAdvanceOf,
+        hasKernPairs: Boolean(input.hasKerning),
+        rawKernOf: (l, r) => {
+          if (typeof input.kernOf === 'function') return input.kernOf(l, r) || 0;
+          if (typeof input.getKerning === 'function') return input.getKerning(defaultFontKeyId, l, r) || 0;
+          return 0;
+        },
         kernOf: (l, r) => {
           if (!kerningEnabledFromMode(fontKerning)) return 0;
           if (typeof input.kernOf === 'function') return input.kernOf(l, r) || 0;
@@ -692,7 +716,7 @@ export function normalizeSnapshot(input, kindHint = undefined) {
           hasKerning: Boolean(input.hasKerning),
           unitsPerEm: Number(meta.unitsPerEm || 0),
           metrics: meta.metrics || {},
-          contextStable: meta.contextStable !== undefined ? Boolean(meta.contextStable) : isStaticTable,
+          contextStable: meta.contextStable !== undefined ? Boolean(meta.contextStable) : (isStaticTable ? true : undefined),
           contextStabilitySource: meta.contextStable ? 'bound-authority' : (isStaticTable ? 'static-advance-table' : 'unverified-advance-cache'),
           prebakedVerified: Boolean(meta.prebakedVerified),
           generationSource: meta.generationSource,
