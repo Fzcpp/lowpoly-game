@@ -6,9 +6,9 @@
     "m0aSchema": "m0a-static-1",
     "m0aGeneratedAt": "2026-12-24",
     "sourceReportRel": "../audit/reports/m0a/m0a-results.json",
-    "sourceResultSha256": "06d13739b8f34abaa60de7290542baf0edd05982d42ad9d059793265c15d513a",
+    "sourceResultSha256": "4c6826c74be1dad802fbb103591b97f563da55b96b9730d529f4e88326c040ab",
     "sourceReportMdRel": "../audit/reports/m0a/M0A-REPORT.md",
-    "sourceReportMdSha256": "f001dba5ddc184709753909fbcfe0bb6fc7c302e336baf65529a8386c07a9916",
+    "sourceReportMdSha256": "1cf9511fe7d3f6ba3fc653ef5ad770ab520426567f5feee258557119a61a4340",
     "typoraBaselineRel": "../audit/typora-baseline.json",
     "typoraBaselineCommit": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
     "auditCommit": null
@@ -12096,8 +12096,8 @@
       }
     ],
     "raw": {
-      "md": "data/raw/M0A-REPORT.md?v=f001dba5dd",
-      "json": "data/raw/m0a-results.json?v=06d13739b8"
+      "md": "data/raw/M0A-REPORT.md?v=1cf9511fe7",
+      "json": "data/raw/m0a-results.json?v=4c6826c74b"
     }
   },
   "experiments": []

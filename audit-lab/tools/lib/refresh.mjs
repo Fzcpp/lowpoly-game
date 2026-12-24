@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { buildReport, validateM0aResults } from "./report.mjs";
+import { normalizeTextToLf } from "./util.mjs";
 
 export const HELP_TEXT = [
   "audit-lab 数据刷新（纯 Node 内置模块，零依赖，不联网、不启浏览器）",
@@ -79,8 +80,9 @@ export function loadM0aSources(auditRoot) {
     throw new Error("找不到 typora 基线清单：" + baselinePath + "；无法读取 typoraBaselineCommit");
   }
 
-  const jsonBytes = readFileSync(reportJsonPath);
-  const mdBytes = readFileSync(reportMdPath);
+  // 文本源统一规范化为 LF 后再求 sha256 / 生成 ?v= / 写出 raw，保证 Windows 与 Linux 检出字节一致。
+  const jsonBytes = Buffer.from(normalizeTextToLf(readFileSync(reportJsonPath)), "utf8");
+  const mdBytes = Buffer.from(normalizeTextToLf(readFileSync(reportMdPath)), "utf8");
   let results;
   try {
     results = JSON.parse(jsonBytes.toString("utf8"));
@@ -89,7 +91,7 @@ export function loadM0aSources(auditRoot) {
   }
   let baseline;
   try {
-    baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
+    baseline = JSON.parse(normalizeTextToLf(readFileSync(baselinePath)));
   } catch (error) {
     throw new Error("typora-baseline.json 不是合法 JSON：" + baselinePath + "（" + error.message + "）");
   }

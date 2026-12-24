@@ -37,8 +37,8 @@ npm test
 
 1. 解析 audit 根：`--audit-root` > `AUDIT_ROOT` > `path.resolve(<audit-lab>, "..", "audit")`。
 2. 校验 `reports/m0a/m0a-results.json` 存在、合法且 `schemaVersion === "m0a-static-1"`、`games` 为 4 款并检查关键字段；读取 `reports/m0a/M0A-REPORT.md` 与 `typora-baseline.json`。缺文件 / 损坏 JSON / 字段不符都会给出明确中文报错并非零退出。
-3. 清空重建 `data/`：原样复制两份源报告到 `data/raw/`，生成规范化 `data/report.json`（`schemaVersion: "audit-lab-1"`，字段契约见 [`DATA-CONTRACT.md`](DATA-CONTRACT.md)）。
-4. 输出字节确定性：不写入运行期时间、随机数或机器绝对路径；连续两次运行逐字节一致。
+3. 清空重建 `data/`：将两份源报告按 LF 规范化（`\r\n` / `\r` → `\n`）后写入 `data/raw/`，生成规范化 `data/report.json`（`schemaVersion: "audit-lab-1"`，字段契约见 [`DATA-CONTRACT.md`](DATA-CONTRACT.md)）；源哈希与 `?v=` 均基于 LF 规范字节，`.gitattributes` 统一 `eol=lf`。
+4. 输出字节确定性：不写入运行期时间、随机数或机器绝对路径；连续两次运行逐字节一致，Windows 与 Linux（LF 检出）结果相同。
 
 ### build 做了什么
 

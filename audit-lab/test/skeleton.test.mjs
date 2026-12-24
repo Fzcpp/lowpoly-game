@@ -75,11 +75,20 @@ test(".gitignore：忽略依赖与构建产物，data/ 与 tools/ 不被忽略",
   assert.equal(lines.includes("tools/") || lines.includes("tools"), false);
 });
 
+test(".gitattributes：统一 LF（text=auto eol=lf）与二进制规则", () => {
+  const text = read(".gitattributes");
+  const lines = text.split(/\r?\n/).map((line) => line.trim());
+  assert.ok(lines.includes("* text=auto eol=lf"), "必须声明 * text=auto eol=lf");
+  assert.ok(lines.includes("*.png binary"), "必须声明 *.png binary");
+  assert.equal(text.includes("\r"), false, ".gitattributes 自身应为 LF");
+});
+
 test("文档与已生成数据齐全，docs 覆盖关键约定", () => {
   for (const relative of [
     "README.md",
     "AGENTS.md",
     "DATA-CONTRACT.md",
+    ".gitattributes",
     "cover.js",
     "tools/refresh.mjs",
     "tools/build.mjs",
@@ -104,7 +113,7 @@ test("文档与已生成数据齐全，docs 覆盖关键约定", () => {
   }
 
   const contract = read("DATA-CONTRACT.md");
-  for (const keyword of ["audit-lab-1", "m0a", "phases", "experiments", "source", "raw", "M0b"]) {
+  for (const keyword of ["audit-lab-1", "m0a", "phases", "experiments", "source", "raw", "M0b", "LF", "normalizeTextToLf", ".gitattributes"]) {
     assert.ok(contract.includes(keyword), "DATA-CONTRACT.md 应定义：" + keyword);
   }
 });

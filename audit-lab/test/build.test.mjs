@@ -31,6 +31,7 @@ function addUi(dir, { withCss = true, withJs = true } = {}) {
       "<meta charset=\"utf-8\">",
       "<link rel=\"stylesheet\" href=\"app.css?v=stale\">",
       "<script src=\"app.js?v=1\" defer></script>",
+      "<script src=\"vendor-app.js?v=old\" defer></script>",
       "<script src=\"cover.js?v=0\" defer></script>",
       "</head><body>audit-lab</body></html>",
       ""
@@ -105,6 +106,8 @@ test("完整构建：复制静态文件与 data/，按内容哈希重写 ?v=，�
     assert.equal(html.includes("?v=stale"), false);
     assert.equal(html.includes("app.js?v=1"), false);
     assert.equal(html.includes("cover.js?v=0"), false);
+    assert.ok(html.includes("vendor-app.js?v=old"), "vendor-app.js 不应被 app.js 的 ?v= 规则部分命中改写");
+    assert.equal(html.includes("vendor-app.js?v=" + sha10(path.join(dir, "app.js"))), false);
 
     for (const file of ["index.html", "app.css", "app.js", "cover.js", "cover.svg"]) {
       assert.ok(existsSync(path.join(site, file)), "site/" + file + " 应存在");

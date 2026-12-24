@@ -14,7 +14,8 @@ data/
 
 - `data/` 由 `npm run refresh` 全量重建（先清空再写入）；**不要手改**，改收集器后重跑。
 - `data/`（含 `data/raw/`）必须提交入库；`site/data/` 由 `npm run build` 从 `data/` 递归复制。
-- 后续阶段的原始报告同样以「原样副本」存放在 `data/raw/`，文件名保持稳定并在 `report.json` 中以相对指针引用。
+- 后续阶段的原始报告同样以「原样副本」存放在 `data/raw/`（文本按 LF 规范化，见 §3），文件名保持稳定并在 `report.json` 中以相对指针引用。
+- 仓库内 `audit-lab/.gitattributes` 声明 `* text=auto eol=lf`（二进制 `*.png binary`），确保 Windows 与 Linux 检出后的工作区与 blob 都是 LF，与 `data/raw/` 的规范字节一致。
 
 ## 2. 顶层结构
 
@@ -51,14 +52,16 @@ data/
 | `m0aSchema` | string | 源报告 `schemaVersion`，必须为 `"m0a-static-1"` |
 | `m0aGeneratedAt` | string | 源报告 `generatedAt`（`YYYY-MM-DD`） |
 | `sourceReportRel` | string | 相对标签，固定 `"../audit/reports/m0a/m0a-results.json"`（不写机器绝对路径） |
-| `sourceResultSha256` | string | 源 `m0a-results.json` 字节的 sha256（64 位十六进制） |
+| `sourceResultSha256` | string | 源 `m0a-results.json` **按 LF 规范化后**字节的 sha256（64 位十六进制） |
 | `sourceReportMdRel` | string | 相对标签，固定 `"../audit/reports/m0a/M0A-REPORT.md"` |
-| `sourceReportMdSha256` | string | 源 `M0A-REPORT.md` 字节的 sha256 |
+| `sourceReportMdSha256` | string | 源 `M0A-REPORT.md` **按 LF 规范化后**字节的 sha256 |
 | `typoraBaselineRel` | string | 相对标签，固定 `"../audit/typora-baseline.json"` |
 | `typoraBaselineCommit` | string | 读自 `../audit/typora-baseline.json` 的 `commit`（40 位 sha） |
 | `auditCommit` | string \| null | audit 独立仓 commit；当前检出无独立 commit 元数据，固定 `null`（保证跨环境字节确定；源数据版本由 `sourceResultSha256` 锁定） |
 
 约束：`source` 中所有路径必须是相对标签；`report.json` 不得出现 `D:/…`、`C:\…` 等机器绝对路径，也不得出现运行期时间戳或随机数。
+
+**规范字节（LF）**：`refresh` 读取文本源（`m0a-results.json`、`M0A-REPORT.md`、`typora-baseline.json`）后，统一先做 `\r\n` 与孤立 `\r` → `\n` 的 LF 规范化（实现见 `tools/lib/util.mjs` 的 `normalizeTextToLf`）。`sourceResultSha256`、`sourceReportMdSha256`、`raw` 指针中的 `?v=`（sha256 前 10 位）以及写入 `data/raw/` 的文件字节全部基于这份 LF 规范字节；`data/report.json` 与 `data/raw/*` 一律为 UTF-8 + LF，不含 `\r`。仓库 `audit-lab/.gitattributes` 声明 `* text=auto eol=lf`（`*.png binary`），因此 Windows（`core.autocrlf=true`）与 Linux 检出的工作区与 blob 字节一致，`npm run refresh` 在任意平台产出逐字节相同的结果。
 
 ## 4. `phases`（阶段数组）
 
@@ -114,8 +117,9 @@ M0a 当前为 `done`（4 游戏 / 47 赋值点 / 45 模板组 / 统一门 `conti
 ### `m0a.raw` 指针约定
 
 - 格式：`data/raw/<文件名>?v=<文件内容 sha256 前 10 位>`，相对 `site/` 根（以及 `audit-lab/` 根）可用。
-- `m0a.raw.md` → `data/raw/M0A-REPORT.md?v=<md sha10>`；`m0a.raw.json` → `data/raw/m0a-results.json?v=<json sha10>`。
-- `npm run refresh` 原样复制两份文件到 `data/raw/`；`npm run build` 递归复制 `data/` 到 `site/data/`，并校验所有 `raw` 指针在 `site/` 下存在，缺失则报错。
+- 「文件内容」指 LF 规范化后的 `data/raw/` 文件字节（与 `source.*Sha256` 一致）。
+- `m0a.raw.md` → `data/raw/M0A-REPORT.md?v=<md LF sha10>`；`m0a.raw.json` → `data/raw/m0a-results.json?v=<json LF sha10>`。
+- `npm run refresh` 将两份源报告按 LF 规范化后原样写入 `data/raw/`；`npm run build` 递归复制 `data/` 到 `site/data/`，并校验所有 `raw` 指针在 `site/` 下存在，缺失则报错。
 
 ## 6. 后续扩展约定（M0b / M1 / M2 / M3）
 
@@ -156,9 +160,9 @@ M0a 当前为 `done`（4 游戏 / 47 赋值点 / 45 模板组 / 统一门 `conti
 - 只有删除 / 重命名既有必填字段或改变既有字段语义时才递增到 `"audit-lab-2"`，并同步更新 `tools/lib/report.mjs`、本契约与测试。
 - `raw` 文件只增不改：需要更新报告时用新文件名或重跑 `refresh` 重新计算 `?v=`，保证浏览器不会复用旧缓存。
 
-## 7. 确定性、校验与测试
+## 7. 确定性、跨平台 LF 与校验
 
-- **确定性**：`data/report.json` 序列化为 2 空格缩进 + 换行；不写运行期时间、随机数、机器绝对路径；`source` 只用相对标签；`data/` 每次重建，连续两次 `npm run refresh` 的 `report.json` 必须逐字节一致（测试覆盖）。
+- **规范字节 = LF**：文本源读取后先按 `\r\n?` → `\n` 规范化（`normalizeTextToLf`），sha256、`?v=` 与写出的 `data/raw/*` 全部使用 LF 规范字节；`data/report.json` 序列化为 2 空格缩进 + 换行结尾的 LF；`data/**`、`tools/**`、`test/**` 等文本统一 LF，由 `audit-lab/.gitattributes`（`* text=auto eol=lf`）保证 Windows / Linux 检出后工作区与 blob 字节一致。`report.json` 不写运行期时间、随机数、机器绝对路径；`source` 只用相对标签；`data/` 每次重建，连续两次 `npm run refresh` 的产物逐字节一致（测试覆盖，并在 LF 规范化临时副本中验证与工作树生成结果逐字节一致）。
 - **刷新校验**：`refresh` 校验 audit 根存在、`reports/m0a/m0a-results.json` 存在、`M0A-REPORT.md` 存在、`typora-baseline.json` 存在且含 `commit`；JSON 非法、`schemaVersion !== "m0a-static-1"`、`games` 不是 4 款、关键字段缺失或口径常量不符均明确中文报错并非零退出。
 - **构建校验**：`build` 校验 `data/report.json` 存在且为合法对象（含 `schemaVersion`）、`m0a.raw` 相对指针存在于 `site/`；缺少 `index.html` / `app.css` / `app.js`（M18 过渡期）仅告警跳过。
-- **测试**：`npm test`（`node --test`）覆盖真实 `../audit` 数据刷新确定性、错误分支、默认 / 环境变量 / CLI 优先级、build 临时夹具（缺报告、哈希重写、递归复制、可选文件缺失、raw 指针校验、CLI 守卫）、骨架文件与源码扫描（无动态代码执行 / 浏览器 API / 第三方导入）。
+- **测试**：`npm test`（`node --test`）覆盖真实 `../audit` 数据刷新确定性（对规范 LF 字节求哈希、已提交 `data/raw/*` 与 `report.json` 无 `\r` 且哈希 / `?v=` 严格一致）、错误分支、默认 / 环境变量 / CLI 优先级、build 临时夹具（缺报告、哈希重写与左边界、递归复制、可选文件缺失、raw 指针校验、CLI 守卫）、骨架文件与源码扫描（无动态代码执行 / 浏览器 API / 第三方导入）。

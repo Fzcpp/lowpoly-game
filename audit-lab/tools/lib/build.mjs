@@ -16,8 +16,8 @@ export function rewriteAssetVersions(html, siteDir) {
     const file = path.join(siteDir, name);
     if (!existsSync(file)) continue;
     const escaped = name.replaceAll(".", "\\.");
-    const pattern = new RegExp("(" + escaped + ")\\?v=[^\"'\\s<>]*", "g");
-    output = output.replace(pattern, "$1?v=" + contentVersion(file));
+    const pattern = new RegExp("(^|[^A-Za-z0-9._-])(" + escaped + ")\\?v=[^\"'\\s<>]*", "g");
+    output = output.replace(pattern, "$1$2?v=" + contentVersion(file));
   }
   return output;
 }

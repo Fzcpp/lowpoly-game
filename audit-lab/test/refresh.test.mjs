@@ -7,12 +7,17 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveAuditRoot } from "../tools/lib/refresh.mjs";
+import { normalizeTextToLf } from "../tools/lib/util.mjs";
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(testDir, "..");
 const realAuditRoot = path.resolve(pkgRoot, "..", "audit");
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
-const normalizedText = (file) => readFileSync(file, "utf8").replaceAll("\r\n", "\n");
+const lfBytes = (data) => Buffer.from(normalizeTextToLf(data), "utf8");
+const EXPECTED_LF_SHA256 = {
+  json: "4c6826c74be1dad802fbb103591b97f563da55b96b9730d529f4e88326c040ab",
+  md: "1cf9511fe7d3f6ba3fc653ef5ad770ab520426567f5feee258557119a61a4340"
+};
 
 function makeTempProject() {
   const dir = mkdtempSync(path.join(os.tmpdir(), "audit-lab-refresh-"));
@@ -79,10 +84,14 @@ test("真实 ../audit：连续两次 refresh 输出字节一致，关键字段�
     const bytes2 = readFileSync(reportPath);
     assert.deepEqual(bytes2, bytes1, "连续两次 refresh 的 report.json 必须逐字节一致");
 
-    const sourceJson = readFileSync(path.join(realAuditRoot, "reports", "m0a", "m0a-results.json"));
-    const sourceMd = readFileSync(path.join(realAuditRoot, "reports", "m0a", "M0A-REPORT.md"));
-    assert.deepEqual(rawJson, sourceJson, "raw JSON 必须是源文件原样副本");
-    assert.deepEqual(rawMd, sourceMd, "raw MD 必须是源文件原样副本");
+    assert.equal(rawJson.toString("utf8").includes("\r"), false, "data/raw/m0a-results.json 必须为 LF，不含 CR");
+    assert.equal(rawMd.toString("utf8").includes("\r"), false, "data/raw/M0A-REPORT.md 必须为 LF，不含 CR");
+    assert.equal(bytes1.toString("utf8").includes("\r"), false, "data/report.json 必须为 LF，不含 CR");
+
+    const sourceJson = lfBytes(readFileSync(path.join(realAuditRoot, "reports", "m0a", "m0a-results.json")));
+    const sourceMd = lfBytes(readFileSync(path.join(realAuditRoot, "reports", "m0a", "M0A-REPORT.md")));
+    assert.deepEqual(rawJson, sourceJson, "raw JSON 必须是源文件按 LF 规范化后的原样副本");
+    assert.deepEqual(rawMd, sourceMd, "raw MD 必须是源文件按 LF 规范化后的原样副本");
 
     const report = JSON.parse(bytes1.toString("utf8"));
     assert.equal(report.schemaVersion, "audit-lab-1");
@@ -121,6 +130,8 @@ test("真实 ../audit：连续两次 refresh 输出字节一致，关键字段�
 
     const jsonSha = sha256(rawJson);
     const mdSha = sha256(rawMd);
+    assert.equal(jsonSha, EXPECTED_LF_SHA256.json, "sourceResultSha256 必须是 LF 规范化源 JSON 的 sha256");
+    assert.equal(mdSha, EXPECTED_LF_SHA256.md, "sourceReportMdSha256 必须是 LF 规范化源 MD 的 sha256");
     assert.equal(report.source.m0aSchema, "m0a-static-1");
     assert.equal(report.source.m0aGeneratedAt, "2026-12-24");
     assert.equal(report.source.sourceReportRel, "../audit/reports/m0a/m0a-results.json");
@@ -151,8 +162,23 @@ test("真实 ../audit：连续两次 refresh 输出字节一致，关键字段�
     assert.equal(text.includes("Projects2027"), false);
     assert.equal(text.includes(realAuditRoot), false);
 
-    const committed = normalizedText(path.join(pkgRoot, "data", "report.json"));
-    assert.equal(normalizedText(reportPath), committed, "仓库内 data/report.json 与当前 ../audit 生成结果不一致，请重新 npm run refresh 并提交");
+    const committedPath = path.join(pkgRoot, "data", "report.json");
+    const committed = readFileSync(committedPath);
+    assert.equal(committed.toString("utf8").includes("\r"), false, "已提交 data/report.json 必须为 LF，不含 CR");
+    assert.deepEqual(bytes1, committed, "仓库内 data/report.json 与当前 ../audit 生成结果不一致，请重新 npm run refresh 并提交");
+
+    const committedRawJson = readFileSync(path.join(pkgRoot, "data", "raw", "m0a-results.json"));
+    const committedRawMd = readFileSync(path.join(pkgRoot, "data", "raw", "M0A-REPORT.md"));
+    assert.equal(committedRawJson.toString("utf8").includes("\r"), false, "已提交 data/raw/m0a-results.json 必须为 LF，不含 CR");
+    assert.equal(committedRawMd.toString("utf8").includes("\r"), false, "已提交 data/raw/M0A-REPORT.md 必须为 LF，不含 CR");
+    assert.deepEqual(rawJson, committedRawJson, "临时刷新产物应与已提交 data/raw/m0a-results.json 一致");
+    assert.deepEqual(rawMd, committedRawMd, "临时刷新产物应与已提交 data/raw/M0A-REPORT.md 一致");
+    assert.equal(sha256(committedRawJson), report.source.sourceResultSha256, "report.sourceResultSha256 应等于已提交 raw JSON 文件字节 sha256");
+    assert.equal(sha256(committedRawMd), report.source.sourceReportMdSha256, "report.sourceReportMdSha256 应等于已提交 raw MD 文件字节 sha256");
+    assert.equal(report.m0a.raw.json, "data/raw/m0a-results.json?v=" + sha256(committedRawJson).slice(0, 10));
+    assert.equal(report.m0a.raw.md, "data/raw/M0A-REPORT.md?v=" + sha256(committedRawMd).slice(0, 10));
+    assert.equal(report.m0a.raw.json, "data/raw/m0a-results.json?v=" + jsonSha.slice(0, 10));
+    assert.equal(report.m0a.raw.md, "data/raw/M0A-REPORT.md?v=" + mdSha.slice(0, 10));
   } finally {
     rmSync(project, { recursive: true, force: true });
   }
@@ -231,16 +257,17 @@ test("默认 ../audit、环境变量 AUDIT_ROOT 与 --audit-root 优先级", () 
 
     const byDefault = runRefresh(project);
     assert.equal(byDefault.status, 0, byDefault.stderr);
-    const committed = normalizedText(path.join(pkgRoot, "data", "report.json"));
-    assert.equal(normalizedText(path.join(project, "data", "report.json")), committed, "默认 ../audit 应解析到同级 audit 目录");
+    const committed = readFileSync(path.join(pkgRoot, "data", "report.json"));
+    assert.equal(committed.toString("utf8").includes("\r"), false, "已提交 data/report.json 必须为 LF");
+    assert.deepEqual(readFileSync(path.join(project, "data", "report.json")), committed, "默认 ../audit 应解析到同级 audit 目录并产出相同 LF 字节");
 
     const viaEnv = runRefresh(project, [], { AUDIT_ROOT: realAuditRoot });
     assert.equal(viaEnv.status, 0, viaEnv.stderr);
-    assert.equal(normalizedText(path.join(project, "data", "report.json")), committed);
+    assert.deepEqual(readFileSync(path.join(project, "data", "report.json")), committed);
 
     const viaCli = runRefresh(project, ["--audit-root", realAuditRoot], { AUDIT_ROOT: path.join(layout, "missing-env-audit") });
     assert.equal(viaCli.status, 0, viaCli.stderr);
-    assert.equal(normalizedText(path.join(project, "data", "report.json")), committed, "--audit-root 应优先于 AUDIT_ROOT");
+    assert.deepEqual(readFileSync(path.join(project, "data", "report.json")), committed, "--audit-root 应优先于 AUDIT_ROOT");
 
     const badEnv = runRefresh(project, [], { AUDIT_ROOT: path.join(layout, "missing-env-audit") });
     assert.notEqual(badEnv.status, 0);
