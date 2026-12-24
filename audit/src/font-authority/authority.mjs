@@ -172,6 +172,65 @@ function mergeExecutionOptions(baseFontSpec, outerSpec = null, options = null) {
   };
 }
 
+function normalizePenRunCallArgs(textOrSpec, maybeFontSpec, maybeOptions) {
+  const isObjCall = isPlainRecord(textOrSpec);
+  const outer = isObjCall ? textOrSpec : null;
+  const text = isObjCall
+    ? (outer.text == null ? '' : String(outer.text))
+    : (textOrSpec == null ? '' : String(textOrSpec));
+
+  const secondIsObj = isPlainRecord(maybeFontSpec);
+  const thirdIsObj = isPlainRecord(maybeOptions);
+
+  const baseFirst = isObjCall
+    ? (isPlainRecord(outer.fontSpec) ? outer.fontSpec : outer)
+    : (secondIsObj ? maybeFontSpec : null);
+
+  const mergedSpec = mergeRequestFontSpec(
+    baseFirst,
+    isObjCall ? outer : null,
+    null,
+  );
+  if (isObjCall && secondIsObj) {
+    for (const key of REQUEST_FONT_SPEC_KEYS) {
+      if (maybeFontSpec[key] !== undefined) mergedSpec[key] = maybeFontSpec[key];
+    }
+  }
+  if (thirdIsObj) {
+    for (const key of REQUEST_FONT_SPEC_KEYS) {
+      if (maybeOptions[key] !== undefined) mergedSpec[key] = maybeOptions[key];
+    }
+  }
+
+  const extraOpts = {
+    ...(isObjCall ? outer : {}),
+    ...(secondIsObj ? maybeFontSpec : {}),
+    ...(thirdIsObj ? maybeOptions : {}),
+  };
+  if (isObjCall && isPlainRecord(outer.fontSpec)) {
+    for (const [k, v] of Object.entries(outer.fontSpec)) {
+      if (extraOpts[k] === undefined) extraOpts[k] = v;
+    }
+  }
+
+  return { text, mergedSpec, extraOpts };
+}
+
+// measureSlotText request-constraint extraction: explicit deps (options) > explicit slot.fontSpec request
+// fields > explicit slot.fontSpec fields on slot itself, but never treats slot's internal cached `letterSpacing`
+// metric (e.g. from toPenRunSpec) as a user letterSpacingPx request unless user asked letterSpacing (not deps override).
+function mergeSlotRequestSpec(slot, deps = {}) {
+  const merged = mergeRequestFontSpec(slot.fontSpec || null, null, null);
+  for (const key of REQUEST_FONT_SPEC_KEYS) {
+    if (key === 'letterSpacing') continue;
+    if (slot[key] !== undefined) merged[key] = slot[key];
+  }
+  for (const key of REQUEST_FONT_SPEC_KEYS) {
+    if (deps[key] !== undefined) merged[key] = deps[key];
+  }
+  return merged;
+}
+
 function mergeByteIntervalsLocal(intervals) {
   if (!intervals || intervals.length === 0) return [];
   const sorted = intervals
@@ -1683,6 +1742,39 @@ export class FontMetricsAuthority {
     this._bindingsByFontKeyId.get(fontKeyId).push(binding);
     this._snapshots.set(snapshotId, binding);
 
+    const prevActiveBinding = this._activeBinding;
+    const switchingFontIdentity = prevActiveBinding
+      && (Number(prevActiveBinding.fontHash) >>> 0) !== (Number(effectiveFontHash) >>> 0);
+
+    if (switchingFontIdentity && mergedOpts.makeActive !== false) {
+      // Switching active font identity via snapshots: keep _activeFace coherent with _activeBinding,
+      // retire stale face/derivation bindings of the previous font, and advance generation so cached
+      // consumers (packers, AdvanceCache) observe the change instead of drawing stale font glyphs.
+      if (this._activeFace && (Number(this._activeFace.fontHash) >>> 0) !== (Number(effectiveFontHash) >>> 0)) {
+        this._activeFace.retired = true;
+        this._activeFace = null;
+      }
+      for (const b of Array.from(this._bindings.values())) {
+        if (b !== binding && (Number(b.fontHash) >>> 0) !== (Number(effectiveFontHash) >>> 0)) {
+          b.retired = true;
+          if (b.advanceCache && typeof b.advanceCache.clear === 'function') b.advanceCache.clear();
+          this._removeBindingFromIndexes(b);
+        }
+      }
+      this._bumpGeneration('active-snapshot-font-changed', {
+        retireAll: false,
+        allowFaceRestore: false,
+      });
+      // Keep the freshly created snapshot binding alive across the generation bump.
+      binding.retired = false;
+      binding.epoch = this._generation;
+      binding.generation = this._generation;
+      if (!this._bindings.has(binding.bindingKey)) this._bindings.set(binding.bindingKey, binding);
+      if (!this._bindingsByFontKeyId.has(fontKeyId)) this._bindingsByFontKeyId.set(fontKeyId, []);
+      if (!this._bindingsByFontKeyId.get(fontKeyId).includes(binding)) this._bindingsByFontKeyId.get(fontKeyId).push(binding);
+      this._autoRestoreFaceOnGenerationChange = false;
+    }
+
     if (mergedOpts.makeActive !== false || !this._activeBinding || this._activeBinding.retired) this._activeBinding = binding;
 
     return {
@@ -1765,6 +1857,11 @@ export class FontMetricsAuthority {
       || Boolean(parentBinding.face && this._canUseFaceShaperForKern(parentBinding.face));
     const snapshotHasRawKern = Boolean(parentBinding._hasRawKernPairs && (norm.rawKernOf || norm.kernOf));
     if (wantsKern && !snapshotHasRawKern && !hasShaperOracle) {
+      return null;
+    }
+    // Snapshot tables are baked at fixed fontSizePx and 0 letterSpacing basis: never re-label them
+    // with a different letterSpacingPx or fontSizePx unless the table actually carries matching values.
+    if (fontSizePx !== parentBinding.fontSizePx || Math.abs(letterSpacingPx - parentBinding.letterSpacingPx) > 1e-6) {
       return null;
     }
 
@@ -1929,7 +2026,17 @@ export class FontMetricsAuthority {
       const candidates = fk !== undefined ? (this._bindingsByFontKeyId.get(fk) || []) : [];
       const match = this._pickMatchingBinding(candidates, spec, opts, fk, null);
       if (match) return { binding: match };
-      if (candidates.length > 0) return { error: this._explainRequestMismatch(candidates, spec, opts) };
+      if (candidates.length > 0) {
+        const anchorCandidate = candidates.find((b) => !b.retired && (!spec.fontKerning || b.fontKerning !== spec.fontKerning)) || candidates[0];
+        if (anchorCandidate && anchorCandidate.normalizedSnapshot) {
+          const derived = this._deriveSnapshotFromSpec(anchorCandidate, spec);
+          if (derived && derived.fontKerning === normalizeFontKerningInput(spec, derived.fontKerning)) {
+            const hardAfter = this._bindingMismatch(derived, { ...spec, fontKerning: undefined, includeKerning: undefined, kerning: undefined }, opts);
+            if (!hardAfter) return { binding: derived };
+          }
+        }
+        return { error: this._explainRequestMismatch(candidates, spec, opts) };
+      }
       return { error: { reasonCode: REJECT_REASONS.FONT_NOT_BOUND } };
     }
 
@@ -2175,23 +2282,11 @@ export class FontMetricsAuthority {
     return pen;
   }
 
-  penRun(textOrSpec, maybeFontSpec = {}, maybeOptions = {}) {
-    if (textOrSpec && typeof textOrSpec === 'object' && typeof textOrSpec !== 'string') {
-      const outer = textOrSpec;
-      const text = outer.text == null ? '' : String(outer.text);
-      const mergedSpec = mergeRequestFontSpec(outer, outer, isPlainRecord(maybeFontSpec) && !isPlainRecord(maybeOptions) ? maybeFontSpec : maybeOptions);
-      const extraOpts = mergeExecutionOptions(outer, outer, isPlainRecord(maybeFontSpec) && !isPlainRecord(maybeOptions) ? maybeFontSpec : maybeOptions);
-      const { binding, error } = this._resolveBindingForRequest(mergedSpec, { ...extraOpts, ...mergedSpec, fontSpecMustMatch: false });
-      if (!binding) return this._penFailureResult(text, mergedSpec, extraOpts, error);
-      return this._runPenForBinding(binding, text, extraOpts);
-    }
-
-    const text = textOrSpec == null ? '' : String(textOrSpec);
-    const mergedSpec = mergeRequestFontSpec(maybeFontSpec, null, maybeOptions);
-    const execOpts = mergeExecutionOptions(maybeFontSpec, null, maybeOptions);
-    const { binding, error } = this._resolveBindingForRequest(mergedSpec, { ...execOpts, ...mergedSpec, fontSpecMustMatch: false });
-    if (!binding) return this._penFailureResult(text, mergedSpec, execOpts, error);
-    return this._runPenForBinding(binding, text, execOpts);
+  penRun(textOrSpec, maybeFontSpec, maybeOptions) {
+    const { text, mergedSpec, extraOpts } = normalizePenRunCallArgs(textOrSpec, maybeFontSpec, maybeOptions);
+    const { binding, error } = this._resolveBindingForRequest(mergedSpec, { ...extraOpts, ...mergedSpec, fontSpecMustMatch: false });
+    if (!binding) return this._penFailureResult(text, mergedSpec, extraOpts, error);
+    return this._runPenForBinding(binding, text, extraOpts);
   }
 
   _runPenForBinding(binding, text, extra = {}) {
@@ -2229,21 +2324,55 @@ export class FontMetricsAuthority {
   }
 
   measureSlotText(slotSpec, text, deps = {}) {
-    const slot = slotSpec && typeof slotSpec === 'object' ? slotSpec : {};
+    const slot = isPlainRecord(slotSpec) ? slotSpec : {};
     const value = text !== undefined ? text : (slot.text != null ? slot.text : '');
-    const mergedSpec = mergeRequestFontSpec(slot.fontSpec || slot, slot, deps);
-    const { binding } = this._resolveBindingForRequest(mergedSpec, { ...deps, ...mergedSpec, fontSpecMustMatch: false });
+    const mergedSpec = mergeSlotRequestSpec(slot, deps);
+    const { binding, error } = this._resolveBindingForRequest(mergedSpec, { ...deps, ...mergedSpec, fontSpecMustMatch: false });
+
+    if (!binding) {
+      const code = (error && (error.reasonCode || error.code)) || REJECT_REASONS.FONT_NOT_BOUND;
+      return {
+        tier: 2,
+        fastPath: false,
+        needsLayout: true,
+        reason: code,
+        layoutReason: code,
+        authorityReasonCode: code,
+        usedMeasureText: false,
+        width: NaN,
+        lineCount: 0,
+        firstLineWidth: NaN,
+        baseline: 0,
+        fontKeyId: binding ? binding.fontKeyId : (mergedSpec.fontKeyId !== undefined ? mergedSpec.fontKeyId : 0),
+        metricsRev: this._controller.metricsRev,
+        pen: null,
+        delta: null,
+        penDelta: null,
+      };
+    }
+
     const generationNow = this._generation;
     const metricsRevNow = this._controller.metricsRev;
+    const ref = binding.provider.advancesRef;
+    const includeKern = binding.fontKerning !== 'none' && kerningEnabledFromMode(binding.fontKerning);
 
     const slotForM26 = {
       ...slot,
-      fontKeyId: slot.fontKeyId !== undefined ? slot.fontKeyId : (binding ? binding.fontKeyId : 0),
-      advancesRef: slot.advancesRef !== undefined ? slot.advancesRef : (binding ? binding.provider.advancesRef : null),
-      advanceResolverArg: slot.advanceResolverArg !== undefined ? slot.advanceResolverArg : 'fontKeyId_cp',
-      kerningResolver: slot.kerningResolver !== undefined ? slot.kerningResolver : (binding ? binding.provider.advancesRef.kerningResolver : undefined),
-      letterSpacing: slot.letterSpacing !== undefined ? slot.letterSpacing : (binding ? binding.letterSpacingPx : 0),
-      advancesIncludeLetterSpacing: slot.advancesIncludeLetterSpacing !== undefined ? slot.advancesIncludeLetterSpacing : false,
+      // Execution metric fields are FORCED from the resolved binding (never stale slot fields).
+      fontKeyId: binding.fontKeyId,
+      advancesRef: ref,
+      advanceProvider: undefined,
+      providerKind: undefined,
+      advanceProviderKind: undefined,
+      advanceResolverArg: 'fontKeyId_cp',
+      advanceProviderArg: undefined,
+      kerningResolver: includeKern ? ref.kerningResolver : undefined,
+      kerningTable: undefined,
+      kerning: undefined,
+      letterSpacing: binding.letterSpacingPx,
+      advancesIncludeLetterSpacing: false,
+      letterSpacingIncluded: false,
+      // R1 generation guards: preserve explicit caller slot generation/rev stamps, fill only when absent.
       fontGeneration: slot.fontGeneration !== undefined
         ? slot.fontGeneration
         : (slot.epoch !== undefined ? slot.epoch : generationNow),
@@ -2251,13 +2380,18 @@ export class FontMetricsAuthority {
         ? slot.epoch
         : (slot.fontGeneration !== undefined ? slot.fontGeneration : generationNow),
       metricsRev: slot.metricsRev !== undefined ? slot.metricsRev : (slot.fontMetricsRev !== undefined ? slot.fontMetricsRev : metricsRevNow),
+      fontMetricsRev: undefined,
       fontProfileHash: slot.fontProfileHash !== undefined
         ? slot.fontProfileHash
-        : (slot.profileHash !== undefined ? slot.profileHash : (binding && binding.fontProfileHash ? binding.fontProfileHash : this._controller.fontProfileHash)),
-      usesStaticPrebaked: slot.usesStaticPrebaked !== undefined ? slot.usesStaticPrebaked : (binding ? binding.sourceKind !== 'rust-font-shaper' : false),
-      prebakedVerified: slot.prebakedVerified !== undefined ? slot.prebakedVerified : true,
+        : (slot.profileHash !== undefined ? slot.profileHash : (binding.fontProfileHash || this._controller.fontProfileHash)),
+      profileHash: undefined,
+      usesStaticPrebaked: binding.sourceKind !== 'rust-font-shaper',
+      prebakedVerified: true,
     };
     const mergedDeps = { ...deps };
+    delete mergedDeps.advancesRef;
+    delete mergedDeps.advanceTable;
+    delete mergedDeps.advanceProvider;
     if (deps.epoch === undefined && deps.controller === undefined && deps.generation === undefined && deps.generationController === undefined) {
       mergedDeps.epoch = generationNow;
     }
@@ -3017,53 +3151,114 @@ export class FontMetricsAuthority {
     let innerFontKerning = binding.fontKerning;
     let inner = null;
 
+    let lastResolveError = null;
+    const baseLetterSpacingPx = binding.letterSpacingPx;
+    const hasFixedIdentity = baseOptions.fontHash !== undefined || baseOptions.fontKey !== undefined || baseOptions.fontKeyId !== undefined || baseOptions.fontFamily !== undefined || baseOptions.fontSpec !== undefined;
+
     const resolveCurrentTargetBinding = (callOpts = {}) => {
-      const callKernInput = {};
-      for (const key of ['fontKerning', 'includeKerning', 'kerning']) {
-        if (callOpts[key] !== undefined) callKernInput[key] = callOpts[key];
-      }
-      const effectiveKernInput = Object.keys(callKernInput).length > 0 ? callKernInput : baseKernInput;
-      const effectiveKern = Object.keys(effectiveKernInput).length > 0
-        ? normalizeFontKerningInput(effectiveKernInput, binding.fontKerning)
-        : binding.fontKerning;
-
-      // Prefer resolving within the current active face/source context so cross-font swaps follow _activeFace.
-      const activeNow = authority._activeBinding && !authority._activeBinding.retired ? authority._activeBinding : null;
-      const contextAnchor = activeNow && (activeNow.fontKeyId === binding.fontKeyId || activeNow.fontHash === binding.fontHash || activeNow.face) ? activeNow : binding;
-
-      if (contextAnchor.face && !contextAnchor.face.retired) {
-        const resolved = authority._resolveOrCreateFaceBinding(authority._activeFace || contextAnchor.face, {
-          fontSizePx: callOpts.fontSizePx !== undefined ? Number(callOpts.fontSizePx) : (Object.keys(callKernInput).length > 0 || !activeNow ? contextAnchor.fontSizePx : innerFontSizePx),
-          letterSpacingPx: callOpts.letterSpacingPx !== undefined ? Number(callOpts.letterSpacingPx) : contextAnchor.letterSpacingPx,
-          fontKerning: effectiveKern,
-          makeActive: false,
-        });
-        if (resolved && resolved.authorityId && resolved.fontKerning === effectiveKern) return resolved;
-        return null;
+      lastResolveError = null;
+      const mergedCall = {};
+      // Include hard per-call constraints except fontKeyId when it is NOT an explicit identity override.
+      for (const key of REQUEST_FONT_SPEC_KEYS) {
+        if (callOpts[key] !== undefined) mergedCall[key] = callOpts[key];
       }
 
-      if (contextAnchor.normalizedSnapshot) {
-        if (contextAnchor.fontKerning === effectiveKern) {
-          const derived = contextAnchor.fontSizePx === (callOpts.fontSizePx !== undefined ? Number(callOpts.fontSizePx) : contextAnchor.fontSizePx)
-            ? contextAnchor
-            : null;
-          if (derived) return derived;
+      const hasCallIdentity = callOpts.fontHash !== undefined || callOpts.fontKey !== undefined || callOpts.fontFamily !== undefined;
+      const explicitCallKeyId = mergedCall.fontKeyId !== undefined ? mergedCall.fontKeyId : undefined;
+      delete mergedCall.fontKeyId;
+
+      const activeNow = authority.activeBinding && !authority.activeBinding.retired ? authority.activeBinding : null;
+      const contextAnchor = hasFixedIdentity && !hasCallIdentity
+        ? (activeNow || binding)
+        : (activeNow || binding);
+
+      const effectiveFontKerning = mergedCall.fontKerning !== undefined || mergedCall.includeKerning !== undefined || mergedCall.kerning !== undefined
+        ? normalizeFontKerningInput(mergedCall, contextAnchor.fontKerning)
+        : (Object.keys(baseKernInput).length > 0 ? normalizeFontKerningInput(baseKernInput, contextAnchor.fontKerning) : contextAnchor.fontKerning);
+
+      const effectiveSize = mergedCall.fontSizePx !== undefined || mergedCall.fontSize !== undefined
+        ? (mergedCall.fontSizePx !== undefined ? Number(mergedCall.fontSizePx) : Number(mergedCall.fontSize))
+        : contextAnchor.fontSizePx;
+      const effectiveLs = mergedCall.letterSpacingPx !== undefined || mergedCall.letterSpacing !== undefined
+        ? letterSpacingInPx(resolveLetterSpacingRaw(mergedCall, baseLetterSpacingPx), effectiveSize)
+        : (contextAnchor === activeNow && Object.keys(mergedCall).length === 0 && baseLetterSpacingPx !== undefined
+          ? (activeNow.face ? baseLetterSpacingPx : baseLetterSpacingPx)
+          : baseLetterSpacingPx);
+
+      const explicitSize = mergedCall.fontSizePx !== undefined || mergedCall.fontSize !== undefined;
+      const explicitLs = mergedCall.letterSpacingPx !== undefined || mergedCall.letterSpacing !== undefined;
+      const reqSpec = {
+        fontKerning: effectiveFontKerning,
+      };
+      if (explicitSize) reqSpec.fontSizePx = effectiveSize;
+      if (explicitLs) reqSpec.letterSpacingPx = Number.isFinite(effectiveLs) ? effectiveLs : baseLetterSpacingPx;
+      if (mergedCall.fontHash !== undefined) reqSpec.fontHash = mergedCall.fontHash;
+      if (mergedCall.metricAlgoVersion !== undefined) reqSpec.metricAlgoVersion = mergedCall.metricAlgoVersion;
+      if (mergedCall.faceIndex !== undefined) reqSpec.faceIndex = mergedCall.faceIndex;
+      if (hasCallIdentity) {
+        if (callOpts.fontKey !== undefined) reqSpec.fontKey = callOpts.fontKey;
+        if (callOpts.fontFamily !== undefined) reqSpec.fontFamily = callOpts.fontFamily;
+      }
+
+      if (!hasFixedIdentity && activeNow) {
+        const desiredLsForBinding = explicitLs ? reqSpec.letterSpacingPx : baseLetterSpacingPx;
+        if (activeNow.fontKerning === effectiveFontKerning
+          && (!explicitSize || Math.abs(activeNow.fontSizePx - effectiveSize) < 1e-4)
+          && (explicitLs ? Math.abs(activeNow.letterSpacingPx - desiredLsForBinding) < 1e-6 : Math.abs(activeNow.letterSpacingPx - baseLetterSpacingPx) < 1e-6)) {
+          return activeNow;
         }
-        const derived = authority._deriveSnapshotBinding(contextAnchor, {
-          fontSizePx: callOpts.fontSizePx !== undefined ? Number(callOpts.fontSizePx) : contextAnchor.fontSizePx,
-          fontKerning: effectiveKern,
-        });
-        if (derived && derived.fontKerning === effectiveKern) return derived;
+        if (activeNow.face && !activeNow.face.retired) {
+          const created = authority._resolveOrCreateFaceBinding(activeNow.face, {
+            fontSizePx: explicitSize ? effectiveSize : activeNow.fontSizePx,
+            letterSpacingPx: explicitLs ? reqSpec.letterSpacingPx : baseLetterSpacingPx,
+            fontKerning: effectiveFontKerning,
+            makeActive: false,
+          });
+          if (created && created.authorityId && created.fontKerning === effectiveFontKerning) return created;
+          lastResolveError = { reasonCode: REJECT_REASONS.FONT_KERNING_MISMATCH };
+          return null;
+        }
+        if (activeNow.normalizedSnapshot) {
+          const derived = authority._deriveSnapshotBinding(activeNow, {
+            fontSizePx: explicitSize ? effectiveSize : activeNow.fontSizePx,
+            letterSpacingPx: explicitLs ? reqSpec.letterSpacingPx : activeNow.letterSpacingPx,
+            fontKerning: effectiveFontKerning,
+          });
+          if (derived && derived.fontKerning === effectiveFontKerning) {
+            if (explicitLs && Math.abs(derived.letterSpacingPx - reqSpec.letterSpacingPx) > 1e-6) {
+              lastResolveError = { reasonCode: REJECT_REASONS.LETTER_SPACING_MISMATCH };
+              return null;
+            }
+            return derived;
+          }
+          lastResolveError = { reasonCode: explicitLs ? REJECT_REASONS.LETTER_SPACING_MISMATCH : REJECT_REASONS.FONT_KERNING_MISMATCH };
+          return null;
+        }
+        const reqFontSpec = { ...reqSpec };
+        if (!explicitLs) reqFontSpec.letterSpacingPx = baseLetterSpacingPx;
+        const direct = authority._resolveBindingForRequest(reqFontSpec, { fontSpecMustMatch: false });
+        if (direct.binding
+          && direct.binding.fontKerning === effectiveFontKerning
+          && (explicitLs ? Math.abs(direct.binding.letterSpacingPx - reqFontSpec.letterSpacingPx) < 1e-6 : Math.abs(direct.binding.letterSpacingPx - baseLetterSpacingPx) < 1e-6)) {
+          return direct.binding;
+        }
+        lastResolveError = direct.error || { reasonCode: explicitLs ? REJECT_REASONS.LETTER_SPACING_MISMATCH : REJECT_REASONS.FONT_KERNING_MISMATCH };
         return null;
       }
 
-      const lookupSpec = { ...(baseOptions.fontSpec || {}) };
-      for (const key of ['fontKeyId', 'fontKey', 'fontFamily']) {
-        if (callOpts[key] !== undefined) lookupSpec[key] = callOpts[key];
+      if (explicitCallKeyId !== undefined) reqSpec.fontKeyId = explicitCallKeyId;
+      if (baseOptions.fontHash !== undefined && reqSpec.fontHash === undefined) reqSpec.fontHash = baseOptions.fontHash;
+      if (baseOptions.fontKey !== undefined && reqSpec.fontKey === undefined) reqSpec.fontKey = baseOptions.fontKey;
+      if (baseOptions.fontKeyId !== undefined && reqSpec.fontKeyId === undefined) reqSpec.fontKeyId = baseOptions.fontKeyId;
+
+      const resolved = authority._resolveBindingForRequest(reqSpec, { fontSpecMustMatch: false });
+      if (resolved.binding
+        && resolved.binding.fontKerning === reqSpec.fontKerning
+        && Math.abs(resolved.binding.letterSpacingPx - reqSpec.letterSpacingPx) < 1e-6
+        && Math.abs(resolved.binding.fontSizePx - reqSpec.fontSizePx) < 1e-4) {
+        return resolved.binding;
       }
-      lookupSpec.fontKerning = effectiveKern;
-      const resolved = authority._resolveBindingForRequest(lookupSpec, { fontSpecMustMatch: false });
-      if (resolved.binding && resolved.binding.fontKerning === effectiveKern) return resolved.binding;
+      lastResolveError = resolved.error || { reasonCode: REJECT_REASONS.FONT_KERNING_MISMATCH };
       return null;
     };
 
@@ -3077,7 +3272,8 @@ export class FontMetricsAuthority {
       const effectiveCallOpts = forUpdate ? callOpts : {};
       const targetBinding = resolveCurrentTargetBinding(effectiveCallOpts);
       if (!targetBinding) {
-        throw new FontAuthorityError('createSlotPacker: cannot resolve a matching font binding for requested fontKerning/size context', REJECT_REASONS.FONT_KERNING_MISMATCH);
+        const code = (lastResolveError && (lastResolveError.reasonCode || lastResolveError.code)) || REJECT_REASONS.FONT_KERNING_MISMATCH;
+        throw new FontAuthorityError(lastResolveError && lastResolveError.message ? lastResolveError.message : `createSlotPacker: cannot resolve matching binding (${code})`, code);
       }
       const desiredSize = targetBinding.fontSizePx;
       const desiredLs = targetBinding.letterSpacingPx;
@@ -3119,10 +3315,23 @@ export class FontMetricsAuthority {
 
     const applyGuardedUpdate = (methodName, text, callOpts = {}) => {
       const p = ensureInner(callOpts);
+      const activeBindingForPacker = resolveCurrentTargetBinding(callOpts);
+      const targetBinding = activeBindingForPacker || authority.activeBinding || binding;
       const safeOpts = { ...callOpts };
       delete safeOpts.fontKerning;
       delete safeOpts.includeKerning;
       delete safeOpts.kerning;
+      delete safeOpts.letterSpacingPx;
+      delete safeOpts.letterSpacing;
+      delete safeOpts.fontHash;
+      delete safeOpts.metricAlgoVersion;
+      delete safeOpts.faceIndex;
+      delete safeOpts.fontFamily;
+      delete safeOpts.fontKey;
+      // Force metric-affecting fields from the resolved targetBinding (never raw callOpts).
+      safeOpts.fontKeyId = targetBinding.fontKeyId;
+      safeOpts.fontSizePx = targetBinding.fontSizePx;
+      safeOpts.letterSpacingPx = targetBinding.letterSpacingPx;
       const prevCount = p.f32 === lastWrittenF32 ? lastWrittenCount : 0;
       const prevByteLength = p.f32 ? p.f32.byteLength : 0;
 
@@ -3170,6 +3379,16 @@ export class FontMetricsAuthority {
       }
       if (res.pack && prevCount > count) {
         res.pack.hiddenTailCount = (res.pack.hiddenTailCount || 0) + (prevCount - count);
+      }
+      if (!res.pack || !res.pack.f32) {
+        res.pack = {
+          f32: actualF32,
+          count,
+          startFloatIndex: Number(p._localFloatOffset) || 0,
+          dirtyRanges: finalRanges,
+          dirtyByteRanges: res.dirtyByteRanges,
+          valuesSnapshot: res.valuesSnapshot || (actualF32 ? actualF32.slice(0, count * TEX_FLOATS) : undefined),
+        };
       }
 
       lastWrittenCount = count;
