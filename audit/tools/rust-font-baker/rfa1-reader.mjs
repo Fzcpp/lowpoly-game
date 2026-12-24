@@ -59,7 +59,7 @@ function decodeRfa1Inner(input) {
     throw decodeError('bad magic (expected "RFA1")');
   }
 
-  const dv = new DataView(bytes.buffer, 0, bytes.byteLength);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = dv.getUint32(4, true);
   if (version !== RFA1_VERSION) throw decodeError(`unsupported version ${version} (expected ${RFA1_VERSION})`);
 
@@ -492,16 +492,52 @@ export function measureTextWidth(table, text, options = undefined) {
 export function createRfa1AdvanceProvider(tableOrBuffer, defaultOptions = undefined) {
   const table = tableOrBuffer && tableOrBuffer.codePointU32 ? tableOrBuffer : decodeRfa1(tableOrBuffer);
   const baseOpts = defaultOptions || {};
+  const defaultFontKeyId = baseOpts.fontKeyId;
+  const hasKern = Boolean(table.hasKerning && table.kernCount > 0);
+  // Single-face table: fontKeyId is accepted for L1/AdvanceCache/penRun compatibility and ignored
+  // for lookup (this table only carries metrics for its single baked face; unmapped fk uses same table).
+  function getKerningPair(a, b, c) {
+    let left;
+    let right;
+    if (c !== undefined) {
+      left = b;
+      right = c;
+    } else {
+      left = a;
+      right = b;
+    }
+    return lookupKern(table, left, right);
+  }
+  function kerningResolver(fontKeyId, left, right) {
+    return lookupKern(table, left, right);
+  }
+  function resolveBaseAdvance(_fontKeyId, cp) {
+    return lookupAdvance(table, cp);
+  }
+  function getCharAdvance(fontKeyIdOrCp, maybeCp) {
+    const cp = maybeCp !== undefined ? maybeCp : fontKeyIdOrCp;
+    return lookupAdvance(table, cp);
+  }
+  function getAdvanceCompat(a, b) {
+    const cp = b !== undefined ? b : a;
+    return lookupAdvance(table, cp);
+  }
   return {
     table,
-    fontKeyId: baseOpts.fontKeyId,
-    getAdvance: (cp, opts) => getAdvance(table, cp, opts),
-    resolveBaseAdvance: (_fontKeyId, cp) => lookupAdvance(table, cp),
+    fontKeyId: defaultFontKeyId,
+    usesStaticPrebaked: true,
+    isRuntimeCharCache: false,
+    hasKerning: hasKern,
+    resolveBaseAdvance,
+    getCharAdvance,
+    getAdvance: getAdvanceCompat,
     getAdvanceStep: (cp, prevCp, opts) => getAdvanceStep(table, cp, prevCp, { ...baseOpts, ...(opts || {}) }),
-    getKerning: (left, right) => lookupKern(table, left, right),
-    kerningResolver: (left, right) => lookupKern(table, left, right),
+    getKerning: getKerningPair,
+    kerningResolver,
+    getKerningForFont: (_fontKeyId, left, right) => lookupKern(table, left, right),
     isMappedCodePoint: (cp) => isMappedCodePoint(table, cp),
     fillAdvances: (text, out, opts) => fillAdvances(text, table, out, { ...baseOpts, ...(opts || {}) }),
+    fillAdvancesForFont: (fontKeyId, text, out, opts) => fillAdvances(text, table, out, { ...baseOpts, ...(opts || {}) }),
     measureTextWidth: (text, opts) => measureTextWidth(table, text, { ...baseOpts, ...(opts || {}) }),
   };
 }

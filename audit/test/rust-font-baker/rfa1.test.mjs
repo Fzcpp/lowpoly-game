@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { loadFontShaper } from '../../src/font-shaper-rs/index.mjs';
+import { penRun, measureSlotText } from '../../src/text-l1/pen-run.mjs';
 import { buildMinimalTtf } from '../font-shaper-rs/fixture.mjs';
 import {
   RFA1_MAGIC,
@@ -683,8 +684,226 @@ test('CLI and --codepoints-from (M56 font-bake-manifest.json + custom JSON/text)
     await assert.rejects(runRfa1Cli(['--font', fontPath || DEFAULT_WASM_PATH]), /--out/);
   });
 
-  // Confirm repository did not gain any generated .rfa1 files
-  const statusOut = execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: AUDIT_DIR, encoding: 'utf8' });
-  const rfa1Lines = statusOut.split('\n').filter((line) => line.includes('.rfa1') && !line.includes('RFA1-FORMAT.md'));
-  assert.deepEqual(rfa1Lines, [], 'no generated .rfa1 binary files in repository');
+  // Confirm repository did not gain any generated .rfa1 files (skip in non-git exports like git archive)
+  let insideGitWorkTree = false;
+  try {
+    execFileSync('git', ['rev-parse', '--git-dir'], { cwd: AUDIT_DIR, stdio: 'pipe' });
+    insideGitWorkTree = true;
+  } catch {
+    insideGitWorkTree = false;
+  }
+  if (insideGitWorkTree) {
+    const statusOut = execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: AUDIT_DIR, encoding: 'utf8' });
+    const rfa1Lines = statusOut.split('\n').filter((line) => line.includes('.rfa1') && !line.includes('RFA1-FORMAT.md'));
+    assert.deepEqual(rfa1Lines, [], 'no generated .rfa1 binary files in repository');
+  }
+});
+
+test('P1-1 regression: decodeRfa1 handles nonzero 4-aligned byteOffset subarrays AND pooled fs.readFileSync Buffers identically to copy', async () => {
+  // Bake a small < 2KB table so fs.readFileSync returns pooled Buffers (byteOffset != 0, multiple of 4).
+  const smallBake = await bakeRustFontAdvanceTable({
+    fontBytes: buildMinimalTtf(),
+    codePoints: Array.from({ length: 24 }, (_, i) => 0x41 + i),
+    fontSizePx: 16,
+    kernScope: 'all',
+  });
+  const bytes = smallBake.bytes;
+  assert.ok(bytes.byteLength < 2000, `small RFA1 must be < 2KB for pooled Buffer path, got ${bytes.byteLength}`);
+  const reference = decodeRfa1(bytes);
+
+  // 1) Explicit byteOffset = 0, 4, 8, 16, 64, 2504 (all 4-aligned and nonzero), plus non-aligned 1, 2, 3, 7
+  for (const off of [0, 4, 8, 16, 64, 2504, 1, 2, 3, 7]) {
+    const backing = new Uint8Array(off + bytes.byteLength + 64).fill(0xaa);
+    backing.set(bytes, off);
+    const sub = backing.subarray(off, off + bytes.byteLength);
+    assert.equal(sub.byteOffset, off);
+    const decoded = decodeRfa1(sub);
+    for (const key of ['version', 'faceIndex', 'flags', 'headerByteLength', 'totalByteLength', 'unitsPerEm', 'fontSizePx', 'ascentPx', 'descentPx', 'lineGapPx', 'normalLineHeightPx', 'codePointCount', 'kernCount', 'letterSpacingPx', 'glyph0AdvancePx', 'fontHash', 'fontSha256Lo', 'hasKerning']) {
+      assert.ok(Object.is(decoded[key], reference[key]), `offset ${off} header field ${key}: ${decoded[key]} vs ${reference[key]}`);
+    }
+    assert.deepEqual(Array.from(decoded.codePointU32), Array.from(reference.codePointU32), `offset ${off} codePointU32`);
+    assert.deepEqual(Array.from(decoded.advanceData), Array.from(reference.advanceData), `offset ${off} advanceData`);
+    assert.deepEqual(Array.from(decoded.mappedFlags), Array.from(reference.mappedFlags), `offset ${off} mappedFlags`);
+    assert.deepEqual(Array.from(decoded.kernLeftU32), Array.from(reference.kernLeftU32), `offset ${off} kernLeftU32`);
+    assert.deepEqual(Array.from(decoded.kernRightU32), Array.from(reference.kernRightU32), `offset ${off} kernRightU32`);
+    assert.deepEqual(Array.from(decoded.kernF32), Array.from(reference.kernF32), `offset ${off} kernF32`);
+  }
+
+  // 2) Real fs.readFileSync pooled Buffer direct decode (no copy), 50 consecutive iterations
+  await withTempDir(async (tmpDir) => {
+    const tmpFile = path.join(tmpDir, 'small-table.rfa1');
+    fs.writeFileSync(tmpFile, bytes);
+    let nonzeroByteOffsetSeen = 0;
+    for (let i = 0; i < 50; i += 1) {
+      const buf = fs.readFileSync(tmpFile); // pooled Buffer (byteOffset typically 8 / 16 / 2504 etc., nonzero multiple of 4)
+      if (buf.byteOffset !== 0) nonzeroByteOffsetSeen += 1;
+      const decoded = decodeRfa1(buf); // must NOT crash and must match reference exactly
+      assert.equal(decoded.codePointCount, reference.codePointCount, `iter ${i} codePointCount`);
+      assert.equal(decoded.kernCount, reference.kernCount, `iter ${i} kernCount`);
+      assertF32Exact(decoded.unitsPerEm, reference.unitsPerEm, `iter ${i} unitsPerEm`);
+      assertF32Exact(decoded.fontSizePx, reference.fontSizePx, `iter ${i} fontSizePx`);
+      assertF32Exact(decoded.ascentPx, reference.ascentPx, `iter ${i} ascentPx`);
+      assertF32Exact(decoded.normalLineHeightPx, reference.normalLineHeightPx, `iter ${i} normalLineHeightPx`);
+      assert.deepEqual(Array.from(decoded.codePointU32), Array.from(reference.codePointU32), `iter ${i} codePointU32`);
+      assert.deepEqual(Array.from(decoded.advanceF32), Array.from(reference.advanceF32), `iter ${i} advanceF32`);
+      assert.deepEqual(Array.from(decoded.kernLeftU32), Array.from(reference.kernLeftU32), `iter ${i} kernLeftU32`);
+      assert.deepEqual(Array.from(decoded.kernRightU32), Array.from(reference.kernRightU32), `iter ${i} kernRightU32`);
+      assert.deepEqual(Array.from(decoded.kernF32), Array.from(reference.kernF32), `iter ${i} kernF32`);
+      assert.equal(decoded.advanceData.byteOffset - buf.byteOffset, 96 + 4 * reference.codePointCount, 'advanceData view offset relative to buffer view is exact');
+      assert.equal(decoded.advanceData.byteOffset + decoded.advanceData.byteLength - (buf.byteOffset + buf.byteLength) <= 0, true);
+    }
+    assert.ok(nonzeroByteOffsetSeen > 0, 'at least one pooled fs.readFileSync Buffer had nonzero byteOffset');
+  });
+
+  // Also test larger (> 4KB, unpooled slab) file via fs.readFileSync directly
+  await withTempDir(async (tmpDir) => {
+    const largeBake = await bakeRustFontAdvanceTable({
+      fontBytes: buildMinimalTtf(),
+      codePoints: Array.from({ length: 700 }, (_, i) => 0x20 + i),
+      fontSizePx: 16,
+      kernScope: 'ascii-only',
+    });
+    const largeRef = decodeRfa1(largeBake.bytes);
+    const tmpFile = path.join(tmpDir, 'large-table.rfa1');
+    fs.writeFileSync(tmpFile, largeBake.bytes);
+    for (let i = 0; i < 10; i += 1) {
+      const decoded = decodeRfa1(fs.readFileSync(tmpFile));
+      assert.deepEqual(Array.from(decoded.codePointU32), Array.from(largeRef.codePointU32));
+      assert.deepEqual(Array.from(decoded.advanceData), Array.from(largeRef.advanceData));
+    }
+  });
+});
+
+test('P1-2 regression: createRfa1AdvanceProvider integrates with penRun and measureSlotText preserving all kern advances', async (t) => {
+  const arialPath = 'C:/Windows/Fonts/arial.ttf';
+  const useArial = fs.existsSync(arialPath);
+  const fontBytes = useArial ? fs.readFileSync(arialPath) : buildMinimalTtf();
+  if (!useArial) t.diagnostic('arial.ttf absent; falling back to fixture TTF with kern (A-V / V-A)');
+
+  const text = useArial ? 'AVATAR' : 'AVAVA';
+  const codePoints = Array.from(new Set(Array.from(text, (ch) => ch.codePointAt(0))));
+  const baked = await bakeRustFontAdvanceTable({
+    fontBytes,
+    codePoints,
+    fontSizePx: 16,
+    letterSpacing: 0,
+    kernScope: 'all',
+  });
+  const { shaper } = await openShaper(fontBytes, 0, 16);
+
+  assert.ok(baked.meta.kernPairCount > 0, `expected nonzero kern pairs in baked table (got ${baked.meta.kernPairCount})`);
+
+  const fontKeyId = 3;
+  const provider = createRfa1AdvanceProvider(baked.bytes, { fontKeyId });
+  assert.equal(typeof provider.hasKerning, 'boolean');
+  assert.equal(provider.hasKerning, true);
+
+  // getKerning two-arg and three-arg forms both match lookupKern / FontShaper
+  for (let i = 0; i < codePoints.length; i += 1) {
+    for (let j = 0; j < codePoints.length; j += 1) {
+      const l = codePoints[i];
+      const r = codePoints[j];
+      const expected = lookupKern(provider.table, l, r);
+      assertF32Exact(provider.getKerning(l, r), expected, `two-arg getKerning(${l},${r})`);
+      assertF32Exact(provider.getKerning(fontKeyId, l, r), expected, `three-arg getKerning(${fontKeyId},${l},${r})`);
+      assertF32Exact(provider.kerningResolver(fontKeyId, l, r), expected, `kerningResolver(fk,${l},${r})`);
+    }
+  }
+
+  // penRun with FontShaper native vs RFA1 provider as advancesRef
+  const penShaper = penRun({ text, advancesRef: shaper, fontKeyId });
+  const penRfa = penRun({ text, advancesRef: provider, fontKeyId });
+
+  assert.ok(Math.abs(penRfa.width - penShaper.width) <= 1e-6, `width diff <= 1e-6: ${penRfa.width} vs ${penShaper.width}`);
+  assert.equal(penRfa.widths.length, penShaper.widths.length);
+  for (let i = 0; i < penShaper.widths.length; i += 1) {
+    assert.ok(Math.abs(penRfa.widths[i] - penShaper.widths[i]) <= 1e-6, `widths[${i}] ${penRfa.widths[i]} vs ${penShaper.widths[i]}`);
+  }
+
+  // Explicitly prove kern is non-zero (not the unkerned width over all characters of `text`)
+  const allTextCps = Array.from(text, (ch) => ch.codePointAt(0));
+  const baseOnlySum = allTextCps.reduce((sum, cp) => sum + shaper.getAdvance(cp), 0);
+  assert.ok(Math.abs(baseOnlySum - (useArial ? 64.015625 : baseOnlySum)) <= 1e-6);
+  assert.ok(penRfa.width < baseOnlySum - 1, `penRun width ${penRfa.width} must include negative kern (un-kerned sum is ${baseOnlySum})`);
+  assert.ok(penShaper.width < baseOnlySum - 1);
+
+  // penRun via explicit kerningResolver option (three-arg contract)
+  const penExplicitResolver = penRun({
+    text,
+    advancesRef: provider,
+    fontKeyId,
+    kerningResolver: provider.kerningResolver,
+  });
+  assert.ok(Math.abs(penExplicitResolver.width - penShaper.width) <= 1e-6, 'penRun with kerningResolver matches');
+
+  // measureSlotText integration (with advancesRef = provider, and via deps.advanceProvider)
+  const slotShaper = measureSlotText({ fontKeyId, advancesRef: shaper }, text, {});
+  const slotRfa = measureSlotText({ fontKeyId, advancesRef: provider }, text, {});
+  assert.equal(slotRfa.tier, 1, `measureSlotText uses tier-1 fast path, got tier=${slotRfa.tier} reason=${slotRfa.reason}`);
+  assert.ok(Math.abs(slotRfa.width - slotShaper.width) <= 1e-6, `measureSlotText width ${slotRfa.width} vs ${slotShaper.width}`);
+  assert.ok(slotRfa.width < baseOnlySum - 1, 'measureSlotText width includes kern');
+});
+
+test('P2-1 regression: encodeRfa1 keeps mappedFlags paired with codePoints and advances under unsorted input', async () => {
+  const codePoints = [0x4e2d, 65, 0x1f600, 86, 0x4e00, 122]; // [U+4E2D, A, U+1F600, V, U+4E00, z]
+  // Non-symmetric flag and advance patterns so permutation errors cannot cancel out:
+  const mappedFlags = [1, 0, 1, 0, 1, 0];
+  const advances = [201.25, 65.5, 1001.75, 86.5, 100.125, 122.75];
+  const expectedByCp = new Map(codePoints.map((cp, i) => [cp, { adv: Math.fround(advances[i]), flag: mappedFlags[i] }]));
+
+  const bytes = encodeRfa1({
+    codePoints,
+    advances,
+    mappedFlags,
+    fontSizePx: 16,
+    unitsPerEm: 1000,
+  });
+  const table = decodeRfa1(bytes);
+  assert.deepEqual(Array.from(table.codePointU32), [65, 86, 122, 0x4e00, 0x4e2d, 0x1f600]);
+  for (const cp of codePoints) {
+    const exp = expectedByCp.get(cp);
+    assertF32Exact(lookupAdvance(table, cp), exp.adv, `advance(${cp})`);
+    assert.equal(isMappedCodePoint(table, cp), exp.flag === 1, `isMappedCodePoint(${cp}) expected ${exp.flag}`);
+  }
+
+  // Also verify the exact example from review plus asymmetric flags
+  const revCase = encodeRfa1({
+    codePoints: [0x4e2d, 65, 0x1f600, 86, 0x4e00],
+    advances: [11, 12, 13, 14, 15],
+    mappedFlags: [1, 1, 0, 0, 1],
+  });
+  const revTable = decodeRfa1(revCase);
+  assert.equal(isMappedCodePoint(revTable, 65), true, 'A must keep mappedFlags[1]=1 after sorting');
+  assert.equal(lookupAdvance(revTable, 65), 12);
+  assert.equal(isMappedCodePoint(revTable, 0x4e2d), true, 'U+4E2D must keep mappedFlags[0]=1');
+  assert.equal(lookupAdvance(revTable, 0x4e2d), 11);
+  assert.equal(isMappedCodePoint(revTable, 0x4e00), true, 'U+4E00 must keep mappedFlags[4]=1');
+  assert.equal(lookupAdvance(revTable, 0x4e00), 15);
+  assert.equal(isMappedCodePoint(revTable, 0x1f600), false);
+  assert.equal(isMappedCodePoint(revTable, 86), false);
+});
+
+test('P2-2 regression: non-integer fontSizePx lineGapPx matches exact Rust f32 step order (13.7px and 16.1px on arial)', async (t) => {
+  if (!fs.existsSync('C:/Windows/Fonts/arial.ttf')) {
+    t.skip('arial.ttf not present');
+    return;
+  }
+  const fontBytes = fs.readFileSync('C:/Windows/Fonts/arial.ttf');
+  for (const fontSizePx of [13.7, 16.1, 14.3, 18.25, 16]) {
+    const baked = await bakeRustFontAdvanceTable({
+      fontBytes,
+      codePoints: [65, 86],
+      fontSizePx,
+    });
+    const table = decodeRfa1(baked.bytes);
+    // Rust: self.font_size_px * (f32::from(self.line_gap_units)) / (self.units_per_em as f32) — all f32 ops in order
+    const expectedGapPx = Math.fround(Math.fround(Math.fround(fontSizePx) * Math.fround(67)) / Math.fround(2048));
+    assertF32Exact(table.lineGapPx, expectedGapPx, `lineGapPx at ${fontSizePx}px`);
+    assertF32Exact(baked.meta.lineGapPx, expectedGapPx, `meta.lineGapPx at ${fontSizePx}px`);
+
+    const { meta: smeta } = await openShaper(fontBytes, 0, fontSizePx);
+    assertF32Exact(table.ascentPx, smeta.ascenderPx, `ascentPx at ${fontSizePx}px`);
+    assertF32Exact(table.descentPx, smeta.descenderPx, `descentPx at ${fontSizePx}px`);
+    assertF32Exact(table.normalLineHeightPx, smeta.lineHeightPx, `normalLineHeightPx at ${fontSizePx}px`);
+  }
 });

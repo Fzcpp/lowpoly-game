@@ -91,7 +91,12 @@ Payload 紧跟固定头从偏移 `96` 开始（所有偏移固定顺序推导，
 - `lookupKern(table, leftCp, rightCp)` / `getKerning(table, l, r)`：O(log K) 二分，未收录或非零不存在时返回 `0`。
 - `isMappedCodePoint(table, cp)`：该 code point 是否在此 face 的 Unicode cmap 中映射到非零 glyph ID。
 - `fillAdvances(textOrCodePoints, table, outFloat32Array, options)`（即契约中的 `fillAdvances(text, fontInfo, outFloat32Array)`）：把 `baseAdvance + kern(prev, cur) + letterSpacing` 写入 `out`，返回写入的 code point 数 `count`，缺字默认返回 `-1` 并在 `out[count]` 写 `NaN`。
-- `createRfa1AdvanceProvider(tableOrBytes, defaultOptions)`：返回绑定 table 的查询器对象（`fillAdvances(text, out, opts)`、`measureTextWidth(text, opts)`、`getAdvance`、`getKerning` 等），方便直接挂到运行期 advance/kern 桥接位置。
+- `createRfa1AdvanceProvider(tableOrBytes, { fontKeyId } = {})`：返回绑定单 face 表的 L1/`penRun` 兼容桥接对象，可直接作为 `penRun({ text, advancesRef: provider, fontKeyId })` 或 `measureSlotText({ advancesRef: provider, fontKeyId }, text)` 的 `advancesRef`：
+  - `hasKerning`（布尔，存在非零 kern 对时为 `true`）、`usesStaticPrebaked: true`。
+  - `resolveBaseAdvance(fontKeyId, cp)` / `getCharAdvance(fontKeyId, cp)`（也兼容单参 `(cp)`）/ `getAdvance(cp)`（兼容 `(fontKeyId, cp)`）：返回该 face 的基础 advance。
+  - `getKerning(a, b, c)`：同时兼容两参 `(leftCp, rightCp)` 与三参 `(fontKeyId, leftCp, rightCp)`（与 `FontShaper.getKerning` 一致；`penRun` 固定调用 `ref.getKerning(fontKeyId, left, right)` 三参形式）。`kerningResolver(fontKeyId, leftCp, rightCp)` 为显式三参形式（`.length === 3`），可直接传给 `penRun` / `createKerningLookup` 的 `kerningResolver` 选项。
+  - 因为一张 RFA1 表只对应一个烘焙 face，`fontKeyId` 参数仅作接口兼容透传，不参与查表过滤。
+- `decodeRfa1` 接受 `ArrayBuffer`、`Uint8Array` 以及 Node `fs.readFileSync` 返回的池化 `Buffer`（内部 `DataView` 起点为 `bytes.byteOffset`、长度为 `bytes.byteLength`，所有 `Uint32Array`/`Float32Array`/`Uint8Array` 视图起点均为 `bytes.byteOffset + <段相对偏移>`，支持非零且 4 对齐或非 4 对齐的 `byteOffset`）。
 
 ## 离线烘焙复杂度与 kern 查询开销说明
 

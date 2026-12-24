@@ -70,19 +70,24 @@ function normalizeAdvancesInput(data) {
   if (cpsSource.length !== advSource.length) {
     throw new RangeError(`codePoints length ${cpsSource.length} != advances length ${advSource.length}`);
   }
-  const pairs = [];
+  const explicitMapped = data.mappedFlags != null;
+  if (explicitMapped && (typeof data.mappedFlags.length !== 'number' || data.mappedFlags.length !== cpsSource.length)) {
+    throw new RangeError(`mappedFlags length must equal codePoint count ${cpsSource.length}, got ${data.mappedFlags.length}`);
+  }
+  const triples = [];
   for (let i = 0; i < cpsSource.length; i += 1) {
     const cp = assertCodePoint(cpsSource[i], `codePoints[${i}]`);
     const adv = finiteF32(advSource[i], `advances[${i}]`);
-    pairs.push([cp, adv]);
+    const flag = explicitMapped ? (data.mappedFlags[i] ? 1 : 0) : -1;
+    triples.push([cp, adv, flag]);
   }
-  pairs.sort((a, b) => a[0] - b[0]);
-  for (let i = 1; i < pairs.length; i += 1) {
-    if (pairs[i][0] === pairs[i - 1][0]) {
-      throw new RangeError(`duplicate codePoint ${pairs[i][0]} in advances input`);
+  triples.sort((a, b) => a[0] - b[0]);
+  for (let i = 1; i < triples.length; i += 1) {
+    if (triples[i][0] === triples[i - 1][0]) {
+      throw new RangeError(`duplicate codePoint ${triples[i][0]} in advances input`);
     }
   }
-  return pairs;
+  return triples;
 }
 
 function normalizeKernInput(data, defaultIncludeKerning) {
@@ -148,10 +153,8 @@ export function encodeRfa1(input = {}) {
 
   let mappedFlags = null;
   if (input.mappedFlags != null) {
-    if (typeof input.mappedFlags.length !== 'number' || input.mappedFlags.length !== n) {
-      throw new RangeError(`mappedFlags length must equal codePoint count ${n}, got ${input.mappedFlags.length}`);
-    }
-    mappedFlags = input.mappedFlags;
+    mappedFlags = new Uint8Array(n);
+    for (let i = 0; i < n; i += 1) mappedFlags[i] = advPairs[i][2] > 0 ? 1 : 0;
   } else if (input.fontBytes !== undefined && input.fontBytes !== null) {
     const fontBytes = toByteView(input.fontBytes, 'fontBytes');
     const cmapChecker = createCmapGlyphMapper(fontBytes, faceIndex);

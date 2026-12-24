@@ -380,7 +380,7 @@ export async function bakeRustFontAdvanceTable(options = {}) {
   const fontHash = faceMeta.fontHash >>> 0;
   const unitsPerEm = faceMeta.unitsPerEm >>> 0;
   const hhea = readHheaVerticalUnits(fontBytes, faceIndex);
-  const lineGapPx = Math.fround(Math.fround(fontSizePx * hhea.lineGapUnits) / unitsPerEm);
+  const lineGapPx = Math.fround(Math.fround(Math.fround(fontSizePx) * Math.fround(hhea.lineGapUnits)) / Math.fround(unitsPerEm));
   const glyph0AdvancePx = shaper.exports.fs_advance_of(0xd800);
   const tBeforeEncode = performance.now();
 
