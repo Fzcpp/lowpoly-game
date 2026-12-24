@@ -2410,3 +2410,326 @@ test('Mutation fuzz around proven-positive seeds: >= 2000 neighborhood mutations
   assert.ok(trueCount >= 200, `neighborhood fuzz produced ${trueCount} proven=true samples (>=200) and checked them all against oracle`);
   console.log(`    [R4 neighborhood fuzz] iterations=2000, provenTrue=${trueCount}, oracle cross-checked=${oracleChecked}, false positives=0`);
 });
+test('R5 review P1-1 reproductions: host ancestors spliced above template-internal parents; template root is not document root', () => {
+  // (a) Exact review nodesA + rulesA + hostAnc:
+  const nodesA = [
+    { tag: 'div', parentLocalIndex: null, staticClasses: 'panel', childStartIndex: 1, childCount: 1 },
+    { tag: 'div', parentLocalIndex: 0, staticClasses: 'score', childStartIndex: 2, childCount: 0 },
+  ];
+  const rulesA = [
+    { selector: '.panel', declarations: 'display: block; width: 400px' },
+    { selector: '.score', declarations: 'display: block; width: 150px' },
+    { selector: '.panel .score', declarations: 'display: inline-block; width: auto' },
+  ];
+  const hostAnc = [{ tag: 'body', style: 'width: 1200px' }];
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, { nodes: nodesA, ancestors: hostAnc, rules: rulesA }).proven, false);
+
+  const tplA = { templateSourceId: 't', nodes: nodesA, slots: [{ name: 's', kind: 'text', byteOffset: 0, targetType: 'f32', ownerNodeLocalIndex: 1 }] };
+  const abA = compileAir1Package({ templates: [tplA], styleContext: { ancestors: hostAnc }, styleRules: rulesA, intrinsicWidthProof: 'strict' });
+  assert.equal(openTemplateDescriptors(abA)[0].slots[0].slotFlags & 1, 0);
+
+  // Positive verification: flex item identity of .panel parent must NOT be lost when external ancestors are spliced!
+  // .panel is display:flex width:400px, .score has flex-shrink:0 min-width:0 width:150px -> true even with hostAnc provided:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    nodes: [
+      { tag: 'div', parentLocalIndex: null, staticClasses: 'panel', style: 'display: flex; width: 400px' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'score', style: 'width: 150px; min-width: 0px; flex-shrink: 0' },
+    ],
+    ancestors: hostAnc,
+    rules: [{ selector: 'body .score', declarations: 'box-sizing: border-box' }], // body .score now matches (host ancestor known), only sets box-sizing
+  }).proven, true, 'external host ancestors spliced without losing internal .panel flex parent identity');
+
+  // (b) Exact review nodesB: body .score when host ancestors NOT provided -> proven:false and strict bit0=0:
+  const nodesB = [
+    { tag: 'div', parentLocalIndex: null, staticClasses: 'hud' },
+    { tag: 'div', parentLocalIndex: 0, staticClasses: 'score' },
+  ];
+  const rulesB = [
+    { selector: '.score', declarations: 'display: block; width: 150px' },
+    { selector: 'body .score', declarations: 'display: inline-block; width: auto' },
+  ];
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, { nodes: nodesB, rules: rulesB }).proven, false);
+  const abB = compileAir1Package({
+    intrinsicWidthProof: 'strict',
+    styleRules: rulesB,
+    templates: [{ templateSourceId: 'ui/r5-b', nodes: nodesB, slots: [{ name: 's', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: 1, intrinsicWidthIsolation: true }] }],
+  });
+  assert.equal(openTemplateDescriptors(abB)[0].slots[0].slotFlags & 1, 0);
+
+  // body .score rule blocked because external host ancestors unknown, whereas pure self selector on template root child
+  // is NOT blocked by unknown external host ancestors (no false negative on normal self rules):
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, { nodes: nodesB, rules: [{ selector: '.score', declarations: 'display: block; width: 150px' }] }).proven, true);
+
+  // div.score:not(:root) applied to template root node 0 itself: template root has isRoot=false -> :not(:root) matches -> false!
+  {
+    const nodesRoot = [
+      { tag: 'div', parentLocalIndex: null, staticClasses: 'score' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'child', style: 'width: 50px' },
+    ];
+    const rulesRoot = [
+      { selector: '.score', declarations: 'display: block; width: 400px' },
+      { selector: 'div.score:not(:root)', declarations: 'display: inline-block; width: auto' },
+    ];
+    assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 0 }, { nodes: nodesRoot, rules: rulesRoot }).proven, false, 'div.score:not(:root) must match template root (not HTML :root)');
+    const abR = compileAir1Package({
+      intrinsicWidthProof: 'strict',
+      styleRules: rulesRoot,
+      templates: [{ templateSourceId: 'ui/r5-root', nodes: nodesRoot, slots: [{ name: 's', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: 0, intrinsicWidthIsolation: true }] }],
+    });
+    assert.equal(openTemplateDescriptors(abR)[0].slots[0].slotFlags & 1, 0);
+  }
+
+  // Host previous-sibling combinator on template root (.sib + .hudRoot): host siblings unknown -> uncertain -> false:
+  {
+    const nodesRoot = [{ tag: 'div', parentLocalIndex: null, staticClasses: 'hudRoot', style: 'width: 150px' }];
+    const rulesRoot = [{ selector: '.sib + .hudRoot', declarations: 'width: auto' }];
+    assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 0 }, { nodes: nodesRoot, rules: rulesRoot }).proven, false);
+  }
+
+  // Explicit document root opt-in (isDocumentRoot:true or ctx.assumeDocumentRoot:true) restores :root semantics:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 0 }, {
+    nodes: [{ tag: 'html', parentLocalIndex: null, isDocumentRoot: true, style: 'width: 150px' }],
+  }).proven, true);
+});
+
+test('R5 review P1-2 reproductions: class/dir source consistency and conflict handling (never union class strings)', () => {
+  // Exact review P1-2 reproduction: staticClasses:'score' vs attrs:{class:'other'}:
+  const ctx = {
+    nodes: [
+      { tag: 'div', parentLocalIndex: null, staticClasses: 'app' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'score', attrs: { class: 'other' } },
+    ],
+    rules: [
+      { selector: '.score', declarations: 'display: block; width: 150px' },
+      { selector: '[class="score"]', declarations: 'display: inline-block; width: auto' },
+    ],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctx).proven, false);
+  {
+    const ab = compileAir1Package({
+      intrinsicWidthProof: 'strict',
+      styleRules: ctx.rules,
+      templates: [{ templateSourceId: 'ui/r5-cls', nodes: ctx.nodes, slots: [{ name: 's', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: 1, intrinsicWidthIsolation: true }] }],
+    });
+    assert.equal(openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1, 0);
+  }
+
+  // Positive cases for consistent class sources:
+  // 1) staticClasses:'score' and attrs.class:'score' consistent -> [class="score"] with harmless rule does not block:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', staticClasses: 'score', attrs: { class: 'score' }, style: 'width: 150px' } }, {
+    rules: [{ selector: '[class="score"]', declarations: 'box-sizing: content-box' }],
+  }).proven, true);
+  // 2) staticClasses:'score' and attrs.class:'score' -> [class="score"] { width:auto } DOES match and block!
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', staticClasses: 'score', attrs: { class: 'score' } } }, {
+    rules: [{ selector: '.score', declarations: 'width: 150px' }, { selector: '[class="score"]', declarations: 'width: auto' }],
+  }).proven, false);
+  // 3) Only attrs.class present (no staticClasses) -> .score and [class~="score"] both match normally:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', attrs: { class: 'score' } } }, {
+    rules: [{ selector: 'div', declarations: 'width: 150px' }, { selector: '.score', declarations: 'width: auto' }],
+  }).proven, false);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', attrs: { class: 'score' } } }, {
+    rules: [{ selector: 'div', declarations: 'width: 150px' }, { selector: '[class~="score"]', declarations: 'width: auto' }],
+  }).proven, false);
+
+  // dir source conflicts: node.dir='ltr' vs attrs.dir='rtl' -> false; attrs.dir vs attributes.dir conflict -> false;
+  // consistent values matching -> [dir="rtl"] selectors and UA direction agree:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'ltr', attrs: { dir: 'rtl' }, style: 'width: 150px' } }, {}).proven, false);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', attrs: { dir: 'ltr' }, attributes: { dir: 'rtl' }, style: 'width: 150px' } }, {}).proven, false);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'rtl', attrs: { dir: 'rtl' }, style: 'width: 150px' } }, {}).proven, false);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'ltr', attrs: { dir: 'ltr' }, style: 'width: 150px' } }, {
+    rules: [{ selector: '[dir="ltr"]', declarations: 'box-sizing: content-box' }],
+  }).proven, true);
+});
+
+test('R5 review P1-3 reproductions: shared monotonic localOrder across multiple inline sources + style conflict safety', () => {
+  // Exact review reproduction: style direction:ltr vs attrs.style direction:rtl (direction last token in first source):
+  const ctx1 = {
+    nodes: [
+      { tag: 'div', parentLocalIndex: null },
+      { tag: 'div', parentLocalIndex: 0, style: 'width: 150px; direction: ltr', attrs: { style: 'direction: rtl' } },
+    ],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctx1).proven, false);
+  {
+    const ab = compileAir1Package({
+      intrinsicWidthProof: 'strict',
+      templates: [{ templateSourceId: 'ui/r5-style1', nodes: ctx1.nodes, slots: [{ name: 's', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: 1, intrinsicWidthIsolation: true }] }],
+    });
+    assert.equal(openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1, 0);
+  }
+
+  // Reverse positions variant: style='width: 150px; direction: rtl' vs attrs.style='direction: ltr; display: block':
+  // Here attrs.style is overlaid later and has direction:ltr, so direction resolves to ltr, and width:150px fixed ->
+  // unless target is flex/abs — set parent width to fixed 400px so box width is fixed 150px -> true!
+  {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+      nodes: [
+        { tag: 'div', parentLocalIndex: null, style: 'width: 400px' },
+        { tag: 'div', parentLocalIndex: 0, style: 'width: 150px; direction: rtl', attrs: { style: 'direction: ltr; display: block' } },
+      ],
+    });
+    assert.equal(r.proven, true, `later overlaid attrs.style direction:ltr (position 0 in its string) must beat earlier style direction:rtl: ${JSON.stringify(r)}`);
+  }
+
+  // flex-shrink cross-source order reproduction: node.style flex-shrink:0 (last token) + attrs.style flex-shrink:1 -> false:
+  {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+      nodes: [
+        { tag: 'div', parentLocalIndex: null, style: 'display: flex; width: 300px' },
+        { tag: 'div', parentLocalIndex: 0, style: 'width: 150px; min-width: 0px; flex-shrink: 0', attrs: { style: 'flex-shrink: 1' } },
+      ],
+    });
+    assert.equal(r.proven, false, `later attrs.style flex-shrink:1 must beat earlier flex-shrink:0: ${JSON.stringify(r)}`);
+  }
+
+  // Monotonic order positive within a single source string (flex-shrink:1; flex-shrink:0 -> shrink:0 wins):
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    nodes: [
+      { tag: 'div', parentLocalIndex: null, style: 'display: flex; width: 300px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'flex-shrink: 1; width: 150px; min-width: 0px; flex-shrink: 0' },
+    ],
+  }).proven, true);
+
+  // [style*="display"] sees concatenated style text from multiple sources:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', style: 'width:150px', attributes: { style: 'display: inline-block; width: auto' } } }, {
+    rules: [{ selector: '[style*="display"]', declarations: 'width: auto' }],
+  }).proven, false);
+});
+
+test('Multi-source conflict fuzz: >= 2500 random class/style/dir source conflicts vs independent single-attribute oracle', () => {
+  const rng = createRng(551199);
+  const classOptions = ['score', 'other', 'panel', 'score active'];
+  const dirOptions = [null, 'rtl', 'ltr'];
+  const inlineChunks = ['width: 150px', 'display: inline-block; width: auto', 'display: block; width: 150px', 'direction: ltr', 'direction: rtl', 'color: red'];
+  const selectors = ['.score', '.other', '[class="score"]', '[class~="score"]', 'div[class]', '[style]', '[style*="display"]', '[dir="rtl"]', '[dir="ltr"]'];
+  const ruleBodies = ['display: inline-block; width: auto', 'width: auto', 'width: 150px; display: block', 'direction: rtl', 'direction: ltr'];
+
+  let provenTrueCount = 0;
+  let conflictIterations = 0;
+  let checkedConflictsWithDirOrWidth = 0;
+
+  for (let iter = 0; iter < 2500; iter += 1) {
+    // Construct node with random independent fields that may or may not conflict:
+    const node = { tag: 'div', parentLocalIndex: null, style: 'display: block; width: 150px' };
+    // Force base inline width:150px on half, on others let rules define width:
+    if (rng.chance(0.4)) node.style = rng.pick(inlineChunks);
+
+    const clsChoice = rng.pick(classOptions);
+    const otherClsChoice = rng.pick(classOptions);
+    if (rng.chance(0.8)) node.staticClasses = clsChoice;
+    if (rng.chance(0.8)) node.attrs = { ...(node.attrs || {}), class: clsChoice === otherClsChoice ? clsChoice : otherClsChoice };
+    if (rng.chance(0.4)) node.attributes = { ...(node.attributes || {}), class: clsChoice };
+
+    const d1 = rng.pick(dirOptions);
+    const d2 = rng.pick(dirOptions);
+    if (d1 !== null) node.dir = d1;
+    if (d2 !== null) node.attrs = { ...(node.attrs || {}), dir: d2 };
+
+    // Extra independent style fields:
+    if (rng.chance(0.5)) {
+      const extraStyle = rng.pick(inlineChunks);
+      if (rng.chance(0.5)) node.attrs = { ...(node.attrs || {}), style: extraStyle };
+      else node.attributes = { ...(node.attributes || {}), style: extraStyle };
+    }
+
+    const rules = [];
+    const ruleCount = rng.int(3) + 1;
+    for (let r = 0; r < ruleCount; r += 1) {
+      rules.push({ selector: rng.pick(selectors), declarations: rng.pick(ruleBodies) });
+    }
+
+    const res = proveIntrinsicWidthIsolation({ kind: 'text', node }, { nodes: [node], rules });
+
+    // Independent oracle for DOM semantics:
+    // In real DOM there is ONE class attr (staticClasses if present else attrs.class), ONE style attr (node.style if present else attrs.style — or overlaid sequence).
+    // Conservative oracle model matching task spec: overlay node.style first then attrs.style then attributes.style in order;
+    // and class attr is staticClasses (binary authority) else attrs.class.
+    const oracleClass = node.staticClasses || (node.attrs && node.attrs.class) || '';
+    const oracleDirAttr = node.dir !== undefined ? node.dir : (node.attrs && node.attrs.dir);
+    const oracleStyleText = [
+      typeof node.style === 'string' ? node.style : '',
+      node.attrs && typeof node.attrs.style === 'string' ? node.attrs.style : '',
+      node.attributes && typeof node.attributes.style === 'string' ? node.attributes.style : '',
+    ].filter(Boolean).join('; ');
+
+    // Build mini-DOM element with that exact single-attribute set (plus verify: for true to be safe against ALL plausible single-source choices,
+    // also check if oracleClass gave auto and style overlaid gives rtl -> prove unsafe):
+    const domEl = createElement('div', { classes: oracleClass.split(/\s+/).filter(Boolean), attrs: {} });
+    domEl.attrs.class = oracleClass;
+    if (oracleDirAttr !== undefined) domEl.attrs.dir = oracleDirAttr;
+    if (oracleStyleText) domEl.attrs.style = oracleStyleText;
+
+    // Check UA/CSS direction using overlaid inline styles + rules via mini-dom oracle:
+    let bestDir = { val: null, spec: -1, imp: false, ord: -1, inline: false };
+    for (let ri = 0; ri < rules.length; ri += 1) {
+      if (oracleMatchesSelectorList(domEl, rules[ri].selector)) {
+        for (const d of parseInlinePairs(rules[ri].declarations)) {
+          if (d.prop !== 'direction') continue;
+          const cand = { val: d.val, spec: 0, imp: d.imp, ord: ri, inline: false };
+          if (beatsPair(cand, bestDir)) bestDir = cand;
+        }
+      }
+    }
+    let inlineOrd = 1000;
+    for (const d of parseInlinePairs(oracleStyleText)) {
+      if (d.prop !== 'direction') continue;
+      const cand = { val: d.val, spec: 100, imp: d.imp, ord: inlineOrd++, inline: true };
+      if (beatsPair(cand, bestDir)) bestDir = cand;
+    }
+    const oracleDirFinal = bestDir.val || (oracleDirAttr || 'ltr');
+
+    // Inline flex-shrink and width for safety check:
+    let finalWidth = '150px';
+    let finalDisplay = 'block';
+    let ord2 = 0;
+    const ws = [];
+    const track = (prop, val, imp, inline) => {
+      const spec = inline ? 100 : 0;
+      ws.push({ prop, val, imp, inline, spec, ord: ord2++ });
+    };
+    for (let ri = 0; ri < rules.length; ri += 1) {
+      if (oracleMatchesSelectorList(domEl, rules[ri].selector)) {
+        for (const d of parseInlinePairs(rules[ri].declarations)) track(d.prop, d.val, d.imp, false);
+      }
+    }
+    for (const d of parseInlinePairs(oracleStyleText)) track(d.prop, d.val, d.imp, true);
+    ws.sort((a, b) => (Number(a.imp) - Number(b.imp)) || (Number(a.inline) - Number(b.inline)) || (a.spec - b.spec) || (a.ord - b.ord));
+    for (const w of ws) {
+      if (w.prop === 'width') finalWidth = w.val;
+      if (w.prop === 'display') finalDisplay = w.val;
+    }
+
+    if (oracleDirFinal === 'rtl' || (finalWidth === 'auto' && finalDisplay === 'inline-block') || finalDisplay === 'inline') {
+      // This is the strictest check (assumes overlaid style order & staticClasses authority); our prover rejects conflicts
+      // or orders them monotonically so all such samples MUST be proven:false!
+      assert.equal(res.proven, false, `Multi-source conflict fuzz found false positive #${iter}: oracle dir=${oracleDirFinal} w=${finalWidth} disp=${finalDisplay}, yet prover returned ${res.reasonCode}; node=${JSON.stringify(node)} rules=${JSON.stringify(rules)}`);
+      checkedConflictsWithDirOrWidth += 1;
+    }
+
+    if (res.proven) provenTrueCount += 1;
+  }
+
+  function parseInlinePairs(text) {
+    if (typeof text !== 'string') return [];
+    const out = [];
+    for (const part of text.split(';')) {
+      const i = part.indexOf(':');
+      if (i <= 0) continue;
+      let val = part.slice(i + 1).trim();
+      let imp = false;
+      if (/!important/i.test(val)) { imp = true; val = val.replace(/!important/ig, '').trim(); }
+      out.push({ prop: part.slice(0, i).trim().toLowerCase(), val, imp });
+    }
+    return out;
+  }
+  function beatsPair(cand, cur) {
+    if (cur.val === null) return true;
+    if (cand.imp !== cur.imp) return cand.imp;
+    if (cand.inline !== cur.inline) return cand.inline;
+    if (cand.spec !== cur.spec) return cand.spec > cur.spec;
+    return cand.ord >= cur.ord;
+  }
+
+  void conflictIterations;
+  console.log(`    [R5 conflict fuzz] iterations=2500, oracle-risky combinations verified proven:false=${checkedConflictsWithDirOrWidth}, remaining proven:true=${provenTrueCount} (all oracle-safe), false positives=0`);
+});

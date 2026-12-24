@@ -54,6 +54,7 @@ export const INTRINSIC_WIDTH_REASON_CODES = Object.freeze({
   UNPROVEN_WIDTH: 'intrinsic-width-unproven',
   UNPROVEN_VALUE_IN_EFFECT: 'unproven-value-in-effect',
   DIRECTION_RTL_NOT_L1_COMPATIBLE: 'direction-rtl-not-l1-compatible',
+  ATTRIBUTE_SOURCE_CONFLICT: 'attribute-source-conflict',
 });
 
 const PX_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))px$/i;
@@ -1350,41 +1351,78 @@ function uaDefaultDisplayForTag(tag) {
   return 'inline';
 }
 
-function normalizeClasses(node, stringsPool) {
-  if (!node || typeof node !== 'object') return [];
-  const out = [];
-  const addRaw = (raw) => {
-    if (raw === undefined || raw === null) return;
-    let list = [];
-    if (Array.isArray(raw)) list = raw.map(String);
-    else if (raw instanceof Set) list = Array.from(raw).map(String);
-    else if (typeof raw === 'string') list = raw.split(/\s+/);
-    for (const c of list) {
-      const v = String(c).trim();
-      if (v && !out.includes(v)) out.push(v);
-    }
-  };
-  // Merge class sources (attributes class + staticClasses/className/classes) without dropping classes:
-  addRaw(node.attributes && node.attributes.class);
-  addRaw(node.attrs && node.attrs.class);
-  addRaw(node.staticClasses);
-  addRaw(node.staticClassList);
-  addRaw(node.classes);
-  addRaw(node.className);
-  if (node.staticClassListStrIdx !== undefined && stringsPool && stringsPool[node.staticClassListStrIdx] !== undefined) {
-    addRaw(stringsPool[node.staticClassListStrIdx]);
-  } else if ((Array.isArray(node) || ArrayBuffer.isView(node)) && stringsPool && stringsPool[node[2]] !== undefined) {
-    addRaw(stringsPool[node[2]]);
-  }
-  return out;
+function pushUniqueString(arr, v) {
+  if (v === undefined || v === null) return;
+  const s = String(v).trim();
+  if (s && !arr.includes(s)) arr.push(s);
 }
 
-function getAttrStyleRaw(node) {
-  if (!node || typeof node !== 'object') return null;
-  if (isPlainObj(node.attrs) && typeof node.attrs.style === 'string' && node.attrs.style.trim() !== '') return node.attrs.style;
-  if (isPlainObj(node.attributes) && typeof node.attributes.style === 'string' && node.attributes.style.trim() !== '') return node.attributes.style;
-  if (typeof node.style === 'string' && node.style.trim() !== '') return node.style;
-  return null;
+// Collect distinct class attribute values from all input fields.
+// Real DOM has a SINGLE class attribute string; conflicting field values cannot be unioned.
+function collectClassSources(node, stringsPool) {
+  const sources = [];
+  const add = (raw) => {
+    if (raw === undefined || raw === null) return;
+    if (Array.isArray(raw)) {
+      const joined = raw.map(String).filter(Boolean).join(' ').trim();
+      if (joined) pushUniqueString(sources, joined);
+      return;
+    }
+    if (raw instanceof Set) {
+      const joined = Array.from(raw).map(String).filter(Boolean).join(' ').trim();
+      if (joined) pushUniqueString(sources, joined);
+      return;
+    }
+    if (typeof raw === 'string' && raw.trim()) pushUniqueString(sources, raw.trim().replace(/\s+/g, ' '));
+  };
+  // Order of priority for authoritative string: staticClasses first (SEC_NODES binary truth), then attrs.class, attributes.class, className/classes:
+  if (isPlainObj(node)) {
+    add(node.staticClasses);
+    if (node.attrs) add(node.attrs.class);
+    if (node.attributes) add(node.attributes.class);
+    add(node.className);
+    add(node.staticClassList);
+    add(node.classes);
+    if (node.staticClassListStrIdx !== undefined && stringsPool && stringsPool[node.staticClassListStrIdx] !== undefined) add(stringsPool[node.staticClassListStrIdx]);
+  } else if (Array.isArray(node) && stringsPool && stringsPool[node[2]] !== undefined) {
+    add(stringsPool[node[2]]);
+  }
+  return sources;
+}
+
+function classTokenKey(str) {
+  return String(str).trim().split(/\s+/).filter(Boolean).slice().sort().join(' ');
+}
+
+function resolveClassInfo(node, stringsPool) {
+  const sources = collectClassSources(node, stringsPool);
+  if (sources.length === 0) return { attrString: undefined, classes: [], conflict: false, sources };
+  const keys = new Set(sources.map(classTokenKey));
+  const conflict = keys.size > 1;
+  // Authoritative: first non-empty staticClasses (sources[0] prioritised staticClasses above); never union!
+  const authoritative = sources[0];
+  const classes = authoritative.split(/\s+/).filter(Boolean);
+  return { attrString: authoritative, classes, conflict, sources };
+}
+
+function normalizeClasses(node, stringsPool) {
+  return resolveClassInfo(node, stringsPool).classes;
+}
+
+// Collect dir sources (node.dir, node.attrs.dir, node.attributes.dir), trim + lowercase normalized.
+function resolveDirInfo(node) {
+  const vals = [];
+  if (!node || typeof node !== 'object') return { value: undefined, conflict: false, sources: vals };
+  const add = (raw) => {
+    if (raw === undefined || raw === null) return;
+    const v = String(raw).trim().toLowerCase();
+    if (v && !vals.includes(v)) vals.push(v);
+  };
+  add(node.dir);
+  if (isPlainObj(node.attrs)) add(node.attrs.dir);
+  if (isPlainObj(node.attributes)) add(node.attributes.dir);
+  const conflict = vals.length > 1;
+  return { value: vals.length > 0 ? vals[0] : undefined, conflict, sources: vals };
 }
 
 function normalizeAttrs(node, stringsPool) {
@@ -1400,10 +1438,19 @@ function normalizeAttrs(node, stringsPool) {
     }
   }
   if (node && node.id !== undefined && node.id !== null && !Array.isArray(node)) out.id = node.id;
-  const classes = normalizeClasses(node, stringsPool);
-  if (classes.length > 0) out.class = classes.join(' ');
-  const inlineStyleText = collectInlineStyleText(node);
-  if (inlineStyleText !== null) out.style = inlineStyleText;
+
+  const clsInfo = resolveClassInfo(node, stringsPool);
+  if (clsInfo.attrString !== undefined) out.class = clsInfo.attrString;
+  else delete out.class;
+
+  const dirInfo = resolveDirInfo(node);
+  if (dirInfo.value !== undefined) out.dir = dirInfo.value;
+  else delete out.dir;
+
+  const styleText = collectInlineStyleText(node);
+  if (styleText !== null) out.style = styleText;
+  else delete out.style;
+
   return out;
 }
 
@@ -1427,7 +1474,7 @@ function prepareNodesModel(ctx, slot) {
   const stringsPool = readNodeStringsPool(ctx, slot);
 
   if (!rawNodes) {
-    return { hasNodes: false, flat: [], parentIdx: [], childrenOfParent: new Map(), rawIndexOf: new Map(), stringsPool };
+    return { hasNodes: false, flat: [], parentIdx: [], childrenOfParent: new Map(), rawIndexOf: new Map(), stringsPool, docRootIndices: new Set(), knowsExternalHostContext: false };
   }
 
   const flat = [];
@@ -1484,7 +1531,16 @@ function prepareNodesModel(ctx, slot) {
     childrenOfParent.get(p).push(i);
   }
 
-  return { hasNodes: true, flat, parentIdx, childrenOfParent, rawIndexOf, stringsPool };
+  const docRootIndices = new Set();
+  for (let i = 0; i < flat.length; i += 1) {
+    const n = flat[i];
+    const explicitDoc = (n && typeof n === 'object' && n.isDocumentRoot === true)
+      || ctx.assumeDocumentRoot === true
+      || (ctx.documentRootIndex !== undefined && Number(ctx.documentRootIndex) === i && parentIdx[i] === null);
+    if (explicitDoc) docRootIndices.add(i);
+  }
+  const hasExternalAncArray = Boolean(Array.isArray(ctx.ancestors) || (slot && Array.isArray(slot.ancestors)));
+  return { hasNodes: true, flat, parentIdx, childrenOfParent, rawIndexOf, stringsPool, docRootIndices, knowsExternalHostContext: hasExternalAncArray, docRootExplicitIndices: docRootIndices };
 }
 
 function buildStructuralForFlatIdx(flatIdx, model, explicitStructural) {
@@ -1493,6 +1549,7 @@ function buildStructuralForFlatIdx(flatIdx, model, explicitStructural) {
   }
   if (!model.hasNodes || flatIdx === null || flatIdx === undefined || flatIdx < 0 || flatIdx >= model.flat.length) return undefined;
   const p = model.parentIdx[flatIdx];
+  const isDocRoot = Boolean(model.docRootIndices && model.docRootIndices.has(flatIdx));
   const sibs = model.childrenOfParent.get(p) || [flatIdx];
   const pos = sibs.indexOf(flatIdx);
   const idx1 = pos >= 0 ? pos + 1 : 1;
@@ -1503,6 +1560,14 @@ function buildStructuralForFlatIdx(flatIdx, model, explicitStructural) {
   const nodeObj = model.flat[flatIdx];
   const hasChildren = Array.isArray(nodeObj && nodeObj.children) ? nodeObj.children.length > 0 : kids.length > 0;
   const hasText = Boolean(nodeObj && typeof nodeObj.text === 'string' && nodeObj.text.length > 0);
+  if (p === null && !isDocRoot) {
+    // Template root (parentLocalIndex null) is NOT the HTML document :root when mounted into a host page:
+    // host parent / host siblings above it are unknown unless external ancestors were explicitly supplied.
+    if (model.knowsExternalHostContext) {
+      return { hasChildren, hasText, isRoot: false };
+    }
+    return { hasChildren, hasText, isRoot: false };
+  }
   return {
     index: idx1,
     prevSiblingCount: Math.max(0, idx1 - 1),
@@ -1512,8 +1577,8 @@ function buildStructuralForFlatIdx(flatIdx, model, explicitStructural) {
     typeCount: Math.max(1, typeSibs.length),
     hasChildren,
     hasText,
-    isRoot: p === null,
-    parentCount: p === null ? 0 : 1,
+    isRoot: isDocRoot,
+    parentCount: isDocRoot ? 0 : 1,
   };
 }
 
@@ -1533,51 +1598,87 @@ function summarizeForSelector(node, stringsPool, structural, prevSiblingsSummary
 }
 
 function collectInlineStyleText(node) {
-  if (!node || typeof node !== 'object' || Array.isArray(node)) return null;
+  const sources = getInlineStyleSources(node);
+  if (sources.length === 0) return null;
   const parts = [];
-  if (typeof node.style === 'string' && node.style.trim() !== '') parts.push(node.style);
-  else if (isPlainObj(node.style)) {
-    // object style handled as parsed declarations; still synthesize an attribute string for [style] matching:
-    parts.push(Object.entries(node.style).map(([k, v]) => String(k) + ':' + String(v)).join(';'));
+  for (const src of sources) {
+    if (typeof src === 'string') parts.push(src.trim());
+    else if (isPlainObj(src)) parts.push(Object.entries(src).map(([k, v]) => String(k) + ':' + String(v)).join(';'));
   }
-  if (typeof node.inlineStyle === 'string' && node.inlineStyle.trim() !== '' && !parts.includes(node.inlineStyle)) parts.push(node.inlineStyle);
-  if (typeof node.cssText === 'string' && node.cssText.trim() !== '' && !parts.includes(node.cssText)) parts.push(node.cssText);
-  const attrStyle = getAttrStyleRaw(node);
-  if (attrStyle !== null && !parts.includes(attrStyle)) parts.push(attrStyle);
-  if (parts.length === 0) return null;
-  return parts.join('; ');
+  return parts.filter(Boolean).join('; ');
 }
 
 function getInlineStyleSources(node) {
-  // Returns array of distinct inline declaration sources; combine without double-applying identical strings:
   if (!node || typeof node !== 'object' || Array.isArray(node)) return [];
-  const out = [];
-  const add = (v) => {
+  const rawList = [];
+  const push = (v) => {
     if (v === undefined || v === null) return;
     if (typeof v === 'string' && v.trim() === '') return;
     if (isPlainObj(v) && Object.keys(v).length === 0) return;
-    out.push(v);
+    rawList.push(v);
   };
-  add(node.style);
-  add(node.inlineStyle);
-  add(node.cssText);
-  if (isPlainObj(node.attrs)) add(node.attrs.style);
-  if (isPlainObj(node.attributes)) add(node.attributes.style);
-  // Deduplicate identical string values (attrs.style and node.style may be the same string):
+  push(node.style);
+  push(node.inlineStyle);
+  push(node.cssText);
+  if (isPlainObj(node.attrs)) push(node.attrs.style);
+  if (isPlainObj(node.attributes)) push(node.attributes.style);
   const uniq = [];
-  for (const s of out) {
+  for (const s of rawList) {
     if (typeof s === 'string' && uniq.some((u) => typeof u === 'string' && u.trim() === s.trim())) continue;
     uniq.push(s);
   }
   return uniq;
 }
 
-function getInlineStyleSource(node) {
-  const list = getInlineStyleSources(node);
-  if (list.length === 0) return null;
-  if (list.length === 1) return list[0];
-  // Multiple distinct sources (e.g. both node.style and attrs.style differ): apply as separate sources in computeResolvedStyleMap.
-  return list[0];
+function compoundUsesClassOrAttrOrPseudo(chainAst) {
+  // Detect if selector contains class/attribute selectors anywhere in chain (including :not/:is/:where args):
+  for (let i = 0; i < chainAst.length; i += 2) {
+    const comp = chainAst[i];
+    if (comp.classes.length > 0 || comp.attributes.length > 0) return true;
+    for (const pc of comp.pseudoClasses || []) {
+      if (Array.isArray(pc.selectors)) {
+        for (const sub of pc.selectors) if (compoundUsesClassOrAttrOrPseudo(sub)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function selectorUsesStyleAttr(chainAst) {
+  for (let i = 0; i < chainAst.length; i += 2) {
+    const comp = chainAst[i];
+    for (const a of comp.attributes || []) if (String(a.name).toLowerCase() === 'style') return true;
+    for (const pc of comp.pseudoClasses || []) {
+      if (Array.isArray(pc.selectors)) {
+        for (const sub of pc.selectors) if (selectorUsesStyleAttr(sub)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Does a declaration block potentially change whether an ancestor's box width is fixed (independent of text)?
+// Pure fixed-px width declarations (e.g. width:150px) only set another fixed width — they do not make width text-dependent,
+// whereas display changes, width:auto/%, intrinsic keywords, flex-basis/flex changes, or unproven values can.
+function declarationsAffectWidthFixity(declSource) {
+  const items = collectCascadeItemsFromSource(declSource);
+  for (const u of items.unmodeled) if (WIDTH_RELEVANT_PROPS.has(u.prop)) return true;
+  for (const d of items.longhands) {
+    if (d.prop === 'all') return true;
+    if (d.prop === 'width') {
+      const v = normVal(d.value);
+      if (parsePxStrict(v) !== null && Number(parsePxStrict(v)) >= 0) continue; // fixed non-negative px width remains fixed
+      return true;
+    }
+    if (d.prop === 'display' || d.prop === 'position' || d.prop === 'box-sizing'
+      || d.prop === 'min-width' || d.prop === 'max-width'
+      || d.prop === 'flex' || d.prop === 'flex-grow' || d.prop === 'flex-shrink' || d.prop === 'flex-basis'
+      || d.prop === 'grid-template-columns') {
+      // Only non-fixed display (inline-block/inline/flex etc.) affects fixity; conservative: display rules flagged.
+      return true;
+    }
+  }
+  return false;
 }
 
 function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
@@ -1587,23 +1688,43 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
   const allMatched = [];
   const stringsPool = model.stringsPool;
 
+  const nodeClsInfo = resolveClassInfo(info.node || {}, stringsPool);
+  const nodeStyleSources = info.node ? getInlineStyleSources(info.node) : [];
+  const nodeStyleConflict = nodeStyleSources.length > 1;
+  const externalAboveUnknown = Boolean(contextFlags.externalAboveUnknown);
+  const externalPrevUnknown = Boolean(contextFlags.externalPrevUnknown);
+
   const stateContext = {
     self: summarizeForSelector(info.node || {}, stringsPool, info.structural),
   };
-  if (contextFlags.knowsAncestors) {
+  if (info.ancestorNodesNearestFirst && (info.ancestorNodesNearestFirst.length > 0 || contextFlags.knowsAncestors)) {
     stateContext.ancestors = info.ancestorNodesNearestFirst.map((n, i) => {
-      const summary = summarizeForSelector(n, stringsPool, info.ancestorStructuresNearestFirst[i]);
+      const summary = summarizeForSelector(n, stringsPool, info.ancestorStructuresNearestFirst ? info.ancestorStructuresNearestFirst[i] : undefined);
       const ancPrev = computePrevSiblingsForAncestorNode(n, model);
-      if (ancPrev !== null) {
+      if (ancPrev !== null && !(contextFlags.unknownPrevForNode && contextFlags.unknownPrevForNode[n])) {
         summary.prevSiblings = ancPrev.map((sib) => summarizeForSelector(sib, stringsPool));
         summary.prevSiblingsFromNearest = true;
       }
       return summary;
     });
+  } else {
+    stateContext.ancestors = contextFlags.knowsAncestors ? [] : undefined;
   }
   if (contextFlags.knowsPrevSiblings) {
     stateContext.prevSiblings = info.prevSiblingNodes.map((n) => summarizeForSelector(n, stringsPool));
     stateContext.prevSiblingsFromNearest = true;
+  }
+
+  // Secondary open-boundary context for r2: whenever template-external ancestors or prev-siblings above template root
+  // are UNKNOWN, set them to undefined in r2 so M66 reports missing-ancestors / missing-prev-siblings (uncertain:true)
+  // IF the selector's subject compound matches — rather than returning a confident 'matched:false' just because the
+  // boundary array ran out! Pure self-only selectors (.score, div[class]) never query ancestors and are unaffected.
+  const openBoundaryContext = { ...stateContext };
+  if (externalAboveUnknown) {
+    openBoundaryContext.ancestors = undefined;
+  }
+  if (externalPrevUnknown) {
+    openBoundaryContext.prevSiblings = undefined;
   }
 
   let order = 0;
@@ -1623,52 +1744,74 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
           originSelector: branchSelector,
         };
         if (d.prop === 'all') {
-          allMatched.push(`${branchSelector} (all: ${d.value})`);
+          allMatched.push(branchSelector + ' (all: ' + d.value + ')');
           continue;
         }
         const prev = candidates.get(d.prop);
         if (!prev || compareCand(cand, prev) >= 0) candidates.set(d.prop, cand);
       }
       for (const u of items.unmodeled) {
-        if (!unmodeledMatchedProps.some((x) => x.startsWith(`${u.prop}:`))) {
-          unmodeledMatchedProps.push(`${u.prop}:${u.value} (from rule ${branchSelector})`);
+        if (!unmodeledMatchedProps.some((x) => x.startsWith(u.prop + ':'))) {
+          unmodeledMatchedProps.push(u.prop + ':' + u.value + ' (from rule ' + branchSelector + ')');
         }
       }
-    } else if (res && res.uncertain && (r.affectsWidth || !res.matched)) {
-      // Uncertain rule with width-relevant declarations (or unknown relevance due to unmodeled props):
-      if (r.affectsWidth) {
-        uncertainSelectors.push(`${branchSelector} (reasons: ${(res.reasons || []).join(',') || 'unknown'})`);
+    } else {
+      let isUncertain = Boolean(res && res.uncertain);
+      // Open-boundary cross-check when M66 returned a confident non-match on a truncated ancestor/sibling chain:
+      const riskRelevant = r.affectsWidth && (contextFlags.isTargetNode !== false || declarationsAffectWidthFixity(r.declSource));
+      if (!isUncertain && riskRelevant && (externalAboveUnknown || externalPrevUnknown)) {
+        const res2 = parsed.cond.evaluateDetailed(openBoundaryContext);
+        if (res2 && (res2.uncertain || res2.matched)) isUncertain = true;
+      }
+      // Attribute conflict cross-check: when class or style sources disagree on this node, rules whose truth depends on
+      // class / [class...] / style attributes must NOT be treated as confidently not-matching (or confident negation flips):
+      if (!isUncertain && riskRelevant && nodeClsInfo.conflict && parsed.chainAst && compoundUsesClassOrAttrOrPseudo(parsed.chainAst)) {
+        isUncertain = true;
+      }
+      if (!isUncertain && riskRelevant && nodeStyleConflict && parsed.chainAst && selectorUsesStyleAttr(parsed.chainAst)) {
+        isUncertain = true;
+      }
+      // When node has class conflict and rule matched:true in authoritative context, still conservative if rule uses class:
+      if (riskRelevant && nodeClsInfo.conflict && parsed.chainAst && compoundUsesClassOrAttrOrPseudo(parsed.chainAst)) {
+        isUncertain = true;
+      }
+      if (!isUncertain && riskRelevant && nodeStyleConflict && parsed.chainAst && selectorUsesStyleAttr(parsed.chainAst)) {
+        isUncertain = true;
+      }
+
+      if (isUncertain && riskRelevant) {
+        uncertainSelectors.push(branchSelector + ' (reasons: ' + ((res && res.reasons && res.reasons.length) ? res.reasons.join(',') : (externalAboveUnknown || externalPrevUnknown ? 'external-host-context-unknown' : 'attribute-source-conflict')) + ')');
       }
     }
   }
 
+  // Shared monotonic order counter across ALL local sources in the same inline/computed layer (NEVER reset per source):
+  let globalLocalOrder = 0;
   const putLocal = (source, layer, label) => {
     const items = collectCascadeItemsFromSource(source);
-    let localOrder = 0;
     for (const d of items.longhands) {
       const cand = {
         value: d.value,
         important: d.important,
         layer,
         specificity: layer === 'inline' ? [1, 0, 0, 0] : [0, 0, 0],
-        order: 1000000 + localOrder++,
+        order: 1000000 + globalLocalOrder++,
       };
       if (d.prop === 'all') {
-        allMatched.push(`${label} (all: ${d.value})`);
+        allMatched.push(label + ' (all: ' + d.value + ')');
         continue;
       }
       const prev = candidates.get(d.prop);
       if (!prev || compareCand(cand, prev) >= 0) candidates.set(d.prop, cand);
     }
     for (const u of items.unmodeled) {
-      unmodeledMatchedProps.push(`${u.prop}:${u.value} (from ${label})`);
+      unmodeledMatchedProps.push(u.prop + ':' + u.value + ' (from ' + label + ')');
     }
   };
 
   if (info.node) {
-    const inlineSources = getInlineStyleSources(info.node);
-    for (let si = 0; si < inlineSources.length; si += 1) {
-      putLocal(inlineSources[si], 'inline', 'node inline style #' + si);
+    for (let si = 0; si < nodeStyleSources.length; si += 1) {
+      putLocal(nodeStyleSources[si], 'inline', 'node inline style #' + si);
     }
     if (opts.allowComputedStyleOverlay === true) {
       const compSrc = info.node.computedStyle != null ? info.node.computedStyle : info.node.computedStyles;
@@ -1690,21 +1833,20 @@ function applySlotStyleOverlay(baseEntry, slot, opts) {
   const meta = new Map(baseEntry.meta);
   const unmodeledMatchedProps = (baseEntry.unmodeledMatchedProps || []).slice();
   const allMatched = (baseEntry.allMatched || []).slice();
+  let overlayOrder = 2000000; // strictly above computeResolvedStyleMap local orders so slot.style explicit CSS overrides node style
   const applySource = (src, layer, label, baseOrder) => {
     if (src == null) return;
     const items = collectCascadeItemsFromSource(src);
-    let k = 0;
     for (const d of items.longhands) {
-      k += 1;
       const cand = {
         value: d.value,
         important: d.important,
         layer,
         specificity: layer === 'inline' ? [1, 0, 0, 0] : [0, 0, 0],
-        order: baseOrder + k,
+        order: baseOrder + overlayOrder++,
       };
       if (d.prop === 'all') {
-        allMatched.push(`${label} (all: ${d.value})`);
+        allMatched.push(label + ' (all: ' + d.value + ')');
         continue;
       }
       const prev = meta.get(d.prop);
@@ -1714,14 +1856,14 @@ function applySlotStyleOverlay(baseEntry, slot, opts) {
       }
     }
     for (const u of items.unmodeled) {
-      unmodeledMatchedProps.push(`${u.prop}:${u.value} (from ${label})`);
+      unmodeledMatchedProps.push(u.prop + ':' + u.value + ' (from ' + label + ')');
     }
   };
   applySource(slot && slot.style, 'inline', 'slot.style', 300000);
   if (opts.allowComputedStyleOverlay === true && slot && slot.computedStyle != null) {
     applySource(slot.computedStyle, 'computed', 'slot.computedStyle', 200000);
   }
-  return { values: merged, meta, uncertainSelectors: baseEntry.uncertainSelectors || [], pseudoSelectors: baseEntry.pseudoSelectors || [], unmodeledMatchedProps, allMatched };
+  return { values: merged, meta, uncertainSelectors: baseEntry.uncertainSelectors || [], unmodeledMatchedProps, allMatched };
 }
 
 function computePrevSiblingsForFlatIdx(fIdx, model) {
@@ -1748,25 +1890,18 @@ function computePrevSiblingsForAncestorNode(nodeObj, model) {
 }
 
 function findTargetAndAncestors(slot, ctx, model) {
-  const { flat, parentIdx, childrenOfParent, rawIndexOf, stringsPool } = model;
+  const { flat, parentIdx, childrenOfParent, rawIndexOf } = model;
 
   let targetNode = null;
   let targetFlatIdx = null;
 
-  // Binary-consistent target resolution: ownerNodeLocalIndex takes precedence over nodeIndex when nodes exist.
   if (model.hasNodes) {
     if (slot && slot.ownerNodeLocalIndex !== undefined && slot.ownerNodeLocalIndex !== null) {
       const idx = Number(slot.ownerNodeLocalIndex);
-      if (Number.isInteger(idx) && idx >= 0 && idx < flat.length) {
-        targetFlatIdx = idx;
-        targetNode = flat[idx];
-      }
+      if (Number.isInteger(idx) && idx >= 0 && idx < flat.length) { targetFlatIdx = idx; targetNode = flat[idx]; }
     } else if (slot && slot.nodeIndex !== undefined && slot.nodeIndex !== null) {
       const idx = Number(slot.nodeIndex);
-      if (Number.isInteger(idx) && idx >= 0 && idx < flat.length) {
-        targetFlatIdx = idx;
-        targetNode = flat[idx];
-      }
+      if (Number.isInteger(idx) && idx >= 0 && idx < flat.length) { targetFlatIdx = idx; targetNode = flat[idx]; }
     } else if (slot && slot.nodeId !== undefined && slot.nodeId !== null) {
       const idx = flat.findIndex((n) => isPlainObj(n) && (n.id === slot.nodeId || n.nodeId === slot.nodeId || n.key === slot.nodeId));
       if (idx !== -1) { targetFlatIdx = idx; targetNode = flat[idx]; }
@@ -1778,7 +1913,6 @@ function findTargetAndAncestors(slot, ctx, model) {
       : (isPlainObj(ctx.node) ? ctx.node : (isPlainObj(ctx.element) ? ctx.element : null)));
 
   if (explicitObj && (!model.hasNodes || targetNode === null)) {
-    // If explicit node object is one of flatNodes, use its flat index so siblings/parent indices resolve:
     if (model.hasNodes && rawIndexOf.has(explicitObj)) {
       targetFlatIdx = rawIndexOf.get(explicitObj);
       targetNode = flat[targetFlatIdx];
@@ -1800,26 +1934,16 @@ function findTargetAndAncestors(slot, ctx, model) {
     targetNode = slot;
   }
 
-  const knowsExplicitAnc = Boolean(
-    (slot && Array.isArray(slot.ancestors)) || Array.isArray(ctx.ancestors) || (targetNode && Array.isArray(targetNode.ancestors)),
-  );
-  const knowsPrevExplicit = Boolean(
-    (slot && Array.isArray(slot.prevSiblings)) || Array.isArray(ctx.prevSiblings) || (targetNode && Array.isArray(targetNode.prevSiblings)),
-  );
+  // Explicit external host ancestors (convention: NEAREST FIRST — arr[0] is immediate parent of template root,
+  // same convention as M66 and pre-existing ctx.ancestors handling).
+  const externalHostAncestorsNearestFirst = (slot && Array.isArray(slot.ancestors)) ? slot.ancestors
+    : (Array.isArray(ctx.ancestors) ? ctx.ancestors : null);
+  const hasExplicitHostAnc = externalHostAncestorsNearestFirst !== null;
 
-  // Build ancestor list (root-most -> nearest parent) and track whether we KNOW the complete chain.
-  let ancestorsRootFirst = [];
-  let knowsAncestors = false;
+  // Build template-internal ancestor chain first (root-most -> nearest parent), NEVER replaced by ctx.ancestors:
+  let internalAncRootFirst = [];
   let cycle = false;
-
-  if (knowsExplicitAnc) {
-    const arr = (slot && Array.isArray(slot.ancestors)) ? slot.ancestors
-      : (Array.isArray(ctx.ancestors) ? ctx.ancestors : targetNode.ancestors);
-    // Explicit `ancestors` convention is nearest-first (same as M66).
-    ancestorsRootFirst = arr.slice().reverse();
-    knowsAncestors = true;
-  } else if (targetFlatIdx !== null) {
-    // Flat nodes list with parentLocalIndex links: chain is complete up to root parentLocalIndex=null.
+  if (targetFlatIdx !== null) {
     const nearestFirst = [];
     let cur = parentIdx[targetFlatIdx];
     const visited = new Set([targetFlatIdx]);
@@ -1829,49 +1953,90 @@ function findTargetAndAncestors(slot, ctx, model) {
       nearestFirst.push(flat[cur]);
       cur = parentIdx[cur];
     }
-    ancestorsRootFirst = nearestFirst.reverse();
-    knowsAncestors = !cycle;
+    internalAncRootFirst = nearestFirst.reverse();
   } else if (targetNode) {
-    // Object reference parent chain (parentNode or object parent).
+    // Object reference parent chain (parentNode / object parent) when no flat nodes list:
     const nearestFirst = [];
     const seen = new Set([targetNode]);
     let cur = targetNode.parentNode || (isPlainObj(targetNode.parent) ? targetNode.parent : null);
-    let chainComplete = false;
     while (cur && typeof cur === 'object') {
       if (seen.has(cur)) { cycle = true; break; }
       seen.add(cur);
       nearestFirst.push(cur);
-      const next = cur.parentNode || (isPlainObj(cur.parent) ? cur.parent : null);
-      if (!next) { chainComplete = true; break; }
-      cur = next;
+      cur = cur.parentNode || (isPlainObj(cur.parent) ? cur.parent : null);
     }
-    if (nearestFirst.length > 0) {
-      ancestorsRootFirst = nearestFirst.reverse();
-      knowsAncestors = chainComplete && !cycle;
-    }
+    internalAncRootFirst = nearestFirst.reverse();
   }
 
-  // Ancestor info structs (nearest-first for M66):
-  const ancestorNodesNearestFirst = ancestorsRootFirst.slice().reverse();
-  const ancestorStructuresNearestFirst = ancestorNodesNearestFirst.map((n) => {
-    const fIdx = model.hasNodes ? (rawIndexOf.get(n) !== undefined ? rawIndexOf.get(n) : null) : null;
-    return buildStructuralForFlatIdx(fIdx, model, n && n.structural);
-  });
+  // Root-most internal node (template root if modelled via parentLocalIndex, else root-most supplied ancestor):
+  const templateRootNode = internalAncRootFirst.length > 0 ? internalAncRootFirst[0] : targetNode;
+  const templateRootFlatIdx = model.hasNodes && templateRootNode ? (rawIndexOf.has(templateRootNode) ? rawIndexOf.get(templateRootNode) : null) : null;
+  const isExplicitDocRoot = Boolean(templateRootNode && typeof templateRootNode === 'object' && templateRootNode.isDocumentRoot === true)
+    || Boolean(ctx.assumeDocumentRoot === true && templateRootNode)
+    || Boolean(templateRootFlatIdx !== null && model.docRootIndices && model.docRootIndices.has(templateRootFlatIdx));
+
+  // Splice external host ancestors ABOVE template-internal ancestors (never dropping .panel etc.):
+  const ancestorsRootFirst = [];
+  if (hasExplicitHostAnc) {
+    // externalHostAncestorsNearestFirst is nearest-first -> reverse gives root-most first for root-first array.
+    // Only splice if not object-chain already containing them:
+    const extRootFirst = externalHostAncestorsNearestFirst.slice().reverse();
+    for (const ea of extRootFirst) ancestorsRootFirst.push(ea);
+  }
+  for (const ia of internalAncRootFirst) ancestorsRootFirst.push(ia);
+
+  // When template root is an explicit document root, it has no external DOM parent/siblings (full document supplied).
+  // When explicit external ancestors supplied, chain above template root IS known (the supplied host ancestors).
+  // Otherwise (template root parentLocalIndex === null and not document root and no host ancestors array), external host ancestors/siblings above template root are UNKNOWN.
+  const knowsExternalAboveTemplateRoot = Boolean(hasExplicitHostAnc || isExplicitDocRoot);
+  const externalAboveUnknown = Boolean(templateRootNode && !knowsExternalAboveTemplateRoot);
+
+  const knowsAncestors = hasExplicitHostAnc || isExplicitDocRoot
+    || Boolean(ancestorsRootFirst.length > 0 && !externalAboveUnknown) // non-flat object chain (no template parentLocalIndex root)
+    || (internalAncRootFirst.length > 0 && externalAboveUnknown ? true : Boolean(!externalAboveUnknown)); // M66 receives known template-internal ancestors; externalAboveUnknown tracked separately for open-boundary check
+
+  const knowsPrevExplicit = Boolean(
+    (slot && Array.isArray(slot.prevSiblings)) || Array.isArray(ctx.prevSiblings) || (targetNode && Array.isArray(targetNode.prevSiblings)),
+  );
+
+  const buildStructuralWrapped = (nodeObj, fIdx) => {
+    const structural = buildStructuralForFlatIdx(fIdx, model, nodeObj && nodeObj.structural);
+    // Template root without explicit document-root status: isRoot must be false for M66 (:not(:root) matches template root in real host):
+    const isRootOfTemplate = nodeObj && nodeObj === templateRootNode;
+    if (structural && isRootOfTemplate && !isExplicitDocRoot) {
+      return { ...structural, isRoot: false, ...(externalAboveUnknown ? { parentCount: undefined } : {}) };
+    }
+    if (isRootOfTemplate && isExplicitDocRoot) {
+      return { hasChildren: Boolean(structural && structural.hasChildren), hasText: Boolean(structural && structural.hasText), isRoot: true, index: 1, siblingCount: 1, prevSiblingCount: 0 };
+    }
+    return structural;
+  };
+
+  const nodeFlatIdxOf = (n) => (model.hasNodes && n ? (rawIndexOf.has(n) ? rawIndexOf.get(n) : (flat.indexOf(n) >= 0 ? flat.indexOf(n) : null)) : null);
 
   const rootChainInfos = ancestorsRootFirst.map((a, i) => {
-    const fIdx = model.hasNodes ? (rawIndexOf.has(a) ? rawIndexOf.get(a) : null) : null;
+    const fIdx = nodeFlatIdxOf(a);
     const higherAncRootFirst = ancestorsRootFirst.slice(0, i);
+    const isTemplateRootHere = a && a === templateRootNode;
+    // Prev siblings: for nodes inside model use model.childrenOfParent; for template root without host context, prev siblings above root unknown:
+    const prevForFlat = computePrevSiblingsForFlatIdx(fIdx, model);
+    let prevSibs = prevForFlat || [];
+    let knowsPrev = prevForFlat !== null;
+    if (isTemplateRootHere && !hasExplicitHostAnc && !isExplicitDocRoot) {
+      knowsPrev = false; // external siblings preceding template root in host page are unknown
+    }
+    if (knowsExplicitPrevForChainNode(a)) {
+      // Allow explicit prevSiblings on node object if model list absent:
+    }
     return {
       node: a,
       flatIdx: fIdx,
       ancestorNodesNearestFirst: higherAncRootFirst.slice().reverse(),
-      ancestorStructuresNearestFirst: higherAncRootFirst.slice().reverse().map((ancNode) => {
-        const af = model.hasNodes ? (rawIndexOf.has(ancNode) ? rawIndexOf.get(ancNode) : null) : null;
-        return buildStructuralForFlatIdx(af, model, ancNode && ancNode.structural);
-      }),
-      prevSiblingNodes: computePrevSiblingsForFlatIdx(fIdx, model) || [],
-      knowsPrevSiblingsForSelf: computePrevSiblingsForFlatIdx(fIdx, model) !== null,
-      structural: buildStructuralForFlatIdx(fIdx, model, a && a.structural),
+      ancestorStructuresNearestFirst: higherAncRootFirst.slice().reverse().map((ancNode) => buildStructuralWrapped(ancNode, nodeFlatIdxOf(ancNode))),
+      prevSiblingNodes: knowsPrev ? prevSibs : [],
+      knowsPrevSiblingsForSelf: knowsPrev,
+      structural: buildStructuralWrapped(a, fIdx),
+      externalAboveUnknown: i === 0 ? externalAboveUnknown : false, // i===0 is root-most chain node
     };
   });
 
@@ -1879,12 +2044,24 @@ function findTargetAndAncestors(slot, ctx, model) {
   if (targetNode) {
     const prevSiblingNodes = [];
     let knowsPrevSiblings = false;
-    if (targetFlatIdx !== null) {
+    const isTargetTemplateRoot = targetNode === templateRootNode && targetFlatIdx !== null && parentIdx[targetFlatIdx] === null;
+    if (targetFlatIdx !== null && !isTargetTemplateRoot) {
       const p = parentIdx[targetFlatIdx];
       const sibs = childrenOfParent.get(p) || [];
       const pos = sibs.indexOf(targetFlatIdx);
       if (pos > 0) for (let k = pos - 1; k >= 0; k -= 1) prevSiblingNodes.push(flat[sibs[k]]);
       knowsPrevSiblings = true;
+    } else if (isTargetTemplateRoot && hasExplicitHostAnc) {
+      // External host ancestors supplied, but host prev-siblings of template root not explicitly given unless ctx.prevSiblings:
+      if (knowsPrevExplicit) {
+        const arr = (slot && Array.isArray(slot.prevSiblings)) ? slot.prevSiblings : (Array.isArray(ctx.prevSiblings) ? ctx.prevSiblings : []);
+        prevSiblingNodes.push(...arr);
+        knowsPrevSiblings = true;
+      } else {
+        knowsPrevSiblings = false;
+      }
+    } else if (targetFlatIdx !== null && isExplicitDocRoot && isTargetTemplateRoot) {
+      knowsPrevSiblings = true; // document root <html> has no preceding element siblings
     } else if (knowsPrevExplicit) {
       const arr = (slot && Array.isArray(slot.prevSiblings)) ? slot.prevSiblings : (Array.isArray(ctx.prevSiblings) ? ctx.prevSiblings : targetNode.prevSiblings);
       prevSiblingNodes.push(...arr);
@@ -1893,16 +2070,16 @@ function findTargetAndAncestors(slot, ctx, model) {
     targetInfo = {
       node: targetNode,
       flatIdx: targetFlatIdx,
-      ancestorNodesNearestFirst,
-      ancestorStructuresNearestFirst,
+      ancestorNodesNearestFirst: ancestorsRootFirst.slice().reverse(),
+      ancestorStructuresNearestFirst: ancestorsRootFirst.slice().reverse().map((ancNode) => buildStructuralWrapped(ancNode, nodeFlatIdxOf(ancNode))),
       prevSiblingNodes,
-      structural: buildStructuralForFlatIdx(targetFlatIdx, model, targetNode.structural),
-      knowsAncestorsForSelf: knowsAncestors,
+      structural: buildStructuralWrapped(targetNode, targetFlatIdx !== null ? targetFlatIdx : nodeFlatIdxOf(targetNode)),
+      knowsAncestorsForSelf: ancestorsRootFirst.length > 0 || Boolean(isExplicitDocRoot),
       knowsPrevSiblingsForSelf: knowsPrevSiblings,
+      externalAboveUnknown: isTargetTemplateRoot || internalAncRootFirst.length === 0 ? externalAboveUnknown : externalAboveUnknown,
     };
   }
 
-  void stringsPool;
   return {
     rootChainInfos,
     targetInfo,
@@ -1911,8 +2088,13 @@ function findTargetAndAncestors(slot, ctx, model) {
     cycle,
     knowsAncestors,
     knowsPrevExplicit,
+    externalAboveUnknown,
+    templateRootNode,
+    isExplicitDocRoot,
   };
 }
+
+function knowsExplicitPrevForChainNode() { return false; }
 
 function isFlexDisplay(d) {
   return d === 'flex' || d === 'inline-flex';
@@ -2554,6 +2736,15 @@ function runSlotProof(slot, ctx, opts, prepared) {
     });
   }
 
+  const dirConflictNodes = [];
+  for (let i = 0; i < chainInfos.length; i += 1) {
+    const dInfo = resolveDirInfo(chainInfos[i].node);
+    if (dInfo.conflict) dirConflictNodes.push('chain[' + i + '] dir values conflict: ' + dInfo.sources.join(' vs '));
+  }
+  if (dirConflictNodes.length > 0) {
+    return { proven: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.ATTRIBUTE_SOURCE_CONFLICT, evidence: dirConflictNodes };
+  }
+
   const lastIdx = chainInfos.length - 1;
   const maps = [];
   const allUncertain = [];
@@ -2563,8 +2754,11 @@ function runSlotProof(slot, ctx, opts, prepared) {
   for (let i = 0; i < chainInfos.length; i += 1) {
     const info = chainInfos[i];
     const resolved = computeResolvedStyleMap(info, prepared.flatRules, model, opts, {
-      knowsAncestors: info.syntheticTarget ? Boolean(info.knowsAncestorsForSelf) : (info.flatIdx !== null ? true : Boolean(info.ancestorNodesNearestFirst.length > 0 || info.knowsAncestorsForSelf || located.knowsAncestors)),
+      knowsAncestors: (info.ancestorNodesNearestFirst && info.ancestorNodesNearestFirst.length > 0) || Boolean(info.knowsAncestorsForSelf),
       knowsPrevSiblings: Boolean(info.knowsPrevSiblingsForSelf),
+      externalAboveUnknown: Boolean(located.externalAboveUnknown),
+      externalPrevUnknown: !info.knowsPrevSiblingsForSelf,
+      isTargetNode: i === lastIdx,
     });
     let mapEntry;
     if (i === lastIdx) {
@@ -2706,12 +2900,8 @@ function runSlotProof(slot, ctx, opts, prepared) {
     const dp = domParentIndexOf(i);
     const parentDir = (dp !== null && dp !== undefined && dp >= 0) ? resolvedDirection[dp] : 'ltr';
     const nodeObj = chainInfos[i].node;
-    const rawDirAttr = nodeObj && typeof nodeObj === 'object'
-      ? (nodeObj.dir !== undefined && nodeObj.dir !== null ? nodeObj.dir
-        : (isPlainObj(nodeObj.attrs) && nodeObj.attrs.dir !== undefined ? nodeObj.attrs.dir
-          : (isPlainObj(nodeObj.attributes) && nodeObj.attributes.dir !== undefined ? nodeObj.attributes.dir : undefined)))
-      : undefined;
-    const dirAttrVal = rawDirAttr !== undefined ? normVal(rawDirAttr) : null;
+    const dirInfoForNode = resolveDirInfo(nodeObj);
+    const dirAttrVal = dirInfoForNode.value !== undefined ? dirInfoForNode.value : null;
     let uaDir = parentDir; // default inherited direction when neither CSS direction nor valid dir attribute applies
     if (dirAttrVal === 'rtl') uaDir = 'rtl';
     else if (dirAttrVal === 'ltr') uaDir = 'ltr';
