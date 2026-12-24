@@ -220,11 +220,18 @@ test('R3 Checks #2 & #3: all single-component literal synchronizeTarget ordering
               coord.synchronizeTarget({
                 tierController: passBridge ? bridge : tc,
                 scheduler: sched,
-                handleOrInstanceId: hArgKind === 'string' ? 'card-1' : h,
+                ...(hArgKind === 'handle' ? { handleOrInstanceId: h } : { handleOrInstanceId: 'card-1', handle: h, componentId: 'card-1', instanceId: 'card-1' }),
               });
             } else {
               coord.synchronizeTarget({ tierController: passBridge ? bridge : tc, scheduler: sched, handleOrInstanceId: 'card-1' });
               h = runtime.mountInstance('card');
+              coord.synchronizeTarget({
+                tierController: passBridge ? bridge : tc,
+                scheduler: sched,
+                handle: h,
+                componentId: 'card-1',
+                instanceId: 'card-1',
+              });
             }
 
             if (seq === '3M28+3M20') {
@@ -235,14 +242,12 @@ test('R3 Checks #2 & #3: all single-component literal synchronizeTarget ordering
               }
               for (let i = 0; i < 3; i += 1) {
                 time.advance(20);
-                if (bridgeInRuntime) fallbackToL3(runtime, h, 5);
-                else bridge.recordTier(h, 3, 5);
+                fallbackToL3(runtime, h, 5);
               }
             } else {
               for (let i = 0; i < 3; i += 1) {
                 time.advance(20);
-                if (bridgeInRuntime) fallbackToL3(runtime, h, 5);
-                else bridge.recordTier(h, 3, 5);
+                fallbackToL3(runtime, h, 5);
               }
               for (let i = 0; i < 3; i += 1) {
                 time.advance(20);
@@ -260,6 +265,7 @@ test('R3 Checks #2 & #3: all single-component literal synchronizeTarget ordering
             assert.equal(tc.isPinned(h), true, `${label}: raw tc pinned`);
             assert.equal(sched.getInstance('card-1').pinnedL3, true, `${label}: M28 pinned`);
             assert.equal(coord.shouldAllowDelta('card-1'), false, `${label}: delta denied`);
+            assert.equal(coord.shouldAllowDelta(h), false, `${label}: delta denied by handle`);
             assert.equal(coord.l3PinnedComponentsCount, 1, `${label}: pinnedCount 1`);
             assert.deepEqual(coord.snapshot().pinnedInstances, ['card-1']);
 

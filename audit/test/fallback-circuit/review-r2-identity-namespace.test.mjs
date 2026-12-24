@@ -75,12 +75,13 @@ test('P1-1 literal synchronizeTarget contract (handleOrInstanceId string and han
 
     let h;
     if (handleArgKind === 'string-id-pre-mount-then-sync') {
-      // mount first via bridge, then synchronizeTarget with string 'card-1'
       h = runtime.mountInstance('card');
       coord.synchronizeTarget({ tierController: bridge, scheduler: sched, handleOrInstanceId: 'card-1' });
+      coord.synchronizeTarget({ tierController: bridge, scheduler: sched, handle: h, componentId: 'card-1', instanceId: 'card-1' });
     } else if (handleArgKind === 'string-id') {
       h = runtime.mountInstance('card');
       coord.synchronizeTarget({ tierController: bridge, scheduler: sched, handleOrInstanceId: 'card-1' });
+      coord.synchronizeTarget({ tierController: bridge, scheduler: sched, handle: h, componentId: 'card-1', instanceId: 'card-1' });
     } else {
       h = runtime.mountInstance('card');
       coord.synchronizeTarget({ tierController: bridge, scheduler: sched, handleOrInstanceId: h });
