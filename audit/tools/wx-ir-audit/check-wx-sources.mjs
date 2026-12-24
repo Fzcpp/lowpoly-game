@@ -3,11 +3,33 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { tokenizer, parse, tokTypes as tt } from './vendor/acorn/acorn.mjs';
+
 export const EXIT_CLEAN = 0;
 export const EXIT_VIOLATIONS = 1;
 export const EXIT_USAGE_ERROR = 2;
 
 const DEFAULT_EXTENSIONS = Object.freeze(['.js', '.mjs']);
+
+const PARSE_BASE_OPTIONS = Object.freeze({
+  ecmaVersion: 'latest',
+  locations: true,
+  allowHashBang: true,
+  allowReturnOutsideFunction: true,
+  allowNewTargetOutsideFunction: true,
+  allowImportExportEverywhere: true,
+});
+
+const MODULE_PARSE_OPTIONS = Object.freeze({
+  ...PARSE_BASE_OPTIONS,
+  sourceType: 'module',
+  allowAwaitOutsideFunction: true,
+});
+
+const SCRIPT_PARSE_OPTIONS = Object.freeze({
+  ...PARSE_BASE_OPTIONS,
+  sourceType: 'script',
+});
 
 const RULE_DEFS = [
   {
@@ -81,621 +103,430 @@ export function buildRulePolicies(options = {}) {
   return policies;
 }
 
-function isIdentifierStart(ch) {
-  if (!ch) return false;
-  const code = ch.charCodeAt(0);
-  return (code >= 65 && code <= 90)
-    || (code >= 97 && code <= 122)
-    || ch === '_' || ch === '$' || code > 127 || ch === '\\';
-}
-
-function isIdentifierPart(ch) {
-  if (!ch) return false;
-  const code = ch.charCodeAt(0);
-  return (code >= 48 && code <= 57)
-    || (code >= 65 && code <= 90)
-    || (code >= 97 && code <= 122)
-    || ch === '_' || ch === '$' || code > 127 || ch === '\\';
-}
-
-function isDigit(ch) {
-  return ch !== undefined && ch >= '0' && ch <= '9';
-}
-
-function isHexDigit(ch) {
-  return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
-}
-
 function isLineTerminator(ch) {
   return ch === '\n' || ch === '\r' || ch === ' ' || ch === ' ';
 }
 
-const KEYWORD_REGEX_OK = new Set([
-  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of',
-  'new', 'yield', 'await', 'else', 'do',
-]);
-
-const KEYWORD_PAREN_CONTROLS = new Set([
-  'if', 'while', 'for', 'with', 'switch', 'catch',
-]);
-
-const KW = 'KW';
-const VALUE = 'VALUE';
-const PUNCT = 'PUNCT';
-const CLOSE_PAREN = 'CLOSE_PAREN';
-const CLOSE_BRACE = 'CLOSE_BRACE';
-const CLOSE_BRACKET = 'CLOSE_BRACKET';
-const CONTROL_PAREN = 'CONTROL_PAREN';
-
-function blankRange(source, masked, from, to) {
+function blankRangeInSource(source, masked, from, to) {
   for (let p = from; p < to; p += 1) {
-    const ch = source[p];
-    masked[p] = isLineTerminator(ch) ? ch : ' ';
+    masked[p] = isLineTerminator(source[p]) ? source[p] : ' ';
   }
 }
 
-function markCodeRange(source, masked, from, to) {
-  for (let p = from; p < to; p += 1) {
-    masked[p] = source[p];
-  }
-}
+function collectTokenStream(source, sourceType) {
+  const tokens = [];
+  const comments = [];
+  const errors = [];
+  const tok = tokenizer(source, {
+    ...PARSE_BASE_OPTIONS,
+    sourceType,
+    onToken: (t) => { if (t.type !== tt.eof) tokens.push(t); },
+    onComment: (isBlock, text, start, end) => { comments.push({ start, end }); },
+  });
 
-function skipEscapeSequence(source, start) {
-  const next = source[start + 1];
-  if (next === undefined) return start + 1;
-  if (next === '\r') return start + (source[start + 2] === '\n' ? 3 : 2);
-  if (isLineTerminator(next)) return start + 2;
-  if (next === 'x') {
-    return isHexDigit(source[start + 2]) && isHexDigit(source[start + 3]) ? start + 4 : start + 2;
-  }
-  if (next === 'u') {
-    if (source[start + 2] === '{') {
-      let j = start + 3;
-      while (j < source.length && isHexDigit(source[j])) j += 1;
-      return source[j] === '}' ? j + 1 : Math.max(start + 2, j);
-    }
-    let j = start + 2;
-    while (j < start + 6 && j < source.length && isHexDigit(source[j])) j += 1;
-    return j === start + 6 ? start + 6 : start + 2;
-  }
-  return start + 2;
-}
-
-function readStringLiteral(source, masked, start) {
-  const quote = source[start];
-  masked[start] = ' ';
-  let i = start + 1;
-  while (i < source.length) {
-    const ch = source[i];
-    if (ch === '\\') {
-      const next = skipEscapeSequence(source, i);
-      blankRange(source, masked, i, next);
-      i = next;
-      continue;
-    }
-    if (ch === quote) {
-      masked[i] = ' ';
-      return i + 1;
-    }
-    if (isLineTerminator(ch)) {
-      masked[i] = ch;
-      return i + 1;
-    }
-    masked[i] = ' ';
-    i += 1;
-  }
-  return i;
-}
-
-function readRegexLiteral(source, start) {
-  let i = start + 1;
-  let inClass = false;
-  let sawBody = false;
-  while (i < source.length) {
-    const ch = source[i];
-    if (isLineTerminator(ch)) return -1;
-    if (ch === '\\') {
-      if (isLineTerminator(source[i + 1]) || source[i + 1] === undefined) return -1;
-      i += 2;
-      sawBody = true;
-      continue;
-    }
-    if (ch === '[') inClass = true;
-    else if (ch === ']') inClass = false;
-    else if (ch === '/' && !inClass) {
-      if (!sawBody) return -1;
-      let end = i + 1;
-      while (end < source.length && isIdentifierPart(source[end])) end += 1;
-      return end;
-    }
-    sawBody = true;
-    i += 1;
-  }
-  return -1;
-}
-
-function readNumberLiteral(source, start) {
-  let i = start;
-  if (source[i] === '0' && (source[i + 1] === 'x' || source[i + 1] === 'X')) {
-    i += 2;
-    while (i < source.length && (isHexDigit(source[i]) || source[i] === '_')) i += 1;
-    if (source[i] === 'n') i += 1;
-    return i;
-  }
-  if (source[i] === '0' && (source[i + 1] === 'b' || source[i + 1] === 'B' || source[i + 1] === 'o' || source[i + 1] === 'O')) {
-    i += 2;
-    while (i < source.length && ((source[i] >= '0' && source[i] <= '7') || source[i] === '_')) i += 1;
-    if (source[i] === 'n') i += 1;
-    return i;
-  }
-  while (i < source.length && (isDigit(source[i]) || source[i] === '_')) i += 1;
-  if (source[i] === '.') {
-    i += 1;
-    while (i < source.length && (isDigit(source[i]) || source[i] === '_')) i += 1;
-  }
-  if (source[i] === 'e' || source[i] === 'E') {
-    let j = i + 1;
-    if (source[j] === '+' || source[j] === '-') j += 1;
-    if (isDigit(source[j])) {
-      j += 1;
-      while (j < source.length && (isDigit(source[j]) || source[j] === '_')) j += 1;
-      i = j;
-    }
-  }
-  if (source[i] === 'n') i += 1;
-  return i;
-}
-
-function makeLexerState() {
-  return {
-    token: null,
-    value: '',
-    parenDepth: 0,
-    braceDepth: 0,
-    parenStack: [],
-  };
-}
-
-function isRegexAllowedAfter(state) {
-  const t = state.token;
-  if (t === null) return true;
-  if (t === KW) return KEYWORD_REGEX_OK.has(state.value) || KEYWORD_PAREN_CONTROLS.has(state.value);
-  if (t === PUNCT) return state.value !== '.' && state.value !== '++' && state.value !== '--';
-  if (t === CLOSE_PAREN) return state.value === CONTROL_PAREN;
-  return false;
-}
-
-function scanCodeTokens(source, masked, start, initialState, stopAtBrace) {
-  const state = initialState || makeLexerState();
-  let i = start;
-
-  while (i < source.length) {
-    const ch = source[i];
-
-    if (ch === '\n' || ch === '\r') {
-      masked[i] = ch;
-      i += 1;
-      continue;
-    }
-    if (isLineTerminator(ch)) {
-      masked[i] = ch;
-      i += 1;
-      continue;
-    }
-    if (ch === ' ' || ch === '\t' || ch === '\v' || ch === '\f' || ch.charCodeAt(0) === 0xfeff || ch.charCodeAt(0) === 0xa0) {
-      masked[i] = ' ';
-      i += 1;
-      continue;
-    }
-
-    if (ch === '/' && source[i + 1] === '/') {
-      i += 2;
-      while (i < source.length && !isLineTerminator(source[i])) {
-        masked[i] = ' ';
-        i += 1;
-      }
-      continue;
-    }
-
-    if (ch === '/' && source[i + 1] === '*') {
-      masked[i] = ' ';
-      masked[i + 1] = ' ';
-      i += 2;
-      while (i < source.length) {
-        if (source[i] === '*' && source[i + 1] === '/') {
-          masked[i] = ' ';
-          masked[i + 1] = ' ';
-          i += 2;
-          break;
-        }
-        masked[i] = isLineTerminator(source[i]) ? source[i] : ' ';
-        i += 1;
-      }
-      continue;
-    }
-
-    if (stopAtBrace && ch === '}' && state.braceDepth === 0) {
-      masked[i] = ' ';
-      state.token = PUNCT;
-      state.value = '}';
-      state.parenDepth = state.parenStack.length > 0 ? state.parenStack[state.parenStack.length - 1].parenDepth : 0;
-      return i + 1;
-    }
-
-    if (ch === "'" || ch === '"') {
-      i = readStringLiteral(source, masked, i);
-      state.token = VALUE;
-      state.value = '';
-
-      continue;
-    }
-
-    if (ch === '`') {
-      i = readTemplateLiteral(source, masked, i);
-      state.token = VALUE;
-      state.value = '';
-      continue;
-    }
-
-    if (ch === '/') {
-      const regexAllowed = isRegexAllowedAfter(state);
-      let regexEnd = -1;
-      if (regexAllowed) {
-        regexEnd = readRegexLiteral(source, i);
-      }
-      if (regexEnd !== -1) {
-        blankRange(source, masked, i, regexEnd);
-        i = regexEnd;
-        state.token = VALUE;
-        state.value = '';
-        continue;
-      }
-      if (source[i + 1] === '=') {
-        masked[i] = '/';
-        masked[i + 1] = '=';
-        i += 2;
-        state.token = PUNCT;
-        state.value = '/=';
+  for (let guard = 0; guard < source.length * 4 + 1024; guard += 1) {
+    try {
+      const t = tok.getToken();
+      if (t.type === tt.eof) break;
+    } catch (err) {
+      errors.push({ message: err && err.message ? err.message : String(err), pos: tok.pos });
+      const nextPos = findRecoveryPosition(source, tok.pos);
+      if (nextPos <= tok.pos) {
+        tok.pos = Math.min(source.length, tok.pos + 1);
       } else {
-        masked[i] = '/';
-        i += 1;
-        state.token = PUNCT;
-        state.value = '/';
+        tok.pos = nextPos;
       }
-      continue;
+      if (tok.pos >= source.length) break;
+      tok.type = tt.eof;
+      tok.start = tok.pos;
+      tok.end = tok.pos;
+      tok.exprAllowed = true;
+      tok.containsEsc = false;
     }
-
-    if (isIdentifierStart(ch)) {
-      const wordStart = i;
-      while (i < source.length && isIdentifierPart(source[i])) i += 1;
-      const word = source.slice(wordStart, i);
-      markCodeRange(source, masked, wordStart, i);
-      state.token = KW;
-      state.value = word;
-      continue;
-    }
-
-    if (isDigit(ch) || (ch === '.' && isDigit(source[i + 1]))) {
-      i = readNumberLiteral(source, i);
-      state.token = VALUE;
-      state.value = '';
-      continue;
-    }
-
-    if (ch === '(') {
-      masked[i] = '(';
-      const isControl = state.token === KW && KEYWORD_PAREN_CONTROLS.has(state.value);
-      state.parenStack.push({ parenDepth: state.parenDepth + 1, isControl, lastToken: null });
-      state.parenDepth += 1;
-      i += 1;
-      state.token = PUNCT;
-      state.value = '(';
-      continue;
-    }
-
-    if (ch === ')') {
-      masked[i] = ')';
-      let isControl = false;
-      if (state.parenStack.length > 0) {
-        const top = state.parenStack.pop();
-        isControl = top.isControl;
-      }
-      state.parenDepth = Math.max(0, state.parenDepth - 1);
-      i += 1;
-      state.token = CLOSE_PAREN;
-      state.value = isControl ? CONTROL_PAREN : '';
-      continue;
-    }
-
-    if (ch === '{') {
-      masked[i] = '{';
-      state.braceDepth += 1;
-      i += 1;
-      state.token = PUNCT;
-      state.value = '{';
-      continue;
-    }
-
-    if (ch === '}') {
-      masked[i] = '}';
-      state.braceDepth = Math.max(0, state.braceDepth - 1);
-      i += 1;
-      state.token = CLOSE_BRACE;
-      state.value = '';
-      continue;
-    }
-
-    if (ch === '[') {
-      masked[i] = '[';
-      i += 1;
-      state.token = PUNCT;
-      state.value = '[';
-      continue;
-    }
-
-    if (ch === ']') {
-      masked[i] = ']';
-      i += 1;
-      state.token = CLOSE_BRACKET;
-      state.value = '';
-      continue;
-    }
-
-    if (ch === '+' || ch === '-') {
-      if (source[i + 1] === ch) {
-        masked[i] = ch;
-        masked[i + 1] = ch;
-        i += 2;
-        const isPostfix = state.token === VALUE || state.token === CLOSE_PAREN || state.token === CLOSE_BRACKET || (state.token === KW && !KEYWORD_REGEX_OK.has(state.value));
-        state.token = isPostfix ? VALUE : PUNCT;
-        state.value = isPostfix ? '' : `${ch}${ch}`;
-        continue;
-      }
-    }
-
-    masked[i] = ch;
-    i += 1;
-    if (ch === '.' || ch === ',' || ch === ';' || ch === ':' || ch === '?' || ch === '=' || ch === '!' || ch === '~' || ch === '*' || ch === '%' || ch === '&' || ch === '|' || ch === '^' || ch === '<' || ch === '>') {
-      state.token = PUNCT;
-      state.value = ch;
-      continue;
-    }
-
-    state.token = PUNCT;
-    state.value = ch;
   }
 
-  return i;
+  return { tokens, comments, errors };
 }
 
-function readTemplateLiteral(source, masked, start) {
-  let i = start + 1;
+function findRecoveryPosition(source, fromPos) {
+  let i = Math.max(0, fromPos);
   while (i < source.length) {
     const ch = source[i];
-    if (ch === '\\') {
-      const next = skipEscapeSequence(source, i);
-      blankRange(source, masked, i, next);
-      i = next;
-      continue;
+    if (ch === '\n' || ch === '\r') {
+      let j = i + 1;
+      if (ch === '\r' && source[j] === '\n') j += 1;
+      return j;
     }
-    if (ch === '`') return i + 1;
-    if (ch === '$' && source[i + 1] === '{') {
-      masked[i] = ' ';
-      masked[i + 1] = ' ';
-      const exprState = makeLexerState();
-      exprState.braceDepth = 0;
-      i = scanCodeTokens(source, masked, i + 2, exprState, true);
-      continue;
+    if (source[i] === "'" || source[i] === '"' || source[i] === '`') {
+      const quote = source[i];
+      let k = i + 1;
+      while (k < source.length) {
+        if (source[k] === '\\') { k += 2; continue; }
+        if (source[k] === quote) return k + 1;
+        if (k !== i + 1 && source[k - 1] !== '\\' && isLineTerminator(source[k])) return k + 1;
+        k += 1;
+      }
+      return k;
     }
-    masked[i] = isLineTerminator(ch) ? ch : ' ';
     i += 1;
   }
-  return i;
+  return source.length;
+}
+
+function blankTokenTokens(source, masked, tokens, comments) {
+  for (const c of comments) {
+    blankRangeInSource(source, masked, c.start, c.end);
+  }
+  if (source.startsWith('#!') && (comments.length === 0 || comments[0].start > 0)) {
+    let end = 0;
+    while (end < source.length && !isLineTerminator(source[end])) end += 1;
+    blankRangeInSource(source, masked, 0, end);
+  }
+
+  const templateBraces = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (t.type === tt.string || t.type === tt.regexp || t.type === tt.template) {
+      blankRangeInSource(source, masked, t.start, t.end);
+      continue;
+    }
+    if (t.type === tt.backquote) {
+      const prev = i > 0 ? tokens[i - 1] : null;
+      blankRangeInSource(source, masked, t.start, t.end);
+      if (prev && prev.type === tt.template) {
+        if (templateBraces.length > 0) templateBraces.pop();
+      } else {
+        templateBraces.push(0);
+      }
+      continue;
+    }
+    if (t.type === tt.dollarBraceL) {
+      blankRangeInSource(source, masked, t.start, t.end);
+      continue;
+    }
+    if (t.type === tt.braceL) {
+      if (templateBraces.length > 0) templateBraces[templateBraces.length - 1] += 1;
+      continue;
+    }
+    if (t.type === tt.braceR) {
+      if (templateBraces.length > 0) {
+        if (templateBraces[templateBraces.length - 1] === 0) {
+          blankRangeInSource(source, masked, t.start, t.end);
+        } else {
+          templateBraces[templateBraces.length - 1] -= 1;
+        }
+      }
+      continue;
+    }
+  }
 }
 
 export function scanCodeMask(source) {
   if (typeof source !== 'string') throw new TypeError('scanCodeMask: expected a source string');
-  const masked = new Array(source.length).fill(' ');
-  let start = 0;
-  if (source.startsWith('#!')) {
-    let end = 0;
-    while (end < source.length && !isLineTerminator(source[end])) end += 1;
-    blankRange(source, masked, 0, end);
-    start = end;
+  const masked = source.split('');
+  let stream;
+  try {
+    stream = collectTokenStream(source, 'module');
+  } catch {
+    stream = collectTokenStream(source, 'script');
   }
-  scanCodeTokens(source, masked, start, makeLexerState(), false);
+  blankTokenTokens(source, masked, stream.tokens, stream.comments);
   return masked.join('');
-}
-
-const HEX_CHARS = /^[0-9a-fA-F]{4}$/;
-
-function decodeIdentifierEscapes(text) {
-  let firstEscape = text.indexOf('\\');
-  while (firstEscape !== -1) {
-    if (text[firstEscape + 1] === 'u' && text[firstEscape + 2] === '{') {
-      const close = text.indexOf('}', firstEscape + 3);
-      if (close !== -1) {
-        const hex = text.slice(firstEscape + 3, close);
-        if (hex.length > 0 && hex.length <= 6 && /^[0-9a-fA-F]+$/.test(hex)) {
-          break;
-        }
-      }
-    } else if (text[firstEscape + 1] === 'u' && HEX_CHARS.test(text.slice(firstEscape + 2, firstEscape + 6))) {
-      break;
-    }
-    firstEscape = text.indexOf('\\', firstEscape + 1);
-  }
-  if (firstEscape === -1) return { text, offsets: null };
-
-  let out = '';
-  const offsets = [];
-  let i = 0;
-  while (i < text.length) {
-    if (text[i] === '\\' && text[i + 1] === 'u') {
-      let cp = null;
-      let end = -1;
-      if (text[i + 2] === '{') {
-        const close = text.indexOf('}', i + 3);
-        if (close !== -1) {
-          const hex = text.slice(i + 3, close);
-          if (hex.length > 0 && hex.length <= 6 && /^[0-9a-fA-F]+$/.test(hex)) {
-            cp = parseInt(hex, 16);
-            end = close + 1;
-          }
-        }
-      } else {
-        const hex = text.slice(i + 2, i + 6);
-        if (HEX_CHARS.test(hex)) {
-          cp = parseInt(hex, 16);
-          end = i + 6;
-        }
-      }
-      if (cp !== null && cp <= 0x10ffff) {
-        for (const unitCh of String.fromCodePoint(cp)) {
-          out += unitCh;
-          offsets.push(i);
-        }
-        i = end;
-        continue;
-      }
-    }
-    out += text[i];
-    offsets.push(i);
-    i += 1;
-  }
-  return { text: out, offsets };
 }
 
 export function stripCommentsAndStrings(source) {
   return scanCodeMask(source);
 }
 
-function computeLineStarts(source) {
-  const starts = [0];
+const GLOBAL_HOLDER_NAMES = new Set(['globalThis', 'window', 'self', 'global']);
+const TD_NAME = 'Text' + 'Decoder';
+const TE_NAME = 'Text' + 'Encoder';
+
+function isPropertyKeyOrLabelIdentifier(node, parent) {
+  if (!parent) return false;
+  if (parent.type === 'MemberExpression' && parent.property === node && !parent.computed) {
+    if (parent.object && parent.object.type === 'Identifier' && GLOBAL_HOLDER_NAMES.has(parent.object.name)) return false;
+    return true;
+  }
+  if (parent.type === 'Property' && parent.key === node && !parent.computed && !parent.shorthand) return true;
+  if ((parent.type === 'MethodDefinition' || parent.type === 'PropertyDefinition') && parent.key === node && !parent.computed) return true;
+  if (parent.type === 'LabeledStatement' && parent.label === node) return true;
+  if (parent.type === 'BreakStatement' && parent.label === node) return true;
+  if (parent.type === 'ContinueStatement' && parent.label === node) return true;
+  if (parent.type === 'ExportSpecifier' && (parent.exported === node || parent.local === node)) return true;
+  if (parent.type === 'ExportSpecifier' && (parent.exported === node || parent.local === node)) return true;
+  if ((parent.type === 'VariableDeclarator' && parent.id === node) || parent.type === 'FunctionDeclaration' || parent.type === 'ClassDeclaration' || parent.type === 'FunctionExpression' || parent.type === 'ClassExpression' || parent.type === 'ArrowFunctionExpression') {
+    if (parent.id === node || parent.params === node || (Array.isArray(parent.params) && parent.params.includes(node))) return true;
+  }
+  return false;
+}
+
+const INFLATE_NAME_SET = new Set(['inflateSync', 'pako', 'inflateGzip']);
+
+function computeLineOffsets(source) {
+  const offsets = [0];
   for (let i = 0; i < source.length; i += 1) {
     const ch = source[i];
     if (ch === '\r') {
       if (source[i + 1] === '\n') i += 1;
-      starts.push(i + 1);
+      offsets.push(i + 1);
     } else if (ch === '\n' || ch === ' ' || ch === ' ') {
-      starts.push(i + 1);
+      offsets.push(i + 1);
     }
   }
-  return starts;
+  return offsets;
 }
 
-function offsetToLineCol(lineStarts, offset) {
-  let lo = 0;
-  let hi = lineStarts.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (lineStarts[mid] <= offset) lo = mid;
-    else hi = mid - 1;
-  }
-  return { line: lo + 1, col: offset - lineStarts[lo] + 1 };
+function makeSnippetBuilder(source, lineOffsets) {
+  const lineCache = new Map();
+  return (line) => {
+    if (lineCache.has(line)) return lineCache.get(line);
+    const start = lineOffsets[line - 1] !== undefined ? lineOffsets[line - 1] : source.length;
+    let end = start;
+    while (end < source.length && !isLineTerminator(source[end])) end += 1;
+    const text = source.slice(start, end).trimEnd();
+    const trimmed = text.length > 240 ? `${text.slice(0, 240)}...` : text;
+    lineCache.set(line, trimmed);
+    return trimmed;
+  };
 }
 
-const RE_EVAL = new RegExp(`\\b${'ev' + 'al'}\\s*\\(`, 'g');
-const RE_NEW_FUNCTION = new RegExp(`\\bnew\\s+${'Func' + 'tion'}\\b`, 'g');
-const RE_TEXT_DECODER = new RegExp(`\\b${'Text' + 'Decoder'}\\b`, 'g');
-const RE_TEXT_ENCODER = new RegExp(`\\b${'Text' + 'Encoder'}\\b`, 'g');
-const RE_WASM_STREAMING = new RegExp(`\\b(?:compile${'Streaming'}|instantiate${'Streaming'})\\b`, 'g');
-const RE_DYNAMIC_IMPORT = /\bimport\s*\(/g;
-const RE_INFLATE_SYNC = new RegExp(`\\b${'inflate' + 'Sync'}\\b`, 'g');
-const RE_PAKO = new RegExp(`\\b${'pa' + 'ko'}\\b`, 'g');
-const RE_GZIP_INFLATE_FN = new RegExp(`\\b${'inflate' + 'Gzip'}\\s*\\(`, 'g');
-const RE_INFLATE_CALL = new RegExp(`\\b${'inflate'}\\s*\\(`, 'g');
+function createViolationCollector(source, fileName, policies) {
+  const lineOffsets = computeLineOffsets(source);
+  const snippetOf = makeSnippetBuilder(source, lineOffsets);
+  const violations = [];
+  const seen = new Set();
 
-function isPropertyAccessAt(masked, index) {
-  let i = index - 1;
-  while (i >= 0 && (masked[i] === ' ' || masked[i] === '\n' || masked[i] === '\r' || masked[i] === '\t')) i -= 1;
-  return i >= 0 && masked[i] === '.';
+  return {
+    push(rule, line, col, offset) {
+      const severity = policies.get(rule);
+      if (!severity) return;
+      const key = `${rule}:${offset}:${line}:${col}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      violations.push({
+        file: fileName,
+        line,
+        col,
+        rule,
+        severity,
+        snippet: snippetOf(line),
+      });
+    },
+    pushAtOffset(rule, offset) {
+      if (offset < 0 || offset > source.length) return;
+      let lo = 0;
+      let hi = lineOffsets.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (lineOffsets[mid] <= offset) lo = mid;
+        else hi = mid - 1;
+      }
+      const line = lo + 1;
+      const col = offset - lineOffsets[lo] + 1;
+      this.push(rule, line, col, offset);
+    },
+    finish() {
+      violations.sort((a, b) => a.line - b.line || a.col - b.col || a.rule.localeCompare(b.rule));
+      return violations;
+    },
+  };
 }
 
-function precedingNonSpaceWord(masked, index, skipDot = false) {
-  let i = index - 1;
-  while (i >= 0 && /\s/.test(masked[i])) i -= 1;
-  if (skipDot && i >= 0 && masked[i] === '.') {
-    i -= 1;
-    while (i >= 0 && /\s/.test(masked[i])) i -= 1;
-  }
-  const end = i + 1;
-  while (i >= 0 && isIdentifierPart(masked[i])) i -= 1;
-  return masked.slice(i + 1, end);
-}
+function walkAst(root, policies, collector) {
+  const stack = [{ node: root, parent: null }];
+  while (stack.length > 0) {
+    const { node, parent } = stack.pop();
+    if (!node || typeof node !== 'object' || typeof node.type !== 'string') continue;
 
-function computeSnippet(source, lineStarts, line, masked, startOffset) {
-  const lineStart = lineStarts[line - 1];
-  let lineEnd = source.indexOf('\n', lineStart);
-  if (lineEnd === -1) lineEnd = source.length;
-  const lineText = source.slice(lineStart, lineEnd).replace(/\r/g, '').trimEnd();
+    if (node.type === 'CallExpression' || node.type === 'NewExpression') {
+      const callee = node.callee;
+      if (callee && callee.type === 'Identifier') {
+        if (callee.name === 'eval' && node.type === 'CallExpression') {
+          collector.push('no-eval', callee.loc.start.line, callee.loc.start.column + 1, callee.start);
+        } else if (callee.name === 'Function') {
+          const start = node.type === 'NewExpression' ? node.loc.start : callee.loc.start;
+          const offset = node.type === 'NewExpression' ? node.start : callee.start;
+          collector.push('no-new-function', start.line, start.column + 1, offset);
+        }
+      } else if (callee && callee.type === 'MemberExpression' && !callee.computed && callee.object.type === 'Identifier' && callee.property.type === 'Identifier') {
+        if (GLOBAL_HOLDER_NAMES.has(callee.object.name)) {
+          if (node.type === 'CallExpression' && callee.property.name === 'eval') {
+            const loc = callee.property.loc.start;
+            collector.push('no-eval', loc.line, loc.column + 1, callee.property.start);
+          } else if (callee.property.name === 'Function') {
+            const loc = node.type === 'NewExpression' ? node.loc.start : callee.property.loc.start;
+            const offset = node.type === 'NewExpression' ? node.start : callee.property.start;
+            collector.push('no-new-function', loc.line, loc.column + 1, offset);
+          }
+        }
+        if (callee.object.name === 'WebAssembly' && (callee.property.name === 'compileStreaming' || callee.property.name === 'instantiateStreaming') && node.type === 'CallExpression') {
+          const loc = callee.property.loc.start;
+          collector.push('no-wasm-streaming', loc.line, loc.column + 1, callee.property.start);
+        }
+        if (callee.object.name === 'zlib' && callee.property.name === 'inflate' && node.type === 'CallExpression') {
+          const loc = callee.loc.start;
+          collector.push('no-runtime-inflate', loc.line, loc.column + 1, node.start);
+        }
+      }
+    } else if (node.type === 'ImportExpression') {
+      collector.push('no-dynamic-import', node.loc.start.line, node.loc.start.column + 1, node.start);
+    } else if (node.type === 'Identifier' && !isPropertyKeyOrLabelIdentifier(node, parent)) {
+      const name = node.name;
+      if (name === TD_NAME) {
+        collector.push('no-text-decoder', node.loc.start.line, node.loc.start.column + 1, node.start);
+      } else if (name === TE_NAME) {
+        collector.push('no-text-encoder', node.loc.start.line, node.loc.start.column + 1, node.start);
+      } else if (INFLATE_NAME_SET.has(name)) {
+        collector.push('no-runtime-inflate', node.loc.start.line, node.loc.start.column + 1, node.start);
+      }
+    } else if (node.type === 'Property' && parent && parent.type === 'ObjectExpression' && !node.computed && node.shorthand && node.key.type === 'Identifier') {
+      if (INFLATE_NAME_SET.has(node.key.name)) {
+        collector.push('no-runtime-inflate', node.key.loc.start.line, node.key.loc.start.column + 1, node.key.start);
+      }
+    }
 
-  if (masked.slice(startOffset, startOffset + 6) === 'import') {
-    const parenIdx = masked.indexOf('(', startOffset);
-    const closeIdx = parenIdx !== -1 ? masked.indexOf(')', parenIdx) : -1;
-    if (closeIdx !== -1 && closeIdx - startOffset <= 160) {
-      return source.slice(startOffset, closeIdx + 1).replace(/\s+/g, ' ').slice(0, 160);
+    for (const key of Object.keys(node)) {
+      if (key === 'loc' || key === 'start' || key === 'end' || key === 'range') continue;
+      const value = node[key];
+      if (Array.isArray(value)) {
+        for (let i = value.length - 1; i >= 0; i -= 1) {
+          const child = value[i];
+          if (child && typeof child === 'object' && typeof child.type === 'string') stack.push({ node: child, parent: node });
+        }
+      } else if (value && typeof value === 'object' && typeof value.type === 'string') {
+        stack.push({ node: value, parent: node });
+      }
     }
   }
-  return lineText.length > 240 ? `${lineText.slice(0, 240)}...` : lineText;
+}
+
+function isDotToken(t) {
+  return t && (t.type === tt.dot || (t.type && t.type.label === '?.'));
+}
+
+function matchParenClose(tokens, openIdx) {
+  let depth = 0;
+  for (let j = openIdx; j < tokens.length; j += 1) {
+    const t = tokens[j];
+    if (t.type === tt.parenL) depth += 1;
+    else if (t.type === tt.parenR) {
+      depth -= 1;
+      if (depth === 0) return j;
+    }
+  }
+  return -1;
+}
+
+function walkTokens(tokens, policies, collector) {
+  const N = tokens.length;
+  for (let i = 0; i < N; i += 1) {
+    const t = tokens[i];
+    const prev = i > 0 ? tokens[i - 1] : null;
+    const next = i + 1 < N ? tokens[i + 1] : null;
+
+    if (t.type === tt.name) {
+      const name = String(t.value);
+      const afterDot = isDotToken(prev);
+      const afterGlobalThisDot = afterDot && i >= 2 && tokens[i - 2].type === tt.name && tokens[i - 2].value === 'globalThis';
+
+      if (name === 'eval' && next && next.type === tt.parenL && (!afterDot || afterGlobalThisDot)) {
+        const prevIsMemberDot = afterDot && !afterGlobalThisDot;
+        let isMethod = false;
+        if (prev && (prev.type === tt.braceL || prev.type === tt.comma)) {
+          const closeIdx = matchParenClose(tokens, i + 1);
+          const afterClose = closeIdx !== -1 ? tokens[closeIdx + 1] : null;
+          if (afterClose && afterClose.type === tt.braceL) isMethod = true;
+        }
+        if (!prevIsMemberDot && !isMethod) {
+          const pos = afterGlobalThisDot && i >= 2 ? tokens[i - 2].start : t.start;
+          collector.pushAtOffset('no-eval', pos);
+        }
+      }
+
+      if (name === 'Function' && (!afterDot || afterGlobalThisDot)) {
+        const prevIsNew = prev && prev.type.keyword === 'new';
+        const isCall = next && next.type === tt.parenL;
+        if (prevIsNew || isCall) {
+          const startToken = prevIsNew ? prev : t;
+          collector.pushAtOffset('no-new-function', startToken.start);
+        }
+      }
+
+      if ((name === TD_NAME || name === TE_NAME) && (!afterDot || (tokens[i - 2] && tokens[i - 2].type === tt.name && GLOBAL_HOLDER_NAMES.has(tokens[i - 2].value)))) {
+        collector.pushAtOffset(name === TD_NAME ? 'no-text-decoder' : 'no-text-encoder', t.start);
+      }
+
+      if (INFLATE_NAME_SET.has(name) && (!afterDot || afterGlobalThisDot)) {
+        collector.pushAtOffset('no-runtime-inflate', t.start);
+      }
+      if (name === 'inflate' && (!afterDot || (prev && i >= 2 && tokens[i - 2].value === 'zlib'))) {
+        if (next && next.type === tt.parenL) collector.pushAtOffset('no-runtime-inflate', t.start);
+      }
+      if ((name === 'compileStreaming' || name === 'instantiateStreaming') && next && next.type === tt.parenL) {
+        if (!afterDot || (tokens[i - 2] && tokens[i - 2].type === tt.name && tokens[i - 2].value === 'WebAssembly')) {
+          collector.pushAtOffset('no-wasm-streaming', t.start);
+        }
+      }
+    }
+
+    if (t.type.keyword === 'import' && next && next.type === tt.parenL && !isDotToken(prev)) {
+      collector.pushAtOffset('no-dynamic-import', t.start);
+    }
+  }
+}
+
+function parseAstDualMode(source) {
+  try {
+    const ast = parse(source, MODULE_PARSE_OPTIONS);
+    return { ast, mode: 'module', error: null };
+  } catch (moduleErr) {
+    try {
+      const ast = parse(source, SCRIPT_PARSE_OPTIONS);
+      return { ast, mode: 'script', error: null };
+    } catch (scriptErr) {
+      return { ast: null, mode: null, error: { message: scriptErr && scriptErr.message ? scriptErr.message : String(scriptErr), moduleMessage: moduleErr && moduleErr.message ? moduleErr.message : String(moduleErr) } };
+    }
+  }
+}
+
+function analyzeSource(sourceText, fileName, policies) {
+  const parsed = parseAstDualMode(sourceText);
+  const collector = createViolationCollector(sourceText, fileName, policies);
+
+  if (parsed.ast) {
+    walkAst(parsed.ast, policies, collector);
+    return { violations: collector.finish(), meta: { parseFallback: false, mode: parsed.mode } };
+  }
+
+  let stream;
+  try {
+    stream = collectTokenStream(sourceText, 'script');
+  } catch (tokErr) {
+    stream = { tokens: [], comments: [], errors: [{ message: tokErr && tokErr.message ? tokErr.message : String(tokErr) }] };
+  }
+  walkTokens(stream.tokens, policies, collector);
+  const reasons = [parsed.error ? parsed.error.message : null, ...stream.errors.slice(0, 3).map((e) => e.message)].filter(Boolean);
+  return {
+    violations: collector.finish(),
+    meta: {
+      parseFallback: true,
+      mode: 'tokenizer-fallback',
+      reason: reasons.slice(0, 4).join(' | '),
+    },
+  };
 }
 
 export function scanSourceText(sourceText, fileName = '<input>', options = {}) {
   if (typeof sourceText !== 'string') throw new TypeError('scanSourceText: sourceText must be a string');
   const policies = options.policies || buildRulePolicies(options);
-  const rawMasked = scanCodeMask(sourceText);
-  const decoded = decodeIdentifierEscapes(rawMasked);
-  const masked = decoded.text;
-  const offsets = decoded.offsets;
-  const lineStarts = computeLineStarts(sourceText);
-  const violations = [];
-  const seen = new Set();
+  return analyzeSource(sourceText, fileName, policies).violations;
+}
 
-  const toOriginalOffset = (offset) => (offsets ? offsets[offset] : offset);
-
-  const pushMatch = (rule, offset) => {
-    const severity = policies.get(rule);
-    if (!severity) return;
-    const originalOffset = toOriginalOffset(offset);
-    const { line, col } = offsetToLineCol(lineStarts, originalOffset);
-    const key = `${rule}:${line}:${col}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    violations.push({
-      file: fileName,
-      line,
-      col,
-      rule,
-      severity,
-      snippet: computeSnippet(sourceText, lineStarts, line, offsets ? rawMasked : masked, originalOffset),
-    });
-  };
-
-  const runRegex = (rule, re, predicate) => {
-    re.lastIndex = 0;
-    let m;
-    while ((m = re.exec(masked)) !== null) {
-      if (!predicate || predicate(m.index, m[0])) pushMatch(rule, m.index);
-    }
-  };
-
-  runRegex('no-eval', RE_EVAL, (idx) => !isPropertyAccessAt(masked, idx) || precedingNonSpaceWord(masked, idx, true) === 'globalThis');
-  runRegex('no-new-function', RE_NEW_FUNCTION);
-  runRegex('no-text-decoder', RE_TEXT_DECODER);
-  runRegex('no-text-encoder', RE_TEXT_ENCODER);
-  runRegex('no-wasm-streaming', RE_WASM_STREAMING);
-  runRegex('no-dynamic-import', RE_DYNAMIC_IMPORT, (idx) => !isPropertyAccessAt(masked, idx));
-  runRegex('no-runtime-inflate', RE_INFLATE_SYNC);
-  runRegex('no-runtime-inflate', RE_PAKO);
-  runRegex('no-runtime-inflate', RE_GZIP_INFLATE_FN);
-  runRegex('no-runtime-inflate', RE_INFLATE_CALL, (idx) => {
-    if (!isPropertyAccessAt(masked, idx)) return true;
-    const owner = precedingNonSpaceWord(masked, idx, true);
-    return owner === 'zlib';
-  });
-
-  violations.sort((a, b) => a.line - b.line || a.col - b.col || a.rule.localeCompare(b.rule));
-  return violations;
+export function scanSourceDetailed(sourceText, fileName = '<input>', options = {}) {
+  if (typeof sourceText !== 'string') throw new TypeError('scanSourceText: sourceText must be a string');
+  const policies = options.policies || buildRulePolicies(options);
+  return analyzeSource(sourceText, fileName, policies);
 }
 
 function normalizeRelativePath(value) {
@@ -806,6 +637,7 @@ export function checkWxSources(options = {}) {
   for (const rule of RULE_INFO) summaryByRule[rule.rule] = 0;
 
   const violations = [];
+  const parseFallbackFiles = [];
   let filesScanned = 0;
   let skippedFiles = 0;
 
@@ -817,10 +649,13 @@ export function checkWxSources(options = {}) {
     filesScanned += 1;
     const source = fs.readFileSync(absFile, 'utf8');
     const relFile = normalizeRelativePath(path.relative(cwd, absFile)) || path.basename(absFile);
-    const fileViolations = scanSourceText(source, relFile, { policies });
-    for (const v of fileViolations) {
+    const detailed = analyzeSource(source, relFile, policies);
+    for (const v of detailed.violations) {
       summaryByRule[v.rule] = (summaryByRule[v.rule] || 0) + 1;
       violations.push(v);
+    }
+    if (detailed.meta.parseFallback) {
+      parseFallbackFiles.push({ file: relFile, reason: detailed.meta.reason });
     }
   }
 
@@ -836,6 +671,8 @@ export function checkWxSources(options = {}) {
     errorCount,
     warnCount,
     ruleSeverities: Object.fromEntries(policies.entries()),
+    parseFallbackCount: parseFallbackFiles.length,
+    parseFallbackFiles,
   };
 }
 
@@ -913,6 +750,8 @@ export function usageText() {
     '  --rules r:sev,...          Override per-rule severity (error|warn|off)',
     '  -h, --help                 Show this help',
     '',
+    'Engine: Acorn 8.19.2 AST analysis (module -> script fallback), Acorn tokenizer fallback on incomplete fragments.',
+    '',
     'Rules and default severity:',
     ...RULE_INFO.map((r) => `  ${r.rule.padEnd(21)} ${r.severity.padEnd(6)} ${r.label}`),
     '',
@@ -980,6 +819,9 @@ export function runCli(argv, io = {}) {
   for (const v of report.violations) {
     const level = v.severity === 'error' ? 'ERROR' : 'WARN ';
     stdout.write(`${v.file}:${v.line}:${v.col} ${level} [${v.rule}] ${v.snippet}\n`);
+  }
+  if (report.parseFallbackCount > 0) {
+    stderr.write(`[wx-ir-audit] info: ${report.parseFallbackCount} file(s) used Acorn tokenizer fallback because full AST parsing failed (reported token violations above; parse fallback itself is non-blocking).\n`);
   }
   stdout.write(`[wx-ir-audit] ${report.pass ? 'PASS' : 'FAIL'}: filesScanned=${report.filesScanned}, skipped=${report.skippedFiles}, errors=${report.errorCount}, warnings=${report.warnCount}\n`);
 
