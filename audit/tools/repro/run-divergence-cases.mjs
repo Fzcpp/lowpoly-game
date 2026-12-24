@@ -30,10 +30,26 @@ export const CASE_IDS = [
   '08-template-cache-wiring',
 ];
 
-export const MODES = ['both', 'chrome-only', 'audit-shim', 'typo-only', 'shim-only'];
+export const MODES = ['both', 'chrome-only', 'audit-shim', 'build-game'];
 export const VALID_MODES = MODES;
-export const TYPO_MODES = new Set(['both', 'typo-only']);
-export const SHIM_MODES = new Set(['audit-shim', 'shim-only']);
+export const TYPO_MODES = new Set(['both', 'build-game']);
+export const SHIM_MODES = new Set(['audit-shim']);
+
+function safeRealpath(target) {
+  try { return fs.realpathSync(target); } catch { return path.resolve(target); }
+}
+
+function realpathIfExists(target) {
+  if (fs.existsSync(target)) return safeRealpath(target);
+  let cursor = path.dirname(target);
+  while (cursor && cursor !== path.dirname(cursor)) {
+    if (fs.existsSync(cursor)) {
+      return path.join(safeRealpath(cursor), path.relative(cursor, target));
+    }
+    cursor = path.dirname(cursor);
+  }
+  return path.resolve(target);
+}
 
 export function isPathInside(parentDir, childPath) {
   const rel = path.relative(path.resolve(parentDir), path.resolve(childPath));
@@ -50,33 +66,36 @@ export function validateOutDir(outDir, options = {}) {
   if (!outDir || typeof outDir !== 'string' || !outDir.trim()) {
     throw invalidOut('out 目录不能为空', 'ERR_INVALID_OUT_DIR');
   }
-  const repoRoot = path.resolve(options.repoRoot || DEFAULT_REPO_ROOT);
-  const casesRoot = path.resolve(options.casesRoot || DEFAULT_CASES_ROOT);
+  const repoRoot = realpathIfExists(path.resolve(options.repoRoot || DEFAULT_REPO_ROOT));
+  const casesRoot = realpathIfExists(path.resolve(options.casesRoot || DEFAULT_CASES_ROOT));
   const resolved = path.resolve(outDir);
-  if (resolved === repoRoot || !isPathInside(repoRoot, resolved)) {
-    throw invalidOut(`拒绝写入仓库外路径（或仓库根本身）: ${resolved}（仓库根: ${repoRoot}）`);
-  }
-  if (resolved === casesRoot || isPathInside(casesRoot, resolved) || isPathInside(resolved, casesRoot)) {
-    throw invalidOut(`拒绝把 out 指向 cases 目录或其内部/父级: ${resolved}`);
-  }
-  if (options.typoraRoot) {
-    const tRoot = path.resolve(options.typoraRoot);
-    if (resolved === tRoot || isPathInside(tRoot, resolved) || isPathInside(resolved, tRoot)) {
-      throw invalidOut(`拒绝把 out 写回 typora 目录: ${resolved}`);
+  const realResolved = realpathIfExists(resolved);
+  for (const candidate of [resolved, realResolved]) {
+    if (candidate === repoRoot || !isPathInside(repoRoot, candidate)) {
+      throw invalidOut(`拒绝写入仓库外路径（或仓库根本身）: ${candidate}（仓库根: ${repoRoot}）`);
     }
-  }
-  const forbiddenSubdirs = [
-    path.join(repoRoot, '.git'),
-    path.join(repoRoot, '.tower'),
-    path.join(repoRoot, '.team'),
-    path.join(AUDIT_ROOT, 'src'),
-    path.join(AUDIT_ROOT, 'docs'),
-    path.join(AUDIT_ROOT, 'tools'),
-    path.join(AUDIT_ROOT, 'test'),
-  ];
-  for (const forbidden of forbiddenSubdirs) {
-    if (resolved === forbidden || isPathInside(forbidden, resolved) || isPathInside(resolved, forbidden)) {
-      throw invalidOut(`拒绝把 out 指向源码/协议目录: ${resolved}`);
+    if (candidate === casesRoot || isPathInside(casesRoot, candidate) || isPathInside(candidate, casesRoot)) {
+      throw invalidOut(`拒绝把 out 指向 cases 目录或其内部/父级: ${candidate}`);
+    }
+    if (options.typoraRoot) {
+      const tRoot = realpathIfExists(path.resolve(options.typoraRoot));
+      if (candidate === tRoot || isPathInside(tRoot, candidate) || isPathInside(candidate, tRoot)) {
+        throw invalidOut(`拒绝把 out 写回 typora 目录: ${candidate}`);
+      }
+    }
+    const forbiddenSubdirs = [
+      path.join(repoRoot, '.git'),
+      path.join(repoRoot, '.tower'),
+      path.join(repoRoot, '.team'),
+      path.join(AUDIT_ROOT, 'src'),
+      path.join(AUDIT_ROOT, 'docs'),
+      path.join(AUDIT_ROOT, 'tools'),
+      path.join(AUDIT_ROOT, 'test'),
+    ];
+    for (const forbidden of forbiddenSubdirs) {
+      if (candidate === forbidden || isPathInside(forbidden, candidate) || isPathInside(candidate, forbidden)) {
+        throw invalidOut(`拒绝把 out 指向源码/协议目录: ${candidate}`);
+      }
     }
   }
   return resolved;
@@ -116,7 +135,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
       case '--mode': {
         const mode = take();
         const mapped = mode === 'typora' || mode === 'typo' ? 'both' : mode;
-        if (!VALID_MODES.includes(mapped) && mapped !== 'both') throw new Error(`未知 --mode ${mode}，可选 both|chrome-only|audit-shim|typo-only|shim-only`);
+        if (!VALID_MODES.includes(mapped)) throw new Error(`未知 --mode ${mode}，可选 both|chrome-only|audit-shim|build-game`);
         config.mode = mapped;
         break;
       }
@@ -499,32 +518,142 @@ async function buildTypoFixtureSite({ caseId, caseDir, outRoot, typoraRoot, view
   return appOut;
 }
 
-function buildShimEntrySource(typoraRoot) {
-  const shimJs = path.join(typoraRoot, 'compat', 'src', 'dom', 'shim.js').replace(/\\/g, '/');
-  const browserJs = path.join(typoraRoot, 'compat', 'src', 'platform', 'browser.js').replace(/\\/g, '/');
-  const treeJs = path.join(typoraRoot, 'compat', 'src', 'ui', 'tree.js').replace(/\\/g, '/');
+export function buildShimEntrySource(typoraRoot) {
+  const abs = (rel) => 'file://' + path.join(typoraRoot, rel).replace(/\\/g, '/');
   return [
-    `import { installDomShim } from ${JSON.stringify('file://' + shimJs)};`,
-    `import { createBrowserPlatform } from ${JSON.stringify('file://' + browserJs)};`,
-    `import { UINode, setEventBubbleTail } from ${JSON.stringify('file://' + treeJs)};`,
-    'globalThis.__installAuditShim = function () {',
+    `import { installDomShim } from ${JSON.stringify(abs('compat/src/dom/shim.js'))};`,
+    `import { createBrowserPlatform } from ${JSON.stringify(abs('compat/src/platform/browser.js'))};`,
+    `import { UINode, setActiveRules, setActiveVariables, setActivePseudoRules } from ${JSON.stringify(abs('compat/src/ui/tree.js'))};`,
+    `import { compileCSS } from ${JSON.stringify(abs('compat/src/css/compile.js'))};`,
+    `import { layout as compatLayout } from ${JSON.stringify(abs('compat/src/layout/index.js'))};`,
+    `import { setLayoutHost } from ${JSON.stringify(abs('compat/src/ui/layout-host.js'))};`,
+    `import { isDirty } from ${JSON.stringify(abs('compat/src/ui/painter.js'))};`,
+    `import { setActiveKeyframes } from ${JSON.stringify(abs('compat/src/ui/animation.js'))};`,
+    'globalThis.__installAuditShim = function (opts) {',
     '  if (globalThis.__auditShimInstalled) return globalThis.__auditShimDom;',
-    '  const hostDoc = globalThis.__hostDocument || document;',
-    '  const hostWin = globalThis.__hostWindow || window;',
-    '  globalThis.__hostApis = { document: hostDoc, window: hostWin, MutationObserver: hostWin.MutationObserver, ResizeObserver: hostWin.ResizeObserver, Event: hostWin.Event, PointerEvent: hostWin.PointerEvent, MouseEvent: hostWin.MouseEvent };',
+    '  const options = opts || {};',
+    '  const hostDoc = globalThis.__hostDocument || options.document || document;',
+    '  const hostWin = globalThis.__hostWindow || options.window || window;',
+    '  const fixtureCss = typeof options.cssText === "string" ? options.cssText : "";',
+    '  globalThis.__hostApis = { document: hostDoc, window: hostWin, MutationObserver: hostWin.MutationObserver, ResizeObserver: hostWin.ResizeObserver, Event: hostWin.Event, PointerEvent: hostWin.PointerEvent, MouseEvent: hostWin.MouseEvent, Image: hostWin.Image };',
     '  const platform = createBrowserPlatform({ strict: true, doc: hostDoc, win: hostWin });',
     '  const root = new UINode("body");',
     '  root.tagName = "BODY";',
     '  root.attrs = root.attrs || {};',
     '  root._ownerDocument = hostDoc;',
-    '  const dom = installDomShim(platform, root, { installGlobals: true, viewport: { width: hostWin.innerWidth || 1000, height: hostWin.innerHeight || 900 } });',
-    '  try { globalThis.__typora = { dom, root, platform, stats: { layouts: 0, paints: 0 }, lastFrame: null }; } catch (_) {}',
+    '  let compiled = { rules: [], variables: {}, dynamicVariables: {}, pseudoRules: [], keyframes: {} };',
+    '  try {',
+    '    const cssResult = compileCSS(fixtureCss, { strict: false, viewport: { width: hostWin.innerWidth || 1000, height: hostWin.innerHeight || 900 }, pointerCoarse: false });',
+    '    compiled = { rules: cssResult.rules || [], variables: cssResult.variables || {}, dynamicVariables: cssResult.dynamicVariables || {}, pseudoRules: cssResult.pseudoRules || [], keyframes: cssResult.keyframes || {} };',
+    '  } catch (cssErr) { globalThis.__auditShimCssError = String(cssErr && cssErr.message || cssErr); }',
+    '  setActiveRules(compiled.rules);',
+    '  setActiveVariables(Object.assign({}, compiled.variables, compiled.dynamicVariables));',
+    '  setActivePseudoRules(compiled.pseudoRules);',
+    '  setActiveKeyframes(compiled.keyframes);',
+    '  const SKIP_TAGS = new Set(["script", "style", "link", "meta", "title"]);',
+    '  const SKIP_ATTRS = new Set(["src"]);',
+    '  function importHostNode(hostNode) {',
+    '    if (!hostNode) return null;',
+    '    if (hostNode.nodeType === 3) {',
+    '      const tn = new UINode("#text");',
+    '      tn._text = String(hostNode.textContent || "");',
+    '      return tn;',
+    '    }',
+    '    if (hostNode.nodeType !== 1) return null;',
+    '    const tag = String(hostNode.tagName || "div").toLowerCase();',
+    '    if (SKIP_TAGS.has(tag)) return null;',
+    '    const node = new UINode(tag);',
+    '    if (hostNode.id) node.id = String(hostNode.id);',
+    '    const cls = hostNode.getAttribute && hostNode.getAttribute("class");',
+    '    if (cls) node.className = String(cls);',
+    '    if (hostNode.attributes) {',
+    '      for (let i = 0; i < hostNode.attributes.length; i++) {',
+    '        const a = hostNode.attributes[i];',
+    '        const name = String(a.name || "").toLowerCase();',
+    '        if (name === "id" || name === "class" || SKIP_ATTRS.has(name)) continue;',
+    '        if (name === "src") continue;',
+    '        node.setAttribute(name, a.value);',
+    '      }',
+    '    }',
+    '    const styleAttr = hostNode.getAttribute && hostNode.getAttribute("style");',
+    '    if (styleAttr) node.setAttribute("style", styleAttr);',
+    '    const kids = hostNode.childNodes || [];',
+    '    for (let i = 0; i < kids.length; i++) {',
+    '      const child = importHostNode(kids[i]);',
+    '      if (child) node.appendChild(child);',
+    '    }',
+    '    return node;',
+    '  }',
+    '  if (hostDoc.body && hostDoc.body.childNodes) {',
+    '    for (let i = 0; i < hostDoc.body.childNodes.length; i++) {',
+    '      const child = importHostNode(hostDoc.body.childNodes[i]);',
+    '      if (child) root.appendChild(child);',
+    '    }',
+    '  }',
+    '  const viewport = { width: hostWin.innerWidth || 1000, height: hostWin.innerHeight || 900 };',
+    '  const dom = installDomShim(platform, root, {',
+    '    installGlobals: true,',
+    '    rules: compiled.rules,',
+    '    variables: compiled.variables,',
+    '    pseudoRules: compiled.pseudoRules,',
+    '    viewport: viewport,',
+    '  });',
+    '  let layoutCount = 0;',
+    '  let paintCount = 0;',
+    '  setLayoutHost(function () {',
+    '    if (!isDirty(root) && !(root.dirty && root.dirty.layout)) return false;',
+    '    compatLayout(root, viewport);',
+    '    if (typeof root.clearDirty === "function") root.clearDirty();',
+    '    layoutCount += 1;',
+    '    return true;',
+    '  });',
+    '  try { globalThis.__typora = { dom, root, platform, compiled, stats: { get layouts() { return layoutCount; }, get paints() { return paintCount; } }, lastFrame: { layoutMs: 0, frameMs: 0, layoutKind: "js-compat" } }; } catch (_) {}',
     '  globalThis.__auditShimInstalled = true;',
     '  globalThis.__auditShimDom = dom;',
     '  return dom;',
     '};',
     '',
   ].join('\n');
+}
+
+export function extractInlineStyles(html) {
+  return [...String(html || '').matchAll(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi)]
+    .map((m) => m[1])
+    .filter((s) => s && s.trim());
+}
+
+function escapeScriptClose(code) {
+  return String(code || '').replace(/<\/script/gi, '<\\/script');
+}
+
+export function buildShimBootstrapCall(htmlSource, hasInstallAuditShim = true) {
+  const cssJson = JSON.stringify(extractInlineStyles(htmlSource).join('\n'));
+  if (!hasInstallAuditShim) return 'void ' + cssJson + ';';
+  return `globalThis.__installAuditShim({ cssText: ${cssJson} });`;
+}
+
+export function buildShimFixtureHtml(htmlSource, shimBundleText) {
+  const scripts = extractInlineScripts(htmlSource);
+  const staticHtml = stripInlineScripts(htmlSource);
+  const injected = [
+    `<script>\n${escapeScriptClose(shimBundleText)}\n</script>`,
+    `<script>\n${buildShimBootstrapCall(htmlSource, true)}\n</script>`,
+    ...scripts.map((code) => `<script>\n${escapeScriptClose(code)}\n</script>`),
+    '</body>',
+  ].join('\n');
+  if (/<\/body\s*>/i.test(staticHtml)) return staticHtml.replace(/<\/body\s*>/i, injected);
+  return staticHtml + '\n' + injected;
+}
+
+export function buildCdpTouchSequence(tx, ty) {
+  const t1 = { x: Math.round(tx - 30), y: Math.round(ty), id: 11, radiusX: 2, radiusY: 2, force: 1 };
+  const t2 = { x: Math.round(tx + 30), y: Math.round(ty), id: 22, radiusX: 2, radiusY: 2, force: 1 };
+  return [
+    { type: 'touchStart', touchPoints: [t1] },
+    { type: 'touchStart', touchPoints: [t1, t2] },
+    { type: 'touchMove', touchPoints: [{ ...t2, x: t2.x + 1 }] },
+    { type: 'touchEnd', touchPoints: [] },
+  ];
 }
 
 async function bundleShimWithEsbuild(typoraRoot, writeOutFile) {
@@ -679,22 +808,32 @@ async function runExternalProbes(page, caseId, runResult, isTypo) {
 
         try {
           const client = await page.context().newCDPSession(page);
-          const tx = targets.touch.x;
-          const ty = targets.touch.y;
-          const t1 = { x: Math.round(tx - 30), y: ty, id: 11, radiusX: 2, radiusY: 2, force: 1 };
-          const t2 = { x: Math.round(tx + 30), y: ty, id: 22, radiusX: 2, radiusY: 2, force: 1 };
-          await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [t1] });
-          await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [t1, t2] });
-          await page.waitForTimeout(50);
-          await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [t2] });
-          await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-          await client.detach().catch(() => {});
-          await page.waitForTimeout(40);
-          input.touch = await page.evaluate(() => {
-            const winObj = (globalThis.__typora && globalThis.__typora.dom && globalThis.__typora.dom.window) || globalThis;
-            return winObj.__touchProbe || globalThis.__touchProbe || null;
-          });
-        } catch (err) { input.touchError = String(err && err.message || err); }
+          try {
+            const tx = targets.touch.x;
+            const ty = targets.touch.y;
+            const seq = buildCdpTouchSequence(tx, ty);
+            await client.send('Input.dispatchTouchEvent', seq[0]);
+            await client.send('Input.dispatchTouchEvent', seq[1]);
+            await page.waitForTimeout(40);
+            await client.send('Input.dispatchTouchEvent', seq[2]);
+            await page.waitForTimeout(40);
+            await client.send('Input.dispatchTouchEvent', seq[3]);
+            await page.waitForTimeout(40);
+          } finally {
+            await client.detach().catch(() => {});
+          }
+        } catch (err) {
+          input.touchError = String(err && err.message ? err.message : err);
+        } finally {
+          try {
+            input.touch = await page.evaluate(() => {
+              const winObj = (globalThis.__typora && globalThis.__typora.dom && globalThis.__typora.dom.window) || globalThis;
+              return winObj.__touchProbe || globalThis.__touchProbe || null;
+            });
+          } catch (readErr) {
+            if (!input.touchError) input.touchError = String(readErr && readErr.message ? readErr.message : readErr);
+          }
+        }
 
         try {
           await page.mouse.click(targets.inertButton.x, targets.inertButton.y, { button: 'left' });
@@ -817,14 +956,7 @@ async function openCaseInBrowser(browser, { url, isTypo, shimMode, caseDir, view
 
   if (shimMode) {
     const htmlSource = fs.readFileSync(path.join(caseDir, 'index.html'), 'utf8');
-    const scripts = extractInlineScripts(htmlSource);
-    const staticHtml = stripInlineScripts(htmlSource);
-    const patched = staticHtml.replace('</body>', [
-      `<script>\n${shimBundleText.replace(/<\/script/gi, '<\\/script')}\n</script>`,
-      '<script>globalThis.__installAuditShim();</script>',
-      `<script>\n${scripts.join('\n;\n').replace(/<\/script/gi, '<\\/script')}\n</script>`,
-      '</body>',
-    ].join('\n'));
+    const patched = buildShimFixtureHtml(htmlSource, shimBundleText);
     await page.route(url, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: patched }));
   } else if (typroRuntimePath) {
     const runtimeCode = fs.readFileSync(typroRuntimePath, 'utf8');
@@ -832,14 +964,13 @@ async function openCaseInBrowser(browser, { url, isTypo, shimMode, caseDir, view
     const scripts = extractInlineScripts(htmlSource);
     const staticHtml = stripInlineScripts(htmlSource);
     const patched = staticHtml.replace('</body>', [
-      `<script>\n${runtimeCode.replace(/<\/script/gi, '<\\/script')}\n</script>`,
-      '<script>if (typeof globalThis.__installAuditShim === "function") globalThis.__installAuditShim({ document: document, window: window });</script>',
-      `<script>\n${scripts.join('\n;\n').replace(/<\/script/gi, '<\\/script')}\n</script>`,
+      ['<script>', escapeScriptClose(runtimeCode), '</script>'].join('\n'),
+      ['<script>', buildShimBootstrapCall(htmlSource, runtimeCode.includes('__installAuditShim')), '</script>'].join('\n'),
+      ...scripts.map((code) => ['<script>', escapeScriptClose(code), '</script>'].join('\n')),
       '</body>',
     ].join('\n'));
     await page.route(url, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: patched }));
   }
-
   await page.goto(url, { waitUntil: 'load', timeout: timeoutMs });
   const result = await collectPageResult(page, timeoutMs);
   await page.waitForTimeout(150);
@@ -854,9 +985,9 @@ export async function runSuite(rawConfig = {}) {
   const outDir = validateOutDir(config.out, { repoRoot, casesRoot, typoraRoot });
 
   const mode = config.mode || (typoraRoot ? 'both' : 'chrome-only');
-  const runChrome = mode === 'both' || mode === 'chrome-only';
-  const runTypo = mode === 'both' || mode === 'typo-only';
-  const runShim = mode === 'audit-shim' || mode === 'shim-only' || config.shimInject;
+  const runChrome = mode === 'both' || mode === 'chrome-only' || mode === 'audit-shim' || mode === 'build-game';
+  const runTypo = mode === 'both' || mode === 'build-game';
+  const runShim = mode === 'audit-shim' || config.shimInject;
 
   if (!config.skipLockCheck) {
     const lockPath = path.join(discoverMainRoot(), '.team', 'chrome.lock');
@@ -874,7 +1005,6 @@ export async function runSuite(rawConfig = {}) {
 
   fs.mkdirSync(outDir, { recursive: true });
 
-  let typoSiteMap = {};
   if (runTypo && !config.shimInject && !runShim) {
     for (const caseId of selectedCases) {
       await buildTypoFixtureSite({
@@ -996,7 +1126,7 @@ export async function main(argv = process.argv.slice(2)) {
     console.log('Usage: node audit/tools/repro/run-divergence-cases.mjs [--mode both|chrome-only|audit-shim] [--typora-root DIR] [--chrome PATH] [--out DIR] [--typora-runtime JS] [--shim-inject] [--case id1,id2]');
     return;
   }
-  if (!config.typoraRoot && (config.mode === 'both' || config.mode === 'audit-shim')) {
+  if (!config.typoraRoot && (config.mode === 'both' || config.mode === 'audit-shim' || config.mode === 'build-game' || config.shimInject)) {
     config.typoraRoot = findDefaultTyporaRoot();
   }
   const { report, jsonPath, mdPath } = await runSuite(config);

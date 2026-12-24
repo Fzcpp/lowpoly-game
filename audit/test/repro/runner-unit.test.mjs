@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import vm from 'node:vm';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   CASE_IDS,
@@ -14,6 +15,11 @@ import {
   computeDivergences,
   renderMarkdownReport,
   resolveStaticRequest,
+  buildShimFixtureHtml,
+  buildShimBootstrapCall,
+  buildShimEntrySource,
+  buildCdpTouchSequence,
+  extractInlineStyles,
 } from '../../tools/repro/run-divergence-cases.mjs';
 import { decodePng, samplePngRegion, makePngRgba } from '../../tools/repro/png-probe.mjs';
 
@@ -47,7 +53,10 @@ test('parseArgs 纯函数解析参数且不进入浏览器分支', () => {
   assert.equal(parseArgs(['--chrome']).chrome, 'auto');
   assert.equal(parseArgs(['--mode', 'typora']).mode, 'both');
   assert.equal(parseArgs(['--shim-inject']).mode, 'audit-shim');
+  assert.equal(parseArgs(['--mode', 'audit-shim']).mode, 'audit-shim');
+  assert.equal(parseArgs(['--mode', 'build-game']).mode, 'build-game');
 
+  assert.throws(() => parseArgs(['--mode', 'shim-only']), /未知 --mode/);
   assert.throws(() => parseArgs(['--mode', 'bogus']), /未知 --mode/);
   assert.throws(() => parseArgs(['--out']), /需要一个值/);
   assert.throws(() => parseArgs(['--unknown-flag']), /未知参数/);
@@ -244,4 +253,101 @@ test('外部只读基线核对（存在 typora-wt-audit 时校验关键行号锚
   assert.ok(!styleKeysBlock.includes("'fontStretch'"), '基线 STYLE_KEYS 确实不含 fontStretch');
 
   void os;
+});
+
+test('validateOutDir 用 realpath 解析已有 junction/symlink 防止指向仓库外', () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'm29-out-repo-'));
+  const outsideRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'm29-out-outside-'));
+  const outsideDir = path.join(outsideRoot, 'target');
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const linkInTmpRepo = path.join(tmpBase, 'repo-junction');
+  const opts = { repoRoot: tmpBase, casesRoot: path.join(tmpBase, 'cases'), typoraRoot: path.join(tmpBase, 'typora') };
+  const links = [];
+  try {
+    fs.symlinkSync(outsideDir, linkInTmpRepo, process.platform === 'win32' ? 'junction' : 'dir');
+    links.push(linkInTmpRepo);
+    assert.throws(
+      () => validateOutDir(linkInTmpRepo, opts),
+      (err) => err && err.code === 'ERR_INVALID_OUT_DIR',
+      '指向 repoRoot 之外的 junction 即使词法路径在 repoRoot 内也必须拒绝'
+    );
+    const insideTarget = path.join(tmpBase, 'ok-target');
+    fs.mkdirSync(insideTarget, { recursive: true });
+    const okLink = path.join(tmpBase, 'ok-link');
+    fs.symlinkSync(insideTarget, okLink, process.platform === 'win32' ? 'junction' : 'dir');
+    links.push(okLink);
+    assert.doesNotThrow(() => validateOutDir(okLink, opts));
+  } finally {
+    for (const l of links) {
+      try { if (fs.existsSync(l)) fs.unlinkSync(l); } catch { /* ignore */ }
+    }
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+    fs.rmSync(outsideRoot, { recursive: true, force: true });
+  }
+});
+
+test('buildShimFixtureHtml：shim 安装与引导在原内联脚本之前按普通 <script> 顺序执行，零 eval/Function', () => {
+  const caseHtml = fs.readFileSync(path.join(DEFAULT_CASES_ROOT, '03-attribute-value-dedup', 'index.html'), 'utf8');
+  const fakeBundle = 'globalThis.__shimBundleLoaded = true; globalThis.__installAuditShim = function(){ return true; };';
+  const patched = buildShimFixtureHtml(caseHtml, fakeBundle);
+
+  assert.ok(patched.includes('globalThis.__shimBundleLoaded = true'));
+  const bundlePos = patched.indexOf('__shimBundleLoaded = true');
+  const bootstrapPos = patched.indexOf('globalThis.__installAuditShim({ cssText:');
+  const fixtureMarker = patched.indexOf('03-attribute-value-dedup');
+  const fixtureScriptMarker = patched.indexOf("var CASE_ID = '03-attribute-value-dedup'");
+  assert.ok(bundlePos >= 0 && bootstrapPos > bundlePos, 'shim bundle 先执行，再执行 installAuditShim');
+  assert.ok(fixtureScriptMarker > bootstrapPos, '原夹具脚本在 shim 全局安装之后才执行');
+  assert.ok(fixtureMarker > 0);
+
+  const scriptTags = [...patched.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)];
+  assert.equal(scriptTags.length, 3, 'shim bundle、bootstrap 与原脚本各自在 3 个独立普通 <script> 标签内按序执行');
+  for (const sm of scriptTags) {
+    assert.doesNotThrow(() => new (vm.Script)(sm[1]));
+    assert.ok(!/\beval\s*\(/.test(sm[1]) && !/new\s+Function\b/.test(sm[1]));
+  }
+  assert.ok(extractInlineStyles(caseHtml).join('\n').includes('.pl-ammo.empty'));
+  const bootstrapCode = buildShimBootstrapCall(caseHtml);
+  assert.ok(bootstrapCode.startsWith('globalThis.__installAuditShim({ cssText: '));
+  assert.ok(JSON.parse(bootstrapCode.match(/cssText: (".*") \}\);$/s)[1]).includes('rgb(220, 38, 38)'));
+});
+
+test('buildShimEntrySource：水合宿主 body 子树、传入编译后的 rules、跳过 script/style/src 并注册布局 host', () => {
+  const typoraRoot = process.env.AUDIT_TYPORA_ROOT || 'D:/Projects2027/lowpoly-game/typora-wt-audit';
+  const src = buildShimEntrySource(typoraRoot);
+  assert.ok(src.includes('importHostNode'));
+  assert.ok(src.includes('hostDoc.body.childNodes'), '从宿主真实 document.body 导入初始节点');
+  assert.ok(src.includes('new UINode(tag)'));
+  assert.ok(!src.includes('root.innerHTML = hostHtml'), '不直接赋 innerHTML 避免 src 重复加载');
+  assert.ok(src.includes('SKIP_TAGS.has(tag)') && src.includes('"script"') && src.includes('"style"'));
+  assert.ok(src.includes('compileCSS(fixtureCss'), '使用 compat compileCSS 编译内联 <style>');
+  assert.ok(src.includes('rules: compiled.rules'), 'installDomShim options.rules 传入编译规则');
+  assert.ok(src.includes('installDomShim(platform, root,'));
+  assert.ok(src.includes('installGlobals: true'));
+  assert.ok(src.includes('setLayoutHost(') && src.includes('compatLayout(root, viewport)'));
+  const scriptBody = src.split('\n').filter((line) => !line.trim().startsWith('import ')).join('\n');
+  assert.doesNotThrow(() => new vm.Script(scriptBody));
+});
+
+test('buildCdpTouchSequence 符合 CDP 协议：touchEnd 恒为空 touchPoints，touchStart/touchMove 非空', () => {
+  const seq = buildCdpTouchSequence(300, 500);
+  assert.deepEqual(seq.map((s) => s.type), ['touchStart', 'touchStart', 'touchMove', 'touchEnd']);
+  assert.equal(seq[0].touchPoints.length, 1);
+  assert.equal(seq[1].touchPoints.length, 2);
+  assert.equal(seq[1].touchPoints[0].id, seq[0].touchPoints[0].id, '第二指按下时保留第一指 active point');
+  assert.notEqual(seq[1].touchPoints[1].id, seq[1].touchPoints[0].id, '两指 id 不同');
+  assert.ok(seq[2].touchPoints.length >= 1, 'touchMove 必须包含至少一个 touch point');
+  assert.deepEqual(seq[3].touchPoints, [], 'TouchEnd 不能包含任何 touch point');
+  for (const step of seq) {
+    if (step.type === 'touchEnd' || step.type === 'touchCancel') assert.equal(step.touchPoints.length, 0);
+    else assert.ok(step.touchPoints.length >= 1);
+  }
+  const runnerSrc = fs.readFileSync(path.join(auditRoot, 'tools', 'repro', 'run-divergence-cases.mjs'), 'utf8');
+  assert.ok(!/type:\s*'touchEnd',\s*touchPoints:\s*\[\s*\{/.test(runnerSrc), 'runner 源码中不再出现带非空 touchPoints 的 touchEnd');
+});
+
+test('runner mode 策略静态契约：audit-shim 与 build-game 均开启原生 Chrome 基线臂', () => {
+  const src = fs.readFileSync(path.join(auditRoot, 'tools', 'repro', 'run-divergence-cases.mjs'), 'utf8');
+  assert.ok(/const runChrome = mode === 'both' \|\| mode === 'chrome-only' \|\| mode === 'audit-shim' \|\| mode === 'build-game';/.test(src));
+  assert.ok(!src.includes('typo-only') && !src.includes('shim-only'), '已移除无 Chrome 基线的 shim-only/typo-only 陷阱模式');
 });

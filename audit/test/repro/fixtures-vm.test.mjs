@@ -56,6 +56,9 @@ test('node:vm 最小 DOM shim 下 8 案全部产出 __divergenceResult 且 schem
     const fatal = result.checks.filter((c) => c.id === 'harness-uncaught-error');
     assert.equal(fatal.length, 0, `${caseId} 触发了顶层 catch 兜底（脚本存在未捕获异常）: ${JSON.stringify(fatal)}`);
 
+    const failingIds = result.checks.filter((c) => c.pass !== true).map((c) => `${c.id} (actual=${JSON.stringify(c.actual)} expected=${JSON.stringify(c.expected)})`);
+    assert.deepEqual([...failingIds], [], `${caseId} 在最小规范 DOM 下全部 check 应 pass（防止 Chrome 预期值写错）`);
+
     const seenIds = new Set();
     for (const check of result.checks) {
       assert.equal(typeof check.id, 'string');

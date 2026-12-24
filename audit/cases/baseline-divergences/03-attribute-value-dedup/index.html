@@ -109,7 +109,7 @@
           typoraLayoutsNow: window.__typora && window.__typora.stats ? window.__typora.stats.layouts : null,
         };
         add('zindex-class-toggle-restores-computed-zindex', 'Toggling is-selected class on/off restores computed z-index to auto', 'auto', computedZ);
-        add('computed-style-color-reflects-non-layout-rule', 'Class with color-only rule applies its color value', 'rgb(200, 30, 30)', (function () { var el = document.getElementById('ammo'); el.classList.add('empty'); var v = safe(function () { return getComputedStyle(el).getPropertyValue('color') || getComputedStyle(el).color; }).value; return v; })());
+        add('computed-style-color-reflects-non-layout-rule', 'Class with color-only rule (.pl-ammo.empty) applies its computed color rgb(220, 38, 38)', 'rgb(220, 38, 38)', (function () { var el = document.getElementById('ammo'); el.classList.add('empty'); var v = safe(function () { return getComputedStyle(el).getPropertyValue('color') || getComputedStyle(el).color; }).value; return v; })());
 
         var im = document.getElementById('im');
         var firstLoad = await new Promise(function (resolve) {

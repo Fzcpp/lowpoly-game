@@ -2,14 +2,15 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>04-events-w3c-semantics</title>
   <style>
-    body { margin: 0; padding: 12px; font: 13px/1.4 sans-serif; background: #ffffff; color: #111827; }
+    body { margin: 0; padding: 12px; font: 13px/1.4 sans-serif; background: #ffffff; color: #111827; touch-action: none; }
     #outer { position: relative; width: 260px; height: 80px; background: #e0f2fe; }
     #inner { width: 120px; height: 50px; background: #7dd3fc; }
     .ro-box { width: 200px; height: 40px; padding: 10px; border: 0; box-sizing: content-box; }
-    .live-pad { position: fixed; width: 150px; height: 60px; background: #dcfce7; border: 1px solid #166534; }
+    .live-pad { position: fixed; width: 150px; height: 60px; background: #dcfce7; border: 1px solid #166534; touch-action: none; }
+    #live-touch-pad { touch-action: none; }
     #live-ctx-pad { left: 20px; top: 460px; }
     #live-touch-pad { left: 200px; top: 460px; width: 220px; height: 100px; }
     #inert-wrap { position: fixed; left: 450px; top: 460px; width: 160px; height: 60px; background: #fef3c7; }
@@ -80,8 +81,9 @@
         rmEl.dispatchEvent(new Event('probe-rm'));
         var afterRemoveCapture = rmCount;
         rmEl.removeEventListener('probe-rm', rmFn, false);
+        rmCount = 0;
         rmEl.dispatchEvent(new Event('probe-rm'));
-        add('remove-event-listener-matches-capture-flag', 'Same handler registered for capture=true and capture=false are two listeners; removing capture=true leaves bubble listener', { afterRemoveCapture: 1, afterRemoveBoth: 0 }, { afterRemoveCapture: afterRemoveCapture, afterRemoveBoth: rmCount });
+        add('remove-event-listener-matches-capture-flag', 'Same handler registered for capture=true and capture=false are two listeners; removing capture=true leaves bubble listener and removing bubble too leaves zero', { afterRemoveCapture: 1, afterRemoveBoth: 0 }, { afterRemoveCapture: afterRemoveCapture, afterRemoveBoth: rmCount });
 
         var winOnceCount = 0;
         var winOnceFn = function () { winOnceCount += 1; };
@@ -138,6 +140,7 @@
         });
         var ctxRet = safe(function () { return ctxBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })); });
         ctxInfo.dispatchReturned = ctxRet.ok ? ctxRet.value : 'error';
+        safe(function () { if (ctxBtn.parentNode) ctxBtn.parentNode.removeChild(ctxBtn); });
         add('contextmenu-synthetic-cancelable-button2', 'Dispatching cancelable contextmenu with button=2 invokes listener, preventDefault sets defaultPrevented, dispatchEvent returns false', { count: 1, button: 2, cancelable: true, defaultPrevented: true, dispatchReturned: false }, ctxInfo);
 
         var inertBox = document.createElement('div');
@@ -204,7 +207,7 @@
           mo.observe(moList, { childList: true, attributes: true });
           var sp = document.createElement('span');
           moList.appendChild(sp);
-          sp.setAttribute('data-k', 'v1');
+          moList.setAttribute('data-k', 'v1');
           return { mo: mo };
         });
         await delay(40);

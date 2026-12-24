@@ -45,7 +45,8 @@
 3. 运行示例（在本目录未运行过的命令仅为未来授权用法说明）：
    - 仅原生 Chrome 生成基准：`node audit/tools/repro/run-divergence-cases.mjs --mode chrome-only --out audit/out/divergence-chrome`
    - 原生 Chrome + typora 完整引擎页（`startTypora` + Rust wasm + WebGL2）对拍：`node audit/tools/repro/run-divergence-cases.mjs --mode both --typora-root D:/Projects2027/lowpoly-game/typora-wt-audit --out audit/out/divergence-both`
-   - 仅跑 DOM shim（`--shim-inject` 模式：用 esbuild 在内存把 `compat` 的 `installDomShim` 打包后经 `page.route` 注入夹具 HTML，跳过 wasm/WebGL2，适合 A1/A3/A4/A5/A6 快速复现）：`node audit/tools/repro/run-divergence-cases.mjs --mode audit-shim --typora-root <typora路径> --out audit/out/divergence-shim`
+   - 原生 Chrome + typora 完整引擎整页构建模式（`--mode build-game` 为显式整页构建模式，语义同 `both`，最贴近真实 `startTypora` 管线）：`node audit/tools/repro/run-divergence-cases.mjs --mode build-game --typora-root <typora路径> --out audit/out/divergence-build`
+   - 原生 Chrome + DOM shim 对比（`--mode audit-shim` 会先跑原生 Chrome 基线臂，再用 esbuild 在内存打包 `compat` 的 `installDomShim`/`compileCSS`/JS 布局后端经 `page.route` 注入夹具 HTML：按 DOM 节点克隆水合宿主 `<body>` 子树（跳过 `script`/`style`/`src`）、编译内联 `<style>` 生成 `rules` 传入级联、先装好 shim 全局再以普通 `<script>` 顺序执行原夹具脚本，与 Chrome 基线计算 `chromePass`/`typoPass`/`divergence`，跳过 wasm/WebGL2，适合 A1/A3/A4/A5/A6 DOM 快速复现）：`node audit/tools/repro/run-divergence-cases.mjs --mode audit-shim --typora-root <typora路径> --out audit/out/divergence-shim`
    - 自定义注入：`--typora-runtime <js路径>`（若脚本暴露 `globalThis.__installAuditShim` 则自动调用）或 `--shim-inject --shim-bundle <已打包bundle.js>`。
 4. 产物（只写 `--out`）：
    - `divergence-report.json`：含两臂原始 `checks` / `evidence` / `externalEvidence` / `externalChecks` 与 `comparison` 汇总。
