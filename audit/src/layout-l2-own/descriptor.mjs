@@ -1,0 +1,1714 @@
+import { LK2_OPCODES, normalizeDeltaOps } from '../lk2/frame.mjs';
+import { buildTextBundle } from '../layout-l2/style-normalize.mjs';
+import {
+  expandStyleShorthands,
+  mergeOwnKernelStyle,
+  normalizeCssPropName,
+  normalizeOwnKernelStyle,
+  textBundleContentKeyOf,
+  isLayoutStyleProp,
+} from './style.mjs';
+
+export const DEFAULT_VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 });
+const ROOT_SENTINEL = 0xffffffff;
+
+export function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && !ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer);
+}
+
+export function normalizeViewportInput(value, fallback = DEFAULT_VIEWPORT) {
+  const src = isPlainObject(value) ? value : {};
+  const width = Number(src.width !== undefined ? src.width : (src.w !== undefined ? src.w : fallback.width));
+  const height = Number(src.height !== undefined ? src.height : (src.h !== undefined ? src.h : fallback.height));
+  const dpr = Number(src.dpr !== undefined ? src.dpr : (fallback.dpr !== undefined ? fallback.dpr : 1));
+  return {
+    width: Number.isFinite(width) && width >= 0 ? width : fallback.width,
+    height: Number.isFinite(height) && height >= 0 ? height : fallback.height,
+    dpr: Number.isFinite(dpr) && dpr > 0 ? dpr : 1,
+  };
+}
+
+function firstDefined(obj, keys) {
+  if (!obj || typeof obj !== 'object') return undefined;
+  for (const k of keys) {
+    if (obj[k] !== undefined) return obj[k];
+  }
+  return undefined;
+}
+
+function isTextLikeRaw(raw) {
+  if (!raw || typeof raw !== 'object') return typeof raw === 'string' || typeof raw === 'number';
+  if (raw.nodeType === 3 || raw.kind === 'text' || raw.type === 'text') {
+    const t = raw.tag ?? raw.tagName;
+    return !t || t === '#text';
+  }
+  return (raw.tag ?? raw.tagName) === '#text';
+}
+
+function childrenOfRaw(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (Array.isArray(raw.children)) return raw.children;
+  if (Array.isArray(raw.childNodes)) return raw.childNodes;
+  return null;
+}
+
+export function extractNodeKey(raw, fallbackKey) {
+  if (raw !== null && typeof raw === 'object') {
+    const key = firstDefined(raw, ['key', 'nodeKey', 'node_key', 'externalKey']);
+    if (key !== undefined && key !== null) return key;
+    if (raw.id !== undefined && raw.id !== null) return raw.id;
+    if (raw.nodeId !== undefined && raw.nodeId !== null) return raw.nodeId;
+    if (fallbackKey !== undefined) return fallbackKey;
+  } else if (raw !== undefined && raw !== null) {
+    return fallbackKey !== undefined ? fallbackKey : raw;
+  }
+  if (fallbackKey !== undefined && fallbackKey !== null) return fallbackKey;
+  throw new TypeError('layout node requires key, id, or nodeId');
+}
+
+function extractParentRef(raw) {
+  return firstDefined(raw, ['parentKey', 'parent_key', 'parentId', 'parent_id', 'parent']);
+}
+
+function looksLikeLk2Full(input) {
+  if (!isPlainObject(input)) return false;
+  if (input.treeDescriptor || input.fullDescriptor || input.fullPayload) return true;
+  if (!Array.isArray(input.nodes) || input.nodes.length === 0) return Array.isArray(input.styles) || Array.isArray(input.texts);
+  if (input.skeleton || input.root || input.tree) return false;
+  const first = input.nodes[0];
+  if (!isPlainObject(first)) return false;
+  if (first.style !== undefined || first.computedStyle !== undefined || first.text !== undefined || first.textBundle !== undefined || first.key !== undefined || first.nodeKey !== undefined || first.children !== undefined) {
+    return false;
+  }
+  return first.styleId !== undefined || first.textRef !== undefined || input.styles !== undefined;
+}
+
+function normalizeRawNodeStyle(raw, rootPx, fontMetricsProvider, metricsRev) {
+  const rawStyle = raw.style !== undefined ? raw.style
+    : (raw.computedStyle !== undefined ? raw.computedStyle : (raw.computed !== undefined ? raw.computed : {}));
+  const style = normalizeOwnKernelStyle(rawStyle || {}, { rootPx });
+  const entry = {
+    tag: String(raw.tag !== undefined ? raw.tag : (raw.tagName !== undefined ? raw.tagName : (isTextLikeRaw(raw) ? '#text' : 'div'))) || 'div',
+    style,
+  };
+  if (raw.intrinsic != null) entry.intrinsic = [Number(raw.intrinsic[0]) || 0, Number(raw.intrinsic[1]) || 0];
+  if (raw.firstLine != null) {
+    entry.firstLine = {
+      style: normalizeOwnKernelStyle(raw.firstLine.style || raw.firstLine, { rootPx }),
+      fontMetrics: raw.firstLine.fontMetrics || raw.firstLine.font_metrics || null,
+    };
+  }
+  if (raw.colSpan !== undefined || raw.col_span !== undefined) entry.colSpan = Number(raw.colSpan ?? raw.col_span) || 1;
+  if (raw.rowSpan !== undefined || raw.row_span !== undefined) entry.rowSpan = Number(raw.rowSpan ?? raw.row_span) || 1;
+  if (raw.transformContainingBlock !== undefined || raw.transform_containing_block !== undefined) {
+    entry.transformContainingBlock = Boolean(raw.transformContainingBlock ?? raw.transform_containing_block);
+  }
+  applyTextFields(entry, raw, rootPx, fontMetricsProvider, metricsRev);
+  return entry;
+}
+
+function applyTextFields(target, raw, rootPx, fontMetricsProvider, metricsRev) {
+  const explicitBundle = firstDefined(raw, ['textBundle', 'text_bundle', 'bundle']);
+  if (explicitBundle !== undefined && explicitBundle !== null) {
+    target.textBundle = explicitBundle;
+    target.hasTextPayload = true;
+    delete target.text;
+    return;
+  }
+  if (raw.text !== undefined && raw.text !== null) {
+    target.text = String(raw.text);
+    target.hasTextPayload = true;
+    delete target.textBundle;
+    if (raw.advances === undefined) {
+      target.textBundle = buildTextBundle(
+        {
+          text: String(raw.text),
+          style: target.style || {},
+          ...(raw.inline !== undefined && raw.inline !== null ? { inline: raw.inline } : {}),
+          ...(raw.fontMetrics || raw.font_metrics ? { fontMetrics: raw.fontMetrics || raw.font_metrics } : {}),
+          ...(raw.textMetrics || raw.text_metrics ? { textMetrics: raw.textMetrics || raw.text_metrics } : {}),
+        },
+        { fontMetricsProvider: fontMetricsProvider || null, metricsRev: metricsRev || 0, rootPx },
+      );
+    }
+  }
+  if (raw.inline !== undefined && raw.inline !== null) {
+    target.inline = raw.inline;
+    target.hasTextPayload = true;
+  }
+  if (raw.advances !== undefined) {
+    target.advances = raw.advances;
+    target.hasTextPayload = true;
+  }
+  if (raw.fontMetrics !== undefined || raw.font_metrics !== undefined) {
+    target.fontMetrics = raw.fontMetrics || raw.font_metrics;
+    target.hasTextPayload = true;
+  }
+  if (raw.textMetrics !== undefined || raw.text_metrics !== undefined) {
+    target.textMetrics = raw.textMetrics || raw.text_metrics;
+    target.hasTextPayload = true;
+  }
+  if (raw.metricsRev !== undefined || metricsRev !== undefined) {
+    target.metricsRev = raw.metricsRev !== undefined ? raw.metricsRev : metricsRev;
+  }
+  void rootPx;
+  void fontMetricsProvider;
+}
+
+export function createEmptyModel(viewport = DEFAULT_VIEWPORT, options = {}) {
+  return {
+    viewport: normalizeViewportInput(viewport),
+    nodes: new Map(),
+    order: [],
+    keyById: new Map(),
+    idByKey: new Map(),
+    nextNodeId: 1,
+    rootKeys: [],
+    rootPx: options.rootPx !== undefined ? options.rootPx : 16,
+    metricsRev: options.metricsRev !== undefined ? options.metricsRev : 0,
+  };
+}
+
+function ensureModelNodeId(model, key) {
+  if (!model.idByKey.has(key)) {
+    const id = model.nextNodeId++;
+    model.idByKey.set(key, id);
+    model.keyById.set(id, key);
+    return id;
+  }
+  return model.idByKey.get(key);
+}
+
+function mapRefInModel(model, ref, aliases) {
+  if (ref === undefined || ref === null || ref === -1 || ref === ROOT_SENTINEL) return null;
+  const rawKey = extractNodeKey(ref, undefined);
+  if (model.nodes.has(rawKey)) return rawKey;
+  if (aliases && aliases.has(rawKey)) return aliases.get(rawKey);
+  if (typeof rawKey === 'number' && model.keyById.has(rawKey)) return model.keyById.get(rawKey);
+  return rawKey;
+}
+
+function finalizeModelLinks(model, explicitRoots) {
+  model.rootKeys = [];
+  const childMap = new Map();
+  for (const key of model.order) {
+    const node = model.nodes.get(key);
+    if (node.parentKey === undefined || node.parentKey === key || !model.nodes.has(node.parentKey)) {
+      node.parentKey = null;
+    }
+    if (node.parentKey === null) {
+      model.rootKeys.push(key);
+    } else {
+      if (!childMap.has(node.parentKey)) childMap.set(node.parentKey, []);
+      childMap.get(node.parentKey).push(key);
+    }
+  }
+
+  if (Array.isArray(explicitRoots) && explicitRoots.length > 0) {
+    const rootSet = new Set(explicitRoots);
+    for (const rk of explicitRoots) {
+      const n = model.nodes.get(rk);
+      if (n) n.parentKey = null;
+    }
+    model.rootKeys = explicitRoots.filter((k) => model.nodes.has(k));
+    for (const key of Array.from(childMap.keys())) {
+      if (rootSet.has(key)) continue;
+      childMap.set(key, childMap.get(key).filter((k) => model.nodes.get(k).parentKey === key));
+    }
+  } else {
+    model.rootKeys.sort((a, b) => {
+      const na = model.nodes.get(a);
+      const nb = model.nodes.get(b);
+      return (na.order - nb.order) || (model.order.indexOf(a) - model.order.indexOf(b));
+    });
+  }
+
+  for (const list of childMap.values()) {
+    list.sort((a, b) => {
+      const na = model.nodes.get(a);
+      const nb = model.nodes.get(b);
+      return (na.order - nb.order) || (model.order.indexOf(a) - model.order.indexOf(b));
+    });
+  }
+
+  const ordered = [];
+  const seen = new Set();
+  const stack = model.rootKeys.slice().reverse();
+  while (stack.length > 0) {
+    const key = stack.pop();
+    if (seen.has(key)) throw new Error(`own-l2 model: cycle detected at node ${String(key)}`);
+    seen.add(key);
+    ordered.push(key);
+    const kids = childMap.get(key);
+    if (kids) {
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
+  }
+  if (ordered.length !== model.nodes.size) {
+    for (const key of model.order) {
+      if (!seen.has(key)) {
+        model.nodes.get(key).parentKey = null;
+        model.rootKeys.push(key);
+        ordered.push(key);
+        seen.add(key);
+      }
+    }
+  }
+  model.orderedKeys = ordered;
+  model.rootKeys.forEach((key, idx) => { model.nodes.get(key).order = idx; });
+  return model;
+}
+
+function isPlanLike(template) {
+  return template && Array.isArray(template.nodes) && template.nodes.length > 0
+    && template.nodes[0] && typeof template.nodes[0].localIndex === 'number'
+    && template.nodes[0].parentLocalIndex !== undefined && Array.isArray(template.slotList);
+}
+
+function isTemplateSpecLike(template) {
+  if (!isPlainObject(template)) return false;
+  if (Array.isArray(template.skeleton) || isPlainObject(template.skeleton)) return true;
+  if (Array.isArray(template.root) || isPlainObject(template.root)) return true;
+  if (Array.isArray(template.tree) || isPlainObject(template.tree)) return true;
+  if (Array.isArray(template.nodes) && template.nodes.length > 0) {
+    const f = template.nodes[0];
+    return isPlainObject(f) && (f.children !== undefined || (f.localIndex === undefined && (f.tag !== undefined || f.tagName !== undefined || f.parentKey !== undefined || f.parentId !== undefined || f.parent !== undefined || f.key !== undefined || f.style !== undefined || f.text !== undefined)));
+  }
+  if (template.tag || template.tagName || template.children) return true;
+  return false;
+}
+
+export function buildModelFromInput(input, options = {}) {
+  const rootPx = options.rootPx !== undefined ? options.rootPx : 16;
+  const fontMetricsProvider = options.fontMetricsProvider || null;
+  const metricsRev = options.metricsRev !== undefined ? options.metricsRev : 0;
+  const defaultViewport = normalizeViewportInput(options.viewport || DEFAULT_VIEWPORT);
+
+  if (looksLikeLk2Full(input)) {
+    return buildModelFromLk2Full(input, { ...options, rootPx, fontMetricsProvider, metricsRev, defaultViewport });
+  }
+
+  const isFlatModelDescriptor = isPlainObject(input) && Array.isArray(input.nodes) && input.nodes.length > 0
+    && input.nodes.some((n) => isPlainObject(n) && (extractParentRef(n) !== undefined || n.key !== undefined || n.nodeKey !== undefined));
+
+  if (Array.isArray(input) || (isPlainObject(input) && (input.viewport || input.nodes || input.key !== undefined || input.tag || input.tagName || input.children || isFlatModelDescriptor))) {
+    const model = createEmptyModel(
+      input.viewport || (input.width !== undefined ? { width: input.width, height: input.height, dpr: input.dpr } : defaultViewport),
+      { rootPx, metricsRev },
+    );
+    const aliases = new Map();
+
+    const registerAliases = (raw, key) => {
+      if (!raw || typeof raw !== 'object') return;
+      for (const prop of ['id', 'nodeId', 'node_id', 'nodeKey', 'key']) {
+        if (raw[prop] !== undefined && raw[prop] !== null && !aliases.has(raw[prop])) aliases.set(raw[prop], key);
+      }
+    };
+
+    const visitTree = (raw, parentKey, orderHint) => {
+      if (!isPlainObject(raw)) {
+        const key = `text:${model.order.length}`;
+        const obj = { tag: '#text', text: String(raw ?? '') };
+        const entry = normalizeRawNodeStyle(obj, rootPx, fontMetricsProvider, metricsRev);
+        Object.assign(entry, { key, parentKey, order: orderHint });
+        model.nodes.set(key, entry);
+        model.order.push(key);
+        ensureModelNodeId(model, key);
+        return key;
+      }
+      const key = extractNodeKey(raw, `local:${model.order.length}`);
+      if (model.nodes.has(key)) return key;
+      registerAliases(raw, key);
+      const explicitParent = extractParentRef(raw);
+      const pk = explicitParent !== undefined ? mapRefInModel(model, explicitParent, aliases) : parentKey;
+      const entry = normalizeRawNodeStyle(raw, rootPx, fontMetricsProvider, metricsRev);
+      Object.assign(entry, {
+        key,
+        parentKey: pk === undefined ? null : pk,
+        order: raw.order !== undefined ? Number(raw.order) : orderHint,
+      });
+      model.nodes.set(key, entry);
+      model.order.push(key);
+      ensureModelNodeId(model, key);
+      const kids = childrenOfRaw(raw);
+      if (kids) {
+        kids.forEach((child, ci) => visitTree(child, key, ci));
+      }
+      return key;
+    };
+
+    const rootsHint = input && Array.isArray(input.roots) ? input.roots.map((r) => extractNodeKey(r)) : null;
+
+    if (Array.isArray(input)) {
+      input.forEach((raw, idx) => visitTree(raw, null, idx));
+    } else if (input.skeleton || input.root || input.tree) {
+      const rootsSrc = input.skeleton || input.root || input.tree;
+      const list = Array.isArray(rootsSrc) ? rootsSrc : [rootsSrc];
+      list.forEach((raw, idx) => visitTree(raw, null, idx));
+      for (const extra of input.nodes || []) {
+        if (isPlainObject(extra) && extractParentRef(extra) !== undefined) visitTree(extra, null, model.order.length);
+      }
+    } else if (isFlatModelDescriptor && input.nodes.some((n) => n.parentLocalIndex !== undefined || n.parentIdx !== undefined)) {
+      input.nodes.forEach((raw, idx) => {
+        const key = raw.key !== undefined ? raw.key : (raw.id !== undefined ? raw.id : idx + 1);
+        const pl = raw.parentLocalIndex ?? raw.parentIdx ?? null;
+        const parentKey = pl === null || pl === undefined || pl === ROOT_SENTINEL ? null : (input.nodes[pl] ? (input.nodes[pl].key ?? input.nodes[pl].id ?? pl + 1) : null);
+        const entry = normalizeRawNodeStyle(raw, rootPx, fontMetricsProvider, metricsRev);
+        Object.assign(entry, { key, parentKey, order: raw.order !== undefined ? raw.order : idx });
+        model.nodes.set(key, entry);
+        model.order.push(key);
+        ensureModelNodeId(model, key);
+      });
+    } else if (Array.isArray(input.nodes)) {
+      input.nodes.forEach((raw, idx) => {
+        const p = extractParentRef(raw);
+        visitTree(raw, p === undefined ? null : mapRefInModel(model, p, aliases), idx);
+      });
+    } else if (input.key !== undefined || input.tag || input.tagName || input.children) {
+      visitTree(input, null, 0);
+    }
+
+    if (rootsHint) {
+      for (const item of input.nodes || []) {
+        const k = extractNodeKey(item);
+        if (!model.nodes.has(k)) {
+          const entry = normalizeRawNodeStyle(item, rootPx, fontMetricsProvider, metricsRev);
+          Object.assign(entry, { key: k, parentKey: null, order: model.order.length });
+          model.nodes.set(k, entry);
+          model.order.push(k);
+          ensureModelNodeId(model, k);
+        }
+      }
+    }
+    return finalizeModelLinks(model, rootsHint || input.roots);
+  }
+
+  if (isPlainObject(input)) {
+    throw new TypeError('own-l2 bridge: unrecognized descriptor/template input; expected nodes[], tree, skeleton, root, or LK2 full payload');
+  }
+  throw new TypeError('own-l2 bridge: descriptor/template must be an object or node array');
+}
+
+function buildModelFromLk2Full(payloadInput, options) {
+  let payload = payloadInput;
+  if (payloadInput.treeDescriptor || payloadInput.fullDescriptor || payloadInput.fullPayload) {
+    const inner = payloadInput.treeDescriptor || payloadInput.fullDescriptor || payloadInput.fullPayload;
+    payload = isPlainObject(inner) ? { ...inner, viewport: payloadInput.viewport || inner.viewport } : inner;
+  }
+  const rootPx = options.rootPx || 16;
+  const model = createEmptyModel(payload.viewport || options.defaultViewport, { rootPx, metricsRev: options.metricsRev || 0 });
+  const stylesById = new Map();
+  const textsById = new Map();
+  const stylesIn = Array.isArray(payload.styles) ? payload.styles
+    : (payload.styles instanceof Map ? Array.from(payload.styles, ([id, style]) => ({ id, style })) : []);
+  const textsIn = Array.isArray(payload.texts) ? payload.texts
+    : (payload.texts instanceof Map ? Array.from(payload.texts, ([id, bundle]) => ({ id, bundle })) : []);
+  for (const s of stylesIn) stylesById.set(Number(s.id !== undefined ? s.id : s.styleId), s.style || {});
+  for (const t of textsIn) textsById.set(Number(t.id !== undefined ? t.id : t.textId), t.bundle || t.textBundle);
+
+  const nodesIn = Array.isArray(payload.nodes) ? payload.nodes
+    : (payload.nodes instanceof Map ? Array.from(payload.nodes.values()) : []);
+  for (let i = 0; i < nodesIn.length; i += 1) {
+    const raw = nodesIn[i] || {};
+    const id = Number(raw.id !== undefined ? raw.id : raw.nodeId);
+    if (!Number.isInteger(id) || id < 1) throw new TypeError(`LK2 full node[${i}] has invalid id`);
+    const key = raw.key !== undefined ? raw.key : id;
+    const styleObj = stylesById.get(Number(raw.styleId !== undefined ? raw.styleId : raw.style_id)) || {};
+    const textRef = raw.textRef !== undefined ? raw.textRef : raw.textId;
+    const bundle = textsById.get(Number(textRef));
+    const parentRaw = firstDefined(raw, ['parentId', 'parent_id', 'parent']);
+    const parentKey = parentRaw === undefined || parentRaw === null || parentRaw === ROOT_SENTINEL
+      ? null
+      : (model.idByKey.get(Number(parentRaw)) !== undefined ? model.idByKey.get(Number(parentRaw)) : Number(parentRaw));
+
+    model._initialLk2Styles = stylesById;
+    model._initialLk2Texts = textsById;
+    model._initialLk2Styles = stylesById;
+    model._initialLk2Texts = textsById;
+    const nodeInput = { tag: raw.tag || 'div', style: styleObj };
+    const node = normalizeRawNodeStyle(nodeInput, rootPx, options.fontMetricsProvider, options.metricsRev || 0);
+    Object.assign(node, {
+      key,
+      parentKey: parentRaw === undefined ? null : parentKey,
+      order: raw.order !== undefined ? Number(raw.order) : i,
+      lk2StyleId: raw.styleId !== undefined ? Number(raw.styleId) : undefined,
+      lk2TextRef: textRef !== undefined ? Number(textRef) : undefined,
+    });
+    if (bundle) {
+      node.textBundle = bundle;
+      node.hasTextPayload = true;
+    }
+    if (raw.intrinsic) node.intrinsic = Array.from(raw.intrinsic, Number);
+    if (raw.colSpan !== undefined) node.colSpan = raw.colSpan;
+    if (raw.rowSpan !== undefined) node.rowSpan = raw.rowSpan;
+    if (raw.firstLine) {
+      node.firstLine = {
+        style: stylesById.get(Number(raw.firstLine.styleId)) || {},
+        fontMetrics: raw.firstLine.fontMetrics || null,
+      };
+    }
+    if (raw.transformContainingBlock) node.transformContainingBlock = true;
+    model.nodes.set(key, node);
+    model.order.push(key);
+    model.idByKey.set(key, id);
+    model.keyById.set(id, key);
+    model.nextNodeId = Math.max(model.nextNodeId, id + 1);
+  }
+
+  for (const node of model.nodes.values()) {
+    if (node.parentKey !== null && typeof node.parentKey === 'number' && model.keyById.has(node.parentKey) && !model.nodes.has(node.parentKey)) {
+      node.parentKey = model.keyById.get(node.parentKey);
+    }
+  }
+
+  const explicitRoots = Array.isArray(payload.roots) && payload.roots.length > 0
+    ? payload.roots.map((id) => {
+      const num = Number(id);
+      return model.keyById.get(num) !== undefined ? model.keyById.get(num) : num;
+    })
+    : null;
+  model._lk2Mode = true;
+  return finalizeModelLinks(model, explicitRoots);
+}
+
+export function cloneModel(model) {
+  const next = createEmptyModel(model.viewport, { rootPx: model.rootPx, metricsRev: model.metricsRev });
+  next.idByKey = new Map(model.idByKey);
+  next.keyById = new Map(model.keyById);
+  next.nextNodeId = model.nextNodeId;
+  next.order = model.order.slice();
+  next.rootKeys = model.rootKeys.slice();
+  next.orderedKeys = (model.orderedKeys || model.order).slice();
+  if (model._lk2Styles) next._lk2Styles = new Map(model._lk2Styles);
+  if (model._lk2Texts) next._lk2Texts = new Map(model._lk2Texts);
+  if (model._lk2Styles instanceof Map) next._lk2Styles = new Map(model._lk2Styles);
+  if (model._lk2Texts instanceof Map) next._lk2Texts = new Map(model._lk2Texts);
+  next._lk2Mode = Boolean(model._lk2Mode);
+  if (model._initialLk2Styles instanceof Map) next._initialLk2Styles = new Map(model._initialLk2Styles);
+  if (model._initialLk2Texts instanceof Map) next._initialLk2Texts = new Map(model._initialLk2Texts);
+  for (const [key, node] of model.nodes) {
+    next.nodes.set(key, cloneNodeEntry(node));
+  }
+  return next;
+}
+
+function cloneNodeEntry(node) {
+  const copy = { ...node, style: { ...(node.style || {}) } };
+  if (node.intrinsic) copy.intrinsic = Array.from(node.intrinsic);
+  if (node.firstLine) copy.firstLine = { ...node.firstLine, style: { ...(node.firstLine.style || {}) } };
+  return copy;
+}
+
+export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
+  const next = cloneModel(prevModel);
+  const rootPx = options.rootPx !== undefined ? options.rootPx : (next.rootPx || 16);
+  const fontMetricsProvider = options.fontMetricsProvider || null;
+  const metricsRev = options.metricsRev !== undefined ? options.metricsRev : (next.metricsRev || 0);
+  const patch = Array.isArray(patchInput) ? { ops: patchInput } : (isPlainObject(patchInput) ? patchInput : {});
+
+  if (patch.forceFull || patch.needsFull || patch.full) {
+    const source = patch.full || patch.descriptor || patch.model || patch;
+    const fresh = buildModelFromInput(source, { ...options, viewport: patch.viewport || next.viewport, rootPx, fontMetricsProvider, metricsRev });
+    return { model: fresh, forceFull: true, changedKeys: Array.from(fresh.nodes.keys()), removedKeys: [], ops: [], kernelPatch: null, nonLayoutOnly: false };
+  }
+
+  let forceFull = false;
+  const nonLayoutStyleOnly = { touched: false, nonLayout: false };
+  const removedKeys = [];
+  const changedKeys = new Set();
+
+  if (patch.viewport || patch.width !== undefined || patch.height !== undefined || patch.dpr !== undefined) {
+    next.viewport = normalizeViewportInput(patch.viewport || {
+      width: patch.width !== undefined ? patch.width : next.viewport.width,
+      height: patch.height !== undefined ? patch.height : next.viewport.height,
+      dpr: patch.dpr !== undefined ? patch.dpr : next.viewport.dpr,
+    }, next.viewport);
+  }
+
+  const removeSubtree = (ref) => {
+    const key = resolveModelKey(next, ref);
+    if (key === undefined || key === null || !next.nodes.has(key)) return;
+    const toDelete = new Set([key]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const [k, n] of next.nodes) {
+        if (!toDelete.has(k) && n.parentKey !== null && toDelete.has(n.parentKey)) {
+          toDelete.add(k);
+          grew = true;
+        }
+      }
+    }
+    for (const k of toDelete) {
+      if (next.nodes.has(k)) {
+        next.nodes.delete(k);
+        removedKeys.push(k);
+      }
+      const idx = next.order.indexOf(k);
+      if (idx >= 0) next.order.splice(idx, 1);
+      next.idByKey.delete(k);
+    }
+  };
+
+  const upsertNode = (raw, defaultOrder) => {
+    if (!isPlainObject(raw)) return;
+    if (raw.remove === true) {
+      removeSubtree(extractNodeKey(raw));
+      return;
+    }
+    let key;
+    if (raw.nodeLocalIndex !== undefined || raw.localNodeIndex !== undefined) {
+      key = modelKeyAtLocal(next, Number(raw.nodeLocalIndex ?? raw.localNodeIndex));
+    } else {
+      key = resolveModelKey(next, raw);
+    }
+    if (key === undefined || key === null) key = extractNodeKey(raw, undefined);
+    const prev = next.nodes.get(key);
+    const isNew = !prev;
+    const hasStyleField = raw.style !== undefined || raw.computedStyle !== undefined;
+    const rawStyle = raw.style !== undefined ? raw.style : raw.computedStyle;
+
+    let entry;
+    if (isNew) {
+      entry = normalizeRawNodeStyle(raw, rootPx, fontMetricsProvider, metricsRev);
+      entry.key = key;
+      const parentRef = extractParentRef(raw);
+      entry.parentKey = parentRef === undefined ? null : resolveModelKey(next, parentRef);
+      entry.order = raw.order !== undefined ? Number(raw.order) : (defaultOrder !== undefined ? defaultOrder : next.order.length);
+      next.nodes.set(key, entry);
+      next.order.push(key);
+      ensureModelNodeId(next, key);
+      changedKeys.add(key);
+    } else {
+      entry = next.nodes.get(key);
+      if (raw.style !== undefined || raw.computedStyle !== undefined) {
+        const patchKeys = Object.keys(rawStyle || {}).map((k) => normalizeCssPropName(k));
+        if (patchKeys.length > 0 && patchKeys.every((k) => !isLayoutStyleProp(k))) {
+          nonLayoutStyleOnly.touched = true;
+          nonLayoutStyleOnly.nonLayout = true;
+        } else if (patchKeys.some((k) => isLayoutStyleProp(k))) {
+          nonLayoutStyleOnly.nonLayout = false;
+        }
+        entry.style = mergeOwnKernelStyle(entry.style || {}, rawStyle, { rootPx });
+      }
+      if (raw.tag !== undefined || raw.tagName !== undefined) entry.tag = String(raw.tag ?? raw.tagName);
+      if (raw.parentKey !== undefined || raw.parentId !== undefined || raw.parent !== undefined || raw.newParentId !== undefined) {
+        entry.parentKey = resolveModelKey(next, extractParentRef(raw));
+      }
+      if (raw.order !== undefined) entry.order = Number(raw.order);
+      if (raw.intrinsic !== undefined) entry.intrinsic = raw.intrinsic ? Array.from(raw.intrinsic) : null;
+      if (raw.colSpan !== undefined) entry.colSpan = raw.colSpan;
+      if (raw.rowSpan !== undefined) entry.rowSpan = raw.rowSpan;
+      if (raw.transformContainingBlock !== undefined) entry.transformContainingBlock = Boolean(raw.transformContainingBlock);
+      if (raw.firstLine !== undefined || raw.first_line !== undefined) {
+        const fl = raw.firstLine !== undefined ? raw.firstLine : raw.first_line;
+        entry.firstLine = fl ? { style: normalizeOwnKernelStyle(fl.style || fl, { rootPx }), fontMetrics: fl.fontMetrics || null } : null;
+      }
+      if (raw.text !== undefined || raw.textBundle !== undefined || raw.text_bundle !== undefined || raw.bundle !== undefined || raw.inline !== undefined || raw.advances !== undefined || raw.textMetrics !== undefined || raw.fontMetrics !== undefined) {
+        const textChangedRaw = raw.text !== undefined || raw.textBundle !== undefined || raw.text_bundle !== undefined || raw.bundle !== undefined;
+        if (textChangedRaw && raw.advances === undefined) delete entry.advances;
+        if (textChangedRaw && raw.textMetrics === undefined && raw.text_metrics === undefined) delete entry.textMetrics;
+        const tmp = {};
+        applyTextFields(tmp, raw, rootPx, fontMetricsProvider, metricsRev);
+        if (tmp.text !== undefined) { entry.text = tmp.text; delete entry.textBundle; }
+        if (tmp.textBundle !== undefined) {
+          entry.textBundle = tmp.textBundle;
+          delete entry.text;
+        } else if (tmp.text !== undefined) {
+          delete entry.textBundle;
+        }
+        for (const k of ['inline', 'advances', 'fontMetrics', 'textMetrics', 'metricsRev']) {
+          if (tmp[k] !== undefined) entry[k] = tmp[k];
+        }
+        entry.hasTextPayload = true;
+      }
+      changedKeys.add(key);
+    }
+
+    if (Array.isArray(raw.children)) {
+      forceFull = true;
+      raw.children.forEach((child, ci) => {
+        const childObj = isPlainObject(child) ? { ...child, parentKey: key } : { key: extractNodeKey(child), parentKey: key, text: typeof child === 'string' ? child : undefined };
+        upsertNode({ ...childObj, order: childObj.order !== undefined ? childObj.order : ci }, ci);
+      });
+    }
+    void hasStyleField;
+  };
+
+  for (const ref of patch.remove || patch.removeKeys || []) removeSubtree(ref);
+  const rawNodes = Array.isArray(patch.nodes) ? patch.nodes
+    : (patch.nodes instanceof Map ? Array.from(patch.nodes.values())
+      : (isPlainObject(patch.nodes) ? Object.values(patch.nodes) : (patch.node ? [patch.node] : [])));
+  for (const raw of rawNodes) upsertNode(raw);
+
+  let lk2StylesMap = next._lk2Styles || options.stylesMap || new Map();
+  let lk2TextsMap = next._lk2Texts || options.textsMap || new Map();
+  if (Array.isArray(patch.ops) && patch.ops.length > 0) {
+    if (isLk2OpsList(patch.ops)) {
+      const r = applyLk2OpsToModel(next, patch.ops, { ...options, rootPx, fontMetricsProvider, metricsRev, stylesMap: lk2StylesMap, textsMap: lk2TextsMap });
+      const outModel = r.model;
+      outModel._lk2Styles = r.lk2Styles;
+      outModel._lk2Texts = r.lk2Texts;
+      return { ...r, model: outModel, changedKeys: Array.from(r.changedKeys || changedKeys), lk2Styles: r.lk2Styles, lk2Texts: r.lk2Texts };
+    }
+    let pendingLk2Segment = [];
+    const flushLk2Segment = () => {
+      if (pendingLk2Segment.length === 0) return;
+      const r = applyLk2OpsToModel(next, pendingLk2Segment, { ...options, rootPx, fontMetricsProvider, metricsRev, stylesMap: lk2StylesMap, textsMap: lk2TextsMap });
+      next.nodes = r.model.nodes;
+      next.order = r.model.order;
+      next.idByKey = r.model.idByKey;
+      next.keyById = r.model.keyById;
+      next.nextNodeId = r.model.nextNodeId;
+      lk2StylesMap = r.lk2Styles;
+      lk2TextsMap = r.lk2Texts;
+      for (const k of r.changedKeys || []) changedKeys.add(k);
+      for (const k of r.removedKeys || []) removedKeys.push(k);
+      if (r.forceFull) forceFull = true;
+      pendingLk2Segment = [];
+    };
+    for (const op of patch.ops) {
+      if (isLk2SingleOp(op) && (op.op !== 'invalidate' || op.kind !== undefined)) {
+        pendingLk2Segment.push(op);
+        continue;
+      }
+      flushLk2Segment();
+      if (!isPlainObject(op)) continue;
+      if (!op.op && (op.prop || op.property)) {
+        const tKey = op.nodeLocalIndex !== undefined || op.localNodeIndex !== undefined
+          ? modelKeyAtLocal(next, Number(op.nodeLocalIndex ?? op.localNodeIndex))
+          : resolveModelKey(next, op);
+        upsertNode({ key: tKey, style: { [op.prop || op.property]: op.value !== undefined ? op.value : op.newValue } });
+        continue;
+      }
+      const name = String(firstDefined(op, ['op', 'type', 'kind']) || '').toLowerCase().replace(/[_\-\s]/g, '');
+      const key = resolveModelKey(next, firstDefined(op, ['key', 'nodeKey', 'nodeId', 'id']));
+      if (name === 'setstyle' || name === 'style') {
+        upsertNode({ key, style: op.style || op.props || op.value || {} });
+      } else if (name === 'settext' || name === 'text') {
+        upsertNode({ key, text: op.text !== undefined ? String(op.text) : (op.value !== undefined ? String(op.value) : ''), ...(op.textBundle || op.bundle ? { textBundle: op.textBundle || op.bundle } : {}) });
+      } else if (name === 'insertnode' || name === 'insert') {
+        upsertNode(op.record || op.node || op);
+      } else if (name === 'removesubtree' || name === 'removenode' || name === 'remove') {
+        removeSubtree(key);
+      } else if (name === 'movenode' || name === 'move') {
+        upsertNode({ key, parentKey: firstDefined(op, ['parentKey', 'parentId', 'newParentId']) ?? null, order: op.order });
+      } else if (name === 'invalidate' || name === 'dirty') {
+        if (key !== undefined && key !== null && next.nodes.has(key)) changedKeys.add(key);
+        else forceFull = true;
+      } else if (name === 'setchildrenorder') {
+        const ids = op.childKeys || op.childIds || op.children || [];
+        ids.forEach((ck, idx) => {
+          const rk = resolveModelKey(next, ck);
+          if (next.nodes.has(rk)) {
+            next.nodes.get(rk).order = idx;
+            next.nodes.get(rk).parentKey = key ?? null;
+            changedKeys.add(rk);
+          }
+        });
+      } else if (name === 'setviewport') {
+        next.viewport = normalizeViewportInput(op.viewport || op, next.viewport);
+      } else if (name === 'reset' || name === 'full') {
+        forceFull = true;
+      }
+    }
+    flushLk2Segment();
+  }
+
+  if (patch.changedSlots || patch.slots || patch.fields || patch.stylePatches) {
+    const cs = patch.changedSlots || patch.slots || patch.fields || patch.stylePatches;
+    for (const item of normalizeSlotItems(cs)) {
+      if (item.style || item.props) {
+        const local = resolveTargetLocal(next, item, options);
+        const k = modelKeyAtLocal(next, local);
+        if (k !== undefined) {
+          upsertNode({ key: k, style: item.style || item.props });
+        }
+      }
+    }
+  }
+
+  const linked = finalizeModelLinks(next, null);
+  linked._lk2Styles = lk2StylesMap;
+  linked._lk2Texts = lk2TextsMap;
+  return {
+    model: linked,
+    forceFull,
+    changedKeys: Array.from(changedKeys),
+    removedKeys,
+    nonLayoutOnly: nonLayoutStyleOnly.touched && nonLayoutStyleOnly.nonLayout,
+    lk2Styles: lk2StylesMap,
+    lk2Texts: lk2TextsMap,
+  };
+}
+
+export function resolveModelKey(model, ref) {
+  if (ref === undefined || ref === null || ref === -1 || ref === ROOT_SENTINEL) return null;
+  if (ref && typeof ref === 'object') {
+    const localIdx = ref.nodeLocalIndex ?? ref.localNodeIndex ?? ref.targetLocalIndex;
+    if (localIdx !== undefined && localIdx !== null) return modelKeyAtLocal(model, Number(localIdx));
+    if (ref.kernelNodeId !== undefined && ref.kernelNodeId !== null) return resolveModelKey(model, ref.kernelNodeId);
+    if (ref.key !== undefined && ref.key !== null) return resolveModelKey(model, ref.key);
+    if (ref.nodeKey !== undefined && ref.nodeKey !== null) return resolveModelKey(model, ref.nodeKey);
+    if (ref.nodeId !== undefined && ref.nodeId !== null) return resolveModelKey(model, ref.nodeId);
+    if (ref.id !== undefined && ref.id !== null) return resolveModelKey(model, ref.id);
+    return null;
+  }
+  if (model.nodes.has(ref)) return ref;
+  if (model.keyById.has(ref)) return model.keyById.get(ref);
+  if (typeof ref === 'string' && /^\d+$/.test(ref) && model.keyById.has(Number(ref))) return model.keyById.get(Number(ref));
+  return ref;
+}
+
+function modelKeyAtLocal(model, localIndex) {
+  if (!Number.isInteger(localIndex) || localIndex < 0) return undefined;
+  const ordered = model.orderedKeys || model.order;
+  return ordered[localIndex] !== undefined ? ordered[localIndex] : undefined;
+}
+
+function resolveTargetLocal(model, item, options = {}) {
+  if (item.localNodeIndex !== undefined) return Number(item.localNodeIndex);
+  if (item.nodeLocalIndex !== undefined) return Number(item.nodeLocalIndex);
+  if (item.targetLocalIndex !== undefined) return Number(item.targetLocalIndex);
+  if (item.index !== undefined && typeof item.index === 'number') return item.index;
+  if (item.kernelNodeId !== undefined) {
+    const k = model.keyById.get(Number(item.kernelNodeId));
+    return (model.orderedKeys || model.order).indexOf(k);
+  }
+  if (item.nodeId !== undefined && options.defaultLocalIndex === undefined) {
+    const rk = resolveModelKey(model, item.nodeId);
+    const idx = (model.orderedKeys || model.order).indexOf(rk);
+    if (idx >= 0) return idx;
+  }
+  return options.defaultLocalIndex !== undefined ? options.defaultLocalIndex : 0;
+}
+
+export function normalizeSlotItems(changedSlots) {
+  if (changedSlots == null) return [];
+  if (typeof changedSlots === 'string' || typeof changedSlots === 'number') {
+    return [{ name: String(changedSlots), hasExplicitValue: false }];
+  }
+  if (Array.isArray(changedSlots)) {
+    const out = [];
+    for (const item of changedSlots) {
+      if (item == null) continue;
+      if (typeof item === 'string') out.push({ name: item, hasExplicitValue: false });
+      else if (Array.isArray(item) && item.length >= 2) out.push({ name: item[0], value: item[1], hasExplicitValue: true });
+      else if (typeof item === 'object') {
+        const hasValue = 'value' in item || 'newValue' in item;
+        out.push({ ...item, name: item.name ?? item.slotName ?? item.prop ?? item.key, hasExplicitValue: hasValue, value: 'value' in item ? item.value : item.newValue });
+      }
+    }
+    return out;
+  }
+  if (isPlainObject(changedSlots)) {
+    if (Array.isArray(changedSlots.changedSlots) || Array.isArray(changedSlots.slots)) {
+      return normalizeSlotItems(changedSlots.changedSlots || changedSlots.slots);
+    }
+    if (changedSlots.name || changedSlots.slotName || changedSlots.prop) {
+      return normalizeSlotItems([changedSlots]);
+    }
+    const out = [];
+    for (const [key, val] of Object.entries(changedSlots)) {
+      if (isPlainObject(val) && ('value' in val || 'style' in val || 'props' in val || 'text' in val || 'nodeLocalIndex' in val || 'localNodeIndex' in val)) {
+        out.push({ ...val, name: val.name || key, hasExplicitValue: 'value' in val });
+      } else {
+        out.push({ name: key, value: val, hasExplicitValue: true });
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
+export function isLk2OpsList(ops) {
+  if (!Array.isArray(ops) || ops.length === 0) return false;
+  return ops.every((op) => isLk2SingleOp(op));
+}
+
+export function isLk2SingleOp(op) {
+  if (!isPlainObject(op)) return false;
+  const rawOp = op.op !== undefined ? op.op : (op.opcode !== undefined ? op.opcode : undefined);
+  if (typeof rawOp === 'number') return true;
+  if (op.styleId !== undefined || op.textId !== undefined) return true;
+  if (op.textRef !== undefined && op.op !== undefined) return true;
+  if (typeof rawOp !== 'string') return false;
+  const name = rawOp.replace(/[_\-\s]/g, '').toLowerCase();
+  if (name === 'upsertstyle' || name === 'upsertext' || name === 'insertnode' || name === 'reset' || name === 'removesubtree') return true;
+  if (name === 'insert') return Boolean(op.record && op.record.id !== undefined && op.record.parentId !== undefined);
+  if (name === 'setstyle') return op.styleId !== undefined;
+  if (name === 'settext') return op.textRef !== undefined || op.textId !== undefined;
+  if (name === 'remove') return op.nodeId !== undefined && op.key === undefined;
+  if (name === 'movenode' || name === 'move') return op.parentId !== undefined;
+  if (name === 'setchildrenorder') return Array.isArray(op.childIds);
+  if (name === 'setviewport') return op.op !== undefined;
+  if (name === 'invalidate') return op.kind !== undefined || (typeof op.nodeId === 'number' && op.key === undefined);
+  return false;
+}
+
+function nextModelKeyFromId(model, id) {
+  if (model.keyById.has(id)) return model.keyById.get(id);
+  if (model.nodes.has(id)) return id;
+  return id;
+}
+
+export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
+  const next = cloneModel(prevModel);
+  const rootPx = options.rootPx !== undefined ? options.rootPx : (next.rootPx || 16);
+  const metricsRev = options.metricsRev !== undefined ? options.metricsRev : (next.metricsRev || 0);
+  const fontMetricsProvider = options.fontMetricsProvider || null;
+  const ops = normalizeDeltaOps((Array.isArray(rawOps) ? rawOps : []).map((raw) => {
+    if (isPlainObject(raw) && typeof raw.op === 'string' && raw.op.toLowerCase() === 'invalidate' && raw.kind === undefined) {
+      return { ...raw, kind: 0 };
+    }
+    return raw;
+  }));
+
+  const seedStyles = options.stylesMap || prevModel._lk2Styles || prevModel._initialLk2Styles || (prevModel._savedLk2Styles) || null;
+  const seedTexts = options.textsMap || prevModel._lk2Texts || prevModel._initialLk2Texts || null;
+  const styles = seedStyles instanceof Map ? new Map(seedStyles) : new Map();
+  if (options.stylesMap && !(options.stylesMap instanceof Map)) {
+    for (const [k, v] of Object.entries(options.stylesMap)) styles.set(Number(k), v);
+  }
+  const texts = seedTexts instanceof Map ? new Map(seedTexts) : new Map();
+  if (options.textsMap && !(options.textsMap instanceof Map)) {
+    for (const [k, v] of Object.entries(options.textsMap)) texts.set(Number(k), v);
+  }
+
+  const keyFromLk2Id = (id) => {
+    const num = Number(id);
+    if (next.keyById.has(num)) return next.keyById.get(num);
+    return num;
+  };
+
+  const changedKeys = new Set();
+  const removedKeys = [];
+  const directPatchNodes = [];
+  const directPatchOps = [];
+  const directPatchRemove = [];
+  let directViewport = null;
+  const pushDirectUpsert = (key, extra) => {
+    const idx = directPatchNodes.findIndex((n) => n.key === key);
+    if (idx >= 0) directPatchNodes[idx] = { ...directPatchNodes[idx], ...extra, key };
+    else directPatchNodes.push({ key, ...extra });
+  };
+  let forceFull = false;
+  let resetPerformed = false;
+  let nonLayoutOnly = true;
+  let touchedLayout = false;
+
+  for (const op of ops) {
+    switch (op.op) {
+      case LK2_OPCODES.RESET: {
+        next.nodes.clear();
+        next.order = [];
+        next.rootKeys = [];
+        next.idByKey.clear();
+        next.keyById.clear();
+        next.nextNodeId = 1;
+        styles.clear();
+        texts.clear();
+        resetPerformed = true;
+        touchedLayout = true;
+        nonLayoutOnly = false;
+        break;
+      }
+      case LK2_OPCODES.SET_VIEWPORT: {
+        next.viewport = normalizeViewportInput(op.viewport, next.viewport);
+        directViewport = next.viewport;
+        touchedLayout = true;
+        nonLayoutOnly = false;
+        break;
+      }
+      case LK2_OPCODES.UPSERT_STYLE: {
+        styles.set(op.styleId, op.style || {});
+        break;
+      }
+      case LK2_OPCODES.UPSERT_TEXT: {
+        texts.set(op.textId, op.bundle);
+        break;
+      }
+      case LK2_OPCODES.INSERT_NODE: {
+        const rec = op.record;
+        const key = next.keyById.get(rec.id) !== undefined ? next.keyById.get(rec.id) : rec.id;
+        const parentKey = rec.parentId === null ? null : keyFromLk2Id(rec.parentId);
+        const entry = {
+          key,
+          parentKey,
+          order: rec.order,
+          tag: rec.tag || 'div',
+          style: mergeOwnKernelStyle({}, styles.get(rec.styleId) || {}, { rootPx }),
+          lk2StyleId: rec.styleId,
+          lk2TextRef: rec.textRef,
+          colSpan: rec.colSpan,
+          rowSpan: rec.rowSpan,
+        };
+        if (texts.has(rec.textRef)) {
+          entry.textBundle = texts.get(rec.textRef);
+          entry.hasTextPayload = true;
+        }
+        if (rec.intrinsic) entry.intrinsic = Array.from(rec.intrinsic);
+        if (rec.transformContainingBlock) entry.transformContainingBlock = true;
+        if (rec.firstLine) entry.firstLine = { style: styles.get(rec.firstLine.styleId) || {}, fontMetrics: rec.firstLine.fontMetrics || null };
+        next.nodes.set(key, entry);
+        next.order.push(key);
+        next.idByKey.set(key, rec.id);
+        next.keyById.set(rec.id, key);
+        next.nextNodeId = Math.max(next.nextNodeId, rec.id + 1);
+        changedKeys.add(key);
+        touchedLayout = true;
+        nonLayoutOnly = false;
+        const directRec = { key: nextModelKeyFromId(next, rec.id), parentKey: rec.parentId === null ? null : (nextModelKeyFromId(next, rec.parentId)), order: rec.order, tag: rec.tag || 'div', style: entry.style };
+        if (entry.textBundle !== undefined) directRec.textBundle = entry.textBundle;
+        if (entry.intrinsic) directRec.intrinsic = entry.intrinsic;
+        directPatchNodes.push(directRec);
+        break;
+      }
+      case LK2_OPCODES.REMOVE_SUBTREE: {
+        const key = keyFromLk2Id(op.nodeId);
+        const toRemove = new Set([key]);
+        let grew = true;
+        while (grew) {
+          grew = false;
+          for (const [k, n] of next.nodes) {
+            if (!toRemove.has(k) && n.parentKey !== null && toRemove.has(n.parentKey)) {
+              toRemove.add(k);
+              grew = true;
+            }
+          }
+        }
+        const removedExternalKeys = [];
+        for (const k of toRemove) {
+          if (next.nodes.has(k)) {
+            removedExternalKeys.push(k);
+            next.nodes.delete(k);
+            next.idByKey.delete(k);
+          }
+          const idx = next.order.indexOf(k);
+          if (idx >= 0) next.order.splice(idx, 1);
+        }
+        removedKeys.push(...removedExternalKeys);
+        for (const rk of removedExternalKeys) directPatchRemove.push(rk);
+        touchedLayout = true;
+        nonLayoutOnly = false;
+        break;
+      }
+      case LK2_OPCODES.MOVE_NODE: {
+        const key = keyFromLk2Id(op.nodeId);
+        const node = next.nodes.get(key);
+        if (node) {
+          node.parentKey = op.parentId === null ? null : keyFromLk2Id(op.parentId);
+          node.order = op.order;
+          changedKeys.add(key);
+          touchedLayout = true;
+          nonLayoutOnly = false;
+          pushDirectUpsert(key, { parentKey: node.parentKey, order: op.order });
+        } else {
+          forceFull = true;
+        }
+        break;
+      }
+      case LK2_OPCODES.SET_CHILDREN_ORDER: {
+        const pk = op.parentId === null ? null : keyFromLk2Id(op.parentId);
+        op.childIds.forEach((cid, idx) => {
+          const ck = keyFromLk2Id(cid);
+          const child = next.nodes.get(ck);
+          if (child) {
+            child.order = idx;
+            child.parentKey = pk;
+            changedKeys.add(ck);
+            pushDirectUpsert(ck, { parentKey: pk, order: idx });
+          }
+        });
+        touchedLayout = true;
+        nonLayoutOnly = false;
+        break;
+      }
+      case LK2_OPCODES.SET_STYLE: {
+        const key = keyFromLk2Id(op.nodeId);
+        const node = next.nodes.get(key);
+        const st = styles.get(op.styleId);
+        if (!node || !st) {
+          forceFull = true;
+        } else {
+          node.style = mergeOwnKernelStyle(node.style || {}, st, { rootPx });
+          node.lk2StyleId = op.styleId;
+          pushDirectUpsert(key, { style: node.style });
+          changedKeys.add(key);
+          touchedLayout = true;
+          nonLayoutOnly = false;
+        }
+        break;
+      }
+      case LK2_OPCODES.SET_TEXT: {
+        const key = keyFromLk2Id(op.nodeId);
+        const node = next.nodes.get(key);
+        const bundle = texts.get(op.textRef);
+        if (!node || !bundle) {
+          forceFull = true;
+        } else {
+          node.textBundle = bundle;
+          node.lk2TextRef = op.textRef;
+          node.hasTextPayload = true;
+          delete node.text;
+          changedKeys.add(key);
+          pushDirectUpsert(key, { textBundle: bundle });
+          touchedLayout = true;
+          nonLayoutOnly = false;
+        }
+        break;
+      }
+      case LK2_OPCODES.INVALIDATE: {
+        if (op.nodeId !== null && op.nodeId !== undefined) {
+          const key = keyFromLk2Id(op.nodeId);
+          if (next.nodes.has(key)) {
+            changedKeys.add(key);
+            directPatchOps.push({ op: 'invalidate', key });
+          } else forceFull = true;
+        } else {
+          for (const k of next.nodes.keys()) {
+            changedKeys.add(k);
+            directPatchOps.push({ op: 'invalidate', key: k });
+          }
+        }
+        touchedLayout = true;
+        nonLayoutOnly = false;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  const linked = finalizeModelLinks(next, null);
+  linked._lk2Styles = styles;
+  linked._lk2Texts = texts;
+  linked._lk2Mode = true;
+  const kernelPatch = {};
+  if (directPatchNodes.length > 0) kernelPatch.nodes = directPatchNodes;
+  if (directPatchRemove.length > 0) kernelPatch.remove = directPatchRemove;
+  if (directPatchOps.length > 0) kernelPatch.ops = directPatchOps;
+  if (directViewport) kernelPatch.viewport = directViewport;
+  return {
+    model: linked,
+    changedKeys: Array.from(changedKeys),
+    removedKeys,
+    forceFull: forceFull || resetPerformed,
+    nonLayoutOnly: nonLayoutOnly && !touchedLayout,
+    lk2Styles: styles,
+    lk2Texts: texts,
+    kernelPatch: Object.keys(kernelPatch).length > 0 ? kernelPatch : null,
+    hadExplicitOps: ops.length > 0,
+  };
+}
+
+export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
+  const next = cloneModel(prevModel);
+  const rootPx = options.rootPx !== undefined ? options.rootPx : (next.rootPx || 16);
+  const fontMetricsProvider = options.fontMetricsProvider || null;
+  const metricsRev = options.metricsRev !== undefined ? options.metricsRev : (next.metricsRev || 0);
+  const slotDefs = options.slotDefs || options.slots || [];
+  const slotByName = new Map(slotDefs.map((s) => [s.name, s]));
+
+  const items = normalizeSlotItems(changedSlots);
+  const stylePatches = new Map();
+  const textPatches = new Map();
+  const changedKeys = new Set();
+  let needsFull = false;
+  let forceFullReason = null;
+  let nonLayoutOnly = true;
+  let sawAnyItem = false;
+
+  const mergeStyleAt = (local, patchObj) => {
+    if (!patchObj || typeof patchObj !== 'object') return;
+    const prevRaw = stylePatches.get(local) || {};
+    const expanded = expandStyleShorthands(patchObj, rootPx);
+    const mergedRaw = { ...prevRaw };
+    for (const [k, v] of Object.entries(expanded)) mergedRaw[k] = v;
+    stylePatches.set(local, mergedRaw);
+    const mk = modelKeyAtLocal(next, local);
+    if (mk !== undefined && mk !== null) changedKeys.add(mk);
+  };
+
+  for (const item of items) {
+    if (!item) continue;
+    sawAnyItem = true;
+    if (item.needsFull || item.forceFull || item.kind === 'structure' || item.kind === 'tag' || item.kind === 'intrinsic') {
+      needsFull = true;
+      forceFullReason = item.reason || 'non-delta-field-changed';
+    }
+    if (Array.isArray(item.ops) && item.ops.length > 0) {
+      needsFull = true;
+      forceFullReason = forceFullReason || 'explicit-lk2-ops-in-slot-change';
+      continue;
+    }
+
+    const slotName = item.name || item.slotName;
+    const slot = item.slot && isPlainObject(item.slot) ? item.slot : (slotName ? slotByName.get(slotName) : null);
+
+    if (slot) {
+      const type = String(slot.type || (slot.kind === 1 ? 'text' : 'style')).toLowerCase();
+      const fallbackLocal = slot.ownerNodeLocalIndex !== undefined ? slot.ownerNodeLocalIndex : (slot.targetLocalIndex !== undefined ? slot.targetLocalIndex : 0);
+      const targets = Array.isArray(slot.targetLocalIndices) ? slot.targetLocalIndices
+        : [slot.targetLocalIndex ?? slot.localNodeIndex ?? slot.nodeLocalIndex ?? fallbackLocal];
+      let value = item.hasExplicitValue ? item.value : undefined;
+      if (!item.hasExplicitValue) {
+        value = readSlotValue(slot, options.instance || options.handle || null, options.slotValues, slot.value !== undefined ? slot.value : slot.defaultValue);
+      }
+
+      if (type === 'text' || slot.kind === 1) {
+        const txt = value !== null && typeof value === 'object' && 'text' in value ? String(value.text ?? '') : String(value ?? '');
+        for (const local of targets) {
+          textPatches.set(Number(local), txt);
+          changedKeys.add(modelKeyAtLocal(next, Number(local)));
+        }
+        nonLayoutOnly = false;
+        continue;
+      }
+      if (type === 'visibility' || slot.kind === 5) {
+        const hidden = value === false || value === 0 || value === '0' || value === 'none';
+        const disp = hidden ? 'none' : (slot.visibleDisplay || 'block');
+        for (const local of targets) mergeStyleAt(Number(local), { display: disp });
+        nonLayoutOnly = false;
+        continue;
+      }
+      if (type === 'state' || slot.kind === 4) {
+        const stPatch = (slot.stateStyles && slot.stateStyles[value]) || {};
+        for (const local of targets) mergeStyleAt(Number(local), stPatch);
+        nonLayoutOnly = false;
+        continue;
+      }
+      const hintProp = slot.prop || slot.cssProp || slot.property || slot.styleProp || slot.cssProperty
+        || ((type === 'field' && slotName && isLayoutStyleProp(slotName)) ? slotName : undefined);
+      const patchObj = stylePatchFromValue(value, hintProp);
+      for (const local of targets) mergeStyleAt(Number(local), patchObj);
+      continue;
+    }
+
+    const explicitLocal = item.nodeLocalIndex ?? item.localNodeIndex ?? item.targetLocalIndex;
+    if (item.style || item.styles || item.props || (item.value && isPlainObject(item.value) && !item.prop && !slotName)) {
+      const local = explicitLocal !== undefined ? Number(explicitLocal) : resolveTargetLocal(next, item, options);
+      mergeStyleAt(local, item.style || item.styles || item.props || item.value);
+      continue;
+    }
+    if (item.text !== undefined && (!slotName || slotName === 'text' || slotName === 'label')) {
+      const local = explicitLocal !== undefined ? Number(explicitLocal) : resolveTargetLocal(next, item, options);
+      textPatches.set(local, String(item.text));
+      changedKeys.add(modelKeyAtLocal(next, local));
+      nonLayoutOnly = false;
+      continue;
+    }
+
+    const propName = item.prop || slotName;
+    if (propName && (isLayoutStyleProp(propName) || normalizeCssPropName(propName) === 'opacity')) {
+      const local = explicitLocal !== undefined ? Number(explicitLocal) : resolveTargetLocal(next, item, options);
+      let value = item.hasExplicitValue ? item.value : readSlotValue(item, options.instance || options.handle || null, options.slotValues, undefined);
+      mergeStyleAt(local, { [propName]: value });
+      if (isLayoutStyleProp(propName)) nonLayoutOnly = false;
+      continue;
+    }
+    if (propName === 'text' || propName === '#text') {
+      const local = explicitLocal !== undefined ? Number(explicitLocal) : resolveTargetLocal(next, item, options);
+      textPatches.set(local, String(item.value ?? ''));
+      nonLayoutOnly = false;
+      continue;
+    }
+  }
+
+  for (const [local, style] of stylePatches) {
+    const k = modelKeyAtLocal(next, local);
+    if (k !== undefined && next.nodes.has(k)) {
+      next.nodes.get(k).style = mergeOwnKernelStyle(next.nodes.get(k).style || {}, style, { rootPx });
+      changedKeys.add(k);
+      if (!isOnlyNonLayout(style)) nonLayoutOnly = false;
+    }
+  }
+
+  for (const [local, txt] of textPatches) {
+    const k = modelKeyAtLocal(next, local);
+    if (k !== undefined && next.nodes.has(k)) {
+      const n = next.nodes.get(k);
+      n.text = txt;
+      delete n.textBundle;
+      delete n.inline;
+      n.hasTextPayload = true;
+      n.metricsRev = metricsRev;
+      changedKeys.add(k);
+    }
+  }
+
+  void fontMetricsProvider;
+  const linked = finalizeModelLinks(next, null);
+  const touchedKeys = Array.from(changedKeys).filter((k) => k !== undefined && k !== null);
+  return {
+    model: linked,
+    needsFull,
+    reason: forceFullReason,
+    changedKeys: touchedKeys,
+    ops: [],
+    nonLayoutOnly: sawAnyItem && nonLayoutOnly,
+  };
+}
+
+function isOnlyNonLayout(styleObj) {
+  const keys = Object.keys(styleObj || {});
+  return keys.length > 0 && keys.every((k) => !isLayoutStyleProp(k));
+}
+
+function stylePatchFromValue(value, hintProp) {
+  if (value === undefined) return {};
+  if (value === null) return hintProp ? { [hintProp]: null } : {};
+  if (isPlainObject(value)) {
+    if (isPlainObject(value.style)) return value.style;
+    if (isPlainObject(value.props)) return value.props;
+    if (isPlainObject(value.computed)) return value.computed;
+    if (isPlainObject(value.fields)) return value.fields;
+    if (value.prop || value.property || value.key) return { [value.prop || value.property || value.key]: value.value };
+    return value;
+  }
+  return hintProp ? { [hintProp]: value } : {};
+}
+
+function readSlotValue(slot, instance, slotValues, fallback) {
+  if (slotValues && Object.prototype.hasOwnProperty.call(slotValues, slot.name)) return slotValues[slot.name];
+  if (instance && instance.slotValues && Object.prototype.hasOwnProperty.call(instance.slotValues, slot.name)) return instance.slotValues[slot.name];
+  const fieldName = slot.fieldName || slot.field;
+  if (instance && fieldName && instance.fields && fieldName in instance.fields) return instance.fields[fieldName];
+  if (instance && fieldName && instance.computed && fieldName in instance.computed) return instance.computed[fieldName];
+  if (instance && slot.name && instance.computed && slot.name in instance.computed) return instance.computed[slot.name];
+  return fallback;
+}
+
+function normalizeExplicitBundleForNode(node, model, options = {}) {
+  const rootPx = options.rootPx !== undefined ? options.rootPx : (model.rootPx || 16);
+  const metricsRev = options.metricsRev !== undefined ? options.metricsRev : (node.metricsRev !== undefined ? node.metricsRev : (model.metricsRev || 0));
+  if (node.textBundle !== undefined && node.textBundle !== null) {
+    return { textBundle: remapInlineNodeIds(node.textBundle, model) };
+  }
+  if (node.text !== undefined && node.text !== null && node.advances === undefined) {
+    const bundle = buildTextBundle(
+      {
+        text: String(node.text),
+        style: node.style || {},
+        ...(node.inline !== undefined && node.inline !== null ? { inline: node.inline } : {}),
+        ...(node.fontMetrics ? { fontMetrics: node.fontMetrics } : {}),
+        ...(node.textMetrics ? { textMetrics: node.textMetrics } : {}),
+      },
+      { fontMetricsProvider: options.fontMetricsProvider || null, metricsRev, rootPx },
+    );
+    return { textBundle: remapInlineNodeIds(bundle, model) };
+  }
+  if (node.text !== undefined) {
+    const out = { text: String(node.text) };
+    if (node.advances !== undefined) out.advances = node.advances;
+    if (node.textMetrics !== undefined) out.textMetrics = node.textMetrics;
+    if (node.fontMetrics !== undefined) out.fontMetrics = node.fontMetrics;
+    out.metricsRev = metricsRev;
+    return out;
+  }
+  if (node.inline !== undefined && node.inline !== null) {
+    const inline = remapInlineList(node.inline, model);
+    return {
+      inline,
+      text: node.text !== undefined ? String(node.text) : '',
+      ...(node.fontMetrics ? { fontMetrics: node.fontMetrics } : {}),
+      ...(node.textMetrics ? { textMetrics: node.textMetrics } : {}),
+      ...(node.metricsRev !== undefined ? { metricsRev: node.metricsRev } : {}),
+    };
+  }
+  if (node.fontMetrics) {
+    return { fontMetrics: node.fontMetrics, text: '' };
+  }
+  return null;
+}
+
+function remapInlineList(inline, model) {
+  return inline.map((e) => {
+    if (!e || typeof e !== 'object') return e;
+    if (e.kind === 'element' || e.kind === 1 || e.type === 'element') {
+      const ref = e.nodeId !== undefined ? e.nodeId : (e.nodeKey !== undefined ? e.nodeKey : e.key);
+      return { kind: 'element', nodeId: resolveInlineNodeId(ref, model) };
+    }
+    return e;
+  });
+}
+
+function remapInlineNodeIds(bundle, model) {
+  if (!bundle || !Array.isArray(bundle.inline) || bundle.inline.length === 0) return bundle;
+  return { ...bundle, inline: remapInlineList(bundle.inline, model) };
+}
+
+function resolveInlineNodeId(ref, model) {
+  const key = resolveModelKey(model, ref);
+  return model.idByKey.get(key) || (typeof ref === 'number' ? ref : 1);
+}
+
+export function serializeModelToDescriptor(model, options = {}) {
+  const ordered = model.orderedKeys || model.order;
+  const nodes = [];
+  const roots = [];
+  for (const key of ordered) {
+    const n = model.nodes.get(key);
+    if (!n) continue;
+    const parentKey = n.parentKey !== null && n.parentKey !== undefined && model.nodes.has(n.parentKey) ? n.parentKey : null;
+    if (parentKey === null) roots.push(key);
+    const rec = {
+      key: n.key,
+      parentKey,
+      order: n.order,
+      tag: n.tag || 'div',
+      style: { ...(n.style || {}) },
+    };
+    const textFields = normalizeExplicitBundleForNode(n, model, options);
+    if (textFields) Object.assign(rec, textFields);
+    if (n.intrinsic) rec.intrinsic = Array.from(n.intrinsic);
+    if (n.colSpan !== undefined) rec.colSpan = n.colSpan;
+    if (n.rowSpan !== undefined) rec.rowSpan = n.rowSpan;
+    if (n.firstLine) {
+      rec.firstLine = { style: { ...(n.firstLine.style || {}) } };
+      if (n.firstLine.fontMetrics) rec.firstLine.fontMetrics = n.firstLine.fontMetrics;
+    }
+    if (n.transformContainingBlock) rec.transformContainingBlock = true;
+    nodes.push(rec);
+  }
+  return {
+    viewport: normalizeViewportInput(options.viewport || model.viewport),
+    nodes,
+    roots,
+  };
+}
+
+export function buildAuditDeltaPatch(prevModel, nextModel, changedKeys = null, removedKeys = null, options = {}) {
+  const explicitChanged = changedKeys ? new Set(changedKeys) : null;
+  const nodes = [];
+  const ordered = nextModel.orderedKeys || nextModel.order;
+
+  const resolveNextRef = (ref) => {
+    if (ref === undefined || ref === null) return null;
+    if (nextModel.nodes.has(ref)) return ref;
+    return nextModel.keyById.get(Number(ref)) !== undefined ? nextModel.keyById.get(Number(ref)) : ref;
+  };
+
+  for (let i = 0; i < ordered.length; i += 1) {
+    const key = ordered[i];
+    const nextNode = nextModel.nodes.get(key);
+    if (!nextNode) continue;
+    const prevNode = prevModel.nodes.get(key);
+    if (explicitChanged && !explicitChanged.has(key) && prevNode) continue;
+
+    const item = { key };
+    const nextParent = nextNode.parentKey !== null && nextNode.parentKey !== undefined && nextModel.nodes.has(nextNode.parentKey)
+      ? nextNode.parentKey
+      : null;
+    if (!prevNode) {
+      item.parentKey = nextParent;
+      item.order = siblingOrderInModel(nextModel, key) >= 0 ? siblingOrderInModel(nextModel, key) : i;
+      item.tag = nextNode.tag || 'div';
+      item.style = { ...(nextNode.style || {}) };
+      const tf = normalizeExplicitBundleForNode(nextNode, nextModel, options);
+      if (tf) Object.assign(item, tf);
+      if (nextNode.intrinsic) item.intrinsic = Array.from(nextNode.intrinsic);
+      if (nextNode.colSpan !== undefined) item.colSpan = nextNode.colSpan;
+      if (nextNode.rowSpan !== undefined) item.rowSpan = nextNode.rowSpan;
+      if (nextNode.firstLine) item.firstLine = nextNode.firstLine;
+      if (nextNode.transformContainingBlock) item.transformContainingBlock = true;
+      nodes.push(item);
+      continue;
+    }
+
+    let touched = false;
+    const prevParent = prevNode.parentKey !== null && prevNode.parentKey !== undefined ? prevNode.parentKey : null;
+    const nextOrderInParent = siblingOrderInModel(nextModel, key);
+    const prevOrderInParent = siblingOrderInModel(prevModel, key);
+    if (nextParent !== prevParent || nextOrderInParent !== prevOrderInParent || (nextNode.order !== prevNode.order && nextOrderInParent !== prevOrderInParent)) {
+      item.parentKey = nextParent;
+      item.order = nextOrderInParent >= 0 ? nextOrderInParent : nextNode.order;
+      touched = true;
+    }
+    if (JSON.stringify(prevNode.style || {}) !== JSON.stringify(nextNode.style || {})) {
+      item.style = { ...(nextNode.style || {}) };
+      touched = true;
+    }
+    const textChanged = hasTextPayloadChanged(prevNode, nextNode);
+    if (textChanged) {
+      const tf = normalizeExplicitBundleForNode(nextNode, nextModel, options);
+      if (tf) {
+        Object.assign(item, tf);
+      } else {
+        item.text = '';
+      }
+      touched = true;
+    }
+    if (nextNode.tag !== prevNode.tag) {
+      item.tag = nextNode.tag || 'div';
+      touched = true;
+    }
+    if (JSON.stringify(nextNode.intrinsic || null) !== JSON.stringify(prevNode.intrinsic || null)) {
+      item.intrinsic = nextNode.intrinsic || null;
+      touched = true;
+    }
+    if ((nextNode.colSpan || 1) !== (prevNode.colSpan || 1) || (nextNode.rowSpan || 1) !== (prevNode.rowSpan || 1)) {
+      item.colSpan = nextNode.colSpan || 1;
+      item.rowSpan = nextNode.rowSpan || 1;
+      touched = true;
+    }
+    if (nextNode.firstLine !== prevNode.firstLine && JSON.stringify(nextNode.firstLine || null) !== JSON.stringify(prevNode.firstLine || null)) {
+      item.firstLine = nextNode.firstLine || null;
+      touched = true;
+    }
+    if (Boolean(nextNode.transformContainingBlock) !== Boolean(prevNode.transformContainingBlock)) {
+      item.transformContainingBlock = Boolean(nextNode.transformContainingBlock);
+      touched = true;
+    }
+    if (touched) nodes.push(item);
+  }
+
+  void removedKeys;
+  const remove = [];
+  for (const key of prevModel.nodes.keys()) {
+    if (!nextModel.nodes.has(key)) remove.push(key);
+  }
+
+  const prevVp = normalizeViewportInput(prevModel.viewport);
+  const nextVp = normalizeViewportInput(options.viewport || nextModel.viewport);
+  const viewportChanged = prevVp.width !== nextVp.width || prevVp.height !== nextVp.height || prevVp.dpr !== nextVp.dpr;
+
+  const patch = {};
+  if (nodes.length > 0) patch.nodes = nodes;
+  if (remove.length > 0) patch.remove = remove;
+  if (viewportChanged) patch.viewport = nextVp;
+  void resolveNextRef;
+  if (options.forceTouchKeys === true && explicitChanged) {
+    for (const key of explicitChanged) {
+      const nextNode = nextModel.nodes.get(key);
+      if (!nextNode || nodes.some((it) => it.key === key)) continue;
+      nodes.push({ key, style: { ...(nextNode.style || {}) } });
+    }
+    if (nodes.length > 0) patch.nodes = nodes;
+  }
+  return { patch, hasOps: Boolean(patch.nodes || patch.remove || patch.viewport || patch.ops) };
+}
+
+function siblingOrderInModel(model, key) {
+  const node = model.nodes.get(key);
+  if (!node) return -1;
+  const siblings = [];
+  const ordered = model.orderedKeys || model.order;
+  for (const k of ordered) {
+    const n = model.nodes.get(k);
+    if (n && (n.parentKey || null) === (node.parentKey || null)) siblings.push(k);
+  }
+  siblings.sort((a, b) => (model.nodes.get(a).order - model.nodes.get(b).order) || (model.order.indexOf(a) - model.order.indexOf(b)));
+  return siblings.indexOf(key);
+}
+
+function hasTextPayloadChanged(prevNode, nextNode) {
+  const pick = (n) => {
+    if (n.textBundle !== undefined && n.textBundle !== null) return `bundle:${textBundleContentKeyOf(n.textBundle)}`;
+    if (n.text !== undefined) return `text:${n.text}|${JSON.stringify(n.advances || null)}|${JSON.stringify(n.fontMetrics || null)}|${JSON.stringify(n.textMetrics || null)}`;
+    if (n.inline) return `inline:${JSON.stringify(n.inline)}`;
+    return 'none';
+  };
+  return pick(prevNode) !== pick(nextNode);
+}
+
+export function buildLk2FullForOracle(model, templateNodeIds = null, options = {}) {
+  const ordered = model.orderedKeys || model.order;
+  const rootPx = options.rootPx !== undefined ? options.rootPx : (model.rootPx || 16);
+  const fontMetricsProvider = options.fontMetricsProvider || null;
+  const metricsRev = options.metricsRev !== undefined ? options.metricsRev : (model.metricsRev || 0);
+  const ids = ordered.map((k, i) => {
+    if (templateNodeIds && templateNodeIds[i] !== undefined) return templateNodeIds[i];
+    return model.idByKey.get(k) || i + 1;
+  });
+  const idOfKey = new Map(ordered.map((k, i) => [k, ids[i]]));
+  const styleIntern = new Map();
+  const textIntern = new Map();
+  const styles = [];
+  const texts = [];
+  let nextSid = 1;
+  let nextTid = 1;
+  const emptyBundle = normalizeEmptyBundle();
+
+  const internStyle = (st) => {
+    const norm = normalizeOwnKernelStyle(st || {}, { rootPx });
+    const k = JSON.stringify(norm);
+    if (styleIntern.has(k)) return styleIntern.get(k);
+    const id = nextSid++;
+    styleIntern.set(k, id);
+    styles.push({ id, style: norm });
+    return id;
+  };
+  const internText = (b) => {
+    const key = textBundleContentKeyOf(b);
+    if (textIntern.has(key)) return textIntern.get(key);
+    const id = nextTid++;
+    textIntern.set(key, id);
+    texts.push({ id, bundle: b });
+    return id;
+  };
+
+  const lk2Nodes = [];
+  const roots = [];
+  for (let i = 0; i < ordered.length; i += 1) {
+    const key = ordered[i];
+    const n = model.nodes.get(key);
+    if (!n) continue;
+    const parentKey = n.parentKey !== null && n.parentKey !== undefined && model.nodes.has(n.parentKey) ? n.parentKey : null;
+    if (parentKey === null) roots.push(ids[i]);
+    const styleId = internStyle(n.style);
+    let bundle = null;
+    if (n.textBundle) bundle = n.textBundle;
+    else if (n.text !== undefined || n.inline) {
+      const packed = normalizeExplicitBundleForNode(n, model, { rootPx, fontMetricsProvider, metricsRev });
+      bundle = packed.textBundle || null;
+    }
+    const textRef = bundle ? internText(bundle) : internText(emptyBundle);
+    const rec = {
+      id: ids[i],
+      parentId: parentKey !== null ? idOfKey.get(parentKey) : null,
+      order: siblingOrderInModel(model, key) >= 0 ? siblingOrderInModel(model, key) : n.order,
+      styleId,
+      textRef,
+      tag: n.tag || 'div',
+      colSpan: n.colSpan || 1,
+      rowSpan: n.rowSpan || 1,
+    };
+    if (n.intrinsic) rec.intrinsic = Array.from(n.intrinsic);
+    if (n.firstLine) {
+      const fls = internStyle(n.firstLine.style || {});
+      rec.firstLine = { styleId: fls, fontMetrics: n.firstLine.fontMetrics || null };
+    }
+    if (n.transformContainingBlock) rec.transformContainingBlock = true;
+    lk2Nodes.push(rec);
+  }
+  return {
+    viewport: normalizeViewportInput(options.viewport || model.viewport),
+    flags: 0x06,
+    roots,
+    styles,
+    texts,
+    nodes: lk2Nodes,
+  };
+}
+
+function normalizeEmptyBundle() {
+  return { text: '', inline: null, textMetrics: null, fontMetrics: null, metricsRev: 0 };
+}
+
+function buildSyntheticBundleLikeSession(node, rootPx, fontMetricsProvider, metricsRev) {
+  const text = node.text !== undefined ? String(node.text) : '';
+  const inline = node.inline || null;
+  const fontSize = parseFloat(String(node.style?.fontSize || '16')) || 16;
+  const fontMetrics = node.fontMetrics || {
+    ascent: Math.fround(fontSize * 0.8),
+    descent: Math.fround(fontSize * 0.2),
+    strutAscent: Math.fround(fontSize * 0.8),
+    normalLineHeight: fontSize * 1.2,
+    lineAscent: Math.fround(fontSize * 0.8),
+    lineBoxHeight: fontSize * 1.2,
+    primaryNormalLineHeight: fontSize * 1.2,
+    primaryLineAscent: Math.fround(fontSize * 0.8),
+  };
+  if (inline) {
+    return {
+      text,
+      inline: inline.map((e) => e && e.kind === 'element' ? { kind: 'element', nodeId: e.nodeId } : e),
+      textMetrics: node.textMetrics || null,
+      fontMetrics,
+      metricsRev,
+    };
+  }
+  if (!text) return { text: '', inline: null, textMetrics: node.textMetrics || null, fontMetrics, metricsRev };
+  const advances = node.advances
+    ? Array.from(node.advances, Number)
+    : Array.from(text, (ch) => (ch.codePointAt(0) > 0x2e80 ? fontSize : fontSize * 0.5));
+  const width = advances.reduce((a, b) => a + b, 0);
+  const ta = fontMetrics.ascent || 14;
+  const td = fontMetrics.descent || 4;
+  const lh = fontMetrics.lineBoxHeight || 20;
+  const entry = {
+    kind: 'text',
+    width,
+    ascent: ta,
+    descent: td,
+    normalLineHeight: lh,
+    trimWidth: width,
+    strutAscent: ta,
+    text,
+    textOffset: 0,
+    advances,
+    lineAscent: ta,
+    lineBoxHeight: lh,
+    advanceOnly: false,
+    naturalLineHeight: lh,
+  };
+  return {
+    text,
+    inline: [entry],
+    textMetrics: node.textMetrics || {
+      width, ascent: ta, descent: td, normalLineHeight: lh, xHeight: ta * 0.5,
+      strutAscent: ta, lineAscent: ta, lineBoxHeight: lh,
+    },
+    fontMetrics,
+    metricsRev,
+  };
+}
+
+export function extractDirectNodeChange(input, options = {}) {
+  if (!isPlainObject(input)) return null;
+  if (input.nodes !== undefined || input.ops !== undefined || input.remove !== undefined || input.removeKeys !== undefined) return null;
+  if (input.changedSlots !== undefined || input.slots !== undefined) return null;
+  const hasNodeRef = input.nodeLocalIndex !== undefined || input.localNodeIndex !== undefined || input.targetLocalIndex !== undefined
+    || input.nodeId !== undefined || input.key !== undefined || input.nodeKey !== undefined || input.id !== undefined || input.kernelNodeId !== undefined;
+  const localRef = input.nodeLocalIndex !== undefined ? input.nodeLocalIndex
+    : (input.localNodeIndex !== undefined ? input.localNodeIndex
+      : (input.targetLocalIndex !== undefined ? input.targetLocalIndex : undefined));
+  let targetRef;
+  if (localRef !== undefined) targetRef = { nodeLocalIndex: Number(localRef) };
+  else if (input.nodeId !== undefined || input.kernelNodeId !== undefined || input.key !== undefined || input.nodeKey !== undefined || input.id !== undefined) {
+    const refVal = input.key !== undefined ? input.key : (input.nodeKey !== undefined ? input.nodeKey : (input.nodeId !== undefined ? input.nodeId : (input.kernelNodeId !== undefined ? input.kernelNodeId : input.id)));
+    targetRef = typeof refVal === 'object' ? refVal : (options.model && options.model.nodes.has(refVal) ? { key: refVal } : refVal);
+  } else {
+    targetRef = { nodeLocalIndex: options.defaultLocalIndex !== undefined ? options.defaultLocalIndex : 0 };
+  }
+
+  const stylePatch = isPlainObject(input.style) ? input.style
+    : (isPlainObject(input.props) ? input.props
+      : (isPlainObject(input.styles) ? input.styles : null));
+  if (stylePatch) {
+    return { targetRef, style: stylePatch };
+  }
+  const prop = input.prop || input.property || input.cssProp || (typeof input.name === 'string' && isLayoutStyleProp(input.name) ? input.name : undefined);
+  if (prop && ('value' in input || 'newValue' in input)) {
+    return { targetRef, style: { [prop]: 'value' in input ? input.value : input.newValue } };
+  }
+  const styleFromTop = {};
+  let hasStyle = false;
+  const skipKeys = new Set(['text', 'advances', 'fontMetrics', 'textMetrics', 'nodeLocalIndex', 'localNodeIndex', 'targetLocalIndex', 'nodeId', 'key', 'nodeKey', 'id', 'kernelNodeId', 'reason', 'prop', 'property', 'cssProp', 'name', 'value', 'newValue']);
+  for (const [k, v] of Object.entries(input)) {
+    if (skipKeys.has(k)) continue;
+    const nk = normalizeCssPropName(k);
+    if (isLayoutStyleProp(nk) || nk === 'opacity') {
+      styleFromTop[nk] = v;
+      hasStyle = true;
+    }
+  }
+  if (hasStyle) {
+    const out = { targetRef, style: styleFromTop };
+    if (input.text !== undefined) out.text = String(input.text);
+    if (input.advances !== undefined) out.advances = input.advances;
+    return out;
+  }
+  if (input.text !== undefined && !hasNodeRef ? false : input.text !== undefined) {
+    const out = { targetRef, text: String(input.text) };
+    if (input.advances !== undefined) out.advances = input.advances;
+    if (input.textMetrics !== undefined) out.textMetrics = input.textMetrics;
+    if (input.fontMetrics !== undefined) out.fontMetrics = input.fontMetrics;
+    return out;
+  }
+  return null;
+}
+
+export { textBundleContentKeyOf };
