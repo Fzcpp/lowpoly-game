@@ -21,6 +21,31 @@ export const DEFAULT_MAX_FLUSH_ITERATIONS = 8;
 export const DEFAULT_L3_WINDOW_MS = 1000;
 export const DEFAULT_L3_MAX_FALLBACKS = 5;
 
+const ENCODE_PARAM_ERROR_CODES = new Set([
+  'OUT_OF_RANGE',
+  'INVALID_TYPE',
+  'INVALID_OP',
+  'MISSING_FIELD',
+  'UPSERT_IMMUTABLE',
+  'INVALID_NODE',
+  'DUPLICATE_ID',
+  'INSERT_ORDER',
+  'INVALID_ENUM',
+  'INVALID_FLAGS',
+  'INVALID_ID',
+  'INVALID_KIND',
+  'INVALID_NUMBER',
+  'INVALID_STATE',
+  'INVALID_STYLE_KEY',
+  'INVALID_STYLE_VALUE',
+  'UNKNOWN_NODE',
+  'UNKNOWN_PARENT',
+  'UNKNOWN_STYLE',
+  'UNKNOWN_TEXT',
+  'UNSUPPORTED_FLAGS',
+  'UNSUPPORTED_OP',
+]);
+
 const OP_SET_VIEWPORT = 0x01;
 const OP_INVALIDATE = 0x08;
 const OUT_FLAG_FULL_SNAPSHOT = 0x01;
@@ -273,6 +298,13 @@ function normalizeKernelStatus(result) {
   return { status, needsFull };
 }
 
+export function isEncodeOrParamError(err) {
+  if (!isObject(err)) return false;
+  if (err.name === 'Lk2EncodeError') return true;
+  if (typeof err.code === 'string' && ENCODE_PARAM_ERROR_CODES.has(err.code)) return true;
+  return false;
+}
+
 export function isLayoutRecoverableError(err) {
   if (!isObject(err)) return false;
   if (err.layoutRecoverable === true) return true;
@@ -408,30 +440,83 @@ export function createM22SessionAdapter(lk2Session, options = {}) {
     boxCoordSpace: BOX_COORD_COMPONENT_RELATIVE,
     preferSharedTreeKey: false,
   }, options);
+  const assignedKeys = new Map();
+  const autoAssignedIds = new Set();
+  const claimedTreeKeys = new Set();
+
   function resolveTreeKeyFor(record) {
-    const desired = (record && typeof record.treeKey === 'string' && record.treeKey)
-      || opts.treeKey
-      || lk2Session.activeTreeKey
-      || (Array.isArray(lk2Session.poolKeys) && lk2Session.poolKeys.length > 0 ? lk2Session.poolKeys[0] : undefined);
-
-    if (!desired) return undefined;
-
-    if (lk2Session._slots instanceof Map) {
-      const slot = lk2Session._slots.get(desired);
-      if (slot) {
-        if (slot.inUse) return desired;
-        if (typeof lk2Session.acquireTreeKey === 'function') {
-          try { lk2Session.acquireTreeKey(desired); return desired; } catch {}
+    if (!record) {
+      return opts.treeKey || lk2Session.activeTreeKey;
+    }
+    const explicit = (typeof record.treeKey === 'string' && record.treeKey) ? record.treeKey : undefined;
+    if (explicit) {
+      if (typeof lk2Session.acquireTreeKey === 'function' && lk2Session._slots instanceof Map) {
+        const slot = lk2Session._slots.get(explicit);
+        if (slot && !slot.inUse) {
+          try { lk2Session.acquireTreeKey(explicit); } catch {}
         }
+      }
+      assignedKeys.set(record.instanceId, explicit);
+      claimedTreeKeys.add(explicit);
+      return explicit;
+    }
+
+    if (assignedKeys.has(record.instanceId)) {
+      return assignedKeys.get(record.instanceId);
+    }
+
+    if (opts.treeKey || opts.preferSharedTreeKey) {
+      const shared = opts.treeKey || lk2Session.activeTreeKey;
+      assignedKeys.set(record.instanceId, shared);
+      claimedTreeKeys.add(shared);
+      return shared;
+    }
+
+    const poolKeys = Array.isArray(lk2Session.poolKeys) ? lk2Session.poolKeys : [];
+    const active = lk2Session.activeTreeKey;
+
+    if (poolKeys.length <= 1 && active && !claimedTreeKeys.has(active)) {
+      assignedKeys.set(record.instanceId, active);
+      claimedTreeKeys.add(active);
+      return active;
+    }
+
+    if (typeof lk2Session.acquireTreeKey === 'function') {
+      try {
+        const key = lk2Session.acquireTreeKey();
+        if (key) {
+          assignedKeys.set(record.instanceId, key);
+          autoAssignedIds.add(record.instanceId);
+          claimedTreeKeys.add(key);
+          return key;
+        }
+      } catch {}
+    }
+
+    for (const key of poolKeys) {
+      if (!claimedTreeKeys.has(key)) {
+        if (typeof lk2Session.acquireTreeKey === 'function' && lk2Session._slots instanceof Map) {
+          const slot = lk2Session._slots.get(key);
+          if (slot && !slot.inUse) {
+            try {
+              lk2Session.acquireTreeKey(key);
+              assignedKeys.set(record.instanceId, key);
+              autoAssignedIds.add(record.instanceId);
+              claimedTreeKeys.add(key);
+              return key;
+            } catch {}
+          }
+        }
+        assignedKeys.set(record.instanceId, key);
+        claimedTreeKeys.add(key);
+        return key;
       }
     }
 
-    if (desired === lk2Session.activeTreeKey) return desired;
-    if (typeof lk2Session.selectTreeKey === 'function' && Array.isArray(lk2Session.poolKeys) && lk2Session.poolKeys.includes(desired)) {
-      try { lk2Session.selectTreeKey(desired); return desired; } catch {}
-    }
-    if (lk2Session.activeTreeKey) return lk2Session.activeTreeKey;
-    return desired;
+    const fallback = active || poolKeys[0];
+    assignedKeys.set(record.instanceId, fallback);
+    claimedTreeKeys.add(fallback);
+    return fallback;
   }
 
   function buildFullPayloadFor(record, baseDescriptor, viewport, treeKey) {
@@ -496,19 +581,28 @@ export function createM22SessionAdapter(lk2Session, options = {}) {
       return lk2Session.sendFull(payload);
     },
     countSteps(response, error) {
-      if (response && Array.isArray(response.attempts)) return response.attempts.length;
-      if (error && Array.isArray(error.attempts)) return error.attempts.length;
-      if (response && typeof response.kernelSteps === 'number') return response.kernelSteps;
-      if (!response && !error) return 0;
       if (error) {
-        if (error.code === 'AWAITING_FULL' || error.code === 'STATE_INVALID' || error.code === 'NO_BASELINE' || error.code === 'INVALID_TYPE') return 0;
-        return 1;
+        if (Array.isArray(error.attempts)) return error.attempts.length;
+        return 0;
       }
-      return 1;
+      if (response && Array.isArray(response.attempts)) return response.attempts.length;
+      if (response && typeof response.kernelSteps === 'number') return response.kernelSteps;
+      return response ? 1 : 0;
     },
     releaseTreeKeyFor(record) {
-      void record;
-      void lk2Session;
+      if (!record || record.instanceId === undefined) return;
+      const id = record.instanceId;
+      const key = assignedKeys.get(id);
+      assignedKeys.delete(id);
+      if (autoAssignedIds.has(id)) {
+        autoAssignedIds.delete(id);
+        if (key && typeof lk2Session.releaseTreeKey === 'function') {
+          try { lk2Session.releaseTreeKey(key); } catch {}
+        }
+      }
+      if (key && !Array.from(assignedKeys.values()).includes(key)) {
+        claimedTreeKeys.delete(key);
+      }
     },
   };
   return adapter;
@@ -743,10 +837,12 @@ export class LayoutScheduler {
       dirtyEpoch: 0,
       layoutEpoch: 0,
       pendingDeltaOps: [],
+      _retainedFailedOps: [],
       pendingInvalidation: null,
       needsLayoutRetry: false,
       faulted: false,
       faultError: null,
+      _opsContaminatedByFailure: false,
       generation: 1,
       geometryVersion: 0,
       committedGeometryVersion: 0,
@@ -792,6 +888,12 @@ export class LayoutScheduler {
 
     this.records.set(instanceId, record);
     this._recomputeDepths();
+    if (this.sessionMode === 'm22' && this.sessionAdapter && typeof this.sessionAdapter.resolveTreeKey === 'function') {
+      try {
+        const resolvedKey = this.sessionAdapter.resolveTreeKey(record);
+        if (resolvedKey && !record.treeKey) record.treeKey = resolvedKey;
+      } catch {}
+    }
     this.geometryStore.set(instanceId, record);
     this._writeAbsoluteInto(record);
     record.lastCommittedAbsRects.set(record.absoluteRects);
@@ -983,6 +1085,8 @@ export class LayoutScheduler {
     }
     record.faulted = false;
     record.faultError = null;
+    record._retainedFailedOps = [];
+    record._opsContaminatedByFailure = false;
 
     const alreadyLayout = (record.dirtyMask & MASK_LAYOUT) !== 0 && this.layoutQueue.has(record.instanceId);
     record.dirtyMask |= MASK_LAYOUT;
@@ -1006,14 +1110,27 @@ export class LayoutScheduler {
     }
 
     if (ops != null) {
-      if (Array.isArray(ops)) record.pendingDeltaOps.push(...ops);
-      else if (isObject(ops) && Array.isArray(ops.ops)) record.pendingDeltaOps.push(...ops.ops);
-      else record.pendingDeltaOps.push(ops);
+      const incoming = Array.isArray(ops)
+        ? ops.slice()
+        : (isObject(ops) && Array.isArray(ops.ops) ? ops.ops.slice() : [ops]);
+      if (record._opsContaminatedByFailure) {
+        record.pendingDeltaOps = incoming;
+        record._opsContaminatedByFailure = false;
+      } else {
+        record.pendingDeltaOps.push(...incoming);
+      }
     }
     return record.dirtyLevel;
   }
 
   markLayout(instanceId, ops = null, extra = {}) {
+    const record = this._requireInstance(instanceId);
+    record._retainedFailedOps = [];
+    if (ops == null) {
+      record.pendingDeltaOps = [];
+      record.pendingInvalidation = null;
+    }
+    record._opsContaminatedByFailure = false;
     return this.markStyleChange(instanceId, Object.assign({}, extra, { kind: 'layout', ops }));
   }
 
@@ -1326,8 +1443,8 @@ export class LayoutScheduler {
     const originItems = [];
     for (const id of this.originQueue) {
       const record = this.records.get(id);
-      if (!record || inLayout.has(id) || (record.dirtyMask & MASK_LAYOUT) !== 0) continue;
-      if (record.faulted && !includeFaulted) continue;
+      if (!record || inLayout.has(id)) continue;
+      if (!record.faulted && (record.dirtyMask & MASK_LAYOUT) !== 0) continue;
       if (record.originDirty) originItems.push(record);
     }
     originItems.sort(compareByDepthThenInsertion);
@@ -1406,6 +1523,10 @@ export class LayoutScheduler {
             this.metrics.unrecoverableErrorsRequeued += 1;
             record.faulted = true;
             record.faultError = err;
+            if (err && err.layoutFaultedDiscardOps === true) {
+              record._opsContaminatedByFailure = false;
+              record.pendingDeltaOps = record.pendingDeltaOps.slice();
+            }
             this._restoreSingleRecordToQueues(record);
             if (!deferErrorsToEnd) throw err;
           }
@@ -1478,10 +1599,22 @@ export class LayoutScheduler {
     record.faulted = false;
     record.faultError = null;
     record.needsLayoutRetry = false;
-    if (options.flush !== false) {
+    if (options.resetOps === false) {
+      if (record._retainedFailedOps && record._retainedFailedOps.length > 0) {
+        record.pendingDeltaOps = record._retainedFailedOps.concat(record.pendingDeltaOps);
+      }
+    } else {
+      record.pendingDeltaOps = [];
+      record.pendingInvalidation = null;
+    }
+    record._retainedFailedOps = [];
+    record._opsContaminatedByFailure = false;
+    if (options.flush === true || options.markDirty === true) {
+      record.dirtyMask |= MASK_LAYOUT;
+      record.dirtyLevel = DIRTY_LAYOUT;
       this.layoutQueue.set(record.instanceId, true);
-      if (record.dirtyMask === 0) record.dirtyMask = MASK_LAYOUT;
       this._syncDirtyLevel(record);
+      if (options.flush === true) this.flush('retry-faulted');
     }
     return record;
   }
@@ -1717,13 +1850,23 @@ export class LayoutScheduler {
         });
       } catch (err) {
         this._accountKernelSteps(null, err);
+        if (isEncodeOrParamError(err)) {
+          err.layoutFaultedDiscardOps = true;
+          throw err;
+        }
         if (isLayoutRecoverableError(err)) {
           this.metrics.layoutExceptionsRecovered += 1;
           this._runLocalFull(record, reason, `delta-throw-${err.code || err.status}`, true, layoutCommitContext(record, startLayoutEpoch, startDirtyEpoch));
           return;
         }
-        record.pendingDeltaOps = consumedOps.concat(record.pendingDeltaOps);
-        if (consumedInvalidation && !record.pendingInvalidation) record.pendingInvalidation = consumedInvalidation;
+        if (record.dirtyEpoch === startDirtyEpoch && !record.faulted) {
+          record._retainedFailedOps = consumedOps.slice();
+        } else {
+          record._retainedFailedOps = [];
+        }
+        if (consumedInvalidation && !record.pendingInvalidation && record.dirtyEpoch === startDirtyEpoch) {
+          record.pendingInvalidation = consumedInvalidation;
+        }
         record._explicitG0Pending = explicitG0;
         throw err;
       }
@@ -2095,6 +2238,7 @@ export class LayoutScheduler {
     const prevAbs = new Float32Array(record.absoluteRects);
     const kind = info.kind || 'delta';
 
+    if (!isObject(response)) return false;
     const soa = (response && response.boxesSoA) || (response && response.soa) || (this.sessionAdapter.soa || (this.session && this.session.soa));
     let entriesResult = null;
 
@@ -2110,25 +2254,16 @@ export class LayoutScheduler {
         || response.healed === true
         || (soa.fullSnapshot === true && kind === 'full')
         || ((response.flags || 0) & OUT_FLAG_FULL_SNAPSHOT) !== 0;
-      let soaEntries = collectSoaEntries(soa, { onlyDirty: !fullSnapshot });
-      if ((!soaEntries || soaEntries.length === 0) && !fullSnapshot && record.nodeIds && record.nodeIds.length > 0) {
-        const fallbackEntries = collectSoaEntries(soa, { onlyDirty: false }) || [];
-        const wanted = new Set(record.nodeIds);
-        soaEntries = fallbackEntries.filter((e) => wanted.has(e.id));
-      }
-      if (soaEntries && soaEntries.length > 0) {
-        entriesResult = {
-          entries: soaEntries.map((e) => ({ id: e.id, rect: [e.x, e.y, e.w, e.h] })),
-          fullSnapshot,
-          hasBoxes: true,
-          totalFrameBoxes: soaEntries.length,
-        };
-      } else {
-        entriesResult = { entries: [], fullSnapshot, hasBoxes: false, totalFrameBoxes: 0 };
-      }
+      const soaEntries = collectSoaEntries(soa, { onlyDirty: !fullSnapshot }) || [];
+      entriesResult = {
+        entries: soaEntries.map((e) => ({ id: e.id, rect: [e.x, e.y, e.w, e.h] })),
+        fullSnapshot,
+        hasBoxes: soaEntries.length > 0,
+        totalFrameBoxes: soaEntries.length,
+      };
     }
 
-    if (!entriesResult || !entriesResult.hasBoxes || entriesResult.entries.length === 0) {
+    if (!entriesResult) {
       return false;
     }
 
@@ -2146,6 +2281,28 @@ export class LayoutScheduler {
     };
 
     const isFullSnapshot = entriesResult.fullSnapshot === true || kind === 'full';
+    const hasFrameEvidence = Boolean(
+      (response && response.status === 0 && (
+        response.boxCount !== undefined
+        || response.flags !== undefined
+        || response.fullSnapshot !== undefined
+        || response.frameStamp !== undefined
+        || response.attempts !== undefined
+        || response.kind !== undefined
+        || isObject(response.boxesSoA)
+      ))
+      || (response && response.status === 0 && response.boxesSoA !== undefined)
+      || (this.sessionMode === 'm22' && response && response.status === 0),
+    );
+
+    if (entriesResult.entries.length === 0) {
+      if (hasFrameEvidence) {
+        this._writeAbsoluteInto(record);
+        record.lastCompare = compareAbsRectLists(prevAbs, record.absoluteRects);
+        return true;
+      }
+      return false;
+    }
 
     const byId = new Map();
     let hasIds = true;
@@ -2281,21 +2438,49 @@ export class LayoutScheduler {
   }
 
   _geometryFlushCheck(record) {
-    if (record.dirtyLevel >= DIRTY_GEOM && !record.needsLayoutRetry && !record.l3FallbackPending) return 'dirty-geom-or-layout';
+    if (record.faulted) {
+      if (record.originDirty || this._hasUncommittedOriginChain(record, false)) return 'uncommitted-origin';
+      return null;
+    }
+    if (record.dirtyLevel >= DIRTY_GEOM && !record.l3FallbackPending) return 'dirty-geom-or-layout';
     if (record.originDirty) return 'uncommitted-origin';
     if (this._hasUncommittedOriginChain(record, false)) return 'uncommitted-ancestor-origin';
     if (this._hasDirtyChainAtLeast(record, DIRTY_GEOM, false)) {
       let p = record.parentInstanceId != null ? this.records.get(record.parentInstanceId) : null;
       while (p) {
-        if (p.dirtyLevel >= DIRTY_GEOM && !p.needsLayoutRetry && !p.l3FallbackPending) return 'ancestor-dirty';
+        if (p.dirtyLevel >= DIRTY_GEOM && !p.l3FallbackPending && (!p.faulted || p.originDirty)) return 'ancestor-dirty';
         p = p.parentInstanceId != null ? this.records.get(p.parentInstanceId) : null;
       }
     }
     return null;
   }
 
+  _commitOriginLocallyForRead(record) {
+    record.originDirty = false;
+    record.committedOriginX = record.originX;
+    record.committedOriginY = record.originY;
+    this.originQueue.delete(record.instanceId);
+    if (!record.faulted && record.dirtyLevel < DIRTY_GEOM) record.dirtyMask &= ~MASK_GEOM;
+    this._writeAbsoluteInto(record);
+    record.lastCommittedAbsRects.set(record.absoluteRects);
+  }
+
   _ensureGeometryReady(instanceId, callerName) {
-    const record = this._requireInstance(instanceId);
+    let record = this._requireInstance(instanceId);
+
+    if (record.faulted || record.l3FallbackPending) {
+      if (record.originDirty) {
+        this._commitOriginLocallyForRead(record);
+      }
+      if (record.faulted || record.l3FallbackPending) {
+        let p = record.parentInstanceId != null ? this.records.get(record.parentInstanceId) : null;
+        while (p) {
+          if (p.originDirty) this._commitOriginLocallyForRead(p);
+          p = p.parentInstanceId != null ? this.records.get(p.parentInstanceId) : null;
+        }
+      }
+    }
+
     const reasonKey = this._geometryFlushCheck(record);
     if (!reasonKey) return record;
 
@@ -2314,8 +2499,29 @@ export class LayoutScheduler {
     if (reasonKey.indexOf('origin') !== -1) this.metrics.uncommittedOriginReads += 1;
     if (reasonKey === 'ancestor-dirty') this.metrics.ancestorDirtyReads += 1;
 
-    this.flush('geometry-read', { deferErrorsToEnd: true, tolerateOtherErrorsForId: record.instanceId });
-    return this._requireInstance(instanceId);
+    if (record.needsLayoutRetry && (record.dirtyMask & MASK_LAYOUT) !== 0) {
+      record.needsLayoutRetry = false;
+      record.faulted = false;
+      this.layoutQueue.set(record.instanceId, true);
+    }
+
+    this.flush('geometry-read', {
+      deferErrorsToEnd: true,
+      tolerateOtherErrorsForId: record.instanceId,
+      includeFaulted: record.needsLayoutRetry || (record.dirtyMask & MASK_LAYOUT) !== 0,
+    });
+
+    record = this._requireInstance(instanceId);
+    if (record.needsLayoutRetry && !record.l3FallbackPending && record.dirtyLevel >= DIRTY_LAYOUT) {
+      record.dirtyMask &= ~MASK_LAYOUT;
+      record.needsLayoutRetry = false;
+      this.layoutQueue.delete(record.instanceId);
+      this._enterL3(record, 'unresolved-box-result', 'geometry-read');
+      this._writeAbsoluteInto(record);
+      record.lastCommittedAbsRects.set(record.absoluteRects);
+      this._syncDirtyLevel(record);
+    }
+    return record;
   }
 
   getRect(instanceId, localRectIndex = 0) {
