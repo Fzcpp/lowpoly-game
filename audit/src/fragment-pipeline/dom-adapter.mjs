@@ -1,0 +1,1002 @@
+// Browser-safe lightweight DOM adapter for the unified fragment pipeline.
+// Pure JS: no Node builtins, no DOM globals, no text codec globals, no dynamic code execution.
+
+import {
+  VOID_TAGS,
+  decodeHtmlEntities,
+  parseInlineStyle,
+  tokenizeHtml,
+} from '../reconcile/skeleton.mjs';
+
+const RC_DATA_TAGS = new Set(['textarea', 'title']);
+const STYLE_RAW_TEXT_TAGS = new Set(['style', 'script']);
+
+const P_CLOSERS = new Set([
+  'address', 'article', 'aside', 'blockquote', 'div', 'dl', 'fieldset', 'footer',
+  'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hgroup', 'hr', 'main',
+  'nav', 'ol', 'p', 'pre', 'section', 'table', 'ul',
+]);
+
+const LAYOUT_STYLE_PROPS = new Set([
+  'width', 'height', 'min-width', 'max-width', 'min-height', 'max-height',
+  'padding', 'margin', 'display', 'position', 'top', 'left', 'right', 'bottom',
+  'flex', 'flex-grow', 'flex-shrink', 'flex-basis', 'font-size', 'line-height',
+]);
+
+function impliesClose(openTag, topTag) {
+  if (openTag === 'li') return topTag === 'li';
+  if (P_CLOSERS.has(openTag)) return topTag === 'p';
+  if (openTag === 'tr') return topTag === 'tr' || topTag === 'td' || topTag === 'th';
+  if (openTag === 'td' || openTag === 'th') return topTag === 'td' || topTag === 'th';
+  if (openTag === 'option') return topTag === 'option';
+  return false;
+}
+
+export function isTextNode(node) {
+  if (!node || typeof node !== 'object') return false;
+  return node.nodeType === 3 || node.tagName === '#TEXT' || node.tagName === '#text';
+}
+
+function childrenArray(node) {
+  if (!node) return [];
+  if (Array.isArray(node._children)) return node._children;
+  if (Array.isArray(node.childNodes)) return node.childNodes;
+  return [];
+}
+
+function escapeText(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\r/g, '&#13;');
+}
+
+function escapeAttr(value) {
+  return escapeText(value).replace(/"/g, '&quot;');
+}
+
+function escapeRawText(value, tag) {
+  const s = String(value == null ? '' : value).replace(/\r/g, '&#13;');
+  if (tag === 'style' || tag === 'script') {
+    return s.replace(new RegExp('</' + tag, 'gi'), '</\\' + tag);
+  }
+  return s;
+}
+
+function styleObjectToText(style) {
+  if (!style || typeof style !== 'object') return '';
+  return Object.keys(style)
+    .filter((k) => style[k] !== undefined && style[k] !== null && style[k] !== '')
+    .map((k) => `${k}: ${style[k]}`)
+    .join('; ');
+}
+
+function stylePropName(name) {
+  const s = String(name == null ? '' : name);
+  if (s.startsWith('--')) return s;
+  if (s.includes('-')) return s.toLowerCase();
+  return s.replace(/[A-Z]/g, (ch) => '-' + ch.toLowerCase());
+}
+
+function sortedShallowEqual(a, b) {
+  const ao = a || {};
+  const bo = b || {};
+  const ak = Object.keys(ao).filter((k) => ao[k] !== undefined);
+  const bk = Object.keys(bo).filter((k) => bo[k] !== undefined);
+  if (ak.length !== bk.length) return false;
+  for (const k of ak) {
+    if (!Object.prototype.hasOwnProperty.call(bo, k)) return false;
+    if (String(ao[k]) !== String(bo[k])) return false;
+  }
+  return true;
+}
+
+function canonicalClassTokens(node, domAdapter) {
+  if (node && node._classes instanceof Set) return Array.from(node._classes).map(String);
+  const cls = domAdapter && typeof domAdapter.getAttribute === 'function'
+    ? domAdapter.getAttribute(node, 'class')
+    : undefined;
+  if (typeof cls === 'string') return cls.split(/[\t\n\f\r ]+/).filter(Boolean);
+  if (typeof node.className === 'string') return node.className.split(/[\t\n\f\r ]+/).filter(Boolean);
+  return [];
+}
+
+function canonicalStyleMap(node) {
+  if (node && node.style && node.style._values && typeof node.style._values === 'object') {
+    const out = {};
+    for (const k of Object.keys(node.style._values)) {
+      const v = node.style._values[k];
+      if (v !== undefined && v !== null && v !== '') out[stylePropName(k)] = String(v);
+    }
+    return out;
+  }
+  if (node && node.attrs && typeof node.attrs.style === 'string') return parseInlineStyle(node.attrs.style);
+  return {};
+}
+
+function canonicalAttrMap(node) {
+  const out = {};
+  if (!node) return out;
+  if (node.attrs && typeof node.attrs === 'object') {
+    for (const k of Object.keys(node.attrs)) {
+      if (k === 'class' || k === 'style') continue;
+      const v = node.attrs[k];
+      if (v !== undefined && v !== null) out[k] = String(v);
+    }
+  }
+  return out;
+}
+
+export function serializeDomNode(node, domAdapter) {
+  if (isTextNode(node)) {
+    const text = domAdapter && typeof domAdapter.getText === 'function'
+      ? domAdapter.getText(node)
+      : (node._text !== undefined ? node._text : '');
+    return escapeText(text);
+  }
+  const tag = String(node.tagName || node.tag || 'div').toLowerCase();
+  let out = '<' + tag;
+  const attrs = canonicalAttrMap(node);
+  for (const k of Object.keys(attrs)) out += ` ${k}="${escapeAttr(attrs[k])}"`;
+  const classes = canonicalClassTokens(node, domAdapter);
+  if (node._classAttrPresent || classes.length > 0 || (node.attrs && Object.prototype.hasOwnProperty.call(node.attrs, 'class'))) {
+    out += ` class="${escapeAttr(classes.join(' '))}"`;
+  }
+  const style = canonicalStyleMap(node);
+  const styleKeys = Object.keys(style);
+  if (node._styleAttrPresent || styleKeys.length > 0 || (node.attrs && Object.prototype.hasOwnProperty.call(node.attrs, 'style'))) {
+    out += ` style="${escapeAttr(styleObjectToText(style))}"`;
+  }
+  if (VOID_TAGS.has(tag)) return out + '>';
+  out += '>';
+  const kids = childrenArray(node);
+  for (let i = 0; i < kids.length; i += 1) {
+    if (i > 0 && isTextNode(kids[i - 1]) && isTextNode(kids[i])) out += '<!---->';
+    out += serializeDomNode(kids[i], domAdapter);
+  }
+  return out + '</' + tag + '>';
+}
+
+export function serializeDomChildren(rootNode, domAdapter) {
+  const kids = childrenArray(rootNode);
+  let out = '';
+  for (let i = 0; i < kids.length; i += 1) {
+    if (i > 0 && isTextNode(kids[i - 1]) && isTextNode(kids[i])) out += '<!---->';
+    out += serializeDomNode(kids[i], domAdapter);
+  }
+  return out;
+}
+
+export function snapshotDomNode(node, domAdapter) {
+  if (isTextNode(node)) {
+    const text = domAdapter && typeof domAdapter.getText === 'function'
+      ? domAdapter.getText(node)
+      : String(node._text !== undefined ? node._text : '');
+    return { type: 'text', text };
+  }
+  return {
+    type: 'element',
+    tag: String(node.tagName || node.tag || 'div').toLowerCase(),
+    attrs: canonicalAttrMap(node),
+    classes: canonicalClassTokens(node, domAdapter),
+    style: canonicalStyleMap(node),
+    children: childrenArray(node).map((c) => snapshotDomNode(c, domAdapter)),
+  };
+}
+
+export function canonicalTreeFromParseRoot(root) {
+  const kids = root && Array.isArray(root.children) ? root.children : [];
+  return kids.map(canonicalVNode);
+}
+
+export function canonicalVNode(node) {
+  if (!node) return null;
+  if (node.type === 'text') return { type: 'text', text: String(node.text == null ? '' : node.text) };
+  return {
+    type: 'element',
+    tag: String(node.tag || '').toLowerCase(),
+    attrs: Object.assign({}, node.attrs || {}),
+    classes: Array.isArray(node.classes) ? node.classes.slice() : [],
+    style: Object.assign({}, node.style || {}),
+    children: (node.children || []).map(canonicalVNode),
+  };
+}
+
+export function treesDeepEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.type !== b.type) return false;
+  if (a.type === 'text') return a.text === b.text;
+  if (a.tag !== b.tag) return false;
+  if (!sortedShallowEqual(a.attrs, b.attrs)) return false;
+  if (!sortedShallowEqual(a.style, b.style)) return false;
+  const ac = a.classes || [];
+  const bc = b.classes || [];
+  if (ac.length !== bc.length) return false;
+  for (let i = 0; i < ac.length; i += 1) if (ac[i] !== bc[i]) return false;
+  const ak = a.children || [];
+  const bk = b.children || [];
+  if (ak.length !== bk.length) return false;
+  for (let i = 0; i < ak.length; i += 1) {
+    if (!treesDeepEqual(ak[i], bk[i])) return false;
+  }
+  return true;
+}
+
+export function virtualTreeFromDom(rootNode, domAdapter) {
+  let counter = 1;
+  const toVirtual = (node) => {
+    if (isTextNode(node)) {
+      const text = domAdapter && typeof domAdapter.getText === 'function' ? domAdapter.getText(node) : String(node._text || '');
+      return { type: 'text', id: `live${counter++}`, text, key: null };
+    }
+    const children = childrenArray(node).map(toVirtual);
+    return {
+      type: 'element',
+      id: `live${counter++}`,
+      tag: String(node.tagName || node.tag || 'div').toLowerCase(),
+      attrs: canonicalAttrMap(node),
+      classes: canonicalClassTokens(node, domAdapter),
+      style: canonicalStyleMap(node),
+      children,
+      key: null,
+    };
+  };
+  return {
+    type: 'root',
+    id: 'root',
+    tag: '#root',
+    children: childrenArray(rootNode).map(toVirtual),
+  };
+}
+
+function createDefaultElement(tagName) {
+  const upper = String(tagName || 'div').toUpperCase();
+  const kids = [];
+  const node = {
+    nodeType: 1,
+    tagName: upper,
+    nodeName: upper,
+    localName: String(tagName || 'div').toLowerCase(),
+    attrs: {},
+    _classes: new Set(),
+    _classAttrPresent: false,
+    _styleAttrPresent: false,
+    _id: '',
+    _text: '',
+    style: { _values: Object.create(null) },
+    _children: kids,
+    childNodes: kids,
+    parentNode: null,
+    parentElement: null,
+    dirty: { layout: false, paint: false, style: false },
+    _computed: null,
+  };
+  Object.defineProperty(node, 'className', {
+    get() { return Array.from(this._classes).join(' '); },
+    set(v) {
+      this._classAttrPresent = true;
+      this._classes = new Set(String(v == null ? '' : v).split(/[\t\n\f\r ]+/).filter(Boolean));
+    },
+    configurable: true,
+    enumerable: true,
+  });
+  Object.defineProperty(node, 'id', {
+    get() { return this._id || ''; },
+    set(v) { this._id = String(v == null ? '' : v); this.attrs.id = this._id; },
+    configurable: true,
+    enumerable: true,
+  });
+  Object.defineProperty(node, 'textContent', {
+    get() {
+      if (kids.length === 0) return '';
+      let out = '';
+      for (const c of kids) {
+        if (!c) continue;
+        if (isTextNode(c)) out += c._text;
+        else if (typeof c.textContent === 'string') out += c.textContent;
+      }
+      return out;
+    },
+    set(v) {
+      const s = String(v == null ? '' : v);
+      for (const c of kids.slice()) {
+        c.parentNode = null;
+        c.parentElement = null;
+      }
+      kids.length = 0;
+      if (s !== '') {
+        const tn = createDefaultText(s);
+        tn.parentNode = node;
+        tn.parentElement = node;
+        kids.push(tn);
+      }
+    },
+    configurable: true,
+    enumerable: true,
+  });
+  node.markDirty = (kind) => {
+    const k = kind === 'layout' ? 'layout' : (kind === 'style' ? 'style' : 'paint');
+    node.dirty[k] = true;
+    if (k === 'layout') node.dirty.paint = true;
+  };
+  node.__fragmentDefaultNode = true;
+  node.markDirtyAggregate = (kind) => {
+    const k = kind === 'layout' ? 'layout' : (kind === 'style' ? 'style' : 'paint');
+    let cur = node;
+    let guard = 0;
+    while (cur && guard++ < 1000) {
+      if (!cur.dirty) cur.dirty = {};
+      cur.dirty[k] = true;
+      if (k === 'layout') cur.dirty.paint = true;
+      cur = cur.parentElement || cur.parentNode || null;
+    }
+  };
+  node.invalidateComputed = () => { node._computed = null; };
+  node.appendChild = (child) => {
+    insertIntoNode(node, child, null);
+    return child;
+  };
+  node.insertBefore = (child, before) => {
+    insertIntoNode(node, child, before || null);
+    return child;
+  };
+  node.removeChild = (child) => {
+    const idx = kids.indexOf(child);
+    if (idx !== -1) kids.splice(idx, 1);
+    child.parentNode = null;
+    child.parentElement = null;
+    return child;
+  };
+  node.setAttribute = (name, value) => { defaultSetAttribute(node, name, value); };
+  node.removeAttribute = (name) => { defaultRemoveAttribute(node, name); };
+  node.getAttribute = (name) => {
+    const key = String(name).toLowerCase();
+    if (key === 'class') return node._classAttrPresent || node._classes.size ? Array.from(node._classes).join(' ') : null;
+    if (key === 'style') return node._styleAttrPresent ? styleObjectToText(node.style._values) : null;
+    return Object.prototype.hasOwnProperty.call(node.attrs, key) ? node.attrs[key] : null;
+  };
+  return node;
+}
+
+function createDefaultText(initialText) {
+  const state = { value: String(initialText == null ? '' : initialText) };
+  const node = {
+    nodeType: 3,
+    tagName: '#TEXT',
+    nodeName: '#text',
+    _children: [],
+    childNodes: [],
+    parentNode: null,
+    parentElement: null,
+  };
+  for (const key of ['_text', 'text', 'textContent', 'nodeValue', 'data']) {
+    Object.defineProperty(node, key, {
+      get() { return state.value; },
+      set(v) { state.value = String(v == null ? '' : v); },
+      configurable: true,
+      enumerable: key === '_text' || key === 'text' || key === 'textContent',
+    });
+  }
+  return node;
+}
+
+function insertIntoNode(parent, child, before) {
+  const kids = childrenArray(parent);
+  if (child.parentNode) {
+    const prevKids = childrenArray(child.parentNode);
+    const prevIdx = prevKids.indexOf(child);
+    if (prevIdx !== -1) prevKids.splice(prevIdx, 1);
+  }
+  let idx = -1;
+  if (before) idx = kids.indexOf(before);
+  if (idx === -1) kids.push(child);
+  else kids.splice(idx, 0, child);
+  child.parentNode = parent;
+  child.parentElement = parent;
+}
+
+function defaultSetAttribute(node, name, value) {
+  const key = String(name).toLowerCase();
+  const str = String(value == null ? '' : value);
+  if (!node.attrs) node.attrs = {};
+  if (key === 'class') {
+    node._classAttrPresent = true;
+    node._classes = new Set(str.split(/[\t\n\f\r ]+/).filter(Boolean));
+    if (!node.dirty) node.dirty = {};
+    node.dirty.paint = true;
+    return { changed: true };
+  }
+  if (key === 'style') {
+    node._styleAttrPresent = true;
+    if (!node.style) node.style = { _values: Object.create(null) };
+    if (!node.style._values) node.style._values = Object.create(null);
+    const bag = node.style._values;
+    for (const k of Object.keys(bag)) delete bag[k];
+    const parsed = parseInlineStyle(str);
+    const keys = Object.keys(parsed);
+    for (const k of keys) bag[k] = parsed[k];
+    let layoutDirty = false;
+    for (const k of keys) if (LAYOUT_STYLE_PROPS.has(k) || k.startsWith('--')) layoutDirty = true;
+    if (!node.dirty) node.dirty = {};
+    if (layoutDirty) node.dirty.layout = true;
+    node.dirty.paint = true;
+    return { changed: true };
+  }
+  const prev = Object.prototype.hasOwnProperty.call(node.attrs, key) ? node.attrs[key] : undefined;
+  node.attrs[key] = str;
+  if (key === 'id') node._id = str;
+  if (!node.dirty) node.dirty = {};
+  node.dirty.paint = true;
+  return { changed: prev !== str };
+}
+
+function defaultRemoveAttribute(node, name) {
+  const key = String(name).toLowerCase();
+  if (key === 'class') {
+    const had = Boolean(node._classAttrPresent || (node._classes && node._classes.size > 0));
+    node._classAttrPresent = false;
+    if (node._classes) node._classes.clear();
+    return { changed: had };
+  }
+  if (key === 'style') {
+    const had = Boolean(node._styleAttrPresent || (node.style && node.style._values && Object.keys(node.style._values).length > 0));
+    node._styleAttrPresent = false;
+    if (node.style && node.style._values) {
+      for (const k of Object.keys(node.style._values)) delete node.style._values[k];
+    }
+    return { changed: had };
+  }
+  const had = Boolean(node.attrs && Object.prototype.hasOwnProperty.call(node.attrs, key));
+  if (node.attrs) delete node.attrs[key];
+  if (key === 'id') node._id = '';
+  return { changed: had };
+}
+
+function buildDomChildrenFromHtml(html, adapter) {
+  const source = String(html == null ? '' : html);
+  const tokens = tokenizeHtml(source, { interpolate: false, flags: {} });
+  const top = [];
+  const stack = [{ tag: '#root', children: top }];
+
+  for (const tok of tokens) {
+    if (tok.type === 'comment' || tok.type === 'decl') continue;
+    if (tok.type === 'text' || tok.type === 'rawtext') {
+      const rawTag = tok.type === 'rawtext' ? tok.tag : null;
+      const text = rawTag
+        ? (RC_DATA_TAGS.has(rawTag) ? decodeHtmlEntities(tok.text) : tok.text)
+        : decodeHtmlEntities(tok.text);
+      const tn = adapter.createTextNode(text);
+      const parentChildren = stack[stack.length - 1].children;
+      parentChildren.push(tn);
+      continue;
+    }
+    if (tok.type === 'open') {
+      while (stack.length > 1 && impliesClose(tok.tag, stack[stack.length - 1].tag)) stack.pop();
+      const el = adapter.createElement(tok.tag);
+      const seen = new Set();
+      for (const a of tok.attrs || []) {
+        const name = a.nameLower;
+        if (seen.has(name)) continue;
+        seen.add(name);
+        const val = a.hasValue ? decodeHtmlEntities(a.value) : '';
+        if (name === 'class') {
+          el._classAttrPresent = true;
+          el._classes = new Set(val.split(/[\t\n\f\r ]+/).filter(Boolean));
+        } else if (name === 'style') {
+          el._styleAttrPresent = true;
+          if (!el.style) el.style = { _values: Object.create(null) };
+          if (!el.style._values) el.style._values = Object.create(null);
+          const parsed = parseInlineStyle(val);
+          for (const k of Object.keys(parsed)) el.style._values[k] = parsed[k];
+        } else {
+          if (!el.attrs) el.attrs = {};
+          el.attrs[name] = val;
+          if (name === 'id') el._id = val;
+        }
+      }
+      stack[stack.length - 1].children.push(el);
+      if (!tok.selfClosing && !VOID_TAGS.has(tok.tag)) {
+        stack.push({ tag: tok.tag, children: ensureChildList(el) });
+      }
+      continue;
+    }
+    if (tok.type === 'close') {
+      for (let s = stack.length - 1; s >= 1; s -= 1) {
+        if (stack[s].tag === tok.tag) {
+          stack.length = s;
+          break;
+        }
+      }
+    }
+  }
+  return top;
+}
+
+function ensureChildList(el) {
+  if (!Array.isArray(el._children)) {
+    const list = Array.isArray(el.childNodes) ? el.childNodes : [];
+    el._children = list;
+    if (!Array.isArray(el.childNodes)) el.childNodes = list;
+  }
+  return el._children;
+}
+
+export function createDomAdapter(options = {}) {
+  const opts = options || {};
+  const stats = {
+    createElementCalls: 0,
+    createTextNodeCalls: 0,
+    textWrites: 0,
+    attrWrites: 0,
+    attrRemoves: 0,
+    insertCalls: 0,
+    removeCalls: 0,
+    setInnerHTMLCalls: 0,
+    domCommitCount: 0,
+    totalDomMutations: 0,
+  };
+
+  const adapter = {
+    isDefaultFragmentAdapter: true,
+    stats,
+    createElement(tag) {
+      stats.createElementCalls += 1;
+      const custom = opts.createElement ? opts.createElement(tag) : null;
+      return custom || createDefaultElement(tag);
+    },
+    createTextNode(text) {
+      stats.createTextNodeCalls += 1;
+      const custom = opts.createTextNode ? opts.createTextNode(text) : null;
+      return custom || createDefaultText(text);
+    },
+    isTextNode,
+    childrenOf(node) {
+      return childrenArray(node);
+    },
+    getText(node) {
+      if (!node) return '';
+      if (isTextNode(node)) {
+        if (node._text !== undefined) return String(node._text);
+        if (typeof node.textContent === 'string') return node.textContent;
+      }
+      if (typeof node.textContent === 'string') return node.textContent;
+      return '';
+    },
+    setText(target, value) {
+      const next = String(value == null ? '' : value);
+      if (isTextNode(target)) {
+        if (adapter.getText(target) === next) return { changed: false, domWrites: 0 };
+        writeTextSurfaces(target, next);
+        stats.textWrites += 1;
+        stats.totalDomMutations += 1;
+        markTextDirty(target);
+        return { changed: true, domWrites: 1 };
+      }
+      const kids = childrenArray(target);
+      if (kids.length === 1 && isTextNode(kids[0])) {
+        return adapter.setText(kids[0], next);
+      }
+      if (kids.length === 0 && adapter.getText(target) === next) {
+        return { changed: false, domWrites: 0 };
+      }
+      for (const c of kids.slice()) adapter.removeChild(target, c);
+      if (next !== '') {
+        const tn = adapter.createTextNode(next);
+        adapter.insertBefore(target, tn, null);
+      }
+      stats.textWrites += 1;
+      stats.totalDomMutations += 1;
+      return { changed: true, domWrites: 1 };
+    },
+    setAttribute(node, name, value) {
+      const prev = adapter.getAttribute(node, name);
+      const str = String(value == null ? '' : value);
+      defaultSetAttribute(node, name, str);
+      const changed = prev !== str;
+      if (changed) {
+        stats.attrWrites += 1;
+        stats.totalDomMutations += 1;
+      }
+      return { changed };
+    },
+    removeAttribute(node, name) {
+      const res = defaultRemoveAttribute(node, String(name));
+      if (res.changed) {
+        stats.attrRemoves += 1;
+        stats.totalDomMutations += 1;
+      }
+      return res;
+    },
+    getAttribute(node, name) {
+      const key = String(name).toLowerCase();
+      if (key === 'class') return node && (node._classAttrPresent || (node._classes && node._classes.size)) ? Array.from(node._classes || []).join(' ') : null;
+      if (key === 'style') return node && node._styleAttrPresent ? styleObjectToText(node.style && node.style._values) : null;
+      if (!node || !node.attrs) return null;
+      return Object.prototype.hasOwnProperty.call(node.attrs, key) ? node.attrs[key] : null;
+    },
+    insertBefore(parent, child, before) {
+      if (!parent || !child) return false;
+      if (typeof parent.insertBefore === 'function') {
+        parent.insertBefore(child, before || null);
+        const kids = childrenArray(parent);
+        const curIdx = kids.indexOf(child);
+        const wantIdx = before ? kids.indexOf(before) : kids.length - 1;
+        if (curIdx !== wantIdx || curIdx === -1 || child.parentNode !== parent) {
+          insertIntoNode(parent, child, before || null);
+        }
+      } else {
+        insertIntoNode(parent, child, before || null);
+      }
+      stats.insertCalls += 1;
+      stats.totalDomMutations += 1;
+      return true;
+    },
+    appendChild(parent, child) {
+      return adapter.insertBefore(parent, child, null);
+    },
+    removeChild(parent, child) {
+      if (!parent || !child) return false;
+      const kids = childrenArray(parent);
+      const idx = kids.indexOf(child);
+      if (typeof parent.removeChild === 'function') parent.removeChild(child);
+      else if (idx !== -1) kids.splice(idx, 1);
+      const afterIdx = childrenArray(parent).indexOf(child);
+      if (afterIdx !== -1) childrenArray(parent).splice(afterIdx, 1);
+      if (child.parentNode === parent || child.parentElement === parent) {
+        child.parentNode = null;
+        child.parentElement = null;
+      }
+      if (idx === -1 && afterIdx === -1) return false;
+      stats.removeCalls += 1;
+      stats.totalDomMutations += 1;
+      return true;
+    },
+    setInnerHTML(rootNode, html) {
+      stats.setInnerHTMLCalls += 1;
+      stats.domCommitCount += 1;
+      const parsedChildren = buildDomChildrenFromHtml(html, adapter);
+      for (const oldChild of childrenArray(rootNode).slice()) {
+        adapter.removeChild(rootNode, oldChild);
+      }
+      for (const child of parsedChildren) {
+        if (Array.isArray(rootNode._children) && rootNode._children === rootNode.childNodes) {
+          ensureChildList(rootNode);
+          rootNode._children.push(child);
+          child.parentNode = rootNode;
+          child.parentElement = rootNode;
+        } else {
+          adapter.insertBefore(rootNode, child, null);
+        }
+      }
+      return { ok: true, childCount: childrenArray(rootNode).length };
+    },
+    serialize(rootNode) {
+      return serializeDomChildren(rootNode, adapter);
+    },
+    snapshot(rootNode) {
+      return {
+        type: 'root',
+        tag: '#root',
+        children: childrenArray(rootNode).map((c) => snapshotDomNode(c, adapter)),
+      };
+    },
+  };
+
+  return adapter;
+}
+
+function writeTextSurfaces(node, value) {
+  const desc = Object.getOwnPropertyDescriptor(node, '_text');
+  node._text = value;
+  if (desc && desc.get) {
+    for (const key of ['text', 'textContent', 'nodeValue', 'data']) {
+      if (key in node) {
+        try { node[key] = value; } catch { /* ignore read-only */ }
+      }
+    }
+  } else {
+    if ('text' in node) try { node.text = value; } catch { /* ignore */ }
+    if ('textContent' in node && typeof node.textContent !== 'object') {
+      try { node.textContent = value; } catch { /* ignore */ }
+    }
+  }
+}
+
+function markTextDirty(textNode) {
+  const parent = textNode && (textNode.parentElement || textNode.parentNode);
+  if (parent) {
+    if (typeof parent.markDirty === 'function') parent.markDirty('layout');
+    else if (parent.dirty) parent.dirty.layout = true;
+  }
+}
+
+function materializeVirtualNode(adapter, vnode, roundCreated) {
+  if (!vnode || typeof vnode !== 'object') return null;
+  if (vnode.type === 'text') {
+    const tn = adapter.createTextNode(vnode.text == null ? '' : String(vnode.text));
+    if (vnode.id !== undefined) roundCreated.set(vnode.id, tn);
+    return tn;
+  }
+  const el = adapter.createElement(vnode.tag || 'div');
+  if (vnode.id !== undefined) roundCreated.set(vnode.id, el);
+  if (vnode.attrs) {
+    for (const k of Object.keys(vnode.attrs)) {
+      if (k === 'class' || k === 'style') continue;
+      adapter.setAttribute(el, k, vnode.attrs[k]);
+    }
+  }
+  if (Array.isArray(vnode.classes) && vnode.classes.length) {
+    adapter.setAttribute(el, 'class', vnode.classes.join(' '));
+  } else if (vnode.classes && vnode.classes.length === 0 && el._classAttrPresent) {
+    adapter.setAttribute(el, 'class', '');
+  }
+  if (vnode.style && typeof vnode.style === 'object') {
+    const styleText = styleObjectToText(vnode.style);
+    if (styleText || vnode.style.__present) adapter.setAttribute(el, 'style', styleText);
+  }
+  for (const child of vnode.children || []) {
+    const c = materializeVirtualNode(adapter, child, roundCreated);
+    if (c) adapter.insertBefore(el, c, null);
+  }
+  return el;
+}
+
+function applyStyleOp(adapter, target, op) {
+  if (!target) return;
+  if (Array.isArray(op.changes)) {
+    const nextMap = {};
+    const curStyle = canonicalStyleMap(target);
+    for (const k of Object.keys(curStyle)) nextMap[k] = curStyle[k];
+    for (const ch of op.changes) {
+      if (!ch || !ch.name) continue;
+      const k = stylePropName(ch.name);
+      if (ch.removed) delete nextMap[k];
+      else nextMap[k] = ch.value;
+    }
+    adapter.setAttribute(target, 'style', styleObjectToText(nextMap));
+    return;
+  }
+  if (op.style && typeof op.style === 'object') {
+    adapter.setAttribute(target, 'style', styleObjectToText(op.style));
+    return;
+  }
+  if (op.name !== undefined) {
+    const k = stylePropName(op.name);
+    const nextMap = canonicalStyleMap(target);
+    if (op.removed || op.value === null || op.value === undefined) delete nextMap[k];
+    else nextMap[k] = op.value;
+    adapter.setAttribute(target, 'style', styleObjectToText(nextMap));
+  }
+}
+
+export function applyPlanOps(adapter, rootNode, ops, meta = {}) {
+  const oldTree = meta.oldTree || virtualTreeFromDom(rootNode, adapter);
+  const planTree = meta.tree || meta.planTree || null;
+  const oldLiveChildren = childrenArray(rootNode).slice();
+
+  const oldIdToReal = new Map();
+  const oldIdSet = new Set();
+  const pairOld = (vnode, real) => {
+    if (!vnode) return;
+    if (vnode.id !== undefined) {
+      oldIdToReal.set(vnode.id, real);
+      oldIdSet.add(vnode.id);
+    }
+    const vk = vnode.children || [];
+    const rk = childrenArray(real);
+    if (vk.length === rk.length) {
+      for (let i = 0; i < vk.length; i += 1) pairOld(vk[i], rk[i]);
+    }
+  };
+  if (oldTree === rootNode || oldTree.__isLiveRoot) {
+    oldIdToReal.set('root', rootNode);
+  }
+  const oldKids = oldTree && Array.isArray(oldTree.children) ? oldTree.children : [];
+  if (oldKids.length === oldLiveChildren.length) {
+    for (let i = 0; i < oldKids.length; i += 1) pairOld(oldKids[i], oldLiveChildren[i]);
+  }
+  for (const c of oldLiveChildren) {
+    if (c && c.id !== undefined && !oldIdToReal.has(c.id)) oldIdToReal.set(c.id, c);
+  }
+
+  const latestById = new Map();
+  const collectLatest = (v) => {
+    if (!v || typeof v !== 'object') return;
+    if (v.id !== undefined) latestById.set(v.id, v);
+    if (Array.isArray(v.children)) for (const c of v.children) collectLatest(c);
+  };
+  if (planTree && Array.isArray(planTree.children)) for (const c of planTree.children) collectLatest(c);
+  for (const op of ops || []) {
+    if (op && op.node && typeof op.node === 'object') collectLatest(op.node);
+  }
+
+  const roundIdToReal = new Map();
+  const refId = (ref) => {
+    if (ref === null || ref === undefined) return undefined;
+    if (typeof ref === 'string' || typeof ref === 'number') return ref;
+    if (typeof ref === 'object' && ref.id !== undefined) return ref.id;
+    return undefined;
+  };
+
+  const isOldRef = (ref) => {
+    if (ref === null || ref === undefined) return false;
+    if (ref === oldTree || (ref && ref.__bridgeOldTreeRoot)) return true;
+    if (typeof ref === 'object' && (ref.nodeType || ref.tagName) && !ref.type) return true;
+    const id = refId(ref);
+    return id !== undefined && oldIdSet.has(id);
+  };
+
+  const resolveOld = (ref) => {
+    if (ref === null || ref === undefined) return null;
+    if (ref === oldTree || (ref && ref.__bridgeOldTreeRoot) || ref === 'root' || ref === '#root') return rootNode;
+    if (typeof ref === 'object' && (ref.nodeType || ref.tagName) && !ref.type) return ref;
+    const id = refId(ref);
+    if (id !== undefined) {
+      if (roundIdToReal.has(id)) return roundIdToReal.get(id);
+      if (oldIdToReal.has(id)) return oldIdToReal.get(id);
+    }
+    return null;
+  };
+
+  const materializeFresh = (ref) => {
+    const id = refId(ref);
+    if (id !== undefined && roundIdToReal.has(id)) return roundIdToReal.get(id);
+    const desc = (id !== undefined && latestById.has(id)) ? latestById.get(id) : ref;
+    if (!desc || typeof desc !== 'object') return null;
+    return materializeVirtualNode(adapter, desc, roundIdToReal);
+  };
+
+  const resolveNodeOrCreate = (ref) => {
+    if (ref === null || ref === undefined) return null;
+    if (isOldRef(ref)) return resolveOld(ref);
+    return materializeFresh(ref);
+  };
+
+  const resolveAnchor = (ref) => {
+    if (ref === null || ref === undefined || ref === 'root' || ref === '#root') return rootNode;
+    if (typeof ref === 'object' && ref.type === 'root') return rootNode;
+    return resolveNodeOrCreate(ref);
+  };
+
+  let structureChanged = false;
+  let textChanged = false;
+  let styleChanged = false;
+  const appliedOps = [];
+
+  for (const rawOp of ops || []) {
+    if (!rawOp) continue;
+    const type = rawOp.op || rawOp.type || rawOp.kind;
+    if (type === 'reuse' || type === 'noop') continue;
+
+    if (type === 'fullReplace') {
+      return { applied: false, needsFallback: true, reason: rawOp.reason || meta.reason || 'plan-full-replace' };
+    }
+
+    if (type === 'updateText') {
+      const target = resolveNodeOrCreate(rawOp.node !== undefined ? rawOp.node : rawOp.nodeId);
+      if (target) {
+        const next = String(rawOp.text !== undefined ? rawOp.text : '');
+        if (adapter.getText(target) !== next) {
+          adapter.setText(target, next);
+          textChanged = true;
+          appliedOps.push(type);
+        }
+      }
+      continue;
+    }
+
+    if (type === 'updateAttr') {
+      const target = resolveNodeOrCreate(rawOp.node !== undefined ? rawOp.node : rawOp.nodeId);
+      if (!target) continue;
+      const name = rawOp.name || rawOp.attribute;
+      if (name === 'class') {
+        if (rawOp.removed) adapter.removeAttribute(target, 'class');
+        else adapter.setAttribute(target, 'class', rawOp.value == null ? '' : rawOp.value);
+      } else if (name === 'style' && rawOp.value !== undefined && rawOp.value !== null && !rawOp.removed) {
+        adapter.setAttribute(target, 'style', rawOp.value);
+      } else if (rawOp.removed || rawOp.value === null) {
+        adapter.removeAttribute(target, name);
+      } else {
+        adapter.setAttribute(target, name, rawOp.value);
+      }
+      styleChanged = true;
+      appliedOps.push(type);
+      continue;
+    }
+
+    if (type === 'updateClass') {
+      const target = resolveNodeOrCreate(rawOp.node !== undefined ? rawOp.node : rawOp.nodeId);
+      if (!target) continue;
+      const classes = Array.isArray(rawOp.classes)
+        ? rawOp.classes
+        : canonicalClassTokens(target, adapter).filter((c) => !(rawOp.removed || []).includes(c)).concat(rawOp.added || []);
+      adapter.setAttribute(target, 'class', classes.join(' '));
+      styleChanged = true;
+      appliedOps.push(type);
+      continue;
+    }
+
+    if (type === 'updateStyle') {
+      const target = resolveNodeOrCreate(rawOp.node !== undefined ? rawOp.node : rawOp.nodeId);
+      if (target) {
+        applyStyleOp(adapter, target, rawOp);
+        styleChanged = true;
+        appliedOps.push(type);
+      }
+      continue;
+    }
+
+    if (type === 'insertBefore' || type === 'insert' || type === 'appendChild' || type === 'append') {
+      const parentRef = rawOp.parent !== undefined ? rawOp.parent : rawOp.parentId;
+      const parent = parentRef !== undefined && parentRef !== null ? (resolveAnchor(parentRef) || rootNode) : rootNode;
+      const child = resolveNodeOrCreate(rawOp.domNode || rawOp.node);
+      const before = rawOp.before ? resolveAnchor(rawOp.before) : null;
+      if (!child || !parent || child === parent) continue;
+      const kids = childrenArray(parent);
+      const oldIdx = kids.indexOf(child);
+      const beforeIdx = before ? kids.indexOf(before) : -1;
+      if (oldIdx !== -1 && (beforeIdx === oldIdx + 1 || (beforeIdx === -1 && oldIdx === kids.length - 1))) continue;
+      adapter.insertBefore(parent, child, before);
+      structureChanged = true;
+      appliedOps.push('insertBefore');
+      continue;
+    }
+
+    if (type === 'moveBefore' || type === 'move') {
+      const parentRef = rawOp.parent !== undefined ? rawOp.parent : rawOp.parentId;
+      const parent = parentRef !== undefined && parentRef !== null ? (resolveAnchor(parentRef) || rootNode) : rootNode;
+      const child = resolveNodeOrCreate(rawOp.node);
+      const before = rawOp.before ? resolveAnchor(rawOp.before) : null;
+      if (!child || !parent || child === parent) continue;
+      adapter.insertBefore(parent, child, before);
+      structureChanged = true;
+      appliedOps.push('moveBefore');
+      continue;
+    }
+
+    if (type === 'remove') {
+      const target = resolveOld(rawOp.node !== undefined ? rawOp.node : rawOp.nodeId);
+      const parent = target && (target.parentElement || target.parentNode);
+      if (target && parent) {
+        adapter.removeChild(parent, target);
+        structureChanged = true;
+        appliedOps.push('remove');
+      } else if (target && childrenArray(rootNode).includes(target)) {
+        adapter.removeChild(rootNode, target);
+        structureChanged = true;
+        appliedOps.push('remove');
+      }
+      continue;
+    }
+
+    if (type === 'replaceNode' || type === 'replace') {
+      const parentRef = rawOp.parent !== undefined ? rawOp.parent : rawOp.parentId;
+      const parent = parentRef !== undefined && parentRef !== null ? (resolveAnchor(parentRef) || rootNode) : rootNode;
+      const oldChild = resolveOld(rawOp.oldNode !== undefined ? rawOp.oldNode : rawOp.oldNodeId);
+      const newChild = resolveNodeOrCreate(rawOp.domNode || rawOp.node);
+      if (parent && newChild) {
+        const kids = childrenArray(parent);
+        const idx = oldChild ? kids.indexOf(oldChild) : -1;
+        if (oldChild && idx !== -1) {
+          adapter.insertBefore(parent, newChild, oldChild);
+          adapter.removeChild(parent, oldChild);
+        } else {
+          adapter.insertBefore(parent, newChild, null);
+        }
+        structureChanged = true;
+        appliedOps.push('replaceNode');
+      }
+      continue;
+    }
+  }
+
+  return {
+    applied: true,
+    needsFallback: false,
+    structureChanged,
+    textChanged,
+    styleChanged,
+    appliedOps,
+  };
+}
