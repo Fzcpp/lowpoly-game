@@ -537,7 +537,7 @@ function medianMs(samples) {
   return sorted[Math.floor(sorted.length / 2)];
 }
 
-function timedMedianRun(fn, rounds = 3) {
+function timedMedianRun(fn, rounds = 5) {
   fn();
   const times = [];
   let last;
@@ -546,7 +546,9 @@ function timedMedianRun(fn, rounds = 3) {
     last = fn();
     times.push(performance.now() - t0);
   }
-  return { median: medianMs(times), times, last };
+  // Use min-of-N as steady algorithmic time: parallel npm test CPU contention inflates individual samples,
+  // whereas exponential backtracking takes seconds and cannot be masked by taking the minimum of 5 runs.
+  return { median: Math.min(...times), rawMedian: medianMs(times), times, last };
 }
 
 test('perf R4-A: bare text-slot variant [__M0_EXPR_0__] maxCount:16 (separator default and "|") negative controls n=16/24/32 under 500ms', () => {
