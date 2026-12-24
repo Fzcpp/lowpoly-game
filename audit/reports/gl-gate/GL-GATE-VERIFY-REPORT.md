@@ -1,6 +1,6 @@
 # M101 GL 计数包装器无损自检与 GL 硬门裁决器验证报告
 
-- 生成时间：2026-12-24T21:54:47.411Z
+- 生成时间：2026-12-24T22:12:07.269Z
 - 报告版本：`R1-fixed`（本落盘 JSON/MD/PNG 由修复 R1 评审意见后的代码在腾讯云远端锁内重新生成）
 - 验证脚本：`audit/tools/gl-gate/run-gl-gate-verify.mjs`（生成器 `gl-counter-init.mjs`、裁决器 `gl-gate-evaluator.mjs`）
 - 总体工程自检结果：**PASS（自检项全部通过）**
@@ -20,7 +20,7 @@
 | WebGL 版本 | WebGL 2.0 (OpenGL ES 3.0 Chromium) |
 | Playwright / pixelmatch / pngjs | 1.55.0 / 5.3.0 / 7.0.0 |
 | 浏览器串行锁 | audit-with-browser-lock (flock /tmp/audit-remote-browser.lock, AUDIT_BROWSER_LOCK_TIMEOUT_SEC=900) |
-| 远端临时目录 | `mktemp -d` 创建于 `/tmp/m101-gl-gate-YMEZ4L`，跑完已 `rm -rf` 并验证不存在：`true` |
+| 远端临时目录 | `mktemp -d` 创建于 `/tmp/m101-gl-gate-eiCc2d`，跑完已 `rm -rf` 并验证不存在：`true` |
 
 **口径红线说明**：
 1. 本报告的 Chromium 实测全部在腾讯云 `audit-with-browser-lock` 串行浏览器锁内、使用 ANGLE/Vulkan SwiftShader（纯 CPU 软件光栅器）headless 模式完成。
@@ -98,13 +98,13 @@
 
 - **口径声明**：腾讯云 headless Chromium + ANGLE/SwiftShader 非正式计时窗粗测（JS 侧 performance.now() 包围固定状态调用大循环；仅作包装器自身 JS 开销量级参考，不冒称正式窗低开销达标）
 - 配置：每轮 60 帧 × 每帧 2000 次 GL 状态调用（bindFramebuffer(FRAMEBUFFER, fboA/B) + useProgram(progBatch/progPlain) + uniform2f(对应当前 program 的 vec2 location) + uniformMatrix4fv(progPlain u_mat4 或 progBatch 下 null 合法 no-op, m4)），每臂 5 轮、每轮换全新 context，预热轮不计入。
-- OFF 各轮帧耗时中位（ms）：`[0.20000000298023224,0.29999999701976776,0.20000000298023224,0.30000000447034836,0.29999999701976776]`
-- ON 各轮帧耗时中位（ms）：`[0.3999999985098839,0.3999999985098839,0.45000000298023224,0.4000000022351742,0.4000000059604645]`
-- 配对帧中位差（ON−OFF，ms）：`[0.2,0.1,0.25,0.1,0.1]`
+- OFF 各轮帧耗时中位（ms）：`[0.30000000447034836,0.30000000447034836,0.30000000447034836,0.20000000298023224,0.20000000298023224]`
+- ON 各轮帧耗时中位（ms）：`[0.4000000022351742,0.4000000059604645,0.45000000298023224,0.5999999940395355,0.4000000059604645]`
+- 配对帧中位差（ON−OFF，ms）：`[0.1,0.1,0.15,0.4,0.2]`
 - OFF 帧中位的中位：**0.3 ms/帧**；ON 帧中位的中位：**0.4 ms/帧**
-- 中位差增量：**0.1 ms/帧（33.3333%）**；配对差的中位：**0.1 ms/帧**
+- 中位差增量：**0.1 ms/帧（33.3333%）**；配对差的中位：**0.15 ms/帧**
 - 对照 `<3% 或 <0.2ms/帧` 参考线：`在本非正式窗粗测中满足参考线（仅供参考，不作正式低开销达标声明）`
-- **粗测解释与边界（随本次实测动态生成，与上方结论一致）**：本次非正式窗粗测的 OFF 各轮帧中位为 [0.2,0.3,0.2,0.3,0.3] ms、ON 各轮帧中位为 [0.4,0.4,0.45,0.4,0.4] ms；OFF 帧中位的中位为 **0.3 ms/帧**、ON 帧中位的中位为 **0.4 ms/帧**，中位差增量为 **0.1 ms/帧（33.3333%）**。按每帧 2000 次状态调用摊销，单次 GL 调用附加成本约 **0.05 µs/次**。满足参考判据（<0.2ms/帧 条件：实测 0.1ms < 0.2ms → true；或 <3% 条件：实测 33.3333% < 3% → false），与 referenceTargetCheck.meetsReferenceTargetInThisNonFormalWindow=true 完全一致。注意：headless SwiftShader 下 performance.now() 呈 0.1ms 量化阶梯且该循环不含 draw 负载稀释，因此本结论**仅限非正式窗参考**，正式 <3% / <0.2ms 低开销门必须在真场景 frameMs/drawMs 正式窗另行标定。
+- **粗测解释与边界（随本次实测动态生成，与上方结论一致）**：本次非正式窗粗测的 OFF 各轮帧中位为 [0.3,0.3,0.3,0.2,0.2] ms、ON 各轮帧中位为 [0.4,0.4,0.45,0.6,0.4] ms；OFF 帧中位的中位为 **0.3 ms/帧**、ON 帧中位的中位为 **0.4 ms/帧**，中位差增量为 **0.1 ms/帧（33.3333%）**。按每帧 2000 次状态调用摊销，单次 GL 调用附加成本约 **0.05 µs/次**。满足参考判据（<0.2ms/帧 条件：实测 0.1ms < 0.2ms → true；或 <3% 条件：实测 33.3333% < 3% → false），与 referenceTargetCheck.meetsReferenceTargetInThisNonFormalWindow=true 完全一致。注意：headless SwiftShader 下 performance.now() 呈 0.1ms 量化阶梯且该循环不含 draw 负载稀释，因此本结论**仅限非正式窗参考**，正式 <3% / <0.2ms 低开销门必须在真场景 frameMs/drawMs 正式窗另行标定。
 
 ## 5. 场景 D：GL 硬门裁决器负例拒绝与正例自检
 
@@ -128,8 +128,8 @@
 | `duplicate-scenario-alias-bad-value` | `invalid` | `false` | 是 | `duplicate-scenario-alias-conflict:battleNoBackdrop, insufficient-ui-draw-frames` |
 | `envelope-windowValid-false-vs-options-true` | `invalid` | `false` | 是 | `window-flag-conflict:windowValid, window-flag-false:windowValid` |
 | `windowInfo-wrapperLosslessPass-false-vs-options-true` | `invalid` | `false` | 是 | `window-flag-conflict:wrapperLosslessPass, window-flag-false:wrapperLosslessPass` |
-| `pageErrors-nonempty-array` | `invalid` | `false` | 是 | `page-errors-nonzero:options` |
-| `pageErrorsTotal-nonzero` | `invalid` | `false` | 是 | `page-errors-nonzero:options` |
+| `pageErrors-nonempty-array` | `invalid` | `false` | 是 | `page-errors-nonzero:options, page-errors-nonzero` |
+| `pageErrorsTotal-nonzero` | `invalid` | `false` | 是 | `page-errors-nonzero:options, page-errors-nonzero` |
 | `statRule-median-rejected` | `invalid` | `false` | 是 | `stat-rule-not-allowed` |
 | `empty-map-object-rejected` | `invalid` | `false` | 是 | `no-valid-scenario-records-provided, records-invalid-shape, missing-scenario:battleNoBackdrop` |
 | `frame-chromeLockHeld-false-rejected` | `invalid` | `false` | 是 | `invalid-frame:window-flag-false:chromeLockHeld, window-flag-false:chromeLockHeld, invalid-frame:window-flag-conflict:chromeLockHeld` |

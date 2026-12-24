@@ -1094,6 +1094,7 @@ export function buildAuditGlCounterInitScript(options = {}) {
       var name = FIELD_NAMES[i];
       out[name] = c[name];
     }
+    out.validFboBindCalls = out.fboSwitches + out.redundantFboBinds;
     // Include uiPassDepth (required by evaluateGlGates on every frame) and depth diagnostics.
     out.uiPassDepth = uiPassDepth;
     out.buildRunDepth = buildRunDepth;

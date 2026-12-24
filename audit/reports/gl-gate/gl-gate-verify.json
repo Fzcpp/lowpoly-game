@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "reportRevision": "R1-fixed",
-  "generatedAt": "2026-12-24T21:54:47.411Z",
+  "generatedAt": "2026-12-24T22:12:07.269Z",
   "pass": true,
   "windowValid": false,
   "chromeLockHeld": false,
@@ -106,7 +106,7 @@
           "otherDrawCalls": 0,
           "allGlDrawCalls": 0,
           "fboBindCalls": 18,
-          "validFboBindCalls": 0,
+          "validFboBindCalls": 18,
           "invalidTargetFboBinds": 0,
           "fboSwitches": 6,
           "redundantFboBinds": 12,
@@ -160,7 +160,7 @@
           "otherDrawCalls": 7,
           "allGlDrawCalls": 13,
           "fboBindCalls": 13,
-          "validFboBindCalls": 0,
+          "validFboBindCalls": 13,
           "invalidTargetFboBinds": 0,
           "fboSwitches": 0,
           "redundantFboBinds": 13,
@@ -282,7 +282,7 @@
           "otherDrawCalls": 0,
           "allGlDrawCalls": 1,
           "fboBindCalls": 1,
-          "validFboBindCalls": 0,
+          "validFboBindCalls": 1,
           "invalidTargetFboBinds": 0,
           "fboSwitches": 0,
           "redundantFboBinds": 1,
@@ -576,31 +576,31 @@
         "freshContextPerRound": true
       },
       "offPerRoundMedianMs": [
-        0.20000000298023224,
-        0.29999999701976776,
-        0.20000000298023224,
         0.30000000447034836,
-        0.29999999701976776
+        0.30000000447034836,
+        0.30000000447034836,
+        0.20000000298023224,
+        0.20000000298023224
       ],
       "onPerRoundMedianMs": [
-        0.3999999985098839,
-        0.3999999985098839,
-        0.45000000298023224,
         0.4000000022351742,
+        0.4000000059604645,
+        0.45000000298023224,
+        0.5999999940395355,
         0.4000000059604645
       ],
       "pairedDeltaMedianOfFrameMediansMs": [
-        0.2,
         0.1,
-        0.25,
         0.1,
-        0.1
+        0.15,
+        0.4,
+        0.2
       ],
       "offMedianOfFrameMediansMs": 0.3,
       "onMedianOfFrameMediansMs": 0.4,
       "medianDeltaMsPerFrame": 0.1,
       "medianDeltaPct": 33.3333,
-      "pairedMedianDeltaMsPerFrame": 0.1,
+      "pairedMedianDeltaMsPerFrame": 0.15,
       "referenceTargetCheck": {
         "target": "median delta <3% or <0.2ms/frame (docs/06 §5.4 reference target, non-formal window)",
         "meetsReferenceTargetInThisNonFormalWindow": true
@@ -907,10 +907,12 @@
             "gateStatus": "invalid",
             "scenarioGateStatus": "invalid",
             "reasonCodes": [
-              "page-errors-nonzero:options"
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
             ],
             "scenarioReasonCodes": [
-              "page-errors-nonzero:options"
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
             ]
           },
           {
@@ -1226,10 +1228,12 @@
             "pass": false,
             "rejected": true,
             "reasonCodes": [
-              "page-errors-nonzero:options"
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
             ],
             "scenarioReasonCodes": [
-              "page-errors-nonzero:options"
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
             ]
           },
           {
@@ -1238,10 +1242,12 @@
             "pass": false,
             "rejected": true,
             "reasonCodes": [
-              "page-errors-nonzero:options"
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
             ],
             "scenarioReasonCodes": [
-              "page-errors-nonzero:options"
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
             ]
           },
           {
@@ -1822,10 +1828,12 @@
             "gateStatus": "invalid",
             "scenarioGateStatus": "invalid",
             "reasonCodes": [
-              "page-errors-nonzero:options"
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
             ],
             "scenarioReasonCodes": [
-              "page-errors-nonzero:options"
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
             ]
           },
           {
@@ -1948,12 +1956,12 @@
     "executionMode": "pure-node-fake-gl-no-browser"
   },
   "sshHost": "audit-tencent",
-  "remoteWorkDir": "/tmp/m101-gl-gate-YMEZ4L",
+  "remoteWorkDir": "/tmp/m101-gl-gate-eiCc2d",
   "remoteBrowserLockHeldDuringRun": true,
   "remoteBrowserLockStderrTail": [
-    "[browser-lock] waiting up to 900s (pid=325639)...",
-    "[browser-lock] acquired (pid=325639) at 2026-12-25T05:54:43+08:00",
-    "[browser-lock] released (pid=325639) at 2026-12-25T05:54:47+08:00"
+    "[browser-lock] waiting up to 900s (pid=334937)...",
+    "[browser-lock] acquired (pid=334937) at 2026-12-25T06:12:03+08:00",
+    "[browser-lock] released (pid=334937) at 2026-12-25T06:12:07+08:00"
   ],
   "remoteCleanup": {
     "attempted": true,
