@@ -594,6 +594,24 @@ function throwForStatus(header, label) {
   );
 }
 
+export function peekLko2Header(source, byteLengthOrOptions, maybeOptions) {
+  const label = 'peekLko2Header';
+  const resolved = typeof source === 'number'
+    ? resolveView(source, byteLengthOrOptions, undefined, maybeOptions, label)
+    : resolveView(source, undefined, undefined, byteLengthOrOptions, label);
+  const options = normalizeOptions(resolved.options);
+  const scanner = new Scanner(resolved.view, resolved.byteLength, label);
+  const header = parseHeader(scanner, options, label);
+  return {
+    status: header.status,
+    frameId: header.frameId,
+    flags: header.flags,
+    fullSnapshot: header.fullSnapshot,
+    stats: statsFromArray(header.stats),
+    headerEnd: header.endPos,
+  };
+}
+
 export function readResultToSoA(source, byteLengthOrSoa, soaOrOptions, maybeOptions) {
   const parsed = parseAndScan(source, byteLengthOrSoa, soaOrOptions, maybeOptions, 'readResultToSoA', true);
   const { view, soa, options, header, counts, soaMeta } = parsed;

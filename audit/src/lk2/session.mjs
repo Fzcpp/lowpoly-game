@@ -17,6 +17,7 @@ import {
   LKO2_STATUS_PROTOCOL_ERROR,
   LKO2_STATUS_RESYNC,
   createResultSoA,
+  peekLko2Header,
   readResultToSoA,
 } from './result.mjs';
 
@@ -551,13 +552,20 @@ export class Lk2Session {
       });
     }
     try {
+      const header = peekLko2Header(resultPointer, outputLength, { memory: api.memory });
       const resultOptions = {
         memory: api.memory,
         expectedFrameId,
         allowNonZeroStatus: true,
       };
-      if (this._idToSlotOverride !== undefined && this._idToSlotOverride !== null) resultOptions.idToSlot = this._idToSlotOverride;
-      return readResultToSoA(resultPointer, outputLength, targetSoa, resultOptions);
+      let resultTarget = targetSoa;
+      if (header.status !== LKO2_STATUS_OK) {
+        // Non-OK frames (resync / protocol_error) must never touch the committed target SoA.
+        resultTarget = this._controlSoa;
+      } else if (this._idToSlotOverride !== undefined && this._idToSlotOverride !== null) {
+        resultOptions.idToSlot = this._idToSlotOverride;
+      }
+      return readResultToSoA(resultPointer, outputLength, resultTarget, resultOptions);
     } catch (cause) {
       throw new Lk2SessionError(`treeKey ${treeKey}: failed to decode LKO2 result: ${cause && cause.message ? cause.message : String(cause)}`, {
         code: 'RESULT_DECODE_ERROR',

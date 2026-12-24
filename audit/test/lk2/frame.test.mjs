@@ -23,10 +23,12 @@ import {
   compileFullFrame,
   computeFontMetricsId,
   computeFontMetricsKey,
+  computeStyleFontMetricsId,
   encodeLk2Header,
   encodeNodeRecord,
   encodeStyleRecord,
   encodeTextBundle,
+  filterFontSignatureInputs,
   fnv1a32Bytes,
   normalizeDeltaOps,
   normalizeFullPayload,
@@ -37,7 +39,7 @@ import {
   validateLk2Header,
   validateTypedStyleRecord,
 } from '../../src/lk2/frame.mjs';
-import { AUDIT_DIR, importExternalFontSignature, readExternalSource, requireTypora } from './helpers.mjs';
+import { AUDIT_DIR, importExternalFontSignature, requireExternalSource, requireTypora } from './helpers.mjs';
 
 function createCursor(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -395,15 +397,61 @@ test('typed StyleRecord encodes 0xFF/schema 2/FNV id and sorted known + extra Ta
   assert.deepEqual(normalizeStyle({ b: -0, a: undefined, c: true }), { b: 0, c: true });
 });
 
-test('font_metrics_id matches canonical L2FS1 keys and external font-signature oracle', async (t) => {
+test('font_metrics_id matches canonical L2FS1 wire-string semantics and external font-signature oracle', async (t) => {
+  const BASE_KEY_PREFIX = '["L2FS1",["sans-serif"],["px",1098907648],["w",400],["n"],["pct",1120403456],["px",0],["px",0],"none",[],';
+  const BASE_KEY_SUFFIX = ',"auto","ltr",[],[]]';
   assert.equal(
     computeFontMetricsKey({}),
     '["L2FS1",["sans-serif"],["px",1098907648],["w",400],["n"],["pct",1120403456],["px",0],["px",0],"none",[],["entries"],"auto","ltr",[],[]]',
   );
   assert.equal(computeFontMetricsId({}), 1908394347);
   assert.equal(computeFontMetricsId({ fontSize: '14px' }), 1276101545);
+  assert.equal(computeStyleFontMetricsId({ fontWeight: 700 }), computeFontMetricsId({}));
   assert.equal(fnv1a32Bytes(new Uint8Array(0)), 0);
   assert.equal(fnv1a32Bytes(Uint8Array.of(0x61)), 0xe40c292c);
+
+  // Rust field_span_from_value only exposes string values (wire tag=1); non-string font/extra values hash as absent.
+  const defaultId = computeFontMetricsId({});
+  assert.equal(computeFontMetricsId({ display: 'block', fontWeight: 700 }), computeFontMetricsId({ display: 'block' }));
+  assert.equal(computeFontMetricsId({ fontSize: 14 }), defaultId);
+  assert.equal(computeFontMetricsId({ letterSpacing: 2 }), defaultId);
+  assert.equal(computeFontMetricsId({ fontKerning: true }), defaultId);
+  assert.equal(computeFontMetricsId({ fontWeight: null }), defaultId);
+  assert.equal(computeFontMetricsId({ lang: 5 }), defaultId);
+  assert.equal(computeFontMetricsId({ writingMode: 1 }), defaultId);
+  assert.equal(computeFontMetricsId({ fontFeatureSettings: 123 }), defaultId);
+  assert.equal(computeFontMetricsId({ fontFamily: 42, fontSize: 14, fontWeight: 700, fontStyle: true }), defaultId);
+  assert.deepEqual(filterFontSignatureInputs({ fontSize: 14, fontFamily: 'Arial', fontWeight: true, fontWeightString: 'x' }), { fontFamily: 'Arial', fontWeightString: 'x' });
+
+  // Rust fs_normalize_feature_value parses i64 exactly (BigInt, not JS parseInt rounding); out-of-i64 integers go Raw.
+  assert.equal(
+    computeFontMetricsKey({ fontFeatureSettings: '"tnum" 9007199254740993' }),
+    `${BASE_KEY_PREFIX}["entries","tnum 9007199254740993"]${BASE_KEY_SUFFIX}`,
+  );
+  assert.equal(
+    computeFontMetricsKey({ fontFeatureSettings: '"tnum" 9223372036854775807' }),
+    `${BASE_KEY_PREFIX}["entries","tnum 9223372036854775807"]${BASE_KEY_SUFFIX}`,
+  );
+  assert.equal(
+    computeFontMetricsKey({ fontFeatureSettings: '"tnum" -9223372036854775808' }),
+    `${BASE_KEY_PREFIX}["entries","tnum -9223372036854775808"]${BASE_KEY_SUFFIX}`,
+  );
+  assert.equal(
+    computeFontMetricsKey({ fontFeatureSettings: '"tnum" 9223372036854775808' }),
+    `${BASE_KEY_PREFIX}["raw","\\"tnum\\" 9223372036854775808"]${BASE_KEY_SUFFIX}`,
+  );
+  assert.equal(
+    computeFontMetricsKey({ fontFeatureSettings: '"tnum" -9223372036854775809' }),
+    `${BASE_KEY_PREFIX}["raw","\\"tnum\\" -9223372036854775809"]${BASE_KEY_SUFFIX}`,
+  );
+  assert.equal(
+    computeFontMetricsKey({ fontFeatureSettings: '"tnum" 007' }),
+    `${BASE_KEY_PREFIX}["entries","tnum 7"]${BASE_KEY_SUFFIX}`,
+  );
+  // Wire-semantics computed hash is accepted as an explicit override; mismatches are still rejected.
+  const numericStyleBytes = encodeStyleRecord({ fontSize: 14 }, { fontMetricsId: defaultId });
+  assert.equal(new DataView(numericStyleBytes.buffer, numericStyleBytes.byteOffset, numericStyleBytes.byteLength).getUint32(2, true), defaultId);
+  assertThrowsCode(() => encodeStyleRecord({ fontSize: 14 }, { fontMetricsId: 123 }), 'FONT_METRICS_ID_MISMATCH', /computed/i);
 
   const oracle = await importExternalFontSignature(t);
   if (!oracle) return;
@@ -417,6 +465,13 @@ test('font_metrics_id matches canonical L2FS1 keys and external font-signature o
     { fontFamily: "'Times New Roman', serif" },
     { fontWeight: 'bold' },
     { fontWeight: 500 },
+    { fontWeight: 700 },
+    { fontSize: 14 },
+    { letterSpacing: 2 },
+    { fontKerning: true },
+    { lang: 5 },
+    { writingMode: 1 },
+    { fontWeight: null },
     { fontWeight: 'lighter' },
     { fontStyle: 'italic' },
     { fontStyle: 'oblique 10deg' },
@@ -456,7 +511,8 @@ test('font_metrics_id matches canonical L2FS1 keys and external font-signature o
     },
   ];
   for (const style of styles) {
-    const expected = oracle.fontSignatureOf(style);
+    const wireStyle = filterFontSignatureInputs(style);
+    const expected = oracle.fontSignatureOf(wireStyle);
     assert.equal(computeFontMetricsKey(style), expected.key, `key mismatch for ${JSON.stringify(style)}`);
     assert.equal(computeFontMetricsId(style), expected.hash32 >>> 0, `hash mismatch for ${JSON.stringify(style)}`);
   }
@@ -860,7 +916,8 @@ test('5-byte LEB128 Insert template supports patchNodeIds for roots, local paren
 test('external v2.rs protocol constants and encoder order remain aligned', (t) => {
   const info = requireTypora(t);
   if (!info) return;
-  const v2 = readExternalSource(info, 'layout-kernel/src/v2.rs');
+  const v2 = requireExternalSource(t, info, 'layout-kernel/src/v2.rs');
+  if (v2 === null) return;
   assert.ok(v2.includes('const MAGIC_IN: &[u8; 4] = b"LK2\\0";'));
   assert.ok(v2.includes('const VERSION: u16 = 2;'));
   assert.ok(v2.includes('const STYLE_TYPED_MARKER: u8 = 0xFF;'));

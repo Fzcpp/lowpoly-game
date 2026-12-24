@@ -202,6 +202,58 @@ test('wasm export validation, bounded tree_key pool, ownership, and ABI alloc/st
   assert.throws(() => createLk2Session(api, { treeKeys: [] }), /non-empty/);
 });
 
+test('fake kernel: non-OK Delta status=2 preserves committed SoA snapshot and marks awaiting_full', () => {
+  const respond = (input) => {
+    const { kind, frameId } = parseLightHeader(input);
+    if (kind === 0) {
+      return encodeLko2ForTest({
+        frameId,
+        full: true,
+        stats: [1, 2, 3, 4, 5, 6, 7, 8],
+        boxes: [{ id: 1, flags: 3, rect: [0, 0, 10, 20], content: [0, 0, 10, 20] }],
+      });
+    }
+    return encodeLko2ForTest({ status: LKO2_STATUS_PROTOCOL_ERROR, frameId, full: true, stats: new Array(8).fill(0) });
+  };
+  const { api } = createFakeKernel(respond);
+  const session = createLk2Session(api, { capacity: 8 });
+  session.sendFull(minimalFullPayload({ frameId: 1 }));
+  const soa = session.soa;
+  const snapshot = () => ({
+    status: soa.status,
+    frameId: soa.frameId,
+    flags: soa.flags,
+    fullSnapshot: soa.fullSnapshot,
+    boxCount: soa.boxCount,
+    lineGroupCount: soa.lineGroupCount,
+    lineCount: soa.lineCount,
+    removedCount: soa.removedCount,
+    frameStamp: soa.frameStamp,
+    boxIds: Array.from(soa.boxIds),
+    boxFlags: Array.from(soa.boxFlags),
+    boxRect: Array.from(soa.boxRect),
+    boxContent: Array.from(soa.boxContent),
+    boxDirtyStamp: Array.from(soa.boxDirtyStamp),
+    stats: Array.from(soa.stats),
+  });
+  const committed = snapshot();
+  assert.equal(committed.status, 0);
+  assert.deepEqual(committed.boxRect.slice(0, 4), [0, 0, 10, 20]);
+  assert.deepEqual(committed.stats, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+  let caught = null;
+  try {
+    session.sendDelta({ frameId: 2, viewport: VIEWPORT, ops: [{ op: 'SetStyle', nodeId: 1, styleId: 1 }] });
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught instanceof Lk2SessionError);
+  assert.equal(caught.code, 'PROTOCOL_ERROR');
+  assert.equal(caught.status, 2);
+  assert.deepEqual(snapshot(), committed);
+  assert.throws(() => session.sendDelta({ viewport: VIEWPORT, ops: [{ op: 'SetStyle', nodeId: 1, styleId: 1 }] }), (error) => error.code === 'AWAITING_FULL');
+});
+
 test('applyDeltaOps mirrors Rust state machine: monotonic ids, refs, upserts, order, moves, removals, reset', () => {
   const base = normalizeFullPayload({
     viewport: VIEWPORT,
@@ -1044,6 +1096,128 @@ test('real wasm: reused pool slot auto-Resets before Full and normalizes new low
   const third = session.sendFull({ ...step(), frameId: 99 });
   assert.equal(third.status, 0);
   assert.deepEqual(third.attempts.map((attempt) => attempt.kind), ['full']);
+});
+
+test('real wasm: typed styles with non-string font/extra values and large feature integers hash like Rust (P2-1)', async (t) => {
+  const info = requireTypora(t);
+  if (!info) return;
+  const session = await createLk2SessionFromWasm(info.wasmBytes, { capacity: 8 });
+  const styles = [
+    { display: 'block', fontWeight: 700 },
+    { display: 'block', fontSize: 14 },
+    { display: 'block', letterSpacing: 2 },
+    { display: 'block', fontKerning: true },
+    { display: 'block', lang: 5 },
+    { display: 'block', writingMode: 1 },
+    { display: 'block', fontWeight: null },
+    { display: 'block', fontFamily: 42, fontStyle: false },
+    { display: 'block', fontFeatureSettings: '"tnum" 9007199254740993' },
+    { display: 'block', fontFeatureSettings: '"tnum" 9223372036854775807' },
+    { display: 'block', fontFeatureSettings: '"tnum" -9223372036854775808' },
+    { display: 'block', fontFeatureSettings: '"tnum" 9223372036854775808' },
+    { display: 'block', fontFeatureSettings: '"tnum" 007' },
+    { display: 'block', fontWeight: '700' },
+  ];
+  let frameId = 100;
+  for (const style of styles) {
+    const label = JSON.stringify(style);
+    const summary = session.sendFull({
+      frameId: frameId++,
+      viewport: VIEWPORT,
+      treeKey: 'ir:l2:0',
+      roots: [1],
+      styles: [{ id: 1, style }],
+      texts: [{ id: 1, bundle: EMPTY_TEXT }],
+      nodes: [{ id: 1, parentId: null, order: 0, styleId: 1, textRef: 1, tag: 'div' }],
+    });
+    assert.equal(summary.status, LKO2_STATUS_OK, `typed style must be accepted by kernel: ${label}`);
+    assert.equal(summary.boxCount, 1, `box output for ${label}`);
+    assert.equal(summary.healed, false);
+  }
+});
+
+test('real wasm: non-OK result frames never mutate committed session.soa (P2-2)', async (t) => {
+  const info = requireTypora(t);
+  if (!info) return;
+  const session = await createLk2SessionFromWasm(info.wasmBytes, { capacity: 8 });
+  const soa = session.soa;
+  const snapshotSoA = () => ({
+    status: soa.status,
+    frameId: soa.frameId,
+    flags: soa.flags,
+    fullSnapshot: soa.fullSnapshot,
+    boxCount: soa.boxCount,
+    lineGroupCount: soa.lineGroupCount,
+    lineCount: soa.lineCount,
+    removedCount: soa.removedCount,
+    frameStamp: soa.frameStamp,
+    boxIds: Array.from(soa.boxIds),
+    boxFlags: Array.from(soa.boxFlags),
+    boxRect: Array.from(soa.boxRect),
+    boxContent: Array.from(soa.boxContent),
+    boxDirtyStamp: Array.from(soa.boxDirtyStamp),
+    lineNodeIds: Array.from(soa.lineNodeIds),
+    lineNodeRev: Array.from(soa.lineNodeRev),
+    lineDirtyStamp: Array.from(soa.lineDirtyStamp),
+    nodeLineOffset: Array.from(soa.nodeLineOffset),
+    nodeLineCount: Array.from(soa.nodeLineCount),
+    lineStart: Array.from(soa.lineStart),
+    lineEnd: Array.from(soa.lineEnd),
+    lineX: Array.from(soa.lineX),
+    lineWidth: Array.from(soa.lineWidth),
+    lineBaseline: Array.from(soa.lineBaseline),
+    removedIds: Array.from(soa.removedIds),
+    removedSlots: Array.from(soa.removedSlots),
+    stats: Array.from(soa.stats),
+  });
+
+  const full = session.sendFull(minimalFullPayload({ frameId: 1 }));
+  assert.equal(full.status, 0);
+  const committed = snapshotSoA();
+  assert.equal(committed.status, 0);
+  assert.equal(committed.boxCount, 1);
+  assert.deepEqual(committed.boxRect.slice(0, 4), [0, 0, 200, 100]);
+  assert.deepEqual(committed.stats, [
+    full.stats.cacheHits, full.stats.cacheMisses, full.stats.invalidatedNodes, full.stats.reflowNodes,
+    full.stats.templateHits, full.stats.templateMisses, full.stats.templateEntries, full.stats.templateBytes,
+  ]);
+
+  // Inline Element node_id 999 is absent from wasm id_to_slot; validate_slot_refs rolls back and returns status=2.
+  let caught = null;
+  try {
+    session.sendDelta({
+      frameId: 2,
+      viewport: VIEWPORT,
+      ops: [
+        { op: 'UpsertText', textId: 2, bundle: { ...EMPTY_TEXT, inline: [{ kind: 'element', nodeId: 999 }] } },
+        { op: 'SetText', nodeId: 1, textRef: 2 },
+      ],
+    });
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught instanceof Lk2SessionError);
+  assert.equal(caught.code, 'PROTOCOL_ERROR');
+  assert.equal(caught.status, 2);
+  assert.equal(caught.attempts.length, 1);
+  assert.equal(caught.attempts[0].status, 2);
+  assert.deepEqual(snapshotSoA(), committed, 'failed status=2 frame must leave committed SoA snapshot untouched');
+
+  assert.throws(() => session.sendDelta({ viewport: VIEWPORT, ops: [{ op: 'SetStyle', nodeId: 1, styleId: 1 }] }), (error) => error.code === 'AWAITING_FULL');
+
+  const healed = session.sendFull({
+    frameId: 50,
+    viewport: VIEWPORT,
+    treeKey: 'ir:l2:0',
+    roots: [1],
+    styles: [{ id: 1, style: { display: 'block', width: '99px', height: '88px' } }],
+    texts: [{ id: 1, bundle: EMPTY_TEXT }],
+    nodes: [{ id: 1, parentId: null, order: 0, styleId: 1, textRef: 1, tag: 'div' }],
+  });
+  assert.equal(healed.status, 0);
+  assert.deepEqual(Array.from(soa.boxRect.slice(0, 4)), [0, 0, 99, 88]);
+  assert.equal(soa.status, 0);
+  assert.equal(soa.boxCount, 1);
 });
 
 test('real wasm: custom sparse idToSlot mapping writes boxes to mapped slots', async (t) => {

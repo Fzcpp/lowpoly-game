@@ -76,13 +76,31 @@ export function requireTypora(t) {
   return { root, wasmPath, wasmBytes, wasmSha256, baseline };
 }
 
+export function externalFileExists(info, relPath) {
+  return Boolean(info && info.root) && isFile(path.join(info.root, relPath));
+}
+
 export async function importExternalFontSignature(t) {
   const info = requireTypora(t);
   if (!info) return null;
-  const modulePath = path.join(info.root, 'src', 'text', 'font-signature.js');
+  const relPath = 'src/text/font-signature.js';
+  if (!externalFileExists(info, relPath)) {
+    t.skip(`external file ${relPath} absent in this AUDIT_TYPORA_ROOT`);
+    return null;
+  }
+  const modulePath = path.join(info.root, relPath);
   return import(pathToFileURL(modulePath).href);
 }
 
 export function readExternalSource(info, relPath) {
   return readFileSync(path.join(info.root, relPath), 'utf8');
+}
+
+// 按测试粒度检查被读外部文件；缺失时仅跳过当前测试（真实 wasm 往返测试不受影响）。
+export function requireExternalSource(t, info, relPath) {
+  if (!externalFileExists(info, relPath)) {
+    t.skip(`external file ${relPath} absent in this AUDIT_TYPORA_ROOT`);
+    return null;
+  }
+  return readExternalSource(info, relPath);
 }

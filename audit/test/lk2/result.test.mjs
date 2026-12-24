@@ -12,6 +12,7 @@ import {
   RESULT_STATS_FIELDS,
   createResultSoA,
   decodeLko2,
+  peekLko2Header,
   readResultToSoA,
 } from '../../src/lk2/result.mjs';
 
@@ -115,6 +116,30 @@ function sampleDelta() {
     lines: [{ id: 20, rev: 5, lines: [{ start: 0, end: 2, x: 3, width: 4, baseline: 5 }] }],
   });
 }
+
+test('peekLko2Header reads header/stats without touching SoA and honors expectedFrameId', () => {
+  const full = sampleFull();
+  const header = peekLko2Header(full);
+  assert.equal(header.status, 0);
+  assert.equal(header.frameId, 7);
+  assert.equal(header.flags, 1);
+  assert.equal(header.fullSnapshot, true);
+  assert.deepEqual(RESULT_STATS_FIELDS.map((key) => header.stats[key]), STATS);
+  assert.equal(header.headerEnd, 20);
+  assert.equal(peekLko2Header(full, { expectedFrameId: 7 }).frameId, 7);
+  assert.throws(() => peekLko2Header(full, { expectedFrameId: 8 }), (error) => error.code === 'FRAME_ID_MISMATCH');
+  const err = buildResult({ status: 2, frameId: 55, flags: 1, stats: new Array(8).fill(0) });
+  assert.equal(peekLko2Header(err).status, 2);
+  assert.equal(peekLko2Header(err).frameId, 55);
+  // Header peek deliberately ignores malformed payload bytes after the header.
+  const trailing = new Uint8Array(full.length + 1);
+  trailing.set(full);
+  assert.equal(peekLko2Header(trailing).status, 0);
+  assert.throws(() => peekLko2Header(full.subarray(0, 6)), /truncated/i);
+  const backing = new ArrayBuffer(256);
+  new Uint8Array(backing).set(full, 32);
+  assert.equal(peekLko2Header(32, full.byteLength, { memory: { buffer: backing } }).frameId, 7);
+});
 
 test('decodeLko2 object mode parses full, delta, empty, and error frames', () => {
   const full = decodeLko2(sampleFull());

@@ -244,13 +244,25 @@ function normalizeVariantNumeric(value) {
   return { tokens: sorted, unresolved };
 }
 
+const I64_MIN = -9223372036854775808n;
+const I64_MAX = 9223372036854775807n;
+
+// 对齐 Rust fs_normalize_feature_value：仅接受落在 i64 范围内的十进制整数，
+// 以 BigInt 精确规约（不能像 font-signature.js 的 JS oracle 那样用 parseInt 舍入超过 2^53 的值）。
 function normalizeFeatureEntryValue(value) {
   const lower = String(value == null ? '' : value).trim().toLowerCase();
   if (!lower) return '1';
   if (lower === 'on' || lower === '1') return '1';
   if (lower === 'off' || lower === '0') return '0';
-  if (/^[+-]?\d+$/.test(lower)) return String(parseInt(lower, 10));
-  return null;
+  if (!/^[+-]?\d+$/.test(lower)) return null;
+  let parsed;
+  try {
+    parsed = BigInt(lower);
+  } catch {
+    return null;
+  }
+  if (parsed < I64_MIN || parsed > I64_MAX) return null;
+  return parsed.toString();
 }
 
 function parseFeatureSettings(value) {
@@ -367,8 +379,21 @@ export function fnv1a32Bytes(bytes) {
   return hash >>> 0;
 }
 
-export function computeFontMetricsKey(style = {}) {
+// typed StyleRecord 的 Rust CompiledStyle 只在字段是可 trim 的非空字符串 Span（wire tag=1）时
+// 把值暴露给 FontSignature（field_span_from_value / raw_text_in 对 Num/Bool/Null 返回空串）。
+// 因此这里必须像 wasm-kernel.js 的 styleFontMetricsIdOf/computeStyleFontMetricsId 一样先过滤
+// 非字符串值；JS font-signature.js oracle 直接读原始值，测试对比时需先做同样的字符串投影。
+export function filterFontSignatureInputs(style = {}) {
   const source = style && typeof style === 'object' ? style : {};
+  const filtered = {};
+  for (const key of Object.keys(source)) {
+    if (typeof source[key] === 'string') filtered[key] = source[key];
+  }
+  return filtered;
+}
+
+export function computeFontMetricsKey(style = {}) {
+  const source = filterFontSignatureInputs(style);
   const family = normalizeFamilyList(source.fontFamily);
 
   const sizeField = canonicalPx(source.fontSize);
@@ -431,3 +456,5 @@ export function computeFontMetricsId(style = {}) {
   const key = computeFontMetricsKey(style);
   return fnv1a32Bytes(asciiBytes(key));
 }
+
+export const computeStyleFontMetricsId = computeFontMetricsId;

@@ -24,7 +24,7 @@ import {
   validateLk2Header,
   validateTypedStyleRecord,
 } from '../ir/lk2-patch.mjs';
-import { computeFontMetricsId, computeFontMetricsKey, fnv1a32Bytes } from './style-font-id.mjs';
+import { computeFontMetricsId, computeFontMetricsKey, computeStyleFontMetricsId, filterFontSignatureInputs, fnv1a32Bytes } from './style-font-id.mjs';
 
 export {
   FLAG_DISABLE_TEMPLATE,
@@ -46,7 +46,9 @@ export {
   VARINT_SLOT_BYTES,
   computeFontMetricsId,
   computeFontMetricsKey,
+  computeStyleFontMetricsId,
   encodeVarint5,
+  filterFontSignatureInputs,
   fnv1a32Bytes,
   isValidLk2Header,
   isValidTypedStyleRecord,
