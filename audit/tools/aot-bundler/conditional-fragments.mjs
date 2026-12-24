@@ -1331,7 +1331,8 @@ function scopeTagOf(ctx, scopeIdx) {
 
 function segLogicKey(seg, ctx) {
   if (seg.v !== undefined) return 's' + JSON.stringify(seg.v);
-  return 'p' + JSON.stringify(scopeTagOf(ctx, seg.sc)) + ':' + seg.s + ':' + (seg.k || 't');
+  // Text match success depends ONLY on static strings and slot positions (seg.s), never on scope identity.
+  return 'p' + seg.s + ':' + (seg.k || 't');
 }
 
 function tokenLogicKey(tok, ctx) {
@@ -1347,7 +1348,11 @@ function tokenLogicKey(tok, ctx) {
     return `f${tok.f}`;
   }
   if (tok.t === 'cont') {
-    return `c${tok.fragIndex}:${tok.step}:${tok.nextInstanceIndex || 0}:${tok.totalCount || 0}`;
+    // Continuation reachability depends only on remaining instance count rem = totalCount - nextInstanceIndex
+    // (before step has nextInstanceIndex === 0 so totalCount === rem; isLast checks rem <= 1; scopeIdxs/variantKeys
+    // only affect output bookkeeping after a match succeeds, never branch reachability).
+    const rem = Math.max(0, (tok.totalCount || 0) - (tok.nextInstanceIndex || 0));
+    return `c${tok.fragIndex}:${tok.step}:${rem}`;
   }
   return `x${tok.t}`;
 }

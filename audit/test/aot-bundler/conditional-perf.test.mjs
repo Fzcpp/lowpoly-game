@@ -528,3 +528,183 @@ test('R3 pruning-vs-brute fuzz: pure-text, empty-string and mixed variants (isol
   assert.ok(trueCount > 0);
   console.log(`[M89 R3 pruning fuzz] pure-text/mixed variants isolated-pruning vs brute-force: ${total} cases verified (${trueCount} matched:true), 0 mismatches`);
 });
+
+// ---------------------------------------------------------------------------
+// R4 bare text-slot variant negative-control performance & rem-key equivalence
+
+function medianMs(samples) {
+  const sorted = samples.slice().sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+function timedMedianRun(fn, rounds = 3) {
+  fn();
+  const times = [];
+  let last;
+  for (let i = 0; i < rounds; i += 1) {
+    const t0 = performance.now();
+    last = fn();
+    times.push(performance.now() - t0);
+  }
+  return { median: medianMs(times), times, last };
+}
+
+test('perf R4-A: bare text-slot variant [__M0_EXPR_0__] maxCount:16 (separator default and "|") negative controls n=16/24/32 under 500ms', () => {
+  const rows = [];
+  for (const sep of [undefined, '|']) {
+    const opts = { name: 'tags', position: 1, maxCount: 16, variantTemplates: ['__M0_EXPR_0__'] };
+    if (sep !== undefined) opts.separator = sep;
+    const m = compileConditionalTemplateBundle('<div class="wrap"><span class="h">H</span><span class="t">TAIL</span></div>', {
+      conditionalSlots: [opts],
+    });
+    for (const n of [16, 24, 32]) {
+      const sepStr = sep === undefined ? '' : sep;
+      const html = '<div class="wrap"><span class="h">H</span>'
+        + Array.from({ length: n }, (_, i) => `tag${i}`).join(sepStr)
+        + '<span class="t">WRONG</span></div>';
+      const { median, last } = timedMedianRun(() => matchConditionalHtml(m, html), 3);
+      rows.push(`sep=${JSON.stringify(sepStr)} n=${n}:${median.toFixed(1)}ms`);
+      assert.equal(last.matched, false, `maxCount:16 n=${n} must be matched:false`);
+      assert.equal(last.variantSelection, null);
+      assert.equal(last.slotValues, null);
+      assert.ok(median < 500, `sep=${JSON.stringify(sepStr)} n=${n} median ${median.toFixed(1)}ms expected <500ms`);
+    }
+  }
+  console.log(`[M89 perf R4-A] bare 1-text-slot maxCount:16 WRONG median timings: ${rows.join(', ')}`);
+});
+
+test('perf R4-B: 2 bare text-slot variants maxCount:32 under separator "|", "" negative controls n=16/24/32 under 800ms; 3-variant mix under 1000ms', () => {
+  const rows2 = [];
+  for (const sep of ['|', '']) {
+    const m = compileConditionalTemplateBundle('<div class="wrap"><span class="h">H</span><span class="t">TAIL</span></div>', {
+      conditionalSlots: [{ name: 'tags', position: 1, maxCount: 32, separator: sep, variantTemplates: ['__M0_EXPR_0__', '__M0_EXPR_1__'] }],
+    });
+    for (const n of [16, 24, 32]) {
+      const html = '<div class="wrap"><span class="h">H</span>'
+        + Array.from({ length: n }, (_, i) => `tag${i}`).join(sep)
+        + '<span class="t">WRONG</span></div>';
+      const { median, last } = timedMedianRun(() => matchConditionalHtml(m, html), 3);
+      rows2.push(`sep=${JSON.stringify(sep)} n=${n}:${median.toFixed(1)}ms`);
+      assert.equal(last.matched, false, `2-var sep=${JSON.stringify(sep)} n=${n} must be matched:false`);
+      assert.equal(last.variantSelection, null);
+      assert.equal(last.slotValues, null);
+      assert.ok(median < 800, `2-var sep=${JSON.stringify(sep)} n=${n} median ${median.toFixed(1)}ms expected <800ms`);
+    }
+  }
+
+  const mixModel = compileConditionalTemplateBundle('<div class="wrap"><span class="h">H</span><span class="t">TAIL</span></div>', {
+    conditionalSlots: [{ name: 'tags', position: 1, maxCount: 32, variantTemplates: ['__M0_EXPR_0__', '__M0_EXPR_1__', '__M0_EXPR_2__|__M0_EXPR_2__'] }],
+  });
+  const mixRows = [];
+  for (const n of [24, 32]) {
+    const html = '<div class="wrap"><span class="h">H</span>'
+      + Array.from({ length: n }, (_, i) => `tag${i}`).join('')
+      + '<span class="t">WRONG</span></div>';
+    const { median, last } = timedMedianRun(() => matchConditionalHtml(mixModel, html), 3);
+    mixRows.push(`n=${n}:${median.toFixed(1)}ms`);
+    assert.equal(last.matched, false);
+    assert.equal(last.variantSelection, null);
+    assert.equal(last.slotValues, null);
+    assert.ok(median < 1000, `3-mix-variant n=${n} median ${median.toFixed(1)}ms expected <1000ms`);
+  }
+  console.log(`[M89 perf R4-B] 2 bare text-slot maxCount:32 median timings: ${rows2.join(', ')}`);
+  console.log(`[M89 perf R4-B-mix] 3-variant (with | in template) negative median timings: ${mixRows.join(', ')}`);
+});
+
+function buildBareSelVals(model, n, sepPrefix = '') {
+  const slotModel = model.conditional.slots[0];
+  const variants = slotModel.variants;
+  const chosenVariants = Array.from({ length: n }, (_, i) => variants[i % variants.length]);
+  const selArr = chosenVariants.map((v) => v.key);
+  const perInstVals = chosenVariants.map((v, i) => {
+    const sub = {};
+    for (const sd of v.slots) sub[sd.slotIndex] = sepPrefix === '' ? `u${i}_${sd.slotIndex}` : `w${i}`;
+    return sub;
+  });
+  const selVal = n === 0 ? null : selArr.length === 1 ? selArr[0] : selArr;
+  const valsVal = n === 0 ? undefined : perInstVals.length === 1 ? perInstVals[0] : perInstVals;
+  const slotValues = {};
+  if (valsVal !== undefined) slotValues[slotModel.name] = valsVal;
+  return { sel: { [slotModel.name]: selVal }, vals: slotValues };
+}
+
+test('perf R4 consistency: bare text-slot models (1 / 2 / 3 variants, separator omitted/""/"|") public match vs disablePruning & brute-force deepStrictEqual and lossless re-render', () => {
+  const cases = [];
+
+  for (const sep of [undefined, '']) {
+    const opts = { name: 'tags', position: 1, maxCount: 16, variantTemplates: ['__M0_EXPR_0__'] };
+    if (sep !== undefined) opts.separator = sep;
+    const m = compileConditionalTemplateBundle('<div class="wrap"><span class="h">H</span><span class="t">TAIL</span></div>', { conditionalSlots: [opts] });
+    cases.push({ m, maxPosN: 16 });
+  }
+  const mOnePipe = compileConditionalTemplateBundle('<div class="wrap"><span class="h">H</span><span class="t">TAIL</span></div>', {
+    conditionalSlots: [{ name: 'tags', position: 1, maxCount: 16, separator: '|', variantTemplates: ['__M0_EXPR_0__'] }],
+  });
+  cases.push({ m: mOnePipe, maxPosN: 16 });
+
+  for (const sep of ['|', '']) {
+    const m = compileConditionalTemplateBundle('<div class="wrap"><span class="h">H</span><span class="t">TAIL</span></div>', {
+      conditionalSlots: [{ name: 'tags', position: 1, maxCount: 32, separator: sep, variantTemplates: ['__M0_EXPR_0__', '__M0_EXPR_1__'] }],
+    });
+    cases.push({ m, maxPosN: 16 });
+  }
+
+  const mMix = compileConditionalTemplateBundle('<div class="wrap"><span class="h">H</span><span class="t">TAIL</span></div>', {
+    conditionalSlots: [{ name: 'tags', position: 1, maxCount: 32, variantTemplates: ['__M0_EXPR_0__', '__M0_EXPR_1__', '__M0_EXPR_2__|__M0_EXPR_2__'] }],
+  });
+  cases.push({ m: mMix, maxPosN: 16 });
+
+  let checkedBrute = 0;
+  let checkedMedium = 0;
+  for (const { m, maxPosN } of cases) {
+    for (const n of [16, 24, 32]) {
+      const parts = Array.from({ length: n }, (_, i) => `tag${i}`);
+      for (const sep of ['', '|']) {
+        const html = `<div class="wrap"><span class="h">H</span>${parts.join(sep)}<span class="t">WRONG</span></div>`;
+        const rPub = matchConditionalHtml(m, html);
+        const rNoPrune = __matchConditionalHtmlWithOptions(m, html, { disablePruning: true });
+        assert.equal(rPub.matched, false);
+        assert.equal(rPub.matched, rNoPrune.matched, 'public vs disablePruning matched equal');
+        assert.deepEqual(rPub.variantSelection, rNoPrune.variantSelection);
+        assert.deepEqual(rPub.slotValues, rNoPrune.slotValues);
+        assert.deepEqual(rPub.variantSelection, null);
+        assert.deepEqual(rPub.slotValues, null);
+        checkedMedium += 1;
+      }
+    }
+
+    for (const n of [0, 1, 3, 5, 8, 12, maxPosN]) {
+      for (const sep of ['', '|']) {
+        const built = n === 0 ? { sel: {}, vals: {} } : buildBareSelVals(m, n, sep);
+        const cleanHtml = instantiateConditionalTemplate(m, built.vals, built.sel);
+        const rPub = matchConditionalHtml(m, cleanHtml);
+        const rNoPrune = __matchConditionalHtmlWithOptions(m, cleanHtml, { disablePruning: true });
+        assert.equal(rPub.matched, true, `positive match must succeed (n=${n}, html=${cleanHtml.slice(0, 100)})`);
+        assert.deepEqual(rPub.variantSelection, rNoPrune.variantSelection);
+        assert.deepEqual(rPub.slotValues, rNoPrune.slotValues);
+        assert.equal(instantiateConditionalTemplate(m, rPub.slotValues, rPub.variantSelection), cleanHtml, 'positive re-render must be byte-identical');
+
+        if (n <= 3) {
+          const rBrute = __matchConditionalHtmlWithOptions(m, cleanHtml, { disableFailCache: true, disablePruning: true });
+          assert.deepEqual(rPub.variantSelection, rBrute.variantSelection, 'brute variantSelection deepStrictEqual');
+          assert.deepEqual(rPub.slotValues, rBrute.slotValues, 'brute slotValues deepStrictEqual');
+          assert.equal(rPub.matched, rBrute.matched);
+          checkedBrute += 1;
+        }
+        checkedMedium += 1;
+
+        // Also mutated-tail version of the positive HTML (replace TAIL with WRONG)
+        const mutatedHtml = cleanHtml.replace('TAIL', 'WRONG');
+        const rmPub = matchConditionalHtml(m, mutatedHtml);
+        const rmNoPrune = __matchConditionalHtmlWithOptions(m, mutatedHtml, { disablePruning: true });
+        assert.equal(rmPub.matched, rmNoPrune.matched);
+        assert.deepEqual(rmPub.variantSelection, rmNoPrune.variantSelection);
+        assert.deepEqual(rmPub.slotValues, rmNoPrune.slotValues);
+        checkedMedium += 1;
+      }
+    }
+  }
+  assert.ok(checkedMedium >= 200);
+  assert.ok(checkedBrute >= 20);
+  console.log(`[M89 R4 consistency] bare-text models public vs disablePruning checked: ${checkedMedium} cases; vs full brute-force (disableFailCache+disablePruning) checked: ${checkedBrute} cases, all deepStrictEqual and byte-identical re-render`);
+});
