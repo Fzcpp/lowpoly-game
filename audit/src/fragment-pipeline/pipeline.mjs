@@ -1515,6 +1515,7 @@ export function createFragmentPipeline(options = {}) {
       throw new Error('fragment-pipeline: domAdapter must provide setInnerHTML for L3 fallback');
     }
     baseAdapter.setInnerHTML(rootNode, newHtml);
+    bump(host, 'l3FallbackCount');
     bump(host, 'innerHtmlFullWrites');
     bump(host, 'domCommitCount');
     bump(host, 'domWriteCount');
@@ -1583,7 +1584,7 @@ export function createFragmentPipeline(options = {}) {
     if (cls && typeof cls.newHtml !== 'string') cls.newHtml = newHtml;
 
     if (cls.action === 'fallback-l3' && cls.reason === 'unknown-skeleton'
-      && (writeOptions.allowBridgeKeyedAdaptation === true || (writeOptions.allowBridgeKeyedAdaptation === undefined && options.allowBridgeKeyedAdaptation === true))) {
+      && (writeOptions.allowBridgeKeyedAdaptation === true || host.allowBridgeKeyedAdaptation === true || (writeOptions.allowBridgeKeyedAdaptation === undefined && options.allowBridgeKeyedAdaptation === true))) {
       const adapted = tryBridgeKeyedAdaptation(host, oldHtml, newHtml, writeOptions);
       if (adapted) return adapted;
     }
@@ -1750,6 +1751,7 @@ export function createFragmentPipeline(options = {}) {
       hostId,
       rootNode,
       templateId,
+      allowBridgeKeyedAdaptation: hostSpec.allowBridgeKeyedAdaptation,
       templateSpec: hostSpec.templateSpec,
       templateNorm,
       irSlots,
