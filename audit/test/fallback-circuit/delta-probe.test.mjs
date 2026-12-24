@@ -177,7 +177,7 @@ test('O(changed-slots) complexity: doubling K (16/32/64) yields < 3.5x time grow
 
   assert.ok(ratio32to16 < 3.5, `K doubled 16->32 time ratio ${ratio32to16.toFixed(3)} must be < 3.5`);
   assert.ok(ratio64to32 < 3.5, `K doubled 32->64 time ratio ${ratio64to32.toFixed(3)} must be < 3.5`);
-  assert.ok(ratio64to16 < 6.5, `K quadrupled 16->64 time ratio ${ratio64to16.toFixed(3)} must be < 6.5`);
+  assert.ok(ratio64to16 < 3.5, `K quadrupled 16->64 time ratio ${ratio64to16.toFixed(3)} must be < 3.5`);
 
   // Also verify slot-index iterator path (input is changed slot indices directly: strictly O(|Δslots|)).
   const idx16 = Array.from({ length: 16 }, (_, i) => i * 7);
@@ -189,7 +189,7 @@ test('O(changed-slots) complexity: doubling K (16/32/64) yields < 3.5x time grow
   const i64 = benchMinBatch(() => { layout.collectFromSlotIndices(idx64, buf); });
   const iRatio = (i64.minMsPerCall / i16.minMsPerCall);
   console.log('[M82 perf] slot-index iterator K=16/32/64 us:', (i16.minMsPerCall * 1000).toFixed(4), (i32.minMsPerCall * 1000).toFixed(4), (i64.minMsPerCall * 1000).toFixed(4), '64/16 ratio', iRatio.toFixed(3));
-  assert.ok(iRatio < 3.5 * 4 && i32.minMsPerCall / i16.minMsPerCall < 3.5, `slot-index iterator K doubling ratio must be near linear, got 32/16=${(i32.minMsPerCall / i16.minMsPerCall).toFixed(3)}, 64/16=${iRatio.toFixed(3)}`);
+  assert.ok(iRatio < 3.5 && i32.minMsPerCall / i16.minMsPerCall < 3.5, `slot-index iterator K doubling ratio must be near linear, got 32/16=${(i32.minMsPerCall / i16.minMsPerCall).toFixed(3)}, 64/16=${iRatio.toFixed(3)}`);
 });
 
 test('O(changed-slots) independence from total component slots N: N=64/512/2048 with constant K=4 yields < 3x growth, and stridedDirtyVisits scale only with K', () => {
