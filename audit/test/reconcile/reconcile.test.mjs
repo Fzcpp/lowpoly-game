@@ -739,3 +739,127 @@ test('ops are directly applicable: simulated DOM after applying keyed list ops m
     }
   }
 });
+
+test('registered FragmentSlots mixed with static text, other slots, adjacent slots or comments reconcile without [object Object]', () => {
+  const ITEM_TPL = '<div class="item ${state}" data-key="${id}"><span>${name}</span></div>';
+  const ITEM_FRAG = { itemTemplate: ITEM_TPL, key: 'id' };
+  const mkItem = (id, name, state = '') => ({ id, name, state });
+  const cases = [
+    {
+      name: 'static-prefix',
+      tpl: { key: 'mix-prefix', html: '<div class="wrap">列表：${items}</div>', fragments: { items: ITEM_FRAG } },
+      expectedFragments: 1,
+      data0: { items: [mkItem('c1', '骑士'), mkItem('c2', '巨人')] },
+      data1: { items: [mkItem('c2', '巨人改', 'on'), mkItem('c3', '新卡')] },
+    },
+    {
+      name: 'stacked-whitespace',
+      tpl: {
+        key: 'mix-stacked',
+        html: '<div class="stack">\n  ${heads}\n  ${bodies}\n</div>',
+        fragments: { heads: ITEM_FRAG, bodies: ITEM_FRAG },
+      },
+      expectedFragments: 2,
+      data0: { heads: [mkItem('h1', '头一'), mkItem('h2', '头二')], bodies: [mkItem('b1', '体一')] },
+      data1: { heads: [mkItem('h2', '头二改', 'on')], bodies: [mkItem('b2', '体二'), mkItem('b1', '体一')] },
+    },
+    {
+      name: 'adjacent-overlapping-keys',
+      tpl: { key: 'mix-adjacent', html: '<div class="adj">${as}${bs}</div>', fragments: { as: ITEM_FRAG, bs: ITEM_FRAG } },
+      expectedFragments: 2,
+      data0: { as: [mkItem('k1', 'A1'), mkItem('k2', 'A2')], bs: [mkItem('k1', 'B1'), mkItem('k2', 'B2')] },
+      data1: { as: [mkItem('k2', 'A2改', 'on')], bs: [mkItem('k3', 'B3'), mkItem('k1', 'B1'), mkItem('k2', 'B2')] },
+    },
+    {
+      name: 'text-slot-plus-fragment',
+      tpl: {
+        key: 'mix-text-slot',
+        html: '<div class="mixed" data-label="${label}">${label}：${items}</div>',
+        fragments: { items: ITEM_FRAG },
+      },
+      expectedFragments: 1,
+      data0: { label: '卡组', items: [mkItem('i1', '一'), mkItem('i2', '二')] },
+      data1: { label: '手牌', items: [mkItem('i2', '二改'), mkItem('i1', '一'), mkItem('i3', '三')] },
+    },
+    {
+      name: 'comment-separated',
+      tpl: { key: 'mix-comment', html: '<div class="cmt">${as}<!-- gap -->${bs}</div>', fragments: { as: ITEM_FRAG, bs: ITEM_FRAG } },
+      expectedFragments: 2,
+      data0: { as: [mkItem('a1', 'A1')], bs: [mkItem('b1', 'B1'), mkItem('b2', 'B2')] },
+      data1: { as: [mkItem('a2', 'A2'), mkItem('a1', 'A1改')], bs: [mkItem('b2', 'B2改', 'on')] },
+    },
+  ];
+
+  for (const c of cases) {
+    const tpl = parseTemplate(c.tpl);
+    assert.equal(tpl.fastEligible, true, c.name);
+    assert.equal(tpl.slotCounts.fragment, c.expectedFragments, `${c.name} fragment slots registered`);
+
+    const r0 = planReconcile(null, tpl, c.data0);
+    assert.equal(r0.fullReplace, false, c.name);
+    assert.equal(JSON.stringify(r0.tree).includes('[object Object]'), false, `${c.name} initial tree has no [object Object]`);
+    assert.equal(r0.counters.fragmentInserted >= c.expectedFragments, true, c.name);
+    assert.ok(r0.tree.fragmentCounts, `${c.name} records fragment counts metadata`);
+
+    const r1 = planReconcile(r0.tree, tpl, c.data1);
+    assert.equal(r1.fullReplace, false, c.name);
+    assert.equal(JSON.stringify(r1.tree).includes('[object Object]'), false, `${c.name} updated tree has no [object Object]`);
+    assert.ok(r1.ops.some((op) => op.op === 'insertBefore' || op.op === 'remove' || op.op === 'moveBefore' || op.op === 'updateText'), `${c.name} emitted real changes`);
+
+    // Apply the ops to the old tree and verify the simulated DOM matches the returned tree.
+    const oldRoot = r0.tree;
+    for (const op of r1.ops) {
+      if (op.op === 'reuse') continue;
+      const arrOf = (parent) => (parent ? parent.children : oldRoot.children);
+      if (op.op === 'updateText') {
+        op.node.text = op.text;
+      } else if (op.op === 'updateAttr') {
+        if (op.removed) delete op.node.attrs[op.name];
+        else op.node.attrs[op.name] = op.value;
+      } else if (op.op === 'updateClass') {
+        op.node.classes = op.classes.slice();
+      } else if (op.op === 'updateStyle') {
+        op.node.style = { ...op.style };
+      } else if (op.op === 'remove') {
+        const arr = arrOf(op.parent);
+        const pos = arr.indexOf(op.node);
+        assert.ok(pos >= 0, `${c.name} remove target exists`);
+        arr.splice(pos, 1);
+      } else if (op.op === 'insertBefore' || op.op === 'moveBefore') {
+        const arr = arrOf(op.parent);
+        if (op.op === 'moveBefore') {
+          const pos = arr.indexOf(op.node);
+          assert.ok(pos >= 0, `${c.name} move target exists`);
+          arr.splice(pos, 1);
+        }
+        const at = op.before == null ? arr.length : arr.indexOf(op.before);
+        assert.ok(at >= 0, `${c.name} anchor exists`);
+        arr.splice(at, 0, op.node);
+      } else if (op.op === 'replaceNode') {
+        const arr = arrOf(op.parent);
+        const pos = arr.indexOf(op.oldNode);
+        assert.ok(pos >= 0, `${c.name} replace target exists`);
+        arr[pos] = op.node;
+      } else {
+        assert.fail(`${c.name}: unexpected op ${op.op}`);
+      }
+    }
+    assert.deepEqual(oldRoot.children, r1.tree.children, `${c.name} simulated DOM matches returned tree`);
+
+    const r2 = planReconcile(r1.tree, tpl, c.data1);
+    assert.equal(r2.fullReplace, false, c.name);
+    assert.deepEqual(r2.counters, {
+      reusedNodes: treeStats(r1.tree).nodes,
+      createdNodes: 0,
+      removedNodes: 0,
+      movedNodes: 0,
+      textUpdates: 0,
+      attrUpdates: 0,
+      classUpdates: 0,
+      styleUpdates: 0,
+      fragmentInserted: 0,
+      fragmentRemoved: 0,
+    }, `${c.name} repeated reconcile reuses all nodes`);
+    assert.deepEqual(r2.ops.map((op) => op.op), ['reuse'], c.name);
+  }
+});

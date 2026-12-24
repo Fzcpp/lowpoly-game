@@ -17,6 +17,7 @@ import {
   resolveSlotData,
 } from '../../src/reconcile/skeleton.mjs';
 import { analyzeSkeleton } from '../../tools/m0/skeleton.mjs';
+import { planReconcile } from '../../src/reconcile/reconcile.mjs';
 
 test('sha256Hex matches node:crypto for ASCII, Chinese/emoji and multi-block input', () => {
   const inputs = ['', 'abc', '中文🎉 &amp;', 'x'.repeat(120), '𝄞 clef 🎼', 'a'.repeat(1000)];
@@ -237,4 +238,100 @@ test('parseHtml exposes concrete shape metadata while parsed templates expose ro
   const parts = [{ type: 'static', value: 'a' }, { type: 'slot', expr: 'x', slotIndex: 0 }];
   assert.equal(renderPartsToString(parts, () => 'b'), 'ab');
   assert.equal(renderPartsToString(parts, () => null), 'a');
+});
+
+test('template interpolation lexer handles regex literals, comments and nested template literals', () => {
+  const regexTpl = parseTemplate('<div><span>${name.replace(/\'/g, "&quot;")}</span><b>${tail}</b></div>');
+  assert.equal(regexTpl.fastEligible, true);
+  assert.deepEqual(regexTpl.slotCounts, { text: 2, attr: 0, class: 0, style: 0, fragment: 0 });
+  const top = regexTpl.root.children[0];
+  assert.deepEqual(top.children.map((c) => (c.type === 'element' ? c.tag : '#text')), ['span', 'b']);
+  assert.equal(top.children[0].children[0].parts[0].expr, 'name.replace(/\'/g, "&quot;")');
+  assert.equal(top.children[1].children[0].parts[0].expr, 'tail');
+
+  const commentTpl = parseTemplate('<span>${ /* } */ name}</span>');
+  assert.equal(commentTpl.fastEligible, true);
+  assert.equal(commentTpl.slots.length, 1);
+  assert.ok(commentTpl.slots[0].expr.includes('name'));
+  assert.notEqual(commentTpl.slots[0].expr, ' /* ');
+  const commentRendered = planReconcile(null, commentTpl, { name: 'X' });
+  assert.equal(commentRendered.tree.children[0].children[0].text, 'X');
+
+  const lineCommentTpl = parseTemplate('<span>${ // }\n name}</span>');
+  assert.equal(lineCommentTpl.fastEligible, true);
+  assert.ok(lineCommentTpl.slots[0].expr.includes('name'));
+
+  const nestedTpl = parseTemplate('<div><span>${`a${b}c`}</span><i>${tail}</i></div>');
+  assert.equal(nestedTpl.fastEligible, true);
+  assert.equal(nestedTpl.slots.length, 2);
+  assert.equal(nestedTpl.root.children[0].children.length, 2);
+  assert.equal(nestedTpl.root.children[0].children[1].tag, 'i');
+
+  const classRegexTpl = parseTemplate('<div><span>${name.replace(/}/g, "")}</span><b>${tail}</b></div>');
+  assert.equal(classRegexTpl.fastEligible, true);
+  assert.equal(classRegexTpl.slots.length, 2);
+  assert.equal(classRegexTpl.root.children[0].children.length, 2);
+
+  const divisionTpl = parseTemplate('<div><span>${count / 2 / 3}</span><b>${tail}</b></div>');
+  assert.equal(divisionTpl.fastEligible, true);
+  assert.equal(divisionTpl.root.children[0].children.length, 2);
+  assert.equal(divisionTpl.slots[0].expr, 'count / 2 / 3');
+});
+
+test('parseHtml concrete mode treats literal ${...} as text and never runs interpolation scanning', () => {
+  const html = '<div><pre>${a.replace(/"/g, "&quot;")}</pre><p class="after">AFTER</p></div>';
+  const raw = parseHtml(html);
+  const div = raw.children[0];
+  assert.equal(div.tag, 'div');
+  assert.deepEqual(div.children.map((c) => (c.type === 'element' ? c.tag : '#text')), ['pre', 'p']);
+  assert.equal(div.children[0].children[0].text, '${a.replace(/"/g, """)}');
+  assert.deepEqual(div.children[1].classes, ['after']);
+  assert.equal(div.children[1].children[0].text, 'AFTER');
+  assert.ok(raw.shapeKey.includes('cs_'));
+
+  const attr = parseHtml('<div title="pre ${x.replace(/x/g, \'q\')} post">ok</div>');
+  assert.equal(attr.children[0].attrs.title, 'pre ${x.replace(/x/g, \'q\')} post');
+  assert.equal(attr.children[0].children[0].text, 'ok');
+});
+
+test('malformed or suspicious interpolation conservatively marks the template ineligible', () => {
+  const cases = [
+    '<div><span>${name</span><i>${tail}</i></div>',
+    '<div>${name',
+    '<div>${   }</div>',
+    '<div>${a + \'unterminated}</div>',
+    '<div>${ /* unclosed comment } name}</div>',
+    '<div>${a + (b}</div>',
+    '<div>${a[b}</div>',
+  ];
+  for (const html of cases) {
+    const tpl = parseTemplate(html);
+    assert.equal(tpl.fastEligible, false, `expected ineligible for ${html}`);
+    assert.equal(tpl.ineligibleReason, 'malformed-interpolation');
+    const res = planReconcile(null, tpl, { name: 'x', tail: 'y', a: 1 });
+    assert.equal(res.fullReplace, true);
+    assert.equal(res.reason, 'ineligible-template:malformed-interpolation');
+    assert.equal(res.tree, null);
+  }
+  const closedComment = parseTemplate('<div>${ /* closed } comment */ name}</div>');
+  assert.equal(closedComment.fastEligible, true, 'closed block comment is valid');
+});
+
+test('registered fragment expressions used in attributes are rejected instead of stringifying arrays', () => {
+  const tpl = parseTemplate({
+    html: '<div class="x" title="${items}">body</div>',
+    fragments: { items: { itemTemplate: '<i>${name}</i>', key: 'name' } },
+  });
+  assert.equal(tpl.fastEligible, false);
+  assert.equal(tpl.ineligibleReason, 'fragment-in-non-text');
+  const res = planReconcile(null, tpl, { items: [{ name: 'a' }, { name: 'b' }] });
+  assert.equal(res.fullReplace, true);
+  assert.equal(res.reason, 'ineligible-template:fragment-in-non-text');
+
+  const clsTpl = parseTemplate({
+    html: '<div class="base ${items}">ok</div>',
+    fragments: { items: { itemTemplate: '<i>${name}</i>', key: 'name' } },
+  });
+  assert.equal(clsTpl.fastEligible, false);
+  assert.equal(clsTpl.ineligibleReason, 'fragment-in-non-text');
 });

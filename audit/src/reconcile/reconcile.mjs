@@ -346,7 +346,7 @@ function buildFresh(ctx, plan, data, key) {
     const attrs = renderAttrMap(plan, resolve);
     const classes = renderClassList(plan.classParts, resolve);
     const style = renderStyle(plan.styleParts, resolve);
-    const children = buildFreshChildren(ctx, plan.children || [], data);
+    const children = buildFreshChildren(ctx, plan.children || [], data, id);
     return {
       type: 'element',
       id,
@@ -361,11 +361,14 @@ function buildFresh(ctx, plan, data, key) {
   throw new Error(`planReconcile: unsupported plan node type "${plan.type}"`);
 }
 
-function buildFreshChildren(ctx, planChildren, data) {
+function buildFreshChildren(ctx, planChildren, data, parentId) {
   const out = [];
+  let fragmentCounts = null;
   for (const child of planChildren) {
     if (child.type === 'fragment-slot') {
+      if (!fragmentCounts) fragmentCounts = [];
       const expanded = resolveFragmentItems(child, data);
+      fragmentCounts.push(expanded.items.length);
       for (const item of expanded.items) {
         out.push(buildFresh(ctx, item.plan, item.data, item.key));
         ctx.counters.fragmentInserted += 1;
@@ -374,6 +377,7 @@ function buildFreshChildren(ctx, planChildren, data) {
     }
     out.push(buildFresh(ctx, child, data, null));
   }
+  if (fragmentCounts && parentId != null) ctx.fragmentCounts.set(parentId, fragmentCounts);
   return out;
 }
 
@@ -557,6 +561,68 @@ function diffFixedChildren(ctx, parentOld, parentId, oldChildren, entries, data)
 
 function diffAnchoredChildren(ctx, parentOld, parentId, oldChildren, entries, data) {
   const oldLen = oldChildren.length;
+  const fragmentEntries = [];
+  for (const entry of entries) if (entry.kind === 'fragment') fragmentEntries.push(entry);
+  const newCounts = fragmentEntries.map((entry) => entry.items.length);
+  if (newCounts.length) ctx.fragmentCounts.set(parentId, newCounts);
+
+  // Exact partition when the old tree carries fragment count metadata from a prior reconcile.
+  if (ctx.oldFragmentCounts && Object.prototype.hasOwnProperty.call(ctx.oldFragmentCounts, parentId)) {
+    const cand = ctx.oldFragmentCounts[parentId];
+    let valid = Array.isArray(cand) && cand.length === fragmentEntries.length;
+    let total = 0;
+    if (valid) {
+      for (const count of cand) {
+        if (!Number.isInteger(count) || count < 0) {
+          valid = false;
+          break;
+        }
+        total += count;
+      }
+    }
+    const fixedCount = entries.length - fragmentEntries.length;
+    if (valid && total + fixedCount === oldLen) {
+      let idx = 0;
+      let fragIdx = 0;
+      for (const entry of entries) {
+        if (entry.kind === 'fragment') {
+          idx += cand[fragIdx];
+          fragIdx += 1;
+        } else {
+          if (idx >= oldLen || !compatFixedNode(oldChildren[idx], entry.plan, data)) {
+            valid = false;
+            break;
+          }
+          idx += 1;
+        }
+      }
+    } else {
+      valid = false;
+    }
+    if (valid) {
+      const out = [];
+      let idx = 0;
+      let fragIdx = 0;
+      for (const entry of entries) {
+        if (entry.kind === 'fixed') {
+          const oldNode = oldChildren[idx];
+          idx += 1;
+          if (compatPair(oldNode, entry.plan)) out.push(diffNode(ctx, oldNode, entry.plan, data, null));
+          else out.push(replaceWithFresh(ctx, parentOld, parentId, oldNode, entry.plan, data, null));
+          continue;
+        }
+        const count = cand[fragIdx];
+        fragIdx += 1;
+        const regionOld = oldChildren.slice(idx, idx + count);
+        const afterRef = idx + count < oldLen ? oldChildren[idx + count] : null;
+        idx += count;
+        const newNodes = diffFragmentEntry(ctx, parentOld, parentId, regionOld, entry.items, afterRef);
+        for (const node of newNodes) out.push(node);
+      }
+      return out;
+    }
+  }
+
   const fixedList = [];
   for (let idx = 0; idx < entries.length; idx += 1) {
     if (entries[idx].kind === 'fixed') fixedList.push({ entryIndex: idx, plan: entries[idx].plan });
@@ -785,6 +851,8 @@ function normalizeOldRoot(oldTree) {
 //   nodes, excluding the synthetic root), textUpdates/attrUpdates (per attribute)/ 
 //   classUpdates (per node)/styleUpdates (per declaration), fragmentInserted/fragmentRemoved
 //   (list items inserted/removed, including items created during a fresh mount).
+// - tree.fragmentCounts records per-parent fragment item counts (keyed by parent id) so
+//   adjacent fragment slots can be re-partitioned exactly on the next reconcile.
 // - different shape/template-key or ineligible templates return
 //   { fullReplace: true, reason, ops: [{ op:'fullReplace', reason }], counters: zero, tree: null }.
 export function planReconcile(oldTree, template, slotData, options = {}) {
@@ -822,6 +890,10 @@ export function planReconcile(oldTree, template, slotData, options = {}) {
     usedIds: new Set(),
     freshCounter: 1,
     oldIdMap: new WeakMap(),
+    oldFragmentCounts: oldRoot && oldRoot.fragmentCounts && typeof oldRoot.fragmentCounts === 'object'
+      ? oldRoot.fragmentCounts
+      : null,
+    fragmentCounts: new Map(),
   };
   collectOldIds(oldRoot, ctx);
 
@@ -829,11 +901,17 @@ export function planReconcile(oldTree, template, slotData, options = {}) {
   const parentOld = oldRoot || null;
   const newChildren = diffChildren(ctx, parentOld, 'root', oldChildren, parsed.root.children || [], slotData);
 
+  const fragmentCounts = {};
+  for (const id of Array.from(ctx.fragmentCounts.keys()).sort(codeUnitCompare)) {
+    fragmentCounts[id] = ctx.fragmentCounts.get(id).slice();
+  }
+
   const tree = {
     type: 'root',
     id: 'root',
     tag: '#root',
     children: newChildren,
+    fragmentCounts,
     templateKey: parsed.templateKey,
     templateSourceId: parsed.templateSourceId,
     shapeKey: parsed.componentShapeKey,

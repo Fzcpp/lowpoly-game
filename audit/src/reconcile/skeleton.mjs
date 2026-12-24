@@ -224,43 +224,246 @@ export function decodeHtmlEntities(input) {
 // ---------------------------------------------------------------------------
 // interpolation scanning & HTML tokenizer
 
-function skipInterpolation(s, start) {
-  // s starts with "${" at start; returns index just past the matching "}".
+const REGEX_ALLOWED_KEYWORDS = new Set([
+  'return', 'typeof', 'case', 'void', 'delete', 'in', 'of', 'instanceof', 'new',
+  'yield', 'await', 'else', 'do', 'throw',
+]);
+const MULTI_PUNCT = [
+  '>>>=', '===', '!==', '**=', '&&=', '||=', '??=', '>>>', '<<=', '>>=',
+  '...', '=>', '==', '!=', '<=', '>=', '&&', '||', '??', '?.', '++', '--',
+  '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '**', '<<', '>>',
+];
+
+function isIdentStartCode(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36 || code > 127;
+}
+
+function isIdentPartCode(code) {
+  return isIdentStartCode(code) || (code >= 48 && code <= 57);
+}
+
+function scanQuotedString(s, start, end) {
+  const quote = s[start];
+  let i = start + 1;
+  while (i < end) {
+    const code = s.charCodeAt(i);
+    if (code === 92) {
+      i += 2;
+      continue;
+    }
+    if (s[i] === quote) return i + 1;
+    if (code === 10 || code === 13) return -1;
+    i += 1;
+  }
+  return -1;
+}
+
+function scanRegexLiteral(s, start, end) {
+  let i = start + 1;
+  let inClass = false;
+  while (i < end) {
+    const code = s.charCodeAt(i);
+    if (code === 10 || code === 13) return -1;
+    if (code === 92) {
+      i += 2;
+      continue;
+    }
+    const ch = s[i];
+    if (ch === '[') inClass = true;
+    else if (ch === ']') inClass = false;
+    else if (ch === '/' && !inClass) {
+      i += 1;
+      while (i < end && /[A-Za-z]/.test(s[i])) i += 1;
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function regexAllowedAfter(prevKind, prevVal) {
+  if (!prevKind) return true;
+  if (prevKind === 'num' || prevKind === 'string' || prevKind === 'template' || prevKind === 'regex') return false;
+  if (prevKind === 'ident') return REGEX_ALLOWED_KEYWORDS.has(prevVal);
+  if (prevKind === 'punct') {
+    if (prevVal === ')' || prevVal === ']' || prevVal === '++' || prevVal === '--') return false;
+    return true;
+  }
+  return true;
+}
+
+function scanTemplateLiteral(s, start, end) {
+  let i = start + 1;
+  while (i < end) {
+    const code = s.charCodeAt(i);
+    if (code === 92) {
+      i += 2;
+      continue;
+    }
+    if (code === 96) return i + 1;
+    if (code === 36 && s[i + 1] === '{') {
+      const r = scanJsBraces(s, i + 2, end);
+      if (!r.ok) return -1;
+      i = r.end;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function scanJsBraces(s, from, end) {
   let depth = 1;
-  let j = start + 2;
-  const n = s.length;
-  while (j < n) {
-    const ch = s[j];
-    if (ch === "'" || ch === '"' || ch === '`') {
-      const q = ch;
-      j += 1;
-      while (j < n) {
-        if (s[j] === '\\') {
-          j += 2;
-          continue;
-        }
-        if (s[j] === q) {
-          j += 1;
-          break;
-        }
-        j += 1;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let i = from;
+  let prevKind = null;
+  let prevVal = null;
+  while (i < end) {
+    const ch = s[i];
+    const code = s.charCodeAt(i);
+    if (isSpaceCode(code)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '/') {
+      i += 2;
+      while (i < end) {
+        const c = s.charCodeAt(i);
+        if (c === 10 || c === 13) break;
+        i += 1;
       }
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '*') {
+      const close = s.indexOf('*/', i + 2);
+      if (close === -1 || close + 2 > end) return { ok: false, reason: 'unterminated-comment' };
+      i = close + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const next = scanQuotedString(s, i, end);
+      if (next === -1) return { ok: false, reason: 'unterminated-string' };
+      i = next;
+      prevKind = 'string';
+      prevVal = null;
+      continue;
+    }
+    if (code === 96) {
+      const next = scanTemplateLiteral(s, i, end);
+      if (next === -1) return { ok: false, reason: 'unterminated-template' };
+      i = next;
+      prevKind = 'template';
+      prevVal = null;
+      continue;
+    }
+    if (ch === '/' && regexAllowedAfter(prevKind, prevVal)) {
+      const next = scanRegexLiteral(s, i, end);
+      if (next === -1) return { ok: false, reason: 'unterminated-regex' };
+      i = next;
+      prevKind = 'regex';
+      prevVal = null;
+      continue;
+    }
+    if (ch === '<' && s[i + 1] === '/') {
+      return { ok: false, reason: 'html-close-tag-in-expression' };
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      i += 1;
+      prevKind = 'punct';
+      prevVal = '(';
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth -= 1;
+      if (parenDepth < 0) return { ok: false, reason: 'unbalanced-parenthesis' };
+      i += 1;
+      prevKind = 'punct';
+      prevVal = ')';
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth += 1;
+      i += 1;
+      prevKind = 'punct';
+      prevVal = '[';
+      continue;
+    }
+    if (ch === ']') {
+      bracketDepth -= 1;
+      if (bracketDepth < 0) return { ok: false, reason: 'unbalanced-bracket' };
+      i += 1;
+      prevKind = 'punct';
+      prevVal = ']';
       continue;
     }
     if (ch === '{') {
       depth += 1;
-      j += 1;
+      i += 1;
+      prevKind = 'punct';
+      prevVal = '{';
       continue;
     }
     if (ch === '}') {
       depth -= 1;
-      j += 1;
-      if (depth === 0) return j;
+      i += 1;
+      if (depth === 0) {
+        if (parenDepth !== 0) return { ok: false, reason: 'unbalanced-parenthesis' };
+        if (bracketDepth !== 0) return { ok: false, reason: 'unbalanced-bracket' };
+        return { ok: true, end: i };
+      }
+      prevKind = 'punct';
+      prevVal = '}';
       continue;
     }
-    j += 1;
+    if (isIdentStartCode(code)) {
+      const st = i;
+      i += 1;
+      while (i < end && isIdentPartCode(s.charCodeAt(i))) i += 1;
+      const word = s.slice(st, i);
+      const wasProperty = prevKind === 'punct' && (prevVal === '.' || prevVal === '?.');
+      prevKind = 'ident';
+      prevVal = wasProperty ? '' : word;
+      continue;
+    }
+    if (code >= 48 && code <= 57) {
+      i += 1;
+      while (i < end) {
+        const c = s.charCodeAt(i);
+        if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46) i += 1;
+        else break;
+      }
+      prevKind = 'num';
+      prevVal = null;
+      continue;
+    }
+    let matched = null;
+    for (const punct of MULTI_PUNCT) {
+      if (s.startsWith(punct, i) && i + punct.length <= end) {
+        matched = punct;
+        break;
+      }
+    }
+    if (matched) {
+      i += matched.length;
+      prevKind = 'punct';
+      prevVal = matched;
+    } else {
+      i += 1;
+      prevKind = 'punct';
+      prevVal = ch;
+    }
   }
-  return n;
+  return { ok: false, reason: 'unterminated-interpolation' };
+}
+
+function scanInterpolation(s, start) {
+  const r = scanJsBraces(s, start + 2, s.length);
+  if (!r.ok) return r;
+  const expr = s.slice(start + 2, r.end - 1);
+  if (!expr.trim()) return { ok: false, reason: 'empty-interpolation' };
+  return { ok: true, end: r.end, expr };
 }
 
 function skipM0Marker(s, start) {
@@ -288,10 +491,17 @@ function findRawTextClose(s, lower, tag, from) {
   return -1;
 }
 
-export function tokenizeHtml(input) {
+export function tokenizeHtml(input, options = {}) {
   const s = String(input == null ? '' : input);
   const n = s.length;
   const lower = s.toLowerCase();
+  const interpolate = options.interpolate !== false;
+  const flags = options.flags || null;
+  const markMalformed = (reason) => {
+    if (!flags) return;
+    flags.malformedInterpolation = true;
+    if (!flags.malformedInterpolationReason) flags.malformedInterpolationReason = reason || 'malformed-interpolation';
+  };
   const tokens = [];
   const pushText = (text) => {
     if (!text) return;
@@ -302,10 +512,16 @@ export function tokenizeHtml(input) {
   let i = 0;
 
   while (i < n) {
-    if (s[i] === '$' && s[i + 1] === '{') {
-      const end = skipInterpolation(s, i);
-      pushText(s.slice(i, end));
-      i = end;
+    if (interpolate && s[i] === '$' && s[i + 1] === '{') {
+      const r = scanInterpolation(s, i);
+      if (r.ok) {
+        pushText(s.slice(i, r.end));
+        i = r.end;
+        continue;
+      }
+      markMalformed(r.reason);
+      pushText('$');
+      i += 1;
       continue;
     }
     if (s[i] !== '<') {
@@ -393,10 +609,16 @@ export function tokenizeHtml(input) {
             const q = s[j];
             j += 1;
             while (j < n && s[j] !== q) {
-              if (s[j] === '$' && s[j + 1] === '{') {
-                const end = skipInterpolation(s, j);
-                value += s.slice(j, end);
-                j = end;
+              if (interpolate && s[j] === '$' && s[j + 1] === '{') {
+                const r = scanInterpolation(s, j);
+                if (r.ok) {
+                  value += s.slice(j, r.end);
+                  j = r.end;
+                  continue;
+                }
+                markMalformed(r.reason);
+                value += '$';
+                j += 1;
                 continue;
               }
               value += s[j];
@@ -405,10 +627,16 @@ export function tokenizeHtml(input) {
             if (j < n) j += 1;
           } else {
             while (j < n) {
-              if (s[j] === '$' && s[j + 1] === '{') {
-                const end = skipInterpolation(s, j);
-                value += s.slice(j, end);
-                j = end;
+              if (interpolate && s[j] === '$' && s[j + 1] === '{') {
+                const r = scanInterpolation(s, j);
+                if (r.ok) {
+                  value += s.slice(j, r.end);
+                  j = r.end;
+                  continue;
+                }
+                markMalformed(r.reason);
+                value += '$';
+                j += 1;
                 continue;
               }
               if (isSpaceCode(s.charCodeAt(j)) || s[j] === '>') break;
@@ -541,9 +769,18 @@ function compileParts(raw, interpolate, state, kindInfo) {
     let expr = '';
     let m0Index = null;
     if (text[i] === '$' && text[i + 1] === '{') {
+      const r = scanInterpolation(text, i);
+      if (!r.ok) {
+        if (state && state.flags) {
+          state.flags.malformedInterpolation = true;
+          if (!state.flags.malformedInterpolationReason) state.flags.malformedInterpolationReason = r.reason || 'malformed-interpolation';
+        }
+        i += 1;
+        continue;
+      }
       start = i;
-      end = skipInterpolation(text, i);
-      expr = text.slice(i + 2, Math.max(i + 2, end - 1));
+      end = r.end;
+      expr = text.slice(i + 2, end - 1);
     } else if (text[i] === '_' && text.startsWith('__M0_EXPR_', i)) {
       const mEnd = skipM0Marker(text, i);
       if (mEnd !== -1) {
@@ -613,32 +850,36 @@ function rawTextStatic(text, tag) {
   return [makeStaticPart(RC_DATA_TAGS.has(tag) ? decodeHtmlEntities(text) : text)];
 }
 
-function singlePlaceholderOf(raw) {
-  const trimmed = String(raw).trim();
-  if (!trimmed) return null;
-  let start = 0;
-  while (start < raw.length && isSpaceCode(raw.charCodeAt(start))) start += 1;
-  if (trimmed.startsWith('${')) {
-    const end = skipInterpolation(trimmed, 0);
-    if (end === trimmed.length) {
-      return { expr: trimmed.slice(2, end - 1), start, end: start + trimmed.length };
+function scanFragmentPieces(raw, fragmentSpecs) {
+  const pieces = [];
+  let last = 0;
+  let i = 0;
+  while (i < raw.length) {
+    let ph = null;
+    if (raw[i] === '$' && raw[i + 1] === '{') {
+      const r = scanInterpolation(raw, i);
+      if (r.ok) ph = { expr: r.expr, start: i, end: r.end };
+    } else if (raw[i] === '_' && raw.startsWith('__M0_EXPR_', i)) {
+      const me = skipM0Marker(raw, i);
+      if (me !== -1) ph = { expr: raw.slice(i, me), start: i, end: me };
     }
-    return null;
-  }
-  if (trimmed.startsWith('__M0_EXPR_')) {
-    const end = skipM0Marker(trimmed, 0);
-    if (end === trimmed.length) {
-      return { expr: trimmed, start, end: start + trimmed.length };
+    if (ph) {
+      if (Object.prototype.hasOwnProperty.call(fragmentSpecs, ph.expr)) {
+        if (ph.start > last) pieces.push({ kind: 'text', raw: raw.slice(last, ph.start) });
+        pieces.push({ kind: 'fragment', expr: ph.expr });
+        last = ph.end;
+      }
+      i = ph.end;
+      continue;
     }
+    i += 1;
   }
-  return null;
+  if (last < raw.length) pieces.push({ kind: 'text', raw: raw.slice(last) });
+  return pieces;
 }
 
 function buildPlanTree(source, options) {
   const { interpolate, fragmentSpecs, state } = options;
-  const tokens = tokenizeHtml(source);
-  const root = { type: 'root', children: [] };
-  const stack = [root];
   const flags = {
     hasScriptTag: false,
     hasStyleTag: false,
@@ -647,6 +888,29 @@ function buildPlanTree(source, options) {
     hasSvg: false,
     hasTable: false,
     dynamicAttrName: false,
+    fragmentInNonText: false,
+    malformedInterpolation: false,
+    malformedInterpolationReason: null,
+  };
+  state.flags = flags;
+  const tokens = tokenizeHtml(source, { interpolate, flags });
+  const root = { type: 'root', children: [] };
+  const stack = [root];
+
+  const emitFragment = (top, expr) => {
+    const slotIndex = state.slotCounter;
+    state.slotCounter += 1;
+    state.slots.push({ slotIndex, expr, kind: 'fragment', attrName: null, m0Index: null });
+    top.children.push({ type: 'fragment-slot', expr, slotIndex, fragmentMap: fragmentSpecs });
+  };
+
+  const markNonTextFragments = (parts) => {
+    if (!fragmentSpecs || !parts) return;
+    for (const part of parts) {
+      if (part.type === 'slot' && Object.prototype.hasOwnProperty.call(fragmentSpecs, part.expr)) {
+        flags.fragmentInNonText = true;
+      }
+    }
   };
 
   const pushTextNodes = (raw, rawTag) => {
@@ -658,17 +922,26 @@ function buildPlanTree(source, options) {
       top.children.push({ type: 'text', parts: rawTextStatic(raw, rawTag) });
       return;
     }
-    if (interpolate && fragmentSpecs) {
-      const sp = singlePlaceholderOf(raw);
-      if (sp && Object.prototype.hasOwnProperty.call(fragmentSpecs, sp.expr)) {
-        const pre = raw.slice(0, sp.start);
-        const post = raw.slice(sp.end);
-        if (pre) top.children.push({ type: 'text', parts: [makeStaticPart(decodeHtmlEntities(pre))] });
-        const slotIndex = state.slotCounter;
-        state.slotCounter += 1;
-        state.slots.push({ slotIndex, expr: sp.expr, kind: 'fragment', attrName: null, m0Index: null });
-        top.children.push({ type: 'fragment-slot', expr: sp.expr, slotIndex, fragmentMap: fragmentSpecs });
-        if (post) top.children.push({ type: 'text', parts: [makeStaticPart(decodeHtmlEntities(post))] });
+    if (interpolate && fragmentSpecs && Object.keys(fragmentSpecs).length) {
+      const pieces = scanFragmentPieces(raw, fragmentSpecs);
+      let hasFragment = false;
+      for (const piece of pieces) {
+        if (piece.kind === 'fragment') {
+          hasFragment = true;
+          break;
+        }
+      }
+      if (hasFragment) {
+        for (const piece of pieces) {
+          if (piece.kind === 'fragment') {
+            emitFragment(top, piece.expr);
+          } else {
+            top.children.push({
+              type: 'text',
+              parts: compileParts(piece.raw, interpolate, state, { kind: 'text', attrName: null }),
+            });
+          }
+        }
         return;
       }
     }
@@ -711,17 +984,20 @@ function buildPlanTree(source, options) {
           classParts = rawAttr.hasValue
             ? compileParts(rawAttr.value, interpolate, state, { kind: 'class', attrName: null })
             : [makeStaticPart('')];
+          markNonTextFragments(classParts);
           continue;
         }
         if (nameLower === 'style') {
           styleParts = rawAttr.hasValue
             ? compileParts(rawAttr.value, interpolate, state, { kind: 'style', attrName: null })
             : [makeStaticPart('')];
+          markNonTextFragments(styleParts);
           continue;
         }
         const parts = rawAttr.hasValue
           ? compileParts(rawAttr.value, interpolate, state, { kind: 'attr', attrName: nameLower })
           : [makeStaticPart('')];
+        markNonTextFragments(parts);
         attrs.push({ name: nameLower, parts, hasValue: rawAttr.hasValue });
       }
 
@@ -767,11 +1043,75 @@ function ineligibleReasonOfFlags(flags) {
   if (flags.hasSvg) return 'svg-subtree';
   if (flags.hasTable) return 'table-markup';
   if (flags.dynamicAttrName) return 'dynamic-attr-name';
+  if (flags.fragmentInNonText) return 'fragment-in-non-text';
+  if (flags.malformedInterpolation) return 'malformed-interpolation';
   return null;
 }
 
 // ---------------------------------------------------------------------------
 // rendering helpers used by both concrete parseHtml and reconcile
+
+function stripJsComments(raw) {
+  const s = String(raw);
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < s.length) {
+        out += s[i];
+        if (s[i] === '\\') {
+          if (i + 1 < s.length) out += s[i + 1];
+          i += 2;
+          continue;
+        }
+        if (s[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '/') {
+      i += 2;
+      while (i < s.length) {
+        const c = s.charCodeAt(i);
+        if (c === 10 || c === 13) break;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '*') {
+      const close = s.indexOf('*/', i + 2);
+      if (close === -1) return null;
+      i = close + 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function pathLookup(data, path) {
+  if (data == null) return { ok: false, value: undefined };
+  if (SIMPLE_PATH_RE.test(path)) {
+    const segs = path.split('.');
+    let cur = data;
+    for (const seg of segs) {
+      if (cur == null || !(typeof cur === 'object' || typeof cur === 'function') || !(seg in cur)) {
+        return { ok: false, value: undefined };
+      }
+      cur = cur[seg];
+    }
+    return { ok: true, value: cur };
+  }
+  return { ok: false, value: undefined };
+}
 
 function resolveValueFromData(data, part) {
   if (data == null) throw new Error(`resolveSlotValue: missing slot data for expression "${part.expr}"`);
@@ -782,23 +1122,21 @@ function resolveValueFromData(data, part) {
   }
   if (data instanceof Map) {
     if (data.has(part.expr)) return data.get(part.expr);
+    const strippedKey = stripJsComments(part.expr);
+    if (strippedKey !== null && data.has(strippedKey.trim())) return data.get(strippedKey.trim());
     throw new Error(`resolveSlotValue: Map slotData missing expression "${part.expr}"`);
   }
   if (typeof data === 'object' || typeof data === 'function') {
     if (Object.prototype.hasOwnProperty.call(data, part.expr)) return data[part.expr];
     if (part.m0Index != null && Object.prototype.hasOwnProperty.call(data, part.expr)) return data[part.expr];
-    if (SIMPLE_PATH_RE.test(part.expr)) {
-      const segs = part.expr.split('.');
-      let cur = data;
-      let ok = true;
-      for (const seg of segs) {
-        if (cur == null || !(typeof cur === 'object' || typeof cur === 'function') || !(seg in cur)) {
-          ok = false;
-          break;
-        }
-        cur = cur[seg];
-      }
-      if (ok) return cur;
+    const direct = pathLookup(data, part.expr.trim());
+    if (direct.ok) return direct.value;
+    const stripped = stripJsComments(part.expr);
+    if (stripped !== null) {
+      const normalized = stripped.trim();
+      if (normalized !== part.expr && Object.prototype.hasOwnProperty.call(data, normalized)) return data[normalized];
+      const viaStripped = pathLookup(data, normalized);
+      if (viaStripped.ok) return viaStripped.value;
     }
   }
   throw new Error(`resolveSlotValue: missing slot data for expression "${part.expr}"`);
@@ -943,6 +1281,9 @@ function normalizeFragmentSpecs(fragmentsInput) {
 //     placeholder expression to { itemTemplate, key? }. `key` is a property path,
 //     an array of property paths, or `(item, index) => key`; when omitted the item root's
 //     data-key/id attribute is used and then stable positional slots (`pos:<index>`).
+// Registered fragment placeholders are split at placeholder boundaries even when
+// mixed with static text, other slots, adjacent fragment placeholders or comments.
+// Malformed/suspicious interpolation is flagged fastEligible=false for fullReplace.
 // Returned plan records expose shapeKey/componentShapeKey/tagShapeKey, slots, flags,
 // fastEligible/ineligibleReason and the parsed root plan (no DOM side effects).
 export function parseTemplate(input) {
