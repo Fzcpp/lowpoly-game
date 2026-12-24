@@ -136,6 +136,10 @@ export function renderMarkdownReport(report) {
   lines.push('- **`bridge-over-dom-adapter`（原生 DOM 存储适配器臂）**：桥接守卫、事件注册表与 `dispatchEventW3C`、innerHTML 拦截桥跑在**同一套源码**上，但底层存储是包装了原生 DOM 属性的 UINode 适配器；`getBoundingClientRect`、原生 `MutationObserver`、innerHTML 回退解析与 DOM 序列化真值来自**原生 DOM**。');
   lines.push('  - **边界红线**：该臂只能证明「桥守卫 / 事件监听注册与三阶段包装 / innerHTML reconcile 桥在原生 DOM 存储之上未破坏语义」，**绝不把它当成自研 HTML 解析器、自研序列化器或脱离原生 DOM 的全栈等价证明**。');
   lines.push('');
+  lines.push('### 2.1 coalesce 覆盖边界（harness 编排 vs 桥合并函数）');
+  lines.push('');
+  lines.push(`> **诚实披露**：${report.coverageBoundary.coalesceHarnessOrchestrationDisclosure || '未提供 coalesce 边界披露'}`);
+  lines.push('');
 
   lines.push('## 3. 运行环境与纪律核验');
   lines.push('');
@@ -191,10 +195,31 @@ export function renderMarkdownReport(report) {
       lines.push('### ' + f.id + ' · ' + f.title + '（' + f.severity + '）');
       lines.push('');
       lines.push('- **受影响用例（' + f.affectedCaseIds.length + '）**：' + f.affectedCaseIds.map((id) => '`' + id + '`').join('、'));
+      lines.push('- **受影响臂（由当次真实 mismatch 计算）**：' + f.affectedArmModes.map((a) => '`' + a + '`').join('、'));
+      if (f.caseIdsByArm) {
+        for (const arm of f.affectedArmModes) {
+          lines.push('- **臂 `' + arm + '` 实际失败用例**：' + (f.caseIdsByArm[arm] || []).map((id) => '`' + id + '`').join('、'));
+        }
+      }
+      if (f.affectedPairs && f.affectedPairs.length) {
+        lines.push('- **实际失败（臂 × 用例）对**：' + f.affectedPairs.map((p) => '`' + p + '`').join('、'));
+      }
       lines.push('- **建议修改位置**：' + f.location);
       lines.push('- **根因分析**：' + f.rootCause);
       lines.push('- **建议修复方案**：' + f.suggestedFix);
       lines.push('');
+      if (Array.isArray(f.residualBreakdown) && f.residualBreakdown.length) {
+        lines.push('残差组逐条（臂 × 用例）真实表现：');
+        lines.push('');
+        lines.push('| 臂 | 用例 | 首条 diff（路径 / Chrome / 桥） | Chrome outerHTML | 桥 outerHTML |');
+        lines.push('|---|---|---|---|---|');
+        for (const rb of f.residualBreakdown) {
+          const d0 = rb.firstDiffs && rb.firstDiffs[0] ? rb.firstDiffs[0] : null;
+          const dStr = d0 ? (d0.path + '：' + shortVal(d0.expected, 60) + ' vs ' + shortVal(d0.actual, 60)) : '—';
+          lines.push('| `' + rb.armMode + '` | `' + rb.caseId + '` | ' + dStr.replace(/\|/g, '/') + ' | `' + shortVal(rb.chromeOuterHtml, 120) + '` | `' + shortVal(rb.bridgeOuterHtml, 120) + '` |');
+        }
+        lines.push('');
+      }
       for (const ex of f.reproExamples.slice(0, 1)) {
         lines.push('**精确复现示例**：`' + ex.caseId + '` — ' + ex.title + '（armMode=`' + ex.armMode + '`）');
         lines.push('');

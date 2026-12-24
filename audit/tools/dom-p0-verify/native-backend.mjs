@@ -314,12 +314,22 @@ export function createNativeBackend(deps = {}) {
         classTokens: el.classList ? Array.from(el.classList) : [],
       };
     },
-    applyAttrDiff(ctx, el, attrs) {
+    applyAttrDiff(_ctx, el, attrs) {
+      const prev = {};
+      for (const k of Object.keys(attrs)) {
+        const v = el.getAttribute(k.toLowerCase());
+        prev[k.toLowerCase()] = v === null ? null : String(v);
+      }
       for (const k of Object.keys(attrs)) {
         if (attrs[k] === null || attrs[k] === undefined) el.removeAttribute(k);
         else el.setAttribute(k, String(attrs[k]));
       }
-      return { appliedKeys: Object.keys(attrs).sort() };
+      const changedAttributes = Object.keys(attrs).map((k) => k.toLowerCase()).filter((k) => {
+        const after = el.getAttribute(k);
+        const prevVal = prev[k] === undefined ? null : prev[k];
+        return prevVal !== after;
+      }).sort();
+      return { changedAttributes: Array.from(new Set(changedAttributes)) };
     },
   };
 }

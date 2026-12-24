@@ -7,8 +7,8 @@
 | 指标 | 结果 |
 |---|---:|
 | 独立 P0 用例总数（要求 ≥80） | **146** |
-| `pure-js-bridge-core` 通过数 / 通过率（`bridgeCoreP0PassRate`） | **120/146（82.19%）** |
-| `bridge-over-dom-adapter` 通过数 / 通过率 | **124/146（84.93%）** |
+| `pure-js-bridge-core` 通过数 / 通过率（`bridgeCoreP0PassRate`） | **117/146（80.14%）** |
+| `bridge-over-dom-adapter` 通过数 / 通过率 | **121/146（82.88%）** |
 | 原生 Chrome 臂重跑 2 次 trace 完全一致（确定性自检） | **PASS** |
 | `pure-js-bridge-core` 本机重跑 2 次一致 | **PASS** |
 | `bridge-over-dom-adapter` 重跑 2 次一致 | **PASS** |
@@ -28,6 +28,10 @@ MO 是本轮差异的重要来源之一，必须分层看：
 - **`bridge-over-dom-adapter`（原生 DOM 存储适配器臂）**：桥接守卫、事件注册表与 `dispatchEventW3C`、innerHTML 拦截桥跑在**同一套源码**上，但底层存储是包装了原生 DOM 属性的 UINode 适配器；`getBoundingClientRect`、原生 `MutationObserver`、innerHTML 回退解析与 DOM 序列化真值来自**原生 DOM**。
   - **边界红线**：该臂只能证明「桥守卫 / 事件监听注册与三阶段包装 / innerHTML reconcile 桥在原生 DOM 存储之上未破坏语义」，**绝不把它当成自研 HTML 解析器、自研序列化器或脱离原生 DOM 的全栈等价证明**。
 
+### 2.1 coalesce 覆盖边界（harness 编排 vs 桥合并函数）
+
+> **诚实披露**：【coalesce 覆盖边界诚实披露】8 个 coal-* 用例中的同帧写队列与屏障触发时机由 harness 在桥宿主适配层编排（非桥内部原生调度器自主批处理）：harness 收到 {coalesce:true} 写入时先推入 harness 自有的 ctx.coalesceQueue（此时未调用桥的 innerHTML 拦截器）；仅在显式 flushCoalescer / barrierFlush 步骤时才调用一次桥 innerhtml-bridge.mjs 导出的纯函数 coalesceSameFrameWrites 做按目标合并（保留每个目标最后一次写入）后逐条走 innerHTML 拦截器写回；查询（textContent/innerHTML/query）、几何（getBoundingClientRect）与事件（dispatchEvent）屏障由 harness 的 flushCoalesceBefore* 函数按作用域重叠判断触发（屏障命中时逐条 applyCoalesced 写回、不经合并压缩）。原生 Chrome 臂不识别 {coalesce:true}，而是立即按步骤顺序执行原生 innerHTML 写入，作为「最终可观察终态基准」。因此 8 个 coal-* 用例验证的是：harness 屏障编排 + 桥 coalesceSameFrameWrites 纯合并函数的结果与 Chrome 顺序执行终态的一致性；它们不构成「桥 innerHTML 自研同帧调度器与 Chrome 同帧语义 100% 等价」的证明。
+
 ## 3. 运行环境与纪律核验
 
 - 远端环境：`tencent-cloud audit-tencent (Linux x86_64)`；Chromium 可执行文件：`/opt/audit-runner-tools/ms-playwright/chromium-1187/chrome-linux/chrome`；Playwright：`1.55.0`。
@@ -41,7 +45,7 @@ MO 是本轮差异的重要来源之一，必须分层看：
 | 覆盖类别 | 用例数 | pure-js-bridge-core 通过 | bridge-over-dom-adapter 通过 |
 |---|---:|---:|---:|
 | dataset 与 data-* 属性同步（`dataset`） | 16 | 14/16 | 14/16 |
-| classList / class token 语义（`classlist`） | 18 | 11/18 | 12/18 |
+| classList / class token 语义（`classlist`） | 18 | 8/18 | 9/18 |
 | setAttribute / removeAttribute 守卫（`attributes`） | 18 | 13/18 | 14/18 |
 | innerHTML 解析 / 实体 / 序列化（`innerhtml`） | 30 | 24/30 | 25/30 |
 | 同帧多次写入 coalesce 与屏障（`coalesce`） | 8 | 8/8 | 8/8 |
@@ -59,35 +63,36 @@ MO 是本轮差异的重要来源之一，必须分层看：
 
 ## 6. 发现的差异与缺陷清单（如实记录，未修改 `src/dom-bridge/`）
 
-下面按已核实的根因聚类列出全部差异（共 **48** 条「用例 × armMode」mismatch 记录，归为 **16** 个根因/分组条目）。所有 `src/dom-bridge/` 源码均保持只读未改。
+下面按已核实的根因聚类列出全部差异（共 **54** 条「用例 × armMode」mismatch 记录，归为 **13** 个根因/分组条目）。所有 `src/dom-bridge/` 源码均保持只读未改。
 
 ### 6.1 根因总索引
 
 | 编号 | 严重度 | 受影响臂 | 用例数 | 根因概述 | 主要修改位置 |
 |---|---|---|---:|---|---|
-| D-EVENT-01 | P0 | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 1 | AT_TARGET 阶段监听器顺序与 Chromium 140 不一致（capture 组先于 bubble 组） | audit/src/dom-bridge/events.mjs:623-661（invokeOnNode 在 isTargetPhase 时不按 capture 分组）与 :679-683（AT_TARGET 单次调用） |
-| D-EVENT-02 | P0 | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 1 | AT_TARGET capture 监听器调用 stopPropagation() 未阻止同节点 bubble 监听器 | audit/src/dom-bridge/events.mjs:572-577（stopPropagationFn）与 :627-630（节点内循环只检查 immediateStopped） |
-| D-EVENT-03 | P1 | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 2 | dispatchEventW3C 在派发开始时一次性快照所有节点监听列表，漏触发「祖先在冒泡/捕获途中新注册的监听器」 | audit/src/dom-bridge/events.mjs:614-621（`snapshotsByNode` 一次性预快照全部节点）与 :635-636（`meta.addedSeq > state.startSeq` 全局跳过） |
-| D-DS-01 | P1 | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 1 | dataset Proxy 未校验属性名合法性：非法键名（含连字符 / data- 前缀）静默写入而 Chrome 抛 SyntaxError | audit/src/dom-bridge/value-guards.mjs:1262-1283（createDataset `toAttrKey` 与 `set` trap） |
-| D-ATTR-01 | P2（设计取舍，需 M2 门口径裁决） | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 8 | 同值短路跳过 W3C MutationObserver 属性记录（与 Chrome MO 批次不一致） | audit/src/dom-bridge/value-guards.mjs:855-883（setAttributeGuarded 同值早退）、:1347-1359（createGuardedClassList guard 集合相等早退）及 innerhtml-bridge.mjs textContent 同值早退 |
-| D-ATTR-02 | P1 | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 2 | 布尔属性 `disabled` 写入值被硬编码覆写为 "disabled"，与 Chrome 保留原字符串不符 | audit/src/dom-bridge/value-guards.mjs:720-725（applyAttributeValue `disabled` 分支） |
-| D-CL-01 | P2（宿主类模型设计差异） | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 3 | setAttribute("class", ...) 与 className setter 覆写 class 属性原文（空白与重复 token 被压平），与 Chrome DOM 属性语义不同 | audit/src/dom-bridge/value-guards.mjs:861-872（setAttributeGuarded class 分支）与 :962（`delete node.attrs.class`） |
-| D-HTML-01 | P1 | `pure-js-bridge-core` | 1 | innerHTML 标记路径未做 HTML 输入流换行归一化（\r\n 与 \r 保留为字面回车） | audit/src/reconcile/skeleton.mjs:494 tokenizeHtml（未做 \\r\\n→\\n 预处理）与 innerhtml-bridge.mjs:128-145 classifyPlainStringFastPath（仅纯文本快路径归一化了 \\r） |
-| D-HTML-02 | P2 | `pure-js-bridge-core` | 2 | innerHTML 结构化路径（parseTemplate/planReconcile）丢弃 HTML 注释节点 `<!--...-->` | audit/src/reconcile/skeleton.mjs:958（`if (tok.type === \'comment\' // tok.type === \'decl\') continue;`）与 innerhtml-bridge.mjs:2439（仅 textOnly/emptyClear 短路，含注释的 markup 进入 reconcile） |
-| D-HTML-03 | P2（宿主 UINode 已知性能优化，与 Chrome DOM 不同） | `pure-js-bridge-core` | 2 | textContent 同值赋值后 Text 节点身份保留与 Chrome 不一致（UINode 性能短路设计） | 宿主 UINode `textContent` setter（typora `tree.js:4339-4342` 同值早退契约，及 docs/05 §8.3 明确保留的同值短路规则） |
-| D-HTML-04 | P2（复杂 HTML5 树构建边界） | `pure-js-bridge-core` | 1 | innerHTML HTML5 树构建边界（`<p>` 遇块级闭合后空 `<p></p>` 恢复 / HTML 注释 / `<tr><td>` 插入模式细节）与纯 JS 简化片段解析或模板树构建不完全一致 | audit/src/dom-bridge/innerhtml-bridge.mjs 回退片段解析路径（纯 JS 简化 HTML 片段解析器）与 `src/reconcile/skeleton.mjs` `buildPlanTree` close 标签处理 |
-| D-OTHER-01 | 待评估 | `pure-js-bridge-core` | 1 | 其他差异分组（pure-js-bridge-core/classlist/true）：classlist 类共 1 个用例 | src/dom-bridge/ 或桥宿主适配层（见首条 diff 路径） |
-| D-OTHER-02 | 待评估 | `bridge-over-dom-adapter` | 1 | 其他差异分组（bridge-over-dom-adapter/classlist/true）：classlist 类共 1 个用例 | bridge-over-dom-adapter 的宿主 DOM 存储适配层 / 桥守卫层 |
-| D-OTHER-03 | 待评估 | `pure-js-bridge-core` | 1 | 其他差异分组（pure-js-bridge-core/attributes/true）：attributes 类共 1 个用例 | src/dom-bridge/ 或桥宿主适配层（见首条 diff 路径） |
-| D-OTHER-04 | 待评估 | `bridge-over-dom-adapter` | 1 | 其他差异分组（bridge-over-dom-adapter/attributes/true）：attributes 类共 1 个用例 | bridge-over-dom-adapter 的宿主 DOM 存储适配层 / 桥守卫层 |
-| D-OTHER-05 | 待评估 | `bridge-over-dom-adapter` | 5 | 其他差异分组（bridge-over-dom-adapter/innerhtml/false）：innerhtml 类共 5 个用例 | bridge-over-dom-adapter 的宿主 DOM 存储适配层 / 桥守卫层 |
+| D-EVENT-01 | P0 | `pure-js-bridge-core`, `bridge-over-dom-adapter` | 1 | AT_TARGET 阶段监听器顺序与 Chromium 140 不一致（capture 组先于 bubble 组） | audit/src/dom-bridge/events.mjs:623-661（invokeOnNode 在 isTargetPhase 时不按 capture 分组）与 :679-683（AT_TARGET 单次调用） |
+| D-EVENT-02 | P0 | `pure-js-bridge-core`, `bridge-over-dom-adapter` | 1 | AT_TARGET capture 监听器调用 stopPropagation() 未阻止同节点 bubble 监听器 | audit/src/dom-bridge/events.mjs:572-577（stopPropagationFn）与 :627-630（节点内循环只检查 immediateStopped） |
+| D-EVENT-03 | P1 | `pure-js-bridge-core`, `bridge-over-dom-adapter` | 2 | dispatchEventW3C 一次性快照所有节点监听列表，漏触发「派发途中向尚未到达的祖先/目标新注册的监听器」 | audit/src/dom-bridge/events.mjs:614-621（`snapshotsByNode` 一次性预快照全部节点）与 :635-636（`meta.addedSeq > state.startSeq` 全局跳过） |
+| D-DS-01 | P1 | `pure-js-bridge-core`, `bridge-over-dom-adapter` | 1 | dataset Proxy 未校验属性名合法性：非法键名（含连字符 / data- 前缀）静默写入而 Chrome 抛 SyntaxError | audit/src/dom-bridge/value-guards.mjs:1262-1283（createDataset `toAttrKey` 与 `set` trap） |
+| D-CL-02 | P1 | `pure-js-bridge-core`, `bridge-over-dom-adapter` | 3 | createGuardedClassList 对非法 token（空串 / 含空格）不抛 DOMException、不保证原子性且 toggle 返回值语义不符 | audit/src/dom-bridge/value-guards.mjs:1362-1384（createGuardedClassList 的 `add` / `remove` / `toggle` 实现） |
+| D-ATTR-01 | P2（设计取舍，需 M2 门口径裁决） | `pure-js-bridge-core`, `bridge-over-dom-adapter` | 10 | 同值短路跳过 W3C MutationObserver 属性记录（与 Chrome MO 批次计数不一致） | audit/src/dom-bridge/value-guards.mjs:855-883（setAttributeGuarded 同值早退）、:1347-1359（createGuardedClassList 集合相等早退）、applyAttributeDiff 复用同值早退 |
+| D-ATTR-02 | P1 | `pure-js-bridge-core`, `bridge-over-dom-adapter` | 2 | 布尔属性 `disabled` 写入值被硬编码覆写为 "disabled"，与 Chrome 保留原字符串不符 | audit/src/dom-bridge/value-guards.mjs:720-725（applyAttributeValue `disabled` 分支） |
+| D-CL-01 | P2（宿主类模型设计差异） | `pure-js-bridge-core`, `bridge-over-dom-adapter` | 3 | setAttribute("class", ...) 与 className setter 把 class 压平为去重 token 序列，丢失原始字符串空白/重复项/顺序语义 | audit/src/dom-bridge/value-guards.mjs:861-872（setAttributeGuarded class 分支）与 :962（`delete node.attrs.class`） |
+| D-HTML-01 | P1 | `pure-js-bridge-core`, `bridge-over-dom-adapter` | 1 | innerHTML 进入 parseTemplate/tokenizeHtml 路径时未做 HTML 输入流换行归一化（\r\n 与 \r 原样保留） | audit/src/reconcile/skeleton.mjs:494 `tokenizeHtml` / `parseTemplate`（未做 \r\n→\n 预处理）与 innerhtml-bridge.mjs:128-145 `classifyPlainStringFastPath`（仅 textOnly 纯文本快路径做了换行归一） |
+| D-HTML-02 | P2 | `pure-js-bridge-core`, `bridge-over-dom-adapter` | 2 | parseTemplate/buildPlanTree 丢弃 HTML 注释节点导致 innerHTML reconcile 结果丢失 <!--...--> 且残留双空白拼接 | audit/src/reconcile/skeleton.mjs:958 `buildPlanTree`（`if (tok.type === 'comment' // tok.type === 'decl') continue;`）与 innerhtml-bridge.mjs `writeInnerHTML` 把含注释静态串送入 `parseTemplate` |
+| D-HTML-04 | P2 | `pure-js-bridge-core`, `bridge-over-dom-adapter` | 1 | innerHTML reconcile 树构建（parseTemplate/buildPlanTree）缺失 HTML5「in body」游离闭合标签恢复规则（游离 </p> 未生成末尾空 <p></p>） | audit/src/reconcile/skeleton.mjs `buildPlanTree` close 标签栈匹配逻辑（约 :1036-1043：只在栈内查找同名开启标签，找不到即忽略） |
+| D-HTML-03 | P2（宿主 UINode 已知性能优化，与 Chrome DOM 不同） | `pure-js-bridge-core` | 2 | textContent 同值赋值后 Text 节点身份保留（UINode 同值短路设计）与 Chrome DOM 替换文本节点行为不同 | 宿主 UINode `textContent` setter 同值早退契约（typora tree.js:4339-4342 及 docs/05 §8.3 明确保留的同值短路）与 innerhtml-bridge textOnly 同值 noop |
+| D-HTML-05 | P2（DOM 存储适配层交互差异） | `bridge-over-dom-adapter` | 1 | innerHTML 拦截器直接写 style._values 再经 CSSOM 重序列化时给 url() 值额外加上引号（bridge-over-dom-adapter 存储适配层交互） | innerhtml-bridge.mjs applyVirtualPlanOps/updateAttr → setAttributeGuarded（attrs.style 保存原字符串）+ 桥材料化对 target.style._values 写入与宿主 DOM CSSOM setProperty 同步的组合路径 |
 
 ### D-EVENT-01 · AT_TARGET 阶段监听器顺序与 Chromium 140 不一致（capture 组先于 bubble 组）（P0）
 
 - **受影响用例（1）**：`ev-002`
+- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`、`bridge-over-dom-adapter`
+- **臂 `pure-js-bridge-core` 实际失败用例**：`ev-002`
+- **臂 `bridge-over-dom-adapter` 实际失败用例**：`ev-002`
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::ev-002`、`pure-js-bridge-core::ev-002`
 - **建议修改位置**：audit/src/dom-bridge/events.mjs:623-661（invokeOnNode 在 isTargetPhase 时不按 capture 分组）与 :679-683（AT_TARGET 单次调用）
-- **根因分析**：events.mjs 在 AT_TARGET 阶段把 capture 与 bubble 监听器放在同一轮循环按注册顺序依次触发（代码注释明确假设「现代 DOM 规范在 target 处两者按注册顺序触发」）。但在腾讯云 Chromium 140 实测中，无论通过 `dispatchEvent(new Event())`、`dispatchEvent(new MouseEvent())` 还是 `element.click()`，target 节点上 **capture 监听器全部先执行（保持 capture 内部注册序），随后 bubble 监听器才执行（保持 bubble 内部注册序）**（例：`b1, c1, b2, c2` 注册，Chrome 触发顺序 `c1, c2, b1, b2`，events.mjs 触发 `b1, c1, b2, c2`）。注：这与 docs/05 §6.2.1 文字表述存在冲突，属于 docs/05 设计假设与 Chromium 140 实际行为不一致 + events.mjs 按该假设实现，需要上游裁决（M2 硬门以 Chrome 为 Oracle 则需对齐 Chrome）。
-- **建议修复方案**：若确认 M2 门以 Chrome 为 Oracle：在 `dispatchEventW3C` 的 AT_TARGET 阶段分两轮调用 `invokeOnNode(target, AT_TARGET, wantCapture)`（第一轮只跑 `meta.capture===true`，第二轮跑 `meta.capture===false`，保留同节点 stopImmediatePropagation/stopPropagation 语义），或先与 Chief 对齐 docs/05 §6.2.1 规范文档后统一修订。
+- **根因分析**：events.mjs 在 AT_TARGET 阶段把 capture 与 bubble 监听器放在同一轮循环按注册顺序依次触发。但在腾讯云 Chromium 140 实测中，无论通过 `dispatchEvent(new Event())`、`dispatchEvent(new MouseEvent())` 还是 `element.click()`，target 节点上 **capture 监听器全部先执行（保持 capture 内部注册序），随后 bubble 监听器才执行（保持 bubble 内部注册序）**（例：`b1, c1, b2, c2` 注册，Chrome 触发顺序 `c1, c2, b1, b2`，events.mjs 触发 `b1, c1, b2, c2`）。注：这与 docs/05 §6.2.1 文字表述（“按注册顺序一起触发”）存在冲突，M2 门以 Chrome 为 Oracle 时需对齐 Chrome 并同步修订文档。
+- **建议修复方案**：在 `dispatchEventW3C` 的 AT_TARGET 阶段分两轮调用 `invokeOnNode`（第一轮只跑 `meta.capture===true`，第二轮跑 `meta.capture===false`，保留 stopPropagation / stopImmediatePropagation 语义），并与 Chief 对齐 docs/05 §6.2.1 文档。
 
 **精确复现示例**：`ev-002` — AT_TARGET 阶段 capture 监听器先于 bubble 监听器（即使后注册）（armMode=`pure-js-bridge-core`）
 
@@ -194,9 +199,13 @@ MO 是本轮差异的重要来源之一，必须分层看：
 ### D-EVENT-02 · AT_TARGET capture 监听器调用 stopPropagation() 未阻止同节点 bubble 监听器（P0）
 
 - **受影响用例（1）**：`ev-004`
+- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`、`bridge-over-dom-adapter`
+- **臂 `pure-js-bridge-core` 实际失败用例**：`ev-004`
+- **臂 `bridge-over-dom-adapter` 实际失败用例**：`ev-004`
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::ev-004`、`pure-js-bridge-core::ev-004`
 - **建议修改位置**：audit/src/dom-bridge/events.mjs:572-577（stopPropagationFn）与 :627-630（节点内循环只检查 immediateStopped）
-- **根因分析**：与 Chromium 140 实测一致：在 target 节点的 capture 监听器中调用 `stopPropagation()`（而非 `stopImmediatePropagation()`），会阻止传播到祖先冒泡阶段，同时**也会阻止目标节点上非捕获（bubble）监听器的执行**（因为 Chrome 内部 AT_TARGET 分「捕获监听子阶段」与「冒泡监听子阶段」，子阶段边界检查 stop propagation flag）。而 events.mjs 在 AT_TARGET 单轮循环中只检查 `state.immediateStopped`，因此 `stopPropagation()` 后同 target 的 bubble 监听器仍然触发（本例 Chrome 只触发 `p-cap` 与 `c-cap-stop` 共 2 条事件，桥触发了 4 条）。
-- **建议修复方案**：将 AT_TARGET 拆为捕获/冒泡两个子循环时，在子循环边界检查 `state.propagationStopped`（捕获子循环内 `stopPropagation` 不阻断同节点其余 capture 监听器，但阻断进入目标 bubble 子阶段与后续祖先冒泡；bubble 子循环内 `stopPropagation` 不阻断同节点后续 bubble 监听器，但阻断祖先冒泡）。这与 D-EVENT-01 可同一次修复。
+- **根因分析**：Chromium 140 实测：在 target 节点的 capture 监听器中调用 `stopPropagation()`，会阻止传播到祖先冒泡阶段，同时**也会阻止目标节点上非捕获（bubble）监听器的执行**（Chrome 内部 AT_TARGET 分「捕获监听子阶段」与「冒泡监听子阶段」，子阶段边界检查 stop propagation flag）。而 events.mjs 在 AT_TARGET 单轮循环中只检查 `state.immediateStopped`，因此 `stopPropagation()` 后同 target 的 bubble 监听器仍触发（Chrome 2 条事件 vs 桥 4 条事件）。
+- **建议修复方案**：AT_TARGET 拆为捕获/冒泡两个子循环，在子循环边界检查 `state.propagationStopped`（同子循环内只被 `immediateStopped` 中断），与 D-EVENT-01 可同一次修复。
 
 **精确复现示例**：`ev-004` — AT_TARGET capture 监听器 stopPropagation 阻止同节点 bubble 监听（Chrome 行为）（armMode=`pure-js-bridge-core`）
 
@@ -332,20 +341,24 @@ MO 是本轮差异的重要来源之一，必须分层看：
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
 | `$.events.length` | `2` | `4` |
-| `$.events[2]` | `undefined` | `{"type":"u","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0/span0","eventPhase":2,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"c-bub…` |
-| `$.events[3]` | `undefined` | `{"type":"u","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0/span0","eventPhase":2,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"c-bub…` |
+| `$.events[2]` | `undefined` | `{"type":"u","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0/span0","eventPhase":2,"bubbles":true,"cancelable":true,"defaultPrevented":false,"cancelBubble"…` |
+| `$.events[3]` | `undefined` | `{"type":"u","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0/span0","eventPhase":2,"bubbles":true,"cancelable":true,"defaultPrevented":false,"cancelBubble"…` |
 
 - Chrome 事件轨迹：`["p-cap:u@1(dP=false)","c-cap-stop:u@2(dP=false)"]`
 - 桥接事件轨迹：`["p-cap:u@1(dP=false)","c-cap-stop:u@2(dP=false)","c-bub1:u@2(dP=false)","c-bub2:u@2(dP=false)"]`
 - Chrome outerHTML：`<div><div><div><span></span></div></div></div>`
 - 桥 outerHTML：`<div><div><div><span></span></div></div></div>`
 
-### D-EVENT-03 · dispatchEventW3C 在派发开始时一次性快照所有节点监听列表，漏触发「祖先在冒泡/捕获途中新注册的监听器」（P1）
+### D-EVENT-03 · dispatchEventW3C 一次性快照所有节点监听列表，漏触发「派发途中向尚未到达的祖先/目标新注册的监听器」（P1）
 
 - **受影响用例（2）**：`ev-024`、`ev-025`
+- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`、`bridge-over-dom-adapter`
+- **臂 `pure-js-bridge-core` 实际失败用例**：`ev-024`、`ev-025`
+- **臂 `bridge-over-dom-adapter` 实际失败用例**：`ev-024`、`ev-025`
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::ev-024`、`bridge-over-dom-adapter::ev-025`、`pure-js-bridge-core::ev-024`、`pure-js-bridge-core::ev-025`
 - **建议修改位置**：audit/src/dom-bridge/events.mjs:614-621（`snapshotsByNode` 一次性预快照全部节点）与 :635-636（`meta.addedSeq > state.startSeq` 全局跳过）
-- **根因分析**：DOM 规范中「added during dispatch 不触发」只针对**当前节点已开始处理其监听器列表之后**新增的监听器；对尚未到达的祖先节点（如 target bubble 监听器执行时向祖先 `p` 添加 bubble 监听器），Chrome 在随后冒泡到 `p` 时会触发该新监听器；同理祖先 capture 阶段向 target 添加的监听器在到达 target 时也会触发（已在 Chromium 140 实测确认：`ev-024` Chrome 输出 `[c-first, p-existing, p-added-in-bubble]`）。events.mjs 在 dispatch 开始一次性快照所有 path 节点，并用全局 `startSeq` 过滤 `addedSeq > startSeq`，导致这些合法的新监听器被漏掉。
-- **建议修复方案**：改为**在到达每个节点、即将调用 `invokeOnNode` 时**才快照该节点的监听器列表（而不是 dispatch 入口统一快照），并移除基于全局 `startSeq` 的 `addedSeq` 过滤（当前节点内新增监听器的排除由「进入节点时已快照」自然保证）。
+- **根因分析**：DOM 规范中「added during dispatch 不触发」只针对**当前节点已开始处理其监听器列表之后**新增的监听器；对尚未开始处理的祖先节点（如 target bubble 监听器执行时向祖先 `p` 添加 bubble 监听器），Chrome 在随后冒泡到 `p` 时会触发该新监听器；祖先 capture 阶段向 target 添加的监听器在到达 target 时也会触发（Chromium 140 已实测确认）。events.mjs 在 dispatch 入口一次性快照所有 path 节点并用全局 `startSeq` 过滤 `addedSeq > startSeq`，导致漏触发。
+- **建议修复方案**：改为在到达每个节点、即将调用 `invokeOnNode` 时才快照该节点的监听器列表，并移除基于全局 `startSeq` 的 `addedSeq` 过滤。
 
 **精确复现示例**：`ev-024` — 目标处理器中向祖先新增 bubble 监听器：Chrome 在本次冒泡到祖先时执行（捕获快照差异探测）（armMode=`pure-js-bridge-core`）
 
@@ -446,7 +459,7 @@ MO 是本轮差异的重要来源之一，必须分层看：
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
 | `$.events.length` | `3` | `2` |
-| `$.events[2]` | `{"type":"zz","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0","eventPhase":3,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"p-added-in…` | `undefined` |
+| `$.events[2]` | `{"type":"zz","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0","eventPhase":3,"bubbles":true,"cancelable":true,"defaultPrevented":false,"cancelBubble":fals…` | `undefined` |
 
 - Chrome 事件轨迹：`["c-first:zz@2(dP=false)","p-existing:zz@3(dP=false)","p-added-in-bubble:zz@3(dP=false)"]`
 - 桥接事件轨迹：`["c-first:zz@2(dP=false)","p-existing:zz@3(dP=false)"]`
@@ -456,9 +469,13 @@ MO 是本轮差异的重要来源之一，必须分层看：
 ### D-DS-01 · dataset Proxy 未校验属性名合法性：非法键名（含连字符 / data- 前缀）静默写入而 Chrome 抛 SyntaxError（P1）
 
 - **受影响用例（1）**：`ds-011`
+- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`、`bridge-over-dom-adapter`
+- **臂 `pure-js-bridge-core` 实际失败用例**：`ds-011`
+- **臂 `bridge-over-dom-adapter` 实际失败用例**：`ds-011`
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::ds-011`、`pure-js-bridge-core::ds-011`
 - **建议修改位置**：audit/src/dom-bridge/value-guards.mjs:1262-1283（createDataset `toAttrKey` 与 `set` trap）
-- **根因分析**：`ds["foo-bar"] = "1"` 与 `ds["data-foo"] = "2"` 在 Chrome 中抛 `SyntaxError`（`DOMStringMap` 属性名不得包含 `-`（短横线），也不得以 `data-` 开头 —— `("data-foo" in ds)` 在 Chrome 中恒 false）。桥 `createDataset` 的 `toAttrKey` 对任意字符串直接拼接 `data-` + camelToKebab，`set` trap 不抛错直接写入 `attrs["data-foo-bar"]`、`attrs["data-foo"]`，实测 Chrome 最终 DOM 为 `<div></div>`，桥最终 DOM 为 `<div data-foo="2" data-foo-bar="1"></div>`。
-- **建议修复方案**：在 `createDataset` Proxy 的 `set`（以及 `get` 如需严格对齐）trap 增加 `DOMStringMap` 名称校验：`prop` 含 `-`（`\\u002d`）时抛 `SyntaxError` DOMException（注意纯 JS 无全局 DOMException 时构造 `Error` 并设 `name="SyntaxError"`）；在 `toAttrKey` 中注意 `"data-foo"` 以 `data-` 开头本就不合法，不应剥离 `data-` 前缀后映射（现有 `s.startsWith("data-")` 分支会把 `ds["data-foo"]` 映射到 `data-foo` 造成冲突）。
+- **根因分析**：`ds["foo-bar"] = "1"` 与 `ds["data-foo"] = "2"` 在 Chrome 中抛 `SyntaxError`（`DOMStringMap` 属性名不得包含 `-`（短横线），也不得以 `data-` 开头 —— `("data-foo" in ds)` 在 Chrome 中恒 false）。桥 `createDataset` 的 `toAttrKey` 对任意字符串直接拼接 `data-` + camelToKebab，`set` trap 不抛错直接写入 `attrs["data-foo-bar"]`、`attrs["data-foo"]`（实测 Chrome `<div></div>` vs 桥 `<div data-foo="2" data-foo-bar="1"></div>`）。
+- **建议修复方案**：在 `createDataset` Proxy 的 `set` trap 校验 `prop`：含 `-` 或以 `data-` 开头时抛 `SyntaxError`（纯 JS 环境构造 `Error` 并设 `name="SyntaxError"`）；移除 `toAttrKey` 中剥离 `data-` 前缀的分支。
 
 **精确复现示例**：`ds-011` — dataset 非法属性名（含连字符或 data- 前缀）写入抛 SyntaxError 且不产生属性（armMode=`pure-js-bridge-core`）
 
@@ -523,12 +540,95 @@ MO 是本轮差异的重要来源之一，必须分层看：
 - Chrome outerHTML：`<div><div></div></div>`
 - 桥 outerHTML：`<div><div data-foo="2" data-foo-bar="1"></div></div>`
 
-### D-ATTR-01 · 同值短路跳过 W3C MutationObserver 属性记录（与 Chrome MO 批次不一致）（P2（设计取舍，需 M2 门口径裁决））
+### D-CL-02 · createGuardedClassList 对非法 token（空串 / 含空格）不抛 DOMException、不保证原子性且 toggle 返回值语义不符（P1）
 
-- **受影响用例（8）**：`attr-002`、`attr-013`、`attr-016`、`cl-005`、`cl-007`、`cl-013`、`ds-014`、`geo-008`
-- **建议修改位置**：audit/src/dom-bridge/value-guards.mjs:855-883（setAttributeGuarded 同值早退）、:1347-1359（createGuardedClassList guard 集合相等早退）及 innerhtml-bridge.mjs textContent 同值早退
-- **根因分析**：Chrome DOM 规范规定：即便 `setAttribute("title", "same")` 与现有值完全相同、或 `classList.add` 添加已存在的类、或 `innerHTML = html` 写入完全相同的文本，Chrome **仍会**投递对应的 `MutationObserver` `attributes` / `childList` 记录（只是不重算布局/样式）。audit 桥为了性能做了同值短路（`unchangedResult("same-value")`），跳过一切变更通知。`docs/05 §6.3.2` 已明确声明这是有意的性能取舍（因为 9 款游戏 `new MutationObserver` 源码实测为 0），但若 M2 门的 Oracle 包含「MO 回调批次计数」，该取舍会导致 MO 维度对拍不一致。
-- **建议修复方案**：维持引擎内部 dirty/layout 短路不变（保护性能收益）；若 M2 门要求 W3C `MutationObserver` 严格一致，则在桥对外暴露的独立轻量 W3C `MutationObserver` 缓冲里按规范补记同值 `attributes` / `childList` 记录（与 layout/paint dirty 解耦），或在 M2 门口径中明确将 MO 排除在 P0 游戏可观测行为外。另 `cl-012` 附带 MO `oldValue` 类名顺序差异（`c b` vs `b c`）同样来自类集合变更批处理实现。
+- **受影响用例（3）**：`cl-009`、`cl-010`、`cl-011`
+- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`、`bridge-over-dom-adapter`
+- **臂 `pure-js-bridge-core` 实际失败用例**：`cl-009`、`cl-010`、`cl-011`
+- **臂 `bridge-over-dom-adapter` 实际失败用例**：`cl-009`、`cl-010`、`cl-011`
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::cl-009`、`bridge-over-dom-adapter::cl-010`、`bridge-over-dom-adapter::cl-011`、`pure-js-bridge-core::cl-009`、`pure-js-bridge-core::cl-010`、`pure-js-bridge-core::cl-011`
+- **建议修改位置**：audit/src/dom-bridge/value-guards.mjs:1362-1384（createGuardedClassList 的 `add` / `remove` / `toggle` 实现）
+- **根因分析**：W3C DOMTokenList 规范要求：`add`/`remove`/`replace`/`toggle` 收到空串 token 时抛 `SyntaxError`，收到含 HTML 空白的 token 时抛 `InvalidCharacterError`，且在解析所有参数 token 并确认全部合法前**不得修改任何类（原子性）**。实测桥 `createGuardedClassList`（value-guards.mjs:1362-1384）：`add` 对参数做 `String(n||"").trim()` 后用 `/\s/.test(n)` **静默丢弃**含空格的参数，而其余合法参数照常加入 —— 例如 `classList.add("ok1", "a b")` 桥不抛错、直接把 `"ok1"` 加进 `_classes`（Chrome 抛 InvalidCharacterError 且 `ok1` 不被添加）；`toggle("a b")` / `toggle("")` 桥不抛错并返回布尔 `true`（Chrome 抛错且无返回值）。本轮已移除 harness 自带的 `validateTokenOrThrow` 预校验，以上差异均为 `createGuardedClassList` 原样暴露的真实行为。
+- **建议修复方案**：在 `createGuardedClassList` 的 `add`/`remove`/`toggle`/`replace` 入口处先对所有原始参数执行完整 DOMTokenList 校验（`token === ""` 抛 `SyntaxError`，包含 `[\t\n\f\r ]` 任一空白字符抛 `InvalidCharacterError`），校验全部通过后**再一次性**修改 `_classes`（保证抛错时零修改的原子性）。注意 `replace` 同样需先校验 `oldName`/`newName`。
+
+**精确复现示例**：`cl-009` — classList.add 含空格 token 抛 InvalidCharacterError 且不添加任何 token（armMode=`pure-js-bridge-core`）
+
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
+```json
+[
+  {
+    "op": "createElement",
+    "tag": "div",
+    "as": "host",
+    "recordCheckpoint": false
+  },
+  {
+    "op": "appendChild",
+    "targetRef": "$root",
+    "childRef": "host",
+    "recordCheckpoint": false
+  },
+  {
+    "checkpoint": false,
+    "op": "classList",
+    "targetRef": "host",
+    "method": "add",
+    "args": [
+      "ok1",
+      "a b"
+    ]
+  },
+  {
+    "checkpoint": false,
+    "op": "classList",
+    "targetRef": "host",
+    "method": "contains",
+    "args": [
+      "ok1"
+    ]
+  },
+  {
+    "checkpoint": false,
+    "op": "classNameGet",
+    "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "snapshot",
+    "targetRef": "host"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
+  }
+]
+```
+期望 vs 实际差异（字段级）：
+
+| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
+|---|---|---|
+| `$.finalDom.innerHTML` | `<div></div>` | `<div class="ok1"></div>` |
+| `$.finalDom.outerHTML` | `<div><div></div></div>` | `<div><div class="ok1"></div></div>` |
+| `$.moBatchCount` | `1` | `2` |
+| `$.moBatches.length` | `1` | `2` |
+| `$.moBatches[1]` | `undefined` | `[{"addedCount":0,"attributeName":"class","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` |
+
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
+- Chrome outerHTML：`<div><div></div></div>`
+- 桥 outerHTML：`<div><div class="ok1"></div></div>`
+
+### D-ATTR-01 · 同值短路跳过 W3C MutationObserver 属性记录（与 Chrome MO 批次计数不一致）（P2（设计取舍，需 M2 门口径裁决））
+
+- **受影响用例（10）**：`attr-002`、`attr-013`、`attr-015`、`attr-016`、`cl-005`、`cl-007`、`cl-012`、`cl-013`、`ds-014`、`geo-008`
+- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`、`bridge-over-dom-adapter`
+- **臂 `pure-js-bridge-core` 实际失败用例**：`attr-002`、`attr-013`、`attr-015`、`attr-016`、`cl-005`、`cl-007`、`cl-012`、`cl-013`、`ds-014`、`geo-008`
+- **臂 `bridge-over-dom-adapter` 实际失败用例**：`attr-002`、`attr-015`、`attr-016`、`cl-005`、`cl-012`、`cl-013`、`ds-014`、`geo-008`
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::attr-002`、`bridge-over-dom-adapter::attr-015`、`bridge-over-dom-adapter::attr-016`、`bridge-over-dom-adapter::cl-005`、`bridge-over-dom-adapter::cl-012`、`bridge-over-dom-adapter::cl-013`、`bridge-over-dom-adapter::ds-014`、`bridge-over-dom-adapter::geo-008`、`pure-js-bridge-core::attr-002`、`pure-js-bridge-core::attr-013`、`pure-js-bridge-core::attr-015`、`pure-js-bridge-core::attr-016`、`pure-js-bridge-core::cl-005`、`pure-js-bridge-core::cl-007`、`pure-js-bridge-core::cl-012`、`pure-js-bridge-core::cl-013`、`pure-js-bridge-core::ds-014`、`pure-js-bridge-core::geo-008`
+- **建议修改位置**：audit/src/dom-bridge/value-guards.mjs:855-883（setAttributeGuarded 同值早退）、:1347-1359（createGuardedClassList 集合相等早退）、applyAttributeDiff 复用同值早退
+- **根因分析**：Chrome DOM 规范规定：即便 `setAttribute("title","same")` 与当前值相同、`classList.add` 添加已存在的类、`applyAttributeDiff` 写同值属性，Chrome **仍会**投递 `MutationObserver` 记录（但可不重算布局/样式）。桥 `value-guards` 做同值短路（`unchangedResult("same-value")`）跳过一切变更通知（`docs/05 §6.3.2` 已声明的性能取舍：9 款游戏 `new MutationObserver` 源码实测为 0）。因此 MO 维度（批次计数 / 批内属性记录条数与 `oldValue`）与 Chrome 不一致，而 DOM 最终属性值一致。注：在 pure-js-bridge-core、bridge-over-dom-adapter 臂上均观测到该差异。
+- **建议修复方案**：保持引擎内部 layout/paint 短路不动；若 M2 门要求 W3C MutationObserver 严格一致，则在独立轻量 W3C `MutationObserver` 缓冲中补记同值 `attributes` 记录（与 layout 脏解耦），或明确 M2 P0 口径不含 MO 批次计数。
 
 **精确复现示例**：`ds-014` — dataset 连写同值与改值对 data-* 属性与 MO 的影响（armMode=`pure-js-bridge-core`）
 
@@ -611,9 +711,13 @@ MO 是本轮差异的重要来源之一，必须分层看：
 ### D-ATTR-02 · 布尔属性 `disabled` 写入值被硬编码覆写为 "disabled"，与 Chrome 保留原字符串不符（P1）
 
 - **受影响用例（2）**：`act-008`、`attr-012`
+- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`、`bridge-over-dom-adapter`
+- **臂 `pure-js-bridge-core` 实际失败用例**：`act-008`、`attr-012`
+- **臂 `bridge-over-dom-adapter` 实际失败用例**：`attr-012`
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::attr-012`、`pure-js-bridge-core::act-008`、`pure-js-bridge-core::attr-012`
 - **建议修改位置**：audit/src/dom-bridge/value-guards.mjs:720-725（applyAttributeValue `disabled` 分支）
-- **根因分析**：`applyAttributeValue` 对布尔属性 `disabled` 执行 `attrs.disabled = "disabled"`，无论调用者传入的是 `""` 还是 `"false"`。Chrome 中 `setAttribute("disabled", "false")` 或 `setAttribute("disabled", "")` 在 `getAttribute("disabled")` 与 `outerHTML` 中**原样保留**传入字符串（布尔语义只看 `hasAttribute` 存在性）。实测 Chrome `<button disabled="false">` 的属性值为 `"false"`，桥为 `"disabled"`（这导致 `disabled` IDL 读取在 `attr-011` 中也受影响：`setDisabled(false)` 后 bridge UINode `attrs.disabled` 被写成 `"disabled"` 残留，见下条）。
-- **建议修复方案**：`attrs[key] = strValue` 原样保存字符串值；对于 typora UINode `get disabled() { return !!this.attrs.disabled }` 对 `""` 为 falsy 的问题，应通过桥宿主适配器覆盖 `disabled` getter 为 `this.hasAttribute("disabled")`（或宿主层兼容处理），而不是篡改 `attrs` 存储值。
+- **根因分析**：`applyAttributeValue` 对布尔属性 `disabled` 执行 `attrs.disabled = "disabled"`，无论传入 `""` 还是 `"false"`。Chrome 中 `setAttribute("disabled", "false")` 或 `setAttribute("disabled", "")` 在 `getAttribute` 与 `outerHTML` 中**原样保留**传入字符串（布尔语义只看 `hasAttribute` 存在性）。本 finding 实际受影响用例为 `act-008`、`attr-012`（受影响臂：pure-js-bridge-core、bridge-over-dom-adapter）。
+- **建议修复方案**：布尔属性同样 `attrs[key] = strValue` 原样保存字符串；宿主 UINode 的布尔 `disabled` getter 应通过 `hasAttribute("disabled")` 判定（而非依赖 `attrs.disabled` 非空字符串特判），避免篡改内容属性值。
 
 **精确复现示例**：`attr-012` — disabled 属性字面量字符串值保留探测（Chrome 原样 vs guard 规范化）（armMode=`pure-js-bridge-core`）
 
@@ -677,12 +781,16 @@ MO 是本轮差异的重要来源之一，必须分层看：
 - Chrome outerHTML：`<div><div disabled="false"></div></div>`
 - 桥 outerHTML：`<div><div disabled="disabled"></div></div>`
 
-### D-CL-01 · setAttribute("class", ...) 与 className setter 覆写 class 属性原文（空白与重复 token 被压平），与 Chrome DOM 属性语义不同（P2（宿主类模型设计差异））
+### D-CL-01 · setAttribute("class", ...) 与 className setter 把 class 压平为去重 token 序列，丢失原始字符串空白/重复项/顺序语义（P2（宿主类模型设计差异））
 
 - **受影响用例（3）**：`cl-004`、`cl-014`、`cl-017`
+- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`、`bridge-over-dom-adapter`
+- **臂 `pure-js-bridge-core` 实际失败用例**：`cl-004`、`cl-014`、`cl-017`
+- **臂 `bridge-over-dom-adapter` 实际失败用例**：`cl-004`、`cl-014`、`cl-017`
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::cl-004`、`bridge-over-dom-adapter::cl-014`、`bridge-over-dom-adapter::cl-017`、`pure-js-bridge-core::cl-004`、`pure-js-bridge-core::cl-014`、`pure-js-bridge-core::cl-017`
 - **建议修改位置**：audit/src/dom-bridge/value-guards.mjs:861-872（setAttributeGuarded class 分支）与 :962（`delete node.attrs.class`）
-- **根因分析**：Chrome 中 `class` 是**普通字符串内容属性**：`el.setAttribute("class", " b  a b ")` 后 `el.getAttribute("class")` 与 `outerHTML` 保留字面 `" b  a b "`（`classList` token 集合另算为 `["b","a"]`）；`class="alpha beta"` 改为 `class="beta alpha"` 会更新字符串顺序。桥 `setAttributeGuarded` 对 `class` 用 `parseClassTokens` 去重排序为 Set，并在 `applyClassChange` 中 `delete node.attrs.class`，仅由 `_classes` 生成规范化串（`"b a"`、`"alpha beta"`）。这是 `UINode` 以 Set 存类名的架构取舍（typora `tree.js` 亦如此），与 Chrome 字符串属性原文存在可观测差异。
-- **建议修复方案**：如游戏代码只通过 `classList`/`className` token 语义消费（本项目 137 处 classList 用法全部如此），可接受 token 集合规范化并在 M2 口径说明；若需严格对齐 `getAttribute("class")`/`outerHTML` 字符串，需在 `attrs.class` 额外缓存原始赋值字符串（同步到 `classList` 写操作时更新为 join 结果）。
+- **根因分析**：Chrome 中 `class` 是普通字符串内容属性：`setAttribute("class", " b  a b ")` 后 `getAttribute("class")` 保留字面 `" b  a b "`（`classList` token 集合另算为 `["b","a"]`）；`"alpha beta"` 改为 `"beta alpha"` 会更新字符串顺序。桥 `setAttributeGuarded` 用 `parseClassTokens` 去重后只存 `_classes` Set 并 `delete node.attrs.class`，序列化时输出规范化 token 串（`"b a"`、`"alpha beta"`）。这是 `UINode` 以 Set 存类名的架构取舍。
+- **建议修复方案**：若需严格对齐 `getAttribute("class")`/`outerHTML` 字符串，可在 `attrs.class` 额外缓存原始赋值字符串（`classList` 写操作时更新为 token 序列串）；若 M2 门只关心 token 集合语义，可声明为已知宿主模型差异。
 
 **精确复现示例**：`cl-004` — setAttribute class 含多空格与重复 token：token 集合去重但属性原文保留在 Chrome（armMode=`pure-js-bridge-core`）
 
@@ -758,12 +866,16 @@ MO 是本轮差异的重要来源之一，必须分层看：
 - Chrome outerHTML：`<div><div class="b a b"></div></div>`
 - 桥 outerHTML：`<div><div class="b a"></div></div>`
 
-### D-HTML-01 · innerHTML 标记路径未做 HTML 输入流换行归一化（\r\n 与 \r 保留为字面回车）（P1）
+### D-HTML-01 · innerHTML 进入 parseTemplate/tokenizeHtml 路径时未做 HTML 输入流换行归一化（\r\n 与 \r 原样保留）（P1）
 
 - **受影响用例（1）**：`html-013`
-- **建议修改位置**：audit/src/reconcile/skeleton.mjs:494 tokenizeHtml（未做 \\r\\n→\\n 预处理）与 innerhtml-bridge.mjs:128-145 classifyPlainStringFastPath（仅纯文本快路径归一化了 \\r）
-- **根因分析**：HTML5 规范规定解析器在输入流预处理阶段统一把 `\\r\\n` 和孤立 `\\r` 转成 `\\n`。innerHTML 桥的纯文本快路径（`textOnly`）正确做了 `.replace(/\\r\\n?/g, "\\n")`（第一段 `'line1\\r\\nline2\\rend'` 输出正确），但只要字符串含 `<` 进入 `kind:"markup"`（第二段 `<p>a\\r\\nb\\rc</p>`），`tokenizeHtml`/`parseTemplate`/`planReconcile` 全程未做换行预处理，直接把 `\\r\\n` 写进文本节点（Chrome 输出 `<p>a\\nb\\nc</p>`，桥输出 `<p>a\\r\\nb\\rc</p>`）。注：`bridge-over-dom-adapter` 的 innerHTML 回退走原生 DOM parser，因此该臂此处一致。
-- **建议修复方案**：在 `src/reconcile/skeleton.mjs` 的 `parseTemplate` / `parseHtml` / `tokenizeHtml` 入口统一执行 `String(source).replace(/\\r\\n?/g, "\\n")`（HTML 输入流换行归一化），或在 `innerhtml-bridge.mjs` 调 `parseTemplate` 前对字符串输入统一规范化 `\\r`。需在 `skeleton.mjs`（不在本任务 scope 内）另立修复任务。
+- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`、`bridge-over-dom-adapter`
+- **臂 `pure-js-bridge-core` 实际失败用例**：`html-013`
+- **臂 `bridge-over-dom-adapter` 实际失败用例**：`html-013`
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::html-013`、`pure-js-bridge-core::html-013`
+- **建议修改位置**：audit/src/reconcile/skeleton.mjs:494 `tokenizeHtml` / `parseTemplate`（未做 \r\n→\n 预处理）与 innerhtml-bridge.mjs:128-145 `classifyPlainStringFastPath`（仅 textOnly 纯文本快路径做了换行归一）
+- **根因分析**：HTML5 规范要求解析器在输入流预处理阶段把 `\r\n` 与孤立 `\r` 统一转成 `\n`。桥的 `innerHTML` 拦截器只在 `textOnly` 纯文本快路径执行了 `.replace(/\r\n?/g, "\n")`；含标签 `<p>a\r\nb\rc</p>` 进入 `parseTemplate` → `planReconcile` 的 reconcile 分支，全程未归一化换行，把 `\r\n` 原样写进文本节点（Chrome `<p>a\nb\nc</p>` vs 桥 `<p>a\r\nb\rc</p>`）。**两臂路径核实**：以下受影响用例在两臂均走了 `makeInnerHTMLInterceptor` 的 **`reconcile`（`parseTemplate`/`planReconcile`）路径**，并非原生 DOM 解析器回退（原生 `innerHTML` 回退只在 interceptor 返回 `handled:false` 时触发）：html-013（pure-js-bridge-core=textOnly/reconcile, bridge-over-dom-adapter=textOnly/reconcile）。因此两臂差异同源（根因在共享的 `parseTemplate`/`tokenizeHtml` 层，与存储底座是纯 JS 还是原生 DOM 无关）。
+- **建议修复方案**：在 `src/reconcile/skeleton.mjs` 的 `parseTemplate` / `parseHtml` 入口统一执行 `source.replace(/\r\n?/g, "\n")`（HTML 输入流换行预处理），使所有走 `parseTemplate` 的桥路径一致归一（该文件不在本任务 scope 内，需另立修复任务）。
 
 **精确复现示例**：`html-013` — innerHTML 文本 \r\n 与 \r 归一化为 \n（armMode=`pure-js-bridge-core`）
 
@@ -836,12 +948,16 @@ MO 是本轮差异的重要来源之一，必须分层看：
 - Chrome outerHTML：`<div><div><p>a\nb\nc</p></div></div>`
 - 桥 outerHTML：`<div><div><p>a\nbc</p></div></div>`
 
-### D-HTML-02 · innerHTML 结构化路径（parseTemplate/planReconcile）丢弃 HTML 注释节点 `<!--...-->`（P2）
+### D-HTML-02 · parseTemplate/buildPlanTree 丢弃 HTML 注释节点导致 innerHTML reconcile 结果丢失 <!--...--> 且残留双空白拼接（P2）
 
 - **受影响用例（2）**：`html-020`、`html-029`
-- **建议修改位置**：audit/src/reconcile/skeleton.mjs:958（`if (tok.type === \'comment\' || tok.type === \'decl\') continue;`）与 innerhtml-bridge.mjs:2439（仅 textOnly/emptyClear 短路，含注释的 markup 进入 reconcile）
-- **根因分析**：Chrome 原生 `innerHTML` 保留注释节点（`innerHTML` getter 序列化包含 `<!-- note -->`，`textContent` 不含注释文本）。而 audit 模板编译器 `skeleton.mjs` 的 `buildPlanTree` 在遍历 token 时直接 `continue` 丢弃所有 `comment` 和 `decl` token（对模板编译合理），但 `innerhtml-bridge.mjs` 的拦截器把**含 HTML 注释的运行时字符串**也送进 `parseTemplate` → `planReconcile`，结果生成的 DOM 丢失注释节点（`textContent` 一致都是 `ab`，但 `innerHTML`/`outerHTML` 少了 `<!-- note -->`）。同理若模板对 `<script>` 等在 `parseTemplate` 标 `fastEligible:false` 会回退保留注释，而普通 `<p>a<!-- note -->b</p>` `fastEligible:true` 被吞注释。
-- **建议修复方案**：在 `innerhtml-bridge.mjs` 对纯静态字符串（无 slot 插值且含 `<!--`）评估是否值得为注释保真走 host parser fallback（类似 `<script>` 的处理），或在 `skeleton.mjs` 计划树支持注释节点并在 materialize 时创建 Comment 节点（注意需同步评估对现有模板 shape key / 节点计数的影响）。
+- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`、`bridge-over-dom-adapter`
+- **臂 `pure-js-bridge-core` 实际失败用例**：`html-020`、`html-029`
+- **臂 `bridge-over-dom-adapter` 实际失败用例**：`html-020`、`html-029`
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::html-020`、`bridge-over-dom-adapter::html-029`、`pure-js-bridge-core::html-020`、`pure-js-bridge-core::html-029`
+- **建议修改位置**：audit/src/reconcile/skeleton.mjs:958 `buildPlanTree`（`if (tok.type === 'comment' || tok.type === 'decl') continue;`）与 innerhtml-bridge.mjs `writeInnerHTML` 把含注释静态串送入 `parseTemplate`
+- **根因分析**：Chrome 原生 `innerHTML` 保留注释节点（`innerHTML`/`outerHTML` 含 `<!-- note -->` 或 `<!--c-->`，但 `textContent` 不含注释文本 —— 两例 Chrome 与桥的 `textContent` 一致）。桥的 `writeInnerHTML` 对含注释的普通 HTML 串返回 `handled:true, kind:"reconcile"`，而 `skeleton.mjs` 的 `buildPlanTree` 直接 `continue` 丢弃所有 `comment` token：所以生成的 DOM 完全没有 Comment 节点，序列化时相邻文本节点拼接导致注释两侧空格直接相邻（如 `html-029` Chrome 为 `"Hello & "` + 注释 + `" world "`，桥把注释去掉后变成两个连续空格 `"Hello &  world "`；`html-020` Chrome `<p>a<!-- note -->b</p>` 变成 `<p>ab</p>`）。**两臂路径核实**：受影响用例在两臂均走桥 **`reconcile` 路径**（非原生 innerHTML 回退），差异同源：html-020（pure-js-bridge-core=reconcile, bridge-over-dom-adapter=reconcile）；html-029（pure-js-bridge-core=reconcile, bridge-over-dom-adapter=reconcile）。
+- **建议修复方案**：对纯静态字符串中携带 `<!--` 注释的 innerHTML 写入，在 `innerhtml-bridge.mjs` 前置判定为不走骨架 reconcile、回退完整 HTML 片段解析（或扩展计划树支持 Comment 节点并在 materialize 时创建 Comment 节点，注意评估 shapeKey/节点计数契约）。
 
 **精确复现示例**：`html-020` — 注释节点在 innerHTML 序列化中保留但不进入 textContent（armMode=`pure-js-bridge-core`）
 
@@ -903,12 +1019,86 @@ MO 是本轮差异的重要来源之一，必须分层看：
 - Chrome outerHTML：`<div><div><p>a<!-- note -->b</p></div></div>`
 - 桥 outerHTML：`<div><div><p>ab</p></div></div>`
 
-### D-HTML-03 · textContent 同值赋值后 Text 节点身份保留与 Chrome 不一致（UINode 性能短路设计）（P2（宿主 UINode 已知性能优化，与 Chrome DOM 不同））
+### D-HTML-04 · innerHTML reconcile 树构建（parseTemplate/buildPlanTree）缺失 HTML5「in body」游离闭合标签恢复规则（游离 </p> 未生成末尾空 <p></p>）（P2）
+
+- **受影响用例（1）**：`html-019`
+- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`、`bridge-over-dom-adapter`
+- **臂 `pure-js-bridge-core` 实际失败用例**：`html-019`
+- **臂 `bridge-over-dom-adapter` 实际失败用例**：`html-019`
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::html-019`、`pure-js-bridge-core::html-019`
+- **建议修改位置**：audit/src/reconcile/skeleton.mjs `buildPlanTree` close 标签栈匹配逻辑（约 :1036-1043：只在栈内查找同名开启标签，找不到即忽略）
+- **根因分析**：HTML5「in body」树构建规则规定：当遇到 `</p>` 闭合标签但当前作用域内**没有开启的 `<p>` 元素**时，解析器要插入一个新的空 `<p>` 元素再立即关闭它。因此 `<p>para<div>block</div></p>` 经 Chrome HTML5 parser 的输出是 `<p>para</p><div>block</div><p></p>`（`<div>` 开启时关闭了第一个 `<p>`，末尾游离 `</p>` 生成了空 `<p></p>`）。而桥的 `parseTemplate`/`buildPlanTree` 只把 `</p>` 当栈匹配关闭标记处理，找不到栈内开启的 `p` 就直接忽略，结果 root children 只有 `p` 和 `div`，缺少末尾 `<p></p>`。**两臂路径核实**：本用例在两臂的 `makeInnerHTMLInterceptor` 均返回 `{handled:true, kind:"reconcile"}`，**两臂都走桥 `parseTemplate`/`planReconcile` 树构建而非原生 DOM `innerHTML` 回退**，因此两臂差异同源：html-019（pure-js-bridge-core=reconcile, bridge-over-dom-adapter=reconcile）。
+- **建议修复方案**：若 innerHTML reconcile 准入要保持与 Chrome 字符串 innerHTML 等价，可在 `parseTemplate`/`buildPlanTree` 补齐常用 HTML5 闭合恢复规则（至少游离 `</p>` 生成空 `<p>`），或在 `innerhtml-bridge.mjs` 对含未闭合/跨块级 `<p>` 结构的复杂静态输入改走完整 HTML5 parser fallback。
+
+**精确复现示例**：`html-019` — p 标签遇到块级 div 自动闭合（armMode=`pure-js-bridge-core`）
+
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
+```json
+[
+  {
+    "op": "createElement",
+    "tag": "div",
+    "as": "host",
+    "recordCheckpoint": false
+  },
+  {
+    "op": "appendChild",
+    "targetRef": "$root",
+    "childRef": "host",
+    "recordCheckpoint": false
+  },
+  {
+    "checkpoint": false,
+    "op": "setInnerHTML",
+    "targetRef": "host",
+    "html": "<p>para<div>block</div></p>"
+  },
+  {
+    "checkpoint": false,
+    "op": "getInnerHTML",
+    "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "outerHTMLGet",
+    "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "textContentGet",
+    "targetRef": "host"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
+  }
+]
+```
+期望 vs 实际差异（字段级）：
+
+| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
+|---|---|---|
+| `$.finalDom.innerHTML` | `<div><p>para</p><div>block</div><p></p></div>` | `<div><p>para</p><div>block</div></div>` |
+| `$.finalDom.outerHTML` | `<div><div><p>para</p><div>block</div><p></p></div></div>` | `<div><div><p>para</p><div>block</div></div></div>` |
+| `$.steps[3].value` | `<p>para</p><div>block</div><p></p>` | `<p>para</p><div>block</div>` |
+| `$.steps[4].value` | `<div><p>para</p><div>block</div><p></p></div>` | `<div><p>para</p><div>block</div></div>` |
+| `$.steps[6].snapshot.innerHTML` | `<p>para</p><div>block</div><p></p>` | `<p>para</p><div>block</div>` |
+
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
+- Chrome outerHTML：`<div><div><p>para</p><div>block</div><p></p></div></div>`
+- 桥 outerHTML：`<div><div><p>para</p><div>block</div></div></div>`
+
+### D-HTML-03 · textContent 同值赋值后 Text 节点身份保留（UINode 同值短路设计）与 Chrome DOM 替换文本节点行为不同（P2（宿主 UINode 已知性能优化，与 Chrome DOM 不同））
 
 - **受影响用例（2）**：`html-010`、`html-015`
-- **建议修改位置**：宿主 UINode `textContent` setter（typora `tree.js:4339-4342` 同值早退契约，及 docs/05 §8.3 明确保留的同值短路规则）
-- **根因分析**：Chromium 140 实测：`el.textContent = el.textContent`（同值再赋）会替换旧 Text 节点（`firstChild` 引用变为新节点，`textContentIdentityCheck` 返回 `false`），并产生 MO `childList` 记录；而宿主 UINode（以及桥 `textOnly` 快路径同值 noop）保留原 Text 节点（返回 `true`）。这是 docs/05 §8.3 为消除 97.9% HUD 无效刷新而刻意设计的优化，属于文档已声明的「以不触发重排为前提的同值短路」。
-- **建议修复方案**：保持内部同值短路（对游戏可见状态零影响）；如 M2 门不检查 Text 节点对象引用同一性或同值 MO 记录，建议将此类宿主 UINode 引用恒等性从 P0 游戏行为对拍口径中豁免并记录为已知设计取舍。
+- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`
+- **臂 `pure-js-bridge-core` 实际失败用例**：`html-010`、`html-015`
+- **实际失败（臂 × 用例）对**：`pure-js-bridge-core::html-010`、`pure-js-bridge-core::html-015`
+- **建议修改位置**：宿主 UINode `textContent` setter 同值早退契约（typora tree.js:4339-4342 及 docs/05 §8.3 明确保留的同值短路）与 innerhtml-bridge textOnly 同值 noop
+- **根因分析**：Chromium 140 实测：`el.textContent = el.textContent`（同值再赋）会替换旧 Text 节点（`firstChild` 引用变为新节点，`textContentIdentityCheck` 返回 `false`）。宿主 UINode / 桥 `textOnly` 同值短路保留原 Text 节点（返回 `true`）。这是 docs/05 §8.3 为消除 HUD 大量同值无效刷新而刻意设计的性能优化。
+- **建议修复方案**：保持内部同值短路（不改变文本值与视觉结果）；若 M2 门不检查 Text 节点对象引用恒等性，建议在 P0 口径中显式豁免该引用同一性检查并记录为已知设计取舍。
 
 **精确复现示例**：`html-010` — innerHTML 纯文本无标签无实体：走 textOnly 快路径且 DOM 为单个文本节点（armMode=`pure-js-bridge-core`）
 
@@ -989,460 +1179,17 @@ MO 是本轮差异的重要来源之一，必须分层看：
 - Chrome outerHTML：`<div><div>纯文本 123</div></div>`
 - 桥 outerHTML：`<div><div>纯文本 123</div></div>`
 
-### D-HTML-04 · innerHTML HTML5 树构建边界（`<p>` 遇块级闭合后空 `<p></p>` 恢复 / HTML 注释 / `<tr><td>` 插入模式细节）与纯 JS 简化片段解析或模板树构建不完全一致（P2（复杂 HTML5 树构建边界））
+### D-HTML-05 · innerHTML 拦截器直接写 style._values 再经 CSSOM 重序列化时给 url() 值额外加上引号（bridge-over-dom-adapter 存储适配层交互）（P2（DOM 存储适配层交互差异））
 
-- **受影响用例（1）**：`html-019`
-- **建议修改位置**：audit/src/dom-bridge/innerhtml-bridge.mjs 回退片段解析路径（纯 JS 简化 HTML 片段解析器）与 `src/reconcile/skeleton.mjs` `buildPlanTree` close 标签处理
-- **根因分析**：`<p>para<div>block</div></p>` 在 HTML5 tree builder 中：`<div>` 开启时关闭 `<p>`，末尾游离的 `</p>` 闭合标签匹配不到开启的 `<p>` 时，HTML5「in body」规则会**插入一个新的空 `<p>` 再立即关闭它**，因此 Chrome `innerHTML` 结果为 `<p>para</p><div>block</div><p></p>`（`bridge-over-dom-adapter` 用原生 DOM 回退解析与 Chrome 一致）。纯 JS 简化片段解析器只按栈查找匹配的开启标签关闭，未实现游离 `</p>` 生成空 `<p>` 的 HTML5 规则，结果缺少末尾 `<p></p>`。类似地 `html-016`/`html-025` 等若涉及复杂 foster parenting / 格式元素重建也属于纯 JS 简化解析器的 HTML5 边界。
-- **建议修复方案**：桥接层对纯静态普通片段若需要严格 HTML5 树构建对齐，建议在宿主 L3 回退时委托完整 HTML5 parser（浏览器端原生 `innerHTML` 解析器或 wx 端完整 HTML5 片段解析器），而不是长期维护简化栈式解析器去覆盖全部 HTML5 树构建规则。
+- **受影响用例（1）**：`html-026`
+- **受影响臂（由当次真实 mismatch 计算）**：`bridge-over-dom-adapter`
+- **臂 `bridge-over-dom-adapter` 实际失败用例**：`html-026`
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::html-026`
+- **建议修改位置**：innerhtml-bridge.mjs applyVirtualPlanOps/updateAttr → setAttributeGuarded（attrs.style 保存原字符串）+ 桥材料化对 target.style._values 写入与宿主 DOM CSSOM setProperty 同步的组合路径
+- **根因分析**：本用例在 `bridge-over-dom-adapter` 臂失败、`pure-js-bridge-core` 臂通过（见上方受影响臂与对列表）。步骤写入 `<div id="bg" style="background-image:url(data:image/png;base64,AAAA);width:20px">`：Chrome 原生 `setAttribute("style", ...)` 保留 `style` 属性原文（`background-image:url(data:image/png;base64,AAAA);width:20px`）；而在 bridge-over-dom-adapter 中，桥材料化先把 `attrs.style` 写原串，随后 interceptor 的 style 同步路径又把值经 `style.setProperty` 写回 DOM CSSOM，CSSOM 序列化自动把 `url(...)` 规范成 `url("...")`（并在 outerHTML 中再转义引号为 `&quot;`），导致 `getAttribute("style")` 与 `innerHTML`/`outerHTML` 中的 `style="..."` 字符串与输入原文出现引号差异（URL 实际语义未变、纯 JS 序列化无此差异）。
+- **建议修复方案**：这是 bridge-over-dom-adapter 材料化对 DOM CSSOM 双写（先 setAttribute style 再逐 prop setProperty）引起的适配层序列化差异；桥接宿主若直接写 `style` 字符串一次即可保留原文，或对含 `url(...)` 内联样式保持单次原子写入避免 CSSOM 重格式化。
 
-**精确复现示例**：`html-019` — p 标签遇到块级 div 自动闭合（armMode=`pure-js-bridge-core`）
-
-操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<p>para<div>block</div></p>"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "op": "snapshot",
-    "targetRef": "host",
-    "recordCheckpoint": false
-  }
-]
-```
-期望 vs 实际差异（字段级）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.finalDom.innerHTML` | `<div><p>para</p><div>block</div><p></p></div>` | `<div><p>para</p><div>block</div></div>` |
-| `$.finalDom.outerHTML` | `<div><div><p>para</p><div>block</div><p></p></div></div>` | `<div><div><p>para</p><div>block</div></div></div>` |
-| `$.steps[3].value` | `<p>para</p><div>block</div><p></p>` | `<p>para</p><div>block</div>` |
-| `$.steps[4].value` | `<div><p>para</p><div>block</div><p></p></div>` | `<div><p>para</p><div>block</div></div>` |
-| `$.steps[6].snapshot.innerHTML` | `<p>para</p><div>block</div><p></p>` | `<p>para</p><div>block</div>` |
-
-- Chrome 事件轨迹：`[]`
-- 桥接事件轨迹：`[]`
-- Chrome outerHTML：`<div><div><p>para</p><div>block</div><p></p></div></div>`
-- 桥 outerHTML：`<div><div><p>para</p><div>block</div></div></div>`
-
-### D-OTHER-01 · 其他差异分组（pure-js-bridge-core|classlist|true）：classlist 类共 1 个用例（待评估）
-
-- **受影响用例（1）**：`cl-012`
-- **建议修改位置**：src/dom-bridge/ 或桥宿主适配层（见首条 diff 路径）
-- **根因分析**：见下方逐条 diff 与 reproSteps（未被现有规则目录覆盖的残差差异，全部保留在 mismatchList 中未做任何隐藏）。
-- **建议修复方案**：结合首条 diff 路径与 reproSteps 在后续任务定位。
-
-**精确复现示例**：`cl-012` — classList.replace 正常替换与替换目标已存在时去重（armMode=`pure-js-bridge-core`）
-
-操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "add",
-    "args": [
-      "a",
-      "b"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "replace",
-    "args": [
-      "a",
-      "c"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "add",
-    "args": [
-      "d"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "replace",
-    "args": [
-      "b",
-      "d"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classNameGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "snapshot",
-    "targetRef": "host"
-  },
-  {
-    "op": "snapshot",
-    "targetRef": "host",
-    "recordCheckpoint": false
-  }
-]
-```
-期望 vs 实际差异（字段级）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatches[3][0].oldValue` | `c b` | `b c` |
-| `$.moBatches[4][0].oldValue` | `c b d` | `b c d` |
-
-- Chrome 事件轨迹：`[]`
-- 桥接事件轨迹：`[]`
-- Chrome outerHTML：`<div><div class="c d"></div></div>`
-- 桥 outerHTML：`<div><div class="c d"></div></div>`
-
-### D-OTHER-02 · 其他差异分组（bridge-over-dom-adapter|classlist|true）：classlist 类共 1 个用例（待评估）
-
-- **受影响用例（1）**：`cl-012`
-- **建议修改位置**：bridge-over-dom-adapter 的宿主 DOM 存储适配层 / 桥守卫层
-- **根因分析**：见下方逐条 diff 与 reproSteps（未被现有规则目录覆盖的残差差异，全部保留在 mismatchList 中未做任何隐藏）。
-- **建议修复方案**：结合首条 diff 路径与 reproSteps 在后续任务定位。
-
-**精确复现示例**：`cl-012` — classList.replace 正常替换与替换目标已存在时去重（armMode=`bridge-over-dom-adapter`）
-
-操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "add",
-    "args": [
-      "a",
-      "b"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "replace",
-    "args": [
-      "a",
-      "c"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "add",
-    "args": [
-      "d"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "replace",
-    "args": [
-      "b",
-      "d"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classNameGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "snapshot",
-    "targetRef": "host"
-  },
-  {
-    "op": "snapshot",
-    "targetRef": "host",
-    "recordCheckpoint": false
-  }
-]
-```
-期望 vs 实际差异（字段级）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatches[2].length` | `1` | `2` |
-| `$.moBatches[2][1]` | `undefined` | `{"addedCount":0,"attributeName":"class","oldValue":"b","removedCount":0,"targetPath":"$root/div0","type":"attributes"}` |
-| `$.moBatches[3][0].oldValue` | `c b` | `b c` |
-| `$.moBatches[4][0].oldValue` | `c b d` | `b c d` |
-| `$.moRecordCount` | `5` | `6` |
-
-- Chrome 事件轨迹：`[]`
-- 桥接事件轨迹：`[]`
-- Chrome outerHTML：`<div><div class="c d"></div></div>`
-- 桥 outerHTML：`<div><div class="c d"></div></div>`
-
-### D-OTHER-03 · 其他差异分组（pure-js-bridge-core|attributes|true）：attributes 类共 1 个用例（待评估）
-
-- **受影响用例（1）**：`attr-015`
-- **建议修改位置**：src/dom-bridge/ 或桥宿主适配层（见首条 diff 路径）
-- **根因分析**：见下方逐条 diff 与 reproSteps（未被现有规则目录覆盖的残差差异，全部保留在 mismatchList 中未做任何隐藏）。
-- **建议修复方案**：结合首条 diff 路径与 reproSteps 在后续任务定位。
-
-**精确复现示例**：`attr-015` — applyAttributeDiff 批量差异更新只写真正变化的属性（armMode=`pure-js-bridge-core`）
-
-操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "data-a",
-    "value": "1"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "data-b",
-    "value": "2"
-  },
-  {
-    "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "applyAttributeDiff",
-    "targetRef": "host",
-    "attrs": {
-      "data-a": "1",
-      "data-b": "3",
-      "data-c": "4"
-    }
-  },
-  {
-    "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "host",
-    "name": "data-a"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "host",
-    "name": "data-b"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "host",
-    "name": "data-c"
-  },
-  {
-    "op": "snapshot",
-    "targetRef": "host",
-    "recordCheckpoint": false
-  }
-]
-```
-期望 vs 实际差异（字段级）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatches[3].length` | `3` | `2` |
-| `$.moBatches[3][0].attributeName` | `data-a` | `data-b` |
-| `$.moBatches[3][0].oldValue` | `1` | `2` |
-| `$.moBatches[3][1].attributeName` | `data-b` | `data-c` |
-| `$.moBatches[3][1].oldValue` | `2` | `null` |
-
-- Chrome 事件轨迹：`[]`
-- 桥接事件轨迹：`[]`
-- Chrome outerHTML：`<div><div data-a="1" data-b="3" data-c="4"></div></div>`
-- 桥 outerHTML：`<div><div data-a="1" data-b="3" data-c="4"></div></div>`
-
-### D-OTHER-04 · 其他差异分组（bridge-over-dom-adapter|attributes|true）：attributes 类共 1 个用例（待评估）
-
-- **受影响用例（1）**：`attr-015`
-- **建议修改位置**：bridge-over-dom-adapter 的宿主 DOM 存储适配层 / 桥守卫层
-- **根因分析**：见下方逐条 diff 与 reproSteps（未被现有规则目录覆盖的残差差异，全部保留在 mismatchList 中未做任何隐藏）。
-- **建议修复方案**：结合首条 diff 路径与 reproSteps 在后续任务定位。
-
-**精确复现示例**：`attr-015` — applyAttributeDiff 批量差异更新只写真正变化的属性（armMode=`bridge-over-dom-adapter`）
-
-操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "data-a",
-    "value": "1"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "data-b",
-    "value": "2"
-  },
-  {
-    "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "applyAttributeDiff",
-    "targetRef": "host",
-    "attrs": {
-      "data-a": "1",
-      "data-b": "3",
-      "data-c": "4"
-    }
-  },
-  {
-    "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "host",
-    "name": "data-a"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "host",
-    "name": "data-b"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "host",
-    "name": "data-c"
-  },
-  {
-    "op": "snapshot",
-    "targetRef": "host",
-    "recordCheckpoint": false
-  }
-]
-```
-期望 vs 实际差异（字段级）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatches[3].length` | `3` | `2` |
-| `$.moBatches[3][0].attributeName` | `data-a` | `data-b` |
-| `$.moBatches[3][0].oldValue` | `1` | `2` |
-| `$.moBatches[3][1].attributeName` | `data-b` | `data-c` |
-| `$.moBatches[3][1].oldValue` | `2` | `null` |
-
-- Chrome 事件轨迹：`[]`
-- 桥接事件轨迹：`[]`
-- Chrome outerHTML：`<div><div data-a="1" data-b="3" data-c="4"></div></div>`
-- 桥 outerHTML：`<div><div data-a="1" data-b="3" data-c="4"></div></div>`
-
-### D-OTHER-05 · 其他差异分组（bridge-over-dom-adapter|innerhtml|false）：innerhtml 类共 5 个用例（待评估）
-
-- **受影响用例（5）**：`html-013`、`html-019`、`html-020`、`html-026`、`html-029`
-- **建议修改位置**：bridge-over-dom-adapter 的宿主 DOM 存储适配层 / 桥守卫层
-- **根因分析**：见下方逐条 diff 与 reproSteps（未被现有规则目录覆盖的残差差异，全部保留在 mismatchList 中未做任何隐藏）。
-- **建议修复方案**：结合首条 diff 路径与 reproSteps 在后续任务定位。
-
-**精确复现示例**：`html-013` — innerHTML 文本 \r\n 与 \r 归一化为 \n（armMode=`bridge-over-dom-adapter`）
+**精确复现示例**：`html-026` — innerHTML 中 data URI 内联样式分号不截断且属性可读（armMode=`bridge-over-dom-adapter`）
 
 操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
@@ -1463,28 +1210,26 @@ MO 是本轮差异的重要来源之一，必须分层看：
     "checkpoint": false,
     "op": "setInnerHTML",
     "targetRef": "host",
-    "html": "line1\r\nline2\rend"
+    "html": "<div id=\"bg\" style=\"background-image:url(data:image/png;base64,AAAA);width:20px\">x</div>"
   },
   {
     "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
+    "op": "queryFirst",
     "targetRef": "host",
-    "html": "<p>a\r\nb\rc</p>"
+    "selector": "#bg",
+    "as": "bg"
   },
   {
     "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
+    "op": "getAttribute",
+    "targetRef": "bg",
+    "name": "style"
+  },
+  {
+    "checkpoint": false,
+    "op": "getAttribute",
+    "targetRef": "bg",
+    "name": "id"
   },
   {
     "checkpoint": false,
@@ -1502,16 +1247,16 @@ MO 是本轮差异的重要来源之一，必须分层看：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
-| `$.finalDom.innerHTML` | `<div><p>a\nb\nc</p></div>` | `<div><p>a\nbc</p></div>` |
-| `$.finalDom.outerHTML` | `<div><div><p>a\nb\nc</p></div></div>` | `<div><div><p>a\nbc</p></div></div>` |
-| `$.finalDom.textContent` | `a\nb\nc` | `a\nbc` |
-| `$.steps[6].value` | `a\nb\nc` | `a\nbc` |
-| `$.steps[7].value` | `<p>a\nb\nc</p>` | `<p>a\nbc</p>` |
+| `$.finalDom.innerHTML` | `<div><div id="bg" style="background-image:url(data:image/png;base64,AAAA);width:20px">x</div></div>` | `<div><div id="bg" style="background-image:url(&quot;data:image/png;base64,AAAA&quot;);width:20px">x</div></div>` |
+| `$.finalDom.outerHTML` | `<div><div><div id="bg" style="background-image:url(data:image/png;base64,AAAA);width:20px">x</div></div></div>` | `<div><div><div id="bg" style="background-image:url(&quot;data:image/png;base64,AAAA&quot;);width:20px">x</div></div></div>` |
+| `$.steps[4].value` | `background-image:url(data:image/png;base64,AAAA);width:20px` | `background-image: url("data:image/png;base64,AAAA"); width: 20px;` |
+| `$.steps[6].value` | `<div id="bg" style="background-image:url(data:image/png;base64,AAAA);width:20px">x</div>` | `<div id="bg" style="background-image:url(&quot;data:image/png;base64,AAAA&quot;);width:20px">x</div>` |
+| `$.steps[7].snapshot.innerHTML` | `<div id="bg" style="background-image:url(data:image/png;base64,AAAA);width:20px">x</div>` | `<div id="bg" style="background-image:url(&quot;data:image/png;base64,AAAA&quot;);width:20px">x</div>` |
 
 - Chrome 事件轨迹：`[]`
 - 桥接事件轨迹：`[]`
-- Chrome outerHTML：`<div><div><p>a\nb\nc</p></div></div>`
-- 桥 outerHTML：`<div><div><p>a\nbc</p></div></div>`
+- Chrome outerHTML：`<div><div><div id="bg" style="background-image:url(data:image/png;base64,AAAA);width:20px">x</div></div></div>`
+- 桥 outerHTML：`<div><div><div id="bg" style="background-image:url(&quot;data:image/png;base64,AAAA&quot;);width:20px">x</div></div></div>`
 
 ## 7. 全用例逐条结果总表
 
@@ -1541,9 +1286,9 @@ MO 是本轮差异的重要来源之一，必须分层看：
 | `cl-006` | classlist | classList.toggle 无 force 参数来回切换返回布尔值 | PASS | PASS | 是 |
 | `cl-007` | classlist | classList.toggle 显式 force true/false 幂等返回当前状态 | MISMATCH | PASS | 是 |
 | `cl-008` | classlist | classList.toggle(name, 0/""/null) 非布尔 force 值按布尔转换 | PASS | PASS | 是 |
-| `cl-009` | classlist | classList.add 含空格 token 抛 InvalidCharacterError 且不添加任何 token | PASS | PASS | 是 |
-| `cl-010` | classlist | classList.add 空字符串 token 抛 SyntaxError 且不产生 class 属性 | PASS | PASS | 是 |
-| `cl-011` | classlist | classList.toggle 含空格或空串 token 抛异常且不改变现有类 | PASS | PASS | 是 |
+| `cl-009` | classlist | classList.add 含空格 token 抛 InvalidCharacterError 且不添加任何 token | MISMATCH | MISMATCH | 是 |
+| `cl-010` | classlist | classList.add 空字符串 token 抛 SyntaxError 且不产生 class 属性 | MISMATCH | MISMATCH | 是 |
+| `cl-011` | classlist | classList.toggle 含空格或空串 token 抛异常且不改变现有类 | MISMATCH | MISMATCH | 是 |
 | `cl-012` | classlist | classList.replace 正常替换与替换目标已存在时去重 | MISMATCH | MISMATCH | 是 |
 | `cl-013` | classlist | classList.replace oldName 不存在或同名替换的返回值 | MISMATCH | MISMATCH | 是 |
 | `cl-014` | classlist | classList.value setter 多空格字符串解析为 token 集合 | MISMATCH | MISMATCH | 是 |

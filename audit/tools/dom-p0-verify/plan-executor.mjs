@@ -123,7 +123,7 @@ export async function executePlanOnBackend(plan, backend) {
       case 'removeListener': {
         const t = ctx.resolveNode(act.targetRef || node.targetHandleRef);
         const fnId = act.handlerFnId || node.fnId;
-        const fn = (ctx.handlers && ctx.handlers.get(fnId)) || (backend.lookupListener ? backend.lookupListener(ctx, fnId) : null);
+        const fn = lookupRegisteredFn(ctx, fnId);
         backend.removeListener(ctx, t, act.type || node.type, fn, act.options || {}, fnId);
         break;
       }
@@ -189,28 +189,46 @@ export async function executePlanOnBackend(plan, backend) {
     }
   };
 
+  // Single function-reference registry per plan execution: `fnId -> one function reference`.
+  // The first time a fnId is registered, its callback function, label, and behavior
+  // (type / actions / channel) are fixed. Every later reference to the same fnId (whether
+  // via addEventListener, removeEventListener, on*, or inner listener actions) reuses
+  // this exact function object — matching W3C callback identity rules.
+  if (!ctx.fnRegistry) ctx.fnRegistry = new Map();
+  ctx.resolvedFnRefs = ctx.resolvedFnRefs || {};
+
   const buildHandler = (c, ownerNode, spec, channelKind) => {
+    const idKey = String(spec.fnId || ('__anon-' + c.fnRegistry.size));
+    if (c.fnRegistry.has(idKey)) {
+      return c.fnRegistry.get(idKey);
+    }
+    const fixedSpec = {
+      fnId: idKey,
+      type: String(spec.type),
+      label: String(spec.label || spec.fnId || idKey),
+      actions: spec.actions ? spec.actions.slice() : [{ kind: 'log' }],
+      note: spec.note,
+    };
     const fn = (ev) => {
       const nodeInfo = {
         ev,
-        type: spec.type,
-        fnId: spec.fnId,
+        type: fixedSpec.type,
+        fnId: fixedSpec.fnId,
         targetHandleRef: ownerNode,
         relTarget: c.pathOf((ev && ev.target) || ownerNode),
         relCurrent: c.pathOf((ev && ev.currentTarget) || ownerNode),
         extraNote: undefined,
       };
-      const willLog = !(spec.actions || []).some((a) => a && (a.kind === 'logCustom' || a.suppressAutoLog === true));
-      const hasExplicitLog = (spec.actions || []).some((a) => a && a.kind === 'log');
+      const willLog = !(fixedSpec.actions || []).some((a) => a && (a.kind === 'logCustom' || a.suppressAutoLog === true));
+      const hasExplicitLog = (fixedSpec.actions || []).some((a) => a && a.kind === 'log');
       if (willLog && !hasExplicitLog) {
-        logListener(ownerNode, spec.type, spec.label || spec.fnId, ev, {
-          note: channelKind === 'on' ? 'on-property' : (spec.note || undefined),
+        logListener(ownerNode, fixedSpec.type, fixedSpec.label, ev, {
+          note: channelKind === 'on' ? 'on-property' : (fixedSpec.note || undefined),
         });
       }
-      const acts = spec.actions || [{ kind: 'log' }];
-      for (const act of acts) {
+      for (const act of fixedSpec.actions) {
         if (act && act.kind === 'log') {
-          logListener(ownerNode, spec.type, spec.label || spec.fnId, ev, {
+          logListener(ownerNode, fixedSpec.type, fixedSpec.label, ev, {
             note: act.label ? String(act.label) : (channelKind === 'on' ? 'on-property' : undefined),
           });
           continue;
@@ -222,10 +240,19 @@ export async function executePlanOnBackend(plan, backend) {
         if (last) last.note = (last.note ? last.note + '|' : '') + 'dom:' + nodeInfo.extraNote;
       }
     };
-    fn.__bridgeFnId = spec.fnId;
-    c.handlers.set(spec.fnId, fn);
-    if (c.fnMap) c.fnMap.set(spec.fnId, fn);
+    fn.__bridgeFnId = idKey;
+    c.fnRegistry.set(idKey, fn);
+    c.handlers.set(idKey, fn);
+    if (c.fnMap) c.fnMap.set(idKey, fn);
+    if (!c.resolvedFnRefs[idKey]) c.resolvedFnRefs[idKey] = [];
+    if (!c.resolvedFnRefs[idKey].includes(fn)) c.resolvedFnRefs[idKey].push(fn);
     return fn;
+  };
+
+  const lookupRegisteredFn = (c, fnId) => {
+    if (!fnId) return null;
+    if (c.fnRegistry && c.fnRegistry.has(String(fnId))) return c.fnRegistry.get(String(fnId));
+    return (c.handlers && c.handlers.get(fnId)) || (backend.lookupListener ? backend.lookupListener(c, fnId) : null) || null;
   };
 
   const installListener = (c, node, spec) => {
@@ -434,9 +461,7 @@ export async function executePlanOnBackend(plan, backend) {
         }
         case 'removeEventListener': {
           const el = ctx.resolveNode(ref);
-          const fn = step.handlerFnId && ctx.handlers.get(step.handlerFnId)
-            ? ctx.handlers.get(step.handlerFnId)
-            : backend.lookupListener(ctx, step.handlerFnId);
+          const fn = lookupRegisteredFn(ctx, step.handlerFnId);
           backend.removeListener(ctx, el, step.type, fn, step.options || {}, step.handlerFnId);
           break;
         }
@@ -620,6 +645,15 @@ export async function executePlanOnBackend(plan, backend) {
     },
     errors: ctx.errors,
     bridgeDiagnostics: ctx.bridgeDiagnostics || [],
+    fnRegistrySummary: Object.fromEntries(
+      Object.entries(ctx.resolvedFnRefs || {}).map(([k, refs]) => [k, refs.length]),
+    ),
+    innerHTMLRoutes: (ctx.bridgeDiagnostics || []).map((d) => ({
+      step: d.step,
+      handled: d.handled,
+      kind: d.kind,
+      fallback: d.fallback,
+    })),
     backendMeta: backend.describeBackend(ctx),
   };
 }

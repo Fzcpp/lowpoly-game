@@ -223,6 +223,15 @@ export function buildComparisonReport({ cases, chromeTraces, chromeTraces2, domA
         firstDiffs: rDom.diffs.slice(0, 3),
       },
       chromeTraceSummary: summarizeTrace(chromeT),
+      innerHTMLRoutes: {
+        'pure-js-bridge-core': (pPure.innerHTMLRoutes || []),
+        'bridge-over-dom-adapter': (pDom.innerHTMLRoutes || []),
+      },
+      fnRegistrySummary: {
+        chrome: (chromeT.fnRegistrySummary || {}),
+        'pure-js-bridge-core': (pPure.fnRegistrySummary || {}),
+        'bridge-over-dom-adapter': (pDom.fnRegistrySummary || {}),
+      },
       traces: {
         chrome: ch1,
         'pure-js-bridge-core': normalizeTrace(pPure),
@@ -266,6 +275,7 @@ export function buildComparisonReport({ cases, chromeTraces, chromeTraces2, domA
         'bridge-over-dom-adapter': '桥接逻辑（同一套 events.mjs / value-guards.mjs / innerhtml-bridge.mjs）运行在原生 DOM 存储适配器之上（UINode 形状字段代理到真实 DOM 属性/childNodes/classList/style），几何/MO/innerHTML 回退解析来自原生 DOM。该臂只证明「桥守卫、事件注册/分发包装与 innerHTML 拦截桥在原生 DOM 存储上未破坏语义」，绝不宣称它证明纯 JS HTML 解析器或自研序列化器独立 100% 等价。',
       },
       compareMoPolicy: 'dataset / classlist / attributes（除 disabled IDL setter 用例 attr-011 外）严格比对 MO 批次与记录数；innerHTML / coalesce / activation 类别因桥 innerHTML 为 keyed-reconcile（内部 TreeMutationObserver 不等同于 W3C MutationObserver，见 docs/08 A4.8）设置 compareMo=false 不比对中间态 MO 批次条数，但 DOM outerHTML/innerHTML/textContent、属性/dataset 快照与事件序列仍 100% 严格比对。',
+      coalesceHarnessOrchestrationDisclosure: '【coalesce 覆盖边界诚实披露】8 个 coal-* 用例中的同帧写队列与屏障触发时机由 harness 在桥宿主适配层编排（非桥内部原生调度器自主批处理）：harness 收到 {coalesce:true} 写入时先推入 harness 自有的 ctx.coalesceQueue（此时未调用桥的 innerHTML 拦截器）；仅在显式 flushCoalescer / barrierFlush 步骤时才调用一次桥 innerhtml-bridge.mjs 导出的纯函数 coalesceSameFrameWrites 做按目标合并（保留每个目标最后一次写入）后逐条走 innerHTML 拦截器写回；查询（textContent/innerHTML/query）、几何（getBoundingClientRect）与事件（dispatchEvent）屏障由 harness 的 flushCoalesceBefore* 函数按作用域重叠判断触发（屏障命中时逐条 applyCoalesced 写回、不经合并压缩）。原生 Chrome 臂不识别 {coalesce:true}，而是立即按步骤顺序执行原生 innerHTML 写入，作为「最终可观察终态基准」。因此 8 个 coal-* 用例验证的是：harness 屏障编排 + 桥 coalesceSameFrameWrites 纯合并函数的结果与 Chrome 顺序执行终态的一致性；它们不构成「桥 innerHTML 自研同帧调度器与 Chrome 同帧语义 100% 等价」的证明。',
     },
     stats: {
       totalCases: total,
@@ -312,7 +322,7 @@ export function buildComparisonReport({ cases, chromeTraces, chromeTraces2, domA
     },
     environment: environment || {},
     mismatchList,
-    findings: buildRootCauseFindings(mismatchList),
+    findings: buildRootCauseFindings(mismatchList, { caseResults }),
     caseResults,
   };
 }

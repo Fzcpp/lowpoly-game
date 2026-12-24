@@ -70,11 +70,11 @@ function normalizeEventEntry(e) {
   const out = {};
   const keys = [
     'type', 'targetPath', 'currentTargetPath', 'eventPhase', 'bubbles', 'cancelable',
-    'defaultPrevented', 'dispatchReturn', 'label', 'checked', 'detail', 'note',
+    'defaultPrevented', 'cancelBubble', 'dispatchReturn', 'label', 'checked', 'detail', 'note',
   ];
   for (const k of keys) {
     if (e && Object.prototype.hasOwnProperty.call(e, k) && e[k] !== undefined) {
-      out[k] = normalizeTraceValue(e[k], k);
+      out[k] = k === 'cancelBubble' ? !!e[k] : normalizeTraceValue(e[k], k);
     }
   }
   if (!('bubbles' in out)) out.bubbles = e && e.bubbles !== undefined ? !!e.bubbles : true;

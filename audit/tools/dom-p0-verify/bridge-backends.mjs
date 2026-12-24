@@ -367,8 +367,10 @@ export function createBridgeBackend(armMode, deps = {}) {
       return Object.keys(ds).sort();
     },
     datasetIdentitySame(ctx, el) {
-      const ds1 = createDataset(el, getVgCtx(ctx, el));
-      const ds2 = createDataset(el, getVgCtx(ctx, el));
+      // Read `el.dataset` twice via property access (bridge dataset getter proxy / native DOM getter)
+      // without calling createDataset ourselves — reflects real getter identity behavior.
+      const ds1 = el.dataset;
+      const ds2 = el.dataset;
       return ds1 === ds2;
     },
     datasetOf(ctx, el) {
@@ -379,14 +381,9 @@ export function createBridgeBackend(armMode, deps = {}) {
     },
 
     classList(ctx, el, method, args, via) {
+      // Call bridge createGuardedClassList directly WITHOUT any harness pre-validation.
+      // Whatever the bridge throws (or does not throw / partially applies) is measured as-is.
       const guard = createGuardedClassList(el, getVgCtx(ctx, el));
-      // Validate tokens per DOMTokenList standard (throws SyntaxError / InvalidCharacterError
-      // before mutating, which guarded classList itself intentionally skips for non-DOM tokens).
-      if (method === 'add' || method === 'remove' || method === 'replace') {
-        for (const t of args) validateTokenOrThrow(String(t));
-      } else if (method === 'toggle') {
-        validateTokenOrThrow(String(args[0]));
-      }
       ctxCurrent = ctx;
       const result = runClassBatchOn(el, () => guard[method](...args));
       if (result && typeof result === 'object' && 'changed' in result) return undefined;
@@ -601,8 +598,17 @@ export function createBridgeBackend(armMode, deps = {}) {
     },
 
     applyAttrDiff(ctx, el, attrs) {
-      const res = applyAttributeDiff(el, attrs, getVgCtx(ctx, el));
-      return { changedCount: res.filter((r) => r && r.changed).length };
+      const prevMap = {};
+      for (const k of Object.keys(attrs)) prevMap[k.toLowerCase()] = backend.getAttribute(ctx, el, k);
+      applyAttributeDiff(el, attrs, getVgCtx(ctx, el));
+      // Semantic summary (no non-standard bridge return shape): attribute names whose
+      // actual DOM attribute value differed before vs after this call, sorted.
+      const changedAttributes = Object.keys(attrs).map((k) => k.toLowerCase()).filter((k) => {
+        const prev = prevMap[k] === undefined ? null : prevMap[k];
+        const after = backend.getAttribute(ctx, el, k);
+        return prev !== after;
+      }).sort();
+      return { changedAttributes: Array.from(new Set(changedAttributes)) };
     },
 
     flushCoalescer(ctx) {
@@ -858,19 +864,6 @@ function makePlainBridgeEvent(type, bubbles, cancelable) {
     currentTarget: null,
     target: null,
   };
-}
-
-function validateTokenOrThrow(token) {
-  if (token === '') {
-    const e = new Error("Failed to execute on 'DOMTokenList': The token provided must not be empty.");
-    e.name = 'SyntaxError';
-    throw e;
-  }
-  if (/[\t\n\f\r ]/.test(token)) {
-    const e = new Error(`The token provided ('${token}') contains HTML space characters, which are not valid in tokens.`);
-    e.name = 'InvalidCharacterError';
-    throw e;
-  }
 }
 
 function normalizeListenerOpts(options) {
