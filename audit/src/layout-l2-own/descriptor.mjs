@@ -17,6 +17,24 @@ export function isPlainObject(value) {
     && !ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer);
 }
 
+export function isInvalidateOpEntry(op) {
+  if (!isPlainObject(op)) return false;
+  if (op.__ownBridgeInvalidate === true || op.__ownBridgeStaged === true) return false;
+  const raw = firstDefined(op, ['op', 'opcode', 'type', 'kind']);
+  if (raw === LK2_OPCODES.INVALIDATE) return true;
+  if (typeof raw === 'string') {
+    const name = raw.replace(/[_\-\s]/g, '').toLowerCase();
+    if (name === 'invalidate' || name === 'dirty') return true;
+  }
+  return false;
+}
+
+export function containsExplicitInvalidate(ops, metaInvalidate = false) {
+  if (metaInvalidate === true) return true;
+  if (!Array.isArray(ops)) return false;
+  return ops.some((op) => isInvalidateOpEntry(op));
+}
+
 export function normalizeViewportInput(value, fallback = DEFAULT_VIEWPORT) {
   const src = isPlainObject(value) ? value : {};
   const width = Number(src.width !== undefined ? src.width : (src.w !== undefined ? src.w : fallback.width));
@@ -517,6 +535,8 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
   const nonLayoutStyleOnly = { touched: false, nonLayout: false };
   const removedKeys = [];
   const changedKeys = new Set();
+  const dirtyKeys = new Set();
+  let explicitInvalidate = Boolean(patch.invalidate === true);
 
   if (patch.viewport || patch.width !== undefined || patch.height !== undefined || patch.dpr !== undefined) {
     next.viewport = normalizeViewportInput(patch.viewport || {
@@ -646,6 +666,7 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
   let lk2TextsMap = next._lk2Texts || options.textsMap || new Map();
   if (Array.isArray(patch.ops) && patch.ops.length > 0) {
     if (isLk2OpsList(patch.ops)) {
+      if (containsExplicitInvalidate(patch.ops, patch.invalidate === true)) explicitInvalidate = true;
       const r = applyLk2OpsToModel(next, patch.ops, { ...options, rootPx, fontMetricsProvider, metricsRev, stylesMap: lk2StylesMap, textsMap: lk2TextsMap });
       const outModel = r.model;
       outModel._lk2Styles = r.lk2Styles;
@@ -669,10 +690,12 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       pendingLk2Segment = [];
     };
     for (const op of patch.ops) {
-      if (isLk2SingleOp(op) && (op.op !== 'invalidate' || op.kind !== undefined)) {
+      if (isLk2SingleOp(op)) {
+        if (isInvalidateOpEntry(op)) explicitInvalidate = true;
         pendingLk2Segment.push(op);
         continue;
       }
+      if (isInvalidateOpEntry(op)) explicitInvalidate = true;
       flushLk2Segment();
       if (!isPlainObject(op)) continue;
       if (!op.op && (op.prop || op.property)) {
@@ -695,8 +718,11 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       } else if (name === 'movenode' || name === 'move') {
         upsertNode({ key, parentKey: firstDefined(op, ['parentKey', 'parentId', 'newParentId']) ?? null, order: op.order });
       } else if (name === 'invalidate' || name === 'dirty') {
-        if (key !== undefined && key !== null && next.nodes.has(key)) changedKeys.add(key);
-        else forceFull = true;
+        explicitInvalidate = true;
+        if (key !== undefined && key !== null && next.nodes.has(key)) {
+          changedKeys.add(key);
+          dirtyKeys.add(key);
+        } else forceFull = true;
       } else if (name === 'setchildrenorder') {
         const ids = op.childKeys || op.childIds || op.children || [];
         ids.forEach((ck, idx) => {
@@ -732,10 +758,13 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
   const linked = finalizeModelLinks(next, null);
   linked._lk2Styles = lk2StylesMap;
   linked._lk2Texts = lk2TextsMap;
+  const mergedDirty = new Set([...changedKeys, ...dirtyKeys]);
   return {
     model: linked,
     forceFull,
-    changedKeys: Array.from(changedKeys),
+    changedKeys: Array.from(mergedDirty),
+    dirtyKeys: Array.from(dirtyKeys),
+    explicitInvalidate,
     removedKeys,
     nonLayoutOnly: nonLayoutStyleOnly.touched && nonLayoutStyleOnly.nonLayout,
     lk2Styles: lk2StylesMap,
@@ -829,6 +858,7 @@ export function isLk2OpsList(ops) {
 
 export function isLk2SingleOp(op) {
   if (!isPlainObject(op)) return false;
+  if (op.prop || op.property) return false;
   const rawOp = op.op !== undefined ? op.op : (op.opcode !== undefined ? op.opcode : undefined);
   if (typeof rawOp === 'number') return true;
   if (op.styleId !== undefined || op.textId !== undefined) return true;
@@ -843,7 +873,48 @@ export function isLk2SingleOp(op) {
   if (name === 'movenode' || name === 'move') return op.parentId !== undefined;
   if (name === 'setchildrenorder') return Array.isArray(op.childIds);
   if (name === 'setviewport') return op.op !== undefined;
-  if (name === 'invalidate') return op.kind !== undefined || (typeof op.nodeId === 'number' && op.key === undefined);
+  if (name === 'invalidate' || name === 'dirty') return true;
+  return false;
+}
+
+export function isStructuralOpEntry(op) {
+  if (!isPlainObject(op)) return false;
+  const raw = firstDefined(op, ['op', 'opcode', 'type']);
+  const numCode = typeof raw === 'number'
+    ? raw
+    : (typeof raw === 'string' ? ({
+      'insert-node': LK2_OPCODES.INSERT_NODE,
+      insert: LK2_OPCODES.INSERT_NODE,
+      'add-node': LK2_OPCODES.INSERT_NODE,
+      removesubtree: LK2_OPCODES.REMOVE_SUBTREE,
+      'remove-node': LK2_OPCODES.REMOVE_SUBTREE,
+      remove: LK2_OPCODES.REMOVE_SUBTREE,
+      'move-node': LK2_OPCODES.MOVE_NODE,
+      move: LK2_OPCODES.MOVE_NODE,
+      setchildrenorder: LK2_OPCODES.SET_CHILDREN_ORDER,
+      replacechildren: LK2_OPCODES.SET_CHILDREN_ORDER,
+      reset: LK2_OPCODES.RESET,
+    }[raw.replace(/[_\-\s]/g, '').toLowerCase()] || 0) : 0);
+  return numCode === LK2_OPCODES.INSERT_NODE
+    || numCode === LK2_OPCODES.REMOVE_SUBTREE
+    || numCode === LK2_OPCODES.MOVE_NODE
+    || numCode === LK2_OPCODES.SET_CHILDREN_ORDER
+    || numCode === LK2_OPCODES.RESET;
+}
+
+export function isStructuralInput(input, options = {}) {
+  if (options.forceLayout === true) {
+    // even forceLayout shouldn't bypass node count changes on M28, handled by diff shape check too
+  }
+  if (Array.isArray(input)) return input.some((op) => isStructuralOpEntry(op));
+  if (!isPlainObject(input)) return false;
+  if (input.remove !== undefined || input.removeKeys !== undefined || input.insert !== undefined || input.append !== undefined) return true;
+  if (Array.isArray(input.nodes) && input.nodes.some((n) => n && n.__isNewNode !== true && n.key === undefined && n.id !== undefined && n.styleId !== undefined)) return true;
+  if (Array.isArray(input.ops) && input.ops.some((op) => isStructuralOpEntry(op))) return true;
+  if (input.changedSlots !== undefined || input.slots !== undefined) {
+    const items = Array.isArray(input.changedSlots || input.slots) ? (input.changedSlots || input.slots) : [input.changedSlots || input.slots];
+    return items.some((it) => it && typeof it === 'object' && (it.kind === 'structure' || it.structural === true || isStructuralOpEntry(it)));
+  }
   return false;
 }
 
@@ -887,6 +958,8 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
   const directPatchNodes = [];
   const directPatchOps = [];
   const directPatchRemove = [];
+  const dirtyKeys = [];
+  let explicitInvalidate = false;
   let directViewport = null;
   const pushDirectUpsert = (key, extra) => {
     const idx = directPatchNodes.findIndex((n) => n.key === key);
@@ -1026,13 +1099,15 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         break;
       }
       case LK2_OPCODES.SET_STYLE: {
+        // LK2 SET_STYLE (0x05) = full style record replacement (node.style_idx = new_style_idx).
+        // Partial raw { nodes: [{ key, style }] } patches merge; LK2 SetStyle replaces.
         const key = keyFromLk2Id(op.nodeId);
         const node = next.nodes.get(key);
         const st = styles.get(op.styleId);
         if (!node || !st) {
           forceFull = true;
         } else {
-          node.style = mergeOwnKernelStyle(node.style || {}, st, { rootPx });
+          node.style = normalizeOwnKernelStyle(st, { rootPx });
           node.lk2StyleId = op.styleId;
           pushDirectUpsert(key, { style: node.style });
           changedKeys.add(key);
@@ -1060,17 +1135,29 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         break;
       }
       case LK2_OPCODES.INVALIDATE: {
-        if (op.nodeId !== null && op.nodeId !== undefined) {
+        explicitInvalidate = true;
+        const targetKeys = [];
+        if (op.key !== undefined && op.key !== null) {
+          const key = resolveModelKey(next, op.key);
+          if (next.nodes.has(key)) {
+            changedKeys.add(key);
+            targetKeys.push(key);
+          } else forceFull = true;
+        } else if (op.nodeId !== null && op.nodeId !== undefined) {
           const key = keyFromLk2Id(op.nodeId);
           if (next.nodes.has(key)) {
             changedKeys.add(key);
-            directPatchOps.push({ op: 'invalidate', key });
+            targetKeys.push(key);
           } else forceFull = true;
         } else {
           for (const k of next.nodes.keys()) {
             changedKeys.add(k);
-            directPatchOps.push({ op: 'invalidate', key: k });
+            targetKeys.push(k);
           }
+        }
+        for (const k of targetKeys) {
+          dirtyKeys.push(k);
+          directPatchOps.push({ op: 'invalidate', key: k });
         }
         touchedLayout = true;
         nonLayoutOnly = false;
@@ -1093,6 +1180,8 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
   return {
     model: linked,
     changedKeys: Array.from(changedKeys),
+    dirtyKeys: Array.from(new Set(dirtyKeys)),
+    explicitInvalidate,
     removedKeys,
     forceFull: forceFull || resetPerformed,
     nonLayoutOnly: nonLayoutOnly && !touchedLayout,

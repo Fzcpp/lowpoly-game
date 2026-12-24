@@ -2,6 +2,14 @@ import { STYLE_FIELD_KEYS, normalizeStyle, normalizeTextBundle } from '../lk2/fr
 
 const STYLE_KEY_SET = new Set(STYLE_FIELD_KEYS);
 
+const LAYOUT_SHORTHAND_KEYS = new Set([
+  'padding', 'paddingBlock', 'paddingInline',
+  'margin', 'marginBlock', 'marginInline',
+  'flex', 'flexFlow',
+  'borderWidth', 'border', 'borderTop', 'borderRight', 'borderBottom', 'borderLeft',
+  'inset',
+]);
+
 const LENGTH_KEYS = new Set([
   'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight',
   'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
@@ -53,7 +61,7 @@ export function isLayoutStyleProp(prop) {
   const key = normalizeCssPropName(prop);
   if (isPaintOnlyStyleProp(key)) return false;
   if (key.startsWith('--')) return false;
-  return STYLE_KEY_SET.has(key);
+  return STYLE_KEY_SET.has(key) || LAYOUT_SHORTHAND_KEYS.has(key);
 }
 
 function splitCssTokens(value) {
@@ -95,6 +103,90 @@ export function formatStyleValue(key, value, rootPx = 16) {
   return text;
 }
 
+function formatBasisValue(token, rootPx) {
+  const s = String(token).trim();
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(s)) return s === '0' ? '0%' : `${s}px`;
+  return formatStyleValue('flexBasis', s, rootPx);
+}
+
+function expandFlexShorthand(rawVal, rootPx, expanded) {
+  const parts = splitCssTokens(rawVal);
+  if (parts.length === 0) return;
+  const kw = parts[0].toLowerCase();
+  if (parts.length === 1 && kw === 'none') {
+    expanded.flexGrow = '0';
+    expanded.flexShrink = '0';
+    expanded.flexBasis = 'auto';
+    return;
+  }
+  if (parts.length === 1 && kw === 'auto') {
+    expanded.flexGrow = '1';
+    expanded.flexShrink = '1';
+    expanded.flexBasis = 'auto';
+    return;
+  }
+  if (parts.length === 1 && (kw === 'initial' || kw === 'initial')) {
+    expanded.flexGrow = '0';
+    expanded.flexShrink = '1';
+    expanded.flexBasis = 'auto';
+    return;
+  }
+  const isNumToken = (t) => /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(String(t).trim());
+
+  if (parts.length === 1) {
+    if (isNumToken(parts[0])) {
+      expanded.flexGrow = formatStyleValue('flexGrow', Number(parts[0]), rootPx);
+      expanded.flexShrink = '1';
+      expanded.flexBasis = '0%';
+    } else {
+      expanded.flexGrow = '1';
+      expanded.flexShrink = '1';
+      expanded.flexBasis = formatBasisValue(parts[0], rootPx);
+    }
+    return;
+  }
+
+  const growVal = isNumToken(parts[0]) ? Number(parts[0]) : parts[0];
+  expanded.flexGrow = isNumToken(parts[0]) ? String(growVal) : formatStyleValue('flexGrow', growVal, rootPx);
+  if (isNumToken(parts[1])) {
+    expanded.flexShrink = String(Number(parts[1]));
+    expanded.flexBasis = parts.length >= 3 ? formatBasisValue(parts[2], rootPx) : '0%';
+  } else {
+    expanded.flexShrink = '1';
+    expanded.flexBasis = parts.length >= 3 ? formatBasisValue(parts[2], rootPx) : formatBasisValue(parts[1], rootPx);
+  }
+}
+
+function expandFlexFlowShorthand(rawVal, expanded) {
+  const tokens = splitCssTokens(rawVal).map((t) => t.toLowerCase());
+  for (const t of tokens) {
+    if (t === 'row' || t === 'row-reverse' || t === 'column' || t === 'column-reverse') expanded.flexDirection = t;
+    else if (t === 'nowrap' || t === 'wrap' || t === 'wrap-reverse') expanded.flexWrap = t;
+  }
+}
+
+function expandBorderSideShorthand(sideKey, rawVal, rootPx, expanded) {
+  const prefix = sideKey === 'border' ? 'border' : sideKey;
+  const parts = splitCssTokens(rawVal);
+  const widthKw = new Set(['thin', 'medium', 'thick']);
+  const styleKw = new Set(['none', 'hidden', 'dotted', 'dashed', 'solid', 'double', 'groove', 'ridge', 'inset', 'outset']);
+  for (const p of parts) {
+    const lower = p.toLowerCase();
+    if (styleKw.has(lower)) {
+      if (lower === 'none' || lower === 'hidden') expanded[`${prefix}Width`] = '0px';
+      continue;
+    }
+    if (widthKw.has(lower)) {
+      expanded[`${prefix}Width`] = lower === 'thin' ? '1px' : (lower === 'medium' ? '3px' : '5px');
+      continue;
+    }
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|em|rem|%)?$/i.test(p) || typeof p === 'number') {
+      expanded[`${prefix}Width`] = formatStyleValue(`${prefix}Width`, p, rootPx);
+      break;
+    }
+  }
+}
+
 function expandBoxShorthand(prefix, suffix, rawValue, rootPx, target) {
   const parts = splitCssTokens(rawValue);
   if (parts.length === 0) return;
@@ -119,12 +211,49 @@ export function expandStyleShorthands(input, rootPx = 16) {
       expandBoxShorthand('padding', '', rawVal, rootPx, expanded);
       continue;
     }
+    if (key === 'paddingInline') {
+      const parts = splitCssTokens(rawVal);
+      const left = parts[0] !== undefined ? parts[0] : 0;
+      const right = parts[1] !== undefined ? parts[1] : left;
+      expanded.paddingLeft = formatStyleValue('paddingLeft', left, rootPx);
+      expanded.paddingRight = formatStyleValue('paddingRight', right, rootPx);
+      continue;
+    }
     if (key === 'margin') {
       expandBoxShorthand('margin', '', rawVal, rootPx, expanded);
       continue;
     }
+    if (key === 'marginBlock') {
+      expandBoxShorthand('margin', '', rawVal, rootPx, expanded);
+      continue;
+    }
+    if (key === 'marginInline') {
+      const parts = splitCssTokens(rawVal);
+      const left = parts[0] !== undefined ? parts[0] : 0;
+      const right = parts[1] !== undefined ? parts[1] : left;
+      expanded.marginLeft = formatStyleValue('marginLeft', left, rootPx);
+      expanded.marginRight = formatStyleValue('marginRight', right, rootPx);
+      continue;
+    }
+    if (key === 'inset') {
+      const parts = splitCssTokens(rawVal);
+      const [top, right = top, bottom = top, left = right] = parts;
+      expanded.top = formatStyleValue('top', top, rootPx);
+      expanded.right = formatStyleValue('right', right, rootPx);
+      expanded.bottom = formatStyleValue('bottom', bottom, rootPx);
+      expanded.left = formatStyleValue('left', left, rootPx);
+      continue;
+    }
     if (key === 'borderWidth') {
       expandBoxShorthand('border', 'Width', rawVal, rootPx, expanded);
+      continue;
+    }
+    if (key === 'border' || key === 'borderTop' || key === 'borderRight' || key === 'borderBottom' || key === 'borderLeft') {
+      if (key === 'border') {
+        for (const side of ['borderTop', 'borderRight', 'borderBottom', 'borderLeft']) expandBorderSideShorthand(side, rawVal, rootPx, expanded);
+      } else {
+        expandBorderSideShorthand(key, rawVal, rootPx, expanded);
+      }
       continue;
     }
     if (key === 'gap') {
@@ -136,20 +265,11 @@ export function expandStyleShorthands(input, rootPx = 16) {
       continue;
     }
     if (key === 'flex') {
-      const parts = splitCssTokens(rawVal);
-      if (parts[0] === 'none') {
-        expanded.flexGrow = '0';
-        expanded.flexShrink = '0';
-        expanded.flexBasis = 'auto';
-      } else if (parts[0] === 'auto') {
-        expanded.flexGrow = '1';
-        expanded.flexShrink = '1';
-        expanded.flexBasis = 'auto';
-      } else {
-        if (parts.length >= 1) expanded.flexGrow = formatStyleValue('flexGrow', parts[0], rootPx);
-        if (parts.length >= 2) expanded.flexShrink = formatStyleValue('flexShrink', parts[1], rootPx);
-        if (parts.length >= 3) expanded.flexBasis = formatStyleValue('flexBasis', parts[2], rootPx);
-      }
+      expandFlexShorthand(rawVal, rootPx, expanded);
+      continue;
+    }
+    if (key === 'flexFlow') {
+      expandFlexFlowShorthand(rawVal, expanded);
       continue;
     }
     if (!STYLE_KEY_SET.has(key)) continue;
@@ -182,11 +302,13 @@ export function mergeOwnKernelStyle(baseStyle = {}, patchStyle = {}, options = {
   for (const rawKey of Object.keys(patch)) {
     if (patch[rawKey] === undefined) continue;
     const key = normalizeCssPropName(rawKey);
-    if (key === 'padding' || key === 'paddingBlock') groups.add('padding');
-    else if (key === 'margin') groups.add('margin');
+    if (key === 'padding' || key === 'paddingBlock' || key === 'paddingInline') groups.add('padding');
+    else if (key === 'margin' || key === 'marginBlock' || key === 'marginInline') groups.add('margin');
     else if (key === 'borderWidth') groups.add('borderWidth');
+    else if (key === 'border') groups.add('borderAll');
     else if (key === 'gap') groups.add('gap');
     else if (key === 'flex') groups.add('flex');
+    else if (key === 'flexFlow') groups.add('flexFlow');
     if (isPaintOnlyStyleProp(key) || key.startsWith('--')) delete next[key];
   }
 
@@ -199,10 +321,22 @@ export function mergeOwnKernelStyle(baseStyle = {}, patchStyle = {}, options = {
   if (groups.has('borderWidth')) {
     for (const k of ['borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth']) delete next[k];
   }
+  if (groups.has('borderAll')) {
+    for (const k of ['borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth']) delete next[k];
+  }
   if (groups.has('gap')) {
     delete next.rowGap;
     delete next.columnGap;
     delete next.gap;
+  }
+  if (groups.has('flex')) {
+    delete next.flexGrow;
+    delete next.flexShrink;
+    delete next.flexBasis;
+  }
+  if (groups.has('flexFlow')) {
+    delete next.flexDirection;
+    delete next.flexWrap;
   }
 
   const patchExpanded = expandStyleShorthands(patch, rootPx);

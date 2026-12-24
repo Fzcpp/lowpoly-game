@@ -13,7 +13,9 @@ import {
   applySlotChangesToModel,
   buildAuditDeltaPatch,
   buildModelFromInput,
+  containsExplicitInvalidate,
   extractDirectNodeChange,
+  isStructuralInput,
   cloneModel,
   isLk2OpsList,
   isPlainObject,
@@ -351,59 +353,83 @@ export function createOwnKernelLayoutBridge(options = {}) {
   }
 
   function writeSchedulerAbsolute(entry) {
+    // Geometry fields on schedulerRecord are owned by LayoutScheduler._applyKernelBoxes.
+    // Only read originX/Y back so bridge geometry stays consistent with M28 origin commits.
     const rec = entry.schedulerRecord;
-    if (!rec || !rec.absoluteRects) return;
-    entry.originX = rec.originX;
-    entry.originY = rec.originY;
-    const ox = Math.fround(entry.originX - entry.scrollX);
-    const oy = Math.fround(entry.originY - entry.scrollY);
-    const rel = entry.geometryTable.relativeRects;
-    for (let i = 0; i + 3 < rel.length && i + 3 < rec.absoluteRects.length; i += 4) {
-      rec.absoluteRects[i] = Math.fround(rel[i] + ox);
-      rec.absoluteRects[i + 1] = Math.fround(rel[i + 1] + oy);
-      rec.absoluteRects[i + 2] = rel[i + 2];
-      rec.absoluteRects[i + 3] = rel[i + 3];
-    }
+    if (!rec) return;
+    if (Number.isFinite(rec.originX)) entry.originX = rec.originX;
+    if (Number.isFinite(rec.originY)) entry.originY = rec.originY;
   }
 
-  function buildBridgeSoaFromKernel(entry, res, isFullKind, removedLocalIndices = []) {
+  function buildBridgeSoaFromKernel(entry, res, isFullKind, removalMeta = null) {
     const kSoa = res && res.boxesSoA;
-    const needed = Math.max(64, entry.nodeIds.length + 16);
+    const count = kSoa && typeof kSoa.boxCount === 'number' ? kSoa.boxCount : (res && res.boxCount) || 0;
+    const needed = Math.max(64, count + 16);
     if (!entry.soa) entry.soa = createBridgeSoa(needed);
     const soa = entry.soa;
     ensureBridgeSoaCapacity(soa, needed);
 
-    const count = kSoa && typeof kSoa.boxCount === 'number' ? kSoa.boxCount : (res && res.boxCount) || 0;
+    const prevLiveIds = removalMeta && Array.isArray(removalMeta.prevLiveIds) ? removalMeta.prevLiveIds : (isFullKind ? [] : entry.nodeIds.slice());
+    const prevLiveKeys = removalMeta && Array.isArray(removalMeta.prevLiveKeys) ? removalMeta.prevLiveKeys : null;
+
     soa.frameStamp += 1;
     soa.fullSnapshot = Boolean(isFullKind);
     soa.flags = isFullKind ? 1 : 0;
     soa.status = res && res.status !== undefined ? res.status : 0;
     soa.boxCount = count;
-    soa.removedCount = removedLocalIndices.length;
-    soa.nodeKeys = new Array(Math.max(count, entry.nodeIds.length));
+
+    // Compute exact removed bridge nodeIds from previous live list vs current surviving list.
+    const currentLiveIdSet = new Set(entry.nodeIds.slice(0, entry.nodeCount !== undefined ? entry.nodeCount : entry.orderedKeys.length));
+    const removedIds = [];
+    const removedSet = new Set();
+    if (prevLiveIds.length > 0) {
+      for (let i = 0; i < prevLiveIds.length; i += 1) {
+        const id = prevLiveIds[i];
+        if (!currentLiveIdSet.has(id) && !removedSet.has(id)) {
+          removedSet.add(id);
+          removedIds.push(id);
+        }
+      }
+    } else if (removalMeta && Array.isArray(removalMeta.removedLocalIds)) {
+      for (const id of removalMeta.removedLocalIds) {
+        if (!currentLiveIdSet.has(id) && !removedSet.has(id)) {
+          removedSet.add(id);
+          removedIds.push(id);
+        }
+      }
+    }
+    soa.removedCount = removedIds.length;
+    soa.removedIds.fill(0);
+    for (let i = 0; i < removedIds.length; i += 1) soa.removedIds[i] = removedIds[i] >>> 0;
+    void prevLiveKeys;
 
     const ordered = entry.orderedKeys || [];
-    const indexByKey = new Map(ordered.map((k, i) => [k, i]));
-    const rootX = kSoa && count > 0 ? (Number(kSoa.x[0]) || 0) : (soa._kernelRootX || 0);
-    const rootY = kSoa && count > 0 ? (Number(kSoa.y[0]) || 0) : (soa._kernelRootY || 0);
-    if (count > 0) { soa._kernelRootX = rootX; soa._kernelRootY = rootY; }
+    const localCount = Math.min(entry.nodeIds.length, ordered.length);
+    const rootX = kSoa && count > 0 ? (Number(kSoa.x[0]) || 0) : 0;
+    const rootY = kSoa && count > 0 ? (Number(kSoa.y[0]) || 0) : 0;
+    soa._kernelRootX = rootX;
+    soa._kernelRootY = rootY;
 
     soa.boxIds.fill(0);
     soa.nodeIds.fill(0);
     soa.boxDirtyStamp.fill(0);
+    soa.boxFlags.fill(0);
 
+    // Map kernel-returned rows by node key so slot i always corresponds to entry.orderedKeys[i] / entry.nodeIds[i].
+    const rowByKey = new Map();
     for (let b = 0; b < count; b += 1) {
       const key = kSoa && kSoa.nodeKeys ? kSoa.nodeKeys[b] : undefined;
-      let localIdx = indexByKey.get(key);
-      if (localIdx === undefined) {
-        const kId = kSoa && kSoa.nodeIds ? kSoa.nodeIds[b] : undefined;
-        if (kId !== undefined) localIdx = ordered.indexOf(kId);
-      }
-      if (localIdx === undefined || localIdx < 0 || localIdx >= entry.nodeIds.length) localIdx = b < entry.nodeIds.length ? b : -1;
-      if (localIdx < 0) continue;
+      rowByKey.set(key, b);
+    }
 
-      const slot = localIdx;
-      const id = entry.nodeIds[localIdx] >>> 0;
+    const usedRows = new Set();
+    let slot = 0;
+    const placeRow = (b, keyForSlot, idForSlot) => {
+      if (b < 0 || b >= count || usedRows.has(b) || slot >= count) return;
+      usedRows.add(b);
+      const s = slot;
+      slot += 1;
+      const id = idForSlot >>> 0;
       const x = kSoa ? Number(kSoa.x[b]) || 0 : 0;
       const y = kSoa ? Number(kSoa.y[b]) || 0 : 0;
       const w = kSoa ? Number(kSoa.w[b]) || 0 : 0;
@@ -415,31 +441,30 @@ export function createOwnKernelLayoutBridge(options = {}) {
       const cw = kSoa ? Number(kSoa.contentW[b]) || 0 : w;
       const ch = kSoa ? Number(kSoa.contentH[b]) || 0 : h;
 
-      soa.boxIds[slot] = id;
-      soa.nodeIds[slot] = id;
-      soa.boxRect[slot * 4] = rx;
-      soa.boxRect[slot * 4 + 1] = ry;
-      soa.boxRect[slot * 4 + 2] = w;
-      soa.boxRect[slot * 4 + 3] = h;
-      soa.boxContent[slot * 4] = cx;
-      soa.boxContent[slot * 4 + 1] = cy;
-      soa.boxContent[slot * 4 + 2] = cw;
-      soa.boxContent[slot * 4 + 3] = ch;
-      soa.boxFlags[slot] = isFullKind ? 3 : 1;
-      soa.boxDirtyStamp[slot] = soa.frameStamp;
-      soa.x[slot] = x;
-      soa.y[slot] = y;
-      soa.w[slot] = w;
-      soa.h[slot] = h;
-      soa.contentX[slot] = kSoa ? Number(kSoa.contentX[b]) || 0 : 0;
-      soa.contentY[slot] = kSoa ? Number(kSoa.contentY[b]) || 0 : 0;
-      soa.contentW[slot] = cw;
-      soa.contentH[slot] = ch;
-      soa.baselineY[slot] = kSoa ? Number(kSoa.baselineY[b]) || 0 : 0;
-      soa.lineCount[slot] = kSoa ? Number(kSoa.lineCount[b]) || 0 : 0;
-      soa.flagsPerBox[slot] = kSoa && kSoa.flags ? Number(kSoa.flags[b]) || 0 : 0;
-      soa.nodeKeys[slot] = key !== undefined ? key : ordered[localIdx];
-      const rawBase = slot * 12;
+      soa.boxIds[s] = id;
+      soa.nodeIds[s] = id;
+      soa.boxRect[s * 4] = rx;
+      soa.boxRect[s * 4 + 1] = ry;
+      soa.boxRect[s * 4 + 2] = w;
+      soa.boxRect[s * 4 + 3] = h;
+      soa.boxContent[s * 4] = cx;
+      soa.boxContent[s * 4 + 1] = cy;
+      soa.boxContent[s * 4 + 2] = cw;
+      soa.boxContent[s * 4 + 3] = ch;
+      soa.boxFlags[s] = isFullKind ? 3 : 1;
+      soa.boxDirtyStamp[s] = soa.frameStamp;
+      soa.x[s] = x;
+      soa.y[s] = y;
+      soa.w[s] = w;
+      soa.h[s] = h;
+      soa.contentX[s] = kSoa ? Number(kSoa.contentX[b]) || 0 : 0;
+      soa.contentY[s] = kSoa ? Number(kSoa.contentY[b]) || 0 : 0;
+      soa.contentW[s] = cw;
+      soa.contentH[s] = ch;
+      soa.baselineY[s] = kSoa ? Number(kSoa.baselineY[b]) || 0 : 0;
+      soa.lineCount[s] = kSoa ? Number(kSoa.lineCount[b]) || 0 : 0;
+      soa.flagsPerBox[s] = kSoa && kSoa.flags ? Number(kSoa.flags[b]) || 0 : 0;
+      const rawBase = s * 12;
       soa.raw[rawBase] = id;
       soa.raw[rawBase + 1] = x;
       soa.raw[rawBase + 2] = y;
@@ -449,28 +474,30 @@ export function createOwnKernelLayoutBridge(options = {}) {
       soa.raw[rawBase + 6] = cy;
       soa.raw[rawBase + 7] = cw;
       soa.raw[rawBase + 8] = ch;
-      soa.raw[rawBase + 9] = soa.baselineY[slot];
-      soa.raw[rawBase + 10] = soa.flagsPerBox[slot];
-      soa.raw[rawBase + 11] = soa.lineCount[slot];
-    }
+      soa.raw[rawBase + 9] = soa.baselineY[s];
+      soa.raw[rawBase + 10] = soa.flagsPerBox[s];
+      soa.raw[rawBase + 11] = soa.lineCount[s];
+      void keyForSlot;
+    };
 
-    // Assign slot entries for remaining nodeIds so full-snapshot consumers never read stale ids.
-    for (let slot = 0; slot < entry.nodeIds.length; slot += 1) {
-      if (soa.boxIds[slot] === 0) {
-        soa.boxIds[slot] = entry.nodeIds[slot] >>> 0;
-        soa.nodeIds[slot] = entry.nodeIds[slot] >>> 0;
-        soa.boxDirtyStamp[slot] = soa.frameStamp;
-        if (soa.nodeKeys[slot] === undefined) soa.nodeKeys[slot] = ordered[slot];
+    for (let i = 0; i < localCount && slot < count; i += 1) {
+      const key = ordered[i];
+      const b = rowByKey.get(key);
+      if (b !== undefined && !usedRows.has(b)) placeRow(b, key, entry.nodeIds[i]);
+    }
+    for (let b = 0; b < count && slot < count; b += 1) {
+      if (!usedRows.has(b)) {
+        const key = kSoa && kSoa.nodeKeys ? kSoa.nodeKeys[b] : b;
+        const nextId = slot < entry.nodeIds.length ? entry.nodeIds[slot] : (b + 1);
+        placeRow(b, key, nextId);
       }
     }
 
-    soa.removedCount = 0;
-    if (!isFullKind) {
-      for (const idx of removedLocalIndices) {
-        if (idx >= 0 && idx < entry.nodeIds.length && soa.removedCount < soa.removedIds.length) {
-          soa.removedIds[soa.removedCount++] = entry.nodeIds[idx];
-        }
-      }
+    // Strict invariant: slots [0, boxCount) have unique non-zero live IDs; slots >= boxCount are 0.
+    soa.nodeKeys = new Array(count);
+    for (let i = 0; i < count; i += 1) {
+      const origIdx = i < ordered.length ? i : -1;
+      soa.nodeKeys[i] = origIdx >= 0 ? ordered[origIdx] : (kSoa && kSoa.nodeKeys ? kSoa.nodeKeys[i] : undefined);
     }
 
     return soa;
@@ -533,40 +560,50 @@ export function createOwnKernelLayoutBridge(options = {}) {
   }
 
   function syncEntryGeometry(entry, soa, isFullKind) {
-    const n4 = Math.max(4, entry.nodeIds.length * 4);
-    if (entry.geometryTable.localRects.length < n4) {
-      entry.geometryTable.localRects = new Float32Array(n4);
-      entry.geometryTable.relativeRects = new Float32Array(n4);
-      entry.geometryTable.screenRects = new Float32Array(n4);
-    }
-    syncGeometryTableFromSoA(entry.geometryTable, soa, {
-      kind: isFullKind ? 'full' : 'delta',
-      fullSnapshot: isFullKind,
-      nodeIds: entry.nodeIds,
-      originX: entry.originX,
-      originY: entry.originY,
-      scrollX: entry.scrollX,
-      scrollY: entry.scrollY,
-      transforms: entry.transforms,
-    });
+    const count = soa.boxCount || 0;
+    const n4 = count * 4;
     if (entry.schedulerRecord) {
-      const rel = new Float32Array(entry.geometryTable.relativeRects);
-      entry.schedulerRecord.relativeRects = rel;
-      entry.schedulerRecord.nodeIds = entry.nodeIds.slice();
-      if (!entry.schedulerRecord.absoluteRects || entry.schedulerRecord.absoluteRects.length !== rel.length) {
-        entry.schedulerRecord.absoluteRects = new Float32Array(rel.length);
-      }
-      entry.schedulerRecord.hasLayoutBaseline = true;
-      entry.schedulerRecord.g0Valid = true;
-      writeSchedulerAbsolute(entry);
+      entry.originX = entry.schedulerRecord.originX;
+      entry.originY = entry.schedulerRecord.originY;
     }
+    const t = entry.geometryTable;
+    t.localRects = new Float32Array(n4);
+    t.relativeRects = new Float32Array(n4);
+    t.screenRects = new Float32Array(n4);
+    t.nodeIds = Array.from(soa.boxIds.subarray(0, count));
+    t.localIndicesByKernelId = new Map(t.nodeIds.map((id, idx) => [id, idx]));
+    t.originX = entry.originX;
+    t.originY = entry.originY;
+    t.scrollX = entry.scrollX;
+    t.scrollY = entry.scrollY;
+
+    if (n4 > 0) {
+      syncGeometryTableFromSoA(t, soa, {
+        kind: isFullKind ? 'full' : 'delta',
+        fullSnapshot: true,
+        nodeIds: t.nodeIds,
+        originX: entry.originX,
+        originY: entry.originY,
+        scrollX: entry.scrollX,
+        scrollY: entry.scrollY,
+        transforms: entry.transforms,
+      });
+    }
+    // Defensive exact-length truncation so external geometry-sync never leaves stale tail rects.
+    if (t.relativeRects.length !== n4) t.relativeRects = t.relativeRects.slice(0, n4);
+    if (t.localRects.length !== n4) t.localRects = t.localRects.slice(0, n4);
+    if (t.screenRects.length !== n4) t.screenRects = t.screenRects.slice(0, n4);
+
+    entry.relativeRects = new Float32Array(t.relativeRects);
+    entry.screenRects = new Float32Array(t.screenRects);
+    entry.absoluteRects = new Float32Array(t.screenRects);
+
     bridge.syncGeometryStore(entry);
     if (bridge.geometryStore) {
       bridge.geometryStore.register(entry.instanceId, {
-        nodeIds: entry.nodeIds,
-        table: entry.geometryTable,
+        nodeIds: t.nodeIds.slice(),
+        table: t,
         transforms: entry.transforms,
-        record: entry.schedulerRecord || undefined,
       });
     }
   }
@@ -734,6 +771,9 @@ export function createOwnKernelLayoutBridge(options = {}) {
   function runDeltaWithSelfHeal(entry, kernelPatch, nextModel, viewport, meta = {}) {
     const vp = normalizeViewportInput(viewport || nextModel.viewport || entry.viewport, entry.viewport);
     nextModel.viewport = vp;
+    const prevLiveIds = entry.nodeIds.slice();
+    const prevLiveKeys = (entry.orderedKeys || []).slice();
+    const prevLiveNodeCount = prevLiveIds.length;
 
     if (meta.forceFull || isSessionAwaitingFull(entry)) {
       const cause = meta.cause || (isSessionAwaitingFull(entry) ? 'session-awaiting-full' : (meta.reason || 'force-full'));
@@ -782,8 +822,9 @@ export function createOwnKernelLayoutBridge(options = {}) {
       entry.needsFullPending = false;
       metrics.deltaApplied += 1;
       const kind = res && res.kind === 'full' ? 'full' : 'delta';
-      const soa = buildBridgeSoaFromKernel(entry, res, kind === 'full');
+      const soa = buildBridgeSoaFromKernel(entry, res, kind === 'full', { prevLiveIds, prevLiveKeys });
       syncEntryGeometry(entry, soa, kind === 'full');
+      const structureChanged = prevLiveNodeCount !== entry.nodeIds.length || !sameArray(prevLiveIds, entry.nodeIds);
       return {
         ...baseResultFields(entry, deltaMade, fullMade1),
         ok: true,
@@ -804,7 +845,8 @@ export function createOwnKernelLayoutBridge(options = {}) {
         boxesSoA: soa,
         kernelSoA: res ? res.boxesSoA : undefined,
         response: res || undefined,
-        ...geometryArrays(entry),
+        structureChanged,
+        ...(structureChanged ? {} : geometryArrays(entry)),
       };
     }
 
@@ -873,6 +915,9 @@ export function createOwnKernelLayoutBridge(options = {}) {
     let needsFullReason = options2.needsFullReason || null;
     let explicitInvalidate = Boolean(options2.invalidate);
     let directKernelPatch = options2._precomputed ? options2._precomputed.kernelPatch : null;
+    const explicitViewportInput = options2.viewport || (isPlainObject(input) && input.viewport) || null;
+    let dirtyKeys = null;
+    const prevKernelVp = normalizeViewportInput(entry.committedViewport || (entry.committedModel && entry.committedModel.viewport) || prevModel.viewport, prevModel.viewport);
 
     if (options2._precomputed) {
       nextModel = options2._precomputed.nextModel;
@@ -881,9 +926,16 @@ export function createOwnKernelLayoutBridge(options = {}) {
       nonLayoutOnly = Boolean(options2._precomputed.nonLayoutOnly);
       forceFull = forceFull || Boolean(options2._precomputed.forceFull);
       if (options2._precomputed.needsFullReason) needsFullReason = options2._precomputed.needsFullReason;
-      if (options2._precomputed.kernelPatch) {
-        const kPatch = options2._precomputed.kernelPatch;
+      if (options2._precomputed.kernelPatch || options2._precomputed.explicitInvalidate) {
+        nextModel.viewport = vp;
+        const kPatch = Object.assign({}, options2._precomputed.kernelPatch || {});
+        if (options2._precomputed.explicitInvalidate || options2.invalidate) {
+          const rootKey = (nextModel.orderedKeys || nextModel.order || [])[0];
+          kPatch.ops = (kPatch.ops || []).concat([{ op: 'invalidate', ...(rootKey !== undefined ? { key: rootKey } : {}) }]);
+        }
+        if (vpChanged(prevKernelVp, vp) && !kPatch.viewport) kPatch.viewport = vp;
         const res = runDeltaWithSelfHeal(entry, kPatch, nextModel, vp, { reason: options2.reason || 'bridge-delta', cause: options2.cause });
+        if (options2.fromScheduler) res._forScheduler = true;
         return res;
       }
     }
@@ -901,9 +953,15 @@ export function createOwnKernelLayoutBridge(options = {}) {
     }
 
     if (input === null || input === undefined) {
-      entry.model = cloneModel(prevModel);
-      entry.committedModel = cloneModel(prevModel);
-      return makeReusedResult(entry, 'noop');
+      if (explicitViewportInput) {
+        input = { viewport: explicitViewportInput };
+      } else if (explicitInvalidate) {
+        input = { ops: [{ op: 'invalidate' }] };
+      } else {
+        entry.model = cloneModel(prevModel);
+        entry.committedModel = cloneModel(prevModel);
+        return makeReusedResult(entry, 'noop');
+      }
     }
 
     if (inputIsLk2Ops) {
@@ -915,7 +973,9 @@ export function createOwnKernelLayoutBridge(options = {}) {
       nonLayoutOnly = r.nonLayoutOnly;
       if (opsList.some((o) => (typeof o.op === 'number' ? o.op : null) === LK2_OPCODES.SET_VIEWPORT)) nonLayoutOnly = false;
       explicitChangedKeys = r.changedKeys;
+      dirtyKeys = r.dirtyKeys || null;
       removedKeys = r.removedKeys;
+      if (r.explicitInvalidate) explicitInvalidate = true;
       entry.lk2Styles = r.lk2Styles;
       entry.lk2Texts = r.lk2Texts;
       if (r.kernelPatch) directKernelPatch = r.kernelPatch;
@@ -944,7 +1004,9 @@ export function createOwnKernelLayoutBridge(options = {}) {
         if (r.lk2Styles) entry.lk2Styles = r.lk2Styles;
         if (r.lk2Texts) entry.lk2Texts = r.lk2Texts;
         explicitChangedKeys = r.changedKeys;
+        dirtyKeys = r.dirtyKeys || null;
         removedKeys = r.removedKeys;
+        if (r.explicitInvalidate || containsExplicitInvalidate(input.ops, input.invalidate === true)) explicitInvalidate = true;
         if (input.needsFull) {
           forceFull = true;
           needsFullReason = needsFullReason || input.reason || 'patch-needs-full';
@@ -953,7 +1015,7 @@ export function createOwnKernelLayoutBridge(options = {}) {
           nonLayoutOnly = true;
         }
       }
-      if (input.invalidate) explicitInvalidate = true;
+      if (input.invalidate || containsExplicitInvalidate(input.ops)) explicitInvalidate = true;
     } else {
       const slotsInput = options2.changedSlots !== undefined ? options2.changedSlots
         : (isPlainObject(input) && input.changedSlots !== undefined ? input.changedSlots
@@ -973,21 +1035,33 @@ export function createOwnKernelLayoutBridge(options = {}) {
       }
       nonLayoutOnly = r.nonLayoutOnly && !options2.forceLayout;
       explicitChangedKeys = r.changedKeys;
+      dirtyKeys = r.changedKeys || null;
       if (Array.isArray(unwrapped)) commitSlotValues(entry, unwrapped);
       else if (isPlainObject(unwrapped)) {
         for (const item of r.changedKeys || []) void item;
       }
     }
 
-    nextModel.viewport = nextModel.viewport || vp;
+    nextModel.viewport = normalizeViewportInput(explicitViewportInput || nextModel.viewport || vp, vp);
+    nextModel.viewport = normalizeViewportInput(vp, nextModel.viewport);
+    if (explicitViewportInput) nextModel.viewport = normalizeViewportInput(explicitViewportInput, vp);
     entry.pendingModel = cloneModel(nextModel);
 
     const kernelBaseModel = entry.committedModel || prevModel;
     const effectiveChangedKeys = kernelBaseModel === prevModel ? explicitChangedKeys : null;
-    const diff = directKernelPatch
-      ? { patch: directKernelPatch, hasOps: Object.keys(directKernelPatch).length > 0 }
+    const diff = directKernelPatch && !isStructuralInput(input) && Object.keys(directKernelPatch).length > 0
+      ? { patch: Object.assign({}, directKernelPatch), hasOps: Object.keys(directKernelPatch).length > 0 }
       : buildAuditDeltaPatch(kernelBaseModel, nextModel, effectiveChangedKeys, removedKeys, { viewport: nextModel.viewport });
-    if (nonLayoutOnly && !forceFull && !options2.forceLayout && diff.hasOps && !explicitInvalidate) {
+    if (directKernelPatch && directKernelPatch.ops && diff.patch.ops === undefined && !containsExplicitInvalidate(directKernelPatch.ops)) {
+      diff.patch.ops = directKernelPatch.ops;
+      diff.hasOps = true;
+    }
+
+    const kernelViewportChanged = vpChanged(prevKernelVp, nextModel.viewport) || vpChanged(kernelBaseModel.viewport, nextModel.viewport);
+    if (kernelViewportChanged) diff.patch.viewport = normalizeViewportInput(nextModel.viewport);
+
+    const fromScheduler = Boolean(options2.fromScheduler || options2.forceLayout);
+    if (nonLayoutOnly && !forceFull && !fromScheduler && !options2.forceLayout && !kernelViewportChanged && !explicitInvalidate) {
       // Pure paint-only property changes: update retained model locally without kernel steps.
       entry.model = cloneModel(nextModel);
       entry.committedModel = cloneModel(nextModel);
@@ -996,14 +1070,23 @@ export function createOwnKernelLayoutBridge(options = {}) {
       return makeReusedResult(entry, 'paint-only-non-layout');
     }
 
-    if (forceFull) {
-      const cause = needsFullReason || options2.reason || 'bridge-needs-full';
+    const structuralChange = Boolean(
+      (removedKeys && removedKeys.length > 0)
+      || (explicitChangedKeys && explicitChangedKeys.some((k) => !kernelBaseModel.nodes.has(k)))
+      || diff.patch.remove !== undefined
+      || hasNewNodesInPatch(diff.patch, kernelBaseModel)
+      || isStructuralInput(input)
+      || prevModel.order.join(',') !== nextModel.order.join(','),
+    );
+
+    if (forceFull || (fromScheduler && structuralChange && !options2.allowDeltaStructure)) {
+      const cause = needsFullReason || options2.reason || (kernelViewportChanged && !structuralChange ? 'viewport-or-invalidate' : 'bridge-needs-full');
       const fullRes = runKernelFull(entry, nextModel, nextModel.viewport, cause, true);
-      if (fullRes.ok) notifyFallback(entry, cause, fullRes);
+      if (forceFull && !needsFullReason && fullRes.ok) notifyFallback(entry, cause, fullRes);
       return fullRes;
     }
 
-    if (!diff.hasOps && !explicitInvalidate) {
+    if (!diff.hasOps && !explicitInvalidate && !kernelViewportChanged && !fromScheduler) {
       entry.model = cloneModel(nextModel);
       if (entry.committedModel) entry.committedModel = cloneModel(nextModel);
       entry.pendingModel = null;
@@ -1011,19 +1094,28 @@ export function createOwnKernelLayoutBridge(options = {}) {
       return makeReusedResult(entry, 'no-effective-delta');
     }
 
-    const kernelPatch = directKernelPatch ? diff.patch : Object.assign({}, diff.patch);
-    if (explicitInvalidate) {
+    const kernelPatch = Object.assign({}, diff.patch);
+    if (directKernelPatch && directKernelPatch.ops) {
+      kernelPatch.ops = (kernelPatch.ops || []).concat(directKernelPatch.ops.filter((o) => !isInvalidateOpLike(o)));
+    }
+    if (explicitInvalidate || (fromScheduler && !diff.hasOps && !kernelViewportChanged)) {
       const ordered = nextModel.orderedKeys || nextModel.order;
-      const targetKeys = explicitChangedKeys && explicitChangedKeys.length > 0 ? explicitChangedKeys : (ordered.length > 0 ? [ordered[0]] : []);
-      if (targetKeys.length > 0) {
-        kernelPatch.ops = targetKeys.map((k) => ({ op: 'invalidate', key: k }));
-      }
+      const targetKeys = dirtyKeys && dirtyKeys.length > 0
+        ? dirtyKeys
+        : (explicitChangedKeys && explicitChangedKeys.length > 0 ? explicitChangedKeys : (ordered.length > 0 ? [ordered[0]] : []));
+      const existingOps = Array.isArray(kernelPatch.ops) ? kernelPatch.ops.filter((o) => !isInvalidateOpLike(o)) : [];
+      const invOps = targetKeys.length > 0
+        ? targetKeys.map((k) => ({ op: 'invalidate', key: k }))
+        : [{ op: 'invalidate' }];
+      kernelPatch.ops = existingOps.concat(invOps);
+      kernelPatch.reasonTag = 'viewport-or-invalidate';
     }
 
-    return runDeltaWithSelfHeal(entry, kernelPatch, nextModel, nextModel.viewport, {
-      reason: options2.reason || 'bridge-delta',
-      cause: options2.cause,
+    const deltaRes = runDeltaWithSelfHeal(entry, kernelPatch, nextModel, nextModel.viewport, {
+      reason: options2.reason || (kernelViewportChanged || explicitInvalidate ? 'viewport-or-invalidate' : 'bridge-delta'),
+      cause: options2.cause || (kernelViewportChanged ? 'viewport-change' : undefined),
     });
+    return deltaRes;
   }
 
   function makeReusedResult(entry, reason) {
@@ -1269,8 +1361,8 @@ export function createOwnKernelLayoutBridge(options = {}) {
 
         const sharedOpts = { rootPx: entry.rootPx, metricsRev: getMetricsRev(), fontMetricsProvider, viewport: vp };
         let model = buildModelFromInput(buildInput, sharedOpts);
-        if (model.nodes.size === 0) {
-          throw new Error(`own-l2 bridge.mount: template/descriptor for '${String(instanceId)}' has zero nodes`);
+        if (!model || !Array.isArray(model.order)) {
+          throw new Error(`own-l2 bridge.mount: invalid model for '${String(instanceId)}'`);
         }
         const sv = entry.slotValues || {};
         if (Object.keys(sv).length > 0 && slotDefs.length > 0) {
@@ -1568,9 +1660,34 @@ export function createOwnKernelLayoutBridge(options = {}) {
         }
 
         if (rawTreeKey !== null && sessionHasTreeSafe(session, rawTreeKey)) {
-          const auditPatch = toDirectAuditPatch(payload);
-          const res = session.updateDelta(rawTreeKey, auditPatch, { autoResync: false });
-          const info = sessionInfoSafe(session, rawTreeKey);
+          const infoBefore = sessionInfoSafe(session, rawTreeKey);
+          let tempEntry = directTrees.get(rawTreeKey);
+          if (!tempEntry) {
+            const model = reconstructModelFromSessionTree(session, rawTreeKey, payload.viewport || defaultViewport, defaultRootPx);
+            tempEntry = model ? makeDirectTreeEntry(rawTreeKey, model) : makeDirectTreeEntry(rawTreeKey, { viewport: payload.viewport || defaultViewport, orderedKeys: [], order: [], nodes: new Map(), idByKey: new Map(), keyById: new Map() });
+            tempEntry.treeKey = rawTreeKey;
+            directTrees.set(rawTreeKey, tempEntry);
+          }
+          tempEntry.sessionId = infoBefore ? infoBefore.sessionId : tempEntry.sessionId;
+          if (!isSessionAwaitingFull(tempEntry) && infoBefore && infoBefore.live !== false) {
+            // Deliver through runDeltaWithSelfHeal using raw audit patch so RESYNC/PROTOCOL_ERROR self-heals via mountTree.
+            const auditPatch = toDirectAuditPatch(payload);
+            const res = runSessionDeltaWithSelfHealForEntry(tempEntry, auditPatch, payload.viewport || tempEntry.viewport, payload);
+            directTrees.set(rawTreeKey, tempEntry);
+            return res;
+          }
+          // Non-live session: controlled Full rebuild using current model snapshot (or supplied descriptor) and onFallback notification.
+          const fullModel = payload.nodes || payload.descriptor
+            ? buildModelFromInput(payload.descriptor || payload, { viewport: payload.viewport || tempEntry.viewport, rootPx: defaultRootPx })
+            : (tempEntry.model || reconstructModelFromSessionTree(session, rawTreeKey, payload.viewport || tempEntry.viewport, defaultRootPx));
+          if (fullModel) {
+            tempEntry.model = cloneModelSafe(fullModel);
+            refreshDirectEntryList(tempEntry, fullModel);
+            const fullRes = runKernelFull(tempEntry, fullModel, payload.viewport || tempEntry.viewport, 'direct-sendDelta-session-not-live', true);
+            directTrees.set(rawTreeKey, tempEntry);
+            return fullRes;
+          }
+          const res = session.updateDelta(rawTreeKey, toDirectAuditPatch(payload), { autoResync: false });
           const soa = buildDirectSoaFromKernel(res);
           return {
             ok: res.status === AUDIT_STATUS_OK,
@@ -1579,7 +1696,7 @@ export function createOwnKernelLayoutBridge(options = {}) {
             soa,
             boxesSoA: soa,
             treeKey: rawTreeKey,
-            sessionId: info ? info.sessionId : undefined,
+            sessionId: sessionInfoSafe(session, rawTreeKey)?.sessionId,
             boxCount: res.boxCount || 0,
             kernelDeltaCalls: metrics.kernelDeltaCalls,
             fullFallbacks: metrics.fullFallbacks,
@@ -1589,7 +1706,21 @@ export function createOwnKernelLayoutBridge(options = {}) {
           };
         }
 
-        return { ok: false, status: 1, needsFull: true, kind: 'delta', soa: null, boxesSoA: null, kernelSteps: 0, kernelDeltaCalls: metrics.kernelDeltaCalls, fullFallbacks: metrics.fullFallbacks, error: new Error('bridge.sendDelta: unable to resolve target instance/tree') };
+        if (rawTreeKey !== null && (payload.nodes || payload.descriptor || (directTrees.get(rawTreeKey) && directTrees.get(rawTreeKey).model))) {
+          const tempEntry = directTrees.get(rawTreeKey) || makeDirectTreeEntry(rawTreeKey, buildModelFromInput(payload.descriptor || payload, { viewport: payload.viewport || defaultViewport, rootPx: defaultRootPx }));
+          const fullModel = payload.nodes || payload.descriptor
+            ? buildModelFromInput(payload.descriptor || payload, { viewport: payload.viewport || defaultViewport, rootPx: defaultRootPx })
+            : tempEntry.model;
+          tempEntry.model = cloneModelSafe(fullModel);
+          refreshDirectEntryList(tempEntry, fullModel);
+          const fullRes = runKernelFull(tempEntry, fullModel, payload.viewport || fullModel.viewport, 'direct-sendDelta-tree-missing', true);
+          directTrees.set(rawTreeKey, tempEntry);
+          return fullRes;
+        }
+
+        const unresolvedErr = new Error('bridge.sendDelta: unable to resolve target instance/tree');
+        notifyFallback({ instanceId: rawTreeKey || 'unknown', treeKey: rawTreeKey }, 'sendDelta-unresolved-tree', { ok: false, needsFull: true });
+        return { ok: false, status: 1, needsFull: true, kind: 'delta', soa: null, boxesSoA: null, kernelSteps: 0, kernelDeltaCalls: metrics.kernelDeltaCalls, fullFallbacks: metrics.fullFallbacks, error: unresolvedErr };
       }
 
       throw new TypeError('bridge.sendDelta: expected ops array or payload object');
@@ -1629,103 +1760,187 @@ export function createOwnKernelLayoutBridge(options = {}) {
     },
 
     schedulerBuildDeltaFn(record, info = {}) {
-      const entry = instances.get(record && record.instanceId);
+      const entry = record ? instances.get(record.instanceId) : null;
       if (!entry) return info.ops || [];
       entry.schedulerRecord = record;
       const dirtyMeta = dirtyMetadata.get(record.instanceId);
       dirtyMetadata.delete(record.instanceId);
-      const consumedOps = Array.isArray(info.ops) ? info.ops : [];
+      const rawInfoOps = info.ops;
+      let consumedOps = Array.isArray(rawInfoOps)
+        ? rawInfoOps.slice()
+        : (isPlainObject(rawInfoOps) ? [rawInfoOps] : []);
 
       entry._stagedNextModel = null;
       entry._stagedKernelPatch = null;
+      entry._stagedInvalidate = false;
+      entry._stagedSlotCommit = null;
 
-      if (dirtyMeta && Array.isArray(dirtyMeta.items) && dirtyMeta.items.length > 0) {
-        const prevModel = entry.model || entry.committedModel;
-        const kernelBaseModel = entry.committedModel || prevModel;
-        const itemsAllSlots = dirtyMeta.items.every((it) => it == null || typeof it === 'string' || (isPlainObject(it) && !it.op));
-        if (consumedOps.length > 0 && !itemsAllSlots) {
-          const prev = dirtyMetadata.get(record.instanceId) || { items: [] };
-          dirtyMetadata.set(record.instanceId, { items: prev.items.concat(dirtyMeta.items) });
-          return consumedOps;
+      // Normalize non-array patch objects passed through markLayout(id, { nodes: [...] }):
+      // M28 wraps non-array non-{ops} objects into [obj] inside pendingDeltaOps.
+      const patchObjects = [];
+      const restOps = [];
+      for (const item of consumedOps) {
+        if (isPlainObject(item) && !item.op && !item.prop && !item.property
+          && (item.nodes !== undefined || item.remove !== undefined || item.removeKeys !== undefined || item.changedSlots !== undefined || item.slots !== undefined || item.style !== undefined || item.patch !== undefined || item.forceFull)) {
+          patchObjects.push(item);
+        } else {
+          restOps.push(item);
         }
-        const applied = applySlotChangesToModel(prevModel, dirtyMeta.items, {
-          rootPx: entry.rootPx,
-          slotDefs: entry.slotDefs || [],
-          instance: entry.handle || entry.instance || null,
-          slotValues: entry.slotValues,
-          metricsRev: getMetricsRev(),
-        });
-        if (applied.needsFull) {
-          entry._stagedNextModel = applied.model;
+      }
+      consumedOps = restOps;
+
+      const prevModel = entry.model || entry.committedModel;
+      const kernelBaseModel = entry.committedModel || prevModel;
+      const infoVpUsable = info.viewport && (info.viewport.initialized === true || (Number(info.viewport.width) > 0 && Number(info.viewport.height) > 0));
+      const baseVpForModel = prevModel.viewport || entry.viewport;
+      const vp = infoVpUsable
+        ? normalizeViewportInput(info.viewport, baseVpForModel)
+        : normalizeViewportInput(baseVpForModel, baseVpForModel);
+
+      // Unwrap envelope ops if present
+      let effectiveConsumed = consumedOps;
+      if (consumedOps.length === 1 && isPlainObject(consumedOps[0]) && consumedOps[0].__ownBridgeEnvelope === true) {
+        effectiveConsumed = Array.isArray(consumedOps[0].ops) ? consumedOps[0].ops : [];
+        entry._stagedInvalidate = Boolean(consumedOps[0].invalidate);
+      }
+
+      const wantsInvalidate = Boolean(
+        info.invalidation !== undefined && info.invalidation !== null
+        || info.invalidate === true
+        || (info.context && info.context.invalidate === true)
+        || entry._stagedInvalidate
+        || containsExplicitInvalidate(effectiveConsumed)
+        || containsExplicitInvalidate(rawInfoOps),
+      );
+
+      const buildStagedDeltaReturn = (nextModel, kernelPatch, extraMeta = {}) => {
+        const vpChangedFlag = vpChanged(kernelBaseModel.viewport, nextModel.viewport);
+        if (vpChangedFlag) nextModel.viewport = vpChangedFlag ? vp : nextModel.viewport;
+        if (vpChangedFlag) kernelPatch.viewport = nextModel.viewport;
+
+        const hasNodesDiff = Boolean(kernelPatch.nodes && kernelPatch.nodes.some((n) => !kernelBaseModel.nodes.has(n.key)))
+          || Boolean(kernelPatch.remove && kernelPatch.remove.length > 0);
+        const structuralFlag = Boolean(extraMeta.structural) || hasNodesDiff;
+
+        if (structuralFlag) {
+          // Structural changes go through M28 native _runLocalFull so record geometry buffers resize cleanly.
+          entry._stagedNextModel = nextModel;
+          entry._stagedKernelPatch = null;
           return { needsFull: true };
         }
-        const diff = buildAuditDeltaPatch(kernelBaseModel, applied.model, kernelBaseModel === prevModel ? applied.changedKeys : null, null);
-        const commitList = dirtyMeta.items.filter((it) => it && typeof it === 'object' && (it.name || it.slotName));
-        if (!diff.hasOps) {
-          entry.model = cloneModel(applied.model);
-          if (entry.committedModel) entry.committedModel = cloneModel(applied.model);
-          commitSlotValues(entry, commitList);
+
+        const hasRealOps = Object.keys(kernelPatch).some((k) => k !== 'reasonTag' && k !== 'ops');
+        const opsCount = Array.isArray(kernelPatch.ops) ? kernelPatch.ops.length : 0;
+        if (!hasRealOps && opsCount === 0 && !wantsInvalidate) {
+          entry.model = cloneModel(nextModel);
+          if (entry.committedModel) entry.committedModel = cloneModel(nextModel);
           return null;
         }
-        entry._stagedNextModel = applied.model;
-        entry._stagedKernelPatch = diff.patch;
-        entry._stagedSlotCommit = commitList;
-        if (consumedOps.length > 0 && !onlyPaintPropOps(consumedOps)) return consumedOps;
-        return [{ op: LK2_OPCODES.INVALIDATE, kind: 0, nodeId: entry.nodeIds[0] || 1, __ownBridgeStaged: true }];
-      }
 
-      if (consumedOps.length > 0) {
-        if (onlyPaintPropOps(consumedOps)) return null;
-        const prevModel = entry.model || entry.computedModel || entry.committedModel;
-        const kernelBaseModel = entry.committedModel || prevModel;
-        if (prevModel && isLk2OpsList(consumedOps)) {
-          const appliedOps = applyLk2OpsToModel(prevModel, consumedOps, { rootPx: entry.rootPx, metricsRev: getMetricsRev(), viewport: info.viewport, stylesMap: entry.lk2Styles, textsMap: entry.lk2Texts });
-          if (appliedOps.lk2Styles) entry.lk2Styles = appliedOps.lk2Styles;
-          if (appliedOps.lk2Texts) entry.lk2Texts = appliedOps.lk2Texts;
-          if (appliedOps.forceFull) {
-            entry._stagedNextModel = appliedOps.model;
+        entry._stagedNextModel = nextModel;
+        entry._stagedKernelPatch = kernelPatch;
+        entry._stagedInvalidate = Boolean(wantsInvalidate);
+
+        const marker = [{ op: LK2_OPCODES.INVALIDATE, kind: 0, nodeId: entry.nodeIds[0] || 1, __ownBridgeStaged: true }];
+        Object.defineProperty(marker, '__ownTreeKey', { value: entry.treeKey, enumerable: false, configurable: true });
+        Object.defineProperty(marker, '__ownInstanceId', { value: entry.instanceId, enumerable: false, configurable: true });
+        return marker;
+      };
+
+      if (dirtyMeta && Array.isArray(dirtyMeta.items) && dirtyMeta.items.length > 0) {
+        const itemsAllSlots = dirtyMeta.items.every((it) => it == null || typeof it === 'string' || (isPlainObject(it) && !it.op));
+        if (effectiveConsumed.length > 0 && !itemsAllSlots) {
+          dirtyMetadata.set(record.instanceId, { items: dirtyMeta.items });
+          // fall through to handle effectiveConsumed, then merge items afterwards via patchObjects
+        } else {
+          const applied = applySlotChangesToModel(prevModel, dirtyMeta.items, {
+            rootPx: entry.rootPx,
+            slotDefs: entry.slotDefs || [],
+            instance: entry.handle || entry.instance || null,
+            slotValues: entry.slotValues,
+            metricsRev: getMetricsRev(),
+          });
+          const commitList = dirtyMeta.items.filter((it) => it && typeof it === 'object' && (it.name || it.slotName));
+          if (applied.needsFull) {
+            entry._stagedNextModel = applied.model;
             return { needsFull: true };
           }
-          entry._stagedNextModel = appliedOps.model;
-          entry._stagedKernelPatch = appliedOps.kernelPatch || buildAuditDeltaPatch(kernelBaseModel, appliedOps.model, appliedOps.changedKeys).patch;
-          return [{ op: LK2_OPCODES.INVALIDATE, kind: 0, nodeId: entry.nodeIds[0] || 1, __ownBridgeStaged: true }];
+          const diff = buildAuditDeltaPatch(kernelBaseModel, applied.model, kernelBaseModel === prevModel ? applied.changedKeys : null, null, { viewport: vp });
+          const res = buildStagedDeltaReturn(applied.model, diff.patch, {});
+          entry._stagedSlotCommit = commitList;
+          return res;
         }
-        if (prevModel) {
-          const r = applyRawPatchToModel(prevModel, { ops: consumedOps }, { rootPx: entry.rootPx, slotDefs: entry.slotDefs, metricsRev: getMetricsRev() });
-          if (!r.forceFull) {
-            const diff = buildAuditDeltaPatch(prevModel, r.model, r.changedKeys, r.removedKeys);
-            if (diff.hasOps) {
-              entry._stagedNextModel = r.model;
-              entry._stagedKernelPatch = diff.patch;
-              return [{ op: LK2_OPCODES.INVALIDATE, kind: 0, nodeId: entry.nodeIds[0] || 1, __ownBridgeStaged: true }];
-            }
-            return null;
-          }
-        }
-        return consumedOps;
       }
 
-      if (info.invalidation) {
-        return [{ op: LK2_OPCODES.INVALIDATE, kind: 0, nodeId: entry.nodeIds[0] || 1, __ownBridgeInvalidate: true, invalidation: info.invalidation }];
+      if (patchObjects.length > 0 || effectiveConsumed.length > 0) {
+        if (effectiveConsumed.length > 0 && onlyPaintPropOps(effectiveConsumed) && patchObjects.length === 0) {
+          if (!wantsInvalidate) return null;
+        }
+        const patchIn = patchObjects.length > 0 ? patchObjects[0] : effectiveConsumed;
+        const r = applyRawPatchToModel(prevModel, patchObjects.length > 0 && effectiveConsumed.length > 0
+          ? { ...patchIn, ops: (patchIn.ops || []).concat(effectiveConsumed) }
+          : (patchObjects.length > 0 ? patchIn : effectiveConsumed),
+        { rootPx: entry.rootPx, slotDefs: entry.slotDefs, metricsRev: getMetricsRev(), fontMetricsProvider, stylesMap: entry.lk2Styles, textsMap: entry.lk2Texts });
+        if (r.lk2Styles) entry.lk2Styles = r.lk2Styles;
+        if (r.lk2Texts) entry.lk2Texts = r.lk2Texts;
+        if (r.model) r.model.viewport = vp;
+
+        if (r.nonLayoutOnly && !wantsInvalidate && !patchObjects.length && !r.forceFull) {
+          // Pure paint-only ops (e.g. {prop:'opacity'}) -> M28 native no-kernel skip.
+          entry.model = cloneModel(r.model);
+          if (entry.committedModel) entry.committedModel = cloneModel(r.model);
+          return null;
+        }
+
+        if (r.forceFull) {
+          entry._stagedNextModel = r.model;
+          return { needsFull: true };
+        }
+        const diff = buildAuditDeltaPatch(kernelBaseModel, r.model, kernelBaseModel === prevModel ? r.changedKeys : null, r.removedKeys, { viewport: vp });
+        if (r.kernelPatch && Object.keys(r.kernelPatch).length > 0 && (!isStructuralInput(effectiveConsumed))) {
+          for (const [k, v] of Object.entries(r.kernelPatch)) if (diff.patch[k] === undefined) diff.patch[k] = v;
+        }
+        return buildStagedDeltaReturn(r.model, diff.patch, {
+          structural: r.removedKeys && r.removedKeys.length > 0,
+        });
+      }
+
+      if (wantsInvalidate) {
+        const nextModel = cloneModel(prevModel);
+        nextModel.viewport = vp;
+        const ordered = nextModel.orderedKeys || nextModel.order;
+        const patch = { ops: [{ op: 'invalidate', ...(ordered.length > 0 ? { key: ordered[0] } : {}) }] };
+        if (vpChanged(prevKernelViewportOf(entry, kernelBaseModel), vp)) patch.viewport = vp;
+        entry._stagedNextModel = nextModel;
+        entry._stagedKernelPatch = patch;
+        entry._stagedInvalidate = true;
+        const marker = [{ op: LK2_OPCODES.INVALIDATE, kind: 0, nodeId: entry.nodeIds[0] || 1, __ownBridgeInvalidate: true, invalidation: info.invalidation || 'm28' }];
+        Object.defineProperty(marker, '__ownTreeKey', { value: entry.treeKey, enumerable: false, configurable: true });
+        Object.defineProperty(marker, '__ownInstanceId', { value: entry.instanceId, enumerable: false, configurable: true });
+        return marker;
       }
 
       if (entry.handle && entry.handle.store && entry.slotDefs && entry.slotDefs.length > 0) {
-        const prevModel = entry.model || entry.committedModel;
         const applied = applySlotChangesToModel(prevModel, entry.slotDefs.map((s) => ({ name: s.name })), {
           rootPx: entry.rootPx,
           slotDefs: entry.slotDefs,
           instance: entry.handle,
           metricsRev: getMetricsRev(),
         });
-        const diff = buildAuditDeltaPatch(prevModel, applied.model, applied.changedKeys, null);
+        const diff = buildAuditDeltaPatch(kernelBaseModel, applied.model, applied.changedKeys, null);
         if (applied.needsFull) {
           entry._stagedNextModel = applied.model;
           return { needsFull: true };
         }
         if (!diff.hasOps) return null;
-        entry._stagedNextModel = applied.model;
-        entry._stagedKernelPatch = diff.patch;
-        return [{ op: LK2_OPCODES.INVALIDATE, kind: 0, nodeId: entry.nodeIds[0] || 1, __ownBridgeStaged: true }];
+        return buildStagedDeltaReturn(applied.model, diff.patch, {});
+      }
+
+      // Default: if viewport changed on scheduler, deliver viewport delta via kernel rather than silent drop.
+      if (vpChanged(kernelBaseModel.viewport, vp)) {
+        const nextModel = cloneModel(prevModel);
+        nextModel.viewport = vp;
+        return buildStagedDeltaReturn(nextModel, { viewport: vp }, {});
       }
 
       return null;
@@ -1854,9 +2069,18 @@ export function createOwnKernelLayoutBridge(options = {}) {
     getClientRects(instanceId) {
       const entry = requireEntry(instanceId);
       bridge.syncGeometryStore(entry);
-      const count = entry.geometryTable.relativeRects.length >>> 2;
+      const count = entry.soa && typeof entry.soa.boxCount === 'number'
+        ? entry.soa.boxCount
+        : (entry.geometryTable.relativeRects.length >>> 2);
       const out = [];
-      for (let i = 0; i < count; i += 1) out.push(bridge.getRect(entry.instanceId, i));
+      const rel = entry.geometryTable.relativeRects;
+      const ox = Math.fround(entry.originX - entry.scrollX);
+      const oy = Math.fround(entry.originY - entry.scrollY);
+      for (let i = 0; i < count; i += 1) {
+        const b = i * 4;
+        if (b + 3 >= rel.length) break;
+        out.push(makeRect(rel[b] + ox, rel[b + 1] + oy, rel[b + 2], rel[b + 3]));
+      }
       return out;
     },
 
@@ -1907,7 +2131,6 @@ export function createOwnKernelLayoutBridge(options = {}) {
         t.screenRects[i + 2] = t.relativeRects[i + 2];
         t.screenRects[i + 3] = t.relativeRects[i + 3];
       }
-      if (entry.schedulerRecord) writeSchedulerAbsolute(entry);
     },
 
     detach(instanceId) {
@@ -2023,8 +2246,98 @@ export function createOwnKernelLayoutBridge(options = {}) {
     },
   });
 
+  function runSessionDeltaWithSelfHealForEntry(tempEntry, auditPatch, viewport, originalPayload) {
+    const prevIds = tempEntry.nodeIds.slice();
+    let res = null;
+    let err = null;
+    const st0 = getSessionStatsSafe(session);
+    const d0 = st0 ? st0.deltaCount : 0;
+    const f0 = st0 ? st0.fullCount : 0;
+    try {
+      res = session.updateDelta(tempEntry.treeKey, auditPatch, { autoResync: false });
+    } catch (e) { err = e; }
+    const st1 = getSessionStatsSafe(session);
+    const dMade = st1 ? Math.max(0, st1.deltaCount - d0) : 1;
+    const fMade = st1 ? Math.max(0, st1.fullCount - f0) : 0;
+    metrics.kernelDeltaCalls += dMade;
+    metrics.kernelFullCalls += fMade;
+    const status = err ? (err.status || 1) : (res && res.status !== undefined ? res.status : 0);
+    const infoAfter = sessionInfoSafe(session, tempEntry.treeKey);
+    const liveAfter = !infoAfter || infoAfter.live !== false;
+    if (!err && status === AUDIT_STATUS_OK && !res.needsFull && liveAfter) {
+      if (originalPayload && originalPayload.viewport) tempEntry.viewport = normalizeViewportInput(originalPayload.viewport, tempEntry.viewport);
+      refreshDirectEntryListFromKernel(tempEntry, res);
+      const soa = buildBridgeSoaFromKernel(tempEntry, res, false, { prevLiveIds: prevIds });
+      syncEntryGeometry(tempEntry, soa, false);
+      return {
+        ...baseResultFields(tempEntry, dMade, fMade),
+        ok: true, status: 0, kind: 'delta', fallback: false, healed: false, needsFull: false,
+        kernelSteps: dMade || 1, boxCount: soa.boxCount, soa, boxesSoA: soa,
+        nodeIds: tempEntry.nodeIds.slice(), response: res,
+        ...geometryArrays(tempEntry),
+      };
+    }
+    // Self-heal via Full from current model snapshot
+    if (originalPayload) {
+      const merged = applyRawPatchToModel(tempEntry.model || createEmptyDirectModel(viewport), originalPayload, { viewport });
+      if (merged && merged.model) tempEntry.model = merged.model;
+    }
+    const modelToSend = tempEntry.model || reconstructModelFromSessionTree(session, tempEntry.treeKey, viewport, defaultRootPx);
+    if (!modelToSend) {
+      const failRes = {
+        ...baseResultFields(tempEntry, dMade, fMade),
+        ok: false, status: status || 1, needsFull: true, fallback: true, kind: 'full', kernelSteps: dMade,
+        soa: tempEntry.soa || null, boxesSoA: null, error: err || new Error('own-l2 bridge: cannot rebuild model for Full self-heal'),
+      };
+      notifyFallback(tempEntry, 'direct-sendDelta-self-heal-failed', failRes);
+      return failRes;
+    }
+    const fullRes = runKernelFull(tempEntry, modelToSend, viewport || modelToSend.viewport, 'direct-sendDelta-status-' + status, true);
+    directTrees.set(tempEntry.treeKey, tempEntry);
+    return fullRes;
+  }
+
+  function reconstructModelFromSessionTree(sess, treeKey, viewport, rootPx) {
+    try {
+      const rec = sess._trees instanceof Map ? sess._trees.get(treeKey) : null;
+      if (rec && rec.nodes instanceof Map && rec.orderedNodes) {
+        const nodes = rec.orderedNodes.map((n) => ({
+          key: n.key,
+          parentKey: n.parentKey === undefined ? null : n.parentKey,
+          order: n.order || 0,
+          tag: n.tag || 'div',
+          style: sess._stylesById && sess._stylesById.get(n.styleId) ? { ...sess._stylesById.get(n.styleId) } : {},
+          ...(n.bundle && n.bundle.text ? { textBundle: n.bundle } : {}),
+        }));
+        return buildModelFromInput({ viewport: rec.viewport || viewport, nodes, roots: rec.roots }, { viewport: rec.viewport || viewport, rootPx });
+      }
+    } catch {}
+    return null;
+  }
+
+  function refreshDirectEntryListFromKernel(tempEntry, res) {
+    const k = res && res.boxesSoA;
+    if (!k || !Array.isArray(k.nodeKeys)) return;
+    tempEntry.orderedKeys = k.nodeKeys.slice();
+    tempEntry.nodeIds = tempEntry.orderedKeys.map((key, i) => {
+      const model = tempEntry.model;
+      if (model && model.idByKey && model.idByKey.has(key)) return model.idByKey.get(key);
+      if (typeof key === 'number' && key > 0) return key;
+      return i + 1;
+    });
+    tempEntry.keyToNodeId = new Map(tempEntry.orderedKeys.map((k, i) => [k, tempEntry.nodeIds[i]]));
+    tempEntry.geometryTable.nodeIds = tempEntry.nodeIds.slice();
+  }
+
+  function refreshDirectEntryList(tempEntry, model) {
+    tempEntry.orderedKeys = (model.orderedKeys || model.order || []).slice();
+    tempEntry.nodeIds = tempEntry.orderedKeys.map((k, i) => (model.idByKey && model.idByKey.get(k)) || (i + 1));
+    tempEntry.keyToNodeId = new Map(tempEntry.orderedKeys.map((k, i) => [k, tempEntry.nodeIds[i]]));
+    tempEntry.geometryTable.nodeIds = tempEntry.nodeIds.slice();
+  }
+
   function makeDirectTreeEntry(treeKey, model) {
-    const keys = (model.orderedKeys || model.order).slice();
+    const keys = (model.orderedKeys || model.order || []).slice();
     const ids = keys.map((k, i) => (model.idByKey && model.idByKey.get(k)) || (i + 1));
     const geometryTable = {
       nodeIds: ids,
@@ -2064,6 +2377,50 @@ export function createOwnKernelLayoutBridge(options = {}) {
   }
 
   return bridge;
+}
+
+function vpChanged(a, b) {
+  if (!a || !b) return false;
+  return a.width !== b.width || a.height !== b.height || (a.dpr || 1) !== (b.dpr || 1);
+}
+
+function prevKernelViewportOf(entry, model) {
+  return (entry && entry.committedViewport) || (model && model.viewport) || DEFAULT_VIEWPORT;
+}
+
+function sameArray(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function isInvalidateOpLike(o) {
+  if (!o || typeof o !== 'object') return false;
+  const name = String(o.op ?? o.type ?? '').replace(/[_\-\s]/g, '').toLowerCase();
+  return name === 'invalidate' || o.op === LK2_OPCODES.INVALIDATE;
+}
+
+function hasNewNodesInPatch(patch, baseModel) {
+  if (!patch || !Array.isArray(patch.nodes)) return false;
+  for (const n of patch.nodes) {
+    if (n && n.key !== undefined && baseModel && baseModel.nodes && !baseModel.nodes.has(n.key)) return true;
+  }
+  return false;
+}
+
+function createEmptyDirectModel(viewport) {
+  return {
+    viewport: normalizeViewportInput(viewport),
+    nodes: new Map(),
+    order: [],
+    orderedKeys: [],
+    rootKeys: [],
+    idByKey: new Map(),
+    keyById: new Map(),
+    nextNodeId: 1,
+    rootPx: 16,
+    metricsRev: 0,
+  };
 }
 
 function isOnlyLayoutKeys(styleObj) {
@@ -2151,6 +2508,16 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
     if (opts.instanceId !== undefined) candidates.push(opts.instanceId);
     if (opts.treeKey !== undefined) candidates.push(opts.treeKey);
 
+    // Hidden non-enumerable routing tags from M28 simple adapter envelope propagation
+    const hiddenTreeKey = (Array.isArray(payload) && payload.__ownTreeKey !== undefined)
+      ? payload.__ownTreeKey
+      : (isPlainObject(payload) && payload.__ownTreeKey !== undefined ? payload.__ownTreeKey : undefined);
+    const hiddenInstanceId = (Array.isArray(payload) && payload.__ownInstanceId !== undefined)
+      ? payload.__ownInstanceId
+      : (isPlainObject(payload) && payload.__ownInstanceId !== undefined ? payload.__ownInstanceId : undefined);
+    if (hiddenInstanceId !== undefined) candidates.push(hiddenInstanceId);
+    if (hiddenTreeKey !== undefined) candidates.push(hiddenTreeKey);
+
     for (const c of candidates) {
       if (bridge.instances.has(c)) return bridge.instances.get(c);
       for (const entry of bridge.instances.values()) {
@@ -2181,7 +2548,12 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
   }
 
   function viewportFor(record, scheduler, context) {
-    if (context && context.viewport) return normalizeViewportInput(context.viewport, { width: 800, height: 600, dpr: 1 });
+    if (context && context.viewport) {
+      const cv = context.viewport;
+      if (cv.initialized || (cv.width !== undefined && cv.width > 0)) {
+        return normalizeViewportInput(cv, { width: 800, height: 600, dpr: 1 });
+      }
+    }
     if (opts.viewport) return normalizeViewportInput(typeof opts.viewport === 'function' ? opts.viewport(record) : opts.viewport);
     const svp = scheduler && scheduler.viewport;
     const entry = record ? findEntry({ record }, null) : null;
@@ -2192,53 +2564,183 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
     return { width: w, height: h, dpr };
   }
 
-  function toM28Response(res, responseKind) {
+  function cloneSoaExact(soa, fullSnapshot) {
+    if (!soa) return null;
+    const count = soa.boxCount || 0;
+    return {
+      boxCount: count,
+      stride: 4,
+      boxIds: soa.boxIds ? soa.boxIds.slice(0, count) : new Uint32Array(count),
+      boxRect: soa.boxRect ? soa.boxRect.slice(0, count * 4) : new Float32Array(count * 4),
+      boxFlags: soa.boxFlags ? soa.boxFlags.slice(0, count) : new Uint8Array(count).fill(3),
+      boxDirtyStamp: soa.boxDirtyStamp ? soa.boxDirtyStamp.slice(0, count).map(() => soa.frameStamp) : new Uint32Array(count).fill(1),
+      removedCount: fullSnapshot ? 0 : (soa.removedCount || 0),
+      removedIds: soa.removedIds ? soa.removedIds.slice(0, fullSnapshot ? 0 : (soa.removedCount || 0)) : new Uint32Array(0),
+      frameStamp: soa.frameStamp || 1,
+      fullSnapshot: Boolean(fullSnapshot),
+      flags: fullSnapshot ? 1 : 0,
+      status: 0,
+      nodeIds: soa.nodeIds ? soa.nodeIds.slice(0, count) : new Uint32Array(count),
+      x: soa.x ? soa.x.slice(0, count) : new Float32Array(count),
+      y: soa.y ? soa.y.slice(0, count) : new Float32Array(count),
+      w: soa.w ? soa.w.slice(0, count) : new Float32Array(count),
+      h: soa.h ? soa.h.slice(0, count) : new Float32Array(count),
+      nodeKeys: Array.isArray(soa.nodeKeys) ? soa.nodeKeys.slice(0, count) : [],
+    };
+  }
+
+  function ensureM28RecordBuffersFit(record, entry, nodeIds, count) {
+    if (!record) return;
+    const ids = Array.isArray(nodeIds) && nodeIds.length === count
+      ? nodeIds.slice()
+      : (entry && entry.nodeIds ? entry.nodeIds.slice(0, count) : Array.from({ length: count }, (_, i) => i + 1));
+    if (!Array.isArray(record.nodeIds) || record.nodeIds.length !== ids.length || record.nodeIds.some((v, i) => v !== ids[i])) {
+      record.nodeIds = ids;
+    }
+    const n4 = ids.length * 4;
+    if (!record.relativeRects || record.relativeRects.length !== n4) record.relativeRects = new Float32Array(n4);
+    if (!record.absoluteRects || record.absoluteRects.length !== n4) record.absoluteRects = new Float32Array(n4);
+    // M28 allocates lastCommittedAbsRects once at registerInstance; resize if node count changed so .set never throws.
+    if (record.lastCommittedAbsRects && record.lastCommittedAbsRects.length !== n4) {
+      record.lastCommittedAbsRects = new Float32Array(n4);
+    }
+  }
+
+  function toM28Response(res, responseKind, ctx = {}, fromFull = false) {
     if (!res || typeof res !== 'object') {
       return { status: 2, needsFull: true, healed: false, kind: responseKind || 'full', kernelSteps: 0 };
     }
-    const healed = Boolean(res.healed || (res.ok && res.kind === 'full' && res.fallback));
-    const isFullSnapshot = Boolean(res.fullSnapshot || healed || res.kind === 'full');
-    const soa = res.boxesSoA || res.soa || null;
+    const entry = res.instanceId !== undefined ? bridge.instances.get(res.instanceId) : findEntry(ctx, res);
     const kernelSteps = typeof res.kernelSteps === 'number' ? res.kernelSteps : 1;
-    const attempts = Array.isArray(res.attempts) && res.attempts.length > 0
-      ? res.attempts
-      : (kernelSteps >= 2
-        ? [{ kind: 'delta', status: res.failedDeltaStatus || 1 }, { kind: 'full', status: res.status || 0 }]
-        : [{ kind: isFullSnapshot ? 'full' : 'delta', status: res.status || 0 }]);
 
+    // Never report ok when kernel did not apply or failed.
+    if (!res.ok) {
+      return {
+        status: res.status !== undefined ? res.status : 2,
+        ok: false,
+        kind: fromFull ? 'full' : (responseKind || res.kind || 'delta'),
+        healed: false,
+        fullSnapshot: false,
+        needsFull: Boolean(res.needsFull !== undefined ? res.needsFull : true),
+        kernelSteps,
+        treeKey: res.treeKey,
+        instanceId: res.instanceId,
+        error: res.error,
+        code: res.code,
+      };
+    }
+
+    // Pure local paint-only / no-op reuse inside scheduler -> skip via status 0 with zero boxes only if not layout-required.
+    const isFullKind = Boolean(fromFull || res.kind === 'full' || res.fullSnapshot === true);
+    const isFallbackFull = Boolean(res.fallback && res.kind === 'full');
+    const isFullSnapshot = Boolean(isFullKind || res.healed || isFallbackFull);
+
+    const entryIds = entry ? entry.nodeIds.slice() : (Array.isArray(res.nodeIds) ? res.nodeIds.slice() : []);
+    const record = ctx && ctx.record ? ctx.record : (entry ? entry.schedulerRecord : null);
+    const prevRecordNodeIds = record && Array.isArray(record.nodeIds) ? record.nodeIds.slice() : [];
+    const sameNodesAsRecord = prevRecordNodeIds.length === entryIds.length && prevRecordNodeIds.every((v, i) => v === entryIds[i]);
+
+    // If delta changed node set/order, must commit via fullSnapshot so M28 rebuilds relativeRects from full snapshot.
+    const forceFullSnapshotCommit = Boolean(res.structureChanged) || (!fromFull && !sameNodesAsRecord && res.kind !== 'reused');
+
+    if (isFullSnapshot || forceFullSnapshotCommit) {
+      const finalFull = isFullSnapshot || forceFullSnapshotCommit;
+      ensureM28RecordBuffersFit(record, entry, entryIds, entryIds.length);
+      const soa = cloneSoaExact(res.boxesSoA || res.soa, true);
+      if (soa) {
+        // Ensure boxIds match record.nodeIds order so M28 maps ids cleanly
+        if (entryIds.length === soa.boxIds.length && entryIds.length > 0) {
+          soa.boxIds.set(entryIds);
+          soa.nodeIds.set(entryIds);
+        }
+        if (soa.boxDirtyStamp) soa.boxDirtyStamp.fill(soa.frameStamp);
+      }
+      const rel = entry ? entry.geometryTable.relativeRects : (res.relativeRects || new Float32Array(entryIds.length * 4));
+      if (record) {
+        record.nodeIds = entryIds.slice();
+        if (!record.lastCommittedAbsRects || record.lastCommittedAbsRects.length !== entryIds.length * 4) {
+          record.lastCommittedAbsRects = new Float32Array(entryIds.length * 4);
+        }
+        // Pre-populate relativeRects snapshot in model order so even record.nodeIds mismatches cannot throw.
+        record.relativeRects = new Float32Array(rel.slice(0, entryIds.length * 4));
+        record.absoluteRects = new Float32Array(rel.length);
+      }
+      return {
+        status: 0,
+        ok: true,
+        kind: 'full',
+        bridgeKind: res.kind,
+        healed: Boolean(res.healed || forceFullSnapshotCommit || (fromFull && isFallbackFull)),
+        fallback: Boolean(res.fallback),
+        fullSnapshot: true,
+        needsFull: false,
+        kernelSteps: kernelSteps || 1,
+        attempts: Array.isArray(res.attempts) && res.attempts.length > 0 ? res.attempts : [{ kind: 'full', status: 0 }],
+        treeKey: res.treeKey,
+        sessionId: res.sessionId,
+        instanceId: res.instanceId,
+        kernelDeltaCalls: res.kernelDeltaCalls,
+        fullFallbacks: res.fullFallbacks,
+        boxCount: soa ? soa.boxCount : entryIds.length,
+        frameStamp: soa ? soa.frameStamp : undefined,
+        boxCoordSpace: 'component-relative',
+        boxesSoA: soa,
+        soa,
+      };
+    }
+
+    // Pure delta with unchanged node set & order: return boxesSoA snapshot and matching relativeRects.
+    const soa = cloneSoaExact(res.boxesSoA || res.soa, true);
+    if (record && !record.lastCommittedAbsRects) {
+      record.lastCommittedAbsRects = new Float32Array(record.absoluteRects ? record.absoluteRects.length : entryIds.length * 4);
+    }
+    const rel = res.relativeRects ? new Float32Array(res.relativeRects) : (entry ? new Float32Array(entry.geometryTable.relativeRects) : undefined);
     const out = {
-      status: res.ok ? 0 : (res.status !== undefined ? res.status : 1),
-      ok: Boolean(res.ok),
-      kind: responseKind || res.kind || 'delta',
+      status: 0,
+      ok: true,
+      kind: 'delta',
       bridgeKind: res.kind,
-      healed,
-      fallback: Boolean(res.fallback),
-      fullSnapshot: isFullSnapshot,
-      needsFull: !res.ok && Boolean(res.needsFull),
-      kernelSteps,
-      attempts,
+      healed: false,
+      fallback: false,
+      fullSnapshot: false,
+      needsFull: false,
+      kernelSteps: kernelSteps || 1,
+      attempts: [{ kind: 'delta', status: 0 }],
       treeKey: res.treeKey,
       sessionId: res.sessionId,
       instanceId: res.instanceId,
       kernelDeltaCalls: res.kernelDeltaCalls,
       fullFallbacks: res.fullFallbacks,
-      boxCount: res.boxCount !== undefined ? res.boxCount : (soa ? soa.boxCount : 0),
+      boxCount: entryIds.length,
       frameStamp: soa ? soa.frameStamp : undefined,
-      boxCoordSpace,
+      boxCoordSpace: 'component-relative',
     };
-    if (soa) {
-      soa.fullSnapshot = isFullSnapshot;
-      soa.flags = isFullSnapshot ? 1 : 0;
+    if (rel && rel.length === entryIds.length * 4) {
+      out.relativeRects = rel;
+    } else if (soa) {
+      // Let extractResponseEntries extract from boxesSoA with fullSnapshot:true
+      soa.fullSnapshot = true;
+      soa.flags = 1;
+      out.fullSnapshot = true;
       out.boxesSoA = soa;
       out.soa = soa;
     }
-    if (res.relativeRects) out.relativeRects = res.relativeRects;
-    if (res.rects) out.rects = res.rects;
-    if (!res.ok) {
-      out.error = res.error;
-      out.code = res.code;
-    }
+    if (soa && !out.boxesSoA) { out.boxesSoA = soa; out.soa = soa; }
     return out;
+  }
+
+  function executeSchedulerDelta(entry, ops, ctx, viewport) {
+    const res = bridge.applyDelta(entry.instanceId, ops, {
+      viewport,
+      reason: ctx.reason || 'm28-delta',
+      cause: ctx.cause,
+      fromScheduler: true,
+    });
+    if (res.kind === 'reused' && res.skippedKernel) {
+      // Only honor pure non-layout skip if it was a paint-only update; viewport/invalidate must have executed kernel.
+      return toM28Response(res, 'delta', ctx, false);
+    }
+    return toM28Response(res, res.kind === 'full' ? 'full' : 'delta', ctx, res.kind === 'full');
   }
 
   function sendDelta(ops, context) {
@@ -2250,13 +2752,15 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
       return bridge.sendDelta(ops, { ...ctx, viewport });
     }
 
-    if (entry._stagedKernelPatch || (entry._stagedNextModel && entry.model !== entry._stagedNextModel)) {
-      const nextModel = entry._stagedNextModel || entry.model;
-      const kernelPatch = entry._stagedKernelPatch || buildAuditDeltaPatch(entry.model, nextModel, null).patch;
+    if (entry._stagedKernelPatch && entry._stagedNextModel) {
+      const nextModel = entry._stagedNextModel;
+      const kernelPatch = entry._stagedKernelPatch;
       const commitList = entry._stagedSlotCommit;
+      const wantsInv = Boolean(entry._stagedInvalidate);
       entry._stagedKernelPatch = null;
       entry._stagedNextModel = null;
       entry._stagedSlotCommit = null;
+      entry._stagedInvalidate = false;
       if (commitList) {
         if (!entry.slotValues) entry.slotValues = {};
         for (const item of commitList) {
@@ -2266,52 +2770,34 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
         }
       }
       const res = bridge.applyDelta(entry.instanceId, null, {
-        _precomputed: { nextModel, kernelPatch },
+        _precomputed: { nextModel, kernelPatch, explicitInvalidate: wantsInv },
         viewport,
         reason: ctx.reason || 'm28-delta',
-        cause: ctx.cause,
+        fromScheduler: true,
       });
-      return toM28Response(res, res.kind === 'full' ? 'delta' : (res.kind || 'delta'));
+      return toM28Response(res, res.kind === 'full' ? 'full' : 'delta', ctx, res.kind === 'full');
     }
 
     if (isPlainObject(ops) && ops.__ownBridgeInvalidate) {
-      const res = bridge.applyDelta(entry.instanceId, { ops: [{ op: 'invalidate', key: entry.orderedKeys[0] }] }, { viewport, reason: ctx.reason || 'm28-invalidate' });
-      return toM28Response(res, 'delta');
+      const res = bridge.applyDelta(entry.instanceId, { ops: [{ op: 'invalidate', key: entry.orderedKeys[0] }], ...(ops.invalidation === 'viewport' || (ops.invalidation && typeof ops.invalidation === 'object') ? { viewport: ops.viewport || viewport } : {}) }, { viewport, reason: ctx.reason || 'm28-invalidate', fromScheduler: true, invalidate: true });
+      return toM28Response(res, res.kind === 'full' ? 'full' : 'delta', ctx, res.kind === 'full');
     }
 
     if (Array.isArray(ops)) {
       const onlyMarker = ops.length > 0 && ops.every((o) => o && o.__ownBridgeStaged);
       const onlyInvalidateMarker = ops.length > 0 && ops.every((o) => o && o.__ownBridgeInvalidate);
       if (onlyMarker || onlyInvalidateMarker) {
-        const res = bridge.applyDelta(entry.instanceId, onlyInvalidateMarker ? { ops: [{ op: 'invalidate', key: entry.orderedKeys[0] }] } : null, { viewport, reason: ctx.reason || 'm28-delta', forceLayout: true });
-        return toM28Response(res, 'delta');
+        const res = bridge.applyDelta(entry.instanceId, onlyInvalidateMarker ? { ops: [{ op: 'invalidate', key: entry.orderedKeys[0] }] } : null, { viewport, reason: ctx.reason || 'm28-delta', fromScheduler: true, forceLayout: true, invalidate: onlyInvalidateMarker });
+        return toM28Response(res, res.kind === 'full' ? 'full' : 'delta', ctx, res.kind === 'full');
       }
     }
 
     if (isFieldPropOps(ops)) {
-      const res = bridge.applyDelta(entry.instanceId, ops, { viewport, reason: ctx.reason || 'm28-delta' });
-      return toM28Response(res, 'delta');
+      const res = bridge.applyDelta(entry.instanceId, ops, { viewport, reason: ctx.reason || 'm28-delta', fromScheduler: true });
+      return toM28Response(res, res.kind === 'full' ? 'full' : 'delta', ctx, res.kind === 'full');
     }
 
-    const res = bridge.applyDelta(entry.instanceId, ops, { viewport, reason: ctx.reason || 'm28-delta' });
-    if (res.kind === 'reused' && res.skippedKernel) {
-      return {
-        status: 0,
-        ok: true,
-        kind: 'delta',
-        healed: false,
-        fullSnapshot: false,
-        needsFull: false,
-        kernelSteps: 0,
-        skippedKernel: true,
-        treeKey: res.treeKey,
-        instanceId: res.instanceId,
-        boxesSoA: null,
-        soa: null,
-        boxCount: 0,
-      };
-    }
-    return toM28Response(res, 'delta');
+    return executeSchedulerDelta(entry, ops, ctx, viewport);
   }
 
   function sendFull(descriptor, context) {
@@ -2319,9 +2805,11 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
     let ctx = context;
     if (ctx === undefined && isPlainObject(descriptor) && descriptor.relativeRects !== undefined && descriptor.record === undefined) {
       ctx = { record: descriptor, viewport: descriptor.viewport, cause: descriptor.cause, reason: descriptor.reason };
-      desc = descriptor.treeDescriptor || {};
+      desc = descriptor.treeDescriptor || descriptor.fullDescriptor || {};
     }
     ctx = isPlainObject(ctx) ? ctx : {};
+    // Simple mode passes fullDescriptor on record via _buildFullDescriptor when no buildFullFn overrides, or
+    // record.fullDescriptor is passed in desc. Ensure fresh instance without bridge.mount can mount from descriptor.
     const entry = findEntry(ctx, desc);
     const vpInput = (desc && desc.viewport) || ctx.viewport;
     const viewport = viewportFor(entry, ctx.scheduler, vpInput ? { viewport: vpInput } : null);
@@ -2329,20 +2817,104 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
     if (entry) {
       entry._stagedKernelPatch = null;
       entry._stagedSlotCommit = null;
+      entry._stagedInvalidate = false;
       const descModel = entry._stagedNextModel || entry.pendingModel || entry.model;
       entry._stagedNextModel = null;
-      const hasDescNodes = desc && (desc.nodes || desc.skeleton || desc.root || desc.tree || desc.descriptor);
-      const modelDesc = !hasDescNodes && descModel ? serializeModelToDescriptor(descModel, { viewport: descModel.viewport }) : null;
-      const payload = hasDescNodes
+
+      // Keep entry.nodeIds aligned with record.nodeIds if M28 was given explicit nodeIds and lengths match model size.
+      const hasDescNodes = hasUsableDescPayload(desc);
+      const modelDesc = descModel ? serializeModelToDescriptor(descModel, { viewport }) : null;
+      const bodyToSend = hasDescNodes
         ? { ...(desc.descriptor || desc), viewport, instanceId: entry.instanceId }
-        : { ...(modelDesc || {}), viewport, instanceId: entry.instanceId, ...(ctx.cause ? { cause: ctx.cause } : {}) };
-      entry.model = cloneModel(descModel);
-      const res = bridge.sendFull(payload, { ...ctx, viewport, record: ctx.record || { instanceId: entry.instanceId, nodeIds: entry.nodeIds } });
-      return toM28Response(res, 'full');
+        : (modelDesc ? { ...modelDesc, viewport, instanceId: entry.instanceId } : { viewport, instanceId: entry.instanceId });
+      // Reset entry.needsFullPending before M28 fallback Full so runKernelFull attempts fresh mountTree once.
+      if (ctx.cause && (String(ctx.cause).startsWith("delta-") || String(ctx.cause).startsWith("build-delta"))) {
+        entry.needsFullPending = false;
+      }
+      const res = bridge.sendFull(bodyToSend, { ...ctx, viewport, record: ctx.record || { instanceId: entry.instanceId, nodeIds: entry.nodeIds } });
+      return toM28Response(res, 'full', ctx, true);
+    }
+
+    // Fresh instance never mounted via bridge.mount (e.g. scheduler.registerInstance({ fullDescriptor }) directly)
+    if (ctx.record) {
+      const fullSource = (hasUsableDescPayload(desc) ? desc : null)
+        || (ctx.record.fullDescriptor && typeof ctx.record.fullDescriptor === 'object' ? ctx.record.fullDescriptor : null)
+        || (ctx.record.treeDescriptor && typeof ctx.record.treeDescriptor === 'object' && ctx.record.treeDescriptor.nodes ? ctx.record.treeDescriptor : null)
+        || (ctx.record.fullPayload && typeof ctx.record.fullPayload === 'object' ? ctx.record.fullPayload : null)
+        || (typeof desc === 'function' ? desc(ctx.record) : null);
+      if (fullSource) {
+        const sourceObj = fullSource.descriptor && !fullSource.nodes ? fullSource.descriptor : fullSource;
+        const treeKey = ctx.record.treeKey || (desc && desc.treeKey) || `own:l2:${String(ctx.record.instanceId)}`;
+        // Mount via bridge.mount into this treeKey (or reuse existing session treeKey), without auto-registering again.
+        bridge.mount(ctx.record.instanceId, sourceObj, { treeKey, viewport, originX: ctx.record.originX || 0, originY: ctx.record.originY || 0, registerInScheduler: false, nodeIds: ctx.record.nodeIds || undefined });
+        const mountedEntry = bridge.instances.get(ctx.record.instanceId);
+        if (mountedEntry) mountedEntry.schedulerRecord = ctx.record;
+        const modelDesc = mountedEntry ? serializeModelToDescriptor(mountedEntry.model, { viewport }) : { nodes: sourceObj.nodes, viewport };
+        const res = bridge.sendFull({ ...modelDesc, viewport, instanceId: ctx.record.instanceId, treeKey }, { ...ctx, viewport, record: ctx.record });
+        return toM28Response(res, 'full', ctx, true);
+      }
     }
 
     const res = bridge.sendFull(desc || {}, { ...ctx, viewport });
-    return toM28Response(res, 'full');
+    return toM28Response(res, 'full', ctx, true);
+  }
+
+  function hasUsableDescPayload(desc) {
+    if (!desc || typeof desc !== 'object') return false;
+    if (desc.skeleton || desc.root || desc.tree || desc.treeDescriptor) return true;
+    if (Array.isArray(desc.nodes) && desc.nodes.length > 0) {
+      const f = desc.nodes[0];
+      return f && (f.style !== undefined || f.styleId !== undefined || f.key !== undefined || f.tag !== undefined);
+    }
+    return false;
+  }
+
+  function makeUnmountedSchedulerEntry(instanceId, treeKey, model, viewport) {
+    const keys = (model.orderedKeys || model.order).slice();
+    const nodeIds = keys.map((k, i) => (model.idByKey && model.idByKey.get(k)) || (i + 1));
+    const geom = {
+      nodeIds: nodeIds.slice(),
+      localIndicesByKernelId: new Map(nodeIds.map((id, i) => [id, i])),
+      localRects: new Float32Array(keys.length * 4),
+      relativeRects: new Float32Array(keys.length * 4),
+      screenRects: new Float32Array(keys.length * 4),
+      originX: 0,
+      originY: 0,
+      scrollX: 0,
+      scrollY: 0,
+      transformMode: 'none',
+      nonAxisAlignedNodes: [],
+      frameStamp: 0,
+    };
+    return {
+      instanceId,
+      templateId: model.templateId,
+      slotDefs: [],
+      slotValues: {},
+      rootPx: model.rootPx || 16,
+      treeKey,
+      sessionId: null,
+      model: cloneModelSafe(model),
+      committedModel: null,
+      pendingModel: cloneModelSafe(model),
+      orderedKeys: keys,
+      nodeIds,
+      keyToNodeId: new Map(keys.map((k, i) => [k, nodeIds[i]])),
+      nextLocalNodeId: Math.max(nodeIds.length, ...nodeIds, 0) + 1,
+      originX: 0,
+      originY: 0,
+      scrollX: 0,
+      scrollY: 0,
+      cbW: viewport.width,
+      cbH: viewport.height,
+      viewport: normalizeViewportInput(viewport),
+      committedViewport: normalizeViewportInput(viewport),
+      soa: null,
+      geometryTable: geom,
+      schedulerRecord: null,
+      detached: false,
+      keyToNodeIdClean: true,
+    };
   }
 
   const sessionAdapter = {
@@ -2376,23 +2948,62 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
     },
   };
 
-  const directSessionFns = {
-    sendFull(descriptor, context) { return sendFull(descriptor, context); },
-    sendDelta(ops, context) { return sendDelta(ops, context); },
+  // Simple-mode session proxy: M28 simple adapter calls session.sendDelta(ops) / session.sendFull(desc)
+  // WITHOUT passing context (and _buildFullDescriptor wraps base with instanceId). To route precisely in simple mode,
+  // buildDeltaFn/buildFullFn below also tag envelopes with treeKey/instanceId (non-enumerable so LK2 op checks ignore them).
+  const simpleSessionProxy = {
+    __isOwnKernelSimpleSession: true,
+    sendFull(descriptor, context) {
+      return sendFull(descriptor, context);
+    },
+    sendDelta(ops, context) {
+      return sendDelta(ops, context);
+    },
   };
+
+  function simpleAwareBuildDeltaFn(record, info = {}) {
+    const out = bridge.schedulerBuildDeltaFn(record, info);
+    if (Array.isArray(out)) {
+      Object.defineProperty(out, '__ownTreeKey', { value: record.treeKey, enumerable: false, configurable: true });
+      Object.defineProperty(out, '__ownInstanceId', { value: record.instanceId, enumerable: false, configurable: true });
+      return out;
+    }
+    if (isPlainObject(out) && Array.isArray(out.ops)) {
+      Object.defineProperty(out, '__ownTreeKey', { value: record.treeKey, enumerable: false, configurable: true });
+      Object.defineProperty(out, '__ownInstanceId', { value: record.instanceId, enumerable: false, configurable: true });
+    }
+    return out;
+  }
+
+  function simpleAwareBuildFullFn(record, info = {}) {
+    const base = bridge.schedulerBuildFullFn(record, info);
+    const entry = bridge.instances.get(record && record.instanceId);
+    const out = isPlainObject(base) ? { ...base } : { descriptor: base };
+    if (!out.nodes && record && record.fullDescriptor) {
+      const rd = typeof record.fullDescriptor === 'function' ? record.fullDescriptor(record) : record.fullDescriptor;
+      if (rd && rd.nodes) Object.assign(out, rd);
+    }
+    out.instanceId = record.instanceId;
+    if (record.treeKey !== undefined) out.treeKey = record.treeKey;
+    if (entry && entry.viewport) out.viewport = out.viewport || entry.viewport;
+    if (info && info.scheduler && info.scheduler.viewport && info.scheduler.viewport.initialized) {
+      out.viewport = { width: info.scheduler.viewport.width, height: info.scheduler.viewport.height, dpr: info.scheduler.viewport.dpr || 1 };
+    }
+    return out;
+  }
 
   return {
     sendFull,
     sendDelta,
-    session: directSessionFns,
+    session: simpleSessionProxy,
     sessionAdapter,
     adapters: sessionAdapter,
     bridge,
     mode: sessionAdapter.mode,
     now: nowFn,
     boxCoordSpace,
-    buildDeltaFn: (record, info) => bridge.schedulerBuildDeltaFn(record, info),
-    buildFullFn: (record, info) => bridge.schedulerBuildFullFn(record, info),
+    buildDeltaFn: simpleAwareBuildDeltaFn,
+    buildFullFn: simpleAwareBuildFullFn,
     resolveTreeKey: sessionAdapter.resolveTreeKey,
     countSteps: sessionAdapter.countSteps,
   };
