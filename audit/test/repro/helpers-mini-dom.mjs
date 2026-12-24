@@ -364,12 +364,12 @@ function notifyMutation(doc, kind, target, extra) {
     entry.records.push(record);
     if (!entry.scheduled) {
       entry.scheduled = true;
-      setTimeout(() => {
+      queueMicrotask(() => {
         entry.scheduled = false;
         if (!doc._moObservers.has(entry)) return;
         const batch = entry.records.splice(0, entry.records.length);
         if (batch.length) entry.callback(batch, entry.publicObj);
-      }, 0);
+      });
     }
   }
 }
