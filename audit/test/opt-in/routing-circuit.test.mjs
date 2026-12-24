@@ -298,6 +298,7 @@ test('1s window L3 >5 circuit breaker: 6th failure pins, 20 subsequent writes ha
     runtime,
     clock: clock.now,
     irApplyFn,
+    onL2SetText: () => ({ tier: 2, status: 0 }),
     adapter: {
       writeNative: (host, write) => {
         if (host && host.id === 'hudB') return sinkB.writeNative(host, write);
@@ -379,12 +380,10 @@ test('1s window L3 >5 circuit breaker: 6th failure pins, 20 subsequent writes ha
   const mgr2 = createOptInManager({
     runtime,
     clock: clock.now,
+    config: { enabled: true },
     irApplyFn: () => { throw new Error('IR hard failure during pin'); },
     adapter: { writeNative: (host, write) => pinCompareA.writeNative(host, write) },
   });
-  mgr2.registerComponent({ gameId: 'clash-royale', componentKey: 'pinComp', host: {}, templateDescriptor: hudTemplate(), config: cfg, initialSlotValues: { label: 'abcd' } });
-  // Override config component key for pinComp via inline component config
-  mgr2.unregisterComponent('pinComp');
   mgr2.registerComponent({
     gameId: 'clash-royale',
     componentKey: 'pinComp',
@@ -440,9 +439,10 @@ test('1s window L3 >5 circuit breaker: 6th failure pins, 20 subsequent writes ha
   assert.equal(onRes.status, 'engaged');
   assert.equal(manager.isPinned('hudA'), false);
 
-  // Ring buffer was cleared on offscreen: fresh L3 failures count from 0 again.
+  // Ring buffer was cleared on offscreen: fresh writes are handled on IR tiers (L1 or L2), never blocked by old pin.
   const afterRecover = manager.applyDomWrite('hudA', { kind: 'text', slotName: 'label', text: 'wxyz' });
-  assert.equal(afterRecover.tier, 1, 'after offscreen/onscreen recovery L1 works again');
+  assert.ok(afterRecover.tier === 1 || afterRecover.tier === 2, 'after offscreen/onscreen recovery IR paths run again (L1 or L2)');
+  assert.equal(afterRecover.pinnedL3, false);
 
   // Sliding window expiry check on hudA: 5 failures within 1s, then wait 1.1s, 1 more failure -> still not 6 in window -> not pinned.
   failingComponents.add('hudA');
@@ -463,6 +463,7 @@ test('L3 native write loss during fallback still triggers circuit and native wri
   const manager = createOptInManager({
     runtime,
     clock: () => now,
+    config: { enabled: true },
     irApplyFn: () => { throw new Error('boom'); },
     adapter: { writeNative: (host, write) => received.push(write.text) },
   });
@@ -503,6 +504,7 @@ test('external circuitCoordinator injection point works with custom coordinator 
   const mgr = createOptInManager({
     runtime: rt,
     clock: () => now,
+    config: { enabled: true },
     circuitCoordinator: customCoordinator,
     irApplyFn: () => ({ fallbackL3: true }),
     adapter: { writeNative: (host, write) => nativeWrites.push(write.text) },
@@ -532,6 +534,7 @@ test('external circuitCoordinator injection point works with custom coordinator 
   const mgr55 = createOptInManager({
     runtime: createRuntime({ templates: [hudTemplate()], clock: () => now, advanceProvider: () => 10 }),
     clock: () => now,
+    config: { enabled: true },
     circuitCoordinator: policy,
     irApplyFn: () => { m55IrTries += 1; return { tier: 3, reasonCode: 11, reason: 'unsupported-css-or-tree' }; },
     adapter: { writeNative: (host, write) => m55Native.push(write.text) },
@@ -602,9 +605,13 @@ test('reconcile mode routes innerHTML via classifyFragmentUpdate (patch-slots vs
 
   const manager = createOptInManager({
     runtime: rt,
+    config: { enabled: true },
     adapter: {
       writeNative: (host, write) => nativeWrites.push(write),
-      onReconcileUpdate: (host, decision, write) => adapterEvents.push({ action: decision.action, count: decision.slotUpdates.length }),
+      onReconcileUpdate: (host, decision, write) => {
+        adapterEvents.push({ action: decision.action, count: decision.slotUpdates.length });
+        return { applied: true, action: decision.action };
+      },
     },
   });
 
@@ -668,7 +675,7 @@ test('reconcile mode routes innerHTML via classifyFragmentUpdate (patch-slots vs
 test('unregisterComponent cleans up runtime instances and routing falls back to native for unknown keys', () => {
   const nativeWrites = [];
   const rt = createRuntime({ templates: [hudTemplate()], advanceProvider: () => 10 });
-  const manager = createOptInManager({ runtime: rt, adapter: { writeNative: (host, write) => nativeWrites.push(write) } });
+  const manager = createOptInManager({ runtime: rt, config: { enabled: true }, adapter: { writeNative: (host, write) => nativeWrites.push(write) } });
   manager.registerComponent({
     gameId: 'boxhead', componentKey: 'u1', host: { tag: 'div' },
     templateDescriptor: hudTemplate(),

@@ -260,7 +260,7 @@ test('compareP0Traces exact edge cases: empty, prefix/suffix mismatch, nested fi
   // normalizeP0Events does not mutate inputs
   const inputEvent = { type: 'click', textContent: 'Hi', timestamp: 123 };
   const snapshotBefore = JSON.parse(JSON.stringify(inputEvent));
-  const norm = normalizeP0Events([inputEvent]);
+  const norm = normalizeP0Events([inputEvent], { ignoreTimestampFields: true });
   assert.deepEqual(inputEvent, snapshotBefore);
   assert.equal(norm[0].event, 'click');
   assert.equal(norm[0].text, 'Hi');
@@ -350,6 +350,7 @@ test('adapter writeFallback alias works and fallbackEnabled:false keeps native L
   const noPinWrites = [];
   const mgrNoPin = createOptInManager({
     runtime,
+    config: { enabled: true },
     clock: () => 50,
     adapter: { writeNative: (host, write) => noPinWrites.push(write.text) },
     irApplyFn: () => ({ tier: 3, reasonCode: 11 }),
@@ -370,14 +371,14 @@ test('adapter writeFallback alias works and fallbackEnabled:false keeps native L
 });
 
 test('recorder helper APIs record mount/unmount/visibility transitions deterministically without timing noise', () => {
-  const r1 = createP0Recorder();
+  const r1 = createP0Recorder({ ignoreTimestampFields: true });
   r1.recordMount('m1', { mode: 'ir', timestamp: 1 });
   r1.recordVisibility('m1', false, { reason: 'scroll-out' });
   r1.recordVisibility('m1', true);
   r1.recordUnmount('m1', { timestamp: 99 });
   assert.deepEqual(r1.componentStates(), { m1: { mounted: false, visible: false, mode: 'off' } });
 
-  const r2 = createP0Recorder();
+  const r2 = createP0Recorder({ ignoreTimestampFields: true });
   r2.recordMount('m1', { mode: 'ir' });
   r2.recordVisibility('m1', false, { reason: 'scroll-out' });
   r2.recordVisibility('m1', true);

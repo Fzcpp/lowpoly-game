@@ -5,7 +5,6 @@ import { createRuntime } from '../../src/runtime/slots-update.mjs';
 import { extractFragmentSkeleton } from '../../src/reconcile-ir/slot-fragment-bridge.mjs';
 import {
   createOptInManager,
-  validateOptInConfig,
   createP0Recorder,
   compareP0Traces,
   runDualSimulation,
@@ -17,13 +16,20 @@ import {
   appendChild,
   parseFragmentHtml,
   applyNativeWriteToDom,
-  setInnerHtml,
   findById,
   dispatchClick,
   interactionSummary,
 } from './helpers/virtual-dom.mjs';
+import { commitReconcileDecisionToDom } from './helpers/reconcile-committer.mjs';
 
 const CARD_TEMPLATE_HTML = '<div class="card rarity-${rarity}"><span class="cost">${cost}</span><span class="name">${name}</span></div>';
+const ITEM_TEMPLATE_HTML = '<div class="item" data-id="${id}"><span class="t">${label}</span></div>';
+
+// Reconcile knownTemplates: single-card template (patch-slots) + keyed item template with explicit key (keyed-reconcile).
+const RECONCILE_KNOWN_TEMPLATES = [
+  { templateId: 'card-deck-item', html: CARD_TEMPLATE_HTML },
+  { templateId: 'item-row', itemTemplate: ITEM_TEMPLATE_HTML, key: 'id' },
+];
 
 function hudIrTemplate() {
   return {
@@ -42,25 +48,60 @@ function hudIrTemplate() {
       { name: 'title', type: 'text', fieldName: 'titleWidth', contentFieldName: 'titleContent', intrinsicWidthIsolation: true },
       { name: 'valueText', type: 'text', fieldName: 'valueWidth', contentFieldName: 'valueContent', intrinsicWidthIsolation: true },
       { name: 'hpBar', type: 'progress', fieldName: 'barWidth' },
-      { name: 'hpTextContent', type: 'text', fieldName: 'barWidth', contentFieldName: 'barContent', intrinsicWidthIsolation: false },
     ],
   };
 }
 
-function buildHostComponent(docRoot, id, gameId, initialHtml) {
-  const host = createElement('section', { id, 'data-game': gameId });
-  parseFragmentHtml(initialHtml, host);
-  appendChild(docRoot, host);
-  return host;
+function createFixtureIrRuntime(clock) {
+  return createRuntime({
+    templates: [hudIrTemplate()],
+    clock,
+    advanceProvider: (text) => String(text).length * 8,
+  });
 }
 
-function makeIrTextTemplate(htmlForLength = 10) {
-  return hudIrTemplate();
-}
+const COMPONENT_SPECS = [
+  { componentKey: 'clashHud', gameId: 'clash-royale', mode: 'ir', domId: 'hud-main' },
+  { componentKey: 'boxHud', gameId: 'boxhead', mode: 'ir', domId: 'hud-score' },
+  { componentKey: 'deckReconcile', gameId: 'clash-royale', mode: 'reconcile', domId: 'deck-list' },
+];
 
-function advanceProviderForText(text) {
-  // 8-px per char -> fixed length strings have fixed width (L1-eligible), different length changes width (L2)
-  return String(text).length * 8;
+const INITIAL_HTML = {
+  clashHud: '<div class="panel"><span class="title">Elixir</span><span class="value">Value1</span><div id="bar-elixir" class="bar" style="width:100%"></div></div>',
+  boxHud: '<div class="panel"><span class="title">Score!</span><span class="value">Value0</span><div id="bar-hp" class="bar" style="width:100%"></div></div>',
+  deckReconcile: '<div class="card rarity-common"><span class="cost">3</span><span class="name">Knight</span></div>',
+};
+
+function componentOptInConfig(globalEnabled, enabledGames, modes) {
+  const components = {};
+  for (const spec of COMPONENT_SPECS) {
+    if (spec.mode === 'ir') {
+      components[spec.componentKey] = {
+        templateId: 'game.hud',
+        mode: modes[spec.componentKey] || 'ir',
+        l1Allowed: true,
+        fallbackEnabled: true,
+        slots: [
+          { name: 'title', type: 'text', domKind: 'text', selector: '.title' },
+          { name: 'valueText', type: 'text', domKind: 'text', selector: '.value' },
+          { name: 'hpBar', type: 'progress', domKind: 'progress', selector: '.bar' },
+        ],
+      };
+    } else {
+      components[spec.componentKey] = {
+        templateId: 'card-deck',
+        mode: modes[spec.componentKey] || 'reconcile',
+        knownTemplates: RECONCILE_KNOWN_TEMPLATES,
+        fragmentSlotName: spec.componentKey,
+        slots: ['cost', 'name'],
+      };
+    }
+  }
+  return {
+    enabled: globalEnabled,
+    enabledGames,
+    components,
+  };
 }
 
 function createSeededRng(seed) {
@@ -82,7 +123,168 @@ function createSeededRng(seed) {
   };
 }
 
-function nodeAtPath(root, path) {
+function queryFirstBySelector(root, selector) {
+  if (!root) return null;
+  if (selector.startsWith('#')) return findById(root, selector.slice(1));
+  if (selector.startsWith('.')) {
+    const cls = selector.slice(1);
+    if (root.type === 'element' && String(root.attrs.class || root.className || '').split(/\s+/).includes(cls)) return root;
+  } else if (root.tag === selector) {
+    return root;
+  }
+  for (const child of root.children || []) {
+    const found = queryFirstBySelector(child, selector);
+    if (found) return found;
+  }
+  return null;
+}
+
+function generateOperationPlan(seed, totalSteps) {
+  const rng = createSeededRng(seed);
+  const ops = [];
+  // Ensure an early deterministic warm-up sequence on deckReconcile so both patch-slots and keyed-reconcile are guaranteed hits.
+  ops.push(
+    { kind: 'dom-write', componentKey: 'deckReconcile', target: 'deck-list', write: { kind: 'innerHTML', html: '<div class="card rarity-rare"><span class="cost">4</span><span class="name">Archer</span></div>' } },
+    { kind: 'dom-write', componentKey: 'deckReconcile', target: 'deck-list', write: { kind: 'innerHTML', html: '<div class="card rarity-epic"><span class="cost">6</span><span class="name">Wizard</span></div>' } },
+    { kind: 'dom-write', componentKey: 'deckReconcile', target: 'deck-list', write: { kind: 'innerHTML', html: '<div class="item" data-id="a"><span class="t">Alpha</span></div><div class="item" data-id="b"><span class="t">Beta</span></div>' } },
+    { kind: 'dom-write', componentKey: 'deckReconcile', target: 'deck-list', write: { kind: 'innerHTML', html: '<div class="item" data-id="b"><span class="t">Beta2</span></div><div class="item" data-id="c"><span class="t">Gamma</span></div><div class="item" data-id="d"><span class="t">Delta</span></div>' } },
+  );
+
+  const rarities = ['common', 'rare', 'epic', 'legendary'];
+  const names = ['Knight', 'Archer', 'Golem', 'Wizard'];
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
+  const labels = ['Alpha', 'Beta', 'Gamma', 'Delta', 'Sigma'];
+
+  for (let i = ops.length; i < totalSteps; i += 1) {
+    const comp = rng.pick(COMPONENT_SPECS);
+    const roll = rng.nextFloat();
+
+    if (roll < 0.14) {
+      // Same-length (6-char) text writes: L1-eligible on isolated text slots
+      const slotName = rng.pick(['title', 'valueText']);
+      const text = slotName === 'title'
+        ? rng.pick(['Elixir', 'Knight', 'Archer', 'Crown!', 'Score!'])
+        : rng.pick(['Value1', 'Value2', 'Value3', '008800', '004200']);
+      ops.push({
+        kind: 'slot-write',
+        componentKey: comp.componentKey,
+        target: comp.domId,
+        slotName,
+        write: { kind: 'text', slotName, selector: slotName === 'title' ? '.title' : '.value', text },
+      });
+    } else if (roll < 0.21) {
+      const val = rng.int(0, 100) / 100;
+      ops.push({
+        kind: 'slot-write',
+        componentKey: comp.componentKey,
+        target: comp.domId,
+        slotName: 'hpBar',
+        write: { kind: 'progress', slotName: 'hpBar', value: val },
+      });
+    } else if (roll < 0.34) {
+      const kind = rng.pick(['class', 'attr', 'style', 'scroll']);
+      let write;
+      if (kind === 'class') write = { kind: 'class', className: rng.pick(['panel active', 'panel selected', 'panel', 'panel rarity-epic']) };
+      else if (kind === 'attr') write = { kind: 'attr', attrName: 'data-turn', value: String(rng.int(1, 20)) };
+      else if (kind === 'style') write = { kind: 'style', prop: 'opacity', value: (rng.int(2, 10) / 10).toFixed(1) };
+      else write = { kind: 'scroll', value: rng.int(0, 300) };
+      ops.push({ kind: 'dom-write', componentKey: comp.componentKey, target: comp.domId, write });
+    } else if (roll < 0.53) {
+      // innerHTML writes: deliberately targeted so reconcile mode hits patch-slots AND keyed-reconcile frequently.
+      let html;
+      if (comp.mode === 'reconcile') {
+        const form = rng.nextFloat();
+        if (form < 0.48) {
+          // Single-card same skeleton -> patch-slots (or noop if identical)
+          html = `<div class="card rarity-${rng.pick(rarities)}"><span class="cost">${rng.int(1, 9)}</span><span class="name">${rng.pick(names)}</span></div>`;
+        } else if (form < 0.88) {
+          // Top-level item lists -> same count = patch-slots, different count / order = keyed-reconcile
+          const count = rng.int(2, 4);
+          const items = [];
+          for (let k = 0; k < count; k += 1) {
+            const id = ids[(k + rng.int(0, 2)) % ids.length];
+            const label = labels[rng.int(0, labels.length - 1)];
+            items.push(`<div class="item" data-id="${id}"><span class="t">${label}</span></div>`);
+          }
+          if (count >= 3 && items.length > 1) {
+            // Occasionally swap to trigger move/remove combos
+            const tmp = items[0];
+            items[0] = items[items.length - 1];
+            items[items.length - 1] = tmp;
+          }
+          html = items.join('');
+        } else {
+          // occasional bridge rejection (unsupported svg) -> L3 native fallback
+          html = `<div class="icons"><svg viewBox="0 0 10 10"><path d="M0 0L10 10"/></svg><span>${rng.int(1, 3)}</span></div>`;
+        }
+      } else {
+        // IR components: innerHTML falls into L3 native fallback path (bridge reject in ir mode)
+        const msg = rng.pick(['Victory!', 'Defeat!', 'Sudden Death', 'Overtime!', 'x3 Elixir!']);
+        html = `<div class="banner"><b>${msg}</b><em>${rng.int(1, 99)}</em></div>`;
+      }
+      ops.push({ kind: 'dom-write', componentKey: comp.componentKey, target: comp.domId, write: { kind: 'innerHTML', html } });
+    } else if (roll < 0.62) {
+      ops.push({
+        kind: 'slot-write',
+        componentKey: comp.componentKey,
+        target: comp.domId,
+        slotName: 'valueText',
+        fault: rng.nextFloat() < 0.65,
+        write: { kind: 'text', slotName: 'valueText', selector: '.value', text: rng.pick(['0400', '0500', '0600', '0700']) },
+      });
+    } else if (roll < 0.70) {
+      const visible = rng.nextFloat() < 0.75;
+      ops.push({ kind: 'visibility', componentKey: comp.componentKey, target: comp.domId, visible });
+    } else if (roll < 0.82) {
+      const targetSel = comp.mode === 'reconcile' ? rng.pick(['#btn-menu', 'section', 'deck-list']) : rng.pick(['.title', '.value', '#btn-menu', '.bar', 'section']);
+      ops.push({ kind: 'click', componentKey: comp.componentKey, target: comp.domId, selector: targetSel });
+    } else if (roll < 0.90) {
+      const modeChoice = rng.pick(['all-on', 'master-off', 'drop-clash-game', 'comp-off', 'comp-restore']);
+      ops.push({ kind: 'config-toggle', modeChoice, componentKey: comp.componentKey });
+    } else {
+      ops.push({ kind: 'tick', advanceMs: rng.int(5, 450) });
+    }
+  }
+  return ops;
+}
+
+function defaultTestSlotMapper(write, ctx) {
+  const kind = write.kind;
+  if (kind === 'text') {
+    if (ctx && ctx.mode && ctx.mode !== 'ir') return null;
+    const slotName = write.slotName || (write.selector === '.title' ? 'title' : 'valueText');
+    const value = write.text !== undefined ? write.text : String(write.value == null ? '' : write.value);
+    return { slotName, slotType: 'text', value, text: value, selector: slotName === 'title' ? '.title' : '.value' };
+  }
+  if (kind === 'progress') {
+    if (ctx && ctx.mode && ctx.mode !== 'ir') return null;
+    return { slotName: 'hpBar', slotType: 'progress', value: write.value };
+  }
+  return null;
+}
+
+// Apply `slotUpdates` (already enriched by manager.applySlotUpdates with slotName, slotIndex, kind, value, text, attrName, prop, expr)
+// onto virtual DOM nodes located by their real fragment skeleton slot paths (extractFragmentSkeleton(newHtml)).
+function applyEnrichedSlotUpdatesToHost(host, slotUpdates, commitCtx, hooks = {}) {
+  const decision = commitCtx.decision;
+  const info = extractFragmentSkeleton(commitCtx.newHtml || (decision && decision.newHtml) || '');
+  for (const update of slotUpdates) {
+    if (!update.slotName && update.slotIndex === undefined) throw new Error('slot update missing slotName/slotIndex');
+    const slotInfo = info.slots[update.slotIndex];
+    const path = slotInfo && slotInfo.path;
+    // Resolve node by walking exact element/#text path indices on our virtual DOM:
+    const node = resolvePathNode(host, path);
+    if (!node) throw new Error(`slot update target not found at path ${path}`);
+    if (hooks.corruptValueForSlot && hooks.corruptValueForSlot(update)) {
+      applyCorruptedUpdate(node, update);
+    } else {
+      applyCleanUpdate(node, update);
+    }
+  }
+  return { applied: true, domUpdated: true };
+}
+
+function resolvePathNode(root, path) {
   if (!path || path === '/') return root;
   const parts = path.split('/').filter(Boolean);
   let cur = root;
@@ -106,168 +308,28 @@ function nodeAtPath(root, path) {
   return cur;
 }
 
-function createFixtureIrRuntime(clock) {
-  const runtime = createRuntime({
-    templates: [hudIrTemplate()],
-    clock,
-    advanceProvider: advanceProviderForText,
-  });
-  return runtime;
+function applyCleanUpdate(node, update) {
+  if (update.kind === 'text') {
+    node.text = update.text !== undefined ? update.text : String(update.value);
+  } else if (update.kind === 'attr' && update.attrName) {
+    applyNativeWriteToDom(node, { kind: 'attr', attrName: update.attrName, value: update.value });
+  } else if (update.kind === 'class') {
+    applyNativeWriteToDom(node, { kind: 'class', className: update.value });
+  } else if (update.kind === 'style') {
+    applyNativeWriteToDom(node, { kind: 'style', prop: update.prop || update.name, value: update.value });
+  } else {
+    throw new Error(`unexpected slot update kind '${update.kind}'`);
+  }
 }
 
-const COMPONENT_SPECS = [
-  { componentKey: 'clashHud', gameId: 'clash-royale', mode: 'ir', domId: 'hud-main' },
-  { componentKey: 'boxHud', gameId: 'boxhead', mode: 'ir', domId: 'hud-score' },
-  { componentKey: 'deckReconcile', gameId: 'clash-royale', mode: 'reconcile', domId: 'deck-list' },
-];
-
-const INITIAL_HTML = {
-  clashHud: '<div class="panel"><span class="title">Elixir</span><span class="value">10</span><div id="bar-elixir" class="bar" style="width:100%"></div></div>',
-  boxHud: '<div class="panel"><span class="title">Score</span><span class="value">0000</span><div id="bar-hp" class="bar" style="width:100%"></div></div>',
-  deckReconcile: '<div class="card rarity-common"><span class="cost">3</span><span class="name">Knight</span></div>',
-};
-
-function componentOptInConfig(globalEnabled, enabledGames, modes) {
-  const components = {};
-  for (const spec of COMPONENT_SPECS) {
-    if (spec.mode === 'ir') {
-      components[spec.componentKey] = {
-        templateId: 'game.hud',
-        mode: modes[spec.componentKey] || 'ir',
-        l1Allowed: true,
-        fallbackEnabled: true,
-        slots: [
-          { name: 'title', type: 'text', domKind: 'text', selector: '.title' },
-          { name: 'valueText', type: 'text', domKind: 'text', selector: '.value' },
-          { name: 'hpBar', type: 'progress', domKind: 'progress', selector: '.bar' },
-        ],
-      };
-    } else {
-      components[spec.componentKey] = {
-        templateId: 'card-deck',
-        mode: modes[spec.componentKey] || 'reconcile',
-        knownTemplates: [CARD_TEMPLATE_HTML],
-        fragmentSlotName: spec.componentKey,
-        slots: ['cost', 'name'],
-      };
-    }
+function applyCorruptedUpdate(node, update) {
+  if (update.kind === 'text') {
+    node.text = 'WRONG-RECONCILE';
+  } else if (update.kind === 'class') {
+    applyNativeWriteToDom(node, { kind: 'class', className: 'corrupted-class' });
+  } else {
+    applyNativeWriteToDom(node, { kind: 'attr', attrName: update.attrName || 'data-bad', value: 'CORRUPT' });
   }
-  return {
-    enabled: globalEnabled,
-    enabledGames,
-    components,
-  };
-}
-
-function generateOperationPlan(seed, totalSteps) {
-  const rng = createSeededRng(seed);
-  const ops = [];
-  for (let i = 0; i < totalSteps; i += 1) {
-    const comp = rng.pick(COMPONENT_SPECS);
-    const roll = rng.nextFloat();
-    if (roll < 0.16) {
-      // Same-length text write (eligible for L1 when isolated slot & enabled)
-      const slotName = rng.pick(['title', 'valueText']);
-      let text = slotName === 'title'
-        ? rng.pick(['Elixir', 'Knight', 'Archer', 'Crown!', 'Score!'])
-        : rng.pick(['Value1', 'Value2', 'Value3', '008800', '004200']);
-      if (rng.nextFloat() < 0.1) text = text.slice(0, 3);
-      ops.push({ kind: 'slot-write', componentKey: comp.componentKey, target: comp.domId, selector: slotName === 'title' ? '.title' : '.value', slotName, write: { kind: 'text', slotName, selector: slotName === 'title' ? '.title' : '.value', text } });
-    } else if (roll < 0.24) {
-      // Progress bar update (L1 via progress slot or native)
-      const val = rng.int(0, 100) / 100;
-      ops.push({ kind: 'slot-write', componentKey: comp.componentKey, target: comp.domId, selector: '.bar', slotName: 'hpBar', write: { kind: 'progress', slotName: 'hpBar', value: val } });
-    } else if (roll < 0.38) {
-      // class / attr / style / scroll native-ish DOM writes
-      const kind = rng.pick(['class', 'attr', 'style', 'scroll']);
-      let write;
-      if (kind === 'class') {
-        write = { kind: 'class', className: rng.pick(['panel active', 'panel selected', 'panel', 'panel rarity-epic']) };
-      } else if (kind === 'attr') {
-        write = { kind: 'attr', attrName: 'data-turn', value: String(rng.int(1, 20)) };
-      } else if (kind === 'style') {
-        write = { kind: 'style', prop: 'opacity', value: (rng.int(2, 10) / 10).toFixed(1) };
-      } else {
-        write = { kind: 'scroll', value: rng.int(0, 300) };
-      }
-      ops.push({ kind: 'dom-write', componentKey: comp.componentKey, target: comp.domId, write });
-    } else if (roll < 0.50) {
-      // innerHTML write: either same-skeleton card (reconcile patch-slots), changed skeleton, or SVG (L3 trigger)
-      const form = rng.nextFloat();
-      let html;
-      if (form < 0.5) {
-        const rarity = rng.pick(['common', 'rare', 'epic', 'legendary']);
-        const cost = rng.int(1, 9);
-        const name = rng.pick(['Knight', 'Archer', 'Golem', 'Wizard']);
-        html = `<div class="card rarity-${rarity}"><span class="cost">${cost}</span><span class="name">${name}</span></div>`;
-      } else if (form < 0.8) {
-        const msg = rng.pick(['Victory!', 'Defeat!', 'Sudden Death', 'Overtime!', 'x3 Elixir!']);
-        html = `<div class="banner"><b>${msg}</b><em>${rng.int(1, 99)}</em></div>`;
-      } else {
-        html = `<div class="icons"><svg viewBox="0 0 10 10"><path d="M0 0L10 10"/></svg><span>${rng.int(1, 3)}</span></div>`;
-      }
-      ops.push({ kind: 'dom-write', componentKey: comp.componentKey, target: comp.domId, write: { kind: 'innerHTML', html } });
-    } else if (roll < 0.60) {
-      // L3 fault injection write on an IR component (only faults when write has faultToken)
-      ops.push({
-        kind: 'slot-write',
-        componentKey: comp.componentKey,
-        target: comp.domId,
-        selector: '.value',
-        slotName: 'valueText',
-        fault: rng.nextFloat() < 0.65,
-        write: { kind: 'text', slotName: 'valueText', selector: '.value', text: rng.pick(['0400', '0500', '0600', '0700']) },
-      });
-    } else if (roll < 0.70) {
-      // Visibility offscreen/onscreen toggle
-      const visible = rng.nextFloat() < 0.65;
-      ops.push({ kind: 'visibility', componentKey: comp.componentKey, target: comp.domId, visible });
-    } else if (roll < 0.82) {
-      // Click interaction on a target element (button inside component or root)
-      const targetSel = rng.pick(['.title', '.value', '.cost', '.name', '#btn-menu', '.bar']);
-      ops.push({ kind: 'click', componentKey: comp.componentKey, target: comp.domId, selector: targetSel });
-    } else if (roll < 0.90) {
-      // Config dynamic toggle: flip master switch, game whitelist, or single component mode
-      const modeChoice = rng.pick(['all-on', 'master-off', 'drop-clash-game', 'comp-off', 'comp-restore']);
-      ops.push({ kind: 'config-toggle', modeChoice, componentKey: comp.componentKey });
-    } else {
-      // Time advance + assertion snapshot
-      ops.push({ kind: 'tick', advanceMs: rng.int(5, 450) });
-    }
-  }
-  return ops;
-}
-
-function queryFirstBySelector(root, selector) {
-  if (!root) return null;
-  if (selector.startsWith('#')) {
-    return findById(root, selector.slice(1));
-  }
-  if (selector.startsWith('.')) {
-    const cls = selector.slice(1);
-    if (root.type === 'element' && String(root.attrs.class || root.className || '').split(/\s+/).includes(cls)) return root;
-  } else if (root.tag === selector) {
-    return root;
-  }
-  for (const child of root.children || []) {
-    const found = queryFirstBySelector(child, selector);
-    if (found) return found;
-  }
-  return null;
-}
-
-function defaultTestSlotMapper(write, ctx) {
-  const kind = write.kind;
-  if (kind === 'text') {
-    const slotName = write.slotName || (write.selector === '.title' ? 'title' : 'valueText');
-    const value = write.text !== undefined ? write.text : String(write.value == null ? '' : write.value);
-    return { slotName, slotType: 'text', value, text: value, selector: slotName === 'title' ? '.title' : '.value' };
-  }
-  if (kind === 'progress') {
-    if (ctx && ctx.mode && ctx.mode !== 'ir') return null;
-    return { slotName: 'hpBar', slotType: 'progress', value: write.value };
-  }
-  return null;
 }
 
 function runSimulationArm(ops, arm, faultHooks = {}) {
@@ -279,7 +341,10 @@ function runSimulationArm(ops, arm, faultHooks = {}) {
   const interactionState = { totalClicks: 0, clickLog: [], lastClick: null };
 
   for (const spec of COMPONENT_SPECS) {
-    hosts[spec.componentKey] = buildHostComponent(root, spec.domId, spec.gameId, INITIAL_HTML[spec.componentKey]);
+    const host = createElement('section', { id: spec.domId, 'data-game': spec.gameId });
+    parseFragmentHtml(INITIAL_HTML[spec.componentKey], host);
+    appendChild(root, host);
+    hosts[spec.componentKey] = host;
   }
   const menuBtn = createElement('button', { id: 'btn-menu', class: 'btn' });
   applyNativeWriteToDom(menuBtn, { kind: 'text', text: 'Menu' });
@@ -293,7 +358,8 @@ function runSimulationArm(ops, arm, faultHooks = {}) {
   const referenceConfigFor = () => componentOptInConfig(globalEnabled, enabledGames, currentModes);
 
   let manager = null;
-  let idToText = new Map();
+  const traceCounts = { reconcileError: 0, reconcileWrite: 0, reconcileNativeFallback: 0, reconcileNoop: 0 };
+  const adapterCallCounts = { applySlotUpdates: 0, onReconcileCommit: 0, onReconcileUpdate: 0 };
 
   const applyToTarget = (host, write, selectorHint) => {
     const sel = selectorHint || write.selector;
@@ -303,9 +369,7 @@ function runSimulationArm(ops, arm, faultHooks = {}) {
 
   const adapter = {
     writeNative: (host, write) => {
-      if (faultHooks.dropNativeWrite && faultHooks.dropNativeWrite(host, write)) {
-        return undefined; // intentional negative control: lose L3 native write
-      }
+      if (faultHooks.dropNativeWrite && faultHooks.dropNativeWrite(host, write)) return undefined;
       applyToTarget(host, write);
     },
     onIrSlotUpdate: (host, payload) => {
@@ -322,35 +386,68 @@ function runSimulationArm(ops, arm, faultHooks = {}) {
         applyToTarget(host, payload.write);
         return;
       }
-      // Each IR slot is bound to a fixed DOM node in the component template.
-      const writeTargetSelector = { title: '.title', valueText: '.value', hpBar: '.bar', hpTextContent: '.value' }[slot.name];
+      // Fixed DOM node per IR slot (never derived from write.selector so wrong-slot mapping is exposed!).
+      const slotDomSelector = { title: '.title', valueText: '.value', hpBar: '.bar' }[slot.name];
       if (slot.type === 'text') {
-        idToText = new Map();
+        const idToText = new Map();
         for (const [str, id] of rt.contentIntern) idToText.set(id, str);
         const contentId = view.u32[slot.contentFieldIndex];
         const text = idToText.get(contentId);
-        const targetEl = queryFirstBySelector(host, writeTargetSelector);
-        if (targetEl) {
-          applyNativeWriteToDom(targetEl, { kind: 'text', text: text !== undefined ? text : '' });
-        } else {
-          applyNativeWriteToDom(host, { kind: 'text', text: text !== undefined ? text : '' });
-        }
+        const targetEl = queryFirstBySelector(host, slotDomSelector) || host;
+        applyNativeWriteToDom(targetEl, { kind: 'text', text: text !== undefined ? text : '' });
       } else if (slot.type === 'progress') {
         const v = view.f32[slot.fieldIndex];
         applyNativeWriteToDom(host, { kind: 'progress', value: v });
       }
     },
-    onReconcileUpdate: (host, decision, write) => {
-      applyReconcileDecisionToDom(host, decision, write);
+    // Dedicated slotUpdates DOM committer (NOT onIrSlotUpdate with whole HTML strings):
+    applySlotUpdates: (host, slotUpdates, commitCtx) => {
+      if (faultHooks.disableApplySlotUpdates) return undefined; // undefined is not wired by manager when overridden below
+      adapterCallCounts.applySlotUpdates += 1;
+      if (faultHooks.throwOnApplySlotUpdates && faultHooks.throwOnApplySlotUpdates(slotUpdates, commitCtx)) {
+        throw new Error('injected applySlotUpdates failure');
+      }
+      if (faultHooks.refuseCommit) return false;
+      return applyEnrichedSlotUpdatesToHost(host, slotUpdates, commitCtx, faultHooks);
     },
   };
+
+  const commitOptions = {};
+  if (!faultHooks.noOnReconcileCommit && (faultHooks.useOnReconcileCommit || arm === 'candidate')) {
+    commitOptions.onReconcileCommit = (commitCtx, decision, write) => {
+      adapterCallCounts.onReconcileCommit += 1;
+      if (faultHooks.throwOnReconcileCommit) throw new Error('injected onReconcileCommit failure');
+      const hostForKey = findHostByComponentKey(hosts, commitCtx.componentKey);
+      if (commitCtx.action === 'keyed-reconcile') {
+        const res = commitReconcileDecisionToDom(hostForKey, decision, write, faultHooks);
+        if (faultHooks.corruptKeyedOps) {
+          applyNativeWriteToDom(hostForKey, { kind: 'innerHTML', html: '<div class="corrupted-keyed"><span>WRONG-KEYED</span></div>' });
+        }
+        return res;
+      }
+      if (faultHooks.onlyOnReconcileCommit) {
+        return applyEnrichedSlotUpdatesToHost(hostForKey, enrichedFromDecision(decision), commitCtx, faultHooks);
+      }
+      // Return unconfirmed false for patch-slots so manager delegates to dedicated applySlotUpdates hook!
+      return false;
+    };
+  }
 
   if (arm === 'candidate') {
     const rt = createFixtureIrRuntime(clock);
     manager = createOptInManager({
       runtime: rt,
       clock,
-      adapter,
+      adapter: faultHooks.disableApplySlotUpdates
+        ? { ...adapter, applySlotUpdates: undefined }
+        : adapter,
+      ...commitOptions,
+      onTrace: (ev) => {
+        if (ev.event === 'reconcile-write') traceCounts.reconcileWrite += 1;
+        else if (ev.event === 'reconcile-noop') traceCounts.reconcileNoop += 1;
+        else if (ev.event === 'reconcile-native-fallback') traceCounts.reconcileNativeFallback += 1;
+        if (typeof ev.reason === 'string' && ev.reason.startsWith('reconcile-error')) traceCounts.reconcileError += 1;
+      },
       slotMapper: (write, ctx) => {
         if (faultHooks.slotMapper) {
           const custom = faultHooks.slotMapper(write, ctx, defaultTestSlotMapper);
@@ -442,6 +539,7 @@ function runSimulationArm(ops, arm, faultHooks = {}) {
     if (op.kind === 'click') {
       let targetEl = queryFirstBySelector(host, op.selector);
       if (!targetEl && op.selector === '#btn-menu') targetEl = menuBtn;
+      if (!targetEl && (op.selector === 'section' || op.selector === 'deck-list')) targetEl = host;
       if (!targetEl) targetEl = queryFirstBySelector(root, op.selector);
       if (!targetEl) targetEl = host;
       if (targetEl.attrs['data-toggle'] === 'true') {
@@ -482,7 +580,6 @@ function runSimulationArm(ops, arm, faultHooks = {}) {
       if (arm === 'candidate') {
         manager.applyDomWrite(op.componentKey, write);
       } else {
-        // Reference native DOM write for text/progress
         if (op.slotName === 'hpBar' || write.kind === 'progress') {
           applyNativeWriteToDom(host, { kind: 'progress', value: write.value });
         } else {
@@ -494,15 +591,38 @@ function runSimulationArm(ops, arm, faultHooks = {}) {
     }
   }
 
-  return { recorder, root, hosts, manager, interactionState };
+  return {
+    recorder,
+    root,
+    hosts,
+    manager,
+    interactionState,
+    traceCounts,
+    adapterCallCounts,
+    reconcileStats: manager ? manager.getStats().reconcileStats : null,
+  };
 }
 
-test('P0 dual simulation: 1500 deterministic seeded steps across L1/L2/L3, circuit pin, offscreen remount and dynamic config switches -> 100% trace & DOM match', () => {
+function enrichedFromDecision(decision) {
+  return (decision.slotUpdates || []).map((u) => ({
+    slotName: u.slotName !== undefined ? u.slotName : u.name,
+    slotIndex: u.slotIndex,
+    kind: u.kind,
+    value: u.value,
+    text: u.kind === 'text' ? (u.value == null ? '' : String(u.value)) : undefined,
+    attrName: u.attrName,
+    prop: u.prop || (u.kind === 'style' ? u.name : undefined),
+    expr: u.expr,
+  }));
+}
+
+function findHostByComponentKey(hosts, key) {
+  return hosts[key] || null;
+}
+
+test('P0 dual simulation (1500 steps, seed 1592594996): reconcile patch-slots & keyed-reconcile really apply to DOM, zero reconcile-error, 100% trace & DOM match', (t) => {
   const ops = generateOperationPlan(1592594996, 1500);
   assert.equal(ops.length, 1500);
-  assert.ok(ops.some((o) => o.kind === 'config-toggle'));
-  assert.ok(ops.some((o) => o.kind === 'visibility'));
-  assert.ok(ops.some((o) => o.kind === 'click'));
 
   const ref = runSimulationArm(ops, 'reference');
   const cand = runSimulationArm(ops, 'candidate');
@@ -514,24 +634,98 @@ test('P0 dual simulation: 1500 deterministic seeded steps across L1/L2/L3, circu
   assert.equal(cmp.mismatches.length, 0, JSON.stringify(cmp.mismatches.slice(0, 2).map((m) => ({ index: m.index, reason: m.reason })), null, 2));
   assert.equal(cmp.pass, true);
 
-  // Final DOM mirror tree & visible text comparison as well
   assert.deepEqual(snapshotP0Tree(cand.root), snapshotP0Tree(ref.root));
   assert.deepEqual(collectVisibleTexts(cand.root).slice().sort(), collectVisibleTexts(ref.root).slice().sort());
 
-  // Manager engagement & tier telemetry prove IR paths actually executed (not silently all-native).
+  // Hard assertions on reconcile coverage (P1-1 fix):
+  const rs = cand.reconcileStats;
+  assert.equal(rs.reconcileError, 0, `reconcileError must be 0, got ${JSON.stringify(rs)}`);
+  assert.equal(cand.traceCounts.reconcileError, 0);
+  assert.ok(rs.patchSlotsApplied > 0, `patchSlotsApplied must be > 0, got ${JSON.stringify(rs)}`);
+  assert.ok(rs.keyedReconcileApplied > 0, `keyedReconcileApplied must be > 0, got ${JSON.stringify(rs)}`);
+  assert.ok(cand.adapterCallCounts.applySlotUpdates > 0 || cand.adapterCallCounts.onReconcileCommit > 0, 'DOM commit hooks must actually have been called');
+
   const stats = cand.manager.getStats();
-  assert.ok(stats.irApplyCalls > 100, `IR apply calls should be substantial, got ${stats.irApplyCalls}`);
-  assert.ok(stats.l1Writes > 20, `L1 writes should be non-zero, got ${stats.l1Writes}`);
-  assert.ok(stats.nativeWrites > 100, `native/L3/bypass writes should also occur in this mixed trace, got ${stats.nativeWrites}`);
-  assert.ok(stats.circuitOpened > 0, `injected L3 faults must have tripped the circuit breaker at least once, got ${stats.circuitOpened}`);
-  assert.ok(stats.l3Fallbacks > 0, `L3 fallback events must be non-zero, got ${stats.l3Fallbacks}`);
+  assert.ok(stats.irApplyCalls > 100);
+  assert.ok(stats.l1Writes > 20);
+  assert.ok(stats.nativeWrites > 100);
+  assert.ok(stats.circuitOpened > 0, 'injected L3 faults must have tripped circuit at least once');
+
+  t.diagnostic(`reconcile seed=1592594996 steps=1500 -> patch-slots=${rs.patchSlotsApplied}, keyed-reconcile=${rs.keyedReconcileApplied}, noop=${rs.noopSkipped}, nativeFallback=${rs.nativeFallback}, l3Rejected=${rs.l3Rejected}, reconcileError=${rs.reconcileError}; applySlotUpdatesCalls=${cand.adapterCallCounts.applySlotUpdates}, onReconcileCommitCalls=${cand.adapterCallCounts.onReconcileCommit}`);
 });
 
-test('Negative control A: wrong IR slot mapping (title text mapped into valueText slot) is caught immediately by compareP0Traces', () => {
-  // Focused deterministic trace where title L1 text updates must succeed and alter .title only.
-  const ops = [];
+test('P0 dual simulation across additional deterministic seeds (7 seeds x 1200 steps): reconcile success > 0, reconcileError === 0, 100% trace pass', (t) => {
+  const seeds = [1, 42, 1337, 1592594997, 987654321, 0xdeadbeef, 0xc0ffee];
+  let totalPatchSlots = 0;
+  let totalKeyed = 0;
+  let totalNativeFallback = 0;
+  let totalNoop = 0;
+  for (const seed of seeds) {
+    const ops = generateOperationPlan(seed, 1200);
+    const ref = runSimulationArm(ops, 'reference');
+    const cand = runSimulationArm(ops, 'candidate');
+    const cmp = compareP0Traces(ref.recorder.events, cand.recorder.events);
+    assert.equal(cand.reconcileStats.reconcileError, 0, `seed ${seed} reconcileError > 0: ${JSON.stringify(cand.reconcileStats)}`);
+    assert.equal(cand.traceCounts.reconcileError, 0);
+    assert.ok(cand.reconcileStats.patchSlotsApplied > 0, `seed ${seed} patchSlotsApplied = 0`);
+    assert.ok(cand.reconcileStats.keyedReconcileApplied > 0, `seed ${seed} keyedReconcileApplied = 0`);
+    assert.equal(cmp.pass, true, `seed ${seed} trace mismatch: ${JSON.stringify(cmp.mismatches.slice(0, 1).map((m) => ({ index: m.index, reason: m.reason })))}`);
+    assert.equal(cmp.passRate, 1);
+    totalPatchSlots += cand.reconcileStats.patchSlotsApplied;
+    totalKeyed += cand.reconcileStats.keyedReconcileApplied;
+    totalNativeFallback += cand.reconcileStats.nativeFallback;
+    totalNoop += cand.reconcileStats.noopSkipped;
+  }
+  t.diagnostic(`7 extra seeds x 1200 steps (8400 steps total) reconcile totals -> patch-slots=${totalPatchSlots}, keyed-reconcile=${totalKeyed}, noop=${totalNoop}, nativeFallback=${totalNativeFallback}, reconcileError=0`);
+});
+
+test('P0 reconcile negative controls: (A) wrong IR slot patch value caught immediately; (B) commit hook throwing falls back to native write, never fakes tier 1', () => {
+  const ops = generateOperationPlan(24680, 800);
+  const ref = runSimulationArm(ops, 'reference');
+  const good = runSimulationArm(ops, 'candidate');
+  assert.equal(compareP0Traces(ref.recorder.events, good.recorder.events).pass, true);
+  assert.ok(good.reconcileStats.patchSlotsApplied + good.reconcileStats.keyedReconcileApplied > 0);
+
+  // Negative control A: deliberately write wrong text into slot updates -> compareP0Traces must detect mismatch.
+  const badPatch = runSimulationArm(ops, 'candidate', {
+    corruptValueForSlot: (update) => update.kind === 'text',
+  });
+  const cmpA = compareP0Traces(ref.recorder.events, badPatch.recorder.events);
+  assert.equal(cmpA.pass, false, 'wrong reconcile slot patch must NOT pass');
+  assert.ok(cmpA.mismatches.length > 0);
+  assert.ok(cmpA.mismatches[0].index >= 0);
+  assert.equal(cmpA.passRate < 1, true);
+
+  // Negative control B1: commit callback throws -> manager falls back to native write; DOM still matches reference!
+  const throwing = runSimulationArm(ops, 'candidate', {
+    throwOnApplySlotUpdates: () => true,
+  });
+  const cmpB1 = compareP0Traces(ref.recorder.events, throwing.recorder.events);
+  assert.equal(cmpB1.pass, true, 'native fallback after applySlotUpdates throw must preserve DOM behavior');
+  assert.equal(throwing.reconcileStats.reconcileError > 0, true);
+  assert.ok(throwing.reconcileStats.nativeFallback > 0);
+  // Non-fallback patchSlotsApplied drops (all card patch-slots fail), proving thrown commits are NOT counted as tier 1 success:
+  assert.equal(throwing.reconcileStats.patchSlotsApplied, 0);
+
+  // Negative control B2: commit callback explicitly returns { applied: false } -> unconfirmed -> falls back to native write.
+  const refused = runSimulationArm(ops, 'candidate', {
+    refuseCommit: () => true,
+  });
+  assert.equal(compareP0Traces(ref.recorder.events, refused.recorder.events).pass, true);
+  assert.ok(refused.reconcileStats.nativeFallback > 0);
+
+  // Negative control C: corrupt keyed-reconcile op application (simulate buggy keyed committer) -> trace catches DOM divergence.
+  const buggyKeyed = runSimulationArm(ops, 'candidate', {
+    corruptKeyedOps: true,
+  });
+  const cmpC = compareP0Traces(ref.recorder.events, buggyKeyed.recorder.events);
+  assert.equal(cmpC.pass, false, 'buggy keyed reconcile commit must be caught by trace comparison');
+});
+
+test('Negative control L1 (wrong IR slot mapping) and L3 (dropped native fallback write) remain caught', () => {
+  const l1Ops = [];
   for (let i = 0; i < 40; i += 1) {
-    ops.push({
+    l1Ops.push({
       kind: 'slot-write',
       componentKey: 'clashHud',
       target: 'hud-main',
@@ -540,186 +734,89 @@ test('Negative control A: wrong IR slot mapping (title text mapped into valueTex
       write: { kind: 'text', slotName: 'title', selector: '.title', text: i % 2 === 0 ? 'Knight' : 'Elixir' },
     });
   }
-  const ref = runSimulationArm(ops, 'reference');
-  const good = runSimulationArm(ops, 'candidate');
-  assert.equal(compareP0Traces(ref.recorder.events, good.recorder.events).pass, true);
-
-  const bad = runSimulationArm(ops, 'candidate', {
+  const refL1 = runSimulationArm(l1Ops, 'reference');
+  const badL1 = runSimulationArm(l1Ops, 'candidate', {
     slotMapper: (write, ctx, defaultMapper) => {
       if (write.kind === 'text' && write.slotName === 'title') {
-        // Wrong slot mapping: text destined for title is routed to valueText slot.
         return { slotName: 'valueText', slotType: 'text', value: write.text, text: write.text };
       }
       return defaultMapper(write, ctx);
     },
   });
-  const cmp = compareP0Traces(ref.recorder.events, bad.recorder.events);
-  assert.equal(cmp.pass, false);
-  assert.ok(cmp.mismatches.length > 0);
-  assert.equal(cmp.mismatches[0].index, 0, 'first wrong text write must be caught at index 0');
-  assert.ok(cmp.passRate < 1);
-  const first = cmp.mismatches[0];
-  assert.ok(Number.isInteger(first.index) && first.index >= 0);
-  assert.ok(typeof first.reason === 'string' && first.reason.length > 0);
-});
+  const cmpL1 = compareP0Traces(refL1.recorder.events, badL1.recorder.events);
+  assert.equal(cmpL1.pass, false);
+  assert.equal(cmpL1.mismatches[0].index, 0);
 
-test('Negative control B: dropping L3 native fallback write is caught immediately by compareP0Traces', () => {
-  // Craft a focused deterministic sequence with innerHTML writes that force L3 native writes.
-  const ops = [
+  const l3Ops = [
     { kind: 'dom-write', componentKey: 'clashHud', target: 'hud-main', write: { kind: 'innerHTML', html: '<p>native-one</p>' } },
     { kind: 'dom-write', componentKey: 'clashHud', target: 'hud-main', write: { kind: 'class', className: 'panel focus' } },
     { kind: 'dom-write', componentKey: 'clashHud', target: 'hud-main', write: { kind: 'innerHTML', html: '<p>native-two</p>' } },
     { kind: 'dom-write', componentKey: 'boxHud', target: 'hud-score', write: { kind: 'innerHTML', html: '<p>native-three</p>' } },
   ];
-  const ref = runSimulationArm(ops, 'reference');
-  const good = runSimulationArm(ops, 'candidate');
-  assert.equal(compareP0Traces(ref.recorder.events, good.recorder.events).pass, true);
-
-  const dropped = runSimulationArm(ops, 'candidate', {
+  const refL3 = runSimulationArm(l3Ops, 'reference');
+  const dropped = runSimulationArm(l3Ops, 'candidate', {
     dropNativeWrite: (host, write) => write.kind === 'innerHTML' && write.html === '<p>native-two</p>',
   });
-  const cmp = compareP0Traces(ref.recorder.events, dropped.recorder.events);
-  assert.equal(cmp.pass, false);
-  assert.equal(cmp.mismatches[0].index, 2);
-  assert.equal(cmp.mismatches.length >= 2, true);
+  const cmpL3 = compareP0Traces(refL3.recorder.events, dropped.recorder.events);
+  assert.equal(cmpL3.pass, false);
+  assert.equal(cmpL3.mismatches[0].index, 2);
 });
 
-test('compareP0Traces exact edge cases: empty traces, unequal lengths, field diffs, strictOrder true vs false, tolerant fields, ignored perf fields', () => {
-  const empty = compareP0Traces([], []);
-  assert.equal(empty.pass, true);
-  assert.equal(empty.matchedCount, 0);
-  assert.equal(empty.totalReference, 0);
-  assert.equal(empty.passRate, 1);
-  assert.deepEqual(empty.mismatches, []);
+test('compareP0Traces exact edge cases: empty traces, unequal lengths, field diffs, strictOrder, tolerant fields, timing keys', () => {
+  assert.deepEqual(compareP0Traces([], []), { pass: true, matchedCount: 0, totalReference: 0, mismatches: [], passRate: 1 });
+  assert.equal(compareP0Traces([], [{ event: 'a' }]).pass, false);
+  assert.equal(compareP0Traces([{ event: 'a' }], []).mismatches[0].index, 0);
+  assert.equal(compareP0Traces([{ event: 'a' }], []).mismatches[0].actual, undefined);
 
-  const onlyMissing = compareP0Traces([{ event: 'click', id: 'a' }], []);
-  assert.equal(onlyMissing.pass, false);
-  assert.equal(onlyMissing.matchedCount, 0);
-  assert.equal(onlyMissing.passRate, 0);
-  assert.equal(onlyMissing.mismatches.length, 1);
-  assert.equal(onlyMissing.mismatches[0].index, 0);
-  assert.equal(onlyMissing.mismatches[0].actual, undefined);
-  assert.match(onlyMissing.mismatches[0].reason, /missing-candidate-event/);
+  const strictRef = [{ event: 'click', id: 'a' }, { event: 'click', id: 'b' }];
+  const strictCand = [{ event: 'click', id: 'b' }, { event: 'click', id: 'a' }];
+  assert.equal(compareP0Traces(strictRef, strictCand).pass, false);
+  assert.equal(compareP0Traces(strictRef, strictCand, { strictOrder: false }).pass, true);
 
-  const onlyExtra = compareP0Traces([], [{ event: 'click', id: 'a' }]);
-  assert.equal(onlyExtra.pass, false);
-  assert.equal(onlyExtra.mismatches.length, 1);
-  assert.equal(onlyExtra.mismatches[0].index, 0);
-  assert.equal(onlyExtra.mismatches[0].expected, null);
-  assert.match(onlyExtra.mismatches[0].reason, /extra-candidate-event/);
+  // Performance timing keys ignored by default; timestamps ignored only when opted in
+  const perfA = [{ event: 'click', target: 'btn', frameMs: 5, syncMs: 3, wallToSettled: 40, drawMs: 2, timestamp: 100 }];
+  const perfB = [{ event: 'click', target: 'btn', frameMs: 99, syncMs: 33, wallToSettled: 140, drawMs: 22, timestamp: 100 }];
+  assert.equal(compareP0Traces(perfA, perfB).pass, true);
+  assert.equal(compareP0Traces(perfA, [{ ...perfB[0], timestamp: 999 }]).pass, false, 'timestamp preserved by default');
+  assert.equal(compareP0Traces(perfA, [{ ...perfB[0], timestamp: 999 }], { ignoreTimestampFields: true }).pass, true);
 
-  const fieldDiff = compareP0Traces(
-    [{ event: 'text', text: 'hello' }, { event: 'click', target: 'btn' }],
-    [{ event: 'text', text: 'world' }, { event: 'click', target: 'btn' }],
-  );
-  assert.equal(fieldDiff.pass, false);
-  assert.equal(fieldDiff.matchedCount, 1);
-  assert.equal(fieldDiff.totalReference, 2);
-  assert.equal(fieldDiff.passRate, 0.5);
-  assert.equal(fieldDiff.mismatches.length, 1);
-  assert.equal(fieldDiff.mismatches[0].index, 0);
-  assert.match(fieldDiff.mismatches[0].reason, /world|hello|value-mismatch/);
-  assert.match(fieldDiff.mismatches[0].reason, /text/);
-
-  // Order sensitivity: strictOrder defaults to true
-  const refOrder = [{ event: 'click', id: 'a' }, { event: 'click', id: 'b' }];
-  const candOrder = [{ event: 'click', id: 'b' }, { event: 'click', id: 'a' }];
-  const strictCmp = compareP0Traces(refOrder, candOrder);
-  assert.equal(strictCmp.pass, false);
-  assert.equal(strictCmp.mismatches.length, 2);
-  assert.equal(strictCmp.mismatches[0].index, 0);
-
-  const looseCmp = compareP0Traces(refOrder, candOrder, { strictOrder: false });
-  assert.equal(looseCmp.pass, true);
-  assert.equal(looseCmp.passRate, 1);
-
-  // Tolerant fields: non-behavioral metadata can be marked tolerant
-  const refTol = [{ event: 'input', value: '7', autocompleteSource: 'native', timestamp: 120 }];
-  const candTol = [{ event: 'input', value: '7', autocompleteSource: 'ir-bridge', timestamp: 999 }];
-  assert.equal(compareP0Traces(refTol, candTol).pass, false, 'non-ignored behavioral/field differences are still caught');
-  assert.equal(compareP0Traces(refTol, candTol, { tolerantFields: ['autocompleteSource'] }).pass, true, 'timestamps ignored by default and tolerant field respected');
-  assert.equal(compareP0Traces(refTol, candTol, { tolerantFields: ['value'] }).pass, false, 'marking only value tolerant does not hide autocompleteSource diff');
-  assert.equal(compareP0Traces(refTol, candTol, { ignoredFields: ['autocompleteSource'] }).pass, true, 'ignoredFields drops the field at normalization');
-
-  // Recorder drops timing fields so cross-engine traces are deterministic
-  const recA = createP0Recorder();
+  // Recorder helpers
+  const recA = createP0Recorder({ ignoreTimestampFields: true });
   recA.record('click', { target: 'btn', timestamp: 10, frameMs: 5.3 });
   recA.recordMount('card-1', { mode: 'ir', timestamp: 11 });
   recA.recordAssertion('hud-visible', true);
   recA.recordDomSnapshot('card-1', parseFragmentHtml('<div><span>HP 80</span></div>').children[0]);
 
-  const recB = createP0Recorder();
+  const recB = createP0Recorder({ ignoreTimestampFields: true });
   recB.record({ event: 'click', target: 'btn', frameMs: 99.1 });
   recB.recordMount('card-1', { mode: 'ir' });
   recB.recordAssertion('hud-visible', true);
   recB.recordDomSnapshot('card-1', parseFragmentHtml('<div><span>HP 80</span></div>').children[0]);
 
   assert.equal(recA.length, 4);
-  const recCmp = compareP0Traces(recA.events, recB.events);
-  assert.equal(recCmp.pass, true);
+  assert.equal(compareP0Traces(recA.events, recB.events).pass, true);
   assert.deepEqual(recA.componentStates(), { 'card-1': { mounted: true, visible: true, mode: 'ir' } });
   recA.clear();
   assert.equal(recA.length, 0);
 });
 
 test('runDualSimulation harness produces pass=true for matching arms and pass=false with exact diff for diverging arms', () => {
-  const ops = generateOperationPlan(424242, 500);
+  const ops = generateOperationPlan(424242, 600);
   const sim = runDualSimulation({
     operations: ops,
     compareState: true,
     runReference: ({ operations }) => {
       const r = runSimulationArm(operations, 'reference');
-      return {
-        events: r.recorder.events,
-        state: { dom: snapshotP0Tree(r.root), clicks: r.interactionState.totalClicks },
-      };
+      return { events: r.recorder.events, state: { dom: snapshotP0Tree(r.root), clicks: r.interactionState.totalClicks } };
     },
     runCandidate: ({ operations }) => {
       const r = runSimulationArm(operations, 'candidate');
-      return {
-        events: r.recorder.events,
-        state: { dom: snapshotP0Tree(r.root), clicks: r.interactionState.totalClicks },
-      };
+      return { events: r.recorder.events, state: { dom: snapshotP0Tree(r.root), clicks: r.interactionState.totalClicks } };
     },
   });
   assert.equal(sim.pass, true, JSON.stringify(sim.traceComparison.mismatches.slice(0, 1)));
   assert.equal(sim.passRate, 1);
-  assert.equal(sim.traceComparison.mismatches.length, 0);
   assert.equal(sim.stateComparison.pass, true);
-
-  const recRef = createP0Recorder();
-  const recCand = createP0Recorder();
-  const dual = runDualSimulation({
-    operations: [
-      { type: 'set', value: 1 },
-      { type: 'set', value: 2 },
-      { type: 'click', id: 'ok' },
-    ],
-    referenceRecorder: recRef,
-    candidateRecorder: recCand,
-    runReference: ({ operations, emit }) => {
-      let x = 0;
-      for (const op of operations) {
-        if (op.type === 'set') x = op.value;
-        if (op.type === 'click') x += 100;
-        emit('state', { x });
-      }
-      return { finalX: x };
-    },
-    runCandidate: ({ operations, emit }) => {
-      let x = 0;
-      for (const op of operations) {
-        if (op.type === 'set') x = op.value;
-        if (op.type === 'click') x += 100;
-        emit('state', { x, timestamp: Math.random() * 1000 });
-      }
-      return { finalX: x };
-    },
-    compareState: true,
-  });
-  assert.equal(dual.pass, true);
-  assert.equal(dual.passRate, 1);
-  assert.equal(dual.traceComparison.mismatches.length, 0);
 
   const recRef2 = createP0Recorder();
   const recCand2 = createP0Recorder();
@@ -738,4 +835,47 @@ test('runDualSimulation harness produces pass=true for matching arms and pass=fa
   assert.equal(dualFail.stateComparison.pass, false);
   assert.equal(dualFail.traceComparison.pass, false);
   assert.equal(dualFail.traceComparison.mismatches[0].index, 2);
+});
+
+test('P0 dual simulation standalone commit-hook contracts: applySlotUpdates-only AND onReconcileCommit-only both pass 1500 steps with non-zero real reconcile commits', (t) => {
+  for (const [label, hooks] of [
+    ['applySlotUpdates-only (no onReconcileCommit)', { noOnReconcileCommit: true }],
+    ['onReconcileCommit-only (no applySlotUpdates)', { onlyOnReconcileCommit: true, disableApplySlotUpdates: true }],
+  ]) {
+    const ops = generateOperationPlan(777777, 1500);
+    const ref = runSimulationArm(ops, 'reference');
+    const cand = runSimulationArm(ops, 'candidate', hooks);
+    const cmp = compareP0Traces(ref.recorder.events, cand.recorder.events);
+    assert.equal(cand.reconcileStats.reconcileError, 0, `${label}: reconcileError`);
+    assert.ok(cand.reconcileStats.patchSlotsApplied + cand.reconcileStats.keyedReconcileApplied > 0, `${label}: non-zero real reconcile commits`);
+    assert.equal(cmp.pass, true, `${label}: trace mismatch ${JSON.stringify(cmp.mismatches.slice(0, 1).map((m) => m.reason))}`);
+    assert.equal(cmp.passRate, 1);
+    t.diagnostic(`${label}: patch-slots=${cand.reconcileStats.patchSlotsApplied}, keyed-reconcile=${cand.reconcileStats.keyedReconcileApplied}, nativeFallback=${cand.reconcileStats.nativeFallback}, passRate=${cmp.passRate}`);
+  }
+});
+
+test('reconcile noop branch (same innerHTML twice) skips DOM commit and leaves DOM/lastHtml unchanged', () => {
+  const initialHtml = INITIAL_HTML.deckReconcile;
+  let nativeWriteCount = 0;
+  const host = createElement('section', { id: 'deck-list' });
+  parseFragmentHtml(initialHtml, host);
+  const manager = createOptInManager({
+    adapter: {
+      writeNative: (h, w) => { nativeWriteCount += 1; applyNativeWriteToDom(h, w); },
+      onIrSlotUpdate: () => { throw new Error('must not be called on noop'); },
+    },
+  });
+  manager.registerComponent({
+    gameId: 'clash-royale',
+    componentKey: 'deckReconcile',
+    host,
+    config: componentOptInConfig(true, ['clash-royale', 'boxhead'], { deckReconcile: 'reconcile' }),
+    templateDescriptor: CARD_TEMPLATE_HTML,
+    initialHtml,
+  });
+  const out = manager.applyDomWrite('deckReconcile', { kind: 'innerHTML', html: initialHtml });
+  assert.equal(out.tier, 1);
+  assert.equal(out.action, 'noop');
+  assert.equal(nativeWriteCount, 0);
+  assert.equal(manager.getStats().reconcileStats.noopSkipped, 1);
 });

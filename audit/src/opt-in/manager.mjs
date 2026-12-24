@@ -1,4 +1,6 @@
 import { createRuntime } from '../runtime/slots-update.mjs';
+import { SET_F32, SET_U32 } from '../ir/slots.mjs';
+import { resolveHandleRecord } from '../runtime/instances.mjs';
 import {
   FALLBACK_REASON_CODES,
   L3_PIN_THRESHOLD,
@@ -54,6 +56,29 @@ function isL3FailureResult(res) {
   if (res.fallbackL3 === true || res.action === 'fallback-l3' || res.action === 'fallbackL3') return true;
   if (res.tier === 3 || res.tier === 'L3' || res.tier === 'l3') return true;
   if (res.ok === false && res.tier === undefined) return true;
+  return false;
+}
+
+function isL2FailureValue(value) {
+  if (value === null || value === undefined) return false;
+  if (typeof value === 'number') return value !== 0;
+  if (isL3FailureResult(value)) return true;
+  if (typeof value === 'object') {
+    if (value.status !== undefined && value.status !== 0) return true;
+    if (value.ok === false || value.fallback === true) return true;
+    if (value.applied === false || value.domUpdated === false) return true;
+  }
+  return false;
+}
+
+function isFlushFailureValue(flushOut) {
+  if (!flushOut || typeof flushOut !== 'object') return isL2FailureValue(flushOut);
+  if (isL2FailureValue(flushOut)) return true;
+  if (Array.isArray(flushOut.results)) {
+    for (let i = 0; i < flushOut.results.length; i += 1) {
+      if (isL2FailureValue(flushOut.results[i])) return true;
+    }
+  }
   return false;
 }
 
@@ -118,10 +143,6 @@ function isIrRuntimeDescriptor(descriptor) {
     && (Array.isArray(descriptor.fields) || isPlainObject(descriptor.fields));
 }
 
-function isThenableError(err) {
-  return isThenable(err);
-}
-
 export function createOptInManager(options = {}) {
   if (options === null || typeof options !== 'object') {
     throw new TypeError('createOptInManager: options must be an object');
@@ -162,6 +183,7 @@ export function createOptInManager(options = {}) {
   const classifyFragmentFn = typeof options.classifyFragmentUpdate === 'function'
     ? options.classifyFragmentUpdate
     : defaultClassifyFragmentUpdate;
+  const overrideMasterSwitchOption = options.overrideMasterSwitch === true;
 
   let managerConfig = options.config !== undefined
     ? validateOptInConfig(options.config, { allowedGames })
@@ -189,6 +211,7 @@ export function createOptInManager(options = {}) {
   const byHost = new Map();
   let nextCircuitId = 1;
   let applyFnActiveDepth = 0;
+  let activeFallbackOnce = null;
 
   const stats = {
     totalRegistered: 0,
@@ -204,6 +227,19 @@ export function createOptInManager(options = {}) {
     circuitOpened: 0,
     circuitResets: 0,
     caughtErrors: 0,
+    telemetryErrors: 0,
+    nativeWriteErrors: 0,
+    fatalCaughtErrors: 0,
+    reconcileFallbackCount: 0,
+    reconcileStats: {
+      attempted: 0,
+      patchSlotsApplied: 0,
+      keyedReconcileApplied: 0,
+      noopSkipped: 0,
+      nativeFallback: 0,
+      reconcileError: 0,
+      l3Rejected: 0,
+    },
     dirtySlotProbes: 0,
     fullTreeScans: 0,
     maxDirtyProbeSize: 0,
@@ -226,6 +262,16 @@ export function createOptInManager(options = {}) {
     return value;
   }
 
+  function safeNowMs() {
+    try {
+      return nowMs();
+    } catch (err) {
+      stats.telemetryErrors += 1;
+      emitTrace('telemetry-clock-error', { message: err && err.message ? err.message : String(err) });
+      return 0;
+    }
+  }
+
   function findEntry(componentKeyOrHost) {
     if (typeof componentKeyOrHost === 'string' && byKey.has(componentKeyOrHost)) {
       return byKey.get(componentKeyOrHost);
@@ -237,23 +283,49 @@ export function createOptInManager(options = {}) {
     return null;
   }
 
-  function resolveRegistrationConfig(rawConfig, gameId, componentKey, templateDescriptor) {
+  function resolveRegistrationConfig(rawConfig, gameId, componentKey, templateDescriptor, callDescriptor) {
+    const explicitOverride = (callDescriptor && callDescriptor.overrideMasterSwitch === true) || overrideMasterSwitchOption;
+
     if (rawConfig === undefined || rawConfig === null) {
+      // No per-call config: resolved from managerConfig (which may have enabled=true via options.config / setConfig).
       return resolveComponentOptIn(managerConfig, gameId, componentKey);
     }
     if (looksLikeRootConfig(rawConfig)) {
+      // Caller explicitly supplied a full root opt-in config for this registration -> use its own enabled/enabledGames,
+      // UNLESS overrideMasterSwitch is explicitly requested to override an explicit enabled:false on that root config.
       const validated = validateOptInConfig(rawConfig, { allowedGames });
-      return resolveComponentOptIn(validated, gameId, componentKey);
+      const resolved = resolveComponentOptIn(validated, gameId, componentKey);
+      if (rawConfig.enabled === false && !explicitOverride) {
+        return { ...resolved, enabled: false, engaged: false, mode: 'off', status: 'bypassed-native' };
+      }
+      if (explicitOverride && rawConfig.enabled === false) {
+        return { ...resolved, enabled: true, engaged: true, mode: resolved.component.mode === 'off' ? 'off' : resolved.component.mode, reason: 'explicit-override' };
+      }
+      return resolved;
     }
     if (isPlainObject(rawConfig)) {
+      // Inline COMPONENT-LEVEL config ({ mode, slots, ... } without root fields):
+      // MUST AND with managerConfig.enabled — a disabled master switch cannot be bypassed by inline component config
+      // unless caller explicitly passes overrideMasterSwitch: true.
+      const compEnabled = rawConfig.enabled !== undefined ? rawConfig.enabled : true;
+      const compGameAllowed = Array.isArray(rawConfig.enabledGames) ? rawConfig.enabledGames.includes(gameId) : true;
+      const componentExplicitlyOff = !compEnabled || !compGameAllowed;
+      const masterAllowed = managerConfig.enabled === true || explicitOverride;
+      const combinedEnabled = masterAllowed && !componentExplicitlyOff;
+
       const compKey = componentKey || '__inline_component__';
+      const realTemplateId = (templateDescriptor && typeof templateDescriptor === 'object' && templateDescriptor.templateId)
+        ? templateDescriptor.templateId
+        : (typeof templateDescriptor === 'string' && templateDescriptor.length > 0
+          ? templateDescriptor
+          : (rawConfig.templateId || 'inline-template'));
       const synthesized = {
         version: 1,
-        enabled: rawConfig.enabled !== undefined ? rawConfig.enabled : true,
-        enabledGames: rawConfig.enabledGames !== undefined ? rawConfig.enabledGames : [gameId],
+        enabled: true,
+        enabledGames: [gameId],
         components: {
           [compKey]: {
-            templateId: rawConfig.templateId || (templateDescriptor && templateDescriptor.templateId) || 'inline-template',
+            templateId: rawConfig.templateId || realTemplateId,
             mode: rawConfig.mode !== undefined ? rawConfig.mode : 'ir',
             slots: rawConfig.slots !== undefined ? rawConfig.slots : [],
             ...(rawConfig.l1Allowed !== undefined ? { l1Allowed: rawConfig.l1Allowed } : {}),
@@ -263,11 +335,22 @@ export function createOptInManager(options = {}) {
           },
         },
       };
-      if (rawConfig.enabled === false) {
-        return resolveComponentOptIn(synthesized, gameId, compKey);
-      }
       const validated = validateOptInConfig(synthesized, { allowedGames });
-      return resolveComponentOptIn(validated, gameId, compKey);
+      const resolved = resolveComponentOptIn(validated, gameId, compKey);
+      if (!combinedEnabled) {
+        return {
+          ...resolved,
+          enabled: false,
+          engaged: false,
+          mode: 'off',
+          status: 'bypassed-native',
+          reason: componentExplicitlyOff ? 'component-disabled' : 'manager-master-disabled',
+        };
+      }
+      if (explicitOverride && managerConfig.enabled !== true) {
+        return { ...resolved, reason: 'explicit-override', overriddenByExplicitFlag: true };
+      }
+      return resolved;
     }
     throw new TypeError('registerComponent: config must be an opt-in config object or component config object');
   }
@@ -507,38 +590,59 @@ export function createOptInManager(options = {}) {
       return entry.handle;
     }
 
-    const templateId = entry.templateId;
-    let fieldInit;
-    if (typeof rt.registry === 'object' && rt.registry && typeof rt.registry.get === 'function') {
-      try {
-        const template = rt.registry.get(templateId);
-        fieldInit = filterInitialFieldValues(template, entry.initialSlotValues, entry, rt);
-      } catch {
-        fieldInit = entry.initialSlotValues ? { ...entry.initialSlotValues } : undefined;
+    const templateId = entry.templateId || (isPlainObject(entry.rawTemplateDescriptor) && entry.rawTemplateDescriptor.templateId);
+    const baseFieldInit = buildInitialFieldPreset(entry, rt);
+    let handle = null;
+    try {
+      handle = rt.mountInstance(templateId, baseFieldInit);
+      if (rt.tierController && typeof rt.tierController.attach === 'function') {
+        try { rt.tierController.attach(handle); } catch { stats.telemetryErrors += 1; }
       }
-    }
+      entry.handle = handle;
+      entry.ownsHandle = true;
+      entry.handleMounted = true;
 
-    const handle = rt.mountInstance(templateId, fieldInit);
-    if (rt.tierController && typeof rt.tierController.attach === 'function') {
-      rt.tierController.attach(handle);
+      if (layoutBridge && typeof layoutBridge.attach === 'function' && !entry.l2Attached) {
+        const l2Id = entry.l2InstanceId;
+        const attached = layoutBridge.attach(l2Id, entry.rawTemplateDescriptor || templateId, {
+          instanceId: l2Id,
+          handle,
+          instance: handle,
+          templateId,
+        });
+        entry.l2Attached = true;
+        if (attached && attached.instanceId !== undefined) entry.l2BridgeId = attached.instanceId;
+        else entry.l2BridgeId = l2Id;
+      }
+      return handle;
+    } catch (err) {
+      if (handle && entry.ownsHandle) {
+        try { rt.unmountInstance(handle); } catch { /* best-effort rollback */ }
+      }
+      if (entry.l2Attached && layoutBridge && typeof layoutBridge.detach === 'function') {
+        try { layoutBridge.detach(entry.l2InstanceId); } catch { /* best-effort rollback */ }
+      }
+      entry.l2Attached = false;
+      entry.l2BridgeId = undefined;
+      entry.handle = null;
+      entry.handleMounted = false;
+      entry.ownsHandle = false;
+      throw err;
     }
-    entry.handle = handle;
-    entry.ownsHandle = true;
-    entry.handleMounted = true;
+  }
 
-    if (layoutBridge && typeof layoutBridge.attach === 'function' && !entry.l2Attached) {
-      const l2Id = entry.l2InstanceId;
-      const attached = layoutBridge.attach(l2Id, entry.rawTemplateDescriptor || templateId, {
-        instanceId: l2Id,
-        handle,
-        instance: handle,
-        templateId,
-      });
-      entry.l2Attached = true;
-      if (attached && attached.instanceId !== undefined) entry.l2BridgeId = attached.instanceId;
-      else entry.l2BridgeId = l2Id;
+  function buildInitialFieldPreset(entry, rt) {
+    if (entry.mirrorInitialized) {
+      return buildFieldPresetFromMirror(entry, rt);
     }
-    return handle;
+    const init = entry.initialSlotValues;
+    if (!init) return undefined;
+    try {
+      const template = rt.registry && typeof rt.registry.get === 'function' ? rt.registry.get(entry.templateId) : null;
+      return template ? filterInitialFieldValues(template, init, entry, rt) : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   function filterInitialFieldValues(template, initialSlotValues, entry, rt) {
@@ -576,14 +680,21 @@ export function createOptInManager(options = {}) {
     return out;
   }
 
-  function ensureTemplateRegistered(rt, templateDescriptor, templateId) {
-    if (!templateDescriptor || typeof templateDescriptor === 'string') return templateDescriptor || templateId;
-    if (!isIrRuntimeDescriptor(templateDescriptor)) return templateId;
-    if (rt.registry && typeof rt.registry.has === 'function') {
-      if (rt.registry.has(templateId)) return templateId;
-      if (typeof rt.registry.register === 'function') rt.registry.register(templateDescriptor);
+  function ensureTemplateRegistered(rt, templateDescriptor, preferredTemplateId) {
+    if (isIrRuntimeDescriptor(templateDescriptor)) {
+      const realId = templateDescriptor.templateId;
+      if (rt.registry && typeof rt.registry.has === 'function') {
+        if (!rt.registry.has(realId) && typeof rt.registry.register === 'function') {
+          rt.registry.register(templateDescriptor);
+        }
+      }
+      if (preferredTemplateId && preferredTemplateId !== realId) {
+        emitTrace('template-id-alias', { alias: preferredTemplateId, templateId: realId });
+      }
+      return realId;
     }
-    return templateId;
+    if (typeof templateDescriptor === 'string' && templateDescriptor.length > 0) return templateDescriptor;
+    return preferredTemplateId || (templateDescriptor && templateDescriptor.templateId);
   }
 
   function releaseEntryHandle(entry, reason = 'release') {
@@ -608,6 +719,7 @@ export function createOptInManager(options = {}) {
         layoutBridge.detach(entry.l2InstanceId);
       } catch { /* best-effort detach */ }
       entry.l2Attached = false;
+      entry.l2BridgeId = undefined;
     }
     if (entry.runtime && entry.runtime.tierController && entry.runtimeHandleForTier) {
       try {
@@ -618,10 +730,6 @@ export function createOptInManager(options = {}) {
     entry.handleMounted = false;
     entry.ownsHandle = false;
     return released;
-  }
-
-  function internalIsPinned(entry) {
-    return Boolean(entry.pinnedL3);
   }
 
   function isPinnedNow(entry) {
@@ -641,12 +749,45 @@ export function createOptInManager(options = {}) {
     return false;
   }
 
-  function notifyCoordinatorL3(entry, reasonCode, reason, write) {
-    const ts = nowMs();
-    let externalPinned = false;
+  function isSameTierControllerAsCoordinator(entry) {
+    if (!circuitCoordinator) return false;
+    const rtTc = (entry && entry.runtime && entry.runtime.tierController) || (cachedRuntime && cachedRuntime.tierController) || null;
+    return Boolean(rtTc && circuitCoordinator === rtTc);
+  }
 
-    if (circuitCoordinator) {
-      if (typeof circuitCoordinator.recordL3Fallback === 'function') {
+  function computeInternalRingWindow(entry, ts) {
+    const ring = entry.l3Timestamps;
+    ring[entry.l3RingPtr] = ts;
+    entry.l3RingPtr = (entry.l3RingPtr + 1) % L3_RING_SIZE;
+    let inWindow = 0;
+    for (let i = 0; i < L3_RING_SIZE; i += 1) {
+      const t = ring[i];
+      if (!Number.isNaN(t) && ts - t >= 0 && ts - t < l3WindowMs) inWindow += 1;
+    }
+    return inWindow;
+  }
+
+  function applyInternalL3Bookkeeping(entry, ts) {
+    const inWindow = computeInternalRingWindow(entry, ts);
+    stats.l3FallbackEvents += 1;
+    entry.l3FallbackTotal += 1;
+    let circuitOpened = false;
+    if (!entry.pinnedL3 && entry.fallbackEnabled !== false && inWindow > l3PinThreshold) {
+      entry.pinnedL3 = true;
+      entry.pinnedAt = ts;
+      circuitOpened = true;
+      stats.circuitOpened += 1;
+    }
+    return { inWindow, circuitOpened };
+  }
+
+  function notifyExternalCoordinatorL3(entry, reasonCode, reason, ts) {
+    let externalPinned = false;
+    if (!circuitCoordinator) return { externalPinned: false, alreadyRecordedOnTierController: false };
+    const isRuntimeTc = isSameTierControllerAsCoordinator(entry);
+
+    if (typeof circuitCoordinator.recordL3Fallback === 'function') {
+      try {
         const out = circuitCoordinator.recordL3Fallback(entry.componentKey, reasonCode, {
           componentKey: entry.componentKey,
           gameId: entry.gameId,
@@ -657,54 +798,54 @@ export function createOptInManager(options = {}) {
         if (out && typeof out === 'object') {
           externalPinned = out.pinned === true || out.pinnedL3 === true || out.circuitOpened === true || out.action === 'bypass-l3';
         }
-      } else if (typeof circuitCoordinator.recordTier === 'function') {
+      } catch (err) {
+        stats.telemetryErrors += 1;
+        emitTrace('coordinator-error', { method: 'recordL3Fallback', message: err && err.message ? err.message : String(err) });
+      }
+      return { externalPinned, alreadyRecordedOnTierController: false };
+    }
+
+    if (typeof circuitCoordinator.recordTier === 'function') {
+      try {
         const target = tierTargetForCoordinator(entry);
         const out = circuitCoordinator.recordTier(target, 3, reasonCode);
         if (out && out.pinnedL3) externalPinned = true;
-      } else if (typeof circuitCoordinator.classifyResult === 'function') {
-        const out = circuitCoordinator.classifyResult(entry.componentKey, {
-          tier: 3,
-          reason,
-          reasonCode,
-        });
+      } catch (err) {
+        stats.telemetryErrors += 1;
+        emitTrace('coordinator-error', { method: 'recordTier', message: err && err.message ? err.message : String(err) });
+      }
+      return { externalPinned, alreadyRecordedOnTierController: isRuntimeTc };
+    }
+
+    if (typeof circuitCoordinator.classifyResult === 'function') {
+      try {
+        const out = circuitCoordinator.classifyResult(entry.componentKey, { tier: 3, reason, reasonCode });
         if (out && (out.pinnedL3 || out.pinned || out.circuitOpened)) externalPinned = true;
+      } catch (err) {
+        stats.telemetryErrors += 1;
+        emitTrace('coordinator-error', { method: 'classifyResult', message: err && err.message ? err.message : String(err) });
       }
     }
+    return { externalPinned, alreadyRecordedOnTierController: false };
+  }
 
-    const ring = entry.l3Timestamps;
-    ring[entry.l3RingPtr] = ts;
-    entry.l3RingPtr = (entry.l3RingPtr + 1) % L3_RING_SIZE;
-
-    let inWindow = 0;
-    for (let i = 0; i < L3_RING_SIZE; i += 1) {
-      const t = ring[i];
-      if (!Number.isNaN(t) && ts - t >= 0 && ts - t < l3WindowMs) inWindow += 1;
+  function mirrorRuntimeTierControllerL3(entry, reasonCode, alreadyRecorded) {
+    if (alreadyRecorded) return;
+    if (entry && entry.runtime && entry.runtime.tierController && entry.handle) {
+      if (isSameTierControllerAsCoordinator(entry)) return;
+      try {
+        entry.runtime.tierController.attach(entry.handle);
+        entry.runtime.tierController.recordTier(entry.handle, 3, reasonCode);
+      } catch (err) {
+        stats.telemetryErrors += 1;
+        emitTrace('tier-telemetry-error', { message: err && err.message ? err.message : String(err) });
+      }
     }
-
-    stats.l3FallbackEvents += 1;
-    entry.l3FallbackTotal += 1;
-    entry.lastReasonCode = reasonCode;
-
-    let circuitOpened = false;
-    if (!entry.pinnedL3 && entry.fallbackEnabled !== false && (inWindow > l3PinThreshold || externalPinned)) {
-      entry.pinnedL3 = true;
-      entry.pinnedAt = ts;
-      circuitOpened = true;
-      stats.circuitOpened += 1;
-    }
-
-    return {
-      pinned: entry.pinnedL3,
-      pinnedL3: entry.pinnedL3,
-      circuitOpened,
-      l3EventsInWindow: inWindow,
-      reasonCode,
-      reason,
-    };
   }
 
   function tierTargetForCoordinator(entry) {
     if (entry.runtimeHandleForTier) return entry.runtimeHandleForTier;
+    if (entry.handle && typeof entry.handle === 'object' && Number.isInteger(entry.handle.slotId)) return entry.handle;
     return { slotId: entry.circuitSlotId };
   }
 
@@ -723,31 +864,24 @@ export function createOptInManager(options = {}) {
         entry.runtime.tierController.detach(entry.handle);
         entry.runtime.tierController.attach(entry.handle);
         entry.runtimeHandleForTier = entry.handle;
-      } catch {
-        // ignore
+      } catch (err) {
+        stats.telemetryErrors += 1;
       }
     }
 
-    if (circuitCoordinator) {
+    if (circuitCoordinator && !isSameTierControllerAsCoordinator(entry)) {
       try {
         const isTierLike = typeof circuitCoordinator.recordTier === 'function' && !circuitCoordinator.beforeUpdate;
-        if (reason === 'offscreen' || reason === 'unregister' || reason === 'config-off') {
-          if (typeof circuitCoordinator.detach === 'function') {
-            circuitCoordinator.detach(isTierLike ? tierTargetForCoordinator(entry) : entry.componentKey);
-          } else if (typeof circuitCoordinator.unpinInstance === 'function') {
-            circuitCoordinator.unpinInstance(entry.componentKey);
-          } else if (typeof circuitCoordinator.resetInstance === 'function') {
-            circuitCoordinator.resetInstance(entry.componentKey);
-          }
+        const target = isTierLike ? tierTargetForCoordinator(entry) : entry.componentKey;
+        if (typeof circuitCoordinator.detach === 'function') {
+          circuitCoordinator.detach(target);
         } else if (typeof circuitCoordinator.unpinInstance === 'function') {
           circuitCoordinator.unpinInstance(entry.componentKey);
         } else if (typeof circuitCoordinator.resetInstance === 'function') {
           circuitCoordinator.resetInstance(entry.componentKey);
-        } else if (typeof circuitCoordinator.detach === 'function') {
-          circuitCoordinator.detach(isTierLike ? tierTargetForCoordinator(entry) : entry.componentKey);
         }
-      } catch {
-        // never break unpin on coordinator cleanup failure
+      } catch (err) {
+        stats.telemetryErrors += 1;
       }
     }
 
@@ -773,9 +907,25 @@ export function createOptInManager(options = {}) {
     throw new Error(`createOptInManager: adapter must implement writeNative(host, write) to route native write (${routeReason})`);
   }
 
+  function tryWriteNativeSafely(entryOrHost, write, routeReason) {
+    try {
+      const result = writeNativeToAdapter(entryOrHost, write, routeReason);
+      return { ok: true, result };
+    } catch (err) {
+      stats.nativeWriteErrors += 1;
+      const message = err && err.message ? err.message : String(err);
+      emitTrace('l3-native-write-error', { message });
+      return { ok: false, errorMessage: message };
+    }
+  }
+
   function recordNativeMirror(entry, write) {
+    if (!entry || !write) return;
     entry.nativeWriteCount += 1;
-    if (entry.lastHtml !== undefined || write.kind === 'innerHTML') {
+    // ANY native write means DOM may have changed outside IR reconcile slot tracking:
+    // invalidate reconcile structural baseline so next reconcile innerHTML does not patch-slots over untracked DOM.
+    entry.reconcileBaselineValid = false;
+    if (write.kind === 'innerHTML') {
       entry.lastHtml = htmlOfWrite(write);
     }
     try {
@@ -819,36 +969,85 @@ export function createOptInManager(options = {}) {
   }
 
   function handleL3Fallback(entry, write, reasonCode, reason, extra = {}) {
+    if (activeFallbackOnce) {
+      return activeFallbackOnce(entry, write, reasonCode, reason, extra);
+    }
+    return handleL3FallbackInner(entry, write, reasonCode, reason, extra);
+  }
+
+  function handleL3FallbackInner(entry, write, reasonCode, reason, extra = {}) {
     const normalizedCode = normalizeReasonCode(reasonCode, FALLBACK_REASON_CODES.OTHER);
-    const pinInfo = notifyCoordinatorL3(entry, normalizedCode, reason, write);
-    if (entry.runtime && entry.runtime.tierController && entry.handle) {
-      try {
-        entry.runtime.tierController.attach(entry.handle);
-        entry.runtime.tierController.recordTier(entry.handle, 3, normalizedCode);
-      } catch {
-        // tier telemetry mirror must never throw into DOM write path
-      }
+
+    if (entry && entry._inL3Handling) {
+      return {
+        tier: 3,
+        mode: entry.mode,
+        status: entry.status,
+        engaged: entry.engagedPolicy,
+        pinned: Boolean(entry.pinnedL3),
+        pinnedL3: Boolean(entry.pinnedL3),
+        circuitOpened: false,
+        reason,
+        reasonCode: normalizedCode,
+        routedTo: 'native',
+        fallback: true,
+        nativeFallback: true,
+        deduplicated: true,
+      };
     }
-    recordNativeMirror(entry, write);
-    let nativeOut;
-    let nativeWriteFailed = false;
-    let nativeError;
+
+    if (entry) entry._inL3Handling = true;
+    let nativeWriteRes;
+    let pinInfo = {
+      pinned: entry ? Boolean(entry.pinnedL3) : false,
+      pinnedL3: entry ? Boolean(entry.pinnedL3) : false,
+      circuitOpened: false,
+      l3EventsInWindow: 0,
+    };
+
     try {
-      nativeOut = writeNativeToAdapter(entry, write, 'l3-fallback');
-    } catch (err) {
-      nativeWriteFailed = true;
-      nativeError = err && err.message ? err.message : String(err);
-      stats.nativeWriteErrors = (stats.nativeWriteErrors || 0) + 1;
-      emitTrace('l3-native-write-error', { componentKey: entry.componentKey, message: nativeError });
+      recordNativeMirror(entry, write);
+      nativeWriteRes = tryWriteNativeSafely(entry, write, 'l3-fallback');
+      if (entry) entry.currentTier = 3;
+
+      const ts = safeNowMs();
+      if (entry) {
+        try {
+          entry.lastReasonCode = normalizedCode;
+          const local = applyInternalL3Bookkeeping(entry, ts);
+          pinInfo = { pinned: entry.pinnedL3, pinnedL3: entry.pinnedL3, circuitOpened: local.circuitOpened, l3EventsInWindow: local.inWindow };
+        } catch (err) {
+          stats.telemetryErrors += 1;
+        }
+      }
+
+      try {
+        const coordinatorRes = notifyExternalCoordinatorL3(entry, normalizedCode, reason, ts);
+        if (coordinatorRes.externalPinned && entry && !entry.pinnedL3 && entry.fallbackEnabled !== false) {
+          entry.pinnedL3 = true;
+          entry.pinnedAt = ts;
+          if (!pinInfo.circuitOpened) {
+            pinInfo.circuitOpened = true;
+            stats.circuitOpened += 1;
+          }
+          pinInfo.pinned = true;
+          pinInfo.pinnedL3 = true;
+        }
+        mirrorRuntimeTierControllerL3(entry, normalizedCode, coordinatorRes.alreadyRecordedOnTierController);
+      } catch (err) {
+        stats.telemetryErrors += 1;
+      }
+
+      try { stats.dirtySlotProbes += 1; } catch { /* ignore */ }
+    } finally {
+      if (entry) entry._inL3Handling = false;
     }
-    entry.currentTier = 3;
-    stats.dirtySlotProbes += 1;
 
     const result = {
       tier: 3,
-      mode: entry.mode,
-      status: entry.status,
-      engaged: entry.engagedPolicy,
+      mode: entry ? entry.mode : 'off',
+      status: entry ? entry.status : 'native',
+      engaged: entry ? entry.engagedPolicy : false,
       pinned: pinInfo.pinned,
       pinnedL3: pinInfo.pinnedL3,
       circuitOpened: pinInfo.circuitOpened,
@@ -857,11 +1056,15 @@ export function createOptInManager(options = {}) {
       reasonCode: normalizedCode,
       routedTo: 'native',
       fallback: true,
-      nativeResult: nativeOut,
-      ...(nativeWriteFailed ? { nativeWriteFailed: true, nativeError } : {}),
+      nativeFallback: true,
+      nativeResult: nativeWriteRes ? nativeWriteRes.result : undefined,
       ...extra,
     };
-    emitTrace('l3-fallback', { componentKey: entry.componentKey, reason, reasonCode: normalizedCode, pinned: result.pinnedL3 });
+    if (nativeWriteRes && !nativeWriteRes.ok) {
+      result.nativeWriteFailed = true;
+      result.nativeError = nativeWriteRes.errorMessage;
+    }
+    emitTrace('l3-fallback', { componentKey: entry && entry.componentKey, reason, reasonCode: normalizedCode, pinned: result.pinnedL3 });
     return result;
   }
 
@@ -968,6 +1171,65 @@ export function createOptInManager(options = {}) {
     return attemptL2Write(entry, write, mapping, irResult);
   }
 
+  function syncTextSoAAfterWrite(entry, slotName, text, explicitWidth) {
+    // Keep M20 SoA (width + contentId) and slotText in sync with the text we just applied (L1, L2, or remount).
+    const rt = entry.runtime;
+    const handle = entry.handle;
+    if (!rt || !handle || typeof text !== 'string') return;
+    try {
+      let tpl = null;
+      if (rt.registry && typeof rt.registry.get === 'function') {
+        try { tpl = rt.registry.get(entry.templateId); } catch { tpl = null; }
+      }
+      const slotDef = tpl && tpl.slotMap ? tpl.slotMap.get(slotName) : null;
+      if (!slotDef || slotDef.type !== 'text') return;
+
+      let width = typeof explicitWidth === 'number' && Number.isFinite(explicitWidth) ? explicitWidth : null;
+      if (width === null && typeof rt.advanceProvider === 'function') {
+        try {
+          const measured = rt.advanceProvider(text, {
+            handle,
+            templateId: tpl.templateId,
+            slotName: slotDef.name,
+            slot: slotDef,
+          });
+          const rawW = typeof measured === 'number' ? measured : (measured && measured.width);
+          if (typeof rawW === 'number' && Number.isFinite(rawW)) width = Math.fround(rawW);
+        } catch { /* leave width null */ }
+      }
+
+      let contentId = rt.contentIntern && typeof rt.contentIntern.get === 'function'
+        ? rt.contentIntern.get(text)
+        : undefined;
+      if (contentId === undefined) {
+        contentId = typeof rt.nextContentId === 'number' ? rt.nextContentId : 1;
+        rt.nextContentId = contentId + 1;
+        if (rt.contentIntern && typeof rt.contentIntern.set === 'function') rt.contentIntern.set(text, contentId);
+      }
+
+      const ops = [];
+      if (width !== null && slotDef.fieldOffset !== null && slotDef.fieldOffset !== undefined) {
+        ops.push([SET_F32, slotDef.fieldOffset, Math.fround(width)]);
+      }
+      if (slotDef.contentFieldOffset !== null && slotDef.contentFieldOffset !== undefined) {
+        ops.push([SET_U32, slotDef.contentFieldOffset, contentId]);
+      }
+      if (ops.length > 0 && typeof rt.writeSlotOps === 'function') {
+        rt.writeSlotOps(handle, ops);
+      }
+      try {
+        const rec = resolveHandleRecord(handle);
+        if (rec && Array.isArray(rec.slotText) && Number.isInteger(slotDef.index) && slotDef.index >= 0) {
+          rec.slotText[slotDef.index] = text;
+        }
+      } catch { /* non-InstanceStore handle (custom runtime mock) */ }
+      return contentId;
+    } catch (err) {
+      stats.telemetryErrors += 1;
+      return undefined;
+    }
+  }
+
   function attemptL2Write(entry, write, mapping, l1Result) {
     const reasonCode = l1Result && l1Result.reasonCode !== undefined
       ? l1Result.reasonCode
@@ -977,7 +1239,9 @@ export function createOptInManager(options = {}) {
 
     try {
       let l2Out;
+      let flushOut;
       let handled = false;
+      let usedBridge = false;
 
       if (typeof entry.onL2SetText === 'function' || (onL2SetText && (mapping.slotType === 'text' || write.kind === 'text'))) {
         const fn = entry.onL2SetText || onL2SetText;
@@ -1012,6 +1276,7 @@ export function createOptInManager(options = {}) {
         });
         handled = true;
       } else if (layoutBridge && entry.templateId) {
+        usedBridge = true;
         const l2Id = entry.l2InstanceId;
         if (!entry.l2Attached && typeof layoutBridge.attach === 'function') {
           const attached = layoutBridge.attach(l2Id, entry.rawTemplateDescriptor || entry.templateId, {
@@ -1031,47 +1296,41 @@ export function createOptInManager(options = {}) {
             changedSlots: [{ name: mapping.slotName, value: mapping.value }],
             reason: l2Reason,
           });
-          if (typeof layoutBridge.flush === 'function') layoutBridge.flush('opt-in-l2');
+          if (!isL2FailureValue(l2Out) && typeof layoutBridge.flush === 'function') {
+            flushOut = layoutBridge.flush('opt-in-l2');
+          }
         } else if (typeof layoutBridge.applyDelta === 'function') {
           l2Out = layoutBridge.applyDelta(targetId, [{ name: mapping.slotName, slotName: mapping.slotName, value: mapping.value }]);
+          if (!isL2FailureValue(l2Out) && typeof layoutBridge.flush === 'function') {
+            flushOut = layoutBridge.flush('opt-in-l2');
+          }
         }
         handled = true;
       }
 
-      if (!handled || isL3FailureResult(l2Out)) {
-        const code = l2Out && typeof l2Out === 'object' && l2Out.reasonCode !== undefined
-          ? normalizeReasonCode(l2Out.reasonCode, reasonCode)
+      // P2-2: inspect numeric status codes, status !== 0 objects, ok:false/fallback:true, and flush().results failures.
+      const l2Failed = !handled
+        || isL2FailureValue(l2Out)
+        || (usedBridge && isFlushFailureValue(flushOut));
+
+      if (l2Failed) {
+        const errSource = isL2FailureValue(l2Out) ? l2Out : (usedBridge && isFlushFailureValue(flushOut) ? flushOut : null);
+        const code = errSource && typeof errSource === 'object' && errSource.reasonCode !== undefined
+          ? normalizeReasonCode(errSource.reasonCode, reasonCode)
           : normalizeReasonCode(reasonCode, FALLBACK_REASON_CODES.L1_ADMISSION_FAIL);
-        return handleL3Fallback(
-          entry,
-          write,
-          code,
-          handled ? `l2-failed:${l2Reason}` : `l2-unavailable:${l2Reason}`,
-          { l1Result, l2Result: l2Out },
-        );
+        const why = !handled
+          ? `l2-unavailable:${l2Reason}`
+          : `l2-failed:${l2Reason}${typeof errSource === 'number' ? `:status=${errSource}` : ''}`;
+        return handleL3Fallback(entry, write, code, why, { l1Result, l2Result: l2Out, l2FlushResult: flushOut });
       }
 
       entry.slotMirror[mapping.slotName] = mapping.value;
-      if (
-        mapping.slotType === 'text'
-        && l1Result
-        && typeof l1Result.nextWidth === 'number'
-        && options.syncL2TextWidth !== false
-        && entry.runtime
-        && typeof entry.runtime.writeField === 'function'
-        && entry.handle
-      ) {
-        try {
-          const tpl = entry.runtime.registry && typeof entry.runtime.registry.get === 'function'
-            ? entry.runtime.registry.get(entry.templateId)
-            : null;
-          const slotDef = tpl && tpl.slotMap ? tpl.slotMap.get(mapping.slotName) : null;
-          if (slotDef && slotDef.fieldName) {
-            entry.runtime.writeField(entry.handle, slotDef.fieldName, l1Result.nextWidth);
-          }
-        } catch {
-          // width-field sync after L2 is best-effort; subsequent L1 width checks re-verify anyway
-        }
+      if (mapping.slotType === 'text' && typeof mapping.value === 'string') {
+        // P2-1: sync width + contentId + record.slotText after L2 so SoA, slotMirror, and DOM never drift.
+        const explicitW = l1Result && typeof l1Result.nextWidth === 'number' && options.syncL2TextWidth !== false
+          ? l1Result.nextWidth
+          : undefined;
+        syncTextSoAAfterWrite(entry, mapping.slotName, mapping.value, explicitW);
       }
       entry.currentTier = 2;
       entry.lastReason = l2Reason;
@@ -1093,6 +1352,7 @@ export function createOptInManager(options = {}) {
         changed: true,
         l1Result,
         l2Result: l2Out,
+        l2FlushResult: flushOut,
         result: l2Out,
       };
     } catch (err) {
@@ -1104,12 +1364,51 @@ export function createOptInManager(options = {}) {
     }
   }
 
+  // Commit acknowledgement contract:
+  // A callback result confirms DOM commit ONLY when:
+  //   - true, OR
+  //   - plain object with applied === true (and neither domUpdated === false nor ok === false / fallback === true), OR
+  //   - plain object with domUpdated === true (and ok !== false).
+  function isCommitConfirmed(value) {
+    if (value === true) return true;
+    if (!value || typeof value !== 'object') return false;
+    if (value.ok === false || value.fallback === true || value.domUpdated === false) return false;
+    return value.applied === true || value.domUpdated === true;
+  }
+
+  function runReconcileNativeFallback(entry, write, decision, reasonCode, reason, extra = {}) {
+    stats.reconcileFallbackCount += 1;
+    stats.reconcileStats.nativeFallback += 1;
+    // Reuse handleL3Fallback for single-count L3 circuit bookkeeping + native write, but override action metadata
+    // and tag nativeFallback explicitly. Note: circuit counts a reconcile native fallback as an L3 fallback event
+    // so repeated reconcile projection failures still trip the 1s >5 breaker (fail-safe).
+    const out = handleL3Fallback(entry, write, reasonCode, reason, {
+      action: decision ? decision.action : 'fallback',
+      decision,
+      reconcileNativeFallback: true,
+      fallbackUsed: true,
+      ...extra,
+    });
+    out.tier = 3;
+    out.nativeFallback = true;
+    out.fallbackUsed = true;
+    out.action = decision ? decision.action : out.action;
+    // Native innerHTML write replaced host children outside IR slot tracking -> baseline unknown for slot patching.
+    entry.reconcileBaselineValid = false;
+    emitTrace('reconcile-native-fallback', { componentKey: entry.componentKey, reason });
+    return out;
+  }
+
   function handleReconcileInnerHTML(entry, write) {
     const html = htmlOfWrite(write);
-    const oldHtml = typeof entry.lastHtml === 'string' ? entry.lastHtml : '';
+    const baselineValid = entry.reconcileBaselineValid !== false && typeof entry.lastHtml === 'string';
+    const oldHtml = baselineValid ? entry.lastHtml : undefined;
     const component = entry.component;
+    stats.reconcileStats.attempted += 1;
+
+    let decision;
     try {
-      const decision = classifyFragmentFn({
+      decision = classifyFragmentFn({
         templateId: entry.templateId,
         fragmentSlotName: component.fragmentSlotName || entry.componentKey,
         oldHtml,
@@ -1117,89 +1416,162 @@ export function createOptInManager(options = {}) {
         knownTemplates: component.knownTemplates || options.knownTemplates || [component.templateId].filter(Boolean),
         ...(planReconcileFn ? { planReconcile: planReconcileFn } : {}),
       }, options.reconcileBridgeOptions || {});
+    } catch (err) {
+      stats.caughtErrors += 1;
+      stats.reconcileStats.reconcileError += 1;
+      return runReconcileNativeFallback(
+        entry,
+        write,
+        null,
+        FALLBACK_REASON_CODES.BRIDGE_REJECT,
+        `reconcile-error:${err && err.message ? err.message : String(err)}`,
+      );
+    }
 
+    if (!decision || decision.action === 'fallback-l3') {
+      stats.reconcileStats.l3Rejected += 1;
+      return runReconcileNativeFallback(
+        entry,
+        write,
+        decision,
+        decision && decision.reasonCode !== undefined ? decision.reasonCode : FALLBACK_REASON_CODES.BRIDGE_REJECT,
+        `reconcile-l3:${(decision && decision.reason) || 'rejected'}`,
+      );
+    }
+
+    if (decision.action === 'noop') {
+      // No DOM change needed; lastHtml already equals current DOM (or advances if HTML only differs by ignored formatting,
+      // classifyFragmentUpdate guarantees sameHtml for noop so lastHtml is identical).
       entry.lastHtml = html;
-
-      if (decision.action === 'fallback-l3') {
-        return handleL3Fallback(
-          entry,
-          write,
-          decision.reasonCode !== undefined ? decision.reasonCode : FALLBACK_REASON_CODES.BRIDGE_REJECT,
-          `reconcile-l3:${decision.reason || 'rejected'}`,
-          { decision },
-        );
-      }
-
-      if (decision.action === 'noop') {
-        stats.l1Writes += 1;
-        entry.currentTier = 1;
-        return {
-          tier: 1,
-          mode: 'reconcile',
-          action: 'noop',
-          engaged: true,
-          pinned: false,
-          reason: decision.reason || 'same-html',
-          decision,
-        };
-      }
-
-      const commitFn = entry.onReconcileCommit || options.onReconcileCommit;
-      let commitOut;
-      if (typeof commitFn === 'function') {
-        commitOut = commitFn(buildSlotContext(entry), decision, write);
-      }
-      if (isL3FailureResult(commitOut)) {
-        return handleL3Fallback(entry, write, FALLBACK_REASON_CODES.SELF_HEAL_FULL_FAILED, 'reconcile-commit-failed', { decision, commitOut });
-      }
-
-      entry.currentTier = 1;
+      stats.reconcileStats.noopSkipped += 1;
       stats.l1Writes += 1;
-      if (Array.isArray(decision.slotUpdates)) {
-        for (const update of decision.slotUpdates) {
-          const name = update.slotName !== undefined ? update.slotName : update.name;
-          entry.slotMirror[String(name)] = update.value;
-          markDirtySlot(entry, String(name));
-        }
-      }
-
-      if (typeof adapter.onReconcileUpdate === 'function') {
-        adapter.onReconcileUpdate(entry.host, decision, write);
-      } else if (typeof adapter.onIrSlotUpdate === 'function') {
-        adapter.onIrSlotUpdate(entry.host, {
-          componentKey: entry.componentKey,
-          gameId: entry.gameId,
-          slotName: null,
-          value: html,
-          tier: 1,
-          mode: 'reconcile',
-          reconcileAction: decision.action,
-          slotUpdates: decision.slotUpdates || [],
-          decision,
-          write,
-          slotValues: { ...entry.slotMirror },
-        });
-      } else {
-        writeNativeToAdapter(entry, write, 'reconcile-dom-apply');
-      }
-
-      emitTrace('reconcile-write', { componentKey: entry.componentKey, action: decision.action });
+      entry.currentTier = 1;
+      emitTrace('reconcile-noop', { componentKey: entry.componentKey, action: 'noop' });
       return {
         tier: 1,
         mode: 'reconcile',
-        action: decision.action,
+        action: 'noop',
         engaged: true,
         pinned: false,
-        reason: decision.action,
-        slotUpdates: decision.slotUpdates || [],
-        ops: decision.ops,
+        nativeFallback: false,
+        reason: decision.reason || 'same-html',
         decision,
-        commitResult: commitOut,
       };
+    }
+
+    // For patch-slots / keyed-reconcile: ONLY report IR tier 1 when a dedicated commit callback explicitly confirms DOM commit.
+    // Contract:
+    //   1) entry.onReconcileCommit / options.onReconcileCommit(ctx, decision, write)
+    //      -> returns true or { applied: true } / { domUpdated: true }.
+    //   2) For action === 'patch-slots' only: entry.applySlotUpdates / options.applySlotUpdates / adapter.applySlotUpdates
+    //      -> called as applySlotUpdates(entry.host, enrichedSlotUpdates, reconcileCtx) and must return true / { applied: true }.
+    //         enrichedSlotUpdates items carry { slotName, slotIndex, kind, value, attrName?, prop?, text?, selector?, target, path?, expr? }.
+    //         Never called with slotName: null or value: wholeHtmlString.
+    //   3) adapter.onReconcileUpdate — legacy commit callback: result MUST be explicitly truthy-confirmed (true or {applied:true});
+    //      undefined return is treated as UNCONFIRMED so we fall back to native write rather than risk dropping DOM updates.
+    //
+    // Any thrown error, false/{applied:false} return, or absent committer => safe fallback to adapter.writeNative(host, write)
+    // (full innerHTML write), returning tier:3 + nativeFallback:true and counting nativeFallback (NOT pure IR tier 1).
+    let commitOut;
+    let committedVia = null;
+    try {
+      const commitCtx = {
+        ...buildSlotContext(entry),
+        decision,
+        write,
+        oldHtml,
+        newHtml: html,
+        action: decision.action,
+        slotUpdates: Array.isArray(decision.slotUpdates) ? decision.slotUpdates : [],
+        ops: decision.ops,
+      };
+
+      const commitFn = entry.onReconcileCommit || options.onReconcileCommit;
+      if (typeof commitFn === 'function') {
+        commitOut = commitFn(commitCtx, decision, write);
+        committedVia = 'onReconcileCommit';
+      }
+      // Fall through to dedicated applySlotUpdates for patch-slots whenever onReconcileCommit did not confirm DOM commit.
+      if (!isCommitConfirmed(commitOut) && decision.action === 'patch-slots') {
+        const slotApplyFn = entry.applySlotUpdates
+          || options.applySlotUpdates
+          || (typeof adapter.applySlotUpdates === 'function' ? adapter.applySlotUpdates : null);
+        if (typeof slotApplyFn === 'function') {
+          const enriched = (decision.slotUpdates || []).map((u) => ({
+            slotName: u.slotName !== undefined ? u.slotName : u.name,
+            slotIndex: u.slotIndex,
+            kind: u.kind,
+            value: u.value,
+            text: u.kind === 'text' ? (u.value == null ? '' : String(u.value)) : undefined,
+            attrName: u.attrName,
+            prop: u.prop || (u.kind === 'style' ? u.name : undefined),
+            expr: u.expr,
+          }));
+          commitOut = slotApplyFn(entry.host, enriched, commitCtx);
+          committedVia = 'applySlotUpdates';
+        }
+      }
+
+      // Only consult adapter.onReconcileUpdate when it returns a confirmation (never leave DOM silently unapplied).
+      if (!isCommitConfirmed(commitOut) && typeof adapter.onReconcileUpdate === 'function') {
+        commitOut = adapter.onReconcileUpdate(entry.host, decision, write, commitCtx);
+        committedVia = 'onReconcileUpdate';
+      }
+
+      if (!isCommitConfirmed(commitOut)) {
+        return runReconcileNativeFallback(
+          entry,
+          write,
+          decision,
+          FALLBACK_REASON_CODES.BRIDGE_REJECT,
+          committedVia ? 'reconcile-commit-unconfirmed' : 'reconcile-no-dom-committer',
+          { commitResult: commitOut, committedVia },
+        );
+      }
     } catch (err) {
       stats.caughtErrors += 1;
-      return handleL3Fallback(entry, write, FALLBACK_REASON_CODES.BRIDGE_REJECT, `reconcile-error:${err && err.message ? err.message : String(err)}`);
+      stats.reconcileStats.reconcileError += 1;
+      return runReconcileNativeFallback(
+        entry,
+        write,
+        decision,
+        FALLBACK_REASON_CODES.BRIDGE_REJECT,
+        `reconcile-error:${err && err.message ? err.message : String(err)}`,
+        { committedVia },
+      );
     }
+
+    // Commit confirmed -> ONLY NOW advance lastHtml baseline and mark reconcile DOM skeleton as IR-tracked.
+    entry.lastHtml = html;
+    entry.reconcileBaselineValid = true;
+    if (decision.action === 'patch-slots') stats.reconcileStats.patchSlotsApplied += 1;
+    else if (decision.action === 'keyed-reconcile') stats.reconcileStats.keyedReconcileApplied += 1;
+
+    if (Array.isArray(decision.slotUpdates)) {
+      for (const update of decision.slotUpdates) {
+        const name = update.slotName !== undefined ? update.slotName : update.name;
+        entry.slotMirror[String(name)] = update.value;
+        markDirtySlot(entry, String(name));
+      }
+    }
+    entry.currentTier = 1;
+    stats.l1Writes += 1;
+    emitTrace('reconcile-write', { componentKey: entry.componentKey, action: decision.action, committedVia });
+
+    return {
+      tier: 1,
+      mode: 'reconcile',
+      action: decision.action,
+      engaged: true,
+      pinned: false,
+      nativeFallback: false,
+      reason: decision.action,
+      committedVia,
+      slotUpdates: decision.slotUpdates || [],
+      ops: decision.ops,
+      decision,
+      commitResult: commitOut,
+    };
   }
 
   function registerComponent(descriptor) {
@@ -1228,7 +1600,7 @@ export function createOptInManager(options = {}) {
       throw new Error(`registerComponent: componentKey '${componentKey}' is already registered`);
     }
 
-    const resolved = resolveRegistrationConfig(config, gameId, componentKey, templateDescriptor);
+    const resolved = resolveRegistrationConfig(config, gameId, componentKey, templateDescriptor, descriptor);
     const component = resolved.component || {
       templateId: (templateDescriptor && templateDescriptor.templateId) || (typeof templateDescriptor === 'string' ? templateDescriptor : 'unlisted'),
       slots: [],
@@ -1249,7 +1621,9 @@ export function createOptInManager(options = {}) {
       host,
       runtime: null,
       rawTemplateDescriptor: templateDescriptor,
-      templateId: component.templateId || (templateDescriptor && templateDescriptor.templateId) || templateDescriptor,
+      templateId: (templateDescriptor && typeof templateDescriptor === 'object' && templateDescriptor.templateId)
+        ? templateDescriptor.templateId
+        : (typeof templateDescriptor === 'string' ? templateDescriptor : component.templateId),
       normalizedTemplate: null,
       component,
       policyMode: resolved.mode,
@@ -1271,6 +1645,10 @@ export function createOptInManager(options = {}) {
       initialSlotValues: initialSlotValues ? { ...initialSlotValues } : undefined,
       slotLookup,
       slotMirror: {},
+      reconcileBaselineValid: true,
+      mirrorInitialized: false,
+      lastConfigSignature: null,
+      _inL3Handling: false,
       dirtySlots: new Set(),
       pinnedL3: false,
       pinnedAt: null,
@@ -1288,6 +1666,7 @@ export function createOptInManager(options = {}) {
       onL2SetText: descriptor.onL2SetText || null,
       onL2Delta: descriptor.onL2Delta || null,
       onReconcileCommit: descriptor.onReconcileCommit || null,
+      applySlotUpdates: descriptor.applySlotUpdates || null,
       onL2DomWrite: descriptor.onL2DomWrite || null,
       requireIrForDomWrites: descriptor.requireIrForDomWrites === true,
       lastHtml: descriptor.initialHtml !== undefined
@@ -1300,38 +1679,46 @@ export function createOptInManager(options = {}) {
     nextCircuitId += 1;
 
     if (canEngage && entry.visible) {
-      const rt = getRuntime();
-      entry.runtime = rt;
-      if (resolved.mode === 'ir' || (resolved.mode === 'reconcile' && isIrRuntimeDescriptor(templateDescriptor))) {
-        const tid = ensureTemplateRegistered(rt, templateDescriptor, component.templateId || (typeof templateDescriptor === 'string' ? templateDescriptor : null));
-        entry.templateId = tid;
-        if (rt.registry && typeof rt.registry.get === 'function' && typeof tid === 'string') {
-          try {
-            entry.normalizedTemplate = rt.registry.get(tid);
-            const templateSlots = Array.from(entry.normalizedTemplate.slotMap ? entry.normalizedTemplate.slotMap.values() : []);
-            const merged = entry.slotLookup.specs.slice();
-            for (const ts of templateSlots) {
-              if (!entry.slotLookup.byName.has(ts.name)) {
-                merged.push({ name: ts.name, type: ts.type });
-                entry.slotLookup.byName.set(ts.name, { name: ts.name, type: ts.type });
+      // Wrap entire mount in rollback guard so any throw after partial mount never leaks M20 instances or byHost maps.
+      try {
+        const rt = getRuntime();
+        entry.runtime = rt;
+        if (resolved.mode === 'ir' || (resolved.mode === 'reconcile' && isIrRuntimeDescriptor(templateDescriptor))) {
+          const tid = ensureTemplateRegistered(rt, templateDescriptor, component.templateId || (typeof templateDescriptor === 'string' ? templateDescriptor : null));
+          entry.templateId = tid;
+          if (rt.registry && typeof rt.registry.get === 'function' && typeof tid === 'string') {
+            try {
+              entry.normalizedTemplate = rt.registry.get(tid);
+              const templateSlots = Array.from(entry.normalizedTemplate.slotMap ? entry.normalizedTemplate.slotMap.values() : []);
+              const merged = entry.slotLookup.specs.slice();
+              for (const ts of templateSlots) {
+                if (!entry.slotLookup.byName.has(ts.name)) {
+                  merged.push({ name: ts.name, type: ts.type });
+                  entry.slotLookup.byName.set(ts.name, { name: ts.name, type: ts.type });
+                }
               }
+              entry.slotLookup.specs = merged;
+            } catch {
+              // keep config-provided slots
             }
-            entry.slotLookup.specs = merged;
-          } catch {
-            // keep config-provided slots
           }
+          mountHandleForEntry(entry);
+          entry.runtimeHandleForTier = entry.handle && Number.isInteger(entry.handle.slotId) ? entry.handle : null;
+          seedInitialSlots(entry);
+          entry.mirrorInitialized = true;
         }
-        mountHandleForEntry(entry);
-        entry.runtimeHandleForTier = entry.handle && Number.isInteger(entry.handle.slotId) ? entry.handle : null;
-        seedInitialSlots(entry);
-      }
 
-      entry.engagedPolicy = true;
-      entry.engaged = true;
-      entry.status = 'engaged';
-      entry.mode = resolved.mode;
-      stats.totalEngagedMounts += 1;
-      emitTrace('engage', { componentKey, mode: entry.mode, gameId });
+        entry.engagedPolicy = true;
+        entry.engaged = true;
+        entry.status = 'engaged';
+        entry.mode = resolved.mode;
+        stats.totalEngagedMounts += 1;
+        emitTrace('engage', { componentKey, mode: entry.mode, gameId });
+      } catch (err) {
+        try { releaseEntryHandle(entry, 'register-rollback'); } catch { /* ignore */ }
+        emitTrace('register-failed', { componentKey, message: err && err.message ? err.message : String(err) });
+        throw err;
+      }
     } else {
       entry.engagedPolicy = false;
       entry.engaged = false;
@@ -1345,6 +1732,7 @@ export function createOptInManager(options = {}) {
       });
     }
 
+    entry.lastConfigSignature = componentKeyConfigSignature(entry, resolved, managerConfig);
     stats.totalRegistered += 1;
     byKey.set(componentKey, entry);
     if (host !== undefined && host !== null) byHost.set(host, entry);
@@ -1373,6 +1761,46 @@ export function createOptInManager(options = {}) {
   }
 
   function applyDomWrite(componentKeyOrHost, write, callOptions) {
+    // Ultimate outer guard: NEVER throw to caller (docs/05 §7.1: no pageerror from fallback paths).
+    let hostForGuard = null;
+    try {
+      const entry = findEntry(componentKeyOrHost);
+      hostForGuard = entry ? entry : componentKeyOrHost;
+    } catch { hostForGuard = componentKeyOrHost; }
+
+    try {
+      return applyDomWriteInner(componentKeyOrHost, write, callOptions);
+    } catch (fatalErr) {
+      stats.fatalCaughtErrors += 1;
+      const msg = fatalErr && fatalErr.message ? fatalErr.message : String(fatalErr);
+      emitTrace('apply-dom-write-fatal-guard', { message: msg });
+      if (!isPlainObject(write)) {
+        return { tier: 3, fallback: true, nativeFallback: true, reason: 'invalid-write-descriptor', error: msg };
+      }
+      let nativeOut;
+      try {
+        const entry = findEntry(componentKeyOrHost);
+        if (entry) recordNativeMirror(entry, write);
+      } catch { /* ignore */ }
+      nativeOut = tryWriteNativeSafely(hostForGuard, write, 'fatal-outer-guard');
+      const out = {
+        tier: 3,
+        fallback: true,
+        nativeFallback: true,
+        reason: `fatal-guard:${msg}`,
+        error: msg,
+        routedTo: 'native',
+        nativeResult: nativeOut && nativeOut.result,
+      };
+      if (nativeOut && !nativeOut.ok) {
+        out.nativeWriteFailed = true;
+        out.nativeError = nativeOut.errorMessage;
+      }
+      return out;
+    }
+  }
+
+  function applyDomWriteInner(componentKeyOrHost, write, callOptions) {
     if (!isPlainObject(write)) {
       throw new TypeError('applyDomWrite: write must be a plain object');
     }
@@ -1380,10 +1808,29 @@ export function createOptInManager(options = {}) {
     if (typeof kind !== 'string' || kind.length === 0) {
       throw new TypeError('applyDomWrite: write.kind is required');
     }
+
+    // Per-invocation L3 fallback deduplicator: one DOM write call can trigger at most ONE L3 fallback
+    // event and ONE native fallback write, even if inner fallback logic itself throws.
+    let fallbackResult = null;
+    const fallbackOnce = (entryArg, writeArg, code, reason, extra) => {
+      if (fallbackResult) return fallbackResult;
+      fallbackResult = handleL3FallbackInner(entryArg, writeArg, code, reason, extra);
+      return fallbackResult;
+    };
+    const prevFallbackOnce = activeFallbackOnce;
+    activeFallbackOnce = fallbackOnce;
+    try {
+      return runApplyDomWriteBody(componentKeyOrHost, write, callOptions);
+    } finally {
+      activeFallbackOnce = prevFallbackOnce;
+    }
+  }
+
+  function runApplyDomWriteBody(componentKeyOrHost, write, callOptions) {
+    const kind = write.kind || write.type;
     const entry = findEntry(componentKeyOrHost);
     if (!entry) {
       const host = componentKeyOrHost;
-      stats.nativeWrites += 1;
       const nativeOut = writeNativeToAdapter(host, write, 'unregistered-native');
       return {
         tier: 3,
@@ -1403,6 +1850,32 @@ export function createOptInManager(options = {}) {
       applyConfigToEntry(entry, validateOptInConfig(opts.config, { allowedGames }));
     }
 
+    if (isPinnedNow(entry)) {
+      recordNativeMirror(entry, write);
+      const nativeOut = tryWriteNativeSafely(entry, write, 'circuit-open-pinned');
+      entry.currentTier = 3;
+      emitTrace('pinned-native-write', { componentKey: entry.componentKey });
+      const pinnedOut = {
+        tier: 3,
+        mode: entry.mode,
+        status: entry.status,
+        engaged: entry.engaged,
+        pinned: true,
+        pinnedL3: true,
+        reason: 'circuit-open',
+        reasonCode: FALLBACK_REASON_CODES.CIRCUIT_OPEN,
+        routedTo: 'native',
+        fallback: true,
+        skippedIr: true,
+        nativeResult: nativeOut.result,
+      };
+      if (!nativeOut.ok) {
+        pinnedOut.nativeWriteFailed = true;
+        pinnedOut.nativeError = nativeOut.errorMessage;
+      }
+      return pinnedOut;
+    }
+
     if (!entry.engagedPolicy || entry.status !== 'engaged' || !entry.engaged || !STATE_MODES.has(entry.mode) || entry.mode === 'off') {
       recordNativeMirror(entry, write);
       const nativeOut = writeNativeToAdapter(entry, write, entry.offscreen ? 'offscreen-native' : 'bypassed-native');
@@ -1419,33 +1892,14 @@ export function createOptInManager(options = {}) {
       };
     }
 
-    // Engaged component: pinned check is O(1) and skips IR apply + slot probing completely.
-    if (isPinnedNow(entry)) {
-      recordNativeMirror(entry, write);
-      const nativeOut = writeNativeToAdapter(entry, write, 'circuit-open-pinned');
-      entry.currentTier = 3;
-      emitTrace('pinned-native-write', { componentKey: entry.componentKey });
-      return {
-        tier: 3,
-        mode: entry.mode,
-        engaged: true,
-        pinned: true,
-        pinnedL3: true,
-        reason: 'circuit-open',
-        reasonCode: FALLBACK_REASON_CODES.CIRCUIT_OPEN,
-        routedTo: 'native',
-        fallback: true,
-        skippedIr: true,
-        nativeResult: nativeOut,
-      };
-    }
 
     if (kind === 'innerHTML') {
       if (entry.mode === 'reconcile') {
+        // Route innerHTML errors inside handleReconcileInnerHTML through our per-call dedupe by wrapping handleL3Fallback calls:
         return handleReconcileInnerHTML(entry, write);
       }
-      // IR mode innerHTML is only eligible if an explicit irApplyFn handles it.
       if (!entry.irApplyFn && !irApplyFnOption) {
+        if (activeFallbackOnce) return activeFallbackOnce(entry, write, FALLBACK_REASON_CODES.BRIDGE_REJECT, 'innerhtml-requires-reconcile-or-bridge');
         return handleL3Fallback(entry, write, FALLBACK_REASON_CODES.BRIDGE_REJECT, 'innerhtml-requires-reconcile-or-bridge');
       }
     }
@@ -1459,14 +1913,15 @@ export function createOptInManager(options = {}) {
           throw new Error('innerHTML has no default runtime method');
         });
         if (isL3FailureResult(out)) {
+          if (activeFallbackOnce) return activeFallbackOnce(entry, write, out && out.reasonCode !== undefined ? out.reasonCode : FALLBACK_REASON_CODES.BRIDGE_REJECT, 'ir-innerhtml-fallback', { irResult: out });
           return handleL3Fallback(entry, write, out && out.reasonCode !== undefined ? out.reasonCode : FALLBACK_REASON_CODES.BRIDGE_REJECT, 'ir-innerhtml-fallback', { irResult: out });
         }
         if (typeof adapter.onIrSlotUpdate === 'function') {
           adapter.onIrSlotUpdate(entry.host, { componentKey: entry.componentKey, gameId: entry.gameId, slotName: mapping.slotName, value: mapping.value, tier: 1, write, runtimeResult: out, slotValues: { ...entry.slotMirror } });
+          entry.lastHtml = htmlOfWrite(write);
         } else {
           writeNativeToAdapter(entry, write, 'ir-innerhtml-view-sync');
         }
-        entry.lastHtml = htmlOfWrite(write);
         stats.l1Writes += 1;
         return { tier: 1, mode: entry.mode, engaged: true, pinned: false, reason: 'ok', runtimeResult: out };
       }
@@ -1475,6 +1930,7 @@ export function createOptInManager(options = {}) {
       if (mapping && mapping.kind === 'l3') {
         const code = mapping.reasonCode !== undefined ? mapping.reasonCode : FALLBACK_REASON_CODES.BRIDGE_REJECT;
         const reason = mapping.reason || `slot-mapper-l3:${kind}`;
+        if (activeFallbackOnce) return activeFallbackOnce(entry, write, code, reason);
         return handleL3Fallback(entry, write, code, reason);
       }
       if (!mapping) {
@@ -1486,6 +1942,7 @@ export function createOptInManager(options = {}) {
           if (typeof onL2Dom === 'function') {
             const l2Out = onL2Dom(entry.host, write, buildSlotContext(entry));
             if (isL3FailureResult(l2Out)) {
+              if (activeFallbackOnce) return activeFallbackOnce(entry, write, FALLBACK_REASON_CODES.L1_ADMISSION_FAIL, `dom-write-l2-failed:${kind}`);
               return handleL3Fallback(entry, write, FALLBACK_REASON_CODES.L1_ADMISSION_FAIL, `dom-write-l2-failed:${kind}`);
             }
           }
@@ -1503,23 +1960,28 @@ export function createOptInManager(options = {}) {
             nativeResult: nativeOut,
           };
         }
-        const code = FALLBACK_REASON_CODES.BRIDGE_REJECT;
-        const reason = `unsupported-write-kind:${kind}`;
-        return handleL3Fallback(entry, write, code, reason);
+        if (activeFallbackOnce) return activeFallbackOnce(entry, write, FALLBACK_REASON_CODES.BRIDGE_REJECT, `unsupported-write-kind:${kind}`);
+        return handleL3Fallback(entry, write, FALLBACK_REASON_CODES.BRIDGE_REJECT, `unsupported-write-kind:${kind}`);
       }
 
       return attemptIrWrite(entry, write, mapping);
     } catch (err) {
-      if (isThenableError(err)) throw err;
       stats.caughtErrors += 1;
       const code = normalizeReasonCode(err && err.reasonCode, FALLBACK_REASON_CODES.OTHER);
+      if (activeFallbackOnce) {
+        return activeFallbackOnce(entry, write, code, `ir-apply-error:${err && err.message ? err.message : String(err)}`);
+      }
       return handleL3Fallback(entry, write, code, `ir-apply-error:${err && err.message ? err.message : String(err)}`);
     }
   }
 
   function setComponentVisible(componentKey, visible) {
     const entry = findEntry(componentKey);
-    if (!entry) throw new Error(`setComponentVisible: unknown component '${String(componentKey)}'`);
+    if (!entry) {
+      // Never throw to caller from lifecycle notification.
+      emitTrace('visibility-unknown-component', { componentKey: String(componentKey), visible: Boolean(visible) });
+      return { componentKey: String(componentKey), visible: Boolean(visible), pinnedL3: false, unpinned: false, released: false, remounted: false, status: 'unknown-component', mode: 'off' };
+    }
     const nextVisible = Boolean(visible);
 
     if (!nextVisible) {
@@ -1529,7 +1991,6 @@ export function createOptInManager(options = {}) {
       entry.offscreen = true;
       entry.status = 'offscreen';
       entry.engaged = false;
-      entry.mode = entry.policyMode === 'off' ? 'off' : entry.mode;
       if (typeof adapter.setVisible === 'function') {
         try { adapter.setVisible(entry.host, false); } catch { /* ignore */ }
       } else if (typeof adapter.onVisibilityChange === 'function') {
@@ -1548,8 +2009,9 @@ export function createOptInManager(options = {}) {
       };
     }
 
-    const unpinned = clearEntryPin(entry, 'onscreen');
     const wasOffscreen = !entry.visible;
+    // Coming back onscreen clears pin (already cleared on offscreen, idempotent) and restores visibility.
+    const unpinned = clearEntryPin(entry, 'onscreen');
     entry.visible = true;
     entry.offscreen = false;
 
@@ -1564,11 +2026,11 @@ export function createOptInManager(options = {}) {
         entry.runtime = rt;
         if (entry.mode === 'ir' || (entry.mode === 'reconcile' && isIrRuntimeDescriptor(entry.rawTemplateDescriptor))) {
           if (!entry.handle) {
+            // P2-1: preserve existing slotMirror! mountHandleForEntry uses buildFieldPresetFromMirror when mirrorInitialized.
             mountHandleForEntry(entry);
             entry.runtimeHandleForTier = entry.handle && Number.isInteger(entry.handle.slotId) ? entry.handle : null;
             remounted = true;
             stats.totalEngagedMounts += 1;
-            seedInitialSlots(entry);
             replayMirrorToRuntime(entry);
           }
         }
@@ -1609,11 +2071,44 @@ export function createOptInManager(options = {}) {
     };
   }
 
+  function buildFieldPresetFromMirror(entry, rt) {
+    const mirror = entry.slotMirror || {};
+    if (!entry.normalizedTemplate && rt && rt.registry && typeof rt.registry.get === 'function') {
+      try { entry.normalizedTemplate = rt.registry.get(entry.templateId); } catch { entry.normalizedTemplate = null; }
+    }
+    const tpl = entry.normalizedTemplate;
+    if (!tpl || !tpl.slotMap) return undefined;
+    const out = {};
+    for (const key of Object.keys(mirror)) {
+      const slot = tpl.slotMap.get(key);
+      if (!slot) continue;
+      const val = mirror[key];
+      if (slot.type === 'text' && typeof val === 'string' && slot.fieldName) {
+        if (typeof rt.advanceProvider === 'function') {
+          try {
+            const measured = rt.advanceProvider(val, { templateId: tpl.templateId, slotName: slot.name, slot });
+            const w = typeof measured === 'number' ? measured : (measured && measured.width);
+            if (typeof w === 'number' && Number.isFinite(w)) out[slot.fieldName] = w;
+          } catch { /* ignore */ }
+        }
+      } else if (slot.type === 'progress' && typeof val === 'number' && slot.fieldName) {
+        out[slot.fieldName] = val;
+      } else if (slot.type === 'state' && Number.isInteger(val) && slot.fieldName) {
+        out[slot.fieldName] = val;
+      } else if (slot.type === 'visibility' && slot.fieldName === 'visibleFlag') {
+        out.visibleFlag = val === true || val === 1 ? 1 : 0;
+      }
+    }
+    return out;
+  }
+
   function seedInitialSlots(entry) {
+    // P2-1: only seed from initialSlotValues on the FIRST mount. Remounts keep slotMirror and use replayMirrorToRuntime.
+    if (entry.mirrorInitialized) return;
+    entry.mirrorInitialized = true;
     const init = entry.initialSlotValues;
     if (!init || !entry.handle || !entry.runtime) return;
     const rt = entry.runtime;
-    // Seed initial text values in slotMirror when width preset already matches so L1 comparisons start clean.
     for (const key of Object.keys(init)) {
       const value = init[key];
       const spec = entry.slotLookup.byName.get(key);
@@ -1621,26 +2116,56 @@ export function createOptInManager(options = {}) {
       if (!slotType) continue;
       try {
         if (slotType === 'text' && typeof value === 'string') {
-          if (typeof rt.updateTextSlot === 'function') rt.updateTextSlot(entry.handle, key, value);
           entry.slotMirror[key] = value;
+          syncTextSoAAfterWrite(entry, key, value);
         } else if (slotType === 'progress' && typeof value === 'number') {
-          if (typeof rt.updateProgressSlot === 'function') rt.updateProgressSlot(entry.handle, key, value);
           entry.slotMirror[key] = Math.fround(value);
+          writeScalarMirrorField(entry, key, Math.fround(value));
         } else if (slotType === 'visibility') {
           const vis = typeof value === 'boolean' ? value : value === 1;
-          if (typeof rt.updateVisibilitySlot === 'function') rt.updateVisibilitySlot(entry.handle, key, value);
           entry.slotMirror[key] = vis;
+          writeScalarMirrorField(entry, key, vis);
         } else if (slotType === 'state' && Number.isInteger(value) && value >= 0) {
-          if (typeof rt.updateStateSlot === 'function') rt.updateStateSlot(entry.handle, key, value);
           entry.slotMirror[key] = value;
+          writeScalarMirrorField(entry, key, value);
         }
       } catch {
-        // invalid initial slot values are ignored during mount; subsequent writes validate normally
+        // invalid initial slot values are ignored during mount
       }
+    }
+    void rt;
+  }
+
+  function writeScalarMirrorField(entry, slotName, value) {
+    const rt = entry.runtime;
+    const handle = entry.handle;
+    if (!rt || !handle) return;
+    let fieldName = slotName;
+    if (rt.registry && typeof rt.registry.get === 'function') {
+      try {
+        const tpl = rt.registry.get(entry.templateId);
+        const slot = tpl.slotMap.get(slotName);
+        if (slot && slot.fieldName) fieldName = slot.fieldName;
+        else if (slot && slot.type === 'visibility') fieldName = 'visibleFlag';
+      } catch { /* use slotName as fieldName */ }
+    }
+    if (typeof rt.writeField === 'function') {
+      try {
+        rt.writeField(handle, fieldName, typeof value === 'boolean' ? (value ? 1 : 0) : value);
+        return;
+      } catch { /* fallback below */ }
+    }
+    const methodByType = { progress: 'updateProgressSlot', visibility: 'updateVisibilitySlot', state: 'updateStateSlot' };
+    const slotType = slotTypeOf(entry, slotName);
+    const method = methodByType[slotType];
+    if (method && typeof rt[method] === 'function') {
+      try { rt[method](handle, slotName, value); } catch { /* ignore */ }
     }
   }
 
   function replayMirrorToRuntime(entry) {
+    // Direct SoA mirror replay: writes width + contentId for text (bypassing width-admission updateTextSlot)
+    // so a fresh instance's SoA and slotMirror/DOM are always consistent.
     const rt = entry.runtime;
     const handle = entry.handle;
     if (!rt || !handle) return;
@@ -1648,31 +2173,78 @@ export function createOptInManager(options = {}) {
       const value = entry.slotMirror[key];
       const slotType = slotTypeOf(entry, key);
       try {
-        if (slotType === 'text' && typeof value === 'string') rt.updateTextSlot(handle, key, value);
-        else if (slotType === 'progress' && typeof value === 'number') rt.updateProgressSlot(handle, key, value);
-        else if (slotType === 'visibility') rt.updateVisibilitySlot(handle, key, value);
-        else if (slotType === 'state' && Number.isInteger(value)) rt.updateStateSlot(handle, key, value);
+        if (slotType === 'text' && typeof value === 'string') {
+          syncTextSoAAfterWrite(entry, key, value);
+        } else if (slotType === 'progress' || slotType === 'visibility' || slotType === 'state') {
+          writeScalarMirrorField(entry, key, value);
+        }
       } catch {
         // best-effort mirror replay on remount; live writes continue
       }
     }
   }
 
+  function componentKeyConfigSignature(entry, resolved, nextManagerConfig) {
+    const masterOn = nextManagerConfig.enabled === true;
+    const gameOn = Array.isArray(nextManagerConfig.enabledGames) && nextManagerConfig.enabledGames.includes(entry.gameId);
+    const effectiveMode = masterOn && gameOn && resolved.enabled ? resolved.mode : 'off';
+    const comp = resolved.component || {};
+    const slotKeys = (Array.isArray(comp.slots) ? comp.slots : [])
+      .map((s) => [s.name, s.type || '', s.domKind || '', s.attrName || '', s.prop || s.property || '', s.selector || ''].join(':'))
+      .sort();
+    // NOTE: budget, or other components' configs, are intentionally NOT part of this signature.
+    return JSON.stringify({
+      effectiveMode,
+      templateId: (entry.rawTemplateDescriptor && entry.rawTemplateDescriptor.templateId) || comp.templateId || null,
+      l1Allowed: comp.l1Allowed !== false,
+      fallbackEnabled: comp.fallbackEnabled !== false,
+      slots: slotKeys,
+    });
+  }
+
   function applyConfigToEntry(entry, nextManagerConfig) {
     const resolved = resolveComponentOptIn(nextManagerConfig, entry.gameId, entry.componentKey);
-    const nextPolicyEngaged = resolved.enabled === true && resolved.mode !== 'off';
+    const nextSig = componentKeyConfigSignature(entry, resolved, nextManagerConfig);
+
+    // P1-3: identical / irrelevant component config change (including budget-only or another component's change):
+    // do NOT touch pinnedL3, l3Timestamps, handle, tier, or external circuitCoordinator at all.
+    if (nextSig === entry.lastConfigSignature) {
+      return {
+        componentKey: entry.componentKey,
+        engaged: entry.engaged,
+        mode: entry.mode,
+        status: entry.status,
+        pinnedL3: entry.pinnedL3,
+        unchanged: true,
+        reason: 'config-unchanged',
+      };
+    }
+
+    const prevSignature = entry.lastConfigSignature ? safeJsonParse(entry.lastConfigSignature) : null;
+    entry.lastConfigSignature = nextSig;
+    const nextPolicyEngaged = resolved.enabled === true && (resolved.mode === 'ir' || resolved.mode === 'reconcile');
     const hasTemplate = entry.rawTemplateDescriptor !== undefined && entry.rawTemplateDescriptor !== null;
 
+    // P1-3: Pin is NEVER cleared by setConfig on a still-visible component. Only offscreen / unregister / explicit resetCircuit clears it.
+    // Coordinator windows are also never cleared by setConfig on visible components.
     if (!nextPolicyEngaged) {
-      clearEntryPin(entry, 'config-off');
       releaseEntryHandle(entry, 'config-off');
       entry.engagedPolicy = false;
       entry.engaged = false;
       entry.status = entry.visible ? 'bypassed-native' : 'offscreen';
       entry.mode = 'off';
       entry.policyMode = resolved.mode;
+      if (!entry.visible) clearEntryPin(entry, 'config-off-while-offscreen');
       emitTrace('config-bypass', { componentKey: entry.componentKey, reason: resolved.reason });
-      return { componentKey: entry.componentKey, engaged: false, mode: 'off', status: entry.status, reason: resolved.reason };
+      return {
+        componentKey: entry.componentKey,
+        engaged: false,
+        mode: 'off',
+        status: entry.status,
+        pinnedL3: entry.pinnedL3,
+        unchanged: false,
+        reason: resolved.reason,
+      };
     }
 
     entry.component = resolved.component;
@@ -1682,18 +2254,18 @@ export function createOptInManager(options = {}) {
     entry.fallbackEnabled = resolved.component.fallbackEnabled !== false;
     entry.engagedPolicy = true;
 
-    clearEntryPin(entry, 'config-change');
-
     if (!entry.visible || !hasTemplate) {
       releaseEntryHandle(entry, 'config-offscreen-or-missing-template');
       entry.engaged = false;
       entry.status = entry.visible ? 'bypassed-native' : 'offscreen';
-      entry.mode = entry.visible ? 'off' : entry.mode;
+      if (entry.visible) entry.mode = 'off';
       return {
         componentKey: entry.componentKey,
         engaged: false,
         mode: entry.mode,
         status: entry.status,
+        pinnedL3: entry.pinnedL3,
+        unchanged: false,
         reason: hasTemplate ? 'component-offscreen' : 'missing-template-descriptor',
       };
     }
@@ -1701,26 +2273,20 @@ export function createOptInManager(options = {}) {
     const rt = getRuntime();
     entry.runtime = rt;
     const wantsRuntimeHandle = resolved.mode === 'ir' || (resolved.mode === 'reconcile' && isIrRuntimeDescriptor(entry.rawTemplateDescriptor));
+
     if (wantsRuntimeHandle) {
-      if (resolved.component.templateId && typeof resolved.component.templateId === 'string') {
-        const tid = ensureTemplateRegistered(rt, entry.rawTemplateDescriptor, resolved.component.templateId);
-        const handleIsLive = Boolean(
-          entry.handle
-          && entry.handleMounted
-          && entry.handle.templateId === tid,
-        );
-        if (!handleIsLive) {
-          releaseEntryHandle(entry, 'config-template-or-handle-change');
-          entry.templateId = tid;
-          try { entry.normalizedTemplate = rt.registry.get(tid); } catch { entry.normalizedTemplate = null; }
-          mountHandleForEntry(entry);
-          stats.totalEngagedMounts += 1;
-          seedInitialSlots(entry);
-        }
-      } else if (!entry.handle) {
+      const tid = ensureTemplateRegistered(rt, entry.rawTemplateDescriptor, resolved.component.templateId);
+      entry.templateId = tid;
+      try { entry.normalizedTemplate = rt.registry.get(tid); } catch { entry.normalizedTemplate = null; }
+      const handleIsLive = Boolean(entry.handle && entry.handleMounted && entry.handle.templateId === tid);
+      const prevMode = prevSignature ? prevSignature.effectiveMode : entry.mode;
+      // Only remount handle if handle is missing/dead or policy mode switch requires an IR handle (e.g. off/reconcile -> ir).
+      // Even when remounting, never touch pin or clear ring timestamps!
+      if (!handleIsLive || (prevMode !== resolved.mode && entry.mode === 'off')) {
+        if (entry.handle) releaseEntryHandle(entry, 'config-template-mode-switch');
         mountHandleForEntry(entry);
         stats.totalEngagedMounts += 1;
-        seedInitialSlots(entry);
+        replayMirrorToRuntime(entry);
       }
       entry.runtimeHandleForTier = entry.handle && Number.isInteger(entry.handle.slotId) ? entry.handle : null;
     } else {
@@ -1730,9 +2296,26 @@ export function createOptInManager(options = {}) {
     entry.engaged = true;
     entry.status = 'engaged';
     entry.mode = resolved.mode;
-    entry.currentTier = 1;
-    emitTrace('config-engage', { componentKey: entry.componentKey, mode: entry.mode });
-    return { componentKey: entry.componentKey, engaged: true, mode: entry.mode, status: entry.status, reason: resolved.reason };
+    if (entry.pinnedL3) {
+      // Still pinned on foreground: remain on tier 3 L3 native routing.
+      entry.currentTier = 3;
+    } else {
+      entry.currentTier = 1;
+    }
+    emitTrace('config-engage', { componentKey: entry.componentKey, mode: entry.mode, stillPinned: entry.pinnedL3 });
+    return {
+      componentKey: entry.componentKey,
+      engaged: true,
+      mode: entry.mode,
+      status: entry.status,
+      pinnedL3: entry.pinnedL3,
+      unchanged: false,
+      reason: resolved.reason,
+    };
+  }
+
+  function safeJsonParse(str) {
+    try { return JSON.parse(str); } catch { return null; }
   }
 
   function setConfig(nextConfig) {
@@ -1747,6 +2330,20 @@ export function createOptInManager(options = {}) {
       results,
       engagedCount: getEngagedCount(),
       bypassedCount: getBypassedCount(),
+    };
+  }
+
+  // Explicit manual circuit reset API. setConfig NEVER calls this; only offscreen/unregister or direct caller invocation.
+  function resetCircuit(componentKeyOrHost) {
+    const entry = findEntry(componentKeyOrHost);
+    if (!entry) return { found: false, componentKey: String(componentKeyOrHost), pinnedL3: false, unpinned: false };
+    const unpinned = clearEntryPin(entry, 'manual-reset');
+    if (!entry.pinnedL3) entry.currentTier = 1;
+    return {
+      found: true,
+      componentKey: entry.componentKey,
+      pinnedL3: false,
+      unpinned,
     };
   }
 
@@ -1819,6 +2416,8 @@ export function createOptInManager(options = {}) {
       nativeWriteCount: entry.nativeWriteCount,
       lastReason: entry.lastReason,
       lastReasonCode: entry.lastReasonCode,
+      lastHtml: entry.lastHtml,
+      lastConfigSignature: entry.lastConfigSignature,
     };
   }
 
@@ -1856,6 +2455,11 @@ export function createOptInManager(options = {}) {
       circuitOpened: stats.circuitOpened,
       circuitResets: stats.circuitResets,
       caughtErrors: stats.caughtErrors,
+      telemetryErrors: stats.telemetryErrors,
+      nativeWriteErrors: stats.nativeWriteErrors,
+      fatalCaughtErrors: stats.fatalCaughtErrors,
+      reconcileFallbackCount: stats.reconcileFallbackCount,
+      reconcileStats: { ...stats.reconcileStats },
       dirtySlotProbes: stats.dirtySlotProbes,
       fullTreeScans: 0,
       kernelSteps: runtimeTierCounts ? runtimeTierCounts.kernelSteps : 0,
@@ -1878,6 +2482,7 @@ export function createOptInManager(options = {}) {
     setComponentVisible,
     unregisterComponent,
     setConfig,
+    resetCircuit,
     getConfig,
     getComponentState,
     getStats,

@@ -1,20 +1,23 @@
+// Pure performance timing keys only. Business-semantic fields such as `time`
+// (e.g. match countdown '3:00'), `now`, `ts`, `timestamp` are NEVER stripped implicitly
+// (timestamps can be opted in via options.ignoreTimestampFields === true).
 const DEFAULT_IGNORED_KEYS = Object.freeze([
-  'timestamp',
-  'time',
-  'ts',
   'frameMs',
   'syncMs',
+  'collectMs',
   'wallToSettled',
   'wallToSettledMs',
-  'durationMs',
-  'elapsedMs',
-  'now',
   'cpuMs',
   'gpuMs',
   'layoutMs',
   'paintMs',
   'drawMs',
+  'performanceNow',
+  'performanceNowMs',
 ]);
+
+const TIMESTAMP_KEYS = Object.freeze(['timestamp', 'now', 'ts']);
+const ATTR_EVENT_NAMES = new Set(['attr', 'attr-write', 'set-attribute', 'remove-attribute', 'attr-remove']);
 
 const EVENT_ALIASES = Object.freeze({
   text: 'text-write',
@@ -22,6 +25,10 @@ const EVENT_ALIASES = Object.freeze({
   attr: 'attr-write',
   'attr-write': 'attr-write',
   'set-attribute': 'attr-write',
+  'setAttr': 'attr-write',
+  'remove-attribute': 'attr-remove',
+  'removeAttr': 'attr-remove',
+  'attr-remove': 'attr-remove',
   class: 'class-write',
   'class-write': 'class-write',
   style: 'style-write',
@@ -46,13 +53,12 @@ const EVENT_ALIASES = Object.freeze({
   'assertion': 'assert',
 });
 
-const FIELD_ALIASES = Object.freeze({
+// Applied ONLY to the top-level event object keys (never inside nested business payloads).
+const TOP_LEVEL_FIELD_ALIASES = Object.freeze({
   textContent: 'text',
   className: 'class',
   innerHtml: 'html',
   innerHTML: 'html',
-  name: 'attrName',
-  prop: 'styleProp',
   valueText: 'text',
 });
 
@@ -81,7 +87,7 @@ function normalizeNumber(value) {
   return Math.round(value * 1e6) / 1e6;
 }
 
-function canonicalValue(value, ignoredSet, keyHints, depth = 0) {
+function canonicalValue(value, ignoredSet, depth = 0, isRoot = false, ignoredExactPaths = null, path = '') {
   if (depth > 64) throw new Error('trace value nesting exceeds max depth (64)');
   if (value === undefined) return null;
   if (value === null) return null;
@@ -91,35 +97,44 @@ function canonicalValue(value, ignoredSet, keyHints, depth = 0) {
   if (type === 'bigint') return String(value);
   if (type === 'function') return `[fn:${value.name || 'anonymous'}]`;
   if (type === 'symbol') return String(value);
-  if (isTypedArray(value)) return Array.from(value, (item) => canonicalValue(item, ignoredSet, keyHints, depth + 1));
+  if (isTypedArray(value)) {
+    return Array.from(value, (item, idx) => canonicalValue(item, ignoredSet, depth + 1, false, ignoredExactPaths, `${path}[${idx}]`));
+  }
   if (value instanceof ArrayBuffer) return Array.from(new Uint8Array(value));
   if (Array.isArray(value)) {
-    return value.map((item) => canonicalValue(item, ignoredSet, keyHints, depth + 1));
+    return value.map((item, idx) => canonicalValue(item, ignoredSet, depth + 1, false, ignoredExactPaths, `${path}[${idx}]`));
   }
   if (value instanceof Map) {
     const entries = [];
     for (const [k, v] of value.entries()) {
       entries.push([
-        canonicalValue(k, ignoredSet, keyHints, depth + 1),
-        canonicalValue(v, ignoredSet, keyHints, depth + 1),
+        canonicalValue(k, ignoredSet, depth + 1, false, ignoredExactPaths),
+        canonicalValue(v, ignoredSet, depth + 1, false, ignoredExactPaths),
       ]);
     }
     entries.sort((a, b) => codeUnitCompare(JSON.stringify(a[0]), JSON.stringify(b[0])));
     return { __map__: entries };
   }
   if (value instanceof Set) {
-    const items = Array.from(value, (item) => canonicalValue(item, ignoredSet, keyHints, depth + 1));
+    const items = Array.from(value, (item) => canonicalValue(item, ignoredSet, depth + 1, false, ignoredExactPaths));
     items.sort((a, b) => codeUnitCompare(JSON.stringify(a), JSON.stringify(b)));
     return { __set__: items };
   }
   const out = {};
   const keys = Object.keys(value).sort(codeUnitCompare);
   for (const rawKey of keys) {
-    if (ignoredSet.has(rawKey) || keyHints.has(rawKey)) continue;
-    const mappedKey = FIELD_ALIASES[rawKey] || rawKey;
+    const childPath = path ? `${path}.${rawKey}` : rawKey;
+    if (ignoredSet.has(rawKey)) {
+      // Explicit caller ignore fields apply everywhere; DEFAULT_IGNORED_KEYS apply everywhere (perf-only).
+      continue;
+    }
+    if (ignoredExactPaths && ignoredExactPaths.has(childPath)) continue;
+    const mappedKey = isRoot ? (TOP_LEVEL_FIELD_ALIASES[rawKey] || rawKey) : rawKey;
     const item = value[rawKey];
     if (item === undefined) continue;
-    out[mappedKey] = canonicalValue(item, ignoredSet, keyHints, depth + 1);
+    // Prevent a top-level alias from clobbering an already-present canonical key (e.g. explicit text wins over textContent).
+    if (mappedKey !== rawKey && Object.prototype.hasOwnProperty.call(value, mappedKey)) continue;
+    out[mappedKey] = canonicalValue(item, ignoredSet, depth + 1, false, ignoredExactPaths, childPath);
   }
   return out;
 }
@@ -129,27 +144,47 @@ function canonicalizeEvent(event, options = {}) {
   if (Array.isArray(options.ignoredFields)) {
     for (const key of options.ignoredFields) ignored.add(String(key));
   }
-  const hints = new Set();
-  if (typeof event === 'string') return { name: EVENT_ALIASES[event] || event };
-  if (event === null || typeof event !== 'object') {
-    return canonicalValue(event, ignored, hints);
+  if (options.ignoreTimestampFields === true) {
+    for (const key of TIMESTAMP_KEYS) ignored.add(key);
   }
+  // Optional explicit dotted paths to ignore only at specific locations (never recursive by accident).
+  const ignoredExactPaths = new Set(Array.isArray(options.ignoredPaths) ? options.ignoredPaths.map(String) : []);
+
+  if (typeof event === 'string') return { event: EVENT_ALIASES[event] || event };
+  if (event === null || typeof event !== 'object' || Array.isArray(event) || !isPlainObject(event)) {
+    return canonicalValue(event, ignored, 0, false, ignoredExactPaths);
+  }
+
   const prepared = { ...event };
-  if (prepared.name !== undefined && prepared.event === undefined) {
-    prepared.event = prepared.name;
+  const rawEventName = prepared.event !== undefined
+    ? prepared.event
+    : (prepared.type !== undefined ? prepared.type : undefined);
+  const mappedEvent = typeof rawEventName === 'string' ? (EVENT_ALIASES[rawEventName] || rawEventName) : rawEventName;
+  const isAttrEvent = (typeof rawEventName === 'string' && ATTR_EVENT_NAMES.has(rawEventName))
+    || mappedEvent === 'attr-write'
+    || mappedEvent === 'attr-remove';
+
+  if (isAttrEvent) {
+    // Attribute events: `attrName` is authoritative; `name` only fills missing attrName, never overwrites it.
+    if (prepared.attrName === undefined && prepared.name !== undefined) {
+      prepared.attrName = prepared.name;
+    }
+    delete prepared.name;
+  } else {
+    // Non-attr events: top-level `name` acts as event-name alias ONLY when event/type absent; always consumed.
+    if (prepared.event === undefined && prepared.type === undefined && prepared.name !== undefined) {
+      prepared.event = prepared.name;
+    }
+    delete prepared.name;
   }
-  if (prepared.event === undefined && prepared.type !== undefined && typeof prepared.type === 'string') {
-    prepared.event = EVENT_ALIASES[prepared.type] || prepared.type;
+
+  if (prepared.event === undefined && prepared.type !== undefined) {
+    prepared.event = prepared.type;
     delete prepared.type;
   }
-  const canonical = canonicalValue(prepared, ignored, hints, 0);
+
+  const canonical = canonicalValue(prepared, ignored, 0, true, ignoredExactPaths);
   if (isPlainObject(canonical)) {
-    if (canonical.event === undefined && canonical.name !== undefined) {
-      canonical.event = canonical.name;
-      delete canonical.name;
-    } else if (canonical.event !== undefined && canonical.name !== undefined) {
-      delete canonical.name;
-    }
     if (canonical.kind !== undefined && canonical.event !== undefined) {
       if (typeof canonical.event === 'string' && EVENT_ALIASES[canonical.kind] === canonical.event) {
         delete canonical.kind;
@@ -555,10 +590,10 @@ export function createP0Recorder(options = {}) {
     } else {
       throw new TypeError('P0Recorder.record: expected event name string or plain object');
     }
-    if (raw.timestamp !== undefined || raw.now !== undefined || raw.ts !== undefined) {
+    if (opts.ignoreTimestampFields === true && (raw.timestamp !== undefined || raw.now !== undefined || raw.ts !== undefined)) {
       counters.normalizedDroppedTimestamps += 1;
     }
-    const canonical = canonicalizeEvent(raw, { ignoredFields });
+    const canonical = canonicalizeEvent(raw, { ignoredFields, ignoreTimestampFields: opts.ignoreTimestampFields });
     events.push(canonical);
     counters.recorded += 1;
     return canonical;
@@ -602,7 +637,7 @@ export function createP0Recorder(options = {}) {
     if (snapshotInfo.assertions !== undefined) entry.assertions = snapshotInfo.assertions;
     if (snapshotInfo.state !== undefined) entry.state = snapshotInfo.state;
     if (snapshotInfo.label !== undefined) entry.label = String(snapshotInfo.label);
-    const canonical = canonicalizeEvent(entry, { ignoredFields });
+    const canonical = canonicalizeEvent(entry, { ignoredFields, ignoreTimestampFields: opts.ignoreTimestampFields });
     events.push(canonical);
     counters.recorded += 1;
     return canonical;
@@ -701,8 +736,8 @@ export function runDualSimulation(options = {}) {
     const refState = opts.referenceState !== undefined ? opts.referenceState : (referenceResult && referenceResult.state !== undefined ? referenceResult.state : referenceResult);
     const candState = opts.candidateState !== undefined ? opts.candidateState : (candidateResult && candidateResult.state !== undefined ? candidateResult.state : candidateResult);
     const canonOpts = opts.traceOptions || {};
-    const refCanon = canonicalValue(refState, new Set(DEFAULT_IGNORED_KEYS), new Set());
-    const candCanon = canonicalValue(candState, new Set(DEFAULT_IGNORED_KEYS), new Set());
+    const refCanon = canonicalValue(refState, new Set(DEFAULT_IGNORED_KEYS), 0, true, null);
+    const candCanon = canonicalValue(candState, new Set(DEFAULT_IGNORED_KEYS), 0, true, null);
     const equal = isEqualCanonical(refCanon, candCanon);
     const diffs = equal ? [] : [findFirstDifference(refCanon, candCanon, 'state')];
     stateComparison = {
