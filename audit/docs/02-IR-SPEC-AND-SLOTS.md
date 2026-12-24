@@ -36,7 +36,7 @@
 
 - 【代码实证】`Lp` 内部主要是 `layoutStyleOf` 级联与 `text-batch` 规范化：`metaOf` 在查内容缓存 `metaContentCache` 之前先跑 `prepareStyle`（`src/layout/text-batch.js:74-94`），`styleCompactKeyOf` 序列化在 `src/layout/text-registry.js:75`；删 prewarm 后 `preloadEntries`（`src/layout/text-registry.js:212`）生产零写入（写入函数 `preload` 在 `src/layout/text-registry.js:315`，生产无调用），但每次请求仍经 `lookupPreload` 现算 `preloadKeyOf` 后查空表（`src/layout/text-batch.js:147-151`、`src/layout/text-registry.js:163,394-399`）。IR 槽位直接携带预注册 `fontKeyId` 与样式/字段 ID，从结构上绕开这段规范化。
 - 【代码实证】计时门防混用：B18 `timer`/`elixir` 0.3/0.5 门测的是 `kernelMs`（不含级联 `prepMs`），分母为历史 `405bc22` wasm 探针而非 Chrome，协议硬要求已被 `c335c73` 删除的 prewarm（历史 763/763），原协议前提已失效；`timer` 失败主因 0.1ms 取整与小样本（wasm p50 仅 0.2ms），`elixir` 失败主因每轮只抓冷首跳变 `5→6` 触发 `reflow=74` 重复度量（暖态 elixir wasm ~0.31ms 本可过门）。详见 [08-BASELINE-DIVERGENCES](08-BASELINE-DIVERGENCES.md) 与 [06-QUALITY-GATES-AND-MILESTONES](06-QUALITY-GATES-AND-MILESTONES.md)。IR 定宽数值槽把更新移出 `kernel_step`，但验收必须同时看单槽端到端 JS 与 `measureText` 计数，不拿旧 `kernelMs` 门充数。
-- 【代码实证】`#254` backdrop 边缘 kClamp 修复合入主线后，四块切屏未在主线干净窗重测；上表 `97.5ms` 等数字是 `eb90fb9` 窗参照，**M0b 必须在最新主线干净锁窗重测**（详见 `06`/`08`）。截至 2026-12-24，该 `chrome.lock` 干净窗计时重测由 **M34 开发中、尚未出报告**；已落盘的 `reports/m0b/`（M19）是原版 Chrome DOM 功能采样，不是 typora 基线切屏计时窗。
+- 【代码实证】`#254` backdrop 边缘 kClamp 修复合入主线后，上表 `97.5ms` 等数字是 `eb90fb9` 历史干净窗参照，正式 M0b 仍要求 `c8b2f04` 干净锁窗重测（详见 `06`）。截至 MS1 核对（`tower-base=58613f0`），**M34 已执行两次正式持锁重测并合入报告（`reports/baseline/`），但两次 `windowValid` 均为 `false`**（postWindow 探针漂移超 ±25%，Attempt-1 另有负载 74.64%），故正式 `windowValid=true` 新基线仍未达成、§上表仍按历史参照引用；M34 参考中位数（76.85/54.5/29.65/31.25ms）不作基线（见 `11` §9）。已落盘的 `reports/m0b/`（M19）是原版 Chrome DOM 功能采样，不是 typora 基线切屏计时窗。
 
 ### 0.3 与 M14/M15 并行代码任务的契约对齐【代码实证】
 
