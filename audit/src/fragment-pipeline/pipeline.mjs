@@ -19,6 +19,7 @@ import { updateTextSlot as defaultUpdateTextSlot } from '../runtime/slots-update
 import {
   createFallbackPolicy,
   FALLBACK_REASON_CODES,
+  DEFAULT_PIN_DURATION_MS,
 } from '../fallback-policy/index.mjs';
 import {
   createDomAdapter,
@@ -43,6 +44,34 @@ const ROUTE_COUNTER = Object.freeze({
   'keyed-reconcile': 'keyedReconcileCount',
   l3: 'l3FallbackCount',
 });
+
+// Ledger contract:
+// - `totalWrites` counts requested writeHtml() calls.
+// - Execution route buckets (noopCount + textOnlyL1Count + textOnlyL2Count + emptyClearCount +
+//   slotPatchL1Count + slotPatchL2TextCount + slotPatchAttrCount + keyedReconcileCount + l3FallbackCount)
+//   count actually executed commit outcomes. `pinnedFallbackCount` is a subset info counter of L3 writes
+//   executed while pinned and must not be added a second time in the sum.
+// - In coalesce mode, queued requests whose DOM commits are merged (or superseded by a later immediate
+//   write) increment `coalescedSuppressedCount`, so the identity
+//     sum(executionBuckets) + coalescedSuppressedCount === totalWrites
+//   holds unconditionally.
+// - `htmlParseCalls` (alias `pipelineExplicitParseCalls`) counts ONLY explicit parseHtml() calls made by
+//   pipeline code itself; it does NOT count the multiple internal HTML parses/tokenizations that
+//   M63 classifyFragmentUpdate performs on every classification call.
+// - With `coalesce: true`, markup writeHtml() classifies immediately via classifyFragmentUpdate (which
+//   pre-runs planReconcile for keyed candidates, reflected in planReconcileCalls) and then flush()
+//   plans again for the final merged HTML commit.
+const EXECUTION_BUCKET_KEYS = Object.freeze([
+  'noopCount',
+  'textOnlyL1Count',
+  'textOnlyL2Count',
+  'emptyClearCount',
+  'slotPatchL1Count',
+  'slotPatchL2TextCount',
+  'slotPatchAttrCount',
+  'keyedReconcileCount',
+  'l3FallbackCount',
+]);
 
 const STAT_KEYS = Object.freeze([
   'totalWrites',
@@ -72,6 +101,8 @@ const EXTRA_STAT_KEYS = Object.freeze([
   'domCommitCount',
   'coalescedEnqueuedCount',
   'coalescedSupersededCount',
+  'coalescedSuppressedCount',
+  'committedBatchCount',
   'flushCalls',
   'circuitOpenCount',
   'unpinCount',
@@ -364,6 +395,19 @@ export function collectLiveDomSlots(rootNode, domAdapter) {
   return slots;
 }
 
+function isTextIrSlotDescriptor(slot) {
+  if (!slot) return false;
+  const kind = slot.kind || (slot.raw && (slot.raw.kind || slot.raw.type));
+  if (kind !== undefined && kind !== null) return kind === 'text';
+  return true;
+}
+
+function normalizeSlotIndexValue(v) {
+  if (typeof v === 'number' && Number.isInteger(v)) return v;
+  if (typeof v === 'string' && /^\d+$/.test(v)) return Number(v);
+  return null;
+}
+
 function resolveHostIrSlots(hostSpec, templateSpecNormalized) {
   const rawSlots = hostSpec.slots;
   const out = {};
@@ -376,6 +420,9 @@ function resolveHostIrSlots(hostSpec, templateSpecNormalized) {
         key,
         slotName,
         irSlotName: slotName,
+        expr: entry.expr !== undefined ? entry.expr : undefined,
+        slotIndex: entry.slotIndex !== undefined ? entry.slotIndex : (entry.m0Index !== undefined ? entry.m0Index : undefined),
+        kind: entry.kind || entry.type,
         handle: entry.handle,
         isFixedFrame: entry.isFixedFrame === true,
         fixedFrameWidth: entry.fixedFrameWidth,
@@ -506,45 +553,103 @@ function decorateSlotSpec(host, slot) {
   return slot;
 }
 
-function matchesIrSlotForUpdate(host, update, writeOptions) {
-  const irSlots = host.irSlots;
-  if (update.path && typeof writeOptions?.slotPathBindings === 'object' && writeOptions.slotPathBindings) {
-    const pName = writeOptions.slotPathBindings[update.path];
-    if (pName && irSlots[pName]) return decorateSlotSpec(host, irSlots[pName]);
-  }
-  const candidates = [];
-  if (update.expr !== undefined && update.expr !== null && irSlots[update.expr]) candidates.push(irSlots[update.expr]);
-  if (update.slotName !== undefined && update.slotName !== null && irSlots[update.slotName]) candidates.push(irSlots[update.slotName]);
-  if (update.name !== undefined && update.name !== null && irSlots[update.name]) candidates.push(irSlots[update.name]);
-  for (const c of candidates) if (c) return decorateSlotSpec(host, c);
-
-  // Bind by explicit DOM path registered on the IR slot descriptor.
-  if (host.domSlotTable && Array.isArray(host.domSlotTable)) {
-    for (const key of Object.keys(irSlots)) {
-      const s = irSlots[key];
-      if (!s.path) continue;
-      const entry = findTableEntryByPath(host.domSlotTable, s.path);
-      if (entry && entry.slotIndex === update.slotIndex) return decorateSlotSpec(host, s);
-    }
-  }
-
-  // Positional fallback when host registers explicit text IR slots without expr names:
-  // nth changed text slot maps to nth registered text IR slot in registration order.
-  if (update.kind === 'text') {
-    const textEntries = host.domSlotTable ? host.domSlotTable.filter((e) => e.kind === 'text') : [];
-    const ordinal = textEntries.findIndex((e) => e.slotIndex === update.slotIndex);
-    const irKeys = Object.keys(irSlots);
-    if (ordinal >= 0 && ordinal < irKeys.length) {
-      return decorateSlotSpec(host, irSlots[irKeys[ordinal]]);
-    }
-  }
+function normalizePathString(p) {
+  if (typeof p === 'string') return p;
+  if (Array.isArray(p)) return '/' + p.map(String).join('/');
   return null;
 }
 
-function findTableEntryByPath(table, path) {
-  for (const entry of table) {
-    if (entry.path === path) return entry;
+// Strict identity-based binding between a DOM text slot update and a registered IR text slot.
+// NEVER guesses across positions (no "N-th changed slot -> N-th registered key" ordinal mapping).
+function matchesIrSlotForUpdate(host, update, tableEntry, writeOptions, usedIrSlots) {
+  const irSlots = host.irSlots;
+  const isUsed = (s) => Boolean(usedIrSlots && s && usedIrSlots.has(s.key));
+  const pathOfEntry = tableEntry && tableEntry.path
+    ? tableEntry.path
+    : findPathForSlotIndex(host.domSlotTable, update.slotIndex);
+
+  const claim = (s) => {
+    if (!s || isUsed(s) || !isTextIrSlotDescriptor(s)) return null;
+    return decorateSlotSpec(host, s);
+  };
+
+  // Explicit slotPathBindings map (DOM path or slotIndex -> IR slot key) takes precedence when exact.
+  if (writeOptions && isObject(writeOptions.slotPathBindings)) {
+    const bindings = writeOptions.slotPathBindings;
+    const mapped = (pathOfEntry && bindings[pathOfEntry]) || bindings[update.slotIndex] || bindings[update.name];
+    if (mapped && irSlots[mapped]) {
+      const got = claim(irSlots[mapped]);
+      if (got) return got;
+    }
   }
+
+  // a) Explicit slotIndex (or m0Index) on IR slot config matches update.slotIndex.
+  for (const key of Object.keys(irSlots)) {
+    const s = irSlots[key];
+    if (!s || !isTextIrSlotDescriptor(s)) continue;
+    const explicitIdx = normalizeSlotIndexValue(s.slotIndex !== undefined ? s.slotIndex : (s.raw && s.raw.slotIndex));
+    if (explicitIdx !== null && explicitIdx === update.slotIndex) {
+      const got = claim(s);
+      if (got) return got;
+    }
+  }
+
+  // b) Explicit path on IR slot config matches DOM slot's structural path exactly.
+  if (pathOfEntry) {
+    for (const key of Object.keys(irSlots)) {
+      const s = irSlots[key];
+      if (!s || !s.path || !isTextIrSlotDescriptor(s)) continue;
+      if (normalizePathString(s.path) === pathOfEntry) {
+        const got = claim(s);
+        if (got) return got;
+      }
+    }
+  }
+
+  // c) Semantic binding by expr / name — only when it uniquely identifies ONE DOM slot
+  //    and maps to an IR slot explicitly carrying that expr/name (never positional).
+  const updateExpr = update.expr !== undefined && update.expr !== null && update.expr !== ''
+    ? String(update.expr)
+    : null;
+  const semanticKeys = [];
+  if (updateExpr) semanticKeys.push(updateExpr);
+  else if (update.name && !/^(text|attr|class|style):\d+$/.test(String(update.name))) semanticKeys.push(String(update.name));
+
+  for (const sem of semanticKeys) {
+    if (irSlots[sem]) {
+      const got = claim(irSlots[sem]);
+      if (got) return got;
+    }
+    const named = [];
+    for (const key of Object.keys(irSlots)) {
+      const s = irSlots[key];
+      if (!s || !isTextIrSlotDescriptor(s)) continue;
+      const sExpr = s.expr !== undefined && s.expr !== null ? String(s.expr) : null;
+      if (sExpr === sem) named.push(s);
+    }
+    if (named.length === 1) {
+      const got = claim(named[0]);
+      if (got) return got;
+    }
+  }
+
+  // d) Degenerate case allowed ONLY when BOTH the IR slot registry has exactly 1 text IR slot AND
+  //    the fragment contains exactly 1 DOM text slot, and THIS update IS that single DOM text slot.
+  const allIrKeys = Object.keys(irSlots);
+  const irTextSlots = allIrKeys.map((k) => irSlots[k]).filter((s) => s && isTextIrSlotDescriptor(s));
+  const domTextEntries = (host.domSlotTable || []).filter((e) => e.kind === 'text');
+  if (allIrKeys.length === 1 && irTextSlots.length === 1 && domTextEntries.length === 1
+    && Number.isInteger(update.slotIndex) && domTextEntries[0].slotIndex === update.slotIndex) {
+    const got = claim(irTextSlots[0]);
+    if (got) return got;
+  }
+
+  return null;
+}
+
+function findPathForSlotIndex(table, slotIndex) {
+  if (!Array.isArray(table) || !Number.isInteger(slotIndex)) return null;
+  for (const entry of table) if (entry.slotIndex === slotIndex) return entry.path || null;
   return null;
 }
 
@@ -650,6 +755,7 @@ export function createFragmentPipeline(options = {}) {
   const interceptorAdapter = {
     createTextNode: (text) => baseAdapter.createTextNode(text),
     createElement: (tag) => baseAdapter.createElement(tag),
+    childrenOf: (node) => getChildren(node),
     recordTextOnly: (el) => { markNodeDirtyLayout(el); },
     recordStructure: (el) => { markNodeDirtyLayout(el); },
     markParentDirty: (el) => { markNodeDirtyLayout(el); },
@@ -692,12 +798,45 @@ export function createFragmentPipeline(options = {}) {
   }
 
   function circuitIsPinned(host) {
-    if (host.pinned) return true;
     const policy = host.policy;
+    if (host.pinned) {
+      // Query underlying policy so pin cooldown expiry releases the sticky flag automatically.
+      if (policy && typeof policy.isPinned === 'function') {
+        try {
+          if (policy.isPinned(host.circuitKey) === false) {
+            host.pinned = false;
+            host.pinnedAt = null;
+            bump(host, 'unpinCount', 1);
+            return false;
+          }
+          return true;
+        } catch { /* fall through to time-based expiry */ }
+      }
+      if (host.tierController && host.tierHandle && typeof host.tierController.isPinned === 'function') {
+        try {
+          if (host.tierController.isPinned(host.tierHandle) === false) {
+            host.pinned = false;
+            host.pinnedAt = null;
+            bump(host, 'unpinCount', 1);
+            return false;
+          }
+          return true;
+        } catch { /* fall through */ }
+      }
+      const duration = host.pinDurationMs || options.pinDurationMs || DEFAULT_PIN_DURATION_MS;
+      if (host.pinnedAt !== null && clock() - host.pinnedAt >= duration) {
+        host.pinned = false;
+        host.pinnedAt = null;
+        bump(host, 'unpinCount', 1);
+        return false;
+      }
+      return true;
+    }
     if (policy && typeof policy.isPinned === 'function') {
       try {
         if (policy.isPinned(host.circuitKey) === true) {
           host.pinned = true;
+          if (host.pinnedAt === null) host.pinnedAt = clock();
           return true;
         }
       } catch { /* ignore custom policy errors */ }
@@ -791,20 +930,59 @@ export function createFragmentPipeline(options = {}) {
     return host.lastCommittedHtml;
   }
 
-  // L1 attempt for an IR text slot (shared by textOnly L1 and patch-slots L1).
+  // L1 contract (strict, honest):
+  // An L1 IR slot write is accepted ONLY when an actual executor ran and returned tier === 1:
+  //   1) updateTextSlot fn (injected options.updateTextSlot / slot.updateTextSlot / host.updateTextSlot)
+  //      or M20 updateTextSlot(runtime, handle, slotName, text, options) returning { tier: 1 }.
+  //   2) onTextSlotPatch(slot, patch) hook returning { tier: 1 } (or handled === true with no tier:2/3),
+  //      or literal `true`. Hook contract: returning { tier: 2 } / { tier: 3 } / false declines L1;
+  //      returning nothing/undefined WITHOUT recording an IR write is not treated as an L1 success
+  //      unless explicit `hookL1Contract: 'm77'` is opted into (M77 innerhtml-bridge treats non-declined
+  //      return as accepted; here we require explicit { tier: 1 } / handled:true / true by default).
+  // Before invoking any executor, a cheap deterministic pre-check verifies fixed-frame width when
+  // advanceProvider is available: if measured width exceeds fixedFrameWidth (+ widthTolerancePx) or
+  // line count exceeds fixedLineCount, L1 is declined without calling the hook and falls to L2.
   function attemptL1TextSlot(host, slot, text, ctx) {
     const slotRuntime = slot.runtime || host.runtime || options.runtime;
     const handle = slot.handle !== undefined ? slot.handle : (host.defaultHandle !== undefined ? host.defaultHandle : undefined);
     const irSlotName = slot.irSlotName || slot.slotName;
     const frameOpts = buildFrameOptions(slot, ctx.writeOptions || {}, host);
-    let result = null;
-    let invoked = false;
 
     const customFn = (ctx.writeOptions && typeof ctx.writeOptions.updateTextSlot === 'function' && ctx.writeOptions.updateTextSlot)
       || slot.updateTextSlotFn
       || host.updateTextSlotFn
       || (typeof options.updateTextSlot === 'function' ? options.updateTextSlot : null);
 
+    const hasRuntimeExecutor = Boolean(slotRuntime && handle !== undefined && handle !== null && irSlotName
+      && (typeof slotRuntime.updateTextSlot === 'function' || typeof defaultUpdateTextSlot === 'function'));
+    const hasHandleExecutor = Boolean(handle && typeof handle.updateTextSlot === 'function');
+    const patchHook = (ctx.writeOptions && ctx.writeOptions.onTextSlotPatch)
+      || slot.onTextSlotPatch
+      || host.onTextSlotPatch
+      || options.onTextSlotPatch;
+    const hasPatchHook = typeof patchHook === 'function';
+
+    if (!customFn && !hasRuntimeExecutor && !hasHandleExecutor && !hasPatchHook) {
+      return { accepted: false, tier: 2, result: null, reason: 'no-l1-executor-available' };
+    }
+
+    // Deterministic pre-admission width check when advanceProvider and numeric fixedFrameWidth exist.
+    const provider = frameOpts.advanceProvider
+      || (slotRuntime && slotRuntime.advanceProvider)
+      || null;
+    if (typeof provider === 'function' && typeof frameOpts.fixedFrameWidth === 'number' && Number.isFinite(frameOpts.fixedFrameWidth)) {
+      try {
+        const measured = provider(text, { hostId: host.hostId, slotName: irSlotName, handle });
+        const width = typeof measured === 'number' ? measured : (measured && typeof measured.width === 'number' ? measured.width : NaN);
+        const tol = Number.isFinite(frameOpts.widthTolerancePx) ? frameOpts.widthTolerancePx : 0;
+        if (Number.isFinite(width) && width > frameOpts.fixedFrameWidth + tol) {
+          return { accepted: false, tier: 2, result: { tier: 2, reason: 'pre-admission-width-exceeds-frame' }, reason: 'pre-admission-width-exceeds-frame' };
+        }
+      } catch { /* defer to real executor */ }
+    }
+
+    let result = null;
+    let invoked = false;
     try {
       if (customFn) {
         invoked = true;
@@ -814,14 +992,14 @@ export function createFragmentPipeline(options = {}) {
           slotName: irSlotName,
           previousText: ctx.previousText,
         });
-      } else if (slotRuntime && handle !== undefined && handle !== null && irSlotName) {
+      } else if (hasRuntimeExecutor) {
         invoked = true;
         if (typeof slotRuntime.updateTextSlot === 'function') {
           result = slotRuntime.updateTextSlot(handle, irSlotName, text, frameOpts);
         } else {
           result = defaultUpdateTextSlot(slotRuntime, handle, irSlotName, text, frameOpts);
         }
-      } else if (handle && typeof handle.updateTextSlot === 'function') {
+      } else if (hasHandleExecutor) {
         invoked = true;
         result = handle.updateTextSlot(text, frameOpts);
       }
@@ -834,26 +1012,26 @@ export function createFragmentPipeline(options = {}) {
       };
     }
 
-    if (invoked && result && typeof result === 'object') {
-      if (result.tier === 1) {
-        return { accepted: true, tier: 1, result, reason: result.reason || 'l1-ok' };
+    if (invoked) {
+      if (result && typeof result === 'object') {
+        if (result.tier === 1) {
+          return { accepted: true, tier: 1, result, reason: result.reason || 'l1-ok' };
+        }
+        return {
+          accepted: false,
+          tier: result.tier === 3 ? 3 : 2,
+          result,
+          reason: result.reason || (result.tier === 3 ? 'l1-blocked-tier3' : 'l1-declined-tier2'),
+        };
       }
-      return {
-        accepted: false,
-        tier: result.tier === 3 ? 3 : 2,
-        result,
-        reason: result.reason || (result.tier === 3 ? 'l1-blocked-tier3' : 'l1-declined-tier2'),
-      };
-    }
-    if (invoked && result === false) {
-      return { accepted: false, tier: 2, result, reason: 'l1-hook-returned-false' };
+      if (result === true) {
+        return { accepted: true, tier: 1, result: { tier: 1, reason: 'update-fn-returned-true' }, reason: 'update-fn-returned-true' };
+      }
+      // updateTextSlot fn ran but returned non-L1 -> do NOT fall through to patchHook and double-write.
+      return { accepted: false, tier: 2, result, reason: 'l1-update-fn-non-l1-return' };
     }
 
-    const patchHook = (ctx.writeOptions && ctx.writeOptions.onTextSlotPatch)
-      || slot.onTextSlotPatch
-      || host.onTextSlotPatch
-      || options.onTextSlotPatch;
-    if (typeof patchHook === 'function') {
+    if (hasPatchHook) {
       try {
         const hookOut = patchHook(slot.raw || slot, {
           kind: ctx.kind || 'text',
@@ -873,28 +1051,34 @@ export function createFragmentPipeline(options = {}) {
           kernelStepCalls: 0,
           layoutDelta: false,
         });
+        const m77Mode = writeOptionsL1Mode(host, ctx);
         const declined = hookOut === false
           || (isObject(hookOut) && (hookOut.tier === 2 || hookOut.tier === 3 || hookOut.handled === false));
-        if (!declined) {
-          return { accepted: true, tier: 1, result: hookOut || { tier: 1, reason: 'hook-ok' }, reason: 'hook-accepted' };
+        const explicitlyAccepted = hookOut === true
+          || (isObject(hookOut) && (hookOut.tier === 1 || hookOut.handled === true || hookOut.irSlotWritten === true))
+          || (m77Mode && !declined && hookOut === undefined);
+        if (explicitlyAccepted && !declined) {
+          return { accepted: true, tier: 1, result: hookOut || { tier: 1, reason: 'hook-ok' }, reason: 'hook-accepted-tier1' };
         }
         return {
           accepted: false,
           tier: isObject(hookOut) && hookOut.tier === 3 ? 3 : 2,
           result: hookOut,
-          reason: (isObject(hookOut) && hookOut.reason) || 'l1-hook-declined',
+          reason: (isObject(hookOut) && hookOut.reason) || (declined ? 'l1-hook-declined' : 'l1-hook-returned-no-tier1-proof'),
         };
       } catch (err) {
         return { accepted: false, tier: 2, result: null, reason: 'l1-hook-error:' + (err && err.message ? String(err.message) : String(err)) };
       }
     }
 
-    // When the host explicitly registered this IR text slot (handle/slotName binding) and fixed-frame
-    // admission passed, record the pipeline's IR slot value mirror update as the L1 slot write.
-    if (slot && (slot.handle !== undefined || (slot.slotName && (slot.raw || slot.isFixedFrame || slot.intrinsicWidthIsolation)))) {
-      return { accepted: true, tier: 1, result: { tier: 1, reason: 'ir-slot-value-written' }, reason: 'ir-slot-value-written' };
-    }
-    return { accepted: false, tier: 2, result: null, reason: 'l1-no-slot-binding' };
+    return { accepted: false, tier: 2, result: null, reason: 'no-l1-executor-available' };
+  }
+
+  function writeOptionsL1Mode(host, ctx) {
+    if (ctx && ctx.writeOptions && ctx.writeOptions.m77HookReturnSemantics === true) return true;
+    if (host && host.m77HookReturnSemantics === true) return true;
+    if (options.m77HookReturnSemantics === true) return true;
+    return false;
   }
 
   function notifyL2Text(host, writeOptions, slotInfo, newText, extra = {}) {
@@ -924,6 +1108,79 @@ export function createFragmentPipeline(options = {}) {
     return full;
   }
 
+  function isNodeDefaultLike(node) {
+    return Boolean(node && (Array.isArray(node._children) || Array.isArray(node.childNodes)));
+  }
+
+  function adapterIsNode(node) {
+    if (baseAdapter && baseAdapter.isTextNode) return baseAdapter.isTextNode(node);
+    return isTextNode(node);
+  }
+
+  function executeCustomAdapterTextFastPath(host, kind, text, writeOptions, candidateSlot, l1Decide) {
+    const { rootNode } = host;
+    const kidsBefore = getChildren(rootNode).filter((c) => c && c._pseudo !== true && c._pseudo !== '::before' && c._pseudo !== '::after');
+    const isTextNodeFn = baseAdapter.isTextNode ? baseAdapter.isTextNode.bind(baseAdapter) : isTextNode;
+    let domWrites = 0;
+    let l1Accepted = false;
+    let l1Result = null;
+    let l1DeclineReason = null;
+    let noop = false;
+    let textNodeOut = null;
+
+    if (kind === 'emptyClear') {
+      if (kidsBefore.length === 0) {
+        noop = true;
+      } else {
+        for (const c of kidsBefore) {
+          baseAdapter.removeChild(rootNode, c);
+          domWrites += 1;
+        }
+      }
+    } else {
+      const singleText = kidsBefore.length === 1 && isTextNodeFn(kidsBefore[0]) ? kidsBefore[0] : null;
+      const prevText = singleText ? baseAdapter.getText(singleText) : kidsBefore.map((c) => baseAdapter.getText(c) || '').join('');
+      if (singleText && prevText === text) {
+        noop = true;
+        textNodeOut = singleText;
+      } else if (singleText) {
+        const l1 = l1Decide(singleText);
+        if (l1.accepted) {
+          l1Accepted = true;
+          l1Result = l1.result;
+        }
+        l1DeclineReason = l1.reason || null;
+        if (!l1.alreadyApplied) {
+          baseAdapter.setText(singleText, text);
+          domWrites += 1;
+        }
+        textNodeOut = singleText;
+      } else {
+        for (const c of kidsBefore) {
+          baseAdapter.removeChild(rootNode, c);
+          domWrites += 1;
+        }
+        if (text !== '') {
+          const tn = baseAdapter.createTextNode(text);
+          baseAdapter.insertBefore(rootNode, tn, null);
+          domWrites += 1;
+          textNodeOut = tn;
+        }
+      }
+    }
+
+    return {
+      noop,
+      path: l1Accepted ? 'L1TextSlot' : (kind === 'emptyClear' ? 'emptyClear' : (domWrites === 0 ? 'noop' : 'L2SetText')),
+      l1Accepted,
+      l1Result,
+      l1DeclineReason,
+      domWriteCount: domWrites,
+      textNode: textNodeOut,
+      previousText: kidsBefore.map((c) => baseAdapter.getText(c) || '').join(''),
+    };
+  }
+
   function executeTextFastPath(host, desc, htmlStr, writeOptions) {
     const { rootNode } = host;
     const kind = desc.kind; // 'textOnly' | 'emptyClear'
@@ -931,76 +1188,109 @@ export function createFragmentPipeline(options = {}) {
     const slotNameOpt = writeOptions.slotName !== undefined ? writeOptions.slotName : host.defaultTextSlotName;
 
     let candidateSlot = null;
-    if (slotNameOpt !== undefined && host.irSlots[slotNameOpt]) {
+    if (slotNameOpt !== undefined && host.irSlots[slotNameOpt] && isTextIrSlotDescriptor(host.irSlots[slotNameOpt])) {
       candidateSlot = decorateSlotSpec(host, host.irSlots[slotNameOpt]);
     } else {
-      const keys = Object.keys(host.irSlots);
-      if (keys.length >= 1) candidateSlot = decorateSlotSpec(host, host.irSlots[keys[0]]);
+      const keys = Object.keys(host.irSlots).filter((k) => isTextIrSlotDescriptor(host.irSlots[k]));
+      if (keys.length === 1) candidateSlot = decorateSlotSpec(host, host.irSlots[keys[0]]);
     }
 
-    let l1Accepted = false;
-    let l1Slot = null;
-    let l1Result = null;
     let l1DeclineReason = null;
-
     const explicitL1Evaluator = writeOptions.canUseL1Text !== undefined
       ? writeOptions.canUseL1Text
       : (candidateSlot && candidateSlot.canUseL1Text !== undefined
         ? candidateSlot.canUseL1Text
         : (host.canUseL1Text !== undefined ? host.canUseL1Text : options.canUseL1Text));
 
-    const callOptions = {
-      adapter: interceptorAdapter,
-      createTextNode: (t) => baseAdapter.createTextNode(t),
-      mode: writeOptions.mode !== undefined ? writeOptions.mode : 0,
-      trustedPlainText: writeOptions.trustedPlainText === true,
-      slotName: slotNameOpt,
-      canUseL1Text: (l1Ctx) => {
-        if (kind !== 'textOnly' || text === '') return false;
-        if (explicitL1Evaluator !== undefined) {
-          if (typeof explicitL1Evaluator === 'function') {
-            const verdict = explicitL1Evaluator({ ...l1Ctx, hostId: host.hostId, slot: candidateSlot });
-            if (verdict !== true) return false;
-          } else if (explicitL1Evaluator !== true) {
-            return false;
-          }
-          return Boolean(candidateSlot || host.onTextSlotPatch || options.onTextSlotPatch || (writeOptions && writeOptions.onTextSlotPatch));
+    const canAttemptL1 = (prevRenderedText, el, textNode) => {
+      l1DeclineReason = null;
+      if (kind !== 'textOnly' || text === '') return { accepted: false, reason: null, alreadyApplied: false };
+      if (explicitL1Evaluator !== undefined && explicitL1Evaluator !== null) {
+        if (typeof explicitL1Evaluator === 'function') {
+          const verdict = explicitL1Evaluator({
+            element: el, target: el, textNode: textNode || el, node: textNode || el,
+            text, nextText: text, value: text, previousText: prevRenderedText, currentText: prevRenderedText,
+            hostId: host.hostId, slot: candidateSlot,
+          });
+          if (verdict !== true) return { accepted: false, reason: 'canUseL1Text-false', alreadyApplied: false };
+        } else if (explicitL1Evaluator !== true) {
+          return { accepted: false, reason: 'canUseL1Text-false', alreadyApplied: false };
         }
-        if (!candidateSlot) return false;
-        return isFixedFrameCandidate(candidateSlot, host, writeOptions);
-      },
-      onTextSlotPatch: (el, patch) => {
-        const targetSlot = candidateSlot || {
-          key: slotNameOpt || '__hostText',
-          slotName: slotNameOpt || '__hostText',
-          irSlotName: slotNameOpt || '__hostText',
-          raw: { name: slotNameOpt || '__hostText', type: 'text' },
-        };
-        const res = attemptL1TextSlot(host, targetSlot, patch.text, {
-          kind: 'textOnly',
-          previousText: patch.previousText,
-          element: el,
-          textNode: patch.textNode,
-          slotName: targetSlot.irSlotName,
-          writeOptions,
-        });
-        if (res.accepted) {
-          l1Accepted = true;
-          l1Slot = targetSlot;
-          l1Result = res.result;
-          targetSlot.lastText = patch.text;
-          targetSlot.lastTier = 1;
-          return { tier: 1, domUpdated: false };
-        }
-        l1DeclineReason = res.reason;
-        return { tier: 2, handled: false, reason: res.reason };
-      },
+      } else if (!candidateSlot || !isFixedFrameCandidate(candidateSlot, host, writeOptions)) {
+        return { accepted: false, reason: candidateSlot ? 'text-slot-not-fixed-frame' : 'no-fixed-frame-text-slot', alreadyApplied: false };
+      }
+
+      const targetSlot = candidateSlot || {
+        key: slotNameOpt || '__hostText',
+        slotName: slotNameOpt || '__hostText',
+        irSlotName: slotNameOpt || '__hostText',
+        raw: { name: slotNameOpt || '__hostText', type: 'text' },
+      };
+      const res = attemptL1TextSlot(host, targetSlot, text, {
+        kind: 'textOnly',
+        previousText: prevRenderedText,
+        element: el,
+        textNode,
+        slotName: targetSlot.irSlotName,
+        writeOptions,
+      });
+      if (res.accepted) {
+        candidateSlot && (candidateSlot.lastText = text);
+        targetSlot.lastText = text;
+        targetSlot.lastTier = 1;
+        host._lastL1Hit = { slot: targetSlot, result: res.result };
+        return { accepted: true, result: res.result, alreadyApplied: false };
+      }
+      host._lastL1Hit = null;
+      l1DeclineReason = res.reason || 'l1-declined';
+      return { accepted: false, reason: l1DeclineReason, alreadyApplied: false };
     };
 
-    const domBefore = baseAdapter.stats ? baseAdapter.stats.totalDomMutations : 0;
-    const fastRes = innerHTMLInterceptor(rootNode, htmlStr, undefined, callOptions);
-    const domAfter = baseAdapter.stats ? baseAdapter.stats.totalDomMutations : 0;
-    const domWrites = Math.max(fastRes.domWriteCount || 0, Math.max(0, domAfter - domBefore));
+    const prevDomWrite = baseAdapter.stats ? baseAdapter.stats.totalDomMutations : 0;
+    let fastRes;
+    let l1Hit = null;
+
+    // Use M77 interceptor only on default-style DOM nodes (with real _children array storage);
+    // for custom adapters with non-standard node storage (e.g. { kids, textVal }), execute the
+    // exact equivalent fast path strictly through baseAdapter public interface methods to avoid
+    // M77's internal _children manipulation and childNodes getter recursion.
+    if (isNodeDefaultLike(rootNode)) {
+      host._lastL1Hit = null;
+      const callOptions = {
+        adapter: interceptorAdapter,
+        createTextNode: (t) => baseAdapter.createTextNode(t),
+        mode: writeOptions.mode !== undefined ? writeOptions.mode : 0,
+        trustedPlainText: writeOptions.trustedPlainText === true,
+        slotName: slotNameOpt,
+        canUseL1Text: () => true,
+        onTextSlotPatch: (el, patch) => {
+          const r = canAttemptL1(patch.previousText, el, patch.textNode);
+          if (r.accepted) return { tier: 1, domUpdated: false };
+          return { tier: 2, handled: false, reason: r.reason || 'l1-declined' };
+        },
+      };
+      const m77Res = innerHTMLInterceptor(rootNode, htmlStr, undefined, callOptions);
+      l1Hit = host._lastL1Hit || null;
+      fastRes = {
+        noop: m77Res.noop,
+        path: m77Res.path,
+        domWriteCount: m77Res.domWriteCount || 0,
+        textNode: m77Res.textNode,
+        previousText: m77Res.previousText,
+      };
+    } else {
+      const prevTextGuess = getChildren(rootNode).map((c) => baseAdapter.getText(c) || '').join('');
+      const custom = executeCustomAdapterTextFastPath(host, kind, text, writeOptions, candidateSlot, (textNode) => {
+        const r = canAttemptL1(prevTextGuess, rootNode, textNode);
+        if (r.accepted) l1Hit = host._lastL1Hit || { slot: candidateSlot, result: r.result };
+        return r;
+      });
+      fastRes = custom;
+      if (custom.l1Accepted && !l1Hit && candidateSlot) l1Hit = { slot: candidateSlot, result: custom.l1Result };
+    }
+
+    const nextDomWrite = baseAdapter.stats ? baseAdapter.stats.totalDomMutations : 0;
+    const domWrites = Math.max(fastRes.domWriteCount || 0, Math.max(0, nextDomWrite - prevDomWrite));
 
     if (fastRes.noop) {
       bump(host, 'noopCount');
@@ -1021,6 +1311,7 @@ export function createFragmentPipeline(options = {}) {
     host.stats.domWriteCount += domWrites;
     globalStats.domWriteCount += domWrites;
     bump(host, 'domCommitCount', 1);
+    bump(host, 'committedBatchCount', 1);
     syncCommittedFromDom(host);
 
     if (kind === 'emptyClear') {
@@ -1038,16 +1329,17 @@ export function createFragmentPipeline(options = {}) {
       }, host._decisionPlanStart);
     }
 
-    if (l1Accepted || fastRes.path === 'L1TextSlot') {
+    if (l1Hit || fastRes.path === 'L1TextSlot') {
       bump(host, 'textOnlyL1Count');
       bump(host, 'l1SlotWrites');
       bump(host, 'slotTextL1Ops');
-      if (l1Slot) host.slotStates[l1Slot.slotName || l1Slot.key] = { text, lastTier: 1, lastResult: l1Result };
+      const l1Slot = l1Hit ? l1Hit.slot : candidateSlot;
+      if (l1Slot) host.slotStates[l1Slot.slotName || l1Slot.key] = { text, lastTier: 1, lastResult: l1Hit ? l1Hit.result : fastRes.l1Result };
       markNodeDirtyPaintOnly(rootNode);
       return finishDecision(host, {
         route: 'textOnly-l1',
         reasons: ['textOnly-l1-admitted'],
-        slotDetails: l1Slot ? [{ slotName: l1Slot.slotName || l1Slot.key, irSlotName: l1Slot.irSlotName, tier: 1, text, value: text, result: l1Result }] : [],
+        slotDetails: l1Slot ? [{ slotName: l1Slot.slotName || l1Slot.key, irSlotName: l1Slot.irSlotName, tier: 1, text, value: text, result: l1Hit ? l1Hit.result : fastRes.l1Result }] : [],
         noop: false,
         fastPath: true,
         kind: 'textOnly',
@@ -1073,12 +1365,12 @@ export function createFragmentPipeline(options = {}) {
       handle: candidateSlot ? candidateSlot.handle : undefined,
       source: 'textOnly',
     };
-    notifyL2Text(host, writeOptions, slotInfo, text, { l1DeclineReason, reason: l1DeclineReason || 'non-isolated-or-canUseL1Text-false' });
+    notifyL2Text(host, writeOptions, slotInfo, text, { l1DeclineReason, reason: l1DeclineReason || 'non-isolated-or-l1-unproven' });
     if (candidateSlot) host.slotStates[candidateSlot.slotName || candidateSlot.key] = { text, lastTier: 2, lastResult: { tier: 2, reason: l1DeclineReason } };
 
     return finishDecision(host, {
       route: 'textOnly-l2',
-      reasons: [l1DeclineReason || (candidateSlot ? 'text-slot-not-fixed-frame' : 'no-fixed-frame-text-slot')],
+      reasons: [l1DeclineReason || (candidateSlot ? 'text-slot-l1-not-admitted' : 'no-fixed-frame-text-slot')],
       slotDetails: [{
         slotName: slotInfo.slotName,
         irSlotName: slotInfo.irSlotName,
@@ -1109,11 +1401,17 @@ export function createFragmentPipeline(options = {}) {
     return null;
   }
 
+  function bumpCommittedBatch(host) {
+    bump(host, 'domCommitCount', 1);
+    bump(host, 'committedBatchCount', 1);
+  }
+
   function applyClassifiedPatchSlots(host, cls, writeOptions) {
     host.domSlotTable = collectLiveDomSlots(host.rootNode, baseAdapter);
     const updates = Array.isArray(cls.slotUpdates) ? cls.slotUpdates : [];
     const slotDetails = [];
     const reasons = [];
+    const usedIrSlots = new Set();
     let l1Ops = 0;
     let l2TextOps = 0;
     let attrOps = 0;
@@ -1121,7 +1419,7 @@ export function createFragmentPipeline(options = {}) {
 
     for (const u of updates) {
       const tableEntry = findTableEntryForUpdate(host.domSlotTable, u);
-      const irSlot = matchesIrSlotForUpdate(host, u, writeOptions);
+      const irSlot = matchesIrSlotForUpdate(host, u, tableEntry, writeOptions, usedIrSlots);
 
       if (u.kind === 'text') {
         const newText = String(u.value == null ? '' : u.value);
@@ -1165,6 +1463,7 @@ export function createFragmentPipeline(options = {}) {
         }
 
         if (l1Done) {
+          if (irSlot) usedIrSlots.add(irSlot.key);
           l1Ops += 1;
           bump(host, 'l1SlotWrites');
           bump(host, 'slotTextL1Ops');
@@ -1192,6 +1491,7 @@ export function createFragmentPipeline(options = {}) {
         }
 
         // L2 local text path: in-place text node update, no HTML skeleton change, no planReconcile.
+        if (irSlot) usedIrSlots.add(irSlot.key);
         l2TextOps += 1;
         bump(host, 'slotTextL2Ops');
         recordL2Delta(host, writeOptions, { reason: 'slot-l2-text', slotIndex: u.slotIndex });
@@ -1238,7 +1538,10 @@ export function createFragmentPipeline(options = {}) {
         if (attrName === 'style' && !equivalent) {
           equivalent = styleMapsEqual(parseInlineStyle(curVal || ''), parseInlineStyle(nextVal));
         } else if (attrName === 'class' && !equivalent) {
-          equivalent = String(curVal || '').split(/\s+/).filter(Boolean).sort().join(' ') === nextVal.split(/\s+/).filter(Boolean).sort().join(' ');
+          // Compare ordered class token sequences so `class="a b"` -> `class="b a"` is applied.
+          const curTokens = String(curVal || '').split(/[\t\n\f\r ]+/).filter(Boolean).join(' ');
+          const nextTokens = String(nextVal || '').split(/[\t\n\f\r ]+/).filter(Boolean).join(' ');
+          equivalent = curTokens === nextTokens && (nextTokens !== '' || !node._classAttrPresent);
         }
         if (!equivalent) {
           if (baseAdapter.setAttribute) {
@@ -1278,25 +1581,36 @@ export function createFragmentPipeline(options = {}) {
       }
     }
 
-    host.stats.domWriteCount += totalDomWrites;
-    globalStats.domWriteCount += totalDomWrites;
-    bump(host, 'domCommitCount', 1);
+    // If M63 emitted empty/no-op slot updates (e.g. class="a b" -> class="b a" unordered class set),
+    // verify canonical DOM equality against target parseHtml(newHtml) and apply precise attribute
+    // corrections (never silently report noop while DOM differs from target).
+    if (l1Ops === 0 && l2TextOps === 0 && attrOps === 0) {
+      const targetParsed = parseHtmlTracked(cls.newHtml, host);
+      const targetCanonical = toCanonicalRootFromParse(targetParsed);
+      const curCanonical = toCanonicalRootFromSnapshot(baseAdapter.snapshot(host.rootNode));
+      if (!treesDeepEqual(curCanonical, targetCanonical)) {
+        applyNonStructuralCanonicalFixes(host, targetCanonical.children, (fn) => {
+          fn();
+          attrOps += 1;
+        });
+        reasons.push('canonical-attribute-order-or-serialization-alignment');
+      }
+    }
+
+    host.stats.domWriteCount += totalDomWrites + attrOps;
+    globalStats.domWriteCount += totalDomWrites + attrOps;
     syncCommittedFromDom(host);
 
     let route;
-    if (slotDetails.length === 0) {
+    if (slotDetails.length === 0 && attrOps === 0 && l1Ops === 0 && l2TextOps === 0) {
       route = 'noop';
-      bump(host, 'noopCount');
       reasons.push('slot-updates-empty');
     } else if (l2TextOps > 0) {
       route = 'slot-l2-text';
-      bump(host, 'slotPatchL2TextCount');
     } else if (l1Ops > 0) {
       route = 'slot-l1';
-      bump(host, 'slotPatchL1Count');
     } else {
       route = 'slot-attr';
-      bump(host, 'slotPatchAttrCount');
     }
 
     reasons.unshift(cls.skeletonKey ? 'same-skeleton:' + cls.skeletonKey : 'same-skeleton');
@@ -1307,10 +1621,163 @@ export function createFragmentPipeline(options = {}) {
       noop: route === 'noop',
       action: cls.action,
       skeletonKey: cls.skeletonKey,
-      domWriteCount: totalDomWrites,
+      domWriteCount: totalDomWrites + attrOps,
       kernelStepCalls: 0,
       counts: { l1Ops, l2TextOps, attrOps },
     }, host._decisionPlanStart);
+  }
+
+  // Precisely align non-structural attributes (class token order, inline style, attributes) on
+  // existing elements with identical tree structure. Never changes element identities.
+  function applyNonStructuralCanonicalFixes(host, targetChildren, countFn) {
+    const dom = baseAdapter;
+    const getKids = (n) => getChildren(n);
+    const visit = (parentNode, tKids) => {
+      const kids = getKids(parentNode);
+      const n = Math.min(kids.length, tKids.length);
+      for (let i = 0; i < n; i += 1) {
+        const node = kids[i];
+        const t = tKids[i];
+        if (!node || !t || t.type === 'text') continue;
+        const tag = String(node.tagName || '').toLowerCase();
+        if (tag !== t.tag) continue;
+        const targetCls = (t.classes || []).join(' ');
+        const curCls = node._classes instanceof Set
+          ? Array.from(node._classes).join(' ')
+          : String(dom.getAttribute(node, 'class') || '');
+        if (curCls !== targetCls) {
+          countFn(() => {
+            if (targetCls === '' && !(t.attrs && t.attrs.class !== undefined)) dom.removeAttribute(node, 'class');
+            else dom.setAttribute(node, 'class', targetCls);
+          });
+        }
+        for (const k of Object.keys(t.attrs || {})) {
+          if (dom.getAttribute(node, k) !== t.attrs[k]) {
+            countFn(() => dom.setAttribute(node, k, t.attrs[k]));
+          }
+        }
+        const targetStyle = styleMapToText(t.style || {});
+        const curStyle = styleMapToText(parseInlineStyle(String(dom.getAttribute(node, 'style') || '')));
+        if (targetStyle !== '' && curStyle !== targetStyle) {
+          countFn(() => dom.setAttribute(node, 'style', targetStyle));
+        }
+        visit(node, t.children || []);
+      }
+    };
+    visit(host.rootNode, targetChildren);
+  }
+
+  // When elements carry data-key attributes and patch-slots would overwrite data-key values,
+  // route through real planReconcile with the host's fragment item template so removed keys
+  // are detached and surviving keys preserve their exact DOM node references.
+  function detectDataKeyChange(host, cls) {
+    const updates = Array.isArray(cls.slotUpdates) ? cls.slotUpdates : [];
+    return updates.some((u) => u.kind === 'attr' && u.attrName === 'data-key');
+  }
+
+  function matchPartsAgainstString(parts, value) {
+    const s = String(value == null ? '' : value);
+    const out = {};
+    let cursor = 0;
+    for (let i = 0; i < (parts || []).length; i += 1) {
+      const p = parts[i];
+      if (p.type === 'static') {
+        const v = String(p.value);
+        if (!v) continue;
+        const idx = s.indexOf(v, cursor);
+        if (idx === -1) return null;
+        cursor = idx + v.length;
+      } else if (p.type === 'slot') {
+        let nextStatic = '';
+        for (let j = i + 1; j < parts.length; j += 1) {
+          if (parts[j].type === 'static' && parts[j].value) { nextStatic = parts[j].value; break; }
+        }
+        const end = nextStatic ? s.indexOf(nextStatic, cursor) : s.length;
+        out[p.expr] = s.slice(cursor, end === -1 ? s.length : end);
+        cursor = end === -1 ? s.length : end;
+      }
+    }
+    return out;
+  }
+
+  function collectItemDataFromVNode(itemPlanNode, elNode, out) {
+    if (!itemPlanNode || !elNode) return false;
+    if (itemPlanNode.type === 'text' && elNode.type === 'text') {
+      const got = matchPartsAgainstString(itemPlanNode.parts, elNode.text);
+      if (!got) return false;
+      Object.assign(out, got);
+      return true;
+    }
+    if (itemPlanNode.type !== 'element' || elNode.type !== 'element') return false;
+    if (itemPlanNode.tag !== elNode.tag) return false;
+    for (const a of itemPlanNode.attrs || []) {
+      const v = elNode.attrs && elNode.attrs[a.name] !== undefined ? elNode.attrs[a.name] : '';
+      const got = matchPartsAgainstString(a.parts, v);
+      if (!got) return false;
+      Object.assign(out, got);
+    }
+    if (itemPlanNode.classParts) {
+      const got = matchPartsAgainstString(itemPlanNode.classParts, (elNode.classes || []).join(' '));
+      if (!got) return false;
+      Object.assign(out, got);
+    }
+    const pk = itemPlanNode.children || [];
+    const ck = elNode.children || [];
+    if (pk.length !== ck.length) return false;
+    for (let i = 0; i < pk.length; i += 1) {
+      if (!collectItemDataFromVNode(pk[i], ck[i], out)) return false;
+    }
+    return true;
+  }
+
+  function tryPlanFragmentItemKeyed(host, newHtml, writeOptions, oldHtml) {
+    const tpl = host.templateNorm.parsed;
+    if (!tpl || !tpl.fragments || !tpl.root || tpl.fastEligible !== true) return null;
+    const exprs = Object.keys(tpl.fragments);
+    if (exprs.length !== 1) return null;
+    const expr = exprs[0];
+    const spec = tpl.fragments[expr];
+    if (!spec || !spec.itemRoot) return null;
+
+    let targetParsed;
+    try { targetParsed = parseHtmlTracked(newHtml, host); } catch { return null; }
+    // Locate item elements in target: direct children of the single top-level element matching fragment parent.
+    const topElements = (targetParsed.children || []).filter((n) => n.type === 'element');
+    let containerKids = null;
+    if (topElements.length === 1) {
+      containerKids = (topElements[0].children || []).filter((n) => n.type === 'element');
+    } else {
+      containerKids = topElements;
+    }
+    if (!containerKids || containerKids.some((el) => el.tag !== spec.itemRoot.tag)) return null;
+    const itemsData = [];
+    for (const el of containerKids) {
+      const data = {};
+      if (!collectItemDataFromVNode(spec.itemRoot, el, data)) return null;
+      itemsData.push(data);
+    }
+    const liveVirtual = virtualTreeFromDom(host.rootNode, baseAdapter);
+    const oldTree = {
+      type: 'root', id: 'root', tag: '#root',
+      shapeKey: tpl.componentShapeKey, componentShapeKey: tpl.componentShapeKey, tagShapeKey: tpl.tagShapeKey, templateKey: tpl.templateKey,
+      children: liveVirtual.children,
+    };
+    let plan;
+    try {
+      plan = runTrackedPlanReconcile(host, oldTree, tpl, { [expr]: itemsData }, writeOptions && writeOptions.planReconcileOptions);
+    } catch { return null; }
+    if (!plan || plan.fullReplace !== false || !Array.isArray(plan.ops) || !plan.tree) return null;
+    return {
+      action: 'keyed-reconcile',
+      newHtml,
+      ops: plan.ops,
+      tree: plan.tree,
+      plan,
+      childrenPlan: { template: tpl, oldTree, slotData: { [expr]: itemsData }, tree: plan.tree, plan },
+      bridgeAdapted: true,
+      dataKeyIdentity: true,
+      baseHtml: oldHtml,
+    };
   }
 
   function runTrackedPlanReconcile(host, oldTree, template, slotData, planOptions) {
@@ -1345,42 +1812,19 @@ export function createFragmentPipeline(options = {}) {
       });
     }
 
-    // Verify terminal DOM equivalence with parseHtml(newHtml); close whitespace gaps via a second
-    // incremental planReconcile pass (still never full innerHTML replace).
+    // Strictly verify the actual DOM tree produced by planner ops equals parseHtml(newHtml).
+    // If it diverges, fall back honestly to L3 (never rewrite attributes positionally to fake keyed success).
     const targetParsed = parseHtmlTracked(cls.newHtml, host);
     const targetCanonical = toCanonicalRootFromParse(targetParsed);
-    let currentCanonical = toCanonicalRootFromSnapshot(baseAdapter.snapshot(rootNode));
-    let phase2OpsApplied = [];
+    const currentCanonical = toCanonicalRootFromSnapshot(baseAdapter.snapshot(rootNode));
     if (!treesDeepEqual(currentCanonical, targetCanonical)) {
-      const exact = buildExactSlotTemplate(targetParsed);
-      if (exact.parsedTemplate && exact.parsedTemplate.fastEligible) {
-        const liveVirtual = virtualTreeFromDom(rootNode, baseAdapter);
-        const oldTree2 = {
-          type: 'root',
-          id: 'root',
-          tag: '#root',
-          shapeKey: exact.parsedTemplate.componentShapeKey,
-          componentShapeKey: exact.parsedTemplate.componentShapeKey,
-          tagShapeKey: exact.parsedTemplate.tagShapeKey,
-          templateKey: exact.parsedTemplate.templateKey,
-          children: liveVirtual.children,
-        };
-        let plan2 = null;
-        try {
-          plan2 = runTrackedPlanReconcile(host, oldTree2, exact.parsedTemplate, exact.slotData, writeOptions.planReconcileOptions);
-        } catch {
-          plan2 = null;
-        }
-        if (plan2 && plan2.fullReplace === false && Array.isArray(plan2.ops)) {
-          const r2 = applyPlanOps(baseAdapter, rootNode, plan2.ops, { oldTree: oldTree2, tree: plan2.tree });
-          if (r2.applied) phase2OpsApplied = r2.appliedOps || [];
-        }
-      }
-      currentCanonical = toCanonicalRootFromSnapshot(baseAdapter.snapshot(rootNode));
-      if (!treesDeepEqual(currentCanonical, targetCanonical)) {
-        convergeDomToCanonical(baseAdapter, rootNode, targetCanonical.children);
-      }
+      return runL3Path(host, cls.newHtml, writeOptions, {
+        reason: 'keyed-terminal-tree-mismatch',
+        reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
+        extraReasons: ['planner-ops-did-not-reach-target-dom-fell-back-l3'],
+      });
     }
+    const phase2OpsApplied = [];
 
     const l2Fn = (writeOptions && writeOptions.onL2StructuralChange) || host.onL2StructuralChange || options.onL2StructuralChange;
     if (typeof l2Fn === 'function') {
@@ -1413,8 +1857,8 @@ export function createFragmentPipeline(options = {}) {
 
     bump(host, 'keyedReconcileCount');
     recordL2Delta(host, writeOptions, { reason: 'keyed-reconcile', route: 'keyed-reconcile' });
-    bump(host, 'domCommitCount');
-    const nonReuseCount = (cls.ops || []).filter((o) => o && o.op !== 'reuse' && o.op !== 'noop').length + phase2OpsApplied.length;
+    bumpCommittedBatch(host);
+    const nonReuseCount = (cls.ops || []).filter((o) => o && o.op !== 'reuse' && o.op !== 'noop').length;
     host.stats.domWriteCount += nonReuseCount;
     globalStats.domWriteCount += nonReuseCount;
     host.slotMappingNeedsRefresh = true;
@@ -1452,62 +1896,6 @@ export function createFragmentPipeline(options = {}) {
     }, host._decisionPlanStart);
   }
 
-  function convergeDomToCanonical(adapter, parentNode, targetChildren) {
-    for (let i = 0; i < targetChildren.length; i += 1) {
-      const t = targetChildren[i];
-      const current = getChildren(parentNode)[i] || null;
-      const currentIsText = current && (isTextNode(current) || (adapter.isTextNode && adapter.isTextNode(current)));
-      const targetIsText = t.type === 'text';
-      if (!current || currentIsText !== targetIsText || (!targetIsText && String(current.tagName || '').toLowerCase() !== t.tag)) {
-        const fresh = materializeCanonicalNode(adapter, t);
-        adapter.insertBefore(parentNode, fresh, current || null);
-        if (current) adapter.removeChild(parentNode, current);
-        continue;
-      }
-      if (targetIsText) {
-        if (adapter.getText(current) !== t.text) adapter.setText(current, t.text);
-      } else {
-        syncElementAttrsToCanonical(adapter, current, t);
-        convergeDomToCanonical(adapter, current, t.children || []);
-      }
-    }
-    const after = getChildren(parentNode);
-    for (let i = after.length - 1; i >= targetChildren.length; i -= 1) {
-      adapter.removeChild(parentNode, after[i]);
-    }
-  }
-
-  function materializeCanonicalNode(adapter, t) {
-    if (t.type === 'text') return adapter.createTextNode(t.text);
-    const el = adapter.createElement(t.tag);
-    syncElementAttrsToCanonical(adapter, el, t);
-    for (const c of t.children || []) adapter.insertBefore(el, materializeCanonicalNode(adapter, c), null);
-    return el;
-  }
-
-  function syncElementAttrsToCanonical(adapter, el, t) {
-    const curAttrs = el.attrs || {};
-    for (const k of Object.keys(curAttrs)) {
-      if (k === 'class' || k === 'style') continue;
-      if (!t.attrs || !Object.prototype.hasOwnProperty.call(t.attrs, k)) adapter.removeAttribute(el, k);
-    }
-    for (const k of Object.keys(t.attrs || {})) {
-      if (adapter.getAttribute(el, k) !== t.attrs[k]) adapter.setAttribute(el, k, t.attrs[k]);
-    }
-    const targetCls = (t.classes || []).join(' ');
-    const curClsArr = el._classes instanceof Set
-      ? Array.from(el._classes)
-      : String(adapter.getAttribute(el, 'class') || '').split(/\s+/).filter(Boolean);
-    const curCls = curClsArr.join(' ');
-    if (targetCls !== curCls) {
-      if (targetCls === '') adapter.removeAttribute(el, 'class');
-      else adapter.setAttribute(el, 'class', targetCls);
-    }
-    const targetStyleText = styleMapToText(t.style || {});
-    if (targetStyleText !== '') adapter.setAttribute(el, 'style', targetStyleText);
-    else if (el._styleAttrPresent || (el.style && el.style._values && Object.keys(el.style._values).length > 0)) adapter.removeAttribute(el, 'style');
-  }
-
   function runL3Path(host, newHtml, writeOptions, meta) {
     const { rootNode } = host;
     const wasPinned = Boolean(meta.pinned);
@@ -1517,7 +1905,7 @@ export function createFragmentPipeline(options = {}) {
     baseAdapter.setInnerHTML(rootNode, newHtml);
     bump(host, 'l3FallbackCount');
     bump(host, 'innerHtmlFullWrites');
-    bump(host, 'domCommitCount');
+    bumpCommittedBatch(host);
     bump(host, 'domWriteCount');
     if (wasPinned) {
       bump(host, 'pinnedFallbackCount');
@@ -1657,7 +2045,17 @@ export function createFragmentPipeline(options = {}) {
 
   function executeMarkupImmediate(host, cls, writeOptions, oldHtml) {
     if (cls.action === 'noop') {
+      const curCanonical = toCanonicalRootFromSnapshot(baseAdapter.snapshot(host.rootNode));
+      let targetCanonical = curCanonical;
+      if (cls.newHtml !== host.lastCommittedHtml) {
+        const targetParsed = parseHtmlTracked(cls.newHtml, host);
+        targetCanonical = toCanonicalRootFromParse(targetParsed);
+      }
+      if (!treesDeepEqual(curCanonical, targetCanonical)) {
+        return executeReconcileOrL3ForMarkup(host, cls.newHtml, writeOptions, 'classifier-noop-but-dom-differs');
+      }
       bump(host, 'noopCount');
+      bumpCommittedBatch(host);
       syncCommittedFromDom(host);
       return finishDecision(host, {
         route: 'noop',
@@ -1670,8 +2068,22 @@ export function createFragmentPipeline(options = {}) {
       }, host._decisionPlanStart);
     }
     if (cls.action === 'patch-slots') {
+      if (detectDataKeyChange(host, cls)) {
+        const keyed = tryPlanFragmentItemKeyed(host, cls.newHtml, writeOptions, oldHtml);
+        if (keyed) return executeKeyedReconcile(host, keyed, writeOptions, oldHtml);
+      }
       const d = applyClassifiedPatchSlots(host, cls, writeOptions);
       if (typeof writeOptions.onClassified === 'function') callSafe(writeOptions.onClassified, [cls, d]);
+      // Verify the applied slot patch actually converged DOM to target; if not, reconcile honestly.
+      const targetParsed = parseHtmlTracked(cls.newHtml, host);
+      const targetCanonical = toCanonicalRootFromParse(targetParsed);
+      const curCanonical = toCanonicalRootFromSnapshot(baseAdapter.snapshot(host.rootNode));
+      if (!treesDeepEqual(curCanonical, targetCanonical)) {
+        return executeReconcileOrL3ForMarkup(host, cls.newHtml, writeOptions, 'patch-slots-did-not-reach-target');
+      }
+      bumpCommittedBatch(host);
+      const counterKey = d.route === 'noop' ? 'noopCount' : (ROUTE_COUNTER[d.route] || 'slotPatchAttrCount');
+      bump(host, counterKey, 1);
       return d;
     }
     if (cls.action === 'keyed-reconcile') {
@@ -1684,13 +2096,60 @@ export function createFragmentPipeline(options = {}) {
     });
   }
 
+  // Fallback when cached oldHtml / classifier patch-slots is stale relative to live DOM:
+  // plan from the LIVE DOM's virtual tree via planReconcile, or L3 if planner cannot reconcile.
+  function executeReconcileOrL3ForMarkup(host, targetHtml, writeOptions, reasonHint) {
+    let targetParsed = null;
+    try {
+      targetParsed = parseHtmlTracked(targetHtml, host);
+    } catch {
+      targetParsed = null;
+    }
+    if (targetParsed) {
+      try {
+        const exact = buildExactSlotTemplate(targetParsed);
+        if (exact.parsedTemplate && exact.parsedTemplate.fastEligible) {
+          const liveVirtual = virtualTreeFromDom(host.rootNode, baseAdapter);
+          const oldTreeLive = {
+            type: 'root',
+            id: 'root',
+            tag: '#root',
+            shapeKey: exact.parsedTemplate.componentShapeKey,
+            componentShapeKey: exact.parsedTemplate.componentShapeKey,
+            tagShapeKey: exact.parsedTemplate.tagShapeKey,
+            templateKey: exact.parsedTemplate.templateKey,
+            children: liveVirtual.children,
+          };
+          const plan = runTrackedPlanReconcile(host, oldTreeLive, exact.parsedTemplate, exact.slotData, writeOptions && writeOptions.planReconcileOptions);
+          if (plan && plan.fullReplace === false && Array.isArray(plan.ops) && plan.tree) {
+            const adapted = {
+              action: 'keyed-reconcile',
+              newHtml: targetHtml,
+              ops: plan.ops,
+              tree: plan.tree,
+              plan,
+              childrenPlan: { oldTree: oldTreeLive, tree: plan.tree, plan },
+              bridgeAdapted: true,
+            };
+            return executeKeyedReconcile(host, adapted, writeOptions || {}, host.lastCommittedHtml);
+          }
+        }
+      } catch { /* fall through to honest L3 */ }
+    }
+    return runL3Path(host, targetHtml, writeOptions || {}, {
+      reason: reasonHint || 'stale-dom-reconcile-fallback',
+      reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
+      extraReasons: ['live-dom-snapshot-diverged-from-cached-baseline'],
+    });
+  }
+
   function commitCoalescedHtmlToDom(host, targetHtml, lastWriteOptions) {
     host._decisionPlanStart = host.stats.planReconcileCalls;
     const wOpts = lastWriteOptions || {};
-    // Preserve semantic equivalence check against DOM state:
     const currentDomHtml = serializeDomChildren(host.rootNode, baseAdapter);
-    if (currentDomHtml === targetHtml || host.lastCommittedHtml === targetHtml) {
+    if (currentDomHtml === targetHtml) {
       bump(host, 'noopCount');
+      bumpCommittedBatch(host);
       syncCommittedFromDom(host);
       return finishDecision(host, {
         route: 'noop',
@@ -1703,7 +2162,7 @@ export function createFragmentPipeline(options = {}) {
         coalescedCommit: true,
       }, host._decisionPlanStart);
     }
-    const oldHtml = host.lastCommittedHtml;
+    const oldHtml = currentDomHtml;
     const cls = classifyMarkupForHost(host, oldHtml, targetHtml, wOpts);
     const d = executeMarkupImmediate(host, cls, wOpts, oldHtml);
     d.coalescedCommit = true;
@@ -1789,8 +2248,12 @@ export function createFragmentPipeline(options = {}) {
       slotMappingNeedsRefresh: false,
       lastDecision: null,
       lastDecisionHistory: [],
+      m77HookReturnSemantics: hostSpec.m77HookReturnSemantics,
       _decisionPlanStart: 0,
       _pendingWriteOptions: null,
+      _pendingQueueWriteCount: 0,
+      _lastL1Hit: null,
+      pinDurationMs: hostSpec.pinDurationMs !== undefined ? hostSpec.pinDurationMs : options.pinDurationMs,
     };
 
     for (const key of Object.keys(irSlots)) {
@@ -1820,10 +2283,26 @@ export function createFragmentPipeline(options = {}) {
     };
   }
 
-  function isSemanticallySameAsDom(host, htmlStr) {
-    if (host.lastRequestedHtml !== undefined && htmlStr === host.lastRequestedHtml) return true;
-    if (htmlStr === host.lastCommittedHtml) return true;
-    return false;
+  function isLiveDomAtLastCommit(host) {
+    // Cheap serialized DOM comparison against last pipeline-committed snapshot (no parseHtml).
+    return serializeDomChildren(host.rootNode, baseAdapter) === host.lastCommittedHtml;
+  }
+
+  function supersedePendingQueueForHost(host, reason) {
+    // Discards uncommitted queued requests that a newer immediate write supersedes.
+    // Keeps accounting exact: every discarded request adds 1 to coalescedSuppressedCount
+    // (and legacy alias coalescedSupersededCount) so sum(executionBuckets) + coalescedSuppressedCount === totalWrites.
+    const hadPending = commitQueue.hasPending(host.hostId);
+    const pendingRequests = hadPending ? Math.max(1, host._pendingQueueWriteCount || 1) : 0;
+    if (hadPending) {
+      commitQueue.clear(host.hostId);
+      host._pendingWriteOptions = null;
+      host._pendingQueueWriteCount = 0;
+      bump(host, 'coalescedSuppressedCount', pendingRequests);
+      bump(host, 'coalescedSupersededCount', pendingRequests);
+      void reason;
+    }
+    return pendingRequests;
   }
 
   function writeHtml(hostId, html, writeOptions = {}) {
@@ -1836,8 +2315,12 @@ export function createFragmentPipeline(options = {}) {
     const strHtml = normalizeHtmlInput(html);
     const desc = describeInnerHTMLInput(html, wOpts.slotData, wOpts);
 
+    const isCoalesced = wOpts.coalesce !== undefined
+      ? wOpts.coalesce === true
+      : (wOpts.immediate === true ? false : (options.coalesce === true || options.deferCommit === true));
+
     if (pinned) {
-      if (commitQueue.hasPending(hostId)) commitQueue.flush(hostId);
+      if (commitQueue.hasPending(hostId)) supersedePendingQueueForHost(host, 'pinned-immediate');
       syncCommittedFromDom(host);
       const d = runL3Path(host, strHtml, wOpts, {
         reason: 'circuit-open-pinned',
@@ -1850,24 +2333,28 @@ export function createFragmentPipeline(options = {}) {
     }
 
     if (desc.handled === true && (desc.kind === 'textOnly' || desc.kind === 'emptyClear')) {
-      if (commitQueue.hasPending(hostId)) commitQueue.flush(hostId);
+      if (commitQueue.hasPending(hostId)) supersedePendingQueueForHost(host, 'fast-path-supersedes-pending');
       const d = executeTextFastPath(host, desc, strHtml, wOpts);
       host.lastRequestedHtml = strHtml;
       d.lastCommittedHtml = host.lastCommittedHtml;
       return d;
     }
 
-    const isCoalesced = wOpts.coalesce !== undefined
-      ? wOpts.coalesce === true
-      : (wOpts.immediate === true ? false : (options.coalesce === true || options.deferCommit === true));
-
     if (isCoalesced) {
       // Classify immediately for observability, defer DOM mutation to commitQueue flush.
-      const classifyBase = commitQueue.hasPending(hostId) ? host.lastRequestedHtml : host.lastCommittedHtml;
+      const liveClean = isLiveDomAtLastCommit(host);
+      const classifyBase = commitQueue.hasPending(hostId)
+        ? host.lastRequestedHtml
+        : (liveClean ? host.lastCommittedHtml : serializeDomChildren(host.rootNode, baseAdapter));
       const cls = classifyMarkupForHost(host, classifyBase, strHtml, wOpts);
+      // Account requests superseded in queue BEFORE enqueueing new one:
+      // commitQueue.enqueue internally merges same-host pending entries into 1 descriptor; each
+      // previously pending request that will not get its own commit execution is superseded.
+      const pendingBefore = commitQueue.hasPending(hostId) ? (host._pendingQueueWriteCount || 0) : 0;
       host.lastRequestedHtml = strHtml;
       host._pendingWriteOptions = wOpts;
       commitQueue.enqueue(hostId, { html: strHtml });
+      host._pendingQueueWriteCount = pendingBefore + 1;
       bump(host, 'coalescedEnqueuedCount');
 
       const route = cls.action === 'patch-slots'
@@ -1885,9 +2372,15 @@ export function createFragmentPipeline(options = {}) {
       }, host._decisionPlanStart);
     }
 
-    // Immediate markup write.
-    if (isSemanticallySameAsDom(host, strHtml)) {
+    // Immediate markup write: supersede any queued coalesced pending requests FIRST so a stale
+    // pending write can never overwrite this newer immediate write on a later barrier()/flush().
+    if (commitQueue.hasPending(hostId)) supersedePendingQueueForHost(host, 'immediate-supersedes-pending');
+
+    const liveHtml = serializeDomChildren(host.rootNode, baseAdapter);
+    const liveClean = liveHtml === host.lastCommittedHtml;
+    if (liveClean && ((host.lastRequestedHtml !== undefined && strHtml === host.lastRequestedHtml) || strHtml === host.lastCommittedHtml)) {
       bump(host, 'noopCount');
+      bumpCommittedBatch(host);
       syncCommittedFromDom(host, strHtml);
       return finishDecision(host, {
         route: 'noop',
@@ -1900,9 +2393,21 @@ export function createFragmentPipeline(options = {}) {
       }, host._decisionPlanStart);
     }
 
-    const oldHtml = host.lastCommittedHtml;
-    const cls = classifyMarkupForHost(host, oldHtml, strHtml, wOpts);
-    const decision = executeMarkupImmediate(host, cls, wOpts, oldHtml);
+    const baselineHtml = liveClean ? host.lastCommittedHtml : liveHtml;
+    let cls = classifyMarkupForHost(host, baselineHtml, strHtml, wOpts);
+    if (!liveClean && cls.action === 'patch-slots') {
+      // Live DOM was externally mutated relative to last committed baseline; do not blind-patch slots
+      // using a cached oldHtml diff — reconcile from the live DOM instead.
+      return (() => {
+        const d = executeReconcileOrL3ForMarkup(host, strHtml, wOpts, 'external-dom-mutation-bypassed-patch-slots');
+        host.lastRequestedHtml = strHtml;
+        d.lastCommittedHtml = host.lastCommittedHtml;
+        d.lastRequestedHtml = strHtml;
+        return d;
+      })();
+    }
+
+    const decision = executeMarkupImmediate(host, cls, wOpts, baselineHtml);
     host.lastRequestedHtml = strHtml;
     decision.lastCommittedHtml = host.lastCommittedHtml;
     decision.lastRequestedHtml = strHtml;
@@ -1918,11 +2423,17 @@ export function createFragmentPipeline(options = {}) {
       bump(host, 'flushCalls', 1);
       bumpGlobalOnly('flushCalls', 1);
       if (pendingCount > 0) {
-        bump(host, 'coalescedSupersededCount', Math.max(0, pendingCount - 1));
         host._decisionPlanStart = host.stats.planReconcileCalls;
+        const queuedRequests = Math.max(1, host._pendingQueueWriteCount || 1);
+        // Superseded coalesced requests = queuedRequests - 1 (the remaining 1 is executed by flushFn).
+        if (queuedRequests > 1) {
+          bump(host, 'coalescedSuppressedCount', queuedRequests - 1);
+          bump(host, 'coalescedSupersededCount', queuedRequests - 1);
+        }
         commitQueue.flush(hostId);
-        host.lastCommittedHtml = serializeDomChildren(host.rootNode, baseAdapter);
-        host.lastRequestedHtml = host.lastCommittedHtml;
+        host._pendingWriteOptions = null;
+        host._pendingQueueWriteCount = 0;
+        syncCommittedFromDom(host);
       }
       return {
         flushedHosts: pendingCount > 0 ? 1 : 0,
@@ -1942,7 +2453,13 @@ export function createFragmentPipeline(options = {}) {
     commitQueue.flush();
     for (const item of pendingHosts) {
       bump(item.h, 'flushCalls', 1);
-      bump(item.h, 'coalescedSupersededCount', Math.max(0, item.count - 1));
+      const queuedRequests = Math.max(1, item.h._pendingQueueWriteCount || 1);
+      if (queuedRequests > 1) {
+        bump(item.h, 'coalescedSuppressedCount', queuedRequests - 1);
+        bump(item.h, 'coalescedSupersededCount', queuedRequests - 1);
+      }
+      item.h._pendingWriteOptions = null;
+      item.h._pendingQueueWriteCount = 0;
       syncCommittedFromDom(item.h);
     }
     return {
@@ -1956,7 +2473,8 @@ export function createFragmentPipeline(options = {}) {
     const host = requireHost(hostId);
     const vis = visible !== false;
     if (commitQueue.hasPending(hostId)) flush(hostId);
-    const unpinned = circuitUnpin(host);
+    // Only going offscreen (visible === false) releases the L3 circuit pin.
+    const unpinned = vis === false ? circuitUnpin(host) : false;
     host.visible = vis;
     return { hostId, visible: vis, unpinned, pinned: host.pinned };
   }
@@ -1972,11 +2490,22 @@ export function createFragmentPipeline(options = {}) {
     return true;
   }
 
+  function decorateStatsObject(raw) {
+    const out = { ...raw };
+    out.pipelineExplicitParseCalls = raw.htmlParseCalls;
+    let sumBuckets = 0;
+    for (const k of EXECUTION_BUCKET_KEYS) sumBuckets += raw[k] || 0;
+    out.executionBucketSum = sumBuckets;
+    out.coalescedQueuedWrites = raw.coalescedEnqueuedCount;
+    out.ledgerBalanced = (sumBuckets + (raw.coalescedSuppressedCount || 0)) === raw.totalWrites;
+    return out;
+  }
+
   function getHostStats(hostId) {
     const host = requireHost(hostId);
     return {
-      ...host.stats,
-      pinned: host.pinned,
+      ...decorateStatsObject(host.stats),
+      pinned: circuitIsPinned(host),
       visible: host.visible,
       lastCommittedHtml: host.lastCommittedHtml,
       slotMappingNeedsRefresh: host.slotMappingNeedsRefresh,
@@ -1985,9 +2514,9 @@ export function createFragmentPipeline(options = {}) {
 
   function getGlobalStats() {
     return {
-      ...globalStats,
+      ...decorateStatsObject(globalStats),
       hosts: hosts.size,
-      pinnedHosts: Array.from(hosts.values()).filter((h) => h.pinned).length,
+      pinnedHosts: Array.from(hosts.values()).filter((h) => circuitIsPinned(h)).length,
       commitQueue: commitQueue.snapshotStats(),
     };
   }
@@ -2004,7 +2533,7 @@ export function createFragmentPipeline(options = {}) {
       lastCommittedHtml: host.lastCommittedHtml,
       lastRequestedHtml: host.lastRequestedHtml,
       committedAst: host.committedAst,
-      pinned: host.pinned,
+      pinned: circuitIsPinned(host),
       visible: host.visible,
       circuitKey: host.circuitKey,
       slotMappingNeedsRefresh: host.slotMappingNeedsRefresh,

@@ -342,10 +342,7 @@ function createDefaultElement(tagName) {
     return child;
   };
   node.removeChild = (child) => {
-    const idx = kids.indexOf(child);
-    if (idx !== -1) kids.splice(idx, 1);
-    child.parentNode = null;
-    child.parentElement = null;
+    removeFromNode(node, child);
     return child;
   };
   node.setAttribute = (name, value) => { defaultSetAttribute(node, name, value); };
@@ -382,11 +379,24 @@ function createDefaultText(initialText) {
 }
 
 function insertIntoNode(parent, child, before) {
+  if (!parent || !child) return child;
+  if (before === child) {
+    child.parentNode = parent;
+    child.parentElement = parent;
+    return child;
+  }
   const kids = childrenArray(parent);
-  if (child.parentNode) {
-    const prevKids = childrenArray(child.parentNode);
-    const prevIdx = prevKids.indexOf(child);
-    if (prevIdx !== -1) prevKids.splice(prevIdx, 1);
+  // Detach from previous parent (and remove any stale duplicate entries anywhere in old parent).
+  const oldParent = child.parentNode || child.parentElement;
+  if (oldParent) {
+    const oldKids = childrenArray(oldParent);
+    for (let i = oldKids.length - 1; i >= 0; i -= 1) {
+      if (oldKids[i] === child) oldKids.splice(i, 1);
+    }
+  }
+  // Ensure child never appears twice in target parent's list.
+  for (let i = kids.length - 1; i >= 0; i -= 1) {
+    if (kids[i] === child) kids.splice(i, 1);
   }
   let idx = -1;
   if (before) idx = kids.indexOf(before);
@@ -394,6 +404,36 @@ function insertIntoNode(parent, child, before) {
   else kids.splice(idx, 0, child);
   child.parentNode = parent;
   child.parentElement = parent;
+  return child;
+}
+
+function removeFromNode(parent, child) {
+  if (!parent || !child) return false;
+  const kids = childrenArray(parent);
+  let removed = false;
+  for (let i = kids.length - 1; i >= 0; i -= 1) {
+    if (kids[i] === child) {
+      kids.splice(i, 1);
+      removed = true;
+    }
+  }
+  if (child.parentNode === parent || child.parentElement === parent || removed) {
+    child.parentNode = null;
+    child.parentElement = null;
+  }
+  return removed;
+}
+
+function findParentInTree(rootNode, target) {
+  if (!rootNode || !target) return null;
+  const kids = childrenArray(rootNode);
+  if (kids.includes(target)) return rootNode;
+  for (const kid of kids) {
+    if (!kid || isTextNode(kid)) continue;
+    const found = findParentInTree(kid, target);
+    if (found) return found;
+  }
+  return null;
 }
 
 function defaultSetAttribute(node, name, value) {
@@ -453,11 +493,22 @@ function defaultRemoveAttribute(node, name) {
   return { changed: had };
 }
 
-function buildDomChildrenFromHtml(html, adapter) {
+function buildDomChildrenFromHtml(html, adapter, rootNode) {
   const source = String(html == null ? '' : html);
   const tokens = tokenizeHtml(source, { interpolate: false, flags: {} });
   const top = [];
-  const stack = [{ tag: '#root', children: top }];
+  const rootParentNode = rootNode || { _children: top, childNodes: top };
+  if (!rootNode) {
+    rootParentNode._children = top;
+    rootParentNode.childNodes = top;
+  }
+  const stack = [{ tag: '#root', parentNode: rootParentNode, children: rootNode ? ensureChildList(rootParentNode) : top }];
+
+  const attach = (parentEntry, childNode) => {
+    parentEntry.children.push(childNode);
+    childNode.parentNode = parentEntry.parentNode;
+    childNode.parentElement = parentEntry.parentNode;
+  };
 
   for (const tok of tokens) {
     if (tok.type === 'comment' || tok.type === 'decl') continue;
@@ -467,8 +518,7 @@ function buildDomChildrenFromHtml(html, adapter) {
         ? (RC_DATA_TAGS.has(rawTag) ? decodeHtmlEntities(tok.text) : tok.text)
         : decodeHtmlEntities(tok.text);
       const tn = adapter.createTextNode(text);
-      const parentChildren = stack[stack.length - 1].children;
-      parentChildren.push(tn);
+      attach(stack[stack.length - 1], tn);
       continue;
     }
     if (tok.type === 'open') {
@@ -495,9 +545,9 @@ function buildDomChildrenFromHtml(html, adapter) {
           if (name === 'id') el._id = val;
         }
       }
-      stack[stack.length - 1].children.push(el);
+      attach(stack[stack.length - 1], el);
       if (!tok.selfClosing && !VOID_TAGS.has(tok.tag)) {
-        stack.push({ tag: tok.tag, children: ensureChildList(el) });
+        stack.push({ tag: tok.tag, parentNode: el, children: ensureChildList(el) });
       }
       continue;
     }
@@ -510,7 +560,7 @@ function buildDomChildrenFromHtml(html, adapter) {
       }
     }
   }
-  return top;
+  return rootNode ? null : top;
 }
 
 function ensureChildList(el) {
@@ -617,19 +667,17 @@ export function createDomAdapter(options = {}) {
     },
     insertBefore(parent, child, before) {
       if (!parent || !child) return false;
-      if (typeof parent.insertBefore === 'function') {
-        parent.insertBefore(child, before || null);
-        const kids = childrenArray(parent);
-        const curIdx = kids.indexOf(child);
-        const wantIdx = before ? kids.indexOf(before) : kids.length - 1;
-        if (curIdx !== wantIdx || curIdx === -1 || child.parentNode !== parent) {
-          insertIntoNode(parent, child, before || null);
-        }
-      } else {
-        insertIntoNode(parent, child, before || null);
+      const kids = childrenArray(parent);
+      const prevIdx = kids.indexOf(child);
+      const beforeIdx = before ? kids.indexOf(before) : -1;
+      const alreadyThere = child.parentNode === parent
+        && prevIdx !== -1
+        && prevIdx === (before ? (beforeIdx > prevIdx ? beforeIdx - 1 : beforeIdx) : kids.length - 1);
+      insertIntoNode(parent, child, before || null);
+      if (!alreadyThere) {
+        stats.insertCalls += 1;
+        stats.totalDomMutations += 1;
       }
-      stats.insertCalls += 1;
-      stats.totalDomMutations += 1;
       return true;
     },
     appendChild(parent, child) {
@@ -637,39 +685,40 @@ export function createDomAdapter(options = {}) {
     },
     removeChild(parent, child) {
       if (!parent || !child) return false;
-      const kids = childrenArray(parent);
-      const idx = kids.indexOf(child);
-      if (typeof parent.removeChild === 'function') parent.removeChild(child);
-      else if (idx !== -1) kids.splice(idx, 1);
-      const afterIdx = childrenArray(parent).indexOf(child);
-      if (afterIdx !== -1) childrenArray(parent).splice(afterIdx, 1);
-      if (child.parentNode === parent || child.parentElement === parent) {
+      const actualParent = childrenArray(parent).includes(child)
+        ? parent
+        : (child.parentNode && childrenArray(child.parentNode).includes(child)
+          ? child.parentNode
+          : findParentInTree(parent, child));
+      const removed = actualParent ? removeFromNode(actualParent, child) : false;
+      if (removed) {
+        child.parentNode = null;
+        child.parentElement = null;
+        stats.removeCalls += 1;
+        stats.totalDomMutations += 1;
+      } else if (child.parentNode === parent) {
         child.parentNode = null;
         child.parentElement = null;
       }
-      if (idx === -1 && afterIdx === -1) return false;
-      stats.removeCalls += 1;
-      stats.totalDomMutations += 1;
-      return true;
+      return removed;
     },
     setInnerHTML(rootNode, html) {
       stats.setInnerHTMLCalls += 1;
       stats.domCommitCount += 1;
-      const parsedChildren = buildDomChildrenFromHtml(html, adapter);
       for (const oldChild of childrenArray(rootNode).slice()) {
         adapter.removeChild(rootNode, oldChild);
+        oldChild.parentNode = null;
+        oldChild.parentElement = null;
       }
-      for (const child of parsedChildren) {
-        if (Array.isArray(rootNode._children) && rootNode._children === rootNode.childNodes) {
-          ensureChildList(rootNode);
-          rootNode._children.push(child);
-          child.parentNode = rootNode;
-          child.parentElement = rootNode;
-        } else {
-          adapter.insertBefore(rootNode, child, null);
-        }
+      ensureChildList(rootNode).length = 0;
+      buildDomChildrenFromHtml(html, adapter, rootNode);
+      const kids = childrenArray(rootNode);
+      for (const child of kids) {
+        child.parentNode = rootNode;
+        child.parentElement = rootNode;
       }
-      return { ok: true, childCount: childrenArray(rootNode).length };
+      stats.totalDomMutations += kids.length;
+      return { ok: true, childCount: kids.length };
     },
     serialize(rootNode) {
       return serializeDomChildren(rootNode, adapter);
@@ -771,20 +820,24 @@ function applyStyleOp(adapter, target, op) {
 }
 
 export function applyPlanOps(adapter, rootNode, ops, meta = {}) {
+  const getKids = (node) => {
+    if (adapter && typeof adapter.childrenOf === 'function') return adapter.childrenOf(node) || [];
+    return childrenArray(node);
+  };
   const oldTree = meta.oldTree || virtualTreeFromDom(rootNode, adapter);
   const planTree = meta.tree || meta.planTree || null;
-  const oldLiveChildren = childrenArray(rootNode).slice();
+  const oldLiveChildren = getKids(rootNode).slice();
 
   const oldIdToReal = new Map();
   const oldIdSet = new Set();
   const pairOld = (vnode, real) => {
-    if (!vnode) return;
+    if (!vnode || !real) return;
     if (vnode.id !== undefined) {
       oldIdToReal.set(vnode.id, real);
       oldIdSet.add(vnode.id);
     }
     const vk = vnode.children || [];
-    const rk = childrenArray(real);
+    const rk = getKids(real);
     if (vk.length === rk.length) {
       for (let i = 0; i < vk.length; i += 1) pairOld(vk[i], rk[i]);
     }
@@ -864,6 +917,38 @@ export function applyPlanOps(adapter, rootNode, ops, meta = {}) {
   let styleChanged = false;
   const appliedOps = [];
 
+  const findInLiveTree = (target) => {
+    const walk = (parent) => {
+      const kids = getKids(parent);
+      if (kids.includes(target)) return parent;
+      for (const k of kids) {
+        if (k && (adapter.isTextNode ? !adapter.isTextNode(k) : !isTextNode(k))) {
+          const found = walk(k);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    return walk(rootNode);
+  };
+
+  const insertChildAt = (parent, child, before) => {
+    const kids = getKids(parent);
+    if (before === child) {
+      if (child.parentNode !== parent) {
+        const oldP = child.parentNode || findInLiveTree(child);
+        if (oldP) adapter.removeChild(oldP, child);
+        adapter.insertBefore(parent, child, before);
+      }
+      return;
+    }
+    adapter.insertBefore(parent, child, before || null);
+    // Verify adapter kept single reference and proper parent pointers (custom adapter safety net):
+    if (kids.indexOf(child) === -1) {
+      adapter.insertBefore(parent, child, before || null);
+    }
+  };
+
   for (const rawOp of ops || []) {
     if (!rawOp) continue;
     const type = rawOp.op || rawOp.type || rawOp.kind;
@@ -931,13 +1016,9 @@ export function applyPlanOps(adapter, rootNode, ops, meta = {}) {
       const parentRef = rawOp.parent !== undefined ? rawOp.parent : rawOp.parentId;
       const parent = parentRef !== undefined && parentRef !== null ? (resolveAnchor(parentRef) || rootNode) : rootNode;
       const child = resolveNodeOrCreate(rawOp.domNode || rawOp.node);
-      const before = rawOp.before ? resolveAnchor(rawOp.before) : null;
+      const before = rawOp.before ? (resolveAnchor(rawOp.before) || null) : null;
       if (!child || !parent || child === parent) continue;
-      const kids = childrenArray(parent);
-      const oldIdx = kids.indexOf(child);
-      const beforeIdx = before ? kids.indexOf(before) : -1;
-      if (oldIdx !== -1 && (beforeIdx === oldIdx + 1 || (beforeIdx === -1 && oldIdx === kids.length - 1))) continue;
-      adapter.insertBefore(parent, child, before);
+      insertChildAt(parent, child, before);
       structureChanged = true;
       appliedOps.push('insertBefore');
       continue;
@@ -947,9 +1028,9 @@ export function applyPlanOps(adapter, rootNode, ops, meta = {}) {
       const parentRef = rawOp.parent !== undefined ? rawOp.parent : rawOp.parentId;
       const parent = parentRef !== undefined && parentRef !== null ? (resolveAnchor(parentRef) || rootNode) : rootNode;
       const child = resolveNodeOrCreate(rawOp.node);
-      const before = rawOp.before ? resolveAnchor(rawOp.before) : null;
+      const before = rawOp.before ? (resolveAnchor(rawOp.before) || null) : null;
       if (!child || !parent || child === parent) continue;
-      adapter.insertBefore(parent, child, before);
+      insertChildAt(parent, child, before);
       structureChanged = true;
       appliedOps.push('moveBefore');
       continue;
@@ -957,32 +1038,37 @@ export function applyPlanOps(adapter, rootNode, ops, meta = {}) {
 
     if (type === 'remove') {
       const target = resolveOld(rawOp.node !== undefined ? rawOp.node : rawOp.nodeId);
-      const parent = target && (target.parentElement || target.parentNode);
-      if (target && parent) {
-        adapter.removeChild(parent, target);
-        structureChanged = true;
-        appliedOps.push('remove');
-      } else if (target && childrenArray(rootNode).includes(target)) {
-        adapter.removeChild(rootNode, target);
-        structureChanged = true;
-        appliedOps.push('remove');
+      if (!target) continue;
+      let parent = target.parentNode || target.parentElement || null;
+      if (!parent || !getKids(parent).includes(target)) {
+        parent = findInLiveTree(target);
       }
+      if (parent) {
+        adapter.removeChild(parent, target);
+      }
+      try { target.parentNode = null; target.parentElement = null; } catch { /* read-only on host */ }
+      if (roundIdToReal.get(rawOp.nodeId) === target) roundIdToReal.delete(rawOp.nodeId);
+      structureChanged = true;
+      appliedOps.push('remove');
       continue;
     }
 
     if (type === 'replaceNode' || type === 'replace') {
       const parentRef = rawOp.parent !== undefined ? rawOp.parent : rawOp.parentId;
-      const parent = parentRef !== undefined && parentRef !== null ? (resolveAnchor(parentRef) || rootNode) : rootNode;
       const oldChild = resolveOld(rawOp.oldNode !== undefined ? rawOp.oldNode : rawOp.oldNodeId);
+      let parent = parentRef !== undefined && parentRef !== null ? resolveAnchor(parentRef) : null;
+      if (oldChild && (!parent || !getKids(parent).includes(oldChild))) {
+        parent = oldChild.parentNode || findInLiveTree(oldChild) || parent;
+      }
+      if (!parent) parent = rootNode;
       const newChild = resolveNodeOrCreate(rawOp.domNode || rawOp.node);
       if (parent && newChild) {
-        const kids = childrenArray(parent);
-        const idx = oldChild ? kids.indexOf(oldChild) : -1;
-        if (oldChild && idx !== -1) {
-          adapter.insertBefore(parent, newChild, oldChild);
+        if (oldChild && getKids(parent).includes(oldChild)) {
+          insertChildAt(parent, newChild, oldChild);
           adapter.removeChild(parent, oldChild);
+          try { oldChild.parentNode = null; oldChild.parentElement = null; } catch { /* ignore */ }
         } else {
-          adapter.insertBefore(parent, newChild, null);
+          insertChildAt(parent, newChild, null);
         }
         structureChanged = true;
         appliedOps.push('replaceNode');

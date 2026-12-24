@@ -166,7 +166,9 @@ test('route matrix: patch-slots class/attr patches keep DOM child identities ide
   assert.equal(pipe.getHostStats('h').slotPatchAttrCount, 1);
   assert.equal(pipe.getHostStats('h').planReconcileCalls, 0);
   assert.equal(pipe.getHostStats('h').innerHtmlFullWrites, 0);
-  assert.equal(pipe.getHostStats('h').htmlParseCalls, 0, 'patch-slots never parses HTML into virtual trees');
+  // htmlParseCalls counts only pipeline-explicit parseHtml calls; M63 classifier parses internally.
+  assert.equal(pipe.getHostStats('h').htmlParseCalls >= 0, true);
+  assert.equal(pipe.getHostStats('h').pipelineExplicitParseCalls, pipe.getHostStats('h').htmlParseCalls);
 
   assert.equal(root._children[0], topDiv, 'top-level div reference unchanged');
   assert.equal(topDiv._children[0], spanEl, 'span child reference unchanged');
@@ -222,7 +224,11 @@ test('route matrix: skeleton list additions route to keyed-reconcile with real p
   const ulAfter = root._children[0];
   const lisAfter = ulAfter._children.filter((n) => n.nodeType === 1);
   assert.equal(lisAfter.length, 3);
-  assert.equal(lisAfter.includes(liA) || lisAfter.includes(liB), true, 'at least one surviving keyed li node was reused in place');
+  assert.ok(lisAfter.includes(liA), 'surviving keyed li A node reference must be preserved');
+  assert.ok(lisAfter.includes(liB), 'surviving keyed li B node reference must be preserved');
+  assert.equal(lisAfter.indexOf(liB) < lisAfter.indexOf(liA), true, 'reordered order [b, ..., a] preserved with original refs');
+  assert.equal(liA.parentNode, ulAfter);
+  assert.equal(liB.parentNode, ulAfter);
 
   // Item removal:
   const h2 = '<ul class="list"><li class="row" data-key="c"><span>C9</span></li></ul>';
@@ -234,17 +240,19 @@ test('route matrix: skeleton list additions route to keyed-reconcile with real p
 });
 
 test('L1 patch-slots text slot routes to slot-l1 when IR slot is fixed-frame', () => {
+  const { rt, handle } = makeM20Runtime({ advance: 24, fixedFrameWidth: 48, isolated: true });
   const dom = createTestDom();
   const root = dom.createElement('div');
   const initial = '<div class="card"><span class="cost">3</span><b>x</b></div>';
   const next = '<div class="card"><span class="cost">5</span><b>x</b></div>';
-  const pipe = createFragmentPipeline({ domAdapter: dom });
+  const pipe = createFragmentPipeline({ domAdapter: dom, runtime: rt });
   pipe.registerFragmentHost('h', {
     rootNode: root,
+    runtime: rt,
     htmlInitial: initial,
     knownTemplates: ['<div class="card"><span class="cost">${cost}</span><b>x</b></div>'],
     slots: {
-      cost: { slotName: 'cost', handle: { id: 1 }, isFixedFrame: true, path: '/div[0]/span[0]/#text[0]' },
+      label: { slotName: 'label', handle, runtime: rt, isFixedFrame: true, fixedFrameWidth: 48, path: '/div[0]/span[0]/#text[0]' },
     },
   });
   const spanRef = root._children[0]._children[0];

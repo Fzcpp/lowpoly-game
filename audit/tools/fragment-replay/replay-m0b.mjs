@@ -487,6 +487,7 @@ export function replayGameReport(report, options = {}) {
     `主口径 [${primary.profileId}]：textOnlyL1=${primary.buckets.textOnlyL1} (${primary.bucketPercentages.textOnlyL1})、textOnlyL2=${primary.buckets.textOnlyL2} (${primary.bucketPercentages.textOnlyL2})、emptyClear=${primary.buckets.emptyClear} (${primary.bucketPercentages.emptyClear})、slotPatch=${primary.buckets.slotPatch} (${primary.bucketPercentages.slotPatch})、keyedReconcile=${primary.buckets.keyedReconcile} (${primary.bucketPercentages.keyedReconcile})、l3Fallback=${primary.buckets.l3Fallback} (${primary.bucketPercentages.l3Fallback})、noop=${primary.buckets.noop} (${primary.bucketPercentages.noop})。`,
     `对比源报告【估算】：M0b 全 API 口径 L1 占比 ${allApiL1EstimatePct}%（分母 wrappedCalls=${estimateComparison.allApi.wrappedCalls}，含 textContent/classList/style.setProperty 等全部 API）；而在 innerHTML 子集内，M0b【估算】L1=${estimateComparison.innerHTMLSubset.L1} (${innerHTMLOnlyL1EstimatePct}%)，因为 M0b 原规则把纯文本 innerHTML 全部归入 markupTextOnlyReplace (L2)。`,
     `本管线实测 boxhead/clash 的前置 textOnly/emptyClear 快路径（非 noop 部分）planReconcileCalls 增量合计=${primary.invariants.textFastExecutedPlanReconcileDeltaSum}（严格 0），htmlParseCalls 在前置快路径中同样为 0（管线总 htmlParseCalls=${primary.counters.htmlParseCalls} 全部来自结构/L3 快照验证）。`,
+    '口径声明：离线轨迹回放结果，非浏览器正式计时窗硬门证据（纯 Node + parseHtml 终态一致性校验，未启动浏览器）。htmlParseCalls 仅统计管线自身显式 parseHtml 调用，不含 M63 classifyFragmentUpdate 内部解析开销。',
   ].join('\n');
 
   return {

@@ -49,20 +49,28 @@ test('patch-slots with mixed fixed-frame and non-isolated text slots plus class 
   const root = dom.createElement('div');
   const initial = '<div class="card"><span class="cost">3</span><span class="name">骑士</span></div>';
   const next = '<div class="card active"><span class="cost">5</span><span class="name">骑士王</span></div>';
+  // Real L1 executor via injected updateTextSlot + onTextSlotPatch recording L1 writes explicitly.
+  const l1HookWrites = [];
   const pipe = createFragmentPipeline({ domAdapter: dom });
   pipe.registerFragmentHost('h', {
     rootNode: root,
     htmlInitial: initial,
     knownTemplates: ['<div class="card ${state}"><span class="cost">${cost}</span><span class="name">${name}</span></div>'],
+    onTextSlotPatch: (slotInfo, patch) => {
+      l1HookWrites.push({ slotName: patch.slotName, text: patch.text });
+      return { tier: 1, reason: 'recorded-ir-write' };
+    },
     slots: {
-      cost: { slotName: 'cost', handle: { id: 'c' }, isFixedFrame: true },
-      name: { slotName: 'name', handle: { id: 'n' }, isFixedFrame: false },
+      cost: { slotName: 'cost', isFixedFrame: true, fixedFrameWidth: 48, path: '/div[0]/span[0]/#text[0]' },
+      name: { slotName: 'name', isFixedFrame: false, path: '/div[0]/span[1]/#text[0]' },
     },
   });
   const l2Texts = [];
   const r = pipe.writeHtml('h', next, {
     onL2TextUpdate: (hostId, slotInfo, text) => l2Texts.push(text),
   });
+  assert.equal(l1HookWrites.length, 1, 'L1 hook actually invoked once for cost');
+  assert.equal(l1HookWrites[0].text, '5');
   assert.equal(r.route, 'slot-l2-text');
   assert.equal(l2Texts.length, 1);
   assert.equal(l2Texts[0], '骑士王');
