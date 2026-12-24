@@ -248,7 +248,7 @@ scene.js:4136  if (numbers) for (const raw of numbers) margin = Math.max(margin,
 | touch `buildRunMs` 中位 | **4.55 ms**（js 4.52） | ON 降到 **0.64 ms**（比约 0.14） | offset 命中时确实跳过了大部分普通段重烘 |
 | touch `drawMs` 比值 | 中位 **5.27 ms**（js 5.30；简报统一写 ~5.3） | `drawMs` 比 **0.75**（8/8 更低） | touch 内部 CPU 绘制时间确实少了约 25%，但 `collectMs` 比 **1.13**（增量校验更重）吃掉一部分净收益 |
 | js 粗跳轨迹（64 步，每步约 78px）层构建次数 | **102 次** | **~196 次**（反超近一倍） | offset 条目 88–91 次失效、`offHits` 仅 11、`offsetBuilds` 171，加 legacy 构建 25 次 ≈ 196。失效条件（`scene.js` 中 `recollectScrollScopesOffsetAware` 纯偏移校验要求 `_textPassOnly`/geometry/renderStyle/`sameGroupChain`/`transform`/clip 位移严格匹配）在粗跳与进出视口场景频繁失败回退 |
-| js 粗跳 `drawMs` 比值 / `frameMs` 比值 / 墙钟比 | — | **`drawMs` 比 1.21（慢 21%）**、`frameMs` 比 1.13、墙钟比 **1.09**（慢 9%） | `drawOffsetSegment` 命中也要做中间 `pasteTexture` 离屏粘贴链：先 `beginRunLayer` 画底衬补洞 `setClip(null)` 逐越界项 `drawItem`（`scene.js:4378-4387`）、`drawLayer` 贴偏移纹理（`:4388-4389`），再 `captureLayer(visibleRect, entry.pasteTexture \|\| undefined)`（`:4370`）与 `endLayer`——**多画了一遍离屏中转层再贴上屏**，省下的重烘被中转拷贝与失效重建抵消 |
+| js 粗跳 `drawMs` 比值 / `frameMs` 比值 / `collectMs` 比值 / 墙钟比 | — | **`drawMs` 比 1.21（慢 21%）**、`frameMs` 比 1.13、`collectMs` 比 **1.03**、墙钟比 **1.09**（慢 9%） | `drawOffsetSegment` 命中也要做中间 `pasteTexture` 离屏粘贴链：先 `beginRunLayer` 画底衬补洞 `setClip(null)` 逐越界项 `drawItem`（`scene.js:4378-4387`）、`drawLayer` 贴偏移纹理（`:4388-4389`），再 `captureLayer(visibleRect, entry.pasteTexture \|\| undefined)`（`:4370`）与 `endLayer`——**多画了一遍离屏中转层再贴上屏**，省下的重烘被中转拷贝与失效重建抵消；js `collectMs` 比 **1.03**（出处 `.team/work/perf/ab-scroll-offset-cache.md:30,232`） |
 
 四条必须刻进 IR 架构红线的教训：
 
