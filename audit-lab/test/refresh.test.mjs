@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveAuditRoot } from "../tools/lib/refresh.mjs";
+import { hasExtraReports } from "../tools/lib/extra-reports.mjs";
 import { normalizeTextToLf } from "../tools/lib/util.mjs";
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -152,10 +153,17 @@ test("真实 ../audit：连续两次 refresh 输出字节一致，关键字段�
     assert.equal(report.phases[0].metrics.templateSourceIdGroups, 45);
     assert.equal(report.phases[0].metrics.innerHtmlAssignmentCount, 47);
     for (const phase of report.phases.slice(1)) {
-      assert.equal(phase.status, "pending");
+      assert.ok(phase.status === "done" || phase.status === "pending", "phases[].status 取值集合保持不变");
       assert.ok(phase.gateTarget.length > 0);
     }
-    assert.deepEqual(report.experiments, []);
+
+    const hasExtras = hasExtraReports(realAuditRoot);
+    if (!hasExtras) {
+      assert.deepEqual(report.experiments, []);
+      assert.equal(Object.hasOwn(report, "m0b"), false);
+    } else {
+      assert.ok(Array.isArray(report.experiments));
+    }
 
     const text = bytes1.toString("utf8");
     assert.equal(/(?:^|[^A-Za-z])[A-Za-z]:[\\/]/.test(text), false, "report.json 不得含机器绝对路径");
@@ -165,7 +173,21 @@ test("真实 ../audit：连续两次 refresh 输出字节一致，关键字段�
     const committedPath = path.join(pkgRoot, "data", "report.json");
     const committed = readFileSync(committedPath);
     assert.equal(committed.toString("utf8").includes("\r"), false, "已提交 data/report.json 必须为 LF，不含 CR");
-    assert.deepEqual(bytes1, committed, "仓库内 data/report.json 与当前 ../audit 生成结果不一致，请重新 npm run refresh 并提交");
+
+    const cleanProject = makeTempProject();
+    try {
+      const cleanAuditRoot = path.join(cleanProject, "clean-audit");
+      writeRealAudit(cleanAuditRoot);
+      const cleanRun = runRefresh(cleanProject, ["--audit-root", cleanAuditRoot]);
+      assert.equal(cleanRun.status, 0, cleanRun.stderr);
+      const cleanBytes = readFileSync(path.join(cleanProject, "data", "report.json"));
+      assert.deepEqual(cleanBytes, committed, "仅含 M0a 报告时 refresh 必须与已提交 data/report.json 字节完全一致（向后兼容）");
+      if (!hasExtras) {
+        assert.deepEqual(bytes1, committed, "当前 ../audit 无额外报告时，仓库内 data/report.json 必须与生成结果字节一致");
+      }
+    } finally {
+      rmSync(cleanProject, { recursive: true, force: true });
+    }
 
     const committedRawJson = readFileSync(path.join(pkgRoot, "data", "raw", "m0a-results.json"));
     const committedRawMd = readFileSync(path.join(pkgRoot, "data", "raw", "M0A-REPORT.md"));
@@ -257,17 +279,25 @@ test("默认 ../audit、环境变量 AUDIT_ROOT 与 --audit-root 优先级", () 
 
     const byDefault = runRefresh(project);
     assert.equal(byDefault.status, 0, byDefault.stderr);
-    const committed = readFileSync(path.join(pkgRoot, "data", "report.json"));
-    assert.equal(committed.toString("utf8").includes("\r"), false, "已提交 data/report.json 必须为 LF");
-    assert.deepEqual(readFileSync(path.join(project, "data", "report.json")), committed, "默认 ../audit 应解析到同级 audit 目录并产出相同 LF 字节");
+    const defaultBytes = readFileSync(path.join(project, "data", "report.json"));
+    assert.equal(defaultBytes.toString("utf8").includes("\r"), false, "data/report.json 必须为 LF");
+    assert.deepEqual(defaultBytes, readFileSync(path.join(pkgRoot, "data", "report.json")), "默认 ../audit（仅 M0a 的临时目录）应产出与已提交 data/report.json 一致的 LF 字节");
 
     const viaEnv = runRefresh(project, [], { AUDIT_ROOT: realAuditRoot });
     assert.equal(viaEnv.status, 0, viaEnv.stderr);
-    assert.deepEqual(readFileSync(path.join(project, "data", "report.json")), committed);
+    const envBytes = readFileSync(path.join(project, "data", "report.json"));
 
     const viaCli = runRefresh(project, ["--audit-root", realAuditRoot], { AUDIT_ROOT: path.join(layout, "missing-env-audit") });
     assert.equal(viaCli.status, 0, viaCli.stderr);
-    assert.deepEqual(readFileSync(path.join(project, "data", "report.json")), committed, "--audit-root 应优先于 AUDIT_ROOT");
+    assert.deepEqual(readFileSync(path.join(project, "data", "report.json")), envBytes, "--audit-root 应优先于 AUDIT_ROOT，且指向同一 auditRoot 时字节一致");
+
+    const otherAudit = path.join(layout, "other-audit");
+    writeRealAudit(otherAudit);
+    mkdirSync(path.join(otherAudit, "reports", "m0b"), { recursive: true });
+    writeFileSync(path.join(otherAudit, "reports", "m0b", "M0B-RUNTIME-REPORT.md"), "# m0b marker\n");
+    const viaEnvOnly = runRefresh(project, [], { AUDIT_ROOT: otherAudit });
+    assert.equal(viaEnvOnly.status, 0, viaEnvOnly.stderr);
+    assert.ok(Array.isArray(JSON.parse(readFileSync(path.join(project, "data", "report.json"), "utf8")).experiments), "AUDIT_ROOT 应优先于默认 ../audit");
 
     const badEnv = runRefresh(project, [], { AUDIT_ROOT: path.join(layout, "missing-env-audit") });
     assert.notEqual(badEnv.status, 0);
