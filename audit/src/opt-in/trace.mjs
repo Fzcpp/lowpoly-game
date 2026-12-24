@@ -165,55 +165,59 @@ function canonicalizeEvent(event, options = {}) {
 
   const prepared = { ...event };
 
-  // Step 1: Determine canonical event name from event / type / kind (in priority order).
+  // Step 1: Determine event name from event / type / kind (event takes priority).
+  // Priority note: `type`/`kind` only act as event-name sources when `event` itself is absent.
+  // If `event` IS present and differs from `type`/`kind` after alias mapping, `type`/`kind` are business
+  // parameters (e.g. card-play { event: 'card-play', type: 'spell' }) and are NEVER silently deleted.
   const rawEventName = prepared.event !== undefined
     ? prepared.event
     : (prepared.type !== undefined
       ? prepared.type
       : (prepared.kind !== undefined ? prepared.kind : undefined));
-  const mappedEvent = typeof rawEventName === 'string'
-    ? (EVENT_ALIASES[rawEventName] || EVENT_ALIASES[rawEventName.toLowerCase()] || rawEventName)
-    : rawEventName;
+  const mapToken = (token) => (typeof token === 'string'
+    ? (EVENT_ALIASES[token] || EVENT_ALIASES[token.toLowerCase()] || token)
+    : token);
+  const mappedEvent = mapToken(rawEventName);
 
-  // Attribute event detection covers raw names (attr/setAttribute/set-attribute/removeAttribute/...),
-  // mapped names ('attr-write'/'attr-remove'), and type/kind aliases.
+  // Attribute event detection is based on the authoritative event name (event > type > kind).
+  // A conflicting `type` (e.g. `{ event: 'click', type: 'attr' }`) never converts a non-attr event
+  // into an attribute event — instead `type` is kept below so the conflict stays visible.
   const isAttrEvent = (typeof rawEventName === 'string' && ATTR_EVENT_NAMES.has(rawEventName))
     || CANONICAL_ATTR_EVENTS.has(mappedEvent);
 
+  // Consumable alias check: a `type` or `kind` field is redundant ONLY when its alias-mapped value equals
+  // the resolved `prepared.event`. Attribute family tokens that all normalize into the same canonical
+  // attr event ('attr-write' or 'attr-remove') are also synonymous on an attribute event.
+  const isRedundantEventAlias = (token, resolvedEvent) => {
+    if (token === undefined || resolvedEvent === undefined) return false;
+    return mapToken(token) === resolvedEvent;
+  };
+
   if (isAttrEvent) {
-    // Attribute event: event name becomes canonical 'attr-write' / 'attr-remove';
-    // attrName is authoritative - name only fills missing attrName and is always consumed.
     const mappedAttrEvent = mappedEvent === 'attr-remove' ? 'attr-remove' : 'attr-write';
     prepared.event = mappedAttrEvent;
-    delete prepared.type;
-    delete prepared.kind;
+    // Consume type/kind ONLY when they are synonyms of this attribute event; preserve conflicting values.
+    if (isRedundantEventAlias(prepared.type, mappedAttrEvent)) delete prepared.type;
+    if (isRedundantEventAlias(prepared.kind, mappedAttrEvent)) delete prepared.kind;
+    // `name` is only consumed on attribute events to fill a missing `attrName`; never overwrites `attrName`.
     if (prepared.attrName === undefined && prepared.name !== undefined) {
       prepared.attrName = prepared.name;
     }
     delete prepared.name;
   } else {
-    // Non-attr event: consume top-level name as event-name alias ONLY when event, type, AND kind are ALL absent.
-    // Otherwise name is a business payload field (e.g. card-play { name: 'Knight' }) and MUST be preserved.
+    // Non-attr event: consume top-level `name` as event-name alias ONLY when event, type, AND kind are ALL absent.
     if (prepared.event === undefined && prepared.type === undefined && prepared.kind === undefined && prepared.name !== undefined) {
       prepared.event = prepared.name;
       delete prepared.name;
     }
     if (prepared.event === undefined) {
       prepared.event = mappedEvent;
-    } else if (typeof prepared.event === 'string') {
-      prepared.event = EVENT_ALIASES[prepared.event] || EVENT_ALIASES[prepared.event.toLowerCase()] || prepared.event;
+    } else {
+      prepared.event = mapToken(prepared.event);
     }
-    if (prepared.type !== undefined) {
-      delete prepared.type;
-    }
-    if (prepared.kind !== undefined && prepared.event !== undefined) {
-      const mappedKind = typeof prepared.kind === 'string'
-        ? (EVENT_ALIASES[prepared.kind] || EVENT_ALIASES[prepared.kind.toLowerCase()] || prepared.kind)
-        : prepared.kind;
-      if (mappedKind === prepared.event) {
-        delete prepared.kind;
-      }
-    }
+    // Consume `type` and `kind` ONLY when synonymous with `prepared.event` — otherwise preserve as business fields.
+    if (isRedundantEventAlias(prepared.type, prepared.event)) delete prepared.type;
+    if (isRedundantEventAlias(prepared.kind, prepared.event)) delete prepared.kind;
   }
 
   const canonical = canonicalValue(prepared, ignored, 0, true, ignoredExactPaths);

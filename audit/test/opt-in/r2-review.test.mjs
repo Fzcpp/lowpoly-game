@@ -297,3 +297,74 @@ test('commitReconcileDecisionToDom patch-slots branch: patches exact target text
   assert.equal(host.rawInnerHtml, undefined, 'innerHTML was never written (no setInnerHtml call)');
   assert.equal(host.children.length, 1, 'no extra wrapper nodes created');
 });
+
+// ============================================================================
+// R3 P1-1: non-attr `type` field consumed ONLY when synonymous with `event`
+// ============================================================================
+
+test('R3 P1-1: non-attribute business `type` preserved (direct & via recorder), only synonymous type/kind consumed, conflicting type:attr never hidden', () => {
+  // ① Business `type` differs between traces -> pass:false; synonymous {type:'click', event:'click'} -> pass:true.
+  assert.equal(
+    compareP0Traces([{ event: 'attack', type: 'melee' }], [{ event: 'attack', type: 'ranged' }]).pass,
+    false,
+  );
+  assert.equal(
+    compareP0Traces([{ type: 'click', event: 'click' }], [{ event: 'click' }]).pass,
+    true,
+  );
+  assert.deepEqual(
+    normalizeP0Events([{ type: 'click', event: 'click', target: 'btn' }])[0],
+    normalizeP0Events([{ event: 'click', target: 'btn' }])[0],
+  );
+  // Alias-mapped synonym: type:'text' -> 'text-write' matches event:'text-write'
+  assert.equal(compareP0Traces([{ type: 'text', event: 'text-write', text: 'HP 80' }], [{ event: 'text-write', text: 'HP 80' }]).pass, true);
+
+  // ② Recorder must keep business `type` on record(event, { type, ... }):
+  const r1 = createP0Recorder();
+  r1.record('card-deploy', { type: 'spell', elixir: 4 });
+  const r2 = createP0Recorder();
+  r2.record('card-deploy', { type: 'troop', elixir: 4 });
+  assert.equal(r1.events[0].type, 'spell', 'r1 recorder event must retain type:"spell"');
+  assert.equal(r2.events[0].type, 'troop', 'r2 recorder event must retain type:"troop"');
+  assert.equal(compareP0Traces(r1.events, r2.events).pass, false, 'spell vs troop deploy must differ');
+
+  const r3 = createP0Recorder();
+  r3.record('card-deploy', { type: 'spell', elixir: 4 });
+  assert.equal(compareP0Traces(r1.events, r3.events).pass, true, 'identical payload control passes true');
+
+  // ③ Both name and type preserved simultaneously:
+  assert.equal(
+    compareP0Traces(
+      [{ event: 'card-play', type: 'spell', name: 'Fireball' }],
+      [{ event: 'card-play', type: 'creature', name: 'Fireball' }],
+    ).pass,
+    false,
+  );
+  assert.equal(
+    compareP0Traces(
+      [{ event: 'card-play', type: 'spell', name: 'Fireball' }],
+      [{ event: 'card-play', type: 'spell', name: 'Fireball' }],
+    ).pass,
+    true,
+  );
+
+  // ④ Conflicting type:'attr' + event:'click' must NOT be silently deleted (no false equality with plain click):
+  assert.equal(
+    compareP0Traces(
+      [{ type: 'attr', event: 'click', attrName: 'data-x' }],
+      [{ event: 'click', attrName: 'data-x' }],
+    ).pass,
+    false,
+  );
+  assert.equal(
+    normalizeP0Events([{ type: 'attr', event: 'click', attrName: 'data-x' }])[0].type,
+    'attr',
+    'conflicting type:"attr" preserved so conflict remains visible',
+  );
+
+  // Attribute synonym consumption still works cleanly (no regression of R2):
+  assert.deepEqual(
+    normalizeP0Events([{ type: 'attr', event: 'attr-write', name: 'data-hp', value: '1' }])[0],
+    { event: 'attr-write', attrName: 'data-hp', value: '1' },
+  );
+});
