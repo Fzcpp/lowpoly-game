@@ -730,7 +730,7 @@ export function createBridgeBackend(armMode, deps = {}) {
         }
       }
 
-      if (!opts.fromLabel) {
+      if (!prevented && !opts.fromLabel) {
         const labelEl = nearestLabelInActivationScope(el, tag);
         if (labelEl) {
           const control = findLabelControl(ctx, labelEl);

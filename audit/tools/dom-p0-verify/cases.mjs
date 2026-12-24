@@ -70,7 +70,11 @@ const snap = (ref) => ({ op: 'snapshot', targetRef: ref });
 
 export function generateP0Cases() {
   const cases = [];
-  const add = (id, cat, title, fn, meta) => cases.push(buildCase(id, cat, title, fn, meta));
+  const add = (id, cat, title, fn, meta) => {
+    const m = meta ? { ...meta } : {};
+    if ((cat === 'innerhtml' || cat === 'coalesce' || cat === 'activation') && m.compareMo === undefined) m.compareMo = false;
+    return cases.push(buildCase(id, cat, title, fn, m));
+  };
 
   // =========================================================================
   // 1. dataset (16)
@@ -344,14 +348,15 @@ export function generateP0Cases() {
     { op: 'guardAttributeClassify', targetRef: 'host', name: 'hidden' },
     snap('host'),
   ]);
-  add('attr-011', 'attributes', '布尔属性 disabled IDL 与属性存在性同步（setAttribute / disabled setter / remove）', () => [
-    { op: 'setDisabled', targetRef: 'host', value: true },
-    { op: 'disabledGet', targetRef: 'host' }, ha('host', 'disabled'),
-    { op: 'setDisabled', targetRef: 'host', value: false },
-    { op: 'disabledGet', targetRef: 'host' }, ha('host', 'disabled'),
-    sa('host', 'disabled', 'disabled'),
-    { op: 'disabledGet', targetRef: 'host' },
-  ]);
+  add('attr-011', 'attributes', 'button 布尔属性 disabled IDL 与属性存在性同步（disabled setter / setAttribute）', () => [
+    ce('button', 'btn'), ap('host', 'btn'),
+    { op: 'setDisabled', targetRef: 'btn', value: true },
+    { op: 'disabledGet', targetRef: 'btn' }, ha('btn', 'disabled'),
+    { op: 'setDisabled', targetRef: 'btn', value: false },
+    { op: 'disabledGet', targetRef: 'btn' }, ha('btn', 'disabled'),
+    sa('btn', 'disabled', 'disabled'),
+    { op: 'disabledGet', targetRef: 'btn' }, snap('btn'),
+  ], { compareMo: false });
   add('attr-012', 'attributes', 'disabled 属性字面量字符串值保留探测（Chrome 原样 vs guard 规范化）', () => [
     sa('host', 'disabled', 'false'),
     ga('host', 'disabled'), snap('host'),

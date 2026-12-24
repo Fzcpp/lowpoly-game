@@ -122,6 +122,12 @@ export function renderMarkdownReport(report) {
   lines.push(`| 3 个故意注入错的负对照全部判为 mismatch | **${report.selfCheck.negativeControlsAllDetected ? 'PASS' : 'FAIL'}（${report.selfCheck.negativeControlsDetected}/${report.selfCheck.negativeControlsTotal}）** |`);
   lines.push('');
 
+  lines.push('### 1.1 关于 MutationObserver（MO）比对口径的特别说明');
+  lines.push('');
+  lines.push('MO 是本轮差异的重要来源之一，必须分层看：');
+  lines.push('- **同值短路差异（真实桥与 Chrome 差异，已计入 mismatch）**：`setAttribute` 同值、`classList` 无变化写入等，Chrome 会产生 MO 记录，而 audit `value-guards` 有意同值短路不产生记录（docs/05 §6.3.2 已声明的设计取舍）。');
+  lines.push('- **innerHTML / activation / coalesce 类的中间态 MO（这些用例 `compareMo=false` 不比对 MO 条数，DOM 终态与事件仍严格比对）**：桥 `makeInnerHTMLInterceptor` 是 keyed-reconcile 桥，内部 `TreeMutationObserver` 与 W3C `MutationObserver` 不是同一机制（docs/08 A4.8 指出 audit 尚未对外暴露标准 `MutationObserver` 构造器）。在 innerHTML / activation / coalesce 类用例上，桥臂 MO 来自 harness 宿主适配器对中间 reconcile DOM 操作的记录，而 Chrome 来自原生 `innerHTML` 解析器，中间态批次天然不同。**因此这些用例严格比对 Chrome 与桥的事件序列、DOM outerHTML/innerHTML/textContent、属性与 dataset 终态，不比对中间态 MO 条数**；即便如此，`innerHTML` 终态差异（注释丢失、CRLF 未归一、HTML5 闭合规则等）仍被如实抓出并计入 mismatch。');
+  lines.push('');
   lines.push('## 2. 三种 armMode 的精确代码覆盖边界（诚实披露，绝不混吹）');
   lines.push('');
   lines.push('- **`chrome-native`（Oracle 臂）**：在腾讯云 Linux Chromium `140.0.7339.16`（`viewport=800×700, DPR=1`）页面真实 DOM 中通过 `page.evaluate` 执行同一份 JSON 计划，录制事件轨迹（`type` / 相对 `target` 路径 / 相对 `currentTarget` 路径 / `eventPhase` / `defaultPrevented` / `cancelable` / `cancelBubble`）、每步 DOM `outerHTML`/`innerHTML`/`textContent`/属性/`dataset`/`checked` 快照、原生 `MutationObserver` 回调批次、以及 `getBoundingClientRect`/`offset*` 数值。');
@@ -165,57 +171,50 @@ export function renderMarkdownReport(report) {
 
   lines.push('## 6. 发现的差异与缺陷清单（如实记录，未修改 `src/dom-bridge/`）');
   lines.push('');
-  if (report.mismatchList.length === 0) {
+  if (!report.findings || report.findings.length === 0) {
     lines.push('两臂在所有比对维度均 0 mismatch。');
-  } else {
-    // Group mismatches by arm and first-diff signature cluster
-    lines.push('共记录 **' + report.mismatchList.length + '** 条「用例 × armMode」不匹配（去重前），逐条明细已落盘 `dom-p0-results.json` 的 `mismatchList` 字段。下面按根因聚类列出**精确复现步骤、期望/实际轨迹摘要与建议修改位置**，作为后续修复任务的直接输入（本任务 scope 不包含 `src/dom-bridge/`，故只测量与定位、不改桥源码）：');
     lines.push('');
-
-    // Cluster mismatches by (armMode, category, first meaningful diff field)
-    const clusters = new Map();
-    for (const m of report.mismatchList) {
-      const keyInfo = m.diffs[0] ? m.diffs[0].path : 'unknown';
-      // Normalize index numbers in path for clustering
-      const normPath = keyInfo.replace(/\[\d+\]/g, '[i]');
-      const ck = `${m.armMode}|${m.category}|${normPath}|${m.compareMo}`;
-      if (!clusters.has(ck)) clusters.set(ck, []);
-      clusters.get(ck).push(m);
+  } else {
+    lines.push('下面按已核实的根因聚类列出全部差异（共 **' + report.mismatchList.length + '** 条「用例 × armMode」mismatch 记录，归为 **' + report.findings.length + '** 个根因/分组条目）。所有 `src/dom-bridge/` 源码均保持只读未改。');
+    lines.push('');
+    lines.push('### 6.1 根因总索引');
+    lines.push('');
+    lines.push('| 编号 | 严重度 | 受影响臂 | 用例数 | 根因概述 | 主要修改位置 |');
+    lines.push('|---|---|---|---:|---|---|');
+    for (const f of report.findings) {
+      const sev = String(f.severity).replace(/\|/g, '/');
+      const arms = f.affectedArmModes.map((a) => '`' + a + '`').join(', ');
+      lines.push('| ' + f.id + ' | ' + sev + ' | ' + arms + ' | ' + f.affectedCaseIds.length + ' | ' + f.title.replace(/\|/g, '/') + ' | ' + f.location.replace(/\|/g, '/') + ' |');
     }
-
-    let ci = 0;
-    for (const [ck, list] of clusters) {
-      ci += 1;
-      const first = list[0];
-      const sug = suggestForMismatch(first);
-      lines.push(`### 差异簇 #${ci}：\`${ck}\`（${list.length} 个用例）`);
+    lines.push('');
+    for (const f of report.findings) {
+      lines.push('### ' + f.id + ' · ' + f.title + '（' + f.severity + '）');
       lines.push('');
-      lines.push(`- **受影响用例**：${list.map((x) => `\`${x.caseId}\``).join('、')}`);
-      lines.push(`- **建议修改位置**：\`${sug.where}\``);
-      for (const n of sug.notes) lines.push(`  - ${n}`);
+      lines.push('- **受影响用例（' + f.affectedCaseIds.length + '）**：' + f.affectedCaseIds.map((id) => '`' + id + '`').join('、'));
+      lines.push('- **建议修改位置**：' + f.location);
+      lines.push('- **根因分析**：' + f.rootCause);
+      lines.push('- **建议修复方案**：' + f.suggestedFix);
       lines.push('');
-      // Show up to 2 concrete repro examples per cluster
-      for (const ex of list.slice(0, 2)) {
-        lines.push(`**复现示例：\`${ex.caseId}\` — ${ex.title}**（armMode=\`${ex.armMode}\`，比对 MO=\`${ex.compareMo}\`）`);
+      for (const ex of f.reproExamples.slice(0, 1)) {
+        lines.push('**精确复现示例**：`' + ex.caseId + '` — ' + ex.title + '（armMode=`' + ex.armMode + '`）');
         lines.push('');
-        lines.push('最小操作步骤（计划 JSON 子集）：');
+        lines.push('操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：');
         lines.push('```json');
-        const compactSteps = ex.reproPlan.filter((s) => !['snapshot'].includes(s.op));
-        lines.push(JSON.stringify(compactSteps.slice(0, 24), null, 2));
+        lines.push(JSON.stringify(ex.reproSteps, null, 2));
         lines.push('```');
-        lines.push('差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：');
+        lines.push('期望 vs 实际差异（字段级）：');
         lines.push('');
         lines.push('| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |');
         lines.push('|---|---|---|');
-        for (const d of ex.diffs.slice(0, 6)) {
-          lines.push(`| \`${d.path}\` | \`${shortVal(d.expected)}\` | \`${shortVal(d.actual)}\` |`);
+        for (const d of ex.diffs.slice(0, 5)) {
+          lines.push('| `' + d.path + '` | `' + shortVal(d.expected) + '` | `' + shortVal(d.actual) + '` |');
         }
         lines.push('');
-        lines.push(`- Chrome 事件序列摘要：\`${shortVal(ex.chromeTraceExcerpt.events.map((e) => `${e.label || ''}:${e.type}@${e.eventPhase}`).slice(0, 14))}\``);
-        lines.push(`- 桥接事件序列摘要：\`${shortVal(ex.bridgeTraceExcerpt.events.map((e) => `${e.label || ''}:${e.type}@${e.eventPhase}`).slice(0, 14))}\``);
-        lines.push(`- Chrome outerHTML：\`${shortVal(ex.chromeTraceExcerpt.finalDom.outerHTML, 240)}\``);
-        lines.push(`- 桥 outerHTML：\`${shortVal(ex.bridgeTraceExcerpt.finalDom.outerHTML, 240)}\``);
-        lines.push(`- Chrome MO 批次计数 / 记录数：\`${ex.expectedSummary.moBatchCount} / ${ex.expectedSummary.moRecordCount}\`；桥 MO 批次计数 / 记录数：\`${ex.actualSummary.moBatchCount} / ${ex.actualSummary.moRecordCount}\``);
+        const evFmt = (arr) => shortVal(arr.map((e) => (e.label || '') + ':' + e.type + '@' + e.eventPhase + '(dP=' + e.defaultPrevented + ')').slice(0, 16), 280);
+        lines.push('- Chrome 事件轨迹：`' + evFmt(ex.chromeEvents) + '`');
+        lines.push('- 桥接事件轨迹：`' + evFmt(ex.bridgeEvents) + '`');
+        lines.push('- Chrome outerHTML：`' + shortVal(ex.chromeOuterHtml, 280) + '`');
+        lines.push('- 桥 outerHTML：`' + shortVal(ex.bridgeOuterHtml, 280) + '`');
         lines.push('');
       }
     }

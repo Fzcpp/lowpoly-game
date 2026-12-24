@@ -7,12 +7,18 @@
 | 指标 | 结果 |
 |---|---:|
 | 独立 P0 用例总数（要求 ≥80） | **146** |
-| `pure-js-bridge-core` 通过数 / 通过率（`bridgeCoreP0PassRate`） | **106/146（72.6%）** |
-| `bridge-over-dom-adapter` 通过数 / 通过率 | **111/146（76.03%）** |
+| `pure-js-bridge-core` 通过数 / 通过率（`bridgeCoreP0PassRate`） | **120/146（82.19%）** |
+| `bridge-over-dom-adapter` 通过数 / 通过率 | **124/146（84.93%）** |
 | 原生 Chrome 臂重跑 2 次 trace 完全一致（确定性自检） | **PASS** |
 | `pure-js-bridge-core` 本机重跑 2 次一致 | **PASS** |
 | `bridge-over-dom-adapter` 重跑 2 次一致 | **PASS** |
 | 3 个故意注入错的负对照全部判为 mismatch | **PASS（3/3）** |
+
+### 1.1 关于 MutationObserver（MO）比对口径的特别说明
+
+MO 是本轮差异的重要来源之一，必须分层看：
+- **同值短路差异（真实桥与 Chrome 差异，已计入 mismatch）**：`setAttribute` 同值、`classList` 无变化写入等，Chrome 会产生 MO 记录，而 audit `value-guards` 有意同值短路不产生记录（docs/05 §6.3.2 已声明的设计取舍）。
+- **innerHTML / activation / coalesce 类的中间态 MO（这些用例 `compareMo=false` 不比对 MO 条数，DOM 终态与事件仍严格比对）**：桥 `makeInnerHTMLInterceptor` 是 keyed-reconcile 桥，内部 `TreeMutationObserver` 与 W3C `MutationObserver` 不是同一机制（docs/08 A4.8 指出 audit 尚未对外暴露标准 `MutationObserver` 构造器）。在 innerHTML / activation / coalesce 类用例上，桥臂 MO 来自 harness 宿主适配器对中间 reconcile DOM 操作的记录，而 Chrome 来自原生 `innerHTML` 解析器，中间态批次天然不同。**因此这些用例严格比对 Chrome 与桥的事件序列、DOM outerHTML/innerHTML/textContent、属性与 dataset 终态，不比对中间态 MO 条数**；即便如此，`innerHTML` 终态差异（注释丢失、CRLF 未归一、HTML5 闭合规则等）仍被如实抓出并计入 mismatch。
 
 ## 2. 三种 armMode 的精确代码覆盖边界（诚实披露，绝不混吹）
 
@@ -36,11 +42,11 @@
 |---|---:|---:|---:|
 | dataset 与 data-* 属性同步（`dataset`） | 16 | 14/16 | 14/16 |
 | classList / class token 语义（`classlist`） | 18 | 11/18 | 12/18 |
-| setAttribute / removeAttribute 守卫（`attributes`） | 18 | 12/18 | 14/18 |
-| innerHTML 解析 / 实体 / 序列化（`innerhtml`） | 30 | 13/30 | 14/30 |
-| 同帧多次写入 coalesce 与屏障（`coalesce`） | 8 | 7/8 | 7/8 |
+| setAttribute / removeAttribute 守卫（`attributes`） | 18 | 13/18 | 14/18 |
+| innerHTML 解析 / 实体 / 序列化（`innerhtml`） | 30 | 24/30 | 25/30 |
+| 同帧多次写入 coalesce 与屏障（`coalesce`） | 8 | 8/8 | 8/8 |
 | W3C 事件捕获/冒泡/once/stop/passive（`events`） | 32 | 28/32 | 28/32 |
-| checkbox / label / button 默认激活（`activation`） | 16 | 14/16 | 15/16 |
+| checkbox / label / button 默认激活（`activation`） | 16 | 15/16 | 16/16 |
 | 受控样式 getBoundingClientRect（`geometry`） | 8 | 7/8 | 7/8 |
 
 ## 5. 负对照（Negative Controls）与确定性自检明细
@@ -53,17 +59,410 @@
 
 ## 6. 发现的差异与缺陷清单（如实记录，未修改 `src/dom-bridge/`）
 
-共记录 **75** 条「用例 × armMode」不匹配（去重前），逐条明细已落盘 `dom-p0-results.json` 的 `mismatchList` 字段。下面按根因聚类列出**精确复现步骤、期望/实际轨迹摘要与建议修改位置**，作为后续修复任务的直接输入（本任务 scope 不包含 `src/dom-bridge/`，故只测量与定位、不改桥源码）：
+下面按已核实的根因聚类列出全部差异（共 **48** 条「用例 × armMode」mismatch 记录，归为 **16** 个根因/分组条目）。所有 `src/dom-bridge/` 源码均保持只读未改。
 
-### 差异簇 #1：`pure-js-bridge-core|dataset|$.finalDom.innerHTML|true`（1 个用例）
+### 6.1 根因总索引
 
-- **受影响用例**：`ds-011`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - 检查 createDataset 的 toAttrKey（:1262-1266）与 Proxy get/set/has/ownKeys 陷阱（:1271-1315）：非法属性名（含连字符 foo-bar、前缀 data-foo）在 Chrome 中应抛 SyntaxError；`'data-foo' in dataset` 应为 false。
+| 编号 | 严重度 | 受影响臂 | 用例数 | 根因概述 | 主要修改位置 |
+|---|---|---|---:|---|---|
+| D-EVENT-01 | P0 | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 1 | AT_TARGET 阶段监听器顺序与 Chromium 140 不一致（capture 组先于 bubble 组） | audit/src/dom-bridge/events.mjs:623-661（invokeOnNode 在 isTargetPhase 时不按 capture 分组）与 :679-683（AT_TARGET 单次调用） |
+| D-EVENT-02 | P0 | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 1 | AT_TARGET capture 监听器调用 stopPropagation() 未阻止同节点 bubble 监听器 | audit/src/dom-bridge/events.mjs:572-577（stopPropagationFn）与 :627-630（节点内循环只检查 immediateStopped） |
+| D-EVENT-03 | P1 | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 2 | dispatchEventW3C 在派发开始时一次性快照所有节点监听列表，漏触发「祖先在冒泡/捕获途中新注册的监听器」 | audit/src/dom-bridge/events.mjs:614-621（`snapshotsByNode` 一次性预快照全部节点）与 :635-636（`meta.addedSeq > state.startSeq` 全局跳过） |
+| D-DS-01 | P1 | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 1 | dataset Proxy 未校验属性名合法性：非法键名（含连字符 / data- 前缀）静默写入而 Chrome 抛 SyntaxError | audit/src/dom-bridge/value-guards.mjs:1262-1283（createDataset `toAttrKey` 与 `set` trap） |
+| D-ATTR-01 | P2（设计取舍，需 M2 门口径裁决） | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 8 | 同值短路跳过 W3C MutationObserver 属性记录（与 Chrome MO 批次不一致） | audit/src/dom-bridge/value-guards.mjs:855-883（setAttributeGuarded 同值早退）、:1347-1359（createGuardedClassList guard 集合相等早退）及 innerhtml-bridge.mjs textContent 同值早退 |
+| D-ATTR-02 | P1 | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 2 | 布尔属性 `disabled` 写入值被硬编码覆写为 "disabled"，与 Chrome 保留原字符串不符 | audit/src/dom-bridge/value-guards.mjs:720-725（applyAttributeValue `disabled` 分支） |
+| D-CL-01 | P2（宿主类模型设计差异） | `bridge-over-dom-adapter`, `pure-js-bridge-core` | 3 | setAttribute("class", ...) 与 className setter 覆写 class 属性原文（空白与重复 token 被压平），与 Chrome DOM 属性语义不同 | audit/src/dom-bridge/value-guards.mjs:861-872（setAttributeGuarded class 分支）与 :962（`delete node.attrs.class`） |
+| D-HTML-01 | P1 | `pure-js-bridge-core` | 1 | innerHTML 标记路径未做 HTML 输入流换行归一化（\r\n 与 \r 保留为字面回车） | audit/src/reconcile/skeleton.mjs:494 tokenizeHtml（未做 \\r\\n→\\n 预处理）与 innerhtml-bridge.mjs:128-145 classifyPlainStringFastPath（仅纯文本快路径归一化了 \\r） |
+| D-HTML-02 | P2 | `pure-js-bridge-core` | 2 | innerHTML 结构化路径（parseTemplate/planReconcile）丢弃 HTML 注释节点 `<!--...-->` | audit/src/reconcile/skeleton.mjs:958（`if (tok.type === \'comment\' // tok.type === \'decl\') continue;`）与 innerhtml-bridge.mjs:2439（仅 textOnly/emptyClear 短路，含注释的 markup 进入 reconcile） |
+| D-HTML-03 | P2（宿主 UINode 已知性能优化，与 Chrome DOM 不同） | `pure-js-bridge-core` | 2 | textContent 同值赋值后 Text 节点身份保留与 Chrome 不一致（UINode 性能短路设计） | 宿主 UINode `textContent` setter（typora `tree.js:4339-4342` 同值早退契约，及 docs/05 §8.3 明确保留的同值短路规则） |
+| D-HTML-04 | P2（复杂 HTML5 树构建边界） | `pure-js-bridge-core` | 1 | innerHTML HTML5 树构建边界（`<p>` 遇块级闭合后空 `<p></p>` 恢复 / HTML 注释 / `<tr><td>` 插入模式细节）与纯 JS 简化片段解析或模板树构建不完全一致 | audit/src/dom-bridge/innerhtml-bridge.mjs 回退片段解析路径（纯 JS 简化 HTML 片段解析器）与 `src/reconcile/skeleton.mjs` `buildPlanTree` close 标签处理 |
+| D-OTHER-01 | 待评估 | `pure-js-bridge-core` | 1 | 其他差异分组（pure-js-bridge-core/classlist/true）：classlist 类共 1 个用例 | src/dom-bridge/ 或桥宿主适配层（见首条 diff 路径） |
+| D-OTHER-02 | 待评估 | `bridge-over-dom-adapter` | 1 | 其他差异分组（bridge-over-dom-adapter/classlist/true）：classlist 类共 1 个用例 | bridge-over-dom-adapter 的宿主 DOM 存储适配层 / 桥守卫层 |
+| D-OTHER-03 | 待评估 | `pure-js-bridge-core` | 1 | 其他差异分组（pure-js-bridge-core/attributes/true）：attributes 类共 1 个用例 | src/dom-bridge/ 或桥宿主适配层（见首条 diff 路径） |
+| D-OTHER-04 | 待评估 | `bridge-over-dom-adapter` | 1 | 其他差异分组（bridge-over-dom-adapter/attributes/true）：attributes 类共 1 个用例 | bridge-over-dom-adapter 的宿主 DOM 存储适配层 / 桥守卫层 |
+| D-OTHER-05 | 待评估 | `bridge-over-dom-adapter` | 5 | 其他差异分组（bridge-over-dom-adapter/innerhtml/false）：innerhtml 类共 5 个用例 | bridge-over-dom-adapter 的宿主 DOM 存储适配层 / 桥守卫层 |
 
-**复现示例：`ds-011` — dataset 非法属性名（含连字符或 data- 前缀）写入抛 SyntaxError 且不产生属性**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
+### D-EVENT-01 · AT_TARGET 阶段监听器顺序与 Chromium 140 不一致（capture 组先于 bubble 组）（P0）
 
-最小操作步骤（计划 JSON 子集）：
+- **受影响用例（1）**：`ev-002`
+- **建议修改位置**：audit/src/dom-bridge/events.mjs:623-661（invokeOnNode 在 isTargetPhase 时不按 capture 分组）与 :679-683（AT_TARGET 单次调用）
+- **根因分析**：events.mjs 在 AT_TARGET 阶段把 capture 与 bubble 监听器放在同一轮循环按注册顺序依次触发（代码注释明确假设「现代 DOM 规范在 target 处两者按注册顺序触发」）。但在腾讯云 Chromium 140 实测中，无论通过 `dispatchEvent(new Event())`、`dispatchEvent(new MouseEvent())` 还是 `element.click()`，target 节点上 **capture 监听器全部先执行（保持 capture 内部注册序），随后 bubble 监听器才执行（保持 bubble 内部注册序）**（例：`b1, c1, b2, c2` 注册，Chrome 触发顺序 `c1, c2, b1, b2`，events.mjs 触发 `b1, c1, b2, c2`）。注：这与 docs/05 §6.2.1 文字表述存在冲突，属于 docs/05 设计假设与 Chromium 140 实际行为不一致 + events.mjs 按该假设实现，需要上游裁决（M2 硬门以 Chrome 为 Oracle 则需对齐 Chrome）。
+- **建议修复方案**：若确认 M2 门以 Chrome 为 Oracle：在 `dispatchEventW3C` 的 AT_TARGET 阶段分两轮调用 `invokeOnNode(target, AT_TARGET, wantCapture)`（第一轮只跑 `meta.capture===true`，第二轮跑 `meta.capture===false`，保留同节点 stopImmediatePropagation/stopPropagation 语义），或先与 Chief 对齐 docs/05 §6.2.1 规范文档后统一修订。
+
+**精确复现示例**：`ev-002` — AT_TARGET 阶段 capture 监听器先于 bubble 监听器（即使后注册）（armMode=`pure-js-bridge-core`）
+
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
+```json
+[
+  {
+    "op": "createElement",
+    "tag": "div",
+    "as": "host",
+    "recordCheckpoint": false
+  },
+  {
+    "op": "appendChild",
+    "targetRef": "$root",
+    "childRef": "host",
+    "recordCheckpoint": false
+  },
+  {
+    "checkpoint": false,
+    "op": "addEventListener",
+    "targetRef": "host",
+    "type": "t",
+    "fnId": "b1",
+    "label": "bub1",
+    "options": false,
+    "actions": [
+      {
+        "kind": "log"
+      }
+    ]
+  },
+  {
+    "checkpoint": false,
+    "op": "addEventListener",
+    "targetRef": "host",
+    "type": "t",
+    "fnId": "c1",
+    "label": "cap1",
+    "options": true,
+    "actions": [
+      {
+        "kind": "log"
+      }
+    ]
+  },
+  {
+    "checkpoint": false,
+    "op": "addEventListener",
+    "targetRef": "host",
+    "type": "t",
+    "fnId": "b2",
+    "label": "bub2",
+    "options": false,
+    "actions": [
+      {
+        "kind": "log"
+      }
+    ]
+  },
+  {
+    "checkpoint": false,
+    "op": "addEventListener",
+    "targetRef": "host",
+    "type": "t",
+    "fnId": "c2",
+    "label": "cap2",
+    "options": true,
+    "actions": [
+      {
+        "kind": "log"
+      }
+    ]
+  },
+  {
+    "checkpoint": false,
+    "op": "dispatchEvent",
+    "targetRef": "host",
+    "type": "t",
+    "bubbles": true,
+    "cancelable": true
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
+  }
+]
+```
+期望 vs 实际差异（字段级）：
+
+| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
+|---|---|---|
+| `$.events[0].label` | `cap1` | `bub1` |
+| `$.events[1].label` | `cap2` | `cap1` |
+| `$.events[2].label` | `bub1` | `bub2` |
+| `$.events[3].label` | `bub2` | `cap2` |
+
+- Chrome 事件轨迹：`["cap1:t@2(dP=false)","cap2:t@2(dP=false)","bub1:t@2(dP=false)","bub2:t@2(dP=false)"]`
+- 桥接事件轨迹：`["bub1:t@2(dP=false)","cap1:t@2(dP=false)","bub2:t@2(dP=false)","cap2:t@2(dP=false)"]`
+- Chrome outerHTML：`<div><div></div></div>`
+- 桥 outerHTML：`<div><div></div></div>`
+
+### D-EVENT-02 · AT_TARGET capture 监听器调用 stopPropagation() 未阻止同节点 bubble 监听器（P0）
+
+- **受影响用例（1）**：`ev-004`
+- **建议修改位置**：audit/src/dom-bridge/events.mjs:572-577（stopPropagationFn）与 :627-630（节点内循环只检查 immediateStopped）
+- **根因分析**：与 Chromium 140 实测一致：在 target 节点的 capture 监听器中调用 `stopPropagation()`（而非 `stopImmediatePropagation()`），会阻止传播到祖先冒泡阶段，同时**也会阻止目标节点上非捕获（bubble）监听器的执行**（因为 Chrome 内部 AT_TARGET 分「捕获监听子阶段」与「冒泡监听子阶段」，子阶段边界检查 stop propagation flag）。而 events.mjs 在 AT_TARGET 单轮循环中只检查 `state.immediateStopped`，因此 `stopPropagation()` 后同 target 的 bubble 监听器仍然触发（本例 Chrome 只触发 `p-cap` 与 `c-cap-stop` 共 2 条事件，桥触发了 4 条）。
+- **建议修复方案**：将 AT_TARGET 拆为捕获/冒泡两个子循环时，在子循环边界检查 `state.propagationStopped`（捕获子循环内 `stopPropagation` 不阻断同节点其余 capture 监听器，但阻断进入目标 bubble 子阶段与后续祖先冒泡；bubble 子循环内 `stopPropagation` 不阻断同节点后续 bubble 监听器，但阻断祖先冒泡）。这与 D-EVENT-01 可同一次修复。
+
+**精确复现示例**：`ev-004` — AT_TARGET capture 监听器 stopPropagation 阻止同节点 bubble 监听（Chrome 行为）（armMode=`pure-js-bridge-core`）
+
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
+```json
+[
+  {
+    "op": "createElement",
+    "tag": "div",
+    "as": "host",
+    "recordCheckpoint": false
+  },
+  {
+    "op": "appendChild",
+    "targetRef": "$root",
+    "childRef": "host",
+    "recordCheckpoint": false
+  },
+  {
+    "checkpoint": false,
+    "op": "createElement",
+    "tag": "div",
+    "as": "p"
+  },
+  {
+    "checkpoint": false,
+    "op": "appendChild",
+    "targetRef": "host",
+    "childRef": "p"
+  },
+  {
+    "checkpoint": false,
+    "op": "createElement",
+    "tag": "span",
+    "as": "c"
+  },
+  {
+    "checkpoint": false,
+    "op": "appendChild",
+    "targetRef": "p",
+    "childRef": "c"
+  },
+  {
+    "checkpoint": false,
+    "op": "addEventListener",
+    "targetRef": "p",
+    "type": "u",
+    "fnId": "pc",
+    "label": "p-cap",
+    "options": true,
+    "actions": [
+      {
+        "kind": "log"
+      }
+    ]
+  },
+  {
+    "checkpoint": false,
+    "op": "addEventListener",
+    "targetRef": "c",
+    "type": "u",
+    "fnId": "cs",
+    "label": "c-cap-stop",
+    "options": true,
+    "actions": [
+      {
+        "kind": "log"
+      },
+      {
+        "kind": "stopPropagation"
+      }
+    ]
+  },
+  {
+    "checkpoint": false,
+    "op": "addEventListener",
+    "targetRef": "c",
+    "type": "u",
+    "fnId": "cb1",
+    "label": "c-bub1",
+    "options": false,
+    "actions": [
+      {
+        "kind": "log"
+      }
+    ]
+  },
+  {
+    "checkpoint": false,
+    "op": "addEventListener",
+    "targetRef": "c",
+    "type": "u",
+    "fnId": "cb2",
+    "label": "c-bub2",
+    "options": false,
+    "actions": [
+      {
+        "kind": "log"
+      }
+    ]
+  },
+  {
+    "checkpoint": false,
+    "op": "addEventListener",
+    "targetRef": "p",
+    "type": "u",
+    "fnId": "pb",
+    "label": "p-bub",
+    "options": false,
+    "actions": [
+      {
+        "kind": "log"
+      }
+    ]
+  },
+  {
+    "checkpoint": false,
+    "op": "dispatchEvent",
+    "targetRef": "c",
+    "type": "u",
+    "bubbles": true,
+    "cancelable": true
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
+  }
+]
+```
+期望 vs 实际差异（字段级）：
+
+| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
+|---|---|---|
+| `$.events.length` | `2` | `4` |
+| `$.events[2]` | `undefined` | `{"type":"u","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0/span0","eventPhase":2,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"c-bub…` |
+| `$.events[3]` | `undefined` | `{"type":"u","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0/span0","eventPhase":2,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"c-bub…` |
+
+- Chrome 事件轨迹：`["p-cap:u@1(dP=false)","c-cap-stop:u@2(dP=false)"]`
+- 桥接事件轨迹：`["p-cap:u@1(dP=false)","c-cap-stop:u@2(dP=false)","c-bub1:u@2(dP=false)","c-bub2:u@2(dP=false)"]`
+- Chrome outerHTML：`<div><div><div><span></span></div></div></div>`
+- 桥 outerHTML：`<div><div><div><span></span></div></div></div>`
+
+### D-EVENT-03 · dispatchEventW3C 在派发开始时一次性快照所有节点监听列表，漏触发「祖先在冒泡/捕获途中新注册的监听器」（P1）
+
+- **受影响用例（2）**：`ev-024`、`ev-025`
+- **建议修改位置**：audit/src/dom-bridge/events.mjs:614-621（`snapshotsByNode` 一次性预快照全部节点）与 :635-636（`meta.addedSeq > state.startSeq` 全局跳过）
+- **根因分析**：DOM 规范中「added during dispatch 不触发」只针对**当前节点已开始处理其监听器列表之后**新增的监听器；对尚未到达的祖先节点（如 target bubble 监听器执行时向祖先 `p` 添加 bubble 监听器），Chrome 在随后冒泡到 `p` 时会触发该新监听器；同理祖先 capture 阶段向 target 添加的监听器在到达 target 时也会触发（已在 Chromium 140 实测确认：`ev-024` Chrome 输出 `[c-first, p-existing, p-added-in-bubble]`）。events.mjs 在 dispatch 开始一次性快照所有 path 节点，并用全局 `startSeq` 过滤 `addedSeq > startSeq`，导致这些合法的新监听器被漏掉。
+- **建议修复方案**：改为**在到达每个节点、即将调用 `invokeOnNode` 时**才快照该节点的监听器列表（而不是 dispatch 入口统一快照），并移除基于全局 `startSeq` 的 `addedSeq` 过滤（当前节点内新增监听器的排除由「进入节点时已快照」自然保证）。
+
+**精确复现示例**：`ev-024` — 目标处理器中向祖先新增 bubble 监听器：Chrome 在本次冒泡到祖先时执行（捕获快照差异探测）（armMode=`pure-js-bridge-core`）
+
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
+```json
+[
+  {
+    "op": "createElement",
+    "tag": "div",
+    "as": "host",
+    "recordCheckpoint": false
+  },
+  {
+    "op": "appendChild",
+    "targetRef": "$root",
+    "childRef": "host",
+    "recordCheckpoint": false
+  },
+  {
+    "checkpoint": false,
+    "op": "createElement",
+    "tag": "div",
+    "as": "p"
+  },
+  {
+    "checkpoint": false,
+    "op": "appendChild",
+    "targetRef": "host",
+    "childRef": "p"
+  },
+  {
+    "checkpoint": false,
+    "op": "createElement",
+    "tag": "span",
+    "as": "c"
+  },
+  {
+    "checkpoint": false,
+    "op": "appendChild",
+    "targetRef": "p",
+    "childRef": "c"
+  },
+  {
+    "checkpoint": false,
+    "op": "addEventListener",
+    "targetRef": "p",
+    "type": "zz",
+    "fnId": "pOld",
+    "label": "p-existing",
+    "actions": [
+      {
+        "kind": "log"
+      }
+    ]
+  },
+  {
+    "checkpoint": false,
+    "op": "addEventListener",
+    "targetRef": "c",
+    "type": "zz",
+    "fnId": "cFirst",
+    "label": "c-first",
+    "options": false,
+    "actions": [
+      {
+        "kind": "log"
+      },
+      {
+        "kind": "addListener",
+        "targetRef": "p",
+        "type": "zz",
+        "handlerFnId": "pAdded",
+        "label": "p-added-in-bubble",
+        "actions": [
+          {
+            "kind": "log"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "checkpoint": false,
+    "op": "dispatchEvent",
+    "targetRef": "c",
+    "type": "zz",
+    "bubbles": true
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
+  }
+]
+```
+期望 vs 实际差异（字段级）：
+
+| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
+|---|---|---|
+| `$.events.length` | `3` | `2` |
+| `$.events[2]` | `{"type":"zz","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0","eventPhase":3,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"p-added-in…` | `undefined` |
+
+- Chrome 事件轨迹：`["c-first:zz@2(dP=false)","p-existing:zz@3(dP=false)","p-added-in-bubble:zz@3(dP=false)"]`
+- 桥接事件轨迹：`["c-first:zz@2(dP=false)","p-existing:zz@3(dP=false)"]`
+- Chrome outerHTML：`<div><div><div><span></span></div></div></div>`
+- 桥 outerHTML：`<div><div><div><span></span></div></div></div>`
+
+### D-DS-01 · dataset Proxy 未校验属性名合法性：非法键名（含连字符 / data- 前缀）静默写入而 Chrome 抛 SyntaxError（P1）
+
+- **受影响用例（1）**：`ds-011`
+- **建议修改位置**：audit/src/dom-bridge/value-guards.mjs:1262-1283（createDataset `toAttrKey` 与 `set` trap）
+- **根因分析**：`ds["foo-bar"] = "1"` 与 `ds["data-foo"] = "2"` 在 Chrome 中抛 `SyntaxError`（`DOMStringMap` 属性名不得包含 `-`（短横线），也不得以 `data-` 开头 —— `("data-foo" in ds)` 在 Chrome 中恒 false）。桥 `createDataset` 的 `toAttrKey` 对任意字符串直接拼接 `data-` + camelToKebab，`set` trap 不抛错直接写入 `attrs["data-foo-bar"]`、`attrs["data-foo"]`，实测 Chrome 最终 DOM 为 `<div></div>`，桥最终 DOM 为 `<div data-foo="2" data-foo-bar="1"></div>`。
+- **建议修复方案**：在 `createDataset` Proxy 的 `set`（以及 `get` 如需严格对齐）trap 增加 `DOMStringMap` 名称校验：`prop` 含 `-`（`\\u002d`）时抛 `SyntaxError` DOMException（注意纯 JS 无全局 DOMException 时构造 `Error` 并设 `name="SyntaxError"`）；在 `toAttrKey` 中注意 `"data-foo"` 以 `data-` 开头本就不合法，不应剥离 `data-` 前缀后映射（现有 `s.startsWith("data-")` 分支会把 `ds["data-foo"]` 映射到 `data-foo` 造成冲突）。
+
+**精确复现示例**：`ds-011` — dataset 非法属性名（含连字符或 data- 前缀）写入抛 SyntaxError 且不产生属性（armMode=`pure-js-bridge-core`）
+
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
 [
   {
@@ -96,71 +495,20 @@
     "checkpoint": false,
     "op": "datasetKeys",
     "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.finalDom.innerHTML` | `<div></div>` | `<div data-foo="2" data-foo-bar="1"></div>` |
-| `$.finalDom.outerHTML` | `<div><div></div></div>` | `<div><div data-foo="2" data-foo-bar="1"></div></div>` |
-| `$.moBatchCount` | `1` | `3` |
-| `$.moBatches.length` | `1` | `3` |
-| `$.moBatches[1]` | `undefined` | `[{"addedCount":0,"attributeName":"data-foo-bar","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` |
-| `$.moBatches[2]` | `undefined` | `[{"addedCount":0,"attributeName":"data-foo","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div></div></div>`
-- 桥 outerHTML：`<div><div data-foo="2" data-foo-bar="1"></div></div>`
-- Chrome MO 批次计数 / 记录数：`1 / 1`；桥 MO 批次计数 / 记录数：`3 / 3`
-
-### 差异簇 #2：`bridge-over-dom-adapter|dataset|$.finalDom.innerHTML|true`（1 个用例）
-
-- **受影响用例**：`ds-011`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - 检查 createDataset 的 toAttrKey（:1262-1266）与 Proxy get/set/has/ownKeys 陷阱（:1271-1315）：非法属性名（含连字符 foo-bar、前缀 data-foo）在 Chrome 中应抛 SyntaxError；`'data-foo' in dataset` 应为 false。
-
-**复现示例：`ds-011` — dataset 非法属性名（含连字符或 data- 前缀）写入抛 SyntaxError 且不产生属性**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
   },
   {
     "checkpoint": false,
-    "op": "datasetSet",
-    "targetRef": "host",
-    "key": "foo-bar",
-    "value": "1"
-  },
-  {
-    "checkpoint": false,
-    "op": "datasetSet",
-    "targetRef": "host",
-    "key": "data-foo",
-    "value": "2"
-  },
-  {
-    "checkpoint": false,
-    "op": "datasetKeys",
+    "op": "snapshot",
     "targetRef": "host"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
   }
 ]
 ```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+期望 vs 实际差异（字段级）：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
@@ -169,23 +517,22 @@
 | `$.moBatchCount` | `1` | `3` |
 | `$.moBatches.length` | `1` | `3` |
 | `$.moBatches[1]` | `undefined` | `[{"addedCount":0,"attributeName":"data-foo-bar","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` |
-| `$.moBatches[2]` | `undefined` | `[{"addedCount":0,"attributeName":"data-foo","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` |
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
 - Chrome outerHTML：`<div><div></div></div>`
 - 桥 outerHTML：`<div><div data-foo="2" data-foo-bar="1"></div></div>`
-- Chrome MO 批次计数 / 记录数：`1 / 1`；桥 MO 批次计数 / 记录数：`3 / 3`
 
-### 差异簇 #3：`pure-js-bridge-core|dataset|$.moBatchCount|true`（1 个用例）
+### D-ATTR-01 · 同值短路跳过 W3C MutationObserver 属性记录（与 Chrome MO 批次不一致）（P2（设计取舍，需 M2 门口径裁决））
 
-- **受影响用例**：`ds-014`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - 检查 createDataset 的 toAttrKey（:1262-1266）与 Proxy get/set/has/ownKeys 陷阱（:1271-1315）：非法属性名（含连字符 foo-bar、前缀 data-foo）在 Chrome 中应抛 SyntaxError；`'data-foo' in dataset` 应为 false。
+- **受影响用例（8）**：`attr-002`、`attr-013`、`attr-016`、`cl-005`、`cl-007`、`cl-013`、`ds-014`、`geo-008`
+- **建议修改位置**：audit/src/dom-bridge/value-guards.mjs:855-883（setAttributeGuarded 同值早退）、:1347-1359（createGuardedClassList guard 集合相等早退）及 innerhtml-bridge.mjs textContent 同值早退
+- **根因分析**：Chrome DOM 规范规定：即便 `setAttribute("title", "same")` 与现有值完全相同、或 `classList.add` 添加已存在的类、或 `innerHTML = html` 写入完全相同的文本，Chrome **仍会**投递对应的 `MutationObserver` `attributes` / `childList` 记录（只是不重算布局/样式）。audit 桥为了性能做了同值短路（`unchangedResult("same-value")`），跳过一切变更通知。`docs/05 §6.3.2` 已明确声明这是有意的性能取舍（因为 9 款游戏 `new MutationObserver` 源码实测为 0），但若 M2 门的 Oracle 包含「MO 回调批次计数」，该取舍会导致 MO 维度对拍不一致。
+- **建议修复方案**：维持引擎内部 dirty/layout 短路不变（保护性能收益）；若 M2 门要求 W3C `MutationObserver` 严格一致，则在桥对外暴露的独立轻量 W3C `MutationObserver` 缓冲里按规范补记同值 `attributes` / `childList` 记录（与 layout/paint dirty 解耦），或在 M2 门口径中明确将 MO 排除在 P0 游戏可观测行为外。另 `cl-012` 附带 MO `oldValue` 类名顺序差异（`c b` vs `b c`）同样来自类集合变更批处理实现。
 
-**复现示例：`ds-014` — dataset 连写同值与改值对 data-* 属性与 MO 的影响**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
+**精确复现示例**：`ds-014` — dataset 连写同值与改值对 data-* 属性与 MO 的影响（armMode=`pure-js-bridge-core`）
 
-最小操作步骤（计划 JSON 子集）：
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
 [
   {
@@ -238,10 +585,15 @@
     "op": "getAttribute",
     "targetRef": "host",
     "name": "data-counter"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
   }
 ]
 ```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+期望 vs 实际差异（字段级）：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
@@ -250,23 +602,22 @@
 | `$.moBatches[3]` | `[{"addedCount":0,"attributeName":"data-counter","oldValue":"1","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` | `undefined` |
 | `$.moRecordCount` | `4` | `3` |
 | `$.steps[5].moBatchCountSoFar` | `3` | `2` |
-| `$.steps[7].moBatchCountSoFar` | `4` | `3` |
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
 - Chrome outerHTML：`<div><div data-counter="2"></div></div>`
 - 桥 outerHTML：`<div><div data-counter="2"></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 4`；桥 MO 批次计数 / 记录数：`3 / 3`
 
-### 差异簇 #4：`bridge-over-dom-adapter|dataset|$.moBatchCount|true`（1 个用例）
+### D-ATTR-02 · 布尔属性 `disabled` 写入值被硬编码覆写为 "disabled"，与 Chrome 保留原字符串不符（P1）
 
-- **受影响用例**：`ds-014`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - 检查 createDataset 的 toAttrKey（:1262-1266）与 Proxy get/set/has/ownKeys 陷阱（:1271-1315）：非法属性名（含连字符 foo-bar、前缀 data-foo）在 Chrome 中应抛 SyntaxError；`'data-foo' in dataset` 应为 false。
+- **受影响用例（2）**：`act-008`、`attr-012`
+- **建议修改位置**：audit/src/dom-bridge/value-guards.mjs:720-725（applyAttributeValue `disabled` 分支）
+- **根因分析**：`applyAttributeValue` 对布尔属性 `disabled` 执行 `attrs.disabled = "disabled"`，无论调用者传入的是 `""` 还是 `"false"`。Chrome 中 `setAttribute("disabled", "false")` 或 `setAttribute("disabled", "")` 在 `getAttribute("disabled")` 与 `outerHTML` 中**原样保留**传入字符串（布尔语义只看 `hasAttribute` 存在性）。实测 Chrome `<button disabled="false">` 的属性值为 `"false"`，桥为 `"disabled"`（这导致 `disabled` IDL 读取在 `attr-011` 中也受影响：`setDisabled(false)` 后 bridge UINode `attrs.disabled` 被写成 `"disabled"` 残留，见下条）。
+- **建议修复方案**：`attrs[key] = strValue` 原样保存字符串值；对于 typora UINode `get disabled() { return !!this.attrs.disabled }` 对 `""` 为 falsy 的问题，应通过桥宿主适配器覆盖 `disabled` getter 为 `this.hasAttribute("disabled")`（或宿主层兼容处理），而不是篡改 `attrs` 存储值。
 
-**复现示例：`ds-014` — dataset 连写同值与改值对 data-* 属性与 MO 的影响**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
+**精确复现示例**：`attr-012` — disabled 属性字面量字符串值保留探测（Chrome 原样 vs guard 规范化）（armMode=`pure-js-bridge-core`）
 
-最小操作步骤（计划 JSON 子集）：
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
 [
   {
@@ -283,71 +634,59 @@
   },
   {
     "checkpoint": false,
-    "op": "datasetSet",
+    "op": "setAttribute",
     "targetRef": "host",
-    "key": "counter",
-    "value": 1
-  },
-  {
-    "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "datasetSet",
-    "targetRef": "host",
-    "key": "counter",
-    "value": 1
-  },
-  {
-    "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "datasetSet",
-    "targetRef": "host",
-    "key": "counter",
-    "value": 2
-  },
-  {
-    "checkpoint": false,
-    "op": "microtaskCheckpoint"
+    "name": "disabled",
+    "value": "false"
   },
   {
     "checkpoint": false,
     "op": "getAttribute",
     "targetRef": "host",
-    "name": "data-counter"
+    "name": "disabled"
+  },
+  {
+    "checkpoint": false,
+    "op": "snapshot",
+    "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "disabledGet",
+    "targetRef": "host"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
   }
 ]
 ```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+期望 vs 实际差异（字段级）：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
-| `$.moBatchCount` | `4` | `3` |
-| `$.moBatches.length` | `4` | `3` |
-| `$.moBatches[3]` | `[{"addedCount":0,"attributeName":"data-counter","oldValue":"1","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` | `undefined` |
-| `$.moRecordCount` | `4` | `3` |
-| `$.steps[5].moBatchCountSoFar` | `3` | `2` |
-| `$.steps[7].moBatchCountSoFar` | `4` | `3` |
+| `$.finalDom.innerHTML` | `<div disabled="false"></div>` | `<div disabled="disabled"></div>` |
+| `$.finalDom.outerHTML` | `<div><div disabled="false"></div></div>` | `<div><div disabled="disabled"></div></div>` |
+| `$.steps[3].value` | `false` | `disabled` |
+| `$.steps[4].snapshot.attributes.disabled` | `false` | `disabled` |
+| `$.steps[4].snapshot.outerHTML` | `<div disabled="false"></div>` | `<div disabled="disabled"></div>` |
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div data-counter="2"></div></div>`
-- 桥 outerHTML：`<div><div data-counter="2"></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 4`；桥 MO 批次计数 / 记录数：`3 / 3`
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
+- Chrome outerHTML：`<div><div disabled="false"></div></div>`
+- 桥 outerHTML：`<div><div disabled="disabled"></div></div>`
 
-### 差异簇 #5：`pure-js-bridge-core|classlist|$.finalDom.innerHTML|true`（3 个用例）
+### D-CL-01 · setAttribute("class", ...) 与 className setter 覆写 class 属性原文（空白与重复 token 被压平），与 Chrome DOM 属性语义不同（P2（宿主类模型设计差异））
 
-- **受影响用例**：`cl-004`、`cl-014`、`cl-017`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - createGuardedClassList 的 add/remove/toggle（:1362-1384）静默 trim/忽略含空格 token，而 Chrome DOMTokenList 对空串抛 SyntaxError、含 HTML 空白抛 InvalidCharacterError。注意：在桥接 UINode 宿主上 class 属性由 `_classes` 规范化序列化，Chrome 原生 `setAttribute("class", " b  a ")` 则保留原始字符串到 getAttribute/className/outerHTML。
+- **受影响用例（3）**：`cl-004`、`cl-014`、`cl-017`
+- **建议修改位置**：audit/src/dom-bridge/value-guards.mjs:861-872（setAttributeGuarded class 分支）与 :962（`delete node.attrs.class`）
+- **根因分析**：Chrome 中 `class` 是**普通字符串内容属性**：`el.setAttribute("class", " b  a b ")` 后 `el.getAttribute("class")` 与 `outerHTML` 保留字面 `" b  a b "`（`classList` token 集合另算为 `["b","a"]`）；`class="alpha beta"` 改为 `class="beta alpha"` 会更新字符串顺序。桥 `setAttributeGuarded` 对 `class` 用 `parseClassTokens` 去重排序为 Set，并在 `applyClassChange` 中 `delete node.attrs.class`，仅由 `_classes` 生成规范化串（`"b a"`、`"alpha beta"`）。这是 `UINode` 以 Set 存类名的架构取舍（typora `tree.js` 亦如此），与 Chrome 字符串属性原文存在可观测差异。
+- **建议修复方案**：如游戏代码只通过 `classList`/`className` token 语义消费（本项目 137 处 classList 用法全部如此），可接受 token 集合规范化并在 M2 口径说明；若需严格对齐 `getAttribute("class")`/`outerHTML` 字符串，需在 `attrs.class` 额外缓存原始赋值字符串（同步到 `classList` 写操作时更新为 join 结果）。
 
-**复现示例：`cl-004` — setAttribute class 含多空格与重复 token：token 集合去重但属性原文保留在 Chrome**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
+**精确复现示例**：`cl-004` — setAttribute class 含多空格与重复 token：token 集合去重但属性原文保留在 Chrome（armMode=`pure-js-bridge-core`）
 
-最小操作步骤（计划 JSON 子集）：
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
 [
   {
@@ -391,10 +730,20 @@
     "checkpoint": false,
     "op": "classNameGet",
     "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "snapshot",
+    "targetRef": "host"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
   }
 ]
 ```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+期望 vs 实际差异（字段级）：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
@@ -403,17 +752,22 @@
 | `$.steps[5].value` | ` b  a b ` | `b a` |
 | `$.steps[6].snapshot.attributes.class` | `b a b` | `b a` |
 | `$.steps[6].snapshot.outerHTML` | `<div class="b a b"></div>` | `<div class="b a"></div>` |
-| `$.steps[7].snapshot.attributes.class` | `b a b` | `b a` |
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
 - Chrome outerHTML：`<div><div class="b a b"></div></div>`
 - 桥 outerHTML：`<div><div class="b a"></div></div>`
-- Chrome MO 批次计数 / 记录数：`2 / 2`；桥 MO 批次计数 / 记录数：`2 / 2`
 
-**复现示例：`cl-014` — classList.value setter 多空格字符串解析为 token 集合**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
+### D-HTML-01 · innerHTML 标记路径未做 HTML 输入流换行归一化（\r\n 与 \r 保留为字面回车）（P1）
 
-最小操作步骤（计划 JSON 子集）：
+- **受影响用例（1）**：`html-013`
+- **建议修改位置**：audit/src/reconcile/skeleton.mjs:494 tokenizeHtml（未做 \\r\\n→\\n 预处理）与 innerhtml-bridge.mjs:128-145 classifyPlainStringFastPath（仅纯文本快路径归一化了 \\r）
+- **根因分析**：HTML5 规范规定解析器在输入流预处理阶段统一把 `\\r\\n` 和孤立 `\\r` 转成 `\\n`。innerHTML 桥的纯文本快路径（`textOnly`）正确做了 `.replace(/\\r\\n?/g, "\\n")`（第一段 `'line1\\r\\nline2\\rend'` 输出正确），但只要字符串含 `<` 进入 `kind:"markup"`（第二段 `<p>a\\r\\nb\\rc</p>`），`tokenizeHtml`/`parseTemplate`/`planReconcile` 全程未做换行预处理，直接把 `\\r\\n` 写进文本节点（Chrome 输出 `<p>a\\nb\\nc</p>`，桥输出 `<p>a\\r\\nb\\rc</p>`）。注：`bridge-over-dom-adapter` 的 innerHTML 回退走原生 DOM parser，因此该臂此处一致。
+- **建议修复方案**：在 `src/reconcile/skeleton.mjs` 的 `parseTemplate` / `parseHtml` / `tokenizeHtml` 入口统一执行 `String(source).replace(/\\r\\n?/g, "\\n")`（HTML 输入流换行归一化），或在 `innerhtml-bridge.mjs` 调 `parseTemplate` 前对字符串输入统一规范化 `\\r`。需在 `skeleton.mjs`（不在本任务 scope 内）另立修复任务。
+
+**精确复现示例**：`html-013` — innerHTML 文本 \r\n 与 \r 归一化为 \n（armMode=`pure-js-bridge-core`）
+
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
 [
   {
@@ -430,61 +784,68 @@
   },
   {
     "checkpoint": false,
-    "op": "classNameSet",
+    "op": "setInnerHTML",
     "targetRef": "host",
-    "value": "  first   second  first  "
+    "html": "line1\r\nline2\rend"
   },
   {
     "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "contains",
-    "args": [
-      "first"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "contains",
-    "args": [
-      "second"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classNameGet",
+    "op": "textContentGet",
     "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "getInnerHTML",
+    "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "setInnerHTML",
+    "targetRef": "host",
+    "html": "<p>a\r\nb\rc</p>"
+  },
+  {
+    "checkpoint": false,
+    "op": "textContentGet",
+    "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "getInnerHTML",
+    "targetRef": "host"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
   }
 ]
 ```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+期望 vs 实际差异（字段级）：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
-| `$.finalDom.innerHTML` | `<div class="first second first"></div>` | `<div class="first second"></div>` |
-| `$.finalDom.outerHTML` | `<div><div class="first second first"></div></div>` | `<div><div class="first second"></div></div>` |
-| `$.steps[5].value` | `  first   second  first  ` | `first second` |
-| `$.steps[6].snapshot.attributes.class` | `first second first` | `first second` |
-| `$.steps[6].snapshot.outerHTML` | `<div class="first second first"></div>` | `<div class="first second"></div>` |
-| `$.steps[7].snapshot.attributes.class` | `first second first` | `first second` |
+| `$.finalDom.innerHTML` | `<div><p>a\nb\nc</p></div>` | `<div><p>a\nbc</p></div>` |
+| `$.finalDom.outerHTML` | `<div><div><p>a\nb\nc</p></div></div>` | `<div><div><p>a\nbc</p></div></div>` |
+| `$.finalDom.textContent` | `a\nb\nc` | `a\nbc` |
+| `$.steps[6].value` | `a\nb\nc` | `a\nbc` |
+| `$.steps[7].value` | `<p>a\nb\nc</p>` | `<p>a\nbc</p>` |
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div class="first second first"></div></div>`
-- 桥 outerHTML：`<div><div class="first second"></div></div>`
-- Chrome MO 批次计数 / 记录数：`2 / 2`；桥 MO 批次计数 / 记录数：`2 / 2`
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
+- Chrome outerHTML：`<div><div><p>a\nb\nc</p></div></div>`
+- 桥 outerHTML：`<div><div><p>a\nbc</p></div></div>`
 
-### 差异簇 #6：`bridge-over-dom-adapter|classlist|$.finalDom.innerHTML|true`（3 个用例）
+### D-HTML-02 · innerHTML 结构化路径（parseTemplate/planReconcile）丢弃 HTML 注释节点 `<!--...-->`（P2）
 
-- **受影响用例**：`cl-004`、`cl-014`、`cl-017`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - createGuardedClassList 的 add/remove/toggle（:1362-1384）静默 trim/忽略含空格 token，而 Chrome DOMTokenList 对空串抛 SyntaxError、含 HTML 空白抛 InvalidCharacterError。注意：在桥接 UINode 宿主上 class 属性由 `_classes` 规范化序列化，Chrome 原生 `setAttribute("class", " b  a ")` 则保留原始字符串到 getAttribute/className/outerHTML。
+- **受影响用例（2）**：`html-020`、`html-029`
+- **建议修改位置**：audit/src/reconcile/skeleton.mjs:958（`if (tok.type === \'comment\' || tok.type === \'decl\') continue;`）与 innerhtml-bridge.mjs:2439（仅 textOnly/emptyClear 短路，含注释的 markup 进入 reconcile）
+- **根因分析**：Chrome 原生 `innerHTML` 保留注释节点（`innerHTML` getter 序列化包含 `<!-- note -->`，`textContent` 不含注释文本）。而 audit 模板编译器 `skeleton.mjs` 的 `buildPlanTree` 在遍历 token 时直接 `continue` 丢弃所有 `comment` 和 `decl` token（对模板编译合理），但 `innerhtml-bridge.mjs` 的拦截器把**含 HTML 注释的运行时字符串**也送进 `parseTemplate` → `planReconcile`，结果生成的 DOM 丢失注释节点（`textContent` 一致都是 `ab`，但 `innerHTML`/`outerHTML` 少了 `<!-- note -->`）。同理若模板对 `<script>` 等在 `parseTemplate` 标 `fastEligible:false` 会回退保留注释，而普通 `<p>a<!-- note -->b</p>` `fastEligible:true` 被吞注释。
+- **建议修复方案**：在 `innerhtml-bridge.mjs` 对纯静态字符串（无 slot 插值且含 `<!--`）评估是否值得为注释保真走 host parser fallback（类似 `<script>` 的处理），或在 `skeleton.mjs` 计划树支持注释节点并在 materialize 时创建 Comment 节点（注意需同步评估对现有模板 shape key / 节点计数的影响）。
 
-**复现示例：`cl-004` — setAttribute class 含多空格与重复 token：token 集合去重但属性原文保留在 Chrome**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
+**精确复现示例**：`html-020` — 注释节点在 innerHTML 序列化中保留但不进入 textContent（armMode=`pure-js-bridge-core`）
 
-最小操作步骤（计划 JSON 子集）：
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
 [
   {
@@ -501,56 +862,57 @@
   },
   {
     "checkpoint": false,
-    "op": "setAttribute",
+    "op": "setInnerHTML",
     "targetRef": "host",
-    "name": "class",
-    "value": " b  a b "
+    "html": "<p>a<!-- note -->b</p>"
   },
   {
     "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "contains",
-    "args": [
-      "b"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "contains",
-    "args": [
-      "a"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classNameGet",
+    "op": "textContentGet",
     "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "getInnerHTML",
+    "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "outerHTMLGet",
+    "targetRef": "host"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
   }
 ]
 ```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+期望 vs 实际差异（字段级）：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
-| `$.finalDom.innerHTML` | `<div class="b a b"></div>` | `<div class="b a"></div>` |
-| `$.finalDom.outerHTML` | `<div><div class="b a b"></div></div>` | `<div><div class="b a"></div></div>` |
-| `$.steps[5].value` | ` b  a b ` | `b a` |
-| `$.steps[6].snapshot.attributes.class` | `b a b` | `b a` |
-| `$.steps[6].snapshot.outerHTML` | `<div class="b a b"></div>` | `<div class="b a"></div>` |
-| `$.steps[7].snapshot.attributes.class` | `b a b` | `b a` |
+| `$.finalDom.innerHTML` | `<div><p>a<!-- note -->b</p></div>` | `<div><p>ab</p></div>` |
+| `$.finalDom.outerHTML` | `<div><div><p>a<!-- note -->b</p></div></div>` | `<div><div><p>ab</p></div></div>` |
+| `$.steps[4].value` | `<p>a<!-- note -->b</p>` | `<p>ab</p>` |
+| `$.steps[5].value` | `<div><p>a<!-- note -->b</p></div>` | `<div><p>ab</p></div>` |
+| `$.steps[6].snapshot.innerHTML` | `<p>a<!-- note -->b</p>` | `<p>ab</p>` |
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div class="b a b"></div></div>`
-- 桥 outerHTML：`<div><div class="b a"></div></div>`
-- Chrome MO 批次计数 / 记录数：`2 / 2`；桥 MO 批次计数 / 记录数：`2 / 2`
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
+- Chrome outerHTML：`<div><div><p>a<!-- note -->b</p></div></div>`
+- 桥 outerHTML：`<div><div><p>ab</p></div></div>`
 
-**复现示例：`cl-014` — classList.value setter 多空格字符串解析为 token 集合**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
+### D-HTML-03 · textContent 同值赋值后 Text 节点身份保留与 Chrome 不一致（UINode 性能短路设计）（P2（宿主 UINode 已知性能优化，与 Chrome DOM 不同））
 
-最小操作步骤（计划 JSON 子集）：
+- **受影响用例（2）**：`html-010`、`html-015`
+- **建议修改位置**：宿主 UINode `textContent` setter（typora `tree.js:4339-4342` 同值早退契约，及 docs/05 §8.3 明确保留的同值短路规则）
+- **根因分析**：Chromium 140 实测：`el.textContent = el.textContent`（同值再赋）会替换旧 Text 节点（`firstChild` 引用变为新节点，`textContentIdentityCheck` 返回 `false`），并产生 MO `childList` 记录；而宿主 UINode（以及桥 `textOnly` 快路径同值 noop）保留原 Text 节点（返回 `true`）。这是 docs/05 §8.3 为消除 97.9% HUD 无效刷新而刻意设计的优化，属于文档已声明的「以不触发重排为前提的同值短路」。
+- **建议修复方案**：保持内部同值短路（对游戏可见状态零影响）；如 M2 门不检查 Text 节点对象引用同一性或同值 MO 记录，建议将此类宿主 UINode 引用恒等性从 P0 游戏行为对拍口径中豁免并记录为已知设计取舍。
+
+**精确复现示例**：`html-010` — innerHTML 纯文本无标签无实体：走 textOnly 快路径且 DOM 为单个文本节点（armMode=`pure-js-bridge-core`）
+
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
 [
   {
@@ -567,61 +929,76 @@
   },
   {
     "checkpoint": false,
-    "op": "classNameSet",
+    "op": "setInnerHTML",
     "targetRef": "host",
-    "value": "  first   second  first  "
+    "html": "<b>old</b>"
   },
   {
     "checkpoint": false,
-    "op": "classList",
+    "op": "setInnerHTML",
     "targetRef": "host",
-    "method": "contains",
-    "args": [
-      "first"
-    ]
+    "html": "纯文本 123"
   },
   {
     "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "contains",
-    "args": [
-      "second"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classNameGet",
+    "op": "textContentGet",
     "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "getInnerHTML",
+    "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "outerHTMLGet",
+    "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "textContentIdentityCheck",
+    "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "setInnerHTML",
+    "targetRef": "host",
+    "html": "纯文本 123"
+  },
+  {
+    "checkpoint": false,
+    "op": "textContentIdentityCheck",
+    "targetRef": "host"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
   }
 ]
 ```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+期望 vs 实际差异（字段级）：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
-| `$.finalDom.innerHTML` | `<div class="first second first"></div>` | `<div class="first second"></div>` |
-| `$.finalDom.outerHTML` | `<div><div class="first second first"></div></div>` | `<div><div class="first second"></div></div>` |
-| `$.steps[5].value` | `  first   second  first  ` | `first second` |
-| `$.steps[6].snapshot.attributes.class` | `first second first` | `first second` |
-| `$.steps[6].snapshot.outerHTML` | `<div class="first second first"></div>` | `<div class="first second"></div>` |
-| `$.steps[7].snapshot.attributes.class` | `first second first` | `first second` |
+| `$.steps[7].value` | `false` | `true` |
+| `$.steps[9].value` | `false` | `true` |
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div class="first second first"></div></div>`
-- 桥 outerHTML：`<div><div class="first second"></div></div>`
-- Chrome MO 批次计数 / 记录数：`2 / 2`；桥 MO 批次计数 / 记录数：`2 / 2`
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
+- Chrome outerHTML：`<div><div>纯文本 123</div></div>`
+- 桥 outerHTML：`<div><div>纯文本 123</div></div>`
 
-### 差异簇 #7：`pure-js-bridge-core|classlist|$.moBatchCount|true`（2 个用例）
+### D-HTML-04 · innerHTML HTML5 树构建边界（`<p>` 遇块级闭合后空 `<p></p>` 恢复 / HTML 注释 / `<tr><td>` 插入模式细节）与纯 JS 简化片段解析或模板树构建不完全一致（P2（复杂 HTML5 树构建边界））
 
-- **受影响用例**：`cl-005`、`cl-013`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - createGuardedClassList 的 add/remove/toggle（:1362-1384）静默 trim/忽略含空格 token，而 Chrome DOMTokenList 对空串抛 SyntaxError、含 HTML 空白抛 InvalidCharacterError。注意：在桥接 UINode 宿主上 class 属性由 `_classes` 规范化序列化，Chrome 原生 `setAttribute("class", " b  a ")` 则保留原始字符串到 getAttribute/className/outerHTML。
+- **受影响用例（1）**：`html-019`
+- **建议修改位置**：audit/src/dom-bridge/innerhtml-bridge.mjs 回退片段解析路径（纯 JS 简化 HTML 片段解析器）与 `src/reconcile/skeleton.mjs` `buildPlanTree` close 标签处理
+- **根因分析**：`<p>para<div>block</div></p>` 在 HTML5 tree builder 中：`<div>` 开启时关闭 `<p>`，末尾游离的 `</p>` 闭合标签匹配不到开启的 `<p>` 时，HTML5「in body」规则会**插入一个新的空 `<p>` 再立即关闭它**，因此 Chrome `innerHTML` 结果为 `<p>para</p><div>block</div><p></p>`（`bridge-over-dom-adapter` 用原生 DOM 回退解析与 Chrome 一致）。纯 JS 简化片段解析器只按栈查找匹配的开启标签关闭，未实现游离 `</p>` 生成空 `<p>` 的 HTML5 规则，结果缺少末尾 `<p></p>`。类似地 `html-016`/`html-025` 等若涉及复杂 foster parenting / 格式元素重建也属于纯 JS 简化解析器的 HTML5 边界。
+- **建议修复方案**：桥接层对纯静态普通片段若需要严格 HTML5 树构建对齐，建议在宿主 L3 回退时委托完整 HTML5 parser（浏览器端原生 `innerHTML` 解析器或 wx 端完整 HTML5 片段解析器），而不是长期维护简化栈式解析器去覆盖全部 HTML5 树构建规则。
 
-**复现示例：`cl-005` — classList.add 重复添加已有类不改变顺序也不新增重复项**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
+**精确复现示例**：`html-019` — p 标签遇到块级 div 自动闭合（armMode=`pure-js-bridge-core`）
 
-最小操作步骤（计划 JSON 子集）：
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
 [
   {
@@ -638,362 +1015,57 @@
   },
   {
     "checkpoint": false,
-    "op": "classList",
+    "op": "setInnerHTML",
     "targetRef": "host",
-    "method": "add",
-    "args": [
-      "x",
-      "y"
-    ]
+    "html": "<p>para<div>block</div></p>"
   },
   {
     "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "add",
-    "args": [
-      "x"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "add",
-    "args": [
-      "x",
-      "y",
-      "z"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classNameGet",
+    "op": "getInnerHTML",
     "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "outerHTMLGet",
+    "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "textContentGet",
+    "targetRef": "host"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
   }
 ]
 ```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+期望 vs 实际差异（字段级）：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
-| `$.moBatchCount` | `4` | `3` |
-| `$.moBatches.length` | `4` | `3` |
-| `$.moBatches[3]` | `[{"addedCount":0,"attributeName":"class","oldValue":"x y","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` | `undefined` |
-| `$.moRecordCount` | `4` | `3` |
+| `$.finalDom.innerHTML` | `<div><p>para</p><div>block</div><p></p></div>` | `<div><p>para</p><div>block</div></div>` |
+| `$.finalDom.outerHTML` | `<div><div><p>para</p><div>block</div><p></p></div></div>` | `<div><div><p>para</p><div>block</div></div></div>` |
+| `$.steps[3].value` | `<p>para</p><div>block</div><p></p>` | `<p>para</p><div>block</div>` |
+| `$.steps[4].value` | `<div><p>para</p><div>block</div><p></p></div>` | `<div><p>para</p><div>block</div></div>` |
+| `$.steps[6].snapshot.innerHTML` | `<p>para</p><div>block</div><p></p>` | `<p>para</p><div>block</div>` |
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div class="x y z"></div></div>`
-- 桥 outerHTML：`<div><div class="x y z"></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 4`；桥 MO 批次计数 / 记录数：`3 / 3`
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
+- Chrome outerHTML：`<div><div><p>para</p><div>block</div><p></p></div></div>`
+- 桥 outerHTML：`<div><div><p>para</p><div>block</div></div></div>`
 
-**复现示例：`cl-013` — classList.replace oldName 不存在或同名替换的返回值**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
+### D-OTHER-01 · 其他差异分组（pure-js-bridge-core|classlist|true）：classlist 类共 1 个用例（待评估）
 
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "add",
-    "args": [
-      "present"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "replace",
-    "args": [
-      "absent",
-      "newOne"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "replace",
-    "args": [
-      "present",
-      "present"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classNameGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+- **受影响用例（1）**：`cl-012`
+- **建议修改位置**：src/dom-bridge/ 或桥宿主适配层（见首条 diff 路径）
+- **根因分析**：见下方逐条 diff 与 reproSteps（未被现有规则目录覆盖的残差差异，全部保留在 mismatchList 中未做任何隐藏）。
+- **建议修复方案**：结合首条 diff 路径与 reproSteps 在后续任务定位。
 
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatchCount` | `3` | `2` |
-| `$.moBatches.length` | `3` | `2` |
-| `$.moBatches[2]` | `[{"addedCount":0,"attributeName":"class","oldValue":"present","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` | `undefined` |
-| `$.moRecordCount` | `3` | `2` |
+**精确复现示例**：`cl-012` — classList.replace 正常替换与替换目标已存在时去重（armMode=`pure-js-bridge-core`）
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div class="present"></div></div>`
-- 桥 outerHTML：`<div><div class="present"></div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`2 / 2`
-
-### 差异簇 #8：`bridge-over-dom-adapter|classlist|$.moBatchCount|true`（2 个用例）
-
-- **受影响用例**：`cl-005`、`cl-013`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - createGuardedClassList 的 add/remove/toggle（:1362-1384）静默 trim/忽略含空格 token，而 Chrome DOMTokenList 对空串抛 SyntaxError、含 HTML 空白抛 InvalidCharacterError。注意：在桥接 UINode 宿主上 class 属性由 `_classes` 规范化序列化，Chrome 原生 `setAttribute("class", " b  a ")` 则保留原始字符串到 getAttribute/className/outerHTML。
-
-**复现示例：`cl-005` — classList.add 重复添加已有类不改变顺序也不新增重复项**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "add",
-    "args": [
-      "x",
-      "y"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "add",
-    "args": [
-      "x"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "add",
-    "args": [
-      "x",
-      "y",
-      "z"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classNameGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatchCount` | `4` | `3` |
-| `$.moBatches.length` | `4` | `3` |
-| `$.moBatches[3]` | `[{"addedCount":0,"attributeName":"class","oldValue":"x y","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` | `undefined` |
-| `$.moRecordCount` | `4` | `3` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div class="x y z"></div></div>`
-- 桥 outerHTML：`<div><div class="x y z"></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 4`；桥 MO 批次计数 / 记录数：`3 / 3`
-
-**复现示例：`cl-013` — classList.replace oldName 不存在或同名替换的返回值**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "add",
-    "args": [
-      "present"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "replace",
-    "args": [
-      "absent",
-      "newOne"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "replace",
-    "args": [
-      "present",
-      "present"
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classNameGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatchCount` | `3` | `2` |
-| `$.moBatches.length` | `3` | `2` |
-| `$.moBatches[2]` | `[{"addedCount":0,"attributeName":"class","oldValue":"present","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` | `undefined` |
-| `$.moRecordCount` | `3` | `2` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div class="present"></div></div>`
-- 桥 outerHTML：`<div><div class="present"></div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`2 / 2`
-
-### 差异簇 #9：`pure-js-bridge-core|classlist|$.moBatches[i][i].oldValue|true`（2 个用例）
-
-- **受影响用例**：`cl-007`、`cl-012`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - createGuardedClassList 的 add/remove/toggle（:1362-1384）静默 trim/忽略含空格 token，而 Chrome DOMTokenList 对空串抛 SyntaxError、含 HTML 空白抛 InvalidCharacterError。注意：在桥接 UINode 宿主上 class 属性由 `_classes` 规范化序列化，Chrome 原生 `setAttribute("class", " b  a ")` 则保留原始字符串到 getAttribute/className/outerHTML。
-
-**复现示例：`cl-007` — classList.toggle 显式 force true/false 幂等返回当前状态**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "toggle",
-    "args": [
-      "sel",
-      true
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "toggle",
-    "args": [
-      "sel",
-      true
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "toggle",
-    "args": [
-      "sel",
-      false
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "toggle",
-    "args": [
-      "sel",
-      false
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classList",
-    "targetRef": "host",
-    "method": "toggle",
-    "args": [
-      "sel",
-      true
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "classNameGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatches[3][0].oldValue` | `` | `null` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div class="sel"></div></div>`
-- 桥 outerHTML：`<div><div class="sel"></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 4`；桥 MO 批次计数 / 记录数：`4 / 4`
-
-**复现示例：`cl-012` — classList.replace 正常替换与替换目标已存在时去重**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
 [
   {
@@ -1051,32 +1123,41 @@
     "checkpoint": false,
     "op": "classNameGet",
     "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "snapshot",
+    "targetRef": "host"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
   }
 ]
 ```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+期望 vs 实际差异（字段级）：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
 | `$.moBatches[3][0].oldValue` | `c b` | `b c` |
 | `$.moBatches[4][0].oldValue` | `c b d` | `b c d` |
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
 - Chrome outerHTML：`<div><div class="c d"></div></div>`
 - 桥 outerHTML：`<div><div class="c d"></div></div>`
-- Chrome MO 批次计数 / 记录数：`5 / 5`；桥 MO 批次计数 / 记录数：`5 / 5`
 
-### 差异簇 #10：`bridge-over-dom-adapter|classlist|$.moBatches[i].length|true`（1 个用例）
+### D-OTHER-02 · 其他差异分组（bridge-over-dom-adapter|classlist|true）：classlist 类共 1 个用例（待评估）
 
-- **受影响用例**：`cl-012`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - createGuardedClassList.replace（:1385-1398）在 `cur.has(b) && a !== b` 分支先 `cur.delete(a)` 再 `guard(...)`，此时 guard 内 `prevSet` 读取的是已被删除 a 的 `_classes`（引用同一 Set 时甚至引用不同步），且 Chrome replace 在目标 token 已存在时会把 oldName 移除并将 newName 保留在原位置语义合并（Chrome 实测 `b a`.replace(a,b) => `b`，`c a b`.replace(a,b) => `c b`）。建议直接基于目标 token 序列一次性计算去重后的有序结果再 applyClassChange。
-  - createGuardedClassList 的 add/remove/toggle（:1362-1384）静默 trim/忽略含空格 token，而 Chrome DOMTokenList 对空串抛 SyntaxError、含 HTML 空白抛 InvalidCharacterError。注意：在桥接 UINode 宿主上 class 属性由 `_classes` 规范化序列化，Chrome 原生 `setAttribute("class", " b  a ")` 则保留原始字符串到 getAttribute/className/outerHTML。
+- **受影响用例（1）**：`cl-012`
+- **建议修改位置**：bridge-over-dom-adapter 的宿主 DOM 存储适配层 / 桥守卫层
+- **根因分析**：见下方逐条 diff 与 reproSteps（未被现有规则目录覆盖的残差差异，全部保留在 mismatchList 中未做任何隐藏）。
+- **建议修复方案**：结合首条 diff 路径与 reproSteps 在后续任务定位。
 
-**复现示例：`cl-012` — classList.replace 正常替换与替换目标已存在时去重**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
+**精确复现示例**：`cl-012` — classList.replace 正常替换与替换目标已存在时去重（armMode=`bridge-over-dom-adapter`）
 
-最小操作步骤（计划 JSON 子集）：
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
 [
   {
@@ -1134,10 +1215,20 @@
     "checkpoint": false,
     "op": "classNameGet",
     "targetRef": "host"
+  },
+  {
+    "checkpoint": false,
+    "op": "snapshot",
+    "targetRef": "host"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
   }
 ]
 ```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+期望 vs 实际差异（字段级）：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
@@ -1147,462 +1238,21 @@
 | `$.moBatches[4][0].oldValue` | `c b d` | `b c d` |
 | `$.moRecordCount` | `5` | `6` |
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
 - Chrome outerHTML：`<div><div class="c d"></div></div>`
 - 桥 outerHTML：`<div><div class="c d"></div></div>`
-- Chrome MO 批次计数 / 记录数：`5 / 5`；桥 MO 批次计数 / 记录数：`5 / 6`
 
-### 差异簇 #11：`pure-js-bridge-core|attributes|$.moBatchCount|true`（4 个用例）
+### D-OTHER-03 · 其他差异分组（pure-js-bridge-core|attributes|true）：attributes 类共 1 个用例（待评估）
 
-- **受影响用例**：`attr-002`、`attr-011`、`attr-013`、`attr-016`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - setAttributeGuarded 对同值写直接 unchangedResult("same-value")（:881-882），不会触发 W3C MutationObserver 的 attributes 记录（Chrome 每次 setAttribute 都会入队一条 oldValue 记录，无论值是否相同）。docs/05 §6.3.2 明确将此列为「不破坏布局/级联的性能短路取舍」，但与「与 Chrome 同输入 P0 行为 100% 含 MO 回调批次计数」口径不一致——若 M2 门要求 MO 严格一致，需在桥独立轻量 MO 缓冲中补记同值属性记录。
+- **受影响用例（1）**：`attr-015`
+- **建议修改位置**：src/dom-bridge/ 或桥宿主适配层（见首条 diff 路径）
+- **根因分析**：见下方逐条 diff 与 reproSteps（未被现有规则目录覆盖的残差差异，全部保留在 mismatchList 中未做任何隐藏）。
+- **建议修复方案**：结合首条 diff 路径与 reproSteps 在后续任务定位。
 
-**复现示例：`attr-002` — setAttribute 同名同值连续写：bridge 同值短路对 MO 批次数 vs Chrome 行为**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
+**精确复现示例**：`attr-015` — applyAttributeDiff 批量差异更新只写真正变化的属性（armMode=`pure-js-bridge-core`）
 
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "title",
-    "value": "same"
-  },
-  {
-    "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "title",
-    "value": "same"
-  },
-  {
-    "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "title",
-    "value": "same"
-  },
-  {
-    "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "host",
-    "name": "title"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatchCount` | `4` | `2` |
-| `$.moBatches.length` | `4` | `2` |
-| `$.moBatches[2]` | `[{"addedCount":0,"attributeName":"title","oldValue":"same","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` | `undefined` |
-| `$.moBatches[3]` | `[{"addedCount":0,"attributeName":"title","oldValue":"same","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` | `undefined` |
-| `$.moRecordCount` | `4` | `2` |
-| `$.steps[5].moBatchCountSoFar` | `3` | `2` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div title="same"></div></div>`
-- 桥 outerHTML：`<div><div title="same"></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 4`；桥 MO 批次计数 / 记录数：`2 / 2`
-
-**复现示例：`attr-011` — 布尔属性 disabled IDL 与属性存在性同步（setAttribute / disabled setter / remove）**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setDisabled",
-    "targetRef": "host",
-    "value": true
-  },
-  {
-    "checkpoint": false,
-    "op": "disabledGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "hasAttribute",
-    "targetRef": "host",
-    "name": "disabled"
-  },
-  {
-    "checkpoint": false,
-    "op": "setDisabled",
-    "targetRef": "host",
-    "value": false
-  },
-  {
-    "checkpoint": false,
-    "op": "disabledGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "hasAttribute",
-    "targetRef": "host",
-    "name": "disabled"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "disabled",
-    "value": "disabled"
-  },
-  {
-    "checkpoint": false,
-    "op": "disabledGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatchCount` | `2` | `4` |
-| `$.moBatches.length` | `2` | `4` |
-| `$.moBatches[2]` | `undefined` | `[{"addedCount":0,"attributeName":"disabled","oldValue":"disabled","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` |
-| `$.moBatches[3]` | `undefined` | `[{"addedCount":0,"attributeName":"disabled","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` |
-| `$.moRecordCount` | `2` | `4` |
-| `$.steps[4].value` | `false` | `true` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div disabled="disabled"></div></div>`
-- 桥 outerHTML：`<div><div disabled="disabled"></div></div>`
-- Chrome MO 批次计数 / 记录数：`2 / 2`；桥 MO 批次计数 / 记录数：`4 / 4`
-
-### 差异簇 #12：`bridge-over-dom-adapter|attributes|$.moBatchCount|true`（2 个用例）
-
-- **受影响用例**：`attr-002`、`attr-016`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - setAttributeGuarded 对同值写直接 unchangedResult("same-value")（:881-882），不会触发 W3C MutationObserver 的 attributes 记录（Chrome 每次 setAttribute 都会入队一条 oldValue 记录，无论值是否相同）。docs/05 §6.3.2 明确将此列为「不破坏布局/级联的性能短路取舍」，但与「与 Chrome 同输入 P0 行为 100% 含 MO 回调批次计数」口径不一致——若 M2 门要求 MO 严格一致，需在桥独立轻量 MO 缓冲中补记同值属性记录。
-
-**复现示例：`attr-002` — setAttribute 同名同值连续写：bridge 同值短路对 MO 批次数 vs Chrome 行为**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "title",
-    "value": "same"
-  },
-  {
-    "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "title",
-    "value": "same"
-  },
-  {
-    "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "title",
-    "value": "same"
-  },
-  {
-    "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "host",
-    "name": "title"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatchCount` | `4` | `2` |
-| `$.moBatches.length` | `4` | `2` |
-| `$.moBatches[2]` | `[{"addedCount":0,"attributeName":"title","oldValue":"same","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` | `undefined` |
-| `$.moBatches[3]` | `[{"addedCount":0,"attributeName":"title","oldValue":"same","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` | `undefined` |
-| `$.moRecordCount` | `4` | `2` |
-| `$.steps[5].moBatchCountSoFar` | `3` | `2` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div title="same"></div></div>`
-- 桥 outerHTML：`<div><div title="same"></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 4`；桥 MO 批次计数 / 记录数：`2 / 2`
-
-**复现示例：`attr-016` — setAttribute 写入 src 相对字符串保留原值（不解析成绝对 URL）**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "img",
-    "as": "im"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "host",
-    "childRef": "im"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "im",
-    "name": "src",
-    "value": "assets/icon.png"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "im",
-    "name": "src"
-  },
-  {
-    "checkpoint": false,
-    "op": "srcGet",
-    "targetRef": "im"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "im",
-    "name": "src",
-    "value": "assets/icon.png"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "im",
-    "name": "src"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatchCount` | `4` | `3` |
-| `$.moBatches.length` | `4` | `3` |
-| `$.moBatches[3]` | `[{"addedCount":0,"attributeName":"src","oldValue":"assets/icon.png","removedCount":0,"targetPath":"$root/div0/img0","type":"attributes"}]` | `undefined` |
-| `$.moRecordCount` | `4` | `3` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div><img src="assets/icon.png"></div></div>`
-- 桥 outerHTML：`<div><div><img src="assets/icon.png"></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 4`；桥 MO 批次计数 / 记录数：`3 / 3`
-
-### 差异簇 #13：`pure-js-bridge-core|attributes|$.finalDom.innerHTML|true`（1 个用例）
-
-- **受影响用例**：`attr-012`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - value-guards.mjs :720-725 对布尔属性 `disabled` 强制写 `attrs.disabled = "disabled"`，而 Chrome `setAttribute("disabled", "false")` 保留原字符串 `"false"` 在 getAttribute 与 outerHTML 中（布尔语义只看存在性）。建议对 disabled 存储原始 strValue（如 UINode disabled getter 需要非空字符串兼容，请核 UINode `!!attrs.disabled` 对 `""` 的特判）并单独核对。
-
-**复现示例：`attr-012` — disabled 属性字面量字符串值保留探测（Chrome 原样 vs guard 规范化）**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "disabled",
-    "value": "false"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "host",
-    "name": "disabled"
-  },
-  {
-    "checkpoint": false,
-    "op": "disabledGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.finalDom.innerHTML` | `<div disabled="false"></div>` | `<div disabled="disabled"></div>` |
-| `$.finalDom.outerHTML` | `<div><div disabled="false"></div></div>` | `<div><div disabled="disabled"></div></div>` |
-| `$.steps[3].value` | `false` | `disabled` |
-| `$.steps[4].snapshot.attributes.disabled` | `false` | `disabled` |
-| `$.steps[4].snapshot.outerHTML` | `<div disabled="false"></div>` | `<div disabled="disabled"></div>` |
-| `$.steps[5].value` | `false` | `true` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div disabled="false"></div></div>`
-- 桥 outerHTML：`<div><div disabled="disabled"></div></div>`
-- Chrome MO 批次计数 / 记录数：`2 / 2`；桥 MO 批次计数 / 记录数：`2 / 2`
-
-### 差异簇 #14：`bridge-over-dom-adapter|attributes|$.finalDom.innerHTML|true`（1 个用例）
-
-- **受影响用例**：`attr-012`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - value-guards.mjs :720-725 对布尔属性 `disabled` 强制写 `attrs.disabled = "disabled"`，而 Chrome `setAttribute("disabled", "false")` 保留原字符串 `"false"` 在 getAttribute 与 outerHTML 中（布尔语义只看存在性）。建议对 disabled 存储原始 strValue（如 UINode disabled getter 需要非空字符串兼容，请核 UINode `!!attrs.disabled` 对 `""` 的特判）并单独核对。
-
-**复现示例：`attr-012` — disabled 属性字面量字符串值保留探测（Chrome 原样 vs guard 规范化）**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "disabled",
-    "value": "false"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "host",
-    "name": "disabled"
-  },
-  {
-    "checkpoint": false,
-    "op": "disabledGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.finalDom.innerHTML` | `<div disabled="false"></div>` | `<div disabled="disabled"></div>` |
-| `$.finalDom.outerHTML` | `<div><div disabled="false"></div></div>` | `<div><div disabled="disabled"></div></div>` |
-| `$.steps[3].value` | `false` | `disabled` |
-| `$.steps[4].snapshot.attributes.disabled` | `false` | `disabled` |
-| `$.steps[4].snapshot.outerHTML` | `<div disabled="false"></div>` | `<div disabled="disabled"></div>` |
-| `$.steps[6].snapshot.attributes.disabled` | `false` | `disabled` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div disabled="false"></div></div>`
-- 桥 outerHTML：`<div><div disabled="disabled"></div></div>`
-- Chrome MO 批次计数 / 记录数：`2 / 2`；桥 MO 批次计数 / 记录数：`2 / 2`
-
-### 差异簇 #15：`pure-js-bridge-core|attributes|$.moBatches[i].length|true`（1 个用例）
-
-- **受影响用例**：`attr-015`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - setAttributeGuarded 对同值写直接 unchangedResult("same-value")（:881-882），不会触发 W3C MutationObserver 的 attributes 记录（Chrome 每次 setAttribute 都会入队一条 oldValue 记录，无论值是否相同）。docs/05 §6.3.2 明确将此列为「不破坏布局/级联的性能短路取舍」，但与「与 Chrome 同输入 P0 行为 100% 含 MO 回调批次计数」口径不一致——若 M2 门要求 MO 严格一致，需在桥独立轻量 MO 缓冲中补记同值属性记录。
-
-**复现示例：`attr-015` — applyAttributeDiff 批量差异更新只写真正变化的属性**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
 [
   {
@@ -1666,10 +1316,15 @@
     "op": "getAttribute",
     "targetRef": "host",
     "name": "data-c"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
   }
 ]
 ```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+期望 vs 实际差异（字段级）：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
@@ -1678,23 +1333,22 @@
 | `$.moBatches[3][0].oldValue` | `1` | `2` |
 | `$.moBatches[3][1].attributeName` | `data-b` | `data-c` |
 | `$.moBatches[3][1].oldValue` | `2` | `null` |
-| `$.moBatches[3][2]` | `{"addedCount":0,"attributeName":"data-c","removedCount":0,"targetPath":"$root/div0","type":"attributes"}` | `undefined` |
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
 - Chrome outerHTML：`<div><div data-a="1" data-b="3" data-c="4"></div></div>`
 - 桥 outerHTML：`<div><div data-a="1" data-b="3" data-c="4"></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 6`；桥 MO 批次计数 / 记录数：`4 / 5`
 
-### 差异簇 #16：`bridge-over-dom-adapter|attributes|$.moBatches[i].length|true`（1 个用例）
+### D-OTHER-04 · 其他差异分组（bridge-over-dom-adapter|attributes|true）：attributes 类共 1 个用例（待评估）
 
-- **受影响用例**：`attr-015`
-- **建议修改位置**：`audit/src/dom-bridge/value-guards.mjs`
-  - setAttributeGuarded 对同值写直接 unchangedResult("same-value")（:881-882），不会触发 W3C MutationObserver 的 attributes 记录（Chrome 每次 setAttribute 都会入队一条 oldValue 记录，无论值是否相同）。docs/05 §6.3.2 明确将此列为「不破坏布局/级联的性能短路取舍」，但与「与 Chrome 同输入 P0 行为 100% 含 MO 回调批次计数」口径不一致——若 M2 门要求 MO 严格一致，需在桥独立轻量 MO 缓冲中补记同值属性记录。
+- **受影响用例（1）**：`attr-015`
+- **建议修改位置**：bridge-over-dom-adapter 的宿主 DOM 存储适配层 / 桥守卫层
+- **根因分析**：见下方逐条 diff 与 reproSteps（未被现有规则目录覆盖的残差差异，全部保留在 mismatchList 中未做任何隐藏）。
+- **建议修复方案**：结合首条 diff 路径与 reproSteps 在后续任务定位。
 
-**复现示例：`attr-015` — applyAttributeDiff 批量差异更新只写真正变化的属性**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
+**精确复现示例**：`attr-015` — applyAttributeDiff 批量差异更新只写真正变化的属性（armMode=`bridge-over-dom-adapter`）
 
-最小操作步骤（计划 JSON 子集）：
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
 [
   {
@@ -1758,10 +1412,15 @@
     "op": "getAttribute",
     "targetRef": "host",
     "name": "data-c"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
   }
 ]
 ```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+期望 vs 实际差异（字段级）：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
@@ -1770,610 +1429,22 @@
 | `$.moBatches[3][0].oldValue` | `1` | `2` |
 | `$.moBatches[3][1].attributeName` | `data-b` | `data-c` |
 | `$.moBatches[3][1].oldValue` | `2` | `null` |
-| `$.moBatches[3][2]` | `{"addedCount":0,"attributeName":"data-c","removedCount":0,"targetPath":"$root/div0","type":"attributes"}` | `undefined` |
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
 - Chrome outerHTML：`<div><div data-a="1" data-b="3" data-c="4"></div></div>`
 - 桥 outerHTML：`<div><div data-a="1" data-b="3" data-c="4"></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 6`；桥 MO 批次计数 / 记录数：`4 / 5`
 
-### 差异簇 #17：`pure-js-bridge-core|innerhtml|$.moBatches[i].length|true`（11 个用例）
+### D-OTHER-05 · 其他差异分组（bridge-over-dom-adapter|innerhtml|false）：innerhtml 类共 5 个用例（待评估）
 
-- **受影响用例**：`html-006`、`html-007`、`html-008`、`html-011`、`html-016`、`html-022`、`html-023`、`html-024`、`html-025`、`html-028`、`html-030`
-- **建议修改位置**：`audit/src/dom-bridge/innerhtml-bridge.mjs / value-guards.mjs / src/reconcile/skeleton.mjs`
-  - 纯 JS 片段解析回退路径使用 tokenizeHtml + decodeHtmlEntities：ENTITY_RE（skeleton.mjs:207）要求实体必须以 `;` 结尾（Chrome HTML5 允许部分无分号命名实体如 `&amp `，且数值字符引用可无分号 `&#65`），codePointText（:212）对 C1 控制码（0x80–0x9F，如 `&#128;` 应为 € U+20AC）未做 Windows-1252 映射。建议扩展 decodeHtmlEntities 覆盖 HTML5 常见无分号实体与数字引用 C1 映射表。
+- **受影响用例（5）**：`html-013`、`html-019`、`html-020`、`html-026`、`html-029`
+- **建议修改位置**：bridge-over-dom-adapter 的宿主 DOM 存储适配层 / 桥守卫层
+- **根因分析**：见下方逐条 diff 与 reproSteps（未被现有规则目录覆盖的残差差异，全部保留在 mismatchList 中未做任何隐藏）。
+- **建议修复方案**：结合首条 diff 路径与 reproSteps 在后续任务定位。
 
-**复现示例：`html-006` — innerHTML 序列化 round-trip：读回 innerHTML 再写回不丢结构**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
+**精确复现示例**：`html-013` — innerHTML 文本 \r\n 与 \r 归一化为 \n（armMode=`bridge-over-dom-adapter`）
 
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<div class=\"a\"><span>S1</span> &amp; <b>B2</b><input type=\"text\" value=\"v\"></div>"
-  },
-  {
-    "checkpoint": false,
-    "op": "innerHTMLRoundTrip",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "queryAllCount",
-    "targetRef": "host",
-    "selector": "span"
-  },
-  {
-    "checkpoint": false,
-    "op": "queryAllCount",
-    "targetRef": "host",
-    "selector": "b"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatches[2].length` | `1` | `4` |
-| `$.moBatches[2][0].addedCount` | `1` | `0` |
-| `$.moBatches[2][0].attributeName` | `null` | `style` |
-| `$.moBatches[2][0].oldValue` | `null` | `` |
-| `$.moBatches[2][0].removedCount` | `1` | `0` |
-| `$.moBatches[2][0].targetPath` | `$root/div0` | `$root/div0/div0` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div><div class="a"><span>S1</span> &amp; <b>B2</b><input type="text" value="v"></div></div></div>`
-- 桥 outerHTML：`<div><div><div class="a"><span>S1</span> &amp; <b>B2</b><input type="text" value="v"></div></div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`3 / 6`
-
-**复现示例：`html-007` — innerHTML 含 script 标签：脚本不执行且文本保留**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<script>if (window) window.__domP0Pwn = (window.__domP0Pwn || 0) + 1;</script><p>after</p>"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "queryAllCount",
-    "targetRef": "host",
-    "selector": "script"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatches[1].length` | `1` | `2` |
-| `$.moBatches[1][0].addedCount` | `2` | `1` |
-| `$.moBatches[1][1]` | `undefined` | `{"addedCount":1,"removedCount":0,"targetPath":"$root/div0","type":"childList"}` |
-| `$.moRecordCount` | `2` | `3` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div><script>if (window) window.__domP0Pwn = (window.__domP0Pwn \|\| 0) + 1;</script><p>after</p></div></div>`
-- 桥 outerHTML：`<div><div><script>if (window) window.__domP0Pwn = (window.__domP0Pwn \|\| 0) + 1;</script><p>after</p></div></div>`
-- Chrome MO 批次计数 / 记录数：`2 / 2`；桥 MO 批次计数 / 记录数：`2 / 3`
-
-### 差异簇 #18：`bridge-over-dom-adapter|innerhtml|$.moBatchCount|true`（2 个用例）
-
-- **受影响用例**：`html-006`、`html-010`
-- **建议修改位置**：`audit/src/dom-bridge/innerhtml-bridge.mjs / value-guards.mjs / src/reconcile/skeleton.mjs`
-  - 纯 JS 片段解析回退路径使用 tokenizeHtml + decodeHtmlEntities：ENTITY_RE（skeleton.mjs:207）要求实体必须以 `;` 结尾（Chrome HTML5 允许部分无分号命名实体如 `&amp `，且数值字符引用可无分号 `&#65`），codePointText（:212）对 C1 控制码（0x80–0x9F，如 `&#128;` 应为 € U+20AC）未做 Windows-1252 映射。建议扩展 decodeHtmlEntities 覆盖 HTML5 常见无分号实体与数字引用 C1 映射表。
-
-**复现示例：`html-006` — innerHTML 序列化 round-trip：读回 innerHTML 再写回不丢结构**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<div class=\"a\"><span>S1</span> &amp; <b>B2</b><input type=\"text\" value=\"v\"></div>"
-  },
-  {
-    "checkpoint": false,
-    "op": "innerHTMLRoundTrip",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "queryAllCount",
-    "targetRef": "host",
-    "selector": "span"
-  },
-  {
-    "checkpoint": false,
-    "op": "queryAllCount",
-    "targetRef": "host",
-    "selector": "b"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatchCount` | `3` | `2` |
-| `$.moBatches.length` | `3` | `2` |
-| `$.moBatches[2]` | `[{"addedCount":1,"removedCount":1,"targetPath":"$root/div0","type":"childList"}]` | `undefined` |
-| `$.moRecordCount` | `3` | `2` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div><div class="a"><span>S1</span> &amp; <b>B2</b><input type="text" value="v"></div></div></div>`
-- 桥 outerHTML：`<div><div><div class="a"><span>S1</span> &amp; <b>B2</b><input type="text" value="v"></div></div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`2 / 2`
-
-**复现示例：`html-010` — innerHTML 纯文本无标签无实体：走 textOnly 快路径且 DOM 为单个文本节点**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<b>old</b>"
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "纯文本 123"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentIdentityCheck",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "纯文本 123"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentIdentityCheck",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatchCount` | `6` | `5` |
-| `$.moBatches.length` | `6` | `5` |
-| `$.moBatches[2].length` | `1` | `2` |
-| `$.moBatches[2][0].addedCount` | `1` | `0` |
-| `$.moBatches[2][1]` | `undefined` | `{"addedCount":1,"removedCount":0,"targetPath":"$root/div0","type":"childList"}` |
-| `$.moBatches[5]` | `[{"addedCount":1,"removedCount":1,"targetPath":"$root/div0","type":"childList"}]` | `undefined` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div>纯文本 123</div></div>`
-- 桥 outerHTML：`<div><div>纯文本 123</div></div>`
-- Chrome MO 批次计数 / 记录数：`6 / 6`；桥 MO 批次计数 / 记录数：`5 / 6`
-
-### 差异簇 #19：`bridge-over-dom-adapter|innerhtml|$.moBatches[i].length|true`（8 个用例）
-
-- **受影响用例**：`html-008`、`html-011`、`html-016`、`html-023`、`html-024`、`html-025`、`html-028`、`html-030`
-- **建议修改位置**：`audit/src/dom-bridge/innerhtml-bridge.mjs / value-guards.mjs / src/reconcile/skeleton.mjs`
-  - 纯 JS 片段解析回退路径使用 tokenizeHtml + decodeHtmlEntities：ENTITY_RE（skeleton.mjs:207）要求实体必须以 `;` 结尾（Chrome HTML5 允许部分无分号命名实体如 `&amp `，且数值字符引用可无分号 `&#65`），codePointText（:212）对 C1 控制码（0x80–0x9F，如 `&#128;` 应为 € U+20AC）未做 Windows-1252 映射。建议扩展 decodeHtmlEntities 覆盖 HTML5 常见无分号实体与数字引用 C1 映射表。
-
-**复现示例：`html-008` — innerHTML 含 onerror 属性与 <img>：属性字符串保留但不执行业务脚本**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<img src=\"x-invalid.png\" onerror=\"window.__pwnErr=1\" alt=\"A &amp; B\"><div>ok</div>"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "queryFirst",
-    "targetRef": "host",
-    "selector": "img",
-    "as": "im"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "im",
-    "name": "onerror"
-  },
-  {
-    "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "im",
-    "name": "alt"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatches[1].length` | `1` | `2` |
-| `$.moBatches[1][0].addedCount` | `2` | `1` |
-| `$.moBatches[1][1]` | `undefined` | `{"addedCount":1,"removedCount":0,"targetPath":"$root/div0","type":"childList"}` |
-| `$.moRecordCount` | `2` | `3` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div><img alt="A &amp; B" onerror="window.__pwnErr=1" src="x-invalid.png"><div>ok</div></div></div>`
-- 桥 outerHTML：`<div><div><img alt="A &amp; B" onerror="window.__pwnErr=1" src="x-invalid.png"><div>ok</div></div></div>`
-- Chrome MO 批次计数 / 记录数：`2 / 2`；桥 MO 批次计数 / 记录数：`2 / 3`
-
-**复现示例：`html-011` — innerHTML 赋纯空格 "   " 保留空白 Text 节点而不是清空**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<i>x</i>"
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "   "
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatches[2].length` | `1` | `2` |
-| `$.moBatches[2][0].addedCount` | `1` | `0` |
-| `$.moBatches[2][1]` | `undefined` | `{"addedCount":1,"removedCount":0,"targetPath":"$root/div0","type":"childList"}` |
-| `$.moRecordCount` | `3` | `4` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div>   </div></div>`
-- 桥 outerHTML：`<div><div>   </div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`3 / 4`
-
-### 差异簇 #20：`pure-js-bridge-core|innerhtml|$.moBatchCount|true`（2 个用例）
-
-- **受影响用例**：`html-010`、`html-015`
-- **建议修改位置**：`audit/src/dom-bridge/innerhtml-bridge.mjs / value-guards.mjs / src/reconcile/skeleton.mjs`
-  - 纯 JS 片段解析回退路径使用 tokenizeHtml + decodeHtmlEntities：ENTITY_RE（skeleton.mjs:207）要求实体必须以 `;` 结尾（Chrome HTML5 允许部分无分号命名实体如 `&amp `，且数值字符引用可无分号 `&#65`），codePointText（:212）对 C1 控制码（0x80–0x9F，如 `&#128;` 应为 € U+20AC）未做 Windows-1252 映射。建议扩展 decodeHtmlEntities 覆盖 HTML5 常见无分号实体与数字引用 C1 映射表。
-
-**复现示例：`html-010` — innerHTML 纯文本无标签无实体：走 textOnly 快路径且 DOM 为单个文本节点**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<b>old</b>"
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "纯文本 123"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentIdentityCheck",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "纯文本 123"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentIdentityCheck",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatchCount` | `6` | `3` |
-| `$.moBatches.length` | `6` | `3` |
-| `$.moBatches[2].length` | `1` | `2` |
-| `$.moBatches[2][0].addedCount` | `1` | `0` |
-| `$.moBatches[2][1]` | `undefined` | `{"addedCount":1,"removedCount":0,"targetPath":"$root/div0","type":"childList"}` |
-| `$.moBatches[3]` | `[{"addedCount":1,"removedCount":1,"targetPath":"$root/div0","type":"childList"}]` | `undefined` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div>纯文本 123</div></div>`
-- 桥 outerHTML：`<div><div>纯文本 123</div></div>`
-- Chrome MO 批次计数 / 记录数：`6 / 6`；桥 MO 批次计数 / 记录数：`3 / 4`
-
-**复现示例：`html-015` — textContent 同值连续写入复用唯一 Text 节点且不破坏引用**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentSet",
-    "targetRef": "host",
-    "value": "stable"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentIdentityCheck",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentSet",
-    "targetRef": "host",
-    "value": ""
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatchCount` | `4` | `3` |
-| `$.moBatches.length` | `4` | `3` |
-| `$.moBatches[2][0].addedCount` | `1` | `0` |
-| `$.moBatches[3]` | `[{"addedCount":0,"removedCount":1,"targetPath":"$root/div0","type":"childList"}]` | `undefined` |
-| `$.moRecordCount` | `4` | `3` |
-| `$.steps[3].value` | `false` | `true` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div></div></div>`
-- 桥 outerHTML：`<div><div></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 4`；桥 MO 批次计数 / 记录数：`3 / 3`
-
-### 差异簇 #21：`pure-js-bridge-core|innerhtml|$.finalDom.innerHTML|true`（4 个用例）
-
-- **受影响用例**：`html-013`、`html-019`、`html-020`、`html-029`
-- **建议修改位置**：`audit/src/dom-bridge/innerhtml-bridge.mjs / value-guards.mjs / src/reconcile/skeleton.mjs`
-  - 纯 JS 片段解析回退路径使用 tokenizeHtml + decodeHtmlEntities：ENTITY_RE（skeleton.mjs:207）要求实体必须以 `;` 结尾（Chrome HTML5 允许部分无分号命名实体如 `&amp `，且数值字符引用可无分号 `&#65`），codePointText（:212）对 C1 控制码（0x80–0x9F，如 `&#128;` 应为 € U+20AC）未做 Windows-1252 映射。建议扩展 decodeHtmlEntities 覆盖 HTML5 常见无分号实体与数字引用 C1 映射表。
-
-**复现示例：`html-013` — innerHTML 文本 \r\n 与 \r 归一化为 \n**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
+操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
 [
   {
@@ -2419,1675 +1490,28 @@
     "checkpoint": false,
     "op": "getInnerHTML",
     "targetRef": "host"
+  },
+  {
+    "op": "snapshot",
+    "targetRef": "host",
+    "recordCheckpoint": false
   }
 ]
 ```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
+期望 vs 实际差异（字段级）：
 
 | 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
 |---|---|---|
 | `$.finalDom.innerHTML` | `<div><p>a\nb\nc</p></div>` | `<div><p>a\nbc</p></div>` |
 | `$.finalDom.outerHTML` | `<div><div><p>a\nb\nc</p></div></div>` | `<div><div><p>a\nbc</p></div></div>` |
 | `$.finalDom.textContent` | `a\nb\nc` | `a\nbc` |
-| `$.moBatches[2].length` | `1` | `2` |
-| `$.moBatches[2][0].addedCount` | `1` | `0` |
-| `$.moBatches[2][1]` | `undefined` | `{"addedCount":1,"removedCount":0,"targetPath":"$root/div0","type":"childList"}` |
+| `$.steps[6].value` | `a\nb\nc` | `a\nbc` |
+| `$.steps[7].value` | `<p>a\nb\nc</p>` | `<p>a\nbc</p>` |
 
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
+- Chrome 事件轨迹：`[]`
+- 桥接事件轨迹：`[]`
 - Chrome outerHTML：`<div><div><p>a\nb\nc</p></div></div>`
 - 桥 outerHTML：`<div><div><p>a\nbc</p></div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`3 / 4`
-
-**复现示例：`html-019` — p 标签遇到块级 div 自动闭合**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<p>para<div>block</div></p>"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.finalDom.innerHTML` | `<div><p>para</p><div>block</div><p></p></div>` | `<div><p>para</p><div>block</div></div>` |
-| `$.finalDom.outerHTML` | `<div><div><p>para</p><div>block</div><p></p></div></div>` | `<div><div><p>para</p><div>block</div></div></div>` |
-| `$.moBatches[1].length` | `1` | `2` |
-| `$.moBatches[1][0].addedCount` | `3` | `1` |
-| `$.moBatches[1][1]` | `undefined` | `{"addedCount":1,"removedCount":0,"targetPath":"$root/div0","type":"childList"}` |
-| `$.moRecordCount` | `2` | `3` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div><p>para</p><div>block</div><p></p></div></div>`
-- 桥 outerHTML：`<div><div><p>para</p><div>block</div></div></div>`
-- Chrome MO 批次计数 / 记录数：`2 / 2`；桥 MO 批次计数 / 记录数：`2 / 3`
-
-### 差异簇 #22：`bridge-over-dom-adapter|innerhtml|$.finalDom.innerHTML|true`（5 个用例）
-
-- **受影响用例**：`html-013`、`html-019`、`html-020`、`html-026`、`html-029`
-- **建议修改位置**：`audit/src/dom-bridge/innerhtml-bridge.mjs / value-guards.mjs / src/reconcile/skeleton.mjs`
-  - 纯 JS 片段解析回退路径使用 tokenizeHtml + decodeHtmlEntities：ENTITY_RE（skeleton.mjs:207）要求实体必须以 `;` 结尾（Chrome HTML5 允许部分无分号命名实体如 `&amp `，且数值字符引用可无分号 `&#65`），codePointText（:212）对 C1 控制码（0x80–0x9F，如 `&#128;` 应为 € U+20AC）未做 Windows-1252 映射。建议扩展 decodeHtmlEntities 覆盖 HTML5 常见无分号实体与数字引用 C1 映射表。
-
-**复现示例：`html-013` — innerHTML 文本 \r\n 与 \r 归一化为 \n**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "line1\r\nline2\rend"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<p>a\r\nb\rc</p>"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.finalDom.innerHTML` | `<div><p>a\nb\nc</p></div>` | `<div><p>a\nbc</p></div>` |
-| `$.finalDom.outerHTML` | `<div><div><p>a\nb\nc</p></div></div>` | `<div><div><p>a\nbc</p></div></div>` |
-| `$.finalDom.textContent` | `a\nb\nc` | `a\nbc` |
-| `$.moBatches[2].length` | `1` | `2` |
-| `$.moBatches[2][0].addedCount` | `1` | `0` |
-| `$.moBatches[2][1]` | `undefined` | `{"addedCount":1,"removedCount":0,"targetPath":"$root/div0","type":"childList"}` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div><p>a\nb\nc</p></div></div>`
-- 桥 outerHTML：`<div><div><p>a\nbc</p></div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`3 / 4`
-
-**复现示例：`html-019` — p 标签遇到块级 div 自动闭合**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<p>para<div>block</div></p>"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.finalDom.innerHTML` | `<div><p>para</p><div>block</div><p></p></div>` | `<div><p>para</p><div>block</div></div>` |
-| `$.finalDom.outerHTML` | `<div><div><p>para</p><div>block</div><p></p></div></div>` | `<div><div><p>para</p><div>block</div></div></div>` |
-| `$.moBatches[1].length` | `1` | `2` |
-| `$.moBatches[1][0].addedCount` | `3` | `1` |
-| `$.moBatches[1][1]` | `undefined` | `{"addedCount":1,"removedCount":0,"targetPath":"$root/div0","type":"childList"}` |
-| `$.moRecordCount` | `2` | `3` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div><p>para</p><div>block</div><p></p></div></div>`
-- 桥 outerHTML：`<div><div><p>para</p><div>block</div></div></div>`
-- Chrome MO 批次计数 / 记录数：`2 / 2`；桥 MO 批次计数 / 记录数：`2 / 3`
-
-### 差异簇 #23：`bridge-over-dom-adapter|innerhtml|$.moBatches[i][i].addedCount|true`（1 个用例）
-
-- **受影响用例**：`html-022`
-- **建议修改位置**：`audit/src/dom-bridge/innerhtml-bridge.mjs / value-guards.mjs / src/reconcile/skeleton.mjs`
-  - 纯 JS 片段解析回退路径使用 tokenizeHtml + decodeHtmlEntities：ENTITY_RE（skeleton.mjs:207）要求实体必须以 `;` 结尾（Chrome HTML5 允许部分无分号命名实体如 `&amp `，且数值字符引用可无分号 `&#65`），codePointText（:212）对 C1 控制码（0x80–0x9F，如 `&#128;` 应为 € U+20AC）未做 Windows-1252 映射。建议扩展 decodeHtmlEntities 覆盖 HTML5 常见无分号实体与数字引用 C1 映射表。
-
-**复现示例：`html-022` — innerHTML 连续多次结构化模板写入相同骨架：保结构且文本更新正确**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<div class=\"card\"><span class=\"t\">HP: 10</span><b class=\"n\">3</b></div>"
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<div class=\"card\"><span class=\"t\">HP: 9</span><b class=\"n\">3</b></div>"
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<div class=\"card\"><span class=\"t\">HP: 8</span><b class=\"n\">4</b></div>"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatches[2][0].addedCount` | `1` | `0` |
-| `$.moBatches[2][0].removedCount` | `1` | `0` |
-| `$.moBatches[2][0].targetPath` | `$root/div0` | `$root/div0/div0/span0/t0` |
-| `$.moBatches[2][0].type` | `childList` | `characterData` |
-| `$.moBatches[3].length` | `1` | `2` |
-| `$.moBatches[3][0].addedCount` | `1` | `0` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div><div class="card"><span class="t">HP: 8</span><b class="n">4</b></div></div></div>`
-- 桥 outerHTML：`<div><div><div class="card"><span class="t">HP: 8</span><b class="n">4</b></div></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 4`；桥 MO 批次计数 / 记录数：`4 / 5`
-
-### 差异簇 #24：`pure-js-bridge-core|coalesce|$.moBatches[i].length|true`（1 个用例）
-
-- **受影响用例**：`coal-008`
-- **建议修改位置**：`audit/src/dom-bridge/innerhtml-bridge.mjs`
-  - 检查 coalesceSameFrameWrites（:2909-3133）与桥接 coalescer 包装层的屏障触发时机。本 harness 的 coalescer 编排层在 barrier/flush 时调用 innerhtml-bridge 写入，若出现终态差异优先检查 merge 顺序（按目标去重保留最后一次写 seq）与屏障作用域。
-
-**复现示例：`coal-008` — 非 coalesce 普通 innerHTML 顺序执行：中间态可被同步事件观察到时顺序一致**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<p>one</p>"
-  },
-  {
-    "checkpoint": false,
-    "op": "dispatchEvent",
-    "targetRef": "host",
-    "type": "custom-evt",
-    "bubbles": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<p>two</p>"
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<p>three</p>"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatches[2].length` | `1` | `2` |
-| `$.moBatches[2][0].addedCount` | `1` | `0` |
-| `$.moBatches[2][0].attributeName` | `null` | `style` |
-| `$.moBatches[2][0].oldValue` | `null` | `` |
-| `$.moBatches[2][0].removedCount` | `1` | `0` |
-| `$.moBatches[2][0].targetPath` | `$root/div0` | `$root/div0/p0` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div><p>three</p></div></div>`
-- 桥 outerHTML：`<div><div><p>three</p></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 4`；桥 MO 批次计数 / 记录数：`4 / 5`
-
-### 差异簇 #25：`bridge-over-dom-adapter|coalesce|$.moBatches[i][i].addedCount|true`（1 个用例）
-
-- **受影响用例**：`coal-008`
-- **建议修改位置**：`audit/src/dom-bridge/innerhtml-bridge.mjs`
-  - 检查 coalesceSameFrameWrites（:2909-3133）与桥接 coalescer 包装层的屏障触发时机。本 harness 的 coalescer 编排层在 barrier/flush 时调用 innerhtml-bridge 写入，若出现终态差异优先检查 merge 顺序（按目标去重保留最后一次写 seq）与屏障作用域。
-
-**复现示例：`coal-008` — 非 coalesce 普通 innerHTML 顺序执行：中间态可被同步事件观察到时顺序一致**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<p>one</p>"
-  },
-  {
-    "checkpoint": false,
-    "op": "dispatchEvent",
-    "targetRef": "host",
-    "type": "custom-evt",
-    "bubbles": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<p>two</p>"
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<p>three</p>"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatches[2][0].addedCount` | `1` | `0` |
-| `$.moBatches[2][0].removedCount` | `1` | `0` |
-| `$.moBatches[2][0].targetPath` | `$root/div0` | `$root/div0/p0/t0` |
-| `$.moBatches[2][0].type` | `childList` | `characterData` |
-| `$.moBatches[3][0].addedCount` | `1` | `0` |
-| `$.moBatches[3][0].removedCount` | `1` | `0` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div><p>three</p></div></div>`
-- 桥 outerHTML：`<div><div><p>three</p></div></div>`
-- Chrome MO 批次计数 / 记录数：`4 / 4`；桥 MO 批次计数 / 记录数：`4 / 4`
-
-### 差异簇 #26：`pure-js-bridge-core|events|$.events[i].label|true`（1 个用例）
-
-- **受影响用例**：`ev-002`
-- **建议修改位置**：`audit/src/dom-bridge/events.mjs`
-  - 检查 dispatchEventW3C 的 AT_TARGET 循环（:679-683）与 :639-642 相位过滤。
-
-**复现示例：`ev-002` — AT_TARGET 阶段 capture 监听器先于 bubble 监听器（即使后注册）**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "host",
-    "type": "t",
-    "fnId": "b1",
-    "label": "bub1",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "host",
-    "type": "t",
-    "fnId": "c1",
-    "label": "cap1",
-    "options": true,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "host",
-    "type": "t",
-    "fnId": "b2",
-    "label": "bub2",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "host",
-    "type": "t",
-    "fnId": "c2",
-    "label": "cap2",
-    "options": true,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "dispatchEvent",
-    "targetRef": "host",
-    "type": "t",
-    "bubbles": true,
-    "cancelable": true
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.events[0].label` | `cap1` | `bub1` |
-| `$.events[1].label` | `cap2` | `cap1` |
-| `$.events[2].label` | `bub1` | `bub2` |
-| `$.events[3].label` | `bub2` | `cap2` |
-
-- Chrome 事件序列摘要：`["cap1:t@2","cap2:t@2","bub1:t@2","bub2:t@2"]`
-- 桥接事件序列摘要：`["bub1:t@2","cap1:t@2","bub2:t@2","cap2:t@2"]`
-- Chrome outerHTML：`<div><div></div></div>`
-- 桥 outerHTML：`<div><div></div></div>`
-- Chrome MO 批次计数 / 记录数：`1 / 1`；桥 MO 批次计数 / 记录数：`1 / 1`
-
-### 差异簇 #27：`bridge-over-dom-adapter|events|$.events[i].label|true`（1 个用例）
-
-- **受影响用例**：`ev-002`
-- **建议修改位置**：`audit/src/dom-bridge/events.mjs`
-  - 检查 dispatchEventW3C 的 AT_TARGET 循环（:679-683）与 :639-642 相位过滤。
-
-**复现示例：`ev-002` — AT_TARGET 阶段 capture 监听器先于 bubble 监听器（即使后注册）**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "host",
-    "type": "t",
-    "fnId": "b1",
-    "label": "bub1",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "host",
-    "type": "t",
-    "fnId": "c1",
-    "label": "cap1",
-    "options": true,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "host",
-    "type": "t",
-    "fnId": "b2",
-    "label": "bub2",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "host",
-    "type": "t",
-    "fnId": "c2",
-    "label": "cap2",
-    "options": true,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "dispatchEvent",
-    "targetRef": "host",
-    "type": "t",
-    "bubbles": true,
-    "cancelable": true
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.events[0].label` | `cap1` | `bub1` |
-| `$.events[1].label` | `cap2` | `cap1` |
-| `$.events[2].label` | `bub1` | `bub2` |
-| `$.events[3].label` | `bub2` | `cap2` |
-
-- Chrome 事件序列摘要：`["cap1:t@2","cap2:t@2","bub1:t@2","bub2:t@2"]`
-- 桥接事件序列摘要：`["bub1:t@2","cap1:t@2","bub2:t@2","cap2:t@2"]`
-- Chrome outerHTML：`<div><div></div></div>`
-- 桥 outerHTML：`<div><div></div></div>`
-- Chrome MO 批次计数 / 记录数：`1 / 1`；桥 MO 批次计数 / 记录数：`1 / 1`
-
-### 差异簇 #28：`pure-js-bridge-core|events|$.events.length|true`（3 个用例）
-
-- **受影响用例**：`ev-004`、`ev-024`、`ev-025`
-- **建议修改位置**：`audit/src/dom-bridge/events.mjs`
-  - 检查 dispatchEventW3C 的 AT_TARGET 循环（:679-683）与 :639-642 相位过滤。
-  - 检查 events.mjs :666-695 捕获/目标/冒泡阶段 eventPhase 与 currentTarget 设置。
-  - 检查 events.mjs state.propagationStopped / immediateStopped（:572-585, :628-695）与 cancelBubble 同步。
-
-**复现示例：`ev-004` — AT_TARGET capture 监听器 stopPropagation 阻止同节点 bubble 监听（Chrome 行为）**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "div",
-    "as": "p"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "host",
-    "childRef": "p"
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "span",
-    "as": "c"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "p",
-    "childRef": "c"
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "p",
-    "type": "u",
-    "fnId": "pc",
-    "label": "p-cap",
-    "options": true,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "c",
-    "type": "u",
-    "fnId": "cs",
-    "label": "c-cap-stop",
-    "options": true,
-    "actions": [
-      {
-        "kind": "log"
-      },
-      {
-        "kind": "stopPropagation"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "c",
-    "type": "u",
-    "fnId": "cb1",
-    "label": "c-bub1",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "c",
-    "type": "u",
-    "fnId": "cb2",
-    "label": "c-bub2",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "p",
-    "type": "u",
-    "fnId": "pb",
-    "label": "p-bub",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "dispatchEvent",
-    "targetRef": "c",
-    "type": "u",
-    "bubbles": true,
-    "cancelable": true
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.events.length` | `2` | `4` |
-| `$.events[2]` | `undefined` | `{"type":"u","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0/span0","eventPhase":2,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"c-bub…` |
-| `$.events[3]` | `undefined` | `{"type":"u","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0/span0","eventPhase":2,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"c-bub…` |
-
-- Chrome 事件序列摘要：`["p-cap:u@1","c-cap-stop:u@2"]`
-- 桥接事件序列摘要：`["p-cap:u@1","c-cap-stop:u@2","c-bub1:u@2","c-bub2:u@2"]`
-- Chrome outerHTML：`<div><div><div><span></span></div></div></div>`
-- 桥 outerHTML：`<div><div><div><span></span></div></div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`3 / 3`
-
-**复现示例：`ev-024` — 目标处理器中向祖先新增 bubble 监听器：Chrome 在本次冒泡到祖先时执行（捕获快照差异探测）**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "div",
-    "as": "p"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "host",
-    "childRef": "p"
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "span",
-    "as": "c"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "p",
-    "childRef": "c"
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "p",
-    "type": "zz",
-    "fnId": "pOld",
-    "label": "p-existing",
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "c",
-    "type": "zz",
-    "fnId": "cFirst",
-    "label": "c-first",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      },
-      {
-        "kind": "addListener",
-        "targetRef": "p",
-        "type": "zz",
-        "handlerFnId": "pAdded",
-        "label": "p-added-in-bubble",
-        "actions": [
-          {
-            "kind": "log"
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "dispatchEvent",
-    "targetRef": "c",
-    "type": "zz",
-    "bubbles": true
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.events.length` | `3` | `2` |
-| `$.events[2]` | `{"type":"zz","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0","eventPhase":3,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"p-added-in…` | `undefined` |
-
-- Chrome 事件序列摘要：`["c-first:zz@2","p-existing:zz@3","p-added-in-bubble:zz@3"]`
-- 桥接事件序列摘要：`["c-first:zz@2","p-existing:zz@3"]`
-- Chrome outerHTML：`<div><div><div><span></span></div></div></div>`
-- 桥 outerHTML：`<div><div><div><span></span></div></div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`3 / 3`
-
-### 差异簇 #29：`bridge-over-dom-adapter|events|$.events.length|true`（3 个用例）
-
-- **受影响用例**：`ev-004`、`ev-024`、`ev-025`
-- **建议修改位置**：`audit/src/dom-bridge/events.mjs`
-  - 检查 dispatchEventW3C 的 AT_TARGET 循环（:679-683）与 :639-642 相位过滤。
-  - 检查 events.mjs :666-695 捕获/目标/冒泡阶段 eventPhase 与 currentTarget 设置。
-  - 检查 events.mjs state.propagationStopped / immediateStopped（:572-585, :628-695）与 cancelBubble 同步。
-
-**复现示例：`ev-004` — AT_TARGET capture 监听器 stopPropagation 阻止同节点 bubble 监听（Chrome 行为）**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "div",
-    "as": "p"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "host",
-    "childRef": "p"
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "span",
-    "as": "c"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "p",
-    "childRef": "c"
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "p",
-    "type": "u",
-    "fnId": "pc",
-    "label": "p-cap",
-    "options": true,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "c",
-    "type": "u",
-    "fnId": "cs",
-    "label": "c-cap-stop",
-    "options": true,
-    "actions": [
-      {
-        "kind": "log"
-      },
-      {
-        "kind": "stopPropagation"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "c",
-    "type": "u",
-    "fnId": "cb1",
-    "label": "c-bub1",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "c",
-    "type": "u",
-    "fnId": "cb2",
-    "label": "c-bub2",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "p",
-    "type": "u",
-    "fnId": "pb",
-    "label": "p-bub",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "dispatchEvent",
-    "targetRef": "c",
-    "type": "u",
-    "bubbles": true,
-    "cancelable": true
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.events.length` | `2` | `4` |
-| `$.events[2]` | `undefined` | `{"type":"u","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0/span0","eventPhase":2,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"c-bub…` |
-| `$.events[3]` | `undefined` | `{"type":"u","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0/span0","eventPhase":2,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"c-bub…` |
-
-- Chrome 事件序列摘要：`["p-cap:u@1","c-cap-stop:u@2"]`
-- 桥接事件序列摘要：`["p-cap:u@1","c-cap-stop:u@2","c-bub1:u@2","c-bub2:u@2"]`
-- Chrome outerHTML：`<div><div><div><span></span></div></div></div>`
-- 桥 outerHTML：`<div><div><div><span></span></div></div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`3 / 3`
-
-**复现示例：`ev-024` — 目标处理器中向祖先新增 bubble 监听器：Chrome 在本次冒泡到祖先时执行（捕获快照差异探测）**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "div",
-    "as": "p"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "host",
-    "childRef": "p"
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "span",
-    "as": "c"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "p",
-    "childRef": "c"
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "p",
-    "type": "zz",
-    "fnId": "pOld",
-    "label": "p-existing",
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "c",
-    "type": "zz",
-    "fnId": "cFirst",
-    "label": "c-first",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      },
-      {
-        "kind": "addListener",
-        "targetRef": "p",
-        "type": "zz",
-        "handlerFnId": "pAdded",
-        "label": "p-added-in-bubble",
-        "actions": [
-          {
-            "kind": "log"
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "dispatchEvent",
-    "targetRef": "c",
-    "type": "zz",
-    "bubbles": true
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.events.length` | `3` | `2` |
-| `$.events[2]` | `{"type":"zz","targetPath":"$root/div0/div0/span0","currentTargetPath":"$root/div0/div0","eventPhase":3,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"p-added-in…` | `undefined` |
-
-- Chrome 事件序列摘要：`["c-first:zz@2","p-existing:zz@3","p-added-in-bubble:zz@3"]`
-- 桥接事件序列摘要：`["c-first:zz@2","p-existing:zz@3"]`
-- Chrome outerHTML：`<div><div><div><span></span></div></div></div>`
-- 桥 outerHTML：`<div><div><div><span></span></div></div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`3 / 3`
-
-### 差异簇 #30：`pure-js-bridge-core|activation|$.finalDom.innerHTML|true`（1 个用例）
-
-- **受影响用例**：`act-008`
-- **建议修改位置**：`src/dom-bridge/events.mjs 与宿主输入激活层（docs/05 §6.2.1 tree.js:4888-4964 集成点）`
-  - 同上，checkbox checked 翻转时机、preventDefault 回滚、input/change 触发条件属于宿主激活层（对接 `dispatchEventW3C`）而非 events.mjs 核心；建议对照 Chrome 在 detached/connected 节点上的精确规则调整宿主层。
-
-**复现示例：`act-008` — disabled checkbox 执行 click() 不派发 click 也不翻转 checked**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "input",
-    "as": "cb"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "cb",
-    "name": "type",
-    "value": "checkbox"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "host",
-    "childRef": "cb"
-  },
-  {
-    "checkpoint": false,
-    "op": "setChecked",
-    "targetRef": "cb",
-    "value": true
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "cb",
-    "type": "click",
-    "fnId": "dc",
-    "label": "disabled-click",
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "cb",
-    "type": "change",
-    "fnId": "dch",
-    "label": "disabled-change",
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "setDisabled",
-    "targetRef": "cb",
-    "value": true
-  },
-  {
-    "checkpoint": false,
-    "op": "click",
-    "targetRef": "cb",
-    "clickMode": "method"
-  },
-  {
-    "checkpoint": false,
-    "op": "checkedGet",
-    "targetRef": "cb"
-  },
-  {
-    "checkpoint": false,
-    "op": "disabledGet",
-    "targetRef": "cb"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.finalDom.innerHTML` | `<div><input disabled="" type="checkbox"></div>` | `<div><input disabled="disabled" type="checkbox"></div>` |
-| `$.finalDom.outerHTML` | `<div><div><input disabled="" type="checkbox"></div></div>` | `<div><div><input disabled="disabled" type="checkbox"></div></div>` |
-| `$.steps[12].snapshot.innerHTML` | `<input disabled="" type="checkbox">` | `<input disabled="disabled" type="checkbox">` |
-| `$.steps[12].snapshot.outerHTML` | `<div><input disabled="" type="checkbox"></div>` | `<div><input disabled="disabled" type="checkbox"></div>` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div><input disabled="" type="checkbox"></div></div>`
-- 桥 outerHTML：`<div><div><input disabled="disabled" type="checkbox"></div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`3 / 3`
-
-### 差异簇 #31：`pure-js-bridge-core|activation|$.events.length|true`（1 个用例）
-
-- **受影响用例**：`act-012`
-- **建议修改位置**：`src/dom-bridge/events.mjs 与宿主输入激活层（docs/05 §6.2.1 tree.js:4888-4964 集成点）`
-  - 检查宿主激活层 label 转发（label 关联 `for` 或内部 labelable 子元素）与 `ev.defaultPrevented` 取消传播。本桥 `events.mjs` 本身只负责派发（不实现激活行为），因此 activation 类差异来自宿主激活适配层实现与 Chrome HTML 激活规范的差别，非 events.mjs 三阶段算法本身；已在报告口径中显式标注。
-  - 同上，checkbox checked 翻转时机、preventDefault 回滚、input/change 触发条件属于宿主激活层（对接 `dispatchEventW3C`）而非 events.mjs 核心；建议对照 Chrome 在 detached/connected 节点上的精确规则调整宿主层。
-
-**复现示例：`act-012` — label click 监听器 preventDefault 阻止激活内部 checkbox**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "label",
-    "as": "lab"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "host",
-    "childRef": "lab"
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "span",
-    "as": "txt"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "lab",
-    "childRef": "txt"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentSet",
-    "targetRef": "txt",
-    "value": "No toggle"
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "input",
-    "as": "cb"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "cb",
-    "name": "type",
-    "value": "checkbox"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "lab",
-    "childRef": "cb"
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "lab",
-    "type": "click",
-    "fnId": "lp",
-    "label": "label-preventer",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      },
-      {
-        "kind": "preventDefault"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "cb",
-    "type": "click",
-    "fnId": "cp",
-    "label": "cb-click-should-not-run",
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "click",
-    "targetRef": "txt",
-    "clickMode": "method"
-  },
-  {
-    "checkpoint": false,
-    "op": "checkedGet",
-    "targetRef": "cb"
-  },
-  {
-    "checkpoint": false,
-    "op": "click",
-    "targetRef": "lab",
-    "clickMode": "method"
-  },
-  {
-    "checkpoint": false,
-    "op": "checkedGet",
-    "targetRef": "cb"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.events.length` | `2` | `6` |
-| `$.events[1].checked` | `null` | `true` |
-| `$.events[1].currentTargetPath` | `$root/div0/label0` | `$root/div0/label0/input1` |
-| `$.events[1].label` | `label-preventer` | `cb-click-should-not-run` |
-| `$.events[1].targetPath` | `$root/div0/label0` | `$root/div0/label0/input1` |
-| `$.events[2]` | `undefined` | `{"type":"click","targetPath":"$root/div0/label0/input1","currentTargetPath":"$root/div0/label0","eventPhase":3,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"la…` |
-
-- Chrome 事件序列摘要：`["label-preventer:click@3","label-preventer:click@2"]`
-- 桥接事件序列摘要：`["label-preventer:click@3","cb-click-should-not-run:click@2","label-preventer:click@3","label-preventer:click@2","cb-click-should-not-run:click@2","label-preventer:click@3"]`
-- Chrome outerHTML：`<div><div><label><span>No toggle</span><input type="checkbox"></label></div></div>`
-- 桥 outerHTML：`<div><div><label><span>No toggle</span><input type="checkbox"></label></div></div>`
-- Chrome MO 批次计数 / 记录数：`5 / 5`；桥 MO 批次计数 / 记录数：`5 / 5`
-
-### 差异簇 #32：`bridge-over-dom-adapter|activation|$.events.length|true`（1 个用例）
-
-- **受影响用例**：`act-012`
-- **建议修改位置**：`src/dom-bridge/events.mjs 与宿主输入激活层（docs/05 §6.2.1 tree.js:4888-4964 集成点）`
-  - 检查宿主激活层 label 转发（label 关联 `for` 或内部 labelable 子元素）与 `ev.defaultPrevented` 取消传播。本桥 `events.mjs` 本身只负责派发（不实现激活行为），因此 activation 类差异来自宿主激活适配层实现与 Chrome HTML 激活规范的差别，非 events.mjs 三阶段算法本身；已在报告口径中显式标注。
-  - 同上，checkbox checked 翻转时机、preventDefault 回滚、input/change 触发条件属于宿主激活层（对接 `dispatchEventW3C`）而非 events.mjs 核心；建议对照 Chrome 在 detached/connected 节点上的精确规则调整宿主层。
-
-**复现示例：`act-012` — label click 监听器 preventDefault 阻止激活内部 checkbox**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "label",
-    "as": "lab"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "host",
-    "childRef": "lab"
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "span",
-    "as": "txt"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "lab",
-    "childRef": "txt"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentSet",
-    "targetRef": "txt",
-    "value": "No toggle"
-  },
-  {
-    "checkpoint": false,
-    "op": "createElement",
-    "tag": "input",
-    "as": "cb"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "cb",
-    "name": "type",
-    "value": "checkbox"
-  },
-  {
-    "checkpoint": false,
-    "op": "appendChild",
-    "targetRef": "lab",
-    "childRef": "cb"
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "lab",
-    "type": "click",
-    "fnId": "lp",
-    "label": "label-preventer",
-    "options": false,
-    "actions": [
-      {
-        "kind": "log"
-      },
-      {
-        "kind": "preventDefault"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "addEventListener",
-    "targetRef": "cb",
-    "type": "click",
-    "fnId": "cp",
-    "label": "cb-click-should-not-run",
-    "actions": [
-      {
-        "kind": "log"
-      }
-    ]
-  },
-  {
-    "checkpoint": false,
-    "op": "click",
-    "targetRef": "txt",
-    "clickMode": "method"
-  },
-  {
-    "checkpoint": false,
-    "op": "checkedGet",
-    "targetRef": "cb"
-  },
-  {
-    "checkpoint": false,
-    "op": "click",
-    "targetRef": "lab",
-    "clickMode": "method"
-  },
-  {
-    "checkpoint": false,
-    "op": "checkedGet",
-    "targetRef": "cb"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.events.length` | `2` | `6` |
-| `$.events[1].checked` | `null` | `true` |
-| `$.events[1].currentTargetPath` | `$root/div0/label0` | `$root/div0/label0/input1` |
-| `$.events[1].label` | `label-preventer` | `cb-click-should-not-run` |
-| `$.events[1].targetPath` | `$root/div0/label0` | `$root/div0/label0/input1` |
-| `$.events[2]` | `undefined` | `{"type":"click","targetPath":"$root/div0/label0/input1","currentTargetPath":"$root/div0/label0","eventPhase":3,"bubbles":true,"cancelable":true,"defaultPrevented":false,"label":"la…` |
-
-- Chrome 事件序列摘要：`["label-preventer:click@3","label-preventer:click@2"]`
-- 桥接事件序列摘要：`["label-preventer:click@3","cb-click-should-not-run:click@2","label-preventer:click@3","label-preventer:click@2","cb-click-should-not-run:click@2","label-preventer:click@3"]`
-- Chrome outerHTML：`<div><div><label><span>No toggle</span><input type="checkbox"></label></div></div>`
-- 桥 outerHTML：`<div><div><label><span>No toggle</span><input type="checkbox"></label></div></div>`
-- Chrome MO 批次计数 / 记录数：`5 / 5`；桥 MO 批次计数 / 记录数：`5 / 5`
-
-### 差异簇 #33：`pure-js-bridge-core|geometry|$.moBatchCount|true`（1 个用例）
-
-- **受影响用例**：`geo-008`
-- **建议修改位置**：`宿主几何/布局内核（src/dom-bridge/computed-cache.mjs 仅管 _computed 缓存，不产生盒尺寸）`
-  - 纯 JS 几何只近似 absolute/relative 受控样式下的盒模型计算（无完整 CSS 排版引擎）；在 bridge-over-dom-adapter 臂几何来自原生 DOM。若纯 JS 几何有差异属于纯 JS 简化几何近似边界（非 events/value-guards bug）。
-
-**复现示例：`geo-008` — 写入宽高相同的 setAttribute 后 rect 保持不变且偏移量稳定**（armMode=`pure-js-bridge-core`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "style",
-    "value": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box"
-  },
-  {
-    "checkpoint": false,
-    "op": "geometryGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "style",
-    "value": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box"
-  },
-  {
-    "checkpoint": false,
-    "op": "geometryGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatchCount` | `3` | `2` |
-| `$.moBatches.length` | `3` | `2` |
-| `$.moBatches[2]` | `[{"addedCount":0,"attributeName":"style","oldValue":"position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box","removedCount":0,"targetP…` | `undefined` |
-| `$.moRecordCount` | `3` | `2` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div style="border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px"></div></div>`
-- 桥 outerHTML：`<div><div style="border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px"></div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`2 / 2`
-
-### 差异簇 #34：`bridge-over-dom-adapter|geometry|$.moBatchCount|true`（1 个用例）
-
-- **受影响用例**：`geo-008`
-- **建议修改位置**：`宿主几何/布局内核（src/dom-bridge/computed-cache.mjs 仅管 _computed 缓存，不产生盒尺寸）`
-  - 纯 JS 几何只近似 absolute/relative 受控样式下的盒模型计算（无完整 CSS 排版引擎）；在 bridge-over-dom-adapter 臂几何来自原生 DOM。若纯 JS 几何有差异属于纯 JS 简化几何近似边界（非 events/value-guards bug）。
-
-**复现示例：`geo-008` — 写入宽高相同的 setAttribute 后 rect 保持不变且偏移量稳定**（armMode=`bridge-over-dom-adapter`，比对 MO=`true`）
-
-最小操作步骤（计划 JSON 子集）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "style",
-    "value": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box"
-  },
-  {
-    "checkpoint": false,
-    "op": "geometryGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "setAttribute",
-    "targetRef": "host",
-    "name": "style",
-    "value": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box"
-  },
-  {
-    "checkpoint": false,
-    "op": "geometryGet",
-    "targetRef": "host"
-  }
-]
-```
-差异定位（前 6 条字段级 diff，`$` 为规范化 trace 根）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.moBatchCount` | `3` | `2` |
-| `$.moBatches.length` | `3` | `2` |
-| `$.moBatches[2]` | `[{"addedCount":0,"attributeName":"style","oldValue":"position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box","removedCount":0,"targetP…` | `undefined` |
-| `$.moRecordCount` | `3` | `2` |
-
-- Chrome 事件序列摘要：`[]`
-- 桥接事件序列摘要：`[]`
-- Chrome outerHTML：`<div><div style="border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px"></div></div>`
-- 桥 outerHTML：`<div><div style="border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px"></div></div>`
-- Chrome MO 批次计数 / 记录数：`3 / 3`；桥 MO 批次计数 / 记录数：`2 / 2`
 
 ## 7. 全用例逐条结果总表
 
@@ -4137,7 +1561,7 @@
 | `attr-008` | attributes | removeAttribute 真实存在的属性触发一次 MO attributes 记录并清空值 | PASS | PASS | 是 |
 | `attr-009` | attributes | toggleAttribute 无 force 切换存在性，带 force 幂等 | PASS | PASS | 是 |
 | `attr-010` | attributes | 布尔属性 hidden 写入空串存在即隐藏，removeAttribute 恢复 | PASS | PASS | 是 |
-| `attr-011` | attributes | 布尔属性 disabled IDL 与属性存在性同步（setAttribute / disabled setter / remove） | MISMATCH | PASS | 是 |
+| `attr-011` | attributes | button 布尔属性 disabled IDL 与属性存在性同步（disabled setter / setAttribute） | PASS | PASS | 是 |
 | `attr-012` | attributes | disabled 属性字面量字符串值保留探测（Chrome 原样 vs guard 规范化） | MISMATCH | MISMATCH | 是 |
 | `attr-013` | attributes | id 属性 setAttribute 与 removeAttribute 后 IDL id 与 getAttribute 同步 | MISMATCH | PASS | 是 |
 | `attr-014` | attributes | style 内联属性写入含 data URI 分号不被截断且序列化保留完整 url | PASS | PASS | 是 |
@@ -4150,31 +1574,31 @@
 | `html-003` | innerhtml | 实体只解码一次：&amp;lt; 解码为字面 &lt; 不二次变成标签 | PASS | PASS | 是 |
 | `html-004` | innerhtml | 数字字符引用十进制与十六进制（&#65; &#x41; &#0; 替换 U+FFFD） | PASS | PASS | 是 |
 | `html-005` | innerhtml | innerHTML getter 序列化保留标签结构（区别于 typora 返回 textContent） | PASS | PASS | 是 |
-| `html-006` | innerhtml | innerHTML 序列化 round-trip：读回 innerHTML 再写回不丢结构 | MISMATCH | MISMATCH | 是 |
-| `html-007` | innerhtml | innerHTML 含 script 标签：脚本不执行且文本保留 | MISMATCH | PASS | 是 |
-| `html-008` | innerhtml | innerHTML 含 onerror 属性与 <img>：属性字符串保留但不执行业务脚本 | MISMATCH | MISMATCH | 是 |
+| `html-006` | innerhtml | innerHTML 序列化 round-trip：读回 innerHTML 再写回不丢结构 | PASS | PASS | 是 |
+| `html-007` | innerhtml | innerHTML 含 script 标签：脚本不执行且文本保留 | PASS | PASS | 是 |
+| `html-008` | innerhtml | innerHTML 含 onerror 属性与 <img>：属性字符串保留但不执行业务脚本 | PASS | PASS | 是 |
 | `html-009` | innerhtml | innerHTML 多层嵌套标签与文本混合查询 textContent 顺序 | PASS | PASS | 是 |
-| `html-010` | innerhtml | innerHTML 纯文本无标签无实体：走 textOnly 快路径且 DOM 为单个文本节点 | MISMATCH | MISMATCH | 是 |
-| `html-011` | innerhtml | innerHTML 赋纯空格 "   " 保留空白 Text 节点而不是清空 | MISMATCH | MISMATCH | 是 |
+| `html-010` | innerhtml | innerHTML 纯文本无标签无实体：走 textOnly 快路径且 DOM 为单个文本节点 | MISMATCH | PASS | 是 |
+| `html-011` | innerhtml | innerHTML 赋纯空格 "   " 保留空白 Text 节点而不是清空 | PASS | PASS | 是 |
 | `html-012` | innerhtml | innerHTML 赋空串清空子节点，再次赋空串为 noop | PASS | PASS | 是 |
 | `html-013` | innerhtml | innerHTML 文本 \r\n 与 \r 归一化为 \n | MISMATCH | MISMATCH | 是 |
 | `html-014` | innerhtml | textContent 写入不解析 < 与 & 标签与实体 | PASS | PASS | 是 |
 | `html-015` | innerhtml | textContent 同值连续写入复用唯一 Text 节点且不破坏引用 | MISMATCH | PASS | 是 |
-| `html-016` | innerhtml | void 元素 img/br/input 序列化不带闭合标签且保留属性 | MISMATCH | MISMATCH | 是 |
+| `html-016` | innerhtml | void 元素 img/br/input 序列化不带闭合标签且保留属性 | PASS | PASS | 是 |
 | `html-017` | innerhtml | HTML 属性名与标签名大写输入归一为小写序列化 | PASS | PASS | 是 |
 | `html-018` | innerhtml | 未闭合 li 自动闭合与嵌套结构序列化 | PASS | PASS | 是 |
 | `html-019` | innerhtml | p 标签遇到块级 div 自动闭合 | MISMATCH | MISMATCH | 是 |
 | `html-020` | innerhtml | 注释节点在 innerHTML 序列化中保留但不进入 textContent | MISMATCH | MISMATCH | 是 |
 | `html-021` | innerhtml | innerHTML 写 table>tr>td 自动补 tbody 的 Chrome HTML5 树构建规则 | PASS | PASS | 是 |
-| `html-022` | innerhtml | innerHTML 连续多次结构化模板写入相同骨架：保结构且文本更新正确 | MISMATCH | MISMATCH | 是 |
-| `html-023` | innerhtml | innerHTML 结构化模板切换标签形态后 DOM 终态与 Chrome 一致 | MISMATCH | MISMATCH | 是 |
-| `html-024` | innerhtml | bridge 外部 textContent 修改后再走 innerHTML 结构化写入不残留旧文本 | MISMATCH | MISMATCH | 是 |
-| `html-025` | innerhtml | innerHTML 同帧连续两次写不同骨架：后写覆盖先写终态一致 | MISMATCH | MISMATCH | 是 |
+| `html-022` | innerhtml | innerHTML 连续多次结构化模板写入相同骨架：保结构且文本更新正确 | PASS | PASS | 是 |
+| `html-023` | innerhtml | innerHTML 结构化模板切换标签形态后 DOM 终态与 Chrome 一致 | PASS | PASS | 是 |
+| `html-024` | innerhtml | bridge 外部 textContent 修改后再走 innerHTML 结构化写入不残留旧文本 | PASS | PASS | 是 |
+| `html-025` | innerhtml | innerHTML 同帧连续两次写不同骨架：后写覆盖先写终态一致 | PASS | PASS | 是 |
 | `html-026` | innerhtml | innerHTML 中 data URI 内联样式分号不截断且属性可读 | PASS | MISMATCH | 是 |
 | `html-027` | innerhtml | innerHTML 嵌套 input checkbox 后通过查询设置 checked 并读取状态 | PASS | PASS | 是 |
-| `html-028` | innerhtml | innerHTML 删除旧子节点后对其旧引用监听器的派发不再影响新 DOM | MISMATCH | MISMATCH | 是 |
+| `html-028` | innerhtml | innerHTML 删除旧子节点后对其旧引用监听器的派发不再影响新 DOM | PASS | PASS | 是 |
 | `html-029` | innerhtml | innerHTML 文本含相邻文本节点合并：连续实体与普通文本连成单文本流 | MISMATCH | MISMATCH | 是 |
-| `html-030` | innerhtml | innerHTML 子树 data-* 与 class 在多次同模板重写后属性快照正确 | MISMATCH | MISMATCH | 是 |
+| `html-030` | innerhtml | innerHTML 子树 data-* 与 class 在多次同模板重写后属性快照正确 | PASS | PASS | 是 |
 | `coal-001` | coalesce | 同帧两次 coalesce innerHTML 写入合并为最后一次写入的终态与顺序 | PASS | PASS | 是 |
 | `coal-002` | coalesce | 同帧对两个不同目标各写两次 coalesce：各保留各自最后一次写 | PASS | PASS | 是 |
 | `coal-003` | coalesce | coalesce 后读几何 getBoundingClientRect 必须先 flush 未落盘的 innerHTML | PASS | PASS | 是 |
@@ -4182,7 +1606,7 @@
 | `coal-005` | coalesce | coalesce 后同步 dispatchEvent 事件屏障先 flush 保证监听器读到新 DOM | PASS | PASS | 是 |
 | `coal-006` | coalesce | coalesce 跨 barrierFlush 显式屏障后多次写顺序执行终态一致 | PASS | PASS | 是 |
 | `coal-007` | coalesce | 同帧 coalesce 连续三次同骨架文本更新收敛到最终文本 | PASS | PASS | 是 |
-| `coal-008` | coalesce | 非 coalesce 普通 innerHTML 顺序执行：中间态可被同步事件观察到时顺序一致 | MISMATCH | MISMATCH | 是 |
+| `coal-008` | coalesce | 非 coalesce 普通 innerHTML 顺序执行：中间态可被同步事件观察到时顺序一致 | PASS | PASS | 是 |
 | `ev-001` | events | 事件捕获 outer->mid -> 目标 AT_TARGET -> 冒泡 mid->outer 精确顺序与 eventPhase | PASS | PASS | 是 |
 | `ev-002` | events | AT_TARGET 阶段 capture 监听器先于 bubble 监听器（即使后注册） | MISMATCH | MISMATCH | 是 |
 | `ev-003` | events | bubbles:false 事件仍走祖先 capture 与 AT_TARGET，不走祖先 bubble | PASS | PASS | 是 |
@@ -4226,7 +1650,7 @@
 | `act-009` | activation | checkbox input 事件 bubbles=true cancelable=false、change 事件 bubbles=true cancelable=false | PASS | PASS | 是 |
 | `act-010` | activation | 嵌套 label 内点击 span 文本触发 label 关联 checkbox 的完整事件链与翻转 | PASS | PASS | 是 |
 | `act-011` | activation | label for="id" 关联外部 checkbox：点击 label 翻转目标 input 且两次点击翻转两次 | PASS | PASS | 是 |
-| `act-012` | activation | label click 监听器 preventDefault 阻止激活内部 checkbox | MISMATCH | MISMATCH | 是 |
+| `act-012` | activation | label click 监听器 preventDefault 阻止激活内部 checkbox | PASS | PASS | 是 |
 | `act-013` | activation | detached（未挂载）checkbox click() 翻转 checked 但不派发 input/change（Chrome 实测） | PASS | PASS | 是 |
 | `act-014` | activation | button 元素 click() 触发捕获/冒泡与默认派发返回值，无 checkbox 副作用 | PASS | PASS | 是 |
 | `act-015` | activation | input 先 setValue 修改 value 属性再 setChecked 不混淆 value 与 checked | PASS | PASS | 是 |

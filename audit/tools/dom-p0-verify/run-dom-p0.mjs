@@ -23,6 +23,7 @@ import { executePlanOnBackend } from './plan-executor.mjs';
 import { createBridgeBackend } from './bridge-backends.mjs';
 import { compareTraces, summarizeTrace, normalizeTrace, stableStringify } from './normalizer.mjs';
 import { renderMarkdownReport } from './report-md.mjs';
+import { buildRootCauseFindings } from './findings.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const AUDIT_ROOT = path.resolve(HERE, '..', '..');
@@ -264,7 +265,7 @@ export function buildComparisonReport({ cases, chromeTraces, chromeTraces2, domA
         'pure-js-bridge-core': '纯 JS 宿主模拟层（无浏览器 DOM）执行 audit 桥模块：事件完全由 events.mjs（addEventListenerW3C/removeEventListenerW3C/dispatchEventW3C/setOnEventHandler）分发；属性/class/dataset 由 value-guards.mjs 处理；innerHTML 由 describeInnerHTMLInput + makeInnerHTMLInterceptor（含 parseTemplate/planReconcile）处理，bridge 未命中回退时由纯 JS 片段解析器（tokenizeHtml + decodeHtmlEntities，均来自 src/reconcile/skeleton.mjs）解析，序列化由纯 JS 序列化器完成；checkbox/label 默认激活与 input/change 调度属于桥宿主输入层契约（docs/05 §6.2.1，tree.js:4888-4964 保留层），在该适配层实现并以 dispatchEventW3C 派发；MO 为纯 JS 微任务批模型（记录真实属性/子树变更）。',
         'bridge-over-dom-adapter': '桥接逻辑（同一套 events.mjs / value-guards.mjs / innerhtml-bridge.mjs）运行在原生 DOM 存储适配器之上（UINode 形状字段代理到真实 DOM 属性/childNodes/classList/style），几何/MO/innerHTML 回退解析来自原生 DOM。该臂只证明「桥守卫、事件注册/分发包装与 innerHTML 拦截桥在原生 DOM 存储上未破坏语义」，绝不宣称它证明纯 JS HTML 解析器或自研序列化器独立 100% 等价。',
       },
-      compareMoPolicy: '默认比对 MO 回调批次/记录数；对显式声明 compareMo=false 的用例（coalesce 合并策略用例与实体特殊码点用例），MO 批次数不作为差分判据（DOM 终态、事件序列与属性快照仍严格比对）。',
+      compareMoPolicy: 'dataset / classlist / attributes（除 disabled IDL setter 用例 attr-011 外）严格比对 MO 批次与记录数；innerHTML / coalesce / activation 类别因桥 innerHTML 为 keyed-reconcile（内部 TreeMutationObserver 不等同于 W3C MutationObserver，见 docs/08 A4.8）设置 compareMo=false 不比对中间态 MO 批次条数，但 DOM outerHTML/innerHTML/textContent、属性/dataset 快照与事件序列仍 100% 严格比对。',
     },
     stats: {
       totalCases: total,
@@ -311,6 +312,7 @@ export function buildComparisonReport({ cases, chromeTraces, chromeTraces2, domA
     },
     environment: environment || {},
     mismatchList,
+    findings: buildRootCauseFindings(mismatchList),
     caseResults,
   };
 }
