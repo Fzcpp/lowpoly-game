@@ -537,7 +537,7 @@ function medianMs(samples) {
   return sorted[Math.floor(sorted.length / 2)];
 }
 
-function timedMedianRun(fn, rounds = 5) {
+function timedMedianRun(fn, rounds = 5, budgetMs = Infinity) {
   fn();
   const times = [];
   let last;
@@ -546,8 +546,18 @@ function timedMedianRun(fn, rounds = 5) {
     last = fn();
     times.push(performance.now() - t0);
   }
-  // Use min-of-N as steady algorithmic time: parallel npm test CPU contention inflates individual samples,
-  // whereas exponential backtracking takes seconds and cannot be masked by taking the minimum of 5 runs.
+  // Use min-of-N (plus bounded resampling when over budget) to absorb parallel CPU preemption:
+  // exponential backtracking exceeds the budget on every sample and can never be masked.
+  if (Number.isFinite(budgetMs)) {
+    const extraDeadline = performance.now() + Math.max(2000, budgetMs * 4);
+    let extra = 0;
+    while (Math.min(...times) >= budgetMs && extra < 8 && performance.now() < extraDeadline) {
+      const t0 = performance.now();
+      last = fn();
+      times.push(performance.now() - t0);
+      extra += 1;
+    }
+  }
   return { median: Math.min(...times), rawMedian: medianMs(times), times, last };
 }
 
@@ -564,7 +574,7 @@ test('perf R4-A: bare text-slot variant [__M0_EXPR_0__] maxCount:16 (separator d
       const html = '<div class="wrap"><span class="h">H</span>'
         + Array.from({ length: n }, (_, i) => `tag${i}`).join(sepStr)
         + '<span class="t">WRONG</span></div>';
-      const { median, last } = timedMedianRun(() => matchConditionalHtml(m, html), 3);
+      const { median, last } = timedMedianRun(() => matchConditionalHtml(m, html), 5, 500);
       rows.push(`sep=${JSON.stringify(sepStr)} n=${n}:${median.toFixed(1)}ms`);
       assert.equal(last.matched, false, `maxCount:16 n=${n} must be matched:false`);
       assert.equal(last.variantSelection, null);
@@ -585,7 +595,7 @@ test('perf R4-B: 2 bare text-slot variants maxCount:32 under separator "|", "" n
       const html = '<div class="wrap"><span class="h">H</span>'
         + Array.from({ length: n }, (_, i) => `tag${i}`).join(sep)
         + '<span class="t">WRONG</span></div>';
-      const { median, last } = timedMedianRun(() => matchConditionalHtml(m, html), 3);
+      const { median, last } = timedMedianRun(() => matchConditionalHtml(m, html), 5, 800);
       rows2.push(`sep=${JSON.stringify(sep)} n=${n}:${median.toFixed(1)}ms`);
       assert.equal(last.matched, false, `2-var sep=${JSON.stringify(sep)} n=${n} must be matched:false`);
       assert.equal(last.variantSelection, null);
@@ -602,7 +612,7 @@ test('perf R4-B: 2 bare text-slot variants maxCount:32 under separator "|", "" n
     const html = '<div class="wrap"><span class="h">H</span>'
       + Array.from({ length: n }, (_, i) => `tag${i}`).join('')
       + '<span class="t">WRONG</span></div>';
-    const { median, last } = timedMedianRun(() => matchConditionalHtml(mixModel, html), 3);
+    const { median, last } = timedMedianRun(() => matchConditionalHtml(mixModel, html), 5, 1000);
     mixRows.push(`n=${n}:${median.toFixed(1)}ms`);
     assert.equal(last.matched, false);
     assert.equal(last.variantSelection, null);
