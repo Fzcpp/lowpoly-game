@@ -1260,6 +1260,16 @@ export class FontMetricsAuthority {
         return rejectFail('FONT_BYTES_INVALID', err && err.message ? err.message : String(err));
       }
     }
+    const callerFaceDigest = mergedOpts.fontFaceDigest || mergedOpts.fontFingerprint || null;
+    if (callerFaceDigest !== null) {
+      const refDigest = boundFace && boundFace.fontFaceDigest ? boundFace.fontFaceDigest : fontFaceDigest;
+      if (refDigest && callerFaceDigest !== refDigest) {
+        return rejectFail(REJECT_REASONS.FONT_HASH_MISMATCH, 'supplied face-level SFNT fingerprint (fontFaceDigest/fontFingerprint) does not match bound face tables', { fontFingerprint: refDigest }, { fontFingerprint: callerFaceDigest });
+      }
+    }
+    if (!fontFaceDigest && boundFace && boundFace.faceIndex === faceIndex && boundFace.fontHash === (Number(effectiveFontHash) >>> 0)) {
+      fontFaceDigest = boundFace.fontFaceDigest || (boundFace.fingerprint ? boundFace.fingerprint.digest : null);
+    }
 
     const fontSizePx = mergedOpts.fontSizePx !== undefined
       ? assertFontSizePx(mergedOpts.fontSizePx)
