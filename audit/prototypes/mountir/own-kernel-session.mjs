@@ -781,6 +781,31 @@ export class OwnRustKernelMountController {
   }
 
   /**
+   * Collects `{ key, text }` entries for runtime slots whose latest text differs from bridge model
+   * (pending L1 writes not yet sent to the kernel), skipping explicitly text-patched and removed keys.
+   */
+  _collectPendingL1NodeEntries(explicitTextKeys, removedKeysSet) {
+    const out = [];
+    const modelBefore = this._bridgeModel();
+    if (!modelBefore) return out;
+    for (const [nodeKey, meta] of this.tree.nodeMeta) {
+      if (!meta.slotName || !meta.isText) continue;
+      if ((explicitTextKeys && explicitTextKeys.has(nodeKey)) || (removedKeysSet && removedKeysSet.has(nodeKey))) continue;
+      const comp = this.drawPlan.handlesByKey.get(meta.compKey);
+      if (!comp || !comp.textValues.has(meta.slotName)) continue;
+      const curText = String(comp.textValues.get(meta.slotName));
+      const modelNode = modelBefore.byKey.get(nodeKey);
+      if (!modelNode) continue;
+      const modelText = modelNode.text !== undefined && modelNode.text !== null
+        ? String(modelNode.text)
+        : (modelNode.textBundle && modelNode.textBundle.text !== undefined ? String(modelNode.textBundle.text) : '');
+      if (curText === modelText) continue;
+      out.push({ key: nodeKey, text: curText });
+    }
+    return out;
+  }
+
+  /**
    * Structural / style / text patch on the mounted tree. Every branch routes through the real
    * kernel bridge (`layoutDelta` / `updateDelta`) and keeps bridge model, runtime slot text,
    * drawPlan glyph pool and Clean Full oracle in one authoritative state.
@@ -805,6 +830,7 @@ export class OwnRustKernelMountController {
         if (n.parentKey === expandedNew.rootKey) newNodes.push({ ...n, parentKey: this.tree.rootKey });
         else newNodes.push(n);
       }
+      for (const pending of this._collectPendingL1NodeEntries(null, null)) newNodes.push(pending);
 
       const countersBefore = this.bridge.snapshotCounters();
       const res = this.bridge.layoutDelta(this.treeKey, { nodes: newNodes });
@@ -866,8 +892,13 @@ export class OwnRustKernelMountController {
         }
       }
 
+      const removedSubtreeSet = new Set(removeNodeKeys);
+      const kernelRemovePatch = { remove: removeNodeKeys };
+      const pendingForKeep = this._collectPendingL1NodeEntries(null, removedSubtreeSet);
+      if (pendingForKeep.length > 0) kernelRemovePatch.nodes = pendingForKeep;
+
       const countersBefore = this.bridge.snapshotCounters();
-      const res = this.bridge.layoutDelta(this.treeKey, { remove: removeNodeKeys });
+      const res = this.bridge.layoutDelta(this.treeKey, kernelRemovePatch);
       const countersDelta = this.bridge.counterDelta(countersBefore);
 
       for (const comp of this.drawPlan.components.filter((c) => removeSet.has(c.key))) {
@@ -907,60 +938,73 @@ export class OwnRustKernelMountController {
     // Unified node/style/text patch -> one bridge.layoutDelta call on the authoritative model.
     const nodesList = [];
     const opsList = [];
-    let removeList = [];
+    const removeList = [];
     let viewportPatch = null;
+    const explicitTextKeys = new Set();
+
+    const collectExplicitNodeText = (n) => {
+      if (!n || typeof n !== 'object' || n.key === undefined || n.key === null) return;
+      if (n.text !== undefined || n.textBundle !== undefined || n.bundle !== undefined) {
+        explicitTextKeys.add(n.key);
+      }
+    };
+    const collectExplicitOpText = (op) => {
+      if (!op || typeof op !== 'object') return;
+      const name = String(op.op || op.type || '').toLowerCase().replace(/_/g, '');
+      if (name === 'settext' || name === 'settextbundle') {
+        const key = op.key !== undefined ? op.key : (op.id !== undefined ? op.id : op.nodeId);
+        if (key !== undefined && key !== null) explicitTextKeys.add(key);
+      }
+    };
 
     if (Array.isArray(patch)) {
-      nodesList.push(...patch);
+      for (const n of patch) { nodesList.push(n); collectExplicitNodeText(n); }
     } else if (patch && typeof patch === 'object') {
-      if (Array.isArray(patch.nodes)) nodesList.push(...patch.nodes);
-      if (Array.isArray(patch.ops)) opsList.push(...patch.ops);
-      if (Array.isArray(patch.remove)) removeList = removeList.concat(patch.remove);
-      if (Array.isArray(patch.removeKeys)) removeList = removeList.concat(patch.removeKeys);
+      if (Array.isArray(patch.nodes)) {
+        for (const n of patch.nodes) { nodesList.push(n); collectExplicitNodeText(n); }
+      }
+      if (Array.isArray(patch.ops)) {
+        for (const op of patch.ops) { opsList.push(op); collectExplicitOpText(op); }
+      }
+      if (Array.isArray(patch.remove)) removeList.push(...patch.remove);
+      if (Array.isArray(patch.removeKeys)) removeList.push(...patch.removeKeys);
       if (patch.viewport) viewportPatch = patch.viewport;
-      if (patch.forceFull === true) viewportPatch = viewportPatch || {};
-
-      const enrichTextIfPendingL1 = (entry) => {
-        if (!entry || typeof entry !== 'object' || !entry.key || entry.style === undefined || entry.text !== undefined) return entry;
-        const meta = this.tree.nodeMeta.get(entry.key);
-        if (!meta || !meta.slotName || !meta.isText) return entry;
-        const comp = this.drawPlan.handlesByKey.get(meta.compKey);
-        if (!comp || !comp.textValues.has(meta.slotName)) return entry;
-        const curText = String(comp.textValues.get(meta.slotName));
-        const modelNode = this._nodeEntryInTree(entry.key);
-        const modelText = modelNode ? (modelNode.text !== undefined ? String(modelNode.text) : (modelNode.textBundle ? String(modelNode.textBundle.text || '') : '')) : '';
-        if (curText !== modelText) return { ...entry, text: curText };
-        return entry;
-      };
 
       if (Array.isArray(patch.setNodeStyles)) {
         for (const s of patch.setNodeStyles) {
           const key = s.nodeKey || (s.componentKey !== undefined && s.nodeId ? `${s.componentKey}::${s.nodeId}` : s.componentKey);
-          nodesList.push(enrichTextIfPendingL1({ key, style: s.style || {} }));
+          nodesList.push({ key, style: s.style || {} });
         }
       }
       if (Array.isArray(patch.setTextByNodeKey)) {
         for (const t of patch.setTextByNodeKey) {
           const key = t.nodeKey || (t.componentKey !== undefined ? `${t.componentKey}::${t.nodeId}` : t.key);
+          explicitTextKeys.add(key);
           nodesList.push({ key, text: String(t.text) });
         }
       }
     }
 
-    const kernelPatch = {};
-    if (nodesList.length > 0) {
-      kernelPatch.nodes = nodesList.map((n) => {
-        if (!n || typeof n !== 'object' || !n.key || n.style === undefined || n.text !== undefined) return n;
-        const meta = this.tree.nodeMeta.get(n.key);
-        if (!meta || !meta.slotName || !meta.isText) return n;
-        const comp = this.drawPlan.handlesByKey.get(meta.compKey);
-        if (!comp || !comp.textValues.has(meta.slotName)) return n;
-        const curText = String(comp.textValues.get(meta.slotName));
-        const modelNode = this._nodeEntryInTree(n.key);
-        const modelText = modelNode ? (modelNode.text !== undefined ? String(modelNode.text) : '') : '';
-        return curText !== modelText ? { ...n, text: curText } : n;
-      });
+    // Merge pending-L1 runtime slot text (newer than bridge model text and NOT explicitly overridden
+    // by this patch) into kernelPatch.nodes so it rides inside the SINGLE updateDelta this call already
+    // performs — together with any style changes / ops:SetStyle applied after patch.nodes.
+    // This keeps model, comp.textValues, record.slotText, contentId and pool glyph AUX0 identical
+    // and never adds extra updateDelta / audit_step calls.
+    const removingSet = new Set(removeList.map((r) => (r && typeof r === 'object' ? (r.key !== undefined ? r.key : r.id) : r)));
+    for (const pending of this._collectPendingL1NodeEntries(explicitTextKeys, removingSet)) {
+      const existingIdx = nodesList.findIndex((n) => n && typeof n === 'object' && n.key === pending.key);
+      if (existingIdx >= 0) {
+        const merged = { ...nodesList[existingIdx], text: pending.text };
+        delete merged.textBundle;
+        delete merged.bundle;
+        nodesList[existingIdx] = merged;
+      } else {
+        nodesList.push(pending);
+      }
     }
+
+    const kernelPatch = {};
+    if (nodesList.length > 0) kernelPatch.nodes = nodesList;
     if (opsList.length > 0) kernelPatch.ops = opsList;
     if (removeList.length > 0) kernelPatch.remove = removeList;
     if (viewportPatch) Object.assign(kernelPatch, viewportPatch, { viewport: viewportPatch });
@@ -971,11 +1015,13 @@ export class OwnRustKernelMountController {
     const countersDelta = this.bridge.counterDelta(countersBefore);
     this.lastKernelResult = res;
 
-    // Sync runtime text slots for every component text node from the updated bridge model
-    // (covers setTextByNodeKey, {nodes:[{text}]}, ops:SetText, textBundle updates).
+    // Write back from model ONLY for slots whose text THIS patch explicitly changed,
+    // and only when different from the already-current runtime text (no spurious contentId / dirty writes).
+    // Never overwrite untouched L1 slots from model text.
     if (res.ok) {
-      for (const [nodeKey, meta] of this.tree.nodeMeta) {
-        if (!meta.slotName || !meta.isText) continue;
+      for (const nodeKey of explicitTextKeys) {
+        const meta = this.tree.nodeMeta.get(nodeKey);
+        if (!meta || !meta.slotName || !meta.isText) continue;
         const comp = this.drawPlan.handlesByKey.get(meta.compKey);
         if (!comp) continue;
         const modelNode = res.model.byKey.get(nodeKey);
