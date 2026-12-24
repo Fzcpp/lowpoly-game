@@ -1106,7 +1106,7 @@ export function instantiateConditionalTemplate(model, slotValues, variantSelecti
   const ctx = {
     model,
     perSlotInstances,
-    scopes: [{ slots: model.slots, slotValues: slotValues || null, fallbackSource: slotValues || null }],
+    scopes: [{ slots: model.slots, slotValues: slotValues || null, fallbackSource: slotValues || null, scopeTag: 'B' }],
   };
   for (let fi = 0; fi < perSlotInstances.length; fi += 1) {
     for (const inst of perSlotInstances[fi]) {
@@ -1115,6 +1115,7 @@ export function instantiateConditionalTemplate(model, slotValues, variantSelecti
         slots: cond.slots[fi].variants[inst.variantIndex].slots,
         slotValues: inst.subValues || null,
         fallbackSource: slotValues || null,
+        scopeTag: `F${fi}V${inst.variantIndex}`,
       });
     }
   }
@@ -1314,20 +1315,147 @@ function prependLog(log, mapId, slotIndex, value) {
   return { mapId, slotIndex, value, prev: log };
 }
 
+// Logical state keys for failure memoization.
+// A logical tail key is a pure function of the REMAINING token sequence's logical content
+// (independent of object identity and independent of scopeIdxs/variantKeys which only affect
+// output value bookkeeping on successful paths). Therefore two different linked-list nodes
+// with identical remaining logical sequences share the exact same tail key -> exact memo hits
+// with zero false negatives. failCache ONLY records proven failures (never successes).
+const MAX_FAIL_CACHE_ENTRIES = 250000;
+
+function scopeTagOf(ctx, scopeIdx) {
+  const sc = ctx.scopes[scopeIdx];
+  if (sc && sc.scopeTag) return sc.scopeTag;
+  return `S${scopeIdx}`;
+}
+
+function segLogicKey(seg, ctx) {
+  if (seg.v !== undefined) return 's' + JSON.stringify(seg.v);
+  return 'p' + JSON.stringify(scopeTagOf(ctx, seg.sc)) + ':' + seg.s + ':' + (seg.k || 't');
+}
+
+function tokenLogicKey(tok, ctx) {
+  if (tok.t === 'text') {
+    let out = 't[';
+    for (const seg of tok.segs) out += segLogicKey(seg, ctx) + ',';
+    return out + ']';
+  }
+  if (tok.t === 'el') {
+    return `e${JSON.stringify(scopeTagOf(ctx, tok.scopeIdx))}:${tok.n}:${tok.tag}`;
+  }
+  if (tok.t === 'frag') {
+    return `f${tok.f}`;
+  }
+  if (tok.t === 'cont') {
+    return `c${tok.fragIndex}:${tok.step}:${tok.nextInstanceIndex || 0}:${tok.totalCount || 0}`;
+  }
+  return `x${tok.t}`;
+}
+
+function remainingElementCount(cItems, fromIdx) {
+  let count = 0;
+  for (let i = fromIdx; i < cItems.length; i += 1) {
+    if (cItems[i].type === 'el') count += 1;
+  }
+  return count;
+}
+
+function variantMinRootElements(variant) {
+  let elems = 0;
+  for (const item of variant.rootPlan || []) {
+    if (item.t === 'el') elems += 1;
+    else if (item.t === 'frag') return 1; // conservative non-zero lower bound for typical items
+  }
+  return elems;
+}
+
+function fragmentMinRootElementsPerInstance(slotModel) {
+  let minE = Infinity;
+  for (const v of slotModel.variants) minE = Math.min(minE, variantMinRootElements(v));
+  return Number.isFinite(minE) ? minE : 0;
+}
+
+// Conservative suffix lower-bound of element nodes required immediately after the fragment tokens.
+// Only counts deterministic consecutive static `el` tokens (stops at non-empty text, frag, or cont)
+// so it NEVER over-prunes a legal match.
+function countFixedLeadingElementsAfterChain(node, model) {
+  let count = 0;
+  let cur = node;
+  while (cur) {
+    const t = cur.tok;
+    if (t.t === 'cont') {
+      // Continuations belonging to the current fragment are handled inside the fragment expansion;
+      // do not count them as fixed suffix siblings here (caller already excludes them or conservative).
+      return count;
+    }
+    if (t.t === 'el') {
+      count += 1;
+      cur = cur.next;
+      continue;
+    }
+    if (t.t === 'frag') {
+      // Another conditional fragment after this one: if minCount forces elements, reserve them.
+      const sm = model.conditional.slots[t.f];
+      const mc = sm ? sm.minCount || 0 : 0;
+      const perInst = sm ? fragmentMinRootElementsPerInstance(sm) : 0;
+      count += mc * perInst;
+      return count;
+    }
+    // text token: if purely empty skip, otherwise stop counting further fixed elements.
+    const hasText = t.segs.some((seg) => seg.v !== undefined && seg.v.length > 0);
+    if (!hasText) {
+      cur = cur.next;
+      continue;
+    }
+    return count;
+  }
+  return count;
+}
+
+function maxInstanceCountAllowed(slotModel, tailNode, ctx, inputStartCi) {
+  if (ctx.disablePruning) return slotModel.maxCount;
+  const minPerInst = fragmentMinRootElementsPerInstance(slotModel);
+  const remEls = remainingElementCount(ctx.cItems, inputStartCi);
+  const reqSuffix = countFixedLeadingElementsAfterChain(tailNode, ctx.model);
+  const budget = remEls - reqSuffix;
+  if (minPerInst >= 1) {
+    return Math.max(0, Math.min(slotModel.maxCount, Math.floor(budget / minPerInst)));
+  }
+  // Conservative fallback when variants may be pure text: bound by remaining non-empty items.
+  return Math.max(0, Math.min(slotModel.maxCount, ctx.cItems.length - inputStartCi));
+}
+
+function canFitRemainingInstances(remInst, slotModel, tailNode, ctx, inputCi) {
+  if (ctx.disablePruning || remInst <= 0) return true;
+  const minPerInst = fragmentMinRootElementsPerInstance(slotModel);
+  if (minPerInst < 1) return true;
+  const remEls = remainingElementCount(ctx.cItems, inputCi);
+  const reqSuffix = countFixedLeadingElementsAfterChain(tailNode, ctx.model);
+  return remInst * minPerInst <= remEls - reqSuffix;
+}
+
 // Persistent linked-list token stream for matching:
 // node = { tok, next } | null. Replacing a conditional fragment expands into fresh
 // nodes pointing at node.next — never revisiting or re-wrapping already matched prefixes.
-function makeTokenList(tokens, tail) {
+function makeTokenList(tokens, tail, ctx) {
   let cur = tail || null;
   for (let i = tokens.length - 1; i >= 0; i -= 1) {
-    cur = { tok: tokens[i], next: cur };
+    const lk = computeTokenCacheKeyPart(tokens[i], ctx) + (cur ? cur._lk : '');
+    cur = { tok: tokens[i], next: cur, _lk: lk };
   }
   return cur;
 }
 
-// Adjacent text tokens in a list must merge into a single text run (wrap text merging with neighbors).
-// mergeAdjacentText(node) returns a node whose first run of text is fully merged.
-function mergeLeadingTextChain(node, extraSegs) {
+function computeTokenCacheKeyPart(tok, ctx) {
+  const k = tokenLogicKey(tok, ctx);
+  return `${k.length}:${k}`;
+}
+
+function wrapPlainTextSegs(text) {
+  return text ? [{ v: text, e: escapeHtmlText(text) }] : [];
+}
+
+function mergeLeadingTextChain(node, extraSegs, ctx) {
   const segs = [];
   for (const s of extraSegs) segs.push({ ...s });
   let cur = node;
@@ -1343,12 +1471,10 @@ function mergeLeadingTextChain(node, extraSegs) {
     cur = cur.next;
   }
   const nonEmpty = segs.some((s) => s.v === undefined || s.v !== '');
-  const mergedNode = nonEmpty ? { tok: { t: 'text', segs }, next: cur } : cur;
-  return mergedNode;
-}
-
-function wrapPlainTextSegs(text) {
-  return text ? [{ v: text, e: escapeHtmlText(text) }] : [];
+  if (!nonEmpty) return cur;
+  const mergedTok = { t: 'text', segs };
+  const lk = computeTokenCacheKeyPart(mergedTok, ctx) + (cur && cur._lk ? cur._lk : '');
+  return { tok: mergedTok, next: cur, _lk: lk };
 }
 
 function textTokenToMatchParts(tok) {
@@ -1366,13 +1492,26 @@ function textTokenToMatchParts(tok) {
   return { parts, slotIndices, scopes };
 }
 
+function containerCacheId(cItems, ctx) {
+  let id = ctx.cItemsIds.get(cItems);
+  if (!id) {
+    id = ctx.cItemsIdCounter.next++;
+    ctx.cItemsIds.set(cItems, id);
+  }
+  return id;
+}
+
+function memoKeyOf(node, ci, off, bound, containerId) {
+  return `${containerId}:${ci}:${off}:${bound ? 1 : 0}:${node._lk || ''}`;
+}
+
 function matchList(node, ci, off, draft, ctx, bound) {
   if (!node) {
     if (bound) return ci === ctx.cItems.length && off === 0 ? { ci, off, draft } : null;
     return { ci, off, draft };
   }
 
-  // Normalize leading text chain so matchParts sees one contiguous run
+  // Merge adjacent text tokens in the logical stream before matching.
   if (node.tok.t === 'text') {
     let look = node.next;
     let adjacent = false;
@@ -1381,18 +1520,14 @@ function matchList(node, ci, off, draft, ctx, bound) {
       look = look.next;
     }
     if (adjacent) {
-      const merged = mergeLeadingTextChain(node, []);
-      return matchList(merged, ci, off, draft, ctx, bound);
+      return matchList(mergeLeadingTextChain(node, [], ctx), ci, off, draft, ctx, bound);
     }
   }
 
-  if (!ctx.failCache) ctx.failCache = new WeakMap();
-  let nodeSet = ctx.failCache.get(node);
-  if (nodeSet && nodeSet.has(`${ci}|${off}`)) return null;
-  if (!nodeSet) {
-    nodeSet = new Set();
-    ctx.failCache.set(node, nodeSet);
-  }
+  const useCache = ctx.failCache !== null;
+  const containerId = useCache ? containerCacheId(ctx.cItems, ctx) : 0;
+  const fKey = useCache ? memoKeyOf(node, ci, off, bound, containerId) : '';
+    if (useCache && ctx.failCache.has(fKey)) return null;
 
   const tok = node.tok;
   let result = null;
@@ -1453,8 +1588,8 @@ function matchList(node, ci, off, draft, ctx, bound) {
           if (attrsOk) {
             const childTokens = materializeChildTokens(tok, ctx, 'match');
             const cKids = getConcreteItemsForContainer(concIdx, ctx);
-            const subCtx = { ...ctx, cItems: cKids, failCache: new WeakMap() };
-            const subRes = matchList(makeTokenList(childTokens, null), 0, 0, { log, fragChoices: draft.fragChoices }, subCtx, true);
+            const subCtx = { ...ctx, cItems: cKids };
+            const subRes = matchList(makeTokenList(childTokens, null, ctx), 0, 0, { log, fragChoices: draft.fragChoices }, subCtx, true);
             if (subRes) {
               result = matchList(node.next, ci + 1, 0, subRes.draft, ctx, bound);
               if (result) return result;
@@ -1471,7 +1606,9 @@ function matchList(node, ci, off, draft, ctx, bound) {
     if (result) return result;
   }
 
-  nodeSet.add(`${ci}|${off}`);
+  if (useCache && result === null && ctx.failCache.size < MAX_FAIL_CACHE_ENTRIES) {
+    ctx.failCache.set(fKey, true);
+  }
   return null;
 }
 
@@ -1488,21 +1625,21 @@ function buildVariantTokensForMatch(variant, scopeIdx, ctx) {
   return instTokens;
 }
 
-function makeContChain(tokens, contTok, tail) {
+function makeContChain(contTok, tail, ctx) {
   const afterCont = { tok: contTok, next: tail };
-  return makeTokenList(tokens, afterCont);
+  afterCont._lk = computeTokenCacheKeyPart(contTok, ctx) + (tail && tail._lk ? tail._lk : '');
+  return afterCont;
 }
 
 function matchFragToken(fragIndex, node, ci, off, draft, ctx, bound) {
   const slotModel = ctx.model.conditional.slots[fragIndex];
   const minK = slotModel.minCount || 0;
-  const maxK = slotModel.maxCount;
+  const maxK = maxInstanceCountAllowed(slotModel, node.next, ctx, ci);
   for (let k = minK; k <= maxK; k += 1) {
     const contTok = k === 0
-      ? { t: 'cont', step: 'empty', fragIndex }
+      ? { t: 'cont', step: 'empty', fragIndex, totalCount: 0, nextInstanceIndex: 0 }
       : { t: 'cont', step: 'before', fragIndex, totalCount: k, nextInstanceIndex: 0, scopeIdxs: [], variantKeys: [] };
-    // Replace current frag node with cont token pointing directly at node.next
-    const replaced = { tok: contTok, next: node.next };
+    const replaced = makeContChain(contTok, node.next, ctx);
     const r = matchList(replaced, ci, off, draft, ctx, bound);
     if (r) return r;
   }
@@ -1519,16 +1656,16 @@ function runFragContinuation(tok, node, ci, off, draft, ctx, bound) {
       fragChoices: { ...draft.fragChoices, [slotModel.name]: { variantKeys: [], scopeIdxs: [] } },
     };
     const wrapSegs = wrapPlainTextSegs(slotModel.emptyHtml || '');
-    const head = wrapSegs.length ? mergeLeadingTextChain(node.next, wrapSegs) : node.next;
+    const head = wrapSegs.length ? mergeLeadingTextChain(node.next, wrapSegs, ctx) : node.next;
     return matchList(head, ci, off, nextDraft, ctx, bound);
   }
 
   if (step === 'before') {
+    if (!canFitRemainingInstances(tok.totalCount || 0, slotModel, node.next, ctx, ci)) return null;
     const contNext = { ...tok, step: 'instance' };
     const wrapSegs = wrapPlainTextSegs(slotModel.beforeHtml || '');
-    const head = makeContChain([], contNext, node.next);
-    // Prepend wrap text into same stream:
-    const withWrap = wrapSegs.length ? mergeLeadingTextChain(head, wrapSegs) : head;
+    const head = makeContChain(contNext, node.next, ctx);
+    const withWrap = wrapSegs.length ? mergeLeadingTextChain(head, wrapSegs, ctx) : head;
     return matchList(withWrap, ci, off, draft, ctx, bound);
   }
 
@@ -1536,20 +1673,27 @@ function runFragContinuation(tok, node, ci, off, draft, ctx, bound) {
     const j = tok.nextInstanceIndex;
     const prevScopeIdxs = tok.scopeIdxs || [];
     const prevKeys = tok.variantKeys || [];
+    const remainingInstances = (tok.totalCount || 0) - j;
     for (let vIdx = 0; vIdx < slotModel.variants.length; vIdx += 1) {
       const v = slotModel.variants[vIdx];
+      if (!ctx.disablePruning) {
+        const vMinEls = variantMinRootElements(v);
+        const remEls = remainingElementCount(ctx.cItems, ci);
+        const otherMin = Math.max(0, remainingInstances - 1) * fragmentMinRootElementsPerInstance(slotModel);
+        if (vMinEls + otherMin > remEls) continue;
+      }
       const scopeIdx = ctx.scopes.length;
-      ctx.scopes.push({ slots: v.slots, slotValues: null, fallbackSource: null });
+      ctx.scopes.push({ slots: v.slots, slotValues: null, fallbackSource: null, scopeTag: `F${tok.fragIndex}V${vIdx}` });
       const instTokens = buildVariantTokensForMatch(v, scopeIdx, ctx);
       const nextScopeIdxs = prevScopeIdxs.concat([scopeIdx]);
       const nextKeys = prevKeys.concat([v.key]);
       const isLast = j + 1 >= tok.totalCount;
       const contNext = isLast
-        ? { t: 'cont', step: 'after', fragIndex: tok.fragIndex, scopeIdxs: nextScopeIdxs, variantKeys: nextKeys }
+        ? { t: 'cont', step: 'after', fragIndex: tok.fragIndex, totalCount: tok.totalCount, nextInstanceIndex: j + 1, scopeIdxs: nextScopeIdxs, variantKeys: nextKeys }
         : { t: 'cont', step: 'separator', fragIndex: tok.fragIndex, nextInstanceIndex: j + 1, totalCount: tok.totalCount, scopeIdxs: nextScopeIdxs, variantKeys: nextKeys };
 
-      const tailWithCont = makeContChain([], contNext, node.next);
-      const chain = makeTokenList(instTokens, tailWithCont);
+      const tailWithCont = makeContChain(contNext, node.next, ctx);
+      const chain = makeTokenList(instTokens, tailWithCont, ctx);
       const r = matchList(chain, ci, off, draft, ctx, bound);
       if (r) return r;
     }
@@ -1559,8 +1703,8 @@ function runFragContinuation(tok, node, ci, off, draft, ctx, bound) {
   if (step === 'separator') {
     const contNext = { ...tok, step: 'instance' };
     const sepSegs = wrapPlainTextSegs(slotModel.separator || '');
-    const head = makeContChain([], contNext, node.next);
-    const withSep = sepSegs.length ? mergeLeadingTextChain(head, sepSegs) : head;
+    const head = makeContChain(contNext, node.next, ctx);
+    const withSep = sepSegs.length ? mergeLeadingTextChain(head, sepSegs, ctx) : head;
     return matchList(withSep, ci, off, draft, ctx, bound);
   }
 
@@ -1570,7 +1714,7 @@ function runFragContinuation(tok, node, ci, off, draft, ctx, bound) {
       fragChoices: { ...draft.fragChoices, [slotModel.name]: { variantKeys: tok.variantKeys || [], scopeIdxs: tok.scopeIdxs || [] } },
     };
     const wrapSegs = wrapPlainTextSegs(slotModel.afterHtml || '');
-    const head = wrapSegs.length ? mergeLeadingTextChain(node.next, wrapSegs) : node.next;
+    const head = wrapSegs.length ? mergeLeadingTextChain(node.next, wrapSegs, ctx) : node.next;
     return matchList(head, ci, off, nextDraft, ctx, bound);
   }
 
@@ -1586,7 +1730,7 @@ function collectAssignmentsFromLog(log, out) {
   }
 }
 
-function matchParsedConditional(model, parsed) {
+function matchParsedConditional(model, parsed, options = {}) {
   const rootScope = {
     nodes: model.nodes,
     slots: model.slots,
@@ -1600,15 +1744,18 @@ function matchParsedConditional(model, parsed) {
     cDescs: parsed.slotDescriptors,
     cRoots: parsed.rootIndices,
     cItemsCache: new Map(),
-    failCache: new WeakMap(),
-    scopes: [{ slots: model.slots, slotValues: null, fallbackSource: null }],
+    failCache: options.disableFailCache === true ? null : new Map(),
+    disablePruning: options.disablePruning === true,
+    cItemsIds: new WeakMap(),
+    cItemsIdCounter: { next: 1 },
+    scopes: [{ slots: model.slots, slotValues: null, fallbackSource: null, scopeTag: 'B' }],
   };
 
   ctx.cItems = getConcreteItemsForContainer(-1, ctx);
   const rootTokens = [];
   appendChildTokens(rootTokens, model.conditional.rootPlan, rootScope, 0, { model, perSlotInstances: null, scopes: ctx.scopes }, 0, 'match');
   const initDraft = { log: null, fragChoices: {} };
-  const res = matchList(makeTokenList(rootTokens, null), 0, 0, initDraft, ctx, true);
+  const res = matchList(makeTokenList(rootTokens, null, ctx), 0, 0, initDraft, ctx, true);
   if (!res || res.ci !== ctx.cItems.length || res.off !== 0) return null;
   return buildMatchSuccess(model, res.draft, ctx);
 }
@@ -1653,7 +1800,7 @@ function buildMatchSuccess(model, draft, ctx) {
   };
 }
 
-export function matchConditionalHtml(model, htmlString) {
+function matchConditionalHtmlImpl(model, htmlString, options) {
   const fail = (reason) => ({ matched: false, variantSelection: null, slotValues: null, reason: String(reason || 'mismatch') });
   if (!model || !model.conditional || !Array.isArray(model.conditional.slots)) {
     throw new TypeError('matchConditionalHtml: model must be a compiled conditional template model');
@@ -1666,8 +1813,18 @@ export function matchConditionalHtml(model, htmlString) {
   } catch (err) {
     return fail('parse-error: ' + (err && err.message ? err.message : String(err)));
   }
-  const matched = matchParsedConditional(model, parsed);
+  const matched = matchParsedConditional(model, parsed, options || {});
   return matched || fail('html does not match base skeleton + declared conditional fragment variants');
+}
+
+export function matchConditionalHtml(model, htmlString) {
+  return matchConditionalHtmlImpl(model, htmlString, null);
+}
+
+// Test/audit hook to verify memoization and pruning never cause false negatives:
+// options.disableFailCache = true and/or options.disablePruning = true run brute-force search.
+export function __matchConditionalHtmlWithOptions(model, htmlString, options = {}) {
+  return matchConditionalHtmlImpl(model, htmlString, options);
 }
 
 export const matchConditionalTemplate = matchConditionalHtml;
@@ -2209,6 +2366,8 @@ function slotIndexSafe(bucket) {
   return bucket.placeholderSlotIndices.length === 1 ? bucket.placeholderSlotIndices[0] : null;
 }
 
+// Note: auto-induced wrap values use modeOfCounts (most frequent wrap across samples);
+// when samples mix different wraps, only the majority-wrap samples are covered by that position.
 function makeBucketChildSpanSpec(bucket, childList, baseAst, maxCount, variantEntries, name) {
   const baseGapText = staticTextOfTextNodes(baseAst.nodes, childList, bucket.startChildIdx, bucket.endChildIdx);
   const absentCounts = new Map();
