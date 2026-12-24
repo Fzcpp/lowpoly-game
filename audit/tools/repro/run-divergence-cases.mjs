@@ -519,7 +519,7 @@ async function buildTypoFixtureSite({ caseId, caseDir, outRoot, typoraRoot, view
 }
 
 export function buildShimEntrySource(typoraRoot) {
-  const abs = (rel) => 'file://' + path.join(typoraRoot, rel).replace(/\\/g, '/');
+  const abs = (rel) => path.join(typoraRoot, rel).replace(/\\/g, '/');
   return [
     `import { installDomShim } from ${JSON.stringify(abs('compat/src/dom/shim.js'))};`,
     `import { createBrowserPlatform } from ${JSON.stringify(abs('compat/src/platform/browser.js'))};`,
@@ -593,11 +593,25 @@ export function buildShimEntrySource(typoraRoot) {
     '  const viewport = { width: hostWin.innerWidth || 1000, height: hostWin.innerHeight || 900 };',
     '  const dom = installDomShim(platform, root, {',
     '    installGlobals: true,',
+    '    overwriteGlobals: true,',
     '    rules: compiled.rules,',
     '    variables: compiled.variables,',
     '    pseudoRules: compiled.pseudoRules,',
     '    viewport: viewport,',
     '  });',
+    '  globalThis.__auditShimScope = {',
+    '    window: dom.window,',
+    '    document: dom.document,',
+    '    getComputedStyle: dom.getComputedStyle,',
+    '    ResizeObserver: dom.globals.ResizeObserver,',
+    '    Event: dom.globals.Event,',
+    '    MouseEvent: dom.globals.MouseEvent,',
+    '    CustomEvent: dom.globals.CustomEvent,',
+    '    PointerEvent: dom.globals.PointerEvent,',
+    '    requestAnimationFrame: dom.window.requestAnimationFrame,',
+    '    cancelAnimationFrame: dom.window.cancelAnimationFrame,',
+    '    MutationObserver: undefined',
+    '  };',
     '  let layoutCount = 0;',
     '  let paintCount = 0;',
     '  setLayoutHost(function () {',
@@ -632,13 +646,37 @@ export function buildShimBootstrapCall(htmlSource, hasInstallAuditShim = true) {
   return `globalThis.__installAuditShim({ cssText: ${cssJson} });`;
 }
 
+const SHIM_SCOPE_PARAMS = [
+  'window',
+  'document',
+  'getComputedStyle',
+  'ResizeObserver',
+  'Event',
+  'MouseEvent',
+  'CustomEvent',
+  'PointerEvent',
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
+  'MutationObserver',
+];
+
+export function buildShimScriptWrapper(code) {
+  const fallbackExpr = '{ window: globalThis.window, document: globalThis.document, getComputedStyle: globalThis.getComputedStyle, ResizeObserver: globalThis.ResizeObserver, Event: globalThis.Event, MouseEvent: globalThis.MouseEvent, CustomEvent: globalThis.CustomEvent, PointerEvent: globalThis.PointerEvent, requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame, MutationObserver: globalThis.MutationObserver }';
+  return [
+    `var __scope = globalThis.__auditShimScope || ${fallbackExpr};`,
+    `(function (${SHIM_SCOPE_PARAMS.join(', ')}) {`,
+    String(code || ''),
+    '\n;\n}).call(globalThis, ' + SHIM_SCOPE_PARAMS.map((n) => `__scope.${n}`).join(', ') + ');',
+  ].join('\n');
+}
+
 export function buildShimFixtureHtml(htmlSource, shimBundleText) {
   const scripts = extractInlineScripts(htmlSource);
   const staticHtml = stripInlineScripts(htmlSource);
   const injected = [
     `<script>\n${escapeScriptClose(shimBundleText)}\n</script>`,
     `<script>\n${buildShimBootstrapCall(htmlSource, true)}\n</script>`,
-    ...scripts.map((code) => `<script>\n${escapeScriptClose(code)}\n</script>`),
+    ...scripts.map((code) => `<script>\n${escapeScriptClose(buildShimScriptWrapper(code))}\n</script>`),
     '</body>',
   ].join('\n');
   if (/<\/body\s*>/i.test(staticHtml)) return staticHtml.replace(/<\/body\s*>/i, injected);
@@ -656,7 +694,7 @@ export function buildCdpTouchSequence(tx, ty) {
   ];
 }
 
-async function bundleShimWithEsbuild(typoraRoot, writeOutFile) {
+export async function bundleShimWithEsbuild(typoraRoot, writeOutFile = null) {
   const requireFromTypora = createRequire(path.join(typoraRoot, 'package.json'));
   const esbuild = requireFromTypora('esbuild');
   const contents = buildShimEntrySource(typoraRoot);
@@ -664,6 +702,7 @@ async function bundleShimWithEsbuild(typoraRoot, writeOutFile) {
     stdin: { contents, resolveDir: typoraRoot, sourcefile: 'audit-shim-entry.js', loader: 'js' },
     bundle: true,
     write: false,
+    external: ['taffy-layout'],
     format: 'iife',
     platform: 'browser',
     target: 'es2020',
@@ -966,7 +1005,7 @@ async function openCaseInBrowser(browser, { url, isTypo, shimMode, caseDir, view
     const patched = staticHtml.replace('</body>', [
       ['<script>', escapeScriptClose(runtimeCode), '</script>'].join('\n'),
       ['<script>', buildShimBootstrapCall(htmlSource, runtimeCode.includes('__installAuditShim')), '</script>'].join('\n'),
-      ...scripts.map((code) => ['<script>', escapeScriptClose(code), '</script>'].join('\n')),
+      ...scripts.map((code) => ['<script>', escapeScriptClose(runtimeCode.includes('__installAuditShim') ? buildShimScriptWrapper(code) : code), '</script>'].join('\n')),
       '</body>',
     ].join('\n'));
     await page.route(url, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: patched }));

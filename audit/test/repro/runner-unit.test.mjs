@@ -18,6 +18,8 @@ import {
   buildShimFixtureHtml,
   buildShimBootstrapCall,
   buildShimEntrySource,
+  buildShimScriptWrapper,
+  bundleShimWithEsbuild,
   buildCdpTouchSequence,
   extractInlineStyles,
 } from '../../tools/repro/run-divergence-cases.mjs';
@@ -350,4 +352,98 @@ test('runner mode 策略静态契约：audit-shim 与 build-game 均开启原生
   const src = fs.readFileSync(path.join(auditRoot, 'tools', 'repro', 'run-divergence-cases.mjs'), 'utf8');
   assert.ok(/const runChrome = mode === 'both' \|\| mode === 'chrome-only' \|\| mode === 'audit-shim' \|\| mode === 'build-game';/.test(src));
   assert.ok(!src.includes('typo-only') && !src.includes('shim-only'), '已移除无 Chrome 基线的 shim-only/typo-only 陷阱模式');
+});
+
+test('P1 round-2 回归：buildShimEntrySource 用无 scheme 绝对路径且 esbuild 内存打包成功（不启浏览器）', async (t) => {
+  const { createRequire } = await import('node:module');
+  const candidates = [
+    process.env.AUDIT_TYPORA_ROOT,
+    path.resolve(auditRoot, '..', 'typora-wt-audit'),
+    'D:/Projects2027/lowpoly-game/typora-wt-audit',
+  ].filter(Boolean);
+  const typoraRoot = candidates.find((dir) => fs.existsSync(path.join(dir, 'package.json')));
+  const rootForResolve = typoraRoot || path.join(auditRoot, '..', 'typora-wt-audit');
+  let esbuild = null;
+  try {
+    esbuild = createRequire(path.join(rootForResolve, 'package.json'))('esbuild');
+  } catch { /* esbuild not installed */ }
+  if (!esbuild) {
+    t.skip('esbuild 未安装（AUDIT_TYPORA_ROOT 或 ../typora-wt-audit/node_modules 均不可用），跳过内存打包测试');
+    return;
+  }
+  assert.ok(typoraRoot, '定位到 typoraRoot 目录');
+  const src = buildShimEntrySource(typoraRoot);
+  assert.ok(!src.includes("import { installDomShim } from \"file://"), 'import specifier 不再带 file:// scheme');
+  assert.ok(src.includes(JSON.stringify(typographyAbsPath(typoraRoot, 'compat/src/dom/shim.js'))), 'import 使用正斜杠文件系统绝对路径');
+  assert.doesNotThrow(() => {
+    const s = src.split('\n').filter((l) => !l.trim().startsWith('import ')).join('\n');
+    new vm.Script(s);
+  });
+
+  const result = await bundleShimWithEsbuild(typoraRoot, null);
+  assert.equal(typeof result, 'string');
+  assert.ok(result.length > 100000, `shim bundle 字节数应 > 100000，实际 ${result.length}`);
+
+  const direct = await esbuild.build({
+    stdin: { contents: src, resolveDir: typoraRoot, loader: 'js' },
+    bundle: true,
+    write: false,
+    external: ['taffy-layout'],
+  });
+  assert.ok(direct.outputFiles && direct.outputFiles.length >= 1);
+  assert.ok(direct.outputFiles[0].contents.length > 100000, `esbuild outputFiles[0].contents 字节数应 > 100000，实际 ${direct.outputFiles[0].contents.length}`);
+});
+
+function typographyAbsPath(root, rel) {
+  return path.join(root, rel).split('\\').join('/');
+}
+
+test('P2 round-2 回归：shim 模式 overwriteGlobals + 夹具脚本经 shadow 参数作用域执行（getComputedStyle/ResizeObserver/Event 用 shim 版）', () => {
+  const typoraRoot = 'D:/Projects2027/lowpoly-game/typora-wt-audit';
+  const entrySrc = buildShimEntrySource(typoraRoot);
+  assert.ok(entrySrc.includes('overwriteGlobals: true'), 'installDomShim 传入 overwriteGlobals: true');
+  assert.ok(entrySrc.includes('globalThis.__auditShimScope = {'), '暴露 __auditShimScope 供夹具脚本参数遮蔽');
+  for (const key of ['window: dom.window', 'document: dom.document', 'getComputedStyle: dom.getComputedStyle', 'ResizeObserver: dom.globals.ResizeObserver', 'Event: dom.globals.Event', 'MouseEvent: dom.globals.MouseEvent', 'CustomEvent: dom.globals.CustomEvent']) {
+    assert.ok(entrySrc.includes(key), `__auditShimScope 含 ${key}`);
+  }
+
+  const wrapper = buildShimScriptWrapper('window.__probe = typeof getComputedStyle;');
+  assert.ok(wrapper.includes('globalThis.__auditShimScope'), 'wrapper 优先从 __auditShimScope 取值');
+  for (const param of ['window', 'document', 'getComputedStyle', 'ResizeObserver', 'Event', 'MouseEvent', 'CustomEvent']) {
+    assert.ok(wrapper.includes(param), `shadow 参数列表含 ${param}`);
+    assert.ok(wrapper.includes(`__scope.${param}`), `调用参数传 __scope.${param}`);
+  }
+  assert.doesNotThrow(() => new vm.Script(wrapper));
+
+  const caseHtml = fs.readFileSync(path.join(DEFAULT_CASES_ROOT, '03-attribute-value-dedup', 'index.html'), 'utf8');
+  const patched = buildShimFixtureHtml(caseHtml, 'globalThis.__installAuditShim = function(){ globalThis.__auditShimScope = { window: globalThis, document: globalThis.document }; return globalThis.__auditShimScope; };');
+  assert.ok(patched.includes('__scope.getComputedStyle'), 'buildShimFixtureHtml 注入的夹具脚本使用 shadow 作用域参数');
+  const scriptTags = [...patched.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)];
+  assert.equal(scriptTags.length, 3, 'shim bundle、bootstrap、原脚本（wrapper 内）仍是 3 个普通 <script> 按序执行');
+  for (const sm of scriptTags) {
+    assert.ok(!/\beval\s*\(/.test(sm[1]) && !/\bnew\s+Function\b/.test(sm[1]), 'wrapper 内零 eval 零 new Function');
+    assert.doesNotThrow(() => new vm.Script(sm[1]));
+  }
+
+  const bundleCallIdx = patched.indexOf('globalThis.__installAuditShim = function()');
+  const installCallIdx = patched.indexOf('globalThis.__installAuditShim({ cssText:');
+  const fixtureCallIdx = patched.indexOf('var CASE_ID = \'03-attribute-value-dedup\'');
+  assert.ok(bundleCallIdx >= 0 && installCallIdx > bundleCallIdx && fixtureCallIdx > installCallIdx, '执行顺序为 bundle -> installAuditShim -> 夹具脚本');
+
+  const sentinelGCS = function sentinelGetComputedStyle() { return 'shim-style'; };
+  const sentinelRO = function SentinelResizeObserver() {};
+  const ctx = {
+    document: { id: 'shim-doc' },
+    hostWindow: { id: 'host-win' },
+    getComputedStyle: () => 'native-style',
+    ResizeObserver: function HostRO() {},
+    setTimeout,
+    clearTimeout,
+  };
+  ctx.globalThis = ctx;
+  ctx.window = ctx.hostWindow;
+  vm.createContext(ctx);
+  vm.runInContext('globalThis.__auditShimScope = { window: { id: "shim-win" }, document, getComputedStyle: sentinelGcs, ResizeObserver: sentinelRo, Event: function ShimEvent(){}, MouseEvent: function ShimMouse(){}, CustomEvent: function ShimCustom(){}, PointerEvent: function ShimPointer(){}, requestAnimationFrame: function(){}, cancelAnimationFrame: function(){} };', Object.assign(ctx, { sentinelGcs: sentinelGCS, sentinelRo: sentinelRO }));
+  vm.runInContext(buildShimScriptWrapper('globalThis.__probeResult = { gcsType: typeof getComputedStyle, isShimGcs: getComputedStyle === __scope.getComputedStyle, isShimRO: ResizeObserver === __scope.ResizeObserver, winId: window.id, docId: document.id };'), ctx);
+  assert.deepEqual({ ...ctx.__probeResult }, { gcsType: 'function', isShimGcs: true, isShimRO: true, winId: 'shim-win', docId: 'shim-doc' }, 'shadow 作用域内裸 getComputedStyle/ResizeObserver/window/document 绑定到 shim 版本而非宿主全局');
 });
