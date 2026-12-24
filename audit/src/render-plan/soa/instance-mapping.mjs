@@ -3,18 +3,27 @@
 //
 // Coordinate conventions:
 // - Kernel boxesSoA x/y/w/h and contentX/contentY/contentW/contentH are [x, y, w, h] (top-left + size).
-// - Instance V_RECT / T_RECT stores edge form [x0, y0, x1, y1] (docs/02 §5.1), computed as
-//   [x + dx - tx, y + dy - ty, x + dx + w - tx, y + dy + h - ty]. Default tx = ty = 0 (screen/absolute
-//   space, C_x = C_y = 0, identity MAT_LINEAR). When spec.originX / spec.originY are supplied (or
-//   spec.localRect === true with spec.originX/originY), V_RECT holds origin-relative local edges and
-//   MAT_T holds [tx, ty] so the shader transform p' = A * p + C lands on the exact kernel rect.
+// - Instance V_RECT / T_RECT stores edge form [x0, y0, x1, y1] (02 §5.1).
+// - Stride vs slotSpan:
+//   * stride = instance record byte size: vec-a/vec-filter-a 208B, tex-b/clip-text-b 128B
+//     (resolved by order-ib resolveInstanceStride from program family).
+//   * slotSpan = byte span per fixed pool slot block (default DEFAULT_SLOT_SPAN = 256B, aligned
+//     with order-ib buildOrderIb and SceneBuilder). Slot s lives at slot*slotSpan inside poolBytes;
+//     slotSpan >= every written entry's stride (4-byte aligned) is enforced, never truncated.
+// - poolByteOffset is the pool region base address in pool coordinate space (default 0): absolute
+//   pool byte intervals are poolByteOffset + slot*slotSpan + fieldOffset, while byte content always
+//   comes from poolBytes at slot*slotSpan + fieldOffset (no double offsetting).
 
 import {
   VEC_STRIDE,
   TEX_STRIDE,
+  DEFAULT_SLOT_SPAN,
+  resolveInstanceStride,
+  resolveSlotSpan,
 } from '../order-ib.mjs';
 import {
   normalizeProgramKind,
+  BLEND_MODE,
 } from '../batch-key.mjs';
 import {
   VEC_OFFSETS,
@@ -26,7 +35,8 @@ import { mergeByteRanges } from '../../scene-assembler/dirty-upload.mjs';
 
 export const DEFAULT_KERNEL_SOA_STRIDE = 12;
 
-// Column indices in interleaved raw kernel output rows (matches kernel/session.mjs AUDIT_OUT_COLUMNS).
+export { resolveInstanceStride, resolveSlotSpan, DEFAULT_SLOT_SPAN };
+
 export const DEFAULT_KERNEL_SOA_COLUMNS = Object.freeze({
   nodeId: 0,
   x: 1,
@@ -38,7 +48,7 @@ export const DEFAULT_KERNEL_SOA_COLUMNS = Object.freeze({
   contentW: 7,
   contentH: 8,
   baselineY: 9,
-  flags: 10,
+  boxFlags: 10,
   lineCount: 11,
 });
 
@@ -55,7 +65,6 @@ export const PRIM_KIND_TO_MODE = Object.freeze({
   shadowTexture: 4,
 });
 
-// Byte offsets re-exported as one lookup so callers never hardcode float indices.
 export const INSTANCE_FIELD_BYTE_OFFSETS = Object.freeze({
   vec: Object.freeze({
     rect: VEC_OFFSETS.RECT,
@@ -67,6 +76,7 @@ export const INSTANCE_FIELD_BYTE_OFFSETS = Object.freeze({
     r01: VEC_OFFSETS.R01,
     r23: VEC_OFFSETS.R23,
     insets: VEC_OFFSETS.INSETS,
+    paramRow: VEC_OFFSETS.PARAM_ROW,
     aux0: VEC_OFFSETS.AUX0,
     aux1: VEC_OFFSETS.AUX1,
     aux2: VEC_OFFSETS.AUX2,
@@ -82,6 +92,10 @@ export const INSTANCE_FIELD_BYTE_OFFSETS = Object.freeze({
     opacity: TEX_OFFSETS.OPACITY,
     texModeParam: TEX_OFFSETS.MAT_T_OP + 12,
     param: TEX_OFFSETS.PARAM,
+    texLayer: TEX_OFFSETS.PARAM,
+    filterParamRow: TEX_OFFSETS.PARAM + 4,
+    auxU: TEX_OFFSETS.PARAM + 8,
+    auxV: TEX_OFFSETS.PARAM + 12,
     auxUv: TEX_OFFSETS.AUX_UV,
   }),
 });
@@ -118,12 +132,50 @@ function cleanF32(value, label) {
   return f === 0 ? 0 : f;
 }
 
+export function resolveSpecProgramFamilyInput(spec, options = {}) {
+  if (spec && spec.programFamily !== undefined && spec.programFamily !== null) return spec.programFamily;
+  if (spec && spec.programKind !== undefined && spec.programKind !== null) return spec.programKind;
+  if (spec && (spec.primKind === 'glyph' || spec.primKind === 'image' || spec.primKind === 'text')) {
+    return options.defaultProgramFamily !== undefined ? options.defaultProgramFamily : 'tex-b';
+  }
+  const fallback = options.defaultProgramFamily !== undefined
+    ? options.defaultProgramFamily
+    : (options.programFamily !== undefined ? options.programFamily : 'vec-a');
+  return fallback;
+}
+
 export function resolveInstanceFamily(programFamily) {
   const kind = normalizeProgramKind(programFamily === undefined || programFamily === null ? 'vec-a' : programFamily);
   return kind === 0 || kind === 3 ? 'vec' : 'tex';
 }
 
+export function resolveSpecEntryStride(spec, options = {}) {
+  const familyInput = resolveSpecProgramFamilyInput(spec, options);
+  if (spec && spec.stride !== undefined && spec.stride !== null) {
+    return requirePositiveInt(spec.stride, 'spec.stride');
+  }
+  if (options.stride !== undefined && options.stride !== null) {
+    return requirePositiveInt(options.stride, 'options.stride');
+  }
+  return resolveInstanceStride(familyInput);
+}
 
+export function defaultBlendModeForFamily(programFamily) {
+  const family = resolveInstanceFamily(programFamily);
+  return family === 'tex' ? BLEND_MODE.PREMULT_OVER : BLEND_MODE.STRAIGHT_ALPHA;
+}
+
+export function resolveSpecBlendMode(spec, options = {}) {
+  const batchFields = spec && spec.batchKeyFields && typeof spec.batchKeyFields === 'object' ? spec.batchKeyFields : {};
+  const explicitBlendMode = batchFields.blendMode !== undefined ? batchFields.blendMode
+    : (spec && spec.blendMode !== undefined ? spec.blendMode : undefined);
+  if (explicitBlendMode !== undefined) return explicitBlendMode;
+  const explicitBlendState = batchFields.blendState !== undefined ? batchFields.blendState
+    : (spec && spec.blendState !== undefined ? spec.blendState : undefined);
+  if (explicitBlendState !== undefined) return explicitBlendState;
+  const familyInput = resolveSpecProgramFamilyInput(spec, options);
+  return defaultBlendModeForFamily(familyInput);
+}
 
 export function resolvePrimMode(spec = {}) {
   if (spec.primMode !== undefined && spec.primMode !== null) {
@@ -145,15 +197,59 @@ export function resolvePrimMode(spec = {}) {
   throw new RangeError(`spec.primKind: unsupported primitive kind ${String(kind)}`);
 }
 
-function soaLengthHint(soa) {
-  const candidates = [
-    soa.nodeKeys,
-    soa.keys,
-    soa.nodeIds,
-    soa.boxIds,
-    soa.x,
-    soa.w,
+function normalizeUvRectValue(spec) {
+  if (spec.uvRect !== undefined && spec.uvRect !== null) return Array.from(spec.uvRect);
+  if (spec.uv !== undefined && spec.uv !== null) {
+    if (isArrayLikeSequence(spec.uv)) return Array.from(spec.uv);
+    if (typeof spec.uv === 'object') {
+      return [
+        spec.uv.u0 !== undefined ? spec.uv.u0 : spec.uv.x,
+        spec.uv.v0 !== undefined ? spec.uv.v0 : spec.uv.y,
+        spec.uv.spanU !== undefined ? spec.uv.spanU : spec.uv.w,
+        spec.uv.spanV !== undefined ? spec.uv.spanV : spec.uv.h,
+      ];
+    }
+  }
+  return [0, 0, 1, 1];
+}
+
+// Baseline texel-center clamp formula (typora renderer.js u_clamp / pack-text-slots computeTexelClamp):
+// texel = clamp(v_uv * u_texSize, v_clamp.xy, v_clamp.zw), where for source rect [x, y, w, h] in texels:
+// [min(x+0.5, x+w-0.5), min(y+0.5, y+h-0.5), max(x+w-0.5, x+0.5), max(y+h-0.5, y+0.5)].
+export function computeTexelClampValues(u0, v0, spanU, spanV, texWidth, texHeight) {
+  const cx0 = u0 * texWidth;
+  const cy0 = v0 * texHeight;
+  const cx1 = (u0 + spanU) * texWidth;
+  const cy1 = (v0 + spanV) * texHeight;
+  return [
+    Math.min(cx0 + 0.5, cx1 - 0.5),
+    Math.min(cy0 + 0.5, cy1 - 0.5),
+    Math.max(cx1 - 0.5, cx0 + 0.5),
+    Math.max(cy1 - 0.5, cy0 + 0.5),
   ];
+}
+
+export function resolveTexClampValues(spec, uvRect) {
+  if (spec.clamp !== undefined && spec.clamp !== null) {
+    if (isArrayLikeSequence(spec.clamp) && spec.clamp.length >= 4) return Array.from(spec.clamp).slice(0, 4);
+    if (typeof spec.clamp === 'object') {
+      return [spec.clamp.cx0 ?? spec.clamp.minX ?? 0, spec.clamp.cy0 ?? spec.clamp.minY ?? 0,
+        spec.clamp.cx1 ?? spec.clamp.maxX ?? 1, spec.clamp.cy1 ?? spec.clamp.maxY ?? 1];
+    }
+    throw new TypeError('spec.clamp must be [cx0, cy0, cx1, cy1]');
+  }
+  const texSize = spec.texSize;
+  const texW = spec.texWidth !== undefined ? Number(spec.texWidth) : (texSize && isArrayLikeSequence(texSize) ? Number(texSize[0]) : (texSize && texSize.width !== undefined ? Number(texSize.width) : undefined));
+  const texH = spec.texHeight !== undefined ? Number(spec.texHeight) : (texSize && isArrayLikeSequence(texSize) ? Number(texSize[1]) : (texSize && texSize.height !== undefined ? Number(texSize.height) : undefined));
+  if (texW !== undefined && texH !== undefined && texW > 0 && texH > 0) {
+    return computeTexelClampValues(uvRect[0], uvRect[1], uvRect[2], uvRect[3], texW, texH);
+  }
+  // No texSize given: permissive texel range that never collapses sampling onto texel (0, 0).
+  return [-1000000, -1000000, 1000000, 1000000];
+}
+
+function soaLengthHint(soa) {
+  const candidates = [soa.nodeKeys, soa.keys, soa.nodeIds, soa.boxIds, soa.x, soa.w];
   for (const col of candidates) {
     if (isArrayLikeSequence(col)) return col.length;
   }
@@ -177,13 +273,12 @@ export function unwrapBoxesSoA(source) {
   return source;
 }
 
-// Normalizes kernel boxesSoA (from M71 session mountTree/updateDelta result or any compatible SoA)
-// into column views accessible by box index. Supports named columns, boxRect/boxContent, or raw + stride.
 export function readKernelSoa(source, options = {}) {
   const soa = unwrapBoxesSoA(source);
-  const columns = {
-    ...DEFAULT_KERNEL_SOA_STRIDE_COLUMNS(options.columns || soa.columns),
-  };
+  const rawColumns = options.columns || soa.columns || {};
+  const columns = { ...DEFAULT_KERNEL_SOA_COLUMNS, ...rawColumns };
+  const flagsColumn = rawColumns.flags !== undefined ? rawColumns.flags
+    : (columns.boxFlags !== undefined ? columns.boxFlags : 10);
   const stride = soa.stride !== undefined
     ? requirePositiveInt(soa.stride, 'soa.stride')
     : DEFAULT_KERNEL_SOA_STRIDE;
@@ -194,7 +289,7 @@ export function readKernelSoa(source, options = {}) {
   const boxRect = isArrayLikeSequence(soa.boxRect) ? soa.boxRect : null;
   const boxContent = isArrayLikeSequence(soa.boxContent) ? soa.boxContent : null;
 
-  const columnReader = (name, vec4Array, vec4Index, fallbackValue = 0) => {
+  const columnReader = (name, vec4Array, vec4Index, fallbackValue = 0, explicitColIndex) => {
     const direct = soa[name];
     if (isArrayLikeSequence(direct)) {
       if (direct.length < boxCount) {
@@ -205,8 +300,8 @@ export function readKernelSoa(source, options = {}) {
     if (vec4Array && vec4Array.length >= boxCount * 4) {
       return (i) => vec4Array[i * 4 + vec4Index];
     }
-    if (raw && raw.length >= boxCount * stride && columns[name] !== undefined) {
-      const colIdx = columns[name];
+    const colIdx = explicitColIndex !== undefined ? explicitColIndex : columns[name];
+    if (raw && raw.length >= boxCount * stride && colIdx !== undefined) {
       return (i) => raw[i * stride + colIdx];
     }
     return () => fallbackValue;
@@ -226,7 +321,7 @@ export function readKernelSoa(source, options = {}) {
   const contentW = columnReader('contentW', boxContent, 2);
   const contentH = columnReader('contentH', boxContent, 3);
   const baselineY = columnReader('baselineY', null, 0, 0);
-  const flags = columnReader('flags', null, 0, 0);
+  const flags = columnReader('flags', null, 0, 0, flagsColumn);
   const lineCount = columnReader('lineCount', null, 0, 0);
   const nodeIdReader = nodeIdsCol && nodeIdsCol.length >= boxCount
     ? (i) => nodeIdsCol[i] >>> 0
@@ -260,23 +355,24 @@ export function readKernelSoa(source, options = {}) {
   };
 }
 
-function DEFAULT_KERNEL_SOA_STRIDE_COLUMNS(override) {
-  return override ? { ...override } : DEFAULT_KERNEL_SOA_COLUMNS;
+function normalizeSpecObject(rawSpec) {
+  if (typeof rawSpec === 'number') return { instanceSlot: rawSpec };
+  return rawSpec;
 }
 
 function readMappingEntry(mapping, key) {
   if (mapping == null) return undefined;
-  if (typeof mapping === 'function') return mapping(key);
+  if (typeof mapping === 'function') return normalizeSpecObject(mapping(key));
   if (mapping instanceof Map) {
-    if (mapping.has(key)) return mapping.get(key);
-    if (typeof key !== 'string' && mapping.has(String(key))) return mapping.get(String(key));
+    if (mapping.has(key)) return normalizeSpecObject(mapping.get(key));
+    if (typeof key !== 'string' && mapping.has(String(key))) return normalizeSpecObject(mapping.get(String(key)));
     return undefined;
   }
   if (Array.isArray(mapping)) return undefined;
   if (typeof mapping === 'object') {
-    if (Object.prototype.hasOwnProperty.call(mapping, key)) return mapping[key];
+    if (Object.prototype.hasOwnProperty.call(mapping, key)) return normalizeSpecObject(mapping[key]);
     const strKey = String(key);
-    if (Object.prototype.hasOwnProperty.call(mapping, strKey)) return mapping[strKey];
+    if (Object.prototype.hasOwnProperty.call(mapping, strKey)) return normalizeSpecObject(mapping[strKey]);
     return undefined;
   }
   throw new TypeError('mapping must be a plain object, Map, array of { nodeKey, ... }, or resolver function');
@@ -302,78 +398,184 @@ function normalizeMappingContainer(mapping) {
 
 function explicitSlotOf(spec) {
   if (!spec || typeof spec !== 'object') return undefined;
-  if (spec.instanceSlot !== undefined && spec.instanceSlot !== null) return spec.instanceSlot;
-  if (spec.slotIndexInPool !== undefined && spec.slotIndexInPool !== null) return spec.slotIndexInPool;
-  if (spec.slotIndex !== undefined && spec.slotIndex !== null) return spec.slotIndex;
-  if (spec.slot !== undefined && spec.slot !== null) return spec.slot;
+  for (const k of ['instanceSlot', 'slotIndexInPool', 'slotIndex', 'slot']) {
+    if (spec[k] !== undefined && spec[k] !== null) return spec[k];
+  }
   return undefined;
 }
 
-// Resolves which SoA boxes map to which pool slot index and logical slotId.
-// Supports stable auto-slot assignment per nodeKey across calls when slotCache is supplied.
+function lookupNodeSpec(mapping, nodeKey, nodeId) {
+  let spec = readMappingEntry(mapping, nodeKey);
+  if (spec === undefined) spec = readMappingEntry(mapping, String(nodeKey));
+  if (spec === undefined && nodeId !== undefined) spec = readMappingEntry(mapping, nodeId);
+  return spec;
+}
+
+// Resolves SoA boxes to unique pool slot indices and unique slotIds.
+// Rules:
+// - Explicit slots (including numeric shorthand) are reserved BEFORE any auto claim.
+// - Auto claims (cached or fresh) never reuse a slot already claimed by another nodeKey in this frame,
+//   never collide with reserved explicit slots, and never exceed capacitySlots (if provided).
+// - Conflicting claims are deterministically reassigned to a free slot in [0, capacitySlots) and
+//   recorded in slotReassignments; when no slot is free below capacitySlots, entry.overflow = true.
 export function resolveSoaMapping(source, mappingInput, options = {}) {
   const soa = options.normalizedSoa || readKernelSoa(source, options);
   const mapping = normalizeMappingContainer(mappingInput);
   const defaultSpec = options.defaultSpec && typeof options.defaultSpec === 'object' ? options.defaultSpec : {};
   const mapUnmapped = options.mapUnmapped !== undefined ? Boolean(options.mapUnmapped) : mapping == null;
   const slotCache = options.slotCache instanceof Map ? options.slotCache : null;
+  const capacitySlots = options.capacitySlots !== undefined && options.capacitySlots !== null
+    ? requirePositiveInt(options.capacitySlots, 'capacitySlots')
+    : (options.poolSlotCapacity !== undefined && options.poolSlotCapacity !== null
+      ? requirePositiveInt(options.poolSlotCapacity, 'poolSlotCapacity')
+      : null);
+  const firstSlotIndex = options.firstSlotIndex !== undefined ? requireNonNegativeInt(options.firstSlotIndex, 'firstSlotIndex') : 0;
+
+  const preEntries = [];
   const reservedSlots = new Set();
-
-  for (let i = 0; i < soa.boxCount; i += 1) {
-    const spec = readMappingEntry(mapping, soa.nodeKeys[i]) ?? readMappingEntry(mapping, soa.nodeIds[i]);
-    const explicit = explicitSlotOf(spec);
-    if (explicit !== undefined) reservedSlots.add(explicit);
-  }
-
-  let nextAutoSlot = options.firstSlotIndex !== undefined
-    ? requireNonNegativeInt(options.firstSlotIndex, 'firstSlotIndex')
-    : 0;
-  const assignedPoolSlots = new Map();
-  const resolved = [];
   let unmappedCount = 0;
-
-  const claimAutoSlot = (key) => {
-    if (slotCache && slotCache.has(key)) return slotCache.get(key);
-    while (reservedSlots.has(nextAutoSlot) || assignedPoolSlots.has(nextAutoSlot)) {
-      nextAutoSlot += 1;
-    }
-    const chosen = nextAutoSlot;
-    assignedPoolSlots.set(chosen, key);
-    if (slotCache) slotCache.set(key, chosen);
-    return chosen;
-  };
 
   for (let i = 0; i < soa.boxCount; i += 1) {
     const nodeKey = soa.nodeKeys[i];
-    let spec = readMappingEntry(mapping, nodeKey);
-    if (spec === undefined || spec === null) spec = readMappingEntry(mapping, soa.nodeIds[i]);
+    let spec = lookupNodeSpec(mapping, nodeKey, soa.nodeIds[i]);
     if (spec === false || (spec == null && !mapUnmapped)) {
       unmappedCount += 1;
       continue;
     }
     if (spec !== undefined && spec !== null && typeof spec !== 'object') {
-      if (typeof spec === 'number') spec = { instanceSlot: spec };
-      else throw new TypeError(`mapping spec for key ${String(nodeKey)} must be an object, slot number, or false`);
+      spec = normalizeSpecObject(spec);
+      if (!spec || typeof spec !== 'object') {
+        throw new TypeError(`mapping spec for key ${String(nodeKey)} must be an object, slot number, or false`);
+      }
     }
     const mergedSpec = Object.keys(defaultSpec).length > 0 ? { ...defaultSpec, ...(spec || {}) } : (spec || {});
-    let slotIndexInPool = explicitSlotOf(mergedSpec);
-    if (slotIndexInPool === undefined) slotIndexInPool = claimAutoSlot(nodeKey);
+    const rawExplicit = explicitSlotOf(mergedSpec);
+    let explicitSlot;
+    if (rawExplicit !== undefined) {
+      if (Number.isInteger(rawExplicit) && rawExplicit >= 0) {
+        explicitSlot = rawExplicit;
+        reservedSlots.add(explicitSlot);
+      } else {
+        explicitSlot = rawExplicit;
+      }
+    }
+    preEntries.push({ soaIndex: i, nodeKey, nodeId: soa.nodeIds[i], spec: mergedSpec, rawExplicit, explicitSlot });
+  }
 
-    const slotId = mergedSpec.slotId !== undefined && mergedSpec.slotId !== null
-      ? requireNonNegativeInt(mergedSpec.slotId, `mapping[${String(nodeKey)}].slotId`)
-      : (typeof slotIndexInPool === 'number' && Number.isInteger(slotIndexInPool) && slotIndexInPool >= 0 ? slotIndexInPool : 0);
+  const claimedPoolSlots = new Map();
+  const claimedByNodeKey = new Map();
+  const slotReassignments = [];
+  const slotConflicts = [];
 
+  const inBounds = (slot) => Number.isInteger(slot) && slot >= 0 && (capacitySlots === null || slot < capacitySlots);
+
+  // Pass 1: assign non-conflicting explicit slots first so auto claims never steal them.
+  for (const pre of preEntries) {
+    if (pre.explicitSlot !== undefined && (!Number.isInteger(pre.explicitSlot) || pre.explicitSlot < 0)) {
+      pre.overflowReason = 'invalid-explicit-slot';
+      continue;
+    }
+    if (pre.explicitSlot !== undefined && capacitySlots !== null && pre.explicitSlot >= capacitySlots) {
+      pre.overflowReason = 'explicit-slot-out-of-capacity';
+      continue;
+    }
+    if (pre.explicitSlot !== undefined && inBounds(pre.explicitSlot) && !claimedPoolSlots.has(pre.explicitSlot)) {
+      claimedPoolSlots.set(pre.explicitSlot, pre.nodeKey);
+      claimedByNodeKey.set(pre.nodeKey, pre.explicitSlot);
+    }
+  }
+
+  // Pass 2: assign auto (or conflicted explicit) slots.
+  for (const pre of preEntries) {
+    if (pre.overflowReason) continue;
+    if (claimedByNodeKey.get(pre.nodeKey) === pre.explicitSlot && pre.explicitSlot !== undefined) continue;
+
+    const key = pre.nodeKey;
+    const hadExplicit = pre.rawExplicit !== undefined;
+    const cached = slotCache && slotCache.has(key) ? slotCache.get(key) : undefined;
+    const preferCached = !hadExplicit && inBounds(cached)
+      && !claimedPoolSlots.has(cached)
+      && (!reservedSlots.has(cached) || explicitOwnerBySlot.get(cached) === key);
+    let chosen = preferCached ? cached : null;
+    if (chosen === null) {
+      let candidate = firstSlotIndex;
+      while (candidate < 1000000) {
+        if (inBounds(candidate) && !claimedPoolSlots.has(candidate) && !reservedSlots.has(candidate)) {
+          chosen = candidate;
+          break;
+        }
+        candidate += 1;
+      }
+    }
+
+    if (chosen === null || chosen === undefined) {
+      pre.overflowReason = hadExplicit ? 'slot-conflict-no-free-slot' : 'no-free-slot-in-capacity';
+      if (hadExplicit) slotConflicts.push({ nodeKey: key, requestedSlot: pre.explicitSlot, holderKey: claimedPoolSlots.get(pre.explicitSlot) ?? null });
+      continue;
+    }
+
+    if (hadExplicit) {
+      slotReassignments.push({ nodeKey: key, fromSlot: pre.explicitSlot, toSlot: chosen, reason: pre.explicitSlot >= 0 ? 'slot-conflict' : 'invalid-explicit-slot' });
+      slotConflicts.push({ nodeKey: key, requestedSlot: pre.explicitSlot, resolvedSlot: chosen });
+    }
+    claimedPoolSlots.set(chosen, key);
+    claimedByNodeKey.set(key, chosen);
+    if (slotCache) slotCache.set(key, chosen);
+  }
+
+  const resolved = [];
+  const claimedSlotIds = new Map();
+  let overflowCountFromSlots = 0;
+
+  for (const pre of preEntries) {
+    if (pre.overflowReason) {
+      overflowCountFromSlots += 1;
+      resolved.push({
+        soaIndex: pre.soaIndex,
+        nodeKey: pre.nodeKey,
+        nodeId: pre.nodeId,
+        spec: pre.spec,
+        slotIndexInPool: Number.isInteger(pre.explicitSlot) ? pre.explicitSlot : null,
+        slotId: null,
+        overflow: true,
+        overflowReason: pre.overflowReason,
+        requestedExplicitSlot: Number.isInteger(pre.explicitSlot) ? pre.explicitSlot : null,
+      });
+      continue;
+    }
+    const slotIndexInPool = claimedByNodeKey.get(pre.nodeKey);
+    let slotId = pre.spec.slotId !== undefined && pre.spec.slotId !== null
+      ? requireNonNegativeInt(pre.spec.slotId, 'spec.slotId')
+      : slotIndexInPool;
+    if (claimedSlotIds.has(slotId) && claimedSlotIds.get(slotId) !== pre.nodeKey) {
+      let alt = slotIndexInPool;
+      while (claimedSlotIds.has(alt)) alt += 1;
+      slotId = alt;
+    }
+    if (slotCache) slotCache.set(pre.nodeKey, slotIndexInPool);
+    claimedSlotIds.set(slotId, pre.nodeKey);
     resolved.push({
-      soaIndex: i,
-      nodeKey,
-      nodeId: soa.nodeIds[i],
-      spec: mergedSpec,
+      soaIndex: pre.soaIndex,
+      nodeKey: pre.nodeKey,
+      nodeId: pre.nodeId,
+      spec: pre.spec,
       slotIndexInPool,
       slotId,
+      overflow: false,
     });
   }
 
-  return { soa, entries: resolved, unmappedCount };
+  return {
+    soa,
+    entries: resolved,
+    unmappedCount,
+    overflowCount: overflowCountFromSlots,
+    overflowSlots: resolved.filter((e) => e.overflow && Number.isInteger(e.slotIndexInPool)).map((e) => e.slotIndexInPool),
+    overflowKeys: resolved.filter((e) => e.overflow).map((e) => e.nodeKey),
+    slotReassignments,
+    slotConflicts,
+    reservedSlots: Array.from(reservedSlots).sort((a, b) => a - b),
+  };
 }
 
 function pushF32Patch(patches, byteOffset, values, stride, label) {
@@ -403,7 +605,8 @@ function soaSourceValue(sourceName, soa, i) {
     case 'contentH': return soa.contentH(i);
     case 'baselineY': return soa.baselineY(i);
     case 'lineCount': return soa.lineCount(i);
-    case 'flags': return soa.flags(i);
+    case 'flags':
+    case 'boxFlags': return soa.flags(i);
     case 'nodeId': return soa.nodeIds[i];
     case 'rect': {
       const x = soa.x(i);
@@ -428,7 +631,7 @@ function soaSourceValue(sourceName, soa, i) {
   }
 }
 
-function buildContentPatches(patches, contentCfg, contentByteOffsetAlias, soa, i, stride, familyOffsets) {
+function buildContentPatches(patches, contentCfg, contentByteOffsetAlias, soa, i, stride) {
   let cfg = contentCfg;
   if (cfg === undefined || cfg === null) {
     if (contentByteOffsetAlias === undefined || contentByteOffsetAlias === null) return;
@@ -461,15 +664,15 @@ function buildContentPatches(patches, contentCfg, contentByteOffsetAlias, soa, i
   }
 }
 
-// Computes desired instance-relative f32 field patches for one SoA box + its mapping spec.
-export function computeSoaFieldPatches(soa, i, spec, options = {}) {
-  const programFamily = spec.programFamily !== undefined ? spec.programFamily
-    : (spec.programKind !== undefined ? spec.programKind : 'vec-a');
-  const family = resolveInstanceFamily(programFamily);
-  const defaultStride = family === 'vec' ? VEC_STRIDE : TEX_STRIDE;
+export function computeSoaFieldPatches(soa, i, spec = {}, options = {}) {
+  const familyInput = resolveSpecProgramFamilyInput(spec, options);
+  const programFamily = typeof familyInput === 'number'
+    ? (resolveInstanceFamily(familyInput) === 'vec' ? (familyInput === 3 ? 'vec-filter-a' : 'vec-a') : (familyInput === 2 ? 'clip-text-b' : 'tex-b'))
+    : familyInput;
+  const family = resolveInstanceFamily(familyInput);
   const stride = options.stride !== undefined
     ? requirePositiveInt(options.stride, 'stride')
-    : defaultStride;
+    : (spec.stride !== undefined ? requirePositiveInt(spec.stride, 'spec.stride') : resolveInstanceStride(programFamily));
   const familyOffsets = family === 'vec' ? INSTANCE_FIELD_BYTE_OFFSETS.vec : INSTANCE_FIELD_BYTE_OFFSETS.tex;
   const patches = [];
 
@@ -488,14 +691,11 @@ export function computeSoaFieldPatches(soa, i, spec, options = {}) {
   const dw = spec.rectWidthDelta !== undefined ? requireFiniteNumber(spec.rectWidthDelta, 'spec.rectWidthDelta') : 0;
   const dh = spec.rectHeightDelta !== undefined ? requireFiniteNumber(spec.rectHeightDelta, 'spec.rectHeightDelta') : 0;
 
-  let rectValues;
-  if (spec.rectLayout === 'xywh') {
-    rectValues = [x + dx - tx, y + dy - ty, w + dw, h + dh];
-  } else {
-    const x0 = x + dx - tx;
-    const y0 = y + dy - ty;
-    rectValues = [x0, y0, x0 + w + dw, y0 + h + dh];
-  }
+  const x0 = x + dx - tx;
+  const y0 = y + dy - ty;
+  const rectValues = spec.rectLayout === 'xywh'
+    ? [x0, y0, w + dw, h + dh]
+    : [x0, y0, x0 + w + dw, y0 + h + dh];
   if (spec.writeRect !== false) {
     pushF32Patch(patches, familyOffsets.rect, rectValues, stride, 'rect');
   }
@@ -507,6 +707,7 @@ export function computeSoaFieldPatches(soa, i, spec, options = {}) {
   if (spec.writeTranslation !== false) {
     pushF32Patch(patches, familyOffsets.matT, [tx, ty], stride, 'translation');
   }
+
   if (family === 'vec') {
     if (spec.writeOpacity !== false) {
       pushF32Patch(patches, familyOffsets.opacity, [spec.opacity !== undefined ? spec.opacity : 1], stride, 'opacity');
@@ -531,9 +732,19 @@ export function computeSoaFieldPatches(soa, i, spec, options = {}) {
         : [spec.insets, spec.insets, spec.insets, spec.insets];
       pushF32Patch(patches, familyOffsets.insets, insets, stride, 'insets');
     }
+    if (spec.paramRow !== undefined && spec.paramRow !== null) {
+      pushF32Patch(patches, VEC_OFFSETS.PARAM_ROW, [spec.paramRow], stride, 'paramRow');
+    }
+    if (spec.covPow !== undefined && spec.covPow !== null) {
+      pushF32Patch(patches, VEC_OFFSETS.HOLE_COV_PARAM + 8, [spec.covPow], stride, 'covPow');
+    }
   } else {
-    if (spec.uvRect !== undefined || spec.writeUvRect !== false) {
-      pushF32Patch(patches, familyOffsets.uvRect, spec.uvRect !== undefined ? spec.uvRect : [0, 0, 1, 1], stride, 'uvRect');
+    const uvRect = normalizeUvRectValue(spec);
+    if (spec.uvRect !== undefined || spec.uv !== undefined || spec.writeUvRect !== false) {
+      pushF32Patch(patches, familyOffsets.uvRect, uvRect, stride, 'uvRect');
+    }
+    if (spec.clamp !== undefined || spec.writeClamp !== false) {
+      pushF32Patch(patches, familyOffsets.clamp, resolveTexClampValues(spec, uvRect), stride, 'clamp');
     }
     if (spec.writeOpacity !== false) {
       pushF32Patch(patches, familyOffsets.opacity, [spec.opacity !== undefined ? spec.opacity : 1], stride, 'opacity');
@@ -544,8 +755,22 @@ export function computeSoaFieldPatches(soa, i, spec, options = {}) {
     }
     if (spec.writePrimParam !== false) {
       const texMode = spec.texMode !== undefined ? requireNonNegativeInt(spec.texMode, 'spec.texMode') : 0;
-      const subFlags = spec.subFlags !== undefined ? requireNonNegativeInt(spec.subFlags, 'spec.subFlags') : 0;
+      const subFlags = spec.texSubFlags !== undefined ? requireNonNegativeInt(spec.texSubFlags, 'spec.texSubFlags')
+        : (spec.subFlags !== undefined ? requireNonNegativeInt(spec.subFlags, 'spec.subFlags') : 0);
       pushF32Patch(patches, familyOffsets.texModeParam, [texMode + subFlags * 256], stride, 'texModeParam');
+    }
+    if (spec.texLayer !== undefined || spec.atlasPage !== undefined || spec.writeParam !== false) {
+      pushF32Patch(patches, familyOffsets.texLayer, [spec.texLayer !== undefined ? spec.texLayer : (spec.atlasPage !== undefined ? spec.atlasPage : 0)], stride, 'texLayer');
+    }
+    if (spec.filterParamRow !== undefined || spec.writeParam !== false) {
+      pushF32Patch(patches, familyOffsets.filterParamRow, [spec.filterParamRow !== undefined ? spec.filterParamRow : -1], stride, 'filterParamRow');
+    }
+    if (spec.auxU !== undefined || spec.auxV !== undefined || spec.writeParam !== false) {
+      pushF32Patch(patches, familyOffsets.auxU, [spec.auxU !== undefined ? spec.auxU : 0], stride, 'auxU');
+      pushF32Patch(patches, familyOffsets.auxV, [spec.auxV !== undefined ? spec.auxV : 0], stride, 'auxV');
+    }
+    if (spec.auxUv !== undefined && spec.auxUv !== null) {
+      pushF32Patch(patches, familyOffsets.auxUv, spec.auxUv, stride, 'auxUv');
     }
   }
 
@@ -556,7 +781,6 @@ export function computeSoaFieldPatches(soa, i, spec, options = {}) {
     soa,
     i,
     stride,
-    familyOffsets,
   );
   if (spec.baselineByteOffset !== undefined && spec.baselineByteOffset !== null) {
     pushF32Patch(patches, spec.baselineByteOffset, [soa.baselineY(i)], stride, 'baselineByteOffset');
@@ -596,7 +820,7 @@ function sumRangeBytes(ranges) {
 }
 
 export function buildPoolByteRangesFromSlotRanges(bySlotRanges, options = {}) {
-  const slotSpan = requirePositiveInt(options.slotSpan !== undefined ? options.slotSpan : VEC_STRIDE, 'slotSpan');
+  const slotSpan = requirePositiveInt(options.slotSpan !== undefined ? options.slotSpan : DEFAULT_SLOT_SPAN, 'slotSpan');
   const poolByteOffset = options.poolByteOffset !== undefined
     ? requireNonNegativeInt(options.poolByteOffset, 'poolByteOffset')
     : 0;
@@ -622,19 +846,25 @@ export function buildPoolByteRangesFromSlotRanges(bySlotRanges, options = {}) {
   return mergeByteRanges(aligned, mergeGapBytes);
 }
 
-// Standalone incremental SoA -> preallocated instance pool writer.
-// Only differing 4-byte f32 words are written; dirty intervals are instance-relative [start, end)
-// per slot plus merged absolute pool byte intervals [byteStart, byteEnd).
+// Incremental SoA -> fixed-slot CPU pool writer.
+// Stride rules: each entry's instance record stride comes from spec.stride ?? options.stride ??
+// resolveInstanceStride(programFamily). Pool slot span defaults to DEFAULT_SLOT_SPAN (256B).
+// slotSpan must be 4-byte aligned and >= every written entry's stride; entries never get truncated.
 export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
   if (options === null || typeof options !== 'object') {
     throw new TypeError('writeSoaBoxesToInstancePool: options must be an object');
   }
-  const resolved = resolveSoaMapping(boxesSoA, mapping, options);
+  const slotSpan = options.slotSpan !== undefined
+    ? requirePositiveInt(options.slotSpan, 'slotSpan')
+    : DEFAULT_SLOT_SPAN;
+  if (slotSpan % 4 !== 0) throw new RangeError(`slotSpan must be 4-byte aligned, got ${slotSpan}`);
+
+  const resolved = resolveSoaMapping(boxesSoA, mapping, {
+    ...options,
+    capacitySlots: options.overflowPolicy === 'grow' ? null : options.capacitySlots,
+  });
   const { soa, entries, unmappedCount } = resolved;
 
-  const stride = options.stride !== undefined ? requirePositiveInt(options.stride, 'stride') : VEC_STRIDE;
-  const slotSpan = options.slotSpan !== undefined ? requirePositiveInt(options.slotSpan, 'slotSpan') : stride;
-  if (slotSpan < stride) throw new RangeError(`slotSpan ${slotSpan} must be >= stride ${stride}`);
   const poolByteOffset = options.poolByteOffset !== undefined
     ? requireNonNegativeInt(options.poolByteOffset, 'poolByteOffset')
     : (options.baseByteOffset !== undefined ? requireNonNegativeInt(options.baseByteOffset, 'baseByteOffset') : 0);
@@ -661,33 +891,23 @@ export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
     ? requireNonNegativeInt(options.maxMergeGapBytes, 'maxMergeGapBytes')
     : 0;
 
-  let requiredCapacity = capacitySlots;
-  let overflowCount = 0;
-  const overflowSlots = [];
-  const overflowKeys = [];
-  const skippedInvalid = [];
   const overflowPolicy = options.overflowPolicy || 'count';
   if (overflowPolicy !== 'count' && overflowPolicy !== 'grow') {
     throw new RangeError(`overflowPolicy must be 'count' or 'grow', got ${String(overflowPolicy)}`);
   }
 
-  if (overflowPolicy === 'grow') {
-    for (const entry of entries) {
-      const s = entry.slotIndexInPool;
-      if (Number.isInteger(s) && s >= 0 && s + 1 > requiredCapacity) requiredCapacity = s + 1;
-    }
-    if (requiredCapacity > capacitySlots) {
-      const nextFloatCount = Math.ceil((requiredCapacity * slotSpan) / 4);
-      const nextF32 = new Float32Array(nextFloatCount);
-      if (poolF32) nextF32.set(poolF32.subarray(0, Math.min(poolF32.length, nextF32.length)));
-      poolF32 = nextF32;
-      capacitySlots = requiredCapacity;
-    }
+  let requiredCapacity = capacitySlots;
+  for (const entry of entries) {
+    const s = entry.slotIndexInPool;
+    if (!entry.overflow && Number.isInteger(s) && s >= 0 && s + 1 > requiredCapacity) requiredCapacity = s + 1;
+  }
+  if (overflowPolicy === 'grow' && requiredCapacity > capacitySlots) {
+    capacitySlots = requiredCapacity;
   }
 
-  if (!poolF32 || Math.floor((poolF32.length * 4) / slotSpan) < capacitySlots) {
-    const neededFloats = Math.ceil((capacitySlots * slotSpan) / 4);
-    const nextF32 = new Float32Array(Math.max(neededFloats, Math.ceil(capacitySlots * slotSpan / 4)));
+  const minFloatCount = Math.ceil((capacitySlots * slotSpan) / 4);
+  if (!poolF32 || poolF32.length < minFloatCount) {
+    const nextF32 = new Float32Array(Math.max(minFloatCount, Math.ceil(capacitySlots * slotSpan / 4)));
     if (poolF32) nextF32.set(poolF32.subarray(0, Math.min(poolF32.length, nextF32.length)));
     poolF32 = nextF32;
   }
@@ -699,42 +919,32 @@ export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
   let changedBoxes = 0;
   let writtenFieldValues = 0;
   let changedFieldValues = 0;
+  let defaultStride = null;
   const scratchF32 = new Float32Array(16);
   const scratchU32 = new Uint32Array(scratchF32.buffer);
 
   const writtenByNodeKey = new Map();
   const slotToNodeKey = new Map();
+  const slotMap = new Map();
 
   for (const entry of entries) {
     const slot = entry.slotIndexInPool;
-    if (!Number.isInteger(slot) || slot < 0) {
-      skippedInvalid.push({ nodeKey: entry.nodeKey, slotIndexInPool: slot, reason: 'invalid-slot' });
-      overflowCount += 1;
-      overflowKeys.push(entry.nodeKey);
+    if (entry.overflow || slot === null || slot === undefined || !Number.isInteger(slot) || slot < 0 || slot >= capacitySlots) {
       continue;
     }
-    if (slot >= capacitySlots) {
-      overflowCount += 1;
-      overflowSlots.push(slot);
-      overflowKeys.push(entry.nodeKey);
-      continue;
+
+    const entryStride = resolveSpecEntryStride(entry.spec, options);
+    if (entryStride > slotSpan) {
+      throw new RangeError(`slotSpan ${slotSpan} is smaller than instance stride ${entryStride} for nodeKey ${String(entry.nodeKey)}; increase slotSpan or reduce stride`);
     }
+    if (defaultStride === null) defaultStride = entryStride;
+    else if (defaultStride !== entryStride) defaultStride = -1;
 
     writtenByNodeKey.set(entry.nodeKey, entry);
     slotToNodeKey.set(slot, entry.nodeKey);
+    slotMap.set(entry.nodeKey, slot);
 
-    const entryFamily = resolveInstanceFamily(
-      entry.spec.programFamily !== undefined ? entry.spec.programFamily : (entry.spec.programKind !== undefined ? entry.spec.programKind : 'vec-a'),
-    );
-    const entryStride = entry.spec.stride !== undefined
-      ? requirePositiveInt(entry.spec.stride, 'spec.stride')
-      : (options.stride !== undefined || options.slotSpan !== undefined
-        ? (entryFamily === 'vec' ? VEC_STRIDE : Math.min(stride, TEX_STRIDE))
-        : (entryFamily === 'vec' ? VEC_STRIDE : TEX_STRIDE));
-    if (entryStride > slotSpan) {
-      throw new RangeError(`instance stride ${entryStride} exceeds pool slotSpan ${slotSpan}`);
-    }
-    const patches = computeSoaFieldPatches(soa, entry.soaIndex, entry.spec, { stride: entryStride });
+    const patches = computeSoaFieldPatches(soa, entry.soaIndex, entry.spec, { stride: entryStride, defaultProgramFamily: options.defaultProgramFamily, programFamily: options.programFamily });
     const slotByteBase = slot * slotSpan;
     let slotDirty = perSlotDirty.get(slot) || null;
     let slotChangedNow = false;
@@ -744,7 +954,8 @@ export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
       const values = patch.values;
       scratchF32.set(values, 0);
       for (let j = 0; j < values.length; j += 1) {
-        const floatIndex = (slotByteBase + patch.byteOffset) / 4 + j;
+        const byteOffsetInPool = slotByteBase + patch.byteOffset + j * 4;
+        const floatIndex = byteOffsetInPool / 4;
         if (floatIndex < 0 || floatIndex >= poolF32.length) {
           throw new RangeError(`pool write out of bounds at float index ${floatIndex} for slot ${slot}`);
         }
@@ -777,18 +988,29 @@ export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
   let uploadSpanBytes = 0;
   for (const [s, e] of poolByteRanges) uploadSpanBytes += e - s;
 
+  const allOverflowEntries = entries.filter((e) => e.overflow);
+  const overflowCount = allOverflowEntries.length;
+  const overflowSlots = allOverflowEntries
+    .map((e) => e.requestedExplicitSlot)
+    .filter((s) => Number.isInteger(s) && s >= 0);
+  const overflowKeys = allOverflowEntries.map((e) => e.nodeKey);
+
+  const resolvedStride = options.stride !== undefined
+    ? requirePositiveInt(options.stride, 'options.stride')
+    : (defaultStride !== null && defaultStride > 0 ? defaultStride : resolveInstanceStride(resolveSpecProgramFamilyInput({}, options)));
+
   return {
     poolF32,
     poolU32,
     poolBytes,
-    stride,
+    stride: resolvedStride,
     slotSpan,
     poolByteOffset,
     capacitySlots,
     poolSlotCapacity: capacitySlots,
     poolByteLength: capacitySlots * slotSpan,
     boxCount: soa.boxCount,
-    mappedCount: entries.length,
+    mappedCount: entries.length - overflowCount,
     writtenBoxes,
     writtenCount: writtenBoxes,
     unmappedCount,
@@ -809,7 +1031,9 @@ export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
     overflowSlots,
     overflowKeys,
     overflowPolicy,
-    skippedInvalid,
+    slotReassignments: resolved.slotReassignments,
+    slotConflicts: resolved.slotConflicts,
+    slotMap,
     writtenByNodeKey,
     slotToNodeKey,
   };

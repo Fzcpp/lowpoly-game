@@ -6,27 +6,31 @@ import {
   buildOrderIb,
   buildPackedSubmissions,
   diffOrderIndex,
+  resolveInstanceStride,
+  resolveSlotSpan,
   VEC_STRIDE,
   TEX_STRIDE,
+  DEFAULT_SLOT_SPAN,
 } from '../order-ib.mjs';
 import {
   normalizeBatchKey,
-  normalizeProgramKind,
-  programFamilyName,
+  normalizePassIsland,
   blendModeName,
+  programFamilyName,
 } from '../batch-key.mjs';
 import {
   createNumericClipInterner,
   createSceneBuilder,
-  VEC_OFFSETS,
-  TEX_OFFSETS,
 } from '../../scene-assembler/scene-builder.mjs';
-import { buildUploadBatches } from '../../scene-assembler/dirty-upload.mjs';
+import { buildUploadBatches, mergeByteRanges } from '../../scene-assembler/dirty-upload.mjs';
 import {
   readKernelSoa,
   resolveSoaMapping,
   resolveInstanceFamily,
   resolvePrimMode,
+  resolveSpecProgramFamilyInput,
+  resolveSpecBlendMode,
+  computeSoaFieldPatches,
   requireNonNegativeInt,
   requirePositiveInt,
 } from './instance-mapping.mjs';
@@ -37,6 +41,8 @@ const PRIMITIVE_KIND_BY_PRIM_MODE = Object.freeze({
   2: 'gradient',
   3: 'dashRing',
 });
+
+export { resolveInstanceStride, VEC_STRIDE, TEX_STRIDE, DEFAULT_SLOT_SPAN };
 
 function primitiveKindOf(spec) {
   if (spec.primitiveKind !== undefined) return String(spec.primitiveKind);
@@ -49,11 +55,26 @@ function primitiveKindOf(spec) {
     if (lower === 'glyph' || lower === 'text') return 'glyph';
     if (lower === 'image' || lower === 'texture') return 'image';
   }
-  const mode = resolvePrimMode(spec);
-  return PRIMITIVE_KIND_BY_PRIM_MODE[mode] || 'rect';
+  return PRIMITIVE_KIND_BY_PRIM_MODE[resolvePrimMode(spec)] || 'rect';
 }
 
-function buildBatchKeyInput(spec, defaultProgramFamily, defaultClipInterner) {
+function normalizeIslandForInput(rawPassIsland) {
+  const island = normalizePassIsland(rawPassIsland);
+  if (!island) return undefined;
+  return { kind: island.kind, id: island.slot };
+}
+
+function normalizeBarrierForInput(spec) {
+  if (spec.barrier === undefined || spec.barrier === null || spec.barrier === false) return undefined;
+  if (spec.barrier === true) return true;
+  if (typeof spec.barrier === 'string') {
+    return spec.barrier.length > 0 ? spec.barrier : true;
+  }
+  if (typeof spec.barrier === 'object') return spec.barrier;
+  return Boolean(spec.barrier);
+}
+
+function buildNormalizedBatchInput(spec, options, clipInterner) {
   const input = spec.batchKeyFields && typeof spec.batchKeyFields === 'object'
     ? { ...spec.batchKeyFields }
     : {};
@@ -68,36 +89,40 @@ function buildBatchKeyInput(spec, defaultProgramFamily, defaultClipInterner) {
   }
 
   if (input.programFamily === undefined && input.programKind === undefined) {
-    if (spec.primKind === 'glyph' || spec.primKind === 'image' || spec.primKind === 'text') {
-      input.programFamily = 'tex-b';
-    } else {
-      input.programFamily = defaultProgramFamily || 'vec-a';
-    }
-  } else if (input.programFamily === undefined && input.programKind !== undefined) {
-    input.programFamily = programFamilyName(normalizeProgramKind(input.programKind));
+    input.programFamily = resolveSpecProgramFamilyInput(spec, options);
   }
 
-  if (input.textureSet === undefined && (input.texBinding !== undefined || input.auxTexId !== undefined)) {
-    input.textureSet = [input.texBinding || 0, input.auxTexId || 0];
-    delete input.texBinding;
-    delete input.auxTexId;
-  }
-
-  if (input.blendMode !== undefined && input.blendState !== undefined) {
-    // normalizeBatchKey validates that they agree; leave both for validation.
-  } else if (input.blendMode === undefined && input.blendState === undefined) {
-    input.blendMode = 'straight-alpha';
+  // Resolve blend mode consistently (tex-b defaults to premult-over unless specified).
+  if (input.blendMode === undefined && input.blendState === undefined) {
+    const resolvedBlend = resolveSpecBlendMode(spec, options);
+    if (typeof resolvedBlend === 'number') input.blendState = resolvedBlend;
+    else input.blendMode = resolvedBlend;
   }
 
   const clipChain = spec.clipChain !== undefined ? spec.clipChain : spec.clips;
   if (input.clipSetId === undefined) {
-    if (clipChain !== undefined && clipChain !== null) {
-      input.clipSetId = defaultClipInterner.internClipSet(clipChain);
+    if (clipChain !== undefined && clipChain !== null && clipInterner) {
+      input.clipSetId = clipInterner.internClipSet(clipChain);
     } else {
       input.clipSetId = 0;
     }
   }
+
   return normalizeBatchKey(input);
+}
+
+function normalizedKeyToBatchWords(normalizedKey) {
+  const word0 = (
+    normalizedKey.programKind
+    | (normalizedKey.samplerMode << 3)
+    | (normalizedKey.targetId << 6)
+    | (normalizedKey.blendState << 12)
+    | (normalizedKey.scissorId << 14)
+    | (normalizedKey.fragVariant << 22)
+  ) >>> 0;
+  const word1 = normalizedKey.clipSetId >>> 0;
+  const word2 = (normalizedKey.texBinding | (normalizedKey.auxTexId << 16)) >>> 0;
+  return [word0, word1, word2];
 }
 
 function buildDrawItemForEntry(soa, entry, normalizedKey, idAllocator) {
@@ -106,7 +131,8 @@ function buildDrawItemForEntry(soa, entry, normalizedKey, idAllocator) {
   const key = normalizedKey;
   const programFamily = programFamilyName(key.programKind);
   const family = resolveInstanceFamily(programFamily);
-  const id = idAllocator(spec.id !== undefined ? spec.id : `soa-${String(entry.nodeKey)}`);
+  const defaultId = `soa:${typeof entry.nodeKey}:${String(entry.nodeKey)}`;
+  const id = idAllocator(spec.id !== undefined ? spec.id : defaultId);
 
   const item = {
     id,
@@ -119,6 +145,7 @@ function buildDrawItemForEntry(soa, entry, normalizedKey, idAllocator) {
     primitiveKind: primitiveKindOf(spec),
     programFamily,
     blendMode: blendModeName(key.blendState),
+    blendState: key.blendState,
     textureSet: [key.texBinding, key.auxTexId],
     samplerMode: key.samplerMode,
     scissorId: key.scissorId,
@@ -133,28 +160,30 @@ function buildDrawItemForEntry(soa, entry, normalizedKey, idAllocator) {
     stride: family === 'vec' ? VEC_STRIDE : (spec.texStride || TEX_STRIDE),
   };
 
-  if (key.targetId !== 0) {
-    const island = spec.passIsland !== undefined ? spec.passIsland : null;
-    if (island && typeof island === 'object' && island.kind) {
-      item.passIsland = island;
-      delete item.targetId;
+  // Keep blendMode as the single blend key field so packBatchKey sees consistent state.
+  delete item.blendState;
+
+  const barrier = normalizeBarrierForInput(spec);
+  if (barrier !== undefined) {
+    item.barrier = barrier;
+    if (spec.barrierKind !== undefined) item.barrierKind = spec.barrierKind;
+  } else {
+    if (spec.passIsland !== undefined && spec.passIsland !== null) {
+      item.passIsland = normalizeIslandForInput(spec.passIsland);
     }
+    if (spec.renderGroupChain !== undefined) item.renderGroupChain = spec.renderGroupChain;
+    if (spec.dfsIndex !== undefined) item.dfsIndex = spec.dfsIndex;
+    if (spec.localOrder !== undefined) item.localOrder = spec.localOrder;
+    item.orderPath = spec.orderPath !== undefined ? spec.orderPath : [i];
+    if (spec.zIndex !== undefined && spec.zIndex !== null) item.zIndex = spec.zIndex;
+    else if (spec.zClass !== undefined && spec.zClass !== null) item.zClass = spec.zClass;
+    if (spec.textPass === true) item.textPass = true;
+    if (spec.hostId !== undefined) item.hostId = spec.hostId;
+    if (spec.hostPath !== undefined) item.hostPath = spec.hostPath;
+    if (spec.single !== undefined) item.single = Boolean(spec.single);
+    if (spec.unbatchable !== undefined) item.unbatchable = Boolean(spec.unbatchable);
   }
 
-  if (spec.dfsIndex !== undefined) item.dfsIndex = spec.dfsIndex;
-  if (spec.localOrder !== undefined) item.localOrder = spec.localOrder;
-  item.orderPath = spec.orderPath !== undefined ? spec.orderPath : [i];
-
-  if (spec.zIndex !== undefined && spec.zIndex !== null) item.zIndex = spec.zIndex;
-  else if (spec.zClass !== undefined && spec.zClass !== null) item.zClass = spec.zClass;
-
-  if (spec.textPass === true) item.textPass = true;
-  if (spec.hostId !== undefined) item.hostId = spec.hostId;
-  if (spec.hostPath !== undefined) item.hostPath = spec.hostPath;
-  if (spec.single !== undefined) item.single = Boolean(spec.single);
-  if (spec.unbatchable !== undefined) item.unbatchable = Boolean(spec.unbatchable);
-  if (spec.renderGroupChain !== undefined) item.renderGroupChain = spec.renderGroupChain;
-  if (spec.barrier !== undefined) item.barrier = spec.barrier;
   if (spec.extraItemFields && typeof spec.extraItemFields === 'object') {
     for (const k of Object.keys(spec.extraItemFields)) {
       if (!(k in item) && spec.extraItemFields[k] !== undefined) item[k] = spec.extraItemFields[k];
@@ -204,23 +233,27 @@ function summarizeBatchGroups(plan) {
 }
 
 // Builds draw items and calls order.mjs buildDrawPlan + order-ib buildOrderIb directly.
-// Items sharing program/blend/texture/clip/island in the same sorted run merge into one instanced command.
+// Instance stride in ib follows each command's programFamily via resolveInstanceStride
+// (208B vec-a, 128B tex-b) unless options.stride is explicitly given; pool slotSpan defaults
+// to DEFAULT_SLOT_SPAN (256B), matching fixed-pool slot addressing.
 export function buildDrawPlanFromSoa(boxesSoA, mapping, options = {}) {
   if (options === null || typeof options !== 'object') {
     throw new TypeError('buildDrawPlanFromSoa: options must be an object');
   }
   const clipInterner = options.clipInterner || createNumericClipInterner();
-  const defaultProgramFamily = options.programFamily || 'vec-a';
+  const defaultProgramFamily = options.programFamily || options.defaultProgramFamily || 'vec-a';
+  const mapUnmapped = options.mapUnmapped !== undefined ? Boolean(options.mapUnmapped) : mapping == null;
+  const overflowPolicy = options.overflowPolicy || 'count';
   const capacitySlots = options.capacitySlots !== undefined
     ? requirePositiveInt(options.capacitySlots, 'options.capacitySlots')
     : (options.poolSlotCapacity !== undefined ? requirePositiveInt(options.poolSlotCapacity, 'options.poolSlotCapacity') : null);
 
   const resolved = resolveSoaMapping(boxesSoA, mapping, {
     ...options,
-    defaultSpec: options.defaultSpec || {},
+    mapUnmapped,
+    capacitySlots: overflowPolicy === 'grow' ? null : capacitySlots,
   });
   const { soa, entries } = resolved;
-  let unmappedCount = resolved.unmappedCount;
 
   const usedIds = new Set();
   const idAllocator = (rawId) => {
@@ -238,19 +271,32 @@ export function buildDrawPlanFromSoa(boxesSoA, mapping, options = {}) {
   const items = [];
   const slotMeta = new Map();
   const slotIdToPoolIndex = new Map();
+  const slotIdToSlotSpan = new Map();
   let overflowCount = 0;
-  let keptInPoolCount = 0;
+  let unmappedCount = resolved.unmappedCount;
+  let maxEntryStride = 0;
+
+  const poolByteOffset = options.poolByteOffset !== undefined ? requireNonNegativeInt(options.poolByteOffset, 'options.poolByteOffset') : 0;
 
   for (const entry of entries) {
-    if (!Number.isInteger(entry.slotIndexInPool) || entry.slotIndexInPool < 0) {
-      unmappedCount += 1;
-      continue;
-    }
-    if (capacitySlots !== null && entry.slotIndexInPool >= capacitySlots) {
+    if (entry.overflow || !Number.isInteger(entry.slotIndexInPool) || entry.slotIndexInPool < 0) {
       overflowCount += 1;
       continue;
     }
-    const normalizedKey = buildBatchKeyInput(entry.spec, defaultProgramFamily, clipInterner);
+    if (capacitySlots !== null && overflowPolicy !== 'grow' && entry.slotIndexInPool >= capacitySlots) {
+      overflowCount += 1;
+      continue;
+    }
+    const familyInput = resolveSpecProgramFamilyInput(entry.spec, { defaultProgramFamily });
+    const entryStride = resolveInstanceStride(familyInput);
+    if (entryStride > maxEntryStride) maxEntryStride = entryStride;
+
+    const batchInput = {
+      ...entry.spec,
+      programFamily: entry.spec.programFamily !== undefined ? entry.spec.programFamily
+        : (entry.spec.programKind !== undefined ? entry.spec.programKind : (typeof familyInput === 'number' ? programFamilyName(familyInput) : familyInput)),
+    };
+    const normalizedKey = buildNormalizedBatchInput(batchInput, { defaultProgramFamily }, clipInterner);
     const drawItem = buildDrawItemForEntry(soa, entry, normalizedKey, idAllocator);
     items.push(drawItem);
     slotMeta.set(drawItem.id, {
@@ -259,31 +305,39 @@ export function buildDrawPlanFromSoa(boxesSoA, mapping, options = {}) {
       soaIndex: entry.soaIndex,
       slotId: entry.slotId,
       slotIndexInPool: entry.slotIndexInPool,
-      batchKeyWords: normalizedKey ? normalizedKeyWords(normalizedKey) : null,
+      batchKeyWords: normalizedKeyToBatchWords(normalizedKey),
       programFamily: drawItem.programFamily,
     });
     slotIdToPoolIndex.set(entry.slotId, entry.slotIndexInPool);
-    keptInPoolCount += 1;
+    slotIdToSlotSpan.set(entry.slotId, options.slotSpan !== undefined ? options.slotSpan : DEFAULT_SLOT_SPAN);
   }
 
   const plan = buildDrawPlan(items, { clipInterner });
-  const stride = options.stride !== undefined ? requirePositiveInt(options.stride, 'options.stride') : VEC_STRIDE;
-  const slotSpan = options.slotSpan !== undefined ? requirePositiveInt(options.slotSpan, 'options.slotSpan') : stride;
+  const slotSpan = options.slotSpan !== undefined ? requirePositiveInt(options.slotSpan, 'options.slotSpan') : DEFAULT_SLOT_SPAN;
+  const resolvedSlotSpan = options.slotSpan !== undefined
+    ? resolveSlotSpan(maxEntryStride, { slotSpan: Math.max(slotSpan, options.stride || 0) })
+    : resolveSlotSpan(maxEntryStride);
+
   const ibOpts = {
-    stride,
-    slotSpan: Math.max(slotSpan, stride),
-    baseByteOffset: options.poolByteOffset !== undefined ? options.poolByteOffset : (options.baseByteOffset || 0),
+    slotSpan: resolvedSlotSpan,
+    baseByteOffset: poolByteOffset,
     packedBaseByteOffset: options.packedBaseByteOffset || 0,
     poolSlotIndexResolver: options.poolSlotIndexResolver || ((slotId) => {
       const mapped = slotIdToPoolIndex.get(slotId);
       return mapped !== undefined ? mapped : slotId;
     }),
   };
+  if (options.stride !== undefined) ibOpts.stride = requirePositiveInt(options.stride, 'options.stride');
   const ib = buildOrderIb(plan, ibOpts);
 
   const drawCalls = plan.stats.drawCalls;
   const instancedDrawCalls = plan.stats.instancedDrawCalls;
   const commandCounts = plan.commands.filter((c) => c.kind !== 'barrier').map((c) => c.count);
+
+  const slotIndexInPoolByNodeKey = new Map();
+  for (const entry of entries) {
+    if (!entry.overflow) slotIndexInPoolByNodeKey.set(entry.nodeKey, entry.slotIndexInPool);
+  }
 
   return {
     plan,
@@ -301,285 +355,300 @@ export function buildDrawPlanFromSoa(boxesSoA, mapping, options = {}) {
     slotByteRanges: ib.slotRange,
     slotMeta,
     slotIdToPoolIndex,
-    slotIndexInPoolByNodeKey: resolved.entries.reduce((map, entry) => {
-      map.set(entry.nodeKey, entry.slotIndexInPool);
-      return map;
-    }, new Map()),
+    slotIdToSlotSpan,
+    slotIndexInPoolByNodeKey,
+    slotMap: slotIndexInPoolByNodeKey,
+    slotSpan: ib.slotSpan,
+    poolByteOffset: ib.poolBaseByteOffset,
+    poolByteLength: entries.length > 0 ? Math.max(ib.poolByteLength, capacitySlots !== null ? capacitySlots * ib.slotSpan : 0) : ib.poolByteLength,
     batchGroups: summarizeBatchGroups(plan),
+    slotReassignments: resolved.slotReassignments,
+    slotConflicts: resolved.slotConflicts,
     stats: {
       ...plan.stats,
       drawCalls,
       instancedDrawCalls,
-      mappedCount: keptInPoolCount,
+      mappedCount: items.length,
       unmappedCount,
       overflowCount,
       commandCounts,
     },
     drawCalls,
     instanceCount: plan.stats.instanceCount,
-    mappedCount: keptInPoolCount,
+    mappedCount: items.length,
     unmappedCount,
     overflowCount,
   };
-}
-
-function normalizedKeyWords(normalizedKey) {
-  const word0 = (
-    normalizedKey.programKind
-    | (normalizedKey.samplerMode << 3)
-    | (normalizedKey.targetId << 6)
-    | (normalizedKey.blendState << 12)
-    | (normalizedKey.scissorId << 14)
-    | (normalizedKey.fragVariant << 22)
-  ) >>> 0;
-  const word1 = normalizedKey.clipSetId >>> 0;
-  const word2 = (normalizedKey.texBinding | (normalizedKey.auxTexId << 16)) >>> 0;
-  return [word0, word1, word2];
 }
 
 export function buildPackedUploadsFromSoa(drawPlanResult, dirtyRangesBySlot, options = {}) {
   if (!drawPlanResult || !drawPlanResult.ib) {
     throw new TypeError('buildPackedUploadsFromSoa: expected result from buildDrawPlanFromSoa with ib');
   }
-  const opts = { coordinateSpace: 'instance', ...options };
-  return buildPackedSubmissions(drawPlanResult.ib, dirtyRangesBySlot, opts);
+  return buildPackedSubmissions(drawPlanResult.ib, dirtyRangesBySlot, { ...(options || {}) });
 }
 
 export { diffOrderIndex };
 
-function writeScalarPoolFieldIfChanged(builder, compId, byteOffset, value, requireInteger) {
-  const comp = builder.components.get(compId);
-  if (!comp || comp.items.length === 0) return false;
-  const f32 = new Float32Array(1);
-  f32[0] = requireInteger ? Math.round(value) : value;
-  const bytes = new Uint8Array(f32.buffer);
-  const span = builder._poolSpan();
+// ---------------------------------------------------------------------------
+// SceneBuilder adapter
+
+function stableComponentIdForKey(nodeKey) {
+  return `soa-comp:${typeof nodeKey}:${String(nodeKey)}`;
+}
+
+function writePatchesToPoolSlot(builder, slotIdxInSpan, slotSpan, stride, patches, options = {}) {
   const poolBytes = builder.poolBytes;
-  let changedAny = false;
-  for (const item of comp.items) {
-    if (item.template.barrier) continue;
-    const slotIdxInSpan = item.slotId - builder.firstSlotId;
-    const start = slotIdxInSpan * span + byteOffset;
-    let differs = false;
-    for (let i = 0; i < 4; i += 1) {
-      if (poolBytes[start + i] !== bytes[i]) {
-        differs = true;
-        break;
+  const slotByteBase = slotIdxInSpan * slotSpan;
+  const dirtyIntervals = [];
+  for (const patch of patches) {
+    if (patch.byteOffset < 0 || patch.byteOffset + patch.values.length * 4 > stride) continue;
+    const tmp = new Float32Array(patch.values.length);
+    for (let j = 0; j < patch.values.length; j += 1) tmp[j] = patch.values[j];
+    const tmpBytes = new Uint8Array(tmp.buffer);
+    const start = slotByteBase + patch.byteOffset;
+    for (let b = 0; b < tmpBytes.length; b += 4) {
+      if (poolBytes[start + b] !== tmpBytes[b]
+        || poolBytes[start + b + 1] !== tmpBytes[b + 1]
+        || poolBytes[start + b + 2] !== tmpBytes[b + 2]
+        || poolBytes[start + b + 3] !== tmpBytes[b + 3]) {
+        dirtyIntervals.push([patch.byteOffset + b, patch.byteOffset + b + 4]);
       }
     }
-    if (differs) {
-      poolBytes.set(bytes, start);
-      builder.uploadTracker.markInstanceFieldDirty(slotIdxInSpan, byteOffset, 4);
-      changedAny = true;
-    }
+    poolBytes.set(tmpBytes, start);
   }
-  return changedAny;
+  const merged = mergeByteRanges(dirtyIntervals, options.mergeGapBytes || 0);
+  for (const [s, e] of merged) {
+    builder.uploadTracker.markInstanceFieldDirty(slotIdxInSpan, s, e - s);
+  }
+  return merged;
 }
 
-function mergeAbsoluteIntervals(intervals, maxGapBytes = 0) {
-  if (intervals.length === 0) return [];
-  intervals.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
-  const out = [];
-  for (const [s, e] of intervals) {
-    if (e <= s) continue;
-    const last = out[out.length - 1];
-    if (last && s - last[1] <= maxGapBytes) {
-      if (e > last[1]) last[1] = e;
-    } else {
-      out.push([s, e]);
-    }
-  }
-  return out;
+function computeSpecProfileKey(spec, options, builder) {
+  const normalizedKey = buildNormalizedBatchInput(spec, options, builder ? builder.clipInterner : null);
+  const familyInput = resolveSpecProgramFamilyInput(spec, options);
+  const stride = spec.stride !== undefined ? spec.stride : resolveInstanceStride(familyInput);
+  const renderGroupChain = Array.isArray(spec.renderGroupChain) ? spec.renderGroupChain : (spec.renderGroupChain ? [spec.renderGroupChain] : []);
+  const barrier = normalizeBarrierForInput(spec);
+  const passIsland = barrier !== undefined ? null : (spec.passIsland !== undefined && spec.passIsland !== null ? normalizeIslandForInput(spec.passIsland) : null);
+  const positioned = spec.positioned !== undefined ? Boolean(spec.positioned) : (spec.isOutOfFlow === true);
+  const single = spec.single === true;
+  const unbatchable = spec.unbatchable === true;
+  const textPass = spec.textPass === true;
+  const zClass = spec.zIndex === undefined || spec.zIndex === null ? (spec.zClass !== undefined ? spec.zClass : 'zero') : null;
+  return {
+    key: JSON.stringify({
+      normalizedKey,
+      stride,
+      positioned,
+      renderGroupChain,
+      barrier: barrier !== undefined ? (typeof barrier === 'string' ? barrier : JSON.stringify(barrier)) : null,
+      barrierKind: spec.barrierKind || null,
+      passIsland,
+      single,
+      unbatchable,
+      textPass,
+      zClass,
+    }),
+    normalizedKey,
+    stride,
+    positioned,
+    renderGroupChain,
+    barrier,
+    passIsland,
+    single,
+    unbatchable,
+    textPass,
+    zClass,
+  };
 }
 
-// Feeds SoA boxes into a real createSceneBuilder instance using 'rect' field bindings so
-// SceneBuilder owns draw batching, order-ib, pool bytes, and dirty-upload UploadTracker batches.
-// Never consumes/clears the tracker's dirty state; caller calls consumeUploads() after GPU upload.
+function registerProfileTemplate(builder, profile, templateCache) {
+  const cached = templateCache.get(profile.key);
+  if (cached) return cached;
+
+  const nk = profile.normalizedKey;
+  const programFamily = programFamilyName(nk.programKind);
+  const templateId = `soa-tpl-${templateCache.size + 1}`;
+  const src = profile.sourceSpec || {};
+  const item = {
+    localRect: [0, 0, 1, 1],
+    primitiveKind: src.primKind !== undefined ? String(src.primKind) : primitiveKindOf(src),
+    programFamily,
+    blendMode: blendModeName(nk.blendState),
+    textureSet: [nk.texBinding, nk.auxTexId],
+    samplerMode: nk.samplerMode,
+    scissorId: nk.scissorId,
+    fragVariant: nk.fragVariant,
+    clipSetId: nk.clipSetId,
+    positioned: profile.positioned,
+    subOrder: 0,
+    stride: profile.stride,
+  };
+  if (profile.passIsland !== null) item.passIsland = profile.passIsland;
+  if (profile.renderGroupChain.length > 0) item.renderGroupChain = profile.renderGroupChain;
+  if (profile.barrier !== undefined) {
+    item.barrier = profile.barrier;
+    if (src.barrierKind !== undefined) item.barrierKind = src.barrierKind;
+  }
+  if (profile.single) item.single = true;
+  if (profile.unbatchable) item.unbatchable = true;
+  if (profile.textPass) item.textPass = true;
+  if (src.zClass !== undefined && src.zIndex === undefined) item.zClass = src.zClass;
+  if (src.zIndex !== undefined && src.zIndex !== null) item.zIndex = src.zIndex;
+  if (src.positioned !== undefined || src.isOutOfFlow !== undefined) {
+    item.positioned = src.positioned !== undefined ? Boolean(src.positioned) : Boolean(src.isOutOfFlow);
+    item.isOutOfFlow = Boolean(src.isOutOfFlow || src.positioned);
+  }
+
+  builder.registerTemplateDrawItems(templateId, [item]);
+  const entry = { templateId, item };
+  templateCache.set(profile.key, entry);
+  return entry;
+}
+
+function patchSceneBuilderDrawItemRects(frame, nodeKeyByComponentId, soa, mappingSpecByNodeKey) {
+  const itemsOut = [];
+  for (const cmd of frame.plan.commands) {
+    if (cmd.kind === 'barrier' || !Array.isArray(cmd.items)) continue;
+    for (const rawItem of cmd.items) {
+      const nodeKey = rawItem.componentId && nodeKeyByComponentId ? findNodeKeyForComp(nodeKeyByComponentId, rawItem.componentId) : undefined;
+      if (nodeKey !== undefined && mappingSpecByNodeKey.has(nodeKey)) {
+        const idx = mappingSpecByNodeKey.get(nodeKey).soaIndex;
+        rawItem.nodeKey = nodeKey;
+        rawItem.rect = Object.freeze([soa.x(idx), soa.y(idx), soa.w(idx), soa.h(idx)]);
+        rawItem.width = soa.w(idx);
+        rawItem.height = soa.h(idx);
+      }
+      itemsOut.push(rawItem);
+    }
+  }
+  return itemsOut;
+}
+
+function findNodeKeyForComp(map, componentId) {
+  for (const [k, v] of map) {
+    if (v === componentId) return k;
+  }
+  return undefined;
+}
+
 export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = {}, maybeOptions = {}) {
   const builderGiven = builderOrOptions && typeof builderOrOptions.commitFrame === 'function';
-  const builder = builderGiven ? builderOrOptions : createSceneBuilder(builderOrOptions);
-  const options = builderGiven
-    ? (maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {})
-    : (maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {});
+  const builder = builderGiven ? builderOrOptions : createSceneBuilder(builderOrOptions && typeof builderOrOptions === 'object' ? builderOrOptions : {});
+  const options = (maybeOptions && typeof maybeOptions === 'object') ? maybeOptions : {};
 
   const soa = readKernelSoa(boxesSoA);
   const mapUnmapped = options.mapUnmapped !== undefined ? Boolean(options.mapUnmapped) : mapping == null;
-  const defaultProgramFamily = options.programFamily || 'vec-a';
-  const slotCache = options.slotCache instanceof Map ? options.slotCache : new Map();
-  const componentByKey = options.componentCache instanceof Map ? options.componentCache : new Map();
-  const componentTemplateIdByKey = options.componentTemplateCache instanceof Map ? options.componentTemplateCache : new Map();
+  const defaultProgramFamily = options.defaultProgramFamily || options.programFamily || 'vec-a';
   const templateCache = options.templateCache instanceof Map ? options.templateCache : new Map();
+  const capacitySlots = options.capacitySlots !== undefined && options.capacitySlots !== null
+    ? requirePositiveInt(options.capacitySlots, 'options.capacitySlots')
+    : null;
 
-  const profileForSpec = (spec) => {
-    const programFamily = resolveProgramFamilyFromSpec(spec, defaultProgramFamily);
-    const family = resolveInstanceFamily(programFamily);
-    const stride = family === 'vec' ? VEC_STRIDE : (spec.stride || TEX_STRIDE);
-    const rectOffset = family === 'vec' ? VEC_OFFSETS.RECT : TEX_OFFSETS.RECT;
-    const contentOffset = resolveContentByteOffset(spec);
-    const baselineByteOffset = spec.baselineByteOffset !== undefined && spec.baselineByteOffset !== null
-      ? spec.baselineByteOffset
-      : (spec.content && typeof spec.content === 'object' && spec.content.baselineByteOffset !== undefined
-        ? spec.content.baselineByteOffset : null);
-    const lineCountByteOffset = spec.lineCountByteOffset !== undefined && spec.lineCountByteOffset !== null
-      ? spec.lineCountByteOffset
-      : null;
-
-    const key = JSON.stringify({
-      programFamily,
-      blendMode: spec.blendMode || 'straight-alpha',
-      textureSet: spec.textureSet !== undefined ? spec.textureSet : (spec.texBinding || 0),
-      primKind: spec.primKind || spec.primitiveKind || 'rect',
-      subFlags: spec.subFlags || 0,
-      color: spec.colorRgba || spec.color || null,
-      radii: spec.radii || spec.borderRadius || null,
-      opacity: spec.opacity !== undefined ? spec.opacity : 1,
-      contentOffset,
-      baselineByteOffset,
-      lineCountByteOffset,
-      positioned: spec.positioned === true,
-      zIndex: spec.zIndex || 0,
-      stride,
-      single: spec.single === true,
-    });
-    const cached = templateCache.get(key);
-    if (cached) return cached;
-
-    const limits = [rectOffset + 16];
-    if (contentOffset !== null) limits.push(contentOffset + 16);
-    if (baselineByteOffset !== null) limits.push(baselineByteOffset + 4);
-    if (lineCountByteOffset !== null) limits.push(lineCountByteOffset + 4);
-    if (Math.max(...limits) > stride) {
-      throw new RangeError(`SceneBuilder SoA template field offsets exceed stride ${stride}`);
+  const lookupSpec = (nodeKey, nodeId) => {
+    if (mapping == null) return undefined;
+    if (typeof mapping === 'function') {
+      const r = mapping(nodeKey);
+      return r !== undefined ? r : mapping(nodeId);
     }
-
-    const fieldBindings = [
-      { slotName: 'boxRect', kind: 'rect', fieldByteOffset: rectOffset },
-    ];
-    if (contentOffset !== null) {
-      fieldBindings.push({ slotName: 'contentRect', kind: 'rect', fieldByteOffset: contentOffset });
+    if (mapping instanceof Map) {
+      if (mapping.has(nodeKey)) return mapping.get(nodeKey);
+      if (mapping.has(String(nodeKey))) return mapping.get(String(nodeKey));
+      return mapping.get(nodeId);
     }
-
-    const templateId = `soa-tpl-${templateCache.size + 1}`;
-    const templateItem = {
-      localRect: [0, 0, 1, 1],
-      primitiveKind: spec.primKind || spec.primitiveKind || 'rect',
-      programFamily,
-      blendMode: spec.blendMode || 'straight-alpha',
-      textureSet: spec.textureSet !== undefined ? spec.textureSet : (spec.texBinding || 0),
-      positioned: spec.positioned === true,
-      subOrder: 0,
-      zIndex: spec.zIndex || 0,
-      fieldBindings,
-    };
-    if (spec.radii !== undefined || spec.borderRadius !== undefined) {
-      templateItem.radii = spec.radii !== undefined ? spec.radii : spec.borderRadius;
+    if (Array.isArray(mapping)) {
+      for (const e of mapping) {
+        if (!e || typeof e !== 'object') continue;
+        const k = e.nodeKey !== undefined ? e.nodeKey : e.key;
+        if (k === nodeKey || String(k) === String(nodeKey)) return e;
+      }
+      return undefined;
     }
-    if (spec.colorRgba !== undefined || spec.color !== undefined) {
-      templateItem.color = spec.colorRgba !== undefined ? spec.colorRgba : spec.color;
+    if (typeof mapping === 'object') {
+      if (Object.prototype.hasOwnProperty.call(mapping, nodeKey)) return mapping[nodeKey];
+      const sk = String(nodeKey);
+      if (Object.prototype.hasOwnProperty.call(mapping, sk)) return mapping[sk];
+      if (Object.prototype.hasOwnProperty.call(mapping, nodeId)) return mapping[nodeId];
     }
-    if (spec.single === true) templateItem.single = true;
-    builder.registerTemplateDrawItems(templateId, [templateItem]);
-    const entry = { templateId, contentOffset, baselineByteOffset, lineCountByteOffset, rectOffset };
-    templateCache.set(key, entry);
-    return entry;
+    return undefined;
   };
 
-  let nextFallbackSlot = options.firstSlotIndex !== undefined ? options.firstSlotIndex : 0;
-  const claimComponentKey = (nodeKey, spec) => {
-    if (spec.instanceSlot !== undefined) return `explicit-${spec.instanceSlot}`;
-    if (!slotCache.has(nodeKey)) {
-      while (Array.from(componentByKey.keys()).some((k) => slotCache.get(k) === nextFallbackSlot)) nextFallbackSlot += 1;
-      slotCache.set(nodeKey, nextFallbackSlot);
-      nextFallbackSlot += 1;
-    }
-    return `slot-${slotCache.get(nodeKey)}`;
-  };
-
-  let unmappedCount = 0;
   const presentComponentIds = new Set();
+  const entriesByComponentId = new Map();
+  const componentIdByNodeKey = new Map();
+  const slotMap = new Map();
+  const slotIdByNodeKey = new Map();
+  let unmappedCount = 0;
+  let overflowCount = 0;
+
+  const rawCandidates = [];
   for (let i = 0; i < soa.boxCount; i += 1) {
     const nodeKey = soa.nodeKeys[i];
-    let spec = lookupMappingSpec(mapping, nodeKey, soa.nodeIds[i]);
+    let spec = lookupSpec(nodeKey, soa.nodeIds[i]);
     if (spec === false || (spec == null && !mapUnmapped)) {
       unmappedCount += 1;
       continue;
     }
     if (typeof spec === 'number') spec = { instanceSlot: spec };
     spec = spec || {};
-    const profile = profileForSpec(spec);
-    const componentId = `soa-comp-${claimComponentKey(nodeKey, spec)}`;
-    presentComponentIds.add(componentId);
-
-    const x = soa.x(i);
-    const y = soa.y(i);
-    const w = soa.w(i);
-    const h = soa.h(i);
-    const cx = soa.contentX(i);
-    const cy = soa.contentY(i);
-    const cw = soa.contentW(i);
-    const ch = soa.contentH(i);
-    const edges = { x0: x, y0: y, x1: x + w, y1: y + h };
-    const contentEdges = { x0: cx, y0: cy, x1: cx + cw, y1: cy + ch };
-
-    const boxEdges = { x0: edges.x0, y0: edges.y0, x1: edges.x1, y1: edges.y1 };
-    const contentEdgesObj = { x0: contentEdges.x0, y0: contentEdges.y0, x1: contentEdges.x1, y1: contentEdges.y1 };
-    const previousTemplateId = componentTemplateIdByKey.get(nodeKey);
-    const existingComp = componentByKey.has(nodeKey) ? builder.components.get(componentByKey.get(nodeKey)) : null;
-    const effectiveTemplateId = previousTemplateId !== undefined ? previousTemplateId : (existingComp ? existingComp.templateId : undefined);
-    if (existingComp && (effectiveTemplateId !== profile.templateId || existingComp.componentId !== componentId)) {
-      builder.removeComponent(existingComp.componentId);
-      componentByKey.delete(nodeKey);
-      componentTemplateIdByKey.delete(nodeKey);
+    if (capacitySlots !== null && rawCandidates.length >= capacitySlots) {
+      overflowCount += 1;
+      continue;
     }
-    if (!componentByKey.has(nodeKey)) {
-      const slotsInit = { boxRect: boxEdges };
-      if (profile.contentOffset !== null) {
-        slotsInit.contentRect = contentEdgesObj;
-      }
+    rawCandidates.push({ soaIndex: i, nodeKey, spec });
+  }
+
+  for (const candidate of rawCandidates) {
+    const { soaIndex, nodeKey, spec } = candidate;
+    const componentId = stableComponentIdForKey(nodeKey);
+    presentComponentIds.add(componentId);
+    componentIdByNodeKey.set(nodeKey, componentId);
+
+    const profile = computeSpecProfileKey({ ...spec, defaultProgramFamily }, { defaultProgramFamily }, builder);
+    profile.barrierKindValue = spec.barrierKind;
+    profile.sourceSpec = spec;
+    const tplEntry = registerProfileTemplate(builder, profile, templateCache);
+
+    const existing = builder.components.get(componentId) || null;
+    if (existing && existing._soaProfileKey !== profile.key) {
+      const oldSlots = existing.items.map((it) => it.slotId - builder.firstSlotId);
+      builder.removeComponent(componentId);
+      for (const oldSlotIdx of oldSlots) markSlotBytesZeroAndDirty(builder, oldSlotIdx);
+    }
+
+    const isBarrierComponent = profile.barrier !== undefined;
+    if (!builder.components.has(componentId)) {
       builder.addComponent({
         componentId,
-        templateId: profile.templateId,
+        templateId: tplEntry.templateId,
         originX: 0,
         originY: 0,
         visible: spec.visible !== false,
-        zIndex: spec.zIndex || 0,
-        slots: slotsInit,
+        zIndex: spec.zIndex !== undefined ? spec.zIndex : (spec.zClass !== undefined && typeof spec.zClass === 'number' ? spec.zClass : 0),
       });
-      componentByKey.set(nodeKey, componentId);
-      componentTemplateIdByKey.set(nodeKey, profile.templateId);
-      for (const item of builder.components.get(componentId).items) {
-        if (!item.template.barrier) {
-          builder.uploadTracker.markInstanceFieldDirty(item.slotId - builder.firstSlotId, 0, item.stride);
-        }
-      }
-      if (profile.baselineByteOffset !== null) {
-        writeScalarPoolFieldIfChanged(builder, componentId, profile.baselineByteOffset, soa.baselineY(i), false);
-      }
-      if (profile.lineCountByteOffset !== null) {
-        writeScalarPoolFieldIfChanged(builder, componentId, profile.lineCountByteOffset, soa.lineCount(i), true);
-      }
+      builder.components.get(componentId)._soaProfileKey = profile.key;
     } else {
-      const compId = componentByKey.get(nodeKey);
-      builder.updateComponent(compId, { visible: spec.visible !== false, zIndex: spec.zIndex || 0 });
-      builder.updateSlot(compId, 'boxRect', boxEdges);
-      if (profile.contentOffset !== null) {
-        builder.updateSlot(compId, 'contentRect', contentEdgesObj);
-      }
-      if (profile.baselineByteOffset !== null) {
-        writeScalarPoolFieldIfChanged(builder, compId, profile.baselineByteOffset, soa.baselineY(i), false);
-      }
-      if (profile.lineCountByteOffset !== null) {
-        writeScalarPoolFieldIfChanged(builder, compId, profile.lineCountByteOffset, soa.lineCount(i), true);
-      }
+      builder.updateComponent(componentId, {
+        visible: spec.visible !== false,
+        zIndex: spec.zIndex !== undefined ? spec.zIndex : 0,
+        originX: 0,
+        originY: 0,
+      });
     }
+
+    entriesByComponentId.set(componentId, { nodeKey, spec, soaIndex, isBarrierComponent });
+    slotMap.set(nodeKey, builder.getInstanceSlot(componentId) - builder.firstSlotId);
+    slotIdByNodeKey.set(nodeKey, builder.getInstanceSlot(componentId));
   }
 
   if (options.removeMissing !== false) {
-    for (const [nodeKey, compId] of Array.from(componentByKey.entries())) {
-      if (!presentComponentIds.has(compId)) {
-        builder.removeComponent(compId);
-        componentByKey.delete(nodeKey);
-        componentTemplateIdByKey.delete(nodeKey);
+    for (const comp of Array.from(builder.components.values())) {
+      if (comp._soaProfileKey === undefined) continue;
+      if (!presentComponentIds.has(comp.componentId)) {
+        const oldSlots = comp.items.map((it) => it.slotId - builder.firstSlotId);
+        builder.removeComponent(comp.componentId);
+        for (const oldSlotIdx of oldSlots) markSlotBytesZeroAndDirty(builder, oldSlotIdx);
       }
     }
   }
@@ -593,7 +662,49 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
   if (viewport !== null && options.cull !== false) commitOpts.cull = true;
   const frame = builder.commitFrame(viewport, commitOpts);
 
+  // After commitFrame (which runs _syncOriginField), write all authoritative instance bytes
+  // directly from computeSoaFieldPatches into SceneBuilder's poolBytes and mark only differing
+  // bytes in its UploadTracker. This writes opacity @40 and primParam @44 (which SceneBuilder's
+  // own scalar writeAt skips), exact content layout ('edges' or 'xywh'), primMode/subFlags, etc.
   const slotSpan = builder._poolSpan();
+  const nodeKeyByComponentId = new Map();
+  for (const [nodeKey, compId] of componentIdByNodeKey) nodeKeyByComponentId.set(nodeKey, compId);
+
+  const occupiedSlots = new Set();
+  for (const [compId, entry] of entriesByComponentId) {
+    const comp = builder.components.get(compId);
+    if (!comp) continue;
+    const specStride = entry.spec.stride !== undefined ? entry.spec.stride
+      : resolveInstanceStride(resolveSpecProgramFamilyInput(entry.spec, { defaultProgramFamily }));
+    if (specStride > slotSpan) {
+      throw new RangeError(`SceneBuilder pool slotSpan ${slotSpan} is smaller than instance stride ${specStride}`);
+    }
+    const entryStride = specStride;
+    for (const item of comp.items) {
+      const slotIdxInSpan = item.slotId - builder.firstSlotId;
+      occupiedSlots.add(slotIdxInSpan);
+      if (entry.isBarrierComponent) continue;
+      const patches = computeSoaFieldPatches(soa, entry.soaIndex, entry.spec, {
+        stride: entryStride,
+        defaultProgramFamily,
+      });
+      writePatchesToPoolSlot(builder, slotIdxInSpan, slotSpan, entryStride, patches, {
+        mergeGapBytes: options.maxMergeGapBytes !== undefined ? options.maxMergeGapBytes : 0,
+      });
+    }
+  }
+
+  // Zero any pool slots not currently occupied by an active component so removed nodes never
+  // leave ghost rectangle bytes in GPU memory.
+  for (let slotIdx = 0; slotIdx < builder._poolSlotCount; slotIdx += 1) {
+    if (occupiedSlots.has(slotIdx)) continue;
+    zeroSlotIfNonZero(builder, slotIdx, slotSpan, builder.slotStride);
+  }
+
+  const candidateByNodeKey = new Map();
+  for (const c of rawCandidates) candidateByNodeKey.set(c.nodeKey, c);
+  const drawItems = patchSceneBuilderDrawItemRects(frame, nodeKeyByComponentId, soa, candidateByNodeKey);
+
   const dirtyBySlot = builder.uploadTracker.getDirtyRangesBySlot();
   const mergeGap = options.maxMergeGapBytes !== undefined ? options.maxMergeGapBytes : builder.maxMergeGapBytes;
   const poolByteIntervals = [];
@@ -601,7 +712,7 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
     const base = builder.baseByteOffset + slotIdx * slotSpan;
     for (const [s, e] of ranges) poolByteIntervals.push([base + s, base + e]);
   }
-  const poolByteRanges = mergeAbsoluteIntervals(poolByteIntervals, mergeGap);
+  const poolByteRanges = mergeByteRanges(poolByteIntervals, mergeGap);
 
   const uploadBatches = buildUploadBatches(dirtyBySlot, {
     strideBytes: builder.slotStride,
@@ -617,8 +728,14 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
     plan: frame.plan,
     orderIndex: frame.orderIndex,
     ib: frame.ib,
+    slotRange: frame.slotRange,
+    slotToPack: frame.slotToPack,
+    packToSlot: frame.packToSlot,
+    runs: frame.runs,
+    slotByteRanges: frame.slotByteRanges,
     stats: frame.stats,
     drawCalls: frame.stats.drawCalls,
+    drawItems,
     dirtyRangesBySlot: dirtyBySlot,
     dirtyByteRanges: poolByteRanges,
     poolByteRanges,
@@ -630,56 +747,33 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
     slotSpan,
     poolByteOffset: builder.baseByteOffset,
     poolSlotCount: builder._poolSlotCount,
+    overflowCount,
     unmappedCount,
-    componentByKey,
-    componentTemplateCache: componentTemplateIdByKey,
-    consumeUploads: (consumeOptions) => builder.consumeUploads(consumeOptions),
+    slotMap,
+    slotIdByNodeKey,
+    componentIdByNodeKey,
+    getPoolSlotForKey: (key) => (slotMap.has(key) ? slotMap.get(key) : null),
   };
 }
 
-function lookupMappingSpec(mapping, key, numericId) {
-  if (mapping == null) return undefined;
-  if (typeof mapping === 'function') {
-    const byKey = mapping(key);
-    return byKey !== undefined ? byKey : mapping(numericId);
-  }
-  if (mapping instanceof Map) {
-    if (mapping.has(key)) return mapping.get(key);
-    if (mapping.has(String(key))) return mapping.get(String(key));
-    return mapping.get(numericId);
-  }
-  if (Array.isArray(mapping)) {
-    for (const entry of mapping) {
-      if (!entry || typeof entry !== 'object') continue;
-      const k = entry.nodeKey !== undefined ? entry.nodeKey : (entry.key !== undefined ? entry.key : entry.externalKey);
-      if (k === key || (typeof k === 'string' && k === String(key))) return entry;
+function markSlotBytesZeroAndDirty(builder, slotIdxInSpan) {
+  zeroSlotIfNonZero(builder, slotIdxInSpan, builder._poolSpan(), builder.slotStride);
+}
+
+function zeroSlotIfNonZero(builder, slotIdxInSpan, slotSpan, strideBytes) {
+  const poolBytes = builder.poolBytes;
+  const start = slotIdxInSpan * slotSpan;
+  let hasNonZero = false;
+  for (let i = 0; i < strideBytes; i += 1) {
+    if (poolBytes[start + i] !== 0) {
+      hasNonZero = true;
+      break;
     }
-    return undefined;
   }
-  if (typeof mapping === 'object') {
-    if (Object.prototype.hasOwnProperty.call(mapping, key)) return mapping[key];
-    const sk = String(key);
-    if (Object.prototype.hasOwnProperty.call(mapping, sk)) return mapping[sk];
-    if (Object.prototype.hasOwnProperty.call(mapping, numericId)) return mapping[numericId];
+  if (hasNonZero) {
+    poolBytes.fill(0, start, start + strideBytes);
+    builder.uploadTracker.markInstanceFieldDirty(slotIdxInSpan, 0, strideBytes);
   }
-  return undefined;
-}
-
-function resolveProgramFamilyFromSpec(spec, defaultProgramFamily) {
-  if (spec.programFamily !== undefined && spec.programFamily !== null) return spec.programFamily;
-  if (spec.programKind !== undefined && spec.programKind !== null) return spec.programKind;
-  if (spec.primKind === 'glyph' || spec.primKind === 'image' || spec.primKind === 'text') return 'tex-b';
-  return defaultProgramFamily;
-}
-
-function resolveContentByteOffset(spec) {
-  if (spec.contentOffset !== undefined && spec.contentOffset !== null) return spec.contentOffset;
-  if (spec.contentByteOffset !== undefined && spec.contentByteOffset !== null) return spec.contentByteOffset;
-  if (typeof spec.content === 'number') return spec.content;
-  if (spec.content && typeof spec.content === 'object' && spec.content.byteOffset !== undefined) {
-    return spec.content.byteOffset;
-  }
-  return null;
 }
 
 export function soaColumnSnapshot(soaInput) {

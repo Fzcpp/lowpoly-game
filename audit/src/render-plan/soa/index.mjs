@@ -18,4 +18,15 @@ export {
   PRIM_MODE,
   VEC_STRIDE,
   TEX_STRIDE,
+  DEFAULT_SLOT_SPAN,
 } from './kernel-soa-bridge.mjs';
+
+export {
+  computeTexelClampValues,
+  resolveTexClampValues,
+  defaultBlendModeForFamily,
+  resolveSpecBlendMode,
+  resolveInstanceFamily,
+  resolveInstanceStride,
+  resolveSlotSpan,
+} from './instance-mapping.mjs';
