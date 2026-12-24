@@ -25,6 +25,7 @@ import {
   createDomAdapter,
   serializeDomChildren,
   snapshotDomNode,
+  canonicalRootSnapshot,
   canonicalVNode,
   canonicalTreeFromParseRoot,
   treesDeepEqual,
@@ -797,32 +798,45 @@ export function createFragmentPipeline(options = {}) {
     }
   }
 
-  function circuitIsPinned(host) {
+  function queryUnderlyingPins(host) {
     const policy = host.policy;
+    let pKnown = false;
+    let pPinned = false;
+    if (policy && typeof policy.isPinned === 'function') {
+      try {
+        pPinned = policy.isPinned(host.circuitKey) === true;
+        pKnown = true;
+      } catch { /* policy check unavailable */ }
+    }
+    let tcKnown = false;
+    let tcPinned = false;
+    if (host.tierController && host.tierHandle && typeof host.tierController.isPinned === 'function') {
+      try {
+        tcPinned = host.tierController.isPinned(host.tierHandle) === true;
+        tcKnown = true;
+      } catch { /* tier controller check unavailable */ }
+    }
+    return { pKnown, pPinned, tcKnown, tcPinned };
+  }
+
+  function circuitIsPinned(host) {
+    const { pKnown, pPinned, tcKnown, tcPinned } = queryUnderlyingPins(host);
+    const anyUnderlyingPinned = pPinned || tcPinned;
+    if (anyUnderlyingPinned) {
+      host.pinned = true;
+      if (host.pinnedAt === null) host.pinnedAt = clock();
+      return true;
+    }
+
     if (host.pinned) {
-      // Query underlying policy so pin cooldown expiry releases the sticky flag automatically.
-      if (policy && typeof policy.isPinned === 'function') {
-        try {
-          if (policy.isPinned(host.circuitKey) === false) {
-            host.pinned = false;
-            host.pinnedAt = null;
-            bump(host, 'unpinCount', 1);
-            return false;
-          }
-          return true;
-        } catch { /* fall through to time-based expiry */ }
+      // Both underlying controllers report unpinned (or cooled down).
+      if (pKnown || tcKnown) {
+        host.pinned = false;
+        host.pinnedAt = null;
+        bump(host, 'unpinCount', 1);
+        return false;
       }
-      if (host.tierController && host.tierHandle && typeof host.tierController.isPinned === 'function') {
-        try {
-          if (host.tierController.isPinned(host.tierHandle) === false) {
-            host.pinned = false;
-            host.pinnedAt = null;
-            bump(host, 'unpinCount', 1);
-            return false;
-          }
-          return true;
-        } catch { /* fall through */ }
-      }
+      // No queryable controller: time-based cooldown fallback.
       const duration = host.pinDurationMs || options.pinDurationMs || DEFAULT_PIN_DURATION_MS;
       if (host.pinnedAt !== null && clock() - host.pinnedAt >= duration) {
         host.pinned = false;
@@ -832,15 +846,7 @@ export function createFragmentPipeline(options = {}) {
       }
       return true;
     }
-    if (policy && typeof policy.isPinned === 'function') {
-      try {
-        if (policy.isPinned(host.circuitKey) === true) {
-          host.pinned = true;
-          if (host.pinnedAt === null) host.pinnedAt = clock();
-          return true;
-        }
-      } catch { /* ignore custom policy errors */ }
-    }
+
     return false;
   }
 
@@ -879,7 +885,7 @@ export function createFragmentPipeline(options = {}) {
   }
 
   function circuitUnpin(host) {
-    const wasPinned = host.pinned || (host.policy && typeof host.policy.isPinned === 'function' && host.policy.isPinned(host.circuitKey));
+    const wasPinned = circuitIsPinned(host) || host.pinned;
     host.pinned = false;
     host.pinnedAt = null;
     const policy = host.policy;
@@ -889,6 +895,18 @@ export function createFragmentPipeline(options = {}) {
         else if (typeof policy.unpinInstance === 'function') policy.unpinInstance(host.circuitKey);
         else if (typeof policy.reset === 'function') policy.reset(host.circuitKey);
         else if (typeof policy.clear === 'function') policy.clear(host.circuitKey);
+      } catch { /* ignore */ }
+    }
+    // Also release any M20 TierController pin on the host's runtime handle using its public API.
+    const tc = host.tierController || (host.runtime && host.runtime.tierController) || null;
+    const th = host.tierHandle;
+    if (tc && th) {
+      try {
+        if (typeof tc.unpinInstance === 'function') tc.unpinInstance(th);
+        else if (typeof tc.detach === 'function') {
+          tc.detach(th);
+          if (typeof tc.attach === 'function') tc.attach(th);
+        }
       } catch { /* ignore */ }
     }
     if (wasPinned) bump(host, 'unpinCount', 1);
@@ -922,9 +940,7 @@ export function createFragmentPipeline(options = {}) {
 
   function syncCommittedFromDom(host, requestedHtml) {
     host.lastCommittedHtml = serializeDomChildren(host.rootNode, baseAdapter);
-    host.committedAst = toCanonicalRootFromSnapshot({
-      children: getChildren(host.rootNode).map((n) => snapshotDomNode(n, baseAdapter)),
-    });
+    host.committedAst = canonicalRootSnapshot(host.rootNode, baseAdapter);
     if (requestedHtml !== undefined) host.lastRequestedHtml = requestedHtml;
     else if (host.lastRequestedHtml === undefined || host.lastRequestedHtml === null) host.lastRequestedHtml = host.lastCommittedHtml;
     return host.lastCommittedHtml;
@@ -1587,7 +1603,7 @@ export function createFragmentPipeline(options = {}) {
     if (l1Ops === 0 && l2TextOps === 0 && attrOps === 0) {
       const targetParsed = parseHtmlTracked(cls.newHtml, host);
       const targetCanonical = toCanonicalRootFromParse(targetParsed);
-      const curCanonical = toCanonicalRootFromSnapshot(baseAdapter.snapshot(host.rootNode));
+      const curCanonical = canonicalRootSnapshot(host.rootNode, baseAdapter);
       if (!treesDeepEqual(curCanonical, targetCanonical)) {
         applyNonStructuralCanonicalFixes(host, targetCanonical.children, (fn) => {
           fn();
@@ -1667,104 +1683,184 @@ export function createFragmentPipeline(options = {}) {
     visit(host.rootNode, targetChildren);
   }
 
-  // When elements carry data-key attributes and patch-slots would overwrite data-key values,
-  // route through real planReconcile with the host's fragment item template so removed keys
-  // are detached and surviving keys preserve their exact DOM node references.
-  function detectDataKeyChange(host, cls) {
-    const updates = Array.isArray(cls.slotUpdates) ? cls.slotUpdates : [];
-    return updates.some((u) => u.kind === 'attr' && u.attrName === 'data-key');
+  function isKeyAttrName(name) {
+    const n = String(name || '').toLowerCase();
+    return n === 'data-key' || n === 'id';
   }
 
-  function matchPartsAgainstString(parts, value) {
-    const s = String(value == null ? '' : value);
-    const out = {};
+  // Hard rule: NEVER use positional patch-slots to rewrite `data-key` or `id` on existing
+  // list item elements to impersonate a different key. Detects both explicit key attribute
+  // updates in slotUpdates AND key sequence/position changes across children.
+  function detectItemKeyChange(host, cls, oldHtml, newHtml) {
+    const updates = Array.isArray(cls.slotUpdates) ? cls.slotUpdates : [];
+    if (updates.some((u) => u && u.kind === 'attr' && isKeyAttrName(u.attrName))) return true;
+
+    // Double-check by comparing item-level data-key / id sequences between live DOM and target.
+    try {
+      const targetParsed = parseHtmlTracked(newHtml, host);
+      const liveVirtual = virtualTreeFromDom(host.rootNode, baseAdapter);
+      const keySeqOf = (children) => {
+        const top = (children || []).filter((n) => n && n.type === 'element');
+        let items = top;
+        if (top.length === 1 && (top[0].children || []).some((c) => c.type === 'element')) {
+          items = (top[0].children || []).filter((c) => c.type === 'element');
+        }
+        const keys = [];
+        for (const el of items) {
+          if (!el.attrs) continue;
+          if (el.attrs['data-key'] !== undefined) keys.push('dk:' + String(el.attrs['data-key']));
+          else if (el.attrs.id !== undefined && el.attrs.id !== '') keys.push('id:' + String(el.attrs.id));
+          else keys.push('pos:' + keys.length);
+        }
+        return keys;
+      };
+      const a = keySeqOf(liveVirtual.children).join('|');
+      const b = keySeqOf(targetParsed.children).join('|');
+      if (a !== b) {
+        // Ignore pure positional filler sequences on non-keyed plain containers (pos:0|pos:1 only).
+        if (a.startsWith('dk:') || a.startsWith('id:') || b.startsWith('dk:') || b.startsWith('id:')) return true;
+      }
+    } catch { /* if comparison fails, fall back to slotUpdates check only */ }
+    return false;
+  }
+
+  function escapeAttrText(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function extractPartsFromConcrete(parts, s, out) {
     let cursor = 0;
-    for (let i = 0; i < (parts || []).length; i += 1) {
+    for (let i = 0; i < parts.length; i += 1) {
       const p = parts[i];
       if (p.type === 'static') {
         const v = String(p.value);
-        if (!v) continue;
-        const idx = s.indexOf(v, cursor);
-        if (idx === -1) return null;
-        cursor = idx + v.length;
+        if (s.slice(cursor, cursor + v.length) !== v) return false;
+        cursor += v.length;
       } else if (p.type === 'slot') {
         let nextStatic = '';
         for (let j = i + 1; j < parts.length; j += 1) {
           if (parts[j].type === 'static' && parts[j].value) { nextStatic = parts[j].value; break; }
         }
-        const end = nextStatic ? s.indexOf(nextStatic, cursor) : s.length;
-        out[p.expr] = s.slice(cursor, end === -1 ? s.length : end);
-        cursor = end === -1 ? s.length : end;
+        let end = s.length;
+        if (nextStatic) {
+          const idx = s.indexOf(nextStatic, cursor);
+          if (idx === -1) return false;
+          end = idx;
+        }
+        out[p.expr] = s.slice(cursor, end);
+        cursor = end;
       }
     }
-    return out;
+    return cursor === s.length;
   }
 
-  function collectItemDataFromVNode(itemPlanNode, elNode, out) {
-    if (!itemPlanNode || !elNode) return false;
-    if (itemPlanNode.type === 'text' && elNode.type === 'text') {
-      const got = matchPartsAgainstString(itemPlanNode.parts, elNode.text);
-      if (!got) return false;
-      Object.assign(out, got);
-      return true;
+  function extractItemDataFromPlan(planNode, concreteNode, out) {
+    if (!planNode || !concreteNode || planNode.type !== concreteNode.type) return false;
+    if (planNode.type === 'text') return extractPartsFromConcrete(planNode.parts || [], String(concreteNode.text || ''), out);
+    if (planNode.tag !== concreteNode.tag) return false;
+    const planAttrs = planNode.attrs || [];
+    const concAttrs = concreteNode.attrs || {};
+    if (planAttrs.length !== Object.keys(concAttrs).length) return false;
+    for (const a of planAttrs) {
+      if (!Object.prototype.hasOwnProperty.call(concAttrs, a.name)) return false;
+      if (!extractPartsFromConcrete(a.parts || [], String(concAttrs[a.name]), out)) return false;
     }
-    if (itemPlanNode.type !== 'element' || elNode.type !== 'element') return false;
-    if (itemPlanNode.tag !== elNode.tag) return false;
-    for (const a of itemPlanNode.attrs || []) {
-      const v = elNode.attrs && elNode.attrs[a.name] !== undefined ? elNode.attrs[a.name] : '';
-      const got = matchPartsAgainstString(a.parts, v);
-      if (!got) return false;
-      Object.assign(out, got);
+    if (planNode.classParts) {
+      if (!extractPartsFromConcrete(planNode.classParts, (concreteNode.classes || []).join(' '), out)) return false;
+    } else if ((concreteNode.classes || []).length > 0) {
+      return false;
     }
-    if (itemPlanNode.classParts) {
-      const got = matchPartsAgainstString(itemPlanNode.classParts, (elNode.classes || []).join(' '));
-      if (!got) return false;
-      Object.assign(out, got);
+    if (planNode.styleParts) {
+      const stKeys = Object.keys(concreteNode.style || {});
+      const s1 = stKeys.map((k) => `${k}:${concreteNode.style[k]}`).join(';');
+      const s2 = stKeys.map((k) => `${k}: ${concreteNode.style[k]}`).join('; ');
+      if (!extractPartsFromConcrete(planNode.styleParts, s1, out) && !extractPartsFromConcrete(planNode.styleParts, s2, out)) return false;
+    } else if (Object.keys(concreteNode.style || {}).length > 0) {
+      return false;
     }
-    const pk = itemPlanNode.children || [];
-    const ck = elNode.children || [];
+    const pk = planNode.children || [];
+    const ck = concreteNode.children || [];
     if (pk.length !== ck.length) return false;
     for (let i = 0; i < pk.length; i += 1) {
-      if (!collectItemDataFromVNode(pk[i], ck[i], out)) return false;
+      if (!extractItemDataFromPlan(pk[i], ck[i], out)) return false;
     }
     return true;
   }
 
-  function tryPlanFragmentItemKeyed(host, newHtml, writeOptions, oldHtml) {
-    const tpl = host.templateNorm.parsed;
-    if (!tpl || !tpl.fragments || !tpl.root || tpl.fastEligible !== true) return null;
-    const exprs = Object.keys(tpl.fragments);
-    if (exprs.length !== 1) return null;
-    const expr = exprs[0];
-    const spec = tpl.fragments[expr];
-    if (!spec || !spec.itemRoot) return null;
+  // Synthesize a clean fragment item template from a sample item VNode (generalizing text/attrs/class/style
+  // leaves into slots) so M24 planReconcile performs genuine keyed insert/remove/move ops keyed by
+  // data-key / id, without requiring host-provided `fragments` specs or style-free templates.
+  function synthesizeItemPlanFromVNode(sampleEl) {
+    let counter = 0;
+    const render = (node) => {
+      if (node.type === 'text') return '${__ik' + (counter++) + '}';
+      if (node.type !== 'element') return '';
+      let attrs = '';
+      for (const k of Object.keys(node.attrs || {})) {
+        if (k === '__proto__') continue;
+        attrs += ` ${k}="${'${__ik' + (counter++) + '}'}"`;
+      }
+      if ((node.classes || []).length) attrs += ` class="${'${__ik' + (counter++) + '}'}"`;
+      if (node.style && Object.keys(node.style).length) attrs += ` style="${'${__ik' + (counter++) + '}'}"`;
+      const kids = (node.children || []).map(render).join('');
+      return `<${node.tag}${attrs}>${kids}</${node.tag}>`;
+    };
+    const html = render(sampleEl);
+    const parsed = parseTemplate(html);
+    if (!parsed.fastEligible) return null;
+    const itemRoot = (parsed.root.children || []).find((c) => c.type === 'element');
+    if (!itemRoot) return null;
+    return { html, parsed, itemRoot };
+  }
 
-    let targetParsed;
-    try { targetParsed = parseHtmlTracked(newHtml, host); } catch { return null; }
-    // Locate item elements in target: direct children of the single top-level element matching fragment parent.
-    const topElements = (targetParsed.children || []).filter((n) => n.type === 'element');
-    let containerKids = null;
-    if (topElements.length === 1) {
-      containerKids = (topElements[0].children || []).filter((n) => n.type === 'element');
-    } else {
-      containerKids = topElements;
+  function buildSynthesizedKeyedPlan(host, newHtml, targetParsedOpt, writeOptions) {
+    let targetParsed = targetParsedOpt;
+    if (!targetParsed) {
+      try { targetParsed = parseHtmlTracked(newHtml, host); } catch { return null; }
     }
-    if (!containerKids || containerKids.some((el) => el.tag !== spec.itemRoot.tag)) return null;
+    const top = targetParsed.children || [];
+    const wrapped = top.length === 1 && top[0].type === 'element' && (top[0].children || []).some((c) => c.type === 'element');
+    const itemEls = wrapped
+      ? (top[0].children || []).filter((c) => c.type === 'element')
+      : top.filter((c) => c.type === 'element');
+    if (!itemEls.length) return null;
+    const sample = synthesizeItemPlanFromVNode(itemEls[0]);
+    if (!sample) return null;
+
     const itemsData = [];
-    for (const el of containerKids) {
+    for (const el of itemEls) {
       const data = {};
-      if (!collectItemDataFromVNode(spec.itemRoot, el, data)) return null;
+      if (!extractItemDataFromPlan(sample.itemRoot, el, data)) return null;
       itemsData.push(data);
     }
+
+    let tplHtml = sample.html;
+    if (wrapped) {
+      const w = top[0];
+      let wAttrs = '';
+      for (const k of Object.keys(w.attrs || {})) wAttrs += ` ${k}="${escapeAttrText(w.attrs[k])}"`;
+      if ((w.classes || []).length) wAttrs += ` class="${escapeAttrText(w.classes.join(' '))}"`;
+      if (Object.keys(w.style || {}).length) {
+        wAttrs += ` style="${escapeAttrText(Object.keys(w.style).map((k) => `${k}:${w.style[k]}`).join(';'))}"`;
+      }
+      tplHtml = `<${w.tag}${wAttrs}>${'${__ikItems}'}</${w.tag}>`;
+    } else {
+      tplHtml = '${__ikItems}';
+    }
+    const fragTpl = parseTemplate({
+      html: tplHtml,
+      fragments: { __ikItems: { itemTemplate: sample.parsed, key: null } },
+    });
+    if (!fragTpl.fastEligible) return null;
+
     const liveVirtual = virtualTreeFromDom(host.rootNode, baseAdapter);
     const oldTree = {
-      type: 'root', id: 'root', tag: '#root',
-      shapeKey: tpl.componentShapeKey, componentShapeKey: tpl.componentShapeKey, tagShapeKey: tpl.tagShapeKey, templateKey: tpl.templateKey,
-      children: liveVirtual.children,
+      type: 'root', id: 'root', tag: '#root', children: liveVirtual.children,
     };
     let plan;
     try {
-      plan = runTrackedPlanReconcile(host, oldTree, tpl, { [expr]: itemsData }, writeOptions && writeOptions.planReconcileOptions);
+      plan = runTrackedPlanReconcile(host, oldTree, fragTpl, { __ikItems: itemsData }, writeOptions && writeOptions.planReconcileOptions);
     } catch { return null; }
     if (!plan || plan.fullReplace !== false || !Array.isArray(plan.ops) || !plan.tree) return null;
     return {
@@ -1773,11 +1869,14 @@ export function createFragmentPipeline(options = {}) {
       ops: plan.ops,
       tree: plan.tree,
       plan,
-      childrenPlan: { template: tpl, oldTree, slotData: { [expr]: itemsData }, tree: plan.tree, plan },
+      childrenPlan: { template: fragTpl, oldTree, slotData: { __ikItems: itemsData }, tree: plan.tree, plan },
       bridgeAdapted: true,
       dataKeyIdentity: true,
-      baseHtml: oldHtml,
     };
+  }
+
+  function tryPlanFragmentItemKeyed(host, newHtml, writeOptions, oldHtml, targetParsed) {
+    return buildSynthesizedKeyedPlan(host, newHtml, targetParsed || null, writeOptions);
   }
 
   function runTrackedPlanReconcile(host, oldTree, template, slotData, planOptions) {
@@ -1816,7 +1915,7 @@ export function createFragmentPipeline(options = {}) {
     // If it diverges, fall back honestly to L3 (never rewrite attributes positionally to fake keyed success).
     const targetParsed = parseHtmlTracked(cls.newHtml, host);
     const targetCanonical = toCanonicalRootFromParse(targetParsed);
-    const currentCanonical = toCanonicalRootFromSnapshot(baseAdapter.snapshot(rootNode));
+    const currentCanonical = canonicalRootSnapshot(rootNode, baseAdapter);
     if (!treesDeepEqual(currentCanonical, targetCanonical)) {
       return runL3Path(host, cls.newHtml, writeOptions, {
         reason: 'keyed-terminal-tree-mismatch',
@@ -2045,7 +2144,7 @@ export function createFragmentPipeline(options = {}) {
 
   function executeMarkupImmediate(host, cls, writeOptions, oldHtml) {
     if (cls.action === 'noop') {
-      const curCanonical = toCanonicalRootFromSnapshot(baseAdapter.snapshot(host.rootNode));
+      const curCanonical = canonicalRootSnapshot(host.rootNode, baseAdapter);
       let targetCanonical = curCanonical;
       if (cls.newHtml !== host.lastCommittedHtml) {
         const targetParsed = parseHtmlTracked(cls.newHtml, host);
@@ -2068,16 +2167,23 @@ export function createFragmentPipeline(options = {}) {
       }, host._decisionPlanStart);
     }
     if (cls.action === 'patch-slots') {
-      if (detectDataKeyChange(host, cls)) {
+      if (detectItemKeyChange(host, cls, oldHtml, cls.newHtml)) {
         const keyed = tryPlanFragmentItemKeyed(host, cls.newHtml, writeOptions, oldHtml);
-        if (keyed) return executeKeyedReconcile(host, keyed, writeOptions, oldHtml);
+        if (keyed) {
+          const kd = executeKeyedReconcile(host, keyed, writeOptions, oldHtml);
+          // Only accept keyed result; if executeKeyedReconcile fell back internally it already reports 'l3'.
+          return kd;
+        }
+        // NEVER fall through to positional applyClassifiedPatchSlots when key identity changed:
+        // use live-DOM reconcile or honest L3 full rebuild.
+        return executeReconcileOrL3ForMarkup(host, cls.newHtml, writeOptions, 'key-identity-change-fell-back-from-patch-slots');
       }
       const d = applyClassifiedPatchSlots(host, cls, writeOptions);
       if (typeof writeOptions.onClassified === 'function') callSafe(writeOptions.onClassified, [cls, d]);
       // Verify the applied slot patch actually converged DOM to target; if not, reconcile honestly.
       const targetParsed = parseHtmlTracked(cls.newHtml, host);
       const targetCanonical = toCanonicalRootFromParse(targetParsed);
-      const curCanonical = toCanonicalRootFromSnapshot(baseAdapter.snapshot(host.rootNode));
+      const curCanonical = canonicalRootSnapshot(host.rootNode, baseAdapter);
       if (!treesDeepEqual(curCanonical, targetCanonical)) {
         return executeReconcileOrL3ForMarkup(host, cls.newHtml, writeOptions, 'patch-slots-did-not-reach-target');
       }
