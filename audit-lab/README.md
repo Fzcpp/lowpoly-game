@@ -23,6 +23,9 @@ audit 项目的实验 / 数据看板：把 `audit/reports/**` 的静态审计与
 
 - `phases[].status` 的取值集合保持 `done` / `pending` 不变：实验原型或采样报告到位**不等于**统一硬门验收通过，因此 M0b / M1 在硬门全过前 `status` 仍为 `pending`，另外用可选字段 `evidenceStatus`（`"measured"` / `"partial"`）、`evidenceSummary` 与 `experimentIds` 表达证据进度。
 - 每项实验结构为 `{ id, phase?, name, status, summary, metrics, artifacts, caveats, artifactSources, images? }`；完整字段定义见 [`DATA-CONTRACT.md`](DATA-CONTRACT.md) §6。
+- **当前 `tower-base` 内已提交的 `data/report.json`（M38 已合入，merge `9d5137b`）实际内容**：
+  - `phases`：`M0a` `status: "done"`；`M0b` `status: "pending"` + `evidenceStatus: "measured"`（`experimentIds: ["m0b-runtime-sampling"]`）；`M1` `status: "pending"` + `evidenceStatus: "partial"`（`experimentIds: ["m1-batch-prototype", "m1-mountir-prototype"]`）；`M2`、`M3` `status: "pending"`。
+  - `experiments`（3 条）：`m0b-runtime-sampling`（`prototype-measured`，步骤通过 **33/33**、DOM 写调用 **19154** 次 / 实际变更 **2699** 次，注明 L1/L2/L3 为【估算】、未测计时硬门）；`m1-batch-prototype`（`prototype-measured`，draw 6/6、K=200 均摊 0.1060/0.1150ms、`paintDiffRatio` 0.0185%，明确非完整 M1 验收并附 PNG）；`m1-mountir-prototype`（`pending`，缺少 `reports/mountir/mountir-results.json`，未运行/待实测）。顶层 `m0b` 节点含 `source`/`raw`/`games`/`aggregate`/`caveats`。
 
 ## 命令
 
@@ -56,7 +59,7 @@ npm test
 ### build 做了什么
 
 - 要求 `data/report.json` 存在，否则失败并提示先运行 `npm run refresh`。
-- 清空重建 `site/`；复制 `index.html`、`app.css`、`app.js`、`cover.js`、`cover.svg`（当前 M18 阶段尚无 `index.html` / `app.css` / `app.js`，按约定跳过并 warn，M19 UI 落地后自然齐全）。
+- 清空重建 `site/`；复制 `index.html`、`app.css`、`app.js`、`cover.js`、`cover.svg`（UI 三件套已由 M30 落地入库，正常全部复制；仅缺失时按规则跳过并 warn）。
 - 递归复制 `data/` 到 `site/data/`（含 `data/raw/` 下任意深度子目录的 MD/JSON 与 PNG/JPG，保留相对路径），并校验 `report.json` 中所有 raw 指针（`m0a.raw`、`m0b.raw`/`source`/`games`、`experiments[].artifacts`/`artifactSources`/`images` 等 `data/raw/...?v=<sha10>`）在 `site/` 下真实存在。
 - 若 `site/index.html` 存在，按内容 sha256 前 10 位重写其中 `app.css` / `app.js` / `cover.js` 的 `?v=` 查询串（与 switch-lab 相同）。
 - 打印摘要：游戏数、模板组、赋值点、report 大小。
@@ -70,7 +73,7 @@ npm test
 
 ## 私有仓状态
 
-audit-lab 目前是私有实验仓，**暂未登记进 lowpoly-game 总站**：不写根仓 `.gitmodules`、不创建 `games/audit-lab` gitlink、不登记 hub 页面、不 push 到 GitHub。`lowpoly.json` 已按 `docs/lowpoly.schema.json` 备好元数据（`id: audit-lab`、`order: 91`、`status: wip`），待用户明确点名发布后再接入总站并镜像 `Fzcpp/audit-lab`。
+audit-lab 是 GitHub 私有实验仓 **`Fzcpp/audit-lab`**（private，`main`），远端已确认推送至 `81ea63d`（M30 UI；M38 及后续镜像同步由 Chief 按双 `.git` 轨执行，worker 不直接 push），但**暂未登记进 `lowpoly-game` 总站**：不写根仓 `.gitmodules`、不创建 `games/audit-lab` gitlink（外层 Tower `tower-base-20261224` 只把 `audit-lab/**` 当 mode `100644` 普通文件跟踪，严禁 `160000` gitlink）、不登记 hub 页面、不 push 根仓 `main`、不触发 Pages CI。`lowpoly.json` 已按 `docs/lowpoly.schema.json` 备好元数据（`id: audit-lab`、`order: 91`、`status: wip`），只有用户以后明确点名发布时才另行评估接入总站。
 
 ## 目录结构
 
@@ -92,6 +95,67 @@ audit-lab/
 └─ site/                 构建产物（.gitignore 忽略，不提交）
 ```
 
-## 看板 UI（M19）
+## 看板 UI（M30 已上线说明与数据展示边界）
 
-`index.html` / `app.css` / `app.js` 由后续 M19 基于真实 `data/report.json` 实现，本阶段刻意不创建。视觉沿用 switch-lab 的深色街机主题色（`--bg:#0b0f14`、`--panel:#111a24`、`--line:#22303d`、`--accent:#35e0ff`、`--accent-2:#b18cff`），全中文、不引外部字体与框架；数据入口固定为同目录 `data/report.json`，raw 链接取自 `m0a.raw` 相对指针。
+> 注：早期文档里的「UI 由 M19 实现、本阶段刻意不创建」是 M18 骨架期旧计划；实际 UI 由 **M30** 完成并已合并进本地 `tower-base-20261224`、推送至 `Fzcpp/audit-lab`（`81ea63d`）。`index.html` / `app.css` / `app.js` 均已真实落盘。
+
+视觉沿用 switch-lab 的深色街机主题色（`--bg:#0b0f14`、`--panel:#111a24`、`--line:#22303d`、`--accent:#35e0ff`、`--accent-2:#b18cff`），全中文、不引外部字体与框架；数据入口固定为同目录 `data/report.json`，raw 链接取自 `m0a.raw` 等 `data/raw/...?v=<sha10>` 相对指针。
+
+### 页面、hash 路由与功能（实读 `app.js` / `index.html` / `app.css` 核对）
+
+| 分区 | Hash 深链 | 已上线功能 |
+|---|---|---|
+| ① 阶段总览 | `#/overview`（空 hash、`#`、`#/` 时以 `history.replaceState` 归一到 `#/overview`） | **总览 KPI 卡片**（覆盖游戏数、源码模板组数、循环子模板数、innerHTML 非空静态还原数、最保守 Top-10 / Top-20、最保守 Top-50 与统一门判定）+ **Top-50 组数 ≤50 饱和警示横幅**（`#saturation-warning`）+ **M0a→M3 路线图阶段卡片**（读 `phases[].status`、`summary`、`gateTarget`、`metrics`、`gateSource`）+ **4 游戏矩阵表**（点击行进入对应游戏详情） |
+| ② M0a 模板审计 · 游戏详情 | `#/m0a`（默认首游戏）、`#/m0a/<game>`（`clash-royale` / `boxhead` / `brick-breaker` / `sheep-sheep`；未知游戏 ID 给出提示并回退展示首游戏） | **三口径 × 三权重覆盖率矩阵**（`templateSourceId` / `componentShapeKey` / `tagShapeKey` × `estimated` / `occurrence` / `lowerBound`，含 Top-50 饱和标记与非饱和集中度说明）；**Top 源码模板表筛选**（关键词包含过滤 `templateSourceId` / 文件路径、「仅伪元素非空」「仅槽位非空（slotTotal>0）」复选框、显示 x/y 条计数）；点击行或按 Enter/Space 打开**模板详情抽屉**（`#template-drawer`：槽位 T/A/C/S/F、外部依赖、伪元素、loopBound 依据、形态签名等完整字段）；**组件形态对照** `componentShapes` 表。宽表放在 `.table-wrap` 内局部横向滚动，不撑破页面 |
+| 模板详情深链 | `#/template/<gameId>/<encodedId>`（`<encodedId>` 为 `encodeURIComponent(templateSourceId)`，如 `src%2Fmain.ts%3A363%3A10`） | 直达对应游戏详情并展开该模板详情卡片、滚动到抽屉位置；若该 ID 不在 `topTemplates`（受 `topListLimit=30` 截断）内，明确提示未找到并指引看原始 `m0a-results.json` |
+| ③ 原始报告与门禁口径 | `#/raw` | 展示 `source` 来源哈希与 `m0aSchema`、`methodology` 折叠详情与 `limitations`、统一门规则说明；原始 JSON/MD 文件链接（带 `?v=` 内容哈希）+ **`M0A-REPORT.md` 内嵌纯文本预览**（按需 fetch、可展开/收起）；底部显示 `experiments` 条目数 |
+
+### 交互、嵌入与移动端行为
+
+- **hash 深链与前进/后退**：路由由 `location.hash` + `hashchange` 驱动，点击导航、打开模板详情与浏览器前进/后退一致恢复视图；同游戏内切换模板详情保持筛选状态（筛选条件存于内存 `state.filters`，不写入 hash）。
+- **`#exit-btn` 退出契约**：顶栏「返回游戏厅」按钮（`id="exit-btn"`）发送 `window.parent.postMessage({ type: 'lowpoly:exit' }, '*')`，由外层 iframe 宿主关闭游戏页；不直接改 `window.top.location`。
+- **加载失败与重试**：`fetch('data/report.json', { cache: 'no-cache' })` 失败时展示中文错误框与 **`#retry-btn`（「重试读取 data/report.json」）**按钮，点击重新请求；`#/raw` 的内嵌 Markdown 拉取失败也有明确错误提示。
+- **移动端自适应（<760px）**：`app.css` 在 `@media (max-width: 1080px)` 与 **`@media (max-width: 760px)`** 下把布局切为窄屏单栏、缩小内边距并限制 `max-width:100%` 与 `.table-wrap` 内部横滚。reviewer 在腾讯云 Linux Chromium 实测 **22/22 项检查全过**（含 hash 深链、前进后退、筛选与详情抽屉、`#exit-btn` postMessage、**375px 窄屏无横向溢出**、加载失败与重试），6 张桌面/移动截图人工看图确认排版无重叠；纯 Node `npm test` 在 M30 基线为 **28/28 绿**。
+
+### 当前 UI 展示范围与 M38 数据的边界（防误读）
+
+1. **当前 `app.js` 页面只把 M0a 明细渲染成专门视图**：总览 KPI、饱和警示、4 游戏矩阵、覆盖率矩阵、Top 模板与详情抽屉全部读自 `report.m0a`；M0b–M3 在总览仅以 `phases` 阶段卡片展示 `status`（`done`/`pending`）、`summary`、`gateTarget` 等文本——**M38 后卡片会显示 `pending` 状态（硬门未过）**，不会因为 `m0b` 或 `experiments` 有实测数据就自动变成 `done` 或渲染 M0b/M1 图表。
+2. **M38 收进 `m0b` / `experiments` / `data/raw/` 的数据不会自动出现新的 UI 页面**：当前 `#/raw` 只显示 `experiments` 条目数，不渲染 M0b 步骤表、L1/L2/L3 图或 M1 PNG 画廊，也不展示顶层 `report.m0b` 明细。并且总览的「当前未做 M0b 运行时实测」提示句是写死在 `app.js` 中的 M0a 静态口径说明——在 M38 数据合入后，阅读者应以 `experiments`/`m0b` 原始 JSON（以及 [11-EVIDENCE-LEDGER.md](../audit/docs/11-EVIDENCE-LEDGER.md) 证据账本）为准，多报告专属 UI 视图属于后续未实现的增强任务。
+3. 因此请区分三件事：**上游报告已产出**（`../audit/reports/m0b/` 与 `../audit/reports/m1/` 已存在）≠ **M38 收集器/预置 `data/` 已合入本地基线**（M38 已合入本地 `tower-base`，远端 `Fzcpp/audit-lab` 同步由 Chief 决定）≠ **看板前端已上线 M0b/M1 专属视图**（尚未实现）。M0b/M1 在统一硬门验收前一律不得宣称「M1 达标」。
+
+## 本地构建与 HTTP 预览 SOP（禁止 `file://` 双击）
+
+`app.js` 用 `fetch('data/report.json')` 拉数据，`#/raw` 内嵌预览也用 `fetch()` 拉 `data/raw/M0A-REPORT.md`；`file://` 协议下浏览器 CORS 限制会使 `fetch` 失败，双击 `site/index.html` 只会看到加载失败与重试按钮（点重试仍会失败）。
+
+正确流程（纯 Node + Python 内置静态服务器，无 npm install）：
+
+```bash
+cd audit-lab
+npm run refresh
+npm run build
+python -m http.server 8766 --bind 127.0.0.1 --directory site
+# 浏览器访问 http://127.0.0.1:8766/ （默认 #/overview）
+# 验证完在该终端按 Ctrl+C 停止服务
+```
+
+本机没有 `python` 命令时，可用 Node 内置 `http` 模块起一个只伺服 `site/` 的本地服务（仅绑 `127.0.0.1`）：
+
+```bash
+node -e '
+const http = require("http"), fs = require("fs"), path = require("path");
+const root = path.resolve("site");
+const mime = { ".html":"text/html; charset=utf-8", ".css":"text/css; charset=utf-8", ".js":"text/javascript; charset=utf-8", ".json":"application/json; charset=utf-8", ".svg":"image/svg+xml", ".png":"image/png", ".md":"text/markdown; charset=utf-8" };
+http.createServer((req, res) => {
+  const u = decodeURIComponent((req.url || "/").split("?")[0]);
+  const p = path.resolve(root, "." + (u === "/" ? "/index.html" : u));
+  if (!p.startsWith(root)) { res.writeHead(403); return res.end(); }
+  fs.readFile(p, (err, data) => {
+    if (err) { res.writeHead(404); return res.end("404"); }
+    res.writeHead(200, { "Content-Type": mime[path.extname(p)] || "application/octet-stream" });
+    res.end(data);
+  });
+}).listen(8766, "127.0.0.1", () => console.log("http://127.0.0.1:8766/"));
+'
+```
+
+自检重试交互时只改 `site/` 产物（例如临时把 `site/data/report.json` 改名再改回），**不要动入库的 `data/report.json`**；改完务必 `git status --short` 确认 `data/` 无意外改动。
