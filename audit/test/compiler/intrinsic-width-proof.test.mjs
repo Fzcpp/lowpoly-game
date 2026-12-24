@@ -34,6 +34,7 @@ import { SHORTHAND_CHILDREN_MAP as PROVER_SHORTHAND_CHILDREN_MAP, parseDeclarati
 import { parseSelector } from '../../tools/css-state-compiler/selector-ast.mjs';
 import { INTRINSIC_WIDTH_PROOF_VERSION as PROVER_VERSION } from '../../tools/compiler/intrinsic-width-proof.mjs';
 import { compileM0aReportToAir1 as compileM0aR4 } from '../../tools/compiler/from-m0a.mjs';
+import { createLk2Session, createLk2SessionFromWasm } from '../../src/lk2/session.mjs';
 import {
   createElement,
   appendChild,
@@ -2558,9 +2559,7 @@ test('R5 review P1-3 reproductions: shared monotonic localOrder across multiple 
     assert.equal(openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1, 0);
   }
 
-  // Reverse positions variant: style='width: 150px; direction: rtl' vs attrs.style='direction: ltr; display: block':
-  // Here attrs.style is overlaid later and has direction:ltr, so direction resolves to ltr, and width:150px fixed ->
-  // unless target is flex/abs — set parent width to fixed 400px so box width is fixed 150px -> true!
+  // Per Hard Invariant 3 (R6/R7 supervisor rule): conflicting multi-source `style` values are NEVER overlaid — they return false:
   {
     const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
       nodes: [
@@ -2568,8 +2567,11 @@ test('R5 review P1-3 reproductions: shared monotonic localOrder across multiple 
         { tag: 'div', parentLocalIndex: 0, style: 'width: 150px; direction: rtl', attrs: { style: 'direction: ltr; display: block' } },
       ],
     });
-    assert.equal(r.proven, true, `later overlaid attrs.style direction:ltr (position 0 in its string) must beat earlier style direction:rtl: ${JSON.stringify(r)}`);
+    assert.equal(r.proven, false);
+    assert.equal(r.reasonCode, 'attribute-source-conflict');
   }
+  // Single source internal declaration order monotonicity (direction:rtl; direction:ltr in same style string -> ltr wins -> true):
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; direction: rtl; direction: ltr' }, null).proven, true);
 
   // flex-shrink cross-source order reproduction: node.style flex-shrink:0 (last token) + attrs.style flex-shrink:1 -> false:
   {
@@ -2733,3 +2735,640 @@ test('Multi-source conflict fuzz: >= 2500 random class/style/dir source conflict
   void conflictIterations;
   console.log(`    [R5 conflict fuzz] iterations=2500, oracle-risky combinations verified proven:false=${checkedConflictsWithDirOrWidth}, remaining proven:true=${provenTrueCount} (all oracle-safe), false positives=0`);
 });
+
+test('R6 review P1-1 reproductions: non-target ancestor r2 has NO attribute-subset whitelist exemption', () => {
+  // Exact review ctxA: body .p { flex-direction: row }:
+  const ctxA = {
+    nodes: [
+      { tag: 'div', parentLocalIndex: null, staticClasses: 'p' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'score' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'sib' },
+    ],
+    rules: [
+      { selector: '.p', declarations: 'display: flex; flex-direction: column; width: 400px' },
+      { selector: '.score', declarations: 'display: block; width: 150px; min-width: 0px' },
+      { selector: '.sib', declarations: 'flex: 0 0 auto; width: auto' },
+      { selector: 'body .p', declarations: 'flex-direction: row' },
+    ],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctxA).proven, false, 'P1-1 ctxA body .p flex-direction:row must be false');
+
+  // Exact review ctxB: body .grid { grid-auto-columns: auto }:
+  const ctxB = {
+    nodes: [
+      { tag: 'div', parentLocalIndex: null, staticClasses: 'outer' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'grid' },
+      { tag: 'div', parentLocalIndex: 1, staticClasses: 'score' },
+    ],
+    rules: [
+      { selector: '.outer', declarations: 'display: block; width: 800px' },
+      { selector: '.grid', declarations: 'display: grid; width: 400px; grid-template-columns: 100px; grid-auto-columns: 100px' },
+      { selector: '.score', declarations: 'grid-column-start: 2; width: 100%; min-width: 0px; display: block' },
+      { selector: 'body .grid', declarations: 'grid-auto-columns: auto' },
+    ],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 2 }, ctxB).proven, false, 'P1-1 ctxB body .grid grid-auto-columns:auto must be false');
+
+  // Other cross-entity properties on non-target ancestors via host rules: transform, container-type, writing-mode, grid-column-start, display:contents:
+  for (const decl of ['transform: translateZ(0)', 'container-type: inline-size', 'writing-mode: vertical-rl', 'grid-column-start: 3', 'order: 2']) {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+      nodes: [
+        { tag: 'div', parentLocalIndex: null, staticClasses: 'p', style: 'display: block; width: 400px' },
+        { tag: 'div', parentLocalIndex: 0, staticClasses: 'score', style: 'display: block; width: 150px' },
+      ],
+      rules: [{ selector: 'body .p', declarations: decl }],
+    });
+    assert.equal(r.proven, false, 'host rule on non-target ancestor with "' + decl + '" must not be exempted');
+  }
+
+  // Pure single fixed px width rule on non-target ancestor IS exempt (extremely narrow whitelist):
+  {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+      nodes: [
+        { tag: 'div', parentLocalIndex: null, staticClasses: 'p', style: 'display: block; width: 400px' },
+        { tag: 'div', parentLocalIndex: 0, staticClasses: 'score', style: 'display: block; width: 150px' },
+      ],
+      rules: [{ selector: 'body .p', declarations: 'width: 120px' }],
+    });
+    assert.equal(r.proven, true, 'pure single width:120px rule on ancestor cannot change child fixed width');
+  }
+
+  // Strict AIR1 end-to-end bit0 = 0 for ctxA and ctxB:
+  for (const [i, ctx, owner] of [[0, ctxA, 1], [1, ctxB, 2]]) {
+    const ab = compileAir1Package({
+      intrinsicWidthProof: 'strict',
+      styleRules: ctx.rules,
+      templates: [{ templateSourceId: 'ui/r6-a-b-' + i, nodes: ctx.nodes, slots: [{ name: 's', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: owner, intrinsicWidthIsolation: true }] }],
+    });
+    assert.equal(openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1, 0);
+  }
+});
+
+test('R6 review P1-2 reproductions: template root prevSiblings never fabricated as [] even when hostAnc is provided', () => {
+  // Exact review ctx: ancestors:[{tag:'body'}] + .sib + .hud .score:
+  const ctx = {
+    ancestors: [{ tag: 'body' }],
+    nodes: [
+      { tag: 'div', parentLocalIndex: null, staticClasses: 'hud' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'score' },
+    ],
+    rules: [
+      { selector: '.hud', declarations: 'display: block; width: 400px' },
+      { selector: '.score', declarations: 'display: block; width: 150px' },
+      { selector: '.sib + .hud .score', declarations: 'display: inline-block; width: auto' },
+    ],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctx).proven, false);
+  {
+    const ab = compileAir1Package({
+      intrinsicWidthProof: 'strict',
+      styleContext: { ancestors: ctx.ancestors },
+      styleRules: ctx.rules,
+      templates: [{ templateSourceId: 'ui/r6-p12', nodes: ctx.nodes, slots: [{ name: 's', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: 1, intrinsicWidthIsolation: true }] }],
+    });
+    assert.equal(openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1, 0);
+  }
+
+  // ~ general sibling combinator and + applied on target template root itself / on chain ancestors:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    ...ctx,
+    rules: [ctx.rules[0], ctx.rules[1], { selector: '.sib ~ .hud .score', declarations: 'display: inline-block; width: auto' }],
+  }).proven, false);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 0 }, {
+    ...ctx,
+    rules: [{ selector: '.sib + .hud', declarations: 'width: auto; display: inline-block' }],
+  }).proven, false);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 0 }, {
+    ...ctx,
+    rules: [{ selector: '.sib + .hud', declarations: 'width: auto' }],
+  }).proven, false);
+
+  // Positive: explicit external prevSiblings: [] on the template root (caller explicitly asserts NO preceding siblings) makes .sib + .hud known false -> true!
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 0, prevSiblings: [] }, {
+    ...ctx,
+    rules: [{ selector: '.hud', declarations: 'display: block; width: 150px' }, { selector: '.sib + .hud', declarations: 'width: auto' }],
+  }).proven, true);
+});
+
+test('R6 review P1-3 reproductions: style/class/id/dir multi-source conflicts rejected in place (never overlaid); context entity conflicts blocked', () => {
+  // (a1) Exact review:
+  const a1 = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    nodes: [
+      { tag: 'div', parentLocalIndex: null, style: 'display:block; width:800px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'display: inline-block', attrs: { style: 'width: 150px' } },
+    ],
+  });
+  assert.equal(a1.proven, false);
+  assert.equal(a1.reasonCode, 'attribute-source-conflict');
+
+  // (a2) Exact review:
+  const a2 = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    nodes: [
+      { tag: 'div', parentLocalIndex: null, style: 'display:flex; width:200px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'flex-basis: 150px', attrs: { style: 'flex-shrink: 0; min-width: 0px' } },
+      { tag: 'div', parentLocalIndex: 0, style: 'flex: 0 0 auto' },
+    ],
+  });
+  assert.equal(a2.proven, false);
+  assert.equal(a2.reasonCode, 'attribute-source-conflict');
+
+  // (b) Exact review id conflict:
+  const b1 = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    nodes: [
+      { tag: 'div', parentLocalIndex: null, staticClasses: 'root' },
+      { tag: 'div', parentLocalIndex: 0, id: 'fixedId', attrs: { id: 'autoId' }, staticClasses: 'score' },
+    ],
+    rules: [
+      { selector: '.root', declarations: 'display:block; width:800px' },
+      { selector: '.score', declarations: 'display:block; width:150px' },
+      { selector: '#autoId', declarations: 'display:inline-block; width:auto' },
+    ],
+  });
+  assert.equal(b1.proven, false);
+  assert.equal(b1.reasonCode, 'attribute-source-conflict');
+
+  // (c) Exact review prev-sibling class conflict:
+  const c1 = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 2 }, {
+    nodes: [
+      { tag: 'div', parentLocalIndex: null, staticClasses: 'root' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'a', attrs: { class: 'b' } },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'score' },
+    ],
+    rules: [
+      { selector: '.root', declarations: 'display:block; width:800px' },
+      { selector: '.a', declarations: 'display:block; width:50px' },
+      { selector: '.score', declarations: 'display:block; width:150px' },
+      { selector: '.b + .score', declarations: 'display:inline-block; width:auto' },
+    ],
+  });
+  assert.equal(c1.proven, false, 'prev sibling class conflict with .b + .score must be proven:false');
+
+  // Strict AIR1 bit0 = 0 for at least 5 R6 groups (ctxA, ctxB, P1-2 ctx, a1, a2, b1, c1 — verify 7!):
+  const groups = [
+    { nodes: [{ tag: 'div', staticClasses: 'p', style: 'display:flex;flex-direction:column;width:400px' }, { tag: 'div', parentLocalIndex: 0, staticClasses: 'score', style: 'width:150px;min-width:0px;display:block' }], rules: [{ selector: 'body .p', declarations: 'flex-direction: row' }], owner: 1 },
+    { nodes: [{ tag: 'div', style: 'display:grid;width:400px;grid-template-columns:100px' }, { tag: 'div', parentLocalIndex: 0, style: 'grid-column-start:2;width:100%;min-width:0px;display:block' }], rules: [{ selector: 'body div', declarations: 'grid-auto-columns: auto' }], owner: 1 },
+    { nodes: [{ tag: 'div', style: 'display:block; width:800px' }, { tag: 'div', parentLocalIndex: 0, style: 'display: inline-block', attrs: { style: 'width: 150px' } }], rules: [], owner: 1 },
+    { nodes: [{ tag: 'div', style: 'display:flex; width:200px' }, { tag: 'div', parentLocalIndex: 0, style: 'flex-basis: 150px', attrs: { style: 'flex-shrink: 0; min-width: 0px' } }], rules: [], owner: 1 },
+    { nodes: [{ tag: 'div' }, { tag: 'div', parentLocalIndex: 0, id: 'fixedId', attrs: { id: 'autoId' }, style: 'width:150px' }], rules: [{ selector: '#autoId', declarations: 'width:auto; display:inline-block' }], owner: 1 },
+    { nodes: [{ tag: 'div' }, { tag: 'div', parentLocalIndex: 0, staticClasses: 'a', attrs: { class: 'b' } }, { tag: 'div', parentLocalIndex: 0, style: 'width:150px' }], rules: [{ selector: '.b + div', declarations: 'width:auto; display:inline-block' }], owner: 2 },
+    { nodes: [{ tag: 'div', attrs: { dir: 'ltr' }, dir: 'rtl', style: 'width:150px' }], rules: [], owner: 0 },
+  ];
+  for (let i = 0; i < groups.length; i += 1) {
+    const g = groups[i];
+    const ab = compileAir1Package({
+      intrinsicWidthProof: 'strict',
+      styleRules: g.rules,
+      templates: [{ templateSourceId: 'ui/r6-strict-' + i, nodes: g.nodes, slots: [{ name: 's', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: g.owner, intrinsicWidthIsolation: true }] }],
+    });
+    assert.equal(openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1, 0, 'strict group #' + i + ' bit0 must be 0');
+  }
+});
+
+test('R7 hard invariants: single-source and semantically-consistent positive cases do not collapse', () => {
+  // 1) Pure node.style fixed px block:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', style: 'width: 150px; display: block' } }, null).proven, true);
+  // Only attrs.style fixed px block:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', attrs: { style: 'width: 150px; display: block' } } }, null).proven, true);
+  // 2) Only staticClasses: 'score' + rule .score { display:block; width:150px }:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', staticClasses: 'score' } }, { rules: [{ selector: '.score', declarations: 'display: block; width: 150px' }] }).proven, true);
+  // 3) Consistent multi-source class + consistent semantically-equivalent multi-source style (different order/formatting):
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: {
+    tag: 'div',
+    staticClasses: 'score',
+    attrs: { class: 'score', style: 'display: block; width: 150px' },
+    style: 'width:150px; display:block',
+  } }, {
+    rules: [{ selector: '.score', declarations: 'box-sizing: content-box' }],
+  }).proven, true, 'semantically equivalent style declarations in different source fields/order are NOT a conflict');
+
+  // 4) flex-direction:column parent + flex:0 0 150px; min-width:0 + explicit width:150px with body pure width:1200px rule and hostAnc:
+  {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+      nodes: [
+        { tag: 'div', parentLocalIndex: null, style: 'display: flex; flex-direction: column; width: 400px' },
+        { tag: 'div', parentLocalIndex: 0, style: 'flex: 0 0 150px; min-width: 0px; width: 150px' },
+      ],
+      ancestors: [{ tag: 'body', style: 'width: 1200px' }],
+      rules: [{ selector: 'body', declarations: 'width: 1200px' }],
+    });
+    assert.equal(r.proven, true, 'body { width:1200px } pure-px exemption on host ancestor chain must not trigger r2 false block: ' + JSON.stringify(r));
+  }
+
+  // Also flex: 0 0 150px with flex-basis horizontal when flex-direction: row and host ancestors given:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    nodes: [
+      { tag: 'div', parentLocalIndex: null, style: 'display: flex; flex-direction: row; width: 400px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'flex: 0 0 150px; min-width: 0px' },
+    ],
+    ancestors: [{ tag: 'body', style: 'width: 1200px' }],
+  }).proven, true);
+
+  // dir conflict still rejected; class conflict still rejected on target even without rules:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', staticClasses: 'score', attrs: { class: 'other' }, style: 'width:150px' } }, null).proven, false);
+});
+
+test('R7 mixed fuzz (>= 10,000 cases, DOM-consistent + multi-source conflicts) with 0 oracle false positives and LK2 wasm check of >=500 proven:true samples', async () => {
+  let baselineWasmPath = null;
+  const envRoot = process.env.AUDIT_TYPORA_ROOT || path.resolve(AUDIT_DIR, '..', 'typora-wt-audit');
+  const candidates = [
+    path.join(envRoot, 'layout-kernel', 'dist', 'layout_kernel.wasm'),
+    path.join(AUDIT_DIR, '..', 'typora-wt-audit', 'layout-kernel', 'dist', 'layout_kernel.wasm'),
+    'D:/Projects2027/lowpoly-game/typora-wt-audit/layout-kernel/dist/layout_kernel.wasm',
+  ];
+  for (const c of candidates) {
+    try { if (fs.existsSync(c)) { baselineWasmPath = c; break; } } catch {}
+  }
+  let wasmModule = null;
+  if (baselineWasmPath) {
+    wasmModule = await WebAssembly.compile(fs.readFileSync(baselineWasmPath));
+  }
+  void createLk2SessionFromWasm;
+
+  const rng = createRng(902107);
+  const classesPool = ['score', 'panel', 'p', 'grid', 'sib', 'item', 'btn'];
+  const containerDecls = [
+    'display: block; width: 400px', 'display: flex; width: 400px; flex-direction: row', 'display: flex; flex-direction: column; width: 400px',
+    'display: grid; width: 400px; grid-template-columns: 120px 160px; grid-auto-columns: 100px',
+    'display: block; width: 400px; transform: translateZ(0)', 'display: block; width: 400px; container-type: inline-size',
+  ];
+  const hostRules = [
+    { selector: 'body .p', declarations: 'flex-direction: row' },
+    { selector: 'body .grid', declarations: 'grid-auto-columns: auto' },
+    { selector: '.sib + .hud .score', declarations: 'display: inline-block; width: auto' },
+    { selector: '.sib ~ .hud .score', declarations: 'display: inline-block; width: auto' },
+    { selector: '.sib + .score', declarations: 'width: auto; display: inline-block' },
+    { selector: 'body .p', declarations: 'display: contents' },
+    { selector: '.score', declarations: 'width: 150px' },
+    { selector: '.score', declarations: 'flex-shrink: 1; width: 150px' },
+    { selector: 'body .score', declarations: 'flex-basis: auto' },
+    { selector: '.grid > .score', declarations: 'grid-column-start: 3' },
+    { selector: '.score', declarations: 'order: 2' },
+    { selector: '.p', declarations: 'transform: scale(1.2)' },
+    { selector: 'body', declarations: 'width: 1200px' },
+    { selector: '.b + .score', declarations: 'display: inline-block; width: auto' },
+    { selector: '#idB', declarations: 'display: inline-block; width: auto' },
+    { selector: '.score[dir="rtl"]', declarations: 'width: auto' },
+  ];
+
+  // Build a single-value resolved DOM (interpretation) from nodes by picking per-conflict-node source choice:
+  function buildInterpretationNodes(origNodes, choices, hostAnc) {
+    const out = [];
+    for (let i = 0; i < origNodes.length; i += 1) {
+      const n = origNodes[i];
+      const ch = choices[i] || 0;
+      const c = { tag: n.tag, parentLocalIndex: n.parentLocalIndex };
+      // class choice: 0 = staticClasses, 1 = attrs.class (when present):
+      if (ch === 1 && n.attrs && n.attrs.class) c.staticClasses = n.attrs.class;
+      else if (n.staticClasses) c.staticClasses = n.staticClasses;
+      else if (n.attrs && n.attrs.class) c.staticClasses = n.attrs.class;
+      // style choice: 0 = node.style, 1 = attrs.style:
+      if (ch === 1 && n.attrs && n.attrs.style) c.style = n.attrs.style;
+      else if (n.style) c.style = n.style;
+      else if (n.attrs && n.attrs.style) c.style = n.attrs.style;
+      if (n.id || (n.attrs && n.attrs.id)) {
+        c.id = (ch === 1 && n.attrs && n.attrs.id) ? n.attrs.id : (n.id || (n.attrs && n.attrs.id));
+      }
+      if (n.dir || (n.attrs && n.attrs.dir)) {
+        c.dir = (ch === 1 && n.attrs && n.attrs.dir) ? n.attrs.dir : (n.dir || (n.attrs && n.attrs.dir));
+      }
+      out.push(c);
+    }
+    void hostAnc;
+    return out;
+  }
+
+  function computeInterpretationUnsafe(interpretNodes, targetIdx, rules, hostAnc) {
+    // Build real mini-DOM tree and evaluate rules with M66 mini-dom brute-force oracle:
+    const domEls = [];
+    for (let i = 0; i < interpretNodes.length; i += 1) {
+      const n = interpretNodes[i];
+      const attrs = {};
+      if (n.staticClasses) attrs.class = n.staticClasses;
+      if (n.style) attrs.style = n.style;
+      if (n.id) attrs.id = n.id;
+      if (n.dir) attrs.dir = n.dir;
+      const classes = (n.staticClasses || '').split(/\s+/).filter(Boolean);
+      const parentEl = n.parentLocalIndex !== null && n.parentLocalIndex !== undefined ? domEls[n.parentLocalIndex] : null;
+      domEls[i] = createElement(n.tag, { classes, attrs, text: 'txt' }, parentEl);
+      // mini-dom createElement sets parent link; also ensure parent.children includes it for prevSiblings/:nth-child:
+      if (parentEl && !parentEl.children.includes(domEls[i])) parentEl.children.push(domEls[i]);
+    }
+    // Sibling pointers for mini-dom oracle (prevElementSiblings reads node.parent.children):
+    const targetNode = interpretNodes[targetIdx];
+
+    // Walk chain from root-most to target computing direction inheritance:
+    const chain = [];
+    let curP = targetNode.parentLocalIndex;
+    const ancIndices = [];
+    while (curP !== null && curP !== undefined) { ancIndices.unshift(curP); curP = interpretNodes[curP].parentLocalIndex; }
+
+    // Compute resolved computed style for each node via oracle matching + simple rule cascade (specificity + order + !important):
+    function computeForNode(idx, inheritedDir, inheritedDisplayFlexDir) {
+      const el = domEls[idx];
+      let w = { val: 'auto', spec: [0, 0, 0], imp: false, ord: -1 };
+      let d = { val: null, spec: [0, 0, 0], imp: false, ord: -1 };
+      let fd = { val: null, spec: [0, 0, 0], imp: false, ord: -1 };
+      let dirC = { val: null, spec: [0, 0, 0], imp: false, ord: -1 };
+      let fs = { val: '1', spec: [0, 0, 0], imp: false, ord: -1 };
+      const beats = (c, cur) => {
+        if (c.imp !== cur.imp) return c.imp;
+        if (c.spec[0] !== cur.spec[0]) return c.spec[0] > cur.spec[0];
+        if (c.spec[1] !== cur.spec[1]) return c.spec[1] > cur.spec[1];
+        if (c.spec[2] !== cur.spec[2]) return c.spec[2] > cur.spec[2];
+        return c.ord >= cur.ord;
+      };
+      for (let ri = 0; ri < rules.length; ri += 1) {
+        const r = rules[ri];
+        // Include external host parent 'body' matching for selectors starting with 'body':
+        let matches = false;
+        if (hostAnc && r.selector.startsWith('body ')) {
+          const subSel = r.selector.slice(5);
+          try { matches = oracleMatchesSelectorList(el, subSel); } catch { matches = false; }
+        } else if (!hostAnc && r.selector.startsWith('body ')) {
+          // Unknown host body: treat as POSSIBLY matching for conservative oracle flagging:
+          const subSel = r.selector.slice(5);
+          try { matches = oracleMatchesSelectorList(el, subSel); } catch { matches = false; }
+        } else {
+          try { matches = oracleMatchesSelectorList(el, r.selector); } catch { matches = false; }
+        }
+        if (!matches) continue;
+        // Specificity:
+        let spec = [0, 1, 0];
+        if (r.selector.includes('#')) spec = [1, 0, 0];
+        else if (r.selector.startsWith('body ')) spec = [0, 2, 1];
+        else if (r.selector === 'div' || r.selector === 'body') spec = [0, 0, 1];
+        for (const part of r.declarations.split(';')) {
+          const ci = part.indexOf(':');
+          if (ci <= 0) continue;
+          const prop = part.slice(0, ci).trim().toLowerCase();
+          const val = part.slice(ci + 1).trim().toLowerCase();
+          const cand = { val, spec, imp: false, ord: ri };
+          if (prop === 'width' && beats(cand, w)) w = cand;
+          if (prop === 'display' && beats(cand, d)) d = cand;
+          if (prop === 'direction' && beats(cand, dirC)) dirC = cand;
+          if (prop === 'flex-direction' && beats(cand, fd)) fd = cand;
+          if (prop === 'flex-shrink' && beats(cand, fs)) fs = cand;
+        if (prop === 'flex' && beats(cand, fs)) {
+          const toks = val.split(/\s+/);
+          if (toks.length >= 2) fs = { val: toks[1], spec: [1, 0, 0], imp: false, ord: 10000 };
+        }
+          if (prop === 'flex' && beats(cand, fs)) {
+            const toks = val.split(/\s+/);
+            if (toks.length >= 2) fs = { val: toks[1], spec, imp: false, ord: ri };
+          }
+        }
+      }
+      for (const part of (interpretNodes[idx].style || '').split(';')) {
+        const ci = part.indexOf(':');
+        if (ci <= 0) continue;
+        const prop = part.slice(0, ci).trim().toLowerCase();
+        const val = part.slice(ci + 1).trim().toLowerCase();
+        const cand = { val, spec: [1, 0, 0], imp: false, ord: 10000 };
+        if (prop === 'width' && beats(cand, w)) w = cand;
+        if (prop === 'display' && beats(cand, d)) d = cand;
+        if (prop === 'direction' && beats(cand, dirC)) dirC = cand;
+        if (prop === 'flex-direction' && beats(cand, fd)) fd = cand;
+        if (prop === 'flex-shrink' && beats(cand, fs)) fs = cand;
+        if (prop === 'flex' && beats(cand, fs)) {
+          const toks = val.split(/\s+/);
+          if (toks.length >= 2) fs = { val: toks[1], spec: [1, 0, 0], imp: false, ord: 10000 };
+        }
+      }
+      const dirAttr = interpretNodes[idx].dir;
+      const dirVal = dirC.val || (dirAttr === 'rtl' || dirAttr === 'ltr' ? dirAttr : inheritedDir);
+      const dispVal = d.val || 'block';
+      const pFlexDir = inheritedDisplayFlexDir || 'row';
+      return { width: w.val, display: dispVal, direction: dirVal, flexDir: fd.val || pFlexDir, shrink: fs.val };
+    }
+
+    let inhDir = 'ltr';
+    const ancComputed = [];
+    for (const ai of ancIndices) {
+      const c = computeForNode(ai, inhDir, 'row');
+      inhDir = c.direction;
+      ancComputed.push({ ai, c });
+    }
+    const tComp = computeForNode(targetIdx, inhDir, 'row');
+    const tParentComp = ancComputed.length > 0 ? ancComputed[ancComputed.length - 1].c : { display: 'block', flexDir: 'row' };
+
+    // Oracle unsafe if direction is rtl or auto (L1 contract rejects rtl / dir auto unproven):
+    if (tComp.direction === 'rtl' || tComp.direction === 'auto') return 'direction=' + tComp.direction;
+    // Oracle unsafe if computed display inline or (inline-block AND width:auto not stretch-fixed):
+    if (tComp.display === 'inline') return 'display=inline';
+    const parentIsFlexOrGrid = (tParentComp.display === 'flex' || tParentComp.display === 'inline-flex' || tParentComp.display === 'grid' || tParentComp.display === 'inline-grid');
+    if (tComp.display === 'inline-block' && tComp.width === 'auto' && !parentIsFlexOrGrid) return 'inline-block width=auto (shrink-to-fit)';
+    // Oracle unsafe if flex item in horizontal row main axis with shrink != 0 and basis not locked:
+    if ((tParentComp.display === 'flex' || tParentComp.display === 'inline-flex') && tComp.shrink !== '0' && tComp.width !== '0px') {
+      // If tComp.flexBasis default auto and width 150px -> shrink:1 in row flex can squeeze item! (Only flag if parent flexDir is row:)
+      if (tParentComp.flexDir === 'row' || tParentComp.flexDir === 'row-reverse') {
+        return 'row-flex shrinkable (' + tComp.shrink + ')';
+      }
+    }
+    return null;
+  }
+
+  const N = 10500;
+  let domConsistentCount = 0;
+  let conflictGroupCount = 0;
+  let trueInConsistent = 0;
+  let trueInConflictGroupsChecked = 0;
+  let oracleFalsePositives = 0;
+  let lk2Checked = 0;
+  let lk2ChangedCount = 0;
+  let treeKeyCounter = 0;
+
+  const mkTextBundle = (chars) => {
+    const advances = new Array(chars).fill(10);
+    const text = 'x'.repeat(chars);
+    return {
+      text,
+      inline: [{ kind: 'text', width: chars * 10, ascent: 14, descent: 4, normalLineHeight: 20, trimWidth: chars * 10, strutAscent: 14, text, textOffset: 0, advances, lineAscent: 14, lineBoxHeight: 20, advanceOnly: false, naturalLineHeight: 20 }],
+      textMetrics: { width: chars * 10, ascent: 14, descent: 4, normalLineHeight: 20, xHeight: 7, strutAscent: 14, lineAscent: 14, lineBoxHeight: 20 },
+      fontMetrics: { ascent: 14, descent: 4, strutAscent: 14, normalLineHeight: 20, lineAscent: 14, lineBoxHeight: 20, primaryNormalLineHeight: 20, primaryLineAscent: 14 },
+      metricsRev: 1,
+    };
+  };
+
+  for (let iter = 0; iter < N; iter += 1) {
+    const isConsistent = iter % 2 === 0;
+    const nodes = [];
+    const depthCount = rng.int(2) + 2;
+    let prevParent = null;
+    for (let d = 0; d < depthCount; d += 1) {
+      const isLeaf = d === depthCount - 1;
+      const cls = isLeaf ? (rng.chance(0.75) ? 'score' : 'btn') : rng.pick(['p', 'grid', 'hud', 'outer', 'panel']);
+      const st = isLeaf
+        ? rng.pick(['display: block; width: 150px; min-width: 0px; flex-shrink: 0', 'flex: 0 0 150px; min-width: 0px', 'display: block; width: 100%; min-width: 0px'])
+        : rng.pick(containerDecls);
+      if (d > 0 && rng.chance(0.6)) {
+        nodes.push({ tag: 'div', parentLocalIndex: prevParent, staticClasses: rng.pick(['sib', 'a', 'b']), style: 'flex: 0 0 auto' });
+      }
+      nodes.push({ tag: 'div', parentLocalIndex: prevParent, staticClasses: cls, style: st });
+      prevParent = nodes.length - 1;
+    }
+    let targetIdx = nodes.length - 1;
+
+    const rules = [];
+    const ruleTargetCount = rng.chance(0.4) ? 0 : (rng.int(3) + 1);
+    for (let r = 0; r < ruleTargetCount; r += 1) rules.push({ ...rng.pick(hostRules) });
+    const hostAnc = rng.chance(0.5) ? [{ tag: 'body', style: 'width: 1200px' }] : undefined;
+
+    if (isConsistent) {
+      domConsistentCount += 1;
+    } else {
+      conflictGroupCount += 1;
+      const conflictKind = rng.pick(['class', 'style', 'id', 'dir']);
+      const victimIdx = rng.int(nodes.length);
+      const v = nodes[victimIdx];
+      if (conflictKind === 'class') v.attrs = { ...(v.attrs || {}), class: rng.pick(classesPool.filter((c) => c !== v.staticClasses)) };
+      else if (conflictKind === 'style') {
+        // Ensure attrs.style is different from node.style:
+        v.attrs = { ...(v.attrs || {}), style: v.style === 'display: inline-block' ? 'width: 150px' : 'display: inline-block' };
+      } else if (conflictKind === 'id') { v.id = 'idA'; v.attrs = { ...(v.attrs || {}), id: 'idB' }; }
+      else if (conflictKind === 'dir') { v.dir = 'ltr'; v.attrs = { ...(v.attrs || {}), dir: 'rtl' }; }
+    }
+
+    const ctx = { nodes, rules };
+    if (hostAnc) ctx.ancestors = hostAnc;
+    const res = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: targetIdx }, ctx, { viewportWidthPx: 1280 });
+
+    if (!res.proven) continue;
+
+    if (isConsistent) {
+      trueInConsistent += 1;
+      const unsafeReason = computeInterpretationUnsafe(nodes, targetIdx, rules, hostAnc);
+      if (unsafeReason) {
+        oracleFalsePositives += 1;
+        assert.fail('Mixed fuzz DOM-consistent false positive (' + unsafeReason + '): ' + res.reasonCode + ' nodes=' + JSON.stringify(nodes) + ' target=' + targetIdx + ' rules=' + JSON.stringify(rules) + ' hostAnc=' + JSON.stringify(hostAnc));
+      }
+    } else {
+      // Multi-source conflict group: enumerate reasonable interpretations (choice 0 and choice 1 for the conflict nodes):
+      // Find nodes that have source conflicts:
+      const conflictIndices = [];
+      for (let i = 0; i < nodes.length; i += 1) {
+        const n = nodes[i];
+        if ((n.attrs && n.attrs.class && n.attrs.class !== n.staticClasses)
+          || (n.attrs && n.attrs.style && n.attrs.style !== n.style)
+          || (n.id && n.attrs && n.attrs.id && n.id !== n.attrs.id)
+          || (n.dir && n.attrs && n.attrs.dir && n.dir !== n.attrs.dir)) conflictIndices.push(i);
+      }
+      const combos = [];
+      const count = conflictIndices.length;
+      if (count <= 4) {
+        for (let mask = 0; mask < (1 << count); mask += 1) {
+          const ch = new Array(nodes.length).fill(0);
+          for (let b = 0; b < count; b += 1) if (mask & (1 << b)) ch[conflictIndices[b]] = 1;
+          combos.push(ch);
+        }
+      } else {
+        combos.push(new Array(nodes.length).fill(0), new Array(nodes.length).fill(1));
+      }
+      for (const ch of combos) {
+        const interp = buildInterpretationNodes(nodes, ch, hostAnc);
+        const unsafeReason = computeInterpretationUnsafe(interp, targetIdx, rules, hostAnc);
+        if (unsafeReason) {
+          oracleFalsePositives += 1;
+          assert.fail('Mixed fuzz conflict-interpretation false positive (' + unsafeReason + '): prover reason=' + res.reasonCode + ' nodes=' + JSON.stringify(nodes) + ' target=' + targetIdx + ' rules=' + JSON.stringify(rules) + ' hostAnc=' + JSON.stringify(hostAnc));
+        }
+      }
+      trueInConflictGroupsChecked += 1;
+    }
+
+    // LK2 wasm layout width verification for >= 500 DOM-consistent proven:true samples:
+    if (wasmModule && isConsistent && lk2Checked < 600) {
+      const lk2Scenario = buildLk2ScenarioForSample(nodes, targetIdx, hostAnc, rules);
+      if (lk2Scenario) {
+        const runLk2 = async (advChars) => {
+          const sc = lk2Scenario(advChars);
+          const styles = new Map();
+          const texts = new Map([[1, mkTextBundle(0)]]);
+          const lk2Nodes = [];
+          for (const n of sc.nodes) {
+            styles.set(n.id, n.style);
+            let textId = 1;
+            if (n.hasText) { textId = 50 + n.id; texts.set(textId, mkTextBundle(advChars)); }
+            lk2Nodes.push({ id: n.id, parentId: n.parentId, order: n.order || 0, styleId: n.id, textRef: textId, tag: 'div' });
+          }
+          void treeKeyCounter;
+          const full = {
+            treeKey: 'ir:l2:0', viewport: { width: 1200, height: 900, dpr: 1 }, flags: 0x06,
+            styles: Array.from(styles, ([id, style]) => ({ id, style })),
+            texts: Array.from(texts, ([id, bundle]) => ({ id, bundle })),
+            nodes: lk2Nodes,
+          };
+          const sess = createLk2Session(wasmModule, { capacity: 64, treeKey: 'ir:l2:0' });
+          const summary = sess.sendFull(full);
+          if (summary.status !== 0) return null;
+          for (let slot = 0; slot < sess.soa.boxIds.length; slot += 1) {
+            if (sess.soa.boxDirtyStamp[slot] === sess.soa.frameStamp && sess.soa.boxIds[slot] === sc.targetLk2Id) {
+              return sess.soa.boxRect[slot * 4 + 2];
+            }
+          }
+          return null;
+        };
+        const wShort = await runLk2(2);
+        const wLong = await runLk2(40);
+        if (wShort !== null && wLong !== null) {
+          lk2Checked += 1;
+          if (Math.abs(wLong - wShort) > 0.5) {
+            lk2ChangedCount += 1;
+            assert.fail('LK2 wasm layout width changed for proven:true sample: ' + wShort + ' -> ' + wLong + '; nodes=' + JSON.stringify(nodes) + ' rules=' + JSON.stringify(rules) + ' hostAnc=' + JSON.stringify(hostAnc));
+          }
+        }
+      }
+    }
+  }
+
+  assert.equal(oracleFalsePositives, 0);
+  assert.ok(lk2Checked >= 500, 'at least 500 proven:true DOM-consistent samples must be checked via baseline LK2 wasm (got ' + lk2Checked + ')');
+  console.log('    [R7 mixed fuzz] total=' + N + ', DOM-consistent=' + domConsistentCount + ' (provenTrue=' + trueInConsistent + '), multi-source conflict=' + conflictGroupCount + ' (provenTrue cross-checked=' + trueInConflictGroupsChecked + '), oracle false positives=' + oracleFalsePositives + ', LK2 wasm checked proven:true samples=' + lk2Checked + ' (width changes>0.5px=' + lk2ChangedCount + ')');
+});
+
+function cssStringToLk2Style(styleStr) {
+  const style = {};
+  if (typeof styleStr !== 'string') return style;
+  for (const part of styleStr.split(';')) {
+    const i = part.indexOf(':');
+    if (i <= 0) continue;
+    const k = part.slice(0, i).trim().toLowerCase();
+    const v = part.slice(i + 1).trim();
+    if (k === 'display') style.display = v;
+    else if (k === 'width') style.width = v;
+    else if (k === 'min-width') style.minWidth = v;
+    else if (k === 'flex-direction') style.flexDirection = v;
+    else if (k === 'flex-grow') style.flexGrow = v;
+    else if (k === 'flex-shrink') style.flexShrink = v;
+    else if (k === 'flex-basis') style.flexBasis = v;
+    else if (k === 'flex') {
+      const toks = v.split(/\s+/);
+      if (v === '0 0 auto') { style.flexGrow = '0'; style.flexShrink = '0'; style.flexBasis = 'auto'; }
+      else if (toks.length >= 3) { style.flexGrow = toks[0]; style.flexShrink = toks[1]; style.flexBasis = toks.slice(2).join(' '); }
+      else if (toks.length === 2) { style.flexGrow = toks[0]; style.flexShrink = toks[1]; }
+    }
+    else if (k === 'grid-template-columns') style.gridTemplateColumns = v;
+    else if (k === 'grid-auto-columns') style.gridAutoColumns = v;
+    else if (k === 'grid-column-start') style.gridColumnStart = v;
+  }
+  return style;
+}
+
+function buildLk2ScenarioForSample(nodes, targetIdx, hostAnc, rules) {
+  // Only feed LK2 when rule effects are empty or rules were proven to not alter computed target/ancestor flex/layout:
+  // To keep LK2 input 100% exact computed style, only run LK2 when rules.length === 0:
+  if (rules.length > 0) return null;
+  return () => {
+    const lk2Nodes = [];
+    let targetLk2Id = -1;
+    const bodyId = hostAnc ? 1 : null;
+    if (hostAnc) lk2Nodes.push({ id: 1, parentId: null, style: { display: 'block', width: '1200px' }, hasText: false, order: 0 });
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      const id = 10 + i;
+      const pId = n.parentLocalIndex !== null && n.parentLocalIndex !== undefined ? (10 + n.parentLocalIndex) : bodyId;
+      const style = cssStringToLk2Style(n.style || '');
+      lk2Nodes.push({ id, parentId: pId, style, hasText: i === targetIdx, order: 0 });
+      if (i === targetIdx) targetLk2Id = id;
+    }
+    return { nodes: lk2Nodes, targetLk2Id };
+  };
+}

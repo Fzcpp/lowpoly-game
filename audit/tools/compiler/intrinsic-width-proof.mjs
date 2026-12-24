@@ -1425,6 +1425,60 @@ function resolveDirInfo(node) {
   return { value: vals.length > 0 ? vals[0] : undefined, conflict, sources: vals };
 }
 
+function canonicalizeInlineSource(src) {
+  const items = collectCascadeItemsFromSource(src);
+  const pairs = [];
+  for (const d of items.longhands) pairs.push(d.prop + ':' + normVal(d.value) + (d.important ? '!important' : ''));
+  for (const u of items.unmodeled) pairs.push('unmodeled:' + u.prop + ':' + normVal(u.value) + (u.important ? '!important' : ''));
+  pairs.sort();
+  return pairs.join(';');
+}
+
+function resolveInlineStyleInfo(node) {
+  const rawSources = [];
+  if (!node || typeof node !== 'object') return { conflict: false, singleSource: null, sources: rawSources };
+  const push = (v) => {
+    if (v === undefined || v === null) return;
+    if (typeof v === 'string' && v.trim() === '') return;
+    if (isPlainObj(v) && Object.keys(v).length === 0) return;
+    rawSources.push(v);
+  };
+  push(node.style);
+  push(node.inlineStyle);
+  push(node.cssText);
+  if (isPlainObj(node.attrs)) push(node.attrs.style);
+  if (isPlainObj(node.attributes)) push(node.attributes.style);
+  if (rawSources.length === 0) return { conflict: false, singleSource: null, sources: [] };
+  const keys = rawSources.map(canonicalizeInlineSource);
+  const firstKey = keys[0];
+  const conflict = keys.some((k) => k !== firstKey);
+  return { conflict, singleSource: rawSources[0], sources: rawSources };
+}
+
+function resolveIdInfo(node) {
+  const vals = [];
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return { value: undefined, conflict: false, sources: vals };
+  const add = (raw) => {
+    if (raw === undefined || raw === null) return;
+    if (typeof raw === 'object') return;
+    const v = String(raw).trim();
+    if (v && !vals.includes(v)) vals.push(v);
+  };
+  add(node.id);
+  if (isPlainObj(node.attrs)) add(node.attrs.id);
+  if (isPlainObj(node.attributes)) add(node.attributes.id);
+  return { value: vals.length > 0 ? vals[0] : undefined, conflict: vals.length > 1, sources: vals };
+}
+
+function hasAnyNodeSourceConflict(node, stringsPool) {
+  if (!node || typeof node !== 'object') return false;
+  const cls = resolveClassInfo(node, stringsPool);
+  const sty = resolveInlineStyleInfo(node);
+  const id = resolveIdInfo(node);
+  const dir = resolveDirInfo(node);
+  return Boolean(cls.conflict || sty.conflict || id.conflict || dir.conflict);
+}
+
 function normalizeAttrs(node, stringsPool) {
   const out = {};
   if (node && isPlainObj(node.attributes)) {
@@ -1437,7 +1491,9 @@ function normalizeAttrs(node, stringsPool) {
       if (v !== undefined && v !== null && typeof v !== 'object') out[k] = String(v);
     }
   }
-  if (node && node.id !== undefined && node.id !== null && !Array.isArray(node)) out.id = node.id;
+  const idInfo = resolveIdInfo(node);
+  if (idInfo.value !== undefined) out.id = idInfo.value;
+  else delete out.id;
 
   const clsInfo = resolveClassInfo(node, stringsPool);
   if (clsInfo.attrString !== undefined) out.class = clsInfo.attrString;
@@ -1447,9 +1503,13 @@ function normalizeAttrs(node, stringsPool) {
   if (dirInfo.value !== undefined) out.dir = dirInfo.value;
   else delete out.dir;
 
-  const styleText = collectInlineStyleText(node);
-  if (styleText !== null) out.style = styleText;
-  else delete out.style;
+  const styInfo = resolveInlineStyleInfo(node);
+  if (!styInfo.conflict && styInfo.singleSource !== null) {
+    if (typeof styInfo.singleSource === 'string') out.style = styInfo.singleSource;
+    else out.style = canonicalizeInlineSource(styInfo.singleSource);
+  } else {
+    delete out.style;
+  }
 
   return out;
 }
@@ -1591,8 +1651,10 @@ function summarizeForSelector(node, stringsPool, structural, prevSiblingsSummary
     attrs: normalizeAttrs(node, stringsPool),
     pseudoStates,
   };
-  if (node.id !== undefined && !Array.isArray(node)) out.id = node.id;
+  const idInfo = resolveIdInfo(node);
+  if (idInfo.value !== undefined) out.id = idInfo.value;
   if (structural) out.structural = structural;
+  if (hasAnyNodeSourceConflict(node, stringsPool)) out.hasAttrSourceConflict = true;
   if (prevSiblingsSummary) out.prevSiblings = prevSiblingsSummary;
   return out;
 }
@@ -1657,28 +1719,38 @@ function selectorUsesStyleAttr(chainAst) {
   return false;
 }
 
-// Does a declaration block potentially change whether an ancestor's box width is fixed (independent of text)?
-// Pure fixed-px width declarations (e.g. width:150px) only set another fixed width — they do not make width text-dependent,
-// whereas display changes, width:auto/%, intrinsic keywords, flex-basis/flex changes, or unproven values can.
-function declarationsAffectWidthFixity(declSource) {
-  const items = collectCascadeItemsFromSource(declSource);
-  for (const u of items.unmodeled) if (WIDTH_RELEVANT_PROPS.has(u.prop)) return true;
-  for (const d of items.longhands) {
-    if (d.prop === 'all') return true;
-    if (d.prop === 'width') {
-      const v = normVal(d.value);
-      if (parsePxStrict(v) !== null && Number(parsePxStrict(v)) >= 0) continue; // fixed non-negative px width remains fixed
-      return true;
+function selectorReferencesContextEntities(selectorText, chainAst) {
+  if (Array.isArray(chainAst)) {
+    for (let i = 1; i < chainAst.length; i += 2) {
+      if ([' ', '>', '+', '~'].includes(chainAst[i])) return true;
     }
-    if (d.prop === 'display' || d.prop === 'position' || d.prop === 'box-sizing'
-      || d.prop === 'min-width' || d.prop === 'max-width'
-      || d.prop === 'flex' || d.prop === 'flex-grow' || d.prop === 'flex-shrink' || d.prop === 'flex-basis'
-      || d.prop === 'grid-template-columns') {
-      // Only non-fixed display (inline-block/inline/flex etc.) affects fixity; conservative: display rules flagged.
-      return true;
+    for (let i = 0; i < chainAst.length; i += 2) {
+      for (const pc of chainAst[i].pseudoClasses || []) {
+        if (pc.name === 'not') return true;
+        if (Array.isArray(pc.selectors)) {
+          for (const sub of pc.selectors) if (selectorReferencesContextEntities('', sub)) return true;
+        }
+      }
     }
   }
+  if (typeof selectorText === 'string') {
+    if (/[>+~]/.test(selectorText)) return true;
+    if (selectorText.includes(':not(') || selectorText.includes(':has(')) return true;
+  }
   return false;
+}
+
+// Narrow, provably safe exemption for open-boundary r2 on NON-TARGET chain ancestors ONLY:
+// Only a rule block consisting of EXACTLY ONE non-negative fixed px width declaration and nothing else
+// cannot make a host ancestor's box width text-dependent.
+function isSingleFixedPxWidthOnlyRule(declSource) {
+  const items = collectCascadeItemsFromSource(declSource);
+  if (items.unmodeled && items.unmodeled.length > 0) return false;
+  const lhs = items.longhands.filter((d) => d.prop !== 'all');
+  if (lhs.length !== 1 || items.longhands.length !== 1) return false;
+  if (lhs[0].prop !== 'width') return false;
+  const px = parsePxStrict(lhs[0].value);
+  return px !== null && px >= 0 && !hasVarOrEnv(lhs[0].value);
 }
 
 function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
@@ -1688,9 +1760,7 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
   const allMatched = [];
   const stringsPool = model.stringsPool;
 
-  const nodeClsInfo = resolveClassInfo(info.node || {}, stringsPool);
-  const nodeStyleSources = info.node ? getInlineStyleSources(info.node) : [];
-  const nodeStyleConflict = nodeStyleSources.length > 1;
+  const styInfo = info.node ? resolveInlineStyleInfo(info.node) : { conflict: false, singleSource: null };
   const externalAboveUnknown = Boolean(contextFlags.externalAboveUnknown);
   const externalPrevUnknown = Boolean(contextFlags.externalPrevUnknown);
 
@@ -1701,38 +1771,44 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
     stateContext.ancestors = info.ancestorNodesNearestFirst.map((n, i) => {
       const summary = summarizeForSelector(n, stringsPool, info.ancestorStructuresNearestFirst ? info.ancestorStructuresNearestFirst[i] : undefined);
       const ancPrev = computePrevSiblingsForAncestorNode(n, model);
-      if (ancPrev !== null && !(contextFlags.unknownPrevForNode && contextFlags.unknownPrevForNode[n])) {
+      if (Array.isArray(ancPrev)) {
         summary.prevSiblings = ancPrev.map((sib) => summarizeForSelector(sib, stringsPool));
         summary.prevSiblingsFromNearest = true;
+      } else {
+        delete summary.prevSiblings;
+        delete summary.prevSiblingsFromNearest;
       }
       return summary;
     });
   } else {
     stateContext.ancestors = contextFlags.knowsAncestors ? [] : undefined;
   }
-  if (contextFlags.knowsPrevSiblings) {
+  if (contextFlags.knowsPrevSiblings && Array.isArray(info.prevSiblingNodes)) {
     stateContext.prevSiblings = info.prevSiblingNodes.map((n) => summarizeForSelector(n, stringsPool));
     stateContext.prevSiblingsFromNearest = true;
+  } else {
+    delete stateContext.prevSiblings;
+    delete stateContext.prevSiblingsFromNearest;
   }
 
-  // Secondary open-boundary context for r2: whenever template-external ancestors or prev-siblings above template root
-  // are UNKNOWN, set them to undefined in r2 so M66 reports missing-ancestors / missing-prev-siblings (uncertain:true)
-  // IF the selector's subject compound matches — rather than returning a confident 'matched:false' just because the
-  // boundary array ran out! Pure self-only selectors (.score, div[class]) never query ancestors and are unaffected.
   const openBoundaryContext = { ...stateContext };
-  if (externalAboveUnknown) {
-    openBoundaryContext.ancestors = undefined;
-  }
-  if (externalPrevUnknown) {
-    openBoundaryContext.prevSiblings = undefined;
-  }
+  if (externalAboveUnknown) openBoundaryContext.ancestors = undefined;
+  if (externalPrevUnknown) openBoundaryContext.prevSiblings = undefined;
+
+  const contextEntitiesHaveConflict = (Array.isArray(stateContext.prevSiblings) && stateContext.prevSiblings.some((s) => s.hasAttrSourceConflict))
+    || (Array.isArray(stateContext.ancestors) && stateContext.ancestors.some((s) => s.hasAttrSourceConflict));
 
   let order = 0;
   for (const r of flatRules) {
     const { parsed, branchSelector } = r;
     if (!parsed || !parsed.cond) continue;
     const res = parsed.cond.evaluateDetailed(stateContext);
+    const riskRelevant = Boolean(r.affectsWidth);
+    const exemptFromBoundary = Boolean(!contextFlags.isTargetNode && isSingleFixedPxWidthOnlyRule(r.declSource));
+
     if (res && res.matched) {
+      // Rule already matches on KNOWN template-internal entities — external host ancestors/siblings above template root
+      // cannot invalidate an already-found match on known nodes.
       const items = collectCascadeItemsFromSource(r.declSource);
       for (const d of items.longhands) {
         const cand = {
@@ -1757,35 +1833,22 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
       }
     } else {
       let isUncertain = Boolean(res && res.uncertain);
-      // Open-boundary cross-check when M66 returned a confident non-match on a truncated ancestor/sibling chain:
-      const riskRelevant = r.affectsWidth && (contextFlags.isTargetNode !== false || declarationsAffectWidthFixity(r.declSource));
-      if (!isUncertain && riskRelevant && (externalAboveUnknown || externalPrevUnknown)) {
+      if (!isUncertain && riskRelevant && !exemptFromBoundary && (externalAboveUnknown || externalPrevUnknown)) {
         const res2 = parsed.cond.evaluateDetailed(openBoundaryContext);
         if (res2 && (res2.uncertain || res2.matched)) isUncertain = true;
       }
-      // Attribute conflict cross-check: when class or style sources disagree on this node, rules whose truth depends on
-      // class / [class...] / style attributes must NOT be treated as confidently not-matching (or confident negation flips):
-      if (!isUncertain && riskRelevant && nodeClsInfo.conflict && parsed.chainAst && compoundUsesClassOrAttrOrPseudo(parsed.chainAst)) {
-        isUncertain = true;
-      }
-      if (!isUncertain && riskRelevant && nodeStyleConflict && parsed.chainAst && selectorUsesStyleAttr(parsed.chainAst)) {
-        isUncertain = true;
-      }
-      // When node has class conflict and rule matched:true in authoritative context, still conservative if rule uses class:
-      if (riskRelevant && nodeClsInfo.conflict && parsed.chainAst && compoundUsesClassOrAttrOrPseudo(parsed.chainAst)) {
-        isUncertain = true;
-      }
-      if (!isUncertain && riskRelevant && nodeStyleConflict && parsed.chainAst && selectorUsesStyleAttr(parsed.chainAst)) {
-        isUncertain = true;
-      }
+      if (exemptFromBoundary && isUncertain) isUncertain = false;
 
+      // Hard Invariant 3.4: context entities with source conflicts referenced by combinator/:not rules:
+      if (!isUncertain && riskRelevant && contextEntitiesHaveConflict && selectorReferencesContextEntities(branchSelector, parsed.chainAst)) {
+        isUncertain = true;
+      }
       if (isUncertain && riskRelevant) {
-        uncertainSelectors.push(branchSelector + ' (reasons: ' + ((res && res.reasons && res.reasons.length) ? res.reasons.join(',') : (externalAboveUnknown || externalPrevUnknown ? 'external-host-context-unknown' : 'attribute-source-conflict')) + ')');
+        uncertainSelectors.push(branchSelector + ' (reasons: ' + ((res && res.reasons && res.reasons.length) ? res.reasons.join(',') : (externalAboveUnknown || externalPrevUnknown ? 'external-host-context-unknown' : 'context-entity-attribute-conflict')) + ')');
       }
     }
   }
 
-  // Shared monotonic order counter across ALL local sources in the same inline/computed layer (NEVER reset per source):
   let globalLocalOrder = 0;
   const putLocal = (source, layer, label) => {
     const items = collectCascadeItemsFromSource(source);
@@ -1810,8 +1873,8 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
   };
 
   if (info.node) {
-    for (let si = 0; si < nodeStyleSources.length; si += 1) {
-      putLocal(nodeStyleSources[si], 'inline', 'node inline style #' + si);
+    if (!styInfo.conflict && styInfo.singleSource !== null) {
+      putLocal(styInfo.singleSource, 'inline', 'node inline style (canonical)');
     }
     if (opts.allowComputedStyleOverlay === true) {
       const compSrc = info.node.computedStyle != null ? info.node.computedStyle : info.node.computedStyles;
@@ -1869,6 +1932,7 @@ function applySlotStyleOverlay(baseEntry, slot, opts) {
 function computePrevSiblingsForFlatIdx(fIdx, model) {
   if (!model.hasNodes || fIdx === null || fIdx === undefined || fIdx < 0 || fIdx >= model.flat.length) return null;
   const p = model.parentIdx[fIdx];
+  if (p === null || p === undefined) return null; // template root's host siblings are external, never read childrenOfParent.get(null)
   const sibs = model.childrenOfParent.get(p) || [];
   const pos = sibs.indexOf(fIdx);
   if (pos < 0) return null;
@@ -1879,14 +1943,14 @@ function computePrevSiblingsForFlatIdx(fIdx, model) {
 }
 
 function computePrevSiblingsForAncestorNode(nodeObj, model) {
-  if (!model.hasNodes || !nodeObj) {
-    if (nodeObj && Array.isArray(nodeObj.prevSiblings)) return nodeObj.prevSiblings;
-    return null;
-  }
-  const fIdx = model.rawIndexOf.has(nodeObj) ? model.rawIndexOf.get(nodeObj) : model.flat.indexOf(nodeObj);
-  if (fIdx !== -1 && fIdx !== undefined) return computePrevSiblingsForFlatIdx(fIdx, model);
+  if (!nodeObj || typeof nodeObj !== 'object') return null;
   if (Array.isArray(nodeObj.prevSiblings)) return nodeObj.prevSiblings;
-  return null;
+  if (!model.hasNodes) return null;
+  const fIdx = model.rawIndexOf.has(nodeObj) ? model.rawIndexOf.get(nodeObj) : model.flat.indexOf(nodeObj);
+  if (fIdx !== -1 && fIdx !== undefined && model.parentIdx[fIdx] !== null && model.parentIdx[fIdx] !== undefined) {
+    return computePrevSiblingsForFlatIdx(fIdx, model);
+  }
+  return null; // external host ancestors & template roots: prev siblings unknown unless explicitly provided
 }
 
 function findTargetAndAncestors(slot, ctx, model) {
@@ -2022,12 +2086,9 @@ function findTargetAndAncestors(slot, ctx, model) {
     const prevForFlat = computePrevSiblingsForFlatIdx(fIdx, model);
     let prevSibs = prevForFlat || [];
     let knowsPrev = prevForFlat !== null;
-    if (isTemplateRootHere && !hasExplicitHostAnc && !isExplicitDocRoot) {
-      knowsPrev = false; // external siblings preceding template root in host page are unknown
-    }
-    if (knowsExplicitPrevForChainNode(a)) {
-      // Allow explicit prevSiblings on node object if model list absent:
-    }
+    const nodeExplicitPrev = a && Array.isArray(a.prevSiblings) ? a.prevSiblings : null;
+    if (nodeExplicitPrev !== null) { knowsPrev = true; prevSibs = nodeExplicitPrev; }
+    if (isExplicitDocRoot && isTemplateRootHere) { knowsPrev = true; prevSibs = []; }
     return {
       node: a,
       flatIdx: fIdx,
@@ -2051,8 +2112,7 @@ function findTargetAndAncestors(slot, ctx, model) {
       const pos = sibs.indexOf(targetFlatIdx);
       if (pos > 0) for (let k = pos - 1; k >= 0; k -= 1) prevSiblingNodes.push(flat[sibs[k]]);
       knowsPrevSiblings = true;
-    } else if (isTargetTemplateRoot && hasExplicitHostAnc) {
-      // External host ancestors supplied, but host prev-siblings of template root not explicitly given unless ctx.prevSiblings:
+    } else if (isTargetTemplateRoot && !isExplicitDocRoot) {
       if (knowsPrevExplicit) {
         const arr = (slot && Array.isArray(slot.prevSiblings)) ? slot.prevSiblings : (Array.isArray(ctx.prevSiblings) ? ctx.prevSiblings : []);
         prevSiblingNodes.push(...arr);
@@ -2093,8 +2153,6 @@ function findTargetAndAncestors(slot, ctx, model) {
     isExplicitDocRoot,
   };
 }
-
-function knowsExplicitPrevForChainNode() { return false; }
 
 function isFlexDisplay(d) {
   return d === 'flex' || d === 'inline-flex';
@@ -2736,13 +2794,21 @@ function runSlotProof(slot, ctx, opts, prepared) {
     });
   }
 
-  const dirConflictNodes = [];
+  const attrConflictDetails = [];
   for (let i = 0; i < chainInfos.length; i += 1) {
-    const dInfo = resolveDirInfo(chainInfos[i].node);
-    if (dInfo.conflict) dirConflictNodes.push('chain[' + i + '] dir values conflict: ' + dInfo.sources.join(' vs '));
+    const nd = chainInfos[i].node;
+    const tagLabel = (i === chainInfos.length - 1 ? 'target' : 'chain[' + i + ']');
+    const clsI = resolveClassInfo(nd, model.stringsPool);
+    if (clsI.conflict) attrConflictDetails.push(tagLabel + ' class attribute sources conflict: ' + clsI.sources.join(' vs ') + ' (single DOM class attribute required)');
+    const styI = resolveInlineStyleInfo(nd);
+    if (styI.conflict) attrConflictDetails.push(tagLabel + ' style attribute sources conflict (distinct inline style sources cannot be overlaid into one DOM style attribute)');
+    const idI = resolveIdInfo(nd);
+    if (idI.conflict) attrConflictDetails.push(tagLabel + ' id attribute sources conflict: ' + idI.sources.join(' vs '));
+    const dirI = resolveDirInfo(nd);
+    if (dirI.conflict) attrConflictDetails.push(tagLabel + ' dir attribute sources conflict: ' + dirI.sources.join(' vs '));
   }
-  if (dirConflictNodes.length > 0) {
-    return { proven: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.ATTRIBUTE_SOURCE_CONFLICT, evidence: dirConflictNodes };
+  if (attrConflictDetails.length > 0) {
+    return { proven: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.ATTRIBUTE_SOURCE_CONFLICT, evidence: attrConflictDetails };
   }
 
   const lastIdx = chainInfos.length - 1;
