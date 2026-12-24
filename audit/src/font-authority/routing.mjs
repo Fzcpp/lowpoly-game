@@ -5,6 +5,7 @@ export const BROWSER_CANVAS_FALLBACK_ROUTE = 'browser-canvas-fallback';
 export const SHAPE_ROUTE_REASONS = Object.freeze({
   OK: 'l1-simple-codepoint-run',
   LIGATURE_SEQUENCE: 'gsub-ligature-sequence',
+  LIGATURE_CAPABILITY_UNKNOWN: 'ligature-capability-unknown',
   COMBINING_MARK: 'combining-mark',
   ZWJ_SEQUENCE: 'emoji-zwj-sequence',
   VARIATION_SELECTOR: 'variation-selector',
@@ -14,12 +15,12 @@ export const SHAPE_ROUTE_REASONS = Object.freeze({
   DIRECTION_RTL: 'direction-rtl',
   LETTER_SPACING: 'non-zero-letter-spacing',
   LETTER_SPACING_KERN: 'letter-spacing-with-kern-pair',
+  KERN_DISABLE_UNSUPPORTED: 'font-kerning-disable-unsupported',
   CONTROL_OR_NEWLINE: 'control-or-newline-char',
   CONSECUTIVE_SPACE: 'consecutive-space-collapse',
   EDGE_SPACE: 'edge-space-collapse',
   UNSUPPORTED_WHITE_SPACE: 'unsupported-white-space',
   PRE_WRAP: 'pre-wrap-complex-wrap',
-  FONT_KERNING_NONE_LIGA_DISABLED: 'font-kerning-none-liga-disabled',
 });
 
 export function isCombiningMarkCodePoint(cp) {
@@ -65,15 +66,15 @@ export function isSimpleCjkSingleUnit(cp) {
   return false;
 }
 
-export function isLigatureComponent(cp) {
-  return cp === 0x66 || cp === 0x69 || cp === 0x6c || cp === 0xfb00 || cp === 0xfb01 || cp === 0xfb02;
-}
-
-function isLatinLigaturePair(a, b) {
-  const fa = a === 0xfb00 ? 0x66 : a;
-  const fb = b === 0xfb00 ? 0x66 : b;
-  if (fa !== 0x66) return false;
-  return fb === 0x66 || fb === 0x69 || fb === 0x6c;
+function isKnownLigaturePair(cpA, cpB, ligaPresent) {
+  if (cpA === 0x66) {
+    if (cpB === 0x66 || cpB === 0x69 || cpB === 0x6c) return true;
+  }
+  if (ligaPresent) {
+    if (cpA === 0x69 && cpB === 0x6a) return true;
+    if (cpA === 0x54 && cpB === 0x68) return true;
+  }
+  return false;
 }
 
 function parseLetterSpacing(input, fontSizePx) {
@@ -112,22 +113,35 @@ export function resolveShapingRoute(text, fontSpec = {}, options = {}) {
   const fontSizePx = Number(spec.fontSizePx !== undefined ? spec.fontSizePx : (spec.fontSize !== undefined ? spec.fontSize : (opts.fontSizePx !== undefined ? opts.fontSizePx : 16))) || 16;
   const letterSpacingRaw = spec.letterSpacingPx !== undefined
     ? spec.letterSpacingPx
-    : (spec.letterSpacing !== undefined ? spec.letterSpacing : opts.letterSpacingPx);
+    : (spec.letterSpacing !== undefined ? spec.letterSpacing : (opts.letterSpacingPx !== undefined ? opts.letterSpacingPx : opts.letterSpacing));
   const letterSpacingPx = parseLetterSpacing(letterSpacingRaw, fontSizePx);
 
-  const fontKerningRaw = spec.fontKerning !== undefined ? spec.fontKerning : opts.fontKerning;
+  const fontKerningRaw = spec.fontKerning !== undefined ? spec.fontKerning : (spec.fontKerningPx !== undefined ? spec.fontKerningPx : opts.fontKerning);
   const includeKerning = spec.includeKerning !== undefined
     ? Boolean(spec.includeKerning)
     : (fontKerningRaw !== 'none' && fontKerningRaw !== false && spec.kerning !== false);
 
-  const hasLiga = Boolean(
-    opts.hasLiga === true
-    || spec.hasLiga === true
+  const hasLigaOpt = opts.hasLiga !== undefined ? opts.hasLiga : spec.hasLiga;
+  const ligaPresent = hasLigaOpt === true
     || spec.hasGSUBLiga === true
     || (spec.fontFeatures && typeof spec.fontFeatures === 'object' && spec.fontFeatures.liga === true)
-    || spec.hasLigaTable === true,
+    || spec.hasLigaTable === true;
+  const ligaExplicitlyAbsent = !ligaPresent && (
+    hasLigaOpt === false
+    || opts.hasLigaKnown === true
+    || spec.hasLigaKnown === true
   );
-  const ligaDisabled = fontKerningRaw === 'none' || spec.disableLigatures === true || spec.fontVariantLigatures === 'none';
+  const ligaState = ligaPresent ? 'present' : (ligaExplicitlyAbsent ? 'absent' : 'unknown');
+
+  // CSS font-kerning controls pair adjustment (kern), NOT GSUB ligature substitution (liga).
+  // Only font-variant-ligatures:none, explicit liga:false / liga:0 feature settings, or an
+  // explicit disableLigatures flag disable ligatures.
+  const ligaDisabled = spec.fontVariantLigatures === 'none'
+    || spec.ligaDisabled === true
+    || spec.disableLigatures === true
+    || spec.liga === false
+    || (spec.fontFeatures && typeof spec.fontFeatures === 'object' && spec.fontFeatures.liga === false)
+    || (typeof spec.fontFeatureSettings === 'string' && /["']?liga["']?\s+(?:0|off)\b/i.test(spec.fontFeatureSettings));
 
   const direction = String(spec.direction || opts.direction || '').toLowerCase();
   if (direction === 'rtl') {
@@ -144,6 +158,7 @@ export function resolveShapingRoute(text, fontSpec = {}, options = {}) {
 
   let hasKernPairInRun = false;
   const hasKnownKernPair = typeof opts.knowsKernPair === 'function';
+
   for (let i = 0; i < cps.length; i += 1) {
     const cp = cps[i];
     if (cp < 0x20 || cp === 0x7f) {
@@ -168,21 +183,30 @@ export function resolveShapingRoute(text, fontSpec = {}, options = {}) {
       return decide(BROWSER_CANVAS_FALLBACK_ROUTE, SHAPE_ROUTE_REASONS.RTL_SCRIPT, true, { codePoint: cp, index: i });
     }
 
-    const ligaActive = hasLiga && !ligaDisabled && spec.ligaDisabled !== true;
-    if (cp >= 0xfb00 && cp <= 0xfb06 && ligaActive) {
-      return decide(BROWSER_CANVAS_FALLBACK_ROUTE, SHAPE_ROUTE_REASONS.LIGATURE_SEQUENCE, true, { codePoint: cp, index: i });
-    }
-    if (isLigatureComponent(cp) && ligaActive) {
-      const prev = i > 0 ? cps[i - 1] : -1;
-      const next = i + 1 < cps.length ? cps[i + 1] : -1;
-      const triggersPair = (prev >= 0 && isLatinLigaturePair(prev, cp)) || (next >= 0 && isLatinLigaturePair(cp, next));
-      if (triggersPair) {
-        return decide(BROWSER_CANVAS_FALLBACK_ROUTE, SHAPE_ROUTE_REASONS.LIGATURE_SEQUENCE, true, { codePoint: cp, index: i });
+    if (!ligaDisabled) {
+      if (cp >= 0xfb00 && cp <= 0xfb06 && ligaState !== 'absent') {
+        return decide(
+          BROWSER_CANVAS_FALLBACK_ROUTE,
+          ligaState === 'present' ? SHAPE_ROUTE_REASONS.LIGATURE_SEQUENCE : SHAPE_ROUTE_REASONS.LIGATURE_CAPABILITY_UNKNOWN,
+          true,
+          { codePoint: cp, index: i, ligaState },
+        );
+      }
+      if (i + 1 < cps.length) {
+        const next = cps[i + 1];
+        if (isKnownLigaturePair(cp, next, ligaState === 'present')) {
+          if (ligaState === 'present') {
+            return decide(BROWSER_CANVAS_FALLBACK_ROUTE, SHAPE_ROUTE_REASONS.LIGATURE_SEQUENCE, true, { codePoint: cp, index: i, ligaState });
+          }
+          if (ligaState === 'unknown' && (next === 0x66 || next === 0x69 || next === 0x6c)) {
+            return decide(BROWSER_CANVAS_FALLBACK_ROUTE, SHAPE_ROUTE_REASONS.LIGATURE_CAPABILITY_UNKNOWN, true, { codePoint: cp, index: i, ligaState });
+          }
+        }
       }
     }
 
     if (cp >= 0x20 && cp <= 0x7e) {
-      // Printable ASCII not forming an active ligature pair.
+      // Printable ASCII without an active ligature pair.
     } else if (cp === 0x200b || cp === 0xfeff) {
       return decide(L2_FALLBACK_ROUTE, 'zero-width-space-or-bom', true, { codePoint: cp, index: i });
     } else if (cp === 0x00a0 || cp === 0x2000 || cp === 0x2001 || cp === 0x2002 || cp === 0x2003 || cp === 0x202f || cp === 0x205f) {
@@ -200,6 +224,10 @@ export function resolveShapingRoute(text, fontSpec = {}, options = {}) {
     if (hasKnownKernPair && i + 1 < cps.length && includeKerning && opts.knowsKernPair(cps[i], cps[i + 1])) {
       hasKernPairInRun = true;
     }
+  }
+
+  if (!includeKerning && opts.supportsKernDisable === false) {
+    return decide(L2_FALLBACK_ROUTE, SHAPE_ROUTE_REASONS.KERN_DISABLE_UNSUPPORTED, true, { letterSpacingPx });
   }
 
   if (Number.isFinite(letterSpacingPx) && letterSpacingPx !== 0) {

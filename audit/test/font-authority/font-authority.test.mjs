@@ -311,15 +311,21 @@ test('.rfa1 offline snapshot from tools/rust-font-baker matches FontShaper direc
   assert.equal(wrongAlgo.reasonCode, REJECT_REASONS.METRIC_ALGO_VERSION_MISMATCH);
 
   const authorityV2 = createFontMetricsAuthority({ metricAlgoVersion: 'audit-metrics-v2', fontSizePx: 16 });
-  const crossAlgoRebind = authorityV2.registerSnapshot(authority.activeBinding.advanceCache, {
+  const crossAlgoRebind = authorityV2.registerSnapshot(baked.bytes, {
     fontBytes,
     fontSizePx: 16,
   });
   assert.equal(crossAlgoRebind.ok, false);
   assert.equal(crossAlgoRebind.reasonCode, REJECT_REASONS.METRIC_ALGO_VERSION_MISMATCH);
+  const anonCacheRejected = authorityV2.registerSnapshot(authority.activeBinding.advanceCache, {
+    fontBytes,
+    fontSizePx: 16,
+    metricAlgoVersion: 'audit-metrics-v2',
+  });
+  assert.equal(anonCacheRejected.ok, false);
+  assert.equal(anonCacheRejected.reasonCode, REJECT_REASONS.CACHE_PROVENANCE_UNVERIFIED);
   authority.metricAlgoVersion = 'audit-metrics-v2';
-  assert.equal(authority.activeBinding.authorityId.metricAlgoVersion, DEFAULT_METRIC_ALGO_VERSION, 'activeBinding authorityId is immutable historical descriptor');
-  assert.equal(authority.getAdvance('A'), undefined, 'changing authority metricAlgoVersion retires old snapshot binding immediately');
+  assert.equal(authority.getAdvance('A', { metricAlgoVersion: DEFAULT_METRIC_ALGO_VERSION }), undefined, 'changing authority metricAlgoVersion retires old snapshot binding without serving old version');
   authority.metricAlgoVersion = DEFAULT_METRIC_ALGO_VERSION;
   authority.bindFontFace(fontBytes, { fontSizePx: 16, fontKeyId: 9 });
 

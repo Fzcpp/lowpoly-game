@@ -59,7 +59,7 @@ test('src/font-authority sources are pure LF browser/wx-safe JS: no node:*, tool
   }
 });
 
-test('buildPenInstancePlan coherence gate rejects cross-source advance tampering (maxAdvanceDeltaPx > 0.5)', async () => {
+test('accepts explicit bearing offset within coherence', async () => {
   const { createFontMetricsAuthority } = fontAuthorityExports;
   const { buildHudFixtureFont } = await import('../font-shaper-rs/ttf-builder.mjs');
   const wasmBytes = fs.readFileSync(path.resolve(SRC_DIR, '..', '..', 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm'));
@@ -68,8 +68,6 @@ test('buildPenInstancePlan coherence gate rejects cross-source advance tampering
   assert.equal(clean.coherent, true);
   assert.equal(clean.maxAdvanceDeltaPx < 0.01, true);
 
-  // Deliberately mismatched glyph table advance from another source cannot override pen origin;
-  // instead verify gate arithmetic directly against an injected 2px pen offset bearing.
   const shifted = authority.buildPenInstancePlan('AV0123', { fontKeyId: 1 }, { bearingX: 2.0 });
   assert.equal(shifted.bearingOffsetsExact, true, 'bearing of 2px is exactly accounted for');
   assert.ok(Math.abs(shifted.maxAdvanceDeltaPx) < 0.01, 'pen origin stays coherent even with non-zero quad bearing');

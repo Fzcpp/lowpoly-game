@@ -428,7 +428,7 @@ function extractAdvanceCacheMetadata(cache) {
   const authorityMeta = cache && (cache.authorityId || cache.fontAuthorityId || cache.authorityMeta);
   const meta = authorityMeta && typeof authorityMeta === 'object' ? { ...authorityMeta } : {};
   if (cache) {
-    if (meta.fontHash === undefined) meta.fontHash = pickFirstDefined(cache.fontHash, cache.boundFontHash);
+    if (meta.fontHash === undefined) meta.fontHash = pickFirstDefined(cache.boundFontHash, cache.fontHash);
     if (meta.fontProfileHash === undefined) meta.fontProfileHash = cache.boundProfileHash || cache.fontProfileHash;
     if (meta.faceIndex === undefined) meta.faceIndex = cache.faceIndex;
     if (meta.fontSizePx === undefined) meta.fontSizePx = cache.fontSizePx;
@@ -448,7 +448,9 @@ export function normalizeSnapshot(input, kindHint = undefined) {
     return { ok: false, reasonCode: 'SNAPSHOT_INVALID', message: 'snapshot is null or undefined' };
   }
 
-  let kind = kindHint || input.kind || input.sourceKind || input.format || input.magic;
+  let kind = kindHint
+    || (typeof input.advanceTable === 'function' || input.kind === 'advance-table' ? 'advance-table' : undefined)
+    || input.kind || input.sourceKind || input.format || input.magic;
   if (kind === 'RFA1' || kind === 'rfa1') kind = 'rfa1';
   else if (kind === 'FBM1' || kind === 'fbm1') kind = 'fbm1';
 
@@ -480,7 +482,6 @@ export function normalizeSnapshot(input, kindHint = undefined) {
       const kernL = table.kernLeftU32 || new Uint32Array(0);
       const kernR = table.kernRightU32 || new Uint32Array(0);
       const kernV = table.kernF32 || new Float32Array(0);
-      let kernCursor = 0;
       const kernPairs = [];
       for (let i = 0; i < kernL.length && i < kernV.length; i += 1) {
         kernPairs.push([kernL[i], kernR[i], kernV[i]]);
@@ -495,7 +496,8 @@ export function normalizeSnapshot(input, kindHint = undefined) {
         metaOuter.letterSpacingPx,
       ), 0);
       const fontSizePx = Number(pickFirstDefined(meta.fontSizePx, input.fontSizePx, table.fontSizePx, 16));
-      const faceIndex = Number(pickFirstDefined(meta.faceIndex, input.faceIndex, table.faceIndex, 0));
+      const faceIndexRaw = pickFirstDefined(meta.faceIndex, input.faceIndex, table.faceIndex);
+      const faceIndex = faceIndexRaw === undefined || faceIndexRaw === null ? undefined : Number(faceIndexRaw);
       const fontHash = pickFirstDefined(meta.fontHash, input.fontHash, table.fontHash, table.fontHashHex);
       const tableHasKernData = Boolean(table.hasKerning !== false && (table.kernCount === undefined || table.kernCount > 0));
       const fontKerning = tableHasKernData
@@ -519,6 +521,7 @@ export function normalizeSnapshot(input, kindHint = undefined) {
           return n + (kernMap.get(prevCp * CODE_POINT_RADIX + cp) || 0);
         },
         baseAdvanceOf: (cp) => lookupBsearchU32(keys, advs, cp),
+        rawBaseAdvanceOf: (cp) => lookupBsearchU32(keys, advs, cp),
         kernOf: (l, r) => {
           if (!kerningEnabledFromMode(fontKerning)) return 0;
           if (table.kernCount === 0 || kernL.length === 0) return 0;
@@ -612,6 +615,7 @@ export function normalizeSnapshot(input, kindHint = undefined) {
         letterSpacingBasisPx,
         bakedLetterSpacingPx: letterSpacingBasisPx,
         baseAdvanceOf: (cp) => lookupRunAdvance(runs, cp),
+        rawBaseAdvanceOf: (cp) => lookupRunAdvance(runs, cp),
         kernOf: (l, r) => {
           if (!kerningEnabledFromMode(fontKerning)) return 0;
           return kernMap.get(l * CODE_POINT_RADIX + r) || 0;
@@ -649,23 +653,28 @@ export function normalizeSnapshot(input, kindHint = undefined) {
     }
 
     if (kind === 'advance-cache' || kind === 'advance-table') {
+      const isStaticTable = kind === 'advance-table' || typeof input.advanceTable === 'function' || input.isStaticAdvanceTable === true;
       const meta = extractAdvanceCacheMetadata(input);
       const defaultFontKeyId = input.defaultFontKeyId !== undefined ? input.defaultFontKeyId : input.fontKeyId;
-      const baseAdvanceOf = (cp) => {
-        if (typeof input.resolveBaseAdvance === 'function') return input.resolveBaseAdvance(defaultFontKeyId, cp);
-        if (typeof input.getCharAdvance === 'function') return input.getCharAdvance(defaultFontKeyId, cp);
-        return undefined;
-      };
+      const baseAdvanceOf = isStaticTable && typeof input.advanceTable === 'function'
+        ? (cp) => input.advanceTable(cp)
+        : (cp) => {
+          if (typeof input.resolveBaseAdvance === 'function') return input.resolveBaseAdvance(defaultFontKeyId, cp);
+          if (typeof input.getCharAdvance === 'function') return input.getCharAdvance(defaultFontKeyId, cp);
+          return undefined;
+        };
       const fontKerning = normalizeFontKerningMode(meta.fontKerning, meta.includeKerning);
       return {
         ok: true,
-        kind: 'advance-cache',
+        kind: isStaticTable ? 'advance-table' : 'advance-cache',
         table: input,
         letterSpacingBasisPx: 0,
         bakedLetterSpacingPx: Number(meta.letterSpacingPx || 0),
         baseAdvanceOf,
+        rawBaseAdvanceOf: baseAdvanceOf,
         kernOf: (l, r) => {
           if (!kerningEnabledFromMode(fontKerning)) return 0;
+          if (typeof input.kernOf === 'function') return input.kernOf(l, r) || 0;
           if (typeof input.getKerning === 'function') return input.getKerning(defaultFontKeyId, l, r) || 0;
           return 0;
         },
@@ -683,8 +692,8 @@ export function normalizeSnapshot(input, kindHint = undefined) {
           hasKerning: Boolean(input.hasKerning),
           unitsPerEm: Number(meta.unitsPerEm || 0),
           metrics: meta.metrics || {},
-          contextStable: meta.contextStable !== undefined ? Boolean(meta.contextStable) : false,
-          contextStabilitySource: meta.contextStable ? 'bound-authority' : 'unverified-advance-cache',
+          contextStable: meta.contextStable !== undefined ? Boolean(meta.contextStable) : isStaticTable,
+          contextStabilitySource: meta.contextStable ? 'bound-authority' : (isStaticTable ? 'static-advance-table' : 'unverified-advance-cache'),
           prebakedVerified: Boolean(meta.prebakedVerified),
           generationSource: meta.generationSource,
           defaultFontKeyId,

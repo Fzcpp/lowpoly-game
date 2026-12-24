@@ -1,5 +1,6 @@
 export {
   FontMetricsAuthority,
+  FontAuthorityError,
   createFontMetricsAuthority,
   DEFAULT_METRIC_ALGO_VERSION,
   DEFAULT_TOLERANCE_PX,
