@@ -1,6 +1,7 @@
 # M101 GL 计数包装器无损自检与 GL 硬门裁决器验证报告
 
-- 生成时间：2026-12-24T21:25:39.055Z
+- 生成时间：2026-12-24T21:54:47.411Z
+- 报告版本：`R1-fixed`（本落盘 JSON/MD/PNG 由修复 R1 评审意见后的代码在腾讯云远端锁内重新生成）
 - 验证脚本：`audit/tools/gl-gate/run-gl-gate-verify.mjs`（生成器 `gl-counter-init.mjs`、裁决器 `gl-gate-evaluator.mjs`）
 - 总体工程自检结果：**PASS（自检项全部通过）**
 - 正式 M1 GL 硬门是否在真游戏上跑过并达标：**否（未在真游戏窗跑正式 GL 门）**
@@ -19,7 +20,7 @@
 | WebGL 版本 | WebGL 2.0 (OpenGL ES 3.0 Chromium) |
 | Playwright / pixelmatch / pngjs | 1.55.0 / 5.3.0 / 7.0.0 |
 | 浏览器串行锁 | audit-with-browser-lock (flock /tmp/audit-remote-browser.lock, AUDIT_BROWSER_LOCK_TIMEOUT_SEC=900) |
-| 远端临时目录 | `mktemp -d` 创建于 `/tmp/m101-gl-gate-FGNjgN`，跑完已 `rm -rf` 并验证不存在：`true` |
+| 远端临时目录 | `mktemp -d` 创建于 `/tmp/m101-gl-gate-YMEZ4L`，跑完已 `rm -rf` 并验证不存在：`true` |
 
 **口径红线说明**：
 1. 本报告的 Chromium 实测全部在腾讯云 `audit-with-browser-lock` 串行浏览器锁内、使用 ANGLE/Vulkan SwiftShader（纯 CPU 软件光栅器）headless 模式完成。
@@ -64,7 +65,21 @@
 | `otherUiBucket（Ui = Direct + BuildRun + OtherUiBucket 中 IR 等非 legacy Direct/BuildRun 归属项）` | 6 | 6 | ✅ |
 
 - 恒等式：`allGlDrawCalls = glDrawCallsUi + otherDrawCalls`、`glDrawCallsUi = glDrawCallsDirect + glDrawCallsBuildRun + otherUiBucket`、`irGlDrawCallsUi = batch + slot + backdrop + text + otherIrPass` 在实测中逐帧成立。
-- 分桶语义：`batch/slot/backdrop/text` 属于 IR pass，在 `Ui = Direct + BuildRun + OtherUiBucket` 这个旧管线 Direct/BuildRun 二元拆分中归入 `otherUiBucket`（不与 `Direct`/`BuildRun` 重复相加），同时完整计入 `irGlDrawCalls*` 互斥子桶；`buildRun` 作用域内的 draw（包括嵌套在 `buildRun` 内的 `batch` draw）一律计入互斥子桶 `glDrawCallsBuildRun`。
+### 2.3 R1 影子绑定状态边界实测（真实 WebGL2 context）
+
+| 子项 | 实测计数 | 预期 | 结果 |
+|---|---|---|---|
+| 新 context 首次 bindFramebuffer(FRAMEBUFFER, null) + useProgram(null) | fboSwitches=0, redundantFboBinds=1, programSwitches=0 | 0 / 1 / 0（初始 null 句柄 ID=0） | PASS |
+| 混合 target 序列 FB A → READ B → DRAW B → FB B | fboSwitches=3, redundantFboBinds=1（分项 FB/DRAW/READ switch = 1/1/1） | 3 / 1（分项 1/1/1；最后一次 FB B 时 D、R 均已是 B） | PASS |
+| 双 WebGL2 context 交错重绑（gl1 绑 A、gl2 绑 B、gl1 再绑 A） | fboSwitches=2, redundantFboBinds=1 | 2 / 1（per-context WeakMap 影子态隔离） | PASS |
+| resetCounters() 后重绑同一 FBO | fboSwitches=0, redundantFboBinds=1 | 0 / 1（默认只清计数器、保留真实影子绑定态） | PASS |
+| underflow 后调用 resetCounters() | passUnderflowCount=1, uiPassDepthBalanced=false | 1 / false（默认不洗白异常记录） | PASS |
+| 非法 target（如 0x8CAA）调用 bindFramebuffer | fboBindCalls=1, switches=0, redundant=0, invalidTarget=1 | 1 / 0 / 0 / 1 | PASS |
+| 合法 0 实例 drawArraysInstanced(...,0) + 普通 drawArrays | glDrawCallsUi=2, instanceDrawCalls=0, zeroInstanceDrawCallsUi=1, nonInstanced=1 | 2 / 0 / 1 / 1（不误判 invalid） | PASS |
+
+- FBO 恒等式与计数口径：fboBindCalls = fboSwitches + redundantFboBinds + invalidTargetFboBinds（非法 target 单列 invalidTargetFboBinds，不计 redundant；聚合 fboSwitches 对单次调用只计 1 次，等于三个 target 分项 switch 之和）；resetCounters() 默认只清计数器，保留影子绑定态、uiPassDepth 栈和 passUnderflowCount（显式 resetAllStateForTesting() 或 resetCounters({ includeScopeState: true }) 才重置）。
+- 实例计数口径：instanceDrawCalls 只计 UI 作用域内 instanceCount > 0 的有效实例 draw 次数（0 实例 drawArraysInstanced(..., 0) 是 WebGL 合法 no-op，单列 zeroInstanceDrawCallsUi）；uiInstancesDrawnTotal 只累加 UI 作用域实例数（不混入 Three 外部实例），instancesDrawnTotal 为全作用域实例总数（并列披露）。texUploadPixels 对 6 参 DOM 源重载读取 source.width × source.height 计入像素。
+- 分桶语义：batch/slot/backdrop/text 属于 IR pass，在 Ui = Direct + BuildRun + OtherUiBucket 这个旧管线 Direct/BuildRun 二元拆分中归入 otherUiBucket（不与 Direct/BuildRun 重复相加），同时完整计入 irGlDrawCalls* 互斥子桶；buildRun 作用域内的 draw（包括嵌套在 buildRun 内的 batch draw）一律计入互斥子桶 glDrawCallsBuildRun。
 
 ## 3. 场景 B：包装器无损自检（wrapper OFF vs wrapper ON）
 
@@ -83,13 +98,13 @@
 
 - **口径声明**：腾讯云 headless Chromium + ANGLE/SwiftShader 非正式计时窗粗测（JS 侧 performance.now() 包围固定状态调用大循环；仅作包装器自身 JS 开销量级参考，不冒称正式窗低开销达标）
 - 配置：每轮 60 帧 × 每帧 2000 次 GL 状态调用（bindFramebuffer(FRAMEBUFFER, fboA/B) + useProgram(progBatch/progPlain) + uniform2f(对应当前 program 的 vec2 location) + uniformMatrix4fv(progPlain u_mat4 或 progBatch 下 null 合法 no-op, m4)），每臂 5 轮、每轮换全新 context，预热轮不计入。
-- OFF 各轮帧耗时中位（ms）：`[0.30000000447034836,0.29999999701976776,0.20000000298023224,0.30000000447034836,0.20000000298023224]`
-- ON 各轮帧耗时中位（ms）：`[0.4000000059604645,0.3999999985098839,0.5999999940395355,0.6000000014901161,0.30000000447034836]`
-- 配对帧中位差（ON−OFF，ms）：`[0.1,0.1,0.4,0.3,0.1]`
+- OFF 各轮帧耗时中位（ms）：`[0.20000000298023224,0.29999999701976776,0.20000000298023224,0.30000000447034836,0.29999999701976776]`
+- ON 各轮帧耗时中位（ms）：`[0.3999999985098839,0.3999999985098839,0.45000000298023224,0.4000000022351742,0.4000000059604645]`
+- 配对帧中位差（ON−OFF，ms）：`[0.2,0.1,0.25,0.1,0.1]`
 - OFF 帧中位的中位：**0.3 ms/帧**；ON 帧中位的中位：**0.4 ms/帧**
 - 中位差增量：**0.1 ms/帧（33.3333%）**；配对差的中位：**0.1 ms/帧**
 - 对照 `<3% 或 <0.2ms/帧` 参考线：`在本非正式窗粗测中满足参考线（仅供参考，不作正式低开销达标声明）`
-- **粗测解释与边界**：本循环把 2000 次真实 `bindFramebuffer`/`useProgram`/`uniform*` 状态切换压缩进约 0.3ms 的极密集纯状态窗口，且不含任何 draw 负载稀释，同时 headless SwiftShader 的 `performance.now()` 呈 0.1ms 量化阶梯（OFF 各轮中位 0.2–0.3ms、ON 各轮中位 0.5–0.6ms）。摊销到每次状态调用的包装附加成本约为 `(0.6-0.3)ms / 2000 ≈ 0.15µs/次`，但因基线绝对值小、百分比失真（显示 100%）且绝对差 0.3ms 高于 0.2ms 参考线，故**不判为低开销参考线通过**；正式 `<3% / <0.2ms` 低开销门必须在真场景 `frameMs/drawMs` 正式窗另行标定。
+- **粗测解释与边界（随本次实测动态生成，与上方结论一致）**：本次非正式窗粗测的 OFF 各轮帧中位为 [0.2,0.3,0.2,0.3,0.3] ms、ON 各轮帧中位为 [0.4,0.4,0.45,0.4,0.4] ms；OFF 帧中位的中位为 **0.3 ms/帧**、ON 帧中位的中位为 **0.4 ms/帧**，中位差增量为 **0.1 ms/帧（33.3333%）**。按每帧 2000 次状态调用摊销，单次 GL 调用附加成本约 **0.05 µs/次**。满足参考判据（<0.2ms/帧 条件：实测 0.1ms < 0.2ms → true；或 <3% 条件：实测 33.3333% < 3% → false），与 referenceTargetCheck.meetsReferenceTargetInThisNonFormalWindow=true 完全一致。注意：headless SwiftShader 下 performance.now() 呈 0.1ms 量化阶梯且该循环不含 draw 负载稀释，因此本结论**仅限非正式窗参考**，正式 <3% / <0.2ms 低开销门必须在真场景 frameMs/drawMs 正式窗另行标定。
 
 ## 5. 场景 D：GL 硬门裁决器负例拒绝与正例自检
 
@@ -99,17 +114,29 @@
 
 | 测试用例 | gateStatus | pass | 符合预期拒绝 | 关键 reasonCodes |
 |---|---|---|---|---|
-| `missing-windowValid` | `invalid` | `false` | 是 | `window-valid-not-true` |
-| `uiPassDepth-not-zero` | `invalid` | `false` | 是 | `ui-pass-depth-not-zero` |
+| `missing-windowValid` | `invalid` | `false` | 是 | `window-valid-not-true, window-flag-missing:windowValid` |
+| `uiPassDepth-not-zero` | `invalid` | `false` | 是 | `invalid-frame:ui-pass-depth-not-zero, ui-pass-depth-not-zero` |
 | `over-threshold-41-for-battleNoBackdrop` | `fail` | `false` | 是 | `threshold-exceeded:mean>40, threshold-exceeded:median>40` |
-| `windowValid-false` | `invalid` | `false` | 是 | `window-valid-not-true` |
-| `wrapperLosslessPass-false` | `invalid` | `false` | 是 | `wrapper-lossless-not-pass` |
+| `windowValid-false` | `invalid` | `false` | 是 | `window-flag-false:windowValid` |
+| `wrapperLosslessPass-false` | `invalid` | `false` | 是 | `window-flag-false:wrapperLosslessPass` |
 | `threshold-loosen-40-to-100-rejected` | `invalid` | `false` | 是 | `threshold-loosening-attempt:battleNoBackdrop` |
 | `allGlDrawCalls-not-sum` | `invalid` | `false` | 是 | `invalid-frame:identity-total-draw-mismatch` |
+| `map-battleNoBackdrop-broken-json` | `invalid` | `false` | 是 | `json-parse-failed:scenario.battleNoBackdrop, insufficient-ui-draw-frames` |
+| `map-battleNoBackdrop-n-a-string` | `invalid` | `false` | 是 | `json-parse-failed:scenario.battleNoBackdrop, insufficient-ui-draw-frames` |
+| `map-battleNoBackdrop-null` | `invalid` | `false` | 是 | `scenario-value-invalid:battleNoBackdrop, insufficient-ui-draw-frames` |
+| `map-battleNoBackdrop-empty-object` | `invalid` | `false` | 是 | `scenario-value-invalid:battleNoBackdrop, insufficient-ui-draw-frames` |
+| `duplicate-scenario-alias-bad-value` | `invalid` | `false` | 是 | `duplicate-scenario-alias-conflict:battleNoBackdrop, insufficient-ui-draw-frames` |
+| `envelope-windowValid-false-vs-options-true` | `invalid` | `false` | 是 | `window-flag-conflict:windowValid, window-flag-false:windowValid` |
+| `windowInfo-wrapperLosslessPass-false-vs-options-true` | `invalid` | `false` | 是 | `window-flag-conflict:wrapperLosslessPass, window-flag-false:wrapperLosslessPass` |
+| `pageErrors-nonempty-array` | `invalid` | `false` | 是 | `page-errors-nonzero:options` |
+| `pageErrorsTotal-nonzero` | `invalid` | `false` | 是 | `page-errors-nonzero:options` |
+| `statRule-median-rejected` | `invalid` | `false` | 是 | `stat-rule-not-allowed` |
+| `empty-map-object-rejected` | `invalid` | `false` | 是 | `no-valid-scenario-records-provided, records-invalid-shape, missing-scenario:battleNoBackdrop` |
+| `frame-chromeLockHeld-false-rejected` | `invalid` | `false` | 是 | `invalid-frame:window-flag-false:chromeLockHeld, window-flag-false:chromeLockHeld, invalid-frame:window-flag-conflict:chromeLockHeld` |
 
 裁决器另覆盖并拒绝：`allGlDrawCalls !== glDrawCallsUi + otherDrawCalls` 恒等式破坏、`Ui = Direct + BuildRun + OtherUiBucket` 子桶恒等式破坏、实例数与实例 draw 数矛盾（如 `instancesDrawnTotal=0` 而 `instanceDrawCalls>0`）、缺必需计数字段、`programSwitches > useProgramCalls`、`fboBindCalls` 分桶不平、非法阈值覆盖或试图放大阈值。
 
-单场景 `pass` 仅代表该场景记录有效且 mean/median ≤ 阈值；只有四场景全部给出记录并同时 pass（`allFourScenariosEvaluated=true` 且 `requireAllScenarios=true`）时才签发四场景完整证书 `fullM1FourScenarioCertificate=true`。
+单场景 `pass` 仅代表该场景记录有效且参与 UI 绘制帧的 `mean` 与 `median` 同时 ≤ 阈值（硬门固定 `mean-and-median` 规则，传 `statRule:'median'` 或 `'mean'` 判 `stat-rule-not-allowed` / `invalid`）。四场景证书 `fullM1FourScenarioCertificate` 的签发条件与代码完全一致：默认（`requireAllScenarios` 未传或 `true`）、未指定单场景 `options.scenario`、四场景全部提供有效记录并同时 pass、所有窗口标志来自所有来源均为 `true` 且无冲突、`uiPassDepth` 每帧均为 `0`、无 `pageErrors`/`pageErrorsTotal>0`，此时 `fullM1FourScenarioCertificate=true`；显式传 `requireAllScenarios:false` 或 `scenario` 参数（单场景模式）时**永不签发**该证书（`fullM1FourScenarioCertificate` 恒为 `false`）。
 
 ## 6. 纯 Node `--local-mock` 自检结果（离线可复现，无浏览器）
 
@@ -134,5 +161,5 @@
 ## 8. 纯 Node 单测记录（由 runner 在本地自动执行并写入）
 
 - 命令：`node --test test/gl-gate/*.test.mjs (3 files)`
-- 结果：`exitCode=0`、tests=24、pass=23、fail=0、skipped=1（skipped 项为未设 `AUDIT_RUN_REMOTE_GL_TESTS=1` 的远端 ssh 集成用例，按设计 skip；全程未启动任何浏览器）
+- 结果：`exitCode=0`、tests=31、pass=29、fail=0、skipped=2（runner 内置汇总在写盘前运行，跳过「落盘报告一致性」断言以避免自引用旧文件；该断言在写盘后的常规 `npm test` 中强制执行且已验证通过。skipped 项为未设 `AUDIT_RUN_REMOTE_GL_TESTS=1` 的远端 ssh 集成用例，按设计 skip；全程未启动任何浏览器）
 - 远端 ssh 浏览器用例未在默认单测中执行；如需实测重跑，设置 `AUDIT_RUN_REMOTE_GL_TESTS=1` 或直接运行 `node tools/gl-gate/run-gl-gate-verify.mjs`。

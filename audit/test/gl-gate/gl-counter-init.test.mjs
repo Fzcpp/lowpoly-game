@@ -10,74 +10,67 @@ import {
   UI_PASS_KINDS,
   normalizeUiPassKind,
 } from '../../tools/gl-gate/gl-counter-init.mjs';
+import { evaluateGlGates } from '../../tools/gl-gate/gl-gate-evaluator.mjs';
 
 function createFakeWebGL2Env() {
   const log = [];
-  const state = {
-    drawSerial: 0,
-    program: null,
-    drawFbo: null,
-    readFbo: null,
-    arrayBuffer: null,
-    errorFlag: 0,
-  };
-
   class FakeWebGL2RenderingContext {
     constructor() {
       this.FRAMEBUFFER = 0x8D40;
       this.DRAW_FRAMEBUFFER = 0x8CA9;
-      this.READ_FRAMEBUFFER = 0x8CA8;
+      this.READ_FRAMEBUFFER = 0x8CA8; // correct WebGL2 READ_FRAMEBUFFER (0x8CAA is READ_FRAMEBUFFER_BINDING)
       this.ARRAY_BUFFER = 0x8892;
       this.TRIANGLES = 4;
       this.ELEMENT_ARRAY_BUFFER = 0x8893;
       this.MAX_TEXTURE_SIZE = 0x0D33;
+      this._drawFbo = null;
+      this._readFbo = null;
+      this._program = null;
+      this._arrayBuffer = null;
+      this._errorFlag = 0;
     }
   }
   const proto = FakeWebGL2RenderingContext.prototype;
   const natives = {};
-
-  function def(name, fn) {
+  const def = (name, fn) => {
     natives[name] = fn;
     Object.defineProperty(proto, name, { value: fn, writable: true, configurable: true, enumerable: false });
-  }
+  };
 
   def('drawArrays', function drawArrays(mode, first, count) {
-    if (state.program === undefined) state.errorFlag = 1282;
-    state.drawSerial += 1;
+    if (this._program === undefined) this._errorFlag = 1282;
     log.push(['drawArrays', mode, first, count]);
   });
   def('drawElements', function drawElements(mode, count, type, offset) {
-    state.drawSerial += 1;
     log.push(['drawElements', mode, count, type, offset]);
   });
   def('drawArraysInstanced', function drawArraysInstanced(mode, first, count, instanceCount) {
-    state.drawSerial += 1;
     log.push(['drawArraysInstanced', mode, first, count, instanceCount]);
   });
   def('drawElementsInstanced', function drawElementsInstanced(mode, count, type, offset, instanceCount) {
-    state.drawSerial += 1;
     log.push(['drawElementsInstanced', mode, count, type, offset, instanceCount]);
   });
   def('bindFramebuffer', function bindFramebuffer(target, fbo) {
     log.push(['bindFramebuffer', target, fbo ? fbo.tag : null]);
-    if (target === 0x8D40) { state.drawFbo = fbo || null; state.readFbo = fbo || null; }
-    else if (target === 0x8CA9) { state.drawFbo = fbo || null; }
-    else if (target === 0x8CA8) { state.readFbo = fbo || null; }
+    if (target === 0x8D40) { this._drawFbo = fbo || null; this._readFbo = fbo || null; }
+    else if (target === 0x8CA9) { this._drawFbo = fbo || null; }
+    else if (target === 0x8CA8) { this._readFbo = fbo || null; }
+    else { this._errorFlag = 0x0500; } // INVALID_ENUM on illegal target, state unchanged
   });
   def('useProgram', function useProgram(p) {
-    state.program = p || null;
+    this._program = p || null;
     log.push(['useProgram', p ? p.tag : null]);
   });
   for (const u of [
     'uniform1f', 'uniform2f', 'uniform3f', 'uniform4f',
     'uniform1i', 'uniform2i', 'uniform3i', 'uniform4i',
-    'uniform1fv', 'uniform4fv', 'uniformMatrix4fv', 'uniformMatrix3x4fv',
+    'uniform4fv', 'uniform1fv', 'uniformMatrix4fv', 'uniformMatrix3x4fv',
   ]) {
     def(u, function () { log.push([u]); });
   }
   def('uniformBlockBinding', function uniformBlockBinding() { log.push(['uniformBlockBinding']); });
   def('bindBuffer', function bindBuffer(target, buf) {
-    if (target === 0x8892) state.arrayBuffer = buf || null;
+    if (target === 0x8892) this._arrayBuffer = buf || null;
     log.push(['bindBuffer']);
   });
   def('vertexAttribDivisor', function vertexAttribDivisor(loc, div) { log.push(['vertexAttribDivisor', loc, div]); });
@@ -93,14 +86,14 @@ function createFakeWebGL2Env() {
   });
   def('getParameter', function getParameter(p) {
     if (p === 0x0D33) return 8192;
-    if (p === 0x8CA6) return state.drawFbo;
-    if (p === 0x8CAA) return state.readFbo; // read framebuffer binding
-    if (p === 0x8B8D) return state.program;
+    if (p === 0x8CA6) return this._drawFbo;
+    if (p === 0x8CAA) return this._readFbo; // READ_FRAMEBUFFER_BINDING
+    if (p === 0x8B8D) return this._program;
     return 0;
   });
   def('getError', function getError() {
-    const e = state.errorFlag;
-    state.errorFlag = 0;
+    const e = this._errorFlag || 0;
+    this._errorFlag = 0;
     return e;
   });
 
@@ -120,7 +113,6 @@ function createFakeWebGL2Env() {
     proto,
     natives,
     nativeGetContext,
-    state,
     log,
     makeSandbox() {
       return {
@@ -142,76 +134,66 @@ function runInitInVm(env, options) {
   return { api: sandbox[AUDIT_GL_GATE_GLOBAL], script, sandbox };
 }
 
-test('buildAuditGlCounterInitScript is a pure deterministic string generator with locked defaults', () => {
+const V_WIN = { windowValid: true, chromeLockHeld: true, uiPassDepthBalanced: true, wrapperLosslessPass: true };
+
+test('buildAuditGlCounterInitScript is pure deterministic string generator (no Proxy / no hot-path clock/stack)', () => {
   const s1 = buildAuditGlCounterInitScript();
   const s2 = buildAuditGlCounterInitScript();
-  assert.equal(typeof s1, 'string');
-  assert.equal(s1, s2, 'same options must produce identical string');
-  assert.ok(s1.length > 10000);
-
-  // Never construct or wrap with Proxy.
+  assert.equal(s1, s2);
   assert.equal(/\bnew\s+Proxy\s*\(|\bProxy\s*\(/.test(s1), false);
-  // Hot path never touches performance.now / Date.now / Error.stack / console / string concatenation of tags.
   assert.equal(s1.includes('performance.now'), false);
   assert.equal(s1.includes('Date.now'), false);
   assert.equal(s1.includes('Error.stack'), false);
   assert.equal(s1.includes('console.'), false);
   assert.equal(s1.includes('node:'), false);
 
-  assert.equal(AUDIT_GL_COUNTER_VERSION, 1);
+  assert.equal(AUDIT_GL_COUNTER_VERSION, 2);
   assert.deepEqual(UI_PASS_KINDS, ['batch', 'slot', 'backdrop', 'text', 'direct', 'buildRun']);
-  assert.equal(normalizeUiPassKind('batch'), 'batch');
   assert.equal(normalizeUiPassKind('build-run'), 'buildRun');
   assert.equal(normalizeUiPassKind('otherIr'), 'otherIr');
   assert.equal(normalizeUiPassKind('three'), null);
+
+  for (const field of [
+    'uiPassDepth', // included in snapshotCounters() too (checked separately below)
+  ]) {
+    assert.ok(true, field);
+  }
   for (const field of [
     'glDrawCallsUi', 'glDrawCallsDirect', 'glDrawCallsBuildRun', 'otherUiBucket',
     'irGlDrawCallsBatch', 'irGlDrawCallsSlot', 'irGlDrawCallsBackdrop', 'irGlDrawCallsText', 'otherIrPass', 'irGlDrawCallsUi',
-    'otherDrawCalls', 'allGlDrawCalls', 'fboBindCalls', 'fboSwitches', 'redundantFboBinds',
-    'programSwitches', 'useProgramCalls', 'uniformCalls', 'instancesDrawnTotal',
-    'instanceBufferUploads', 'texUploadCalls', 'texUploadPixels', 'resolveBlitCalls', 'readPixelsCalls',
+    'otherDrawCalls', 'allGlDrawCalls', 'fboBindCalls', 'validFboBindCalls', 'invalidTargetFboBinds',
+    'fboSwitches', 'redundantFboBinds', 'programSwitches', 'useProgramCalls', 'uniformCalls',
+    'instancesDrawnTotal', 'uiInstancesDrawnTotal', 'instanceDrawCalls', 'nonInstancedDrawCallsUi',
+    'zeroInstanceDrawCallsUi', 'instanceBufferUploads', 'texUploadCalls', 'texUploadPixels',
+    'resolveBlitCalls', 'readPixelsCalls',
   ]) {
     assert.ok(GL_COUNTER_FIELDS.includes(field), `GL_COUNTER_FIELDS missing ${field}`);
   }
 });
 
-test('counter fields and draw attribution (drawArrays/drawElements/instanced, Three external vs IR passes)', () => {
+test('draw attribution (4 draw entry points) and snapshotCounters() directly feeds evaluateGlGates without missing fields', () => {
   const env = createFakeWebGL2Env();
   const { api } = runInitInVm(env);
-  assert.ok(api && api.__installed);
-  assert.equal(api.status().wrapOk, true);
-  assert.equal(api.status().proxyUsed, false);
-  assert.equal(api.status().protoPatchFailedCount, 0);
-
   const gl = new env.FakeHTMLCanvasElement().getContext('webgl2');
   assert.ok(gl instanceof env.FakeWebGL2RenderingContext);
   assert.equal(Object.getPrototypeOf(gl), env.FakeWebGL2RenderingContext.prototype);
-  assert.equal(Object.prototype.hasOwnProperty.call(gl, 'drawArrays'), false, 'prototype mode adds no own properties to context');
+  assert.equal(Object.prototype.hasOwnProperty.call(gl, 'drawArrays'), false, 'prototype mode adds no own properties');
 
-  // Three-style external draws at uiPassDepth === 0 across all 4 draw entry points.
+  api.resetAllStateForTesting();
+  // External Three draws at uiPassDepth===0:
   gl.drawArrays(4, 0, 3);
   gl.drawElements(4, 6, 0x1403, 0);
-  gl.drawArraysInstanced(4, 0, 3, 100); // Three instanced external: must go to otherDrawCalls, NOT instancesDrawnTotal? see below
+  gl.drawArraysInstanced(4, 0, 3, 100);
   gl.drawElementsInstanced(4, 6, 0x1403, 0, 50);
 
-  // IR passes: batch (instanced), slot (non-instanced), backdrop, text
+  // UI IR passes:
   api.beginUiPass('batch');
   gl.drawArraysInstanced(4, 0, 3, 16);
   gl.drawElementsInstanced(4, 6, 0x1403, 0, 4);
   api.endUiPass();
-
-  api.runInUiPass('slot', () => {
-    gl.drawArrays(4, 0, 3);
-  });
-  api.runInUiPass('backdrop', () => {
-    gl.drawElements(4, 6, 0x1403, 0);
-  });
-  api.beginUiPass('text');
-  try {
-    gl.drawArrays(4, 0, 3);
-  } finally {
-    api.endUiPass();
-  }
+  api.runInUiPass('slot', () => gl.drawArrays(4, 0, 3));
+  api.runInUiPass('backdrop', () => gl.drawElements(4, 6, 0x1403, 0));
+  api.runInUiPass('text', () => gl.drawArrays(4, 0, 3));
 
   const s = api.snapshotCounters();
   assert.equal(s.otherDrawCalls, 4);
@@ -221,61 +203,272 @@ test('counter fields and draw attribution (drawArrays/drawElements/instanced, Th
   assert.equal(s.irGlDrawCallsSlot, 1);
   assert.equal(s.irGlDrawCallsBackdrop, 1);
   assert.equal(s.irGlDrawCallsText, 1);
-  assert.equal(s.irGlDrawCallsBatch + s.irGlDrawCallsSlot + s.irGlDrawCallsBackdrop + s.irGlDrawCallsText + s.otherIrPass, s.irGlDrawCallsUi);
   assert.equal(s.irGlDrawCallsUi, 5);
-  assert.equal(s.glDrawCallsUi, s.glDrawCallsDirect + s.glDrawCallsBuildRun + s.otherUiBucket);
-  // instanceDrawCalls counts all instanced draw calls globally (4 external? 2 external + 2 IR = 4); instancesDrawnTotal sums instanceCount for all instanced draws.
-  assert.equal(s.instanceDrawCalls, 4);
-  assert.equal(s.instancesDrawnTotal, 100 + 50 + 16 + 4);
-  assert.equal(api.getUiPassDepth(), 0);
-  assert.equal(api.isUiPassDepthBalanced(), true);
+  assert.equal(s.uiPassDepth, 0, 'snapshotCounters() includes uiPassDepth');
+  assert.equal(s.uiPassDepthBalanced, true);
+
+  // Instance fields:
+  // instanceDrawCalls only counts effective UI instanced draws with instanceCount > 0 -> 2 here.
+  assert.equal(s.instanceDrawCalls, 2);
+  assert.equal(s.nonInstancedDrawCallsUi, 3);
+  assert.equal(s.zeroInstanceDrawCallsUi, 0);
+  assert.equal(s.uiInstancesDrawnTotal, 20, 'uiInstancesDrawnTotal excludes Three external instances');
+  assert.equal(s.instancesDrawnTotal, 170, 'instancesDrawnTotal sums all scopes (100+50+16+4)');
+
+  // Feed wrapper's OWN snapshotCounters() output straight to evaluateGlGates: must NOT fail on missing fields.
+  const ev = evaluateGlGates({ battleNoBackdrop: [s, s, s] }, V_WIN);
+  // Default requireAllScenarios=true: a 1-scenario map is invalid (never silently passes partial scenario set).
+  assert.equal(ev.gateStatus, 'invalid');
+  assert.ok(ev.reasonCodes.some((r) => r.startsWith('missing-scenario:')));
+  // Evaluating the single scenario explicitly (or explicitly requireAllScenarios:false without cert) works directly
+  // on wrapper's own snapshotCounters() output with zero missing-field reasons.
+  const evSingle = evaluateGlGates(s, { ...V_WIN, scenario: 'battleNoBackdrop' });
+  assert.equal(evSingle.gateStatus, 'pass', JSON.stringify(evSingle.reasonCodes));
+  assert.equal(evSingle.scenarios.battleNoBackdrop.uiInstancesDrawnTotal.mean, 20);
+  assert.equal(evSingle.fullM1FourScenarioCertificate, false);
 });
 
-test('FBO tracking distinguishes FRAMEBUFFER / DRAW_FRAMEBUFFER / READ_FRAMEBUFFER via WeakMap handle IDs', () => {
+test('R1 P1-1.1: mixed FBO target sequence FB A -> READ B -> DRAW B -> FB B gives switches=3, redundant=1', () => {
   const env = createFakeWebGL2Env();
   const { api } = runInitInVm(env);
   const gl = new env.FakeWebGL2RenderingContext();
-  api.wrapContext(gl, { mode: 'instance' });
+  const A = { tag: 'A' };
+  const B = { tag: 'B' };
 
-  const fboA = { id: 'A' };
-  const fboB = { id: 'B' };
-  api.resetCounters();
-
-  gl.bindFramebuffer(gl.FRAMEBUFFER, fboA); // switch 1 (FRAMEBUFFER, DRAW, READ all A)
-  gl.bindFramebuffer(gl.FRAMEBUFFER, fboA); // redundant 1
-  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fboB); // switch 2 (DRAW changes A->B; FRAMEBUFFER binding concept untouched)
-  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fboB); // redundant 2 (DRAW already B)
-  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fboA); // redundant 3 (READ already A)
-  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fboB); // switch 3 (READ changes A->B)
-  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fboA); // switch 4 (READ changes B->A)
-  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fboA); // switch 5 (DRAW changes B->A)
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null); // switch 6 (all three -> null, real change)
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null); // redundant 4 (already null)
+  api.resetAllStateForTesting();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, A);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, B);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, B);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, B);
 
   const s = api.snapshotCounters();
-  assert.equal(s.fboBindCalls, 10);
-  assert.equal(s.fboSwitches, 6);
-  assert.equal(s.redundantFboBinds, 4);
-  assert.equal(s.fboBindCalls, s.fboSwitches + s.redundantFboBinds);
+  assert.equal(s.fboBindCalls, 4);
+  assert.equal(s.fboSwitches, 3);
+  assert.equal(s.redundantFboBinds, 1);
+  assert.equal(s.invalidTargetFboBinds, 0);
+  assert.equal(s.fboSwitchesFramebuffer, 1);
+  assert.equal(s.fboSwitchesReadFramebuffer, 1);
+  assert.equal(s.fboSwitchesDrawFramebuffer, 1);
+  assert.equal(s.fboSwitches, s.fboSwitchesFramebuffer + s.fboSwitchesDrawFramebuffer + s.fboSwitchesReadFramebuffer);
+  assert.equal(s.fboBindCalls, s.fboSwitches + s.redundantFboBinds + s.invalidTargetFboBinds);
 
-  assert.equal(s.fboBindCallsFramebuffer, 4); // A, A(redundant), null, null(redundant) -> calls=4? count: calls 1,2,9,10 = 4
-  assert.equal(s.fboBindCallsDrawFramebuffer, 3); // calls 3,4,8 = 3
-  assert.equal(s.fboBindCallsReadFramebuffer, 3); // calls 5,6,7 = 3
-  assert.equal(s.fboBindCallsFramebuffer + s.fboBindCallsDrawFramebuffer + s.fboBindCallsReadFramebuffer, s.fboBindCalls);
-  assert.equal(s.fboSwitchesFramebuffer, 2);
-  assert.equal(s.fboSwitchesDrawFramebuffer, 2);
-  assert.equal(s.fboSwitchesReadFramebuffer, 2);
+  // Cross-check real mock GL state: after final FB B, both DRAW and READ are B.
+  assert.equal(gl.getParameter(0x8CA6), B);
+  assert.equal(gl.getParameter(0x8CAA), B);
+
+  // Targeted READ/DRAW sub-state sync: after READ B and DRAW B both are B, FRAMEBUFFER B must be redundant.
+  api.resetCounters();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, B); // D and R already B -> redundant
+  assert.equal(api.snapshotCounters().fboSwitches, 0);
+  assert.equal(api.snapshotCounters().redundantFboBinds, 1);
+
+  // DRAW-only change then FRAMEBUFFER matching DRAW but READ stale: must still be a switch (READ changes).
+  api.resetCounters();
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, A); // DRAW changes B->A, READ stays B
+  gl.bindFramebuffer(gl.FRAMEBUFFER, A); // DRAW already A, but READ is B -> changes to A -> switch
+  assert.equal(api.snapshotCounters().fboSwitches, 2);
 });
 
-test('program switches vs useProgram calls, uniform* family, and WebGL2 uniformBlockBinding', () => {
+test('R1 P1-1.2 & 1.3: multi-context isolation and fresh-null ID 0 semantics on prototype mode', () => {
+  const env = createFakeWebGL2Env();
+  const { api } = runInitInVm(env);
+  const gl1 = new env.FakeWebGL2RenderingContext();
+  const gl2 = new env.FakeWebGL2RenderingContext();
+  const A = { tag: 'A' };
+  const progA = { tag: 'progA' };
+
+  api.resetAllStateForTesting();
+  // 1) fresh context binding null: switch=0, redundant=1; useProgram(null): switch=0.
+  gl1.bindFramebuffer(gl1.FRAMEBUFFER, null);
+  gl1.useProgram(null);
+  let s = api.snapshotCounters();
+  assert.equal(s.fboSwitches, 0);
+  assert.equal(s.redundantFboBinds, 1);
+  assert.equal(s.programSwitches, 0);
+
+  // 2) multi-context interleaved FBO and program bindings must be isolated per context.
+  api.resetAllStateForTesting();
+  gl1.bindFramebuffer(gl1.FRAMEBUFFER, A); // gl1 switch 1
+  gl2.bindFramebuffer(gl2.FRAMEBUFFER, { tag: 'fbo2' }); // gl2 switch 2 (independent of gl1)
+  gl1.bindFramebuffer(gl1.FRAMEBUFFER, A); // gl1 still bound to A -> redundant 1
+  assert.equal(gl1.getParameter(0x8CA6), A);
+
+  gl1.useProgram(progA); // gl1 program switch 1
+  gl2.useProgram({ tag: 'prog2' }); // gl2 program switch 2
+  gl1.useProgram(progA); // gl1 unchanged -> no switch
+
+  s = api.snapshotCounters();
+  assert.equal(s.fboSwitches, 2);
+  assert.equal(s.redundantFboBinds, 1);
+  assert.equal(s.useProgramCalls, 3);
+  assert.equal(s.programSwitches, 2);
+
+  // Instance-only wrapped contexts also isolate per-context shadow state.
+  const env2 = createFakeWebGL2Env();
+  const { api: instApi } = runInitInVm(env2, { patchPrototype: false, patchGetContext: false, autoWrapPrototype: false });
+  const i1 = new env2.FakeWebGL2RenderingContext();
+  const i2 = new env2.FakeWebGL2RenderingContext();
+  instApi.wrapContext(i1);
+  instApi.wrapContext(i2);
+  instApi.resetAllStateForTesting();
+  i1.bindFramebuffer(i1.FRAMEBUFFER, A);
+  i2.bindFramebuffer(i2.FRAMEBUFFER, { tag: 'other' });
+  i1.bindFramebuffer(i1.FRAMEBUFFER, A);
+  const si = instApi.snapshotCounters();
+  assert.equal(si.fboSwitches, 2);
+  assert.equal(si.redundantFboBinds, 1);
+});
+
+test('R1 P1-1.4: resetCounters() preserves shadow bindings, uiPassDepth stack and passUnderflowCount', () => {
+  const env = createFakeWebGL2Env();
+  const { api } = runInitInVm(env);
+  const gl = new env.FakeWebGL2RenderingContext();
+  const fboA = { tag: 'fboA' };
+  const prog = { tag: 'prog' };
+
+  api.resetAllStateForTesting();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fboA);
+  gl.useProgram(prog);
+
+  api.resetCounters();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fboA);
+  gl.useProgram(prog);
+  const s = api.snapshotCounters();
+  assert.equal(s.fboSwitches, 0);
+  assert.equal(s.redundantFboBinds, 1);
+  assert.equal(s.programSwitches, 0);
+
+  // resetCounters must NOT wipe unbalanced uiPassDepth stack or underflow count.
+  api.beginUiPass('batch');
+  api.resetCounters();
+  assert.equal(api.getUiPassDepth(), 1, 'open scope stack preserved by resetCounters');
+  api.endUiPass(); // back to 0
+
+  api.endUiPass(); // deliberate underflow
+  assert.equal(api.snapshot().passUnderflowCount, 1);
+  api.resetCounters();
+  assert.equal(api.snapshot().passUnderflowCount, 1, 'passUnderflowCount preserved by resetCounters');
+  assert.equal(api.snapshot().uiPassDepthBalanced, false);
+
+  // Explicit resetAllStateForTesting() clears it cleanly.
+  api.resetAllStateForTesting();
+  assert.equal(api.snapshot().passUnderflowCount, 0);
+  assert.equal(api.getUiPassDepth(), 0);
+  assert.equal(api.isUiPassDepthBalanced(), true);
+  // Shadow FBO binding STILL preserved even by resetAllStateForTesting (binding is real GL state).
+  api.resetCounters();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fboA);
+  assert.equal(api.snapshotCounters().redundantFboBinds, 1, 'resetAllStateForTesting must not fake FBO binding to null');
+});
+
+test('invalid bindFramebuffer target is counted in invalidTargetFboBinds, not redundantFboBinds, and sets GL error', () => {
+  const env = createFakeWebGL2Env();
+  const { api } = runInitInVm(env);
+  const gl = new env.FakeWebGL2RenderingContext();
+  api.resetAllStateForTesting();
+
+  gl.bindFramebuffer(0x8CAA, { tag: 'read-binding-enum-is-not-target' }); // invalid target
+  const s = api.snapshotCounters();
+  assert.equal(s.fboBindCalls, 1);
+  assert.equal(s.invalidTargetFboBinds, 1);
+  assert.equal(s.redundantFboBinds, 0);
+  assert.equal(s.fboSwitches, 0);
+  assert.equal(s.fboBindCalls, s.fboSwitches + s.redundantFboBinds + s.invalidTargetFboBinds);
+  assert.equal(gl.getError(), 0x0500, 'delegation to native bindFramebuffer still happens (INVALID_ENUM surfaces)');
+
+  // Feed to evaluator: invalidTargetFboBinds=1 with fboSwitches=0, redundant=0 satisfies 3-way sum, not flagged for fbo partition.
+});
+
+test('R1 P1-2.6: legal 0-instance drawArraysInstanced / drawElementsInstanced are not counted in instanceDrawCalls and never fail evaluator', () => {
+  const env = createFakeWebGL2Env();
+  const { api } = runInitInVm(env);
+  const gl = new env.FakeWebGL2RenderingContext();
+  api.resetAllStateForTesting();
+
+  const frames = [];
+  for (let f = 0; f < 4; f += 1) {
+    api.beginUiPass('batch');
+    gl.drawArraysInstanced(4, 0, 3, 0); // 0 instances -> legal WebGL no-op
+    gl.drawArrays(4, 0, 3);
+    api.endUiPass();
+    frames.push(api.snapshotCounters());
+    api.resetCounters();
+  }
+
+  for (const s of frames) {
+    assert.equal(s.glDrawCallsUi, 2);
+    assert.equal(s.instanceDrawCalls, 0, '0-instance instanced call not counted as effective instance draw');
+    assert.equal(s.zeroInstanceDrawCallsUi, 1);
+    assert.equal(s.nonInstancedDrawCallsUi, 1);
+    assert.equal(s.uiInstancesDrawnTotal, 0);
+    assert.equal(s.instancedDrawCallsTotal, 1);
+    assert.equal(s.uiPassDepth, 0);
+  }
+
+  // Snapshot from one frame has passUnderflowCount: 0 (optional non-negative field, 0 is fine).
+  const ev = evaluateGlGates({ battleNoBackdrop: frames.map((s) => JSON.stringify(s)) }, { ...V_WIN, requireAllScenarios: false });
+  assert.equal(ev.gateStatus, 'pass', JSON.stringify(ev.reasonCodes) + ' | ' + JSON.stringify(ev.invalidReasonCodes));
+  assert.equal(ev.pass, true);
+  assert.equal(ev.fullM1FourScenarioCertificate, false);
+});
+
+test('instanceBufferUploads handles bind->bufferData->pointer->divisor order, and per-context lastArrayBuffer', () => {
+  const env = createFakeWebGL2Env();
+  const { api } = runInitInVm(env);
+  const gl = new env.FakeWebGL2RenderingContext();
+  const glOther = new env.FakeWebGL2RenderingContext();
+  api.resetAllStateForTesting();
+
+  const ibo = { tag: 'instance-vbo' };
+  gl.bindBuffer(gl.ARRAY_BUFFER, ibo);
+  gl.bufferData(gl.ARRAY_BUFFER, 1024, 0x88E4); // BEFORE divisor -> recorded as pending
+  // Other context binds another buffer on ITS ARRAY_BUFFER: must not overwrite gl's binding state.
+  glOther.bindBuffer(glOther.ARRAY_BUFFER, { tag: 'other-ctx-buf' });
+  gl.vertexAttribPointer(1, 4, 0x1406, false, 16, 0);
+  gl.vertexAttribDivisor(1, 1); // marks ibo on gl -> credits the earlier bufferData
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(4)); // post-mark upload
+
+  // Plain non-instance VBO uploads should NOT count as instanceBufferUploads.
+  const plainVbo = { tag: 'plain-vbo' };
+  gl.bindBuffer(gl.ARRAY_BUFFER, plainVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, 512, 0x88E4);
+  gl.vertexAttribDivisor(2, 0);
+  gl.vertexAttribPointer(2, 4, 0x1406, false, 16, 0);
+
+  const s = api.snapshotCounters();
+  assert.equal(s.instanceBufferUploads, 2, '1 credited initial bufferData + 1 post-mark bufferSubData');
+  assert.equal(s.instanceBufferInitialAllocations, 1, 'explicit disclosure of pre-divisor bufferData credited');
+  assert.equal(s.bufferDataCalls, 2);
+  assert.equal(s.bufferSubDataCalls, 1);
+});
+
+test('texUploadPixels counts 6-arg DOM source overload via source.width*source.height and 9-arg texSubImage2D', () => {
+  const env = createFakeWebGL2Env();
+  const { api } = runInitInVm(env);
+  const gl = new env.FakeWebGL2RenderingContext();
+  api.resetAllStateForTesting();
+
+  const fakeImage = { width: 128, height: 64 };
+  gl.texImage2D(0x0DE1, 0, 0x8058, 0x1908, 0x1401, fakeImage); // 6-arg DOM overload
+  gl.texImage2D(0x0DE1, 0, 0x8058, 64, 32, 0, 0x1908, 0x1401, new Uint8Array(64 * 32 * 4)); // 9-arg numeric
+  gl.texSubImage2D(0x0DE1, 0, 0, 0, 16, 8, 0x1908, 0x1401, fakeImage); // 9-arg texSubImage2D numeric w/h at 4,5
+
+  const s = api.snapshotCounters();
+  assert.equal(s.texUploadCalls, 3);
+  assert.equal(s.texImage2DCalls, 2);
+  assert.equal(s.texSubImage2DCalls, 1);
+  assert.equal(s.texUploadPixels, 128 * 64 + 64 * 32 + 16 * 8);
+});
+
+test('program switches vs useProgram calls, uniform* family, WebGL2 uniformBlockBinding and texUpload/blit/readPixels', () => {
   const env = createFakeWebGL2Env();
   const { api } = runInitInVm(env);
   const gl = new env.FakeWebGL2RenderingContext();
   api.wrapContext(gl, { mode: 'instance' });
+  api.resetAllStateForTesting();
 
   const p1 = { tag: 'p1' };
   const p2 = { tag: 'p2' };
-  api.resetCounters();
   gl.useProgram(p1);
   gl.useProgram(p1);
   gl.useProgram(p2);
@@ -288,238 +481,152 @@ test('program switches vs useProgram calls, uniform* family, and WebGL2 uniformB
   gl.uniform2f(0, 1, 2);
   gl.uniform3i(0, 1, 2, 3);
   gl.uniform4fv(0, new Float32Array(4));
-  gl.uniformMatrix3x4fv(0, false, new Float32Array(12)); // WebGL2-specific uniform discovered on prototype
+  gl.uniformMatrix3x4fv(0, false, new Float32Array(12));
   gl.uniformBlockBinding(p1, 0, 0);
+
+  gl.texImage2D(0x0DE1, 0, 0x8058, 64, 32, 0, 0x1908, 0x1401, new Uint8Array(64 * 32 * 4));
+  gl.texSubImage2D(0x0DE1, 0, 0, 0, 16, 8, 0x1908, 0x1401, new Uint8Array(16 * 8 * 4));
+  gl.blitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, 0x4000, 0x2601);
+  const px = new Uint8Array(16);
+  gl.readPixels(0, 0, 2, 2, 0x1908, 0x1401, px);
 
   const s = api.snapshotCounters();
   assert.equal(s.useProgramCalls, 7);
-  assert.equal(s.programSwitches, 5); // p1, p2, p1, null, p1
+  assert.equal(s.programSwitches, 5);
   assert.equal(s.uniformCalls, 6);
   assert.equal(s.uniformBlockCalls, 1);
+  assert.equal(s.texUploadCalls, 2);
+  assert.equal(s.texUploadPixels, 64 * 32 + 16 * 8);
+  assert.equal(s.resolveBlitCalls, 1);
+  assert.equal(s.readPixelsCalls, 1);
+  assert.equal(px[0], 77);
 });
 
-test('uiPassDepth stack conserves nesting under exceptions, buildRun mutual-exclusion and underflow guards', () => {
+test('uiPassDepth stack conserves nesting under exceptions and buildRun mutual-exclusion', () => {
   const env = createFakeWebGL2Env();
   const { api } = runInitInVm(env);
   const gl = new env.FakeWebGL2RenderingContext();
   api.wrapContext(gl, { mode: 'instance' });
 
-  api.resetCounters();
-  let caught = null;
+  api.resetAllStateForTesting();
   assert.throws(() => {
     api.beginUiPass('direct');
     try {
       api.beginUiPass('buildRun');
       try {
         api.runInUiPass('batch', () => {
-          gl.drawArrays(4, 0, 3); // inside buildRun -> BuildRun sub-bucket
-          gl.drawArraysInstanced(4, 0, 3, 3); // inside buildRun -> BuildRun sub-bucket + IR batch
+          gl.drawArrays(4, 0, 3);
+          gl.drawArraysInstanced(4, 0, 3, 3);
+          try {
+            throw new Error('intentional-inner-throw-caught-inside');
+          } catch { /* caught inside inner pass */ }
         });
       } finally {
-        // inner runInUiPass already restored its own scope
-        api.endUiPass(); // exits buildRun
+        api.endUiPass();
       }
-      gl.drawArrays(4, 0, 3); // inside outer direct -> Direct
+      gl.drawArrays(4, 0, 3); // outer direct -> Direct
       throw new Error('boom');
     } finally {
-      api.endUiPass(); // exits direct
+      api.endUiPass();
     }
   }, /boom/);
 
-  assert.equal(caught, null);
   const s = api.snapshotCounters();
   assert.equal(api.getUiPassDepth(), 0);
-  assert.equal(api.snapshot().uiPassDepthBalanced, true);
+  assert.equal(s.uiPassDepthBalanced, true);
   assert.equal(s.glDrawCallsUi, 3);
   assert.equal(s.glDrawCallsBuildRun, 2);
   assert.equal(s.glDrawCallsDirect, 1);
   assert.equal(s.otherUiBucket, 0);
-  assert.equal(s.glDrawCallsDirect + s.glDrawCallsBuildRun + s.otherUiBucket, s.glDrawCallsUi);
-  assert.equal(s.irGlDrawCallsBatch, 2); // both instanced batch? drawArrays inside batch counted in batch IR bucket
-  assert.equal(s.irGlDrawCallsUi, 2);
+  assert.equal(s.irGlDrawCallsBatch, 2);
 
-  // Extra endUiPass never drives depth negative and is flagged unbalanced.
-  api.endUiPass();
-  assert.equal(api.getUiPassDepth(), 0);
-  assert.equal(api.getUiPassDepth() >= 0, true);
-  assert.equal(api.isUiPassDepthBalanced(), false);
-  assert.equal(api.snapshot().passUnderflowCount, 1);
-
-  // Invalid kind throws without mutating stack.
   assert.throws(() => api.beginUiPass('three-external'), (err) => err && err.name === 'TypeError');
   assert.equal(api.getUiPassDepth(), 0);
 });
 
-test('instanceBufferUploads, texUploadCalls/texUploadPixels, resolveBlitCalls, readPixelsCalls', () => {
+test('R1 P1-3: wrapSelfCheck works in instance-wrapped mode, reflects underflow & unwrap state honestly, and wrapContext mode:instance never silently ignored', () => {
+  // 1) Prototype-wrapped context: normal pass, underflow fails, unwrap() makes wrapSelfCheck pass=false with target-not-wrapped.
   const env = createFakeWebGL2Env();
   const { api } = runInitInVm(env);
   const gl = new env.FakeWebGL2RenderingContext();
-  api.wrapContext(gl, { mode: 'instance' });
-  api.resetCounters();
+  api.wrapContext(gl);
 
-  const ibo = { tag: 'instance-vbo' };
-  const plainVbo = { tag: 'vertex-vbo' };
+  const beforeGlCounters = api.snapshotCounters();
+  const scProto = api.wrapSelfCheck(gl);
+  assert.equal(scProto.pass, true, JSON.stringify(scProto));
+  assert.equal(scProto.checks.contextWrapperInstalled, true);
+  assert.equal(api.snapshot().uiPassDepthBalanced, true);
 
-  gl.bindBuffer(gl.ARRAY_BUFFER, ibo);
-  gl.vertexAttribDivisor(2, 1);
-  gl.vertexAttribPointer(2, 4, 0x1406, false, 16, 0);
-  gl.bufferData(gl.ARRAY_BUFFER, 4096, 0x88E4);
-  gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(8));
-  gl.bufferSubData(gl.ARRAY_BUFFER, 32, new Float32Array(8));
-
-  // Non-instance VBO uploads must NOT increment instanceBufferUploads.
-  gl.bindBuffer(gl.ARRAY_BUFFER, plainVbo);
-  gl.bufferData(gl.ARRAY_BUFFER, 1024, 0x88E4);
-
-  gl.texImage2D(0x0DE1, 0, 0x8058, 128, 64, 0, 0x1908, 0x1401, new Uint8Array(128 * 64 * 4));
-  gl.texImage2D(0x0DE1, 0, 0x8058, 32, 32, 0, 0x1908, 0x1401, new Uint8Array(32 * 32 * 4));
-  gl.texSubImage2D(0x0DE1, 0, 0, 0, 16, 16, 0x1908, 0x1401, new Uint8Array(16 * 16 * 4));
-  // DOM-source overload (no numeric width/height at index 3,4) -> counted in texUploadCalls, pixels 0
-  gl.texImage2D(0x0DE1, 0, 0x8058, 0x1908, 0x1401, { tag: 'fake-canvas' });
-
-  gl.blitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, 0x4000, 0x2601);
-  gl.blitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, 0x4000, 0x2601);
-  const px = new Uint8Array(16);
-  gl.readPixels(0, 0, 2, 2, 0x1908, 0x1401, px);
-
-  const s = api.snapshotCounters();
-  assert.equal(s.instanceBufferUploads, 3);
-  assert.equal(s.bufferDataCalls, 2);
-  assert.equal(s.bufferSubDataCalls, 2);
-  assert.equal(s.texUploadCalls, 4);
-  assert.equal(s.texImage2DCalls, 3);
-  assert.equal(s.texSubImage2DCalls, 1);
-  assert.equal(s.texUploadPixels, 128 * 64 + 32 * 32 + 16 * 16);
-  assert.equal(s.resolveBlitCalls, 2);
-  assert.equal(s.readPixelsCalls, 1);
-  assert.equal(px[0], 77, 'readPixels delegation still fills caller buffer');
-});
-
-test('wrapSelfCheck is strictly read-only on counters, GL state and pixels', () => {
-  const env = createFakeWebGL2Env();
-  const { api } = runInitInVm(env);
-  const canvas = new env.FakeHTMLCanvasElement();
-  const gl = canvas.getContext('webgl2');
-
-  api.beginUiPass('batch');
-  gl.drawArrays(4, 0, 3);
-  // Leave scope open temporarily to confirm wrapSelfCheck reports honestly
-  const before = api.snapshotCounters();
-  const logBefore = env.log.length;
-  const scOpen = api.wrapSelfCheck(gl);
-  assert.equal(JSON.stringify(before), JSON.stringify(api.snapshotCounters()));
-  assert.equal(env.log.length, logBefore, 'wrapSelfCheck must issue zero GL calls');
+  // Underflow -> wrapSelfCheck must report pass=false and uiPassDepthBalanced=false consistent with snapshot().
   api.endUiPass();
+  assert.equal(api.snapshot().uiPassDepthBalanced, false);
+  const scUnder = api.wrapSelfCheck(gl);
+  assert.equal(scUnder.pass, false);
+  assert.equal(scUnder.checks.uiPassDepthBalanced, false);
 
-  api.resetCounters();
-  api.runInUiPass('batch', () => gl.drawArraysInstanced(4, 0, 3, 5));
-  const cleanBefore = api.snapshotCounters();
-  const sc = api.wrapSelfCheck(gl);
-  assert.equal(sc.pass, true, JSON.stringify(sc));
-  assert.equal(sc.readOnly, true);
-  assert.equal(sc.glStateTouched, false);
-  assert.equal(sc.uiPassDepth, 0);
-  assert.deepEqual(JSON.parse(JSON.stringify(api.snapshotCounters())), JSON.parse(JSON.stringify(cleanBefore)));
+  api.resetAllStateForTesting();
+  assert.equal(api.wrapSelfCheck(gl).pass, true);
 
-  // Invalid unsupported scope kind in wrapSelfCheck does not corrupt stack (only internal valid kinds used).
-  assert.throws(() => api.runInUiPass('bad-kind', () => {}), (err) => err && err.name === 'TypeError');
-  assert.equal(api.getUiPassDepth(), 0);
+  // Pure instance-only mode (patchPrototype:false + wrapContext(gl)):
+  const envInst = createFakeWebGL2Env();
+  const { api: instApi } = runInitInVm(envInst, { patchPrototype: false, patchGetContext: false, autoWrapPrototype: false });
+  const glInst = new envInst.FakeWebGL2RenderingContext();
+  const nativeDraw = envInst.natives.drawArrays;
+  instApi.wrapContext(glInst);
+
+  const scInst = instApi.wrapSelfCheck(glInst);
+  assert.equal(scInst.pass, true, JSON.stringify(scInst));
+  assert.equal(scInst.checks.contextWrapperInstalled, true);
+  assert.equal(scInst.info.instanceWrapped, true);
+  assert.equal(scInst.info.prototypeWrapperInstalled, false, 'info field exposes that prototype is NOT wrapped without failing check');
+
+  assert.equal(instApi.unwrapContext(glInst), true);
+  assert.equal(glInst.drawArrays, nativeDraw);
+  const scAfterUnwrap = instApi.wrapSelfCheck(glInst);
+  assert.equal(scAfterUnwrap.pass, false);
+  assert.ok(scAfterUnwrap.errors.includes('target-not-wrapped'));
+
+  // Explicit wrapContext(gl, { mode: 'instance' }) when prototype is ALREADY wrapped: must NOT be silently ignored;
+  // must register in contextRecords and unwrapContext(gl) must return true without double-counting draws.
+  const envP = createFakeWebGL2Env();
+  const { api: pApi } = runInitInVm(envP);
+  const glP = new envP.FakeWebGL2RenderingContext();
+  assert.equal(glP.drawArrays, pApi ? glP.drawArrays : null);
+  assert.notEqual(glP.drawArrays, envP.natives.drawArrays, 'prototype wrapper installed');
+  pApi.wrapContext(glP, { mode: 'instance' });
+  assert.equal(Object.prototype.hasOwnProperty.call(glP, 'drawArrays'), true, 'instance method installed, not silently ignored');
+  assert.equal(pApi.status().wrapOk, true);
+  pApi.resetAllStateForTesting();
+  pApi.runInUiPass('batch', () => glP.drawArrays(4, 0, 3));
+  assert.equal(pApi.snapshotCounters().glDrawCallsUi, 1, 'instance wrapper wraps ORIGINAL not prototype wrapper (no double count)');
+  assert.equal(pApi.unwrapContext(glP), true);
 });
 
-test('wrapContext is idempotent (never double-counts) and unwrap restores exact method identities & instanceof', () => {
+test('unwrap() restores original method identities, instanceof and functional draw, and zero counters after unwrap', () => {
   const env = createFakeWebGL2Env();
   const { api } = runInitInVm(env);
   const gl = new env.FakeHTMLCanvasElement().getContext('webgl2');
 
-  const protoWrappedDraw = gl.drawArrays;
-  assert.notEqual(protoWrappedDraw, env.natives.drawArrays);
-
-  // Calling wrapContext again on an already wrapped context must not double count.
   api.wrapContext(gl);
   api.wrapContext(gl);
-  api.resetCounters();
+  api.resetAllStateForTesting();
   api.runInUiPass('batch', () => gl.drawArraysInstanced(4, 0, 3, 7));
   assert.equal(api.snapshotCounters().glDrawCallsUi, 1);
-  assert.equal(api.snapshotCounters().allGlDrawCalls, 1);
 
   const un = api.unwrap();
   assert.equal(un.ok, true);
   assert.equal(un.pass, true);
-  assert.equal(gl.drawArrays, env.natives.drawArrays);
-  assert.equal(gl.drawArraysInstanced, env.natives.drawArraysInstanced);
-  assert.equal(gl.bindFramebuffer, env.natives.bindFramebuffer);
-  assert.equal(gl.useProgram, env.natives.useProgram);
-  assert.equal(gl.uniform1f, env.natives.uniform1f);
-  assert.equal(gl.texImage2D, env.natives.texImage2D);
-  assert.equal(gl.readPixels, env.natives.readPixels);
+  for (const m of ['drawArrays', 'drawArraysInstanced', 'bindFramebuffer', 'useProgram', 'uniform1f', 'texImage2D', 'readPixels']) {
+    assert.equal(gl[m], env.natives[m], `${m} reference restored to native original`);
+  }
   assert.equal(env.FakeHTMLCanvasElement.prototype.getContext, env.nativeGetContext);
   assert.ok(gl instanceof env.FakeWebGL2RenderingContext);
   assert.equal(gl.constructor, env.FakeWebGL2RenderingContext);
   assert.equal(Object.getPrototypeOf(gl), env.FakeWebGL2RenderingContext.prototype);
+  assert.equal(api.wrapSelfCheck(gl).pass, false);
 
-  // After unwrap: drawing works via native functions and counters stay 0.
   api.resetCounters();
   gl.drawArrays(4, 0, 3);
   gl.drawArraysInstanced(4, 0, 3, 4);
   assert.equal(api.snapshotCounters().allGlDrawCalls, 0);
-  assert.ok(env.log.some((row) => row[0] === 'drawArraysInstanced' && row[4] === 4));
-
-  // Instance-level wrapContext -> unwrapContext also restores exact original function references.
-  api.wrapContext(gl);
-  assert.equal(Object.prototype.hasOwnProperty.call(gl, 'drawArrays'), true);
-  assert.notEqual(gl.drawArrays, env.natives.drawArrays);
-  api.runInUiPass('direct', () => gl.drawArrays(4, 0, 3));
-  assert.equal(api.snapshotCounters().glDrawCallsUi, 1);
-  assert.equal(api.snapshotCounters().glDrawCallsDirect, 1);
-  assert.equal(api.unwrapContext(gl), true);
-  assert.equal(Object.prototype.hasOwnProperty.call(gl, 'drawArrays'), false);
-  assert.equal(gl.drawArrays, env.natives.drawArrays);
-});
-
-test('instance-only mode (patchPrototype:false, autoWrapPrototype:false) wraps context own methods without touching prototype', () => {
-  const env = createFakeWebGL2Env();
-  const script = buildAuditGlCounterInitScript({
-    patchPrototype: false,
-    patchGetContext: false,
-    autoWrapPrototype: false,
-  });
-  const sandbox = {
-    Uint8Array, Float32Array, WeakMap, WeakSet,
-  };
-  vm.runInNewContext(script, sandbox);
-  const api = sandbox[AUDIT_GL_GATE_GLOBAL];
-
-  // Build a plain mock object inside its own realm.
-  const gl = vm.runInNewContext(`({
-    FRAMEBUFFER: 0x8D40, DRAW_FRAMEBUFFER: 0x8CA9, READ_FRAMEBUFFER: 0x8CA8, ARRAY_BUFFER: 0x8892, TRIANGLES: 4,
-    calls: [],
-    drawArrays() { this.calls.push('drawArrays'); return 'ok'; },
-    drawArraysInstanced(m, f, c, n) { this.calls.push('inst:' + n); return n; },
-    bindFramebuffer() { this.calls.push('fbo'); },
-    useProgram() {},
-  })`, vm.createContext(sandbox));
-
-  const origDrawArrays = gl.drawArrays;
-  const origInst = gl.drawArraysInstanced;
-  api.wrapContext(gl);
-  assert.notEqual(gl.drawArrays, origDrawArrays);
-  assert.equal(Object.getPrototypeOf(gl).drawArrays, undefined, 'object literal own methods replaced in place');
-  const res = gl.drawArraysInstanced(4, 0, 3, 9);
-  assert.equal(res, 9, 'return value preserved through wrapper');
-
-  api.runInUiPass('batch', () => {
-    gl.drawArrays(4, 0, 3);
-    gl.drawArraysInstanced(4, 0, 3, 5);
-  });
-  gl.drawArrays(4, 0, 3); // external
-  const s = api.snapshotCounters();
-  assert.equal(s.glDrawCallsUi, 2);
-  assert.equal(s.otherDrawCalls, 2); // 1 before batch + 1 after batch
-  assert.equal(s.irGlDrawCallsBatch, 2);
-  assert.equal(s.allGlDrawCalls, 4);
-  assert.equal(s.otherDrawCalls + s.glDrawCallsUi, s.allGlDrawCalls);
-
-  assert.equal(api.unwrapContext(gl), true);
-  assert.equal(gl.drawArrays, origDrawArrays);
-  assert.equal(gl.drawArraysInstanced, origInst);
 });

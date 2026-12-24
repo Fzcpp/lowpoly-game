@@ -1,4 +1,4 @@
-// M101 GL hard-gate evaluator (docs/06 §2.3, §5.3–§5.4).
+// M101 GL hard-gate evaluator (docs/06 §2.3, §5.3–§5.4, R1 fail-closed hardening).
 // Pure JS, zero node:* imports, zero DOM access: safe to import from Node or execute inside a browser page.
 
 export const GL_GATE_THRESHOLDS = Object.freeze({
@@ -34,7 +34,7 @@ export const GL_GATE_SCENARIO_ALIASES = Object.freeze({
   ],
 });
 
-// Fields that MUST be present as non-negative integers on every record before any gate may pass.
+// Every field below must be present as a non-negative integer on every frame record (uiPassDepth must === 0).
 export const REQUIRED_COUNTER_FIELDS = Object.freeze([
   'glDrawCallsUi',
   'glDrawCallsDirect',
@@ -55,22 +55,36 @@ export const REQUIRED_COUNTER_FIELDS = Object.freeze([
   'useProgramCalls',
   'uniformCalls',
   'instancesDrawnTotal',
+  'instanceDrawCalls',
+  'nonInstancedDrawCallsUi',
+  'uiPassDepth',
 ]);
 
 const OPTIONAL_NONNEG_INT_FIELDS = Object.freeze([
-  'instanceDrawCalls',
-  'nonInstancedDrawCallsUi',
+  'invalidTargetFboBinds',
+  'uiInstancesDrawnTotal',
+  'zeroInstanceDrawCallsUi',
+  'instancedDrawCallsTotal',
   'instanceBufferUploads',
   'texUploadCalls',
   'texUploadPixels',
   'resolveBlitCalls',
   'readPixelsCalls',
-  'programSwitches',
+  'passUnderflowCount',
 ]);
 
+const WINDOW_FLAG_KEYS = Object.freeze(['windowValid', 'chromeLockHeld', 'uiPassDepthBalanced', 'wrapperLosslessPass']);
+const FIXED_STAT_RULE = 'mean-and-median';
 const DEFAULT_MIN_UI_FRAMES = 1;
-const DEFAULT_STAT_RULE = 'mean-and-median';
-const VALID_STAT_RULES = new Set(['mean-and-median', 'mean', 'median']);
+
+export const SCENARIO_LABELS = Object.freeze({
+  battleNoBackdrop: '对战无实时 backdrop（M1 GL draw ≤40）',
+  battleTwoLiveBackdrop: '对战保留 2 个实时 backdrop（M1 GL draw ≤120）',
+  deckScrollPrebaked: '卡组滚动预烘 backdrop（M1 GL draw ≤45）',
+  deckScrollLive: '卡组滚动实时 backdrop（M1 GL draw ≤100）',
+});
+
+const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -78,6 +92,10 @@ function isPlainObject(value) {
 
 function isNonNegativeInt(value) {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function dedupe(arr) {
+  return Array.from(new Set(arr.filter((x) => typeof x === 'string' && x.length > 0)));
 }
 
 function median(sortedValues) {
@@ -101,42 +119,129 @@ function summarizeNumbers(values) {
   };
 }
 
-function parseJsonCandidate(input, reasonCodes, label) {
-  if (typeof input === 'string') {
-    try {
-      return JSON.parse(input);
-    } catch {
-      reasonCodes.push('json-parse-failed:' + label);
-      return null;
+function resolveScenarioKey(raw) {
+  if (typeof raw !== 'string') return null;
+  if (hasOwn(GL_GATE_THRESHOLDS, raw)) return raw;
+  for (const [canonical, aliases] of Object.entries(GL_GATE_SCENARIO_ALIASES)) {
+    if (aliases.includes(raw)) return canonical;
+  }
+  return null;
+}
+
+function isKnownScenarioAlias(key) {
+  return resolveScenarioKey(key) !== null;
+}
+
+function tryParseJson(value, errorCollector, label) {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    errorCollector.push('json-parse-failed:' + label);
+    return undefined;
+  }
+}
+
+// Validate pageErrors fields from any container. Returns list of reason strings (empty = OK).
+function checkPageErrorsFields(container, sourceLabel) {
+  if (!isPlainObject(container)) return [];
+  const out = [];
+  if (hasOwn(container, 'pageErrorsTotal') && container.pageErrorsTotal !== undefined) {
+    const v = container.pageErrorsTotal;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v > 0) {
+      out.push('page-errors-nonzero:' + sourceLabel);
+    } else if (v < 0) {
+      out.push('page-errors-invalid:' + sourceLabel);
     }
   }
-  return input;
-}
-
-function normalizeWindowInfo(options) {
-  const opts = isPlainObject(options) ? options : {};
-  const nested = isPlainObject(opts.windowInfo) ? opts.windowInfo : (isPlainObject(opts.window) ? opts.window : {});
-  const pick = (key) => {
-    if (Object.prototype.hasOwnProperty.call(opts, key)) return opts[key];
-    return nested[key];
-  };
-  return {
-    windowValid: pick('windowValid'),
-    chromeLockHeld: pick('chromeLockHeld'),
-    uiPassDepthBalanced: pick('uiPassDepthBalanced'),
-    wrapperLosslessPass: pick('wrapperLosslessPass'),
-  };
-}
-
-function validateWindowInfo(win, reasonCodes) {
-  // Strict: missing flags (undefined) are just as invalid as false or 0.
-  if (win.windowValid !== true) reasonCodes.push('window-valid-not-true');
-  if (win.chromeLockHeld !== true) reasonCodes.push('chrome-lock-not-held');
-  if (win.uiPassDepthBalanced !== true) {
-    reasonCodes.push('window-ui-pass-depth-unbalanced');
-    reasonCodes.push('ui-pass-depth-not-zero');
+  if (hasOwn(container, 'pageerrorCount') && container.pageerrorCount !== undefined) {
+    const v = container.pageerrorCount;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v > 0) {
+      out.push('page-errors-nonzero:' + sourceLabel);
+    } else if (v < 0) {
+      out.push('page-errors-invalid:' + sourceLabel);
+    }
   }
-  if (win.wrapperLosslessPass !== true) reasonCodes.push('wrapper-lossless-not-pass');
+  if (hasOwn(container, 'pageErrors') && container.pageErrors !== undefined && container.pageErrors !== null) {
+    const v = container.pageErrors;
+    if (Array.isArray(v)) {
+      if (v.length > 0) out.push('page-errors-nonzero:' + sourceLabel);
+    } else if (typeof v === 'number') {
+      if (!Number.isFinite(v) || v !== 0) out.push('page-errors-nonzero:' + sourceLabel);
+    } else {
+      // Any unexpected non-empty non-array shape (strings/objects) for pageErrors is not an explicit 0.
+      out.push('page-errors-invalid:' + sourceLabel);
+    }
+  }
+  return out;
+}
+
+// Collect window flag values across all sources and enforce fail-closed semantics:
+// any explicit false, non-true value (when present), cross-source conflict, or missing top-level
+// required window flag => invalid with explicit reason codes.
+function evaluateWindowFlags(envelopeObj, options) {
+  const reasonCodes = [];
+  const flagValues = {};
+  for (const k of WINDOW_FLAG_KEYS) flagValues[k] = [];
+
+  const addFromContainer = (container, label) => {
+    if (!isPlainObject(container)) return;
+    for (const k of WINDOW_FLAG_KEYS) {
+      if (hasOwn(container, k) && container[k] !== undefined) {
+        flagValues[k].push({ value: container[k], label });
+      }
+    }
+  };
+
+  // Top-level options & options.windowInfo & options.window & envelope & envelope.windowInfo
+  addFromContainer(envelopeObj, 'envelope');
+  addFromContainer(envelopeObj && isPlainObject(envelopeObj.windowInfo) ? envelopeObj.windowInfo : null, 'envelope.windowInfo');
+  addFromContainer(options, 'options');
+  addFromContainer(options && isPlainObject(options.windowInfo) ? options.windowInfo : null, 'options.windowInfo');
+  addFromContainer(options && isPlainObject(options.window) ? options.window : null, 'options.window');
+
+  const normalizedFlags = {};
+  for (const k of WINDOW_FLAG_KEYS) {
+    const list = flagValues[k];
+    const hasFalse = list.some((entry) => entry.value === false);
+    const hasNonTrue = list.some((entry) => entry.value !== true);
+    const hasTrue = list.some((entry) => entry.value === true);
+    const conflict = hasTrue && hasFalse;
+    const conflictNonBoolean = list.some((entry) => typeof entry.value !== 'boolean');
+
+    if (list.length === 0 || !hasTrue || hasFalse || hasNonTrue) {
+      normalizedFlags[k] = false;
+    } else {
+      normalizedFlags[k] = true;
+    }
+
+    if (conflict) reasonCodes.push('window-flag-conflict:' + k);
+    if (conflictNonBoolean) reasonCodes.push('window-flag-nonboolean:' + k);
+    if (hasFalse) {
+      reasonCodes.push('window-flag-false:' + k);
+    } else if (list.length === 0 || !hasTrue) {
+      // Missing flag from envelope/options level -> invalid; specific well-known code per flag:
+      if (k === 'windowValid') reasonCodes.push('window-valid-not-true');
+      else if (k === 'chromeLockHeld') reasonCodes.push('chrome-lock-not-held');
+      else if (k === 'uiPassDepthBalanced') reasonCodes.push('window-ui-pass-depth-unbalanced');
+      else if (k === 'wrapperLosslessPass') reasonCodes.push('wrapper-lossless-not-pass');
+      reasonCodes.push('window-flag-missing:' + k);
+    }
+    if (k === 'uiPassDepthBalanced' && !normalizedFlags.uiPassDepthBalanced) {
+      if (!reasonCodes.includes('ui-pass-depth-not-zero')) reasonCodes.push('ui-pass-depth-not-zero');
+    }
+  }
+
+  // pageErrors checks at window/options level
+  const pageErrorReasons = dedupe([
+    ...checkPageErrorsFields(envelopeObj, 'envelope'),
+    ...checkPageErrorsFields(envelopeObj && envelopeObj.windowInfo, 'envelope.windowInfo'),
+    ...checkPageErrorsFields(options, 'options'),
+    ...checkPageErrorsFields(options && options.windowInfo, 'options.windowInfo'),
+  ]);
+  reasonCodes.push(...pageErrorReasons);
+
+  return { flags: normalizedFlags, reasonCodes: dedupe(reasonCodes), pageErrorReasons };
 }
 
 function resolveThresholds(options, reasonCodes, invalidReasonCodes) {
@@ -145,7 +250,7 @@ function resolveThresholds(options, reasonCodes, invalidReasonCodes) {
   const effective = {};
   for (const key of Object.keys(GL_GATE_THRESHOLDS)) {
     const def = GL_GATE_THRESHOLDS[key];
-    if (!Object.prototype.hasOwnProperty.call(custom, key)) {
+    if (!hasOwn(custom, key)) {
       effective[key] = def;
       continue;
     }
@@ -155,7 +260,6 @@ function resolveThresholds(options, reasonCodes, invalidReasonCodes) {
       invalidReasonCodes.push('invalid-threshold-override:' + key);
       effective[key] = def;
     } else if (raw > def) {
-      // Loosening attempts are rejected AND clamped down to the official ceiling.
       reasonCodes.push('threshold-loosening-attempt:' + key);
       invalidReasonCodes.push('threshold-loosening-attempt:' + key);
       effective[key] = def;
@@ -166,360 +270,432 @@ function resolveThresholds(options, reasonCodes, invalidReasonCodes) {
   return effective;
 }
 
-function collectScenarioFrames(records, scenarioKey, reasonCodes) {
-  // Accepted shapes:
-  // 1) [frameRecord, ...]                       -> applies to scenarioKey passed via options.scenario (or evaluated for all scenarios)
-  // 2) { battleNoBackdrop: [...], ... }         -> scenario map (arrays or JSON strings of arrays)
-  // 3) { records: [...], windowValid, ... }     -> envelope object carrying records
-  // 4) JSON string of any of the above
-  const parseReasons = [];
-  const root = parseJsonCandidate(records, parseReasons, 'records');
-  reasonCodes.push(...parseReasons);
-  if (root === null || root === undefined) return { kind: 'missing', scenarios: {} };
-
-  if (Array.isArray(root)) {
-    return { kind: 'flat', records: root };
+// Normalize a scenario value into { valid, records, reasons }.
+// Allowed shapes: non-empty Array of frame objects/JSON strings, or { records: non-empty Array }.
+// Invalid values (null, "n/a", {}, broken JSON, empty array, array with broken JSON element) => valid:false.
+function normalizeScenarioValue(rawValue, scenarioKey) {
+  const label = 'scenario.' + scenarioKey;
+  const reasons = [];
+  const parsed = tryParseJson(rawValue, reasons, label);
+  let arr = null;
+  if (parsed === undefined && reasons.length > 0) {
+    return { valid: false, records: null, reasons };
   }
-  if (!isPlainObject(root)) {
-    reasonCodes.push('records-invalid-shape');
-    return { kind: 'invalid', scenarios: {} };
+  if (Array.isArray(parsed)) {
+    arr = parsed;
+  } else if (isPlainObject(parsed) && hasOwn(parsed, 'records')) {
+    const innerReasons = [];
+    const inner = tryParseJson(parsed.records, innerReasons, label + '.records');
+    if (innerReasons.length > 0) return { valid: false, records: null, reasons: innerReasons };
+    if (Array.isArray(inner)) arr = inner;
+    else reasons.push('scenario-records-not-array:' + scenarioKey);
+  } else {
+    reasons.push('scenario-value-invalid:' + scenarioKey);
   }
 
-  if (Array.isArray(root.records) || typeof root.records === 'string') {
-    const parsed = parseJsonCandidate(root.records, parseReasons, 'records.records');
-    reasonCodes.push(...parseReasons);
-    if (Array.isArray(parsed)) return { kind: 'flat', records: parsed };
-    if (isPlainObject(parsed)) return extractScenarioMap(parsed, parseReasons);
+  if (!arr) {
+    if (!reasons.length) reasons.push('scenario-value-invalid:' + scenarioKey);
+    return { valid: false, records: null, reasons };
   }
-  return extractScenarioMap(root, reasonCodes);
-}
+  if (arr.length === 0) {
+    reasons.push('empty-records');
+    return { valid: false, records: null, reasons };
+  }
 
-function extractScenarioMap(obj, reasonCodes) {
-  const out = {};
-  let matched = 0;
-  for (const [canonical, aliases] of Object.entries(GL_GATE_SCENARIO_ALIASES)) {
-    for (const alias of aliases) {
-      if (Object.prototype.hasOwnProperty.call(obj, alias)) {
-        const val = parseJsonCandidate(obj[alias], reasonCodes, 'scenario.' + alias);
-        if (Array.isArray(val)) {
-          out[canonical] = val;
-          matched += 1;
-          break;
-        }
-        if (isPlainObject(val) && Array.isArray(val.records)) {
-          out[canonical] = val.records;
-          matched += 1;
-          break;
-        }
+  // Each element must be a plain object or a JSON string that parses to a plain object.
+  for (let i = 0; i < arr.length; i += 1) {
+    const el = arr[i];
+    if (isPlainObject(el)) continue;
+    if (typeof el === 'string') {
+      const subReasons = [];
+      const sub = tryParseJson(el, subReasons, label + '[' + i + ']');
+      if (subReasons.length > 0) {
+        reasons.push('json-parse-failed:scenario-frame@' + i);
+        continue;
       }
+      if (!isPlainObject(sub)) {
+        reasons.push('scenario-frame-not-object@' + i);
+      }
+      continue;
     }
+    reasons.push('scenario-frame-not-object@' + i);
   }
-  if (matched > 0) return { kind: 'map', scenarios: out };
 
-  // Check whether object itself looks like a single frame record.
-  if (Object.prototype.hasOwnProperty.call(obj, 'glDrawCallsUi') || Object.prototype.hasOwnProperty.call(obj, 'allGlDrawCalls')) {
-    return { kind: 'flat', records: [obj] };
+  if (reasons.length > 0) {
+    return { valid: false, records: null, reasons: dedupe(reasons) };
   }
-  reasonCodes.push('records-invalid-shape');
-  return { kind: 'invalid', scenarios: {} };
+  return { valid: true, records: arr, reasons: [] };
 }
 
-function validateFrameRecord(raw, index, contextReasons, invalidReasonCodes, opts) {
-  const frameReasons = [];
-  const rec = parseJsonCandidate(raw, frameReasons, 'frame[' + index + ']');
-  contextReasons.push(...frameReasons);
-  if (!isPlainObject(rec)) {
-    frameReasons.push('record-not-object');
+function extractScenarioMap(obj) {
+  const scenarios = {};
+  const scenarioErrors = {};
+  const presentKeys = new Set();
+  let foundAnyScenarioKey = false;
+
+  for (const [canonical, aliases] of Object.entries(GL_GATE_SCENARIO_ALIASES)) {
+    const matchedAliases = aliases.filter((a) => hasOwn(obj, a) && a !== canonical ? hasOwn(obj, a) : hasOwn(obj, a));
+    // Deduplicate alias list matching (canonical is in aliases in our table, so filter unique).
+    const uniqueAliases = Array.from(new Set(matchedAliases.filter((a) => hasOwn(obj, a))));
+    if (uniqueAliases.length === 0) continue;
+    foundAnyScenarioKey = true;
+    for (const a of uniqueAliases) presentKeys.add(a);
+
+    if (uniqueAliases.length > 1) {
+      // Rule: same canonical scenario MUST appear at most once across all aliases.
+      const conflictReason = 'duplicate-scenario-alias-conflict:' + canonical;
+      scenarios[canonical] = { valid: false, records: null, reasons: [conflictReason] };
+      scenarioErrors[canonical] = [conflictReason];
+      continue;
+    }
+
+    const onlyAlias = uniqueAliases[0];
+    const norm = normalizeScenarioValue(obj[onlyAlias], canonical);
+    scenarios[canonical] = norm;
+    if (!norm.valid) scenarioErrors[canonical] = norm.reasons.slice();
   }
 
-  // Per-frame window / lock override attempts are ignored for gating and flagged.
-  const perFrameFlags = {};
-  if (isPlainObject(rec)) {
-    if (Object.prototype.hasOwnProperty.call(rec, 'windowValid')) {
-      perFrameFlags.hasWindowValid = true;
-      if (rec.windowValid !== true) frameReasons.push('frame-window-valid-false');
-    }
-    if (Object.prototype.hasOwnProperty.call(rec, 'uiPassDepth')) {
-      if (rec.uiPassDepth !== 0) frameReasons.push('ui-pass-depth-not-zero');
-    }
-    if (Object.prototype.hasOwnProperty.call(rec, 'uiPassDepthBalanced') && rec.uiPassDepthBalanced !== true) {
-      frameReasons.push('ui-pass-depth-not-zero');
-    }
-    if (rec.gl !== undefined && isPlainObject(rec.gl) && rec.glDrawCallsUi === undefined) {
-      // Support { gl: { ...counters }, uiPassDepth: 0 } records while still requiring all fields.
-      return finalizeValidation(Object.assign({}, rec.gl, {
-        uiPassDepth: rec.uiPassDepth !== undefined ? rec.uiPassDepth : 0,
-      }), index, contextReasons, invalidReasonCodes, opts, frameReasons, perFrameFlags);
-    }
-  }
-  return finalizeValidation(rec, index, contextReasons, invalidReasonCodes, opts, frameReasons, perFrameFlags);
+  // Also flag any own key that looks like a scenario-ish unknown string? No, only declared scenario keys/aliases
+  // are mapped to scenarios. However if NO scenario key matched and obj is not a frame, flag unknown-scenario-key
+  // when non-empty object has non-metadata keys to avoid silent `{}` pass.
+  const metadataKeys = new Set(['records', ...WINDOW_FLAG_KEYS, 'windowInfo', 'window', 'pageErrors', 'pageErrorsTotal', 'pageerrorCount', 'scenario', 'thresholds', 'statRule', 'requireAllScenarios']);
+  const unknownNonMetaKeys = Object.keys(obj).filter((k) => !metadataKeys.has(k) && !presentKeys.has(k) && !isKnownScenarioAlias(k) && k !== 'gl');
+
+  return { scenarios, scenarioErrors, presentKeys, foundAnyScenarioKey, unknownNonMetaKeys };
 }
 
-function finalizeValidation(rec, index, contextReasons, invalidReasonCodes, opts, frameReasons, perFrameFlags) {
-  const reasons = frameReasons;
-  if (!isPlainObject(rec)) {
-    return { valid: false, index, reasons: reasons.length ? reasons : ['record-not-object'], record: null, contextInvalid: true };
+// Normalize a single frame (supporting flat record or { gl: { ...counters }, ...top } without default overrides).
+function normalizeFrameRecord(raw) {
+  const reasons = [];
+  const parsed = tryParseJson(raw, reasons, 'frame');
+  if (!isPlainObject(parsed)) {
+    if (reasons.length === 0) reasons.push('record-not-object');
+    return { ok: false, record: null, reasons: dedupe(reasons) };
   }
 
-  let contextInvalid = false;
-  for (const r of reasons) {
-    if (r === 'record-not-object' || r === 'json-parse-failed:frame[' + index + ']') contextInvalid = true;
+  let rec = parsed;
+  if (hasOwn(parsed, 'gl')) {
+    if (!isPlainObject(parsed.gl)) {
+      reasons.push('frame-gl-field-not-object');
+      return { ok: false, record: null, reasons: dedupe(reasons) };
+    }
+    rec = { ...parsed.gl };
+    for (const k of Object.keys(parsed)) {
+      if (k === 'gl') continue;
+      // Only explicit non-undefined outer fields override inner gl fields (never default 0 for uiPassDepth).
+      if (parsed[k] !== undefined) rec[k] = parsed[k];
+    }
   }
+  return { ok: true, record: rec, reasons: reasons.length ? dedupe(reasons) : [] };
+}
 
+function validateAndCheckFrame(rec) {
+  const reasons = [];
+  let structuralInvalid = false;
+  let windowFlagInvalid = false;
+
+  // 1. Required non-negative integer fields (including uiPassDepth, instanceDrawCalls, nonInstancedDrawCallsUi).
   for (const field of REQUIRED_COUNTER_FIELDS) {
-    if (!Object.prototype.hasOwnProperty.call(rec, field) || rec[field] === undefined || rec[field] === null) {
+    if (!hasOwn(rec, field) || rec[field] === undefined || rec[field] === null) {
       reasons.push('missing-field:' + field);
-      contextInvalid = true;
+      structuralInvalid = true;
     } else if (!isNonNegativeInt(rec[field])) {
       reasons.push('non-integer-or-negative-field:' + field);
-      contextInvalid = true;
+      structuralInvalid = true;
     }
   }
   for (const field of OPTIONAL_NONNEG_INT_FIELDS) {
-    if (rec[field] !== undefined && !isNonNegativeInt(rec[field])) {
+    if (hasOwn(rec, field) && rec[field] !== undefined && rec[field] !== null && !isNonNegativeInt(rec[field])) {
       reasons.push('non-integer-or-negative-field:' + field);
-      contextInvalid = true;
+      structuralInvalid = true;
     }
   }
-  if (contextInvalid) {
-    return { valid: false, index, reasons: Array.from(new Set(reasons)), record: null, contextInvalid: true };
+
+  // 2. Frame-level window flags: if explicitly present, must be strictly true.
+  for (const k of WINDOW_FLAG_KEYS) {
+    if (hasOwn(rec, k) && rec[k] !== undefined && rec[k] !== true) {
+      reasons.push('window-flag-false:' + k);
+      reasons.push('window-flag-conflict:' + k);
+      windowFlagInvalid = true;
+    }
+  }
+  // Frame uiPassDepthBalanced (if present as boolean false) also invalid.
+  if (hasOwn(rec, 'uiPassDepthBalanced') && rec.uiPassDepthBalanced === false) {
+    reasons.push('ui-pass-depth-not-zero');
+    windowFlagInvalid = true;
   }
 
-  const instanceDrawCalls = rec.instanceDrawCalls !== undefined ? rec.instanceDrawCalls : null;
+  // 3. Frame-level pageErrors
+  const peReasons = checkPageErrorsFields(rec, 'frame');
+  if (peReasons.length > 0) {
+    reasons.push(...peReasons.map((r) => r.replace(':frame', '')));
+    windowFlagInvalid = true;
+  }
 
-  // Cross-field identities (docs/06 §5.3).
+  if (structuralInvalid) {
+    return { valid: false, structuralInvalid: true, reasons: dedupe(reasons), record: rec };
+  }
+
+  // 4. uiPassDepth must be exactly 0.
+  if (rec.uiPassDepth !== 0) {
+    reasons.push('ui-pass-depth-not-zero');
+    windowFlagInvalid = true;
+  }
+  if (hasOwn(rec, 'passUnderflowCount') && rec.passUnderflowCount !== undefined && rec.passUnderflowCount > 0) {
+    reasons.push('pass-underflow-nonzero');
+    windowFlagInvalid = true;
+  }
+
+  // 5. Draw accounting identities (docs/06 §5.3).
   if (rec.allGlDrawCalls !== rec.glDrawCallsUi + rec.otherDrawCalls) {
     reasons.push('identity-total-draw-mismatch');
-    invalidReasonCodes.push('identity-total-draw-mismatch@' + index);
   }
   if (rec.glDrawCallsUi !== rec.glDrawCallsDirect + rec.glDrawCallsBuildRun + rec.otherUiBucket) {
     reasons.push('identity-ui-subbuckets-mismatch');
-    invalidReasonCodes.push('identity-ui-subbuckets-mismatch@' + index);
   }
   if (rec.irGlDrawCallsUi !== rec.irGlDrawCallsBatch + rec.irGlDrawCallsSlot
     + rec.irGlDrawCallsBackdrop + rec.irGlDrawCallsText + rec.otherIrPass) {
     reasons.push('identity-ir-subbuckets-mismatch');
-    invalidReasonCodes.push('identity-ir-subbuckets-mismatch@' + index);
   }
   if (rec.irGlDrawCallsUi > rec.glDrawCallsUi) {
     reasons.push('identity-ir-ui-exceeds-total-ui');
-    invalidReasonCodes.push('identity-ir-ui-exceeds-total-ui@' + index);
   }
 
-  // FBO & program consistency.
-  if (rec.fboSwitches > rec.fboBindCalls || rec.redundantFboBinds > rec.fboBindCalls
-    || rec.fboBindCalls !== rec.fboSwitches + rec.redundantFboBinds) {
+  // FBO partition: with invalidTargetFboBinds present -> 3-way sum; otherwise 2-way sum.
+  const invalidTargetBinds = rec.invalidTargetFboBinds !== undefined ? rec.invalidTargetFboBinds : 0;
+  if (rec.fboBindCalls !== rec.fboSwitches + rec.redundantFboBinds + invalidTargetBinds) {
     reasons.push('fbo-bind-partition-mismatch');
   }
+
+  // Program switch subset.
   if (rec.programSwitches > rec.useProgramCalls) {
     reasons.push('program-switches-exceed-calls');
   }
 
-  // Instance count vs draw count consistency:
-  // - instancesDrawnTotal > 0 implies instanceDrawCalls > 0
-  // - instanceDrawCalls <= glDrawCallsUi + otherDrawCalls (= allGlDrawCalls)
-  // - instancesDrawnTotal >= instanceDrawCalls when instanceCount >= 1 per instanced draw
-  if (instanceDrawCalls !== null) {
-    if (rec.instancesDrawnTotal > 0 && instanceDrawCalls === 0) {
-      reasons.push('instances-without-instance-draw-calls');
-      invalidReasonCodes.push('instances-without-instance-draw-calls@' + index);
+  // 6. Instance / draw consistency (supports 0-instance instanced draws via zeroInstanceDrawCallsUi).
+  const zeroInstUi = rec.zeroInstanceDrawCallsUi !== undefined ? rec.zeroInstanceDrawCallsUi : null;
+  if (zeroInstUi !== null) {
+    if (rec.instanceDrawCalls + rec.nonInstancedDrawCallsUi + zeroInstUi !== rec.glDrawCallsUi) {
+      reasons.push('ui-draw-kind-partition-mismatch');
     }
-    if (instanceDrawCalls > rec.allGlDrawCalls) {
-      reasons.push('instance-draw-calls-exceed-total-draw-calls');
-      invalidReasonCodes.push('instance-draw-calls-exceed-total-draw-calls@' + index);
-    }
-    if (instanceDrawCalls > 0 && rec.instancesDrawnTotal < instanceDrawCalls) {
-      reasons.push('instances-drawn-less-than-instance-draw-calls');
-      invalidReasonCodes.push('instances-drawn-less-than-instance-draw-calls@' + index);
-    }
-  } else if (rec.instancesDrawnTotal > 0 && rec.allGlDrawCalls === 0) {
-    reasons.push('instances-without-draw-calls');
-    invalidReasonCodes.push('instances-without-draw-calls@' + index);
-  }
-  if (rec.nonInstancedDrawCallsUi !== undefined && rec.nonInstancedDrawCallsUi > rec.glDrawCallsUi) {
-    reasons.push('non-instanced-ui-draws-exceed-ui-draws');
-    invalidReasonCodes.push('non-instanced-ui-draws-exceed-ui-draws@' + index);
+  } else if (rec.instanceDrawCalls + rec.nonInstancedDrawCallsUi > rec.glDrawCallsUi) {
+    reasons.push('ui-instanced-and-noninstanced-draws-exceed-ui-draws');
   }
 
-  if (opts.requireUiPassDepthField === true && !Object.prototype.hasOwnProperty.call(rec, 'uiPassDepth')) {
-    reasons.push('missing-field:uiPassDepth');
-    invalidReasonCodes.push('missing-field:uiPassDepth@' + index);
+  // UI-scope instances metric: use uiInstancesDrawnTotal when supplied by wrapper; else instancesDrawnTotal
+  // for hand-crafted records (hand-crafted records must not attribute instances to UI when 0 UI instance draws).
+  const uiInst = rec.uiInstancesDrawnTotal !== undefined ? rec.uiInstancesDrawnTotal : rec.instancesDrawnTotal;
+  if (rec.uiInstancesDrawnTotal !== undefined && rec.uiInstancesDrawnTotal > rec.instancesDrawnTotal) {
+    reasons.push('ui-instances-exceed-total-instances');
+  }
+  // Cross-check both total and UI instance metrics when present:
+  // - instanceDrawCalls > 0 => instancesDrawnTotal must be >= instanceDrawCalls (not 0)
+  // - instanceDrawCalls === 0 => instancesDrawnTotal === 0 unless non-instanced UI draws account for all UI draws
+  //   while external Three instanced draws exist (only when uiInstancesDrawnTotal is explicitly provided as 0).
+  if (rec.instanceDrawCalls > 0 && rec.instancesDrawnTotal < rec.instanceDrawCalls) {
+    reasons.push('instances-drawn-less-than-instance-draw-calls');
+  }
+  if (rec.instanceDrawCalls === 0 && rec.instancesDrawnTotal > 0) {
+    const externalInstancedOnly = rec.uiInstancesDrawnTotal !== undefined && rec.uiInstancesDrawnTotal === 0;
+    if (!externalInstancedOnly) reasons.push('instances-without-instance-draw-calls');
+  }
+  if (rec.instanceDrawCalls === 0 && uiInst > 0) {
+    reasons.push('instances-without-instance-draw-calls');
+  }
+  if (rec.instanceDrawCalls > rec.glDrawCallsUi) {
+    reasons.push('instance-draw-calls-exceed-ui-draw-calls');
   }
 
+  const anyIdentityBreak = reasons.some((r) => r.startsWith('identity-'));
   return {
     valid: reasons.length === 0,
-    index,
-    reasons: Array.from(new Set(reasons)),
+    structuralInvalid: structuralInvalid || windowFlagInvalid || anyIdentityBreak || reasons.length > 0,
+    reasons: dedupe(reasons),
     record: rec,
-    contextInvalid: contextInvalid || reasons.some((r) => r.startsWith('identity-')),
-    perFrameFlags,
   };
 }
 
-function resolveRecordSetForScenario(collected, scenarioKey, options, reasons) {
-  const opts = isPlainObject(options) ? options : {};
-  if (collected.kind === 'flat') {
-    const explicitScenario = typeof opts.scenario === 'string' ? opts.scenario : null;
-    if (explicitScenario && explicitScenario !== scenarioKey) {
-      // Only evaluate the explicitly requested scenario for a flat record list.
-      if (explicitScenario !== scenarioKey) return null;
-    }
-    return collected.records;
-  }
-  if (collected.kind === 'map') {
-    if (Object.prototype.hasOwnProperty.call(collected.scenarios, scenarioKey)) {
-      return collected.scenarios[scenarioKey];
-    }
-    return null;
-  }
-  return null;
+function isHardInvalidReason(r) {
+  return (
+    r === 'window-valid-not-true'
+    || r === 'chrome-lock-not-held'
+    || r === 'window-ui-pass-depth-unbalanced'
+    || r === 'wrapper-lossless-not-pass'
+    || r === 'ui-pass-depth-not-zero'
+    || r.startsWith('window-flag-')
+    || r.startsWith('page-errors-')
+    || r.startsWith('invalid-frame:')
+    || r.startsWith('missing-field:')
+    || r.startsWith('non-integer-or-negative-field:')
+    || r.startsWith('identity-')
+    || r.startsWith('scenario-')
+    || r.startsWith('duplicate-scenario-alias-conflict:')
+    || r.startsWith('json-parse-failed')
+    || r.startsWith('invalid-threshold-override:')
+    || r === 'threshold-loosening-attempt' || r.startsWith('threshold-loosening-attempt:')
+    || r === 'stat-rule-not-allowed'
+    || r === 'empty-records'
+    || r === 'scenario-missing'
+    || r === 'scenario-required-for-flat-records'
+    || r === 'unknown-scenario'
+    || r.startsWith('unknown-scenario:')
+    || r === 'records-invalid-shape'
+    || r === 'records-missing'
+    || r === 'no-valid-scenario-records-provided'
+    || r.startsWith('missing-scenario:')
+    || r === 'insufficient-ui-draw-frames'
+    || r === 'invalid-records-shape'
+  );
 }
 
-function evaluateOneScenario(scenarioKey, scenarioRecords, win, thresholds, globalReasons, options) {
-  const scenarioReasons = globalReasons.slice();
-  const invalidReasonCodes = [];
-  const limit = thresholds[scenarioKey];
+function evaluateOneScenario(scenarioKey, scenarioEntry, winFlags, thresholds, globalReasons, options) {
   const opts = isPlainObject(options) ? options : {};
-  const minUiFrames = isNonNegativeInt(opts.minUiFrames) && opts.minUiFrames >= 1 ? opts.minUiFrames : DEFAULT_MIN_UI_FRAMES;
+  const limit = thresholds[scenarioKey];
+  const scenarioReasons = [];
+  const invalidReasonCodes = [];
 
-  let statRule = typeof opts.statRule === 'string' ? opts.statRule : DEFAULT_STAT_RULE;
-  if (!VALID_STAT_RULES.has(statRule)) {
-    invalidReasonCodes.push('invalid-stat-rule:' + String(opts.statRule));
-    scenarioReasons.push('invalid-stat-rule');
-    statRule = DEFAULT_STAT_RULE;
+  // Collect global invalid reasons (window flags, pageErrors, bad thresholds, stat rule, map structural errors).
+  for (const r of globalReasons) {
+    if (isHardInvalidReason(r) || r.startsWith('invalid-frame')) scenarioReasons.push(r);
   }
 
-  if (!Array.isArray(scenarioRecords) || scenarioRecords.length === 0) {
-    scenarioReasons.push(scenarioRecords === undefined ? 'scenario-missing' : 'empty-records');
-    invalidReasonCodes.push('empty-records');
+  // Global statRule validation: only 'mean-and-median' allowed; undefined defaults to 'mean-and-median'.
+  const rawStatRule = opts.statRule;
+  const statRuleAllowed = rawStatRule === undefined || rawStatRule === FIXED_STAT_RULE;
+  if (!statRuleAllowed) {
+    scenarioReasons.push('stat-rule-not-allowed');
+    invalidReasonCodes.push('stat-rule-not-allowed');
   }
 
-  const allUiValues = [];
-  const allUiInstanceValues = [];
+  // Check entry validity
+  let records = null;
+  if (!scenarioEntry) {
+    scenarioReasons.push('scenario-missing');
+    invalidReasonCodes.push('scenario-missing:' + scenarioKey);
+  } else if (scenarioEntry.valid === false) {
+    const entryReasons = Array.isArray(scenarioEntry.reasons) && scenarioEntry.reasons.length ? scenarioEntry.reasons : ['scenario-value-invalid:' + scenarioKey];
+    scenarioReasons.push(...entryReasons);
+    for (const r of entryReasons) invalidReasonCodes.push(r);
+  } else if (Array.isArray(scenarioEntry.records)) {
+    records = scenarioEntry.records;
+  } else if (Array.isArray(scenarioEntry)) {
+    // Direct array entry from internal callers
+    records = scenarioEntry;
+  } else {
+    scenarioReasons.push('scenario-value-invalid:' + scenarioKey);
+    invalidReasonCodes.push('scenario-value-invalid:' + scenarioKey);
+  }
+
+  const uiValues = [];
+  const uiInstanceValues = [];
   const totalUiValues = [];
-  const validatedSummaries = [];
-  let invalidFrameCount = 0;
-  const invalidFrameReasonSet = new Set();
-  let contextInvalid = false;
+  const otherDrawValues = [];
+  const sumDirect = { v: 0 };
+  const sumBuildRun = { v: 0 };
+  const sumIrUi = { v: 0 };
+  const sumOther = { v: 0 };
+  const sumAll = { v: 0 };
+  let validFrameCount = 0;
   let nonUiFrames = 0;
+  let invalidFrameCount = 0;
+  const frameReasonSet = new Set();
+  const perFrameInvalidDetails = [];
+  let framesStructuralInvalid = false;
 
-  if (Array.isArray(scenarioRecords)) {
-    for (let i = 0; i < scenarioRecords.length; i += 1) {
-      const v = validateFrameRecord(scenarioRecords[i], i, [], [], opts);
-      if (!v.valid || !v.record) {
+  if (Array.isArray(records)) {
+    for (let i = 0; i < records.length; i += 1) {
+      const norm = normalizeFrameRecord(records[i]);
+      if (!norm.ok) {
         invalidFrameCount += 1;
-        contextInvalid = contextInvalid || v.contextInvalid;
+        framesStructuralInvalid = true;
+        for (const r of norm.reasons) {
+          frameReasonSet.add('invalid-frame:' + r);
+          perFrameInvalidDetails.push(r + '@' + i);
+        }
+        continue;
+      }
+      const v = validateAndCheckFrame(norm.record);
+      if (!v.valid) {
+        invalidFrameCount += 1;
+        if (v.structuralInvalid) framesStructuralInvalid = true;
         for (const r of v.reasons) {
-          invalidFrameReasonSet.add(r);
-          // Missing/NaN/identity-breaking frames poison the whole scenario (fail-closed, never skipped).
-          if (r.startsWith('missing-field:') || r.startsWith('non-integer-or-negative-field')
-            || r.startsWith('identity-') || r === 'record-not-object'
-            || r === 'ui-pass-depth-not-zero') {
-            contextInvalid = true;
-          }
+          frameReasonSet.add('invalid-frame:' + r);
+          // Direct top-level codes too for key invariants (ui-pass-depth-not-zero, window-flag-false, page-errors-nonzero):
+          if (r === 'ui-pass-depth-not-zero') frameReasonSet.add('ui-pass-depth-not-zero');
+          if (r === 'page-errors-nonzero') frameReasonSet.add('page-errors-nonzero');
+          if (r.startsWith('window-flag-')) frameReasonSet.add(r);
+          perFrameInvalidDetails.push(r + '@' + i);
         }
         continue;
       }
       const rec = v.record;
-      if (rec.uiPassDepth !== undefined && rec.uiPassDepth !== 0) {
-        contextInvalid = true;
-        invalidFrameReasonSet.add('ui-pass-depth-not-zero');
-        continue;
-      }
+      validFrameCount += 1;
+      totalUiValues.push(rec.glDrawCallsUi);
       if (rec.glDrawCallsUi > 0) {
-        allUiValues.push(rec.glDrawCallsUi);
-        allUiInstanceValues.push(rec.instancesDrawnTotal);
+        uiValues.push(rec.glDrawCallsUi);
+        const uiInst = rec.uiInstancesDrawnTotal !== undefined ? rec.uiInstancesDrawnTotal : rec.instancesDrawnTotal;
+        uiInstanceValues.push(uiInst);
       } else {
         nonUiFrames += 1;
       }
-      totalUiValues.push(rec.glDrawCallsUi);
-      validatedSummaries.push({
-        index: i,
-        glDrawCallsUi: rec.glDrawCallsUi,
-        glDrawCallsDirect: rec.glDrawCallsDirect,
-        glDrawCallsBuildRun: rec.glDrawCallsBuildRun,
-        irGlDrawCallsUi: rec.irGlDrawCallsUi,
-        otherDrawCalls: rec.otherDrawCalls,
-        allGlDrawCalls: rec.allGlDrawCalls,
-        instancesDrawnTotal: rec.instancesDrawnTotal,
-      });
+      otherDrawValues.push(rec.otherDrawCalls);
+      sumDirect.v += rec.glDrawCallsDirect;
+      sumBuildRun.v += rec.glDrawCallsBuildRun;
+      sumIrUi.v += rec.irGlDrawCallsUi;
+      sumOther.v += rec.otherDrawCalls;
+      sumAll.v += rec.allGlDrawCalls;
     }
   }
 
-  for (const r of invalidFrameReasonSet) {
-    if (r === 'ui-pass-depth-not-zero') scenarioReasons.push('ui-pass-depth-not-zero');
-    else scenarioReasons.push('invalid-frame:' + r);
-    invalidReasonCodes.push(r);
-  }
+  for (const r of frameReasonSet) scenarioReasons.push(r);
+  for (const d of perFrameInvalidDetails) invalidReasonCodes.push(d);
 
-  const stats = summarizeNumbers(allUiValues);
-  const instanceStats = summarizeNumbers(allUiInstanceValues);
-  const totalFrameStats = summarizeNumbers(totalUiValues);
-
-  const hasData = stats.count >= minUiFrames;
-  if (!hasData) {
+  const minUiFrames = isNonNegativeInt(opts.minUiFrames) && opts.minUiFrames >= 1 ? opts.minUiFrames : DEFAULT_MIN_UI_FRAMES;
+  const stats = summarizeNumbers(uiValues);
+  if (stats.count < minUiFrames) {
     scenarioReasons.push('insufficient-ui-draw-frames');
-    invalidReasonCodes.push('insufficient-ui-draw-frames');
+    invalidReasonCodes.push('insufficient-ui-draw-frames:' + scenarioKey);
   }
 
-  // Window & structural gates: any invalid condition blocks pass.
-  const windowValidAll = win.windowValid === true
-    && win.chromeLockHeld === true
-    && win.uiPassDepthBalanced === true
-    && win.wrapperLosslessPass === true;
+  const hasWindowFlagProblem = winFlags.windowValid !== true
+    || winFlags.chromeLockHeld !== true
+    || winFlags.uiPassDepthBalanced !== true
+    || winFlags.wrapperLosslessPass !== true;
 
-  const invalidGate = !windowValidAll
-    || contextInvalid
-    || scenarioReasons.some((r) => (
-      r === 'window-valid-not-true'
-      || r === 'chrome-lock-not-held'
-      || r === 'window-ui-pass-depth-unbalanced'
-      || r === 'wrapper-lossless-not-pass'
-      || r === 'ui-pass-depth-not-zero'
-      || r === 'json-parse-failed:records'
-      || r === 'json-parse-failed:records.records'
-      || r === 'records-invalid-shape'
-      || r === 'scenario-missing'
-      || r === 'empty-records'
-      || r === 'insufficient-ui-draw-frames'
-      || r.startsWith('invalid-frame:')
-      || r.startsWith('invalid-threshold-override:')
-      || r.startsWith('invalid-stat-rule')
-      || r === 'threshold-loosening-attempt:' + scenarioKey
-      || r.startsWith('threshold-loosening-attempt:')
-    ));
+  const uniqueReasons = dedupe(scenarioReasons);
+  const invalidGate = hasWindowFlagProblem
+    || !statRuleAllowed
+    || framesStructuralInvalid
+    || invalidFrameCount > 0
+    || scenarioEntry === null || scenarioEntry === undefined || scenarioEntry.valid === false
+    || stats.count < minUiFrames
+    || uniqueReasons.some((r) => isHardInvalidReason(r) || r.startsWith('invalid-frame:'));
 
-  const reasonCodes = [];
-  for (const r of scenarioReasons) if (!reasonCodes.includes(r)) reasonCodes.push(r);
-
-  let pass = false;
   let gateStatus;
-  let thresholdExceeded = false;
+  let pass;
+  let reasonCodes;
 
   if (invalidGate) {
     gateStatus = 'invalid';
     pass = false;
-  } else {
-    const checks = [];
-    if (statRule === 'mean-and-median' || statRule === 'mean') checks.push(['mean', stats.mean]);
-    if (statRule === 'mean-and-median' || statRule === 'median') checks.push(['median', stats.median]);
-    const failed = checks.filter(([, val]) => !(typeof val === 'number' && Number.isFinite(val) && val <= limit));
-    thresholdExceeded = failed.length > 0;
-    pass = !thresholdExceeded;
-    if (pass) {
-      gateStatus = 'pass';
-      reasonCodes.push('ok');
-    } else {
-      gateStatus = 'fail';
-      for (const [name, val] of failed) {
-        reasonCodes.push('threshold-exceeded:' + name + '>' + limit);
-      }
+    reasonCodes = uniqueReasons.length > 0 ? uniqueReasons : ['invalid-input:' + scenarioKey];
+    if (invalidReasonCodes.length === 0) {
+      for (const r of reasonCodes) invalidReasonCodes.push(r);
     }
-  }
-
-  const uniqueInvalidReasons = [];
-  for (const r of (invalidGate ? reasonCodes.filter((c) => c !== 'ok' && !c.startsWith('threshold-exceeded:')) : [])) {
-    if (!uniqueInvalidReasons.includes(r)) uniqueInvalidReasons.push(r);
+  } else {
+    const failed = [];
+    if (!(typeof stats.mean === 'number' && stats.mean <= limit)) failed.push('mean');
+    if (!(typeof stats.median === 'number' && stats.median <= limit)) failed.push('median');
+    if (failed.length > 0) {
+      gateStatus = 'fail';
+      pass = false;
+      reasonCodes = failed.map((m) => 'threshold-exceeded:' + m + '>' + limit);
+      for (const r of reasonCodes) invalidReasonCodes.push(r);
+    } else {
+      gateStatus = 'pass';
+      pass = true;
+      reasonCodes = ['ok'];
+    }
   }
 
   return {
@@ -531,171 +707,343 @@ function evaluateOneScenario(scenarioKey, scenarioRecords, win, thresholds, glob
     threshold: limit,
     officialThreshold: GL_GATE_THRESHOLDS[scenarioKey],
     thresholdSource: limit === GL_GATE_THRESHOLDS[scenarioKey] ? 'official' : 'stricter-override',
-    statRule,
-    passCriterion: statRule + ' <= ' + limit + ' on UI-drawing frames (glDrawCallsUi > 0)',
-    window: { ...win },
+    statRule: FIXED_STAT_RULE,
+    passCriterion: 'mean-and-median <= ' + limit + ' on UI-drawing frames (glDrawCallsUi > 0)',
+    window: { ...winFlags },
     samplingWindow: {
-      totalFramesInWindow: Array.isArray(scenarioRecords) ? scenarioRecords.length : 0,
+      totalFramesInWindow: Array.isArray(records) ? records.length : 0,
+      validFrameCount,
       uiDrawingFrameCount: stats.count,
       nonUiDrawingFrameCount: nonUiFrames,
       minUiFrames,
     },
     glDrawCallsUi: stats,
-    stats: stats,
-    instancesDrawnTotal: instanceStats,
-    allWindowFramesGlDrawCallsUi: totalFrameStats,
-    otherDrawCallsDisclosure: summarizeNumbers(
-      validatedSummaries.map((s) => s.otherDrawCalls),
-    ),
+    stats,
+    uiInstancesDrawnTotal: summarizeNumbers(uiInstanceValues),
+    allWindowFramesGlDrawCallsUi: summarizeNumbers(totalUiValues),
+    otherDrawCallsDisclosure: summarizeNumbers(otherDrawValues),
     auxiliarySums: {
-      glDrawCallsDirect: validatedSummaries.reduce((acc, s) => acc + s.glDrawCallsDirect, 0),
-      glDrawCallsBuildRun: validatedSummaries.reduce((acc, s) => acc + s.glDrawCallsBuildRun, 0),
-      irGlDrawCallsUi: validatedSummaries.reduce((acc, s) => acc + s.irGlDrawCallsUi, 0),
-      otherDrawCalls: validatedSummaries.reduce((acc, s) => acc + s.otherDrawCalls, 0),
-      allGlDrawCalls: validatedSummaries.reduce((acc, s) => acc + s.allGlDrawCalls, 0),
+      glDrawCallsDirect: sumDirect.v,
+      glDrawCallsBuildRun: sumBuildRun.v,
+      irGlDrawCallsUi: sumIrUi.v,
+      otherDrawCalls: sumOther.v,
+      allGlDrawCalls: sumAll.v,
     },
     invalidFrameCount,
-    invalidReasonCodes: Array.from(new Set(invalidReasonCodes)),
+    invalidReasonCodes: dedupe(invalidReasonCodes),
     reasonCodes,
   };
 }
 
-export const SCENARIO_LABELS = Object.freeze({
-  battleNoBackdrop: '对战无实时 backdrop（M1 GL draw ≤40）',
-  battleTwoLiveBackdrop: '对战保留 2 个实时 backdrop（M1 GL draw ≤120）',
-  deckScrollPrebaked: '卡组滚动预烘 backdrop（M1 GL draw ≤45）',
-  deckScrollLive: '卡组滚动实时 backdrop（M1 GL draw ≤100）',
-});
-
 /**
  * Evaluate M1 GL hard gates for one or more scenarios.
  *
- * @param {Array|Object|string} records
- *   - Array of per-frame counter records (plain objects or JSON strings of records); evaluated against
- *     `options.scenario` if provided, otherwise against all four scenarios.
- *   - Object mapping scenario keys (battleNoBackdrop, battleTwoLiveBackdrop, deckScrollPrebaked, deckScrollLive)
- *     to frame arrays (or JSON strings of them).
- *   - JSON string of either form.
- * @param {Object} options
- *   - Window validity flags: `windowValid`, `chromeLockHeld`, `uiPassDepthBalanced`, `wrapperLosslessPass`
- *     (all four must be strictly `=== true`, either directly in `options` or in `options.windowInfo` / `options.window`,
- *     or in an envelope object `{ records, windowValid, ... }`).
- *   - `scenario`: optional single scenario key to evaluate (default: all four).
- *   - `thresholds`: optional map of scenario key -> stricter numeric ceiling (values > official are rejected).
- *   - `statRule`: 'mean-and-median' (default) | 'mean' | 'median'.
- * @returns {Object} evaluation result with `gateStatus` ('pass'|'fail'|'invalid'), `pass`, `reasonCodes`,
- *   per-scenario `scenarios` map, `byScenario` alias, and `scenariosEvaluated` array.
+ * Semantics (fail-closed):
+ * - Default mode evaluates all four M1 scenarios (or the scenarios present in a scenario map and rejects
+ *   missing ones via missingScenarios + invalid gateStatus when `requireAllScenarios` is not false).
+ *   - `requireAllScenarios` defaults to true: all 4 canonical scenarios must be present and valid to pass.
+ *   - Explicit `scenario` (canonical or alias, normalized via resolveScenarioKey) evaluates a single scenario;
+ *     top-level `pass` reflects only that scenario and `fullM1FourScenarioCertificate` is ALWAYS false.
+ *   - Explicit `requireAllScenarios: false` allows evaluating a subset of scenarios, but `fullM1FourScenarioCertificate`
+ *     is NEVER issued in that mode.
+ * - Window flags are collected across envelope, options, options.windowInfo, options.window and frame records:
+ *   ANY explicit `false` or cross-source conflict invalidates the whole run (never overwritten by a later `true`).
+ * - `pageErrors` non-empty array / >0 number, `pageErrorsTotal > 0` or `pageerrorCount > 0` anywhere => invalid.
+ * - Stat rule is fixed to `'mean-and-median'`; passing `statRule: 'median'` or `'mean'` => `stat-rule-not-allowed` (invalid).
+ * - Every record must explicitly include integer `uiPassDepth === 0`, `instanceDrawCalls`, `nonInstancedDrawCallsUi`.
  */
 export function evaluateGlGates(records, options = {}) {
   const opts = isPlainObject(options) ? options : {};
-  const globalReasons = [];
-  const invalidReasonCodes = [];
+  const earlyReasons = [];
 
-  // Envelope support: evaluateGlGates({ records: ..., windowValid: true, ... }, { ... })
   let rootInput = records;
-  let winOptions = opts;
-  const parsedRoot = parseJsonCandidate(records, globalReasons, 'records');
-  if (isPlainObject(parsedRoot) && (parsedRoot.records !== undefined || parsedRoot.windowValid !== undefined)) {
-    rootInput = parsedRoot.records !== undefined ? parsedRoot.records : parsedRoot;
-    const mergedWin = {};
-    for (const k of ['windowValid', 'chromeLockHeld', 'uiPassDepthBalanced', 'wrapperLosslessPass', 'windowInfo', 'window']) {
-      if (parsedRoot[k] !== undefined) mergedWin[k] = parsedRoot[k];
-    }
-    winOptions = { ...mergedWin, ...opts };
+  let envelopeObj = null;
+  if (typeof rootInput === 'string') {
+    const parsedStr = tryParseJson(rootInput, earlyReasons, 'records');
+    rootInput = parsedStr;
   }
 
-  const win = normalizeWindowInfo(winOptions);
-  validateWindowInfo(win, globalReasons);
-
-  const thresholds = resolveThresholds(winOptions, globalReasons, invalidReasonCodes);
-  const collected = collectScenarioFrames(rootInput, opts.scenario, globalReasons);
-
-  if (collected.kind === 'missing') {
-    const scenarioKey = typeof opts.scenario === 'string' ? opts.scenario : null;
-    if (scenarioKey && Object.prototype.hasOwnProperty.call(GL_GATE_THRESHOLDS, scenarioKey)) {
-      const single = evaluateOneScenario(scenarioKey, null, win, thresholds, globalReasons, opts);
-      return buildTopLevelResult(single.gateStatus, false, single.reasonCodes, { [scenarioKey]: single }, [single], win, thresholds);
+  if (isPlainObject(rootInput)) {
+    // Envelope / map object: anything that is not a single frame record itself can carry window flags
+    // or pageErrors alongside scenario keys or a `records` field. Always expose its own top-level flags
+    // to the fail-closed window checker (never ignore windowValid:false sitting next to scenario keys).
+    const isSingleFrame = hasOwn(rootInput, 'glDrawCallsUi') || hasOwn(rootInput, 'allGlDrawCalls')
+      || (hasOwn(rootInput, 'gl') && isPlainObject(rootInput.gl));
+    if (!isSingleFrame) {
+      envelopeObj = rootInput;
+      if (hasOwn(envelopeObj, 'records')) {
+        rootInput = envelopeObj.records;
+      }
     }
-    const scenarios = {};
-    for (const key of Object.keys(GL_GATE_THRESHOLDS)) {
-      scenarios[key] = evaluateOneScenario(key, null, win, thresholds, globalReasons, opts);
-    }
-    const list = Object.values(scenarios);
-    return buildTopLevelResult('invalid', false, dedupe(list.flatMap((s) => s.reasonCodes)), scenarios, list, win, thresholds);
   }
 
-  let targetKeys;
-  let explicitScenario = false;
-  if (typeof opts.scenario === 'string') {
-    const resolvedKey = resolveScenarioKey(opts.scenario);
-    if (!resolvedKey) {
-      const badReason = 'unknown-scenario:' + opts.scenario;
-      return buildTopLevelResult('invalid', false, dedupe([...globalReasons, badReason]), {}, [], win, thresholds, [badReason], [], opts);
+  // Global reasons from thresholds, statRule, window flags, pageErrors and parse failures.
+  const globalReasons = dedupe(earlyReasons);
+  if (opts.statRule !== undefined && opts.statRule !== FIXED_STAT_RULE) {
+    globalReasons.push('stat-rule-not-allowed');
+  }
+
+  const invalidReasonCodesGlobal = [];
+  const thresholds = resolveThresholds(opts, globalReasons, invalidReasonCodesGlobal);
+
+  // Evaluate window flags from envelope, options and later frame records.
+  const winEval = evaluateWindowFlags(envelopeObj, opts);
+  globalReasons.push(...winEval.reasonCodes);
+
+  // Page errors from nested options.window too
+  for (const r of checkPageErrorsFields(opts && opts.window, 'options.window')) {
+    globalReasons.push(r.replace(':options.window', ''));
+  }
+  for (const r of checkPageErrorsFields(opts && opts.windowInfo, 'windowInfo')) {
+    globalReasons.push(r.replace(':windowInfo', ''));
+  }
+
+  // Handle non-string rootInput that came from stringified non-array JSON (e.g. "123", "null")
+  if (typeof records === 'string' && (rootInput === null || typeof rootInput !== 'object')) {
+    if (rootInput === null && globalReasons.length === 0) globalReasons.push('records-invalid-shape');
+  }
+
+  // Classify rootInput into flat array or scenario map
+  let kind = 'invalid';
+  let flatRecords = null;
+  let mapInfo = null;
+
+  if (Array.isArray(rootInput)) {
+    kind = 'flat';
+    flatRecords = rootInput;
+  } else if (isPlainObject(rootInput)) {
+    // Frame nested `{ gl: {...} }` single frame support
+    if (hasOwn(rootInput, 'glDrawCallsUi') || hasOwn(rootInput, 'allGlDrawCalls') || (hasOwn(rootInput, 'gl') && isPlainObject(rootInput.gl))) {
+      kind = 'flat';
+      flatRecords = [rootInput];
+    } else {
+      kind = 'map';
+      mapInfo = extractScenarioMap(rootInput);
+      if (!mapInfo.foundAnyScenarioKey) {
+        globalReasons.push('no-valid-scenario-records-provided');
+        globalReasons.push('records-invalid-shape');
+        if (mapInfo.unknownNonMetaKeys.length > 0) {
+          globalReasons.push('unknown-scenario-keys:' + mapInfo.unknownNonMetaKeys.slice(0, 8).join(','));
+        }
+      }
+      for (const [scenKey, reasonsList] of Object.entries(mapInfo.scenarioErrors)) {
+        for (const r of reasonsList) {
+          if (r.startsWith('duplicate-scenario-alias-conflict:') || r.startsWith('json-parse-failed:')) {
+            globalReasons.push(r);
+          } else if (r.endsWith(':' + scenKey)) {
+            globalReasons.push(r);
+          } else {
+            globalReasons.push(r + ':' + scenKey);
+          }
+        }
+      }
     }
-    targetKeys = [resolvedKey];
-    explicitScenario = true;
-  } else if (collected.kind === 'flat') {
-    // A flat record array cannot be applied blindly to four mutually exclusive scene thresholds.
-    const badReason = 'scenario-required-for-flat-records';
-    return buildTopLevelResult('invalid', false, dedupe([...globalReasons, badReason]), {}, [], win, thresholds, [badReason], Object.keys(GL_GATE_THRESHOLDS), opts);
   } else {
-    // Scenario map: evaluate the scenarios present in the map.
-    targetKeys = Object.keys(GL_GATE_THRESHOLDS).filter((k) => Object.prototype.hasOwnProperty.call(collected.scenarios || {}, k));
+    kind = 'invalid';
+    globalReasons.push('records-invalid-shape');
   }
 
+  const dedupGlobal = dedupe(globalReasons);
+  const winFlags = winEval.flags;
+
+  // Merge frame-level window flags & pageErrors into global check after scanning frames
+  const scanFramesForWindowAndPageErrors = (frameList) => {
+    if (!Array.isArray(frameList)) return [];
+    const extra = [];
+    for (let i = 0; i < frameList.length; i += 1) {
+      const norm = normalizeFrameRecord(frameList[i]);
+      if (norm.ok && isPlainObject(norm.record)) {
+        for (const k of WINDOW_FLAG_KEYS) {
+          if (hasOwn(norm.record, k) && norm.record[k] !== undefined && norm.record[k] !== true) {
+            extra.push('window-flag-false:' + k);
+            extra.push('window-flag-conflict:' + k);
+          }
+        }
+      }
+      const pe = checkPageErrorsFields(isPlainObject(frameList[i]) ? frameList[i] : {}, 'frame');
+      if (pe.length > 0) extra.push('page-errors-nonzero');
+    }
+    return dedupe(extra);
+  };
+
+  const allReasonsSet = new Set(dedupGlobal);
   const scenarios = {};
   const list = [];
-  for (const key of targetKeys) {
-    const scenarioRecords = explicitScenario ? resolveRecordSetForScenario(collected, key, opts, globalReasons)
-      : (collected.kind === 'map' ? collected.scenarios[key] : resolveRecordSetForScenario(collected, key, opts, globalReasons));
-    const res = evaluateOneScenario(key, scenarioRecords, win, thresholds, globalReasons, opts);
+
+  if (typeof opts.scenario === 'string') {
+    const canonicalScenario = resolveScenarioKey(opts.scenario);
+    if (!canonicalScenario) {
+      const badReason = 'unknown-scenario:' + opts.scenario;
+      const fullReasons = dedupe([...allReasonsSet, badReason]);
+      return buildTopLevelResult('invalid', fullReasons, scenarios, list, winFlags, thresholds, ['unknown-scenario:' + opts.scenario], true);
+    }
+
+    let entry = null;
+    if (kind === 'flat') {
+      entry = { valid: flatRecords.length > 0, records: flatRecords, reasons: flatRecords.length > 0 ? [] : ['empty-records'] };
+    } else if (kind === 'map' && mapInfo) {
+      entry = mapInfo.scenarios[canonicalScenario] || null;
+    } else {
+      entry = null;
+    }
+    const relevantGlobalReasons = dedupe(Array.from(allReasonsSet).filter((r) =>
+      !r.startsWith('scenario.') && !r.startsWith('duplicate-scenario-alias-conflict:') && r !== 'no-valid-scenario-records-provided'));
+    const extraFrameReasons = kind === 'flat' ? scanFramesForWindowAndPageErrors(flatRecords) : [];
+    const combinedGlobal = dedupe([...relevantGlobalReasons, ...extraFrameReasons]);
+
+    const single = evaluateOneScenario(canonicalScenario, entry, winFlags, thresholds, combinedGlobal, opts);
+    scenarios[canonicalScenario] = single;
+    list.push(single);
+
+    // Single-scenario explicit mode: certificate is ALWAYS false.
+    return buildTopLevelResult(single.gateStatus, single.reasonCodes, scenarios, list, winFlags, thresholds, single.invalidReasonCodes, false, [canonicalScenario]);
+  }
+
+  // No explicit scenario option:
+  if (kind === 'flat') {
+    // Ambiguous: flat records cannot be evaluated against 4 different scenario limits without a scenario.
+    const badReason = 'scenario-required-for-flat-records';
+    const fullReasons = dedupe([...allReasonsSet, badReason]);
+    return buildTopLevelResult('invalid', fullReasons, scenarios, list, winFlags, thresholds, [badReason], false, []);
+  }
+
+  if (kind !== 'map' || !mapInfo || !mapInfo.foundAnyScenarioKey) {
+    const missingKeys = Object.keys(GL_GATE_THRESHOLDS).map((k) => 'missing-scenario:' + k);
+    const fullReasons = dedupe([...allReasonsSet, 'no-valid-scenario-records-provided', ...missingKeys]);
+    return buildTopLevelResult('invalid', fullReasons.length ? fullReasons : missingKeys, scenarios, list, winFlags, thresholds, [...missingKeys, 'no-valid-scenario-records-provided'], true, []);
+  }
+
+  // Scenario map mode: evaluate every canonical scenario present in the map (including invalid-valued ones!).
+  const presentCanonical = Object.keys(GL_GATE_THRESHOLDS).filter((k) => hasOwn(mapInfo.scenarios, k));
+  const missingCanonical = Object.keys(GL_GATE_THRESHOLDS).filter((k) => !hasOwn(mapInfo.scenarios, k));
+  const requireAll = opts.requireAllScenarios !== false; // default true
+
+  for (const key of presentCanonical) {
+    const scenarioGlobal = allReasonsSet.size ? Array.from(allReasonsSet) : [];
+    // Avoid polluting scenario A with duplicate-alias errors belonging to scenario B? Actually cross-scenario
+    // errors make the whole report invalid anyway; for per-scenario reasonCodes keep only non-scenario-specific globals
+    // plus this scenario's own errors so each scenario's reasonCodes is precise and non-empty.
+    const filteredGlobal = scenarioGlobal.filter((r) => {
+      if (r.startsWith('json-parse-failed:scenario.')) return r.endsWith('.' + key) || r.includes('scenario-frame@');
+      if (r.includes(':' + key) || r.startsWith('duplicate-scenario-alias-conflict:')) {
+        return r.endsWith(':' + key) || r.endsWith(':' + key + ')') || r === 'duplicate-scenario-alias-conflict:' + key;
+      }
+      if (r.startsWith('scenario-value-invalid:') || r.startsWith('scenario-records-not-array:')) return r.endsWith(':' + key);
+      if (r === 'empty-records' || r.startsWith('json-parse-failed:scenario-frame')) return true;
+      if (r.startsWith('unknown-scenario-keys')) return true;
+      return true;
+    });
+
+    const res = evaluateOneScenario(key, mapInfo.scenarios[key], winFlags, thresholds, filteredGlobal, opts);
     scenarios[key] = res;
     list.push(res);
   }
 
-  const missingScenarios = Object.keys(GL_GATE_THRESHOLDS).filter((k) => !Object.prototype.hasOwnProperty.call(scenarios, k));
-  const requireAll = opts.requireAllScenarios === true;
-  const allPass = list.length > 0 && list.every((s) => s.pass && s.gateStatus === 'pass') && (!requireAll || missingScenarios.length === 0);
-  const anyInvalid = list.length === 0 || list.some((s) => s.gateStatus === 'invalid') || (requireAll && missingScenarios.length > 0);
-  const gateStatus = allPass ? 'pass' : (anyInvalid ? 'invalid' : 'fail');
+  // Map-level error reasons that belong to specific invalid scenarios (e.g. empty-records or json-parse-failed on a map key)
+  // are already captured in mapInfo.scenarios[key] via normalizeScenarioValue.
 
-  const allReasons = dedupe(list.flatMap((s) => s.reasonCodes));
-  if (requireAll && missingScenarios.length > 0) {
-    for (const m of missingScenarios) allReasons.push('missing-scenario:' + m);
+  let overallStatus = 'pass';
+  for (const s of list) {
+    if (s.gateStatus === 'invalid') overallStatus = 'invalid';
   }
-  return buildTopLevelResult(gateStatus, allPass, dedupe(allReasons), scenarios, list, win, thresholds, invalidReasonCodes, missingScenarios, opts);
-}
-
-function resolveScenarioKey(raw) {
-  if (Object.prototype.hasOwnProperty.call(GL_GATE_THRESHOLDS, raw)) return raw;
-  for (const [canonical, aliases] of Object.entries(GL_GATE_SCENARIO_ALIASES)) {
-    if (aliases.includes(raw)) return canonical;
+  if (overallStatus !== 'invalid') {
+    if (list.some((s) => s.gateStatus !== 'pass')) overallStatus = 'fail';
   }
-  return null;
+  if (requireAll && missingCanonical.length > 0) {
+    overallStatus = 'invalid';
+  }
+  if (list.length === 0) {
+    overallStatus = 'invalid';
+  }
+
+  // Top-level reasonCodes:
+  const topReasons = [];
+  const topInvalidReasons = [...invalidReasonCodesGlobal];
+  for (const s of list) {
+    for (const r of s.reasonCodes) if (!topReasons.includes(r) || r === 'ok') {
+      if (s.gateStatus === 'pass' && r === 'ok') continue;
+      if (!topReasons.includes(r)) topReasons.push(r);
+    }
+    for (const r of s.invalidReasonCodes) if (!topInvalidReasons.includes(r)) topInvalidReasons.push(r);
+  }
+  for (const r of allReasonsSet) {
+    if (isHardInvalidReason(r) && !topReasons.includes(r)) topReasons.push(r);
+  }
+  if (requireAll && missingCanonical.length > 0) {
+    for (const m of missingCanonical) {
+      const mr = 'missing-scenario:' + m;
+      if (!topReasons.includes(mr)) topReasons.push(mr);
+      if (!topInvalidReasons.includes(mr)) topInvalidReasons.push(mr);
+    }
+  }
+  if (overallStatus === 'invalid' && topReasons.length === 0) {
+    topReasons.push('no-valid-scenario-records-provided');
+  }
+  if (overallStatus === 'fail' && topReasons.length === 0) {
+    topReasons.push('threshold-exceeded');
+  }
+
+  const result = buildTopLevelResult(
+    overallStatus,
+    overallStatus === 'pass' && missingCanonical.length === 0 ? [] : topReasons,
+    scenarios,
+    list,
+    winFlags,
+    thresholds,
+    topInvalidReasons,
+    opts.requireAllScenarios !== false,
+    missingCanonical,
+  );
+  // When overallStatus is pass, reasonCodes should be clean (['ok'] or empty with explicit ok summary):
+  if (result.gateStatus === 'pass') {
+    result.reasonCodes = ['ok'];
+  }
+  return result;
 }
 
-function dedupe(arr) {
-  return Array.from(new Set(arr));
-}
+function buildTopLevelResult(gateStatus, reasonCodes, scenarios, list, winFlags, thresholds, invalidReasonCodes, certificateEligible, missingScenariosArg) {
+  const missingScenarios = Array.isArray(missingScenariosArg)
+    ? missingScenariosArg.slice()
+    : Object.keys(GL_GATE_THRESHOLDS).filter((k) => !Object.prototype.hasOwnProperty.call(scenarios, k));
+  const allFourEvaluated = missingScenarios.length === 0 && Object.keys(GL_GATE_THRESHOLDS).every((k) => Boolean(scenarios[k]));
+  const cleanReasons = dedupe(reasonCodes);
+  const cleanInvalid = dedupe(invalidReasonCodes);
+  const finalReasonCodes = gateStatus === 'invalid' && cleanReasons.length === 0
+    ? ['no-valid-scenario-records-provided']
+    : cleanReasons;
+  const finalInvalidCodes = gateStatus === 'invalid' && cleanInvalid.length === 0
+    ? finalReasonCodes.slice()
+    : cleanInvalid;
 
-function buildTopLevelResult(gateStatus, pass, reasonCodes, scenarios, list, win, thresholds, invalidReasonCodes = [], missingScenarios = Object.keys(GL_GATE_THRESHOLDS).filter((k) => !Object.prototype.hasOwnProperty.call(scenarios, k)), options = {}) {
+  const certificate = Boolean(
+    certificateEligible === true
+    && gateStatus === 'pass'
+    && allFourEvaluated
+    && list.length === 4
+    && list.every((s) => s.pass === true && s.gateStatus === 'pass' && s.statRule === FIXED_STAT_RULE)
+    && winFlags.windowValid === true
+    && winFlags.chromeLockHeld === true
+    && winFlags.uiPassDepthBalanced === true
+    && winFlags.wrapperLosslessPass === true,
+  );
+
   return {
     gateStatus,
-    pass: gateStatus === 'pass' && pass === true,
+    pass: gateStatus === 'pass',
     status: gateStatus,
-    window: { ...win },
-    windowValid: win.windowValid === true,
+    window: { ...winFlags },
+    windowValid: winFlags.windowValid === true,
     thresholds: { ...thresholds },
     officialThresholds: { ...GL_GATE_THRESHOLDS },
-    reasonCodes: dedupe(reasonCodes),
-    invalidReasonCodes: dedupe(invalidReasonCodes),
+    reasonCodes: finalReasonCodes,
+    invalidReasonCodes: finalInvalidCodes,
     scenarios,
     byScenario: scenarios,
     scenariosEvaluated: list,
     evaluatedScenarioKeys: list.map((s) => s.scenario),
-    missingScenarios: missingScenarios.slice(),
-    allFourScenariosEvaluated: missingScenarios.length === 0,
-    fullM1FourScenarioCertificate: Boolean(gateStatus === 'pass' && missingScenarios.length === 0 && options.requireAllScenarios !== false),
+    missingScenarios,
+    allFourScenariosEvaluated: allFourEvaluated,
+    fullM1FourScenarioCertificate: certificate,
   };
 }
 
