@@ -118,6 +118,9 @@ function readJsonSource(auditRoot, relPath) {
   } catch (error) {
     throw new Error("额外报告 JSON 不是合法 JSON：" + relPath + "（" + error.message + "）");
   }
+  if (!isObject(data)) {
+    throw new Error("额外报告 JSON 顶层必须是对象：" + relPath);
+  }
   return { data, bytes, relLabel: "../audit/" + relPath };
 }
 

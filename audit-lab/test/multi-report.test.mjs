@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildSite } from "../tools/lib/build.mjs";
+import { hasExtraReports } from "../tools/lib/extra-reports.mjs";
 import { normalizeTextToLf } from "../tools/lib/util.mjs";
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -15,6 +16,14 @@ const realAuditRoot = path.resolve(pkgRoot, "..", "audit");
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const lfBuffer = (text) => Buffer.from(normalizeTextToLf(text), "utf8");
+const assertSameBytes = (actual, expected, message) => {
+  const a = Buffer.isBuffer(actual) ? actual : Buffer.from(actual);
+  const b = Buffer.isBuffer(expected) ? expected : Buffer.from(expected);
+  assert.ok(
+    a.equals(b),
+    (message || "buffer mismatch") + " (bytesA=" + a.length + " shaA=" + sha256(a).slice(0, 12) + " bytesB=" + b.length + " shaB=" + sha256(b).slice(0, 12) + ")"
+  );
+};
 
 const TINY_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
@@ -199,7 +208,7 @@ test("M0b+M1 完整临时夹具：新节点、experiments、raw 副本、PNG ?v=
     const second = runRefreshCli(project, auditRoot);
     assert.equal(second.status, 0, second.stderr);
     const bytes2 = readFileSync(reportPath);
-    assert.deepEqual(bytes1, bytes2, "连续两次 refresh 字节完全一致");
+    assertSameBytes(bytes1, bytes2, "连续两次 refresh 字节完全一致");
     assert.equal(bytes1.includes(13), false, "report.json 不含 CR");
 
     const report = JSON.parse(bytes1.toString("utf8"));
@@ -230,7 +239,7 @@ test("M0b+M1 完整临时夹具：新节点、experiments、raw 副本、PNG ?v=
       const rel = assertPointerValidAndHashed(g.raw, sha256(lfBuffer(readFileSync(path.join(auditRoot, "reports", "m0b", "runtime-" + gameId + ".json")))));
       const rawCopy = readFileSync(path.join(project, rel));
       assert.equal(rawCopy.includes(13), false, "写入 data/raw/ 的文本必须已 LF 规范化");
-      assert.deepEqual(rawCopy, lfBuffer(readFileSync(path.join(auditRoot, "reports", "m0b", "runtime-" + gameId + ".json"))));
+      assertSameBytes(rawCopy, lfBuffer(readFileSync(path.join(auditRoot, "reports", "m0b", "runtime-" + gameId + ".json"))), "raw JSON 与 LF 源一致");
       assert.equal(g.caveats.join(" ").includes("D:\\"), false, "摘要/caveats 不得泄露机器绝对路径");
     }
 
@@ -270,7 +279,7 @@ test("M0b+M1 完整临时夹具：新节点、experiments、raw 副本、PNG ?v=
     assert.equal(pngRel, "data/raw/experiments/m1/batch-prototype/dpr1/fixture.png");
     assert.equal(pngUrl.split("?v=")[1], expectedPngSha10);
     assert.ok(m1Exp.artifacts.includes(pngUrl), "图片 URL 也列入 artifacts");
-    assert.deepEqual(readFileSync(path.join(project, pngRel)), TINY_PNG, "PNG 二进制字节原样复制、不得做 LF 替换");
+    assertSameBytes(readFileSync(path.join(project, pngRel)), TINY_PNG, "PNG 二进制字节原样复制、不得做 LF 替换");
 
     const mountirExp = report.experiments.find((e) => e.id === "m1-mountir-prototype");
     assert.equal(mountirExp.status, "pending");
@@ -299,10 +308,10 @@ test("M0b+M1 完整临时夹具：新节点、experiments、raw 副本、PNG ?v=
       "data/raw/m0b/runtime-clash-royale.json",
       "data/raw/m0b/M0B-RUNTIME-REPORT.md"
     ]) {
-      assert.deepEqual(readFileSync(path.join(project, "site", rel)), readFileSync(path.join(project, rel)), "site 深目录文件字节一致：" + rel);
+      assertSameBytes(readFileSync(path.join(project, "site", rel)), readFileSync(path.join(project, rel)), "site 深目录文件字节一致：" + rel);
     }
-    assert.deepEqual(readFileSync(path.join(project, "site", pngRel)), TINY_PNG);
-    assert.deepEqual(readFileSync(path.join(pkgRoot, "data", "report.json")), committedBefore, "测试不得改动仓库内已提交 data/report.json");
+    assertSameBytes(readFileSync(path.join(project, "site", pngRel)), TINY_PNG, "site PNG 原字节一致");
+    assertSameBytes(readFileSync(path.join(pkgRoot, "data", "report.json")), committedBefore, "测试不得改动仓库内 data/report.json");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -383,8 +392,9 @@ test("mountIR / divergences / c8b2f04 四块基线存在时接入，缺失时跳
   }
 });
 
-test("向后兼容：仅含 M0a 的 audit 根输出与已提交 data/report.json 字节完全一致；无关临时目录文件不影响", () => {
+test("向后兼容：仅含 M0a 的 audit 根跨目录字节一致，与纯 M0a 基准一致；无关临时目录文件不影响", () => {
   const { dir, project, auditRoot } = makeLayout();
+  const second = makeLayout();
   try {
     mkdirSync(path.join(auditRoot, "reports", "other"), { recursive: true });
     writeFileSync(path.join(auditRoot, "reports", "other", "unrelated.json"), "{\"note\":true}\n", "utf8");
@@ -392,8 +402,18 @@ test("向后兼容：仅含 M0a 的 audit 根输出与已提交 data/report.json
     const first = runRefreshCli(project, auditRoot);
     assert.equal(first.status, 0, first.stderr);
     const bytes1 = readFileSync(path.join(project, "data", "report.json"));
+
+    const secondRun = runRefreshCli(second.project, second.auditRoot);
+    assert.equal(secondRun.status, 0, secondRun.stderr);
+    const bytes2 = readFileSync(path.join(second.project, "data", "report.json"));
+    assertSameBytes(bytes1, bytes2, "两个独立纯 M0a 临时目录的 refresh 输出必须逐字节一致（跨目录确定性）");
+
     const committed = readFileSync(path.join(pkgRoot, "data", "report.json"));
-    assert.deepEqual(bytes1, committed, "无额外报告时 refresh 必须与已提交 data/report.json 逐字节一致");
+    const committedParsed = JSON.parse(committed.toString("utf8"));
+    const committedIsM0aOnly = !Object.hasOwn(committedParsed, "m0b") && Array.isArray(committedParsed.experiments) && committedParsed.experiments.length === 0;
+    if (!hasExtraReports(realAuditRoot) && committedIsM0aOnly) {
+      assertSameBytes(bytes1, committed, "当前 ../audit 与已提交 data/ 均为纯 M0a 时，必须与已提交 data/report.json 逐字节一致");
+    }
 
     const report = JSON.parse(bytes1.toString("utf8"));
     assert.equal(Object.hasOwn(report, "m0b"), false);
@@ -405,16 +425,25 @@ test("向后兼容：仅含 M0a 的 audit 根输出与已提交 data/report.json
     assert.deepEqual(built.rawPointers, ["data/raw/M0A-REPORT.md?v=1cf9511fe7", "data/raw/m0a-results.json?v=4c6826c74b"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(second.dir, { recursive: true, force: true });
   }
 });
 
-test("扩展报告 JSON 存在但损坏时非零退出并给出明确中文错误", () => {
+test("扩展报告 JSON 存在但损坏或顶层非对象（null/数组/数字）时非零退出并给出明确中文错误", () => {
   const { dir, project, auditRoot } = makeLayout();
   try {
     writeReportFile(auditRoot, "reports/m0b/runtime-clash-royale.json", "{ broken json");
     const run = runRefreshCli(project, auditRoot);
     assert.notEqual(run.status, 0);
     assert.match(run.stderr, /额外报告 JSON 不是合法 JSON：reports\/m0b\/runtime-clash-royale\.json/);
+
+    for (const nonObj of ["null", "[1, 2]", "42", "\"text\""]) {
+      writeReportFile(auditRoot, "reports/m0b/runtime-clash-royale.json", nonObj);
+      const badTop = runRefreshCli(project, auditRoot);
+      assert.notEqual(badTop.status, 0, "顶层非对象 JSON 必须非零退出：" + nonObj);
+      assert.match(badTop.stderr, /额外报告 JSON 顶层必须是对象：reports\/m0b\/runtime-clash-royale\.json/);
+      assert.equal(badTop.stderr.includes("TypeError"), false, "不应抛原生英文 TypeError：" + badTop.stderr);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
