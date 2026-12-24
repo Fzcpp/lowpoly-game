@@ -543,9 +543,17 @@ export function evaluateBudget(budget, metrics, options = {}) {
           failures.push(budgetFailure('METRIC_NON_FINITE', `metric ${JSON.stringify(resolved.metricPath)} has ${meta.nonFiniteCount} non-finite sample(s)`));
         }
         if (requireComplete && meta) {
-          const nullCount = meta.nullCount !== null ? meta.nullCount : 0;
-          const invalidCount = meta.invalidCount !== null ? meta.invalidCount : 0;
-          const incomplete = meta.validCount !== null && meta.count !== null && meta.validCount !== meta.count;
+          const hasCount = meta.count !== null && meta.count !== undefined;
+          const hasValidCount = meta.validCount !== null && meta.validCount !== undefined;
+          if (!hasCount || !hasValidCount) {
+            failures.push(budgetFailure(
+              'INSUFFICIENT_SAMPLES',
+              `metric ${JSON.stringify(resolved.metricPath)} stats missing required sample metadata (count=${String(meta.count)}, validCount=${String(meta.validCount)}); cannot confirm complete samples with requireComplete=true`,
+            ));
+          }
+          const nullCount = meta.nullCount !== null && meta.nullCount !== undefined ? meta.nullCount : 0;
+          const invalidCount = meta.invalidCount !== null && meta.invalidCount !== undefined ? meta.invalidCount : 0;
+          const incomplete = hasCount && hasValidCount && meta.validCount !== meta.count;
           if (nullCount > 0 || invalidCount > 0 || incomplete) {
             failures.push(budgetFailure(
               'METRIC_MISSING',
@@ -564,15 +572,23 @@ export function evaluateBudget(budget, metrics, options = {}) {
 
       let sampleCount = null;
       if (meta) {
-        sampleCount = meta.validCount !== null ? meta.validCount : (meta.count !== null ? meta.count : resolved.reportSampleCount);
+        const hasValidCount = meta.validCount !== null && meta.validCount !== undefined;
+        const hasCount = meta.count !== null && meta.count !== undefined;
+        if (requireComplete) {
+          // 默认严格模式只认 stats.validCount；禁止回退 count/reportSampleCount 掩盖缺失元数据。
+          sampleCount = hasValidCount ? meta.validCount : null;
+        } else {
+          sampleCount = hasValidCount ? meta.validCount : (hasCount ? meta.count : resolved.reportSampleCount);
+        }
       } else {
         sampleCount = resolved.reportSampleCount;
         if (sampleCount === null && isFiniteNumber(options.sampleCount)) sampleCount = options.sampleCount;
       }
       if (resolved.reportSampleCount !== null && resolved.reportSampleCount !== undefined) {
+        const hasValidCount = !meta || meta.validCount !== null && meta.validCount !== undefined;
         if (resolved.reportSampleCount === 0) {
           sampleCount = 0;
-        } else if (sampleCount === null || resolved.reportSampleCount < sampleCount) {
+        } else if ((!meta || !requireComplete || hasValidCount) && (sampleCount === null || resolved.reportSampleCount < sampleCount)) {
           sampleCount = resolved.reportSampleCount;
         }
       }

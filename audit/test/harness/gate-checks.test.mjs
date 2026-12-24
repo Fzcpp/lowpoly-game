@@ -371,6 +371,61 @@ test('evaluateBudget / evaluateGate P1-1 反例：100 帧仅 5 帧有 kernelStep
   assert.equal(explicitAllow.pass, true);
 });
 
+test('evaluateBudget P2 残余：stats 对象缺 count/validCount 元数据时默认 strict 必 fail；完整 adapter stats 正常 PASS', () => {
+  const budget = { metric: 'kernelStepCalls', stat: 'max', op: '<=', limit: 0, confirmed: true, minSamples: 10 };
+
+  // ① 只有 count、没有 validCount → 无法确认完整样本计数 → fail
+  const countOnly = evaluateBudget(budget, { metrics: { kernelStepCalls: { mean: 0, max: 0, count: 100 } } });
+  assert.equal(countOnly.pass, false);
+  assert.equal(countOnly.code, 'INSUFFICIENT_SAMPLES');
+  assert.ok(FAILURE_CODES(countOnly).includes('INSUFFICIENT_SAMPLES'));
+
+  // ② 同时缺 count 与 validCount → fail（minSamples 不得回退 reportSampleCount 或默认通过）
+  const noCounts = evaluateBudget(budget, { metrics: { kernelStepCalls: { mean: 0, max: 0 } } });
+  assert.equal(noCounts.pass, false);
+  assert.equal(noCounts.code, 'INSUFFICIENT_SAMPLES');
+  // 即使未显式 minSamples，缺元数据也不得在 requireComplete 默认 strict 下通过
+  const noCountsDefaultMin = evaluateBudget(
+    { metric: 'kernelStepCalls', stat: 'max', op: '<=', limit: 0, confirmed: true },
+    { metrics: { kernelStepCalls: { mean: 0, max: 0 } } },
+  );
+  assert.equal(noCountsDefaultMin.pass, false);
+  assert.equal(noCountsDefaultMin.code, 'INSUFFICIENT_SAMPLES');
+  // 带 report.sampleCount 也不得掩盖 stats 元数据缺失
+  const noCountsReportSample = evaluateBudget(
+    budget,
+    { sampleCount: 100, metrics: { kernelStepCalls: { mean: 0, max: 0 } } },
+  );
+  assert.equal(noCountsReportSample.pass, false);
+  assert.equal(noCountsReportSample.code, 'INSUFFICIENT_SAMPLES');
+
+  // 仅 requireComplete:false 且写明允许规则时才允许回退 count/reportSampleCount
+  const relaxed = evaluateBudget(
+    { ...budget, requireComplete: false, missingRule: 'synthetic legacy stats lack validCount; count is authoritative' },
+    { metrics: { kernelStepCalls: { mean: 0, max: 0, count: 100 } } },
+  );
+  assert.equal(relaxed.pass, true);
+
+  // ③ 标准 metrics-adapter 产出的完整 stats（全有效样本）仍正常 PASS
+  const frames = Array.from({ length: 10 }, () => ({ frameMs: 10, kernelStepCalls: 0, canvasMeasureTextCalls: 0 }));
+  const report = buildReportMetrics({ frames });
+  const kp = report.metrics.kernelStepCalls;
+  assert.equal(kp.count, 10);
+  assert.equal(kp.validCount, 10);
+  assert.equal(kp.nullCount, 0);
+  assert.equal(kp.nonFiniteCount, 0);
+  assert.equal(kp.invalidCount, 0);
+  const standard = evaluateBudget(budget, report);
+  assert.equal(standard.pass, true, JSON.stringify(standard.failures));
+  assert.equal(standard.code, 'OK');
+  assert.equal(standard.sampleCount, 10);
+  const gate = evaluateGate([
+    budget,
+    { metric: 'canvasMeasureTextCalls', stat: 'max', op: '<=', limit: 0, confirmed: true, minSamples: 10 },
+  ], report);
+  assert.equal(gate.pass, true, JSON.stringify(gate.failures));
+});
+
 test('evaluateGate：空预算/未知指标/windowValid=false 全部失败，全过才 PASS', () => {
   const metrics = makeMetrics();
   const budgets = [
