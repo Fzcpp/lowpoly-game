@@ -1421,8 +1421,9 @@ function maxInstanceCountAllowed(slotModel, tailNode, ctx, inputStartCi) {
   if (minPerInst >= 1) {
     return Math.max(0, Math.min(slotModel.maxCount, Math.floor(budget / minPerInst)));
   }
-  // Conservative fallback when variants may be pure text: bound by remaining non-empty items.
-  return Math.max(0, Math.min(slotModel.maxCount, ctx.cItems.length - inputStartCi));
+  // Pure-text variants merge with separators into a single text item in parsed HTML, so
+  // input item count is NOT a bound on instance count. Do not cap instance count here.
+  return slotModel.maxCount;
 }
 
 function canFitRemainingInstances(remInst, slotModel, tailNode, ctx, inputCi) {
@@ -1527,7 +1528,7 @@ function matchList(node, ci, off, draft, ctx, bound) {
   const useCache = ctx.failCache !== null;
   const containerId = useCache ? containerCacheId(ctx.cItems, ctx) : 0;
   const fKey = useCache ? memoKeyOf(node, ci, off, bound, containerId) : '';
-    if (useCache && ctx.failCache.has(fKey)) return null;
+  if (useCache && ctx.failCache.has(fKey)) return null;
 
   const tok = node.tok;
   let result = null;
@@ -1631,11 +1632,44 @@ function makeContChain(contTok, tail, ctx) {
   return afterCont;
 }
 
+function fragmentInstanceOrder(minK, maxK, slotModel, ctx, ci) {
+  // Complete [minK..maxK] range is always searched (never drops candidates). Only the
+  // TRY ORDER is hinted by separator occurrences when pure-text variants are present
+  // (multiple text instances merge into one text item, so trying smallest k first would
+  // let instance 0's text slot swallow separators belonging to later instances).
+  // Identical order is used when pruning is disabled -> results remain 100% equivalent.
+  const ordered = [];
+  const minPerInst = fragmentMinRootElementsPerInstance(slotModel);
+  const sep = slotModel.separator || '';
+  let hintK = -1;
+  if (minPerInst < 1 && sep !== '') {
+    let sepCount = 0;
+    for (let i = ci; i < ctx.cItems.length; i += 1) {
+      const item = ctx.cItems[i];
+      if (item.type === 'text' && item.text) {
+        let pos = item.text.indexOf(sep, 0);
+        while (pos !== -1) {
+          sepCount += 1;
+          pos = item.text.indexOf(sep, pos + sep.length);
+        }
+      }
+    }
+    const cand = sepCount + 1;
+    if (cand >= minK && cand <= maxK) hintK = cand;
+  }
+  if (hintK >= 0) ordered.push(hintK);
+  for (let k = minK; k <= maxK; k += 1) {
+    if (k !== hintK) ordered.push(k);
+  }
+  return ordered;
+}
+
 function matchFragToken(fragIndex, node, ci, off, draft, ctx, bound) {
   const slotModel = ctx.model.conditional.slots[fragIndex];
   const minK = slotModel.minCount || 0;
   const maxK = maxInstanceCountAllowed(slotModel, node.next, ctx, ci);
-  for (let k = minK; k <= maxK; k += 1) {
+  const order = fragmentInstanceOrder(minK, maxK, slotModel, ctx, ci);
+  for (const k of order) {
     const contTok = k === 0
       ? { t: 'cont', step: 'empty', fragIndex, totalCount: 0, nextInstanceIndex: 0 }
       : { t: 'cont', step: 'before', fragIndex, totalCount: k, nextInstanceIndex: 0, scopeIdxs: [], variantKeys: [] };

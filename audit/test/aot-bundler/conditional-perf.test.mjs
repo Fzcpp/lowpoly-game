@@ -307,3 +307,224 @@ test('perf R2-4b: n=16 positive match with distinguishable variants recovers exa
   assert.deepEqual(r.variantSelection, { items: selArr2 });
   assert.ok(ms < 300, `distinguishable positive n=16 took ${ms.toFixed(2)}ms, expected <300ms`);
 });
+
+// ---------------------------------------------------------------------------
+// R3 pruning fallback correctness for pure-text variants (a / b / c)
+
+function assertTextPruningParity(label, model, slotVals, sel, expectedSelection) {
+  const html = instantiateConditionalTemplate(model, slotVals, sel);
+  const fast = matchConditionalHtml(model, html);
+  const noPrune = __matchConditionalHtmlWithOptions(model, html, { disablePruning: true });
+
+  assert.equal(fast.matched, true, `${label}: public match must succeed on model-rendered HTML (html=${html})`);
+  assert.equal(noPrune.matched, true, `${label}: no-pruning match must succeed`);
+  assert.equal(fast.matched, noPrune.matched, `${label}: matched equal`);
+  assert.deepEqual(fast.variantSelection, noPrune.variantSelection, `${label}: variantSelection deepStrictEqual with no-pruning`);
+  assert.deepEqual(fast.slotValues, noPrune.slotValues, `${label}: slotValues deepStrictEqual with no-pruning`);
+  if (expectedSelection !== undefined) {
+    assert.deepEqual(fast.variantSelection, expectedSelection, `${label}: variantSelection exact`);
+  }
+
+  const reRendered = instantiateConditionalTemplate(model, fast.slotValues, fast.variantSelection);
+  assert.equal(reRendered, html, `${label}: re-render from extracted slotValues is byte-identical (no instance text swallowed)`);
+  return { html, fast };
+}
+
+test('R3 pruning fallback a: pure static text variants with separator (k=0..6 and exact sequences) match & re-render byte-identically', () => {
+  const model = compileConditionalTemplateBundle('<div class="wrap"><span class="h">H</span><span class="t">TAIL</span></div>', {
+    conditionalSlots: [{
+      name: 'tags',
+      position: 1,
+      maxCount: 6,
+      separator: '|',
+      variantTemplates: [{ key: 'hello', template: 'hello' }, { key: 'world', template: 'world' }],
+    }],
+  });
+
+  // Review minimal repro A exact case:
+  const repro = assertTextPruningParity(
+    'a/repro',
+    model,
+    {},
+    { tags: ['hello', 'world', 'hello'] },
+    { tags: ['hello', 'world', 'hello'] },
+  );
+  assert.equal(repro.html, '<div class="wrap"><span class="h">H</span>hello|world|hello<span class="t">TAIL</span></div>');
+
+  // k = 0..6 (k=0 both omitted and null and [])
+  assertTextPruningParity('a/k=0 default', model, {}, {});
+  assertTextPruningParity('a/k=0 null', model, {}, { tags: null }, { tags: null });
+  assertTextPruningParity('a/k=0 []', model, {}, { tags: [] }, { tags: null });
+  for (let k = 1; k <= 6; k += 1) {
+    const keys = Array.from({ length: k }, (_, i) => (i % 2 === 0 ? 'hello' : 'world'));
+    const expected = k === 1 ? keys[0] : keys;
+    assertTextPruningParity(`a/k=${k} alt`, model, {}, { tags: keys }, { tags: expected });
+  }
+  assertTextPruningParity('a/6 hello', model, {}, { tags: ['hello', 'hello', 'hello', 'hello', 'hello', 'hello'] }, {
+    tags: ['hello', 'hello', 'hello', 'hello', 'hello', 'hello'],
+  });
+  assertTextPruningParity('a/numeric count 4', model, {}, { tags: 4 }, { tags: ['hello', 'hello', 'hello', 'hello'] });
+});
+
+test('R3 pruning fallback b: pure text-slot variants with minCount 3/2 and childIndex insertion (non-empty and empty string slot values)', () => {
+  const model = compileConditionalTemplateBundle('<div class="wrap"><span class="h">H</span></div>', {
+    conditionalSlots: [{
+      name: 'tail',
+      position: { parentNodeIndex: 0, childIndex: 1 },
+      minCount: 3,
+      maxCount: 5,
+      variantTemplates: [{ key: 'x', template: 'alpha-__M0_EXPR_0__' }, { key: 'y', template: 'beta-__M0_EXPR_0__' }],
+    }],
+  });
+
+  const repro = assertTextPruningParity(
+    'b/minCount3 keys [x,y,x]',
+    model,
+    { tail: [{ 0: 'v0' }, { 0: 'v1' }, { 0: 'v2' }] },
+    { tail: ['x', 'y', 'x'] },
+    { tail: ['x', 'y', 'x'] },
+  );
+  assert.equal(repro.html, '<div class="wrap"><span class="h">H</span>alpha-v0beta-v1alpha-v2</div>');
+
+
+  // minCount: 2 variant with '' and 'v' slot values
+  const model2 = compileConditionalTemplateBundle('<div class="wrap"><span class="h">H</span></div>', {
+    conditionalSlots: [{
+      name: 'tail',
+      position: { parentNodeIndex: 0, childIndex: 1 },
+      minCount: 2,
+      maxCount: 5,
+      variantTemplates: [{ key: 'x', template: 'X-__M0_EXPR_0__' }, { key: 'y', template: 'Y-__M0_EXPR_0__' }],
+    }],
+  });
+  for (const val of ['', 'v', '0', 'alpha', 'x-y|z']) {
+    const keys = ['x', 'y'];
+    // keys.length == minCount == 2 -> exact instance count & exact per-instance slot values recovered.
+    assertTextPruningParity(`b/minCount2 val=${JSON.stringify(val)} [x,y]`, model2, { tail: [{ 0: val }, { 0: val }] }, { tail: keys }, { tail: keys });
+    assertTextPruningParity(`b/minCount2 distinct [p,q] val=${JSON.stringify(val)}`, model2, { tail: [{ 0: val + 'p' }, { 0: val + 'q' }] }, { tail: keys }, { tail: keys });
+    // Longer array with minCount 2: without a separator, plain text fragments have no HTML boundary
+    // marker, so a shorter valid k is also syntactically valid; assert cache/pruning equivalence and
+    // byte-identical re-render (no text corruption), and exact instance recovery when minCount forces k.
+    assertTextPruningParity(`b/minCount2 val=${JSON.stringify(val)} [x,y,x] equivalent+lossless`, model2, { tail: [{ 0: val }, { 0: '' }, { 0: val }] }, { tail: ['x', 'y', 'x'] });
+  }
+  // minCount 3 forces 3 instances even without separator -> exact 3-instance slot recovery.
+  assertTextPruningParity('b/minCount3 forced exact [x,y,x] with complex values', model, {
+    tail: [{ 0: '' }, { 0: 'x-y|z' }, { 0: 'v' }],
+  }, { tail: ['x', 'y', 'x'] }, { tail: ['x', 'y', 'x'] });
+});
+
+test('R3 pruning fallback c: mixed element and pure-text variants with separator never merge instances or cross-assign slot values', () => {
+  const model = compileConditionalTemplateBundle('<div class="wrap"><span class="h">H</span></div>', {
+    conditionalSlots: [{
+      name: 'items',
+      position: 1,
+      maxCount: 8,
+      separator: '|',
+      variantTemplates: [{ key: 'el', template: '<b class="chip">__M0_EXPR_0__</b>' }, { key: 'txt', template: '__M0_EXPR_1__' }],
+    }],
+  });
+
+  const pureTxt = ['txt', 'txt', 'txt', 'txt'];
+  const subPure = pureTxt.map((_, i) => ({ 1: `tag${i}` }));
+  const r1 = assertTextPruningParity('c/4 pure txt', model, { items: subPure }, { items: pureTxt }, { items: pureTxt });
+  assert.deepEqual(Object.values(r1.fast.slotValues.items).map((s) => s['0']), ['tag0', 'tag1', 'tag2', 'tag3']);
+
+  const mixedSel = ['el', 'txt', 'el', 'txt', 'txt'];
+  const subMixed = [
+    { 0: 'chipA' },
+    { 1: 'midTxt1' },
+    { 0: 'chipB' },
+    { 1: 'tailTxt2' },
+    { 1: 'tailTxt3' },
+  ];
+  const r2 = assertTextPruningParity('c/mixed [el,txt,el,txt,txt]', model, { items: subMixed }, { items: mixedSel }, { items: mixedSel });
+  const valsArr = Array.isArray(r2.fast.slotValues.items) ? r2.fast.slotValues.items : [r2.fast.slotValues.items];
+  assert.equal(valsArr.length, 5, 'five per-instance slot maps returned');
+  assert.deepEqual(valsArr.map((sub) => sub['0']), ['chipA', 'midTxt1', 'chipB', 'tailTxt2', 'tailTxt3']);
+});
+
+test('R3 pruning-vs-brute fuzz: pure-text, empty-string and mixed variants (isolated pruning with disableFailCache on both sides)', () => {
+  const rand = makePrng(0xF33D2026);
+  const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+
+  const models = [
+    compileConditionalTemplateBundle('<div class="wrap"><span class="h">H</span><span class="t">TAIL</span></div>', {
+      conditionalSlots: [{ name: 'tags', position: 1, maxCount: 6, separator: '|', variantTemplates: [{ key: 'hello', template: 'hello' }, { key: 'world', template: 'world' }] }],
+    }),
+    compileConditionalTemplateBundle('<div class="wrap"><span class="h">H</span><span class="t">TAIL</span></div>', {
+      conditionalSlots: [{ name: 'tags', position: 1, maxCount: 5, separator: ',', variantTemplates: [{ key: 'p', template: 'p-__M0_EXPR_0__' }, { key: 'q', template: 'q-__M0_EXPR_0__' }, { key: 'el', template: '<b>__M0_EXPR_1__</b>' }] }],
+    }),
+    compileConditionalTemplateBundle('<ul><li>A</li><li>B</li></ul>', {
+      conditionalSlots: [{ name: 'items', position: 2, maxCount: 6, variantTemplates: [{ key: 'a', template: 'a__M0_EXPR_0__' }, { key: 'b', template: 'b__M0_EXPR_0__' }, { key: 'x', template: '<i>X</i>' }] }],
+    }),
+    compileConditionalTemplateBundle('<div><span>pre-__M0_EXPR_0__</span>__M0_EXPR_1__</div>', {
+      exprs: [{ index: 0, expr: 'a', context: 'text' }, { index: 1, expr: 'frag', context: 'fragment' }],
+      conditionalSlots: [{ name: 'frag', slotIndex: 1, maxCount: 5, separator: '/', variantTemplates: [{ key: 't1', template: '__M0_EXPR_0__' }, { key: 'el', template: '<em class="e">__M0_EXPR_2__</em>' }] }],
+    }),
+  ];
+
+  let total = 0;
+  let trueCount = 0;
+  for (const m of models) {
+    for (let iter = 0; iter < 1200; iter += 1) {
+      let html;
+      if (iter % 2 === 0) {
+        const sel = {};
+        const vals = {};
+        for (const s of m.slots) if (s.m0aSlotType !== 'FragmentSlot') vals[s.slotIndex] = pick(['x', 'y', '']);
+        for (const cs of m.conditional.slots) {
+          const k = Math.floor(rand() * (cs.maxCount + 1));
+          const arr = [];
+          const sub = [];
+          for (let j = 0; j < k; j += 1) {
+            const v = cs.variants[Math.floor(rand() * cs.variants.length)];
+            arr.push(v.key);
+            const so = {};
+            for (const sd of v.slots) so[sd.slotIndex] = pick(['a', 'b', 'p', 'x', '', '|']);
+            sub.push(so);
+          }
+          sel[cs.name] = arr.length === 0 ? null : arr.length === 1 ? arr[0] : arr;
+          if (k === 1) vals[cs.name] = sub[0];
+          else if (k > 1) vals[cs.name] = sub;
+        }
+        try {
+          html = instantiateConditionalTemplate(m, vals, sel);
+        } catch {
+          continue;
+        }
+        if (rand() < 0.5) {
+          const muts = [
+            (h) => h.replace('TAIL', 'BAD_TAIL'),
+            (h) => h.replace('</div>', '<u>?</u></div>'),
+            (h) => h.replace('</li>', ''),
+            (h) => `${h}<p>extra</p>`,
+          ];
+          html = pick(muts)(html);
+        }
+      } else {
+        html = pick([
+          '<div class="wrap"><span class="h">H</span>hello|world|hello<span class="t">TAIL</span></div>',
+          '<div class="wrap"><span class="h">H</span>hello|world<span class="t">WRONG</span></div>',
+          '<div class="wrap"><span class="h">H</span>p-a,q-b,r<span class="t">TAIL</span></div>',
+          '<div class="wrap"><span class="h">H</span>hello,world,<b>x</b><span class="t">TAIL</span></div>',
+          '<ul><li>A</li>abba<ul></ul>',
+          '<div><span>pre-x</span>a/b/c</div>',
+          '<div><span>pre-x</span>a/b<u>rogue</u></div>',
+        ]) + (rand() < 0.3 ? '<i>x</i>' : '');
+      }
+
+      const withPrune = __matchConditionalHtmlWithOptions(m, html, { disableFailCache: true });
+      const brute = __matchConditionalHtmlWithOptions(m, html, { disableFailCache: true, disablePruning: true });
+      total += 1;
+      if (brute.matched) trueCount += 1;
+      assert.equal(withPrune.matched, brute.matched, `pruning mismatch on sample: ${html}`);
+      if (brute.matched) {
+        assert.deepEqual(withPrune.variantSelection, brute.variantSelection, `variantSelection mismatch on: ${html}`);
+        assert.deepEqual(withPrune.slotValues, brute.slotValues, `slotValues mismatch on: ${html}`);
+      }
+    }
+  }
+  assert.ok(total >= 300);
+  assert.ok(trueCount > 0);
+  console.log(`[M89 R3 pruning fuzz] pure-text/mixed variants isolated-pruning vs brute-force: ${total} cases verified (${trueCount} matched:true), 0 mismatches`);
+});
