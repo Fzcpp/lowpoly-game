@@ -1,5 +1,9 @@
 # 交接文档 · typora 引擎（2026-12-09 · 第二轮）
 
+> 最新架构与愿景（2026-12-23 v2）见同目录 [`ARCHITECTURE-AND-VISION.md`](ARCHITECTURE-AND-VISION.md)：五层管线、快照复用 / 开发期 Editor 烘焙 / draw 治理 / 分片预构建全景路线与达标线为权威口径；开发期 Editor 烘焙专项见 [`EDITOR-PREBAKE-ROADMAP.md`](EDITOR-PREBAKE-ROADMAP.md)；本文其余历史快照与之冲突时以它们与最新实测报告为准。
+>
+> **当前状态（2026-12-23，接手优先读）**：typora `origin/main = d360c19`（含 #204/#205、P0① #206 / P0④ #207 / P0② #208 / P0①b #209、批一 #211、批二 #212 默认 off）；在途批二 v2 冷态准入修正。根仓 `origin/main = 3c81381` 的 typora gitlink 仍指 `57d5baf`（未点名发布不 bump），微信 `minigame-1` 仍 `730166c`。批二开启实测稳卡组 94.9→45.0ms、稳对战 42.75→31.1ms（达 ≤33ms）且 20/20 逐 bit PASS，首版冷首切回退由 v2 修正。下方「2026-12-12」状态段及更早内容均为历史存档口径（如判定集 136 例），不作当前依据。
+
 > **当前状态（2026-12-12，优先读这一节）**：typora `047b9e2`（持久 Rust 布局树一期：session 增量协议；此前 `00298ae` 机制补强批：mask 判定路径、表格全套、匿名行内块转正，新增 #138/#139/#140；看板 `a11227a`；此前 `25ae48d` 修复 #104/#128/#132 三份分析报告：组切换裁剪重放、判定路径嵌套组链 + 组目标 MSAA、kernLike 含空格/中位数判定且高度不缩放，#134 转绿；看板 `b33cf6d`；此前 `4d340cf` 多列布局探针排版 + 平衡分发、列断点底 margin 截断 + 判定用例 #137；看板 `f3661b2`；此前 `2260c93` 容器查询 `@container` 两趟收敛 + 尺寸 containment + 判定用例 #136；看板 `3f80d05`；此前 `02163aa` mask 第二批、`0fe7fe2` `:has()` 相对选择器 + 裸行内半行距报盒修复、看板 `3945aa7`；更早 `97da321` 嵌套行内扁平化、`42b302b` 隐藏子树骨架条目，`dom-api` 缺盒关闭、运行时表 129/129 全绿；更早 `3c478d3` 字体盒 DOM 探针，`grid-row-span` 2px 残差关闭；更早 `1ee2e75` `subgrid`、`06858a6` CSS mask 整子树合成 + 渲染器统一组栈、`5d1a7f2` `background-clip:text` 墨重修复 + 判定用例 #133、看板 `39be877`、`4f2870c` `-webkit-text-fill-color` 与判定用例 #132、看板 `7a153cf`、`6fa4d9c` 命名网格线 + 负数线号、`f0586bd` SVG 类名 fill 注入、`e0e49f3` SVG 序列化绘制 + 内核固有宽/行内收缩宽修复、字体 variant 与判定用例 #131、看板 `30b3dd9`、滚动容器/sticky、网格命名区域 / auto-flow / place-self、auto-fill/auto-fit、4 项判定机制、隐藏再显示文字丢失修复、判定集扩容、CSS 全局关键字、首击预热、飞牌落点与落槽修复）。注：分析报告已随 typora `41d6675` 收录（#104/#128/#132 入库、15 份已结案旧报告删除），工作区无未提交报告。
 >
 > - 绑定：`games/sheep-sheep`、`games/brick-breaker`、`games/fruit-ninja` 的 `lowpoly.json` 声明 `"typora": true`；总站播放器 Typora 按钮切换。

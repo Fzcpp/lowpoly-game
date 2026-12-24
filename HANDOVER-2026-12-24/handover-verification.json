@@ -1,0 +1,56 @@
+{
+  "mdFiles": [
+    {
+      "name": "01-仓库发布与线上本地版本全景.md",
+      "bytes": 13980
+    },
+    {
+      "name": "02-性能与质量历史定论防回潮档案.md",
+      "bytes": 12982
+    },
+    {
+      "name": "03-未完成任务现场与续跑指南.md",
+      "bytes": 28747
+    },
+    {
+      "name": "04-动态测试架构定案与并行写用例规则.md",
+      "bytes": 13486
+    },
+    {
+      "name": "05-缺陷Backlog与未修事项清单.md",
+      "bytes": 5108
+    },
+    {
+      "name": "06-主机工具链操作与防踩坑手册.md",
+      "bytes": 14548
+    },
+    {
+      "name": "07-旧MiniMax运行时停手记录与通讯录.md",
+      "bytes": 7090
+    },
+    {
+      "name": "README-00-START-HERE-新Harness接手指南.md",
+      "bytes": 12967
+    }
+  ],
+  "checks": {
+    "promptTxtBytes": 6262,
+    "rootPromptTxtExists": true,
+    "rootMdCopyExists": true,
+    "patchLayoutExists": true,
+    "patchPhase0Exists": true,
+    "phase0UntrackedLib": [
+      "ablation.mjs",
+      "cpuprofile-summary.mjs",
+      "hints.mjs",
+      "metrics-adapter.mjs"
+    ],
+    "strayRemoved": true,
+    "snapRestoreBytes": 2854,
+    "allStopNotes": [
+      true,
+      true,
+      true
+    ]
+  }
+}

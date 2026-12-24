@@ -9,6 +9,8 @@
 - 线上地址：<https://fzcpp.github.io/lowpoly-game/>
 - 仓库地址：<https://github.com/Fzcpp/lowpoly-game>
 - 适配引擎：<https://github.com/Fzcpp/typora>（挂在 `typora/`，自带兼容层 + Rust 布局内核 + WebGL2；总站工具栏的 **Typora** 按钮切它）
+- 愿景与架构（权威版）：[docs/ARCHITECTURE-AND-VISION.md](docs/ARCHITECTURE-AND-VISION.md) —— 五层管线、快照复用 / 开发期 Editor 烘焙 / 分片与预构建全景路线与达标线，其他文档口径冲突时以该文与最新实测报告为准。
+- 开发期 Editor 烘焙路线：[docs/EDITOR-PREBAKE-ROADMAP.md](docs/EDITOR-PREBAKE-ROADMAP.md) —— 打包前 Editor 烘焙数据进包、Editor 脚本不进包，含 B1–B5 与完美验收硬门。
 
 ## 现有游戏
 

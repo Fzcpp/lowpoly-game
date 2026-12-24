@@ -4,6 +4,8 @@
 
 `lowpoly-game` 是游戏厅总站：根目录负责「游戏列表 + 内嵌运行器 + 统一构建部署」，每个具体游戏都是一个**独立 git 仓库**，通过 submodule 挂在 `games/<id>`。
 
+愿景与引擎架构以 [`docs/ARCHITECTURE-AND-VISION.md`](docs/ARCHITECTURE-AND-VISION.md) 为单一事实源（渲染性能卓越、消除渲染 bug、DOM 游戏无缝移植 no-DOM；运行时样式快照复用、开发期 Editor 烘焙、绘制侧治理与分片/预构建协同推进）；开发期 Editor 烘焙专项见 [`docs/EDITOR-PREBAKE-ROADMAP.md`](docs/EDITOR-PREBAKE-ROADMAP.md)。本文其余约束与权威文档冲突时以权威文档为准。
+
 当前游戏：
 
 - `games/boxhead` → [Fzcpp/boxhead](https://github.com/Fzcpp/boxhead)（盒子头 3D）
@@ -16,7 +18,7 @@
 - `games/sheep-sheep` → [Fzcpp/sheep-sheep](https://github.com/Fzcpp/sheep-sheep)（羊了个羊 3D · 叠层三消、七格卡槽、飞牌/消除/道具）
 - `games/random-dice` → [Fzcpp/random-dice](https://github.com/Fzcpp/random-dice)（随机骰子 3D · 回合制骰子对战）
 - `games/switch-lab` → [Fzcpp/switch-lab](https://github.com/Fzcpp/switch-lab)（机制判定实验室 · 判定集看板，工具页而非游戏）。它仍作为 game 子模块挂在总站；仅微信小游戏合集默认排除（`typora/tools/build-collection.mjs` 的 `COLLECTION_EXCLUDE`），不要为此从总站摘除它。
-- `typora/` → [Fzcpp/typora](https://github.com/Fzcpp/typora)（适配引擎：自带兼容层 + Rust 布局内核 + WebGL2；已接入羊了个羊、打砖块、水果忍者）
+- `typora/` → [Fzcpp/typora](https://github.com/Fzcpp/typora)（适配引擎：自带兼容层 + Rust 布局内核 + WebGL2；9 款游戏已全部接入 Typora，`switch-lab` 为判定集看板工具页）
 - 每个游戏自身的规则、构建和开发约束以该游戏目录的 `AGENTS.md` 为准；改某个游戏前先读那一份。
 
 ## 硬约束
@@ -117,11 +119,14 @@ site/                   生成产物，不提交（site/typora/<id>/ 是适配�
 
 ## GitHub 凭证与发布
 
-- 所有会话统一通过用户级环境变量 `GH_TOKEN` / `GITHUB_TOKEN` 读取 GitHub 凭据（两者同值）。**禁止**把令牌明文写进仓库、`.env`、`lowpoly.json`、脚本、README/AGENTS、提交信息、日志、截图或对话输出；需要验证时只输出账号名或布尔值。
+- 所有会话统一通过环境变量 `GITHUB_TOKEN`（同值别名 `GH_TOKEN`）读取 GitHub 凭据，可直接用它操作 `Fzcpp` 下的 GitHub 仓库：REST API（读仓库/PR/issue、开 PR、查 `mergeable`/`head.sha`、squash 合并、删分支、建仓库）、`git fetch/push` 等。使用前先确认 `process.env.GITHUB_TOKEN || process.env.GH_TOKEN` 存在；身份验证只调用 `GET /user` 并只输出 `login` 或布尔值，**禁止**打印、回显或以任何形式写入仓库/`.env`/`lowpoly.json`/脚本/README/AGENTS/提交信息/日志/截图/对话输出。
+- 用法示例（Git Bash，命令里用环境变量引用，不落地明文）：
+  - REST：`curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" -H "User-Agent: agent" -H "Accept: application/vnd.github+json" https://api.github.com/user`；Node 用 `fetch(..., { headers: { Authorization: 'Bearer ' + process.env.GITHUB_TOKEN, 'User-Agent': 'agent' } })`。
+  - `git push`（Basic extraheader 仅经子进程临时环境变量注入，不改 global config）：`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)" git push origin HEAD:<branch>`。不要把 token 拼进 remote URL。
 - 设置或更换令牌：在总站根目录运行 `.\scripts\set-github-token.ps1`，按提示粘贴新的 PAT；脚本会先调用 `/user` 验证，再写入 Windows 用户环境变量，不落盘。移除用 `.\scripts\set-github-token.ps1 -Remove`。
 - OpenCode 的服务进程不会自动刷新用户环境变量：对已经运行的会话，在命令开头 dot-source `. .\scripts\use-github-token.ps1`；重启 OpenCode 后新会话自动继承。不要在仓库里寻找令牌。
 - 推荐使用 fine-grained PAT，只授权 `Fzcpp` 下的 Contents / Workflows 读写；需要临时建仓库时再开 Administration。当前令牌由用户维护，agent 只通过环境变量/脚本使用，不读取、复制或转存明文。
-- GitHub API 使用 `Authorization: Bearer $env:GH_TOKEN` 并带 `User-Agent`；git push 使用临时 Authorization header 或 credential helper，不要把 token 拼进 remote URL。
+- GitHub API 使用 `Authorization: Bearer $GITHUB_TOKEN`（或同值 `GH_TOKEN`）并带 `User-Agent`；git push 使用临时 Authorization header 或 credential helper，不要把 token 拼进 remote URL。
 - 建新仓库：`POST /user/repos`，`auto_init=false`，再 push 本地仓库，最后登记 `.gitmodules` 和 gitlink。发布流程：子仓库 commit/push → 总站 `git add games/<id>` bump gitlink → push main → `Deploy game hub`。
 - 安全事件：如果令牌出现在任何输出、日志或截图中，立即在 GitHub `Settings → Developer settings → Personal access tokens` 吊销，生成新的最小权限令牌，运行 `set-github-token.ps1` 更新，并清理泄露载体。
 

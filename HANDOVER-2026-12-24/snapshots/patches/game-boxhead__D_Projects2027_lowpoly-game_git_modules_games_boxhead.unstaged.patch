@@ -1,0 +1,13 @@
+diff --git a/demo/game-demo.js b/demo/game-demo.js
+index 37f780c..aa484e2 100644
+--- a/demo/game-demo.js
++++ b/demo/game-demo.js
+@@ -29078,7 +29078,7 @@ var CAM_OFFSET_Y = 7.2;
+ var CAM_OFFSET_Z = 6.1;
+ var CAM_DISTANCE = Math.hypot(CAM_OFFSET_Y, CAM_OFFSET_Z);
+ var GAME_ASPECT = 4 / 3;
+-var renderer = new WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
++var renderer = new WebGLRenderer({ canvas: document.createElement("canvas"), antialias: true, powerPreference: "high-performance" });
+ renderer.domElement.id = "stage";
+ renderer.setPixelRatio(Math.min(devicePixelRatio, 2) * (readSettings().renderScale ?? 1));
+ renderer.setSize(innerWidth, innerHeight);

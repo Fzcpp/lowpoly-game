@@ -1,0 +1,30 @@
+我要你把当前 typora 优化项目的全部未完成任务接过来继续做（你是新的接手方，原 harness 已全部停手）。先完整读交接文档再动手，不要凭猜测另起炉灶。
+
+【第一步：先读这几份文档（按顺序读）】
+1. D:\Projects2027\lowpoly-game\HANDOVER-2026-12-24\README-00-START-HERE-新Harness接手指南.md（全局状态、边界与目录索引）
+2. D:\Projects2027\lowpoly-game\HANDOVER-2026-12-24\03-未完成任务现场与续跑指南.md（最核心：三项在途任务的精确现场、现成脚本路径与可直接复制的执行命令）
+3. 按需查同目录 01（版本与线上全景）、02（性能定论与 Live Self-Warm 防回潮）、04（动态测试架构与并行写用例规则）、05（Backlog 缺陷清单）、06（主机工具链与防踩坑手册）。仓库里另有正式契约文档 docs/DYNAMIC-PERF-TESTING-ARCHITECTURE.md（在最新远端 main 上）。
+
+【已核实的接手起点（动手前再用只读命令复核一次，确认交接后没有变化）】
+- 子仓 Fzcpp/typora 远端 main = 1df773dadb4f291191964adcd5716c05b45618d4（cases 208 / next=221；含默认关开关 __typoraEnableScrollLayerOffsetCache，PR #279 已 QA PASS 合入但默认 off）。
+- 线上 GitHub Pages 仍锁在 T_rel = 03776d2（线上 https://fzcpp.github.io/lowpoly-game/games/switch-lab/data/report.json 为 199/199）；本地 minigame-1 停在 fff015e（190 文件）。
+- 旧 harness 的所有自提醒与常驻定时已删除，当时会话已全中断、.team/chrome.lock 不存在、活跃非计时槽为 0。
+- 未提交代码原样保留在两个本地工作树里（未 commit、未 push，严禁对它们 checkout/reset/clean）：
+  - Phase 0（perf-cases v2）：D:\Projects2027\lowpoly-game\typora-wt-perfv2（分支 test/perf-cases-v2-ai-pipeline-20261224）
+  - Phase 1a（boot.js __typoraMetrics）：D:\Projects2027\lowpoly-game\typora-wt-layout（分支 feat/boot-frame-metrics-api-20261224）
+
+【接手后按以下优先级推进全部任务（按文档 03 的命令执行）】
+1. 最高优先（用户原始痛点：皇室卡组滚动掉帧）：用已写好并通过语法检查、测试包也已构建好的脚本先跑 run-pr279-smoke.ps1 冒烟，再跑 run-pr279-formal.ps1 正式干净窗 A/B（自带先排空活跃槽=0 和 chrome.exe=0 再建 chrome.lock 的逻辑）。严格核 pr279-outer-meta.json 确认 windowValid 成立后再根据净正收益与像素决定切默认开（切默认也要开小 PR、过 QA、保留回退开关）或保持默认 off 止损记档。结果报告写到 .team/work/perf/ab-scroll-offset-cache.md 并向我汇报关键数字。
+2. Phase 0（动态测试 perf-cases v2）：在原工作树 typora-wt-perfv2 直接续做（或按 snapshots/README-如何恢复未提交现场.md 在新干净树恢复补丁，二选一不要重复两份），修 deck fake-render-break 负例选择器（在 verify 回读确认 DOM rect 真移动）→ 跑完全部场景 --functional-only 终跑、--gate、--baseline、--profile 抽样并收紧 cr-help 负载断言 → 只提交 perf-cases/**（package.json 0 diff）开 PR 合入 main 并洗分支。
+3. Phase 1a（boot.js 默认关 __typoraMetrics 接口）：在原工作树 typora-wt-layout 直接续做 → 跑 npm test（0 fail）、fresh 表同步 out/runtime 后全量 208 conformance（208/208，单命令 timeout≥840s）、真浏览器 __typoraMetrics 探针验证 → 只提交 src/page/boot.js 和 test/p0-boot-dpr-sync.test.mjs 两文件 → push 开 PR 做独立 QA（或完整独立复核）PASS 后 squash 合并洗分支。
+4. 后续链式推进：① Phase 0 与 1a 都合入后按文档 04 跑首批「2 路子代理并行写 4–6 个互不重叠的新场景、父协调者统一回放」试点，给我汇报写例耗时/一次通过率/发现真差异数；② 在干净 chrome.lock 窗口做 perf-cases 正式基线标定，把验证过有牙不 flaky 的结构预算填 confirmed:true（墙钟不进非独占 --gate）；③ 按文档 05 逐条消化剩余 P2 Backlog（走探针有牙用例→单写者修→独立 QA→合并子仓 main→巡检归零闭环）。
+
+【绝对红线（必须全程遵守）】
+- 发布边界：只合 Fzcpp/typora 子仓 main（走 GitHub 短分支 PR + 验收 PASS 后 squash，合前核 head.sha 与验收 sha 一致且 mergeable=true，合后删远端/本地分支并 fetch --prune、worktree prune）。未经我明确点名「发布/上线」，绝不自动同步线上 GitHub Pages、不 bump 根仓 gitlink、不同步线上 switch-lab 看板。未经我点名「更新 minigame-1」，不动 C:\Users\ScottMeyers\WeChatProjects\minigame-1。微信平台 upload/提审/发布永远不做。
+- games/ 游戏源码默认不改（皇室菜单背景 Three 循环那个改动我尚未授权，想做先单独问我）。golden 只用官方 Chrome 生成绝不手改，inkMassMax=0.15、blobMax=16 等阈值不放宽，package.json 默认 0 diff，RSCALE 固定默认 2x 不降画质。
+- Windows 主机纪律：严禁 Remove-Item（会被拦）；释放槽/锁一律用 Rename-Item 改名为 released-*（或 chrome.lock.released-*），临时目录清理用 Node fs.rmSync 精确删本次新建项，临时 worktree 用 git worktree remove --force（先摘除 node_modules junction）和 git branch -D。永不删除任何备份目录。
+- 资源调度：非计时重命令最多占 .team/slots 2 个活跃槽（统计排除 released*/README/V5-CLEANUP），单任务同时只占 1 槽且发现 chrome.lock 存在必须让路；正式计时 A/B 必须建锁前排空槽=0 且 Chrome=0，确保 windowValid=true。
+- 微信工程红线：project_list 必须恒为 count=1 仅 minigame-1，严禁 import/remove 工程，4 个自定义文件哈希与 190 总文件数永不改变，截图写到工程外。
+- 诚实汇报：区分模拟器与真机、非独占参考与 windowValid=true 计时、引擎内部 A/B 与同原版对比；不把 QA 正确性 PASS 当作性能正收益。
+
+请先确认已读完交接文档与现场状态，然后从第 1 项（先冒烟、再干净窗正式 A/B）和互不冲突的 Phase 0 / Phase 1a 自检收尾并行开跑，有实质进展或需要你拍板的点时向我汇报。

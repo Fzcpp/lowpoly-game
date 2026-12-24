@@ -1,0 +1,897 @@
+{
+  "capturedAt": "2026-12-24T05:40:29.800Z",
+  "repos": {
+    "typora": {
+      "dir": "D:/Projects2027/lowpoly-game/typora",
+      "remoteRepo": "Fzcpp/typora",
+      "originMainLocal": "1df773dadb4f291191964adcd5716c05b45618d4",
+      "worktrees": [
+        {
+          "dir": "D:/Projects2027/lowpoly-game/typora",
+          "branch": "HEAD",
+          "head": "5c144803f71d40d9324267fdca10956d28f18a6d",
+          "dirty": 0
+        },
+        {
+          "dir": "D:/Projects2027/lowpoly-game/typora-perf",
+          "branch": "perf/engine-perf-20261216",
+          "head": "ca96f5579447556b946d10201870b6c21a267fe2",
+          "dirty": 0
+        },
+        {
+          "dir": "D:/Projects2027/lowpoly-game/typora-wt-explore",
+          "branch": "HEAD",
+          "head": "10f21be6b289c98880105f5e413b9c705d712fe1",
+          "dirty": 0
+        },
+        {
+          "dir": "D:/Projects2027/lowpoly-game/typora-wt-integrate",
+          "branch": "lane/integrate",
+          "head": "fff015e1b0d743278fe228bfd11cc56357f46bbf",
+          "dirty": 0
+        },
+        {
+          "dir": "D:/Projects2027/lowpoly-game/typora-wt-layout",
+          "branch": "feat/boot-frame-metrics-api-20261224",
+          "head": "c8d126002cf783564fe9dd0313bf50c14dd035f2",
+          "dirty": 2
+        },
+        {
+          "dir": "D:/Projects2027/lowpoly-game/typora-wt-patrol",
+          "branch": "lane/patrol",
+          "head": "fff015e1b0d743278fe228bfd11cc56357f46bbf",
+          "dirty": 0
+        },
+        {
+          "dir": "D:/Projects2027/lowpoly-game/typora-wt-perfv2",
+          "branch": "test/perf-cases-v2-ai-pipeline-20261224",
+          "head": "c8d126002cf783564fe9dd0313bf50c14dd035f2",
+          "dirty": 9
+        },
+        {
+          "dir": "D:/Projects2027/lowpoly-game/typora-wt-qa",
+          "branch": "lane/qa",
+          "head": "fff015e1b0d743278fe228bfd11cc56357f46bbf",
+          "dirty": 0
+        },
+        {
+          "dir": "D:/Projects2027/lowpoly-game/typora-wt-render",
+          "branch": "lane/render",
+          "head": "1df773dadb4f291191964adcd5716c05b45618d4",
+          "dirty": 0
+        },
+        {
+          "dir": "D:/Projects2027/lowpoly-game/typora-wt-verify",
+          "branch": "lane/verify",
+          "head": "aa1b62760eb54e2c89efb4c0a3315ba1335864c5",
+          "dirty": 0
+        },
+        {
+          "dir": "D:/Projects2027/lowpoly-game/typora-wt-warm-clean",
+          "branch": "HEAD",
+          "head": "bf01239e5e583b59f38fde861ccaf6ab0c13db38",
+          "dirty": 0
+        },
+        {
+          "dir": "D:/Projects2027/lowpoly-game/typora-wt-wx",
+          "branch": "HEAD",
+          "head": "fff015e1b0d743278fe228bfd11cc56357f46bbf",
+          "dirty": 1
+        }
+      ]
+    },
+    "hub-lowpoly-game": {
+      "dir": "D:/Projects2027/lowpoly-game",
+      "remoteRepo": "Fzcpp/lowpoly-game",
+      "originMainLocal": "47e3b382c38e8ac3d82d32733175d0e1e2bed5fa",
+      "worktrees": [
+        {
+          "dir": "D:/Projects2027/lowpoly-game",
+          "branch": "main",
+          "head": "7ce97809f171a7895ff9503fd164ceb15f1bc9f0",
+          "dirty": 11
+        }
+      ]
+    },
+    "switch-lab": {
+      "dir": "D:/Projects2027/lowpoly-game/games/switch-lab",
+      "remoteRepo": "Fzcpp/switch-lab",
+      "originMainLocal": "199315ef8b15fd1f8b484d7b8506c6d2d6675913",
+      "worktrees": [
+        {
+          "dir": "D:/Projects2027/lowpoly-game/.git/modules/games/switch-lab",
+          "branch": "HEAD",
+          "head": "3dbab47b115ec26b9e50fee63a34e298d7e67dc5",
+          "dirty": 0
+        }
+      ]
+    },
+    "game-boxhead": {
+      "dir": "D:\\Projects2027\\lowpoly-game\\games\\boxhead",
+      "remoteRepo": "Fzcpp/boxhead",
+      "originMainLocal": "069f3d250b396cad1d596550fae6286f900abd26",
+      "worktrees": [
+        {
+          "dir": "D:/Projects2027/lowpoly-game/.git/modules/games/boxhead",
+          "branch": "HEAD",
+          "head": "069f3d250b396cad1d596550fae6286f900abd26",
+          "dirty": 1
+        }
+      ]
+    },
+    "game-brick-breaker": {
+      "dir": "D:\\Projects2027\\lowpoly-game\\games\\brick-breaker",
+      "remoteRepo": "Fzcpp/brick-breaker",
+      "originMainLocal": "9ca408fc87f88ce580fbf07aa7659b68fa7bb3d6",
+      "worktrees": [
+        {
+          "dir": "D:/Projects2027/lowpoly-game/games/brick-breaker",
+          "branch": "HEAD",
+          "head": "9ca408fc87f88ce580fbf07aa7659b68fa7bb3d6",
+          "dirty": 0
+        }
+      ]
+    },
+    "game-clash-royale": {
+      "dir": "D:\\Projects2027\\lowpoly-game\\games\\clash-royale",
+      "remoteRepo": "Fzcpp/clash-royale",
+      "originMainLocal": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
+      "worktrees": [
+        {
+          "dir": "D:/Projects2027/lowpoly-game/games/clash-royale",
+          "branch": "HEAD",
+          "head": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
+          "dirty": 0
+        }
+      ]
+    },
+    "game-crossy-road": {
+      "dir": "D:\\Projects2027\\lowpoly-game\\games\\crossy-road",
+      "remoteRepo": "Fzcpp/crossy-road",
+      "originMainLocal": "ec2a5f6172d7374e80401af3d91836fe01ba46af",
+      "worktrees": [
+        {
+          "dir": "D:/Projects2027/lowpoly-game/.git/modules/games/crossy-road",
+          "branch": "HEAD",
+          "head": "ec2a5f6172d7374e80401af3d91836fe01ba46af",
+          "dirty": 0
+        }
+      ]
+    },
+    "game-flippy-knife": {
+      "dir": "D:\\Projects2027\\lowpoly-game\\games\\flippy-knife",
+      "remoteRepo": "Fzcpp/flippy-knife",
+      "originMainLocal": "a520d5ba6b3a2f1f2cc70d14a9687e62913fe5db",
+      "worktrees": [
+        {
+          "dir": "D:/Projects2027/lowpoly-game/.git/modules/games/flippy-knife",
+          "branch": "HEAD",
+          "head": "a520d5ba6b3a2f1f2cc70d14a9687e62913fe5db",
+          "dirty": 0
+        }
+      ]
+    },
+    "game-fruit-ninja": {
+      "dir": "D:\\Projects2027\\lowpoly-game\\games\\fruit-ninja",
+      "remoteRepo": "Fzcpp/fruit-ninja",
+      "originMainLocal": "5d9b2722414101f3ede0a2fab2d35f0f893a8cdf",
+      "worktrees": [
+        {
+          "dir": "D:/Projects2027/lowpoly-game/games/fruit-ninja",
+          "branch": "HEAD",
+          "head": "5d9b2722414101f3ede0a2fab2d35f0f893a8cdf",
+          "dirty": 0
+        }
+      ]
+    },
+    "game-metro-dash": {
+      "dir": "D:\\Projects2027\\lowpoly-game\\games\\metro-dash",
+      "remoteRepo": "Fzcpp/metro-dash",
+      "originMainLocal": "ae025f374cacfaba5b9a6928eee16d7f8c44e230",
+      "worktrees": [
+        {
+          "dir": "D:/Projects2027/lowpoly-game/.git/modules/games/metro-dash",
+          "branch": "HEAD",
+          "head": "ae025f374cacfaba5b9a6928eee16d7f8c44e230",
+          "dirty": 0
+        }
+      ]
+    },
+    "game-random-dice": {
+      "dir": "D:\\Projects2027\\lowpoly-game\\games\\random-dice",
+      "remoteRepo": "Fzcpp/random-dice",
+      "originMainLocal": "127d783706fe0ea79861bd67ca40155f5702620a",
+      "worktrees": [
+        {
+          "dir": "D:/Projects2027/lowpoly-game/games/random-dice",
+          "branch": "HEAD",
+          "head": "127d783706fe0ea79861bd67ca40155f5702620a",
+          "dirty": 0
+        }
+      ]
+    },
+    "game-sheep-sheep": {
+      "dir": "D:\\Projects2027\\lowpoly-game\\games\\sheep-sheep",
+      "remoteRepo": "Fzcpp/sheep-sheep",
+      "originMainLocal": "aa209cd3b2b107f3147c21193c13aafa07c31ba8",
+      "worktrees": [
+        {
+          "dir": "D:/Projects2027/lowpoly-game/.git/modules/games/sheep-sheep",
+          "branch": "HEAD",
+          "head": "df3e7e0db3ba557926805ba12a40b6fcbdcc28d7",
+          "dirty": 0
+        }
+      ]
+    }
+  },
+  "worktrees": [
+    {
+      "repoKey": "typora",
+      "dir": "D:/Projects2027/lowpoly-game/typora",
+      "branch": "HEAD",
+      "head": "5c144803f71d40d9324267fdca10956d28f18a6d",
+      "statusLines": [
+        "## HEAD (no branch)"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "typora",
+      "dir": "D:/Projects2027/lowpoly-game/typora-perf",
+      "branch": "perf/engine-perf-20261216",
+      "head": "ca96f5579447556b946d10201870b6c21a267fe2",
+      "statusLines": [
+        "## perf/engine-perf-20261216"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "typora",
+      "dir": "D:/Projects2027/lowpoly-game/typora-wt-explore",
+      "branch": "HEAD",
+      "head": "10f21be6b289c98880105f5e413b9c705d712fe1",
+      "statusLines": [
+        "## HEAD (no branch)"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "typora",
+      "dir": "D:/Projects2027/lowpoly-game/typora-wt-integrate",
+      "branch": "lane/integrate",
+      "head": "fff015e1b0d743278fe228bfd11cc56357f46bbf",
+      "statusLines": [
+        "## lane/integrate...origin/main [behind 9]"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "typora",
+      "dir": "D:/Projects2027/lowpoly-game/typora-wt-layout",
+      "branch": "feat/boot-frame-metrics-api-20261224",
+      "head": "c8d126002cf783564fe9dd0313bf50c14dd035f2",
+      "statusLines": [
+        "## feat/boot-frame-metrics-api-20261224...origin/main [behind 2]",
+        " M src/page/boot.js",
+        " M test/p0-boot-dpr-sync.test.mjs"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": "typora__D_Projects2027_lowpoly-game_typora-wt-layout"
+    },
+    {
+      "repoKey": "typora",
+      "dir": "D:/Projects2027/lowpoly-game/typora-wt-patrol",
+      "branch": "lane/patrol",
+      "head": "fff015e1b0d743278fe228bfd11cc56357f46bbf",
+      "statusLines": [
+        "## lane/patrol...origin/main [behind 9]"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "typora",
+      "dir": "D:/Projects2027/lowpoly-game/typora-wt-perfv2",
+      "branch": "test/perf-cases-v2-ai-pipeline-20261224",
+      "head": "c8d126002cf783564fe9dd0313bf50c14dd035f2",
+      "statusLines": [
+        "## test/perf-cases-v2-ai-pipeline-20261224",
+        " M perf-cases/README.md",
+        " M perf-cases/budgets.json",
+        " M perf-cases/run.mjs",
+        " M perf-cases/scenarios/boxhead-overlay.mjs",
+        " M perf-cases/scenarios/composed-scroll-layers.mjs",
+        " M perf-cases/scenarios/cr-deck-scroll.mjs",
+        " M perf-cases/scenarios/cr-help-scroll.mjs",
+        " M perf-cases/scenarios/rd-battle-hud.mjs",
+        "?? perf-cases/lib/"
+      ],
+      "untrackedNonIgnored": [
+        "perf-cases/lib/ablation.mjs",
+        "perf-cases/lib/cpuprofile-summary.mjs",
+        "perf-cases/lib/hints.mjs",
+        "perf-cases/lib/metrics-adapter.mjs"
+      ],
+      "unpushedCommits": [],
+      "patchLabel": "typora__D_Projects2027_lowpoly-game_typora-wt-perfv2"
+    },
+    {
+      "repoKey": "typora",
+      "dir": "D:/Projects2027/lowpoly-game/typora-wt-qa",
+      "branch": "lane/qa",
+      "head": "fff015e1b0d743278fe228bfd11cc56357f46bbf",
+      "statusLines": [
+        "## lane/qa...origin/main [behind 9]"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "typora",
+      "dir": "D:/Projects2027/lowpoly-game/typora-wt-render",
+      "branch": "lane/render",
+      "head": "1df773dadb4f291191964adcd5716c05b45618d4",
+      "statusLines": [
+        "## lane/render...origin/main"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "typora",
+      "dir": "D:/Projects2027/lowpoly-game/typora-wt-verify",
+      "branch": "lane/verify",
+      "head": "aa1b62760eb54e2c89efb4c0a3315ba1335864c5",
+      "statusLines": [
+        "## lane/verify...origin/main [behind 1]"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "typora",
+      "dir": "D:/Projects2027/lowpoly-game/typora-wt-warm-clean",
+      "branch": "HEAD",
+      "head": "bf01239e5e583b59f38fde861ccaf6ab0c13db38",
+      "statusLines": [
+        "## HEAD (no branch)"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "typora",
+      "dir": "D:/Projects2027/lowpoly-game/typora-wt-wx",
+      "branch": "HEAD",
+      "head": "fff015e1b0d743278fe228bfd11cc56357f46bbf",
+      "statusLines": [
+        "## HEAD (no branch)",
+        "?? site/"
+      ],
+      "untrackedNonIgnored": [
+        "site/typora/boxhead/.nojekyll",
+        "site/typora/boxhead/assets/data/original/upgrades.json",
+        "site/typora/boxhead/assets/levels/index.json",
+        "site/typora/boxhead/assets/levels/single_01_boxy.json",
+        "site/typora/boxhead/assets/levels/single_02_mazey.json",
+        "site/typora/boxhead/assets/levels/single_03_gladiator.json",
+        "site/typora/boxhead/assets/levels/single_04_strip.json",
+        "site/typora/boxhead/assets/levels/single_05_tight.json",
+        "site/typora/boxhead/assets/levels/single_06_columns.json",
+        "site/typora/boxhead/assets/levels/single_07_castle.json",
+        "site/typora/boxhead/assets/levels/single_08_big_boxy.json",
+        "site/typora/boxhead/assets/levels/single_09_recty.json",
+        "site/typora/boxhead/assets/levels/single_10_patchy.json",
+        "site/typora/boxhead/assets/levels/single_11_forest_box.json",
+        "site/typora/boxhead/assets/levels/single_12_tight_2.json",
+        "site/typora/boxhead/assets/levels/single_13_massive.json",
+        "site/typora/boxhead/assets/levels/single_14_thin_line.json",
+        "site/typora/boxhead/assets/levels/single_15_4_castles.json",
+        "site/typora/boxhead/assets/levels/single_16_the_strips.json",
+        "site/typora/boxhead/assets/levels/single_17_big_one.json",
+        "site/typora/boxhead/assets/levels/single_18_series.json",
+        "site/typora/boxhead/assets/models/generated/char_bambo.glb",
+        "site/typora/boxhead/assets/models/generated/char_bond.glb",
+        "site/typora/boxhead/assets/models/generated/char_devil.glb",
+        "site/typora/boxhead/assets/models/generated/char_gijoe.glb",
+        "site/typora/boxhead/assets/models/generated/char_swat.glb",
+        "site/typora/boxhead/assets/models/generated/char_zombie.glb",
+        "site/typora/boxhead/assets/models/joints.json",
+        "site/typora/boxhead/assets/sounds/539_Creature.HitFloor.wav.mp3",
+        "site/typora/boxhead/assets/sounds/540_Creature.Player.Scream.1.wav.mp3",
+        "site/typora/boxhead/assets/sounds/541_Creature.Player.Scream.2.wav.mp3",
+        "site/typora/boxhead/assets/sounds/542_Creature.Zombie.Ambience.1.wav.mp3",
+        "site/typora/boxhead/assets/sounds/543_Creature.Zombie.Ambience.2.wav.mp3",
+        "site/typora/boxhead/assets/sounds/544_Creature.Zombie.Ambience.3.wav.mp3",
+        "site/typora/boxhead/assets/sounds/545_Creature.Zombie.Ambience.4.wav.mp3",
+        "site/typora/boxhead/assets/sounds/546_Creature.Zombie.Attack.wav.mp3",
+        "site/typora/boxhead/assets/sounds/547_Creature.Zombie.Hit.wav.mp3",
+        "site/typora/boxhead/assets/sounds/548_Effect.Explosion.wav.mp3",
+        "site/typora/boxhead/assets/sounds/549_Object.Barrel.Place.wav.mp3",
+        "site/typora/boxhead/assets/sounds/550_Object.Mine.Detonate.wav.mp3",
+        "site/typora/boxhead/assets/sounds/551_Object.Pickup.wav.mp3",
+        "site/typora/boxhead/assets/sounds/552_Shot.Grenade.Bounce.wav.mp3",
+        "site/typora/boxhead/assets/sounds/553_Shot.HitWall.1.wav.mp3",
+        "site/typora/boxhead/assets/sounds/554_Shot.HitWall.2.wav.mp3",
+        "site/typora/boxhead/assets/sounds/555_Shot.HitWall.3.wav.mp3",
+        "site/typora/boxhead/assets/sounds/556_Shot.Rocket.Fire.wav.mp3",
+        "site/typora/boxhead/assets/sounds/557_Weapon.Mine.Place.wav.mp3",
+        "site/typora/boxhead/assets/sounds/558_Weapon.Pistol.Fire.wav.mp3",
+        "site/typora/boxhead/assets/sounds/559_Weapon.Railgun.Fire.wav.mp3",
+        "site/typora/boxhead/assets/sounds/560_Weapon.Rocket.Fire.wav.mp3",
+        "site/typora/boxhead/assets/sounds/561_Weapon.ShotGun.Fire.wav.mp3",
+        "site/typora/boxhead/assets/sounds/562_Weapon.UZI.Fire.wav.mp3",
+        "site/typora/boxhead/assets/sounds/563_World.End.wav.mp3",
+        "site/typora/boxhead/assets/sounds/564_CLICK.wav.mp3",
+        "site/typora/boxhead/compiled.json",
+        "site/typora/boxhead/demo/game-demo.js",
+        "site/typora/boxhead/game.html",
+        "site/typora/boxhead/game.iife.js",
+        "site/typora/boxhead/index.html",
+        "site/typora/boxhead/typora-boot.js",
+        "site/typora/boxhead/typora-compat.js",
+        "site/typora/boxhead/typora-runtime.js",
+        "site/typora/boxhead/ui/audio.js",
+        "site/typora/boxhead/ui/core.js",
+        "site/typora/boxhead/ui/game.css",
+        "site/typora/boxhead/ui/hud.js",
+        "site/typora/boxhead/ui/menu.js",
+        "site/typora/boxhead/ui/touch-controls.js",
+        "site/typora/brick-breaker/.nojekyll",
+        "site/typora/brick-breaker/compiled.json",
+        "site/typora/brick-breaker/game.iife.js",
+        "site/typora/brick-breaker/game.js",
+        "site/typora/brick-breaker/index.html",
+        "site/typora/brick-breaker/typora-boot.js",
+        "site/typora/brick-breaker/typora-compat.js",
+        "site/typora/brick-breaker/typora-runtime.js",
+        "site/typora/clash-royale/.nojekyll",
+        "site/typora/clash-royale/assets/models/generated/building_cannon.glb",
+        "site/typora/clash-royale/assets/models/generated/prop_arena_tower.glb",
+        "site/typora/clash-royale/assets/models/generated/prop_bridge.glb",
+        "site/typora/clash-royale/assets/models/generated/prop_bush.glb",
+        "site/typora/clash-royale/assets/models/generated/prop_rock.glb",
+        "site/typora/clash-royale/assets/models/generated/prop_torch.glb",
+        "site/typora/clash-royale/assets/models/generated/prop_tree.glb",
+        "site/typora/clash-royale/assets/models/generated/spell_arrows.glb",
+        "site/typora/clash-royale/assets/models/generated/spell_fireball.glb",
+        "site/typora/clash-royale/assets/models/generated/spell_zap.glb",
+        "site/typora/clash-royale/assets/models/generated/tower_king.glb",
+        "site/typora/clash-royale/assets/models/generated/tower_princess.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_archer.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_balloon.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_barbarian.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_bomber.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_dragon.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_giant.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_goblin.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_hog.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_knight.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_minion.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_minipekka.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_musketeer.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_prince.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_skeleton.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_valkyrie.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_witch.glb",
+        "site/typora/clash-royale/assets/models/generated/unit_wizard.glb",
+        "site/typora/clash-royale/assets/models/icons/building_cannon.png",
+        "site/typora/clash-royale/assets/models/icons/prop_arena_tower.png",
+        "site/typora/clash-royale/assets/models/icons/prop_bridge.png",
+        "site/typora/clash-royale/assets/models/icons/prop_bush.png",
+        "site/typora/clash-royale/assets/models/icons/prop_rock.png",
+        "site/typora/clash-royale/assets/models/icons/prop_torch.png",
+        "site/typora/clash-royale/assets/models/icons/prop_tree.png",
+        "site/typora/clash-royale/assets/models/icons/spell_arrows.png",
+        "site/typora/clash-royale/assets/models/icons/spell_fireball.png",
+        "site/typora/clash-royale/assets/models/icons/spell_zap.png",
+        "site/typora/clash-royale/assets/models/icons/tower_king.png",
+        "site/typora/clash-royale/assets/models/icons/tower_princess.png",
+        "site/typora/clash-royale/assets/models/icons/unit_archer.png",
+        "site/typora/clash-royale/assets/models/icons/unit_balloon.png",
+        "site/typora/clash-royale/assets/models/icons/unit_barbarian.png",
+        "site/typora/clash-royale/assets/models/icons/unit_bomber.png",
+        "site/typora/clash-royale/assets/models/icons/unit_dragon.png",
+        "site/typora/clash-royale/assets/models/icons/unit_giant.png",
+        "site/typora/clash-royale/assets/models/icons/unit_goblin.png",
+        "site/typora/clash-royale/assets/models/icons/unit_hog.png",
+        "site/typora/clash-royale/assets/models/icons/unit_knight.png",
+        "site/typora/clash-royale/assets/models/icons/unit_minion.png",
+        "site/typora/clash-royale/assets/models/icons/unit_minipekka.png",
+        "site/typora/clash-royale/assets/models/icons/unit_musketeer.png",
+        "site/typora/clash-royale/assets/models/icons/unit_prince.png",
+        "site/typora/clash-royale/assets/models/icons/unit_skeleton.png",
+        "site/typora/clash-royale/assets/models/icons/unit_valkyrie.png",
+        "site/typora/clash-royale/assets/models/icons/unit_witch.png",
+        "site/typora/clash-royale/assets/models/icons/unit_wizard.png",
+        "site/typora/clash-royale/compiled.json",
+        "site/typora/clash-royale/demo/game.js",
+        "site/typora/clash-royale/game.html",
+        "site/typora/clash-royale/game.iife.js",
+        "site/typora/clash-royale/index.html",
+        "site/typora/clash-royale/typora-boot.js",
+        "site/typora/clash-royale/typora-compat.js",
+        "site/typora/clash-royale/typora-runtime.js",
+        "site/typora/clash-royale/ui/game.css",
+        "site/typora/crossy-road/.nojekyll",
+        "site/typora/crossy-road/assets/models/generated/char_cat.glb",
+        "site/typora/crossy-road/assets/models/generated/char_chicken.glb",
+        "site/typora/crossy-road/assets/models/generated/char_dino.glb",
+        "site/typora/crossy-road/assets/models/generated/char_dog.glb",
+        "site/typora/crossy-road/assets/models/generated/char_frog.glb",
+        "site/typora/crossy-road/assets/models/generated/char_penguin.glb",
+        "site/typora/crossy-road/assets/models/generated/char_robot.glb",
+        "site/typora/crossy-road/assets/models/generated/char_unicorn.glb",
+        "site/typora/crossy-road/assets/models/generated/coin.glb",
+        "site/typora/crossy-road/assets/models/generated/eagle.glb",
+        "site/typora/crossy-road/assets/models/generated/manifest.json",
+        "site/typora/crossy-road/compiled.json",
+        "site/typora/crossy-road/favicon.svg",
+        "site/typora/crossy-road/game.html",
+        "site/typora/crossy-road/game.iife.js",
+        "site/typora/crossy-road/game.js",
+        "site/typora/crossy-road/index.html",
+        "site/typora/crossy-road/sound-test.css",
+        "site/typora/crossy-road/sound-test.html",
+        "site/typora/crossy-road/sound-test.js",
+        "site/typora/crossy-road/typora-boot.js",
+        "site/typora/crossy-road/typora-compat.js",
+        "site/typora/crossy-road/typora-runtime.js",
+        "site/typora/flippy-knife/.nojekyll",
+        "site/typora/flippy-knife/assets/models/generated/knife_butcher.glb",
+        "site/typora/flippy-knife/assets/models/generated/knife_classic.glb",
+        "site/typora/flippy-knife/assets/models/generated/knife_dagger.glb",
+        "site/typora/flippy-knife/assets/models/generated/knife_gold.glb",
+        "site/typora/flippy-knife/assets/models/generated/knife_kukri.glb",
+        "site/typora/flippy-knife/assets/models/generated/knife_machete.glb",
+        "site/typora/flippy-knife/assets/models/generated/knife_ninja.glb",
+        "site/typora/flippy-knife/assets/models/generated/knife_survival.glb",
+        "site/typora/flippy-knife/assets/models/generated/manifest.json",
+        "site/typora/flippy-knife/compiled.json",
+        "site/typora/flippy-knife/game.html",
+        "site/typora/flippy-knife/game.iife.js",
+        "site/typora/flippy-knife/game.js",
+        "site/typora/flippy-knife/index.html",
+        "site/typora/flippy-knife/typora-boot.js",
+        "site/typora/flippy-knife/typora-compat.js",
+        "site/typora/flippy-knife/typora-runtime.js",
+        "site/typora/fruit-ninja/.nojekyll",
+        "site/typora/fruit-ninja/compiled.json",
+        "site/typora/fruit-ninja/game.iife.js",
+        "site/typora/fruit-ninja/game.js",
+        "site/typora/fruit-ninja/index.html",
+        "site/typora/fruit-ninja/typora-boot.js",
+        "site/typora/fruit-ninja/typora-compat.js",
+        "site/typora/fruit-ninja/typora-runtime.js",
+        "site/typora/layout_kernel.wasm",
+        "site/typora/metro-dash/.nojekyll",
+        "site/typora/metro-dash/assets/models/generated/metro_barrier.glb",
+        "site/typora/metro-dash/assets/models/generated/metro_coin.glb",
+        "site/typora/metro-dash/assets/models/generated/metro_overhead.glb",
+        "site/typora/metro-dash/assets/models/generated/metro_powerups.glb",
+        "site/typora/metro-dash/assets/models/generated/metro_runner.glb",
+        "site/typora/metro-dash/assets/models/generated/metro_train.glb",
+        "site/typora/metro-dash/assets/models/generated/metro_train_ramp.glb",
+        "site/typora/metro-dash/compiled.json",
+        "site/typora/metro-dash/favicon.svg",
+        "site/typora/metro-dash/game.iife.js",
+        "site/typora/metro-dash/game.js",
+        "site/typora/metro-dash/index.html",
+        "site/typora/metro-dash/typora-boot.js",
+        "site/typora/metro-dash/typora-compat.js",
+        "site/typora/metro-dash/typora-runtime.js",
+        "site/typora/random-dice/.nojekyll",
+        "site/typora/random-dice/assets/models/arena.glb",
+        "site/typora/random-dice/assets/models/boss_basilisk.glb",
+        "site/typora/random-dice/assets/models/boss_gravitor.glb",
+        "site/typora/random-dice/assets/models/boss_ix10.glb",
+        "site/typora/random-dice/assets/models/boss_knight.glb",
+        "site/typora/random-dice/assets/models/boss_leon.glb",
+        "site/typora/random-dice/assets/models/boss_magician.glb",
+        "site/typora/random-dice/assets/models/boss_nimbus.glb",
+        "site/typora/random-dice/assets/models/boss_silence.glb",
+        "site/typora/random-dice/assets/models/boss_slime.glb",
+        "site/typora/random-dice/assets/models/boss_snake.glb",
+        "site/typora/random-dice/assets/models/boulder.glb",
+        "site/typora/random-dice/assets/models/dice_common.glb",
+        "site/typora/random-dice/assets/models/dice_legendary.glb",
+        "site/typora/random-dice/assets/models/dice_rare.glb",
+        "site/typora/random-dice/assets/models/dice_unique.glb",
+        "site/typora/random-dice/assets/models/enemy_big.glb",
+        "site/typora/random-dice/assets/models/enemy_common.glb",
+        "site/typora/random-dice/assets/models/enemy_ghost.glb",
+        "site/typora/random-dice/assets/models/enemy_speed.glb",
+        "site/typora/random-dice/compiled.json",
+        "site/typora/random-dice/cover.svg",
+        "site/typora/random-dice/dist/game.js",
+        "site/typora/random-dice/game.html",
+        "site/typora/random-dice/game.iife.js",
+        "site/typora/random-dice/index.html",
+        "site/typora/random-dice/styles/game.css",
+        "site/typora/random-dice/typora-boot.js",
+        "site/typora/random-dice/typora-compat.js",
+        "site/typora/random-dice/typora-runtime.js",
+        "site/typora/sheep-sheep/.nojekyll",
+        "site/typora/sheep-sheep/assets/models/generated/manifest.json",
+        "site/typora/sheep-sheep/assets/models/generated/sheep.glb",
+        "site/typora/sheep-sheep/compiled.json",
+        "site/typora/sheep-sheep/game.html",
+        "site/typora/sheep-sheep/game.iife.js",
+        "site/typora/sheep-sheep/game.js",
+        "site/typora/sheep-sheep/index.html",
+        "site/typora/sheep-sheep/typora-boot.js",
+        "site/typora/sheep-sheep/typora-compat.js",
+        "site/typora/sheep-sheep/typora-runtime.js"
+      ],
+      "unpushedCommits": [],
+      "patchLabel": "typora__D_Projects2027_lowpoly-game_typora-wt-wx"
+    },
+    {
+      "repoKey": "hub-lowpoly-game",
+      "dir": "D:/Projects2027/lowpoly-game",
+      "branch": "main",
+      "head": "7ce97809f171a7895ff9503fd164ceb15f1bc9f0",
+      "statusLines": [
+        "## main...origin/main [behind 11]",
+        " M AGENTS.md",
+        " M README.md",
+        " M docs/HANDOFF.md",
+        " m games/boxhead",
+        " M games/switch-lab",
+        " M typora",
+        "?? HANDOVER-2026-12-24/",
+        "?? docs/ARCHITECTURE-AND-VISION.md",
+        "?? docs/EDITOR-PREBAKE-ROADMAP.md",
+        "?? typora-wt-perfv2/",
+        "?? typora-wt-warm-clean/"
+      ],
+      "untrackedNonIgnored": [
+        "HANDOVER-2026-12-24/snapshots/patches/typora__D_Projects2027_lowpoly-game_typora-wt-layout.unstaged.patch",
+        "HANDOVER-2026-12-24/snapshots/patches/typora__D_Projects2027_lowpoly-game_typora-wt-perfv2.unstaged.patch",
+        "HANDOVER-2026-12-24/snapshots/untracked/typora__D_Projects2027_lowpoly-game_typora-wt-perfv2/perf-cases/lib/ablation.mjs",
+        "HANDOVER-2026-12-24/snapshots/untracked/typora__D_Projects2027_lowpoly-game_typora-wt-perfv2/perf-cases/lib/cpuprofile-summary.mjs",
+        "HANDOVER-2026-12-24/snapshots/untracked/typora__D_Projects2027_lowpoly-game_typora-wt-perfv2/perf-cases/lib/hints.mjs",
+        "HANDOVER-2026-12-24/snapshots/untracked/typora__D_Projects2027_lowpoly-game_typora-wt-perfv2/perf-cases/lib/metrics-adapter.mjs",
+        "docs/ARCHITECTURE-AND-VISION.md",
+        "docs/EDITOR-PREBAKE-ROADMAP.md",
+        "typora-wt-perfv2/",
+        "typora-wt-warm-clean/"
+      ],
+      "unpushedCommits": [],
+      "patchLabel": "hub-lowpoly-game__D_Projects2027_lowpoly-game"
+    },
+    {
+      "repoKey": "switch-lab",
+      "dir": "D:/Projects2027/lowpoly-game/.git/modules/games/switch-lab",
+      "branch": "HEAD",
+      "head": "3dbab47b115ec26b9e50fee63a34e298d7e67dc5",
+      "statusLines": [
+        "## HEAD (no branch)"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "game-boxhead",
+      "dir": "D:/Projects2027/lowpoly-game/.git/modules/games/boxhead",
+      "branch": "HEAD",
+      "head": "069f3d250b396cad1d596550fae6286f900abd26",
+      "statusLines": [
+        "## HEAD (no branch)",
+        " M demo/game-demo.js"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": "game-boxhead__D_Projects2027_lowpoly-game_git_modules_games_boxhead"
+    },
+    {
+      "repoKey": "game-brick-breaker",
+      "dir": "D:/Projects2027/lowpoly-game/games/brick-breaker",
+      "branch": "HEAD",
+      "head": "9ca408fc87f88ce580fbf07aa7659b68fa7bb3d6",
+      "statusLines": [
+        "## HEAD (no branch)"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "game-clash-royale",
+      "dir": "D:/Projects2027/lowpoly-game/games/clash-royale",
+      "branch": "HEAD",
+      "head": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
+      "statusLines": [
+        "## HEAD (no branch)"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "game-crossy-road",
+      "dir": "D:/Projects2027/lowpoly-game/.git/modules/games/crossy-road",
+      "branch": "HEAD",
+      "head": "ec2a5f6172d7374e80401af3d91836fe01ba46af",
+      "statusLines": [
+        "## HEAD (no branch)"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "game-flippy-knife",
+      "dir": "D:/Projects2027/lowpoly-game/.git/modules/games/flippy-knife",
+      "branch": "HEAD",
+      "head": "a520d5ba6b3a2f1f2cc70d14a9687e62913fe5db",
+      "statusLines": [
+        "## HEAD (no branch)"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "game-fruit-ninja",
+      "dir": "D:/Projects2027/lowpoly-game/games/fruit-ninja",
+      "branch": "HEAD",
+      "head": "5d9b2722414101f3ede0a2fab2d35f0f893a8cdf",
+      "statusLines": [
+        "## HEAD (no branch)"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "game-metro-dash",
+      "dir": "D:/Projects2027/lowpoly-game/.git/modules/games/metro-dash",
+      "branch": "HEAD",
+      "head": "ae025f374cacfaba5b9a6928eee16d7f8c44e230",
+      "statusLines": [
+        "## HEAD (no branch)"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "game-random-dice",
+      "dir": "D:/Projects2027/lowpoly-game/games/random-dice",
+      "branch": "HEAD",
+      "head": "127d783706fe0ea79861bd67ca40155f5702620a",
+      "statusLines": [
+        "## HEAD (no branch)"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    },
+    {
+      "repoKey": "game-sheep-sheep",
+      "dir": "D:/Projects2027/lowpoly-game/.git/modules/games/sheep-sheep",
+      "branch": "HEAD",
+      "head": "df3e7e0db3ba557926805ba12a40b6fcbdcc28d7",
+      "statusLines": [
+        "## HEAD (no branch)"
+      ],
+      "untrackedNonIgnored": [],
+      "unpushedCommits": [],
+      "patchLabel": null
+    }
+  ],
+  "handoverDir": "D:/Projects2027/lowpoly-game/HANDOVER-2026-12-24",
+  "github": {
+    "typora": {
+      "defaultBranch": "main",
+      "headSha": "1df773dadb4f291191964adcd5716c05b45618d4",
+      "openPrs": [],
+      "license": "NOASSERTION"
+    },
+    "lowpoly-game": {
+      "defaultBranch": "main",
+      "headSha": "47e3b382c38e8ac3d82d32733175d0e1e2bed5fa",
+      "openPrs": [],
+      "license": "NOASSERTION"
+    },
+    "switch-lab": {
+      "defaultBranch": "main",
+      "headSha": "199315ef8b15fd1f8b484d7b8506c6d2d6675913",
+      "openPrs": [],
+      "license": "NOASSERTION"
+    },
+    "boxhead": {
+      "defaultBranch": "main",
+      "headSha": "fc82838d9fa77a9d2481585f70d01b3312915151",
+      "openPrs": [],
+      "license": "NOASSERTION"
+    },
+    "brick-breaker": {
+      "defaultBranch": "main",
+      "headSha": "a5315ce235ee385f3b91a1ab379f9cb49c9aaf34",
+      "openPrs": [],
+      "license": "NOASSERTION"
+    },
+    "clash-royale": {
+      "defaultBranch": "main",
+      "headSha": "0b9e3ba9dc28ab46b856c9bf3db887f1aa3d4c09",
+      "openPrs": [],
+      "license": "NOASSERTION"
+    },
+    "crossy-road": {
+      "defaultBranch": "main",
+      "headSha": "a257e1cdc279c4e8ee3acf6cf2ed9cac23382644",
+      "openPrs": [],
+      "license": "NOASSERTION"
+    },
+    "flippy-knife": {
+      "defaultBranch": "main",
+      "headSha": "454e5ba181b333b91ba64dc50a7a29a150edadf5",
+      "openPrs": [],
+      "license": "NOASSERTION"
+    },
+    "fruit-ninja": {
+      "defaultBranch": "main",
+      "headSha": "498510d85b66b865d4ad102e283705975410fbd0",
+      "openPrs": [],
+      "license": "NOASSERTION"
+    },
+    "metro-dash": {
+      "defaultBranch": "main",
+      "headSha": "195b536839702073ed46ac31b559299641df9470",
+      "openPrs": [],
+      "license": "NOASSERTION"
+    },
+    "random-dice": {
+      "defaultBranch": "main",
+      "headSha": "cb6ae2d5572b16ee02d4ad5b9ab49747138d1a6e",
+      "openPrs": [],
+      "license": "NOASSERTION"
+    },
+    "sheep-sheep": {
+      "defaultBranch": "main",
+      "headSha": "0e73c2e34899ca4a9aef7f36543a6296b846fcb3",
+      "openPrs": [],
+      "license": "NOASSERTION"
+    }
+  },
+  "rootGitlinksRaw": "040000 tree cf1c47dc0a731a0d840dfa599f1ef04d35aff553\tgames\n160000 commit 03776d2bc02ff3a949893942c53a4ee6d930b1b0\ttypora\n",
+  "minigame1": {
+    "fileCount": 190,
+    "sharedTyporaSha": "e5d7fabf482900c6c71b4c37496932e13ba538b162c0445102cd9e06e14efb22",
+    "wasmBrSha": "0611ea9f679b976b28cf183a2e0a206932c7f8c9bfd6155e178dc0012bac3f1d",
+    "custom": {
+      "project.config.json": "ec5a5bce5d7b0619f59939c90e74e42fd4012116aa41cf3095d3435066ea09c8",
+      "project.private.config.json": "b52e05b0744419a89426ea4da7561a76e4824d79ff68b0bc854f5fb19d25f80d",
+      "README.md": "0df44808bde81b494c38aa8b6f201a600bbf272851a998ee88a551c49a50cc93",
+      ".eslintrc.js": "ade498e34a85117314bdf5317ea27b73a546fff5946fae46e29f79de31d3b260"
+    }
+  },
+  "pagesUrlFound": "https://fzcpp.github.io/lowpoly-game/games/switch-lab/",
+  "onlineReportStatus": {
+    "url": "https://fzcpp.github.io/lowpoly-game/games/switch-lab/report.json",
+    "status": 404,
+    "bodyHead": "<!DOCTYPE html>\n<html>\n  <head>\n    <meta http-equiv=\"Content-type\" content=\"text/html; charset=utf-8\">\n    <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'\">\n    <title>Page not found &middot; GitHub Pages</title>\n "
+  },
+  "casesOnMain": {
+    "count": 208,
+    "next": 221
+  },
+  "testScriptOnMain": 86
+}
