@@ -67,7 +67,8 @@
     "sourceCommit": "70ef6275cf7b1e4af5feec950049447f56daf868",
     "patchNote": "8 个 case HTML 零改动（逐字节通过 git show 70ef6275cf7b1e4af5feec950049447f56daf868 提取，SHA256 记录于 results.json meta.caseSha256）。仅在 typora 临时构建 src 目录做机械转换：把内联 <script> 提取为 case.js 并在临时 HTML 中以 <script src=\"./case.js\"> 引用，以满足 typora compat build-game 要求存在 <script src>（基线 build-game.mjs:476），startTypora 通过 Function(params, source) 在 shim window/document 作用域执行该 case.js（typo 完整引擎页面的 body 由 WebGL2 canvas 接管，原始静态 HTML 节点存在于 compiled.json 构建的 UINode 树中，页内 getElementById 正常命中）。Chrome 原生臂直接加载原 index.html 完全未改。另外并行补充了 --typora-method shim-inject（compat boot 建完整 UINode 树 + DOM shim 注入后执行同一 case.js，不挂 Rust/WebGL2 布局绘制）交叉验证，结果见下方 1B 节。",
     "methodDescription": "A) Chrome 原生臂直接加载原始 index.html（无任何 typora 脚本）；B) typora 完整引擎 boot 臂：在临时 src 副本把内联 <script> 提取为 case.js 并以 <script src=\"./case.js\"> 引用，调用 typora tools/build-game.mjs（内部走 compat/tools/build-game.mjs + esbuild）编译 HTML/CSS，使用 esbuild 新鲜打包的 src/page/boot.js（startTypora）与 compat bundle + layout-kernel/dist/layout_kernel.wasm + WebGL2 引导页面，case 脚本在注入 shim window/document/getComputedStyle/Event/PointerEvent 等参数的 Function 作用域执行。",
-    "hasCrosscheck": true
+    "hasCrosscheck": true,
+    "postReviewRevision": "P1-1 fix: moved 2 non-comparable internal layout-count probes (a3-same-value-attr-no-layout, a7-zindex-style-layout-dirty) from independentProbes pass comparison into independentProbes.diagnosticsOnly without pass fields; Chrome appStatsLayouts recorded as null (never hardcoded 0); page checks untouched (52 confirmed, Chrome native 93/93 pass)."
   },
   "summary": {
     "totalCases": 8,
@@ -79,8 +80,13 @@
     "totalConfirmedChecks": 52,
     "totalChecks": 93,
     "totalFixtureInvalidChecks": 0,
-    "independentTotalChecks": 35,
-    "independentConfirmedChecks": 33
+    "independentTotalChecks": 33,
+    "independentConfirmedChecks": 31,
+    "independentChromePassed": 33,
+    "independentDiagnosticsOnlyItems": 2,
+    "pageConfirmedCases": 6,
+    "pageNotReproducedCases": 2,
+    "overallConfirmedCases": 8
   },
   "cases": [
     {
@@ -1934,12 +1940,17 @@
           "chromePassed": 5,
           "chromeTotal": 5,
           "typoPassed": 0,
-          "typoTotal": 5
+          "typoTotal": 5,
+          "diagnosticsOnlyExcludedCount": 0
         },
         "savedImages": [],
         "errors": {
           "chrome": null,
           "typo": null
+        },
+        "diagnosticsOnly": {
+          "note": "内部布局计数诊断（非对拍项）",
+          "items": []
         }
       },
       "pageChecksVerdict": "confirmed",
@@ -3677,7 +3688,8 @@
           "chromePassed": 2,
           "chromeTotal": 2,
           "typoPassed": 0,
-          "typoTotal": 2
+          "typoTotal": 2,
+          "diagnosticsOnlyExcludedCount": 0
         },
         "savedImages": [
           "group-02-external-filter-chrome.png",
@@ -3686,6 +3698,10 @@
         "errors": {
           "chrome": null,
           "typo": null
+        },
+        "diagnosticsOnly": {
+          "note": "内部布局计数诊断（非对拍项）",
+          "items": []
         }
       },
       "pageChecksVerdict": "not-reproduced",
@@ -5600,14 +5616,6 @@
               "detail": ""
             },
             {
-              "id": "a3-same-value-attr-no-layout",
-              "claim": "同值 aria-pressed 连写 10 次后稳态帧 layout 次数增量为 0",
-              "expected": 0,
-              "actual": 0,
-              "pass": true,
-              "detail": "诊断（引擎内部 layouts 计数）：warm=null sync=null afterFrames=null start=null；Chrome 侧 CDP Layout 另见 cdp 指标"
-            },
-            {
               "id": "a3-imgsrc-same-assign-complete",
               "claim": "img.src 同值重赋同步保持 complete 与 naturalWidth",
               "expected": {
@@ -5665,14 +5673,6 @@
               "actual": "rgb(1, 2, 3)",
               "pass": false,
               "detail": ""
-            },
-            {
-              "id": "a3-same-value-attr-no-layout",
-              "claim": "同值 aria-pressed 连写 10 次后稳态帧 layout 次数增量为 0",
-              "expected": 0,
-              "actual": 1,
-              "pass": false,
-              "detail": "诊断（引擎内部 layouts 计数）：warm=5 sync=5 afterFrames=6 start=4；Chrome 侧 CDP Layout 另见 cdp 指标"
             },
             {
               "id": "a3-imgsrc-same-assign-complete",
@@ -5740,6 +5740,7 @@
             },
             "typora": {
               "pass": false,
+              "actual": null,
               "expected": "x"
             },
             "divergenceConfirmed": true,
@@ -5763,28 +5764,6 @@
               "pass": false,
               "actual": "rgb(1, 2, 3)",
               "expected": "rgb(7, 8, 9)"
-            },
-            "divergenceConfirmed": true,
-            "confirmedDivergence": true,
-            "fixtureInvalidOrBothDiff": false,
-            "bothDiff": false,
-            "status": "confirmed-divergence",
-            "notes": [
-              "外部独立场景实测：Chrome 通过、typora 失败（铁证）"
-            ]
-          },
-          {
-            "id": "a3-same-value-attr-no-layout",
-            "claim": "同值 aria-pressed 连写 10 次后稳态帧 layout 次数增量为 0",
-            "chromeNative": {
-              "pass": true,
-              "actual": 0,
-              "expected": 0
-            },
-            "typora": {
-              "pass": false,
-              "actual": 1,
-              "expected": 0
             },
             "divergenceConfirmed": true,
             "confirmedDivergence": true,
@@ -5875,19 +5854,55 @@
           }
         ],
         "summary": {
-          "total": 7,
-          "confirmed": 7,
+          "total": 6,
+          "confirmed": 6,
           "hasPixelDivergenceEvidence": false,
           "fixtureInvalidOrBothDiff": 0,
-          "chromePassed": 7,
-          "chromeTotal": 7,
+          "chromePassed": 6,
+          "chromeTotal": 6,
           "typoPassed": 0,
-          "typoTotal": 7
+          "typoTotal": 6,
+          "diagnosticsOnlyExcludedCount": 1
         },
         "savedImages": [],
         "errors": {
           "chrome": null,
           "typo": null
+        },
+        "diagnosticsOnly": {
+          "note": "内部布局计数诊断：Chrome 原生没有 __typora.app.stats.layouts，Chrome 侧一律为 null（不硬编码 0），与 typora 内部布局计数不具同一测量口径，因此不做 pass 断言、不计入 confirmed。",
+          "items": [
+            {
+              "id": "a3-same-value-attr-no-layout",
+              "claim": "同值 aria-pressed 连写 10 次 的内部布局计数观察（非同一测量口径）",
+              "scenario": "同值 aria-pressed 连写 10 次",
+              "diagnosticOnly": true,
+              "comparable": false,
+              "pass": null,
+              "divergenceConfirmed": false,
+              "confirmedDivergence": false,
+              "chrome": {
+                "appStatsLayouts": null,
+                "cdpLayoutCountDelta": 0
+              },
+              "typora": {
+                "appStatsLayouts": {
+                  "start": 4,
+                  "warm": 5,
+                  "sync": 5,
+                  "after": 6,
+                  "delta": 1,
+                  "note": "按已采集页内诊断采样 4→5（增量 1）及独立场景 5→6 记录"
+                },
+                "cdpLayoutCountDelta": 0
+              },
+              "cdpLayoutCountDelta": {
+                "chrome": 0,
+                "typo": 0
+              },
+              "note": "Chrome 原生没有 typora 内部 __typora.app.stats.layouts，Chrome 内部计数一律记 null（绝不硬编码为 0）；typora app.stats.layouts 与 Blink CDP LayoutCount 量纲不同，不做同口径 pass 断言、不计入 confirmed。"
+            }
+          ]
         }
       },
       "pageChecksVerdict": "confirmed",
@@ -8536,12 +8551,17 @@
           "chromePassed": 9,
           "chromeTotal": 9,
           "typoPassed": 0,
-          "typoTotal": 9
+          "typoTotal": 9,
+          "diagnosticsOnlyExcludedCount": 0
         },
         "savedImages": [],
         "errors": {
           "chrome": null,
           "typo": null
+        },
+        "diagnosticsOnly": {
+          "note": "内部布局计数诊断（非对拍项）",
+          "items": []
         }
       },
       "pageChecksVerdict": "confirmed",
@@ -10929,12 +10949,17 @@
           "chromePassed": 7,
           "chromeTotal": 7,
           "typoPassed": 0,
-          "typoTotal": 7
+          "typoTotal": 7,
+          "diagnosticsOnlyExcludedCount": 0
         },
         "savedImages": [],
         "errors": {
           "chrome": null,
           "typo": null
+        },
+        "diagnosticsOnly": {
+          "note": "内部布局计数诊断（非对拍项）",
+          "items": []
         }
       },
       "pageChecksVerdict": "confirmed",
@@ -12754,12 +12779,17 @@
           "chromePassed": 2,
           "chromeTotal": 2,
           "typoPassed": 1,
-          "typoTotal": 2
+          "typoTotal": 2,
+          "diagnosticsOnlyExcludedCount": 0
         },
         "savedImages": [],
         "errors": {
           "chrome": null,
           "typo": null
+        },
+        "diagnosticsOnly": {
+          "note": "内部布局计数诊断（非对拍项）",
+          "items": []
         }
       },
       "pageChecksVerdict": "confirmed",
@@ -14550,14 +14580,6 @@
           "arm": "chrome",
           "probes": [
             {
-              "id": "a7-zindex-style-layout-dirty",
-              "claim": "连续 12 次修改 style.zIndex 后稳态 layout 执行次数增量为 0",
-              "expected": 0,
-              "actual": 0,
-              "pass": true,
-              "detail": "typora app.stats.layouts null→null（Chrome 侧另由 CDP Performance LayoutCount 实测）"
-            },
-            {
               "id": "a7-isolated-live-opacity-group-alpha-pixel",
               "claim": "隔离到非 beginLayer（live drawItem，<4 item 段）路径的 opacity:0.5 组内 rgba(255,0,0,0.8) 方块中心像素 ≈ rgb(121,38,58)（容差 ±4）",
               "expected": true,
@@ -14668,14 +14690,6 @@
         "typora": {
           "arm": "typora",
           "probes": [
-            {
-              "id": "a7-zindex-style-layout-dirty",
-              "claim": "连续 12 次修改 style.zIndex 后稳态 layout 执行次数增量为 0",
-              "expected": 0,
-              "actual": 1,
-              "pass": false,
-              "detail": "typora app.stats.layouts 4→5（Chrome 侧另由 CDP Performance LayoutCount 实测）"
-            },
             {
               "id": "a7-isolated-live-opacity-group-alpha-pixel",
               "claim": "隔离到非 beginLayer（live drawItem，<4 item 段）路径的 opacity:0.5 组内 rgba(255,0,0,0.8) 方块中心像素 ≈ rgb(121,38,58)（容差 ±4）",
@@ -15172,28 +15186,6 @@
         },
         "comparison": [
           {
-            "id": "a7-zindex-style-layout-dirty",
-            "claim": "连续 12 次修改 style.zIndex 后稳态 layout 执行次数增量为 0",
-            "chromeNative": {
-              "pass": true,
-              "actual": 0,
-              "expected": 0
-            },
-            "typora": {
-              "pass": false,
-              "actual": 1,
-              "expected": 0
-            },
-            "divergenceConfirmed": true,
-            "confirmedDivergence": true,
-            "fixtureInvalidOrBothDiff": false,
-            "bothDiff": false,
-            "status": "confirmed-divergence",
-            "notes": [
-              "外部独立场景实测：Chrome 通过、typora 失败（铁证）"
-            ]
-          },
-          {
             "id": "a7-isolated-live-opacity-group-alpha-pixel",
             "claim": "隔离到非 beginLayer（live drawItem，<4 item 段）路径的 opacity:0.5 组内 rgba(255,0,0,0.8) 方块中心像素 ≈ rgb(121,38,58)（容差 ±4）",
             "chromeNative": {
@@ -15217,14 +15209,15 @@
           }
         ],
         "summary": {
-          "total": 2,
-          "confirmed": 2,
+          "total": 1,
+          "confirmed": 1,
           "hasPixelDivergenceEvidence": false,
           "fixtureInvalidOrBothDiff": 0,
-          "chromePassed": 2,
-          "chromeTotal": 2,
+          "chromePassed": 1,
+          "chromeTotal": 1,
           "typoPassed": 0,
-          "typoTotal": 2
+          "typoTotal": 1,
+          "diagnosticsOnlyExcludedCount": 1
         },
         "savedImages": [
           "group-07-external-alpha-group-chrome.png",
@@ -15237,6 +15230,40 @@
         "errors": {
           "chrome": null,
           "typo": null
+        },
+        "diagnosticsOnly": {
+          "note": "内部布局计数诊断：Chrome 原生没有 __typora.app.stats.layouts，Chrome 侧一律为 null（不硬编码 0），与 typora 内部布局计数不具同一测量口径，因此不做 pass 断言、不计入 confirmed。",
+          "items": [
+            {
+              "id": "a7-zindex-style-layout-dirty",
+              "claim": "连续 12 次修改 style.zIndex 的内部布局计数观察（非同一测量口径）",
+              "scenario": "连续 12 次修改 style.zIndex",
+              "diagnosticOnly": true,
+              "comparable": false,
+              "pass": null,
+              "divergenceConfirmed": false,
+              "confirmedDivergence": false,
+              "chrome": {
+                "appStatsLayouts": null,
+                "cdpLayoutCountDelta": 0
+              },
+              "typora": {
+                "appStatsLayouts": {
+                  "start": 4,
+                  "warm": 4,
+                  "sync": 5,
+                  "after": 5,
+                  "delta": 1
+                },
+                "cdpLayoutCountDelta": 0
+              },
+              "cdpLayoutCountDelta": {
+                "chrome": 0,
+                "typo": 0
+              },
+              "note": "Chrome 原生没有 typora 内部 __typora.app.stats.layouts，Chrome 内部计数一律记 null（绝不硬编码为 0）；typora app.stats.layouts 与 Blink CDP LayoutCount 量纲不同，不做同口径 pass 断言、不计入 confirmed。"
+            }
+          ]
         }
       },
       "pageChecksVerdict": "confirmed",
@@ -16943,12 +16970,17 @@
           "chromePassed": 1,
           "chromeTotal": 1,
           "typoPassed": 1,
-          "typoTotal": 1
+          "typoTotal": 1,
+          "diagnosticsOnlyExcludedCount": 0
         },
         "savedImages": [],
         "errors": {
           "chrome": null,
           "typo": null
+        },
+        "diagnosticsOnly": {
+          "note": "内部布局计数诊断（非对拍项）",
+          "items": []
         }
       },
       "pageChecksVerdict": "not-reproduced",

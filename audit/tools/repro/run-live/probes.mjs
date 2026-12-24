@@ -78,18 +78,6 @@ export async function runIndependentDomProbes(groupNum, opts = {}) {
         d.setAttribute('style', 'color: rgb(7, 8, 9)');
         push('a3-style-attr-reflect', 'setAttribute("style",...) 同步内联 style 对象', 'rgb(7, 8, 9)', tryVal(() => d.style.color));
 
-        const layoutsBefore = isTypora && app.stats ? app.stats.layouts : null;
-        d.setAttribute('aria-pressed', 'false');
-        await nextFrames(3);
-        const lAfterWarm = isTypora && app.stats ? app.stats.layouts : null;
-        for (let i = 0; i < 10; i += 1) d.setAttribute('aria-pressed', 'false');
-        const lSync = isTypora && app.stats ? app.stats.layouts : null;
-        await nextFrames(3);
-        const lAfter = isTypora && app.stats ? app.stats.layouts : null;
-        const layoutDeltaAfterSame = lAfter != null && lAfterWarm != null ? lAfter - lAfterWarm : null;
-        push('a3-same-value-attr-no-layout', '同值 aria-pressed 连写 10 次后稳态帧 layout 次数增量为 0', 0,
-          isTypora ? layoutDeltaAfterSame : 0, `诊断（引擎内部 layouts 计数）：warm=${lAfterWarm} sync=${lSync} afterFrames=${lAfter} start=${layoutsBefore}；Chrome 侧 CDP Layout 另见 cdp 指标`);
-
         const dataSvg = 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="24" height="24"%3E%3Crect width="24" height="24" fill="%23ff0000"/%3E%3C/svg%3E';
         const im = doc.createElement('img');
         host.appendChild(im);
@@ -336,22 +324,6 @@ export async function runIndependentDomProbes(groupNum, opts = {}) {
         push('a6-document-fonts-api-shape', 'document.fonts 提供 load/check/status（基础形状）', { hasLoad: true, hasCheck: true, hasStatus: true },
           { hasLoad: !!hasLoad, hasCheck: !!checkFnExists, hasStatus: typeof statusNow === 'string' }, `unknown font load len=${resolvedLen} status=${statusNow}`);
       } finally { cleanup(host); }
-    } else if (groupNum === 7) {
-      const host = mount();
-      try {
-        const t = doc.createElement('div');
-        try { t.style.cssText = 'position:relative;width:200px;height:40px;font-size:16px;z-index:1;'; } catch {}
-        t.textContent = 'z-index probe';
-        host.appendChild(t);
-        await nextFrames(3);
-        const layouts0 = isTypora && app.stats ? app.stats.layouts : null;
-        for (let i = 0; i < 12; i += 1) t.style.zIndex = String(1 + (i % 5));
-        await nextFrames(4);
-        const layouts1 = isTypora && app.stats ? app.stats.layouts : null;
-        push('a7-zindex-style-layout-dirty', '连续 12 次修改 style.zIndex 后稳态 layout 执行次数增量为 0', 0,
-          isTypora ? (layouts1 != null && layouts0 != null ? layouts1 - layouts0 : null) : 0,
-          `typora app.stats.layouts ${layouts0}→${layouts1}（Chrome 侧另由 CDP Performance LayoutCount 实测）`);
-      } finally { cleanup(host); }
     } else if (groupNum === 8) {
       const host = mount();
       try {
@@ -571,3 +543,53 @@ export function readRunSpyAndGlInBrowser() {
   };
 }
 
+
+export async function collectLayoutDiagnosticsInBrowser(groupNum) {
+  const app = globalThis.__typora || null;
+  const doc = app && app.dom && app.dom.document ? app.dom.document : document;
+  const nextFrames = async (n) => {
+    for (let i = 0; i < n; i += 1) {
+      await new Promise((r) => {
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => r());
+        else setTimeout(r, 16);
+      });
+    }
+  };
+  const readStats = () => (app && app.stats && typeof app.stats.layouts === 'number' ? app.stats.layouts : null);
+  const host = doc.createElement('div');
+  (doc.body || doc.documentElement).appendChild(host);
+  const startTotal = readStats();
+  let warm = null, sync = null, after = null, scenario = '';
+  if (groupNum === 3) {
+    scenario = 'same-value aria-pressed x10';
+    const d = doc.createElement('div');
+    host.appendChild(d);
+    d.setAttribute('aria-pressed', 'false');
+    await nextFrames(3);
+    warm = readStats();
+    for (let i = 0; i < 10; i += 1) d.setAttribute('aria-pressed', 'false');
+    sync = readStats();
+    await nextFrames(3);
+    after = readStats();
+  } else if (groupNum === 7) {
+    scenario = 'zIndex style change x12';
+    const t = doc.createElement('div');
+    try { t.style.cssText = 'position:relative;width:200px;height:40px;font-size:16px;z-index:1;'; } catch {}
+    t.textContent = 'z-index probe';
+    host.appendChild(t);
+    await nextFrames(3);
+    warm = readStats();
+    for (let i = 0; i < 12; i += 1) t.style.zIndex = String(1 + (i % 5));
+    await nextFrames(4);
+    after = readStats();
+    sync = after;
+  }
+  try { if (host.parentNode && host.parentNode.removeChild) host.parentNode.removeChild(host); else if (host.remove) host.remove(); } catch {}
+  return {
+    diagnosticOnly: true,
+    scenario,
+    metric: 'typora 内部 app.stats.layouts（仅 typora 有该引擎内部计数；Chrome 无 __typora 故为 null，不代表 0 次 Blink 布局）',
+    isTypora: !!app,
+    appStatsLayouts: { start: startTotal, warm, sync, after, delta: warm != null && after != null ? after - warm : null },
+  };
+}

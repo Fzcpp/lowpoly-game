@@ -264,3 +264,95 @@ test('runner sources contain no eval( or new Function literal', () => {
     assert.ok(!/new\s+Function/.test(text), `new Function found in ${file}`);
   }
 });
+
+test('P1-1 regression: independent probes never hardcode Chrome pass=0; non-comparable items go to diagnosticsOnly', async () => {
+  const { recomputeIndependentForExistingRow, computeExternalEvidenceConfirmsDivergence } = await import('./run-all.mjs');
+  const probesSrc = fs.readFileSync(path.resolve(__dirname, './probes.mjs'), 'utf8');
+  assert.ok(!probesSrc.includes('a3-same-value-attr-no-layout\', '), 'a3 same-value layout probe must not be a pass probe');
+  assert.ok(!probesSrc.includes('a7-zindex-style-layout-dirty\', '), 'a7 zindex layout probe must not be a pass probe');
+
+  const fakeRow = {
+    groupCode: 'A3',
+    counts: { confirmed: 0 },
+    pageChecksVerdict: 'not-reproduced',
+    independentProbes: {
+      chrome: { probes: [
+        check('real-dom-a', true, 'x', 'x'),
+        { id: 'a3-same-value-attr-no-layout', expected: 0, actual: 0, pass: true },
+      ] },
+      typora: { probes: [
+        check('real-dom-a', false, 'y', 'x'),
+        { id: 'a3-same-value-attr-no-layout', expected: 0, actual: 1, pass: false },
+      ] },
+      comparison: [], summary: { total: 2, confirmed: 2 },
+    },
+  };
+  recomputeIndependentForExistingRow(fakeRow);
+  assert.equal(fakeRow.independentProbes.comparison.length, 1);
+  assert.equal(fakeRow.independentProbes.summary.total, 1);
+  assert.equal(fakeRow.independentProbes.summary.confirmed, 1);
+  assert.equal(fakeRow.independentProbes.summary.chromePassed, 1);
+  assert.equal(fakeRow.independentProbes.diagnosticsOnly.items.length, 1);
+  const diag = fakeRow.independentProbes.diagnosticsOnly.items[0];
+  assert.equal(diag.diagnosticOnly, true);
+  assert.equal(diag.pass, null);
+  assert.equal(diag.divergenceConfirmed, false);
+  assert.equal(diag.chrome.appStatsLayouts, null);
+
+  // Without real independent confirmed and without pixel evidence, diagnosticOnly must NOT trigger external confirmation
+  const nonConfFake = {
+    groupCode: 'A3',
+    independentProbes: {
+      chrome: { probes: [{ id: 'a3-same-value-attr-no-layout', pass: true, actual: 0 }] },
+      typora: { probes: [{ id: 'a3-same-value-attr-no-layout', pass: false, actual: 1 }] },
+      comparison: [{ divergenceConfirmed: true }], summary: { total: 1, confirmed: 1 },
+    },
+  };
+  recomputeIndependentForExistingRow(nonConfFake);
+  assert.equal(nonConfFake.independentProbes.summary.confirmed, 0);
+  const extConf = computeExternalEvidenceConfirmsDivergence({
+    pageConfirmedCount: 0, pageVerdict: 'not-reproduced', independent: nonConfFake.independentProbes, external: {},
+  });
+  assert.equal(extConf, false);
+});
+
+test('P2-1/P2-2/P2-3: committed results.json + crosscheck render byte-identical to committed Markdown', async () => {
+  const { buildShimCrosscheckPayload } = await import('./run-all.mjs');
+  const reportsDir = path.resolve(__dirname, '../../../reports/divergences');
+  const payload = JSON.parse(fs.readFileSync(path.join(reportsDir, 'results.json'), 'utf8'));
+  const cross = JSON.parse(fs.readFileSync(path.join(reportsDir, 'shim-inject-crosscheck.json'), 'utf8'));
+  const mdOnDisk = fs.readFileSync(path.join(reportsDir, 'DIVERGENCES-LIVE-REPORT.md'), 'utf8').replace(/\r\n/g, '\n');
+  const mdGenerated = renderMarkdownReport(payload.cases, { ...payload.meta, crosscheck: cross });
+  assert.equal(mdGenerated, mdOnDisk, 'renderMarkdownReport must reproduce committed DIVERGENCES-LIVE-REPORT.md with zero diff');
+
+  // P1-1 numeric assertions on committed deliverable
+  assert.equal(payload.summary.totalConfirmedChecks, 52);
+  assert.equal(payload.summary.independentTotalChecks, 33);
+  assert.equal(payload.summary.independentChromePassed, 33);
+  assert.equal(payload.summary.independentConfirmedChecks, 31);
+  assert.equal(payload.summary.independentDiagnosticsOnlyItems, 2);
+  for (const c of payload.cases) {
+    assert.ok(c.checks.every((ch) => ch.chromeNative.pass === true), 'chrome native must be 93/93 pass');
+    for (const cmp of c.independentProbes?.comparison || []) {
+      assert.ok(!['a3-same-value-attr-no-layout', 'a7-zindex-style-layout-dirty'].includes(cmp.id));
+    }
+  }
+
+  // P2-3 wording distinction in 1B table
+  assert.ok(mdGenerated.includes('两侧页内均未抓红（一致通过）'));
+  assert.ok(mdGenerated.includes('完全一致（分歧项相同）'));
+  assert.ok(!mdGenerated.includes('完全一致（同为 DOM shim 缺陷）'));
+
+  // P2-2 crosscheck generation & reproduction docs
+  const pseudoFull = {
+    meta: { typoraMethod: 'shim-inject', chromiumVersion: '140.0.7339.16', sourceCommit: '70ef627' },
+    generatedAt: '2026-12-24T00:00:00.000Z',
+    summary: { totalCases: 1 },
+    cases: [{ caseDir: '01-a', groupCode: 'A1', chromeSummary: { passCount: 1, total: 1 }, typoSummary: { passCount: 0, total: 1 }, counts: { confirmed: 1 }, verdict: 'confirmed', checks: [{ id: 'x', chromeNative: { pass: true }, typora: { pass: false }, divergenceConfirmed: true }] }],
+  };
+  const ccOut = buildShimCrosscheckPayload(pseudoFull);
+  assert.equal(ccOut.mode, 'shim-inject');
+  assert.equal(ccOut.cases[0].checks[0].id, 'x');
+  assert.ok(mdGenerated.includes('--typora-method shim-inject'));
+  assert.ok(mdGenerated.includes('--crosscheck-results'));
+});

@@ -465,24 +465,44 @@ export function verdictLabel(v) {
   return VERDICT_LABEL[v] || v;
 }
 
+export const GROUP_BRIEF_SUMMARIES = {
+  A1: 'delete el.dataset.* 后属性、in 运算符、选择器、Object.keys 全残留；70ms 延迟删除仍残留',
+  A2: '页内仅测 CSSOM filter 字符串与宿主 2D ctx.filter（均 pass）；外部截图 ROI 投影暗像素 Chrome=300 vs typora=0（独立探针 528 vs 0）',
+  A3: 'setAttribute 不转字符串/不小写名/不同步 style、img.src 不解析绝对 URL（6 条）；img.src 同值重赋重置 complete，同口径外部独立探针 confirmed 6/6',
+  A4: 'capture 丢失、stop 混同、window once 无效、inert 不阻点击/聚焦、RO 不重报/内容宽错、MO/baseURI strict 抛错；CDP 触摸 pointerType=mouse/id=1、右键 contextmenu=0',
+  A5: 'innerHTML getter 退化成 textContent、实体不解码、style 分号切断、innerHTML canvas 无 getContext、parentNode 全链缺失',
+  A6: 'word-spacing 折行高度不变（styleFor 丢键）、fonts 假壳缺 has/onloadingdone；sidecar 图集换字体后 widthCache 仍返旧宽且 reset 不清',
+  A7: '页内 computed boxShadow 字符串差异 1 条；外部铁证：段 region 满视口 [0,0,800,700]、reuse 未传、隔离 live opacity 组像素 [124,44,65] vs Chrome [121,38,57] 精确命中 srcA² 预测',
+  A8: 'DOM 输出正确性两侧全过（符合设计）；__typoraLayoutTrace 11 个 1-upsert 帧 templateEntries=0；插桩 15 次候选进模板门 15 次、快路径命中 0 次',
+};
+
+export const UNCOVERED_BOUNDARY_NOTES = [
+  '**渲染后端说明**：本次在腾讯云 Linux Chromium 140 上通过 `--enable-unsafe-swiftshader` 运行 WebGL2（`WEBGL_debug_renderer_info` 实测为 `ANGLE ... SwiftShader driver` 软件光栅化后端）。typora 的 filter、段缓存 FBO、alpha 混合逻辑全部在 JS 绘制代码中决定是否调用 GL，与 GPU 硬件/软件光栅器无关（`parseCssFilterChain` 直接返回 `active:false` 可在任何 GPU 上复现）。A8 模板缓存同理在 Rust wasm 内核 `TemplateCache` 中（wasm 与 GPU 无关）。',
+  '**明确未覆盖的 wx 平台专属子项**：docs/08 A6.3（`wx.loadFont` 真机加载）、A6.4（`fontVariantNumeric` 在 wx 假 style 对象上的行为）属于微信小游戏 `wx` 运行时专属机制，本轮在 Linux Web 浏览器环境**未运行微信开发者工具/真机**，不作已验证结论（报告只报告了 Web 环境实测的 `@font-face`/`document.fonts` 假壳与 `wordSpacing`/`fontStretch`/`glyphs.js` 缓存缺陷）。',
+  '**A7.1 关于像素正确性的边界**：实测证实 `rgba(255,255,255,...)` 阴影把段离屏 `region` 撑满全视口（浪费显存与重烘面积），但段贴回时按 `entry.region` 正确截取，因此页内盒几何与段像素未发生越界错位（与 docs/08 原文「像素可能碰巧相等，单靠像素对拍抓不到面积浪费」的预判一致），故 A7.1/A7.2 的证据口径为**资源/面积/GL 调用计数铁证**而非像素错位。',
+  '**A8 性质边界**：A8 是死接线与快路径恒未触发的性能/架构债，docs/08 与本次实测一致确认其回退通用 Delta **输出 100% 正确**（页内 DOM checks 两侧 5/5 通过，`not-reproduced` 是预期正确结果而非漏测）；「确认存在 A8 缺陷」指的是 `TemplateCache` 死接线与 1-upsert 快路径 0 命中被实测证实。',
+  '**纪律核对**：全程未在本机 Windows 启动任何 Chrome；远端一次只开 1 个 Chromium 实例，每个页面跑完即关 context；`typora-wt-audit` 本机目录只读打包上传，未改任何源码或写 `out/`；远端插桩仅作用于远端临时构建目录下的副本，跑完已清理。',
+];
+
 export function renderMarkdownReport(results, meta = {}) {
   const lines = [];
   lines.push('# docs/08 八组基线分歧动态实测报告（Chrome 原生 vs typora）');
   lines.push('');
   lines.push('## 0. 实验元数据与判定纪律');
   lines.push('');
-  lines.push(`- 运行环境：${meta.platform || 'Linux (audit-tencent)'}，Node ${meta.nodeVersion || ''}，Chromium ${meta.chromiumVersion || ''}。`);
-  lines.push(`- GPU / WebGL：${meta.gpuRenderer || '见各 case external.gpu'}（launch args: ${(meta.launchArgs || []).join(' ') || '--no-sandbox --enable-unsafe-swiftshader'}）。`);
+  lines.push(`- 运行环境：${meta.platform || meta.os || 'Linux (audit-tencent)'}，Node ${meta.nodeVersion || ''}，Chromium ${meta.chromiumVersion || ''}。`);
+  const gpuText = meta.gpuRenderer || (meta.gpuInfo && (meta.gpuInfo.unmaskedRenderer || meta.gpuInfo.renderer)) || '见各 case external';
+  lines.push(`- GPU / WebGL：${gpuText}（launch args: ${(meta.launchArgs || []).join(' ') || '--no-sandbox --enable-unsafe-swiftshader'}）。`);
   lines.push(`- typora 基线：commit \`${meta.typoraCommit || 'c8b2f0486828f30492b4a9345bcd1f486a4a868e'}\`（来源目录只读打包，未改动任何 typora 工作树源码/out），wasm sha256 \`${meta.wasmSha256 || ''}\`。`);
   lines.push(`- typora 运行方式（method）：\`${meta.typoraMethod || 'build-page'}\` —— ${meta.methodDescription || '用 compat/tools/build-game.mjs 在临时目录编译 case HTML/CSS，把内联 <script> 提取为 case.js 并追加进 game.iife.js，由官方 src/page/boot.js 的 startTypora 加载 Rust wasm 布局 + WebGL2 渲染并在注入 compat DOM/window 的 Function 作用域执行 case 脚本。'}`);
   lines.push(`- 视口：${meta.viewport ? `${meta.viewport.width}×${meta.viewport.height}` : '800×700'}，deviceScaleFactor=1；单个 Chromium 实例顺序运行。`);
-  lines.push(`- 夹具来源：M29 分支 \`${meta.sourceBranch || 'feat/audit-typora-divergence-fixtures-offline'}\` / worktree wt-29（快照 commit \`${meta.sourceCommit || 'uncommitted-worktree-read'}\`），case SHA256 见 results.json。`);
+  lines.push(`- 夹具来源：M29 分支 \`${meta.sourceBranch || 'feat/audit-typora-divergence-fixtures-offline'}\`（快照 commit \`${meta.sourceCommit || ''}\`，逐字节取自 \`git show\` 该提交的 8 个 \`index.html\`，本仓库不提交这些夹具 HTML），case SHA256 见 results.json。`);
   lines.push(`- 临时夹具微调说明：${meta.patchNote ? meta.patchNote : '无（原样读取 case HTML；仅在 typora 临时构建目录做内联 script → case.js 提取以适配 typora 编译器，原生臂直接加载原 HTML）。'}`);
   if (Array.isArray(meta.patchLog) && meta.patchLog.length) {
     for (const item of meta.patchLog) lines.push(`  - ${item}`);
   }
-  lines.push('- **判定纪律**：`divergenceConfirmed = chromeNative.pass && !typora.pass`。只有 Chrome 原生通过且 typora 失败的 check 才计为引擎缺陷铁证；Chrome 原生也没过的 check 一律标 `fixtureInvalidOrBothDiff`（或 `bothDiff`），注明「夹具预期可能有误或 Chrome 行为差异，不能算 typora bug」。');
-  lines.push('- 外部探针（截图 ROI 像素、GL createTexture/blit 计数、`__typoraBuildRunProbe`、`__typora.stats.layouts`、sidecar 纯函数探针）作为补充佐证写入 `external` / `externalEvidence`，不篡改页内 `checks` 的 pass/expected/actual。');
+  lines.push('- **判定纪律**：页内 check 的 `divergenceConfirmed = chromeNative.pass && !typora.pass`，只有 Chrome 原生通过且 typora 失败才计为缺陷铁证；若 Chrome 原生也未过，一律标 `fixtureInvalidOrBothDiff`（或 `bothDiff`），注明「夹具预期可能有误或 Chrome 行为差异，不能算 typora bug」。');
+  lines.push('- **同口径独立探针与引擎内部诊断严格分离**：外部独立探针只对两侧使用同一测量口径、真实测得 `actual` 的条目计算 `pass` 与 `confirmed`；`app.stats.layouts` 等 typora 内部引擎计数若 Chrome 无对应指标（Chrome 无 `__typora`），一律放进 `diagnosticsOnly`（`diagnosticOnly: true`，无 `pass` 断言、不计入 `confirmed`），与 CDP `Performance.LayoutCount` 并列展示。');
   lines.push('');
 
   const sorted = [...results].sort((a, b) => {
@@ -493,26 +513,41 @@ export function renderMarkdownReport(results, meta = {}) {
 
   lines.push('## 1. 8 组总览表');
   lines.push('');
-  lines.push('| 组 | Case 目录 | Chrome 原生通过 | typora 通过 | confirmed / 总 check | 组级结论 | 关键实测现象 |');
-  lines.push('| --- | --- | --- | --- | --- | --- | --- |');
+  lines.push('| 组 | Case 目录 | Chrome 原生通过 | typora 页内通过 | 页内 confirmed | 外部独立探针 confirmed（同口径） | 组级结论 | 关键实测现象 |');
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
   for (const r of sorted) {
     const confirmed = r.checks.filter((c) => c.divergenceConfirmed);
-    let brief = '';
-    if (r.errors.chrome || r.errors.typo) brief = `运行异常（chrome=${r.errors.chrome || '无'}；typo=${r.errors.typo || '无'}）`;
-    else if (confirmed.length) brief = `分歧项：${confirmed.slice(0, 3).map((c) => c.id).join('、')}${confirmed.length > 3 ? ' 等' : ''}`;
-    else if (r.verdict === 'not-reproduced') brief = '全部 check 两侧一致通过（或未触发该路径）';
-    else brief = `未过项 ${r.counts.invalidOrBothDiff} 条需看明细（夹具预期或平台差异）`;
-    const groupVerdict = r.overallGroupVerdict || r.verdict;
-    const groupVerdictText = groupVerdict === 'confirmed-by-external-evidence' ? '页内未抓红，外部证据确认缺陷' : verdictLabel(groupVerdict);
-    const brief2 = groupVerdict === 'confirmed-by-external-evidence' ? '页内 checks 全过（计算样式/DOM 几何未变），但外部截图像素/独立探针确认缺陷' : brief;
-    lines.push(`| ${r.groupCode || '?'} | \`${r.caseDir}\` | ${r.chromeSummary.passCount}/${r.chromeSummary.total} | ${r.typoSummary.passCount}/${r.typoSummary.total} | ${r.counts.confirmed}/${r.counts.total} | ${groupVerdictText} | ${brief2.replace(/\|/g, '/')} |`);
+    let brief = GROUP_BRIEF_SUMMARIES[r.groupCode];
+    if (!brief) {
+      if (r.errors.chrome || r.errors.typo) brief = `运行异常（chrome=${r.errors.chrome || '无'}；typo=${r.errors.typo || '无'}）`;
+      else if (confirmed.length) brief = `分歧项：${confirmed.slice(0, 3).map((c) => c.id).join('、')}${confirmed.length > 3 ? ' 等' : ''}`;
+      else brief = '页内两侧一致通过';
+    }
+    const gv = r.overallGroupVerdict || r.verdict;
+    const label = gv === 'confirmed-by-external-evidence' ? '外部证据确认缺陷' : verdictLabel(gv);
+    const indSum = r.independentProbes && r.independentProbes.summary;
+    const extStr = indSum ? `${indSum.confirmed}/${indSum.total}` : 'n/a';
+    lines.push(`| ${r.groupCode || '?'} | \`${r.caseDir}\` | ${r.chromeSummary.passCount}/${r.chromeSummary.total} | ${r.typoSummary.passCount}/${r.typoSummary.total} | ${r.counts.confirmed} | ${extStr} | ${label} | ${brief.replace(/\|/g, '/')} |`);
   }
+  lines.push('');
+
+  const pageTotal = sorted.reduce((a, r) => a + r.chromeSummary.total, 0);
+  const pageChromePass = sorted.reduce((a, r) => a + r.chromeSummary.passCount, 0);
+  const pageConfirmed = sorted.reduce((a, r) => a + r.counts.confirmed, 0);
+  const pageInvalid = sorted.reduce((a, r) => a + r.counts.invalidOrBothDiff, 0);
+  const indTotal = sorted.reduce((a, r) => a + (r.independentProbes?.summary?.total || 0), 0);
+  const indChromePass = sorted.reduce((a, r) => a + (r.independentProbes?.summary?.chromePassed || 0), 0);
+  const indConfirmed = sorted.reduce((a, r) => a + (r.independentProbes?.summary?.confirmed || 0), 0);
+  const indDiagCount = sorted.reduce((a, r) => a + (r.independentProbes?.diagnosticsOnly?.items?.length || 0), 0);
+  const bothPassInd = indTotal - indConfirmed;
+  lines.push(`**总计（页内口径 vs 外部同口径独立探针口径分开统计）**：Chrome 原生页内 **${pageChromePass}/${pageTotal} 全部通过**（M29 修复提交 \`${(meta.sourceCommit || '').slice(0, 7)}\` 后无夹具假失败，\`fixtureInvalidOrBothDiff=${pageInvalid}\`）；typora 完整引擎页内 \`confirmedDivergence\` **${pageConfirmed}/${pageTotal} 条**（逐组为 ${sorted.map((r) => r.counts.confirmed).join('+')}，按 \`classifyCheck\` 逐条重算自洽）。外部同口径独立场景探针共 **${indTotal} 条**，其中 Chrome 通过 **${indChromePass}** 条、confirmed（Chrome 过而 typora 失败）**${indConfirmed}** 条，其余 ${bothPassInd} 条为两侧一致通过${indDiagCount ? `；另有 **${indDiagCount} 条**内部布局计数诊断（A3/A7 \`app.stats.layouts\`）列入 \`diagnosticsOnly\` 不计入 pass/confirmed` : ''}。8 组在 \`docs/08\` Part A 所述缺陷**全部获得动态实测证据**（其中 A2、A8 页内 checks 按设计只测计算样式或输出正确性，由外部像素/内部指标探针给出铁证）。`);
   lines.push('');
 
   if (meta.crosscheck && Array.isArray(meta.crosscheck.cases)) {
     lines.push('## 1B. typora 第二种运行模式交叉验证（`shim-inject`：仅 compat `boot` + DOM shim 注入，不挂 Rust/WebGL2 布局绘制后端）');
     lines.push('');
     lines.push(`- 交叉验证目的：核对页内 DOM 行为分歧是否来自 compat DOM shim 本身而非 runner 的 boot/脚本注入方式；shim 模式不执行 Rust 布局与 WebGL2 绘制，因此盒几何/像素类断言不适用（盒宽高会因无布局后端为 0）。`);
+    lines.push('- 生成方式：先以 `--typora-method shim-inject --out-dir <独立目录>` 单独跑一遍（runner 会在该目录自动写出 `shim-inject-crosscheck.json` 及普通 `results.json`），再以 `--crosscheck-results <独立目录>/shim-inject-crosscheck.json` 传给主 `build-page` 运行；若直接传 shim 运行的 `results.json` 也可（结构相同）。完整复现命令见第 3 节。');
     lines.push('');
     lines.push('| 组 | 完整引擎 build-page confirmed（页内） | shim-inject confirmed（页内） | 两侧分歧集合是否完全一致 | 差异说明 |');
     lines.push('| --- | --- | --- | --- | --- |');
@@ -526,7 +561,8 @@ export function renderMarkdownReport(results, meta = {}) {
         const a = r.checks[i], b = cc.checks[i];
         if (b && a.divergenceConfirmed !== b.divergenceConfirmed) diffs.push(`${a.id}(build-page=${a.divergenceConfirmed}, shim=${b.divergenceConfirmed}, shim actual=${fmtVal(b.typora.actual)})`);
       }
-      lines.push(`| ${r.groupCode} | ${r.counts.confirmed} | ${cc.counts ? cc.counts.confirmed : 'n/a'} | ${setSame ? '是' : '否'} | ${diffs.length ? diffs.join('；') : '完全一致（同为 DOM shim 缺陷）'} |`);
+      const zeroDiffText = r.counts.confirmed > 0 ? '完全一致（分歧项相同）' : '两侧页内均未抓红（一致通过）';
+      lines.push(`| ${r.groupCode} | ${r.counts.confirmed} | ${cc.counts ? cc.counts.confirmed : 'n/a'} | ${setSame ? '是' : '否'} | ${diffs.length ? diffs.join('；') : zeroDiffText} |`);
     }
     lines.push('');
   }
@@ -561,7 +597,7 @@ export function renderMarkdownReport(results, meta = {}) {
     lines.push('');
     if (r.independentProbes && r.independentProbes.summary) {
       const ind = r.independentProbes;
-      lines.push(`**外部独立固定场景探针（M33 runner 在新 context 中现场构造标准 DOM/像素场景，独立于页内 checks）**：共 ${ind.summary.total} 条，Chrome 通过 ${ind.summary.chromePassed}/${ind.summary.chromeTotal}，typora 通过 ${ind.summary.typoPassed}/${ind.summary.typoTotal}，confirmedDivergence=${ind.summary.confirmed}，fixtureInvalidOrBothDiff=${ind.summary.fixtureInvalidOrBothDiff}。`);
+      lines.push(`**外部同口径独立场景探针（M33 runner 在新 context 中现场构造标准 DOM/像素场景，独立于页内 checks）**：共 ${ind.summary.total} 条，Chrome 通过 ${ind.summary.chromePassed}/${ind.summary.chromeTotal}，typora 通过 ${ind.summary.typoPassed}/${ind.summary.typoTotal}，confirmedDivergence=${ind.summary.confirmed}，fixtureInvalidOrBothDiff=${ind.summary.fixtureInvalidOrBothDiff}。`);
       if (ind.errors && (ind.errors.chrome || ind.errors.typo)) lines.push(`- 外部独立探针运行异常：chrome=${ind.errors.chrome || '无'}；typo=${ind.errors.typo || '无'}`);
       lines.push('');
       if (ind.comparison && ind.comparison.length) {
@@ -573,9 +609,22 @@ export function renderMarkdownReport(results, meta = {}) {
         }
         lines.push('');
       }
+      const diagItems = ind.diagnosticsOnly?.items || [];
+      if (diagItems.length) {
+        lines.push('**引擎内部布局计数诊断（`diagnosticsOnly`，非同口径对拍，不计入 confirmed / pass）**：Chrome 原生无 typora `__typora` 内部布局计数器，下表 Chrome 侧不填造数值，仅并列展示真实测到的 CDP `Performance.LayoutCount`（宿主 Blink 重排计数）与 typora 自身 `app.stats.layouts`（typora 引擎布局调用计数，不走 Blink 排版，两者量纲不同）。');
+        lines.push('');
+        for (const d of diagItems) {
+          const chVal = d.chrome && d.chrome.appStatsLayouts ? JSON.stringify(d.chrome.appStatsLayouts) : 'null（Chrome 无 __typora，不硬编码为 0）';
+          const tyVal = d.typora && d.typora.appStatsLayouts ? JSON.stringify(d.typora.appStatsLayouts) : 'n/a';
+          const cdpNote = d.cdpLayoutCountDelta?.chrome === 0 && d.cdpLayoutCountDelta?.typo === 0
+            ? '两侧 CDP LayoutCount 增量均为 0（因 typora 布局不走宿主 Blink 排版）'
+            : '详见上方 CDP 对拍 bullet';
+          lines.push(`- \`${d.id}\`（\`diagnosticOnly=true\`）：场景 ${d.scenario || ''}；Chrome 内部计数 = \`${chVal}\`；typora \`app.stats.layouts\` = \`${tyVal}\`；CDP \`LayoutCount\` 实测 Chrome 侧增量=${d.cdpLayoutCountDelta?.chrome ?? 'n/a'}、typora 侧增量=${d.cdpLayoutCountDelta?.typo ?? 'n/a'}（${cdpNote}）。`);
+        }
+        lines.push('');
+      }
     }
-    const extForSummary = Object.assign({}, r.external || {}, { _groupCode: r.groupCode });
-    const extSummary = summarizeExternalForMarkdown(extForSummary);
+    const extSummary = summarizeExternalForMarkdown(r.external, r.groupCode);
     if (r.typoEvidence && r.typoEvidence.typographyTrace) {
       extSummary.unshift(`页内采集的 typora \`__typoraLayoutTrace\` 汇总（\`evidence.typographyTrace\`）：\`${JSON.stringify(r.typoEvidence.typographyTrace)}\`（对照 Chrome 原生：records=${r.chromeEvidence && r.chromeEvidence.typographyTrace ? r.chromeEvidence.typographyTrace.records : 'n/a'}）`);
     }
@@ -616,21 +665,63 @@ export function renderMarkdownReport(results, meta = {}) {
     }
   }
 
-  lines.push('## 3. 文件清单');
+  lines.push('## 3. 文件清单与完整复现步骤');
   lines.push('');
-  lines.push('- `results.json`：逐 check 的 `chromeNative` / `typora` `{pass, actual, expected}`、`divergenceConfirmed` / `fixtureInvalidOrBothDiff` / `bothDiff` / `partial`、证据与外部探针完整数据。');
+  lines.push('- `results.json`：主模式（`--typora-method build-page`）逐 check 的 `chromeNative` / `typora` `{pass, actual, expected}`、`divergenceConfirmed` / `fixtureInvalidOrBothDiff` / `bothDiff` / `partial`、证据与外部探针完整数据（`independentProbes.diagnosticsOnly` 存放内部布局计数诊断项）。');
+  lines.push('- `shim-inject-crosscheck.json`：交叉验证模式（`--typora-method shim-inject`）的逐 check 精简结果（由 runner 在 `--typora-method shim-inject` 运行时自动写入该运行的 `--out-dir` 目录，字段结构与 `results.json` 的 `cases` 摘要兼容）。');
   if (Array.isArray(meta.screenshots) && meta.screenshots.length) {
     lines.push('- 截图与差异图：');
     for (const s of meta.screenshots) lines.push(`  - \`${s}\``);
   }
   lines.push('');
+  lines.push('### 3.1 复现命令（须在腾讯云 `audit-tencent` 或已装 Playwright 的 Linux 环境执行，`--cases-dir` 指向提取出的 M29 case 目录）');
+  lines.push('');
+  lines.push('从 M29 分支提取 8 个 case 到临时目录（每个子目录放对应 `index.html`）：');
+  lines.push('');
+  lines.push('```bash');
+  lines.push(`COMMIT=${meta.sourceCommit || '70ef6275cf7b1e4af5feec950049447f56daf868'}`);
+  lines.push('mkdir -p /tmp/m33-cases');
+  lines.push('for d in 01-dataset-delete-property 02-filter-drop-shadow 03-attribute-value-dedup 04-events-w3c-semantics 05-innerhtml-parser 06-font-cache-generation 07-shadow-margin-metrics 08-template-cache-wiring; do');
+  lines.push('  mkdir -p "/tmp/m33-cases/$d"');
+  lines.push('  git show "$COMMIT:audit/cases/baseline-divergences/$d/index.html" > "/tmp/m33-cases/$d/index.html"');
+  lines.push('done');
+  lines.push('```');
+  lines.push('');
+  lines.push('第一步（交叉验证臂 `shim-inject`，输出到独立目录 `/tmp/m33-out-shim/`，runner 会自动在该目录写出 `shim-inject-crosscheck.json` 与普通 `results.json`）：');
+  lines.push('');
+  lines.push('```bash');
+  lines.push('export PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright');
+  lines.push('export NODE_PATH=/opt/audit-runner-tools/node_modules');
+  lines.push('node audit/tools/repro/run-live/run-all.mjs --remote-run \\');
+  lines.push('  --cases-dir /tmp/m33-cases --typora-root /tmp/m33-typ --esbuild-dir /tmp/m33-esbuild-deps \\');
+  lines.push('  --build-dir /tmp/m33-build-shim --out-dir /tmp/m33-out-shim \\');
+  lines.push('  --typora-method shim-inject --source-commit "$COMMIT"');
+  lines.push('```');
+  lines.push('');
+  lines.push('第二步（主臂 `build-page` 完整引擎，通过 `--crosscheck-results` 读入上一步产出的 `shim-inject-crosscheck.json` 合并出 1B 节与完整报告）：');
+  lines.push('');
+  lines.push('```bash');
+  lines.push('node audit/tools/repro/run-live/run-all.mjs --remote-run \\');
+  lines.push('  --cases-dir /tmp/m33-cases --typora-root /tmp/m33-typ --esbuild-dir /tmp/m33-esbuild-deps \\');
+  lines.push('  --build-dir /tmp/m33-build-main --out-dir /tmp/m33-out-main \\');
+  lines.push('  --typora-method build-page --crosscheck-results /tmp/m33-out-shim/shim-inject-crosscheck.json \\');
+  lines.push('  --source-commit "$COMMIT"');
+  lines.push('```');
+  lines.push('');
+  lines.push('runner 每次运行都会覆盖写自己 `--out-dir` 下的 `results.json` 与 `DIVERGENCES-LIVE-REPORT.md`；所有总览表、总计段、交叉验证表与复现步骤均由 `core.mjs` 的 `renderMarkdownReport` 统一生成，因此用已有 `results.json` 与 `shim-inject-crosscheck.json` 离线渲染的结果与提交的 `DIVERGENCES-LIVE-REPORT.md` 逐字节一致（已由单测断言 0 行差异）。');
+  lines.push('');
+
+  lines.push('## 4. 未覆盖项、平台边界与诚实声明');
+  lines.push('');
+  UNCOVERED_BOUNDARY_NOTES.forEach((note, i) => lines.push(`${i + 1}. ${note}`));
+  lines.push('');
   return lines.join('\n');
 }
 
-function summarizeExternalForMarkdown(ext) {
+function summarizeExternalForMarkdown(ext, groupCode = '') {
   const out = [];
   if (!ext || typeof ext !== 'object') return out;
-  const arms = ext.arms || ext;
+  const arms = ext.arms || {};
   for (const armName of ['chrome', 'typora']) {
     const arm = arms[armName];
     if (!arm) continue;
@@ -642,48 +733,56 @@ function summarizeExternalForMarkdown(ext) {
     if (arm.pageProbe && arm.pageProbe.__typoraExternalProbeResult !== undefined) {
       out.push(`${armName} window.__typoraExternalProbe 返回：${fmtVal(arm.pageProbe.__typoraExternalProbeResult)}`);
     }
-    if (arm.sidecar) {
-      if (arm.sidecar.filterChain) {
+    if (arm.sidecar && armName === 'typora') {
+      if (arm.sidecar.filterChain && groupCode === 'A2') {
         const fc = arm.sidecar.filterChain;
-        out.push(`${armName} sidecar parseCssFilterChain：dropShadow=${fmtVal(fc.dropShadow)}，blur=${fmtVal(fc.blur)}`);
+        out.push(`typora sidecar parseCssFilterChain：dropShadow=${fmtVal(fc.dropShadow)}，blur=${fmtVal(fc.blur)}`);
       }
-      if (arm.sidecar.layoutKeys) {
-        out.push(`${armName} sidecar styleFor/styleSignature：${fmtVal(arm.sidecar.layoutKeys)}`);
+      if (arm.sidecar.layoutKeys && (groupCode === 'A6' || groupCode === 'A7')) {
+        out.push(`typora sidecar styleFor/styleSignature：${fmtVal(arm.sidecar.layoutKeys)}`);
       }
-      if (arm.sidecar.fontAtlas) {
-        out.push(`${armName} sidecar 字形图集缓存实测：${fmtVal(arm.sidecar.fontAtlas)}`);
+      if (arm.sidecar.fontAtlas && groupCode === 'A6') {
+        out.push(`typora sidecar 字形图集缓存实测：${fmtVal(arm.sidecar.fontAtlas)}`);
       }
-      if (arm.sidecar.templateStats) {
-        out.push(`${armName} sidecar kernel.getTemplateStats：${fmtVal(arm.sidecar.templateStats)}`);
+      if (arm.sidecar.templateStats && groupCode === 'A8') {
+        out.push(`typora sidecar kernel.getTemplateStats：${fmtVal(arm.sidecar.templateStats)}`);
       }
     }
-    if (arm.glCounts) out.push(`${armName} GL 计数（末次采样）：${fmtVal(arm.glCounts)}`);
+    if (armName === 'typora' && arm.glCounts) out.push(`typora GL 计数（末次采样）：${fmtVal(arm.glCounts)}`);
   }
-  if (ext.pixelDiff) out.push(`截图整图差异：changed=${ext.pixelDiff.changed}，ratio=${ext.pixelDiff.ratio}，maxChannelDelta=${ext.pixelDiff.maxChannelDelta}`);
+  if (ext.pixelDiff && (groupCode === 'A2' || groupCode === 'A7')) {
+    out.push(`截图整图差异：changed=${ext.pixelDiff.changed}，ratio=${ext.pixelDiff.ratio}，maxChannelDelta=${ext.pixelDiff.maxChannelDelta}`);
+  }
   if (ext.opacityGroupPixelComparison) {
     const op = ext.opacityGroupPixelComparison;
-    out.push(`页面 ${op && ext.opacityGroupPixelComparison ? 'opacityGroupCenter ROI' : ''} 实测均值 RGB：Chrome=${fmtVal(op.chromeMeanRgb)} vs typora=${fmtVal(op.typoMeanRgb)}（期望约 [121, 38, 58]）。`);
+    out.push(`页面 opacityGroupCenter ROI 实测均值 RGB：Chrome=${fmtVal(op.chromeMeanRgb)} vs typora=${fmtVal(op.typoMeanRgb)}（期望约 [121, 38, 58]）。`);
   }
-  if (ext.deckOpsSummary && ext._groupCode === 'A8') {
+  if (ext.deckOpsSummary && groupCode === 'A8') {
     out.push(`**A8 插桩旁证（临时副本计数，未改 typora 源）**：1-upsert 候选进入 tryLayoutDeltaEventFastPath=${ext.deckOpsSummary.fastPathCalls} 次，到达模板就绪门=${ext.deckOpsSummary.templateReadyCalls} 次，因模板未就绪返回=${ext.deckOpsSummary.templateNotReadyReturns} 次，实际命中快路径（非 null 返回）=${ext.deckOpsSummary.fastPathNonNullReturns} 次。`);
   }
-  if (ext.templateStatsSummary && !ext.templateStatsSummary.error) {
+  if (ext.templateStatsSummary && groupCode === 'A8' && !ext.templateStatsSummary.error) {
     const ts = ext.templateStatsSummary;
     out.push(`**A8 真实 wasm kernel 1-upsert Delta 旁证**：连续 12 次 upsertCount=1 的增量帧中，\`maxTemplateEntries=${ts.maxTemplateEntriesAcross12OneUpsertDeltas}\`、\`sumTemplateHits=${ts.sumTemplateHitsAcross12OneUpsertDeltas}\`、\`sumTemplateMisses=${ts.sumTemplateMissesAcross12OneUpsertDeltas}\`、wasm kernel 调用总次数=${ts.kernelCallsSum}（全部走通用 Delta 路径）。`);
   }
   if (ext.case04CdpInputComparison) {
     const c = ext.case04CdpInputComparison.chrome || {}, t = ext.case04CdpInputComparison.typo || {};
-    out.push(`**CDP 真实输入（Playwright/CDP 协议派发，非合成 Event）对照**：右键点击 \`#live-ctx-pad\`：Chrome contextmenu count=${c.contextMenuProbe?.count} (button=${c.contextMenuProbe?.button}, defaultPrevented=${c.contextMenuProbe?.defaultPrevented}) vs typora count=${t.contextMenuProbe?.count}；双指同时按下触摸 \`#live-touch-pad\`：Chrome pointerType=${fmtVal([...new Set((c.touchProbe?.events || []).map((e) => e.pointerType))])}、pointerId 序列=${fmtVal((c.touchProbe?.events || []).filter((e) => e.type === 'pointerdown').map((e) => e.pointerId))}、maxActive=${c.touchProbe?.maxActive}、stopImmediatePropagation 类型=${fmtVal([...new Set((c.touchProbe?.events || []).map((e) => e.stopImmType))])}；typora pointerType=${fmtVal([...new Set((t.touchProbe?.events || []).map((e) => e.pointerType))])}、pointerId=${fmtVal((t.touchProbe?.events || []).filter((e) => e.type === 'pointerdown').map((e) => e.pointerId))}、maxActive=${t.touchProbe?.maxActive}、stopImmediatePropagation 类型=${fmtVal([...new Set((t.touchProbe?.events || []).map((e) => e.stopImmType))])}。`);
+    const ptC = fmtVal([...new Set((c.touchProbe?.events || []).map((e) => e.pointerType))]);
+    const idC = fmtVal((c.touchProbe?.events || []).filter((e) => e.type === 'pointerdown').map((e) => e.pointerId));
+    const siC = fmtVal([...new Set((c.touchProbe?.events || []).map((e) => e.stopImmType))]);
+    const ptT = fmtVal([...new Set((t.touchProbe?.events || []).map((e) => e.pointerType))]);
+    const idT = fmtVal((t.touchProbe?.events || []).filter((e) => e.type === 'pointerdown').map((e) => e.pointerId));
+    const siT = fmtVal([...new Set((t.touchProbe?.events || []).map((e) => e.stopImmType))]);
+    out.push(`**CDP 真实输入（Playwright/CDP 协议派发，非合成 Event）对照**：右键点击 \`#live-ctx-pad\`：Chrome contextmenu count=${c.contextMenuProbe?.count} (button=${c.contextMenuProbe?.button}, defaultPrevented=${c.contextMenuProbe?.defaultPrevented}) vs typora count=${t.contextMenuProbe?.count}；双指同时按下触摸 \`#live-touch-pad\`：Chrome pointerType=${ptC}、pointerId 序列=${idC}、maxActive=${c.touchProbe?.maxActive}、stopImmediatePropagation 类型=${siC}；typora pointerType=${ptT}、pointerId=${idT}、maxActive=${t.touchProbe?.maxActive}、stopImmediatePropagation 类型=${siT}。`);
   }
-  if (ext.fontAtlasSummary) {
+  if (ext.fontAtlasSummary && groupCode === 'A6') {
     const fa = ext.fontAtlasSummary;
     out.push(`**A6.1 字体晚到图集缓存旁证（真实 FontFace A→同 family B 切换，字体串不变）**：宿主真实字宽 ${fa.hostWidthWithFontA} → ${fa.hostWidthWithFontB}（确实变化=${fa.hostFontActuallyChanged}），glyphs.js 图集 measure 返回 ${fa.atlasWidthBeforeSwap} → ${fa.atlasWidthAfterFontSwapBeforeReset}（换字体后陈旧=${fa.widthCacheStaleAfterFontSwap}），调用 atlas.reset() 后仍为 ${fa.atlasWidthAfterReset}（reset 后仍陈旧=${fa.widthCacheStaleEvenAfterAtlasReset}），metricCache 引用未清=${fa.metricCacheSameObjectAfterReset}。`);
   }
-  if (ext.layoutKeysSummary) {
+  if (ext.layoutKeysSummary && (groupCode === 'A6' || groupCode === 'A7')) {
     const lk = ext.layoutKeysSummary;
     out.push(`**A6.2/A7.4 布局请求键表旁证**：styleFor 含 wordSpacing=${fmtVal(lk.wordSpacingInStyleFor)}、fontStretch=${fmtVal(lk.fontStretchInStyleFor)}、opacity=${lk.opacityInStyleFor}、zIndex=${lk.zIndexInStyleFor}；仅改 opacity/zIndex 时 styleSignature 变化=${lk.styleSigChangesOnOpacityOrZIndexOnly}。`);
   }
-  if (ext.filterChainSummary) {
+  if (ext.filterChainSummary && groupCode === 'A2') {
     const fc = ext.filterChainSummary;
     out.push(`**A2 parseCssFilterChain 旁证**：纯 drop-shadow → active=${fc.dropShadow?.active} unsupported=${fmtVal(fc.dropShadow?.unsupported)}；纯 blur → active=${fc.blur?.active} unsupported=${fmtVal(fc.blur?.unsupported)}；混合 drop-shadow+grayscale → active=${fc.mixed?.active} unsupported=${fmtVal(fc.mixed?.unsupported)}。`);
   }
@@ -692,31 +791,6 @@ function summarizeExternalForMarkdown(ext) {
   }
   if (ext.attributeExternalComparison) {
     out.push(`外部同值属性/图像赋值探针：Chrome=${fmtVal(ext.attributeExternalComparison.chrome)}；typora=${fmtVal(ext.attributeExternalComparison.typo)}`);
-  }
-  if (ext.independent) {
-    const ind = ext.independent;
-    if (ind.summary) out.push(`**独立固定场景外部探针（新页面内现场构造标准 DOM 场景，不改页内 checks）**：共 ${ind.summary.total} 条，Chrome 通过 ${ind.summary.chromePassed}/${ind.summary.chromeTotal}，typora 通过 ${ind.summary.typoPassed}/${ind.summary.typoTotal}，confirmedDivergence=${ind.summary.confirmed}，fixtureInvalidOrBothDiff=${ind.summary.fixtureInvalidOrBothDiff}。`);
-    for (const c of (ind.comparison || [])) {
-      const tag = c.divergenceConfirmed ? 'CONFIRMED' : (c.fixtureInvalidOrBothDiff ? 'INVALID-OR-BOTH' : 'PASS-BOTH');
-      out.push(`  - [${tag}] \`${c.id}\`：Chrome ${c.chromeNative.pass} (${fmtVal(c.chromeNative.actual)}) vs typora ${c.typora.pass} (${fmtVal(c.typo && c.typora.actual)})`);
-    }
-    const ce = ind.chrome && ind.chrome.extra, te = ind.typora && ind.typora.extra;
-    if (ce && ce.filterPixels && te && te.filterPixels) {
-      out.push(`  - **A2 独立纯白底 filter 像素探针**：投影带 ROI 暗像素 Chrome=${ce.filterPixels.shadowBandStats && ce.filterPixels.shadowBandStats.darkPixelCount} vs typora=${te.filterPixels.shadowBandStats && te.filterPixels.shadowBandStats.darkPixelCount}；blur 边缘带非背景像素 Chrome=${ce.filterPixels.blurEdgeBandStats && ce.filterPixels.blurEdgeBandStats.nonWhitePixelCount} vs typora=${te.filterPixels.blurEdgeBandStats && te.filterPixels.blurEdgeBandStats.nonWhitePixelCount}。`);
-    }
-    if (ce && ce.alphaGroupPixel && te && te.alphaGroupPixel) {
-      out.push(`  - **A7.3 独立 opacity=0.5 组内 rgba(255,0,0,0.8) 像素探针**：中心 17×17 均值 RGB Chrome=${fmtVal(ce.alphaGroupPixel.mean17x17AroundCenter)} vs typora=${fmtVal(te.alphaGroupPixel.mean17x17AroundCenter)}。`);
-    }
-    if (te && te.buildRunRunSpy) {
-      const cr = te.buildRunRunSpy;
-      const caps = (cr.afterRebuild && cr.afterRebuild.captures) || [];
-      const vp = (cr.marginGeo && cr.marginGeo.viewport) || {};
-      const maxAreaRatio = caps.reduce((m, c) => {
-        if (!Array.isArray(c.region) || c.region.length < 4) return m;
-        return Math.max(m, (c.region[2] * c.region[3]) / ((vp.width || 800) * (vp.height || 700)));
-      }, 0);
-      out.push(`  - **A7.1/A7.2 运行时 renderer.captureLayer 拦截（共 ${caps.length} 次 capture）**：视口 ${vp.width || '?'}×${vp.height || '?'}，最大段纹理区域/视口面积比=${Math.round(maxAreaRatio * 1000) / 1000}，区域样本=${fmtVal(caps.slice(0, 6).map((c) => ({ region: c.region, reuse: c.reuseProvided })))}；GL 纹理创建总数=${(cr.afterRebuild.glCounts && cr.afterRebuild.glCounts.createTexture) ?? 'n/a'}，blit 次数=${(cr.afterRebuild.glCounts && cr.afterRebuild.glCounts.blitFramebuffer) ?? 'n/a'}（全视口 blit=${(cr.afterRebuild.glCounts && cr.afterRebuild.glCounts.blitFullViewport) ?? 'n/a'}）。`);
-    }
   }
   return out;
 }

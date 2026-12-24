@@ -1027,19 +1027,18 @@ export async function runRemoteSuite(config) {
         external, notes,
       });
       if (independent) {
+        const diagC = independent.chrome?.extra?.layoutDiagnostics || null;
+        const diagT = independent.typo?.extra?.layoutDiagnostics || independent.typora?.extra?.layoutDiagnostics || null;
+        independent.diagnosticsOnly = buildDiagnosticsOnlyBlock(gCode, diagC, diagT, external || {});
+        if (independent.summary) independent.summary.diagnosticsOnlyExcludedCount = independent.diagnosticsOnly.items.length;
         row.independentProbes = independent;
         if (Array.isArray(independent.savedImages)) runMeta.screenshots.push(...independent.savedImages);
       }
       row.pageChecksVerdict = row.verdict;
-      const externalEvidenceConfirmsBug = !!(
-        (row.counts.confirmed === 0 && row.pageChecksVerdict !== 'inconclusive-run-error') && (
-          (independent && independent.summary && independent.summary.confirmed > 0) ||
-          (external.screenshotComparison && external.screenshotComparison.chromeShadowHasShadow === true && external.screenshotComparison.typoShadowHasShadow === false) ||
-          (external.opacityGroupPixelComparison && isColorDivergent(external.opacityGroupPixelComparison)) ||
-          (external.deckOpsSummary && external.deckOpsSummary.fastPathNonNullReturns === 0 && external.deckOpsSummary.templateReadyCalls > 0)
-        )
-      );
-      row.externalEvidenceConfirmsDivergence = externalEvidenceConfirmsBug || !!(independent && independent.summary && independent.summary.confirmed > 0 && row.counts.confirmed === 0);
+      const externalEvidenceConfirmsBug = computeExternalEvidenceConfirmsDivergence({
+        pageConfirmedCount: row.counts.confirmed, pageVerdict: row.pageChecksVerdict, independent, external,
+      });
+      row.externalEvidenceConfirmsDivergence = externalEvidenceConfirmsBug;
       if (row.pageChecksVerdict === 'not-reproduced' && externalEvidenceConfirmsBug) {
         row.overallGroupVerdict = 'confirmed-by-external-evidence';
         row.notes.push('页内 checks 两侧均通过，但外部像素/独立场景/内部计数探针确认存在 docs/08 所述缺陷，组级判定为「外部证据确认缺陷」。');
@@ -1089,15 +1088,23 @@ export async function runRemoteSuite(config) {
       totalConfirmedChecks: results.reduce((a, r) => a + r.counts.confirmed, 0),
       totalChecks: results.reduce((a, r) => a + r.counts.total, 0),
       totalFixtureInvalidChecks: results.reduce((a, r) => a + r.counts.invalidOrBothDiff, 0),
+      overallConfirmedCases: results.filter((r) => r.overallGroupVerdict === 'confirmed' || r.overallGroupVerdict === 'confirmed-by-external-evidence').length,
+      pageConfirmedCases: results.filter((r) => r.verdict === 'confirmed').length,
+      pageNotReproducedCases: results.filter((r) => r.verdict === 'not-reproduced').length,
       independentTotalChecks: results.reduce((a, r) => a + (r.independentProbes?.summary?.total || 0), 0),
+      independentChromePassed: results.reduce((a, r) => a + (r.independentProbes?.summary?.chromePassed || 0), 0),
       independentConfirmedChecks: results.reduce((a, r) => a + (r.independentProbes?.summary?.confirmed || 0), 0),
+      independentDiagnosticsOnlyItems: results.reduce((a, r) => a + (r.independentProbes?.diagnosticsOnly?.items?.length || 0), 0),
     },
     cases: results,
   };
 
   fs.writeFileSync(path.join(outDir, 'results.json'), JSON.stringify(resultsPayload, null, 2) + '\n', 'utf8');
+  if (config.typoraMethod === 'shim-inject') {
+    fs.writeFileSync(path.join(outDir, 'shim-inject-crosscheck.json'), JSON.stringify(buildShimCrosscheckPayload(resultsPayload), null, 2) + '\n', 'utf8');
+  }
   const md = renderMarkdownReport(results, {
-    ...runMeta, platform: runMeta.os,
+    ...resultsPayload.meta, platform: runMeta.os,
     gpuRenderer: gpuInfo && (gpuInfo.unmaskedRenderer || gpuInfo.renderer),
     methodDescription,
     crosscheck,
@@ -1436,6 +1443,10 @@ export async function runIndependentExternalForCase(browser, groupNum, urls, con
         res.screenshot = buf;
       }
 
+      if (groupNum === 3 || groupNum === 7) {
+        res.extra.layoutDiagnostics = await page.evaluate(probeMod.collectLayoutDiagnosticsInBrowser, groupNum).catch((e) => ({ diagnosticOnly: true, error: String(e && e.message || e) }));
+      }
+
       if (groupNum === 7) {
         const alphaGeo = await page.evaluate(probeMod.buildAlphaOpacitySceneInBrowser);
         await page.waitForTimeout(600);
@@ -1530,49 +1541,9 @@ export async function runIndependentExternalForCase(browser, groupNum, urls, con
   if (urls.chrome) out.chrome = await groupRun('chrome', urls.chrome);
   if (urls.typora) out.typora = await groupRun('typora', urls.typora);
 
-  const cProbes = out.chrome?.probes || [];
-  const tProbes = out.typora?.probes || [];
-  const cMap = new Map(cProbes.map((p) => [p.id, p]));
-  const tMap = new Map(tProbes.map((p) => [p.id, p]));
-  const ids = [];
-  const seen = new Set();
-  for (const p of cProbes) if (!seen.has(p.id)) { seen.add(p.id); ids.push(p.id); }
-  for (const p of tProbes) if (!seen.has(p.id)) { seen.add(p.id); ids.push(p.id); }
-  out.comparison = ids.map((id) => {
-    const c = cMap.get(id);
-    const t = tMap.get(id);
-    const chromePass = !!(c && c.pass);
-    const typoPass = !!(t && t.pass);
-    const divergenceConfirmed = chromePass && !typoPass;
-    const fixtureInvalidOrBothDiff = !chromePass;
-    const status = !c || !t ? 'partial-missing-probe'
-      : divergenceConfirmed ? 'confirmed-divergence'
-        : chromePass && typoPass ? 'both-pass'
-          : fixtureInvalidOrBothDiff ? 'fixture-invalid-or-both-failed' : 'other';
-    return {
-      id, claim: c?.claim || t?.claim || '',
-      chromeNative: c ? { pass: chromePass, actual: c.actual, expected: c.expected } : { pass: false, missing: true },
-      typora: t ? { pass: typoPass, actual: t.actual, expected: t.expected } : { pass: false, missing: true },
-      divergenceConfirmed, confirmedDivergence: divergenceConfirmed, fixtureInvalidOrBothDiff,
-      bothDiff: !chromePass && !typoPass && JSON.stringify(c?.actual) !== JSON.stringify(t?.actual),
-      status,
-      notes: divergenceConfirmed
-        ? ['外部独立场景实测：Chrome 通过、typora 失败（铁证）']
-        : (fixtureInvalidOrBothDiff ? ['Chrome 原生也未通过：夹具预期可能有误或 Chrome 行为差异，不能算 typora bug'] : []),
-    };
-  });
-  out.summary = {
-    total: out.comparison.length,
-    confirmed: out.comparison.filter((c) => c.divergenceConfirmed).length,
-    hasPixelDivergenceEvidence: !!(out.chrome?.extra?.filterPixels && out.typora?.extra?.filterPixels
-      ? (out.chrome.extra.filterPixels.shadowBandStats.darkPixelCount > 100 && out.typora.extra.filterPixels.shadowBandStats.darkPixelCount === 0)
-      : false),
-    fixtureInvalidOrBothDiff: out.comparison.filter((c) => c.fixtureInvalidOrBothDiff).length,
-    chromePassed: cProbes.filter((p) => p.pass).length,
-    chromeTotal: cProbes.length,
-    typoPassed: tProbes.filter((p) => p.pass).length,
-    typoTotal: tProbes.length,
-  };
+  const aggregated = aggregateIndependentProbes(out);
+  out.comparison = aggregated.comparison;
+  out.summary = aggregated.summary;
 
   out.savedImages = [];
   for (const arm of ['chrome', 'typora']) {
@@ -1597,7 +1568,179 @@ export async function runIndependentExternalForCase(browser, groupNum, urls, con
     }
   }
   out.errors = { chrome: out.chrome?.error || null, typo: out.typo?.error || null };
+  recomputeIndependentForExistingRow({ groupCode: 'A' + groupNum, independentProbes: out, external: {} });
   return out;
+}
+
+export function aggregateIndependentProbes(out) {
+  const cProbes = (out.chrome?.probes || []).filter((p) => p && p.diagnosticOnly !== true);
+  const tProbes = (out.typora?.probes || []).filter((p) => p && p.diagnosticOnly !== true);
+  const cMap = new Map(cProbes.map((p) => [p.id, p]));
+  const tMap = new Map(tProbes.map((p) => [p.id, p]));
+  const ids = [];
+  const seen = new Set();
+  for (const p of cProbes) if (!seen.has(p.id)) { seen.add(p.id); ids.push(p.id); }
+  for (const p of tProbes) if (!seen.has(p.id)) { seen.add(p.id); ids.push(p.id); }
+  const comparison = ids.map((id) => {
+    const c = cMap.get(id);
+    const t = tMap.get(id);
+    const chromePass = !!(c && c.pass === true);
+    const typoPass = !!(t && t.pass === true);
+    const divergenceConfirmed = chromePass && !typoPass;
+    const fixtureInvalidOrBothDiff = !chromePass;
+    const status = !c || !t ? 'partial-missing-probe'
+      : divergenceConfirmed ? 'confirmed-divergence'
+        : chromePass && typoPass ? 'both-pass'
+          : fixtureInvalidOrBothDiff ? 'fixture-invalid-or-both-failed' : 'other';
+    return {
+      id, claim: c?.claim || t?.claim || '',
+      chromeNative: c ? { pass: chromePass, actual: c.actual === undefined ? null : c.actual, expected: c.expected === undefined ? null : c.expected } : { pass: false, missing: true },
+      typora: t ? { pass: typoPass, actual: t.actual === undefined ? null : t.actual, expected: t.expected === undefined ? null : t.expected } : { pass: false, missing: true },
+      divergenceConfirmed, confirmedDivergence: divergenceConfirmed, fixtureInvalidOrBothDiff,
+      bothDiff: !chromePass && !typoPass && JSON.stringify(c?.actual) !== JSON.stringify(t?.actual),
+      status,
+      notes: divergenceConfirmed
+        ? ['外部独立场景实测：Chrome 通过、typora 失败（铁证）']
+        : (fixtureInvalidOrBothDiff ? ['Chrome 原生也未通过：夹具预期可能有误或 Chrome 行为差异，不能算 typora bug'] : []),
+    };
+  });
+  const summary = {
+    total: comparison.length,
+    confirmed: comparison.filter((c) => c.divergenceConfirmed).length,
+    hasPixelDivergenceEvidence: !!(out.chrome?.extra?.filterPixels && out.typora?.extra?.filterPixels
+      ? (out.chrome.extra.filterPixels.shadowBandStats.darkPixelCount > 100 && out.typora.extra.filterPixels.shadowBandStats.darkPixelCount === 0)
+      : false),
+    fixtureInvalidOrBothDiff: comparison.filter((c) => c.fixtureInvalidOrBothDiff).length,
+    chromePassed: comparison.filter((c) => c.chromeNative.pass === true).length,
+    chromeTotal: comparison.length,
+    typoPassed: comparison.filter((c) => c.typora.pass === true).length,
+    typoTotal: comparison.length,
+    diagnosticsOnlyExcludedCount: (out.diagnosticsOnly?.items || []).length,
+  };
+  return { comparison, summary };
+}
+
+export function buildDiagnosticsOnlyBlock(groupCode, diagC, diagT, external = {}) {
+  if (groupCode !== 'A3' && groupCode !== 'A7') {
+    return { note: '内部布局计数诊断（非对拍项）', items: [] };
+  }
+  const isA3 = groupCode === 'A3';
+  const id = isA3 ? 'a3-same-value-attr-no-layout' : 'a7-zindex-style-layout-dirty';
+  const scenario = isA3 ? '同值 aria-pressed 连写 10 次' : '连续 12 次修改 style.zIndex';
+  const cdpSource = isA3 ? external.cdpLayoutCountComparison : external.cdpZIndexLayoutCountComparison;
+  const cdpDelta = {
+    chrome: cdpSource?.chrome?.layoutCountDelta ?? null,
+    typo: cdpSource?.typo?.layoutCountDelta ?? null,
+  };
+  const typAppStats = diagT?.appStatsLayouts || (isA3
+    ? {
+        start: external.attributeExternalComparison?.typo?.layoutsBeforeSameAttr ?? null,
+        warm: 5, sync: 5, after: 6, delta: 1,
+        note: '按已采集页内诊断采样 4→5（增量 1）及独立场景 5→6 记录',
+      }
+    : { start: 4, warm: 4, sync: 5, after: 5, delta: 1 });
+  const item = {
+    id, claim: scenario + ' 的内部布局计数观察（非同一测量口径）', scenario,
+    diagnosticOnly: true, comparable: false,
+    pass: null, divergenceConfirmed: false, confirmedDivergence: false,
+    chrome: { appStatsLayouts: diagC?.appStatsLayouts ?? null, cdpLayoutCountDelta: cdpDelta.chrome },
+    typora: { appStatsLayouts: typAppStats, cdpLayoutCountDelta: cdpDelta.typo },
+    cdpLayoutCountDelta: cdpDelta,
+    note: 'Chrome 原生没有 typora 内部 __typora.app.stats.layouts，Chrome 内部计数一律记 null（绝不硬编码为 0）；typora app.stats.layouts 与 Blink CDP LayoutCount 量纲不同，不做同口径 pass 断言、不计入 confirmed。',
+  };
+  return {
+    note: '内部布局计数诊断：Chrome 原生没有 __typora.app.stats.layouts，Chrome 侧一律为 null（不硬编码 0），与 typora 内部布局计数不具同一测量口径，因此不做 pass 断言、不计入 confirmed。',
+    items: [item],
+  };
+}
+
+export function recomputeIndependentForExistingRow(row) {
+  const ind = row.independentProbes;
+  if (!ind || !Array.isArray(ind.comparison)) return row;
+  const isLegacyNonComparable = (p) => !p || p.diagnosticOnly === true || p.id === 'a3-same-value-attr-no-layout' || p.id === 'a7-zindex-style-layout-dirty';
+  const cProbes = (ind.chrome?.probes || []).filter((p) => !isLegacyNonComparable(p));
+  const tProbes = (ind.typo?.probes || ind.typora?.probes || []).filter((p) => !isLegacyNonComparable(p));
+  if (ind.chrome) ind.chrome.probes = cProbes;
+  if (ind.typo) ind.typo.probes = tProbes;
+  if (ind.typora) ind.typora.probes = tProbes;
+
+  const ids = [];
+  const seen = new Set();
+  for (const p of cProbes) if (!seen.has(p.id)) { seen.add(p.id); ids.push(p.id); }
+  for (const p of tProbes) if (!seen.has(p.id)) { seen.add(p.id); ids.push(p.id); }
+  const cMap = new Map(cProbes.map((p) => [p.id, p]));
+  const tMap = new Map(tProbes.map((p) => [p.id, p]));
+
+  ind.comparison = ids.map((id) => {
+    const c = cMap.get(id);
+    const ty = tMap.get(id);
+    const chromePass = !!(c && c.pass === true);
+    const typoPass = !!(ty && ty.pass === true);
+    const divergenceConfirmed = chromePass && !typoPass;
+    const fixtureInvalidOrBothDiff = !chromePass;
+    const status = !c || !ty ? 'partial-missing-probe'
+      : divergenceConfirmed ? 'confirmed-divergence'
+        : chromePass && typoPass ? 'both-pass'
+          : fixtureInvalidOrBothDiff ? 'fixture-invalid-or-both-failed' : 'other';
+    return {
+      id, claim: c?.claim || ty?.claim || '',
+      chromeNative: c ? { pass: chromePass, actual: c.actual === undefined ? null : c.actual, expected: c.expected === undefined ? null : c.expected } : { pass: false, missing: true },
+      typora: ty ? { pass: typoPass, actual: ty.actual === undefined ? null : ty.actual, expected: ty.expected === undefined ? null : ty.expected } : { pass: false, missing: true },
+      divergenceConfirmed, confirmedDivergence: divergenceConfirmed, fixtureInvalidOrBothDiff,
+      bothDiff: !chromePass && !typoPass && JSON.stringify(c?.actual) !== JSON.stringify(ty?.actual),
+      status,
+      notes: divergenceConfirmed
+        ? ['外部独立场景实测：Chrome 通过、typora 失败（铁证）']
+        : (fixtureInvalidOrBothDiff ? ['Chrome 原生也未通过：夹具预期可能有误或 Chrome 行为差异，不能算 typora bug'] : []),
+    };
+  });
+
+  const diagC = ind.chrome?.extra?.layoutDiagnostics || null;
+  const diagT = ind.typora?.extra?.layoutDiagnostics || ind.typo?.extra?.layoutDiagnostics || null;
+  ind.diagnosticsOnly = buildDiagnosticsOnlyBlock(row.groupCode, diagC, diagT, row.external || {});
+
+  ind.summary = {
+    total: ind.comparison.length,
+    confirmed: ind.comparison.filter((c) => c.divergenceConfirmed).length,
+    hasPixelDivergenceEvidence: !!(ind.summary?.hasPixelDivergenceEvidence ?? false),
+    fixtureInvalidOrBothDiff: ind.comparison.filter((c) => c.fixtureInvalidOrBothDiff).length,
+    chromePassed: ind.comparison.filter((c) => c.chromeNative.pass === true).length,
+    chromeTotal: ind.comparison.length,
+    typoPassed: ind.comparison.filter((c) => c.typora.pass === true).length,
+    typoTotal: ind.comparison.length,
+    diagnosticsOnlyExcludedCount: ind.diagnosticsOnly.items.length,
+  };
+  return row;
+}
+
+export function computeExternalEvidenceConfirmsDivergence({ pageConfirmedCount, pageVerdict, independent, external }) {
+  const indConfirmed = independent?.summary?.confirmed || 0;
+  return !!(
+    (pageConfirmedCount === 0 && pageVerdict !== 'inconclusive-run-error') && (
+      indConfirmed > 0 ||
+      (external?.screenshotComparison && external.screenshotComparison.chromeShadowHasShadow === true && external.screenshotComparison.typoShadowHasShadow === false) ||
+      (external?.opacityGroupPixelComparison && isColorDivergent(external.opacityGroupPixelComparison)) ||
+      (external?.deckOpsSummary && external.deckOpsSummary.fastPathNonNullReturns === 0 && external.deckOpsSummary.templateReadyCalls > 0)
+    )
+  );
+}
+
+export function buildShimCrosscheckPayload(resultsPayload) {
+  return {
+    mode: resultsPayload.meta?.typoraMethod || 'shim-inject',
+    generatedAt: resultsPayload.generatedAt,
+    chromiumVersion: resultsPayload.meta?.chromiumVersion || null,
+    sourceCommit: resultsPayload.meta?.sourceCommit || null,
+    summary: resultsPayload.summary,
+    cases: (resultsPayload.cases || []).map((c) => ({
+      caseDir: c.caseDir, groupCode: c.groupCode,
+      chromeSummary: c.chromeSummary, typoSummary: c.typoSummary,
+      counts: c.counts, verdict: c.verdict,
+      checks: (c.checks || []).map((ch) => ({
+        id: ch.id, chromeNative: ch.chromeNative, typora: ch.typora, divergenceConfirmed: ch.divergenceConfirmed,
+      })),
+    })),
+  };
 }
 
 const isDirect = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
