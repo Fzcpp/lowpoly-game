@@ -81,6 +81,7 @@
 - **免密 SSH 别名**：本机 `~/.ssh/config` 已配置别名 `audit-tencent`（`HostName 192.144.189.93`、`User ubuntu`、`IdentityFile ~/.ssh/audit_tencent_ed25519`、`IdentitiesOnly yes`），直接执行 `ssh audit-tencent` 即可免密登录，不需要也不允许在命令中传递登录密码。
 - **系统与资源**：Ubuntu 24.04 LTS（24.04.4 LTS），4 vCPU、7.5GiB 内存（按 4 核 8G 预算控制负载）。
 - **Node 与 Playwright 位置**：Node 22.14.0 安装在 `/usr/local`（可执行文件 `/usr/local/bin/node`）；服务器上同时可能存在系统包自带的 Node，执行前先用 `/usr/local/bin/node -v` 或确认 PATH 核对版本。Playwright/Chromium 工具安装在 `/opt/audit-runner-tools`（运行浏览器脚本时按任务说明引用该目录下的依赖与浏览器，不要默认全局已装）。
+- **Playwright 与 Chromium 已验证路径**：远端 Playwright 安装目录为 `/opt/audit-runner-tools/node_modules/playwright`，Chromium 二进制路径通过环境变量 `PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright` 解析（Chromium 140 已实测可启动并渲染中文）；运行浏览器脚本时带上该环境变量并引用上述 `node_modules/playwright`。
 
 ### 5A.2 凭据红线
 
@@ -94,6 +95,7 @@
 - **Rust `layout-kernel` wasm 编译 / 重编一致性验证**：在 Linux 环境用 `wasm32-unknown-unknown` target 编译内核，对照重编产物与仓库提交 wasm 的一致性（哈希或导出行为）。
 - **与 Windows 对照的环境无关性判定**：同一 commit / 快照在 Linux 与 Windows 双端跑同一组门，区分代码逻辑缺陷与平台、换行、字体差异。
 - **授权边界**：§5.1 的分阶段浏览器权限同样适用于远端——任务单未明确授权浏览器门时，在 `audit-tencent` 上只跑纯 Node 测试与编译校验，不擅自启动 Playwright/Chromium。
+- **远端浏览器门与本机锁/槽隔离**：远端 `audit-tencent` 上的浏览器门在服务器本地独立执行，**不占本机主根 `.team/slots/` 槽位、不占用本机 Chrome 计时资源**；禁止在本机 `.team/` 下创建、改名或释放任何冒充远端运行的 `chrome.lock` 或槽文件（也不得在远端目录造无效的本机锁文件）；若同一任务需在本机同时跑 Chrome 对拍，本机部分仍严格按 §5.2–5.4 申请 slot / `chrome.lock`。
 
 ### 5A.4 共享资源与操作纪律
 
