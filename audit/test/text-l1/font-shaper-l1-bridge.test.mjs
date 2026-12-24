@@ -53,9 +53,7 @@ test('letterSpacing consistency between penRun, advanceProvider, and measureRun'
         const pen = penRun({
           text,
           fontKeyId: 4,
-          advancesRef: provider,
-          advanceResolverArg: 'fontKeyId_cp',
-          kerningResolver: (fontKeyId, left, right) => provider.getKerning(fontKeyId, left, right),
+          ...provider.penRunSpec,
           letterSpacing,
           whiteSpace: 'nowrap',
           fixedWidth: 200,
@@ -90,15 +88,13 @@ test('M20 whole-text advanceProvider and M26 char-advance bridge both return NaN
     const charAdvanceBridge = createTextAdvanceProvider({
       fontKeyId: 5,
       fontSizePx: 16,
-      advanceProvider: provider,
-      advanceResolverArg: 'fontKeyId_cp',
-      kerningResolver: (fk, left, right) => provider.getKerning(fk, left, right),
+      ...provider.penRunSpec,
       fixedWidth: 160,
       intrinsicWidthIsolation: true,
       whiteSpace: 'nowrap',
     });
     assert.ok(Number.isFinite(charAdvanceBridge('2026', {})));
-    const missingSlot = measureSlotText({ fontKeyId: 12345, fontSizePx: 16, advanceProvider: provider, advanceResolverArg: 'fontKeyId_cp', fixedWidth: 160, intrinsicWidthIsolation: true, whiteSpace: 'nowrap' }, '2026');
+    const missingSlot = measureSlotText({ fontKeyId: 12345, fontSizePx: 16, advancesRef: provider.advancesRef, advanceResolverArg: 'fontKeyId_cp', kerningResolver: provider.kerningResolver, fixedWidth: 160, intrinsicWidthIsolation: true, whiteSpace: 'nowrap' }, '2026');
     assert.equal(missingSlot.tier, 2);
     assert.equal(missingSlot.reason, 'advance-missing');
     assert.equal(missingSlot.usedMeasureText, false);

@@ -74,8 +74,11 @@ function parseLineHeightPx(value, fontSizePx, naturalLineHeightPx) {
     return { lineBoxHeight: naturalLineHeightPx, isExplicit: false };
   }
   if (typeof value === 'number') {
-    if (Number.isFinite(value) && value >= 0) return { lineBoxHeight: value, isExplicit: true };
-    return { lineBoxHeight: naturalLineHeightPx, isExplicit: false };
+    if (!Number.isFinite(value) || value < 0) return { lineBoxHeight: naturalLineHeightPx, isExplicit: false };
+    // CSS / audit kernel line_height_kind rule: unitless numbers in (0, 4) are multipliers of fontSizePx,
+    // values >= 4 (and explicit 0) are absolute px.
+    if (value > 0 && value < 4) return { lineBoxHeight: value * fontSizePx, isExplicit: true };
+    return { lineBoxHeight: value, isExplicit: true };
   }
   if (typeof value === 'string') {
     const s = value.trim().toLowerCase();
@@ -294,7 +297,7 @@ function createBridgeCore(initialArg, maybeOptions) {
       kernPxForFontKeyId: (fk, left, right, boundSize, respect) => baseCore.kernPxForFontKeyId(fk, left, right, boundSize, respect),
       getFaceMeta: (entry, fi) => baseCore.getFaceMeta(entry, fi),
       hasGlyphInEntry: (entry, cp, fi) => baseCore.hasGlyphInEntry(entry, cp, fi),
-      dispose: () => baseCore.dispose(),
+      dispose: () => {},
     };
   } else if (isBridgeProvider(initialArg)) {
     options = { ...(initialArg._coreOptions || {}), ...(maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {}) };
@@ -852,6 +855,9 @@ function createStandaloneCore(options, primaryShaper) {
     return value;
   }
 
+  // Per-char kerning (kerningResolver/getKerning/kernPxForFontKeyId) is keyed by fontKeyId and always uses the
+  // kern table of entry's registered faceIndex. For TTC cross-face faceIndex overrides, use whole-text
+  // measureRun/buildTextBundle with fontSpec.faceIndex, which computes kern from the target face.
   function kernPxForFontKeyId(fontKeyId, left, right, boundSizePx, respectKerningSwitch = true) {
     const l = normalizeCodePoint(left);
     const r = normalizeCodePoint(right);
@@ -1319,7 +1325,9 @@ function attachCommonMethods(target, core, boundOpts = {}) {
     unitsPerEm: e.unitsPerEm,
     fontHash: e.fontHash,
   }));
-  target.dispose = () => core.dispose();
+  const isDerivedView = boundOpts._isDerivedView === true || boundOpts._isForFontSizeView === true;
+  // Only the root provider owns and disposes the shared core; derived views (forFontSize) never tear it down.
+  target.dispose = () => { if (!isDerivedView) core.dispose(); };
 
   Object.defineProperty(target, 'defaultFontKeyId', { get: () => core.defaultFontKeyId, enumerable: true });
   Object.defineProperty(target, 'fontSizePx', { get: () => (hasBoundSize ? boundSizePx : core.defaultFontSizePx), enumerable: true });
@@ -1353,12 +1361,32 @@ function attachCommonMethods(target, core, boundOpts = {}) {
     return core.kernPxForFontKeyId(a, b, c, boundSizePx, true);
   };
 
-  target.kern = function kern(a, b, c) {
+  // kern follows the length-2 (left, right) convention of M72 FontShaper and M53 resolveKernDelta.
+  // Use getKernForFont(fontKeyId, left, right) or kerningResolver(fontKeyId, left, right) for explicit fontKeyId.
+  target.kern = function kern(left, right) {
     if (!defaultIncludeKerning) return 0;
-    if (c === undefined) {
-      return core.kernPxForFontKeyId(defaultFontKeyIdRef(), a, b, boundSizePx, true);
+    return core.kernPxForFontKeyId(defaultFontKeyIdRef(), left, right, boundSizePx, true);
+  };
+
+  // Per-char advance provider for penRun advancesRef: returns base advances when kerning is disabled or a
+  // real prevCodePoint is supplied. When kerning is enabled and penRun calls (fk, cp, -1) without a kernLookup
+  // (bare callable advancesRef/advanceProvider), returning undefined forces advance-missing -> tier 2 (L2)
+  // instead of silently emitting an un-kerned L1 width. Use provider.advancesRef, ...provider.toAdvanceResolver(),
+  // provider.toPenRunSpec() or provider.penRunSpec for kern-aware L1.
+  const perCharAdvanceResolver = function resolvePerCharAdvance(fontKeyId, codePoint, prevCodePoint) {
+    const prev = normalizeCodePoint(prevCodePoint);
+    if (!defaultIncludeKerning || prev >= 0) {
+      if (prev >= 0) {
+        const base = core.resolveBaseAdvanceFor(fontKeyId, codePoint, boundSizePx, boundOpts.missingGlyphPolicy);
+        if (!Number.isFinite(base)) return undefined;
+        return base + core.kernPxForFontKeyId(fontKeyId, prev, normalizeCodePoint(codePoint), boundSizePx, true);
+      }
+      return core.resolveBaseAdvanceFor(fontKeyId, codePoint, boundSizePx, boundOpts.missingGlyphPolicy);
     }
-    return core.kernPxForFontKeyId(a, b, c, boundSizePx, true);
+    if (boundOpts.allowBaseOnlyPerChar === true) {
+      return core.resolveBaseAdvanceFor(fontKeyId, codePoint, boundSizePx, boundOpts.missingGlyphPolicy);
+    }
+    return undefined;
   };
 
   target.advanceOf = function advanceOf(fontKeyId, codePoint, prevCodePoint) {
@@ -1410,14 +1438,33 @@ function attachCommonMethods(target, core, boundOpts = {}) {
   };
   target.advancesRef = advancesObject;
   target.penRef = advancesObject;
+  target.perCharAdvanceResolver = perCharAdvanceResolver;
+
+  Object.defineProperty(target, 'penRunSpec', {
+    get: () => ({
+      advancesRef: advancesObject,
+      advanceResolverArg: 'fontKeyId_cp',
+      kerningResolver: target.kerningResolver,
+    }),
+    enumerable: true,
+  });
+
+  target.toPenRunSpec = (text, extra = {}) => ({
+    ...extra,
+    text: text == null ? '' : String(text),
+    fontKeyId: extra.fontKeyId !== undefined ? extra.fontKeyId : defaultFontKeyIdRef(),
+    advancesRef: advancesObject,
+    advanceResolverArg: 'fontKeyId_cp',
+    kerningResolver: target.kerningResolver,
+  });
 
   target.forFontSize = (sizePx, viewOptions = {}) => {
     const px = toFiniteNonNegative(sizePx, NaN);
     if (!Number.isFinite(px)) throw new RangeError(`forFontSize: fontSizePx must be a non-negative finite number, got ${sizePx}`);
     const viewOpts = { ...boundOpts, ...viewOptions, fontSizePx: px, _isForFontSizeView: true };
-    const view = function boundFontSizeProvider(arg1, arg2) {
+    const view = function boundFontSizeProvider(arg1, arg2, arg3) {
       if (typeof arg1 === 'number' && typeof arg2 === 'number' && Number.isInteger(arg2) && arg2 >= 0 && arg2 <= 0x10ffff) {
-        return view.resolveBaseAdvance(arg1, arg2);
+        return view.perCharAdvanceResolver(arg1, arg2, arg3);
       }
       const text = arg1 == null ? '' : String(arg1);
       const context = arg2 && typeof arg2 === 'object' ? arg2 : {};
@@ -1469,9 +1516,9 @@ export function createFontShaperAdvanceProvider(shaperOrOptions, maybeOptions) {
   const opts = core.options;
   const defaultLetterSpacing = opts.letterSpacing !== undefined ? opts.letterSpacing : 0;
 
-  const provider = function fontShaperAdvanceProvider(arg1, arg2) {
+  const provider = function fontShaperAdvanceProvider(arg1, arg2, arg3) {
     if (typeof arg1 === 'number' && typeof arg2 === 'number' && Number.isInteger(arg2) && arg2 >= 0 && arg2 <= 0x10ffff) {
-      return core.resolveBaseAdvanceFor(arg1, arg2, undefined, opts.missingGlyphPolicy);
+      return provider.perCharAdvanceResolver(arg1, arg2, arg3);
     }
     const text = arg1 == null ? '' : String(arg1);
     const context = arg2 && typeof arg2 === 'object' ? arg2 : {};
@@ -1616,6 +1663,7 @@ export function buildTextBundleFromShaper(text, fontSpec, optionsOrShaper, extra
 }
 
 export function createFontMetricsResolver(shaperOrOptions, maybeOptions) {
+  const sharesProviderCore = Boolean(shaperOrOptions && isBridgeProvider(shaperOrOptions) && shaperOrOptions._bridgeCore);
   const core = createBridgeCore(shaperOrOptions, maybeOptions);
   const extraOpts = maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {};
   const mergeSpec = (fontSpec) => {
@@ -1634,7 +1682,7 @@ export function createFontMetricsResolver(shaperOrOptions, maybeOptions) {
     const run = core.measureRun('', mergeSpec(fontSpec));
     return run.ok ? run.fontMetrics : null;
   };
-  resolver.dispose = () => core.dispose();
+  resolver.dispose = () => { if (!sharesProviderCore) core.dispose(); };
   return resolver;
 }
 
@@ -1661,8 +1709,14 @@ export function createFontShaperGlyphProvider(shaperOrProvider, options = {}) {
     getCharAdvance: (fk, cp) => provider.resolveBaseAdvance(fk, cp),
     resolveBaseAdvance: (fk, cp) => provider.resolveBaseAdvance(fk, cp),
     getAdvance: (fkOrCp, maybeCp) => (maybeCp !== undefined ? provider.resolveBaseAdvance(fkOrCp, maybeCp) : provider.getAdvance(fkOrCp)),
-    getKerning: (left, right, fk) => (fk !== undefined ? kernResolver(fk, left, right) : kernResolver(fkDefault, left, right)),
-    kern: (left, right, fk) => (fk !== undefined ? kernResolver(fk, left, right) : kernResolver(fkDefault, left, right)),
+    // Length-2 (left, right) closures bound to opts.fontKeyId (or provider default): M53 resolveKernDelta
+    // calls fn(left, right) when fn.length <= 2, and length >= 3 as fn(fontKeyId, left, right).
+    getKerning: function getKerning(left, right) {
+      return kernResolver(fkDefault, left, right);
+    },
+    kern: function kern(left, right) {
+      return kernResolver(fkDefault, left, right);
+    },
     measureRun: (text, fontSpec) => provider.measureRun(text, fontSpec),
     buildTextBundle: (text, fontSpec) => provider.buildTextBundle(text, fontSpec),
     sizeBucketOf: (fontSizePx) => (glyphTable && typeof glyphTable.sizeBucketOf === 'function' ? glyphTable.sizeBucketOf(fontSizePx) : 0),
