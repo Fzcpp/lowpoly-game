@@ -83,7 +83,7 @@ export function createPureMutationObserver(ctx) {
       const r = origAdd(v);
       if (!had) {
         const oldCls = Array.from(set).filter((x) => x !== v).join(' ');
-        pushRecord({ type: 'attributes', target: node, attributeName: 'class', oldValue: oldCls || null, targetPath: pathOf(node), addedCount: 0, removedCount: 0 });
+        pushRecord({ __batchClassNode: node, type: 'attributes', target: node, attributeName: 'class', oldValue: oldCls || null, targetPath: pathOf(node), addedCount: 0, removedCount: 0 });
       }
       return r;
     };
@@ -100,7 +100,7 @@ export function createPureMutationObserver(ctx) {
       if (set.size > 0) {
         const oldCls = Array.from(set).join(' ');
         origClear();
-        pushRecord({ type: 'attributes', attributeName: 'class', oldValue: oldCls, targetPath: pathOf(node), addedCount: 0, removedCount: 0 });
+        pushRecord({ __batchClassNode: node, type: 'attributes', target: node, attributeName: 'class', oldValue: oldCls, targetPath: pathOf(node), addedCount: 0, removedCount: 0 });
       } else origClear();
     };
   }
@@ -234,5 +234,39 @@ export function createPureMutationObserver(ctx) {
     state.queue.length = 0;
   }
 
-  return { attachTo, ensureNodeObserved, flush, disconnect, get pending() { return state.queue.length; } };
+  const batchDepthByNode = new WeakMap();
+  const batchMetaByNode = new WeakMap();
+  function runClassBatch(node, fn) {
+    const depth = batchDepthByNode.get(node) || 0;
+    if (depth === 0) {
+      const toks = node._classes ? Array.from(node._classes) : [];
+      const hasClsAttr = toks.length > 0;
+      batchMetaByNode.set(node, { oldTokens: toks, oldVal: hasClsAttr ? toks.join(' ') : null, startIdx: state.queue.length });
+    }
+    batchDepthByNode.set(node, depth + 1);
+    try {
+      return fn();
+    } finally {
+      const nextDepth = (batchDepthByNode.get(node) || 1) - 1;
+      batchDepthByNode.set(node, nextDepth);
+      if (nextDepth === 0) {
+        const meta = batchMetaByNode.get(node);
+        // Remove intermediate class records added during batch for this node
+        for (let i = state.queue.length - 1; i >= meta.startIdx; i -= 1) {
+          const r = state.queue[i];
+          if (r.type === 'attributes' && r.attributeName === 'class' && (r.target === node || r.__batchClassNode === node)) {
+            state.queue.splice(i, 1);
+          }
+        }
+        const afterToks = node._classes ? Array.from(node._classes) : [];
+        const newVal = afterToks.length ? afterToks.join(' ') : null;
+        const changed = meta.oldTokens.length !== afterToks.length || meta.oldTokens.some((t, idx) => t !== afterToks[idx]) || (meta.oldVal === null) !== (newVal === null);
+        if (changed && isObserved(node)) {
+          state.queue.push({ type: 'attributes', target: node, attributeName: 'class', oldValue: meta.oldVal });
+        }
+        batchMetaByNode.delete(node);
+      }
+    }
+  }
+  return { attachTo, ensureNodeObserved, flush, disconnect, runClassBatch, get pending() { return state.queue.length; } };
 }

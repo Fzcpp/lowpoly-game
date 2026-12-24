@@ -59,6 +59,7 @@ function describeError(err) {
   return {
     name: err && err.name ? String(err.name) : 'Error',
     message: err && err.message ? String(err.message).slice(0, 180) : String(err).slice(0, 180),
+    stack: err && err.stack ? String(err.stack).split('\n').slice(0, 5).join(' | ') : undefined,
   };
 }
 

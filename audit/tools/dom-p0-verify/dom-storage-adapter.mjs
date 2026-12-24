@@ -33,26 +33,51 @@ export function createDomStorageAdapter(deps = {}) {
     const isText = domNode.nodeType === 3;
     const isComment = domNode.nodeType === 8;
 
+    let classBatchDepth = 0;
+    let batchShadowSet = null;
+    const readCurSet = () => new Set(Array.from(domNode.classList || []).map(String));
+    const activeSet = () => (classBatchDepth > 0 && batchShadowSet ? batchShadowSet : readCurSet());
+    const flushClassBatch = () => {
+      if (!domNode.classList || !batchShadowSet) return;
+      const curDom = readCurSet();
+      const target = batchShadowSet;
+      const toRemove = Array.from(curDom).filter((c) => !target.has(c));
+      const toAdd = Array.from(target).filter((c) => !curDom.has(c));
+      if (toRemove.length) domNode.classList.remove(...toRemove);
+      if (toAdd.length) domNode.classList.add(...toAdd);
+    };
     const classSetProxy = new Proxy(new Set(), {
       get(_t, prop) {
-        if (prop === 'size') return domNode.classList ? domNode.classList.length : 0;
-        if (prop === 'has') return (v) => !!(domNode.classList && domNode.classList.contains(String(v)));
+        if (prop === 'size') return activeSet().size;
+        if (prop === 'has') return (v) => activeSet().has(String(v));
         if (prop === 'add') return (...vals) => {
-          for (const v of vals) if (domNode.classList) domNode.classList.add(String(v));
+          if (classBatchDepth > 0 && batchShadowSet) {
+            for (const v of vals) batchShadowSet.add(String(v));
+          } else if (domNode.classList) {
+            domNode.classList.add(...vals.map(String));
+          }
           return classSetProxy;
         };
         if (prop === 'delete') return (v) => {
+          if (classBatchDepth > 0 && batchShadowSet) {
+            const had = batchShadowSet.has(String(v));
+            batchShadowSet.delete(String(v));
+            return had;
+          }
           if (!domNode.classList) return false;
           const had = domNode.classList.contains(String(v));
           domNode.classList.remove(String(v));
           return had;
         };
-        if (prop === 'clear') return () => { if (domNode.classList) domNode.setAttribute('class', ''); };
+        if (prop === 'clear') return () => {
+          if (classBatchDepth > 0 && batchShadowSet) { batchShadowSet.clear(); return; }
+          if (domNode.classList && domNode.classList.length) domNode.removeAttribute('class');
+        };
         if (prop === Symbol.iterator || prop === 'values' || prop === 'keys') {
-          return () => Array.from(domNode.classList || [])[Symbol.iterator]();
+          return () => Array.from(activeSet())[Symbol.iterator]();
         }
-        if (prop === 'entries') return () => Array.from(domNode.classList || []).map((x) => [x, x])[Symbol.iterator]();
-        if (prop === 'forEach') return (fn) => { for (const x of domNode.classList || []) fn(x, x, classSetProxy); };
+        if (prop === 'entries') return () => Array.from(activeSet()).map((x) => [x, x])[Symbol.iterator]();
+        if (prop === 'forEach') return (fn) => { for (const x of activeSet()) fn(x, x, classSetProxy); };
         return undefined;
       },
     });
@@ -64,7 +89,10 @@ export function createDomStorageAdapter(deps = {}) {
         return v === null ? undefined : v;
       },
       set(_t, prop, value) {
-        if (typeof prop === 'string' && !isText && !isComment) domNode.setAttribute(prop, String(value));
+        if (typeof prop === 'string' && !isText && !isComment) {
+          domNode.setAttribute(prop, String(value));
+          if (prop === 'style') styleBag = parseSimpleStyle(String(value));
+        }
         return true;
       },
       deleteProperty(_t, prop) {
@@ -84,30 +112,7 @@ export function createDomStorageAdapter(deps = {}) {
       },
     });
 
-    const styleBag = new Proxy(Object.create(null), {
-      get(_t, prop) {
-        if (typeof prop !== 'string' || !domNode.style) return undefined;
-        const kebab = toKebab(prop);
-        const v = domNode.style.getPropertyValue(kebab);
-        return v === '' ? undefined : v;
-      },
-      set(_t, prop, value) {
-        if (typeof prop === 'string' && domNode.style) domNode.style.setProperty(toKebab(prop), String(value));
-        return true;
-      },
-      deleteProperty(_t, prop) {
-        if (typeof prop === 'string' && domNode.style) domNode.style.removeProperty(toKebab(prop));
-        return true;
-      },
-      ownKeys() {
-        return domNode.style ? Array.from(domNode.style) : [];
-      },
-      getOwnPropertyDescriptor(_t, prop) {
-        const v = typeof prop === 'string' && domNode.style ? domNode.style.getPropertyValue(toKebab(prop)) : '';
-        if (!v) return undefined;
-        return { enumerable: true, configurable: true, value: v };
-      },
-    });
+    let styleBag = parseSimpleStyle(isText || isComment ? '' : (domNode.getAttribute('style') || ''));
 
     const w = {
       __isDomStorageAdapter: true,
@@ -147,7 +152,7 @@ export function createDomStorageAdapter(deps = {}) {
         configurable: true,
         get() {
           const p = domNode.parentNode;
-          return p ? wrap(p) : null;
+          return (p && p.nodeType !== 9) ? wrap(p) : null;
         },
         set() {},
       },
@@ -259,6 +264,14 @@ export function createDomStorageAdapter(deps = {}) {
     w.matches = (sel) => (!isText && !isComment && domNode.matches(sel));
     w.contains = (other) => domNode.contains(unwrap(other));
     w.getBoundingClientRect = () => domNode.getBoundingClientRect();
+    w.__runClassBatch = (fn) => {
+      classBatchDepth += 1;
+      if (classBatchDepth === 1) batchShadowSet = readCurSet();
+      try { return fn(); } finally {
+        classBatchDepth -= 1;
+        if (classBatchDepth === 0) { flushClassBatch(); batchShadowSet = null; }
+      }
+    };
     w.markDirty = () => {};
     w.markDirtyAggregate = () => {};
     w.invalidateComputed = () => { w._computed = null; };
@@ -342,6 +355,7 @@ function parseSimpleStyle(text) {
   }
   return out;
 }
+
 
 function toKebab(s) {
   return String(s).startsWith('--') ? String(s) : String(s).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
