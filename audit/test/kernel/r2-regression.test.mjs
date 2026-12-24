@@ -682,8 +682,9 @@ test('P2-2: 10k insert/remove churn + 10k SetText churn leaves Rust slot/text ta
   ];
   const measureSwitchMsBest = (iterations, batches = 7) => {
     const s = audit;
-    // Warmup
-    for (let i = 0; i < 20; i += 1) {
+    // Warmup to steady JIT/GC state so churn allocation pressure doesn't skew the first timed batches
+    const warmupCalls = Math.max(500, iterations);
+    for (let i = 0; i < warmupCalls; i += 1) {
       s.updateDelta('stable', switchPatches[i % switchPatches.length]);
     }
     const batchMeansMs = [];
