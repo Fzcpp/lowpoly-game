@@ -38,8 +38,16 @@ function isSlotHandle(value) {
   return isObject(value) && Number.isInteger(value.slotId) && value.slotId > 0;
 }
 
-function isM20HandleRef(value) {
-  return isSlotHandle(value) || (Number.isInteger(value) && value > 0);
+function isM20HandleObject(value) {
+  return isSlotHandle(value);
+}
+
+function isPositiveInt(value) {
+  return Number.isInteger(value) && value > 0;
+}
+
+function isExplicitTcHandleRef(value) {
+  return isSlotHandle(value) || isPositiveInt(value);
 }
 
 function isValidReasonCodeNumber(value) {
@@ -81,6 +89,12 @@ function safeSchedulerGetInstance(scheduler, instanceId) {
     if (err instanceof Error && err.message && /unknown instanceId/i.test(err.message)) return null;
     throw err;
   }
+}
+
+function tcRawOrNull(optTc, coordinator) {
+  if (optTc) return coordinator._unwrapTierController(optTc);
+  if (coordinator.tierController) return coordinator._unwrapTierController(coordinator.tierController);
+  return null;
 }
 
 export class UnifiedCircuitCoordinator {
@@ -135,7 +149,9 @@ export class UnifiedCircuitCoordinator {
 
 
     this._components = new Map();
-    this._aliases = new Map();
+    this._aliasToKey = new Map();
+    this._aliases = this._aliasToKey;
+    this._keySeq = 0;
     this._schedulerHooks = new WeakMap();
     this._hookStates = new WeakMap();
     this._schedulerRecordSeen = new WeakMap();
@@ -201,36 +217,111 @@ export class UnifiedCircuitCoordinator {
   }
 
   _resolveKey(idOrHandle) {
-    if (idOrHandle === undefined || idOrHandle === null) {
-      throw new TypeError('UnifiedCircuitCoordinator: componentId/instanceId/handle must not be null or undefined');
+    const state = this._resolveState(idOrHandle);
+    if (state) return state.key;
+    if (idOrHandle === undefined || idOrHandle === null) return '__none__';
+    if (isObject(idOrHandle)) return idOrHandle;
+    return 'cid:' + typeof idOrHandle + ':' + String(idOrHandle);
+  }
+
+  _resolveState(idOrHandle) {
+    if (idOrHandle === undefined || idOrHandle === null) return null;
+    // 1) Direct alias map lookup (object handle ref or string/number logical ID):
+    if (this._components.has(idOrHandle) && isObject(idOrHandle) === false && typeof idOrHandle === 'string' && idOrHandle.startsWith('ck:')) {
+      const directSt = this._components.get(idOrHandle);
+      if (directSt) return directSt.mergedInto || directSt;
     }
-    if (this._aliases.has(idOrHandle)) return this._aliases.get(idOrHandle);
+    let key = this._aliasToKey.get(idOrHandle);
+    if (key !== undefined && this._components.has(key)) {
+      const st = this._components.get(key);
+      if (st.mergedInto) return st.mergedInto;
+      return st;
+    }
+    // 2) Handle objects: look up namespaced M20 slot key (never bare numeric business IDs):
     if (isObject(idOrHandle)) {
+      const st2 = idOrHandle.mergedInto;
+      if (st2 && st2.aliases) return st2;
       if (isSlotHandle(idOrHandle)) {
-        if (this._aliases.has(idOrHandle)) return this._aliases.get(idOrHandle);
-        if (this._aliases.has(idOrHandle.slotId)) return this._aliases.get(idOrHandle.slotId);
-        if (this._aliases.has(`slot:${idOrHandle.slotId}`)) return this._aliases.get(`slot:${idOrHandle.slotId}`);
+        const slotKey = this._aliasToKey.get('m20slot:' + idOrHandle.slotId);
+        if (slotKey !== undefined && this._components.has(slotKey)) {
+          const st = this._components.get(slotKey);
+          if (!st.mergedInto) return st;
+          return st.mergedInto;
+        }
+        for (const candidate of this._components.values()) {
+          if (candidate.handles.has(idOrHandle)) return candidate;
+        }
       }
-      if (idOrHandle.componentId !== undefined && idOrHandle.componentId !== null) {
-        return this._resolveKey(idOrHandle.componentId);
+      if (idOrHandle.componentId !== undefined && idOrHandle.componentId !== null && idOrHandle.componentId !== idOrHandle) {
+        const viaComp = this._resolveState(idOrHandle.componentId);
+        if (viaComp) return viaComp;
       }
-      if (idOrHandle.instanceId !== undefined && idOrHandle.instanceId !== null) {
-        return this._resolveKey(idOrHandle.instanceId);
+      if (idOrHandle.instanceId !== undefined && idOrHandle.instanceId !== null && idOrHandle.instanceId !== idOrHandle) {
+        const viaInst = this._resolveState(idOrHandle.instanceId);
+        if (viaInst) return viaInst;
       }
-      for (const candidate of this._components.values()) {
-        if (candidate.handles.has(idOrHandle)) return candidate.key;
-      }
+      return null;
     }
-    return idOrHandle;
+    return null;
   }
 
   _bindAlias(alias, key) {
-    if (alias !== undefined && alias !== null) {
-      this._aliases.set(alias, key);
-      if (isSlotHandle(alias)) {
-        this._aliases.set(alias.slotId, key);
-        this._aliases.set(`slot:${alias.slotId}`, key);
-      }
+    // Legacy-compatible helper: binds alias to canonical state key (resolves state by key or alias).
+    if (alias === undefined || alias === null) return;
+    let targetKey = typeof key === 'string' && this._components.has(key) ? key : undefined;
+    if (!targetKey) {
+      const st = this._resolveState(key);
+      if (st) targetKey = st.key;
+    }
+    if (!targetKey) targetKey = typeof key === 'string' ? key : this._newCanonicalKey();
+    this._aliasToKey.set(alias, targetKey);
+    if (isSlotHandle(alias)) this._aliasToKey.set('m20slot:' + alias.slotId, targetKey);
+    const st = this._components.get(targetKey);
+    if (st) st.aliases.add(alias);
+  }
+
+  _newCanonicalKey() {
+    this._keySeq += 1;
+    return 'ck:' + this._keySeq;
+  }
+
+  _bindStateAlias(state, alias) {
+    if (alias === undefined || alias === null) return;
+    this._aliasToKey.set(alias, state.key);
+    state.aliases.add(alias);
+    if (isSlotHandle(alias)) {
+      this._aliasToKey.set('m20slot:' + alias.slotId, state.key);
+    }
+  }
+
+  _addExplicitM20Handle(state, handle) {
+    if (handle === undefined || handle === null) return;
+    if (isSlotHandle(handle)) {
+      state.handles.add(handle);
+      this._bindStateAlias(state, handle);
+      this._aliasToKey.set('m20slot:' + handle.slotId, state.key);
+      state.tcSlotIds.add(handle.slotId);
+    } else if (isPositiveInt(handle)) {
+      // Explicit numeric M20 slotId passed via bridge or opts.slotId (never business componentId).
+      state.tcSlotIds.add(handle);
+      this._aliasToKey.set('m20slot:' + handle, state.key);
+      state.aliases.add('m20slot:' + handle);
+    }
+    try { this._rememberHandleKey(state, handle); } catch {}
+  }
+
+  _bindLogicalId(state, id, bindSchedulerInstance) {
+    if (id === undefined || id === null || typeof id === 'object') return;
+    state.explicitLogicalIds.add(id);
+    const cur = state.canonicalLabel;
+    const curIsAutoSlot = typeof cur === 'string' && cur.startsWith('slot:');
+    if (cur === undefined || cur === null || isSlotHandle(cur) || curIsAutoSlot || (typeof cur === 'number' && state.handles.has(id) === false && state.explicitLogicalIds.size === 1)) {
+      state.canonicalLabel = id;
+      state.componentId = id;
+    }
+    this._bindStateAlias(state, id);
+    if (bindSchedulerInstance !== undefined && bindSchedulerInstance !== null) {
+      state.schedulerIds.set(bindSchedulerInstance.scheduler, bindSchedulerInstance.instanceId);
     }
   }
 
@@ -238,6 +329,11 @@ export class UnifiedCircuitCoordinator {
     return {
       key,
       componentId: displayId,
+      canonicalLabel: displayId,
+      aliases: new Set(),
+      explicitLogicalIds: new Set(),
+      explicitSlotIds: new Set(),
+      tcSlotIds: new Set(),
       tracker,
       pinned: tracker.pinnedToL3,
       visible: options.visible !== false,
@@ -257,51 +353,213 @@ export class UnifiedCircuitCoordinator {
       unpins: 0,
       trips: 0,
       syncInProgress: false,
-      tcSeenHandles: new WeakMap(),
+      tcSeenHandles: new Map(),
       lastKnownTcHandleKeys: new Map(),
       _metricsDedup: new Map(),
+      mergedInto: null,
     };
   }
 
-  registerComponent(componentId, options = {}) {
-    if (!isObject(options)) throw new TypeError('registerComponent: options must be an object');
-    const explicitHandle = options.handle || (isSlotHandle(componentId) ? componentId : null);
-    const primaryAlias = options.componentId !== undefined && options.componentId !== null
-      ? options.componentId
-      : (explicitHandle || componentId);
-
-    let state = explicitHandle ? (this._components.get(explicitHandle) || null) : null;
-    if (!state && explicitHandle) {
-      for (const candidate of this._components.values()) {
-        if (candidate.handles.has(explicitHandle)) { state = candidate; break; }
-      }
-    }
-    if (!state) {
-      state = this._components.get(this._resolveKey(primaryAlias)) || null;
-    }
-
-    const becomingVisible = options.preserveInvisible !== true && options.visible !== false;
-    if (!state) {
+  _createFreshState(options = {}, initialLabel) {
+    const key = this._newCanonicalKey();
+    let tracker = options.probeTracker || options.tracker || null;
+    if (!tracker) {
       let layout = options.layout || null;
       if (!layout && (options.descriptor || options.template || options.slots)) {
         layout = createDirtyProbeLayout(options.template && !options.slots && !options.descriptor
           ? { template: options.template }
           : (options.descriptor || options));
       }
-      const tracker = options.probeTracker || options.tracker || createComponentProbeTracker({
+      tracker = createComponentProbeTracker({
         layout,
         ringSize: options.ringSize || this.ringSize,
         windowMs: this.windowMs,
         maxL3PerWindow: this.maxL3PerWindow,
       });
-      const key = explicitHandle || primaryAlias;
-      const displayId = options.componentId !== undefined
-        ? options.componentId
-        : (typeof primaryAlias === 'string' || typeof primaryAlias === 'number' ? primaryAlias : (explicitHandle ? explicitHandle.slotId : key));
-      state = this._newComponentState(key, displayId, tracker, { visible: options.visible !== false });
-      this._components.set(key, state);
-    } else if (options.visible !== undefined || becomingVisible) {
-      // Re-registering or passing visible:true restores visibility and clears stale offscreen flags.
+    }
+    const label = initialLabel !== undefined ? initialLabel : (options.componentId !== undefined ? options.componentId : null);
+    const state = this._newComponentState(key, label !== null ? label : key, tracker, { visible: options.visible !== false });
+    state.canonicalLabel = label !== null && typeof label !== 'object' ? label : undefined;
+    this._components.set(key, state);
+    this._aliasToKey.set(key, key);
+    state.aliases.add(key);
+    return state;
+  }
+
+  _mergeStates(targetState, sourceState) {
+    if (!targetState || !sourceState || targetState === sourceState) return targetState || sourceState;
+    if (sourceState.mergedInto && sourceState.mergedInto !== targetState) {
+      return this._mergeStates(targetState, sourceState.mergedInto);
+    }
+
+    const now = this.clock();
+    // Merge ring timestamps (keep only valid events inside window) into target's fixed ring buffer:
+    const mergedTimes = [];
+    for (const arr of [targetState.tracker.timestamps, sourceState.tracker.timestamps]) {
+      for (let i = 0; i < arr.length; i += 1) {
+        const t = arr[i];
+        if (typeof t === 'number' && Number.isFinite(t)) {
+          const delta = now - t;
+          if (delta >= 0 && delta < targetState.tracker.windowMs) mergedTimes.push(t);
+        }
+      }
+    }
+    // Deduplicate exact same timestamp+source entries conservatively only if identical and same millisecond burst?
+    // Keep all occurrences (each L3 event is distinct even at identical ms), sort by timestamp ascending, keep most recent ringSize.
+    mergedTimes.sort((a, b) => a - b);
+    const ringSize = targetState.tracker.ringSize;
+    const keep = mergedTimes.length > ringSize ? mergedTimes.slice(mergedTimes.length - ringSize) : mergedTimes;
+    targetState.tracker.timestamps.fill(NaN);
+    for (let i = 0; i < keep.length; i += 1) targetState.tracker.timestamps[i] = keep[i];
+    targetState.tracker.ringPtr = keep.length % ringSize;
+    targetState.tracker.l3FallbackCount = Math.max(targetState.tracker.l3FallbackCount, sourceState.tracker.l3FallbackCount);
+
+    const inWindow = targetState.tracker.countInWindow(now);
+    const shouldPin = Boolean(targetState.pinned || sourceState.pinned || targetState.tracker.pinnedToL3 || sourceState.tracker.pinnedToL3 || inWindow > targetState.tracker.maxL3PerWindow);
+    targetState.pinned = shouldPin;
+    targetState.tracker.pinnedToL3 = shouldPin;
+
+    // Visibility: merge keeps visible if either is visible and was actively attached.
+    if (sourceState.visible && !targetState.visible) {
+      targetState.visible = true;
+      targetState.tracker.setVisible(true);
+    }
+
+    // Merge handles and explicit slotIds:
+    for (const h of sourceState.handles) this._addExplicitM20Handle(targetState, h);
+    for (const sid of sourceState.tcSlotIds) {
+      targetState.tcSlotIds.add(sid);
+      this._aliasToKey.set('m20slot:' + sid, targetState.key);
+    }
+
+    // Merge logical IDs & choose best canonical label (prefer non-handle primitive ID):
+    for (const lid of sourceState.explicitLogicalIds) {
+      targetState.explicitLogicalIds.add(lid);
+      targetState.aliases.add(lid);
+      this._aliasToKey.set(lid, targetState.key);
+    }
+    const srcLabel = sourceState.canonicalLabel !== undefined ? sourceState.canonicalLabel : sourceState.componentId;
+    const isAutoLabel = (v) => (typeof v === 'string' && (v.startsWith('slot:') || v.startsWith('ck:'))) || v === undefined || v === null || isSlotHandle(v);
+    if (isAutoLabel(targetState.canonicalLabel) && (typeof srcLabel === 'string' || typeof srcLabel === 'number')) {
+      targetState.canonicalLabel = srcLabel;
+      targetState.componentId = srcLabel;
+    }
+    // Prefer explicit business logical IDs from either side over auto labels or pure slot numbers:
+    for (const lid of targetState.explicitLogicalIds) {
+      if (typeof lid === 'string' && !lid.startsWith('ck:') && !lid.startsWith('m20slot:')) {
+        targetState.canonicalLabel = lid;
+        targetState.componentId = lid;
+        break;
+      }
+    }
+    if (typeof targetState.canonicalLabel !== 'string') {
+      for (const lid of targetState.explicitLogicalIds) {
+        if (typeof lid === 'number') { targetState.canonicalLabel = lid; targetState.componentId = lid; break; }
+      }
+    }
+
+    if (targetState.canonicalLabel !== undefined && targetState.canonicalLabel !== null && typeof targetState.canonicalLabel !== 'object') {
+      this._aliasToKey.set(targetState.canonicalLabel, targetState.key);
+      targetState.explicitLogicalIds.add(targetState.canonicalLabel);
+    }
+    if (typeof targetState.canonicalLabel === 'string' || typeof targetState.canonicalLabel === 'number') {
+      this._aliasToKey.set(targetState.canonicalLabel, targetState.key);
+    }
+    for (const a of sourceState.aliases) {
+      this._bindStateAlias(targetState, a);
+    }
+    if (sourceState.key !== undefined) {
+      this._aliasToKey.set(sourceState.key, targetState.key);
+      targetState.aliases.add(sourceState.key);
+    }
+
+    // Merge scheduler bindings (fill missing mappings, don't overwrite explicit target mappings unless target null):
+    for (const [sched, instId] of sourceState.schedulerIds.entries()) {
+      targetState.schedulers.add(sched);
+      const cur = targetState.schedulerIds.get(sched);
+      if ((cur === null || cur === undefined) && instId !== null && instId !== undefined) {
+        targetState.schedulerIds.set(sched, instId);
+        this._bindStateAlias(targetState, instId);
+      } else if (instId !== null && instId !== undefined) {
+        // Bind source instanceId alias to merged state as well.
+        this._bindStateAlias(targetState, instId);
+      }
+    }
+
+    for (const tc of sourceState.tierControllers) targetState.tierControllers.add(tc);
+    for (const pol of sourceState.policies) targetState.policies.add(pol);
+
+    targetState.l3EventsTotal += sourceState.l3EventsTotal;
+    targetState.bypassedL3Count += sourceState.bypassedL3Count;
+    targetState.irAttemptCount += sourceState.irAttemptCount;
+    targetState.deniedDeltaCount += sourceState.deniedDeltaCount;
+    targetState.unpins += sourceState.unpins;
+    targetState.trips += sourceState.trips;
+    targetState.l3FallbackCount = targetState.tracker.l3FallbackCount;
+    if (sourceState.lastUpdateAt !== undefined) targetState.lastReasonCode = sourceState.lastReasonCode || targetState.lastReasonCode;
+
+    for (const tc of this._resolveTargetTCs(targetState)) {
+      for (const h of targetState.handles) {
+        this._rememberHandleKey(targetState, h);
+      }
+      void tc;
+    }
+
+    // Remove orphan entry from _components so canonical _components has strictly 1 entry per physical state.
+    sourceState.mergedInto = targetState;
+    this._components.delete(sourceState.key);
+
+    if (targetState.pinned && targetState.visible) {
+      this._syncStateTargets(targetState, { allowTcCatchUp: true });
+    }
+    return targetState;
+  }
+
+  registerComponent(componentId, options = {}) {
+    if (!isObject(options)) throw new TypeError('registerComponent: options must be an object');
+    const explicitHandle = options.handle || (isSlotHandle(componentId) ? componentId : null);
+    const explicitSlotId = options.slotId !== undefined ? options.slotId : null;
+
+    const foundStates = [];
+    const addFound = (st) => { if (st && !foundStates.includes(st)) foundStates.push(st); };
+    addFound(this._resolveState(explicitHandle));
+    addFound(this._resolveState(componentId));
+    addFound(this._resolveState(options.componentId));
+    addFound(this._resolveState(options.instanceId));
+    addFound(this._resolveState(options.id));
+    if (explicitSlotId !== null) addFound(this._resolveState('m20slot:' + explicitSlotId));
+
+    // Implicit scheduler instance binding on existing states:
+    const scheduler = options.scheduler || this.scheduler;
+    const instIdForLookup = options.instanceId !== undefined
+      ? options.instanceId
+      : (!explicitHandle && componentId !== null && componentId !== undefined && typeof componentId !== 'object' ? componentId : null);
+    if (scheduler && instIdForLookup !== null) {
+      for (const cand of Array.from(this._components.values())) {
+        if (cand.mergedInto) continue;
+        if (cand.schedulerIds.get(scheduler) === instIdForLookup) addFound(cand);
+      }
+    }
+
+    let state = null;
+    for (const cand of foundStates) {
+      if (!state) state = cand;
+      else state = this._mergeStates(state, cand);
+    }
+
+    // Attach-time orphan auto-adoption: an M20 handle arriving with no explicit logical ID can join a unique handleless candidate.
+    if (!state && explicitHandle && options.autoAdoptHandleless !== false) {
+      const orphan = this._findUniqueHandlelessForHandle(explicitHandle, tcRawOrNull(options.tierController, this), scheduler);
+      if (orphan) state = orphan;
+    }
+
+    const becomingVisible = options.preserveInvisible !== true && options.visible !== false;
+    if (!state) {
+      const initialLabel = (typeof componentId === 'string' || typeof componentId === 'number') && !(isSlotHandle(componentId))
+        ? componentId
+        : (options.componentId !== undefined && options.componentId !== null && typeof options.componentId !== 'object' ? options.componentId : (options.instanceId !== undefined && typeof options.instanceId !== 'object' ? options.instanceId : undefined));
+      state = this._createFreshState(options, initialLabel);
+    } else {
       if (options.visible === true || (options.visible === undefined && becomingVisible)) {
         if (!state.visible) {
           state.visible = true;
@@ -318,27 +576,28 @@ export class UnifiedCircuitCoordinator {
       }
     }
 
-    this._bindAlias(primaryAlias, state.key);
-    this._bindAlias(state.key, state.key);
-    this._bindAlias(componentId, state.key);
-    if (options.id !== undefined) this._bindAlias(options.id, state.key);
-    if (options.componentId !== undefined) this._bindAlias(options.componentId, state.key);
+    // Bind all identifiers to this single canonical state:
+    if (componentId !== undefined && componentId !== null) {
+      if (!isObject(componentId)) this._bindLogicalId(state, componentId, null);
+      else this._bindStateAlias(state, componentId);
+    }
+    for (const key of ['componentId', 'instanceId', 'id']) {
+      const val = options[key];
+      if (val !== undefined && val !== null && typeof val !== 'object') this._bindLogicalId(state, val, null);
+      else if (val !== undefined && val !== null) this._bindStateAlias(state, val);
+    }
+    if (explicitHandle) this._addExplicitM20Handle(state, explicitHandle);
+    if (explicitSlotId !== null && explicitSlotId !== undefined) this._addExplicitM20Handle(state, explicitSlotId);
 
     const tcRaw = options.tierController ? this._unwrapTierController(options.tierController) : (this.tierController || null);
     if (tcRaw) state.tierControllers.add(tcRaw);
-    if (explicitHandle) {
-      state.handles.add(explicitHandle);
-      this._bindAlias(explicitHandle, state.key);
-      this._rememberHandleKey(state, explicitHandle);
-    }
 
-    const scheduler = options.scheduler || this.scheduler;
-    const instanceId = options.instanceId !== undefined
-      ? options.instanceId
-      : (explicitHandle ? null : (typeof componentId === 'string' ? componentId : null));
     if (scheduler) {
       this.attachToScheduler(scheduler);
-      this._bindSchedulerInstance(state, scheduler, instanceId);
+      const sid = options.instanceId !== undefined
+        ? options.instanceId
+        : (instIdForLookup !== null ? instIdForLookup : (state.schedulerIds.get(scheduler) !== undefined ? state.schedulerIds.get(scheduler) : null));
+      this._bindSchedulerInstance(state, scheduler, sid);
     }
 
     const policy = options.policy || options.fallbackPolicy || this.policy;
@@ -351,36 +610,70 @@ export class UnifiedCircuitCoordinator {
     if (this.onTransition) {
       this.onTransition({ type: 'register', componentId: state.componentId, pinned: state.pinned, visible: state.visible });
     }
-    return this.getComponentState(primaryAlias);
+    return this.getComponentState(state.key);
+  }
+
+  _findUniqueHandlelessForHandle(handle, tcRaw, scheduler) {
+    if (!isSlotHandle(handle)) return null;
+    const candidates = [];
+    for (const cand of Array.from(this._components.values())) {
+      if (cand.mergedInto) continue;
+      if (cand.handles.size > 0 || cand.tcSlotIds.size > 0) continue; // must be handleless
+      if (!cand.visible) continue; // already offscreen-unmounted; wait for explicit rebind
+      // Must share the same tierController (if specified on candidate and bridge).
+      const candTcs = Array.from(cand.tierControllers).map((t) => this._unwrapTierController(t));
+      if (tcRaw && candTcs.length > 0 && !candTcs.includes(tcRaw)) continue;
+      if (tcRaw && candTcs.length === 0 && !cand.schedulers.size && cand.schedulerIds.size === 0) continue;
+
+      // Narrow to candidates tied to the same scheduler with a real registered instanceId, OR explicit logical ids bound to this TC.
+      let matchesSched = false;
+      if (scheduler && cand.schedulers.has(scheduler)) {
+        const sid = cand.schedulerIds.get(scheduler);
+        if (sid !== null && sid !== undefined && safeSchedulerGetInstance(scheduler, sid)) matchesSched = true;
+      }
+      // Or instanceId equals handle.slotId numerically / string form:
+      let matchesSlot = false;
+      if (cand.explicitLogicalIds.has(handle.slotId) || cand.explicitLogicalIds.has(String(handle.slotId))) matchesSlot = true;
+
+      if (matchesSched || matchesSlot || (tcRaw && candTcs.includes(tcRaw) && cand.explicitLogicalIds.size > 0)) {
+        // Exclude candidates already tied to another live handle:
+        if (cand.handles.size === 0 && cand.tcSlotIds.size === 0) candidates.push(cand);
+      }
+    }
+    if (candidates.length === 1) return candidates[0];
+    return null;
   }
 
   _rememberHandleKey(state, handle) {
-    let map = state.tcSeenHandles;
+    // Uses plain Map (never WeakMap) so both handle objects and primitive slotIds are safe; bookkeeping never throws.
+    if (handle === undefined || handle === null) return;
+    if (!isSlotHandle(handle) && !isPositiveInt(handle)) return;
     const k = isSlotHandle(handle) ? `h:${handle.slotId}` : `id:${handle}`;
-    map.set(handle, k);
+    if (!(state.tcSeenHandles instanceof Map)) state.tcSeenHandles = new Map();
+    state.tcSeenHandles.set(handle, k);
     state.lastKnownTcHandleKeys.set(k, handle);
   }
 
   _ensureState(idOrHandle, options = {}) {
+    if (typeof idOrHandle === 'string' && idOrHandle.startsWith('ck:') && this._components.has(idOrHandle)) {
+      const direct = this._components.get(idOrHandle);
+      if (direct) return direct.mergedInto || direct;
+    }
     if (idOrHandle === undefined || idOrHandle === null) {
       throw new TypeError('UnifiedCircuitCoordinator: componentId must not be null or undefined');
     }
-    const key = this._resolveKey(idOrHandle);
-    let state = this._components.get(key);
-    if (!state && isSlotHandle(idOrHandle)) {
-      state = this._components.get(idOrHandle) || null;
-      if (!state) {
-        for (const candidate of this._components.values()) {
-          if (candidate.handles.has(idOrHandle)) { state = candidate; break; }
-        }
-      }
-    }
+    let state = this._resolveState(idOrHandle);
+    const explicitHandleOpt = options.handle || (options.explicitSlotId !== undefined && options.explicitSlotId !== null ? options.explicitSlotId : null);
+    const handleObj = isSlotHandle(idOrHandle) ? idOrHandle : (isSlotHandle(options.handle) ? options.handle : null);
+    const explicitSlotNum = isPositiveInt(options.explicitSlotId) ? options.explicitSlotId : null;
 
     if (!state) {
       this.registerComponent(idOrHandle, {
-        handle: isSlotHandle(idOrHandle) ? idOrHandle : options.handle,
+        handle: handleObj || options.handle,
+        slotId: explicitSlotNum !== null ? explicitSlotNum : (options.slotId !== undefined ? options.slotId : undefined),
         instanceId: options.instanceId,
         componentId: options.componentId,
+        id: options.id,
         tierController: options.tierController,
         scheduler: options.scheduler,
         layout: options.layout,
@@ -388,34 +681,34 @@ export class UnifiedCircuitCoordinator {
         slots: options.slots,
         visible: options.visible !== undefined ? options.visible : true,
         preserveInvisible: options.preserveInvisible,
+        autoAdoptHandleless: options.autoAdoptHandleless,
       });
-      state = this._components.get(this._resolveKey(idOrHandle));
-      if (!state) {
-        for (const candidate of this._components.values()) {
-          if (candidate.componentId === idOrHandle || (isSlotHandle(idOrHandle) && candidate.handles.has(idOrHandle))) {
-            state = candidate;
-            break;
-          }
-        }
-      }
+      state = this._resolveState(idOrHandle) || this._resolveState(handleObj) || (explicitSlotNum !== null ? this._resolveState('m20slot:' + explicitSlotNum) : null);
+      if (!state && options.instanceId !== undefined) state = this._resolveState(options.instanceId);
+      if (!state && options.componentId !== undefined) state = this._resolveState(options.componentId);
     } else {
       if (options.visible !== undefined) {
         if (options.visible === true && !state.visible) this._markStateVisible(state);
         else if (options.visible === false && state.visible) this._applyOffscreenState(state);
       }
-      const handle = options.handle || (isSlotHandle(idOrHandle) ? idOrHandle : null);
-      if (handle) {
-        state.handles.add(handle);
-        this._bindAlias(handle, state.key);
-        this._rememberHandleKey(state, handle);
+      if (handleObj) this._addExplicitM20Handle(state, handleObj);
+      if (explicitSlotNum !== null) this._addExplicitM20Handle(state, explicitSlotNum);
+      if (isPositiveInt(explicitHandleOpt) && !isSlotHandle(explicitHandleOpt)) {
+        // Explicit numeric handle passed via bridge path:
+        this._addExplicitM20Handle(state, explicitHandleOpt);
       }
-      this._bindAlias(idOrHandle, state.key);
+      // Only bind primitive alias when options allow (avoid binding business numeric componentId to a numeric TC slotId namespace):
+      if (isObject(idOrHandle) || options.bindPrimitiveAlias !== false) {
+        this._bindStateAlias(state, idOrHandle);
+      }
       if (options.tierController) state.tierControllers.add(this._unwrapTierController(options.tierController));
       if (options.scheduler) {
         this.attachToScheduler(options.scheduler);
         this._bindSchedulerInstance(state, options.scheduler, options.instanceId);
       }
-      if (options.instanceId !== undefined && options.instanceId !== null) this._bindAlias(options.instanceId, state.key);
+      if (options.instanceId !== undefined && options.instanceId !== null && typeof options.instanceId !== 'object') {
+        this._bindLogicalId(state, options.instanceId, null);
+      }
     }
     return state;
   }
@@ -432,15 +725,28 @@ export class UnifiedCircuitCoordinator {
     state.schedulers.add(scheduler);
     if (instanceId !== undefined && instanceId !== null && typeof instanceId !== 'object') {
       state.schedulerIds.set(scheduler, instanceId);
-      this._bindAlias(instanceId, state.key);
+      this._bindStateAlias(state, instanceId);
+      if (!state.explicitLogicalIds.has(instanceId)) state.explicitLogicalIds.add(instanceId);
+      // Prefer a primitive logical label over auto-generated key/slotId labels:
+      if (state.canonicalLabel === undefined || state.canonicalLabel === null || isSlotHandle(state.canonicalLabel)) {
+        state.canonicalLabel = instanceId;
+        state.componentId = instanceId;
+      }
     } else if (!state.schedulerIds.has(scheduler)) {
       state.schedulerIds.set(scheduler, null);
     }
     const instId = state.schedulerIds.get(scheduler);
     if (instId !== null && instId !== undefined) {
       const rec = safeSchedulerGetInstance(scheduler, instId);
-      if (rec && state.pinned && state.visible) {
-        this._applyPinToSchedulerRecord(state, scheduler, instId, rec);
+      if (rec) {
+        // Auto-bind M20 handle or slotId if scheduler record exposes it (future-proof / custom descriptors):
+        const recHandle = rec.handle || rec.m20Handle || (isSlotHandle(rec.instance) ? rec.instance : null);
+        if (recHandle) this._addExplicitM20Handle(state, recHandle);
+        else if (isPositiveInt(rec.slotId) && rec.m20SlotId === true) this._addExplicitM20Handle(state, rec.slotId);
+
+        if (state.pinned && state.visible) {
+          this._applyPinToSchedulerRecord(state, scheduler, instId, rec);
+        }
       }
     }
   }
@@ -562,7 +868,7 @@ export class UnifiedCircuitCoordinator {
           return;
         }
         if (!state.visible) return;
-        coordinator._recordL3FallbackInternal(state.componentId, {
+        coordinator._recordL3FallbackInternal(state.key, {
           reasonCode: coordinator._mapSchedulerCauseToReasonCode(cause),
           reason: cause || 'scheduler-l3',
         }, undefined, {
@@ -614,82 +920,72 @@ export class UnifiedCircuitCoordinator {
   }
 
   _findSchedulerState(scheduler, instanceId) {
-    const directKey = this._resolveKey(instanceId);
-    let state = this._components.get(directKey);
-    if (state && state.schedulers.has(scheduler)) return state;
-    if (state && !state.schedulers.has(scheduler) && this._components.size === 0) return state;
+    if (!scheduler || instanceId === undefined || instanceId === null) return null;
     for (const candidate of this._components.values()) {
-      if (candidate.schedulers.has(scheduler)) {
-        const mapped = candidate.schedulerIds.get(scheduler);
-        if (mapped !== null && mapped !== undefined && (mapped === instanceId || this._aliases.get(mapped) === candidate.key)) {
-          return candidate;
-        }
-        if (candidate.componentId === instanceId && candidate.schedulerIds.get(scheduler) !== null) return candidate;
-      }
+      if (candidate.mergedInto || !candidate.schedulers.has(scheduler)) continue;
+      if (candidate.schedulerIds.get(scheduler) === instanceId) return candidate;
     }
-    if (state) return state;
+    const byAlias = this._resolveState(instanceId);
+    if (byAlias && byAlias.schedulers.has(scheduler)) {
+      const mapped = byAlias.schedulerIds.get(scheduler);
+      if (mapped === undefined || mapped === null || mapped === instanceId) return byAlias;
+    }
     return null;
   }
 
   _findSchedulerStateForRecord(scheduler, record) {
     if (!record) return null;
     const instId = record.instanceId;
-    let state = this._findSchedulerState(scheduler, instId);
+    const state = this._findSchedulerState(scheduler, instId);
     if (state) {
       const recNow = safeSchedulerGetInstance(scheduler, instId);
       if (recNow !== record && recNow !== null) return null;
+      return state;
     }
-    if (!state) {
-      // Bind lazily when scheduler was attached to coordinator directly and caller drives it with raw ids.
-      state = this._ensureState(instId, { scheduler, instanceId: instId });
-      this._bindAlias(instId, state.key);
-    }
-    return state;
+    // Bind lazily when scheduler was attached to coordinator directly and caller drives it with raw ids.
+    return this._ensureState(instId, { scheduler, instanceId: instId });
   }
 
   _onSchedulerInstanceRegistered(scheduler, rec, spec) {
     if (!rec) return;
     const instanceId = rec.instanceId;
-    const mappedKey = this._aliases.get(instanceId);
-    let state = mappedKey !== undefined ? this._components.get(mappedKey) : null;
-    if (!state) {
-      state = this._components.get(instanceId) || null;
-    }
+    let state = this._findSchedulerState(scheduler, instanceId) || this._resolveState(instanceId);
+
     if (!state) {
       if (scheduler !== this.scheduler) return;
-      // If scheduler is attached and a new instance appears, register it as a component bound to this scheduler.
       state = this._ensureState(instanceId, { scheduler, instanceId });
     }
     state.schedulers.add(scheduler);
     state.schedulerIds.set(scheduler, instanceId);
-    this._bindAlias(instanceId, state.key);
-    this._bindAlias(state.componentId, state.key);
+    this._bindStateAlias(state, instanceId);
+    state.explicitLogicalIds.add(instanceId);
+    if (state.canonicalLabel === undefined || isSlotHandle(state.canonicalLabel)) {
+      state.canonicalLabel = instanceId;
+      state.componentId = instanceId;
+    }
+
+    const recHandle = rec.handle || rec.m20Handle || null;
+    if (recHandle) this._addExplicitM20Handle(state, recHandle);
 
     if (state.visible && state.pinned) {
       this._applyPinToSchedulerRecord(state, scheduler, instanceId, rec);
     } else if (!state.visible) {
-      // Instance was previously offscreen/unregistered: re-registering in scheduler re-attaches it on the IR side.
       state.visible = true;
       state.tracker.setVisible(true);
       state.pinned = false;
       state.tracker.clearPin();
     }
+    void spec;
   }
 
   _onSchedulerInstanceUnregistered(scheduler, instanceId) {
     const state = this._findSchedulerState(scheduler, instanceId);
-    if (!state) return;
-    this._forgetSchedulerIdentityForInstance(instanceId);
-    for (const other of this._components.values()) {
-      if (other !== state && other.schedulerIds.get(scheduler) === instanceId) {
-        other.schedulerIds.set(scheduler, null);
-      }
+    if (state && state.schedulerIds.get(scheduler) === instanceId) {
+      state.schedulerIds.set(scheduler, null);
     }
-  }
-
-  _forgetSchedulerIdentityForInstance(instanceId) {
-    void instanceId;
-    // Record-identity deduplication lives in WeakMaps keyed by record objects; no cross-life integer cache exists.
+    // Do not mark state invisible automatically on scheduler unregister alone — reviewer sequence does
+    // coord.onVisibilityChange(false) + unregisterInstance, or allowReplace (which never calls unregister).
+    // Keeping state binding lets a subsequent scheduler.registerInstance(sameId) restore cleanly.
   }
 
   _applyPinToSchedulerRecord(state, scheduler, instanceId, record) {
@@ -756,7 +1052,7 @@ export class UnifiedCircuitCoordinator {
     const instId = resolveSchedulerInstanceId(scheduler, null, instanceIdOrHandle, state.componentId, state);
     if (instId !== null && instId !== undefined) {
       state.schedulerIds.set(scheduler, instId);
-      this._bindAlias(instId, state.key);
+      this._bindStateAlias(state, instId);
       if (state.pinned && state.visible) this._enforcePinOnScheduler(state, scheduler, instId);
       else if (state.visible) this._clearSchedulerWindowForInstance(scheduler, instId);
     }
@@ -774,16 +1070,26 @@ export class UnifiedCircuitCoordinator {
     return FALLBACK_REASON_CODES.OTHER;
   }
 
-  _resolveM20Handles(state, fallbackHandle) {
-    const handles = [];
-    if (isM20HandleRef(fallbackHandle)) handles.push(fallbackHandle);
-    for (const h of state.handles) {
-      if (!handles.includes(h)) handles.push(h);
+  _resolveM20Handles(state, explicitTcHandle) {
+    // Namespace isolation + slot identity dedup:
+    // Only explicit handle objects, explicit bridge TC slotIds (state.tcSlotIds), or bridge-explicit handle arg are returned.
+    // Two representations of the same slotId (e.g. handle {slotId:1} and numeric slotId 1) map to ONE entry.
+    const bySlot = new Map();
+    const pushRef = (ref) => {
+      if (isSlotHandle(ref)) {
+        if (!bySlot.has(ref.slotId)) bySlot.set(ref.slotId, ref);
+      } else if (isPositiveInt(ref)) {
+        if (!bySlot.has(ref)) bySlot.set(ref, ref);
+      }
+    };
+    // Prefer handle objects first so TC calls receive canonical handle objects when known:
+    for (const h of state.handles) if (isSlotHandle(h)) pushRef(h);
+    for (const sid of state.tcSlotIds) pushRef(sid);
+    if (isSlotHandle(explicitTcHandle) || isPositiveInt(explicitTcHandle)) {
+      const k = isSlotHandle(explicitTcHandle) ? explicitTcHandle.slotId : explicitTcHandle;
+      if (!bySlot.has(k)) pushRef(explicitTcHandle);
     }
-    if (handles.length === 0 && typeof state.componentId === 'number' && state.componentId > 0) {
-      handles.push(state.componentId);
-    }
-    return handles;
+    return Array.from(bySlot.values());
   }
 
   _resolveTargetTCs(state) {
@@ -830,7 +1136,7 @@ export class UnifiedCircuitCoordinator {
 
   _detachRawTcSafe(rawTc, handle, errors) {
     if (!rawTc || typeof rawTc.detach !== 'function') return;
-    if (!isM20HandleRef(handle)) return;
+    if (handle === undefined || handle === null) return;
     // Real detach on raw TierController FIRST, then verify by reading state back.
     rawTc.detach(handle);
     const after = typeof rawTc.getState === 'function' ? rawTc.getState(handle) : null;
@@ -843,7 +1149,7 @@ export class UnifiedCircuitCoordinator {
     if (!this.reconcileDetachedTierControllers) return false;
     if (!state.pinned || !state.visible) return false;
     if (!rawTc || typeof rawTc.getState !== 'function' || typeof rawTc.isPinned !== 'function') return false;
-    if (!isM20HandleRef(handle)) return false;
+    if (!isSlotHandle(handle) && !isPositiveInt(handle)) return false;
 
     let tcState;
     try { tcState = rawTc.getState(handle); } catch { tcState = null; }
@@ -908,7 +1214,7 @@ export class UnifiedCircuitCoordinator {
           : this._resolveTargetTCs(state));
       const schedulers = opts.schedulers || (opts.scheduler ? [opts.scheduler] : this._resolveTargetSchedulers(state));
 
-      const handles = this._resolveM20Handles(state, opts.handle || null);
+      const handles = this._resolveM20Handles(state, opts.handle || (opts.explicitSlotId !== undefined ? opts.explicitSlotId : null));
       const summary = {
         componentId: state.componentId,
         pinned,
@@ -921,7 +1227,7 @@ export class UnifiedCircuitCoordinator {
         if (!tc) continue;
         let firstPinned = null;
         for (const handle of handles) {
-          if (!isM20HandleRef(handle)) continue;
+          if (!(isSlotHandle(handle) || isPositiveInt(handle))) continue;
           if (opts.skipTc) {
             continue;
           }
@@ -1025,6 +1331,27 @@ export class UnifiedCircuitCoordinator {
     }
   }
 
+  _unclaimedSchedulerInstanceIds(scheduler) {
+    const out = [];
+    if (!scheduler || !scheduler.records || typeof scheduler.records.forEach !== 'function') return out;
+    const claimed = new Set();
+    for (const st of this._components.values()) {
+      if (st.mergedInto || !st.schedulers.has(scheduler)) continue;
+      // A state that explicitly has a handle claims its scheduler instance; handleless states don't claim it away from a handle binding:
+      if (st.handles.size > 0 || st.tcSlotIds.size > 0) {
+        const sid = st.schedulerIds.get(scheduler);
+        if (sid !== undefined && sid !== null) claimed.add(sid);
+      } else if (st.explicitLogicalIds.size > 0) {
+        const sid = st.schedulerIds.get(scheduler);
+        if (sid !== undefined && sid !== null) claimed.add(sid);
+      }
+    }
+    scheduler.records.forEach((_rec, id) => {
+      if (!claimed.has(id)) out.push(id);
+    });
+    return out;
+  }
+
   synchronizeTarget(targetOrOptions, schedulerArg, handleOrInstanceIdArg) {
     let opts;
     if (isObject(targetOrOptions) && (
@@ -1047,106 +1374,225 @@ export class UnifiedCircuitCoordinator {
     }
 
     const tcGiven = opts.tierController !== undefined;
-    const rawTc = tcGiven ? this._unwrapTierController(opts.tierController) : null;
-    const handle = opts.handle || (isSlotHandle(opts.handleOrInstanceId) ? opts.handleOrInstanceId : null);
-    let componentId = opts.componentId !== undefined && opts.componentId !== null
-      ? opts.componentId
-      : (handle || (opts.handleOrInstanceId !== undefined ? opts.handleOrInstanceId : opts.instanceId));
+    const rawTc = tcGiven ? this._unwrapTierController(opts.tierController) : (this.tierController || null);
+    const scheduler = opts.scheduler || this.scheduler || null;
 
-    let state = this._components.get(this._resolveKey(componentId)) || null;
-    if (!state && opts.instanceId !== undefined && opts.instanceId !== null) {
-      state = this._components.get(this._resolveKey(opts.instanceId)) || null;
+    // Extract explicit identifiers (business logical IDs vs M20 handles kept distinct):
+    const m20Handle = opts.handle || (isSlotHandle(opts.handleOrInstanceId) ? opts.handleOrInstanceId : null);
+    const explicitSlotId = isPositiveInt(opts.slotId) ? opts.slotId : null;
+
+    // Logical id resolution per mission contract:
+    let logicalId = opts.componentId !== undefined && opts.componentId !== null ? opts.componentId : undefined;
+    if (logicalId === undefined && opts.instanceId !== undefined && opts.instanceId !== null) logicalId = opts.instanceId;
+    if (logicalId === undefined && opts.handleOrInstanceId !== undefined && opts.handleOrInstanceId !== null && !isObject(opts.handleOrInstanceId)) {
+      logicalId = opts.handleOrInstanceId; // handleOrInstanceId as string/number IS a logical instanceId/componentId!
     }
-    if (!state && handle) {
-      for (const candidate of this._components.values()) {
-        if (candidate.handles.has(handle)) { state = candidate; break; }
+    if (logicalId !== undefined && isObject(logicalId)) logicalId = undefined;
+
+    // Scheduler instance id:
+    let schedulerInstanceId = opts.instanceId !== undefined && opts.instanceId !== null ? opts.instanceId : undefined;
+    if (schedulerInstanceId !== undefined && typeof schedulerInstanceId === 'object') schedulerInstanceId = undefined;
+    if (schedulerInstanceId === undefined && opts.handleOrInstanceId !== undefined && !isObject(opts.handleOrInstanceId) && opts.handleOrInstanceId !== null) {
+      schedulerInstanceId = opts.handleOrInstanceId;
+    }
+    if (schedulerInstanceId === undefined && scheduler && m20Handle) {
+      // 1) Direct record.handle / explicit M20 slotId annotation on scheduler record if present:
+      if (scheduler.records && typeof scheduler.records.forEach === 'function') {
+        scheduler.records.forEach((rec, id) => {
+          if (schedulerInstanceId === undefined && rec && (rec.handle === m20Handle || (isPositiveInt(rec.slotId) && rec.slotId === m20Handle.slotId && rec.slotIdFromM20 === true))) {
+            schedulerInstanceId = id;
+          }
+        });
+      }
+      // 2) Unique unclaimed scheduler instanceId fallback (M28 record has no M20 handle field per scheduler.mjs:811-887):
+      //    When scheduler has exactly one instance not yet bound to another handle's state, link this handle to it.
+      if (schedulerInstanceId === undefined) {
+        const unclaimed = this._unclaimedSchedulerInstanceIds(scheduler);
+        if (unclaimed.length === 1) schedulerInstanceId = unclaimed[0];
+      }
+    }
+
+    // Collect all candidate states already known for any of these identifiers:
+    const candidates = [];
+    const pushCand = (st) => {
+      if (st && st.mergedInto) st = st.mergedInto;
+      if (st && !candidates.includes(st)) candidates.push(st);
+    };
+    if (m20Handle) pushCand(this._resolveState(m20Handle));
+    if (logicalId !== undefined) pushCand(this._resolveState(logicalId));
+    if (schedulerInstanceId !== undefined) pushCand(this._resolveState(schedulerInstanceId));
+    if (explicitSlotId !== null) pushCand(this._resolveState('m20slot:' + explicitSlotId));
+    if (scheduler && schedulerInstanceId !== undefined) {
+      for (const cand of Array.from(this._components.values())) {
+        if (cand.mergedInto || !cand.schedulers.has(scheduler)) continue;
+        if (cand.schedulerIds.get(scheduler) === schedulerInstanceId) pushCand(cand);
+      }
+    }
+
+    // Symmetric association when caller gave M20 handle (or state) without explicit scheduler instanceId and scheduler is provided:
+    // If handle's current candidate has no scheduler instance mapping yet and scheduler has EXACTLY ONE eligible handleless
+    // state bound to it (registered on scheduler, not tied to another handle), merge them into one canonical state.
+    if ((m20Handle || (candidates[0] && candidates[0].handles.size > 0 && !candidates.some((c) => c.explicitLogicalIds.size > 0))) && scheduler && schedulerInstanceId === undefined) {
+      const currentHasSchedInst = candidates.some((c) => c.schedulers.has(scheduler) && c.schedulerIds.get(scheduler) !== null && c.schedulerIds.get(scheduler) !== undefined)
+        || (m20Handle && (() => { const st = this._resolveState(m20Handle); return st && st.schedulerIds.get(scheduler) != null; })());
+      if (!currentHasSchedInst) {
+        const handlelessOnSched = [];
+        for (const cand of Array.from(this._components.values())) {
+          if (cand.mergedInto || candidates.includes(cand)) continue;
+          if (cand.handles.size > 0 || cand.tcSlotIds.size > 0) continue;
+          if (!cand.schedulers.has(scheduler)) continue;
+          const sid = cand.schedulerIds.get(scheduler);
+          if (sid === null || sid === undefined || !safeSchedulerGetInstance(scheduler, sid)) continue;
+          // Must not have explicit M20 handle binding on another TC object (candidate handleless check covers this).
+          // If state is tied to rawTc and cand is tied to a different non-overlapping TC, don't cross-bind:
+          if (rawTc && cand.tierControllers.size > 0) {
+            const candTcs = Array.from(cand.tierControllers).map((t) => this._unwrapTierController(t));
+            if (!candTcs.includes(rawTc)) continue;
+          }
+          handlelessOnSched.push(cand);
+        }
+        if (handlelessOnSched.length === 1) pushCand(handlelessOnSched[0]);
+      }
+    }
+
+    // Reverse-association when caller gave ID only (handleless state) and there is a unique compatible handle-only state:
+    if (!m20Handle && (logicalId !== undefined || schedulerInstanceId !== undefined)) {
+      // 1) Check if a state matching this logical ID/scheduler instance already exists without handle but a unique handle-only orphan exists for same bridge/tc:
+      const targetHandleless = candidates.find((c) => c.handles.size === 0 && c.tcSlotIds.size === 0) || null;
+      if (targetHandleless) {
+        const handleOrphans = this._findHandleOnlyCandidates(rawTc, targetHandleless, scheduler);
+        if (handleOrphans.length === 1) pushCand(handleOrphans[0]);
+      }
+    }
+
+    let state = null;
+    for (const cand of candidates) {
+      if (!state) state = cand;
+      else state = this._mergeStates(state, cand);
+    }
+
+    if (!state && !m20Handle && logicalId !== undefined && explicitSlotId === null) {
+      // Possibly an existing handle-only state should be reused if caller explicitly links via handleOrInstanceId or unique orphan:
+      const handleOrphans = this._findHandleOnlyCandidates(rawTc, null, scheduler, logicalId !== undefined ? logicalId : schedulerInstanceId);
+      if (handleOrphans.length === 1 && opts.autoAdoptOrphan !== false) {
+        state = handleOrphans[0];
       }
     }
 
     if (!state) {
-      state = this._ensureState(componentId, {
-        handle,
-        instanceId: opts.instanceId,
-        tierController: rawTc,
-        scheduler: opts.scheduler || this.scheduler,
+      const label = logicalId !== undefined ? logicalId : (schedulerInstanceId !== undefined ? schedulerInstanceId : (m20Handle ? m20Handle.slotId : (explicitSlotId || this._newCanonicalKey())));
+      state = this._createFreshState({
         layout: opts.layout,
         template: opts.template,
         slots: opts.slots,
-      });
-    } else {
-      // When state exists and synchronizeTarget is called on an unpinned coordinator with a pinned target TC:
-      // coordinator is authoritative for circuit state, so unpinned coordinator unpins stale target TC.
-      // When coordinator IS pinned, keep state.visible = true unless explicitly offscreen.
-      if (opts.visible !== undefined && opts.visible !== state.visible) {
-        if (opts.visible === true) this._markStateVisible(state);
-        else this._applyOffscreenState(state);
+      }, typeof label !== 'object' ? label : undefined);
+    }
+
+    // Bind all explicit identifiers onto the single canonical state:
+    if (logicalId !== undefined) {
+      this._bindLogicalId(state, logicalId, null);
+      state.canonicalLabel = logicalId;
+      state.componentId = logicalId;
+    }
+    if (opts.instanceId !== undefined && opts.instanceId !== null && typeof opts.instanceId !== 'object') {
+      this._bindLogicalId(state, opts.instanceId, null);
+      if (opts.componentId === undefined || opts.componentId === null) {
+        // keep logicalId as canonical label when provided, else instanceId
       }
-      if (!state.pinned && state.visible === false && handle) {
-        // Explicit synchronizeTarget is an attach/re-attach action for this handle.
-        this._markStateVisible(state);
+    }
+    if (schedulerInstanceId !== undefined && typeof schedulerInstanceId !== 'object') {
+      state.explicitLogicalIds.add(schedulerInstanceId);
+      this._bindStateAlias(state, schedulerInstanceId);
+      const curL = state.canonicalLabel;
+      if (curL === undefined || curL === null || isSlotHandle(curL) || (typeof curL === 'string' && (curL.startsWith('slot:') || curL.startsWith('ck:')))) {
+        state.canonicalLabel = schedulerInstanceId;
+        state.componentId = schedulerInstanceId;
       }
-      if (handle) {
-        state.handles.add(handle);
-        this._bindAlias(handle, state.key);
-        this._rememberHandleKey(state, handle);
-      }
-      this._bindAlias(componentId, state.key);
-      if (opts.instanceId !== undefined && opts.instanceId !== null) this._bindAlias(opts.instanceId, state.key);
+    }
+    if (m20Handle) this._addExplicitM20Handle(state, m20Handle);
+    if (explicitSlotId !== null) this._addExplicitM20Handle(state, explicitSlotId);
+
+    if (opts.visible !== undefined && opts.visible !== state.visible) {
+      if (opts.visible === true) this._markStateVisible(state);
+      else this._applyOffscreenState(state);
+    } else if (!state.visible && (m20Handle || opts.reactivate !== false)) {
+      // Explicit synchronizeTarget is an attach action for the component unless caller opted out:
+      if (opts.preserveInvisible !== true) this._markStateVisible(state);
     }
 
     if (rawTc) state.tierControllers.add(rawTc);
-    const scheduler = opts.scheduler || this.scheduler;
     if (scheduler) {
       this.attachToScheduler(scheduler);
       state.schedulers.add(scheduler);
-      const instanceId = resolveSchedulerInstanceId(
-        scheduler,
-        opts.instanceId,
-        opts.handleOrInstanceId,
-        handle ? opts.instanceId : state.componentId,
-        state,
-      );
-      if (instanceId !== null && instanceId !== undefined) {
-        state.schedulerIds.set(scheduler, instanceId);
-        this._bindAlias(instanceId, state.key);
+      let resolvedInstId = schedulerInstanceId;
+      if (resolvedInstId === undefined && state.schedulerIds.get(scheduler) !== undefined && state.schedulerIds.get(scheduler) !== null) {
+        resolvedInstId = state.schedulerIds.get(scheduler);
       }
+      if (resolvedInstId === undefined && logicalId !== undefined) resolvedInstId = logicalId;
+      this._bindSchedulerInstance(state, scheduler, resolvedInstId !== undefined ? resolvedInstId : null);
     }
 
     const policy = opts.policy || opts.fallbackPolicy;
     if (policy) state.policies.add(policy);
 
-    // Reconcile TC state against coordinator state (unpinned coordinator + pinned TC -> detach raw TC).
-    if (rawTc && handle && !state.pinned && tcGiven && opts.adoptTargetPin === true && rawTc.isPinned(handle)) {
+    if (rawTc && (m20Handle || state.handles.size > 0 || state.tcSlotIds.size > 0) && !state.pinned && opts.adoptTargetPin === true && m20Handle && rawTc.isPinned(m20Handle)) {
       state.pinned = true;
       state.tracker.pinnedToL3 = true;
     }
 
-    return this._syncStateTargets(state, {
+    const syncSummary = this._syncStateTargets(state, {
       tierControllers: rawTc ? [rawTc] : this._resolveTargetTCs(state),
       schedulers: scheduler ? [scheduler] : this._resolveTargetSchedulers(state),
       handleOrInstanceId: opts.handleOrInstanceId,
-      handle,
-      instanceId: state.schedulerIds.get(scheduler || this.scheduler || {}),
+      handle: m20Handle,
+      explicitSlotId,
+      instanceId: scheduler ? state.schedulerIds.get(scheduler) : undefined,
       unpinTierController: true,
       allowTcCatchUp: true,
       skipTc: opts.skipTc === true,
     });
+    syncSummary.componentId = state.canonicalLabel !== undefined && state.canonicalLabel !== null ? state.canonicalLabel : state.componentId;
+    syncSummary.trackedComponents = this._components.size;
+    return syncSummary;
+  }
+
+  _findHandleOnlyCandidates(rawTc, excludeState, scheduler, explicitIdHint) {
+    const out = [];
+    for (const cand of Array.from(this._components.values())) {
+      if (cand.mergedInto || cand === excludeState) continue;
+      if (cand.handles.size === 0 && cand.tcSlotIds.size === 0) continue;
+      // Skip states that already have a logical business ID (those belong to named components, not anonymous handles):
+      if (cand.explicitLogicalIds.size > 0) {
+        if (explicitIdHint !== undefined && cand.explicitLogicalIds.has(explicitIdHint)) out.push(cand);
+        continue;
+      }
+      if (cand.schedulerIds.size > 0) {
+        let nonNullSched = false;
+        for (const v of cand.schedulerIds.values()) if (v !== null && v !== undefined) nonNullSched = true;
+        if (nonNullSched && !(explicitIdHint !== undefined && Array.from(cand.schedulerIds.values()).includes(explicitIdHint))) continue;
+      }
+      if (rawTc) {
+        const candTcs = Array.from(cand.tierControllers).map((t) => this._unwrapTierController(t));
+        if (candTcs.length > 0 && !candTcs.includes(rawTc)) continue;
+      }
+      out.push(cand);
+    }
+    return out;
   }
 
   isPinned(componentId) {
-    const key = this._resolveKey(componentId);
-    const state = this._components.get(key);
+    const state = this._resolveState(componentId);
     if (!state) return false;
 
     if (state.pinned && state.visible) {
       // Lifecycle safety net: detect external detach on underlying TC (e.g. post-hoc runtime.tierController reassignment).
       const tcs = this._resolveTargetTCs(state);
-      const handles = this._resolveM20Handles(state, isSlotHandle(componentId) ? componentId : null);
+      const handles = this._resolveM20Handles(state, null);
       if (tcs.length > 0 && handles.length > 0) {
         let anyStillAttached = false;
         for (const tc of tcs) {
           for (const h of handles) {
-            if (!isM20HandleRef(h)) continue;
+            if (!isSlotHandle(h) && !isPositiveInt(h)) continue;
             const knownKey = isSlotHandle(h) ? `h:${h.slotId}` : `id:${h}`;
             const st = typeof tc.getState === 'function' ? tc.getState(h) : null;
             if (st !== null) {
@@ -1163,7 +1609,7 @@ export class UnifiedCircuitCoordinator {
           }
         }
         const allKnownDetached = handles.every((h) => {
-          if (!isM20HandleRef(h)) return false;
+          if (!isSlotHandle(h) && !isPositiveInt(h)) return false;
           for (const tc of tcs) {
             if (typeof tc.getState === 'function' && tc.getState(h) !== null) return false;
           }
@@ -1185,9 +1631,11 @@ export class UnifiedCircuitCoordinator {
   }
 
   get l3PinnedComponentsCount() {
+    // Count canonical state objects directly (1 entry per physical component in _components), never re-resolving by alias.
     let count = 0;
     for (const state of this._components.values()) {
-      if (this.isPinned(state.componentId)) count += 1;
+      if (state.mergedInto) continue;
+      if (state.pinned && state.visible) count += 1;
     }
     return count;
   }
@@ -1197,13 +1645,12 @@ export class UnifiedCircuitCoordinator {
   }
 
   shouldAllowDelta(componentId) {
-    const key = this._resolveKey(componentId);
-    const state = this._components.get(key);
+    const state = this._resolveState(componentId);
     if (!state) return true;
     if (state.pinned && state.visible) {
       // Check for external detach or M28 record replacement.
       this.isPinned(componentId);
-      const stAfter = this._components.get(key);
+      const stAfter = state.mergedInto || state;
       if (!stAfter || stAfter.pinned) {
         const schedulers = this._resolveTargetSchedulers(stAfter);
         for (const scheduler of schedulers) {
@@ -1217,7 +1664,7 @@ export class UnifiedCircuitCoordinator {
         }
       }
     }
-    const s2 = this._components.get(key);
+    const s2 = state.mergedInto || state;
     if (!s2 || !s2.visible) return false;
     return !(s2.pinned || s2.tracker.pinnedToL3);
   }
@@ -1297,11 +1744,9 @@ export class UnifiedCircuitCoordinator {
       state.bypassedL3Count += 1;
       state.deniedDeltaCount += 1;
       this.fallbackEventsByReason.CIRCUIT_OPEN += 1;
-      // Pinned L3 bypass increments tierCounts.l3 and fallbackCounts[CIRCUIT_OPEN] once per bypass on own metrics.
-
       if (opts.recordBlockedOnTc !== false) {
         const tcs = opts.tierControllers || this._resolveTargetTCs(state);
-        const handles = this._resolveM20Handles(state, isSlotHandle(componentId) ? componentId : null);
+        const handles = this._resolveM20Handles(state, opts.explicitTcHandle !== undefined ? opts.explicitTcHandle : (isSlotHandle(componentId) ? componentId : null));
         let tcRecorded = false;
         for (const tc of tcs) {
           for (const handle of handles) {
@@ -1342,7 +1787,7 @@ export class UnifiedCircuitCoordinator {
     state.irAttemptCount += 1;
     state.l3EventsTotal += 1;
     state.l3FallbackCount += 1;
-    state.lastReasonCode = reasonCode === FALLBACK_REASON_CODES.CIRCUIT_OPEN ? FALLBACK_REASON_CODES.OTHER : reasonCode;
+    state.lastReasonCode = (reasonCode === FALLBACK_REASON_CODES.CIRCUIT_OPEN || reasonCode === FALLBACK_REASON_CODES.OK) ? FALLBACK_REASON_CODES.OTHER : reasonCode;
     state.lastReason = reason || String(state.lastReasonCode);
     const prevTier = state.lastTier || 1;
     state.lastTier = 3;
@@ -1356,7 +1801,7 @@ export class UnifiedCircuitCoordinator {
     }
 
     const tcs = opts.tierControllers ? this._unwrapAllTierControllers(opts.tierControllers) : this._resolveTargetTCs(state);
-    const handles = this._resolveM20Handles(state, isSlotHandle(componentId) ? componentId : null);
+    const handles = this._resolveM20Handles(state, opts.explicitTcHandle !== undefined ? opts.explicitTcHandle : (isSlotHandle(componentId) ? componentId : null));
     let tcDidWrite = false;
     if (opts.forwardToTc !== false) {
       const reasonForTc = toNonCircuitReasonCode(state.lastReasonCode);
@@ -1365,7 +1810,7 @@ export class UnifiedCircuitCoordinator {
           if (!tc.isPinned(handle) && typeof tc.recordTier === 'function') {
             tc.recordTier(handle, 3, reasonForTc);
             tcDidWrite = true;
-            this._rememberHandleKey(state, handle);
+            try { this._rememberHandleKey(state, handle); } catch {}
           }
         }
       }
@@ -1382,7 +1827,7 @@ export class UnifiedCircuitCoordinator {
               tc.recordTier(handle, 3, toNonCircuitReasonCode(state.lastReasonCode));
               tcDidWrite = true;
             }
-            this._rememberHandleKey(state, handle);
+            try { this._rememberHandleKey(state, handle); } catch {}
           }
         }
       }
@@ -1411,7 +1856,7 @@ export class UnifiedCircuitCoordinator {
     });
 
     if (this.l3Handler) {
-      try { this.l3Handler(state.componentId, reason || 'l3-fallback', state.pinned); } catch (err) { this._recordHookError(err, 'l3Handler'); }
+      try { this.l3Handler(state.canonicalLabel !== undefined && state.canonicalLabel !== null ? state.canonicalLabel : state.componentId, reason || 'l3-fallback', state.pinned); } catch (err) { this._recordHookError(err, 'l3Handler'); }
     }
     if (this.onTransition) {
       this.onTransition({
@@ -1458,7 +1903,8 @@ export class UnifiedCircuitCoordinator {
       : (reasonCode === FALLBACK_REASON_CODES.OK ? FALLBACK_REASON_CODES.OTHER : reasonCode);
     if (own.tierCounts) {
       if (bypassed) {
-        // base.recordBlocked already increments tierCounts.l3 when TC metrics is own.
+        // Record L3-level bypass route on own metrics (shared metrics return early above).
+        if (own.tierCounts.l3 !== undefined) own.tierCounts.l3 += 1;
       } else {
         if (own.tierCounts.l3 !== undefined) own.tierCounts.l3 += 1;
         if (prevTier !== 3) {
@@ -1488,13 +1934,12 @@ export class UnifiedCircuitCoordinator {
       const tierNum = Number(event.tier) === 2 || event.tier === 'L2' || event.tier === 'l2' ? 2 : 1;
       state.lastTier = tierNum;
       const tcs = this._resolveTargetTCs(state);
-      const handles = this._resolveM20Handles(state, isSlotHandle(componentId) ? componentId : null);
+      const handles = this._resolveM20Handles(state, null);
       for (const tc of tcs) {
         for (const handle of handles) {
-          if (!tc.isPinned(handle) && tc.getState(handle) !== null) {
+          if (!tc.isPinned(handle)) {
             tc.recordTier(handle, tierNum, event.reasonCode || 0);
-          } else if (!tc.isPinned(handle) && state.handles.has(handle)) {
-            tc.recordTier(handle, tierNum, event.reasonCode || 0);
+            try { this._rememberHandleKey(state, handle); } catch {}
           }
         }
       }
@@ -1504,12 +1949,21 @@ export class UnifiedCircuitCoordinator {
   }
 
   getComponentState(componentId) {
-    const state = this._components.get(this._resolveKey(componentId));
+    const state = this._resolveState(componentId);
     if (!state) return null;
     const now = this.clock();
     const pinned = Boolean(state.pinned && state.visible);
+    for (const lid of state.explicitLogicalIds) {
+      if (typeof lid === 'string' && !lid.startsWith('ck:') && !lid.startsWith('slot:') && !lid.startsWith('m20slot:')) {
+        state.canonicalLabel = lid;
+        break;
+      }
+    }
+    const label = (typeof state.canonicalLabel === 'string' || typeof state.canonicalLabel === 'number')
+      ? state.canonicalLabel
+      : (typeof state.componentId !== 'object' && state.componentId !== null && state.componentId !== undefined ? state.componentId : state.key);
     return {
-      componentId: state.componentId,
+      componentId: label,
       key: state.key,
       visible: state.visible,
       pinned,
@@ -1537,9 +1991,11 @@ export class UnifiedCircuitCoordinator {
     const instances = [];
     let pinnedCount = 0;
     for (const state of this._components.values()) {
-      const snap = this.getComponentState(state.componentId);
+      if (state.mergedInto) continue;
+      const snap = this.getComponentState(state.key);
+      if (!snap) continue;
       instances.push(snap);
-      if (snap.pinned) pinnedCount += 1;
+      if (state.pinned && state.visible) pinnedCount += 1;
     }
     const fallbackCounts = Array.isArray(this.metrics?.fallbackCounts) || ArrayBuffer.isView(this.metrics?.fallbackCounts)
       ? Array.from(this.metrics.fallbackCounts)
@@ -1551,7 +2007,7 @@ export class UnifiedCircuitCoordinator {
       pinnedComponentsCount: this.l3PinnedComponentsCount,
       pinnedCount: this.l3PinnedComponentsCount,
       trackedComponents: instances.length,
-      pinnedInstances: instances.filter((i) => i.pinned).map((i) => i.componentId),
+      pinnedInstances: Array.from(new Set(instances.filter((i) => i.pinned).map((i) => i.componentId))),
       instances,
       fallbackEventsByReason: Object.assign({}, this.fallbackEventsByReason),
       fallbackCounts,
@@ -1560,7 +2016,7 @@ export class UnifiedCircuitCoordinator {
   }
 
   _clearAllTcSeenForState(state) {
-    state.tcSeenHandles = new WeakMap();
+    state.tcSeenHandles = new Map();
     state.lastKnownTcHandleKeys = new Map();
   }
 
@@ -1633,17 +2089,13 @@ export class UnifiedCircuitCoordinator {
       preserveInvisible: true,
       visible: true,
     });
-    if (!visible) {
-      return this._applyOffscreenState(state);
-    }
     const now = this._now(isObject(visibleOrEvent) && visibleOrEvent.nowMs !== undefined ? visibleOrEvent.nowMs : nowMs);
-
     if (!visible) {
       const result = this._applyOffscreenState(state);
       if (this.onTransition) {
         this.onTransition({
           type: result.unpinned ? 'circuit-reset-offscreen' : 'offscreen',
-          componentId: state.componentId,
+          componentId: state.canonicalLabel !== undefined && state.canonicalLabel !== null ? state.canonicalLabel : state.componentId,
           pinned: false,
           pinnedToL3: false,
           unpinned: result.unpinned,
@@ -1683,13 +2135,13 @@ export class UnifiedCircuitCoordinator {
   }
 
   mount(componentId, nowMs) {
-    const state = this._components.get(this._resolveKey(componentId));
+    const state = this._resolveState(componentId);
     if (state && state.visible) return this.getComponentState(componentId);
     return this.onVisibilityChange(componentId, true, nowMs);
   }
 
   unmount(componentId, options = {}) {
-    const state = this._components.get(this._resolveKey(componentId));
+    const state = this._resolveState(componentId);
     const res = this.onVisibilityChange(componentId, false);
     if (state && options.unregisterFromScheduler === true) {
       for (const scheduler of this._resolveTargetSchedulers(state)) {
@@ -1711,14 +2163,15 @@ export class UnifiedCircuitCoordinator {
   }
 
   _forgetState(state) {
-    for (const alias of Array.from(this._aliases.keys())) {
-      if (this._aliases.get(alias) === state.key) this._aliases.delete(alias);
+    for (const alias of Array.from(this._aliasToKey.keys())) {
+      if (this._aliasToKey.get(alias) === state.key) this._aliasToKey.delete(alias);
     }
     this._components.delete(state.key);
+    state.aliases.clear();
   }
 
   resetInstance(componentId) {
-    const state = this._components.get(this._resolveKey(componentId));
+    const state = this._resolveState(componentId);
     if (!state) return false;
     state.pinned = false;
     state.tracker.clearPin();
@@ -1788,14 +2241,18 @@ export class UnifiedCircuitCoordinator {
     if (!state.visible || this.isPinned(componentId) || (options.checkShouldAllowDelta !== false && !this.shouldAllowDelta(componentId))) {
       state.bypassedL3Count += 1;
       state.deniedDeltaCount += 1;
+      let tcBlocked = false;
       for (const tc of this._resolveTargetTCs(state)) {
-        for (const handle of this._resolveM20Handles(state, isSlotHandle(componentId) ? componentId : null)) {
-          if (tc.isPinned(handle) && typeof tc.recordBlocked === 'function') tc.recordBlocked(handle);
+        for (const handle of this._resolveM20Handles(state, null)) {
+          if (tc.isPinned(handle) && typeof tc.recordBlocked === 'function') {
+            tc.recordBlocked(handle);
+            tcBlocked = true;
+          }
         }
       }
       if (state.visible && state.pinned) {
         this.fallbackEventsByReason.CIRCUIT_OPEN += 1;
-        this._recordOwnL3Metrics(state, FALLBACK_REASON_CODES.CIRCUIT_OPEN, 3, false, false, true);
+        this._recordOwnL3Metrics(state, FALLBACK_REASON_CODES.CIRCUIT_OPEN, 3, false, tcBlocked, true);
       }
       return runL3Callback(state.visible ? 'bypass-l3' : 'offscreen');
     }
@@ -1805,7 +2262,7 @@ export class UnifiedCircuitCoordinator {
       out = attemptFn({ componentId: state.componentId, pinned: false, action: 'attempt', halfOpen: false });
     } catch (err) {
       const code = err && err.reasonCode !== undefined ? err.reasonCode : FALLBACK_REASON_CODES.OTHER;
-      this._recordL3FallbackInternal(componentId, { reasonCode: code, reason: 'attempt-error' });
+      this._recordL3FallbackInternal(state.key, { reasonCode: code, reason: 'attempt-error' });
       return runL3Callback('fallback-l3');
     }
 
@@ -1815,7 +2272,7 @@ export class UnifiedCircuitCoordinator {
         const isL2 = Number(value.tier) === 2 || value.tier === 'L2' || value.tier === 'l2';
         const isL1 = Number(value.tier) === 1 || value.tier === 'L1' || value.tier === 'l1';
         if (isL3) {
-          const r = this._recordL3FallbackInternal(componentId, {
+          const r = this._recordL3FallbackInternal(state.key, {
             reasonCode: value.reasonCode !== undefined ? value.reasonCode : FALLBACK_REASON_CODES.OTHER,
             reason: value.reason,
           });
@@ -1823,7 +2280,7 @@ export class UnifiedCircuitCoordinator {
           return Object.assign({}, value, { tier: 3, pinned: state.pinned, pinnedL3: state.pinned });
         }
         if (isL1 || isL2) {
-          this.recordChange(componentId, { tier: isL1 ? 1 : 2, reasonCode: value.reasonCode || 0 });
+          this.recordChange(state.key, { tier: isL1 ? 1 : 2, reasonCode: value.reasonCode || 0 });
         }
       }
       return value;
@@ -1847,7 +2304,7 @@ export class UnifiedCircuitCoordinator {
         reason: change,
       };
       if (typeof handlers.onL3 === 'function') return handlers.onL3(info);
-      if (this.l3Handler) return this.l3Handler(state.componentId, info.action, info.pinned);
+      if (this.l3Handler) return this.l3Handler(state.canonicalLabel !== undefined && state.canonicalLabel !== null ? state.canonicalLabel : state.componentId, info.action, info.pinned);
       return info;
     }
     const kind = change.kind || change.type || 'layout';
@@ -1875,7 +2332,7 @@ export class UnifiedCircuitCoordinator {
       if (extra && typeof extra.onL3 === 'function') {
         extra.onL3({ componentId: state.componentId, ops, pinned: state.pinned, action: 'bypass-l3' });
       } else if (this.l3Handler) {
-        this.l3Handler(state.componentId, 'pinned-l3', state.pinned);
+        this.l3Handler(state.canonicalLabel !== undefined && state.canonicalLabel !== null ? state.canonicalLabel : state.componentId, 'pinned-l3', state.pinned);
       }
       if (scheduler) {
         const instanceId = resolveSchedulerInstanceId(scheduler, extra && extra.instanceId, componentId, state.componentId, state);
@@ -1901,7 +2358,7 @@ export class UnifiedCircuitCoordinator {
       if (change && typeof change.onL3 === 'function') {
         change.onL3({ componentId: state.componentId, pinned: state.pinned, action: 'bypass-l3' });
       } else if (this.l3Handler) {
-        this.l3Handler(state.componentId, 'pinned-l3', state.pinned);
+        this.l3Handler(state.canonicalLabel !== undefined && state.canonicalLabel !== null ? state.canonicalLabel : state.componentId, 'pinned-l3', state.pinned);
       }
       if (scheduler) {
         const instanceId = resolveSchedulerInstanceId(scheduler, change && change.instanceId, componentId, state.componentId, state);
@@ -1973,7 +2430,7 @@ export class UnifiedCircuitCoordinator {
       };
       policy.isPinned = (instanceId) => {
         if (coordinator.isPinned(instanceId)) return true;
-        const st = coordinator._components.get(coordinator._resolveKey(instanceId));
+        const st = coordinator._resolveState(instanceId);
         if (st && !st.visible) return false;
         return raw.isPinned(instanceId);
       };
@@ -2110,11 +2567,32 @@ export class UnifiedCircuitCoordinator {
       get metrics() { return base.metrics || coordinator.metrics; },
       get clock() { return base.clock || coordinator.clock; },
       attach(handle) {
-        // Mounting/attaching makes component visible again.
-        const st = coordinator._ensureState(handle, { visible: true, tierController: base });
-        st.handles.add(handle);
-        coordinator._bindAlias(handle, st.key);
-        coordinator._rememberHandleKey(st, handle);
+        // Mounting/attaching makes component visible again. handle is TC handle (object) or TC slotId (positive int).
+        // Auto-adopt a single unique handleless pre-registered state sharing this tierController if handle has no state yet:
+        let targetSt = coordinator._resolveState(handle) || (isPositiveInt(handle) ? coordinator._resolveState('m20slot:' + handle) : null);
+        if (!targetSt && isSlotHandle(handle)) {
+          const orphan = coordinator._findUniqueHandlelessForHandle(handle, base, coordinator.scheduler || null);
+          if (orphan) targetSt = orphan;
+        } else if (!targetSt && isPositiveInt(handle)) {
+          // Numeric slotId attached via bridge: check handleless candidates by numeric label only if explicitly bound via TC (none implicit).
+          targetSt = null;
+        }
+        let st = targetSt || coordinator._createFreshState({ visible: true }, undefined);
+        if (!targetSt && isPositiveInt(handle)) { st.canonicalLabel = 'slot:' + handle; st.componentId = st.canonicalLabel; }
+        else if (!targetSt && isSlotHandle(handle)) { st.canonicalLabel = 'slot:' + handle.slotId; st.componentId = st.canonicalLabel; }
+        if (isSlotHandle(handle)) {
+          coordinator._addExplicitM20Handle(st, handle);
+          coordinator._bindStateAlias(st, handle);
+          coordinator._aliasToKey.set('m20slot:' + handle.slotId, st.key);
+        } else if (isPositiveInt(handle)) {
+          coordinator._addExplicitM20Handle(st, handle);
+        } else {
+          // Non-slotId object handles (custom TC _key): bind alias only (TC native isPinned will handle)
+          coordinator._bindStateAlias(st, handle);
+          if (!st.handles.has(handle) && isObject(handle)) st.handles.add(handle);
+        }
+        st.tierControllers.add(base);
+        try { coordinator._rememberHandleKey(st, handle); } catch {}
         if (!st.visible) coordinator._markStateVisible(st);
         st.visible = true;
         st.tracker.setVisible(true);
@@ -2126,11 +2604,11 @@ export class UnifiedCircuitCoordinator {
           st.lastTier = 1;
         }
         const res = base.attach(handle);
-        coordinator._rememberHandleKey(st, handle);
+        try { coordinator._rememberHandleKey(st, handle); } catch {}
         return res;
       },
       isPinned(handle) {
-        const state = coordinator._components.get(coordinator._resolveKey(handle));
+        const state = (isPositiveInt(handle) ? coordinator._resolveState('m20slot:' + handle) : coordinator._resolveState(handle));
         if (state) {
           if (state.pinned && state.visible) {
             // Self-heal if raw TC was detached behind coordinator's back (e.g. post-hoc runtime.tierController assignment).
@@ -2152,14 +2630,27 @@ export class UnifiedCircuitCoordinator {
         return base.isPinned(handle);
       },
       recordTier(handle, tier, reasonCode = 0) {
-        const state = coordinator._ensureState(handle, { tierController: base, preserveInvisible: !coordinator._components.has(coordinator._resolveKey(handle)) ? false : true });
-        if (!state.visible) {
-          // Bridge recordTier implies active component write attempt -> mark visible (M20 already checked isPinned).
-          coordinator._markStateVisible(state);
+        let st0 = coordinator._resolveState(handle) || (isPositiveInt(handle) ? coordinator._resolveState('m20slot:' + handle) : null);
+        if (!st0 && isSlotHandle(handle)) {
+          const orphan = coordinator._findUniqueHandlelessForHandle(handle, base, coordinator.scheduler || null);
+          if (orphan) st0 = orphan;
         }
-        state.handles.add(handle);
-        coordinator._bindAlias(handle, state.key);
-        coordinator._rememberHandleKey(state, handle);
+        const state = st0 || coordinator._createFreshState({ visible: true }, undefined);
+        if (!state.visible) coordinator._markStateVisible(state);
+        if (isSlotHandle(handle)) {
+          coordinator._addExplicitM20Handle(state, handle);
+          coordinator._bindStateAlias(state, handle);
+          coordinator._aliasToKey.set('m20slot:' + handle.slotId, state.key);
+        } else if (isPositiveInt(handle)) {
+          // Numeric TC slotId explicitly passed to bridge.recordTier -> bind to m20slot namespace so all bridge calls share it.
+          coordinator._addExplicitM20Handle(state, handle);
+          // Also allow resolving by slot number via bridge.isPinned(handle) (handled in isPinned via _resolveState('m20slot:'+handle)):
+        } else if (isObject(handle)) {
+          coordinator._bindStateAlias(state, handle);
+          if (!state.handles.has(handle)) state.handles.add(handle);
+        }
+        state.tierControllers.add(base);
+        try { coordinator._rememberHandleKey(state, handle); } catch {}
 
         if (tier === 3) {
           if (coordinator.isPinned(handle)) {
@@ -2235,11 +2726,31 @@ export class UnifiedCircuitCoordinator {
         return base.recordTier(handle, tier, reasonCode);
       },
       recordBlocked(handle) {
-        const state = coordinator._ensureState(handle, { tierController: base });
+        const key = isSlotHandle(handle) ? handle : (isPositiveInt(handle) ? 'm20slot:' + handle : handle);
+        let state = isSlotHandle(handle) ? coordinator._resolveState(handle) : (isPositiveInt(handle) ? coordinator._resolveState('m20slot:' + handle) : coordinator._resolveState(handle));
+        if (!state) {
+          state = coordinator._createFreshState({ visible: true }, undefined);
+          state.canonicalLabel = isSlotHandle(handle) ? 'slot:' + handle.slotId : (isPositiveInt(handle) ? 'slot:' + handle : state.key);
+          state.componentId = state.canonicalLabel;
+        }
+        if (isSlotHandle(handle)) coordinator._addExplicitM20Handle(state, handle);
+        else if (isPositiveInt(handle)) coordinator._addExplicitM20Handle(state, handle);
+        else coordinator._bindStateAlias(state, handle);
+        state.tierControllers.add(base);
+        if (!state.visible) coordinator._markStateVisible(state);
         state.bypassedL3Count += 1;
         state.deniedDeltaCount += 1;
         if (state.pinned) coordinator.fallbackEventsByReason.CIRCUIT_OPEN += 1;
-        return base.recordBlocked(handle);
+        const res = base.recordBlocked(handle);
+        if (coordinator.metrics !== base.metrics) {
+          if (coordinator.metrics && coordinator.metrics.tierCounts && coordinator.metrics.tierCounts.l3 !== undefined) {
+            coordinator.metrics.tierCounts.l3 += 1;
+          }
+          if (coordinator.metrics && typeof coordinator.metrics.recordFallback === 'function') {
+            coordinator.metrics.recordFallback(FALLBACK_REASON_CODES.CIRCUIT_OPEN);
+          }
+        }
+        return res;
       },
       detach(handle) {
         coordinator.onVisibilityChange(handle, false);
@@ -2265,7 +2776,6 @@ export class UnifiedCircuitCoordinator {
       },
     };
 
-    // isBridge method in comment earlier: attach helper via closure method on coordinator prototype below.
     this._bridges.add(bridge);
     this._bridgeToRaw.set(bridge, base);
     this._rawToBridge.set(base, bridge);
