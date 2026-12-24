@@ -675,6 +675,41 @@ function parseInlineStyleObject(strValue) {
   return values;
 }
 
+const DISABLED_IDL_TAGS = new Set(['button', 'fieldset', 'input', 'optgroup', 'option', 'select', 'textarea']);
+
+function syncDisabledIdlProperty(node) {
+  const tag = String(node && node.tagName || '').toLowerCase();
+  const isControl = DISABLED_IDL_TAGS.has(tag);
+  const ownDesc = Object.getOwnPropertyDescriptor(node, 'disabled');
+  if (ownDesc && !ownDesc.configurable) return;
+  try {
+    if (isControl) {
+      if (ownDesc && typeof ownDesc.get === 'function') return;
+      Object.defineProperty(node, 'disabled', {
+        configurable: true,
+        enumerable: ownDesc ? ownDesc.enumerable : true,
+        get() { return hasOwnAttr(this, 'disabled'); },
+        set(v) {
+          if (v) setAttributeGuarded(this, 'disabled', '', this._guardCtx || undefined);
+          else removeAttributeGuarded(this, 'disabled', this._guardCtx || undefined);
+        },
+      });
+    } else if (!ownDesc || ownDesc.get) {
+      // HTMLDivElement/HTMLSpanElement etc. have no `disabled` IDL reflection; a host
+      // base-class getter that treats `disabled` as an IDL boolean on all tags must be
+      // shadowed so `el.disabled` stays `undefined` (Chrome `!!div.disabled === false`).
+      Object.defineProperty(node, 'disabled', {
+        value: undefined,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    }
+  } catch {
+    // Non-extensible host node: attrs.disabled still reflects presence via hasAttribute.
+  }
+}
+
 function applyAttributeValue(node, key, strValue, isBooleanAttr, ctx = {}) {
   const attrs = getAttrs(node);
   if (key === 'id') {
@@ -717,14 +752,11 @@ function applyAttributeValue(node, key, strValue, isBooleanAttr, ctx = {}) {
     attrs.hidden = strValue;
     return;
   }
-  if (key === 'disabled' && isBooleanAttr) {
-    // Real UINode getter is `!!this.attrs.disabled` (tree.js:4173): '' would be falsy.
-    attrs.disabled = 'disabled';
-    node._disabledAttr = true;
-    return;
-  }
   attrs[key] = strValue;
-  if (isBooleanAttr && key === 'disabled') node._disabledAttr = true;
+  if (key === 'disabled') {
+    if (isBooleanAttr) node._disabledAttr = true;
+    syncDisabledIdlProperty(node);
+  }
 }
 
 function applyClassesDirect(node, tokens) {
@@ -758,6 +790,11 @@ function applyRemoveAttrValue(node, key) {
     }
     if (key === 'disabled') {
       delete node._disabledAttr;
+      const tag = String(node.tagName || '').toLowerCase();
+      const ownDesc = Object.getOwnPropertyDescriptor(node, 'disabled');
+      if (ownDesc && ownDesc.configurable && !DISABLED_IDL_TAGS.has(tag) && 'value' in ownDesc) {
+        delete node.disabled;
+      }
     }
   }
 }
@@ -862,17 +899,38 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
     const prevSet = currentClassSet(node);
     const nextTokens = parseClassTokens(strValue);
     const nextSet = new Set(nextTokens);
-    if (setsEqual(prevSet, nextSet)) {
+    let sameOrder = prevSet.size === nextTokens.length;
+    if (sameOrder) {
+      let i = 0;
+      for (const c of prevSet) {
+        if (c !== nextTokens[i]) { sameOrder = false; break; }
+        i += 1;
+      }
+    }
+    if (sameOrder) {
       return unchangedResult('same-value');
     }
     const removed = [];
     const added = [];
     for (const c of prevSet) if (!nextSet.has(c)) removed.push(c);
     for (const c of nextSet) if (!prevSet.has(c)) added.push(c);
+    if (added.length === 0 && removed.length === 0) {
+      if (shouldUseNativeMethods(node, ctx) && node.classList && 'value' in Object(node.classList)) {
+        node.classList.value = nextTokens.join(' ');
+      } else {
+        applyClassesDirect(node, nextTokens);
+      }
+      if (node.attrs && hasOwnAttr(node, 'class')) delete node.attrs.class;
+      node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
+      return makeResult(
+        { changed: true, dirty: 'none', reloaded: false },
+        { added, removed, classes: nextTokens.slice(), reason: 'order-only' },
+      );
+    }
     return applyClassChange(node, nextTokens, nextSet, { added, removed }, ctx);
   }
 
-  const hadKey = key === 'id' ? !!(node._id || hasOwnAttr(node, 'id')) : hasOwnAttr(node, key);
+  const hadKey = key === 'id' ? (!!node._id || hasOwnAttr(node, 'id')) : hasOwnAttr(node, key);
   const prevVal = readAttrRaw(node, key);
   if (isBooleanAttr) {
     if (hadKey) {
@@ -1264,6 +1322,7 @@ export function createDataset(node, ctx = {}) {
     if (s === '' || s.startsWith('data-')) return 'data-' + camelToKebab(s.startsWith('data-') ? s.slice(5) : s);
     return 'data-' + camelToKebab(s);
   };
+  const isValidDatasetName = (prop) => String(prop).indexOf('-') === -1;
 
   const target = Object.create(null);
   Object.defineProperty(target, Symbol.toStringTag, { value: 'DOMStringMap', enumerable: false, configurable: true });
@@ -1271,6 +1330,7 @@ export function createDataset(node, ctx = {}) {
   const proxy = new Proxy(target, {
     get(_t, prop) {
       if (typeof prop === 'symbol') return target[prop];
+      if (!isValidDatasetName(prop)) return undefined;
       const key = toAttrKey(prop);
       if (hasOwnAttr(node, key) && node.attrs[key] !== undefined) {
         return String(node.attrs[key]);
@@ -1279,16 +1339,18 @@ export function createDataset(node, ctx = {}) {
     },
     set(_t, prop, value) {
       if (typeof prop === 'symbol') return false;
+      if (!isValidDatasetName(prop)) throwDomException('SyntaxError', `Failed to set a named property on 'DOMStringMap': '${String(prop)}' is not a valid property name because it contains a hyphen ('-').`);
       setAttributeGuarded(node, toAttrKey(prop), String(value), ctx);
       return true;
     },
     deleteProperty(_t, prop) {
       if (typeof prop === 'symbol') return true;
+      if (!isValidDatasetName(prop)) return true;
       removeAttributeGuarded(node, toAttrKey(prop), ctx);
       return true;
     },
     has(_t, prop) {
-      if (typeof prop !== 'string') return false;
+      if (typeof prop !== 'string' || !isValidDatasetName(prop)) return false;
       return hasOwnAttr(node, toAttrKey(prop));
     },
     ownKeys() {
@@ -1296,13 +1358,14 @@ export function createDataset(node, ctx = {}) {
       const out = [];
       for (const key of Object.keys(node.attrs)) {
         if (key.startsWith('data-') && key.length > 5) {
-          out.push(kebabToCamel(key.slice(5)));
+          const camel = kebabToCamel(key.slice(5));
+          if (isValidDatasetName(camel)) out.push(camel);
         }
       }
       return out;
     },
     getOwnPropertyDescriptor(_t, prop) {
-      if (typeof prop !== 'string') return undefined;
+      if (typeof prop !== 'string' || !isValidDatasetName(prop)) return undefined;
       const key = toAttrKey(prop);
       if (!hasOwnAttr(node, key)) return undefined;
       return {
@@ -1311,6 +1374,14 @@ export function createDataset(node, ctx = {}) {
         enumerable: true,
         configurable: true,
       };
+    },
+    defineProperty(_t, prop, descriptor) {
+      if (typeof prop === 'symbol') return Reflect.defineProperty(target, prop, descriptor);
+      if (!isValidDatasetName(prop)) throwDomException('SyntaxError', `Failed to set a named property on 'DOMStringMap': '${String(prop)}' is not a valid property name because it contains a hyphen ('-').`);
+      if (descriptor && 'value' in descriptor) {
+        setAttributeGuarded(node, toAttrKey(prop), String(descriptor.value), ctx);
+      }
+      return true;
     },
   });
 
@@ -1344,11 +1415,38 @@ export const dataset = Object.assign(
   { forNode: createDataset, get: createDataset, create: createDataset },
 );
 
+const ASCII_WHITESPACE_RE = /[\t\n\f\r ]/;
+
+function throwDomException(name, message) {
+  if (typeof DOMException !== 'undefined') throw new DOMException(message, name);
+  const err = new Error(message);
+  err.name = name;
+  throw err;
+}
+
+function validateTokenArg(token) {
+  if (token.length === 0) {
+    throwDomException('SyntaxError', "Failed to execute on 'DOMTokenList': The token provided must not be empty.");
+  }
+  if (ASCII_WHITESPACE_RE.test(token)) {
+    throwDomException('InvalidCharacterError', "Failed to execute on 'DOMTokenList': The token provided ('" + token + "') contains HTML space characters, which are not valid in tokens.");
+  }
+}
+
+function orderedSetEquals(a, b) {
+  if (a.size !== b.size) return false;
+  const itB = b.values();
+  for (const x of a) {
+    if (itB.next().value !== x) return false;
+  }
+  return true;
+}
+
 export function createGuardedClassList(node, ctx = {}) {
-  const guard = (tokens, nextSetFn) => {
+  const guard = (nextSetFn) => {
     const prevSet = currentClassSet(node);
     const nextSet = nextSetFn(new Set(prevSet));
-    if (setsEqual(prevSet, nextSet)) {
+    if (setsEqual(prevSet, nextSet) && orderedSetEquals(prevSet, nextSet)) {
       return unchangedResult('same-value');
     }
     const added = [];
@@ -1359,22 +1457,23 @@ export function createGuardedClassList(node, ctx = {}) {
   };
 
   return {
-    add(...names) {
-      const clean = names.map((n) => String(n || '').trim()).filter((n) => n && !/\s/.test(n));
-      return guard(clean, (set) => {
-        for (const c of clean) set.add(c);
+    add() {
+      for (let i = 0; i < arguments.length; i += 1) validateTokenArg(String(arguments[i]));
+      return guard((set) => {
+        for (let i = 0; i < arguments.length; i += 1) set.add(String(arguments[i]));
         return set;
       });
     },
-    remove(...names) {
-      const clean = names.map((n) => String(n || '').trim()).filter(Boolean);
-      return guard(clean, (set) => {
-        for (const c of clean) set.delete(c);
+    remove() {
+      for (let i = 0; i < arguments.length; i += 1) validateTokenArg(String(arguments[i]));
+      return guard((set) => {
+        for (let i = 0; i < arguments.length; i += 1) set.delete(String(arguments[i]));
         return set;
       });
     },
     toggle(name, force) {
       const cls = String(name);
+      validateTokenArg(cls);
       const cur = currentClassSet(node);
       const has = cur.has(cls);
       const on = force === undefined ? !has : !!force;
@@ -1385,15 +1484,24 @@ export function createGuardedClassList(node, ctx = {}) {
     replace(oldName, newName) {
       const a = String(oldName);
       const b = String(newName);
+      validateTokenArg(a);
+      validateTokenArg(b);
       const cur = currentClassSet(node);
       if (!cur.has(a)) return false;
-      if (cur.has(b) && a !== b) {
-        cur.delete(a);
-        const prev = currentClassSet(node);
-        return guard([a, b], (set) => { set.delete(a); set.add(b); return set; }).changed;
-      }
-      if (cur.has(b) && a === b) return true;
-      guard([a, b], (set) => { set.delete(a); set.add(b); return set; });
+      guard((set) => {
+        if (a !== b) {
+          const rebuilt = new Set();
+          for (const c of set) {
+            if (c === a) {
+              if (!cur.has(b)) rebuilt.add(b);
+            } else {
+              rebuilt.add(c);
+            }
+          }
+          return rebuilt;
+        }
+        return set;
+      });
       return true;
     },
     contains(name) { return currentClassSet(node).has(String(name)); },
