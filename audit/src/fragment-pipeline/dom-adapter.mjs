@@ -130,19 +130,81 @@ function canonicalStyleMap(node, domAdapter) {
   return {};
 }
 
-function canonicalAttrMap(node, domAdapter) {
+// Tracks attribute names written through domAdapter.setAttribute on non-enumerable custom nodes
+// (e.g. adapters that store attributes in a private WeakMap and only expose get/setAttribute).
+const KNOWN_WRITTEN_ATTRS = new WeakMap();
+const COMMON_ATTR_NAMES = [
+  'id', 'data-key', 'title', 'value', 'src', 'href', 'type', 'disabled', 'checked', 'name',
+  'alt', 'role', 'hidden', 'placeholder', 'data-id', 'data-v', 'draggable', 'aria-label',
+];
+
+function recordKnownAttr(node, name) {
+  let set = KNOWN_WRITTEN_ATTRS.get(node);
+  if (!set) {
+    set = new Set();
+    KNOWN_WRITTEN_ATTRS.set(node, set);
+  }
+  set.add(String(name).toLowerCase());
+}
+
+function readAttributeViaInterface(node, name, domAdapter) {
+  if (domAdapter && typeof domAdapter.getAttribute === 'function') {
+    const v = domAdapter.getAttribute(node, name);
+    return v === undefined || v === null ? null : String(v);
+  }
+  if (typeof node.getAttribute === 'function') {
+    const v = node.getAttribute(name);
+    return v === undefined || v === null ? null : String(v);
+  }
+  return null;
+}
+
+function collectReadableAttrNames(node, domAdapter, extraAttrNames) {
+  const ordered = [];
+  const seen = new Set();
+  const push = (rawKey) => {
+    if (!rawKey) return;
+    const k = String(rawKey).toLowerCase();
+    if (k === 'class' || k === 'style' || seen.has(k)) return;
+    seen.add(k);
+    ordered.push(k);
+  };
+  if (node.attrs && typeof node.attrs === 'object') {
+    for (const k of Object.keys(node.attrs)) push(k);
+  }
+  if (node.attributes && typeof node.attributes === 'object') {
+    if (Array.isArray(node.attributes)) {
+      for (const a of node.attributes) if (a && a.name) push(a.name);
+    } else {
+      for (const k of Object.keys(node.attributes)) push(k);
+    }
+  }
+  if (domAdapter && typeof domAdapter.attributesOf === 'function') {
+    const list = domAdapter.attributesOf(node);
+    if (Array.isArray(list)) for (const k of list) push(k);
+    else if (list && typeof list === 'object') for (const k of Object.keys(list)) push(k);
+  }
+  const hasInterfaceGet = Boolean((domAdapter && typeof domAdapter.getAttribute === 'function') || typeof node.getAttribute === 'function');
+  if (hasInterfaceGet && (!node.attrs || Object.keys(node.attrs).length === 0)) {
+    const extra = [];
+    const written = KNOWN_WRITTEN_ATTRS.get(node);
+    if (written) for (const k of written) extra.push(k);
+    for (const k of COMMON_ATTR_NAMES) extra.push(k);
+    if (Array.isArray(extraAttrNames)) for (const k of extraAttrNames) if (k) extra.push(k);
+    extra.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const k of extra) push(k);
+  }
+  return ordered;
+}
+
+function canonicalAttrMap(node, domAdapter, extraAttrNames) {
   const out = {};
   if (!node) return out;
-  const raw = {};
-  if (node.attrs && typeof node.attrs === 'object') {
-    for (const k of Object.keys(node.attrs)) raw[k] = node.attrs[k];
-  } else if (domAdapter && typeof domAdapter.getAttribute === 'function' && node.attributes && typeof node.attributes === 'object') {
-    for (const k of Object.keys(node.attributes)) raw[k] = domAdapter.getAttribute(node, k);
-  }
-  for (const k of Object.keys(raw)) {
-    if (k === 'class' || k === 'style') continue;
-    const v = raw[k];
-    if (v !== undefined && v !== null) out[k] = String(v);
+  const names = collectReadableAttrNames(node, domAdapter, extraAttrNames);
+  for (const k of names) {
+    const v = readAttributeViaInterface(node, k, domAdapter);
+    if (v !== null) out[k] = v;
+    else if (node.attrs && node.attrs[k] !== undefined && node.attrs[k] !== null) out[k] = String(node.attrs[k]);
   }
   return out;
 }
@@ -163,13 +225,14 @@ function styleAttrPresent(node, domAdapter) {
   return Boolean(node.style && node.style._values && Object.keys(node.style._values).length > 0);
 }
 
-export function serializeDomNode(node, domAdapter) {
+export function serializeDomNode(node, domAdapter, attrNamesByTag = null) {
   if (nodeIsText(node, domAdapter)) {
     return escapeText(nodeTextValue(node, domAdapter));
   }
   const tag = String(node.tagName || node.tag || 'div').toLowerCase();
   let out = '<' + tag;
-  const attrs = canonicalAttrMap(node, domAdapter);
+  const hints = attrNamesByTag ? (attrNamesByTag.get(node) || attrNamesByTag.get('*') || null) : null;
+  const attrs = canonicalAttrMap(node, domAdapter, hints);
   for (const k of Object.keys(attrs)) out += ` ${k}="${escapeAttr(attrs[k])}"`;
   const classes = canonicalClassTokens(node, domAdapter);
   if (classAttrPresent(node, domAdapter) || classes.length > 0) {
@@ -185,32 +248,33 @@ export function serializeDomNode(node, domAdapter) {
   const kids = childrenArray(node, domAdapter);
   for (let i = 0; i < kids.length; i += 1) {
     if (i > 0 && nodeIsText(kids[i - 1], domAdapter) && nodeIsText(kids[i], domAdapter)) out += '<!---->';
-    out += serializeDomNode(kids[i], domAdapter);
+    out += serializeDomNode(kids[i], domAdapter, attrNamesByTag);
   }
   return out + '</' + tag + '>';
 }
 
-export function serializeDomChildren(rootNode, domAdapter) {
+export function serializeDomChildren(rootNode, domAdapter, attrNamesByNode = null) {
   const kids = childrenArray(rootNode, domAdapter);
   let out = '';
   for (let i = 0; i < kids.length; i += 1) {
     if (i > 0 && nodeIsText(kids[i - 1], domAdapter) && nodeIsText(kids[i], domAdapter)) out += '<!---->';
-    out += serializeDomNode(kids[i], domAdapter);
+    out += serializeDomNode(kids[i], domAdapter, attrNamesByNode);
   }
   return out;
 }
 
-export function snapshotDomNode(node, domAdapter) {
+export function snapshotDomNode(node, domAdapter, attrNamesByNode = null) {
   if (nodeIsText(node, domAdapter)) {
     return { type: 'text', text: nodeTextValue(node, domAdapter) };
   }
+  const hints = attrNamesByNode ? (attrNamesByNode.get(node) || null) : null;
   return {
     type: 'element',
     tag: String(node.tagName || node.tag || 'div').toLowerCase(),
-    attrs: canonicalAttrMap(node, domAdapter),
+    attrs: canonicalAttrMap(node, domAdapter, hints),
     classes: canonicalClassTokens(node, domAdapter),
     style: canonicalStyleMap(node, domAdapter),
-    children: childrenArray(node, domAdapter).map((c) => snapshotDomNode(c, domAdapter)),
+    children: childrenArray(node, domAdapter).map((c) => snapshotDomNode(c, domAdapter, attrNamesByNode)),
   };
 }
 
@@ -252,19 +316,20 @@ export function treesDeepEqual(a, b) {
   return true;
 }
 
-export function virtualTreeFromDom(rootNode, domAdapter) {
+export function virtualTreeFromDom(rootNode, domAdapter, attrNamesByNode = null) {
   let counter = 1;
   const toVirtual = (node) => {
     if (nodeIsText(node, domAdapter)) {
       const text = nodeTextValue(node, domAdapter);
       return { type: 'text', id: `live${counter++}`, text, key: null };
     }
+    const hints = attrNamesByNode ? attrNamesByNode.get(node) : null;
     const children = childrenArray(node, domAdapter).map(toVirtual);
     return {
       type: 'element',
       id: `live${counter++}`,
       tag: String(node.tagName || node.tag || 'div').toLowerCase(),
-      attrs: canonicalAttrMap(node, domAdapter),
+      attrs: canonicalAttrMap(node, domAdapter, hints),
       classes: canonicalClassTokens(node, domAdapter),
       style: canonicalStyleMap(node, domAdapter),
       children,
@@ -281,7 +346,7 @@ export function virtualTreeFromDom(rootNode, domAdapter) {
 
 // Canonical root snapshot ({ type:'root', children:[...] }) safe for ANY domAdapter
 // (uses adapter.snapshot when available, otherwise generic snapshotDomNode traversal).
-export function canonicalRootSnapshot(rootNode, domAdapter) {
+export function canonicalRootSnapshot(rootNode, domAdapter, attrNamesByNode = null) {
   if (domAdapter && typeof domAdapter.snapshot === 'function') {
     const snap = domAdapter.snapshot(rootNode);
     if (snap && Array.isArray(snap.children)) {
@@ -291,7 +356,7 @@ export function canonicalRootSnapshot(rootNode, domAdapter) {
   return {
     type: 'root',
     tag: '#root',
-    children: childrenArray(rootNode, domAdapter).map((c) => snapshotDomNode(c, domAdapter)),
+    children: childrenArray(rootNode, domAdapter).map((c) => snapshotDomNode(c, domAdapter, attrNamesByNode)),
   };
 }
 
@@ -664,6 +729,7 @@ export function createDomAdapter(options = {}) {
       const prev = adapter.getAttribute(node, name);
       const str = String(value == null ? '' : value);
       defaultSetAttribute(node, name, str);
+      recordKnownAttr(node, name);
       const changed = prev !== str;
       if (changed) {
         stats.attrWrites += 1;
@@ -873,6 +939,19 @@ export function applyPlanOps(adapter, rootNode, ops, meta = {}) {
   for (const c of oldLiveChildren) {
     if (c && c.id !== undefined && !oldIdToReal.has(c.id)) oldIdToReal.set(c.id, c);
   }
+  if (meta && meta.idToReal) {
+    if (meta.idToReal instanceof Map) {
+      for (const [id, realNode] of meta.idToReal.entries()) {
+        oldIdToReal.set(id, realNode);
+        oldIdSet.add(id);
+      }
+    } else if (typeof meta.idToReal === 'object') {
+      for (const k of Object.keys(meta.idToReal)) {
+        oldIdToReal.set(k, meta.idToReal[k]);
+        oldIdSet.add(k);
+      }
+    }
+  }
 
   const latestById = new Map();
   const collectLatest = (v) => {
@@ -1038,6 +1117,7 @@ export function applyPlanOps(adapter, rootNode, ops, meta = {}) {
       const parent = parentRef !== undefined && parentRef !== null ? (resolveAnchor(parentRef) || rootNode) : rootNode;
       const child = resolveNodeOrCreate(rawOp.domNode || rawOp.node);
       const before = rawOp.before ? (resolveAnchor(rawOp.before) || null) : null;
+      void parent;
       if (!child || !parent || child === parent) continue;
       insertChildAt(parent, child, before);
       structureChanged = true;
