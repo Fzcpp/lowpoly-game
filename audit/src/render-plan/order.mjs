@@ -9,6 +9,12 @@
 //   never inspects styles.
 // - Numeric orderPath (or explicit dfsIndex/localOrder) is the caller-supplied DFS position:
 //   within each positioned bucket items sort by that number directly, never re-phased by zClass.
+// - passIsland ambiguity contract: a bare single-value passIsland (no renderGroupChain,
+//   islandChain or parentPassIslandId) is a sibling segment switch - changing island id closes
+//   the previous island and opens the next one flat (never nested). Declare real nesting via
+//   renderGroupChain prefix chains, islandChain, or parentPassIslandId.
+// - Explicit non-null passIsland/targetId always wins; renderGroupChain only supplies default
+//   group-island context for items that omit passIsland.
 
 import {
   normalizeBatchKey,
@@ -240,13 +246,7 @@ function buildGroupIslandMap(entries) {
   return map;
 }
 
-function isBackdropIslandEntry(entry) {
-  if (entry.passIsland && entry.passIsland.kind === 'backdrop') return true;
-  if (entry.islandChain && entry.islandChain.some((island) => island.kind === 'backdrop')) return true;
-  return false;
-}
-
-function buildTargetFrames(entry, stack, groupIslandMap, context) {
+function buildTargetFrames(entry, stack, groupIslandMap) {
   const tokens = entry.groupChain;
   if (entry.passIsland && entry.passIsland.kind === 'backdrop'
     && !(entry.islandChain && entry.islandChain.length > 0)) {
@@ -263,23 +263,27 @@ function buildTargetFrames(entry, stack, groupIslandMap, context) {
     const frames = [];
     for (let k = 1; k <= tokens.length; k += 1) {
       const prefixKey = groupTokenPrefix(tokens, k);
-      const island = groupIslandMap.get(prefixKey);
+      const isLast = k === tokens.length;
+      const island = (isLast && entry.passIsland) ? entry.passIsland : groupIslandMap.get(prefixKey);
       if (!island) throw new RangeError(`renderGroupChain: unresolved group island for prefix ${prefixKey}`);
       frames.push(makeFrame(island, prefixKey, tokens.slice(0, k)));
     }
     return frames;
   }
   if (entry.passIsland) {
-    if (stack && stack.length > 0) {
-      const id = islandKey(entry.passIsland);
+    const selfFrame = makeFrame(entry.passIsland, null, null);
+    if (entry.parentPassIslandId !== null && stack && stack.length > 0) {
+      const selfId = islandKey(entry.passIsland);
       for (let i = stack.length - 1; i >= 0; i -= 1) {
-        if (stack[i].island && islandKey(stack[i].island) === id) return stack.slice(0, i + 1);
+        if (stack[i].island && islandKey(stack[i].island) === selfId) return stack.slice(0, i + 1);
       }
-      if (!(context && context.pushNestedDisabled)) {
-        return [...stack, makeFrame(entry.passIsland, null, null)];
-      }
+      const parentIdx = stack.findIndex((frame) => frame.island
+        && (frame.island.passIslandId === entry.parentPassIslandId || frame.island.targetId === entry.parentPassIslandId));
+      if (parentIdx >= 0) return [...stack.slice(0, parentIdx + 1), selfFrame];
     }
-    return [makeFrame(entry.passIsland, null, null)];
+    // Single-value passIsland without an explicit nesting signal is a sibling segment:
+    // switching 1 -> 2 -> 3 closes the previous island and opens the next one flat.
+    return [selfFrame];
   }
   return [];
 }
@@ -355,6 +359,13 @@ function normalizeEntry(raw, index, ctx) {
   const effectiveIsland = passIsland
     || (islandChain && islandChain.length > 0 ? islandChain[islandChain.length - 1] : null);
 
+  let parentPassIslandId = null;
+  if (raw.parentPassIslandId !== undefined && raw.parentPassIslandId !== null) {
+    parentPassIslandId = requireU32(raw.parentPassIslandId, `items[${index}].parentPassIslandId`);
+  } else if (raw.passIsland && typeof raw.passIsland === 'object' && raw.passIsland.parentPassIslandId !== undefined && raw.passIsland.parentPassIslandId !== null) {
+    parentPassIslandId = requireU32(raw.passIsland.parentPassIslandId, `items[${index}].passIsland.parentPassIslandId`);
+  }
+
   let hostId = null;
   if (raw.hostId !== undefined && raw.hostId !== null) hostId = normalizeId(raw.hostId, `items[${index}].hostId`);
   let hostPath = null;
@@ -400,6 +411,7 @@ function normalizeEntry(raw, index, ctx) {
     islandChain,
     hostId,
     hostPath,
+    parentPassIslandId,
     explicitSeq,
     sequenceOrder: explicitSeq !== null ? explicitSeq : numericOrderPath,
     explicitBarrier,
@@ -528,16 +540,34 @@ function prepareSortMetadata(entries) {
   const nodeDescriptors = new Map();
   for (const [key, list] of nodeBuckets) nodeDescriptors.set(key, chooseNodeDescriptor(list));
 
+  // Hosts that own a textPass item or a negative-z child keep DFS sibling index order
+  // (so host -> negative children -> textPass -> next sibling stays intact even with
+  // numeric zIndex); ordinary same-phase siblings compare numeric zIndex/zClass.
+  const specialNodePaths = new Set();
+  for (const entry of entries) {
+    if (entry.explicitBarrier !== null) continue;
+    if (entry.isTextPass) specialNodePaths.add(pathKey(entry.effectivePath));
+  }
+  for (const entry of entries) {
+    if (entry.explicitBarrier !== null || entry.isTextPass) continue;
+    if (entry.zValue < 0 && entry.effectivePath.length > 0) {
+      const parentKey = pathKey(entry.effectivePath.slice(0, -1));
+      if (nodeDescriptors.has(parentKey)) specialNodePaths.add(parentKey);
+    }
+  }
+
   for (const entry of entries) {
     const path = entry.effectivePath;
     const sortKey = [];
     for (let depth = 0; depth < path.length; depth += 1) {
       const prefix = path.slice(0, depth + 1);
-      const desc = nodeDescriptors.get(pathKey(prefix)) || null;
+      const prefixKey = pathKey(prefix);
+      const desc = nodeDescriptors.get(prefixKey) || null;
       const phase = entryBranchPhase(desc);
       let zKey = 0;
       if (phase === 1) zKey = desc ? desc.zValue : 0;
-      else if (phase === 4 && desc && desc.zSource === 'zClassNumeric') zKey = desc.zValue;
+      else if (phase === 4 && desc && !specialNodePaths.has(prefixKey)
+        && (desc.zSource === 'zIndex' || desc.zSource === 'zClassNumeric')) zKey = desc.zValue;
       sortKey.push(phase, zKey, prefix[depth]);
     }
     sortKey.push(entry.isTextPass ? 2 : 0);
@@ -569,6 +599,12 @@ function compareSortKeys(a, b) {
   return a.length - b.length;
 }
 
+// Ordering priority:
+// 1) positioned two-bucket partition;
+// 2) explicit dfsIndex / numeric orderPath (sequenceOrder) when every item supplies it;
+// 3) array orderPath tree key: node phase (negativeZ=1/flow=3/normalZ=4, textPass wrapped
+//    inside its host node), numeric zIndex/zClass among ordinary same-phase siblings,
+//    then DFS child index; subOrder/id final tie-breaks.
 function makeComparator(useSequence) {
   return (a, b) => {
     if (a.positioned !== b.positioned) return a.positioned ? 1 : -1;
@@ -724,10 +760,26 @@ export function buildDrawPlan(items, opts = {}) {
   for (const entry of entries) {
     if (entry.explicitBarrier !== null || entry.groupChain.length === 0) continue;
     if (entry.passIsland && entry.passIsland.kind === 'backdrop' && !(entry.islandChain && entry.islandChain.length > 0)) continue;
+    if (entry.explicitPassIsland) continue;
     const resolvedIsland = groupIslandMap.get(groupTokenPrefix(entry.groupChain, entry.groupChain.length));
     if (!resolvedIsland) continue;
-    entry.passIsland = resolvedIsland;
-    const repacked = packEntryBatchKey(entry.raw, entry.inputIndex, resolvedIsland, entry.resolvedClipSetId);
+    let effectiveIsland = resolvedIsland;
+    const rawTarget = entry.raw.targetId;
+    if (rawTarget !== undefined && rawTarget !== null && rawTarget !== resolvedIsland.targetId) {
+      if (rawTarget >= 1 && rawTarget <= 63) {
+        effectiveIsland = Object.freeze({
+          kindCode: resolvedIsland.kindCode,
+          kind: resolvedIsland.kind,
+          slot: rawTarget,
+          targetId: rawTarget,
+          passIslandId: resolvedIsland.kindCode * 64 + rawTarget,
+        });
+      } else if (rawTarget === 0) {
+        effectiveIsland = null;
+      }
+    }
+    entry.passIsland = effectiveIsland;
+    const repacked = packEntryBatchKey(entry.raw, entry.inputIndex, effectiveIsland, entry.resolvedClipSetId);
     entry.key = repacked.key;
     entry.packed = repacked.packed;
   }
@@ -735,7 +787,6 @@ export function buildDrawPlan(items, opts = {}) {
   const commands = [];
   let openRun = null;
   let islandStack = [];
-  let lastBackdropIsland = false;
 
   const flushRun = () => {
     if (!openRun) return;
@@ -768,7 +819,6 @@ export function buildDrawPlan(items, opts = {}) {
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i];
     const hard = isHardBarrierEntry(entry);
-    const context = { pushNestedDisabled: lastBackdropIsland };
 
     if (hard) {
       flushRun();
@@ -777,26 +827,23 @@ export function buildDrawPlan(items, opts = {}) {
         const extra = { itemId: entry.id };
         if (entry.slotId !== undefined) extra.slotId = entry.slotId;
         commands.push(explicitBarrierCommand(entry.explicitBarrier, entry.passIsland, extra));
-        lastBackdropIsland = false;
         continue;
       }
       if (entry.liveBarrier || entry.canvasBarrier) {
         const kind = entry.liveBarrier ? 'live' : 'canvas';
         commands.push(buildDrawCommand(kind, [entry], entry.packed, entry.passIsland, arrayMode));
-        lastBackdropIsland = false;
         continue;
       }
-      const frames = buildTargetFrames(entry, islandStack, groupIslandMap, context);
+      const frames = buildTargetFrames(entry, islandStack, groupIslandMap);
       openFramesTo(frames);
     } else {
-      const frames = buildTargetFrames(entry, islandStack, groupIslandMap, context);
+      const frames = buildTargetFrames(entry, islandStack, groupIslandMap);
       openFramesTo(frames);
     }
 
     if (entry.single) {
       flushRun();
       commands.push(buildDrawCommand('single', [entry], entry.packed, entry.passIsland, arrayMode));
-      lastBackdropIsland = isBackdropIslandEntry(entry);
       continue;
     }
     const topFrameKey = islandStack.length > 0 ? islandStack[islandStack.length - 1].key : '';
@@ -820,7 +867,6 @@ export function buildDrawPlan(items, opts = {}) {
         textPassKey,
       };
     }
-    lastBackdropIsland = isBackdropIslandEntry(entry);
   }
   flushRun();
   closeAllFrames();

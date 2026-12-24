@@ -161,7 +161,7 @@ test('P1-1 negative fixtures: real DFS orderPath yields host -> neg1 -> neg2 -> 
     mk({ id: 'z10', slotId: 16, orderPath: [0], positioned: true, zIndex: 10 }),
     mk({ id: 'z2', slotId: 17, orderPath: [1], positioned: true, zIndex: 2 }),
   ];
-  assert.deepEqual(drawIds(buildDrawPlan(zIndexItems)), ['z10', 'z2'], 'same-phase siblings follow DFS path order; zIndex sign only picks phase');
+  assert.deepEqual(drawIds(buildDrawPlan(zIndexItems)), ['z2', 'z10'], 'numeric zIndex compares numerically among same-phase siblings, like numeric zClass');
 
   const flowOrder = buildDrawPlan([
     mk({ id: 'flow', slotId: 30, orderPath: [0, 0], zClass: 'zero' }),
@@ -294,18 +294,20 @@ test('sibling pass islands emit LIFO open/close barriers and never batch across 
   ];
   const plan = buildDrawPlan(items);
   assert.deepEqual(plan.commands.map((cmd) => cmd.kind), [
-    'barrier', 'instanced', 'barrier', 'instanced', 'barrier', 'barrier',
+    'barrier', 'instanced', 'barrier', 'barrier', 'instanced', 'barrier',
   ]);
   assert.deepEqual(plan.commands.filter((cmd) => cmd.kind === 'barrier').map((cmd) => cmd.barrierKind), [
-    'pass-island-open', 'pass-island-open', 'pass-island-close', 'pass-island-close',
+    'pass-island-open', 'pass-island-close', 'pass-island-open', 'pass-island-close',
   ]);
   const runA = plan.commands[1];
-  const runB = plan.commands[3];
+  const runB = plan.commands[4];
   assert.deepEqual(Array.from(runA.instanceIndices), [1, 2]);
   assert.deepEqual(Array.from(runB.instanceIndices), [3, 4]);
   assert.equal(plan.commands[0].passIslandId, 1 * 64 + 1);
   assert.equal(plan.commands[0].passIslandKind, 'group');
-  assert.equal(plan.commands[2].passIslandId, 2 * 64 + 1);
+  assert.equal(plan.commands[2].passIslandId, 1 * 64 + 1);
+  assert.equal(plan.commands[3].passIslandId, 2 * 64 + 1);
+  assert.equal(plan.commands[3].passIslandKind, 'mask');
   assert.equal(runA.passIslandId, 1 * 64 + 1);
   assert.equal(runB.passIslandId, 2 * 64 + 1);
   assert.deepEqual(runA.batchKeyWords, runB.batchKeyWords);
@@ -618,29 +620,51 @@ test('P1-1 reviewer repro A/B: task-book fields only, nonzero-z host textPass an
   assert.deepEqual(drawIds(dfsSeqB), ['host', 'neg', 'tp']);
 });
 
-test('P1-2 reviewer repro: passIsland-only 1->2->1 nests LIFO; inner-first group chain opens non-zero islands', () => {
+test('P1-2 reviewer repro: passIsland-only siblings switch flat; inner-first group chain opens non-zero islands', () => {
   const island1 = { kind: 'opacity', id: 1 };
   const island2 = { kind: 'opacity', id: 2 };
-  const nestedPlan = buildDrawPlan([
+  const island3 = { kind: 'opacity', id: 3 };
+  const flatPlan = buildDrawPlan([
     mk({ id: 'a', slotId: 1, orderPath: [0], passIsland: island1 }),
     mk({ id: 'b', slotId: 2, orderPath: [1], passIsland: island2 }),
     mk({ id: 'c', slotId: 3, orderPath: [2], passIsland: island1 }),
   ]);
-  assert.deepEqual(nestedPlan.commands.map((cmd) => (cmd.kind === 'barrier'
+  assert.deepEqual(flatPlan.commands.map((cmd) => (cmd.kind === 'barrier'
     ? `${cmd.barrierKind}:${cmd.passIslandId}/${cmd.targetId}`
     : `draw:${cmd.items.map((item) => item.id).join(',')}`)), [
     'pass-island-open:65/1',
     'draw:a',
+    'pass-island-close:65/1',
     'pass-island-open:66/2',
     'draw:b',
     'pass-island-close:66/2',
+    'pass-island-open:65/1',
     'draw:c',
     'pass-island-close:65/1',
   ]);
-  for (const cmd of nestedPlan.commands) {
+
+  const cardsPlan = buildDrawPlan([
+    mk({ id: 'cardA', slotId: 1, orderPath: [0], passIsland: island1 }),
+    mk({ id: 'cardB', slotId: 2, orderPath: [1], passIsland: island2 }),
+    mk({ id: 'cardC', slotId: 3, orderPath: [2], passIsland: island3 }),
+  ]);
+  assert.deepEqual(cardsPlan.commands.map((cmd) => (cmd.kind === 'barrier'
+    ? `${cmd.barrierKind}:${cmd.passIslandId}/${cmd.targetId}`
+    : `draw:${cmd.items.map((item) => item.id).join(',')}`)), [
+    'pass-island-open:65/1',
+    'draw:cardA',
+    'pass-island-close:65/1',
+    'pass-island-open:66/2',
+    'draw:cardB',
+    'pass-island-close:66/2',
+    'pass-island-open:67/3',
+    'draw:cardC',
+    'pass-island-close:67/3',
+  ]);
+  for (const cmd of cardsPlan.commands) {
     if (cmd.kind !== 'barrier') continue;
-    assert.ok(cmd.passIslandId > 0, 'pass island open/close must carry non-zero passIslandId');
-    assert.ok(cmd.targetId > 0, 'pass island open/close must carry non-zero targetId');
+    assert.ok(cmd.passIslandId > 0);
+    assert.ok(cmd.targetId > 0);
   }
 
   const innerFirstPlan = buildDrawPlan([
@@ -662,6 +686,23 @@ test('P1-2 reviewer repro: passIsland-only 1->2->1 nests LIFO; inner-first group
     assert.ok(cmd.passIslandId > 0);
     assert.ok(cmd.targetId > 0);
   }
+
+  const parentNested = buildDrawPlan([
+    mk({ id: 'outer', slotId: 1, orderPath: [0], passIsland: island1 }),
+    mk({ id: 'inner', slotId: 2, orderPath: [1], passIsland: { kind: 'mask', id: 2 }, parentPassIslandId: 65 }),
+    mk({ id: 'outer-2', slotId: 3, orderPath: [2], passIsland: island1 }),
+  ]);
+  assert.deepEqual(parentNested.commands.map((cmd) => (cmd.kind === 'barrier'
+    ? `${cmd.barrierKind}:${cmd.passIslandId}`
+    : `draw:${cmd.items.map((item) => item.id).join(',')}`)), [
+    'pass-island-open:65',
+    'draw:outer',
+    'pass-island-open:130',
+    'draw:inner',
+    'pass-island-close:130',
+    'draw:outer-2',
+    'pass-island-close:65',
+  ]);
 
   const nullInGroup = buildDrawPlan([
     mk({ id: 'outer-a', slotId: 1, orderPath: [0], renderGroupChain: ['g1'], passIsland: { kind: 'opacity', id: 1 } }),
@@ -709,4 +750,41 @@ test('P2-6 renderGroupChain accepts baseline {kind, key, value} tokens with stab
   assert.match(tokenA, /^mask:obj#\d+$/);
   assert.equal(tokenA, tokenB, 'same object key keeps stable token');
   assert.notEqual(tokenA, tokenOther, 'different object keys get distinct tokens');
+});
+
+test('P1-1 explicit passIsland/targetId are preserved under the same renderGroupChain prefix', () => {
+  const items = [
+    { id: 'x1', slotId: 1, orderPath: [0], renderGroupChain: ['g1'], passIsland: { kind: 'opacity', id: 10 } },
+    { id: 'x2', slotId: 2, orderPath: [1], renderGroupChain: ['g1'], passIsland: { kind: 'opacity', id: 20 } },
+  ];
+  for (const withTargets of [false, true]) {
+    const input = withTargets
+      ? items.map((item, idx) => ({ ...item, targetId: idx === 0 ? 10 : 20 }))
+      : items;
+    const plan = buildDrawPlan(input);
+    assert.deepEqual(plan.commands.map((cmd) => (cmd.kind === 'barrier'
+      ? `${cmd.barrierKind}:${cmd.passIslandId}/${cmd.targetId}`
+      : `draw:${cmd.items.map((item) => item.id).join(',')}`)), [
+      'pass-island-open:74/10',
+      'draw:x1',
+      'pass-island-close:74/10',
+      'pass-island-open:84/20',
+      'draw:x2',
+      'pass-island-close:84/20',
+    ]);
+    const drawCommands = plan.commands.filter((cmd) => cmd.kind === 'instanced');
+    assert.equal(drawCommands.length, 2, 'different explicit passIsland ids must never merge into one command');
+    assert.deepEqual(drawCommands.map((cmd) => cmd.count), [1, 1]);
+    assert.deepEqual(drawCommands.map((cmd) => cmd.batchKey.targetId), [10, 20]);
+    assert.deepEqual(drawCommands.map((cmd) => cmd.passIslandId), [74, 84]);
+  }
+
+  const cachePlan = buildDrawPlan([
+    { id: 'c1', slotId: 1, orderPath: [0], renderGroupChain: ['g1'], passIsland: { kind: 'cache', id: 5 } },
+    { id: 'c2', slotId: 2, orderPath: [1], renderGroupChain: ['g1'], passIsland: { kind: 'cache', id: 6 } },
+  ]);
+  const cacheDraws = cachePlan.commands.filter((cmd) => cmd.kind === 'instanced');
+  assert.equal(cacheDraws.length, 2);
+  assert.deepEqual(cacheDraws.map((cmd) => cmd.batchKey.targetId), [5, 6]);
+  assert.deepEqual(cacheDraws.map((cmd) => cmd.passIslandId), [5 * 64 + 5, 5 * 64 + 6]);
 });

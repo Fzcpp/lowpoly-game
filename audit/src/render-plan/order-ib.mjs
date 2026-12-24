@@ -2,8 +2,9 @@
 // Pure JS; imports only the pure slots.mjs range merger. No Node built-ins.
 //
 // Two coordinate spaces are kept strictly separate:
-//  - Fixed slot pool: per-stride region with non-overlapping bytes, addressed as
-//    slotByteOffsetInPool = poolRegionByteBase + slotIndexInRegion * stride.
+//  - Fixed slot pool: one uniform slot span per slot index (default 256 bytes >= vec 208 / tex 128),
+//    addressed as slotByteOffsetInPool = poolBase + slotIndex * slotSpan; slot ids never shift
+//    when other slots are culled and different strides cannot overlap or inflate the pool.
 //  - Packed GPU instance buffer (WebGL2 has no baseInstance): instances packed in
 //    draw order, each run addressed as byteStart + (packIndex - firstInstance) * runStride.
 
@@ -16,31 +17,18 @@ export const STRIDE_ALIGNMENT = 4;
 export const MAX_INSTANCE_STRIDE = 4096;
 export const MAX_INSTANCE_BUFFER_BYTES = 256 * 1024 * 1024;
 
-// Fixed, visibility-independent pool region bases. Slot byte offsets use the stable
-// slotId (or a caller-provided poolSlotIndexResolver) inside each stride region, so
-// culling a slot never shifts other slots or other stride regions.
-export const POOL_REGION_BASE_BY_STRIDE = Object.freeze({
-  [VEC_STRIDE]: 0,
-  [TEX_STRIDE]: 1 << 20,
-});
+// Uniform per-slot span (256B >= VecInstance 208B and TexInstance 128B). A slot block is
+// [slotIndex * slotSpan, slotIndex * slotSpan + slotSpan), so any stride <= slotSpan fits
+// without cross-stride collisions and culling slots never moves other slots' bytes.
+export const DEFAULT_SLOT_SPAN = 256;
 
-export function resolvePoolRegionBase(stride, opts = {}) {
-  const s = validateStride(stride, opts);
-  const custom = opts.poolRegionBases;
-  if (custom !== undefined && custom !== null) {
-    let value;
-    if (custom instanceof Map) value = custom.get(s);
-    else if (typeof custom === 'object') value = custom[s];
-    if (value !== undefined) {
-      if (!Number.isInteger(value) || value < 0 || value % STRIDE_ALIGNMENT !== 0) {
-        throw new RangeError(`poolRegionBases[${s}]: must be ${STRIDE_ALIGNMENT}-byte aligned non-negative integer`);
-      }
-      return value;
-    }
+export function resolveSlotSpan(maxStride, opts = {}) {
+  const span = opts.slotSpan !== undefined ? opts.slotSpan : Math.max(DEFAULT_SLOT_SPAN, maxStride);
+  if (!Number.isInteger(span) || span < STRIDE_ALIGNMENT || span % STRIDE_ALIGNMENT !== 0) {
+    throw new RangeError(`slotSpan: expected integer >= ${STRIDE_ALIGNMENT} and ${STRIDE_ALIGNMENT}-byte aligned, got ${String(span)}`);
   }
-  if (s === VEC_STRIDE) return POOL_REGION_BASE_BY_STRIDE[VEC_STRIDE];
-  if (s === TEX_STRIDE) return POOL_REGION_BASE_BY_STRIDE[TEX_STRIDE];
-  return (2 * (1 << 20)) + s * 8192;
+  if (span < maxStride) throw new RangeError(`slotSpan: ${span} is smaller than stride ${maxStride}`);
+  return span;
 }
 
 const DRAW_KINDS = new Set(['instanced', 'single', 'canvas', 'live']);
@@ -198,17 +186,15 @@ export function buildOrderIb(plan, opts = {}) {
     totalInstances += slots.length;
   }
 
-  // Fixed slot pool: stable slot offsets (slotId * stride inside fixed per-stride regions);
-  // holes are allowed and culling slots never moves other slots or other stride regions.
-  const slotsByStride = new Map();
+  // Fixed slot pool: uniform fixed slot span per stable slot index (or poolSlotIndexResolver).
+  // Blocks never overlap across strides and culling a slot never shifts other slots.
+  const slotStrideById = new Map();
   for (const record of records) {
-    let list = slotsByStride.get(record.stride);
-    if (!list) {
-      list = [];
-      slotsByStride.set(record.stride, list);
-    }
-    for (const slot of record.slots) list.push(slot);
+    for (const slot of record.slots) slotStrideById.set(slot, record.stride);
   }
+  const strides = Array.from(new Set(records.map((record) => record.stride))).sort((a, b) => b - a);
+  const maxStride = strides.length > 0 ? strides[0] : 0;
+  const slotSpan = resolveSlotSpan(maxStride, opts);
   const poolBase = opts.baseByteOffset !== undefined ? opts.baseByteOffset : 0;
   if (!Number.isInteger(poolBase) || poolBase < 0 || poolBase % STRIDE_ALIGNMENT !== 0) {
     throw new RangeError(`buildOrderIb: baseByteOffset must be a ${STRIDE_ALIGNMENT}-byte aligned non-negative integer`);
@@ -226,44 +212,40 @@ export function buildOrderIb(plan, opts = {}) {
     }
     return slotId;
   };
-  const strides = Array.from(slotsByStride.keys()).sort((a, b) => b - a);
-  const poolRegions = [];
+  const uniqueSlots = Array.from(slotStrideById.keys()).sort((a, b) => a - b);
   const poolSlot = new Map();
-  let poolEnd = 0;
-  for (const stride of strides) {
-    const slotList = slotsByStride.get(stride).slice().sort((a, b) => a - b);
-    const regionBase = poolBase + resolvePoolRegionBase(stride, opts);
-    let maxIndex = 0;
-    for (const slot of slotList) {
-      const poolIndex = poolIndexFor(slot);
-      if (poolIndex > maxIndex) maxIndex = poolIndex;
-      const byteOffset = computePoolSlotByteOffset(regionBase, poolIndex, stride, opts);
-      poolSlot.set(slot, { slotByteOffsetInPool: byteOffset, regionKey: String(stride), slotIndexInRegion: poolIndex, stride });
-    }
-    const regionSpanBytes = (maxIndex + 1) * stride;
-    validateBufferRange(regionBase, regionSpanBytes, opts, `pool region stride ${stride}`);
-    const region = {
-      key: String(stride),
-      stride,
-      poolRegionByteBase: regionBase,
-      byteStart: regionBase,
-      byteEnd: regionBase + regionSpanBytes,
-      slotCount: slotList.length,
-      byteLength: regionSpanBytes,
-    };
-    poolRegions.push(region);
-    if (region.byteEnd > poolEnd) poolEnd = region.byteEnd;
+  let poolEnd = poolBase;
+  for (const slot of uniqueSlots) {
+    const poolIndex = poolIndexFor(slot);
+    const byteOffset = poolBase + poolIndex * slotSpan;
+    validateBufferRange(byteOffset, slotSpan, opts, `pool slot ${slot}`);
+    poolSlot.set(slot, {
+      slotByteOffsetInPool: byteOffset,
+      slotIndexInPool: poolIndex,
+      stride: slotStrideById.get(slot),
+    });
+    if (byteOffset + slotSpan > poolEnd) poolEnd = byteOffset + slotSpan;
   }
   const poolIntervals = [];
   for (const [slotId, info] of poolSlot) {
-    poolIntervals.push({ start: info.slotByteOffsetInPool, end: info.slotByteOffsetInPool + info.stride, slotId });
+    poolIntervals.push({ start: info.slotByteOffsetInPool, end: info.slotByteOffsetInPool + slotSpan, slotId });
   }
   poolIntervals.sort((a, b) => (a.start - b.start) || (a.slotId - b.slotId));
   for (let i = 1; i < poolIntervals.length; i += 1) {
     if (poolIntervals[i].start < poolIntervals[i - 1].end) {
-      throw new RangeError(`buildOrderIb: fixed pool ranges overlap for slots ${poolIntervals[i - 1].slotId} and ${poolIntervals[i].slotId}`);
+      throw new RangeError(`buildOrderIb: fixed pool slot blocks overlap for slots ${poolIntervals[i - 1].slotId} and ${poolIntervals[i].slotId}`);
     }
   }
+  const poolRegions = [{
+    key: 'slot-span',
+    slotSpan,
+    poolRegionByteBase: poolBase,
+    byteStart: poolBase,
+    byteEnd: poolEnd,
+    slotCount: uniqueSlots.length,
+    byteLength: poolEnd - poolBase,
+    strides: strides.slice(),
+  }];
 
   // Packed GPU buffer: runs laid out sequentially in plan order with non-overlapping byteStart.
   const packedBase = opts.packedBaseByteOffset !== undefined ? opts.packedBaseByteOffset : 0;
@@ -317,6 +299,7 @@ export function buildOrderIb(plan, opts = {}) {
     packToSlot,
     runs,
     poolRegions,
+    slotSpan,
     poolByteLength: poolEnd,
     packedByteLength: packedCursor,
     poolBaseByteOffset: poolBase,
@@ -585,19 +568,20 @@ function resolveRelativeRange(start, end, meta, opts, entry) {
       }
     }
   } else {
-    const poolChosen = tryBase(slotByteOffsetInPool);
-    if (poolChosen && slotByteOffsetInPool > 0) {
-      relStart = poolChosen[0];
-      relEnd = poolChosen[1];
-    } else if (start >= 0 && end <= stride) {
+    // Without an explicit poolByteOffset, ranges in [0, stride) are instance-relative.
+    // Only out-of-instance ranges fall back to absolute fixed-pool coordinates.
+    if (start >= 0 && end <= stride) {
       relStart = start;
       relEnd = end;
-    } else if (poolChosen) {
-      relStart = poolChosen[0];
-      relEnd = poolChosen[1];
     } else {
-      relStart = start;
-      relEnd = end;
+      const poolChosen = tryBase(slotByteOffsetInPool);
+      if (poolChosen) {
+        relStart = poolChosen[0];
+        relEnd = poolChosen[1];
+      } else {
+        relStart = start;
+        relEnd = end;
+      }
     }
   }
   if (!Number.isInteger(relStart) || !Number.isInteger(relEnd) || relStart < 0 || relEnd < relStart || relEnd > stride) {

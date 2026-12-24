@@ -153,7 +153,7 @@ test('culled items keep their logical slot ids when consumed by draw plan and or
   const ib = buildOrderIb(plan);
   assert.deepEqual(Array.from(ib.orderIndex), [5, 7]);
   assert.equal(ib.slotRange.has(6), false);
-  assert.deepEqual(ib.slotRange.get(7), [1, 7 * 208, 208]);
+  assert.deepEqual(ib.slotRange.get(7), [1, 7 * 256, 208]);
 });
 
 test('P2-5 world / transform.matrix transforms geometry corners before culling', () => {
