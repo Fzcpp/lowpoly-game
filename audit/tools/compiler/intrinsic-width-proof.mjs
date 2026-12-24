@@ -1353,27 +1353,28 @@ function uaDefaultDisplayForTag(tag) {
 
 function pushUniqueString(arr, v) {
   if (v === undefined || v === null) return;
-  const s = String(v).trim();
-  if (s && !arr.includes(s)) arr.push(s);
+  if (typeof v !== 'string') return;
+  if (!arr.includes(v)) arr.push(v);
 }
 
 // Collect distinct class attribute values from all input fields.
 // Real DOM has a SINGLE class attribute string; conflicting field values cannot be unioned.
+// An explicit '' or '   ' IS a provided class attribute (present in DOM with empty/whitespace value), NOT a missing field.
 function collectClassSources(node, stringsPool) {
   const sources = [];
   const add = (raw) => {
     if (raw === undefined || raw === null) return;
     if (Array.isArray(raw)) {
-      const joined = raw.map(String).filter(Boolean).join(' ').trim();
-      if (joined) pushUniqueString(sources, joined);
+      const joined = raw.map((x) => (x === undefined || x === null ? '' : String(x))).join(' ');
+      pushUniqueString(sources, joined);
       return;
     }
     if (raw instanceof Set) {
-      const joined = Array.from(raw).map(String).filter(Boolean).join(' ').trim();
-      if (joined) pushUniqueString(sources, joined);
+      const joined = Array.from(raw).map(String).join(' ');
+      pushUniqueString(sources, joined);
       return;
     }
-    if (typeof raw === 'string' && raw.trim()) pushUniqueString(sources, raw.trim().replace(/\s+/g, ' '));
+    if (typeof raw === 'string') pushUniqueString(sources, raw);
   };
   // Order of priority for authoritative string: staticClasses first (SEC_NODES binary truth), then attrs.class, attributes.class, className/classes:
   if (isPlainObj(node)) {
@@ -1561,10 +1562,10 @@ function losslessStyleArraysEquivalent(arrA, arrB) {
 
 function resolveInlineStyleInfo(node) {
   const rawSources = [];
-  if (!node || typeof node !== 'object') return { conflict: false, singleSource: null, sources: rawSources, normalizedItems: null, normalizedStyleText: '' };
+  if (!node || typeof node !== 'object') return { conflict: false, singleSource: null, sources: rawSources, normalizedItems: null, normalizedStyleText: '', attrPresent: false };
   const push = (v) => {
     if (v === undefined || v === null) return;
-    if (typeof v === 'string' && v.trim() === '') return;
+    if (typeof v !== 'string' && !(isPlainObj(v))) return;
     if (isPlainObj(v) && Object.keys(v).length === 0) return;
     rawSources.push(v);
   };
@@ -1573,7 +1574,7 @@ function resolveInlineStyleInfo(node) {
   push(node.cssText);
   if (isPlainObj(node.attrs)) push(node.attrs.style);
   if (isPlainObj(node.attributes)) push(node.attributes.style);
-  if (rawSources.length === 0) return { conflict: false, singleSource: null, sources: [], normalizedItems: null, normalizedStyleText: '' };
+  if (rawSources.length === 0) return { conflict: false, singleSource: null, sources: [], normalizedItems: null, normalizedStyleText: '', attrPresent: false };
   const normArrays = rawSources.map(normalizeLosslessDeclarationText);
   const firstArr = normArrays[0];
   let conflict = false;
@@ -1586,36 +1587,43 @@ function resolveInlineStyleInfo(node) {
     sources: rawSources,
     normalizedItems: firstArr,
     normalizedStyleText: firstArr.join('; '),
+    attrPresent: true,
   };
 }
 function resolveDirInfo(node) {
   const vals = [];
-  if (!node || typeof node !== 'object') return { value: undefined, conflict: false, sources: vals };
-  const add = (raw) => {
-    if (raw === undefined || raw === null) return;
-    const v = String(raw).trim().toLowerCase();
-    if (v && !vals.includes(v)) vals.push(v);
+  const rawStrs = [];
+  const pushRaw = (raw) => {
+    if (raw === undefined || raw === null || typeof raw === 'object') return;
+    const rs = String(raw);
+    if (!rawStrs.includes(rs)) rawStrs.push(rs);
+    const v = rs.trim().toLowerCase();
+    if (!vals.includes(v)) vals.push(v);
   };
-  add(node.dir);
-  if (isPlainObj(node.attrs)) add(node.attrs.dir);
-  if (isPlainObj(node.attributes)) add(node.attributes.dir);
+  if (!node || typeof node !== 'object') return { value: undefined, conflict: false, sources: vals, attrPresent: false, rawSources: rawStrs };
+  pushRaw(node.dir);
+  if (isPlainObj(node.attrs)) pushRaw(node.attrs.dir);
+  if (isPlainObj(node.attributes)) pushRaw(node.attributes.dir);
   const conflict = vals.length > 1;
-  return { value: vals.length > 0 ? vals[0] : undefined, conflict, sources: vals };
+  return { value: vals.length > 0 ? vals[0] : undefined, conflict, sources: vals, attrPresent: vals.length > 0, rawSources: rawStrs };
 }
 
 function resolveIdInfo(node) {
   const vals = [];
-  if (!node || typeof node !== 'object' || Array.isArray(node)) return { value: undefined, conflict: false, sources: vals };
+  const rawStrs = [];
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return { value: undefined, conflict: false, sources: vals, attrPresent: false, rawSources: rawStrs };
   const add = (raw) => {
     if (raw === undefined || raw === null) return;
     if (typeof raw === 'object') return;
-    const v = String(raw).trim();
-    if (v && !vals.includes(v)) vals.push(v);
+    const rs = String(raw);
+    if (!rawStrs.includes(rs)) rawStrs.push(rs);
+    const v = rs.trim();
+    if (!vals.includes(v)) vals.push(v);
   };
   add(node.id);
   if (isPlainObj(node.attrs)) add(node.attrs.id);
   if (isPlainObj(node.attributes)) add(node.attributes.id);
-  return { value: vals.length > 0 ? vals[0] : undefined, conflict: vals.length > 1, sources: vals };
+  return { value: vals.length > 0 ? vals[0] : undefined, conflict: vals.length > 1, sources: vals, attrPresent: vals.length > 0, rawSources: rawStrs };
 }
 
 function hasAnyNodeSourceConflict(node, stringsPool) {
@@ -1640,7 +1648,7 @@ function normalizeAttrs(node, stringsPool) {
     }
   }
   const idInfo = resolveIdInfo(node);
-  if (idInfo.value !== undefined) out.id = idInfo.value;
+  if (idInfo.attrPresent && idInfo.value !== undefined) out.id = idInfo.value;
   else delete out.id;
 
   const clsInfo = resolveClassInfo(node, stringsPool);
@@ -1648,12 +1656,12 @@ function normalizeAttrs(node, stringsPool) {
   else delete out.class;
 
   const dirInfo = resolveDirInfo(node);
-  if (dirInfo.value !== undefined) out.dir = dirInfo.value;
+  if (dirInfo.attrPresent && dirInfo.value !== undefined) out.dir = dirInfo.value;
   else delete out.dir;
 
   const styInfo = resolveInlineStyleInfo(node);
-  if (!styInfo.conflict && styInfo.singleSource !== null) {
-    // Attribute selector matching and equivalence check MUST see the exact same normalized string:
+  if (!styInfo.conflict && styInfo.attrPresent) {
+    // Attribute selector matching and equivalence check MUST see the exact same normalized string (including ''):
     out.style = styInfo.normalizedStyleText;
   } else {
     delete out.style;
@@ -1916,7 +1924,72 @@ function compoundHasOnlyKnownPositionPseudos(comp, prevKnown) {
       if (!prevKnown) return false;
     } else if (SELF_CONTAINED_STRUCTURAL_PSEUDOS.has(pc.name)) {
       if (!prevKnown) return false;
+    } else if ((pc.name === 'not' || pc.name === 'is' || pc.name === 'where') && pureSelfSubChainsSafe(pc, prevKnown)) {
+      continue;
     } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function pureSelfSubChainsSafe(pc, prevKnown) {
+  let subs = [];
+  if (typeof pc.arg === 'string' && pc.arg.trim()) {
+    try {
+      subs = splitSelectorListText(pc.arg);
+    } catch {
+      subs = splitTopLevelCommaList(pc.arg);
+    }
+  }
+  if (subs.length === 0) return false;
+  for (const sub of subs) {
+    if (typeof sub !== 'string' || !subjectCompoundIsPureSelfText(sub)) return false;
+    try {
+      const ast = parseSelector(sub);
+      if (!ast || !Array.isArray(ast.selectors) || ast.selectors.length !== 1) return false;
+      const ch = ast.selectors[0];
+      if (!Array.isArray(ch) || ch.length !== 1) return false;
+      if (!compoundIsSelfOnly(ch[0], prevKnown)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function splitTopLevelCommaList(text) {
+  const out = [];
+  let cur = '';
+  let depth = 0;
+  let quote = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < text.length) { cur += text[i + 1]; i += 1; }
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+    if (ch === '(') depth += 1;
+    if (ch === ')') depth = Math.max(0, depth - 1);
+    if (ch === ',' && depth === 0) { out.push(cur.trim()); cur = ''; continue; }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+function compoundIsSelfOnly(comp, prevKnown) {
+  if (!comp || (comp.pseudoElements && comp.pseudoElements.length > 0)) return false;
+  for (const pc of comp.pseudoClasses || []) {
+    if (SELF_CONTAINED_STRUCTURAL_PSEUDOS.has(pc.name)) {
+      if (!prevKnown) return false;
+    } else if (pc.name === 'not' || pc.name === 'is' || pc.name === 'where') {
+      if (!pureSelfSubChainsSafe(pc, prevKnown)) return false;
+    } else {
+      // Runtime pseudo-classes are already rejected for width-affecting rules; non-structural unknown pseudo -> not self-only.
       return false;
     }
   }
@@ -1932,7 +2005,7 @@ function selectorContextCertainty(chainAst, flags) {
   const aboveOpen = Boolean(flags.externalAboveUnknown);
 
   if (chainAst.length === 1) {
-    if (compoundHasOnlyKnownPositionPseudos(chainAst[0], !flags.externalPrevUnknown)) return 'both';
+    if (compoundIsSelfOnly(chainAst[0], !flags.externalPrevUnknown)) return 'both';
     return 'none';
   }
 
@@ -1985,31 +2058,38 @@ function collectRawStringsForAttrVariants(node, kind, stringsPool) {
   const vals = [];
   const pushStr = (v) => {
     if (typeof v !== 'string') return;
-    if (v.trim() === '') return;
     if (!vals.includes(v)) vals.push(v);
   };
   if (kind === 'class') {
-    for (const s of collectClassSources(node, stringsPool)) pushStr(s);
+    for (const s of collectClassSources(node, stringsPool)) {
+      pushStr(s);
+      pushStr(normalizeClassAttr(s));
+    }
     const norm = resolveClassInfo(node, stringsPool);
     if (norm.attrString !== undefined) pushStr(norm.attrString);
   } else if (kind === 'style') {
     const info = resolveInlineStyleInfo(node);
     for (const s of info.sources) {
-      if (typeof s === 'string') pushStr(s.trim());
+      if (typeof s === 'string') {
+        pushStr(s);
+        pushStr(s.trim());
+      }
     }
-    if (!info.conflict && info.normalizedStyleText) pushStr(info.normalizedStyleText);
+    if (info.attrPresent) pushStr(info.normalizedStyleText || '');
   } else if (kind === 'id') {
     pushStr(node.id);
     if (isPlainObj(node.attrs)) pushStr(node.attrs.id);
     if (isPlainObj(node.attributes)) pushStr(node.attributes.id);
     const info = resolveIdInfo(node);
-    if (info.value !== undefined) pushStr(info.value);
+    for (const rs of info.rawSources || []) pushStr(rs);
+    if (info.attrPresent && info.value !== undefined) pushStr(info.value);
   } else if (kind === 'dir') {
     pushStr(node.dir);
     if (isPlainObj(node.attrs)) pushStr(node.attrs.dir);
     if (isPlainObj(node.attributes)) pushStr(node.attributes.dir);
     const info = resolveDirInfo(node);
-    if (info.value !== undefined) pushStr(info.value);
+    for (const rs of info.rawSources || []) pushStr(rs);
+    if (info.attrPresent && info.value !== undefined) pushStr(info.value);
   }
   return vals;
 }
@@ -2017,19 +2097,24 @@ function collectRawStringsForAttrVariants(node, kind, stringsPool) {
 // Attribute selectors like [style*="blue"] or [class="a  b"] inspect the literal attribute string.
 // When multiple non-conflicting sources supply slightly different raw strings (e.g. extra spaces or
 // equivalent declaration order), build plausible attribute-map variants so matching is verified across all of them.
+// If the attribute is explicitly present (attrPresent), variants never drop the attribute key (empty '' stays present).
 function buildSelfAttrVariants(baseSelf, node, stringsPool) {
   if (!baseSelf || !baseSelf.attrs) return [baseSelf];
   const baseAttrs = baseSelf.attrs;
   let variants = [baseAttrs];
   for (const attrName of ['class', 'style', 'id', 'dir']) {
     const vals = collectRawStringsForAttrVariants(node, attrName, stringsPool);
-    const distinct = new Set([baseAttrs[attrName] === undefined ? null : baseAttrs[attrName], ...vals.map((v) => v === undefined ? null : v)]);
-    if (distinct.size <= 1) continue;
+    const hasKey = Object.prototype.hasOwnProperty.call(baseAttrs, attrName);
+    const distinctSet = new Set(vals);
+    if (hasKey) distinctSet.add(baseAttrs[attrName]);
+    const distinct = Array.from(distinctSet);
+    if (distinct.length === 0) continue;
+    if (distinct.length === 1 && hasKey && baseAttrs[attrName] === distinct[0]) continue;
     const next = [];
     for (const attrs of variants) {
       for (const v of distinct) {
         const copy = { ...attrs };
-        if (v === null) delete copy[attrName];
+        if (!hasKey && vals.length === 0) delete copy[attrName];
         else copy[attrName] = v;
         next.push(copy);
       }
@@ -2084,26 +2169,60 @@ function extractSubjectSelectorText(selectorText) {
   return selectorText.slice(lastCombEnd).trim();
 }
 
+// Scan subject compound text OUTSIDE quotes for any combinator char (whitespace, '>', '+', '~')
+// or ':root' (anywhere including inside :is()/:where()/:not() brackets), plus bracket-balanced check.
+function subjectCompoundIsPureSelfText(subjText) {
+  if (typeof subjText !== 'string' || !subjText) return false;
+  let quote = '';
+  for (let i = 0; i < subjText.length; i += 1) {
+    const ch = subjText[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '\\') { i += 1; continue; }
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '>' || ch === '+' || ch === '~') {
+      return false;
+    }
+    if (ch === ':') {
+      const rest = subjText.slice(i);
+      if (/^:root(?![a-zA-Z0-9_-])/i.test(rest)) return false;
+    }
+  }
+  return true;
+}
+
 const subjectCondCache = new Map();
-function subjectCompoundMatchesOnSelf(branchSelector, stateContext) {
+// Returns true (subject can/does match), false (subject PROVABLY cannot match in ANY ancestor/sibling context),
+// or undefined (unknown — never use as a negative match proof). Callers MUST check `=== false`.
+function subjectCompoundMatchesOnSelf(branchSelector, openBoundaryContext) {
   if (!subjectCondCache.has(branchSelector)) {
     const subjText = extractSubjectSelectorText(branchSelector);
+    const pureSelf = subjectCompoundIsPureSelfText(subjText);
     let compiled = null;
-    try {
-      compiled = compileSelectorList(subjText || '*');
-    } catch {
-      compiled = null;
+    if (pureSelf) {
+      try {
+        compiled = compileSelectorList(subjText);
+      } catch {
+        compiled = null;
+      }
     }
-    subjectCondCache.set(branchSelector, compiled);
+    subjectCondCache.set(branchSelector, { pureSelf, compiled });
   }
-  const c = subjectCondCache.get(branchSelector);
-  if (!c) return true; // if cannot isolate subject, do not short-circuit (conservative)
+  const entry = subjectCondCache.get(branchSelector);
+  if (!entry || !entry.pureSelf || !entry.compiled) return undefined;
   try {
-    const r = c.evaluateDetailed(stateContext);
-    // If subject compound itself is uncertain or matched, cannot prove rule cannot match via external ancestors:
-    return Boolean(!r || r.matched || r.uncertain);
+    // Evaluate on FULLY open boundary context so external ancestors/prevSiblings can NEVER produce a false NO
+    // from exhausting a truncated array:
+    const openSelfCtx = { self: openBoundaryContext.self, ancestors: undefined, prevSiblings: undefined };
+    const r = entry.compiled.evaluateDetailed(openSelfCtx);
+    if (r && r.matched === false && r.uncertain === false) return false;
+    if (r && r.matched === true) return true;
+    return undefined;
   } catch {
-    return true;
+    return undefined;
   }
 }
 
@@ -2229,8 +2348,8 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
         openList = [{ matched: false, uncertain: true }];
       }
       const openAllNotMatched = openList.every((x) => x && !x.matched && !x.uncertain);
-      const subjCanMatch = subjectCompoundMatchesOnSelf(branchSelector, stateContext);
-      if ((openAllNotMatched || !subjCanMatch) && !variantSplit) {
+      const subjCanMatch = subjectCompoundMatchesOnSelf(branchSelector, openBoundaryContext);
+      if ((openAllNotMatched || subjCanMatch === false) && !variantSplit) {
         definitelyMatched = false;
         definitelyNotMatched = true;
       } else {

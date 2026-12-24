@@ -3911,3 +3911,404 @@ test('R7 round-2 targeted neighborhood fuzz (>= 5000 cases on partial ancestors,
   assert.ok(lk2Checked >= 200, `expected at least 200 proven:true samples verified by LK2 wasm, got ${lk2Checked}`);
   console.log('    [R7 round-2 neighborhood fuzz] total=' + N + ', provenTrue=' + provenTrueTotal + ' (byCat=' + JSON.stringify(provenTrueByCategory) + '), oracleCheckedProvenTrue=' + oracleCheckedProvenTrue + ', oracle false positives=' + falsePositives + ', LK2 wasm checked=' + lk2Checked + ' (width delta>0.5px=' + lk2Changed + ')');
 });
+
+test('R8 review P1-1 reproductions: subject pseudo-class :is/:where/nested :not with combinators never short-circuit via truncated stateContext', () => {
+  const nodes = [
+    { tag: 'div', parentLocalIndex: null, staticClasses: 'hud', style: 'display:block; width:400px' },
+    { tag: 'div', parentLocalIndex: 0, staticClasses: 'score' },
+  ];
+  const baseRules = [
+    { selector: '.hud', declarations: 'display:block; width:400px' },
+    { selector: '.score', declarations: 'display:block; width:150px' },
+  ];
+  const airBit = (rules, ctxExtra) => {
+    const ab = compileAir1Package({
+      templates: [{ templateSourceId: 't', nodes, slots: [{ name: 's', kind: 'text', byteOffset: 0, targetType: 'f32', ownerNodeLocalIndex: 1 }] }],
+      styleRules: rules,
+      ...(ctxExtra && Object.keys(ctxExtra).length > 0 ? { styleContext: ctxExtra } : {}),
+      intrinsicWidthProof: 'strict',
+    });
+    return openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1;
+  };
+  const dangerDecl = { declarations: 'display:inline-block; width:auto' };
+  const selectors = [
+    ':is(body .score, html .score)',
+    ':not(:not(body .score))',
+    ':where(body .score, html .score)',
+    ':is(html > body .score, div.app > .score)',
+    ':not(:where(html body .score))',
+    ':where(:is(body .score))',
+    ':root .score',
+    ':not(:root) :root .score',
+  ];
+  const contexts = [
+    ['nodes .hud chain (no ctx.ancestors)', {}],
+    ['partial ctx.ancestors [div.app]', { ancestors: [{ tag: 'div', staticClasses: 'app' }] }],
+    ['empty ctx.ancestors []', { ancestors: [] }],
+    ['partial ctx.ancestors [div.inner]', { ancestors: [{ tag: 'div', staticClasses: 'inner' }] }],
+    ['partial ctx.ancestors [body]', { ancestors: [{ tag: 'body' }] }],
+  ];
+  for (const sel of selectors) {
+    for (const [label, ctxExtra] of contexts) {
+      const rules = [...baseRules, { selector: sel, ...dangerDecl }];
+      const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, { nodes, rules, ...ctxExtra });
+      assert.equal(r.proven, false, `${sel} with ${label} must be proven:false, got ${JSON.stringify(r)}`);
+      assert.equal(airBit(rules, ctxExtra), 0, `${sel} with ${label} strict AIR1 bit0 must be 0`);
+    }
+  }
+  // Pure self subject pseudo-class positive controls: no combinators inside subject, matching and non-matching both behave correctly:
+  const posSel1 = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, { nodes, rules: [...baseRules, { selector: ':is(.score)', declarations: 'width:150px' }] });
+  assert.equal(posSel1.proven, true, 'pure self :is(.score) fixed width must remain proven:true: ' + JSON.stringify(posSel1));
+  const posSel2 = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, { nodes, rules: [...baseRules, { selector: '.score:not(.off)', declarations: 'display:block; width:150px' }] });
+  assert.equal(posSel2.proven, true, 'pure self .score:not(.off) must remain proven:true: ' + JSON.stringify(posSel2));
+  const posSel3 = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, { nodes, rules: [...baseRules, { selector: '.off:not(.score)', declarations: 'display:inline-block; width:auto' }] });
+  assert.equal(posSel3.proven, true, 'non-matching pure self .off:not(.score) danger rule must not false-block fixed .score: ' + JSON.stringify(posSel3));
+  const posSel4 = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, { nodes, rules: [...baseRules, { selector: ':not(.score)', declarations: 'display:inline-block; width:auto' }] });
+  assert.equal(posSel4.proven, true, ':not(.score) certainly does not match .score target: ' + JSON.stringify(posSel4));
+});
+
+test('R8 review P1-2 reproductions: explicit empty/whitespace class/style/id/dir attribute sources are preserved (present in DOM, conflicts detected)', () => {
+  const airBit = (nodes, rules) => {
+    const ab = compileAir1Package({
+      templates: [{ templateSourceId: 't', nodes, slots: [{ name: 's', kind: 'text', byteOffset: 0, targetType: 'f32', ownerNodeLocalIndex: 1 }] }],
+      styleRules: rules,
+      intrinsicWidthProof: 'strict',
+    });
+    return openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1;
+  };
+  const checkFalse = (label, nodes, rules, expectedReason) => {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, { nodes, rules });
+    assert.equal(r.proven, false, `${label} must be proven:false, got ${JSON.stringify(r)}`);
+    if (expectedReason) assert.equal(r.reasonCode, expectedReason, `${label} reasonCode`);
+    assert.equal(airBit(nodes, rules), 0, `${label} strict AIR1 bit0 must be 0`);
+  };
+  const baseNodes = (targetExtra) => [
+    { tag: 'div', parentLocalIndex: null, staticClasses: 'hud', style: 'display:block; width:400px' },
+    { tag: 'div', parentLocalIndex: 0, ...targetExtra },
+  ];
+  for (const dirVal of [' ', '', '\t']) {
+    checkFalse(`attrs.dir=${JSON.stringify(dirVal)} with div[dir]`, baseNodes({ staticClasses: 'score', attrs: { dir: dirVal } }), [
+      { selector: '.score', declarations: 'display:block; width:150px' },
+      { selector: 'div[dir]', declarations: 'display:inline-block; width:auto' },
+    ]);
+  }
+  checkFalse('attrs.id="" with div[id]', baseNodes({ staticClasses: 'score', attrs: { id: '' } }), [
+    { selector: '.score', declarations: 'display:block; width:150px' },
+    { selector: 'div[id]', declarations: 'display:inline-block; width:auto' },
+  ]);
+  checkFalse('attrs.class=" " (only class source) with [class]', baseNodes({ attrs: { class: ' ' } }), [
+    { selector: '.hud', declarations: 'display:block; width:400px' },
+    { selector: 'div.score, div', declarations: 'display:block; width:150px' },
+    { selector: '[class]', declarations: 'display:inline-block; width:auto' },
+  ]);
+  checkFalse('attrs.class=" " (only class source) with [class=" "]', baseNodes({ attrs: { class: ' ' } }), [
+    { selector: 'div', declarations: 'display:block; width:150px' },
+    { selector: '[class=" "]', declarations: 'display:inline-block; width:auto' },
+  ]);
+  checkFalse('attrs.class="" (only class source) with [class]', baseNodes({ attrs: { class: '' } }), [
+    { selector: 'div', declarations: 'display:block; width:150px' },
+    { selector: '[class]', declarations: 'display:inline-block; width:auto' },
+  ]);
+  for (const blank of [' ', '']) {
+    checkFalse(`style width:150px vs attrs.style=${JSON.stringify(blank)}`, baseNodes({ style: 'display:block; width:150px', attrs: { style: blank } }), [], 'attribute-source-conflict');
+    checkFalse(`style width:150px vs attrs.style=${JSON.stringify(blank)} plus external div rule`, baseNodes({ style: 'display:block; width:150px', attrs: { style: blank } }), [{ selector: 'div', declarations: 'display:block; width:auto' }], 'attribute-source-conflict');
+  }
+  checkFalse("staticClasses:'' vs attrs.class:'score'", baseNodes({ staticClasses: '', attrs: { class: 'score' } }), [
+    { selector: '.score', declarations: 'display:block; width:150px' },
+    { selector: 'div', declarations: 'display:block; width:auto' },
+  ], 'attribute-source-conflict');
+  checkFalse("className:'' vs attrs.class:'score'", baseNodes({ className: '', attrs: { class: 'score' }, style: 'display:block; width:150px' }), [], 'attribute-source-conflict');
+  checkFalse("id:'' vs attrs.id:'x' with [id='x']", baseNodes({ id: '', attrs: { id: 'x' }, style: 'display:block; width:150px' }), [{ selector: '[id="x"]', declarations: 'width:auto; display:inline-block' }], 'attribute-source-conflict');
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    strings: ['div', ''],
+    nodes: [[0xffffffff, 0, 0, 0, 1, 0, 0, 0], [0, 0, 1, 0, 0, 0, 1, 0]],
+    rules: [{ selector: '[class]', declarations: 'display:inline-block; width:auto' }, { selector: 'div', declarations: 'display:block; width:150px' }],
+  }).proven, false, 'tuple node with explicit empty pool class "" has present class attribute so [class] matches -> proven:false');
+  // Tuple positive sanity with non-conflicting class:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    strings: ['div', '', 'score'],
+    nodes: [[0xffffffff, 0, 1, 0, 1, 0, 0, 0], [0, 0, 2, 0, 0, 0, 1, 0]],
+    rules: [{ selector: '.score', declarations: 'display:block; width:150px' }],
+  }).proven, true);
+
+  // Required positive control: node with NO class (materializeNodeForProof emits staticClasses:'') + normal inline style must prove true:
+  const cleanInlineNodes = [
+    { tag: 'div', parentLocalIndex: null, style: 'display:block; width:800px' },
+    { tag: 'div', parentLocalIndex: 0, style: 'display:block; width:150px' },
+  ];
+  const rInline = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, { nodes: cleanInlineNodes, rules: [] });
+  assert.equal(rInline.proven, true, 'single-source staticClasses-less node inline fixed width must remain proven:true');
+  const abInline = compileAir1Package({
+    templates: [{ templateSourceId: 't-clean', nodes: cleanInlineNodes, slots: [{ name: 's', kind: 'text', byteOffset: 0, targetType: 'f32', ownerNodeLocalIndex: 1 }] }],
+    intrinsicWidthProof: 'strict',
+  });
+  assert.equal(openTemplateDescriptors(abInline)[0].slots[0].slotFlags & 1, 1, 'compileAir1Package strict bit0 must be 1 for clean inline fixed-width node without class');
+  // Also explicit staticClasses:'' alone + inline style is one class source (no conflict) and remains proven:true:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', staticClasses: '', style: 'display:block; width:150px' } }).proven, true);
+});
+
+test('R8 targeted fuzz (>= 5,000 cases mixing subject :is/:where/:not combinator variants and empty/whitespace attribute sources) vs independent mini-DOM oracle', () => {
+  const rng = createRng(2026122518);
+  const N = 6500;
+  let provenTrueCount = 0;
+  let provenTrueCheckedAgainstOracle = 0;
+  let falsePositives = 0;
+
+  const subjectDangerSels = [
+    ':is(body .score, html .score)',
+    ':not(:not(body .score))',
+    ':where(body .score, html .score)',
+    ':is(body > .hud .score, .outer .score)',
+    ':not(:not(html body .score))',
+    ':where(:not(:not(body .score)))',
+    ':is(body .score, :root .score)',
+    ':is(.score:not(body .missing))',
+    ':not(:is(.other, body .score))',
+    ':is(div.app .score, body .score)',
+  ];
+  const safeSelfSels = [
+    '.score',
+    ':is(.score)',
+    '.score:not(.off)',
+    'div.score',
+    '.hud > .score',
+    '.hud .score',
+  ];
+  const attrDangerSels = ['[class]', '[id]', '[dir]', '[style]', '[class=" "]', '[class=""]', '[id=""]', '[dir=" "]', 'div[dir]', 'div[id]', '[style*="blue"]', '[style*="width"]'];
+  const blankVals = ['', ' ', '\t', '  '];
+  const goodStyles = ['display:block; width:150px', 'display:block; width:180px; min-width:0px'];
+  const coloredStyles = ['color:red; display:block; width:150px', 'color:blue; display:block; width:150px'];
+
+  function specOfR8(selText) {
+    const ast = parseSelector(selText);
+    let best = [0, 0, 0];
+    for (const chain of ast.selectors) {
+      let a = 0, b = 0, c = 0;
+      for (let i = 0; i < chain.length; i += 2) {
+        const comp = chain[i];
+        if (comp.tag) c += 1;
+        if (comp.id) a += 1;
+        b += (comp.classes || []).length + (comp.attributes || []).length;
+        for (const pc of comp.pseudoClasses || []) {
+          if (pc.name === 'where') continue;
+          if (pc.name === 'is' || pc.name === 'not') {
+            const argStrs = pc.selectors ? pc.selectors.map((x) => (typeof x === 'string' ? x : x.selector)) : [pc.arg];
+            for (const s of argStrs) {
+              if (typeof s !== 'string') continue;
+              try {
+                const sp = specOfR8(s);
+                if (sp[0] > a || (sp[0] === a && sp[1] > b)) { /* noop */ }
+                a = Math.max(a, 0);
+                void sp;
+              } catch {}
+            }
+            // simpler exact spec via recursive list:
+            let subBest = [0, 0, 0];
+            for (const s of argStrs) {
+              if (typeof s !== 'string') continue;
+              try {
+                const sp = specOfR8(s);
+                if (sp[0] > subBest[0] || (sp[0] === subBest[0] && (sp[1] > subBest[1] || (sp[1] === subBest[1] && sp[2] > subBest[2])))) subBest = sp;
+              } catch {}
+            }
+            a += subBest[0]; b += subBest[1]; c += subBest[2];
+          } else b += 1;
+        }
+        if (comp.pseudoElements) c += comp.pseudoElements.length;
+      }
+      if (a > best[0] || (a === best[0] && (b > best[1] || (b === best[1] && c > best[2])))) best = [a, b, c];
+    }
+    return best;
+  }
+  const cmpSp = (x, y) => x[0] !== y[0] ? x[0] - y[0] : (x[1] !== y[1] ? x[1] - y[1] : x[2] - y[2]);
+
+  function applyDecls(decls, state, spec, ordBase) {
+    for (const part of String(decls || '').split(';')) {
+      const ci = part.indexOf(':');
+      if (ci <= 0) continue;
+      const prop = part.slice(0, ci).trim().toLowerCase();
+      let val = part.slice(ci + 1).trim();
+      let imp = false;
+      if (/!\s*important\s*$/i.test(val)) { imp = true; val = val.replace(/!\s*important\s*$/i, '').trim(); }
+      val = val.toLowerCase();
+      const cur = state.get(prop);
+      const cand = { val, spec, imp, ord: ordBase };
+      if (!cur || (cand.imp !== cur.imp ? cand.imp : (cmpSp(cand.spec, cur.spec) !== 0 ? cmpSp(cand.spec, cur.spec) > 0 : cand.ord >= cur.ord))) state.set(prop, cand);
+    }
+  }
+
+  function buildRealDomR8(realHostNearestFirst, nodes, choices, hasBodyAbove) {
+    let curParent = null;
+    const hostEls = [];
+    if (hasBodyAbove) {
+      const bodyEl = createElement('body', { classes: [], attrs: { style: 'width:1200px' } }, null);
+      hostEls.push(bodyEl);
+      curParent = bodyEl;
+    }
+    const hostList = realHostNearestFirst.slice().reverse();
+    for (const h of hostList) {
+      if (hasBodyAbove && h.tag === 'body') continue;
+      const attrs = {};
+      if (h.staticClasses) attrs.class = h.staticClasses;
+      const el = createElement(h.tag || 'div', { classes: (h.staticClasses || '').split(/\s+/).filter(Boolean), attrs }, curParent);
+      if (curParent && !curParent.children.includes(el)) curParent.children.push(el);
+      hostEls.push(el);
+      curParent = el;
+    }
+    const nodeEls = new Array(nodes.length);
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i] || {};
+      const ch = choices[i] || 0;
+      const attrs = {};
+      const clsRaw = ch === 1 && n.attrs && n.attrs.class !== undefined ? n.attrs.class : (n.staticClasses !== undefined ? n.staticClasses : (n.attrs && n.attrs.class));
+      if (clsRaw !== undefined) attrs.class = clsRaw;
+      const stRaw = ch === 1 && n.attrs && n.attrs.style !== undefined ? n.attrs.style : (n.style !== undefined ? n.style : (n.attrs && n.attrs.style));
+      if (stRaw !== undefined) attrs.style = stRaw;
+      if (n.attrs && n.attrs.id !== undefined && ch === 1) attrs.id = n.attrs.id;
+      else if (n.id !== undefined) attrs.id = n.id;
+      else if (n.attrs && n.attrs.id !== undefined) attrs.id = n.attrs.id;
+      if (n.attrs && n.attrs.dir !== undefined && ch === 1) attrs.dir = n.attrs.dir;
+      else if (n.dir !== undefined) attrs.dir = n.dir;
+      else if (n.attrs && n.attrs.dir !== undefined) attrs.dir = n.attrs.dir;
+      let pEl;
+      if (n.parentLocalIndex === null || n.parentLocalIndex === undefined) pEl = curParent;
+      else pEl = nodeEls[n.parentLocalIndex];
+      const el = createElement(n.tag || 'div', { classes: (attrs.class || '').split(/\s+/).filter(Boolean), attrs }, pEl);
+      if (pEl && !pEl.children.includes(el)) pEl.children.push(el);
+      nodeEls[i] = el;
+    }
+    return { nodeEls, topHost: hostEls[0] || null };
+  }
+
+  function computeUnsafeR8(dom, targetIdx, rules) {
+    const computeEl = (el, inhDir) => {
+      const state = new Map();
+      for (let ri = 0; ri < rules.length; ri += 1) {
+        let m = false;
+        try { m = oracleMatchesSelectorList(el, rules[ri].selector); } catch { m = false; }
+        if (m) applyDecls(rules[ri].declarations, state, specOfR8(rules[ri].selector), ri * 1000);
+      }
+      if (el.attrs && el.attrs.style) applyDecls(el.attrs.style, state, [1, 0, 0], 1000000);
+      const w = state.get('width') ? state.get('width').val : 'auto';
+      const d = state.get('display') ? state.get('display').val : (el.tag === 'div' ? 'block' : 'inline');
+      const dirCss = state.get('direction') ? state.get('direction').val : null;
+      const dirAttr = el.attrs ? el.attrs.dir : undefined;
+      const dir = dirCss || (dirAttr === 'rtl' ? 'rtl' : (dirAttr === 'ltr' ? 'ltr' : inhDir));
+      return { width: w, display: d, direction: dir };
+    };
+    let p = dom.nodeEls[targetIdx].parent;
+    const chain = [];
+    while (p) { chain.unshift(p); p = p.parent; }
+    let inhDir = 'ltr';
+    let parentComp = { display: 'block', width: '1200px' };
+    for (const el of chain) { const c = computeEl(el, inhDir); inhDir = c.direction; parentComp = c; }
+    const t = computeEl(dom.nodeEls[targetIdx], inhDir);
+    if (t.direction === 'rtl') return 'rtl';
+    if (t.display === 'inline') return 'display:inline';
+    const pFlexGrid = parentComp.display === 'flex' || parentComp.display === 'inline-flex' || parentComp.display === 'grid' || parentComp.display === 'inline-grid';
+    if (t.display === 'inline-block' && t.width === 'auto' && !pFlexGrid) return 'shrink-to-fit inline-block auto';
+    if ((t.width === 'auto' || t.width === '100%' || t.width.endsWith('%')) && t.display === 'block' && parentComp.width === 'auto' && pFlexGrid === false && parentComp.display !== 'block') return 'percent/auto CB';
+    return null;
+  }
+
+  for (let iter = 0; iter < N; iter += 1) {
+    const nodes = [
+      { tag: 'div', parentLocalIndex: null, staticClasses: rng.chance(0.7) ? 'hud' : 'app hud', style: 'display:block; width:400px' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: rng.chance(0.8) ? 'score' : 'other', style: rng.pick(goodStyles) },
+    ];
+    const rules = [
+      { selector: '.score', declarations: 'display:block; width:150px' },
+    ];
+    let ctxAnc;
+    const ancMode = rng.int(5);
+    if (ancMode === 1) ctxAnc = [{ tag: 'div', staticClasses: 'app' }];
+    else if (ancMode === 2) ctxAnc = [{ tag: 'div', staticClasses: 'inner' }];
+    else if (ancMode === 3) ctxAnc = [];
+    else if (ancMode === 4) ctxAnc = [{ tag: 'body' }];
+
+    // Inject P1-1 style subject pseudo-class rules:
+    if (rng.chance(0.75)) {
+      rules.push({ selector: rng.pick(subjectDangerSels), declarations: rng.pick(['display:inline-block; width:auto', 'width:auto', 'display:inline']) });
+    } else if (rng.chance(0.5)) {
+      rules.push({ selector: rng.pick(safeSelfSels), declarations: 'display:block; width:160px' });
+    }
+
+    // Inject P1-2 style empty/whitespace attribute sources:
+    if (rng.chance(0.7)) {
+      const kind = rng.pick(['dir', 'id', 'class', 'style']);
+      const bv = rng.pick(blankVals);
+      if (kind === 'dir') {
+        nodes[1].attrs = { ...(nodes[1].attrs || {}), dir: bv };
+      } else if (kind === 'id') {
+        nodes[1].attrs = { ...(nodes[1].attrs || {}), id: bv };
+        if (rng.chance(0.3)) nodes[1].id = rng.pick(['', 'x', ' ']);
+      } else if (kind === 'class') {
+        if (rng.chance(0.4)) {
+          nodes[1].staticClasses = ''; // single-source empty class or explicit empty class
+          delete nodes[1].attrs?.class;
+          nodes[1].attrs = { ...(nodes[1].attrs || {}), class: rng.chance(0.5) ? bv : 'score' };
+          if (nodes[1].attrs.class === bv && rng.chance(0.7)) delete nodes[1].staticClasses;
+        } else {
+          delete nodes[1].staticClasses;
+          nodes[1].attrs = { ...(nodes[1].attrs || {}), class: bv };
+          if (rng.chance(0.3)) nodes[1].attrs.class = rng.chance(0.5) ? ' ' : '';
+        }
+      } else {
+        if (rng.chance(0.5)) nodes[1].attrs = { ...(nodes[1].attrs || {}), style: bv };
+        else { nodes[1].style = rng.pick(coloredStyles); nodes[1].attrs = { style: bv === ' ' ? coloredStyles[1] : bv }; }
+      }
+    }
+    if (rng.chance(0.45)) {
+      rules.push({ selector: rng.pick(attrDangerSels), declarations: rng.pick(['display:inline-block; width:auto', 'width:auto', 'display:block; width:auto']) });
+    }
+    if (rng.chance(0.2)) rules.push({ selector: 'body .score', declarations: 'display:inline-block; width:auto' });
+
+    const ctx = { nodes, rules };
+    if (ctxAnc !== undefined) ctx.ancestors = ctxAnc;
+    const res = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctx);
+    if (!res.proven) continue;
+    provenTrueCount += 1;
+
+    // Independent oracle over ALL plausible DOM interpretations (real external host chain vs omitted host chain):
+    const ambig = [];
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      if (!n) continue;
+      if (n.attrs && n.attrs.class !== undefined && n.attrs.class !== (n.staticClasses !== undefined ? n.staticClasses : n.attrs.class) && n.staticClasses !== undefined) ambig.push(i);
+      else if (n.attrs && n.attrs.style !== undefined && n.attrs.style !== n.style && n.style !== undefined) ambig.push(i);
+      else if (n.attrs && n.attrs.id !== undefined && n.id !== undefined && n.attrs.id !== n.id) ambig.push(i);
+    }
+    const choicesList = [];
+    for (let mask = 0; mask < (1 << ambig.length); mask += 1) {
+      const ch = new Array(nodes.length).fill(0);
+      for (let b = 0; b < ambig.length; b += 1) if (mask & (1 << b)) ch[ambig[b]] = 1;
+      choicesList.push(ch);
+    }
+    // Also consider interpretations where template root is direct child of body (vs nested in div.app):
+    const hostVariants = [
+      [{ tag: 'body' }],
+      [{ tag: 'div', staticClasses: 'app' }, { tag: 'body' }],
+    ];
+    const seenPair = new Set();
+    let unsafeReason = null;
+    for (const hv of hostVariants) {
+      for (const ch of choicesList) {
+        const key = JSON.stringify(ch) + JSON.stringify(hv);
+        if (seenPair.has(key)) continue;
+        seenPair.add(key);
+        const dom = buildRealDomR8(hv, nodes, ch, true);
+        const u = computeUnsafeR8(dom, 1, rules);
+        if (u) { unsafeReason = u; break; }
+      }
+      if (unsafeReason) break;
+    }
+    provenTrueCheckedAgainstOracle += 1;
+    if (unsafeReason) {
+      falsePositives += 1;
+      assert.fail(`R8 fuzz false positive (${unsafeReason}): prover=${res.reasonCode} ctx=${JSON.stringify(ctx)}`);
+    }
+  }
+  assert.equal(falsePositives, 0);
+  assert.ok(provenTrueCount > 100, `expected meaningful number of proven:true samples to cross-check, got ${provenTrueCount}`);
+  console.log('    [R8 targeted fuzz] total=' + N + ', provenTrue=' + provenTrueCount + ', oracleCheckedProvenTrue=' + provenTrueCheckedAgainstOracle + ', oracle false positives=' + falsePositives);
+});
