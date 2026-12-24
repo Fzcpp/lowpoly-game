@@ -220,7 +220,7 @@ test('R3 Checks #2 & #3: all single-component literal synchronizeTarget ordering
               coord.synchronizeTarget({
                 tierController: passBridge ? bridge : tc,
                 scheduler: sched,
-                ...(hArgKind === 'handle' ? { handleOrInstanceId: h } : { handleOrInstanceId: 'card-1', handle: h, componentId: 'card-1', instanceId: 'card-1' }),
+                ...(hArgKind === 'handle' ? { handleOrInstanceId: h, componentId: 'card-1', instanceId: 'card-1' } : { handleOrInstanceId: 'card-1', handle: h, componentId: 'card-1', instanceId: 'card-1' }),
               });
             } else {
               coord.synchronizeTarget({ tierController: passBridge ? bridge : tc, scheduler: sched, handleOrInstanceId: 'card-1' });

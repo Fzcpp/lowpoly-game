@@ -255,18 +255,23 @@ test('P2-1: synchronizeTarget({ tierController: bridge, handle }) never recurses
   }
   assert.equal(tc.isPinned(handle), true);
 
-  // Pass bridge itself as tierController target to synchronizeTarget: must unwrap to rawTc and converge without recursion.
+  // Pass bridge itself as tierController target to synchronizeTarget: unwraps to rawTc, no recursion, no visible detach.
   let syncRet;
   assert.doesNotThrow(() => {
     syncRet = coord.synchronizeTarget({ tierController: bridge, handle });
   }, 'synchronizeTarget with bridge must return normally without stack overflow');
 
-  // Coordinator was unpinned and is authoritative -> rawTc unpinned via real detach, both false.
-  assert.equal(tc.isPinned(handle), false, 'rawTc unpinned via real detach');
-  assert.equal(tc.getState(handle), null, 'rawTc state detached');
-  assert.equal(bridge.isPinned(handle), false);
+  assert.equal(tc.isPinned(handle), true, 'visible sync preserves underlying TC pin (pin-until-offscreen)');
+  assert.equal(bridge.isPinned(handle), true);
+  assert.equal(coord.isPinned(handle), true);
+  assert.equal(syncRet.pinned, true);
+  assert.deepEqual(syncRet.errors || [], []);
+
+  coord.onVisibilityChange(handle, false);
+  assert.equal(tc.isPinned(handle), false);
   assert.equal(coord.isPinned(handle), false);
-  assert.equal(syncRet.pinned, false);
+  coord.onVisibilityChange(handle, true);
+  assert.doesNotThrow(() => coord.synchronizeTarget({ tierController: bridge, handle }));
 
   // Also test when coordinator IS pinned and passed bridge + handle -> syncs pin into rawTc cleanly without stack overflow.
   for (let i = 0; i < 6; i += 1) {

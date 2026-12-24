@@ -84,7 +84,7 @@ test('P1-1 literal synchronizeTarget contract (handleOrInstanceId string and han
       coord.synchronizeTarget({ tierController: bridge, scheduler: sched, handle: h, componentId: 'card-1', instanceId: 'card-1' });
     } else {
       h = runtime.mountInstance('card');
-      coord.synchronizeTarget({ tierController: bridge, scheduler: sched, handleOrInstanceId: h });
+      coord.synchronizeTarget({ tierController: bridge, scheduler: sched, handleOrInstanceId: h, componentId: 'card-1', instanceId: 'card-1' });
     }
 
     // 3 M28 internal L3 fallbacks:

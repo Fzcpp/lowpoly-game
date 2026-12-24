@@ -102,7 +102,9 @@ test('1a. R4 P1-1 Path A (path 甲): A and B each do 1 L3 in same window (no imp
   const stA = coord._resolveState('compA');
   assert.equal(stA.handles.size, 1);
   assert.ok(stA.handles.has(hA));
-  assert.equal(stA.tracker.countInWindow(time.clock()), 0, 'compA window count is clean (0 from hB)');
+  const hBTags = stA.l3EventLog.filter((e) => e.owner === 'slot:' + hB.slotId);
+  assert.equal(hBTags.length, 0, 'compA window has ZERO timestamps belonging to hB');
+  assert.equal(stA.tracker.countInWindow(time.clock()), 1, 'compA window keeps compA own 1 real M28 L3 (no hB contamination)');
 
   // Step 5/6: ONLY hA does 5 real M20 L3 -> MUST NOT pin on any end!
   session.fail = false; // irrelevant to M20 fallbackToL3, which directly records L3

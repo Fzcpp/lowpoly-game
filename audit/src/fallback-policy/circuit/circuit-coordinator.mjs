@@ -362,7 +362,6 @@ export class UnifiedCircuitCoordinator {
       tcSeenHandles: new Map(),
       l3EventLog: [],
       autoBindSingleMount: options.autoBindSingleMount === true,
-      tcPinPushed: new Set(),
       lastKnownTcHandleKeys: new Map(),
       _metricsDedup: new Map(),
       mergedInto: null,
@@ -403,6 +402,8 @@ export class UnifiedCircuitCoordinator {
 
     const now = this.clock();
     const winMs = targetState.tracker.windowMs || this.windowMs;
+    if (sourceState.pinned && sourceState.handles.size === 0 && sourceState.tcSlotIds.size === 0) targetState._pinnedWithoutHandle = true;
+    if (sourceState.pinned && sourceState.handles.size > 0) targetState._pinnedWithHandle = true;
     const mergedLog = [];
     for (const log of [targetState.l3EventLog || [], sourceState.l3EventLog || []]) {
       for (const e of log) {
@@ -548,6 +549,7 @@ export class UnifiedCircuitCoordinator {
       if (v !== undefined && v !== null && !isObject(v)) explicitLogicalList.push(v);
     }
     let regMovedLog = [];
+    let explicitHandleWasPinnedFlag = false;
     const primaryLogical = options.componentId !== undefined && options.componentId !== null
       ? options.componentId
       : (options.instanceId !== undefined && options.instanceId !== null ? options.instanceId : (typeof componentId !== 'object' ? componentId : undefined));
@@ -558,7 +560,9 @@ export class UnifiedCircuitCoordinator {
       if (handleOwner && handleOwner.handles.has(explicitHandle)) {
         const conflictIds = Array.from(handleOwner.explicitLogicalIds).filter((lid) => !explicitLogicalList.includes(lid) && lid !== schedulerInstanceFromOpts(options));
         if (handleOwner.explicitLogicalIds.size > 0 && conflictIds.length > 0) {
-          regMovedLog = this._detachHandleFromState(handleOwner, explicitHandle);
+          const detInfo = this._detachHandleEx(handleOwner, explicitHandle);
+          regMovedLog = detInfo.movedLog;
+          if (detInfo.wasPinned) explicitHandleWasPinnedFlag = true;
         }
       }
       // Re-collect candidates cleanly from logical IDs (handle now points to its rightful owner or is detached):
@@ -625,14 +629,7 @@ export class UnifiedCircuitCoordinator {
     if (explicitHandle) this._addExplicitM20Handle(state, explicitHandle);
     if (explicitSlotId !== null && explicitSlotId !== undefined) this._addExplicitM20Handle(state, explicitSlotId);
     if (regMovedLog.length > 0) this._attachMovedL3Log(state, regMovedLog);
-    if ((explicitHandle || (explicitSlotId !== null && explicitSlotId !== undefined)) && !state.pinned) {
-      const beforeL = state.l3EventLog.length;
-      state.l3EventLog = state.l3EventLog.filter((e) => !String(e.owner).startsWith('lid:'));
-      if (state.l3EventLog.length !== beforeL) {
-        this._syncStateRingFromLog(state);
-        state.tracker.pinnedToL3 = false;
-      }
-    }
+    // Preserve the component's own window timestamps on handle binding (lid: and slot: belong to this component's history).
 
     const tcRaw = options.tierController ? this._unwrapTierController(options.tierController) : (this.tierController || null);
     if (tcRaw) state.tierControllers.add(tcRaw);
@@ -648,8 +645,12 @@ export class UnifiedCircuitCoordinator {
     const policy = options.policy || options.fallbackPolicy || this.policy;
     if (policy) state.policies.add(policy);
 
+    if (state.visible && (state.pinned || explicitHandleWasPinnedFlag || this._anyBoundTcHandlePinned(state))) {
+      state.pinned = true;
+      state.tracker.pinnedToL3 = true;
+    }
     if (state.pinned && state.visible) {
-      this._syncStateTargets(state, { allowTcCatchUp: true, allowUnpinTc: false });
+      this._syncStateTargets(state, { syncVisibleTcPin: true });
     }
 
     if (this.onTransition) {
@@ -720,19 +721,65 @@ export class UnifiedCircuitCoordinator {
   }
 
   _clearOwnedL3Log(state) {
+    state._pinnedWithoutHandle = false;
+    state._pinnedWithHandle = false;
+    state.pinnedAt = null;
     state.l3EventLog = [];
     state.tracker.l3FallbackCount = 0;
     state.tracker.timestamps.fill(NaN);
     state.tracker.ringPtr = 0;
   }
 
-  _detachHandleFromState(sourceState, handle) {
-    if (!sourceState || handle === undefined || handle === null) return [];
+  _pinRawTcHandle(rawTc, handle, nowMs) {
+    // Non-synthetic authoritative pin placement on raw TierController:
+    // Uses public rawTc.attach(handle) to obtain TierController's own per-handle state object and sets
+    // state.pinned / pinnedAt / currentTier directly — NEVER calls recordTier, NEVER touches timestamps
+    // or l3FallbackCount / l3ReasonCounts / tierCounts.l3.
+    if (!rawTc || typeof rawTc.attach !== 'function' || handle === undefined || handle === null) return false;
+    const wasPinned = Boolean(rawTc.isPinned(handle));
+    const st = rawTc.attach(handle);
+    const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : this.clock();
+    if (!st.pinned) {
+      st.pinned = true;
+      st.pinnedAt = now;
+      st.currentTier = 3;
+      const m = rawTc.metrics;
+      if (m && m.tierCounts) {
+        if (m.tierCounts.pinnedComponents !== undefined) m.tierCounts.pinnedComponents += 1;
+        if (m.tierCounts.circuitOpened !== undefined) m.tierCounts.circuitOpened += 1;
+      }
+    }
+    void wasPinned;
+    return Boolean(st.pinned);
+  }
+
+  _anyBoundTcHandlePinned(state) {
+    const tcs = this._resolveTargetTCs(state);
+    const handles = this._resolveM20Handles(state, null);
+    for (const tc of tcs) {
+      for (const h of handles) {
+        if (tc.isPinned(h)) return true;
+      }
+    }
+    return false;
+  }
+
+  _isStatePinnedPure(state) {
+    // Side-effect-free pin read consistent with isPinned:
+    if (!state || !state.visible) return false;
+    if (state.pinned) return true;
+    if (this._anyBoundTcHandlePinned(state)) return true;
+    return false;
+  }
+
+  _detachHandleEx(sourceState, handle) {
+    if (!sourceState || handle === undefined || handle === null) return { movedLog: [], wasPinned: false };
+    const wasHandlePinned = this._isHandlePinnedAnyTc(sourceState, handle);
     sourceState.handles.delete(handle);
     const tag = this._ownerTagForHandle(handle);
 
-    // Partition per-handle L3 timestamps out of source log: moved entries travel with the detached handle,
-    // sourceState never keeps stale timestamps that belonged to the detached handle.
+    // Remove only timestamps belonging to the detached handle's owner bucket ('slot:<slotId>');
+    // 'lid:' records produced by the source logical component's own L3s stay in sourceState (per supervisor rule 4).
     const movedLog = [];
     if (Array.isArray(sourceState.l3EventLog)) {
       const keepLog = [];
@@ -762,22 +809,58 @@ export class UnifiedCircuitCoordinator {
     sourceState.aliases.delete(handle);
     sourceState.tcSeenHandles.delete(handle);
 
-    // Re-evaluate source pinned state if source no longer has any pinned TC handle and lost enough events to drop below threshold:
-    if (sourceState.pinned && !sourceState.tcPinPushed.size) {
-      const tcs = this._resolveTargetTCs(sourceState);
-      const remainHandles = this._resolveM20Handles(sourceState, null);
-      let anyStillPinnedInTc = false;
-      for (const tc of tcs) for (const h of remainHandles) if (tc.isPinned(h)) anyStillPinnedInTc = true;
-      if (!anyStillPinnedInTc) {
-        const now = this.clock();
-        const remainWin = sourceState.tracker.countInWindow(now);
-        if (remainWin <= sourceState.tracker.maxL3PerWindow) {
-          sourceState.pinned = false;
-          sourceState.tracker.pinnedToL3 = false;
+    // Reconcile source state's pin with remaining handles / window:
+    const anyRemainTcPin = this._anyBoundTcHandlePinned(sourceState);
+    const now = this.clock();
+    const remainWin = sourceState.tracker.countInWindow(now);
+    const remainLogicalL3OwnedInWindow = (sourceState.l3EventLog || []).some((e) => {
+      const d = now - e.t;
+      return Number.isFinite(d) && d >= 0 && d < (sourceState.tracker.windowMs || this.windowMs);
+    });
+    void remainLogicalL3OwnedInWindow;
+    if (sourceState.pinned) {
+      if (anyRemainTcPin || remainWin > sourceState.tracker.maxL3PerWindow) {
+        sourceState.pinned = true;
+        sourceState.tracker.pinnedToL3 = true;
+      } else if (sourceState.handles.size > 0) {
+        // Source still has other attached handles which are all unpinned in TC -> source handle pin left with detached handle.
+        sourceState.pinned = false;
+        sourceState.tracker.pinnedToL3 = false;
+      } else if (sourceState._pinnedWithHandle && !sourceState._pinnedWithoutHandle) {
+        // Source only became pinned via the detached handle -> source is no longer pinned once handle leaves.
+        sourceState.pinned = false;
+        sourceState.tracker.pinnedToL3 = false;
+      }
+      // Else: source was handleless-pinned on its own before handle attached -> retain pin-until-offscreen.
+    }
+
+    // Sync source M28 records to match sourceState.pinned (fix P1-2c: never leave M28 pinnedL3=true while coord=false):
+    for (const scheduler of this._resolveTargetSchedulers(sourceState)) {
+      for (const instanceId of this._resolveM28InstanceIds(sourceState, scheduler, sourceState.schedulerIds.get(scheduler))) {
+        const rec = safeSchedulerGetInstance(scheduler, instanceId);
+        if (!rec) continue;
+        if (sourceState.pinned) {
+          this._applyPinToSchedulerRecord(sourceState, scheduler, instanceId, rec);
+        } else if (rec.pinnedL3) {
+          const origMap = this._schedulerHooks.get(scheduler);
+          if (origMap && origMap.unpinInstance) origMap.unpinInstance.call(scheduler, instanceId);
+          else scheduler.unpinInstance(instanceId);
+          rec.l3FallbackPending = false;
+          if (Array.isArray(rec.l3Timestamps)) rec.l3Timestamps.length = 0;
         }
       }
     }
-    return movedLog;
+    return { movedLog, wasPinned: wasHandlePinned };
+  }
+
+  _isHandlePinnedAnyTc(state, handle) {
+    const tcs = this._resolveTargetTCs(state);
+    for (const tc of tcs) if (tc.isPinned(handle)) return true;
+    return false;
+  }
+
+  _detachHandleFromState(sourceState, handle) {
+    return this._detachHandleEx(sourceState, handle).movedLog;
   }
 
   _attachMovedL3Log(targetState, movedEntries) {
@@ -1043,6 +1126,15 @@ export class UnifiedCircuitCoordinator {
           tierControllers: coordinator._resolveTargetTCs(state),
           schedulers: [this],
         });
+        if (record.pinnedL3 && state.visible && !state.pinned) {
+          state.pinned = true;
+          if (state.pinnedAt === null || state.pinnedAt === undefined) state.pinnedAt = this.clock();
+          state.tracker.pinnedToL3 = true;
+          coordinator._syncStateTargets(state, {
+            tierControllers: coordinator._resolveTargetTCs(state),
+            schedulers: [this],
+          });
+        }
       } catch (err) {
         coordinator._recordHookError(err, 'onL3Fallback');
       }
@@ -1344,7 +1436,6 @@ export class UnifiedCircuitCoordinator {
     state.pinnedAt = null;
     state.tracker.clearPin();
     this._clearOwnedL3Log(state);
-    state.tcPinPushed.clear();
     state.tracker.setVisible(false);
     state.visible = false;
     state.l3FallbackCount = 0;
@@ -1368,11 +1459,7 @@ export class UnifiedCircuitCoordinator {
 
   _syncStateTargets(state, opts = {}) {
     if (state.syncInProgress) {
-      return {
-        componentId: state.componentId,
-        pinned: state.pinned && state.visible,
-        reentered: true,
-      };
+      return { componentId: state.componentId, pinned: state.pinned && state.visible, reentered: true };
     }
     state.syncInProgress = true;
     const errors = [];
@@ -1386,45 +1473,25 @@ export class UnifiedCircuitCoordinator {
       const schedulers = opts.schedulers || (opts.scheduler ? [opts.scheduler] : this._resolveTargetSchedulers(state));
 
       const handles = this._resolveM20Handles(state, opts.handle || (opts.explicitSlotId !== undefined ? opts.explicitSlotId : null));
-      const summary = {
-        componentId: state.componentId,
-        pinned,
-        tierControllerPinned: null,
-        schedulerPinned: null,
-        errors,
-      };
+      const summary = { componentId: state.componentId, pinned, tierControllerPinned: null, schedulerPinned: null, errors };
+      const isOffscreen = !state.visible;
+      const allowExplicitReset = opts.explicitReset === true;
 
       for (const tc of tcs) {
         if (!tc) continue;
         let firstPinned = null;
         for (const handle of handles) {
           if (!(isSlotHandle(handle) || isPositiveInt(handle))) continue;
-          if (opts.skipTc) {
-            continue;
-          }
+          if (opts.skipTc) continue;
           try {
-            if (!pinned) {
-              if (opts.unpinTierController || opts.allowUnpinTc || !state.visible) {
-                if (tc.isPinned(handle)) {
-                  // Perform real detach FIRST on raw TierController, then read back.
-                  this._detachRawTcSafe(tc, handle, errors);
-                }
-                firstPinned = firstPinned === null ? Boolean(tc.isPinned(handle)) : firstPinned;
-                continue;
-              }
-              // Unpinned while visible: align raw TC if caller explicitly asks for soft sync
-              if (opts.alignVisibleTc && tc.isPinned(handle)) {
-                this._detachRawTcSafe(tc, handle, errors);
-              }
-              firstPinned = firstPinned === null ? Boolean(tc.isPinned(handle)) : firstPinned;
-              continue;
+            if (isOffscreen || allowExplicitReset) {
+              // Detach ONLY on offscreen or explicit reset — never on visible sync!
+              if (typeof tc.detach === 'function') this._detachRawTcSafe(tc, handle, errors);
+            } else if (pinned) {
+              // Non-synthetic pin migration: direct pin placement on raw TC state (no recordTier, no timestamp writes).
+              this._pinRawTcHandle(tc, handle, state.pinnedAt || this.clock());
             }
-
-            // pinned === true and state.visible === true:
-            // No synthetic catch-up recordTier into TC: TC is written ONLY at real L3 event entry points.
-            if (tc.isPinned(handle)) {
-              this._rememberHandleKey(state, handle);
-            }
+            try { this._rememberHandleKey(state, handle); } catch {}
             if (firstPinned === null) firstPinned = Boolean(tc.isPinned(handle));
           } catch (err) {
             errors.push(err);
@@ -1450,18 +1517,14 @@ export class UnifiedCircuitCoordinator {
             if (!rec) continue;
             if (pinned) {
               this._applyPinToSchedulerRecord(state, scheduler, instanceId, rec);
-            } else if (rec.pinnedL3 && typeof scheduler.unpinInstance === 'function') {
-              const origUnpin = scheduler.unpinInstance;
-              // Use raw prototype method when guarded so state-unpin during coordinator sync is allowed.
+            } else if (rec.pinnedL3) {
               const origMap = this._schedulerHooks.get(scheduler);
-              if (origMap && origMap.unpinInstance && scheduler.unpinInstance !== origMap.unpinInstance) {
-                origMap.unpinInstance.call(scheduler, instanceId);
-              } else {
-                origUnpin.call(scheduler, instanceId);
-              }
+              if (origMap && origMap.unpinInstance) origMap.unpinInstance.call(scheduler, instanceId);
+              else scheduler.unpinInstance(instanceId);
               rec.l3FallbackPending = false;
             }
-            if (rec && Array.isArray(rec.l3Timestamps) && !pinned) {
+            // NEVER clear rec.l3Timestamps on ordinary sync — preserve M28's own real window records!
+            if ((isOffscreen || allowExplicitReset) && Array.isArray(rec.l3Timestamps)) {
               rec.l3Timestamps.length = 0;
             }
             if (firstPinned === null) firstPinned = Boolean(safeSchedulerGetInstance(scheduler, instanceId)?.pinnedL3);
@@ -1473,10 +1536,6 @@ export class UnifiedCircuitCoordinator {
       }
 
       if (errors.length > 0 && !opts.swallowErrors) {
-        if (errors.some((e) => !(e instanceof Error))) {
-          throw new AggregateError(errors, 'synchronizeTarget errors');
-        }
-        // Surface non-benign errors (programmer errors, recursion) while keeping summary accessible.
         const critical = errors.find((e) => e && (e.name === 'RangeError' || e instanceof TypeError));
         if (critical) throw critical;
       }
@@ -1485,27 +1544,6 @@ export class UnifiedCircuitCoordinator {
     } finally {
       state.syncInProgress = false;
     }
-  }
-
-  _unclaimedSchedulerInstanceIds(scheduler) {
-    const out = [];
-    if (!scheduler || !scheduler.records || typeof scheduler.records.forEach !== 'function') return out;
-    const claimed = new Set();
-    for (const st of this._components.values()) {
-      if (st.mergedInto || !st.schedulers.has(scheduler)) continue;
-      // A state that explicitly has a handle claims its scheduler instance; handleless states don't claim it away from a handle binding:
-      if (st.handles.size > 0 || st.tcSlotIds.size > 0) {
-        const sid = st.schedulerIds.get(scheduler);
-        if (sid !== undefined && sid !== null) claimed.add(sid);
-      } else if (st.explicitLogicalIds.size > 0) {
-        const sid = st.schedulerIds.get(scheduler);
-        if (sid !== undefined && sid !== null) claimed.add(sid);
-      }
-    }
-    scheduler.records.forEach((_rec, id) => {
-      if (!claimed.has(id)) out.push(id);
-    });
-    return out;
   }
 
   synchronizeTarget(targetOrOptions, schedulerArg, handleOrInstanceIdArg) {
@@ -1568,7 +1606,6 @@ export class UnifiedCircuitCoordinator {
         return this.synchronizeTarget(opts);
       }
     }
-    const explicitSchedulerInCall = opts.scheduler !== undefined && opts.scheduler !== null;
     if (schedulerInstanceId === undefined && scheduler && m20Handle && !explicitLogicalIdGiven) {
       // 1) Direct record.handle / explicit M20 slotId annotation on scheduler record if present:
       if (scheduler.records && typeof scheduler.records.forEach === 'function') {
@@ -1578,12 +1615,7 @@ export class UnifiedCircuitCoordinator {
           }
         });
       }
-      // 2) Unique unclaimed scheduler instanceId fallback (M28 record has no M20 handle field per scheduler.mjs:811-887):
-      //    When scheduler has exactly one instance not yet bound to another handle's state, link this handle to it.
-      if (schedulerInstanceId === undefined && explicitSchedulerInCall) {
-        const unclaimed = this._unclaimedSchedulerInstanceIds(scheduler);
-        if (unclaimed.length === 1) schedulerInstanceId = unclaimed[0];
-      }
+      // Explicit opt-in autoBindSingleMount is the ONLY non-explicit link from handle to M28 instance (and only via attach).
     }
 
     // Collect all candidate states already known for any of these identifiers:
@@ -1593,41 +1625,19 @@ export class UnifiedCircuitCoordinator {
       if (st && !candidates.includes(st)) candidates.push(st);
     };
     if (m20Handle) pushCand(this._resolveState(m20Handle));
-    if (logicalId !== undefined) pushCand(this._resolveState(logicalId));
-    if (schedulerInstanceId !== undefined) pushCand(this._resolveState(schedulerInstanceId));
-    if (explicitSlotId !== null) pushCand(this._resolveState('m20slot:' + explicitSlotId));
-    if (scheduler && schedulerInstanceId !== undefined) {
+    if (explicitLogicalIdGiven || schedulerInstanceId !== undefined) {
+      if (logicalId !== undefined) pushCand(this._resolveState(logicalId));
+      if (schedulerInstanceId !== undefined) pushCand(this._resolveState(schedulerInstanceId));
+      if (explicitSlotId !== null) pushCand(this._resolveState('m20slot:' + explicitSlotId));
+    }
+    if (scheduler && schedulerInstanceId !== undefined && (explicitLogicalIdGiven || m20Handle && schedulerInstanceId !== undefined)) {
       for (const cand of Array.from(this._components.values())) {
         if (cand.mergedInto || !cand.schedulers.has(scheduler)) continue;
         if (cand.schedulerIds.get(scheduler) === schedulerInstanceId) pushCand(cand);
       }
     }
 
-    // Symmetric association when caller gave M20 handle (or state) without explicit scheduler instanceId and scheduler is provided:
-    // If handle's current candidate has no scheduler instance mapping yet and scheduler has EXACTLY ONE eligible handleless
-    // state bound to it (registered on scheduler, not tied to another handle), merge them into one canonical state.
-    if ((m20Handle || (candidates[0] && candidates[0].handles.size > 0 && !candidates.some((c) => c.explicitLogicalIds.size > 0))) && scheduler && schedulerInstanceId === undefined) {
-      const currentHasSchedInst = candidates.some((c) => c.schedulers.has(scheduler) && c.schedulerIds.get(scheduler) !== null && c.schedulerIds.get(scheduler) !== undefined)
-        || (m20Handle && (() => { const st = this._resolveState(m20Handle); return st && st.schedulerIds.get(scheduler) != null; })());
-      if (!currentHasSchedInst) {
-        const handlelessOnSched = [];
-        for (const cand of Array.from(this._components.values())) {
-          if (cand.mergedInto || candidates.includes(cand)) continue;
-          if (cand.handles.size > 0 || cand.tcSlotIds.size > 0) continue;
-          if (!cand.schedulers.has(scheduler)) continue;
-          const sid = cand.schedulerIds.get(scheduler);
-          if (sid === null || sid === undefined || !safeSchedulerGetInstance(scheduler, sid)) continue;
-          // Must not have explicit M20 handle binding on another TC object (candidate handleless check covers this).
-          // If state is tied to rawTc and cand is tied to a different non-overlapping TC, don't cross-bind:
-          if (rawTc && cand.tierControllers.size > 0) {
-            const candTcs = Array.from(cand.tierControllers).map((t) => this._unwrapTierController(t));
-            if (!candTcs.includes(rawTc)) continue;
-          }
-          handlelessOnSched.push(cand);
-        }
-        if (handlelessOnSched.length === 1) pushCand(handlelessOnSched[0]);
-      }
-    }
+    // Handle-only synchronizeTarget (no componentId/instanceId) NEVER merges into scheduler handleless candidates.
 
     // Note: literal synchronizeTarget('id') without handle does NOT passively grab mounted handles from other states.
     // M20 handle binding happens via explicit handle / handleOrInstanceId handle, or activity-correlated pairing on real L3 events.
@@ -1635,12 +1645,15 @@ export class UnifiedCircuitCoordinator {
     // Explicit handle + logicalId binding takes priority over prior passive association:
     // Detach m20Handle from any state that carries conflicting explicit business logical IDs.
     let movedLogEntries = [];
+    let handlePinFromSplit = false;
     if (m20Handle && explicitLogicalIdGiven) {
       const handleOwner = this._resolveState(m20Handle);
       if (handleOwner && handleOwner.handles.has(m20Handle)) {
         const conflictIds = Array.from(handleOwner.explicitLogicalIds).filter((lid) => !allowedLogicalIds.includes(lid));
         if (handleOwner.explicitLogicalIds.size > 0 && conflictIds.length > 0) {
-          movedLogEntries = this._detachHandleFromState(handleOwner, m20Handle);
+          const detRes = this._detachHandleEx(handleOwner, m20Handle);
+          movedLogEntries = detRes.movedLog;
+          handlePinFromSplit = detRes.wasPinned;
           // Remove stale scheduler binding from handleOwner ONLY if it pointed to the allowed schedulerInstanceId? No:
           // handleOwner's schedulerIds belong to its own logical component ('compB'), keep them on handleOwner.
           // Rebuild candidates from logicalId side (and fresh handle-only state if none):
@@ -1705,16 +1718,7 @@ export class UnifiedCircuitCoordinator {
     if (explicitSlotId !== null) this._addExplicitM20Handle(state, explicitSlotId);
     if (movedLogEntries.length > 0) this._attachMovedL3Log(state, movedLogEntries);
 
-    // Explicit handle binding on an unpinned state: handleless logical timestamps ('lid:...') came from non-handle-bound
-    // logical calls and must NOT push physical handle's window over >5. Handle-owned 'slot:' timestamps are kept (they belong to handles).
-    if (m20Handle && !state.pinned && !state.tcPinPushed.size) {
-      const beforeLen = state.l3EventLog.length;
-      state.l3EventLog = state.l3EventLog.filter((e) => e.owner !== 'lid:' + state.key && !String(e.owner).startsWith('lid:'));
-      if (state.l3EventLog.length !== beforeLen) {
-        this._syncStateRingFromLog(state);
-        state.tracker.pinnedToL3 = false;
-      }
-    }
+    // Preserve the component's own window records on handle binding (never filter lid: entries).
 
     if (opts.visible !== undefined && opts.visible !== state.visible) {
       if (opts.visible === true) this._markStateVisible(state);
@@ -1748,34 +1752,23 @@ export class UnifiedCircuitCoordinator {
     if (opts.autoBindSingleMount === true || opts.expectSingleMount === true) {
       state.autoBindSingleMount = true;
     }
-    if (state.pinned && state.visible && !opts.skipTc && opts.adoptTargetPin !== false) {
-      for (const tc of (rawTc ? [rawTc] : this._resolveTargetTCs(state))) {
-        if (!state.tcPinPushed.has(tc)) {
-          const pinHandles = this._resolveM20Handles(state, m20Handle || null);
-          for (const h of pinHandles) {
-            if (!tc.isPinned(h)) {
-              // Explicit synchronizeTarget directive: push authoritative pin state into TC once for this pin episode.
-              const reason = toNonCircuitReasonCode(state.lastReasonCode);
-              let guard = 0;
-              while (!tc.isPinned(h) && guard < 6) {
-                tc.recordTier(h, 3, reason);
-                guard += 1;
-              }
-            }
-          }
-          state.tcPinPushed.add(tc);
-        }
-      }
+    // Pin follows handle and state (non-synthetic): if state is already pinned OR bound handle is pinned in TC
+    // (including handle just split from a pinned state while remaining visible), set state.pinned and push
+    // pin flag directly to raw TC via _pinRawTcHandle inside _syncStateTargets (zero recordTier calls!).
+    if (handlePinFromSplit) state.pinned = true;
+    if (!state.pinned && state.visible && this._anyBoundTcHandlePinned(state)) {
+      state.pinned = true;
+      if (state.pinnedAt === null || state.pinnedAt === undefined) state.pinnedAt = this.clock();
     }
+    state.tracker.pinnedToL3 = state.pinned;
+
     const syncSummary = this._syncStateTargets(state, {
-      tierControllers: state.pinned ? [] : (rawTc ? [rawTc] : this._resolveTargetTCs(state)),
+      tierControllers: rawTc ? [rawTc] : this._resolveTargetTCs(state),
       schedulers: scheduler ? [scheduler] : this._resolveTargetSchedulers(state),
       handleOrInstanceId: opts.handleOrInstanceId,
       handle: m20Handle,
       explicitSlotId,
       instanceId: scheduler ? state.schedulerIds.get(scheduler) : undefined,
-      unpinTierController: true,
-      allowTcCatchUp: true,
       skipTc: opts.skipTc === true,
     });
     syncSummary.componentId = state.canonicalLabel !== undefined && state.canonicalLabel !== null ? state.canonicalLabel : state.componentId;
@@ -1851,7 +1844,7 @@ export class UnifiedCircuitCoordinator {
       // (getState === null AND isPinned === false) and coordinator did not explicitly push pin to TC.
       if (tcs.length > 0 && handles.length > 0) {
         const allDetached = handles.every((h) => tcs.every((tc) => typeof tc.getState === 'function' && tc.getState(h) === null && !tc.isPinned(h)));
-        if (allDetached && !state.tcPinPushed.size) {
+        if (allDetached) {
           this._reconcileOffscreenFromExternalDetach(state, handles[0], tcs[0]);
           return false;
         }
@@ -1876,11 +1869,11 @@ export class UnifiedCircuitCoordinator {
   }
 
   get l3PinnedComponentsCount() {
-    // Count canonical state objects directly (1 entry per physical component in _components), never re-resolving by alias.
+    // Pure side-effect-free pin read (consistent with isPinned without mutating state or M28 records).
     let count = 0;
     for (const state of this._components.values()) {
       if (state.mergedInto) continue;
-      if (state.pinned && state.visible) count += 1;
+      if (this._isStatePinnedPure(state)) count += 1;
     }
     return count;
   }
@@ -2057,22 +2050,32 @@ export class UnifiedCircuitCoordinator {
       }
     }
 
-    // Pin decision for coordinator: handle-bound components pin when underlying TC pins OR (when no TC write happened) tracker > threshold;
-    // handleless components pin when coordinator tracker exceeds threshold.
-    const isHandleBound = handles.length > 0 && tcs.length > 0 && opts.forwardToTc !== false;
-    if (!state.pinned) {
-      if (isHandleBound) {
-        let anyTcpin = false;
-        for (const tc of tcs) for (const h of handles) if (tc.isPinned(h)) anyTcpin = true;
-        state.tracker.pinnedToL3 = anyTcpin;
-        if (anyTcpin) {
-          state.pinned = true;
-          state.pinnedAt = eventNow;
-        }
-      } else if (trackerResult.pinnedToL3 || state.tracker.pinnedToL3) {
+    // Pin decision:
+    // - Handle-bound state: pinned iff underlying TC pins a bound handle OR logical (lid:) L3 window exceeds maxL3PerWindow
+    //   (lid: count excludes 'slot:' handle events because those are already counted in tc's own window — never double-add).
+    // - Handleless state: pinned iff logical (lid:) L3 window exceeds maxL3PerWindow.
+    const nowCheck = this.clock();
+    let lidWinCount = 0;
+    for (const e of state.l3EventLog || []) {
+      if (typeof e.owner === 'string' && e.owner.startsWith('lid:')) {
+        const d = nowCheck - e.t;
+        if (Number.isFinite(d) && d >= 0 && d < this.windowMs) lidWinCount += 1;
+      }
+    }
+    const tcAnyPinned = (handles.length > 0) && tcs.some((tc) => handles.some((h) => tc.isPinned(h)));
+    if (tcAnyPinned) {
+      if (!state.pinned) {
         state.pinned = true;
         state.pinnedAt = eventNow;
-      } else if (isHandleBound) {
+        state.trips += 1;
+      }
+      state.tracker.pinnedToL3 = true;
+    } else if (!state.pinned) {
+      if (lidWinCount > state.tracker.maxL3PerWindow) {
+        state.pinned = true;
+        state.pinnedAt = eventNow;
+        state.tracker.pinnedToL3 = true;
+      } else {
         state.pinned = false;
         state.tracker.pinnedToL3 = false;
       }
@@ -2085,11 +2088,11 @@ export class UnifiedCircuitCoordinator {
     const tcTouched = opts.forwardToTc !== false && tcDidWrite;
     this._recordOwnL3Metrics(state, state.lastReasonCode, prevTier, circuitOpened, tcTouched, false);
 
-    // Sync scheduler targets (and TC targets ONLY for skip/pin consistency without re-recording duplicate events).
+    // Sync targets with authoritative pin state: non-synthetic pin flag placement on TC handles (no recordTier),
+    // and M28 pin via public tripCircuit. Never writes synthetic L3 events to TC.
     this._syncStateTargets(state, {
-      tierControllers: [],
+      tierControllers: state.pinned ? tcs : [],
       schedulers: opts.schedulers,
-      allowTcCatchUp: false,
     });
 
     if (this.l3Handler) {
@@ -2189,7 +2192,7 @@ export class UnifiedCircuitCoordinator {
     const state = this._resolveState(componentId);
     if (!state) return null;
     const now = this.clock();
-    const pinned = Boolean(state.pinned && state.visible);
+    const pinned = this._isStatePinnedPure(state);
     for (const lid of state.explicitLogicalIds) {
       if (typeof lid === 'string' && !lid.startsWith('ck:') && !lid.startsWith('slot:') && !lid.startsWith('m20slot:')) {
         state.canonicalLabel = lid;
@@ -2232,7 +2235,7 @@ export class UnifiedCircuitCoordinator {
       const snap = this.getComponentState(state.key);
       if (!snap) continue;
       instances.push(snap);
-      if (state.pinned && state.visible) pinnedCount += 1;
+      if (this._isStatePinnedPure(state)) pinnedCount += 1;
     }
     const fallbackCounts = Array.isArray(this.metrics?.fallbackCounts) || ArrayBuffer.isView(this.metrics?.fallbackCounts)
       ? Array.from(this.metrics.fallbackCounts)
@@ -2267,7 +2270,6 @@ export class UnifiedCircuitCoordinator {
     state.l3FallbackCount = 0;
     if (wasPinned) state.unpins += 1;
     this._clearAllTcSeenForState(state);
-    state.tcPinPushed.clear();
     this._clearOwnedL3Log(state);
 
     const errors = [];
@@ -2416,7 +2418,6 @@ export class UnifiedCircuitCoordinator {
     state.tracker.clearPin();
     state.l3FallbackCount = 0;
     state.lastTier = 1;
-    state.tcPinPushed.clear();
     state.tracker.pinnedToL3 = false;
     this._clearOwnedL3Log(state);
     this._clearAllTcSeenForState(state);
@@ -2850,33 +2851,22 @@ export class UnifiedCircuitCoordinator {
         if (!st.pinned) {
           st.tracker.pinnedToL3 = false;
           coordinator._clearOwnedL3Log(st);
-          st.tcPinPushed.clear();
           st.l3FallbackCount = 0;
           st.lastTier = 1;
         }
         const res = base.attach(handle);
+        if (st.pinned && st.visible) coordinator._syncStateTargets(st, { tierControllers: [base], schedulers: coordinator._resolveTargetSchedulers(st) });
         try { coordinator._rememberHandleKey(st, handle); } catch {}
         return res;
       },
       isPinned(handle) {
         const state = (isPositiveInt(handle) ? coordinator._resolveState('m20slot:' + handle) : coordinator._resolveState(handle));
         if (state && !state.visible) return false;
-        if (base.isPinned(handle)) {
-          if (state) {
-            state.pinned = true;
-            state.pinnedAt = state.pinnedAt || (typeof base.clock === 'function' ? base.clock() : coordinator.clock());
-            state.tracker.pinnedToL3 = true;
-            coordinator._syncStateTargets(state, { tierControllers: [], allowTcCatchUp: false });
-          }
-          return true;
-        }
+        if (base.isPinned(handle)) return true;
+        // Pure read (never mutates state): if coordinator state is pinned and handle belongs to it (or is explicitly bound to it), treat pinned as true
+        // provided handle is still attached in TC (if handle was externally detached, base.getState(handle) is null):
         if (state && state.pinned && state.visible) {
-          const handles = coordinator._resolveM20Handles(state, handle);
-          const allDetached = handles.every((h) => typeof base.getState === 'function' && base.getState(h) === null && !base.isPinned(h));
-          if (allDetached) {
-            coordinator._reconcileOffscreenFromExternalDetach(state, handle, base);
-            return false;
-          }
+          if (typeof base.getState === 'function' && base.getState(handle) === null) return false;
           return true;
         }
         return base.isPinned(handle);
