@@ -1,3 +1,9 @@
+// Offline AOT conditional fragment-slot templates (M89).
+// Pure data bundleEntry extension + pure string instantiation (zero HTML parsing at runtime).
+// Wrap field contract: emptyHtml / beforeHtml / afterHtml / separator in the model ALWAYS hold
+// plain decoded text. Instantiation emits them via escapeHtmlText(...), and matching compares
+// them against entity-decoded parsed text, closing the instantiate -> parse -> match loop safely.
+
 import {
   parseHtmlTemplate,
   escapeHtmlText,
@@ -228,6 +234,31 @@ function gapSpanForElementIndex(childList, nodes, elementIndex) {
   return { startChildIdx, endChildIdx };
 }
 
+function defaultParentNodeIndexForPosition(base, spec, position, fragIndex) {
+  const explicit = spec.parentNodeIndex !== undefined ? spec.parentNodeIndex
+    : position && position.parentNodeIndex !== undefined ? position.parentNodeIndex
+      : spec.parent !== undefined && spec.parent !== null ? spec.parent
+        : position && position.parent !== undefined && position.parent !== null ? position.parent
+          : undefined;
+  if (explicit !== undefined) {
+    return explicit === 'root' ? -1 : Number(explicit);
+  }
+  const elemRoots = base.rootIndices.filter((ri) => base.nodes[ri].tag !== '#text');
+  if (elemRoots.length !== 1) {
+    throw new Error(`ambiguous parentNodeIndex for conditional slot ${fragIndex}: base template has ${elemRoots.length} root elements (expected 1); pass explicit position.parentNodeIndex (use -1 or "root" for document root)`);
+  }
+  return elemRoots[0];
+}
+
+function isTextOnlyLeafContainer(node) {
+  return Boolean(node && node.tag !== '#text' && (node.childIndices || []).length === 0 && node.isTextOnly && Array.isArray(node.textParts));
+}
+
+function leafTextPartsNonEmpty(node) {
+  if (!node || !Array.isArray(node.textParts)) return false;
+  return partsToPlainText(node.textParts, null).length > 0 || partsHaveSlot(node.textParts);
+}
+
 function normalizePlacementForSlot(spec, base, fragIndex) {
   const position = spec.position && typeof spec.position === 'object' ? spec.position : null;
   const m0IndexCandidate = spec.m0Index !== undefined ? spec.m0Index
@@ -262,14 +293,10 @@ function normalizePlacementForSlot(spec, base, fragIndex) {
     return { type: 'slot', slotIndex: slotIndexCandidate, nodeIndex, partIndex };
   }
 
-  const parentRaw = spec.parentNodeIndex !== undefined ? spec.parentNodeIndex
-    : spec.parent !== undefined ? spec.parent
-      : position && position.parentNodeIndex !== undefined ? position.parentNodeIndex
-        : position && position.parent !== undefined ? position.parent
-          : -1;
-  const parentIndex = parentRaw === null || parentRaw === 'root' ? -1 : Number(parentRaw);
-  if (parentIndex !== -1 && (!Number.isInteger(parentIndex) || !base.nodes[parentIndex] || base.nodes[parentIndex].tag === '#text')) {
-    throw new RangeError(`conditional slot ${fragIndex}: invalid parentNodeIndex ${parentRaw}`);
+  const parentIndex = defaultParentNodeIndexForPosition(base, spec, position, fragIndex);
+  const parentNode = parentIndex === -1 ? null : base.nodes[parentIndex];
+  if (parentIndex !== -1 && (!Number.isInteger(parentIndex) || !parentNode || parentNode.tag === '#text')) {
+    throw new RangeError(`conditional slot ${fragIndex}: invalid parentNodeIndex ${parentIndex}`);
   }
 
   const beforeRaw = spec.beforeNodeIndex !== undefined ? spec.beforeNodeIndex
@@ -285,7 +312,7 @@ function normalizePlacementForSlot(spec, base, fragIndex) {
     if (!Number.isInteger(beforeNodeIndex) || !target) {
       throw new RangeError(`conditional slot ${fragIndex}: invalid beforeNodeIndex/beforeAnchor ${beforeRaw}`);
     }
-    const pIdx = target.parentIndex;
+    const pIdx = target.parentIndex === undefined || target.parentIndex === null ? -1 : target.parentIndex;
     const childList = parentChildListOf(base, pIdx);
     const childPos = childList.indexOf(beforeNodeIndex);
     if (childPos === -1) throw new Error(`beforeNodeIndex ${beforeNodeIndex} is not in parent childIndices`);
@@ -298,7 +325,7 @@ function normalizePlacementForSlot(spec, base, fragIndex) {
     return { type: 'childSpan', parentIndex: pIdx, startChildIdx: span.startChildIdx, endChildIdx: span.endChildIdx };
   }
 
-  if (position && position.childIndex !== undefined || spec.childIndex !== undefined) {
+  if ((position && position.childIndex !== undefined) || spec.childIndex !== undefined) {
     const childIndexRaw = position && position.childIndex !== undefined ? position.childIndex : spec.childIndex;
     const childIndex = Number(childIndexRaw);
     const childList = parentChildListOf(base, parentIndex);
@@ -316,6 +343,9 @@ function normalizePlacementForSlot(spec, base, fragIndex) {
   if (elemIndexRaw !== undefined) {
     const elementIndex = Number(elemIndexRaw);
     const childList = parentChildListOf(base, parentIndex);
+    if (isTextOnlyLeafContainer(parentNode) && leafTextPartsNonEmpty(parentNode)) {
+      throw new Error(`conditional slot ${fragIndex}: target parentNodeIndex ${parentIndex} (<${parentNode.tag}>) is a text-only leaf container with textParts/slots; use slotIndex or m0Index anchor instead of elementIndex so existing textParts are preserved`);
+    }
     if (childList.length === 0) {
       if (elementIndex !== 0) throw new RangeError(`elementIndex ${elementIndex} out of range on leaf parent ${parentIndex}`);
       return { type: 'childSpan', parentIndex, startChildIdx: 0, endChildIdx: 0 };
@@ -324,7 +354,7 @@ function normalizePlacementForSlot(spec, base, fragIndex) {
     return { type: 'childSpan', parentIndex, startChildIdx: span.startChildIdx, endChildIdx: span.endChildIdx };
   }
 
-  throw new Error(`conditional slot ${fragIndex} ("${spec.name || ''}"): missing position (provide slotIndex, position, beforeNodeIndex/beforeAnchor, or parentNodeIndex+childIndex)`);
+  throw new Error(`conditional slot ${fragIndex} ("${spec.name || ''}"): missing position (provide slotIndex, m0Index, position, beforeNodeIndex/beforeAnchor, or parentNodeIndex+childIndex)`);
 }
 
 function pushToken(tokens, token) {
@@ -338,20 +368,49 @@ function pushToken(tokens, token) {
 }
 
 function makeTextPlanItem(parts, modeCode) {
-  const tokens = [];
+  const segs = [];
   const cleanParts = [];
   for (const part of parts) {
     if (typeof part === 'string') {
       if (!part) continue;
       cleanParts.push(part);
-      pushToken(tokens, modeCode === 1 ? part : escapeHtmlText(part));
+      segs.push({ v: part, e: modeCode === 1 ? part : escapeHtmlText(part) });
     } else {
-      cleanParts.push({ type: 'slot', slotIndex: part.slotIndex });
-      tokens.push([modeCode === 1 ? 'r' : 't', part.slotIndex]);
+      const sp = { type: 'slot', slotIndex: part.slotIndex };
+      cleanParts.push(sp);
+      segs.push({ s: part.slotIndex, k: modeCode === 1 ? 'r' : 't' });
     }
   }
   if (cleanParts.length === 0) return null;
-  return { t: 'text', m: modeCode, parts: cleanParts, tokens };
+  return { t: 'text', m: modeCode, segs, parts: cleanParts };
+}
+
+function pushPlanItem(out, item) {
+  if (!item) return;
+  if (item.t === 'text') {
+    if (out.length > 0 && out[out.length - 1].t === 'text' && out[out.length - 1].m === item.m) {
+      const prev = out[out.length - 1];
+      for (const part of item.parts) {
+        if (typeof part === 'string' && prev.parts.length > 0 && typeof prev.parts[prev.parts.length - 1] === 'string') {
+          prev.parts[prev.parts.length - 1] += part;
+        } else {
+          prev.parts.push(typeof part === 'string' ? part : { type: 'slot', slotIndex: part.slotIndex });
+        }
+      }
+      for (const seg of item.segs) {
+        if (seg.v !== undefined && prev.segs.length > 0 && prev.segs[prev.segs.length - 1].v !== undefined) {
+          prev.segs[prev.segs.length - 1].v += seg.v;
+          prev.segs[prev.segs.length - 1].e += seg.e;
+        } else {
+          prev.segs.push({ ...seg });
+        }
+      }
+      return;
+    }
+    out.push({ t: 'text', m: item.m, segs: item.segs.map((s) => ({ ...s })), parts: item.parts.map((p) => (typeof p === 'string' ? p : { type: 'slot', slotIndex: p.slotIndex })) });
+    return;
+  }
+  out.push(item);
 }
 
 function compileElementShells(nodes) {
@@ -388,19 +447,6 @@ function buildPlansForAst(base, placements) {
   for (let f = 0; f < placements.length; f += 1) {
     const p = placements[f];
     if (p.type === 'slot') {
-      const wholeNodeWrap = p.wholeNodeWrap;
-      if (wholeNodeWrap) {
-        let list = spansByParent.get(p.parentIndex);
-        if (!list) { list = []; spansByParent.set(p.parentIndex, list); }
-        const posInList = parentChildListOf(base, p.parentIndex).indexOf(p.nodeIndex);
-        const spanInfo = { startChildIdx: posInList, endChildIdx: posInList + 1 };
-        if (list.some((ex) => spanInfo.startChildIdx < ex.endChildIdx && ex.startChildIdx < spanInfo.endChildIdx)) {
-          throw new Error('overlapping slotIndex fragment span');
-        }
-        list.push({ startChildIdx: spanInfo.startChildIdx, endChildIdx: spanInfo.endChildIdx, fragIndex: f });
-        list.sort((a, b) => a.startChildIdx - b.startChildIdx || a.fragIndex - b.fragIndex);
-        continue;
-      }
       let map = slotAnchorsByNode.get(p.nodeIndex);
       if (!map) {
         map = new Map();
@@ -418,7 +464,7 @@ function buildPlansForAst(base, placements) {
           throw new Error(`childSpan placement for fragment ${f} overlaps fixed element child ${childList[k]}`);
         }
         if (n && partsHaveSlot(n.textParts || [])) {
-          throw new Error(`childSpan placement for fragment ${f} would replace dynamic text slot in gap; use slotIndex or beforeNodeIndex anchor instead`);
+          throw new Error(`childSpan placement for fragment ${f} would replace dynamic text slot in gap; use slotIndex or m0Index anchor instead`);
         }
       }
       let list = spansByParent.get(p.parentIndex);
@@ -427,7 +473,8 @@ function buildPlansForAst(base, placements) {
         spansByParent.set(p.parentIndex, list);
       }
       for (const existing of list) {
-        if (p.startChildIdx < existing.endChildIdx && existing.startChildIdx < p.endChildIdx) {
+        if (p.startChildIdx < existing.endChildIdx && existing.startChildIdx < p.endChildIdx
+          || (p.startChildIdx === p.endChildIdx && p.startChildIdx >= existing.startChildIdx && p.startChildIdx < existing.endChildIdx)) {
           throw new Error('overlapping childSpan conditional positions on same parent');
         }
       }
@@ -450,12 +497,12 @@ function buildPlansForAst(base, placements) {
       if (run.length === 0) return;
       const item = makeTextPlanItem(run, modeCode);
       run = [];
-      if (item) out.push(item);
+      pushPlanItem(out, item);
     };
     for (let i = 0; i < parts.length; i += 1) {
       if (anchors && anchors.has(i)) {
         flush();
-        out.push({ t: 'frag', f: anchors.get(i), w: false });
+        pushPlanItem(out, { t: 'frag', f: anchors.get(i) });
       } else {
         run.push(parts[i]);
       }
@@ -463,52 +510,55 @@ function buildPlansForAst(base, placements) {
     flush();
   };
 
-  const interleaveChildIndexInserts = (items, inserts) => {
-    if (!inserts || inserts.length === 0) return items;
-    const byPos = new Map();
-    for (const ins of inserts.slice().sort((a, b) => a.childIndex - b.childIndex || a.fragIndex - b.fragIndex)) {
-      if (!byPos.has(ins.childIndex)) byPos.set(ins.childIndex, []);
-      byPos.get(ins.childIndex).push({ t: 'frag', f: ins.fragIndex, w: true });
+  const pushChildListRange = (childList, fromIdx, toIdx, parentRaw, out) => {
+    for (let k = fromIdx; k < toIdx; k += 1) {
+      const ci = childList[k];
+      if (nodes[ci].tag === '#text') emitTextPartsInto(nodes[ci].textParts || [''], parentRaw ? 1 : 0, out, ci);
+      else pushPlanItem(out, { t: 'el', n: ci });
     }
-    const positions = Array.from(byPos.keys()).sort((a, b) => a - b);
-    const out = [];
-    let pi = 0;
-    for (let k = 0; k <= items.length; k += 1) {
-      while (pi < positions.length && positions[pi] <= k) {
-        for (const item of byPos.get(positions[pi])) out.push(item);
-        pi += 1;
-      }
-      if (k < items.length) out.push(items[k]);
-    }
-    return out;
   };
 
   const buildChildItemsForList = (parentIndex, childList, parentRaw) => {
     const spans = spansByParent.get(parentIndex) || [];
-    const rawItems = [];
-    if (spans.length > 0) {
-      let cursor = 0;
-      for (const span of spans) {
-        for (let k = cursor; k < span.startChildIdx; k += 1) {
-          const ci = childList[k];
-          if (nodes[ci].tag === '#text') emitTextPartsInto(nodes[ci].textParts || [''], parentRaw ? 1 : 0, rawItems, ci);
-          else rawItems.push({ t: 'el', n: ci });
+    const inserts = childIndexByParent.get(parentIndex) || [];
+    const insertsByPos = new Map();
+    for (const ins of inserts.slice().sort((a, b) => a.fragIndex - b.fragIndex)) {
+      if (!insertsByPos.has(ins.childIndex)) insertsByPos.set(ins.childIndex, []);
+      insertsByPos.get(ins.childIndex).push(ins.fragIndex);
+      for (const sp of spans) {
+        if (ins.childIndex > sp.startChildIdx && ins.childIndex < sp.endChildIdx) {
+          throw new Error('childIndex insertion cannot point inside a childSpan replaced by another conditional fragment');
         }
-        rawItems.push({ t: 'frag', f: span.fragIndex, w: true });
-        cursor = span.endChildIdx;
-      }
-      for (let k = cursor; k < childList.length; k += 1) {
-        const ci = childList[k];
-        if (nodes[ci].tag === '#text') emitTextPartsInto(nodes[ci].textParts || [''], parentRaw ? 1 : 0, rawItems, ci);
-        else rawItems.push({ t: 'el', n: ci });
-      }
-    } else {
-      for (const ci of childList) {
-        if (nodes[ci].tag === '#text') emitTextPartsInto(nodes[ci].textParts || [''], parentRaw ? 1 : 0, rawItems, ci);
-        else rawItems.push({ t: 'el', n: ci });
       }
     }
-    return interleaveChildIndexInserts(rawItems, childIndexByParent.get(parentIndex) || []);
+
+    const out = [];
+    const spanByStart = new Map();
+    for (const sp of spans) {
+      if (sp.startChildIdx === sp.endChildIdx) {
+        // Empty span is a point insertion at childList index startChildIdx (do NOT consume childList[k]).
+        if (!insertsByPos.has(sp.startChildIdx)) insertsByPos.set(sp.startChildIdx, []);
+        insertsByPos.get(sp.startChildIdx).push(sp.fragIndex);
+      } else {
+        spanByStart.set(sp.startChildIdx, sp);
+      }
+    }
+
+    let k = 0;
+    while (k <= childList.length) {
+      const nonEmptySpan = spanByStart.get(k);
+      const pointInserts = insertsByPos.has(k) ? insertsByPos.get(k).slice().sort((a, b) => a - b) : [];
+      for (const fi of pointInserts) pushPlanItem(out, { t: 'frag', f: fi });
+      if (k === childList.length) break;
+      if (nonEmptySpan) {
+        pushPlanItem(out, { t: 'frag', f: nonEmptySpan.fragIndex });
+        k = nonEmptySpan.endChildIdx;
+        continue;
+      }
+      pushChildListRange(childList, k, k + 1, parentRaw, out);
+      k += 1;
+    }
+    return out;
   };
 
   const visitElement = (index) => {
@@ -517,13 +567,13 @@ function buildPlansForAst(base, placements) {
     const childList = node.childIndices || [];
     let items = [];
     if (childList.length === 0) {
-      const spans = spansByParent.get(index) || [];
-      if (spans.length > 0) {
-        for (const span of spans) items.push({ t: 'frag', f: span.fragIndex, w: true });
-      } else {
-        emitTextPartsInto(node.textParts || [''], parentRaw ? 1 : 0, items, index);
-      }
-      items = interleaveChildIndexInserts(items, childIndexByParent.get(index) || []);
+      // Leaf textParts container: always preserve textParts (with any inline slot anchors),
+      // never drop base text or slot parts. childSpan on non-empty textParts was already rejected.
+      emitTextPartsInto(node.textParts || [''], parentRaw ? 1 : 0, items, index);
+      const emptySpans = (spansByParent.get(index) || []).slice().sort((a, b) => a.fragIndex - b.fragIndex);
+      for (const sp of emptySpans) pushPlanItem(items, { t: 'frag', f: sp.fragIndex });
+      const inserts = (childIndexByParent.get(index) || []).slice().sort((a, b) => a.fragIndex - b.fragIndex);
+      for (const ins of inserts) pushPlanItem(items, { t: 'frag', f: ins.fragIndex });
     } else {
       items = buildChildItemsForList(index, childList, parentRaw);
     }
@@ -537,7 +587,6 @@ function buildPlansForAst(base, placements) {
   for (const item of rootPlan) {
     if (item.t === 'el') visitElement(item.n);
   }
-  // Fill childPlans for any nested element nodes inside leaf-only subtrees not reached above.
   for (let i = 0; i < nodes.length; i += 1) {
     if (nodes[i].tag !== '#text' && childPlans[i] === null) visitElement(i);
   }
@@ -664,23 +713,15 @@ function buildConditionalModel(baseInput, slotSpecs, options = {}) {
     let placement = rawSpec.placement && rawSpec.placement.type
       ? rawSpec.placement
       : normalizePlacementForSlot(rawSpec, baseAst, i);
-    let defaultWrap = { beforeHtml: '', afterHtml: '', emptyHtml: '' };
-    if (placement.type === 'slot') {
-      const pNode = baseAst.nodes[placement.nodeIndex];
-      const tParts = pNode ? pNode.textParts || [] : [];
-      if (pNode && pNode.tag === '#text' && !rawSpec.placement) {
-        const slotCountInNode = tParts.filter((p) => p && typeof p === 'object').length;
-        const otherNonStringParts = tParts.some((p, pi) => pi !== placement.partIndex && (typeof p !== 'string'));
-        if (slotCountInNode === 1 && !otherNonStringParts) {
-              let before = '';
-          let after = '';
-          for (let pi = 0; pi < placement.partIndex; pi += 1) before += tParts[pi];
-          for (let pi = placement.partIndex + 1; pi < tParts.length; pi += 1) after += tParts[pi];
-          defaultWrap = { beforeHtml: before, afterHtml: after, emptyHtml: before + after };
-          const pIdx = pNode.parentIndex === undefined || pNode.parentIndex === null ? -1 : pNode.parentIndex;
-          placement = { type: 'slot', slotIndex: placement.slotIndex, nodeIndex: placement.nodeIndex, partIndex: placement.partIndex, parentIndex: pIdx, wholeNodeWrap: true };
-        }
-      }
+    // Wrap fields (emptyHtml / beforeHtml / afterHtml / separator) ALWAYS store plain decoded text.
+    // On emit they are escaped with escapeHtmlText(...); callers wanting HTML child markup must use variantTemplates.
+    const defaultWrap = { beforeHtml: '', afterHtml: '', emptyHtml: '' };
+    if (placement.type === 'childSpan') {
+      const childList = parentChildListOf(baseAst, placement.parentIndex);
+      const gapText = staticTextOfTextNodes(baseAst.nodes, childList, placement.startChildIdx, placement.endChildIdx);
+      defaultWrap.beforeHtml = gapText;
+      defaultWrap.afterHtml = '';
+      defaultWrap.emptyHtml = gapText;
     }
     placements.push(placement);
 
@@ -759,6 +800,7 @@ function buildConditionalModel(baseInput, slotSpecs, options = {}) {
     baseTagShapeKey: baseAst.tagShapeKey,
     conditional: {
       schemaVersion: CONDITIONAL_BUNDLE_SCHEMA_VERSION,
+      wrapEncoding: 'plain-text-escaped-on-emit',
       conditionalShapeKey,
       conditionalShapeSignature,
       baseTagShapeKey: baseAst.tagShapeKey,
@@ -880,6 +922,137 @@ function normalizeSlotSelections(model, slotValues, variantSelection) {
   return perSlotInstances;
 }
 
+// ---------------------------------------------------------------------------
+// Shared logical token model used by BOTH instantiateConditionalTemplate (render)
+// and matchConditionalHtml (pattern matching). Zero HTML parsing at instantiation.
+//
+// Logical runtime tokens (created per call, never stored in model JSON):
+//   { t: 'text', segs: [ { v, e } | { s, k, sc } ] }  -- contiguous text run (adjacent texts merged)
+//   { t: 'el', tag, attrs, openTokens, closeTag, childItems } -- element node with child token list
+//   { t: 'frag', f }                                  -- unexpanded conditional slot (match mode only)
+//
+// Wrap strings (emptyHtml / beforeHtml / afterHtml / separator) are stored as plain
+// decoded text in the model and emitted through escapeHtmlText. When matching, they
+// are compared against parsed (entity-decoded) text content, so round-trip is exact.
+
+function appendTextSegs(out, segs, scopeIdx, isRaw) {
+  if (!segs || segs.length === 0) return;
+  const mapped = [];
+  for (const seg of segs) {
+    if (seg.v !== undefined) mapped.push({ v: seg.v, e: seg.e });
+    else mapped.push({ s: seg.s, k: seg.k, sc: scopeIdx });
+  }
+  mergeTextToken(out, mapped);
+}
+
+function appendPlainWrapText(out, plainText) {
+  const text = String(plainText == null ? '' : plainText);
+  if (!text) return;
+  mergeTextToken(out, [{ v: text, e: escapeHtmlText(text) }]);
+}
+
+function mergeTextToken(out, newSegs) {
+  if (newSegs.length === 0) return;
+  let prev = out.length > 0 && out[out.length - 1].t === 'text' ? out[out.length - 1] : null;
+  if (!prev) {
+    prev = { t: 'text', segs: [] };
+    out.push(prev);
+  }
+  for (const seg of newSegs) {
+    if (seg.v !== undefined && prev.segs.length > 0 && prev.segs[prev.segs.length - 1].v !== undefined) {
+      const last = prev.segs[prev.segs.length - 1];
+      last.v += seg.v;
+      last.e += seg.e;
+    } else {
+      prev.segs.push({ ...seg });
+    }
+  }
+  // Drop text tokens whose parts are entirely empty static strings (no slots).
+  if (prev.segs.length === 0 || prev.segs.every((s) => s.v !== undefined && s.v === '')) {
+    out.pop();
+  }
+}
+
+function cloneAttrPartsForScope(attrs, scopeIdx) {
+  return (attrs || []).map(([name, parts]) => [
+    name,
+    parts.map((p) => (typeof p === 'string' ? p : { s: p.slotIndex, sc: scopeIdx })),
+  ]);
+}
+
+function appendChildTokens(out, planItems, scopeMeta, scopeIdx, ctx, depth, mode) {
+  if (!planItems || planItems.length === 0) return;
+  for (let i = 0; i < planItems.length; i += 1) {
+    const item = planItems[i];
+    if (item.t === 'text') {
+      appendTextSegs(out, item.segs || [], scopeIdx, item.m === 1);
+    } else if (item.t === 'el') {
+      const idx = item.n;
+      out.push({
+        t: 'el',
+        n: idx,
+        tag: scopeMeta.nodes[idx].tag,
+        attrs: cloneAttrPartsForScope(scopeMeta.nodes[idx].attrs, scopeIdx),
+        openTokens: scopeMeta.openTokens[idx],
+        closeTag: scopeMeta.closeTags[idx],
+        scopeMeta,
+        scopeIdx,
+      });
+    } else if (item.t === 'frag') {
+      if (mode === 'render') {
+        appendFragTokens(out, item.f, ctx.perSlotInstances[item.f] || [], ctx, depth + 1, 'render');
+      } else {
+        out.push({ t: 'frag', f: item.f });
+      }
+    }
+  }
+}
+
+function appendFragTokens(out, fragIndex, instances, ctx, depth, mode) {
+  if (depth > MAX_INSTANCE_RENDER_DEPTH) throw new Error('conditional fragment recursion depth exceeded');
+  const slotModel = ctx.model.conditional.slots[fragIndex];
+  if (!instances || instances.length === 0) {
+    appendPlainWrapText(out, slotModel.emptyHtml || '');
+    return;
+  }
+  appendPlainWrapText(out, slotModel.beforeHtml || '');
+  for (let j = 0; j < instances.length; j += 1) {
+    if (j > 0) appendPlainWrapText(out, slotModel.separator || '');
+    const inst = instances[j];
+    const variant = slotModel.variants[inst.variantIndex];
+    const vScopeMeta = {
+      nodes: variant.nodes,
+      slots: variant.slots,
+      childPlans: variant.childPlans,
+      openTokens: variant.openTokens,
+      closeTags: variant.closeTags,
+    };
+    appendChildTokens(out, variant.rootPlan, vScopeMeta, inst.scopeIdx, ctx, depth, mode);
+  }
+  appendPlainWrapText(out, slotModel.afterHtml || '');
+}
+
+function materializeChildTokens(tok, ctx, mode) {
+  if (tok.childItems) return tok.childItems;
+  const out = [];
+  appendChildTokens(out, tok.scopeMeta.childPlans[tok.n] || [], tok.scopeMeta, tok.scopeIdx, ctx, 1, mode);
+  tok.childItems = out;
+  return out;
+}
+
+function renderScopeSlotValue(seg, ctx) {
+  const scopeInfo = ctx.scopes[seg.sc];
+  const desc = scopeInfo.slots[seg.s] || { slotIndex: seg.s };
+  let v = lookupSlotValue(scopeInfo.slotValues, desc);
+  if (v === undefined && scopeInfo.fallbackSource) {
+    const fb = scopeInfo.fallbackSource;
+    if (desc.expr && hasOwn(fb, desc.expr)) v = fb[desc.expr];
+    else if (seg.sc === 0 && (Array.isArray(fb) || fb instanceof Map || hasOwn(fb, seg.s))) v = lookupSlotValue(fb, desc);
+  }
+  if (seg.k === 'r') return v === null || v === undefined ? '' : String(v);
+  return escapeHtmlText(v === undefined ? '' : v);
+}
+
 function renderTokenArray(tokens, slotDescriptors, valueSource, fallbackSource) {
   let out = '';
   for (let i = 0; i < tokens.length; i += 1) {
@@ -892,14 +1065,7 @@ function renderTokenArray(tokens, slotDescriptors, valueSource, fallbackSource) 
       const desc = slotDescriptors[slotIndex] || { slotIndex };
       let v = lookupSlotValue(valueSource, desc);
       if (v === undefined && fallbackSource !== null && fallbackSource !== undefined) {
-        if (fallbackSource instanceof Map || Array.isArray(fallbackSource) || desc.expr) {
-          if (!(fallbackSource instanceof Map || Array.isArray(fallbackSource))) {
-            // Avoid numeric base slot collision for variant slots unless keyed by expr.
-            if (desc.expr && hasOwn(fallbackSource, desc.expr)) v = fallbackSource[desc.expr];
-          } else if (Array.isArray(fallbackSource)) {
-            v = fallbackSource[desc.slotIndex];
-          }
-        }
+        if (desc.expr && hasOwn(fallbackSource, desc.expr)) v = fallbackSource[desc.expr];
       }
       if (kind === 'a') out += escapeHtmlAttr(v === undefined ? '' : v);
       else if (kind === 'r') out += v === null || v === undefined ? '' : String(v);
@@ -909,79 +1075,58 @@ function renderTokenArray(tokens, slotDescriptors, valueSource, fallbackSource) 
   return out;
 }
 
-function renderItems(scopeItems, scope, model, perSlotInstances, rootSlotValues, depth) {
-  let out = '';
-  for (let i = 0; i < scopeItems.length; i += 1) {
-    const item = scopeItems[i];
-    if (item.t === 'text') {
-      out += renderTokenArray(item.tokens, scope.slots, scope.slotValues, scope.fallbackSlotValues);
-    } else if (item.t === 'el') {
-      const idx = item.n;
-      out += renderTokenArray(scope.openTokens[idx], scope.slots, scope.slotValues, scope.fallbackSlotValues);
-      const kids = scope.childPlans[idx] || [];
-      if (kids.length > 0) {
-        out += renderItems(kids, scope, model, perSlotInstances, rootSlotValues, depth);
+function renderLogicalTokensToHtml(tokens, ctx) {
+  const chunks = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.t === 'text') {
+      for (const seg of tok.segs) {
+        chunks.push(seg.v !== undefined ? seg.e : renderScopeSlotValue(seg, ctx));
       }
-      out += scope.closeTags[idx];
-    } else if (item.t === 'frag') {
-      out += renderFragmentToString(item.f, model, perSlotInstances, rootSlotValues, depth + 1);
+    } else if (tok.t === 'el') {
+      chunks.push(renderTokenArray(tok.openTokens, ctx.scopes[tok.scopeIdx].slots, ctx.scopes[tok.scopeIdx].slotValues, ctx.scopes[0].fallbackSource));
+      const kids = materializeChildTokens(tok, ctx, 'render');
+      chunks.push(renderLogicalTokensToHtml(kids, ctx));
+      chunks.push(tok.closeTag);
+    } else {
+      throw new Error('unexpanded fragment token during render');
     }
   }
-  return out;
-}
-
-function renderFragmentToString(fragIndex, model, perSlotInstances, rootSlotValues, depth) {
-  if (depth > MAX_INSTANCE_RENDER_DEPTH) {
-    throw new Error('conditional fragment recursion depth exceeded');
-  }
-  const slotModel = model.conditional.slots[fragIndex];
-  const instances = perSlotInstances[fragIndex] || [];
-  if (instances.length === 0) return slotModel.emptyHtml;
-  let out = slotModel.beforeHtml;
-  for (let j = 0; j < instances.length; j += 1) {
-    if (j > 0) out += slotModel.separator;
-    const inst = instances[j];
-    const v = slotModel.variants[inst.variantIndex];
-    const subScope = {
-      nodes: v.nodes,
-      slots: v.slots,
-      childPlans: v.childPlans,
-      openTokens: v.openTokens,
-      closeTags: v.closeTags,
-      slotValues: inst.subValues,
-      fallbackSlotValues: rootSlotValues,
-    };
-    out += renderItems(v.rootPlan, subScope, model, perSlotInstances, rootSlotValues, depth);
-  }
-  out += slotModel.afterHtml;
-  return out;
+  return chunks.join('');
 }
 
 /**
  * Instantiate a compiled conditional template model by pure string concatenation.
- * Zero HTML parsing at runtime: base segments/tokens and variant segments are precompiled.
- * slotValues: array/Map/object for base slots (by slotIndex, m0Index or expr) plus nested
- *             slotValues[fragmentSlotName] for each active fragment's sub-template slots.
- * variantSelection: { [fragmentSlotName]: null | variantKey | variantKey[] | boolean | number }
- *                   null/undefined/false = fragment absent (base skeleton).
- *                   For maxCount > 1 slots a number is instance count of default variant,
- *                   and an array selects per-instance variants. For maxCount === 1 slots a
- *                   non-negative integer is the variant index.
- * Returns an HTML string.
+ * Zero HTML parsing at runtime: uses precompiled childPlans/openTokens and shared
+ * logical token expansion. Wrap strings are plain text and escaped via escapeHtmlText.
  */
 export function instantiateConditionalTemplate(model, slotValues, variantSelection) {
   const perSlotInstances = normalizeSlotSelections(model, slotValues, variantSelection);
   const cond = model.conditional;
-  const baseScope = {
+  const ctx = {
+    model,
+    perSlotInstances,
+    scopes: [{ slots: model.slots, slotValues: slotValues || null, fallbackSource: slotValues || null }],
+  };
+  for (let fi = 0; fi < perSlotInstances.length; fi += 1) {
+    for (const inst of perSlotInstances[fi]) {
+      inst.scopeIdx = ctx.scopes.length;
+      ctx.scopes.push({
+        slots: cond.slots[fi].variants[inst.variantIndex].slots,
+        slotValues: inst.subValues || null,
+        fallbackSource: slotValues || null,
+      });
+    }
+  }
+  const tokens = [];
+  appendChildTokens(tokens, cond.rootPlan, {
     nodes: model.nodes,
     slots: model.slots,
     childPlans: cond.childPlans,
     openTokens: cond.openTokens,
     closeTags: cond.closeTags,
-    slotValues: slotValues || null,
-    fallbackSlotValues: slotValues || null,
-  };
-  return renderItems(cond.rootPlan, baseScope, model, perSlotInstances, slotValues || null, 0);
+  }, 0, ctx, 0, 'render');
+  return renderLogicalTokensToHtml(tokens, ctx);
 }
 
 /**
@@ -1027,8 +1172,8 @@ function computeExpandedShapeKeysFromInstances(model, perSlotInstances, depth = 
   const componentShapeSignature = `root(${top.compShapes.join(',')})`;
   return {
     tagShapeKey,
-    componentShapeSignature,
     componentShapeKey: `cs_${sha256Hex(componentShapeSignature).slice(0, 16)}`,
+    componentShapeSignature,
   };
 }
 
@@ -1044,9 +1189,6 @@ function presenceHexOfInstances(perSlotInstances) {
 
 /**
  * Deterministic variant combination key and shape fingerprints for cache indexing.
- * Returns { conditionalShapeKey, variantKey, comboKey, bitmap, variantMask, tagShapeKey, componentShapeKey, shapeKey }.
- * conditionalShapeKey is shared across all variantSelection values of the same model;
- * variantKey / comboKey uniquely encode per-slot selected variant indices.
  */
 export function resolveConditionalVariant(model, variantSelection) {
   const perSlotInstances = normalizeSlotSelections(model, null, variantSelection || {});
@@ -1072,13 +1214,6 @@ export function resolveConditionalVariant(model, variantSelection) {
 
 export function conditionalVariantKey(model, variantSelection) {
   return resolveConditionalVariant(model, variantSelection).variantKey;
-}
-
-function applySlotsToDraft(draft, captured) {
-  if (!captured || captured.length === 0) return draft;
-  const slotTarget = { ...draft.slotTarget };
-  for (const pair of captured) slotTarget[pair[0]] = pair[1];
-  return { ...draft, slotTarget };
 }
 
 function matchPartsFrom(parts, s, startOff) {
@@ -1174,238 +1309,334 @@ function getConcreteItemsForContainer(concNodeIndex, ctx) {
   return items;
 }
 
-function matchElementNode(scope, nodeIndex, concNodeIndex, draft, ctx) {
-  const tNode = scope.nodes[nodeIndex];
-  const cNode = ctx.cNodes[concNodeIndex];
-  if (!tNode || !cNode || cNode.tag === '#text' || tNode.tag !== cNode.tag) return null;
-
-  const tAttrs = tNode.attrs || [];
-  const cAttrs = cNode.attrs || [];
-  if (tAttrs.length !== cAttrs.length) return null;
-  const tNames = tAttrs.map(([n]) => n).sort(codeUnitCompare);
-  const cNames = cAttrs.map(([n]) => n).sort(codeUnitCompare);
-  for (let i = 0; i < tNames.length; i += 1) if (tNames[i] !== cNames[i]) return null;
-
-  let nextDraft = draft;
-  for (const [name, tParts] of tAttrs) {
-    const cEntry = cAttrs.find(([n]) => n === name);
-    const cText = partsToPlainText(cEntry ? cEntry[1] : [''], ctx.cDescs);
-    const captured = matchPartsExact(tParts, cText);
-    if (!captured) return null;
-    nextDraft = applySlotsToDraft(nextDraft, captured);
-  }
-
-  const childPlan = scope.childPlans[nodeIndex] || [];
-  const cKids = getConcreteItemsForContainer(concNodeIndex, ctx);
-  const subCtx = { ...ctx, cItems: cKids, localFail: new Set() };
-  const res = matchSeq(childPlan, 0, 0, 0, nextDraft, scope, subCtx, true, 0, 0, 0);
-  if (!res || res.ci !== cKids.length || res.off !== 0) return null;
-  return res.draft;
+// Persistent log node for immutable slot captures across backtracking.
+function prependLog(log, mapId, slotIndex, value) {
+  return { mapId, slotIndex, value, prev: log };
 }
 
-function matchSeq(items, ti, ci, off, draft, scope, ctx, bound, baseTi, baseCi, baseOff) {
-  if (ti === items.length) {
+// Persistent linked-list token stream for matching:
+// node = { tok, next } | null. Replacing a conditional fragment expands into fresh
+// nodes pointing at node.next — never revisiting or re-wrapping already matched prefixes.
+function makeTokenList(tokens, tail) {
+  let cur = tail || null;
+  for (let i = tokens.length - 1; i >= 0; i -= 1) {
+    cur = { tok: tokens[i], next: cur };
+  }
+  return cur;
+}
+
+// Adjacent text tokens in a list must merge into a single text run (wrap text merging with neighbors).
+// mergeAdjacentText(node) returns a node whose first run of text is fully merged.
+function mergeLeadingTextChain(node, extraSegs) {
+  const segs = [];
+  for (const s of extraSegs) segs.push({ ...s });
+  let cur = node;
+  while (cur && cur.tok.t === 'text') {
+    for (const s of cur.tok.segs) {
+      if (s.v !== undefined && segs.length > 0 && segs[segs.length - 1].v !== undefined) {
+        segs[segs.length - 1].v += s.v;
+        segs[segs.length - 1].e += s.e;
+      } else {
+        segs.push({ ...s });
+      }
+    }
+    cur = cur.next;
+  }
+  const nonEmpty = segs.some((s) => s.v === undefined || s.v !== '');
+  const mergedNode = nonEmpty ? { tok: { t: 'text', segs }, next: cur } : cur;
+  return mergedNode;
+}
+
+function wrapPlainTextSegs(text) {
+  return text ? [{ v: text, e: escapeHtmlText(text) }] : [];
+}
+
+function textTokenToMatchParts(tok) {
+  const parts = [];
+  const slotIndices = [];
+  const scopes = [];
+  for (const seg of tok.segs) {
+    if (seg.v !== undefined) parts.push(seg.v);
+    else {
+      parts.push({ type: 'slot', slotIndex: seg.s });
+      slotIndices.push(seg.s);
+      scopes.push(seg.sc);
+    }
+  }
+  return { parts, slotIndices, scopes };
+}
+
+function matchList(node, ci, off, draft, ctx, bound) {
+  if (!node) {
     if (bound) return ci === ctx.cItems.length && off === 0 ? { ci, off, draft } : null;
     return { ci, off, draft };
   }
-  const fKey = `${ti}|${ci}|${off}|${items.length}|${baseTi}:${baseCi}:${baseOff}`;
-  if (ctx.localFail.has(fKey)) return null;
 
-  const item = items[ti];
+  // Normalize leading text chain so matchParts sees one contiguous run
+  if (node.tok.t === 'text') {
+    let look = node.next;
+    let adjacent = false;
+    while (look && look.tok.t === 'text') {
+      adjacent = true;
+      look = look.next;
+    }
+    if (adjacent) {
+      const merged = mergeLeadingTextChain(node, []);
+      return matchList(merged, ci, off, draft, ctx, bound);
+    }
+  }
+
+  if (!ctx.failCache) ctx.failCache = new WeakMap();
+  let nodeSet = ctx.failCache.get(node);
+  if (nodeSet && nodeSet.has(`${ci}|${off}`)) return null;
+  if (!nodeSet) {
+    nodeSet = new Set();
+    ctx.failCache.set(node, nodeSet);
+  }
+
+  const tok = node.tok;
   let result = null;
 
-  if (item.t === 'text') {
+  if (tok.t === 'text') {
+    const mp = textTokenToMatchParts(tok);
     if (ci < ctx.cItems.length && ctx.cItems[ci].type === 'text') {
       const s = ctx.cItems[ci].text;
-      const candidates = matchPartsFrom(item.parts, s, off);
+      const candidates = matchPartsFrom(mp.parts, s, off);
       for (const cand of candidates) {
-        const d2 = applySlotsToDraft(draft, cand.captured);
+        let log = draft.log;
+        let slotCursor = 0;
+        for (let pi = 0; pi < mp.parts.length; pi += 1) {
+          if (typeof mp.parts[pi] !== 'string') {
+            log = prependLog(log, mp.scopes[slotCursor], mp.slotIndices[slotCursor], cand.captured[slotCursor][1]);
+            slotCursor += 1;
+          }
+        }
         const nextCi = cand.pos === s.length ? ci + 1 : ci;
         const nextOff = cand.pos === s.length ? 0 : cand.pos;
-        result = matchSeq(items, ti + 1, nextCi, nextOff, d2, scope, ctx, bound, baseTi, baseCi, baseOff);
+        result = matchList(node.next, nextCi, nextOff, { log, fragChoices: draft.fragChoices }, ctx, bound);
         if (result) return result;
       }
     } else {
-      const hasNonEmptyStatic = item.parts.some((p) => typeof p === 'string' && p.length > 0);
+      const hasNonEmptyStatic = mp.parts.some((p) => typeof p === 'string' && p.length > 0);
       if (!hasNonEmptyStatic && off === 0) {
-        const captured = [];
-        for (const p of item.parts) if (typeof p !== 'string') captured.push([p.slotIndex, '']);
-        const d2 = applySlotsToDraft(draft, captured);
-        result = matchSeq(items, ti + 1, ci, 0, d2, scope, ctx, bound, baseTi, baseCi, baseOff);
+        let log = draft.log;
+        for (let k = 0; k < mp.slotIndices.length; k += 1) {
+          log = prependLog(log, mp.scopes[k], mp.slotIndices[k], '');
+        }
+        result = matchList(node.next, ci, 0, { log, fragChoices: draft.fragChoices }, ctx, bound);
         if (result) return result;
       }
     }
-  } else if (item.t === 'el') {
+  } else if (tok.t === 'el') {
     if (off === 0 && ci < ctx.cItems.length && ctx.cItems[ci].type === 'el') {
-      const d2 = matchElementNode(scope, item.n, ctx.cItems[ci].n, draft, ctx);
-      if (d2) result = matchSeq(items, ti + 1, ci + 1, 0, d2, scope, ctx, bound, baseTi, baseCi, baseOff);
-      if (result) return result;
+      const concIdx = ctx.cItems[ci].n;
+      const cNode = ctx.cNodes[concIdx];
+      if (cNode && cNode.tag === tok.tag) {
+        const cAttrs = cNode.attrs || [];
+        if (cAttrs.length === tok.attrs.length) {
+          let attrsOk = true;
+          let log = draft.log;
+          for (const [name, tParts] of tok.attrs) {
+            const cEntry = cAttrs.find(([n]) => n === name);
+            if (!cEntry) { attrsOk = false; break; }
+            const cText = partsToPlainText(cEntry[1], ctx.cDescs);
+            const captured = matchPartsExact(tParts, cText);
+            if (!captured) { attrsOk = false; break; }
+            let capIdx = 0;
+            for (const p of tParts) {
+              if (typeof p !== 'string') {
+                log = prependLog(log, p.sc, p.s, captured[capIdx][1]);
+                capIdx += 1;
+              }
+            }
+          }
+          if (attrsOk) {
+            const childTokens = materializeChildTokens(tok, ctx, 'match');
+            const cKids = getConcreteItemsForContainer(concIdx, ctx);
+            const subCtx = { ...ctx, cItems: cKids, failCache: new WeakMap() };
+            const subRes = matchList(makeTokenList(childTokens, null), 0, 0, { log, fragChoices: draft.fragChoices }, subCtx, true);
+            if (subRes) {
+              result = matchList(node.next, ci + 1, 0, subRes.draft, ctx, bound);
+              if (result) return result;
+            }
+          }
+        }
+      }
     }
-  } else if (item.t === 'frag') {
-    result = matchFragmentAt(items, ti, item, ci, off, draft, scope, ctx, bound, baseTi, baseCi, baseOff);
+  } else if (tok.t === 'frag') {
+    result = matchFragToken(tok.f, node, ci, off, draft, ctx, bound);
+    if (result) return result;
+  } else if (tok.t === 'cont') {
+    result = runFragContinuation(tok, node, ci, off, draft, ctx, bound);
     if (result) return result;
   }
 
-  ctx.localFail.add(fKey);
+  nodeSet.add(`${ci}|${off}`);
   return null;
 }
 
-function recordFragmentDraft(draft, slotModel, variantKeys, subMaps) {
-  const fragSel = { ...draft.fragSel };
-  const fragVals = { ...draft.fragVals };
-  const name = slotModel.name;
-  if (variantKeys.length === 0) {
-    fragSel[name] = null;
-    delete fragVals[name];
-  } else if (variantKeys.length === 1) {
-    fragSel[name] = variantKeys[0];
-    fragVals[name] = subMaps[0];
-  } else {
-    fragSel[name] = variantKeys.slice();
-    fragVals[name] = subMaps.slice();
-  }
-  return { ...draft, fragSel, fragVals };
-}
-
-function checkTrailingWrap(slotModel, fragItem, curCi, curOff, mctx) {
-  if (curOff !== 0) return { ok: false };
-  if (!fragItem.w) return { ok: true, nextCi: curCi, nextOff: curOff };
-  let nextCi = curCi;
-  const after = slotModel.afterHtml || '';
-  if (after !== '') {
-    if (nextCi >= mctx.cItems.length || mctx.cItems[nextCi].type !== 'text' || mctx.cItems[nextCi].text !== after) return { ok: false };
-    nextCi += 1;
-  } else if (nextCi < mctx.cItems.length && mctx.cItems[nextCi].type === 'text') {
-    return { ok: false };
-  }
-  return { ok: true, nextCi, nextOff: 0 };
-}
-
-function matchFragmentAt(items, ti, item, ci, off, draft, scope, mctx, bound, baseTi, baseCi, baseOff) {
-  const slotModel = mctx.model.conditional.slots[item.f];
-  const maxK = Math.min(slotModel.maxCount, mctx.cItems.length - ci + 1);
-  const minK = slotModel.minCount || 0;
-
-  const step = (j, k, curCi, curOff, curDraft, keysAcc, mapsAcc) => {
-    if (j === k) {
-      const trailingOk = checkTrailingWrap(slotModel, item, curCi, curOff, mctx);
-      if (!trailingOk.ok) return null;
-      const nextDraft = recordFragmentDraft(curDraft, slotModel, keysAcc, mapsAcc);
-      return matchSeq(items, ti + 1, trailingOk.nextCi, trailingOk.nextOff, nextDraft, scope, mctx, bound, baseTi, baseCi, baseOff);
-    }
-    if (curOff !== 0) return null;
-    let afterSepCi = curCi;
-    if (j > 0) {
-      const sep = slotModel.separator || '';
-      if (sep !== '') {
-        if (afterSepCi >= mctx.cItems.length || mctx.cItems[afterSepCi].type !== 'text' || mctx.cItems[afterSepCi].text !== sep) return null;
-        afterSepCi += 1;
-      } else if (item.w && afterSepCi < mctx.cItems.length && mctx.cItems[afterSepCi].type === 'text') {
-        return null;
-      }
-    }
-    for (let vIdx = 0; vIdx < slotModel.variants.length; vIdx += 1) {
-      const v = slotModel.variants[vIdx];
-      const res = matchVariantInstanceAt(v, afterSepCi, 0, curDraft, mctx);
-      if (res) {
-        keysAcc.push(v.key);
-        mapsAcc.push(res.subMap);
-        const r = step(j + 1, k, res.ci, res.off, res.draft, keysAcc, mapsAcc);
-        keysAcc.pop();
-        mapsAcc.pop();
-        if (r) return r;
-      }
-    }
-    return null;
+function buildVariantTokensForMatch(variant, scopeIdx, ctx) {
+  const vScopeMeta = {
+    nodes: variant.nodes,
+    slots: variant.slots,
+    childPlans: variant.childPlans,
+    openTokens: variant.openTokens,
+    closeTags: variant.closeTags,
   };
+  const instTokens = [];
+  appendChildTokens(instTokens, variant.rootPlan, vScopeMeta, scopeIdx, { model: ctx.model, perSlotInstances: null, scopes: ctx.scopes }, 0, 'match');
+  return instTokens;
+}
 
-  for (let k = 0; k <= maxK; k += 1) {
-    if (k < minK) continue;
-    if (k === 0) {
-      if (item.w) {
-        const emptyHtml = slotModel.emptyHtml || '';
-        if (emptyHtml !== '') {
-          if (off !== 0 || ci >= mctx.cItems.length || mctx.cItems[ci].type !== 'text' || mctx.cItems[ci].text !== emptyHtml) continue;
-          const nextDraft = recordFragmentDraft(draft, slotModel, [], []);
-          const r = matchSeq(items, ti + 1, ci + 1, 0, nextDraft, scope, mctx, bound, baseTi, baseCi, baseOff);
-          if (r) return r;
-        } else {
-          if (off !== 0) continue;
-          if (ci < mctx.cItems.length && mctx.cItems[ci].type === 'text') continue;
-          const nextDraft = recordFragmentDraft(draft, slotModel, [], []);
-          const r = matchSeq(items, ti + 1, ci, 0, nextDraft, scope, mctx, bound, baseTi, baseCi, baseOff);
-          if (r) return r;
-        }
-      } else {
-        const nextDraft = recordFragmentDraft(draft, slotModel, [], []);
-        const r = matchSeq(items, ti + 1, ci, off, nextDraft, scope, mctx, bound, baseTi, baseCi, baseOff);
-        if (r) return r;
-      }
-      continue;
-    }
-    if (ci >= mctx.cItems.length) break;
+function makeContChain(tokens, contTok, tail) {
+  const afterCont = { tok: contTok, next: tail };
+  return makeTokenList(tokens, afterCont);
+}
 
-    let startCi = ci;
-    if (item.w) {
-      const lead = slotModel.beforeHtml || '';
-      if (lead !== '') {
-        if (off !== 0 || startCi >= mctx.cItems.length || mctx.cItems[startCi].type !== 'text' || mctx.cItems[startCi].text !== lead) continue;
-        startCi += 1;
-      } else {
-        if (off !== 0) continue;
-        if (startCi < mctx.cItems.length && mctx.cItems[startCi].type === 'text') continue;
-      }
-    }
-    const r = step(0, k, startCi, item.w ? 0 : off, draft, [], []);
+function matchFragToken(fragIndex, node, ci, off, draft, ctx, bound) {
+  const slotModel = ctx.model.conditional.slots[fragIndex];
+  const minK = slotModel.minCount || 0;
+  const maxK = slotModel.maxCount;
+  for (let k = minK; k <= maxK; k += 1) {
+    const contTok = k === 0
+      ? { t: 'cont', step: 'empty', fragIndex }
+      : { t: 'cont', step: 'before', fragIndex, totalCount: k, nextInstanceIndex: 0, scopeIdxs: [], variantKeys: [] };
+    // Replace current frag node with cont token pointing directly at node.next
+    const replaced = { tok: contTok, next: node.next };
+    const r = matchList(replaced, ci, off, draft, ctx, bound);
     if (r) return r;
   }
   return null;
 }
 
-function matchVariantInstanceAt(variant, ci, off, draft, ctx) {
-  if (off !== 0) return null;
-  const vScope = { nodes: variant.nodes, childPlans: variant.childPlans };
-  const subDraft = { slotTarget: {}, fragSel: draft.fragSel, fragVals: draft.fragVals };
-  const subCtx = { ...ctx, localFail: new Set() };
-  const res = matchSeq(variant.rootPlan, 0, ci, 0, subDraft, vScope, subCtx, false, ci, ci, 0);
-  if (!res || res.off !== 0 || res.ci === ci) return null;
-  const mergedDraft = {
-    slotTarget: draft.slotTarget,
-    fragSel: res.draft.fragSel,
-    fragVals: res.draft.fragVals,
-  };
-  return { ci: res.ci, off: res.off, draft: mergedDraft, subMap: res.draft.slotTarget };
+function runFragContinuation(tok, node, ci, off, draft, ctx, bound) {
+  const slotModel = ctx.model.conditional.slots[tok.fragIndex];
+  const step = tok.step;
+
+  if (step === 'empty') {
+    const nextDraft = {
+      log: draft.log,
+      fragChoices: { ...draft.fragChoices, [slotModel.name]: { variantKeys: [], scopeIdxs: [] } },
+    };
+    const wrapSegs = wrapPlainTextSegs(slotModel.emptyHtml || '');
+    const head = wrapSegs.length ? mergeLeadingTextChain(node.next, wrapSegs) : node.next;
+    return matchList(head, ci, off, nextDraft, ctx, bound);
+  }
+
+  if (step === 'before') {
+    const contNext = { ...tok, step: 'instance' };
+    const wrapSegs = wrapPlainTextSegs(slotModel.beforeHtml || '');
+    const head = makeContChain([], contNext, node.next);
+    // Prepend wrap text into same stream:
+    const withWrap = wrapSegs.length ? mergeLeadingTextChain(head, wrapSegs) : head;
+    return matchList(withWrap, ci, off, draft, ctx, bound);
+  }
+
+  if (step === 'instance') {
+    const j = tok.nextInstanceIndex;
+    const prevScopeIdxs = tok.scopeIdxs || [];
+    const prevKeys = tok.variantKeys || [];
+    for (let vIdx = 0; vIdx < slotModel.variants.length; vIdx += 1) {
+      const v = slotModel.variants[vIdx];
+      const scopeIdx = ctx.scopes.length;
+      ctx.scopes.push({ slots: v.slots, slotValues: null, fallbackSource: null });
+      const instTokens = buildVariantTokensForMatch(v, scopeIdx, ctx);
+      const nextScopeIdxs = prevScopeIdxs.concat([scopeIdx]);
+      const nextKeys = prevKeys.concat([v.key]);
+      const isLast = j + 1 >= tok.totalCount;
+      const contNext = isLast
+        ? { t: 'cont', step: 'after', fragIndex: tok.fragIndex, scopeIdxs: nextScopeIdxs, variantKeys: nextKeys }
+        : { t: 'cont', step: 'separator', fragIndex: tok.fragIndex, nextInstanceIndex: j + 1, totalCount: tok.totalCount, scopeIdxs: nextScopeIdxs, variantKeys: nextKeys };
+
+      const tailWithCont = makeContChain([], contNext, node.next);
+      const chain = makeTokenList(instTokens, tailWithCont);
+      const r = matchList(chain, ci, off, draft, ctx, bound);
+      if (r) return r;
+    }
+    return null;
+  }
+
+  if (step === 'separator') {
+    const contNext = { ...tok, step: 'instance' };
+    const sepSegs = wrapPlainTextSegs(slotModel.separator || '');
+    const head = makeContChain([], contNext, node.next);
+    const withSep = sepSegs.length ? mergeLeadingTextChain(head, sepSegs) : head;
+    return matchList(withSep, ci, off, draft, ctx, bound);
+  }
+
+  if (step === 'after') {
+    const nextDraft = {
+      log: draft.log,
+      fragChoices: { ...draft.fragChoices, [slotModel.name]: { variantKeys: tok.variantKeys || [], scopeIdxs: tok.scopeIdxs || [] } },
+    };
+    const wrapSegs = wrapPlainTextSegs(slotModel.afterHtml || '');
+    const head = wrapSegs.length ? mergeLeadingTextChain(node.next, wrapSegs) : node.next;
+    return matchList(head, ci, off, nextDraft, ctx, bound);
+  }
+
+  return null;
 }
 
-/**
- * Match concrete HTML against a conditional model's base skeleton plus declared fragment variants.
- * Returns { matched, variantSelection, slotValues, ... } or { matched: false, variantSelection: null, slotValues: null, reason }.
- * slotValues and variantSelection are plain JSON objects directly reusable by instantiateConditionalTemplate.
- */
+function collectAssignmentsFromLog(log, out) {
+  let cur = log;
+  while (cur) {
+    const arr = out[cur.mapId] || (out[cur.mapId] = {});
+    if (!hasOwn(arr, cur.slotIndex)) arr[cur.slotIndex] = cur.value;
+    cur = cur.prev;
+  }
+}
+
 function matchParsedConditional(model, parsed) {
+  const rootScope = {
+    nodes: model.nodes,
+    slots: model.slots,
+    childPlans: model.conditional.childPlans,
+    openTokens: model.conditional.openTokens,
+    closeTags: model.conditional.closeTags,
+  };
   const ctx = {
+    model,
     cNodes: parsed.nodes,
     cDescs: parsed.slotDescriptors,
     cRoots: parsed.rootIndices,
     cItemsCache: new Map(),
-    model,
-    localFail: new Set(),
+    failCache: new WeakMap(),
+    scopes: [{ slots: model.slots, slotValues: null, fallbackSource: null }],
   };
+
   ctx.cItems = getConcreteItemsForContainer(-1, ctx);
-  const rootScope = { nodes: model.nodes, childPlans: model.conditional.childPlans };
-  const initDraft = { slotTarget: {}, fragSel: {}, fragVals: {} };
-  const res = matchSeq(model.conditional.rootPlan, 0, 0, 0, initDraft, rootScope, ctx, true, 0, 0, 0);
+  const rootTokens = [];
+  appendChildTokens(rootTokens, model.conditional.rootPlan, rootScope, 0, { model, perSlotInstances: null, scopes: ctx.scopes }, 0, 'match');
+  const initDraft = { log: null, fragChoices: {} };
+  const res = matchList(makeTokenList(rootTokens, null), 0, 0, initDraft, ctx, true);
   if (!res || res.ci !== ctx.cItems.length || res.off !== 0) return null;
-  return buildMatchSuccess(model, res.draft);
+  return buildMatchSuccess(model, res.draft, ctx);
 }
 
-function buildMatchSuccess(model, draft) {
+function buildMatchSuccess(model, draft, ctx) {
   const variantSelection = {};
   for (const slotModel of model.conditional.slots) {
-    variantSelection[slotModel.name] = hasOwn(draft.fragSel, slotModel.name) ? draft.fragSel[slotModel.name] : null;
+    variantSelection[slotModel.name] = null;
   }
-  const slotValues = { ...draft.slotTarget };
-  for (const key of Object.keys(draft.fragVals)) slotValues[key] = draft.fragVals[key];
+  const scopeMaps = [];
+  collectAssignmentsFromLog(draft.log, scopeMaps);
+  const slotValues = scopeMaps[0] ? { ...scopeMaps[0] } : {};
+
+  for (const slotModel of model.conditional.slots) {
+    const choice = draft.fragChoices[slotModel.name];
+    if (!choice || choice.variantKeys.length === 0) {
+      variantSelection[slotModel.name] = null;
+      continue;
+    }
+    if (choice.variantKeys.length === 1) {
+      variantSelection[slotModel.name] = choice.variantKeys[0];
+      const m = scopeMaps[choice.scopeIdxs[0]] || {};
+      slotValues[slotModel.name] = { ...m };
+    } else {
+      variantSelection[slotModel.name] = choice.variantKeys.slice();
+      slotValues[slotModel.name] = choice.scopeIdxs.map((scIdx) => ({ ...(scopeMaps[scIdx] || {}) }));
+    }
+  }
 
   const variantInfo = resolveConditionalVariant(model, variantSelection);
   return {
@@ -1423,20 +1654,20 @@ function buildMatchSuccess(model, draft) {
 }
 
 export function matchConditionalHtml(model, htmlString) {
-  const fail = (reason) => ({ matched: false, variantSelection: null, slotValues: null, reason: String(reason || "mismatch") });
+  const fail = (reason) => ({ matched: false, variantSelection: null, slotValues: null, reason: String(reason || 'mismatch') });
   if (!model || !model.conditional || !Array.isArray(model.conditional.slots)) {
-    throw new TypeError("matchConditionalHtml: model must be a compiled conditional template model");
+    throw new TypeError('matchConditionalHtml: model must be a compiled conditional template model');
   }
-  if (typeof htmlString !== "string") return fail("htmlString must be a string");
+  if (typeof htmlString !== 'string') return fail('htmlString must be a string');
 
   let parsed;
   try {
-    parsed = parseHtmlTemplate(htmlString.split(String.fromCharCode(13)).join(String.fromCharCode(10)));
+    parsed = parseHtmlTemplate(htmlString.replace(/\r\n?/g, '\n'));
   } catch (err) {
-    return fail("parse-error: " + (err && err.message ? err.message : String(err)));
+    return fail('parse-error: ' + (err && err.message ? err.message : String(err)));
   }
   const matched = matchParsedConditional(model, parsed);
-  return matched || fail("html does not match base skeleton + declared conditional fragment variants");
+  return matched || fail('html does not match base skeleton + declared conditional fragment variants');
 }
 
 export const matchConditionalTemplate = matchConditionalHtml;
