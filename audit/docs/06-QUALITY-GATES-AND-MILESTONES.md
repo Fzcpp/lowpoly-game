@@ -390,7 +390,7 @@ M1 显式 `mountIR` 另配两条**受控原型微轨迹**（不依赖游戏完�
 - **已合入主干（截至 `58613f0`）**：M22～M28（`lk2`/harness/`reconcile`/`render-plan`/`text-l1`/`ir-loader`/`layout-scheduler`）、M29（`cases/baseline-divergences` + `tools/repro`）、M33（`reports/divergences` 动态差异实测）、M34（`tools/bench-baseline` + `reports/baseline`，两次 `windowValid=false`）、M35（`prototypes/mountir` + `reports/mountir`）、**M36（`src/dom-bridge`）**、M37（`tools/compiler`）、M38 与 M46（`audit-lab` 多报告收集与 `#/m0b`/`#/experiments` UI，`data/report.json` 已含 M0b、M33 divergences、M34 baseline、M35 mountIR 等 5 条 `experiments`）、M39/M40/M45、M47～M70 全部已合入项，以及 **M72 自有 Rust 字体度量 crate**（`crates/audit-font-shaper` + `src/font-shaper-rs`）。
 - **核对时点尚未合入主干（MS1 方案 A 收口对象，实时以 `git log` 为准）**：
   - **M71 自有 Rust 布局内核 crate**（`feat/audit-own-rust-layout-kernel-crate-zero`，tip `bedb1c7`，Tower `status=completed` 待合入）；
-  - **M73 MS1 端到端组装验收 harness 与六道闸脚本**（`feat/audit-ms1-milestone-end-to-end-assembly`，核对时点 Tower `status=active` 开发中）；
+  - **M73 MS1 端到端组装验收 harness 与六道闸脚本**（`feat/audit-ms1-milestone-end-to-end-assembly`，分支 tip `887b396` 已提交交付评审，尚未合入主干 `58613f0`；Tower `status` 随评审/返修轮次变动——评审时点曾为 `completed`，本核对查询时为 `active`，实时以 `tower.missions` 与合入后的 `git log`、`reports/ms1/` 落盘报告为准）；
   - **M74 MS1 文档与 ADR-021 同步**（本批文档任务）。
 - **MS1 停点规则（用户拍板方案 A）**：上述任务合入后由 M73 纯 Node 脚本运行 MS1 **六道验收闸**（闸 1 独立自包含与产物/`target`/字体二进制检查；闸 2 自有 Rust 内核与字体测试；闸 3 组装数据流场景 A–D；闸 4 像素与行为已合入证据汇总；闸 5 已知留门与未达标项清单；闸 6 Git 卫生）并落盘 `reports/ms1/ms1-audit-results.json` 与 `MS1-AUDIT-REPORT.md`，随后**全部开发 Agent 停下等用户审核**。看板侧 `audit-lab` 的 `phases[].status` 仍按统一硬门保持 `M0b/M1/M2/M3 = pending`（用 `evidenceStatus` 表达实测进度），不因原型或夹具证据改为 `done`。各任务与资产索引见 [09-CURRENT-STATUS-AND-ROADMAP.md](09-CURRENT-STATUS-AND-ROADMAP.md) 与 [11-EVIDENCE-LEDGER.md](11-EVIDENCE-LEDGER.md)。
 

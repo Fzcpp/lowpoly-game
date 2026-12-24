@@ -531,7 +531,7 @@
 
 ### 9.4 后续接 wx 的独立任务要求（准入条件与硬门）
 
-把 `audit` 独立 IR 引擎接入微信小游戏必须作为**后续独立工程任务**立项执行（属于 [06-QUALITY-GATES-AND-MILESTONES.md](06-QUALITY-GATES-AND-MILESTONES.md) M3 的前置建设，需 M27 loader、M37 编译器与 M35 `mountIR` 等基础先合并可用），不能顺手改一下 typora 的 `build-wx.mjs` 参数就宣称接通。该独立任务的最低交付与硬门要求：
+把 `audit` 独立 IR 引擎接入微信小游戏必须作为**后续独立工程任务**立项执行（属于 [06-QUALITY-GATES-AND-MILESTONES.md](06-QUALITY-GATES-AND-MILESTONES.md) M3 的前置建设；所需的 M27 loader、M37 编译器与 M35 `mountIR` 原型基础均已合入主干，但 wx 打包链路尚未接入），不能顺手改一下 typora 的 `build-wx.mjs` 参数就宣称接通。该独立任务的最低交付与硬门要求：
 
 1. **audit 自有 wx 构建与打包链路**（代码放 `audit/tools/` 或 `audit/src/platform/wx/`，不改 `typora-wt-audit` 与 `games/*` 源码）：
    - 静态内联游戏启动代码（遵守 JSVM 禁 `eval`/`new Function`、包内 `.js` 不可 FS 读取的约束，见 §3.1），用 esbuild 编译到 `es2018`（消除 `?.`/`??` 触发开发者工具 ES5/SWC 校验报错，见 §2.3）。

@@ -22,7 +22,7 @@
 
 ### 1.1 四块切屏峰值与互斥五元组（`eb90fb9`，HFLUSH-1 off 臂）
 
-- **历史参照声明**：以下数字测自 commit **`eb90fb9`**（早于 `#254` backdrop 边缘修复 `0425afe`），配置为当时默认开 **B5c + FSM-1**（SCROLL-PAINT-1 亦默认开），`windowValid=true`，视口 `390×844`、DPR=1（冷 n=15、稳 n=30 有效样本）。**它们不是 `c8b2f04` 的现测成绩**；`c8b2f04`（含 `#254` 按元素各自模糊链、绕过共享整屏 blur 缓存）干净窗四块切屏重测任务 **M34 已交付并合入**（报告见 `reports/baseline/BASELINE-CLEAN-WINDOW-REPORT.md`），但**两次正式持锁窗均为 `windowValid=false`**（详见本文 §10），因此 `c8b2f04` 至今**仍无正式 `windowValid=true` 四块切屏基线账本**，本表继续作为唯一正式干净窗历史参照（标注为历史参照）。
+- **历史参照声明**：以下数字测自 commit **`eb90fb9`**（早于 `#254` backdrop 边缘修复 `0425afe`），配置为当时默认开 **B5c + FSM-1**（SCROLL-PAINT-1 亦默认开），`windowValid=true`，视口 `390×844`、DPR=1（冷 n=15、稳 n=30 有效样本）。**它们不是 `c8b2f04` 的现测成绩**；`c8b2f04`（含 `#254` 按元素各自模糊链、绕过共享整屏 blur 缓存）干净窗四块切屏重测任务 **M34 已交付并合入**（报告见 `reports/baseline/BASELINE-CLEAN-WINDOW-REPORT.md`），但**两次正式持锁窗均为 `windowValid=false`**（详见本文 §9），因此 `c8b2f04` 至今**仍无正式 `windowValid=true` 四块切屏基线账本**，本表继续作为唯一正式干净窗历史参照（标注为历史参照）。
 - 原始数据路径：`typora-perf/out/phase1-ab-rebench/hflush1-eb90fb9-20261223-065441/phase1-ab-analysis.json`；报告摘要：根仓 `.team/work/perf/hflush1-ab-report-eb90fb9.md`；在 `00-VISION-AND-BOUNDARIES.md` §5.1 与 `06-QUALITY-GATES-AND-MILESTONES.md` §1.1 中逐项转录并复核。
 
 | 指标（ms，中位数） | 冷首切卡组 | 冷首切对战 | 稳态回切卡组 | 稳态切对战 |
@@ -744,7 +744,7 @@ DPR=2（目录 `reports/m1/batch-prototype/dpr2/`）：
 | `kernel_step` wrapper 牙齿自检（`kernelStepTeeth`） | `ok=true`，`wasmByteLength=44` 最小合成 wasm 含 `kernel_step` 导出，测量完成后单独 instantiate 并调用 1 次，`wasmInstantiateDeltaDuringTeeth=1`、`kernelStepWrappedCallDelta=1` | 同左 | 证明若管线调了 `kernel_step` 包装器能数到；同时反向证明原型冷挂载/L1/滚动窗内 `wasm` 加载增量确实为 0 |
 | canvas `measureText` 调用增量（`measureTextTotalDelta`） | **0**（场景外自检 +1） | **0**（场景外自检 +1） | 包装 prototype `measureText` 实测 |
 | `cascadeVisitedTotalDelta` | **0** | **0** | 未走级联遍历 |
-| 槽更新 `tierCounts`（`TierController.recordTier` 真实记账）L1 / L2 / L3 | **7600 / 0 / 0**（600 rAF × 2 槽 × 记录粒度，报告记 7600 次 L1 记账；`tierDistributionPerTimerUpdate` l1=600/other=0，`allTier1=true`） | **7600 / 0 / 0** | 非硬编码自增 `metrics.tierCounts.l1++` |
+| 槽更新 `tierCounts`（`TierController.recordTier` 真实记账）L1 / L2 / L3 | **7600 / 0 / 0**（取自 `hudBurst` 该统计窗 `kernelPathEvidence.runtimeMetricsDelta`：`slotWrites=15198`、`l1=7600`、`l2=0`、`l3=0`；另一按 timer 更新次数统计的口径 `burst600PerRaf.tierDistributionPerTimerUpdate` 为 l1=600/other=0、`slotsUpdatedTotal=1200`，`allTier1=true`） | **7600 / 0 / 0** | 非硬编码自增 `metrics.tierCounts.l1++` |
 | 两槽更新单次 CPU 统计（n=600，受 0.1ms 钳制） | mean 0.045ms / p50 0 / p95 0.1 / p99 0.2 / max 0.7ms | 详见 JSON `hudBurst["2"]` | 单槽单次受 `performance.now` 0.1ms 量化严重失真（`crossOriginIsolated=false`，实测最小正增量 `0.09999999962747097ms`），故用批摊销 |
 | K=100 同步批摊销单槽 JS mean / min / max (ms)（7 次重复） | **0.00100 / 0 / 0.002** | **0.00143 / 0.001 / 0.003** | 同一同步任务连续 100 次总耗时 ÷100，摊薄时钟量化；报告判「≤0.05ms **参考判定** true」 |
 | K=1000 校准批摊销 mean (ms/槽) | **0.00088**（单批总耗时 mean 0.88ms） | **0.00106**（单批 1.06ms） | 把 0.1ms 时钟量化摊到 <0.0002ms |
@@ -754,7 +754,7 @@ DPR=2（目录 `reports/m1/batch-prototype/dpr2/`）：
 
 - **滚动/位移场景（`scroll`，30 帧，`deckShell`×1 + `cardTile`×22，目标行程 120px，`scrollTopMax=119.824` 后回 0）**：
   - R2 关键修复：`src/runtime` 的 `updateGeometryOffset`（`setOffset`）是**绝对偏移赋值语义**而非增量累加，R2 改为每帧传目标绝对偏移 `(0, -nextScrollTop)`，修掉了旧版传增量导致累加发散至 -2213px 的 bug。
-  - 实测【报告实测·非独占参考窗】：CPU `drawMs` mean **0.4433ms（DPR1）/ 0.7933ms（DPR2）**（p50 0.4/0.8，p95 0.9/2.7，max 0.9/3.1）；`uploadMs` mean 0.2067ms、`originUpdateMs` mean 0.33ms；引擎 `frameMs` mean 0.65/1.09ms（p95 1.3/3.1）；每帧 draw calls 恒 **2**，`bufferSubData` 平均 **225.87 次 / 1806.93 B**（注：220 多个实例卡片的 origin 字段分散在各 208B 槽内，按 vec4 脏区间上传产生多次小区间 `bufferSubData`，后续可由 `scene-assembler`/`gpu-uploader` 合并优化）；FBO 重建/`bindFramebuffer` 增量 0/0；`gpuMsStats.n = 0`（`gpuMs` 为 `null` 未取到 timer query 值）；帧间隔 p50 100ms / p95 116.7ms（非 vsync 环境）。
+  - 实测【报告实测·非独占参考窗】：CPU `drawMs` mean **0.4433ms（DPR1）/ 0.7933ms（DPR2）**（p50 0.4/0.8，p95 0.9/2.7，max 0.9/3.1）；`uploadMs` mean 0.2067ms、`originUpdateMs` mean 0.33ms；引擎 `frameMs` mean 0.65/1.09ms（p95 1.3/3.1）；每帧 draw calls 恒 **2**，`bufferSubData` 平均 **225.87 次 / 1806.93 B**（注：220 多个实例卡片的 origin 字段分散在各 208B 槽内，按 vec4 脏区间上传产生多次小区间 `bufferSubData`，后续可由 `scene-assembler`/`gpu-uploader` 合并优化）；FBO 重建/`bindFramebuffer` 增量 0/0；`gpuMsStats.n = 0`（`gpuMs` 为 `null` 未取到 timer query 值）；帧间隔（`frameIntervalStatsMs`）p50 100ms / p95 116.7ms 为 **DPR1** 读数（**DPR2** 为 p50 550ms / p95 716.6ms；非 vsync 环境）。
   - 正确性：30 帧独立公式盒核对全过（最大误差 `0.00006103515625px`，屏幕 y 公式误差 `0.00002832031248090061px` <0.05px），第 30 帧回到初始 `baseY` 最大误差 **0**；视口内实际相交卡数最少/中点/终态 = **12 / 15 / 12**（报告注：公式期望终态注释列为 0 是独立期望数组按终态位置公式给出的静态对照注记，实际由浏览器视口相交判定为 12 张且在 `prototypeFunctionalChecks` 中记录 `visibleEnd=12, minVisible=12` 并判 `pass: true`，同时视口内部非底色像素占比 **89.12% / 卡牌色像素占比 85.7%** 证明画面非空）；滚动段 `kernel_step` / `measureText` 增量 **0 / 0**。
   - **边界**：滚动 `drawMs` 在无 backdrop 纯底色下测得，**不能替代** M1 预烘 backdrop ≤1.0ms / 实时 backdrop ≤2.2ms 两档硬门。
 
