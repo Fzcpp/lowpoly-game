@@ -979,3 +979,260 @@ test('materializeRuntimeStateOps and M20 compiledBatchesPerState are directly co
   assert.equal(updateStateSlot(rt2, h2, 'st', 0).tier, 1);
   assert.equal(rt2.readFieldByOffset(h2, 'f32', 4), 77.25);
 });
+
+
+test('P1-1 regression: reversed u32 text slots (u32@4 before u32@0) bind content to their own AIR1 byteOffset and never cross-write', () => {
+  const bytes = compileAir1Package({
+    templates: [{
+      templateSourceId: 'regress/reversed-text.ts:1:1',
+      templateId: 701,
+      defaultBytes: { f32: [0, 0], u32: [111, 222] },
+      slots: [
+        { name: 'atU32_4', type: 'text', targetType: 'u32', byteOffset: 4, intrinsicWidthIsolation: true },
+        { name: 'atU32_0', type: 'text', targetType: 'u32', byteOffset: 0, intrinsicWidthIsolation: true },
+      ],
+    }],
+  });
+  assert.equal(validateAir1Bytes(bytes).ok, true);
+  const raw = openTemplatePackage(bytes, { templateIndex: 0 });
+  const adapted = adaptAir1TemplateForRuntime(raw);
+
+  const metaAt4 = adapted.slotMetadata.find((m) => m.name === 'atU32_4');
+  const metaAt0 = adapted.slotMetadata.find((m) => m.name === 'atU32_0');
+  assert.equal(metaAt4.contentFieldByteOffset, 4);
+  assert.equal(metaAt0.contentFieldByteOffset, 0);
+  assert.equal(metaAt4.contentMapping, 'air1-u32-slot-offset');
+  assert.equal(metaAt0.contentMapping, 'air1-u32-slot-offset');
+  assert.equal(metaAt4.contentMappingOrigin, 'slot-offset');
+  assert.equal(metaAt0.contentMappingOrigin, 'slot-offset');
+
+  const rt = createRuntime({ templates: [adapted], advanceProvider: () => 0 });
+  const h = rt.mountInstance(adapted.templateId);
+  const tpl = rt.registry.get(adapted.templateId);
+  const sAt4 = tpl.slotMap.get('atU32_4');
+  const sAt0 = tpl.slotMap.get('atU32_0');
+
+  assert.equal(rt.readField(h, sAt4.contentFieldName), 222, 'atU32_4 mounts with default contentId 222');
+  assert.equal(rt.readField(h, sAt0.contentFieldName), 111, 'atU32_0 mounts with default contentId 111');
+  assert.equal(rt.getInstanceView(h).u32[sAt4.contentFieldIndex], 222);
+  assert.equal(rt.getInstanceView(h).u32[sAt0.contentFieldIndex], 111);
+
+  rt.clearDirty(h);
+  const res = updateTextSlot(rt, h, 'atU32_0', 'NEW');
+  assert.equal(res.tier, 1);
+  assert.equal(res.reason, 'ok');
+  assert.notEqual(res.contentId, 111);
+  assert.notEqual(res.contentId, 222);
+
+  const view = rt.getInstanceView(h);
+  assert.equal(view.u32[sAt0.contentFieldIndex], res.contentId, 'atU32_0 u32@0 storage updated to its new contentId');
+  assert.equal(view.u32[sAt4.contentFieldIndex], 222, 'atU32_4 u32@4 storage was NOT cross-written with atU32_0 new contentId');
+  assert.ok(
+    res.dirtyRanges.some(([a, b]) => a === tpl.regions.u32.base + 0 && b === tpl.regions.u32.base + 4),
+    `dirtyRanges must include [regions.u32.base+0, +4), got ${JSON.stringify(res.dirtyRanges)}`,
+  );
+  assert.equal(
+    res.dirtyRanges.some(([a, b]) => a === tpl.regions.u32.base + 4 && b === tpl.regions.u32.base + 8),
+    false,
+    'u32@4 interval must not be dirtied by an atU32_0 content write (unless slot byteOffsets collide, which they do not here)',
+  );
+});
+
+test('P1-1 regression: free u32@0 before text slot at u32@4 stays unused by default (binds u32@4); explicit dedicated uses appended extension', () => {
+  const bytes = compileAir1Package({
+    templates: [{
+      templateSourceId: 'regress/gap-content.ts:1:1',
+      templateId: 702,
+      defaultBytes: { f32: [0], u32: [111, 222] },
+      slots: [{ name: 'onlyText', type: 'text', targetType: 'u32', byteOffset: 4, intrinsicWidthIsolation: true }],
+    }],
+  });
+  const raw = openTemplatePackage(bytes, { templateIndex: 0 });
+
+  const defaultAdapted = adaptAir1TemplateForRuntime(raw);
+  const slotDefault = defaultAdapted.slots[0];
+  assert.equal(defaultAdapted.slotMetadata[0].contentFieldByteOffset, 4);
+  assert.equal(defaultAdapted.slotMetadata[0].contentMapping, 'air1-u32-slot-offset');
+  assert.equal(defaultAdapted.warnings.some((w) => w.includes('content-offset-conflict-fallback')), false);
+
+  const rt = createRuntime({ templates: [defaultAdapted], advanceProvider: () => 0 });
+  const h = rt.mountInstance(defaultAdapted.templateId);
+  assert.equal(rt.readField(h, slotDefault.contentFieldName), 222);
+  const res = updateTextSlot(rt, h, 'onlyText', 'ZZZZ');
+  assert.equal(res.tier, 1);
+  const view = rt.getInstanceView(h);
+  assert.equal(view.u32[0], 111, 'u32@0 (default 111) untouched when slot lives at u32@4');
+  assert.equal(view.u32[1], res.contentId, 'u32@4 updated with new contentId');
+  assert.ok(res.dirtyRanges.some(([a, b]) => a === rt.store.getTemplate(h).regions.u32.base + 4 && b === rt.store.getTemplate(h).regions.u32.base + 8));
+
+  // Explicit 'dedicated' allocates an appended extension u32 field beyond defaultBytes.u32.byteLength (8), not u32@0.
+  const dedicated = adaptAir1TemplateForRuntime(raw, { contentFieldPolicy: 'dedicated' });
+  assert.equal(dedicated.slotMetadata[0].contentFieldByteOffset, 8);
+  assert.equal(dedicated.slotMetadata[0].contentMapping, 'separate-u32-content-field');
+  assert.equal(dedicated.slotMetadata[0].contentMappingOrigin, 'dedicated-extension');
+  assert.notEqual(dedicated.slots[0].contentFieldOffset, defaultAdapted.slots[0].contentFieldOffset);
+  const rtDed = createRuntime({ templates: [dedicated], advanceProvider: () => 0 });
+  const hDed = rtDed.mountInstance(dedicated.templateId);
+  assert.equal(rtDed.readFieldByOffset(hDed, 'u32', 0), 111);
+  assert.equal(rtDed.readFieldByOffset(hDed, 'u32', 4), 222);
+  assert.equal(rtDed.readField(hDed, dedicated.slots[0].contentFieldName), 0);
+
+  const dedicatedAlias = adaptAir1TemplateForRuntime(raw, { contentFieldPolicy: 'dedicated-extension' });
+  assert.equal(dedicatedAlias.slotMetadata[0].contentFieldByteOffset, 8);
+});
+
+test('content-offset conflict fallback (state/image overlap or duplicate text u32 offset) uses appended extension beyond defaultBytes.u32 and warns', () => {
+  // compiler overlap guard rejects overlapping u32 slot offsets, so decode clean package then inject overlap on decoded JS object.
+  const cleanBytes = compileAir1Package({
+    templates: [{
+      templateSourceId: 'conflict/state-overlap.ts:1:1',
+      templateId: 703,
+      defaultBytes: { f32: [0], u32: [500, 600] },
+      slots: [
+        { name: 'sharedState', type: 'state', targetType: 'u32', byteOffset: 4 },
+        { name: 'overlappingText', type: 'text', targetType: 'u32', byteOffset: 0, intrinsicWidthIsolation: true },
+      ],
+    }],
+  });
+  const rawA = openTemplatePackage(cleanBytes, { templateIndex: 0 });
+  rawA.slots[0].byteOffset = 0;
+  rawA.slots[0].fieldByteOffset = 0;
+  rawA.slots[0].fieldByteOffsetInInstanceBlock = 0;
+  const adaptedA = adaptAir1TemplateForRuntime(rawA);
+  const textMetaA = adaptedA.slotMetadata.find((m) => m.name === 'overlappingText');
+  assert.equal(textMetaA.contentMappingOrigin, 'conflict-fallback');
+  assert.equal(textMetaA.contentMapping, 'separate-u32-content-field');
+  assert.equal(textMetaA.contentFieldByteOffset, 8, 'extension offset must be beyond defaultBytes.u32 byteLength (8), never u32@4 or u32@0');
+  assert.ok(adaptedA.warnings.some((w) => w.includes('content-offset-conflict-fallback') && w.includes('overlappingText')));
+
+  const bytesB = compileAir1Package({
+    templates: [{
+      templateSourceId: 'conflict/dup-text-offset.ts:1:1',
+      templateId: 704,
+      defaultBytes: { u32: [777, 888] },
+      slots: [
+        { name: 'firstText', type: 'text', targetType: 'u32', byteOffset: 0, intrinsicWidthIsolation: true },
+        { name: 'secondText', type: 'text', targetType: 'u32', byteOffset: 4, intrinsicWidthIsolation: true },
+      ],
+    }],
+  });
+  const decodedB = openTemplatePackage(bytesB, { templateIndex: 0 });
+  decodedB.slots[1].byteOffset = 0;
+  decodedB.slots[1].fieldByteOffset = 0;
+  decodedB.slots[1].fieldByteOffsetInInstanceBlock = 0;
+  const adaptedB = adaptAir1TemplateForRuntime(decodedB);
+  const firstMeta = adaptedB.slotMetadata.find((m) => m.name === 'firstText');
+  const secondMeta = adaptedB.slotMetadata.find((m) => m.name === 'secondText');
+  assert.equal(firstMeta.contentFieldByteOffset, 0);
+  assert.equal(firstMeta.contentMappingOrigin, 'slot-offset');
+  assert.equal(secondMeta.contentFieldByteOffset, 8, 'fallback skips u32@4 inside defaultBytes.u32 and uses appended extension u32@8');
+  assert.equal(secondMeta.contentMappingOrigin, 'conflict-fallback');
+  assert.ok(adaptedB.warnings.some((w) => w.includes('content-offset-conflict-fallback') && w.includes('secondText')));
+});
+
+test('explicit contentByteOffset / contentFieldByteOffset aliases and invalid values behave deterministically', () => {
+  const bytes = compileAir1Package({
+    templates: [{
+      templateSourceId: 'alias/content.ts:1:1',
+      templateId: 705,
+      defaultBytes: { u32: [10, 20, 30] },
+      slots: [
+        { name: 't0', type: 'text', targetType: 'u32', byteOffset: 0, intrinsicWidthIsolation: true },
+        { name: 't1', type: 'text', targetType: 'u32', byteOffset: 4, intrinsicWidthIsolation: true },
+      ],
+    }],
+  });
+  const raw = openTemplatePackage(bytes, { templateIndex: 0 });
+
+  const single = adaptAir1TemplateForRuntime({ ...raw, slots: [raw.slots[1]] }, { contentByteOffset: 0 });
+  assert.equal(single.slotMetadata[0].contentFieldByteOffset, 0);
+  assert.equal(single.slots[0].contentFieldOffset, 0);
+  assert.equal(single.slotMetadata[0].contentMapping, 'separate-u32-content-field', 'bound to explicit u32@0 while AIR1 slot byteOffset is u32@4 -> not air1-u32-slot-offset');
+
+  const single2 = adaptAir1TemplateForRuntime({ ...raw, slots: [raw.slots[1]] }, { contentFieldByteOffset: 8 });
+  assert.equal(single2.slots[0].contentFieldOffset, 8);
+
+  assert.throws(() => adaptAir1TemplateForRuntime(raw, { contentByteOffset: -4 }), RangeError);
+  assert.throws(() => adaptAir1TemplateForRuntime(raw, { contentFieldByteOffset: 2 }), RangeError);
+  assert.throws(() => adaptAir1TemplateForRuntime(raw, { contentByteOffset: '0' }), RangeError);
+  assert.throws(() => adaptAir1TemplateForRuntime(raw, { contentByteOffset: 0, contentFieldByteOffset: 4 }), /disagree/);
+
+  const grown = adaptAir1TemplateForRuntime({ ...raw, slots: [raw.slots[0]] }, { contentByteOffset: 16 });
+  assert.equal(grown.slots[0].contentFieldOffset, 16);
+  assert.ok(grown.warnings.some((w) => w.includes('content-offset-beyond-defaults')));
+  const reg = createTemplateRegistry();
+  const tpl = reg.register(grown);
+  const store = createInstanceStore(reg);
+  const h = mountInstance(store, tpl.templateId);
+  assert.equal(store.readField(h, tpl.slots[0].contentFieldName), 0);
+});
+
+test('finalizeRenamedDescriptor keeps report.templateId synchronized and summary partition counts are mutually exclusive', () => {
+  const bytes = compileAir1Package({
+    templates: [
+      { templateSourceId: 'dup/same.ts:1:1', templateId: 1, defaultBytes: { u32: [1, 2] }, slots: [{ name: 't1', type: 'text', targetType: 'u32', byteOffset: 4 }] },
+      { templateSourceId: 'dup/same.ts:1:1', templateId: 1, variantKey: 'other', defaultBytes: { u32: [3] }, slots: [{ name: 't2', type: 'text', targetType: 'u32', byteOffset: 0 }] },
+    ],
+  });
+  const ds = openTemplateDescriptors(bytes);
+  const arr = buildRuntimeTemplatesFromAir1([ds[0], ds[0]], { namespace: 'dup' });
+  assert.equal(arr.length, 2);
+  assert.notEqual(arr[0].templateId, arr[1].templateId);
+  assert.equal(arr[0].report.templateId, arr[0].templateId);
+  assert.equal(arr[1].report.templateId, arr[1].templateId);
+  assert.ok(arr[1].templateId.endsWith('#dup2'));
+
+  const clashDs = openTemplateDescriptors(readRepoBytes('reports/lk2-prebake/bin/clash-royale.air1'));
+  const mixed = buildRuntimeTemplatesFromAir1([clashDs[0], clashDs[6]], { namespace: 'part' });
+  assert.equal(mixed.summary.templateCount, 2);
+  assert.equal(mixed.summary.directMountTemplateCount, 1);
+  assert.equal(mixed.summary.partialMountTemplateCount, 1);
+  assert.equal(mixed.summary.unmappedOnlyTemplateCount, 0);
+
+  const onlyUnmappedBytes = compileAir1Package({
+    templates: [{ templateSourceId: 'only/unmapped.ts:1:1', templateId: 9, defaultBytes: { u16: [0, 0] }, slots: [{ name: 'visA', type: 'visibility', targetType: 'u16', byteOffset: 2 }] }],
+  });
+  const uOnly = buildRuntimeTemplatesFromAir1(onlyUnmappedBytes, { namespace: 'uonly', visibleFieldOffset: 0 });
+  assert.equal(uOnly.length, 1);
+  assert.equal(uOnly.summary.directMountTemplateCount, 0);
+  assert.equal(uOnly.summary.partialMountTemplateCount, 0);
+  assert.equal(uOnly.summary.unmappedOnlyTemplateCount, 1);
+  assert.equal(uOnly[0].slots.length, 0);
+
+  for (const rel of REAL_AIR1_FILES) {
+    const b = buildRuntimeTemplatesFromAir1(readRepoBytes(rel));
+    const s = b.summary;
+    assert.equal(s.directMountTemplateCount + s.partialMountTemplateCount + s.unmappedOnlyTemplateCount, s.templateCount, `${rel} summary partition must be disjoint and exhaustive`);
+  }
+});
+
+test('real compiled-ir u32 text slots bind to their exact AIR1 u32 byteOffset and default contentId by default (no conflict warnings)', () => {
+  for (const rel of [
+    'reports/compiled-ir/bin/boxhead.air1',
+    'reports/compiled-ir/bin/brick-breaker.air1',
+    'reports/compiled-ir/bin/clash-royale.air1',
+    'reports/compiled-ir/bin/sheep-sheep.air1',
+  ]) {
+    const bytes = readRepoBytes(rel);
+    const rawDs = openTemplateDescriptors(bytes);
+    const adapted = buildRuntimeTemplatesFromAir1(bytes, { namespace: 'real.m37' });
+    assert.equal(adapted.summary.mappedSlotCount, adapted.summary.totalAir1SlotCount - (rel.includes('clash') || rel.includes('boxhead') ? 1 : 0));
+    assert.equal(adapted.warnings.some((w) => w.includes('content-offset-conflict-fallback')), false, `${rel} must have 0 content offset conflicts`);
+
+    const reg = createTemplateRegistry();
+    for (const d of adapted) reg.register(d);
+    const store = createInstanceStore(reg);
+    for (let i = 0; i < adapted.length; i += 1) {
+      const rawD = rawDs[i];
+      const h = mountInstance(store, adapted[i].templateId);
+      for (const meta of adapted[i].slotMetadata.filter((m) => m.type === 'text')) {
+        const rawSlot = rawD.slots.find((s) => s.localIndex === meta.localIndex);
+        assert.equal(meta.air1ByteOffset, rawSlot.byteOffset);
+        assert.equal(meta.contentFieldByteOffset, rawSlot.byteOffset, `${rel} text slot ${meta.name} content offset == AIR1 byteOffset`);
+        assert.equal(meta.contentMapping, 'air1-u32-slot-offset');
+        assert.equal(store.readField(h, meta.contentFieldName), rawD.defaultBytes.u32[rawSlot.byteOffset / 4], `${rel} mounted default contentId matches defaultBytes.u32 at slot offset`);
+        assert.equal(store.readFieldByOffset(h, 'u32', rawSlot.byteOffset), rawD.defaultBytes.u32[rawSlot.byteOffset / 4]);
+      }
+    }
+  }
+});

@@ -42,7 +42,7 @@ const POOL_FOR_VALUE_TYPE_CODE = Object.freeze({ 1: 'f32', 2: 'u32', 3: 'u32', 4
 const FIELD_BYTES = Object.freeze({ f32: 4, u32: 4, u16: 2, u8: 1 });
 const REGION_ORDER = Object.freeze(['f32', 'u32', 'i32', 'u16', 'u8']);
 const CONVENTIONAL_F32 = Object.freeze(['rect.x0', 'rect.y0', 'rect.x1', 'rect.y1']);
-const VALID_CONTENT_POLICIES = new Set(['dedicated', 'shared', 'shared-only', 'first-fit', 'none']);
+const VALID_CONTENT_POLICIES = new Set(['slot-offset', 'dedicated', 'dedicated-extension', 'shared', 'shared-only', 'first-fit', 'none']);
 const VALID_UNMAPPED_POLICIES = new Set(['record', 'omit', 'error']);
 const VALID_STATE_BINDING_POLICIES = new Set(['first-slot', 'all', 'error']);
 const VALID_STATE_INDEX_MODES = new Set(['auto', 'slot-index', 'state-id']);
@@ -401,7 +401,7 @@ function adaptSingleTemplate(decodedTemplate, options) {
     ? opts.unmappedSlotsPolicy
     : (opts.strictSlots === true ? 'error' : 'record');
   assertOptionEnum(unmappedPolicy, VALID_UNMAPPED_POLICIES, `${label} unmappedSlotsPolicy`);
-  const contentPolicy = opts.contentFieldPolicy === undefined ? 'dedicated' : opts.contentFieldPolicy;
+  const contentPolicy = opts.contentFieldPolicy === undefined ? 'slot-offset' : opts.contentFieldPolicy;
   assertOptionEnum(contentPolicy, VALID_CONTENT_POLICIES, `${label} contentFieldPolicy`);
   const multiStatePolicy = opts.statePatchBinding === undefined ? 'first-slot' : opts.statePatchBinding;
   assertOptionEnum(multiStatePolicy, VALID_STATE_BINDING_POLICIES, `${label} statePatchBinding`);
@@ -521,75 +521,104 @@ function adaptSingleTemplate(decodedTemplate, options) {
   visCell.forceName = 'visibleFlag';
 
   // Content field selection for text slots.
-  const claimedContentOffsets = new Set();
-  const contentOffsetByIndex = new Map();
-  let textOrdinal = 0;
-  for (const info of infos) {
-    if (info.type !== 'text') continue;
-    let off = null;
-    if (opts.contentFieldByteOffset !== undefined) {
-      off = opts.contentFieldByteOffset;
-      if (!Number.isInteger(off) || off < 0 || off % 4 !== 0) {
-        throw new RangeError(`${label}: contentFieldByteOffset must be a non-negative 4-byte aligned integer`);
-      }
-      if (off + 4 > poolLengths.u32) {
-        for (let grow = poolLengths.u32; grow < off + 4; grow += 4) addCell('u32', grow, 0);
-        poolLengths.u32 = off + 4;
-      }
-    } else if (info.raw.contentByteOffset !== undefined) {
-      off = info.raw.contentByteOffset;
-      if (off + 4 > poolLengths.u32) {
-        for (let grow = poolLengths.u32; grow < off + 4; grow += 4) addCell('u32', grow, 0);
-        poolLengths.u32 = off + 4;
-      }
-    } else if (contentPolicy !== 'none') {
-      const nonTextU32Spans = infos
-        .filter((x) => (x.type === 'state' || x.type === 'image') && x.poolKey === 'u32' && Number.isInteger(x.byteOffset))
-        .map((x) => [x.byteOffset, x.byteOffset + 4]);
-      const overlapsSlotTarget = (o) => nonTextU32Spans.some(([a, b]) => o < b && o + 4 > a);
-
-      const findUnclaimed = (avoidSlotTargets) => {
-        for (let c = 0; c + 4 <= poolLengths.u32; c += 4) {
-          if (claimedContentOffsets.has(c)) continue;
-          if (avoidSlotTargets && overlapsSlotTarget(c)) continue;
-          return c;
-        }
-        return null;
-      };
-
-      if (contentPolicy === 'dedicated') {
-        off = findUnclaimed(true);
-        if (off === null && opts.allowPoolGrowth !== false) {
-          off = align4(poolLengths.u32);
-          addCell('u32', off, 0);
-          poolLengths.u32 = off + 4;
-        }
-      } else if (contentPolicy === 'shared' || contentPolicy === 'shared-only') {
-        if (textOrdinal === 0) {
-          off = findUnclaimed(true);
-          if (off === null) off = findUnclaimed(false);
-          if (off === null) {
-            off = align4(poolLengths.u32);
-            addCell('u32', off, 0);
-            poolLengths.u32 = off + 4;
-          }
-        } else {
-          // Reuse the first text slot's content offset.
-          off = contentOffsetByIndex.get(infos.find((x) => x.type === 'text').localIndex);
-        }
-      } else if (contentPolicy === 'first-fit') {
-        off = findUnclaimed(false);
-        if (off === null && opts.allowPoolGrowth !== false) {
-          off = align4(poolLengths.u32);
-          addCell('u32', off, 0);
-          poolLengths.u32 = off + 4;
-        }
-      }
-    }
-    contentOffsetByIndex.set(info.localIndex, off);
-    if (off !== null) claimedContentOffsets.add(off);
-    textOrdinal += 1;
+  // Default policy 'slot-offset': a u32 text slot binds its content field to its OWN AIR1 slot.byteOffset
+  // in the u32 pool (which already holds defaultBytes.u32[byteOffset/4] as its default contentId).
+  // Explicit 'dedicated' (or 'dedicated-extension') allocates an appended extension u32 cell instead.
+  const explicitContentOffsetOption = opts.contentFieldByteOffset !== undefined
+    ? opts.contentFieldByteOffset
+    : opts.contentByteOffset;
+  if (opts.contentFieldByteOffset !== undefined && opts.contentByteOffset !== undefined
+    && opts.contentFieldByteOffset !== opts.contentByteOffset) {
+    throw new RangeError(`${label}: options.contentFieldByteOffset (${opts.contentFieldByteOffset}) and options.contentByteOffset (${opts.contentByteOffset}) disagree`);
   }
+
+  const nonTextU32Spans = infos
+    .filter((x) => (x.type === 'state' || x.type === 'image') && x.poolKey === 'u32' && Number.isInteger(x.byteOffset))
+    .map((x) => [x.byteOffset, x.byteOffset + 4]);
+  const overlapsNonTextU32Slot = (o) => nonTextU32Spans.some(([a, b]) => o < b && o + 4 > a);
+
+  const initialU32PoolByteLength = poolLengths.u32;
+  let nextExtensionU32 = align4(initialU32PoolByteLength);
+  const allocateAppendedU32Cell = () => {
+    const off = nextExtensionU32;
+    nextExtensionU32 += 4;
+    addCell('u32', off, 0);
+    poolLengths.u32 = Math.max(poolLengths.u32, off + 4);
+    return off;
+  };
+
+  const claimExplicitContentOffset = (rawOff, originLabel, info) => {
+    if (!Number.isInteger(rawOff) || rawOff < 0 || rawOff % 4 !== 0) {
+      throw new RangeError(`${label}: slot '${info.effectiveName}' explicit ${originLabel} must be a non-negative 4-byte aligned integer, got ${rawOff}`);
+    }
+    const off = rawOff;
+    if (off + 4 > initialU32PoolByteLength) {
+      addCell('u32', off, 0);
+      if (nextExtensionU32 < off + 4) nextExtensionU32 = align4(off + 4);
+      poolLengths.u32 = Math.max(poolLengths.u32, off + 4);
+      warnings.push(`content-offset-beyond-defaults: slot '${info.effectiveName}' explicit ${originLabel} ${off} is outside defaultBytes.u32 byteLength ${initialU32PoolByteLength}; declared a zero-initialized u32 field at offset ${off}`);
+    }
+    if (overlapsNonTextU32Slot(off)) {
+      warnings.push(`content-offset-explicit-overlap-non-text: slot '${info.effectiveName}' explicit ${originLabel} ${off} overlaps a state/image slot u32 offset`);
+    }
+    return { offset: off, origin: 'explicit-option' };
+  };
+
+  const resolveContentFieldForTextSlot = (info, contentPolicyValue, claimedOffsets, resolvedTextContentOffsets) => {
+    if (contentPolicyValue === 'none') return null;
+
+    const slotExplicit = info.raw.contentByteOffset !== undefined
+      ? info.raw.contentByteOffset
+      : (info.raw.contentFieldByteOffset !== undefined ? info.raw.contentFieldByteOffset : undefined);
+    if (explicitContentOffsetOption !== undefined) {
+      return claimExplicitContentOffset(explicitContentOffsetOption, 'options.contentFieldByteOffset/contentByteOffset', info);
+    }
+    if (slotExplicit !== undefined) {
+      return claimExplicitContentOffset(slotExplicit, 'slot.contentByteOffset', info);
+    }
+
+    if (contentPolicyValue === 'slot-offset' && info.poolKey === 'u32') {
+      const ownOffset = info.byteOffset;
+      if (ownOffset % 4 !== 0) {
+        markUnmapped(info, 'invalid-byte-offset', `u32 text slot byteOffset ${ownOffset} is not 4-byte aligned`);
+        return null;
+      }
+      const nonTextConflict = overlapsNonTextU32Slot(ownOffset);
+      const priorTextConflict = claimedOffsets.has(ownOffset);
+      if (!nonTextConflict && !priorTextConflict) {
+        if (ownOffset + 4 > initialU32PoolByteLength) {
+          addCell('u32', ownOffset, 0);
+          poolLengths.u32 = Math.max(poolLengths.u32, ownOffset + 4);
+        }
+        return { offset: ownOffset, origin: 'slot-offset' };
+      }
+      const fallbackOff = allocateAppendedU32Cell();
+      const conflictWith = nonTextConflict ? 'a state/image slot u32 field' : 'an earlier mapped text slot content field';
+      warnings.push(`content-offset-conflict-fallback: text slot '${info.effectiveName}' AIR1 u32 byteOffset ${ownOffset} is already used by ${conflictWith}; bound content field to appended extension u32 offset ${fallbackOff} to avoid cross-slot writes`);
+      return { offset: fallbackOff, origin: 'conflict-fallback' };
+    }
+
+    if (contentPolicyValue === 'dedicated' || contentPolicyValue === 'dedicated-extension') {
+      return { offset: allocateAppendedU32Cell(), origin: 'dedicated-extension' };
+    }
+
+    if (contentPolicyValue === 'shared' || contentPolicyValue === 'shared-only') {
+      const firstText = infos.find((x) => x.type === 'text' && resolvedTextContentOffsets.has(x.localIndex));
+      const firstOff = firstText ? resolvedTextContentOffsets.get(firstText.localIndex) : undefined;
+      if (firstOff !== undefined && firstOff !== null) return { offset: firstOff, origin: 'shared-first-text-content' };
+      return { offset: allocateAppendedU32Cell(), origin: 'dedicated-extension' };
+    }
+
+    // 'first-fit' or 'slot-offset' for f32-typed text slots (whose AIR1 byteOffset is an f32 width offset,
+    // so contentId needs its own separate u32 cell): pick lowest unclaimed pool cell not used by state/image slots,
+    // falling back to an appended extension cell.
+    for (let c = 0; c + 4 <= initialU32PoolByteLength; c += 4) {
+      if (claimedOffsets.has(c)) continue;
+      if (overlapsNonTextU32Slot(c)) continue;
+      return { offset: c, origin: 'paired-u32-field' };
+    }
+    return { offset: allocateAppendedU32Cell(), origin: 'paired-u32-field' };
+  };
 
   // Derived f32 width fields for text slots whose AIR1 slot itself is u32 content (e.g. M37 compiled-ir packages).
   // Never overlap any real AIR1 f32 pool default byte and never collide with another derived width field:
@@ -603,6 +632,8 @@ function adaptSingleTemplate(decodedTemplate, options) {
     return off;
   };
 
+  const claimedContentOffsets = new Set();
+  const resolvedTextContentOffsets = new Map();
   const runtimeSlotPlans = [];
   for (const info of infos) {
     const { type, byteOffset, poolKey, targetTypeCode } = info;
@@ -621,12 +652,6 @@ function adaptSingleTemplate(decodedTemplate, options) {
     }
 
     if (type === 'text') {
-      const contentOffset = contentOffsetByIndex.get(info.localIndex);
-      if (contentOffset === null || contentOffset === undefined) {
-        markUnmapped(info, 'text-content-field-unavailable', `M20 text slot requires a u32 contentFieldName; contentFieldPolicy='${contentPolicy}' supplied no u32 content offset`, { contentFieldPolicy: contentPolicy });
-        continue;
-      }
-
       let widthOffset = null;
       let widthMapping = null;
       if (targetTypeCode === PATCH_VALUE_TYPES.F32 || poolKey === 'f32') {
@@ -649,17 +674,26 @@ function adaptSingleTemplate(decodedTemplate, options) {
           info,
           'text-f32-width-offset-missing',
           `AIR1 text slot targetType is '${String(info.targetTypeName)}' (byteOffset ${byteOffset} in ${poolKey} pool); M20 text main fieldName must be f32 width and synthesizeTextWidthFields:false forbids deriving a separate f32 field`,
-          { contentOffset },
         );
         continue;
       }
       if (!Number.isInteger(widthOffset) || widthOffset < 0 || widthOffset % 4 !== 0) {
-        markUnmapped(info, 'invalid-text-width-offset', `text f32 width offset ${widthOffset} is not a non-negative 4-byte aligned integer`, { contentOffset });
+        markUnmapped(info, 'invalid-text-width-offset', `text f32 width offset ${widthOffset} is not a non-negative 4-byte aligned integer`);
         continue;
       }
 
+      const contentPlan = resolveContentFieldForTextSlot(info, contentPolicy, claimedContentOffsets, resolvedTextContentOffsets);
+      if (!contentPlan || contentPlan.offset === null || contentPlan.offset === undefined) {
+        markUnmapped(info, 'text-content-field-unavailable', `M20 text slot requires a u32 contentFieldName; contentFieldPolicy='${contentPolicy}' supplied no u32 content offset`, { contentFieldPolicy: contentPolicy });
+        continue;
+      }
+      const contentOffset = contentPlan.offset;
+      claimedContentOffsets.add(contentOffset);
+      resolvedTextContentOffsets.set(info.localIndex, contentOffset);
+
       addCell('f32', widthOffset);
       addCell('u32', contentOffset);
+      const isBoundToOwnAir1U32SlotOffset = poolKey === 'u32' && contentOffset === byteOffset;
       runtimeSlotPlans.push({
         name: info.effectiveName,
         inputName: info.name,
@@ -670,9 +704,8 @@ function adaptSingleTemplate(decodedTemplate, options) {
         air1ByteOffset: byteOffset,
         air1TargetType: info.targetTypeName,
         widthMapping,
-        contentMapping: info.targetTypeCode === 2 && contentOffset === byteOffset
-          ? 'air1-u32-offset'
-          : (widthMapping === 'synthesized-f32-width-field' ? 'separate-u32-content-field' : 'dedicated-u32-content-field'),
+        contentMapping: isBoundToOwnAir1U32SlotOffset ? 'air1-u32-slot-offset' : 'separate-u32-content-field',
+        contentMappingOrigin: contentPlan.origin,
         intrinsicWidthIsolation: info.intrinsicWidthIsolation,
         slotFlags: info.slotFlags,
         ownerNodeLocalIndex: info.raw.ownerNodeLocalIndex ?? null,
@@ -900,6 +933,7 @@ function adaptSingleTemplate(decodedTemplate, options) {
       air1TargetType: p.air1TargetType,
       widthMapping: p.widthMapping || null,
       contentMapping: p.contentMapping || null,
+      contentMappingOrigin: p.contentMappingOrigin || null,
       intrinsicWidthIsolation: Boolean(s.intrinsicWidthIsolation),
       slotFlags: p.slotFlags,
       ownerNodeLocalIndex: p.ownerNodeLocalIndex,
@@ -1235,8 +1269,13 @@ export function buildRuntimeTemplatesFromAir1(packageOrBytesOrDescriptors, optio
     validationOk: resolved.validation ? Boolean(resolved.validation.ok) : null,
     validationWarnings: resolved.validation ? resolved.validation.warnings.slice() : [],
     templateCount: templates.length,
+    // Mutually exclusive partition of templateCount:
+    //   directMountTemplateCount     = canMount === true (all AIR1 slots mapped; 0 unmapped)
+    //   partialMountTemplateCount    = canMount === false && mappedSlotCount > 0 (some mapped, some unmapped)
+    //   unmappedOnlyTemplateCount    = canMount === false && mappedSlotCount === 0 (0 mapped slots)
     directMountTemplateCount: reports.filter((r) => r.canMount).length,
-    partialMountTemplateCount: reports.filter((r) => r.mappedSlotCount > 0).length,
+    partialMountTemplateCount: reports.filter((r) => !r.canMount && r.mappedSlotCount > 0).length,
+    unmappedOnlyTemplateCount: reports.filter((r) => !r.canMount && r.mappedSlotCount === 0).length,
     mappedSlotCount: reports.reduce((acc, r) => acc + r.mappedSlotCount, 0),
     totalAir1SlotCount: reports.reduce((acc, r) => acc + r.totalAir1SlotCount, 0),
     unmappedSlotCount: unmappedSlots.length,
@@ -1287,8 +1326,9 @@ function finalizeRenamedDescriptor(original, newId) {
     fields: original.fields,
     slots: original.slots,
   };
+  const renamedReport = Object.freeze({ ...original.report, templateId: newId });
   Object.defineProperties(cloned, {
-    report: { value: original.report, enumerable: false },
+    report: { value: renamedReport, enumerable: false },
     slotMetadata: { value: original.slotMetadata, enumerable: false },
     unmappedSlots: { value: original.unmappedSlots, enumerable: false },
     warnings: { value: original.warnings, enumerable: false },
