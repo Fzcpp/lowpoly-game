@@ -462,20 +462,41 @@ function syncVirtualViewOfReal(realNode, realToIdMap, liveRealSet, prevKeyByReal
   return vnode;
 }
 
+function makeGenericTextNode(initialText, extraProps = null) {
+  const state = { value: initialText == null ? '' : String(initialText) };
+  const read = () => state.value;
+  const write = (v) => { state.value = v == null ? '' : String(v); };
+  const node = {
+    __bridgeCreated: true,
+    tagName: '#TEXT',
+    nodeType: 3,
+    _children: [],
+    attrs: {},
+    _classes: new Set(),
+    parentElement: null,
+    parentNode: null,
+  };
+  for (const key of ['_text', 'text', 'textContent', 'nodeValue', 'data']) {
+    Object.defineProperty(node, key, {
+      get: read,
+      set: write,
+      configurable: true,
+      enumerable: key === '_text' || key === 'text' || key === 'textContent',
+    });
+  }
+  if (extraProps) {
+    for (const k of Object.keys(extraProps)) {
+      if (['tagName', 'nodeType', '_text', 'text', 'textContent', 'nodeValue', 'data'].includes(k)) continue;
+      node[k] = extraProps[k];
+    }
+  }
+  return node;
+}
+
 function makeGenericRealNode(virtualNode, textContentFallback = '') {
   if (virtualNode.type === 'text') {
-    return {
-      __bridgeCreated: true,
-      tagName: '#TEXT',
-      nodeType: 3,
-      _text: virtualNode.text !== undefined ? String(virtualNode.text) : textContentFallback,
-      text: virtualNode.text !== undefined ? String(virtualNode.text) : textContentFallback,
-      _children: [],
-      attrs: {},
-      _classes: new Set(),
-      parentElement: null,
-      parentNode: null,
-    };
+    const initial = virtualNode.text !== undefined ? String(virtualNode.text) : textContentFallback;
+    return makeGenericTextNode(initial);
   }
   const tagUpper = String(virtualNode.tag || 'div').toUpperCase();
   const clsSet = new Set(Array.isArray(virtualNode.classes) ? virtualNode.classes : []);
@@ -1629,44 +1650,143 @@ function isTextNodeLike(node) {
   return node.nodeType === 3 || node.tagName === '#TEXT' || node.tagName === '#text';
 }
 
+function findPropDescriptor(obj, prop) {
+  if (!obj) return null;
+  let cur = obj;
+  while (cur) {
+    const desc = Object.getOwnPropertyDescriptor(cur, prop);
+    if (desc) return desc;
+    cur = Object.getPrototypeOf(cur);
+  }
+  return null;
+}
+
+function canWriteProp(obj, prop) {
+  const desc = findPropDescriptor(obj, prop);
+  if (!desc) return true;
+  if (typeof desc.set === 'function') return true;
+  return desc.writable === true;
+}
+
+function safeWriteProp(obj, prop, value) {
+  if (!canWriteProp(obj, prop)) return false;
+  try {
+    obj[prop] = value;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function textValueOfNode(node) {
-  if (!node) return '';
+  if (!node || typeof node !== 'object') return '';
   if (typeof node._text === 'string') return node._text;
   if (isTextNodeLike(node)) {
     if (typeof node.data === 'string') return node.data;
     if (typeof node.nodeValue === 'string') return node.nodeValue;
   }
-  return typeof node.textContent === 'string' ? node.textContent : '';
+  if (typeof node.textContent === 'string') return node.textContent;
+  if (typeof node.text === 'string') return node.text;
+  return '';
 }
 
-function writeTextValueOnNode(node, value) {
-  if (!node || typeof node !== 'object') return false;
-  const before = textValueOfNode(node);
-  if (before === value) return false;
-  if ('_text' in node || node.tagName === '#TEXT') node._text = value;
-  if (isTextNodeLike(node) && typeof node.data === 'string') {
-    node.data = value;
-  } else if (isTextNodeLike(node) && 'nodeValue' in node && typeof node.nodeValue === 'string') {
-    try { node.nodeValue = value; } catch { /* read-only nodeValue on host object */ }
-  } else if (!('_text' in node) && isTextNodeLike(node)) {
-    node.textContent = value;
+// Synchronize every readable text surface of a Text node without touching
+// non-string state fields such as UINode.data (an object map on tree.js UINode).
+function writeTextValueOnNode(node, value, forceSyncAll = false) {
+  if (!node || typeof node !== 'object') return 0;
+  const s = value == null ? '' : String(value);
+  if (!isTextNodeLike(node)) return 0;
+
+  const isUINodeLike = '_text' in node && (typeof node.textContent === 'string' || typeof elementHasGetter(node, 'textContent'));
+  const textDesc = findPropDescriptor(node, 'text');
+  const dataDesc = findPropDescriptor(node, 'data');
+  const nvDesc = findPropDescriptor(node, 'nodeValue');
+
+  const dataIsTextual = dataDesc && (typeof node.data === 'string' || typeof dataDesc.set === 'function');
+  const nvIsTextual = !nvDesc || typeof node.nodeValue === 'string' || typeof nvDesc.set === 'function';
+
+  // `.text` is preferred by rust-backend buildRequest (`child.text == null ? ... : child.text`),
+  // so if `.text` exists as a string field on a UINode (or a plain field on a generic text node),
+  // never leave it stale. Never add `.text` to a real UINode that did not have it — UINode uses
+  // `_text` + `textContent` getter, and adding own `.text` would shadow `child.text == null` reads
+  // if a later caller only updates `_text`.
+  const shouldWriteTextField = textDesc
+    ? (typeof node.text === 'string' || typeof textDesc.set === 'function')
+    : !isUINodeLike;
+
+  const hasUnderscoreText = '_text' in node || node.tagName === '#TEXT' || node.tagName === '#text';
+  const alreadySynced = (!hasUnderscoreText || node._text === s)
+    && (!shouldWriteTextField || node.text === s)
+    && (!dataIsTextual || node.data === s)
+    && (!nvIsTextual || node.nodeValue === s)
+    && (isUINodeLike || typeof node.textContent !== 'string' || node.textContent === s || !canWriteProp(node, 'textContent'));
+
+  if (!forceSyncAll && alreadySynced) return 0;
+
+  let writes = 0;
+  const put = (prop, val) => {
+    if (safeWriteProp(node, prop, val)) writes += 1;
+  };
+
+  if (('_text' in node || node.tagName === '#TEXT' || node.tagName === '#text') && node._text !== s) {
+    put('_text', s);
   }
-  return true;
+  if (shouldWriteTextField && node.text !== s) {
+    put('text', s);
+  }
+  if (dataIsTextual && node.data !== s) {
+    put('data', s);
+  }
+  if (nvIsTextual && node.nodeValue !== s) {
+    put('nodeValue', s);
+  }
+
+  const tcDesc = findPropDescriptor(node, 'textContent');
+  if (tcDesc) {
+    if (typeof tcDesc.set === 'function' && node.textContent !== s) put('textContent', s);
+  } else if (node.textContent !== s) {
+    put('textContent', s);
+  }
+  return writes;
+}
+
+function elementHasGetter(node, prop) {
+  const d = findPropDescriptor(node, prop);
+  return !!(d && typeof d.get === 'function');
 }
 
 function clearNodeParentRef(child) {
   if (!child || typeof child !== 'object') return;
+  try { if (!canWriteProp(child, 'parentElement')) return; } catch { /* ignore */ }
   try { child.parentElement = null; } catch { /* getter-only on native DOM */ }
-  try { child.parentNode = null; } catch { /* getter-only on native DOM */ }
+  try { if (canWriteProp(child, 'parentNode')) child.parentNode = null; } catch { /* getter-only */ }
+}
+
+function syncSiblingPointersIfPresent(parent) {
+  if (!parent || !Array.isArray(parent._children)) return;
+  const kids = parent._children;
+  const hasLinkedList = kids.some((c) => c && ('_prev' in c || '_next' in c));
+  if (!hasLinkedList) return;
+  for (let i = 0; i < kids.length; i += 1) {
+    const c = kids[i];
+    if (!c) continue;
+    const prev = i > 0 ? kids[i - 1] : null;
+    const next = i < kids.length - 1 ? kids[i + 1] : null;
+    if ('_prev' in c) safeWriteProp(c, '_prev', prev);
+    if ('_next' in c) safeWriteProp(c, '_next', next);
+  }
 }
 
 function detachChildFromHost(element, child) {
   if (!element || !child) return false;
   if (Array.isArray(element._children)) {
     const idx = element._children.indexOf(child);
-    if (idx !== -1) element._children.splice(idx, 1);
+    if (idx !== -1) {
+      element._children.splice(idx, 1);
+      syncSiblingPointersIfPresent(element);
+    }
     clearNodeParentRef(child);
-    return true;
+    return idx !== -1;
   }
   if (typeof element.removeChild === 'function') {
     try { element.removeChild(child); return true; } catch { /* ignore */ }
@@ -1674,50 +1794,234 @@ function detachChildFromHost(element, child) {
   return false;
 }
 
+function isUsableTextNodeInstance(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (!isTextNodeLike(node)) return false;
+  return typeof node.textContent === 'string' || typeof node._text === 'string' || typeof node.data === 'string';
+}
+
 function createFastPathTextNode(element, text, adapter, callOpts, opts) {
-  const createTextNode = callOpts.createTextNode || opts.createTextNode
-    || (adapter && adapter.createTextNode);
+  const createTextNode = callOpts.createTextNode || opts.createTextNode || (adapter && adapter.createTextNode);
   let node = null;
+
   if (typeof createTextNode === 'function') {
     node = createTextNode.call(adapter || null, text);
-  } else {
-    const factory = callOpts.nodeFactory || opts.nodeFactory
-      || (adapter && (adapter.nodeFactory || adapter.factory));
+  }
+
+  if (!node) {
+    const factory = callOpts.nodeFactory || opts.nodeFactory || (adapter && (adapter.nodeFactory || adapter.factory));
     if (typeof factory === 'function') {
       node = factory({ tag: '#text', tagName: '#TEXT', type: 'text', nodeType: 3, text });
-    } else {
-      const UINodeClass = callOpts.UINodeClass || opts.UINodeClass
-        || (adapter && adapter.UINodeClass)
-        || (element && element.constructor && element.constructor.name === 'UINode' ? element.constructor : null);
-      if (typeof UINodeClass === 'function') {
-        node = new UINodeClass('#text');
-        if (node) writeTextValueOnNode(node, text);
-      } else {
-        const doc = (adapter && adapter.document) || callOpts.document || (element && element.ownerDocument);
-        if (doc && typeof doc.createTextNode === 'function') {
-          node = doc.createTextNode(text);
-        } else {
-          node = makeGenericRealNode({ type: 'text', text });
-        }
-      }
     }
   }
-  if (!node || typeof node !== 'object') node = makeGenericRealNode({ type: 'text', text });
-  if (isTextNodeLike(node)) writeTextValueOnNode(node, text);
-  if (element && element._ownerDocument && !node._ownerDocument) node._ownerDocument = element._ownerDocument;
+
+  if (!node) {
+    const InjectedClass = callOpts.UINodeClass || opts.UINodeClass || opts.UINode || (adapter && adapter.UINodeClass);
+    if (typeof InjectedClass === 'function') {
+      try { node = new InjectedClass('#text'); } catch { node = null; }
+      if (node && !isTextNodeLike(node)) node = null;
+    }
+  }
+
+  // Host same-realm UINode constructor via capability check (never hardcode constructor.name,
+  // which breaks for subclasses and minified builds). Covers detached UINodes without ownerDocument.
+  if (!node && element && element.nodeType === 1 && typeof element.markDirty === 'function') {
+    const HostCtor = element.constructor;
+    if (typeof HostCtor === 'function' && HostCtor !== Object
+      && HostCtor.prototype && typeof HostCtor.prototype.markDirty === 'function') {
+      try {
+        const cand = new HostCtor('#text');
+        if (isUsableTextNodeInstance(cand)) node = cand;
+      } catch { /* fall through to document / generic text */ }
+    }
+  }
+
+  if (!node) {
+    let doc = callOpts.document || (adapter && adapter.document) || null;
+    if (!doc && element) {
+      try { doc = element.ownerDocument || element._ownerDocument || null; } catch { doc = null; }
+    }
+    if (doc && typeof doc.createTextNode === 'function') {
+      try { node = doc.createTextNode(text); } catch { node = null; }
+    }
+  }
+
+  if (!isUsableTextNodeInstance(node)) {
+    node = makeGenericTextNode(text);
+  } else {
+    writeTextValueOnNode(node, text);
+  }
+  if (element && element._ownerDocument && node && !node._ownerDocument) {
+    safeWriteProp(node, '_ownerDocument', element._ownerDocument);
+  }
   return node;
 }
 
 function linkFastPathChild(element, child) {
+  if (!element || !child) return false;
   if (Array.isArray(element._children)) {
-    linkChildDirect(element, child);
+    const kids = element._children;
+    let afterIdx = -1;
+    for (let i = 0; i < kids.length; i += 1) {
+      const c = kids[i];
+      if (c && (c._pseudo === '::after' || c.pseudo === '::after')) { afterIdx = i; break; }
+    }
+    const insertAt = afterIdx === -1 ? kids.length : afterIdx;
+    linkChildDirect(element, child, insertAt);
+    syncSiblingPointersIfPresent(element);
     return true;
+  }
+  if (typeof element.insertBefore === 'function') {
+    const existing = fastPathChildNodesOf(element);
+    const afterRef = existing.find((c) => c && (c._pseudo === '::after' || c.pseudo === '::after')) || null;
+    try {
+      element.insertBefore(child, afterRef);
+      return true;
+    } catch { /* fall back to appendChild */ }
   }
   if (typeof element.appendChild === 'function') {
     element.appendChild(child);
     return true;
   }
   return false;
+}
+
+function ensureHostTextContentAccessor(element) {
+  if (!element || element.nodeType === 3 || typeof element !== 'object') return;
+  if (!element.childNodes || typeof element.childNodes === 'string' || typeof element.childNodes.length !== 'number') {
+    const cd = findPropDescriptor(element, 'childNodes');
+    if (!cd || typeof cd.get !== 'function') {
+      try {
+        Object.defineProperty(element, 'childNodes', {
+          get() { return fastPathChildNodesOf(element).filter((c) => c && !c._pseudo); },
+          configurable: true,
+        });
+      } catch { /* non-extensible mock */ }
+    }
+  }
+  const desc = findPropDescriptor(element, 'textContent');
+  if (desc && typeof desc.set === 'function') return;
+  if (desc && desc.get && !desc.writable && !('value' in desc)) {
+    // Read-only getter (e.g. real DOM/UINode prototype getter reading _children / _text): keep it.
+    return;
+  }
+  try {
+    Object.defineProperty(element, 'textContent', {
+    get() {
+      const kids = fastPathChildNodesOf(element).filter((c) => c && !c._pseudo);
+      if (kids.length) return kids.map((c) => textValueOfNode(c)).join('');
+      return '_text' in element ? String(element._text || '') : '';
+    },
+    set(v) {
+      const s = v == null ? '' : String(v);
+      const kids = fastPathChildNodesOf(element).filter((c) => c && !c._pseudo);
+      if (kids.length === 1 && isTextNodeLike(kids[0])) {
+        writeTextValueOnNode(kids[0], s);
+      } else {
+        for (const k of kids) detachChildFromHost(element, k);
+        if ('_text' in element) safeWriteProp(element, '_text', s);
+        if (s !== '') {
+          const tn = makeGenericTextNode(s);
+          linkFastPathChild(element, tn);
+          if ('_text' in element) safeWriteProp(element, '_text', '');
+        }
+      }
+    },
+    configurable: true,
+    });
+  } catch { /* non-extensible mock */ }
+}
+
+// Paint-only dirty marking for L1 fixed-box text slot updates. On typora UINode:
+// - `el.markDirty('paint')` (tree.js:5147-5151) calls `markDirtySource('paint')` + `markDirtyAggregate('paint')`.
+// - `markDirtySource` (tree.js:5160-5178) pushes observer records ONLY for kind 'layout'/'style',
+//   sets `dirty.layout = true` / `LAYOUT_VERSION` ONLY for kind 'layout' (:5178), and for 'paint'
+//   sets only `dirty.paint = true` and adds to PAINT_SOURCES (:5194-5195).
+// - `markDirtyAggregate` (tree.js:5198-5213) propagates `dirty.paint = true` up the ancestor chain
+//   and also sets `dirty.layout` ONLY for kind 'layout' (:5201).
+// Because no TreeMutationObserver record is pushed, boot.js:1997 `pendingObserverInvalidations()`
+// stays 0 and boot.js:1998 `layoutDirty` stays false (no kernel.layoutDelta / kernel_step), while
+// `painter.isDirty(root)` (painter.js:1663-1671) returns true via `root.dirty.paint`.
+function markFastPathPaintOnly(element, nextText, previousText) {
+  if (!element || typeof element !== 'object') return { paintDirty: false };
+
+  ensureHostTextContentAccessor(element);
+
+  if ('_textWidthCache' in element && element._textWidthCache !== null) {
+    safeWriteProp(element, '_textWidthCache', null);
+  }
+
+  if (typeof element.markDirty === 'function') {
+    element.markDirty('paint');
+  } else {
+    if (!element.dirty || typeof element.dirty !== 'object') element.dirty = {};
+    element.dirty.paint = true;
+    let p = element.parentElement || null;
+    let guard = 0;
+    while (p && guard++ < 1000) {
+      if (!p.dirty || typeof p.dirty !== 'object') p.dirty = {};
+      p.dirty.paint = true;
+      p = p.parentElement || null;
+    }
+  }
+
+  // Refresh line-cache text so scene's `line.text` (scene.js:802/1912) never draws the old string.
+  // Mirrors tree.js:4382 same-width textContent fast path (`this.lines = [{ ...lines[0], text, end: text.length }]`).
+  if (Array.isArray(element.lines) && element.lines.length > 0) {
+    if (element.lines.length === 1) {
+      const nextLine = { ...element.lines[0], text: nextText, end: nextText.length };
+      if (Array.isArray(nextLine.starts)) {
+        const codeOffsets = [];
+        for (let i = 0; i < nextText.length; i += 1) {
+          codeOffsets.push(i);
+          const cp = nextText.codePointAt(i);
+          if (cp > 0xffff) i += 1;
+        }
+        nextLine.starts = codeOffsets;
+      }
+      element.lines = [nextLine];
+    } else {
+      const chars = Array.from(nextText);
+      let cursor = 0;
+      element.lines = element.lines.map((line, idx) => {
+        const prevLen = line && typeof line.text === 'string'
+          ? Array.from(line.text).length
+          : Math.max(0, (line && Number(line.end)) - (line && Number(line.start)) || 0);
+        const slice = idx === element.lines.length - 1
+          ? chars.slice(cursor)
+          : chars.slice(cursor, cursor + prevLen);
+        cursor += slice.length;
+        const piece = slice.join('');
+        const nextLine = { ...line, text: piece };
+        if (Array.isArray(nextLine.starts)) {
+          const offsets = [];
+          for (let k = 0; k < piece.length; k += 1) {
+            offsets.push(offsets.length === 0 ? (line.start || 0) : offsets[offsets.length - 1] + (piece.codePointAt(offsets.length - 1) > 0xffff ? 2 : 1));
+          }
+          nextLine.starts = offsets;
+        }
+        return nextLine;
+      });
+    }
+  }
+
+  if ('_computed' in element && element._computed !== null) {
+    if (typeof element.invalidateComputed === 'function') {
+      element.invalidateComputed();
+    } else {
+      element._computed = null;
+      if ('_computedTouched' in element) element._computedTouched = true;
+    }
+  }
+
+  // Must be set AFTER markDirty('paint') because tree.js:5175 resets `_paintTextSource = false`
+  // inside markDirtySource; tree.js:4384 follows the exact same order. scene.js:3865 then refreshes
+  // only the text plan via `_paintTextSource` without full geometry re-collection.
+  if ('_paintTextSource' in element || typeof element.markDirty === 'function') {
+    element._paintTextSource = true;
+  }
+  void previousText;
+  return { paintDirty: true };
 }
 
 function pickFirstFn(sources, names) {
@@ -1728,6 +2032,10 @@ function pickFirstFn(sources, names) {
     }
   }
   return null;
+}
+
+function prevRenderedTextForSingle(node) {
+  return textValueOfNode(node);
 }
 
 function evaluateCanUseL1Text(spec, ctx) {
@@ -1753,8 +2061,8 @@ function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta
   const nextText = kind === 'emptyClear' ? '' : String(text);
   const prevChildrenAll = fastPathChildNodesOf(element);
   const prevNonPseudo = prevChildrenAll.filter((c) => c && !c._pseudo);
-  const prevElementChildren = prevNonPseudo.filter((c) => !isTextNodeLike(c));
   const elementOwnText = '_text' in element ? String(element._text || '') : '';
+  ensureHostTextContentAccessor(element);
 
   const runDom = (fn) => {
     const suspendFn = opts.suspend || (adapter && (adapter.suspend || adapter.suspendMutations));
@@ -1765,121 +2073,90 @@ function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta
     return fn();
   };
 
+  const hostIsText = element.nodeType === 3 || isTextNodeLike(element);
+  // Reuse an existing non-pseudo Text node in place only when it is the sole non-pseudo child.
+  // Because pseudo boxes sit at _children ends (`::before` at front, `::after` at end), that single
+  // non-pseudo child already sits between `::before` and `::after`, so in-place text update keeps
+  // pseudo order intact without touching `_children`.
+  const inPlaceCandidate = !hostIsText
+    && prevNonPseudo.length === 1
+    && isTextNodeLike(prevNonPseudo[0])
+    && !(prevNonPseudo[0]._listeners && prevNonPseudo[0]._listeners.size > 0)
+    && elementOwnText === ''
+    ? prevNonPseudo[0]
+    : null;
+
+  const prevRenderedText = hostIsText
+    ? textValueOfNode(element)
+    : (inPlaceCandidate ? prevRenderedTextForSingle(inPlaceCandidate) : (elementOwnText + prevNonPseudo.map((c) => textValueOfNode(c)).join('')));
+
+  let noop = false;
+  if (kind === 'emptyClear') {
+    noop = prevNonPseudo.length === 0 && elementOwnText === '' && !hostIsText;
+  } else {
+    const curVal = inPlaceCandidate ? textValueOfNode(inPlaceCandidate) : prevRenderedText;
+    const soleTextStructure = hostIsText || (!!inPlaceCandidate && prevChildrenAll.every((c) => !c || c._pseudo || c === inPlaceCandidate));
+    noop = soleTextStructure && curVal === nextText;
+  }
+
+  // L1 admission & hook run BEFORE any DOM text mutation so hooks reading element.textContent
+  // observe previousText (never a half-applied DOM).
+  let modeTaken = 'noop';
+  let l1PatchResult = null;
+  let l1HookInvoked = false;
+  let l1Error = null;
+  let l1Accepted = false;
+  let l1DomAlreadyUpdated = false;
+  let layoutDeltaSkipped = false;
+  let paintInvalidated = false;
+  let l2HookName = null;
+  let l2HookError = null;
   let domWriteCount = 0;
   let structureChanged = false;
   let textChanged = false;
-  let noop = false;
-  let textNode = null;
-  let previousText = '';
-  let modeTaken = 'noop';
-  let layoutDeltaSkipped = false;
-  let l1PatchResult = null;
-  let l1HookInvoked = false;
-  let l2HookName = null;
+  let textNode = hostIsText ? element : inPlaceCandidate;
   let commitStats = { structureRecordsSent: 0, textRecordsSent: 0, dirtyMarks: 0, channel: 'none' };
 
-  if (kind === 'emptyClear') {
-    if (prevNonPseudo.length === 0 && elementOwnText === '') {
-      noop = true;
-      modeTaken = 'noop';
-    } else {
-      previousText = prevNonPseudo.map((c) => textValueOfNode(c)).join('');
-      runDom(() => {
-        for (const child of prevNonPseudo) {
-          if (detachChildFromHost(element, child)) domWriteCount += 1;
-        }
-        if ('_text' in element && element._text !== '') {
-          element._text = '';
-          domWriteCount += 1;
-        }
-      });
-      VIRTUAL_TREE_STATE.delete(element);
-      structureChanged = prevNonPseudo.length > 0 || elementOwnText !== '';
-      textChanged = structureChanged;
-      afterCommit();
-    }
-  } else if (element.nodeType === 3 || isTextNodeLike(element)) {
-    textNode = element;
-    previousText = textValueOfNode(element);
-    if (previousText === nextText) {
-      noop = true;
-    } else {
-      runDom(() => {
-        if (writeTextValueOnNode(element, nextText)) domWriteCount += 1;
-      });
-      textChanged = true;
-      afterCommit();
-    }
-  } else if (prevNonPseudo.length === 1 && isTextNodeLike(prevNonPseudo[0])
-    && !(prevNonPseudo[0]._listeners && prevNonPseudo[0]._listeners.size > 0)
-    && elementOwnText === '') {
-    textNode = prevNonPseudo[0];
-    previousText = textValueOfNode(textNode);
-    if (previousText === nextText) {
-      noop = true;
-    } else {
-      runDom(() => {
-        if (writeTextValueOnNode(textNode, nextText)) domWriteCount += 1;
-        if ('_textWidthCache' in element && element._textWidthCache !== null) element._textWidthCache = null;
-      });
-      textChanged = true;
-      afterCommit();
-    }
-  } else {
-    previousText = prevNonPseudo.map((c) => textValueOfNode(c)).join('');
-    const nextTextNode = runDom(() => {
-      for (const child of prevNonPseudo) {
-        if (detachChildFromHost(element, child)) domWriteCount += 1;
-      }
-      if ('_text' in element && element._text !== '') {
-        element._text = '';
-        domWriteCount += 1;
-      }
-      const created = createFastPathTextNode(element, nextText, adapter, callOpts, opts);
-      if (nextText !== '') domWriteCount += 1;
-      if (linkFastPathChild(element, created)) domWriteCount += 1;
-      return created;
-    });
-    textNode = nextTextNode;
-    VIRTUAL_TREE_STATE.delete(element);
-    structureChanged = prevElementChildren.length > 0 || prevNonPseudo.length !== 1;
-    textChanged = true;
-    afterCommit();
-  }
+  const canTryL1 = !noop && kind === 'textOnly' && nextText !== ''
+    && prevRenderedText !== nextText
+    && (hostIsText || !!inPlaceCandidate);
 
-  function afterCommit() {
-    const afterChildren = fastPathChildNodesOf(element).filter((c) => c && !c._pseudo);
-    const canL1 = kind === 'textOnly' && nextText !== '' && textChanged && !structureChanged
-      && evaluateCanUseL1Text(
-        callOpts.canUseL1Text !== undefined ? callOpts.canUseL1Text : opts.canUseL1Text,
-        {
-          element,
-          target: element,
-          textNode,
-          node: textNode,
-          text: nextText,
-          previousText,
-          structureChanged,
-          adapter,
-          callOptions: callOpts,
-        },
-      );
-
-    const patchHook = pickFirstFn(hookSources, ['onTextSlotPatch']);
-    if (canL1 && patchHook) {
+  if (canTryL1) {
+    const l1Ctx = {
+      element,
+      target: element,
+      textNode: inPlaceCandidate || textNode,
+      node: inPlaceCandidate || textNode,
+      text: nextText,
+      nextText,
+      value: nextText,
+      previousText: prevRenderedText,
+      currentText: prevRenderedText,
+      structureChanged: false,
+      adapter,
+      callOptions: callOpts,
+    };
+    const canL1 = evaluateCanUseL1Text(
+      callOpts.canUseL1Text !== undefined ? callOpts.canUseL1Text : opts.canUseL1Text,
+      l1Ctx,
+    );
+    const patchHook = canL1 ? pickFirstFn(hookSources, ['onTextSlotPatch']) : null;
+    if (patchHook) {
       const patch = {
         kind: 'textOnly',
         tier: 1,
         tierName: 'L1',
         op: 'TextSlotPatch',
         text: nextText,
+        nextText,
         value: nextText,
-        previousText,
+        previousText: prevRenderedText,
+        currentText: prevRenderedText,
         element,
         target: element,
-        node: textNode,
-        textNode,
-        structureChanged,
+        node: inPlaceCandidate || textNode,
+        textNode: inPlaceCandidate || textNode,
+        structureChanged: false,
         slotName: callOpts.slotName !== undefined ? callOpts.slotName : opts.slotName,
         slotIndex: callOpts.slotIndex !== undefined ? callOpts.slotIndex : opts.slotIndex,
         slotData: callOpts.slotData !== undefined ? callOpts.slotData : opts.slotData,
@@ -1887,64 +2164,158 @@ function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta
         kernelStep: false,
         kernelStepCalls: 0,
         layoutDelta: false,
-        domWriteCount,
       };
       l1HookInvoked = true;
-      l1PatchResult = patchHook.fn(element, patch);
-      const hookDeclined = l1PatchResult === false
-        || !!(l1PatchResult && typeof l1PatchResult === 'object'
-          && (l1PatchResult.tier === 2 || l1PatchResult.tier === 3 || l1PatchResult.handled === false));
-      if (!hookDeclined) {
-        modeTaken = 'L1TextSlot';
-        if (!structureChanged) {
-          layoutDeltaSkipped = true;
-          commitStats = { structureRecordsSent: 0, textRecordsSent: 0, dirtyMarks: 0, channel: 'onTextSlotPatch' };
-          return;
-        }
-      } else {
+      try {
+        l1PatchResult = patchHook.fn(element, patch);
+      } catch (err) {
+        l1Error = err && err.message ? String(err.message) : String(err);
+        l1PatchResult = null;
+      }
+      if (l1Error !== null) {
         modeTaken = 'L2SetText';
+      } else {
+        const hookDeclined = l1PatchResult === false
+          || !!(l1PatchResult && typeof l1PatchResult === 'object'
+            && (l1PatchResult.tier === 2 || l1PatchResult.tier === 3 || l1PatchResult.handled === false));
+        if (!hookDeclined) {
+          l1Accepted = true;
+          l1DomAlreadyUpdated = !!(l1PatchResult && typeof l1PatchResult === 'object' && l1PatchResult.domUpdated === true);
+        }
       }
     }
+  }
 
-    if (kind === 'emptyClear') {
-      modeTaken = 'emptyClear';
-      commitStats = commitReconcileOutcome({
-        element,
-        adapter: adapter || null,
-        structureChanged,
-        valueChanged: true,
-        previous: prevNonPseudo,
-        afterChildren,
-        fullRebuild: false,
-        reason: 'emptyClear',
-        textChangedParents: structureChanged ? null : new Set([element]),
-        structureParents: structureChanged ? new Set([element]) : null,
-        removedNodes: prevElementChildren.map((node) => ({ node, oldParent: element })),
-        textChangedFlag: textChanged,
-      });
-      return;
+  // Now perform the DOM mutation (or observe the hook's `domUpdated: true` mutation).
+  if (noop) {
+    modeTaken = 'noop';
+  } else if (l1Accepted) {
+    textNode = inPlaceCandidate || textNode;
+    runDom(() => {
+      if (!l1DomAlreadyUpdated) {
+        if (writeTextValueOnNode(textNode, nextText) > 0) domWriteCount += 1;
+        if (textNode !== element && '_text' in element && element._text !== '') {
+          safeWriteProp(element, '_text', '');
+          domWriteCount += 1;
+        }
+      } else {
+        // Hook already wrote the text node; only re-align mirror fields (e.g. stale `.text`)
+        // without counting an extra business text write.
+        writeTextValueOnNode(textNode, nextText, false);
+      }
+      structureChanged = false;
+      textChanged = textValueOfNode(textNode) === nextText && prevRenderedText !== nextText;
+    });
+    modeTaken = 'L1TextSlot';
+    layoutDeltaSkipped = true;
+  } else if (kind === 'emptyClear') {
+    runDom(() => {
+      for (const child of prevNonPseudo) {
+        if (detachChildFromHost(element, child)) domWriteCount += 1;
+      }
+      if ('_text' in element && element._text !== '') {
+        safeWriteProp(element, '_text', '');
+        domWriteCount += 1;
+      }
+    });
+    structureChanged = prevNonPseudo.length > 0 || elementOwnText !== '';
+    textChanged = structureChanged;
+    textNode = null;
+    modeTaken = 'emptyClear';
+  } else if (inPlaceCandidate || hostIsText) {
+    textNode = inPlaceCandidate || element;
+    runDom(() => {
+      if (writeTextValueOnNode(textNode, nextText) > 0) domWriteCount += 1;
+      if (textNode !== element && '_text' in element && element._text !== '') {
+        safeWriteProp(element, '_text', '');
+        domWriteCount += 1;
+      }
+      if ('_textWidthCache' in element && element._textWidthCache !== null) {
+        safeWriteProp(element, '_textWidthCache', null);
+      }
+    });
+    structureChanged = !sameIdentitySequence(prevNonPseudo, fastPathChildNodesOf(element).filter((c) => c && !c._pseudo));
+    textChanged = true;
+  } else {
+    const prevAllList = prevNonPseudo.slice();
+    runDom(() => {
+      for (const child of prevAllList) {
+        if (detachChildFromHost(element, child)) domWriteCount += 1;
+      }
+      if ('_text' in element && element._text !== '') {
+        safeWriteProp(element, '_text', '');
+        domWriteCount += 1;
+      }
+      const created = createFastPathTextNode(element, nextText, adapter, callOpts, opts);
+      textNode = created;
+      // Only count real child attach (the text node was already initialized with `nextText`
+      // at creation, so no separate redundant text field write happens here).
+      if (linkFastPathChild(element, created)) domWriteCount += 1;
+    });
+    const afterNonPseudo = fastPathChildNodesOf(element).filter((c) => c && !c._pseudo);
+    structureChanged = !sameIdentitySequence(prevAllList, afterNonPseudo);
+    textChanged = true;
+  }
+
+  const afterChildren = fastPathChildNodesOf(element).filter((c) => c && !c._pseudo);
+
+  if (l1Accepted) {
+    const l1DomTextNode = textNode;
+    runDom(() => {
+      markFastPathPaintOnly(element, nextText, prevRenderedText);
+    });
+    paintInvalidated = true;
+    if (adapter && typeof adapter.markTextPaintDirty === 'function') {
+      adapter.markTextPaintDirty(element, { text: nextText, previousText: prevRenderedText, textNode: l1DomTextNode });
     }
-
+    commitStats = {
+      structureRecordsSent: 0,
+      textRecordsSent: 0,
+      dirtyMarks: 0,
+      paintMarks: 1,
+      channel: 'onTextSlotPatch',
+    };
+  } else if (!noop && kind === 'emptyClear') {
+    commitStats = commitReconcileOutcome({
+      element,
+      adapter: adapter || null,
+      structureChanged,
+      valueChanged: !noop,
+      previous: prevNonPseudo,
+      afterChildren,
+      fullRebuild: false,
+      reason: 'emptyClear',
+      textChangedParents: structureChanged ? null : new Set([element]),
+      structureParents: structureChanged ? new Set([element]) : null,
+      removedNodes: prevNonPseudo.map((node) => ({ node, oldParent: element })),
+      textChangedFlag: textChanged,
+    });
+  } else if (!noop) {
     modeTaken = 'L2SetText';
     const l2Hook = pickFirstFn(hookSources, ['onL2SetText', 'onSetText', 'onTextChange', 'onTextUpdate']);
     if (l2Hook) {
       l2HookName = l2Hook.name;
-      l2Hook.fn(element, {
-        kind: 'textOnly',
-        tier: 2,
-        tierName: 'L2',
-        op: 'SetText',
-        text: nextText,
-        value: nextText,
-        previousText,
-        element,
-        target: element,
-        node: textNode,
-        textNode,
-        structureChanged,
-        textChanged,
-        domWriteCount,
-      });
+      try {
+        l2Hook.fn(element, {
+          kind: 'textOnly',
+          tier: 2,
+          tierName: 'L2',
+          op: 'SetText',
+          text: nextText,
+          value: nextText,
+          previousText: prevRenderedText,
+          element,
+          target: element,
+          node: textNode,
+          textNode,
+          structureChanged,
+          textChanged,
+          domWriteCount,
+          l1Error,
+        });
+      } catch (err) {
+        l2HookError = err && err.message ? String(err.message) : String(err);
+      }
     }
     commitStats = commitReconcileOutcome({
       element,
@@ -1957,12 +2328,13 @@ function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta
       reason: structureChanged ? 'textOnly-replace' : 'textOnly',
       textChangedParents: new Set([element]),
       structureParents: structureChanged ? new Set([element]) : null,
-      removedNodes: structureChanged ? prevElementChildren.map((node) => ({ node, oldParent: element })) : null,
+      removedNodes: structureChanged ? prevNonPseudo.filter((n) => !afterChildren.includes(n)).map((node) => ({ node, oldParent: element })) : null,
       textChangedFlag: true,
     });
   }
 
-  const afterChildren = fastPathChildNodesOf(element).filter((c) => c && !c._pseudo);
+  if (structureChanged) VIRTUAL_TREE_STATE.delete(element);
+
   const prevState = INTERCEPTOR_STATE.get(element);
   INTERCEPTOR_STATE.set(element, {
     skeletonFingerprint: null,
@@ -1971,6 +2343,8 @@ function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta
     children: afterChildren.slice(),
     writeCount: ((prevState && prevState.writeCount) || 0) + 1,
   });
+
+  const identityUnchanged = sameIdentitySequence(prevNonPseudo, afterChildren);
 
   return {
     handled: true,
@@ -1981,7 +2355,7 @@ function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta
     text: nextText,
     value: nextText,
     element,
-    textNode,
+    textNode: textNode || null,
     children: afterChildren.slice(),
     ops: [],
     opCount: 0,
@@ -1991,23 +2365,27 @@ function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta
     appendChildCalls: 0,
     textChanged,
     structureChanged,
-    identitySequenceUnchanged: !structureChanged,
+    identitySequenceUnchanged: identityUnchanged,
     fullRebuildApplied: false,
     noop,
     sameValueNoop: noop && kind === 'textOnly',
     sameRenderedSuppressed: noop && kind === 'emptyClear',
-    previousText,
+    previousText: prevRenderedText,
     path: modeTaken,
     tier: modeTaken === 'L1TextSlot' ? 1 : (modeTaken === 'L2SetText' ? 2 : 0),
     tierName: modeTaken === 'L1TextSlot' ? 'L1' : (modeTaken === 'L2SetText' ? 'L2' : 'noop'),
     l1TextSlotPatched: modeTaken === 'L1TextSlot' && l1HookInvoked,
     l1HookInvoked,
     l1Result: l1PatchResult,
+    l1Error,
+    l1DomAlreadyUpdated,
     l2HookInvoked: !!l2HookName,
     l2HookName,
+    l2HookError,
     layoutDeltaSkipped,
     layoutDeltaCalls: 0,
     kernelStepCalls: 0,
+    paintInvalidated,
     notifications: commitStats,
     structureRecordsSent: commitStats.structureRecordsSent || 0,
     textRecordsSent: commitStats.textRecordsSent || 0,

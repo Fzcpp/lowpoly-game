@@ -25,8 +25,9 @@ function createMiniDom() {
     removeChildCalls: 0,
   };
 
-  function makeTrackedArray(owner) {
+  function makeTrackedArray() {
     const raw = [];
+    let inSplice = false;
     return new Proxy(raw, {
       get(target, prop, receiver) {
         if (prop === 'splice') {
@@ -37,7 +38,12 @@ function createMiniDom() {
               env.domWrites += 1;
               env.structuralWrites += 1;
             }
-            return Array.prototype.splice.apply(target, args);
+            inSplice = true;
+            try {
+              return Array.prototype.splice.apply(target, args);
+            } finally {
+              inSplice = false;
+            }
           };
         }
         if (prop === 'push') {
@@ -49,11 +55,10 @@ function createMiniDom() {
             return target.push(...items);
           };
         }
-        if (prop === 'length') return target.length;
         return Reflect.get(target, prop, receiver);
       },
       set(target, prop, value, receiver) {
-        if (prop === 'length' && value < target.length) {
+        if (!inSplice && ((prop === 'length' && value < target.length) || /^\d+$/.test(String(prop)))) {
           env.domWrites += 1;
           env.structuralWrites += 1;
         }
@@ -64,6 +69,7 @@ function createMiniDom() {
 
   function attachTextAccessors(node) {
     let textValue = '';
+    node._initText = (v) => { textValue = String(v == null ? '' : v); };
     const setter = (v) => {
       const s = String(v == null ? '' : v);
       if (s !== textValue) {
@@ -161,7 +167,7 @@ function createMiniDom() {
   function makeTextNode(text) {
     const n = baseNode(3, '#text');
     env.createTextNodeCalls += 1;
-    n._text = String(text == null ? '' : text);
+    n._initText(text);
     return n;
   }
 
