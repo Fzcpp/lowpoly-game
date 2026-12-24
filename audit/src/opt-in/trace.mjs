@@ -17,7 +17,13 @@ const DEFAULT_IGNORED_KEYS = Object.freeze([
 ]);
 
 const TIMESTAMP_KEYS = Object.freeze(['timestamp', 'now', 'ts']);
-const ATTR_EVENT_NAMES = new Set(['attr', 'attr-write', 'set-attribute', 'remove-attribute', 'attr-remove']);
+const ATTR_EVENT_NAMES = new Set([
+  'attr', 'attr-write', 'attr-remove',
+  'set-attribute', 'remove-attribute',
+  'setAttribute', 'removeAttribute',
+  'setAttr', 'removeAttr',
+]);
+const CANONICAL_ATTR_EVENTS = new Set(['attr-write', 'attr-remove']);
 
 const EVENT_ALIASES = Object.freeze({
   text: 'text-write',
@@ -25,8 +31,10 @@ const EVENT_ALIASES = Object.freeze({
   attr: 'attr-write',
   'attr-write': 'attr-write',
   'set-attribute': 'attr-write',
+  'setAttribute': 'attr-write',
   'setAttr': 'attr-write',
   'remove-attribute': 'attr-remove',
+  'removeAttribute': 'attr-remove',
   'removeAttr': 'attr-remove',
   'attr-remove': 'attr-remove',
   class: 'class-write',
@@ -156,46 +164,60 @@ function canonicalizeEvent(event, options = {}) {
   }
 
   const prepared = { ...event };
+
+  // Step 1: Determine canonical event name from event / type / kind (in priority order).
   const rawEventName = prepared.event !== undefined
     ? prepared.event
-    : (prepared.type !== undefined ? prepared.type : undefined);
-  const mappedEvent = typeof rawEventName === 'string' ? (EVENT_ALIASES[rawEventName] || rawEventName) : rawEventName;
+    : (prepared.type !== undefined
+      ? prepared.type
+      : (prepared.kind !== undefined ? prepared.kind : undefined));
+  const mappedEvent = typeof rawEventName === 'string'
+    ? (EVENT_ALIASES[rawEventName] || EVENT_ALIASES[rawEventName.toLowerCase()] || rawEventName)
+    : rawEventName;
+
+  // Attribute event detection covers raw names (attr/setAttribute/set-attribute/removeAttribute/...),
+  // mapped names ('attr-write'/'attr-remove'), and type/kind aliases.
   const isAttrEvent = (typeof rawEventName === 'string' && ATTR_EVENT_NAMES.has(rawEventName))
-    || mappedEvent === 'attr-write'
-    || mappedEvent === 'attr-remove';
+    || CANONICAL_ATTR_EVENTS.has(mappedEvent);
 
   if (isAttrEvent) {
-    // Attribute events: `attrName` is authoritative; `name` only fills missing attrName, never overwrites it.
+    // Attribute event: event name becomes canonical 'attr-write' / 'attr-remove';
+    // attrName is authoritative - name only fills missing attrName and is always consumed.
+    const mappedAttrEvent = mappedEvent === 'attr-remove' ? 'attr-remove' : 'attr-write';
+    prepared.event = mappedAttrEvent;
+    delete prepared.type;
+    delete prepared.kind;
     if (prepared.attrName === undefined && prepared.name !== undefined) {
       prepared.attrName = prepared.name;
     }
     delete prepared.name;
   } else {
-    // Non-attr events: top-level `name` acts as event-name alias ONLY when event/type absent; always consumed.
-    if (prepared.event === undefined && prepared.type === undefined && prepared.name !== undefined) {
+    // Non-attr event: consume top-level name as event-name alias ONLY when event, type, AND kind are ALL absent.
+    // Otherwise name is a business payload field (e.g. card-play { name: 'Knight' }) and MUST be preserved.
+    if (prepared.event === undefined && prepared.type === undefined && prepared.kind === undefined && prepared.name !== undefined) {
       prepared.event = prepared.name;
+      delete prepared.name;
     }
-    delete prepared.name;
-  }
-
-  if (prepared.event === undefined && prepared.type !== undefined) {
-    prepared.event = prepared.type;
-    delete prepared.type;
+    if (prepared.event === undefined) {
+      prepared.event = mappedEvent;
+    } else if (typeof prepared.event === 'string') {
+      prepared.event = EVENT_ALIASES[prepared.event] || EVENT_ALIASES[prepared.event.toLowerCase()] || prepared.event;
+    }
+    if (prepared.type !== undefined) {
+      delete prepared.type;
+    }
+    if (prepared.kind !== undefined && prepared.event !== undefined) {
+      const mappedKind = typeof prepared.kind === 'string'
+        ? (EVENT_ALIASES[prepared.kind] || EVENT_ALIASES[prepared.kind.toLowerCase()] || prepared.kind)
+        : prepared.kind;
+      if (mappedKind === prepared.event) {
+        delete prepared.kind;
+      }
+    }
   }
 
   const canonical = canonicalValue(prepared, ignored, 0, true, ignoredExactPaths);
   if (isPlainObject(canonical)) {
-    if (canonical.kind !== undefined && canonical.event !== undefined) {
-      if (typeof canonical.event === 'string' && EVENT_ALIASES[canonical.kind] === canonical.event) {
-        delete canonical.kind;
-      }
-    } else if (canonical.kind !== undefined && canonical.event === undefined) {
-      canonical.event = canonical.kind;
-      delete canonical.kind;
-    }
-    if (typeof canonical.event === 'string' && EVENT_ALIASES[canonical.event]) {
-      canonical.event = EVENT_ALIASES[canonical.event];
-    }
     const sorted = {};
     for (const key of Object.keys(canonical).sort(codeUnitCompare)) sorted[key] = canonical[key];
     return sorted;

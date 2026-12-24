@@ -2009,9 +2009,9 @@ export function createOptInManager(options = {}) {
       };
     }
 
-    const wasOffscreen = !entry.visible;
-    // Coming back onscreen clears pin (already cleared on offscreen, idempotent) and restores visibility.
-    const unpinned = clearEntryPin(entry, 'onscreen');
+    // Idempotent when component was never offscreen: only clear pin when actually returning from offscreen.
+    const wasOffscreen = Boolean(!entry.visible || entry.offscreen);
+    const unpinned = wasOffscreen ? clearEntryPin(entry, 'onscreen') : false;
     entry.visible = true;
     entry.offscreen = false;
 
@@ -2019,7 +2019,11 @@ export function createOptInManager(options = {}) {
       entry.status = 'engaged';
       entry.engaged = true;
       entry.mode = entry.policyMode;
-      entry.currentTier = 1;
+      // Never reset tier or touch pin/ring timestamps on an already-visible component.
+      if (wasOffscreen || entry.pinnedL3) {
+        entry.currentTier = entry.pinnedL3 ? 3 : 1;
+      }
+      if (wasOffscreen && !entry.pinnedL3) entry.currentTier = 1;
       let remounted = false;
       if (entry.rawTemplateDescriptor !== undefined && entry.rawTemplateDescriptor !== null) {
         const rt = getRuntime();
@@ -2044,7 +2048,7 @@ export function createOptInManager(options = {}) {
       return {
         componentKey: entry.componentKey,
         visible: true,
-        pinnedL3: false,
+        pinnedL3: Boolean(entry.pinnedL3),
         unpinned,
         released: false,
         remounted: remounted || wasOffscreen,
