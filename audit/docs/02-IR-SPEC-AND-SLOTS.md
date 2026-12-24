@@ -1,6 +1,6 @@
 # 02 — 组件 IR、槽位与数据格式规范（IR Spec & Slots）
 
-> 适用范围：`audit` 离线组件模板 IR 的模板主键、外部依赖闭包、槽位模型、伪元素内建绘制子槽、CSS 属性到实例字段/脏级映射、CSS 变量反向索引、`statePatch` 状态补丁表与纯数据二进制格式。渲染合批与离屏 pass 岛见 [03-RENDERING-AND-BATCHING](03-RENDERING-AND-BATCHING.md)；布局与文本度量细节见 [04-LAYOUT-AND-TEXT-PIPELINE](04-LAYOUT-AND-TEXT-PIPELINE.md)；DOM 桥与 L1/L2/L3 回退执行体见 [05-DOM-BRIDGE-AND-FALLBACK](05-DOM-BRIDGE-AND-FALLBACK.md)；质量门见 [06-QUALITY-GATES-AND-MILESTONES](06-QUALITY-GATES-AND-MILESTONES.md)。
+> 适用范围：`audit` 离线组件模板 IR 的模板主键、外部依赖闭包、槽位模型、伪元素内建绘制子槽、CSS 属性到实例字段/脏级映射、CSS 变量反向索引、`statePatch` 状态补丁表与纯数据二进制格式。渲染合批与离屏 pass 岛见 [03-RENDERING-AND-BATCHING](03-RENDERING-AND-BATCHING.md)；布局与文本度量细节见 [04-LAYOUT-AND-TEXT-PIPELINE](04-LAYOUT-AND-TEXT-PIPELINE.md)；DOM 桥与 L1/L2/L3 回退执行体见 [05-DOM-BRIDGE-AND-FALLBACK](05-DOM-BRIDGE-AND-FALLBACK.md)；质量门见 [06-QUALITY-GATES-AND-MILESTONES](06-QUALITY-GATES-AND-MILESTONES.md)；编译器与加载器统一字节契约见 §8.7；当前任务进度、工程手册与证据台账分别见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)、[`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md)、[`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)。
 
 ## 0. 基线、口径与证据分层
 
@@ -36,7 +36,7 @@
 
 - 【代码实证】`Lp` 内部主要是 `layoutStyleOf` 级联与 `text-batch` 规范化：`metaOf` 在查内容缓存 `metaContentCache` 之前先跑 `prepareStyle`（`src/layout/text-batch.js:74-94`），`styleCompactKeyOf` 序列化在 `src/layout/text-registry.js:75`；删 prewarm 后 `preloadEntries`（`src/layout/text-registry.js:212`）生产零写入（写入函数 `preload` 在 `src/layout/text-registry.js:315`，生产无调用），但每次请求仍经 `lookupPreload` 现算 `preloadKeyOf` 后查空表（`src/layout/text-batch.js:147-151`、`src/layout/text-registry.js:163,394-399`）。IR 槽位直接携带预注册 `fontKeyId` 与样式/字段 ID，从结构上绕开这段规范化。
 - 【代码实证】计时门防混用：B18 `timer`/`elixir` 0.3/0.5 门测的是 `kernelMs`（不含级联 `prepMs`），分母为历史 `405bc22` wasm 探针而非 Chrome，协议硬要求已被 `c335c73` 删除的 prewarm（历史 763/763），原协议前提已失效；`timer` 失败主因 0.1ms 取整与小样本（wasm p50 仅 0.2ms），`elixir` 失败主因每轮只抓冷首跳变 `5→6` 触发 `reflow=74` 重复度量（暖态 elixir wasm ~0.31ms 本可过门）。详见 [08-BASELINE-DIVERGENCES](08-BASELINE-DIVERGENCES.md) 与 [06-QUALITY-GATES-AND-MILESTONES](06-QUALITY-GATES-AND-MILESTONES.md)。IR 定宽数值槽把更新移出 `kernel_step`，但验收必须同时看单槽端到端 JS 与 `measureText` 计数，不拿旧 `kernelMs` 门充数。
-- 【代码实证】`#254` backdrop 边缘 kClamp 修复合入主线后，四块切屏未在主线重测；上表 `97.5ms` 等数字是 `eb90fb9` 窗参照，**M0b 必须在最新主线干净锁窗重测**（详见 `06`/`08`）。
+- 【代码实证】`#254` backdrop 边缘 kClamp 修复合入主线后，四块切屏未在主线干净窗重测；上表 `97.5ms` 等数字是 `eb90fb9` 窗参照，**M0b 必须在最新主线干净锁窗重测**（详见 `06`/`08`）。截至 2026-12-24，该 `chrome.lock` 干净窗计时重测由 **M34 开发中、尚未出报告**；已落盘的 `reports/m0b/`（M19）是原版 Chrome DOM 功能采样，不是 typora 基线切屏计时窗。
 
 ### 0.3 与 M14/M15 并行代码任务的契约对齐【代码实证】
 
@@ -72,7 +72,7 @@
 
 - **`templateSourceId`（源码模板主键，离线字符串）**：格式 `<relFile>:<line>:<col>`，相对游戏仓库根，`<line>:<col>` 取模板来源起点（与 M15 扫描器一致）：
   - **A 类：HTML 模板字面量**。取反引号起始位置 `line:col`（含 `innerHTML = ...` 直接字面量、赋给中间变量再拼接的片段，以及循环/map 子模板 `childTemplate`）。循环体内的列表项模板单独分配子 `templateSourceId`，在父模板的 `FragmentSlot` 中记录 `childTemplateId` 引用与循环上下界来源，避免「一张收藏卡」与「整个卡组列表」混为一个模板。
-  - **B 类：创建函数 / 调用点模板**。对 `cardElement`（`games/clash-royale/src/main.ts:428`）、`BH.el` 工厂调用点、`h()` 工厂（`random-dice` `src/ui/dom.ts`）等 `createElement` 组件，主键取**创建函数声明起点或函数内固定 `createElement`/`innerHTML` 构建点**的 `line:col`（函数体内有多个互斥分支时，主键 = 函数构建点 ID，分支形态由下面的 `variantKey` 显式区分；若不同分支拓扑差异过大则拆为子模板 `templateSourceId` + `variantOf` 指针）。离线分析器用 AST/词法作用域解析 `createElement` 与 `innerHTML` 归属函数，运行期 M0b 探针用调用栈帧/插桩函数 ID 回验该 ID 在真实执行中确为来源（【未证实待验】各游戏 `templateSourceId` Top-50 覆盖率目前无实测值，M0a 先出静态估算、M0b 出运行时实测）。
+  - **B 类：创建函数 / 调用点模板**。对 `cardElement`（`games/clash-royale/src/main.ts:428`）、`BH.el` 工厂调用点、`h()` 工厂（`random-dice` `src/ui/dom.ts`）等 `createElement` 组件，主键取**创建函数声明起点或函数内固定 `createElement`/`innerHTML` 构建点**的 `line:col`（函数体内有多个互斥分支时，主键 = 函数构建点 ID，分支形态由下面的 `variantKey` 显式区分；若不同分支拓扑差异过大则拆为子模板 `templateSourceId` + `variantOf` 指针）。离线分析器用 AST/词法作用域解析 `createElement` 与 `innerHTML` 归属函数，运行期 M0b 探针用调用栈帧/插桩函数 ID 回验该 ID 在真实执行中确为来源（进度注记：M0a 静态估算已出；M0b 原版 Chrome 采样已给出 innerHTML 模板**形态归因**实测，逐 `templateSourceId` 的运行时 Top-50 来源栈占比表与 IR 运行期实测覆盖仍待补齐，见 §1.4 与 §9.3）。
 - **`variantKey`（模板内显式子形态键，非哈希串）**：由构建函数的显式离散选项决定（如 `cardElement` 的 `opts.hand`、`opts.slot`）。**`variantKey` 只表达拓扑分支**（哪些可选子节点/片段存在），不表达文本、URL 或颜色值。例：`cardElement` 的 `hand` 布尔决定 `.rarity` 与 `.key` 两个 `FragmentSlot` 二选一存在；`slot`/`inDeck`/`is-selected`/`rarity-*` 属于 class 状态或 CSS 显隐，归入 `statePatch` 与 `StateSlot`，不另开拓扑变体。
 - **运行时整数 ID**：所有 `templateSourceId` 与 `variantKey` 在 IR 二进制编译期 intern 进 `SEC_STRINGS` 字符串池，运行时模板表只存 `u32` 池索引（`templateId`/`variantId`）。运行期实例化与 reconcile 用整数相等比较，**禁止**每帧拼接模板字符串或整段 HTML 做哈希键。
 - **叶子骨架不进组件库**：`span()`、`b()`、`i()`、`kbd()` 等无子元素叶子直接走「共享样式 ID + 通用矢量/纹理/字形实例池」，不占组件模板目录项；只有具备独立样式闭包/状态机或重复实例语义的容器组件进入 `SEC_TEMPLATES`。
@@ -117,7 +117,7 @@
 
 ### 1.4 M0a / M0b 模板 ID 覆盖门与回退路线
 
-【估算/推断 + 统一硬门】源码模板 ID 的真实集中度尚未实测，统一 M0a 硬门如下（所有文档同口径）：
+【统一硬门 + 2026-12-24 实测进度注记】统一 M0a/M0b 门口径如下（所有文档同口径）。**当前进度**：M0a 静态扫描已落盘（`tools/m0/analyze.mjs` → `reports/m0a/`）：4 款共 47 个 `innerHTML` 赋值点（21 空串 + 25 静态还原 + 1 非字面量）、45 个源码模板片段（14 个循环子模板，`templateSourceId` 组数 clash 11 / boxhead 24 / brick 8 / sheep 2），合并池最保守循环下界=1 权重 Top-10/Top-20/Top-50 为 **58.82% / 76.47% / 100%**【估算】，最保守 Top-50 ≥60% 机械判定 4 款均 `continue-component-ir`（静态支持继续组件 IR；注意组数 ≤50 饱和效应）。M0b 原版 Chrome DOM 功能采样（`reports/m0b/`，非计时窗）已落盘：clash 18/18 步骤 PASS、boxhead 15/15 步骤 PASS；运行时 innerHTML **形态归因**【实测】为 clash `componentMatched` 327 次写入（89.84%）/ 1877 节点（98.74%）、`unmatched=0`，boxhead 可解析写入 `componentMatched` 54/54（100% 可解析写入与节点权重，另 80 次空串/纯文本不可解析占 59.70%）。注意 M0b 已落盘报告给出的是**模板形态匹配归因与 L1/L2/L3【估算】分类**，不是逐 `templateSourceId` 的运行时 Top-50 占比表；完整计时基线待 M34、真实 IR 运行期覆盖待 M1/M2 闭环。
 
 | 门 | 范围与口径 | 判定与路线 |
 |---|---|---|
@@ -719,6 +719,60 @@ localDirty = []  // 先传入空数组后把返回项统一规范化为 [start, 
 - **像素等价风险点**：① 端序假设错误（ARM/x86 现代平台均小端，格式固定小端由 `DataView`/`ByteWriter` 小端读写而非宿主原生 TypedArray 字节序假设——注意 `new Float32Array(arrayBuffer)` 视图本身按**宿主字节序**解释！Web 与 wx JSVM 在 ARM/ARM64/x86 均为小端，但严格规范写明：**`AIR1` 格式字节序固定为小端**，加载器断言宿主小端（一行 `new Uint8Array(Uint32Array.of(1).buffer)[0] === 1` 检查）非小端平台走 `ByteReader` 显式小端读取兜底或拒用 IR，杜绝大端隐患）；② `Uint8Array` 子视图非零 `byteOffset` 导致 `viewF32` 绝对地址非 4 对齐抛错（加载器传 `ArrayBuffer` 本体给 `openContainer` 保证 `container.byteOffset = 0`）；③ 把 `sectionType` 直接当数组下标传给 `viewF32`/`viewU32` 取错 section（统一 `sectionByType(...).index`）；④ `elementStride` 当元素步长忘乘字节数，或用 `viewF32` 长度当 `elementCount`（两者仅在 `elementStride = 4` 纯列时相等）；⑤ `fontProfileHash` 与 `renderScale` 混绑导致 DPR 切换后字形 UV 未更新发虚/错位；⑥ 用原生 `Float32Array` 直接覆盖 `DataView` 已写好位模式的同一偏移——统一约定 f32 槽只存 f32 数值，整数索引不进 GPU `f32` attribute（元数据在 `u32` 区），杜绝解释冲突。
 - **M1 最小验证实验**：a) 纯 Node 门（上述 1–4 全部断言，外加 LK2 补丁帧在 Node 侧 mock 一个简单 wasm `alloc` 缓冲区完成「拷贝→原位 patch→模拟 `from_raw_parts` 后检查原 IR `ArrayBuffer` 零改动」验证）；b) 在 M1 原型中分别用 Web `fetch` 和 wx FS `readFileSync` 模拟适配器（浏览器 mock wx 环境下 `wx.getFileSystemManager().readFileSync` 返回同一 `.bin` 的 `ArrayBuffer`，仅作接口通路验证，不冒称真机）装载同一份 `cardElement` + HUD + 圣水条 IR `.bin`：DPR=1 与 DPR=2 下跑 `mountIR` 冷挂载峰值 `frameMs ≤20ms` 门，检查 `fontProfileHash`/DPR 绑定分区命中与篡改 `schemaHash` 负例正确静默回退（`pageerror=0`），并与 Chrome golden / 旧管线按 §9 像素判据验收。
 
+### 8.7 AIR1 编译器与加载器统一字节契约（2026-12-24 更新）
+
+**定位与状态**：本节是离线 AIR1 编译器（**M37**，开发中）与运行期 AIR1 loader（**M27**，新 worker 接续中）双方共同遵守的统一字节契约。**截至 2026-12-24，M27 与 M37 均尚未合入当前基线**，本节冻结的是两边实现与评审时必须一致遵守的二进制格式约定，不表示 loader 或编译器已经落盘可用（任务进度见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)）。
+
+容器外壳沿用 §8.2 的 M14 `src/ir/container.mjs`（已合入【代码实证】）：固定头 **28B** + 目录项 **20B**（`sectionType u16 @0`、`flags u16 @2`、`elementStride u32 @4`、`elementCount u32 @8`、`byteOffset u32 @12`、`byteLength u32 @16`），所有 section `byteOffset` **4 字节对齐**、区间不重叠、小端字节序。读取区段视图时务必遵守 §8.3 的 API 规则：先 `const sec = container.sectionByType(SEC_XXX)`（或 `section(index)` 拿 `.index`）再 `container.viewU32(sec.index)`，**禁止把 `0x0003` 这类 `sectionType` 编号直接传给 `viewU32(sectionIndex)`**。
+
+#### 8.7.1 冻结区段（编号与 `elementStride` 严格按 §8.4，不得变更）
+
+下表区段的 `sectionType` 编号与 `elementStride` **严格冻结为 §8.4 定义值**，M37 编译器与 M27 loader 均不得另改编号或 stride：
+
+| `sectionType` | 常量名 | `elementStride`（字节）与视图 | 记录内容 / 字段布局 |
+|---|---:|---|---|
+| `0x0001` | `SEC_ENV_BIND` | `32`（8×u32），`viewU32`（f32 位字段同偏移 `viewF32` 读） | 环境绑定记录 `[bindFlags, layoutDprBits, renderScaleBits, viewportWidthBits, viewportHeightBits, rootFontPxBits, baselineOffBits, reserved=0]`（8 槽精确语义与 `BIND_*` 位定义见 §8.5） |
+| `0x0002` | `SEC_STRINGS` | `0`（混合池，`elementStride=0`），`viewU8` + `decodeStringPool` | UTF-16 码元字符串池：`12B` 池头（`stringCount u32 @0`、`unitCount u32 @4`、`reserved=0 @8`）+ `(stringCount+1)×u32` offsets + `unitCount×u16` units。**编码必须用 `container.mjs` 的 `buildStringsSection`**（它内部 `encodeStringPool` 并设 `elementStride=0`），读取用 `decodeStringPool` / `readStringPoolFromContainer`；不得用 `viewU16` 解释整个池 |
+| `0x0003` | `SEC_TEMPLATES` | `32`（8×u32），`viewU32` | 模板目录项 `[templateSourceStrIdx, variantKeyStrIdx, variantOfTemplateId(无则0xFFFFFFFF), nodeCount, firstNodeIndex, slotCount, firstSlotIndex, flags]`（§8.4） |
+| `0x0004` | `SEC_NODES` | `32`（8×u32），`viewU32` | 模板内逻辑节点 `[parentLocalIndex(根=0xFFFFFFFF), tagStrIdx, staticClassListStrIdx, childStartIndex, childCount, firstSlotLocalIdx, slotLocalCount, nodeFlags]`（§8.4） |
+| `0x0005` | `SEC_SLOTS` | `32`（8×u32），`viewU32` | 槽位描述 `[slotKind, ownerNodeLocalIndex, fieldByteOffsetInInstanceBlock, capacity, slotFlags, param0, param1, param2]`（`slotKind` 与 `slotFlags` 位定义见 §8.4） |
+| `0x0006` | `SEC_DRAW_PLAN` | `16`（4×u32），`viewU32` | 已按 `localOrder` 离线升序排好的原语发射计划 `[ownerSlotLocalIdx, primOrTexMode, instanceByteOffsetInDrawPool, defaultParamRowOrHint]`（§8.4） |
+| `0x0007` | `SEC_STATE_PATCH_DIR` | `16`（4×u32），`viewU32` | `statePatch` 目录 `[entryByteOffsetInPatchOps, entryCount, dirtyClassMask(bit0=L,bit1=G,bit2=F), flagsAndTransitionSpec]`；`entryByteOffsetInPatchOps` 相对 `SEC_STATE_PATCH_OPS` 区段字节起点且 4 对齐 |
+| `0x0008` | `SEC_STATE_PATCH_OPS` | `16`（每条 16B entry，按 `viewU32` 以 `i*(16/4)` 索引或 `viewU8` 顺序读） | 16 字节定长 entry：**`@0 u32 slotByteOffsetInPool`**、**`@4 u32 valueType`**（取 M14 `PATCH_VALUE_TYPES` **1..6**：`1=F32`、`2=U32`、`3=I32`、`4=U16`、`5=U8`、`6=I16`）、**`@8` 起 8B 内联值区**（`F32` 在 `@8` 读 1 个 f32，`U32/I32` 在 `@8` 读 u32/i32，`U16/U8/I16` 在低位写值，`@12` 保留槽默认填 0；与 §7.2 对齐） |
+| `0x000F` | `SEC_STYLE_POOL_F32` | `4`（纯 f32 列），`viewF32` | 模板默认实例 f32 参数池（`VecInstance`/`TexInstance` 默认 f32 序列，实例化切片 `.set` 克隆） |
+| `0x0010` | `SEC_STYLE_POOL_U32` | `4`（纯 u32 列），`viewU32` | 模板默认实例 u32 元数据池（字符串索引、`fontKeyId`、默认 `stateId` 等） |
+
+补充说明：§8.4 中其余已分配编号（`0x0009` `SEC_STATE_PATCH_VALUES` 为 v1 预留不产出，`0x000A`～`0x000E` 反向索引/属性映射/媒体变体表，`0x0011`～`0x0013` LK2 预编码段与 varint5 槽表）**编号与既有定义同样不得挪用或改义**；M37/M27 首版按上述冻结子集 + 下述扩展区段组织模板与默认池时，未产出的可选区段直接不出现在目录中即可。
+
+#### 8.7.2 补充默认池与 loader 扩展区段（新增固定编号与 stride）
+
+下表为在 §8.4 之外统一新增/补充的区段，**编号与 `elementStride` 固定如下**：
+
+| `sectionType` | 常量名 | `elementStride`（字节）与视图 | 记录字段列表（按顺序）与配对/偏移规则 |
+|---|---:|---|---|
+| `0x0014` | `SEC_STYLE_POOL_U16` | `2`（纯 u16 列），`viewU16` | **补充默认池**：模板默认 u16 参数池（纯 u16 值序列），供 `SEC_TEMPLATE_EXT` 的 `u16ByteOffset`/`u16ByteLength` 切片引用 |
+| `0x0015` | `SEC_STYLE_POOL_U8` | `1`（纯 u8 列），`viewU8` | **补充默认池**：模板默认 u8 参数池（纯 u8 值序列），供 `SEC_TEMPLATE_EXT` 的 `u8ByteOffset`/`u8ByteLength` 切片引用 |
+| `0x0020` | `SEC_TEMPLATE_EXT` | `48`（12×u32），`viewU32` | **loader 扩展**：`[templateKeyU32, templateId, statePatchStart, statePatchCount, f32ByteOffset, f32ByteLength, u32ByteOffset, u32ByteLength, u16ByteOffset, u16ByteLength, u8ByteOffset, u8ByteLength]`（共 12 个 u32）。**与 `SEC_TEMPLATES` 1:1 同序**（第 `i` 条对应第 `i` 条 `SEC_TEMPLATES`，两者 `elementCount` 必须相等）。8 个 `ByteOffset`/`ByteLength`（f32/u32/u16/u8 四组偏移+长度）**分别相对各自对应的 `SEC_STYLE_POOL_*` 区段字节起点**（即相对 `SEC_STYLE_POOL_F32` 区段起点、`SEC_STYLE_POOL_U32` 区段起点、`SEC_STYLE_POOL_U16` 区段起点、`SEC_STYLE_POOL_U8` 区段起点，**不是全文件绝对偏移，也不是 typed array 元素下标**）；对应字节区间 `[offset, offset+length)` 必须落在该区段 `byteLength` 内且满足相应视图对齐要求。`statePatchStart`/`statePatchCount` 为在 `SEC_STATE_PATCH_DIR` 目录项数组中的起始下标与连续项数（区间不得越界） |
+| `0x0021` | `SEC_SLOT_META_EXT` | `20`（5×u32），`viewU32` | **loader 扩展**：`[nameStrIdx, targetTypeEnum, extFlags, minBits, maxBits]`。`nameStrIdx` 为槽位名在 `SEC_STRINGS` 字符串池中的索引；`targetTypeEnum` 目标类型枚举：**`1` = f32、`2` = u32、`4` = u16、`5` = u8**；`extFlags` 标志位：**bit0 = `HAS_MIN`、bit1 = `HAS_MAX`**（仅当对应位置位时 `minBits`/`maxBits` 才作为有效上下限参与校验/钳制，位模式随 `targetTypeEnum` 解释；未置位时对应槽填 0）；`minBits`、`maxBits` 为 32 位原始位值。**与 `SEC_SLOTS` 1:1 同序**（第 `i` 条对应第 `i` 条 `SEC_SLOTS`，两者 `elementCount` 必须相等） |
+| `0x0022` | `SEC_STATE_META_EXT` | `8`（2×u32），`viewU32` | **loader 扩展**：`[stateId, reserved=0]`。`stateId` 为状态标识（u32），`reserved` 固定写 `0`。**与 `SEC_STATE_PATCH_DIR` 1:1 同序**（第 `i` 条对应第 `i` 条 `SEC_STATE_PATCH_DIR`，两者 `elementCount` 必须相等） |
+
+**`templateId` 字段语义的权威来源（防两边各自解释分叉）**：
+
+- `SEC_TEMPLATE_EXT`（`0x0020`）中的 **`templateId` 字段具体语义以 loader 实现 `load-template.mjs` 的源码注释为准**。M37 编译器写入该字段时必须直接对照 loader `load-template.mjs` 的注释与消费代码（确定它表示模板目录序号、字符串池/键索引还是其他数值标识），**不得**在编译器侧自行假设其编码方式。
+- 同时注意区分两层 ID：已落盘的 `src/runtime/templates.mjs` 中 `normalizeTemplateDescriptor` / `createTemplateRegistry` 要求 `templateId` 为**非空字符串**（运行期 JS 注册表键），而 `AIR1` 二进制 `SEC_TEMPLATE_EXT` 中 `templateId` 是 **`u32` 数值字段**。二者之间的映射（例如 `templateKeyU32` 经 `SEC_STRINGS` 或映射表还原为运行时注册键，或 loader 建立 u32→字符串键映射）同样由 loader 实现契约统一规定，编译器与 loader 必须共用同一约定。
+
+#### 8.7.3 Loader 校验强度与容错规则
+
+1. **对不认识的扩展区段：宽容忽略**。loader 遇到不认识/未登记的 `sectionType`（包括未来版本新增的扩展区段）时，**跳过该区段、不因此拒载整包**，保证容器目录向前兼容。
+2. **对已识别的区段：严格校验**。凡 loader 识别（在 §8.7.1 / §8.7.2 或 §8.4 识别表内）的区段，必须严格校验以下各项，任一不满足即判定该 IR 不合法：
+   - **目录级**：`elementStride` 严格等于规定 stride（如 `SEC_TEMPLATES=32`、`SEC_TEMPLATE_EXT=48`、`SEC_SLOT_META_EXT=20`、`SEC_STATE_META_EXT=8`、池 `4/2/1`、字符串池 `0`）；`byteLength` 与 `elementStride × elementCount` 一致（纯列/定长记录区段）；`byteOffset` 4 字节对齐且区间不越界（容器层 `openContainer` 已查基础对齐/重叠，loader 仍需复核语义级长度与配对）。
+   - **1:1 配对**：`SEC_TEMPLATE_EXT` 与 `SEC_TEMPLATES` 条数相等；`SEC_SLOT_META_EXT` 与 `SEC_SLOTS` 条数相等；`SEC_STATE_META_EXT` 与 `SEC_STATE_PATCH_DIR` 条数相等。若某扩展区段在契约中为必需而缺失（按 loader 必需清单），按拒载处理。
+   - **字段与引用越界**：所有 `ByteOffset + ByteLength` 不超出对应 `SEC_STYLE_POOL_*` 区段字节长度且满足类型对齐；`statePatchStart + statePatchCount` 不超出 `SEC_STATE_PATCH_DIR` 的 `elementCount`；`SEC_STATE_PATCH_OPS` 中 `valueType ∈ [1,6]`；`SEC_SLOT_META_EXT` 中 `targetTypeEnum ∈ {1,2,4,5}`、`extFlags` 未定义高位为 0；`SEC_STATE_META_EXT` 与 `SEC_ENV_BIND` 的 `reserved` 字段为 `0`；各 `*StrIdx` 字符串池索引不越界（`< stringCount`）。
+3. **拒载后的行为**：严格校验失败（或 `schemaHash`/`engineHash`/版本不符）时，loader 按 §8.1 与 INV-03 的既定回退契约**拒用该 IR 并回退**（捕获错误、递增 `irStats.rejects`/`fallbacks` 计数，不抛未捕获异常阻断游戏，`pageerror=0`），绝不半初始化后继续渲染。
+4. **为什么区分「宽容忽略未知扩展」与「严格校验已识别区段」**：前者让旧 loader 能安全打开含新扩展元数据的 AIR1 包（忽略自己用不到的附加表）；后者防止已识别表的 stride/长度错位被静默按错误步长读取（例如把 48B 的 `SEC_TEMPLATE_EXT` 当 32B 读会导致后续所有字段错位并引发池越界或错槽渲染）。
+
+**相关文档链接**：跨平台构建、报告哈希、凭证与远端执行纪律见 [`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md)；M14 容器/槽位单测证据与后续 M27/M37 合入验收记录见 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)；M27/M37 当前任务状态见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)。
+
 ## 9. 全机制验收汇总、统一硬门映射与待实证清单
 
 ### 9.1 M1 统一硬门与本文机制的对应关系（数字全系列一致）
@@ -747,11 +801,12 @@ localDirty = []  // 先传入空数组后把返回项统一规范化为 [start, 
 | CSS 属性 → 字段偏移与 `LAYOUT/GEOM/FIELD` 映射（§5） | §5.4 验收①–④ | §5.4 风险①–⑥（含 `srcA²` 双乘 alpha、border-width 内缩、84 键漏项、drop-shadow 缺口） | §5.4（属性矩阵板同值/变值写入与双靶像素验收） |
 | CSS 变量反向索引（`--p`/`--rarity`/`:root --accent`）（§6） | §6.3 验收①–④ | §6.3 风险①–⑥（含嵌套 `var` 传递闭包、简写解构、`!important` 守卫、读回一致性） | §6.3（120 帧 `--p`、离散/非离散 `--rarity`、5 套 `--accent` 无关实例 0 写验证） |
 | `statePatch` 字段补丁与幂等覆盖（§7） | §7.4 验收①–④ | §7.4 风险①–⑤（非幂等链、16B `+8` 偏移、`valueType`/`SET_VISIBLE` 参数长度、tween 起点） | §7.4（纯 Node M14 oracle 逐字节对拍 + 浏览器 12 组合 500 次随机序列切换） |
-| `AIR1` 纯数据二进制格式与零拷贝加载（§8） | §8.6 验收 1–4（含无 TextEncoder/Decoder 测试与内存零拷贝验证） | §8.6 风险①–⑥（大小端、`Uint8Array` 偏移对齐、`sectionType` 当下标、`elementStride` 单位） | §8.6（纯 Node 容器/无原生编码器模拟 + Web/模拟 wx FS 两臂装载与哈希篡改负例） |
+| `AIR1` 纯数据二进制格式与零拷贝加载（§8.1–§8.6） | §8.6 验收 1–4（含无 TextEncoder/Decoder 测试与内存零拷贝验证；M14 `test/ir/` 已部分落地） | §8.6 风险①–⑥（大小端、`Uint8Array` 偏移对齐、`sectionType` 当下标、`elementStride` 单位） | §8.6（纯 Node 容器/无原生编码器模拟 + Web/模拟 wx FS 两臂装载与哈希篡改负例） |
+| AIR1 编译器与加载器统一字节契约（§8.7，M27/M37 开发中尚未合入） | §8.7.3 严格校验（stride、1:1 条数、池内偏移/长度越界、枚举值域）与未知扩展宽容忽略双向测试 | 把 `ByteOffset` 当全文件偏移或元素下标、`templateId` 编译器/loader 语义不一致、`viewU32(sectionType)` 当下标、已识别扩展 stride 错位未拒载 | 合入后由 M37 编码 → M27 装载 round-trip 逐字段对拍 + 篡改 stride/偏移/配对条数负例拒载 + 追加未知 `sectionType` 正例宽容忽略 |
 
 ### 9.3 本文标记为【未证实待验】/【估算/推断】的关键不确定点（M0/M1 必须闭环）
 
-1. 【未证实待验】**源码 `templateSourceId` Top-50 真实覆盖率**：现有磁盘数据只证伪了 `tag` 骨架键与 `tag+前3类` 键，尚未证明「源码模板 ID Top-50」能达到 M0a `≥60%` 门。M0a（`tools/m0/analyze.mjs`）出静态敏感性区间估算（循环下界=1、静态出现次数、loop length 外推三组），M0b 在真实 Chrome 交互轨迹用来源栈/MutationObserver 出运行时实测覆盖与 L3 频率。
+1. 【部分已实测、运行时 IR 覆盖仍待验】**源码 `templateSourceId` 覆盖率与运行时 L1 命中**：M0a（`tools/m0/analyze.mjs`）已完成三组权重静态估算（合并池最保守循环下界=1 Top-10/20/50 = 58.82%/76.47%/100%，最保守 Top-50 100% ≥60% 判静态支持）；M0b（`tools/m0b/`）已完成原版 Chrome 真实交互轨迹 DOM 写入采样与**模板形态归因**（`componentMatched` 与 `unmatched` 为【实测】，L1/L2/L3 比例为【估算】）。尚未闭环的是：① 运行时逐 `templateSourceId` 的来源栈 Top-50 实测占比表（区别于形态匹配归因）；② 经 DOM 桥 + `mountIR` 实际运行时的 L1 命中比例、L3 回退频率与熔断触发率（待 M24/M27/M35/M36 合入后验证）。
 2. 【未证实待验】**外部依赖闭包的漏维率**：本文闭包维度来自静态规则扫描；`currentColor` 跨层链、祖先 CSS 动画色（`inheritedAnimatedColorOf`）、容器查询 `@container`（`compile.js:452-464` 保留容器条件、运行期尺寸变触发级联）与动态 `font-size` 继承组合在 M1 闭包扰动自检前无法保证 0 漏维。首版规则：`@container` 容器查询命中的模板节点 `closureIncomplete=true` 走局部容器规则重算（本文统计聚焦 `@media` 40 个断点，容器查询另按闭包动态维处理并标回退路径）。
 3. 【估算/推断】**预烘字宽表跨 OS/微信命中与 `intrinsicWidthIsolation` 覆盖率**：字体指纹抽样校验能否在 Windows 构建机与目标运行机稳定判等、多少数值/标签槽能静态证明定宽封闭，需 M1 实测。若微信真机字体与构建机不同（`wx.loadFont` 全仓未接入现状，`04`/`07` 详述），预烘 advance 表在 wx 上大概率整表降级到运行时字级 advance 缓存——单槽 `measureText=0` 硬门在 wx 非匹配字体下能否通过字级缓存预热保证，属【未证实待验】，M1 报告必须分「字体指纹匹配」与「不匹配走字级缓存」两臂分别报告，不可混报。
 4. 【估算/推断】**`--p` 直写的 0.05ms 预算与 `.08s` 过渡精度**：10 段圣水写 10 次含 9 次同值短路，IR 单段写 1–2 个 float + 过渡插值预计远低于 0.05ms，但含 DOM 桥读回与包装计时开销后的真实 p99 需 M1 实测。`.08s linear` 过渡插值公式与 CSS transition 起始时刻（CSS 在样式重算帧对齐时间戳 vs JS 写值时刻）若存在一帧起点差，可能导致非停稳帧中间像素差——M1 验收必须**同时**做停稳对拍与非停稳时间点采样记录，明确停稳门通过不等于每一帧过渡时刻零差。
