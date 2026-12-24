@@ -469,6 +469,81 @@ export function installSafetyProbe(options) {
   };
 }
 
+function normalizeConsoleMessageText(text) {
+  return String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+}
+
+function isNetworkResourceConsoleMessage(text) {
+  return /^\s*Failed to load resource:/i.test(text);
+}
+
+export function mergeConsoleErrorSources(hookErrors, playwrightErrors) {
+  const hookList = Array.isArray(hookErrors) ? hookErrors : [];
+  const pwList = Array.isArray(playwrightErrors) ? playwrightErrors : [];
+
+  const merged = hookList.map((item) => {
+    const message = typeof item === 'string' ? item : String(item && item.message ? item.message : '');
+    const url = typeof item === 'object' && item && item.url ? String(item.url) : '';
+    const favicon = (typeof item === 'object' && item ? Boolean(item.favicon) : false)
+      || isFaviconConsoleError({ message, url })
+      || isFaviconMessage(message, url);
+    return {
+      message: truncateText(message, 600),
+      stack: truncateText(message, 600),
+      url,
+      favicon,
+      source: 'page.console.error-hook',
+    };
+  });
+
+  const consumed = new Array(merged.length).fill(false);
+  const mergedNormKeys = merged.map((r) => normalizeConsoleMessageText(r.message));
+
+  for (const raw of pwList) {
+    const msg = typeof raw === 'string' ? raw : String(raw && raw.message != null ? raw.message : '');
+    const url = typeof raw === 'object' && raw && raw.url ? String(raw.url) : '';
+    const locUrl = typeof raw === 'object' && raw && raw.locationUrl ? String(raw.locationUrl) : '';
+    const effUrl = url || locUrl;
+    const favicon = Boolean(typeof raw === 'object' && raw && raw.favicon)
+      || isFaviconConsoleError({ message: msg, url: effUrl })
+      || isFaviconMessage(msg, effUrl);
+
+    const normPw = normalizeConsoleMessageText(msg);
+    let matchedIdx = -1;
+    if (!isNetworkResourceConsoleMessage(msg)) {
+      for (let i = 0; i < merged.length; i += 1) {
+        if (consumed[i]) continue;
+        const hk = mergedNormKeys[i];
+        if (!hk || !normPw) continue;
+        if (hk === normPw) {
+          matchedIdx = i;
+          break;
+        }
+        const shorter = hk.length <= normPw.length ? hk : normPw;
+        const longer = hk.length > normPw.length ? hk : normPw;
+        if (shorter.length >= 24 && longer.includes(shorter)) {
+          matchedIdx = i;
+          break;
+        }
+      }
+    }
+    if (matchedIdx >= 0) {
+      consumed[matchedIdx] = true;
+      continue;
+    }
+
+    merged.push({
+      message: truncateText(msg, 600),
+      stack: truncateText(msg, 600),
+      url: effUrl,
+      favicon,
+      source: 'playwright.console',
+    });
+  }
+
+  return merged;
+}
+
 export function isFaviconConsoleError(entry) {
   if (!entry) return false;
   if (typeof entry === 'object' && entry.favicon === true) return true;

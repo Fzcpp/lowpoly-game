@@ -21,6 +21,8 @@ import {
   checkPageHealthSnapshot,
   summarizeSafetyResult,
   summarizeSuiteResults,
+  mergeConsoleErrorSources,
+  isFaviconConsoleError,
 } from './page-checks.mjs';
 
 export {
@@ -28,6 +30,7 @@ export {
   runNamedCheckInPage,
   summarizeSafetyResult,
   summarizeSuiteResults,
+  mergeConsoleErrorSources,
   checkPageHealthSnapshot,
   healthSnapshotInPage,
   drainSafetyProbeInPage,
@@ -1357,7 +1360,7 @@ export async function runSingleGameAudit(browser, trajectory, options = {}) {
         source: 'playwright.console',
         message: truncateString(text, 600),
         url: locUrl || safePageUrl(page),
-        favicon: /favicon(?:\.ico|\.svg|\.png)?/i.test(text + ' ' + locUrl),
+        favicon: isFaviconConsoleError({ message: text, url: locUrl }),
         time: Date.now(),
       });
     });
@@ -1495,7 +1498,11 @@ export async function runSingleGameAudit(browser, trajectory, options = {}) {
 
   const windowDrain = drainData && drainData.windowErrorEvents ? drainData.windowErrorEvents : [];
   const unhandledDrain = drainData && drainData.unhandledRejections ? drainData.unhandledRejections : [];
-  const mergedConsole = mergeConsoleErrorSources(windowDrain, drainData, consoleErrors);
+  const hookUsable = Boolean(drainData && drainData.consolePatched && Array.isArray(drainData.consoleErrors));
+  const mergedConsole = mergeConsoleErrorSources(hookUsable ? drainData.consoleErrors : [], consoleErrors);
+  const hookReportedTotal = hookUsable && Number.isFinite(drainData.consoleErrorCount)
+    ? drainData.consoleErrorCount
+    : mergedConsole.length;
 
   const rawCapture = {
     id: gameId,
@@ -1511,7 +1518,7 @@ export async function runSingleGameAudit(browser, trajectory, options = {}) {
     unhandledRejections: unhandledDrain,
     unhandledRejectionCount: drainData && Number.isFinite(drainData.unhandledRejectionCount) ? drainData.unhandledRejectionCount : unhandledDrain.length,
     consoleErrors: mergedConsole,
-    consoleErrorCount: mergedConsole.length,
+    consoleErrorCount: Math.max(mergedConsole.length, hookReportedTotal),
     faviconConsoleErrors: mergedConsole.filter((c) => c.favicon).length,
     nonFaviconConsoleErrors: mergedConsole.filter((c) => !c.favicon).length,
     steps,
@@ -1561,32 +1568,6 @@ export async function runSingleGameAudit(browser, trajectory, options = {}) {
 
 function safePageUrl(page) {
   try { return page && page.url ? String(page.url()) : ''; } catch { return ''; }
-}
-
-function mergeConsoleErrorSources(_windowErrors, drainData, playwrightConsoleErrors) {
-  const pageHookItems = drainData && Array.isArray(drainData.consoleErrors) ? drainData.consoleErrors : [];
-  const hookAvailable = Boolean(drainData && drainData.consolePatched && pageHookItems.length >= 0);
-  if (hookAvailable) {
-    const hookMerged = pageHookItems.map((item) => ({
-      message: truncateString(item.message || '', 600),
-      stack: truncateString(item.message || '', 600),
-      url: item.url || '',
-      favicon: Boolean(item.favicon),
-      source: 'page.console.error-hook',
-    }));
-    const hookErrorCount = Number.isFinite(drainData.consoleErrorCount) ? drainData.consoleErrorCount : hookMerged.length;
-    if (hookErrorCount >= (playwrightConsoleErrors || []).length) {
-      return hookMerged;
-    }
-  }
-
-  return (playwrightConsoleErrors || []).map((item) => ({
-    message: truncateString(item.message || '', 600),
-    stack: truncateString(item.message || '', 600),
-    url: item.url || '',
-    favicon: Boolean(item.favicon),
-    source: 'playwright.console',
-  }));
 }
 
 function mdEscapeCell(value) {
@@ -1675,7 +1656,7 @@ export function renderMarkdownReport(report) {
     lines.push('');
     lines.push(`- 入口 URL：\`${mdSafeInline(g.entryUrl)}\`（轨迹 entryPath=\`${g.entryPath}\`，lowpoly.json entry=\`${g.lowpolyManifestEntry || '未知'}\`）`);
     lines.push(`- 视口：${g.viewport ? `${g.viewport.width}×${g.viewport.height}` : '-'}`);
-    lines.push(`- 四源计数：windowErrorEvents=${g.counts.windowErrorEvents}、unhandledRejections=${g.counts.unhandledRejections}、pageErrors=${g.counts.pageErrors}、crashes=${g.counts.crashes}；consoleErrors=${g.counts.consoleErrors}（其中 favicon 类 ${g.counts.faviconConsoleErrors} 条、非 favicon ${g.counts.nonFaviconConsoleErrors} 条；HTTP favicon 404 ${g.faviconHttp404Count || 0} 次）`);
+    lines.push(`- 四源计数：windowErrorEvents=${g.counts.windowErrorEvents}、unhandledRejections=${g.counts.unhandledRejections}、pageErrors=${g.counts.pageErrors}、crashes=${g.counts.crashes}；consoleErrors=${g.counts.consoleErrors}（faviconConsoleErrors=${g.counts.faviconConsoleErrors}、nonFaviconConsoleErrors=${g.counts.nonFaviconConsoleErrors}；HTTP favicon 404 ${g.faviconHttp404Count || 0} 次）`);
     lines.push(`- 白屏检查异常：${g.counts.blankScreenEvents} 次；轨迹完成度：${g.counts.stepsCompleted}/${g.counts.expectedSteps}`);
     if (g.notes || g.evidenceNotes) lines.push(`- 轨迹说明：${mdSafeInline(g.evidenceNotes)}`);
     if (g.reasons && g.reasons.length) lines.push(`- 未通过原因：${g.reasons.map(mdSafeInline).join('；')}`);
