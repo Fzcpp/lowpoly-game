@@ -1,5 +1,5 @@
 import { FontShaper, FontShaperError, loadFontShaper } from './index.mjs';
-import { createSfntGlyphLookup, readSfntFaceInfo } from './sfnt-info.mjs';
+import { createSfntGlyphLookup, readSfntFaceInfo, resolveSfntOffset } from './sfnt-info.mjs';
 import { createAdvanceCache, normalizeCodePoint } from '../text-l1/advance-cache.mjs';
 import { encodeTextBundle, normalizeTextBundle } from '../lk2/frame.mjs';
 
@@ -28,7 +28,10 @@ function isShaperLike(value) {
 }
 
 function isBridgeProvider(value) {
-  return Boolean(value && typeof value === 'function' && typeof value.measureRun === 'function' && typeof value.buildTextBundle === 'function');
+  return Boolean(value
+    && (typeof value === 'function' || typeof value === 'object')
+    && typeof value.measureRun === 'function'
+    && typeof value.buildTextBundle === 'function');
 }
 
 function toFiniteNonNegative(value, fallback) {
@@ -64,6 +67,36 @@ function parseLetterSpacing(value, fontSizePx) {
     return Number.isFinite(n) ? n : NaN;
   }
   return NaN;
+}
+
+function parseLineHeightPx(value, fontSizePx, naturalLineHeightPx) {
+  if (value === undefined || value === null || value === '' || value === 'normal') {
+    return { lineBoxHeight: naturalLineHeightPx, isExplicit: false };
+  }
+  if (typeof value === 'number') {
+    if (Number.isFinite(value) && value >= 0) return { lineBoxHeight: value, isExplicit: true };
+    return { lineBoxHeight: naturalLineHeightPx, isExplicit: false };
+  }
+  if (typeof value === 'string') {
+    const s = value.trim().toLowerCase();
+    if (s === '' || s === 'normal') return { lineBoxHeight: naturalLineHeightPx, isExplicit: false };
+    let px = NaN;
+    if (s.endsWith('px')) {
+      px = Number(s.slice(0, -2));
+    } else if (s.endsWith('%')) {
+      const pct = Number(s.slice(0, -1));
+      if (Number.isFinite(pct) && pct >= 0) px = (pct / 100) * fontSizePx;
+    } else if (s.endsWith('em')) {
+      const em = Number(s.slice(0, -2));
+      if (Number.isFinite(em) && em >= 0) px = em * fontSizePx;
+    } else if (/^(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/.test(s)) {
+      const mult = Number(s);
+      if (Number.isFinite(mult) && mult >= 0) px = mult * fontSizePx;
+    }
+    if (Number.isFinite(px) && px >= 0) return { lineBoxHeight: px, isExplicit: true };
+    return { lineBoxHeight: naturalLineHeightPx, isExplicit: false };
+  }
+  return { lineBoxHeight: naturalLineHeightPx, isExplicit: false };
 }
 
 function parseCssFontShorthand(fontStr) {
@@ -112,6 +145,11 @@ function pickFirstDefined(...values) {
   return undefined;
 }
 
+function isKerningDisabled(source) {
+  if (!source) return false;
+  return source.includeKerning === false || source.kerning === false || source.fontKerning === 'none';
+}
+
 function normalizeFontSpec(input, defaults = {}) {
   const raw = input && typeof input === 'object' ? { ...input } : (input != null ? { fontFamily: input } : {});
   const fromShorthand = raw.font !== undefined ? parseCssFontShorthand(raw.font) : {};
@@ -128,10 +166,21 @@ function normalizeFontSpec(input, defaults = {}) {
   const familyList = splitFontFamilyList(rawFamily !== undefined ? rawFamily : defaults.fontFamily);
   const letterSpacingRaw = rawLetterSpacing !== undefined ? rawLetterSpacing : defaults.letterSpacing;
   const letterSpacing = parseLetterSpacing(letterSpacingRaw, fontSizePx);
+
   const faceIndexRaw = pickFirstDefined(raw.faceIndex, defaults.faceIndex);
+  const faceIndex = faceIndexRaw !== undefined && faceIndexRaw !== null ? Number(faceIndexRaw) : undefined;
 
   const rawHasExplicitSelector = raw.fontKey !== undefined || raw.fontFamilyKey !== undefined
     || raw.fontKeyId !== undefined || rawFamily !== undefined;
+
+  const includeKerningExplicit = raw.includeKerning !== undefined || raw.kerning !== undefined || raw.fontKerning !== undefined;
+  let includeKerning;
+  if (raw.includeKerning !== undefined) includeKerning = Boolean(raw.includeKerning);
+  else if (raw.kerning === false || raw.fontKerning === 'none') includeKerning = false;
+  else if (isKerningDisabled(defaults)) includeKerning = false;
+  else if (defaults.includeKerning !== undefined) includeKerning = Boolean(defaults.includeKerning);
+  else includeKerning = true;
+
   return {
     fontKey: pickFirstDefined(raw.fontKey, raw.fontFamilyKey, rawHasExplicitSelector ? undefined : defaults.fontKey),
     fontKeyId: pickFirstDefined(raw.fontKeyId, rawHasExplicitSelector ? undefined : defaults.fontKeyId),
@@ -139,19 +188,18 @@ function normalizeFontSpec(input, defaults = {}) {
     familyList,
     fontSizePx,
     fontSizeExplicit,
-    faceIndex: faceIndexRaw !== undefined && faceIndexRaw !== null ? Number(faceIndexRaw) : undefined,
+    faceIndex,
     letterSpacing,
     letterSpacingExplicit: letterSpacingRaw !== undefined,
-    includeKerning: raw.includeKerning !== undefined
-      ? Boolean(raw.includeKerning)
-      : (raw.kerning === false || raw.fontKerning === 'none' || defaults.includeKerning === false || defaults.kerning === false ? false : true),
+    includeKerning,
+    includeKerningExplicit,
     lineHeight: pickFirstDefined(raw.lineHeight, defaults.lineHeight),
     metricsRev: pickFirstDefined(raw.metricsRev, defaults.metricsRev),
     missingGlyphPolicy: raw.missingGlyphPolicy || defaults.missingGlyphPolicy || 'glyph0',
   };
 }
 
-function makeFontMetricsBundleParts(fontLineHeightRaw, ascenderRaw, descenderRaw, lineHeightOption) {
+function makeFontMetricsBundleParts(fontLineHeightRaw, ascenderRaw, descenderRaw, lineHeightOption, fontSizePx) {
   const ascUnrounded = Number(ascenderRaw);
   const descRaw = Number(descenderRaw);
   const descMagUnrounded = descRaw < 0 ? -descRaw : descRaw;
@@ -161,16 +209,11 @@ function makeFontMetricsBundleParts(fontLineHeightRaw, ascenderRaw, descenderRaw
   const fontLineHeight = Math.fround(lhUnrounded);
   const lineGap = Math.fround(lhUnrounded - (ascUnrounded + descMagUnrounded));
 
-  let lineBoxHeight = fontLineHeight;
-  if (typeof lineHeightOption === 'number' && Number.isFinite(lineHeightOption) && lineHeightOption >= 0) {
-    lineBoxHeight = lineHeightOption;
-  } else if (typeof lineHeightOption === 'string' && lineHeightOption.trim() !== '' && lineHeightOption.trim() !== 'normal') {
-    const parsed = Number.parseFloat(lineHeightOption);
-    if (Number.isFinite(parsed) && parsed >= 0) lineBoxHeight = parsed;
-  }
+  const parsed = parseLineHeightPx(lineHeightOption, fontSizePx, fontLineHeight);
+  const lineBoxHeight = parsed.lineBoxHeight;
   const lineBox = Math.fround(lineBoxHeight);
-  const halfLeading = Math.fround((lineBoxHeight - fontLineHeight) / 2);
-  const lineAscent = Math.fround(halfLeading + ascent);
+  const halfLeading = (lineBoxHeight - fontLineHeight) / 2;
+  const lineAscent = Math.fround(halfLeading + ascUnrounded);
 
   const kernelFontMetrics = {
     ascent,
@@ -179,8 +222,8 @@ function makeFontMetricsBundleParts(fontLineHeightRaw, ascenderRaw, descenderRaw
     normalLineHeight: fontLineHeight,
     lineAscent,
     lineBoxHeight: lineBox,
-    primaryNormalLineHeight: fontLineHeight,
-    primaryLineAscent: ascent,
+    primaryNormalLineHeight: parsed.isExplicit ? lineBox : fontLineHeight,
+    primaryLineAscent: parsed.isExplicit ? lineAscent : ascent,
   };
   const summary = {
     ascent,
@@ -217,22 +260,66 @@ function createBridgeCore(initialArg, maybeOptions) {
   if (isShaperLike(initialArg)) {
     primaryShaper = initialArg;
     options = maybeOptions && typeof maybeOptions === 'object' ? { ...maybeOptions } : {};
+  } else if (isBridgeProvider(initialArg) && initialArg._bridgeCore) {
+    const baseCore = initialArg._bridgeCore;
+    options = { ...(initialArg._coreOptions || {}), ...(maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {}) };
+    const overrides = maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {};
+    const baseSizePx = overrides.fontSizePx !== undefined ? overrides.fontSizePx : overrides.fontSize;
+    const withOverrides = (fs) => {
+      const spec = fs && typeof fs === 'object' ? { ...fs } : (fs != null ? { fontFamily: fs } : {});
+      for (const k of ['lineHeight', 'fontFamily', 'fontKey', 'letterSpacing', 'includeKerning', 'fontKerning', 'missingGlyphPolicy', 'faceIndex']) {
+        if (spec[k] === undefined && overrides[k] !== undefined) spec[k] = overrides[k];
+      }
+      if (baseSizePx !== undefined && spec.fontSizePx === undefined && spec.fontSize === undefined) spec.fontSizePx = baseSizePx;
+      return spec;
+    };
+    return {
+      get options() { return options; },
+      get defaultFontKeyId() { return baseCore.defaultFontKeyId; },
+      get defaultFontKey() { return baseCore.defaultFontKey; },
+      get defaultFontSizePx() { return baseSizePx !== undefined ? baseSizePx : baseCore.defaultFontSizePx; },
+      get entries() { return baseCore.entries; },
+      get createdInstanceCount() { return baseCore.createdInstanceCount; },
+      registerFont: (...args) => baseCore.registerFont(...args),
+      registerFontForSize: (...args) => baseCore.registerFontForSize(...args),
+      unregisterFont: (...args) => baseCore.unregisterFont(...args),
+      measureRun: (text, fontSpec, extra) => baseCore.measureRun(text, { ...withOverrides(fontSpec), ...(extra || {}) }),
+      measureRunWithEntry: (text, spec, entry) => baseCore.measureRunWithEntry(text, spec, entry),
+      getKernelFontMetrics: (fontSpec) => baseCore.getKernelFontMetrics(withOverrides(fontSpec)),
+      buildTextBundle: (text, fontSpec, bundleOptions) => baseCore.buildTextBundle(text, withOverrides(fontSpec), { ...bundleOptions, ...pickNonUndefinedLineHeight(bundleOptions, overrides) }),
+      candidateEntriesForFontSpec: (fs, ctx) => baseCore.candidateEntriesForFontSpec(withOverrides(fs), ctx),
+      findEntriesForSpec: (s) => baseCore.findEntriesForSpec(s),
+      lookupByFontKeyId: (fk) => baseCore.lookupByFontKeyId(fk),
+      resolveBaseAdvanceFor: (fk, cp, boundSize, policy) => baseCore.resolveBaseAdvanceFor(fk, cp, boundSize, policy),
+      kernPxForFontKeyId: (fk, left, right, boundSize, respect) => baseCore.kernPxForFontKeyId(fk, left, right, boundSize, respect),
+      getFaceMeta: (entry, fi) => baseCore.getFaceMeta(entry, fi),
+      hasGlyphInEntry: (entry, cp, fi) => baseCore.hasGlyphInEntry(entry, cp, fi),
+      dispose: () => baseCore.dispose(),
+    };
   } else if (isBridgeProvider(initialArg)) {
-    options = initialArg._coreOptions ? { ...initialArg._coreOptions, ...initialArg._optionsPublic } : {};
+    options = { ...(initialArg._coreOptions || {}), ...(maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {}) };
   } else if (initialArg && typeof initialArg === 'object') {
-    options = { ...(maybeOptions && typeof maybeOptions === 'object' ? initialArg : {}), ...initialArg };
-    if (maybeOptions && typeof maybeOptions === 'object') options = { ...options, ...maybeOptions };
+    options = { ...initialArg, ...(maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {}) };
     if (isShaperLike(options.shaper)) primaryShaper = options.shaper;
   } else {
     options = maybeOptions && typeof maybeOptions === 'object' ? { ...maybeOptions } : {};
     if (isShaperLike(options.shaper)) primaryShaper = options.shaper;
   }
 
+  return createStandaloneCore(options, primaryShaper);
+}
+
+function pickNonUndefinedLineHeight(bundleOptions, overrides) {
+  if (bundleOptions && bundleOptions.lineHeight !== undefined) return {};
+  return overrides.lineHeight !== undefined ? { lineHeight: overrides.lineHeight } : {};
+}
+
+function createStandaloneCore(options, primaryShaper) {
   const defaultFontSizePx = toFiniteNonNegative(
     options.fontSizePx !== undefined ? options.fontSizePx : (options.fontSize !== undefined ? options.fontSize : (primaryShaper && primaryShaper.face ? primaryShaper.face.fontSizePx : undefined)),
     DEFAULT_FONT_SIZE_PX,
   );
-  const defaultIncludeKerning = options.includeKerning !== false && options.kerning !== false;
+  const defaultIncludeKerning = !isKerningDisabled(options);
   const defaultMissingGlyphPolicy = options.missingGlyphPolicy || 'glyph0';
   const defaultMetricsRev = Number.isInteger(options.metricsRev) && options.metricsRev >= 0 ? options.metricsRev : 0;
 
@@ -241,7 +328,6 @@ function createBridgeCore(initialArg, maybeOptions) {
     wasmModule = new WebAssembly.Module(options.wasmBytes);
   }
   const shaperFactory = typeof options.shaperFactory === 'function' ? options.shaperFactory : null;
-  const canInstantiate = Boolean(shaperFactory || wasmModule);
   let createdInstances = 0;
 
   function instantiateFreshShaper() {
@@ -275,7 +361,10 @@ function createBridgeCore(initialArg, maybeOptions) {
       byKey.set(k, entry);
       byKey.set(String(k), entry);
     }
-    for (const fk of entry.fontKeyIds) byFontKeyId.set(fk, entry);
+    for (const fk of entry.fontKeyIds) {
+      byFontKeyId.set(fk, entry);
+      byFontKeyId.set(String(fk), entry);
+    }
     for (const fam of entry.familyAliases) {
       if (!byFamily.has(fam)) byFamily.set(fam, []);
       const list = byFamily.get(fam);
@@ -288,7 +377,10 @@ function createBridgeCore(initialArg, maybeOptions) {
       if (byKey.get(k) === entry) byKey.delete(k);
       if (byKey.get(String(k)) === entry) byKey.delete(String(k));
     }
-    for (const fk of entry.fontKeyIds) if (byFontKeyId.get(fk) === entry) byFontKeyId.delete(fk);
+    for (const fk of entry.fontKeyIds) {
+      if (byFontKeyId.get(fk) === entry) byFontKeyId.delete(fk);
+      if (byFontKeyId.get(String(fk)) === entry) byFontKeyId.delete(String(fk));
+    }
     for (const fam of entry.familyAliases) {
       const list = byFamily.get(fam);
       if (!list) continue;
@@ -296,6 +388,16 @@ function createBridgeCore(initialArg, maybeOptions) {
       if (idx >= 0) list.splice(idx, 1);
       if (list.length === 0) byFamily.delete(fam);
     }
+  }
+
+  function releaseEntryResources(entry) {
+    entry.unitAdvCache.clear();
+    entry.unitKernCache.clear();
+    entry.pxAdvCache.clear();
+    entry.pxKernCache.clear();
+    entry._faceMetaMap.clear();
+    entry._sharedShaper = null;
+    entry.dedicatedShaper = null;
   }
 
   function registerFont(specOrKey, sourceOrOptions, extraOptions = {}) {
@@ -332,40 +434,11 @@ function createBridgeCore(initialArg, maybeOptions) {
       defaultFontSizePx,
     );
 
-    let probeMeta;
-    if (fontBytes) {
-      const probeShaper = dedicatedShaper || primaryShaper || instantiateFreshShaper();
-      if (!probeShaper) {
-        throw new FontShaperBridgeError('registerFont with fontBytes requires options.shaper, options.wasmBytes, options.wasmModule, or options.shaperFactory', 'SHAPER_REQUIRED');
-      }
-      probeMeta = probeShaper.openFont(fontBytes, { faceIndex, fontSizePx: refSize });
-    } else {
-      if (dedicatedShaper.face && dedicatedShaper.face.faceIndex === faceIndex && dedicatedShaper.face.fontSizePx === refSize) {
-        probeMeta = dedicatedShaper.face;
-      } else {
-        if (!isByteSource(spec.fontBytes)) {
-          throw new FontShaperBridgeError('shaper passed to registerFont has a different open face/fontSizePx and fontBytes were not supplied to reopen it', 'FONT_NOT_OPEN');
-        }
-        probeMeta = dedicatedShaper.openFont(fontBytes, { faceIndex, fontSizePx: refSize });
-      }
-      dedicatedShaper = dedicatedShaper;
-    }
-
     let sfntInfo = null;
     let glyphLookup = null;
     if (fontBytes) {
       try { sfntInfo = readSfntFaceInfo(fontBytes, faceIndex); } catch { sfntInfo = null; }
       try { glyphLookup = createSfntGlyphLookup(fontBytes, faceIndex); } catch { glyphLookup = null; }
-    } else if (isByteSource(options.fontBytes)) {
-      // Shared fontBytes with dedicated face handled above via spec.fontBytes.
-    }
-
-    const aliases = new Set();
-    for (const f of splitFontFamilyList(spec.fontFamily)) aliases.add(f);
-    for (const f of splitFontFamilyList(spec.fontFamilyAliases)) aliases.add(f);
-    for (const f of splitFontFamilyList(spec.fallbackFamilyAliases)) aliases.add(f);
-    if (sfntInfo && sfntInfo.familyName) {
-      for (const f of splitFontFamilyList(sfntInfo.familyName)) aliases.add(f);
     }
 
     let fontKey = spec.fontKey;
@@ -374,8 +447,6 @@ function createBridgeCore(initialArg, maybeOptions) {
         fontKey = splitFontFamilyList(spec.fontFamily)[0];
       } else if (sfntInfo && sfntInfo.familyName) {
         fontKey = sfntInfo.familyName.toLowerCase();
-      } else if (dedicatedShaper && dedicatedShaper.face) {
-        fontKey = `font-hash-${probeMeta.fontHash}-face-${faceIndex}`;
       } else {
         fontKey = `font-${entrySeq + 1}`;
       }
@@ -387,6 +458,7 @@ function createBridgeCore(initialArg, maybeOptions) {
       unregisterFromLookupMaps(existing);
       const idx = entries.indexOf(existing);
       if (idx >= 0) entries.splice(idx, 1);
+      releaseEntryResources(existing);
     }
 
     const keys = [fontKey];
@@ -397,6 +469,14 @@ function createBridgeCore(initialArg, maybeOptions) {
       while (byFontKeyId.has(nextAutoFontKeyId)) nextAutoFontKeyId += 1;
       fontKeyIds.push(nextAutoFontKeyId);
       nextAutoFontKeyId += 1;
+    }
+
+    const aliases = new Set();
+    for (const f of splitFontFamilyList(spec.fontFamily)) aliases.add(f);
+    for (const f of splitFontFamilyList(spec.fontFamilyAliases)) aliases.add(f);
+    for (const f of splitFontFamilyList(spec.fallbackFamilyAliases)) aliases.add(f);
+    if (sfntInfo && sfntInfo.familyName) {
+      for (const f of splitFontFamilyList(sfntInfo.familyName)) aliases.add(f);
     }
 
     entrySeq += 1;
@@ -411,22 +491,60 @@ function createBridgeCore(initialArg, maybeOptions) {
       dedicatedShaper,
       faceIndex,
       registeredFontSizePx: refSize,
-      fontHash: probeMeta.fontHash,
-      unitsPerEm: probeMeta.unitsPerEm,
-      ascenderPx: probeMeta.ascenderPx,
-      descenderPx: probeMeta.descenderPx,
-      lineHeightPx: probeMeta.lineHeightPx,
+      fontHash: 0,
+      unitsPerEm: sfntInfo && sfntInfo.unitsPerEm ? sfntInfo.unitsPerEm : 1000,
+      ascenderPx: 0,
+      descenderPx: 0,
+      lineHeightPx: 0,
       sfntInfo,
       glyphLookup,
-      defaultIncludeKerning: spec.includeKerning !== undefined ? Boolean(spec.includeKerning) : undefined,
+      defaultIncludeKerning: spec.includeKerning !== undefined ? Boolean(spec.includeKerning) : (spec.fontKerning === 'none' ? false : undefined),
+      defaultMissingGlyphPolicy: spec.missingGlyphPolicy || null,
       defaultLetterSpacing: spec.letterSpacing !== undefined ? parseLetterSpacing(spec.letterSpacing, refSize) : undefined,
       fallbackFontKeys: Array.isArray(spec.fallbackFonts) ? spec.fallbackFonts : (spec.fallbackFontKeys || null),
       unitAdvCache: new Map(),
       unitKernCache: new Map(),
       pxAdvCache: new Map(),
       pxKernCache: new Map(),
-      _shapersByFaceSize: new Map(),
+      _faceMetaMap: new Map(),
+      _sharedShaper: dedicatedShaper || null,
+      wasmInstanceCount: 0,
     };
+
+    const probeShaper = dedicatedShaper || ensureSharedShaper(entry);
+    if (!probeShaper) {
+      releaseEntryResources(entry);
+      throw new FontShaperBridgeError('registerFont requires options.shaper, options.wasmBytes, options.wasmModule, options.shaperFactory, or a pre-opened FontShaper', 'SHAPER_REQUIRED');
+    }
+    let probeMeta;
+    if (fontBytes) {
+      probeMeta = probeShaper.openFont(fontBytes, { faceIndex, fontSizePx: refSize });
+    } else if (probeShaper.face && probeShaper.face.faceIndex === faceIndex && probeShaper.face.fontSizePx === refSize) {
+      probeMeta = probeShaper.face;
+    } else {
+      releaseEntryResources(entry);
+      throw new FontShaperBridgeError('shaper passed to registerFont has a different open face/fontSizePx and fontBytes were not supplied to reopen it', 'FONT_NOT_OPEN');
+    }
+
+    entry.fontHash = probeMeta.fontHash;
+    entry.unitsPerEm = probeMeta.unitsPerEm;
+    entry.ascenderPx = probeMeta.ascenderPx;
+    entry.descenderPx = probeMeta.descenderPx;
+    entry.lineHeightPx = probeMeta.lineHeightPx;
+    entry._faceMetaMap.set(faceIndex, {
+      faceIndex,
+      unitsPerEm: entry.unitsPerEm,
+      sfntInfo: entry.sfntInfo,
+      glyphLookup: entry.glyphLookup,
+      ascenderUnits: entry.sfntInfo ? entry.sfntInfo.ascenderUnits : null,
+      descenderUnits: entry.sfntInfo ? entry.sfntInfo.descenderUnits : null,
+      lineGapUnits: entry.sfntInfo ? entry.sfntInfo.lineGapUnits : null,
+      probeAscenderPx: probeMeta.ascenderPx,
+      probeDescenderPx: probeMeta.descenderPx,
+      probeLineHeightPx: probeMeta.lineHeightPx,
+      probeFontSizePx: refSize,
+    });
+
     registerInLookupMaps(entry);
     entries.push(entry);
     if (!defaultEntry || spec.makeDefault === true || spec.default === true) defaultEntry = entry;
@@ -442,41 +560,55 @@ function createBridgeCore(initialArg, maybeOptions) {
     };
   }
 
+  function registerFontForSize(key, fontBytes, fontSizePx, opts = {}) {
+    return registerFont(key, fontBytes, { ...opts, fontSizePx });
+  }
+
   function unregisterFont(keyOrSpec) {
     assertAlive();
     let entry = null;
     if (typeof keyOrSpec === 'string' || typeof keyOrSpec === 'number') {
-      entry = byKey.get(keyOrSpec) || byKey.get(String(keyOrSpec)) || byFontKeyId.get(keyOrSpec) || null;
+      entry = byKey.get(keyOrSpec) || byKey.get(String(keyOrSpec)) || byFontKeyId.get(keyOrSpec) || byFontKeyId.get(String(keyOrSpec)) || null;
     } else if (keyOrSpec && typeof keyOrSpec === 'object') {
       if (keyOrSpec.fontKey !== undefined) entry = byKey.get(keyOrSpec.fontKey) || null;
-      else if (keyOrSpec.fontKeyId !== undefined) entry = byFontKeyId.get(keyOrSpec.fontKeyId) || null;
+      else if (keyOrSpec.fontKeyId !== undefined) entry = byFontKeyId.get(keyOrSpec.fontKeyId) || byFontKeyId.get(String(keyOrSpec.fontKeyId)) || null;
     }
     if (!entry) return false;
     unregisterFromLookupMaps(entry);
     const idx = entries.indexOf(entry);
     if (idx >= 0) entries.splice(idx, 1);
-    entry.unitAdvCache.clear();
-    entry.unitKernCache.clear();
-    entry.pxAdvCache.clear();
-    entry.pxKernCache.clear();
-    entry._shapersByFaceSize.clear();
+    releaseEntryResources(entry);
     if (defaultEntry === entry) defaultEntry = entries[0] || null;
     return true;
   }
 
-  function findEntriesForSpec(spec) {
+  function lookupByFontKeyId(fontKeyId) {
+    if (fontKeyId === undefined || fontKeyId === null) return defaultEntry || null;
+    const direct = byFontKeyId.get(fontKeyId) || byFontKeyId.get(String(fontKeyId)) || null;
+    if (direct) return direct;
+    if ((fontKeyId === 0 || fontKeyId === '0') && defaultEntry && !byFontKeyId.has(0) && !byFontKeyId.has('0')) {
+      return defaultEntry;
+    }
+    return null;
+  }
+
+  function findEntriesForSpec(specInput) {
+    const spec = specInput && typeof specInput === 'object' ? specInput : {};
     if (spec.fontKey !== undefined && spec.fontKey !== null) {
       const byK = byKey.get(spec.fontKey) || byKey.get(String(spec.fontKey)) || null;
-      return byK ? [byK] : [];
+      if (byK) return [byK];
+      if (spec.fontKey === 0 || spec.fontKey === '0') return defaultEntry ? [defaultEntry] : [];
+      return [];
     }
     if (spec.fontKeyId !== undefined && spec.fontKeyId !== null) {
-      const byFk = byFontKeyId.get(spec.fontKeyId);
+      const byFk = lookupByFontKeyId(spec.fontKeyId);
       return byFk ? [byFk] : [];
     }
-    if (spec.familyList.length > 0) {
+    const familyList = Array.isArray(spec.familyList) ? spec.familyList : splitFontFamilyList(spec.fontFamily);
+    if (familyList.length > 0) {
       const seen = new Set();
       const out = [];
-      for (const fam of spec.familyList) {
+      for (const fam of familyList) {
         const list = byFamily.get(fam);
         if (list) {
           for (const e of list) {
@@ -493,52 +625,52 @@ function createBridgeCore(initialArg, maybeOptions) {
     const defaults = {
       fontSizePx: defaultFontSizePx,
       includeKerning: defaultIncludeKerning,
+      fontKerning: defaultIncludeKerning ? options.fontKerning : 'none',
       letterSpacing: options.letterSpacing !== undefined ? options.letterSpacing : 0,
       metricsRev: defaultMetricsRev,
       missingGlyphPolicy: defaultMissingGlyphPolicy,
-      ...context,
+      ...(context || {}),
     };
     const raw = { ...(context || {}), ...(fontSpecInput && typeof fontSpecInput === 'object' ? fontSpecInput : (fontSpecInput != null ? { fontFamily: fontSpecInput } : {})) };
     const spec = normalizeFontSpec(raw, defaults);
     return { spec, candidates: findEntriesForSpec(spec) };
   }
 
-  function openShaperAt(entry, faceIndex, fontSizePx) {
-    if (entry.fontBytes) {
-      const dedicated = entry.dedicatedShaper && entry.dedicatedShaper.face
-        && entry.dedicatedShaper.face.faceIndex === faceIndex
-        && entry.dedicatedShaper.face.fontSizePx === fontSizePx
-        && entry.dedicatedShaper.face.fontHash === entry.fontHash
-        ? entry.dedicatedShaper
-        : null;
-      if (dedicated) return dedicated;
+  function ensureSharedShaper(entry) {
+    if (!entry._sharedShaper) {
+      entry._sharedShaper = instantiateFreshShaper();
+      if (entry._sharedShaper) entry.wasmInstanceCount += 1;
+    }
+    return entry._sharedShaper;
+  }
 
-      const poolKey = `${faceIndex}|${fontSizePx}`;
-      let s = entry._shapersByFaceSize.get(poolKey);
-      if (!s) {
-        s = instantiateFreshShaper();
-        if (s) {
-          s.openFont(entry.fontBytes, { faceIndex, fontSizePx });
-          entry._shapersByFaceSize.set(poolKey, s);
-          return s;
-        }
-        s = primaryShaper || dedicatedShaperOrNull(entry);
-        if (!s) throw new FontShaperBridgeError('no FontShaper available for registered font', 'SHAPER_REQUIRED');
-      }
+  function openShaperAt(entry, faceIndex, fontSizePx) {
+    const faceMeta = getFaceMeta(entry, faceIndex);
+    if (!faceMeta) {
+      throw new FontShaperBridgeError(`faceIndex ${faceIndex} is not available for ${entry.fontKey}`, 'FACE_OUT_OF_BOUNDS');
+    }
+
+    const dedicated = entry.dedicatedShaper;
+    if (dedicated && dedicated.face
+      && dedicated.face.faceIndex === faceIndex
+      && (dedicated.face.fontSizePx === fontSizePx || !entry.fontBytes)
+      && (entry.fontBytes === null || dedicated.face.fontHash === entry.fontHash)) {
+      return dedicated;
+    }
+
+    if (entry.fontBytes) {
+      const s = ensureSharedShaper(entry);
+      if (!s) throw new FontShaperBridgeError('no FontShaper available for registered font', 'SHAPER_REQUIRED');
       ensureOpenOn(s, entry, faceIndex, fontSizePx);
       return s;
     }
 
-    const s = entry.dedicatedShaper || primaryShaper;
-    if (!s || !s.face) throw new FontShaperBridgeError(`shaper for ${entry.fontKey} has no open face`, 'FONT_NOT_OPEN');
-    if (s.face.fontHash !== entry.fontHash || s.face.faceIndex !== faceIndex) {
+    const fallbackS = entry.dedicatedShaper || entry._sharedShaper || primaryShaper;
+    if (!fallbackS || !fallbackS.face) throw new FontShaperBridgeError(`shaper for ${entry.fontKey} has no open face`, 'FONT_NOT_OPEN');
+    if (fallbackS.face.faceIndex !== faceIndex) {
       throw new FontShaperBridgeError(`shaper open face changed for ${entry.fontKey} and fontBytes were not supplied`, 'FACE_CHANGED');
     }
-    return s;
-  }
-
-  function dedicatedShaperOrNull(entry) {
-    return entry.dedicatedShaper || null;
+    return fallbackS;
   }
 
   function ensureOpenOn(shaper, entry, faceIndex, fontSizePx) {
@@ -547,7 +679,79 @@ function createBridgeCore(initialArg, maybeOptions) {
     shaper.openFont(entry.fontBytes, { faceIndex, fontSizePx });
   }
 
+  function getFaceMeta(entry, faceIndexInput) {
+    const faceIndex = faceIndexInput !== undefined && faceIndexInput !== null ? Number(faceIndexInput) : entry.faceIndex;
+    if (!Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex > 0xffffffff) return null;
+    if (entry._faceMetaMap.has(faceIndex)) return entry._faceMetaMap.get(faceIndex);
+
+    let meta = null;
+    if (entry.fontBytes) {
+      let sfntInfo = null;
+      let glyphLookup = null;
+      try {
+        const sfntOffset = resolveSfntOffset(entry.fontBytes, faceIndex);
+        if (sfntOffset >= 0) {
+          sfntInfo = readSfntFaceInfo(entry.fontBytes, faceIndex);
+          glyphLookup = createSfntGlyphLookup(entry.fontBytes, faceIndex);
+        }
+      } catch {
+        sfntInfo = null;
+        glyphLookup = null;
+      }
+      if (!sfntInfo) {
+        if (entry._faceMetaMap.size < 64) entry._faceMetaMap.set(faceIndex, null);
+        return null;
+      }
+      meta = {
+        faceIndex,
+        unitsPerEm: sfntInfo.unitsPerEm || entry.unitsPerEm,
+        sfntInfo,
+        glyphLookup,
+        ascenderUnits: sfntInfo.ascenderUnits,
+        descenderUnits: sfntInfo.descenderUnits,
+        lineGapUnits: sfntInfo.lineGapUnits,
+      };
+    } else {
+      if (faceIndex !== entry.faceIndex) {
+        entry._faceMetaMap.set(faceIndex, null);
+        return null;
+      }
+      meta = {
+        faceIndex,
+        unitsPerEm: entry.unitsPerEm,
+        sfntInfo: entry.sfntInfo,
+        glyphLookup: entry.glyphLookup,
+        ascenderUnits: entry.sfntInfo ? entry.sfntInfo.ascenderUnits : null,
+        descenderUnits: entry.sfntInfo ? entry.sfntInfo.descenderUnits : null,
+        lineGapUnits: entry.sfntInfo ? entry.sfntInfo.lineGapUnits : null,
+      };
+    }
+    entry._faceMetaMap.set(faceIndex, meta);
+    return meta;
+  }
+
+  function verticalMetricsPx(entry, faceMeta, fontSizePx) {
+    if (faceMeta && faceMeta.ascenderUnits !== null && faceMeta.ascenderUnits !== undefined) {
+      const upem = faceMeta.unitsPerEm || entry.unitsPerEm || 1;
+      const asc = (faceMeta.ascenderUnits * fontSizePx) / upem;
+      const desc = (faceMeta.descenderUnits * fontSizePx) / upem;
+      const lh = ((faceMeta.ascenderUnits - faceMeta.descenderUnits + faceMeta.lineGapUnits) * fontSizePx) / upem;
+      return { ascPx: asc, descPx: desc, lhPx: lh };
+    }
+    const baseSize = (faceMeta && faceMeta.probeFontSizePx) || entry.registeredFontSizePx || 1;
+    const scale = fontSizePx / baseSize;
+    return {
+      ascPx: (faceMeta && faceMeta.probeAscenderPx !== undefined ? faceMeta.probeAscenderPx : entry.ascenderPx) * scale,
+      descPx: (faceMeta && faceMeta.probeDescenderPx !== undefined ? faceMeta.probeDescenderPx : entry.descenderPx) * scale,
+      lhPx: (faceMeta && faceMeta.probeLineHeightPx !== undefined ? faceMeta.probeLineHeightPx : entry.lineHeightPx) * scale,
+    };
+  }
+
   function advancePxForCp(entry, faceIndex, fontSizePx, cp) {
+    const faceMeta = getFaceMeta(entry, faceIndex);
+    if (!faceMeta) return NaN;
+    const upem = faceMeta.unitsPerEm || entry.unitsPerEm;
+
     const sizeKey = `${faceIndex}|${fontSizePx}`;
     let bySize = entry.pxAdvCache.get(sizeKey);
     if (!bySize) {
@@ -556,14 +760,15 @@ function createBridgeCore(initialArg, maybeOptions) {
     }
     if (bySize.has(cp)) return bySize.get(cp);
 
-    if (entry.unitAdvCache.has(`${faceIndex}|${cp}`)) {
-      const units = entry.unitAdvCache.get(`${faceIndex}|${cp}`);
-      const scaled = scaleUnitsToPx(units, fontSizePx, entry.unitsPerEm);
+    const unitCacheKey = `${faceIndex}|${cp}`;
+    if (entry.unitAdvCache.has(unitCacheKey)) {
+      const units = entry.unitAdvCache.get(unitCacheKey);
+      const scaled = scaleUnitsToPx(units, fontSizePx, upem);
       bySize.set(cp, scaled);
       return scaled;
     }
-    if (entry.unitAdvCache.has(`${faceIndex}|${cp}|linear`)) {
-      const perPx = entry.unitAdvCache.get(`${faceIndex}|${cp}|linear`);
+    if (entry.unitAdvCache.has(`${unitCacheKey}|linear`)) {
+      const perPx = entry.unitAdvCache.get(`${unitCacheKey}|linear`);
       const scaled = Math.fround(perPx * fontSizePx);
       bySize.set(cp, scaled);
       return scaled;
@@ -571,28 +776,33 @@ function createBridgeCore(initialArg, maybeOptions) {
 
     const shaper = openShaperAt(entry, faceIndex, fontSizePx);
     const nativeSize = shaper.face.fontSizePx;
+    const nativeUpem = shaper.face.unitsPerEm || upem;
     const nativeAdv = shaper.getAdvance(cp);
     if (!Number.isFinite(nativeAdv)) {
       bySize.set(cp, NaN);
       return NaN;
     }
-    const units = nativeSize > 0 ? Math.round((nativeAdv * entry.unitsPerEm) / nativeSize) : 0;
-    const isExactUnit = nativeSize > 0 && Math.abs(scaleUnitsToPx(units, nativeSize, entry.unitsPerEm) - nativeAdv) < 1e-4;
+    const units = nativeSize > 0 ? Math.round((nativeAdv * nativeUpem) / nativeSize) : 0;
+    const isExactUnit = nativeSize > 0 && Math.abs(scaleUnitsToPx(units, nativeSize, nativeUpem) - nativeAdv) < 1e-4;
     if (isExactUnit && entry.unitAdvCache.size < MAX_UNIT_CACHE_ENTRIES) {
-      entry.unitAdvCache.set(`${faceIndex}|${cp}`, units);
-    } else {
-      entry.unitAdvCache.set(`${faceIndex}|${cp}|linear`, nativeAdv / (nativeSize || 1));
+      entry.unitAdvCache.set(unitCacheKey, units);
+    } else if (entry.unitAdvCache.size < MAX_UNIT_CACHE_ENTRIES) {
+      entry.unitAdvCache.set(`${unitCacheKey}|linear`, nativeAdv / (nativeSize || 1));
     }
 
     let value;
     if (nativeSize === fontSizePx) value = Math.fround(nativeAdv);
-    else if (isExactUnit) value = scaleUnitsToPx(units, fontSizePx, entry.unitsPerEm);
+    else if (isExactUnit) value = scaleUnitsToPx(units, fontSizePx, upem);
     else value = Math.fround(nativeAdv * (fontSizePx / (nativeSize || 1)));
     bySize.set(cp, value);
     return value;
   }
 
   function kernPxForPair(entry, faceIndex, fontSizePx, left, right) {
+    const faceMeta = getFaceMeta(entry, faceIndex);
+    if (!faceMeta) return 0;
+    const upem = faceMeta.unitsPerEm || entry.unitsPerEm;
+
     const sizeKey = `${faceIndex}|${fontSizePx}`;
     let bySize = entry.pxKernCache.get(sizeKey);
     if (!bySize) {
@@ -607,15 +817,22 @@ function createBridgeCore(initialArg, maybeOptions) {
     if (entry.unitKernCache.has(unitKey)) {
       units = entry.unitKernCache.get(unitKey);
     } else {
-      const shaper = openShaperAt(entry, faceIndex, fontSizePx);
+      let shaper;
+      try {
+        shaper = openShaperAt(entry, faceIndex, fontSizePx);
+      } catch {
+        bySize.set(key, 0);
+        return 0;
+      }
       const nativeSize = shaper.face.fontSizePx;
+      const nativeUpem = shaper.face.unitsPerEm || upem;
       const nativeKern = shaper.getKerning(left, right);
       if (!Number.isFinite(nativeKern)) {
         bySize.set(key, 0);
         return 0;
       }
-      units = nativeSize > 0 ? Math.round((nativeKern * entry.unitsPerEm) / nativeSize) : 0;
-      const isExactUnit = nativeSize > 0 && Math.abs(scaleUnitsToPx(units, nativeSize, entry.unitsPerEm) - nativeKern) < 1e-4;
+      units = nativeSize > 0 ? Math.round((nativeKern * nativeUpem) / nativeSize) : 0;
+      const isExactUnit = nativeSize > 0 && Math.abs(scaleUnitsToPx(units, nativeSize, nativeUpem) - nativeKern) < 1e-4;
       if (entry.unitKernCache.size < MAX_KERN_CACHE_PER_FACE) {
         entry.unitKernCache.set(unitKey, isExactUnit ? units : { linearPx: nativeKern, nativeSize });
       }
@@ -629,15 +846,34 @@ function createBridgeCore(initialArg, maybeOptions) {
     if (typeof units === 'object' && units !== null) {
       value = Math.fround(units.linearPx * (fontSizePx / (units.nativeSize || 1)));
     } else {
-      value = scaleUnitsToPx(units, fontSizePx, entry.unitsPerEm);
+      value = scaleUnitsToPx(units, fontSizePx, upem);
     }
     bySize.set(key, value);
     return value;
   }
 
-  function hasGlyphInEntry(entry, cp) {
-    if (!entry.glyphLookup || typeof entry.glyphLookup.hasGlyph !== 'function') return true;
-    return entry.glyphLookup.hasGlyph(cp);
+  function kernPxForFontKeyId(fontKeyId, left, right, boundSizePx, respectKerningSwitch = true) {
+    const l = normalizeCodePoint(left);
+    const r = normalizeCodePoint(right);
+    if (l < 0 || r < 0) return 0;
+    if (respectKerningSwitch && !defaultIncludeKerning) return 0;
+    const entry = lookupByFontKeyId(fontKeyId);
+    if (!entry) return 0;
+    if (entry.defaultIncludeKerning === false && respectKerningSwitch) return 0;
+    const faceIndex = entry.faceIndex;
+    const sizePx = Number.isFinite(boundSizePx) && boundSizePx >= 0 ? boundSizePx : entry.registeredFontSizePx;
+    try {
+      const k = kernPxForPair(entry, faceIndex, sizePx, l, r);
+      return Number.isFinite(k) ? k : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  function hasGlyphInEntry(entry, cp, faceIndexInput) {
+    const fm = getFaceMeta(entry, faceIndexInput !== undefined ? faceIndexInput : entry.faceIndex);
+    if (!fm || !fm.glyphLookup || typeof fm.glyphLookup.hasGlyph !== 'function') return true;
+    return fm.glyphLookup.hasGlyph(cp);
   }
 
   function resolveFallbackEntry(entry, spec, cp) {
@@ -646,13 +882,15 @@ function createBridgeCore(initialArg, maybeOptions) {
       for (const fk of keys) {
         const list = findEntriesForSpec(normalizeFontSpec(typeof fk === 'object' && fk !== null ? fk : { fontKey: fk }, { fontSizePx: spec.fontSizePx }));
         for (const cand of list) {
-          if (cand !== entry && hasGlyphInEntry(cand, cp)) return cand;
+          if (cand === entry) continue;
+          if (hasGlyphInEntry(cand, cp, cand.faceIndex)) return { entry: cand, faceIndex: cand.faceIndex };
         }
       }
     }
     if (spec.missingGlyphPolicy === 'fallback') {
       for (const cand of entries) {
-        if (cand !== entry && hasGlyphInEntry(cand, cp)) return cand;
+        if (cand === entry) continue;
+        if (hasGlyphInEntry(cand, cp, cand.faceIndex)) return { entry: cand, faceIndex: cand.faceIndex };
       }
     }
     return null;
@@ -692,6 +930,9 @@ function createBridgeCore(initialArg, maybeOptions) {
     if (!Number.isFinite(fontSizePx) || fontSizePx < 0 || !Number.isFinite(letterSpacing)) {
       return missingRunResult(value, 'invalid-font-size-or-letter-spacing', { ...spec, fontSizePx }, entry);
     }
+    if (!getFaceMeta(entry, faceIndex)) {
+      return missingRunResult(value, 'font-not-open', { ...spec, fontSizePx }, entry);
+    }
 
     let probeShaper;
     try {
@@ -712,12 +953,15 @@ function createBridgeCore(initialArg, maybeOptions) {
       codeUnitOffsets.push(i);
     }
 
-    const includeKerning = spec.includeKerning !== undefined ? spec.includeKerning : defaultIncludeKerning;
+    const includeKerning = spec.includeKerningExplicit
+      ? spec.includeKerning
+      : (entry.defaultIncludeKerning !== undefined ? entry.defaultIncludeKerning : defaultIncludeKerning);
+    const policy = spec.missingGlyphPolicy || entry.defaultMissingGlyphPolicy || defaultMissingGlyphPolicy;
     const n = cps.length;
     const advances = new Array(n);
     const baseAdvances = new Array(n);
     const codePoints = new Uint32Array(n);
-    const glyphEntries = new Array(n);
+    const glyphSources = new Array(n);
     let anyMissing = false;
 
     for (let i = 0; i < n; i += 1) {
@@ -726,24 +970,26 @@ function createBridgeCore(initialArg, maybeOptions) {
       if (cp === 0x0a || cp === 0x0d) {
         baseAdvances[i] = 0;
         advances[i] = 0;
-        glyphEntries[i] = entry;
+        glyphSources[i] = { entry, faceIndex };
         continue;
       }
-      let glyphEntry = entry;
-      if (!hasGlyphInEntry(entry, cp)) {
-        const policy = spec.missingGlyphPolicy || defaultMissingGlyphPolicy;
+      let srcEntry = entry;
+      let srcFace = faceIndex;
+      if (!hasGlyphInEntry(entry, cp, faceIndex)) {
         if (policy === 'missing' || policy === 'fail' || policy === 'nan') {
           anyMissing = true;
         } else if (policy === 'fallback') {
-          const fb = resolveFallbackEntry(entry, spec, cp);
-          if (fb) glyphEntry = fb;
+          const fb = resolveFallbackEntry(entry, { ...spec, missingGlyphPolicy: policy, fontSizePx }, cp);
+          if (fb) {
+            srcEntry = fb.entry;
+            srcFace = fb.faceIndex;
+          }
         }
       }
-      glyphEntries[i] = glyphEntry;
-      const fIndex = glyphEntry === entry ? faceIndex : glyphEntry.faceIndex;
+      glyphSources[i] = { entry: srcEntry, faceIndex: srcFace };
       let adv;
       try {
-        adv = advancePxForCp(glyphEntry, fIndex, fontSizePx, cp);
+        adv = advancePxForCp(srcEntry, srcFace, fontSizePx, cp);
       } catch {
         adv = NaN;
       }
@@ -756,8 +1002,10 @@ function createBridgeCore(initialArg, maybeOptions) {
     if (includeKerning) {
       for (let i = 0; i + 1 < n; i += 1) {
         if (cps[i] === 0x0a || cps[i] === 0x0d || cps[i + 1] === 0x0a || cps[i + 1] === 0x0d) continue;
-        if (glyphEntries[i] !== glyphEntries[i + 1]) continue;
-        const k = kernPxForPair(entry, faceIndex, fontSizePx, cps[i], cps[i + 1]);
+        const a = glyphSources[i];
+        const b = glyphSources[i + 1];
+        if (a.entry !== b.entry || a.faceIndex !== b.faceIndex) continue;
+        const k = kernPxForPair(a.entry, a.faceIndex, fontSizePx, cps[i], cps[i + 1]);
         advances[i] = Math.fround(advances[i] + k);
       }
     }
@@ -767,12 +1015,10 @@ function createBridgeCore(initialArg, maybeOptions) {
       advances[i] = Math.fround(advances[i] + letterSpacing);
     }
 
-    const scale = fontSizePx / (entry.unitsPerEm || 1);
-    const metricUnits = entry.sfntInfo;
-    const ascPx = metricUnits ? metricUnits.ascenderUnits * scale : (entry.ascenderPx / (entry.registeredFontSizePx || 1)) * fontSizePx;
-    const descPx = metricUnits ? metricUnits.descenderUnits * scale : (entry.descenderPx / (entry.registeredFontSizePx || 1)) * fontSizePx;
-    const lhPx = metricUnits ? (metricUnits.ascenderUnits - metricUnits.descenderUnits + metricUnits.lineGapUnits) * scale : (entry.lineHeightPx / (entry.registeredFontSizePx || 1)) * fontSizePx;
-    const metricsParts = makeFontMetricsBundleParts(lhPx, ascPx, descPx, spec.lineHeight);
+    const faceMeta = getFaceMeta(entry, faceIndex);
+    const upem = faceMeta ? faceMeta.unitsPerEm : entry.unitsPerEm;
+    const { ascPx, descPx, lhPx } = verticalMetricsPx(entry, faceMeta, fontSizePx);
+    const metricsParts = makeFontMetricsBundleParts(lhPx, ascPx, descPx, spec.lineHeight, fontSizePx);
     const width = sumStepsF32(advances);
     const metricsRev = spec.metricsRev !== undefined ? spec.metricsRev : defaultMetricsRev;
     const fmSummary = {
@@ -808,7 +1054,7 @@ function createBridgeCore(initialArg, maybeOptions) {
       letterSpacing: Math.fround(letterSpacing),
       includeKerning: Boolean(includeKerning),
       fontHash: entry.fontHash,
-      unitsPerEm: entry.unitsPerEm,
+      unitsPerEm: upem,
       metricsRev,
     };
   }
@@ -832,12 +1078,11 @@ function createBridgeCore(initialArg, maybeOptions) {
     if (!candidates.length) return null;
     const entry = candidates[0];
     const targetSize = spec.fontSizeExplicit ? spec.fontSizePx : entry.registeredFontSizePx;
-    const scale = targetSize / (entry.unitsPerEm || 1);
-    const metricUnits = entry.sfntInfo;
-    const ascPx = metricUnits ? metricUnits.ascenderUnits * scale : (entry.ascenderPx / (entry.registeredFontSizePx || 1)) * targetSize;
-    const descPx = metricUnits ? metricUnits.descenderUnits * scale : (entry.descenderPx / (entry.registeredFontSizePx || 1)) * targetSize;
-    const lhPx = metricUnits ? (metricUnits.ascenderUnits - metricUnits.descenderUnits + metricUnits.lineGapUnits) * scale : (entry.lineHeightPx / (entry.registeredFontSizePx || 1)) * targetSize;
-    const parts = makeFontMetricsBundleParts(lhPx, ascPx, descPx, spec.lineHeight);
+    const faceIndex = spec.faceIndex !== undefined ? spec.faceIndex : entry.faceIndex;
+    const faceMeta = getFaceMeta(entry, faceIndex);
+    if (!faceMeta) return null;
+    const { ascPx, descPx, lhPx } = verticalMetricsPx(entry, faceMeta, targetSize);
+    const parts = makeFontMetricsBundleParts(lhPx, ascPx, descPx, spec.lineHeight, targetSize);
     return parts.kernelFontMetrics;
   }
 
@@ -845,9 +1090,9 @@ function createBridgeCore(initialArg, maybeOptions) {
     assertAlive();
     const value = text == null ? '' : String(text);
     const specInput = fontSpecInput && typeof fontSpecInput === 'object' ? { ...fontSpecInput } : (fontSpecInput != null ? { fontFamily: fontSpecInput } : {});
-    if (bundleOptions.letterSpacing !== undefined && specInput.letterSpacing === undefined) specInput.letterSpacing = bundleOptions.letterSpacing;
-    if (bundleOptions.includeKerning !== undefined && specInput.includeKerning === undefined) specInput.includeKerning = bundleOptions.includeKerning;
-    if (bundleOptions.lineHeight !== undefined && specInput.lineHeight === undefined) specInput.lineHeight = bundleOptions.lineHeight;
+    for (const k of ['letterSpacing', 'includeKerning', 'fontKerning', 'lineHeight', 'fontSizePx', 'fontSize', 'faceIndex', 'metricsRev', 'missingGlyphPolicy']) {
+      if (bundleOptions[k] !== undefined && specInput[k] === undefined) specInput[k] = bundleOptions[k];
+    }
 
     const run = measureRun(value, specInput);
     if (!run.ok || !run.fontMetrics) {
@@ -912,30 +1157,29 @@ function createBridgeCore(initialArg, maybeOptions) {
     return bundle;
   }
 
-  function lookupByFontKeyId(fontKeyId) {
-    const direct = byFontKeyId.get(fontKeyId);
-    if (direct) return direct;
-    if ((fontKeyId === 0 || fontKeyId === '0') && defaultEntry && !byFontKeyId.has(0)) {
-      return defaultEntry;
-    }
-    return null;
-  }
-
-  function resolveBaseAdvanceFor(fontKeyId, codePoint, fallbackSizePx) {
+  function resolveBaseAdvanceFor(fontKeyId, codePoint, boundSizePx, policyOverride) {
     const cp = normalizeCodePoint(codePoint);
     if (cp < 0) return undefined;
-    let candidates;
-    if (fontKeyId !== undefined && fontKeyId !== null) {
-      const mapped = lookupByFontKeyId(fontKeyId);
-      candidates = mapped ? [mapped] : [];
-    } else {
-      candidates = defaultEntry ? [defaultEntry] : (entries.length ? [entries[0]] : []);
-    }
-    if (!candidates.length) return undefined;
-    const entry = candidates[0];
-    const sizePx = entry.fontKeyIds.includes(fontKeyId) ? entry.registeredFontSizePx : (fallbackSizePx || entry.registeredFontSizePx);
+    const entry = lookupByFontKeyId(fontKeyId);
+    if (!entry) return undefined;
+    const sizePx = Number.isFinite(boundSizePx) && boundSizePx >= 0 ? boundSizePx : entry.registeredFontSizePx;
+    const faceIndex = entry.faceIndex;
+    const policy = policyOverride || entry.defaultMissingGlyphPolicy || defaultMissingGlyphPolicy;
+
     try {
-      const adv = advancePxForCp(entry, entry.faceIndex, sizePx, cp);
+      if (!hasGlyphInEntry(entry, cp, faceIndex)) {
+        if (policy === 'missing' || policy === 'fail' || policy === 'nan') {
+          return undefined;
+        }
+        if (policy === 'fallback') {
+          const fb = resolveFallbackEntry(entry, { fontSizePx: sizePx, missingGlyphPolicy: policy }, cp);
+          if (fb) {
+            const fbAdv = advancePxForCp(fb.entry, fb.faceIndex, sizePx, cp);
+            return Number.isFinite(fbAdv) ? fbAdv : undefined;
+          }
+        }
+      }
+      const adv = advancePxForCp(entry, faceIndex, sizePx, cp);
       return Number.isFinite(adv) ? adv : undefined;
     } catch {
       return undefined;
@@ -983,13 +1227,7 @@ function createBridgeCore(initialArg, maybeOptions) {
 
   function dispose() {
     if (disposed) return;
-    for (const entry of entries) {
-      entry.unitAdvCache.clear();
-      entry.unitKernCache.clear();
-      entry.pxAdvCache.clear();
-      entry.pxKernCache.clear();
-      entry._shapersByFaceSize.clear();
-    }
+    for (const entry of entries) releaseEntryResources(entry);
     byKey.clear();
     byFontKeyId.clear();
     byFamily.clear();
@@ -1015,6 +1253,7 @@ function createBridgeCore(initialArg, maybeOptions) {
     get entries() { return entries.slice(); },
     get createdInstanceCount() { return createdInstances; },
     registerFont,
+    registerFontForSize,
     unregisterFont,
     measureRun,
     measureRunWithEntry,
@@ -1024,23 +1263,51 @@ function createBridgeCore(initialArg, maybeOptions) {
     findEntriesForSpec,
     lookupByFontKeyId,
     resolveBaseAdvanceFor,
+    kernPxForFontKeyId,
+    getFaceMeta,
     hasGlyphInEntry,
     dispose,
   };
 }
 
-function attachCommonMethods(target, core, opts = {}) {
+function attachCommonMethods(target, core, boundOpts = {}) {
+  const hasBoundSize = Number.isFinite(boundOpts.fontSizePx) && boundOpts.fontSizePx >= 0 && boundOpts._isForFontSizeView === true;
+  const boundSizePx = hasBoundSize ? boundOpts.fontSizePx : undefined;
+
   const defaultFontKeyIdRef = () => {
-    if (target.fontKeyId !== undefined && target._explicitFontKeyId !== undefined) return target._explicitFontKeyId;
-    if (opts.fontKeyId !== undefined) return opts.fontKeyId;
+    if (boundOpts.fontKeyId !== undefined) return boundOpts.fontKeyId;
     return core.defaultFontKeyId;
   };
+  const defaultIncludeKerning = !isKerningDisabled(boundOpts) && !isKerningDisabled(core.options);
 
-  target.measureRun = (text, fontSpec, extra) => core.measureRun(text, fontSpec, extra);
+  Object.defineProperty(target, '_bridgeCore', { value: core, enumerable: false, configurable: true });
+  target._coreOptions = { ...core.options, ...boundOpts };
+
+  target.measureRun = (text, fontSpec, extra) => {
+    const fs = {
+      ...(hasBoundSize ? { fontSizePx: boundSizePx } : {}),
+      ...(fontSpec && typeof fontSpec === 'object' ? fontSpec : (fontSpec != null ? { fontFamily: fontSpec } : {})),
+      ...(extra || {}),
+    };
+    if (boundOpts.missingGlyphPolicy && (!fontSpec || fontSpec.missingGlyphPolicy === undefined) && (!extra || extra.missingGlyphPolicy === undefined)) {
+      fs.missingGlyphPolicy = boundOpts.missingGlyphPolicy;
+    }
+    return core.measureRun(text, fs);
+  };
   target.measureAdvances = target.measureRun;
-  target.buildTextBundle = (text, fontSpec, bundleOptions) => core.buildTextBundle(text, fontSpec, bundleOptions);
-  target.getFontMetrics = (fontSpec) => core.getKernelFontMetrics(fontSpec);
+  target.buildTextBundle = (text, fontSpec, bundleOptions) => {
+    const fs = {
+      ...(hasBoundSize ? { fontSizePx: boundSizePx } : {}),
+      ...(fontSpec && typeof fontSpec === 'object' ? fontSpec : (fontSpec != null ? { fontFamily: fontSpec } : {})),
+    };
+    return core.buildTextBundle(text, fs, bundleOptions || {});
+  };
+  target.getFontMetrics = (fontSpec) => core.getKernelFontMetrics({
+    ...(hasBoundSize ? { fontSizePx: boundSizePx } : {}),
+    ...(fontSpec && typeof fontSpec === 'object' ? fontSpec : (fontSpec != null ? { fontFamily: fontSpec } : {})),
+  });
   target.registerFont = (a, b, c) => core.registerFont(a, b, c);
+  target.registerFontForSize = (key, fontBytes, fontSizePx, opts) => core.registerFontForSize(key, fontBytes, fontSizePx, opts);
   target.unregisterFont = (k) => core.unregisterFont(k);
   target.hasFont = (fontSpec) => core.candidateEntriesForFontSpec(fontSpec).candidates.length > 0;
   target.listFonts = () => core.entries.map((e) => ({
@@ -1055,68 +1322,66 @@ function attachCommonMethods(target, core, opts = {}) {
   target.dispose = () => core.dispose();
 
   Object.defineProperty(target, 'defaultFontKeyId', { get: () => core.defaultFontKeyId, enumerable: true });
-  Object.defineProperty(target, 'fontSizePx', { get: () => core.defaultFontSizePx, enumerable: true });
+  Object.defineProperty(target, 'fontSizePx', { get: () => (hasBoundSize ? boundSizePx : core.defaultFontSizePx), enumerable: true });
+  Object.defineProperty(target, 'wasmInstanceCount', { get: () => core.createdInstanceCount, enumerable: true });
+  Object.defineProperty(target, 'createdInstanceCount', { get: () => core.createdInstanceCount, enumerable: true });
+  Object.defineProperty(target, 'hasKerning', { get: () => defaultIncludeKerning, enumerable: true });
 
   target.resolveBaseAdvance = function resolveBaseAdvance(fontKeyId, codePoint) {
     if (codePoint === undefined) {
-      return core.resolveBaseAdvanceFor(defaultFontKeyIdRef(), fontKeyId, core.defaultFontSizePx);
+      return core.resolveBaseAdvanceFor(defaultFontKeyIdRef(), fontKeyId, boundSizePx, boundOpts.missingGlyphPolicy);
     }
-    return core.resolveBaseAdvanceFor(fontKeyId, codePoint, core.defaultFontSizePx);
+    return core.resolveBaseAdvanceFor(fontKeyId, codePoint, boundSizePx, boundOpts.missingGlyphPolicy);
   };
   target.getCharAdvance = target.resolveBaseAdvance;
   target.getAdvance = (cp) => target.resolveBaseAdvance(defaultFontKeyIdRef(), cp);
 
-  target.getKerning = function getKerning(a, b, c) {
-    let fk = defaultFontKeyIdRef();
-    let left = a;
-    let right = b;
-    if (c !== undefined) {
-      fk = a;
-      left = b;
-      right = c;
-    }
-    const l = normalizeCodePoint(left);
-    const r = normalizeCodePoint(right);
-    if (l < 0 || r < 0) return 0;
-    let entry = null;
-    if (fk !== undefined && fk !== null) {
-      entry = core.lookupByFontKeyId(fk);
-    }
-    if (!entry) {
-      const list = core.findEntriesForSpec({ fontSizePx: core.defaultFontSizePx });
-      if (!list.length) return 0;
-      entry = list[0];
-    }
-    const pair = core.measureRunWithEntry(String.fromCodePoint(l) + String.fromCodePoint(r), {
-      fontSizePx: entry.registeredFontSizePx,
-      fontSizeExplicit: true,
-      faceIndex: entry.faceIndex,
-      letterSpacing: 0,
-      letterSpacingExplicit: true,
-      includeKerning: true,
-      missingGlyphPolicy: 'glyph0',
-    }, entry);
-    if (!pair.ok || pair.count < 2) return 0;
-    return Math.fround(pair.advances[0] - pair.baseAdvances[0]);
+  target.getKernForFont = function getKernForFont(fontKeyId, left, right) {
+    return core.kernPxForFontKeyId(fontKeyId, left, right, boundSizePx, true);
   };
-  target.kern = (left, right, fontKeyId) => target.getKerning(fontKeyId !== undefined ? fontKeyId : defaultFontKeyIdRef(), left, right);
+
+  target.kerningResolver = function kerningResolver(fontKeyId, left, right) {
+    if (!defaultIncludeKerning) return 0;
+    return core.kernPxForFontKeyId(fontKeyId, left, right, boundSizePx, true);
+  };
+
+  target.getKerning = function getKerning(a, b, c) {
+    if (!defaultIncludeKerning) return 0;
+    if (c === undefined) {
+      return core.kernPxForFontKeyId(defaultFontKeyIdRef(), a, b, boundSizePx, true);
+    }
+    return core.kernPxForFontKeyId(a, b, c, boundSizePx, true);
+  };
+
+  target.kern = function kern(a, b, c) {
+    if (!defaultIncludeKerning) return 0;
+    if (c === undefined) {
+      return core.kernPxForFontKeyId(defaultFontKeyIdRef(), a, b, boundSizePx, true);
+    }
+    return core.kernPxForFontKeyId(a, b, c, boundSizePx, true);
+  };
+
   target.advanceOf = function advanceOf(fontKeyId, codePoint, prevCodePoint) {
     const base = target.resolveBaseAdvance(fontKeyId, codePoint);
     if (!Number.isFinite(base)) return undefined;
     if (prevCodePoint !== undefined && prevCodePoint !== null && prevCodePoint !== -1) {
-      return base + target.getKerning(fontKeyId, prevCodePoint, codePoint);
+      const k = core.kernPxForFontKeyId(fontKeyId, prevCodePoint, codePoint, boundSizePx, true);
+      return base + k;
     }
     return base;
   };
 
   target.toAdvanceResolver = (resolverOptions = {}) => ({
+    advancesRef: advancesObject,
     advanceResolver: (fontKeyId, cp) => target.resolveBaseAdvance(fontKeyId, cp),
     advanceResolverArg: 'fontKeyId_cp',
-    advanceProvider: (fontKeyId, cp) => target.resolveBaseAdvance(fontKeyId, cp),
-    kerningResolver: (left, right, fontKeyId) => target.getKerning(fontKeyId !== undefined ? fontKeyId : defaultFontKeyIdRef(), left, right),
-    getAdvance: target.getAdvance,
+    advanceProvider: advancesObject,
+    kerningResolver: function kerningResolver(fontKeyId, left, right) {
+      return target.kerningResolver(fontKeyId, left, right);
+    },
+    getAdvance: (cp) => target.resolveBaseAdvance(defaultFontKeyIdRef(), cp),
     getKerning: target.getKerning,
-    hasKerning: opts.includeKerning !== false,
+    hasKerning: defaultIncludeKerning,
     fontKeyId: resolverOptions.fontKeyId !== undefined ? resolverOptions.fontKeyId : defaultFontKeyIdRef(),
   });
 
@@ -1125,38 +1390,93 @@ function attachCommonMethods(target, core, opts = {}) {
     advanceTable: null,
     advanceResolver: (fk, cp) => target.resolveBaseAdvance(fk, cp),
     advanceResolverArg: 'fontKeyId_cp',
-    kerningResolver: (fk, left, right) => target.getKerning(fk, left, right),
+    kerningResolver: target.kerningResolver,
   });
 
+  // Object view for penRun advancesRef auto-discovery: pen-run.mjs checks `typeof ref === 'object'`
+  // before reading `ref.getKerning`, so expose a non-function advancesRef alongside the callable provider.
+  const advancesObject = {
+    advanceResolverArg: 'fontKeyId_cp',
+    hasKerning: defaultIncludeKerning,
+    usesStaticPrebaked: false,
+    isRuntimeCharCache: true,
+    resolveBaseAdvance: (fk, cp) => target.resolveBaseAdvance(fk, cp),
+    getCharAdvance: (fk, cp) => target.resolveBaseAdvance(fk, cp),
+    getAdvance: (cp) => target.getAdvance(cp),
+    getKerning: function getKerning(fontKeyId, left, right) {
+      return target.kerningResolver(fontKeyId, left, right);
+    },
+    kerningResolver: target.kerningResolver,
+  };
+  target.advancesRef = advancesObject;
+  target.penRef = advancesObject;
+
+  target.forFontSize = (sizePx, viewOptions = {}) => {
+    const px = toFiniteNonNegative(sizePx, NaN);
+    if (!Number.isFinite(px)) throw new RangeError(`forFontSize: fontSizePx must be a non-negative finite number, got ${sizePx}`);
+    const viewOpts = { ...boundOpts, ...viewOptions, fontSizePx: px, _isForFontSizeView: true };
+    const view = function boundFontSizeProvider(arg1, arg2) {
+      if (typeof arg1 === 'number' && typeof arg2 === 'number' && Number.isInteger(arg2) && arg2 >= 0 && arg2 <= 0x10ffff) {
+        return view.resolveBaseAdvance(arg1, arg2);
+      }
+      const text = arg1 == null ? '' : String(arg1);
+      const context = arg2 && typeof arg2 === 'object' ? arg2 : {};
+      return viewWholeText(context, text);
+    };
+    const viewWholeText = (context, text) => {
+      const slot = context.slot && typeof context.slot === 'object' ? context.slot : {};
+      const fontSpec = buildContextFontSpec(context, slot, viewOpts, px);
+      const run = core.measureRun(text, fontSpec);
+      if (!run.ok || !Number.isFinite(run.width) || run.width < 0) return NaN;
+      if (context.intrinsicWidthIsolation === false || slot.intrinsicWidthIsolation === false) return NaN;
+      return run.width;
+    };
+    view.advanceResolverArg = 'fontKeyId_cp';
+    view.advanceResolver = (fk, cp) => view.resolveBaseAdvance(fk, cp);
+    view.advanceProvider = view.advanceResolver;
+    view.providerKind = 'advance-provider';
+    view.usesStaticPrebaked = false;
+    view.isRuntimeCharCache = true;
+    view.advancesIncludeLetterSpacing = false;
+    attachCommonMethods(view, core, viewOpts);
+    view.getGlyph = target.getGlyph || undefined;
+    return view;
+  };
+
   return target;
+}
+
+function buildContextFontSpec(context, slot, opts, defaultSizePx) {
+  return {
+    fontSizePx: pickFirstDefined(context.fontSizePx, context.fontSize, slot.fontSizePx, slot.fontSize, defaultSizePx),
+    fontFamily: pickFirstDefined(context.fontFamily, slot.fontFamily, opts.fontFamily),
+    fontKey: pickFirstDefined(context.fontKey, slot.fontKey),
+    fontKeyId: pickFirstDefined(context.fontKeyId, slot.fontKeyId),
+    faceIndex: pickFirstDefined(context.faceIndex, slot.faceIndex),
+    font: pickFirstDefined(context.font, slot.font),
+    letterSpacing: pickFirstDefined(context.letterSpacing, slot.letterSpacing, opts.letterSpacing, 0),
+    includeKerning: pickFirstDefined(context.includeKerning, slot.includeKerning),
+    fontKerning: pickFirstDefined(context.fontKerning, slot.fontKerning, opts.fontKerning),
+    kerning: pickFirstDefined(context.kerning, slot.kerning),
+    missingGlyphPolicy: context.missingGlyphPolicy || slot.missingGlyphPolicy || opts.missingGlyphPolicy,
+    lineHeight: pickFirstDefined(context.lineHeight, slot.lineHeight, opts.lineHeight),
+    metricsRev: pickFirstDefined(context.metricsRev, slot.metricsRev),
+  };
 }
 
 export function createFontShaperAdvanceProvider(shaperOrOptions, maybeOptions) {
   const core = createBridgeCore(shaperOrOptions, maybeOptions);
   const opts = core.options;
   const defaultLetterSpacing = opts.letterSpacing !== undefined ? opts.letterSpacing : 0;
-  const defaultLineHeight = opts.lineHeight;
 
   const provider = function fontShaperAdvanceProvider(arg1, arg2) {
     if (typeof arg1 === 'number' && typeof arg2 === 'number' && Number.isInteger(arg2) && arg2 >= 0 && arg2 <= 0x10ffff) {
-      return core.resolveBaseAdvanceFor(arg1, arg2, core.defaultFontSizePx);
+      return core.resolveBaseAdvanceFor(arg1, arg2, undefined, opts.missingGlyphPolicy);
     }
     const text = arg1 == null ? '' : String(arg1);
     const context = arg2 && typeof arg2 === 'object' ? arg2 : {};
     const slot = context.slot && typeof context.slot === 'object' ? context.slot : {};
-    const fontSpec = {
-      fontSizePx: pickFirstDefined(context.fontSizePx, context.fontSize, slot.fontSizePx, slot.fontSize),
-      fontFamily: pickFirstDefined(context.fontFamily, slot.fontFamily),
-      fontKey: pickFirstDefined(context.fontKey, slot.fontKey),
-      fontKeyId: pickFirstDefined(context.fontKeyId, slot.fontKeyId),
-      faceIndex: pickFirstDefined(context.faceIndex, slot.faceIndex),
-      font: pickFirstDefined(context.font, slot.font),
-      letterSpacing: pickFirstDefined(context.letterSpacing, slot.letterSpacing, defaultLetterSpacing),
-      includeKerning: pickFirstDefined(context.includeKerning, slot.includeKerning),
-      missingGlyphPolicy: context.missingGlyphPolicy || slot.missingGlyphPolicy,
-      lineHeight: pickFirstDefined(context.lineHeight, slot.lineHeight, defaultLineHeight),
-      metricsRev: pickFirstDefined(context.metricsRev, slot.metricsRev),
-    };
+    const fontSpec = buildContextFontSpec(context, slot, { ...opts, letterSpacing: defaultLetterSpacing }, undefined);
     const run = core.measureRun(text, fontSpec);
     if (!run.ok || !Number.isFinite(run.width) || run.width < 0) return NaN;
     if (context.intrinsicWidthIsolation === false || slot.intrinsicWidthIsolation === false || opts.intrinsicWidthIsolation === false) {
@@ -1166,15 +1486,11 @@ export function createFontShaperAdvanceProvider(shaperOrOptions, maybeOptions) {
   };
 
   provider.advanceResolverArg = 'fontKeyId_cp';
+  provider.advanceResolver = (fontKeyId, cp) => provider.resolveBaseAdvance(fontKeyId, cp);
   provider.providerKind = 'advance-provider';
   provider.usesStaticPrebaked = false;
   provider.isRuntimeCharCache = true;
   provider.advancesIncludeLetterSpacing = false;
-  provider._coreOptions = opts;
-  Object.defineProperty(provider, 'hasKerning', {
-    get: () => opts.includeKerning !== false,
-    enumerable: true,
-  });
 
   attachCommonMethods(provider, core, opts);
 
@@ -1190,33 +1506,74 @@ export function createFontShaperAdvanceProvider(shaperOrOptions, maybeOptions) {
 }
 
 function isEphemeralProviderCandidate(value) {
-  return Boolean(value
-    && (typeof value === 'object' || typeof value === 'function')
-    && typeof value.measureRun === 'function'
-    && typeof value.buildTextBundle === 'function');
+  return isBridgeProvider(value);
 }
 
-function buildEphemeralCoreAndSpec(fontSpecInput, optionsOrShaper, thirdOptions) {
+function hasCoreSourceFields(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  return Boolean(
+    isBridgeProvider(obj.provider)
+    || obj.shaper
+    || obj.fontBytes
+    || obj.wasmBytes
+    || obj.wasmModule
+    || obj.shaperFactory
+    || obj.fonts,
+  );
+}
+
+function buildEphemeralCoreAndSpec(fontSpecInput, optionsOrShaper, thirdOptions, mergeIntoFontSpec) {
   const fontSpec = fontSpecInput && typeof fontSpecInput === 'object'
     ? { ...fontSpecInput }
     : (fontSpecInput != null ? { fontFamily: fontSpecInput } : {});
 
   if (isEphemeralProviderCandidate(optionsOrShaper) || isEphemeralProviderCandidate(fontSpec.provider)) {
-    return { provider: optionsOrShaper || fontSpec.provider, core: null, fontSpec };
+    const plainOpts = optionsOrShaper && typeof optionsOrShaper === 'object' && !isEphemeralProviderCandidate(optionsOrShaper) && !hasCoreSourceFields(optionsOrShaper)
+      ? optionsOrShaper
+      : {};
+    const mergedBundleOpts = { ...plainOpts, ...(thirdOptions && typeof thirdOptions === 'object' ? thirdOptions : {}) };
+    if (mergeIntoFontSpec) {
+      for (const k of ['lineHeight', 'letterSpacing', 'includeKerning', 'fontKerning', 'metricsRev', 'missingGlyphPolicy']) {
+        if (mergedBundleOpts[k] !== undefined && fontSpec[k] === undefined) fontSpec[k] = mergedBundleOpts[k];
+      }
+    }
+    return {
+      provider: isEphemeralProviderCandidate(optionsOrShaper) ? optionsOrShaper : fontSpec.provider,
+      core: null,
+      fontSpec,
+      bundleOptions: mergedBundleOpts,
+    };
   }
 
-  let opts = thirdOptions && typeof thirdOptions === 'object' ? { ...thirdOptions } : {};
+  let bundleOpts = thirdOptions && typeof thirdOptions === 'object' ? { ...thirdOptions } : {};
+  let sourceOpts = {};
+
   if (optionsOrShaper && typeof optionsOrShaper === 'object') {
     if (isShaperLike(optionsOrShaper)) {
-      opts.shaper = optionsOrShaper;
+      sourceOpts.shaper = optionsOrShaper;
+      bundleOpts = { ...(extraAsBundleOptions(optionsOrShaper)), ...bundleOpts };
+    } else if (hasCoreSourceFields(optionsOrShaper)) {
+      sourceOpts = { ...optionsOrShaper };
+      bundleOpts = { ...optionsOrShaper, ...bundleOpts };
     } else {
-      opts = { ...optionsOrShaper, ...opts };
+      // Plain bundle options like { lineHeight: 30 }: treat as measurement/bundle defaults, never as core source.
+      bundleOpts = { ...optionsOrShaper, ...bundleOpts };
     }
   }
 
-  const shaper = opts.shaper || fontSpec.shaper || null;
-  const fontBytes = pickFirstDefined(opts.fontBytes, fontSpec.fontBytes);
-  const coreOptions = { ...opts };
+  if (mergeIntoFontSpec) {
+    for (const k of ['lineHeight', 'letterSpacing', 'includeKerning', 'fontKerning', 'metricsRev', 'missingGlyphPolicy', 'includeInline']) {
+      if (bundleOpts[k] !== undefined && fontSpec[k] === undefined) fontSpec[k] = bundleOpts[k];
+    }
+  }
+
+  if (sourceOpts.provider && isBridgeProvider(sourceOpts.provider)) {
+    return { provider: sourceOpts.provider, core: null, fontSpec, bundleOptions: bundleOpts };
+  }
+
+  const shaper = sourceOpts.shaper || fontSpec.shaper || null;
+  const fontBytes = pickFirstDefined(sourceOpts.fontBytes, fontSpec.fontBytes);
+  const coreOptions = { ...sourceOpts };
   if (shaper) coreOptions.shaper = shaper;
   if (coreOptions.wasmBytes === undefined && fontSpec.wasmBytes !== undefined) coreOptions.wasmBytes = fontSpec.wasmBytes;
   if (coreOptions.wasmModule === undefined && fontSpec.wasmModule !== undefined) coreOptions.wasmModule = fontSpec.wasmModule;
@@ -1227,15 +1584,19 @@ function buildEphemeralCoreAndSpec(fontSpecInput, optionsOrShaper, thirdOptions)
     if (fontSpec.fontFamily !== undefined && coreOptions.fontFamily === undefined) coreOptions.fontFamily = fontSpec.fontFamily;
     if (fontSpec.fontKeyId !== undefined && coreOptions.fontKeyId === undefined) coreOptions.fontKeyId = fontSpec.fontKeyId;
     if (fontSpec.faceIndex !== undefined && coreOptions.faceIndex === undefined) coreOptions.faceIndex = fontSpec.faceIndex;
-  } else if (shaper && shaper.face && opts.fontKey === undefined && fontSpec.fontKey !== undefined) {
+  } else if (shaper && shaper.face && coreOptions.fontKey === undefined && fontSpec.fontKey !== undefined) {
     coreOptions.fontKey = fontSpec.fontKey;
   }
   const core = createBridgeCore(coreOptions);
-  return { provider: null, core, fontSpec };
+  return { provider: null, core, fontSpec, bundleOptions: bundleOpts };
+}
+
+function extraAsBundleOptions(obj) {
+  return obj || {};
 }
 
 export function measureRun(text, fontSpec, optionsOrShaper, extraOptions) {
-  const { provider, core, fontSpec: fs } = buildEphemeralCoreAndSpec(fontSpec, optionsOrShaper, extraOptions);
+  const { provider, core, fontSpec: fs } = buildEphemeralCoreAndSpec(fontSpec, optionsOrShaper, extraOptions, true);
   if (provider) return provider.measureRun(text, fs);
   try {
     return core.measureRun(text, fs);
@@ -1245,10 +1606,10 @@ export function measureRun(text, fontSpec, optionsOrShaper, extraOptions) {
 }
 
 export function buildTextBundleFromShaper(text, fontSpec, optionsOrShaper, extraOptions) {
-  const { provider, core, fontSpec: fs } = buildEphemeralCoreAndSpec(fontSpec, optionsOrShaper, extraOptions);
-  if (provider) return provider.buildTextBundle(text, fs, { ...fs, ...(extraOptions || {}) });
+  const { provider, core, fontSpec: fs, bundleOptions } = buildEphemeralCoreAndSpec(fontSpec, optionsOrShaper, extraOptions, true);
+  if (provider) return provider.buildTextBundle(text, fs, bundleOptions);
   try {
-    return core.buildTextBundle(text, fs, { ...fs, ...(extraOptions || {}) });
+    return core.buildTextBundle(text, fs, bundleOptions);
   } finally {
     core.dispose();
   }
@@ -1256,13 +1617,21 @@ export function buildTextBundleFromShaper(text, fontSpec, optionsOrShaper, extra
 
 export function createFontMetricsResolver(shaperOrOptions, maybeOptions) {
   const core = createBridgeCore(shaperOrOptions, maybeOptions);
-  const resolver = (fontSpec) => core.getKernelFontMetrics(fontSpec);
+  const extraOpts = maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {};
+  const mergeSpec = (fontSpec) => {
+    const fs = fontSpec && typeof fontSpec === 'object' ? { ...fontSpec } : (fontSpec != null ? { fontFamily: fontSpec } : {});
+    for (const k of ['lineHeight', 'fontSizePx', 'fontSize', 'faceIndex', 'letterSpacing']) {
+      if (fs[k] === undefined && extraOpts[k] !== undefined) fs[k] = extraOpts[k];
+    }
+    return fs;
+  };
+  const resolver = (fontSpec) => core.getKernelFontMetrics(mergeSpec(fontSpec));
   resolver.resolve = resolver;
   resolver.toKernelFontMetrics = resolver;
   resolver.registerFont = (a, b, c) => core.registerFont(a, b, c);
   resolver.unregisterFont = (k) => core.unregisterFont(k);
   resolver.summary = (fontSpec) => {
-    const run = core.measureRun('', fontSpec);
+    const run = core.measureRun('', mergeSpec(fontSpec));
     return run.ok ? run.fontMetrics : null;
   };
   resolver.dispose = () => core.dispose();
@@ -1277,6 +1646,9 @@ export function createFontShaperGlyphProvider(shaperOrProvider, options = {}) {
   const glyphTable = opts.glyphTable || opts.atlas || opts.atlasTable || opts.glyphProvider || null;
   const syntheticGlyphUv = opts.syntheticGlyphUv !== false;
   const fkDefault = opts.fontKeyId !== undefined ? opts.fontKeyId : provider.defaultFontKeyId;
+  const kernResolver = typeof provider.kerningResolver === 'function'
+    ? provider.kerningResolver
+    : (fk, l, r) => provider.getKerning(l, r);
 
   return {
     fontKeyId: fkDefault,
@@ -1285,11 +1657,12 @@ export function createFontShaperGlyphProvider(shaperOrProvider, options = {}) {
     advancesIncludeLetterSpacing: false,
     usesStaticPrebaked: false,
     isRuntimeCharCache: true,
+    hasKerning: provider.hasKerning !== undefined ? Boolean(provider.hasKerning) : true,
     getCharAdvance: (fk, cp) => provider.resolveBaseAdvance(fk, cp),
     resolveBaseAdvance: (fk, cp) => provider.resolveBaseAdvance(fk, cp),
     getAdvance: (fkOrCp, maybeCp) => (maybeCp !== undefined ? provider.resolveBaseAdvance(fkOrCp, maybeCp) : provider.getAdvance(fkOrCp)),
-    getKerning: (a, b, c) => provider.getKerning(a, b, c),
-    kern: (l, r, fk) => provider.kern(l, r, fk),
+    getKerning: (left, right, fk) => (fk !== undefined ? kernResolver(fk, left, right) : kernResolver(fkDefault, left, right)),
+    kern: (left, right, fk) => (fk !== undefined ? kernResolver(fk, left, right) : kernResolver(fkDefault, left, right)),
     measureRun: (text, fontSpec) => provider.measureRun(text, fontSpec),
     buildTextBundle: (text, fontSpec) => provider.buildTextBundle(text, fontSpec),
     sizeBucketOf: (fontSizePx) => (glyphTable && typeof glyphTable.sizeBucketOf === 'function' ? glyphTable.sizeBucketOf(fontSizePx) : 0),

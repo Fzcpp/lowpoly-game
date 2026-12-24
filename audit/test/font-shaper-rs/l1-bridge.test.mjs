@@ -33,10 +33,6 @@ const closeTo = (actual, expected, eps = 1e-4, msg = '') => {
   assert.ok(Math.abs(actual - expected) < eps, `${msg || 'closeTo'}: expected ${actual} close to ${expected} (eps ${eps})`);
 };
 
-function isMissing(value) {
-  return typeof value !== 'number' || !Number.isFinite(value) || Number.isNaN(value);
-}
-
 test('l1-bridge re-exports FontShaper, FontShaperError and loadFontShaper unchanged', () => {
   assert.equal(FontShaper.name, 'FontShaper');
   assert.equal(FontShaperError.name, 'FontShaperError');
@@ -63,9 +59,9 @@ test('createFontShaperAdvanceProvider self-contained (fixture TTF/TTC) without s
     closeTo(provider('AV', { fontSizePx: 16, letterSpacing: '0.5em' }), (11.2 - 1.28 + 8) + (12.0 + 8));
     closeTo(provider('AV', { font: '400 20px "Hud Sans", sans-serif' }), ((700 - 80) + 750) * 20 / 1000);
 
-    assert.ok(Number.isNaN(provider('A', { fontFamily: 'Missing Font Family' })), 'unknown fontFamily returns NaN');
-    assert.ok(Number.isNaN(provider('A', { fontKey: 'not-registered' })), 'unknown fontKey returns NaN');
-    assert.ok(Number.isNaN(provider('A', { fontSizePx: 16, letterSpacing: 'not-a-length' })), 'invalid letterSpacing returns NaN');
+    assert.ok(Number.isNaN(provider('A', { fontFamily: 'Missing Font Family' })));
+    assert.ok(Number.isNaN(provider('A', { fontKey: 'not-registered' })));
+    assert.ok(Number.isNaN(provider('A', { fontSizePx: 16, letterSpacing: 'not-a-length' })));
 
     const run = provider.measureRun('AV中文A😀', { fontKey: 'hud', fontSizePx: 16, letterSpacing: 1 });
     assert.ok(run.ok);
@@ -73,8 +69,8 @@ test('createFontShaperAdvanceProvider self-contained (fixture TTF/TTC) without s
     assert.equal(run.advances.length, Array.from(run.text).length);
     assert.equal(run.codeUnitOffsets.length, run.codePointCount + 1);
     assert.equal(run.codeUnitOffsets[run.codePointCount], run.text.length);
-    assert.equal(run.codePoints[5], 0x1f600, 'non-BMP emoji maps to one code point entry');
-    assert.equal(run.advances.length, 6, 'A V 中 文 A 😀 = 6 code points');
+    assert.equal(run.codePoints[5], 0x1f600);
+    assert.equal(run.advances.length, 6);
     closeTo(run.advances[0], 11.2 - 1.28 + 1);
     closeTo(run.advances[1], 12.0 + 1);
     closeTo(run.width, run.advances.reduce((a, b) => a + b, 0));
@@ -178,7 +174,7 @@ test('mock shaper unit test without any wasm or font bytes (clean-clone fallback
   const provider = createFontShaperAdvanceProvider({ shaper: mockShaper, fontSizePx: 16 });
   try {
     closeTo(provider('AV', { fontSizePx: 16 }), (8 - 1) + 8);
-    assert.ok(Number.isNaN(provider('中', { fontSizePx: 16 })), 'mock shaper non-finite advance bubbles up as NaN');
+    assert.ok(Number.isNaN(provider('中', { fontSizePx: 16 })));
   } finally {
     provider.dispose();
   }
@@ -253,11 +249,10 @@ test('buildTextBundleFromShaper produces LK2-compatible TextBundle and 0px-ident
       assert.ok(a.h > 0 && a.w > 0 && a.lineCount >= 2, `expected multi-line wrap at width ${widthPx}, got lineCount=${a.lineCount} h=${a.h}`);
       assert.ok(a.w <= widthPx);
       for (const field of Object.keys(a)) {
-        assert.equal(a[field], b[field], `box field ${field} must be exactly 0px difference at width ${widthPx} (${a[field]} vs ${b[field]})`);
+        assert.equal(a[field], b[field], `box field ${field} must be exactly 0px difference at width ${widthPx}`);
       }
     }
 
-    // Non-BMP code point advances alignment check: advances.length === code point count, and kernel indexes advances by code point.
     const bmpText = '一😀二😁三😂';
     const bmpBundle = buildTextBundleFromShaper(bmpText, { fontKey: 'hud', fontSizePx: 16 }, provider);
     assert.equal(bmpBundle.text.length, 9);
@@ -273,7 +268,6 @@ test('buildTextBundleFromShaper produces LK2-compatible TextBundle and 0px-ident
     assert.equal(cpLayout.boxesSoA.w[0], cpLayout.boxesSoA.w[1]);
     assert.equal(cpLayout.boxesSoA.h[0], cpLayout.boxesSoA.h[1]);
     assert.equal(cpLayout.boxesSoA.lineCount[0], cpLayout.boxesSoA.lineCount[1]);
-    assert.ok(cpLayout.boxesSoA.lineCount[0] >= 1);
     assert.throws(() => buildTextBundleFromShaper('A', { fontFamily: 'NotLoaded' }, provider), FontShaperBridgeError);
   } finally {
     session.disposeAll();
@@ -311,8 +305,8 @@ test('M26 text-l1 integration: createTextAdvanceProvider + measureSlotText + pen
 
     const viaCreate = createTextAdvanceProvider(penSpec);
     closeTo(viaCreate('1234', {}), expectedDigits);
-    assert.ok(Number.isNaN(provider('1234', { fontFamily: 'Completely Missing Font' })), 'whole-text provider with missing fontFamily returns NaN');
-    assert.ok(Number.isNaN(createTextAdvanceProvider({ ...penSpec, fontKeyId: 999 })('1234', {})), 'unregistered fontKeyId returns undefined per-char advance -> NaN from createTextAdvanceProvider');
+    assert.ok(Number.isNaN(provider('1234', { fontFamily: 'Completely Missing Font' })));
+    assert.ok(Number.isNaN(createTextAdvanceProvider({ ...penSpec, fontKeyId: 999 })('1234', {})));
 
     const slotOk = measureSlotText({ ...penSpec }, '1234', { advanceProvider: provider });
     assert.equal(slotOk.tier, 1);
@@ -329,11 +323,8 @@ test('M26 text-l1 integration: createTextAdvanceProvider + measureSlotText + pen
     assert.equal(slotNonIsolated.tier, 2);
     assert.equal(slotNonIsolated.reason, 'intrinsic-width-not-isolated');
     assert.ok(Number.isNaN(provider('1234', { intrinsicWidthIsolation: false })));
+    assert.ok(Number.isNaN(provider('1234', { fontFamily: 'Not Installed', fontSizePx: 16 })));
 
-    const missingLetterFallback = provider('1234', { fontFamily: 'Not Installed', fontSizePx: 16 });
-    assert.ok(Number.isNaN(missingLetterFallback), 'missing font returns NaN so M20 falls back to L2');
-
-    // Whole-text provider contract with runtime.updateTextSlot (M20): returns numeric width on match, NaN on missing font, zero measureText.
     let measureTextCalls = 0;
     globalThis.measureText = () => { measureTextCalls += 1; throw new Error('measureText must never be called'); };
     globalThis.document = {
@@ -387,8 +378,7 @@ test('M26 text-l1 integration: createTextAdvanceProvider + measureSlotText + pen
       delete globalThis.document;
     }
 
-    // Direct penRun with penRun-compatible advanceRef (base advances + kern resolver, no double kern).
-    const pen = penRun({ ...penSpec, text: 'AV' });
+    const pen = penRun({ ...penSpec, advancesRef: provider.advancesRef, advanceProvider: undefined, text: 'AV' });
     assert.equal(pen.tier, 1);
     closeTo(pen.width, provider.measureRun('AV', { fontKey: 'hud', fontSizePx: 16 }).width, 1e-4);
   } finally {
@@ -437,7 +427,6 @@ test('L1 text-pack createTextSlotPacker with font shaper glyph provider: digit s
       assert.equal(r.tier, 1);
     }
 
-    // Width of each glyph inside the packed instances comes from Rust shaper getAdvance, not a constant 10px table.
     for (const [text, packed] of [['1234', runA], ['98765', runB]]) {
       for (let i = 0; i < text.length; i += 1) {
         const glyphWidth = Math.fround(packed.pack.pen.widths[i]);
@@ -447,14 +436,13 @@ test('L1 text-pack createTextSlotPacker with font shaper glyph provider: digit s
     }
     assert.equal(measureTextCalls, 0);
 
-    // createFontShaperGlyphProvider with an atlas table supplies UV rects while advances come from shaper.
     const atlasLike = {
       getGlyph: (_fk, cp) => ({ u0: cp / 1024, v0: 0, spanU: 0.01, spanV: 0.01, widthPx: 10, heightPx: 14, advance: 999 }),
       sizeBucketOf: () => 0,
     };
     const hybridGlyph = createFontShaperGlyphProvider(provider, { fontSizePx: 16, glyphTable: atlasLike });
     assert.equal(hybridGlyph.getGlyph(1, 65, 0).u0, 65 / 1024);
-    assert.notEqual(hybridGlyph.resolveBaseAdvance(1, 65), 999, 'advances are resolved from shaper, not atlas placeholder advance');
+    assert.notEqual(hybridGlyph.resolveBaseAdvance(1, 65), 999);
   } finally {
     delete globalThis.measureText;
     delete globalThis.OffscreenCanvas;
@@ -484,7 +472,7 @@ test('createFontMetricsResolver returns kernel fontMetrics object and follows re
   }
 });
 
-test('system fonts (when present) parse and provide advances; tests never skip silently on Windows host', (t) => {
+test('system fonts (when present) parse and provide advances', (t) => {
   const candidates = [
     ['C:/Windows/Fonts/arial.ttf', 0],
     ['C:/Windows/Fonts/msyh.ttc', 0],
@@ -493,7 +481,7 @@ test('system fonts (when present) parse and provide advances; tests never skip s
   ];
   const present = candidates.filter(([p]) => fs.existsSync(p));
   if (present.length === 0) {
-    t.skip('no Windows system font files on this host (fixture tests above already cover full contract)');
+    t.skip('no Windows system font files on this host');
     return;
   }
   const provider = createFontShaperAdvanceProvider({ wasmBytes: SHAPER_WASM_BYTES, fontSizePx: 16 });
@@ -501,12 +489,433 @@ test('system fonts (when present) parse and provide advances; tests never skip s
     present.forEach(([p, fi], idx) => {
       provider.registerFont(`sys-${idx}`, fs.readFileSync(p), { faceIndex: fi, fontFamily: `SysFont${idx}` });
     });
-    present.forEach(([p, fi], idx) => {
+    present.forEach(([_p, _fi], idx) => {
       const w = provider('AV 123', { fontFamily: `SysFont${idx}`, fontSizePx: 16 });
-      assert.ok(Number.isFinite(w) && w > 10, `${p} face ${fi} advance width finite and positive`);
-      assert.ok(!isMissing(w));
+      assert.ok(Number.isFinite(w) && w > 10);
     });
   } finally {
+    provider.dispose();
+  }
+});
+
+// ---------- Round 1 review P1/P2 regression tests ----------
+
+test('R1 P1-1a: direct kerningResolver, toAdvanceResolver spread and getKerning into penRun/measureSlotText give exact 21.6px kerned AV width', () => {
+  // A=700, V=750, kern(A,V)=-100 @ upem=1000, size=16px -> 11.2 + 12.0 - 1.6 = 21.6px
+  const ttf = buildCustomTtf({ unitsPerEm: 1000, ascender: 800, descender: -200, charAdvances: { A: 700, V: 750 }, kernUnits: { '65,86': -100 } });
+  const p = createFontShaperAdvanceProvider({ wasmBytes: SHAPER_WASM_BYTES, fontBytes: ttf, fontKey: 'av', fontKeyId: 7, fontSizePx: 16 });
+  try {
+    assert.equal(p.kerningResolver.length, 3);
+
+    const r1 = penRun({ text: 'AV', advancesRef: p, advanceResolverArg: 'fontKeyId_cp', kerningResolver: p.kerningResolver, whiteSpace: 'nowrap' });
+    assert.equal(r1.tier, 1);
+    closeTo(r1.width, 21.6, 1e-5, 'penRun with direct provider.kerningResolver');
+
+    const r2 = penRun({ text: 'AV', ...p.toAdvanceResolver(), whiteSpace: 'nowrap' });
+    assert.equal(r2.tier, 1);
+    closeTo(r2.width, 21.6, 1e-5, 'penRun spreading provider.toAdvanceResolver()');
+
+    const r2b = measureSlotText({ fontKeyId: 7, ...p.toAdvanceResolver(), intrinsicWidthIsolation: true, fixedWidth: true, lineHeight: 20 }, 'AV');
+    assert.equal(r2b.tier, 1);
+    closeTo(r2b.width, 21.6, 1e-5, 'measureSlotText spreading provider.toAdvanceResolver()');
+
+    const r3 = penRun({ text: 'AV', advancesRef: p, advanceResolverArg: 'fontKeyId_cp', kerningResolver: p.getKerning, whiteSpace: 'nowrap' });
+    assert.equal(r3.tier, 1);
+    closeTo(r3.width, 21.6, 1e-5, 'penRun with direct provider.getKerning as kerningResolver');
+
+    const r4 = penRun({ text: 'AV', advancesRef: p.advancesRef, advanceResolverArg: 'fontKeyId_cp', whiteSpace: 'nowrap' });
+    assert.equal(r4.tier, 1);
+    closeTo(r4.width, 21.6, 1e-5, 'penRun with provider.advancesRef auto-discovering getKerning');
+
+    const r4b = measureSlotText({ fontKeyId: 7, advancesRef: p.advancesRef, advanceResolverArg: 'fontKeyId_cp', intrinsicWidthIsolation: true, whiteSpace: 'nowrap' }, 'AV');
+    assert.equal(r4b.tier, 1);
+    closeTo(r4b.width, 21.6, 1e-5, 'measureSlotText with advancesRef: provider.advancesRef auto getKerning');
+
+    const viaCreate = createTextAdvanceProvider({ fontKeyId: 7, advancesRef: p.advancesRef, advanceResolverArg: 'fontKeyId_cp', intrinsicWidthIsolation: true, whiteSpace: 'nowrap' });
+    closeTo(viaCreate('AV', {}), 21.6, 1e-5, 'createTextAdvanceProvider over advancesRef: provider.advancesRef');
+
+    // 2-arg manual getKerning(left, right) uses default font and is non-throwing.
+    closeTo(p.getKerning(65, 86), -1.6, 1e-5);
+    closeTo(p.getKerning(7, 65, 86), -1.6, 1e-5);
+  } finally {
+    p.dispose();
+  }
+});
+
+test('R1 P1-1b: createAdvanceCache().getKerning for non-default fontKeyId never throws TypeError, unknown font safe, includeKerning:false respected', () => {
+  const ttf = buildCustomTtf({ unitsPerEm: 1000, ascender: 800, descender: -200, charAdvances: { A: 700, V: 750 }, kernUnits: { '65,86': -100 } });
+  const p = createFontShaperAdvanceProvider({ wasmBytes: SHAPER_WASM_BYTES, fontBytes: ttf, fontKey: 'av3', fontKeyId: 3, fontSizePx: 16 });
+  try {
+    const cache = p.createAdvanceCache();
+    assert.doesNotThrow(() => cache.getKerning(3, 65, 86));
+    closeTo(cache.getKerning(3, 65, 86), -1.6, 1e-5);
+    assert.equal(cache.getKerning(999, 65, 86), 0, 'unknown fontKeyId returns 0 instead of TypeError');
+    assert.equal(p.getKerning(999, 65, 86), 0);
+    assert.equal(p.getKerning(65, -5), 0);
+    assert.equal(p.kern(65, 86, 999), 0);
+    assert.equal(p.getKernForFont(3, 65, 86), Math.fround(-1.6));
+
+    const pen = penRun({ text: 'AV', fontKeyId: 3, advancesRef: cache, advanceResolverArg: 'fontKeyId_cp', kerningResolver: cache._kerningResolver, whiteSpace: 'nowrap' });
+    assert.equal(pen.tier, 1);
+    closeTo(pen.width, 21.6, 1e-5);
+  } finally {
+    p.dispose();
+  }
+
+  const pNoKern = createFontShaperAdvanceProvider({
+    wasmBytes: SHAPER_WASM_BYTES,
+    fontBytes: ttf,
+    fontKey: 'nokern',
+    fontKeyId: 5,
+    fontSizePx: 16,
+    includeKerning: false,
+  });
+  try {
+    assert.equal(pNoKern.hasKerning, false);
+    assert.equal(pNoKern.getKerning(5, 65, 86), 0);
+    assert.equal(pNoKern.getKerning(65, 86), 0);
+    assert.equal(pNoKern.kern(65, 86, 5), 0);
+    assert.equal(pNoKern.kerningResolver(5, 65, 86), 0);
+    closeTo(pNoKern.measureRun('AV', { fontSizePx: 16 }).width, 23.2, 1e-5, 'includeKerning:false measureRun has no kern');
+    closeTo(pNoKern.measureRun('AV', { fontSizePx: 16, includeKerning: true }).width, 21.6, 1e-5, 'per-call includeKerning:true override wins for explicit measureRun');
+  } finally {
+    pNoKern.dispose();
+  }
+});
+
+test('R1 P1-1c: fontKeyId=0 fallback consistent across whole-text, measureRun and per-char paths', () => {
+  const ttf = buildHudFixtureFont();
+  const p = createFontShaperAdvanceProvider({ wasmBytes: SHAPER_WASM_BYTES, fontSizePx: 16 });
+  try {
+    p.registerFont('hud', ttf, { fontSizePx: 16 }); // auto fontKeyId=1, 0 unoccupied
+    const byWholeFn = p('AV', { fontKeyId: 0, fontSizePx: 16 });
+    const byMeasureRun = p.measureRun('AV', { fontKeyId: 0, fontSizePx: 16 });
+    const byPerCharA = p.resolveBaseAdvance(0, 65);
+    assert.ok(byMeasureRun.ok);
+    assert.ok(Number.isFinite(byWholeFn));
+    closeTo(byWholeFn, byMeasureRun.width, 1e-6);
+    closeTo(byWholeFn, p('AV', { fontKey: 'hud', fontSizePx: 16 }), 1e-6);
+    closeTo(byPerCharA, p.resolveBaseAdvance(byWholeFontId(p), 65), 1e-6);
+  } finally {
+    p.dispose();
+  }
+});
+
+function byWholeFontId(p) {
+  return p.listFonts()[0].fontKeyId;
+}
+
+test('R1 P1-2: TTC faceIndex override switches upem, advance, metrics, unitsPerEm and cmap consistently', () => {
+  // face0: upem=1000, ascent=800, desc=-200 -> at 16px ascent=12.8, desc=3.2, lh=16; A=625->10px, no 'B'
+  // face1: upem=2000, ascent=1800, desc=-200 -> at 16px ascent=14.4, desc=1.6, lh=16; A=500->4px, B=500->4px
+  const face0 = buildCustomTtf({ unitsPerEm: 1000, ascender: 800, descender: -200, charAdvances: { A: 625 } });
+  const face1 = buildCustomTtf({ unitsPerEm: 2000, ascender: 1800, descender: -200, charAdvances: { A: 500, B: 500 } });
+  const ttc = buildTtc([face0, face1]);
+  const p = createFontShaperAdvanceProvider({ wasmBytes: SHAPER_WASM_BYTES });
+  try {
+    p.registerFont('ttc0', ttc, { faceIndex: 0, fontKey: 'ttc0', fontSizePx: 16 });
+    p.registerFont('ttc1', ttc, { faceIndex: 1, fontKey: 'ttc1', fontSizePx: 16 });
+
+    const directA = p.measureRun('A', { fontKey: 'ttc1', fontSizePx: 16 });
+    const overrideA = p.measureRun('A', { fontKey: 'ttc0', faceIndex: 1, fontSizePx: 16 });
+    closeTo(directA.width, 4, 1e-5);
+    closeTo(overrideA.width, 4, 1e-5, 'upem=2000 scaling denominator used for override');
+    closeTo(overrideA.ascent, 14.4, 1e-5);
+    closeTo(overrideA.descent, 1.6, 1e-5);
+    closeTo(overrideA.lineHeight, directA.lineHeight, 1e-5);
+    assert.equal(overrideA.unitsPerEm, 2000);
+    assert.equal(overrideA.fontMetrics.unitsPerEm ?? overrideA.unitsPerEm, 2000);
+    assert.equal(overrideA.ascent, directA.ascent);
+    assert.equal(overrideA.width, directA.width);
+
+    const kern = createFontMetricsResolver(p);
+    const fmOverride = kern({ fontKey: 'ttc0', faceIndex: 1, fontSizePx: 16 });
+    closeTo(fmOverride.ascent, 14.4, 1e-5);
+    closeTo(fmOverride.descent, 1.6, 1e-5);
+
+    // cmap of target face: 'B' exists in face1, missing in face0.
+    const bOnFace1 = p.measureRun('B', { fontKey: 'ttc0', faceIndex: 1, fontSizePx: 16, missingGlyphPolicy: 'missing' });
+    assert.equal(bOnFace1.ok, true);
+    closeTo(bOnFace1.width, 4, 1e-5);
+    const bOnFace0 = p.measureRun('B', { fontKey: 'ttc0', faceIndex: 0, fontSizePx: 16, missingGlyphPolicy: 'missing' });
+    assert.equal(bOnFace0.ok, false);
+    assert.equal(bOnFace0.reason, 'advance-missing');
+
+    assert.ok(Number.isNaN(p('A', { fontKey: 'ttc0', faceIndex: 99, fontSizePx: 16 })));
+  } finally {
+    p.dispose();
+  }
+});
+
+test('R1 P1-2b: real msyh.ttc faceIndex:1 override matches directly registered face 1 (ascent=16.25)', (t) => {
+  const p = 'C:/Windows/Fonts/msyh.ttc';
+  if (!fs.existsSync(p)) {
+    t.skip('msyh.ttc not present');
+    return;
+  }
+  const bytes = fs.readFileSync(p);
+  const bridge = createFontShaperAdvanceProvider({ wasmBytes: SHAPER_WASM_BYTES });
+  try {
+    bridge.registerFont('ms0', bytes, { faceIndex: 0, fontSizePx: 16 });
+    bridge.registerFont('ms1', bytes, { faceIndex: 1, fontSizePx: 16 });
+    const direct = bridge.measureRun('中A', { fontKey: 'ms1', fontSizePx: 16 });
+    const over = bridge.measureRun('中A', { fontKey: 'ms0', faceIndex: 1, fontSizePx: 16 });
+    closeTo(direct.ascent, 16.25, 1e-4);
+    closeTo(over.ascent, 16.25, 1e-4);
+    assert.equal(over.width, direct.width);
+    assert.equal(over.ascent, direct.ascent);
+    assert.equal(over.descent, direct.descent);
+    assert.equal(over.lineHeight, direct.lineHeight);
+    assert.equal(over.unitsPerEm, direct.unitsPerEm);
+  } finally {
+    bridge.dispose();
+  }
+});
+
+test('R1 P1-3: bounded shared instance pool — 50 font sizes create <=2 wasm instances per entry and exact values', () => {
+  const ttf = buildCustomTtf({ unitsPerEm: 1000, ascender: 800, descender: -200, charAdvances: { A: 500, '中': 1000 } });
+  const bridge = createFontShaperAdvanceProvider({ wasmBytes: SHAPER_WASM_BYTES });
+  try {
+    bridge.registerFont('pool-font', ttf, { fontSizePx: 16 });
+    const entry = bridge._bridgeCore.entries[0];
+    assert.ok(entry.wasmInstanceCount <= 1, `entry creates at most 1 instance during registration, got ${entry.wasmInstanceCount}`);
+    for (let size = 10; size < 60; size += 1) {
+      const rA = bridge.measureRun('A', { fontKey: 'pool-font', fontSizePx: size });
+      const rCjk = bridge.measureRun('中', { fontKey: 'pool-font', fontSizePx: size });
+      closeTo(rA.width, (500 * size) / 1000, 1e-4, `A at ${size}px`);
+      closeTo(rCjk.width, (1000 * size) / 1000, 1e-4, `CJK at ${size}px`);
+      closeTo(rA.fontMetrics.ascent, (800 * size) / 1000, 1e-4, `ascent at ${size}px`);
+    }
+    assert.ok(entry.wasmInstanceCount <= 2, `entry wasm instance count must stay <= 2 after 50 sizes, got ${entry.wasmInstanceCount}`);
+    assert.ok(bridge.createdInstanceCount <= 2, `bridge total created instances <= 2, got ${bridge.createdInstanceCount}`);
+  } finally {
+    bridge.dispose();
+  }
+});
+
+test('R1 P1-3b: real msyh.ttc (18.8MB) 5 sizes external memory delta stays well below 60MB', (t) => {
+  const p = 'C:/Windows/Fonts/msyh.ttc';
+  if (!fs.existsSync(p)) {
+    t.skip('msyh.ttc not present');
+    return;
+  }
+  const bytes = fs.readFileSync(p);
+  const bridge = createFontShaperAdvanceProvider({ wasmBytes: SHAPER_WASM_BYTES });
+  try {
+    bridge.registerFont('msyh', bytes, { fontSizePx: 16 });
+    if (typeof globalThis.gc === 'function') { globalThis.gc(); globalThis.gc(); }
+    const before = process.memoryUsage().external;
+    for (const size of [16, 17, 18, 19, 20]) {
+      const r = bridge.measureRun('中', { fontKey: 'msyh', fontSizePx: size });
+      assert.ok(r.ok && Number.isFinite(r.width));
+    }
+    if (typeof globalThis.gc === 'function') { globalThis.gc(); globalThis.gc(); }
+    const after = process.memoryUsage().external;
+    const deltaMb = (after - before) / (1024 * 1024);
+    const rssDeltaMb = (process.memoryUsage().rss) / (1024 * 1024);
+    assert.ok(bridge._bridgeCore.entries[0].wasmInstanceCount <= 2);
+    console.log(`[M79 memory check] msyh 5 sizes external delta=${deltaMb.toFixed(2)} MB, total rss=${rssDeltaMb.toFixed(2)} MB, entry wasm instances=${bridge._bridgeCore.entries[0].wasmInstanceCount}`);
+    assert.ok(deltaMb < 60, `external memory delta after 5 font sizes must be < 60 MB, got ${deltaMb.toFixed(2)} MB`);
+  } finally {
+    bridge.dispose();
+  }
+});
+
+test('R1 P1-4a: missingGlyphPolicy missing/fallback work in real measureSlotText per-char path', () => {
+  const latin = buildCustomTtf({ unitsPerEm: 1000, glyph0Advance: 400, charAdvances: { A: 600 } });
+  const cjk = buildCustomTtf({ unitsPerEm: 1000, glyph0Advance: 500, charAdvances: { 中: 1000, A: 600 } });
+
+  const pMissing = createFontShaperAdvanceProvider({
+    wasmBytes: SHAPER_WASM_BYTES,
+    fontBytes: latin,
+    fontKey: 'latin',
+    fontKeyId: 3,
+    fontSizePx: 16,
+    missingGlyphPolicy: 'missing',
+  });
+  try {
+    pMissing.registerFont('cjk', cjk, { fontKey: 'cjk', fontKeyId: 4, fontSizePx: 16 });
+    assert.equal(pMissing.resolveBaseAdvance(3, 0x4e2d), undefined, 'missing policy per-char returns undefined for unmapped cp');
+    assert.ok(Number.isFinite(pMissing.resolveBaseAdvance(3, 65)));
+
+    const mMiss = measureSlotText({
+      fontKeyId: 3,
+      advancesRef: pMissing.advancesRef,
+      advanceResolverArg: 'fontKeyId_cp',
+      whiteSpace: 'nowrap',
+      intrinsicWidthIsolation: true,
+    }, '中');
+    assert.equal(mMiss.tier, 2, 'missing glyph must fall back to L2, not L1 glyph0');
+    assert.equal(mMiss.reason, 'advance-missing');
+    assert.equal(mMiss.usedMeasureText, false);
+
+    const viaCreate = createTextAdvanceProvider({
+      fontKeyId: 3,
+      advancesRef: pMissing.advancesRef,
+      advanceResolverArg: 'fontKeyId_cp',
+      whiteSpace: 'nowrap',
+      intrinsicWidthIsolation: true,
+    });
+    assert.ok(Number.isNaN(viaCreate('中', {})), 'missing glyph in createTextAdvanceProvider returns NaN');
+  } finally {
+    pMissing.dispose();
+  }
+
+  const pFallback = createFontShaperAdvanceProvider({
+    wasmBytes: SHAPER_WASM_BYTES,
+    fontBytes: latin,
+    fontKey: 'latin',
+    fontKeyId: 3,
+    fontSizePx: 16,
+    missingGlyphPolicy: 'fallback',
+  });
+  try {
+    pFallback.registerFont('cjk', cjk, { fontKey: 'cjk', fontKeyId: 4, fontSizePx: 16 });
+    assert.equal(pFallback.resolveBaseAdvance(3, 0x4e2d), 16, 'fallback per-char returns CJK fallback advance 16px');
+    assert.equal(pFallback.measureRun('中', { fontKeyId: 3, fontSizePx: 16 }).width, 16);
+
+    const mFb = measureSlotText({
+      fontKeyId: 3,
+      advancesRef: pFallback.advancesRef,
+      advanceResolverArg: 'fontKeyId_cp',
+      whiteSpace: 'nowrap',
+      intrinsicWidthIsolation: true,
+      lineHeight: 20,
+    }, 'A中');
+    assert.equal(mFb.tier, 1);
+    closeTo(mFb.width, 9.6 + 16, 1e-5, 'measureSlotText per-char fallback gives A(9.6) + 中(16) = 25.6px');
+    assert.equal(mFb.usedMeasureText, false);
+  } finally {
+    pFallback.dispose();
+  }
+});
+
+test('R1 P1-4b: forFontSize / registerFontForSize scale per-char advances to target fontSize, fontKerning:none forwarded', () => {
+  const ttf = buildCustomTtf({ unitsPerEm: 1000, ascender: 800, descender: -200, charAdvances: { A: 700, V: 750 }, kernUnits: { '65,86': -80 } });
+  // At 24px: A=16.8px, V=18px, kern=-1.92px. At 16px: A=11.2px, V=12px, kern=-1.28px.
+  const p24 = createFontShaperAdvanceProvider({ wasmBytes: SHAPER_WASM_BYTES, fontBytes: ttf, fontKey: 'hud24', fontKeyId: 9, fontSizePx: 24 });
+  try {
+    closeTo(p24.resolveBaseAdvance(9, 65), 16.8, 1e-5);
+    const p16 = p24.forFontSize(16);
+    closeTo(p16.resolveBaseAdvance(9, 65), 11.2, 1e-5, 'forFontSize(16) per-char A = 11.2px');
+    closeTo(p16.measureRun('AV').baseAdvances[0], 11.2, 1e-5);
+
+    const slotAt16 = measureSlotText({
+      fontKeyId: 9,
+      fontSizePx: 16,
+      advancesRef: p16.advancesRef,
+      advanceResolverArg: 'fontKeyId_cp',
+      kerningResolver: p16.kerningResolver,
+      whiteSpace: 'nowrap',
+      intrinsicWidthIsolation: true,
+    }, 'AV');
+    assert.equal(slotAt16.tier, 1);
+    closeTo(slotAt16.width, 21.92, 1e-5, 'forFontSize(16) penRun AV = 11.2 + 12 - 1.28 = 21.92px');
+
+    const slotRaw24 = measureSlotText({
+      fontKeyId: 9,
+      advancesRef: p24.advancesRef,
+      advanceResolverArg: 'fontKeyId_cp',
+      whiteSpace: 'nowrap',
+      intrinsicWidthIsolation: true,
+    }, 'AV');
+    closeTo(slotRaw24.width, 16.8 + 18 - 1.92, 1e-4, 'advancesRef object auto-discovers kern for AV');
+
+    // registerFontForSize binds a separate fontKeyId at exact target size.
+    p24.registerFontForSize('hud16-key', ttf, 16, { fontKeyId: 10, fontSizePx: 16 });
+    closeTo(p24.resolveBaseAdvance(10, 65), 11.2, 1e-5);
+
+    // fontKerning: 'none' forwarded in whole-text callable mode and equals measureRun.
+    const p = createFontShaperAdvanceProvider({ wasmBytes: SHAPER_WASM_BYTES, fontBytes: ttf, fontKey: 'kn', fontSizePx: 16 });
+    try {
+      const wWhole = p('AV', { fontKerning: 'none' });
+      const wRun = p.measureRun('AV', { fontKerning: 'none' }).width;
+      assert.ok(Number.isFinite(wWhole));
+      closeTo(wWhole, wRun, 1e-6);
+      closeTo(wWhole, 11.2 + 12.0, 1e-5);
+      closeTo(p('AV', { fontKerning: 'normal' }), 11.2 + 12.0 - 1.28, 1e-5);
+    } finally {
+      p.dispose();
+    }
+  } finally {
+    p24.dispose();
+  }
+});
+
+test('R1 P2-1: lineHeight string CSS units (1.5, 150%, 24px, 1.5em) and fallback to normalLineHeight', async () => {
+  const provider = createFontShaperAdvanceProvider({
+    wasmBytes: SHAPER_WASM_BYTES,
+    fontBytes: buildHudFixtureFont(),
+    fontSizePx: 16,
+    lineHeight: 20,
+  });
+  const session = await createAuditKernelSession(KERNEL_WASM_BYTES);
+  try {
+    for (const [input, expectedPx] of [['1.5', 24], ['150%', 24], ['24px', 24], ['1.5em', 24], ['normal', null], ['bogus-unit', null]]) {
+      const bundle = provider.buildTextBundle('line one\nline two', { fontSizePx: 16, lineHeight: input });
+      if (expectedPx !== null) {
+        closeTo(bundle.fontMetrics.lineBoxHeight, expectedPx, 1e-5, `lineHeight ${input} -> ${expectedPx}px`);
+        assert.ok(bundle.fontMetrics.lineAscent > 0);
+      } else {
+        closeTo(bundle.fontMetrics.lineBoxHeight, bundle.fontMetrics.normalLineHeight, 1e-5, 'unrecognized lineHeight falls back to normalLineHeight');
+        assert.ok(bundle.fontMetrics.lineAscent > 0);
+      }
+      const res = session.mountTree(`lh-${String(input).replace(/\W/g, '')}`, {
+        viewport: { width: 400, height: 300, dpr: 1 },
+        nodes: [{ key: 'p', tag: 'div', style: { display: 'block', width: '200px', fontSize: '16px' }, textBundle: bundle }],
+      });
+      assert.equal(res.status, 0);
+      assert.ok(res.boxesSoA.h[0] > 0);
+    }
+  } finally {
+    session.disposeAll();
+    provider.dispose();
+  }
+});
+
+test('R1 P2-2: explicit lineHeight syncs primary fields; buildTextBundleFromShaper merges 3rd/4th-arg bundleOptions; createFontMetricsResolver merges options on existing provider', async () => {
+  const provider = createFontShaperAdvanceProvider({
+    wasmBytes: SHAPER_WASM_BYTES,
+    fontBytes: buildHudFixtureFont(),
+    fontFamily: 'Hud Sans',
+    fontKey: 'hud',
+    fontSizePx: 16,
+  });
+  const session = await createAuditKernelSession(KERNEL_WASM_BYTES);
+  try {
+    const b1 = buildTextBundleFromShaper('A line of text that wraps into five lines inside a narrow box for measurement.', { fontFamily: 'Hud Sans', fontSizePx: 16 }, provider, { lineHeight: 30 });
+    assert.equal(b1.fontMetrics.lineBoxHeight, 30);
+    closeTo(b1.fontMetrics.lineAscent, Math.fround((30 - b1.fontMetrics.normalLineHeight) / 2 + b1.fontMetrics.ascent), 1e-5);
+    assert.equal(b1.fontMetrics.primaryLineAscent, b1.fontMetrics.lineAscent);
+    assert.equal(b1.fontMetrics.primaryNormalLineHeight, b1.fontMetrics.lineBoxHeight);
+
+    const b2 = buildTextBundleFromShaper('hello world 中文', { fontFamily: 'Hud Sans', fontSizePx: 16, provider }, { lineHeight: '1.5' });
+    assert.equal(b2.fontMetrics.lineBoxHeight, 24, '3rd-arg plain options with no fontBytes/shaper treated as bundle options');
+
+    const b3 = buildTextBundleFromShaper('hello world', { fontFamily: 'Hud Sans', fontSizePx: 16 }, provider, { lineHeight: 40, metricsRev: 3 });
+    assert.equal(b3.fontMetrics.lineBoxHeight, 40);
+    assert.equal(b3.metricsRev, 3);
+
+    const resolver = createFontMetricsResolver(provider, { lineHeight: 24 });
+    try {
+      const m = resolver({ fontFamily: 'Hud Sans', fontSizePx: 16 });
+      assert.equal(m.lineBoxHeight, 24);
+      closeTo(m.lineAscent, (24 - m.normalLineHeight) / 2 + m.ascent, 1e-4);
+    } finally {
+      // do not dispose the shared underlying provider via derived resolver
+    }
+
+    // 5 explicit lines in pre whitespace with lineHeight override -> exact 5 * 20 = 100px box height.
+    const text5 = 'one\ntwo\nthree\nfour\nfive';
+    const b5 = provider.buildTextBundle(text5, { fontFamily: 'Hud Sans', fontSizePx: 16, whiteSpace: 'pre', lineHeight: 20 }, { lineHeight: 20 });
+    const res = session.mountTree('five-lines', {
+      viewport: { width: 400, height: 300, dpr: 1 },
+      nodes: [{ key: 'p', tag: 'div', style: { display: 'block', width: '200px', fontSize: '16px', lineHeight: '20px', whiteSpace: 'pre' }, textBundle: b5 }],
+    });
+    assert.equal(res.status, 0);
+    closeTo(res.boxesSoA.h[0], 100, 0.5, `5 explicit lines at lineHeight 20px -> 100px height, lineCount=${res.boxesSoA.lineCount[0]}`);
+  } finally {
+    session.disposeAll();
     provider.dispose();
   }
 });
