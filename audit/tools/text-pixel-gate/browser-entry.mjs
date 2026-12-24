@@ -1,4 +1,4 @@
-import { TextBatchRenderer, TEXT_ATTRIBUTES } from '/prototypes/text-batch/renderer.mjs';
+import { TEXT_ATTRIBUTES } from '/prototypes/text-batch/renderer.mjs';
 import { createTextSlotPacker } from '/src/text-pack/l1-text-slot.mjs';
 import { GlyphAtlasTable } from '/src/text-pack/glyph-atlas-index.mjs';
 import { loadFontShaper } from '/src/font-shaper-rs/index.mjs';
@@ -894,6 +894,7 @@ function mountL1Cold(sceneId, phase) {
       text: e.text,
       count: e.packer._lastCount,
       tier: e.packer._lastStatus.tier,
+      needsLayout: e.packer._lastStatus.needsLayout,
       reason: e.packer._lastStatus.reason,
       groupId: e.group.groupId,
       atlasPage: e.group.atlasPage,
@@ -904,6 +905,8 @@ function mountL1Cold(sceneId, phase) {
 function updateL1SlotsTo(texts, options = {}) {
   const results = [];
   const dirtyRangesList = [];
+  const tierCounts = { tier1: 0, tier2: 0, tier3: 0 };
+  let needsLayoutCount = 0;
   for (let i = 0; i < state.l1Slots.length; i += 1) {
     const entry = state.l1Slots[i];
     const opts = options.perturbX !== undefined ? { x: entry.spec.x + options.perturbX } : {};
@@ -911,22 +914,34 @@ function updateL1SlotsTo(texts, options = {}) {
     entry.text = texts[i];
     syncPoolAtlasPages(entry);
     dirtyRangesList.push(res.dirtyByteRanges.length ? res.dirtyByteRanges : res.dirtyRanges);
+    if (res.tier === 1) tierCounts.tier1 += 1;
+    else if (res.tier === 2) tierCounts.tier2 += 1;
+    else if (res.tier === 3) tierCounts.tier3 += 1;
+    if (res.needsLayout) needsLayoutCount += 1;
     results.push({
       slotId: entry.spec.id,
+      text: texts[i],
       changed: res.changed,
       tier: res.tier,
+      needsLayout: res.needsLayout,
       reason: res.reason,
       count: res.count,
       kernelSteps: res.kernelSteps,
       measureTextCalls: res.measureTextCalls,
       byteLength: res.byteLength,
       overflow: res.overflow,
+      admittedAsPureL1: res.tier === 1 && res.needsLayout === false,
     });
   }
   const upload = uploadByteRangesToL1Vbo(dirtyRangesList);
   const frame = renderL1Webgl();
+  const allPureL1Admitted = results.every((r) => r.tier === 1 && r.needsLayout === false);
   return {
     results,
+    tierCounts,
+    needsLayoutCount,
+    allPureL1Admitted,
+    pureL1SlotsPass: results.length > 0 && allPureL1Admitted && results.every((r) => r.kernelSteps === 0 && r.measureTextCalls === 0),
     upload,
     drawCallsTotal: frame.drawCalls,
     drawArraysInstanced: frame.glDelta.drawArraysInstanced,

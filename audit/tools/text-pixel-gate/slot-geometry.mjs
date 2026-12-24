@@ -15,9 +15,9 @@ export const SCENE_DEFINITIONS = Object.freeze([
   }),
   Object.freeze({
     id: 'mixed-cn-en-label',
-    title: '中英文混排标签（经典卡组 · 圣水消耗）',
-    initial: Object.freeze(['经典卡组 · 圣水消耗', '卡组等级 11']),
-    target: Object.freeze(['经典卡组 · 圣水回复', '卡组等级 12']),
+    title: '中英文混排标签（经典卡组 圣水消耗 → 经典卡组 Elixir 圣水回复）',
+    initial: Object.freeze(['经典卡组 圣水消耗', '经典卡组 Elixir 11']),
+    target: Object.freeze(['经典卡组 圣水回复', '经典卡组 Elixir 12']),
     slots: Object.freeze([
       Object.freeze({ id: 'labelMain', textAlign: 'left', x: 40, y: 120, width: 560, height: 40, fontPx: 24, fontWeight: 400, lineHeight: 32, color: '#1f2a44', font: 'noto-regular' }),
       Object.freeze({ id: 'labelSub', textAlign: 'left', x: 40, y: 176, width: 360, height: 34, fontPx: 22, fontWeight: 700, lineHeight: 30, color: '#17365d', font: 'noto-bold' }),
@@ -442,6 +442,30 @@ export function evaluateTextPixelGateResult(evaled, options = {}) {
 function countTextRects(evaled) {
   if (!evaled.inkDetail || !Array.isArray(evaled.inkDetail.samples)) return 0;
   return evaled.inkDetail.samples.length;
+}
+
+export function summarizeSlotAdmission(updateInfo) {
+  const raw = updateInfo && (Array.isArray(updateInfo.slots) ? updateInfo.slots : (Array.isArray(updateInfo.results) ? updateInfo.results : []));
+  const slots = raw;
+  const tierCounts = { tier1: 0, tier2: 0, tier3: 0 };
+  let needsLayoutCount = 0;
+  let pureL1AdmittedCount = 0;
+  for (const s of slots) {
+    if (s.tier === 1) tierCounts.tier1 += 1;
+    else if (s.tier === 2) tierCounts.tier2 += 1;
+    else if (s.tier === 3) tierCounts.tier3 += 1;
+    if (s.needsLayout === true) needsLayoutCount += 1;
+    if (s.tier === 1 && s.needsLayout === false) pureL1AdmittedCount += 1;
+  }
+  const allPureL1Admitted = slots.length > 0 && pureL1AdmittedCount === slots.length && needsLayoutCount === 0;
+  return {
+    slotCount: slots.length,
+    tierCounts,
+    needsLayoutCount,
+    pureL1AdmittedCount,
+    allPureL1Admitted,
+    pureL1AdmissionPass: allPureL1Admitted,
+  };
 }
 
 export function summarizeGateMetrics(evaled, gateCheck, extra = {}) {

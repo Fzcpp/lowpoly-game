@@ -20,7 +20,7 @@ import {
   resolveThresholds,
 } from '../golden-compare/compare-metrics.mjs';
 import { computeIrVsOld } from '../pixel-gates/metrics.mjs';
-import { evaluateTextPixelGateResult, summarizeGateMetrics } from './slot-geometry.mjs';
+import { evaluateTextPixelGateResult, summarizeGateMetrics, summarizeSlotAdmission } from './slot-geometry.mjs';
 import { SCENE_DEFINITIONS, STAGE_SIZE } from './slot-geometry.mjs';
 
 export function resolveRunnerDependencies(auditRoot) {
@@ -228,7 +228,7 @@ export async function runLocalBrowser(options = {}) {
     },
     method: {
       armA: 'Chrome native DOM text rendered with FontFace loading the exact extracted Noto Sans CJK SC OTF bytes; textRects/lines/baseline collected using official golden.mjs algorithms; converted to device-pixel coords (x*dpr) for official computeInkShift/computeInkMass/computePaintBlob/evaluateGolden.',
-      armB: 'Prebaked offscreen Canvas white glyph masks at exact device pixel grid (fillText of the same FontFace font, rasterScale=dpr, integer-pixel crop UVs, NEAREST 1:1 sampling), advances & kerning from M72 FontShaper wasm on the exact same extracted OTF bytes, layout/packing via src/text-pack/l1-text-slot.mjs (L1TextSlotPacker -> 128B TexInstance), drawn by M58 WebGL2 TextBatchRenderer (drawArraysInstanced). L1 updates only call packer.update + bufferSubData of dirty byte ranges.',
+      armB: 'Prebaked offscreen Canvas white glyph masks at exact device pixel grid (fillText of the same FontFace font at fontPx*dpr device-px size on identity transform, integer-pixel crop UVs, NEAREST 1:1 sampling), advances & kerning from M72 FontShaper wasm on the exact same extracted OTF bytes, packing via src/text-pack/l1-text-slot.mjs (L1TextSlotPacker -> 128B TexInstance), drawn by inline instanced-batch helper renderL1Webgl() that reuses M58 TextBatchRenderer shader/attribute layout and instrumentWebGl counters (gl.drawArraysInstanced). L1 updates only call packer.update + bufferSubData of dirty byte ranges.',
       comparisonsPerScenario: [
         'initialL1_vs_chromeInitial (cold L1 initial vs Chrome initial DOM)',
         'l1Updated_vs_chromeUpdated (L1 text update vs Chrome DOM updated to target)',
@@ -416,11 +416,37 @@ export async function runLocalBrowser(options = {}) {
           const irVsOldL1UpdateVsColdTarget = computeIrVsOld(l1UpdatedTargetPng, coldTargetL1Png, { maxSamples: 16 });
           const irVsOldColdInitVsColdTargetSameInit = computeIrVsOld(coldInitialL1Png, coldInitialL1Png, { maxSamples: 16 });
 
+          const compactGoldenDeviceNodes = (g) => ({
+            coordinateSpace: g.coordinateSpace,
+            nodes: g.nodes.map((n) => ({
+              path: n.path,
+              textRects: (n.textRects || []).map((r) => r.slice()),
+              lines: (n.lines || []).map((l) => ({ text: l.text, x: l.x, width: l.width, baseline: l.baseline })),
+              style: { fontSize: n.style.fontSize, opacity: n.style.opacity },
+            })),
+          });
+          const admission = summarizeSlotAdmission(updateInfo);
+          const scenarioPureL1Pass = admission.allPureL1Admitted
+            && Boolean(updateInfo.pureL1SlotsPass)
+            && comparisons.initialL1VsChromeInitial.summary.pass
+            && comparisons.l1UpdatedVsChromeUpdated.summary.pass
+            && comparisons.coldTargetVsChromeUpdated.summary.pass;
+
           scenarios[sc.id] = {
             id: sc.id,
             title: sc.title,
             initialTexts: sc.initial,
             targetTexts: sc.target,
+            pureL1Pass: scenarioPureL1Pass,
+            pureL1Admission: {
+              ...admission,
+              allSlotsTier1AndNoNeedsLayout: admission.allPureL1Admitted,
+              pureL1SlotsPass: updateInfo.pureL1SlotsPass,
+            },
+            goldenDeviceTables: {
+              initial: compactGoldenDeviceNodes(domInitMeta.goldenDevice),
+              target: compactGoldenDeviceNodes(domTargetMeta.goldenDevice),
+            },
             textRectsCounts: {
               chromeInitial: domInitMeta.goldenDevice.nodes.reduce((a, n) => a + n.textRects.length, 0),
               chromeTarget: domTargetMeta.goldenDevice.nodes.reduce((a, n) => a + n.textRects.length, 0),
@@ -434,6 +460,10 @@ export async function runLocalBrowser(options = {}) {
               bufferSubDataCallsForPack: updateInfo.upload.bufferSubDataCalls,
               bytesUploadedForPack: updateInfo.upload.bytesUploaded,
               kernelStepsTotal: updateInfo.kernelStepsTotal,
+              tierCounts: updateInfo.tierCounts,
+              needsLayoutCount: updateInfo.needsLayoutCount,
+              allPureL1Admitted: updateInfo.allPureL1Admitted,
+              pureL1SlotsPass: updateInfo.pureL1SlotsPass,
               slots: updateInfo.results,
             },
             coldTargetMountInfo: {
@@ -462,6 +492,9 @@ export async function runLocalBrowser(options = {}) {
             l1Updated: savePng(`screenshots/${dprLabel}-${sc.id}-l1-updated.png`, l1UpdatedTargetPng.width, l1UpdatedTargetPng.height, l1UpdatedTargetPng.data),
             diff: savePng(`screenshots/${dprLabel}-${sc.id}-diff.png`, chromeTargetPng.width, chromeTargetPng.height, buildDiffHighlightPng(chromeTargetPng.width, chromeTargetPng.height, l1UpdatedTargetPng.data, chromeTargetPng.data)),
           };
+          for (const k of ['chromeTarget', 'l1Updated', 'diff']) {
+            imgFiles[k].file = path.basename(imgFiles[k].path);
+          }
           scenariosPngRefs[sc.id] = imgFiles;
         }
 
@@ -481,8 +514,15 @@ export async function runLocalBrowser(options = {}) {
         // (a) Shift +2 CSS px in L1
         await page.evaluate((t) => window.__textPixelGate.updateL1SlotsTo(t, { perturbX: 2 }), scTimer.target);
         const shifted2pxPng = await readPngBuffer(page);
-        const timerBoxes = await page.evaluate(() => window.__textPixelGate.buildCandidateBoxesForScene('timer-l1-step', 'target'));
-        const negEval = (act, label) => {
+        const buildTimerCandidateBoxesFor = (texts) => ({
+          nodes: timerTargetMeta.goldenDevice.nodes.map((n, idx) => ({
+            path: n.path,
+            layout: n.layout.slice(),
+            lines: [{ text: texts[idx] !== undefined ? texts[idx] : n.text }],
+          })),
+        });
+        const negEval = (act, label, candidateTexts = scTimer.target) => {
+          const timerBoxes = buildTimerCandidateBoxesFor(candidateTexts);
           const evaled = evaluateGolden({
             golden: timerTargetMeta.goldenDevice,
             referencePng: chromeTimerTargetPng,
@@ -496,7 +536,14 @@ export async function runLocalBrowser(options = {}) {
           const gateCheck = evaluateTextPixelGateResult(evaled, {
             textRectsCount: timerTargetMeta.goldenDevice.nodes.reduce((a, n) => a + n.textRects.length, 0),
           });
-          return { summary: summarizeGateMetrics(evaled, gateCheck, { label }), raw: evaled };
+          return {
+            summary: summarizeGateMetrics(evaled, gateCheck, {
+              label,
+              candidateLinesText: candidateTexts.slice(),
+              textMismatches: evaled.metrics.text,
+            }),
+            raw: evaled,
+          };
         };
         const shift2pxResult = negEval(shifted2pxPng, 'negative.shift2px');
         savePng(`screenshots/${dprLabel}-negative-shift2px.png`, shifted2pxPng.width, shifted2pxPng.height, shifted2pxPng.data);
@@ -507,7 +554,7 @@ export async function runLocalBrowser(options = {}) {
         const wrongText = ['2:5', scTimer.target[1]];
         await page.evaluate((t) => window.__textPixelGate.updateL1SlotsTo(t), wrongText);
         const wrongCharPng = await readPngBuffer(page);
-        const wrongCharResult = negEval(wrongCharPng, 'negative.dropLastChar');
+        const wrongCharResult = negEval(wrongCharPng, 'negative.dropLastChar', wrongText);
         savePng(`screenshots/${dprLabel}-negative-wrong-char.png`, wrongCharPng.width, wrongCharPng.height, wrongCharPng.data);
 
         // (c) Diagnostic disclosure: same-density single digit swap ('8:58') inside textRects.
@@ -516,7 +563,7 @@ export async function runLocalBrowser(options = {}) {
         await page.evaluate(() => window.__textPixelGate.mountL1Cold('timer-l1-step', 'target'));
         await page.evaluate((t) => window.__textPixelGate.updateL1SlotsTo(t), ['8:58', scTimer.target[1]]);
         const swapPng = await readPngBuffer(page);
-        const swapResult = negEval(swapPng, 'diagnostic.sameDensityDigitSwap');
+        const swapResult = negEval(swapPng, 'diagnostic.sameDensityDigitSwap', ['8:58', scTimer.target[1]]);
         savePng(`screenshots/${dprLabel}-negative-same-density-swap.png`, swapPng.width, swapPng.height, swapPng.data);
 
         const emptyTable = { ...timerTargetMeta.goldenDevice, nodes: timerTargetMeta.goldenDevice.nodes.map((n) => ({ ...n, textRects: [] })) };
@@ -548,6 +595,7 @@ export async function runLocalBrowser(options = {}) {
             summary: wrongCharResult.summary,
             passGateAfterInjection: wrongCharResult.summary.pass,
             rejected: !wrongCharResult.summary.pass,
+            textMismatches: wrongCharResult.raw.boxes ? wrongCharResult.raw.boxes.textMismatches : null,
           },
           sameDensityDigitSwapDisclosure: {
             textUsed: '8:58 (same-footprint digit swap of 2:58 inside textRects)',
@@ -623,20 +671,30 @@ export async function runLocalBrowser(options = {}) {
           reasons: x.summary.reasons,
         });
         row.byDpr[`dpr${dpr}`] = {
+          pureL1Pass: s.pureL1Pass,
+          allSlotsTier1AndNoNeedsLayout: s.updateInfo.allPureL1Admitted,
+          tierCounts: s.updateInfo.tierCounts,
+          needsLayoutCount: s.updateInfo.needsLayoutCount,
           initialL1VsChromeInitial: fmt(s.comparisons.initialL1VsChromeInitial),
           l1UpdatedVsChromeUpdated: fmt(s.comparisons.l1UpdatedVsChromeUpdated),
           coldTargetVsChromeUpdated: fmt(s.comparisons.coldTargetVsChromeUpdated),
           irVsOldUpdateVsColdTarget: s.internalSelfConsistency.irVsOldL1UpdateVsColdTarget,
         };
       }
+      row.pureL1PassBothDpr = Boolean(row.byDpr.dpr1.pureL1Pass && row.byDpr.dpr2.pureL1Pass);
       row.allScenariosGatePass = [1, 2].every((d) => {
         const r = row.byDpr[`dpr${d}`];
-        return r.initialL1VsChromeInitial.pass && r.l1UpdatedVsChromeUpdated.pass && r.coldTargetVsChromeUpdated.pass;
+        return r.pureL1Pass
+          && r.allSlotsTier1AndNoNeedsLayout
+          && r.initialL1VsChromeInitial.pass
+          && r.l1UpdatedVsChromeUpdated.pass
+          && r.coldTargetVsChromeUpdated.pass;
       });
       summaryRows.push(row);
     }
     result.summary = {
       scenarioCount: summaryRows.length,
+      allPureL1ScenariosAdmittedBothDpr: summaryRows.every((r) => r.pureL1PassBothDpr),
       allVsChromeTextGatesPassBothDpr: summaryRows.every((r) => r.allScenariosGatePass),
       negativeControlsAllTeethVerified: negativeControlsForDpr.dpr1.teethVerified && negativeControlsForDpr.dpr2.teethVerified,
       measureTextZeroInL1BothDpr: result.perDpr.dpr1.l1MeasureTextBurst.l1MeasureTextZeroPass && result.perDpr.dpr2.l1MeasureTextBurst.l1MeasureTextZeroPass,

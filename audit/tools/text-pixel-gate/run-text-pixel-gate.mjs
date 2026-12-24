@@ -89,60 +89,197 @@ export function buildBundleTarBuffer(auditRoot, bundleDir) {
   return { tarPath, bytes: fs.statSync(tarPath).size, files };
 }
 
-export function selectRepresentativePngs(result, reportDir, options = {}) {
-  const keepRel = new Set();
+export const PNG_MAX_SINGLE_BYTES = 200 * 1024;
+export const PNG_TOTAL_BUDGET_BYTES = Math.floor(2.8 * 1024 * 1024);
+
+export function normalizePngFlatName(value) {
+  if (typeof value !== 'string' || !value) return null;
+  const base = path.basename(value.replace(/\\/g, '/'));
+  if (!base.endsWith('.png') || base.includes('..')) return null;
+  return base;
+}
+
+export function normalizeScenarioImagePathsToFlat(result) {
+  if (!result || !result.perDpr) return result;
+  for (const dp of Object.values(result.perDpr)) {
+    const refs = dp && dp.scenarioImageFiles;
+    if (!refs) continue;
+    for (const triple of Object.values(refs)) {
+      if (!triple || typeof triple !== 'object') continue;
+      for (const key of ['chromeTarget', 'l1Updated', 'diff']) {
+        const item = triple[key];
+        if (!item || typeof item !== 'object') continue;
+        const flat = normalizePngFlatName(item.file || item.path);
+        if (flat) {
+          item.path = flat;
+          item.file = flat;
+        }
+      }
+    }
+  }
+  return result;
+}
+
+// Pure planning step: reads file sizes only and NEVER writes or deletes any file.
+export function planRepresentativePngs(result, directory, options = {}) {
+  if (!result || typeof result !== 'object') throw new TypeError('planRepresentativePngs: result must be an object');
+  if (typeof directory !== 'string' || !directory) throw new TypeError('planRepresentativePngs: directory is required');
+  if (typeof options.planFilterHook === 'function') options.planFilterHook(result);
+
+  const maxSingleBytes = options.maxSingleBytes !== undefined ? options.maxSingleBytes : PNG_MAX_SINGLE_BYTES;
+  const maxTotalBytes = options.maxTotalBytes !== undefined ? options.maxTotalBytes : PNG_TOTAL_BUDGET_BYTES;
+  let totalBytes = 0;
+
+  const referenced = [];
+  const referencedSet = new Set();
   if (result.perDpr) {
     for (const dprKey of ['dpr1', 'dpr2']) {
       const dp = result.perDpr[dprKey];
       if (!dp || !dp.scenarioImageFiles) continue;
       for (const triple of Object.values(dp.scenarioImageFiles)) {
-        for (const item of [triple.chromeTarget, triple.l1Updated, triple.diff]) {
-          if (item && item.path) keepRel.add(item.path);
+        for (const item of [triple && triple.chromeTarget, triple && triple.l1Updated, triple && triple.diff]) {
+          if (item && (item.file || item.path)) {
+            const flat = normalizePngFlatName(item.file || item.path);
+            if (flat && !referencedSet.has(flat)) {
+              referencedSet.add(flat);
+              referenced.push(flat);
+            }
+          }
         }
       }
-      for (const candidate of [`${dprKey}-negative-shift2px-diff.png`]) {
-        if (fs.existsSync(path.join(reportDir, candidate))) keepRel.add(candidate);
+      const negName = `${dprKey}-negative-shift2px-diff.png`;
+      if (!referencedSet.has(negName)) {
+        referencedSet.add(negName);
+        referenced.push(negName);
       }
     }
   }
-  if (options.keepAll) {
-    return Array.from(keepRel);
-  }
 
-  const totalPngBytesBefore = 0;
-  void totalPngBytesBefore;
-
-  // Prune non-representative PNGs so total < 3MB and each < 200KB (stored flat in reportDir so root .gitignore's screenshots/ rule never hides them).
-  const allFiles = fs.existsSync(reportDir)
-    ? fs.readdirSync(reportDir).filter((f) => f.endsWith('.png'))
+  const existingFiles = fs.existsSync(directory)
+    ? fs.readdirSync(directory).filter((f) => f.endsWith('.png') && fs.statSync(path.join(directory, f)).isFile())
     : [];
-  for (const rel of allFiles) {
-    if (!keepRel.has(rel)) {
-      const abs = path.join(reportDir, rel);
-      if (fs.existsSync(abs)) fs.rmSync(abs, { force: true });
+
+  const presentReferenced = [];
+  const missingReferenced = [];
+  for (const name of referenced) {
+    const abs = path.join(directory, name);
+    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) presentReferenced.push(name);
+    else missingReferenced.push(name);
+  }
+
+  const removedOversize = [];
+  const removedOverBudget = [];
+  const eligible = [];
+  for (const name of Array.from(new Set(presentReferenced)).sort()) {
+    const sz = fs.statSync(path.join(directory, name)).size;
+    if (sz >= maxSingleBytes) {
+      removedOversize.push({ file: name, bytes: sz });
+      continue;
+    }
+    eligible.push({ file: name, bytes: sz });
+  }
+
+  const keepFiles = [];
+  if (options.keepAll) {
+    for (const e of eligible) {
+      keepFiles.push(e.file);
+      totalBytes += e.bytes;
+    }
+  } else {
+    for (const e of eligible) {
+      if (totalBytes + e.bytes <= maxTotalBytes) {
+        keepFiles.push(e.file);
+        totalBytes += e.bytes;
+      } else {
+        removedOverBudget.push(e.file);
+      }
     }
   }
-  for (const rel of Array.from(keepRel)) {
-    const abs = path.join(reportDir, rel);
-    if (fs.existsSync(abs) && fs.statSync(abs).size >= 200 * 1024) {
+
+  const allPngsInDirectory = Array.from(new Set(existingFiles)).sort();
+  const keepSet = new Set(keepFiles);
+  const toRemoveFromDirectory = allPngsInDirectory.filter((f) => !keepSet.has(f));
+  return {
+    keepFiles,
+    totalBytes,
+    removedOversize,
+    removedOverBudget,
+    missingReferenced,
+    toRemoveFromDirectory,
+  };
+}
+
+export function selectRepresentativePngs(result, reportDir, options = {}) {
+  const plan = planRepresentativePngs(result, reportDir, options);
+  if (!options.allowEmptyKeep && plan.keepFiles.length === 0 && fs.readdirSync(reportDir).some((f) => f.endsWith('.png'))) {
+    throw new Error('selectRepresentativePngs: refusing to delete all existing PNGs (keepFiles empty)');
+  }
+  for (const rel of plan.toRemoveFromDirectory) {
+    fs.rmSync(path.join(reportDir, rel), { force: true });
+  }
+  return plan.keepFiles.slice();
+}
+
+export function applyStagedResultsToReportDir({ stagingDir, result, reportDir, keepAllPngs = false }) {
+  fs.mkdirSync(stagingDir, { recursive: true });
+  normalizeScenarioImagePathsToFlat(result);
+
+  const stagedPlan = planRepresentativePngs(result, stagingDir, { keepAll: keepAllPngs });
+  if (stagedPlan.keepFiles.length === 0) {
+    throw new Error('applyStagedResultsToReportDir: staged keepFiles is empty; refusing to touch reportDir');
+  }
+
+  const stagedKeepSet = new Set(stagedPlan.keepFiles);
+  for (const dp of Object.values(result.perDpr || {})) {
+    for (const triple of Object.values((dp && dp.scenarioImageFiles) || {})) {
+      for (const k of ['chromeTarget', 'l1Updated', 'diff']) {
+        if (triple && triple[k]) {
+          if (!stagedKeepSet.has(triple[k].path)) triple[k].prunedToFitBudget = true;
+          else delete triple[k].prunedToFitBudget;
+        }
+      }
+    }
+  }
+
+  result.evidenceFiles = {
+    json: 'text-pixel-gate-results.json',
+    markdown: 'TEXT-PIXEL-GATE-REPORT.md',
+    keptPngs: stagedPlan.keepFiles,
+    totalPngBytes: stagedPlan.totalBytes,
+    maxSinglePngBytes: PNG_MAX_SINGLE_BYTES,
+    prunedCountInThisRun: stagedPlan.removedOverBudget.length + stagedPlan.removedOversize.length,
+    noFontBinariesInRepo: true,
+  };
+
+  const jsonText = String(JSON.stringify(result, null, 2)).replace(/\r\n?/g, '\n') + '\n';
+  const mdText = renderMarkdownReport(result).replace(/\r\n?/g, '\n');
+  const stagedJson = path.join(stagingDir, 'text-pixel-gate-results.json');
+  const stagedMd = path.join(stagingDir, 'TEXT-PIXEL-GATE-REPORT.md');
+  fs.writeFileSync(stagedJson, jsonText, 'utf8');
+  fs.writeFileSync(stagedMd, mdText, 'utf8');
+  assertNoFontBinariesInReportDir(stagingDir);
+
+  for (const p of [stagedJson, stagedMd, ...stagedPlan.keepFiles.map((f) => path.join(stagingDir, f))]) {
+    if (!fs.existsSync(p) || fs.statSync(p).size === 0) {
+      throw new Error(`applyStagedResultsToReportDir: missing staged output ${p}`);
+    }
+  }
+
+  fs.mkdirSync(reportDir, { recursive: true });
+  const keepSet = new Set(stagedPlan.keepFiles);
+  for (const f of fs.readdirSync(reportDir)) {
+    const abs = path.join(reportDir, f);
+    if (f.endsWith('.png') && fs.statSync(abs).isFile() && !keepSet.has(f)) {
       fs.rmSync(abs, { force: true });
-      keepRel.delete(rel);
     }
   }
-  totalBytes = 0;
-  const kept = [];
-  for (const rel of Array.from(keepRel).sort()) {
-    const abs = path.join(reportDir, rel);
-    if (!fs.existsSync(abs)) continue;
-    const sz = fs.statSync(abs).size;
-    if (totalBytes + sz <= 2.8 * 1024 * 1024) {
-      totalBytes += sz;
-      kept.push(rel);
-    } else {
-      fs.rmSync(abs, { force: true });
-    }
+  for (const f of stagedPlan.keepFiles) {
+    fs.copyFileSync(path.join(stagingDir, f), path.join(reportDir, f));
   }
-  return kept;
+  fs.copyFileSync(stagedJson, path.join(reportDir, 'text-pixel-gate-results.json'));
+  fs.copyFileSync(stagedMd, path.join(reportDir, 'TEXT-PIXEL-GATE-REPORT.md'));
+  assertNoFontBinariesInReportDir(reportDir);
+  return result;
 }
 
 export function assertNoFontBinariesInReportDir(reportDir) {
@@ -263,35 +400,23 @@ export async function runOrchestrated(options = {}) {
       orchestration: 'ssh -o BatchMode=yes + tar overlay onto anonymous git clone of https://github.com/Fzcpp/audit.git; browser via /usr/local/bin/audit-with-browser-lock',
     };
 
-    // Remove stale evidence PNGs in reportDir root from prior runs.
-    for (const f of fs.readdirSync(reportDir)) {
-      if (f.endsWith('.png')) fs.rmSync(path.join(reportDir, f), { force: true });
-    }
-    const remoteShotList = ssh(host, `ls ${remoteOut}/screenshots/*.png 2>/dev/null | xargs -r -n 1 basename`)
-      .split('\n').map((s) => s.trim()).filter(Boolean);
-    for (const name of remoteShotList) {
-      if (!/^[A-Za-z0-9._-]+\.png$/.test(name)) continue;
-      const localDst = path.join(reportDir, name);
-      scpFromRemote(host, `${remoteOut}/screenshots/${name}`, localDst);
-    }
+    // Pull remote PNGs into an isolated local staging directory inside localTmp first (reportDir untouched).
+    const stagingDir = path.join(localTmp, 'staging-out');
+    fs.mkdirSync(stagingDir, { recursive: true });
+    const tarArchivePath = path.join(localTmp, 'm90-shots.tar');
+    const remoteTar = run('ssh', [
+      '-o', 'BatchMode=yes', host,
+      `tar -cf - -C ${remoteOut}/screenshots .`,
+    ], { encoding: 'buffer', timeoutMs: 120000 });
+    fs.writeFileSync(tarArchivePath, remoteTar.stdout);
+    run('tar', ['-xf', 'm90-shots.tar', '-C', stagingDir], { cwd: localTmp, timeoutMs: 60000 });
 
-    const keptPngs = selectRepresentativePngs(result, reportDir, { keepAll: options.keepAllPngs });
-    result.evidenceFiles = {
-      json: 'text-pixel-gate-results.json',
-      markdown: 'TEXT-PIXEL-GATE-REPORT.md',
-      keptPngs,
-      totalPngBytes: keptPngs.reduce((acc, rel) => {
-        const p = path.join(reportDir, rel);
-        return acc + (fs.existsSync(p) ? fs.statSync(p).size : 0);
-      }, 0),
-      noFontBinariesInRepo: true,
-    };
-    assertNoFontBinariesInReportDir(reportDir);
-
-    const jsonOut = path.join(reportDir, 'text-pixel-gate-results.json');
-    fs.writeFileSync(jsonOut, String(JSON.stringify(result, null, 2)).replace(/\r\n?/g, '\n') + '\n', 'utf8');
-    const mdOut = path.join(reportDir, 'TEXT-PIXEL-GATE-REPORT.md');
-    fs.writeFileSync(mdOut, renderMarkdownReport(result).replace(/\r\n?/g, '\n'), 'utf8');
+    applyStagedResultsToReportDir({
+      stagingDir,
+      result,
+      reportDir,
+      keepAllPngs: Boolean(options.keepAllPngs),
+    });
 
     console.log(JSON.stringify({
       ok: true,

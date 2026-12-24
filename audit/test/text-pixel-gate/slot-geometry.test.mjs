@@ -215,7 +215,7 @@ test('scene definitions meet the four required text scenarios and fixed L1 forma
   assert.ok(SCENE_DEFINITIONS[0].initial.some((t) => t.includes('3:00') || t.includes('圣水 8/10')));
   assert.ok(SCENE_DEFINITIONS[0].initial.includes('3:00'));
   assert.ok(SCENE_DEFINITIONS[0].initial.includes('圣水 8/10'));
-  assert.ok(SCENE_DEFINITIONS[1].initial.some((t) => t.includes('经典卡组 · 圣水消耗')));
+  assert.ok(SCENE_DEFINITIONS[1].initial.some((t) => t.includes('经典卡组 圣水消耗')));
   assert.ok(SCENE_DEFINITIONS[2].initial.some((t) => t.includes('EPIC 传奇卡牌 12')));
   assert.deepEqual(SCENE_DEFINITIONS[3].initial[0], '2:59');
   assert.deepEqual(SCENE_DEFINITIONS[3].target[0], '2:58');

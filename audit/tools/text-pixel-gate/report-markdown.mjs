@@ -59,8 +59,8 @@ export function renderMarkdownReport(result) {
   lines.push('  1. 字形位图：同一 \`FontFace\` 字体在离屏 canvas 用**设备像素字号 \`fontPx × dpr\`** 在恒等变换（identity transform）下做 \`fillText\` 白色 alpha 光栅（每字符 cell 128×128 设备像素，先光栅再扫描非零 alpha 像素取整像素裁剪框外扩 1 设备像素边距，保证 1 texel = 1 屏幕设备像素、零重采样模糊；quad 的 \`widthPx/heightPx/bearingX/bearingY\` 全部按 \`/dpr\` 换算回 CSS 逻辑像素，\`texWidth/texHeight\` 精确）。');
   lines.push('  2. 度量：advance 与 pair kern 全部来自 M72 \`FontShaper\` wasm 对同一 OTF 字节的解析结果，预烘进 \`GlyphAtlasTable\`（\`sizeBucketPx=0\` 精确表）；L1 更新阶段零 \`measureText\`、零 \`fillText\`、零图集重光栅。');
   lines.push('  3. 基线：每个槽的 alphabetic 基线由 Chrome DOM 行内 0 高 baseline 探针实测（对齐 layout 传给渲染侧的基线），L1 侧按 `baselineY` 落位。');
-  lines.push('  4. L1 TextSlot 更新与绘制：调用已合入的 **`L1TextSlotPacker`**（`src/text-pack/l1-text-slot.mjs`）把文本直接打包为 128B `TexInstance`（`texMode=1` 白模乘 tint，`GL_RGBA` 预乘白模 alpha + tint）。实例池用干净的 `Float32Array` 承载，冷挂载清零重置，L1 更新只对脏字节区间调 `gl.bufferSubData` 上传；绘制使用与 M58 `TextBatchRenderer` 完全相同的 `TEXT_VERTEX_SHADER` / `TEXT_FRAGMENT_SHADER`、`TEXT_ATTRIBUTES` 实例属性布局（8 个 vec4，stride 128B）、预乘混合 `blendFunc(ONE, ONE_MINUS_SRC_ALPHA)`、`instrumentWebGl` 计数器与 `drawArraysInstanced`（SwiftShader WebGL2）。为避免不同字号字形跨页交错拆批，本验证器按 `(fontKey, fontPx, fontWeight)` 分组预烘到独立图集页。L1 切换仅更新槽实例缓冲，不重新 layout、不重光栅。');
-  lines.push('  5. 如实边界：部分非白名单标点（如 `·` U+00B7）会让底层 `penRun` 的 `fastPath` 标记为 false 并把 `reason` 写成 `advance-missing`（已用 `tower.finding` 登记 scope 外标签问题），但对应 `TexInstance` 字形实例仍完整写入并绘制；L1 定宽数值/字母数字槽均为 `tier=1, reason=ok`（各槽 tier/reason 明细见 JSON）。');
+  lines.push('  4. L1 TextSlot 更新与绘制：调用已合入的 **`L1TextSlotPacker`**（`src/text-pack/l1-text-slot.mjs`）把文本直接打包为 128B `TexInstance`（`texMode=1` 白模乘 tint，`GL_RGBA` 预乘白模 alpha + tint）。实例池用干净的 `Float32Array` 承载，冷挂载清零重置，L1 更新只对脏字节区间调 `gl.bufferSubData` 上传；绘制是**复用 M58 TextBatchRenderer 的 shader（`TEXT_VERTEX_SHADER` / `TEXT_FRAGMENT_SHADER`）、`TEXT_ATTRIBUTES` 实例属性布局（8 个 vec4，stride 128B）与 `instrumentWebGl` 计数器的内联实例批绘制**（本工具 `browser-entry.mjs` 的 `renderL1Webgl` 内调用 `gl.drawArraysInstanced`，`blendFunc(ONE, ONE_MINUS_SRC_ALPHA)`，SwiftShader WebGL2），并非调用 `TextBatchRenderer` 类实例的 `.render()`。为避免不同字号字形跨页交错拆批，本验证器按 `(fontKey, fontPx, fontWeight)` 分组预烘到独立图集页。L1 切换仅更新槽实例缓冲，不重新 layout、不重光栅。');
+  lines.push('  5. **L1 准入严格纪律**：只有 `packer.update` 返回 `tier === 1 && needsLayout === false` 的槽才计入「纯 L1 槽更新 PASS」。非白名单标点（如 `·` U+00B7）会让 `penRun` 返回 `fastPath=false`，`pack-text-slots.mjs:980-983` 将其归并为 `missingAdvance=true` 从而使 `packTextRun` 在 `:1175` 算出 **`needsLayout = true`、`tier = 2`（L2 回退，而非仅 reason 标签问题）**。外层真实运行时必须把这种槽路由到 L2；本工具主表 4 个纯 L1 场景的文本已改为全部通过白名单准入的文本（逐槽 `tier`/`needsLayout`/`reason` 见 §4.4），含 `·` 的 L2 回退行为另在 §4.4 末段如实旁证。');
   lines.push('');
   lines.push('## 4. 四场景 DPR=1 / DPR=2 实测结果（L1 vs Chrome `vsChrome`）');
   lines.push('');
@@ -89,7 +89,7 @@ export function renderMarkdownReport(result) {
   }
   lines.push('');
   const overallTextPass = result.summary.allVsChromeTextGatesPassBothDpr;
-  lines.push(`**含文字 \`vsChrome\` 硬门总判定（全部 4 场景 × 3 种对比 × 双 DPR）**：${fmtPass(overallTextPass)}。`);
+  lines.push(`**含文字纯 L1 \`vsChrome\` 硬门总判定（全部 4 场景 × 3 种对比 × 双 DPR，且要求每场景全部槽为 tier=1 且 needsLayout=false 的纯 L1）**：${fmtPass(overallTextPass)}。`);
   if (!overallTextPass) {
     lines.push('');
     lines.push('未达标项与未四舍五入原值逐条列出（绝不改阈值洗绿）：');
@@ -135,6 +135,22 @@ export function renderMarkdownReport(result) {
   lines.push('');
   lines.push('同时解释为什么正常对比的 `paint=0` / `blob=0`：这是官方 `render-golden.mjs` / `computePaintBlob` 的**设计行为**（先对 `golden.nodes[].textRects` 外扩 1px 涂白再算 pixelmatch 与非边缘 blob，文字位移交给 `ink`、墨重交给 `inkMass`），本工具绝不借此宣称「文字像素零差异」，也绝不把 `textRects` 留空——`ink`/`inkMass` 的非零小残差与下方负对照共同证明文字确实被真实测量与约束。');
   lines.push('');
+  lines.push('### 4.4 L1 分层准入证据（tierCounts / needsLayoutCount / pureL1Pass）');
+  lines.push('');
+  lines.push('| 场景 | DPR | tierCounts (L1 / L2 / L3) | needsLayoutCount | 逐槽 `(tier, needsLayout, reason)` | pureL1Pass（像素门 + 纯 L1 准入） |');
+  lines.push('| --- | ---: | --- | ---: | --- | --- |');
+  for (const dpr of [1, 2]) {
+    const dp = result.perDpr[`dpr${dpr}`];
+    for (const sc of Object.values(dp.scenarios)) {
+      const u = sc.updateInfo || {};
+      const tc = u.tierCounts || { tier1: 0, tier2: 0, tier3: 0 };
+      const perSlot = (u.slots || []).map((s) => `(${s.tier}, ${s.needsLayout}, ${s.reason})`).join(', ');
+      lines.push(`| ${sc.id} | ${dpr} | ${tc.tier1} / ${tc.tier2} / ${tc.tier3} | ${u.needsLayoutCount} | ${perSlot} | ${fmtPass(Boolean(sc.pureL1Pass))} |`);
+    }
+  }
+  lines.push('');
+  lines.push("**关于 `·`（U+00B7）等白名单外标点的诚实附注**：M90 实测中（含 R1 初版场景②曾使用 `经典卡组 · 圣水消耗 / 经典卡组 · 圣水回复` 时）确认：`L1TextSlotPacker.update` 对含 `·`（U+00B7）等不在 `pen-run.mjs` `classifyFastPathCodePoint` 白名单内字符的字符串，底层 `penRun` 返回 `fastPath: false`（`reason: non-whitelist-codepoint`），`pack-text-slots.mjs:980-983` 因 `pen.fastPath === false` 把 `missingAdvance` 置为 `true`（尽管 advance 实际已从 `GlyphAtlasTable` 全部命中），进而使 `:1175` 的 `needsLayout = overflow || missingAdvance || missingGlyph` 为 **`true`**，最终 `L1TextSlotPacker` 返回 **`tier: 2, needsLayout: true, reason: advance-missing`**。这证明 packer 的 L1/L2 分层保护确实在工作：外层运行时看到 `needsLayout=true / tier=2` 必须将该槽路由到 L2 布局路径，绝不能当作纯 L1 槽直写。因此本报告主表只统计白名单内纯 L1 场景（4 个场景全部槽 `tier=1, needsLayout=false, reason=ok`），不把含 `·` 的 L2 回退槽混入 L1 分子；`missingAdvance` 归并导致 `reason` 字符串误写的问题也已另行 `tower.finding` 登记给 `src/text-pack` owner。");
+  lines.push('');
   lines.push('## 5. 负对照与 M57 `ink` 恒 0 陷阱实证');
   lines.push('');
   for (const dprKey of ['dpr1', 'dpr2']) {
@@ -148,7 +164,9 @@ export function renderMarkdownReport(result) {
       + `注入后门判定 \`pass = ${nc.shift2px.passGateAfterInjection}\`（预期 FAIL，被正确拒绝：${nc.shift2px.rejected}）。`);
     lines.push(`- **漏字/截断错字负对照**：把「2:58」末位漏写为「2:5」（${nc.wrongChar.textUsed || ''}）后，` 
       + `\`ink = ${fmtNum(nc.wrongChar.summary.ink, 5)}\`，\`inkMass = ${fmtNum(nc.wrongChar.summary.inkMass, 5)}\`，` 
-      + `\`paint = ${fmtNum(nc.wrongChar.summary.paint, 6)}\`，\`blob = ${nc.wrongChar.summary.blob}\`，注入后门判定 \`pass = ${nc.wrongChar.passGateAfterInjection}\`（被拒绝：${nc.wrongChar.rejected}）。`);
+      + `\`paint = ${fmtNum(nc.wrongChar.summary.paint, 6)}\`，\`blob = ${nc.wrongChar.summary.blob}\`，` 
+      + `\`compareBoxTree.textMismatches = ${nc.wrongChar.textMismatches !== undefined ? nc.wrongChar.textMismatches : (nc.wrongChar.summary.textMismatches ?? 'n/a')}\`（候选盒 lines 已用实际绘制文本 \`'2:5'\`），` 
+      + `注入后门判定 \`pass = ${nc.wrongChar.passGateAfterInjection}\`（被 inkMass 与文本序列双重拒绝：${nc.wrongChar.rejected}）。`);
     const trap = nc.m57EmptyTextRectsBlindnessProof;
     lines.push(`- **M57 \`ink\` 恒 0 陷阱直接实证（同一张 +2px 偏移图）**：` 
       + `传**无 \`textRects\` 的运行时式空表**给 \`computeInkShift\` 时，返回 \`samples.length = ${trap.samplesWithEmptyTable}\`、\`ink = ${trap.inkWithEmptyRuntimeStyleTable}\`（位移被漏放，恒 0！）；` 
@@ -163,7 +181,7 @@ export function renderMarkdownReport(result) {
   }
   lines.push('## 6. 定宽数值槽连续 600 次 L1 切换：`measureText = 0` 与 WebGL draw 实证');
   lines.push('');
-  lines.push('计数方式：在页面加载后立即包装 **`CanvasRenderingContext2D.prototype.measureText`** 与 **`prototype.fillText`** 计数（比只包某个 atlas 实例更严格，覆盖页内全部 2D context）。600 次定宽槽（`MM:SS` 计时器与 `N.N` 数值，字符全在预烘表中）在测量窗口外预热，测量窗口内执行 `L1TextSlotPacker.update` + 脏区间 `bufferSubData` + WebGL2 `render()`。本项为参考窗数据，不冒充 M1 正式持锁计时门。');
+  lines.push('计数方式：在页面加载后立即包装 **`CanvasRenderingContext2D.prototype.measureText`** 与 **`prototype.fillText`** 计数（比只包某个 atlas 实例更严格，覆盖页内全部 2D context）。600 次定宽槽（`MM:SS` 计时器与 `N.N` 数值，字符全在预烘表中）在测量窗口外预热，测量窗口内执行 `L1TextSlotPacker.update` + 脏区间 `bufferSubData` + 内联实例批绘制 `renderL1Webgl()`（内部 `gl.drawArraysInstanced`）。本项为参考窗数据，不冒充 M1 正式持锁计时门。');
   lines.push('');
   lines.push('| 指标 | DPR1 | DPR2 |');
   lines.push('| --- | ---: | ---: |');

@@ -2,8 +2,8 @@
   "mission": "M90",
   "title": "Remote Linux Chromium text L1 ink and inkMass pixel gate",
   "environmentLabel": "腾讯云 Linux Chromium 固定像素参考环境（/usr/local/bin/audit-with-browser-lock 串行浏览器锁内执行；非 M1 全链路组装正式达标窗）",
-  "startedAt": "2026-12-24T19:29:03.129Z",
-  "finishedAt": "2026-12-24T19:29:24.547Z",
+  "startedAt": "2026-12-24T20:07:39.290Z",
+  "finishedAt": "2026-12-24T20:08:00.619Z",
   "runtime": {
     "nodeVersion": "v22.14.0",
     "os": "Linux 6.8.0-138-generic x64",
@@ -56,13 +56,13 @@
       "fontKey": "noto-regular",
       "ok": true,
       "missing": [],
-      "checkedCount": 35
+      "checkedCount": 36
     },
     {
       "fontKey": "noto-bold",
       "ok": true,
       "missing": [],
-      "checkedCount": 35
+      "checkedCount": 36
     }
   ],
   "thresholds": {
@@ -95,7 +95,7 @@
   },
   "method": {
     "armA": "Chrome native DOM text rendered with FontFace loading the exact extracted Noto Sans CJK SC OTF bytes; textRects/lines/baseline collected using official golden.mjs algorithms; converted to device-pixel coords (x*dpr) for official computeInkShift/computeInkMass/computePaintBlob/evaluateGolden.",
-    "armB": "Prebaked offscreen Canvas white glyph masks at exact device pixel grid (fillText of the same FontFace font, rasterScale=dpr, integer-pixel crop UVs, NEAREST 1:1 sampling), advances & kerning from M72 FontShaper wasm on the exact same extracted OTF bytes, layout/packing via src/text-pack/l1-text-slot.mjs (L1TextSlotPacker -> 128B TexInstance), drawn by M58 WebGL2 TextBatchRenderer (drawArraysInstanced). L1 updates only call packer.update + bufferSubData of dirty byte ranges.",
+    "armB": "Prebaked offscreen Canvas white glyph masks at exact device pixel grid (fillText of the same FontFace font at fontPx*dpr device-px size on identity transform, integer-pixel crop UVs, NEAREST 1:1 sampling), advances & kerning from M72 FontShaper wasm on the exact same extracted OTF bytes, packing via src/text-pack/l1-text-slot.mjs (L1TextSlotPacker -> 128B TexInstance), drawn by inline instanced-batch helper renderL1Webgl() that reuses M58 TextBatchRenderer shader/attribute layout and instrumentWebGl counters (gl.drawArraysInstanced). L1 updates only call packer.update + bufferSubData of dirty byte ranges.",
     "comparisonsPerScenario": [
       "initialL1_vs_chromeInitial (cold L1 initial vs Chrome initial DOM)",
       "l1Updated_vs_chromeUpdated (L1 text update vs Chrome DOM updated to target)",
@@ -123,7 +123,7 @@
             "fontPxCss": 44,
             "rasterFontSizeDevPx": 44,
             "fontWeight": 700,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 0
           },
           {
@@ -131,7 +131,7 @@
             "fontPxCss": 36,
             "rasterFontSizeDevPx": 36,
             "fontWeight": 700,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 1
           },
           {
@@ -139,7 +139,7 @@
             "fontPxCss": 24,
             "rasterFontSizeDevPx": 24,
             "fontWeight": 400,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 2
           },
           {
@@ -147,7 +147,7 @@
             "fontPxCss": 22,
             "rasterFontSizeDevPx": 22,
             "fontWeight": 700,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 3
           },
           {
@@ -155,7 +155,7 @@
             "fontPxCss": 26,
             "rasterFontSizeDevPx": 26,
             "fontWeight": 700,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 4
           },
           {
@@ -163,7 +163,7 @@
             "fontPxCss": 40,
             "rasterFontSizeDevPx": 40,
             "fontWeight": 700,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 5
           },
           {
@@ -171,7 +171,7 @@
             "fontPxCss": 26,
             "rasterFontSizeDevPx": 26,
             "fontWeight": 400,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 6
           }
         ],
@@ -211,6 +211,125 @@
             "3:01",
             "圣水 9/10"
           ],
+          "pureL1Pass": true,
+          "pureL1Admission": {
+            "slotCount": 2,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "pureL1AdmittedCount": 2,
+            "allPureL1Admitted": true,
+            "pureL1AdmissionPass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "pureL1SlotsPass": true
+          },
+          "goldenDeviceTables": {
+            "initial": {
+              "coordinateSpace": "device-px (CSS px * dpr=1)",
+              "nodes": [
+                {
+                  "path": "hud-large-digits/timer",
+                  "textRects": [
+                    [
+                      40,
+                      24,
+                      92.19,
+                      64
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "3:00",
+                      "x": 40,
+                      "width": 92.19,
+                      "baseline": 75
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "44px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "hud-large-digits/elixir",
+                  "textRects": [
+                    [
+                      380,
+                      26,
+                      157.83,
+                      52
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "圣水 8/10",
+                      "x": 380,
+                      "width": 157.83,
+                      "baseline": 68
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "36px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            },
+            "target": {
+              "coordinateSpace": "device-px (CSS px * dpr=1)",
+              "nodes": [
+                {
+                  "path": "hud-large-digits/timer",
+                  "textRects": [
+                    [
+                      40,
+                      24,
+                      92.19,
+                      64
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "3:01",
+                      "x": 40,
+                      "width": 92.19,
+                      "baseline": 75
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "44px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "hud-large-digits/elixir",
+                  "textRects": [
+                    [
+                      380,
+                      26,
+                      157.83,
+                      52
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "圣水 9/10",
+                      "x": 380,
+                      "width": 157.83,
+                      "baseline": 68
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "36px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            }
+          },
           "textRectsCounts": {
             "chromeInitial": 2,
             "chromeTarget": 2
@@ -247,28 +366,42 @@
             "bufferSubDataCallsForPack": 2,
             "bytesUploadedForPack": 256,
             "kernelStepsTotal": 0,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "allPureL1Admitted": true,
+            "pureL1SlotsPass": true,
             "slots": [
               {
                 "slotId": "timer",
+                "text": "3:01",
                 "changed": true,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "count": 4,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 128,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               },
               {
                 "slotId": "elixir",
+                "text": "圣水 9/10",
                 "changed": true,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "count": 7,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 128,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               }
             ]
           },
@@ -280,6 +413,7 @@
                 "text": "3:01",
                 "count": 4,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-bold|44|700",
                 "atlasPage": 0
@@ -289,6 +423,7 @@
                 "text": "圣水 9/10",
                 "count": 7,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-bold|36|700",
                 "atlasPage": 1
@@ -638,15 +773,134 @@
         },
         "mixed-cn-en-label": {
           "id": "mixed-cn-en-label",
-          "title": "中英文混排标签（经典卡组 · 圣水消耗）",
+          "title": "中英文混排标签（经典卡组 圣水消耗 → 经典卡组 Elixir 圣水回复）",
           "initialTexts": [
-            "经典卡组 · 圣水消耗",
-            "卡组等级 11"
+            "经典卡组 圣水消耗",
+            "经典卡组 Elixir 11"
           ],
           "targetTexts": [
-            "经典卡组 · 圣水回复",
-            "卡组等级 12"
+            "经典卡组 圣水回复",
+            "经典卡组 Elixir 12"
           ],
+          "pureL1Pass": true,
+          "pureL1Admission": {
+            "slotCount": 2,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "pureL1AdmittedCount": 2,
+            "allPureL1Admitted": true,
+            "pureL1AdmissionPass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "pureL1SlotsPass": true
+          },
+          "goldenDeviceTables": {
+            "initial": {
+              "coordinateSpace": "device-px (CSS px * dpr=1)",
+              "nodes": [
+                {
+                  "path": "mixed-cn-en-label/labelMain",
+                  "textRects": [
+                    [
+                      40,
+                      118,
+                      197.39,
+                      35
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "经典卡组 圣水消耗",
+                      "x": 40,
+                      "width": 197.39,
+                      "baseline": 146
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "24px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "mixed-cn-en-label/labelSub",
+                  "textRects": [
+                    [
+                      40,
+                      175,
+                      179.75,
+                      32
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "经典卡组 Elixir 11",
+                      "x": 40,
+                      "width": 179.75,
+                      "baseline": 201
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "22px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            },
+            "target": {
+              "coordinateSpace": "device-px (CSS px * dpr=1)",
+              "nodes": [
+                {
+                  "path": "mixed-cn-en-label/labelMain",
+                  "textRects": [
+                    [
+                      40,
+                      118,
+                      197.39,
+                      35
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "经典卡组 圣水回复",
+                      "x": 40,
+                      "width": 197.39,
+                      "baseline": 146
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "24px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "mixed-cn-en-label/labelSub",
+                  "textRects": [
+                    [
+                      40,
+                      175,
+                      179.75,
+                      32
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "经典卡组 Elixir 12",
+                      "x": 40,
+                      "width": 179.75,
+                      "baseline": 201
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "22px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            }
+          },
           "textRectsCounts": {
             "chromeInitial": 2,
             "chromeTarget": 2
@@ -656,9 +910,9 @@
               "path": "mixed-cn-en-label/labelMain",
               "lines": [
                 {
-                  "text": "经典卡组 · 圣水回复",
+                  "text": "经典卡组 圣水回复",
                   "x": 40,
-                  "width": 226.77,
+                  "width": 197.39,
                   "baseline": 146
                 }
               ]
@@ -667,9 +921,9 @@
               "path": "mixed-cn-en-label/labelSub",
               "lines": [
                 {
-                  "text": "卡组等级 12",
+                  "text": "经典卡组 Elixir 12",
                   "x": 40,
-                  "width": 118.97,
+                  "width": 179.75,
                   "baseline": 201
                 }
               ]
@@ -683,28 +937,42 @@
             "bufferSubDataCallsForPack": 2,
             "bytesUploadedForPack": 384,
             "kernelStepsTotal": 0,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "allPureL1Admitted": true,
+            "pureL1SlotsPass": true,
             "slots": [
               {
                 "slotId": "labelMain",
+                "text": "经典卡组 圣水回复",
                 "changed": true,
-                "tier": 2,
-                "reason": "advance-missing",
-                "count": 11,
+                "tier": 1,
+                "needsLayout": false,
+                "reason": "ok",
+                "count": 9,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 256,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               },
               {
                 "slotId": "labelSub",
+                "text": "经典卡组 Elixir 12",
                 "changed": true,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
-                "count": 7,
+                "count": 14,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 128,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               }
             ]
           },
@@ -713,18 +981,20 @@
             "slots": [
               {
                 "id": "labelMain",
-                "text": "经典卡组 · 圣水回复",
-                "count": 11,
-                "tier": 2,
-                "reason": "advance-missing",
+                "text": "经典卡组 圣水回复",
+                "count": 9,
+                "tier": 1,
+                "needsLayout": false,
+                "reason": "ok",
                 "groupId": "noto-regular|24|400",
                 "atlasPage": 2
               },
               {
                 "id": "labelSub",
-                "text": "卡组等级 12",
-                "count": 7,
+                "text": "经典卡组 Elixir 12",
+                "count": 14,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-bold|22|700",
                 "atlasPage": 3
@@ -741,10 +1011,10 @@
                 "textRectsCount": 2,
                 "evaluatedInkMassBands": 2,
                 "skippedLowMassBands": 0,
-                "ink": 0.04802004062813057,
+                "ink": 0.18081522382925164,
                 "inkMax": 0.5,
                 "inkPass": true,
-                "inkMass": 0.003107820344119272,
+                "inkMass": 0.009549678175729825,
                 "inkMassMax": 0.15,
                 "inkMassPass": true,
                 "paint": 0,
@@ -753,10 +1023,10 @@
                 "blob": 0,
                 "blobMax": 16,
                 "blobPass": true,
-                "centroidWorst": 0.6765464848563454,
-                "shiftTotal": 0.09317292637213855,
-                "inkMassWorstAt": " @mixed-cn-en-label/labelMain ×1.003「经典卡组 · 圣水消耗」",
-                "shiftWorstAt": " @mixed-cn-en-label/labelMain Δ(0.05,-0.00)",
+                "centroidWorst": 0.9125654354719472,
+                "shiftTotal": 0.26122663701041554,
+                "inkMassWorstAt": " @mixed-cn-en-label/labelSub ×1.010「经典卡组 Elixir 11」",
+                "shiftWorstAt": " @mixed-cn-en-label/labelMain Δ(-0.18,-0.00)",
                 "pixelPassFour": true,
                 "label": "initialL1.vsChromeInitial",
                 "thresholds": {
@@ -794,38 +1064,38 @@
                   "legacy3pxWouldPassCount": 0,
                   "inkWouldPassIfRoundedLikeOfficial": true,
                   "inkMassWouldPassIfRoundedLikeOfficial": true,
-                  "inkRounded": 0.05,
-                  "inkMassRounded": 0.0031
+                  "inkRounded": 0.18,
+                  "inkMassRounded": 0.0095
                 },
                 "inkSamples": [
                   {
                     "path": "mixed-cn-en-label/labelMain",
-                    "dx": 0.04802004062813057,
-                    "dy": -0.0027710722298560967,
-                    "worst": 0.04802004062813057
+                    "dx": -0.18081522382925164,
+                    "dy": -0.003100922098527901,
+                    "worst": 0.18081522382925164
                   },
                   {
                     "path": "mixed-cn-en-label/labelSub",
-                    "dx": -0.021743832758090553,
-                    "dy": 0.02063798075606132,
-                    "worst": 0.021743832758090553
+                    "dx": -0.07280751535224077,
+                    "dy": -0.0045029757303952185,
+                    "worst": 0.07280751535224077
                   }
                 ],
                 "inkMassRows": [
                   {
                     "path": "mixed-cn-en-label/labelMain",
-                    "text": "经典卡组 · 圣水消耗",
-                    "want": 293346,
-                    "have": 294258,
+                    "text": "经典卡组 圣水消耗",
+                    "want": 289304,
+                    "have": 290072,
                     "ratio": 1.003,
                     "skip": null
                   },
                   {
                     "path": "mixed-cn-en-label/labelSub",
-                    "text": "卡组等级 11",
-                    "want": 204967,
-                    "have": 205498,
-                    "ratio": 1.003,
+                    "text": "经典卡组 Elixir 11",
+                    "want": 287165,
+                    "have": 289907,
+                    "ratio": 1.01,
                     "skip": null
                   }
                 ],
@@ -846,10 +1116,10 @@
                 "textRectsCount": 2,
                 "evaluatedInkMassBands": 2,
                 "skippedLowMassBands": 0,
-                "ink": 0.0426786260920242,
+                "ink": 0.17665225996215858,
                 "inkMax": 0.5,
                 "inkPass": true,
-                "inkMass": 0.002498361912569802,
+                "inkMass": 0.00992661534883621,
                 "inkMassMax": 0.15,
                 "inkMassPass": true,
                 "paint": 0,
@@ -858,10 +1128,10 @@
                 "blob": 0,
                 "blobMax": 16,
                 "blobPass": true,
-                "centroidWorst": 0.4569050003500905,
-                "shiftTotal": 0.09544225500701314,
-                "inkMassWorstAt": " @mixed-cn-en-label/labelMain ×1.002「经典卡组 · 圣水回复」",
-                "shiftWorstAt": " @mixed-cn-en-label/labelMain Δ(0.04,-0.00)",
+                "centroidWorst": 0.4109112574835905,
+                "shiftTotal": 0.2587924667656557,
+                "inkMassWorstAt": " @mixed-cn-en-label/labelSub ×1.010「经典卡组 Elixir 12」",
+                "shiftWorstAt": " @mixed-cn-en-label/labelMain Δ(-0.18,-0.00)",
                 "pixelPassFour": true,
                 "label": "l1Updated.vsChromeUpdated",
                 "thresholds": {
@@ -899,38 +1169,38 @@
                   "legacy3pxWouldPassCount": 0,
                   "inkWouldPassIfRoundedLikeOfficial": true,
                   "inkMassWouldPassIfRoundedLikeOfficial": true,
-                  "inkRounded": 0.04,
-                  "inkMassRounded": 0.0025
+                  "inkRounded": 0.18,
+                  "inkMassRounded": 0.0099
                 },
                 "inkSamples": [
                   {
                     "path": "mixed-cn-en-label/labelMain",
-                    "dx": 0.0426786260920242,
-                    "dy": -0.0015979667456644732,
-                    "worst": 0.0426786260920242
+                    "dx": -0.17665225996215858,
+                    "dy": -0.001954484722677354,
+                    "worst": 0.17665225996215858
                   },
                   {
                     "path": "mixed-cn-en-label/labelSub",
-                    "dx": -0.02294381334132964,
-                    "dy": 0.02822184882799484,
-                    "worst": 0.02822184882799484
+                    "dx": -0.0765695539502593,
+                    "dy": -0.0036161681305604603,
+                    "worst": 0.0765695539502593
                   }
                 ],
                 "inkMassRows": [
                   {
                     "path": "mixed-cn-en-label/labelMain",
-                    "text": "经典卡组 · 圣水回复",
-                    "want": 299129,
-                    "have": 299877,
-                    "ratio": 1.002,
+                    "text": "经典卡组 圣水回复",
+                    "want": 294589,
+                    "have": 295691,
+                    "ratio": 1.004,
                     "skip": null
                   },
                   {
                     "path": "mixed-cn-en-label/labelSub",
-                    "text": "卡组等级 12",
-                    "want": 207473,
-                    "have": 207989,
-                    "ratio": 1.002,
+                    "text": "经典卡组 Elixir 12",
+                    "want": 289525,
+                    "have": 292399,
+                    "ratio": 1.01,
                     "skip": null
                   }
                 ],
@@ -951,10 +1221,10 @@
                 "textRectsCount": 2,
                 "evaluatedInkMassBands": 2,
                 "skippedLowMassBands": 0,
-                "ink": 0.0426786260920242,
+                "ink": 0.17665225996215858,
                 "inkMax": 0.5,
                 "inkPass": true,
-                "inkMass": 0.002498361912569802,
+                "inkMass": 0.00992661534883621,
                 "inkMassMax": 0.15,
                 "inkMassPass": true,
                 "paint": 0,
@@ -963,10 +1233,10 @@
                 "blob": 0,
                 "blobMax": 16,
                 "blobPass": true,
-                "centroidWorst": 0.4569050003500905,
-                "shiftTotal": 0.09544225500701314,
-                "inkMassWorstAt": " @mixed-cn-en-label/labelMain ×1.002「经典卡组 · 圣水回复」",
-                "shiftWorstAt": " @mixed-cn-en-label/labelMain Δ(0.04,-0.00)",
+                "centroidWorst": 0.4109112574835905,
+                "shiftTotal": 0.2587924667656557,
+                "inkMassWorstAt": " @mixed-cn-en-label/labelSub ×1.010「经典卡组 Elixir 12」",
+                "shiftWorstAt": " @mixed-cn-en-label/labelMain Δ(-0.18,-0.00)",
                 "pixelPassFour": true,
                 "label": "coldL1Target.vsChromeUpdated",
                 "thresholds": {
@@ -1004,38 +1274,38 @@
                   "legacy3pxWouldPassCount": 0,
                   "inkWouldPassIfRoundedLikeOfficial": true,
                   "inkMassWouldPassIfRoundedLikeOfficial": true,
-                  "inkRounded": 0.04,
-                  "inkMassRounded": 0.0025
+                  "inkRounded": 0.18,
+                  "inkMassRounded": 0.0099
                 },
                 "inkSamples": [
                   {
                     "path": "mixed-cn-en-label/labelMain",
-                    "dx": 0.0426786260920242,
-                    "dy": -0.0015979667456644732,
-                    "worst": 0.0426786260920242
+                    "dx": -0.17665225996215858,
+                    "dy": -0.001954484722677354,
+                    "worst": 0.17665225996215858
                   },
                   {
                     "path": "mixed-cn-en-label/labelSub",
-                    "dx": -0.02294381334132964,
-                    "dy": 0.02822184882799484,
-                    "worst": 0.02822184882799484
+                    "dx": -0.0765695539502593,
+                    "dy": -0.0036161681305604603,
+                    "worst": 0.0765695539502593
                   }
                 ],
                 "inkMassRows": [
                   {
                     "path": "mixed-cn-en-label/labelMain",
-                    "text": "经典卡组 · 圣水回复",
-                    "want": 299129,
-                    "have": 299877,
-                    "ratio": 1.002,
+                    "text": "经典卡组 圣水回复",
+                    "want": 294589,
+                    "have": 295691,
+                    "ratio": 1.004,
                     "skip": null
                   },
                   {
                     "path": "mixed-cn-en-label/labelSub",
-                    "text": "卡组等级 12",
-                    "want": 207473,
-                    "have": 207989,
-                    "ratio": 1.002,
+                    "text": "经典卡组 Elixir 12",
+                    "want": 289525,
+                    "have": 292399,
+                    "ratio": 1.01,
                     "skip": null
                   }
                 ],
@@ -1083,6 +1353,125 @@
             "EPIC 传奇卡牌 13",
             "RARE 稀有卡牌 08"
           ],
+          "pureL1Pass": true,
+          "pureL1Admission": {
+            "slotCount": 2,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "pureL1AdmittedCount": 2,
+            "allPureL1Admitted": true,
+            "pureL1AdmissionPass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "pureL1SlotsPass": true
+          },
+          "goldenDeviceTables": {
+            "initial": {
+              "coordinateSpace": "device-px (CSS px * dpr=1)",
+              "nodes": [
+                {
+                  "path": "continuous-multichar/epicLine",
+                  "textRects": [
+                    [
+                      40,
+                      239,
+                      205.45,
+                      37
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "EPIC 传奇卡牌 12",
+                      "x": 40,
+                      "width": 205.45,
+                      "baseline": 269
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "26px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "continuous-multichar/rareLine",
+                  "textRects": [
+                    [
+                      40,
+                      294,
+                      192.52,
+                      35
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "RARE 稀有卡牌 07",
+                      "x": 40,
+                      "width": 192.52,
+                      "baseline": 322
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "24px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            },
+            "target": {
+              "coordinateSpace": "device-px (CSS px * dpr=1)",
+              "nodes": [
+                {
+                  "path": "continuous-multichar/epicLine",
+                  "textRects": [
+                    [
+                      40,
+                      239,
+                      205.45,
+                      37
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "EPIC 传奇卡牌 13",
+                      "x": 40,
+                      "width": 205.45,
+                      "baseline": 269
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "26px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "continuous-multichar/rareLine",
+                  "textRects": [
+                    [
+                      40,
+                      294,
+                      192.52,
+                      35
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "RARE 稀有卡牌 08",
+                      "x": 40,
+                      "width": 192.52,
+                      "baseline": 322
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "24px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            }
+          },
           "textRectsCounts": {
             "chromeInitial": 2,
             "chromeTarget": 2
@@ -1119,28 +1508,42 @@
             "bufferSubDataCallsForPack": 2,
             "bytesUploadedForPack": 256,
             "kernelStepsTotal": 0,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "allPureL1Admitted": true,
+            "pureL1SlotsPass": true,
             "slots": [
               {
                 "slotId": "epicLine",
+                "text": "EPIC 传奇卡牌 13",
                 "changed": true,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "count": 12,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 128,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               },
               {
                 "slotId": "rareLine",
+                "text": "RARE 稀有卡牌 08",
                 "changed": true,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "count": 12,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 128,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               }
             ]
           },
@@ -1152,6 +1555,7 @@
                 "text": "EPIC 传奇卡牌 13",
                 "count": 12,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-bold|26|700",
                 "atlasPage": 4
@@ -1161,6 +1565,7 @@
                 "text": "RARE 稀有卡牌 08",
                 "count": 12,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-regular|24|400",
                 "atlasPage": 2
@@ -1519,6 +1924,125 @@
             "2:58",
             "圣水 8/10"
           ],
+          "pureL1Pass": true,
+          "pureL1Admission": {
+            "slotCount": 2,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "pureL1AdmittedCount": 2,
+            "allPureL1Admitted": true,
+            "pureL1AdmissionPass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "pureL1SlotsPass": true
+          },
+          "goldenDeviceTables": {
+            "initial": {
+              "coordinateSpace": "device-px (CSS px * dpr=1)",
+              "nodes": [
+                {
+                  "path": "timer-l1-step/countdown",
+                  "textRects": [
+                    [
+                      40,
+                      369,
+                      83.81,
+                      58
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "2:59",
+                      "x": 40,
+                      "width": 83.81,
+                      "baseline": 415
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "40px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "timer-l1-step/fixedLabel",
+                  "textRects": [
+                    [
+                      320,
+                      379,
+                      111.31,
+                      37
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "圣水 8/10",
+                      "x": 320,
+                      "width": 111.31,
+                      "baseline": 409
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "26px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            },
+            "target": {
+              "coordinateSpace": "device-px (CSS px * dpr=1)",
+              "nodes": [
+                {
+                  "path": "timer-l1-step/countdown",
+                  "textRects": [
+                    [
+                      40,
+                      369,
+                      83.81,
+                      58
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "2:58",
+                      "x": 40,
+                      "width": 83.81,
+                      "baseline": 415
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "40px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "timer-l1-step/fixedLabel",
+                  "textRects": [
+                    [
+                      320,
+                      379,
+                      111.31,
+                      37
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "圣水 8/10",
+                      "x": 320,
+                      "width": 111.31,
+                      "baseline": 409
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "26px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            }
+          },
           "textRectsCounts": {
             "chromeInitial": 2,
             "chromeTarget": 2
@@ -1555,28 +2079,42 @@
             "bufferSubDataCallsForPack": 1,
             "bytesUploadedForPack": 128,
             "kernelStepsTotal": 0,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "allPureL1Admitted": true,
+            "pureL1SlotsPass": true,
             "slots": [
               {
                 "slotId": "countdown",
+                "text": "2:58",
                 "changed": true,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "count": 4,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 128,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               },
               {
                 "slotId": "fixedLabel",
+                "text": "圣水 8/10",
                 "changed": false,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "same-value",
                 "count": 7,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 0,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               }
             ]
           },
@@ -1588,6 +2126,7 @@
                 "text": "2:58",
                 "count": 4,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-bold|40|700",
                 "atlasPage": 5
@@ -1597,6 +2136,7 @@
                 "text": "圣水 8/10",
                 "count": 7,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-regular|26|400",
                 "atlasPage": 6
@@ -1950,68 +2490,80 @@
           "chromeTarget": {
             "path": "dpr1-hud-large-digits-chrome-target.png",
             "bytes": 9703,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr1-hud-large-digits-chrome-target.png"
           },
           "l1Updated": {
             "path": "dpr1-hud-large-digits-l1-updated.png",
             "bytes": 9462,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr1-hud-large-digits-l1-updated.png"
           },
           "diff": {
             "path": "dpr1-hud-large-digits-diff.png",
             "bytes": 8834,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr1-hud-large-digits-diff.png"
           }
         },
         "mixed-cn-en-label": {
           "chromeTarget": {
             "path": "dpr1-mixed-cn-en-label-chrome-target.png",
-            "bytes": 11357,
-            "colorType": 2
+            "bytes": 11774,
+            "colorType": 2,
+            "file": "dpr1-mixed-cn-en-label-chrome-target.png"
           },
           "l1Updated": {
             "path": "dpr1-mixed-cn-en-label-l1-updated.png",
-            "bytes": 11178,
-            "colorType": 2
+            "bytes": 11633,
+            "colorType": 2,
+            "file": "dpr1-mixed-cn-en-label-l1-updated.png"
           },
           "diff": {
             "path": "dpr1-mixed-cn-en-label-diff.png",
-            "bytes": 10766,
-            "colorType": 2
+            "bytes": 10976,
+            "colorType": 2,
+            "file": "dpr1-mixed-cn-en-label-diff.png"
           }
         },
         "continuous-multichar": {
           "chromeTarget": {
             "path": "dpr1-continuous-multichar-chrome-target.png",
             "bytes": 12160,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr1-continuous-multichar-chrome-target.png"
           },
           "l1Updated": {
             "path": "dpr1-continuous-multichar-l1-updated.png",
             "bytes": 11914,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr1-continuous-multichar-l1-updated.png"
           },
           "diff": {
             "path": "dpr1-continuous-multichar-diff.png",
             "bytes": 11041,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr1-continuous-multichar-diff.png"
           }
         },
         "timer-l1-step": {
           "chromeTarget": {
             "path": "dpr1-timer-l1-step-chrome-target.png",
             "bytes": 8688,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr1-timer-l1-step-chrome-target.png"
           },
           "l1Updated": {
             "path": "dpr1-timer-l1-step-l1-updated.png",
             "bytes": 8604,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr1-timer-l1-step-l1-updated.png"
           },
           "diff": {
             "path": "dpr1-timer-l1-step-diff.png",
             "bytes": 7713,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr1-timer-l1-step-diff.png"
           }
         }
       },
@@ -2035,7 +2587,7 @@
         "jsMsPerStepWithRenderSubmit": {
           "p50": 0.20000000298023224,
           "p95": 0.3999999985098839,
-          "max": 0.8999999985098839
+          "max": 1.2999999970197678
         },
         "kernelSteps": 0,
         "kernelScopeNote": "L1TextSlotPacker L1 slot pack path does not call layout-kernel wasm; kernelSteps is reported by packer result and asserted 0.",
@@ -2070,7 +2622,7 @@
             "fontPxCss": 44,
             "rasterFontSizeDevPx": 88,
             "fontWeight": 700,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 0
           },
           {
@@ -2078,7 +2630,7 @@
             "fontPxCss": 36,
             "rasterFontSizeDevPx": 72,
             "fontWeight": 700,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 1
           },
           {
@@ -2086,7 +2638,7 @@
             "fontPxCss": 24,
             "rasterFontSizeDevPx": 48,
             "fontWeight": 400,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 2
           },
           {
@@ -2094,7 +2646,7 @@
             "fontPxCss": 22,
             "rasterFontSizeDevPx": 44,
             "fontWeight": 700,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 3
           },
           {
@@ -2102,7 +2654,7 @@
             "fontPxCss": 26,
             "rasterFontSizeDevPx": 52,
             "fontWeight": 700,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 4
           },
           {
@@ -2110,7 +2662,7 @@
             "fontPxCss": 40,
             "rasterFontSizeDevPx": 80,
             "fontWeight": 700,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 5
           },
           {
@@ -2118,7 +2670,7 @@
             "fontPxCss": 26,
             "rasterFontSizeDevPx": 52,
             "fontWeight": 400,
-            "bakedChars": 41,
+            "bakedChars": 42,
             "atlasPage": 6
           }
         ],
@@ -2158,6 +2710,125 @@
             "3:01",
             "圣水 9/10"
           ],
+          "pureL1Pass": true,
+          "pureL1Admission": {
+            "slotCount": 2,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "pureL1AdmittedCount": 2,
+            "allPureL1Admitted": true,
+            "pureL1AdmissionPass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "pureL1SlotsPass": true
+          },
+          "goldenDeviceTables": {
+            "initial": {
+              "coordinateSpace": "device-px (CSS px * dpr=2)",
+              "nodes": [
+                {
+                  "path": "hud-large-digits/timer",
+                  "textRects": [
+                    [
+                      80,
+                      48,
+                      184.38,
+                      128
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "3:00",
+                      "x": 80,
+                      "width": 184.38,
+                      "baseline": 150
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "88px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "hud-large-digits/elixir",
+                  "textRects": [
+                    [
+                      760,
+                      52,
+                      315.66,
+                      104
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "圣水 8/10",
+                      "x": 760,
+                      "width": 315.66,
+                      "baseline": 136
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "72px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            },
+            "target": {
+              "coordinateSpace": "device-px (CSS px * dpr=2)",
+              "nodes": [
+                {
+                  "path": "hud-large-digits/timer",
+                  "textRects": [
+                    [
+                      80,
+                      48,
+                      184.38,
+                      128
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "3:01",
+                      "x": 80,
+                      "width": 184.38,
+                      "baseline": 150
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "88px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "hud-large-digits/elixir",
+                  "textRects": [
+                    [
+                      760,
+                      52,
+                      315.66,
+                      104
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "圣水 9/10",
+                      "x": 760,
+                      "width": 315.66,
+                      "baseline": 136
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "72px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            }
+          },
           "textRectsCounts": {
             "chromeInitial": 2,
             "chromeTarget": 2
@@ -2194,28 +2865,42 @@
             "bufferSubDataCallsForPack": 2,
             "bytesUploadedForPack": 256,
             "kernelStepsTotal": 0,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "allPureL1Admitted": true,
+            "pureL1SlotsPass": true,
             "slots": [
               {
                 "slotId": "timer",
+                "text": "3:01",
                 "changed": true,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "count": 4,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 128,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               },
               {
                 "slotId": "elixir",
+                "text": "圣水 9/10",
                 "changed": true,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "count": 7,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 128,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               }
             ]
           },
@@ -2227,6 +2912,7 @@
                 "text": "3:01",
                 "count": 4,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-bold|44|700",
                 "atlasPage": 0
@@ -2236,6 +2922,7 @@
                 "text": "圣水 9/10",
                 "count": 7,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-bold|36|700",
                 "atlasPage": 1
@@ -2585,15 +3272,134 @@
         },
         "mixed-cn-en-label": {
           "id": "mixed-cn-en-label",
-          "title": "中英文混排标签（经典卡组 · 圣水消耗）",
+          "title": "中英文混排标签（经典卡组 圣水消耗 → 经典卡组 Elixir 圣水回复）",
           "initialTexts": [
-            "经典卡组 · 圣水消耗",
-            "卡组等级 11"
+            "经典卡组 圣水消耗",
+            "经典卡组 Elixir 11"
           ],
           "targetTexts": [
-            "经典卡组 · 圣水回复",
-            "卡组等级 12"
+            "经典卡组 圣水回复",
+            "经典卡组 Elixir 12"
           ],
+          "pureL1Pass": true,
+          "pureL1Admission": {
+            "slotCount": 2,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "pureL1AdmittedCount": 2,
+            "allPureL1Admitted": true,
+            "pureL1AdmissionPass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "pureL1SlotsPass": true
+          },
+          "goldenDeviceTables": {
+            "initial": {
+              "coordinateSpace": "device-px (CSS px * dpr=2)",
+              "nodes": [
+                {
+                  "path": "mixed-cn-en-label/labelMain",
+                  "textRects": [
+                    [
+                      80,
+                      236,
+                      394.78,
+                      70
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "经典卡组 圣水消耗",
+                      "x": 80,
+                      "width": 394.78,
+                      "baseline": 292
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "48px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "mixed-cn-en-label/labelSub",
+                  "textRects": [
+                    [
+                      80,
+                      350,
+                      359.5,
+                      64
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "经典卡组 Elixir 11",
+                      "x": 80,
+                      "width": 359.5,
+                      "baseline": 402
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "44px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            },
+            "target": {
+              "coordinateSpace": "device-px (CSS px * dpr=2)",
+              "nodes": [
+                {
+                  "path": "mixed-cn-en-label/labelMain",
+                  "textRects": [
+                    [
+                      80,
+                      236,
+                      394.78,
+                      70
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "经典卡组 圣水回复",
+                      "x": 80,
+                      "width": 394.78,
+                      "baseline": 292
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "48px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "mixed-cn-en-label/labelSub",
+                  "textRects": [
+                    [
+                      80,
+                      350,
+                      359.5,
+                      64
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "经典卡组 Elixir 12",
+                      "x": 80,
+                      "width": 359.5,
+                      "baseline": 402
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "44px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            }
+          },
           "textRectsCounts": {
             "chromeInitial": 2,
             "chromeTarget": 2
@@ -2603,9 +3409,9 @@
               "path": "mixed-cn-en-label/labelMain",
               "lines": [
                 {
-                  "text": "经典卡组 · 圣水回复",
+                  "text": "经典卡组 圣水回复",
                   "x": 40,
-                  "width": 226.77,
+                  "width": 197.39,
                   "baseline": 146
                 }
               ]
@@ -2614,9 +3420,9 @@
               "path": "mixed-cn-en-label/labelSub",
               "lines": [
                 {
-                  "text": "卡组等级 12",
+                  "text": "经典卡组 Elixir 12",
                   "x": 40,
-                  "width": 118.97,
+                  "width": 179.75,
                   "baseline": 201
                 }
               ]
@@ -2630,28 +3436,42 @@
             "bufferSubDataCallsForPack": 2,
             "bytesUploadedForPack": 384,
             "kernelStepsTotal": 0,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "allPureL1Admitted": true,
+            "pureL1SlotsPass": true,
             "slots": [
               {
                 "slotId": "labelMain",
+                "text": "经典卡组 圣水回复",
                 "changed": true,
-                "tier": 2,
-                "reason": "advance-missing",
-                "count": 11,
+                "tier": 1,
+                "needsLayout": false,
+                "reason": "ok",
+                "count": 9,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 256,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               },
               {
                 "slotId": "labelSub",
+                "text": "经典卡组 Elixir 12",
                 "changed": true,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
-                "count": 7,
+                "count": 14,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 128,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               }
             ]
           },
@@ -2660,18 +3480,20 @@
             "slots": [
               {
                 "id": "labelMain",
-                "text": "经典卡组 · 圣水回复",
-                "count": 11,
-                "tier": 2,
-                "reason": "advance-missing",
+                "text": "经典卡组 圣水回复",
+                "count": 9,
+                "tier": 1,
+                "needsLayout": false,
+                "reason": "ok",
                 "groupId": "noto-regular|24|400",
                 "atlasPage": 2
               },
               {
                 "id": "labelSub",
-                "text": "卡组等级 12",
-                "count": 7,
+                "text": "经典卡组 Elixir 12",
+                "count": 14,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-bold|22|700",
                 "atlasPage": 3
@@ -2688,10 +3510,10 @@
                 "textRectsCount": 2,
                 "evaluatedInkMassBands": 2,
                 "skippedLowMassBands": 0,
-                "ink": 0.10432759144530732,
+                "ink": 0.06332790077388785,
                 "inkMax": 0.5,
                 "inkPass": true,
-                "inkMass": 0.0031477831230011244,
+                "inkMass": 0.003044707658512502,
                 "inkMassMax": 0.15,
                 "inkMassPass": true,
                 "paint": 0,
@@ -2700,10 +3522,10 @@
                 "blob": 0,
                 "blobMax": 16,
                 "blobPass": true,
-                "centroidWorst": 1.0341830619813095,
-                "shiftTotal": 0.13741331936972573,
-                "inkMassWorstAt": " @mixed-cn-en-label/labelMain ×1.003「经典卡组 · 圣水消耗」",
-                "shiftWorstAt": " @mixed-cn-en-label/labelMain Δ(-0.10,-0.00)",
+                "centroidWorst": 0.9827658032811541,
+                "shiftTotal": 0.11979651583593606,
+                "inkMassWorstAt": " @mixed-cn-en-label/labelMain ×1.003「经典卡组 圣水消耗」",
+                "shiftWorstAt": " @mixed-cn-en-label/labelMain Δ(0.06,-0.00)",
                 "pixelPassFour": true,
                 "label": "initialL1.vsChromeInitial",
                 "thresholds": {
@@ -2741,38 +3563,38 @@
                   "legacy3pxWouldPassCount": 0,
                   "inkWouldPassIfRoundedLikeOfficial": true,
                   "inkMassWouldPassIfRoundedLikeOfficial": true,
-                  "inkRounded": 0.1,
-                  "inkMassRounded": 0.0031
+                  "inkRounded": 0.06,
+                  "inkMassRounded": 0.003
                 },
                 "inkSamples": [
                   {
                     "path": "mixed-cn-en-label/labelMain",
-                    "dx": -0.10432759144530732,
-                    "dy": -0.002897249812094591,
-                    "worst": 0.10432759144530732
+                    "dx": 0.06332790077388785,
+                    "dy": -0.0028056407955311218,
+                    "worst": 0.06332790077388785
                   },
                   {
                     "path": "mixed-cn-en-label/labelSub",
-                    "dx": -0.02520690242842429,
-                    "dy": 0.004981575683899519,
-                    "worst": 0.02520690242842429
+                    "dx": -0.05308098494919053,
+                    "dy": 0.0005819893173265619,
+                    "worst": 0.05308098494919053
                   }
                 ],
                 "inkMassRows": [
                   {
                     "path": "mixed-cn-en-label/labelMain",
-                    "text": "经典卡组 · 圣水消耗",
-                    "want": 1126931,
-                    "have": 1130478,
+                    "text": "经典卡组 圣水消耗",
+                    "want": 1110123,
+                    "have": 1113503,
                     "ratio": 1.003,
                     "skip": null
                   },
                   {
                     "path": "mixed-cn-en-label/labelSub",
-                    "text": "卡组等级 11",
-                    "want": 794681,
-                    "have": 793704,
-                    "ratio": 0.999,
+                    "text": "经典卡组 Elixir 11",
+                    "want": 1114536,
+                    "have": 1112351,
+                    "ratio": 0.998,
                     "skip": null
                   }
                 ],
@@ -2793,10 +3615,10 @@
                 "textRectsCount": 2,
                 "evaluatedInkMassBands": 2,
                 "skippedLowMassBands": 0,
-                "ink": 0.08593691499654336,
+                "ink": 0.05834110688180304,
                 "inkMax": 0.5,
                 "inkPass": true,
-                "inkMass": 0.0040405804187180205,
+                "inkMass": 0.003541965963812954,
                 "inkMassMax": 0.15,
                 "inkMassPass": true,
                 "paint": 0,
@@ -2805,10 +3627,10 @@
                 "blob": 0,
                 "blobMax": 16,
                 "blobPass": true,
-                "centroidWorst": 0.6347916876978559,
-                "shiftTotal": 0.12746238898053314,
-                "inkMassWorstAt": " @mixed-cn-en-label/labelMain ×1.004「经典卡组 · 圣水回复」",
-                "shiftWorstAt": " @mixed-cn-en-label/labelMain Δ(-0.09,0.00)",
+                "centroidWorst": 1.0718725875181292,
+                "shiftTotal": 0.11942267413712984,
+                "inkMassWorstAt": " @mixed-cn-en-label/labelMain ×1.004「经典卡组 圣水回复」",
+                "shiftWorstAt": " @mixed-cn-en-label/labelMain Δ(0.06,0.00)",
                 "pixelPassFour": true,
                 "label": "l1Updated.vsChromeUpdated",
                 "thresholds": {
@@ -2846,38 +3668,38 @@
                   "legacy3pxWouldPassCount": 0,
                   "inkWouldPassIfRoundedLikeOfficial": true,
                   "inkMassWouldPassIfRoundedLikeOfficial": true,
-                  "inkRounded": 0.09,
-                  "inkMassRounded": 0.004
+                  "inkRounded": 0.06,
+                  "inkMassRounded": 0.0035
                 },
                 "inkSamples": [
                   {
                     "path": "mixed-cn-en-label/labelMain",
-                    "dx": -0.08593691499654336,
-                    "dy": 0.00037727697259433044,
-                    "worst": 0.08593691499654336
+                    "dx": 0.05834110688180304,
+                    "dy": 0.0004744923489349149,
+                    "worst": 0.05834110688180304
                   },
                   {
                     "path": "mixed-cn-en-label/labelSub",
-                    "dx": -0.027095160294044077,
-                    "dy": 0.01405303671735135,
-                    "worst": 0.027095160294044077
+                    "dx": -0.051417920352995305,
+                    "dy": 0.009189154553396587,
+                    "worst": 0.051417920352995305
                   }
                 ],
                 "inkMassRows": [
                   {
                     "path": "mixed-cn-en-label/labelMain",
-                    "text": "经典卡组 · 圣水回复",
-                    "want": 1145380,
-                    "have": 1150008,
+                    "text": "经典卡组 圣水回复",
+                    "want": 1129034,
+                    "have": 1133033,
                     "ratio": 1.004,
                     "skip": null
                   },
                   {
                     "path": "mixed-cn-en-label/labelSub",
-                    "text": "卡组等级 12",
-                    "want": 805787,
-                    "have": 804182,
-                    "ratio": 0.998,
+                    "text": "经典卡组 Elixir 12",
+                    "want": 1125762,
+                    "have": 1122829,
+                    "ratio": 0.997,
                     "skip": null
                   }
                 ],
@@ -2898,10 +3720,10 @@
                 "textRectsCount": 2,
                 "evaluatedInkMassBands": 2,
                 "skippedLowMassBands": 0,
-                "ink": 0.08593691499654336,
+                "ink": 0.05834110688180304,
                 "inkMax": 0.5,
                 "inkPass": true,
-                "inkMass": 0.0040405804187180205,
+                "inkMass": 0.003541965963812954,
                 "inkMassMax": 0.15,
                 "inkMassPass": true,
                 "paint": 0,
@@ -2910,10 +3732,10 @@
                 "blob": 0,
                 "blobMax": 16,
                 "blobPass": true,
-                "centroidWorst": 0.6347916876978559,
-                "shiftTotal": 0.12746238898053314,
-                "inkMassWorstAt": " @mixed-cn-en-label/labelMain ×1.004「经典卡组 · 圣水回复」",
-                "shiftWorstAt": " @mixed-cn-en-label/labelMain Δ(-0.09,0.00)",
+                "centroidWorst": 1.0718725875181292,
+                "shiftTotal": 0.11942267413712984,
+                "inkMassWorstAt": " @mixed-cn-en-label/labelMain ×1.004「经典卡组 圣水回复」",
+                "shiftWorstAt": " @mixed-cn-en-label/labelMain Δ(0.06,0.00)",
                 "pixelPassFour": true,
                 "label": "coldL1Target.vsChromeUpdated",
                 "thresholds": {
@@ -2951,38 +3773,38 @@
                   "legacy3pxWouldPassCount": 0,
                   "inkWouldPassIfRoundedLikeOfficial": true,
                   "inkMassWouldPassIfRoundedLikeOfficial": true,
-                  "inkRounded": 0.09,
-                  "inkMassRounded": 0.004
+                  "inkRounded": 0.06,
+                  "inkMassRounded": 0.0035
                 },
                 "inkSamples": [
                   {
                     "path": "mixed-cn-en-label/labelMain",
-                    "dx": -0.08593691499654336,
-                    "dy": 0.00037727697259433044,
-                    "worst": 0.08593691499654336
+                    "dx": 0.05834110688180304,
+                    "dy": 0.0004744923489349149,
+                    "worst": 0.05834110688180304
                   },
                   {
                     "path": "mixed-cn-en-label/labelSub",
-                    "dx": -0.027095160294044077,
-                    "dy": 0.01405303671735135,
-                    "worst": 0.027095160294044077
+                    "dx": -0.051417920352995305,
+                    "dy": 0.009189154553396587,
+                    "worst": 0.051417920352995305
                   }
                 ],
                 "inkMassRows": [
                   {
                     "path": "mixed-cn-en-label/labelMain",
-                    "text": "经典卡组 · 圣水回复",
-                    "want": 1145380,
-                    "have": 1150008,
+                    "text": "经典卡组 圣水回复",
+                    "want": 1129034,
+                    "have": 1133033,
                     "ratio": 1.004,
                     "skip": null
                   },
                   {
                     "path": "mixed-cn-en-label/labelSub",
-                    "text": "卡组等级 12",
-                    "want": 805787,
-                    "have": 804182,
-                    "ratio": 0.998,
+                    "text": "经典卡组 Elixir 12",
+                    "want": 1125762,
+                    "have": 1122829,
+                    "ratio": 0.997,
                     "skip": null
                   }
                 ],
@@ -3030,6 +3852,125 @@
             "EPIC 传奇卡牌 13",
             "RARE 稀有卡牌 08"
           ],
+          "pureL1Pass": true,
+          "pureL1Admission": {
+            "slotCount": 2,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "pureL1AdmittedCount": 2,
+            "allPureL1Admitted": true,
+            "pureL1AdmissionPass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "pureL1SlotsPass": true
+          },
+          "goldenDeviceTables": {
+            "initial": {
+              "coordinateSpace": "device-px (CSS px * dpr=2)",
+              "nodes": [
+                {
+                  "path": "continuous-multichar/epicLine",
+                  "textRects": [
+                    [
+                      80,
+                      478,
+                      410.9,
+                      74
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "EPIC 传奇卡牌 12",
+                      "x": 80,
+                      "width": 410.9,
+                      "baseline": 538
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "52px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "continuous-multichar/rareLine",
+                  "textRects": [
+                    [
+                      80,
+                      588,
+                      385.04,
+                      70
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "RARE 稀有卡牌 07",
+                      "x": 80,
+                      "width": 385.04,
+                      "baseline": 644
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "48px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            },
+            "target": {
+              "coordinateSpace": "device-px (CSS px * dpr=2)",
+              "nodes": [
+                {
+                  "path": "continuous-multichar/epicLine",
+                  "textRects": [
+                    [
+                      80,
+                      478,
+                      410.9,
+                      74
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "EPIC 传奇卡牌 13",
+                      "x": 80,
+                      "width": 410.9,
+                      "baseline": 538
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "52px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "continuous-multichar/rareLine",
+                  "textRects": [
+                    [
+                      80,
+                      588,
+                      385.04,
+                      70
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "RARE 稀有卡牌 08",
+                      "x": 80,
+                      "width": 385.04,
+                      "baseline": 644
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "48px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            }
+          },
           "textRectsCounts": {
             "chromeInitial": 2,
             "chromeTarget": 2
@@ -3066,28 +4007,42 @@
             "bufferSubDataCallsForPack": 2,
             "bytesUploadedForPack": 256,
             "kernelStepsTotal": 0,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "allPureL1Admitted": true,
+            "pureL1SlotsPass": true,
             "slots": [
               {
                 "slotId": "epicLine",
+                "text": "EPIC 传奇卡牌 13",
                 "changed": true,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "count": 12,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 128,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               },
               {
                 "slotId": "rareLine",
+                "text": "RARE 稀有卡牌 08",
                 "changed": true,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "count": 12,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 128,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               }
             ]
           },
@@ -3099,6 +4054,7 @@
                 "text": "EPIC 传奇卡牌 13",
                 "count": 12,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-bold|26|700",
                 "atlasPage": 4
@@ -3108,6 +4064,7 @@
                 "text": "RARE 稀有卡牌 08",
                 "count": 12,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-regular|24|400",
                 "atlasPage": 2
@@ -3466,6 +4423,125 @@
             "2:58",
             "圣水 8/10"
           ],
+          "pureL1Pass": true,
+          "pureL1Admission": {
+            "slotCount": 2,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "pureL1AdmittedCount": 2,
+            "allPureL1Admitted": true,
+            "pureL1AdmissionPass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "pureL1SlotsPass": true
+          },
+          "goldenDeviceTables": {
+            "initial": {
+              "coordinateSpace": "device-px (CSS px * dpr=2)",
+              "nodes": [
+                {
+                  "path": "timer-l1-step/countdown",
+                  "textRects": [
+                    [
+                      80,
+                      738,
+                      167.62,
+                      116
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "2:59",
+                      "x": 80,
+                      "width": 167.62,
+                      "baseline": 830
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "80px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "timer-l1-step/fixedLabel",
+                  "textRects": [
+                    [
+                      640,
+                      758,
+                      222.62,
+                      74
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "圣水 8/10",
+                      "x": 640,
+                      "width": 222.62,
+                      "baseline": 818
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "52px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            },
+            "target": {
+              "coordinateSpace": "device-px (CSS px * dpr=2)",
+              "nodes": [
+                {
+                  "path": "timer-l1-step/countdown",
+                  "textRects": [
+                    [
+                      80,
+                      738,
+                      167.62,
+                      116
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "2:58",
+                      "x": 80,
+                      "width": 167.62,
+                      "baseline": 830
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "80px",
+                    "opacity": "1"
+                  }
+                },
+                {
+                  "path": "timer-l1-step/fixedLabel",
+                  "textRects": [
+                    [
+                      640,
+                      758,
+                      222.62,
+                      74
+                    ]
+                  ],
+                  "lines": [
+                    {
+                      "text": "圣水 8/10",
+                      "x": 640,
+                      "width": 222.62,
+                      "baseline": 818
+                    }
+                  ],
+                  "style": {
+                    "fontSize": "52px",
+                    "opacity": "1"
+                  }
+                }
+              ]
+            }
+          },
           "textRectsCounts": {
             "chromeInitial": 2,
             "chromeTarget": 2
@@ -3502,28 +4578,42 @@
             "bufferSubDataCallsForPack": 1,
             "bytesUploadedForPack": 128,
             "kernelStepsTotal": 0,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
+            "allPureL1Admitted": true,
+            "pureL1SlotsPass": true,
             "slots": [
               {
                 "slotId": "countdown",
+                "text": "2:58",
                 "changed": true,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "count": 4,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 128,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               },
               {
                 "slotId": "fixedLabel",
+                "text": "圣水 8/10",
                 "changed": false,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "same-value",
                 "count": 7,
                 "kernelSteps": 0,
                 "measureTextCalls": 0,
                 "byteLength": 0,
-                "overflow": false
+                "overflow": false,
+                "admittedAsPureL1": true
               }
             ]
           },
@@ -3535,6 +4625,7 @@
                 "text": "2:58",
                 "count": 4,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-bold|40|700",
                 "atlasPage": 5
@@ -3544,6 +4635,7 @@
                 "text": "圣水 8/10",
                 "count": 7,
                 "tier": 1,
+                "needsLayout": false,
                 "reason": "ok",
                 "groupId": "noto-regular|26|400",
                 "atlasPage": 6
@@ -3897,68 +4989,80 @@
           "chromeTarget": {
             "path": "dpr2-hud-large-digits-chrome-target.png",
             "bytes": 20069,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr2-hud-large-digits-chrome-target.png"
           },
           "l1Updated": {
             "path": "dpr2-hud-large-digits-l1-updated.png",
             "bytes": 19960,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr2-hud-large-digits-l1-updated.png"
           },
           "diff": {
             "path": "dpr2-hud-large-digits-diff.png",
             "bytes": 17673,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr2-hud-large-digits-diff.png"
           }
         },
         "mixed-cn-en-label": {
           "chromeTarget": {
             "path": "dpr2-mixed-cn-en-label-chrome-target.png",
-            "bytes": 23800,
-            "colorType": 2
+            "bytes": 24251,
+            "colorType": 2,
+            "file": "dpr2-mixed-cn-en-label-chrome-target.png"
           },
           "l1Updated": {
             "path": "dpr2-mixed-cn-en-label-l1-updated.png",
-            "bytes": 23758,
-            "colorType": 2
+            "bytes": 24306,
+            "colorType": 2,
+            "file": "dpr2-mixed-cn-en-label-l1-updated.png"
           },
           "diff": {
             "path": "dpr2-mixed-cn-en-label-diff.png",
-            "bytes": 23130,
-            "colorType": 2
+            "bytes": 24323,
+            "colorType": 2,
+            "file": "dpr2-mixed-cn-en-label-diff.png"
           }
         },
         "continuous-multichar": {
           "chromeTarget": {
             "path": "dpr2-continuous-multichar-chrome-target.png",
             "bytes": 24468,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr2-continuous-multichar-chrome-target.png"
           },
           "l1Updated": {
             "path": "dpr2-continuous-multichar-l1-updated.png",
             "bytes": 24262,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr2-continuous-multichar-l1-updated.png"
           },
           "diff": {
             "path": "dpr2-continuous-multichar-diff.png",
             "bytes": 22381,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr2-continuous-multichar-diff.png"
           }
         },
         "timer-l1-step": {
           "chromeTarget": {
             "path": "dpr2-timer-l1-step-chrome-target.png",
             "bytes": 19042,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr2-timer-l1-step-chrome-target.png"
           },
           "l1Updated": {
             "path": "dpr2-timer-l1-step-l1-updated.png",
             "bytes": 19073,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr2-timer-l1-step-l1-updated.png"
           },
           "diff": {
             "path": "dpr2-timer-l1-step-diff.png",
             "bytes": 17014,
-            "colorType": 2
+            "colorType": 2,
+            "file": "dpr2-timer-l1-step-diff.png"
           }
         }
       },
@@ -3981,8 +5085,8 @@
         "vboBytesUploadedPerStepMean": 283.52,
         "jsMsPerStepWithRenderSubmit": {
           "p50": 0.20000000298023224,
-          "p95": 0.5,
-          "max": 3.2999999970197678
+          "p95": 0.6000000014901161,
+          "max": 2.9000000059604645
         },
         "kernelSteps": 0,
         "kernelScopeNote": "L1TextSlotPacker L1 slot pack path does not call layout-kernel wasm; kernelSteps is reported by packer result and asserted 0.",
@@ -4031,7 +5135,12 @@
           "inkMassWorstAt": " @timer-l1-step/countdown ×0.982「2:58」",
           "shiftWorstAt": " @timer-l1-step/countdown Δ(2.02,0.38)",
           "pixelPassFour": false,
-          "label": "negative.shift2px"
+          "label": "negative.shift2px",
+          "candidateLinesText": [
+            "2:58",
+            "圣水 8/10"
+          ],
+          "textMismatches": 0
         },
         "passGateAfterInjection": false,
         "rejected": true,
@@ -4042,7 +5151,8 @@
         "summary": {
           "pass": false,
           "reasons": [
-            "ink-mass"
+            "ink-mass",
+            "text"
           ],
           "warnings": [],
           "textRectsSource": "golden",
@@ -4066,16 +5176,24 @@
           "inkMassWorstAt": " @timer-l1-step/countdown ×0.647「2:58」",
           "shiftWorstAt": " @timer-l1-step/countdown Δ(0.31,0.39)",
           "pixelPassFour": false,
-          "label": "negative.dropLastChar"
+          "label": "negative.dropLastChar",
+          "candidateLinesText": [
+            "2:5",
+            "圣水 8/10"
+          ],
+          "textMismatches": 1
         },
         "passGateAfterInjection": false,
-        "rejected": true
+        "rejected": true,
+        "textMismatches": 1
       },
       "sameDensityDigitSwapDisclosure": {
         "textUsed": "8:58 (same-footprint digit swap of 2:58 inside textRects)",
         "summary": {
-          "pass": true,
-          "reasons": [],
+          "pass": false,
+          "reasons": [
+            "text"
+          ],
           "warnings": [],
           "textRectsSource": "golden",
           "textRectsCount": 2,
@@ -4097,10 +5215,15 @@
           "shiftTotal": 0.6302421976816394,
           "inkMassWorstAt": " @timer-l1-step/countdown ×1.044「2:58」",
           "shiftWorstAt": " @timer-l1-step/countdown Δ(0.13,0.45)",
-          "pixelPassFour": true,
-          "label": "diagnostic.sameDensityDigitSwap"
+          "pixelPassFour": false,
+          "label": "diagnostic.sameDensityDigitSwap",
+          "candidateLinesText": [
+            "8:58",
+            "圣水 8/10"
+          ],
+          "textMismatches": 1
         },
-        "passGateAfterInjection": true,
+        "passGateAfterInjection": false,
         "officialMaskingExplanation": "Official computePaintBlob unconditionally whitens node.textRects (+1px pad) before pixelmatch/blob. Therefore substitutions inside textRects are evaluated by ink and inkMass, not paint. If replacement glyphs have nearly identical stroke mass and centroid, official gates legitimately pass it; this is disclosed, not counted as a rejection failure."
       },
       "m57EmptyTextRectsBlindnessProof": {
@@ -4149,7 +5272,12 @@
           "inkMassWorstAt": " @timer-l1-step/fixedLabel ×1.004「圣水 8/10」",
           "shiftWorstAt": " @timer-l1-step/fixedLabel Δ(4.04,0.00)",
           "pixelPassFour": false,
-          "label": "negative.shift2px"
+          "label": "negative.shift2px",
+          "candidateLinesText": [
+            "2:58",
+            "圣水 8/10"
+          ],
+          "textMismatches": 0
         },
         "passGateAfterInjection": false,
         "rejected": true,
@@ -4160,7 +5288,8 @@
         "summary": {
           "pass": false,
           "reasons": [
-            "ink-mass"
+            "ink-mass",
+            "text"
           ],
           "warnings": [],
           "textRectsSource": "golden",
@@ -4184,16 +5313,24 @@
           "inkMassWorstAt": " @timer-l1-step/countdown ×0.664「2:58」",
           "shiftWorstAt": " @timer-l1-step/countdown Δ(-0.16,0.38)",
           "pixelPassFour": false,
-          "label": "negative.dropLastChar"
+          "label": "negative.dropLastChar",
+          "candidateLinesText": [
+            "2:5",
+            "圣水 8/10"
+          ],
+          "textMismatches": 1
         },
         "passGateAfterInjection": false,
-        "rejected": true
+        "rejected": true,
+        "textMismatches": 1
       },
       "sameDensityDigitSwapDisclosure": {
         "textUsed": "8:58 (same-footprint digit swap of 2:58 inside textRects)",
         "summary": {
-          "pass": true,
-          "reasons": [],
+          "pass": false,
+          "reasons": [
+            "text"
+          ],
           "warnings": [],
           "textRectsSource": "golden",
           "textRectsCount": 2,
@@ -4215,10 +5352,15 @@
           "shiftTotal": 0.538789928719939,
           "inkMassWorstAt": " @timer-l1-step/countdown ×1.058「2:58」",
           "shiftWorstAt": " @timer-l1-step/countdown Δ(-0.17,0.32)",
-          "pixelPassFour": true,
-          "label": "diagnostic.sameDensityDigitSwap"
+          "pixelPassFour": false,
+          "label": "diagnostic.sameDensityDigitSwap",
+          "candidateLinesText": [
+            "8:58",
+            "圣水 8/10"
+          ],
+          "textMismatches": 1
         },
-        "passGateAfterInjection": true,
+        "passGateAfterInjection": false,
         "officialMaskingExplanation": "Official computePaintBlob unconditionally whitens node.textRects (+1px pad) before pixelmatch/blob. Therefore substitutions inside textRects are evaluated by ink and inkMass, not paint. If replacement glyphs have nearly identical stroke mass and centroid, official gates legitimately pass it; this is disclosed, not counted as a rejection failure."
       },
       "m57EmptyTextRectsBlindnessProof": {
@@ -4242,6 +5384,7 @@
   "measureTextBurst": {},
   "summary": {
     "scenarioCount": 4,
+    "allPureL1ScenariosAdmittedBothDpr": true,
     "allVsChromeTextGatesPassBothDpr": true,
     "negativeControlsAllTeethVerified": true,
     "measureTextZeroInL1BothDpr": true,
@@ -4251,6 +5394,14 @@
         "title": "数字 HUD 大字号（3:00 / 圣水 8/10）",
         "byDpr": {
           "dpr1": {
+            "pureL1Pass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
             "initialL1VsChromeInitial": {
               "pass": true,
               "ink": 0.3241302733547183,
@@ -4304,6 +5455,14 @@
             }
           },
           "dpr2": {
+            "pureL1Pass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
             "initialL1VsChromeInitial": {
               "pass": true,
               "ink": 0.30700989598361494,
@@ -4357,18 +5516,27 @@
             }
           }
         },
+        "pureL1PassBothDpr": true,
         "allScenariosGatePass": true
       },
       {
         "id": "mixed-cn-en-label",
-        "title": "中英文混排标签（经典卡组 · 圣水消耗）",
+        "title": "中英文混排标签（经典卡组 圣水消耗 → 经典卡组 Elixir 圣水回复）",
         "byDpr": {
           "dpr1": {
+            "pureL1Pass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
             "initialL1VsChromeInitial": {
               "pass": true,
-              "ink": 0.04802004062813057,
+              "ink": 0.18081522382925164,
               "inkPass": true,
-              "inkMass": 0.003107820344119272,
+              "inkMass": 0.009549678175729825,
               "inkMassPass": true,
               "paint": 0,
               "paintPass": true,
@@ -4381,9 +5549,9 @@
             },
             "l1UpdatedVsChromeUpdated": {
               "pass": true,
-              "ink": 0.0426786260920242,
+              "ink": 0.17665225996215858,
               "inkPass": true,
-              "inkMass": 0.002498361912569802,
+              "inkMass": 0.00992661534883621,
               "inkMassPass": true,
               "paint": 0,
               "paintPass": true,
@@ -4396,9 +5564,9 @@
             },
             "coldTargetVsChromeUpdated": {
               "pass": true,
-              "ink": 0.0426786260920242,
+              "ink": 0.17665225996215858,
               "inkPass": true,
-              "inkMass": 0.002498361912569802,
+              "inkMass": 0.00992661534883621,
               "inkMassPass": true,
               "paint": 0,
               "paintPass": true,
@@ -4417,11 +5585,19 @@
             }
           },
           "dpr2": {
+            "pureL1Pass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
             "initialL1VsChromeInitial": {
               "pass": true,
-              "ink": 0.10432759144530732,
+              "ink": 0.06332790077388785,
               "inkPass": true,
-              "inkMass": 0.0031477831230011244,
+              "inkMass": 0.003044707658512502,
               "inkMassPass": true,
               "paint": 0,
               "paintPass": true,
@@ -4434,9 +5610,9 @@
             },
             "l1UpdatedVsChromeUpdated": {
               "pass": true,
-              "ink": 0.08593691499654336,
+              "ink": 0.05834110688180304,
               "inkPass": true,
-              "inkMass": 0.0040405804187180205,
+              "inkMass": 0.003541965963812954,
               "inkMassPass": true,
               "paint": 0,
               "paintPass": true,
@@ -4449,9 +5625,9 @@
             },
             "coldTargetVsChromeUpdated": {
               "pass": true,
-              "ink": 0.08593691499654336,
+              "ink": 0.05834110688180304,
               "inkPass": true,
-              "inkMass": 0.0040405804187180205,
+              "inkMass": 0.003541965963812954,
               "inkMassPass": true,
               "paint": 0,
               "paintPass": true,
@@ -4470,6 +5646,7 @@
             }
           }
         },
+        "pureL1PassBothDpr": true,
         "allScenariosGatePass": true
       },
       {
@@ -4477,6 +5654,14 @@
         "title": "多字符连续文本（EPIC 传奇卡牌 12）",
         "byDpr": {
           "dpr1": {
+            "pureL1Pass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
             "initialL1VsChromeInitial": {
               "pass": true,
               "ink": 0.22260563784692636,
@@ -4530,6 +5715,14 @@
             }
           },
           "dpr2": {
+            "pureL1Pass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
             "initialL1VsChromeInitial": {
               "pass": true,
               "ink": 0.1232478174546481,
@@ -4583,6 +5776,7 @@
             }
           }
         },
+        "pureL1PassBothDpr": true,
         "allScenariosGatePass": true
       },
       {
@@ -4590,6 +5784,14 @@
         "title": "固定槽位计时器 L1 更新（2:59 → 2:58）",
         "byDpr": {
           "dpr1": {
+            "pureL1Pass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
             "initialL1VsChromeInitial": {
               "pass": true,
               "ink": 0.3255703293685864,
@@ -4643,6 +5845,14 @@
             }
           },
           "dpr2": {
+            "pureL1Pass": true,
+            "allSlotsTier1AndNoNeedsLayout": true,
+            "tierCounts": {
+              "tier1": 2,
+              "tier2": 0,
+              "tier3": 0
+            },
+            "needsLayoutCount": 0,
             "initialL1VsChromeInitial": {
               "pass": true,
               "ink": 0.3593925744144078,
@@ -4696,6 +5906,7 @@
             }
           }
         },
+        "pureL1PassBothDpr": true,
         "allScenariosGatePass": true
       }
     ],
@@ -4744,7 +5955,9 @@
       "dpr2-timer-l1-step-diff.png",
       "dpr2-timer-l1-step-l1-updated.png"
     ],
-    "totalPngBytes": 397548,
+    "totalPngBytes": 400822,
+    "maxSinglePngBytes": 204800,
+    "prunedCountInThisRun": 0,
     "noFontBinariesInRepo": true
   }
 }

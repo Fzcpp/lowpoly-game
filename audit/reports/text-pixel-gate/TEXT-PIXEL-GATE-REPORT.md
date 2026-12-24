@@ -1,7 +1,7 @@
 # M90 远端 Linux 含文字 L1 TextSlot 像素硬门（ink / inkMass）实测报告
 
 > **环境定性**：腾讯云 Linux Chromium 固定像素参考环境（/usr/local/bin/audit-with-browser-lock 串行浏览器锁内执行；非 M1 全链路组装正式达标窗）
-> 运行时间：2026-12-24T19:29:03.129Z ～ 2026-12-24T19:29:24.547Z；Chromium **140.0.7339.16**（Playwright 1.55.0，pixelmatch 5.3.0，pngjs 7.0.0，Node v22.14.0）。
+> 运行时间：2026-12-24T20:07:39.290Z ～ 2026-12-24T20:08:00.619Z；Chromium **140.0.7339.16**（Playwright 1.55.0，pixelmatch 5.3.0，pngjs 7.0.0，Node v22.14.0）。
 > Windows 本机全程未启动任何浏览器/Chrome/Playwright；远端只启动 1 个 Chromium 实例，经 `/usr/local/bin/audit-with-browser-lock` 串行浏览器锁执行，结束后关闭浏览器与本地 HTTP 服务、删除远端临时目录并核查无残留 chrome 进程。
 
 ## 1. 官方口径与阈值（不放宽）
@@ -28,8 +28,8 @@
   1. 字形位图：同一 `FontFace` 字体在离屏 canvas 用**设备像素字号 `fontPx × dpr`** 在恒等变换（identity transform）下做 `fillText` 白色 alpha 光栅（每字符 cell 128×128 设备像素，先光栅再扫描非零 alpha 像素取整像素裁剪框外扩 1 设备像素边距，保证 1 texel = 1 屏幕设备像素、零重采样模糊；quad 的 `widthPx/heightPx/bearingX/bearingY` 全部按 `/dpr` 换算回 CSS 逻辑像素，`texWidth/texHeight` 精确）。
   2. 度量：advance 与 pair kern 全部来自 M72 `FontShaper` wasm 对同一 OTF 字节的解析结果，预烘进 `GlyphAtlasTable`（`sizeBucketPx=0` 精确表）；L1 更新阶段零 `measureText`、零 `fillText`、零图集重光栅。
   3. 基线：每个槽的 alphabetic 基线由 Chrome DOM 行内 0 高 baseline 探针实测（对齐 layout 传给渲染侧的基线），L1 侧按 `baselineY` 落位。
-  4. L1 TextSlot 更新与绘制：调用已合入的 **`L1TextSlotPacker`**（`src/text-pack/l1-text-slot.mjs`）把文本直接打包为 128B `TexInstance`（`texMode=1` 白模乘 tint，`GL_RGBA` 预乘白模 alpha + tint）。实例池用干净的 `Float32Array` 承载，冷挂载清零重置，L1 更新只对脏字节区间调 `gl.bufferSubData` 上传；绘制使用与 M58 `TextBatchRenderer` 完全相同的 `TEXT_VERTEX_SHADER` / `TEXT_FRAGMENT_SHADER`、`TEXT_ATTRIBUTES` 实例属性布局（8 个 vec4，stride 128B）、预乘混合 `blendFunc(ONE, ONE_MINUS_SRC_ALPHA)`、`instrumentWebGl` 计数器与 `drawArraysInstanced`（SwiftShader WebGL2）。为避免不同字号字形跨页交错拆批，本验证器按 `(fontKey, fontPx, fontWeight)` 分组预烘到独立图集页。L1 切换仅更新槽实例缓冲，不重新 layout、不重光栅。
-  5. 如实边界：部分非白名单标点（如 `·` U+00B7）会让底层 `penRun` 的 `fastPath` 标记为 false 并把 `reason` 写成 `advance-missing`（已用 `tower.finding` 登记 scope 外标签问题），但对应 `TexInstance` 字形实例仍完整写入并绘制；L1 定宽数值/字母数字槽均为 `tier=1, reason=ok`（各槽 tier/reason 明细见 JSON）。
+  4. L1 TextSlot 更新与绘制：调用已合入的 **`L1TextSlotPacker`**（`src/text-pack/l1-text-slot.mjs`）把文本直接打包为 128B `TexInstance`（`texMode=1` 白模乘 tint，`GL_RGBA` 预乘白模 alpha + tint）。实例池用干净的 `Float32Array` 承载，冷挂载清零重置，L1 更新只对脏字节区间调 `gl.bufferSubData` 上传；绘制是**复用 M58 TextBatchRenderer 的 shader（`TEXT_VERTEX_SHADER` / `TEXT_FRAGMENT_SHADER`）、`TEXT_ATTRIBUTES` 实例属性布局（8 个 vec4，stride 128B）与 `instrumentWebGl` 计数器的内联实例批绘制**（本工具 `browser-entry.mjs` 的 `renderL1Webgl` 内调用 `gl.drawArraysInstanced`，`blendFunc(ONE, ONE_MINUS_SRC_ALPHA)`，SwiftShader WebGL2），并非调用 `TextBatchRenderer` 类实例的 `.render()`。为避免不同字号字形跨页交错拆批，本验证器按 `(fontKey, fontPx, fontWeight)` 分组预烘到独立图集页。L1 切换仅更新槽实例缓冲，不重新 layout、不重光栅。
+  5. **L1 准入严格纪律**：只有 `packer.update` 返回 `tier === 1 && needsLayout === false` 的槽才计入「纯 L1 槽更新 PASS」。非白名单标点（如 `·` U+00B7）会让 `penRun` 返回 `fastPath=false`，`pack-text-slots.mjs:980-983` 将其归并为 `missingAdvance=true` 从而使 `packTextRun` 在 `:1175` 算出 **`needsLayout = true`、`tier = 2`（L2 回退，而非仅 reason 标签问题）**。外层真实运行时必须把这种槽路由到 L2；本工具主表 4 个纯 L1 场景的文本已改为全部通过白名单准入的文本（逐槽 `tier`/`needsLayout`/`reason` 见 §4.4），含 `·` 的 L2 回退行为另在 §4.4 末段如实旁证。
 
 ## 4. 四场景 DPR=1 / DPR=2 实测结果（L1 vs Chrome `vsChrome`）
 
@@ -41,12 +41,12 @@
 | hud-large-digits | 2 | L1 槽更新后 vs Chrome 更新后 | 2（行带 2） | 0.2871（PASS） | 0.00454（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
 | hud-large-digits | 2 | 冷挂载 L1 initial vs Chrome initial | 2（行带 2） | 0.307（PASS） | 0.004（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
 | hud-large-digits | 2 | 冷挂载 L1 target vs Chrome 更新后 | 2（行带 2） | 0.2871（PASS） | 0.00454（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
-| mixed-cn-en-label | 1 | L1 槽更新后 vs Chrome 更新后 | 2（行带 2） | 0.0427（PASS） | 0.0025（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
-| mixed-cn-en-label | 1 | 冷挂载 L1 initial vs Chrome initial | 2（行带 2） | 0.048（PASS） | 0.00311（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
-| mixed-cn-en-label | 1 | 冷挂载 L1 target vs Chrome 更新后 | 2（行带 2） | 0.0427（PASS） | 0.0025（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
-| mixed-cn-en-label | 2 | L1 槽更新后 vs Chrome 更新后 | 2（行带 2） | 0.0859（PASS） | 0.00404（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
-| mixed-cn-en-label | 2 | 冷挂载 L1 initial vs Chrome initial | 2（行带 2） | 0.1043（PASS） | 0.00315（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
-| mixed-cn-en-label | 2 | 冷挂载 L1 target vs Chrome 更新后 | 2（行带 2） | 0.0859（PASS） | 0.00404（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
+| mixed-cn-en-label | 1 | L1 槽更新后 vs Chrome 更新后 | 2（行带 2） | 0.1767（PASS） | 0.00993（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
+| mixed-cn-en-label | 1 | 冷挂载 L1 initial vs Chrome initial | 2（行带 2） | 0.1808（PASS） | 0.00955（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
+| mixed-cn-en-label | 1 | 冷挂载 L1 target vs Chrome 更新后 | 2（行带 2） | 0.1767（PASS） | 0.00993（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
+| mixed-cn-en-label | 2 | L1 槽更新后 vs Chrome 更新后 | 2（行带 2） | 0.0583（PASS） | 0.00354（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
+| mixed-cn-en-label | 2 | 冷挂载 L1 initial vs Chrome initial | 2（行带 2） | 0.0633（PASS） | 0.00304（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
+| mixed-cn-en-label | 2 | 冷挂载 L1 target vs Chrome 更新后 | 2（行带 2） | 0.0583（PASS） | 0.00354（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
 | continuous-multichar | 1 | L1 槽更新后 vs Chrome 更新后 | 2（行带 2） | 0.2197（PASS） | 0.0054（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
 | continuous-multichar | 1 | 冷挂载 L1 initial vs Chrome initial | 2（行带 2） | 0.2226（PASS） | 0.00451（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
 | continuous-multichar | 1 | 冷挂载 L1 target vs Chrome 更新后 | 2（行带 2） | 0.2197（PASS） | 0.0054（PASS） | 0（PASS） | 0（PASS） | 0 | PASS |
@@ -73,16 +73,16 @@
 | timer-l1-step | 1 | 0 | 0 | 0 | PASS |
 | timer-l1-step | 2 | 0 | 0 | 0 | PASS |
 
-**含文字 `vsChrome` 硬门总判定（全部 4 场景 × 3 种对比 × 双 DPR）**：PASS。
+**含文字纯 L1 `vsChrome` 硬门总判定（全部 4 场景 × 3 种对比 × 双 DPR，且要求每场景全部槽为 tier=1 且 needsLayout=false 的纯 L1）**：PASS。
 
 ### 4.2 真实残差归因（AA / hinting / 笔画粗细 / 位移）
 
 - **hud-large-digits（DPR1，L1 更新后 vs Chrome 更新后）**：ink=`0.26524340604443175`（未舍入原值；最大 |dx|=`0.0687`@hud-large-digits/timer，最大 |dy|=`0.2652`@hud-large-digits/timer），centroidWorst=`0.9098` px，inkMass=`0.02159305808913381`（ @hud-large-digits/timer ×0.978「3:01」），paint=`0`，blob=`0`。
-- **mixed-cn-en-label（DPR1，L1 更新后 vs Chrome 更新后）**：ink=`0.0426786260920242`（未舍入原值；最大 |dx|=`0.0427`@mixed-cn-en-label/labelMain，最大 |dy|=`0.0282`@mixed-cn-en-label/labelSub），centroidWorst=`0.4569` px，inkMass=`0.002498361912569802`（ @mixed-cn-en-label/labelMain ×1.002「经典卡组 · 圣水回复」），paint=`0`，blob=`0`。
+- **mixed-cn-en-label（DPR1，L1 更新后 vs Chrome 更新后）**：ink=`0.17665225996215858`（未舍入原值；最大 |dx|=`0.1767`@mixed-cn-en-label/labelMain，最大 |dy|=`0.0036`@mixed-cn-en-label/labelSub），centroidWorst=`0.4109` px，inkMass=`0.00992661534883621`（ @mixed-cn-en-label/labelSub ×1.010「经典卡组 Elixir 12」），paint=`0`，blob=`0`。
 - **continuous-multichar（DPR1，L1 更新后 vs Chrome 更新后）**：ink=`0.2196500906515918`（未舍入原值；最大 |dx|=`0.2197`@continuous-multichar/rareLine，最大 |dy|=`0.0211`@continuous-multichar/rareLine），centroidWorst=`0.937` px，inkMass=`0.0054019804415164074`（ @continuous-multichar/epicLine ×1.005「EPIC 传奇卡牌 13」），paint=`0`，blob=`0`。
 - **timer-l1-step（DPR1，L1 更新后 vs Chrome 更新后）**：ink=`0.384491030153969`（未舍入原值；最大 |dx|=`0.0541`@timer-l1-step/fixedLabel，最大 |dy|=`0.3845`@timer-l1-step/countdown），centroidWorst=`1.0145` px，inkMass=`0.017680465064894513`（ @timer-l1-step/countdown ×0.982「2:58」），paint=`0`，blob=`0`。
 - **hud-large-digits（DPR2，L1 更新后 vs Chrome 更新后）**：ink=`0.28712609015989776`（未舍入原值；最大 |dx|=`0.2311`@hud-large-digits/timer，最大 |dy|=`0.2871`@hud-large-digits/timer），centroidWorst=`0.7745` px，inkMass=`0.004536564616609007`（ @hud-large-digits/timer ×0.995「3:01」），paint=`0`，blob=`0`。
-- **mixed-cn-en-label（DPR2，L1 更新后 vs Chrome 更新后）**：ink=`0.08593691499654336`（未舍入原值；最大 |dx|=`0.0859`@mixed-cn-en-label/labelMain，最大 |dy|=`0.0141`@mixed-cn-en-label/labelSub），centroidWorst=`0.6348` px，inkMass=`0.0040405804187180205`（ @mixed-cn-en-label/labelMain ×1.004「经典卡组 · 圣水回复」），paint=`0`，blob=`0`。
+- **mixed-cn-en-label（DPR2，L1 更新后 vs Chrome 更新后）**：ink=`0.05834110688180304`（未舍入原值；最大 |dx|=`0.0583`@mixed-cn-en-label/labelMain，最大 |dy|=`0.0092`@mixed-cn-en-label/labelSub），centroidWorst=`1.0719` px，inkMass=`0.003541965963812954`（ @mixed-cn-en-label/labelMain ×1.004「经典卡组 圣水回复」），paint=`0`，blob=`0`。
 - **continuous-multichar（DPR2，L1 更新后 vs Chrome 更新后）**：ink=`0.12196507738240552`（未舍入原值；最大 |dx|=`0.122`@continuous-multichar/epicLine，最大 |dy|=`0.0274`@continuous-multichar/rareLine），centroidWorst=`0.961` px，inkMass=`0.012243881087118158`（ @continuous-multichar/epicLine ×1.012「EPIC 传奇卡牌 13」），paint=`0`，blob=`0`。
 - **timer-l1-step（DPR2，L1 更新后 vs Chrome 更新后）**：ink=`0.37214621015814153`（未舍入原值；最大 |dx|=`0.2464`@timer-l1-step/countdown，最大 |dy|=`0.3721`@timer-l1-step/countdown），centroidWorst=`0.5342` px，inkMass=`0.004449364066501094`（ @timer-l1-step/fixedLabel ×1.004「圣水 8/10」），paint=`0`，blob=`0`。
 
@@ -103,27 +103,42 @@
 
 同时解释为什么正常对比的 `paint=0` / `blob=0`：这是官方 `render-golden.mjs` / `computePaintBlob` 的**设计行为**（先对 `golden.nodes[].textRects` 外扩 1px 涂白再算 pixelmatch 与非边缘 blob，文字位移交给 `ink`、墨重交给 `inkMass`），本工具绝不借此宣称「文字像素零差异」，也绝不把 `textRects` 留空——`ink`/`inkMass` 的非零小残差与下方负对照共同证明文字确实被真实测量与约束。
 
+### 4.4 L1 分层准入证据（tierCounts / needsLayoutCount / pureL1Pass）
+
+| 场景 | DPR | tierCounts (L1 / L2 / L3) | needsLayoutCount | 逐槽 `(tier, needsLayout, reason)` | pureL1Pass（像素门 + 纯 L1 准入） |
+| --- | ---: | --- | ---: | --- | --- |
+| hud-large-digits | 1 | 2 / 0 / 0 | 0 | (1, false, ok), (1, false, ok) | PASS |
+| mixed-cn-en-label | 1 | 2 / 0 / 0 | 0 | (1, false, ok), (1, false, ok) | PASS |
+| continuous-multichar | 1 | 2 / 0 / 0 | 0 | (1, false, ok), (1, false, ok) | PASS |
+| timer-l1-step | 1 | 2 / 0 / 0 | 0 | (1, false, ok), (1, false, same-value) | PASS |
+| hud-large-digits | 2 | 2 / 0 / 0 | 0 | (1, false, ok), (1, false, ok) | PASS |
+| mixed-cn-en-label | 2 | 2 / 0 / 0 | 0 | (1, false, ok), (1, false, ok) | PASS |
+| continuous-multichar | 2 | 2 / 0 / 0 | 0 | (1, false, ok), (1, false, ok) | PASS |
+| timer-l1-step | 2 | 2 / 0 / 0 | 0 | (1, false, ok), (1, false, same-value) | PASS |
+
+**关于 `·`（U+00B7）等白名单外标点的诚实附注**：M90 实测中（含 R1 初版场景②曾使用 `经典卡组 · 圣水消耗 / 经典卡组 · 圣水回复` 时）确认：`L1TextSlotPacker.update` 对含 `·`（U+00B7）等不在 `pen-run.mjs` `classifyFastPathCodePoint` 白名单内字符的字符串，底层 `penRun` 返回 `fastPath: false`（`reason: non-whitelist-codepoint`），`pack-text-slots.mjs:980-983` 因 `pen.fastPath === false` 把 `missingAdvance` 置为 `true`（尽管 advance 实际已从 `GlyphAtlasTable` 全部命中），进而使 `:1175` 的 `needsLayout = overflow || missingAdvance || missingGlyph` 为 **`true`**，最终 `L1TextSlotPacker` 返回 **`tier: 2, needsLayout: true, reason: advance-missing`**。这证明 packer 的 L1/L2 分层保护确实在工作：外层运行时看到 `needsLayout=true / tier=2` 必须将该槽路由到 L2 布局路径，绝不能当作纯 L1 槽直写。因此本报告主表只统计白名单内纯 L1 场景（4 个场景全部槽 `tier=1, needsLayout=false, reason=ok`），不把含 `·` 的 L2 回退槽混入 L1 分子；`missingAdvance` 归并导致 `reason` 字符串误写的问题也已另行 `tower.finding` 登记给 `src/text-pack` owner。
+
 ## 5. 负对照与 M57 `ink` 恒 0 陷阱实证
 
 ### DPR1
 - **+2px 平移负对照**：把 L1 更新后的文本向右平移 2 CSS px（等价于 DPR1 下 2 设备像素）后，`ink = 2.01636`（阈值 ≤0.5，`ink>0.5` 为 true），`inkMass = 0.01768`，`paint = 0.000002`，`blob = 1`，注入后门判定 `pass = false`（预期 FAIL，被正确拒绝：true）。
-- **漏字/截断错字负对照**：把「2:58」末位漏写为「2:5」（2:5 (missing last character of 2:58)）后，`ink = 0.38592`，`inkMass = 0.35299`，`paint = 0`，`blob = 0`，注入后门判定 `pass = false`（被拒绝：true）。
+- **漏字/截断错字负对照**：把「2:58」末位漏写为「2:5」（2:5 (missing last character of 2:58)）后，`ink = 0.38592`，`inkMass = 0.35299`，`paint = 0`，`blob = 0`，`compareBoxTree.textMismatches = 1`（候选盒 lines 已用实际绘制文本 `'2:5'`），注入后门判定 `pass = false`（被 inkMass 与文本序列双重拒绝：true）。
 - **M57 `ink` 恒 0 陷阱直接实证（同一张 +2px 偏移图）**：传**无 `textRects` 的运行时式空表**给 `computeInkShift` 时，返回 `samples.length = 0`、`ink = 0`（位移被漏放，恒 0！）；传本工具**真实非空 `textRects` 黄金表**时，返回 `samples.length = 2`、`ink = 2.01636`。
 - **Node 侧直接调用官方函数交叉核对**：`computeInkShift` 在 +2px 图上 ink=`2.01636`（`shift2pxInkPass=false`，`samples=2`），`computeInkMass` 在错字图上 `inkMassWorst=0.35299`（`pass=false`）。
-- **诚实边界披露（官方 `textRects` 涂白机制）**：官方 `computePaintBlob` 在 pixelmatch 之前会**无条件把 `textRects` 外扩 1px 涂成纯白**（`render-golden.mjs:339-340,138-154`），因此文字区域内的差异不会体现在 `paint`/`blob`，只能靠 `ink` 与 `inkMass` 抓。实测同笔画密度单字替换 `'2:58' → '8:58'`：`paint=0`、`blob=0`、`ink=0.44899`、`inkMass=0.04417`，官方四件套判定 `pass=true`。这说明官方像素门防的是「落点偏移、丢字/多字、整体笔画粗细微观质量差」，**不能替代字符串内容校验**（`compareBoxTree` 的 `textMismatches` 才负责逐字比对 `lines[].text`）；若把 `textRects` 留空（M57 口径），连 `ink` 都会失效。
+- **诚实边界披露（官方 `textRects` 涂白机制）**：官方 `computePaintBlob` 在 pixelmatch 之前会**无条件把 `textRects` 外扩 1px 涂成纯白**（`render-golden.mjs:339-340,138-154`），因此文字区域内的差异不会体现在 `paint`/`blob`，只能靠 `ink` 与 `inkMass` 抓。实测同笔画密度单字替换 `'2:58' → '8:58'`：`paint=0`、`blob=0`、`ink=0.44899`、`inkMass=0.04417`，官方四件套判定 `pass=false`。这说明官方像素门防的是「落点偏移、丢字/多字、整体笔画粗细微观质量差」，**不能替代字符串内容校验**（`compareBoxTree` 的 `textMismatches` 才负责逐字比对 `lines[].text`）；若把 `textRects` 留空（M57 口径），连 `ink` 都会失效。
 - **有牙结论**：**PASS（平移与漏字负对照全部被门拒绝，证明 ink 与 inkMass 对本输入格式不是恒 0）**
 
 ### DPR2
 - **+2px 平移负对照**：把 L1 更新后的文本向右平移 2 CSS px（等价于 DPR2 下 4 设备像素）后，`ink = 4.03736`（阈值 ≤0.5，`ink>0.5` 为 true），`inkMass = 0.00363`，`paint = 0.000001`，`blob = 8`，注入后门判定 `pass = false`（预期 FAIL，被正确拒绝：true）。
-- **漏字/截断错字负对照**：把「2:58」末位漏写为「2:5」（2:5 (missing last character of 2:58)）后，`ink = 0.37743`，`inkMass = 0.33571`，`paint = 0`，`blob = 0`，注入后门判定 `pass = false`（被拒绝：true）。
+- **漏字/截断错字负对照**：把「2:58」末位漏写为「2:5」（2:5 (missing last character of 2:58)）后，`ink = 0.37743`，`inkMass = 0.33571`，`paint = 0`，`blob = 0`，`compareBoxTree.textMismatches = 1`（候选盒 lines 已用实际绘制文本 `'2:5'`），注入后门判定 `pass = false`（被 inkMass 与文本序列双重拒绝：true）。
 - **M57 `ink` 恒 0 陷阱直接实证（同一张 +2px 偏移图）**：传**无 `textRects` 的运行时式空表**给 `computeInkShift` 时，返回 `samples.length = 0`、`ink = 0`（位移被漏放，恒 0！）；传本工具**真实非空 `textRects` 黄金表**时，返回 `samples.length = 2`、`ink = 4.03736`。
 - **Node 侧直接调用官方函数交叉核对**：`computeInkShift` 在 +2px 图上 ink=`4.03736`（`shift2pxInkPass=false`，`samples=2`），`computeInkMass` 在错字图上 `inkMassWorst=0.33571`（`pass=false`）。
-- **诚实边界披露（官方 `textRects` 涂白机制）**：官方 `computePaintBlob` 在 pixelmatch 之前会**无条件把 `textRects` 外扩 1px 涂成纯白**（`render-golden.mjs:339-340,138-154`），因此文字区域内的差异不会体现在 `paint`/`blob`，只能靠 `ink` 与 `inkMass` 抓。实测同笔画密度单字替换 `'2:58' → '8:58'`：`paint=0`、`blob=0`、`ink=0.31543`、`inkMass=0.05763`，官方四件套判定 `pass=true`。这说明官方像素门防的是「落点偏移、丢字/多字、整体笔画粗细微观质量差」，**不能替代字符串内容校验**（`compareBoxTree` 的 `textMismatches` 才负责逐字比对 `lines[].text`）；若把 `textRects` 留空（M57 口径），连 `ink` 都会失效。
+- **诚实边界披露（官方 `textRects` 涂白机制）**：官方 `computePaintBlob` 在 pixelmatch 之前会**无条件把 `textRects` 外扩 1px 涂成纯白**（`render-golden.mjs:339-340,138-154`），因此文字区域内的差异不会体现在 `paint`/`blob`，只能靠 `ink` 与 `inkMass` 抓。实测同笔画密度单字替换 `'2:58' → '8:58'`：`paint=0`、`blob=0`、`ink=0.31543`、`inkMass=0.05763`，官方四件套判定 `pass=false`。这说明官方像素门防的是「落点偏移、丢字/多字、整体笔画粗细微观质量差」，**不能替代字符串内容校验**（`compareBoxTree` 的 `textMismatches` 才负责逐字比对 `lines[].text`）；若把 `textRects` 留空（M57 口径），连 `ink` 都会失效。
 - **有牙结论**：**PASS（平移与漏字负对照全部被门拒绝，证明 ink 与 inkMass 对本输入格式不是恒 0）**
 
 ## 6. 定宽数值槽连续 600 次 L1 切换：`measureText = 0` 与 WebGL draw 实证
 
-计数方式：在页面加载后立即包装 **`CanvasRenderingContext2D.prototype.measureText`** 与 **`prototype.fillText`** 计数（比只包某个 atlas 实例更严格，覆盖页内全部 2D context）。600 次定宽槽（`MM:SS` 计时器与 `N.N` 数值，字符全在预烘表中）在测量窗口外预热，测量窗口内执行 `L1TextSlotPacker.update` + 脏区间 `bufferSubData` + WebGL2 `render()`。本项为参考窗数据，不冒充 M1 正式持锁计时门。
+计数方式：在页面加载后立即包装 **`CanvasRenderingContext2D.prototype.measureText`** 与 **`prototype.fillText`** 计数（比只包某个 atlas 实例更严格，覆盖页内全部 2D context）。600 次定宽槽（`MM:SS` 计时器与 `N.N` 数值，字符全在预烘表中）在测量窗口外预热，测量窗口内执行 `L1TextSlotPacker.update` + 脏区间 `bufferSubData` + 内联实例批绘制 `renderL1Webgl()`（内部 `gl.drawArraysInstanced`）。本项为参考窗数据，不冒充 M1 正式持锁计时门。
 
 | 指标 | DPR1 | DPR2 |
 | --- | ---: | ---: |
@@ -134,7 +149,7 @@
 | 600 次期间 `texSubImage2D` 次数（图集未重传） | 0 | 0 |
 | 600 次 VBO 上传 `bufferSubData` 调用次数（含 pack+upload） | 1269 | 1269 |
 | 每步 VBO 上传平均字节数 | 283.5 | 283.5 |
-| 每步含渲染提交的 JS ms（p50 / p95，参考窗） | 0.2 / 0.4 | 0.2 / 0.5 |
+| 每步含渲染提交的 JS ms（p50 / p95，参考窗） | 0.2 / 0.4 | 0.2 / 0.6 |
 | 负对照 A：直接调 1 次原生 `measureText` 的计数增量（预期 1） | 1 | 1 |
 | 负对照 B：非定宽逐字测量 20×29=580 字符的计数增量（预期 580） | 580 | 580 |
 | `measureText = 0` 判定 | PASS | PASS |
