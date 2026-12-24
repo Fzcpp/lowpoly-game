@@ -168,7 +168,13 @@ const LONGHAND_INITIAL_VALUES = Object.freeze({
 });
 
 function hasVarOrEnv(value) {
-  return /(?:\bvar|\benv)\s*\(/i.test(String(value));
+  return hasDeferredCssFunction(value);
+}
+
+function hasDeferredCssFunction(value) {
+  // CSS Custom Properties (var/env), CSS Values 4 attr(), and CSS Values math functions (calc/min/max/clamp)
+  // are all syntactically valid at parse time and participate in cascade — never drop them pre-cascade.
+  return /(?:\bvar|\benv|\battr|\bcalc|\bmin|\bmax|\bclamp)\s*\(/i.test(String(value));
 }
 
 const SHORTHAND_PROPS = new Set([
@@ -1345,37 +1351,59 @@ function uaDefaultDisplayForTag(tag) {
 }
 
 function normalizeClasses(node, stringsPool) {
-  let raw;
-  if (node) {
-    if (node.staticClasses !== undefined) raw = node.staticClasses;
-    else if (node.staticClassList !== undefined) raw = node.staticClassList;
-    else if (node.classes !== undefined) raw = node.classes;
-    else if (node.className !== undefined) raw = node.className;
-    else if (node.attrs && node.attrs.class !== undefined) raw = node.attrs.class;
-    else if (node.staticClassListStrIdx !== undefined && stringsPool && stringsPool[node.staticClassListStrIdx] !== undefined) raw = stringsPool[node.staticClassListStrIdx];
-    else if ((Array.isArray(node) || ArrayBuffer.isView(node)) && stringsPool && stringsPool[node[2]] !== undefined) raw = stringsPool[node[2]];
+  if (!node || typeof node !== 'object') return [];
+  const out = [];
+  const addRaw = (raw) => {
+    if (raw === undefined || raw === null) return;
+    let list = [];
+    if (Array.isArray(raw)) list = raw.map(String);
+    else if (raw instanceof Set) list = Array.from(raw).map(String);
+    else if (typeof raw === 'string') list = raw.split(/\s+/);
+    for (const c of list) {
+      const v = String(c).trim();
+      if (v && !out.includes(v)) out.push(v);
+    }
+  };
+  // Merge class sources (attributes class + staticClasses/className/classes) without dropping classes:
+  addRaw(node.attributes && node.attributes.class);
+  addRaw(node.attrs && node.attrs.class);
+  addRaw(node.staticClasses);
+  addRaw(node.staticClassList);
+  addRaw(node.classes);
+  addRaw(node.className);
+  if (node.staticClassListStrIdx !== undefined && stringsPool && stringsPool[node.staticClassListStrIdx] !== undefined) {
+    addRaw(stringsPool[node.staticClassListStrIdx]);
+  } else if ((Array.isArray(node) || ArrayBuffer.isView(node)) && stringsPool && stringsPool[node[2]] !== undefined) {
+    addRaw(stringsPool[node[2]]);
   }
-  if (Array.isArray(raw)) return raw.map(String).filter(Boolean);
-  if (raw instanceof Set) return Array.from(raw).map(String);
-  if (typeof raw === 'string') return raw.split(/\s+/).filter(Boolean);
-  return [];
+  return out;
 }
 
-function normalizeAttrs(node) {
+function getAttrStyleRaw(node) {
+  if (!node || typeof node !== 'object') return null;
+  if (isPlainObj(node.attrs) && typeof node.attrs.style === 'string' && node.attrs.style.trim() !== '') return node.attrs.style;
+  if (isPlainObj(node.attributes) && typeof node.attributes.style === 'string' && node.attributes.style.trim() !== '') return node.attributes.style;
+  if (typeof node.style === 'string' && node.style.trim() !== '') return node.style;
+  return null;
+}
+
+function normalizeAttrs(node, stringsPool) {
   const out = {};
   if (node && isPlainObj(node.attributes)) {
     for (const [k, v] of Object.entries(node.attributes)) {
-      if (k === "style") continue; // inline style handled via style field, not attribute string matching here
-      if (v !== undefined && v !== null && typeof v !== "object") out[k] = String(v);
+      if (v !== undefined && v !== null && typeof v !== 'object') out[k] = String(v);
     }
   }
   if (node && isPlainObj(node.attrs)) {
     for (const [k, v] of Object.entries(node.attrs)) {
-      if (k === "style") continue;
-      if (v !== undefined && v !== null && typeof v !== "object") out[k] = String(v);
+      if (v !== undefined && v !== null && typeof v !== 'object') out[k] = String(v);
     }
   }
   if (node && node.id !== undefined && node.id !== null && !Array.isArray(node)) out.id = node.id;
+  const classes = normalizeClasses(node, stringsPool);
+  if (classes.length > 0) out.class = classes.join(' ');
+  const inlineStyleText = collectInlineStyleText(node);
+  if (inlineStyleText !== null) out.style = inlineStyleText;
   return out;
 }
 
@@ -1495,7 +1523,7 @@ function summarizeForSelector(node, stringsPool, structural, prevSiblingsSummary
   const out = {
     tag: tagOfNode(node, stringsPool),
     classes: normalizeClasses(node, stringsPool),
-    attrs: normalizeAttrs(node),
+    attrs: normalizeAttrs(node, stringsPool),
     pseudoStates,
   };
   if (node.id !== undefined && !Array.isArray(node)) out.id = node.id;
@@ -1504,12 +1532,52 @@ function summarizeForSelector(node, stringsPool, structural, prevSiblingsSummary
   return out;
 }
 
-function getInlineStyleSource(node) {
+function collectInlineStyleText(node) {
   if (!node || typeof node !== 'object' || Array.isArray(node)) return null;
-  if (node.style !== undefined && node.style !== null) return node.style;
-  if (node.inlineStyle !== undefined && node.inlineStyle !== null) return node.inlineStyle;
-  if (node.cssText !== undefined && node.cssText !== null) return node.cssText;
-  return null;
+  const parts = [];
+  if (typeof node.style === 'string' && node.style.trim() !== '') parts.push(node.style);
+  else if (isPlainObj(node.style)) {
+    // object style handled as parsed declarations; still synthesize an attribute string for [style] matching:
+    parts.push(Object.entries(node.style).map(([k, v]) => String(k) + ':' + String(v)).join(';'));
+  }
+  if (typeof node.inlineStyle === 'string' && node.inlineStyle.trim() !== '' && !parts.includes(node.inlineStyle)) parts.push(node.inlineStyle);
+  if (typeof node.cssText === 'string' && node.cssText.trim() !== '' && !parts.includes(node.cssText)) parts.push(node.cssText);
+  const attrStyle = getAttrStyleRaw(node);
+  if (attrStyle !== null && !parts.includes(attrStyle)) parts.push(attrStyle);
+  if (parts.length === 0) return null;
+  return parts.join('; ');
+}
+
+function getInlineStyleSources(node) {
+  // Returns array of distinct inline declaration sources; combine without double-applying identical strings:
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return [];
+  const out = [];
+  const add = (v) => {
+    if (v === undefined || v === null) return;
+    if (typeof v === 'string' && v.trim() === '') return;
+    if (isPlainObj(v) && Object.keys(v).length === 0) return;
+    out.push(v);
+  };
+  add(node.style);
+  add(node.inlineStyle);
+  add(node.cssText);
+  if (isPlainObj(node.attrs)) add(node.attrs.style);
+  if (isPlainObj(node.attributes)) add(node.attributes.style);
+  // Deduplicate identical string values (attrs.style and node.style may be the same string):
+  const uniq = [];
+  for (const s of out) {
+    if (typeof s === 'string' && uniq.some((u) => typeof u === 'string' && u.trim() === s.trim())) continue;
+    uniq.push(s);
+  }
+  return uniq;
+}
+
+function getInlineStyleSource(node) {
+  const list = getInlineStyleSources(node);
+  if (list.length === 0) return null;
+  if (list.length === 1) return list[0];
+  // Multiple distinct sources (e.g. both node.style and attrs.style differ): apply as separate sources in computeResolvedStyleMap.
+  return list[0];
 }
 
 function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
@@ -1523,7 +1591,15 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
     self: summarizeForSelector(info.node || {}, stringsPool, info.structural),
   };
   if (contextFlags.knowsAncestors) {
-    stateContext.ancestors = info.ancestorNodesNearestFirst.map((n, i) => summarizeForSelector(n, stringsPool, info.ancestorStructuresNearestFirst[i]));
+    stateContext.ancestors = info.ancestorNodesNearestFirst.map((n, i) => {
+      const summary = summarizeForSelector(n, stringsPool, info.ancestorStructuresNearestFirst[i]);
+      const ancPrev = computePrevSiblingsForAncestorNode(n, model);
+      if (ancPrev !== null) {
+        summary.prevSiblings = ancPrev.map((sib) => summarizeForSelector(sib, stringsPool));
+        summary.prevSiblingsFromNearest = true;
+      }
+      return summary;
+    });
   }
   if (contextFlags.knowsPrevSiblings) {
     stateContext.prevSiblings = info.prevSiblingNodes.map((n) => summarizeForSelector(n, stringsPool));
@@ -1590,8 +1666,10 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
   };
 
   if (info.node) {
-    const inlineSrc = getInlineStyleSource(info.node);
-    if (inlineSrc != null) putLocal(inlineSrc, 'inline', 'node inline style');
+    const inlineSources = getInlineStyleSources(info.node);
+    for (let si = 0; si < inlineSources.length; si += 1) {
+      putLocal(inlineSources[si], 'inline', 'node inline style #' + si);
+    }
     if (opts.allowComputedStyleOverlay === true) {
       const compSrc = info.node.computedStyle != null ? info.node.computedStyle : info.node.computedStyles;
       if (compSrc != null) putLocal(compSrc, 'computed', 'node computedStyle');
@@ -1644,6 +1722,29 @@ function applySlotStyleOverlay(baseEntry, slot, opts) {
     applySource(slot.computedStyle, 'computed', 'slot.computedStyle', 200000);
   }
   return { values: merged, meta, uncertainSelectors: baseEntry.uncertainSelectors || [], pseudoSelectors: baseEntry.pseudoSelectors || [], unmodeledMatchedProps, allMatched };
+}
+
+function computePrevSiblingsForFlatIdx(fIdx, model) {
+  if (!model.hasNodes || fIdx === null || fIdx === undefined || fIdx < 0 || fIdx >= model.flat.length) return null;
+  const p = model.parentIdx[fIdx];
+  const sibs = model.childrenOfParent.get(p) || [];
+  const pos = sibs.indexOf(fIdx);
+  if (pos < 0) return null;
+  // M66 expects nearest-first order when prevSiblingsFromNearest === true (i=0 is immediately preceding sibling):
+  const out = [];
+  for (let k = pos - 1; k >= 0; k -= 1) out.push(model.flat[sibs[k]]);
+  return out;
+}
+
+function computePrevSiblingsForAncestorNode(nodeObj, model) {
+  if (!model.hasNodes || !nodeObj) {
+    if (nodeObj && Array.isArray(nodeObj.prevSiblings)) return nodeObj.prevSiblings;
+    return null;
+  }
+  const fIdx = model.rawIndexOf.has(nodeObj) ? model.rawIndexOf.get(nodeObj) : model.flat.indexOf(nodeObj);
+  if (fIdx !== -1 && fIdx !== undefined) return computePrevSiblingsForFlatIdx(fIdx, model);
+  if (Array.isArray(nodeObj.prevSiblings)) return nodeObj.prevSiblings;
+  return null;
 }
 
 function findTargetAndAncestors(slot, ctx, model) {
@@ -1768,8 +1869,8 @@ function findTargetAndAncestors(slot, ctx, model) {
         const af = model.hasNodes ? (rawIndexOf.has(ancNode) ? rawIndexOf.get(ancNode) : null) : null;
         return buildStructuralForFlatIdx(af, model, ancNode && ancNode.structural);
       }),
-      prevSiblingNodes: [],
-      knowsPrevSiblingsForSelf: fIdx !== null,
+      prevSiblingNodes: computePrevSiblingsForFlatIdx(fIdx, model) || [],
+      knowsPrevSiblingsForSelf: computePrevSiblingsForFlatIdx(fIdx, model) !== null,
       structural: buildStructuralForFlatIdx(fIdx, model, a && a.structural),
     };
   });
@@ -2305,7 +2406,7 @@ function checkSlotTextSideEffects(map, opts, slot, pseudoSelectors) {
     return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.TEXT_STATE_PSEUDO_UNSAFE, detail: "slot matches content-sensitive pseudo selector(s)" };
   }
   const dir = normVal(map.get("direction") || "ltr");
-  if (dir === "rtl" || dir === "inherit" || dir === "unproven") {
+  if (dir === "rtl" || dir === "inherit" || dir === "unproven" || dir === "auto") {
     return { ok: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.DIRECTION_RTL_NOT_L1_COMPATIBLE, detail: "computed direction:" + dir + " rejected for L1 by M26 pen-run.mjs:407-409 (needsLayout=true, layoutReason=direction-rtl)" };
   }
   const ws = normVal(map.get("white-space") || "normal");
@@ -2590,22 +2691,47 @@ function runSlotProof(slot, ctx, opts, prepared) {
 
   // Resolve inherited writing-mode and direction along DOM ancestor chain (CSS inherited properties).
   const resolvedWritingMode = new Array(chainInfos.length).fill('horizontal-tb');
-  const resolvedDirection = new Array(chainInfos.length).fill('ltr');
   for (let i = 0; i < chainInfos.length; i += 1) {
     const dp = domParentIndexOf(i);
     const parentWm = (dp !== null && dp !== undefined && dp >= 0) ? resolvedWritingMode[dp] : 'horizontal-tb';
     const rawWm = maps[i].values.get('writing-mode');
     const w = rawWm === undefined ? 'inherit' : normVal(rawWm);
-    if (w === 'inherit' || w === 'unset') resolvedWritingMode[i] = w === 'unset' ? 'horizontal-tb' : parentWm;
-    else if (w === 'initial' || w === 'revert' || w === 'revert-layer') resolvedWritingMode[i] = 'horizontal-tb';
+    if (w === 'inherit') resolvedWritingMode[i] = parentWm;
+    else if (w === 'initial' || w === 'unset' || w === 'revert' || w === 'revert-layer') resolvedWritingMode[i] = 'horizontal-tb';
     else resolvedWritingMode[i] = w;
+  }
 
-    const rawDirCss = maps[i].values.get('direction');
-    const d = rawDirCss === undefined ? 'inherit' : normVal(rawDirCss);
+  const resolvedDirection = new Array(chainInfos.length).fill('ltr');
+  for (let i = 0; i < chainInfos.length; i += 1) {
+    const dp = domParentIndexOf(i);
     const parentDir = (dp !== null && dp !== undefined && dp >= 0) ? resolvedDirection[dp] : 'ltr';
-    if (d === 'inherit' || d === 'unset') resolvedDirection[i] = parentDir;
-    else if (d === 'initial' || d === 'revert' || d === 'revert-layer') resolvedDirection[i] = 'ltr';
-    else resolvedDirection[i] = d;
+    const nodeObj = chainInfos[i].node;
+    const rawDirAttr = nodeObj && typeof nodeObj === 'object'
+      ? (nodeObj.dir !== undefined && nodeObj.dir !== null ? nodeObj.dir
+        : (isPlainObj(nodeObj.attrs) && nodeObj.attrs.dir !== undefined ? nodeObj.attrs.dir
+          : (isPlainObj(nodeObj.attributes) && nodeObj.attributes.dir !== undefined ? nodeObj.attributes.dir : undefined)))
+      : undefined;
+    const dirAttrVal = rawDirAttr !== undefined ? normVal(rawDirAttr) : null;
+    let uaDir = parentDir; // default inherited direction when neither CSS direction nor valid dir attribute applies
+    if (dirAttrVal === 'rtl') uaDir = 'rtl';
+    else if (dirAttrVal === 'ltr') uaDir = 'ltr';
+    else if (dirAttrVal !== null) {
+      // dir="auto" or invalid non-empty dir attribute value: text-dependent first-strong direction -> cannot prove ltr statically.
+      uaDir = 'auto';
+    }
+
+    // Author CSS declarations (rules + inline style) on direction override UA [dir] rule regardless of selector specificity:
+    // maps[i].values.get('direction') already holds the winning author/inline CSS declaration value after full cascade.
+    const rawDirCss = maps[i].values.get('direction');
+    if (rawDirCss === undefined || rawDirCss === null || rawDirCss === '') {
+      resolvedDirection[i] = uaDir;
+    } else {
+      const d = normVal(rawDirCss);
+      if (d === 'inherit' || d === 'unset') resolvedDirection[i] = d === 'unset' ? parentDir : parentDir;
+      else if (d === 'initial' || d === 'revert' || d === 'revert-layer') resolvedDirection[i] = 'ltr';
+      else if (d === 'rtl' || d === 'ltr') resolvedDirection[i] = d;
+      else resolvedDirection[i] = 'auto';
+    }
   }
 
   for (let i = 0; i < chainInfos.length; i += 1) {
@@ -2703,7 +2829,7 @@ function runSlotProof(slot, ctx, opts, prepared) {
       return {
         cbFixed: Boolean(pr && pr.fixed),
         cbLabel: `containing block chain[${lp}] (display:${pDisp}, width ${pr && pr.fixed ? 'proven fixed' : 'unproven'})`,
-        isFlexItem: isFlexDisplay(pDisp) && dirKnown,
+        isFlexItem: isFlexDisplay(pDisp),
         flexDirectionUnproven: isFlexDisplay(pDisp) && (!dirKnown || resolvedWritingMode[lp] !== 'horizontal-tb'),
         flexMainAxisHorizontal: mainAxisHorizontal,
         parentFlexDirection: parentFlexDir,

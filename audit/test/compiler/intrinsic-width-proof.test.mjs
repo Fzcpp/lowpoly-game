@@ -31,8 +31,15 @@ import {
 import { decodeIntrinsicWidthIsolation } from '../../src/ir-loader/patch-codec.mjs';
 import { validateAir1Bytes } from '../../src/package-validator/validate-bundle.mjs';
 import { SHORTHAND_CHILDREN_MAP as PROVER_SHORTHAND_CHILDREN_MAP, parseDeclarations } from '../../tools/compiler/intrinsic-width-proof.mjs';
+import { parseSelector } from '../../tools/css-state-compiler/selector-ast.mjs';
 import { INTRINSIC_WIDTH_PROOF_VERSION as PROVER_VERSION } from '../../tools/compiler/intrinsic-width-proof.mjs';
 import { compileM0aReportToAir1 as compileM0aR4 } from '../../tools/compiler/from-m0a.mjs';
+import {
+  createElement,
+  appendChild,
+  oracleMatchesSelectorList,
+  createRng,
+} from '../css-state-compiler/mini-dom-oracle.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
@@ -298,7 +305,7 @@ test('negative library: >= 26 conservative patterns all proven false (prevent te
       label: 'unresolved calc() width expression',
       slot: { type: 'text', style: { display: 'block', width: 'calc(100px + 2px)' } },
       ctx: null,
-      reasonCode: 'width-unresolved-expression',
+      reasonCode: 'unproven-value-in-effect',
     },
     {
       label: 'em unit width depends on font metrics',
@@ -1793,4 +1800,613 @@ test('R3 previously approved positive cases remain proven true (no regression)',
       { tag: 'div', parentLocalIndex: 0, style: 'position: fixed; width: 100%' },
     ],
   }, { viewportWidthPx: 1280 }).proven, true);
+});
+
+test('R4 review P1-1 reproductions: ancestor +/~ sibling context, [class]/[style] attribute selectors, attrs.style', () => {
+  // (a) Verbatim review ctxA: ancestor .sib + .panel has aside.sib preceding it:
+  const ctxA = {
+    nodes: [
+      { tag: 'div', style: 'display: block; width: 800px' },
+      { tag: 'aside', parentLocalIndex: 0, staticClasses: 'sib' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'panel' },
+      { tag: 'div', parentLocalIndex: 2, staticClasses: 'score' },
+    ],
+    rules: [
+      { selector: '.panel', declarations: 'display: block; width: 400px' },
+      { selector: '.score', declarations: 'display: block; width: 100%' },
+      { selector: '.sib + .panel', declarations: 'display: inline-block; width: auto' },
+    ],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 3 }, ctxA).proven, false);
+
+  // Also ~ sibling combinator and chain-ancestor subject (.sib + .panel .score):
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 3 }, {
+    ...ctxA,
+    rules: [{ selector: '.panel', declarations: 'display: block; width: 400px' }, { selector: '.score', declarations: 'display: block; width: 100%' }, { selector: '.sib ~ .panel', declarations: 'display: inline-block; width: auto' }],
+  }).proven, false);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 3 }, {
+    ...ctxA,
+    rules: [{ selector: '.panel', declarations: 'display: block; width: 400px' }, { selector: '.score', declarations: 'display: block; width: 100%' }, { selector: '.sib + .panel .score', declarations: 'width: auto' }],
+  }).proven, false);
+
+  // (b) Verbatim review ctxB: div[class]:
+  const ctxB = {
+    nodes: [
+      { tag: 'div', style: 'display: block; width: 800px' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'score' },
+    ],
+    rules: [
+      { selector: '.score', declarations: 'display: block; width: 150px' },
+      { selector: 'div[class]', declarations: 'display: inline-block; width: auto' },
+    ],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctxB).proven, false);
+
+  // [class~="score"] also matches:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    ...ctxB,
+    rules: [{ selector: '.score', declarations: 'display: block; width: 150px' }, { selector: '[class~="score"]', declarations: 'width: auto' }],
+  }).proven, false);
+
+  // (c) Verbatim review ctxC: .score[style] when node.style is non-empty ('color: red'):
+  const ctxC = {
+    nodes: [
+      { tag: 'div', style: 'display: block; width: 800px' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'score', style: 'color: red' },
+    ],
+    rules: [
+      { selector: '.score', declarations: 'display: block; width: 150px' },
+      { selector: '.score[style]', declarations: 'width: auto' },
+    ],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctxC).proven, false);
+
+  // (d) Verbatim review ctxD: attrs.style inline style:
+  const ctxD = {
+    nodes: [
+      { tag: 'div', style: 'display: block; width: 800px' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'score', attrs: { style: 'display: inline-block; width: auto' } },
+    ],
+    rules: [{ selector: '.score', declarations: 'display: block; width: 150px' }],
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctxD).proven, false);
+  // attributes.style form too:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    ...ctxD,
+    nodes: [
+      { tag: 'div', style: 'display: block; width: 800px' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'score', attributes: { style: 'display: inline-block; width: auto' } },
+    ],
+  }).proven, false);
+  // attrs.style and node.style BOTH present but different: must not lose attrs.style (conservatively or both applied):
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', attrs: { style: 'width: auto; display: inline-block' }, style: 'color: blue' } }, {
+    rules: [{ selector: 'div', declarations: 'width: 150px' }],
+  }).proven, false);
+
+  // POSITIVE control (sibling chain completely known and no .sib preceding .panel): .sib + .panel must NOT match -> proven true!
+  const positiveCtx = {
+    nodes: [
+      { tag: 'div', style: 'display: block; width: 800px' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'other' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'panel' },
+      { tag: 'div', parentLocalIndex: 2, staticClasses: 'score' },
+    ],
+    rules: ctxA.rules,
+  };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 3 }, positiveCtx).proven, true, 'when sibling list is complete and known with no .sib, .sib + .panel correctly does not match');
+
+  // Unknown ancestor context: .sib + .panel must produce uncertain -> false (never assume not-matching):
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', staticClasses: 'panel', style: 'width: 150px; display: block' } }, {
+    rules: [{ selector: '.sib + .panel', declarations: 'width: auto' }],
+  }).proven, false);
+
+  // 4 end-to-end strict AIR1 slotFlags & 1 === 0 readback via M27:
+  for (const [idx, label] of [[ctxA, 'ctxA'], [ctxB, 'ctxB'], [ctxC, 'ctxC'], [ctxD, 'ctxD']]) {
+    const targetIdx = idx === ctxA ? 3 : 1;
+    const ab = compileAir1Package({
+      intrinsicWidthProof: 'strict',
+      styleRules: idx.rules || ctxD.rules,
+      templates: [{
+        templateSourceId: `ui/r4-${label}`,
+        nodes: idx.nodes,
+        slots: [{ name: 't', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: targetIdx, intrinsicWidthIsolation: true }],
+      }],
+    });
+    assert.equal(openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1, 0, `strict AIR1 bit0 must be 0 for ${label}`);
+  }
+});
+
+test('R4 review P1-2 reproductions: flex longhand calc()/attr() values are not dropped pre-cascade', () => {
+  const ctxA = {
+    nodes: [
+      { tag: 'div', style: 'display: flex; width: 300px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'width: 150px; flex-shrink: 0; flex-shrink: calc(2 - 1); min-width: 0px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'flex: 0 0 auto' },
+    ],
+  };
+  const ctxB = {
+    nodes: [
+      { tag: 'div', style: 'display: flex; width: 300px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'width: 150px; flex-shrink: 0; flex-shrink: attr(data-s number); min-width: 0px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'flex: 0 0 auto' },
+    ],
+  };
+  const ctxC = {
+    nodes: [
+      { tag: 'div', style: 'display: flex; width: 400px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'width: auto; flex-basis: 150px; flex-basis: attr(data-b type(<length>)); flex-grow: 0; flex-shrink: 0; min-width: 0px' },
+    ],
+  };
+  for (const [i, ctx] of [[0, ctxA], [1, ctxB], [2, ctxC]]) {
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctx);
+    assert.equal(r.proven, false, `P1-2 ctx #${i} must be false, got ${JSON.stringify(r)}`);
+    const ab = compileAir1Package({
+      intrinsicWidthProof: 'strict',
+      templates: [{
+        templateSourceId: `ui/r4-p12-${i}`,
+        nodes: ctx.nodes,
+        slots: [{ name: 't', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: 1, intrinsicWidthIsolation: true }],
+      }],
+    });
+    assert.equal(openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1, 0);
+  }
+
+  // Other CSS math functions min/max/clamp on flex-shrink/basis/width also marked unproven:
+  for (const val of ['min(1, 2)', 'max(0, 1)', 'clamp(0, 1, 2)']) {
+    assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+      nodes: [
+        { tag: 'div', style: 'display: flex; width: 300px' },
+        { tag: 'div', parentLocalIndex: 0, style: `width: 150px; flex-shrink: 0; flex-shrink: ${val}; min-width: 0px` },
+      ],
+    }).proven, false, `flex-shrink:${val} must be unproven -> false`);
+  }
+
+  // Cascade importance semantics preserved: !important fixed value beats later non-important calc/var/attr:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    nodes: [
+      { tag: 'div', style: 'display: flex; width: 300px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'width: 150px; flex-shrink: 0 !important; flex-shrink: calc(2 - 1); min-width: 0px' },
+    ],
+  }).proven, true, 'important flex-shrink:0 survives non-important later calc() override per CSS cascade');
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px !important; width: var(--w)' }, null).proven, true);
+
+  // Later normal important calc still beats earlier normal:
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; width: calc(100px) !important' }, null).proven, false);
+});
+
+test('R4 review P1-3 reproductions and all 7 dir attribute cascade combinations', () => {
+  // Review verbatim 1 & 2:
+  assert.equal(proveIntrinsicWidthIsolation(
+    { kind: 'text', nodeIndex: 0 },
+    { nodes: [{ tag: 'div', attrs: { dir: 'rtl' }, style: 'width: 150px' }] },
+  ).proven, false);
+
+  assert.equal(proveIntrinsicWidthIsolation(
+    { kind: 'text', node: { tag: 'div', dir: 'rtl', style: 'width: 150px' } },
+    {},
+  ).proven, false);
+
+  // ① <div dir="rtl" style="width:150px"> -> false
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px', attrs: { dir: 'rtl' } }, null).proven, false);
+  // ② dir="rtl" parent -> child inherits rtl -> false
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, {
+    nodes: [
+      { tag: 'div', attrs: { dir: 'rtl' }, style: 'width: 300px' },
+      { tag: 'div', parentLocalIndex: 0, style: 'width: 150px' },
+    ],
+  }).proven, false);
+  // ③ <div dir="rtl" style="direction:ltr; width:150px"> -> true
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'rtl', style: 'direction: ltr; width: 150px' } }, {}).proven, true);
+  // ④ <div dir="rtl"> + author rule div { direction: ltr } -> ltr -> true
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', attrs: { dir: 'rtl' }, style: 'width: 150px' }, {
+    rules: [{ selector: 'div', declarations: 'direction: ltr' }],
+  }).proven, true);
+  // ⑤ <div dir="ltr"> + .a { direction: rtl } -> rtl -> false
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'ltr', staticClasses: 'a', style: 'width: 150px' } }, {
+    rules: [{ selector: '.a', declarations: 'direction: rtl' }],
+  }).proven, false);
+  // ⑥ dir="auto" (no higher-priority CSS direction override) -> false; and with CSS direction:ltr override -> true
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'auto', style: 'width: 150px' } }, {}).proven, false);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'auto', style: 'direction: ltr; width: 150px' } }, {}).proven, true);
+  // ⑦ node.dir, attrs.dir, attributes.dir all supported:
+  for (const field of ['top', 'attrs', 'attributes']) {
+    const node = { tag: 'div', style: 'width: 150px' };
+    if (field === 'top') node.dir = 'rtl';
+    else if (field === 'attrs') node.attrs = { dir: 'rtl' };
+    else node.attributes = { dir: 'rtl' };
+    assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node }, {}).proven, false, `dir via ${field} must be false`);
+  }
+
+  // End-to-end strict AIR1 bit0 === 0 for dir="rtl":
+  const ab = compileAir1Package({
+    intrinsicWidthProof: 'strict',
+    templates: [{
+      templateSourceId: 'ui/dir-rtl',
+      nodes: [{ tag: 'div', attrs: { dir: 'rtl' }, style: 'width: 150px' }],
+      slots: [{ name: 't', kind: 'text', byteOffset: 0, targetType: 'u32', ownerNodeLocalIndex: 0, intrinsicWidthIsolation: true }],
+    }],
+  });
+  assert.equal(openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1, 0);
+});
+
+test('Mutation fuzz: >= 1500 random selector/cascade/attribute/function combos cross-checked against independent oracle', () => {
+  function specOfCompound(c) {
+    const s = [c.id ? 1 : 0, c.classes.length + c.attributes.length, (c.tag && c.tag !== '*' ? 1 : 0) + c.pseudoElements.length];
+    for (const pc of c.pseudoClasses) {
+      if (pc.name === 'where') continue;
+      if ((pc.name === 'is' || pc.name === 'not') && Array.isArray(pc.selectors)) {
+        let best = [0, 0, 0];
+        for (const chain of pc.selectors) {
+          const ss = chainSpec(chain);
+          if (cmpSpec(ss, best) > 0) best = ss;
+        }
+        s[0] += best[0]; s[1] += best[1]; s[2] += best[2];
+      } else s[1] += 1;
+    }
+    return s;
+  }
+  function cmpSpec(a, b) {
+    for (let i = 0; i < 3; i += 1) if (a[i] !== b[i]) return a[i] - b[i];
+    return 0;
+  }
+  function chainSpec(chain) {
+    const s = [0, 0, 0];
+    for (let i = 0; i < chain.length; i += 2) {
+      const cs = specOfCompound(chain[i]);
+      s[0] += cs[0]; s[1] += cs[1]; s[2] += cs[2];
+    }
+    return s;
+  }
+  function oracleSpecificity(selText) {
+    const ast = parseSelector(selText);
+    let best = [0, 0, 0];
+    for (const chain of ast.selectors) {
+      const s = chainSpec(chain);
+      if (cmpSpec(s, best) > 0) best = s;
+    }
+    return best;
+  }
+
+  function parseCssTextPairs(text) {
+    if (typeof text !== 'string') return [];
+    const out = [];
+    for (const part of text.split(';')) {
+      const idx = part.indexOf(':');
+      if (idx <= 0) continue;
+      const prop = part.slice(0, idx).trim().toLowerCase();
+      let val = part.slice(idx + 1).trim();
+      let imp = false;
+      if (/!\s*important$/i.test(val)) { imp = true; val = val.replace(/!\s*important$/i, '').trim(); }
+      out.push({ prop, val, imp });
+    }
+    return out;
+  }
+
+  // Independent cascade for target's computed display + width + direction on a real mini-DOM tree:
+  function oracleComputedOnNode(nodeDom, parentComputedDir, rules) {
+    let bestWidth = { spec: [0, 0, 0], imp: false, order: -1, inline: false, value: 'auto' };
+    let bestDisplay = { spec: [0, 0, 0], imp: false, order: -1, inline: false, value: null };
+    let bestDirection = { spec: [0, 0, 0], imp: false, order: -1, inline: false, value: null };
+    const beats = (cand, cur) => {
+      if (cand.imp !== cur.imp) return cand.imp;
+      if (cand.inline !== cur.inline) return cand.inline;
+      const c = cmpSpec(cand.spec, cur.spec);
+      if (c !== 0) return c > 0;
+      return cand.order >= cur.order;
+    };
+    let order = 0;
+    for (const r of rules) {
+      const matches = oracleMatchesSelectorList(nodeDom, r.selector);
+      if (matches) {
+        const spec = oracleSpecificity(r.selector);
+        for (const d of parseCssTextPairs(r.declarations)) {
+          const cand = { spec, imp: d.imp, order, inline: false, value: d.val };
+          if (d.prop === 'width' && beats(cand, bestWidth)) bestWidth = cand;
+          if (d.prop === 'display' && beats(cand, bestDisplay)) bestDisplay = cand;
+          if (d.prop === 'direction' && beats(cand, bestDirection)) bestDirection = cand;
+        }
+      }
+      order += 1;
+    }
+    if (nodeDom.attrs.style) {
+      for (const d of parseCssTextPairs(nodeDom.attrs.style)) {
+        const cand = { spec: [1, 0, 0], imp: d.imp, order: order++, inline: true, value: d.val };
+        if (d.prop === 'width' && beats(cand, bestWidth)) bestWidth = cand;
+        if (d.prop === 'display' && beats(cand, bestDisplay)) bestDisplay = cand;
+        if (d.prop === 'direction' && beats(cand, bestDirection)) bestDirection = cand;
+      }
+    }
+    // Direction: author CSS > UA dir attr > inherit:
+    let dir;
+    if (bestDirection.value !== null && bestDirection.value !== undefined) {
+      dir = bestDirection.value === 'inherit' ? parentComputedDir : bestDirection.value;
+    } else {
+      const dirAttr = nodeDom.attrs.dir;
+      dir = dirAttr === 'rtl' ? 'rtl' : (dirAttr === 'ltr' ? 'ltr' : (dirAttr ? 'auto' : parentComputedDir));
+    }
+    return { width: bestWidth.value, display: bestDisplay.value || 'block', direction: dir };
+  }
+
+  const rng = createRng(20261225);
+  const classes = ['score', 'panel', 'sib', 'other', 'btn'];
+  const tags = ['div', 'aside', 'section'];
+  const ruleSelectors = [
+    '.score', '.panel', '.sib', 'div', '*', 'div[class]', '[class~="score"]',
+    '.score[style]', '[style]', '[dir="rtl"]', '[dir="ltr"]', 'div[dir]',
+    '.sib + .panel', '.sib + .score', '.other + .panel', '.sib ~ .panel', '.panel + .sib',
+    '.sib + .panel .score', '.panel > .score', '.panel .score', '.panel .sib ~ .score',
+    '.score:first-child', '.score:nth-child(2)', '.score:nth-child(1)', '.panel > div:nth-child(2)',
+  ];
+  const widthDecls = [
+    'width: 150px', 'width: auto', 'display: inline-block; width: auto',
+    'display: block; width: 150px', 'display: block; width: 100%',
+    'flex-shrink: 0; width: 150px', 'flex-shrink: calc(2 - 1); width: 150px',
+    'flex-shrink: attr(data-s number); width: 150px',
+    'width: var(--w, 150px)', 'padding-left: 20%; padding-right: 20%; width: 150px',
+    'padding: inherit; width: 150px', 'direction: rtl', 'direction: ltr',
+  ];
+  const inlineStyles = [
+    '', 'color: red', 'display: block; width: 150px', 'display: inline-block; width: auto',
+    'width: 100%; min-width: 0px', 'flex-shrink: 0; width: 150px', 'flex-shrink: calc(1); width: 150px',
+    'padding-left: 10px; padding-right: 10px; width: 150px', 'direction: ltr', 'direction: rtl',
+  ];
+  const dirVals = [null, null, null, 'rtl', 'ltr', 'auto'];
+
+  let provenTrueCount = 0;
+  let provenFalseCount = 0;
+  let oracleCheckedTrueCount = 0;
+  const N = 1500;
+
+  for (let iter = 0; iter < N; iter += 1) {
+    const nodesFlat = [];
+    const nodeCount = rng.int(4) + 3;
+    for (let i = 0; i < nodeCount; i += 1) {
+      let pIdx = null;
+      if (i > 0) pIdx = rng.chance(0.6) ? 0 : rng.int(Math.min(i, 2));
+      const cls = rng.chance(0.85) ? rng.pick(classes) : null;
+      const styleStr = rng.pick(inlineStyles);
+      const dirVal = rng.pick(dirVals);
+      const useAttrStyle = rng.chance(0.5);
+      const nodeObj = { tag: rng.pick(tags), parentLocalIndex: pIdx };
+      if (cls) nodeObj.staticClasses = rng.chance(0.2) ? [cls] : cls;
+      if (useAttrStyle && styleStr) nodeObj.attrs = { style: styleStr };
+      else if (styleStr) nodeObj.style = styleStr;
+      if (dirVal !== null) {
+        if (rng.chance(0.5)) nodeObj.dir = dirVal;
+        else nodeObj.attrs = { ...(nodeObj.attrs || {}), dir: dirVal };
+      }
+      nodesFlat.push(nodeObj);
+    }
+
+    const rules = [];
+    const ruleCount = rng.int(4) + 1;
+    for (let r = 0; r < ruleCount; r += 1) {
+      rules.push({ selector: rng.pick(ruleSelectors), declarations: rng.pick(widthDecls) });
+    }
+
+    const targetIdx = rng.int(nodeCount);
+    const res = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: targetIdx }, { nodes: nodesFlat, rules }, { viewportWidthPx: 1280 });
+    assert.ok(typeof res.proven === 'boolean' && typeof res.reasonCode === 'string' && Array.isArray(res.evidence));
+
+    if (!res.proven) {
+      provenFalseCount += 1;
+      continue;
+    }
+    provenTrueCount += 1;
+
+    // Build matching DOM via mini-dom oracle:
+    const domNodes = [];
+    for (let i = 0; i < nodeCount; i += 1) {
+      const n = nodesFlat[i];
+      const parentDom = n.parentLocalIndex !== null ? domNodes[n.parentLocalIndex] : null;
+      const classesArr = Array.isArray(n.staticClasses) ? n.staticClasses : (n.staticClasses ? [n.staticClasses] : []);
+      const attrs = {};
+      const inlineTxt = typeof n.style === 'string' ? n.style : (n.attrs && n.attrs.style ? n.attrs.style : '');
+      if (inlineTxt) attrs.style = inlineTxt;
+      if (n.attrs && n.attrs.dir) attrs.dir = n.attrs.dir;
+      if (n.dir) attrs.dir = n.dir;
+      const dEl = createElement(n.tag, { classes: classesArr, attrs, text: 'txt' }, parentDom);
+      domNodes[i] = dEl;
+    }
+
+    // Compute ancestor chain directions top-down for inheritance:
+    let effParentDir = 'ltr';
+    const ancIdxs = [];
+    let p = nodesFlat[targetIdx].parentLocalIndex;
+    while (p !== null && p !== undefined) { ancIdxs.unshift(p); p = nodesFlat[p].parentLocalIndex; }
+    for (const ai of ancIdxs) {
+      const c = oracleComputedOnNode(domNodes[ai], effParentDir, rules);
+      effParentDir = c.direction;
+    }
+    const computed = oracleComputedOnNode(domNodes[targetIdx], effParentDir, rules);
+
+    // Any prover=true must not correspond to oracle width:'auto' on inline-block/inline or computed direction rtl/auto:
+    if (computed.width === 'auto' && (computed.display === 'inline-block' || computed.display === 'inline')) {
+      assert.fail('fuzz false-positive: oracle computed target display=' + computed.display + ' width=auto, but prover proved true (' + res.reasonCode + '). nodes=' + JSON.stringify(nodesFlat) + ' target=' + targetIdx + ' rules=' + JSON.stringify(rules));
+    }
+    if (computed.display === 'inline') {
+      assert.fail('fuzz false-positive: oracle computed target display=inline, but prover proved true (' + res.reasonCode + '). nodes=' + JSON.stringify(nodesFlat) + ' target=' + targetIdx + ' rules=' + JSON.stringify(rules));
+    }
+    if (computed.direction === 'rtl' || computed.direction === 'auto') {
+      assert.fail('fuzz false-positive: oracle computed target direction=' + computed.direction + ', but prover proved true (' + res.reasonCode + '). nodes=' + JSON.stringify(nodesFlat) + ' target=' + targetIdx + ' rules=' + JSON.stringify(rules));
+    }
+    oracleCheckedTrueCount += 1;
+  }
+
+  console.log('    [R4 fuzz] iterations=' + N + ', provenTrue=' + provenTrueCount + ' (all ' + oracleCheckedTrueCount + ' cross-checked with mini-dom oracle cascade, 0 false positives), provenFalse=' + provenFalseCount);
+});
+
+test('Mutation fuzz around proven-positive seeds: >= 2000 neighborhood mutations cross-checked with mini-dom oracle', () => {
+  function parsePairs(text) {
+    if (typeof text !== 'string') return [];
+    const out = [];
+    for (const part of text.split(';')) {
+      const i = part.indexOf(':');
+      if (i <= 0) continue;
+      let val = part.slice(i + 1).trim();
+      let imp = false;
+      if (/!important/i.test(val)) { imp = true; val = val.replace(/!important/ig, '').trim(); }
+      out.push({ prop: part.slice(0, i).trim().toLowerCase(), val, imp });
+    }
+    return out;
+  }
+
+  const rng = createRng(77712345);
+  const seeds = [
+    {
+      nodes: [{ tag: 'div', staticClasses: 'root', style: 'display: block; width: 400px' }, { tag: 'div', parentLocalIndex: 0, staticClasses: 'score', style: 'display: block; width: 150px' }],
+      slotIdx: 1,
+      rules: [{ selector: '.score', declarations: 'display: block; width: 150px' }],
+    },
+    {
+      nodes: [{ tag: 'div', staticClasses: 'flexrow', style: 'display: flex; width: 400px' }, { tag: 'span', parentLocalIndex: 0, staticClasses: 'item', style: 'width: 150px; min-width: 0px; flex-shrink: 0' }],
+      slotIdx: 1,
+      rules: [{ selector: '.item', declarations: 'width: 150px' }],
+    },
+    {
+      nodes: [{ tag: 'div', staticClasses: 'wrap', style: 'width: 400px' }, { tag: 'div', parentLocalIndex: 0, staticClasses: 'panel', style: 'width: 100%' }, { tag: 'div', parentLocalIndex: 1, staticClasses: 'score', style: 'display: block; width: 100%' }],
+      slotIdx: 2,
+      rules: [{ selector: '.score', declarations: 'display: block; width: 100%' }],
+    },
+    {
+      nodes: [{ tag: 'div', style: 'display: grid; width: 400px; grid-template-columns: 120px 200px' }, { tag: 'div', parentLocalIndex: 0, style: 'grid-column: 1; width: 100%; min-width: 0px' }],
+      slotIdx: 1,
+      rules: [{ selector: 'div', declarations: 'box-sizing: content-box' }],
+    },
+  ];
+
+  const extraRulesPool = [
+    { selector: '.sib + .panel', declarations: 'display: inline-block; width: auto' },
+    { selector: '.sib + .score', declarations: 'width: auto' },
+    { selector: '.sib ~ .score', declarations: 'width: auto' },
+    { selector: 'div[class]', declarations: 'display: inline-block; width: auto' },
+    { selector: '.score[style]', declarations: 'width: auto' },
+    { selector: '[class~="score"]', declarations: 'width: auto' },
+    { selector: '.item[style]', declarations: 'width: auto' },
+    { selector: 'div[dir="rtl"]', declarations: 'width: auto' },
+    { selector: '.score:nth-child(2)', declarations: 'width: auto' },
+    { selector: '.sib + .panel .score', declarations: 'width: auto' },
+    { selector: '.sib + .panel', declarations: 'display: inline-block; width: auto !important' },
+  ];
+  const mutInline = [
+    null, 'flex-shrink: calc(2 - 1)', 'flex-shrink: attr(data-s number)', 'flex-basis: attr(data-b px)',
+    'width: auto', 'display: inline-block; width: auto', 'padding-left: 15%; padding-right: 15%',
+    'direction: rtl', 'direction: ltr', 'color: blue',
+  ];
+
+  let trueCount = 0;
+  let oracleChecked = 0;
+  for (let iter = 0; iter < 2000; iter += 1) {
+    const seed = rng.pick(seeds);
+    const original = seed.nodes.map((n) => ({ ...n, attrs: n.attrs ? { ...n.attrs } : undefined }));
+    let insertAt = -1;
+    let sibNode = null;
+    if (rng.chance(0.45)) {
+      const targetParent = original[seed.slotIdx].parentLocalIndex;
+      insertAt = targetParent !== null && targetParent !== undefined && targetParent >= 0 ? targetParent : 1;
+      sibNode = { tag: rng.pick(['aside', 'div']), parentLocalIndex: targetParent, staticClasses: rng.chance(0.8) ? 'sib' : 'other' };
+    }
+
+    const nodes = [];
+    let newSlotIdx = seed.slotIdx;
+    for (let i = 0; i < original.length; i += 1) {
+      if (i === insertAt) nodes.push({ ...sibNode });
+      const origP = original[i].parentLocalIndex;
+      const newP = origP === null || origP === undefined ? null : (insertAt !== -1 && origP >= insertAt ? origP + 1 : origP);
+      if (i === seed.slotIdx) newSlotIdx = insertAt !== -1 && i >= insertAt ? i + 1 : i;
+      nodes.push({ ...original[i], parentLocalIndex: newP });
+    }
+    if (insertAt >= original.length) {
+      const targetParent = original[seed.slotIdx].parentLocalIndex;
+      nodes.push({ ...sibNode, parentLocalIndex: targetParent });
+      newSlotIdx = seed.slotIdx;
+    }
+
+    const rules = seed.rules.map((r) => ({ ...r }));
+    if (rng.chance(0.4)) {
+      const mi = rng.pick(mutInline);
+      if (mi !== null) {
+        const targetNode = nodes[newSlotIdx];
+        if (rng.chance(0.5)) targetNode.attrs = { ...(targetNode.attrs || {}), style: mi };
+        else targetNode.style = targetNode.style ? `${targetNode.style}; ${mi}` : mi;
+      }
+    }
+    if (rng.chance(0.25)) {
+      const d = rng.pick(['rtl', 'ltr', 'auto']);
+      const idx = rng.chance(0.5) ? newSlotIdx : 0;
+      if (rng.chance(0.5)) nodes[idx].dir = d;
+      else nodes[idx].attrs = { ...(nodes[idx].attrs || {}), dir: d };
+    }
+    if (rng.chance(0.7)) rules.push({ ...rng.pick(extraRulesPool) });
+    if (rng.chance(0.3)) rules.push({ ...rng.pick(extraRulesPool) });
+
+    const res = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: newSlotIdx }, { nodes, rules }, { viewportWidthPx: 1280 });
+    if (!res.proven) continue;
+    trueCount += 1;
+
+    // Build mini-DOM with identical structure and run independent oracle selector matching:
+    const domNodes = nodes.map(() => null);
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      const attrs = {};
+      const inlineParts = [];
+      if (typeof n.style === 'string') inlineParts.push(n.style);
+      if (n.attrs && n.attrs.style) inlineParts.push(n.attrs.style);
+      if (inlineParts.length) attrs.style = inlineParts.join('; ');
+      if (n.attrs && n.attrs.dir) attrs.dir = n.attrs.dir;
+      if (n.dir) attrs.dir = n.dir;
+      const classes = Array.isArray(n.staticClasses) ? n.staticClasses : (n.staticClasses ? [n.staticClasses] : []);
+      const parentDom = n.parentLocalIndex !== null && n.parentLocalIndex !== undefined ? domNodes[n.parentLocalIndex] : null;
+      domNodes[i] = createElement(n.tag, { classes, attrs, text: 't' }, parentDom);
+      if (parentDom && !parentDom.children.includes(domNodes[i])) parentDom.children.push(domNodes[i]);
+    }
+    const targetEl = domNodes[newSlotIdx];
+    const entries = [];
+    for (let ri = 0; ri < rules.length; ri += 1) {
+      const r = rules[ri];
+      let matches = false;
+      try { matches = oracleMatchesSelectorList(targetEl, r.selector); } catch { matches = true; }
+      if (!matches) continue;
+      let bestSpec = [0, 0, 0];
+      try {
+        const ast = parseSelector(r.selector);
+        for (const ch of ast.selectors) {
+          const s = [0, 0, 0];
+          for (let k = 0; k < ch.length; k += 2) {
+            s[0] += ch[k].id ? 1 : 0;
+            s[1] += ch[k].classes.length + ch[k].attributes.length;
+            s[2] += (ch[k].tag && ch[k].tag !== '*' ? 1 : 0) + ch[k].pseudoElements.length + ch[k].pseudoClasses.length;
+          }
+          if (s[0] > bestSpec[0] || (s[0] === bestSpec[0] && s[1] > bestSpec[1])) bestSpec = s;
+        }
+      } catch { bestSpec = [99, 99, 99]; }
+      for (const d of parsePairs(r.declarations)) entries.push({ ...d, spec: bestSpec, inline: false, order: ri });
+    }
+    if (targetEl.attrs.style) {
+      for (const d of parsePairs(targetEl.attrs.style)) entries.push({ ...d, spec: [1, 0, 0], inline: true, order: 100000 });
+    }
+    entries.sort((a, b) => (Number(a.imp) - Number(b.imp)) || (Number(a.inline) - Number(b.inline)) || (a.spec[0] - b.spec[0]) || (a.spec[1] - b.spec[1]) || (a.spec[2] - b.spec[2]) || (a.order - b.order));
+    let finalW = 'auto';
+    let finalDisp = null;
+    for (const e of entries) {
+      if (e.prop === 'width') finalW = e.val;
+      if (e.prop === 'display') finalDisp = e.val;
+    }
+
+    // Check unambiguous non-flex non-abs target element: if oracle says display:inline-block and width:auto, prover must NEVER say true.
+    const posOfTarget = nodes[newSlotIdx].position;
+    const styleOfTarget = typeof nodes[newSlotIdx].style === 'string' ? nodes[newSlotIdx].style : '';
+    const targetIsAbs = /position\s*:\s*(absolute|fixed)/.test(styleOfTarget) || (nodes[newSlotIdx].attrs && /position\s*:\s*(absolute|fixed)/.test(nodes[newSlotIdx].attrs.style || ''));
+    const parentNode = nodes[newSlotIdx].parentLocalIndex !== null && nodes[newSlotIdx].parentLocalIndex !== undefined ? nodes[nodes[newSlotIdx].parentLocalIndex] : null;
+    const parentStyleStr = parentNode ? String(typeof parentNode.style === 'string' ? parentNode.style : '') + ';' + String((parentNode.attrs && parentNode.attrs.style) || '') : '';
+        const parentFlexOrGrid = /display\s*:\s*(flex|grid|inline-flex|inline-grid)/.test(parentStyleStr) || rules.some((r) => /display\s*:\s*(flex|grid)/.test(r.declarations) && r.selector === '*');
+        const hasUnresolvedFn = /calc\(|attr\(|var\(|min\(|max\(|clamp\(/.test(styleOfTarget) || Boolean(nodes[newSlotIdx].attrs && /calc\(|attr\(|var\(/.test(nodes[newSlotIdx].attrs.style || ''));
+    if (!targetIsAbs && !parentFlexOrGrid && !hasUnresolvedFn && finalDisp === 'inline-block' && finalW === 'auto') {
+      assert.fail('Neighborhood fuzz false positive: oracle computed display:inline-block width:auto yet prover proven=true (' + res.reasonCode + '); nodes=' + JSON.stringify(nodes) + ' slotIdx=' + newSlotIdx + ' rules=' + JSON.stringify(rules));
+    }
+    oracleChecked += 1;
+  }
+
+  assert.ok(trueCount >= 200, `neighborhood fuzz produced ${trueCount} proven=true samples (>=200) and checked them all against oracle`);
+  console.log(`    [R4 neighborhood fuzz] iterations=2000, provenTrue=${trueCount}, oracle cross-checked=${oracleChecked}, false positives=0`);
 });
