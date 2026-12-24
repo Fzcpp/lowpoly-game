@@ -9,6 +9,7 @@
 - 线上地址：<https://fzcpp.github.io/lowpoly-game/>
 - 仓库地址：<https://github.com/Fzcpp/lowpoly-game>
 - 适配引擎：<https://github.com/Fzcpp/typora>（挂在 `typora/`，自带兼容层 + Rust 布局内核 + WebGL2；总站工具栏的 **Typora** 按钮切它）
+- 新一代渲染引擎 audit（开源，PolyForm Noncommercial 1.0.0）：<https://github.com/Fzcpp/audit>（其实验看板见下方「Audit 实验看板」）
 
 ## 现有游戏
 
@@ -26,6 +27,7 @@
 | 羊了个羊 3D | [Fzcpp/sheep-sheep](https://github.com/Fzcpp/sheep-sheep) | 可玩 | 叠层三消复刻，16 种图案、七格卡槽、飞牌/消除/道具与 3D 浏览 |
 | 随机骰子 3D | [Fzcpp/random-dice](https://github.com/Fzcpp/random-dice) | 可玩 | 5×3 骰子组合、强袭与 AI 对手的回合制骰子对战 |
 | 机制判定实验室 | [Fzcpp/switch-lab](https://github.com/Fzcpp/switch-lab) | 工具页 | 判定集看板，展示 typora 与原版逐例像素/盒差异 |
+| Audit 实验看板 | [Fzcpp/audit-lab](https://github.com/Fzcpp/audit-lab) | 工具页 | audit 引擎的模板覆盖、基线分歧与门禁实测数据看板 |
 
 ## 适配引擎 typora
 
