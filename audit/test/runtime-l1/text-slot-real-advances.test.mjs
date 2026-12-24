@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadFontShaper } from '../../src/font-shaper-rs/index.mjs';
 import { createRuntime, updateTextSlot } from '../../src/runtime/slots-update.mjs';
+import { createTemplateRegistry as createSharedTemplateRegistry } from '../../src/runtime/templates.mjs';
 import { createMetrics, FALLBACK_REASON_CODES } from '../../src/runtime/metrics.mjs';
 import { createTextAdvanceProvider } from '../../src/text-l1/pen-run.mjs';
 import { buildMinimalTtf } from '../font-shaper-rs/fixture.mjs';
@@ -194,8 +195,8 @@ test('real M72 FontShaper on Arial (or metric-compatible system font): 2:00 / 1:
   assert.equal(rFrame.nextWidth, initialWidth);
   assert.equal(runtime.getInstanceView(hFrame).f32[textWidthIdx], 116, 'default mode never overwrites the field with natural width');
 
-  // Explicit fixed-frame config on that same 116px slot with REAL FontShaper advances:
-  // '2:00' -> '5:20' -> '1:59' all stay L1 (0 kernel_step), field stays 116; >116px overflow goes L2.
+  // Explicit frame-bound fixed-frame config (fixedFrameWidth: true) on that 116px slot with REAL FontShaper advances:
+  // '2:00' -> '5:20' -> '1:59' all stay L1 (0 kernel_step), frame field stays 116; >116px overflow goes L2.
   const frameDescriptor = hudTemplate({
     templateId: 'l1.real-fixed-116',
     componentShapeKey: 'shape:l1-real-fixed-116',
@@ -205,7 +206,7 @@ test('real M72 FontShaper on Arial (or metric-compatible system font): 2:00 / 1:
         type: 'text',
         fieldName: 'textWidth',
         intrinsicWidthIsolation: true,
-        fixedFrameWidth: 116,
+        fixedFrameWidth: true,
       },
     ],
   });
@@ -217,10 +218,12 @@ test('real M72 FontShaper on Arial (or metric-compatible system font): 2:00 / 1:
 
   const s1 = framedRuntime.updateTextSlot(hf, 'timer', '2:00');
   assert.equal(s1.tier, 1);
+  assert.equal(s1.writes, 1);
   assert.equal(s1.width, initialWidth);
   assert.equal(vf.f32[fIdx], 116);
   const s2 = framedRuntime.updateTextSlot(hf, 'timer', '5:20');
   assert.equal(s2.tier, 1, "real advances '2:00' -> '5:20' inside 116px frame -> L1");
+  assert.equal(s2.writes, 1);
   assert.equal(vf.f32[fIdx], 116);
   assert.equal(vf.u32[cIdx], s2.contentId);
   const s3 = framedRuntime.updateTextSlot(hf, 'timer', '1:59');
@@ -239,12 +242,13 @@ test('real M72 FontShaper on Arial (or metric-compatible system font): 2:00 / 1:
   assert.equal(vf.u32[cIdx], s3.contentId);
   assert.equal(framedRuntime.snapshotMetrics().kernelStepCalls, 0);
 
-  // Runtime-level fixedFrameWidth option when field holds 116px frame (46.71 natural != 116 field -> mainIsFrameField=false
-  // only when field != frameWidth; when field already holds the frame value 116 it is treated as the frame field).
+  // Numeric fixedFrameWidth at runtime level is a pure admission cap; main field is a natural-width field.
   const rtFrame = createRuntime({ templates: [hudTemplate()], advanceProvider, fixedFrameWidth: 116 });
   const hr = rtFrame.mountInstance('l1.real-hud', { textWidth: 116 });
-  assert.equal(rtFrame.updateTextSlot(hr, 'timer', '1:59').tier, 1);
-  assert.equal(rtFrame.getInstanceView(hr).f32[textWidthIdx], 116);
+  const rr = rtFrame.updateTextSlot(hr, 'timer', '1:59');
+  assert.equal(rr.tier, 1);
+  assert.equal(rr.writes, 2);
+  assert.equal(rtFrame.getInstanceView(hr).f32[textWidthIdx], initialWidth);
 });
 
 test('default text-width field semantics: narrow long overflow (or any width delta) falls L2 width-changed without mutating fields', () => {
@@ -283,7 +287,7 @@ test('default text-width field semantics: narrow long overflow (or any width del
   assert.equal(runtime.getInstanceView(h116).f32[fieldIndex(template, 'textWidth')], 116);
 });
 
-test('fixedFrameWidth option on frame-bound text slot: 46px -> 44px L1 keeps frame f32=116, overflow >116 and extra lines fall L2', () => {
+test('fixedFrameWidth:true on frame-bound text slot: 46px -> 44px L1 keeps frame f32=116, overflow >116 and extra lines fall L2', () => {
   const synthetic = makeSyntheticAdvanceProvider(new Map([
     [':', 10],
     ['2', 12],
@@ -300,7 +304,7 @@ test('fixedFrameWidth option on frame-bound text slot: 46px -> 44px L1 keeps fra
         type: 'text',
         fieldName: 'frameWidth',
         intrinsicWidthIsolation: true,
-        fixedFrameWidth: 116,
+        fixedFrameWidth: true,
       },
     ],
   });
@@ -343,9 +347,11 @@ test('fixedFrameWidth option on frame-bound text slot: 46px -> 44px L1 keeps fra
   assert.equal(view.f32[frameIdx], 116);
 
   const hPerCall = runtime.mountInstance('l1.fixed-scalar', { frameWidth: 116 });
-  const perCallRes = updateTextSlot(runtime, hPerCall, 'timer', '5:20', { fixedFrameWidth: 116 });
-  assert.equal(perCallRes.tier, 1, 'per-call options.fixedFrameWidth also activates fixed-frame mode');
+  const perCallRes = updateTextSlot(runtime, hPerCall, 'timer', '5:20', { fixedFrameWidth: true });
+  assert.equal(perCallRes.tier, 1, 'per-call options.fixedFrameWidth:true also activates fixed-frame mode');
   assert.equal(perCallRes.width, 44);
+  assert.equal(perCallRes.writes, 1);
+  assert.equal(runtime.getInstanceView(hPerCall).f32[frameIdx], 116);
 
   // Width between 116 and 116+tolerance boundaries: overflow beyond 116 -> L2 width-exceeds-frame.
   const longText = '2:00:2:00:2:00'; // 13 glyphs * ~12 = ~154 > 116
@@ -469,7 +475,7 @@ test('widthTolerancePx allows bounded tolerance while overflowing tolerance fall
         type: 'text',
         fieldName: 'frameWidth',
         intrinsicWidthIsolation: true,
-        fixedFrameWidth: 116,
+        fixedFrameWidth: true,
         widthTolerancePx: 10,
       },
     ],
@@ -508,7 +514,7 @@ test('fixedLineCount and provider lineCount admission: wrapping line-count chang
         type: 'text',
         fieldName: 'frameWidth',
         intrinsicWidthIsolation: true,
-        fixedFrameWidth: 116,
+        fixedFrameWidth: true,
         fixedLineCount: 2,
       },
     ],
@@ -547,8 +553,8 @@ test('fixedLineCount and provider lineCount admission: wrapping line-count chang
 
 test('fixed-frame mode preserves hard guards: non-isolated, pinned, provider failure, and invalid config', () => {
   const baseSlots = [
-    { name: 'okSlot', type: 'text', fieldName: 'textWidth', intrinsicWidthIsolation: true, fixedFrameWidth: 116 },
-    { name: 'looseSlot', type: 'text', fieldName: 'textWidth', intrinsicWidthIsolation: false, fixedFrameWidth: 116 },
+    { name: 'okSlot', type: 'text', fieldName: 'textWidth', intrinsicWidthIsolation: true, fixedFrameWidth: true },
+    { name: 'looseSlot', type: 'text', fieldName: 'textWidth', intrinsicWidthIsolation: false, fixedFrameWidth: true },
   ];
   const descriptor = hudTemplate({ templateId: 'l1.guards', componentShapeKey: 'shape:l1-guards', slots: baseSlots });
   let providerCalls = 0;
@@ -572,10 +578,10 @@ test('fixed-frame mode preserves hard guards: non-isolated, pinned, provider fai
   const contentIdx = fieldIndex(runtime.registry.get('l1.guards'), 'content');
   assert.equal(runtime.updateTextSlot(h, 'okSlot', '2:00').tier, 1);
 
-  const miss = runtime.updateTextSlot(h, 'okSlot', '3:00', { advanceProvider: undefined, fixedFrameWidth: 116 });
+  const miss = runtime.updateTextSlot(h, 'okSlot', '3:00', { advanceProvider: undefined, fixedFrameWidth: true });
   // options.advanceProvider undefined falls back to runtime.advanceProvider; explicit null disables it:
   assert.equal(miss.tier, 1);
-  const noProv = runtime.updateTextSlot(h, 'okSlot', '3:00', { advanceProvider: null, fixedFrameWidth: 116 });
+  const noProv = runtime.updateTextSlot(h, 'okSlot', '3:00', { advanceProvider: null, fixedFrameWidth: true });
   assert.equal(noProv.tier, 2);
   assert.equal(noProv.reason, 'advance-provider-missing');
   assert.equal(noProv.reasonCode, FALLBACK_REASON_CODES.FONT_NOT_VERIFIED_OR_CHAR_MISS);
@@ -627,4 +633,219 @@ test('default mode remains 100% unchanged when no fixed-frame config is present'
   assert.equal(equal.tier, 1);
   assert.equal(equal.writes, 2);
   assert.deepEqual(equal.dirtyRanges, [[0, 4], [blockOffset(runtime.registry.get('l1.real-hud'), 'content'), blockOffset(runtime.registry.get('l1.real-hud'), 'content') + 4]]);
+});
+
+test('P1-1 regression: static field ownership never flips write ops based on current numeric width', () => {
+  // Reviewer repro 1: numeric fixedFrameWidth is a pure admission cap; main field is always natural text width.
+  const charWidth = new Map([['A', 40], ['B', 44], ['C', 30], ['D', 20]]);
+  const advanceProvider = (text) => charWidth.get(text) ?? 40;
+  const descriptor = hudTemplate({
+    templateId: 'l1.static-natural',
+    componentShapeKey: 'shape:l1-static-natural',
+    slots: [{ name: 'timer', type: 'text', fieldName: 'textWidth', intrinsicWidthIsolation: true }],
+  });
+  const runtime = createRuntime({ templates: [descriptor], advanceProvider });
+  const template = runtime.registry.get('l1.static-natural');
+  const twIdx = fieldIndex(template, 'textWidth');
+  const twBlock = blockOffset(template, 'textWidth');
+  const contentBlock = blockOffset(template, 'content');
+
+  const h = runtime.mountInstance('l1.static-natural', { textWidth: 40 });
+  const view = runtime.getInstanceView(h);
+  const expectedWidths = { A: 40, B: 44, C: 30, D: 20 };
+  for (const ch of ['A', 'B', 'C', 'D', 'B', 'C']) {
+    runtime.takeDirty(h);
+    const res = runtime.updateTextSlot(h, 'timer', ch, { fixedFrameWidth: 44 });
+    assert.equal(res.tier, 1, `text ${ch} fits within 44px cap`);
+    assert.equal(res.writes, 2, `text ${ch} always issues SET_F32 + SET_U32 regardless of current field value`);
+    assert.equal(res.width, expectedWidths[ch]);
+    assert.equal(res.frameWidth, 44);
+    assert.equal(view.f32[twIdx], expectedWidths[ch], `textWidth updated to ${expectedWidths[ch]}`);
+    assert.deepEqual(res.dirtyRanges, [[twBlock, twBlock + 4], [contentBlock, contentBlock + 4]]);
+  }
+
+  // Numeric fixedFrameWidth as descriptor config behaves identically (never heuristic).
+  const descriptor2 = hudTemplate({
+    templateId: 'l1.static-natural-desc',
+    componentShapeKey: 'shape:l1-static-natural-desc',
+    slots: [{ name: 'timer', type: 'text', fieldName: 'textWidth', intrinsicWidthIsolation: true, fixedFrameWidth: 44 }],
+  });
+  const rt2 = createRuntime({ templates: [descriptor2], advanceProvider });
+  const h2 = rt2.mountInstance('l1.static-natural-desc', { textWidth: 40 });
+  for (const [ch, w] of [['B', 44], ['C', 30], ['D', 20]]) {
+    const r = rt2.updateTextSlot(h2, 'timer', ch);
+    assert.equal(r.tier, 1);
+    assert.equal(r.writes, 2);
+    assert.equal(rt2.getInstanceView(h2).f32[twIdx], w);
+  }
+
+  // Reviewer repro 2: main field stores fixed frame 116. fixedFrameWidth: true keeps it untouched (writes=1 always).
+  const hFrame = runtime.mountInstance('l1.static-natural', { textWidth: 116 });
+  const vFrame = runtime.getInstanceView(hFrame);
+  for (const [ch, w] of [['C', 30], ['B', 44], ['D', 20], ['A', 40]]) {
+    runtime.takeDirty(hFrame);
+    const r = runtime.updateTextSlot(hFrame, 'timer', ch, { fixedFrameWidth: true });
+    assert.equal(r.tier, 1);
+    assert.equal(r.writes, 1, 'fixedFrameWidth:true always writes only content');
+    assert.equal(r.frameWidth, 116, 'frameWidth bound read from the main field');
+    assert.equal(r.width, w);
+    assert.equal(vFrame.f32[twIdx], 116, 'frame field stays 116');
+    assert.deepEqual(r.dirtyRanges, [[contentBlock, contentBlock + 4]]);
+  }
+
+  // Contract distinction: passing numeric { fixedFrameWidth: 120 } on that slot selects numeric-cap natural-width mode,
+  // so it writes natural width into the main field per the numeric contract. Callers protecting a frame-stored main field
+  // must use fixedFrameWidth: true (or frameWidthFieldName pointing to the main field).
+  const rNumericOnFrame = runtime.updateTextSlot(hFrame, 'timer', 'D', { fixedFrameWidth: 120 });
+  assert.equal(rNumericOnFrame.tier, 1);
+  assert.equal(rNumericOnFrame.writes, 2, 'numeric fixedFrameWidth explicitly selects natural-width field semantics');
+  assert.equal(vFrame.f32[twIdx], 20);
+
+  // Same result when frameWidthFieldName explicitly names the main field itself.
+  const hNamedSame = runtime.mountInstance('l1.static-natural', { textWidth: 116 });
+  const vNamedSame = runtime.getInstanceView(hNamedSame);
+  const rNamedSame = runtime.updateTextSlot(hNamedSame, 'timer', 'B', {
+    frameWidthFieldName: 'textWidth',
+    widthTolerancePx: 10,
+  });
+  assert.equal(rNamedSame.tier, 1);
+  assert.equal(rNamedSame.writes, 1);
+  assert.equal(vNamedSame.f32[twIdx], 116);
+});
+
+test('P1-2 regression: precedence opts > runtime options > slot descriptor, and per-runtime config isolation on shared registry', () => {
+  const advanceProvider = (text) => {
+    if (text.startsWith('w150')) return 150;
+    if (text === 'w46') return 46;
+    return text.length * 10;
+  };
+
+  // Precedence: slot descriptor says fixedFrameWidth:100, createRuntime says 200, per-call opts says 140.
+  const descPrio = hudTemplate({
+    templateId: 'l1.prio',
+    componentShapeKey: 'shape:l1-prio',
+    slots: [{ name: 'timer', type: 'text', fieldName: 'textWidth', intrinsicWidthIsolation: true, fixedFrameWidth: 100 }],
+  });
+  const rtPrio = createRuntime({ templates: [descPrio], advanceProvider, fixedFrameWidth: 200 });
+  const templatePrio = rtPrio.registry.get('l1.prio');
+  const twIdx = fieldIndex(templatePrio, 'textWidth');
+
+  const hPrio = rtPrio.mountInstance('l1.prio', { textWidth: 150 });
+  const rRuntimeWins = rtPrio.updateTextSlot(hPrio, 'timer', 'w150');
+  assert.equal(rRuntimeWins.tier, 1, 'runtime fixedFrameWidth:200 overrides slot fixedFrameWidth:100 so 150 <= 200');
+  assert.equal(rRuntimeWins.writes, 2);
+  assert.equal(rtPrio.getInstanceView(hPrio).f32[twIdx], 150);
+
+  rtPrio.takeDirty(hPrio);
+  const rOptsWins = rtPrio.updateTextSlot(hPrio, 'timer', 'w150v2', { fixedFrameWidth: 140 });
+  assert.equal(rOptsWins.tier, 2, 'per-call opts fixedFrameWidth:140 overrides runtime 200 so 150 > 140 falls L2');
+  assert.equal(rOptsWins.reason, 'width-exceeds-frame');
+  assert.equal(rOptsWins.reasonCode, FALLBACK_REASON_CODES.L1_ADMISSION_FAIL);
+  assert.equal(rOptsWins.maxWidth, 140);
+  assert.equal(rOptsWins.nextWidth, 150);
+  assert.deepEqual(rtPrio.getDirty(hPrio).dirtyRanges, [], 'L2 rejection is atomic (no new dirty ranges)');
+  assert.equal(rtPrio.getInstanceView(hPrio).f32[twIdx], 150);
+
+  // Nested textSlotFrame also supported at slot and runtime levels, with top-level runtime keys overriding nested runtime keys.
+  const rtNested = createRuntime({
+    templates: [descPrio],
+    advanceProvider,
+    textSlotFrame: { fixedFrameWidth: 180 },
+  });
+  const hN = rtNested.mountInstance('l1.prio', { textWidth: 150 });
+  assert.equal(rtNested.updateTextSlot(hN, 'timer', 'w150', { textSlotFrame: { fixedFrameWidth: 155 } }).tier, 1);
+  assert.equal(rtNested.updateTextSlot(hN, 'timer', 'w150x', { textSlotFrame: { fixedFrameWidth: 140 } }).tier, 2);
+
+  // Per-runtime isolation on a shared registry: rtC1 registers a template with slot-level fixedFrameWidth: true,
+  // rtC2 shares the same registry without passing templates or frame options -> rtC2 stays on default path.
+  const reg = createSharedTemplateRegistry();
+  const baseDesc = hudTemplate({
+    templateId: 'l1.shared-tpl',
+    componentShapeKey: 'shape:l1-shared-tpl',
+    slots: [{ name: 'timer', type: 'text', fieldName: 'textWidth', intrinsicWidthIsolation: true }],
+  });
+  reg.register(baseDesc);
+
+  const descC1 = hudTemplate({
+    templateId: 'l1.shared-tpl',
+    componentShapeKey: 'shape:l1-shared-tpl',
+    slots: [{ name: 'timer', type: 'text', fieldName: 'textWidth', intrinsicWidthIsolation: true, fixedFrameWidth: true }],
+  });
+  const rtC1 = createRuntime({ registry: reg, templates: [descC1], advanceProvider });
+  const rtC2 = createRuntime({ registry: reg, advanceProvider });
+  const rtC3 = createRuntime({ registry: reg, advanceProvider, fixedFrameWidth: 116 });
+
+  const hC1 = rtC1.mountInstance('l1.shared-tpl', { textWidth: 116 });
+  const rC1 = rtC1.updateTextSlot(hC1, 'timer', 'w46');
+  assert.equal(rC1.tier, 1, 'rtC1 uses its own slot config (fixedFrameWidth:true) -> L1 keeps frame 116');
+  assert.equal(rC1.writes, 1);
+  assert.equal(rtC1.getInstanceView(hC1).f32[twIdx], 116);
+
+  const hC2 = rtC2.mountInstance('l1.shared-tpl', { textWidth: 116 });
+  const rC2 = rtC2.updateTextSlot(hC2, 'timer', 'w46');
+  assert.equal(rC2.tier, 2, 'rtC2 has no config and must NOT be polluted by rtC1 slot config');
+  assert.equal(rC2.reason, 'width-changed');
+  assert.equal(rC2.reasonCode, FALLBACK_REASON_CODES.L1_ADMISSION_FAIL);
+  assert.equal(rC2.currentWidth, 116);
+  assert.equal(rC2.nextWidth, 46);
+  assert.equal(rtC2.getInstanceView(hC2).f32[twIdx], 116);
+  assert.deepEqual(rtC2.getDirty(hC2).dirtyRanges, []);
+
+  // Also verify the reverse creation order (unconfigured runtime created BEFORE configured one).
+  const rtC4 = createRuntime({ registry: reg, advanceProvider });
+  const rtC1Late = createRuntime({ registry: reg, templates: [descC1], advanceProvider });
+  const hC4 = rtC4.mountInstance('l1.shared-tpl', { textWidth: 116 });
+  assert.equal(rtC4.updateTextSlot(hC4, 'timer', 'w46').reason, 'width-changed');
+  assert.equal(rtC4.updateTextSlot(hC4, 'timer', 'w46', { fixedFrameWidth: true }).tier, 1, 'explicit per-call opts still work');
+  const hC1L = rtC1Late.mountInstance('l1.shared-tpl', { textWidth: 116 });
+  assert.equal(rtC1Late.updateTextSlot(hC1L, 'timer', 'w46').tier, 1);
+});
+
+test('P2-1 regression: lineCount Infinity, NaN, fractional, negative or non-number in provider result falls L2 atomically', () => {
+  const runtime = createRuntime({
+    templates: [hudTemplate()],
+    advanceProvider: () => ({ width: 20 }),
+  });
+  const template = runtime.registry.get('l1.real-hud');
+  const twIdx = fieldIndex(template, 'textWidth');
+  const contentIdx = fieldIndex(template, 'content');
+  const h = runtime.mountInstance('l1.real-hud', { textWidth: 116 });
+  const view = runtime.getInstanceView(h);
+
+  const first = runtime.updateTextSlot(h, 'timer', 'ok', {
+    fixedFrameWidth: true,
+    advanceProvider: () => ({ width: 20, lineCount: 1 }),
+  });
+  assert.equal(first.tier, 1);
+  runtime.takeDirty(h);
+
+  const badCounts = [
+    [Infinity, 'line-count-invalid'],
+    [NaN, 'line-count-invalid'],
+    [1.5, 'line-count-invalid'],
+    [-1, 'line-count-invalid'],
+    [0, 'line-count-invalid'],
+    ['2', 'line-count-invalid'],
+    [null, 'line-count-invalid'],
+    [2, 'line-count-changed'],
+  ];
+  for (const [lc, expectedReason] of badCounts) {
+    const res = runtime.updateTextSlot(h, 'timer', `lc-${String(lc)}`, {
+      fixedFrameWidth: true,
+      advanceProvider: () => ({ width: 20, lineCount: lc }),
+    });
+    assert.equal(res.tier, 2, `lineCount=${String(lc)} must fall L2`);
+    assert.equal(res.reason, expectedReason, `lineCount=${String(lc)} reason`);
+    assert.equal(res.reasonCode, FALLBACK_REASON_CODES.L1_ADMISSION_FAIL);
+    assert.equal(res.changed, false);
+    assert.equal(view.f32[twIdx], 116, 'frame field unchanged after rejection');
+    assert.equal(view.u32[contentIdx], first.contentId, 'contentId unchanged after rejection');
+    assert.deepEqual(runtime.getDirty(h).dirtyRanges, [], 'no dirty ranges produced by rejection');
+  }
+
+  const goodAgain = runtime.updateTextSlot(h, 'timer', 'ok2', {
+    fixedFrameWidth: true,
+    advanceProvider: () => ({ width: 20, lineCount: 1 }),
+  });
+  assert.equal(goodAgain.tier, 1);
 });

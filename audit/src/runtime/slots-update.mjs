@@ -49,7 +49,6 @@ function blockedResponse(runtime, handle) {
   };
 }
 
-const textSlotFrameConfigs = new WeakMap();
 const TEXT_SLOT_FRAME_KEYS = Object.freeze([
   'fixedFrameWidth',
   'frameWidthFieldName',
@@ -70,17 +69,26 @@ function pickTextSlotFrameConfig(source) {
   return out;
 }
 
+function pickSlotFrameConfig(source) {
+  const nested = source && typeof source === 'object' ? pickTextSlotFrameConfig(source.textSlotFrame) : null;
+  const direct = pickTextSlotFrameConfig(source);
+  if (!nested && !direct) return null;
+  return { ...(nested || {}), ...(direct || {}) };
+}
+
 function resolveTextSlotFramePlan(runtime, template, slot, opts) {
   const cfg = {};
-  const sources = [
-    runtime.textSlotFrame && Object.keys(runtime.textSlotFrame).length > 0 ? runtime.textSlotFrame : null,
-    textSlotFrameConfigs.get(slot),
-    slot,
-    opts,
+  // Priority (later Object.assign wins): per-call opts > runtime.textSlotFrame/options > slot descriptor config.
+  const localSlotCfg = runtime.textSlotFrameBySlot ? runtime.textSlotFrameBySlot.get(slot) : null;
+  const parts = [
+    localSlotCfg,
+    pickSlotFrameConfig(slot),
+    runtime.textSlotFrame,
+    pickTextSlotFrameConfig(opts && opts.textSlotFrame),
+    pickTextSlotFrameConfig(opts),
   ];
-  for (let i = 0; i < sources.length; i += 1) {
-    const part = pickTextSlotFrameConfig(sources[i]);
-    if (part) Object.assign(cfg, part);
+  for (let i = 0; i < parts.length; i += 1) {
+    if (parts[i]) Object.assign(cfg, parts[i]);
   }
   const hasFrameWidthField = cfg.frameWidthFieldName !== undefined;
   const hasFixedFrameWidth = cfg.fixedFrameWidth !== undefined;
@@ -124,11 +132,20 @@ function resolveTextSlotFramePlan(runtime, template, slot, opts) {
     throw new RangeError(`updateTextSlot: fixedLineCount must be an integer >= 1, got ${String(expectedLineCount)}`);
   }
 
+  // Field ownership is decided purely from static config/field offsets (never runtime numeric values):
+  // - frameWidthFieldName set: main field is the frame field iff it IS that field; otherwise main field holds natural text width.
+  // - numeric fixedFrameWidth (no frameWidthFieldName): admission cap only; main field always holds natural text width.
+  // - fixedFrameWidth === true (or widthTolerancePx only): main field holds the frame width and is never overwritten.
+  const mainIsFrameField = frameField
+    ? frameField.offset === slot.fieldOffset
+    : !(typeof fixedFrameWidth === 'number');
+
   return {
     frameField,
     fixedFrameWidth,
     widthTolerancePx,
     expectedLineCount,
+    mainIsFrameField,
   };
 }
 
@@ -150,12 +167,10 @@ function updateTextSlotInFixedFrame(runtime, handle, record, slot, text, measure
   const u32View = record.views.u32;
   const currentWidth = f32View[slot.fieldIndex];
   const hasNumericFrameWidth = typeof framePlan.fixedFrameWidth === 'number';
-  const frameWidth = framePlan.frameField
+  const frameWidth = framePlan.frameField && !hasNumericFrameWidth
     ? f32View[framePlan.frameField.index]
     : (hasNumericFrameWidth ? framePlan.fixedFrameWidth : currentWidth);
-  const mainIsFrameField = framePlan.frameField
-    ? framePlan.frameField.offset === slot.fieldOffset
-    : (hasNumericFrameWidth ? currentWidth === frameWidth : true);
+  const mainIsFrameField = framePlan.mainIsFrameField;
   const maxWidth = frameWidth + framePlan.widthTolerancePx;
 
   const reject = (reason, extra) => {
@@ -174,10 +189,23 @@ function updateTextSlotInFixedFrame(runtime, handle, record, slot, text, measure
     return reject('invalid-frame-width', { frameWidth, nextWidth: width });
   }
 
-  const measuredLineCount = measured && typeof measured === 'object' ? measured.lineCount : undefined;
-  if (countExplicitLines(text) > framePlan.expectedLineCount
-    || (typeof measuredLineCount === 'number' && Number.isFinite(measuredLineCount) && measuredLineCount > framePlan.expectedLineCount)) {
+  if (countExplicitLines(text) > framePlan.expectedLineCount) {
     return reject('line-count-changed', { frameWidth, maxWidth, currentWidth, nextWidth: width });
+  }
+  const measuredLineCount = measured && typeof measured === 'object' ? measured.lineCount : undefined;
+  if (measuredLineCount !== undefined) {
+    if (!Number.isInteger(measuredLineCount) || measuredLineCount < 1) {
+      return reject('line-count-invalid', {
+        frameWidth,
+        maxWidth,
+        currentWidth,
+        nextWidth: width,
+        lineCount: measuredLineCount,
+      });
+    }
+    if (measuredLineCount > framePlan.expectedLineCount) {
+      return reject('line-count-changed', { frameWidth, maxWidth, currentWidth, nextWidth: width });
+    }
   }
 
   if (width > maxWidth) {
@@ -578,20 +606,22 @@ export function createRuntime(options = {}) {
   }
   let registry = options.registry;
   if (!registry) registry = createTemplateRegistry();
+  const localTextSlotFrameBySlot = new WeakMap();
   if (options.templates !== undefined) {
     if (!Array.isArray(options.templates)) throw new TypeError('createRuntime: options.templates must be an array of descriptors');
     for (const descriptor of options.templates) {
-      registry.register(descriptor);
-      if (descriptor && Array.isArray(descriptor.slots)) {
-        const registered = registry.get(descriptor.templateId);
+      const alreadyRegistered = descriptor && typeof descriptor === 'object' && typeof registry.has === 'function'
+        && registry.has(descriptor.templateId);
+      const registered = alreadyRegistered ? registry.get(descriptor.templateId) : registry.register(descriptor);
+      if (descriptor && Array.isArray(descriptor.slots) && registered && registered.slotMap) {
         for (const rawSlot of descriptor.slots) {
           if (!rawSlot || typeof rawSlot !== 'object' || typeof rawSlot.name !== 'string') continue;
-          const part = pickTextSlotFrameConfig(rawSlot);
+          const part = pickSlotFrameConfig(rawSlot);
           if (!part) continue;
           const normalizedSlot = registered.slotMap.get(rawSlot.name);
           if (normalizedSlot) {
-            const prev = textSlotFrameConfigs.get(normalizedSlot);
-            textSlotFrameConfigs.set(normalizedSlot, prev ? { ...prev, ...part } : part);
+            const prev = localTextSlotFrameBySlot.get(normalizedSlot);
+            localTextSlotFrameBySlot.set(normalizedSlot, prev ? { ...prev, ...part } : part);
           }
         }
       }
@@ -620,7 +650,8 @@ export function createRuntime(options = {}) {
     clock,
     tierController,
     advanceProvider: options.advanceProvider || null,
-    textSlotFrame: { ...(pickTextSlotFrameConfig(options) || {}), ...(pickTextSlotFrameConfig(options.textSlotFrame) || {}) },
+    textSlotFrame: { ...(pickTextSlotFrameConfig(options.textSlotFrame) || {}), ...(pickTextSlotFrameConfig(options) || {}) },
+    textSlotFrameBySlot: localTextSlotFrameBySlot,
     contentIntern: new Map(),
     nextContentId: 1,
     mounted: [],
