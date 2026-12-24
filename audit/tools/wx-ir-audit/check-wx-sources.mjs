@@ -81,6 +81,14 @@ export function buildRulePolicies(options = {}) {
   return policies;
 }
 
+function isIdentifierStart(ch) {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122)
+    || ch === '_' || ch === '$' || code > 127 || ch === '\\';
+}
+
 function isIdentifierPart(ch) {
   if (!ch) return false;
   const code = ch.charCodeAt(0);
@@ -94,34 +102,86 @@ function isDigit(ch) {
   return ch !== undefined && ch >= '0' && ch <= '9';
 }
 
-const REGEX_PRECEDING_KEYWORDS = new Set([
-  'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw',
-  'case', 'do', 'else', 'yield', 'await',
+function isHexDigit(ch) {
+  return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
+
+function isLineTerminator(ch) {
+  return ch === '\n' || ch === '\r' || ch === ' ' || ch === ' ';
+}
+
+const KEYWORD_REGEX_OK = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of',
+  'new', 'yield', 'await', 'else', 'do',
 ]);
 
-function blankRange(masked, from, to) {
+const KEYWORD_PAREN_CONTROLS = new Set([
+  'if', 'while', 'for', 'with', 'switch', 'catch',
+]);
+
+const KW = 'KW';
+const VALUE = 'VALUE';
+const PUNCT = 'PUNCT';
+const CLOSE_PAREN = 'CLOSE_PAREN';
+const CLOSE_BRACE = 'CLOSE_BRACE';
+const CLOSE_BRACKET = 'CLOSE_BRACKET';
+const CONTROL_PAREN = 'CONTROL_PAREN';
+
+function blankRange(source, masked, from, to) {
   for (let p = from; p < to; p += 1) {
-    masked[p] = ' ';
+    const ch = source[p];
+    masked[p] = isLineTerminator(ch) ? ch : ' ';
   }
 }
 
-function copyCodeRange(source, masked, from, to) {
+function markCodeRange(source, masked, from, to) {
   for (let p = from; p < to; p += 1) {
     masked[p] = source[p];
   }
 }
 
-function readStringLiteral(source, start) {
+function skipEscapeSequence(source, start) {
+  const next = source[start + 1];
+  if (next === undefined) return start + 1;
+  if (next === '\r') return start + (source[start + 2] === '\n' ? 3 : 2);
+  if (isLineTerminator(next)) return start + 2;
+  if (next === 'x') {
+    return isHexDigit(source[start + 2]) && isHexDigit(source[start + 3]) ? start + 4 : start + 2;
+  }
+  if (next === 'u') {
+    if (source[start + 2] === '{') {
+      let j = start + 3;
+      while (j < source.length && isHexDigit(source[j])) j += 1;
+      return source[j] === '}' ? j + 1 : Math.max(start + 2, j);
+    }
+    let j = start + 2;
+    while (j < start + 6 && j < source.length && isHexDigit(source[j])) j += 1;
+    return j === start + 6 ? start + 6 : start + 2;
+  }
+  return start + 2;
+}
+
+function readStringLiteral(source, masked, start) {
   const quote = source[start];
+  masked[start] = ' ';
   let i = start + 1;
   while (i < source.length) {
     const ch = source[i];
     if (ch === '\\') {
-      i += i + 1 < source.length && source[i + 1] !== '\n' && source[i + 1] !== '\r' ? 2 : 1;
+      const next = skipEscapeSequence(source, i);
+      blankRange(source, masked, i, next);
+      i = next;
       continue;
     }
-    if (ch === quote) return i + 1;
-    if (ch === '\n' || ch === '\r') return i;
+    if (ch === quote) {
+      masked[i] = ' ';
+      return i + 1;
+    }
+    if (isLineTerminator(ch)) {
+      masked[i] = ch;
+      return i + 1;
+    }
+    masked[i] = ' ';
     i += 1;
   }
   return i;
@@ -130,71 +190,281 @@ function readStringLiteral(source, start) {
 function readRegexLiteral(source, start) {
   let i = start + 1;
   let inClass = false;
+  let sawBody = false;
   while (i < source.length) {
     const ch = source[i];
-    if (ch === '\n' || ch === '\r') return start + 1;
+    if (isLineTerminator(ch)) return -1;
     if (ch === '\\') {
+      if (isLineTerminator(source[i + 1]) || source[i + 1] === undefined) return -1;
       i += 2;
+      sawBody = true;
       continue;
     }
     if (ch === '[') inClass = true;
     else if (ch === ']') inClass = false;
     else if (ch === '/' && !inClass) {
-      i += 1;
-      while (i < source.length && isIdentifierPart(source[i])) i += 1;
-      return i;
+      if (!sawBody) return -1;
+      let end = i + 1;
+      while (end < source.length && isIdentifierPart(source[end])) end += 1;
+      return end;
     }
+    sawBody = true;
     i += 1;
   }
-  return start + 1;
+  return -1;
 }
 
-function canStartRegex(masked, index) {
-  let i = index - 1;
-  while (i >= 0 && masked[i] === ' ') i -= 1;
-  if (i < 0) return true;
-  const ch = masked[i];
-  if (ch === ')' || ch === ']') {
-    const close = ch;
-    const open = ch === ')' ? '(' : '[';
-    let depth = 1;
-    i -= 1;
-    while (i >= 0 && depth > 0) {
-      if (masked[i] === close) depth += 1;
-      else if (masked[i] === open) depth -= 1;
-      i -= 1;
-    }
-    while (i >= 0 && masked[i] === ' ') i -= 1;
-    const end = i + 1;
-    while (i >= 0 && isIdentifierPart(masked[i])) i -= 1;
-    const word = masked.slice(i + 1, end);
-    return word === 'if' || word === 'while' || word === 'for' || word === 'with' || word === 'switch' || word === 'catch';
+function readNumberLiteral(source, start) {
+  let i = start;
+  if (source[i] === '0' && (source[i + 1] === 'x' || source[i + 1] === 'X')) {
+    i += 2;
+    while (i < source.length && (isHexDigit(source[i]) || source[i] === '_')) i += 1;
+    if (source[i] === 'n') i += 1;
+    return i;
   }
-  if (ch === '+' && i > 0 && masked[i - 1] === '+') return false;
-  if (ch === '-' && i > 0 && masked[i - 1] === '-') return false;
-  if (ch === '.') return false;
-  if (isIdentifierPart(ch)) {
-    const end = i + 1;
-    while (i >= 0 && isIdentifierPart(masked[i])) i -= 1;
-    const word = masked.slice(i + 1, end);
-    return REGEX_PRECEDING_KEYWORDS.has(word);
+  if (source[i] === '0' && (source[i + 1] === 'b' || source[i + 1] === 'B' || source[i + 1] === 'o' || source[i + 1] === 'O')) {
+    i += 2;
+    while (i < source.length && ((source[i] >= '0' && source[i] <= '7') || source[i] === '_')) i += 1;
+    if (source[i] === 'n') i += 1;
+    return i;
   }
-  return true;
-}
-
-function skipBlockComment(source, masked, start) {
-  let i = start + 2;
-  while (i < source.length) {
-    if (source[i] === '*' && source[i + 1] === '/') return i + 2;
-    if (source[i] === '\n' || source[i] === '\r') masked[i] = source[i];
+  while (i < source.length && (isDigit(source[i]) || source[i] === '_')) i += 1;
+  if (source[i] === '.') {
     i += 1;
+    while (i < source.length && (isDigit(source[i]) || source[i] === '_')) i += 1;
   }
+  if (source[i] === 'e' || source[i] === 'E') {
+    let j = i + 1;
+    if (source[j] === '+' || source[j] === '-') j += 1;
+    if (isDigit(source[j])) {
+      j += 1;
+      while (j < source.length && (isDigit(source[j]) || source[j] === '_')) j += 1;
+      i = j;
+    }
+  }
+  if (source[i] === 'n') i += 1;
   return i;
 }
 
-function skipLineComment(source, masked, start) {
-  let i = start + 2;
-  while (i < source.length && source[i] !== '\n') i += 1;
+function makeLexerState() {
+  return {
+    token: null,
+    value: '',
+    parenDepth: 0,
+    braceDepth: 0,
+    parenStack: [],
+  };
+}
+
+function isRegexAllowedAfter(state) {
+  const t = state.token;
+  if (t === null) return true;
+  if (t === KW) return KEYWORD_REGEX_OK.has(state.value) || KEYWORD_PAREN_CONTROLS.has(state.value);
+  if (t === PUNCT) return state.value !== '.' && state.value !== '++' && state.value !== '--';
+  if (t === CLOSE_PAREN) return state.value === CONTROL_PAREN;
+  return false;
+}
+
+function scanCodeTokens(source, masked, start, initialState, stopAtBrace) {
+  const state = initialState || makeLexerState();
+  let i = start;
+
+  while (i < source.length) {
+    const ch = source[i];
+
+    if (ch === '\n' || ch === '\r') {
+      masked[i] = ch;
+      i += 1;
+      continue;
+    }
+    if (isLineTerminator(ch)) {
+      masked[i] = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\v' || ch === '\f' || ch.charCodeAt(0) === 0xfeff || ch.charCodeAt(0) === 0xa0) {
+      masked[i] = ' ';
+      i += 1;
+      continue;
+    }
+
+    if (ch === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < source.length && !isLineTerminator(source[i])) {
+        masked[i] = ' ';
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === '/' && source[i + 1] === '*') {
+      masked[i] = ' ';
+      masked[i + 1] = ' ';
+      i += 2;
+      while (i < source.length) {
+        if (source[i] === '*' && source[i + 1] === '/') {
+          masked[i] = ' ';
+          masked[i + 1] = ' ';
+          i += 2;
+          break;
+        }
+        masked[i] = isLineTerminator(source[i]) ? source[i] : ' ';
+        i += 1;
+      }
+      continue;
+    }
+
+    if (stopAtBrace && ch === '}' && state.braceDepth === 0) {
+      masked[i] = ' ';
+      state.token = PUNCT;
+      state.value = '}';
+      state.parenDepth = state.parenStack.length > 0 ? state.parenStack[state.parenStack.length - 1].parenDepth : 0;
+      return i + 1;
+    }
+
+    if (ch === "'" || ch === '"') {
+      i = readStringLiteral(source, masked, i);
+      state.token = VALUE;
+      state.value = '';
+
+      continue;
+    }
+
+    if (ch === '`') {
+      i = readTemplateLiteral(source, masked, i);
+      state.token = VALUE;
+      state.value = '';
+      continue;
+    }
+
+    if (ch === '/') {
+      const regexAllowed = isRegexAllowedAfter(state);
+      let regexEnd = -1;
+      if (regexAllowed) {
+        regexEnd = readRegexLiteral(source, i);
+      }
+      if (regexEnd !== -1) {
+        blankRange(source, masked, i, regexEnd);
+        i = regexEnd;
+        state.token = VALUE;
+        state.value = '';
+        continue;
+      }
+      if (source[i + 1] === '=') {
+        masked[i] = '/';
+        masked[i + 1] = '=';
+        i += 2;
+        state.token = PUNCT;
+        state.value = '/=';
+      } else {
+        masked[i] = '/';
+        i += 1;
+        state.token = PUNCT;
+        state.value = '/';
+      }
+      continue;
+    }
+
+    if (isIdentifierStart(ch)) {
+      const wordStart = i;
+      while (i < source.length && isIdentifierPart(source[i])) i += 1;
+      const word = source.slice(wordStart, i);
+      markCodeRange(source, masked, wordStart, i);
+      state.token = KW;
+      state.value = word;
+      continue;
+    }
+
+    if (isDigit(ch) || (ch === '.' && isDigit(source[i + 1]))) {
+      i = readNumberLiteral(source, i);
+      state.token = VALUE;
+      state.value = '';
+      continue;
+    }
+
+    if (ch === '(') {
+      masked[i] = '(';
+      const isControl = state.token === KW && KEYWORD_PAREN_CONTROLS.has(state.value);
+      state.parenStack.push({ parenDepth: state.parenDepth + 1, isControl, lastToken: null });
+      state.parenDepth += 1;
+      i += 1;
+      state.token = PUNCT;
+      state.value = '(';
+      continue;
+    }
+
+    if (ch === ')') {
+      masked[i] = ')';
+      let isControl = false;
+      if (state.parenStack.length > 0) {
+        const top = state.parenStack.pop();
+        isControl = top.isControl;
+      }
+      state.parenDepth = Math.max(0, state.parenDepth - 1);
+      i += 1;
+      state.token = CLOSE_PAREN;
+      state.value = isControl ? CONTROL_PAREN : '';
+      continue;
+    }
+
+    if (ch === '{') {
+      masked[i] = '{';
+      state.braceDepth += 1;
+      i += 1;
+      state.token = PUNCT;
+      state.value = '{';
+      continue;
+    }
+
+    if (ch === '}') {
+      masked[i] = '}';
+      state.braceDepth = Math.max(0, state.braceDepth - 1);
+      i += 1;
+      state.token = CLOSE_BRACE;
+      state.value = '';
+      continue;
+    }
+
+    if (ch === '[') {
+      masked[i] = '[';
+      i += 1;
+      state.token = PUNCT;
+      state.value = '[';
+      continue;
+    }
+
+    if (ch === ']') {
+      masked[i] = ']';
+      i += 1;
+      state.token = CLOSE_BRACKET;
+      state.value = '';
+      continue;
+    }
+
+    if (ch === '+' || ch === '-') {
+      if (source[i + 1] === ch) {
+        masked[i] = ch;
+        masked[i + 1] = ch;
+        i += 2;
+        const isPostfix = state.token === VALUE || state.token === CLOSE_PAREN || state.token === CLOSE_BRACKET || (state.token === KW && !KEYWORD_REGEX_OK.has(state.value));
+        state.token = isPostfix ? VALUE : PUNCT;
+        state.value = isPostfix ? '' : `${ch}${ch}`;
+        continue;
+      }
+    }
+
+    masked[i] = ch;
+    i += 1;
+    if (ch === '.' || ch === ',' || ch === ';' || ch === ':' || ch === '?' || ch === '=' || ch === '!' || ch === '~' || ch === '*' || ch === '%' || ch === '&' || ch === '|' || ch === '^' || ch === '<' || ch === '>') {
+      state.token = PUNCT;
+      state.value = ch;
+      continue;
+    }
+
+    state.token = PUNCT;
+    state.value = ch;
+  }
+
   return i;
 }
 
@@ -203,50 +473,21 @@ function readTemplateLiteral(source, masked, start) {
   while (i < source.length) {
     const ch = source[i];
     if (ch === '\\') {
-      i += i + 1 < source.length && source[i + 1] !== '\n' ? 2 : 1;
+      const next = skipEscapeSequence(source, i);
+      blankRange(source, masked, i, next);
+      i = next;
       continue;
     }
     if (ch === '`') return i + 1;
     if (ch === '$' && source[i + 1] === '{') {
       masked[i] = ' ';
       masked[i + 1] = ' ';
-      i += 2;
-      let braceDepth = 1;
-      while (i < source.length && braceDepth > 0) {
-        const c = source[i];
-        if (c === '{') {
-          braceDepth += 1;
-          masked[i] = c;
-          i += 1;
-        } else if (c === '}') {
-          braceDepth -= 1;
-          masked[i] = braceDepth === 0 ? ' ' : c;
-          i += 1;
-        } else if (c === '/' && source[i + 1] === '/') {
-          i = skipLineComment(source, masked, i);
-        } else if (c === '/' && source[i + 1] === '*') {
-          i = skipBlockComment(source, masked, i);
-        } else if (c === "'" || c === '"') {
-          i = readStringLiteral(source, i);
-        } else if (c === '`') {
-          i = readTemplateLiteral(source, masked, i);
-        } else if (c === '/' && canStartRegex(masked, i)) {
-          const end = readRegexLiteral(source, i);
-          if (end > i + 1) {
-            blankRange(masked, i, end);
-            i = end;
-          } else {
-            masked[i] = c;
-            i += 1;
-          }
-        } else {
-          masked[i] = c;
-          i += 1;
-        }
-      }
+      const exprState = makeLexerState();
+      exprState.braceDepth = 0;
+      i = scanCodeTokens(source, masked, i + 2, exprState, true);
       continue;
     }
-    if (ch === '\n' || ch === '\r') masked[i] = ch;
+    masked[i] = isLineTerminator(ch) ? ch : ' ';
     i += 1;
   }
   return i;
@@ -255,53 +496,14 @@ function readTemplateLiteral(source, masked, start) {
 export function scanCodeMask(source) {
   if (typeof source !== 'string') throw new TypeError('scanCodeMask: expected a source string');
   const masked = new Array(source.length).fill(' ');
-  let i = 0;
-
+  let start = 0;
   if (source.startsWith('#!')) {
-    i = skipLineComment(source, masked, 0);
+    let end = 0;
+    while (end < source.length && !isLineTerminator(source[end])) end += 1;
+    blankRange(source, masked, 0, end);
+    start = end;
   }
-
-  while (i < source.length) {
-    const ch = source[i];
-    if (ch === '\n' || ch === '\r') {
-      masked[i] = ch;
-      i += 1;
-      continue;
-    }
-
-    if (ch === '/' && source[i + 1] === '/') {
-      i = skipLineComment(source, masked, i);
-      continue;
-    }
-
-    if (ch === '/' && source[i + 1] === '*') {
-      i = skipBlockComment(source, masked, i);
-      continue;
-    }
-
-    if (ch === "'" || ch === '"') {
-      i = readStringLiteral(source, i);
-      continue;
-    }
-
-    if (ch === '`') {
-      i = readTemplateLiteral(source, masked, i);
-      continue;
-    }
-
-    if (ch === '/' && canStartRegex(masked, i)) {
-      const end = readRegexLiteral(source, i);
-      if (end > i + 1) {
-        blankRange(masked, i, end);
-        i = end;
-        continue;
-      }
-    }
-
-    masked[i] = ch;
-    i += 1;
-  }
-
+  scanCodeTokens(source, masked, start, makeLexerState(), false);
   return masked.join('');
 }
 
@@ -371,7 +573,13 @@ export function stripCommentsAndStrings(source) {
 function computeLineStarts(source) {
   const starts = [0];
   for (let i = 0; i < source.length; i += 1) {
-    if (source.charCodeAt(i) === 10) starts.push(i + 1);
+    const ch = source[i];
+    if (ch === '\r') {
+      if (source[i + 1] === '\n') i += 1;
+      starts.push(i + 1);
+    } else if (ch === '\n' || ch === ' ' || ch === ' ') {
+      starts.push(i + 1);
+    }
   }
   return starts;
 }

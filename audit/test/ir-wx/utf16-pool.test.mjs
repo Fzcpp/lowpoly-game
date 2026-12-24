@@ -193,6 +193,29 @@ test('air1-pool-view resolves SEC_STRINGS from container directory with multiple
   const badStride = buildContainer([{ ...stringsSec, elementStride: 2 }]);
   assert.throws(() => openAir1StringPoolReader(badStride), /elementStride must be 0/);
 
+  const mismatchBuffer = containerBuffer.slice(0);
+  const dvMismatch = new DataView(mismatchBuffer);
+  const sectionCount = dvMismatch.getUint16(24, true);
+  let stringsDirOffset = -1;
+  for (let i = 0; i < sectionCount; i += 1) {
+    const entryOffset = 28 + i * 20;
+    if (dvMismatch.getUint16(entryOffset, true) === SEC_STRINGS) stringsDirOffset = entryOffset;
+  }
+  assert.ok(stringsDirOffset >= 0);
+  const realElementCount = dvMismatch.getUint32(stringsDirOffset + 8, true);
+  dvMismatch.setUint32(stringsDirOffset + 8, realElementCount + 3, true);
+  assert.throws(
+    () => openAir1StringPoolReader(mismatchBuffer),
+    (err) => err instanceof Error
+      && err.code !== 'WX_POOL_DISPOSED'
+      && err.code === 'AIR1_STRING_POOL_COUNT_MISMATCH'
+      && err.message.includes('elementCount')
+      && err.message.includes('stringCount')
+      && err.message.includes(String(realElementCount + 3))
+      && err.message.includes(String(realElementCount)),
+    'elementCount mismatch must report directory vs pool stringCount mismatch, never WX_POOL_DISPOSED',
+  );
+
   const twoPools = buildContainer([
     buildStringsSection(['a'], SEC_STRINGS, 0),
     buildStringsSection(['b'], SEC_STRINGS, 0),

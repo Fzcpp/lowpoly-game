@@ -73,9 +73,12 @@ export function openAir1StringPoolReader(source, options = {}) {
     allowSharedArrayBuffer: options.allowSharedArrayBuffer,
   });
 
-  if (reader.size !== sec.elementCount) {
+  const poolCount = reader.size;
+  if (poolCount !== sec.elementCount) {
     reader.dispose();
-    throw new Error(`openAir1StringPoolReader: section[${sec.index}] elementCount ${sec.elementCount} does not match pool header stringCount ${reader.size}`);
+    const err = new Error(`openAir1StringPoolReader: section[${sec.index}] directory elementCount ${sec.elementCount} does not match pool header stringCount ${poolCount}`);
+    err.code = 'AIR1_STRING_POOL_COUNT_MISMATCH';
+    throw err;
   }
 
   Object.defineProperty(reader, 'sectionInfo', {
