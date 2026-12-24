@@ -1390,26 +1390,204 @@ function collectClassSources(node, stringsPool) {
   return sources;
 }
 
-function classTokenKey(str) {
-  return String(str).trim().split(/\s+/).filter(Boolean).slice().sort().join(' ');
+function normalizeClasses(node, stringsPool) {
+  return resolveClassInfo(node, stringsPool).classes;
+}
+
+function normalizeClassAttr(str) {
+  return String(str).trim().replace(/\s+/g, ' ');
 }
 
 function resolveClassInfo(node, stringsPool) {
   const sources = collectClassSources(node, stringsPool);
   if (sources.length === 0) return { attrString: undefined, classes: [], conflict: false, sources };
-  const keys = new Set(sources.map(classTokenKey));
-  const conflict = keys.size > 1;
-  // Authoritative: first non-empty staticClasses (sources[0] prioritised staticClasses above); never union!
-  const authoritative = sources[0];
-  const classes = authoritative.split(/\s+/).filter(Boolean);
-  return { attrString: authoritative, classes, conflict, sources };
+  const normSources = sources.map(normalizeClassAttr);
+  const firstNorm = normSources[0];
+  const conflict = normSources.some((s) => s !== firstNorm);
+  const authoritative = firstNorm;
+  const classes = authoritative.split(' ').filter(Boolean);
+  return { attrString: authoritative, classes, conflict, sources: normSources };
 }
 
-function normalizeClasses(node, stringsPool) {
-  return resolveClassInfo(node, stringsPool).classes;
+// Strip CSS comments with a quote-aware state machine so comment markers inside strings ('a/*b') are preserved.
+function stripCssCommentsLossless(text) {
+  const s = String(text);
+  let out = '';
+  let quote = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < s.length) { out += s[i + 1]; i += 1; }
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; out += ch; continue; }
+    if (ch === '/' && s[i + 1] === '*') {
+      i += 2;
+      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i += 1;
+      i += 1; // skip '*' and '*/' (loop i++ skips closing '/')
+      out += ' '; // replace comment with one space so adjacent tokens don't merge
+      continue;
+    }
+    out += ch;
+  }
+  return out;
 }
 
-// Collect dir sources (node.dir, node.attrs.dir, node.attributes.dir), trim + lowercase normalized.
+// Lossless declaration-sequence normalization for multi-source style equivalence comparison:
+// - Keeps EVERY declaration (decorations, custom properties, all, unknowns, duplicates — NOTHING dropped);
+// - Preserves ORIGINAL declaration order (NO sort — order decides duplicate-property winners in CSS cascade);
+// - Only does: strip comments, split top-level ';', trim, lowercase non-custom property names, collapse outer whitespace in values.
+function normalizeLosslessDeclarationText(src) {
+  if (src == null) return [];
+  if (isPlainObj(src)) {
+    // Object form declaration map: preserve key insertion order, normalize each entry:
+    const items = [];
+    for (const [k, rawV] of Object.entries(src)) {
+      if (rawV === undefined || rawV === null) continue;
+      const propRaw = k.trim();
+      const prop = propRaw.startsWith('--') ? propRaw : propRaw.toLowerCase();
+      let valStr = String(isPlainObj(rawV) && rawV.value !== undefined ? rawV.value : rawV).trim().replace(/\s+/g, ' ');
+      const imp = isPlainObj(rawV) && rawV.important === true;
+      if (imp && !/!\s*important\s*$/i.test(valStr)) valStr += '!important';
+      items.push(prop + ':' + valStr);
+    }
+    return items;
+  }
+  const clean = stripCssCommentsLossless(String(src));
+  // Split top-level ';' respecting parentheses and quotes:
+  const parts = [];
+  let cur = '';
+  let depth = 0;
+  let quote = '';
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < clean.length) { cur += clean[i + 1]; i += 1; }
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    if (ch === ';' && depth === 0) { parts.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  parts.push(cur);
+
+  const items = [];
+  for (const p of parts) {
+    const trimmed = p.trim();
+    if (!trimmed) continue;
+    // Find first ':' outside quotes/parens:
+    let colon = -1;
+    let d = 0;
+    let q = '';
+    for (let i = 0; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (q) { if (ch === '\\') i += 1; else if (ch === q) q = ''; continue; }
+      if (ch === '"' || ch === "'") { q = ch; continue; }
+      if (ch === '(') d += 1;
+      else if (ch === ')') d = Math.max(0, d - 1);
+      else if (ch === ':' && d === 0) { colon = i; break; }
+    }
+    if (colon <= 0) { items.push(trimmed); continue; } // malformed fragment preserved verbatim (never silently dropped)
+    const propRaw = trimmed.slice(0, colon).trim();
+    const prop = propRaw.startsWith('--') ? propRaw : propRaw.toLowerCase();
+    const val = trimmed.slice(colon + 1).trim().replace(/\s+/g, ' ');
+    items.push(prop + ':' + val);
+  }
+  return items;
+}
+
+// List of child longhand names affected by a single declaration string 'prop:value' (for order-sensitivity analysis only).
+function longhandsTargetedByDeclItem(item) {
+  const colon = item.indexOf(':');
+  if (colon <= 0) return null;
+  const prop = item.slice(0, colon).trim();
+  if (prop === 'all' || prop === 'flex' || prop === 'border') {
+    const map = SHORTHAND_CHILDREN_MAP[prop];
+    if (map) return map.slice();
+    return null; // complex global reset or unknown -> require strict sequence equality
+  }
+  if (SHORTHAND_CHILDREN_MAP[prop]) {
+    const mapped = SHORTHAND_CHILDREN_MAP[prop].filter((c) => c.indexOf('-color') === -1 || prop === 'border-color');
+    // filter out border-color sub-props for width-only shorthands except border-color itself:
+    return SHORTHAND_CHILDREN_MAP[prop].slice();
+  }
+  return [prop];
+}
+
+function isOrderInsensitivePairOfLists(arrA, arrB) {
+  const seenA = new Set();
+  const seenB = new Set();
+  for (const item of arrA) {
+    const targets = longhandsTargetedByDeclItem(item);
+    if (!targets) return false;
+    for (const t of targets) {
+      if (seenA.has(t)) return false; // duplicate target longhand -> cascade order matters, must compare ordered!
+      seenA.add(t);
+    }
+  }
+  for (const item of arrB) {
+    const targets = longhandsTargetedByDeclItem(item);
+    if (!targets) return false;
+    for (const t of targets) {
+      if (seenB.has(t)) return false;
+      seenB.add(t);
+    }
+  }
+  return true;
+}
+
+function losslessStyleArraysEquivalent(arrA, arrB) {
+  if (arrA.length !== arrB.length) return false;
+  // 1) Exact ordered sequence match is always equivalent:
+  let sameOrdered = true;
+  for (let i = 0; i < arrA.length; i += 1) {
+    if (arrA[i] !== arrB[i]) { sameOrdered = false; break; }
+  }
+  if (sameOrdered) return true;
+  // 2) If neither sequence overwrites the SAME longhand twice (disjoint longhand targets), declaration order
+  //    is commutative in CSS cascade — multiset comparison is lossless here. Otherwise require exact order.
+  if (!isOrderInsensitivePairOfLists(arrA, arrB)) return false;
+  const sortedA = arrA.slice().sort();
+  const sortedB = arrB.slice().sort();
+  for (let i = 0; i < sortedA.length; i += 1) if (sortedA[i] !== sortedB[i]) return false;
+  return true;
+}
+
+function resolveInlineStyleInfo(node) {
+  const rawSources = [];
+  if (!node || typeof node !== 'object') return { conflict: false, singleSource: null, sources: rawSources, normalizedItems: null, normalizedStyleText: '' };
+  const push = (v) => {
+    if (v === undefined || v === null) return;
+    if (typeof v === 'string' && v.trim() === '') return;
+    if (isPlainObj(v) && Object.keys(v).length === 0) return;
+    rawSources.push(v);
+  };
+  push(node.style);
+  push(node.inlineStyle);
+  push(node.cssText);
+  if (isPlainObj(node.attrs)) push(node.attrs.style);
+  if (isPlainObj(node.attributes)) push(node.attributes.style);
+  if (rawSources.length === 0) return { conflict: false, singleSource: null, sources: [], normalizedItems: null, normalizedStyleText: '' };
+  const normArrays = rawSources.map(normalizeLosslessDeclarationText);
+  const firstArr = normArrays[0];
+  let conflict = false;
+  for (let i = 1; i < normArrays.length; i += 1) {
+    if (!losslessStyleArraysEquivalent(firstArr, normArrays[i])) { conflict = true; break; }
+  }
+  return {
+    conflict,
+    singleSource: rawSources[0],
+    sources: rawSources,
+    normalizedItems: firstArr,
+    normalizedStyleText: firstArr.join('; '),
+  };
+}
 function resolveDirInfo(node) {
   const vals = [];
   if (!node || typeof node !== 'object') return { value: undefined, conflict: false, sources: vals };
@@ -1423,36 +1601,6 @@ function resolveDirInfo(node) {
   if (isPlainObj(node.attributes)) add(node.attributes.dir);
   const conflict = vals.length > 1;
   return { value: vals.length > 0 ? vals[0] : undefined, conflict, sources: vals };
-}
-
-function canonicalizeInlineSource(src) {
-  const items = collectCascadeItemsFromSource(src);
-  const pairs = [];
-  for (const d of items.longhands) pairs.push(d.prop + ':' + normVal(d.value) + (d.important ? '!important' : ''));
-  for (const u of items.unmodeled) pairs.push('unmodeled:' + u.prop + ':' + normVal(u.value) + (u.important ? '!important' : ''));
-  pairs.sort();
-  return pairs.join(';');
-}
-
-function resolveInlineStyleInfo(node) {
-  const rawSources = [];
-  if (!node || typeof node !== 'object') return { conflict: false, singleSource: null, sources: rawSources };
-  const push = (v) => {
-    if (v === undefined || v === null) return;
-    if (typeof v === 'string' && v.trim() === '') return;
-    if (isPlainObj(v) && Object.keys(v).length === 0) return;
-    rawSources.push(v);
-  };
-  push(node.style);
-  push(node.inlineStyle);
-  push(node.cssText);
-  if (isPlainObj(node.attrs)) push(node.attrs.style);
-  if (isPlainObj(node.attributes)) push(node.attributes.style);
-  if (rawSources.length === 0) return { conflict: false, singleSource: null, sources: [] };
-  const keys = rawSources.map(canonicalizeInlineSource);
-  const firstKey = keys[0];
-  const conflict = keys.some((k) => k !== firstKey);
-  return { conflict, singleSource: rawSources[0], sources: rawSources };
 }
 
 function resolveIdInfo(node) {
@@ -1505,8 +1653,8 @@ function normalizeAttrs(node, stringsPool) {
 
   const styInfo = resolveInlineStyleInfo(node);
   if (!styInfo.conflict && styInfo.singleSource !== null) {
-    if (typeof styInfo.singleSource === 'string') out.style = styInfo.singleSource;
-    else out.style = canonicalizeInlineSource(styInfo.singleSource);
+    // Attribute selector matching and equivalence check MUST see the exact same normalized string:
+    out.style = styInfo.normalizedStyleText;
   } else {
     delete out.style;
   }
@@ -1743,6 +1891,222 @@ function selectorReferencesContextEntities(selectorText, chainAst) {
 // Narrow, provably safe exemption for open-boundary r2 on NON-TARGET chain ancestors ONLY:
 // Only a rule block consisting of EXACTLY ONE non-negative fixed px width declaration and nothing else
 // cannot make a host ancestor's box width text-dependent.
+const SELF_CONTAINED_STRUCTURAL_PSEUDOS = new Set([
+  'first-child', 'last-child', 'only-child', 'nth-child', 'nth-last-child',
+  'first-of-type', 'last-of-type', 'only-of-type', 'nth-of-type', 'nth-last-of-type', 'empty',
+]);
+
+function chainUsesRootPseudo(chainAst) {
+  if (!Array.isArray(chainAst)) return false;
+  for (let i = 0; i < chainAst.length; i += 2) {
+    for (const pc of chainAst[i].pseudoClasses || []) {
+      if (pc.name === 'root' || pc.name === 'has') return true;
+      if (Array.isArray(pc.selectors)) {
+        for (const sub of pc.selectors) if (chainUsesRootPseudo(sub)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function compoundHasOnlyKnownPositionPseudos(comp, prevKnown) {
+  if (!comp || (comp.pseudoElements && comp.pseudoElements.length > 0)) return false;
+  for (const pc of comp.pseudoClasses || []) {
+    if (pc.name === 'first-child' || pc.name === 'nth-child') {
+      if (!prevKnown) return false;
+    } else if (SELF_CONTAINED_STRUCTURAL_PSEUDOS.has(pc.name)) {
+      if (!prevKnown) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns 'both' (both match and non-match are exact on stateContext), 'positive-only'
+// (only a positive match is guaranteed by monotonicity), or 'none'.
+function selectorContextCertainty(chainAst, flags) {
+  if (!Array.isArray(chainAst) || chainAst.length === 0) return 'none';
+  if (chainUsesRootPseudo(chainAst)) return 'none';
+  const knownAncCount = flags.knownAncestorCount || 0;
+  const aboveOpen = Boolean(flags.externalAboveUnknown);
+
+  if (chainAst.length === 1) {
+    if (compoundHasOnlyKnownPositionPseudos(chainAst[0], !flags.externalPrevUnknown)) return 'both';
+    return 'none';
+  }
+
+  // Pure child-combinator chain (all '>'): each compound sits at a fixed ancestor index.
+  let allChild = true;
+  for (let i = 1; i < chainAst.length; i += 2) {
+    if (chainAst[i] !== '>') allChild = false;
+  }
+  if (allChild) {
+    const depth = (chainAst.length - 1) / 2;
+    const fits = aboveOpen ? depth <= knownAncCount : true;
+    if (fits) {
+      const subjectPrevOk = compoundHasOnlyKnownPositionPseudos(chainAst[chainAst.length - 1], !flags.externalPrevUnknown);
+      // If subject has structural position pseudos they need subject prevSiblings known:
+      const subjectHasPosPseudo = (chainAst[chainAst.length - 1].pseudoClasses || []).length > 0;
+      const ancPosOk = chainAst.slice(0, chainAst.length - 1).every((c, idx) => {
+        if (idx % 2 !== 0) return true;
+        const pcs = c.pseudoClasses || [];
+        return pcs.every((pc) => pc.name === 'first-child' || pc.name === 'nth-child');
+      });
+      if ((!subjectHasPosPseudo || subjectPrevOk) && ancPosOk) return 'both';
+      if (!subjectHasPosPseudo && ancPosOk) return 'both';
+      return isMonotonePositiveChain(chainAst) ? 'positive-only' : 'none';
+    }
+  }
+
+  if (isMonotonePositiveChain(chainAst)) return 'positive-only';
+  return 'none';
+}
+
+// Positive chains using ONLY tag/id/class/attribute compounds and ' '/>' combinators are monotone under
+// appending MORE ancestors at the far (root) end of the nearest-first ancestors array: a match found on
+// the known contiguous ancestor prefix remains true in the real DOM regardless of what lies above chain[0].
+function isMonotonePositiveChain(chainAst) {
+  if (!Array.isArray(chainAst) || chainAst.length < 1) return false;
+  for (let i = 0; i < chainAst.length; i += 1) {
+    if (i % 2 === 1) {
+      if (chainAst[i] !== ' ' && chainAst[i] !== '>') return false;
+    } else {
+      const comp = chainAst[i];
+      if (!comp) return false;
+      if ((comp.pseudoClasses && comp.pseudoClasses.length > 0) || (comp.pseudoElements && comp.pseudoElements.length > 0)) return false;
+    }
+  }
+  return true;
+}
+
+function collectRawStringsForAttrVariants(node, kind, stringsPool) {
+  if (!node || typeof node !== 'object') return [];
+  const vals = [];
+  const pushStr = (v) => {
+    if (typeof v !== 'string') return;
+    if (v.trim() === '') return;
+    if (!vals.includes(v)) vals.push(v);
+  };
+  if (kind === 'class') {
+    for (const s of collectClassSources(node, stringsPool)) pushStr(s);
+    const norm = resolveClassInfo(node, stringsPool);
+    if (norm.attrString !== undefined) pushStr(norm.attrString);
+  } else if (kind === 'style') {
+    const info = resolveInlineStyleInfo(node);
+    for (const s of info.sources) {
+      if (typeof s === 'string') pushStr(s.trim());
+    }
+    if (!info.conflict && info.normalizedStyleText) pushStr(info.normalizedStyleText);
+  } else if (kind === 'id') {
+    pushStr(node.id);
+    if (isPlainObj(node.attrs)) pushStr(node.attrs.id);
+    if (isPlainObj(node.attributes)) pushStr(node.attributes.id);
+    const info = resolveIdInfo(node);
+    if (info.value !== undefined) pushStr(info.value);
+  } else if (kind === 'dir') {
+    pushStr(node.dir);
+    if (isPlainObj(node.attrs)) pushStr(node.attrs.dir);
+    if (isPlainObj(node.attributes)) pushStr(node.attributes.dir);
+    const info = resolveDirInfo(node);
+    if (info.value !== undefined) pushStr(info.value);
+  }
+  return vals;
+}
+
+// Attribute selectors like [style*="blue"] or [class="a  b"] inspect the literal attribute string.
+// When multiple non-conflicting sources supply slightly different raw strings (e.g. extra spaces or
+// equivalent declaration order), build plausible attribute-map variants so matching is verified across all of them.
+function buildSelfAttrVariants(baseSelf, node, stringsPool) {
+  if (!baseSelf || !baseSelf.attrs) return [baseSelf];
+  const baseAttrs = baseSelf.attrs;
+  let variants = [baseAttrs];
+  for (const attrName of ['class', 'style', 'id', 'dir']) {
+    const vals = collectRawStringsForAttrVariants(node, attrName, stringsPool);
+    const distinct = new Set([baseAttrs[attrName] === undefined ? null : baseAttrs[attrName], ...vals.map((v) => v === undefined ? null : v)]);
+    if (distinct.size <= 1) continue;
+    const next = [];
+    for (const attrs of variants) {
+      for (const v of distinct) {
+        const copy = { ...attrs };
+        if (v === null) delete copy[attrName];
+        else copy[attrName] = v;
+        next.push(copy);
+      }
+    }
+    if (next.length > 32) return { tooMany: true };
+    variants = next;
+  }
+  if (variants.length <= 1) return [baseSelf];
+  return variants.map((attrs) => ({ ...baseSelf, attrs }));
+}
+
+function chainHasSiblingCombinator(chainAst) {
+  if (!Array.isArray(chainAst)) return false;
+  for (let i = 1; i < chainAst.length; i += 2) {
+    if (chainAst[i] === '+' || chainAst[i] === '~') return true;
+  }
+  return false;
+}
+
+// Build subject-compound selector text from parsed selector text (text before last top-level combinator outside brackets/parens/quotes):
+function extractSubjectSelectorText(selectorText) {
+  let depthParen = 0;
+  let depthBracket = 0;
+  let quote = '';
+  let lastCombEnd = 0;
+  for (let i = 0; i < selectorText.length; i += 1) {
+    const ch = selectorText[i];
+    if (quote) { if (ch === '\\') i += 1; else if (ch === quote) quote = ''; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') depthParen += 1;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '[') depthBracket += 1;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (depthParen === 0 && depthBracket === 0) {
+      if (ch === '>' || ch === '+' || ch === '~') lastCombEnd = i + 1;
+      else if (/\s/.test(ch)) {
+        // Skip whitespace run and check next non-space char is a combinator or part of compound:
+        let j = i;
+        while (j < selectorText.length && /\s/.test(selectorText[j])) j += 1;
+        if (j < selectorText.length && selectorText[j] !== '>' && selectorText[j] !== '+' && selectorText[j] !== '~') {
+          lastCombEnd = j; // descendant space ends at j
+          i = j - 1;
+          continue;
+        } else if (j < selectorText.length) {
+          lastCombEnd = j + 1;
+          i = j;
+          continue;
+        }
+      }
+    }
+  }
+  return selectorText.slice(lastCombEnd).trim();
+}
+
+const subjectCondCache = new Map();
+function subjectCompoundMatchesOnSelf(branchSelector, stateContext) {
+  if (!subjectCondCache.has(branchSelector)) {
+    const subjText = extractSubjectSelectorText(branchSelector);
+    let compiled = null;
+    try {
+      compiled = compileSelectorList(subjText || '*');
+    } catch {
+      compiled = null;
+    }
+    subjectCondCache.set(branchSelector, compiled);
+  }
+  const c = subjectCondCache.get(branchSelector);
+  if (!c) return true; // if cannot isolate subject, do not short-circuit (conservative)
+  try {
+    const r = c.evaluateDetailed(stateContext);
+    // If subject compound itself is uncertain or matched, cannot prove rule cannot match via external ancestors:
+    return Boolean(!r || r.matched || r.uncertain);
+  } catch {
+    return true;
+  }
+}
+
 function isSingleFixedPxWidthOnlyRule(declSource) {
   const items = collectCascadeItemsFromSource(declSource);
   if (items.unmodeled && items.unmodeled.length > 0) return false;
@@ -1798,17 +2162,99 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
   const contextEntitiesHaveConflict = (Array.isArray(stateContext.prevSiblings) && stateContext.prevSiblings.some((s) => s.hasAttrSourceConflict))
     || (Array.isArray(stateContext.ancestors) && stateContext.ancestors.some((s) => s.hasAttrSourceConflict));
 
+  const selfVariants = buildSelfAttrVariants(stateContext.self, info.node || {}, stringsPool);
+  const selfVariantList = selfVariants.tooMany ? [stateContext.self] : selfVariants;
   let order = 0;
   for (const r of flatRules) {
     const { parsed, branchSelector } = r;
     if (!parsed || !parsed.cond) continue;
-    const res = parsed.cond.evaluateDetailed(stateContext);
     const riskRelevant = Boolean(r.affectsWidth);
-    const exemptFromBoundary = Boolean(!contextFlags.isTargetNode && isSingleFixedPxWidthOnlyRule(r.declSource));
+    const exemptFromExternalUncertainty = isSingleFixedPxWidthOnlyRule(r.declSource);
 
-    if (res && res.matched) {
-      // Rule already matches on KNOWN template-internal entities — external host ancestors/siblings above template root
-      // cannot invalidate an already-found match on known nodes.
+    const evalWith = (ctx) => {
+      if (selfVariants.tooMany) {
+        try { return [{ matched: false, uncertain: true, reasons: ['too-many-attr-variants'] }]; } catch { return []; }
+      }
+      return selfVariantList.map((self) => {
+        try {
+          return parsed.cond.evaluateDetailed({ ...ctx, self });
+        } catch {
+          return { matched: false, uncertain: true, reasons: ['evaluate-error'] };
+        }
+      });
+    };
+
+    const certainty = selectorContextCertainty(parsed.chainAst, {
+      knownAncestorCount: info.ancestorNodesNearestFirst ? info.ancestorNodesNearestFirst.length : 0,
+      externalAboveUnknown,
+      externalPrevUnknown,
+    });
+    const resList = evalWith(stateContext);
+    const allResMatched = resList.every((x) => x && x.matched && !x.uncertain);
+    const allResNotMatched = resList.every((x) => x && !x.matched && !x.uncertain);
+    const anyResUncertain = resList.some((x) => !x || x.uncertain);
+    const firstResMatchedFlag = Boolean(resList[0] && resList[0].matched);
+    const variantSplit = resList.some((x) => !x || Boolean(x.matched) !== firstResMatchedFlag);
+
+    let definitelyMatched = false;
+    let definitelyNotMatched = false;
+    let isUncertain = false;
+    let reasonLabel = '';
+
+    const conflictRelevant = riskRelevant && !exemptFromExternalUncertainty
+      && ((contextEntitiesHaveConflict && selectorReferencesContextEntities(branchSelector, parsed.chainAst)) || variantSplit);
+
+    if (certainty === 'both') {
+      if (allResMatched) definitelyMatched = true;
+      else if (allResNotMatched) definitelyNotMatched = true;
+      else {
+        definitelyMatched = false;
+        isUncertain = true;
+        reasonLabel = variantSplit ? 'attribute-source-variant-divergence' : ((resList[0] && resList[0].reasons && resList[0].reasons.join(',')) || 'selector-uncertain');
+      }
+    } else if (certainty === 'positive-only' && allResMatched && !externalPrevUnknown) {
+      definitelyMatched = true;
+    } else {
+      // Cannot trust r1 non-match (open ancestors above truncated array or unknown prevSiblings).
+      // Rule out matching ONLY via open-boundary evaluation or certain subject-compound mismatch.
+      let openList;
+      try {
+        openList = selfVariants.tooMany
+          ? [{ matched: false, uncertain: true }]
+          : selfVariantList.map((self) => {
+            try { return parsed.cond.evaluateDetailed({ ...openBoundaryContext, self }); }
+            catch { return { matched: false, uncertain: true }; }
+          });
+      } catch {
+        openList = [{ matched: false, uncertain: true }];
+      }
+      const openAllNotMatched = openList.every((x) => x && !x.matched && !x.uncertain);
+      const subjCanMatch = subjectCompoundMatchesOnSelf(branchSelector, stateContext);
+      if ((openAllNotMatched || !subjCanMatch) && !variantSplit) {
+        definitelyMatched = false;
+        definitelyNotMatched = true;
+      } else {
+        definitelyMatched = false;
+        isUncertain = true;
+        reasonLabel = (resList[0] && resList[0].reasons && resList[0].reasons.length)
+          ? resList[0].reasons.join(',')
+          : 'external-host-context-unknown';
+      }
+    }
+
+    if (conflictRelevant) {
+      isUncertain = true;
+      definitelyMatched = false;
+      definitelyNotMatched = false;
+      if (!reasonLabel) reasonLabel = variantSplit ? 'attribute-source-variant-divergence' : 'context-entity-attribute-conflict';
+    }
+
+    if (isUncertain && riskRelevant && !exemptFromExternalUncertainty) {
+      uncertainSelectors.push(branchSelector + ' (reasons: ' + (reasonLabel || 'uncertain-selector') + ')');
+      continue;
+    }
+
+    if (definitelyMatched) {
       const items = collectCascadeItemsFromSource(r.declSource);
       for (const d of items.longhands) {
         const cand = {
@@ -1830,21 +2276,6 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
         if (!unmodeledMatchedProps.some((x) => x.startsWith(u.prop + ':'))) {
           unmodeledMatchedProps.push(u.prop + ':' + u.value + ' (from rule ' + branchSelector + ')');
         }
-      }
-    } else {
-      let isUncertain = Boolean(res && res.uncertain);
-      if (!isUncertain && riskRelevant && !exemptFromBoundary && (externalAboveUnknown || externalPrevUnknown)) {
-        const res2 = parsed.cond.evaluateDetailed(openBoundaryContext);
-        if (res2 && (res2.uncertain || res2.matched)) isUncertain = true;
-      }
-      if (exemptFromBoundary && isUncertain) isUncertain = false;
-
-      // Hard Invariant 3.4: context entities with source conflicts referenced by combinator/:not rules:
-      if (!isUncertain && riskRelevant && contextEntitiesHaveConflict && selectorReferencesContextEntities(branchSelector, parsed.chainAst)) {
-        isUncertain = true;
-      }
-      if (isUncertain && riskRelevant) {
-        uncertainSelectors.push(branchSelector + ' (reasons: ' + ((res && res.reasons && res.reasons.length) ? res.reasons.join(',') : (externalAboveUnknown || externalPrevUnknown ? 'external-host-context-unknown' : 'context-entity-attribute-conflict')) + ')');
       }
     }
   }
@@ -2052,12 +2483,21 @@ function findTargetAndAncestors(slot, ctx, model) {
   // When template root is an explicit document root, it has no external DOM parent/siblings (full document supplied).
   // When explicit external ancestors supplied, chain above template root IS known (the supplied host ancestors).
   // Otherwise (template root parentLocalIndex === null and not document root and no host ancestors array), external host ancestors/siblings above template root are UNKNOWN.
-  const knowsExternalAboveTemplateRoot = Boolean(hasExplicitHostAnc || isExplicitDocRoot);
+  // Only an EXPLICIT complete-document declaration closes the external ancestor chain above template root.
+  // Partial ancestors arrays (like [{tag:'body'}] or [{tag:'div',class:'app'}]) never prove there is nothing above them
+  // (body always has html parent; partial wrappers have outer host containers above them).
+  const explicitHostComplete = Boolean(
+    (ctx.ancestorsComplete === true || (slot && slot.ancestorsComplete === true))
+    && hasExplicitHostAnc
+    && externalHostAncestorsNearestFirst.length > 0
+    && externalHostAncestorsNearestFirst[externalHostAncestorsNearestFirst.length - 1]
+    && externalHostAncestorsNearestFirst[externalHostAncestorsNearestFirst.length - 1].isDocumentRoot === true,
+  );
+  const knowsExternalAboveTemplateRoot = Boolean(explicitHostComplete || isExplicitDocRoot);
   const externalAboveUnknown = Boolean(templateRootNode && !knowsExternalAboveTemplateRoot);
 
-  const knowsAncestors = hasExplicitHostAnc || isExplicitDocRoot
-    || Boolean(ancestorsRootFirst.length > 0 && !externalAboveUnknown) // non-flat object chain (no template parentLocalIndex root)
-    || (internalAncRootFirst.length > 0 && externalAboveUnknown ? true : Boolean(!externalAboveUnknown)); // M66 receives known template-internal ancestors; externalAboveUnknown tracked separately for open-boundary check
+  // knowsAncestors (full ancestor chain known for viewport fallback etc.) is ONLY true when externalAboveUnknown is false:
+  const knowsAncestors = Boolean(!externalAboveUnknown);
 
   const knowsPrevExplicit = Boolean(
     (slot && Array.isArray(slot.prevSiblings)) || Array.isArray(ctx.prevSiblings) || (targetNode && Array.isArray(targetNode.prevSiblings)),
@@ -2146,7 +2586,7 @@ function findTargetAndAncestors(slot, ctx, model) {
     targetNode,
     targetFlatIdx,
     cycle,
-    knowsAncestors,
+    knowsAncestors: Boolean(!hasExplicitHostAnc || knowsExternalAboveTemplateRoot),
     knowsPrevExplicit,
     externalAboveUnknown,
     templateRootNode,
@@ -2844,13 +3284,13 @@ function runSlotProof(slot, ctx, opts, prepared) {
   if (allUnmodeled.length > 0) {
     return { proven: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.UNMODELED_LAYOUT_PROPERTY, evidence: [`unmodeled CSS properties present on chain elements (outside safe inert decorative whitelist): ${allUnmodeled.slice(0, 6).join(' | ')}`] };
   }
-  if (allUncertain.length > 0) {
-    return {
+  const softUncertainBlocker = allUncertain.length > 0
+    ? {
       proven: false,
       reasonCode: INTRINSIC_WIDTH_REASON_CODES.SELECTOR_UNCERTAIN_WIDTH_RULE,
       evidence: [`width-affecting CSS rule selectors evaluated with uncertain=true: ${allUncertain.slice(0, 5).join(' | ')}`],
-    };
-  }
+    }
+    : null;
 
   const domParentIndexOf = (idx) => {
     const info = chainInfos[idx];
@@ -3206,6 +3646,8 @@ function runSlotProof(slot, ctx, opts, prepared) {
   if (!sideEffects.ok) {
     return { proven: false, reasonCode: sideEffects.reasonCode, evidence: [...targetRes.evidence, sideEffects.detail] };
   }
+
+  if (softUncertainBlocker) return softUncertainBlocker;
 
   const evidence = [...targetRes.evidence, ...sideEffects.advisories];
   if (opts.allowComputedStyleOverlay !== true && ((slot && slot.computedStyle != null) || (located.targetInfo && located.targetInfo.node && located.targetInfo.node.computedStyle != null))) {

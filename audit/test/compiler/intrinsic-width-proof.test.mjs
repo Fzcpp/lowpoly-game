@@ -3372,3 +3372,542 @@ function buildLk2ScenarioForSample(nodes, targetIdx, hostAnc, rules) {
     return { nodes: lk2Nodes, targetLk2Id };
   };
 }
+
+test('R7 round-2 review P1-1..P1-4 exact reproductions (proven:false, strict AIR1 bit0=0) and positive controls', () => {
+  const airBit = (nodes, rules, extra) => {
+    const ab = compileAir1Package({
+      templates: [{ templateSourceId: 't', nodes, slots: [{ name: 's', kind: 'text', byteOffset: 0, targetType: 'f32', ownerNodeLocalIndex: 1 }] }],
+      styleRules: rules,
+      ...(extra && Object.keys(extra).length > 0 ? { styleContext: extra } : {}),
+      intrinsicWidthProof: 'strict',
+    });
+    return openTemplateDescriptors(ab)[0].slots[0].slotFlags & 1;
+  };
+  const assertFalseBoth = (label, nodes, rules, extraCtx) => {
+    const ctx = { nodes, ...(rules !== null ? { rules } : {}), ...(extraCtx || {}) };
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctx);
+    assert.equal(r.proven, false, `${label}: expected proven:false, got ${JSON.stringify(r)}`);
+    const ctxOnly = { ...(rules !== null ? { rules } : {}), ...(extraCtx || {}) };
+    const rNoNodes = proveIntrinsicWidthIsolation({ kind: 'text', node: nodes[1] }, ctxOnly);
+    assert.equal(rNoNodes.proven, false, `${label} (explicit node): expected proven:false, got ${JSON.stringify(rNoNodes)}`);
+    assert.equal(airBit(nodes, rules || [], extraCtx || {}), 0, `${label}: strict AIR1 slotFlags & 1 must be 0`);
+  };
+  const assertTrueBoth = (label, nodes, rules, extraCtx) => {
+    const ctx = { nodes, ...(rules !== null ? { rules } : {}), ...(extraCtx || {}) };
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctx);
+    assert.equal(r.proven, true, `${label}: expected proven:true, got ${JSON.stringify(r)}`);
+    assert.equal(airBit(nodes, rules || [], extraCtx || {}), 1, `${label}: strict AIR1 slotFlags & 1 must be 1`);
+  };
+
+  // ---- P1-1 partial ctx.ancestors treated as complete chain ----
+  const nodesA = [
+    { tag: 'div', parentLocalIndex: null, staticClasses: 'hud' },
+    { tag: 'div', parentLocalIndex: 0, staticClasses: 'score' },
+  ];
+  const baseRulesA = [
+    { selector: '.hud', declarations: 'display:block; width:400px' },
+    { selector: '.score', declarations: 'display:block; width:150px' },
+  ];
+  assertFalseBoth('P1-1(a) div.app partial host parent + body .score', nodesA, [...baseRulesA, { selector: 'body .score', declarations: 'display:inline-block; width:auto' }], { ancestors: [{ tag: 'div', staticClasses: 'app' }] });
+  for (const sel of ['html body .score', ':root body .score', 'html > body .score', ':root > body .score']) {
+    assertFalseBoth(`P1-1(b) body partial host + ${sel}`, nodesA, [...baseRulesA, { selector: sel, declarations: 'display:inline-block; width:auto' }], { ancestors: [{ tag: 'body' }] });
+  }
+  assertFalseBoth('P1-1 sibling above body .sib + body .score', nodesA, [...baseRulesA, { selector: '.sib + body .score', declarations: 'display:inline-block; width:auto' }], { ancestors: [{ tag: 'body' }] });
+  assertFalseBoth('P1-1 sibling above body .sib ~ body .score', nodesA, [...baseRulesA, { selector: '.sib ~ body .score', declarations: 'display:inline-block; width:auto' }], { ancestors: [{ tag: 'body' }] });
+  // Additional closed-boundary hazards: truncated-array :root false match and :not() false match:
+  assertFalseBoth(
+    'P1-1 reverse hazard :root.app matching non-root .app',
+    [{ tag: 'div', parentLocalIndex: null, staticClasses: 'app' }, { tag: 'div', parentLocalIndex: 0, staticClasses: 'score', style: 'display:inline-block' }],
+    [{ selector: ':root.app .score', declarations: 'display:block; width:150px' }],
+    { ancestors: [{ tag: 'div', staticClasses: 'app' }] },
+  );
+  // Positive controls: partial ancestors or omitted ancestors + pure self selector .score must NOT be killed:
+  assertTrueBoth('P1-1 positive: omitted ancestors + pure .score rule', nodesA, [{ selector: '.score', declarations: 'display:block; width:150px' }], {});
+  assertTrueBoth('P1-1 positive: partial ancestors + pure .score rule', nodesA, [{ selector: '.score', declarations: 'display:block; width:150px' }], { ancestors: [{ tag: 'body' }] });
+  assertTrueBoth('P1-1 positive: partial ancestors + pure width:150px rule on host', nodesA, [{ selector: 'body', declarations: 'width:1200px' }, { selector: '.score', declarations: 'display:block; width:150px' }], { ancestors: [{ tag: 'body' }] });
+  // Explicit complete host chain opt-in:
+  assertTrueBoth(
+    'P1-1 positive: ancestorsComplete:true + root isDocumentRoot:true html>body chain',
+    [{ tag: 'div', parentLocalIndex: null, staticClasses: 'hud' }, { tag: 'div', parentLocalIndex: 0, staticClasses: 'score' }],
+    [...baseRulesA, { selector: 'html > div.app .score', declarations: 'display:inline-block; width:auto' }],
+    { ancestors: [{ tag: 'body', style: 'width:1200px' }, { tag: 'html', isDocumentRoot: true, style: 'width:1200px' }], ancestorsComplete: true },
+  );
+
+  // ---- P1-2 style equivalence dropping properties / important / custom props ----
+  const stPair = (s, a) => [{ tag: 'div', parentLocalIndex: null, style: 'display:block; width:800px' }, { tag: 'div', parentLocalIndex: 0, style: s, attrs: { style: a } }];
+  assertFalseBoth(
+    'P1-2(a) color:red vs color:blue with [style*="blue"]',
+    stPair('color:red; display:block; width:150px', 'color:blue; display:block; width:150px'),
+    [{ selector: '[style*="blue"]', declarations: 'display:inline-block; width:auto' }],
+  );
+  assertFalseBoth(
+    'P1-2(b) color:red vs color:red !important with [style*="important"]',
+    stPair('color:red; display:block; width:150px', 'color:red !important; display:block; width:150px'),
+    [{ selector: '[style*="important"]', declarations: 'display:inline-block; width:auto' }],
+  );
+  assertFalseBoth(
+    'P1-2(c) --x:1 vs --x:blue custom property with [style*="blue"]',
+    stPair('--x:1; display:block; width:150px', '--x:blue; display:block; width:150px'),
+    [{ selector: '[style*="blue"]', declarations: 'display:inline-block; width:auto' }],
+  );
+  // Positive controls for lossless style equivalence:
+  assertTrueBoth('P1-3 positive: width:150px; display:block vs display: block; width: 150px', stPair('width:150px; display:block', 'display: block; width: 150px'), []);
+  assertTrueBoth('P1-2 positive: whitespace/case/trailing-semicolon-only style difference', stPair('width:150px; display:block', '  DISPLAY : block ; WIDTH : 150px ; '), []);
+
+  // ---- P1-3 declaration order erased by sorting ----
+  assertFalseBoth(
+    'P1-3 width:auto;width:150px vs reverse order',
+    stPair('display:inline-block; width:auto; width:150px', 'display:inline-block; width:150px; width:auto'),
+    [],
+  );
+  assertFalseBoth(
+    'P1-3 flex shorthand vs flex-shrink order swap',
+    stPair('display:inline-block; flex-shrink:1; flex:0 0 150px; min-width:0', 'display:inline-block; flex:0 0 150px; flex-shrink:1; min-width:0'),
+    [],
+  );
+  assertFalseBoth(
+    'P1-3 shorthand/longhand overlap order swap (margin)',
+    stPair('display:block; width:150px; margin:0; margin-left:10px', 'display:block; width:150px; margin-left:10px; margin:0'),
+    [],
+  );
+
+  // ---- P1-4 class token sorting ----
+  const clPair = (sc, ac) => [{ tag: 'div', parentLocalIndex: null, style: 'display:block; width:800px' }, { tag: 'div', parentLocalIndex: 0, staticClasses: sc, attrs: { class: ac }, style: 'display:block; width:150px' }];
+  for (const sel of ['[class="b a"]', '[class^="b"]', '[class$="a"]', '[class*="b a"]']) {
+    assertFalseBoth(`P1-4 staticClasses 'a b' vs attrs.class 'b a' with ${sel}`, clPair('a b', 'b a'), [{ selector: sel, declarations: 'display:inline-block; width:auto' }]);
+  }
+  assertTrueBoth("P1-4 positive: whitespace-only class difference 'a b' vs '  a\tb '", clPair('a b', '  a\tb '), []);
+});
+
+test('R7 round-2 targeted neighborhood fuzz (>= 5000 cases on partial ancestors, lossless style, order, class tokens) vs independent oracle and LK2 wasm', async () => {
+  const rng = createRng(2026122507);
+  const envRoot = process.env.AUDIT_TYPORA_ROOT || path.resolve(AUDIT_DIR, '..', 'typora-wt-audit');
+  const wasmCandidates = [
+    path.join(envRoot, 'layout-kernel', 'dist', 'layout_kernel.wasm'),
+    'D:/Projects2027/lowpoly-game/typora-wt-audit/layout-kernel/dist/layout_kernel.wasm',
+  ];
+  let wasmPath = null;
+  for (const c of wasmCandidates) { try { if (fs.existsSync(c)) { wasmPath = c; break; } } catch {} }
+  assert.ok(wasmPath, 'baseline layout_kernel.wasm must be locatable for LK2 verification');
+  const wasmModule = await WebAssembly.compile(fs.readFileSync(wasmPath));
+
+  function specOf(selText) {
+    const ast = parseSelector(selText);
+    const chain = ast.selectors[0];
+    let a = 0, b = 0, c = 0;
+    for (let i = 0; i < chain.length; i += 2) {
+      const comp = chain[i];
+      if (comp.tag) c += 1;
+      if (comp.id) a += 1;
+      b += (comp.classes || []).length + (comp.attributes || []).length;
+      for (const pc of comp.pseudoClasses || []) {
+        if (pc.name === 'where') continue;
+        if (pc.name === 'is' || pc.name === 'not') {
+          const subs = (pc.selectors || [pc.arg]).map((x) => specOf(typeof x === 'string' ? x : (x.selector || pc.arg)));
+          let best = [0, 0, 0];
+          for (const s of subs) { if (s[0] > best[0] || (s[0] === best[0] && (s[1] > best[1] || (s[1] === best[1] && s[2] > best[2])))) best = s; }
+          a += best[0]; b += best[1]; c += best[2];
+        } else b += 1;
+      }
+      a += 0;
+      for (const pe of comp.pseudoElements || []) { c += 1; void pe; }
+    }
+    return [a, b, c];
+  }
+  const cmpSpec = (x, y) => x[0] !== y[0] ? x[0] - y[0] : (x[1] !== y[1] ? x[1] - y[1] : x[2] - y[2]);
+
+  function applyDeclBlock(decls, state, baseSpec, baseOrd, baseImpOverride) {
+    const parts = String(decls || '').split(';');
+    for (let pi = 0; pi < parts.length; pi += 1) {
+      const part = parts[pi];
+      const ci = part.indexOf(':');
+      if (ci <= 0) continue;
+      const prop = part.slice(0, ci).trim().toLowerCase();
+      let val = part.slice(ci + 1).trim();
+      let imp = Boolean(baseImpOverride);
+      if (/!\s*important\s*$/i.test(val)) { imp = true; val = val.replace(/!\s*important\s*$/i, '').trim(); }
+      val = val.toLowerCase();
+      const setProp = (p, v) => {
+        const cur = state.get(p);
+        const cand = { val: v, spec: baseSpec, imp, ord: baseOrd + pi * 0.0001 };
+        if (!cur || (cand.imp !== cur.imp ? cand.imp : (cmpSpec(cand.spec, cur.spec) !== 0 ? cmpSpec(cand.spec, cur.spec) > 0 : cand.ord >= cur.ord))) {
+          state.set(p, cand);
+        }
+      };
+      setProp(prop, val);
+      if (prop === 'margin') { for (const s of ['top', 'right', 'bottom', 'left']) setProp('margin-' + s, val); }
+      if (prop === 'flex') {
+        const toks = val.split(/\s+/);
+        if (val === 'none') { setProp('flex-grow', '0'); setProp('flex-shrink', '0'); setProp('flex-basis', 'auto'); }
+        else { setProp('flex-grow', toks[0] || '0'); setProp('flex-shrink', toks[1] || '1'); setProp('flex-basis', toks[2] || (toks.length === 1 ? '0%' : 'auto')); }
+      }
+    }
+  }
+
+  // Build a real complete external DOM tree (host root -> template nodes) for oracle evaluation:
+  function buildRealDomTree(hostChainRootFirst, nodes, interpChoices, isDocRootKnown) {
+    const els = [];
+    let parent = null;
+    for (let i = 0; i < hostChainRootFirst.length; i += 1) {
+      const hn = hostChainRootFirst[i];
+      const attrs = {};
+      if (hn.staticClasses) attrs.class = hn.staticClasses;
+      if (hn.style) attrs.style = hn.style;
+      const el = createElement(hn.tag || 'div', { classes: (hn.staticClasses || '').split(/\s+/).filter(Boolean), attrs }, parent);
+      if (i === 0 && isDocRootKnown) el.structuralIsRoot = true;
+      if (parent && !parent.children.includes(el)) parent.children.push(el);
+      parent = el;
+      els.push(el);
+    }
+    const domIdxByNode = [];
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      const ch = interpChoices[i] || 0;
+      const attrs = {};
+      const clsRaw = ch === 1 && n.attrs && n.attrs.class !== undefined ? n.attrs.class : (n.staticClasses !== undefined ? n.staticClasses : (n.attrs && n.attrs.class));
+      if (clsRaw !== undefined) attrs.class = clsRaw;
+      const stRaw = ch === 1 && n.attrs && n.attrs.style !== undefined ? n.attrs.style : (n.style !== undefined ? n.style : (n.attrs && n.attrs.style));
+      if (stRaw !== undefined) attrs.style = stRaw;
+      const el = createElement(n.tag || 'div', { classes: (attrs.class || '').split(/\s+/).filter(Boolean), attrs }, parent);
+      if (parent && !parent.children.includes(el)) parent.children.push(el);
+      // Track previous element siblings via parent.children for mini-dom:
+      domIdxByNode[i] = el;
+      if (n.parentLocalIndex === null || n.parentLocalIndex === undefined) parent = el;
+      else {
+        // sibling or child: parent for subsequent nodes handled by explicit parent lookup below
+      }
+    }
+    return { domIdxByNode, rootHostEl: els.length > 0 ? els[0] : null, hostEls: els };
+  }
+
+  // Cleaner real-DOM builder handling arbitrary parentLocalIndex and real document :root:
+  function makeRealDom(hostAncNearestFirst, nodes, choices, templateRootIsDocRoot) {
+    // hostAncNearestFirst[0] = direct parent of template root ... last = highest given host ancestor
+    const hostRootFirst = hostAncNearestFirst.slice().reverse();
+    const allHost = templateRootIsDocRoot ? [] : hostRootFirst;
+    // Ensure an html root exists above body for realistic :root semantics unless template root is document root:
+    const topTag = allHost.length > 0 ? allHost[0].tag : null;
+    let topParent = null;
+    let htmlEl = null;
+    if (!templateRootIsDocRoot && topTag !== 'html') {
+      htmlEl = createElement('html', { classes: [], attrs: {} }, null);
+      topParent = htmlEl;
+    }
+    const hostEls = [];
+    let curParent = topParent;
+    for (const hn of allHost) {
+      const attrs = {};
+      if (hn.staticClasses) attrs.class = hn.staticClasses;
+      if (hn.style) attrs.style = hn.style;
+      const el = createElement(hn.tag || 'div', { classes: (hn.staticClasses || '').split(/\s+/).filter(Boolean), attrs }, curParent);
+      if (curParent && !curParent.children.includes(el)) curParent.children.push(el);
+      hostEls.push(el);
+      curParent = el;
+    }
+    const nodeEls = new Array(nodes.length);
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      const ch = choices[i] || 0;
+      const attrs = {};
+      const clsRaw = ch === 1 && n.attrs && n.attrs.class !== undefined ? n.attrs.class : (n.staticClasses !== undefined ? n.staticClasses : (n.attrs && n.attrs.class));
+      if (clsRaw !== undefined) attrs.class = clsRaw;
+      const stRaw = ch === 1 && n.attrs && n.attrs.style !== undefined ? n.attrs.style : (n.style !== undefined ? n.style : (n.attrs && n.attrs.style));
+      if (stRaw !== undefined) attrs.style = stRaw;
+      let pEl;
+      if (n.parentLocalIndex === null || n.parentLocalIndex === undefined) pEl = curParent;
+      else pEl = nodeEls[n.parentLocalIndex];
+      const el = createElement(n.tag || 'div', { classes: (attrs.class || '').split(/\s+/).filter(Boolean), attrs }, pEl);
+      if (pEl && !pEl.children.includes(el)) pEl.children.push(el);
+      nodeEls[i] = el;
+    }
+    return { nodeEls, hostEls, htmlEl, rootMostHostEl: hostEls.length > 0 ? hostEls[0] : null };
+  }
+
+  function computeDomComputed(domInfo, targetIdx, rules) {
+    const computeEl = (el, inhDir) => {
+      const state = new Map();
+      for (let ri = 0; ri < rules.length; ri += 1) {
+        const r = rules[ri];
+        let m = false;
+        try { m = oracleMatchesSelectorList(el, r.selector); } catch { m = false; }
+        if (m) applyDeclBlock(r.declarations, state, specOf(r.selector), ri * 1000, false);
+      }
+      const inline = el.attrs && el.attrs.style;
+      if (inline) applyDeclBlock(inline, state, [1, 0, 0], 100000, false);
+      const w = state.get('width') ? state.get('width').val : 'auto';
+      const d = state.get('display') ? state.get('display').val : (el.tag === 'div' || el.tag === 'body' || el.tag === 'html' ? 'block' : 'inline');
+      const dirCss = state.get('direction') ? state.get('direction').val : null;
+      const dirAttr = el.attrs && el.attrs.dir;
+      const dir = dirCss || (dirAttr === 'rtl' || dirAttr === 'ltr' ? dirAttr : inhDir);
+      return { width: w, display: d, direction: dir, el };
+    };
+    // Walk from top-most parent down to target:
+    const chainEls = [];
+    let p = domInfo.nodeEls[targetIdx].parent;
+    while (p) { chainEls.unshift(p); p = p.parent; }
+    let inhDir = 'ltr';
+    let lastHostComp = { display: 'block', width: '1200px' };
+    for (const el of chainEls) {
+      const c = computeEl(el, inhDir);
+      inhDir = c.direction;
+      lastHostComp = c;
+    }
+    const tc = computeEl(domInfo.nodeEls[targetIdx], inhDir);
+    return { target: tc, parent: lastHostComp };
+  }
+
+  const hostRulePool = [
+    { selector: 'body .score', declarations: 'display:inline-block; width:auto' },
+    { selector: 'html body .score', declarations: 'display:inline-block; width:auto' },
+    { selector: ':root body .score', declarations: 'display:inline-block; width:auto' },
+    { selector: 'html > body .score', declarations: 'display:inline-block; width:auto' },
+    { selector: ':root > body .score', declarations: 'display:inline-block; width:auto' },
+    { selector: '.app .score', declarations: 'display:inline-block; width:auto' },
+    { selector: 'div.app > .hud > .score', declarations: 'display:inline-block; width:auto' },
+    { selector: '.sib + body .score', declarations: 'display:inline-block; width:auto' },
+    { selector: '.sib ~ body .score', declarations: 'display:inline-block; width:auto' },
+    { selector: ':root.app .score', declarations: 'display:block; width:150px' },
+    { selector: 'body:not(html) .score', declarations: 'display:inline-block; width:auto' },
+    { selector: '.hud > .score:nth-child(1)', declarations: 'width:128px; display:block' },
+  ];
+  const selfRulePool = [
+    { selector: '.score', declarations: 'display:block; width:150px' },
+    { selector: 'div.score', declarations: 'display:block; width:140px' },
+  ];
+  const attrRulePool = [
+    { selector: '[style*="blue"]', declarations: 'display:inline-block; width:auto' },
+    { selector: '[style*="important"]', declarations: 'display:inline-block; width:auto' },
+    { selector: '[class="b a"]', declarations: 'display:inline-block; width:auto' },
+    { selector: '[class^="b"]', declarations: 'display:inline-block; width:auto' },
+    { selector: '[class*="a"]', declarations: 'display:block; width:150px' },
+    { selector: '.b + .score', declarations: 'display:inline-block; width:auto' },
+  ];
+  const safeStylePairs = [
+    ['display:block; width:150px', 'display:block; width:150px'],
+    ['width:150px; display:block', 'display: block; width: 150px'],
+    ['width:150px; display:block', ' DISPLAY: block ; WIDTH: 150px ; '],
+    ['color:red; display:block; width:150px', 'display:block; color:red; width:150px'],
+    ['display:block; width:150px', 'display:block; width:150px'],
+  ];
+  const unsafeStylePairs = [
+    ['color:red; display:block; width:150px', 'color:blue; display:block; width:150px'],
+    ['color:red; display:block; width:150px', 'color:red !important; display:block; width:150px'],
+    ['--x:1; display:block; width:150px', '--x:blue; display:block; width:150px'],
+    ['display:inline-block; width:auto; width:150px', 'display:inline-block; width:150px; width:auto'],
+    ['display:inline-block; flex-shrink:1; flex:0 0 150px; min-width:0', 'display:inline-block; flex:0 0 150px; flex-shrink:1; min-width:0'],
+    ['display:block; width:150px; margin:0; margin-left:10px', 'display:block; width:150px; margin-left:10px; margin:0'],
+    ['font-family:Arial; display:block; width:150px', 'font-family:serif; display:block; width:150px'],
+  ];
+  const classPairs = [
+    ['score', 'score'],
+    ['score a', 'score a'],
+    ['score a', '  score   a '],
+    ['score a', 'a score'],
+    ['a b score', 'score a b'],
+  ];
+
+  const N = 6000;
+  let oracleCheckedProvenTrue = 0;
+  let falsePositives = 0;
+  let provenTrueTotal = 0;
+  let provenTrueByCategory = { partialAnc: 0, styleOrderOrLossless: 0, classTokens: 0, cleanPositive: 0 };
+  let lk2Checked = 0;
+  let lk2Changed = 0;
+
+  const mkTextBundle = (chars) => {
+    const advances = new Array(chars).fill(10);
+    const t = 'x'.repeat(chars);
+    return {
+      text: t,
+      inline: [{ kind: 'text', width: chars * 10, ascent: 14, descent: 4, normalLineHeight: 20, trimWidth: chars * 10, strutAscent: 14, text: t, textOffset: 0, advances, lineAscent: 14, lineBoxHeight: 20, advanceOnly: false, naturalLineHeight: 20 }],
+      textMetrics: { width: chars * 10, ascent: 14, descent: 4, normalLineHeight: 20, xHeight: 7, strutAscent: 14, lineAscent: 14, lineBoxHeight: 20 },
+      fontMetrics: { ascent: 14, descent: 4, strutAscent: 14, normalLineHeight: 20, lineAscent: 14, lineBoxHeight: 20, primaryNormalLineHeight: 20, primaryLineAscent: 14 },
+      metricsRev: 1,
+    };
+  };
+
+  for (let iter = 0; iter < N; iter += 1) {
+    const catRoll = iter % 4;
+    const catName = catRoll === 0 ? 'partialAnc' : (catRoll === 1 ? 'styleOrderOrLossless' : (catRoll === 2 ? 'classTokens' : 'cleanPositive'));
+    // Real host chain root-first: body > div.app (sometimes extra wrapper), or explicit complete chain html > body > div.app:
+    const hostDepth = rng.int(3); // 0: [body], 1: [body, div.app], 2: [html, body, div.app]
+    let fullHostAncNearestFirst;
+    if (hostDepth === 0) fullHostAncNearestFirst = [{ tag: 'body', style: 'width:1200px' }];
+    else if (hostDepth === 1) fullHostAncNearestFirst = [{ tag: 'div', staticClasses: 'app', style: 'width:1100px' }, { tag: 'body', style: 'width:1200px' }];
+    else fullHostAncNearestFirst = [{ tag: 'div', staticClasses: 'app', style: 'width:1100px' }, { tag: 'body', style: 'width:1200px' }, { tag: 'html', isDocumentRoot: true, style: 'width:1200px' }];
+
+    const nodes = [
+      { tag: 'div', parentLocalIndex: null, staticClasses: 'hud', style: 'display:block; width:400px' },
+      { tag: 'div', parentLocalIndex: 0, staticClasses: 'score', style: 'display:block; width:150px' },
+    ];
+
+    let ctxAnc;
+    let ancestorsComplete = false;
+    let templateRootIsDocRoot = false;
+    let realHostForOracle = fullHostAncNearestFirst;
+
+    if (catRoll === 0) {
+      // Partial ancestors mode: give caller a truncated nearest-first slice without completeness declaration:
+      const mode = rng.int(5);
+      if (mode === 0) { ctxAnc = undefined; }
+      else if (mode === 1) { ctxAnc = fullHostAncNearestFirst.slice(0, 1); }
+      else if (mode === 2) { ctxAnc = fullHostAncNearestFirst.slice(0, Math.max(1, fullHostAncNearestFirst.length - 1)); }
+      else if (mode === 3) { ctxAnc = [{ tag: 'body' }]; realHostForOracle = [{ tag: 'body', style: 'width:1200px' }]; }
+      else {
+        // Explicit complete declaration with real complete chain:
+        ctxAnc = fullHostAncNearestFirst.map((h) => ({ ...h, isDocumentRoot: h.tag === 'html' ? true : undefined }));
+        if (ctxAnc[ctxAnc.length - 1].tag !== 'html') {
+          ctxAnc.push({ tag: 'html', isDocumentRoot: true, style: 'width:1200px' });
+          realHostForOracle = [...ctxAnc];
+        }
+        ancestorsComplete = true;
+      }
+    } else if (catRoll === 1) {
+      const sp = rng.chance(0.45) ? rng.pick(safeStylePairs) : rng.pick(unsafeStylePairs);
+      if (rng.chance(0.5)) nodes[1].style = sp[0];
+      if (rng.chance(0.5) || !nodes[1].style) nodes[1].style = sp[0];
+      nodes[1].attrs = { style: sp[1] };
+      if (rng.chance(0.3)) nodes[1].style = rng.pick(['display:block; width:150px', 'display:inline-block', 'color:red; display:block; width:150px']);
+      if (catRoll === 1 && rng.chance(0.5)) ctxAnc = fullHostAncNearestFirst.slice(0, 1);
+    } else if (catRoll === 2) {
+      const cp = rng.pick(classPairs);
+      nodes[1].staticClasses = cp[0];
+      nodes[1].attrs = { class: cp[1] };
+      if (rng.chance(0.4)) nodes[0].staticClasses = rng.pick(['hud', 'app hud', 'hud a']);
+      if (rng.chance(0.4) && nodes[0].staticClasses !== 'hud') nodes[0].attrs = { class: 'hud' };
+      if (rng.chance(0.5)) ctxAnc = fullHostAncNearestFirst.slice(0, 1);
+    } else {
+      // Clean positive neighborhood: single-source fixed px / flex locked, sometimes partial ancestors, sometimes explicit doc root:
+      const pStyle = rng.pick(['display:block; width:150px', 'display:block; width:200px; min-width:0px', 'width:180px']);
+      nodes[1].style = pStyle;
+      const m = rng.int(4);
+      if (m === 0) ctxAnc = undefined;
+      else if (m === 1) ctxAnc = [{ tag: 'body' }];
+      else if (m === 2) ctxAnc = fullHostAncNearestFirst.slice(0, 1);
+      else {
+        nodes[0].isDocumentRoot = true;
+        templateRootIsDocRoot = true;
+        realHostForOracle = [];
+      }
+    }
+
+    const rules = [];
+    if (catRoll !== 3 || rng.chance(0.5)) {
+      const nHost = rng.int(3);
+      for (let k = 0; k < nHost; k += 1) rules.push({ ...rng.pick(hostRulePool) });
+    }
+    if (rng.chance(0.7)) rules.push({ ...rng.pick(selfRulePool) });
+    if (catRoll === 1 || catRoll === 2) {
+      if (rng.chance(0.6)) rules.push({ ...rng.pick(attrRulePool) });
+    }
+    if (rng.chance(0.15)) rules.push({ selector: 'body .hud', declarations: rng.pick(['width: 500px', 'width: 300px; display:block', 'flex-direction: row']) });
+
+    const ctx = { nodes, rules };
+    if (ctxAnc !== undefined) ctx.ancestors = ctxAnc;
+    if (ancestorsComplete) ctx.ancestorsComplete = true;
+    const res = proveIntrinsicWidthIsolation({ kind: 'text', nodeIndex: 1 }, ctx);
+    if (res.proven) {
+      provenTrueTotal += 1;
+      provenTrueByCategory[catName] += 1;
+    }
+
+    // Enumerate plausible single-attribute DOM interpretations for multi-source nodes:
+    const ambiguousIndices = [];
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      if ((n.attrs && n.attrs.class !== undefined && n.attrs.class !== n.staticClasses)
+        || (n.attrs && n.attrs.style !== undefined && n.attrs.style !== n.style)) ambiguousIndices.push(i);
+    }
+    const interpCombos = [];
+    const lim = Math.min(ambiguousIndices.length, 5);
+    for (let mask = 0; mask < (1 << lim); mask += 1) {
+      const ch = new Array(nodes.length).fill(0);
+      for (let b = 0; b < lim; b += 1) if (mask & (1 << b)) ch[ambiguousIndices[b]] = 1;
+      interpCombos.push(ch);
+    }
+    let oracleSaysUnsafe = false;
+    let winningUnsafeComp = null;
+    for (const ch of interpCombos) {
+      const domInfo = makeRealDom(realHostForOracle, nodes, ch, templateRootIsDocRoot);
+      const cc = computeDomComputed(domInfo, 1, rules);
+      const t = cc.target;
+      const pDisp = cc.parent.display;
+      const parentFlexOrGrid = pDisp === 'flex' || pDisp === 'inline-flex' || pDisp === 'grid' || pDisp === 'inline-grid';
+      if (t.direction === 'rtl' || t.display === 'inline' || (t.display === 'inline-block' && t.width === 'auto' && !parentFlexOrGrid)) {
+        oracleSaysUnsafe = true;
+        winningUnsafeComp = { ch, comp: t, parent: cc.parent };
+        break;
+      }
+    }
+    if (oracleSaysUnsafe) {
+      if (res.proven) {
+        falsePositives += 1;
+        assert.fail(`Neighborhood fuzz FALSE POSITIVE: oracle unsafe (${JSON.stringify(winningUnsafeComp)}) yet prover returned ${JSON.stringify(res)}\nctx=${JSON.stringify(ctx)}\nrealHost=${JSON.stringify(realHostForOracle)}`);
+      }
+    }
+
+    if (res.proven) {
+      oracleCheckedProvenTrue += 1;
+      // LK2 wasm check on proven:true samples using their oracle computed display & width (exact computed style -> LK2):
+      if (lk2Checked < 500) {
+        const domInfo = makeRealDom(realHostForOracle, nodes, interpCombos[0], templateRootIsDocRoot);
+        const cc = computeDomComputed(domInfo, 1, rules);
+        // Only run LK2 on non-percentage px or auto widths with static positioning to keep LK2 style input exact:
+        const wVal = cc.target.width;
+        const dVal = cc.target.display;
+        const wSimple = wVal === 'auto' || /^\d+(\.\d+)?px$/.test(wVal);
+        const dSimple = ['block', 'inline-block', 'flex', 'grid'].includes(dVal);
+        if (wSimple && dSimple) {
+          const runWidth = async (chars) => {
+            const bodyId = templateRootIsDocRoot ? null : 1;
+            const lk2Nodes = [];
+            const styles = new Map();
+            if (!templateRootIsDocRoot) {
+              styles.set(1, { display: 'block', width: '1200px' });
+              lk2Nodes.push({ id: 1, parentId: null, order: 0, styleId: 1, textRef: 1, tag: 'body' });
+            }
+            for (let i = 0; i < nodes.length; i += 1) {
+              const id = 10 + i;
+              const pid = i === 0 ? bodyId : (10 + (nodes[i].parentLocalIndex ?? 0));
+              const disp = i === 1 ? dVal : 'block';
+              const w = i === 1 ? wVal : (i === 0 ? '400px' : undefined);
+              const st = { display: disp };
+              if (w !== undefined) st.width = w;
+              styles.set(id, st);
+              lk2Nodes.push({ id, parentId: pid, order: 0, styleId: id, textRef: i === 1 ? 50 + id : 1, tag: 'div' });
+            }
+            const texts = new Map([[1, mkTextBundle(0)]]);
+            for (const n of lk2Nodes) if (n.textRef !== 1) texts.set(n.textRef, mkTextBundle(chars));
+            const sess = createLk2Session(wasmModule, { capacity: 64, treeKey: 'ir:l2:0' });
+            const summary = sess.sendFull({
+              treeKey: 'ir:l2:0', viewport: { width: 1200, height: 900, dpr: 1 }, flags: 0x06,
+              styles: Array.from(styles, ([id, style]) => ({ id, style })),
+              texts: Array.from(texts, ([id, bundle]) => ({ id, bundle })),
+              nodes: lk2Nodes,
+            });
+            if (summary.status !== 0) return null;
+            for (let slot = 0; slot < sess.soa.boxIds.length; slot += 1) {
+              if (sess.soa.boxDirtyStamp[slot] === sess.soa.frameStamp && sess.soa.boxIds[slot] === 11) {
+                return sess.soa.boxRect[slot * 4 + 2];
+              }
+            }
+            return null;
+          };
+          const w2 = await runWidth(2);
+          const w40 = await runWidth(40);
+          if (w2 !== null && w40 !== null) {
+            lk2Checked += 1;
+            if (Math.abs(w40 - w2) > 0.5) {
+              lk2Changed += 1;
+              assert.fail(`Neighborhood fuzz LK2 box width changed on proven:true sample: ${w2} -> ${w40}; ctx=${JSON.stringify(ctx)}`);
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.equal(falsePositives, 0);
+  assert.equal(lk2Changed, 0);
+  assert.ok(lk2Checked >= 200, `expected at least 200 proven:true samples verified by LK2 wasm, got ${lk2Checked}`);
+  console.log('    [R7 round-2 neighborhood fuzz] total=' + N + ', provenTrue=' + provenTrueTotal + ' (byCat=' + JSON.stringify(provenTrueByCategory) + '), oracleCheckedProvenTrue=' + oracleCheckedProvenTrue + ', oracle false positives=' + falsePositives + ', LK2 wasm checked=' + lk2Checked + ' (width delta>0.5px=' + lk2Changed + ')');
+});
