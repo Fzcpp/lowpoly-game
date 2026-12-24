@@ -208,8 +208,7 @@ test('③ cbW/cbH、textAdvancesKey、metricsRev、rootPx、viewport 变化各�
       assert.equal(session.sendFullCount, 0, `${dim.name} 不应触发 sendFull`);
       assert.equal(scheduler.metrics.deltaBatches, 1);
       assert.equal(scheduler.metrics.fullFallbacks, 0);
-      assert.equal(scheduler.metrics.g0Misses, 1);
-      assert.equal(scheduler.metrics.g0Hits, 0);
+      assert.equal(scheduler.metrics.g0Hits, 0, '通用 kind:layout 未声明纯平移，不命中 G0，直接走 L2');
       assert.equal(scheduler.getInstance('target').dirtyLevel, DIRTY_CLEAN);
 
       const after = scheduler.getRect('target', 0);
@@ -250,7 +249,7 @@ test('③b G0 命中路径：仅标记 layout 但 cbW/cbH/advances/metricsRev/ro
   const scheduler = makeScheduler(session);
   registerBase(scheduler);
 
-  scheduler.markStyleChange('inst-1', { kind: 'layout', g0Context: { geometryUnchanged: true } });
+  scheduler.markStyleChange('inst-1', { kind: 'layout', geometryUnchanged: true });
   scheduler.flush('g0-check');
   assert.equal(session.sendDeltaCount, 0);
   assert.equal(session.sendFullCount, 0);
@@ -259,36 +258,48 @@ test('③b G0 命中路径：仅标记 layout 但 cbW/cbH/advances/metricsRev/ro
   assert.equal(scheduler.getInstance('inst-1').dirtyLevel, DIRTY_CLEAN);
 });
 
-test('③c buildDeltaFn 注入：负责把脏槽上下文组装为 Delta ops，返回 null 时不发内核', () => {
+test('③c buildDeltaFn 返回值契约：undefined=沿用已有 ops，null=确认无需内核变更 0 kernel，数组/{ops}=采用该 ops', () => {
   const session = createMockSession({
     deltaHandler: () => ({ status: 0, boxesSoA: shiftBy(5, 0) }),
   });
   const buildCalls = [];
-  const buildDeltaFn = (record, ctx) => {
-    buildCalls.push({ instanceId: record.instanceId, ops: ctx.ops, invalidation: ctx.invalidation });
-    if (ctx.ops.length === 0) return null;
-    return ctx.ops;
-  };
-  const scheduler = makeScheduler(session, { buildDeltaFn });
+  const scheduler = makeScheduler(session, {
+    buildDeltaFn: (record, ctx) => {
+      buildCalls.push({ ops: ctx.ops, key: record.textAdvancesKey });
+      if (record.textAdvancesKey === 'null-key') return null;
+      if (record.textAdvancesKey === 'undef-key') return undefined;
+      return ctx.ops;
+    },
+  });
   registerBase(scheduler);
 
-  scheduler.markStyleChange('inst-1', { kind: 'layout', textAdvancesKey: 'adv-2', ops: [{ op: 0x08, kind: 0, nodeId: 101 }] });
+  scheduler.markStyleChange('inst-1', { kind: 'layout', textAdvancesKey: 'k1', ops: [{ op: 0x08, kind: 0, nodeId: 101 }] });
   scheduler.flush();
   assert.equal(buildCalls.length, 1);
   assert.equal(session.sendDeltaCount, 1);
-  assert.deepEqual(session.calls.delta[0], [{ op: 0x08, kind: 0, nodeId: 101 }]);
-  assert.equal(scheduler.metrics.buildDeltaCalls, 1);
+  assert.equal(scheduler.getInstance('inst-1').dirtyLevel, DIRTY_CLEAN);
 
-  scheduler.markStyleChange('inst-1', { kind: 'layout', ops: [], forceLayout: true });
-  scheduler.setDependencies('inst-1', { textAdvancesKey: 'adv-3' });
-  scheduler.markStyleChange('inst-1', { kind: 'layout', ops: [{ prop: 'width', value: '100px' }] });
+  scheduler.markStyleChange('inst-1', { kind: 'layout', textAdvancesKey: 'null-key', ops: [{ op: 0x08, kind: 0, nodeId: 101 }] });
   scheduler.flush();
-  assert.equal(session.sendDeltaCount, 2);
+  assert.equal(session.sendDeltaCount, 1, 'buildDeltaFn 返回 null → 确认无需内核变更，0 次 sendDelta 完成本次 layout');
+  assert.equal(scheduler.metrics.buildDeltaSkippedKernel, 1);
+  assert.equal(scheduler.getInstance('inst-1').dirtyLevel, DIRTY_CLEAN);
+  assert.equal(scheduler.getInstance('inst-1').committedTextAdvancesKey, 'null-key');
+
+  scheduler.markStyleChange('inst-1', { kind: 'layout', textAdvancesKey: 'undef-key', ops: [{ op: 0x08, kind: 0, nodeId: 101 }] });
+  scheduler.flush();
+  assert.equal(session.sendDeltaCount, 2, 'buildDeltaFn 返回 undefined → 未接管，沿用已有 ops 发 Delta');
+
+  scheduler.markStyleChange('inst-1', { kind: 'layout', textAdvancesKey: 'obj-ops' });
+  scheduler.buildDeltaFn = () => ({ ops: [{ op: 0x06, nodeId: 102, textRef: 5 }] });
+  scheduler.flush();
+  assert.equal(session.sendDeltaCount, 3, 'buildDeltaFn 返回 {ops} → 采用该 ops 发 Delta');
+  assert.deepEqual(session.calls.delta[2], [{ op: 0x06, nodeId: 102, textRef: 5 }]);
 });
 
 test('③d 默认发送的 Delta ops 与 M22 LK2 Delta 线格式对象兼容（op/nodeId/kind/viewport）', () => {
   const session = createMockSession({
-    deltaHandler: () => ({ status: 0 }),
+    deltaHandler: () => ({ status: 0, boxesSoA: baseRects() }),
   });
   const scheduler = makeScheduler(session);
   registerBase(scheduler, 'lk2-compatible', { nodeIds: [101, 102] });
@@ -492,7 +503,7 @@ test('⑦ 多次脏标去重、队列稳定排序（深度优先再插入序）�
   const session = createMockSession({
     deltaHandler: (ops) => {
       processedOrder.push(ops[0].tag);
-      return { status: 0 };
+      return { status: 0, boxesSoA: baseRects() };
     },
   });
   const scheduler = makeScheduler(session);
@@ -536,7 +547,7 @@ test('⑦ 多次脏标去重、队列稳定排序（深度优先再插入序）�
 
 test('⑦b 循环上限：flush 期间持续标脏达到上限后停止且保留剩余队列，不抛未捕获栈溢出也不丢工作', () => {
   const session = createMockSession({
-    deltaHandler: () => ({ status: 0 }),
+    deltaHandler: () => ({ status: 0, boxesSoA: baseRects() }),
   });
   const scheduler = makeScheduler(session, { maxFlushIterations: 3 });
   registerBase(scheduler, 'looper');
@@ -576,8 +587,8 @@ test('⑦c flush 重入保护：回调内再次调用 flush 不递归执行、�
 
 test('⑧ 统计字段自洽：deltaBatches/fullFallbacks/kernelSteps/fieldOnlySkips/syncFlushCount 与实际调用严格一致', () => {
   const session = createMockSession({
-    deltaHandler: (ops, index) => (index === 1 ? { status: 1 } : { status: 0 }),
-    fullHandler: () => ({ status: 0 }),
+    deltaHandler: (ops, index) => (index === 1 ? { status: 1 } : { status: 0, boxesSoA: baseRects() }),
+    fullHandler: () => ({ status: 0, boxesSoA: baseRects() }),
   });
   const scheduler = makeScheduler(session);
 
@@ -626,7 +637,21 @@ test('⑧ 统计字段自洽：deltaBatches/fullFallbacks/kernelSteps/fieldOnlyS
   assert.equal(snap.pendingCounts.layout + snap.pendingCounts.origin + snap.pendingCounts.field, 0);
 });
 
-test('⑧b 盒坐标系：默认 boxesSoA 为组件相对盒；absolute:true 时扣除有效 origin 后写回相对盒', () => {
+test('⑧a sendDelta 返回 status=0 但无任何新盒数据时不更新 baseline keys、不盲目清 LAYOUT 脏', () => {
+  const session = createMockSession({ deltaHandler: () => ({ status: 0 }) });
+  const scheduler = makeScheduler(session);
+  registerBase(scheduler, 'no-box');
+  scheduler.markStyleChange('no-box', { kind: 'layout', cbW: 250, ops: [{ op: 0x05, nodeId: 101, styleId: 2 }] });
+  scheduler.flush();
+  const rec = scheduler.getInstance('no-box');
+  assert.equal(session.sendDeltaCount, 1);
+  assert.equal(rec.committedCbW, 300, '未拿到新盒时不更新 committedCbW baseline');
+  assert.equal(rec.dirtyLevel, DIRTY_LAYOUT, '未拿到新盒时不盲目清 LAYOUT 脏');
+  assert.equal(rec.needsLayoutRetry, true);
+  assert.equal(scheduler.layoutQueue.has('no-box'), false, '不盲目在本轮立即重入队列造成死循环');
+});
+
+test('⑧b 盒坐标系：默认 boxesSoA 为组件相对盒；boxCoordSpace:absolute/screen-absolute 时扣除有效 origin 后写回相对盒', () => {
   const s1 = createMockSession({
     deltaHandler: () => ({ status: 0, boxesSoA: [0, 0, 120, 50, 10, 60, 40, 20] }),
   });
@@ -679,7 +704,7 @@ test('compareRects 纯函数：f32 差值计数、变化盒下标、unionRect �
   assert.equal(res.changedF32Count, 6);
   assert.equal(res.f32DiffCount, 6);
   assert.equal(res.changed, true);
-  assert.deepEqual(res.unionRect, { x: 2, y: -1, w: 100, h: 111 });
+  assert.deepEqual(res.unionRect, { x: 0, y: -1, w: 110, h: 111 });
   assert.deepEqual(a, prevCopy, 'compareRects 不修改输入');
 
   const same = compareRects(a, new Float32Array(a));

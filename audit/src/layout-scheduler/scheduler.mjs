@@ -10,9 +10,20 @@ export const DIRTY_LEVEL = Object.freeze({
   LAYOUT: DIRTY_LAYOUT,
 });
 
+const MASK_FIELD = 1;
+const MASK_GEOM = 2;
+const MASK_LAYOUT = 4;
+
+export const BOX_COORD_COMPONENT_RELATIVE = 'component-relative';
+export const BOX_COORD_SCREEN_ABSOLUTE = 'screen-absolute';
+
 export const DEFAULT_MAX_FLUSH_ITERATIONS = 8;
 export const DEFAULT_L3_WINDOW_MS = 1000;
 export const DEFAULT_L3_MAX_FALLBACKS = 5;
+
+const OP_SET_VIEWPORT = 0x01;
+const OP_INVALIDATE = 0x08;
+const OUT_FLAG_FULL_SNAPSHOT = 0x01;
 
 const PAINT_ONLY_PROPS = new Set([
   'opacity', 'visibility', 'zindex', 'z-index',
@@ -21,8 +32,16 @@ const PAINT_ONLY_PROPS = new Set([
   'transform', 'translate', 'rotate', 'scale', 'filter',
 ]);
 
-const OP_SET_VIEWPORT = 0x01;
-const OP_INVALIDATE = 0x08;
+const LAYOUT_ERROR_CODES = new Set([
+  'PROTOCOL_ERROR',
+  'AWAITING_FULL',
+  'STATE_INVALID',
+  'RESYNC_RETRY_FAILED',
+  'NO_BASELINE',
+  'RESULT_DECODE_ERROR',
+  'INVALID_NODE',
+  'NODE_ID_HIGH_WATER',
+]);
 
 function isObject(value) {
   return value !== null && typeof value === 'object';
@@ -90,6 +109,7 @@ function normalizeKind(kind) {
   if (k === 'field' || k === 'paint' || k === 'paint-only') return 'field';
   if (k === 'geom' || k === 'geometry') return 'geom';
   if (k === 'layout') return 'layout';
+  if (k === 'offset' || k === 'translate' || k === 'g0') return 'offset';
   throw new TypeError(`markStyleChange: unsupported kind ${kind}`);
 }
 
@@ -106,6 +126,20 @@ function allPaintOnlyProps(ops) {
 function compareByDepthThenInsertion(a, b) {
   if (a.depth !== b.depth) return a.depth - b.depth;
   return a.insertionOrder - b.insertionOrder;
+}
+
+function levelFromMask(mask) {
+  if ((mask & MASK_LAYOUT) !== 0) return DIRTY_LAYOUT;
+  if ((mask & MASK_GEOM) !== 0) return DIRTY_GEOM;
+  if ((mask & MASK_FIELD) !== 0) return DIRTY_FIELD;
+  return DIRTY_CLEAN;
+}
+
+function maskFromLevel(level) {
+  if (level >= DIRTY_LAYOUT) return MASK_LAYOUT;
+  if (level >= DIRTY_GEOM) return MASK_GEOM;
+  if (level >= DIRTY_FIELD) return MASK_FIELD;
+  return 0;
 }
 
 function createRecordStore() {
@@ -146,23 +180,31 @@ export function compareRects(prevRects, nextRects) {
     for (let k = 0; k < 4; k += 1) {
       const a = Math.fround(prevRects[i + k]);
       const b = Math.fround(nextRects[i + k]);
-      if (!sameValue(a, b)) {
+      if (!(a === b)) {
         changedF32Count += 1;
         boxChanged = true;
         const diff = Math.abs(b - a);
-        if (diff > maxAbsDiff) maxAbsDiff = diff;
+        if (diff > maxAbsDiff && Number.isFinite(diff)) maxAbsDiff = diff;
       }
     }
     if (boxChanged) {
       changedBoxIndices.push(i >>> 2);
-      const x = nextRects[i];
-      const y = nextRects[i + 1];
-      const r = x + nextRects[i + 2];
-      const b = y + nextRects[i + 3];
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (r > maxX) maxX = r;
-      if (b > maxY) maxY = b;
+      const px0 = prevRects[i];
+      const py0 = prevRects[i + 1];
+      const px1 = px0 + prevRects[i + 2];
+      const py1 = py0 + prevRects[i + 3];
+      const nx0 = nextRects[i];
+      const ny0 = nextRects[i + 1];
+      const nx1 = nx0 + nextRects[i + 2];
+      const ny1 = ny0 + nextRects[i + 3];
+      if (px0 < minX) minX = px0;
+      if (nx0 < minX) minX = nx0;
+      if (py0 < minY) minY = py0;
+      if (ny0 < minY) minY = ny0;
+      if (px1 > maxX) maxX = px1;
+      if (nx1 > maxX) maxX = nx1;
+      if (py1 > maxY) maxY = py1;
+      if (ny1 > maxY) maxY = ny1;
     }
   }
 
@@ -231,77 +273,299 @@ function normalizeKernelStatus(result) {
   return { status, needsFull };
 }
 
-function extractBoxesFromResponse(response) {
+export function isLayoutRecoverableError(err) {
+  if (!isObject(err)) return false;
+  if (err.layoutRecoverable === true) return true;
+  if (err.status === 2 || err.status === 1) return true;
+  if (typeof err.code === 'string' && (LAYOUT_ERROR_CODES.has(err.code) || err.code === 'RESYNC' || err.code === 'NONZERO_STATUS')) {
+    return true;
+  }
+  return false;
+}
+
+export function isM22LikeSession(session) {
+  if (!session || typeof session.sendFull !== 'function' || typeof session.sendDelta !== 'function') return false;
+  if (session.__isM22SessionAdapter === true) return false;
+  const soa = session.soa;
+  return Boolean(
+    soa && isObject(soa) && soa.boxRect && soa.boxIds
+    && (Array.isArray(session.poolKeys) || typeof session.activeTreeKey === 'string'),
+  );
+}
+
+function collectSoaEntries(soa, options = {}) {
+  if (!soa || !soa.boxRect || typeof soa.boxRect.length !== 'number') return null;
+  const onlyDirty = options.onlyDirty === true && soa.boxDirtyStamp && soa.frameStamp;
+  const entries = [];
+  const capacity = Math.min(
+    soa.boxIds ? soa.boxIds.length : (soa.boxRect.length >>> 2),
+    soa.boxRect.length >>> 2,
+  );
+  for (let slot = 0; slot < capacity; slot += 1) {
+    const id = soa.boxIds ? soa.boxIds[slot] : 0;
+    if (!id || id === 0xffffffff) continue;
+    if (onlyDirty && soa.boxDirtyStamp[slot] !== soa.frameStamp) continue;
+    const base = slot * 4;
+    entries.push({
+      id,
+      slot,
+      x: soa.boxRect[base],
+      y: soa.boxRect[base + 1],
+      w: soa.boxRect[base + 2],
+      h: soa.boxRect[base + 3],
+      flags: soa.boxFlags ? soa.boxFlags[slot] : 3,
+    });
+  }
+  return entries;
+}
+
+function extractResponseEntries(response, options = {}) {
   if (!isObject(response)) return null;
   let source = response;
-  let explicitRelative = response.relative === true || response.coordinateSpace === 'local' || response.coordinateSpace === 'relative';
-  let explicitAbsolute = response.absolute === true || response.coordinateSpace === 'absolute';
-
-  if (response.boxesSoA !== undefined) {
-    source = response.boxesSoA;
-    if (isObject(response.boxesSoA) && response.boxesSoA.relative === true) explicitRelative = true;
-    if (isObject(response.boxesSoA) && response.boxesSoA.absolute === true) explicitAbsolute = true;
-  } else if (response.boxes !== undefined) {
-    source = response.boxes;
-  } else if (response.relativeRects !== undefined) {
+  if (response.boxesSoA !== undefined) source = response.boxesSoA;
+  else if (response.relativeRects !== undefined) {
     const flat = toF32Array(response.relativeRects);
-    return { flat, nodeIds: response.boxIds || response.nodeIds || null, boxCount: flat.length >>> 2, explicitRelative: true, explicitAbsolute: false };
+    return { entries: flatToEntries(flat, response.boxIds || response.nodeIds || null), fullSnapshot: options.forceFullSnapshot === true, hasBoxes: flat.length >= 4, totalFrameBoxes: flat.length >>> 2 };
   } else if (response.rects !== undefined) {
     const flat = toF32Array(response.rects);
-    return { flat, nodeIds: response.boxIds || response.nodeIds || null, boxCount: flat.length >>> 2, explicitRelative, explicitAbsolute };
-  } else {
+    return { entries: flatToEntries(flat, response.boxIds || response.nodeIds || null), fullSnapshot: options.forceFullSnapshot === true, hasBoxes: flat.length >= 4, totalFrameBoxes: flat.length >>> 2 };
+  } else if (response.boxes === undefined && !response.boxRect) {
     return null;
   }
 
-  if (Array.isArray(source) || ArrayBuffer.isView(source)) {
-    if (source.length < 4 || source.length % 4 !== 0) return null;
-    const ids = response.boxIds || response.nodeIds || null;
-    return { flat: source instanceof Float32Array ? source : toF32Array(source), nodeIds: ids, boxCount: source.length >>> 2, explicitRelative, explicitAbsolute };
+  if (isObject(source) && source.boxRect && source.boxIds) {
+    const fullSnapshot = source.fullSnapshot === true || response.fullSnapshot === true || ((source.flags || response.flags || 0) & OUT_FLAG_FULL_SNAPSHOT) !== 0;
+    const entries = collectSoaEntries(source, { onlyDirty: !fullSnapshot });
+    const list = entries || [];
+    return { entries: list.map((e) => ({ id: e.id, rect: [e.x, e.y, e.w, e.h] })), fullSnapshot, hasBoxes: list.length > 0, totalFrameBoxes: list.length };
   }
 
-  if (isObject(source)) {
-    if (source.rects !== undefined) {
-      const flat = toF32Array(source.rects);
-      return { flat, nodeIds: source.boxIds || source.nodeIds || null, boxCount: source.boxCount !== undefined ? source.boxCount : (flat.length >>> 2), explicitRelative, explicitAbsolute };
+  if (isObject(source) && source.rects !== undefined) {
+    const flat = toF32Array(source.rects);
+    return { entries: flatToEntries(flat, source.boxIds || source.nodeIds || null), fullSnapshot: options.forceFullSnapshot === true, hasBoxes: flat.length >= 4, totalFrameBoxes: flat.length >>> 2 };
+  }
+
+  if (isObject(source) && Array.isArray(source.boxes)) {
+    const boxes = source.boxes;
+    const entries = [];
+    for (let i = 0; i < boxes.length; i += 1) {
+      const b = boxes[i];
+      const r = b.rect || b;
+      entries.push({
+        id: b.id !== undefined ? b.id : (b.nodeId !== undefined ? b.nodeId : undefined),
+        rect: [
+          r[0] !== undefined ? r[0] : r.x,
+          r[1] !== undefined ? r[1] : r.y,
+          r[2] !== undefined ? r[2] : (r.w !== undefined ? r.w : r.width),
+          r[3] !== undefined ? r[3] : (r.h !== undefined ? r.h : r.height),
+        ],
+      });
     }
-    if (source.boxRect !== undefined) {
-      const count = source.boxCount !== undefined ? source.boxCount : 0;
-      return { flat: source.boxRect, nodeIds: source.boxIds || null, boxCount: count, explicitRelative, explicitAbsolute };
+    const fullSnapshot = source.fullSnapshot === true || response.fullSnapshot === true;
+    return { entries, fullSnapshot, hasBoxes: entries.length > 0, totalFrameBoxes: entries.length };
+  }
+
+  if (Array.isArray(source) || ArrayBuffer.isView(source)) {
+    if (source.length < 4) {
+      return { entries: [], fullSnapshot: options.forceFullSnapshot === true, hasBoxes: false, totalFrameBoxes: 0 };
     }
-    if (Array.isArray(source.boxes)) {
-      const boxes = source.boxes;
-      const flat = new Float32Array(boxes.length * 4);
-      for (let i = 0; i < boxes.length; i += 1) {
-        const b = boxes[i];
-        const r = b.rect || b;
-        flat[i * 4] = r[0] !== undefined ? r[0] : r.x;
-        flat[i * 4 + 1] = r[1] !== undefined ? r[1] : r.y;
-        flat[i * 4 + 2] = r[2] !== undefined ? r[2] : (r.w !== undefined ? r.w : r.width);
-        flat[i * 4 + 3] = r[3] !== undefined ? r[3] : (r.h !== undefined ? r.h : r.height);
-      }
-      return { flat, nodeIds: null, boxCount: boxes.length, explicitRelative, explicitAbsolute: true };
-    }
+    const flat = source instanceof Float32Array ? source : toF32Array(source);
+    const ids = response.boxIds || source.boxIds || options.nodeIds || null;
+    return { entries: flatToEntries(flat, ids), fullSnapshot: options.forceFullSnapshot === true, hasBoxes: flat.length >= 4, totalFrameBoxes: flat.length >>> 2 };
   }
   return null;
 }
 
+function flatToEntries(flat, ids) {
+  const count = flat.length >>> 2;
+  const entries = [];
+  for (let i = 0; i < count; i += 1) {
+    const id = ids && ids.length > i ? ids[i] : undefined;
+    entries.push({
+      id,
+      rect: [flat[i * 4], flat[i * 4 + 1], flat[i * 4 + 2], flat[i * 4 + 3]],
+    });
+  }
+  return entries;
+}
+
+function defaultViewportFromScheduler(scheduler, record) {
+  const w = scheduler.viewport.initialized && scheduler.viewport.width > 0
+    ? scheduler.viewport.width
+    : (record && record.cbW > 0 ? record.cbW : 390);
+  const h = scheduler.viewport.initialized && scheduler.viewport.height > 0
+    ? scheduler.viewport.height
+    : (record && record.cbH > 0 ? record.cbH : 844);
+  const dpr = scheduler.viewport.dpr > 0 ? scheduler.viewport.dpr : 1;
+  return { width: w, height: h, dpr };
+}
+
+export function createM22SessionAdapter(lk2Session, options = {}) {
+  if (!lk2Session || typeof lk2Session.sendFull !== 'function' || typeof lk2Session.sendDelta !== 'function') {
+    throw new TypeError('createM22SessionAdapter: lk2Session must provide sendFull and sendDelta');
+  }
+  const opts = Object.assign({
+    boxCoordSpace: BOX_COORD_COMPONENT_RELATIVE,
+    preferSharedTreeKey: false,
+  }, options);
+  function resolveTreeKeyFor(record) {
+    const desired = (record && typeof record.treeKey === 'string' && record.treeKey)
+      || opts.treeKey
+      || lk2Session.activeTreeKey
+      || (Array.isArray(lk2Session.poolKeys) && lk2Session.poolKeys.length > 0 ? lk2Session.poolKeys[0] : undefined);
+
+    if (!desired) return undefined;
+
+    if (lk2Session._slots instanceof Map) {
+      const slot = lk2Session._slots.get(desired);
+      if (slot) {
+        if (slot.inUse) return desired;
+        if (typeof lk2Session.acquireTreeKey === 'function') {
+          try { lk2Session.acquireTreeKey(desired); return desired; } catch {}
+        }
+      }
+    }
+
+    if (desired === lk2Session.activeTreeKey) return desired;
+    if (typeof lk2Session.selectTreeKey === 'function' && Array.isArray(lk2Session.poolKeys) && lk2Session.poolKeys.includes(desired)) {
+      try { lk2Session.selectTreeKey(desired); return desired; } catch {}
+    }
+    if (lk2Session.activeTreeKey) return lk2Session.activeTreeKey;
+    return desired;
+  }
+
+  function buildFullPayloadFor(record, baseDescriptor, viewport, treeKey) {
+    const base = isObject(baseDescriptor) ? baseDescriptor : {};
+    const merged = Object.assign({}, base);
+    merged.treeKey = treeKey || merged.treeKey;
+    merged.viewport = merged.viewport && merged.viewport.dpr > 0 ? merged.viewport : viewport;
+    if (!merged.viewport || merged.viewport.dpr === undefined) {
+      merged.viewport = Object.assign({}, viewport, merged.viewport || {}, { dpr: (merged.viewport && merged.viewport.dpr) || viewport.dpr });
+    }
+    if (merged.width !== undefined && merged.height !== undefined) {
+      if (merged.width > 0 && merged.viewport.width === 0) merged.viewport.width = merged.width;
+      if (merged.height > 0 && merged.viewport.height === 0) merged.viewport.height = merged.height;
+    }
+    delete merged.scope;
+    delete merged.kind;
+    delete merged.reason;
+    delete merged.cause;
+    delete merged.instanceId;
+    delete merged.templateId;
+    delete merged.rootPx;
+    delete merged.metricsRev;
+    return merged;
+  }
+
+  const adapter = {
+    __isM22SessionAdapter: true,
+    mode: 'm22',
+    session: lk2Session,
+    get soa() { return opts.soa || lk2Session.soa; },
+    boxCoordSpace: opts.boxCoordSpace || BOX_COORD_COMPONENT_RELATIVE,
+    resolveTreeKey: resolveTreeKeyFor,
+    viewportFor(record, scheduler) {
+      return defaultViewportFromScheduler(scheduler, record);
+    },
+    sendDelta(ops, context) {
+      const record = context.record;
+      const treeKey = resolveTreeKeyFor(record);
+      const viewport = opts.viewport
+        ? (typeof opts.viewport === 'function' ? opts.viewport(record) : opts.viewport)
+        : (context.viewport || defaultViewportFromScheduler(context.scheduler, record));
+      const payload = { ops };
+      if (treeKey !== undefined && treeKey !== null) payload.treeKey = treeKey;
+      if (viewport) payload.viewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr > 0 ? viewport.dpr : 1 };
+      if (isPlainObject(ops) && Array.isArray(ops.ops)) {
+        Object.assign(payload, ops);
+        payload.ops = ops.ops;
+      }
+      return lk2Session.sendDelta(payload);
+    },
+    sendFull(descriptor, context) {
+      const record = context.record;
+      const treeKey = resolveTreeKeyFor(record);
+      const viewport = opts.viewport
+        ? (typeof opts.viewport === 'function' ? opts.viewport(record) : opts.viewport)
+        : defaultViewportFromScheduler(context.scheduler, record);
+      const payload = buildFullPayloadFor(record, descriptor, viewport, treeKey);
+      if (opts.buildFullPayload) {
+        const custom = opts.buildFullPayload(record, payload, context);
+        if (custom) return lk2Session.sendFull(custom);
+      }
+      return lk2Session.sendFull(payload);
+    },
+    countSteps(response, error) {
+      if (response && Array.isArray(response.attempts)) return response.attempts.length;
+      if (error && Array.isArray(error.attempts)) return error.attempts.length;
+      if (response && typeof response.kernelSteps === 'number') return response.kernelSteps;
+      if (!response && !error) return 0;
+      if (error) {
+        if (error.code === 'AWAITING_FULL' || error.code === 'STATE_INVALID' || error.code === 'NO_BASELINE' || error.code === 'INVALID_TYPE') return 0;
+        return 1;
+      }
+      return 1;
+    },
+    releaseTreeKeyFor(record) {
+      void record;
+      void lk2Session;
+    },
+  };
+  return adapter;
+}
+
+export function createSessionAdapter(sessionOrAdapter, options = {}) {
+  if (sessionOrAdapter && sessionOrAdapter.__isM22SessionAdapter === true) return sessionOrAdapter;
+  if (sessionOrAdapter && sessionOrAdapter.mode === 'm22' && typeof sessionOrAdapter.sendDelta === 'function' && typeof sessionOrAdapter.sendFull === 'function') {
+    return sessionOrAdapter;
+  }
+  if (isM22LikeSession(sessionOrAdapter) || options.mode === 'm22') {
+    return createM22SessionAdapter(sessionOrAdapter, options);
+  }
+  return {
+    __isM22SessionAdapter: false,
+    mode: 'simple',
+    session: sessionOrAdapter,
+    get soa() { return sessionOrAdapter ? sessionOrAdapter.soa : undefined; },
+    boxCoordSpace: options.boxCoordSpace || null,
+    resolveTreeKey(record) { return record ? record.treeKey : undefined; },
+    viewportFor() { return undefined; },
+    sendDelta(ops) { return sessionOrAdapter.sendDelta(ops); },
+    sendFull(descriptor) { return sessionOrAdapter.sendFull(descriptor); },
+    countSteps(response) {
+      if (response && typeof response.kernelSteps === 'number') return response.kernelSteps;
+      if (response && typeof response.kernelCalls === 'number') return response.kernelCalls;
+      return 1;
+    },
+  };
+}
+
 export class LayoutScheduler {
   constructor(deps = {}) {
-    if (!isObject(deps) || !isObject(deps.session)) {
-      throw new TypeError('LayoutScheduler: deps.session is required');
-    }
-    const { session } = deps;
-    if (typeof session.sendFull !== 'function' || typeof session.sendDelta !== 'function') {
+    if (!isObject(deps)) throw new TypeError('LayoutScheduler: deps object is required');
+    const rawSession = deps.session || deps.lk2Session;
+    if (!isObject(rawSession)) throw new TypeError('LayoutScheduler: deps.session is required');
+    if (typeof rawSession.sendFull !== 'function' || typeof rawSession.sendDelta !== 'function') {
       throw new TypeError('LayoutScheduler: session must provide sendFull(treeDescriptor) and sendDelta(ops)');
     }
 
-    this.session = session;
+    const adapterOpts = Object.assign({}, deps.adapterOptions || {});
+    if (deps.sessionMode) adapterOpts.mode = deps.sessionMode;
+    if (deps.boxCoordSpace) adapterOpts.boxCoordSpace = deps.boxCoordSpace;
+
+    this.sessionAdapter = deps.sessionAdapter || createSessionAdapter(rawSession, adapterOpts);
+    this.session = this.sessionAdapter.session || rawSession;
+    this.sessionMode = this.sessionAdapter.mode || 'simple';
+    this.defaultBoxCoordSpace = deps.boxCoordSpace || this.sessionAdapter.boxCoordSpace || BOX_COORD_COMPONENT_RELATIVE;
+
     this.geometryStore = deps.geometryStore || createRecordStore();
     this.clock = typeof deps.clock === 'function' ? deps.clock : () => Date.now();
     this.buildDeltaFn = typeof deps.buildDeltaFn === 'function' ? deps.buildDeltaFn : null;
     this.buildFullFn = typeof deps.buildFullFn === 'function' ? deps.buildFullFn : null;
     this.canUseG0Fn = typeof deps.canUseG0 === 'function' ? deps.canUseG0 : canUseG0;
     this.onBoxesCommitted = typeof deps.onBoxesCommitted === 'function' ? deps.onBoxesCommitted : null;
+    this.l3Handler = typeof deps.l3Handler === 'function' ? deps.l3Handler : null;
+    this.onL3Fallback = typeof deps.onL3Fallback === 'function' ? deps.onL3Fallback : null;
 
     this.maxFlushIterations = Number.isInteger(deps.maxFlushIterations) && deps.maxFlushIterations > 0
       ? deps.maxFlushIterations
@@ -328,15 +592,32 @@ export class LayoutScheduler {
     this.layoutQueue = new Map();
     this.originQueue = new Set();
     this.fieldQueue = new Set();
+    this.geomQueue = new Set();
 
     this.batchDepth = 0;
     this.flushing = false;
     this.flushCount = 0;
     this.flushCalls = 0;
-    this.failedRetryIds = new Set();
-    this._lastSessionKernelStepCount = typeof session.kernelStepCount === 'number' ? session.kernelStepCount : undefined;
+    this._lastSessionKernelStepCount = typeof this.session.kernelStepCount === 'number' ? this.session.kernelStepCount : undefined;
 
-    this.metrics = {
+    this.metrics = this._createInitialMetrics();
+
+    this.tierCounts = {
+      l1: 0,
+      l2: 0,
+      l3: 0,
+      l1ToL2: 0,
+      l2ToL3: 0,
+      l3Entries: 0,
+      kernelSteps: 0,
+      fullTreeScans: 0,
+    };
+
+    this.circuits = new Map();
+  }
+
+  _createInitialMetrics() {
+    return {
       kernelSteps: 0,
       kernelDeltaCalls: 0,
       kernelFullCalls: 0,
@@ -370,23 +651,18 @@ export class LayoutScheduler {
       l3Escalations: 0,
       circuitOpened: 0,
       buildDeltaCalls: 0,
+      buildDeltaSkippedKernel: 0,
+      kernelSkipNoOps: 0,
       coalescedWrites: 0,
       uncommittedOriginReads: 0,
       ancestorDirtyReads: 0,
+      unresolvedLayoutResults: 0,
+      localFullWithoutOps: 0,
+      layoutExceptionsRecovered: 0,
+      unrecoverableErrorsRequeued: 0,
+      l3HandlerCalls: 0,
+      l3SkipsPinned: 0,
     };
-
-    this.tierCounts = {
-      l1: 0,
-      l2: 0,
-      l3: 0,
-      l1ToL2: 0,
-      l2ToL3: 0,
-      l3Entries: 0,
-      kernelSteps: 0,
-      fullTreeScans: 0,
-    };
-
-    this.circuits = new Map();
   }
 
   get kernelStepCount() {
@@ -435,6 +711,9 @@ export class LayoutScheduler {
       ? Boolean(spec.hasLayoutBaseline)
       : spec.initialized !== false;
 
+    let initialBoxCoordSpace = spec.boxCoordSpace || this.defaultBoxCoordSpace;
+    if (spec.boxesAreAbsolute === true) initialBoxCoordSpace = BOX_COORD_SCREEN_ABSOLUTE;
+
     const record = {
       instanceId,
       templateId,
@@ -459,11 +738,16 @@ export class LayoutScheduler {
       committedMetricsRev: metricsRev,
       committedRootPx: rootPx,
       committedViewportKey: viewportKey,
+      dirtyMask: 0,
       dirtyLevel: DIRTY_CLEAN,
+      dirtyEpoch: 0,
+      layoutEpoch: 0,
       pendingDeltaOps: [],
       pendingInvalidation: null,
+      needsLayoutRetry: false,
+      faulted: false,
+      faultError: null,
       generation: 1,
-      dirtyEpoch: 0,
       geometryVersion: 0,
       committedGeometryVersion: 0,
       hasLayoutBaseline,
@@ -484,12 +768,12 @@ export class LayoutScheduler {
       cbFollowsViewport: spec.cbFollowsViewport === true || spec.cbMode === 'viewport',
       buildDeltaFn: typeof spec.buildDeltaFn === 'function' ? spec.buildDeltaFn : null,
       buildFullFn: typeof spec.buildFullFn === 'function' ? spec.buildFullFn : null,
-      treeDescriptor: spec.treeDescriptor !== undefined ? spec.treeDescriptor : null,
+      treeDescriptor: spec.treeDescriptor !== undefined ? spec.treeDescriptor : (spec.fullPayload !== undefined ? spec.fullPayload : null),
       treeKey: spec.treeKey !== undefined ? spec.treeKey : undefined,
-      fullDescriptor: spec.fullDescriptor !== undefined ? spec.fullDescriptor : undefined,
+      fullDescriptor: spec.fullDescriptor !== undefined ? spec.fullDescriptor : (spec.fullPayload !== undefined ? spec.fullPayload : undefined),
       nodeIds: spec.nodeIds ? Array.from(spec.nodeIds) : null,
       localRectIndex: Number.isInteger(spec.localRectIndex) ? spec.localRectIndex : 0,
-      boxesAreAbsolute: spec.boxesAreAbsolute === true,
+      boxCoordSpace: initialBoxCoordSpace,
       absoluteRects: new Float32Array(relativeRects.length),
       lastCommittedAbsRects: new Float32Array(relativeRects.length),
       lastCompare: null,
@@ -497,9 +781,12 @@ export class LayoutScheduler {
       lastFlushReason: null,
       tier: 'L1',
       pinnedL3: false,
+      l3FallbackPending: false,
+      l3Reasons: [],
       l3Timestamps: [],
       lastL3Reason: null,
       fallbackCount: 0,
+      l3Handler: typeof spec.l3Handler === 'function' ? spec.l3Handler : null,
       _extraG0Context: null,
     };
 
@@ -517,10 +804,14 @@ export class LayoutScheduler {
 
   unregisterInstance(instanceId) {
     this._requireInstance(instanceId);
+    if (this.sessionAdapter && typeof this.sessionAdapter.releaseTreeKeyFor === 'function') {
+      try { this.sessionAdapter.releaseTreeKeyFor({ instanceId }); } catch {}
+    }
     this.records.delete(instanceId);
     this.layoutQueue.delete(instanceId);
     this.originQueue.delete(instanceId);
     this.fieldQueue.delete(instanceId);
+    this.geomQueue.delete(instanceId);
     this.circuits.delete(instanceId);
     if (this.geometryStore && typeof this.geometryStore.delete === 'function') {
       this.geometryStore.delete(instanceId);
@@ -543,8 +834,26 @@ export class LayoutScheduler {
       this._recomputeDepths();
       throw err;
     }
-    this._writeAbsoluteInto(record);
+    for (const item of this.records.values()) {
+      if (item === record || this._isDescendantOf(item, record)) {
+        item.originDirty = true;
+        item.dirtyEpoch += 1;
+        this.originQueue.add(item.instanceId);
+        if (item.dirtyLevel < DIRTY_LAYOUT) this._syncDirtyLevel(item);
+      }
+    }
     return record;
+  }
+
+  _isDescendantOf(candidate, ancestor) {
+    let current = candidate.parentInstanceId != null ? this.records.get(candidate.parentInstanceId) : null;
+    const seen = new Set();
+    while (current) {
+      if (current === ancestor || seen.has(current.instanceId)) return current === ancestor;
+      seen.add(current.instanceId);
+      current = current.parentInstanceId != null ? this.records.get(current.parentInstanceId) : null;
+    }
+    return false;
   }
 
   getInstance(instanceId) {
@@ -619,6 +928,11 @@ export class LayoutScheduler {
     return false;
   }
 
+  _syncDirtyLevel(record) {
+    record.dirtyLevel = levelFromMask(record.dirtyMask);
+    return record.dirtyLevel;
+  }
+
   markStyleChange(instanceId, change = {}) {
     if (!isObject(change)) throw new TypeError('markStyleChange: change must be an object');
     const record = this._requireInstance(instanceId);
@@ -630,50 +944,66 @@ export class LayoutScheduler {
     }
 
     this._applyContextFields(record, change);
-    if (isPlainObject(change.context)) this._applyContextFields(record, change.context);
+    if (isPlainObject(change.context)) {
+      this._applyContextFields(record, change.context);
+      if (change.context.geometryUnchanged === true || change.context.geometryChanged === false) change = Object.assign({}, change, { geometryUnchanged: true });
+    }
     if (isPlainObject(change.patch)) this._applyContextFields(record, change.patch);
     if (isPlainObject(change.g0Context)) {
       record._extraG0Context = Object.assign({}, record._extraG0Context || {}, change.g0Context);
     }
+    const geometryUnchangedExplicit = kind === 'offset'
+      || change.geometryUnchanged === true
+      || (change.g0Context && change.g0Context.geometryUnchanged === true);
+    const wasKernelLayoutQueued = (record.dirtyMask & MASK_LAYOUT) !== 0 && record._layoutRequiresKernel === true;
 
     if (kind === 'field') {
-      if (record.dirtyLevel === DIRTY_CLEAN) {
-        record.dirtyLevel = DIRTY_FIELD;
-        this.fieldQueue.add(record.instanceId);
-        record.dirtyEpoch += 1;
-      } else if (record.dirtyLevel === DIRTY_FIELD && !this.fieldQueue.has(record.instanceId)) {
-        this.fieldQueue.add(record.instanceId);
-        record.dirtyEpoch += 1;
-      } else {
-        this.metrics.dedupedMarks += 1;
-        record.dirtyEpoch += 1;
-      }
+      const wasAlreadyOnlyField = record.dirtyLevel === DIRTY_FIELD && this.fieldQueue.has(record.instanceId);
+      record.dirtyMask |= MASK_FIELD;
+      this.fieldQueue.add(record.instanceId);
+      if (wasAlreadyOnlyField) this.metrics.dedupedMarks += 1;
+      record.dirtyEpoch += 1;
+      this._syncDirtyLevel(record);
       return record.dirtyLevel;
     }
 
     if (kind === 'geom') {
-      if (record.dirtyLevel < DIRTY_GEOM) {
-        record.dirtyLevel = DIRTY_GEOM;
-        this.fieldQueue.delete(record.instanceId);
-      } else {
-        this.metrics.dedupedMarks += 1;
-      }
+      const alreadyGeom = (record.dirtyMask & MASK_GEOM) !== 0 && this.geomQueue.has(record.instanceId);
+      record.dirtyMask |= MASK_GEOM;
+      this.geomQueue.add(record.instanceId);
+      if (alreadyGeom) this.metrics.dedupedMarks += 1;
       record.dirtyEpoch += 1;
+      this._syncDirtyLevel(record);
       return record.dirtyLevel;
     }
 
-    const alreadyQueued = record.dirtyLevel >= DIRTY_LAYOUT && this.layoutQueue.has(record.instanceId);
-    if (alreadyQueued) {
+    if (record.l3FallbackPending) {
+      record.l3FallbackPending = false;
+      record.needsLayoutRetry = false;
+    }
+    record.faulted = false;
+    record.faultError = null;
+
+    const alreadyLayout = (record.dirtyMask & MASK_LAYOUT) !== 0 && this.layoutQueue.has(record.instanceId);
+    record.dirtyMask |= MASK_LAYOUT;
+    record.dirtyLevel = DIRTY_LAYOUT;
+    if (alreadyLayout) {
       this.metrics.dedupedMarks += 1;
       this.metrics.coalescedWrites += 1;
-    } else {
-      record.dirtyLevel = DIRTY_LAYOUT;
-      this.fieldQueue.delete(record.instanceId);
-      this.layoutQueue.set(record.instanceId, true);
     }
-
+    this.layoutQueue.set(record.instanceId, true);
+    record.needsLayoutRetry = false;
     if (this.flushing) this.metrics.marksDuringFlush += 1;
     record.dirtyEpoch += 1;
+    record.layoutEpoch += 1;
+
+    if (geometryUnchangedExplicit && !wasKernelLayoutQueued) {
+      record._explicitG0Pending = true;
+      record._layoutRequiresKernel = false;
+    } else {
+      record._explicitG0Pending = false;
+      record._layoutRequiresKernel = true;
+    }
 
     if (ops != null) {
       if (Array.isArray(ops)) record.pendingDeltaOps.push(...ops);
@@ -683,8 +1013,12 @@ export class LayoutScheduler {
     return record.dirtyLevel;
   }
 
-  markLayout(instanceId, ops = null) {
-    return this.markStyleChange(instanceId, { kind: 'layout', ops });
+  markLayout(instanceId, ops = null, extra = {}) {
+    return this.markStyleChange(instanceId, Object.assign({}, extra, { kind: 'layout', ops }));
+  }
+
+  markOffsetChange(instanceId, context = {}) {
+    return this.markStyleChange(instanceId, Object.assign({}, context, { kind: 'offset', geometryUnchanged: true }));
   }
 
   markField(instanceId) {
@@ -838,10 +1172,11 @@ export class LayoutScheduler {
       const mustInvalidate = !record.pinnedL3 && (options.invalidateAll === true || dependsOnVp || dependsOnRoot || dependsOnCb || (metricsRevChanged && record.dependsOnMetricsRev));
 
       if (mustInvalidate) {
-        if (record.dirtyLevel < DIRTY_LAYOUT) {
-          this.fieldQueue.delete(record.instanceId);
-          record.dirtyLevel = DIRTY_LAYOUT;
-        }
+        record.dirtyMask |= MASK_LAYOUT;
+        record.dirtyLevel = DIRTY_LAYOUT;
+        record.needsLayoutRetry = false;
+        record.dirtyEpoch += 1;
+        record.layoutEpoch += 1;
         if (queueInvalidations) {
           this.layoutQueue.set(record.instanceId, true);
           record.pendingInvalidation = record.pendingInvalidation || 'viewport';
@@ -874,10 +1209,10 @@ export class LayoutScheduler {
       if (!record.dependsOnMetricsRev || record.pinnedL3) continue;
       record.metricsRev = metricsRev;
       record.generation += 1;
-      if (record.dirtyLevel < DIRTY_LAYOUT) {
-        this.fieldQueue.delete(record.instanceId);
-        record.dirtyLevel = DIRTY_LAYOUT;
-      }
+      record.dirtyMask |= MASK_LAYOUT;
+      record.dirtyLevel = DIRTY_LAYOUT;
+      record.dirtyEpoch += 1;
+      record.layoutEpoch += 1;
       this.layoutQueue.set(record.instanceId, true);
       record.pendingInvalidation = record.pendingInvalidation || 'metricsRev';
     }
@@ -976,27 +1311,67 @@ export class LayoutScheduler {
     return this.endBatch(options);
   }
 
-  flush(reason = 'explicit') {
+  _peekOrderedBatchItems(includeFaulted = false) {
+    const layoutItems = [];
+    for (const id of this.layoutQueue.keys()) {
+      const record = this.records.get(id);
+      if (record && (record.dirtyMask & MASK_LAYOUT) !== 0 && !record.needsLayoutRetry
+        && (!record.faulted || includeFaulted)) {
+        layoutItems.push(record);
+      }
+    }
+    layoutItems.sort(compareByDepthThenInsertion);
+
+    const inLayout = new Set(layoutItems.map((r) => r.instanceId));
+    const originItems = [];
+    for (const id of this.originQueue) {
+      const record = this.records.get(id);
+      if (!record || inLayout.has(id) || (record.dirtyMask & MASK_LAYOUT) !== 0) continue;
+      if (record.faulted && !includeFaulted) continue;
+      if (record.originDirty) originItems.push(record);
+    }
+    originItems.sort(compareByDepthThenInsertion);
+
+    const inOrigin = new Set(originItems.map((r) => r.instanceId));
+    const fieldItems = [];
+    for (const id of this.fieldQueue) {
+      const record = this.records.get(id);
+      if (!record || inLayout.has(id) || inOrigin.has(id)) continue;
+      if (record.faulted && !includeFaulted) continue;
+      if (record.dirtyMask === MASK_FIELD) fieldItems.push(record);
+    }
+    fieldItems.sort(compareByDepthThenInsertion);
+
+    const fieldIds = new Set(fieldItems.map((r) => r.instanceId));
+    const geomItems = [];
+    for (const id of this.geomQueue) {
+      const record = this.records.get(id);
+      if (!record || inLayout.has(id) || inOrigin.has(id) || fieldIds.has(id)) continue;
+      if (record.faulted && !includeFaulted) continue;
+      if ((record.dirtyMask & MASK_GEOM) !== 0) geomItems.push(record);
+    }
+    geomItems.sort(compareByDepthThenInsertion);
+
+    return { layoutItems, originItems, fieldItems, geomItems };
+  }
+
+  flush(reason = 'explicit', internalOptions = {}) {
     if (typeof reason !== 'string') reason = String(reason);
     if (this.flushing) {
       this.metrics.reentrantFlushSkips += 1;
       return this._flushSummary(reason, 0, 0, true, false, 0, 0);
     }
 
+    const tolerateOtherErrors = internalOptions.tolerateOtherErrorsForId !== undefined;
+    const targetId = internalOptions.tolerateOtherErrorsForId;
+    const includeFaulted = internalOptions.includeFaulted === true;
+    const failedInstanceIds = [];
+    let firstError = null;
+    const deferErrorsToEnd = internalOptions.deferErrorsToEnd !== false;
+
     this.flushing = true;
     this.flushCalls += 1;
     this.metrics.flushCalls = this.flushCalls;
-    if (this.failedRetryIds.size > 0) {
-      for (const id of this.failedRetryIds) {
-        const record = this.records.get(id);
-        if (record && record.dirtyLevel >= DIRTY_LAYOUT && !record.pinnedL3) {
-          this.layoutQueue.set(id, true);
-        } else if (record && record.pinnedL3 && record.dirtyLevel >= DIRTY_LAYOUT) {
-          this.layoutQueue.set(id, true);
-        }
-      }
-      this.failedRetryIds.clear();
-    }
     let iterations = 0;
     let processed = 0;
     let loopLimitReached = false;
@@ -1005,17 +1380,13 @@ export class LayoutScheduler {
 
     try {
       while (true) {
-        const layoutItems = this._drainLayoutQueue();
-        const originItems = this._drainOriginQueue(layoutItems);
-        const fieldItems = this._drainFieldQueue(layoutItems, originItems);
-        const geomItems = this._drainStandaloneGeom(layoutItems, originItems, fieldItems);
-
-        if (layoutItems.length === 0 && originItems.length === 0 && fieldItems.length === 0 && geomItems.length === 0) {
-          break;
-        }
+        this._pruneStaleQueues();
+        const batch = this._peekOrderedBatchItems(includeFaulted);
+        const hasAny = batch.layoutItems.length > 0 || batch.originItems.length > 0
+          || batch.fieldItems.length > 0 || batch.geomItems.length > 0;
+        if (!hasAny) break;
 
         if (iterations >= this.maxFlushIterations) {
-          this._requeueUnprocessed(layoutItems, originItems, fieldItems, geomItems);
           loopLimitReached = true;
           this.metrics.flushLoopLimitHits += 1;
           this.metrics.loopLimitHits = this.metrics.flushLoopLimitHits;
@@ -1023,24 +1394,38 @@ export class LayoutScheduler {
         }
         iterations += 1;
 
-        for (const record of fieldItems) {
-          this._processFieldOnly(record, reason);
-          processed += 1;
-        }
-        for (const record of geomItems) {
-          this._processGeomOnly(record, reason);
-          processed += 1;
-        }
-        for (const record of originItems) {
-          this._processOriginOnly(record, reason);
-          processed += 1;
-        }
-        for (const record of layoutItems) {
-          this._processLayoutRecord(record, reason);
-          processed += 1;
-        }
+        const runItem = (queueSet, record, fn) => {
+          if (!queueSet.has(record.instanceId)) return;
+          queueSet.delete(record.instanceId);
+          try {
+            fn();
+            processed += 1;
+          } catch (err) {
+            if (!firstError) firstError = err;
+            failedInstanceIds.push(record.instanceId);
+            this.metrics.unrecoverableErrorsRequeued += 1;
+            record.faulted = true;
+            record.faultError = err;
+            this._restoreSingleRecordToQueues(record);
+            if (!deferErrorsToEnd) throw err;
+          }
+        };
 
+        for (const record of batch.fieldItems) {
+          runItem(this.fieldQueue, record, () => this._processFieldOnly(record, reason));
+        }
+        for (const record of batch.geomItems) {
+          runItem(this.geomQueue, record, () => this._processGeomOnly(record, reason));
+        }
+        for (const record of batch.originItems) {
+          runItem(this.originQueue, record, () => this._processOriginOnly(record, reason));
+        }
+        for (const record of batch.layoutItems) {
+          runItem(this.layoutQueue, record, () => this._processLayoutRecord(record, reason));
+        }
         this._refreshCleanAbsoluteRects();
+
+        if (!deferErrorsToEnd && firstError) break;
       }
 
       if (iterations > 0) {
@@ -1048,11 +1433,21 @@ export class LayoutScheduler {
         this.flushCount += 1;
         this.metrics.flushCount = this.flushCount;
       }
+
+      if (firstError) {
+        if (tolerateOtherErrors) {
+          const targetFailed = failedInstanceIds.includes(targetId);
+          if (targetFailed) throw firstError;
+          this.lastFlushError = firstError;
+        } else {
+          throw firstError;
+        }
+      }
     } finally {
       this.flushing = false;
     }
 
-    return this._flushSummary(
+    const summary = this._flushSummary(
       reason,
       iterations,
       processed,
@@ -1061,6 +1456,66 @@ export class LayoutScheduler {
       this.metrics.kernelDeltaCalls - deltaBefore,
       this.metrics.fullCalls - fullBefore,
     );
+    summary.failedInstanceIds = failedInstanceIds;
+    return summary;
+  }
+
+  _restoreSingleRecordToQueues(record) {
+    if (record.originDirty) this.originQueue.add(record.instanceId);
+    if ((record.dirtyMask & MASK_LAYOUT) !== 0 && !record.needsLayoutRetry) {
+      this.layoutQueue.set(record.instanceId, true);
+    } else if ((record.dirtyMask & MASK_FIELD) !== 0 && (record.dirtyMask & MASK_GEOM) === 0) {
+      this.fieldQueue.add(record.instanceId);
+    }
+    if ((record.dirtyMask & MASK_GEOM) !== 0) {
+      this.geomQueue.add(record.instanceId);
+    }
+    this._syncDirtyLevel(record);
+  }
+
+  retryFaulted(instanceId, options = {}) {
+    const record = this._requireInstance(instanceId);
+    record.faulted = false;
+    record.faultError = null;
+    record.needsLayoutRetry = false;
+    if (options.flush !== false) {
+      this.layoutQueue.set(record.instanceId, true);
+      if (record.dirtyMask === 0) record.dirtyMask = MASK_LAYOUT;
+      this._syncDirtyLevel(record);
+    }
+    return record;
+  }
+
+  _pruneStaleQueues() {
+    for (const id of this.layoutQueue.keys()) {
+      const record = this.records.get(id);
+      if (!record || (record.dirtyMask & MASK_LAYOUT) === 0 || record.needsLayoutRetry) this.layoutQueue.delete(id);
+    }
+    for (const id of this.fieldQueue) {
+      const record = this.records.get(id);
+      if (!record || (record.dirtyMask & MASK_FIELD) === 0 || record.dirtyMask !== MASK_FIELD) this.fieldQueue.delete(id);
+    }
+    for (const id of this.geomQueue) {
+      const record = this.records.get(id);
+      if (!record || (record.dirtyMask & MASK_GEOM) === 0) this.geomQueue.delete(id);
+    }
+    for (const id of this.originQueue) {
+      const record = this.records.get(id);
+      if (!record || !record.originDirty) this.originQueue.delete(id);
+    }
+  }
+
+  _restoreUnprocessedBatch(items) {
+    for (const record of items) {
+      if (record.dirtyMask === 0 && !record.originDirty) continue;
+      if ((record.dirtyMask & MASK_LAYOUT) !== 0 && !record.needsLayoutRetry) {
+        this.layoutQueue.set(record.instanceId, true);
+      }
+      if (record.dirtyMask === MASK_FIELD) this.fieldQueue.add(record.instanceId);
+      if ((record.dirtyMask & MASK_GEOM) !== 0) this.geomQueue.add(record.instanceId);
+      if (record.originDirty) this.originQueue.add(record.instanceId);
+      this._syncDirtyLevel(record);
+    }
   }
 
   _flushSummary(reason, iterations, processed, reentrant, loopLimitReached, deltaCalls = 0, fullCalls = 0) {
@@ -1080,82 +1535,9 @@ export class LayoutScheduler {
     };
   }
 
-  _drainLayoutQueue() {
-    const items = [];
-    for (const id of this.layoutQueue.keys()) {
-      const record = this.records.get(id);
-      if (record) items.push(record);
-    }
-    this.layoutQueue.clear();
-    items.sort(compareByDepthThenInsertion);
-    return items;
-  }
-
-  _drainOriginQueue(layoutItems) {
-    const inLayout = new Set(layoutItems.map((r) => r.instanceId));
-    const items = [];
-    for (const id of this.originQueue) {
-      const record = this.records.get(id);
-      if (!record) {
-        this.originQueue.delete(id);
-        continue;
-      }
-      if (inLayout.has(id) || record.dirtyLevel >= DIRTY_LAYOUT) {
-        this.originQueue.delete(id);
-        if (!inLayout.has(id)) this.layoutQueue.set(id, true);
-        continue;
-      }
-      items.push(record);
-    }
-    for (const r of items) this.originQueue.delete(r.instanceId);
-    items.sort(compareByDepthThenInsertion);
-    return items;
-  }
-
-  _drainFieldQueue(layoutItems, originItems) {
-    const busy = new Set();
-    for (const r of layoutItems) busy.add(r.instanceId);
-    for (const r of originItems) busy.add(r.instanceId);
-    const items = [];
-    const ids = Array.from(this.fieldQueue);
-    this.fieldQueue.clear();
-    for (const id of ids) {
-      const record = this.records.get(id);
-      if (!record || busy.has(id)) continue;
-      if (record.dirtyLevel > DIRTY_FIELD) continue;
-      items.push(record);
-    }
-    items.sort(compareByDepthThenInsertion);
-    return items;
-  }
-
-  _drainStandaloneGeom(layoutItems, originItems, fieldItems) {
-    const busy = new Set();
-    for (const r of layoutItems) busy.add(r.instanceId);
-    for (const r of originItems) busy.add(r.instanceId);
-    for (const r of fieldItems) busy.add(r.instanceId);
-    const items = [];
-    for (const record of this.records.values()) {
-      if (busy.has(record.instanceId)) continue;
-      if (record.dirtyLevel !== DIRTY_GEOM || record.originDirty) continue;
-      items.push(record);
-    }
-    items.sort(compareByDepthThenInsertion);
-    return items;
-  }
-
-  _requeueUnprocessed(layoutItems, originItems, fieldItems, geomItems) {
-    for (const r of fieldItems) this.fieldQueue.add(r.instanceId);
-    for (const r of originItems) this.originQueue.add(r.instanceId);
-    for (const r of layoutItems) {
-      this.layoutQueue.set(r.instanceId, true);
-      r.dirtyLevel = Math.max(r.dirtyLevel, DIRTY_LAYOUT);
-    }
-  }
-
   _refreshCleanAbsoluteRects() {
     for (const record of this.records.values()) {
-      if (record.dirtyLevel === DIRTY_CLEAN && !record.originDirty && !this.layoutQueue.has(record.instanceId)) {
+      if (record.dirtyMask === 0 && !record.originDirty && !this.layoutQueue.has(record.instanceId)) {
         this._writeAbsoluteInto(record);
         record.committedOriginX = record.originX;
         record.committedOriginY = record.originY;
@@ -1165,39 +1547,37 @@ export class LayoutScheduler {
   }
 
   _processFieldOnly(record, reason) {
-    record.dirtyLevel = DIRTY_CLEAN;
+    const startFieldEpoch = record.dirtyEpoch;
+    record.dirtyMask &= ~MASK_FIELD;
     this.metrics.fieldOnlySkips += 1;
     this.tierCounts.l1 += 1;
     this._writeAbsoluteInto(record);
     record.lastFlushReason = reason;
+    this._finishNonLayoutItem(record, startFieldEpoch, false);
+    this._emitCommit(record, { kind: 'field', tier: 'L1', reason, kernelSteps: 0 });
+    this._syncDirtyLevel(record);
   }
 
   _processGeomOnly(record, reason) {
-    const startEpoch = record.dirtyEpoch;
-    record.dirtyLevel = DIRTY_CLEAN;
+    const startGeomEpoch = record.dirtyEpoch;
+    record.dirtyMask &= ~MASK_GEOM;
     this.metrics.geomOnlySkips += 1;
     this.tierCounts.l1 += 1;
     this._writeAbsoluteInto(record);
     record.lastCommittedAbsRects.set(record.absoluteRects);
     record.lastFlushReason = reason;
-    this._finalizeOrRequeue(record, startEpoch, false);
-    this._emitCommit(record, {
-      kind: 'geom',
-      tier: 'GEOM',
-      reason,
-      kernelSteps: 0,
-    });
+    this._finishNonLayoutItem(record, startGeomEpoch, false);
+    this._emitCommit(record, { kind: 'geom', tier: 'GEOM', reason, kernelSteps: 0 });
+    this._syncDirtyLevel(record);
   }
 
   _processOriginOnly(record, reason) {
-    const startEpoch = record.dirtyEpoch;
     const prevAbs = new Float32Array(record.absoluteRects);
     record.originDirty = false;
     record.committedOriginX = record.originX;
     record.committedOriginY = record.originY;
-    this.originQueue.delete(record.instanceId);
 
-    record.dirtyLevel = DIRTY_CLEAN;
+    record.dirtyMask &= ~MASK_GEOM;
     this.metrics.originOnlyFlushes += 1;
     this.tierCounts.l1 += 1;
     this._writeAbsoluteInto(record);
@@ -1206,31 +1586,24 @@ export class LayoutScheduler {
     record.lastCommittedAbsRects.set(record.absoluteRects);
     record.lastFlushReason = reason;
 
-    this._finalizeOrRequeue(record, startEpoch, false);
-    this._emitCommit(record, {
-      kind: 'origin',
-      tier: 'G0',
-      reason,
-      kernelSteps: 0,
-      diff,
-    });
+    this._emitCommit(record, { kind: 'origin', tier: 'G0', reason, kernelSteps: 0, diff });
+    this._syncDirtyLevel(record);
+    if ((record.dirtyMask & MASK_GEOM) !== 0) this.geomQueue.add(record.instanceId);
   }
 
-  _finalizeOrRequeue(record, startEpoch, clearQueues = true) {
+  _finishNonLayoutItem(record, startEpoch, clearOrigin) {
     if (record.dirtyEpoch === startEpoch) {
-      record.dirtyLevel = DIRTY_CLEAN;
-      if (clearQueues) {
-        this.layoutQueue.delete(record.instanceId);
-        this.fieldQueue.delete(record.instanceId);
-        this.originQueue.delete(record.instanceId);
+      this._syncDirtyLevel(record);
+      if (clearOrigin) {
         record.originDirty = false;
+        this.originQueue.delete(record.instanceId);
       }
-      return true;
+      return;
     }
-    if (record.dirtyLevel < DIRTY_GEOM && this.layoutQueue.has(record.instanceId)) {
-      record.dirtyLevel = DIRTY_LAYOUT;
-    }
-    return false;
+    this._syncDirtyLevel(record);
+    if ((record.dirtyMask & MASK_FIELD) !== 0) this.fieldQueue.add(record.instanceId);
+    if ((record.dirtyMask & MASK_GEOM) !== 0) this.geomQueue.add(record.instanceId);
+    if (record.originDirty) this.originQueue.add(record.instanceId);
   }
 
   _writeAbsoluteInto(record) {
@@ -1246,15 +1619,19 @@ export class LayoutScheduler {
   }
 
   _processLayoutRecord(record, reason) {
-    if (record.dirtyLevel < DIRTY_LAYOUT) {
-      record.dirtyLevel = DIRTY_LAYOUT;
+    if (record.pinnedL3) {
+      this._processPinnedL3Record(record, reason);
+      return;
     }
-    const startEpoch = record.dirtyEpoch;
+
+    const startLayoutEpoch = record.layoutEpoch;
+    const startDirtyEpoch = record.dirtyEpoch;
     const consumedOps = record.pendingDeltaOps;
     record.pendingDeltaOps = [];
-
     const consumedInvalidation = record.pendingInvalidation;
     record.pendingInvalidation = null;
+    const explicitG0 = record._explicitG0Pending === true;
+    record._explicitG0Pending = false;
 
     const context = Object.assign({}, record._extraG0Context || {}, {
       cbW: record.cbW,
@@ -1264,92 +1641,223 @@ export class LayoutScheduler {
       metricsRev: record.metricsRev,
       rootPx: record.rootPx,
       viewportKey: this.viewport.key,
+      geometryUnchanged: explicitG0,
     });
     record._extraG0Context = null;
 
     try {
-      if (!record.pinnedL3 && record.supportsLocalLayout && consumedOps.length === 0
+      if (!record.supportsLocalLayout) {
+        this._runLocalFull(record, reason, 'local-layout-unsupported', false, layoutCommitContext(record, startLayoutEpoch, startDirtyEpoch));
+        return;
+      }
+
+      if (explicitG0 && context.geometryUnchanged === true
         && (consumedInvalidation === null || context.allowInvalidationG0 === true)
         && this.canUseG0(record, context)) {
         this.metrics.g0Hits += 1;
-        this._commitG0(record, reason, startEpoch, consumedOps);
+        this._commitG0(record, reason, layoutCommitContext(record, startLayoutEpoch, startDirtyEpoch));
         return;
-      }
-
-      if (record.pinnedL3 || !record.supportsLocalLayout) {
-        this.metrics.g0Misses += 1;
-        this._runLocalFull(record, reason, record.pinnedL3 ? 'pinned-l3' : 'local-layout-unsupported', false, startEpoch, consumedOps, consumedInvalidation);
-        return;
-      }
-
-      this.metrics.g0Misses += 1;
-      let deltaPayload = consumedOps.slice();
-
-      if (deltaPayload.length === 0 && consumedInvalidation) {
-        deltaPayload = this._defaultInvalidationOps(record, consumedInvalidation);
       }
 
       const deltaFn = record.buildDeltaFn || this.buildDeltaFn;
+      let shouldSendDelta = false;
+      let deltaPayload = consumedOps.slice();
+
       if (deltaFn) {
         this.metrics.buildDeltaCalls += 1;
         const built = deltaFn(record, {
-          ops: deltaPayload.slice(),
+          ops: consumedOps.slice(),
           reason,
           context,
           viewport: Object.assign({}, this.viewport),
           invalidation: consumedInvalidation,
           scheduler: this,
         });
-        if (isPlainObject(built) && built.needsFull === true) {
-          this.metrics.needsFullFallbacks += 1;
-          this._runLocalFull(record, reason, 'build-delta-needs-full', true, startEpoch, consumedOps, consumedInvalidation);
+        if (built === null) {
+          this.metrics.buildDeltaSkippedKernel += 1;
+          this.metrics.kernelSkipNoOps += 1;
+          this._commitNoKernelLayout(record, reason, context, startLayoutEpoch, startDirtyEpoch);
           return;
         }
-        if (built !== undefined && built !== null) {
-          deltaPayload = built;
+        if (isPlainObject(built) && built.needsFull === true) {
+          this.metrics.needsFullFallbacks += 1;
+          this._runLocalFull(record, reason, 'build-delta-needs-full', true, layoutCommitContext(record, startLayoutEpoch, startDirtyEpoch));
+          return;
         }
+        if (built !== undefined) {
+          deltaPayload = Array.isArray(built) ? built : (isPlainObject(built) && Array.isArray(built.ops) ? built.ops : built);
+          shouldSendDelta = true;
+        } else {
+          shouldSendDelta = consumedOps.length > 0 || consumedInvalidation !== null;
+        }
+      } else if (consumedOps.length > 0 || consumedInvalidation !== null) {
+        shouldSendDelta = true;
       }
 
-      this.metrics.deltaBatches += 1;
-      this.metrics.kernelDeltaCalls += 1;
-      const response = this.session.sendDelta(deltaPayload);
-      this._accountKernelSteps(response, 'delta');
-      record.lastResult = response;
-
-      const statusInfo = normalizeKernelStatus(response);
-      if (statusInfo.status !== 0 || statusInfo.needsFull) {
-        if (statusInfo.needsFull) this.metrics.needsFullFallbacks += 1;
-        this._runLocalFull(record, reason, statusInfo.needsFull ? 'delta-needs-full' : `delta-status-${statusInfo.status}`, true, startEpoch, consumedOps, consumedInvalidation);
+      if (!shouldSendDelta) {
+        this.metrics.localFullWithoutOps += 1;
+        this._runLocalFull(record, reason, 'layout-without-ops', false, layoutCommitContext(record, startLayoutEpoch, startDirtyEpoch));
         return;
       }
 
-      this._applyKernelBoxes(record, response, context);
-      record.hasLayoutBaseline = true;
-      record.g0Valid = true;
-      this._commitBaselineKeys(record, context);
-      record.dirtyLevel = DIRTY_CLEAN;
-      this._finalizeOrRequeue(record, startEpoch, true);
+      if (deltaPayload.length === 0 && consumedInvalidation !== null) {
+        deltaPayload = this._defaultInvalidationOps(record, consumedInvalidation);
+      }
+
+      let response;
+      this.metrics.deltaBatches += 1;
+      this.metrics.kernelDeltaCalls += 1;
+      try {
+        response = this.sessionAdapter.sendDelta(deltaPayload, {
+          record,
+          context,
+          reason,
+          scheduler: this,
+          viewport: defaultViewportFromScheduler(this, record),
+        });
+      } catch (err) {
+        this._accountKernelSteps(null, err);
+        if (isLayoutRecoverableError(err)) {
+          this.metrics.layoutExceptionsRecovered += 1;
+          this._runLocalFull(record, reason, `delta-throw-${err.code || err.status}`, true, layoutCommitContext(record, startLayoutEpoch, startDirtyEpoch));
+          return;
+        }
+        record.pendingDeltaOps = consumedOps.concat(record.pendingDeltaOps);
+        if (consumedInvalidation && !record.pendingInvalidation) record.pendingInvalidation = consumedInvalidation;
+        record._explicitG0Pending = explicitG0;
+        throw err;
+      }
+
+      this._accountKernelSteps(response, null);
+      record.lastResult = response;
+
+      const statusInfo = normalizeKernelStatus(response);
+      if (statusInfo.needsFull || (statusInfo.status !== 0 && response.healed !== true)) {
+        if (statusInfo.needsFull) this.metrics.needsFullFallbacks += 1;
+        this._runLocalFull(record, reason, statusInfo.needsFull ? 'delta-needs-full' : `delta-status-${statusInfo.status}`, true, layoutCommitContext(record, startLayoutEpoch, startDirtyEpoch));
+        return;
+      }
+
+      const committed = this._applyKernelBoxes(record, response, { kind: 'delta' });
       record.lastCommittedAbsRects.set(record.absoluteRects);
       record.lastFlushReason = reason;
-      this.metrics.localLayouts += 1;
-      this.metrics.instancesFlushed += 1;
-      record.tier = 'L2';
-      this.tierCounts.l2 += 1;
 
+      if (committed) {
+        record.hasLayoutBaseline = true;
+        record.g0Valid = true;
+        this._commitBaselineKeys(record, context);
+        record.tier = 'L2';
+        this.tierCounts.l2 += 1;
+        this.metrics.localLayouts += 1;
+        this.metrics.instancesFlushed += 1;
+      } else {
+        this.metrics.unresolvedLayoutResults += 1;
+      }
+
+      this._completeLayoutRecord(record, layoutCommitContext(record, startLayoutEpoch, startDirtyEpoch), committed);
       this._emitCommit(record, {
         kind: 'delta',
-        tier: 'L2',
+        tier: committed ? 'L2' : 'L3-unresolved',
         reason,
         kernelSteps: 1,
+        appliedBoxes: committed,
       });
     } catch (err) {
-      record.pendingDeltaOps = consumedOps.concat(record.pendingDeltaOps);
-      if (!this.layoutQueue.has(record.instanceId)) this.layoutQueue.set(record.instanceId, true);
+      if (!isLayoutRecoverableError(err) && record.dirtyMask !== 0) {
+        this.layoutQueue.set(record.instanceId, true);
+      }
       throw err;
     }
   }
 
-  _defaultInvalidationOps(record, invalidation = record.pendingInvalidation) {
+  _processPinnedL3Record(record, reason) {
+    const startLayoutEpoch = record.layoutEpoch;
+    record.pendingDeltaOps = [];
+    record.pendingInvalidation = null;
+    record.dirtyMask &= ~MASK_LAYOUT;
+    record.originDirty = false;
+    record.committedOriginX = record.originX;
+    record.committedOriginY = record.originY;
+    record.tier = 'L3';
+    record.lastFlushReason = reason;
+    record.lastL3Reason = 'pinned-l3';
+    this.metrics.l3SkipsPinned += 1;
+    this.tierCounts.l3 += 1;
+    this._writeAbsoluteInto(record);
+    this._completeLayoutRecord(record, layoutCommitContext(record, startLayoutEpoch, record.dirtyEpoch), true);
+    this._notifyL3(record, 'pinned-l3', reason, true);
+  }
+
+  _commitNoKernelLayout(record, reason, context, startLayoutEpoch, startDirtyEpoch) {
+    this._writeAbsoluteInto(record);
+    record.g0Valid = true;
+    this._commitBaselineKeys(record, context);
+    record.lastCommittedAbsRects.set(record.absoluteRects);
+    record.lastFlushReason = reason;
+    record.tier = 'L2';
+    this.tierCounts.l2 += 1;
+    this.metrics.localLayouts += 1;
+    this.metrics.instancesFlushed += 1;
+    this._completeLayoutRecord(record, layoutCommitContext(record, startLayoutEpoch, startDirtyEpoch), true);
+    this._emitCommit(record, { kind: 'layout-noop', tier: 'L2', reason, kernelSteps: 0 });
+  }
+
+  _commitG0(record, reason, commitCtx) {
+    const prevAbs = new Float32Array(record.absoluteRects);
+    this._writeAbsoluteInto(record);
+    record.lastCompare = compareRects(prevAbs, record.absoluteRects);
+    record.lastCommittedAbsRects.set(record.absoluteRects);
+    record.lastFlushReason = reason;
+    this.tierCounts.l1 += 1;
+    this.metrics.instancesFlushed += 1;
+
+    this._completeLayoutRecord(record, commitCtx, true);
+    this._emitCommit(record, {
+      kind: 'g0',
+      tier: 'G0',
+      reason,
+      kernelSteps: 0,
+      diff: record.lastCompare,
+    });
+  }
+
+  _completeLayoutRecord(record, commitCtx, cleanLayout) {
+    const { startLayoutEpoch, startDirtyEpoch } = commitCtx;
+    const hadNewNonLayoutWrites = record.dirtyEpoch !== startDirtyEpoch;
+    if (record.layoutEpoch === startLayoutEpoch) {
+      if (cleanLayout) {
+        record.dirtyMask &= ~MASK_LAYOUT;
+        record.needsLayoutRetry = false;
+        if (!hadNewNonLayoutWrites) {
+          record.dirtyMask = 0;
+          this.fieldQueue.delete(record.instanceId);
+          this.geomQueue.delete(record.instanceId);
+        }
+      } else {
+        record.needsLayoutRetry = true;
+        this.layoutQueue.delete(record.instanceId);
+      }
+      record.originDirty = false;
+      record.committedOriginX = record.originX;
+      record.committedOriginY = record.originY;
+      this.originQueue.delete(record.instanceId);
+    } else {
+      record.needsLayoutRetry = false;
+      this.layoutQueue.set(record.instanceId, true);
+    }
+
+    if (cleanLayout) record.l3FallbackPending = false;
+    if ((record.dirtyMask & MASK_FIELD) !== 0 && record.dirtyLevel === DIRTY_FIELD) {
+      this.fieldQueue.add(record.instanceId);
+    }
+    if ((record.dirtyMask & MASK_GEOM) !== 0) {
+      this.geomQueue.add(record.instanceId);
+    }
+    if (record.originDirty) this.originQueue.add(record.instanceId);
+    this._syncDirtyLevel(record);
+  }
+
+  _defaultInvalidationOps(record, invalidation) {
     const rootId = record.nodeIds && record.nodeIds.length > 0 ? record.nodeIds[0] : undefined;
     const ops = [];
     if (invalidation === 'viewport') {
@@ -1359,29 +1867,6 @@ export class LayoutScheduler {
       ? { op: OP_INVALIDATE, kind: 0, nodeId: rootId }
       : { op: OP_INVALIDATE, kind: 0 });
     return ops;
-  }
-
-  _commitG0(record, reason, startEpoch = record.dirtyEpoch) {
-    const prevAbs = new Float32Array(record.absoluteRects);
-    record.originDirty = false;
-    record.committedOriginX = record.originX;
-    record.committedOriginY = record.originY;
-    record.dirtyLevel = DIRTY_CLEAN;
-    this._writeAbsoluteInto(record);
-    this._finalizeOrRequeue(record, startEpoch, true);
-    record.lastCommittedAbsRects.set(record.absoluteRects);
-    record.lastFlushReason = reason;
-    this.tierCounts.l1 += 1;
-    this.metrics.instancesFlushed += 1;
-    record.lastCompare = compareRects(prevAbs, record.absoluteRects);
-
-    this._emitCommit(record, {
-      kind: 'g0',
-      tier: 'G0',
-      reason,
-      kernelSteps: 0,
-      diff: record.lastCompare,
-    });
   }
 
   _commitBaselineKeys(record, context) {
@@ -1395,38 +1880,62 @@ export class LayoutScheduler {
     record.committedGeometryVersion = record.geometryVersion;
   }
 
-  _runLocalFull(record, reason, cause, isFallback = true, startEpoch = record.dirtyEpoch, consumedOps = [], consumedInvalidation = null) {
+  _runLocalFull(record, reason, cause, isFallback = true, commitCtx = null) {
+    if (record.pinnedL3) {
+      record.tier = 'L3';
+      record.l3FallbackPending = true;
+      this._notifyL3(record, 'pinned-l3', reason, true);
+      this._completeLayoutRecord(record, commitCtx || layoutCommitContext(record, record.layoutEpoch, record.dirtyEpoch), true);
+      return { ok: true, l3: true };
+    }
+
     if (isFallback) this.metrics.fullFallbacks += 1;
     this.metrics.kernelFullCalls += 1;
     this.metrics.fullCalls += 1;
 
-    const descriptor = this._buildFullDescriptor(record, reason, cause);
-    let response;
+    let descriptor;
+    let response = null;
+    let thrown = null;
     try {
-      response = this.session.sendFull(descriptor);
+      descriptor = this._buildFullDescriptor(record, reason, cause);
+      response = this.sessionAdapter.sendFull(descriptor, {
+        record,
+        reason,
+        cause,
+        scheduler: this,
+        viewport: defaultViewportFromScheduler(this, record),
+      });
     } catch (err) {
-      this.metrics.fullFailures += 1;
-      this._recordL3Fallback(record, cause || 'full-throw');
-      record.pendingDeltaOps = consumedOps.concat(record.pendingDeltaOps);
-      if (record.pendingInvalidation === null) record.pendingInvalidation = consumedInvalidation;
-      record.dirtyLevel = DIRTY_LAYOUT;
-      this.failedRetryIds.add(record.instanceId);
-      throw err;
+      thrown = err;
+      this._accountKernelSteps(null, err);
     }
 
-    this._accountKernelSteps(response, 'full');
-    record.lastResult = response;
+    if (response && !thrown) this._accountKernelSteps(response, null);
+    record.lastResult = response || record.lastResult;
 
-    const statusInfo = normalizeKernelStatus(response);
-    if (statusInfo.status !== 0 || statusInfo.needsFull) {
+    const statusInfo = thrown ? { status: thrown.status || 2, needsFull: false } : normalizeKernelStatus(response);
+    if (thrown || statusInfo.status !== 0 || statusInfo.needsFull) {
       this.metrics.fullFailures += 1;
       record.g0Valid = false;
-      this._recordL3Fallback(record, `full-status-${statusInfo.status}`);
-      record.pendingDeltaOps = consumedOps.concat(record.pendingDeltaOps);
-      if (record.pendingInvalidation === null) record.pendingInvalidation = consumedInvalidation;
-      record.dirtyLevel = DIRTY_LAYOUT;
-      this.failedRetryIds.add(record.instanceId);
+      const failCause = thrown ? `full-throw-${thrown.code || thrown.status || 'error'}` : `full-status-${statusInfo.status}`;
+      const ctx = commitCtx || layoutCommitContext(record, record.layoutEpoch, record.dirtyEpoch);
+      this._enterL3(record, failCause, reason);
+      if (record.layoutEpoch === ctx.startLayoutEpoch) {
+        record.dirtyMask &= ~MASK_LAYOUT;
+        record.needsLayoutRetry = false;
+      }
+      record.pendingDeltaOps = [];
+      record.pendingInvalidation = null;
+      record.originDirty = false;
+      record.committedOriginX = record.originX;
+      record.committedOriginY = record.originY;
+      this.originQueue.delete(record.instanceId);
+      this.layoutQueue.delete(record.instanceId);
       this._writeAbsoluteInto(record);
+      record.lastCommittedAbsRects.set(record.absoluteRects);
+      if ((record.dirtyMask & MASK_FIELD) !== 0) this.fieldQueue.add(record.instanceId);
+      if ((record.dirtyMask & MASK_GEOM) !== 0) this.geomQueue.add(record.instanceId);
+      this._syncDirtyLevel(record);
       return { ok: false, status: statusInfo.status };
     }
 
@@ -1439,48 +1948,126 @@ export class LayoutScheduler {
       rootPx: record.rootPx,
       viewportKey: record.viewportKey !== undefined ? record.viewportKey : this.viewport.key,
     };
-    this._applyKernelBoxes(record, response, context);
-    record.hasLayoutBaseline = true;
-    record.g0Valid = !record.pinnedL3;
-    this._commitBaselineKeys(record, context);
-    record.dirtyLevel = DIRTY_CLEAN;
-    this._finalizeOrRequeue(record, startEpoch, true);
+    const committed = this._applyKernelBoxes(record, response, { kind: 'full' });
     record.lastCommittedAbsRects.set(record.absoluteRects);
     record.lastFlushReason = reason;
 
-    if (record.pinnedL3) {
-      record.tier = 'L3';
-      this.tierCounts.l3 += 1;
-    } else {
-      record.tier = 'L2';
+    if (committed) {
+      record.hasLayoutBaseline = true;
+      record.g0Valid = true;
+      this._commitBaselineKeys(record, context);
       this.metrics.localLayouts += 1;
+      this.metrics.instancesFlushed += 1;
+      record.tier = 'L2';
       this.tierCounts.l2 += 1;
+      record.l3FallbackPending = false;
+    } else {
+      this.metrics.unresolvedLayoutResults += 1;
     }
-    this.metrics.instancesFlushed += 1;
 
+    this._completeLayoutRecord(record, commitCtx || layoutCommitContext(record, record.layoutEpoch, record.dirtyEpoch), committed);
     this._emitCommit(record, {
       kind: 'full',
       tier: record.tier,
       reason,
       cause,
       kernelSteps: 1,
+      appliedBoxes: committed,
     });
-    return { ok: true, status: 0 };
+    return { ok: committed, status: statusInfo.status, committed };
+  }
+
+  _enterL3(record, cause, reason) {
+    record.lastL3Reason = cause;
+    record.l3FallbackPending = true;
+    record.tier = 'L3';
+    record.fallbackCount += 1;
+    this.metrics.l3Escalations += 1;
+    this.tierCounts.l2ToL3 += 1;
+
+    if (!record.pinnedL3) {
+      const now = Number(this.clock());
+      record.l3Timestamps.push(now);
+      const cutoff = now - this.l3WindowMs;
+      while (record.l3Timestamps.length > 0 && record.l3Timestamps[0] < cutoff) {
+        record.l3Timestamps.shift();
+      }
+      if (record.l3Timestamps.length > this.l3MaxFallbacks) {
+        this.tripCircuit(record.instanceId, cause);
+      }
+    }
+
+    this._notifyL3(record, cause, reason, record.pinnedL3);
+  }
+
+  _notifyL3(record, cause, reason, forceNotify = false) {
+    if (!forceNotify && record._l3NotifiedForReason === `${cause}|${record.fallbackCount}`) return;
+    record._l3NotifiedForReason = `${cause}|${record.fallbackCount}`;
+    const handler = record.l3Handler || this.l3Handler;
+    this.metrics.l3HandlerCalls += 1;
+    record.l3Reasons.push(cause);
+    if (handler) {
+      try {
+        handler(record, reason, cause);
+      } catch {}
+    }
+    if (this.onL3Fallback) {
+      try {
+        this.onL3Fallback(record, cause, reason);
+      } catch {}
+    }
+  }
+
+  tripCircuit(instanceId, cause = 'manual') {
+    const record = this._requireInstance(instanceId);
+    if (!record.pinnedL3) {
+      record.pinnedL3 = true;
+      record.tier = 'L3';
+      record.l3FallbackPending = true;
+      this.metrics.circuitOpened += 1;
+      this.tierCounts.l3Entries += 1;
+      this.circuits.set(instanceId, { openedAt: Number(this.clock()), cause });
+    }
+    return record.pinnedL3;
+  }
+
+  unpinInstance(instanceId) {
+    const record = this._requireInstance(instanceId);
+    if (!record.pinnedL3) return false;
+    record.pinnedL3 = false;
+    record.l3Timestamps = [];
+    record.tier = 'L1';
+    record.g0Valid = false;
+    record.dirtyMask = MASK_LAYOUT;
+    record.dirtyLevel = DIRTY_LAYOUT;
+    record.l3FallbackPending = false;
+    this.layoutQueue.set(record.instanceId, true);
+    this.circuits.delete(instanceId);
+    return true;
   }
 
   _buildFullDescriptor(record, reason, cause) {
-    if (record.fullDescriptor !== undefined) {
-      return typeof record.fullDescriptor === 'function'
-        ? record.fullDescriptor(record, { reason, cause, viewport: this.viewport, scheduler: this })
-        : record.fullDescriptor;
-    }
+    const base = record.fullDescriptor !== undefined
+      ? record.fullDescriptor
+      : (record.fullPayload !== undefined ? record.fullPayload : record.treeDescriptor);
+
+    if (typeof base === 'function') return base(record, { reason, cause, viewport: this.viewport, scheduler: this });
+
     const buildFn = record.buildFullFn || this.buildFullFn;
-    if (buildFn) return buildFn(record, { reason, cause, viewport: this.viewport, scheduler: this });
-    if (record.treeDescriptor !== null && record.treeDescriptor !== undefined) {
-      if (!isPlainObject(record.treeDescriptor) || record.treeDescriptor.instanceId !== undefined) {
-        return record.treeDescriptor;
+    if (buildFn) return buildFn(record, { reason, cause, viewport: this.viewport, scheduler: this, base });
+
+    if (base !== undefined && base !== null) {
+      if (!isPlainObject(base)) return base;
+      if (this.sessionMode === 'm22') {
+        const out = Object.assign({}, base);
+        if (record.treeKey && !out.treeKey) out.treeKey = record.treeKey;
+        if (!out.viewport || !out.viewport.dpr) {
+          const vp = defaultViewportFromScheduler(this, record);
+          out.viewport = out.viewport ? Object.assign({}, out.viewport, { dpr: out.viewport.dpr || vp.dpr }) : vp;
+        }
+        return out;
       }
-      return Object.assign({}, record.treeDescriptor, {
+      return Object.assign({}, base, {
         instanceId: record.instanceId,
         templateId: record.templateId,
         scope: 'component',
@@ -1488,96 +2075,182 @@ export class LayoutScheduler {
         cause,
       });
     }
+
+    const vp = defaultViewportFromScheduler(this, record);
     return {
       instanceId: record.instanceId,
       templateId: record.templateId,
-      treeKey: record.treeKey !== undefined ? record.treeKey : `audit-ir:${String(record.instanceId)}`,
+      treeKey: record.treeKey !== undefined ? record.treeKey : (this.sessionMode === 'm22' ? undefined : `audit-ir:${String(record.instanceId)}`),
       scope: 'component',
       kind: 'full',
       reason,
       cause,
-      viewport: { width: this.viewport.width, height: this.viewport.height, dpr: this.viewport.dpr },
+      viewport: vp,
       rootPx: record.rootPx,
       metricsRev: record.metricsRev,
     };
   }
 
-  _applyKernelBoxes(record, response) {
+  _applyKernelBoxes(record, response, info = {}) {
     const prevAbs = new Float32Array(record.absoluteRects);
-    const extracted = extractBoxesFromResponse(response);
-    if (!extracted || extracted.boxCount <= 0) {
-      this._writeAbsoluteInto(record);
-      record.lastCompare = compareRects(prevAbs, record.absoluteRects);
-      return;
+    const kind = info.kind || 'delta';
+
+    const soa = (response && response.boxesSoA) || (response && response.soa) || (this.sessionAdapter.soa || (this.session && this.session.soa));
+    let entriesResult = null;
+
+    const responseHasDirectBoxes = Boolean(
+      response && (response.boxesSoA !== undefined || response.relativeRects !== undefined || response.rects !== undefined || response.boxes !== undefined),
+    );
+
+    if (responseHasDirectBoxes) {
+      entriesResult = extractResponseEntries(response);
+    } else if (soa && soa.boxRect) {
+      const fullSnapshot = kind === 'full'
+        || response.fullSnapshot === true
+        || response.healed === true
+        || (soa.fullSnapshot === true && kind === 'full')
+        || ((response.flags || 0) & OUT_FLAG_FULL_SNAPSHOT) !== 0;
+      let soaEntries = collectSoaEntries(soa, { onlyDirty: !fullSnapshot });
+      if ((!soaEntries || soaEntries.length === 0) && !fullSnapshot && record.nodeIds && record.nodeIds.length > 0) {
+        const fallbackEntries = collectSoaEntries(soa, { onlyDirty: false }) || [];
+        const wanted = new Set(record.nodeIds);
+        soaEntries = fallbackEntries.filter((e) => wanted.has(e.id));
+      }
+      if (soaEntries && soaEntries.length > 0) {
+        entriesResult = {
+          entries: soaEntries.map((e) => ({ id: e.id, rect: [e.x, e.y, e.w, e.h] })),
+          fullSnapshot,
+          hasBoxes: true,
+          totalFrameBoxes: soaEntries.length,
+        };
+      } else {
+        entriesResult = { entries: [], fullSnapshot, hasBoxes: false, totalFrameBoxes: 0 };
+      }
     }
 
-    const eff = this._computeEffectiveOrigin(record);
-    const isAbsolute = extracted.explicitRelative === true
-      ? false
-      : (extracted.explicitAbsolute === true || record.boxesAreAbsolute === true);
+    if (!entriesResult || !entriesResult.hasBoxes || entriesResult.entries.length === 0) {
+      return false;
+    }
 
-    let nextRelative;
-    if (isAbsolute) {
-      nextRelative = new Float32Array(extracted.boxCount * 4);
-      for (let i = 0; i < extracted.boxCount; i += 1) {
-        nextRelative[i * 4] = Math.fround(extracted.flat[i * 4] - eff.x);
-        nextRelative[i * 4 + 1] = Math.fround(extracted.flat[i * 4 + 1] - eff.y);
-        nextRelative[i * 4 + 2] = extracted.flat[i * 4 + 2];
-        nextRelative[i * 4 + 3] = extracted.flat[i * 4 + 3];
+    const boxCoordSpace = (response && response.boxCoordSpace)
+      || (response && response.absolute === true ? BOX_COORD_SCREEN_ABSOLUTE : null)
+      || (response && response.boxesSoA && response.boxesSoA.boxCoordSpace)
+      || record.boxCoordSpace
+      || this.defaultBoxCoordSpace;
+    const isScreenAbsolute = boxCoordSpace === BOX_COORD_SCREEN_ABSOLUTE || boxCoordSpace === 'screen-absolute' || boxCoordSpace === 'absolute';
+    const eff = this._computeEffectiveOrigin(record);
+
+    const normalizeRectToRelative = (r) => {
+      if (!isScreenAbsolute) return [r[0], r[1], r[2], r[3]];
+      return [Math.fround(r[0] - eff.x), Math.fround(r[1] - eff.y), r[2], r[3]];
+    };
+
+    const isFullSnapshot = entriesResult.fullSnapshot === true || kind === 'full';
+
+    const byId = new Map();
+    let hasIds = true;
+    for (let i = 0; i < entriesResult.entries.length; i += 1) {
+      const e = entriesResult.entries[i];
+      if (e.id === undefined || e.id === null) hasIds = false;
+      else byId.set(e.id, e);
+    }
+
+    if (isFullSnapshot || record.relativeRects.length === 0) {
+      if (record.nodeIds && record.nodeIds.length > 0 && hasIds) {
+        const ordered = [];
+        for (const id of record.nodeIds) {
+          const e = byId.get(id);
+          if (e) ordered.push(normalizeRectToRelative(e.rect));
+        }
+        if (ordered.length === 0) return false;
+        while (ordered.length < record.relativeRects.length >>> 2) ordered.push([0, 0, 0, 0]);
+        record.relativeRects = new Float32Array(ordered.flat());
+      } else {
+        const flat = new Float32Array(entriesResult.entries.length * 4);
+        for (let i = 0; i < entriesResult.entries.length; i += 1) {
+          const r = normalizeRectToRelative(entriesResult.entries[i].rect);
+          flat[i * 4] = r[0];
+          flat[i * 4 + 1] = r[1];
+          flat[i * 4 + 2] = r[2];
+          flat[i * 4 + 3] = r[3];
+        }
+        record.relativeRects = flat;
+        if (!record.nodeIds && hasIds) {
+          record.nodeIds = entriesResult.entries.map((e) => e.id);
+        }
       }
     } else {
-      nextRelative = new Float32Array(extracted.boxCount * 4);
-      for (let i = 0; i < nextRelative.length; i += 1) nextRelative[i] = extracted.flat[i];
-    }
+      const next = new Float32Array(record.relativeRects);
+      let applied = 0;
 
-    if (extracted.nodeIds && record.nodeIds && record.nodeIds.length > 0) {
-      nextRelative = this._remapByNodeIds(extracted, record, isAbsolute, eff);
-    }
-
-    if (record.localRectIndex > 0 && record.relativeRects.length > nextRelative.length) {
-      const merged = new Float32Array(record.relativeRects);
-      for (let i = 0; i < nextRelative.length && record.localRectIndex * 4 + i < merged.length; i += 1) {
-        merged[record.localRectIndex * 4 + i] = nextRelative[i];
+      if (record.nodeIds && record.nodeIds.length > 0 && hasIds) {
+        for (let localIdx = 0; localIdx < record.nodeIds.length; localIdx += 1) {
+          const e = byId.get(record.nodeIds[localIdx]);
+          if (!e) continue;
+          if (localIdx * 4 + 3 >= next.length) continue;
+          const r = normalizeRectToRelative(e.rect);
+          next[localIdx * 4] = r[0];
+          next[localIdx * 4 + 1] = r[1];
+          next[localIdx * 4 + 2] = r[2];
+          next[localIdx * 4 + 3] = r[3];
+          applied += 1;
+        }
+        if (applied === 0) {
+          for (let i = 0; i < entriesResult.entries.length && i * 4 + 3 < next.length; i += 1) {
+            const r = normalizeRectToRelative(entriesResult.entries[i].rect);
+            next[i * 4] = r[0];
+            next[i * 4 + 1] = r[1];
+            next[i * 4 + 2] = r[2];
+            next[i * 4 + 3] = r[3];
+            applied += 1;
+          }
+        }
+      } else if (entriesResult.entries.length === (next.length >>> 2)) {
+        for (let i = 0; i < entriesResult.entries.length; i += 1) {
+          const r = normalizeRectToRelative(entriesResult.entries[i].rect);
+          next[i * 4] = r[0];
+          next[i * 4 + 1] = r[1];
+          next[i * 4 + 2] = r[2];
+          next[i * 4 + 3] = r[3];
+          applied += 1;
+        }
+      } else {
+        for (let i = 0; i < entriesResult.entries.length && i * 4 + 3 < next.length; i += 1) {
+          const r = normalizeRectToRelative(entriesResult.entries[i].rect);
+          next[i * 4] = r[0];
+          next[i * 4 + 1] = r[1];
+          next[i * 4 + 2] = r[2];
+          next[i * 4 + 3] = r[3];
+          applied += 1;
+        }
       }
-      nextRelative = merged;
+
+      if (applied === 0) return false;
+      record.relativeRects = next;
     }
 
-    record.relativeRects = nextRelative;
     this._writeAbsoluteInto(record);
-    record.lastCompare = compareRects(prevAbs, record.absoluteRects);
+    record.lastCompare = compareAbsRectLists(prevAbs, record.absoluteRects);
+    return true;
   }
 
-  _remapByNodeIds(extracted, record, isAbsolute, eff) {
-    const byId = new Map();
-    for (let i = 0; i < extracted.boxCount; i += 1) {
-      const id = extracted.nodeIds[i];
-      if (id !== undefined) byId.set(id, i);
-    }
-    const out = new Float32Array(record.relativeRects);
-    out.set(record.relativeRects);
-    for (let localIdx = 0; localIdx < record.nodeIds.length && localIdx * 4 + 3 < out.length; localIdx += 1) {
-      const src = byId.get(record.nodeIds[localIdx]);
-      if (src === undefined) continue;
-      const r = src * 4;
-      out[localIdx * 4] = isAbsolute ? Math.fround(extracted.flat[r] - eff.x) : extracted.flat[r];
-      out[localIdx * 4 + 1] = isAbsolute ? Math.fround(extracted.flat[r + 1] - eff.y) : extracted.flat[r + 1];
-      out[localIdx * 4 + 2] = extracted.flat[r + 2];
-      out[localIdx * 4 + 3] = extracted.flat[r + 3];
-    }
-    return out;
-  }
 
-  _accountKernelSteps(response) {
-    let steps = response && typeof response.kernelSteps === 'number' ? response.kernelSteps : 1;
-    if (response && typeof response.kernelCalls === 'number' && response.kernelSteps === undefined) steps = response.kernelCalls;
+  _accountKernelSteps(response, error) {
+    let steps = this.sessionAdapter.countSteps(response, error);
 
-    const sessionCount = this.session.kernelStepCount;
-    if (typeof sessionCount === 'number' && Number.isFinite(sessionCount)) {
-      if (this._lastSessionKernelStepCount !== undefined) {
-        const diff = sessionCount - this._lastSessionKernelStepCount;
-        if (diff >= 0) steps = diff;
+    if (this.sessionMode !== 'm22' && (!this.sessionAdapter || this.sessionAdapter.mode === 'simple')) {
+      const sessionCount = this.session.kernelStepCount;
+      if (typeof sessionCount === 'number' && Number.isFinite(sessionCount)) {
+        if (this._lastSessionKernelStepCount !== undefined) {
+          const diff = sessionCount - this._lastSessionKernelStepCount;
+          if (diff >= 0) steps = diff;
+        } else {
+          steps = 1;
+        }
+        this._lastSessionKernelStepCount = sessionCount;
+      } else if (error) {
+        steps = 0;
       }
-      this._lastSessionKernelStepCount = sessionCount;
     }
 
     this.metrics.kernelSteps += steps;
@@ -1598,56 +2271,26 @@ export class LayoutScheduler {
     if (this.geometryStore && typeof this.geometryStore.onCommit === 'function') {
       this.geometryStore.onCommit(event, record);
     }
+    if ((record.dirtyMask & MASK_FIELD) !== 0) this.fieldQueue.add(record.instanceId);
+    if ((record.dirtyMask & MASK_GEOM) !== 0) this.geomQueue.add(record.instanceId);
+    this._syncDirtyLevel(record);
   }
 
-  _recordL3Fallback(record, cause) {
-    record.fallbackCount += 1;
-    record.lastL3Reason = cause;
-    this.metrics.l3Escalations += 1;
-    if (record.pinnedL3) return;
-
-    const now = Number(this.clock());
-    record.l3Timestamps.push(now);
-    const cutoff = now - this.l3WindowMs;
-    while (record.l3Timestamps.length > 0 && record.l3Timestamps[0] < cutoff) {
-      record.l3Timestamps.shift();
-    }
-    if (record.l3Timestamps.length > this.l3MaxFallbacks) {
-      this.tripCircuit(record.instanceId, cause);
-    }
-  }
-
-  tripCircuit(instanceId, cause = 'manual') {
-    const record = this._requireInstance(instanceId);
-    if (!record.pinnedL3) {
-      record.pinnedL3 = true;
-      record.tier = 'L3';
-      this.metrics.circuitOpened += 1;
-      this.tierCounts.l2ToL3 += 1;
-      this.tierCounts.l3Entries += 1;
-      this.circuits.set(instanceId, { openedAt: Number(this.clock()), cause });
-    }
-    return record.pinnedL3;
-  }
-
-  unpinInstance(instanceId) {
-    const record = this._requireInstance(instanceId);
-    if (!record.pinnedL3) return false;
-    record.pinnedL3 = false;
-    record.l3Timestamps = [];
-    record.tier = 'L1';
-    record.g0Valid = false;
-    record.dirtyLevel = DIRTY_LAYOUT;
-    this.layoutQueue.set(record.instanceId, true);
-    this.circuits.delete(instanceId);
-    return true;
+  _notifyL3Safe(record, cause, reason) {
+    this._notifyL3(record, cause, reason, true);
   }
 
   _geometryFlushCheck(record) {
-    if (record.dirtyLevel >= DIRTY_GEOM) return 'dirty-geom-or-layout';
+    if (record.dirtyLevel >= DIRTY_GEOM && !record.needsLayoutRetry && !record.l3FallbackPending) return 'dirty-geom-or-layout';
     if (record.originDirty) return 'uncommitted-origin';
     if (this._hasUncommittedOriginChain(record, false)) return 'uncommitted-ancestor-origin';
-    if (this._hasDirtyChainAtLeast(record, DIRTY_GEOM, false)) return 'ancestor-dirty';
+    if (this._hasDirtyChainAtLeast(record, DIRTY_GEOM, false)) {
+      let p = record.parentInstanceId != null ? this.records.get(record.parentInstanceId) : null;
+      while (p) {
+        if (p.dirtyLevel >= DIRTY_GEOM && !p.needsLayoutRetry && !p.l3FallbackPending) return 'ancestor-dirty';
+        p = p.parentInstanceId != null ? this.records.get(p.parentInstanceId) : null;
+      }
+    }
     return null;
   }
 
@@ -1671,7 +2314,7 @@ export class LayoutScheduler {
     if (reasonKey.indexOf('origin') !== -1) this.metrics.uncommittedOriginReads += 1;
     if (reasonKey === 'ancestor-dirty') this.metrics.ancestorDirtyReads += 1;
 
-    this.flush('geometry-read');
+    this.flush('geometry-read', { deferErrorsToEnd: true, tolerateOtherErrorsForId: record.instanceId });
     return this._requireInstance(instanceId);
   }
 
@@ -1685,11 +2328,12 @@ export class LayoutScheduler {
     if (!Number.isInteger(index) || index < 0) {
       throw new RangeError(`getRect: localRectIndex must be a non-negative integer, got ${String(localRectIndex)}`);
     }
+    const current = this._requireInstance(instanceId);
+    if (index * 4 + 3 >= current.absoluteRects.length) {
+      throw new RangeError(`getRect: localRectIndex ${index} out of range for instance ${String(instanceId)} (${current.absoluteRects.length >>> 2} rects)`);
+    }
     const record = this._ensureGeometryReady(instanceId, 'getRect');
     const offset = index * 4;
-    if (offset + 3 >= record.absoluteRects.length) {
-      throw new RangeError(`getRect: localRectIndex ${index} out of range for instance ${String(instanceId)} (${record.absoluteRects.length >>> 2} rects)`);
-    }
     return makeRect(
       record.absoluteRects[offset],
       record.absoluteRects[offset + 1],
@@ -1704,11 +2348,14 @@ export class LayoutScheduler {
       instanceId = arg.instanceId;
       if (arg.localRectIndex !== undefined && localRectIndex === undefined) localRectIndex = arg.localRectIndex;
     }
-    const record = this._ensureGeometryReady(instanceId, 'clientRect');
+    const current = this._requireInstance(instanceId);
     if (localRectIndex !== undefined) {
-      if (!Number.isInteger(localRectIndex) || localRectIndex < 0 || localRectIndex * 4 + 3 >= record.absoluteRects.length) {
+      if (!Number.isInteger(localRectIndex) || localRectIndex < 0 || localRectIndex * 4 + 3 >= current.absoluteRects.length) {
         throw new RangeError(`clientRect: localRectIndex ${localRectIndex} out of range`);
       }
+    }
+    const record = this._ensureGeometryReady(instanceId, 'clientRect');
+    if (localRectIndex !== undefined) {
       const o = localRectIndex * 4;
       return makeRect(record.absoluteRects[o], record.absoluteRects[o + 1], record.absoluteRects[o + 2], record.absoluteRects[o + 3]);
     }
@@ -1754,16 +2401,17 @@ export class LayoutScheduler {
   }
 
   getRelativeRect(instanceId, localRectIndex = 0) {
-    const record = this._ensureGeometryReady(instanceId, 'getRelativeRect');
-    const offset = localRectIndex * 4;
-    if (offset + 3 >= record.relativeRects.length) {
+    const record = this._requireInstance(instanceId);
+    if (!Number.isInteger(localRectIndex) || localRectIndex < 0 || localRectIndex * 4 + 3 >= record.relativeRects.length) {
       throw new RangeError(`getRelativeRect: localRectIndex ${localRectIndex} out of range`);
     }
+    const ready = this._ensureGeometryReady(instanceId, 'getRelativeRect');
+    const offset = localRectIndex * 4;
     return makeRect(
-      record.relativeRects[offset],
-      record.relativeRects[offset + 1],
-      record.relativeRects[offset + 2],
-      record.relativeRects[offset + 3],
+      ready.relativeRects[offset],
+      ready.relativeRects[offset + 1],
+      ready.relativeRects[offset + 2],
+      ready.relativeRects[offset + 3],
     );
   }
 
@@ -1790,45 +2438,32 @@ export class LayoutScheduler {
         layout: this.layoutQueue.size,
         origin: this.originQueue.size,
         field: this.fieldQueue.size,
+        geom: this.geomQueue.size,
       },
     });
   }
 
   resetMetrics() {
-    this.metrics.kernelSteps = 0;
-    this.metrics.kernelDeltaCalls = 0;
-    this.metrics.kernelFullCalls = 0;
-    this.metrics.deltaBatches = 0;
-    this.metrics.fullFallbacks = 0;
-    this.metrics.fullCalls = 0;
-    this.metrics.fieldOnlySkips = 0;
-    this.metrics.geomOnlySkips = 0;
-    this.metrics.originOnlyFlushes = 0;
-    this.metrics.g0Hits = 0;
-    this.metrics.g0Misses = 0;
-    this.metrics.localLayouts = 0;
-    this.metrics.instancesFlushed = 0;
-    this.metrics.syncFlushCount = 0;
-    this.metrics.syncFlushReason = 0;
-    this.metrics.lastSyncFlushReason = null;
-    this.metrics.lastSyncFlushApi = null;
-    this.metrics.syncFlushReasonCounts = Object.create(null);
-    this.metrics.syncFlushReasonByCaller = Object.create(null);
-    this.metrics.dedupedMarks = 0;
-    this.metrics.reentrantFlushSkips = 0;
-    this.metrics.marksDuringFlush = 0;
-    this.metrics.flushLoopLimitHits = 0;
-    this.metrics.loopLimitHits = 0;
-    this.metrics.needsFullFallbacks = 0;
-    this.metrics.fullFailures = 0;
-    this.metrics.l3Escalations = 0;
-    this.metrics.circuitOpened = 0;
-    this.metrics.buildDeltaCalls = 0;
-    this.metrics.coalescedWrites = 0;
-    this.metrics.uncommittedOriginReads = 0;
-    this.metrics.ancestorDirtyReads = 0;
+    this.metrics = this._createInitialMetrics();
+    this.flushCount = 0;
+    this.flushCalls = 0;
+    for (const key of Object.keys(this.tierCounts)) this.tierCounts[key] = 0;
     this._lastSessionKernelStepCount = typeof this.session.kernelStepCount === 'number' ? this.session.kernelStepCount : undefined;
   }
+}
+
+function compareAbsRectLists(prevAbs, nextAbs) {
+  if (prevAbs.length === nextAbs.length) return compareRects(prevAbs, nextAbs);
+  const len = Math.max(prevAbs.length, nextAbs.length);
+  const a = new Float32Array(len);
+  const b = new Float32Array(len);
+  a.set(prevAbs.subarray(0, Math.min(prevAbs.length, len)));
+  b.set(nextAbs.subarray(0, Math.min(nextAbs.length, len)));
+  return compareRects(a, b);
+}
+
+function layoutCommitContext(record, startLayoutEpoch, startDirtyEpoch) {
+  return { startLayoutEpoch, startDirtyEpoch };
 }
 
 export function createLayoutScheduler(deps) {

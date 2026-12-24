@@ -25,13 +25,13 @@ function makeSession(overrides = {}) {
       state.fullCalls.push(treeDescriptor);
       state.kernelStepCount += 1;
       if (state.onFull) return state.onFull(treeDescriptor);
-      return { status: 0 };
+      return { status: 0, boxesSoA: [0, 0, 10, 10, 10, 50, 60, 20] };
     },
     sendDelta(ops) {
       state.deltaCalls.push(ops);
       state.kernelStepCount += 1;
       if (state.onDelta) return state.onDelta(ops);
-      return { status: 0 };
+      return { status: 0, boxesSoA: [0, 0, 10, 10, 10, 50, 60, 20] };
     },
   };
 }
@@ -113,7 +113,7 @@ test('同实例同时有未提交 origin 与 LAYOUT 脏时读 getRect：先同�
   assert.deepEqual(scheduler.getRect('both'), { x: 45, y: 58, w: 80, h: 30 });
 });
 
-test('局部 Full 失败后同次 flush 不风暴重试，下一次显式 flush 成功自愈并清脏', () => {
+test('局部 Full 失败后进入 L3 待接管态：纯 getRect 不触发 Full 重试风暴，显式新写入重试可恢复', () => {
   let failNext = true;
   const session = makeSession();
   session.state.onFull = () => {
@@ -121,8 +121,12 @@ test('局部 Full 失败后同次 flush 不风暴重试，下一次显式 flush 
     return { status: 0, relative: true, boxesSoA: [7, 9, 60, 30] };
   };
   session.state.onDelta = () => ({ status: 1 });
+  const l3Events = [];
 
-  const scheduler = new LayoutScheduler({ session });
+  const scheduler = new LayoutScheduler({
+    session,
+    l3Handler: (record, reason) => l3Events.push({ id: record.instanceId, reason }),
+  });
   scheduler.registerInstance({
     instanceId: 'f',
     relativeRects: [0, 0, 50, 20],
@@ -140,11 +144,22 @@ test('局部 Full 失败后同次 flush 不风暴重试，下一次显式 flush 
   scheduler.flush('first-attempt');
   assert.equal(session.state.deltaCalls.length, 1);
   assert.equal(session.state.fullCalls.length, 1, '第一次 flush 只做 1 次 Delta + 1 次自愈 Full');
-  assert.equal(scheduler.getInstance('f').dirtyLevel, DIRTY_LAYOUT, '自愈失败后保留 LAYOUT 脏供后续显式重试');
+  assert.equal(scheduler.getInstance('f').tier, 'L3');
+  assert.equal(l3Events.length, 1, '进入 L3 待接管态通知一次 l3Handler');
+
+  const fullCountAfterFail = session.state.fullCalls.length;
+  const deltaCountAfterFail = session.state.deltaCalls.length;
+  for (let i = 0; i < 10; i += 1) {
+    assert.deepEqual(scheduler.getRect('f'), { x: 100, y: 100, w: 50, h: 20 }, '返回最后已提交成功的盒');
+  }
+  assert.equal(session.state.fullCalls.length, fullCountAfterFail, '连续 10 次几何读 0 次额外 sendFull');
+  assert.equal(session.state.deltaCalls.length, deltaCountAfterFail, '连续 10 次几何读 0 次额外 sendDelta');
+  assert.equal(scheduler.getInstance('f').pinnedL3, false, '纯读不会把熔断打爆');
 
   failNext = false;
-  scheduler.flush('retry-next-task');
-  assert.equal(session.state.fullCalls.length, 2);
+  scheduler.markLayout('f', [{ op: 0x05, nodeId: 1, styleId: 3 }]);
+  scheduler.flush('explicit-retry');
+  assert.equal(session.state.fullCalls.length, fullCountAfterFail + 1);
   assert.deepEqual(scheduler.getRect('f'), { x: 107, y: 109, w: 60, h: 30 });
   assert.equal(scheduler.getInstance('f').dirtyLevel, DIRTY_CLEAN);
   assert.equal(scheduler.getMetricsSnapshot().pendingCounts.layout, 0);
@@ -230,10 +245,14 @@ test('自定义 canUseG0 注入与实例级 buildDeltaFn 覆盖构造器级 buil
     buildDeltaFn: () => [{ op: 0x08, kind: 7 }],
   });
 
-  scheduler.markStyleChange('custom', { kind: 'layout', cbW: 60 });
+  scheduler.markStyleChange('custom', { kind: 'layout', geometryUnchanged: true });
   scheduler.flush();
-  assert.equal(g0GuardCalls, 1);
-  assert.deepEqual(session.state.deltaCalls[0], [{ op: 0x08, kind: 7 }]);
+  assert.equal(g0GuardCalls, 1, '显式声明纯平移（geometryUnchanged:true）时调用 canUseG0 守卫');
+  assert.equal(session.state.deltaCalls.length, 0, 'canUseG0 命中走 G0 平移不发 Delta');
+
+  scheduler.markStyleChange('custom', { kind: 'layout', cbW: 60, ops: [{ op: 0x08, kind: 0 }] });
+  scheduler.flush();
+  assert.deepEqual(session.state.deltaCalls[0], [{ op: 0x08, kind: 7 }], 'G0 miss（cbW 变）时实例级 buildDeltaFn 覆盖构造器级');
 });
 
 test('DIRTY_LEVEL 常量与任务单约定数值一致（0 干净 / 1 FIELD / 2 GEOM / 3 LAYOUT）', () => {
