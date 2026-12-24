@@ -19,6 +19,12 @@
 //   (`offsetWidth`, `getBoundingClientRect`), `focus`/`blur`, synchronous event
 //   dispatch, or DOM queries. This module flushes pending net writes at every explicit
 //   barrier and supports synchronous visibility by flushing on demand.
+// - Plain text / empty-string innerHTML writes short-circuit before skeleton lookup,
+//   HTML parsing and reconcile (05 §8.2): `emptyClear` is strictly `=== ''` (whitespace
+//   such as `'   '` stays a Text node, matching Chrome), `textOnly` is a string with
+//   no `<` and no `&` (unless `callOptions.trustedPlainText === true` declares `&` already
+//   decoded; `\r` is normalized to `\n` per HTML input stream rules). Non-short-circuit
+//   structured writes keep `kind: 'reconcile'` and `shortCircuited: false` in results.
 
 import {
   setAttributeGuarded,
@@ -101,13 +107,41 @@ export function describeInnerHTMLInput(input, slotDataArg, callOptions = {}) {
     return { skeleton: input.skeleton, slotData: input.slots, slotValues: input.slots, mode: callOptions.mode ?? 0 };
   }
 
-  return {
-    skeleton: String(input == null ? '' : input),
+  const stringValue = String(input == null ? '' : input);
+  const fast = classifyPlainStringFastPath(input, stringValue, callOptions);
+  const base = {
+    skeleton: stringValue,
     slotData: slotDataArg !== undefined ? slotDataArg : (callOptions.slotData !== undefined ? callOptions.slotData : {}),
     slotValues: callOptions.slotValues,
     mode: callOptions.mode ?? 0,
     pureStaticString: true,
+    kind: fast.kind,
+    handled: fast.handled,
+    shortCircuited: fast.handled,
+    text: fast.text,
+    value: fast.text,
   };
+  if (fast.handled) return base;
+  return { ...base, kind: 'markup', handled: false, shortCircuited: false, reason: fast.reason };
+}
+
+function classifyPlainStringFastPath(input, stringValue, callOptions = {}) {
+  if (typeof input !== 'string') {
+    return { kind: 'markup', handled: false, text: stringValue, reason: 'non-string-input' };
+  }
+  const mode = normalizeMode(callOptions.mode);
+  if (mode !== 0) return { kind: 'markup', handled: false, text: stringValue, reason: 'non-innerHTML-mode' };
+  if (stringValue === '') {
+    return { kind: 'emptyClear', handled: true, text: '', reason: null };
+  }
+  if (stringValue.indexOf('<') !== -1) {
+    return { kind: 'markup', handled: false, text: stringValue, reason: 'contains-lt' };
+  }
+  if (callOptions.trustedPlainText !== true && stringValue.indexOf('&') !== -1) {
+    return { kind: 'markup', handled: false, text: stringValue, reason: 'contains-amp' };
+  }
+  const text = stringValue.indexOf('\r') !== -1 ? stringValue.replace(/\r\n?/g, '\n') : stringValue;
+  return { kind: 'textOnly', handled: true, text, reason: null };
 }
 
 function skeletonFingerprintOf(desc, options) {
@@ -1590,6 +1624,401 @@ function makeMissResult(reason, extra) {
   return out;
 }
 
+function isTextNodeLike(node) {
+  if (!node || typeof node !== 'object') return false;
+  return node.nodeType === 3 || node.tagName === '#TEXT' || node.tagName === '#text';
+}
+
+function textValueOfNode(node) {
+  if (!node) return '';
+  if (typeof node._text === 'string') return node._text;
+  if (isTextNodeLike(node)) {
+    if (typeof node.data === 'string') return node.data;
+    if (typeof node.nodeValue === 'string') return node.nodeValue;
+  }
+  return typeof node.textContent === 'string' ? node.textContent : '';
+}
+
+function writeTextValueOnNode(node, value) {
+  if (!node || typeof node !== 'object') return false;
+  const before = textValueOfNode(node);
+  if (before === value) return false;
+  if ('_text' in node || node.tagName === '#TEXT') node._text = value;
+  if (isTextNodeLike(node) && typeof node.data === 'string') {
+    node.data = value;
+  } else if (isTextNodeLike(node) && 'nodeValue' in node && typeof node.nodeValue === 'string') {
+    try { node.nodeValue = value; } catch { /* read-only nodeValue on host object */ }
+  } else if (!('_text' in node) && isTextNodeLike(node)) {
+    node.textContent = value;
+  }
+  return true;
+}
+
+function clearNodeParentRef(child) {
+  if (!child || typeof child !== 'object') return;
+  try { child.parentElement = null; } catch { /* getter-only on native DOM */ }
+  try { child.parentNode = null; } catch { /* getter-only on native DOM */ }
+}
+
+function detachChildFromHost(element, child) {
+  if (!element || !child) return false;
+  if (Array.isArray(element._children)) {
+    const idx = element._children.indexOf(child);
+    if (idx !== -1) element._children.splice(idx, 1);
+    clearNodeParentRef(child);
+    return true;
+  }
+  if (typeof element.removeChild === 'function') {
+    try { element.removeChild(child); return true; } catch { /* ignore */ }
+  }
+  return false;
+}
+
+function createFastPathTextNode(element, text, adapter, callOpts, opts) {
+  const createTextNode = callOpts.createTextNode || opts.createTextNode
+    || (adapter && adapter.createTextNode);
+  let node = null;
+  if (typeof createTextNode === 'function') {
+    node = createTextNode.call(adapter || null, text);
+  } else {
+    const factory = callOpts.nodeFactory || opts.nodeFactory
+      || (adapter && (adapter.nodeFactory || adapter.factory));
+    if (typeof factory === 'function') {
+      node = factory({ tag: '#text', tagName: '#TEXT', type: 'text', nodeType: 3, text });
+    } else {
+      const UINodeClass = callOpts.UINodeClass || opts.UINodeClass
+        || (adapter && adapter.UINodeClass)
+        || (element && element.constructor && element.constructor.name === 'UINode' ? element.constructor : null);
+      if (typeof UINodeClass === 'function') {
+        node = new UINodeClass('#text');
+        if (node) writeTextValueOnNode(node, text);
+      } else {
+        const doc = (adapter && adapter.document) || callOpts.document || (element && element.ownerDocument);
+        if (doc && typeof doc.createTextNode === 'function') {
+          node = doc.createTextNode(text);
+        } else {
+          node = makeGenericRealNode({ type: 'text', text });
+        }
+      }
+    }
+  }
+  if (!node || typeof node !== 'object') node = makeGenericRealNode({ type: 'text', text });
+  if (isTextNodeLike(node)) writeTextValueOnNode(node, text);
+  if (element && element._ownerDocument && !node._ownerDocument) node._ownerDocument = element._ownerDocument;
+  return node;
+}
+
+function linkFastPathChild(element, child) {
+  if (Array.isArray(element._children)) {
+    linkChildDirect(element, child);
+    return true;
+  }
+  if (typeof element.appendChild === 'function') {
+    element.appendChild(child);
+    return true;
+  }
+  return false;
+}
+
+function pickFirstFn(sources, names) {
+  for (const src of sources) {
+    if (!src) continue;
+    for (const name of names) {
+      if (typeof src[name] === 'function') return { fn: src[name], name };
+    }
+  }
+  return null;
+}
+
+function evaluateCanUseL1Text(spec, ctx) {
+  if (spec === undefined || spec === null || spec === false) return false;
+  if (typeof spec === 'function') {
+    try { return spec(ctx) === true; } catch { return false; }
+  }
+  return spec === true;
+}
+
+function fastPathChildNodesOf(element) {
+  if (!element) return [];
+  if (Array.isArray(element._children)) return element._children;
+  if (element.childNodes && typeof element.childNodes.length === 'number' && typeof element.childNodes !== 'string') {
+    return Array.from(element.childNodes);
+  }
+  return currentChildrenOf(element);
+}
+
+function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta = {}) {
+  const adapter = callOpts.adapter || opts.adapter || null;
+  const hookSources = [callOpts, adapter, opts];
+  const nextText = kind === 'emptyClear' ? '' : String(text);
+  const prevChildrenAll = fastPathChildNodesOf(element);
+  const prevNonPseudo = prevChildrenAll.filter((c) => c && !c._pseudo);
+  const prevElementChildren = prevNonPseudo.filter((c) => !isTextNodeLike(c));
+  const elementOwnText = '_text' in element ? String(element._text || '') : '';
+
+  const runDom = (fn) => {
+    const suspendFn = opts.suspend || (adapter && (adapter.suspend || adapter.suspendMutations));
+    if (typeof suspendFn === 'function') {
+      if (adapter && (adapter.suspend || adapter.suspendMutations)) return adapter.suspend(fn);
+      return suspendFn(fn);
+    }
+    return fn();
+  };
+
+  let domWriteCount = 0;
+  let structureChanged = false;
+  let textChanged = false;
+  let noop = false;
+  let textNode = null;
+  let previousText = '';
+  let modeTaken = 'noop';
+  let layoutDeltaSkipped = false;
+  let l1PatchResult = null;
+  let l1HookInvoked = false;
+  let l2HookName = null;
+  let commitStats = { structureRecordsSent: 0, textRecordsSent: 0, dirtyMarks: 0, channel: 'none' };
+
+  if (kind === 'emptyClear') {
+    if (prevNonPseudo.length === 0 && elementOwnText === '') {
+      noop = true;
+      modeTaken = 'noop';
+    } else {
+      previousText = prevNonPseudo.map((c) => textValueOfNode(c)).join('');
+      runDom(() => {
+        for (const child of prevNonPseudo) {
+          if (detachChildFromHost(element, child)) domWriteCount += 1;
+        }
+        if ('_text' in element && element._text !== '') {
+          element._text = '';
+          domWriteCount += 1;
+        }
+      });
+      VIRTUAL_TREE_STATE.delete(element);
+      structureChanged = prevNonPseudo.length > 0 || elementOwnText !== '';
+      textChanged = structureChanged;
+      afterCommit();
+    }
+  } else if (element.nodeType === 3 || isTextNodeLike(element)) {
+    textNode = element;
+    previousText = textValueOfNode(element);
+    if (previousText === nextText) {
+      noop = true;
+    } else {
+      runDom(() => {
+        if (writeTextValueOnNode(element, nextText)) domWriteCount += 1;
+      });
+      textChanged = true;
+      afterCommit();
+    }
+  } else if (prevNonPseudo.length === 1 && isTextNodeLike(prevNonPseudo[0])
+    && !(prevNonPseudo[0]._listeners && prevNonPseudo[0]._listeners.size > 0)
+    && elementOwnText === '') {
+    textNode = prevNonPseudo[0];
+    previousText = textValueOfNode(textNode);
+    if (previousText === nextText) {
+      noop = true;
+    } else {
+      runDom(() => {
+        if (writeTextValueOnNode(textNode, nextText)) domWriteCount += 1;
+        if ('_textWidthCache' in element && element._textWidthCache !== null) element._textWidthCache = null;
+      });
+      textChanged = true;
+      afterCommit();
+    }
+  } else {
+    previousText = prevNonPseudo.map((c) => textValueOfNode(c)).join('');
+    const nextTextNode = runDom(() => {
+      for (const child of prevNonPseudo) {
+        if (detachChildFromHost(element, child)) domWriteCount += 1;
+      }
+      if ('_text' in element && element._text !== '') {
+        element._text = '';
+        domWriteCount += 1;
+      }
+      const created = createFastPathTextNode(element, nextText, adapter, callOpts, opts);
+      if (nextText !== '') domWriteCount += 1;
+      if (linkFastPathChild(element, created)) domWriteCount += 1;
+      return created;
+    });
+    textNode = nextTextNode;
+    VIRTUAL_TREE_STATE.delete(element);
+    structureChanged = prevElementChildren.length > 0 || prevNonPseudo.length !== 1;
+    textChanged = true;
+    afterCommit();
+  }
+
+  function afterCommit() {
+    const afterChildren = fastPathChildNodesOf(element).filter((c) => c && !c._pseudo);
+    const canL1 = kind === 'textOnly' && nextText !== '' && textChanged && !structureChanged
+      && evaluateCanUseL1Text(
+        callOpts.canUseL1Text !== undefined ? callOpts.canUseL1Text : opts.canUseL1Text,
+        {
+          element,
+          target: element,
+          textNode,
+          node: textNode,
+          text: nextText,
+          previousText,
+          structureChanged,
+          adapter,
+          callOptions: callOpts,
+        },
+      );
+
+    const patchHook = pickFirstFn(hookSources, ['onTextSlotPatch']);
+    if (canL1 && patchHook) {
+      const patch = {
+        kind: 'textOnly',
+        tier: 1,
+        tierName: 'L1',
+        op: 'TextSlotPatch',
+        text: nextText,
+        value: nextText,
+        previousText,
+        element,
+        target: element,
+        node: textNode,
+        textNode,
+        structureChanged,
+        slotName: callOpts.slotName !== undefined ? callOpts.slotName : opts.slotName,
+        slotIndex: callOpts.slotIndex !== undefined ? callOpts.slotIndex : opts.slotIndex,
+        slotData: callOpts.slotData !== undefined ? callOpts.slotData : opts.slotData,
+        handle: callOpts.handle !== undefined ? callOpts.handle : opts.handle,
+        kernelStep: false,
+        kernelStepCalls: 0,
+        layoutDelta: false,
+        domWriteCount,
+      };
+      l1HookInvoked = true;
+      l1PatchResult = patchHook.fn(element, patch);
+      const hookDeclined = l1PatchResult === false
+        || !!(l1PatchResult && typeof l1PatchResult === 'object'
+          && (l1PatchResult.tier === 2 || l1PatchResult.tier === 3 || l1PatchResult.handled === false));
+      if (!hookDeclined) {
+        modeTaken = 'L1TextSlot';
+        if (!structureChanged) {
+          layoutDeltaSkipped = true;
+          commitStats = { structureRecordsSent: 0, textRecordsSent: 0, dirtyMarks: 0, channel: 'onTextSlotPatch' };
+          return;
+        }
+      } else {
+        modeTaken = 'L2SetText';
+      }
+    }
+
+    if (kind === 'emptyClear') {
+      modeTaken = 'emptyClear';
+      commitStats = commitReconcileOutcome({
+        element,
+        adapter: adapter || null,
+        structureChanged,
+        valueChanged: true,
+        previous: prevNonPseudo,
+        afterChildren,
+        fullRebuild: false,
+        reason: 'emptyClear',
+        textChangedParents: structureChanged ? null : new Set([element]),
+        structureParents: structureChanged ? new Set([element]) : null,
+        removedNodes: prevElementChildren.map((node) => ({ node, oldParent: element })),
+        textChangedFlag: textChanged,
+      });
+      return;
+    }
+
+    modeTaken = 'L2SetText';
+    const l2Hook = pickFirstFn(hookSources, ['onL2SetText', 'onSetText', 'onTextChange', 'onTextUpdate']);
+    if (l2Hook) {
+      l2HookName = l2Hook.name;
+      l2Hook.fn(element, {
+        kind: 'textOnly',
+        tier: 2,
+        tierName: 'L2',
+        op: 'SetText',
+        text: nextText,
+        value: nextText,
+        previousText,
+        element,
+        target: element,
+        node: textNode,
+        textNode,
+        structureChanged,
+        textChanged,
+        domWriteCount,
+      });
+    }
+    commitStats = commitReconcileOutcome({
+      element,
+      adapter: adapter || null,
+      structureChanged,
+      valueChanged: true,
+      previous: prevNonPseudo,
+      afterChildren,
+      fullRebuild: false,
+      reason: structureChanged ? 'textOnly-replace' : 'textOnly',
+      textChangedParents: new Set([element]),
+      structureParents: structureChanged ? new Set([element]) : null,
+      removedNodes: structureChanged ? prevElementChildren.map((node) => ({ node, oldParent: element })) : null,
+      textChangedFlag: true,
+    });
+  }
+
+  const afterChildren = fastPathChildNodesOf(element).filter((c) => c && !c._pseudo);
+  const prevState = INTERCEPTOR_STATE.get(element);
+  INTERCEPTOR_STATE.set(element, {
+    skeletonFingerprint: null,
+    kind,
+    text: nextText,
+    children: afterChildren.slice(),
+    writeCount: ((prevState && prevState.writeCount) || 0) + 1,
+  });
+
+  return {
+    handled: true,
+    shortCircuited: true,
+    fastPath: true,
+    kind,
+    fallback: null,
+    text: nextText,
+    value: nextText,
+    element,
+    textNode,
+    children: afterChildren.slice(),
+    ops: [],
+    opCount: 0,
+    parseTemplateCalls: 0,
+    planReconcileCalls: 0,
+    domWriteCount,
+    appendChildCalls: 0,
+    textChanged,
+    structureChanged,
+    identitySequenceUnchanged: !structureChanged,
+    fullRebuildApplied: false,
+    noop,
+    sameValueNoop: noop && kind === 'textOnly',
+    sameRenderedSuppressed: noop && kind === 'emptyClear',
+    previousText,
+    path: modeTaken,
+    tier: modeTaken === 'L1TextSlot' ? 1 : (modeTaken === 'L2SetText' ? 2 : 0),
+    tierName: modeTaken === 'L1TextSlot' ? 'L1' : (modeTaken === 'L2SetText' ? 'L2' : 'noop'),
+    l1TextSlotPatched: modeTaken === 'L1TextSlot' && l1HookInvoked,
+    l1HookInvoked,
+    l1Result: l1PatchResult,
+    l2HookInvoked: !!l2HookName,
+    l2HookName,
+    layoutDeltaSkipped,
+    layoutDeltaCalls: 0,
+    kernelStepCalls: 0,
+    notifications: commitStats,
+    structureRecordsSent: commitStats.structureRecordsSent || 0,
+    textRecordsSent: commitStats.textRecordsSent || 0,
+    dirtyMarks: commitStats.dirtyMarks || 0,
+    skeletonFingerprint: extraMeta.skeletonFingerprint !== undefined ? extraMeta.skeletonFingerprint : nextText,
+    targetTag: extraMeta.targetTag,
+    contextFingerprint: extraMeta.contextFingerprint,
+    mode: extraMeta.mode !== undefined ? extraMeta.mode : 0,
+  };
+}
+
 export function makeInnerHTMLInterceptor(options = {}) {
   const opts = options || {};
   const templateRegistry = opts.templateRegistry || null;
@@ -1598,6 +2027,16 @@ export function makeInnerHTMLInterceptor(options = {}) {
     throw new TypeError('makeInnerHTMLInterceptor: reconcileFn is required');
   }
   const contextFingerprintOf = opts.contextFingerprintOf;
+  const fastPathStats = {
+    totalWrites: 0,
+    fastPathWrites: 0,
+    textOnly: 0,
+    emptyClear: 0,
+    noop: 0,
+    domWriteCount: 0,
+    parseTemplateCalls: 0,
+    planReconcileCalls: 0,
+  };
 
   function writeInnerHTML(element, htmlString, slotDataArg, callOptions = {}) {
     // Support writeInnerHTML(element, { html, slotData }) object call form too.
@@ -1613,6 +2052,27 @@ export function makeInnerHTMLInterceptor(options = {}) {
 
     if (!element || typeof element !== 'object') {
       return makeMissResult('invalid-target');
+    }
+    fastPathStats.totalWrites += 1;
+    const planCallsBefore = fastPathStats.planReconcileCalls;
+    if (callOpts.disablePlainTextFastPath !== true && opts.disablePlainTextFastPath !== true
+      && typeof input === 'string') {
+      const descFast = describeInnerHTMLInput(input, slotDataArg, callOpts);
+      if (descFast.handled === true && (descFast.kind === 'textOnly' || descFast.kind === 'emptyClear')) {
+        VIRTUAL_TREE_STATE.delete(element);
+        const fastRes = applyPlainStringFastPath(element, descFast.kind, descFast.text, callOpts, opts, {
+          skeletonFingerprint: descFast.skeleton,
+          targetTag: targetTagOf(element, callOpts),
+          contextFingerprint: contextFingerprintOfTarget(contextFingerprintOf, element, callOpts),
+          mode: normalizeMode(descFast.mode),
+        });
+        fastPathStats.fastPathWrites += 1;
+        if (descFast.kind === 'textOnly') fastPathStats.textOnly += 1;
+        else fastPathStats.emptyClear += 1;
+        if (fastRes.noop) fastPathStats.noop += 1;
+        fastPathStats.domWriteCount += fastRes.domWriteCount;
+        return fastRes;
+      }
     }
     const failReturn = (reason, extra) => {
       // Every handled:false path invalidates cached planner pairing state for this host,
@@ -1715,7 +2175,10 @@ export function makeInnerHTMLInterceptor(options = {}) {
       return { realTop, innerIdToReal };
     };
 
-    const callReconcile = (inArg) => reconcileFn(inArg, template, slotData, reconcileContext);
+    const callReconcile = (inArg) => {
+      fastPathStats.planReconcileCalls += 1;
+      return reconcileFn(inArg, template, slotData, reconcileContext);
+    };
 
     const looksLikePlanReconcile = reconcileFn && (reconcileFn.name === 'planReconcile' || opts.reconcileWorksOnVirtual === true);
     let usedVirtualInput = inputMode === 'virtual'
@@ -1989,6 +2452,11 @@ export function makeInnerHTMLInterceptor(options = {}) {
 
     return {
       handled: true,
+      shortCircuited: false,
+      kind: 'reconcile',
+      fastPath: false,
+      parseTemplateCalls: 0,
+      planReconcileCalls: fastPathStats.planReconcileCalls - planCallsBefore,
       fallback: null,
       element,
       ops: opsToReport,
@@ -2012,6 +2480,7 @@ export function makeInnerHTMLInterceptor(options = {}) {
   writeInnerHTML.apply = writeInnerHTML;
   writeInnerHTML.interceptor = true;
   writeInnerHTML.options = opts;
+  writeInnerHTML.fastPathStats = fastPathStats;
   writeInnerHTML.stateOf = (element) => INTERCEPTOR_STATE.get(element) || null;
   writeInnerHTML.computeKey = (element, htmlString, slotDataArg, callOptions = {}) => {
     const desc = describeInnerHTMLInput(htmlString, slotDataArg, callOptions);
