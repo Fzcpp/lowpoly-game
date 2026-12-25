@@ -105,6 +105,12 @@ test('M176: run-live CLI 对未知参数与非法数值诚实拒绝（不静默�
   assert.throws(() => parseRunLive(['--viewport', '800x0']), /--viewport/);
   assert.throws(() => parseRunLive(['--cases-dir', '--mode', 'chrome-only']), /--cases-dir/, '以 -- 开头的下一个参数不得被当作 flag 值');
   assert.throws(() => parseRunLive(['--mode']), /Missing value/, '末尾缺值必须报错而非静默');
+  assert.throws(() => parseRunLive(['--only', '']), /--only/, '空 --only 不得被解析为全量运行（与离线 runner needValue 对齐）');
+  assert.throws(() => parseRunLive(['--only', '   ']), /--only/, '纯空白 --only 不得静默全量跑');
+  assert.throws(() => parseRunLive(['--only', ',']), /--only/, '仅逗号的 --only 解析为空清单，不得静默全量跑');
+  assert.throws(() => parseRunLive(['--cases-dir', '']), /--cases-dir/, '空路径参数不得被当作未传而静默走默认根');
+  assert.throws(() => parseRunLive(['--out', '']), /--out/, '空 --out 不得被当作未传而静默走默认输出');
+  assert.deepEqual(parseRunLive(['--only', '01, 07']).only, ['01', '07'], '合法 --only 仍应保留');
 });
 
 test('M176: offline runner CLI 拒绝空 --out 值', () => {

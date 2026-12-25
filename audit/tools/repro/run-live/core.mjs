@@ -38,7 +38,7 @@ export function parseArgs(argv = []) {
     const arg = argv[i];
     const next = () => {
       const v = argv[++i];
-      if (v == null || String(v).startsWith('--')) throw new Error('Missing value for ' + arg);
+      if (v == null || v === '' || String(v).startsWith('--')) throw new Error('Missing value for ' + arg);
       return v;
     };
     const nextPositiveNumber = () => {
@@ -67,7 +67,11 @@ export function parseArgs(argv = []) {
       if (!(vw > 0 && vh > 0)) throw new Error('Invalid --viewport, expected WxH with positive dimensions');
       out.viewport = { width: vw, height: vh };
     } else if (arg === '--timeout-ms') out.timeoutMs = nextPositiveNumber();
-    else if (arg === '--only') out.only = next().split(',').map((s) => s.trim()).filter(Boolean);
+    else if (arg === '--only') {
+      const v = next();
+      out.only = v.split(',').map((s) => s.trim()).filter(Boolean);
+      if (!out.only.length) throw new Error('Missing value for ' + arg + ' (empty case list)');
+    }
     else if (arg === '--allow-partial') out.allowPartial = true;
     else if (arg === '--skip-independent') out.runIndependent = false;
     else if (arg === '--crosscheck-results') out.crosscheckResults = next();
