@@ -127,6 +127,11 @@ function uploadGlyphAtlasToRenderer(renderer, glyphTexture, glyphCanvas) {
   }
 }
 
+// M279: the lazy-bake sub-upload scratch canvas is created once per page API and reused
+// across bakes (only the per-cell clearRect/drawable transfer runs per bake). Creating a
+// fresh canvas + 2D context per lazy bake paid canvas allocation for no pixel benefit.
+let glyphCellScratch = null;
+
 function uploadGlyphCellsToRenderer(renderer, glyphTexture, glyphCanvas, slotIndices) {
   const gl = renderer && renderer.gl;
   if (!gl || !glyphTexture || !glyphCanvas || !Array.isArray(slotIndices) || slotIndices.length === 0) return false;
@@ -134,11 +139,15 @@ function uploadGlyphCellsToRenderer(renderer, glyphTexture, glyphCanvas, slotInd
   try {
     // texSubImage2D has no source-rectangle overload for canvas sources, so each baked cell is
     // copied into a scratch canvas and sub-uploaded at its atlas cell offset.
-    const scratch = document.createElement('canvas');
-    scratch.width = ATLAS_CELL_W;
-    scratch.height = ATLAS_CELL_H;
-    const sctx = scratch.getContext('2d', { willReadFrequently: true });
-    if (!sctx || typeof sctx.drawImage !== 'function') return false;
+    if (!glyphCellScratch) {
+      const scratch = document.createElement('canvas');
+      scratch.width = ATLAS_CELL_W;
+      scratch.height = ATLAS_CELL_H;
+      const sctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!sctx || typeof sctx.drawImage !== 'function') return false;
+      glyphCellScratch = { canvas: scratch, ctx: sctx };
+    }
+    const sctx = glyphCellScratch.ctx;
     const prevActive = gl.getParameter(gl.ACTIVE_TEXTURE);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, glyphTexture);
