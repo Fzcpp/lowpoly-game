@@ -1042,6 +1042,22 @@ test('M179 R1 P2-2: malformed range specs are rejected in every spelling (no sil
   assert.deepEqual(parseCodePointsSpec('0x20..0x23, 0x4e00-0x4e01, U+4E2D, A'), [0x20, 0x21, 0x22, 0x23, 0x41, 0x4e00, 0x4e01, 0x4e2d]);
 });
 
+test('M179 R2 P2-1: bare astral literal characters parse as their scalar code point, never as surrogate halves', () => {
+  // Reviewer probe: the R1 tokenizer pushed one UTF-16 code unit per literal
+  // token, so a bare astral char baked as two unmapped surrogate slots
+  // ([55357, 56832]) instead of its scalar value ([128512]).
+  assert.deepEqual(parseCodePointsSpec('\u{1F600}'), [0x1f600]);
+  assert.deepEqual(parseCodePointsSpec('\u{1F600}\u{1F601}'), [0x1f600, 0x1f601]);
+  assert.deepEqual(parseCodePointsSpec('A\u{1F600},65..66'), [65, 66, 0x1f600]);
+  assert.deepEqual(parseCodePointsSpec('0x1F600'), [0x1f600]);
+  // BMP bare literals are unchanged by the code-point-wise tokenization.
+  assert.deepEqual(parseCodePointsSpec('\u4E2D\u6587'), [0x4e2d, 0x6587]);
+  // A lone surrogate is not a character: refused, never silently baked.
+  assert.throws(() => parseCodePointsSpec('\uD83D'), RangeError);
+  assert.throws(() => parseCodePointsSpec('\uDE00'), RangeError);
+  assert.throws(() => parseCodePointsSpec('A\uD83DB'), RangeError);
+});
+
 test('M179 R1 P2-1: bake refuses when the shaper cannot prove which face it opened', async () => {
   const ttf = buildMinimalTtf({ includeKern: true, includeGpos: true });
   const realHash = fnv1a32Bytes(ttf);

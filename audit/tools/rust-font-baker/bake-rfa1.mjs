@@ -73,8 +73,13 @@ export function parseCodePointsSpec(spec) {
     const rest = text.slice(i);
     const numM = rest.match(/^(?:0x[0-9a-f]+|u\+[0-9a-f]+|\d+)/i);
     if (numM) { tokens.push(numM[0]); i += numM[0].length; continue; }
-    tokens.push(ch);
-    i += 1;
+    // One token per code point, not per UTF-16 code unit: a bare astral
+    // literal must keep its full surrogate pair (lone halves are not
+    // characters and the range state machine below rejects them).
+    const cp = text.codePointAt(i);
+    const chunk = cp > 0xffff ? text.slice(i, i + 2) : ch;
+    tokens.push(chunk);
+    i += chunk.length;
   }
   let pending = null;
   for (let t = 0; t < tokens.length; t += 1) {
@@ -94,10 +99,15 @@ export function parseCodePointsSpec(spec) {
         throw new RangeError('codePoints spec: range is missing its end bound');
       }
       if (pending !== null) { out.push(pending.value); pending = null; }
-      // A single literal character operand (e.g. 'A', '中'); multi-code-unit
-      // sequences were tokenized one code unit at a time, preserving the
-      // historical per-code-unit expansion ('AB' -> [65, 66]).
-      out.push(tok.codePointAt(0));
+      // A single literal character operand (e.g. 'A', '中', or one astral
+      // character tokenized as a full code point). A two-code-unit token
+      // that is not a valid surrogate pair is a lone surrogate and is
+      // refused rather than baked as an unmapped slot.
+      const cp = tok.codePointAt(0);
+      if (cp >= 0xd800 && cp <= 0xdfff) {
+        throw new RangeError(`codePoints spec: lone surrogate U+${cp.toString(16).toUpperCase()} is not a valid character`);
+      }
+      out.push(cp);
       continue;
     }
     const value = parseIntToken(tok);
