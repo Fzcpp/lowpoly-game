@@ -164,7 +164,27 @@ test('M262 subset bake measures/fills exactly the used glyphs in their full-bake
     const slot = glyphSlotIndex(cp);
     assert.equal(subsetMetrics.advances[slot], fullMetrics.advances[slot], `advance for code ${cp} must match full bake`);
     assert.equal(subsetMetrics.bakedSlots[slot], 1);
-    assert.deepEqual(glyphUvRect(slot), glyphUvRect(slot), 'UV rect is a pure function of slot index');
+    // UV rect must match the cell formula derived from glyphCellOrigin, not itself.
+    const origin = glyphCellOrigin(slot);
+    const expectedUv = [
+      (origin.x + 0.5) / ATLAS_WIDTH,
+      (origin.y + 0.5) / ATLAS_HEIGHT,
+      (origin.x + ATLAS_CELL_W - 0.5) / ATLAS_WIDTH,
+      (origin.y + ATLAS_CELL_H - 0.5) / ATLAS_HEIGHT,
+    ];
+    assert.deepEqual(glyphUvRect(slot), expectedUv, `UV rect for slot ${slot} must come from its cell origin`);
+    assert.equal(origin.x, (slot % 16) * ATLAS_CELL_W);
+    assert.equal(origin.y, Math.floor(slot / 16) * ATLAS_CELL_H);
+  }
+  // UV/origin are slot-pure functions: bake order/subset must not shift them (full-bake parity).
+  for (let slot = 0; slot < ATLAS_GLYPH_COUNT; slot += 1) {
+    const origin = glyphCellOrigin(slot);
+    assert.deepEqual(glyphUvRect(slot), [
+      (origin.x + 0.5) / ATLAS_WIDTH,
+      (origin.y + 0.5) / ATLAS_HEIGHT,
+      (origin.x + ATLAS_CELL_W - 0.5) / ATLAS_WIDTH,
+      (origin.y + ATLAS_CELL_H - 0.5) / ATLAS_HEIGHT,
+    ], `UV rect for slot ${slot} must equal its cell formula`);
   }
   for (let slot = 0; slot < ATLAS_GLYPH_COUNT; slot += 1) {
     if (!subsetCodes.includes(ATLAS_FIRST_CODE + slot)) {

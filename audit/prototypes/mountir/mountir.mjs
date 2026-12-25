@@ -275,9 +275,22 @@ export function createMountIRPageApi(options = {}) {
     uploadedToRenderer: false,
     uploadMs: 0,
   };
+  // M262-R2: a caller-supplied glyphMetrics table may omit bakedSlots (the pre-M262 shape).
+  // Normalize it on adoption so lazy-bake bookkeeping (which keys off bakedSlots) works instead
+  // of silently re-measuring every glyph on every update.
+  function normalizeGlyphMetrics(metrics) {
+    if (!metrics || typeof metrics !== 'object') return metrics;
+    if (!metrics.bakedSlots || typeof metrics.bakedSlots.length !== 'number' || metrics.bakedSlots.length !== ATLAS_GLYPH_COUNT) {
+      metrics.bakedSlots = new Uint8Array(ATLAS_GLYPH_COUNT);
+    }
+    if (!metrics.advances || typeof metrics.advances.length !== 'number' || metrics.advances.length !== ATLAS_GLYPH_COUNT) {
+      metrics.advances = new Float64Array(ATLAS_GLYPH_COUNT);
+    }
+    return metrics;
+  }
   let glyphMetrics = null;
   if (options.glyphMetrics) {
-    glyphMetrics = options.glyphMetrics;
+    glyphMetrics = normalizeGlyphMetrics(options.glyphMetrics);
     glyphAtlasState.metrics = glyphMetrics;
   } else if (!hasDom) {
     glyphMetrics = createFallbackGlyphMetrics();
@@ -435,7 +448,12 @@ export function createMountIRPageApi(options = {}) {
       const slotIndex = glyphSlotIndex(cp);
       if (slotIndex >= 0 && !(glyphMetrics.bakedSlots && glyphMetrics.bakedSlots[slotIndex])) missing.push(cp);
     }
-    if (missing.length === 0) return { bakedNow: false, bakedSlots: [], bakeMeasureTextCalls: 0, buildMs: 0 };
+    if (missing.length === 0) {
+      // M262-R2: nothing new to bake, but retry any pending GL sub-upload (a previous flush may
+      // have failed transiently); otherwise the pending cells would wait for the next new glyph.
+      flushPendingGlyphUploads(rendererForUpload || apiState.renderer);
+      return { bakedNow: false, bakedSlots: [], bakeMeasureTextCalls: 0, buildMs: 0 };
+    }
     const measureBefore = measureTextProbe ? measureTextProbe.count : 0;
     const t0 = performance.now();
     const { bakedSlots, measureTextCalls } = bakeGlyphsIntoAtlas(glyphAtlasState.ctx, glyphMetrics, missing);
@@ -484,7 +502,18 @@ export function createMountIRPageApi(options = {}) {
       glyphAtlasState.builtAt = 'first-mountIR';
       glyphAtlasState.subsetBake = true;
       glyphAtlasState.initialSubsetGlyphCount = usedCodePoints.size;
-      if (!glyphMetrics) glyphMetrics = options.glyphMetrics || built.metrics;
+      if (!glyphMetrics) glyphMetrics = normalizeGlyphMetrics(options.glyphMetrics || built.metrics);
+      else if (glyphMetrics !== built.metrics && built.metrics.bakedSlots) {
+        // Caller-supplied metrics table: the subset bake above rasterized into built.metrics, so
+        // mirror its baked cells (and advances) into the supplied table or first updates would
+        // re-measure glyphs that are already in the atlas canvas.
+        for (let slot = 0; slot < ATLAS_GLYPH_COUNT; slot += 1) {
+          if (built.metrics.bakedSlots[slot]) {
+            glyphMetrics.bakedSlots[slot] = 1;
+            if (glyphMetrics.advances && built.metrics.advances) glyphMetrics.advances[slot] = built.metrics.advances[slot];
+          }
+        }
+      }
       glyphAtlasState.metrics = glyphMetrics;
       glyphAtlasState.buildMs = round6(performance.now() - tAtlas0);
       glyphAtlasState.bakeMeasureTextCalls = measureTextProbe ? measureTextProbe.count - measureBeforeBake : (built.measureTextCalls || 0);
@@ -1041,29 +1070,53 @@ export function createMountIRPageApi(options = {}) {
 
   function collectPatchTextCodePoints(patch) {
     const used = new Set();
+    const addText = (value) => {
+      if (typeof value !== 'string' || !value) return;
+      for (const cp of collectTextGlyphCodePoints(value)) used.add(cp);
+    };
+    const addBundleText = (bundle) => {
+      if (bundle && typeof bundle === 'object' && typeof bundle.text === 'string') addText(bundle.text);
+    };
     const visit = (node) => {
       if (!node || typeof node !== 'object') return;
-      if (typeof node.text === 'string' && node.text) {
-        for (const cp of collectTextGlyphCodePoints(node.text)) used.add(cp);
-      }
+      addText(node.text);
+      // own-kernel-session/bridge accept three text carriers on a node: text, textBundle, bundle.
+      addBundleText(node.textBundle);
+      addBundleText(node.bundle);
       if (Array.isArray(node.children)) for (const child of node.children) visit(child);
     };
-    if (patch && typeof patch === 'object') {
+    if (Array.isArray(patch)) {
+      // Array-form patch: applyLayoutPatch([{ key, text }]) — same node shapes as patch.nodes.
+      for (const node of patch) visit(node);
+    } else if (patch && typeof patch === 'object') {
       if (Array.isArray(patch.nodes)) for (const node of patch.nodes) visit(node);
+      if (Array.isArray(patch.setTextByNodeKey)) {
+        for (const entry of patch.setTextByNodeKey) {
+          if (entry && typeof entry === 'object') {
+            addText(entry.text !== undefined && entry.text !== null ? String(entry.text) : undefined);
+            addBundleText(entry.textBundle);
+            addBundleText(entry.bundle);
+          }
+        }
+      }
       if (Array.isArray(patch.addComponents)) {
         for (const comp of patch.addComponents) {
           if (comp && typeof comp === 'object' && comp.slots && typeof comp.slots === 'object') {
-            for (const v of Object.values(comp.slots)) {
-              if (typeof v === 'string') for (const cp of collectTextGlyphCodePoints(v)) used.add(cp);
-            }
+            for (const v of Object.values(comp.slots)) addText(v);
           }
           if (comp && Array.isArray(comp.nodes)) for (const node of comp.nodes) visit(node);
         }
       }
       if (Array.isArray(patch.ops)) {
         for (const op of patch.ops) {
-          if (op && typeof op.text === 'string') for (const cp of collectTextGlyphCodePoints(op.text)) used.add(cp);
-          if (op && typeof op.value === 'string') for (const cp of collectTextGlyphCodePoints(op.value)) used.add(cp);
+          if (!op || typeof op !== 'object') continue;
+          addText(op.text);
+          addText(op.value);
+          addBundleText(op.textBundle);
+          addBundleText(op.bundle);
+          // InsertNode carries its node under record/node (own-kernel-bridge upsert path).
+          visit(op.record);
+          visit(op.node);
         }
       }
     }
@@ -1072,10 +1125,8 @@ export function createMountIRPageApi(options = {}) {
 
   function updateSlot(handleOrKey, slotName, value) {
     if (!apiState.drawPlan) throw new Error('updateSlot called before mountIR');
-    // M262: a text value containing a glyph not yet baked lazily bakes exactly those cells
-    // (one measureText each, honestly counted) and sub-uploads them before the slot write, so
-    // already-baked L1 updates keep measureText=0 and no blank cell is ever sampled.
-    const lazyBake = typeof value === 'string' ? bakeGlyphsForTextValue(value) : { bakedNow: false, bakedSlots: [], bakeMeasureTextCalls: 0 };
+    // M262-R2: disposed own-rust check first, so a disposed controller refuses before any lazy bake
+    // spends measureText calls on a write that will never happen.
     if (isOwnRust) {
       if (apiState.ownKernelDisposed || !apiState.ownKernelController) {
         throw new Error('updateSlot: own-rust kernel controller is disposed; refusing silent prototype draw-plan fallback');
@@ -1084,6 +1135,10 @@ export function createMountIRPageApi(options = {}) {
         throw new Error('updateSlot: own-rust kernel controller is disposed; refusing silent prototype draw-plan fallback');
       }
     }
+    // M262: a text value containing a glyph not yet baked lazily bakes exactly those cells
+    // (one measureText each, honestly counted) and sub-uploads them before the slot write, so
+    // already-baked L1 updates keep measureText=0 and no blank cell is ever sampled.
+    const lazyBake = typeof value === 'string' ? bakeGlyphsForTextValue(value) : { bakedNow: false, bakedSlots: [], bakeMeasureTextCalls: 0 };
     apiState.updateCallCount += 1;
     const key = typeof handleOrKey === 'string' ? handleOrKey : `slotId:${handleOrKey && handleOrKey.slotId}`;
     let resolved = handleOrKey;
