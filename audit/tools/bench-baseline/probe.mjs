@@ -773,12 +773,24 @@ export function parseCpuLoopProbeChildOutput(stdout, { expectedMethod = null, ex
   if (typeof parsed.maxDeviationPct !== 'number' || !Number.isFinite(parsed.maxDeviationPct) || parsed.maxDeviationPct < 0) {
     throw new Error('cpu-probe-child invalid maxDeviationPct: must be a finite non-negative number');
   }
-  if (parsed.hostLoadPctDuringProbe !== null && parsed.hostLoadPctDuringProbe !== undefined
+  if (typeof parsed.pass !== 'boolean') {
+    throw new Error('cpu-probe-child invalid pass: must be a boolean');
+  }
+  const hasHostLoad = Object.prototype.hasOwnProperty.call(parsed, 'hostLoadPctDuringProbe') && parsed.hostLoadPctDuringProbe !== undefined;
+  if (!hasHostLoad) {
+    // legacy 探针输出本身不含 hostLoadPctDuringProbe（保持冻结 JSON 结构不变）；v2 必须显式给出
+    if (parsed.method === PROBE_METHOD_SEGMENTED_V2) {
+      throw new Error('cpu-probe-child missing hostLoadPctDuringProbe: must be a finite number or null');
+    }
+  } else if (parsed.hostLoadPctDuringProbe !== null
     && (typeof parsed.hostLoadPctDuringProbe !== 'number' || !Number.isFinite(parsed.hostLoadPctDuringProbe))) {
     throw new Error('cpu-probe-child invalid hostLoadPctDuringProbe: must be a finite number or null');
   }
   if (!Array.isArray(parsed.timesMs) || parsed.timesMs.length === 0) {
     throw new Error('cpu-probe-child invalid timesMs: must be a non-empty array');
+  }
+  if (!parsed.timesMs.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    throw new Error('cpu-probe-child invalid timesMs: every element must be a finite number');
   }
   if (parsed.thresholdPct !== CPU_PROBE_V2_METHOD.thresholdPct) {
     throw new Error(`cpu-probe-child thresholdPct must stay frozen at ${CPU_PROBE_V2_METHOD.thresholdPct}, got ${parsed.thresholdPct}`);

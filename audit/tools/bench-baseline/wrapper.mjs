@@ -234,6 +234,22 @@ export function runOuterCpuProbe({ label, method = PROTOCOL_POLICY.probeMethod, 
   };
 }
 
+export function computeOuterPostDriftRatio({ outerPreProbe, outerPostProbe } = {}) {
+  const pre = outerPreProbe && outerPreProbe.ok === true ? outerPreProbe.probe : null;
+  const post = outerPostProbe && outerPostProbe.ok === true ? outerPostProbe.probe : null;
+  const preMs = pre && typeof pre.primaryMs === 'number' && Number.isFinite(pre.primaryMs) && pre.primaryMs > 0 ? pre.primaryMs : null;
+  const postMs = post && typeof post.primaryMs === 'number' && Number.isFinite(post.primaryMs) && post.primaryMs > 0 ? post.primaryMs : null;
+  if (preMs === null || postMs === null) return null;
+  return +(postMs / preMs).toFixed(4);
+}
+
+export function composePostDriftRatio(inLockPostDriftRatio, outerPostDriftRatio) {
+  const d1 = typeof inLockPostDriftRatio === 'number' && Number.isFinite(inLockPostDriftRatio) ? inLockPostDriftRatio : null;
+  const d2 = typeof outerPostDriftRatio === 'number' && Number.isFinite(outerPostDriftRatio) ? outerPostDriftRatio : null;
+  if (d1 !== null && d2 !== null) return Math.abs(d1 - 1) >= Math.abs(d2 - 1) ? d1 : d2;
+  return d1 !== null ? d1 : d2;
+}
+
 export function recordOuterCpuProbeFailure(outerMeta, { stage, result }) {
   const isPre = stage === 'outerPreCpu';
   const message = `outer ${isPre ? 'pre' : 'post'} CPU 探针（fresh 子进程）失败: ${result.error}`;
@@ -651,9 +667,7 @@ export async function runWrapper(options) {
     if (outerMeta.outerCpuProbeTransport) {
       outerMeta.outerCpuProbeTransport.post = { childPid: outerPostProbe.childPid ?? null, exitCode: outerPostProbe.exitCode ?? null, ok: outerPostProbe.ok };
     }
-    outerMeta.outerPostDriftRatio = outerPreCpu && outerPostCpu && outerPreCpu.primaryMs
-      ? +(outerPostCpu.primaryMs / outerPreCpu.primaryMs).toFixed(4)
-      : null;
+    outerMeta.outerPostDriftRatio = computeOuterPostDriftRatio({ outerPreProbe, outerPostProbe });
     if (!outerPostProbe.ok) {
       recordOuterCpuProbeFailure(outerMeta, { stage: 'outerPostCpu', result: outerPostProbe });
       process.stdout.write(`[wrapper] outer-post CPU 探针子进程失败: ${outerPostProbe.error}\n`);
@@ -661,11 +675,7 @@ export async function runWrapper(options) {
       process.stdout.write(`[wrapper] outer-post CPU 探针 fresh 子进程 pid=${outerPostProbe.childPid} primaryMs=${outerPostCpu.primaryMs} maxDev=${outerPostCpu.maxDeviationPct}% hostLoad=${outerPostCpu.hostLoadPctDuringProbe ?? '?'}% outerPostDriftRatio=${outerMeta.outerPostDriftRatio}\n`);
     }
     // 综合 postDriftRatio：取锁内 post/pre 与锁外 post/pre 中偏离 1 更大的那个（保守原则）
-    const d1 = outerMeta.inLockPostDriftRatio;
-    const d2 = outerMeta.outerPostDriftRatio;
-    outerMeta.postDriftRatio = (d1 !== null && d2 !== null)
-      ? (Math.abs(d1 - 1) >= Math.abs(d2 - 1) ? d1 : d2)
-      : (d1 !== null ? d1 : d2);
+    outerMeta.postDriftRatio = composePostDriftRatio(outerMeta.inLockPostDriftRatio, outerMeta.outerPostDriftRatio);
 
     const innerMissing = outerMeta.lockMissingDuringRunCount || 0;
     const outerMissing = outerMeta.outerLockMissingCount || 0;

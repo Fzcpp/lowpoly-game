@@ -19,6 +19,8 @@ import {
   PROTOCOL_POLICY,
   OUTER_CPU_PROBE_FAILURE_EXIT_CODE,
   runOuterCpuProbe,
+  computeOuterPostDriftRatio,
+  composePostDriftRatio,
   recordOuterCpuProbeFailure,
   applyOuterWindowVerdict,
 } from '../../tools/bench-baseline/wrapper.mjs';
@@ -58,6 +60,7 @@ function makeProbeOutputPayload(overrides = {}) {
     segmentCount: CPU_PROBE_V2_METHOD.segmentCount,
     passesPerSegment: CPU_PROBE_V2_METHOD.passesPerSegment,
     timesMs: [1.9, 1.9, 1.9, 1.9, 1.9, 1.9, 1.9, 1.9, 1.9],
+    pass: true,
     ...overrides,
   };
 }
@@ -256,6 +259,23 @@ test('M231 子进程失败/异常输出诚实失败：不静默通过、不造�
   assert.throws(() => parseCpuLoopProbeChildOutput(JSON.stringify(makeProbeOutputPayload({ passesPerSegment: 3 }))), /passesPerSegment/);
   assert.throws(() => parseCpuLoopProbeChildOutput(JSON.stringify(makeProbeOutputPayload()), { expectedMethod: PROBE_METHOD_LEGACY }), /method/);
   assert.throws(() => parseCpuLoopProbeChildOutput(JSON.stringify(makeProbeOutputPayload()), { expectedLabel: 'other-label' }), /label/);
+
+  // P2 加固：timesMs 元素必须为有限数字、pass 必须为布尔、v2 hostLoadPctDuringProbe 必须存在且为 number|null
+  assert.throws(() => parseCpuLoopProbeChildOutput(JSON.stringify(makeProbeOutputPayload({ timesMs: [1.9, '1.9'] }))), /timesMs/);
+  assert.throws(() => parseCpuLoopProbeChildOutput(JSON.stringify(makeProbeOutputPayload({ timesMs: [1.9, null] }))), /timesMs/);
+  assert.throws(() => parseCpuLoopProbeChildOutput(JSON.stringify(makeProbeOutputPayload({ timesMs: [1.9, true] }))), /timesMs/);
+  assert.throws(() => parseCpuLoopProbeChildOutput(JSON.stringify(makeProbeOutputPayload({ pass: 'true' }))), /pass/);
+  assert.throws(() => parseCpuLoopProbeChildOutput(JSON.stringify(makeProbeOutputPayload({ pass: 1 }))), /pass/);
+  const missingPass = makeProbeOutputPayload();
+  delete missingPass.pass;
+  assert.throws(() => parseCpuLoopProbeChildOutput(JSON.stringify(missingPass)), /pass/);
+  const missingHostLoad = makeProbeOutputPayload();
+  delete missingHostLoad.hostLoadPctDuringProbe;
+  assert.throws(() => parseCpuLoopProbeChildOutput(JSON.stringify(missingHostLoad)), /hostLoadPctDuringProbe/);
+  assert.throws(() => parseCpuLoopProbeChildOutput(JSON.stringify(makeProbeOutputPayload({ hostLoadPctDuringProbe: '5.5' }))), /hostLoadPctDuringProbe/);
+  assert.throws(() => parseCpuLoopProbeChildOutput(JSON.stringify(makeProbeOutputPayload({ hostLoadPctDuringProbe: undefined }))), /hostLoadPctDuringProbe/);
+  assert.equal(parseCpuLoopProbeChildOutput(JSON.stringify(makeProbeOutputPayload({ hostLoadPctDuringProbe: null }))).hostLoadPctDuringProbe, null);
+
   const legacyPayload = makeProbeOutputPayload({
     mode: 'node-cpu-fixed-loop',
     method: PROBE_METHOD_LEGACY,
@@ -264,6 +284,25 @@ test('M231 子进程失败/异常输出诚实失败：不静默通过、不造�
   });
   const parsedLegacy = parseCpuLoopProbeChildOutput(JSON.stringify(legacyPayload), { expectedMethod: PROBE_METHOD_LEGACY, expectedLabel: 'm231-fixture' });
   assert.equal(parsedLegacy.method, PROBE_METHOD_LEGACY);
+  // legacy 探针真实输出不含 hostLoadPctDuringProbe（保持冻结 JSON 结构），允许缺省；存在时仍须为 number|null
+  const legacyRealShape = makeProbeOutputPayload({
+    mode: 'node-cpu-fixed-loop',
+    method: PROBE_METHOD_LEGACY,
+    iterations: 12000000,
+    timesMs: [75, 76, 74, 73, 72],
+  });
+  for (const k of ['hostLoadPctDuringProbe', 'aluIterationsPerPass', 'scanPassesPerPass', 'workArrayLength', 'segmentCount', 'passesPerSegment']) delete legacyRealShape[k];
+  const parsedLegacyReal = parseCpuLoopProbeChildOutput(JSON.stringify(legacyRealShape), { expectedMethod: PROBE_METHOD_LEGACY, expectedLabel: 'm231-fixture' });
+  assert.equal(parsedLegacyReal.method, PROBE_METHOD_LEGACY);
+  assert.equal('hostLoadPctDuringProbe' in parsedLegacyReal, false);
+  assert.throws(() => parseCpuLoopProbeChildOutput(JSON.stringify({ ...legacyRealShape, hostLoadPctDuringProbe: 'bad' })), /hostLoadPctDuringProbe/);
+
+  const legacyChild = runCpuLoopProbeInFreshProcess({ label: 'm231-legacy-child', method: PROBE_METHOD_LEGACY });
+  assert.equal(legacyChild.ok, true, `legacy 子进程探针必须仍可用: ${legacyChild.error}`);
+  assert.equal(legacyChild.probe.method, PROBE_METHOD_LEGACY);
+  assert.equal(legacyChild.probe.mode, 'node-cpu-fixed-loop');
+  assert.ok(Array.isArray(legacyChild.probe.timesMs) && legacyChild.probe.timesMs.length > 0);
+  assert.equal(legacyChild.probe.pass, true);
 });
 
 test('M231 outer 探针失败按既有校验失败关闭：scriptExitCode=94 且比值不造数；干净窗判定逻辑保持原样', (t) => {
@@ -272,9 +311,20 @@ test('M231 outer 探针失败按既有校验失败关闭：scriptExitCode=94 且
   const failingScript = writeChildScript(dir, 'fail.mjs', "process.stderr.write('child exploded\\n');\nprocess.exit(2);\n");
   const failed = runOuterCpuProbe({ label: 'm231-fail-closed', method: PROBE_METHOD_SEGMENTED_V2, childScriptPath: failingScript });
   assert.equal(failed.ok, false);
+  assert.equal(failed.probe.primaryMs, null);
 
   const cleanVerdict = applyOuterWindowVerdict(makeWindowMeta(), { method: PROBE_METHOD_SEGMENTED_V2 });
   assert.equal(cleanVerdict.windowValid, true, JSON.stringify(cleanVerdict.failedChecks));
+
+  // 比值 helper：只有 pre/post 都成功且 primaryMs 为有限正数才计算；失败对象（primaryMs=null）不得被除成 0
+  const okPreProbe = { ok: true, probe: makeProbeOutputPayload({ primaryMs: 1.9, primaryUs: 1900 }) };
+  const okPostProbe = { ok: true, probe: makeProbeOutputPayload({ primaryMs: 1.93, primaryUs: 1930 }) };
+  assert.equal(computeOuterPostDriftRatio({ outerPreProbe: okPreProbe, outerPostProbe: okPostProbe }), 1.0158);
+  assert.equal(computeOuterPostDriftRatio({ outerPreProbe: okPreProbe, outerPostProbe: failed }), null, 'post 子进程失败时 outerPostDriftRatio 必须为 null，不得把 null/pre 算成 0');
+  assert.equal(computeOuterPostDriftRatio({ outerPreProbe: failed, outerPostProbe: okPostProbe }), null);
+  assert.equal(computeOuterPostDriftRatio({ outerPreProbe: okPreProbe, outerPostProbe: { ok: true, probe: makeProbeOutputPayload({ primaryMs: 0 }) } }), null);
+  assert.equal(computeOuterPostDriftRatio({ outerPreProbe: okPreProbe, outerPostProbe: { ok: true, probe: makeProbeOutputPayload({ primaryMs: null }) } }), null);
+  assert.equal(computeOuterPostDriftRatio({ outerPreProbe: okPreProbe, outerPostProbe: { ok: false, probe: makeProbeOutputPayload() } }), null, 'ok=false 即使 probe 带数字也不得计算比值');
 
   // pre 探针失败（未建锁即退出路径）：outerPostCpu/比值保持 null，失败样本不伪造 primaryMs
   const preFailMeta = makeWindowMeta({
@@ -296,11 +346,15 @@ test('M231 outer 探针失败按既有校验失败关闭：scriptExitCode=94 且
   assert.equal(preVerdict.windowValid, false);
   assert.ok(preVerdict.failedChecks.includes('scriptExitCodeZero'));
 
-  // post 探针失败（runner 已以 0 退出）：保留 runnerScriptExitCode=0，同时 scriptExitCode 置 94 失败关闭
-  const postFailMeta = makeWindowMeta();
+  // post 探针失败（runner 已以 0 退出）：按 wrapper 实际顺序走 computeOuterPostDriftRatio → recordOuterCpuProbeFailure → composePostDriftRatio
+  const postFailMeta = makeWindowMeta({ inLockPostDriftRatio: null });
+  postFailMeta.probes.outerPreCpu = okPreProbe.probe;
   postFailMeta.probes.outerPostCpu = failed.probe;
-  postFailMeta.outerPostDriftRatio = null;
+  postFailMeta.outerPostDriftRatio = computeOuterPostDriftRatio({ outerPreProbe: okPreProbe, outerPostProbe: failed });
   recordOuterCpuProbeFailure(postFailMeta, { stage: 'outerPostCpu', result: failed });
+  postFailMeta.postDriftRatio = composePostDriftRatio(postFailMeta.inLockPostDriftRatio, postFailMeta.outerPostDriftRatio);
+  assert.equal(postFailMeta.outerPostDriftRatio, null, 'post 子进程失败时 outerPostDriftRatio 必须为 null（不得落盘 0）');
+  assert.equal(postFailMeta.postDriftRatio, null, '锁内比值缺失时 postDriftRatio 也必须为 null（不得落盘 0）');
   assert.equal(postFailMeta.runnerScriptExitCode, 0, 'runner 原退出码必须保留以便审计');
   assert.equal(postFailMeta.scriptExitCode, OUTER_CPU_PROBE_FAILURE_EXIT_CODE);
   assert.equal(postFailMeta.outerCpuProbeFailure.stage, 'outerPostCpu');
@@ -308,6 +362,21 @@ test('M231 outer 探针失败按既有校验失败关闭：scriptExitCode=94 且
   const postVerdict = applyOuterWindowVerdict(postFailMeta, { method: PROBE_METHOD_SEGMENTED_V2 });
   assert.equal(postVerdict.windowValid, false, 'post outer CPU 探针失败必须使 windowValid=false，不得靠 postDriftRatio 回退静默通过');
   assert.ok(postVerdict.failedChecks.includes('scriptExitCodeZero'));
+  assert.ok(postVerdict.failedChecks.includes('postDriftWithinThreshold'));
+
+  // 锁内比值存在时：post 失败只回退到锁内比值（既有保守合成语义），绝不出现伪造的 0
+  const postFailWithInLock = makeWindowMeta({ inLockPostDriftRatio: 1.04 });
+  postFailWithInLock.probes.outerPreCpu = okPreProbe.probe;
+  postFailWithInLock.probes.outerPostCpu = failed.probe;
+  postFailWithInLock.outerPostDriftRatio = computeOuterPostDriftRatio({ outerPreProbe: okPreProbe, outerPostProbe: failed });
+  recordOuterCpuProbeFailure(postFailWithInLock, { stage: 'outerPostCpu', result: failed });
+  postFailWithInLock.postDriftRatio = composePostDriftRatio(postFailWithInLock.inLockPostDriftRatio, postFailWithInLock.outerPostDriftRatio);
+  assert.equal(postFailWithInLock.outerPostDriftRatio, null);
+  assert.equal(postFailWithInLock.postDriftRatio, 1.04, '锁内比值存在时 postDriftRatio 回退为锁内比值，不得被失败探针污染成 0');
+  const postWithInLockVerdict = applyOuterWindowVerdict(postFailWithInLock, { method: PROBE_METHOD_SEGMENTED_V2 });
+  assert.equal(postWithInLockVerdict.windowValid, false);
+  assert.ok(postWithInLockVerdict.failedChecks.includes('scriptExitCodeZero'));
+  assert.ok(!postWithInLockVerdict.failedChecks.includes('postDriftWithinThreshold'), '回退到锁内 1.04 后漂移门本身不应因伪造 0 而失败');
 
   // 硬门阈值/公式/判定未改，且 wrapper 不再在长驻进程内直接调用 runCpuLoopProbe
   assert.equal(PROTOCOL_POLICY.probeRatioMin, 0.75);
@@ -322,6 +391,9 @@ test('M231 outer 探针失败按既有校验失败关闭：scriptExitCode=94 且
   assert.ok((wrapperSrc.match(/runOuterCpuProbe\(\{/g) || []).length >= 2, 'wrapper 的 outerPreCpu 与 outerPostCpu 必须都走 fresh 子进程探针');
   assert.ok(!wrapperSrc.includes('runCpuLoopProbe({'), 'wrapper 不得再在长驻进程内直接调用 runCpuLoopProbe');
   assert.ok(wrapperSrc.includes('recordOuterCpuProbeFailure('), 'wrapper 必须记录 outer CPU 探针失败');
+  assert.ok(wrapperSrc.includes('computeOuterPostDriftRatio({ outerPreProbe, outerPostProbe })'), 'wrapper 必须通过共用 helper 计算 outerPostDriftRatio');
+  assert.ok(wrapperSrc.includes('composePostDriftRatio(outerMeta.inLockPostDriftRatio, outerMeta.outerPostDriftRatio)'), 'wrapper 必须通过共用 helper 合成 postDriftRatio');
+  assert.ok(!wrapperSrc.includes('outerPostCpu.primaryMs / outerPreCpu.primaryMs'), 'wrapper 不得保留会把失败探针 null 除成 0 的旧比值表达式');
   const probeSrc = fs.readFileSync(path.join(TOOLS_DIR, 'probe.mjs'), 'utf8');
   assert.ok(probeSrc.includes("new URL('./cpu-probe-child.mjs', import.meta.url)"), '子进程入口必须基于 module URL 解析，不依赖绝对路径');
   assert.ok(!/D:[/\\]Projects2027|wt-230/.test(probeSrc), 'probe.mjs 不得包含机器/工作树绝对路径');
