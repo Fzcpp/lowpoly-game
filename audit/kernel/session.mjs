@@ -15,6 +15,7 @@ import {
   styleContentKeyNormalized,
   styleFontMetricsCacheKey,
   textBundleContentKey,
+  isAlreadyNormalizedBundleForMount,
 } from '../src/lk2/frame.mjs';
 
 export const AUDIT_STATUS_OK = 0;
@@ -102,6 +103,7 @@ const EMPTY_TEXT_BUNDLE_KEY = textBundleContentKey(EMPTY_TEXT_BUNDLE);
 const EMPTY_TEXT_BUNDLE_BYTES = encodeNormalizedTextBundle(EMPTY_TEXT_BUNDLE);
 const MAX_TAG_BYTES_CACHE = 512;
 const MAX_FONT_METRICS_ID_CACHE = 1024;
+const MAX_STYLE_RAW_MEMO = 1024;
 
 export const AUDIT_ABI = Object.freeze({
   status: Object.freeze({ ok: AUDIT_STATUS_OK, resync: AUDIT_STATUS_RESYNC, protocolError: AUDIT_STATUS_PROTOCOL_ERROR }),
@@ -424,6 +426,41 @@ function taggedValueByteLengthFast(value) {
   return 1;
 }
 
+// M320 cold path: exact content key of a RAW style object for the
+// _registerStyle mount memo. Returns null (memo miss -> canonical path) for
+// anything that is not a plain object with only string/number/boolean/null
+// values. undefined-valued fields are dropped (normalizeStyle semantics);
+// numeric tokens use the same encoding as styleContentKey so equal keys
+// imply equal normalized styles. Never throws: exotic inputs (symbol keys,
+// getters that throw, non-finite numbers, -0) simply miss.
+function rawStyleMemoKey(styleObj) {
+  try {
+    if (styleObj === null || styleObj === undefined) return '';
+    if (!isPlainObject(styleObj)) return null;
+    const keys = Object.keys(styleObj);
+    if (Object.getOwnPropertySymbols(styleObj).length > 0) return null;
+    const kept = [];
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (key.length === 0) return null;
+      const value = styleObj[key];
+      if (value === undefined) continue;
+      if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+        kept.push(key, value);
+      } else if (typeof value === 'number') {
+        if (!Number.isFinite(value) || Object.is(value, -0)) return null;
+        kept.push(key, value);
+      } else {
+        return null;
+      }
+    }
+    kept.sort();
+    return JSON.stringify(kept);
+  } catch {
+    return null;
+  }
+}
+
 function mapInlineEntries(bundle, resolveExternalKeyToKernelId) {
   if (!bundle.inline) return bundle;
   const inline = bundle.inline.map((entry) => {
@@ -443,7 +480,14 @@ function normalizeBundleForNode(node, resolveExternalKeyToKernelId) {
   if (explicitBundle === undefined) explicitBundle = node.text_bundle;
   if (explicitBundle === undefined) explicitBundle = node.bundle;
   if (explicitBundle !== undefined && explicitBundle !== null) {
-    return mapInlineEntries(normalizeTextBundle(explicitBundle), resolveExternalKeyToKernelId);
+    // M320 cold path: already-canonical bundles (mountIR provider output)
+    // normalize to themselves; skip the full re-normalization. Only bundles
+    // whose inline entries need element remapping take the canonical path
+    // (mapInlineEntries still runs on the unchanged object for those).
+    const normalized = isAlreadyNormalizedBundleForMount(explicitBundle)
+      ? explicitBundle
+      : normalizeTextBundle(explicitBundle);
+    return mapInlineEntries(normalized, resolveExternalKeyToKernelId);
   }
   const rawText = node.text;
   const rawInline = node.inline;
@@ -772,6 +816,8 @@ export class AuditKernelSession {
     this._styleIds = new Map();
     this._stylesById = new Map();
     this._styleKeysById = new Map();
+    this._styleObjectIds = new WeakMap();
+    this._styleMemoByRawKey = new Map();
     this._styleRecordsById = new Map();
     this._fontMetricsIdCache = new Map();
     this._nextStyleId = 1;
@@ -838,10 +884,49 @@ export class AuditKernelSession {
   }
 
   _registerStyle(styleObj) {
+    // M320 cold path: identity fast path. _stylesById holds the exact
+    // normalized style objects this session registered; re-registering one of
+    // them skips normalizeStyle + styleContentKeyNormalized, which are pure
+    // functions of the object. Content-key semantics, error contract and
+    // returned style object are identical to the canonical path below; only
+    // the duplicate lookup cost disappears.
+    if (styleObj !== null && typeof styleObj === 'object') {
+      const knownId = this._styleObjectIds.get(styleObj);
+      if (knownId !== undefined) {
+        const liveStyle = this._stylesById.get(knownId);
+        if (liveStyle !== undefined) return { id: knownId, style: liveStyle, isNew: false };
+        this._styleObjectIds.delete(styleObj); // stale after rollback: fall through
+      }
+    }
+    // M320 cold path (candidate 1): mount-scoped content memo. The bridge
+    // builds a fresh style object per node (241 nodes, 65 distinct styles),
+    // so identity alone never hits on the production cold mount. A raw style
+    // object whose exact content (own enumerable string/number/boolean/null
+    // fields, undefined-valued fields dropped -- normalizeStyle semantics)
+    // was already registered this session reuses the canonical normalized
+    // style + computed content key. The memo key is built from the RAW
+    // fields only (never a normalized object), so a hit can only occur for
+    // byte-identical raw input; anything unusual (non-plain object, symbol
+    // keys, non-finite numbers, -0, getters that throw) misses to the
+    // canonical path and keeps the exact error contract.
+    const memoKey = rawStyleMemoKey(styleObj);
+    if (memoKey !== null) {
+      const hit = this._styleMemoByRawKey.get(memoKey);
+      if (hit !== undefined) {
+        this._styleObjectIds.set(styleObj, hit.id);
+        return { id: hit.id, style: hit.style, isNew: false };
+      }
+    }
     const style = normalizeStyle(styleObj || {});
     const key = styleContentKeyNormalized(style);
     const existing = this._styleIds.get(key);
-    if (existing !== undefined) return { id: existing, style, isNew: false };
+    if (existing !== undefined) {
+      this._styleObjectIds.set(style, existing);
+      if (memoKey !== null && this._styleMemoByRawKey.size < MAX_STYLE_RAW_MEMO) {
+        this._styleMemoByRawKey.set(memoKey, { id: existing, style: this._stylesById.get(existing) });
+      }
+      return { id: existing, style, isNew: false };
+    }
     const id = this._nextStyleId++;
     if (id === 0 || id >= MAX_EXACT_F32_ID) {
       throw new AuditKernelSessionError('style_id space exhausted', { code: 'STYLE_ID_EXHAUSTED' });
@@ -849,6 +934,10 @@ export class AuditKernelSession {
     this._styleIds.set(key, id);
     this._stylesById.set(id, style);
     this._styleKeysById.set(id, key);
+    this._styleObjectIds.set(style, id);
+    if (memoKey !== null && this._styleMemoByRawKey.size < MAX_STYLE_RAW_MEMO) {
+      this._styleMemoByRawKey.set(memoKey, { id, style });
+    }
     return { id, style, isNew: true };
   }
 
@@ -983,6 +1072,7 @@ export class AuditKernelSession {
         this._styleKeysById.delete(id);
         this._styleIds.delete(key !== undefined ? key : styleContentKey(style));
         this._styleRecordsById.delete(id);
+        this._styleObjectIds.delete(style);
       }
     }
     for (const [key, id] of Array.from(this._textIds.entries())) {
@@ -990,6 +1080,11 @@ export class AuditKernelSession {
         this._textIds.delete(key);
         this._encodedTextById.delete(id);
       }
+    }
+    // M320: raw-content memo entries pointing at rolled-back style ids must
+    // not survive; a later mount must re-register instead of reusing a dead id.
+    for (const [memoKey, hit] of Array.from(this._styleMemoByRawKey.entries())) {
+      if (hit.id >= mark.styleId) this._styleMemoByRawKey.delete(memoKey);
     }
   }
 
