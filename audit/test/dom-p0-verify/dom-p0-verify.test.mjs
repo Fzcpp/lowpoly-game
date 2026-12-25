@@ -839,3 +839,31 @@ test('full offline 146-case replay against committed Chrome oracle matches commi
   const residualFindings = findings.filter((f) => f.id.startsWith('D-RESIDUAL'));
   assert.deepEqual(residualFindings, [], `unexpected unclassified harness residuals: ${JSON.stringify(residualFindings.map((f) => f.affectedCaseIds))}`);
 });
+
+test('compareTraces honesty: non-JSON trace values never silently match different values (M177 adversarial)', () => {
+  const mk = (v) => ({ caseId: 'adv', events: [], steps: [{ index: 0, op: 'x', v }], moBatches: [], finalDom: { outerHTML: '<div></div>' } });
+  // Different Date instants must mismatch (previously both collapsed to {} -> false PASS).
+  assert.equal(compareTraces(mk(new Date(0)), mk(new Date(1000))).matched, false, 'different Date values must mismatch');
+  assert.equal(compareTraces(mk(new Date(0)), mk(new Date(0))).matched, true, 'same Date values must match');
+  assert.equal(compareTraces(mk(new Date(0)), mk({})).matched, false, 'Date vs empty object must mismatch');
+  // A symbol/function value must never equal its String() rendering string.
+  assert.equal(compareTraces(mk(Symbol('A')), mk('Symbol(A)')).matched, false, 'symbol vs its string form must mismatch');
+  assert.equal(compareTraces(mk(Symbol('A')), mk(Symbol('A'))).matched, true, 'two symbols normalize to the same valueless non-JSON marker (no string semantics leak)');
+  assert.equal(compareTraces(mk(() => 1), mk('() => 1')).matched, false, 'function vs its source string must mismatch');
+  // A bigint must never equal the same-digit string/number it would coerce to.
+  assert.equal(compareTraces(mk(1n), mk('1')).matched, false, 'bigint 1n vs "1" must mismatch');
+  assert.equal(compareTraces(mk(1n), mk(2n)).matched, false, 'different bigints must mismatch');
+  // An object with a custom toJSON must not hide its real fields: {a:1,toJSON:()=>"x"} vs {a:2,toJSON:()=>"x"}.
+  assert.equal(compareTraces(mk({ a: 1, toJSON: () => 'x' }), mk({ a: 2, toJSON: () => 'x' })).matched, false, 'objects differing only in own fields (same toJSON) must mismatch');
+});
+
+test('compareTraces honesty: missing/empty trace on either arm never matches (both-empty is honest mismatch, M177 adversarial)', () => {
+  const real = { caseId: 'real', events: [{ label: 'a', type: 'click', targetPath: '$root', currentTargetPath: '$root', eventPhase: 2, defaultPrevented: false, cancelable: true }], steps: [], moBatches: [], finalDom: { outerHTML: '<div></div>' } };
+  assert.equal(compareTraces(real, real).matched, true, 'same real trace must match');
+  assert.equal(compareTraces(real, null).matched, false, 'null bridge trace must never match a real Chrome trace');
+  assert.equal(compareTraces(null, real).matched, false, 'null Chrome trace must never match a real bridge trace');
+  assert.equal(compareTraces(null, null).matched, false, 'both arms missing is an honest mismatch, never a pass');
+  assert.equal(compareTraces(undefined, undefined).matched, false, 'both arms undefined is an honest mismatch, never a pass');
+  assert.equal(compareTraces({}, {}).matched, false, 'both arms empty objects carry no trace evidence and must not match');
+  assert.equal(compareTraces({}, real).matched, false, 'empty-object trace must never match a real trace');
+});

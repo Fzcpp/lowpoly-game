@@ -17,6 +17,11 @@ export function normalizeIdTokensInString(value) {
     .replace(/\br\d+\b(?=\s*\))/g, '<vnode-id>');
 }
 
+// Non-JSON leaf values (symbol/function/bigint) and exotic objects (Date, RegExp, ...)
+// carry no JSON trace semantics. They are tagged with a deterministic marker instead of
+// being coerced through String(value): String() would make e.g. a symbol equal to its
+// rendered string form, and Object.keys() would collapse every Date to {}. Markers never
+// collide with a real string marker because a genuine string value is also wrapped.
 export function normalizeTraceValue(value, keyHint = '') {
   if (NON_SEMANTIC_ID_KEYS.has(keyHint)) return undefined;
   if (value === undefined) return null;
@@ -24,10 +29,20 @@ export function normalizeTraceValue(value, keyHint = '') {
     return typeof value === 'number' && Object.is(value, -0) ? 0 : value;
   }
   if (typeof value === 'string') return normalizeIdTokensInString(value);
+  if (typeof value === 'bigint') return { $nonJson: 'bigint', value: String(value) };
+  if (typeof value === 'symbol') return { $nonJson: 'symbol' };
+  if (typeof value === 'function') return { $nonJson: 'function', value: String(value) };
   if (Array.isArray(value)) {
     return value.map((item) => normalizeTraceValue(item)).filter((v) => v !== undefined);
   }
   if (typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      const ctor = (value.constructor && value.constructor.name) || 'Object';
+      let text;
+      try { text = String(value); } catch { text = ''; }
+      return { $nonJson: 'object', ctor, value: text };
+    }
     const out = {};
     for (const k of Object.keys(value).sort()) {
       if (k === '__proto__' || NON_SEMANTIC_ID_KEYS.has(k)) continue;
@@ -36,7 +51,7 @@ export function normalizeTraceValue(value, keyHint = '') {
     }
     return out;
   }
-  return String(value);
+  return { $nonJson: typeof value, value: String(value) };
 }
 
 export function normalizeTrace(trace) {
@@ -148,9 +163,34 @@ export function diffValues(expected, actual, basePath = '', out = [], limit = 12
   return out;
 }
 
+function isMissingTrace(trace) {
+  if (trace == null || typeof trace !== 'object' || Array.isArray(trace)) return true;
+  return Object.keys(trace).length === 0;
+}
+
 export function compareTraces(chromeTrace, bridgeTrace, meta = {}) {
   const exp = normalizeTrace(chromeTrace);
   const act = normalizeTrace(bridgeTrace);
+  // Honesty gate: a missing/empty trace on either arm is an honest mismatch, never a
+  // pass — including both-arms-missing, which would otherwise normalize to identical
+  // empty traces. A real trace always carries at least a caseId or a steps/events array.
+  if (isMissingTrace(chromeTrace) || isMissingTrace(bridgeTrace)) {
+    return {
+      caseId: exp.caseId || act.caseId || meta.caseId || '',
+      category: meta.category || '',
+      armMode: meta.armMode || '',
+      matched: false,
+      diffCountSampled: 1,
+      diffs: [{
+        path: '$',
+        expected: isMissingTrace(chromeTrace) ? null : String(chromeTrace.caseId || ''),
+        actual: isMissingTrace(bridgeTrace) ? null : String(bridgeTrace.caseId || ''),
+        reason: 'missing-trace',
+      }],
+      expectedSummary: summarizeTrace(chromeTrace),
+      actualSummary: summarizeTrace(bridgeTrace),
+    };
+  }
   const compareMo = meta.compareMo !== false && !(meta.compareOptions && meta.compareOptions.compareMo === false);
   if (!compareMo) {
     for (const t of [exp, act]) {
