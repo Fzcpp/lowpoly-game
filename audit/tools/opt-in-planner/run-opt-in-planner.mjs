@@ -34,7 +34,8 @@ export const USAGE = `用法:
 说明:
   未传 --out 时仅向 stdout 输出格式化 JSON，不往仓库写任何文件。
   输出结构: { config, report }，其中 config 已通过 src/opt-in/config.mjs 的 validateOptInConfig 权威校验。
-  --game-plan 仅生成静态配置计划（基于只读 M0a/M0b 报告与可选模板描述符），不代表真游戏 Chrome 同源码双跑或任何硬门结论；
+  --game-plan 仅生成静态配置计划（基于只读 M0a/M0b 报告与可选模板描述符），与 --candidates/--builtin-example/--mode/--no-m0b 互斥，
+  不代表真游戏 Chrome 同源码双跑或任何硬门结论；
   --game-plan 未显式传 --m0a-report / --m0b-report 时读取默认只读报告 reports/m0a/m0a-results.json 与 reports/m0b/runtime-<game>.json，
   任一夹具缺失或报告缺少目标游戏数据时明确报错退出，不臆造组件。`;
 
@@ -442,6 +443,11 @@ export function loadGamePlanInputsForCli(parsed, options = {}) {
     const lk2Manifest = readJsonFile(lk2Path, 'lk2-prebake manifest');
     binaryRefs.push(...collectPackageBinaryFiles(lk2Manifest, lk2Path, 'lk2-manifest'));
   }
+  for (const ref of binaryRefs) {
+    if (!fs.existsSync(ref.absPath)) {
+      throw new Error(`夹具缺失：模板描述符 manifest 引用的 AIR1 二进制文件不存在 ${ref.absPath}（${ref.sourceLabel}；拒绝在缺少夹具时静默降级为 M0a 占位 templateId）`);
+    }
+  }
 
   const decoded = loadBinaryDescriptors(binaryRefs);
   const templateDescriptors = {};
@@ -487,6 +493,12 @@ export function runCli(argv, io = {}) {
     }
     if (parsed.builtinExample !== undefined) {
       throw new Error('--game-plan 与 --builtin-example 相互排斥，不能同时使用');
+    }
+    if (parsed.defaultMode !== undefined) {
+      throw new Error('--game-plan 与 --mode 相互排斥，不能同时使用（游戏级计划不接收人工 mode 覆盖）');
+    }
+    if (parsed.noM0b === true) {
+      throw new Error('--game-plan 与 --no-m0b 相互排斥，不能同时使用（游戏级计划必须读取只读 M0b 报告）');
     }
     if (parsed.gameId !== undefined && parsed.gameId !== parsed.gamePlan) {
       throw new Error(`--game 参数 '${parsed.gameId}' 与 --game-plan '${parsed.gamePlan}' 冲突`);

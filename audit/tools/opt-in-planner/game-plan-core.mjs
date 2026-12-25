@@ -1,5 +1,5 @@
 import { KNOWN_GAME_IDS, validateOptInConfig } from '../../src/opt-in/config.mjs';
-import { planOptInConfig } from './planner-core.mjs';
+import { deriveRuntimeTemplateId, planOptInConfig } from './planner-core.mjs';
 
 export const GAME_PLAN_VERSION = 'opt-in-game-plan-v1';
 export const GAME_PLAN_STATIC_ONLY_STATEMENT = '本计划仅基于只读 reports/m0a 与 reports/m0b 静态数据生成 opt-in 配置，未在任何真游戏页面与 Chrome 原版同源码双跑，不代表 M2 P0 行为对拍 100%、windowValid 性能计时或 9 款游戏 pageerror=0 硬门通过';
@@ -109,14 +109,12 @@ function collectM0bEvidence(reports) {
   const bySource = new Map();
   let templateGroupCount = 0;
   let observedTemplateGroupCount = 0;
-  let allFlowOk = true;
+  let allFlowOk = reports.length > 0;
   let caveatCount = 0;
 
   for (const report of reports) {
-    if (isPlainObject(report.samplingScope)) {
-      if (report.samplingScope.flowOk === false) allFlowOk = false;
-      if (Array.isArray(report.samplingScope.caveats)) caveatCount += report.samplingScope.caveats.length;
-    }
+    if (!isPlainObject(report.samplingScope) || report.samplingScope.flowOk !== true) allFlowOk = false;
+    if (isPlainObject(report.samplingScope) && Array.isArray(report.samplingScope.caveats)) caveatCount += report.samplingScope.caveats.length;
     const groups = report.attribution.templateGroups
       .filter((g) => isPlainObject(g))
       .slice()
@@ -252,10 +250,10 @@ function buildDescriptorLookup(input, options, gameId) {
   for (const rec of records) {
     const sourceId = rec.templateSourceId;
     const variantKey = isNonEmptyTrimmed(rec.variantKey) ? rec.variantKey : null;
-    let runtimeTemplateId;
-    if (isNonEmptyTrimmed(rec.runtimeTemplateId)) runtimeTemplateId = rec.runtimeTemplateId;
-    else if (typeof rec.templateId === 'string' && isNonEmptyTrimmed(rec.templateId)) runtimeTemplateId = rec.templateId;
-    else runtimeTemplateId = variantKey ? `air1:${sourceId}#${variantKey}` : `air1:${sourceId}`;
+    const runtimeTemplateId = deriveRuntimeTemplateId(rec);
+    if (typeof runtimeTemplateId !== 'string' || runtimeTemplateId.trim() === '') {
+      throw new TypeError(`模板描述符缺少可派生的 templateId（templateSourceId='${String(sourceId)}'）`);
+    }
     if (hasAbsolutePathLike(runtimeTemplateId)) {
       throw new TypeError(`模板描述符 templateId 含绝对路径样式文本（${runtimeTemplateId}），拒绝写入游戏级计划`);
     }

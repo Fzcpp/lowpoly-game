@@ -141,9 +141,20 @@ test('G1. 真实只读 reports/m0a + reports/m0b：clash-royale / boxhead 生成
       assert.ok(entry.templateId.startsWith('air1:'), `${gameId}/${componentKey} templateId 应为真实 AIR1 运行时 ID: ${entry.templateId}`);
       assert.ok(!entry.templateId.includes('\\') && !/^[A-Za-z]:/.test(entry.templateId), 'templateId 不泄漏绝对路径');
       assert.ok(entry.slots.length > 0, `${gameId}/${componentKey} 应至少映射一个真实槽位`);
+      for (const spec of entry.slots) {
+        assert.notEqual(spec.type, 'image', `${gameId}/${componentKey}: M154 拒收 type:'image'，config.slots 不得发出`);
+      }
       const resolved = resolveComponentOptIn(validated, gameId, componentKey);
       assert.equal(resolved.engaged, true);
       assert.equal(resolved.mode, entry.mode);
+    }
+
+    const imageUnmapped = plan.report.unmappedSlots.filter((u) => u.reasonCode === 'engine-unsupported-image-slot');
+    if (gameId === 'clash-royale') {
+      assert.ok(imageUnmapped.length >= 1, 'clash-royale：image 槽应如实记入 unmappedSlots 而非 config.slots');
+      assert.equal(imageUnmapped.every((u) => u.type === 'image'), true);
+    } else {
+      assert.equal(imageUnmapped.length, 0, 'boxhead 真实描述符无 image 槽');
     }
 
     const ranking = plan.report.gamePlan.ranking;
@@ -279,34 +290,35 @@ test('G3. 确定性与乱序稳健：M0a/M0b 数组顺序扰动与重复运行�
   }
 });
 
-test('G4. 未知 gameId 拒绝（核心 API / runCli / CLI 进程）；--game-plan 与 --candidates/--builtin-example 互斥', () => {
+test('G4. 未知 gameId 拒绝（核心 API / runCli / CLI 进程）；--game-plan 与 --candidates/--builtin-example/--mode/--no-m0b 互斥', () => {
   const base = makeFixtureInput();
   assert.throws(() => planGameOptInConfig({ ...base, gameId: 'unknown-game-xyz' }), /未知 gameId|KNOWN_GAME_IDS/);
   assert.throws(() => planGameOptInConfig({ ...base, gameId: undefined }), /gameId/);
   assert.throws(() => planGameOptInConfig({ ...base, gameId: 123 }), /gameId/);
   assert.throws(() => planGameOptInConfig({ ...base, gameId: 'brick-breaker' }, { gameId: 'unknown-game-xyz' }), /未知 gameId|KNOWN_GAME_IDS/);
 
-  assert.throws(() => runCli(['--game-plan', 'not-a-game'], {
-    auditRoot: fs.mkdtempSync(path.join(os.tmpdir(), 'optin-game-plan-unknown-')),
-    stdout: () => {},
-    stderr: () => {},
-  }), /未知 gameId|KNOWN_GAME_IDS/);
+  const unknownAuditRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'optin-game-plan-unknown-'));
+  try {
+    assert.throws(() => runCli(['--game-plan', 'not-a-game'], {
+      auditRoot: unknownAuditRoot,
+      stdout: () => {},
+      stderr: () => {},
+    }), /未知 gameId|KNOWN_GAME_IDS/);
+  } finally {
+    fs.rmSync(unknownAuditRoot, { recursive: true, force: true });
+  }
 
   const cliUnknown = spawnSync(process.execPath, [CLI_PATH, '--game-plan', 'not-a-game'], { encoding: 'utf8' });
   assert.notEqual(cliUnknown.status, 0, '未知 gameId 必须非零退出');
   assert.match(cliUnknown.stderr, /未知 gameId|KNOWN_GAME_IDS/);
   assert.equal(cliUnknown.stdout.trim(), '', '未知 gameId 不得写出任何 JSON');
 
-  const baseForConflict = makeFixtureInput();
-  assert.throws(() => runCli(['--game-plan', 'clash-royale', '--candidates', '[]'], {
-    stdout: () => {},
-    stderr: () => {},
-  }), /相互排斥|互斥|不能与.*--candidates|--game-plan/);
-  assert.throws(() => runCli(['--game-plan', 'clash-royale', '--builtin-example', 'clash-royale'], {
-    stdout: () => {},
-    stderr: () => {},
-  }), /相互排斥|互斥|不能与.*--builtin-example|--game-plan/);
-  assert.ok(baseForConflict);
+  const quietIo = { stdout: () => {}, stderr: () => {} };
+  assert.throws(() => runCli(['--game-plan', 'clash-royale', '--candidates', '[]'], quietIo), /相互排斥|互斥|不能与.*--candidates|--game-plan/);
+  assert.throws(() => runCli(['--game-plan', 'clash-royale', '--builtin-example', 'clash-royale'], quietIo), /相互排斥|互斥|不能与.*--builtin-example|--game-plan/);
+  assert.throws(() => runCli(['--game-plan', 'clash-royale', '--mode', 'ir'], quietIo), /相互排斥|互斥|--mode/);
+  assert.throws(() => runCli(['--game-plan', 'clash-royale', '--mode', 'auto'], quietIo), /相互排斥|互斥|--mode/);
+  assert.throws(() => runCli(['--game-plan', 'clash-royale', '--no-m0b'], quietIo), /相互排斥|互斥|--no-m0b/);
 });
 
 test('G5. 组件缺失拒绝：M0b templateGroups 为空/无 templateSourceIds/全部无法映射时拒绝生成空配置', () => {
@@ -359,7 +371,7 @@ test('G5. 组件缺失拒绝：M0b templateGroups 为空/无 templateSourceIds/�
   }
 });
 
-test('G6. 夹具缺失诚实报错：缺 M0a/M0b 报告、报告缺目标游戏数据、显式路径不存在均明确报错且不写输出', () => {
+test('G6. 夹具缺失诚实报错：缺 M0a/M0b 报告、报告缺目标游戏数据、显式路径/manifest/引用 .air1 不存在均明确报错且不写输出', () => {
   const base = makeFixtureInput();
   assert.throws(() => planGameOptInConfig({ ...base, m0aReport: undefined }), /夹具缺失.*M0a/);
   assert.throws(() => planGameOptInConfig({ ...base, m0aReport: null }), /夹具缺失.*M0a/);
@@ -396,6 +408,72 @@ test('G6. 夹具缺失诚实报错：缺 M0a/M0b 报告、报告缺目标游戏�
       () => runCli(['--game-plan', 'clash-royale', '--m0a-report', m0aPath, '--m0b-report', path.join(tmpDir, 'nope-m0b.json')], { ...quietIo, auditRoot: tmpDir }),
       /夹具缺失.*M0b/,
     );
+
+    const missingManifestPath = path.join(tmpDir, 'nope-manifest.json');
+    const missingLk2Path = path.join(tmpDir, 'nope-lk2-manifest.json');
+    assert.throws(
+      () => runCli([
+        '--game-plan', 'clash-royale',
+        '--m0a-report', m0aPath, '--m0b-report', m0bPath,
+        '--manifest', missingManifestPath,
+      ], { ...quietIo, auditRoot: tmpDir }),
+      /夹具缺失.*manifest/,
+      '显式 --manifest 文件不存在应报夹具缺失',
+    );
+    assert.throws(
+      () => runCli([
+        '--game-plan', 'clash-royale',
+        '--m0a-report', m0aPath, '--m0b-report', m0bPath,
+        '--lk2-manifest', missingLk2Path,
+      ], { ...quietIo, auditRoot: tmpDir }),
+      /夹具缺失.*lk2/,
+      '显式 --lk2-manifest 文件不存在应报夹具缺失',
+    );
+    for (const [flag, missingPath, label] of [
+      ['--manifest', missingManifestPath, 'manifest'],
+      ['--lk2-manifest', missingLk2Path, 'lk2-manifest'],
+    ]) {
+      const missingFlagRun = spawnSync(process.execPath, [
+        CLI_PATH,
+        '--game-plan', 'clash-royale',
+        '--m0a-report', m0aPath,
+        '--m0b-report', m0bPath,
+        flag, missingPath,
+      ], { encoding: 'utf8' });
+      assert.notEqual(missingFlagRun.status, 0, `${label} 文件不存在必须非零退出`);
+      assert.match(missingFlagRun.stderr, /夹具缺失/, `${label} 缺失 stderr 应含夹具缺失`);
+      assert.equal(missingFlagRun.stdout.trim(), '', `${label} 缺失不得输出任何 JSON`);
+    }
+
+    const badManifestPath = path.join(tmpDir, 'manifest-missing-bin.json');
+    fs.writeFileSync(badManifestPath, JSON.stringify({
+      schemaVersion: 'compiled-ir-manifest-1',
+      games: [{ gameId: 'clash-royale', file: 'bin/missing-clash.air1' }],
+    }), 'utf8');
+    const badLk2Path = path.join(tmpDir, 'lk2-missing-bin.json');
+    fs.writeFileSync(badLk2Path, JSON.stringify({
+      schemaVersion: 'lk2-prebake-manifest-1',
+      binaries: [{ file: 'bin/missing-lk2.air1' }],
+    }), 'utf8');
+    for (const [flag, manifestPath, binName, label] of [
+      ['--manifest', badManifestPath, 'missing-clash.air1', 'manifest 引用 .air1'],
+      ['--lk2-manifest', badLk2Path, 'missing-lk2.air1', 'lk2-manifest 引用 .air1'],
+    ]) {
+      const outPathForMissingBin = path.join(tmpDir, `should-not-exist-${binName}.json`);
+      const missingBinRun = spawnSync(process.execPath, [
+        CLI_PATH,
+        '--game-plan', 'clash-royale',
+        '--m0a-report', m0aPath,
+        '--m0b-report', m0bPath,
+        flag, manifestPath,
+        '--out', outPathForMissingBin,
+      ], { encoding: 'utf8' });
+      assert.notEqual(missingBinRun.status, 0, `${label} 缺失 .air1 必须非零退出（不得静默降级 M0a 占位）`);
+      assert.match(missingBinRun.stderr, /夹具缺失/, `${label} 缺失 .air1 应报夹具缺失`);
+      assert.match(missingBinRun.stderr, new RegExp(binName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), `${label} 错误应指明缺失文件名`);
+      assert.equal(missingBinRun.stdout.trim(), '', `${label} 缺失 .air1 不得输出任何 JSON`);
+      assert.equal(fs.existsSync(outPathForMissingBin), false, `${label} 缺失 .air1 不得落盘输出`);
+    }
 
     const outPath = path.join(tmpDir, 'should-not-exist.json');
     const fail = spawnSync(process.execPath, [
@@ -486,6 +564,29 @@ test('G8. 诚实口径：报告明确静态计划边界，不伪造真游戏双�
   assert.equal(plan.report.gamePlan.sources.m0b.allFlowOk, true);
   assert.equal(plan.report.gamePlan.sources.m0b.caveatCount, 1);
   assert.equal(plan.report.gamePlan.sources.templateDescriptors.available, true);
+
+  const missingScopeBase = makeFixtureInput();
+  const missingScopePlan = planGameOptInConfig({
+    ...missingScopeBase,
+    m0bReports: [{ ...missingScopeBase.m0bReports[0], samplingScope: undefined }],
+  });
+  assert.equal(missingScopePlan.report.gamePlan.sources.m0b.allFlowOk, false, 'M0b 报告缺少 samplingScope 时不得乐观报告 allFlowOk=true');
+  assert.equal(missingScopePlan.report.gamePlan.sources.m0b.caveatCount, 0);
+
+  const missingFlowOkBase = makeFixtureInput();
+  const missingFlowOkPlan = planGameOptInConfig({
+    ...missingFlowOkBase,
+    m0bReports: [{ ...missingFlowOkBase.m0bReports[0], samplingScope: { caveats: ['只有 caveat 没有 flowOk'] } }],
+  });
+  assert.equal(missingFlowOkPlan.report.gamePlan.sources.m0b.allFlowOk, false, 'samplingScope.flowOk 未显式为 true 时 allFlowOk 必须为 false');
+  assert.equal(missingFlowOkPlan.report.gamePlan.sources.m0b.caveatCount, 1);
+
+  const falseFlowOkBase = makeFixtureInput();
+  const falseFlowOkPlan = planGameOptInConfig({
+    ...falseFlowOkBase,
+    m0bReports: [{ ...falseFlowOkBase.m0bReports[0], samplingScope: { flowOk: false, caveats: [] } }],
+  });
+  assert.equal(falseFlowOkPlan.report.gamePlan.sources.m0b.allFlowOk, false);
 });
 
 test('G9. game-plan-core.mjs 浏览器安全：纯 LF、0 个 node: 导入、无 eval/new Function/TextEncoder/Date.now/Math.random/process/window', async () => {
@@ -505,4 +606,50 @@ test('G9. game-plan-core.mjs 浏览器安全：纯 LF、0 个 node: 导入、无
   assert.equal(typeof mod.planGameOptInConfig, 'function');
   assert.equal(mod.GAME_PLAN_VERSION, GAME_PLAN_VERSION);
   assert.equal(mod.GAME_PLAN_STATIC_ONLY_STATEMENT, GAME_PLAN_STATIC_ONLY_STATEMENT);
+});
+
+test('G10. P2-1 回归：缺 variantKey 且无字符串 templateId 的合法描述符按 deriveRuntimeTemplateId 归一化映射，不误判组件缺失', () => {
+  const variantlessTemplate = {
+    templateSourceId: 'src/main.ts:1:1',
+    gameId: 'clash-royale',
+    defaultBytes: { f32: [0, 0], u32: [0, 0], u16: [1], u8: [] },
+    slots: [
+      { name: 'Hp', type: 'progress', targetType: 'f32', byteOffset: 0, slotFlags: 0, min: 0, max: 1 },
+    ],
+  };
+  const input = {
+    gameId: 'clash-royale',
+    m0aReport: {
+      schemaVersion: 1,
+      games: [{
+        id: 'clash-royale',
+        topTemplates: [{ templateSourceId: 'src/main.ts:1:1', estimatedNodes: 10, estimatedInstances: 2, slotTotal: 1 }],
+        childTemplates: [],
+      }],
+    },
+    m0bReports: [{
+      schemaVersion: 1,
+      game: 'clash-royale',
+      samplingScope: { flowOk: true, caveats: [] },
+      attribution: {
+        templateGroups: [{
+          componentShapeKey: 'cs_variantless',
+          templateSourceIds: ['src/main.ts:1:1'],
+          runtimeNodes: 6,
+          runtimeInstances: 3,
+          runtimeInstancesByTier: { exactComponent: 2, componentExtension: 1 },
+        }],
+      },
+    }],
+    templates: [variantlessTemplate],
+  };
+
+  const plan = planGameOptInConfig(input);
+  assert.doesNotThrow(() => validateOptInConfig(plan.config));
+  const keys = Object.keys(plan.config.components);
+  assert.equal(keys.length, 1, 'variantless 描述符应正常映射为 1 个组件而非报组件缺失');
+  assert.equal(plan.config.components[keys[0]].templateId, 'air1:src/main.ts:1:1#variantless-i0');
+  assert.deepEqual(plan.config.components[keys[0]].slots.map((s) => s.name), ['Hp']);
+  assert.equal(plan.report.summary.mappedSlotCount, 1);
+  assert.equal(plan.report.gamePlan.selection.templateMapping, 'template-descriptors');
 });
