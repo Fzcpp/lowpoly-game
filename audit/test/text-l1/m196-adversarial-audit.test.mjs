@@ -286,3 +286,66 @@ test('M196-3c: penRun never assembles tier-1 geometry from mixed generations (ca
   assert.equal(r2.tier, 1);
   assert.equal(r2.widths[1], 99);
 });
+
+test('M196-4c: resolver pre-writing the shared generationTag cannot mask a mid-run generation bump', () => {
+  // generationTag() reuses one object while the generation is stable
+  // (zero allocation, M196-4b). penRunCore must snapshot the tag's scalar
+  // values, never hold the shared object: a resolver that bumps
+  // epoch/metricsRev on the held tag to the *next* values and then
+  // invalidates would otherwise make the before/after reads agree on
+  // mixed-generation geometry (tier 1, reason ok), defeating M196-3c.
+  function runTampered(bothFields) {
+    const ctrl = new FontGenerationController({ epoch: 1, metricsRev: 1, prebakedVerified: true });
+    let bumped = false;
+    let cache;
+    const resolver = (fk, cp) => {
+      if (cp === 86 && !bumped) {
+        bumped = true;
+        const tag = cache.generationTag();
+        tag.epoch = ctrl.epoch + 1;
+        if (bothFields) {
+          tag.metricsRev = ctrl.metricsRev + 1;
+          ctrl.invalidate({ metricsRev: ctrl.metricsRev + 1 });
+        } else {
+          ctrl.invalidate('prewrite-epoch');
+        }
+        return 11;
+      }
+      if (cp === 86) return ctrl.epoch === 1 ? 11 : 99;
+      return 10;
+    };
+    cache = new AdvanceCache({
+      generation: ctrl,
+      advanceResolver: resolver,
+      advanceResolverArg: 'fontKeyId_cp',
+    });
+    const r = penRun({
+      text: 'AV',
+      fontKeyId: 1,
+      advancesRef: cache,
+      availWidth: 100,
+      fixedWidth: true,
+      intrinsicWidthIsolation: true,
+      whiteSpace: 'nowrap',
+    });
+    assert.equal(r.tier, 2, bothFields
+      ? 'epoch+metricsRev pre-write must not mask the mid-run bump'
+      : 'epoch pre-write must not mask the mid-run bump');
+    assert.equal(r.reason, 'font-generation-mismatch');
+    assert.equal(r.needsLayout, true);
+    assert.equal(cache.peekCharAdvance(1, 86), undefined, 'stale-generation value still not cached');
+    const r2 = penRun({
+      text: 'AV',
+      fontKeyId: 1,
+      advancesRef: cache,
+      availWidth: 200,
+      fixedWidth: true,
+      intrinsicWidthIsolation: true,
+      whiteSpace: 'nowrap',
+    });
+    assert.equal(r2.tier, 1, 'clean run under the new generation is tier 1 again');
+    assert.equal(r2.widths[1], 99);
+  }
+  runTampered(false);
+  runTampered(true);
+});

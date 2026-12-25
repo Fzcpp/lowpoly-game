@@ -226,11 +226,11 @@ function cacheGenerationTag(ref) {
   return null;
 }
 
-function sameGenerationTag(a, b) {
-  if (!a || !b) return true;
-  if (a.epoch === undefined && a.metricsRev === undefined) return true;
-  if (b.epoch === undefined && b.metricsRev === undefined) return true;
-  return a.epoch === b.epoch && a.metricsRev === b.metricsRev;
+function sameGenerationScalars(epochA, metricsRevA, readableA, epochB, metricsRevB, readableB) {
+  if (!readableA || !readableB) return true;
+  if (epochA === undefined && metricsRevA === undefined) return true;
+  if (epochB === undefined && metricsRevB === undefined) return true;
+  return epochA === epochB && metricsRevA === metricsRevB;
 }
 
 // Zero-allocation hot path. Every intermediate lives either in the
@@ -306,7 +306,23 @@ function penRunCore(
 
   const stepOrigins = new Float32Array(n);
 
-  const genTagBefore = cacheGenerationTag(advancesRef);
+  // AdvanceCache reuses one tag object while the generation is stable
+  // (zero allocation), so copy its scalars out now: holding the object
+  // across the run would let a resolver callback rewrite the
+  // before-image to the after-values and hide a mid-run bump.
+  const genTagObjBefore = cacheGenerationTag(advancesRef);
+  let genEpochBefore;
+  let genMetricsRevBefore;
+  let genReadableBefore = false;
+  if (genTagObjBefore) {
+    try {
+      genEpochBefore = genTagObjBefore.epoch;
+      genMetricsRevBefore = genTagObjBefore.metricsRev;
+      genReadableBefore = true;
+    } catch {
+      genReadableBefore = false;
+    }
+  }
   const kernLookup = makeKernLookupPositional(kerningResolver, kerningTableRaw, kernFallbackRef, fontKeyId);
 
   const ls = Math.fround(letterSpacingToAdd);
@@ -495,7 +511,23 @@ function penRunCore(
   // Generation alignment: if the advances source is generation-bound
   // (AdvanceCache with a controller), a callback that bumped the generation
   // mid-run must not leave tier-1 geometry assembled from mixed generations.
-  const generationAligned = sameGenerationTag(genTagBefore, cacheGenerationTag(advancesRef));
+  let generationAligned = true;
+  {
+    const genTagObjAfter = cacheGenerationTag(advancesRef);
+    let genEpochAfter;
+    let genMetricsRevAfter;
+    let genReadableAfter = false;
+    if (genTagObjAfter) {
+      try {
+        genEpochAfter = genTagObjAfter.epoch;
+        genMetricsRevAfter = genTagObjAfter.metricsRev;
+        genReadableAfter = true;
+      } catch {
+        genReadableAfter = false;
+      }
+    }
+    generationAligned = sameGenerationScalars(genEpochBefore, genMetricsRevBefore, genReadableBefore, genEpochAfter, genMetricsRevAfter, genReadableAfter);
+  }
 
   const tier = fastPath && !needsLayout && generationAligned ? 1 : 2;
   let reason = 'ok';
