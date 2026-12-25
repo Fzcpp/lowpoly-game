@@ -1006,7 +1006,7 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       if (!op.op && (op.prop || op.property)) {
         const explicitTargetRef = firstDefined(op, ['key', 'nodeKey', 'nodeId', 'id', 'kernelNodeId']);
         const hasNamedLocalIndex = op.nodeLocalIndex !== undefined || op.localNodeIndex !== undefined || op.targetLocalIndex !== undefined;
-        const hasIndexRef = typeof op.index === 'number';
+        const hasIndexRef = op.index !== undefined && op.index !== null;
         const explicitLocalRaw = hasNamedLocalIndex
           ? (op.nodeLocalIndex ?? op.localNodeIndex ?? op.targetLocalIndex)
           : (hasIndexRef ? op.index : undefined);
@@ -1240,7 +1240,7 @@ function resolveTargetLocal(model, item, options = {}) {
   if (item.localNodeIndex !== undefined) return Number(item.localNodeIndex);
   if (item.nodeLocalIndex !== undefined) return Number(item.nodeLocalIndex);
   if (item.targetLocalIndex !== undefined) return Number(item.targetLocalIndex);
-  if (item.index !== undefined && typeof item.index === 'number') return item.index;
+  if (item.index !== undefined && item.index !== null) return Number(item.index);
   if (item.kernelNodeId !== undefined && item.kernelNodeId !== null) {
     // kernelNodeId lives in the kernel-id namespace only: resolve strictly through
     // keyById (kernel id -> model key). Never fall back to a same-valued model key,

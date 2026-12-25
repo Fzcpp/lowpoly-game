@@ -201,7 +201,7 @@ function assertPaintPropOpsTargetExisting(entry, ops) {
     return undefined;
   };
   ops.forEach((op, index) => {
-    const localRaw = op.nodeLocalIndex ?? op.localNodeIndex ?? op.targetLocalIndex ?? (typeof op.index === 'number' ? op.index : undefined);
+    const localRaw = op.nodeLocalIndex ?? op.localNodeIndex ?? op.targetLocalIndex ?? (op.index !== undefined && op.index !== null ? op.index : undefined);
     if (localRaw !== undefined && localRaw !== null && localRaw !== '') {
       const local = Number(localRaw);
       if (!Number.isInteger(local) || local < 0 || local >= ordered.length) {
