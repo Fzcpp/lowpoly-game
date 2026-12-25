@@ -412,6 +412,126 @@ function compareRecomputed(problems, label, actual, expected) {
   if (actual !== expected) problems.push(`${label}=${actual} vs recomputed=${expected}`);
 }
 
+const DYNAMIC_FLAGS = [
+  { flag: 'hasDynamicText', slot: 'TextSlot', reason: 'dynamic-text-slot' },
+  { flag: 'hasDynamicAttr', slot: 'AttrSlot', reason: 'dynamic-attr-slot' },
+  { flag: 'hasDynamicClass', slot: 'ClassSlot', reason: 'dynamic-class-slot' },
+  { flag: 'hasDynamicStyle', slot: 'StyleSlot', reason: 'dynamic-style-slot' },
+  { flag: 'hasDynamicFragment', slot: 'FragmentSlot', reason: 'dynamic-fragment-slot' },
+];
+const ISOLATION_STATES = ['not-compiled', 'no-text-slots', 'isolated', 'not-isolated'];
+const L1_ADMISSIONS = ['not-probed', 'admitted', 'rejected'];
+
+// Row-internal cross-checks: a tamper that moves the detail row, the per-game
+// summary and the totals together still has to keep each row's own fields
+// mutually consistent (classification vs dynamic flags, slotTotal vs the five
+// slot counts, isolation state vs its counts, reasons vs classification).
+// Fields without an independent in-row derivation (externalDepsCount vs its
+// sub-counts — the landed snapshot predates that subsum) are only
+// shape-checked, never recomputed.
+function checkRowConsistency(problems, gid, t) {
+  const at = `game ${gid} template ${t.templateSourceId}`;
+  const countsOk = isObjectLike(t.slotCounts)
+    && SLOT_TYPES.every((k) => Number.isInteger(t.slotCounts[k]) && t.slotCounts[k] >= 0);
+  if (countsOk) {
+    for (const d of DYNAMIC_FLAGS) {
+      if (t[d.flag] !== true && t[d.flag] !== false) {
+        problems.push(`${at} ${d.flag}=${t[d.flag]} (expected boolean)`);
+      } else if (t.slotCounts[d.slot] > 0 && t[d.flag] !== true) {
+        problems.push(`${at} ${d.flag}=${t[d.flag]} but slotCounts.${d.slot}=${t.slotCounts[d.slot]} (expected true)`);
+      }
+    }
+    if (CLASSIFICATIONS.includes(t.classification)
+      && DYNAMIC_FLAGS.every((d) => t[d.flag] === true || t[d.flag] === false)) {
+      const expectedClass = (t.hasDynamicClass || t.hasDynamicStyle || t.hasDynamicFragment)
+        ? 'DYNAMIC_ONLY'
+        : (t.hasDynamicText || t.hasDynamicAttr)
+          ? 'NEEDS_DYNAMIC_SLOTS'
+          : 'CLONE_READY';
+      compareRecomputed(problems, `${at} classification`, t.classification, expectedClass);
+    }
+    const slotSum = SLOT_TYPES.reduce((s, k) => s + t.slotCounts[k], 0);
+    if (!Number.isInteger(t.slotTotal) || t.slotTotal < 0) {
+      problems.push(`${at} slotTotal=${t.slotTotal} (expected non-negative integer)`);
+    } else {
+      compareRecomputed(problems, `${at} slotTotal`, t.slotTotal, slotSum);
+    }
+  }
+  if (!Number.isInteger(t.externalDepsCount) || t.externalDepsCount < 0) {
+    problems.push(`${at} externalDepsCount=${t.externalDepsCount} (expected non-negative integer)`);
+  }
+  if (!Number.isInteger(t.pseudoElementCount) || t.pseudoElementCount < 0) {
+    problems.push(`${at} pseudoElementCount=${t.pseudoElementCount} (expected non-negative integer)`);
+  }
+  if (CLASSIFICATIONS.includes(t.classification) && countsOk
+    && DYNAMIC_FLAGS.every((d) => t[d.flag] === true || t[d.flag] === false)) {
+    if (!Array.isArray(t.reasons) || t.reasons.some((r) => typeof r !== 'string')) {
+      problems.push(`${at} reasons must be an array of strings`);
+    } else {
+      const required = t.classification === 'CLONE_READY'
+        ? ['static-clone-only']
+        : DYNAMIC_FLAGS.filter((d) => t[d.flag] === true).map((d) => d.reason);
+      for (const r of required) {
+        if (!t.reasons.includes(r)) problems.push(`${at} reasons=${JSON.stringify(t.reasons)} missing ${r}`);
+      }
+      if (t.classification !== 'CLONE_READY' && t.reasons.includes('static-clone-only')) {
+        problems.push(`${at} reasons=${JSON.stringify(t.reasons)} contains static-clone-only for ${t.classification}`);
+      }
+      const sorted = [...t.reasons].sort(codeUnitCompare);
+      if (JSON.stringify(t.reasons) !== JSON.stringify(sorted)) {
+        problems.push(`${at} reasons=${JSON.stringify(t.reasons)} not sorted`);
+      }
+      if (new Set(t.reasons).size !== t.reasons.length) {
+        problems.push(`${at} reasons=${JSON.stringify(t.reasons)} has duplicates`);
+      }
+    }
+  }
+  const iso = t.intrinsicWidthIsolation;
+  if (!isObjectLike(iso) || !ISOLATION_STATES.includes(iso.state)) {
+    problems.push(`${at} intrinsicWidthIsolation.state=${iso?.state} (expected one of ${ISOLATION_STATES.join(', ')})`);
+  } else {
+    if (!Number.isInteger(iso.textSlotCount) || iso.textSlotCount < 0
+      || !Number.isInteger(iso.isolatedTextSlotCount) || iso.isolatedTextSlotCount < 0
+      || iso.isolatedTextSlotCount > iso.textSlotCount
+      || typeof iso.allTextSlotsIsolated !== 'boolean') {
+      problems.push(`${at} intrinsicWidthIsolation counts inconsistent (textSlotCount=${iso.textSlotCount} isolatedTextSlotCount=${iso.isolatedTextSlotCount} allTextSlotsIsolated=${iso.allTextSlotsIsolated})`);
+    }
+    const expectedState = iso.source === 'm0a-only' && iso.textSlotCount === 0
+      ? 'not-compiled'
+      : iso.textSlotCount === 0
+        ? 'no-text-slots'
+        : (iso.allTextSlotsIsolated === true && iso.isolatedTextSlotCount === iso.textSlotCount)
+          ? 'isolated'
+          : 'not-isolated';
+    compareRecomputed(problems, `${at} intrinsicWidthIsolation.state`, iso.state, expectedState);
+  }
+  if (!L1_ADMISSIONS.includes(t.l1Admission)) {
+    problems.push(`${at} l1Admission=${t.l1Admission} (expected one of ${L1_ADMISSIONS.join(', ')})`);
+  }
+  if (t.l1Tier !== null && !(Number.isInteger(t.l1Tier) && t.l1Tier >= 0)) {
+    problems.push(`${at} l1Tier=${t.l1Tier} (expected null or non-negative integer)`);
+  }
+  if (t.l1Admission === 'admitted' && t.l1Tier !== 1) {
+    problems.push(`${at} l1Admission=admitted but l1Tier=${t.l1Tier} (expected 1)`);
+  }
+  if (t.l1Admission === 'not-probed' && t.l1Tier !== null) {
+    problems.push(`${at} l1Admission=not-probed but l1Tier=${t.l1Tier} (expected null)`);
+  }
+}
+
+function checkSummaryKeys(problems, label, byClassification, slotTotals) {
+  if (isObjectLike(byClassification)) {
+    for (const k of Object.keys(byClassification)) {
+      if (!CLASSIFICATIONS.includes(k)) problems.push(`${label}.byClassification unexpected key ${k}`);
+    }
+  }
+  if (isObjectLike(slotTotals)) {
+    for (const k of Object.keys(slotTotals)) {
+      if (!SLOT_TYPES.includes(k)) problems.push(`${label}.slotTotals unexpected key ${k}`);
+    }
+  }
+}
+
 function checkResultConsistency(result) {
   // Recompute every summary from the detail rows and compare against both
   // the per-game summary and the top-level totals. Comparing totals only
@@ -428,6 +548,14 @@ function checkResultConsistency(result) {
     else seenGames.add(gid);
     if (typeof g.gitCommit !== 'string' || !GIT_COMMIT_RE.test(g.gitCommit)) {
       problems.push(`game ${gid} gitCommit=${g.gitCommit} (expected 40-hex snapshot commit)`);
+    }
+    if (g.artifactStatus !== undefined && g.artifactStatus !== 'present' && g.artifactStatus !== 'pending-missing-artifact') {
+      problems.push(`game ${gid} artifactStatus=${g.artifactStatus} (expected present or pending-missing-artifact)`);
+    }
+    if (g.topTemplatesTotalAvailable !== undefined
+      && (!Number.isInteger(g.topTemplatesTotalAvailable) || g.topTemplatesTotalAvailable < 0
+        || (Array.isArray(g.templates) && g.topTemplatesTotalAvailable < g.templates.length))) {
+      problems.push(`game ${gid} topTemplatesTotalAvailable=${g.topTemplatesTotalAvailable} (expected integer >= templates.length)`);
     }
     if (!Array.isArray(g.templates)) {
       problems.push(`game ${gid} templates must be an array`);
@@ -464,6 +592,7 @@ function checkResultConsistency(result) {
         problems.push(`game ${gid} template ${sid} skeletonElementCount=${t.skeletonElementCount} (expected non-negative integer)`);
         rowOk = false;
       }
+      checkRowConsistency(problems, gid, t);
       if (rowOk) { validRows.push(t); allRows.push(t); }
     }
     const s = g.summary;
@@ -478,9 +607,8 @@ function checkResultConsistency(result) {
     }
     compareRecomputed(problems, `game ${gid} summary.skeletonNodeTotal`, s.skeletonNodeTotal, recomputed.skeletonNodeTotal);
     compareRecomputed(problems, `game ${gid} summary.cloneReadySkeletonNodes`, s.cloneReadySkeletonNodes, recomputed.cloneReadySkeletonNodes);
-    if (s.cloneReadyShare !== undefined) {
-      compareRecomputed(problems, `game ${gid} summary.cloneReadyShare`, s.cloneReadyShare, recomputed.cloneReadyShare);
-    }
+    compareRecomputed(problems, `game ${gid} summary.cloneReadyShare`, s.cloneReadyShare, recomputed.cloneReadyShare);
+    checkSummaryKeys(problems, `game ${gid} summary`, s.byClassification, s.slotTotals);
   }
   const totals = result.totals;
   const recomputedTotals = summarizeTemplates(allRows);
@@ -493,9 +621,8 @@ function checkResultConsistency(result) {
   }
   compareRecomputed(problems, 'totals.skeletonNodeTotal', totals.skeletonNodeTotal, recomputedTotals.skeletonNodeTotal);
   compareRecomputed(problems, 'totals.cloneReadySkeletonNodes', totals.cloneReadySkeletonNodes, recomputedTotals.cloneReadySkeletonNodes);
-  if (totals.cloneReadyShare !== undefined) {
-    compareRecomputed(problems, 'totals.cloneReadyShare', totals.cloneReadyShare, recomputedTotals.cloneReadyShare);
-  }
+  compareRecomputed(problems, 'totals.cloneReadyShare', totals.cloneReadyShare, recomputedTotals.cloneReadyShare);
+  checkSummaryKeys(problems, 'totals', totals.byClassification, totals.slotTotals);
   return problems;
 }
 

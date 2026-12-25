@@ -376,6 +376,70 @@ test('M178 R1: markdown rejects forged snapshot commit', () => {
   assert.match(renderMarkdownReport(result), /0123456789abcdef/);
 });
 
+test('M178 R1: markdown rejects classification decoupled from slot flags (full-consistent tamper)', () => {
+  const result = auditM0aReport(reportWith([['g', [tmpl('a.ts:1:1', {}), tmpl('a.ts:2:1', { TextSlot: 1 })]]]), {});
+  // Fully consistent tamper: detail row, per-game summary, totals and
+  // cloneReadySkeletonNodes all move together, so totals-vs-summary and
+  // totals-vs-rows checks alone pass. Only the row's own dynamic flags
+  // (all false for a.ts:1:1) expose the forged DYNAMIC_ONLY classification.
+  const forged = JSON.parse(JSON.stringify(result));
+  const row = forged.games[0].templates[0];
+  row.classification = 'DYNAMIC_ONLY';
+  forged.games[0].summary.byClassification.CLONE_READY -= 1;
+  forged.games[0].summary.byClassification.DYNAMIC_ONLY += 1;
+  forged.totals.byClassification.CLONE_READY -= 1;
+  forged.totals.byClassification.DYNAMIC_ONLY += 1;
+  forged.games[0].summary.cloneReadySkeletonNodes -= row.skeletonElementCount;
+  forged.totals.cloneReadySkeletonNodes -= row.skeletonElementCount;
+  forged.games[0].summary.cloneReadyShare = 0;
+  forged.totals.cloneReadyShare = 0;
+  assert.throws(() => renderMarkdownReport(forged), /classification/);
+});
+
+test('M178 R1: markdown rejects row-internal inconsistencies in printed fields', () => {
+  const result = auditM0aReport(reportWith([['g', [tmpl('a.ts:1:1', { TextSlot: 1 })]]]), {});
+
+  const flagFlip = JSON.parse(JSON.stringify(result));
+  flagFlip.games[0].templates[0].hasDynamicText = false;
+  assert.throws(() => renderMarkdownReport(flagFlip), /hasDynamicText|classification/);
+
+  const slotTotalBad = JSON.parse(JSON.stringify(result));
+  slotTotalBad.games[0].templates[0].slotTotal = 999;
+  assert.throws(() => renderMarkdownReport(slotTotalBad), /slotTotal/);
+
+  const reasonsBad = JSON.parse(JSON.stringify(result));
+  reasonsBad.games[0].templates[0].reasons = ['static-clone-only'];
+  assert.throws(() => renderMarkdownReport(reasonsBad), /reasons/);
+
+  const isoForged = JSON.parse(JSON.stringify(result));
+  isoForged.games[0].templates[0].intrinsicWidthIsolation.state = 'isolated';
+  assert.throws(() => renderMarkdownReport(isoForged), /intrinsicWidthIsolation|isolation/);
+
+  const l1Forged = JSON.parse(JSON.stringify(result));
+  l1Forged.games[0].templates[0].l1Admission = 'admitted';
+  assert.throws(() => renderMarkdownReport(l1Forged), /l1Admission|l1Tier/);
+
+  const depsBad = JSON.parse(JSON.stringify(result));
+  depsBad.games[0].templates[0].externalDepsCount = -1;
+  assert.throws(() => renderMarkdownReport(depsBad), /externalDepsCount/);
+
+  const removedShare = JSON.parse(JSON.stringify(result));
+  delete removedShare.totals.cloneReadyShare;
+  assert.throws(() => renderMarkdownReport(removedShare), /cloneReadyShare/);
+
+  const removedGameShare = JSON.parse(JSON.stringify(result));
+  delete removedGameShare.games[0].summary.cloneReadyShare;
+  assert.throws(() => renderMarkdownReport(removedGameShare), /cloneReadyShare/);
+
+  const badArtifact = JSON.parse(JSON.stringify(result));
+  badArtifact.games[0].artifactStatus = 'bogus';
+  assert.throws(() => renderMarkdownReport(badArtifact), /artifactStatus/);
+
+  const extraClassKey = JSON.parse(JSON.stringify(result));
+  extraClassKey.totals.byClassification.BOGUS = 1;
+  assert.throws(() => renderMarkdownReport(extraClassKey), /byClassification/);
+});
+
 test('M178: CLI missing value throws honestly, flag-like value is kept', () => {
   assert.throws(() => parseAuditCliArgs(['--m0a']), /--m0a requires a value/);
   assert.throws(() => parseAuditCliArgs(['--games-root']), /--games-root requires a value/);
