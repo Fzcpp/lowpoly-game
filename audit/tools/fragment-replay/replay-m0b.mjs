@@ -350,7 +350,9 @@ export function replayEvents(events, profile, options = {}) {
     throw new TypeError('replayEvents: options.clock must be a function');
   }
   const profileSpec = typeof profile === 'string'
-    ? (REPLAY_PROFILES[profile] ? snapshotProfileSpec(REPLAY_PROFILES[profile], `'${profile}'`) : null)
+    ? (Object.prototype.hasOwnProperty.call(REPLAY_PROFILES, profile)
+      ? snapshotProfileSpec(REPLAY_PROFILES[profile], `'${profile}'`)
+      : null)
     : (profile ? snapshotProfileSpec(profile, '(custom object)') : null);
   if (!profileSpec) throw new Error(`Unknown replay profile: ${String(profile)}`);
 
@@ -712,7 +714,9 @@ export function runM0bReplay(options = {}) {
     }
   }
 
-  const games = {};
+  // Null-prototype map so a manifest id of '__proto__' round-trips through
+  // JSON instead of being swallowed by the Object.prototype setter.
+  const games = Object.create(null);
   for (const [gameId, fileName] of gameFiles) {
     if (wanted !== null && !wanted.includes(gameId)) continue;
     const fullPath = path.join(reportsDir, fileName);
@@ -811,6 +815,14 @@ function isPathInsideDir(candidate, dir) {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+// True when `candidate` is the same directory as `dir` or an ancestor of it:
+// writing a replay file there would nest the baselined reports path inside
+// it, defeating the guard below for `--out reports`.
+function isPathAncestorOfDir(candidate, dir) {
+  const rel = path.relative(candidate, dir);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
 function isMainModule() {
   const entry = process.argv[1];
   if (!entry) return false;
@@ -832,7 +844,12 @@ if (isMainModule()) {
         // and if a custom --reports-dir points elsewhere, the default
         // baselined reports directory is still protected.
         const reportsDirAbs = cli.reportsDir ? path.resolve(cli.reportsDir) : DEFAULT_REPORTS_DIR;
-        if (isPathInsideDir(outDir, reportsDirAbs) || isPathInsideDir(outDir, DEFAULT_REPORTS_DIR)) {
+        if (
+          isPathInsideDir(outDir, reportsDirAbs)
+          || isPathInsideDir(outDir, DEFAULT_REPORTS_DIR)
+          || isPathAncestorOfDir(outDir, reportsDirAbs)
+          || isPathAncestorOfDir(outDir, DEFAULT_REPORTS_DIR)
+        ) {
           throw new Error(
             `--out '${outDir}' must not be inside the baselined reports directory '${reportsDirAbs}'; pass --out <temp dir> for trial runs`,
           );

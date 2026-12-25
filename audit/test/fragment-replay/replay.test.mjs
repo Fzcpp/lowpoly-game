@@ -389,6 +389,48 @@ test('M160 D3: CLI honestly rejects unknown --game, unknown flags and missing va
   }
 });
 
+test('M160 P2-1: replayEvents rejects inherited-property profile ids as Unknown replay profile', () => {
+  const phys = reconstructPhysicalElementEvents(extractInnerHTMLSamples(advBoxReport).samples);
+  for (const pid of ['__proto__', 'constructor', 'toString']) {
+    assert.throws(
+      () => replayEvents(phys.events, pid),
+      new RegExp(`^Error: Unknown replay profile: ${pid === '__proto__' ? '__proto__' : pid}$`),
+      `profile '${pid}' must be rejected as unknown, not resolved through the prototype chain`,
+    );
+  }
+  assert.equal({}.polluted, undefined, 'no prototype pollution');
+});
+
+test('M160 P2-2: runM0bReplay preserves a __proto__ manifest game id through JSON', () => {
+  const report = { ...advBoxReport, game: '__proto__' };
+  fs.writeFileSync(path.join(DEFAULT_REPORTS_DIR, 'runtime-proto-game.json'), JSON.stringify(report), 'utf8');
+  try {
+    const result = runM0bReplay({
+      reportsDir: DEFAULT_REPORTS_DIR,
+      gameFiles: [['__proto__', 'runtime-proto-game.json']],
+    });
+    assert.deepEqual(Object.keys(result.games), ['__proto__']);
+    const roundTripped = JSON.parse(JSON.stringify(result));
+    assert.deepEqual(Object.keys(roundTripped.games), ['__proto__']);
+  } finally {
+    fs.rmSync(path.join(DEFAULT_REPORTS_DIR, 'runtime-proto-game.json'), { force: true });
+  }
+});
+
+test('M160 P2-3: CLI refuses --out equal to or an ancestor of the baselined reports directory', () => {
+  const parent = path.dirname(DEFAULT_REPORTS_DIR); // reports/
+  const replayFileInParent = path.join(parent, 'fragment-pipeline-m0b-replay.json');
+  try {
+    const proc = runFragmentReplayCli(['--out', parent]);
+    assert.notEqual(proc.status, 0, `--out on the reports parent must exit nonzero, got ${proc.status}`);
+    assert.match(proc.stderr, /must not be inside/);
+    assert.equal(fs.existsSync(replayFileInParent), false, 'no replay JSON may be written into the baselined reports parent');
+  } finally {
+    // Defensive cleanup for the red (pre-fix) run, which writes the file.
+    fs.rmSync(replayFileInParent, { force: true });
+  }
+});
+
 test('M160 D3b: CLI refuses --out inside the baselined reports directory (no replay file lands in reports/m0b)', () => {
   const replayFileInReports = path.join(DEFAULT_REPORTS_DIR, 'fragment-pipeline-m0b-replay.json');
   try {
