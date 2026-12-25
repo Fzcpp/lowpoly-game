@@ -904,6 +904,65 @@ test('compareTraces honesty: Map/Set/class-instance values are extracted structu
   assert.equal(compareTraces(mk(() => 1), mk(() => 1)).matched, false, 'distinct same-source functions must never match on source text');
 });
 
+test('compareTraces honesty: extra own properties on exotic/array values never fold away (M177 P2-1\' residual)', () => {
+  const mk = (v) => ({ caseId: 'adv', events: [], steps: [{ index: 0, op: 'x', v }], moBatches: [], finalDom: { outerHTML: '<div></div>' } });
+  // Extra own properties (beyond the structural payload) must participate in comparison:
+  // Map/Set entries, Date ms, RegExp source/lastIndex, bytes were compared, but attached
+  // own fields were silently dropped, so values differing only there falsely matched.
+  const mapA = new Map([['a', 1]]); mapA.extra = 1;
+  const mapB = new Map([['a', 1]]); mapB.extra = 2;
+  assert.equal(compareTraces(mk(mapA), mk(mapB)).matched, false, 'Maps differing only in an attached own property must mismatch');
+  const mapC = new Map([['a', 1]]); mapC.extra = 1;
+  assert.equal(compareTraces(mk(mapA), mk(mapC)).matched, true, 'Maps with identical entries and attached properties must match');
+  const setA = new Set([1]); setA.extra = 1;
+  const setB = new Set([1]); setB.extra = 2;
+  assert.equal(compareTraces(mk(setA), mk(setB)).matched, false, 'Sets differing only in an attached own property must mismatch');
+  const dateA = new Date(0); dateA.extra = 1;
+  const dateB = new Date(0); dateB.extra = 2;
+  assert.equal(compareTraces(mk(dateA), mk(dateB)).matched, false, 'Dates differing only in an attached own property must mismatch');
+  const reA = /a/g; reA.extra = 1;
+  const reB = /a/g; reB.extra = 2;
+  assert.equal(compareTraces(mk(reA), mk(reB)).matched, false, 'RegExps differing only in an attached own property must mismatch');
+  const taA = new Uint8Array([1, 2]); taA.extra = 1;
+  const taB = new Uint8Array([1, 2]); taB.extra = 2;
+  assert.equal(compareTraces(mk(taA), mk(taB)).matched, false, 'TypedArrays differing only in an attached own property must mismatch');
+  const abA = new ArrayBuffer(2); new Uint8Array(abA).set([1, 2]); abA.extra = 1;
+  const abB = new ArrayBuffer(2); new Uint8Array(abB).set([1, 2]); abB.extra = 2;
+  assert.equal(compareTraces(mk(abA), mk(abB)).matched, false, 'ArrayBuffers differing only in an attached own property must mismatch');
+  const arrA = [1, 2]; arrA.extra = 1;
+  const arrB = [1, 2]; arrB.extra = 2;
+  assert.equal(compareTraces(mk(arrA), mk(arrB)).matched, false, 'arrays differing only in an attached own property must mismatch');
+  const arrC = [1, 2]; arrC.extra = 1;
+  assert.equal(compareTraces(mk(arrA), mk(arrC)).matched, true, 'arrays with identical elements and attached properties must match');
+  assert.equal(compareTraces(mk([1, 2]), mk([1, 2])).matched, true, 'plain arrays without attached properties still match structurally');
+});
+
+test('compareTraces honesty: non-enumerable own fields participate, throwing-getter fallback keeps identity (M177 P2-1\' residual)', () => {
+  const mk = (v) => ({ caseId: 'adv', events: [], steps: [{ index: 0, op: 'x', v }], moBatches: [], finalDom: { outerHTML: '<div></div>' } });
+  // Object.keys() only sees enumerable fields: a class instance whose enumerable fields are
+  // identical but whose non-enumerable own field differs must not silently match.
+  class NE {
+    constructor(x) {
+      this.tag = 'same';
+      Object.defineProperty(this, 'x', { value: x, enumerable: false });
+    }
+  }
+  assert.equal(compareTraces(mk(new NE(1)), mk(new NE(2))).matched, false, 'non-enumerable own field difference must mismatch');
+  assert.equal(compareTraces(mk(new NE(1)), mk(new NE(1))).matched, true, 'identical non-enumerable own fields must match');
+  // The exotic-marker catch fallback carries an identity token: two distinct instances whose
+  // own getter throws (and whose toString is constant) must never match; the same reference must.
+  class OwnThrow {
+    constructor(x) {
+      this._x = x;
+      Object.defineProperty(this, 'boom', { enumerable: true, get() { throw new Error('nope'); } });
+    }
+    toString() { return 'OwnThrow'; }
+  }
+  const t1 = new OwnThrow(1);
+  assert.equal(compareTraces(mk(t1), mk(new OwnThrow(2))).matched, false, 'distinct throwing-getter instances must never match via the catch fallback');
+  assert.equal(compareTraces(mk(t1), mk(t1)).matched, true, 'same throwing-getter instance reference must match');
+});
+
 test('compareTraces honesty: missing/empty trace on either arm never matches (both-empty is honest mismatch, M177 adversarial)', () => {
   const real = { caseId: 'real', events: [{ label: 'a', type: 'click', targetPath: '$root', currentTargetPath: '$root', eventPhase: 2, defaultPrevented: false, cancelable: true }], steps: [], moBatches: [], finalDom: { outerHTML: '<div></div>' } };
   assert.equal(compareTraces(real, real).matched, true, 'same real trace must match');

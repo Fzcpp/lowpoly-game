@@ -56,18 +56,48 @@ function sortEntries(entries) {
     .map(({ pair }) => pair);
 }
 
-function ownFieldsOf(value) {
-  const out = {};
-  for (const k of Object.keys(value).sort()) {
-    if (k === '__proto__' || NON_SEMANTIC_ID_KEYS.has(k)) continue;
-    const v = normalizeTraceValue(value[k], k);
-    if (v !== undefined) out[k] = v;
+// Internal own keys already represented by an exotic payload (e.g. RegExp#lastIndex is
+// folded into the payload string, Error#stack/message into name/message). Excluding them
+// from attached-field extraction avoids double-counting branded internal slots.
+const EXOTIC_INTERNAL_KEYS = {
+  '[object Date]': new Set(),
+  '[object RegExp]': new Set(['lastIndex']),
+  '[object Map]': new Set(),
+  '[object Set]': new Set(),
+  '[object ArrayBuffer]': new Set(),
+  '[object SharedArrayBuffer]': new Set(),
+  '[object Error]': new Set(['message', 'stack']),
+  '[object WeakMap]': new Set(),
+  '[object WeakSet]': new Set(),
+  '[object Promise]': new Set(),
+};
+
+function ownIndexKeysOf(value) {
+  const out = new Set();
+  for (const n of Object.getOwnPropertyNames(value)) {
+    const index = /^\d+$/.test(n) ? Number(n) : NaN;
+    if (Number.isInteger(index) && index < value.length) out.add(n);
   }
-  // Symbol-keyed own fields are invisible to Object.keys(); dropping them would
+  return out;
+}
+
+function ownFieldsOf(value, internalKeys = null) {
+  const out = {};
+  const enumKeys = new Set(Object.keys(value));
+  for (const k of Object.getOwnPropertyNames(value).sort()) {
+    if (k === '__proto__' || NON_SEMANTIC_ID_KEYS.has(k)) continue;
+    if (internalKeys && internalKeys.has(k)) continue;
+    const v = normalizeTraceValue(value[k], k);
+    if (v === undefined) continue;
+    // Non-enumerable own fields are real state too: enumerating every own key means a
+    // non-enumerable field difference no longer folds away. Tag those entries so they can
+    // never collide with an enumerable field carrying the same normalized value.
+    out[k] = enumKeys.has(k) ? v : { $nonEnum: v };
+  }
+  // Symbol-keyed own fields are invisible to key enumeration; dropping them would
   // silently collapse objects differing only there. Keep them as sorted pairs
   // keyed by the symbol description (cross-arm symbols compare by description).
   const symEntries = Object.getOwnPropertySymbols(value)
-    .filter((s) => Object.prototype.propertyIsEnumerable.call(value, s))
     .map((s) => [String(s), normalizeTraceValue(value[s])])
     .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : stableKeyOf(a[1]) < stableKeyOf(b[1]) ? -1 : 1));
   if (symEntries.length > 0) out.$symbolFields = symEntries;
@@ -91,26 +121,34 @@ function exoticMarker(value) {
   const ctor = (value.constructor && typeof value.constructor.name === 'string' && value.constructor.name) || 'Object';
   const tag = tagOf(value);
   let payload;
+  // Attached own fields participate for every exotic branch: a Map/Date/RegExp/buffer with
+  // an extra own property differs from one without it, even when the structural payload
+  // (entries/ms/source/bytes) is identical. Branded internal slots are excluded (see
+  // EXOTIC_INTERNAL_KEYS); typed-array element indices are covered by `bytes` instead.
+  const attachedFields = (internalKeys = null, exclude = null) => {
+    const fields = ownFieldsOf(value, internalKeys);
+    return exclude ? Object.fromEntries(Object.entries(fields).filter(([k]) => !exclude.has(k))) : fields;
+  };
   if (tag === '[object Date]') {
     const ms = Date.prototype.getTime.call(value);
-    payload = { value: Number.isFinite(ms) ? ms : 'invalid-date' };
+    payload = { value: Number.isFinite(ms) ? ms : 'invalid-date', fields: attachedFields(EXOTIC_INTERNAL_KEYS[tag]) };
   } else if (tag === '[object RegExp]') {
-    payload = { value: `${RegExp.prototype.toString.call(value)}@${value.lastIndex}` };
+    payload = { value: `${RegExp.prototype.toString.call(value)}@${value.lastIndex}`, fields: attachedFields(EXOTIC_INTERNAL_KEYS[tag]) };
   } else if (tag === '[object Map]' || tag === '[object Set]') {
-    payload = { entries: sortEntries(collectionEntries(value)) };
+    payload = { entries: sortEntries(collectionEntries(value)), fields: attachedFields(EXOTIC_INTERNAL_KEYS[tag]) };
   } else if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') {
-    payload = { bytes: Array.from(new Uint8Array(value)) };
+    payload = { bytes: Array.from(new Uint8Array(value)), fields: attachedFields(EXOTIC_INTERNAL_KEYS[tag]) };
   } else if (ArrayBuffer.isView(value)) {
-    payload = { bytes: Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)) };
+    payload = { bytes: Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)), fields: attachedFields(null, ownIndexKeysOf(value)) };
   } else if (tag === '[object Error]' || value instanceof Error) {
-    payload = { name: value.name, message: value.message, fields: ownFieldsOf(value) };
+    payload = { name: value.name, message: value.message, fields: attachedFields(EXOTIC_INTERNAL_KEYS['[object Error]']) };
   } else if (tag === '[object WeakMap]' || tag === '[object WeakSet]' || tag === '[object Promise]') {
-    payload = { valueIrrecoverable: true, identity: irrecoverableToken(value), fields: ownFieldsOf(value) };
+    payload = { valueIrrecoverable: true, identity: irrecoverableToken(value), fields: attachedFields(EXOTIC_INTERNAL_KEYS[tag]) };
   } else {
-    const fields = ownFieldsOf(value);
+    const fields = attachedFields();
     // Empty own-field payloads on non-plain prototypes are irrecoverable: private
-    // fields (#x) and non-enumerable state cannot be enumerated from JS, so two
-    // distinct instances would silently collapse. Keep identity semantics instead.
+    // fields (#x) cannot be enumerated from JS, so two distinct instances would
+    // silently collapse. Keep identity semantics instead.
     payload = Object.keys(fields).length === 0
       ? { valueIrrecoverable: true, identity: irrecoverableToken(value), fields }
       : { fields };
@@ -129,7 +167,16 @@ export function normalizeTraceValue(value, keyHint = '') {
   if (typeof value === 'symbol') return { $nonJson: 'symbol' };
   if (typeof value === 'function') return { $nonJson: 'function', valueIrrecoverable: true, identity: irrecoverableToken(value) };
   if (Array.isArray(value)) {
-    return value.map((item) => normalizeTraceValue(item)).filter((v) => v !== undefined);
+    const items = value.map((item) => normalizeTraceValue(item)).filter((v) => v !== undefined);
+    // Attached own properties (beyond elements) are real state too: wrap them in an
+    // exotic marker so [1,2] with .extra=1 can never fold equal to one without it.
+    // `length` is an own (non-enumerable) property of every array but is already carried
+    // by the element list itself, so it must not count as an attached property.
+    const props = ownFieldsOf(value, ownIndexKeysOf(value));
+    delete props.length;
+    return Object.keys(props).length > 0
+      ? { $nonJson: 'array', items, fields: props }
+      : items;
   }
   if (typeof value === 'object') {
     const proto = Object.getPrototypeOf(value);
@@ -140,7 +187,10 @@ export function normalizeTraceValue(value, keyHint = '') {
         const ctor = (value.constructor && value.constructor.name) || 'Object';
         let text = '';
         try { text = String(value); } catch { /* keep empty */ }
-        return { $nonJson: 'object', ctor, value: text, valueIrrecoverable: true };
+        // The fallback must keep identity semantics like WeakMap/Promise/function branches:
+        // without an identity token, distinct instances with the same ctor/String() (e.g. two
+        // instances each carrying a throwing own getter) would silently match.
+        return { $nonJson: 'object', ctor, value: text, valueIrrecoverable: true, identity: irrecoverableToken(value) };
       }
     }
     const out = ownFieldsOf(value);
