@@ -1802,6 +1802,16 @@ test('M343 teeth: onlyReference/onlyAdapted fail closed (null + measured=false) 
     ['missing node kind', (t) => { t[1].steps[0].snapshot.root = { tag: 'div' }; return t; }, 'optIn:malformed-tree:invalid-node-kind@step0'],
     ['children not an array', (t) => { t[1].steps[0].snapshot.root.children = { 0: { node: 'text', text: 'x' } }; return t; }, 'optIn:malformed-tree:children-not-array@step0'],
     ['null child', (t) => { t[1].steps[0].snapshot.root.children.push(null); return t; }, 'optIn:malformed-tree:child-not-object@step0'],
+    ['cyclic snapshot root reference', (t) => { const root = t[1].steps[0].snapshot.root; root.children.push(root); return t; }, 'optIn:malformed-tree:cycle@step0'],
+    ['over-deep snapshot chain (514 nodes)', (t) => {
+      let node = t[1].steps[0].snapshot.root;
+      for (let i = 0; i < 513; i += 1) {
+        const child = { node: 'element', tag: 'div', attrs: {}, children: [] };
+        node.children.push(child);
+        node = child;
+      }
+      return t;
+    }, 'optIn:malformed-tree:too-deep@step0'],
     ['step count mismatch', (t) => { t[2].steps.push({ index: 1, name: 's1', action: 'waitMs', ok: true, snapshot: { root: nodeRootFixture(), screens: {}, probes: {} } }); return t; }, 'optInAgain:step-count-mismatch(2!=1)'],
     ['settleError on opt-in', (t) => { t[1].steps[0].settleError = 'settle crashed'; return t; }, 'optIn:settle-error'],
     ['seekError on opt-in', (t) => { t[1].steps[0].seekError = 'seek crashed'; return t; }, 'optIn:seek-error'],
@@ -1819,6 +1829,8 @@ test('M343 teeth: onlyReference/onlyAdapted fail closed (null + measured=false) 
     assert.ok(report.p0Projection.formalSchemaGaps.some((g) => g.startsWith('p0.snapshot.onlyReference: unmeasured')), `${label}: onlyReference gap listed`);
     assert.ok(report.p0Projection.formalSchemaGaps.some((g) => g.startsWith('p0.snapshot.onlyAdapted: unmeasured')), `${label}: onlyAdapted gap listed`);
     assert.equal(report.p0Projection.formalSchemaCompliant, false, `${label}: never compliant while unmeasured`);
+    assert.equal(report.ok, false, `${label}: a malformed/failed trace can never produce a green report`);
+    assert.equal(report.gameResults[0].p0Pass, false, `${label}: game p0Pass must fail closed`);
   }
 });
 
@@ -1879,6 +1891,7 @@ test('M343 teeth: optinP0FormalSchemaGaps truth table (M339-aligned) decides for
     ['games unknown id', (p) => { p.games.push('not-a-game'); }, (g) => g.startsWith('p0.games: unknown game "not-a-game"')],
     ['games not an array', (p) => { p.games = 'clash-royale'; }, (g) => g === 'p0.games: missing or not an array'],
     ['games empty', (p) => { p.games = []; }, (g) => g === 'p0.games: empty array'],
+    ['games duplicate id', (p) => { p.games.push('clash-royale'); }, (g) => g === 'p0.games: duplicate game "clash-royale"'],
     ['snapshot missing', (p) => { delete p.snapshot; }, (g) => g === 'p0.snapshot: missing or not an object'],
     ['ignoreRects true', (p) => { p.snapshot.ignoreRects = true; }, (g) => g.startsWith('p0.snapshot.ignoreRects: must be false')],
     ['onlyReference null', (p) => { p.snapshot.onlyReference = null; }, (g) => g.startsWith('p0.snapshot.onlyReference: unmeasured')],

@@ -1747,6 +1747,29 @@ function rawSnapshotTreeProblem(root) {
   return null;
 }
 
+// Reject cyclic / over-deep raw snapshot trees before compareOptInGame runs
+// recursive normalization: those inputs must fail closed, never throw
+// RangeError. Returns `${arm}:malformed-tree:${problem}@step${i}` or null.
+function fatalSnapshotTreeReason(armTraces) {
+  for (const arm of SNAPSHOT_NODE_DIFF_ARMS) {
+    const trace = ownProp(armTraces, arm);
+    if (!trace || typeof trace !== 'object' || Array.isArray(trace)) continue;
+    const steps = traceStepsOf(trace);
+    for (let i = 0; i < steps.length; i += 1) {
+      const step = safeGet(steps, i);
+      const snapshot = ownProp(step, 'snapshot');
+      if (snapshot === READ_FAILED || !snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) continue;
+      const root = ownProp(snapshot, 'root');
+      if (root === READ_FAILED || !root || typeof root !== 'object' || Array.isArray(root)) continue;
+      const problem = rawSnapshotTreeProblem(root);
+      if (problem === 'cycle' || problem === 'too-deep') {
+        return `${arm}:malformed-tree:${problem}@step${i}`;
+      }
+    }
+  }
+  return null;
+}
+
 function snapshotNodeKeySet(snapshot, opts) {
   if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return { ok: false, reason: 'snapshot-not-object' };
   const root = ownProp(snapshot, 'root');
@@ -1921,11 +1944,14 @@ export function optinP0FormalSchemaGaps(projection) {
     }
   }
   if (gamesValid) {
+    const seen = new Set();
     for (const gameId of games) {
+      if (seen.has(gameId)) gaps.push(`p0.games: duplicate game ${JSON.stringify(gameId)}`);
+      seen.add(gameId);
       if (!M2_FORMAL_GAME_SET.has(gameId)) gaps.push(`p0.games: unknown game ${JSON.stringify(gameId)} (not one of the 9 M2 formal games)`);
     }
     for (const required of M2_FORMAL_PREFERRED_GAMES) {
-      if (!games.includes(required)) gaps.push(`p0.games: missing M2 preferred game ${JSON.stringify(required)}`);
+      if (!seen.has(required)) gaps.push(`p0.games: missing M2 preferred game ${JSON.stringify(required)}`);
     }
   }
   const snapshot = ownProp(projection, 'snapshot');
@@ -2111,6 +2137,50 @@ function missingGameResult({ gameId, regions, native, nativeAgain, optIn, optInA
     },
     eventDeterminism: { pass: false, nativeDeterministic: false, optInDeterministic: false, agreementAgain: false },
   };
+}
+
+// Fail-closed result for a cyclic / over-deep snapshot tree: summarizes only
+// sanitized copies (root removed) so no recursive normalizer can overflow,
+// and forces every pass flag false.
+function sanitizeTraceForFailClosedSummary(trace) {
+  if (!trace || typeof trace !== 'object' || Array.isArray(trace)) return trace;
+  const steps = Array.isArray(trace.steps) ? trace.steps : null;
+  if (!steps) return trace;
+  return {
+    ...trace,
+    steps: steps.map((step) => {
+      if (!step || typeof step !== 'object' || Array.isArray(step)) return step;
+      const snapshot = step.snapshot;
+      if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return step;
+      const { root: _root, ...snapshotRest } = snapshot;
+      return { ...step, snapshot: snapshotRest };
+    }),
+  };
+}
+
+function malformedTreeGameResult({ gameId, regions, native, nativeAgain, optIn, optInAgain, liveProbeFields, reason }) {
+  const base = missingGameResult({
+    gameId,
+    regions,
+    native: sanitizeTraceForFailClosedSummary(native),
+    nativeAgain: sanitizeTraceForFailClosedSummary(nativeAgain),
+    optIn: sanitizeTraceForFailClosedSummary(optIn),
+    optInAgain: sanitizeTraceForFailClosedSummary(optInAgain),
+    liveProbeFields,
+  });
+  const missingReasons = {
+    native: armIncompleteReason(native),
+    nativeAgain: armIncompleteReason(nativeAgain),
+    optIn: armIncompleteReason(optIn),
+    optInAgain: armIncompleteReason(optInAgain),
+  };
+  return deepFreeze(snapshotData({
+    ...base,
+    error: `malformed snapshot tree: ${reason}`,
+    malformedSnapshotTree: reason,
+    missingArms: Object.keys(missingReasons).filter((key) => missingReasons[key] !== null),
+    missingReasons,
+  }));
 }
 
 // Compare one game's four ABBA arm traces. All flags fail closed on missing
@@ -2376,16 +2446,28 @@ export function buildOptInP0Section(input = {}) {
     const optIn = byKey.get(`${gameId}::${ARM_OPTIN}`);
     const optInAgain = byKey.get(`${gameId}::${ARM_OPTIN_AGAIN}`);
     const regions = Object.prototype.hasOwnProperty.call(ignoredRegions, gameId) ? ignoredRegions[gameId] : [];
-    const result = compareOptInGame({
-      gameId,
-      native,
-      nativeAgain,
-      optIn,
-      optInAgain,
-      ignoreRects,
-      liveProbeFields: effectiveLiveFields,
-      ignoredDomRegions: regions,
-    });
+    const fatalTreeReason = fatalSnapshotTreeReason({ native, nativeAgain, optIn, optInAgain });
+    const result = fatalTreeReason !== null
+      ? malformedTreeGameResult({
+        gameId,
+        regions,
+        native,
+        nativeAgain,
+        optIn,
+        optInAgain,
+        liveProbeFields: effectiveLiveFields,
+        reason: fatalTreeReason,
+      })
+      : compareOptInGame({
+        gameId,
+        native,
+        nativeAgain,
+        optIn,
+        optInAgain,
+        ignoreRects,
+        liveProbeFields: effectiveLiveFields,
+        ignoredDomRegions: regions,
+      });
     const nodeDiff = measureSnapshotNodeDiff(
       { native, nativeAgain, optIn, optInAgain },
       { ignoredDomRegions: regions, includeRect: ignoreRects !== true },
