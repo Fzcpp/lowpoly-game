@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createScrollCoordinator } from '../../src/scroll-controller/controller.mjs';
 import { createScrollContainer } from '../../src/scroll-controller/scroll-model.mjs';
+import { createRuntime } from '../../src/runtime/slots-update.mjs';
+import { setOffset, getOffset, absoluteRect } from '../../src/runtime/geometry.mjs';
+import { LayoutScheduler } from '../../src/layout-scheduler/scheduler.mjs';
 
 test('M120 increment gate: pure scroll write on 2000-node tree visits O(1) nodes, no sticky eval', () => {
   const coord = createScrollCoordinator({
@@ -270,4 +273,226 @@ test('M120 geometry read without handles never triggers kernel steps and idle re
   assert.ok(metrics.nodeVisitCount <= 3, `handle-less idle read stays O(1), got ${metrics.nodeVisitCount}`);
   assert.equal(metrics.stickyEvalCount, 0);
   assert.equal(metrics.originSyncCount, 0, 'idle read does not re-sync the origin table');
+});
+
+test('M120 R1 P1-1: external G0 tamper is detected and repaired on every geometry read (not just the first)', () => {
+  const runtime = createRuntime({
+    templates: [{
+      templateId: 'scroll.card',
+      componentShapeKey: 'shape:scroll-card',
+      skeletonElementCount: 0,
+      fields: [],
+      slots: [],
+    }],
+  });
+  const h = runtime.mountInstance('scroll.card', {
+    'rect.x0': 0, 'rect.y0': 300, 'rect.x1': 100, 'rect.y1': 350,
+  });
+  const coord = createScrollCoordinator({
+    viewportRect: { x: 0, y: 0, w: 100, h: 200 },
+    contentSize: { w: 100, h: 2000 },
+  });
+  coord.registerChild('a', { localX: 0, localY: 300, width: 100, height: 50, handle: h });
+  coord.setScroll(0, 100);
+  coord.commit();
+  assert.equal(getOffset(h).y, -100);
+  assert.equal(absoluteRect(h).y0, 200);
+  assert.equal(coord.syncFlushCount, 0);
+
+  // Round 1: tamper the applied offset, geometric read must flush and repair it.
+  setOffset(h, 0, -50);
+  let rect = coord.readChildRect('a');
+  assert.equal(rect.y, 200);
+  assert.equal(absoluteRect(h).y0, 200, 'round 1: tampered offset repaired to -100');
+  assert.equal(getOffset(h).y, -100);
+  assert.equal(coord.syncFlushCount, 1);
+
+  // Round 2 (the R1 regression): tamper again after a successful repair.
+  setOffset(h, 0, -50);
+  rect = coord.readChildRect('a');
+  assert.equal(rect.y, 200);
+  assert.equal(absoluteRect(h).y0, 200, 'round 2: second tamper must not be silently accepted');
+  assert.equal(getOffset(h).y, -100);
+  assert.equal(coord.syncFlushCount, 2);
+
+  // Round 3: detection must stay armed indefinitely, and idle reads must not flush.
+  setOffset(h, 0, -50);
+  rect = coord.readChildRect('a');
+  assert.equal(absoluteRect(h).y0, 200);
+  assert.equal(getOffset(h).y, -100);
+  assert.equal(coord.syncFlushCount, 3);
+  assert.equal(coord.readChildRect('a').y, 200);
+  assert.equal(coord.syncFlushCount, 3, 'clean read does not flush');
+  assert.equal(coord.kernelDeltaCalls, 0);
+});
+
+test('M120 R1 P1-1: external scheduler tamper is detected and repaired on every geometry read', () => {
+  const scheduler = new LayoutScheduler({
+    session: {
+      sendDelta() { throw new Error('sendDelta must not be called for pure scroll'); },
+      sendFull() { throw new Error('sendFull must not be called for pure scroll'); },
+    },
+  });
+  scheduler.registerInstance({
+    instanceId: 's-a',
+    relativeRects: [0, 300, 100, 30],
+    width: 100,
+    height: 30,
+  });
+  scheduler.flush('init');
+  const coord = createScrollCoordinator({
+    viewportRect: { x: 0, y: 0, w: 100, h: 200 },
+    contentSize: { w: 100, h: 2000 },
+  });
+  coord.registerChild('s-a', {
+    localX: 0, localY: 300, width: 100, height: 30, instanceId: 's-a', scheduler,
+  });
+  coord.setScroll(0, 100);
+  coord.commit();
+  assert.equal(scheduler.getInstance('s-a').originY, -100);
+  assert.equal(scheduler.getRect('s-a').y, 200);
+  assert.equal(coord.syncFlushCount, 0);
+
+  setOriginTamper(scheduler, -50);
+  let rect = coord.readChildRect('s-a');
+  assert.equal(rect.y, 200);
+  assert.equal(scheduler.getInstance('s-a').originY, -100, 'round 1 scheduler origin repaired');
+  assert.equal(scheduler.getRect('s-a').y, 200);
+  assert.equal(coord.syncFlushCount, 1);
+
+  setOriginTamper(scheduler, -50);
+  rect = coord.readChildRect('s-a');
+  assert.equal(rect.y, 200);
+  assert.equal(scheduler.getInstance('s-a').originY, -100, 'round 2 scheduler tamper repaired');
+  assert.equal(scheduler.getRect('s-a').y, 200);
+  assert.equal(coord.syncFlushCount, 2);
+
+  assert.equal(coord.readChildRect('s-a').y, 200);
+  assert.equal(coord.syncFlushCount, 2, 'clean read does not flush');
+  assert.equal(coord.kernelDeltaCalls, 0);
+  assert.equal(scheduler.metrics.kernelDeltaCalls, 0);
+});
+
+function setOriginTamper(scheduler, originY) {
+  scheduler.setOrigin('s-a', 0, originY);
+  scheduler.flush('tamper');
+}
+
+test('M120 R1 P1-2: retained setScroll result freezes originShift/items at write moment (memoized)', () => {
+  const m = createScrollContainer({
+    viewportRect: { x: 0, y: 0, w: 100, h: 200 },
+    contentSize: { w: 100, h: 2000 },
+  });
+  m.registerChild('item', { localX: 0, localY: 300, width: 100, height: 50 });
+
+  const res1 = m.setScroll(0, 100);
+  assert.equal(res1.originShift.dy, -100);
+  assert.equal(res1.items.length, 1);
+  assert.equal(res1.items[0].originY, -100);
+  assert.equal(res1.originDeltaY, -100);
+  assert.equal(res1.items, res1.originShift.items, 'items and originShift.items share the frozen array');
+
+  // Later scrolls (including a commit-equivalent origin-table sync) must not drift res1.
+  const res2 = m.setScroll(0, 300);
+  m.originOffsets;
+  assert.equal(res1.originShift.dy, -100, 'retained originShift stays at first-write snapshot');
+  assert.equal(res1.items.length, 1);
+  assert.equal(res1.items[0].originY, -100);
+  assert.equal(res1.originDeltaY, -100);
+  assert.equal(res1.originShift.dy, res1.originDeltaY, 'originShift consistent with originDeltaY');
+
+  assert.equal(res2.originShift.dy, -200);
+  assert.equal(res2.items[0].originY, -300);
+  assert.equal(res2.originDeltaY, -200);
+
+  // Delayed first read: value must still be the write-moment snapshot, not current offsets.
+  const m2 = createScrollContainer({
+    viewportRect: { x: 0, y: 0, w: 100, h: 200 },
+    contentSize: { w: 100, h: 2000 },
+  });
+  m2.registerChild('item', { localX: 0, localY: 300, width: 100, height: 50 });
+  const delayed = m2.setScroll(0, 100);
+  m2.setScroll(0, 300);
+  assert.equal(delayed.originShift.dy, -100, 'first read after later scrolls still returns write snapshot');
+  assert.equal(delayed.items[0].originY, -100);
+  assert.equal(delayed.originDeltaY, -100);
+});
+
+test('M120 R1 P1-3: clampToBounds fast path exposes originShift/items/originDelta aliases as fresh objects', () => {
+  const m = createScrollContainer({
+    viewportRect: { x: 0, y: 0, w: 100, h: 200 },
+    contentSize: { w: 100, h: 1000 },
+  });
+  m.registerChild('x', { localX: 0, localY: 300, width: 50, height: 20 });
+
+  const fast = m.clampToBounds();
+  assert.equal(fast.changed, false);
+  assert.equal(fast.deltaX, 0);
+  assert.equal(fast.deltaY, 0);
+  assert.equal('originShift' in fast, true);
+  assert.deepEqual(fast.originShift, { dx: 0, dy: 0, items: [], kernelSteps: 0, kernelDeltaCalls: 0 });
+  assert.equal('items' in fast, true);
+  assert.deepEqual(fast.items, []);
+  assert.equal(fast.originDeltaX, 0);
+  assert.equal(fast.originDeltaY, 0);
+  assert.equal(fast.kernelSteps, 0);
+  assert.equal(fast.kernelDeltaCalls, 0);
+  assert.equal(fast.sendDeltaCalls, 0);
+  assert.equal(Object.prototype.propertyIsEnumerable.call(fast, 'originShift'), false);
+
+  // Each fast-path return owns a fresh items array: mutating one must not pollute the next.
+  fast.items.push('polluted');
+  fast.originShift.items.push('polluted');
+  const fast2 = m.clampToBounds();
+  assert.deepEqual(fast2.items, []);
+  assert.notEqual(fast2.items, fast.items);
+  assert.notEqual(fast2.originShift, fast.originShift);
+
+  // Still a pure clamp: in-bounds offset is untouched and no origin work is triggered.
+  m.setScroll(0, 500);
+  const clamped = m.clampToBounds();
+  assert.equal(m.scrollTop, 500);
+  assert.equal(clamped.changed, false);
+  assert.equal(clamped.originShift.dy, 0);
+  assert.deepEqual(clamped.items, []);
+});
+
+test('M120 R1: idle read with targets probes only the target set, never the full child table', () => {
+  const runtime = createRuntime({
+    templates: [{
+      templateId: 'scroll.card',
+      componentShapeKey: 'shape:scroll-card',
+      skeletonElementCount: 0,
+      fields: [],
+      slots: [],
+    }],
+  });
+  const h = runtime.mountInstance('scroll.card', {
+    'rect.x0': 0, 'rect.y0': 300, 'rect.x1': 100, 'rect.y1': 350,
+  });
+  const coord = createScrollCoordinator({
+    viewportRect: { x: 0, y: 0, w: 100, h: 200 },
+    contentSize: { w: 100, h: 100000 },
+  });
+  for (let i = 0; i < 500; i += 1) {
+    coord.registerChild(`n-${i}`, { localX: 0, localY: i * 50, width: 100, height: 40 });
+  }
+  coord.registerChild('tgt', { localX: 0, localY: 300, width: 100, height: 50, handle: h });
+  coord.setScroll(0, 100);
+  coord.commit();
+  coord.resetIncMetrics();
+
+  // One position for the drift probe of the single target + one for the rect itself.
+  // A full-table scan would visit ~501 nodes here.
+  const rect = coord.readChildRect('tgt');
+  assert.equal(rect.y, 200);
+  const metrics = coord.getIncMetrics();
+  assert.ok(metrics.nodeVisitCount <= 3, `idle target read stays O(targets), got ${metrics.nodeVisitCount}`);
+  assert.equal(metrics.originSyncCount, 0);
+  assert.equal(coord.syncFlushCount, 0);
+
+  coord.resetIncMetrics();
+  coord.readChildRect('n-10');
+  const afterPlain = coord.getIncMetrics();
+  assert.ok(afterPlain.nodeVisitCount <= 3, `idle plain read stays O(targets), got ${afterPlain.nodeVisitCount}`);
 });

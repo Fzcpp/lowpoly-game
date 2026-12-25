@@ -50,6 +50,11 @@ import { setOffset, getOffset, canUseG0, relativeRect } from '../runtime/geometr
 //   cached origin table); output order stays (depth, insertionOrder) via materialized sets.
 // - Validation is atomic: NaN/Infinity/non-number scroll inputs throw before any mutation, so a
 //   rejected write leaves scroll offsets, origin table, and applied flags untouched.
+// - Target drift is never assumed absent: hasPendingTargetSync() probes only the target-child
+//   set (_targetKeys, not the full child table) every call, so an external tamper with an
+//   applied child's G0/scheduler offset is detected and repaired by the next sync flush.
+// - setScroll() results freeze originShift/items on first read (memoized snapshot of the write
+//   moment), so a retained result stays consistent with its originDeltaX/Y across later scrolls.
 
 export const OVERFLOW_MODES = Object.freeze(['auto', 'scroll', 'visible', 'hidden']);
 export const SCROLL_BEHAVIORS = Object.freeze(['auto', 'smooth']);
@@ -178,11 +183,6 @@ function mergeDirtyInterval(current, lo, hi) {
   if (lo > hi) { const t = lo; lo = hi; hi = t; }
   if (!current) return [lo, hi];
   return [Math.min(current[0], lo), Math.max(current[1], hi)];
-}
-
-function intervalIntersects(current, lo, hi) {
-  if (!current) return false;
-  return lo <= current[1] && current[0] <= hi;
 }
 
 function pickNumber(obj, keys, fallback) {
@@ -434,18 +434,26 @@ export class ScrollModel {
     // M120: O(1) clamp-only path for sync geometry reads. Previously this delegated to setScroll,
     // which materialized a full origin shift and re-synced the whole origin table even when the
     // offset was already in bounds (the common pure-translation read case).
-    if (this._scrollLeft === this._clampPair(this._scrollLeft, this._scrollTop).scrollLeft
-      && this._scrollTop === this._clampPair(this._scrollLeft, this._scrollTop).scrollTop) {
-      return {
+    const clampedNow = this._clampPair(this._scrollLeft, this._scrollTop);
+    if (this._scrollLeft === clampedNow.scrollLeft && this._scrollTop === clampedNow.scrollTop) {
+      const result = {
         scrollLeft: this._scrollLeft,
         scrollTop: this._scrollTop,
         deltaX: 0,
         deltaY: 0,
         changed: false,
-        kernelSteps: 0,
-        kernelDeltaCalls: 0,
-        sendDeltaCalls: 0,
       };
+      const emptyShift = { dx: 0, dy: 0, items: [], kernelSteps: 0, kernelDeltaCalls: 0 };
+      defineAliases(result, {
+        originDeltaX: { value: 0, enumerable: false },
+        originDeltaY: { value: 0, enumerable: false },
+        originShift: { value: emptyShift, enumerable: false },
+        items: { value: emptyShift.items, enumerable: false },
+        kernelSteps: { value: 0, enumerable: false },
+        kernelDeltaCalls: { value: 0, enumerable: false },
+        sendDeltaCalls: { value: 0, enumerable: false },
+      });
+      return result;
     }
     return this.setScroll(this._scrollLeft, this._scrollTop);
   }
@@ -568,16 +576,33 @@ export class ScrollModel {
         sendDeltaCalls: { value: 0, enumerable: false },
       });
     } else {
+      // Memoized lazy snapshot: the first read materializes the shift for this write moment
+      // (prev -> clamped offsets) and freezes it as a plain value, so retaining the result
+      // across later scrolls cannot drift it away from originDeltaX/Y. `items` shares the
+      // frozen shift's array, matching the eager baseline where result.items === shift.items.
+      let frozenShift = null;
+      const materializeShift = () => {
+        if (frozenShift === null) {
+          frozenShift = this.computeOriginShift(prevX, prevY, clamped.scrollLeft, clamped.scrollTop);
+          Object.defineProperty(result, 'originShift', {
+            value: frozenShift, enumerable: false, writable: true, configurable: true,
+          });
+          Object.defineProperty(result, 'items', {
+            value: frozenShift.items, enumerable: false, writable: true, configurable: true,
+          });
+        }
+        return frozenShift;
+      };
       defineAliases(result, {
-        originDeltaX: { value: normZero(prevX - this._scrollLeft), enumerable: false },
-        originDeltaY: { value: normZero(prevY - this._scrollTop), enumerable: false },
+        originDeltaX: { value: normZero(prevX - clamped.scrollLeft), enumerable: false },
+        originDeltaY: { value: normZero(prevY - clamped.scrollTop), enumerable: false },
         originShift: {
-          get: () => this.computeOriginShift(prevX, prevY, this._scrollLeft, this._scrollTop),
-          enumerable: false,
+          get: () => materializeShift(),
+          enumerable: false, configurable: true,
         },
         items: {
-          get: () => this.computeOriginShift(prevX, prevY, this._scrollLeft, this._scrollTop).items,
-          enumerable: false,
+          get: () => materializeShift().items,
+          enumerable: false, configurable: true,
         },
         kernelSteps: { value: 0, enumerable: false },
         kernelDeltaCalls: { value: 0, enumerable: false },
@@ -750,7 +775,7 @@ export class ScrollModel {
   unregisterChild(childKey) {
     const wasTarget = this._targetKeys.has(childKey);
     const prev = this._children.get(childKey);
-    const existed = this._children.delete(childKey);
+    this._children.delete(childKey);
     this._originTable.delete(childKey);
     this._dirtyChildKeys.delete(childKey);
     this._sensitiveKeys.delete(childKey);
@@ -759,7 +784,7 @@ export class ScrollModel {
       this._unappliedSyncCount -= 1;
       this._dirtyUnapplied = this._unappliedSyncCount > 0;
     }
-    return existed;
+    return wasTarget || Boolean(prev);
   }
 
   _childMayNeedOriginSync(child) {
@@ -769,10 +794,6 @@ export class ScrollModel {
     return child.targetHandles.length > 0
       || (child.scheduler && typeof child.scheduler.getInstance === 'function'
         && child.instanceId !== undefined);
-  }
-
-  _refreshDirtyUnapplied() {
-    this._dirtyUnapplied = this._unappliedSyncCount > 0;
   }
 
   _noteChildApplied(child, wasApplied) {
@@ -867,8 +888,9 @@ export class ScrollModel {
     this._originTableDirty = false;
     this._dirtyChildKeys.clear();
     // M120: _dirtyUnapplied intentionally survives a table sync. A child can have a current
-    // cached origin yet still be unapplied (registered at nonzero scroll); hasPendingTargetSync
-    // relies on this flag to know a scan is needed. It clears only via _refreshDirtyUnapplied().
+    // cached origin yet still be unapplied (registered at nonzero scroll); it clears only when
+    // the child is applied (_noteChildApplied). hasPendingTargetSync() never treats
+    // `_dirtyUnapplied === false` alone as "no drift": it always probes the target set below.
   }
 
   _makeShiftItem(child, pos, dx, dy) {
@@ -949,14 +971,21 @@ export class ScrollModel {
       const isDirty = this._dirtyChildKeys.has(child.key);
       const maySync = this._childMayNeedOriginSync(child);
       let candidate = originMayChange || isDirty;
-      if (includeUnapplied && maySync && (!child._originApplied || isDirty)) candidate = true;
+      // On a flush every target-bearing child is a candidate: an applied child whose target
+      // was externally tampered must be re-probed here even when nothing is dirty/unapplied
+      // (the drift-repair path). Non-target children stay excluded unless they may change.
+      if (includeUnapplied && maySync) candidate = true;
       if (!candidate) return;
       const fromPos = this._computePositionForRecord(child, fromScrollLeft, fromScrollTop);
       const toPos = this._computePositionForRecord(child, toScrollLeft, toScrollTop);
       let itemDx = normZero(toPos.viewX - fromPos.viewX);
       let itemDy = normZero(toPos.viewY - fromPos.viewY);
       const needsTargetSync = includeUnapplied && maySync && this._childNeedsTargetSync(child, toPos);
-      if (includeUnapplied && !child._originApplied && (toPos.originX !== 0 || toPos.originY !== 0 || needsTargetSync)) {
+      // A drifted-but-applied child (externally tampered offset) must be re-applied at its
+      // absolute origin, not at the from->to delta: the delta alone cannot repair absolute
+      // target state. This mirrors the unapplied branch below.
+      if (includeUnapplied && needsTargetSync
+        && (!child._originApplied || toPos.originX !== 0 || toPos.originY !== 0)) {
         itemDx = toPos.originX;
         itemDy = toPos.originY;
       }
@@ -1044,11 +1073,26 @@ export class ScrollModel {
 
   hasPendingTargetSync() {
     this._ensureOriginTableSynced();
-    // M120 fast path: a clean table plus fully applied origins means nothing is pending —
-    // no per-child scan. Only dirty/unapplied state falls back to the exact scan below.
-    const anyUnapplied = this._dirtyUnapplied || this._dirtyChildKeys.size > 0;
-    if (!anyUnapplied && !this._originTableDirty) return false;
-    for (const child of this.getChildren({ sorted: false })) {
+    // Drift check is O(targets), never O(N): probe only target-bearing children. "Applied"
+    // only proves this model pushed the origin once; it cannot prove an external writer has
+    // not since moved the target, so the probe runs on every call regardless of
+    // _dirtyUnapplied/_originTableDirty. Targetless children can never drift (no handle and
+    // no scheduler instance to compare), and _targetKeys is maintained at (un)registration.
+    if (this._targetKeys.size === 0 && !this._dirtyUnapplied && this._dirtyChildKeys.size === 0) {
+      return false;
+    }
+    // Unapplied/dirty state still falls back to the exact full scan, preserving the baseline
+    // detection for children that became target-bearing without a counter update.
+    if (this._dirtyUnapplied || this._dirtyChildKeys.size > 0 || this._originTableDirty) {
+      for (const child of this.getChildren({ sorted: false })) {
+        const pos = this._computePositionForRecord(child, this._scrollLeft, this._scrollTop);
+        if (this._childNeedsTargetSync(child, pos)) return true;
+      }
+      return false;
+    }
+    for (const key of this._targetKeys) {
+      const child = this._children.get(key);
+      if (!child) continue;
       const pos = this._computePositionForRecord(child, this._scrollLeft, this._scrollTop);
       if (this._childNeedsTargetSync(child, pos)) return true;
     }
