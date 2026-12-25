@@ -1517,6 +1517,23 @@ test('producer: getter 抛错/循环/__proto__/非 JSON 类型安全拒绝且不
   });
   assertProducerRejected(produce({ bundle: nestedThrowing }), 'unreadable-field', 'bundle.coldDeck.frameMs');
 
+  const proxyGames = new Proxy(['boxhead'], {
+    get(target, key, receiver) {
+      if (key === 'length') throw new Error('len boom');
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const proxyBundle = makeGoodBundle((b) => { b.p0.games = proxyGames; });
+  let proxyRes;
+  let proxyThrew = false;
+  try {
+    proxyRes = produce({ bundle: proxyBundle });
+  } catch {
+    proxyThrew = true;
+  }
+  assert.equal(proxyThrew, false, 'Proxy 数组 length 抛错不得穿透 producer');
+  assertProducerRejected(proxyRes, 'unreadable-field', 'bundle.p0.games');
+
   const cyclicMeta = makeValidOuterMeta();
   cyclicMeta.self = cyclicMeta;
   assertProducerRejected(produce({ outerMeta: cyclicMeta }), 'cyclic-input', 'outerMeta.self');

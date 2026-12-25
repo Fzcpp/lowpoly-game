@@ -232,7 +232,18 @@ function clonePlain(value, path, errors, seen = new Set(), depth = 0) {
     }
     if (isArr) {
       const out = [];
-      const len = value.length;
+      let len;
+      try {
+        len = value.length;
+      } catch {
+        errors.push({
+          source: 'producer',
+          code: 'unreadable-field',
+          path: path || '$',
+          message: `${path || '$'} length 无法读取（getter/proxy 抛错）`,
+        });
+        return undefined;
+      }
       if (typeof len !== 'number' || !Number.isInteger(len) || len < 0) {
         errors.push({
           source: 'producer',
