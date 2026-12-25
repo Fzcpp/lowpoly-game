@@ -788,7 +788,14 @@ fn fs_push_feature_rep(out: &mut String, field: &FsField<Vec<(String, String)>>)
             out.push_str("[\"entries\"");
             for (tag, value) in entries {
                 out.push(',');
-                fs_push_quote(out, &key_value_string(tag, value));
+                // Feature entries use a single space separator
+                // (`format!("{} {}", tag, value)`), matching the JS oracle
+                // (`tag + ' ' + value`); the '=' form is only for extras.
+                let mut entry = String::with_capacity(tag.len() + 1 + value.len());
+                entry.push_str(tag);
+                entry.push(' ');
+                entry.push_str(value);
+                fs_push_quote(out, &entry);
             }
             out.push(']');
         }

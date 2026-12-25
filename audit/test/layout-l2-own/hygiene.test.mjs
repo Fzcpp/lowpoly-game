@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314: 565,141 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2: 565,236 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -231,10 +231,22 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314: 565,141 B
   // offline rebuilds byte-identical sha256 617bed4d...f414. Exports 23 /
   // imports 0 unchanged; cargo test --offline --locked 60 passed / 0 failed;
   // directed node suites in the M314 commit message.
-  assert.equal(bytes.byteLength, 565141, `audit_layout_kernel.wasm size expected 565141, got ${bytes.byteLength}`);
+  // M314-r2 (review P1-1 fix): fs_push_feature_rep had been changed to join
+  // fontFeatureSettings entries with '=' via key_value_string ("tnum=1");
+  // the base encoding and the JS oracle (src/lk2/style-font-id.mjs) use a
+  // single space ("tnum 1"), so every style resolving to feature entries
+  // mounted as PROTOCOL_ERROR. Restored the space separator manually
+  // (key_value_string with '=' remains only for the 7 key=value extras).
+  // Artifact 565,141 -> 565,236 B (+95 B, still within budget); two fresh
+  // offline rebuilds byte-identical sha256 223ba4bb...7866; exports 23 /
+  // imports 0 unchanged. Parity coverage: font-signature-parity.test.mjs
+  // FEATURE_PARITY_CASES ('"tnum" 1', '"liga" 0, "kern" on', bare tnum,
+  // 007, single-quoted, duplicates, combo extras) — all status=2 / 0 boxes
+  // on the broken R1 artifact, status=0 / 2 boxes now.
+  assert.equal(bytes.byteLength, 565236, `audit_layout_kernel.wasm size expected 565236, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, '617bed4d840fb4eebc80986ba3330f70840ff5f6e4d404b10d4cea38c334f414', 'wasm sha256 matches M314 artifact');
+  assert.equal(sha, '223ba4bbdbf985c9f355524d6517e4b0938f52554a3d8ce5c7182d96b2aa7866', 'wasm sha256 matches M314-r2 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 
