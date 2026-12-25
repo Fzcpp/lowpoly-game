@@ -300,8 +300,8 @@ function normalizeDescriptorSlot(rawSlot, position) {
     poolKey: targetPoolKey,
     byteOffset,
     hasExplicitByteOffset: hasByteOffsetValue,
-    widthByteOffset: Number.isInteger(rawSlot.widthByteOffset) ? rawSlot.widthByteOffset : (Number.isInteger(rawSlot.textWidthByteOffset) ? rawSlot.textWidthByteOffset : null),
-    contentByteOffset: Number.isInteger(rawSlot.contentByteOffset) ? rawSlot.contentByteOffset : (Number.isInteger(rawSlot.contentFieldByteOffset) ? rawSlot.contentFieldByteOffset : null),
+    widthByteOffset: rawSlot.widthByteOffset !== undefined ? rawSlot.widthByteOffset : (rawSlot.textWidthByteOffset !== undefined ? rawSlot.textWidthByteOffset : undefined),
+    contentByteOffset: rawSlot.contentByteOffset !== undefined ? rawSlot.contentByteOffset : (rawSlot.contentFieldByteOffset !== undefined ? rawSlot.contentFieldByteOffset : undefined),
     slotFlags,
     intrinsicWidthIsolation: iso.value,
     isoFlagBit: iso.fromFlags || iso.value,
@@ -654,6 +654,10 @@ function analyzeBridgeSlotMapping(record, options = {}) {
     ...((record && record.bridgeOptions) || {}),
     ...(isPlainObject(options.air1BridgeOptions) ? options.air1BridgeOptions : {}),
   };
+  if (bridgeOpts.contentFieldByteOffset !== undefined && bridgeOpts.contentByteOffset !== undefined
+    && bridgeOpts.contentFieldByteOffset !== bridgeOpts.contentByteOffset) {
+    throw new TypeError(`air1BridgeOptions.contentFieldByteOffset (${String(bridgeOpts.contentFieldByteOffset)}) 与 contentByteOffset (${String(bridgeOpts.contentByteOffset)}) 不一致，bridge adaptAir1TemplateForRuntime 会抛 RangeError`);
+  }
   const infos = descSlots.map((s, index) => {
     const rawByteOffset = s.byteOffset !== null && s.byteOffset !== undefined ? s.byteOffset : s.rawByteOffset;
     const slotFlags = s.slotFlags !== null && s.slotFlags !== undefined ? s.slotFlags : 0;
@@ -748,7 +752,7 @@ function analyzeBridgeSlotMapping(record, options = {}) {
       if (info.targetTypeCode === 1 || info.poolKey === 'f32') {
         widthOffset = info.byteOffset;
       } else {
-        const explicitWidth = s.widthByteOffset !== null && s.widthByteOffset !== undefined
+        const explicitWidth = s.widthByteOffset !== undefined
           ? s.widthByteOffset
           : bridgeOpts.textWidthFieldByteOffset;
         if (explicitWidth !== undefined && explicitWidth !== null) {
@@ -781,7 +785,7 @@ function analyzeBridgeSlotMapping(record, options = {}) {
       const slotExplicitContent = s.contentByteOffset;
       const explicitContent = optionExplicitContent !== undefined ? optionExplicitContent : slotExplicitContent;
       let contentOffset = null;
-      if (explicitContent !== undefined && explicitContent !== null) {
+      if (explicitContent !== undefined) {
         if (!Number.isInteger(explicitContent) || explicitContent < 0 || explicitContent % 4 !== 0) {
           fail('invalid-content-offset', `文本槽 '${name}' 显式 contentByteOffset ${String(explicitContent)} 未按 4 字节对齐，bridge claimExplicitContentOffset 会抛 RangeError`);
           continue;

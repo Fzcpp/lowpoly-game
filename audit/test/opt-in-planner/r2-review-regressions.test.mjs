@@ -167,6 +167,68 @@ test('R2-P2-2b: contentFieldPolicy shared/dedicated 与 textWidthFieldByteOffset
   }
 });
 
+test('R2-P2-2c（R3 复核）: 非法非整数显式偏移与 null/冲突选项与 bridge 一致（不静默回退合成）', () => {
+  const mk = (slots) => ({ ...textAir1({ templateSourceId: 'src/bad-off.ts:1:1' }), slots });
+
+  for (const bad of [4.5, 'x']) {
+    const air1 = mk([
+      { name: 'TxtBadContent', type: 'text', targetType: 'f32', byteOffset: 0, slotFlags: 0, contentByteOffset: bad },
+    ]);
+    const { config, report } = planOptInConfig({
+      templates: [air1],
+      gameId: 'clash-royale',
+      candidates: [{ componentKey: 'badContentComp', templateId: runtimeIdOf(air1), mode: 'auto', slots: ['TxtBadContent'] }],
+    });
+    assert.doesNotThrow(() => validateOptInConfig(config));
+    assert.deepEqual(config.components.badContentComp.slots, [], `contentByteOffset=${JSON.stringify(bad)} 应剔除而非回退 first-fit 映射`);
+    assert.ok(report.unmappedSlots.some((u) => u.slotName === 'TxtBadContent'), '非法 contentByteOffset 应进 unmappedSlots');
+  }
+
+  for (const bad of [4.5, 'x']) {
+    const air1 = mk([
+      { name: 'TxtBadWidth', type: 'text', targetType: 'u32', byteOffset: 8, slotFlags: 1, intrinsicWidthIsolation: true, widthByteOffset: bad },
+    ]);
+    const { config, report } = planOptInConfig({
+      templates: [air1],
+      gameId: 'clash-royale',
+      candidates: [{ componentKey: 'badWidthComp', templateId: runtimeIdOf(air1), mode: 'auto', slots: ['TxtBadWidth'] }],
+    });
+    assert.doesNotThrow(() => validateOptInConfig(config));
+    assert.deepEqual(config.components.badWidthComp.slots, [], `widthByteOffset=${JSON.stringify(bad)} 应剔除而非合成宽度字段`);
+    assert.ok(report.unmappedSlots.some((u) => u.slotName === 'TxtBadWidth'), '非法 widthByteOffset 应进 unmappedSlots');
+  }
+
+  {
+    const air1 = mk([
+      { name: 'TxtNullOpt', type: 'text', targetType: 'f32', byteOffset: 0, slotFlags: 0, contentByteOffset: 12 },
+    ]);
+    const { config, report } = planOptInConfig(
+      {
+        templates: [air1],
+        gameId: 'clash-royale',
+        candidates: [{ componentKey: 'nullOptComp', templateId: runtimeIdOf(air1), mode: 'auto', slots: ['TxtNullOpt'] }],
+      },
+      { air1BridgeOptions: { contentFieldByteOffset: null } },
+    );
+    assert.doesNotThrow(() => validateOptInConfig(config));
+    assert.deepEqual(config.components.nullOptComp.slots, [], '选项 contentFieldByteOffset=null 是显式非法值，不应回退槽 contentByteOffset');
+    assert.ok(report.unmappedSlots.some((u) => u.slotName === 'TxtNullOpt' && u.reasonCode === 'runtime-unmapped-invalid-content-offset'));
+  }
+
+  const conflictAir1 = mk([{ name: 'TxtC', type: 'text', targetType: 'f32', byteOffset: 0, slotFlags: 0 }]);
+  assert.throws(
+    () => planOptInConfig(
+      {
+        templates: [conflictAir1],
+        gameId: 'clash-royale',
+        candidates: [{ componentKey: 'conflictOptComp', templateId: runtimeIdOf(conflictAir1), mode: 'auto', slots: ['TxtC'] }],
+      },
+      { air1BridgeOptions: { contentFieldByteOffset: 12, contentByteOffset: 16 } },
+    ),
+    /contentFieldByteOffset.*contentByteOffset.*不一致|不一致.*content/,
+  );
+});
+
 test('R2-P2-3: 抛错信息不含输入数组下标（乱序输入下相同）', () => {
   const probe = (candidates) => {
     try {
