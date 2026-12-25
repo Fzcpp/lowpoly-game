@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306: 573,656 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2: 575,947 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -178,19 +178,27 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306: 573,656 B) and 0 ex
   // entry points (run/run_nodes/run_nodes_cached, font_*_style_json) and
   // CompiledStyle::from_value's serde_json Value path are DCE'd (-1,446 B);
   // style::contains_sub byte-window search replaces str::contains(&str)
-  // monomorphizations (StrSearcher) at production sites; fs_parse_number
-  // parses f32 directly (angle path keeps an f64 intermediate so font
-  // signature bits are unchanged); grid track_min suffix-strip loop
-  // replaces trim_end_matches. Artifact 584,723 -> 573,656 B (-11,067 B,
-  // -1.9%); fresh mixed-tree FULL first call touched Liftoff functions
+  // monomorphizations (StrSearcher) at production sites; grid track_min
+  // suffix-strip loop replaces trim_end_matches. R1 briefly switched
+  // fs_parse_number to direct f32 parsing (573,656 B / 992c595b…), but
+  // review P1-1 showed that replaces JS-compatible f64 parse + f32 cast
+  // (double rounding, Rust↔JS FontSignature parity) with a single f32
+  // parse: e.g. 'oblique 0.3turn' bits changed and mountTree returned
+  // PROTOCOL_ERROR. M306-r2 therefore restores Option<f64> parse::<f64>()
+  // with `as f32` casts in fs_parse_px/fs_parse_stretch and the original
+  // angle expression, at +2,291 B vs the broken R1 artifact.
+  // Artifact 584,723 -> 575,947 B (-8,776 B, -1.5%, still within budget);
+  // fresh mixed-tree FULL first call touched Liftoff functions
   // 180 -> 171 (bodysizes 298,840 -> 292,359 B; V8 codesizes 781,944 ->
-  // 772,224 B, --trace-wasm-compilation-times, same 11-node mixed tree).
+  // 772,224 B, --trace-wasm-compilation-times, same 11-node mixed tree;
+  // measured on the R1 artifact — the f64-restore delta is +2,291 B file
+  // size, touched numbers not re-measured in r2).
   // Exports 23 / imports 0 unchanged; cargo test 60/0; targeted node
-  // suites in the M306 commit message.
-  assert.equal(bytes.byteLength, 573656, `audit_layout_kernel.wasm size expected 573656, got ${bytes.byteLength}`);
+  // suites in the M306 commit messages.
+  assert.equal(bytes.byteLength, 575947, `audit_layout_kernel.wasm size expected 575947, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, '992c595b235d27d4725ecbb7880d23c27faa26a57993064baa9bbddf3dc37f4f', 'wasm sha256 matches M306 artifact');
+  assert.equal(sha, 'fd143c86aa9666c49234cb3a0b72f6bcdbee43669343a4e98b526f9721b6ac82', 'wasm sha256 matches M306-r2 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 

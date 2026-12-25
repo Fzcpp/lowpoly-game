@@ -303,9 +303,9 @@ fn fs_is_number(text: &str) -> bool {
     i == bytes.len()
 }
 
-fn fs_parse_number(text: &str) -> Option<f32> {
+fn fs_parse_number(text: &str) -> Option<f64> {
     if !fs_is_number(text) { return None; }
-    text.parse::<f32>().ok().filter(|value| value.is_finite())
+    text.parse::<f64>().ok().filter(|value| value.is_finite())
 }
 
 fn fs_f32_bits(value: f32) -> u32 {
@@ -329,7 +329,7 @@ fn fs_parse_px(normalized: &str) -> FsPx {
     };
     if let Some(text) = number_part {
         if let Some(number) = fs_parse_number(text) {
-            return FsPx::Resolved(fs_f32_bits(number));
+            return FsPx::Resolved(fs_f32_bits(number as f32));
         }
     }
     FsPx::Raw(normalized.to_string())
@@ -440,12 +440,11 @@ fn fs_parse_angle_bits(raw: &str) -> Option<u32> {
         if fs_ends_with_ignore_ascii_case(&normalized, suffix) {
             let prefix = normalized[..normalized.len() - suffix.len()].trim();
             let number = fs_parse_number(prefix)?;
-            let n = number as f64;
             let degrees = match kind {
-                1 => n,
-                2 => n * 0.9,
-                3 => n * 180.0 / std::f64::consts::PI,
-                _ => n * 360.0,
+                1 => number,
+                2 => number * 0.9,
+                3 => number * 180.0 / std::f64::consts::PI,
+                _ => number * 360.0,
             };
             return Some(fs_f32_bits(degrees as f32));
         }
@@ -495,7 +494,7 @@ fn fs_parse_stretch(raw: &str) -> FsField<u32> {
     if normalized.ends_with('%') {
         let prefix = normalized[..normalized.len() - 1].trim();
         if let Some(number) = fs_parse_number(prefix) {
-            return FsField::Value(fs_f32_bits(number));
+            return FsField::Value(fs_f32_bits(number as f32));
         }
     }
     FsField::Raw(normalized.into_owned())
