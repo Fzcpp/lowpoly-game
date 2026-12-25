@@ -1104,6 +1104,79 @@ test('M202 locks: explicit tier wins over failure flags, string reason aliases r
   time.advance(0);
 });
 
+test('M202 D2c: diagnose safely downgrades hostile nested reason-count accessors', () => {
+  const hostileByKey = { BRIDGE_REJECT: 2 };
+  Object.defineProperty(hostileByKey, 'BOX_TOLERANCE_EXCEEDED', {
+    enumerable: true,
+    get() { throw new Error('bang-nested-by-key'); },
+  });
+  const nestedByKey = {
+    instanceId: 'nested-by-key',
+    state: POLICY_STATE.OPEN,
+    pinned: true,
+    reasonCountsByKey: hostileByKey,
+  };
+
+  const hostileWindow = { FONT_NOT_VERIFIED_OR_CHAR_MISS: 3 };
+  Object.defineProperty(hostileWindow, 'SELF_HEAL_FULL_FAILED', {
+    enumerable: true,
+    get() { throw new Error('bang-nested-window'); },
+  });
+  const nestedWindow = {
+    instanceId: 'nested-window',
+    state: POLICY_STATE.CLOSED,
+    windowReasonCounts: hostileWindow,
+  };
+
+  const coercive = { EXTRA_KEY_CHANGE: { valueOf() { throw new Error('bang-valueof'); } }, CONTEXT_FINGERPRINT_MISS: 1 };
+  const nestedCoercive = {
+    instanceId: 'nested-coercive',
+    state: POLICY_STATE.CLOSED,
+    reasonCountsByKey: coercive,
+  };
+
+  const hostileProxyCounts = new Proxy({}, {
+    getOwnPropertyDescriptor() { throw new Error('bang-desc'); },
+    get() { throw new Error('bang-get'); },
+  });
+  const nestedProxy = {
+    instanceId: 'nested-proxy',
+    state: POLICY_STATE.CLOSED,
+    reasonCountsByKey: hostileProxyCounts,
+  };
+
+  assert.doesNotThrow(() => diagnosePolicySnapshot({
+    instances: [nestedByKey, nestedWindow, nestedCoercive, nestedProxy],
+  }));
+  const diag = diagnosePolicySnapshot({
+    instances: [nestedByKey, nestedWindow, nestedCoercive, nestedProxy],
+  });
+
+  const byKey = diag.instances.find((item) => item.instanceId === 'nested-by-key');
+  assert.equal(byKey.primary.key, 'BRIDGE_REJECT');
+  assert.deepEqual(byKey.topReasons.map((item) => [item.key, item.count]), [['BRIDGE_REJECT', 2]]);
+
+  const byWindow = diag.instances.find((item) => item.instanceId === 'nested-window');
+  assert.equal(byWindow.primary.key, 'FONT_NOT_VERIFIED_OR_CHAR_MISS');
+  assert.deepEqual(byWindow.topReasons.map((item) => [item.key, item.count]), [['FONT_NOT_VERIFIED_OR_CHAR_MISS', 3]]);
+
+  const byCoercive = diag.instances.find((item) => item.instanceId === 'nested-coercive');
+  assert.deepEqual(byCoercive.topReasons.map((item) => [item.key, item.count]), [['CONTEXT_FINGERPRINT_MISS', 1]]);
+
+  const byProxy = diag.instances.find((item) => item.instanceId === 'nested-proxy');
+  assert.equal(byProxy.primary.key, 'OK');
+  assert.deepEqual(byProxy.topReasons, []);
+
+  assert.doesNotThrow(() => summarizeFallbackMetrics({}, {
+    instances: [nestedByKey, nestedWindow, nestedCoercive, nestedProxy],
+  }));
+  const summary = summarizeFallbackMetrics({}, {
+    instances: [nestedByKey, nestedWindow, nestedCoercive, nestedProxy],
+  });
+  assert.equal(summary.pinnedCount, 1);
+  assert.ok(summary.diagnosis.instances.some((item) => item.instanceId === 'nested-window'));
+});
+
 test('M202 locks: delta-probe honest rejection and coordinator null-id contract unchanged', () => {
   const layout = createDirtyProbeLayout({ slots: [{ slotId: 'a', spans: [[0, 4]] }, { slotId: 'b', spans: [[4, 8]] }] });
   assert.throws(() => layout.collectFromDirtyRanges([[4, 2]]), RangeError);

@@ -215,6 +215,27 @@ export function diagnoseReasons(codes, countOrMeta = undefined) {
   }));
 }
 
+function readReasonCount(counts, key) {
+  if (!counts || typeof counts !== 'object') return 0;
+  let raw;
+  try {
+    const desc = Object.getOwnPropertyDescriptor(counts, key);
+    if (desc && 'value' in desc) raw = desc.value;
+    else if (desc && typeof desc.get === 'function') raw = counts[key];
+    else if (!desc) raw = counts[key];
+    else return 0;
+  } catch {
+    return 0;
+  }
+  if (raw === undefined || raw === null || raw === '') return 0;
+  try {
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function safeInstanceObject(value) {
   if (!value || typeof value !== 'object') return null;
   const out = Object.create(null);
@@ -252,7 +273,7 @@ export function diagnosePolicySnapshot(policySnapshot, options = {}) {
     const ranked = [];
     for (const key of FALLBACK_REASON_KEYS) {
       if (key === 'OK' || key === 'CIRCUIT_OPEN') continue;
-      const count = Number(counts[key] || 0);
+      const count = readReasonCount(counts, key);
       if (count > 0) ranked.push({ code: FALLBACK_REASON_CODES[key], count });
     }
     ranked.sort((a, b) => b.count - a.count || a.code - b.code);
