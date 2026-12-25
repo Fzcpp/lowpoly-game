@@ -205,10 +205,24 @@ function ownProp(obj, key) {
 function safeStringify(value) {
   try {
     const s = JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? String(v) : v));
-    return s === undefined ? String(value) : s;
+    if (s !== undefined) return s;
   } catch {
-    return String(value);
+    // 落入安全回退（抛错 toString / 循环引用都不得穿透公开 API）
   }
+  try {
+    return String(value);
+  } catch {
+    try {
+      return Object.prototype.toString.call(value);
+    } catch {
+      return '[unprintable]';
+    }
+  }
+}
+
+function strictNotFalse(meta, key) {
+  const v = ownProp(meta, key);
+  return v !== READ_FAILED && v !== false;
 }
 
 function isPositiveFinite(value) {
@@ -362,7 +376,7 @@ export function evaluateCleanWindow(input = {}, options = {}) {
     && (ownProp(m, 'contextLeakMax') ?? -1) === 0
     && ownProp(m, 'contextTrackingValid') === true;
   checks.foreignChromeMaxZero = ownProp(m, 'foreignChromeMax') === 0;
-  checks.foreignAccountingConsistent = ownProp(m, 'foreignAccountingConsistent') !== false;
+  checks.foreignAccountingConsistent = strictNotFalse(m, 'foreignAccountingConsistent');
   checks.scriptExitCodeZero = ownProp(m, 'scriptExitCode') === 0;
   checks.pageErrorsTotalZero = ownProp(m, 'pageErrorsTotal') === 0;
   checks.functionalPass = ownProp(m, 'functionalPass') === true;
@@ -419,7 +433,8 @@ export function evaluateCleanWindow(input = {}, options = {}) {
 
   let preLockOk;
   if (!preLockProbe) {
-    preLockOk = ownProp(m, 'preLockProbeRequired') !== true;
+    const preLockRequired = ownProp(m, 'preLockProbeRequired');
+    preLockOk = preLockRequired !== READ_FAILED && preLockRequired !== true;
   } else {
     const preLockRatios = Array.isArray(ownProp(preLockProbe, 'ratioValues')) ? ownProp(preLockProbe, 'ratioValues') : [];
     const preLockDev = ownProp(preLockProbe, 'maxDeviationPct');
@@ -436,7 +451,7 @@ export function evaluateCleanWindow(input = {}, options = {}) {
   const inLockDriftOk = ratioWithin(inLockDrift, p.driftRatioMin, p.driftRatioMax);
   const outerDriftOk = ratioWithin(outerDrift, p.driftRatioMin, p.driftRatioMax);
 
-  checks.probesPass = ownProp(m, 'probesPass') !== false && preWindowOk && postWindowOk && preLockOk;
+  checks.probesPass = strictNotFalse(m, 'probesPass') && preWindowOk && postWindowOk && preLockOk;
   checks.preWindowProbeWithin25Pct = preWindowOk;
   checks.postWindowProbeWithin25Pct = postWindowOk;
   checks.preLockProbeWithinThreshold = preLockOk;
@@ -444,8 +459,8 @@ export function evaluateCleanWindow(input = {}, options = {}) {
 
   const maxLoad = ownProp(m, 'maxLoadPctObserved');
   checks.allLoadsOk = maxLoad === null || maxLoad === undefined
-    ? ownProp(m, 'allLoadsOk') !== false
-    : typeof maxLoad === 'number' && Number.isFinite(maxLoad) && maxLoad >= 0 && maxLoad < p.maxLoadPct && ownProp(m, 'allLoadsOk') !== false;
+    ? strictNotFalse(m, 'allLoadsOk')
+    : typeof maxLoad === 'number' && Number.isFinite(maxLoad) && maxLoad >= 0 && maxLoad < p.maxLoadPct && strictNotFalse(m, 'allLoadsOk');
 
   const sampleCounts = isPlainObject(ownProp(m, 'sampleCounts')) ? ownProp(m, 'sampleCounts') : {};
   checks.sampleCountsMeetMinimum = Object.keys(p.minSampleCounts).every((block) => {

@@ -196,13 +196,73 @@ function presenceOf(obj, key) {
   return { present: true, failed: false, value };
 }
 
-function statsSamplesProblem(stats) {
-  const samplesInfo = presenceOf(stats, 'samples');
-  if (!samplesInfo.present || samplesInfo.value === undefined) return null;
-  if (samplesInfo.failed) return 'stats.samples 无法读取（getter 抛错，拒绝采信标量统计）';
-  const samples = samplesInfo.value;
-  if (!safeIsArray(samples)) return 'stats.samples 不是数组';
-  const len = safeArrayLength(samples);
+// 同一 stats 对象全部字段只读取一次并冻结成快照：防有状态 getter 首读与 samples 对齐、裁决读漂移的 TOCTOU 洗绿。
+const STATS_SNAPSHOT_KEYS = [
+  'samples', 'count', 'validCount', 'nonFiniteCount', 'invalidCount',
+  'sum', 'mean', 'max', 'min', 'median', 'p50', 'p95', 'p99',
+  'maxBoxDelta', 'maxDelta', 'delta', 'value',
+];
+
+function snapshotStatsCtx(stats) {
+  const snap = Object.create(null);
+  for (const k of STATS_SNAPSHOT_KEYS) snap[k] = presenceOf(stats, k);
+  // samples 元素同样只读一次并复制为普通数组，避免逐下标复核时二次读取有状态元素 getter
+  const samplesInfo = snap.samples;
+  if (samplesInfo && samplesInfo.present && !samplesInfo.failed && safeIsArray(samplesInfo.value)) {
+    const len = safeArrayLength(samplesInfo.value);
+    if (len >= 0) {
+      const copy = [];
+      for (let i = 0; i < len; i += 1) copy.push(safeGet(samplesInfo.value, i));
+      snap.samples = { present: true, failed: false, value: copy };
+    }
+  }
+  return { snap };
+}
+
+function snapField(ctx, key) {
+  if (ctx && ctx.snap && ctx.snap[key]) return ctx.snap[key];
+  return null;
+}
+
+function snapFirst(ctx, keys) {
+  for (const key of keys) {
+    const info = snapField(ctx, key);
+    if (!info || !info.present) continue;
+    if (info.failed) return { present: true, value: undefined, key, failed: true };
+    if (info.value !== undefined) return { present: true, value: info.value, key };
+  }
+  return { present: false, value: undefined, key: null };
+}
+
+function snapAll(ctx, keys) {
+  const out = [];
+  for (const key of keys) {
+    const info = snapField(ctx, key);
+    if (!info || !info.present) continue;
+    if (info.failed) out.push({ key, value: READ_FAILED, failed: true });
+    else if (info.value !== undefined) out.push({ key, value: info.value, failed: false });
+  }
+  return out;
+}
+
+function statsSamplesProblem(stats, ctx) {
+  let samples;
+  let len;
+  const snapSamples = snapField(ctx, 'samples');
+  if (snapSamples) {
+    if (!snapSamples.present || snapSamples.value === undefined) return null;
+    if (snapSamples.failed) return 'stats.samples 无法读取（getter 抛错，拒绝采信标量统计）';
+    samples = snapSamples.value;
+    if (!safeIsArray(samples)) return 'stats.samples 不是数组';
+    len = safeArrayLength(samples);
+  } else {
+    const samplesInfo = presenceOf(stats, 'samples');
+    if (!samplesInfo.present || samplesInfo.value === undefined) return null;
+    if (samplesInfo.failed) return 'stats.samples 无法读取（getter 抛错，拒绝采信标量统计）';
+    samples = samplesInfo.value;
+    if (!safeIsArray(samples)) return 'stats.samples 不是数组';
+    len = safeArrayLength(samples);
+  }
   if (len < 0) return 'stats.samples 长度无法读取';
   if (len === 0) return 'stats.samples 为空数组（拒绝空样本冒充统计）';
   for (let i = 0; i < len; i += 1) {
@@ -212,25 +272,35 @@ function statsSamplesProblem(stats) {
     }
     if (sv < 0) return `stats.samples[${i}] 不能为负数（实测 ${sv}）`;
   }
-  const countInfo = presenceOf(stats, 'count');
+  const countInfo = snapField(ctx, 'count') || presenceOf(stats, 'count');
   if (countInfo.present && typeof countInfo.value === 'number' && Number.isInteger(countInfo.value) && countInfo.value >= 0 && countInfo.value !== len) {
     return `stats.samples 长度 ${len} 与 count ${countInfo.value} 不一致（拒绝 cherry-pick 样本）`;
   }
-  const validInfo = presenceOf(stats, 'validCount');
+  const validInfo = snapField(ctx, 'validCount') || presenceOf(stats, 'validCount');
   if (validInfo.present && typeof validInfo.value === 'number' && Number.isInteger(validInfo.value) && validInfo.value >= 0 && validInfo.value !== len) {
     return `stats.samples 长度 ${len} 与 validCount ${validInfo.value} 不一致（拒绝 cherry-pick 样本）`;
   }
   return null;
 }
 
-function statsConsistencyProblem(stats) {
+function statsConsistencyProblem(stats, ctx) {
   if (!isPlainObject(stats)) return null;
-  const samplesInfo = presenceOf(stats, 'samples');
-  if (!samplesInfo.present || samplesInfo.value === undefined || !safeIsArray(samplesInfo.value)) return null;
-  const len = safeArrayLength(samplesInfo.value);
+  let samplesArr;
+  let len;
+  const snapSamples = snapField(ctx, 'samples');
+  if (snapSamples) {
+    if (!snapSamples.present || snapSamples.value === undefined || !safeIsArray(snapSamples.value)) return null;
+    samplesArr = snapSamples.value;
+    len = safeArrayLength(samplesArr);
+  } else {
+    const samplesInfo = presenceOf(stats, 'samples');
+    if (!samplesInfo.present || samplesInfo.value === undefined || !safeIsArray(samplesInfo.value)) return null;
+    samplesArr = samplesInfo.value;
+    len = safeArrayLength(samplesArr);
+  }
   if (len < 0) return 'stats.samples 长度无法读取';
   const sorted = [];
-  for (let i = 0; i < len; i += 1) sorted.push(safeGet(samplesInfo.value, i));
+  for (let i = 0; i < len; i += 1) sorted.push(safeGet(samplesArr, i));
   const sortedCopy = sorted.slice().sort((a, b) => a - b);
   const sum = sortedCopy.reduce((acc, v) => acc + v, 0);
   const computed = new Map();
@@ -247,7 +317,7 @@ function statsConsistencyProblem(stats) {
     computed.set('p99', percentileFromSorted(sortedCopy, 99));
   }
   for (const [key, expected] of computed) {
-    const info = presenceOf(stats, key);
+    const info = snapField(ctx, key) || presenceOf(stats, key);
     if (!info.present || info.value === undefined) continue;
     if (info.failed) return `stats ${key} 无法读取（getter 抛错，拒绝采信）`;
     if (typeof info.value !== 'number' || !Number.isFinite(info.value)) {
@@ -258,8 +328,8 @@ function statsConsistencyProblem(stats) {
       return `stats ${key}=${info.value} 与 samples 实算 ${expected} 矛盾（拒绝 cherry-pick 标量）`;
     }
   }
-  for (const aliasKey of ['maxBoxDelta', 'delta']) {
-    const info = presenceOf(stats, aliasKey);
+  for (const aliasKey of ['maxBoxDelta', 'maxDelta', 'delta', 'value']) {
+    const info = snapField(ctx, aliasKey) || presenceOf(stats, aliasKey);
     if (!info.present || info.value === undefined) continue;
     if (info.failed) return `stats ${aliasKey} 无法读取（getter 抛错，拒绝采信）`;
     if (!computed.has('max')) continue;
@@ -290,10 +360,10 @@ function isStatsLike(obj) {
     || hasOwn(obj, 'nonFiniteCount') || hasOwn(obj, 'median');
 }
 
-function statsMetaProblem(stats) {
+function statsMetaProblem(stats, ctx) {
   if (!isPlainObject(stats)) return null;
   for (const key of ['nonFiniteCount', 'invalidCount']) {
-    const info = presenceOf(stats, key);
+    const info = snapField(ctx, key) || presenceOf(stats, key);
     if (!info.present || info.value === undefined) continue;
     if (info.failed) return `stats ${key} 无法读取（getter 抛错，拒绝采信）`;
     const v = info.value;
@@ -305,7 +375,7 @@ function statsMetaProblem(stats) {
     }
   }
   for (const key of ['count', 'validCount']) {
-    const info = presenceOf(stats, key);
+    const info = snapField(ctx, key) || presenceOf(stats, key);
     if (!info.present || info.value === undefined) continue;
     if (info.failed) return `stats ${key} 无法读取（getter 抛错，拒绝采信）`;
     const v = info.value;
@@ -313,12 +383,13 @@ function statsMetaProblem(stats) {
       return `stats ${key} 不是非负整数（${formatValue(v)}）`;
     }
   }
-  const samplesProblem = statsSamplesProblem(stats);
+  const effectiveCtx = ctx || snapshotStatsCtx(stats);
+  const samplesProblem = statsSamplesProblem(stats, effectiveCtx);
   if (samplesProblem) return samplesProblem;
-  const consistencyProblem = statsConsistencyProblem(stats);
+  const consistencyProblem = statsConsistencyProblem(stats, effectiveCtx);
   if (consistencyProblem) return consistencyProblem;
-  const countInfo = presenceOf(stats, 'count');
-  const validInfo = presenceOf(stats, 'validCount');
+  const countInfo = snapField(effectiveCtx, 'count') || presenceOf(stats, 'count');
+  const validInfo = snapField(effectiveCtx, 'validCount') || presenceOf(stats, 'validCount');
   if (countInfo.present && countInfo.value === 0) return 'stats matched 0 samples';
   if (validInfo.present && validInfo.value === 0) return 'stats validCount is 0';
   if (countInfo.present && validInfo.present && countInfo.value !== undefined && validInfo.value !== undefined && validInfo.value !== countInfo.value) {
@@ -401,8 +472,10 @@ function wrapCandidate(value, sourcePath) {
   return { __metricCandidate: true, value, sourcePath };
 }
 
-function firstOwnPresent(raw, keys) {
+function firstOwnPresent(raw, keys, ctx) {
   if (!isPlainObject(raw)) return { present: false, value: undefined, key: null };
+  const fromSnap = snapFirst(ctx, keys);
+  if (fromSnap && (fromSnap.present || ctx)) return fromSnap;
   for (const key of keys) {
     if (!hasOwn(raw, key)) continue;
     const value = safeGet(raw, key);
@@ -412,8 +485,9 @@ function firstOwnPresent(raw, keys) {
   return { present: false, value: undefined, key: null };
 }
 
-function allOwnPresent(raw, keys) {
+function allOwnPresent(raw, keys, ctx) {
   if (!isPlainObject(raw)) return [];
+  if (ctx) return snapAll(ctx, keys);
   const out = [];
   for (const key of keys) {
     if (!hasOwn(raw, key)) continue;
@@ -428,6 +502,10 @@ function allOwnPresent(raw, keys) {
 }
 
 function extractForDefinition(raw, def) {
+  // NaN 标量同样拒绝采信（与 stats 对象 NaN 口径一致，防 NaN 经标量路径冒充合法值）
+  if (typeof raw === 'number' && Number.isNaN(raw)) {
+    return { values: [], measured: raw, missingReason: null, problem: '指标值是 NaN（拒绝采信）' };
+  }
   if (raw === READ_FAILED) {
     return { values: [], measured: null, missingReason: null, problem: '指标无法读取（getter 抛错，拒绝采信）' };
   }
@@ -435,11 +513,13 @@ function extractForDefinition(raw, def) {
     return { values: [], measured: null, missingReason: null, problem: '指标无法读取（getter 抛错，拒绝采信）' };
   }
   const statMode = def.statMode;
+  // 每份 stats 只快照一次：校验与裁决共用同一批读数（有状态 getter 第二读不得漂移）
+  const statsCtx = isPlainObject(raw) ? snapshotStatsCtx(raw) : null;
   if (statMode === 'max-only') {
     if (isPlainObject(raw)) {
-      const problem = statsMetaProblem(raw);
+      const problem = statsMetaProblem(raw, statsCtx);
       if (problem) return { values: [], measured: null, missingReason: null, problem };
-      const maxInfo = presenceOf(raw, 'max');
+      const maxInfo = snapField(statsCtx, 'max') || presenceOf(raw, 'max');
       if (maxInfo.failed) return { values: [], measured: null, missingReason: null, problem: '统计 max 无法读取（getter 抛错，拒绝采信）' };
       if (!maxInfo.present || maxInfo.value === undefined || maxInfo.value === null) {
         return { values: [], measured: null, missingReason: '统计对象缺少 max（峰值）字段，禁止回退 p99/p95/mean', problem: null };
@@ -451,14 +531,14 @@ function extractForDefinition(raw, def) {
 
   if (statMode === 'median-and-max') {
     if (isPlainObject(raw)) {
-      const problem = statsMetaProblem(raw);
+      const problem = statsMetaProblem(raw, statsCtx);
       if (problem) return { values: [], measured: null, missingReason: null, problem };
-      const med = firstOwnPresent(raw, ['median', 'p50']);
+      const med = firstOwnPresent(raw, ['median', 'p50'], statsCtx);
       if (med.failed) return { values: [], measured: null, missingReason: null, problem: '统计 median/p50 无法读取（getter 抛错，拒绝采信）' };
       if (!med.present || med.value === null) {
         return { values: [], measured: null, missingReason: '统计对象缺少 median/p50 字段', problem: null };
       }
-      const maxInfo = presenceOf(raw, 'max');
+      const maxInfo = snapField(statsCtx, 'max') || presenceOf(raw, 'max');
       if (maxInfo.failed) return { values: [], measured: null, missingReason: null, problem: '统计 max 无法读取（getter 抛错，拒绝采信）' };
       if (!maxInfo.present || maxInfo.value === undefined || maxInfo.value === null) {
         return { values: [], measured: med.value, missingReason: '统计对象缺少 max 字段（docs/06 §7.2 要求 median 与 max 同时 ≤0.05ms）', problem: null };
@@ -495,9 +575,9 @@ function extractForDefinition(raw, def) {
       if (extraProblems.length > 0) {
         return { values: [], measured: null, missingReason: null, problem: extraProblems.join('；'), problemReason: 'box-mismatch' };
       }
-      const statsProblem = statsMetaProblem(raw);
+      const statsProblem = statsMetaProblem(raw, statsCtx);
       if (statsProblem) return { values: [], measured: null, missingReason: null, problem: statsProblem };
-      const found = firstOwnPresent(raw, ['maxBoxDelta', 'maxDelta', 'max', 'delta', 'value']);
+      const found = firstOwnPresent(raw, ['maxBoxDelta', 'maxDelta', 'max', 'delta', 'value'], statsCtx);
       if (found.failed) return { values: [], measured: null, missingReason: null, problem: '盒统计字段无法读取（getter 抛错，拒绝采信）' };
       if (!found.present || found.value === null) {
         return { values: [], measured: null, missingReason: '盒对象缺少 maxBoxDelta/max 数值字段', problem: null };
@@ -511,12 +591,12 @@ function extractForDefinition(raw, def) {
     return { values: [raw], measured: raw, missingReason: null, problem: null };
   }
 
-  const problem = statsMetaProblem(raw);
+  const problem = statsMetaProblem(raw, statsCtx);
   if (problem) return { values: [], measured: null, missingReason: null, problem };
 
   const statNames = def.statNames || ['mean'];
   if (statMode === 'sum-and-max' || statNames[0] === 'sum') {
-    const foundAll = allOwnPresent(raw, ['sum', 'max']);
+    const foundAll = allOwnPresent(raw, ['sum', 'max'], statsCtx);
     if (foundAll.some((f) => f.failed)) {
       return { values: [], measured: null, missingReason: null, problem: '统计 sum/max 无法读取（getter 抛错，拒绝采信）' };
     }
@@ -527,7 +607,7 @@ function extractForDefinition(raw, def) {
     return { values, measured: values[0], missingReason: null, problem: null };
   }
 
-  const foundAll = allOwnPresent(raw, statNames);
+  const foundAll = allOwnPresent(raw, statNames, statsCtx);
   if (foundAll.some((f) => f.failed)) {
     return { values: [], measured: null, missingReason: null, problem: '统计字段无法读取（getter 抛错，拒绝采信）' };
   }
