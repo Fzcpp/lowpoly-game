@@ -531,13 +531,31 @@ function resolveTemplateEntry(source, templateIndex) {
     const byLocalIndex = slotsFromDir.slice().sort((a, b) => a.localIndex - b.localIndex);
     for (let i = 0; i < layout.slots.length; i += 1) {
       const fromDir = byLocalIndex[i];
-      if (fromDir.nodeIdOffset !== layout.slots[i].nodeIdOffset) {
-        throw new Error(`SEC_LK2_VARINT5_SLOTS nodeIdOffset ${fromDir.nodeIdOffset} disagrees with parsed frame offset ${layout.slots[i].nodeIdOffset}`);
+      const parsed = layout.slots[i];
+      const dirRowLabel = fromDir.globalSlotIndex !== undefined ? `SEC_LK2_VARINT5_SLOTS row ${fromDir.globalSlotIndex}` : `SEC_LK2_VARINT5_SLOTS localIndex ${i}`;
+      if (fromDir.localIndex !== parsed.localIndex) {
+        throw new Error(`${dirRowLabel} localIndex ${fromDir.localIndex} disagrees with parsed frame localIndex ${parsed.localIndex} (nodeIdOffset ${parsed.nodeIdOffset})`);
+      }
+      if (fromDir.nodeIdOffset !== parsed.nodeIdOffset) {
+        throw new Error(`SEC_LK2_VARINT5_SLOTS nodeIdOffset ${fromDir.nodeIdOffset} disagrees with parsed frame offset ${parsed.nodeIdOffset}`);
+      }
+      const dirParentIndex = fromDir.localParentIndex === -1 || fromDir.localParentIndex === null || fromDir.localParentIndex === undefined ? null : fromDir.localParentIndex;
+      const parsedParentIndex = parsed.localParentIndex === undefined ? null : parsed.localParentIndex;
+      if (dirParentIndex !== parsedParentIndex) {
+        throw new Error(`${dirRowLabel} localParentIndex ${fromDir.localParentIndex} disagrees with parsed frame parent index ${parsedParentIndex} at nodeIdOffset ${parsed.nodeIdOffset} (SEC_LK2_VARINT5_SLOTS vs frame bytes)`);
+      }
+      if (dirParentIndex === null) {
+        const dirParentOffset = fromDir.parentIdOffset === undefined ? null : fromDir.parentIdOffset;
+        if (dirParentOffset !== null && dirParentOffset !== -1 && dirParentOffset !== parsed.parentIdOffset) {
+          throw new Error(`${dirRowLabel} root parentIdOffset ${dirParentOffset} disagrees with parsed frame offset ${parsed.parentIdOffset} (nodeIdOffset ${parsed.nodeIdOffset})`);
+        }
+      } else if (fromDir.parentIdOffset !== parsed.parentIdOffset) {
+        throw new Error(`${dirRowLabel} parentIdOffset ${fromDir.parentIdOffset} disagrees with parsed frame offset ${parsed.parentIdOffset} (nodeIdOffset ${parsed.nodeIdOffset})`);
       }
       layout.slots[i].nodeIdOffset = fromDir.nodeIdOffset;
-      layout.slots[i].localParentIndex = fromDir.localParentIndex === -1 || fromDir.localParentIndex === null ? null : fromDir.localParentIndex;
+      layout.slots[i].localParentIndex = dirParentIndex;
       layout.slots[i].parentIdOffset = fromDir.parentIdOffset;
-      layout.slots[i].isRoot = layout.slots[i].localParentIndex === null;
+      layout.slots[i].isRoot = dirParentIndex === null;
     }
     for (let i = 0; i < layout.slots.length; i += 1) {
       layout.nodes[i].parentLocalIndex = layout.slots[i].localParentIndex;

@@ -147,6 +147,9 @@ function normalizeFrameSlots(frame, frameIndex, frameByteLength, frameHeaderByte
     }
 
     let encodedParentOffset = LK2_NO_PARENT_SLOT_I32;
+    if (!isRoot && (parentIdOffset === undefined || parentIdOffset === null || parentIdOffset === -1)) {
+      throw new RangeError(`frames[${frameIndex}].slots[${k}]: non-root slot (localIndex ${localIndex}, localParentIndex ${localParentIndex}) requires an explicit parentIdOffset >= 0, got ${String(parentIdOffset)}`);
+    }
     if (!isRoot && parentIdOffset !== undefined && parentIdOffset !== null && parentIdOffset !== -1) {
       assertNonNegInt(parentIdOffset, `frames[${frameIndex}].slots[${k}].parentIdOffset`);
       encodedParentOffset = parentIdOffset;
@@ -377,6 +380,8 @@ export function decodeLk2Sections(source, options = {}) {
         }
       } else if (localParentIndex < 0 || localParentIndex >= localIndex) {
         throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] (SEC_LK2_VARINT5_SLOTS row ${gi}) localParentIndex ${localParentIndex} invalid (expected -1 or < localIndex ${localIndex})`);
+      } else if (parentIdOffset === LK2_NO_PARENT_SLOT_I32) {
+        throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] (SEC_LK2_VARINT5_SLOTS row ${gi}) non-root localParentIndex ${localParentIndex} requires parentIdOffset >= 0, got -1 (parentIdOffset -1 invalid for non-root)`);
       }
       if (parentIdOffset !== LK2_NO_PARENT_SLOT_I32 && (parentIdOffset < 0 || parentIdOffset + VARINT_SLOT_BYTES > lk2ByteLength)) {
         throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] (SEC_LK2_VARINT5_SLOTS row ${gi}) parentIdOffset ${parentIdOffset} out of bounds`);

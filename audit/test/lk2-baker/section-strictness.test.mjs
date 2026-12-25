@@ -219,6 +219,15 @@ test('adversarial decode: truncated frame, header-overlapping slots, root parent
     /root localParentIndex -1 requires parentIdOffset -1/,
   );
 
+  // Non-root row with parentIdOffset -1: must be rejected on decode, never
+  // partially accepted (instantiation would silently skip the parent patch).
+  const nonRootNoParent = rows.map((r) => r.slice());
+  nonRootNoParent[1][3] = -1;
+  assert.throws(
+    () => decodeLk2Sections(buildRawAir1({ tplBytes: t.bytes, dirRows: [[0, L, 0, 3]], slotRows: nonRootNoParent })),
+    /SEC_LK2_VARINT5_SLOTS row 1\) non-root localParentIndex 0 requires parentIdOffset >= 0, got -1 \(parentIdOffset -1 invalid for non-root\)/,
+  );
+
   // Same slot row claimed by two frames.
   const twiceTpl = new Uint8Array(L * 2);
   twiceTpl.set(t.bytes, 0);
@@ -343,6 +352,38 @@ test('adversarial instantiate: slot-directory cross-checks and rebase overflow m
   assert.throws(
     () => instantiateLk2TemplateForSession({ frames: [{ bytes: t.bytes, slots: lyingSlots }] }, 0, { poolTreeKey: 'ir:l2:0' }),
     /SEC_LK2_VARINT5_SLOTS nodeIdOffset \d+ disagrees with parsed frame offset/,
+  );
+
+  // Directory parentIdOffset forged to point at text-payload bytes (neither a
+  // real slot nor overlapping any slot interval): the directory must be
+  // cross-checked against the offsets parsed from the frame bytes.
+  const lyingParentOffset = rowsOf(t).map((r) => ({ nodeIdOffset: r[0], localIndex: r[1], localParentIndex: r[2], parentIdOffset: r[3] }));
+  const realParentOffset = t.slots[1].parentIdOffset;
+  const textPayloadOffset = t.textDefinitions[0].byteOffset + 40;
+  assert.ok(textPayloadOffset + 5 <= t.bytes.byteLength);
+  assert.notEqual(textPayloadOffset, realParentOffset);
+  lyingParentOffset[1].parentIdOffset = textPayloadOffset;
+  assert.throws(
+    () => instantiateLk2TemplateForSession({ frames: [{ bytes: t.bytes, slots: lyingParentOffset }] }, 0, { poolTreeKey: 'ir:l2:0' }),
+    new RegExp(`SEC_LK2_VARINT5_SLOTS.*parentIdOffset ${textPayloadOffset} disagrees with parsed frame offset ${realParentOffset} \\(nodeIdOffset ${t.slots[1].nodeIdOffset}\\)`),
+  );
+
+  // Forged localParentIndex: node 2's directory row claims parent 1 while the
+  // frame bytes say parent 0 (identical parentIdOffset, wrong topology).
+  const lyingParentIndex = rowsOf(t).map((r) => ({ nodeIdOffset: r[0], localIndex: r[1], localParentIndex: r[2], parentIdOffset: r[3] }));
+  lyingParentIndex[2].localParentIndex = 1;
+  assert.throws(
+    () => instantiateLk2TemplateForSession({ frames: [{ bytes: t.bytes, slots: lyingParentIndex }] }, 0, { poolTreeKey: 'ir:l2:0' }),
+    /localParentIndex 1 disagrees with parsed frame parent index 0/,
+  );
+
+  // Forged localIndex: the sorted directory row no longer matches the parsed
+  // node at that position.
+  const lyingLocalIndex = rowsOf(t).map((r) => ({ nodeIdOffset: r[0], localIndex: r[1], localParentIndex: r[2], parentIdOffset: r[3] }));
+  lyingLocalIndex[1].localIndex = 3;
+  assert.throws(
+    () => instantiateLk2TemplateForSession({ frames: [{ bytes: t.bytes, slots: lyingLocalIndex }] }, 0, { poolTreeKey: 'ir:l2:0' }),
+    /localIndex 2 disagrees with parsed frame localIndex 1/,
   );
 
   // Rebasing two styles onto the sentinel boundary.
@@ -470,6 +511,16 @@ test('encode-side strictness: dense indices, header overlap, slot overlap, root 
   const rootParent = plain();
   rootParent[0].parentIdOffset = rootParent[0].nodeIdOffset;
   assert.throws(() => encodeWith(rootParent), /root slot parentIdOffset .* must be -1/);
+
+  // Non-root slot without a parentIdOffset (explicit -1 and missing alike)
+  // must be rejected on encode instead of silently writing -1.
+  const missingParent = plain();
+  missingParent[1].parentIdOffset = -1;
+  assert.throws(() => encodeWith(missingParent), /slots\[1\]: non-root slot \(localIndex 1, localParentIndex 0\) requires an explicit parentIdOffset >= 0, got -1/);
+
+  const absentParent = plain();
+  delete absentParent[1].parentIdOffset;
+  assert.throws(() => encodeWith(absentParent), /requires an explicit parentIdOffset >= 0, got null/);
 
   assert.throws(() => encodeLk2Sections([]), /non-empty array \(got 0 frames\)/);
 });
