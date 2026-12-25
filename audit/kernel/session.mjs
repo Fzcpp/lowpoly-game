@@ -236,18 +236,8 @@ function pickField(obj, keys, fallback) {
 // M305 cold-path: direct field reads for the fixed alias slots used on every
 // node. Semantics identical to pickField (first defined alias wins; prototype
 // chain reads included because pickField uses plain property access too).
-function pickParentRef(raw) {
-  let v = raw.parentKey;
-  if (v !== undefined) return v;
-  v = raw.parent_key;
-  if (v !== undefined) return v;
-  v = raw.parentId;
-  if (v !== undefined) return v;
-  v = raw.parent_id;
-  if (v !== undefined) return v;
-  v = raw.parent;
-  return v === undefined ? undefined : v;
-}
+// The parent alias chain is inlined in _buildModelFromDescriptor (5 slots),
+// so there is deliberately no pickParentRef helper here.
 
 function pickOrderRef(raw) {
   let v = raw.order;
@@ -1258,9 +1248,10 @@ export class AuditKernelSession {
       const raw = inputNodes[idx];
       const extKey = keys[idx];
       const kernelNodeId = model.nodeIdByKey.get(extKey);
-      // M305 cold-path: direct alias reads (no per-node keys-array allocation).
-      // pickParentRef keeps the full alias order parentKey > parent_key >
-      // parentId > parent_id > parent, identical to the old pickField call.
+      // M305 cold-path: direct alias reads (no per-node keys-array allocation),
+      // keeping the full alias order parentKey > parent_key > parentId >
+      // parent_id > parent, identical to the old pickField call. First
+      // defined alias wins, so an explicit null parentKey shadows parent_key.
       let parentRef = raw.parentKey;
       if (parentRef === undefined) parentRef = raw.parent_key;
       if (parentRef === undefined) parentRef = raw.parentId;
@@ -1427,9 +1418,9 @@ export class AuditKernelSession {
     const count = records.length;
     const byteLength = count * AUDIT_NODE_STRIDE;
     this._ensureInputScratch(byteLength);
-    // M305 cold-path: write node records straight into the input scratch in
-    // the same order the old two-loop form did; _writeNodeRecord reads only
-    // the record fields, so fused field extraction is byte-identical.
+    // M305 cold-path: _buildFullRecords already materialized the ordered
+    // records (aux/tag/text offsets resolved, one loop over orderedNodes);
+    // this loop only serializes them into the input scratch in record order.
     for (let i = 0; i < count; i += 1) {
       const rec = records[i];
       this._writeNodeRecord(i * AUDIT_NODE_STRIDE, rec);

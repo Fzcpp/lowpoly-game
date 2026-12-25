@@ -509,10 +509,16 @@ export function modelToMountDescriptor(model, textProvider) {
       tag: n.tag || 'div',
       style: n.style || {},
     };
-    // Single String() conversion; null text keeps the old routing
-    // (String(null) is 'null', which the inner builder treats as empty text).
-    const textStr = n.text !== undefined ? String(n.text) : undefined;
-    const tb = n.textBundle || (textStr !== undefined && textStr.length > 0 ? makeTextBundleForNodeInner(n, n.style || {}, textProvider, emptyTextBundleOptions()) : undefined);
+    // M305 R3: lazy String() conversion. Reading/converting n.text must only
+    // happen when there is no usable bundle, matching the pre-M305
+    // short-circuit (a bundled node never touches a poisoned text accessor).
+    // Null text still routes as String(null) === 'null' when reached here.
+    let textStr;
+    let tb = n.textBundle;
+    if (!tb && n.text !== undefined) {
+      textStr = String(n.text);
+      if (textStr.length > 0) tb = makeTextBundleForNodeInner(n, n.style || {}, textProvider, emptyTextBundleOptions());
+    }
     if (tb) out.textBundle = tb;
     else if (textStr !== undefined) out.text = textStr;
     if (n.advances && !out.textBundle) out.advances = n.advances;
