@@ -328,9 +328,13 @@ export function computeProgressBox(node, value, boxOverride) {
 // use scalar radii/insets and 4-number colors; the object-form writers above
 // allocate a params object plus normalizeRadii/normalizeColor pair arrays (and
 // snap/frame rect arrays) per item. These writers validate the same finite
-// inputs up front and write the identical 52 floats; on any shape mismatch
-// they return false before touching `out`, and the caller falls back to the
-// original writers so validation/error semantics stay byte-identical.
+// inputs up front and write the same 52 floats as the object-form writers:
+// the caller passes box right/bottom edges recomputed as x0+(x1-x0) /
+// y0+(y1-y0) (the object writers rebuild them from the rect the same way, and
+// the recomputation matters at extreme coordinate magnitudes), while glyphs
+// keep writing r[2]/r[3] directly like writeGlyphInstanceAt. On any shape
+// mismatch they return false before touching `out`, and the caller falls back
+// to the original writers so validation/error semantics stay byte-identical.
 function kernelColor4(color) {
   if (!Array.isArray(color) || color.length !== 4) return null;
   const c0 = color[0];
@@ -477,17 +481,22 @@ function writeKernelInstanceF32(out, base, item) {
     && typeof x1 === 'number' && Number.isFinite(x1)
     && typeof y1 === 'number' && Number.isFinite(y1);
   if (finiteRect) {
+    // The object writers rebuild the box from rect=[x0,y0,x1-x0,y1-y0] as
+    // [x, y, x+w, y+h]; pass those recomputed edges so the scalar writers stay
+    // byte-identical even where x0+(x1-x0) differs from x1 in float32.
+    const bx1 = x0 + (x1 - x0);
+    const by1 = y0 + (y1 - y0);
     if (kindLabel === 'fill') {
-      if (writeKernelFillScalar(out, base, x0, y0, x1, y1, node.radii, node.fillColor, opacity)) return;
+      if (writeKernelFillScalar(out, base, x0, y0, bx1, by1, node.radii, node.fillColor, opacity)) return;
     } else if (kindLabel === 'track') {
-      if (writeKernelFillScalar(out, base, x0, y0, x1, y1, node.radii, node.trackColor, opacity)) return;
+      if (writeKernelFillScalar(out, base, x0, y0, bx1, by1, node.radii, node.trackColor, opacity)) return;
     } else if (kindLabel === 'prototypeTextBlock') {
-      if (writeKernelFillScalar(out, base, x0, y0, x1, y1, node.radii, node.textColor, opacity)) return;
+      if (writeKernelFillScalar(out, base, x0, y0, bx1, by1, node.radii, node.textColor, opacity)) return;
     } else if (kindLabel === 'ring') {
-      if (writeKernelRingScalar(out, base, x0, y0, x1, y1, node.radii, node.insets, node.color, opacity)) return;
+      if (writeKernelRingScalar(out, base, x0, y0, bx1, by1, node.radii, node.insets, node.color, opacity)) return;
     } else if (kindLabel === 'gradient') {
-      if (writeKernelGradientScalar(out, base, x0, y0, x1, y1, node.radii, node.gradientRow, node.color, opacity)) return;
-    } else if (writeKernelFillScalar(out, base, x0, y0, x1, y1, node.radii, node.color, opacity)) {
+      if (writeKernelGradientScalar(out, base, x0, y0, bx1, by1, node.radii, node.gradientRow, node.color, opacity)) return;
+    } else if (writeKernelFillScalar(out, base, x0, y0, bx1, by1, node.radii, node.color, opacity)) {
       return;
     }
   }
@@ -1564,34 +1573,34 @@ export class MountDrawPlan {
     const oldSlotCount = this.pool.slotCount;
 
     // M291: one flat pass builds per-component cursor ranges into a scratch
-    // Int32Array instead of a Map of per-component arrays. drawItems arrive
-    // grouped by component (built component-by-component upstream), but the
-    // grouping here does not assume that order: each component gets a
-    // [start, count) window into a reordered copy only when its items are
-    // non-contiguous, otherwise the original array is sliced in place below.
+    // Int32Array instead of a Map of per-component arrays. The grouping does
+    // not assume drawItems arrive component-grouped: items are scattered
+    // into a flatOrder Int32Array in component-major order (each component's
+    // relative order preserved), which the pack loop below consumes.
     // Components with no items keep empty slots exactly as before.
     const compIndexByKey = new Map();
     for (let ci = 0; ci < this.components.length; ci += 1) compIndexByKey.set(this.components[ci].key, ci);
     const counts = new Int32Array(this.components.length);
-    const starts = new Int32Array(this.components.length);
     let newSlotCount = 0;
     for (let i = 0; i < drawItems.length; i += 1) {
       const ci = compIndexByKey.get(drawItems[i].compKey);
       if (ci !== undefined) {
-        if (counts[ci] === 0) starts[ci] = i;
         counts[ci] += 1;
         newSlotCount += 1;
       }
     }
     // Flat item order per component: positions into drawItems, component-major.
+    // fillAt starts as the per-component prefix sum and advances as a fill
+    // cursor; the same running offsets are reused as run starts below.
     const flatOrder = new Int32Array(newSlotCount);
+    const runStarts = new Int32Array(this.components.length);
     {
-      const fillAt = new Int32Array(this.components.length);
+      let acc = 0;
       for (let ci = 0; ci < this.components.length; ci += 1) {
-        let acc = 0;
-        for (let cj = 0; cj < ci; cj += 1) acc += counts[cj];
-        fillAt[ci] = acc;
+        runStarts[ci] = acc;
+        acc += counts[ci];
       }
+      const fillAt = runStarts.slice();
       for (let i = 0; i < drawItems.length; i += 1) {
         const ci = compIndexByKey.get(drawItems[i].compKey);
         if (ci !== undefined) flatOrder[fillAt[ci]++] = i;
@@ -1610,8 +1619,7 @@ export class MountDrawPlan {
       const partsByNode = new Map();
       const localRects = new Array(itemCount);
       const baseOps = new Array(itemCount);
-      let runStart = 0;
-      for (let cj = 0; cj < ci; cj += 1) runStart += counts[cj];
+      const runStart = runStarts[ci];
       for (let k = 0; k < itemCount; k += 1) {
         const item = drawItems[flatOrder[runStart + k]];
         const poolSlot = cursor;
@@ -1733,9 +1741,12 @@ export class MountDrawPlan {
       this.pool.fullRepack = true;
     } else {
       // M291: same differing-run scan, but intervals go straight into the
-      // preallocated dirty queues (already in ascending byte order, so the
-      // mergeDirtyRanges sort pass is a no-op copy). Runs are expanded to
-      // 16-byte vec4 blocks exactly as before: floor(start/4)*16 .. ceil(end/4)*16,
+      // preallocated dirty queues. The scan emits ascending byte order, so
+      // the mergeDirtyRanges sort pass is unnecessary; adjacent/overlapping
+      // vec4 blocks are still coalesced inline against the last queued
+      // entry, keeping dirtyCount / lastPoolDirtyByteRanges byte-identical
+      // to the old mergeDirtyRanges output. Runs are expanded to 16-byte
+      // vec4 blocks exactly as before: floor(start/4)*16 .. ceil(end/4)*16,
       // with the trailing tail (new beyond old, or shrunk slots) forced dirty.
       const oldFloats = oldSlotCount * V_FLOATS;
       const newFloats = newSlotCount * V_FLOATS;
@@ -1767,9 +1778,18 @@ export class MountDrawPlan {
         const byteEnd = Math.ceil((i + 1) / 4) * 16;
         if (byteEnd > byteStart) {
           if (this.dirtyCount < this.dirtyOffsets.length) {
-            this.dirtyOffsets[this.dirtyCount] = byteStart;
-            this.dirtyLengths[this.dirtyCount] = byteEnd - byteStart;
-            this.dirtyCount += 1;
+            // Inline coalesce against the last queued entry, matching
+            // mergeDirtyRanges (interval[0] <= lastEnd merges): runs arrive
+            // in ascending byte order, so only the tail entry can touch.
+            const last = this.dirtyCount - 1;
+            if (last >= 0 && byteStart <= this.dirtyOffsets[last] + this.dirtyLengths[last]) {
+              const mergedEnd = Math.max(this.dirtyOffsets[last] + this.dirtyLengths[last], byteEnd);
+              this.dirtyLengths[last] = mergedEnd - this.dirtyOffsets[last];
+            } else {
+              this.dirtyOffsets[this.dirtyCount] = byteStart;
+              this.dirtyLengths[this.dirtyCount] = byteEnd - byteStart;
+              this.dirtyCount += 1;
+            }
           } else {
             this.dirtyOverflow = true;
           }

@@ -1,13 +1,16 @@
 // M291: applyKernelDrawList cold-path optimization must keep the packed pool
 // bytes, logical boxes, slot/count/drawItem semantics and dirty-upload ranges
 // identical to the pre-optimization path. Pins: (1) scalar fast writers are
-// byte-identical to the exported pack* builders across every kindLabel and to
-// the original object-form writers on non-scalar shapes, (2) the flat
+// byte-identical to the exported pack* builders for fill/ring/gradient, to
+// the original object writer for glyphs (no exported packGlyphInstance; the
+// fallback path and the inline expected layout pin the 52 floats instead),
+// and to the original object writers on non-scalar shapes, (2) the flat
 // per-component grouping preserves slot order even for interleaved drawItems,
 // (3) the direct dirty-range scan expands differing runs to 16-byte vec4
-// blocks exactly like the old mergeDirtyRanges path (grow/shrink/equal),
-// (4) cold + warm mounts and repeated direct applies keep pool/box hashes and
-// stay kernel-clean.
+// blocks and coalesces them inline exactly like the old mergeDirtyRanges
+// path — raw queue entries compared item-for-item, including grow/shrink/
+// equal and randomized cases, (4) cold + warm mounts and repeated direct
+// applies keep pool/box hashes and stay kernel-clean.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -19,10 +22,12 @@ import {
   V_FLOATS,
   V_STRIDE,
   V_OFFSETS,
+  IDENTITY_LINEAR,
   packFillInstance,
   packRingInstance,
   packGradientInstance,
 } from '../../prototypes/mountir/batch/instance-layout.mjs';
+import { mergeDirtyRanges } from '../../src/ir/slots.mjs';
 import { readOwnKernelWasm } from './helpers.mjs';
 
 function syntheticProvider() {
@@ -50,6 +55,79 @@ function boxHash(plan) {
 
 const TRANS_FLOAT = V_OFFSETS.MAT_T_OPACITY_PRIM / 4;
 const OPACITY_FLOAT = TRANS_FLOAT + 2;
+const COLOR_FLOAT = V_OFFSETS.COLOR / 4;
+const HOLE_FLOAT = V_OFFSETS.HOLE_COV_PARAM / 4;
+const AUX0_FLOAT = V_OFFSETS.AUX0 / 4;
+
+const GLYPH_PRIM = 5;
+
+// Inline expected glyph layout, mirroring writeGlyphInstanceAt: the quad
+// rect written verbatim, identity linear (only [0] and [3] are 1), opacity,
+// prim 5, the four color floats, hole=[0,0,1,0] and aux0=glyphIndex; every
+// other float stays 0. There is no exported packGlyphInstance, so the test
+// pins the fast writer against this layout AND against the fallback object
+// writer (forced via a non-Array color) below.
+function expectedGlyphFloats(rect, color, opacity, glyphIndex) {
+  const expected = new Float32Array(V_FLOATS);
+  expected[0] = rect[0];
+  expected[1] = rect[1];
+  expected[2] = rect[2];
+  expected[3] = rect[3];
+  expected[4] = IDENTITY_LINEAR[0];
+  expected[5] = IDENTITY_LINEAR[1];
+  expected[6] = IDENTITY_LINEAR[2];
+  expected[7] = IDENTITY_LINEAR[3];
+  expected[OPACITY_FLOAT] = opacity;
+  expected[TRANS_FLOAT + 3] = GLYPH_PRIM;
+  expected[COLOR_FLOAT] = color[0];
+  expected[COLOR_FLOAT + 1] = color[1];
+  expected[COLOR_FLOAT + 2] = color[2];
+  expected[COLOR_FLOAT + 3] = color[3];
+  expected[HOLE_FLOAT] = 0;
+  expected[HOLE_FLOAT + 1] = 0;
+  expected[HOLE_FLOAT + 2] = 1;
+  expected[HOLE_FLOAT + 3] = 0;
+  expected[AUX0_FLOAT] = glyphIndex;
+  return expected;
+}
+
+// Independent reimplementation of the old closed-run scan + mergeDirtyRanges
+// tail: differing floats form runs, each run expands to
+// [floor(a/4)*16, ceil(b/4)*16), floats at/past the new count always differ,
+// floats past the old count compare against 0; runs are then coalesced with
+// the real mergeDirtyRanges exactly as the pre-optimization path did, and a
+// still-open run at scanLimit is closed (the old open-scan dropped it).
+function expectedRawDirtyRanges(prevF32, nextF32, oldSlotCount, newSlotCount) {
+  const oldFloats = oldSlotCount * V_FLOATS;
+  const newFloats = newSlotCount * V_FLOATS;
+  const scanLimit = Math.max(oldSlotCount, newSlotCount) * V_FLOATS;
+  const differs = (i) => {
+    if (i >= newFloats) return true;
+    const prev = i < oldFloats ? prevF32[i] : 0;
+    return !Object.is(prev, nextF32[i]);
+  };
+  const intervals = [];
+  let runStart = -1;
+  for (let i = 0; i <= scanLimit; i += 1) {
+    const d = i < scanLimit && differs(i);
+    if (d && runStart < 0) runStart = i;
+    if (!d && runStart >= 0) {
+      const byteStart = Math.floor(runStart / 4) * 16;
+      const byteEnd = Math.ceil(i / 4) * 16;
+      if (byteEnd > byteStart) intervals.push([byteStart, byteEnd]);
+      runStart = -1;
+    }
+  }
+  return mergeDirtyRanges(intervals).map(([start, end]) => [start, end]);
+}
+
+function actualRawDirtyRanges(plan) {
+  const out = [];
+  for (let i = 0; i < plan.dirtyCount; i += 1) {
+    out.push([plan.dirtyOffsets[i], plan.dirtyOffsets[i] + plan.dirtyLengths[i]]);
+  }
+  return out;
+}
 
 // Post-pack writers inside applyKernelDrawList rewrite the translation floats
 // (_applyComponentTranslation), the opacity float (visibility bindings) and —
@@ -101,6 +179,16 @@ test('M291: scalar kernel writers are byte-identical to pack* across every kind'
           const baseOpacity = comp.baseOpacities[comp.poolSlots.indexOf(part.poolSlot)];
           if (part.kindLabel === 'glyph') {
             assert.equal(primOf(part.poolSlot), 5, `${comp.key}::${nodeId} glyph prim`);
+            // Pin all 52 floats against the inline writeGlyphInstanceAt
+            // layout (trans floats are rewritten by
+            // _applyComponentTranslation, so compare through
+            // assertPackedEquals like the pack* kinds).
+            const glyphIndex = part.quadIndex !== undefined && comp.nodeParts.get(nodeId)
+              ? plan.pool.slotF32[part.poolSlot * V_FLOATS + AUX0_FLOAT]
+              : part.glyphIndex;
+            assertPackedEquals(plan, comp, part,
+              expectedGlyphFloats(part.localRect, node.textColor, baseOpacity, glyphIndex),
+              `${comp.key}::${nodeId} glyph`);
             checked.glyph += 1;
             continue;
           }
@@ -205,9 +293,89 @@ test('M291: non-scalar shapes still route through the original writers (fallback
       });
       plan.applyKernelDrawList(items, {});
       assertSlotEquals(plan, 0, expected, 'fallback ring matches packRingInstance');
+      // P2-1 regression: the scalar writers must write the recomputed box edge
+      // x0+(x1-x0), not x1. With x0=1 and x1=2**-100 the recomputed edge is 0
+      // in float32 (old writer behaviour) while x1 itself is not.
+      const extremeRect = [1, 0, 2 ** -100, 10];
+      assert.equal(Math.fround(1 + ((2 ** -100) - 1)), 0, 'fixture: recomputed edge rounds to 0');
+      assert.notEqual(Math.fround(2 ** -100), 0, 'fixture: raw x1 does not round to 0');
+      const extreme = [{
+        compKey: comp.key,
+        nodeId: node.id,
+        node,
+        kindLabel: 'rect',
+        kind: 'rect',
+        quadIndex: undefined,
+        glyphIndex: undefined,
+        active: undefined,
+        localRect: extremeRect.slice(),
+        rect: extremeRect.slice(),
+        opacity: node.opacity,
+        baseOpacity: node.opacity,
+        kernelBox: extremeRect.slice(),
+      }];
+      const nodeColor = node.color.slice();
+      node.radii = 2;
+      node.color = nodeColor;
+      const expectedExtreme = packFillInstance({
+        rect: [extremeRect[0], extremeRect[1], extremeRect[2] - extremeRect[0], extremeRect[3] - extremeRect[1]],
+        radii: node.radii,
+        color: nodeColor,
+        opacity: node.opacity,
+        axisAligned: false,
+      });
+      plan.applyKernelDrawList(extreme, {});
+      assertSlotEquals(plan, 0, expectedExtreme, 'extreme rect writes recomputed box edge like packFillInstance');
       // Invalid radii on the fallback path still throws (old validation kept).
       node.radii = 'not-a-radii';
       assert.throws(() => plan.applyKernelDrawList(items, {}), TypeError, 'invalid radii still throws');
+      // Glyph fallback: a non-Array color forces writeKernelGlyphScalar to
+      // bail out, so the glyph must come from the original
+      // writeGlyphInstanceAt. Pin slot 0 floats against the inline expected
+      // layout, rect written verbatim (no recomputed box edge for glyphs).
+      const glyphNode = comp.compiled.nodes.find((n) => n.kind === 'text' && !n.prototypeTextBlock);
+      assert.ok(glyphNode, 'hud has a plain text node');
+      const glyphRect = [3, 4, 30, 21];
+      const glyphColor = new Float32Array([0.2, 0.4, 0.6, 0.8]);
+      const glyphItems = [{
+        compKey: comp.key,
+        nodeId: glyphNode.id,
+        node: glyphNode,
+        kindLabel: 'glyph',
+        kind: 'glyph',
+        quadIndex: 0,
+        glyphIndex: 7,
+        active: true,
+        localRect: glyphRect.slice(),
+        rect: glyphRect.slice(),
+        opacity: 0.75,
+        baseOpacity: 0.75,
+        kernelBox: glyphRect.slice(),
+      }];
+      const savedTextColor = glyphNode.textColor;
+      // The text rebind inside applyKernelDrawList rewrites AUX0 from the
+      // component's stored text value; stash that entry so the glyph writer's
+      // aux0 survives the apply and can be pinned directly.
+      const glyphSlotDef = comp.compiled.slots.find((s) => s.type === 'text' && s.nodeId === glyphNode.id);
+      const savedTextValue = glyphSlotDef ? comp.textValues.get(glyphSlotDef.name) : undefined;
+      if (glyphSlotDef) comp.textValues.delete(glyphSlotDef.name);
+      glyphNode.textColor = glyphColor;
+      try {
+        plan.applyKernelDrawList(glyphItems, {});
+        const expectedGlyph = expectedGlyphFloats(glyphRect, glyphColor, 0.75, 7);
+        // applyKernelDrawList rewrites the translation floats from the
+        // component placement (hud sits at the origin); compare the rest.
+        const base = 0;
+        for (let f = 0; f < V_FLOATS; f += 1) {
+          if (f === TRANS_FLOAT || f === TRANS_FLOAT + 1) continue;
+          assert.equal(plan.pool.slotF32[base + f], expectedGlyph[f], `glyph fallback float ${f}`);
+        }
+        assert.equal(plan.pool.slotF32[base], 3, 'glyph rect x0 verbatim');
+        assert.equal(plan.pool.slotF32[base + 2], 30, 'glyph rect x1 verbatim (no recomputed edge)');
+      } finally {
+        glyphNode.textColor = savedTextColor;
+        if (glyphSlotDef && savedTextValue !== undefined) comp.textValues.set(glyphSlotDef.name, savedTextValue);
+      }
     } finally {
       node.radii = savedNode.radii;
       node.color = savedNode.color;
@@ -295,7 +463,8 @@ test('M291: grouped, interleaved and reversed drawItems pack identical slots in 
 
 function expandedDirtyRanges(plan) {
   // Expand the queued dirty byte ranges to the set of vec4 block starts, for
-  // comparison against an independently computed differing-run expansion.
+  // the shrunk-tail coverage check (the exact raw-list comparison below is
+  // the primary pin).
   const blocks = new Set();
   for (let i = 0; i < plan.dirtyCount; i += 1) {
     const start = plan.dirtyOffsets[i];
@@ -305,34 +474,7 @@ function expandedDirtyRanges(plan) {
   return blocks;
 }
 
-function expectedDirtyBlocks(prevF32, nextF32, oldSlotCount, newSlotCount) {
-  // Independent re-implementation of the old scan: differing floats form runs,
-  // each run expands to [floor(a/4)*16, ceil(b/4)*16), floats at/past the new
-  // count always differ, floats past the old count compare against 0.
-  const oldFloats = oldSlotCount * V_FLOATS;
-  const newFloats = newSlotCount * V_FLOATS;
-  const scanLimit = Math.max(oldSlotCount, newSlotCount) * V_FLOATS;
-  const differs = (i) => {
-    if (i >= newFloats) return true;
-    const prev = i < oldFloats ? prevF32[i] : 0;
-    return !Object.is(prev, nextF32[i]);
-  };
-  const blocks = new Set();
-  let runStart = -1;
-  for (let i = 0; i <= scanLimit; i += 1) {
-    const d = i < scanLimit && differs(i);
-    if (d && runStart < 0) runStart = i;
-    if (!d && runStart >= 0) {
-      const byteStart = Math.floor(runStart / 4) * 16;
-      const byteEnd = Math.ceil(i / 4) * 16;
-      for (let b = byteStart; b < byteEnd; b += 16) blocks.add(b);
-      runStart = -1;
-    }
-  }
-  return blocks;
-}
-
-test('M291: dirty-range expansion matches the old scan on grow, shrink and equal re-applies', async () => {
+test('M291: raw dirty queue matches the old closed-run + mergeDirtyRanges list exactly', async () => {
   const page = await makePage();
   try {
     page.mountIR(createFullSceneBundle(), fullSceneInstances());
@@ -352,9 +494,12 @@ test('M291: dirty-range expansion matches the old scan on grow, shrink and equal
       const prevF32 = plan.pool.slotF32.slice();
       const prevCount = plan.pool.slotCount;
       plan.applyKernelDrawList(items, {});
-      const actual = expandedDirtyRanges(plan);
-      const expected = expectedDirtyBlocks(prevF32, plan.pool.slotF32, prevCount, plan.pool.slotCount);
-      assert.deepEqual([...actual].sort((a, b) => a - b), [...expected].sort((a, b) => a - b), `${label}: dirty vec4 blocks equal`);
+      // Raw queue entries must match the old closed-run + mergeDirtyRanges
+      // list item-for-item (counts included) — this pins dirtyCount and the
+      // lastPoolDirtyByteRanges shape, not just the deduplicated block set.
+      assert.deepEqual(actualRawDirtyRanges(plan),
+        expectedRawDirtyRanges(prevF32, plan.pool.slotF32, prevCount, plan.pool.slotCount),
+        `${label}: raw dirty ranges equal old merged list`);
       return plan.pool.slotCount;
     };
 
@@ -397,6 +542,59 @@ test('M291: dirty-range expansion matches the old scan on grow, shrink and equal
     assert.ok(ranges.length >= 1, 'flush returns ranges after shrink');
     const covered = ranges.reduce((n, r) => n + r.byteLength, 0);
     assert.ok(covered >= (333 - shrunkCount) * V_STRIDE, 'flush covers the shrunk tail bytes');
+
+    // Same-block coalescing pin: two differing runs inside one 16-byte vec4
+    // block must queue a single raw entry, exactly like mergeDirtyRanges.
+    // (Without the inline coalesce this queued [[0,16],[0,16]].)
+    const oneItem = [{
+      ...captured[0],
+      localRect: [0, 0, 10, 10],
+      rect: [0, 0, 10, 10],
+      kernelBox: [0, 0, 10, 10],
+    }];
+    // Seed slot 0 with a known pool, then mutate floats 0 and 2 only. The
+    // expected-baseline prev snapshot is the mutated pool the next apply
+    // actually diffs against.
+    plan.applyKernelDrawList(oneItem, {});
+    const mutated = plan.pool.slotF32.slice();
+    mutated[0] += 1;
+    mutated[2] += 1;
+    plan.pool.slotF32.set(mutated);
+    const prevForBaseline = plan.pool.slotF32.slice();
+    const beforeSeededCount = plan.pool.slotCount;
+    plan.applyKernelDrawList(oneItem, {});
+    assert.deepEqual(actualRawDirtyRanges(plan), [[0, 16]], 'same-block runs coalesce into one raw entry');
+    assert.deepEqual(actualRawDirtyRanges(plan),
+      expectedRawDirtyRanges(prevForBaseline, plan.pool.slotF32, beforeSeededCount, plan.pool.slotCount),
+      'same-block pin matches closed-run + mergeDirtyRanges baseline');
+
+    // Randomized grow/shrink/equal cases: mutate the captured items' rects
+    // (and randomly drop/duplicate trailing items) and pin the raw queue
+    // against the independent closed-run + mergeDirtyRanges baseline.
+    let seed = 0x5eed1234;
+    const rand = () => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed / 0x80000000;
+    };
+    for (let iter = 0; iter < 12; iter += 1) {
+      const mode = iter % 3;
+      const items = captured.map((it) => {
+        const shift = rand() < 0.5 ? 0 : (rand() - 0.5) * 2;
+        return {
+          ...it,
+          localRect: [it.localRect[0] + shift, it.localRect[1], it.localRect[2] + shift, it.localRect[3]],
+        };
+      });
+      let useItems = items;
+      if (mode === 1) useItems = items.slice(0, Math.max(1, items.length - 1 - Math.floor(rand() * 40)));
+      else if (mode === 2) useItems = [...items, { ...items[0], localRect: items[0].localRect.slice() }];
+      const prevF32 = plan.pool.slotF32.slice();
+      const prevCount = plan.pool.slotCount;
+      plan.applyKernelDrawList(useItems, {});
+      assert.deepEqual(actualRawDirtyRanges(plan),
+        expectedRawDirtyRanges(prevF32, plan.pool.slotF32, prevCount, plan.pool.slotCount),
+        `random ${mode === 0 ? 'equal' : mode === 1 ? 'shrink' : 'grow'} case ${iter}: raw dirty list equals baseline`);
+    }
   } finally {
     try { page.ownKernelController?.dispose(); } catch {}
     try { page.dispose?.(); } catch {}
