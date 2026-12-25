@@ -215,10 +215,38 @@ export function diagnoseReasons(codes, countOrMeta = undefined) {
   }));
 }
 
+function safeInstanceObject(value) {
+  if (!value || typeof value !== 'object') return null;
+  const out = Object.create(null);
+  let keys;
+  try {
+    keys = Object.keys(value);
+  } catch {
+    return null;
+  }
+  for (const key of keys) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (desc && 'value' in desc) out[key] = desc.value;
+      else if (desc && typeof desc.get === 'function') {
+        try { out[key] = value[key]; } catch { out[key] = undefined; }
+      }
+    } catch {
+      out[key] = undefined;
+    }
+  }
+  return out;
+}
+
 export function diagnosePolicySnapshot(policySnapshot, options = {}) {
   const topN = Number.isInteger(options.topN) && options.topN > 0 ? options.topN : 3;
   const snapshot = policySnapshot || {};
-  const instances = Array.isArray(snapshot.instances) ? snapshot.instances : [];
+  const rawInstances = Array.isArray(snapshot.instances) ? snapshot.instances : [];
+  const instances = [];
+  for (const raw of rawInstances) {
+    const inst = safeInstanceObject(raw);
+    if (inst) instances.push(inst);
+  }
   const reports = instances.map((inst) => {
     const counts = inst.reasonCountsByKey || inst.windowReasonCounts || {};
     const ranked = [];
@@ -385,7 +413,9 @@ function extractPolicyStats(policySnapshot) {
   if (!snap) return stats;
 
   if (Array.isArray(snap.instances)) {
-    for (const inst of snap.instances) {
+    for (const rawInst of snap.instances) {
+      const inst = safeInstanceObject(rawInst);
+      if (!inst) continue;
       const state = inst.state || inst.phase || (inst.pinned ? POLICY_STATE.OPEN : POLICY_STATE.CLOSED);
       if (state === POLICY_STATE.OPEN || inst.pinned === true) stats.pinnedCount += 1;
       else if (state === POLICY_STATE.HALF_OPEN) stats.halfOpenCount += 1;
@@ -396,9 +426,10 @@ function extractPolicyStats(policySnapshot) {
     stats.halfOpenCount = toNonNegNumber(Number(snap.halfOpenCount));
   }
 
-  if (Array.isArray(snap.circuits)) stats.circuits = snap.circuits.slice();
-  else if (Array.isArray(snap.circuitList)) stats.circuits = snap.circuitList.slice();
-  else if (Array.isArray(snap.instances)) stats.circuits = snap.instances.filter((i) => i.state !== POLICY_STATE.CLOSED);
+  const sanitizeList = (list) => list.map((item) => safeInstanceObject(item)).filter(Boolean);
+  if (Array.isArray(snap.circuits)) stats.circuits = sanitizeList(snap.circuits);
+  else if (Array.isArray(snap.circuitList)) stats.circuits = sanitizeList(snap.circuitList);
+  else if (Array.isArray(snap.instances)) stats.circuits = sanitizeList(snap.instances).filter((i) => i.state !== POLICY_STATE.CLOSED);
 
   if (Array.isArray(snap.pinnedInstances)) stats.pinnedList = snap.pinnedInstances.slice();
   else stats.pinnedList = stats.circuits.filter((i) => i.pinned || i.state === POLICY_STATE.OPEN).map((i) => i.instanceId);
