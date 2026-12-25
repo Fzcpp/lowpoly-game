@@ -363,3 +363,51 @@ test('M154-R1 P2-3 unknown options keys must be rejected, not silently ignored',
   // Known key still works.
   assert.doesNotThrow(() => validateOptInConfig(cfg, { allowedGames: ['boxhead'] }));
 });
+
+test('M154-R2 P2-1 forged configs with out-of-domain slot field values must not engage (fallback parity with validateSlotSpec)', () => {
+  const badSlots = [
+    { name: 'label', type: 'text', index: -1 },
+    { name: 'label', type: 'text', index: 1.5 },
+    { name: 'label', type: 'text', width: -5 },
+    { name: 'label', type: 'text', width: 0 },
+    { name: 'label', type: 'text', fixedWidth: 'yes' },
+    { name: 'label', type: 'text', stateMap: { a: -1 } },
+    { name: 'label', type: 'text', stateMap: { a: 0x100000000 } },
+    { name: 'label', type: 'text', valueMap: { a: -2 } },
+    { name: 'label', type: 'text', attrName: '' },
+    { name: 'label', type: 'text', prop: 42 },
+    { name: 'label', type: 'text', property: '' },
+    { name: 'label', type: 'text', selector: '' },
+  ];
+  for (const slot of badSlots) {
+    const forged = deepFreezeConfig({
+      version: 1, enabled: true, enabledGames: ['boxhead'],
+      components: { w: { templateId: 't', mode: 'ir', slots: [slot] } },
+    });
+    const res = resolveComponentOptIn(forged, 'boxhead', 'w');
+    assert.equal(res.enabled, false, `forged slot must not resolve enabled: ${JSON.stringify(slot)}`);
+    assert.equal(res.engaged, false);
+    assert.equal(res.mode, 'off');
+    assert.equal(res.reason, 'invalid-config');
+    assert.equal(isOptInEnabledForGame(forged, 'boxhead'), false);
+    // Parity: the authoritative validator rejects the same slot shape in raw form.
+    assert.throws(() => validateOptInConfig({
+      enabled: true, enabledGames: ['boxhead'],
+      components: { w: { templateId: 't', mode: 'ir', slots: [slot] } },
+    }));
+  }
+  // Positive control: a deep-frozen clone of a genuinely validated config
+  // (valid slot field values) still engages through the fallback path.
+  const genuine = validateOptInConfig({
+    enabled: true,
+    enabledGames: ['boxhead'],
+    components: {
+      w: {
+        templateId: 't', mode: 'ir',
+        slots: [{ name: 'st', type: 'state', index: 2, width: 10, fixedWidth: false, stateMap: { off: 0, on: 1 }, attrName: 'data-state' }],
+      },
+    },
+  });
+  const clone = deepFreezeConfig(JSON.parse(JSON.stringify(genuine)));
+  assert.equal(resolveComponentOptIn(clone, 'boxhead', 'w').engaged, true);
+});
