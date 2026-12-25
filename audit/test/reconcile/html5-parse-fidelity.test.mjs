@@ -571,7 +571,7 @@ test('M102 real bridge pure-JS arm passes html-013, html-019, html-020 and html-
   assert.equal(t29.steps.find((s) => s.op === 'getInnerHTML').value, 'Hello &amp; <!--c--> world &nbsp;&amp;&lt;');
   assert.equal(t29.steps.find((s) => s.op === 'textContentGet').value, 'Hello &  world \u00a0&<');
 
-  // Bogus comments and processing instructions also take host fallback rather than silent reconcile drop.
+  // Bogus and <?...> comments also take host fallback rather than silent reconcile drop.
   const bogusPlan = {
     id: 'm107-bogus-fallback', category: 'innerhtml', title: 'bogus fallback', compareOptions: { compareMo: false }, tags: [],
     steps: [
@@ -583,7 +583,7 @@ test('M102 real bridge pure-JS arm passes html-013, html-019, html-020 and html-
   };
   const bogusTrace = await executePlanOnBackend(bogusPlan, createBridgeBackend('pure-js-bridge-core'));
   assert.equal(bogusTrace.innerHTMLRoutes.length, 2);
-  assert.ok(bogusTrace.innerHTMLRoutes.every((r) => r.kind === 'bridge-fallback-host-parser'), 'bogus comments and PIs are marked template-ineligible and delegated to host parser');
+  assert.ok(bogusTrace.innerHTMLRoutes.every((r) => r.kind === 'bridge-fallback-host-parser'), 'bogus and <?...> comments are marked comment-ineligible and delegated to host parser');
 });
 
 test('HTML5 first-LF ignore after <pre>/<listing>/<textarea> matches Chrome for literal, CRLF, CR and LF character references', () => {
@@ -608,6 +608,19 @@ test('HTML5 first-LF ignore after <pre>/<listing>/<textarea> matches Chrome for 
     ['<textarea>\r\nabc</textarea>', '<textarea>abc</textarea>', 'abc'],
     ['<textarea>&#10;abc</textarea>', '<textarea>abc</textarea>', 'abc'],
     ['<textarea><!--c-->\nx</textarea>', '<textarea>&lt;!--c--&gt;\nx</textarea>', '<!--c-->\nx'],
+    // Variable-length leading zeros in numeric LF character references (Chromium 140 verified).
+    ['<pre>&amp;#10;abc</pre>', '<pre>&amp;#10;abc</pre>', '&#10;abc'],
+    [`<pre>&#${'0'.repeat(40)}10;abc</pre>`, '<pre>abc</pre>', 'abc'],
+    [`<pre>&#${'0'.repeat(100)}10;abc</pre>`, '<pre>abc</pre>', 'abc'],
+    [`<pre>&#${'0'.repeat(40)}10</pre>`, '<pre></pre>', ''],
+    [`<pre>&#${'0'.repeat(40)}10`, '<pre></pre>', ''],
+    [`<pre>&#${'0'.repeat(100)}10</pre>`, '<pre></pre>', ''],
+    [`<pre>&#x${'0'.repeat(40)}A</pre>`, '<pre></pre>', ''],
+    [`<pre>&#x${'0'.repeat(40)}a</pre>`, '<pre></pre>', ''],
+    [`<pre>&#${'0'.repeat(40)}10x</pre>`, '<pre>x</pre>', 'x'],
+    ['<pre>&#100;abc</pre>', '<pre>dabc</pre>', 'dabc'],
+    // Chromium 140 fragment innerHTML for <select><pre>\nabc</select> keeps <pre> and ignores leading LF.
+    ['<select><pre>\nabc</select>', '<select><pre>abc</pre></select>', 'abc'],
   ];
   for (const [html, expectedHtml, expectedText] of cases) {
     const keep = parseHtml(html, { preserveComments: true });
@@ -628,7 +641,7 @@ test('HTML5 first-LF ignore after <pre>/<listing>/<textarea> matches Chrome for 
   assert.equal(parseHtml('<pre title="a\nb">\nc</pre>').children[0].attrs.title, 'a\nb', 'attribute newline untouched by first-LF text rule');
 });
 
-test('HTML5 in-template stray </p> handling matches Chrome <template> innerHTML', () => {
+test('HTML5 in-template stray </p> handling tracks insertion mode and matches Chromium 140 <template> innerHTML', () => {
   const cases = [
     ['<template></p></template>', '<template></template>'],
     ['<p><template></p></template>', '<p><template></template></p>'],
@@ -636,21 +649,52 @@ test('HTML5 in-template stray </p> handling matches Chrome <template> innerHTML'
     ['<template><div></p></div></template>', '<template><div><p></p></div></template>'],
     ['<template><p>x</p></template>', '<template><p>x</p></template>'],
     ['<p>a<template></p></template>b', '<p>a<template></template>b</p>'],
+    // Insertion mode switched from in-template to in-body by a start tag stays in-body even after child pops.
+    ['<template><div></div></p></template>', '<template><div></div><p></p></template>'],
+    ['<template><span>x</span></p></template>', '<template><span>x</span><p></p></template>'],
+    ['<template><div><span></span></div></p></template>', '<template><div><span></span></div><p></p></template>'],
+    ['<template><div></div><span></span></p></template>', '<template><div></div><span></span><p></p></template>'],
+    ['<template><p>x</p></p></template>', '<template><p>x</p><p></p></template>'],
+    ['<template><form></form></p></template>', '<template><form></form><p></p></template>'],
+    ['<template><input></p></template>', '<template><input><p></p></template>'],
+    ['<template><br></p></template>', '<template><br><p></p></template>'],
+    ['<template><meta></p></template>', '<template><meta></template>'],
+    ['<template><link></p></template>', '<template><link></template>'],
+    // Text (including non-whitespace text) and comments do not switch out of in-template insertion mode in Chromium 140.
+    ['<template> </p></template>', '<template> </template>'],
+    ['<template>\n</p></template>', '<template>\n</template>'],
+    ['<template>text</p></template>', '<template>text</template>'],
+    ['<template><template></p></template></p></template>', '<template><template></template></template>'],
+    ['<template><template></p></template><div></div></p></template>', '<template><template></template><div></div><p></p></template>'],
+    ['<template></template></p>', '<template></template><p></p>'],
+    ['<template><div></div></template></p>', '<template><div></div></template><p></p>'],
   ];
   for (const [html, expectedHtml] of cases) {
     assert.equal(serializeHtml(parseHtml(html)), expectedHtml, `parseHtml for ${JSON.stringify(html)}`);
     assert.equal(serializeHtml(parseHtml(html, { preserveComments: true })), expectedHtml);
     assert.equal(serializeHtml(parseTemplate(html).root), expectedHtml, `parseTemplate for ${JSON.stringify(html)}`);
   }
+
+  assert.equal(serializeHtml(parseHtml('<template><!--c--></p></template>', { preserveComments: true })), '<template><!--c--></template>');
+  assert.equal(serializeHtml(parseHtml('<template><!--c--></p></template>')), '<template></template>');
+  assert.equal(parseTemplate('<template><!--c--></p></template>').fastEligible, false);
 });
 
-test('HTML5 bogus comments, </> empty close tags and Chrome 140 processing instructions follow spec/Chrome boundaries', () => {
-  // Chrome 140 verified comment-producing bogus declarations/end tags.
-  // Note: <?xml version="1.0"?> has data '?xml version="1.0"?' (includes the trailing '?', verified in Chrome).
+test('HTML5 bogus comments, </> empty close tags and <?...> bogus comments match locked Chromium 140', () => {
+  // Locked Chromium 140 verified values: in HTML namespace <?...> always enters bogus comment state
+  // starting at the '?' itself (i+1), collecting until '>' (exclusive) or EOF (PI nodeType 7 count = 0).
   const commentCases = [
     ['<!foo>', 'foo', '<!--foo-->'],
     ['<?xml version="1.0"?>', '?xml version="1.0"?', '<!--?xml version="1.0"?-->'],
     ['<?xml-stylesheet href="a"?>', '?xml-stylesheet href="a"?', '<!--?xml-stylesheet href="a"?-->'],
+    ['<?pi data?>', '?pi data?', '<!--?pi data?-->'],
+    ['<?xml?>', '?xml?', '<!--?xml?-->'],
+    ['<??>', '??', '<!--??-->'],
+    ['<?>', '?', '<!--?-->'],
+    ['<?', '?', '<!--?-->'],
+    ['<?abc', '?abc', '<!--?abc-->'],
+    ['<?xml', '?xml', '<!--?xml-->'],
+    ['<?xml-stylesheet', '?xml-stylesheet', '<!--?xml-stylesheet-->'],
     ['<![CDATA[x]]>', '[CDATA[x]]', '<!--[CDATA[x]]-->'],
     ['</ foo>', ' foo', '<!-- foo-->'],
     ['</3>', '3', '<!--3-->'],
@@ -679,6 +723,14 @@ test('HTML5 bogus comments, </> empty close tags and Chrome 140 processing instr
     assert.equal(fr.reason, 'ineligible-template:comment-nodes');
   }
 
+  // No input produces a legacy 'pi' token; <?pi b?> inside text is a comment that textContent excludes.
+  assert.ok(!tokenizeHtml('a<?pi b?>c').some((t) => t.type === 'pi'));
+  assert.equal(serializeHtml(parseHtml('a<?pi b?>c', { preserveComments: true })), 'a<!--?pi b?-->c');
+  assert.equal(textContentOf(parseHtml('a<?pi b?>c', { preserveComments: true })), 'ac');
+  assert.equal(serializeHtml(parseHtml('a<?pi b?>c')), 'ac');
+  assert.equal(parseHtml('<p>a<?pi b?>c</p>', { preserveComments: true }).children[0].children.length, 3);
+  assert.equal(textContentOf(parseHtml('<p>a<?pi b?>c</p>')), 'ac');
+
   // </3> inside a container produces a comment in preserveComments mode and NO bogus text in default mode.
   const nestedBogus = '<div></3><span>x</span></div>';
   assert.equal(serializeHtml(parseHtml(nestedBogus, { preserveComments: true })), '<div><!--3--><span>x</span></div>');
@@ -701,23 +753,6 @@ test('HTML5 bogus comments, </> empty close tags and Chrome 140 processing instr
   // EOF after '</' emits '</' text; EOF inside an ASCII-alpha end tag discards the incomplete end tag (Chrome verified).
   assert.equal(parseHtml('</').children[0].text, '</');
   assert.equal(textContentOf(parseHtml('a</b')), 'a');
-
-  // Chrome 140 HTML processing instructions: non-xml targets are ProcessingInstruction (nodeType 7) nodes,
-  // not comments; our element/text/comment vnode schema omits PI nodes and routes templates to host innerHTML fallback.
-  for (const input of ['<?pi data?>', '<p>a<?pi b?>c</p>', '<?xmlfoo?>', '<?abc']) {
-    const piTok = tokenizeHtml(input).find((t) => t.type === 'pi');
-    assert.ok(piTok, `pi token emitted for ${JSON.stringify(input)}`);
-    const tpl = parseTemplate(input);
-    assert.equal(tpl.hasComments, false, `PI is not reported as comment for ${JSON.stringify(input)}`);
-    assert.equal(tpl.fastEligible, false, `PI template ineligible for fast reconcile: ${JSON.stringify(input)}`);
-    assert.equal(tpl.ineligibleReason, 'processing-instruction');
-    const fr = planReconcile(null, tpl, {});
-    assert.equal(fr.fullReplace, true);
-    assert.equal(fr.reason, 'ineligible-template:processing-instruction');
-  }
-  assert.deepEqual(parseHtml('<p>a<?pi b?>c</p>').children[0].children.map((n) => n.text), ['a', 'c'], 'PI does not inject text');
-  assert.equal(textContentOf(parseHtml('<p>a<?pi b?>c</p>')), 'ac');
-  assert.equal(parseHtml('<?abc').children.length, 0, 'EOF-unclosed PI produces no node just like Chrome');
 });
 
 test('parseHtml and parseTemplate forward normalizeNewlines option to tokenizeHtml', () => {

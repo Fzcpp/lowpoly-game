@@ -533,11 +533,34 @@ function scanBogusCommentToken(s, start, dataStart) {
   return { end, data: s.slice(dataStart, gt === -1 ? s.length : gt) };
 }
 
-function isPiTargetChar(code) {
-  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 45 || code === 95;
+function scanLfCharRefEnd(s, start) {
+  const n = s.length;
+  if (s[start] !== '&' || s[start + 1] !== '#') return -1;
+  let j = start + 2;
+  let isHex = false;
+  if (j < n && (s[j] === 'x' || s[j] === 'X')) {
+    isHex = true;
+    j += 1;
+  }
+  const digitsStart = j;
+  while (j < n) {
+    const c = s.charCodeAt(j);
+    const ok = isHex
+      ? ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102))
+      : (c >= 48 && c <= 57);
+    if (!ok) break;
+    j += 1;
+  }
+  if (j === digitsStart) return -1;
+  let firstNonZero = digitsStart;
+  while (firstNonZero < j && s[firstNonZero] === '0') firstNonZero += 1;
+  const significant = s.slice(firstNonZero, j);
+  const isTen = isHex ? (significant === 'a' || significant === 'A') : significant === '10';
+  if (!isTen) return -1;
+  return s[j] === ';' ? j + 1 : j;
 }
 
-const LF_CHAR_REF_RE = /^&#(?:0*10(?![0-9])|[xX]0*a(?![0-9a-fA-F]));?/i;
+const TEMPLATE_KEEP_INSERTION_MODE_TAGS = new Set(['col', 'link', 'meta', 'script', 'style']);
 
 export function commentDataFromRaw(raw) {
   const s = String(raw == null ? '' : raw);
@@ -629,19 +652,9 @@ export function tokenizeHtml(input, options = {}) {
     }
 
     if (s.startsWith('<?', i)) {
-      let j = i + 2;
-      while (j < n && isPiTargetChar(s.charCodeAt(j))) j += 1;
-      const targetLower = s.slice(i + 2, j).toLowerCase();
-      if (j < n && (targetLower === 'xml' || targetLower === 'xml-stylesheet')) {
-        const b = scanBogusCommentToken(s, i, i + 1);
-        tokens.push({ type: 'comment', raw: s.slice(i, b.end), data: b.data, text: b.data });
-        i = b.end;
-        continue;
-      }
-      const gt = s.indexOf('>', j);
-      const end = gt === -1 ? n : gt + 1;
-      tokens.push({ type: 'pi', target: s.slice(i + 2, j), raw: s.slice(i, end) });
-      i = end;
+      const b = scanBogusCommentToken(s, i, i + 1);
+      tokens.push({ type: 'comment', raw: s.slice(i, b.end), data: b.data, text: b.data });
+      i = b.end;
       continue;
     }
 
@@ -764,8 +777,8 @@ export function tokenizeHtml(input, options = {}) {
         if (s[i] === '\n') {
           i += 1;
         } else if (s[i] === '&') {
-          const lfRef = LF_CHAR_REF_RE.exec(s.slice(i, i + 32));
-          if (lfRef) i += lfRef[0].length;
+          const lfEnd = scanLfCharRefEnd(s, i);
+          if (lfEnd !== -1) i = lfEnd;
         }
       }
 
@@ -1016,7 +1029,7 @@ function buildPlanTree(source, options) {
   const stack = [root];
   let hasCommentNode = false;
   let hasSourceComment = false;
-  let hasProcessingInstruction = false;
+  const templateInsertionModeByNode = new Map();
 
   const emitFragment = (top, expr) => {
     const slotIndex = state.slotCounter;
@@ -1084,10 +1097,6 @@ function buildPlanTree(source, options) {
       continue;
     }
     if (tok.type === 'decl') continue;
-    if (tok.type === 'pi') {
-      hasProcessingInstruction = true;
-      continue;
-    }
     if (tok.type === 'text') {
       pushTextNodes(tok.text, null);
       continue;
@@ -1105,6 +1114,17 @@ function buildPlanTree(source, options) {
       if (SVG_TAGS.has(tag)) flags.hasSvg = true;
 
       while (stack.length > 1 && impliesClose(tag, stack[stack.length - 1].tag)) stack.pop();
+
+      if (tag !== 'template' && !TEMPLATE_KEEP_INSERTION_MODE_TAGS.has(tag)) {
+        for (let s = stack.length - 1; s >= 1; s -= 1) {
+          if (stack[s].tag === 'template') {
+            if (templateInsertionModeByNode.get(stack[s]) === 'in template') {
+              templateInsertionModeByNode.set(stack[s], 'in body');
+            }
+            break;
+          }
+        }
+      }
 
       const seen = new Set();
       const attrs = [];
@@ -1157,6 +1177,7 @@ function buildPlanTree(source, options) {
       };
       const top = stack[stack.length - 1];
       top.children.push(node);
+      if (tag === 'template') templateInsertionModeByNode.set(node, 'in template');
       if (!tok.selfClosing && !VOID_TAGS.has(tag)) stack.push(node);
       continue;
     }
@@ -1171,9 +1192,18 @@ function buildPlanTree(source, options) {
           }
           if (BUTTON_SCOPE_BOUNDARY_TAGS.has(openTag)) break;
         }
+        let inTemplateInsertionMode = false;
+        if (pIndex === -1) {
+          for (let s = stack.length - 1; s >= 1; s -= 1) {
+            if (stack[s].tag === 'template') {
+              inTemplateInsertionMode = templateInsertionModeByNode.get(stack[s]) === 'in template';
+              break;
+            }
+          }
+        }
         if (pIndex !== -1) {
           stack.length = pIndex;
-        } else if (stack[stack.length - 1].tag !== 'template') {
+        } else if (!inTemplateInsertionMode) {
           stack[stack.length - 1].children.push({
             type: 'element',
             tag: 'p',
@@ -1195,7 +1225,7 @@ function buildPlanTree(source, options) {
     }
   }
 
-  return { root, flags, hasCommentNode, hasSourceComment, hasProcessingInstruction };
+  return { root, flags, hasCommentNode, hasSourceComment };
 }
 
 function ineligibleReasonOfFlags(flags) {
@@ -1499,9 +1529,6 @@ export function parseTemplate(input, options = {}) {
   let ineligibleReason = ineligibleReasonOfFlags(built.flags);
   if (ineligibleReason === null && built.hasSourceComment && !allowCommentFallbackPlan) {
     ineligibleReason = 'comment-nodes';
-  }
-  if (ineligibleReason === null && built.hasProcessingInstruction) {
-    ineligibleReason = 'processing-instruction';
   }
   if (ineligibleReason === null) {
     for (const expr of Object.keys(fragmentSpecs).sort(codeUnitCompare)) {
