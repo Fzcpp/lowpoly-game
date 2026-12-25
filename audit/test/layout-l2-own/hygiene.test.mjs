@@ -164,11 +164,13 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2: Fx hasher for internal map
   // (12,890 -> 14,994 B, +2,104 B) - function count 526 -> 525, function
   // order permuted, remaining bodies not all same-size (net body bytes
   // +109: code section +107 incl. LEB, func section -1, total +106 =
-  // 584,723 B). The data section keeps its 30,751 B size but differs in
-  // 117 bytes: panic-location line numbers shifted by the +31 lines added
-  // to the audit_abi.rs doc comment. Exports 23 / imports 0 unchanged.
-  // Behavior proven by cargo test + targeted node suite below (see commit
-  // message).
+  // 584,723 B). The data section differs in 117 bytes but keeps its
+  // 30,751 B size: 104 bytes are 96 panic-location entries shifted +31 by
+  // the lines added to the audit_abi.rs doc comment, and 13 bytes are 13
+  // entries shifted -1 by removing the unused import line in
+  // layout/cache.rs (both 16-byte-stride location entries). Exports 23 /
+  // imports 0 unchanged. Behavior proven by cargo test + targeted node
+  // suite (see r2 commit message).
   assert.equal(bytes.byteLength, 584723, `audit_layout_kernel.wasm size expected 584723, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
