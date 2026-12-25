@@ -569,12 +569,14 @@ test('M331: _registerStyle content/identity memo keeps pairing, copies, getter r
     assert.equal(throwingReads, 1, 'first filter read throws before the sorted read');
 
     // __proto__ own key: normalizeStyle sets a null prototype and drops the key; the
-    // returned copy keeps that prototype while falling into the existing style id.
+    // registry keeps that normalized style, while the returned copy is always a plain
+    // object ({ ...style }, same as M320/base).
     const protoKey = JSON.parse('{"__proto__":null,"display":"block"}');
     const protoKeyRes = session._registerStyle(protoKey);
     assert.equal(protoKeyRes.id, inheritedRes.id, '__proto__-key style must resolve to the existing {display:block} id');
-    assert.deepEqual(protoKeyRes.style, normalizeStyle(protoKey));
-    assert.equal(Object.getPrototypeOf(protoKeyRes.style), null);
+    assert.deepEqual(protoKeyRes.style, { display: 'block' });
+    assert.equal(Object.getPrototypeOf(protoKeyRes.style), Object.prototype);
+    assert.equal(Object.getPrototypeOf(session._stylesById.get(protoKeyRes.id)), Object.prototype, 'existing registry style stays the original plain style');
     assert.deepEqual(Object.keys(protoKeyRes.style), ['display']);
 
     // A null-prototype style created through a __proto__ key is not memoized for plain input:
@@ -582,13 +584,73 @@ test('M331: _registerStyle content/identity memo keeps pairing, copies, getter r
     const protoNullNew = JSON.parse('{"__proto__":null,"width":"123px"}');
     const rProtoNew = session._registerStyle(protoNullNew);
     assert.equal(rProtoNew.isNew, true);
-    assert.equal(Object.getPrototypeOf(rProtoNew.style), null);
+    assert.deepEqual(rProtoNew.style, { width: '123px' });
+    assert.equal(Object.getPrototypeOf(rProtoNew.style), Object.prototype);
+    assert.equal(Object.getPrototypeOf(session._stylesById.get(rProtoNew.id)), null, 'registry keeps the normalized null-prototype style');
     assert.deepEqual(Object.keys(rProtoNew.style), ['width']);
     const plainSame = session._registerStyle({ width: '123px' });
     assert.equal(plainSame.id, rProtoNew.id);
     assert.equal(plainSame.isNew, false);
-    assert.notEqual(Object.getPrototypeOf(plainSame.style), null);
+    assert.equal(Object.getPrototypeOf(plainSame.style), Object.prototype);
     assert.deepEqual(plainSame.style, { width: '123px' });
+
+    // tower-base M320 raw-content memo parity: normalizeStyle()'s strict plain
+    // check came after the loose-isPlainObject raw memo lookup, so loose-plain
+    // exotic objects with primitive own data fields could hit an earlier entry.
+    for (const exotic of [new Date(0), new Map(), new ArrayBuffer(8)]) {
+      const r = session._registerStyle(exotic);
+      assert.equal(r.id, 1, 'empty raw key hits the default style id like base');
+      assert.equal(r.isNew, false);
+      assert.equal(Object.getPrototypeOf(r.style), Object.prototype);
+      assert.deepEqual(r.style, {});
+    }
+    const mapHit = new Map();
+    mapHit.display = 'block';
+    mapHit.width = '10px';
+    mapHit.fontSize = '14px';
+    const mapHitRes = session._registerStyle(mapHit);
+    assert.equal(mapHitRes.id, r1.id, 'Map own fields matching a raw-memo-eligible style hit it');
+    assert.equal(mapHitRes.isNew, false);
+    assert.deepEqual(mapHitRes.style, normalizeStyle(a));
+    const mapMiss = new Map();
+    mapMiss.width = 'never-registered';
+    assert.throws(
+      () => session._registerStyle(mapMiss),
+      (err) => err instanceof Lk2EncodeError && err.code === 'INVALID_TYPE' && err.message === 'style: expected plain object',
+    );
+    const mapGetterMiss = new Map();
+    mapGetterMiss.display = 'block';
+    mapGetterMiss.width = '99px';
+    assert.throws(
+      () => session._registerStyle(mapGetterMiss),
+      (err) => err instanceof Lk2EncodeError && err.code === 'INVALID_TYPE',
+      'no raw memo entry exists for a style first registered through an accessor',
+    );
+    const mapProtoKeyMiss = new Map();
+    mapProtoKeyMiss.width = '123px';
+    assert.throws(
+      () => session._registerStyle(mapProtoKeyMiss),
+      (err) => err instanceof Lk2EncodeError && err.code === 'INVALID_TYPE',
+      'no plain-field raw memo entry exists for a style first registered via __proto__ key',
+    );
+    const negZeroRaw = session._registerStyle({ zIndex: -0 });
+    assert.equal(negZeroRaw.isNew, true);
+    const mapNegZeroMiss = new Map();
+    mapNegZeroMiss.zIndex = 0;
+    assert.throws(
+      () => session._registerStyle(mapNegZeroMiss),
+      (err) => err instanceof Lk2EncodeError && err.code === 'INVALID_TYPE',
+      '-0 inputs never created a raw memo entry',
+    );
+    const symbolRaw = session._registerStyle({ order: 5, [Symbol('hidden')]: 1 });
+    assert.equal(symbolRaw.isNew, true);
+    const mapSymbolMiss = new Map();
+    mapSymbolMiss.order = 5;
+    assert.throws(
+      () => session._registerStyle(mapSymbolMiss),
+      (err) => err instanceof Lk2EncodeError && err.code === 'INVALID_TYPE',
+      'symbol-keyed inputs never created a raw memo entry',
+    );
 
     // Error contract parity.
     const badValues = [
@@ -610,7 +672,7 @@ test('M331: _registerStyle content/identity memo keeps pairing, copies, getter r
       () => session._registerStyle({ '': 'x' }),
       (err) => err instanceof Lk2EncodeError && err.code === 'INVALID_STYLE_KEY' && err.message === "style: invalid key ''",
     );
-    for (const nonObject of [42, 'x', [1], new Date(0)]) {
+    for (const nonObject of [42, 'x', [1]]) {
       assert.throws(
         () => session._registerStyle(nonObject),
         (err) => err instanceof Lk2EncodeError && err.code === 'INVALID_TYPE' && err.message === 'style: expected plain object',

@@ -311,7 +311,7 @@ function normalizeStyleWithContentKey(styleObj) {
   const input = styleObj || {};
   if (!isPlainStyleObject(input)) {
     const style = normalizeStyle(input);
-    return { style, key: styleContentKeyNormalized(style), exotic: true };
+    return { style, key: styleContentKeyNormalized(style), exotic: true, hasNegZero: false };
   }
   const keys = Object.keys(input);
   let keyCount = 0;
@@ -323,12 +323,12 @@ function normalizeStyleWithContentKey(styleObj) {
     }
   }
   keys.length = keyCount;
-  if (keyCount === 0) return { style: {}, key: '', exotic: false };
+  if (keyCount === 0) return { style: {}, key: '', exotic: false, hasNegZero: false };
   for (let i = 0; i < keyCount; i += 1) {
     const key = keys[i];
     if (key.length === 0 || key === '__proto__') {
       const style = normalizeStyle(input);
-      return { style, key: styleContentKeyNormalized(style), exotic: true };
+      return { style, key: styleContentKeyNormalized(style), exotic: true, hasNegZero: false };
     }
   }
   let sorted = true;
@@ -342,6 +342,7 @@ function normalizeStyleWithContentKey(styleObj) {
   let p = chunkCount;
   let c = 0;
   let bits = 1;
+  let hasNegZero = false;
   for (let i = 0; i < keyCount; i += 1) {
     const key = keys[i];
     const rawValue = input[key];
@@ -360,7 +361,12 @@ function normalizeStyleWithContentKey(styleObj) {
       if (!Number.isFinite(rawValue)) {
         throw new Lk2EncodeError(`style.${key}: non-finite number ${rawValue}`, 'INVALID_STYLE_VALUE');
       }
-      value = Object.is(rawValue, -0) ? 0 : rawValue;
+      if (Object.is(rawValue, -0)) {
+        hasNegZero = true;
+        value = 0;
+      } else {
+        value = rawValue;
+      }
       tag = 2;
       token = value === 0 ? 0 : value;
     } else if (typeof rawValue === 'boolean') {
@@ -381,7 +387,55 @@ function normalizeStyleWithContentKey(styleObj) {
       bits = 1;
     }
   }
-  return { style, key: parts.join('|'), exotic: false };
+  return { style, key: parts.join('|'), exotic: false, hasNegZero };
+}
+
+// M320 raw-content memo compatibility (tower-base behavior): base ran
+// rawStyleMemoKey() with the session's loose isPlainObject() BEFORE
+// normalizeStyle(). Loose-plain exotic objects (Map, Date, ArrayBuffer, ...)
+// with primitive own data fields therefore hit an earlier raw-key memo entry
+// (e.g. [] -> the default style) instead of failing normalizeStyle()'s strict
+// plain-object check. rawStyleMemoEntries() reproduces that raw key check;
+// isBaseRawMemoEligible() tells whether a style newly registered through the
+// fused path would have stored such a raw-key entry in base (a getter, symbol
+// key or -0 value makes rawStyleMemoKey() return null, so no entry existed).
+function rawStyleMemoEntries(styleObj) {
+  try {
+    if (!isPlainObject(styleObj)) return null;
+    const keys = Object.keys(styleObj);
+    if (Object.getOwnPropertySymbols(styleObj).length > 0) return null;
+    const entries = [];
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (key.length === 0) return null;
+      const desc = Object.getOwnPropertyDescriptor(styleObj, key);
+      if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) return null;
+      const value = styleObj[key];
+      if (value === undefined) continue;
+      if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+        entries.push([key, value]);
+      } else if (typeof value === 'number') {
+        if (!Number.isFinite(value) || Object.is(value, -0)) return null;
+        entries.push([key, value]);
+      } else {
+        return null;
+      }
+    }
+    entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    return entries;
+  } catch {
+    return null;
+  }
+}
+
+function isBaseRawMemoEligible(styleObj) {
+  if (Object.getOwnPropertySymbols(styleObj).length > 0) return false;
+  const keys = Object.keys(styleObj);
+  for (let i = 0; i < keys.length; i += 1) {
+    const desc = Object.getOwnPropertyDescriptor(styleObj, keys[i]);
+    if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) return false;
+  }
+  return true;
 }
 
 // M305 cold-path: direct field reads for the fixed alias slots used on every
@@ -928,6 +982,7 @@ export class AuditKernelSession {
     this._styleKeysById = new Map();
     this._styleObjectIds = new WeakMap();
     this._styleMemoByRawKey = new Map();
+    this._styleRawMemoEligibleIds = new Set();
     this._styleRecordsById = new Map();
     this._styleRecordList = null;
     this._styleStringBytesCache = new Map();
@@ -1010,6 +1065,15 @@ export class AuditKernelSession {
         this._styleObjectIds.delete(styleObj);
       }
     }
+    // Base raw-content memo ran before normalizeStyle() and used the loose
+    // isPlainObject(): non-strict-plain loose objects (Map/Date/ArrayBuffer...)
+    // could hit a previously stored raw entry instead of throwing. Reconstruct
+    // that lookup only for those exotic inputs; strict-plain inputs stay on the
+    // fused canonical path below.
+    if (styleObj !== null && typeof styleObj === 'object' && !isPlainStyleObject(styleObj)) {
+      const baseMemoHit = this._lookupBaseRawStyleMemo(styleObj);
+      if (baseMemoHit !== undefined) return baseMemoHit;
+    }
     // Mount-scoped content memo: the bridge builds a fresh style object per node
     // (241 nodes, 66 distinct styles), so identity alone never hits on the
     // production cold mount. normalizeStyleWithContentKey() computes the
@@ -1042,22 +1106,41 @@ export class AuditKernelSession {
     if (id === 0 || id >= MAX_EXACT_F32_ID) {
       throw new AuditKernelSessionError('style_id space exhausted', { code: 'STYLE_ID_EXHAUSTED' });
     }
+    const rawMemoEligible = !normalized.exotic && styleObj !== null && typeof styleObj === 'object'
+      && !normalized.hasNegZero && isBaseRawMemoEligible(styleObj);
     this._styleIds.set(key, id);
     this._stylesById.set(id, style);
     this._styleKeysById.set(id, key);
     this._styleObjectIds.set(style, id);
+    if (rawMemoEligible && this._styleRawMemoEligibleIds.size < MAX_STYLE_RAW_MEMO) {
+      this._styleRawMemoEligibleIds.add(id);
+    }
     if (!normalized.exotic && this._styleMemoByRawKey.size < MAX_STYLE_RAW_MEMO) {
       this._styleMemoByRawKey.set(key, { id, style });
     }
     return { id, style, isNew: true };
   }
 
+  _lookupBaseRawStyleMemo(styleObj) {
+    const entries = rawStyleMemoEntries(styleObj);
+    if (entries === null) return undefined;
+    const style = {};
+    for (let i = 0; i < entries.length; i += 1) {
+      const entryKey = entries[i][0];
+      if (entryKey === '__proto__') return undefined;
+      style[entryKey] = entries[i][1];
+    }
+    const key = styleContentKeyNormalized(style);
+    const existing = this._styleIds.get(key);
+    if (existing === undefined || !this._styleRawMemoEligibleIds.has(existing)) return undefined;
+    const liveStyle = this._stylesById.get(existing);
+    if (liveStyle === undefined) return undefined;
+    return { id: existing, style: liveStyle, isNew: false };
+  }
+
   _registerStyle(styleObj) {
     const resolved = this._registerStyleResolved(styleObj);
-    const live = resolved.style;
-    const proto = Object.getPrototypeOf(live);
-    const copy = proto === Object.prototype ? { ...live } : Object.assign(Object.create(proto), live);
-    return { id: resolved.id, style: copy, isNew: resolved.isNew };
+    return { id: resolved.id, style: { ...resolved.style }, isNew: resolved.isNew };
   }
 
   _registerStyleId(styleObj) {
@@ -1355,6 +1438,7 @@ export class AuditKernelSession {
         this._styleIds.delete(key !== undefined ? key : styleContentKey(style));
         this._styleRecordsById.delete(id);
         this._styleObjectIds.delete(style);
+        this._styleRawMemoEligibleIds.delete(id);
       }
     }
     for (const [key, id] of Array.from(this._textIds.entries())) {
