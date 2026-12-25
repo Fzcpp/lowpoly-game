@@ -14,7 +14,22 @@ const REQUIRED_EXPORTS = [
   'fs_kern_of',
   'fs_output_ptr',
   'fs_fill_advances',
+  'fs_check_shaping',
 ];
+
+export const SHAPING_OK = 0;
+export const SHAPING_UNSUPPORTED_LIGATURE = 41;
+export const SHAPING_UNSUPPORTED_CONTEXTUAL = 42;
+
+export function shapingReasonForCode(code) {
+  if (code === SHAPING_UNSUPPORTED_LIGATURE) return 'unsupported-ligature';
+  if (code === SHAPING_UNSUPPORTED_CONTEXTUAL) return 'unsupported-contextual';
+  return 'ok';
+}
+
+export function isUnsupportedShapingCode(code) {
+  return code === SHAPING_UNSUPPORTED_LIGATURE || code === SHAPING_UNSUPPORTED_CONTEXTUAL;
+}
 
 const MAX_U32 = 0xffffffff;
 const MAX_CODE_POINT = 0x10ffff;
@@ -61,6 +76,15 @@ export class FontShaperError extends Error {
     this.name = 'FontShaperError';
     this.code = code;
     this.errorCode = code;
+  }
+}
+
+export class UnsupportedShapingError extends FontShaperError {
+  constructor(message, code) {
+    super(message, code);
+    this.name = 'UnsupportedShapingError';
+    this.shapingCode = code;
+    this.reason = shapingReasonForCode(code);
   }
 }
 
@@ -232,6 +256,31 @@ export class FontShaper {
     return this.exports.fs_kern_of(l >>> 0, r >>> 0);
   }
 
+  checkShaping(codePointsIterable) {
+    this._requireFace();
+    if (codePointsIterable == null || typeof codePointsIterable[Symbol.iterator] !== 'function') {
+      throw new TypeError('checkShaping requires an iterable of code points');
+    }
+    const cps = [];
+    for (const item of codePointsIterable) {
+      const cp = normalizeCodePoint(item);
+      if (cp < 0) throw new RangeError(`invalid codePoint ${item}`);
+      cps.push(cp);
+    }
+    const fn = this.exports.fs_check_shaping;
+    if (typeof fn !== 'function') return { code: 0, ok: true, reason: 'ok' };
+    const byteCount = cps.length * 4;
+    const ptr = this._ensureInputCapacity(byteCount);
+    if (byteCount > 0) {
+      const view = new DataView(this.memory.buffer, ptr, byteCount);
+      for (let i = 0; i < cps.length; i += 1) {
+        view.setUint32(i * 4, cps[i], true);
+      }
+    }
+    const code = fn.call(this.exports, cps.length >>> 0);
+    return { code, ok: code === 0, reason: shapingReasonForCode(code) };
+  }
+
   resolveBaseAdvance(_fontKeyId, codePoint) {
     return this.getAdvance(codePoint);
   }
@@ -268,7 +317,11 @@ export class FontShaper {
         const base = this.getAdvance(cp);
         if (mode === 'fontKeyId_cp_prev') {
           const prev = normalizeCodePoint(arg3);
-          if (prev >= 0) return base + this.getKerning(prev, cp);
+          if (prev >= 0) {
+            const pair = this.checkShaping([prev, cp]);
+            if (!pair.ok) return undefined;
+            return base + this.getKerning(prev, cp);
+          }
         }
         return base;
       }
@@ -278,7 +331,11 @@ export class FontShaper {
         const base = this.getAdvance(cp);
         if (mode === 'ch_prev' && arg2) {
           const prevCp = normalizeCodePoint(arg2);
-          if (prevCp >= 0) return base + this.getKerning(prevCp, cp);
+          if (prevCp >= 0) {
+            const pair = this.checkShaping([prevCp, cp]);
+            if (!pair.ok) return undefined;
+            return base + this.getKerning(prevCp, cp);
+          }
         }
         return base;
       }
@@ -287,7 +344,11 @@ export class FontShaper {
       const base = this.getAdvance(cp);
       if (mode === 'cp_prev' && arg2 !== undefined && arg2 !== null && arg2 !== -1) {
         const prev = normalizeCodePoint(arg2);
-        if (prev >= 0) return base + this.getKerning(prev, cp);
+        if (prev >= 0) {
+          const pair = this.checkShaping([prev, cp]);
+          if (!pair.ok) return undefined;
+          return base + this.getKerning(prev, cp);
+        }
       }
       return base;
     };
@@ -305,6 +366,8 @@ export class FontShaper {
       advanceOf: (fontKeyId, cp, prevCp) => {
         const base = this.getAdvance(cp);
         if (prevCp !== undefined && prevCp !== null && prevCp !== -1) {
+          const pair = this.checkShaping([prevCp, cp]);
+          if (!pair.ok) return undefined;
           return base + this.getKerning(prevCp, cp);
         }
         return base;
@@ -335,10 +398,22 @@ export class FontShaper {
 
   toPenRunSpec(text, extra = {}) {
     this._requireFace();
+    let advancesRef = this;
+    const value = text == null ? '' : String(text);
+    if (extra.strict !== false) {
+      const cps = [];
+      for (const ch of value) cps.push(ch.codePointAt(0));
+      if (cps.length >= 2) {
+        const shaping = this.checkShaping(cps);
+        if (!shaping.ok) {
+          advancesRef = { ...this, resolveBaseAdvance: () => undefined, getCharAdvance: () => undefined, checkShaping: () => shaping };
+        }
+      }
+    }
     return {
       ...extra,
-      text,
-      advancesRef: this,
+      text: value,
+      advancesRef,
       fontKeyId: extra.fontKeyId !== undefined ? extra.fontKeyId : 0,
     };
   }
@@ -353,6 +428,15 @@ export class FontShaper {
     const includeKerning = options.includeKerning !== false;
     const cps = [];
     for (const ch of value) cps.push(ch.codePointAt(0));
+    if (options.strict !== false && cps.length >= 2) {
+      const shaping = this.checkShaping(cps);
+      if (!shaping.ok) {
+        throw new UnsupportedShapingError(
+          `unsupported shaping (${shaping.reason}) for text: GSUB ligature/contextual substitution is not metered by plain advances`,
+          shaping.code,
+        );
+      }
+    }
     const baseAdvances = this.getAdvances(cps);
     const advances = new Array(cps.length);
     for (let i = 0; i < cps.length; i += 1) {

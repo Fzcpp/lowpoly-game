@@ -1,4 +1,14 @@
-import { FontShaper, FontShaperError, loadFontShaper } from './index.mjs';
+import {
+  FontShaper,
+  FontShaperError,
+  isUnsupportedShapingCode,
+  loadFontShaper,
+  SHAPING_OK,
+  SHAPING_UNSUPPORTED_CONTEXTUAL,
+  SHAPING_UNSUPPORTED_LIGATURE,
+  shapingReasonForCode,
+  UnsupportedShapingError,
+} from './index.mjs';
 import { createSfntGlyphLookup, readSfntFaceInfo, resolveSfntOffset } from './sfnt-info.mjs';
 import { createAdvanceCache, normalizeCodePoint } from '../text-l1/advance-cache.mjs';
 import { encodeTextBundle, normalizeTextBundle } from '../lk2/frame.mjs';
@@ -6,6 +16,21 @@ import { encodeTextBundle, normalizeTextBundle } from '../lk2/frame.mjs';
 const DEFAULT_FONT_SIZE_PX = 16;
 const MAX_KERN_CACHE_PER_FACE = 65536;
 const MAX_UNIT_CACHE_ENTRIES = 32768;
+
+function isCombiningMarkOrVariationSelector(cp) {
+  return (cp >= 0x0300 && cp <= 0x036f)
+    || (cp >= 0x0483 && cp <= 0x0489)
+    || (cp >= 0x0591 && cp <= 0x05bd)
+    || (cp >= 0x0610 && cp <= 0x061a)
+    || (cp >= 0x064b && cp <= 0x065f)
+    || (cp >= 0x1ab0 && cp <= 0x1aff)
+    || (cp >= 0x1dc0 && cp <= 0x1dff)
+    || (cp >= 0x20d0 && cp <= 0x20ff)
+    || (cp >= 0xfe20 && cp <= 0xfe2f)
+    || (cp >= 0x3099 && cp <= 0x309a)
+    || (cp >= 0xfe00 && cp <= 0xfe0f)
+    || (cp >= 0xe0100 && cp <= 0xe01ef);
+}
 
 export class FontShaperBridgeError extends Error {
   constructor(message, code = 'FONT_SHAPER_BRIDGE_ERROR', details = undefined) {
@@ -294,6 +319,7 @@ function createBridgeCore(initialArg, maybeOptions) {
       findEntriesForSpec: (s) => baseCore.findEntriesForSpec(s),
       lookupByFontKeyId: (fk) => baseCore.lookupByFontKeyId(fk),
       resolveBaseAdvanceFor: (fk, cp, boundSize, policy) => baseCore.resolveBaseAdvanceFor(fk, cp, boundSize, policy),
+      checkShapingForFontKeyId: (fk, cps, boundSize) => baseCore.checkShapingForFontKeyId(fk, cps, boundSize),
       kernPxForFontKeyId: (fk, left, right, boundSize, respect) => baseCore.kernPxForFontKeyId(fk, left, right, boundSize, respect),
       getFaceMeta: (entry, fi) => baseCore.getFaceMeta(entry, fi),
       hasGlyphInEntry: (entry, cp, fi) => baseCore.hasGlyphInEntry(entry, cp, fi),
@@ -802,6 +828,7 @@ function createStandaloneCore(options, primaryShaper) {
   }
 
   function kernPxForPair(entry, faceIndex, fontSizePx, left, right) {
+    if (isCombiningMarkOrVariationSelector(left) || isCombiningMarkOrVariationSelector(right)) return 0;
     const faceMeta = getFaceMeta(entry, faceIndex);
     if (!faceMeta) return 0;
     const upem = faceMeta.unitsPerEm || entry.unitsPerEm;
@@ -902,6 +929,24 @@ function createStandaloneCore(options, primaryShaper) {
     return null;
   }
 
+  function checkShapingForEntry(entry, faceIndex, fontSizePx, cps) {
+    try {
+      const shaper = openShaperAt(entry, faceIndex, fontSizePx);
+      if (typeof shaper.checkShaping !== 'function') return { code: 0, ok: true, reason: 'ok' };
+      const result = shaper.checkShaping(cps);
+      if (typeof result === 'number') {
+        return { code: result, ok: result === 0, reason: shapingReasonForCode(result) };
+      }
+      if (result && typeof result === 'object') {
+        const code = result.code !== undefined ? result.code : (result.ok ? 0 : 41);
+        return { code, ok: code === 0, reason: result.reason || shapingReasonForCode(code) };
+      }
+      return { code: 0, ok: true, reason: 'ok' };
+    } catch {
+      return { code: 0, ok: true, reason: 'ok' };
+    }
+  }
+
   function missingRunResult(text, reason, spec, entry, cause) {
     return {
       ok: false,
@@ -959,6 +1004,16 @@ function createStandaloneCore(options, primaryShaper) {
       codeUnitOffsets.push(i);
     }
 
+    if (cps.length >= 2) {
+      const shaping = checkShapingForEntry(entry, faceIndex, fontSizePx, cps);
+      if (!shaping.ok && isUnsupportedShapingCode(shaping.code)) {
+        const rejected = missingRunResult(value, 'unsupported-shaping', { ...spec, fontSizePx }, entry);
+        rejected.shapingCode = shaping.code;
+        rejected.shapingReason = shaping.reason;
+        return rejected;
+      }
+    }
+
     const includeKerning = spec.includeKerningExplicit
       ? spec.includeKerning
       : (entry.defaultIncludeKerning !== undefined ? entry.defaultIncludeKerning : defaultIncludeKerning);
@@ -981,6 +1036,12 @@ function createStandaloneCore(options, primaryShaper) {
       }
       let srcEntry = entry;
       let srcFace = faceIndex;
+      if (isCombiningMarkOrVariationSelector(cp)) {
+        baseAdvances[i] = 0;
+        advances[i] = 0;
+        glyphSources[i] = { entry, faceIndex };
+        continue;
+      }
       if (!hasGlyphInEntry(entry, cp, faceIndex)) {
         if (policy === 'missing' || policy === 'fail' || policy === 'nan') {
           anyMissing = true;
@@ -1008,6 +1069,7 @@ function createStandaloneCore(options, primaryShaper) {
     if (includeKerning) {
       for (let i = 0; i + 1 < n; i += 1) {
         if (cps[i] === 0x0a || cps[i] === 0x0d || cps[i + 1] === 0x0a || cps[i + 1] === 0x0d) continue;
+        if (isCombiningMarkOrVariationSelector(cps[i]) || isCombiningMarkOrVariationSelector(cps[i + 1])) continue;
         const a = glyphSources[i];
         const b = glyphSources[i + 1];
         if (a.entry !== b.entry || a.faceIndex !== b.faceIndex) continue;
@@ -1173,6 +1235,7 @@ function createStandaloneCore(options, primaryShaper) {
     const policy = policyOverride || entry.defaultMissingGlyphPolicy || defaultMissingGlyphPolicy;
 
     try {
+      if (isCombiningMarkOrVariationSelector(cp)) return 0;
       if (!hasGlyphInEntry(entry, cp, faceIndex)) {
         if (policy === 'missing' || policy === 'fail' || policy === 'nan') {
           return undefined;
@@ -1190,6 +1253,13 @@ function createStandaloneCore(options, primaryShaper) {
     } catch {
       return undefined;
     }
+  }
+
+  function checkShapingForFontKeyId(fontKeyId, codePoints, boundSizePx) {
+    const entry = lookupByFontKeyId(fontKeyId);
+    if (!entry) return { code: 0, ok: true, reason: 'ok' };
+    const sizePx = Number.isFinite(boundSizePx) && boundSizePx >= 0 ? boundSizePx : entry.registeredFontSizePx;
+    return checkShapingForEntry(entry, entry.faceIndex, sizePx, codePoints);
   }
 
   function registerInitialFonts() {
@@ -1269,6 +1339,7 @@ function createStandaloneCore(options, primaryShaper) {
     findEntriesForSpec,
     lookupByFontKeyId,
     resolveBaseAdvanceFor,
+    checkShapingForFontKeyId,
     kernPxForFontKeyId,
     getFaceMeta,
     hasGlyphInEntry,
@@ -1375,6 +1446,11 @@ function attachCommonMethods(target, core, boundOpts = {}) {
   // provider.toPenRunSpec() or provider.penRunSpec for kern-aware L1.
   const perCharAdvanceResolver = function resolvePerCharAdvance(fontKeyId, codePoint, prevCodePoint) {
     const prev = normalizeCodePoint(prevCodePoint);
+    const cp = normalizeCodePoint(codePoint);
+    if (prev >= 0 && cp >= 0) {
+      const pair = core.checkShapingForFontKeyId(fontKeyId, [prev, cp], boundSizePx);
+      if (!pair.ok && isUnsupportedShapingCode(pair.code)) return undefined;
+    }
     if (!defaultIncludeKerning || prev >= 0) {
       if (prev >= 0) {
         const base = core.resolveBaseAdvanceFor(fontKeyId, codePoint, boundSizePx, boundOpts.missingGlyphPolicy);
@@ -1393,6 +1469,8 @@ function attachCommonMethods(target, core, boundOpts = {}) {
     const base = target.resolveBaseAdvance(fontKeyId, codePoint);
     if (!Number.isFinite(base)) return undefined;
     if (prevCodePoint !== undefined && prevCodePoint !== null && prevCodePoint !== -1) {
+      const pair = core.checkShapingForFontKeyId(fontKeyId, [prevCodePoint, codePoint], boundSizePx);
+      if (!pair.ok && isUnsupportedShapingCode(pair.code)) return undefined;
       const k = core.kernPxForFontKeyId(fontKeyId, prevCodePoint, codePoint, boundSizePx, true);
       return base + k;
     }
@@ -1431,6 +1509,7 @@ function attachCommonMethods(target, core, boundOpts = {}) {
     resolveBaseAdvance: (fk, cp) => target.resolveBaseAdvance(fk, cp),
     getCharAdvance: (fk, cp) => target.resolveBaseAdvance(fk, cp),
     getAdvance: (cp) => target.getAdvance(cp),
+    checkShaping: (fk, codePoints) => core.checkShapingForFontKeyId(fk, codePoints, boundSizePx),
     getKerning: function getKerning(fontKeyId, left, right) {
       return target.kerningResolver(fontKeyId, left, right);
     },
@@ -1449,14 +1528,33 @@ function attachCommonMethods(target, core, boundOpts = {}) {
     enumerable: true,
   });
 
-  target.toPenRunSpec = (text, extra = {}) => ({
-    ...extra,
-    text: text == null ? '' : String(text),
-    fontKeyId: extra.fontKeyId !== undefined ? extra.fontKeyId : defaultFontKeyIdRef(),
-    advancesRef: advancesObject,
-    advanceResolverArg: 'fontKeyId_cp',
-    kerningResolver: target.kerningResolver,
-  });
+  target.toPenRunSpec = (text, extra = {}) => {
+    const value = text == null ? '' : String(text);
+    const fontKeyId = extra.fontKeyId !== undefined ? extra.fontKeyId : defaultFontKeyIdRef();
+    let advancesRef = advancesObject;
+    if (extra.strict !== false && value.length > 0) {
+      const cps = [];
+      for (let i = 0; i < value.length;) {
+        const cp = value.codePointAt(i);
+        cps.push(cp);
+        i += cp > 0xffff ? 2 : 1;
+      }
+      if (cps.length >= 2) {
+        const shaping = core.checkShapingForFontKeyId(fontKeyId, cps, boundSizePx);
+        if (!shaping.ok && isUnsupportedShapingCode(shaping.code)) {
+          advancesRef = { ...advancesObject, resolveBaseAdvance: () => undefined, getCharAdvance: () => undefined };
+        }
+      }
+    }
+    return {
+      ...extra,
+      text: value,
+      fontKeyId,
+      advancesRef,
+      advanceResolverArg: 'fontKeyId_cp',
+      kerningResolver: target.kerningResolver,
+    };
+  };
 
   target.forFontSize = (sizePx, viewOptions = {}) => {
     const px = toFiniteNonNegative(sizePx, NaN);
@@ -1746,5 +1844,15 @@ export function createFontShaperGlyphProvider(shaperOrProvider, options = {}) {
   };
 }
 
-export { FontShaper, FontShaperError, loadFontShaper };
+export {
+  FontShaper,
+  FontShaperError,
+  isUnsupportedShapingCode,
+  loadFontShaper,
+  SHAPING_OK,
+  SHAPING_UNSUPPORTED_CONTEXTUAL,
+  SHAPING_UNSUPPORTED_LIGATURE,
+  shapingReasonForCode,
+  UnsupportedShapingError,
+};
 export default createFontShaperAdvanceProvider;
