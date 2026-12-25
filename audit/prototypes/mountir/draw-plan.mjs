@@ -1694,6 +1694,15 @@ export class MountDrawPlan {
     }
 
     this.pool.slotF32 = nextSlotF32;
+    // M311-R2: the kernel repack replaces slotF32 with a live-count buffer;
+    // grow packedF32 to cover it too so pool.setOrder()/flush() consumers
+    // never see a short packed buffer (the _addPoolSlot growth path already
+    // keeps both buffers covered — this was missing on the rebind path).
+    if (nextSlotF32.length > this.pool.packedF32.length) {
+      const grownPacked = new Float32Array(Math.max(nextSlotF32.length, this.pool.packedF32.length * 2));
+      grownPacked.set(this.pool.packedF32);
+      this.pool.packedF32 = grownPacked;
+    }
     try {
       for (const comp of this.components) {
         const rtTemplate = this.runtime.registry.get(comp.templateId);
