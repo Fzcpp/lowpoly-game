@@ -307,8 +307,9 @@ function lk2OrderOf(node) {
 function compareSiblingNodes(model, a, b) {
   const na = model.nodes.get(a);
   const nb = model.nodes.get(b);
-  const oa = lk2OrderOf(na);
-  const ob = lk2OrderOf(nb);
+  const useLk2Order = Boolean(model._lk2Mode);
+  const oa = useLk2Order ? lk2OrderOf(na) : Number(na.order || 0);
+  const ob = useLk2Order ? lk2OrderOf(nb) : Number(nb.order || 0);
   if (oa !== ob) return oa - ob;
   return siblingTieId(model, a) - siblingTieId(model, b);
 }
@@ -722,6 +723,25 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
     return { model: fresh, forceFull: true, changedKeys: Array.from(fresh.nodes.keys()), removedKeys: [], ops: [], kernelPatch: null, nonLayoutOnly: false };
   }
 
+  const compactSiblingOrderBases = (targetModel) => {
+    const siblingGroups = new Map();
+    const keysInOrder = targetModel.orderedKeys || targetModel.order || Array.from(targetModel.nodes.keys());
+    for (const k of keysInOrder) {
+      const n = targetModel.nodes.get(k);
+      if (!n) continue;
+      const pk = n.parentKey === undefined || n.parentKey === null || !targetModel.nodes.has(n.parentKey) ? null : n.parentKey;
+      if (!siblingGroups.has(pk)) siblingGroups.set(pk, []);
+      siblingGroups.get(pk).push(k);
+    }
+    for (const list of siblingGroups.values()) {
+      for (let idx = 0; idx < list.length; idx += 1) {
+        const node = targetModel.nodes.get(list[idx]);
+        node.order = idx;
+        node.lk2Order = idx;
+      }
+    }
+  };
+
   let forceFull = false;
   const nonLayoutStyleOnly = { touched: false, nonLayout: false };
   const removedKeys = [];
@@ -765,6 +785,44 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
     }
   };
 
+  const placeNodeAtSiblingIndex = (nodeKey, parentKeyValue, desiredOrder) => {
+    const parentKey = parentKeyValue === undefined || parentKeyValue === null || !next.nodes.has(parentKeyValue) ? null : parentKeyValue;
+    const movedNode = next.nodes.get(nodeKey);
+    if (!movedNode) return;
+    movedNode.parentKey = parentKey;
+
+    const rest = [];
+    for (const [k, n] of next.nodes) {
+      if (k === nodeKey || !n) continue;
+      const pk = n.parentKey === undefined || n.parentKey === null || !next.nodes.has(n.parentKey) ? null : n.parentKey;
+      if (pk === parentKey) rest.push(k);
+    }
+    const posInNextOrder = new Map();
+    const orderKeys = next.order || [];
+    for (let i = 0; i < orderKeys.length; i += 1) posInNextOrder.set(orderKeys[i], i);
+    rest.sort((a, b) => {
+      const na = next.nodes.get(a), nb = next.nodes.get(b);
+      return (Number(na.order) - Number(nb.order)) || ((posInNextOrder.get(a) ?? 0) - (posInNextOrder.get(b) ?? 0));
+    });
+
+    const maxIdx = rest.length;
+    const targetIdx = desiredOrder === undefined || desiredOrder === null || Number.isNaN(Number(desiredOrder))
+      ? maxIdx
+      : Math.max(0, Math.min(maxIdx, Math.trunc(Number(desiredOrder))));
+
+    for (let idx = 0; idx < rest.length; idx += 1) {
+      const finalOrder = idx < targetIdx ? idx : idx + 1;
+      const sn = next.nodes.get(rest[idx]);
+      if (sn.order !== finalOrder) {
+        sn.order = finalOrder;
+        sn.lk2Order = finalOrder;
+        changedKeys.add(rest[idx]);
+      }
+    }
+    movedNode.order = targetIdx;
+    movedNode.lk2Order = targetIdx;
+  };
+
   const upsertNode = (raw, defaultOrder) => {
     if (!isPlainObject(raw)) return;
     if (raw.remove === true) {
@@ -795,6 +853,9 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       entry.seq = next.nextSeq++;
       next.nodes.set(key, entry);
       next.order.push(key);
+      if (raw.order !== undefined || defaultOrder !== undefined) {
+        placeNodeAtSiblingIndex(key, entry.parentKey, newOrd);
+      }
       ensureModelNodeId(next, key, raw.modelId !== undefined ? raw.modelId : (next._lk2Mode && typeof key === 'number' ? key : undefined));
       changedKeys.add(key);
     } else {
@@ -847,11 +908,15 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       forceFull = true;
       raw.children.forEach((child, ci) => {
         const childObj = isPlainObject(child) ? { ...child, parentKey: key } : { key: extractNodeKey(child), parentKey: key, text: typeof child === 'string' ? child : undefined };
-        upsertNode({ ...childObj, order: childObj.order !== undefined ? childObj.order : ci }, ci);
+        upsertNode({ ...childObj, order: childObj.order !== undefined ? childObj.order : ci, ...(childObj.lk2Order !== undefined ? { lk2Order: childObj.lk2Order } : {}) }, ci);
       });
     }
     void hasStyleField;
   };
+
+  if (!(Array.isArray(patch.ops) && patch.ops.length > 0 && isLk2OpsList(patch.ops))) {
+    compactSiblingOrderBases(next);
+  }
 
   const removeList = patch.remove !== undefined ? patch.remove : patch.removeKeys;
   for (const ref of removeList ? Array.from(removeList) : []) removeSubtree(ref);
@@ -937,7 +1002,23 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
         throw createUnsupportedPatchInputError(`applyRawPatchToModel: unsupported numeric op ${String(op.op)} at ops[${opIndex}]`, 'UNSUPPORTED_PATCH_OP', { index: opIndex, op: op.op });
       }
       const name = normalizePatchOpName(op);
-      const key = resolveModelKey(next, firstDefined(op, ['key', 'nodeKey', 'nodeId', 'id']));
+      const targetRefRaw = firstDefined(op, ['key', 'nodeKey', 'nodeId', 'id']);
+      const key = resolveModelKey(next, targetRefRaw);
+      if (name === 'setchildrenorder') {
+        if ((targetRefRaw === undefined || targetRefRaw === null) && op.parentKey === undefined) {
+          throw createUnsupportedPatchInputError(`applyRawPatchToModel: setchildrenorder op at ops[${opIndex}] is missing parent key`, 'MISSING_NODE_REF', { index: opIndex });
+        }
+      } else if (['setstyle', 'style', 'settext', 'text', 'insertnode', 'insert', 'removesubtree', 'removenode', 'remove', 'movenode', 'move'].includes(name)) {
+        if (name === 'insertnode' || name === 'insert') {
+          const recRaw = op.record || op.node || op;
+          const candidateKey = recRaw.key !== undefined ? recRaw.key : (recRaw.id !== undefined ? recRaw.id : recRaw.nodeId);
+          if (candidateKey === undefined || candidateKey === null) {
+            throw createUnsupportedPatchInputError(`applyRawPatchToModel: ${name} op at ops[${opIndex}] is missing key/id`, 'MISSING_NODE_REF', { index: opIndex });
+          }
+        } else if (targetRefRaw === undefined || targetRefRaw === null || key === undefined || key === null) {
+          throw createUnsupportedPatchInputError(`applyRawPatchToModel: ${name} op at ops[${opIndex}] is missing target key/nodeId`, 'MISSING_NODE_REF', { index: opIndex });
+        }
+      }
       if (name === 'setstyle' || name === 'style') {
         upsertNode({ key, style: op.style || op.props || op.value || {} });
       } else if (name === 'settext' || name === 'text') {
@@ -947,7 +1028,13 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       } else if (name === 'removesubtree' || name === 'removenode' || name === 'remove') {
         removeSubtree(key !== undefined && key !== null ? key : firstDefined(op, ['key', 'nodeKey', 'nodeId', 'id']));
       } else if (name === 'movenode' || name === 'move') {
-        upsertNode({ key, parentKey: firstDefined(op, ['parentKey', 'parentId', 'newParentId']) ?? null, order: op.order });
+        const newParentRaw = firstDefined(op, ['parentKey', 'parentId', 'newParentId']);
+        const resolvedParent = newParentRaw === undefined || newParentRaw === null ? null : resolveModelKey(next, newParentRaw);
+        const moved = next.nodes.get(key);
+        if (moved && (resolvedParent === null || next.nodes.has(resolvedParent)) && resolvedParent !== key) {
+          placeNodeAtSiblingIndex(key, resolvedParent, op.order !== undefined ? Number(op.order) : null);
+          changedKeys.add(key);
+        }
       } else if (name === 'invalidate' || name === 'dirty') {
         explicitInvalidate = true;
         if (key !== undefined && key !== null && next.nodes.has(key)) {
@@ -956,11 +1043,13 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
         } else forceFull = true;
       } else if (name === 'setchildrenorder') {
         const ids = op.childKeys || op.childIds || op.children || [];
+        const parentKeyForOrder = key !== undefined && key !== null ? key : resolveModelKey(next, op.parentKey);
         ids.forEach((ck, idx) => {
           const rk = resolveModelKey(next, ck);
           if (next.nodes.has(rk)) {
             next.nodes.get(rk).order = idx;
-            next.nodes.get(rk).parentKey = key ?? null;
+            next.nodes.get(rk).lk2Order = idx;
+            next.nodes.get(rk).parentKey = parentKeyForOrder ?? null;
             changedKeys.add(rk);
           }
         });
@@ -1098,20 +1187,24 @@ export function isLk2SingleOp(op) {
   if (op.prop || op.property) return false;
   const rawOp = op.op !== undefined ? op.op : (op.opcode !== undefined ? op.opcode : undefined);
   if (typeof rawOp === 'number') return true;
-  if (op.styleId !== undefined || op.textId !== undefined) return true;
-  if (op.textRef !== undefined && op.op !== undefined) return true;
   if (typeof rawOp !== 'string') return false;
   const name = rawOp.replace(/[_\-\s]/g, '').toLowerCase();
-  if (name === 'upsertstyle' || name === 'upsertext' || name === 'reset') return true;
-  if (name === 'insertnode') return op.key === undefined || op.style !== undefined || op.styleId !== undefined;
-  if (name === 'removesubtree') return (op.nodeId !== undefined || op.id !== undefined) && op.key === undefined;
-  if (name === 'insert') return Boolean(op.record && op.record.id !== undefined && op.record.parentId !== undefined);
+  if (name === 'upsertstyle') return op.styleId !== undefined && op.style !== undefined;
+  if (name === 'upsertext') return (op.textId !== undefined || op.textRef !== undefined) && (op.bundle !== undefined || op.textBundle !== undefined);
+  if (name === 'reset') return true;
+  if (name === 'insertnode') {
+    const rec = op.record || op.node || null;
+    if (rec && rec.id !== undefined && rec.styleId !== undefined) return true;
+    return op.id !== undefined && op.styleId !== undefined && op.key === undefined;
+  }
+  if (name === 'removesubtree') return (op.nodeId !== undefined || (op.id !== undefined && op.key === undefined)) && op.key === undefined;
+  if (name === 'insert') return Boolean(op.record && op.record.id !== undefined && op.record.styleId !== undefined);
   if (name === 'setstyle') return op.styleId !== undefined;
-  if (name === 'settext') return op.textRef !== undefined || op.textId !== undefined;
+  if (name === 'settext') return (op.textRef !== undefined || op.textId !== undefined) && op.text === undefined;
   if (name === 'remove') return op.nodeId !== undefined && op.key === undefined;
   if (name === 'movenode' || name === 'move') return op.parentId !== undefined && op.parentKey === undefined;
   if (name === 'setchildrenorder') return Array.isArray(op.childIds);
-  if (name === 'setviewport') return op.op !== undefined;
+  if (name === 'setviewport') return op.op !== undefined || op.opcode !== undefined;
   if (name === 'invalidate' || name === 'dirty') return true;
   return false;
 }

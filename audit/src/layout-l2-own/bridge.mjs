@@ -2031,6 +2031,28 @@ export function createOwnKernelLayoutBridge(options = {}) {
         if (effectiveConsumed.length > 0 && onlyPaintPropOps(effectiveConsumed) && patchObjects.length === 0) {
           if (!wantsInvalidate) return null;
         }
+        const pureSlotItems = patchObjects.length === 0
+          && effectiveConsumed.length > 0
+          && !isLk2OpsList(effectiveConsumed)
+          && isSlotChangeList(effectiveConsumed);
+        if (pureSlotItems) {
+          const applied = applySlotChangesToModel(prevModel, normalizeSlotInputForEntry(entry, effectiveConsumed), {
+            rootPx: entry.rootPx,
+            slotDefs: entry.slotDefs || [],
+            instance: entry.handle || entry.instance || null,
+            slotValues: entry.slotValues,
+            metricsRev: getMetricsRev(),
+          });
+          const commitList = effectiveConsumed.filter((it) => it && typeof it === 'object' && (it.name || it.slotName));
+          if (applied.needsFull) {
+            entry._stagedNextModel = applied.model;
+            return { needsFull: true };
+          }
+          const diff = buildAuditDeltaPatch(kernelBaseModel, applied.model, kernelBaseModel === prevModel ? applied.changedKeys : null, null, { viewport: vp });
+          const res = buildStagedDeltaReturn(applied.model, diff.patch, {});
+          if (res && commitList.length > 0) entry._stagedSlotCommit = commitList;
+          return res;
+        }
         const patchIn = patchObjects.length > 0 ? patchObjects[0] : effectiveConsumed;
         const r = applyRawPatchToModel(prevModel, patchObjects.length > 0 && effectiveConsumed.length > 0
           ? { ...patchIn, ops: (patchIn.ops || []).concat(effectiveConsumed) }
