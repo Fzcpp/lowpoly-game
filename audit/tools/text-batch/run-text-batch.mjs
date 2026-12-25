@@ -44,9 +44,17 @@ function usageError(message) {
   return err;
 }
 
+function expandLeadingTilde(p) {
+  if (p === '~') return os.homedir();
+  if (p.startsWith(`~${path.sep}`) || p.startsWith('~/')) {
+    return path.join(os.homedir(), p.slice(2));
+  }
+  return p;
+}
+
 export function resolveReportDir({ cliDir = null, envDir = null, defaultDir = DEFAULT_REPORT_DIR, cwd = process.cwd() } = {}) {
   const chosen = cliDir || envDir || defaultDir;
-  return path.resolve(cwd, chosen);
+  return path.resolve(cwd, expandLeadingTilde(chosen));
 }
 
 export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env) {
@@ -891,7 +899,7 @@ function runRemoteOrchestrated() {
       `cd ${remoteDir}/tools/text-batch`,
       '&& NODE_PATH=/opt/audit-runner-tools/node_modules',
       'PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright',
-      `timeout 300 ${REMOTE_LOCK_WRAPPER} node run-text-batch.mjs --local --report-dir=${remoteDir}/reports/text-batch`,
+      `timeout 300 ${REMOTE_LOCK_WRAPPER} node run-text-batch.mjs --local --report-dir ${remoteDir}/reports/text-batch`,
     ].join(' ');
 
     let stdout = '';

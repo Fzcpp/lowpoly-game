@@ -66,6 +66,23 @@ test('parseRunnerArgs honors TEXT_BATCH_REPORT_DIR only when no CLI value is pre
   assert.equal(parsed.help, true);
 });
 
+test('parseRunnerArgs expands a leading tilde in equals, spaced, and env report-dir values (P1-1 regression)', () => {
+  const home = os.homedir();
+  assert.equal(parseRunnerArgs(['--report-dir=~/x/y', '--local'], {}).reportDir, path.join(home, 'x', 'y'));
+  assert.equal(parseRunnerArgs(['--report-dir', '~/x/y'], {}).reportDir, path.join(home, 'x', 'y'));
+  assert.equal(parseRunnerArgs(['--report-dir=~'], {}).reportDir, home);
+  assert.equal(parseRunnerArgs(['--local'], { TEXT_BATCH_REPORT_DIR: '~/env-out' }).reportDir, path.join(home, 'env-out'));
+});
+
+test('resolveReportDir expands a leading tilde but keeps absolute and relative paths intact', () => {
+  const home = os.homedir();
+  assert.equal(resolveReportDir({ cliDir: '~/x', envDir: null, defaultDir: '/tmp/c', cwd: '/base' }), path.join(home, 'x'));
+  assert.equal(resolveReportDir({ cliDir: '~', envDir: null, defaultDir: '/tmp/c', cwd: '/base' }), home);
+  assert.equal(resolveReportDir({ cliDir: null, envDir: '~/env', defaultDir: '/tmp/c', cwd: '/base' }), path.join(home, 'env'));
+  // A mid-path tilde is an ordinary relative segment, not a home anchor.
+  assert.equal(resolveReportDir({ cliDir: 'rel/~/x', envDir: null, defaultDir: '/tmp/c', cwd: '/base' }), path.resolve('/base', 'rel', '~', 'x'));
+});
+
 test('resolveReportDir keeps CLI precedence and resolves relative paths against cwd', () => {
   assert.equal(resolveReportDir({ cliDir: '/tmp/a', envDir: '/tmp/b', defaultDir: '/tmp/c', cwd: '/base' }), path.resolve('/tmp/a'));
   assert.equal(resolveReportDir({ cliDir: null, envDir: '/tmp/b', defaultDir: '/tmp/c', cwd: '/base' }), path.resolve('/tmp/b'));
