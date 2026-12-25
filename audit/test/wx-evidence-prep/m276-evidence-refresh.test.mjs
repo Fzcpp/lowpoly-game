@@ -79,6 +79,28 @@ test('M276 normalizeRealCollectionStaticGate：未提供记 not-provided 不伪�
   assert.equal(measured.subpackageFailCount, 0);
 });
 
+test('M276 normalizeRealCollectionStaticGate 默认 note 按 source 目录名生成，不再硬编码 minigame-1', () => {
+  const custom = normalizeRealCollectionStaticGate({
+    status: 'measured',
+    source: 'other-collection（wx-manifest-attributed，按 game.json subpackages 归属）',
+    mainBytes: 10,
+    totalBytes: 20,
+    pass: true,
+    subpackages: [],
+  });
+  assert.match(custom.note, /other-collection/);
+  assert.doesNotMatch(custom.note, /minigame-1/);
+  const noSource = normalizeRealCollectionStaticGate({
+    status: 'measured',
+    mainBytes: 10,
+    totalBytes: 20,
+    pass: true,
+    subpackages: [],
+  });
+  assert.match(noSource.note, /未记录来源/);
+  assert.doesNotMatch(noSource.note, /minigame-1/);
+});
+
 test('M276 CLI --real-collection-dir 真实跑静态门（临时真包夹具），缺目录 fail-closed，重复 flag 拒绝', () => {
   assert.deepEqual(
     parseCheckWxEvidenceArgs(['--real-collection-dir', 'C:/x/minigame-1']),
@@ -116,6 +138,20 @@ test('M276 CLI --real-collection-dir 真实跑静态门（临时真包夹具）�
     assert.equal(normalized.simulatorVerified, false);
     assert.equal(normalized.subpackagePassCount, 2);
     assert.ok(normalized.mainBytes > 0 && normalized.totalBytes > normalized.mainBytes);
+  });
+});
+
+test('M276 runRealCollectionStaticGate 对存在但缺 game.json/app.json 的目录 fail-closed（空目录/仅 hello.txt 不得记 measured）', () => {
+  withTempDir('m276-missing-manifest-empty-', (dir) => {
+    const emptyDir = path.join(dir, 'empty-coll');
+    fs.mkdirSync(emptyDir, { recursive: true });
+    assert.throws(() => runRealCollectionStaticGate(emptyDir), /真合集静态门/);
+    assert.throws(() => runRealCollectionStaticGate(emptyDir), /artifactKind/);
+  });
+  withTempDir('m276-missing-manifest-hello-', (dir) => {
+    const helloDir = path.join(dir, 'hello-coll');
+    writeFile(path.join(helloDir, 'hello.txt'), 'hi');
+    assert.throws(() => runRealCollectionStaticGate(helloDir), /真合集静态门/);
   });
 });
 

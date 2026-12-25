@@ -1,6 +1,6 @@
 # WX 胶囊与渲染层证据准备清单（M128 离线准备，M276 真合集静态门分开记录）
 
-> schema: `wx-evidence-prep/2`；生成时间: `2026-12-25T14:20:18.134Z`；游戏根标记: `games`（来源：git-common-dir main-checkout games (fallback: worktree sibling ../games has no site artifacts)）
+> schema: `wx-evidence-prep/2`；生成时间: `2026-12-25T14:29:32.935Z`；游戏根标记: `games`（来源：git-common-dir main-checkout games (fallback: worktree sibling ../games has no site artifacts)）
 >
 > docs/07 §8.2 四层铁律：浏览器 mock < 插件 H5 < 开发者工具模拟器 < 真机用户亲验；本报告全部结论停留在 L1 静态文件层（非 L1-mock 运行时），L1-mock/L3/L4 运行层均未执行并显式标 pending/not-executed，未验层不得冒称通过。真合集静态包门只证 L1-static-bytes 字节合规，与 9 款 Web site 试算分开记录，禁止冒充 L3/L4 分包通过。
 >
@@ -44,8 +44,8 @@
 ## 真合集静态包门（与 9 款 Web 试算分开记录，非 L3/L4 结论）
 
 - 证据层级: `L1-static-bytes`（realDeviceVerified=false，simulatorVerified=false）；状态: `measured`
-- 说明：真微信合集（minigame-1）按 game.json subpackages 归属的静态未压缩字节门读数；只证 L1-static-bytes 静态合规，不冒充 L3 模拟器分包加载或 L4 真机结论（docs/07 §8.2）。
-- 来源: minigame-1（wx-manifest-attributed，按 game.json subpackages 归属）；实测时间: 2026-12-25T14:20:18.099Z
+- 说明：真合集静态包门（minigame-1）按 game.json subpackages 归属的静态未压缩字节门读数；只证 L1-static-bytes 静态合规，不冒充 L3 模拟器分包加载或 L4 真机结论（docs/07 §8.2）。
+- 来源: minigame-1（wx-manifest-attributed，按 game.json subpackages 归属）；实测时间: 2026-12-25T14:29:32.903Z
 - 主包: 1771423 B；总包: 3773660 B；分包 PASS 9 / FAIL 0（共 9 个）；整体静态门: **PASS**（仅 L1-static-bytes）。
 
 | 分包 | 字节 | 判定 |

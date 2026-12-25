@@ -1,6 +1,6 @@
 # WX package gate — real artifact matrix (M117，M276 分层标注)
 
-- Generated: 2026-12-25T14:20:10.282Z by `tools/wx-package-gate/run-matrix.mjs` (all numbers script-computed; do not hand-edit).
+- Generated: 2026-12-25T14:29:26.964Z by `tools/wx-package-gate/run-matrix.mjs` (all numbers script-computed; do not hand-edit).
 - Games root scanned (read-only): `D:\Projects2027\lowpoly-game\games`
 - Limits: main ≤ 4194304 B (4 MiB), total ≤ 31457280 B (30 MiB), independent sub ≤ 4194304 B, normal-sub audit budget ≤ 4194304 B.
 - 证据层级: `L1-static-web-site-trial`（L1 静态字节试算；L3 模拟器 = 未执行，L4 真机 = 未执行，realDeviceVerified=false, simulatorVerified=false）。

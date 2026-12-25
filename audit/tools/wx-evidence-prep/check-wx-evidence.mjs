@@ -228,7 +228,9 @@ export function runPackageTrialForGamesRoot(gamesRoot) {
 /** 对真微信合集目录跑一次 wx-package-gate 静态字节门（只读），返回可记入报告的
  *  realCollectionStaticGate 输入。恒标 L1-static-bytes，不冒充 L3/L4。
  *  未提供目录时由 evidence-report.normalizeRealCollectionStaticGate 记 not-provided；
- *  目录不存在或结构非法时抛错（fail-closed，与包体门 exit 2 口径一致）。 */
+ *  目录不存在、结构非法或缺 game.json/app.json manifest 时抛错（fail-closed，
+ *  与包体门 exit 2 口径一致）：无 manifest 的目录只能是 Web 试算或 manifestless
+ *  目录，不得误记为真合集 measured 读数。 */
 export function runRealCollectionStaticGate(realCollectionDir) {
   if (!realCollectionDir) return null;
   const dir = path.resolve(String(realCollectionDir));
@@ -239,10 +241,17 @@ export function runRealCollectionStaticGate(realCollectionDir) {
   }
   const inspection = inspectWxPackageDir(dir);
   const result = evaluateWxPackageSizes(inspection);
+  const artifactKind = result.artifactKind || null;
+  if (!inspection.manifest || artifactKind !== 'wx-manifest-attributed') {
+    throw new Error(`--real-collection-dir 不是带 game.json/app.json 的真微信合集目录：${dir}（inspection.manifest=${inspection.manifest ? 'present' : 'missing'}，artifactKind=${artifactKind || 'unknown'}；真合集静态门拒绝记录非 manifest 读数）`);
+  }
   const label = path.basename(dir);
+  const attributionSuffix = artifactKind === 'wx-manifest-attributed'
+    ? '按 game.json subpackages 归属'
+    : '按 artifactKind 归属';
   return {
     status: 'measured',
-    source: `${label}（${result.artifactKind || 'wx-manifest-attributed'}，按 game.json subpackages 归属）`,
+    source: `${label}（${artifactKind}，${attributionSuffix}）`,
     measuredAt: new Date().toISOString(),
     mainBytes: result.actual.mainBytes,
     totalBytes: result.actual.totalBytes,

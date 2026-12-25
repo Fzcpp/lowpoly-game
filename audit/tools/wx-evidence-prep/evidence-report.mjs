@@ -193,12 +193,17 @@ export function normalizeRealCollectionStaticGate(input) {
     };
   }
   const subs = Array.isArray(input.subpackages) ? input.subpackages : [];
+  const sourceText = input.source ? String(input.source) : '';
+  const sourceLabel = sourceText ? sourceText.split('（')[0].trim() : '';
+  const defaultNote = sourceLabel
+    ? `真合集静态包门（${sourceLabel}）按 game.json subpackages 归属的静态未压缩字节门读数；只证 L1-static-bytes 静态合规，不冒充 L3 模拟器分包加载或 L4 真机结论（docs/07 §8.2）。`
+    : '真合集静态包门（未记录来源）的静态未压缩字节门读数；只证 L1-static-bytes 静态合规，不冒充 L3 模拟器分包加载或 L4 真机结论（docs/07 §8.2）。';
   return {
     status: input.status || 'measured',
     evidenceLayer: 'L1-static-bytes',
     realDeviceVerified: false,
     simulatorVerified: false,
-    note: input.note || '真微信合集（minigame-1）按 game.json subpackages 归属的静态未压缩字节门读数；只证 L1-static-bytes 静态合规，不冒充 L3 模拟器分包加载或 L4 真机结论（docs/07 §8.2）。',
+    note: input.note || defaultNote,
     source: input.source || null,
     measuredAt: input.measuredAt || null,
     mainBytes: typeof input.mainBytes === 'number' ? input.mainBytes : null,

@@ -44,7 +44,7 @@ export function buildM3GoNoGoTemplate(gameIds = GAME_IDS) {
     schemaVersion: 'wx-m3-gonogo-template/1',
     generatedBy: 'audit/tools/wx-package-gate/run-matrix.mjs buildM3GoNoGoTemplate (M276; empty template, no verdict pre-filled)',
     purpose: 'M3 逐款 Go/No-Go 空矩阵模板：只提供逐款 × 检查项的待验结构；全部恒为 pending/unverified，不升级任何结论。须在 L1-static-bytes / L3-simulator / L4-real-device 对应层级实测后由后续任务回填（docs/07 §8.2、§8.3）。',
-    evidencePolicy: 'Web site 试算（L1-static-web-site-trial）与真合集静态包门（L1-static-bytes）均不得冒充逐款 Go 结论；Go 必须逐项有对应层级实测证据，任一 check 未验则該款保持 No-Go/pending（docs/07 §8.2 四层不可僭越）。',
+    evidencePolicy: 'Web site 试算（L1-static-web-site-trial）与真合集静态包门（L1-static-bytes）均不得冒充逐款 Go 结论；Go 必须逐项有对应层级实测证据，任一 check 未验则该款保持 No-Go/pending（docs/07 §8.2 四层不可僭越）。',
     overallVerdict: 'pending',
     checks: M3_MATRIX_CHECKS.map((c) => ({ ...c, requiredLayers: [c.requiredLayer] })),
     rows: gameIds.map((gameId) => ({
