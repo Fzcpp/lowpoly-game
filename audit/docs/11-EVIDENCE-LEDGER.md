@@ -1790,7 +1790,7 @@ DPR=2（目录 `reports/m1/batch-prototype/dpr2/`）：
 
 #### A. Tower 合入批次与远端真实 PR #30–#33【代码实证 + API 实证】
 
-- **Tower 头**：`git rev-parse tower-base-20261224` = **`a1956fb25b434d6d10048b0f2d433f8bcc95b1e5`**（短 `a1956fb`，`Merge branch 'feat/m233-archive-m0b-2-attempt-5-valid-clean'`，2026-12-25 15:54 +0800）。`1321dc1..a1956fb` 的 `--first-parent` 实测 **3 个 merge commit + 5 个非 merge 提交**：`90eb499`（15:35，M231 merge，分支提交 `c92a642` 15:12、`0a33dc1` 15:20、`b241dac` 15:29）、`a341643`（15:52，M234 merge，分支提交 `9429b42` 15:50）、`a1956fb`（15:54，M233 merge，分支提交 `2fb3af1` 15:45）。M227 文档同步 merge `692d5ce`（14:05）位于 `1321dc1` 之后、`90eb499` 之前。
+- **Tower 头**：`git rev-parse tower-base-20261224` = **`a1956fb25b434d6d10048b0f2d433f8bcc95b1e5`**（短 `a1956fb`，`Merge branch 'feat/m233-archive-m0b-2-attempt-5-valid-clean'`，2026-12-25 15:54 +0800）。M231/M233/M234 批次（`692d5ce..a1956fb`）的 `--first-parent` 实测 **3 个 merge commit + 5 个非 merge 提交**：`90eb499`（15:35，M231 merge，分支提交 `c92a642` 15:12、`0a33dc1` 15:20、`b241dac` 15:29）、`a341643`（15:52，M234 merge，分支提交 `9429b42` 15:50）、`a1956fb`（15:54，M233 merge，分支提交 `2fb3af1` 15:45）。整个 `1321dc1..a1956fb` 为 **4 个 merge commit + 6 个非 merge 提交**（另含 M227 文档同步 merge `692d5ce` 14:05 与其分支提交 `114cce3`），`692d5ce` 位于 `1321dc1` 之后、`90eb499` 之前。
 - **真实 PR #30–#33【API 实证，`GET /repos/Fzcpp/audit/pulls/{n}` 与 `commits?sha=main`，2026-12-25 15:5x +0800 只读查询，仅输出编号/SHA/状态，不输出任何凭据】**：
   - PR #30（M227 docs sync，merge `8bfbef2`）；
   - **PR #31**（M231）`fix(bench-baseline): M231 run outer CPU probes in fresh Node processes`：head `fix/m231-bench-baseline-cpu-probe-isolation` `0244866` → base `main`，`merged=true`，merge commit **`c6f3dccdd9041f5a3e4a412571620b1c3bc52227`**，merged_at `2026-12-25T07:36:35Z`（15:36:35 +0800），2 commits / 4 files；
