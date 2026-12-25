@@ -64,6 +64,106 @@ test('M201 recheck: clearing a progress slot restores full track in plan and poo
       .map(([slot, ranges]) => [slot, ranges]), [[0, [[8, 12]]]], 'only the x1 field is dirty');
   });
 
+test('M201 recheck r2: mismatched trackWidth keeps unset and cleared progress on the static local rect',
+  () => {
+    const b = createSceneBuilder();
+    b.registerTemplateDrawItems('t', [{
+      localRect: [0, 0, 100, 10],
+      programFamily: 'vec-a',
+      fieldBindings: [{
+        slotName: 'p',
+        kind: 'progressWidth',
+        fieldByteOffset: VEC_OFFSETS.RECT + 8,
+        trackWidth: 50,
+      }],
+    }]);
+    b.addComponent({ componentId: 'unset', templateId: 't' });
+    b.addComponent({ componentId: 'nullAtAssembly', templateId: 't', slots: { p: null } });
+    b.addComponent({ componentId: 'set', templateId: 't', slots: { p: 0.5 } });
+    const slotSpanF32 = b._poolSpan() / 4;
+    const poolX1 = (slot) => new Float32Array(
+      b.poolBytes.buffer,
+      b.poolBytes.byteOffset,
+      b.poolBytes.length / 4,
+    )[slot * slotSpanF32 + 2];
+    let f = b.commitFrame([0, 0, 800, 600]);
+    const byId = (frame, id) => frame.items.find((it) => it.componentId === id);
+    assert.deepEqual([...byId(f, 'unset').rect], [0, 0, 100, 10],
+      'unset progress plan stays on the local rect width, not trackWidth');
+    assert.equal(poolX1(0), 100, 'unset progress pool x1 matches plan width');
+    assert.deepEqual([...byId(f, 'nullAtAssembly').rect], [0, 0, 100, 10],
+      'null at assembly falls back to the local rect width');
+    assert.equal(poolX1(1), 100, 'null at assembly pool x1 matches plan width');
+    assert.deepEqual([...byId(f, 'set').rect], [0, 0, 25, 10], 'explicit progress scales trackWidth');
+    assert.equal(poolX1(2), 25, 'explicit progress pool x1 scales trackWidth');
+
+    b.consumeUploads();
+    assert.equal(b.updateSlot('set', 'p', undefined).changed, true);
+    f = b.commitFrame([0, 0, 800, 600]);
+    assert.deepEqual([...byId(f, 'set').rect], [0, 0, 100, 10],
+      'clearing with undefined returns the plan to the local rect width');
+    assert.equal(poolX1(2), 100, 'cleared progress pool x1 matches plan width');
+    assert.deepEqual([...b.uploadTracker.getDirtyRangesBySlot().entries()]
+      .map(([slot, ranges]) => [slot, ranges]), [[2, [[8, 12]]]],
+    'clear dirties only the x1 field of the cleared slot');
+    assert.equal(byId(f, 'set').progress, undefined, 'cleared slot reports no progress override');
+
+    b.consumeUploads();
+    assert.equal(b.updateSlot('set', 'p', 0.5).changed, true);
+    b.consumeUploads();
+    assert.equal(b.updateSlot('set', 'p', null).changed, true);
+    f = b.commitFrame([0, 0, 800, 600]);
+    assert.deepEqual([...byId(f, 'set').rect], [0, 0, 100, 10],
+      'clearing with null returns the plan to the local rect width');
+    assert.equal(poolX1(2), 100, 'null clear pool x1 matches plan width');
+    assert.deepEqual([...b.uploadTracker.getDirtyRangesBySlot().entries()]
+      .map(([slot, ranges]) => [slot, ranges]), [[2, [[8, 12]]]],
+    'null clear dirties only the x1 field of the cleared slot');
+  });
+
+test('M201 recheck r2: clearing a progress slot with defaultValue restores the default width',
+  () => {
+    const b = createSceneBuilder();
+    b.registerTemplateDrawItems('t', [{
+      localRect: [0, 0, 100, 10],
+      programFamily: 'vec-a',
+      fieldBindings: [{
+        slotName: 'p',
+        kind: 'progressWidth',
+        fieldByteOffset: VEC_OFFSETS.RECT + 8,
+        trackWidth: 80,
+        defaultValue: 0.25,
+      }],
+    }]);
+    b.addComponent({ componentId: 'c', templateId: 't' });
+    const poolX1 = () => new Float32Array(
+      b.poolBytes.buffer,
+      b.poolBytes.byteOffset,
+      b.poolBytes.length / 4,
+    )[2];
+    let f = b.commitFrame([0, 0, 800, 600]);
+    assert.deepEqual([...f.items[0].rect], [0, 0, 20, 10], 'unset progress uses defaultValue');
+    assert.equal(poolX1(), 20, 'unset pool x1 matches defaultValue width');
+    assert.equal(f.items[0].progress, 0.25);
+
+    b.consumeUploads();
+    assert.equal(b.updateSlot('c', 'p', 0.5).changed, true);
+    f = b.commitFrame([0, 0, 800, 600]);
+    assert.deepEqual([...f.items[0].rect], [0, 0, 40, 10]);
+    assert.equal(poolX1(), 40);
+
+    b.consumeUploads();
+    assert.equal(b.updateSlot('c', 'p', null).changed, true);
+    f = b.commitFrame([0, 0, 800, 600]);
+    assert.deepEqual([...f.items[0].rect], [0, 0, 20, 10],
+      'cleared progress returns to the defaultValue width, not the full track');
+    assert.equal(poolX1(), 20, 'cleared pool x1 matches defaultValue width');
+    assert.equal(f.items[0].progress, 0.25);
+    assert.deepEqual([...b.uploadTracker.getDirtyRangesBySlot().entries()]
+      .map(([slot, ranges]) => [slot, ranges]), [[0, [[8, 12]]]],
+    'default restore dirties only the x1 field');
+  });
+
 test('M201 recheck: renderGroupChain patch rejects non-array values atomically', () => {
   const b = createSceneBuilder();
   b.registerTemplateDrawItems('t', [{ localRect: [0, 0, 10, 10], programFamily: 'vec-a' }]);

@@ -584,6 +584,15 @@ export function normalizeProgressValue(value, label = 'progress') {
   return num < 0 ? 0 : (num > 1 ? 1 : num);
 }
 
+// Unset/cleared progress slots fall back to the binding default when present,
+// otherwise to null, which both the plan and the pool bytes render as the
+// static local rect geometry.
+function resolveProgressBindingValue(binding, value) {
+  if (value !== undefined && value !== null) return value;
+  if (binding.defaultValue !== undefined && binding.defaultValue !== null) return binding.defaultValue;
+  return null;
+}
+
 export function normalizeColorAlpha(value) {
   try {
     return normalizeColorValue(value)[3];
@@ -1582,11 +1591,7 @@ export class SceneBuilder {
     };
 
     const kind = binding.kind;
-    if (value === undefined || value === null) {
-      if (kind === 'rect') return patches;
-      if (kind === 'progressWidth') value = 1;
-      else return patches;
-    }
+    if (kind !== 'progressWidth' && (value === undefined || value === null)) return patches;
     if (kind === 'color') {
       const rgba = normalizeColorValue(value);
       if (binding.fieldByteOffset !== null) {
@@ -1598,14 +1603,25 @@ export class SceneBuilder {
       return patches;
     }
     if (kind === 'progressWidth') {
-      let progress = normalizeProgressValue(value, `slot ${binding.slotName}`);
-      if (binding.valueScale !== 1 || binding.valueOffset !== 0) progress = progress * binding.valueScale + binding.valueOffset;
-      const trackWidth = binding.trackWidth !== undefined
-        ? binding.trackWidth
-        : (item.localRect ? item.localRect[2] : 0);
-      let width = trackWidth * progress;
-      if (binding.round || this.progressRounds) width = Math.round(width);
-      if (width < binding.minWidth) width = binding.minWidth;
+      const resolved = resolveProgressBindingValue(binding, value);
+      let progress;
+      let width;
+      let scalar;
+      if (resolved === null) {
+        progress = 1;
+        width = item.localRect ? item.localRect[2] : 0;
+        scalar = width;
+      } else {
+        progress = normalizeProgressValue(resolved, `slot ${binding.slotName}`);
+        if (binding.valueScale !== 1 || binding.valueOffset !== 0) progress = progress * binding.valueScale + binding.valueOffset;
+        const trackWidth = binding.trackWidth !== undefined
+          ? binding.trackWidth
+          : (item.localRect ? item.localRect[2] : 0);
+        width = trackWidth * progress;
+        if (binding.round || this.progressRounds) width = Math.round(width);
+        if (width < binding.minWidth) width = binding.minWidth;
+        scalar = binding.valueScale !== 1 || binding.valueOffset !== 0 ? progress * binding.valueScale + binding.valueOffset : width;
+      }
       const x0 = item.localRect ? item.localRect[0] : 0;
       const y0 = item.localRect ? item.localRect[1] : 0;
       const h = item.localRect ? item.localRect[3] : 0;
@@ -1624,7 +1640,6 @@ export class SceneBuilder {
             // Binding points at V_RECT base with default byteLength: upload the whole 16B V_RECT once.
             patches.push({ byteOffset: base, byteLength: 16, bytes: makeF32Bytes([x0, y0, x1, y0 + h]) });
           } else {
-            const scalar = binding.valueScale !== 1 || binding.valueOffset !== 0 ? progress * binding.valueScale + binding.valueOffset : width;
             patches.push({ byteOffset: base, byteLength: binding.byteLength, bytes: makeF32Bytes([scalar]) });
           }
         }
@@ -1847,8 +1862,8 @@ export class SceneBuilder {
     let progressValue;
     for (const binding of t.fieldBindings) {
       if (binding.kind !== 'progressWidth') continue;
-      const rawProgress = item.slotValues.get(binding.slotName);
-      if (rawProgress === undefined || rawProgress === null) continue;
+      const rawProgress = resolveProgressBindingValue(binding, item.slotValues.get(binding.slotName));
+      if (rawProgress === null) continue;
       let p = normalizeProgressValue(rawProgress, `slot ${binding.slotName}`);
       if (binding.valueScale !== 1 || binding.valueOffset !== 0) p = p * binding.valueScale + binding.valueOffset;
       const trackWidth = binding.trackWidth !== undefined ? binding.trackWidth : w;
