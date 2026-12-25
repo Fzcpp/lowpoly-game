@@ -13,12 +13,18 @@ import {
   applySlotChangesToModel,
   buildAuditDeltaPatch,
   buildModelFromInput,
+  classifyPatchOpItem,
   containsExplicitInvalidate,
+  createUnsupportedPatchInputError,
   extractDirectNodeChange,
   isStructuralInput,
   cloneModel,
   isLk2OpsList,
   isPlainObject,
+  isRawPatchOpsList,
+  isSlotChangeItem,
+  isSlotChangeList,
+  normalizeSlotItems,
   normalizeViewportInput,
   serializeModelToDescriptor,
 } from './descriptor.mjs';
@@ -39,18 +45,99 @@ function isRuntimeHandle(value) {
 }
 
 function isAuditPatchShape(value) {
+  if (Array.isArray(value)) {
+    if (isLk2OpsList(value)) return true;
+    if (isRawPatchOpsList(value)) return true;
+    return value.some((item) => classifyPatchOpItem(item) === 'raw' || classifyPatchOpItem(item) === 'unknown');
+  }
   if (!isPlainObject(value)) return false;
   if (value.nodes !== undefined || value.remove !== undefined || value.removeKeys !== undefined || value.node !== undefined) return true;
-  if (Array.isArray(value.ops) && !isLk2OpsList(value.ops)) return true;
+  if (value.ops !== undefined && !isFieldPropOps(value.ops)) return true;
   if (value.forceFull === true || value.needsFull === true || value.full !== undefined || value.descriptor !== undefined) return true;
   if (value.viewport !== undefined && value.changedSlots === undefined && value.slots === undefined) return true;
   return false;
 }
 
 function looksLikeSlotChangeList(value) {
-  if (!Array.isArray(value) || value.length === 0) return false;
-  if (isLk2OpsList(value)) return false;
-  return value.some((item) => item == null || typeof item === 'string' || isPlainObject(item));
+  return isSlotChangeList(value);
+}
+
+function normalizeSlotInputForEntry(entry, input) {
+  let raw = input;
+  if (isPlainObject(raw)) {
+    if (raw.changedSlots !== undefined) raw = raw.changedSlots;
+    else if (raw.slots !== undefined) raw = raw.slots;
+    else if (raw.stylePatches !== undefined) raw = raw.stylePatches;
+    else if (raw.fields !== undefined) raw = raw.fields;
+  }
+  if (raw === null || raw === undefined) return [];
+  if (typeof raw === 'string' || typeof raw === 'number' || Array.isArray(raw) || isPlainObject(raw)) {
+    const rawList = Array.isArray(raw) ? raw : null;
+    if (rawList) {
+      for (let i = 0; i < rawList.length; i += 1) {
+        const src = rawList[i];
+        if (src == null || typeof src === 'string' || typeof src === 'number') continue;
+        if (Array.isArray(src)) {
+          if (src.length >= 2 && (typeof src[0] === 'string' || typeof src[0] === 'number')) continue;
+          throw createUnsupportedPatchInputError(`unrecognized tuple slot item at index ${i}`, 'UNRECOGNIZED_SLOT_CHANGE', { index: i, item: src });
+        }
+        if (!isPlainObject(src)) {
+          throw createUnsupportedPatchInputError(`unrecognized slot change item at index ${i}`, 'UNRECOGNIZED_SLOT_CHANGE', { index: i, item: src });
+        }
+        const cls = classifyPatchOpItem(src);
+        if (cls === 'lk2' || cls === 'raw' || cls === 'field-prop' || cls === 'unknown' || cls === 'invalid') {
+          throw createUnsupportedPatchInputError(`slot change item at index ${i} is not a slot change (classification=${cls})`, cls === 'unknown' ? 'UNKNOWN_PATCH_OP' : 'UNRECOGNIZED_SLOT_CHANGE', { index: i, item: src });
+        }
+        if (src.op !== undefined && typeof src.op === 'string' && src.op !== 'style' && src.op !== 'setStyle' && src.op !== 'setText' && src.op !== 'text') {
+          throw createUnsupportedPatchInputError(`unsupported slot item op '${src.op}' at index ${i}`, 'UNKNOWN_PATCH_OP', { index: i, item: src });
+        }
+      }
+    }
+  } else {
+    throw createUnsupportedPatchInputError(`unsupported changedSlots container of type ${typeof raw}`, 'UNRECOGNIZED_SLOT_CHANGE', { input: raw });
+  }
+
+  const items = normalizeSlotItems(raw);
+  const slotDefs = (entry && entry.slotDefs) || [];
+  const slotByName = new Map(slotDefs.map((s) => [s.name, s]));
+  for (let i = 0; i < items.length; i += 1) {
+    const it = items[i];
+    if (!isPlainObject(it)) {
+      throw createUnsupportedPatchInputError(`unrecognized normalized slot item at index ${i}`, 'UNRECOGNIZED_SLOT_CHANGE', { index: i, item: it });
+    }
+    if (isLk2OpsList([it]) || !isSlotChangeItem(it)) {
+      throw createUnsupportedPatchInputError(`item at index ${i} is not a recognized slot change (classification=${classifyPatchOpItem(it)})`, 'UNRECOGNIZED_SLOT_CHANGE', { index: i, item: it });
+    }
+    const slotName = it.name || it.slotName;
+    const matchedSlot = slotName ? slotByName.get(slotName) : null;
+    const propName = it.prop || (it.property && !slotName ? it.property : undefined) || slotName;
+    const hasExplicitStyle = Boolean(it.style || it.styles || it.props || (it.value && isPlainObject(it.value) && !it.prop && !slotName) || it.text !== undefined);
+    const isTextSlotName = slotName === 'text' || slotName === '#text';
+    const isPropSlotName = Boolean(propName && (isLayoutStyleProp(propName) || isPaintOnlyStyleProp(propName) || normalizeCssPropName(propName) === 'opacity' || isTextSlotName));
+    const isStructuralSlotFlag = Boolean(it.needsFull || it.forceFull || it.kind === 'structure' || it.kind === 'tag' || it.kind === 'intrinsic' || (Array.isArray(it.ops) && it.ops.length > 0));
+    if (!matchedSlot && !hasExplicitStyle && !isPropSlotName && !isStructuralSlotFlag) {
+      throw createUnsupportedPatchInputError(`slot change item at index ${i} does not match any known slot or style prop (slot='${String(slotName ?? '')}')`, 'UNKNOWN_SLOT', { index: i, item: it });
+    }
+    if (!matchedSlot && (it.value !== undefined || it.newValue !== undefined) && !isPropSlotName && !isTextSlotName && !(it.value && isPlainObject(it.value)) && !it.needsFull && !it.forceFull) {
+      throw createUnsupportedPatchInputError(`slot change item at index ${i} supplies value without a matching slot or CSS property`, 'UNKNOWN_SLOT', { index: i, item: it });
+    }
+  }
+  return items;
+}
+
+function hasStructuralModelDiff(prevModel, nextModel) {
+  if (!prevModel || !nextModel) return false;
+  if (prevModel.nodes.size !== nextModel.nodes.size) return true;
+  for (const [key, nextNode] of nextModel.nodes) {
+    const prevNode = prevModel.nodes.get(key);
+    if (!prevNode) return true;
+    const pa = prevNode.parentKey === undefined ? null : prevNode.parentKey;
+    const pb = nextNode.parentKey === undefined ? null : nextNode.parentKey;
+    if (pa !== pb) return true;
+  }
+  const prevOrder = prevModel.orderedKeys || prevModel.order || [];
+  const nextOrder = nextModel.orderedKeys || nextModel.order || [];
+  return prevOrder.join('\u001f') !== nextOrder.join('\u001f');
 }
 
 function looksLikeSlotChangeObject(value) {
@@ -1004,6 +1091,25 @@ export function createOwnKernelLayoutBridge(options = {}) {
       input = { ops: options2.ops, ...(options2.viewport ? { viewport: options2.viewport } : {}) };
     }
 
+    if (Array.isArray(input) && input.length > 0 && !isLk2OpsList(input) && !isFieldPropOps(input)) {
+      const hasRawOpItem = input.some((it) => {
+        const cls = classifyPatchOpItem(it);
+        return cls === 'raw' || cls === 'field-prop';
+      });
+      const hasSlotOnlyItem = input.some((it) => {
+        const cls = classifyPatchOpItem(it);
+        return cls === 'slot' || cls === 'slot-ref';
+      });
+      if (hasRawOpItem && hasSlotOnlyItem) {
+        throw createUnsupportedPatchInputError('mixed bare array of raw patch ops and slot change items is ambiguous; pass { ops } for raw patch ops or { changedSlots } for slot changes', 'AMBIGUOUS_PATCH_ARRAY');
+      }
+      if (hasRawOpItem) {
+        input = { ops: input };
+      } else if (!isSlotChangeList(input)) {
+        throw createUnsupportedPatchInputError('unrecognized items in bare patch/slot array; refusing to silently drop update', 'UNRECOGNIZED_PATCH_INPUT', { input });
+      }
+    }
+
     if (input === null || input === undefined) {
       if (explicitViewportInput) {
         input = { viewport: explicitViewportInput };
@@ -1074,12 +1180,21 @@ export function createOwnKernelLayoutBridge(options = {}) {
           : (isPlainObject(input) && input.slots !== undefined ? input.slots
             : (isPlainObject(input) && input.stylePatches !== undefined ? input.stylePatches : input)));
 
-      const unwrapped = isPlainObject(slotsInput) && Array.isArray(slotsInput.changedSlots) ? slotsInput.changedSlots : slotsInput;
-      const r = applySlotChangesToModel(prevModel, unwrapped, {
+      if (isPlainObject(slotsInput) && slotsInput.ops !== undefined && slotsInput.changedSlots === undefined && slotsInput.slots === undefined) {
+        throw createUnsupportedPatchInputError('ops payload reached slot-change handler; refusing to treat patch ops as slot names', 'UNRECOGNIZED_PATCH_INPUT', { ops: slotsInput.ops });
+      }
+      const normalizedSlotItems = normalizeSlotInputForEntry(entry, slotsInput);
+      const r = applySlotChangesToModel(prevModel, normalizedSlotItems, {
         ...sharedOpts,
         instance: sharedOpts.instance,
         slotValues: sharedOpts.slotValues,
       });
+      const consumedSet = new Set(r.consumedIndices || []);
+      for (let i = 0; i < normalizedSlotItems.length; i += 1) {
+        if (!consumedSet.has(i)) {
+          throw createUnsupportedPatchInputError(`slot change item at index ${i} was not applied (unknown slot/prop or target); refusing to silently report ok`, 'UNHANDLED_SLOT_CHANGE', { index: i, item: normalizedSlotItems[i] });
+        }
+      }
       nextModel = r.model;
       if (r.needsFull) {
         forceFull = true;
@@ -1088,10 +1203,7 @@ export function createOwnKernelLayoutBridge(options = {}) {
       nonLayoutOnly = r.nonLayoutOnly && !options2.forceLayout;
       explicitChangedKeys = r.changedKeys;
       dirtyKeys = r.changedKeys || null;
-      if (Array.isArray(unwrapped)) commitSlotValues(entry, unwrapped);
-      else if (isPlainObject(unwrapped)) {
-        for (const item of r.changedKeys || []) void item;
-      }
+      commitSlotValues(entry, normalizedSlotItems);
     }
 
     nextModel.viewport = normalizeViewportInput(explicitViewportInput || nextModel.viewport || vp, vp);
@@ -1109,7 +1221,7 @@ export function createOwnKernelLayoutBridge(options = {}) {
     if (kernelViewportChanged) diff.patch.viewport = normalizeViewportInput(nextModel.viewport);
 
     const fromScheduler = Boolean(options2.fromScheduler || options2.forceLayout);
-    if (nonLayoutOnly && !forceFull && !fromScheduler && !options2.forceLayout && !kernelViewportChanged && !explicitInvalidate) {
+    if (nonLayoutOnly && !forceFull && !fromScheduler && !options2.forceLayout && !kernelViewportChanged && !explicitInvalidate && !hasStructuralModelDiff(kernelBaseModel, nextModel) && !diff.patch.remove) {
       // Pure paint-only property changes: update retained model locally without kernel steps.
       entry.model = cloneModel(nextModel);
       entry.committedModel = cloneModel(nextModel);
@@ -1487,9 +1599,11 @@ export function createOwnKernelLayoutBridge(options = {}) {
     buildDeltaPatch(instanceId, changedSlotsOrPatch = null, options2 = {}) {
       const entry = requireEntry(instanceId);
       const sharedOpts = { rootPx: entry.rootPx, slotDefs: entry.slotDefs || [], metricsRev: getMetricsRev(), instance: entry.handle || entry.instance, slotValues: entry.slotValues };
-      const r = (Array.isArray(changedSlotsOrPatch) && isLk2OpsList(changedSlotsOrPatch)) || isAuditPatchShape(changedSlotsOrPatch)
+      const useRawPatch = (Array.isArray(changedSlotsOrPatch) && (isLk2OpsList(changedSlotsOrPatch) || isRawPatchOpsList(changedSlotsOrPatch)))
+        || isAuditPatchShape(changedSlotsOrPatch);
+      const r = useRawPatch
         ? applyRawPatchToModel(entry.model, changedSlotsOrPatch, sharedOpts)
-        : applySlotChangesToModel(entry.model, changedSlotsOrPatch, sharedOpts);
+        : applySlotChangesToModel(entry.model, normalizeSlotInputForEntry(entry, changedSlotsOrPatch), sharedOpts);
       const diff = buildAuditDeltaPatch(entry.model, r.model, r.changedKeys, r.removedKeys);
       return { needsFull: Boolean(r.needsFull || r.forceFull), reason: r.reason || options2.reason, patch: diff.patch, model: r.model, ops: diff.patch };
     },
@@ -1498,13 +1612,13 @@ export function createOwnKernelLayoutBridge(options = {}) {
       const entry = requireEntry(instanceId);
       if (options2._precomputed) return runBridgeUpdate(entry, null, options2);
       if (changedSlots === null && options2.ops !== undefined) {
-        return runBridgeUpdate(entry, options2.ops, { ...options2, _inputConsumed: true });
+        return runBridgeUpdate(entry, { ops: options2.ops, ...(options2.viewport ? { viewport: options2.viewport } : {}) }, { ...options2, _inputConsumed: true });
       }
       if (options2.changedSlots !== undefined && changedSlots === null) {
-        return runBridgeUpdate(entry, options2.changedSlots, options2);
+        return runBridgeUpdate(entry, { changedSlots: options2.changedSlots }, options2);
       }
-      if (isPlainObject(changedSlots) && changedSlots.changedSlots !== undefined) {
-        return runBridgeUpdate(entry, changedSlots.changedSlots, options2);
+      if (isPlainObject(changedSlots) && (changedSlots.changedSlots !== undefined || changedSlots.slots !== undefined) && !isAuditPatchShape(changedSlots)) {
+        return runBridgeUpdate(entry, { changedSlots: changedSlots.changedSlots !== undefined ? changedSlots.changedSlots : changedSlots.slots, ...(changedSlots.viewport ? { viewport: changedSlots.viewport } : {}) }, options2);
       }
       if (isFieldPropOps(changedSlots)) {
         if (onlyPaintPropOps(changedSlots) && options2.forceLayout !== true) {
@@ -1648,20 +1762,30 @@ export function createOwnKernelLayoutBridge(options = {}) {
 
         if (entry) {
           if (payload.changedSlots !== undefined || payload.slots !== undefined) {
-            return bridge.applyDelta(entry.instanceId, payload.changedSlots !== undefined ? payload.changedSlots : payload.slots, { ...ctx, viewport: payload.viewport || ctx.viewport });
+            return runBridgeUpdate(entry, { changedSlots: payload.changedSlots !== undefined ? payload.changedSlots : payload.slots, ...(payload.viewport ? { viewport: payload.viewport } : {}) }, { ...ctx, viewport: payload.viewport || ctx.viewport });
           }
           if (payload.patch !== undefined) {
             return bridge.applyDelta(entry.instanceId, payload.patch, { ...ctx, viewport: payload.viewport || ctx.viewport });
           }
           if (payload.ops !== undefined) {
             const ops = payload.ops;
+            if (!Array.isArray(ops)) {
+              throw createUnsupportedPatchInputError('bridge.sendDelta: payload.ops must be an array', 'INVALID_PATCH_OPS', { ops });
+            }
+            if (ops.length === 0) {
+              if (payload.viewport) return runBridgeUpdate(entry, { viewport: payload.viewport }, { ...ctx, viewport: payload.viewport || ctx.viewport });
+              return bridge.applyDelta(entry.instanceId, null, { ...ctx, viewport: payload.viewport || ctx.viewport });
+            }
             if (isFieldPropOps(ops)) {
               if (onlyPaintPropOps(ops) && !payload.forceLayout) return makeReusedResult(entry, 'paint-only-non-layout');
               return runBridgeUpdate(entry, fieldPropOpsToSlotItems(ops), { ...ctx, viewport: payload.viewport || ctx.viewport });
             }
-            return runBridgeUpdate(entry, ops, { ...ctx, viewport: payload.viewport || ctx.viewport });
+            return runBridgeUpdate(entry, { ...payload, ops }, { ...ctx, viewport: payload.viewport || ctx.viewport });
           }
-          if (payload.nodes !== undefined || payload.remove !== undefined || payload.forceFull || payload.needsFull || payload.descriptor || payload.full) {
+          if (payload.nodes !== undefined || payload.remove !== undefined || payload.removeKeys !== undefined || payload.forceFull || payload.needsFull || payload.descriptor || payload.full || payload.style !== undefined || payload.text !== undefined || payload.prop !== undefined || payload.name !== undefined || payload.slotName !== undefined || payload.nodeLocalIndex !== undefined) {
+            return runBridgeUpdate(entry, payload, { ...ctx, viewport: payload.viewport || ctx.viewport });
+          }
+          if (isPlainObject(payload) && Object.keys(payload).some((k) => !['instanceId', 'treeKey', 'viewport', 'reason', 'cause', 'forceLayout', 'invalidate'].includes(k))) {
             return runBridgeUpdate(entry, payload, { ...ctx, viewport: payload.viewport || ctx.viewport });
           }
           return bridge.applyDelta(entry.instanceId, null, { ...ctx, viewport: payload.viewport || ctx.viewport });
@@ -1670,20 +1794,21 @@ export function createOwnKernelLayoutBridge(options = {}) {
         const rawTreeKey = payload.treeKey !== undefined ? payload.treeKey : (ctx.treeKey !== undefined ? ctx.treeKey : null);
         if (rawTreeKey !== null && directTrees.has(rawTreeKey)) {
           const tempEntry = directTrees.get(rawTreeKey);
-          if (payload.nodes || payload.ops || payload.remove) {
+          if (payload.nodes || payload.ops || payload.remove || payload.removeKeys) {
             const prevModel = tempEntry.model;
-            const isOps = Array.isArray(payload.ops) && payload.ops.some((o) => o && (typeof o.op === 'number' || o.styleId !== undefined || o.textId !== undefined || ['UpsertStyle', 'SetStyle', 'UpsertText', 'SetText', 'InsertNode', 'RemoveSubtree', 'MoveNode', 'SetChildrenOrder'].includes(String(o.op))));
-            const r = isOps
-              ? applyLk2OpsToModel(prevModel, payload.ops, { viewport: payload.viewport || tempEntry.viewport, stylesMap: tempEntry.model._lk2Styles, textsMap: tempEntry.model._lk2Texts })
-              : (payload.ops || payload.nodes || payload.remove ? applyRawPatchToModel(prevModel, payload, { viewport: payload.viewport || tempEntry.viewport }) : { model: prevModel });
+            const r = applyRawPatchToModel(prevModel, payload, {
+              viewport: payload.viewport || tempEntry.viewport,
+              stylesMap: tempEntry.model._lk2Styles,
+              textsMap: tempEntry.model._lk2Texts,
+            });
             const model = r.model || prevModel;
             if (model && prevModel._lk2Styles) model._lk2Styles = model._lk2Styles || prevModel._lk2Styles;
             if (model && prevModel._lk2Texts) model._lk2Texts = model._lk2Texts || prevModel._lk2Texts;
-            const diff = isOps && r.kernelPatch
+            const diff = r.kernelPatch
               ? { patch: r.kernelPatch, hasOps: true }
               : buildAuditDeltaPatch(prevModel, model, r.changedKeys, r.removedKeys);
             const vp = normalizeViewportInput(payload.viewport || model.viewport, tempEntry.viewport);
-            const res = runDeltaWithSelfHeal(tempEntry, diff.patch, model, vp, { reason: 'direct-sendDelta' });
+            const res = runDeltaWithSelfHeal(tempEntry, diff.patch, model, vp, { reason: 'direct-sendDelta', forceFull: Boolean(r.forceFull) });
             directTrees.set(rawTreeKey, tempEntry);
             return res;
           }

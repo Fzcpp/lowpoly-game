@@ -7,10 +7,99 @@ import {
   normalizeOwnKernelStyle,
   textBundleContentKeyOf,
   isLayoutStyleProp,
+  isPaintOnlyStyleProp,
 } from './style.mjs';
 
 export const DEFAULT_VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 });
 const ROOT_SENTINEL = 0xffffffff;
+
+const RAW_PATCH_NAMED_OPS = new Set([
+  'setstyle', 'style', 'settext', 'text', 'insertnode', 'insert',
+  'removesubtree', 'removenode', 'remove', 'movenode', 'move',
+  'invalidate', 'dirty', 'setchildrenorder', 'setviewport',
+  'upsertstyle', 'upsertext', 'reset', 'full',
+]);
+
+export function createUnsupportedPatchInputError(message, code = 'UNSUPPORTED_PATCH_OP', detail = undefined) {
+  const err = new Error(message);
+  err.code = code;
+  if (detail !== undefined) err.detail = detail;
+  return err;
+}
+
+export function isSlotStyleOpName(name) {
+  return name === 'style' || name === 'setstyle' || name === 'settext' || name === 'text';
+}
+
+export function isRawPatchNamedOpName(name) {
+  return RAW_PATCH_NAMED_OPS.has(name);
+}
+
+export function normalizePatchOpName(op) {
+  if (!isPlainObject(op)) return '';
+  const raw = firstDefined(op, ['op', 'type', 'kind']);
+  if (typeof raw !== 'string') return '';
+  return raw.toLowerCase().replace(/[_\-\s]/g, '');
+}
+
+export function classifyPatchOpItem(item) {
+  if (!isPlainObject(item)) return 'invalid';
+  if (isLk2SingleOp(item)) return 'lk2';
+  if (isInvalidateOpEntry(item)) return 'raw';
+  if (item.prop || item.property) {
+    if (item.op === undefined && item.type === undefined && item.kind === undefined) return 'field-prop';
+  }
+  const hasNodeRefField = ['key', 'nodeKey', 'nodeId', 'id', 'parentKey', 'parentId'].some((k) => item[k] !== undefined);
+  const name = normalizePatchOpName(item);
+  if (name) {
+    if (RAW_PATCH_NAMED_OPS.has(name)) {
+      if (isSlotStyleOpName(name) && !hasNodeRefField && (item.name !== undefined || item.slotName !== undefined || item.nodeLocalIndex !== undefined || item.localNodeIndex !== undefined || item.targetLocalIndex !== undefined || item.value !== undefined || item.newValue !== undefined)) {
+        return 'slot';
+      }
+      return 'raw';
+    }
+    if (item.key !== undefined && !item.prop && !item.property && !item.name && !item.slotName) return 'raw';
+    return 'unknown';
+  }
+  if (item.op !== undefined && typeof item.op === 'string') return 'unknown';
+  if (item.key !== undefined && (item.style !== undefined || item.parentKey !== undefined || item.text !== undefined || item.remove === true)) return 'raw';
+  const namedProp = typeof item.name === 'string' ? item.name : (typeof item.slotName === 'string' ? item.slotName : '');
+  const isKnownStylePropName = Boolean(namedProp && (isLayoutStyleProp(namedProp) || isPaintOnlyStyleProp(namedProp) || namedProp === 'text' || namedProp === '#text'));
+  if (item.style !== undefined || item.styles !== undefined || item.props !== undefined || item.text !== undefined || isKnownStylePropName
+    || item.needsFull || item.forceFull || item.kind === 'structure' || item.kind === 'tag' || item.kind === 'intrinsic') {
+    return 'slot';
+  }
+  if ((item.name !== undefined || item.slotName !== undefined) && item.prop === undefined && item.property === undefined) return 'slot-ref';
+  if (item.value !== undefined || item.newValue !== undefined || item.prop !== undefined || item.property !== undefined
+    || item.nodeLocalIndex !== undefined || item.localNodeIndex !== undefined || item.targetLocalIndex !== undefined) {
+    return 'slot';
+  }
+  if (item.op !== undefined && typeof item.op !== 'number') return 'unknown';
+  return 'invalid';
+}
+
+export function isRawPatchOpsList(ops) {
+  if (!Array.isArray(ops) || ops.length === 0) return false;
+  for (const item of ops) {
+    const cls = classifyPatchOpItem(item);
+    if (cls === 'lk2') continue;
+    if (cls !== 'raw' && cls !== 'field-prop') return false;
+  }
+  return true;
+}
+
+export function isSlotChangeItem(item) {
+  if (item == null || typeof item === 'string') return true;
+  if (Array.isArray(item)) return item.length >= 2 && (typeof item[0] === 'string' || typeof item[0] === 'number');
+  const cls = classifyPatchOpItem(item);
+  return cls === 'slot' || cls === 'slot-ref';
+}
+
+export function isSlotChangeList(value) {
+  if (!Array.isArray(value) || value.length === 0) return false;
+  if (isLk2OpsList(value) || isRawPatchOpsList(value)) return false;
+  return value.every(isSlotChangeItem);
+}
 
 export function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -620,6 +709,13 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
   const metricsRev = options.metricsRev !== undefined ? options.metricsRev : (next.metricsRev || 0);
   const patch = Array.isArray(patchInput) ? { ops: patchInput } : (isPlainObject(patchInput) ? patchInput : {});
 
+  if (patch.ops !== undefined && !Array.isArray(patch.ops)) {
+    throw createUnsupportedPatchInputError('applyRawPatchToModel: patch.ops must be an array when provided', 'INVALID_PATCH_OPS');
+  }
+  if (patch.remove !== undefined && !Array.isArray(patch.remove) && !(patch.remove instanceof Set)) {
+    throw createUnsupportedPatchInputError('applyRawPatchToModel: patch.remove must be an array when provided', 'INVALID_PATCH_REMOVE');
+  }
+
   if (patch.forceFull || patch.needsFull || patch.full) {
     const source = patch.full || patch.descriptor || patch.model || patch;
     const fresh = buildModelFromInput(source, { ...options, viewport: patch.viewport || next.viewport, rootPx, fontMetricsProvider, metricsRev });
@@ -757,7 +853,8 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
     void hasStyleField;
   };
 
-  for (const ref of patch.remove || patch.removeKeys || []) removeSubtree(ref);
+  const removeList = patch.remove !== undefined ? patch.remove : patch.removeKeys;
+  for (const ref of removeList ? Array.from(removeList) : []) removeSubtree(ref);
   const rawNodes = Array.isArray(patch.nodes) ? patch.nodes
     : (patch.nodes instanceof Map ? Array.from(patch.nodes.values())
       : (isPlainObject(patch.nodes) ? Object.values(patch.nodes) : (patch.node ? [patch.node] : [])));
@@ -817,7 +914,11 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       if (r.forceFull) forceFull = true;
       pendingLk2Segment = [];
     };
-    for (const op of patch.ops) {
+    for (let opIndex = 0; opIndex < patch.ops.length; opIndex += 1) {
+      const op = patch.ops[opIndex];
+      if (!isPlainObject(op)) {
+        throw createUnsupportedPatchInputError(`applyRawPatchToModel: ops[${opIndex}] must be an object, got ${op === null ? 'null' : typeof op}`, 'INVALID_PATCH_OP', { index: opIndex, item: op });
+      }
       if (isLk2SingleOp(op)) {
         if (isInvalidateOpEntry(op)) explicitInvalidate = true;
         pendingLk2Segment.push(op);
@@ -825,7 +926,6 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       }
       if (isInvalidateOpEntry(op)) explicitInvalidate = true;
       flushLk2Segment();
-      if (!isPlainObject(op)) continue;
       if (!op.op && (op.prop || op.property)) {
         const tKey = op.nodeLocalIndex !== undefined || op.localNodeIndex !== undefined
           ? modelKeyAtLocal(next, Number(op.nodeLocalIndex ?? op.localNodeIndex))
@@ -833,7 +933,10 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
         upsertNode({ key: tKey, style: { [op.prop || op.property]: op.value !== undefined ? op.value : op.newValue } });
         continue;
       }
-      const name = String(firstDefined(op, ['op', 'type', 'kind']) || '').toLowerCase().replace(/[_\-\s]/g, '');
+      if (op.op !== undefined && typeof op.op !== 'string') {
+        throw createUnsupportedPatchInputError(`applyRawPatchToModel: unsupported numeric op ${String(op.op)} at ops[${opIndex}]`, 'UNSUPPORTED_PATCH_OP', { index: opIndex, op: op.op });
+      }
+      const name = normalizePatchOpName(op);
       const key = resolveModelKey(next, firstDefined(op, ['key', 'nodeKey', 'nodeId', 'id']));
       if (name === 'setstyle' || name === 'style') {
         upsertNode({ key, style: op.style || op.props || op.value || {} });
@@ -842,7 +945,7 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       } else if (name === 'insertnode' || name === 'insert') {
         upsertNode(op.record || op.node || op);
       } else if (name === 'removesubtree' || name === 'removenode' || name === 'remove') {
-        removeSubtree(key);
+        removeSubtree(key !== undefined && key !== null ? key : firstDefined(op, ['key', 'nodeKey', 'nodeId', 'id']));
       } else if (name === 'movenode' || name === 'move') {
         upsertNode({ key, parentKey: firstDefined(op, ['parentKey', 'parentId', 'newParentId']) ?? null, order: op.order });
       } else if (name === 'invalidate' || name === 'dirty') {
@@ -864,9 +967,11 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       } else if (name === 'setviewport') {
         next.viewport = normalizeViewportInput(op.viewport || op, next.viewport);
       } else if (name === 'upsertstyle' || name === 'upsertext') {
-        forceFull = true; // handled by LK2 path normally; fallback safe Full
+        forceFull = true;
       } else if (name === 'reset' || name === 'full') {
         forceFull = true;
+      } else {
+        throw createUnsupportedPatchInputError(`applyRawPatchToModel: unknown raw patch op '${String(firstDefined(op, ['op', 'type', 'kind']) || '')}' at ops[${opIndex}]`, 'UNKNOWN_PATCH_OP', { index: opIndex, op: firstDefined(op, ['op', 'type', 'kind']) });
       }
     }
     flushLk2Segment();
@@ -997,12 +1102,14 @@ export function isLk2SingleOp(op) {
   if (op.textRef !== undefined && op.op !== undefined) return true;
   if (typeof rawOp !== 'string') return false;
   const name = rawOp.replace(/[_\-\s]/g, '').toLowerCase();
-  if (name === 'upsertstyle' || name === 'upsertext' || name === 'insertnode' || name === 'reset' || name === 'removesubtree') return true;
+  if (name === 'upsertstyle' || name === 'upsertext' || name === 'reset') return true;
+  if (name === 'insertnode') return op.key === undefined || op.style !== undefined || op.styleId !== undefined;
+  if (name === 'removesubtree') return (op.nodeId !== undefined || op.id !== undefined) && op.key === undefined;
   if (name === 'insert') return Boolean(op.record && op.record.id !== undefined && op.record.parentId !== undefined);
   if (name === 'setstyle') return op.styleId !== undefined;
   if (name === 'settext') return op.textRef !== undefined || op.textId !== undefined;
   if (name === 'remove') return op.nodeId !== undefined && op.key === undefined;
-  if (name === 'movenode' || name === 'move') return op.parentId !== undefined;
+  if (name === 'movenode' || name === 'move') return op.parentId !== undefined && op.parentKey === undefined;
   if (name === 'setchildrenorder') return Array.isArray(op.childIds);
   if (name === 'setviewport') return op.op !== undefined;
   if (name === 'invalidate' || name === 'dirty') return true;
@@ -1397,6 +1504,7 @@ export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
   let forceFullReason = null;
   let nonLayoutOnly = true;
   let sawAnyItem = false;
+  const consumedIndices = [];
 
   const mergeStyleAt = (local, patchObj) => {
     if (!patchObj || typeof patchObj !== 'object') return;
@@ -1409,7 +1517,8 @@ export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
     if (mk !== undefined && mk !== null) changedKeys.add(mk);
   };
 
-  for (const item of items) {
+  for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
+    const item = items[itemIndex];
     if (!item) continue;
     sawAnyItem = true;
     if (item.needsFull || item.forceFull || item.kind === 'structure' || item.kind === 'tag' || item.kind === 'intrinsic') {
@@ -1419,6 +1528,7 @@ export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
     if (Array.isArray(item.ops) && item.ops.length > 0) {
       needsFull = true;
       forceFullReason = forceFullReason || 'explicit-lk2-ops-in-slot-change';
+      consumedIndices.push(itemIndex);
       continue;
     }
 
@@ -1426,6 +1536,7 @@ export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
     const slot = item.slot && isPlainObject(item.slot) ? item.slot : (slotName ? slotByName.get(slotName) : null);
 
     if (slot) {
+      consumedIndices.push(itemIndex);
       const type = String(slot.type || (slot.kind === 1 ? 'text' : 'style')).toLowerCase();
       const fallbackLocal = slot.ownerNodeLocalIndex !== undefined ? slot.ownerNodeLocalIndex : (slot.targetLocalIndex !== undefined ? slot.targetLocalIndex : 0);
       const targets = Array.isArray(slot.targetLocalIndices) ? slot.targetLocalIndices
@@ -1468,6 +1579,7 @@ export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
     if (item.style || item.styles || item.props || (item.value && isPlainObject(item.value) && !item.prop && !slotName)) {
       const local = explicitLocal !== undefined ? Number(explicitLocal) : resolveTargetLocal(next, item, options);
       mergeStyleAt(local, item.style || item.styles || item.props || item.value);
+      consumedIndices.push(itemIndex);
       continue;
     }
     if (item.text !== undefined && (!slotName || slotName === 'text' || slotName === 'label')) {
@@ -1475,21 +1587,24 @@ export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
       textPatches.set(local, String(item.text));
       changedKeys.add(modelKeyAtLocal(next, local));
       nonLayoutOnly = false;
+      consumedIndices.push(itemIndex);
       continue;
     }
 
     const propName = item.prop || slotName;
-    if (propName && (isLayoutStyleProp(propName) || normalizeCssPropName(propName) === 'opacity')) {
+    if (propName && (isLayoutStyleProp(propName) || isPaintOnlyStyleProp(propName) || normalizeCssPropName(propName) === 'opacity')) {
       const local = explicitLocal !== undefined ? Number(explicitLocal) : resolveTargetLocal(next, item, options);
-      let value = item.hasExplicitValue ? item.value : readSlotValue(item, options.instance || options.handle || null, options.slotValues, undefined);
+      const value = item.hasExplicitValue ? item.value : readSlotValue(item, options.instance || options.handle || null, options.slotValues, undefined);
       mergeStyleAt(local, { [propName]: value });
       if (isLayoutStyleProp(propName)) nonLayoutOnly = false;
+      consumedIndices.push(itemIndex);
       continue;
     }
     if (propName === 'text' || propName === '#text') {
       const local = explicitLocal !== undefined ? Number(explicitLocal) : resolveTargetLocal(next, item, options);
       textPatches.set(local, String(item.value ?? ''));
       nonLayoutOnly = false;
+      consumedIndices.push(itemIndex);
       continue;
     }
   }
@@ -1526,6 +1641,7 @@ export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
     changedKeys: touchedKeys,
     ops: [],
     nonLayoutOnly: sawAnyItem && nonLayoutOnly,
+    consumedIndices,
   };
 }
 
