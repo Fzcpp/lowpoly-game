@@ -130,12 +130,14 @@ function createFakeWorld(config = {}) {
     const page = {
       listeners: {},
       initScripts: [],
+      initScriptSources: [],
       calls: [],
       on(event, handler) { (page.listeners[event] || (page.listeners[event] = [])).push(handler); },
       emit(event, arg) { for (const h of page.listeners[event] || []) h(arg); },
       async addInitScript(script) {
         const kind = classifyInitScript(String(script));
         page.initScripts.push(kind);
+        page.initScriptSources.push(String(script));
         page.calls.push({ op: 'addInitScript', kind });
       },
       async goto(url, options) {
@@ -271,6 +273,7 @@ test('M343 teeth: local dual-run executes strict ABBA with a fresh context per a
   assert.equal(report.environment.formalWindow, false);
   assert.equal(report.environment.timingMeasured, false);
   assert.equal(report.environment.chromeLockHeld, false);
+  assert.equal(report.environment.seed, 1592594996, 'default seed is the M2 formal seed in both arms');
 
   // ABBA order + fresh context per arm
   assert.equal(world.runs.length, 4);
@@ -282,12 +285,12 @@ test('M343 teeth: local dual-run executes strict ABBA with a fresh context per a
   assert.equal(world.runs[0].context.opts.viewport.width, 390);
   assert.equal(world.runs[0].context.opts.viewport.height, 844);
 
-  // init scripts: bundle only on the two opt-in passes; tap + snapshot symmetric on all four
+  // init scripts: seed + tap + snapshot symmetric on all four; bundle only on the two opt-in passes
   assert.deepEqual(world.runs.map((r) => r.page.initScripts), [
-    ['event-tap', 'snapshot'],
-    ['bundle', 'event-tap', 'snapshot'],
-    ['bundle', 'event-tap', 'snapshot'],
-    ['event-tap', 'snapshot'],
+    ['seed', 'event-tap', 'snapshot'],
+    ['seed', 'bundle', 'event-tap', 'snapshot'],
+    ['seed', 'bundle', 'event-tap', 'snapshot'],
+    ['seed', 'event-tap', 'snapshot'],
   ]);
 
   // two-arm symmetry: identical driver operation sequence (excluding init-script kinds)
@@ -372,7 +375,17 @@ test('M343 teeth: two games run ABBA independently and default games are the M2 
   assert.equal(report.p0.stats.games, 2);
   assert.deepEqual(report.p0.gameResults.map((g) => g.gameId), ['clash-royale', 'boxhead']);
   assert.equal(report.p0.stats.p0PassedGames, 2);
-  assert.deepEqual(report.p0.p0Projection.snapshot, { compared: 2, passed: 2, onlyReference: 0, onlyAdapted: 0, truncated: 0, ignoreRects: false });
+  const snapProj = report.p0.p0Projection.snapshot;
+  assert.equal(snapProj.compared, 2);
+  assert.equal(snapProj.passed, 2);
+  assert.equal(snapProj.onlyReference, null);
+  assert.equal(snapProj.onlyAdapted, null);
+  assert.equal(snapProj.onlyReferenceMeasured, false);
+  assert.equal(snapProj.onlyAdaptedMeasured, false);
+  assert.equal(snapProj.truncated, 0);
+  assert.equal(snapProj.ignoreRects, false);
+  assert.equal(report.p0.p0Projection.formalSchemaCompliant, false);
+  assert.equal(report.p0.p0Projection.pageErrors.coversAllNineGames, false);
 });
 
 // ---------------------------------------------------------------------------
@@ -484,6 +497,45 @@ test('M343 teeth: step failure, snapshot error and goto flowError fail closed bu
   assert.equal(gotoOptIn.completedArm, false);
 });
 
+test('M343 teeth: identical step failure on all four arms fails closed end-to-end', async () => {
+  const failWorld = createFakeWorld({
+    clickThrowsFor: (runInfo, sel) => (sel === '#start-battle' ? 'click timeout (all arms)' : null),
+  });
+  const report = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: failWorld.browser, gameSpecs: [tinySpec()] });
+  assert.equal(failWorld.world.runs.length, 4, 'all four arms still ran');
+  assert.equal(report.status, 'completed');
+  assert.equal(report.ok, false, 'identical click failure on all four arms must not be green');
+  const g = report.p0.gameResults[0];
+  assert.equal(g.p0Pass, false);
+  assert.equal(g.behaviorPass, false);
+  assert.deepEqual([...g.missingArms].sort(), ['native', 'nativeAgain', 'optIn', 'optInAgain']);
+  for (const arm of ['native', 'nativeAgain', 'optIn', 'optInAgain']) {
+    assert.equal(g.missingReasons[arm], 'failed-step');
+    assert.deepEqual(g.stepFailures[arm].failedSteps, ['step-1-click']);
+  }
+  assert.equal(report.p0.stats.p0PassedGames, 0);
+});
+
+test('M343 teeth: identical snapshot error on all four arms fails closed end-to-end', async () => {
+  const snapWorld = createFakeWorld({
+    snapshotThrowsFor: (runInfo, stepIndex) => (stepIndex === 2 ? 'snapshot evaluate died (all arms)' : null),
+  });
+  const report = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: snapWorld.browser, gameSpecs: [tinySpec()] });
+  assert.equal(report.ok, false, 'identical snapshot.error on all four arms must not be green');
+  const g = report.p0.gameResults[0];
+  assert.equal(g.p0Pass, false);
+  assert.equal(g.behaviorPass, false);
+  assert.equal(g.snapshotDeterministic, false);
+  assert.equal(g.snapshotMatchesNative, false);
+  assert.equal(g.snapshotMatchesNativeAgain, false);
+  for (const arm of ['native', 'nativeAgain', 'optIn', 'optInAgain']) {
+    assert.deepEqual(g.stepFailures[arm].snapshotErrorSteps, ['step-1-click']);
+    assert.equal(g.stepFailures[arm].failedSteps.includes('step-1-click'), true, 'runTrajectoryArm marks the step ok=false when its snapshot threw');
+  }
+  assert.equal(report.p0.stats.p0PassedGames, 0);
+  assert.equal(report.p0.p0Projection.snapshot.passed, 0);
+});
+
 // ---------------------------------------------------------------------------
 // Bundle injection interface: pending / invalid / buildBundle
 // ---------------------------------------------------------------------------
@@ -504,6 +556,8 @@ test('M343 teeth: missing or invalid bundle fails closed as pending-integration,
   assert.equal(report.bundleInjection.gameSourceModified, false);
   assert.match(report.bundleInjection.injectionPoint, /page\.addInitScript\(bundleScript\)/);
   assert.match(report.bundleInjection.contract, /__auditOptinReadback/);
+  assert.match(report.bundleInjection.contract, /__auditCircuitCoordinator\.snapshot\(\)/, 'contract names the real UnifiedCircuitCoordinator snapshot() shape');
+  assert.equal(report.bundleInjection.pendingIntegrationPoint.expectedGlobals.includes('__auditUnifiedCircuitCoordinator'), true);
   assert.deepEqual(report.bundleInjection.pendingIntegrationPoint.requiredReadback, ['installed', 'tierCounts', 'fallbackEventsByReason']);
   assert.deepEqual([...report.bundleInjection.pendingIntegrationPoint.requiredReadback], ['installed', 'tierCounts', 'fallbackEventsByReason']);
   assert.equal(report.slot.status, 'not-acquired');
@@ -614,6 +668,41 @@ test('M343 teeth: missing/truncated/mismatched event taps fail closed end-to-end
   const r3 = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: missingWorld.browser, gameSpecs: [tinySpec()] });
   assert.equal(r3.ok, false);
   assert.equal(r3.p0.gameResults[0].eventComparison.reason, 'missing-tap');
+
+  // installed tap with ZERO recorded events on every arm is fail-closed (no-events)
+  const emptyWorld = createFakeWorld({
+    eventTapFor: () => ({ installed: true, version: 'm2-event-tap/1', order: 0, dropped: 0, events: [], error: null }),
+  });
+  const r4 = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: emptyWorld.browser, gameSpecs: [tinySpec()] });
+  assert.equal(r4.ok, false, 'blank-page empty event logs must never produce a green P0');
+  const g4 = r4.p0.gameResults[0];
+  assert.equal(g4.p0Pass, false);
+  assert.equal(g4.behaviorPass, false);
+  assert.equal(g4.eventComparison.pass, false);
+  assert.equal(g4.eventComparison.reason, 'no-events');
+  assert.equal(g4.eventDeterminism.pass, false);
+  assert.equal(r4.p0.stats.allEventsMatched, false);
+  assert.equal(r4.p0.p0Projection.events.passed, 0);
+});
+
+test('M343 teeth: default seed is the M2 formal seed 1592594996 in both arms; explicit seed / seed:null override cleanly', async () => {
+  const { world, browser } = createFakeWorld();
+  const report = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser, gameSpecs: [tinySpec()] });
+  assert.equal(report.environment.seed, 1592594996);
+  assert.deepEqual(world.runs.map((r) => r.page.initScripts[0]), ['seed', 'seed', 'seed', 'seed']);
+  assert.equal(world.runs.every((r) => r.page.initScriptSources[0].includes('state=1592594996>>>0')), true, 'seed script uses the formal seed in every arm');
+
+  const { world: w2, browser: b2 } = createFakeWorld();
+  const r2 = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: b2, gameSpecs: [tinySpec()], seed: 42 });
+  assert.equal(r2.environment.seed, 42);
+  assert.equal(w2.runs.every((r) => r.page.initScriptSources[0].includes('state=42>>>0')), true, '--seed override applies to every arm');
+  assert.equal(r2.ok, true);
+
+  const { world: w3, browser: b3 } = createFakeWorld();
+  const r3 = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: b3, gameSpecs: [tinySpec()], seed: null });
+  assert.equal(r3.environment.seed, null);
+  assert.equal(w3.runs.every((r) => !r.page.initScripts.includes('seed')), true);
+  assert.equal(r3.ok, true);
 });
 
 // ---------------------------------------------------------------------------
@@ -877,7 +966,9 @@ test('M343 teeth: parseArgs validates flags and defaults to the preferred games 
   assert.match(DEFAULT_OUT_DIR, /[\\/]out[\\/]m343-optin-dual-run$/);
   assert.equal(defaults.ignoreRects, false);
   assert.equal(defaults.stepTimeoutMs, 20000);
+  assert.equal(defaults.seed, 1592594996, 'CLI defaults to the M2 formal seed');
   assert.equal(defaults.help, false);
+  assert.equal(parseArgs(['--seed', '7']).seed, 7, '--seed still overrides the default');
 
   const parsed = parseArgs(['--games=boxhead', '--out-dir', 'out/custom', '--ignore-rects', '--seed', '42', '--step-timeout-ms', '5000', '--chrome', 'C:/x/chrome.exe']);
   assert.deepEqual(parsed.games, ['boxhead']);

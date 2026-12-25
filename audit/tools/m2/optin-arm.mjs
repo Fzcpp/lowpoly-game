@@ -23,7 +23,9 @@
 //        installed: true, tierCounts: {...}, fallbackEventsByReason: {...}, stats?: {...}
 //      }
 //    Fallback composition (when no readback hook is exposed):
-//      globalThis.__auditOptInManager.getStats() + globalThis.__auditCircuitCoordinator.
+//      globalThis.__auditOptInManager.getStats() + globalThis.__auditCircuitCoordinator
+//      (UnifiedCircuitCoordinator shape: snapshot() / legacy getStats() /
+//      direct fallbackEventsByReason property).
 //    Missing / partial / garbled stats fail closed (`optinArmVerdict`).
 // 4. P0 result section structurally aligned with tools/m2/compare.mjs
 //    (schemaVersion `m2-dom-p0-optin/1`): per-step snapshot/geometry via the
@@ -31,16 +33,36 @@
 //    per-arm pageErrors attribution, native + opt-in determinism, install
 //    verdicts, tier evidence, and one `p0Pass` boolean per game.
 //
+// Fail-closed rules (any one of these makes behaviorPass/p0Pass false)
+// ---------------------------------------------------------------------
+//  - missing / duplicated / incomplete arm trace, flowError, 0 steps;
+//  - any step `ok === false`, missing snapshot, `snapshot.error`,
+//    `settleError` or `seekError` on ANY arm — even when all four arms fail
+//    identically (identical failure is never evidence of agreement);
+//  - event tap missing / errored / truncated (dropped > 0), OR installed but
+//    recording 0 events (`no-events`): an empty event log can never pass.
+//    There is deliberately no empty-events whitelist; a trajectory that
+//    legitimately records no events at all is not P0 event evidence;
+//  - opt-in bundle not installed / invalid tierCounts or fallbackEventsByReason;
+//  - pageErrors > 0 on any arm, or unknown because an arm is missing;
+//  - `bundleInjection` absent or `status !== 'injected'` (whole section fails;
+//    every game `p0Pass` is forced false).
+//
 // Honesty boundaries
 // ------------------
 //  - This is a behavior/event P0 dual-run section. It measures NO timing
 //    (frameMs / wallToSettled / windowValid are absent); it cannot be read as
 //    an M2 performance gate or a formal M2 gate verdict.
+//  - `p0Projection` is a PARTIAL, non-formal projection: snapshot
+//    onlyReference/onlyAdapted are not measured by whole-step snapshot
+//    comparison (null + measured=false), `snapshot.truncated` is measured
+//    from raw snapshot truncation markers (bounded, disclosure-only), and
+//    pageErrors only covers pageerror counts for the games in this run.
 //  - The opt-in arm only counts as an audit opt-in measurement when the
 //    bundle installed and the readback returned valid tierCounts AND
 //    fallbackEventsByReason. A missing install never degrades to
 //    native-vs-native self-agreement.
-//  - A missing/errored/truncated event tap fails the event comparison closed.
+//  - A missing/errored/truncated/empty event tap fails the event comparison closed.
 //  - The addEventListener tap observes listener invocations (including native
 //    activation such as `el.click()` / Playwright input); the dispatchEvent
 //    tap observes explicit JS dispatchEvent calls. Both are recorded in one
@@ -66,6 +88,8 @@ export const OPTIN_ARM_SCHEMA_VERSION = 'm2-optin-arm/1';
 export const OPTIN_P0_SCHEMA_VERSION = 'm2-dom-p0-optin/1';
 export const EVENT_TAP_VERSION = 'm2-event-tap/1';
 export const DEFAULT_MAX_EVENT_RECORDS = 20000;
+// M2 formal Math.random seed (tools/bench-baseline/page-hooks.mjs:19; M338 G2).
+export const M2_FORMAL_SEED = 1592594996;
 
 export const ARM_NATIVE = 'native';
 export const ARM_NATIVE_AGAIN = 'native-again';
@@ -550,7 +574,7 @@ export function readEventTapInPage() {
 export function randomSeedInitScriptSource(seed) {
   const numeric = Number(seed);
   if (!Number.isFinite(numeric)) throw new RangeError(`seed must be a finite number, got ${safeShow(seed)}`);
-  const seeded = (Math.trunc(numeric) >>> 0) || 1592594996;
+  const seeded = (Math.trunc(numeric) >>> 0) || M2_FORMAL_SEED;
   return `(function(){try{var state=${seeded}>>>0;Math.random=function(){state=(Math.imul(state,1664525)+1013904223)>>>0;return state/0x100000000;};}catch(e){}})();`;
 }
 
@@ -675,6 +699,8 @@ export function normalizeEventRecords(records) {
 
 // Normalize a page.evaluate(readEventTapInPage) payload (or a raw record
 // array shorthand). Missing/garbled/truncated taps are `usable: false`.
+// `usable` is structural only: an installed tap with 0 events stays usable
+// here, and compareEventTaps then fails it closed with `no-events`.
 export function normalizeEventTapReadback(raw) {
   const base = {
     installed: false,
@@ -865,7 +891,11 @@ function describeTapNormalized(tap) {
 }
 
 // Tap-level comparison: fail-closed when either arm's tap is missing, errored,
-// truncated (dropped > 0), or malformed — even if both event arrays are equal.
+// truncated (dropped > 0), malformed, or recorded ZERO events. An installed
+// tap with an empty event log is not evidence of agreement (`no-events`):
+// two empty logs (e.g. a page that never started) must never produce a green
+// event comparison. There is no implicit empty-event whitelist; a pure-waitMs
+// trajectory without any recorded event cannot pass the P0 event leg.
 export function compareEventTaps(expectedTapRaw, actualTapRaw, options = {}) {
   const expected = normalizeEventTapReadback(expectedTapRaw);
   const actual = normalizeEventTapReadback(actualTapRaw);
@@ -897,6 +927,23 @@ export function compareEventTaps(expectedTapRaw, actualTapRaw, options = {}) {
         actual: null,
         reason: `${reason}: ${which} tap unusable (${(!expected.usable ? expected : actual).problems.slice(0, 4).join('; ') || 'no detail'})`,
       }],
+    };
+  }
+  if (expected.eventCount === 0 || actual.eventCount === 0) {
+    const bothZero = expected.eventCount === 0 && actual.eventCount === 0;
+    const reason = bothZero
+      ? 'no-events: both taps are installed but recorded 0 events (an empty event log is not evidence of agreement)'
+      : `no-events: expected recorded ${expected.eventCount} event(s), actual recorded ${actual.eventCount} event(s) (an empty event log cannot pass)`;
+    return {
+      ...base,
+      pass: false,
+      reason: 'no-events',
+      matchedCount: 0,
+      totalReference: expected.eventCount,
+      totalCandidate: actual.eventCount,
+      totalMismatches: Math.max(1, Math.abs(expected.eventCount - actual.eventCount)),
+      truncated: false,
+      mismatches: [{ index: -1, expected: null, actual: null, reason }],
     };
   }
   const compared = compareEventRecords(expected.events, actual.events, options);
@@ -947,7 +994,7 @@ export function readOptinReadbackInPage() {
       }
     } else {
       const mgr = g.__auditOptInManager || g.__auditOptinManager;
-      const coord = g.__auditCircuitCoordinator || g.__auditCircuitCoordinator;
+      const coord = g.__auditCircuitCoordinator || g.__auditUnifiedCircuitCoordinator;
       if (mgr && typeof mgr.getStats === 'function') {
         const st = mgr.getStats();
         out.source = 'manager-getStats';
@@ -959,8 +1006,12 @@ export function readOptinReadbackInPage() {
         }
       }
       if (coord) {
-        if (typeof coord.getStats === 'function') {
-          const cs = coord.getStats() || {};
+        // Real UnifiedCircuitCoordinator shape: snapshot() (and the direct
+        // fallbackEventsByReason map); legacy getStats() stays supported.
+        let cs = null;
+        if (typeof coord.snapshot === 'function') cs = coord.snapshot();
+        else if (typeof coord.getStats === 'function') cs = coord.getStats();
+        if (cs && typeof cs === 'object') {
           if (!out.source) out.source = 'circuit-coordinator';
           if (cs.fallbackEventsByReason !== undefined) out.fallbackEventsByReason = cs.fallbackEventsByReason;
           if (out.tierCounts === null && cs.metrics && cs.metrics.tierCounts) out.tierCounts = cs.metrics.tierCounts;
@@ -1322,6 +1373,8 @@ export async function runTrajectoryArm(options = {}) {
           `snapshot(${rec.name})`,
         );
       } catch (err) {
+        rec.ok = false;
+        rec.error = rec.error || { message: clipMessage(err, 500) };
         rec.snapshot = { error: clipMessage(err, 300) };
         log(`snapshot FAIL ${rec.name}: ${rec.snapshot.error.slice(0, 200)}`);
       } finally {
@@ -1443,13 +1496,158 @@ function describeEventTap(tap) {
   return describeTapNormalized(normalized);
 }
 
+function traceStepsOf(trace) {
+  if (!trace || typeof trace !== 'object' || Array.isArray(trace)) return [];
+  const steps = ownProp(trace, 'steps');
+  return Array.isArray(steps) ? steps : [];
+}
+
+// Reasons a single trace step makes an arm fail closed. Identical failure on
+// every arm is still a failure: the P0 dual-run may never turn a trajectory
+// that did not actually execute (selector dead, snapshot fn missing, settle or
+// seek crashed) into a green comparison. `settleTimedOut` is deliberately NOT
+// in this list: it is the documented internal settle-wait deadline fallback
+// (recorded honestly, not an error); `settleError` IS an error.
+function stepFailureReasons(step) {
+  if (!step || typeof step !== 'object' || Array.isArray(step)) return ['step-not-object'];
+  const reasons = [];
+  if (ownProp(step, 'ok') === false) reasons.push('failed-step');
+  const snap = ownProp(step, 'snapshot');
+  if (snap === undefined || snap === null || typeof snap !== 'object' || Array.isArray(snap)) {
+    reasons.push('snapshot-missing');
+  } else {
+    const snapErr = ownProp(snap, 'error');
+    if (snapErr === READ_FAILED || (snapErr !== undefined && snapErr !== null && snapErr !== '')) reasons.push('snapshot-error');
+  }
+  const settleErr = ownProp(step, 'settleError');
+  if (settleErr === READ_FAILED || (typeof settleErr === 'string' && settleErr.trim() !== '')) reasons.push('settle-error');
+  const seekErr = ownProp(step, 'seekError');
+  if (seekErr === READ_FAILED || (typeof seekErr === 'string' && seekErr.trim() !== '')) reasons.push('seek-error');
+  return reasons;
+}
+
+function traceStepFailures(trace) {
+  const out = {
+    total: 0,
+    firstReason: null,
+    failedSteps: [],
+    snapshotErrorSteps: [],
+    snapshotMissingSteps: [],
+    settleErrorSteps: [],
+    seekErrorSteps: [],
+  };
+  if (!trace || typeof trace !== 'object' || Array.isArray(trace)) return out;
+  const steps = traceStepsOf(trace);
+  const extra = [];
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = safeGet(steps, i);
+    const nameRaw = ownProp(step, 'name');
+    const name = typeof nameRaw === 'string' && nameRaw ? nameRaw : `#${i}`;
+    const reasons = stepFailureReasons(step);
+    if (reasons.length === 0) continue;
+    out.total += reasons.length;
+    for (const reason of reasons) {
+      if (reason === 'failed-step') out.failedSteps.push(name);
+      else if (reason === 'snapshot-error') out.snapshotErrorSteps.push(name);
+      else if (reason === 'snapshot-missing') out.snapshotMissingSteps.push(name);
+      else if (reason === 'settle-error') out.settleErrorSteps.push(name);
+      else if (reason === 'seek-error') out.seekErrorSteps.push(name);
+      else extra.push(`${name}:${reason}`);
+    }
+  }
+  if (out.total > 0) {
+    out.firstReason = out.failedSteps.length ? 'failed-step'
+      : out.snapshotErrorSteps.length ? 'snapshot-error'
+      : out.snapshotMissingSteps.length ? 'snapshot-missing'
+      : out.settleErrorSteps.length ? 'settle-error'
+      : out.seekErrorSteps.length ? 'seek-error'
+      : 'step-not-object';
+  }
+  if (extra.length) out.otherReasons = extra;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Raw snapshot truncation measurement (snapshot.mjs bounds: maxChildren=24,
+// maxDepth=7, maxTextLen=400; normalizeNode drops childCountTruncated, so we
+// measure the raw traces directly for honest projection disclosure).
+// ---------------------------------------------------------------------------
+
+const SNAPSHOT_TEXT_CLIP_LIMIT = 400;
+
+function scanSnapshotTruncation(node, acc, depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 256) return;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) scanSnapshotTruncation(safeGet(node, i), acc, depth + 1);
+    return;
+  }
+  const truncatedCount = ownProp(node, 'childCountTruncated');
+  if (truncatedCount === READ_FAILED || (typeof truncatedCount === 'number' && Number.isFinite(truncatedCount) && truncatedCount > 0)) {
+    acc.childCountTruncated += 1;
+    if (typeof truncatedCount === 'number' && truncatedCount > acc.maxTruncatedChildren) acc.maxTruncatedChildren = truncatedCount;
+  }
+  const nodeType = ownProp(node, 'node');
+  if (nodeType === 'text') {
+    const text = ownProp(node, 'text');
+    if (typeof text === 'string' && text.length >= SNAPSHOT_TEXT_CLIP_LIMIT) acc.textAtLimit += 1;
+  }
+  const children = ownProp(node, 'children');
+  if (Array.isArray(children)) {
+    for (let i = 0; i < children.length; i += 1) scanSnapshotTruncation(safeGet(children, i), acc, depth + 1);
+  } else if (nodeType === 'element') {
+    const childCount = ownProp(node, 'childCount');
+    if (childCount === READ_FAILED || (typeof childCount === 'number' && Number.isFinite(childCount) && childCount > 0)) acc.depthCut += 1;
+  }
+}
+
+function traceSnapshotTruncation(trace) {
+  const out = {
+    measured: false,
+    childCountTruncated: 0,
+    depthCut: 0,
+    textAtLimit: 0,
+    maxTruncatedChildren: 0,
+    truncated: false,
+    steps: [],
+  };
+  if (!trace || typeof trace !== 'object' || Array.isArray(trace)) return out;
+  out.measured = true;
+  const steps = traceStepsOf(trace);
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = safeGet(steps, i);
+    const snap = ownProp(step, 'snapshot');
+    if (!snap || typeof snap !== 'object' || Array.isArray(snap)) continue;
+    const before = out.childCountTruncated + out.depthCut + out.textAtLimit;
+    scanSnapshotTruncation(ownProp(snap, 'root'), out);
+    if (out.childCountTruncated + out.depthCut + out.textAtLimit > before) {
+      const nameRaw = ownProp(step, 'name');
+      out.steps.push(typeof nameRaw === 'string' && nameRaw ? nameRaw : `#${i}`);
+    }
+  }
+  out.truncated = out.childCountTruncated > 0 || out.depthCut > 0 || out.textAtLimit > 0;
+  return out;
+}
+
+function truncationSummary(traces) {
+  const arms = {};
+  for (const [key, trace] of Object.entries(traces)) arms[key] = traceSnapshotTruncation(trace);
+  return {
+    arms,
+    anyTruncated: Object.values(arms).some((a) => a.truncated === true),
+    unmeasured: Object.values(arms).some((a) => a.measured !== true),
+  };
+}
+
 function armIncompleteReason(trace) {
   if (!trace || typeof trace !== 'object' || Array.isArray(trace)) return 'missing-trace';
   const flow = ownProp(trace, 'flowError');
-  if (flow !== undefined && flow !== null && flow !== '' && flow !== READ_FAILED) return 'flow-error';
+  if (flow === READ_FAILED) return 'flow-error';
+  if (flow !== undefined && flow !== null && flow !== '') return 'flow-error';
   const steps = ownProp(trace, 'steps');
   if (!Array.isArray(steps) || steps.length === 0) return 'no-steps';
   if (ownProp(trace, 'completedArm') === false) return 'incomplete-arm';
+  const failures = traceStepFailures(trace);
+  if (failures.total > 0) return failures.firstReason;
   return null;
 }
 
@@ -1526,6 +1724,13 @@ function missingGameResult({ gameId, regions, native, nativeAgain, optIn, optInA
     pageErrors: { native: countOrNull(native), nativeAgain: countOrNull(nativeAgain), optIn: countOrNull(optIn), optInAgain: countOrNull(optInAgain) },
     consoleErrors: { native: consoleOrNull(native), nativeAgain: consoleOrNull(nativeAgain), optIn: consoleOrNull(optIn), optInAgain: consoleOrNull(optInAgain) },
     flowErrors: { native: flowOf(native), nativeAgain: flowOf(nativeAgain), optIn: flowOf(optIn), optInAgain: flowOf(optInAgain) },
+    stepFailures: {
+      native: traceStepFailures(native),
+      nativeAgain: traceStepFailures(nativeAgain),
+      optIn: traceStepFailures(optIn),
+      optInAgain: traceStepFailures(optInAgain),
+    },
+    snapshotTruncation: truncationSummary({ native, nativeAgain, optIn, optInAgain }),
     optInInstall: verdictOptIn,
     optInInstallAgain: verdictOptInAgain,
     optInStats: null,
@@ -1548,7 +1753,9 @@ function missingGameResult({ gameId, regions, native, nativeAgain, optIn, optInA
 }
 
 // Compare one game's four ABBA arm traces. All flags fail closed on missing
-// traces/steps, flowError, failed opt-in install, bad/unusable event taps,
+// traces/steps, flowError, ANY step failure on ANY arm (ok=false, missing
+// snapshot, snapshot.error, settleError, seekError — even if all four arms
+// failed identically), failed opt-in install, bad/unusable/empty event taps,
 // or pageErrors (pageErrorsZero is part of p0Pass).
 export function compareOptInGame(options = {}) {
   const opts = isObjectRecord(options) ? options : {};
@@ -1606,10 +1813,23 @@ export function compareOptInGame(options = {}) {
     && eventAgreement.pass && missingReasons.native === null && missingReasons.optIn === null;
   const optInMatchesNativeAgain = agreementAgain.matched && flowAgreeingAgain && verdictOptInAgain.ok === true
     && eventAgreementAgain.pass && missingReasons.native === null && missingReasons.optInAgain === null;
-  const behaviorPass = nativeDeterministic && optInDeterministic && optInMatchesNative && optInMatchesNativeAgain && !anyMissing;
-  const snapshotDeterministic = determinism.matched && optInDeterminism.matched;
-  const snapshotMatchesNative = agreement.matched;
-  const snapshotMatchesNativeAgain = agreementAgain.matched;
+  const failures = {
+    native: traceStepFailures(native),
+    nativeAgain: traceStepFailures(nativeAgain),
+    optIn: traceStepFailures(optIn),
+    optInAgain: traceStepFailures(optInAgain),
+  };
+  const nativeArmsClean = failures.native.total === 0 && failures.nativeAgain.total === 0;
+  const optInArmsClean = failures.optIn.total === 0 && failures.optInAgain.total === 0;
+  const anyStepFailures = Object.values(failures).some((f) => f.total > 0);
+  const behaviorPass = nativeDeterministic && optInDeterministic && optInMatchesNative && optInMatchesNativeAgain
+    && !anyMissing && !anyStepFailures;
+  // Snapshot flags require clean arms: a failed/missing/snapshot.error step on
+  // either compared arm means the snapshot comparison is NOT valid evidence.
+  const snapshotDeterministic = determinism.matched && optInDeterminism.matched && nativeArmsClean && optInArmsClean;
+  const snapshotMatchesNative = agreement.matched && failures.native.total === 0 && failures.optIn.total === 0;
+  const snapshotMatchesNativeAgain = agreementAgain.matched && failures.native.total === 0 && failures.optInAgain.total === 0;
+  const snapshotTruncation = truncationSummary({ native, nativeAgain, optIn, optInAgain });
   const pageErrors = {
     native: pageErrorCount(native),
     nativeAgain: pageErrorCount(nativeAgain),
@@ -1668,6 +1888,8 @@ export function compareOptInGame(options = {}) {
       optInAgain: consoleErrorCount(optInAgain),
     },
     flowErrors: { native: nFlow, nativeAgain: naFlow, optIn: oFlow, optInAgain: oaFlow },
+    stepFailures: failures,
+    snapshotTruncation,
     optInInstall: verdictOptIn,
     optInInstallAgain: verdictOptInAgain,
     optInStats: verdictOptIn.ok && verdictOptIn.installStatus === 'installed'
@@ -1773,6 +1995,18 @@ export function buildOptInP0Section(input = {}) {
     }
     byKey.set(key, trace);
   }
+  const bundleInjectionRaw = ownProp(spec, 'bundleInjection');
+  const bundleInjection = bundleInjectionRaw !== undefined && isObjectRecord(bundleInjectionRaw)
+    ? snapshotData(bundleInjectionRaw)
+    : null;
+  // Fail-closed: the audit bundle must be EXPLICITLY reported as injected.
+  // A missing bundleInjection (or any other status) fails the whole section
+  // and forces every game's p0Pass false — there is no per-game green when
+  // the opt-in arm was not actually injected.
+  const bundleOk = bundleInjection !== null && bundleInjection.status === 'injected';
+  const bundleGateReason = bundleOk ? null : (bundleInjection === null
+    ? 'bundleInjection missing (must be { status: "injected" })'
+    : `bundleInjection status=${String(bundleInjection.status)} (must be "injected")`);
   const gameResults = [];
   for (const gameId of games) {
     const native = byKey.get(`${gameId}::${ARM_NATIVE}`);
@@ -1790,27 +2024,23 @@ export function buildOptInP0Section(input = {}) {
       liveProbeFields: effectiveLiveFields,
       ignoredDomRegions: regions,
     });
+    const patch = {};
     const duplicatedForGame = duplicateTraceKeys.filter((key) => key.startsWith(`${gameId}::`));
     if (duplicatedForGame.length) {
-      const patched = {
-        ...result,
-        p0Pass: false,
-        behaviorPass: false,
-        duplicateArms: duplicatedForGame.map((key) => key.slice(gameId.length + 2)),
-        duplicateTraceError: `duplicate trace keys: ${duplicatedForGame.join(', ')}`,
-      };
-      gameResults.push(deepFreeze(snapshotData(patched)));
-    } else {
-      gameResults.push(result);
+      patch.p0Pass = false;
+      patch.behaviorPass = false;
+      patch.duplicateArms = duplicatedForGame.map((key) => key.slice(gameId.length + 2));
+      patch.duplicateTraceError = `duplicate trace keys: ${duplicatedForGame.join(', ')}`;
     }
+    if (!bundleOk) {
+      patch.p0Pass = false;
+      patch.bundleInjected = false;
+      patch.bundleInjectionGate = bundleGateReason;
+    }
+    gameResults.push(Object.keys(patch).length ? deepFreeze(snapshotData({ ...result, ...patch })) : result);
   }
   const totalSteps = gameResults.reduce((acc, g) => acc + (g.summaries?.native?.steps || 0), 0);
   const pageErrorSummary = summarizeOptInPageErrors(gameResults);
-  const bundleInjectionRaw = ownProp(spec, 'bundleInjection');
-  const bundleInjection = bundleInjectionRaw !== undefined && isObjectRecord(bundleInjectionRaw)
-    ? snapshotData(bundleInjectionRaw)
-    : null;
-  const bundleOk = bundleInjection === null || bundleInjection.status === 'injected';
   const stats = {
     games: gameResults.length,
     totalSteps,
@@ -1823,6 +2053,8 @@ export function buildOptInP0Section(input = {}) {
     optInDeterministicEventGames: gameResults.filter((g) => g.eventDeterminism?.pass === true).length,
     eventMatchedGames: gameResults.filter((g) => g.eventComparison?.pass === true).length,
     behaviorPassedGames: gameResults.filter((g) => g.behaviorPass === true).length,
+    stepFailureGames: gameResults.filter((g) => g.stepFailures && Object.values(g.stepFailures).some((f) => f && f.total > 0)).length,
+    snapshotTruncatedGames: gameResults.filter((g) => g.snapshotTruncation?.anyTruncated === true).length,
     pageErrorsZeroGames: gameResults.filter((g) => g.pageErrorsZero === true).length,
     p0PassedGames: gameResults.filter((g) => g.p0Pass === true).length,
     optInPageErrorsTotal: gameResults.reduce((acc, g) => acc + (g.pageErrors?.optIn || 0) + (g.pageErrors?.optInAgain || 0), 0),
@@ -1835,22 +2067,59 @@ export function buildOptInP0Section(input = {}) {
     allEventsMatched: gameResults.length > 0 && gameResults.every((g) => g.eventComparison?.pass === true && g.eventDeterminism?.pass === true),
     allBehaviorPassed: gameResults.length > 0 && gameResults.every((g) => g.behaviorPass === true),
     allP0Passed: gameResults.length > 0 && gameResults.every((g) => g.p0Pass === true),
+    bundleInjected: bundleOk,
     ignoredDomRegionsGames: Object.keys(ignoredRegions).length,
     duplicateTraceKeys: duplicateTraceKeys.slice(),
   };
   const snapshotCompared = gameResults.length;
-  const snapshotPassed = gameResults.filter((g) => g.snapshotMatchesNative === true && g.snapshotMatchesNativeAgain === true && g.snapshotDeterministic === true).length;
+  const projectionEvidenceOk = bundleOk && duplicateTraceKeys.length === 0;
+  const snapshotPassed = projectionEvidenceOk
+    ? gameResults.filter((g) => g.snapshotMatchesNative === true && g.snapshotMatchesNativeAgain === true && g.snapshotDeterministic === true).length
+    : 0;
   const eventsCompared = gameResults.length;
-  const eventsPassed = gameResults.filter((g) => g.eventComparison?.pass === true && g.eventComparisonAgain?.pass === true && g.eventDeterminism?.pass === true).length;
+  const eventsPassed = projectionEvidenceOk
+    ? gameResults.filter((g) => g.eventComparison?.pass === true && g.eventComparisonAgain?.pass === true && g.eventDeterminism?.pass === true).length
+    : 0;
   const eventsTruncated = gameResults.filter((g) => g.eventComparison?.truncated === true || g.eventComparisonAgain?.truncated === true).length;
+  const snapshotTruncationDetail = gameResults.map((g) => {
+    const arms = g.snapshotTruncation?.arms || {};
+    const pick = (key) => {
+      const a = arms[key] || {};
+      return {
+        measured: a.measured === true,
+        childCountTruncated: a.childCountTruncated || 0,
+        depthCut: a.depthCut || 0,
+        textAtLimit: a.textAtLimit || 0,
+        maxTruncatedChildren: a.maxTruncatedChildren || 0,
+        truncated: a.truncated === true,
+      };
+    };
+    return {
+      gameId: g.gameId,
+      anyTruncated: g.snapshotTruncation?.anyTruncated === true,
+      unmeasured: g.snapshotTruncation?.unmeasured === true,
+      arms: { native: pick('native'), nativeAgain: pick('nativeAgain'), optIn: pick('optIn'), optInAgain: pick('optInAgain') },
+    };
+  });
+  const snapshotTruncatedGames = snapshotTruncationDetail.filter((d) => d.anyTruncated).map((d) => d.gameId);
+  const snapshotTruncationUnmeasuredGames = snapshotTruncationDetail.filter((d) => d.unmeasured).map((d) => d.gameId);
   const p0Projection = {
+    formalSchemaCompliant: false,
+    partialProjection: true,
+    evidenceGateOk: projectionEvidenceOk,
+    note: 'M343 局部投影（非正式 M2 schema 全量；formalSchemaCompliant=false）：p0.snapshot.onlyReference/onlyAdapted 在整步快照对拍口径下未测量（null + onlyReferenceMeasured/onlyAdaptedMeasured=false，不冒充 0）；p0.snapshot.truncated 从原始 trace 实测（childCountTruncated>maxChildren=24 / 深度截断 childCount>0 且无 children / 文本达到 400 上限），是有界快照的披露值，不单独作为本参考节 p0Pass 的否决项（正式 evaluator 的 truncated===0 条件须由正式 producer 重新实测）；p0.pageErrors 只测本次 games 的 pageerror 计数，nonFavicon404/unhandledRejections/whiteScreens/crashes 未测量（null），不是九款全量巡检；bundleInjection 非显式 injected 或存在重复 trace 键时 evidenceGateOk=false，snapshot.passed/events.passed 记 0。',
     games: games.slice(),
     snapshot: {
       compared: snapshotCompared,
       passed: snapshotPassed,
-      onlyReference: 0,
-      onlyAdapted: 0,
-      truncated: 0,
+      onlyReference: null,
+      onlyAdapted: null,
+      onlyReferenceMeasured: false,
+      onlyAdaptedMeasured: false,
+      truncated: snapshotTruncatedGames.length,
+      truncatedGames: snapshotTruncatedGames.slice(),
+      unmeasuredGames: snapshotTruncationUnmeasuredGames.slice(),
+      truncationDetail: snapshotTruncationDetail,
       ignoreRects,
     },
     events: {
@@ -1863,9 +2132,16 @@ export function buildOptInP0Section(input = {}) {
         gameId: p.gameId,
         measured: !p.missing,
         pageErrors: p.total,
+        nonFavicon404: null,
+        unhandledRejections: null,
+        whiteScreens: null,
+        crashes: null,
       })),
       pageErrorsTotal: pageErrorSummary.totalPageErrors,
       missingGames: pageErrorSummary.missingGames.slice(),
+      gamesCovered: games.slice(),
+      coversAllNineGames: false,
+      unmeasuredFields: ['nonFavicon404', 'unhandledRejections', 'whiteScreens', 'crashes'],
     },
   };
   const generatedAtRaw = ownProp(spec, 'generatedAt');
@@ -1874,7 +2150,7 @@ export function buildOptInP0Section(input = {}) {
     schemaVersion: OPTIN_P0_SCHEMA_VERSION,
     mission: 'M343',
     generatedAt: typeof generatedAtRaw === 'string' && generatedAtRaw ? generatedAtRaw : new Date().toISOString(),
-    graphNote: '同源码、同一 M310 声明式交互轨迹在原生 Chromium DOM（Oracle）与 audit opt-in 实验臂（原版页面 + 审计 bundle addInitScript 注入，不改游戏源码）双跑；ABBA 顺序（native→opt-in→opt-in-again→native-again），每臂独立 fresh context；对拍项为每步状态快照（strict 几何零容差，ignoreRects=false 默认）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序，dispatchEvent+监听器 tap 双臂对称安装）、native 与 opt-in 双确定性自证、opt-in 安装与 tierCounts/fallbackEventsByReason 回读、pageErrors 逐臂归因。非计时窗：不测 frameMs/wallToSettled，不构成 M2 性能硬门或正式门结论；formal gate 评估由 schema/evaluator 另行负责。',
+    graphNote: '同源码、同一 M310 声明式交互轨迹在原生 Chromium DOM（Oracle）与 audit opt-in 实验臂（原版页面 + 审计 bundle addInitScript 注入，不改游戏源码）双跑；ABBA 顺序（native→opt-in→opt-in-again→native-again），每臂独立 fresh context；对拍项为每步状态快照（strict 几何零容差，ignoreRects=false 默认）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序，dispatchEvent+监听器 tap 双臂对称安装，已安装但 0 条事件按 no-events fail-closed）、native 与 opt-in 双确定性自证、opt-in 安装与 tierCounts/fallbackEventsByReason 回读、pageErrors 逐臂归因。任一步骤 ok=false、快照缺失/snapshot.error、settleError 或 seekError（即使四臂同错同败）、事件 tap 缺失/截断/0 事件、bundleInjection 非显式 status="injected"、任一臂 pageErrors>0 均使 p0Pass/ok=false。非计时窗：不测 frameMs/wallToSettled，不构成 M2 性能硬门或正式门结论；formal gate 评估由 schema/evaluator 另行负责；p0Projection 为局部、非正式投影（onlyReference/onlyAdapted 未测量为 null，pageErrors 仅 pageerror 计数且只覆盖本次 games）。',
     ignoreRects,
     ignoreLiveFields: !!(effectiveLiveFields && Object.keys(effectiveLiveFields).length),
     liveFieldNames: liveFieldNames(effectiveLiveFields),
@@ -1882,6 +2158,8 @@ export function buildOptInP0Section(input = {}) {
     ignoredDomRegionNames: Object.keys(ignoredRegions).flatMap((id) => ignoredRegions[id].map((r) => `${id} ${r.selector}`)),
     pageErrorSummary,
     bundleInjection,
+    bundleInjectionOk: bundleOk,
+    bundleInjectionGate: bundleGateReason,
     environment: isObjectRecord(environmentRaw) ? snapshotData(environmentRaw) : {},
     p0Projection,
     stats,
@@ -1924,7 +2202,9 @@ export function renderOptInMarkdownReport(report) {
     ? `- 已知随机 DOM 区域局部忽略（按游戏显式声明；只忽略所列节点的子子树且不纳入比对，节点本身/其余 DOM/probes 照常比对）：${regionNames.join('、')}`
     : '- 已知随机 DOM 区域局部忽略：无');
   if (r.bundleInjection) {
-    lines.push(`- 审计 bundle 注入：status=${mdCell(r.bundleInjection.status)}${r.bundleInjection.sha256 ? ` sha256=${mdCell(r.bundleInjection.sha256)}` : ''}${r.bundleInjection.bytes ? ` bytes=${r.bundleInjection.bytes}` : ''}`);
+    lines.push(`- 审计 bundle 注入：status=${mdCell(r.bundleInjection.status)}${r.bundleInjection.sha256 ? ` sha256=${mdCell(r.bundleInjection.sha256)}` : ''}${r.bundleInjection.bytes ? ` bytes=${r.bundleInjection.bytes}` : ''}${r.bundleInjection.status === 'injected' ? '' : '（非 injected → fail-closed，全部游戏 P0 未通过）'}`);
+  } else {
+    lines.push('- 审计 bundle 注入：bundleInjection 未提供（必须显式 status="injected"，缺省 fail-closed，全部游戏 P0 未通过）');
   }
   lines.push(`- 说明：${r.graphNote}`);
   lines.push(`- 环境：${mdCell(JSON.stringify(r.environment))}`);
@@ -1945,12 +2225,32 @@ export function renderOptInMarkdownReport(report) {
   lines.push(`- opt-in 安装（tierCounts + fallbackEventsByReason 回读有效）：**${stats.allOptInInstalled ? '是' : '否'}**（${stats.optInInstalledBothGames}/${stats.games} 款；未安装/统计无效的臂不计一致）`);
   lines.push(`- 事件序列一致：**${stats.allEventsMatched ? '是' : '否'}**（${stats.eventMatchedGames}/${stats.games} 款）`);
   lines.push(`- opt-in 臂 pageErrors 合计：${stats.optInPageErrorsTotal}；全部臂 pageErrors 合计：${stats.totalPageErrors ?? '-'}（pageerror=0 巡检：${stats.allPageErrorsZero ? '是（全部游戏全臂 0）' : '否（见各游戏行）'}）`);
+  lines.push(`- 步骤/快照失败：任一臂出现 ok=false / 快照缺失 / snapshot.error / settleError / seekError 即判 P0 未通过（即使四臂同错同败）；本次含步骤失败的游戏数：${stats.stepFailureGames ?? 0}/${stats.games}；含快照截断披露的游戏数：${stats.snapshotTruncatedGames ?? 0}/${stats.games}`);
+  const proj = r.p0Projection;
+  if (proj && proj.snapshot) {
+    lines.push(`- P0 局部投影（非正式 schema 全量）：snapshot compared=${proj.snapshot.compared} passed=${proj.snapshot.passed} truncated=${proj.snapshot.truncated}（onlyReference/onlyAdapted 未测量=null）；events compared=${proj.events?.compared ?? '-'} passed=${proj.events?.passed ?? '-'} truncated=${proj.events?.truncated ?? '-'}；pageErrors 仅 pageerror 计数、仅覆盖本次 games（${(proj.pageErrors?.gamesCovered || []).join(', ')}）`);
+  }
   lines.push('');
   for (const g of r.gameResults || []) {
     lines.push(`## ${mdCell(g.gameId)}`);
     lines.push('');
     if (g.error) lines.push(`- 错误：${mdCell(g.error)}`);
     if (g.duplicateTraceError) lines.push(`- 重复 trace 键：${mdCell(g.duplicateTraceError)}`);
+    if (g.bundleInjected === false) lines.push(`- bundle 注入门：未通过（${mdCell(g.bundleInjectionGate || 'bundleInjection 非 injected')}）→ p0Pass=false`);
+    const stepFailureParts = [];
+    const sf = g.stepFailures || {};
+    for (const [key, label] of [['native', 'native'], ['nativeAgain', 'native-again'], ['optIn', 'opt-in'], ['optInAgain', 'opt-in-again']]) {
+      const f = sf[key];
+      if (!f || f.total === 0) continue;
+      const bits = [];
+      if (f.failedSteps?.length) bits.push(`ok=false: ${f.failedSteps.join(', ')}`);
+      if (f.snapshotErrorSteps?.length) bits.push(`snapshot.error: ${f.snapshotErrorSteps.join(', ')}`);
+      if (f.snapshotMissingSteps?.length) bits.push(`快照缺失: ${f.snapshotMissingSteps.join(', ')}`);
+      if (f.settleErrorSteps?.length) bits.push(`settleError: ${f.settleErrorSteps.join(', ')}`);
+      if (f.seekErrorSteps?.length) bits.push(`seekError: ${f.seekErrorSteps.join(', ')}`);
+      if (bits.length) stepFailureParts.push(`${label}（${bits.join('；')}）`);
+    }
+    if (stepFailureParts.length) lines.push(`- 步骤/快照失败归因（任一臂失败即 P0 未通过）：${mdCell(stepFailureParts.join(' | '))}`);
     const failed = g.failedSteps || {};
     const failedParts = [
       failed.native?.length ? `native: ${failed.native.join(', ')}` : '',
@@ -1961,8 +2261,11 @@ export function renderOptInMarkdownReport(report) {
     const flowFailed = Object.entries(g.flowErrors || {}).filter(([, v]) => v).map(([k]) => k);
     if (failedParts.length) lines.push(`- 失败步骤（ok=false）：${mdCell(failedParts.join('；'))}`);
     else if (flowFailed.length) lines.push(`- 崩溃占位：flowError: ${flowFailed.join(', ')}`);
-    else if (g.missingArms?.length) lines.push(`- 缺失/不完整臂：${g.missingArms.join(', ')}`);
-    else if (!g.error) lines.push('- 失败步骤：无（全臂 ok=true）。');
+    if (g.missingArms?.length) {
+      const reasons = g.missingReasons || {};
+      lines.push(`- 缺失/不完整臂：${g.missingArms.map((k) => `${k}(${reasons[k] || 'incomplete'})`).join(', ')}`);
+    }
+    if (!failedParts.length && !flowFailed.length && !g.missingArms?.length && !g.error) lines.push('- 失败步骤：无（全臂 ok=true）。');
     lines.push(`- pageErrors：native=${g.pageErrors?.native ?? '-'}，native-again=${g.pageErrors?.nativeAgain ?? '-'}，opt-in=${g.pageErrors?.optIn ?? '-'}，opt-in-again=${g.pageErrors?.optInAgain ?? '-'}`);
     if (g.flowErrors?.native) lines.push(`- native flowError：${mdCell(g.flowErrors.native)}`);
     if (g.flowErrors?.optIn) lines.push(`- opt-in flowError：${mdCell(g.flowErrors.optIn)}`);
@@ -1985,7 +2288,7 @@ export function renderOptInMarkdownReport(report) {
     renderFirstDiff(lines, '首个 opt-in 分歧步骤', g.firstDivergentStep);
     lines.push('');
   }
-  lines.push('> 证据分层：本报告为本地 Chrome 可注入驱动的 opt-in 实验臂双跑 P0 参考节（非正式计时窗，不测 frameMs/wallToSettled，不作 M2 性能硬门/正式门结论）。比较项为每步可观察状态（屏幕可见性、计数、文本、dataset/属性、checked/disabled、几何；ignoreRects=true 时几何不纳入；ignoreLiveFields=true 时按游戏声明的墙钟计时文本字段移入 trace 的 live 区，不纳入比对）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序；dispatchEvent 显式派发 + addEventListener 监听器调用，双臂对称安装）、native 与 opt-in 双确定性自证、opt-in 安装回读（tierCounts 与 fallbackEventsByReason 均须为真实有效非负整数计数，缺失即 fail-closed）与 pageErrors 逐臂归因；任何 trace 缺失、臂未完成、事件 tap 缺失/截断、bundle 未注入或 pageErrors>0 均判未通过。');
+  lines.push('> 证据分层：本报告为本地 Chrome 可注入驱动的 opt-in 实验臂双跑 P0 参考节（非正式计时窗，不测 frameMs/wallToSettled，不作 M2 性能硬门/正式门结论）。比较项为每步可观察状态（屏幕可见性、计数、文本、dataset/属性、checked/disabled、几何；ignoreRects=true 时几何不纳入；ignoreLiveFields=true 时按游戏声明的墙钟计时文本字段移入 trace 的 live 区，不纳入比对）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序；dispatchEvent 显式派发 + addEventListener 监听器调用，双臂对称安装）、native 与 opt-in 双确定性自证、opt-in 安装回读（tierCounts 与 fallbackEventsByReason 均须为真实有效非负整数计数，缺失即 fail-closed）与 pageErrors 逐臂归因；任何 trace 缺失、臂未完成、任一步骤 ok=false、快照缺失或 snapshot.error、settleError/seekError、事件 tap 缺失/截断/0 事件（no-events）、bundleInjection 非显式 status="injected" 或 pageErrors>0 均判未通过。p0Projection 为局部非正式投影：snapshot.onlyReference/onlyAdapted 未测量（null）；snapshot.truncated 从原始快照实测披露；pageErrors 仅 pageerror 计数且只覆盖本次 games（nonFavicon404/unhandledRejections/whiteScreens/crashes 未测量）。');
   lines.push('');
   return lines.join('\n');
 }

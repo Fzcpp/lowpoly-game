@@ -28,11 +28,16 @@
 //         installed: true, tierCounts: {...}, fallbackEventsByReason: {...}, stats?: {...}
 //       }
 //     (or globalThis.__auditOptInManager.getStats() +
-//      globalThis.__auditCircuitCoordinator); failures must set
+//      globalThis.__auditCircuitCoordinator.snapshot()/getStats() /
+//      fallbackEventsByReason); failures must set
 //      globalThis.__auditOptinInstallError;
 //   - without a bundle the run returns status 'pending-integration', ok=false,
 //     records the injection point, writes the out/ report and NEVER launches
 //     a browser (CLI exit code 2).
+//
+// Determinism: Math.random is seeded in BOTH arms with the M2 formal seed
+// 1592594996 (tools/bench-baseline/page-hooks.mjs:19) unless `--seed <n>`
+// overrides it; `seed: null` explicitly disables seeding (both arms alike).
 //
 // Resource discipline (audit AGENTS.md §5)
 // ----------------------------------------
@@ -45,10 +50,12 @@
 // the slot lease (slot.status='skipped-injected-driver') unless `slot` is
 // explicitly configured.
 //
-// Output discipline: reports go to out/ (default out/m343-optin-dual-run),
-// NEVER to reports/ (resolveOutDir refuses any path under audit/reports, with
-// realpath + Windows case-fold). No frameMs / wallToSettled is measured; the
-// report is a behavior/event P0 section, not a formal timing window.
+// Output discipline: reports default to out/ (out/m343-optin-dual-run) and
+// NEVER go to reports/ (resolveOutDir refuses any path under audit/reports,
+// with realpath + Windows case-fold). An explicit non-reports `--out-dir`
+// (e.g. a temp dir used by tests) is allowed by resolveOutDir but is never
+// formal evidence. No frameMs / wallToSettled is measured; the report is a
+// behavior/event P0 section, not a formal timing window.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -74,6 +81,7 @@ import {
   OPTIN_DUAL_ARMS,
   EVENT_TAP_VERSION,
   DEFAULT_MAX_EVENT_RECORDS,
+  M2_FORMAL_SEED,
   armProfile,
   runTrajectoryArm,
   buildOptInP0Section,
@@ -122,9 +130,9 @@ export const PENDING_BUNDLE_INJECTION = Object.freeze({
   status: 'pending-integration',
   ok: false,
   injectionPoint: 'page.addInitScript(bundleScript) at document-start, registered before the event tap and BEFORE any game script — opt-in passes only; native passes never receive the bundle',
-  contract: 'bundleScript must be a self-contained JS string that installs the audit opt-in experiment arm on the unmodified original game page (no game source edits) and exposes globalThis.__auditOptinReadback() -> { installed: true, tierCounts: {...}, fallbackEventsByReason: {...}, stats?: {...} } (fallback: globalThis.__auditOptInManager.getStats() + globalThis.__auditCircuitCoordinator); install failures must set globalThis.__auditOptinInstallError',
+  contract: 'bundleScript must be a self-contained JS string that installs the audit opt-in experiment arm on the unmodified original game page (no game source edits) and exposes globalThis.__auditOptinReadback() -> { installed: true, tierCounts: {...}, fallbackEventsByReason: {...}, stats?: {...} } (fallback: globalThis.__auditOptInManager.getStats() + globalThis.__auditCircuitCoordinator.snapshot()/getStats() or its fallbackEventsByReason map); install failures must set globalThis.__auditOptinInstallError',
   requiredReadback: Object.freeze(['installed', 'tierCounts', 'fallbackEventsByReason']),
-  expectedGlobals: Object.freeze(['__auditOptinReadback', '__auditOptInManager', '__auditCircuitCoordinator', '__auditOptinInstallError']),
+  expectedGlobals: Object.freeze(['__auditOptinReadback', '__auditOptInManager', '__auditCircuitCoordinator', '__auditUnifiedCircuitCoordinator', '__auditOptinInstallError']),
   sourceModules: Object.freeze([
     'src/opt-in/config.mjs',
     'src/opt-in/manager.mjs',
@@ -324,7 +332,8 @@ function resolveGameSpecs(opts, games) {
 }
 
 // ---------------------------------------------------------------------------
-// Out-dir guard: out/ only, never reports/
+// Out-dir guard: never reports/ (out/ is the default; explicit non-reports
+// temp dirs are allowed for tests/smoke but are never formal evidence)
 // ---------------------------------------------------------------------------
 
 function realpathForGuard(p) {
@@ -837,12 +846,15 @@ export async function runLocalDualRun(options = {}) {
   const games = normalizeGameIds(ownProp(opts, 'games'), DEFAULT_GAMES);
   const outDirRaw = ownProp(opts, 'outDir');
   const outDir = outDirRaw ? resolveOutDir(outDirRaw) : null;
+  const seedRaw = ownProp(opts, 'seed');
+  const effectiveSeed = seedRaw === undefined ? M2_FORMAL_SEED : seedRaw;
   const baseEnv = {
     runner: 'tools/m2/local-dual-run.mjs (M343)',
     nodeVersion: process.version,
     platform: `${process.platform}-${process.arch}`,
     abbaOrder: OPTIN_DUAL_ARMS.slice(),
     freshContextPerArm: true,
+    seed: effectiveSeed,
     formalWindow: false,
     timingMeasured: false,
     chromeLockHeld: false,
@@ -970,7 +982,7 @@ export async function runLocalDualRun(options = {}) {
       stepTimeoutMs: ownProp(opts, 'stepTimeoutMs') === undefined ? DEFAULT_STEP_TIMEOUT_MS : ownProp(opts, 'stepTimeoutMs'),
       viewport: isObjectRecord(ownProp(opts, 'viewport')) ? ownProp(opts, 'viewport') : M2_VIEWPORT,
       serverUrl,
-      seed: ownProp(opts, 'seed'),
+      seed: effectiveSeed,
       bundleScript: null,
     };
 
@@ -1070,7 +1082,7 @@ export async function runLocalDualRun(options = {}) {
 // CLI
 // ---------------------------------------------------------------------------
 
-export const LOCAL_DUAL_RUN_USAGE = 'Usage: node tools/m2/local-dual-run.mjs [--games clash-royale,boxhead] [--out-dir out/m343-optin-dual-run] [--games-root <dir>] [--bundle-script <file>] [--ignore-rects] [--step-timeout-ms 20000] [--seed <n>] [--chrome <path>] [--team-dir <dir>] [--help]';
+export const LOCAL_DUAL_RUN_USAGE = 'Usage: node tools/m2/local-dual-run.mjs [--games clash-royale,boxhead] [--out-dir out/m343-optin-dual-run] [--games-root <dir>] [--bundle-script <file>] [--ignore-rects] [--step-timeout-ms 20000] [--seed <n>] (default 1592594996) [--chrome <path>] [--team-dir <dir>] [--help]';
 
 export function parseArgs(argv = process.argv.slice(2)) {
   const opts = {
@@ -1080,7 +1092,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     bundleScriptPath: undefined,
     ignoreRects: false,
     stepTimeoutMs: DEFAULT_STEP_TIMEOUT_MS,
-    seed: undefined,
+    seed: M2_FORMAL_SEED,
     chromePath: undefined,
     teamDir: undefined,
     help: false,
