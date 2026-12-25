@@ -582,8 +582,10 @@ function isPlainFrozenObject(value) {
   if (!isPlainObject(value) || !Object.isFrozen(value)) return false;
   // A validated config only carries data properties (deepFreeze preserves
   // shapes, never getters); an accessor property is a forged shape the
-  // fallback must not sample value-by-value.
-  for (const key of Object.keys(value)) {
+  // fallback must not sample value-by-value. Reflect.ownKeys covers
+  // non-enumerable and Symbol keys too: an enumerable-only mirror adopted
+  // forged objects carrying hidden extras (M154-R5).
+  for (const key of Reflect.ownKeys(value)) {
     const desc = Object.getOwnPropertyDescriptor(value, key);
     if (!desc || !('value' in desc)) return false;
   }
@@ -591,11 +593,16 @@ function isPlainFrozenObject(value) {
 }
 
 // Mirrors the authoritative validator's array shape: a genuine array (not a
-// subclass) carrying exactly its index keys, deep-frozen.
+// subclass) carrying exactly its index keys, deep-frozen. The key set must
+// be exactly 0..length-1 under Reflect.ownKeys, so non-enumerable extras or
+// symbol keys reject the forged shape just like enumerable extras do.
 function isPlainFrozenArray(value) {
   if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) return false;
   if (!Object.isFrozen(value)) return false;
-  for (const key of Object.keys(value)) {
+  const keys = Reflect.ownKeys(value);
+  if (keys.length !== value.length + 1) return false;
+  for (const key of keys) {
+    if (key === 'length') continue;
     const n = Number(key);
     if (!Number.isInteger(n) || n < 0 || n >= value.length || String(n) !== key) return false;
     const desc = Object.getOwnPropertyDescriptor(value, key);
@@ -612,7 +619,7 @@ function isPlainFrozenArray(value) {
 function isForgedKnownTemplateItem(item) {
   if (item === null || typeof item !== 'object') return true;
   if (!isPlainFrozenObject(item)) return false;
-  for (const key of Object.keys(item)) {
+  for (const key of Reflect.ownKeys(item)) {
     if (!isForgedKnownTemplateItem(item[key])) return false;
   }
   return true;
@@ -621,7 +628,7 @@ function isForgedKnownTemplateItem(item) {
 function isValidForgedBudget(budget) {
   if (budget === undefined) return true;
   if (!isPlainFrozenObject(budget)) return false;
-  for (const key of Object.keys(budget)) {
+  for (const key of Reflect.ownKeys(budget)) {
     if (!BUDGET_KEYS.includes(key)) return false;
   }
   if (budget.maxL3PerWindow !== undefined && (!Number.isInteger(budget.maxL3PerWindow) || budget.maxL3PerWindow < 0)) return false;
@@ -635,7 +642,7 @@ function isNormalizedOptInConfig(config, allowedGamesSet) {
   if (config && typeof config === 'object' && VALIDATED_CONFIGS.has(config)) return true;
   const allowed = allowedGamesSet || new Set(KNOWN_GAME_IDS);
   if (!isPlainFrozenObject(config)) return false;
-  for (const key of Object.keys(config)) {
+  for (const key of Reflect.ownKeys(config)) {
     if (!NORMALIZED_ROOT_KEYS.includes(key)) return false;
   }
   if (config.version !== OPT_IN_SCHEMA_VERSION) return false;
@@ -647,12 +654,13 @@ function isNormalizedOptInConfig(config, allowedGamesSet) {
   if (config.gameId !== undefined && !allowed.has(config.gameId)) return false;
   if (!isValidForgedBudget(config.budget)) return false;
   if (!isPlainFrozenObject(config.components)) return false;
-  for (const key of Object.keys(config.components)) {
+  for (const key of Reflect.ownKeys(config.components)) {
+    if (typeof key !== 'string') return false;
     if (key.trim() === '' || key !== key.trim() || !IDENT_RE.test(key)) return false;
     if (RESERVED_COMPONENT_KEYS.has(key)) return false;
     const entry = config.components[key];
     if (!isPlainFrozenObject(entry)) return false;
-    for (const k of Object.keys(entry)) {
+    for (const k of Reflect.ownKeys(entry)) {
       if (!COMPONENT_KEYS.includes(k)) return false;
     }
     // Mirror the authoritative reserved-'enabled' rule: a normalized entry
@@ -663,7 +671,7 @@ function isNormalizedOptInConfig(config, allowedGamesSet) {
         && entry.mode === 'off'
         && isPlainFrozenArray(entry.slots)
         && entry.slots.length === 0
-        && Object.keys(entry).length === 3;
+        && Reflect.ownKeys(entry).length === 3;
       if (!isDisabledSentinel) return false;
     }
     if (typeof entry.templateId !== 'string' || entry.templateId.trim() === '' || entry.templateId !== entry.templateId.trim()) return false;
@@ -680,7 +688,7 @@ function isNormalizedOptInConfig(config, allowedGamesSet) {
           if (!isForgedKnownTemplateItem(item)) return false;
         }
       } else if (isPlainFrozenObject(kt)) {
-        for (const ktKey of Object.keys(kt)) {
+        for (const ktKey of Reflect.ownKeys(kt)) {
           if (!isForgedKnownTemplateItem(kt[ktKey])) return false;
         }
       } else {
@@ -690,7 +698,7 @@ function isNormalizedOptInConfig(config, allowedGamesSet) {
     const seen = new Set();
     for (const slot of entry.slots) {
       if (!isPlainFrozenObject(slot)) return false;
-      for (const k of Object.keys(slot)) {
+      for (const k of Reflect.ownKeys(slot)) {
         if (!SLOT_SPEC_KEYS.includes(k)) return false;
       }
       if (typeof slot.name !== 'string' || slot.name.trim() === '' || slot.name !== slot.name.trim()) return false;
@@ -720,8 +728,13 @@ function isNormalizedOptInConfig(config, allowedGamesSet) {
       for (const key of ['stateMap', 'valueMap']) {
         const map = slot[key];
         if (map === undefined) continue;
-        if (!isPlainObject(map) || !Object.isFrozen(map)) return false;
-        for (const mapKey of Object.keys(map)) {
+        // Same data-descriptor helper as the containers above: manager reads
+        // stateMap[String(raw)] directly on the write path, so a getter-valued
+        // or hidden-key map must route to the authoritative snapshot instead
+        // of being adopted forged (M154-R5 P2-2).
+        if (!isPlainFrozenObject(map)) return false;
+        for (const mapKey of Reflect.ownKeys(map)) {
+          if (typeof mapKey !== 'string') return false;
           const val = map[mapKey];
           const ok = (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= 0xffffffff)
             || typeof val === 'string' || typeof val === 'boolean';

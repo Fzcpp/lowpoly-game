@@ -777,3 +777,137 @@ test('M154-R4 P2-2 forged fallback must mirror the components.enabled reserved-k
   assert.equal(resR.enabled, false);
   assert.equal(resR.reason, 'invalid-config');
 });
+
+// --- M154 R5 review P2 regression -------------------------------------------
+// The forged-config fallback must validate the full own-key set (Reflect.ownKeys:
+// non-enumerable and Symbol keys included) and data-descriptor shapes, exactly
+// like the authoritative normalized output. Object.keys-only mirrors adopted
+// forged objects themselves (root/entry/enabledGames non-enumerable extras,
+// entry.mode non-enumerable flipping getter) and let getter-valued
+// stateMap/valueMap entries ride the write path in manager.mjs. After the fix
+// these forged shapes are never adopted (config !== forged); engagement, if
+// any, comes from the authoritative normalized snapshot which drops
+// non-enumerable/Symbol keys and materializes maps as data properties.
+
+test('M154-R5 P2-1/P2-2 forged fallback own-key parity: non-enumerable/Symbol keys and getter-valued stateMap must not be adopted', () => {
+  const baseRaw = () => ({
+    version: 1, enabled: true, enabledGames: ['boxhead'],
+    components: { w: { templateId: 't', mode: 'ir', slots: [{ name: 'label', type: 'text' }] } },
+  });
+  const assertNotAdopted = (label, forged) => {
+    const res = resolveComponentOptIn(forged, 'boxhead', 'w');
+    assert.notEqual(res.config, forged, `${label}: forged object must not be adopted as-is`);
+    if (res.engaged) {
+      assert.ok(isPlainShape(res.config), `${label}: snapshot root must be plain`);
+      assert.ok(Object.isFrozen(res.config), `${label}: snapshot must be frozen`);
+    }
+    return res;
+  };
+
+  // Root non-enumerable extra key: authority ignores it in the normalized
+  // snapshot, so the forged root itself must not be adopted.
+  {
+    const forged = baseRaw();
+    Object.defineProperty(forged, 'surprise', { value: true, enumerable: false });
+    deepFreezeConfig(forged);
+    const res = assertNotAdopted('root non-enumerable extra key', forged);
+    assert.equal(res.engaged, true, 'authority snapshot drops the non-enumerable key and engages');
+    assert.equal(Reflect.ownKeys(res.config).includes('surprise'), false);
+  }
+
+  // enabledGames non-enumerable extra key on an otherwise plain array.
+  {
+    const forged = baseRaw();
+    Object.defineProperty(forged.enabledGames, 'extra', { value: 1, enumerable: false });
+    deepFreezeConfig(forged);
+    const res = assertNotAdopted('enabledGames non-enumerable extra key', forged);
+    assert.equal(res.engaged, true);
+    assert.equal(Object.getPrototypeOf(res.config.enabledGames), Array.prototype);
+    assert.equal(Reflect.ownKeys(res.config.enabledGames).includes('extra'), false);
+  }
+
+  // Entry non-enumerable extra key.
+  {
+    const forged = baseRaw();
+    Object.defineProperty(forged.components.w, 'banana', { value: true, enumerable: false });
+    deepFreezeConfig(forged);
+    const res = assertNotAdopted('entry non-enumerable extra key', forged);
+    assert.equal(res.engaged, true);
+    assert.equal(Reflect.ownKeys(res.config.components.w).includes('banana'), false);
+  }
+
+  // Root Symbol extra key (enumerable): invisible to Object.keys mirrors.
+  {
+    const forged = baseRaw();
+    const sym = Symbol('surprise');
+    Object.defineProperty(forged, sym, { value: true, enumerable: true });
+    deepFreezeConfig(forged);
+    const res = assertNotAdopted('root symbol extra key', forged);
+    assert.equal(res.engaged, true);
+    assert.equal(Reflect.ownKeys(res.config).includes(sym), false);
+  }
+
+  // entry.mode as a non-enumerable flipping getter: the fallback must reject
+  // on the accessor descriptor without adopting the forged entry; any outcome
+  // comes from the authoritative snapshot, never the forged object.
+  {
+    let reads = 0;
+    const entry = {};
+    Object.defineProperty(entry, 'templateId', { value: 't', enumerable: true });
+    Object.defineProperty(entry, 'mode', {
+      get() { reads += 1; return reads <= 2 ? 'ir' : 'off'; },
+      enumerable: false,
+    });
+    Object.defineProperty(entry, 'slots', {
+      value: [{ name: 'label', type: 'text' }],
+      enumerable: true,
+    });
+    const forged = baseRaw();
+    forged.components.w = entry;
+    deepFreezeConfig(forged);
+    assertNotAdopted('entry.mode non-enumerable flipping getter', forged);
+    void reads;
+  }
+
+  // stateMap with a getter value: frozen but accessor-shaped. The fallback
+  // must reuse the data-descriptor helper (manager reads stateMap directly on
+  // the write path); the authoritative spread materializes a data property.
+  {
+    const map = {};
+    Object.defineProperty(map, 'on', { get() { return 1; }, enumerable: true });
+    const forged = baseRaw();
+    forged.components.w.slots = [{ name: 'st', type: 'state', stateMap: map }];
+    deepFreezeConfig(forged);
+    const res = assertNotAdopted('stateMap getter value', forged);
+    assert.equal(res.engaged, true, 'authority snapshot materializes the map as data properties');
+    const snapMap = res.config.components.w.slots[0].stateMap;
+    const desc = Object.getOwnPropertyDescriptor(snapMap, 'on');
+    assert.ok(desc && 'value' in desc, 'snapshot stateMap value must be a data property');
+    assert.equal(desc.value, 1);
+  }
+
+  // stateMap with a non-enumerable out-of-domain value: invisible to
+  // Object.keys mirrors; the authority spread drops it from the snapshot.
+  {
+    const map = { on: 1 };
+    Object.defineProperty(map, 'bad', { value: -1, enumerable: false });
+    const forged = baseRaw();
+    forged.components.w.slots = [{ name: 'st', type: 'state', stateMap: map }];
+    deepFreezeConfig(forged);
+    const res = assertNotAdopted('stateMap non-enumerable bad value', forged);
+    assert.equal(res.engaged, true);
+    assert.equal(Reflect.ownKeys(res.config.components.w.slots[0].stateMap).includes('bad'), false);
+  }
+
+  // Positive controls unchanged: WeakSet fast path and enumerable deep-frozen
+  // JSON clones (including a stateMap slot) still engage.
+  const genuine = validateOptInConfig({
+    enabled: true, enabledGames: ['boxhead'],
+    components: {
+      w: { templateId: 't', mode: 'ir', slots: [{ name: 'st', type: 'state', stateMap: { off: 0, on: 1 } }] },
+    },
+  });
+  assert.equal(resolveComponentOptIn(genuine, 'boxhead', 'w').engaged, true);
+  const clone = deepFreezeConfig(JSON.parse(JSON.stringify(genuine)));
+  assert.equal(resolveComponentOptIn(clone, 'boxhead', 'w').engaged, true);
+});
