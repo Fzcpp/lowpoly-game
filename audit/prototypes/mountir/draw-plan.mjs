@@ -743,11 +743,6 @@ export class MountDrawPlan {
         component.bindings.set(slotDef.name, binding);
       }
 
-      // M278: maintain this._order incrementally (append this component's
-      // slots) instead of re-concatenating every component in mount().
-      if (!deferPoolPacking && component.poolSlots.length > 0) {
-        for (let i = 0; i < component.poolSlots.length; i += 1) this._order.push(component.poolSlots[i]);
-      }
       if (!deferPoolPacking) this._applyComponentTranslation(component, placement.offsetX, placement.offsetY, false);
 
       const initialOverrides = item.slots && typeof item.slots === 'object' ? item.slots : null;
@@ -776,6 +771,17 @@ export class MountDrawPlan {
         }
       }
 
+      // M278: maintain this._order incrementally, but only append after every
+      // fallible step above (bindings, translation, initial overrides) has
+      // succeeded, so a thrown mount() leaves _order/pool.order/drawSegments
+      // at their pre-mount snapshot instead of leaking orphan slots.
+      if (!deferPoolPacking) {
+        for (let i = 0; i < component.poolSlots.length; i += 1) this._order.push(component.poolSlots[i]);
+      }
+      // The text-geometry cache is mount-local: every binding now holds its
+      // own geometry (and kernel repack recomputes it), so drop the reference
+      // on the published component.
+      delete component._textGeometryByNode;
       this.components.push(component);
       this.handlesByKey.set(placement.key, component);
       this.handlesBySlotId.set(handle.slotId, component);
@@ -785,9 +791,9 @@ export class MountDrawPlan {
     }
     // M278: in legacy mode this._order was already appended incrementally
     // per component above. In defer mode no slots were claimed and _order
-    // stays whatever it was (empty on a fresh plan) until the kernel repack
-    // rewrites it; _syncOrderAndSegments derives segments from components,
-    // so neither mode needs a full re-concatenation here.
+    // stays empty or the kernel [0..N) identity until the next repack.
+    // _syncOrderAndSegments derives the packed order from components either
+    // way, so no full re-concatenation is needed here.
     this.orderDirty = true;
     this._syncOrderAndSegments();
     return mounted;
@@ -795,7 +801,16 @@ export class MountDrawPlan {
 
   _syncOrderAndSegments() {
     if (!this.orderDirty) return;
-    const identity = this._order;
+    // Derive the packed order from the mounted components, never from the
+    // incremental _order cache: a caught mount() error must not be able to
+    // desynchronize pool.order/pack maps from drawSegments. Kernel repack
+    // stores poolSlots as [0..N) identity, so this covers kernel mode too.
+    const identity = new Array(this.components.reduce((n, c) => n + c.poolSlots.length, 0));
+    let at = 0;
+    for (const comp of this.components) {
+      for (let i = 0; i < comp.poolSlots.length; i += 1) identity[at++] = comp.poolSlots[i];
+    }
+    this._order = identity;
     this.pool.order = identity.slice();
     for (let i = 0; i < identity.length; i += 1) {
       this.pool.slotToPack[identity[i]] = i;
@@ -804,12 +819,10 @@ export class MountDrawPlan {
     this.pool.pending.length = 0;
 
     // M278: walk components in order instead of building per-slot Maps.
-    // Components contribute slots in mount order (this._order is exactly the
-    // concatenation of poolSlots), so segments form one flat scan with a
-    // single scissorId lookup per component. First scissor rect per id wins,
-    // matching the previous Map overwrite order only when rects differ per
-    // component — templates share one scissorRect per scissorId in practice;
-    // keep the last-wins rect by overwriting like the Map did.
+    // Components contribute slots in mount order, so segments form one flat
+    // scan with a single scissorId lookup per component. scissorRect is
+    // last-wins per scissorId (the Map overwrite semantics of the previous
+    // implementation); templates share one rect per id in practice.
     const scissorRectById = new Map();
     const segments = [];
     let current = null;
