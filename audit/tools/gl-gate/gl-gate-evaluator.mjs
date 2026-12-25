@@ -932,7 +932,14 @@ export function evaluateGlGates(records, options = {}) {
     // the input must surface as an explicit invalid result, never as a bare
     // exception that callers may mishandle or that could be mistaken for a
     // counting failure mode outside the gate contract.
-    const label = err && err.message ? String(err.message) : String(err);
+    let label = 'unreadable-error';
+    try {
+      const raw = err && err.message ? err.message : err;
+      const text = typeof raw === 'string' ? raw : String(raw);
+      if (text) label = text;
+    } catch {
+      label = 'unreadable-error';
+    }
     const reason = 'accessor-threw:' + label;
     const flags = {
       windowValid: false,

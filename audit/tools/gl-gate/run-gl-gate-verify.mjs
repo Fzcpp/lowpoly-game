@@ -81,7 +81,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     } else if (a.startsWith('--host=')) out.host = a.slice('--host='.length);
     else if (a === '--out-dir') {
       const v = args[++i];
-      if (v === undefined || (typeof v === 'string' && v.startsWith('--'))) throw new Error('Missing value for --out-dir');
+      if (v === undefined || typeof v !== 'string' || !v || v.startsWith('-')) throw new Error('Missing value for --out-dir');
       out.outDir = path.resolve(v);
     } else if (a.startsWith('--out-dir=')) {
       const v = a.slice('--out-dir='.length);

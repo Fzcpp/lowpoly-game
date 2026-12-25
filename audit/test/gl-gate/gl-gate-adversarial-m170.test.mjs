@@ -240,3 +240,50 @@ test('M170-r1: parseArgs refuses a following flag as the option value instead of
   assert.equal(parseArgs(['--host', 'my-host']).host, 'my-host');
   assert.ok(parseArgs(['--out-dir', 'some-dir']).outDir.includes('some-dir'));
 });
+
+test('M170-r2: hostile error object (message/toString getter throws) still returns honest invalid', () => {
+  const hostileMessage = {};
+  Object.defineProperty(hostileMessage, 'message', {
+    enumerable: true,
+    get() { throw new Error('inner-boom'); },
+  });
+  const hostileToString = { toString() { throw new Error('tostr-boom'); } };
+  const assertHonestInvalid = (res, label) => {
+    assert.equal(res.gateStatus, 'invalid', `${label}: must yield invalid`);
+    assert.equal(res.pass, false, label);
+    assert.equal(res.fullM1FourScenarioCertificate, false, label);
+    assert.equal(res.windowValid, false, `${label}: windowValid must be false`);
+    assert.ok(
+      res.reasonCodes.some((c) => c.startsWith('accessor-threw')),
+      `${label}: reasonCodes must carry accessor-threw, got ${JSON.stringify(res.reasonCodes)}`,
+    );
+  };
+  const f1 = makeFrame(20);
+  Object.defineProperty(f1, 'glDrawCallsUi', {
+    enumerable: true,
+    configurable: true,
+    get() { throw hostileMessage; },
+  });
+  assertHonestInvalid(
+    evaluateGlGates([f1], { ...V, scenario: 'battleNoBackdrop' }),
+    'hostile message getter error object',
+  );
+  const f2 = makeFrame(20);
+  Object.defineProperty(f2, 'glDrawCallsUi', {
+    enumerable: true,
+    configurable: true,
+    get() { throw hostileToString; },
+  });
+  assertHonestInvalid(
+    evaluateGlGates([f2], { ...V, scenario: 'battleNoBackdrop' }),
+    'hostile toString error object',
+  );
+});
+
+test('M170-r2: parseArgs separate-form empty value and short flag are refused, not resolved to cwd', () => {
+  assert.throws(() => parseArgs(['--out-dir', '']), /Missing value for --out-dir/);
+  assert.throws(() => parseArgs(['--out-dir', '-h']), /Missing value for --out-dir/);
+  assert.throws(() => parseArgs(['--out-dir', '-x']), /Missing value for --out-dir/);
+  // Normal value forms keep working.
+  assert.ok(parseArgs(['--out-dir', 'some-dir']).outDir.includes('some-dir'));
+});
