@@ -12,7 +12,7 @@ import {
   listActiveSlots,
   sleepMs,
 } from './os-tools.mjs';
-import { runKernelStepProbe, runCpuLoopProbe, isKernelProbeResult, classifyPreLockProbeResult } from './probe.mjs';
+import { runKernelStepProbe, runCpuLoopProbeInFreshProcess, isKernelProbeResult, classifyPreLockProbeResult } from './probe.mjs';
 import {
   PROBE_METHOD_SEGMENTED_V2,
   KERNEL_PROBE_V2_METHOD,
@@ -177,6 +177,82 @@ export function runKernelProbeForWindow({ label, thresholdPct, method = PROTOCOL
   return runKernelStepProbe({ label, thresholdPct, method, typoraRoot, ...rest });
 }
 
+export const OUTER_CPU_PROBE_FAILURE_EXIT_CODE = 94;
+export const OUTER_CPU_PROBE_ISOLATION = 'fresh-node-child-process';
+
+export function createFailedOuterCpuProbe({ label, method = PROTOCOL_POLICY.probeMethod, error, exitCode = null, signal = null, timedOut = false } = {}) {
+  return {
+    mode: 'node-cpu-probe-child-failed',
+    method: normalizeProbeMethod(method),
+    label: String(label || 'outer-cpu-probe'),
+    ts: new Date().toISOString(),
+    primaryMs: null,
+    primaryUs: null,
+    maxDeviationPct: null,
+    hostLoadPctDuringProbe: null,
+    thresholdPct: CPU_PROBE_V2_METHOD.thresholdPct,
+    pass: false,
+    childProcessFailed: true,
+    error: String(error || 'unknown cpu-probe-child failure'),
+    childExitCode: exitCode ?? null,
+    childSignal: signal ?? null,
+    timedOut: timedOut === true,
+  };
+}
+
+export function runOuterCpuProbe({ label, method = PROTOCOL_POLICY.probeMethod, ...options } = {}) {
+  const normalizedMethod = normalizeProbeMethod(method);
+  const res = runCpuLoopProbeInFreshProcess({ label, method: normalizedMethod, ...options });
+  if (res.ok) {
+    return {
+      ok: true,
+      probe: res.probe,
+      error: null,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      childPid: res.childPid ?? null,
+      isolation: OUTER_CPU_PROBE_ISOLATION,
+    };
+  }
+  return {
+    ok: false,
+    probe: createFailedOuterCpuProbe({
+      label,
+      method: normalizedMethod,
+      error: res.error,
+      exitCode: res.exitCode,
+      signal: res.signal,
+      timedOut: res.timedOut,
+    }),
+    error: res.error,
+    exitCode: res.exitCode ?? null,
+    signal: res.signal ?? null,
+    timedOut: res.timedOut === true,
+    childPid: res.childPid ?? null,
+    isolation: OUTER_CPU_PROBE_ISOLATION,
+  };
+}
+
+export function recordOuterCpuProbeFailure(outerMeta, { stage, result }) {
+  const isPre = stage === 'outerPreCpu';
+  const message = `outer ${isPre ? 'pre' : 'post'} CPU 探针（fresh 子进程）失败: ${result.error}`;
+  outerMeta.outerCpuProbeFailure = {
+    ...(outerMeta.outerCpuProbeFailure || {}),
+    stage,
+    error: result.error,
+    exitCode: result.exitCode ?? null,
+    signal: result.signal ?? null,
+    timedOut: result.timedOut === true,
+  };
+  outerMeta.fatalError = outerMeta.fatalError ? `${outerMeta.fatalError}; ${message}` : message;
+  if (!isPre && outerMeta.runnerScriptExitCode === undefined) {
+    outerMeta.runnerScriptExitCode = outerMeta.scriptExitCode;
+  }
+  outerMeta.scriptExitCode = OUTER_CPU_PROBE_FAILURE_EXIT_CODE;
+  return outerMeta;
+}
+
 export function applyOuterWindowVerdict(outerMeta, { policy = PROTOCOL_POLICY, method = PROTOCOL_POLICY.probeMethod } = {}) {
   const resolvedPolicy = resolveWindowPolicy(policy);
   const probes = outerMeta && outerMeta.probes && typeof outerMeta.probes === 'object' ? outerMeta.probes : {};
@@ -300,6 +376,8 @@ export async function runWrapper(options) {
       outerPostCpu: null,
       policy: PROTOCOL_POLICY,
     },
+    outerCpuProbeTransport: null,
+    outerCpuProbeFailure: null,
     inLockPostDriftRatio: null,
     outerPostDriftRatio: null,
     postDriftRatio: null,
@@ -314,8 +392,27 @@ export async function runWrapper(options) {
   };
 
   // 锁前 CPU 探针（纯 Node 确定性工作负载，采样次数与取值规则跑窗前冻结）
-  const outerPreCpu = runCpuLoopProbe({ label: `outer-pre-cpu-${cli.runTag}`, method: probeMethod });
+  // M231：每次在全新短生命周期 Node 子进程跑同一冻结 segmented-median-v2 探针，避免长驻进程跨 V8 MemoryReducer idle reduce GC 后掉档造成伪漂移
+  const outerPreProbe = runOuterCpuProbe({ label: `outer-pre-cpu-${cli.runTag}`, method: probeMethod });
+  const outerPreCpu = outerPreProbe.probe;
   outerMeta.probes.outerPreCpu = outerPreCpu;
+  outerMeta.outerCpuProbeTransport = {
+    isolation: OUTER_CPU_PROBE_ISOLATION,
+    pre: { childPid: outerPreProbe.childPid ?? null, exitCode: outerPreProbe.exitCode ?? null, ok: outerPreProbe.ok },
+    post: null,
+  };
+  if (!outerPreProbe.ok) {
+    recordOuterCpuProbeFailure(outerMeta, { stage: 'outerPreCpu', result: outerPreProbe });
+    outerMeta.lockExistsAfterRelease = fs.existsSync(chromeLockPath);
+    outerMeta.finishedAtMs = Date.now();
+    outerMeta.finishedAt = new Date(outerMeta.finishedAtMs).toISOString();
+    const verdict = applyOuterWindowVerdict(outerMeta, { method: probeMethod });
+    writeJsonAtomic(outerMetaOut, outerMeta);
+    writeJsonAtomic(resultOut, { outerMeta, verdict, summary: null, reason: outerMeta.fatalError });
+    process.stdout.write(`[wrapper] outer-pre CPU 探针子进程失败，未建锁退出: ${outerPreProbe.error}\n`);
+    return { outerMeta, verdict, exitCode: OUTER_CPU_PROBE_FAILURE_EXIT_CODE };
+  }
+  process.stdout.write(`[wrapper] outer-pre CPU 探针 fresh 子进程 pid=${outerPreProbe.childPid} primaryMs=${outerPreCpu.primaryMs} maxDev=${outerPreCpu.maxDeviationPct}% hostLoad=${outerPreCpu.hostLoadPctDuringProbe ?? '?'}%\n`);
 
   // 2. 严格排空循环（最长 20min；连续 2 轮间隔 5s 满足才放行）
   const drain = await drainForExclusiveLock({
@@ -547,12 +644,22 @@ export async function runWrapper(options) {
     outerMeta.lockExistsAfterRelease = fs.existsSync(chromeLockPath);
     outerMeta.lockReleaseInfo = rel;
 
-    // 锁已释放后跑锁外 CPU post 探针
-    const outerPostCpu = runCpuLoopProbe({ label: `outer-post-cpu-${cli.runTag}`, method: probeMethod });
+    // 锁已释放后跑锁外 CPU post 探针（M231：同样在全新短生命周期 Node 子进程执行，避免长驻进程 idle GC 伪漂移）
+    const outerPostProbe = runOuterCpuProbe({ label: `outer-post-cpu-${cli.runTag}`, method: probeMethod });
+    const outerPostCpu = outerPostProbe.probe;
     outerMeta.probes.outerPostCpu = outerPostCpu;
+    if (outerMeta.outerCpuProbeTransport) {
+      outerMeta.outerCpuProbeTransport.post = { childPid: outerPostProbe.childPid ?? null, exitCode: outerPostProbe.exitCode ?? null, ok: outerPostProbe.ok };
+    }
     outerMeta.outerPostDriftRatio = outerPreCpu && outerPostCpu && outerPreCpu.primaryMs
       ? +(outerPostCpu.primaryMs / outerPreCpu.primaryMs).toFixed(4)
       : null;
+    if (!outerPostProbe.ok) {
+      recordOuterCpuProbeFailure(outerMeta, { stage: 'outerPostCpu', result: outerPostProbe });
+      process.stdout.write(`[wrapper] outer-post CPU 探针子进程失败: ${outerPostProbe.error}\n`);
+    } else {
+      process.stdout.write(`[wrapper] outer-post CPU 探针 fresh 子进程 pid=${outerPostProbe.childPid} primaryMs=${outerPostCpu.primaryMs} maxDev=${outerPostCpu.maxDeviationPct}% hostLoad=${outerPostCpu.hostLoadPctDuringProbe ?? '?'}% outerPostDriftRatio=${outerMeta.outerPostDriftRatio}\n`);
+    }
     // 综合 postDriftRatio：取锁内 post/pre 与锁外 post/pre 中偏离 1 更大的那个（保守原则）
     const d1 = outerMeta.inLockPostDriftRatio;
     const d2 = outerMeta.outerPostDriftRatio;
