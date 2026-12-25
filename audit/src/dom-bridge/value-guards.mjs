@@ -13,7 +13,7 @@
 // - LAYOUT_CLASSES (tree.js:2295-2314) regex-extracts every `.foo` token from any
 //   selector containing a layout property (including ancestor classes), so toggling
 //   a paint-only class elsewhere falsely marks layout.
-// This bridge compares normalized values (plus boolean-attr presence), writes strings,
+// This bridge compares normalized string values (boolean state via attribute presence), writes strings,
 // never calls node.markDirty (routes effects through ctx hooks or dirty lists), and
 // classifies layout impact from an explicit resolved CSS property dependency table
 // (layoutProps set / exact prop mapping / candidate rule matching), never LAYOUT_CLASSES.
@@ -90,6 +90,28 @@ const BOOLEAN_ATTRIBUTES = new Set([
 const PSEUDO_STATE_CLASSES = new Set(['hover', 'pressed']);
 
 const VALID_PROP_RE = /^-?[a-zA-Z][a-zA-Z0-9-]*$/;
+const ASCII_UPPER_TEST_RE = /[A-Z]/;
+const ASCII_UPPER_RE = /[A-Z]/g;
+const DATASET_UPPER_RE = /[A-Z]/g;
+const DATASET_KEBAB_LOWER_RE = /-([a-z])/g;
+const HTML_SPACE_RUN_RE = /[\t\n\f\r ]+/;
+
+function asciiLowerChar(ch) {
+  return ch.toLowerCase();
+}
+
+function asciiLower(value) {
+  const s = String(value);
+  return ASCII_UPPER_TEST_RE.test(s) ? s.replace(ASCII_UPPER_RE, asciiLowerChar) : s;
+}
+
+function datasetUpperToKebab(ch) {
+  return '-' + ch.toLowerCase();
+}
+
+function datasetKebabToUpper(_m, ch) {
+  return ch.toUpperCase();
+}
 
 export function kebabToCamel(name) {
   const s = String(name);
@@ -134,7 +156,7 @@ export function normalizeAttrName(node, name) {
   const s = String(name);
   const tag = node && typeof node.tagName === 'string' ? node.tagName.toLowerCase() : '';
   const isSvg = tag === 'svg' || !!(node && node._namespace === 'http://www.w3.org/2000/svg') || !!(node && node.namespaceURI === 'http://www.w3.org/2000/svg');
-  return isSvg ? s : s.toLowerCase();
+  return isSvg ? s : asciiLower(s);
 }
 
 function isHtmlDocumentNode(node) {
@@ -147,7 +169,7 @@ function isHtmlDocumentNode(node) {
 }
 
 export function attrKeyFor(node, name) {
-  return isHtmlDocumentNode(node) ? String(name).toLowerCase() : String(name);
+  return isHtmlDocumentNode(node) ? asciiLower(name) : String(name);
 }
 
 function getAttrs(node) {
@@ -177,16 +199,23 @@ function currentClassSet(node) {
     return new Set(Array.from(node._classes, (x) => String(x)));
   }
   if (node && typeof node.className === 'string' && node.className !== '') {
-    return new Set(node.className.split(/\s+/).filter(Boolean));
+    return new Set(parseClassTokens(node.className));
   }
   return new Set();
 }
 
 export function parseClassTokens(value) {
-  const s = String(value == null ? '' : value).trim();
-  if (!s) return [];
-  const tokens = s.split(/\s+/).filter(Boolean);
-  return Array.from(new Set(tokens));
+  const parts = String(value == null ? '' : value).split(HTML_SPACE_RUN_RE);
+  const tokens = [];
+  const seen = new Set();
+  for (let i = 0; i < parts.length; i += 1) {
+    const t = parts[i];
+    if (t !== '' && !seen.has(t)) {
+      seen.add(t);
+      tokens.push(t);
+    }
+  }
+  return tokens;
 }
 
 function setsEqual(a, b) {
@@ -915,11 +944,7 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
     for (const c of prevSet) if (!nextSet.has(c)) removed.push(c);
     for (const c of nextSet) if (!prevSet.has(c)) added.push(c);
     if (added.length === 0 && removed.length === 0) {
-      if (shouldUseNativeMethods(node, ctx) && node.classList && 'value' in Object(node.classList)) {
-        node.classList.value = nextTokens.join(' ');
-      } else {
-        applyClassesDirect(node, nextTokens);
-      }
+      applyClassesDirect(node, nextTokens);
       if (node.attrs && hasOwnAttr(node, 'class')) delete node.attrs.class;
       node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
       return makeResult(
@@ -932,11 +957,7 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
 
   const hadKey = key === 'id' ? (!!node._id || hasOwnAttr(node, 'id')) : hasOwnAttr(node, key);
   const prevVal = readAttrRaw(node, key);
-  if (isBooleanAttr) {
-    if (hadKey) {
-      return unchangedResult('same-value');
-    }
-  } else if (hadKey && String(prevVal) === strValue) {
+  if (hadKey && String(prevVal) === strValue) {
     return unchangedResult('same-value');
   }
 
@@ -1001,19 +1022,16 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
 
   let nativeClassRecordsPushed = false;
   if (shouldUseNativeMethods(node, ctx) && node.classList && typeof node.classList.add === 'function' && typeof node.classList.remove === 'function') {
-    // Use native ClassList methods so clearRuleCandidateCache(RULE_CANDIDATE_CACHE),
-    // notePseudoClassChange, invalidateSelectorCache and invalidateComputedForClassChange
-    // all run on real UINode (direct _classes writes bypass RULE_CANDIDATE_CACHE and fail
-    // when class count stays identical: .narrow -> .wide).
-    // For replacement sets, setting classList.value once is atomic and clears candidate cache.
-    if (typeof node.classList.value === 'string' || 'value' in Object(node.classList)) {
-      node.classList.value = nextTokens.join(' ');
-      nativeClassRecordsPushed = true;
-    } else {
-      node.classList.remove(...removed);
-      node.classList.add(...added);
-      nativeClassRecordsPushed = true;
-    }
+    // Native ClassList token methods run clearRuleCandidateCache, notePseudoClassChange,
+    // recordStyleMutation, markDirty and invalidateSelectorCache on real UINode without
+    // re-splitting tokens on /\s+/ (classList.value setter would corrupt tokens like \u00A0).
+    // Sync exact ordered nextTokens for positional replace / order-only, then drop _computed
+    // so the next read resolves against the final token set and cleared candidate cache.
+    if (removed.length > 0) node.classList.remove(...removed);
+    if (added.length > 0) node.classList.add(...added);
+    applyClassesDirect(node, nextTokens);
+    if (typeof node.invalidateComputed === 'function') node.invalidateComputed();
+    nativeClassRecordsPushed = true;
   } else {
     applyClassesDirect(node, nextTokens);
   }
@@ -1317,7 +1335,9 @@ export function createDataset(node, ctx = {}) {
     return node._datasetProxy;
   }
 
-  const toAttrKey = (prop) => 'data-' + camelToKebab(String(prop));
+  const datasetPropToSuffix = (prop) => String(prop).replace(DATASET_UPPER_RE, datasetUpperToKebab);
+  const suffixToDatasetProp = (suffix) => String(suffix).replace(DATASET_KEBAB_LOWER_RE, datasetKebabToUpper);
+  const toAttrKey = (prop) => attrKeyFor(node, 'data-' + datasetPropToSuffix(prop));
   const isValidDatasetName = (prop) => !/-[a-z]/.test(String(prop));
 
   const target = Object.create(null);
@@ -1352,9 +1372,10 @@ export function createDataset(node, ctx = {}) {
     ownKeys() {
       if (!node.attrs) return [];
       const out = [];
-      for (const key of Object.keys(node.attrs)) {
+      for (const rawKey of Object.keys(node.attrs)) {
+        const key = attrKeyFor(node, rawKey);
         if (key.startsWith('data-') && key.length >= 5) {
-          const camel = kebabToCamel(key.slice(5));
+          const camel = suffixToDatasetProp(key.slice(5));
           if (isValidDatasetName(camel)) out.push(camel);
         }
       }
