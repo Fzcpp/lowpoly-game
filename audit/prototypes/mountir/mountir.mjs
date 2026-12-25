@@ -1244,7 +1244,25 @@ export function createMountIRPageApi(options = {}) {
     if (!isOwnTrajectoryAccessor()) {
       if (trajectoryGetter === null) {
         trajectoryGetter = () => readLastInputTrajectory();
-        trajectorySetter = (v) => { cachedTrajectory = { value: v }; pendingTrajectory = NO_TRAJECTORY; };
+        // M328-R5: symmetric self-disarm (the getter disarms in
+        // readLastInputTrajectory when the setter half is replaced). A
+        // caller defineProperty({get}) over our accessor keeps OUR setter
+        // ({get: caller, set: ours}); base's data property merges to
+        // {get: caller, set: undefined} and writes throw its only-a-getter
+        // TypeError. Writing through the retained setter while the getter
+        // half is no longer ours must throw the same message instead of
+        // silently caching the value -- including the non-configurable
+        // merge, where the strip below cannot run and this check is the
+        // only barrier before caller-owned capture would write entries
+        // into the getter's returned object.
+        trajectorySetter = (v) => {
+          const ownDesc = Object.getOwnPropertyDescriptor(apiState, 'lastInputTrajectory');
+          if (!ownDesc || ownDesc.get !== trajectoryGetter) {
+            throw new TypeError("Cannot set property lastInputTrajectory of #<Object> which has only a getter");
+          }
+          cachedTrajectory = { value: v };
+          pendingTrajectory = NO_TRAJECTORY;
+        };
       }
       // M328-R4: an own property counts as caller-owned when it is not our
       // untouched accessor -- a data descriptor ('value' in desc) or an
@@ -1261,17 +1279,18 @@ export function createMountIRPageApi(options = {}) {
         // TypeError. DPP({set}) over our accessor keeps OUR getter -- restore
         // {get: undefined, set: caller} so reads/snapshot match base before
         // the same assignment path. Only when configurable allows the strip;
-        // a non-configurable merged accessor is left as-is and the assignment
-        // below still produces base-class errors (messages may differ; the
-        // strip itself would throw Cannot redefine instead).
+        // a non-configurable merged accessor is left as-is (the strip itself
+        // would throw Cannot redefine instead) and the assignment below
+        // reaches our setter, which self-disarms with base's only-a-getter
+        // TypeError (M328-R5). Strips preserve the merged enumerable flag.
         if (existingTrajDesc.configurable && existingTrajDesc.set === trajectorySetter && existingTrajDesc.get !== trajectoryGetter) {
           Object.defineProperty(apiState, 'lastInputTrajectory', {
-            configurable: true, enumerable: true,
+            configurable: true, enumerable: existingTrajDesc.enumerable,
             get: existingTrajDesc.get, set: undefined,
           });
         } else if (existingTrajDesc.configurable && existingTrajDesc.get === trajectoryGetter && existingTrajDesc.set !== trajectorySetter) {
           Object.defineProperty(apiState, 'lastInputTrajectory', {
-            configurable: true, enumerable: true,
+            configurable: true, enumerable: existingTrajDesc.enumerable,
             get: undefined, set: existingTrajDesc.set,
           });
         }
@@ -1280,12 +1299,12 @@ export function createMountIRPageApi(options = {}) {
         // enumerable/writable flags preserved); accessor setters are called;
         // getter-only / read-only / non-extensible failures surface with
         // base's exact messages. Our retained setter (merged case) is gone
-        // by the strips above, so no closure state is disturbed here.
-        apiState.lastInputTrajectory = {};
-      } else if (existingTrajDesc && !existingTrajDesc.configurable) {
-        // Own but descriptor-less form (impossible from getOwnPropertyDescriptor
-        // in practice): never defineProperty over a non-configurable property.
-        useCallerOwnedRoute = true;
+        // by the strips above when configurable, and self-disarms (M328-R5)
+        // with the same only-a-getter TypeError when it is not, so no
+        // closure state is disturbed here. (A present descriptor always has
+        // 'value' or 'get'/'set', so callerOwned above already covers every
+        // own-property form; the else install branch is the no-own-property
+        // case only.)
         apiState.lastInputTrajectory = {};
       } else {
         // No own property (first mount / caller `delete`): try the plain
