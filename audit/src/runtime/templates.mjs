@@ -13,6 +13,7 @@ export const FIELD_SIZES = Object.freeze({ f32: 4, u32: 4, i32: 4, u16: 2, u8: 1
 export const FIELD_ALIGN = Object.freeze({ f32: 4, u32: 4, i32: 4, u16: 2, u8: 1 });
 export const REGION_ORDER = FIELD_TYPES;
 export const SLOT_TYPES = Object.freeze(['text', 'image', 'progress', 'state', 'visibility']);
+const SLOT_TYPE_SET = new Set(SLOT_TYPES);
 export const MAX_BLOCK_BYTES = 65536;
 
 const SLOT_EXPECTED_FIELD_TYPE = Object.freeze({
@@ -458,7 +459,7 @@ function compileStatePatch(patchInput, stateId, ctx, label) {
   });
 }
 
-function normalizeFields(rawFields, templateId) {
+function normalizeFields(rawFields, templateId, allocateDefaults = true) {
   if (rawFields !== undefined && !Array.isArray(rawFields)) {
     throw new TypeError(`template '${templateId}': fields must be an array`);
   }
@@ -504,6 +505,7 @@ function normalizeFields(rawFields, templateId) {
       type: raw.type,
       default: normalizedDefault,
       explicitOffset,
+      offset: undefined,
     });
   }
 
@@ -517,7 +519,7 @@ function normalizeFields(rawFields, templateId) {
         throw new TypeError(`template '${templateId}' field '${conv.name}': conventional field must have type '${conv.type}', got '${existing.type}'`);
       }
     } else {
-      const injected = { name: conv.name, type: conv.type, default: conv.default, explicitOffset: undefined };
+      const injected = { name: conv.name, type: conv.type, default: conv.default, explicitOffset: undefined, offset: undefined };
       declared.set(conv.name, injected);
       ordered.push(injected);
     }
@@ -527,43 +529,49 @@ function normalizeFields(rawFields, templateId) {
   const nextFreeByType = {};
   for (const t of FIELD_TYPES) { occupiedByType[t] = []; nextFreeByType[t] = 0; }
 
+  // Explicit-offset fields first (overlap rejection order follows declaration
+  // order, as before), keeping each type's interval list sorted by start so
+  // the auto-allocation scan below can binary-search instead of rescanning.
   for (const field of ordered) {
     if (field.explicitOffset === undefined) continue;
     const size = FIELD_SIZES[field.type];
     const list = occupiedByType[field.type];
-    for (const interval of list) {
-      if (field.explicitOffset < interval[1] && field.explicitOffset + size > interval[0]) {
-        throw new RangeError(`template '${templateId}' field '${field.name}': explicit offset ${field.explicitOffset} overlaps another ${field.type} field`);
-      }
+    const start = field.explicitOffset;
+    const end = start + size;
+    const at = firstIntervalAfter(list, start);
+    const hit = list[at];
+    if (hit && start < hit[1] && end > hit[0]) {
+      throw new RangeError(`template '${templateId}' field '${field.name}': explicit offset ${start} overlaps another ${field.type} field`);
     }
-    list.push([field.explicitOffset, field.explicitOffset + size]);
+    list.splice(at, 0, [start, end]);
+    const free = nextFreeByType[field.type];
+    if (end > free) nextFreeByType[field.type] = end;
+    if (end > MAX_BLOCK_BYTES) {
+      throw new RangeError(`template '${templateId}' field '${field.name}': layout exceeds max block bytes ${MAX_BLOCK_BYTES}`);
+    }
+    field.offset = start;
   }
 
   for (const field of ordered) {
+    if (field.offset !== undefined) continue;
     const size = FIELD_SIZES[field.type];
     const align = FIELD_ALIGN[field.type];
-    let offset;
-    if (field.explicitOffset !== undefined) {
-      offset = field.explicitOffset;
-    } else {
-      const list = occupiedByType[field.type];
-      let candidate = Math.ceil(nextFreeByType[field.type] / align) * align;
-      let moved = true;
-      while (moved) {
-        moved = false;
-        for (const interval of list) {
-          if (candidate < interval[1] && candidate + size > interval[0]) {
-            candidate = Math.ceil(interval[1] / align) * align;
-            moved = true;
-            break;
-          }
-        }
+    const list = occupiedByType[field.type];
+    let candidate = Math.ceil(nextFreeByType[field.type] / align) * align;
+    let moved = true;
+    while (moved) {
+      moved = false;
+      const at = firstIntervalAfter(list, candidate);
+      const hit = list[at];
+      if (hit && candidate < hit[1] && candidate + size > hit[0]) {
+        candidate = Math.ceil(hit[1] / align) * align;
+        moved = true;
       }
-      offset = candidate;
-      list.push([offset, offset + size]);
     }
-    field.offset = offset;
-    const end = offset + size;
+    field.offset = candidate;
+    const insertAt = firstIntervalAfter(list, candidate);
+    list.splice(insertAt, 0, [candidate, candidate + size]);
+    const end = candidate + size;
     if (end > nextFreeByType[field.type]) nextFreeByType[field.type] = end;
     if (end > MAX_BLOCK_BYTES) {
       throw new RangeError(`template '${templateId}' field '${field.name}': layout exceeds max block bytes ${MAX_BLOCK_BYTES}`);
@@ -589,6 +597,7 @@ function normalizeFields(rawFields, templateId) {
   const fieldMap = new Map();
   const fieldByRegionOffset = new Map();
   const fieldByBlockOffset = new Map();
+  const defaults = allocateDefaults ? emptyViews(regions) : null;
   for (const raw of ordered) {
     const size = FIELD_SIZES[raw.type];
     const align = FIELD_ALIGN[raw.type];
@@ -613,23 +622,41 @@ function normalizeFields(rawFields, templateId) {
     fieldMap.set(field.name, field);
     fieldByRegionOffset.set(`${field.type}:${field.offset}`, field);
     fieldByBlockOffset.set(field.blockOffset, field);
+    if (defaults !== null) defaults[field.type][field.index] = field.default;
   }
 
-  return { fields, fieldMap, fieldByRegionOffset, fieldByBlockOffset, regions, blockBytes };
+  return { fields, fieldMap, fieldByRegionOffset, fieldByBlockOffset, regions, blockBytes, defaults };
 }
 
-function buildDefaultViews(fields, regions) {
-  const views = {
+// First explicit interval with end > offset, in a list sorted by start
+// (all starts are distinct per type, kept ascending by insertExplicitInterval).
+function firstIntervalAfter(list, offset) {
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid][1] > offset) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
+// Layout-only entry used by mountIR state-slot patches: computes field
+// blockOffsets (the only thing pass1 consumers read) without building the
+// default views, slot metadata or compiled batches. normalizeFields keeps
+// the thrown error contract identical because it is reused as-is.
+export function computeFieldLayout(fields, templateId) {
+  return normalizeFields(fields, templateId, false);
+}
+
+function emptyViews(regions) {
+  return {
     f32: new Float32Array(regions.f32.count),
     u32: new Uint32Array(regions.u32.count),
     i32: new Int32Array(regions.i32.count),
     u16: new Uint16Array(regions.u16.count),
     u8: new Uint8Array(regions.u8.count),
   };
-  for (const field of fields) {
-    views[field.type][field.index] = field.default;
-  }
-  return views;
 }
 
 function resolveSlotField(rawSlot, slotName, templateId, expectedType, normalized) {
@@ -710,7 +737,7 @@ export function normalizeTemplateDescriptor(descriptor) {
   }
 
   const normalized = normalizeFields(descriptor.fields, templateId);
-  const defaults = buildDefaultViews(normalized.fields, normalized.regions);
+  const defaults = normalized.defaults;
 
   const fieldMap = normalized.fieldMap;
   const visibleFlagField = fieldMap.get('visibleFlag');
@@ -729,7 +756,7 @@ export function normalizeTemplateDescriptor(descriptor) {
     if (slotMap.has(slotName)) {
       throw new Error(`template '${templateId}': duplicate slot name '${slotName}'`);
     }
-    if (!SLOT_TYPES.includes(rawSlot.type)) {
+    if (!SLOT_TYPE_SET.has(rawSlot.type)) {
       throw new Error(`template '${templateId}' slot '${slotName}': unsupported slot type '${String(rawSlot.type)}'`);
     }
     let intrinsicWidthIsolation = false;
