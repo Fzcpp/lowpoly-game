@@ -4,7 +4,7 @@
 // handle and upload the full CPU mirror once (preserving every previously valid byte).
 // Steady-state uploads only merge dirty byte ranges and issue bufferSubData.
 
-import { createGLStateCache } from './state-cache.mjs';
+import { createGLStateCache, stateCacheBindEpoch } from './state-cache.mjs';
 
 export const DEFAULT_MERGE_GAP_BYTES = 64;
 export const MERGE_GAP_BYTES = DEFAULT_MERGE_GAP_BYTES;
@@ -12,6 +12,32 @@ export const DEFAULT_GROWTH_FACTOR = 2;
 export const MIN_ORDER_CAPACITY_INDICES = 16;
 
 const BOUNDS_SCRATCH = [0, 0];
+// Uploaders on the same gl share a default state cache (and, when the caller
+// supplies options.stateCache, that cache is the shared state). The binding
+// epoch is therefore tracked per state cache, not per uploader: when another
+// uploader sharing the cache rebinds the raw GL target (e.g. a nested upload),
+// the outer loop sees the epoch change and re-asserts its own buffer.
+const DEFAULT_STATE_CACHES = new WeakMap();
+const SHARED_BINDING_EPOCHS = new WeakMap();
+
+function defaultStateCacheFor(gl) {
+  let cache = DEFAULT_STATE_CACHES.get(gl);
+  if (!cache) {
+    cache = createGLStateCache(gl);
+    DEFAULT_STATE_CACHES.set(gl, cache);
+  }
+  return cache;
+}
+
+function bindingEpochOf(cache) {
+  return (SHARED_BINDING_EPOCHS.get(cache) || 0) + stateCacheBindEpoch(cache);
+}
+
+function bumpBindingEpoch(cache) {
+  const next = (SHARED_BINDING_EPOCHS.get(cache) || 0) + 1;
+  SHARED_BINDING_EPOCHS.set(cache, next);
+  return next;
+}
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -309,7 +335,10 @@ export function createInstanceBufferUploader(gl, options = {}) {
     : (gl.ELEMENT_ARRAY_BUFFER !== undefined ? gl.ELEMENT_ARRAY_BUFFER : target);
   const orderUsage = options.orderUsage !== undefined ? options.orderUsage : usage;
   const ownsStateCache = !options.stateCache;
-  let stateCache = options.stateCache || createGLStateCache(gl);
+  // Uploaders on one gl must share one state cache to coordinate raw buffer
+  // bindings: omitted stateCache defaults to the per-gl shared cache; callers
+  // supplying options.stateCache are responsible for sharing that cache.
+  let stateCache = options.stateCache || defaultStateCacheFor(gl);
 
   let buffer = options.buffer !== undefined ? options.buffer : null;
   let orderBuffer = options.orderBuffer !== undefined ? options.orderBuffer : null;
@@ -334,19 +363,20 @@ export function createInstanceBufferUploader(gl, options = {}) {
   let lastFlushCount = 0;
   let orderRangesFlat = new Int32Array(1024);
   let orderMergedFlat = new Int32Array(1024);
-  const orderMergedSpares = [];
-  // Reentrancy guards: a bufferSubData callback may re-enter flushUploads /
-  // setOrderIndex on the same uploader. Depth counters are saved/restored per
-  // call (never cleared by a nested return), so the outermost upload stays
-  // outermost across all its ranges. The outermost upload owns the shared
-  // report fields (lastUploads / lastOrderUpload); every active nesting level
-  // gets its own scratch array so an outer loop keeps reading its own merged
-  // ranges. A nested upload may also rebind the raw GL target when
-  // orderTarget === target; bindingEpoch lets each loop re-assert its buffer.
+  // Reentrancy guards: a bufferSubData callback may re-enter flushUploads on
+  // the same uploader; setOrderIndex is rejected while an order upload is
+  // active (concurrent range normalization/upload would race the outer order
+  // snapshot and mirror). Depth counters are saved/restored per call (never
+  // cleared by a nested return), so the outermost upload stays outermost
+  // across all its ranges. The outermost upload owns the shared report fields
+  // (lastUploads / lastOrderUpload); every active nesting level gets its own
+  // scratch array so an outer loop keeps reading its own merged ranges. A
+  // nested upload may also rebind the raw GL target when orderTarget ===
+  // target; the shared per-stateCache binding epoch lets each loop re-assert
+  // its own buffer.
   let flushDepth = 0;
   let orderDepth = 0;
   let orderBuilding = false;
-  let bindingEpoch = 0;
   let markSnapshotFlat = null;
   const boundsScratch = [0, 0];
 
@@ -432,20 +462,10 @@ export function createInstanceBufferUploader(gl, options = {}) {
     }
   }
 
-  function orderScratchForLevel(level, pairCapacity) {
-    if (level === 0) return orderMergedFlat;
-    let scratch = orderMergedSpares[level - 1];
-    if (!scratch || scratch.length < orderMergedFlat.length) {
-      scratch = new Int32Array(Math.max(orderMergedFlat.length, pairCapacity * 2));
-      orderMergedSpares[level - 1] = scratch;
-    }
-    return scratch;
-  }
-
   function bindOwnerForUpload(ownerTarget, ownerBuffer) {
     stateCache.bindBuffer(ownerTarget, ownerBuffer);
-    bindingEpoch += 1;
-    return bindingEpoch;
+    bumpBindingEpoch(stateCache);
+    return bindingEpochOf(stateCache);
   }
 
   function appendOrderClampedPair(s, e, limit, count) {
@@ -522,6 +542,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
     // the buffer the GPU actually holds, so a retry re-attempts the same grow.
     ensureInstanceBufferObject();
     stateCache.bindBuffer(target, buffer);
+    bumpBindingEpoch(stateCache);
     gl.bufferData(target, nextStaging, usage);
     instanceBufferDataCalls += 1;
     staging = nextStaging;
@@ -563,6 +584,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
       // mirror/capacity after bufferData succeeds with the preserved prefix.
       ensureOrderBufferObject();
       stateCache.bindBuffer(orderTarget, orderBuffer);
+      bumpBindingEpoch(stateCache);
       gl.bufferData(orderTarget, nextBytes, orderUsage);
       orderBufferDataCalls += 1;
       orderMirror = nextMirror;
@@ -860,9 +882,9 @@ export function createInstanceBufferUploader(gl, options = {}) {
             lastFlushFlat[i * 2] = start;
             lastFlushFlat[i * 2 + 1] = end;
           }
-          // A nested upload may have rebound the raw GL target (when
-          // orderTarget === target); re-assert the owner buffer after it.
-          if (bindingMark !== bindingEpoch) bindingMark = bindOwnerForUpload(target, buffer);
+          // A nested upload (this uploader or another sharing the state
+          // cache) may have rebound the raw GL target; re-assert the owner buffer.
+          if (bindingMark !== bindingEpochOf(stateCache)) bindingMark = bindOwnerForUpload(target, buffer);
           gl.bufferSubData(target, start, staging.subarray(start, end));
           calls += 1;
           bytesUploaded += end - start;
@@ -930,6 +952,16 @@ export function createInstanceBufferUploader(gl, options = {}) {
     setOrderIndex(indices, dirtyRangesInput, orderOptions = {}) {
       const orderLevel = orderDepth;
       const outermostOrder = orderLevel === 0;
+      // Order updates are not reentrant: a nested call during an active order
+      // upload would race the outer range list, nextU32 snapshot and mirror
+      // commit (and a hostile option/range getter during normalization would
+      // overwrite orderRangesFlat). Reject both honestly.
+      if (orderDepth > 0) {
+        throw new Error('setOrderIndex: reentrant call during active order upload');
+      }
+      if (orderBuilding) {
+        throw new Error('setOrderIndex: reentrant call during order range normalization');
+      }
       if (!indices || (typeof indices.length !== 'number')) {
         throw new TypeError('setOrderIndex: indices must be a Uint32Array or array of u32 integers');
       }
@@ -959,21 +991,22 @@ export function createInstanceBufferUploader(gl, options = {}) {
         throw new TypeError('setOrderIndex: indices must be a Uint32Array or array');
       }
 
-      // Range normalization reads caller-supplied dirtyRanges (hostile getters,
-      // iterables) into the shared orderRangesFlat scratch. A reentrant
-      // setOrderIndex from one of those getters would overwrite the outer
-      // call's already-normalized pairs and silently drop its explicit dirty
-      // ranges, so it is rejected until normalization has completed.
-      if (orderBuilding) {
-        throw new Error('setOrderIndex: reentrant call during order range normalization');
-      }
+      // Range normalization reads caller-supplied dirtyRanges and options
+      // (hostile getters, iterables) into the shared orderRangesFlat scratch.
+      // The guard is held until normalization and the option snapshot finish.
       orderBuilding = true;
       const hadOrderData = orderInitialized && prevOrderLength > 0;
       const prevOrderLengthSnapshot = prevOrderLength;
       const prevByteLength = prevOrderLengthSnapshot * 4;
       const nextByteLength = nextU32.byteLength;
       let rangeCount = 0;
+      let mergeGapForCall = orderMergeGapBytes;
       try {
+        // Snapshot mergeGapBytes (single read) while the guard is still held:
+        // a hostile getter reentering setOrderIndex is rejected above instead
+        // of overwriting orderRangesFlat before the outer merge.
+        const optionMergeGap = orderOpts.mergeGapBytes;
+        if (optionMergeGap !== undefined) mergeGapForCall = optionMergeGap;
         ensureOrderCapacity(nextU32.length, prevOrderLengthSnapshot);
         ensureOrderRangesScratch(Math.max(nextU32.length, 16) + 64);
 
@@ -1042,18 +1075,14 @@ export function createInstanceBufferUploader(gl, options = {}) {
       }
 
       // Explicit dirtyRanges can outnumber the diff-derived estimate; the merge
-      // destination must hold every input pair (plus spare room per level) or
-      // merged ranges would silently drop past the old length.
+      // destination must hold every input pair or merged ranges would silently
+      // drop past the old length.
       ensureOrderMergedScratch(rangeCount);
-      // A nested setOrderIndex (reentered from a bufferSubData callback) merges
-      // into its own level's spare scratch so every outer call keeps reading
-      // its own merged ranges; lastOrderUpload reporting stays with the
-      // outermost call.
-      const orderScratch = orderScratchForLevel(orderLevel, rangeCount);
+      const orderScratch = orderMergedFlat;
       const mergedCount = mergeNormalizedFlatInto(
         orderRangesFlat,
         rangeCount,
-        orderOpts.mergeGapBytes !== undefined ? orderOpts.mergeGapBytes : orderMergeGapBytes,
+        mergeGapForCall,
         4,
         orderBytes.byteLength,
         orderScratch,
@@ -1074,9 +1103,9 @@ export function createInstanceBufferUploader(gl, options = {}) {
         for (let i = 0; i < mergedCount; i += 1) {
           const start = orderScratch[i * 2];
           const end = orderScratch[i * 2 + 1];
-          // A nested upload may have rebound the raw GL target (when
-          // orderTarget === target); re-assert the owner buffer after it.
-          if (bindingMark !== bindingEpoch) bindingMark = bindOwnerForUpload(orderTarget, orderBuffer);
+          // A nested upload (e.g. a flush of instance bytes sharing the state
+          // cache) may have rebound the raw GL target; re-assert the owner buffer.
+          if (bindingMark !== bindingEpochOf(stateCache)) bindingMark = bindOwnerForUpload(orderTarget, orderBuffer);
           // Upload from nextU32 bytes: the mirror is written only after a
           // successful upload, so on failure it already matches the GPU for
           // completed ranges and keeps the pre-call words for the failed
@@ -1120,11 +1149,14 @@ export function createInstanceBufferUploader(gl, options = {}) {
     },
 
     restoreContext(nextGl) {
+      if (flushDepth > 0 || orderDepth > 0) {
+        throw new Error('restoreContext: reentrant call during bufferSubData upload');
+      }
       if (nextGl !== undefined && nextGl !== null) {
         if (!isObjectLike(nextGl)) throw new TypeError('restoreContext: nextGl must be a WebGL2 context or mock object');
         if (nextGl !== gl) {
           gl = nextGl;
-          if (ownsStateCache) stateCache = createGLStateCache(gl);
+          if (ownsStateCache) stateCache = defaultStateCacheFor(gl);
           else if (typeof stateCache.setContext === 'function') stateCache.setContext(gl);
           else stateCache.invalidateAll();
         } else {
@@ -1133,12 +1165,16 @@ export function createInstanceBufferUploader(gl, options = {}) {
       } else {
         stateCache.invalidateAll();
       }
+      // The restore replaced or invalidated bindings; any upload loop sharing
+      // this cache must re-assert its own buffer on its next range.
+      bumpBindingEpoch(stateCache);
 
       buffer = null;
       orderBuffer = null;
       if (initialized && staging && strideBytes > 0) {
         ensureInstanceBufferObject();
         stateCache.bindBuffer(target, buffer);
+        bumpBindingEpoch(stateCache);
         gl.bufferData(target, staging, usage);
         instanceBufferDataCalls += 1;
       }
@@ -1148,6 +1184,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
       if (orderInitialized && orderBytes.byteLength > 0) {
         ensureOrderBufferObject();
         stateCache.bindBuffer(orderTarget, orderBuffer);
+        bumpBindingEpoch(stateCache);
         gl.bufferData(orderTarget, orderBytes, orderUsage);
         orderBufferDataCalls += 1;
       }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInstanceBufferUploader, mergeByteRanges } from '../../src/gpu-uploader/buffer-uploader.mjs';
+import { createGLStateCache } from '../../src/gpu-uploader/state-cache.mjs';
 import { createMockGL } from './helpers.mjs';
 
 function gpuWords(uploader, count) {
@@ -177,7 +178,7 @@ test('M199-5: reentrant flush inside bufferSubData cannot corrupt the outer flus
   assert.equal(uploader.pendingDirtyCount, 0);
 });
 
-test('M199-6: multi-range reentrant setOrderIndex keeps every outer range, scratch and report intact', () => {
+test('M199-6: multi-range order upload rejects reentrant setOrderIndex; every outer range, scratch and report stay intact', () => {
   const gl = createMockGL();
   const uploader = createInstanceBufferUploader(gl, { capacityInstances: 4, strideBytes: 16 });
   uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 6, 7, 8]));
@@ -186,23 +187,31 @@ test('M199-6: multi-range reentrant setOrderIndex keeps every outer range, scrat
   const original = gl.bufferSubData;
   let firedFirst = false;
   let firedSecond = false;
-  let innerFirstResult;
-  let innerSecondResult;
-  let reportDuringSecondInner;
+  const nestedErrors = [];
+  let nestedResult;
+  let reportDuringSecondNested;
   gl.bufferSubData = (...args) => {
     const r = original(...args);
     const offset = args[1];
     if (offset === 8 && !firedFirst) {
       firedFirst = true;
-      // Nested call on the outer call's first range: changes word 6 only.
-      innerFirstResult = uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 6, 66, 8]));
+      // Nested call on the outer call's first range: changes word 6 only in
+      // the old design, now rejected before touching any shared scratch.
+      try {
+        nestedResult = uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 6, 66, 8]));
+      } catch (error) {
+        nestedErrors.push(error);
+      }
     } else if (offset === 20 && !firedSecond) {
       firedSecond = true;
-      // Nested call on the outer call's second range: three ranges (words 0,
-      // 4 and 6). Before the guard fix it was misclassified outermost and
-      // overwrote the outer's remaining scratch pair plus lastOrderUpload.
-      innerSecondResult = uploader.setOrderIndex(new Uint32Array([11, 2, 99, 4, 55, 6, 77, 8]));
-      reportDuringSecondInner = uploader.lastOrderUpload;
+      // Nested call on the outer call's second range, with three ranges:
+      // previously misclassified outermost and overwrote scratch/report.
+      try {
+        nestedResult = uploader.setOrderIndex(new Uint32Array([11, 2, 99, 4, 55, 6, 77, 8]));
+      } catch (error) {
+        nestedErrors.push(error);
+      }
+      reportDuringSecondNested = uploader.lastOrderUpload;
     }
     return r;
   };
@@ -210,15 +219,20 @@ test('M199-6: multi-range reentrant setOrderIndex keeps every outer range, scrat
   const outer = uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 88, 7, 77]));
   gl.bufferSubData = original;
 
-  assert.deepEqual(innerFirstResult, { calls: 1, bytesUploaded: 4 });
-  assert.deepEqual(innerSecondResult, { calls: 3, bytesUploaded: 12 });
-  assert.deepEqual(reportDuringSecondInner, initialReport, 'nested report never replaces the outermost report');
+  assert.equal(nestedErrors.length, 2, 'both reentrant order calls are rejected');
+  for (const error of nestedErrors) assert.match(error.message, /reentrant/);
+  assert.equal(nestedResult, undefined);
+  assert.deepEqual(reportDuringSecondNested, initialReport, 'nested attempt never replaces the outermost report');
   assert.deepEqual(outer, { calls: 3, bytesUploaded: 12 }, 'outer result describes the outer upload');
   assert.deepEqual(uploader.lastOrderUpload, { calls: 3, bytesUploaded: 12 }, 'report stays with the outermost call');
-  assert.deepEqual(gpuWords(uploader, 8), [11, 2, 99, 4, 55, 88, 77, 77], 'outer words 2/5/7 and nested words 0/4/6 all landed');
-  assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [11, 2, 99, 4, 55, 88, 77, 77], 'mirror matches GPU');
+  assert.deepEqual(gpuWords(uploader, 8), [1, 2, 99, 4, 5, 88, 7, 77], 'all three outer ranges landed');
+  assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [1, 2, 99, 4, 5, 88, 7, 77], 'mirror matches GPU');
   // Converges: re-submitting the final logical order is a no-op.
-  assert.deepEqual(uploader.setOrderIndex(new Uint32Array([11, 2, 99, 4, 55, 88, 77, 77])), { calls: 0, bytesUploaded: 0 });
+  assert.deepEqual(uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 88, 7, 77])), { calls: 0, bytesUploaded: 0 });
+  // The guard is released once the upload completes: later updates apply.
+  assert.deepEqual(uploader.setOrderIndex(new Uint32Array([11, 2, 99, 4, 55, 88, 77, 77])), { calls: 3, bytesUploaded: 12 });
+  assert.deepEqual(gpuWords(uploader, 8), [11, 2, 99, 4, 55, 88, 77, 77]);
+  assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [11, 2, 99, 4, 55, 88, 77, 77]);
 });
 
 test('M199-7: capacity growth reentered during an upload is rejected honestly, writes still work', () => {
@@ -573,7 +587,9 @@ test('M199-18: multi-range nested flush keeps guards held after sibling reentry;
 });
 
 test('M199-19: nested uploads with orderTarget === target rebind the owner buffer in both directions', () => {
-  // Outer flush of two instance ranges; the nested setOrderIndex shares ARRAY_BUFFER.
+  // Outer flush of two instance ranges; a nested setOrderIndex shares
+  // ARRAY_BUFFER (order updates are only rejected against an active order
+  // upload, not against an instance flush).
   {
     const gl = createMockGL();
     const uploader = createInstanceBufferUploader(gl, {
@@ -855,17 +871,345 @@ test('M199-23: reentrant setOrderIndex during explicit dirtyRanges normalization
   assert.deepEqual(outer, { calls: 2, bytesUploaded: 8 }, 'outer keeps both explicit ranges');
   assert.deepEqual(gpuWords(uploader, 8), [1, 2, 99, 4, 5, 6, 7, 77], 'both outer words uploaded, nested word 0 not applied');
   assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [1, 2, 99, 4, 5, 6, 7, 77], 'mirror matches GPU');
-  // The guard clears after normalization: nested order updates during a later
-  // upload still work.
+  // A nested setOrderIndex during an active order upload is rejected with
+  // /reentrant/; after the outer upload completes, updates work again.
   const original = gl.bufferSubData;
-  let nestedLater;
+  let nestedLaterError = null;
+  let nestedLaterResult;
   gl.bufferSubData = (...args) => {
     const r = original(...args);
-    if (args[1] === 28) nestedLater = uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 6, 44, 77]));
+    if (args[1] === 28) {
+      try {
+        nestedLaterResult = uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 6, 44, 77]));
+      } catch (error) {
+        nestedLaterError = error;
+      }
+    }
     return r;
   };
-  uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 6, 7, 55]));
+  assert.deepEqual(uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 6, 7, 55])), { calls: 1, bytesUploaded: 4 });
   gl.bufferSubData = original;
-  assert.deepEqual(nestedLater, { calls: 1, bytesUploaded: 4 });
+  assert.ok(nestedLaterError instanceof Error && /reentrant/.test(nestedLaterError.message), 'nested order update during upload is rejected');
+  assert.equal(nestedLaterResult, undefined);
+  assert.deepEqual(gpuWords(uploader, 8), [1, 2, 99, 4, 5, 6, 7, 55]);
+  assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [1, 2, 99, 4, 5, 6, 7, 55], 'mirror matches GPU');
+  assert.deepEqual(uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 6, 44, 55])), { calls: 1, bytesUploaded: 4 });
   assert.deepEqual(gpuWords(uploader, 8), [1, 2, 99, 4, 5, 6, 44, 55]);
+  assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [1, 2, 99, 4, 5, 6, 44, 55]);
+});
+
+test('M199-24: mergeGapBytes getter reentering setOrderIndex is rejected during option snapshot; outer explicit update lands', () => {
+  const gl = createMockGL();
+  const uploader = createInstanceBufferUploader(gl, { capacityInstances: 4, strideBytes: 16 });
+  uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 6, 7, 8]));
+
+  let mergeGapReads = 0;
+  let nestedError = null;
+  let nestedResult;
+  const orderOptions = {};
+  Object.defineProperty(orderOptions, 'mergeGapBytes', {
+    get() {
+      mergeGapReads += 1;
+      try {
+        nestedResult = uploader.setOrderIndex(new Uint32Array([1, 2, 3, 77, 5, 6, 7, 8]));
+      } catch (error) {
+        nestedError = error;
+      }
+      return 0;
+    },
+  });
+  const outer = uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 6, 7, 8]), [[8, 12]], orderOptions);
+
+  assert.equal(mergeGapReads, 1, 'mergeGapBytes is read once while the guard is held');
+  assert.ok(nestedError instanceof Error && /reentrant/.test(nestedError.message), 'reentrant order call from the options getter is rejected');
+  assert.equal(nestedResult, undefined);
+  assert.deepEqual(outer, { calls: 1, bytesUploaded: 4 }, 'outer uploads its explicit range');
+  assert.deepEqual(gpuWords(uploader, 8), [1, 2, 99, 4, 5, 6, 7, 8], 'outer word 2 landed; nested word 3 was never applied');
+  assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [1, 2, 99, 4, 5, 6, 7, 8], 'mirror matches GPU');
+  assert.deepEqual(uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 6, 7, 8])), { calls: 0, bytesUploaded: 0 }, 'converged: identical resubmission is a no-op');
+
+  // A throwing options getter aborts before normalization commits anything;
+  // a retry with normal options applies the diff correctly.
+  const throwingOptions = {};
+  Object.defineProperty(throwingOptions, 'mergeGapBytes', {
+    get() {
+      try { uploader.setOrderIndex(new Uint32Array([9, 9, 9, 9, 9, 9, 9, 9])); } catch { /* rejected */ }
+      throw new Error('options boom');
+    },
+  });
+  assert.throws(
+    () => uploader.setOrderIndex(new Uint32Array([1, 2, 55, 4, 5, 6, 7, 8]), [[8, 12]], throwingOptions),
+    /options boom/,
+  );
+  assert.deepEqual(gpuWords(uploader, 8), [1, 2, 99, 4, 5, 6, 7, 8], 'throwing getter left GPU unchanged');
+  assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [1, 2, 99, 4, 5, 6, 7, 8], 'throwing getter left mirror unchanged');
+  assert.deepEqual(uploader.setOrderIndex(new Uint32Array([1, 2, 55, 4, 5, 6, 7, 8])), { calls: 1, bytesUploaded: 4 }, 'retry diff still sees the prior logical order');
+  assert.deepEqual(gpuWords(uploader, 8), [1, 2, 55, 4, 5, 6, 7, 8]);
+  assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [1, 2, 55, 4, 5, 6, 7, 8]);
+});
+
+test('M199-25: nested setOrderIndex during an active order upload is rejected — overlapping words never clobber the mirror or revert pending ranges', () => {
+  // Manifestation 1: nested write to a word already uploaded (mirror clobber).
+  {
+    const gl = createMockGL();
+    const uploader = createInstanceBufferUploader(gl, { capacityInstances: 4, strideBytes: 16 });
+    uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 6, 7, 8]));
+    const initialReport = uploader.lastOrderUpload;
+    const original = gl.bufferSubData;
+    let fired = false;
+    let nestedError = null;
+    let nestedResult;
+    let reportDuring;
+    gl.bufferSubData = (...args) => {
+      const r = original(...args);
+      if (!fired && args[1] === 8) {
+        fired = true;
+        try {
+          nestedResult = uploader.setOrderIndex(new Uint32Array([1, 2, 33, 4, 5, 6, 7, 8]));
+        } catch (error) {
+          nestedError = error;
+        }
+        reportDuring = uploader.lastOrderUpload;
+      }
+      return r;
+    };
+    const outer = uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 88, 7, 77]));
+    gl.bufferSubData = original;
+
+    assert.ok(nestedError instanceof Error && /reentrant/.test(nestedError.message), 'overlapping nested order call is rejected');
+    assert.equal(nestedResult, undefined);
+    assert.deepEqual(reportDuring, initialReport, 'rejected nested call leaves the report with the outermost call');
+    assert.deepEqual(outer, { calls: 3, bytesUploaded: 12 });
+    assert.deepEqual(uploader.lastOrderUpload, { calls: 3, bytesUploaded: 12 });
+    assert.deepEqual(gpuWords(uploader, 8), [1, 2, 99, 4, 5, 88, 7, 77]);
+    assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [1, 2, 99, 4, 5, 88, 7, 77], 'mirror matches GPU after the upload');
+    assert.deepEqual(uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 88, 7, 77])), { calls: 0, bytesUploaded: 0 }, 'identical resubmission is a true no-op');
+  }
+  // Manifestation 2: nested write to a word still pending in the outer range list.
+  {
+    const gl = createMockGL();
+    const uploader = createInstanceBufferUploader(gl, { capacityInstances: 4, strideBytes: 16 });
+    uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 6, 7, 8]));
+    const original = gl.bufferSubData;
+    let fired = false;
+    let nestedError = null;
+    let nestedResult;
+    gl.bufferSubData = (...args) => {
+      const r = original(...args);
+      if (!fired && args[1] === 8) {
+        fired = true;
+        try {
+          nestedResult = uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 66, 7, 8]));
+        } catch (error) {
+          nestedError = error;
+        }
+      }
+      return r;
+    };
+    const outer = uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 88, 7, 77]));
+    gl.bufferSubData = original;
+
+    assert.ok(nestedError instanceof Error && /reentrant/.test(nestedError.message), 'pending-range nested order call is rejected');
+    assert.equal(nestedResult, undefined);
+    assert.deepEqual(outer, { calls: 3, bytesUploaded: 12 });
+    assert.deepEqual(gpuWords(uploader, 8), [1, 2, 99, 4, 5, 88, 7, 77], 'outer pending word 5 landed; rejected nested word 5 never applied');
+    assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [1, 2, 99, 4, 5, 88, 7, 77], 'mirror matches GPU');
+    assert.deepEqual(uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 88, 7, 77])), { calls: 0, bytesUploaded: 0 });
+  }
+});
+
+test('M199-26: two uploaders sharing gl + stateCache rebind the owner buffer after a nested upload from the other', () => {
+  const gl = createMockGL();
+  const cache = createGLStateCache(gl);
+  const shared = { capacityInstances: 16, strideBytes: 64, mergeGapBytes: 0, alignBytes: 1, stateCache: cache };
+  const A = createInstanceBufferUploader(gl, shared);
+  const B = createInstanceBufferUploader(gl, shared);
+  assert.equal(A.stateCache, cache);
+  assert.equal(B.stateCache, cache);
+  A.writeBytes(0, Uint8Array.of(1, 2, 3, 4));
+  A.writeBytes(16, Uint8Array.of(5, 6, 7, 8));
+
+  const original = gl.bufferSubData;
+  let fired = false;
+  let innerResult;
+  gl.bufferSubData = (...args) => {
+    const r = original(...args);
+    if (!fired && args[0] === gl.ARRAY_BUFFER && args[1] === 0) {
+      fired = true;
+      B.writeBytes(32, Uint8Array.of(9, 10, 11, 12));
+      innerResult = B.flushUploads();
+    }
+    return r;
+  };
+  const outer = A.flushUploads();
+  gl.bufferSubData = original;
+
+  assert.deepEqual(innerResult, { calls: 1, bytesUploaded: 4, fullUploads: 0 });
+  assert.deepEqual(outer, { calls: 2, bytesUploaded: 8, fullUploads: 0 }, 'A uploads both of its ranges');
+  assertBytesEqual(A.buffer.gpuBytes.subarray(0, 4), Uint8Array.of(1, 2, 3, 4), 'A range 0 landed in A buffer');
+  assertBytesEqual(A.buffer.gpuBytes.subarray(16, 20), Uint8Array.of(5, 6, 7, 8), 'A range 1 landed in A buffer after B nested upload');
+  assertBytesEqual(B.buffer.gpuBytes.subarray(32, 36), Uint8Array.of(9, 10, 11, 12), 'B nested range landed in B buffer');
+  assertBytesEqual(B.buffer.gpuBytes.subarray(16, 20), Uint8Array.of(0, 0, 0, 0), 'B buffer was not overwritten by A range 1');
+  assertBytesEqual(A.buffer.gpuBytes.subarray(32, 36), Uint8Array.of(0, 0, 0, 0), 'A buffer was not overwritten by B range');
+});
+
+test('M199-27: uploaders without an explicit stateCache share the per-gl cache and coordinate sequential uploads', () => {
+  const gl = createMockGL();
+  const A = createInstanceBufferUploader(gl, { capacityInstances: 8, strideBytes: 32, mergeGapBytes: 0, alignBytes: 1 });
+  const B = createInstanceBufferUploader(gl, { capacityInstances: 8, strideBytes: 32, mergeGapBytes: 0, alignBytes: 1 });
+  assert.equal(A.stateCache, B.stateCache, 'default state cache is shared per gl');
+
+  // B's init bound B.buffer on the shared ARRAY_BUFFER slot. A must re-assert
+  // its own buffer instead of trusting a stale per-uploader cache.
+  A.writeBytes(0, Uint8Array.of(1, 2, 3, 4));
+  assert.deepEqual(A.flushUploads(), { calls: 1, bytesUploaded: 4, fullUploads: 0 });
+  assertBytesEqual(A.buffer.gpuBytes.subarray(0, 4), Uint8Array.of(1, 2, 3, 4), 'A bytes landed in A buffer');
+  assert.equal(B.buffer.gpuBytes[0], 0, 'B buffer untouched by A flush');
+
+  B.writeBytes(8, Uint8Array.of(5, 6, 7, 8));
+  assert.deepEqual(B.flushUploads(), { calls: 1, bytesUploaded: 4, fullUploads: 0 });
+  assertBytesEqual(B.buffer.gpuBytes.subarray(8, 12), Uint8Array.of(5, 6, 7, 8), 'B bytes landed in B buffer');
+  assertBytesEqual(A.buffer.gpuBytes.subarray(8, 12), Uint8Array.of(0, 0, 0, 0), 'A buffer untouched by B flush');
+
+  // Distinct contexts still get distinct default caches.
+  const gl2 = createMockGL();
+  const C = createInstanceBufferUploader(gl2, { capacityInstances: 8, strideBytes: 32 });
+  assert.notEqual(A.stateCache, C.stateCache);
+});
+
+test('M199-28: restoreContext reentered during an active upload is rejected; outer GPU/mirror and reports stay intact', () => {
+  // Order upload reentry: restoreContext re-uploaded the pre-call mirror mid
+  // upload, leaving the already-uploaded word stale in the GPU buffer while the
+  // mirror recorded it and a later identical resubmission became a no-op.
+  const gl = createMockGL();
+  const uploader = createInstanceBufferUploader(gl, { capacityInstances: 4, strideBytes: 16 });
+  uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 6, 7, 8]));
+  const original = gl.bufferSubData;
+  let fired = false;
+  let reentrantError = null;
+  gl.bufferSubData = (...args) => {
+    const r = original(...args);
+    if (!fired && args[1] === 8) {
+      fired = true;
+      try { uploader.restoreContext(); } catch (error) { reentrantError = error; }
+    }
+    return r;
+  };
+  const res = uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 88, 7, 77]));
+  gl.bufferSubData = original;
+
+  assert.ok(reentrantError instanceof Error && /reentrant/.test(reentrantError.message), 'nested restoreContext during order upload is rejected');
+  assert.deepEqual(res, { calls: 3, bytesUploaded: 12 });
+  assert.deepEqual(uploader.lastOrderUpload, { calls: 3, bytesUploaded: 12 });
+  assert.deepEqual(gpuWords(uploader, 8), [1, 2, 99, 4, 5, 88, 7, 77], 'every outer order range landed');
+  assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [1, 2, 99, 4, 5, 88, 7, 77], 'mirror matches GPU');
+  assert.deepEqual(uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 88, 7, 77])), { calls: 0, bytesUploaded: 0 }, 'identical resubmission is a no-op');
+  uploader.restoreContext();
+  assert.deepEqual(gpuWords(uploader, 8), [1, 2, 99, 4, 5, 88, 7, 77], 'restoreContext works after the upload and re-uploads the committed mirror');
+
+  // Instance flush reentry: restoreContext reset dirtyCount/lastUploads mid
+  // flush; the outer upload continued but reported an empty lastUploads.
+  const gl2 = createMockGL();
+  const flusher = createInstanceBufferUploader(gl2, {
+    capacityInstances: 16, strideBytes: 64, mergeGapBytes: 0, alignBytes: 1,
+  });
+  flusher.writeBytes(0, Uint8Array.of(1, 2, 3, 4));
+  flusher.writeBytes(16, Uint8Array.of(5, 6, 7, 8));
+  const original2 = gl2.bufferSubData;
+  let fired2 = false;
+  let reentrantError2 = null;
+  gl2.bufferSubData = (...args) => {
+    const r = original2(...args);
+    if (!fired2 && args[1] === 0) {
+      fired2 = true;
+      try { flusher.restoreContext(); } catch (error) { reentrantError2 = error; }
+    }
+    return r;
+  };
+  const outer = flusher.flushUploads();
+  gl2.bufferSubData = original2;
+
+  assert.ok(reentrantError2 instanceof Error && /reentrant/.test(reentrantError2.message), 'nested restoreContext during instance flush is rejected');
+  assert.deepEqual(outer, { calls: 2, bytesUploaded: 8, fullUploads: 0 });
+  assert.deepEqual(flusher.lastUploads, [
+    { byteOffset: 0, byteLength: 4 },
+    { byteOffset: 16, byteLength: 4 },
+  ], 'outer flush report stays intact');
+  assertBytesEqual(flusher.buffer.gpuBytes.subarray(0, 4), Uint8Array.of(1, 2, 3, 4));
+  assertBytesEqual(flusher.buffer.gpuBytes.subarray(16, 20), Uint8Array.of(5, 6, 7, 8));
+  assert.equal(flusher.pendingDirtyCount, 0);
+});
+
+test('M199-29: external shared-cache bind or invalidateAll during an upload forces re-assert of the owner buffer', () => {
+  const gl = createMockGL();
+  const cache = createGLStateCache(gl);
+  const uploader = createInstanceBufferUploader(gl, {
+    capacityInstances: 8, strideBytes: 32, mergeGapBytes: 0, alignBytes: 1, stateCache: cache,
+  });
+  uploader.writeBytes(0, Uint8Array.of(1, 2, 3, 4));
+  uploader.writeBytes(16, Uint8Array.of(5, 6, 7, 8));
+  const rogue = { id: 'rogue', gpuBytes: new Uint8Array(64) };
+  const original = gl.bufferSubData;
+  let fired = false;
+  gl.bufferSubData = (...args) => {
+    const r = original(...args);
+    if (!fired && args[0] === gl.ARRAY_BUFFER && args[1] === 0) {
+      fired = true;
+      cache.bindBuffer(gl.ARRAY_BUFFER, rogue);
+    }
+    return r;
+  };
+  const outer = uploader.flushUploads();
+  gl.bufferSubData = original;
+
+  assert.deepEqual(outer, { calls: 2, bytesUploaded: 8, fullUploads: 0 });
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(0, 4), Uint8Array.of(1, 2, 3, 4), 'range 0 landed in owner buffer');
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(16, 20), Uint8Array.of(5, 6, 7, 8), 'range 1 landed in owner buffer after external shared-cache bind');
+  assert.equal(rogue.gpuBytes.every((byte) => byte === 0), true, 'rogue buffer received no uploader bytes');
+
+  // Raw external rebind paired with the documented invalidateAll() contract
+  // mid-upload: the next range must still rebind the owner buffer.
+  uploader.writeBytes(24, Uint8Array.of(9, 10, 11, 12));
+  uploader.writeBytes(0, Uint8Array.of(2, 2, 2, 2));
+  let fired2 = false;
+  gl.bufferSubData = (...args) => {
+    const r = original(...args);
+    if (!fired2 && args[0] === gl.ARRAY_BUFFER && args[1] === 0) {
+      fired2 = true;
+      cache.invalidateAll();
+      gl.bindBuffer(gl.ARRAY_BUFFER, rogue);
+    }
+    return r;
+  };
+  const outer2 = uploader.flushUploads();
+  gl.bufferSubData = original;
+
+  assert.deepEqual(outer2, { calls: 2, bytesUploaded: 8, fullUploads: 0 });
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(0, 4), Uint8Array.of(2, 2, 2, 2), 'range 0 landed after invalidation');
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(24, 28), Uint8Array.of(9, 10, 11, 12), 'range 1 landed in owner buffer after raw rebind + invalidateAll');
+  assert.equal(rogue.gpuBytes[24], 0, 'rogue buffer untouched by the post-invalidation range');
+
+  // Switching the current VAO mid-upload changes the ELEMENT_ARRAY binding
+  // slot; the next order range must bind the order buffer in the new VAO.
+  const orderGl = createMockGL();
+  const orderCache = createGLStateCache(orderGl);
+  const orderUploader = createInstanceBufferUploader(orderGl, {
+    capacityInstances: 4, strideBytes: 16, stateCache: orderCache,
+  });
+  orderCache.bindVertexArray({ vao: 1 });
+  orderUploader.setOrderIndex(new Uint32Array([1, 2, 3, 4]));
+  const originalOrder = orderGl.bufferSubData;
+  let switched = false;
+  orderGl.bufferSubData = (...args) => {
+    const r = originalOrder(...args);
+    if (!switched && args[0] === orderGl.ELEMENT_ARRAY_BUFFER && args[1] === 4) {
+      switched = true;
+      orderCache.bindVertexArray({ vao: 2 });
+    }
+    return r;
+  };
+  const orderRes = orderUploader.setOrderIndex(new Uint32Array([1, 22, 3, 44]));
+  orderGl.bufferSubData = originalOrder;
+  assert.deepEqual(orderRes, { calls: 2, bytesUploaded: 8 });
+  assert.deepEqual(gpuWords(orderUploader, 4), [1, 22, 3, 44], 'both order ranges landed after a mid-upload VAO switch');
 });
