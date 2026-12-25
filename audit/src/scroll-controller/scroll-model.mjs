@@ -36,6 +36,20 @@ import { setOffset, getOffset, canUseG0, relativeRect } from '../runtime/geometr
 //   (called by coordinator.commit()) clamps any out-of-range offset back to legal bounds.
 // - scrollBehavior: 'smooth' is recorded and validated but applied synchronously (no fake inertia
 //   physics); rAF-driven smooth animation can feed intermediate targets through setScroll.
+//
+// Incremental dirty tracking (M120):
+// - setScroll()/clampToBounds() are O(1): they only validate, clamp, and mark a pending origin
+//   dirty interval [min(prev,next), max(prev,next)] per axis (merged locally, DirtyTracker-style
+//   coalescing). No child scan, no origin-item materialization, no sticky re-evaluation on write.
+// - The origin table is re-synced lazily by _ensureOriginTableSynced() at observation points
+//   (originOffsets / computeOriginShift / hasPendingTargetSync / applyOriginShiftToTargets /
+//   markOriginApplied / buildCullItems / hitTest) and only after a dirty mark. Pure scroll writes
+//   therefore cost O(1) node visits; single-node reads (readChildRect/getChildOrigin) never scan.
+// - computeOriginShift() syncs the table once, then emits items only for children whose origin
+//   actually changed or that still need target sync (unchanged children are skipped via the
+//   cached origin table); output order stays (depth, insertionOrder) via materialized sets.
+// - Validation is atomic: NaN/Infinity/non-number scroll inputs throw before any mutation, so a
+//   rejected write leaves scroll offsets, origin table, and applied flags untouched.
 
 export const OVERFLOW_MODES = Object.freeze(['auto', 'scroll', 'visible', 'hidden']);
 export const SCROLL_BEHAVIORS = Object.freeze(['auto', 'smooth']);
@@ -157,6 +171,20 @@ function compareChildOrder(a, b) {
   return a.insertionOrder - b.insertionOrder;
 }
 
+// M120 incremental dirty intervals: coalesce pending [lo, hi] scroll ranges per axis with the
+// same overlap-merge semantics as src/runtime/dirty.mjs DirtyTracker (touching intervals merge),
+// implemented locally so this module keeps its current import surface.
+function mergeDirtyInterval(current, lo, hi) {
+  if (lo > hi) { const t = lo; lo = hi; hi = t; }
+  if (!current) return [lo, hi];
+  return [Math.min(current[0], lo), Math.max(current[1], hi)];
+}
+
+function intervalIntersects(current, lo, hi) {
+  if (!current) return false;
+  return lo <= current[1] && current[0] <= hi;
+}
+
 function pickNumber(obj, keys, fallback) {
   for (const key of keys) {
     if (obj[key] !== undefined) return obj[key];
@@ -201,13 +229,29 @@ export class ScrollModel {
     this._autoApplyOrigins = options.autoApplyOrigins === true;
     this.g0MissCount = 0;
     this.g0ApplyCount = 0;
+    // M120 incremental state (all O(1) to touch on a pure scroll write).
+    this._originTableDirty = false;
+    this._dirtyIntervalX = null;
+    this._dirtyIntervalY = null;
+    this._dirtyChildKeys = new Set();
+    this._dirtyUnapplied = false;
+    this._unappliedSyncCount = 0;
+    this._sensitiveKeys = new Set();
+    this._targetKeys = new Set();
+    this._nodeVisitCount = 0;
+    this._stickyEvalCount = 0;
+    this._originSyncCount = 0;
 
     const initX = options.scrollLeft !== undefined ? options.scrollLeft : 0;
     const initY = options.scrollTop !== undefined ? options.scrollTop : 0;
     const clamped = this._clampPair(initX, initY);
     this._scrollLeft = clamped.scrollLeft;
     this._scrollTop = clamped.scrollTop;
-    this._syncOriginTable();
+    this._originTableDirty = true;
+    this._dirtyIntervalX = [clamped.scrollLeft, clamped.scrollLeft];
+    this._dirtyIntervalY = [clamped.scrollTop, clamped.scrollTop];
+    // Construction starts clean: origin table is empty and no child has been registered yet.
+    this._clearOriginDirty();
   }
 
   get viewportRect() {
@@ -248,7 +292,8 @@ export class ScrollModel {
 
   set overflowX(value) {
     this._overflowX = validateOverflow(value, 'overflowX');
-    this.clampToBounds();
+    this._originTableDirty = true;
+    return this.clampToBounds();
   }
 
   get overflowY() {
@@ -257,7 +302,8 @@ export class ScrollModel {
 
   set overflowY(value) {
     this._overflowY = validateOverflow(value, 'overflowY');
-    this.clampToBounds();
+    this._originTableDirty = true;
+    return this.clampToBounds();
   }
 
   get scrollBehavior() {
@@ -297,7 +343,62 @@ export class ScrollModel {
   }
 
   get originOffsets() {
+    this._ensureOriginTableSynced();
     return this._originTable;
+  }
+
+  // M120 observable incremental counters (read-only snapshot; not part of metrics objects).
+  get nodeVisitCount() { return this._nodeVisitCount; }
+  get stickyEvalCount() { return this._stickyEvalCount; }
+  get originSyncCount() { return this._originSyncCount; }
+  get originTableDirty() { return this._originTableDirty; }
+
+  getIncMetrics() {
+    return {
+      nodeVisitCount: this._nodeVisitCount,
+      stickyEvalCount: this._stickyEvalCount,
+      originSyncCount: this._originSyncCount,
+      originTableDirty: this._originTableDirty,
+      dirtyIntervalX: this._dirtyIntervalX ? [this._dirtyIntervalX[0], this._dirtyIntervalX[1]] : null,
+      dirtyIntervalY: this._dirtyIntervalY ? [this._dirtyIntervalY[0], this._dirtyIntervalY[1]] : null,
+      dirtyChildCount: this._dirtyChildKeys.size,
+      dirtyUnapplied: this._dirtyUnapplied,
+      unappliedSyncCount: this._unappliedSyncCount,
+    };
+  }
+
+  resetIncMetrics() {
+    this._nodeVisitCount = 0;
+    this._stickyEvalCount = 0;
+    this._originSyncCount = 0;
+  }
+
+  _markOriginDirty(prevX, prevY, nextX, nextY) {
+    if (prevX === nextX && prevY === nextY) return;
+    this._originTableDirty = true;
+    this._dirtyIntervalX = mergeDirtyInterval(this._dirtyIntervalX, prevX, nextX);
+    this._dirtyIntervalY = mergeDirtyInterval(this._dirtyIntervalY, prevY, nextY);
+  }
+
+  _markChildDirty(childKey) {
+    this._dirtyChildKeys.add(childKey);
+  }
+
+  _clearOriginDirty() {
+    this._originTableDirty = false;
+    this._dirtyIntervalX = null;
+    this._dirtyIntervalY = null;
+    this._dirtyChildKeys.clear();
+  }
+
+  _ensureOriginTableSynced() {
+    if (!this._originTableDirty && this._dirtyChildKeys.size === 0) return;
+    this._originSyncCount += 1;
+    this._syncOriginTable();
+    this._clearOriginDirty();
+    // _syncOriginTable refreshes every child's cached origin but does not clear _originApplied:
+    // a child registered at nonzero scroll is still unapplied until a flush applies its origin,
+    // which hasPendingTargetSync() must keep observing (via its exact scan fallback).
   }
 
   getClientWidth() { return this.clientWidth; }
@@ -330,12 +431,29 @@ export class ScrollModel {
   }
 
   clampToBounds() {
+    // M120: O(1) clamp-only path for sync geometry reads. Previously this delegated to setScroll,
+    // which materialized a full origin shift and re-synced the whole origin table even when the
+    // offset was already in bounds (the common pure-translation read case).
+    if (this._scrollLeft === this._clampPair(this._scrollLeft, this._scrollTop).scrollLeft
+      && this._scrollTop === this._clampPair(this._scrollLeft, this._scrollTop).scrollTop) {
+      return {
+        scrollLeft: this._scrollLeft,
+        scrollTop: this._scrollTop,
+        deltaX: 0,
+        deltaY: 0,
+        changed: false,
+        kernelSteps: 0,
+        kernelDeltaCalls: 0,
+        sendDeltaCalls: 0,
+      };
+    }
     return this.setScroll(this._scrollLeft, this._scrollTop);
   }
 
   setOverflow(overflowX, overflowY) {
     if (overflowX !== undefined) this._overflowX = validateOverflow(overflowX, 'overflowX');
     if (overflowY !== undefined) this._overflowY = validateOverflow(overflowY, 'overflowY');
+    this._originTableDirty = true;
     return this.clampToBounds();
   }
 
@@ -360,7 +478,9 @@ export class ScrollModel {
     this._viewportRect.y = parts.y;
     this._viewportRect.w = parts.w;
     this._viewportRect.h = parts.h;
-    this._syncOriginTable();
+    this._originTableDirty = true;
+    this._dirtyIntervalX = mergeDirtyInterval(this._dirtyIntervalX, this._scrollLeft, this._scrollLeft);
+    this._dirtyIntervalY = mergeDirtyInterval(this._dirtyIntervalY, this._scrollTop, this._scrollTop);
     return this._viewportRect;
   }
 
@@ -373,7 +493,8 @@ export class ScrollModel {
     }
     if (parts.w !== undefined) this._contentSize.w = parts.w;
     if (parts.h !== undefined) this._contentSize.h = parts.h;
-    this._syncOriginTable();
+    // M120: content size alone does not move origins (scroll offsets are not eagerly clamped
+    // here); only a bounds clamp can change offsets, and clampToBounds marks that dirty.
     return this._contentSize;
   }
 
@@ -403,9 +524,11 @@ export class ScrollModel {
     if (reqX === undefined) reqX = this._scrollLeft;
     if (reqY === undefined) reqY = this._scrollTop;
 
+    // M120 atomic validation: _clampPair throws on NaN/Infinity/non-number before any mutation,
+    // so a rejected write leaves offsets, origin table, and dirty state untouched (rollback).
+    const clamped = this._clampPair(reqX, reqY);
     const prevX = this._scrollLeft;
     const prevY = this._scrollTop;
-    const clamped = this._clampPair(reqX, reqY);
     this._scrollLeft = clamped.scrollLeft;
     this._scrollTop = clamped.scrollTop;
 
@@ -413,10 +536,18 @@ export class ScrollModel {
     const deltaY = normZero(this._scrollTop - prevY);
     const changed = this._scrollLeft !== prevX || this._scrollTop !== prevY;
 
-    const shift = this.computeOriginShift(prevX, prevY, this._scrollLeft, this._scrollTop);
-    this._syncOriginTable();
-    if (this._autoApplyOrigins && (changed || shift.items.length > 0)) {
-      this.applyOriginShiftToTargets(shift.items);
+    // M120 O(1) write path: record the dirty scroll interval and defer origin materialization.
+    // The autoApplyOrigins compatibility path still materializes synchronously here (it must:
+    // targets are expected to move with the write), but that is an explicit opt-in.
+    this._markOriginDirty(prevX, prevY, this._scrollLeft, this._scrollTop);
+
+    let shift = null;
+    if (this._autoApplyOrigins) {
+      this._ensureOriginTableSynced();
+      shift = this.computeOriginShift(prevX, prevY, this._scrollLeft, this._scrollTop);
+      if (changed || shift.items.length > 0) {
+        this.applyOriginShiftToTargets(shift.items);
+      }
     }
 
     const result = {
@@ -426,15 +557,33 @@ export class ScrollModel {
       deltaY,
       changed,
     };
-    defineAliases(result, {
-      originDeltaX: { value: shift.dx, enumerable: false },
-      originDeltaY: { value: shift.dy, enumerable: false },
-      originShift: { value: shift, enumerable: false },
-      items: { value: shift.items, enumerable: false },
-      kernelSteps: { value: 0, enumerable: false },
-      kernelDeltaCalls: { value: 0, enumerable: false },
-      sendDeltaCalls: { value: 0, enumerable: false },
-    });
+    if (this._autoApplyOrigins) {
+      defineAliases(result, {
+        originDeltaX: { value: shift.dx, enumerable: false },
+        originDeltaY: { value: shift.dy, enumerable: false },
+        originShift: { value: shift, enumerable: false },
+        items: { value: shift.items, enumerable: false },
+        kernelSteps: { value: 0, enumerable: false },
+        kernelDeltaCalls: { value: 0, enumerable: false },
+        sendDeltaCalls: { value: 0, enumerable: false },
+      });
+    } else {
+      defineAliases(result, {
+        originDeltaX: { value: normZero(prevX - this._scrollLeft), enumerable: false },
+        originDeltaY: { value: normZero(prevY - this._scrollTop), enumerable: false },
+        originShift: {
+          get: () => this.computeOriginShift(prevX, prevY, this._scrollLeft, this._scrollTop),
+          enumerable: false,
+        },
+        items: {
+          get: () => this.computeOriginShift(prevX, prevY, this._scrollLeft, this._scrollTop).items,
+          enumerable: false,
+        },
+        kernelSteps: { value: 0, enumerable: false },
+        kernelDeltaCalls: { value: 0, enumerable: false },
+        sendDeltaCalls: { value: 0, enumerable: false },
+      });
+    }
 
     if (changed) this._notifyScrollResult(result);
     return result;
@@ -449,6 +598,7 @@ export class ScrollModel {
     }
     if (offX === undefined) offX = 0;
     if (offY === undefined) offY = 0;
+    // Validate both deltas before mutating: a NaN on either axis must not move the other axis.
     assertFiniteNumber(offX, 'scrollBy.dx');
     assertFiniteNumber(offY, 'scrollBy.dy');
     return this.setScroll(this._scrollLeft + offX, this._scrollTop + offY);
@@ -576,14 +726,60 @@ export class ScrollModel {
     };
 
     this._children.set(childKey, record);
+    // M120: incremental child registration — only this child's origin row is refreshed now;
+    // the rest of the origin table is untouched (O(1) node visits for the registration itself).
     this._updateChildOriginRecord(record);
+    this._markChildDirty(childKey);
+    if (this._childIsSensitive(record)) this._sensitiveKeys.add(childKey);
+    else this._sensitiveKeys.delete(childKey);
+    if (this._childMayNeedOriginSync(record)) {
+      this._targetKeys.add(childKey);
+      // Count each unapplied target child once: re-registration of an already-counted unapplied
+      // child must not inflate the counter (keepApplied=false rows reset _originApplied below).
+      const alreadyCounted = existing && this._childMayNeedOriginSync(existing) && !existing._originApplied;
+      if (!record._originApplied && !alreadyCounted) {
+        this._unappliedSyncCount += 1;
+        this._dirtyUnapplied = true;
+      }
+    } else {
+      this._targetKeys.delete(childKey);
+    }
     return record;
   }
 
   unregisterChild(childKey) {
+    const wasTarget = this._targetKeys.has(childKey);
+    const prev = this._children.get(childKey);
     const existed = this._children.delete(childKey);
     this._originTable.delete(childKey);
+    this._dirtyChildKeys.delete(childKey);
+    this._sensitiveKeys.delete(childKey);
+    this._targetKeys.delete(childKey);
+    if (existed && wasTarget && prev && !prev._originApplied && this._unappliedSyncCount > 0) {
+      this._unappliedSyncCount -= 1;
+      this._dirtyUnapplied = this._unappliedSyncCount > 0;
+    }
     return existed;
+  }
+
+  _childMayNeedOriginSync(child) {
+    // A child needs target sync if it has G0 targets whose origin must be pushed. Targetless
+    // fixed children never move, and targetless scrolling children are handled by candidate
+    // axis-sensitivity alone (they still emit shift items on flush, but that is not "unapplied").
+    return child.targetHandles.length > 0
+      || (child.scheduler && typeof child.scheduler.getInstance === 'function'
+        && child.instanceId !== undefined);
+  }
+
+  _refreshDirtyUnapplied() {
+    this._dirtyUnapplied = this._unappliedSyncCount > 0;
+  }
+
+  _noteChildApplied(child, wasApplied) {
+    if (this._childMayNeedOriginSync(child) && !wasApplied && child._originApplied) {
+      if (this._unappliedSyncCount > 0) this._unappliedSyncCount -= 1;
+      this._dirtyUnapplied = this._unappliedSyncCount > 0;
+    }
   }
 
   hasChild(childKey) {
@@ -617,8 +813,10 @@ export class ScrollModel {
   }
 
   _computePositionForRecord(child, scrollLeft, scrollTop) {
+    this._nodeVisitCount += 1;
     let viewX;
     if (child.stickyLeft !== undefined) {
+      this._stickyEvalCount += 1;
       viewX = Math.max(child.localX - scrollLeft, child.stickyLeft);
     } else if (child.followsScroll) {
       viewX = child.localX - scrollLeft;
@@ -628,6 +826,7 @@ export class ScrollModel {
 
     let viewY;
     if (child.stickyTop !== undefined) {
+      this._stickyEvalCount += 1;
       viewY = Math.max(child.localY - scrollTop, child.stickyTop);
     } else if (child.followsScroll) {
       viewY = child.localY - scrollTop;
@@ -654,10 +853,22 @@ export class ScrollModel {
     this._originTable.set(child.key, { x: pos.originX, y: pos.originY, originX: pos.originX, originY: pos.originY });
   }
 
+  _childIsSensitive(child) {
+    return child.followsScroll || child.stickyTop !== undefined || child.stickyLeft !== undefined;
+  }
+
   _syncOriginTable() {
-    for (const child of this._children.values()) {
-      this._updateChildOriginRecord(child);
+    // M120: only scrolling/sticky children can have a stale origin row; fixed children keep the
+    // row already written at registration, so a pure scroll sync costs O(sensitive), not O(N).
+    for (const key of this._sensitiveKeys) {
+      const child = this._children.get(key);
+      if (child) this._updateChildOriginRecord(child);
     }
+    this._originTableDirty = false;
+    this._dirtyChildKeys.clear();
+    // M120: _dirtyUnapplied intentionally survives a table sync. A child can have a current
+    // cached origin yet still be unapplied (registered at nonzero scroll); hasPendingTargetSync
+    // relies on this flag to know a scan is needed. It clears only via _refreshDirtyUnapplied().
   }
 
   _makeShiftItem(child, pos, dx, dy) {
@@ -724,19 +935,51 @@ export class ScrollModel {
     assertFiniteNumber(toScrollTop, 'toScrollTop');
     const includeUnapplied = Boolean(opts && opts.includeUnapplied);
     const items = [];
-    for (const child of this.getChildren({ sorted: true })) {
+    // M120 candidate sets: only children that can actually change origin between the two scroll
+    // offsets (or that are dirty/unapplied/target-bearing on a flush) get position math. Pure
+    // fixed children without targets are never candidates; targetless children are never probed
+    // for target sync, so a pure scroll flush costs O(axis-sensitive), not O(N).
+    const axisXChanged = fromScrollLeft !== toScrollLeft;
+    const axisYChanged = fromScrollTop !== toScrollTop;
+    const byKey = new Map();
+    const visit = (child) => {
+      const xSensitive = child.followsScroll || child.stickyLeft !== undefined;
+      const ySensitive = child.followsScroll || child.stickyTop !== undefined;
+      const originMayChange = (axisXChanged && xSensitive) || (axisYChanged && ySensitive);
+      const isDirty = this._dirtyChildKeys.has(child.key);
+      const maySync = this._childMayNeedOriginSync(child);
+      let candidate = originMayChange || isDirty;
+      if (includeUnapplied && maySync && (!child._originApplied || isDirty)) candidate = true;
+      if (!candidate) return;
       const fromPos = this._computePositionForRecord(child, fromScrollLeft, fromScrollTop);
       const toPos = this._computePositionForRecord(child, toScrollLeft, toScrollTop);
       let itemDx = normZero(toPos.viewX - fromPos.viewX);
       let itemDy = normZero(toPos.viewY - fromPos.viewY);
-      const needsTargetSync = includeUnapplied && this._childNeedsTargetSync(child, toPos);
+      const needsTargetSync = includeUnapplied && maySync && this._childNeedsTargetSync(child, toPos);
       if (includeUnapplied && !child._originApplied && (toPos.originX !== 0 || toPos.originY !== 0 || needsTargetSync)) {
         itemDx = toPos.originX;
         itemDy = toPos.originY;
       }
       if (itemDx !== 0 || itemDy !== 0 || needsTargetSync) {
-        items.push(this._makeShiftItem(child, toPos, itemDx, itemDy));
+        byKey.set(child.key, this._makeShiftItem(child, toPos, itemDx, itemDy));
       }
+    };
+    if (axisXChanged || axisYChanged || includeUnapplied) {
+      for (const child of this._sensitiveKeys.size > 0 || this._targetKeys.size > 0
+        ? [...this._sensitiveKeys, ...this._targetKeys].map((k) => this._children.get(k)).filter(Boolean)
+        : this._children.values()) {
+        visit(child);
+      }
+      // Fixed-with-target children are not in _sensitiveKeys but must still be visited on flush.
+      for (const key of this._targetKeys) {
+        const child = this._children.get(key);
+        if (child && !this._sensitiveKeys.has(key)) visit(child);
+      }
+    }
+    // Preserve the historical (depth, insertionOrder) output order.
+    for (const child of this.getChildren({ sorted: true })) {
+      const item = byKey.get(child.key);
+      if (item) items.push(item);
     }
     return {
       dx: normZero(fromScrollLeft - toScrollLeft),
@@ -800,6 +1043,11 @@ export class ScrollModel {
   }
 
   hasPendingTargetSync() {
+    this._ensureOriginTableSynced();
+    // M120 fast path: a clean table plus fully applied origins means nothing is pending —
+    // no per-child scan. Only dirty/unapplied state falls back to the exact scan below.
+    const anyUnapplied = this._dirtyUnapplied || this._dirtyChildKeys.size > 0;
+    if (!anyUnapplied && !this._originTableDirty) return false;
     for (const child of this.getChildren({ sorted: false })) {
       const pos = this._computePositionForRecord(child, this._scrollLeft, this._scrollTop);
       if (this._childNeedsTargetSync(child, pos)) return true;
@@ -814,11 +1062,15 @@ export class ScrollModel {
   markOriginApplied(items) {
     for (const item of items) {
       const child = this._children.get(item.key !== undefined ? item.key : item.childKey);
-      if (child) child._originApplied = true;
+      if (!child) continue;
+      const wasApplied = child._originApplied;
+      child._originApplied = true;
+      this._noteChildApplied(child, wasApplied);
     }
   }
 
   applyOriginShiftToTargets(itemsOrShift) {
+    this._ensureOriginTableSynced();
     const items = Array.isArray(itemsOrShift)
       ? itemsOrShift
       : (itemsOrShift && Array.isArray(itemsOrShift.items) ? itemsOrShift.items : []);
@@ -845,12 +1097,15 @@ export class ScrollModel {
         );
         applied += 1;
       }
+      const wasApplied = child._originApplied;
       child._originApplied = true;
+      this._noteChildApplied(child, wasApplied);
     }
     return { applied, kernelSteps: 0, kernelDeltaCalls: 0 };
   }
 
   buildCullItems() {
+    this._ensureOriginTableSynced();
     const list = [];
     for (const child of this.getChildren({ sorted: true })) {
       const pos = this._computePositionForRecord(child, this._scrollLeft, this._scrollTop);
@@ -879,6 +1134,7 @@ export class ScrollModel {
       const vp = this._viewportRect;
       if (x < vp.x || x > vp.x + vp.w || y < vp.y || y > vp.y + vp.h) return null;
     }
+    this._ensureOriginTableSynced();
     const ordered = this.getChildren({ sorted: true });
     for (let i = ordered.length - 1; i >= 0; i -= 1) {
       const child = ordered[i];
