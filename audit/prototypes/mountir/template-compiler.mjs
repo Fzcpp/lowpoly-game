@@ -24,6 +24,10 @@ function finite(value, label) {
   return value;
 }
 
+// NOTE: when every value is already a finite number these return the caller's
+// own array (no copy), so normalized nodes alias raw input box/color arrays.
+// No in-place mutation of node box/color exists in mountir today; keep this
+// zero-copy shortcut in mind before adding any in-place writes downstream.
 function assertBox(box, label) {
   if (!Array.isArray(box) || box.length !== 4) throw new TypeError(`${label}: expected [x, y, w, h]`);
   const x = finite(box[0], `${label}[0]`);

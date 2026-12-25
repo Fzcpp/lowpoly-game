@@ -28,20 +28,35 @@ function normalizeAir1Bytes(source) {
   throw new TypeError('air1: expected Uint8Array or ArrayBuffer');
 }
 
-const PALETTE = [
-  [0.18, 0.34, 0.66, 1],
-  [0.24, 0.56, 0.84, 1],
-  [0.86, 0.62, 0.24, 1],
-  [0.32, 0.72, 0.52, 1],
-  [0.68, 0.36, 0.78, 1],
-  [0.82, 0.34, 0.38, 1],
-];
+// Shared node colors are frozen so an accidental in-place mutation of one
+// node's color/box fails loudly instead of silently polluting every node that
+// shares the constant (verified: no in-place color/box mutation in mountir).
+const PALETTE = Object.freeze([
+  Object.freeze([0.18, 0.34, 0.66, 1]),
+  Object.freeze([0.24, 0.56, 0.84, 1]),
+  Object.freeze([0.86, 0.62, 0.24, 1]),
+  Object.freeze([0.32, 0.72, 0.52, 1]),
+  Object.freeze([0.68, 0.36, 0.78, 1]),
+  Object.freeze([0.82, 0.34, 0.38, 1]),
+]);
 
 const TEXT_TAGS = new Set(['h1', 'h2', 'h3', 'p', 'span', 'i']);
-const TEXT_DARK = [0.1, 0.18, 0.34, 1];
-const TEXT_COLOR_FG = [1, 0.95, 0.72, 1];
-const PROGRESS_TRACK = [0.1, 0.14, 0.24, 1];
-const PROGRESS_FILL = [0.35, 0.86, 0.52, 1];
+const TEXT_DARK = Object.freeze([0.1, 0.18, 0.34, 1]);
+const TEXT_COLOR_FG = Object.freeze([1, 0.95, 0.72, 1]);
+const PROGRESS_TRACK = Object.freeze([0.1, 0.14, 0.24, 1]);
+const PROGRESS_FILL = Object.freeze([0.35, 0.86, 0.52, 1]);
+
+// Optional structural telemetry for the M268 regression test: when a caller
+// passes `adapterOptions._diagnosticCounter` (decode calls) or
+// `options._diagnosticCounter` (normalize calls) as `{ decodeCounts,
+// normalizeCounts }`, each open/materialize step is tallied by templateIndex
+// so tests can prove unselected templates are never opened/materialized.
+// Production callers never pass it, so the hot path stays allocation-free.
+function bumpCount(counter, bag, index) {
+  if (!counter) return;
+  const counts = counter[bag];
+  counts[index] = (counts[index] || 0) + 1;
+}
 
 // Deterministic visual layout for nodes of an M27 template descriptor, driven by explicit
 // style parameters (static M0a-derived AIR1 carries tag skeletons + slot layout, not prebaked CSS boxes).
@@ -64,7 +79,13 @@ function defaultBoxForNode(nodeIndex, tag, nodeCount, opts) {
   ];
 }
 
+// Public decode contract (pre-M268): ALWAYS return all N templates indexed by
+// templateIndex, regardless of adapterOptions.templateIndices. Callers such as
+// air1ToLayoutNodes index decoded.templates[ti] for ti in their own
+// templateIndices, so a partial decode silently drops templates. Selected-
+// template work lives in normalizeAir1Bundle below.
 export function decodeAir1WithM27(air1Bytes, adapterOptions = {}) {
+  const opts = adapterOptions || {};
   const bytes = normalizeAir1Bytes(air1Bytes);
   const descriptors = openTemplateDescriptors(bytes);
   const container = openContainer(bytes);
@@ -81,19 +102,9 @@ export function decodeAir1WithM27(air1Bytes, adapterOptions = {}) {
     byteLength: s.byteLength,
   }));
 
-  const selectedIndices = adapterOptions && adapterOptions.templateIndices
-    ? adapterOptions.templateIndices
-    : null;
-  if (selectedIndices) {
-    for (let si = 0; si < selectedIndices.length; si += 1) {
-      const ti = selectedIndices[si];
-      const desc = openTemplatePackage(bytes, { templateIndex: ti });
-      templates.push({ desc, nodes: materializeM27Nodes(desc, nodesU32, pool, adapterOptions) });
-    }
-  } else {
-    for (let ti = 0; ti < descriptors.length; ti += 1) {
-      templates.push({ desc: descriptors[ti], nodes: materializeM27Nodes(descriptors[ti], nodesU32, pool, adapterOptions) });
-    }
+  for (let ti = 0; ti < descriptors.length; ti += 1) {
+    bumpCount(opts._diagnosticCounter, 'decodeCounts', ti);
+    templates.push({ desc: descriptors[ti], nodes: materializeM27Nodes(descriptors[ti], nodesU32, pool, opts) });
   }
 
   return {
@@ -338,37 +349,79 @@ export function materializeM27TemplateAsPrototypeCompiled(decodedTemplate, optio
   };
 }
 
+// Keys consumed by normalizeAir1Bundle itself rather than by
+// materializeM27TemplateAsPrototypeCompiled; the name-only fast path is only
+// valid when options carries nothing beyond these keys (plus templateIndices).
+const NORMALIZE_ONLY_OPTION_KEYS = new Set(['templateIndices', 'bundleId', 'names', 'perTemplate', '_diagnosticCounter']);
+
+function hasOnlyNormalizeOptionKeys(options) {
+  for (const key of Object.keys(options)) {
+    if (!NORMALIZE_ONLY_OPTION_KEYS.has(key)) return false;
+  }
+  return true;
+}
+
 export function normalizeAir1Bundle(air1Bytes, options = {}) {
-  const decoded = decodeAir1WithM27(air1Bytes, options);
+  const bytes = normalizeAir1Bytes(air1Bytes);
+  const descriptors = openTemplateDescriptors(bytes);
+  const container = openContainer(bytes);
+  const stringsSec = container.sectionByType(SEC_STRINGS);
+  const pool = decodeStringPool(container.viewU8(stringsSec.index));
+  const nodesU32 = container.viewU32(container.sectionByType(SEC_NODES).index);
+  const sections = container.sections.map((s) => ({
+    sectionType: `0x${s.sectionType.toString(16).padStart(4, '0')}`,
+    elementStride: s.elementStride,
+    elementCount: s.elementCount,
+    byteOffset: s.byteOffset,
+    byteLength: s.byteLength,
+  }));
+
+  // Selected-template decode (M268): reuse descriptors[ti] from the single
+  // openTemplateDescriptors validation instead of re-validating the whole
+  // package via openTemplatePackage per selected template. descriptors[ti]
+  // is structurally identical to openTemplatePackage(bytes, { templateIndex: ti }).
+  // options.templateIndices.map preserves the pre-M268 error contract
+  // (non-array truthy values throw ".map is not a function"; out-of-range
+  // indices surface as TypeError reading 'desc', see entryDesc below).
+  const selectedDescs = options.templateIndices
+    ? options.templateIndices.map((i) => descriptors[i])
+    : descriptors;
+  const nameOnlyFastPath = hasOnlyNormalizeOptionKeys(options);
   const templates = {};
   const order = [];
-  const selected = decoded.templates;
-  for (let idx = 0; idx < selected.length; idx += 1) {
-    const td = selected[idx];
-    const baseOpts = options.perTemplate && options.perTemplate[td.desc.templateIndex] ? options.perTemplate[td.desc.templateIndex] : options;
-    const name = (options.names && options.names[idx]) || `air1T${td.desc.templateIndex}`;
-    // Avoid spreading options when there is nothing to override besides the name.
-    const compiled = (baseOpts === options && !options.names && !options.perTemplate)
-      ? materializeM27TemplateAsPrototypeCompiled(td, { name })
-      : materializeM27TemplateAsPrototypeCompiled(td, { ...baseOpts, name });
+  for (let idx = 0; idx < selectedDescs.length; idx += 1) {
+    const entryDesc = selectedDescs[idx];
+    // (entry === undefined ? undefined : { desc: entry }).desc keeps the
+    // pre-M268 out-of-range TypeError ("reading 'desc'") exactly: base held
+    // { desc, nodes } entries and read td.desc on an undefined entry.
+    const desc = (entryDesc === undefined ? undefined : { desc: entryDesc }).desc;
+    bumpCount(options._diagnosticCounter, 'decodeCounts', desc.templateIndex);
+    const td = { desc, nodes: materializeM27Nodes(desc, nodesU32, pool, options) };
+    const baseOpts = options.perTemplate && options.perTemplate[desc.templateIndex] ? options.perTemplate[desc.templateIndex] : options;
+    const name = (options.names && options.names[idx]) || `air1T${desc.templateIndex}`;
+    const materializeOpts = (baseOpts === options && nameOnlyFastPath)
+      ? { name }
+      : { ...baseOpts, name };
+    bumpCount(options._diagnosticCounter, 'normalizeCounts', desc.templateIndex);
+    const compiled = materializeM27TemplateAsPrototypeCompiled(td, materializeOpts);
     templates[compiled.name] = compiled;
     order.push(compiled.name);
   }
   return {
     format: 'air1-m27-bundle',
-    bundleId: options.bundleId || `air1-real-${decoded.byteLength}B`,
+    bundleId: options.bundleId || `air1-real-${bytes.byteLength}B`,
     templates,
     order,
     paramRows: { rows: [] },
     air1Meta: {
-      byteLength: decoded.byteLength,
-      magic: decoded.magic,
-      formatVersion: decoded.formatVersion,
-      schemaHash: decoded.schemaHash,
-      sections: decoded.sections,
-      templateCountTotal: decoded.descriptors.length,
+      byteLength: bytes.byteLength,
+      magic: Array.from(bytes.subarray(0, 4)).map((b) => String.fromCharCode(b)).join(''),
+      formatVersion: container.formatVersion,
+      schemaHash: container.schemaHash,
+      sections,
+      templateCountTotal: descriptors.length,
       mountedTemplateNames: order,
-      totalSlotsAcrossPackage: decoded.descriptors.reduce((a, d) => a + d.slotCount, 0),
+      totalSlotsAcrossPackage: descriptors.reduce((a, d) => a + d.slotCount, 0),
       loader: 'audit/src/ir-loader openTemplateDescriptors/openTemplatePackage',
     },
   };
