@@ -68,7 +68,7 @@ export const WX_ENV_IMPLEMENTED_APIS = Object.freeze([
   '__audit_getState',
 ]);
 
-// 显式拒绝面：常见但未实现，一律 fail-closed（枚举可查，便于审计）。
+// 显式拒绝面（89 项）：常见但未实现，一律 fail-closed（枚举可查，便于审计）。
 export const WX_ENV_UNSUPPORTED_APIS = Object.freeze([
   'login',
   'checkout',
@@ -208,6 +208,7 @@ function mergeSystemInfo(base, override) {
   if (!isPlainObject(override)) return out;
   for (const k of Object.keys(override)) {
     const v = override[k];
+    if (v === undefined) continue;
     if (isPlainObject(v) && isPlainObject(out[k])) {
       out[k] = { ...out[k], ...clonePlain(v) };
     } else {
@@ -497,8 +498,8 @@ class ShimFileSystem {
           if (!hit.found) return done(cb, fsError('readFile', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
           if (hit.packageOnly) return done(cb, fsError('readFile', `package file ${p} is read-only via packageFiles; seed files map to read bytes`, 'WX_SHIM_PACKAGE_READONLY'));
           const bytes = toUint8Array(hit.value);
-          if (o.encoding) return Promise.resolve(done(cb, null, { data: bytesToString(bytes, o.encoding), errMsg: 'readFile:ok' }));
-          return Promise.resolve(done(cb, null, { data: bytes.slice().buffer, errMsg: 'readFile:ok' }));
+          if (o.encoding) return done(cb, null, { data: bytesToString(bytes, o.encoding), errMsg: 'readFile:ok' });
+          return done(cb, null, { data: bytes.slice().buffer, errMsg: 'readFile:ok' });
         } catch (e) { return done(cb, fsError('readFile', e.message, e.code || 1)); }
       },
       readFileSync(filePath, encoding) {
@@ -562,23 +563,27 @@ class ShimFileSystem {
       rmdir(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'rmdir');
-        assertFsPath(o.dirPath, 'rmdir');
-        const p = normalizePath(o.dirPath);
-        if (!self._dirs.has(p)) return done(cb, fsError('rmdir', `no such directory ${p}`, 'WX_SHIM_DIR_NOT_FOUND'));
-        for (const f of self._files.keys()) {
-          if (f.startsWith(p + '/')) return done(cb, fsError('rmdir', `directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY'));
-        }
-        self._dirs.delete(p);
-        return done(cb, null, { errMsg: 'rmdir:ok' });
+        try {
+          assertFsPath(o.dirPath, 'rmdir');
+          const p = normalizePath(o.dirPath);
+          if (!self._dirs.has(p)) return done(cb, fsError('rmdir', `no such directory ${p}`, 'WX_SHIM_DIR_NOT_FOUND'));
+          for (const f of self._files.keys()) {
+            if (f.startsWith(p + '/')) return done(cb, fsError('rmdir', `directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY'));
+          }
+          self._dirs.delete(p);
+          return done(cb, null, { errMsg: 'rmdir:ok' });
+        } catch (e) { return done(cb, fsError('rmdir', e.message, e.code || 1)); }
       },
       unlink(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'unlink');
-        assertFsPath(o.filePath, 'unlink');
-        const p = normalizePath(o.filePath);
-        if (self._packageFiles.has(p)) return done(cb, fsError('unlink', `cannot unlink package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
-        if (!self._files.delete(p)) return done(cb, fsError('unlink', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
-        return done(cb, null, { errMsg: 'unlink:ok' });
+        try {
+          assertFsPath(o.filePath, 'unlink');
+          const p = normalizePath(o.filePath);
+          if (self._packageFiles.has(p)) return done(cb, fsError('unlink', `cannot unlink package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+          if (!self._files.delete(p)) return done(cb, fsError('unlink', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
+          return done(cb, null, { errMsg: 'unlink:ok' });
+        } catch (e) { return done(cb, fsError('unlink', e.message, e.code || 1)); }
       },
       unlinkSync(filePath) {
         assertFsPath(filePath, 'unlinkSync');
@@ -608,6 +613,9 @@ class ShimFileSystem {
         if (!self._dirs.has(p) && p !== '.') throw Object.assign(new Error(`readdirSync:fail no such directory ${p}`), { errCode: 'WX_SHIM_DIR_NOT_FOUND' });
         const names = new Set();
         for (const f of self._files.keys()) if (dirnamePosix(f) === p) names.add(basenamePosix(f));
+        for (const d of self._dirs) {
+          if (d !== p && dirnamePosix(d) === p) names.add(basenamePosix(d));
+        }
         for (const pk of self._packageFiles) if (dirnamePosix(pk) === p) names.add(basenamePosix(pk));
         return [...names].sort();
       },
@@ -633,24 +641,34 @@ class ShimFileSystem {
       saveFile(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'saveFile');
-        // shim 形态：tempFilePath 只是逻辑名；落到 userDataPath 下内存文件并回 savedFilePath。
-        const temp = assertFsPath(o.tempFilePath, 'saveFile');
-        const saved = `${self._userDataPath}/${basenamePosix(normalizePath(temp))}`;
-        const hit = self._lookup(normalizePath(temp));
-        if (hit.found && !hit.packageOnly) self._files.set(normalizePath(saved), toUint8Array(hit.value));
-        return done(cb, null, { savedFilePath: saved, errMsg: 'saveFile:ok' });
+        try {
+          assertFsPath(o.tempFilePath, 'saveFile');
+          const tempNorm = normalizePath(o.tempFilePath);
+          const hit = self._lookup(tempNorm);
+          if (!hit.found) return done(cb, fsError('saveFile', `temp file not found ${tempNorm}`, 'WX_SHIM_FILE_NOT_FOUND'));
+          if (hit.packageOnly || self._packageFiles.has(tempNorm)) {
+            return done(cb, fsError('saveFile', `cannot save package file ${tempNorm}`, 'WX_SHIM_PACKAGE_READONLY'));
+          }
+          const saved = `${self._userDataPath}/${basenamePosix(tempNorm)}`;
+          self._files.set(normalizePath(saved), toUint8Array(hit.value).slice());
+          return done(cb, null, { savedFilePath: saved, errMsg: 'saveFile:ok' });
+        } catch (e) { return done(cb, fsError('saveFile', e.message, e.code || 1)); }
       },
       appendFile(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'appendFile');
-        assertFsPath(o.filePath, 'appendFile');
-        const p = normalizePath(o.filePath);
-        const prev = self._files.has(p) ? toUint8Array(self._files.get(p)) : new Uint8Array(0);
-        const add = typeof o.data === 'string' ? stringToBytes(o.data, o.encoding) : toUint8Array(o.data);
-        const merged = new Uint8Array(prev.length + add.length);
-        merged.set(prev, 0); merged.set(add, prev.length);
-        self._files.set(p, merged);
-        return done(cb, null, { errMsg: 'appendFile:ok' });
+        try {
+          assertFsPath(o.filePath, 'appendFile');
+          const p = normalizePath(o.filePath);
+          if (self._packageFiles.has(p)) return done(cb, fsError('appendFile', `cannot append to package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+          const prev = self._files.has(p) ? toUint8Array(self._files.get(p)) : new Uint8Array(0);
+          const add = typeof o.data === 'string' ? stringToBytes(o.data, o.encoding) : toUint8Array(o.data);
+          const merged = new Uint8Array(prev.length + add.length);
+          merged.set(prev, 0); merged.set(add, prev.length);
+          self._files.set(p, merged);
+          self._addParentDirs(p);
+          return done(cb, null, { errMsg: 'appendFile:ok' });
+        } catch (e) { return done(cb, fsError('appendFile', e.message, e.code || 1)); }
       },
       getFileInfo(opts) {
         const o = isPlainObject(opts) ? opts : {};
@@ -751,7 +769,9 @@ export function createWxEnv(options = {}) {
   );
   const schedule = typeof options.schedule === 'function'
     ? options.schedule
-    : (typeof queueMicrotask === 'function' ? (fn) => { queueMicrotask(fn); } : (fn) => { fn(); });
+    : (typeof queueMicrotask === 'function'
+      ? (fn) => { queueMicrotask(fn); }
+      : (fn) => { Promise.resolve().then(fn); });
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
   const rafIdGen = (() => { let n = 0; return () => { n += 1; return n; }; })();
   const rafQueue = new Map();
@@ -768,7 +788,7 @@ export function createWxEnv(options = {}) {
       canvas,
       _type: type,
     };
-    // 2d 最小面
+    // 2d 最小面；measureText 为近似公式（每字符 0.6em），非真实字体度量。
     ctx.measureText = (text) => {
       const s = String(text === null || text === undefined ? '' : text);
       const fontSize = typeof ctx.fontSize === 'number' ? ctx.fontSize : 16;
@@ -806,10 +826,12 @@ export function createWxEnv(options = {}) {
     };
     ctx.createLinearGradient = (x0, y0, x1, y1) => ({ addColorStop: () => undefined });
     ctx.createRadialGradient = (x0, y0, x1, y1) => ({ addColorStop: () => undefined });
-    // webgl 最小占位：方法存在性计数 + VERSION 字符串（不承诺渲染）。
-    ctx.VERSION = type === 'webgl2' ? 'WebGL 2.0 (audit-shim)' : 'WebGL 1.0 (audit-shim)';
+    // webgl 最小占位：常量定义与 getParameter 共用（不承诺渲染）。
+    // 0x1F02 为 gl.VERSION；字符串经 gl.getParameter(gl.VERSION) 返回。
+    ctx.VERSION = 0x1f02;
+    ctx.VERSION_STRING = type === 'webgl2' ? 'WebGL 2.0 (audit-shim)' : 'WebGL 1.0 (audit-shim)';
     ctx.getParameter = (pname) => {
-      if (pname === ctx.VERSION_PROP) return ctx.VERSION;
+      if (pname === ctx.VERSION) return ctx.VERSION_STRING;
       return 0;
     };
     ctx.getExtension = () => null;

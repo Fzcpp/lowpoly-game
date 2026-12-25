@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 
 import {
   WX_BUILD_SCHEMA_VERSION,
@@ -50,6 +51,9 @@ test('synthetic build writes main+subpackage layout and passes package gate', ()
     const outDir = path.join(tmp, 'out', 'wx');
     const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'game.json'), 'utf8'));
     assert.deepEqual(manifest.subpackages, [{ name: 'audit-smoke', root: 'games/audit-smoke' }]);
+    const launcherSrc = fs.readFileSync(path.join(outDir, 'game.js'), 'utf8');
+    assert.ok(!launcherSrc.includes('App('), 'launcher must not use mini-program App()');
+    assert.ok(launcherSrc.includes('loadSubpackage'), 'launcher must trigger subpackage load');
     const bin = fs.readFileSync(path.join(outDir, 'games', 'audit-smoke', 'package.bin'));
     const container = openContainer(new Uint8Array(bin.buffer, bin.byteOffset, bin.byteLength));
     assert.equal(container.magic, 'AIR1');
@@ -84,7 +88,7 @@ test('--ir build copies a real AIR1 file into its subpackage', () => {
   });
 });
 
-test('invalid AIR1 input is rejected before writing', () => {
+test('invalid AIR1 input is rejected before writing (outDir stays absent)', () => {
   withTempDir('audit-wx-build-bad-', (tmp) => {
     const badPath = path.join(tmp, 'bad.air1');
     fs.writeFileSync(badPath, Uint8Array.from([0x00, 0x01, 0x02, 0x03]));
@@ -92,7 +96,68 @@ test('invalid AIR1 input is rejected before writing', () => {
       () => buildWxPackage({ cwd: tmp, ir: [badPath], outDir: 'out/bad' }),
       (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_AIR1',
     );
+    const outDir = path.join(tmp, 'out', 'bad');
+    assert.equal(fs.existsSync(outDir), false, 'no partial artifacts may be written on invalid AIR1');
+    const code = runCli(['--ir', badPath, '--out', 'out/bad'], {
+      stdout: { write: () => undefined },
+      stderr: { write: () => undefined },
+      cwd: tmp,
+    });
+    assert.equal(code, 2);
+    assert.equal(fs.existsSync(outDir), false);
   });
+});
+
+test('rebuild into same outDir clears stale subpackages', () => {
+  withTempDir('audit-wx-build-rebuild-', (tmp) => {
+    buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'first-game', outDir: 'out/re' });
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 're', 'games', 'first-game', 'package.bin')));
+    const second = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'second-game', outDir: 'out/re' });
+    assert.equal(second.gate.pass, true);
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 're', 'games', 'first-game')), false, 'stale subpackage must be removed');
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 're', 'games', 'second-game', 'package.bin')));
+    const again = runPackageGate({ dir: path.join(tmp, 'out', 're') });
+    assert.equal(again.pass, true);
+    assert.equal(again.actual.subpackages.length, 1);
+  });
+});
+
+test('launcher runs in a wx-only vm sandbox without ReferenceError and triggers loadSubpackage', () => {
+  withTempDir('audit-wx-build-launcher-', (tmp) => {
+    buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/vm' });
+  const src = fs.readFileSync(path.join(tmp, 'out', 'vm', 'game.js'), 'utf8');
+    const calls = [];
+    const sandbox = {
+      console: { log: () => undefined, error: () => undefined },
+      module: { exports: {} },
+      exports: {},
+      wx: {
+        loadSubpackage(opts) {
+          calls.push(opts.name);
+          if (opts && typeof opts.success === 'function') opts.success({});
+          return undefined;
+        },
+      },
+    };
+    vm.createContext(sandbox);
+    assert.doesNotThrow(() => vm.runInContext(src, sandbox));
+    assert.deepEqual(calls, ['audit-smoke']);
+    // 无 wx 宿主时仅 console/module/exports：也不应抛 ReferenceError。
+    const bare = { console: sandbox.console, module: { exports: {} }, exports: {} };
+    vm.createContext(bare);
+    assert.doesNotThrow(() => vm.runInContext(src, bare));
+  });
+});
+
+test('mutually exclusive input modes and missing templates dir are usage errors', () => {
+  assert.throws(
+    () => buildWxPackage({ synthetic: true, ir: ['x.air1'] }),
+    (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_INPUT_MODE',
+  );
+  const silent = { stdout: { write: () => undefined }, stderr: { write: () => undefined } };
+  assert.equal(runCli(['--ir', 'x.air1', '--synthetic'], silent), 2);
+  assert.equal(runCli(['--ir', 'x.air1', '--templates', 'tpl'], silent), 2);
+  assert.equal(runCli(['--templates', 'no-such-dir-xyz'], silent), 2);
 });
 
 test('plan rejects empty input and duplicate game ids', () => {

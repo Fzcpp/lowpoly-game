@@ -1,5 +1,6 @@
-// audit 最小 wx-entry 逻辑（纯逻辑层，构建期由 tools/wx-build 生成
-// CommonJS 薄壳引用本契约；本文件自身不启动任何宿主副作用）。
+// audit 最小 wx-entry 逻辑（纯逻辑层：宿主在主包 game.js 启动器
+// 成功回调后调用本契约的载荷读取面；构建期不复制本模块源码，
+// 本文件自身不启动任何宿主副作用）。
 //
 // 职责：
 // 1) bootToken 代次守卫（docs/07 §3.3）：每次 start 新建 token，stop 后
@@ -15,7 +16,7 @@
 
 import { openContainer } from '../../ir/container.mjs';
 import { SEC_STRINGS } from '../../ir-loader/format.mjs';
-import { createUtf16StringPoolReader } from '../../ir-wx/utf16-pool.mjs';
+import { openAir1StringPoolReader } from '../../ir-wx/air1-pool-view.mjs';
 
 export const WX_ENTRY_SCHEMA_VERSION = 'audit-wx-entry/1';
 export const WX_ENTRY_EVIDENCE_LAYER = 'L1-static-host-shim';
@@ -73,7 +74,10 @@ export function assertTokenLive(token, label) {
 }
 
 export function isTokenLive(token) {
-  return Boolean(token && token.stopped !== true);
+  if (!token || typeof token !== 'object') return false;
+  if (token.stopped === true) return false;
+  if (typeof token.stopped !== 'boolean') return false;
+  return true;
 }
 
 export function createWxEntry(options = {}) {
@@ -199,8 +203,9 @@ export function createWxEntry(options = {}) {
     const secIdx = container.sections.findIndex((s) => s.sectionType === SEC_STRINGS);
     if (secIdx >= 0) {
       try {
-        const reader = createUtf16StringPoolReader(container.viewU8(secIdx));
-        strings = reader;
+        // 复用 ir-wx/air1-pool-view：校验 elementStride=0 与目录 elementCount
+        // 和池头 stringCount 一致（原直接 createUtf16StringPoolReader 漏此两项）。
+        strings = openAir1StringPoolReader(container);
       } catch (e) {
         const err = new WxEntryError(`readAir1Package(${subName}/${relPath}): string pool reader failed: ${e && e.message ? e.message : String(e)}`, 'WX_ENTRY_STRING_POOL_FAILED');
         err.cause = e;

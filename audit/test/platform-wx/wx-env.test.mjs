@@ -199,6 +199,113 @@ test('installWxEnv mounts and dispose restores prior wx', () => {
   assert.equal('wx' in bare, false);
 });
 
+test('API surface counts are 27 implemented / 89 unsupported, disjoint and unique', () => {
+  assert.equal(WX_ENV_IMPLEMENTED_APIS.length, 27);
+  assert.equal(WX_ENV_UNSUPPORTED_APIS.length, 89);
+  assert.equal(new Set(WX_ENV_UNSUPPORTED_APIS).size, 89);
+  assert.equal(new Set(WX_ENV_IMPLEMENTED_APIS).size, 27);
+  const impl = new Set(WX_ENV_IMPLEMENTED_APIS);
+  for (const n of WX_ENV_UNSUPPORTED_APIS) assert.ok(!impl.has(n), `overlap on ${n}`);
+});
+
+test('appendFile honours packageFiles read-only guard and appends writable files', () => {
+  const { wx } = makeEnv();
+  const fsm = wx.getFileSystemManager();
+  const failPayloads = [];
+  fsm.appendFile({
+    filePath: 'games/audit-smoke/game.js',
+    data: 'evil',
+    fail: (e) => failPayloads.push(e),
+    success: () => assert.fail('append to package file must not succeed'),
+  });
+  assert.equal(failPayloads.length, 1);
+  assert.equal(failPayloads[0].errCode, 'WX_SHIM_PACKAGE_READONLY');
+  assert.throws(() => fsm.readFileSync('games/audit-smoke/game.js'), (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY');
+  // 可写文件正常追加。
+  let okMsg = null;
+  fsm.appendFile({ filePath: 'notes.txt', data: '!', success: (r) => { okMsg = r.errMsg; } });
+  assert.equal(okMsg, 'appendFile:ok');
+  assert.equal(fsm.readFileSync('notes.txt', 'utf8'), 'hello shim!');
+});
+
+test('saveFile fails closed for missing temp and package-only temp', () => {
+  const { wx } = makeEnv();
+  const fsm = wx.getFileSystemManager();
+  const run = (opts) => {
+    const seen = { success: null, fail: null };
+    fsm.saveFile({ ...opts, success: (r) => { seen.success = r; }, fail: (e) => { seen.fail = e; } });
+    return seen;
+  };
+  const missing = run({ tempFilePath: 'does/not/exist.bin' });
+  assert.equal(missing.success, null);
+  assert.equal(missing.fail.errCode, 'WX_SHIM_FILE_NOT_FOUND');
+  const pkg = run({ tempFilePath: 'games/audit-smoke/game.js' });
+  assert.equal(pkg.success, null);
+  assert.equal(pkg.fail.errCode, 'WX_SHIM_PACKAGE_READONLY');
+  // 存在且可写 temp 正常保存并落盘。
+  fsm.writeFileSync('tmp/in.bin', Uint8Array.from([7, 7, 7]));
+  const ok = run({ tempFilePath: 'tmp/in.bin' });
+  assert.ok(ok.success && ok.success.errMsg === 'saveFile:ok');
+  assert.match(ok.success.savedFilePath, /in\.bin$/);
+  assert.deepEqual([...fsm.readFileSync(ok.success.savedFilePath)], [7, 7, 7]);
+});
+
+test('async FS invalid paths go through fail callback, never throw synchronously', () => {
+  const { wx } = makeEnv();
+  const fsm = wx.getFileSystemManager();
+  const fails = [];
+  const fail = (e) => fails.push(e);
+  fsm.rmdir({ dirPath: '', fail });
+  fsm.unlink({ filePath: '', fail });
+  fsm.appendFile({ filePath: '', data: 'x', fail });
+  fsm.saveFile({ tempFilePath: '', fail });
+  assert.equal(fails.length, 4);
+  for (const f of fails) assert.equal(f.errCode, 'WX_SHIM_INVALID_PATH');
+});
+
+test('partial resize merges only provided keys', () => {
+  const { wx } = makeEnv();
+  wx.__audit_dispatchResize({ windowWidth: 400 });
+  const info = wx.getSystemInfoSync();
+  assert.equal(info.windowWidth, 400);
+  assert.equal(info.windowHeight, 844);
+});
+
+test('readdirSync lists subdirectories like async readdir', () => {
+  const { wx } = makeEnv();
+  const fsm = wx.getFileSystemManager();
+  fsm.writeFileSync('dir/sub/inner.txt', 'x');
+  fsm.writeFileSync('dir/top.txt', 'y');
+  const syncNames = fsm.readdirSync('dir');
+  assert.ok(syncNames.includes('sub'), `readdirSync must list subdir, got ${syncNames}`);
+  assert.ok(syncNames.includes('top.txt'));
+  let asyncNames = null;
+  fsm.readdir({ dirPath: 'dir', success: (r) => { asyncNames = r.files; } });
+  assert.deepEqual(asyncNames, syncNames);
+});
+
+test('GL VERSION constant and getParameter agree; measureText is the documented approximation', () => {
+  const { wx } = makeEnv();
+  const glCanvas = wx.createOffscreenCanvas({ width: 8, height: 8 });
+  const gl = glCanvas.getContext('webgl2');
+  assert.equal(gl.VERSION, 0x1f02);
+  assert.equal(gl.getParameter(gl.VERSION), 'WebGL 2.0 (audit-shim)');
+  assert.equal(gl.getParameter(0x1f02), 'WebGL 2.0 (audit-shim)');
+  const ctx2d = wx.createOffscreenCanvas({ width: 8, height: 8 }).getContext('2d');
+  // 近似公式：每字符 0.6em，默认 fontSize 16。
+  assert.equal(ctx2d.measureText('abcd').width, 4 * 16 * 0.6);
+});
+
+test('readFile callback API does not return a Promise', () => {
+  const { wx } = makeEnv();
+  const fsm = wx.getFileSystemManager();
+  let payload = null;
+  const ret = fsm.readFile({ filePath: 'notes.txt', encoding: 'utf8', success: (r) => { payload = r; } });
+  assert.ok(!(ret instanceof Promise), 'wx readFile must not return Promise in shim shape');
+  assert.equal(ret, payload);
+  assert.equal(payload.data, 'hello shim');
+});
+
 test('invalid system info is rejected at construction', () => {
   assert.throws(
     () => createWxEnv({ systemInfo: { windowWidth: 0 } }),

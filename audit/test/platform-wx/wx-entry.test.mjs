@@ -42,6 +42,9 @@ test('entry loads subpackage then reads AIR1 package with string pool', async ()
   assert.ok(strings, 'string pool reader must be present for SEC_STRINGS');
   assert.ok(strings.size >= 1);
   assert.equal(strings.materializeString(0), 'audit-wx-build-template');
+  // 经 ir-wx/air1-pool-view 打开（sectionInfo 仅该路径附加），目录数与池头一致。
+  assert.ok(strings.sectionInfo, 'reader must come via air1-pool-view (sectionInfo present)');
+  assert.equal(strings.sectionInfo.elementCount, strings.size);
 });
 
 test('readPackageFile rejects path traversal and unknown subpackages', async () => {
@@ -86,6 +89,15 @@ test('second start requires stop first', () => {
   const t2 = entry.start();
   assert.equal(t2.generation, 2);
   entry.stop();
+});
+
+test('isTokenLive rejects tokens without a boolean stopped field', () => {
+  assert.equal(isTokenLive({}), false);
+  assert.equal(isTokenLive({ stopped: 'no' }), false);
+  assert.equal(isTokenLive(null), false);
+  assert.equal(isTokenLive(undefined), false);
+  assert.equal(isTokenLive({ stopped: false }), true);
+  assert.equal(isTokenLive({ stopped: true }), false);
 });
 
 test('createBootToken returns a fresh live token', () => {

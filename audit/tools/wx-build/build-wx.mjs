@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // audit 最小 wx 构建链路（纯 Node，无第三方依赖）：
-// - 主包：game.json + project.config.json + game.js（启动器，CommonJS 薄壳）
-// - 分包：games/<id>/game.json 声明的 root 下放 IR 模板数据 package.bin
+// - 主包：game.json + project.config.json + game.js（小游戏 IIFE 启动器，
+//   触发 wx.loadSubpackage 加载分包；分包根 game.js 在成功时自动执行）
+// - 分包：games/<id>/ 下放 IR 模板数据 package.bin
 //   （AIR1 .bin 原样入包，不 gzip、不 JSON 化；docs/07 §3.4/§9.4）
-// - 模板数据来源：`--ir <path.air1>` 显式单个模板包（构建期校验
+// - 模板数据来源（互斥）：`--ir <path.air1>` 显式单个模板包（构建期校验
 //   openContainer 通过后才写入），或 `--templates <dir>` 目录下 *.air1
-//   按文件名排序的确定性多模板模式（每个包生成 games/<id>/package.bin，
-//   多于一个分包时按 --split 命名分包）。
+//   按文件名排序的确定性多模板模式（每个包生成 games/<id>/package.bin），
+//   或 `--synthetic` 最小合法夹具。
 // - 构建完成后以 fail 级语义调用既有 wx-package-gate
 //   （runPackageGate）核验产物目录：任一硬门失败即以非零退出码结束
 //   （docs/07 §2.1/§2.2/§9.4 第 2 条，绝不 warn 放行）。
@@ -52,17 +53,6 @@ function assertGameId(id, label) {
   return id;
 }
 
-function assertSafeRelPath(rel, label) {
-  const s = toPosix(rel);
-  if (!s || s.startsWith('/') || s.includes('\0') || /^[A-Za-z]:/.test(s) || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(s)) {
-    throw new WxBuildError(`${label}: unsafe path "${String(rel)}"`, 'WX_BUILD_UNSAFE_PATH');
-  }
-  const segs = s.split('/');
-  for (const seg of segs) {
-    if (seg === '..') throw new WxBuildError(`${label}: path contains ".." segment: ${rel}`, 'WX_BUILD_UNSAFE_PATH');
-  }
-  return s;
-}
 
 // 构造最小合法 AIR1 模板字节（供默认/测试夹具；真实调用方传 --ir 时校验后原样写）。
 export function buildMinimalAir1(options = {}) {
@@ -96,7 +86,18 @@ export function slugFromAir1Path(p) {
   return assertGameId(id.toLowerCase(), 'slugFromAir1Path');
 }
 
+function assertInputModeExclusive(options) {
+  const modes = [];
+  if (options.ir) modes.push('--ir');
+  if (options.templatesDir) modes.push('--templates');
+  if (options.synthetic === true) modes.push('--synthetic');
+  if (modes.length > 1) {
+    throw new WxBuildError(`input modes are mutually exclusive, got ${modes.join(' + ')} (pass exactly one of --ir / --templates / --synthetic)`, 'WX_BUILD_INVALID_INPUT_MODE');
+  }
+}
+
 export function collectTemplateInputs(options = {}) {
+  assertInputModeExclusive(options);
   const cwd = path.resolve(options.cwd || process.cwd());
   const inputs = [];
   if (options.ir) {
@@ -109,7 +110,16 @@ export function collectTemplateInputs(options = {}) {
   }
   if (options.templatesDir) {
     const dir = path.resolve(cwd, String(options.templatesDir));
-    const names = fs.readdirSync(dir).filter((n) => n.toLowerCase().endsWith('.air1')).sort();
+    let entries;
+    try {
+      const st = fs.statSync(dir);
+      if (!st.isDirectory()) throw new WxBuildError(`--templates "${String(options.templatesDir)}" is not a directory`, 'WX_BUILD_INVALID_TEMPLATES_DIR');
+      entries = fs.readdirSync(dir);
+    } catch (e) {
+      if (e instanceof WxBuildError) throw e;
+      throw new WxBuildError(`--templates directory not found: ${dir} (${e && e.message ? e.message : String(e)})`, 'WX_BUILD_INVALID_TEMPLATES_DIR');
+    }
+    const names = entries.filter((n) => n.toLowerCase().endsWith('.air1')).sort();
     for (const n of names) {
       inputs.push({ sourcePath: path.join(dir, n), gameId: slugFromAir1Path(n) });
     }
@@ -150,17 +160,36 @@ function writeBytesFile(absPath, bytes) {
   fs.writeFileSync(absPath, bytes);
 }
 
-function launcherGameJs() {
+export function launcherGameJs(plan) {
+  // 小游戏主包启动器（纯 IIFE，无 App()）：触发 wx.loadSubpackage；
+  // 分包根 game.js 由宿主在加载成功时自动执行，载荷读取面走
+  // src/platform/wx/wx-entry.mjs 契约（AIR1 经 openContainer 解析）。
+  // 零/单文件 vm 沙箱（仅 console/module/exports/wx）可直接执行本脚本。
+  const names = (plan && plan.templates ? plan.templates : []).map((t) => t.gameId);
   return [
-    "'use strict';",
-    '// audit wx-build launcher (generated). Minimal CJS shell: main package',
-    '// only records the entry; subpackage loading is driven by wx-entry logic.',
-    "// Evidence: L1-static-file-bytes-only; not L3 simulator / L4 device proof.",
-    'App({',
-    '  onLaunch() {',
-    "    console.log('[audit-wx-build] launcher onLaunch');",
-    '  },',
-    '});',
+    '(function () {',
+    "  'use strict';",
+    '  // audit wx-build launcher (generated). Evidence: L1-static-file-bytes-only;',
+    '  // not L3 simulator / L4 device proof. Subpackage roots auto-execute on',
+    '  // loadSubpackage success; payload reads go through wx-entry contract.',
+    `  var SUBPACKAGES = ${JSON.stringify(names)};`,
+    "  var wxApi = (typeof wx !== 'undefined' && wx) ? wx : null;",
+    "  if (wxApi && typeof wxApi.loadSubpackage === 'function') {",
+    '    SUBPACKAGES.forEach(function (name) {',
+    '      wxApi.loadSubpackage({',
+    '        name: name,',
+    '        success: function () {',
+    "          console.log('[audit-wx-build] subpackage loaded: ' + name);",
+    '        },',
+    '        fail: function (error) {',
+    "          console.error('[audit-wx-build] subpackage load failed: ' + name, error);",
+    '        },',
+    '      });',
+    '    });',
+    '  } else {',
+    "    console.log('[audit-wx-build] launcher: wx.loadSubpackage unavailable in this host');",
+    '  }',
+    '})();',
     '',
   ].join('\n');
 }
@@ -203,8 +232,16 @@ export function planWxBuild(options = {}) {
 export function buildWxPackage(options = {}) {
   const plan = planWxBuild(options);
   const outDir = plan.outDir;
-  // 输出目录安全：只允许写到 out/ 子树或显式 --out 目录（调用方负责）；
-  // 已存在产物先清同名分包目录，避免旧 .bin 残留顶替。
+
+  // 1) 先对全部模板校验并载入字节（非法 AIR1 在写任何文件之前即拒绝，
+  //    outDir 不留半成品）。2) 校验通过后清空并重建 outDir 再写入，
+  //    避免重建同目录残留旧分包污染包体门。
+  const loadedTemplates = plan.templates.map((item) => ({
+    item,
+    bytes: loadTemplateBytes(item, options),
+  }));
+
+  fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
 
   const manifest = {
@@ -228,12 +265,11 @@ export function buildWxPackage(options = {}) {
   written.push('game.json');
   writeTextFile(path.join(outDir, 'project.config.json'), `${JSON.stringify(projectConfig, null, 2)}\n`);
   written.push('project.config.json');
-  writeTextFile(path.join(outDir, 'game.js'), launcherGameJs());
+  writeTextFile(path.join(outDir, 'game.js'), launcherGameJs(plan));
   written.push('game.js');
 
   const air1Manifest = [];
-  for (const item of plan.templates) {
-    const bytes = loadTemplateBytes(item, options);
+  for (const { item, bytes } of loadedTemplates) {
     const binRel = `games/${item.gameId}/package.bin`;
     writeBytesFile(path.join(outDir, binRel), bytes);
     written.push(binRel);
@@ -373,6 +409,10 @@ export function runCli(argv, io = {}) {
     if (e instanceof WxBuildError) {
       stderr.write(`[wx-build] build error [${e.code}]: ${e.message}\n`);
       return e.code && String(e.code).startsWith('WX_BUILD_INVALID') ? EXIT_USAGE_ERROR : EXIT_BUILD_FAILED;
+    }
+    if (e instanceof Error && (e.code === 'ENOENT' || e.code === 'ENOTDIR' || e.code === 'EACCES')) {
+      stderr.write(`[wx-build] input error [${e.code}]: ${e.message}\n`);
+      return EXIT_USAGE_ERROR;
     }
     stderr.write(`[wx-build] unexpected error: ${e && e.message ? e.message : String(e)}\n`);
     return EXIT_BUILD_FAILED;
