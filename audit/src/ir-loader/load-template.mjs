@@ -292,7 +292,7 @@ function internalValidatePackage(source, options, label) {
   const tplExtU32 = container.viewU32(tplExtSec.index);
 
   const templatesMeta = new Array(templateCount);
-  const seenTemplateIds = new Set();
+  const seenTemplateIds = new Map();
   const seenTemplateKeys = new Set();
   for (let t = 0; t < templateCount; t += 1) {
     const tb = t * TEMPLATE_U32_FIELDS;
@@ -307,10 +307,11 @@ function internalValidatePackage(source, options, label) {
     const flags = tplU32[tb + 7];
 
     const templateIdValue = tplExtU32[eb + 1];
-    if (seenTemplateIds.has(templateIdValue) && variantKeyStrIdx === U32_NONE && variantOfTemplateId === U32_NONE) {
-      throw new Error(`${label}: duplicate templateId ${templateIdValue} (template[${t}] collides with an earlier template)`);
+    const identityKey = `${templateIdValue}#${variantKeyStrIdx}#${variantOfTemplateId}`;
+    if (seenTemplateIds.has(identityKey)) {
+      throw new Error(`${label}: duplicate templateId ${templateIdValue} (template[${t}] has the same (templateId, variantKey, variantOf) identity as template[${seenTemplateIds.get(identityKey)}])`);
     }
-    seenTemplateIds.add(templateIdValue);
+    seenTemplateIds.set(identityKey, t);
     const templateKeyValue = tplExtU32[eb];
     if (seenTemplateKeys.has(templateKeyValue)) {
       throw new Error(`${label}: duplicate templateKeyU32 ${templateKeyValue} (template[${t}] collides with an earlier template)`);
@@ -650,14 +651,33 @@ function resolveTemplateIndex(ctx, options, label) {
     }
     select(opts.templateIndex, 'templateIndex');
   }
+  let idMatches = null;
   if (hasId) {
-    const idx = ctx.templatesMeta.findIndex((m) => m.templateId === opts.templateId);
-    if (idx < 0) throw new Error(`${label}: templateId ${opts.templateId} not found in package (${count} templates)`);
-    select(idx, 'templateId');
+    const matches = [];
+    for (let i = 0; i < count; i += 1) {
+      if (ctx.templatesMeta[i].templateId === opts.templateId) matches.push(i);
+    }
+    if (matches.length === 0) throw new Error(`${label}: templateId ${opts.templateId} not found in package (${count} templates)`);
+    if (matches.length > 1) {
+      if (resolved !== -1) {
+        if (!matches.includes(resolved)) {
+          throw new Error(`${label}: conflicting template selector (templateId resolves to templates [${matches.join(', ')}], earlier selector resolved to template[${resolved}])`);
+        }
+      } else if (!hasKey) {
+        throw new Error(`${label}: ambiguous templateId ${opts.templateId} matches ${matches.length} templates [${matches.join(', ')}]; disambiguate with templateIndex or templateKeyU32`);
+      }
+      // hasKey 时由下方 templateKeyU32 选择器选定唯一行，并校验该行 ∈ matches 集合（见 hasKey 分支）
+      idMatches = matches;
+    } else {
+      select(matches[0], 'templateId');
+    }
   }
   if (hasKey) {
     const idx = ctx.templatesMeta.findIndex((m) => m.templateKeyU32 === opts.templateKeyU32);
     if (idx < 0) throw new Error(`${label}: templateKeyU32 ${opts.templateKeyU32} not found in package (${count} templates)`);
+    if (idMatches !== null && !idMatches.includes(idx)) {
+      throw new Error(`${label}: conflicting template selector (templateKeyU32 resolves to template[${idx}], not in templateId matches [${idMatches.join(', ')}])`);
+    }
     select(idx, 'templateKeyU32');
   }
   return resolved;

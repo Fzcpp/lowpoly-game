@@ -311,3 +311,140 @@ test('adversarial-5: accepted-state matrix (documented tolerance stays accepted,
   assert.equal(isValidPackage('AIR1'), false);
   assert.equal(isValidPackage(undefined), false);
 });
+
+test('adversarial-8 (M187): template identity is order-independent; identical (templateId, variantKey, variantOf) rows are rejected', () => {
+  // 变体行在前、基础行在后必须与正序同样合法（行序不得改变合法性结论）
+  const variantFirst = buildTemplatePackage({
+    templates: [
+      { templateKeyU32: 2, templateId: 5, variantKey: 'other', defaultBytes: { f32: [2] } },
+      { templateKeyU32: 1, templateId: 5, defaultBytes: { f32: [1] } },
+    ],
+  });
+  const vf = openTemplateDescriptors(variantFirst);
+  assert.equal(vf.length, 2);
+  assert.deepEqual(vf.map((d) => [d.templateId, d.variantKey]), [[5, 'other'], [5, null]]);
+
+  // 同 templateId + 同 variantKey 的两行是同一身份的不同实现：builder 与 loader 都必须拒绝
+  assert.throws(() => buildTemplatePackage({
+    templates: [
+      { templateKeyU32: 1, templateId: 5, variantKey: 'x', defaultBytes: { f32: [1] } },
+      { templateKeyU32: 2, templateId: 5, variantKey: 'x', defaultBytes: { f32: [2] } },
+    ],
+  }), /duplicate templateId/i);
+  const tampered = cloneBytes(variantFirst);
+  const ext = dirInfo(tampered, SEC_TEMPLATE_EXT);
+  const tplDir = dirInfo(tampered, SEC_TEMPLATES);
+  // 模板[1]（基础行）改成与模板[0]完全相同的 variantKeyStrIdx：两行同 id 同 variantKey
+  viewOf(tampered).setUint32(tplDir.byteOffset + 32 + 4, viewOf(tampered).getUint32(tplDir.byteOffset + 4, true), true);
+  assert.equal(ext.elementCount, 2);
+  assertRejectedEverywhere(tampered, /duplicate templateId/i, 'loader identical variant identity');
+
+  // 真重复（两行同 id 且都非变体）仍然拒绝（不放宽既有硬门）
+  assert.throws(() => buildTemplatePackage({
+    templates: [
+      { templateKeyU32: 1, templateId: 5, defaultBytes: { f32: [1] } },
+      { templateKeyU32: 2, templateId: 5, defaultBytes: { f32: [2] } },
+    ],
+  }), /duplicate templateId/i);
+});
+
+test('adversarial-9 (M187): selecting by templateId that matches multiple variant rows is ambiguous and rejected', () => {
+  const bytes = buildTemplatePackage({
+    templates: [
+      { templateKeyU32: 1, templateId: 5, defaultBytes: { f32: [1] } },
+      { templateKeyU32: 2, templateId: 5, variantKey: 'other', defaultBytes: { f32: [2] } },
+    ],
+  });
+  // 单一 templateId 命中多行时不得静默取首行；须用 templateIndex/templateKeyU32 或与之组合消歧
+  assert.throws(() => openTemplatePackage(bytes, { templateId: 5 }), /ambiguous/i);
+  assert.equal(openTemplatePackage(bytes, { templateId: 5, templateIndex: 1 }).templateIndex, 1);
+  assert.equal(openTemplatePackage(bytes, { templateId: 5, templateKeyU32: 2 }).templateIndex, 1);
+  assert.equal(openTemplatePackage(bytes, { templateId: 5, templateIndex: 0 }).templateIndex, 0);
+  // 唯一 templateId 仍正常命中
+  assert.equal(openTemplatePackage(bytes, { templateId: 5, templateIndex: 0 }).templateKeyU32, 1);
+  const unique = fixture();
+  assert.equal(openTemplatePackage(unique, { templateId: 20 }).templateIndex, 1);
+
+  // P1-1（round1 复查）：templateId 多命中时 templateKeyU32 的行必须属于 id 命中集合，
+  // 跨行 key 不得静默送错行（key 行 templateId≠所请求 id 时抛 conflicting）
+  const three = buildTemplatePackage({
+    templates: [
+      { templateKeyU32: 1, templateId: 5, defaultBytes: { f32: [1] } },
+      { templateKeyU32: 2, templateId: 5, variantKey: 'other', defaultBytes: { f32: [2] } },
+      { templateKeyU32: 3, templateId: 6, defaultBytes: { f32: [3] } },
+    ],
+  });
+  assert.throws(() => openTemplatePackage(three, { templateId: 5, templateKeyU32: 3 }), /conflicting/i);
+  assert.equal(openTemplatePackage(three, { templateId: 6, templateKeyU32: 3 }).templateIndex, 2);
+  assert.equal(openTemplatePackage(three, { templateId: 5, templateKeyU32: 2 }).templateIndex, 1);
+});
+
+test('adversarial-10 (M187): builder never emits a package its own loader rejects (default-key collision)', () => {
+  // 第二行省略 templateKeyU32，其默认键等于 templateId(7)，与首行显式键 7 碰撞：
+  // builder 必须在写出前诚实拒绝并点名默认键来源，而不是产出 loader 拒绝的包
+  assert.throws(() => buildTemplatePackage({
+    templates: [
+      { templateKeyU32: 7, templateId: 9, defaultBytes: { f32: [1] } },
+      { templateId: 7, defaultBytes: { f32: [2] } },
+    ],
+  }), /duplicate templateKeyU32 7/i);
+  // validate:false 是显式逃生口，仍允许产出（调用方自担）；但默认路径必须拒绝
+  const escaped = buildTemplatePackage({
+    validate: false,
+    templates: [
+      { templateKeyU32: 7, templateId: 9, defaultBytes: { f32: [1] } },
+      { templateId: 7, defaultBytes: { f32: [2] } },
+    ],
+  });
+  assert.equal(isValidPackage(escaped), false, 'validate:false escape hatch still emits the invalid package by design');
+  // 无碰撞的省略键形态仍然合法（不误伤既成默认派生）
+  const ok = buildTemplatePackage({
+    templates: [
+      { templateId: 7, defaultBytes: { f32: [1] } },
+      { templateKeyU32: 8, templateId: 9, defaultBytes: { f32: [2] } },
+    ],
+  });
+  assert.equal(validatePackage(ok).valid, true);
+});
+
+test('adversarial-11 (M187): compensating-strengthened acceptance matrix (documented tolerance vs strictness)', () => {
+  const clean = fixture();
+  // 已登记宽容面保持接受：尾部未达字节、未知区段重复、模板标志位透传、variantOf 前向/自引用行下标
+  const trailing = new Uint8Array(clean.byteLength + 8);
+  trailing.set(clean);
+  trailing.fill(0xee, clean.byteLength);
+  assert.equal(isValidPackage(trailing), true, 'trailing bytes beyond last section stay tolerated (container contract)');
+
+  // 未知区段（0x0100）重复两份：未知区段不消费，重复不改变结论（与已知布局区段重复拒绝相对照）
+  const withDupUnknown = rebuildWithMutation(clean, (secs) => {
+    secs.push({ sectionType: 0x0100, flags: 0, elementStride: 4, elementCount: 1, bytes: Uint8Array.of(1, 2, 3, 4) });
+    secs.push({ sectionType: 0x0100, flags: 0, elementStride: 4, elementCount: 1, bytes: Uint8Array.of(5, 6, 7, 8) });
+  });
+  assert.equal(isValidPackage(withDupUnknown), true, 'duplicate unknown sections stay tolerated');
+
+  // 已知可选布局区段重复（SEC_DRAW_PLAN）仍拒绝——与未知区段宽容相对照，锁住分区边界
+  const withDraw = buildTemplatePackage({
+    templates: [{ templateKeyU32: 1, defaultBytes: { f32: [1] } }],
+    drawPlan: [[0, 0, 0, 0]],
+  });
+  const dupDraw = rebuildWithMutation(withDraw, (secs) => {
+    const dp = secs.find((s) => s.sectionType === 0x0006);
+    secs.push({ ...dp, bytes: new Uint8Array(dp.bytes) });
+  });
+  assert.equal(isValidPackage(dupDraw), false, 'duplicate SEC_DRAW_PLAN (layout-checked) must stay rejected');
+
+  // 截断诚实性补强：合法包截掉尾部任意 1..8 字节（对齐填充区内）同样拒绝，不因「只少了填充」放行
+  for (const cut of [1, 2, 3, 4, 5, 8]) {
+    assert.equal(isValidPackage(clean.slice(0, clean.byteLength - cut)), false, `truncated by ${cut}B must be rejected`);
+  }
+  // 重复打开确定性：同一包两次 open 的描述符深相等（默认池数值与选择器结果一致）
+  const a = openTemplatePackage(clean, { templateIndex: 1 });
+  const b = openTemplatePackage(clean, { templateIndex: 1 });
+  assert.deepEqual(
+    { id: a.templateId, key: a.templateKeyU32, slots: a.slots.map((s) => s.name), f32: Array.from(a.defaultBytes.f32) },
+    { id: b.templateId, key: b.templateKeyU32, slots: b.slots.map((s) => s.name), f32: Array.from(b.defaultBytes.f32) },
+  );
+  // 选择器类型严格性：字符串/布尔选择器不得被隐式数值转换后命中
+  assert.throws(() => openTemplatePackage(clean, { templateId: '10' }), /not found/i);
+  assert.throws(() => openTemplatePackage(clean, { templateIndex: '1' }), /out of range/i);
+});
