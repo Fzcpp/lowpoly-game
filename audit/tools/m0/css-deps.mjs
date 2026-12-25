@@ -932,11 +932,19 @@ export function computeCssDepsForSkeleton(skeletonAnalysis, rules) {
   };
 }
 
+function resolveInsideGameDir(gameDir, rel) {
+  const absDir = path.resolve(String(gameDir));
+  const abs = path.resolve(absDir, String(rel));
+  const r = path.relative(absDir, abs);
+  const inside = r === '' || (!r.startsWith('..' + path.sep) && r !== '..' && !path.isAbsolute(r));
+  return inside ? abs : null;
+}
+
 export function loadProductionCss(gameDir, manifest) {
   const sources = [];
   for (const rel of manifest.cssFiles || []) {
-    const abs = path.join(gameDir, rel);
-    if (fs.existsSync(abs)) {
+    const abs = resolveInsideGameDir(gameDir, rel);
+    if (abs && fs.existsSync(abs)) {
       sources.push({ file: rel, css: fs.readFileSync(abs, 'utf8'), lineOffset: 0 });
     }
   }
@@ -1048,12 +1056,25 @@ export function computeGameCssDependencies({ gameDir, manifest, fragments, skele
   const depsByShape = new Map();
   const byTemplateSourceId = {};
 
+  const cacheKeyFor = (sk) => {
+    const hosts = Array.isArray(sk.hostContexts) ? sk.hostContexts : [];
+    const hostKey = hosts.map((h) => JSON.stringify([
+      h.tag || null,
+      Array.isArray(h.staticClasses) ? h.staticClasses : [],
+      Array.isArray(h.possibleClasses) ? h.possibleClasses : [],
+      Array.isArray(h.dynamicClassCandidates) ? h.dynamicClassCandidates : [],
+      h.staticId || null,
+    ])).join('|');
+    return `${sk.componentShapeKey}::${hostKey}`;
+  };
+
   for (const frag of fragments) {
     const sk = skeletonForFragment(frag);
-    if (!depsByShape.has(sk.componentShapeKey)) {
-      depsByShape.set(sk.componentShapeKey, computeCssDepsForSkeleton(sk, loaded.rules));
+    const cacheKey = cacheKeyFor(sk);
+    if (!depsByShape.has(cacheKey)) {
+      depsByShape.set(cacheKey, computeCssDepsForSkeleton(sk, loaded.rules));
     }
-    byTemplateSourceId[frag.templateSourceId] = depsByShape.get(sk.componentShapeKey);
+    byTemplateSourceId[frag.templateSourceId] = depsByShape.get(cacheKey);
   }
 
   const depsList = fragments.map((f) => byTemplateSourceId[f.templateSourceId]);
