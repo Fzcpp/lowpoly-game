@@ -234,6 +234,28 @@ test('redactSensitive removes passwords, tokens, bearer headers, private keys, s
   assertNoCredentials(serialized);
 
   assert.throws(() => assertNoCredentials('token = "ghp_1234567890abcdefghijklmno"'));
+  // Keys that merely contain a credential word must not leak plaintext, and
+  // values shared between paths must be fully redacted (aliases and DAGs).
+  const aliased = redactSensitive({
+    user_credentials: 'hunter2secret',
+    'api-key': 'sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234',
+    passwd: 'hunter2secret',
+  });
+  assert.equal(aliased.user_credentials, '[REDACTED]');
+  assert.equal(aliased['api-key'], '[REDACTED]');
+  assert.equal(aliased.passwd, '[REDACTED]');
+  const shared = { token: 'ghp_1234567890abcdefghijklmno', plain: 'value-ok' };
+  const dag = redactSensitive({ first: shared, second: shared });
+  assert.equal(dag.second.plain, 'value-ok');
+  assert.equal(containsCredentialPattern(JSON.stringify(dag)), false);
+  assert.equal(containsCredentialPattern('passwd=hunter2secret'), true);
+  assert.equal(containsCredentialPattern('sshpass -p hunter2secret run'), true);
+  // A true cycle is still collapsed without recursing forever.
+  const cyclic = { plain: 'value-ok' };
+  cyclic.self = cyclic;
+  const cyclicClean = redactSensitive(cyclic);
+  assert.equal(cyclicClean.plain, 'value-ok');
+  assert.equal(cyclicClean.self, '[CIRCULAR]');
 });
 
 test('validateRemoteWorkDir and buildRemoteCleanupCommand accept only ~/audit-work/m84-remote subtree', () => {
@@ -275,6 +297,21 @@ test('validateRemoteWorkDir and buildRemoteCleanupCommand accept only ~/audit-wo
     assert.equal(cmd.command, undefined);
   }
 
+  // Nested subdirectories of every allowed form must be accepted; a
+  // trailing dot in the last segment must not be mistaken for a dot segment.
+  for (const good of [
+    '~/audit-work/m84-remote/run-1/sub_2/deeper-3',
+    '/home/ubuntu/audit-work/m84-remote/run-1/sub_2',
+    '~/audit-work/m84-remote/a.',
+    '~/audit-work/m84-remote/a..',
+  ]) {
+    assert.equal(validateRemoteWorkDir(good).ok, true, good);
+    assert.equal(buildRemoteCleanupCommand(good).ok, true, good);
+  }
+  // The upload root itself has no subdirectories.
+  assert.equal(validateRemoteWorkDir('~/audit-work/m84-remote-upload/sub').ok, false);
+  assert.equal(validateRemoteWorkDir('/home/ubuntu/audit-work/m84-remote-upload/sub').ok, false);
+
   const setup = buildRemoteSetupScript('~/audit-work/m84-remote/run-test');
   assert.equal(setup.includes('\r'), false);
   assert.ok(setup.includes('set -eu'));
@@ -296,6 +333,13 @@ test('parseArgs defaults, flags, validation and --help dry-run via CLI', () => {
 
   assert.throws(() => parseArgs(['--host', 'bad host; rm -rf /']));
   assert.throws(() => parseArgs(['--remote-dir', '/tmp']));
+  // A value-taking flag without a value must fail honestly instead of
+  // silently storing undefined (which later crashes mkdir/write).
+  assert.throws(() => parseArgs(['--out-dir']));
+  assert.throws(() => parseArgs(['--out-dir=']));
+  assert.throws(() => parseArgs(['--host']));
+  // Unknown flags must be rejected even when --help is also present.
+  assert.throws(() => parseArgs(['--help', '--bogus-flag']));
 
   const cli = spawnSync(process.execPath, [path.join(TOOLS_DIR, 'run-remote-verify.mjs'), '--help'], {
     encoding: 'utf8',
@@ -322,7 +366,12 @@ test('orchestration source files use LF only, no eval(/new Function, and orchest
     assert.equal(raw.includes('\r'), false, `${rel} must use LF only`);
     assert.equal(raw.includes('eval('), false, `${rel} must not contain eval(`);
     assert.equal(raw.includes('new Function'), false, `${rel} must not contain new Function`);
-    assert.equal(raw.includes('sshpass'), false, `${rel} must not contain sshpass usage`);
+    // The password-helper pattern name may appear only as a credential
+    // detector in lib/common.mjs, never as a spawned command.
+    if (rel !== 'lib/common.mjs') {
+      assert.equal(raw.includes('sshpass'), false, `${rel} must not contain sshpass usage`);
+    }
+    assert.equal(/spawn\w*\([^)]*sshpass/.test(raw), false, `${rel} must not spawn sshpass`);
   }
   const orch = fs.readFileSync(path.join(TOOLS_DIR, 'run-remote-verify.mjs'), 'utf8');
   assert.ok(orch.includes("'-o', 'BatchMode=yes'"));
@@ -369,6 +418,22 @@ test('boxesToSnapshot and compareBoxSnapshots detect bit differences and exact p
   assert.equal(cmp.equal, false);
   assert.equal(cmp.bitExact, false);
   assert.ok(cmp.maxAbsError > 0);
+  // Empty snapshots never prove parity, and one-sided boxes break equality.
+  assert.equal(compareBoxSnapshots({}, {}).bitExact, false);
+  assert.equal(compareBoxSnapshots({}, {}).equal, false);
+  assert.equal(compareBoxSnapshots(a, {}).bitExact, false);
+  // Missing or malformed columns compare as NaN, never as an exact match.
+  const shortRow = compareBoxSnapshots({ r: [0, 0, 100] }, b);
+  assert.equal(shortRow.bitExact, false);
+  const nanRow = compareBoxSnapshots({ r: [NaN, 0, 100, 40, 0, 0, 100, 40, 14, 2] }, a);
+  assert.equal(nanRow.bitExact, false);
+  // Duplicate keys in boxesToSnapshot must not silently overwrite each other.
+  assert.throws(() => boxesToSnapshot({
+    nodeKeys: ['r', 'r'], x: [0, 1], y: [0, 0], w: [1, 1], h: [1, 1],
+    contentX: [0, 0], contentY: [0, 0], contentW: [1, 1], contentH: [1, 1],
+    baselineY: [0, 0], lineCount: [1, 1],
+  }));
+  assert.throws(() => boxesToSnapshot({ nodeKeys: ['r'] }));
 });
 
 test('buildDeltaPlan + buildCleanDescriptorFromPlan and real wasm runKernelCoreVerification pass 100 deltas in Node', async () => {
@@ -414,3 +479,66 @@ test('renderMarkdownReport renders valid Chinese markdown from minimal report an
   assert.match(md, /M84 远端 Linux Chromium 自有内核与字体度量验证报告/);
   assertNoCredentials(md);
 });
+
+test('renderMarkdownReport never fabricates pass evidence for skipped or fatal reports', () => {
+  const skippedMd = renderMarkdownReport({
+    skipped: true,
+    reason: 'remote verification not explicitly enabled',
+    overallPass: false,
+    generatedAt: '2026-12-25T00:00:00.000Z',
+    gitCommit: 'abc123',
+    environment: { hostAlias: 'audit-tencent' },
+    browserFindings: [],
+    remoteCleanup: { keptRemote: false, validationOk: false },
+  });
+  assert.match(skippedMd, /SKIP/);
+  assert.equal(skippedMd.includes('全部通过 **'), false);
+  assert.equal(skippedMd.includes('未发现 M71'), false);
+  assert.equal(skippedMd.includes('0**（公开仓'), false);
+  assert.equal(skippedMd.includes('undefined'), false, 'skipped markdown must not print undefined evidence');
+
+  const fatalMd = renderMarkdownReport({
+    fatalError: 'Remote runner did not produce structured JSON result',
+    overallPass: false,
+    generatedAt: '2026-12-25T00:00:00.000Z',
+    gitCommit: 'abc123',
+    environment: { hostAlias: 'audit-tencent' },
+    browserFindings: [],
+    remoteCleanup: { keptRemote: false, validationOk: false },
+  });
+  assert.match(fatalMd, /FAIL/);
+  assert.equal(fatalMd.includes('全部通过 **'), false);
+  assert.equal(fatalMd.includes('未发现 M71'), false);
+  assert.equal(fatalMd.includes('0**（公开仓'), false);
+  assert.equal(fatalMd.includes('undefined'), false, 'fatal markdown must not print undefined evidence');
+});
+
+test('parseNodeTestSummary keeps counters honest when counts are missing or duplicated', () => {
+  assert.deepEqual(extractSummaryCounts('plain output without counters'), {
+    tests: 0, pass: 0, fail: 0, skipped: 0, cancelled: 0, todo: 0,
+  });
+  const duplicated = [
+    'ℹ tests 10', 'ℹ tests 99',
+    'ℹ pass 8', 'ℹ pass 0',
+    'ℹ fail 2', 'ℹ fail 0',
+    'ℹ cancelled 0', 'ℹ skipped 1', 'ℹ todo 0',
+  ].join('\n');
+  assert.deepEqual(extractSummaryCounts(duplicated), {
+    tests: 10, pass: 8, fail: 2, skipped: 1, cancelled: 0, todo: 0,
+  });
+  const zeroByDefault = [
+    'ℹ tests 10', 'ℹ pass 10', 'ℹ fail 0',
+    'ℹ cancelled 0', 'ℹ skipped 0', 'ℹ todo 0',
+  ].join('\n');
+  assert.deepEqual(extractSummaryCounts(zeroByDefault), {
+    tests: 10, pass: 10, fail: 0, skipped: 0, cancelled: 0, todo: 0,
+  });
+});
+
+function extractSummaryCounts(text) {
+  const summary = parseNodeTestSummary(text);
+  return {
+    tests: summary.tests, pass: summary.pass, fail: summary.fail,
+    skipped: summary.skipped, cancelled: summary.cancelled, todo: summary.todo,
+  };
+}
