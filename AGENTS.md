@@ -100,6 +100,14 @@ site/                   生成产物，不提交（site/typora/<id>/ 是适配�
 - `typora/golden/` 是原版 Chrome 生成的黄金样本，任何实现都不能自己产出期望值；`typora/out/`、`typora/verify-output/` 是本地产物，不要提交。
 - 微信小游戏：入口 `src/page/wx-entry.js`，打包 `node tools/build-wx.mjs <game>`；`compat/src/platform/wx.js` 与 `src/page/wx-globals.js` 提供平台/全局 shim。小游戏 `fetch` 不是标准 Response，wasm 加载必须保留 `arrayBuffer + instantiate` 兜底。
 - 发布顺序：typora 子仓库 commit + push → 总站 `git add typora` bump gitlink → 提交 `main` → 等 CI。性能基线、测量入口与优化清单见 `typora/docs/PERFORMANCE.md`。
+## audit 项目（GitHub Flow 精简版 PR 工作流）
+
+- `audit/` 是独立开源仓 `Fzcpp/audit`（GitHub public，许可证 PolyForm Noncommercial 1.0.0），单一事实源为 `audit/AGENTS.md` 与 `audit/docs/12-WORKFLOW-PR-FLOW.md`；本地 `tower-base-20261224` 是 Tower 集成基线及过渡期镜像，最终以 `main` 为唯一长期主干。
+- 分支模型（2026-12-25 用户拍板）：`main` 唯一长期分支（集成+发布基线，受保护），短命 `feat/<mission>-<slug>` / `fix/<slug>` / `docs/<slug>` / `chore/<slug>` 分支合并后自动删除，里程碑才切 `release/<milestone>`、紧急修复切 `hotfix/<slug>`；**不设 `dev` 分支**（曾建远端 `dev` 已删除）。
+- 合入流程：短命分支 → PR 到 `main` → 必需状态检查 `scope-guard` 与 `directed-tests`（`.github/workflows/pr-gate.yml`、`audit/tools/pr-gate/`）→ 独立评审结论同步 PR 评论并打 `review-clean`（同账号无法原生 approve，标签门为第一阶段，独立 bot 双人评审为后续升级）→ 串行合并队列 → 合并后自动删分支。
+- 状态标签：`coding`、`review-needed`、`changes-requested`、`review-clean`、`ready-to-merge`、`ci-failing`、`blocked`；PR 模板必填 mission、scope、基线 commit、定向测试真实退出码、硬门未改声明与证据分层标签（【代码实证】【估算/推断】【未证实待验】）。硬门阈值零放宽，局部/纯 Node 证据不得写成里程碑硬门全过。
+- Tower 映射：worker 完工=PR Ready；reviewer=PR 评论+标签；`tower.merge`=合并队列；过渡期 worker 仍不 push/不开 PR，由 Chief 按 `audit/docs/12-WORKFLOW-PR-FLOW.md` 同步公开仓；推送/评论/标签自动化桥 `tools/pr-gate/pr-bridge.mjs`（M198）完成并评审通过后再切换。token 只从环境变量 `GITHUB_TOKEN`/`GH_TOKEN` 读取，严禁打印、回显或落盘。
+
 ## 运行与构建
 
 - 新克隆：`git clone --recurse-submodules ...`。
