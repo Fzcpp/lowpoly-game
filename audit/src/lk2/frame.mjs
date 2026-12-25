@@ -754,13 +754,18 @@ function isCanonicalInlineEntryObject(entry) {
   if (text !== null && typeof text !== 'string') return false;
   const textOffset = ownBundleField(entry, 'textOffset');
   if (textOffset === undefined) return false;
-  if (textOffset !== null && !(Number.isInteger(textOffset) && textOffset >= 0 && textOffset <= 0xffffffff)) return false;
+  if (textOffset !== null && !(Number.isInteger(textOffset) && textOffset >= 0 && textOffset <= 0xffffffff && !Object.is(textOffset, -0))) return false;
   const advances = ownBundleField(entry, 'advances');
   if (advances === undefined || !isCanonicalAdvancesArray(advances)) return false;
   const advanceOnly = ownBundleField(entry, 'advanceOnly');
   if (advanceOnly !== true && advanceOnly !== false) return false;
   const firstLine = ownBundleField(entry, 'firstLine');
-  if (firstLine === undefined) return true; // buildTextBundleFromShaped omits firstLine; normalize adds null
+  if (firstLine === undefined) {
+    // buildTextBundleFromShaped omits firstLine; normalize adds null. But
+    // normalizeInlineEntry reads the snake_case first_line alias via pick,
+    // so any defined own alias must take the canonical path instead.
+    return ownBundleField(entry, 'first_line') === undefined;
+  }
   return isCanonicalFirstLineObject(firstLine);
 }
 
@@ -772,7 +777,7 @@ export function isAlreadyNormalizedBundleForMount(input) {
   const fontMetrics = ownBundleField(input, 'fontMetrics');
   if (fontMetrics === undefined || !isCanonicalFontMetricsObject(fontMetrics)) return false;
   const metricsRev = ownBundleField(input, 'metricsRev');
-  if (!(Number.isInteger(metricsRev) && metricsRev >= 0 && metricsRev <= 0xffffffff)) return false;
+  if (!(Number.isInteger(metricsRev) && metricsRev >= 0 && metricsRev <= 0xffffffff && !Object.is(metricsRev, -0))) return false;
   const inline = ownBundleField(input, 'inline');
   if (inline === null) return true;
   if (!Array.isArray(inline)) return false;

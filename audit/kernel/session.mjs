@@ -443,6 +443,11 @@ function rawStyleMemoKey(styleObj) {
     for (let i = 0; i < keys.length; i += 1) {
       const key = keys[i];
       if (key.length === 0) return null;
+      // Accessor properties cannot be keyed safely: normalizeStyle reads each
+      // value twice (.filter + loop), so a non-idempotent getter can produce
+      // a different normalized style than the single read used for the key.
+      const desc = Object.getOwnPropertyDescriptor(styleObj, key);
+      if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) return null;
       const value = styleObj[key];
       if (value === undefined) continue;
       if (value === null || typeof value === 'string' || typeof value === 'boolean') {
