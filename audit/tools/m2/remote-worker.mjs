@@ -32,7 +32,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { bridgeArmVerdict } from './bridge-verdict.mjs';
-import { settleWaitInPage, pauseInfiniteInPage, resumeInfiniteInPage, seekInfiniteInPage, SETTLE_WAIT_MS } from './settle-wait.mjs';
+import { settleWaitInPage, resumeInfiniteInPage, seekInfiniteInPage, SETTLE_EVALUATE_MS } from './settle-wait.mjs';
 
 const require = createRequire('/opt/audit-runner-tools/node_modules/');
 const { chromium } = require('playwright');
@@ -182,7 +182,16 @@ async function runArm(browser, game, arm, payload) {
         // A settle failure must never fail the step — the snapshot
         // still records whatever state exists, honestly.
         try {
-          await withStepTimeout(page.evaluate(settleWaitInPage, SETTLE_WAIT_MS + 500), SETTLE_WAIT_MS + 2000, `settle(${s.name})`);
+          const settleResult = await withStepTimeout(page.evaluate(settleWaitInPage, SETTLE_EVALUATE_MS), SETTLE_EVALUATE_MS + 1500, `settle(${s.name})`);
+          // Observability (M301-R1 P2-3): settleWaitInPage resolves
+          // silently when its internal deadline fires, so the outer
+          // settle FAIL line below cannot prove the fallback never
+          // ran. Log any internal timeout as its own line.
+          if (settleResult && settleResult.timedOut) {
+            rec.settleTimedOut = true;
+            rec.settleTimedOutCount = settleResult.timedOutCount || 1;
+            logLine(`settle TIMEOUT ${s.name} count=${rec.settleTimedOutCount} (internal deadline fallback; snapshotting anyway)`);
+          }
         } catch (err) {
           logLine(`settle FAIL ${s.name} (${String(err && err.message ? err.message : err).slice(0, 160)}); snapshotting anyway`);
         }

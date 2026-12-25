@@ -11,10 +11,11 @@ import {
   resumeInfiniteInPage,
   seekInfiniteInPage,
   SETTLE_WAIT_MS,
+  SETTLE_EVALUATE_MS,
 } from '../../tools/m2/settle-wait.mjs';
 import {
   GAME_STEPS,
-  GLOBAL_LIVE_FIELDS_FOR_ZERO_TOLERANCE,
+  M2_ZERO_RECT_TOLERANCE,
   getGameSteps,
   getGameLiveFields,
   assertValidSteps,
@@ -29,6 +30,11 @@ const AUDIT_ROOT = path.resolve(HERE, '..', '..');
 // wait itself), A2 metro menu-only trajectory, clash exit parity,
 // zero-tolerance guard. All pure-Node: a fake document drives the
 // in-page functions through vm so no browser is needed.
+// M301-R1 hardening: the settle tests now prove PENDING behaviour
+// (settle does not resolve while a finite animation is unfinished; a
+// no-op settle fails), the timeout test asserts a lower bound, and the
+// zero-tolerance guard parses declared values analytically across all
+// tools/m2 sources (a `0.5` declaration must go red).
 // ---------------------------------------------------------------------------
 
 function fakeAnimation({ iterations = 1, playState = 'running', finishSynchronously = true } = {}) {
@@ -55,6 +61,7 @@ function fakePage(animations) {
     document: { getAnimations: () => animations.slice() },
     requestAnimationFrame: (cb) => { rafQueue.push(cb); return rafQueue.length; },
     setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (t) => clearTimeout(t),
     Promise,
     console,
   };
@@ -65,6 +72,21 @@ function fakePage(animations) {
   return { ctx, flushRaf };
 }
 
+async function flushMicrotasksAndRaf(rounds, flushRaf, delayMs = 0) {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+    flushRaf();
+    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+  }
+}
+
+test('M301 teeth: worker removes the unused pauseInfiniteInPage import and derives budgets from SETTLE_EVALUATE_MS (R1 cleanup)', () => {
+  const src = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'm2', 'remote-worker.mjs'), 'utf8');
+  assert.ok(!src.includes('pauseInfiniteInPage'), 'worker uses seek, not in-place pause — the import must stay removed');
+  assert.ok(src.includes('SETTLE_EVALUATE_MS'), 'worker derives budgets from the exported SETTLE_EVALUATE_MS constant');
+  assert.ok(src.includes('settle TIMEOUT'), 'internal settle timeouts are logged, not silent');
+});
+
 test('M301 teeth: settle helpers are standalone serializable page functions', () => {
   for (const fn of [settleWaitInPage, pauseInfiniteInPage, resumeInfiniteInPage, seekInfiniteInPage]) {
     const src = String(fn);
@@ -74,19 +96,32 @@ test('M301 teeth: settle helpers are standalone serializable page functions', ()
   }
   assert.equal(typeof SETTLE_WAIT_MS, 'number');
   assert.ok(SETTLE_WAIT_MS >= 1000, 'settle budget must cover the .62s fade-up tail, not the old 320ms');
+  assert.equal(SETTLE_EVALUATE_MS, SETTLE_WAIT_MS + 500, 'evaluate budget stays SETTLE_WAIT_MS + 500ms slack (exported, not recomputed)');
 });
 
-test('M301 teeth: finite animations are awaited, infinite ones left running by the wait', async () => {
-  // The fake finite animation finishes on a microtask; the vm realm's
-  // Promise is the host Promise (ctx.Promise), so awaiting the returned
-  // promise from the host is the same job queue.
-  const finite = fakeAnimation({ iterations: 1 });
+test('M301 teeth: settle stays pending while a finite animation is unfinished (no-op settle fails this)', async () => {
+  // R1 P2-2: the harness must prove the WAIT itself. The finite fake
+  // starts unfinished (finishSynchronously:false) and is only finished
+  // via the explicit finish() helper below. A no-op settle
+  // (async () => ({ settledAt })) would resolve immediately and fail
+  // the pending assertion — unlike the old test, where the fake
+  // finished itself on a microtask and any settle passed.
+  const finite = fakeAnimation({ iterations: 1, finishSynchronously: false });
   const infinite = fakeAnimation({ iterations: Infinity, finishSynchronously: false });
   const { ctx, flushRaf } = fakePage([finite, infinite]);
   vm.runInContext(`globalThis.__settle = (${String(settleWaitInPage)});`, ctx);
-  const p = ctx.__settle(2000);
-  for (let i = 0; i < 12; i += 1) { await Promise.resolve(); flushRaf(); }
-  await p;
+  let resolved = false;
+  const p = ctx.__settle(2000).then((r) => { resolved = true; return r; });
+  await flushMicrotasksAndRaf(12, flushRaf);
+  assert.equal(resolved, false, 'settle must NOT resolve while a finite animation is still pending');
+  assert.equal(finite.playState, 'running');
+  finite.finish();
+  await flushMicrotasksAndRaf(12, flushRaf);
+  const res = await p;
+  assert.equal(resolved, true, 'settle resolves once the finite animation finishes');
+  assert.ok(res && typeof res.settledAt === 'number', 'must resolve with a settle stamp');
+  assert.equal(res.timedOut, false, 'finishing inside the budget is not an internal timeout');
+  assert.equal(res.timedOutCount, 0);
   assert.equal(finite.playState, 'finished', 'finite animation must be awaited to finished');
   assert.equal(infinite.playState, 'running', 'infinite animation must NOT be paused by the settle wait');
   assert.equal(infinite.pauseCalls, 0);
@@ -97,22 +132,49 @@ test('M301 teeth: an already-finished finite set resolves immediately (with doub
   const { ctx, flushRaf } = fakePage([done]);
   vm.runInContext(`globalThis.__settle = (${String(settleWaitInPage)});`, ctx);
   const raced = await Promise.race([
-    (async () => { const p = ctx.__settle(2000); for (let i = 0; i < 6; i += 1) { await Promise.resolve(); flushRaf(); } return p; })(),
+    (async () => { const p = ctx.__settle(2000); await flushMicrotasksAndRaf(6, flushRaf); return p; })(),
     new Promise((_, reject) => setTimeout(() => reject(new Error('settle hung')), 3000)),
   ]);
   assert.ok(raced && typeof raced.settledAt === 'number', 'must resolve with a settle stamp');
+  assert.equal(raced.timedOut, false);
 });
 
-test('M301 teeth: never-finishing finite animation is bounded by the timeout, not a hang', async () => {
+async function runStuckSettle(budgetMs = 80) {
   const stuck = fakeAnimation({ iterations: 1, finishSynchronously: false });
   const { ctx, flushRaf } = fakePage([stuck]);
   vm.runInContext(`globalThis.__settle = (${String(settleWaitInPage)});`, ctx);
   const started = Date.now();
-  const p = ctx.__settle(80);
-  for (let i = 0; i < 20 && stuck.playState !== 'finished'; i += 1) { await new Promise((r) => setTimeout(r, 10)); flushRaf(); }
-  await p;
-  assert.ok(Date.now() - started < 2000, 'settle must give up near its budget instead of hanging');
+  const p = ctx.__settle(budgetMs);
+  // Drive the in-page timers/rAF until settle resolves (it gives up
+  // at its deadline because `stuck` never finishes).
+  let settledFlag = false;
+  p.then(() => { settledFlag = true; });
+  let guard = 0;
+  while (!settledFlag && guard < 60) {
+    guard += 1;
+    await new Promise((r) => setTimeout(r, 10));
+    flushRaf();
+    await Promise.resolve();
+  }
+  assert.ok(settledFlag, 'settle must resolve near its budget instead of hanging');
+  const res = await p;
+  return { res, elapsed: Date.now() - started, stuck };
+}
+
+test('M301 teeth: never-finishing finite animation waits out its budget (lower bound catches a no-op settle)', async () => {
+  // R1 P2-2: an immediate-return settle has no teeth to catch — the
+  // old test only asserted an upper bound. The lower bound (>=60ms of
+  // an 80ms budget) fails for any settle that does not actually wait.
+  const { elapsed, stuck } = await runStuckSettle(80);
+  assert.ok(elapsed < 1000, `settle must give up near its budget instead of hanging (elapsed ${elapsed}ms)`);
+  assert.ok(elapsed >= 60, `settle must actually WAIT out its 80ms budget, not resolve instantly (elapsed ${elapsed}ms)`);
   assert.equal(stuck.playState, 'running', 'stuck animation stays as-is (honest snapshot follows)');
+});
+
+test('M301 teeth: internal deadline fallback is reported via timedOut/timedOutCount (R1 P2-3)', async () => {
+  const { res } = await runStuckSettle(80);
+  assert.equal(res.timedOut, true, 'internal deadline fallback must be reported, not silent');
+  assert.ok(res.timedOutCount >= 1, 'timedOutCount records the fallback pass count');
 });
 
 test('M301 teeth: pause/resume touch only infinite running animations and round-trip via the stash', () => {
@@ -151,6 +213,7 @@ test('M301 teeth: worker settles before every snapshot and pauses infinite only 
   assert.ok(!src.includes('waitForTimeout(320)'), 'fixed 320ms wait must be gone');
   assert.ok(src.includes('settleWaitInPage'), 'worker must run the settle wait');
   assert.ok(src.includes('seekInfiniteInPage') && src.includes('resumeInfiniteInPage'), 'worker must seek/resume infinite animations around the read');
+  assert.ok(src.includes('settleResult.timedOut'), 'R1 P2-3: worker reads the timedOut flag from the settle result');
   const settleAt = src.indexOf('page.evaluate(settleWaitInPage');
   // The snapshot evaluate also carries a spec object; locate it after settle.
   const snapshotAt = src.indexOf('globalThis.__m2SnapshotFn(spec)', settleAt);
@@ -202,12 +265,52 @@ test('M301 teeth: clash exit parity (pause -> resume -> pause-again -> quit-visi
   assert.ok(steps.every((s) => s.name !== 'clear-selection'));
 });
 
-test('M301 teeth: zero-tolerance guard exists; no global rect tolerance is smuggled in', () => {
-  assert.deepEqual({ ...GLOBAL_LIVE_FIELDS_FOR_ZERO_TOLERANCE }, { rectTolerancePx: 0 });
-  const traj = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'm2', 'trajectories.mjs'), 'utf8');
-  assert.ok(!/rectTolerancePx\s*[:=]\s*[^0\n]/.test(traj.replace('rectTolerancePx: 0', '')), 'only 0 may be declared');
-  const cmp = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'm2', 'compare.mjs'), 'utf8');
-  assert.ok(!cmp.includes('rectTolerance'), 'compare accepts no tolerance knob (B1 needs a ruling)');
+test('M301 teeth: zero-tolerance guard parses every declared rectTolerancePx in tools/m2 (0.5 must go red)', () => {
+  // R1 P2-1: analytic scan. Extract every `rectTolerancePx\s*[:=]\s*([^\s,}]+)`
+  // value from ALL tools/m2 sources and require each to parse to 0.
+  // The old test stripped 'rectTolerancePx: 0' by string replace first,
+  // so a declaration of 0.5 collapsed to '.5' and silently passed.
+  assert.deepEqual({ ...M2_ZERO_RECT_TOLERANCE }, { rectTolerancePx: 0 }, 'exported zero-tolerance object stays 0');
+  assert.equal(M2_ZERO_RECT_TOLERANCE.rectTolerancePx, 0);
+  const m2Dir = path.join(AUDIT_ROOT, 'tools', 'm2');
+  const files = fs.readdirSync(m2Dir).filter((f) => f.endsWith('.mjs')).sort();
+  assert.ok(files.includes('trajectories.mjs') && files.includes('compare.mjs') && files.includes('trace-normalize.mjs'),
+    'scan must cover trajectories/compare/trace-normalize (got: ' + files.join(',') + ')');
+  const declRe = /rectTolerancePx\s*[:=]\s*([^\s,}]+)/g;
+  const values = [];
+  for (const f of files) {
+    const src = fs.readFileSync(path.join(m2Dir, f), 'utf8');
+    for (const m of src.matchAll(declRe)) values.push({ file: f, raw: m[1] });
+  }
+  assert.ok(values.length >= 1, 'at least the M2_ZERO_RECT_TOLERANCE declaration must be found');
+  for (const v of values) {
+    assert.equal(Number(v.raw), 0, `declared rectTolerancePx in ${v.file} must be 0 (found ${JSON.stringify(v.raw)})`);
+  }
+  // No tolerance knob under any other name either.
+  const knobRe = /(rect|geometry|pixel)Tolerance\w*\s*[:=]\s*([^\s,}]+)/gi;
+  for (const f of files) {
+    const src = fs.readFileSync(path.join(m2Dir, f), 'utf8');
+    for (const m of src.matchAll(knobRe)) {
+      assert.equal(Number(m[2]), 0, `tolerance knob ${m[1]} in ${f} must be 0 (found ${m[2]})`);
+    }
+  }
+});
+
+test('M301 teeth: zero-tolerance guard negative control — a smuggled 0.5 declaration goes red (R1 P2-1)', () => {
+  // Same analytic extraction as the guard above, applied to probe
+  // strings. Both spellings the old replace-based test missed must be
+  // extracted as '0.5' and judged non-zero — if either probe passes,
+  // the guard has no bite.
+  const extract = (s) => [...s.matchAll(/rectTolerancePx\s*[:=]\s*([^\s,}]+)/g)].map((m) => m[1]);
+  const spaced = extract('rectTolerancePx: 0.5');
+  assert.deepEqual(spaced, ['0.5'], 'extraction sees the spaced 0.5 token');
+  assert.notEqual(Number(spaced[0]), 0, 'spaced 0.5 is non-zero (guard would go red)');
+  const compact = extract('rectTolerancePx=0.5');
+  assert.deepEqual(compact, ['0.5'], 'extraction sees the compact =0.5 token');
+  assert.notEqual(Number(compact[0]), 0, 'compact 0.5 is non-zero (guard would go red)');
+  const zero = extract('rectTolerancePx: 0');
+  assert.deepEqual(zero, ['0'], 'extraction sees the declared 0 token');
+  assert.equal(Number(zero[0]), 0, 'declared 0 stays green');
 });
 
 test('M301 teeth: sweep2 clash/fruit geometry divergence is what A1 targets (rect-only, no text)', () => {

@@ -115,12 +115,14 @@ export const GAME_LIVE_FIELDS = Object.freeze({
 // exactly like getGameSteps/getGameProbes — silently treating an
 // unknown game as "no live fields" would let a typo'd swept set
 // shrink the declared caliber without any signal (M281-R3).
-// M301 guard: the M2 geometry caliber stays at ZERO tolerance. rect
-// wobbles from animation phase are removed by the settle wait (A1),
-// never by widening the comparison; a tolerance knob is a B-item that
-// needs an explicit ruling (M295 B1). Tests pin this object so no
+// M301 guard (M2_ZERO_RECT_TOLERANCE, renamed in M301-R1): the M2
+// geometry caliber stays at ZERO tolerance. rect wobbles from
+// animation phase are removed by the settle wait (A1), never by
+// widening the comparison; a tolerance knob is a B-item that needs an
+// explicit ruling (M295 B1). Tests pin this object — and analytically
+// scan every tools/m2 source for any other declared value — so no
 // silent tolerance can creep into the caliber.
-export const GLOBAL_LIVE_FIELDS_FOR_ZERO_TOLERANCE = Object.freeze({ rectTolerancePx: 0 });
+export const M2_ZERO_RECT_TOLERANCE = Object.freeze({ rectTolerancePx: 0 });
 
 export function unionLiveProbeFields(gameIds) {
   const out = {};
