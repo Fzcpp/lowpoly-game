@@ -58,6 +58,15 @@ test('M140-1 markDirty rejects invalid levels and maps paint to field without to
   assert.equal(session.calls.full.length, 0);
   assert.equal(scheduler.getInstance('x').dirtyLevel, DIRTY_CLEAN);
 
+  // Legacy trap (contracts/dirty.test.mjs): raw DIRTY_MASK.FIELD (4) passed as a
+  // level escalates to LAYOUT rather than throwing.
+  assert.equal(scheduler.markDirty('x', 4), DIRTY_LAYOUT);
+  assert.equal(scheduler.getInstance('x').dirtyLevel, DIRTY_LAYOUT);
+  scheduler.flush();
+  assert.equal(session.calls.full.length, 1);
+  assert.equal(session.calls.delta.length, 0);
+  assert.equal(scheduler.getInstance('x').dirtyLevel, DIRTY_CLEAN);
+
   assert.equal(scheduler.markDirty('x', 'layout', [{ op: 1 }]), DIRTY_LAYOUT);
   scheduler.flush();
   assert.equal(session.calls.delta.length, 1);
@@ -147,12 +156,17 @@ test('M140-6 explicit G0 miss is accounted in g0Misses', () => {
   assert.equal(session.calls.full.length, 1);
 });
 
-test('M140-7 FIELD+GEOM on one record flushes field bit instead of discarding it', () => {
+test('M140-7 FIELD+GEOM on one record survives queue pruning and flushes both bits', () => {
   const session = makeSession();
   const scheduler = new LayoutScheduler({ session });
   add(scheduler, 'x');
   scheduler.markStyleChange('x', { kind: 'field' });
   scheduler.markStyleChange('x', { kind: 'geom' });
+  // Bit-wise membership: _pruneStaleQueues (run at every flush iteration entry)
+  // must keep the fieldQueue entry while the FIELD bit is set, even alongside GEOM.
+  scheduler._pruneStaleQueues();
+  assert.equal(scheduler.fieldQueue.has('x'), true);
+  assert.equal(scheduler.geomQueue.has('x'), true);
   const r = scheduler.flush();
   assert.equal(r.processed, 2);
   assert.equal(scheduler.metrics.geomOnlySkips, 1);
@@ -237,30 +251,33 @@ test('M140-11 setParent during flush counts reentrant origin marks', () => {
   assert.deepEqual(scheduler.getRect('child'), { x: 102, y: 204, w: 30, h: 40 });
 });
 
-test('M140-12 encode-error builder failure discards consumed ops so retry does not replay poison', () => {
-  const session = makeSession();
-  let bad = true;
-  const scheduler = new LayoutScheduler({
-    session,
-    buildDeltaFn: () => {
-      if (bad) {
-        const err = new Error('bad op');
-        err.code = 'OUT_OF_RANGE';
-        throw err;
-      }
-      return [{ op: 2 }];
-    },
+test('M140-12 encode error from sendDelta discards reentrant ops so retry does not replay poison', () => {
+  let first = true;
+  const session = makeSession((ops) => {
+    if (first) {
+      first = false;
+      // Reentrant mark during the encode-failing sendDelta must not survive the
+      // fault cleanup: its ops came from a poisoned batch.
+      scheduler.markLayout('x', [{ op: 77, tag: 'reentrant' }]);
+      const err = new Error('encode boom');
+      err.code = 'OUT_OF_RANGE';
+      throw err;
+    }
+    return { status: 0, boxesSoA: [1, 2, 30, 40] };
   });
+  const scheduler = new LayoutScheduler({ session });
   add(scheduler, 'x');
-  scheduler.markLayout('x', [{ op: 1 }]);
+  scheduler.markLayout('x', [{ op: 1, tag: 'orig' }]);
   assert.throws(() => scheduler.flush(), (err) => err.code === 'OUT_OF_RANGE');
   const rec = scheduler.getInstance('x');
   assert.equal(rec.faulted, true);
   assert.equal(rec.pendingDeltaOps.length, 0);
 
-  bad = false;
-  scheduler.retryFaulted('x');
+  scheduler.retryFaulted('x', { flush: false });
   scheduler.flush();
+  // calls.delta[0] is the encode-failing attempt; the retry recovers via local
+  // Full without replaying the reentrant poison op.
   assert.equal(session.calls.delta.length, 1);
+  assert.equal(session.calls.full.length, 1);
   assert.equal(rec.dirtyLevel, DIRTY_CLEAN);
 });

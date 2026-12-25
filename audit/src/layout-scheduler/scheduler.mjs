@@ -1236,6 +1236,9 @@ export class LayoutScheduler {
     if (level === 'geom' || level === DIRTY_GEOM) return this.markStyleChange(instanceId, { kind: 'geom' });
     if (level === 'layout' || level === DIRTY_LAYOUT) return this.markStyleChange(instanceId, { kind: 'layout', ops });
     if (level === 'paint' || level === 'paint-only') return this.markStyleChange(instanceId, { kind: 'field' });
+    // Legacy cross-module trap (see contracts/dirty.mjs): raw DIRTY_MASK.FIELD (4)
+    // is not a DIRTY_LEVEL; preserve its historical escalation to LAYOUT.
+    if (level === 4) return this.markStyleChange(instanceId, { kind: 'layout', ops });
     throw new TypeError(`markDirty: unsupported dirty level ${String(level)}`);
   }
 
