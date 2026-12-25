@@ -107,11 +107,11 @@ export const SCENE_DEFINITIONS = Object.freeze([
   }),
   deepFreezeScene({
     id: 'mixed-width-cjk-latin-punct',
-    title: '混合字宽中英文与全角标点（技能 火球术 → 技能 烈焰风暴）',
+    title: '混合字宽中英文与全角标点（技能 火球术，Lv.3 → 技能 烈焰风暴，Lv.4）',
     pureL1Expected: true,
     coverageTags: ['mixed-width-cjk-latin', 'fullwidth-punct', 'small-font'],
-    initial: ['技能 火球术 Lv.3', '冷却 12.5s'],
-    target: ['技能 烈焰风暴 Lv.4', '冷却 09.8s'],
+    initial: ['技能 火球术，Lv.3', '冷却 12.5s。'],
+    target: ['技能 烈焰风暴，Lv.4', '冷却 09.8s。'],
     slots: [
       { id: 'skillName', textAlign: 'left', x: 32, y: 200, width: 540, height: 44, fontPx: 30, fontWeight: 700, lineHeight: 40, color: '#5a167a', font: 'noto-bold' },
       { id: 'cooldown', textAlign: 'left', x: 32, y: 260, width: 360, height: 36, fontPx: 20, fontWeight: 400, lineHeight: 28, color: '#173a5e', font: 'noto-regular' },
@@ -728,6 +728,25 @@ function countTextRects(evaled) {
   return evaled.inkDetail.samples.length;
 }
 
+export function admissionMatchesSceneExpectation(scene, updateInfo) {
+  const admission = summarizeSlotAdmission(updateInfo);
+  const pureL1Expected = !scene || scene.pureL1Expected !== false;
+  if (pureL1Expected) {
+    return Boolean(admission.allPureL1Admitted && updateInfo && updateInfo.pureL1SlotsPass);
+  }
+  const expectedTiers = scene && Array.isArray(scene.expectedTierPerSlot) ? scene.expectedTierPerSlot : null;
+  const results = updateInfo && Array.isArray(updateInfo.results) ? updateInfo.results : null;
+  if (expectedTiers && results && results.length === expectedTiers.length) {
+    return results.every((r, idx) => {
+      if (!r || typeof r !== 'object') return false;
+      const expectedTier = expectedTiers[idx];
+      if (r.tier !== expectedTier) return false;
+      return expectedTier === 1 ? r.needsLayout === false : r.needsLayout === true;
+    });
+  }
+  return !admission.allPureL1Admitted;
+}
+
 export function summarizeSlotAdmission(updateInfo) {
   const fromSlots = updateInfo && Array.isArray(updateInfo.slots) && updateInfo.slots.length > 0 ? updateInfo.slots : null;
   const fromResults = updateInfo && Array.isArray(updateInfo.results) ? updateInfo.results : null;
@@ -854,6 +873,63 @@ export function summarizeGateMetrics(evaled, gateCheck, extra = {}) {
   };
 }
 
+const FULLWIDTH_PUNCT_RE = /[\u3000-\u303f\uff01-\uff60\uffe0-\uffe5]/u;
+const CJK_IDEOGRAPH_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u;
+const ASCII_ALNUM_RE = /[A-Za-z0-9]/;
+const DIGIT_RE = /[0-9]/;
+
+function numericTokenLengths(text) {
+  const tokens = String(text).match(/[0-9]+/g) || [];
+  return new Set(tokens.map((t) => t.length));
+}
+
+export function analyzeSceneCoverageClaims(scene) {
+  if (!scene || typeof scene !== 'object' || Array.isArray(scene)) {
+    throw new TypeError('analyzeSceneCoverageClaims: scene must be an object');
+  }
+  const tags = Array.isArray(scene.coverageTags) ? scene.coverageTags.filter((t) => typeof t === 'string') : [];
+  const initial = Array.isArray(scene.initial) ? scene.initial : [];
+  const target = Array.isArray(scene.target) ? scene.target : [];
+  const texts = [...initial, ...target].map((t) => String(t));
+  const joined = texts.join('');
+  const slots = Array.isArray(scene.slots) ? scene.slots.filter((s) => s && typeof s === 'object') : [];
+  const violations = [];
+  const requireClaim = (tag, ok, detail) => {
+    if (tags.includes(tag) && !ok) violations.push(`${tag}:${detail}`);
+  };
+  const alignSet = new Set(slots.map((s) => s.textAlign || 'left'));
+  const weightSet = new Set(slots.map((s) => ((Number(s.fontWeight) >= 600 || s.font === 'noto-bold') ? 'bold' : 'regular')));
+  const sizeSet = new Set(slots.map((s) => s.fontPx));
+  const numberLengths = numericTokenLengths(joined);
+  requireClaim('fullwidth-punct', FULLWIDTH_PUNCT_RE.test(joined), 'no U+3000-U+303F / U+FF00-U+FFEF fullwidth punctuation in scene text');
+  requireClaim('cjk-mixed', CJK_IDEOGRAPH_RE.test(joined), 'no CJK ideograph in scene text');
+  requireClaim('cjk-latin', CJK_IDEOGRAPH_RE.test(joined) && ASCII_ALNUM_RE.test(joined), 'needs both CJK ideograph and ASCII letter/digit');
+  requireClaim('multichar-cjk-latin', CJK_IDEOGRAPH_RE.test(joined) && ASCII_ALNUM_RE.test(joined) && Array.from(joined).length > 4, 'needs multi-char CJK+Latin text');
+  requireClaim('cjk-banner', CJK_IDEOGRAPH_RE.test(joined), 'no CJK ideograph in scene text');
+  requireClaim('hud-digits', DIGIT_RE.test(joined) && joined.includes(':'), 'needs digits and colon');
+  requireClaim('hud-mixed', DIGIT_RE.test(joined) && CJK_IDEOGRAPH_RE.test(joined), 'needs CJK and digits');
+  requireClaim('mixed-width-cjk-latin', CJK_IDEOGRAPH_RE.test(joined) && ASCII_ALNUM_RE.test(joined), 'needs CJK and ASCII width mix');
+  requireClaim('fixed-timer', /[0-9]:[0-9][0-9]/.test(joined), 'needs mm:ss timer text');
+  requireClaim('leading-zero', /(^|[^0-9])0[0-9]/.test(joined), 'no leading-zero numeric token');
+  requireClaim('non-whitelist-punct', joined.includes('\u00b7'), 'needs non-whitelist U+00B7 middle dot');
+  requireClaim('space-collapse', texts.some((t) => /^\s|\s$|\s\s/.test(t)), 'needs edge or consecutive space text');
+  requireClaim('non-bmp-cjk-ext-b', Array.from(joined).some((ch) => ch.codePointAt(0) > 0xffff), 'needs non-BMP code point');
+  requireClaim('right-align', alignSet.has('right'), 'no right-aligned slot');
+  requireClaim('center-align', alignSet.has('center'), 'no center-aligned slot');
+  requireClaim('mixed-align', alignSet.size >= 2, 'fewer than 2 distinct textAlign values');
+  requireClaim('multi-slot-4', slots.length >= 4, `only ${slots.length} slots`);
+  requireClaim('three-slot-stack', slots.length >= 3, `only ${slots.length} slots`);
+  requireClaim('bold', weightSet.has('bold'), 'no bold slot');
+  requireClaim('regular', weightSet.has('regular'), 'no regular slot');
+  requireClaim('mixed-weight', weightSet.size >= 2, 'single weight only');
+  requireClaim('mixed-size', sizeSet.size >= 2, 'single fontPx only');
+  requireClaim('small-font', slots.some((s) => Number(s.fontPx) <= 22), 'no fontPx <= 22');
+  requireClaim('small-font-16-20', [16, 18, 20].every((px) => slots.some((s) => Number(s.fontPx) === px)), 'missing 16/18/20px slot');
+  requireClaim('same-value-short-circuit', initial.some((t, i) => t === target[i]), 'no slot text stays identical between initial and target');
+  requireClaim('variable-length-numeric', numberLengths.size >= 2, 'numeric token lengths are uniform');
+  return { ok: violations.length === 0, violations, tags: tags.slice() };
+}
+
 export function validateSceneDefinition(scene, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   if (!scene || typeof scene !== 'object' || Array.isArray(scene)) {
@@ -943,6 +1019,16 @@ export function validateSceneDefinition(scene, options = {}) {
       font,
       color: s.color || '#1f2a44',
     }));
+  }
+
+  if (scene.coverageTags !== undefined) {
+    if (!Array.isArray(scene.coverageTags) || scene.coverageTags.some((t) => typeof t !== 'string' || !t.trim())) {
+      throw new TypeError(`validateSceneDefinition(${scene.id}): coverageTags must be an array of non-empty strings`);
+    }
+    const claims = analyzeSceneCoverageClaims(scene);
+    if (!claims.ok) {
+      throw new RangeError(`validateSceneDefinition(${scene.id}): coverageTags contradict scene content: ${claims.violations.join('; ')}`);
+    }
   }
 
   if (!allowOverlap) {
@@ -1259,6 +1345,17 @@ export function buildCandidateBoxesFromDrawn(scene, drawnTexts, options = {}) {
   return { nodes };
 }
 
+function isVsChromeComparisonKey(ck) {
+  return ck.endsWith('VsChromeInitial') || ck.endsWith('VsChromeUpdated');
+}
+
+function isGreenVsChromeSummary(sum) {
+  return Boolean(sum)
+    && sum.pass === true
+    && sum.textMismatchesPass === true
+    && (sum.textMismatches === undefined || sum.textMismatches === 0);
+}
+
 function collectPerDprTextGateFailures(result, dprList) {
   const failures = [];
   for (const dpr of dprList) {
@@ -1272,21 +1369,30 @@ function collectPerDprTextGateFailures(result, dprList) {
       failures.push(`${key}:pageErrors=${dp.pageErrors.length}`);
     }
     const scenarios = dp.scenarios && typeof dp.scenarios === 'object' ? Object.values(dp.scenarios) : [];
+    if (scenarios.length === 0) failures.push(`${key}:missing-scenarios`);
     for (const sc of scenarios) {
-      const comps = sc && sc.comparisons ? sc.comparisons : {};
+      if (!sc || typeof sc !== 'object') {
+        failures.push(`${key}:invalid-scenario`);
+        continue;
+      }
+      const scId = typeof sc.id === 'string' && sc.id ? sc.id : 'unknown';
+      const comps = sc.comparisons && typeof sc.comparisons === 'object' ? sc.comparisons : {};
+      let vsChromeComparisonCount = 0;
       for (const [ck, comp] of Object.entries(comps)) {
-        if (!ck.endsWith('VsChromeInitial') && !ck.endsWith('VsChromeUpdated')) continue;
+        if (!isVsChromeComparisonKey(ck)) continue;
+        vsChromeComparisonCount += 1;
         const sum = comp && comp.summary;
-        if (!sum || sum.pass !== true || sum.textMismatchesPass !== true) {
-          failures.push(`${key}:${sc.id}:${ck}:pass=${sum && sum.pass}:textMismatches=${sum && sum.textMismatches}`);
-        }
-        if (sc.pureL1Expected !== false && sc.pureL1Pass === false) {
-          failures.push(`${key}:${sc.id}:pureL1Pass=false`);
+        if (!isGreenVsChromeSummary(sum)) {
+          failures.push(`${key}:${scId}:${ck}:pass=${sum && sum.pass}:textMismatches=${sum && sum.textMismatches}`);
         }
       }
+      if (vsChromeComparisonCount === 0) failures.push(`${key}:${scId}:missing-vsChrome-comparison`);
+      if (sc.pureL1Expected !== false && sc.pureL1Pass !== true) {
+        failures.push(`${key}:${scId}:pureL1Pass=${sc.pureL1Pass}`);
+      }
     }
-    const nc = result.negativeControls ? result.negativeControls[key] : null;
-    if (nc && nc.teethVerified !== true) failures.push(`${key}:negativeControls.teethVerified!=true`);
+    const nc = result && result.negativeControls ? result.negativeControls[key] : null;
+    if (!nc || nc.teethVerified !== true) failures.push(`${key}:negativeControls.teethVerified!=true`);
   }
   return failures;
 }
@@ -1299,34 +1405,40 @@ export function isTextPixelGateResultPassing(result, options = {}) {
     if (s.allVsChromeTextGatesPassBothDpr !== true || s.dualDpr12Covered !== true) return false;
   }
   if (s.allVsChromeTextGatesPassConfiguredDprs !== true) return false;
-  if (s.negativeControlsAllTeethVerified === false) return false;
-  if (s.allIrVsOldPassConfiguredDprs === false) return false;
+  if (s.negativeControlsAllTeethVerified !== true) return false;
+  if (s.allIrVsOldPassConfiguredDprs !== true) return false;
   if (Array.isArray(result.pageErrors) && result.pageErrors.length > 0) return false;
   if (result.remoteExecution && typeof result.remoteExecution.remoteRunnerExitCode === 'number' && result.remoteExecution.remoteRunnerExitCode !== 0) {
     return false;
   }
 
-  if (Array.isArray(s.rows) && s.rows.length > 0) {
-    for (const row of s.rows) {
-      if (!row || !row.byDpr || typeof row.byDpr !== 'object') return false;
-      for (const byDprVal of Object.values(row.byDpr)) {
-        for (const [ck, comp] of Object.entries(byDprVal)) {
-          if (ck.endsWith('VsChromeInitial') || ck.endsWith('VsChromeUpdated')) {
-            if (!comp || comp.pass !== true || comp.textMismatchesPass !== true || (comp.textMismatches !== undefined && comp.textMismatches !== 0)) {
-              return false;
-            }
-          }
+  const dprs = Array.isArray(s.configuredDprs) && s.configuredDprs.length
+    ? s.configuredDprs
+    : Object.keys(result.perDpr || {}).map((k) => Number(String(k).replace(/^dpr/, ''))).filter((n) => Number.isFinite(n));
+  if (!dprs.length) return false;
+
+  if (!Array.isArray(s.rows) || s.rows.length === 0) return false;
+  for (const row of s.rows) {
+    if (!row || !row.byDpr || typeof row.byDpr !== 'object') return false;
+    for (const dpr of dprs) {
+      const byDprVal = row.byDpr[dprKeyOf(dpr)];
+      if (!byDprVal || typeof byDprVal !== 'object') return false;
+      let rowVsChromeCount = 0;
+      for (const [ck, comp] of Object.entries(byDprVal)) {
+        if (!isVsChromeComparisonKey(ck)) continue;
+        rowVsChromeCount += 1;
+        if (!comp || comp.pass !== true || comp.textMismatchesPass !== true || (comp.textMismatches !== undefined && comp.textMismatches !== 0)) {
+          return false;
         }
       }
+      if (rowVsChromeCount === 0) return false;
     }
   }
 
-  const dprs = Array.isArray(s.configuredDprs) && s.configuredDprs.length ? s.configuredDprs : Object.keys(result.perDpr || {}).map((k) => Number(String(k).replace(/^dpr/, ''))).filter((n) => Number.isFinite(n));
-  if (!dprs.length) return false;
   const failures = collectPerDprTextGateFailures(result, dprs);
   if (failures.length) return false;
-  const ncForDprs = dprs.map((d) => result.negativeControls && result.negativeControls[dprKeyOf(d)]);
-  if (ncForDprs.some((nc) => nc && nc.teethVerified !== true)) return false;
+  const ncForDprs = dprs.map((d) => (result.negativeControls ? result.negativeControls[dprKeyOf(d)] : null));
+  if (ncForDprs.some((nc) => !nc || nc.teethVerified !== true)) return false;
   return true;
 }
 

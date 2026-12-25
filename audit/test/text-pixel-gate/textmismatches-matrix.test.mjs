@@ -21,6 +21,8 @@ import {
   buildCandidateBoxesFromDrawn,
   isTextPixelGateResultPassing,
   gateExitCode,
+  admissionMatchesSceneExpectation,
+  analyzeSceneCoverageClaims,
 } from '../../tools/text-pixel-gate/slot-geometry.mjs';
 import {
   evaluateGolden,
@@ -560,7 +562,30 @@ test('M214 T9 isTextPixelGateResultPassing and gateExitCode enforce textMismatch
       }],
     },
     negativeControls: { dpr1: { teethVerified: true }, dpr2: { teethVerified: true } },
-    perDpr: { dpr1: { pageErrors: [] }, dpr2: { pageErrors: [] } },
+    perDpr: {
+      dpr1: {
+        pageErrors: [],
+        scenarios: {
+          'timer-l1-step': {
+            id: 'timer-l1-step',
+            pureL1Expected: true,
+            pureL1Pass: true,
+            comparisons: { l1UpdatedVsChromeUpdated: { summary: { pass: true, textMismatches: 0, textMismatchesPass: true } } },
+          },
+        },
+      },
+      dpr2: {
+        pageErrors: [],
+        scenarios: {
+          'timer-l1-step': {
+            id: 'timer-l1-step',
+            pureL1Expected: true,
+            pureL1Pass: true,
+            comparisons: { l1UpdatedVsChromeUpdated: { summary: { pass: true, textMismatches: 0, textMismatchesPass: true } } },
+          },
+        },
+      },
+    },
     pageErrors: [],
   });
 
@@ -586,8 +611,16 @@ test('M214 T9 isTextPixelGateResultPassing and gateExitCode enforce textMismatch
 
   // Custom DPR-only run: passes configured DPRs, but allVsChromeTextGatesPassBothDpr remains false honestly.
   const customDpr = {
-    summary: { configuredDprs: [3], dualDpr12Covered: false, allVsChromeTextGatesPassBothDpr: false, allVsChromeTextGatesPassConfiguredDprs: true },
-    perDpr: { dpr3: { pageErrors: [], scenarios: { a: { comparisons: { l1UpdatedVsChromeUpdated: { summary: { pass: true, textMismatches: 0, textMismatchesPass: true } } } } } } },
+    summary: {
+      configuredDprs: [3],
+      dualDpr12Covered: false,
+      allVsChromeTextGatesPassBothDpr: false,
+      allVsChromeTextGatesPassConfiguredDprs: true,
+      negativeControlsAllTeethVerified: true,
+      allIrVsOldPassConfiguredDprs: true,
+      rows: [{ id: 'a', byDpr: { dpr3: { l1UpdatedVsChromeUpdated: { pass: true, textMismatches: 0, textMismatchesPass: true } } } }],
+    },
+    perDpr: { dpr3: { pageErrors: [], scenarios: { a: { pureL1Expected: true, pureL1Pass: true, comparisons: { l1UpdatedVsChromeUpdated: { summary: { pass: true, textMismatches: 0, textMismatchesPass: true } } } } } } },
     negativeControls: { dpr3: { teethVerified: true } },
   };
   assert.equal(customDpr.summary.allVsChromeTextGatesPassBothDpr, false);
@@ -1193,4 +1226,164 @@ test('M214 T17 fontWeight/font consistency and boundary fixture flags validated 
   assert.equal(OFFICIAL_TEXT_GATE_THRESHOLDS.paintMax, 0.005);
   assert.equal(OFFICIAL_TEXT_GATE_THRESHOLDS.blobMax, 16);
   assert.equal(OFFICIAL_TEXT_GATE_THRESHOLDS.boxTolerancePx, 0.5);
+});
+
+test('M214 T18 verifier fails closed on missing negativeControls, empty comparisons and pureL1Pass=false', () => {
+  const mkComp = () => ({ summary: { pass: true, textMismatches: 0, textMismatchesPass: true } });
+  const mkRow = () => ({ pass: true, textMismatches: 0, textMismatchesPass: true });
+  const mkScenario = () => ({
+    id: 'timer-l1-step',
+    pureL1Expected: true,
+    pureL1Pass: true,
+    comparisons: {
+      initialL1VsChromeInitial: mkComp(),
+      l1UpdatedVsChromeUpdated: mkComp(),
+      coldTargetVsChromeUpdated: mkComp(),
+    },
+  });
+  const mkResult = () => ({
+    summary: {
+      configuredDprs: [1],
+      dualDpr12Covered: false,
+      allVsChromeTextGatesPassBothDpr: false,
+      allVsChromeTextGatesPassConfiguredDprs: true,
+      negativeControlsAllTeethVerified: true,
+      allIrVsOldPassConfiguredDprs: true,
+      rows: [{ id: 'timer-l1-step', byDpr: { dpr1: { l1UpdatedVsChromeUpdated: mkRow() } } }],
+    },
+    negativeControls: { dpr1: { teethVerified: true } },
+    perDpr: { dpr1: { pageErrors: [], scenarios: { 'timer-l1-step': mkScenario() } } },
+    pageErrors: [],
+  });
+
+  const base = mkResult();
+  assert.equal(isTextPixelGateResultPassing(base), true);
+  assert.equal(gateExitCode(base), 0);
+
+  // 1. negativeControls object entirely absent must fail (previously `if (nc && ...)` silently skipped).
+  const noNc = mkResult();
+  delete noNc.negativeControls;
+  assert.equal(isTextPixelGateResultPassing(noNc), false, 'missing negativeControls must fail closed');
+  assert.equal(gateExitCode(noNc), 1);
+  const noNcDpr = mkResult();
+  delete noNcDpr.negativeControls.dpr1;
+  assert.equal(isTextPixelGateResultPassing(noNcDpr), false, 'missing negativeControls for configured DPR must fail closed');
+  const nonBoolTeeth = mkResult();
+  nonBoolTeeth.negativeControls.dpr1.teethVerified = 'yes';
+  assert.equal(isTextPixelGateResultPassing(nonBoolTeeth), false, 'teethVerified must be boolean true');
+
+  // 2. Scenario with empty comparisons must fail (previously zero VsChrome keys -> zero failures).
+  const emptyComps = mkResult();
+  emptyComps.perDpr.dpr1.scenarios['timer-l1-step'].comparisons = {};
+  assert.equal(isTextPixelGateResultPassing(emptyComps), false, 'scenario with empty comparisons must fail closed');
+
+  // 3. Scenario missing comparisons + pureL1Pass=false must fail (previously pureL1 check was nested inside comparison loop).
+  const emptyCompsPureFail = mkResult();
+  delete emptyCompsPureFail.perDpr.dpr1.scenarios['timer-l1-step'].comparisons;
+  emptyCompsPureFail.perDpr.dpr1.scenarios['timer-l1-step'].pureL1Pass = false;
+  assert.equal(isTextPixelGateResultPassing(emptyCompsPureFail), false, 'missing comparisons + pureL1Pass=false must fail closed');
+
+  // 4. Scenario with green comparisons but pureL1Pass=false must fail.
+  const pureFail = mkResult();
+  pureFail.perDpr.dpr1.scenarios['timer-l1-step'].pureL1Pass = false;
+  assert.equal(isTextPixelGateResultPassing(pureFail), false, 'pureL1Pass=false must fail even with green comparisons');
+
+  // 5. Scenario missing pureL1Pass on a pure-L1-expected scene must fail closed.
+  const pureMissing = mkResult();
+  delete pureMissing.perDpr.dpr1.scenarios['timer-l1-step'].pureL1Pass;
+  assert.equal(isTextPixelGateResultPassing(pureMissing), false, 'missing pureL1Pass on pure-L1 scene must fail closed');
+
+  // 6. Non-pure boundary scenario is exempt from pureL1Pass but still needs a VsChrome comparison.
+  const boundaryOk = mkResult();
+  Object.assign(boundaryOk.perDpr.dpr1.scenarios['timer-l1-step'], { pureL1Expected: false, pureL1Pass: null });
+  assert.equal(isTextPixelGateResultPassing(boundaryOk), true, 'non-pure scenario exempt from pureL1Pass but still compared VsChrome');
+  const boundaryNoCmp = mkResult();
+  Object.assign(boundaryNoCmp.perDpr.dpr1.scenarios['timer-l1-step'], { pureL1Expected: false, pureL1Pass: null, comparisons: {} });
+  assert.equal(isTextPixelGateResultPassing(boundaryNoCmp), false, 'non-pure scenario without VsChrome comparison must fail closed');
+
+  // 7. perDpr with zero scenarios must fail closed.
+  const noScenarios = mkResult();
+  noScenarios.perDpr.dpr1.scenarios = {};
+  assert.equal(isTextPixelGateResultPassing(noScenarios), false, 'missing perDpr scenarios must fail closed');
+
+  // 8. Nonzero textMismatches must fail even when pass/textMismatchesPass flags are forged true.
+  const forgedZero = mkResult();
+  forgedZero.perDpr.dpr1.scenarios['timer-l1-step'].comparisons.l1UpdatedVsChromeUpdated = {
+    summary: { pass: true, textMismatches: 1, textMismatchesPass: true },
+  };
+  assert.equal(isTextPixelGateResultPassing(forgedZero), false, 'nonzero textMismatches must fail closed');
+});
+
+test('M214 T19 admissionMatchesSceneExpectation distinguishes expected L2 fallback from accidental pure-L1 admission', () => {
+  const pureScene = SCENE_DEFINITIONS[0];
+  const boundaryScene = NON_PURE_L1_SCENE_FIXTURES.find((s) => s.id === 'boundary-non-whitelist-middle-dot');
+  assert.ok(boundaryScene && boundaryScene.pureL1Expected === false);
+  const pureAdmitted = {
+    results: [
+      { tier: 1, needsLayout: false, kernelSteps: 0, measureTextCalls: 0 },
+      { tier: 1, needsLayout: false, kernelSteps: 0, measureTextCalls: 0 },
+    ],
+    pureL1SlotsPass: true,
+  };
+  assert.equal(admissionMatchesSceneExpectation(pureScene, pureAdmitted), true);
+  assert.equal(admissionMatchesSceneExpectation(pureScene, {
+    results: [{ tier: 2, needsLayout: true }, { tier: 1, needsLayout: false }],
+    pureL1SlotsPass: false,
+  }), false);
+
+  const l2Fallback = {
+    results: [{ tier: 2, needsLayout: true }, { tier: 2, needsLayout: true }],
+    pureL1SlotsPass: false,
+  };
+  assert.equal(admissionMatchesSceneExpectation(boundaryScene, l2Fallback), true, 'expected tier=2/needsLayout=true matches non-pure expectation');
+  const accidentalPure = {
+    results: [{ tier: 1, needsLayout: false }, { tier: 1, needsLayout: false }],
+    pureL1SlotsPass: true,
+  };
+  assert.equal(admissionMatchesSceneExpectation(boundaryScene, accidentalPure), false, 'accidental pure-L1 admission must not match non-pure expectation');
+  const partial = {
+    results: [{ tier: 2, needsLayout: true }, { tier: 1, needsLayout: false }],
+    pureL1SlotsPass: false,
+  };
+  assert.equal(admissionMatchesSceneExpectation(boundaryScene, partial), false, 'mixed admission != expected [2,2]');
+  const noExpectedTiers = { ...boundaryScene };
+  delete noExpectedTiers.expectedTierPerSlot;
+  assert.equal(admissionMatchesSceneExpectation(noExpectedTiers, l2Fallback), true, 'fallback: non-pure scene matches when not all pure-L1 admitted');
+  assert.equal(admissionMatchesSceneExpectation(noExpectedTiers, accidentalPure), false, 'fallback: non-pure scene rejects accidental all-pure admission');
+
+  const runnerSrc = fs.readFileSync(path.join(AUDIT_DIR, 'tools', 'text-pixel-gate', 'browser-runner.mjs'), 'utf8').replace(/\r\n?/g, '\n');
+  assert.ok(!/admission\.allPureL1Admitted \|\| true/.test(runnerSrc), 'browser-runner must not contain the || true always-true fallback');
+  assert.ok(runnerSrc.includes('admissionMatchesSceneExpectation'), 'browser-runner must use the extracted pure-Node expectation helper');
+});
+
+test('M214 T20 fullwidth punctuation scene content matches its coverageTags and is admitted by real L1 packer', () => {
+  const scene = SCENE_DEFINITIONS.find((s) => s.id === 'mixed-width-cjk-latin-punct');
+  assert.ok(scene);
+  assert.ok(scene.coverageTags.includes('fullwidth-punct'));
+  const allTexts = [...scene.initial, ...scene.target].join('');
+  assert.ok(/[\u3000-\u303f\uff01-\uff60\uffe0-\uffe5]/u.test(allTexts), 'scene must actually contain fullwidth punctuation code points');
+  assert.ok(allTexts.includes('\uff0c') && allTexts.includes('\u3002'), 'scene covers both fullwidth comma U+FF0C and ideographic full stop U+3002');
+
+  for (const sc of [...SCENE_DEFINITIONS, ...NON_PURE_L1_SCENE_FIXTURES]) {
+    const claims = analyzeSceneCoverageClaims(sc);
+    assert.equal(claims.ok, true, `${sc.id} coverageTags contradict content: ${claims.violations.join('; ')}`);
+  }
+
+  // Negative control: claiming fullwidth-punct without any fullwidth char is rejected by analyzer and validator.
+  const bogus = { ...scene, id: 'bogus-fullwidth-claim', initial: ['技能 火球术 Lv.3', '冷却 12.5s'], target: ['技能 烈焰风暴 Lv.4', '冷却 09.8s'] };
+  const bogusCheck = analyzeSceneCoverageClaims(bogus);
+  assert.equal(bogusCheck.ok, false);
+  assert.ok(bogusCheck.violations.some((v) => v.startsWith('fullwidth-punct')));
+  assert.throws(() => validateSceneDefinition(bogus), /fullwidth-punct|coverageTags/i);
+
+  // Real packer admission in pure Node for the fullwidth punctuation scene (same stub atlas pattern as T4).
+  scene.slots.forEach((slotSpec, idx) => {
+    const fk = slotSpec.fontWeight === 700 ? 2 : 1;
+    const { packer } = makeStubAtlasAndPacker([scene.initial[idx], scene.target[idx]], slotSpec, { fontKeyId: fk });
+    packer.update(scene.initial[idx]);
+    const r = packer.update(scene.target[idx]);
+    assert.equal(r.tier, 1, `${scene.id}[${idx}] fullwidth target expected tier=1, got ${r.tier} reason=${r.reason}`);
+    assert.equal(r.needsLayout, false);
+    assert.equal(r.measureTextCalls, 0);
+  });
 });

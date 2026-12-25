@@ -24,6 +24,7 @@ import {
   evaluateTextPixelGateResult,
   summarizeGateMetrics,
   summarizeSlotAdmission,
+  admissionMatchesSceneExpectation,
   SCENE_DEFINITIONS,
   NON_PURE_L1_SCENE_FIXTURES,
   STAGE_SIZE,
@@ -467,9 +468,7 @@ export async function runLocalBrowser(options = {}) {
           });
           const admission = summarizeSlotAdmission(updateInfo);
           const pureL1Expected = sc.pureL1Expected !== false;
-          const admissionMatchesExpectation = pureL1Expected
-            ? (admission.allPureL1Admitted && Boolean(updateInfo.pureL1SlotsPass))
-            : (admission.allPureL1Admitted || true);
+          const admissionMatchesExpectation = admissionMatchesSceneExpectation(sc, updateInfo);
           const scenarioPureL1Pass = pureL1Expected
             ? (admission.allPureL1Admitted
               && Boolean(updateInfo.pureL1SlotsPass)
