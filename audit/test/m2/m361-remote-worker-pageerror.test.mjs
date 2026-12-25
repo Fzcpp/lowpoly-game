@@ -571,6 +571,40 @@ test('M361 fail-closed: malformed snapshots and inconsistent measured flags omit
     assert.equal(nonObject.unmeasuredReasons[name], 'invalid-snapshot');
   }
 
+  // Missing measured field (foreign/malformed snapshot) → snapshot-invalid,
+  // all channels unmeasured; present traceChannels are never accepted as
+  // measured just because they exist (no fabricated zeros for M349).
+  const missingMeasured = extractArmPageErrorChannels({
+    traceChannels: { http404s: [], pageErrors: [] },
+  });
+  assert.equal(missingMeasured.status, 'snapshot-invalid');
+  assert.deepEqual(missingMeasured.traceChannels, {});
+  assert.deepEqual(missingMeasured.measuredChannels, []);
+  assert.deepEqual(missingMeasured.unmeasuredChannels, [...M2_REMOTE_PAGEERROR_CHANNELS]);
+  assert.deepEqual(missingMeasured.unmeasuredReasons, {
+    pageErrors: 'invalid-snapshot',
+    http404s: 'invalid-snapshot',
+    unhandledRejections: 'invalid-snapshot',
+    whiteScreens: 'invalid-snapshot',
+    crashes: 'invalid-snapshot',
+  });
+  assert.ok(missingMeasured.errors.some((item) => item.code === 'invalid-snapshot'));
+  assert.equal(missingMeasured.pageErrorsSource, 'legacy');
+  const missingMeasuredTrace = buildArmTrace(baseTraceInput('boxhead', 'native', missingMeasured, {
+    pageErrors: [{ message: 'legacy-error' }],
+  }));
+  // pageErrors is the legacy field (always present); the four collector
+  // channels must be absent — never the fabricated [] the old loose parse
+  // spread in from traceChannels.
+  assert.equal(Object.prototype.hasOwnProperty.call(missingMeasuredTrace, 'pageErrors'), true);
+  for (const name of ['http404s', 'unhandledRejections', 'whiteScreens', 'crashes']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(missingMeasuredTrace, name), false, `${name} must be absent when measured is missing`);
+  }
+  assert.deepEqual(missingMeasuredTrace.pageErrors, [{ message: 'legacy-error' }]);
+  assert.equal(missingMeasuredTrace.pageErrorCollector.status, 'snapshot-invalid');
+  assert.deepEqual(missingMeasuredTrace.pageErrorCollector.measuredChannels, []);
+  assert.equal(missingMeasuredTrace.pageErrorCollector.pageErrorsSource, 'legacy');
+
   // Malformed measured map → invalid-snapshot, nothing trusted.
   const badMeasured = extractArmPageErrorChannels({
     traceChannels: { crashes: [{ kind: 'page-crash' }] },

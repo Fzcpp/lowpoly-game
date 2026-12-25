@@ -413,15 +413,15 @@ export function extractArmPageErrorChannels(snapshot) {
   }
   const traceChannels = traceField.value;
   const measuredField = readOwnSafe(snapshot, 'measured');
-  if (!measuredField.ok || (measuredField.present && !isPlainRecord(measuredField.value))) {
+  if (!measuredField.ok || !measuredField.present || !isPlainRecord(measuredField.value)) {
     outcome.status = 'snapshot-invalid';
     return markAllUnmeasured('invalid-snapshot', {
       stage: 'snapshot',
       code: 'invalid-snapshot',
-      message: 'snapshot.measured 若提供必须为纯对象',
+      message: 'snapshot.measured 必须为纯对象',
     });
   }
-  const measuredMap = measuredField.present ? measuredField.value : null;
+  const measuredMap = measuredField.value;
   const reasonsField = readOwnSafe(snapshot, 'unmeasuredReasons');
   const reasonsMap = reasonsField.ok && reasonsField.present && isPlainRecord(reasonsField.value)
     ? reasonsField.value
@@ -429,11 +429,8 @@ export function extractArmPageErrorChannels(snapshot) {
   for (const name of M2_REMOTE_PAGEERROR_CHANNELS) {
     const rawField = readOwnSafe(traceChannels, name);
     const hasRaw = rawField.ok && rawField.present;
-    let declaredMeasured = true;
-    if (measuredMap) {
-      const measuredEntry = readOwnSafe(measuredMap, name);
-      declaredMeasured = measuredEntry.ok && measuredEntry.present && measuredEntry.value === true;
-    }
+    const measuredEntry = readOwnSafe(measuredMap, name);
+    const declaredMeasured = measuredEntry.ok && measuredEntry.present && measuredEntry.value === true;
     if (!hasRaw || !declaredMeasured) {
       let reason = null;
       if (reasonsMap) {
