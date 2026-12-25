@@ -1686,7 +1686,7 @@ DPR=2（目录 `reports/m1/batch-prototype/dpr2/`）：
   6. 串行合并队列：同一时刻只合一个 PR（GitHub merge-queue REST 端点本仓 404，过渡期由 Tower 串行充当）；合并前须与 `main` 同步。
   7. Tower 状态映射：`tower.plan` 建 mission → worker worktree 提交 → `tower.complete` 交付（PR Ready/`review-needed`）→ reviewer 独立评审同步评论+标签 → `tower.merge` 串行合入。过渡期 worker 不 push、不开 PR，由 Chief（或已评审桥脚本）推送与同步；**内层整仓 bump 自动化【未证实待验：未落地】**，现行仍是 `10` §1.2 Chief 手工 SOP（见 `10` §9.1.5 待办口径）。
 
-- **合入批次（`git log --first-parent` 实读）**：自 `d12be51`（2026-12-25 09:24:02 +0800）至 `66530ce`（完整 `66530ceb25bbb2bbd5e59f9555cc0a7b61dd805f`，12:02:06 +0800）共推进 **89 个 first-parent 提交**（**87 个 merge commit** + **2 个非 merge 文档提交** `9bf2569` 11:38:40、`6c9e417` 11:51:55）。PR Flow 时间线：第一阶段 CI 门 `c361fa2`（11:20:21，Merge `feat/m191-pr-flow-rollout-stage1-ci-gate-temp`，模板/CODEOWNERS/workflow/双脚本+单测 8 文件合入）→ 文档同步 `9bf2569` → GitLab Flow 正式化 `6c9e417`（改写 `12` 并同步根/内层 `AGENTS.md`、`README.md`、`10` §9、`pr-gate.yml`，7 文件）→ 第二阶段桥 Tower 侧合入 `91ac818`（12:01:06，Merge `feat/pr-flow-stage2-tower-github-pr-automatio`，`tools/pr-gate/pr-bridge.mjs` + `test/pr-gate/pr-bridge.test.mjs` + README 共 3 文件 +1,537/−2，含 R1 收口 `174ba09`）→ 复核批次 `0469d86`（M192）、`66530ce`（M196）收尾。其余 merge 为同期模块复核批次，逐项枚举见 `git log --merges d12be51..66530ce`。
+- **合入批次（`git log --first-parent` 实读）**：自 `d12be51`（2026-12-25 09:24:02 +0800）至 `66530ce`（完整 `66530ceb25bbb2bbd5e59f9555cc0a7b61dd705f`，12:02:06 +0800）共推进 **89 个 first-parent 提交**（**87 个 merge commit** + **2 个非 merge 文档提交** `9bf2569` 11:38:40、`6c9e417` 11:51:55）。PR Flow 时间线：第一阶段 CI 门 `c361fa2`（11:20:21，Merge `feat/m191-pr-flow-rollout-stage1-ci-gate-temp`，模板/CODEOWNERS/workflow/双脚本+单测 8 文件合入）→ 文档同步 `9bf2569` → GitLab Flow 正式化 `6c9e417`（改写 `12` 并同步根/内层 `AGENTS.md`、`README.md`、`10` §9、`pr-gate.yml`，7 文件）→ 第二阶段桥 Tower 侧合入 `91ac818`（12:01:06，Merge `feat/pr-flow-stage2-tower-github-pr-automatio`，`tools/pr-gate/pr-bridge.mjs` + `test/pr-gate/pr-bridge.test.mjs` + README 共 3 文件 +1,537/−2，含 R1 收口 `174ba09`）→ 复核批次 `0469d86`（M192）、`66530ce`（M196）收尾。其余 merge 为同期模块复核批次，逐项枚举见 `git log --merges d12be51..66530ce`。
 
 - **真实 PR #1–#3 与远端 `main`【API 实证，2026-12-25 12:09 +0800 只读查询，未输出任何凭据明文】**：
   - PR #1 `feat(pr-gate): M198 Tower→GitHub PR automation bridge`：head `feat/m198-pr-bridge` `6a77f34fa74b8afa5fc076c3c978ea765b302973` → base `main`，`merged=true`，merge commit `372ef35beec945ba0d9544e351e5c0c26546ae20`。
@@ -1713,4 +1713,3 @@ DPR=2（目录 `reports/m1/batch-prototype/dpr2/`）：
 3. `docs/` 文件名引用只允许使用 §0 白名单 **13 篇（00～11 与 DECISIONS.md）** 及 `../README.md`、`../AGENTS.md`；报告/JSON 引用写仓内相对路径（如 `reports/m0a/m0a-results.json`），不要把机器绝对路径写进 Markdown 链接目标。
 
 ---
-
