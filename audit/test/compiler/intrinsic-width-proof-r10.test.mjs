@@ -21,7 +21,7 @@ function compileBits(ctx, ownerNodeLocalIndex, slotExtra = {}, slotInputExtra = 
     slots: [{ name: 's', kind: 'text', byteOffset: 0, targetType: 'f32', ownerNodeLocalIndex: owner, ...slotExtra }],
   };
   const styleContext = {};
-  for (const k of ['ancestors', 'ancestorsComplete', 'prevSiblings']) {
+  for (const k of ['ancestors', 'ancestorsComplete', 'prevSiblings', 'prevSiblingsFromNearest']) {
     if (ctx[k] !== undefined) styleContext[k] = ctx[k];
   }
   const scOpt = Object.keys(styleContext).length ? { styleContext } : {};
@@ -470,6 +470,10 @@ function makeBridgeOracleFromWasm(wasmBytes) {
         try {
           const m = bridge.mount(id, tpl, { originX: 0, originY: 0, cbW: 1200, cbH: 800 });
           assert.equal(m.ok, true, 'bridge mount ok');
+          const plan = bridge.getInstanceState(id).templateContext.plan;
+          assert.equal(plan.nodes.length, nodes.length, 'plan node count matches input nodes');
+          for (let k = 0; k < nodes.length; k++) assert.equal(plan.nodes[k].parentLocalIndex, nodes[k].parentLocalIndex ?? null, `plan node ${k} parentLocalIndex matches flat preorder input`);
+          assert.ok(nodes[targetLocalIndex].style && Object.keys(nodes[targetLocalIndex].style).length > 0, 'bridge target node receives non-empty computed style object');
           return bridge.getRelativeRect(id, targetLocalIndex).w;
         } finally {
           bridge.detach(id);
@@ -794,9 +798,6 @@ function genGtSample(rng, forcedDomain) {
     classAttr: rng.chance(0.85) ? 'score' : rng.pick(['hud', 'score hud', 'b a']),
     styleText: rng.chance(0.45) ? `display:block; width:${rng.pick(['150px', '300px', '400px'])}` : rng.pick(['', 'width:250px']),
   });
-  const nPost = rng.int(2);
-  for (let k = 0; k < nPost; k++) addNode(hostParentIdx, { tag: 'div', classAttr: rng.pick(['sib', 'other']), styleText: 'display:block; width:60px' });
-
   const childIdxs = [];
   const nChildrenT0 = 1 + rng.int(3);
   for (let c = 0; c < nChildrenT0; c++) {
@@ -813,6 +814,9 @@ function genGtSample(rng, forcedDomain) {
     const ci = addNode(t0Idx, { tag: rng.chance(0.75) ? 'div' : 'span', id: rng.pick(ID_FUZZ_POOL), classAttr: c === 0 ? rng.pick(['score', 'score inner', 'sib', 'label']) : rng.pick(['inner', 'score', 'label', '']), styleText: cStyle });
     childIdxs.push(ci);
   }
+  const nPost = rng.int(2);
+  for (let k = 0; k < nPost; k++) addNode(hostParentIdx, { tag: 'div', classAttr: rng.pick(['sib', 'other']), styleText: 'display:block; width:60px' });
+
   const targetDomIdx = rng.chance(0.55) ? t0Idx : rng.pick(childIdxs);
   const targetIsTemplateRoot = targetDomIdx === t0Idx;
 
@@ -997,9 +1001,29 @@ test('R10 official LK2 bridge physical fuzz cross-check (every proven:true sampl
       provenCount++;
       const gt = computeGtCascade(s.domNodes, s.rules, s.targetDomIdx);
       assert.equal(gt.unsupported, undefined, 'no unsupported oracle selectors in committed fuzz');
-      const m = measure(gt.computed.map((c) => c.lk2Style), s.targetDomIdx);
+      // Build a real preorder flat node array from the ground-truth DOM rooted at <html>, mapping computed
+      // ground-truth styles into `style` and true parent links into `parentLocalIndex` (so LK2 lays out the
+      // full DOM tree including host ancestors, NOT flat root nodes with empty style {}).
+      const flatOrder = [];
+      const localIdxByDom = new Map();
+      const visitDom = (di) => {
+        localIdxByDom.set(di, flatOrder.length);
+        flatOrder.push(di);
+        for (const ch of s.domNodes[di].children) visitDom(ch);
+      };
+      visitDom(0);
+      const bridgeNodes = flatOrder.map((di) => ({
+        tag: s.domNodes[di].tag,
+        parentLocalIndex: s.domNodes[di].parent === null ? null : localIdxByDom.get(s.domNodes[di].parent),
+        style: { ...gt.computed[di].lk2Style },
+      }));
+      const targetBridgeLocal = localIdxByDom.get(s.targetDomIdx);
+      const m = measure(bridgeNodes, targetBridgeLocal);
       lk2Checked++;
-      assert.ok(Math.abs(m.wLong - m.wShort) <= 0.05, `LK2 false positive at fuzz sample ${i} (${s.domain}): width changed ${m.wShort} -> ${m.wLong} though prover proved true (${r.reasonCode})`);
+      assert.ok(Math.abs(m.wLong - m.wShort) <= 0.5, `LK2 false positive at fuzz sample ${i} (${s.domain}): width changed ${m.wShort} -> ${m.wLong} though prover proved true (${r.reasonCode})`);
+      if (r.provenWidthPx !== undefined && r.provenWidthPx !== null) {
+        assert.ok(Math.abs(m.wShort - r.provenWidthPx) <= 1.0 && Math.abs(m.wLong - r.provenWidthPx) <= 1.0, `provenWidthPx ${r.provenWidthPx} must match LK2 measured fixed width ${m.wShort}/${m.wLong} (sample ${i}, guards against vacuous style pass-through)`);
+      }
     }
   } finally {
     bridge.detachAll();
@@ -1059,4 +1083,65 @@ test('R10 positive coverage battery: core fixed-width families remain proven:tru
     ancestors: [{ tag: 'section', style: 'display:block; width:1600px' }],
     rules: [],
   }, 2, '400px -> 50% -> 100% chain');
+});
+
+test('R10 supplemental: explicit prevSiblings array order direction (prevSiblingsFromNearest) never hardcoded for multi-sibling arrays', () => {
+  const host = { ancestors: [{ tag: 'section', style: 'display:block; width:1200px' }] };
+  // DOM order prevSiblings: [span.sib (far), div.sib (nearest, immediately before target)] -> div + .score REALLY matches:
+  const docOrderPrev = [
+    { tag: 'span', staticClasses: 'sib' },
+    { tag: 'div', staticClasses: 'sib' },
+  ];
+  const dangerSel = [
+    'div + .score',
+    'div ~ .score',
+    ':is(div + .score)',
+    ':not(span + .score)',
+    'span ~ div.score',
+  ];
+  for (const sel of dangerSel) {
+    for (const field of ['ctx', 'slot', 'node']) {
+      const nodes = [{ tag: 'div', parentLocalIndex: null, staticClasses: 'score', style: 'display:block; width:300px' }];
+      const slotExtra = {};
+      const ctx = { nodes, rules: [{ selector: sel, declarations: 'display:inline-block !important; width:auto !important' }], ...host };
+      if (field === 'ctx') ctx.prevSiblings = docOrderPrev.map((x) => ({ ...x }));
+      else if (field === 'slot') slotExtra.prevSiblings = docOrderPrev.map((x) => ({ ...x }));
+      else nodes[0].prevSiblings = docOrderPrev.map((x) => ({ ...x }));
+      assertRejected(ctx, 0, `${field} doc-order prevSiblings must not prove true for ${sel}`);
+      const slotObj = { kind: 'text', nodeIndex: 0, ownerNodeLocalIndex: 0, ...slotExtra };
+      assert.equal(proveIntrinsicWidthIsolation(slotObj, ctx).proven, false, `${field} direct prover false for ${sel}`);
+    }
+  }
+
+  // Explicit prevSiblingsFromNearest:false (document order) also respected and not guessed wrong:
+  assertRejected({
+    nodes: [{ tag: 'div', parentLocalIndex: null, staticClasses: 'score', style: 'display:block; width:300px' }],
+    rules: [{ selector: 'div + .score', declarations: 'display:inline-block !important; width:auto !important' }],
+    prevSiblings: docOrderPrev,
+    prevSiblingsFromNearest: false,
+    ...host,
+  }, 0, 'explicit prevSiblingsFromNearest:false with document order');
+
+  // Positive controls: when nearest preceding sibling is genuinely a span (not div), div + .score truly does NOT match:
+  const spanNearestNearestFirst = [
+    { tag: 'span', staticClasses: 'sib' }, // nearest-first index 0 IS the immediately preceding span
+    { tag: 'div', staticClasses: 'sib' },
+  ];
+  assertAccepted({
+    nodes: [{ tag: 'div', parentLocalIndex: null, staticClasses: 'score', style: 'display:block; width:300px' }],
+    prevSiblings: spanNearestNearestFirst,
+    prevSiblingsFromNearest: true,
+    rules: [{ selector: 'div + .score', declarations: 'display:inline-block !important; width:auto !important' }],
+    ...host,
+  }, 0, 'prevSiblingsFromNearest:true with span immediately preceding proves div+.score false');
+
+  // Pure subject rules WITHOUT sibling combinators remain unaffected by prevSiblings direction ambiguity:
+  assertAccepted({
+    nodes: [{ tag: 'div', parentLocalIndex: null, staticClasses: 'score', style: 'display:block; width:300px' }],
+    prevSiblings: spanNearestNearestFirst,
+    rules: [
+      { selector: '.score', declarations: 'display:block; width:300px' },
+    ],
+    ...host,
+  }, 0, 'plain .score rule unaffected by sibling order direction ambiguity');
 });

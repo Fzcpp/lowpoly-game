@@ -2169,6 +2169,21 @@ function chainHasSiblingCombinator(chainAst) {
   return false;
 }
 
+function selectorUsesSiblingCombinator(chainAst) {
+  if (!Array.isArray(chainAst)) return false;
+  if (chainHasSiblingCombinator(chainAst)) return true;
+  for (let i = 0; i < chainAst.length; i += 2) {
+    const comp = chainAst[i];
+    if (!comp) continue;
+    for (const pc of comp.pseudoClasses || []) {
+      if (Array.isArray(pc.selectors)) {
+        for (const sub of pc.selectors) if (selectorUsesSiblingCombinator(sub)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 // Build subject-compound selector text from parsed selector text (text before last top-level combinator outside brackets/parens/quotes):
 function extractSubjectSelectorText(selectorText) {
   let depthParen = 0;
@@ -2288,7 +2303,7 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
   if (info.ancestorNodesNearestFirst && (info.ancestorNodesNearestFirst.length > 0 || contextFlags.knowsAncestors)) {
     stateContext.ancestors = info.ancestorNodesNearestFirst.map((n, i) => {
       const summary = summarizeForSelector(n, stringsPool, info.ancestorStructuresNearestFirst ? info.ancestorStructuresNearestFirst[i] : undefined);
-      const ancPrev = computePrevSiblingsForAncestorNode(n, model);
+      const ancPrev = computeSummaryPrevSiblingsForNode(n, model, stringsPool);
       if (Array.isArray(ancPrev)) {
         summary.prevSiblings = ancPrev.map((sib) => summarizeForSelector(sib, stringsPool));
         summary.prevSiblingsFromNearest = true;
@@ -2301,6 +2316,7 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
   } else {
     stateContext.ancestors = contextFlags.knowsAncestors ? [] : undefined;
   }
+  const selfPrevAmbiguous = Boolean(info.prevOrderAmbiguous);
   if (contextFlags.knowsPrevSiblings && Array.isArray(info.prevSiblingNodes)) {
     stateContext.prevSiblings = info.prevSiblingNodes.map((n) => summarizeForSelector(n, stringsPool));
     stateContext.prevSiblingsFromNearest = true;
@@ -2321,6 +2337,8 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
     (Array.isArray(info.ancestorNodesNearestFirst) && info.ancestorNodesNearestFirst.some((n) => resolveClassInfo(n, stringsPool).syntheticString))
     || (Array.isArray(info.prevSiblingNodes) && info.prevSiblingNodes.some((n) => resolveClassInfo(n, stringsPool).syntheticString)),
   );
+  const selfPrevOrderAmbiguous = Boolean(info.prevOrderAmbiguous);
+  const contextPrevOrderAmbiguous = Boolean(contextFlags.contextPrevOrderAmbiguous);
   const anyClassSynthetic = selfClassSynthetic || contextClassSynthetic;
 
   const selfVariants = buildSelfAttrVariants(stateContext.self, info.node || {}, stringsPool);
@@ -2415,6 +2433,15 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
       definitelyMatched = false;
       definitelyNotMatched = false;
       if (!reasonLabel) reasonLabel = 'class-attr-string-from-array-source-unproven';
+    }
+
+    if ((selfPrevOrderAmbiguous || contextPrevOrderAmbiguous) && selectorUsesSiblingCombinator(parsed.chainAst)) {
+      if (selfPrevOrderAmbiguous || selectorReferencesContextEntities(branchSelector, parsed.chainAst)) {
+        isUncertain = true;
+        definitelyMatched = false;
+        definitelyNotMatched = false;
+        reasonLabel = 'prev-siblings-order-direction-unproven';
+      }
     }
 
     if (isUncertain && riskRelevant && !exemptFromExternalUncertainty) {
@@ -2570,6 +2597,46 @@ function prevSiblingListsEqual(a, b, stringsPool) {
     if (siblingSignatureForCompare(a[i], stringsPool) !== siblingSignatureForCompare(b[i], stringsPool)) return false;
   }
   return true;
+}
+
+function explicitPrevFromNearestFlag(ownerObj) {
+  if (ownerObj && typeof ownerObj.prevSiblingsFromNearest === 'boolean') return ownerObj.prevSiblingsFromNearest;
+  return null;
+}
+
+// Normalize an explicit prevSiblings array to internal nearest-first order.
+// Without an explicit prevSiblingsFromNearest flag, a non-palindromic list of >=2 items is ambiguous:
+// return the candidate nearest-first list plus prevOrderAmbiguous=true so +/~ combinators never trust one guess.
+function normalizeExplicitPrevSiblings(rawList, fromNearestFlag, referenceNearestFirst, stringsPool) {
+  const list = Array.isArray(rawList) ? rawList : [];
+  const rev = list.slice().reverse();
+  const isPalindromic = list.length < 2 || prevSiblingListsEqual(list, rev, stringsPool);
+  if (isPalindromic) return { list: list.slice(), prevOrderAmbiguous: false };
+  if (fromNearestFlag === true) return { list: list.slice(), prevOrderAmbiguous: false };
+  if (fromNearestFlag === false) return { list: rev, prevOrderAmbiguous: false };
+  if (Array.isArray(referenceNearestFirst)) {
+    const fwdOk = prevSiblingListsEqual(list, referenceNearestFirst, stringsPool);
+    const revOk = prevSiblingListsEqual(rev, referenceNearestFirst, stringsPool);
+    if (fwdOk && revOk) return { list: list.slice(), prevOrderAmbiguous: false };
+    if (fwdOk) return { list: list.slice(), prevOrderAmbiguous: false };
+    if (revOk) return { list: rev, prevOrderAmbiguous: false };
+    return { list: list.slice(), prevOrderAmbiguous: false, conflictWithReference: true };
+  }
+  return { list: list.slice(), prevOrderAmbiguous: true };
+}
+
+function computeSummaryPrevSiblingsForNode(nodeObj, model, stringsPool) {
+  if (!nodeObj || !isPlainObj(nodeObj)) return null;
+  const fIdx = model.hasNodes && nodeObj
+    ? (model.rawIndexOf.has(nodeObj) ? model.rawIndexOf.get(nodeObj) : model.flat.indexOf(nodeObj))
+    : -1;
+  const modelPrev = fIdx >= 0 ? computePrevSiblingsForFlatIdx(fIdx, model) : null;
+  if (Array.isArray(nodeObj.prevSiblings)) {
+    const norm = normalizeExplicitPrevSiblings(nodeObj.prevSiblings, explicitPrevFromNearestFlag(nodeObj), modelPrev, stringsPool);
+    if (norm.prevOrderAmbiguous) return null;
+    return norm.list;
+  }
+  return modelPrev;
 }
 
 function explicitStructuralConflictsWithPrevCount(nodeObj, prevCount) {
@@ -2736,12 +2803,18 @@ function findTargetAndAncestors(slot, ctx, model) {
     const prevForFlat = computePrevSiblingsForFlatIdx(fIdx, model);
     let prevSibs = prevForFlat || [];
     let knowsPrev = prevForFlat !== null;
+    let prevOrderAmbiguous = false;
     const nodeExplicitPrev = a && Array.isArray(a.prevSiblings) ? a.prevSiblings : null;
-    if (nodeExplicitPrev !== null) { knowsPrev = true; prevSibs = nodeExplicitPrev; }
-    if (isDocRootHere) { knowsPrev = true; prevSibs = []; }
-    if (prevForFlat !== null && nodeExplicitPrev !== null && !prevSiblingListsEqual(nodeExplicitPrev, prevForFlat, stringsPool)) {
-      prevConflictDetails.push('chain node prevSiblings array conflicts with model-derived preceding siblings');
+    if (nodeExplicitPrev !== null) {
+      const norm = normalizeExplicitPrevSiblings(nodeExplicitPrev, explicitPrevFromNearestFlag(a), prevForFlat, stringsPool);
+      knowsPrev = true;
+      prevSibs = norm.list;
+      prevOrderAmbiguous = norm.prevOrderAmbiguous;
+      if (norm.conflictWithReference) {
+        prevConflictDetails.push('chain node prevSiblings array (in either direction) conflicts with model-derived preceding siblings');
+      }
     }
+    if (isDocRootHere) { knowsPrev = true; prevSibs = []; prevOrderAmbiguous = false; }
     if (isDocRootHere && nodeExplicitPrev !== null && nodeExplicitPrev.length > 0) {
       prevConflictDetails.push('document root node has non-empty explicit prevSiblings');
     }
@@ -2763,6 +2836,7 @@ function findTargetAndAncestors(slot, ctx, model) {
       }),
       prevSiblingNodes: knowsPrev ? prevSibs : [],
       knowsPrevSiblingsForSelf: knowsPrev,
+      prevOrderAmbiguous,
       structural,
       externalAboveUnknown: i === 0 ? externalAboveUnknown : false, // i===0 is root-most chain node
     };
@@ -2772,13 +2846,14 @@ function findTargetAndAncestors(slot, ctx, model) {
   if (targetNode) {
     let prevSiblingNodes = [];
     let knowsPrevSiblings = false;
+    let targetPrevOrderAmbiguous = false;
     const isTargetTemplateRoot = targetNode === templateRootNode && targetFlatIdx !== null && parentIdx[targetFlatIdx] === null;
     const isDocRootTarget = Boolean(isExplicitDocRoot && isTargetTemplateRoot);
 
     const explicitPrevSources = [];
-    if (slot && Array.isArray(slot.prevSiblings)) explicitPrevSources.push({ label: 'slot.prevSiblings', list: slot.prevSiblings });
-    if (Array.isArray(ctx.prevSiblings)) explicitPrevSources.push({ label: 'ctx.prevSiblings', list: ctx.prevSiblings });
-    if (Array.isArray(targetNode.prevSiblings)) explicitPrevSources.push({ label: 'targetNode.prevSiblings', list: targetNode.prevSiblings });
+    if (slot && Array.isArray(slot.prevSiblings)) explicitPrevSources.push({ label: 'slot.prevSiblings', list: slot.prevSiblings, owner: slot });
+    if (Array.isArray(ctx.prevSiblings)) explicitPrevSources.push({ label: 'ctx.prevSiblings', list: ctx.prevSiblings, owner: ctx });
+    if (Array.isArray(targetNode.prevSiblings)) explicitPrevSources.push({ label: 'targetNode.prevSiblings', list: targetNode.prevSiblings, owner: targetNode });
 
     let modelPrevList = null;
     if (targetFlatIdx !== null && model.hasNodes && !isTargetTemplateRoot) {
@@ -2803,18 +2878,33 @@ function findTargetAndAncestors(slot, ctx, model) {
       knowsPrevSiblings = true;
       prevSiblingNodes = modelPrevList.slice();
       for (const src of explicitPrevSources) {
-        if (!prevSiblingListsEqual(src.list, modelPrevList, stringsPool)) {
+        const norm = normalizeExplicitPrevSiblings(src.list, explicitPrevFromNearestFlag(src.owner), modelPrevList, stringsPool);
+        if (norm.conflictWithReference || !prevSiblingListsEqual(norm.list, modelPrevList, stringsPool)) {
           prevConflictDetails.push(src.label + ' conflicts with model-derived preceding siblings for non-root target');
         }
       }
     } else if (explicitPrevSources.length > 0) {
-      knowsPrevSiblings = true;
-      prevSiblingNodes = explicitPrevSources[0].list.slice();
-      for (let k = 1; k < explicitPrevSources.length; k += 1) {
-        if (!prevSiblingListsEqual(explicitPrevSources[k].list, prevSiblingNodes, stringsPool)) {
-          prevConflictDetails.push(explicitPrevSources[k].label + ' conflicts with ' + explicitPrevSources[0].label + ' (distinct prevSiblings sources disagree)');
+      const normalizedSources = explicitPrevSources.map((src) => ({
+        label: src.label,
+        ...normalizeExplicitPrevSiblings(src.list, explicitPrevFromNearestFlag(src.owner), null, stringsPool),
+      }));
+      for (let k = 1; k < normalizedSources.length; k += 1) {
+        const rawA = explicitPrevSources[0].list;
+        const rawB = explicitPrevSources[k].list;
+        const rawEq = prevSiblingListsEqual(rawA, rawB, stringsPool);
+        const revEq = prevSiblingListsEqual(rawA.slice().reverse(), rawB, stringsPool);
+        const aExplicitDir = explicitPrevFromNearestFlag(explicitPrevSources[0].owner);
+        const bExplicitDir = explicitPrevFromNearestFlag(explicitPrevSources[k].owner);
+        const consistent = (aExplicitDir !== null || bExplicitDir !== null)
+          ? prevSiblingListsEqual(normalizedSources[0].list, normalizedSources[k].list, stringsPool)
+          : (rawEq || revEq);
+        if (!consistent) {
+          prevConflictDetails.push(normalizedSources[k].label + ' conflicts with ' + normalizedSources[0].label + ' (distinct prevSiblings sources disagree)');
         }
       }
+      knowsPrevSiblings = true;
+      prevSiblingNodes = normalizedSources[0].list.slice();
+      targetPrevOrderAmbiguous = normalizedSources.some((s) => s.prevOrderAmbiguous);
     }
 
     let targetStructural = buildStructuralWrapped(targetNode, targetFlatIdx !== null ? targetFlatIdx : nodeFlatIdxOf(targetNode));
@@ -2837,6 +2927,7 @@ function findTargetAndAncestors(slot, ctx, model) {
       structural: targetStructural,
       knowsAncestorsForSelf: ancestorsRootFirst.length > 0 || Boolean(isExplicitDocRoot),
       knowsPrevSiblingsForSelf: knowsPrevSiblings,
+      prevOrderAmbiguous: targetPrevOrderAmbiguous,
       externalAboveUnknown: isTargetTemplateRoot || internalAncRootFirst.length === 0 ? externalAboveUnknown : externalAboveUnknown,
     };
   }
@@ -3527,9 +3618,15 @@ function runSlotProof(slot, ctx, opts, prepared) {
     const info = chainInfos[i];
     const resolved = computeResolvedStyleMap(info, prepared.flatRules, model, opts, {
       knowsAncestors: (info.ancestorNodesNearestFirst && info.ancestorNodesNearestFirst.length > 0) || Boolean(info.knowsAncestorsForSelf),
-      knowsPrevSiblings: Boolean(info.knowsPrevSiblingsForSelf),
+      knowsPrevSiblings: Boolean(info.knowsPrevSiblingsForSelf && !info.prevOrderAmbiguous),
       externalAboveUnknown: Boolean(located.externalAboveUnknown),
-      externalPrevUnknown: !info.knowsPrevSiblingsForSelf,
+      externalPrevUnknown: !info.knowsPrevSiblingsForSelf || Boolean(info.prevOrderAmbiguous),
+      contextPrevOrderAmbiguous: Array.isArray(info.ancestorNodesNearestFirst)
+        && info.ancestorNodesNearestFirst.some((n) => {
+          const fIdx = model.hasNodes && n ? (model.rawIndexOf.has(n) ? model.rawIndexOf.get(n) : model.flat.indexOf(n)) : -1;
+          if (fIdx >= 0) return false; // internal model-derived siblings are exact nearest-first
+          return Boolean(Array.isArray(n && n.prevSiblings) && computeSummaryPrevSiblingsForNode(n, model, model.stringsPool) === null);
+        }),
       isTargetNode: i === lastIdx,
     });
     let mapEntry;
