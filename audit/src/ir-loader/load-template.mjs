@@ -1,4 +1,4 @@
-import { asUint8Array, readU16 } from '../ir/bytes.mjs';
+import { readU16 } from '../ir/bytes.mjs';
 import { decodeStringPool, getString, openContainer } from '../ir/container.mjs';
 import { APPLY_STATE_PATCH } from '../ir/slots.mjs';
 import {
@@ -460,6 +460,40 @@ function decodePoolString(pool, idx) {
   return getString(pool, idx);
 }
 
+// Source-binding for the token fast path (M272-R3): when a source argument is
+// supplied alongside a token it must denote the exact byte range the context
+// was validated from (buffer identity + byteOffset + byteLength, never view
+// object identity); anything else — including null/undefined, a non-view
+// value, or a view over different bytes — is a TypeError. ArrayBuffer sources
+// resolve to (buffer, 0, byteLength) exactly as asUint8Array would see them.
+function assertContextSource(ctx, source, label) {
+  const container = ctx.container;
+  let ok = false;
+  if (source instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && source instanceof SharedArrayBuffer)) {
+    ok = source === container.buffer && container.byteOffset === 0 && container.byteLength === source.byteLength;
+  } else if (ArrayBuffer.isView(source)) {
+    ok = source.buffer === container.buffer && source.byteOffset === container.byteOffset && source.byteLength === container.byteLength;
+  }
+  if (!ok) {
+    throw new TypeError(`${label}: options.validatedContext was created from different source bytes; refusing to reuse it (pass the same buffer/view it was created from, or open without a context)`);
+  }
+}
+
+// Cheap re-check of the token path's validation-shaped options against the
+// already-parsed container header (M272-R3): expected* hashes and
+// expectedVersion follow the exact fresh-open error text
+// (checkExpectedHashes / openContainer), so a token cannot smuggle past a
+// requirement the caller still states at open time. The rest of the package
+// is not revalidated — that remains the validate-once fast path.
+function checkContextExpected(ctx, options, label) {
+  const container = ctx.container;
+  const opts = options || {};
+  if (opts.expectedVersion !== undefined && container.formatVersion !== opts.expectedVersion) {
+    throw new Error(`openContainer: unsupported formatVersion ${container.formatVersion} (expected ${opts.expectedVersion})`);
+  }
+  checkExpectedHashes(container, opts, label);
+}
+
 function resolveValidatedContext(source, options, label) {
   const opts = options || {};
   if (opts.validatedContext !== undefined && opts.validatedContext !== null) {
@@ -467,6 +501,8 @@ function resolveValidatedContext(source, options, label) {
     if (!ctx) {
       throw new TypeError(`${label}: options.validatedContext is not a context returned by createValidatedContext`);
     }
+    assertContextSource(ctx, source, label);
+    checkContextExpected(ctx, opts, label);
     return ctx;
   }
   return internalValidatePackage(source, opts, label);
@@ -477,13 +513,22 @@ function resolveValidatedContext(source, options, label) {
 // { validatedContext: token } to validatePackage / openTemplatePackage /
 // openTemplateDescriptors reuses that validation instead of re-checking the
 // whole package on every call (the cold-normalize cost M268 left behind).
-// The token binds the exact bytes validated at creation time via WeakMap —
-// the source argument is ignored while a token is supplied, so callers must
-// pass the same bytes they created the context from. Bytes are NOT copied:
-// returned defaultBytes/stringPool views still alias the source buffer, so
-// in-place mutation of the source remains visible (same as fresh opens).
-// Different tokens never share state; there is no identity-based caching of
-// arbitrary inputs, so distinct byte contents can never be conflated.
+// The token binds the exact bytes validated at creation time via WeakMap.
+// While a token is supplied the source argument is still checked against
+// that binding (buffer identity + byteOffset + byteLength) and mismatches
+// throw TypeError — a token can never stand in for different bytes. The
+// validation-shaped options (expected / schemaHash / engineHash /
+// fontProfileHash / expectedVersion) are re-checked cheaply against the
+// parsed container header on the token path, with the same error text as a
+// fresh open; pass them to createValidatedContext too if they must also
+// gate the original full validation. Bytes are NOT copied: returned
+// defaultBytes/stringPool views still alias the source buffer, so in-place
+// mutation of the source remains visible (same as fresh opens) — therefore
+// callers MUST NOT mutate the source bytes after createValidatedContext:
+// the token path trusts the creation-time validation result, while a fresh
+// open re-reads the mutated bytes. Different tokens never share state;
+// there is no identity-based caching of arbitrary inputs, so distinct byte
+// contents can never be conflated.
 export function createValidatedContext(arrayBufferOrUint8Array, options = {}) {
   const opts = options || {};
   const { validatedContext: _dropped, ...rest } = opts;

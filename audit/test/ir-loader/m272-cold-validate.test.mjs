@@ -133,14 +133,29 @@ test('M272: contexts never confuse distinct byte contents', () => {
   const syn = syntheticPackage();
   const clashCtx = createValidatedContext(clash);
   const synCtx = createValidatedContext(syn);
-  // Opening with the *other* package's context returns the context's package,
-  // which is the documented validate-once contract (source ignored while a
-  // token is supplied). Pin it so misuse is visible, and assert the two
-  // contexts stay isolated from each other.
-  const viaClash = openTemplateDescriptors(syn, { validatedContext: clashCtx });
-  assert.equal(sha(viaClash), GOLDEN.descriptorsClash);
-  const viaSyn = openTemplateDescriptors(clash, { validatedContext: synCtx });
-  assert.equal(sha(viaSyn), GOLDEN.descriptorsSyn);
+  // Opening with the *other* package's context is a source mismatch: the
+  // token path refuses to stand in for different bytes (M272-R3 source
+  // binding: buffer + byteOffset + byteLength). The two contexts stay
+  // isolated from each other on their own sources.
+  assert.throws(() => openTemplateDescriptors(syn, { validatedContext: clashCtx }),
+    /openTemplateDescriptors: options\.validatedContext was created from different source bytes/);
+  assert.throws(() => openTemplateDescriptors(clash, { validatedContext: synCtx }),
+    /openTemplateDescriptors: options\.validatedContext was created from different source bytes/);
+  assert.throws(() => validatePackage(syn, { validatedContext: clashCtx }),
+    /validatePackage: options\.validatedContext was created from different source bytes/);
+  assert.throws(() => validatePackage(null, { validatedContext: clashCtx }),
+    /validatePackage: options\.validatedContext was created from different source bytes/);
+  assert.throws(() => openTemplatePackage(undefined, { validatedContext: clashCtx }),
+    /openTemplatePackage: options\.validatedContext was created from different source bytes/);
+  // Byte-identical copies over a *different* buffer are mismatches too:
+  // binding is by buffer identity, not by byte content.
+  const clone = new Uint8Array(clash);
+  assert.throws(() => openTemplateDescriptors(clone, { validatedContext: clashCtx }),
+    /was created from different source bytes/);
+  // A different view (range) over the same buffer is a mismatch as well.
+  const sub = clash.subarray(0, clash.byteLength - 4);
+  assert.throws(() => openTemplatePackage(sub, { validatedContext: clashCtx }),
+    /was created from different source bytes/);
   // Fresh opens of each input still return their own contents.
   assert.equal(sha(openTemplateDescriptors(clash)), GOLDEN.descriptorsClash);
   assert.equal(sha(openTemplateDescriptors(syn)), GOLDEN.descriptorsSyn);
@@ -149,6 +164,44 @@ test('M272: contexts never confuse distinct byte contents', () => {
   tampered[200] ^= 0xff;
   assert.throws(() => validatePackage(tampered), /openContainer|SEC_|slot|template|state/i);
   assert.throws(() => createValidatedContext(tampered), /openContainer|SEC_|slot|template|state/i);
+});
+
+test('M272: token path still honors the same source (new view over the same range)', () => {
+  const clash = loadClashAir1();
+  const ctx = createValidatedContext(clash);
+  // A fresh Uint8Array view over the exact same buffer range is the same
+  // source binding (buffer + byteOffset + byteLength) and may reuse the token.
+  const sameRange = new Uint8Array(clash.buffer, clash.byteOffset, clash.byteLength);
+  assert.equal(sha(openTemplateDescriptors(sameRange, { validatedContext: ctx })), GOLDEN.descriptorsClash);
+  // The ArrayBuffer itself is the same binding too.
+  assert.equal(sha(validatePackage(clash.buffer, { validatedContext: ctx })), GOLDEN.validateClash);
+  // Context created from the ArrayBuffer binds the same range.
+  const abCtx = createValidatedContext(clash.buffer);
+  assert.equal(sha(openTemplateDescriptors(clash, { validatedContext: abCtx })), GOLDEN.descriptorsClash);
+  assert.equal(sha(openTemplateDescriptors(sameRange, { validatedContext: abCtx })), GOLDEN.descriptorsClash);
+});
+
+test('M272: token path re-checks expected hashes and expectedVersion (no silent skip)', () => {
+  const clash = loadClashAir1();
+  const ctx = createValidatedContext(clash);
+  // Wrong expectations throw exactly what a fresh open throws.
+  assert.throws(() => validatePackage(clash, { validatedContext: ctx, expected: { schemaHash: 0xdeadbeef } }),
+    /validatePackage: schemaHash mismatch \(container header 0x[0-9a-f]{8} != expected 0xdeadbeef\)/);
+  assert.throws(() => validatePackage(clash, { validatedContext: ctx, expectedVersion: 99 }),
+    /openContainer: unsupported formatVersion 1 \(expected 99\)/);
+  assert.throws(() => openTemplatePackage(clash, { validatedContext: ctx, engineHash: 0xdeadbeef }),
+    /openTemplatePackage: engineHash mismatch/);
+  assert.throws(() => openTemplateDescriptors(clash, { validatedContext: ctx, fontProfileHash: 0xdeadbeef }),
+    /openTemplateDescriptors: fontProfileHash mismatch/);
+  // Correct expectations pass: the real header values (and the version the
+  // package actually carries) behave like a fresh open.
+  const info = validatePackage(clash);
+  assert.equal(validatePackage(clash, {
+    validatedContext: ctx,
+    expected: { schemaHash: info.schemaHash, engineHash: info.engineHash, fontProfileHash: info.fontProfileHash },
+  }).valid, true);
+  assert.equal(validatePackage(clash, { validatedContext: ctx, expectedVersion: 1 }).valid, true);
+  assert.equal(validatePackage(clash, { validatedContext: ctx, expectedVersion: info.formatVersion }).valid, true);
 });
 
 test('M272: validatedContext error contract (bogus token, selector errors, label prefixes)', () => {

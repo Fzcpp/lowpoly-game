@@ -2,13 +2,14 @@
 // removed, dead scratch allocation dropped, field-layout Maps replaced by
 // plain objects, input copy dropped) must keep outputs and error contracts
 // byte-identical. Pins canonical shas captured pre-M272 (wt-272 base
-// 655051a, Node v24.15.0) and a state-heavy timing tooth whose bound the
-// pre-M272 scratch-validated path cannot meet on this host.
+// 655051a, Node v24.15.0) and a deterministic structural tooth: one
+// heavy-descriptor normalize may construct only the five default views
+// (pre-M272 additionally built a per-descriptor scratch set plus one
+// scratch set per state slot — 50 typed-array constructions vs 5).
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { performance } from 'node:perf_hooks';
 
 import { normalizeTemplateDescriptor } from '../../src/runtime/templates.mjs';
 
@@ -126,71 +127,64 @@ test('M272: error contracts unchanged after fast-path dedup', () => {
   bad((d) => { d.slots[3].fieldName = 'uu'; }, /visibility slot must reference conventional field 'visibleFlag'/);
 });
 
-function lightDescriptor() {
-  return {
-    templateId: 't.light',
-    componentShapeKey: 's.light',
-    skeletonElementCount: 1,
-    fields: [
-      { name: 'a', type: 'f32', default: 0 },
-      { name: 'sv', type: 'u32', default: 0 },
-    ],
-    slots: [
-      { name: 't0', type: 'text', fieldName: 'a', intrinsicWidthIsolation: true },
-      { name: 'v0', type: 'visibility' },
-    ],
-  };
+// Deterministic structural tooth (M272-R3, replaces the R1/R2 timing tooth):
+// wrapping globalThis typed-array constructors around one normalize call
+// counts every typed-array construction deterministically. Post-M272 a
+// normalize constructs exactly the five default views (f32/u32/i32/u16/u8);
+// pre-M272 it additionally built one descriptor-level scratch set plus one
+// scratch set per state slot. Measured 2026-12-25 (Node v24.15.0, same
+// host, base 655051a templates.mjs against this file's descriptors):
+// pre-M272 heavy=50 / rich=15 constructions, post-M272 heavy=rich=5.
+// A regression to the scratch-validated path therefore fails this test
+// deterministically, independent of host timer noise or load (the R2
+// timing tooth passed 10/10 against pre-M272 code and was removed).
+const TYPED_ARRAY_CTORS = ['Float32Array', 'Uint32Array', 'Int32Array', 'Uint16Array', 'Uint8Array', 'Float64Array', 'BigUint64Array', 'BigInt64Array', 'Uint8ClampedArray'];
+
+function countTypedArrayConstructions(run) {
+  const originals = new Map();
+  for (const name of TYPED_ARRAY_CTORS) {
+    if (typeof globalThis[name] === 'function') originals.set(name, globalThis[name]);
+  }
+  let count = 0;
+  for (const [name, Original] of originals) {
+    const Wrapped = function (...args) {
+      count += 1;
+      return Reflect.construct(Original, args, Original);
+    };
+    Object.setPrototypeOf(Wrapped, Original);
+    Wrapped.prototype = Original.prototype;
+    globalThis[name] = Wrapped;
+  }
+  try {
+    const result = run();
+    return { count, result };
+  } finally {
+    for (const [name, Original] of originals) globalThis[name] = Original;
+  }
 }
 
-test('M272 (R1): state-heavy/light normalize ratio rejects scratch round-trip path', () => {
-  // Methodology narrowed at takeover (2026-12-25): the original per-call
-  // frontier timers were flaky around the 16 bound (observed post-M272
-  // single-call median ratios 16.1-22.9 across fresh processes; pre-M272
-  // 23.6-40.4) because the light denominator (~0.02ms per call) is below one
-  // timer quantum. Batch timing (128 calls per sample, min-of-5) removes
-  // that noise. Measured on this host with the same batch method
-  // (Node v24.15.0, prebuilt descriptor objects; normalize is verified
-  // below to leave its input reusable across calls): pre-M272 heavy/light
-  // per-op ratio 38.5-46.6 (heavy 0.251-0.269ms/op); post-M272 24.4-26.2
-  // (heavy 0.139-0.156ms/op). Threshold 34 sits below every pre-M272 batch
-  // ratio and above every post-M272 batch ratio observed; a regression to
-  // the applySlotOps scratch round-trip (~2x heavy) fails all samples.
-  // Identical input object reused across calls (output canonical-identical)
-  // is what makes prebuilt batch timing sound; the no-mutation test above
-  // pins the contract for fresh objects.
+test('M272 (R3): normalize constructs only the default views (no scratch round-trip)', () => {
+  // Warm the exact shapes once (also proves the descriptors are reusable
+  // inputs); counting starts from a clean slate for the measured calls.
   const heavyObj = heavyDescriptor();
   const heavyCanon = sha(normalizeTemplateDescriptor(heavyObj));
   assert.equal(sha(normalizeTemplateDescriptor(heavyObj)), heavyCanon);
-  const lightCache = [];
-  for (let i = 0; i < 8; i += 1) lightCache.push(lightDescriptor());
-  const heavyCache = [];
-  for (let i = 0; i < 8; i += 1) heavyCache.push(heavyDescriptor());
-  // Warm both shapes (fresh + cached) so JIT tier-up is complete, then batch.
-  for (let i = 0; i < 10; i += 1) {
-    normalizeTemplateDescriptor(heavyCache[i % 8]);
-    normalizeTemplateDescriptor(lightCache[i % 8]);
-    normalizeTemplateDescriptor(heavyDescriptor());
-    normalizeTemplateDescriptor(lightDescriptor());
-  }
-  const batchPerOp = (pick, n) => {
-    const t0 = performance.now();
-    for (let i = 0; i < n; i += 1) normalizeTemplateDescriptor(pick(i));
-    return (performance.now() - t0) / n;
-  };
-  let bestRatio = Infinity;
-  let bestHeavy = Infinity;
-  let bestLight = Infinity;
-  for (let trial = 0; trial < 5; trial += 1) {
-    const lightMs = batchPerOp((i) => lightCache[i % 8], 128);
-    const heavyMs = batchPerOp((i) => heavyCache[i % 8], 128);
-    const ratio = heavyMs / lightMs;
-    if (ratio < bestRatio) { bestRatio = ratio; bestHeavy = heavyMs; bestLight = lightMs; }
-  }
-  assert.ok(bestRatio < 34,
-    `heavy/light best-of-5 batch ratio=${bestRatio.toFixed(2)} (heavy=${bestHeavy.toFixed(3)}ms/op light=${bestLight.toFixed(3)}ms/op) must stay < 34; pre-M272 measures 38-47 with this method`);
-  // Absolute guard only: batch minima drift up ~2.5x under parallel-test host
-  // load (observed 0.39-0.40ms/op in failing runs vs 0.14-0.17ms/op idle),
-  // common-mode with the light denominator, so the ratio above is the tooth.
-  assert.ok(bestHeavy < 0.65,
-    `heavy normalize batch=${bestHeavy.toFixed(3)}ms/op must stay < 0.65ms generous guard`);
+  normalizeTemplateDescriptor(richDescriptor());
+
+  const heavy = countTypedArrayConstructions(() => normalizeTemplateDescriptor(heavyObj));
+  assert.ok(heavy.count <= 6,
+    `one heavy normalize constructed ${heavy.count} typed arrays; post-M272 builds only the 5 default views (pre-M272 scratch path builds 50)`);
+  assert.equal(sha(heavy.result), heavyCanon);
+
+  const rich = countTypedArrayConstructions(() => normalizeTemplateDescriptor(richDescriptor()));
+  assert.ok(rich.count <= 6,
+    `one rich normalize constructed ${rich.count} typed arrays; post-M272 builds only the 5 default views (pre-M272 scratch path builds 15)`);
+  assert.equal(sha(rich.result), GOLDEN_RICH);
+
+  // The wrappers must be gone even if a wrapped call throws: constructors
+  // restored, and a fresh normalize still works (and still canonical).
+  const probeCtor = globalThis.Float32Array;
+  assert.throws(() => countTypedArrayConstructions(() => { throw new Error('probe'); }), /probe/);
+  assert.equal(globalThis.Float32Array, probeCtor);
+  assert.equal(sha(normalizeTemplateDescriptor(richDescriptor())), GOLDEN_RICH);
 });
