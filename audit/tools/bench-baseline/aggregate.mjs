@@ -42,7 +42,7 @@ function resolveMaxLoadPct(value) {
 }
 
 export function partitionSamples(records, options = {}) {
-  const maxLoadPct = options.maxLoadPct ?? DEFAULT_WINDOW_POLICY.maxLoadPct;
+  const maxLoadPct = resolveMaxLoadPct(options?.maxLoadPct);
   const kept = [];
   const excluded = [];
   for (const r of records || []) {

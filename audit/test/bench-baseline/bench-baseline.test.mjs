@@ -511,6 +511,25 @@ test('M166 对抗回归：槽名含 released 单词不得误判为已释放；fr
   assert.equal(partitionSamples([strLoad], { maxLoadPct: 90 }).kept.length, 0);
 });
 
+test('M166-R1 回归：partitionSamples 数值负载经 caller.maxLoadPct 不得放宽 60% 硬门，非有限值回退默认', () => {
+  const hot75 = makeMockRecord('cold-deck', 910, { loadPct: 75 });
+  const widened = partitionSamples([hot75], { maxLoadPct: 90 });
+  assert.equal(widened.kept.length, 0, '数值 loadPct=75 配合 maxLoadPct=90 不得洗入 kept');
+  assert.ok(widened.excluded[0].reasons.some((r) => r.startsWith('loadPct>=60')), '应以载荷硬门 60 而非放宽值 90 剔除');
+
+  const mid55 = makeMockRecord('cold-deck', 911, { loadPct: 55 });
+  const tightened = partitionSamples([mid55], { maxLoadPct: 50 });
+  assert.equal(tightened.kept.length, 0, 'caller 收紧到 50 时 loadPct=55 应剔除');
+  assert.equal(partitionSamples([mid55], {}).kept.length, 1, '默认 60 下 loadPct=55 应保留');
+
+  for (const bad of [Infinity, NaN, '90', null]) {
+    const p = partitionSamples([hot75], { maxLoadPct: bad });
+    assert.equal(p.kept.length, 0, `非有限 maxLoadPct=${String(bad)} 应回退 60 并剔除 loadPct=75`);
+  }
+  assert.equal(partitionSamples([hot75], null).kept.length, 0, 'options 为 null 不得抛错且按默认 60 剔除');
+  assert.equal(aggregateFourBlocks([hot75], { maxLoadPct: 90 }).keptSamples, 0, 'aggregateFourBlocks 透传放宽选项同样不得洗入');
+});
+
 test('bench-baseline 工具代码无 eval( / new Function 字面量，不调用 npm install', () => {
   const files = fs.readdirSync(TOOLS_DIR).filter((f) => f.endsWith('.mjs'));
   assert.ok(files.length >= 8);
