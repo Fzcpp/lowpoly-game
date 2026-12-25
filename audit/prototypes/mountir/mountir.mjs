@@ -23,11 +23,13 @@ import {
   collectTextGlyphCodePoints,
   collectUsedGlyphCodePoints,
   createFallbackGlyphMetrics,
+  emptyGlyphAtlasBuildSegments,
   glyphCellOrigin,
   glyphSlotIndex,
 } from './text-atlas.mjs';
 import { computeExpectedVecBoxes, compareLogicalBoxes } from './expected-boxes.mjs';
-import { OwnRustKernelMountController } from './own-kernel-session.mjs';
+import { OwnRustKernelMountController, emptyControllerMountSegments, estimateControllerPerfNowOverheadMs } from './own-kernel-session.mjs';
+import { estimatePerfNowOverheadMsPerCall } from './own-kernel-bridge.mjs';
 import {
   ENGINE_BOOT_PREWARM_ALLOWED_IDS,
   createBootPrewarmRecord,
@@ -263,6 +265,8 @@ export function createMountIRPageApi(options = {}) {
     ctx: null,
     metrics: null,
     buildMs: 0,
+    buildSegments: null,
+    lastLazyBakeSegments: null,
     bakeMeasureTextCalls: 0,
     initialBakeMeasureTextCalls: 0,
     initialSubsetGlyphCount: null,
@@ -278,6 +282,34 @@ export function createMountIRPageApi(options = {}) {
   // M262-R2: a caller-supplied glyphMetrics table may omit bakedSlots (the pre-M262 shape).
   // Normalize it on adoption so lazy-bake bookkeeping (which keys off bakedSlots) works instead
   // of silently re-measuring every glyph on every update.
+  // M270: assemble mountTiming.subSegmentsMs from controller + bridge + atlas
+  // sub-segment records (measurement only; flat fields above stay authoritative).
+  function buildMountSubSegments(controller, glyphAtlasThisMount) {
+    const controllerSeg = (controller && controller.lastMountSegments) || emptyControllerMountSegments();
+    const bridgeSeg = controllerSeg.bridge || null;
+    const atlasSeg = glyphAtlasThisMount && glyphAtlasThisMount.builtNow
+      ? (glyphAtlasState.buildSegments || emptyGlyphAtlasBuildSegments())
+      : (glyphAtlasThisMount && glyphAtlasThisMount.supplementalBakeMeasureTextCalls
+        ? (glyphAtlasState.lastLazyBakeSegments || emptyGlyphAtlasBuildSegments())
+        : emptyGlyphAtlasBuildSegments());
+    if (glyphAtlasThisMount && glyphAtlasThisMount.buildMs) {
+      atlasSeg.totalMs = round6(glyphAtlasThisMount.buildMs);
+    }
+    const overheadPerCall = Math.max(
+      Number.isFinite(estimatePerfNowOverheadMsPerCall()) ? estimatePerfNowOverheadMsPerCall() : 0,
+      Number.isFinite(estimateControllerPerfNowOverheadMs()) ? estimateControllerPerfNowOverheadMs() : 0,
+    );
+    return {
+      source: 'mountir.m270-sub-segments',
+      timer: 'performance.now()',
+      overheadMsPerCall: round6(overheadPerCall),
+      overheadNote: 'estimated by 2000-call loop on this page; sub-segment values include this overhead per timed boundary and are not subtracted',
+      controller: controllerSeg,
+      bridge: bridgeSeg,
+      glyphAtlas: atlasSeg,
+    };
+  }
+
   function normalizeGlyphMetrics(metrics) {
     if (!metrics || typeof metrics !== 'object') return metrics;
     if (!metrics.bakedSlots || typeof metrics.bakedSlots.length !== 'number' || metrics.bakedSlots.length !== ATLAS_GLYPH_COUNT) {
@@ -456,8 +488,11 @@ export function createMountIRPageApi(options = {}) {
     }
     const measureBefore = measureTextProbe ? measureTextProbe.count : 0;
     const t0 = performance.now();
-    const { bakedSlots, measureTextCalls } = bakeGlyphsIntoAtlas(glyphAtlasState.ctx, glyphMetrics, missing);
+    const lazySeg = emptyGlyphAtlasBuildSegments();
+    const { bakedSlots, measureTextCalls } = bakeGlyphsIntoAtlas(glyphAtlasState.ctx, glyphMetrics, missing, lazySeg);
     const buildMs = round6(performance.now() - t0);
+    lazySeg.totalMs = buildMs;
+    glyphAtlasState.lastLazyBakeSegments = lazySeg;
     const probeDelta = measureTextProbe ? measureTextProbe.count - measureBefore : measureTextCalls;
     glyphAtlasState.bakeMeasureTextCalls += probeDelta;
     glyphAtlasState.lazyBakeMeasureTextCalls += probeDelta;
@@ -516,6 +551,8 @@ export function createMountIRPageApi(options = {}) {
       }
       glyphAtlasState.metrics = glyphMetrics;
       glyphAtlasState.buildMs = round6(performance.now() - tAtlas0);
+      glyphAtlasState.buildSegments = built.segments || emptyGlyphAtlasBuildSegments();
+      glyphAtlasState.buildSegments.totalMs = glyphAtlasState.buildMs;
       glyphAtlasState.bakeMeasureTextCalls = measureTextProbe ? measureTextProbe.count - measureBeforeBake : (built.measureTextCalls || 0);
       glyphAtlasState.initialBakeMeasureTextCalls = glyphAtlasState.bakeMeasureTextCalls;
       syncGlyphAtlasStateCounters();
@@ -978,6 +1015,7 @@ export function createMountIRPageApi(options = {}) {
         normalizeMs: round6(tAfterNormalize - t0),
         runtimeAndTemplatePrepMs: round6(tBeforeMount - tAfterNormalize),
         mountInstancesMs: round6(tAfterMount - tBeforeMount),
+        subSegmentsMs: buildMountSubSegments(ownController, glyphAtlasThisMount),
         gpuParamUploadMs: round6(tAfterRendererInit - tBeforeGpu),
         glyphAtlasBuildMs: round6(glyphAtlasThisMount.buildMs),
         glyphAtlasUploadMs: glyphAtlasUploadMsThisMount,
