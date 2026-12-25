@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadFontShaper } from '../../src/font-shaper-rs/index.mjs';
 import { createFontShaperAdvanceProvider, createFontShaperGlyphProvider } from '../../src/font-shaper-rs/l1-bridge.mjs';
+import { createAdvanceCache } from '../../src/text-l1/advance-cache.mjs';
 import { measureSlotText, penRun } from '../../src/text-l1/pen-run.mjs';
 import { packTextRun } from '../../src/text-pack/pack-text-slots.mjs';
 import { buildCustomTtf } from './ttf-builder.mjs';
@@ -117,8 +118,10 @@ test('P1 regression: FontShaper.advanceOf with prev refuses ligature pairs (unde
   const va = resolver.advanceOf(0, 65, 86);
   assert.equal(typeof va, 'number');
   assert.ok(Number.isFinite(va));
-  // cp_prev advanceResolver (fk absent): first char is base, second must refuse.
-  assert.equal(typeof resolver.advanceResolver(65), 'number');
+  // cp_prev advanceResolver (fk absent): the window now holds [V,A] from
+  // the advanceOf calls above, so a no-prev step cannot prove its prefix
+  // and fails closed; the prev-qualified AV step must refuse as well.
+  assert.equal(resolver.advanceResolver(65), undefined);
   assert.equal(resolver.advanceResolver(86, 65), undefined);
 });
 
@@ -248,4 +251,81 @@ test('R2 P1: long runs without GSUB matches keep metering honestly (no blanket r
   } finally {
     provider.dispose();
   }
+});
+
+// R3 P1-1: includeKerning:false bare callable advancesRef. penRun calls the
+// callable with prev=-1 for every cp; the per-char resolver must carry the
+// same sliding-window burst poisoning as the object advancesRef, so a
+// >=3-component ligature (ffi) refuses L1 instead of metering as ordinary
+// triple widths. Kern-on bare callable stays tier 2 via the historical
+// no-prev refusal; the kern-off fi control stays tier 1.
+test('R3 P1-1: ffi refuses L1 via kern-off bare callable advancesRef; fi control tier 1', () => {
+  const provider = createFontShaperAdvanceProvider({
+    wasmBytes: WASM_BYTES, fontBytes: ffiFont(), fontKey: 'ffi-nokern', fontKeyId: 9, fontSizePx: 16, includeKerning: false,
+  });
+  try {
+    const pen = penRun({ text: 'ffi', fontKeyId: 9, advancesRef: provider, advanceResolverArg: 'fontKeyId_cp', whiteSpace: 'nowrap' });
+    assert.equal(pen.tier, 2, `ffi via kern-off bare callable must refuse L1, got tier=${pen.tier} width=${pen.width}`);
+    assert.equal(pen.fastPath, false);
+    assert.equal(pen.reason, 'advance-missing');
+    assert.equal(pen.needsLayout, false);
+    const fi = penRun({ text: 'fi', fontKeyId: 9, advancesRef: provider, advanceResolverArg: 'fontKeyId_cp', whiteSpace: 'nowrap' });
+    assert.equal(fi.tier, 1, `fi control via kern-off bare callable must stay tier 1, got tier=${fi.tier} reason=${fi.reason}`);
+    assert.equal(fi.fastPath, true);
+    // Consecutive runs on the same provider must not leak burst state.
+    const fi2 = penRun({ text: 'fi', fontKeyId: 9, advancesRef: provider, advanceResolverArg: 'fontKeyId_cp', whiteSpace: 'nowrap' });
+    assert.equal(fi2.tier, 1);
+    const ffi2 = penRun({ text: 'ffi', fontKeyId: 9, advancesRef: provider, advanceResolverArg: 'fontKeyId_cp', whiteSpace: 'nowrap' });
+    assert.equal(ffi2.tier, 2);
+    assert.equal(ffi2.reason, 'advance-missing');
+  } finally {
+    provider.dispose();
+  }
+  // Kern-on bare callable remains tier 2 (no-prev kern-loss refusal).
+  const kernProvider = createFontShaperAdvanceProvider({
+    wasmBytes: WASM_BYTES, fontBytes: ffiFont(), fontKey: 'ffi-kern', fontKeyId: 10, fontSizePx: 16,
+  });
+  try {
+    const pen = penRun({ text: 'ffi', fontKeyId: 10, advancesRef: kernProvider, advanceResolverArg: 'fontKeyId_cp', whiteSpace: 'nowrap' });
+    assert.equal(pen.tier, 2);
+    assert.equal(pen.reason, 'advance-missing');
+  } finally {
+    kernProvider.dispose();
+  }
+});
+
+// R3 P1-2: FontShaper.toAdvanceResolver(cp_prev) + AdvanceCache. The cache
+// asks for base advances by cp with prev=-1 and deduplicates repeats, so
+// the resolver's pair probe alone can never see a >=3-component rule. The
+// resolver carries the noted window (suffix-completion probe + overflow
+// fail-closed), and shaper.createAdvanceCache wraps its resolveBaseAdvance
+// with the same probe so ffi refuses L1 through the cache.
+test('R3 P1-2: ffi refuses L1 via toAdvanceResolver(cp_prev) AdvanceCache; fi control tier 1', async () => {
+  const shaper = await loadFontShaper(WASM_BYTES);
+  shaper.openFont(ffiFont(), { fontSizePx: 16 });
+  // Ground truth at the Rust layer.
+  assert.equal(shaper.checkShaping([102, 102, 105]).code, 41);
+  assert.equal(shaper.checkShaping([102, 102]).code, 0);
+  assert.equal(shaper.checkShaping([102, 105]).code, 0);
+  const resolver = shaper.toAdvanceResolver({ mode: 'cp_prev' });
+  const cache = createAdvanceCache({
+    advanceResolver: resolver.advanceResolver,
+    advanceResolverArg: 'cp_prev',
+    kerningResolver: resolver.kerningResolver,
+  });
+  const pen = penRun({ text: 'ffi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+  assert.equal(pen.tier, 2, `ffi via AdvanceCache(cp_prev) must refuse L1, got tier=${pen.tier} width=${pen.width}`);
+  assert.equal(pen.fastPath, false);
+  assert.equal(pen.reason, 'advance-missing');
+  const fi = penRun({ text: 'fi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+  assert.equal(fi.tier, 1, `fi control via AdvanceCache must stay tier 1, got tier=${fi.tier} reason=${fi.reason}`);
+  // Built-in cache factory: same refusal through shaper.createAdvanceCache.
+  const shaper2 = await loadFontShaper(WASM_BYTES);
+  shaper2.openFont(ffiFont(), { fontSizePx: 16 });
+  const own = shaper2.createAdvanceCache({});
+  const pen2 = penRun({ text: 'ffi', fontKeyId: 0, advancesRef: own, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+  assert.equal(pen2.tier, 2, `ffi via shaper.createAdvanceCache must refuse L1, got tier=${pen2.tier} width=${pen2.width}`);
+  assert.equal(pen2.reason, 'advance-missing');
+  const fi2 = penRun({ text: 'fi', fontKeyId: 0, advancesRef: own, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+  assert.equal(fi2.tier, 1);
 });

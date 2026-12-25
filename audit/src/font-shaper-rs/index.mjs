@@ -106,6 +106,9 @@ export class FontShaper {
     this.face = null;
     this.lastErrorCode = 0;
     this.fontBytesLength = 0;
+    this._hasGsubTable = false;
+    this._seqWindow = [];
+    this._seqCache = new Map();
     this._inputDataPtr = 0;
     this._inputDataLen = 0;
   }
@@ -158,6 +161,36 @@ export class FontShaper {
     const lineHeightPx = this.exports.fs_line_height_px();
 
     this.fontBytesLength = bytes.byteLength;
+    // GSUB presence gates fail-closed only for runs that overflow the probe
+    // window or arrive without prev context; GSUB-less fonts keep metering
+    // long runs honestly at the plain advance+kern rate.
+    this._hasGsubTable = false;
+    try {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const magic = bytes.byteLength >= 4 ? view.getUint32(0, false) : 0;
+      let sfntOffset = 0;
+      let faceOk = true;
+      if (magic === 0x74746366) {
+        const offsetPos = 12 + face * 4;
+        if (offsetPos + 4 <= bytes.byteLength) {
+          sfntOffset = view.getUint32(offsetPos, false);
+        } else {
+          faceOk = false;
+        }
+      } else if (face !== 0) {
+        faceOk = false;
+      }
+      if (faceOk && sfntOffset >= 0 && sfntOffset + 6 <= bytes.byteLength) {
+        const numTables = view.getUint16(sfntOffset + 4, false);
+        for (let idx = 0; idx < numTables; idx += 1) {
+          const rec = sfntOffset + 12 + idx * 16;
+          if (rec + 4 > bytes.byteLength) break;
+          if (view.getUint32(rec, false) === 0x47535542) { this._hasGsubTable = true; break; }
+        }
+      }
+    } catch {
+      this._hasGsubTable = false;
+    }
     this.face = {
       unitsPerEm,
       fontHash,
@@ -307,6 +340,91 @@ export class FontShaper {
     return table;
   }
 
+  _seqIsUnsupported(cps) {
+    const key = cps.join(',');
+    let hit = this._seqCache.get(key);
+    if (hit === undefined) {
+      const res = this.checkShaping(cps);
+      hit = !res.ok && isUnsupportedShapingCode(res.code);
+      if (this._seqCache.size < 8192) this._seqCache.set(key, hit);
+    }
+    return hit;
+  }
+
+  // Record one cp in the sliding window without probing (AdvanceCache
+  // fed through createAdvanceCache only ever asks for base advances by cp,
+  // and deduplicates repeats before the resolver sees them). Pair probes
+  // plus this history are what let a <=2-component rule refuse at the
+  // repeated cp; >=3-component rules on such a cache stay invisible and
+  // are refused by its resolveBaseAdvance wrapper instead (see below).
+  _noteSeqCp(cp) {
+    this._seqWindow.push(cp);
+    if (this._seqWindow.length > 8) this._seqWindow.shift();
+  }
+
+  // Sliding-window suffix probe shared by toAdvanceResolver's advanceResolver
+  // and advanceOf. A prev-only pair probe cannot see >=3-component GSUB
+  // ligatures (e.g. f+f+i with no pair rules): Rust checkShaping([f,f,i])
+  // rejects while both pairs pass. Each call probes every suffix ending at
+  // the current cp, poisoned only when the rule COMPLETES at cp (full
+  // suffix unsupported while suffix-minus-cp is supported).
+  _seqSuffixIsUnsupported(prevWin, cp) {
+    for (let start = prevWin.length - 1; start >= 0; start -= 1) {
+      const seq = prevWin.slice(start).concat(cp);
+      if (!this._seqIsUnsupported(seq)) continue;
+      if (seq.length <= 2) return true;
+      if (!this._seqIsUnsupported(seq.slice(0, -1))) return true;
+    }
+    return false;
+  }
+
+  // A stateless single-step call (no prev) cannot prove that a >=3-component
+  // rule does not complete at the current cp from earlier cps the caller
+  // never supplied. On fonts carrying a GSUB table such calls fail closed
+  // (undefined) instead of returning a plain advance that would silently
+  // resurrect a refused ligature as ordinary dual-glyph widths; GSUB-less
+  // fonts short-circuit in Rust and keep metering long runs honestly.
+  _advanceStep(cp, prev) {
+    const base = this.getAdvance(cp);
+    const hasPrev = prev !== undefined && prev !== null && prev !== -1;
+    if (!hasPrev) {
+      // Stateless single-step: the caller supplied no prefix, so a
+      // >=3-component rule completing at cp from earlier cps can never
+      // be disproven from this call alone. With an empty noted window
+      // nothing can complete yet (rules need >= 2 cps), so the step is
+      // honest and seeds the window. With noted history on a GSUB font
+      // the step fails closed: callers that dribble cps without prev
+      // (AdvanceCache fills deduplicate repeats before the resolver
+      // sees them) may have eaten cps this window never recorded.
+      // GSUB-less fonts short-circuit in Rust: plain advance is honest.
+      if (this._hasGsubTable && this._seqWindow.length >= 8) {
+        this._noteSeqCp(cp);
+        return undefined;
+      }
+      const poisoned = this._seqSuffixIsUnsupported(this._seqWindow, cp);
+      this._noteSeqCp(cp);
+      if (poisoned) return undefined;
+      if (this._hasGsubTable && this._seqWindow.length > 1) return undefined;
+      return base;
+    }
+    const prevCp = normalizeCodePoint(prev);
+    if (prevCp < 0) {
+      this._seqWindow = [cp];
+      return base;
+    }
+    const continuous = this._seqWindow.length > 0 && this._seqWindow[this._seqWindow.length - 1] === prevCp;
+    const baseWin = continuous ? this._seqWindow : [prevCp];
+    if (baseWin.length >= 8 && this._hasGsubTable) {
+      this._seqWindow = baseWin.concat(cp).slice(-8);
+      return undefined;
+    }
+    const poisoned = this._seqSuffixIsUnsupported(baseWin, cp);
+    this._seqWindow = baseWin.concat(cp);
+    if (this._seqWindow.length > 8) this._seqWindow.shift();
+    if (poisoned) return undefined;
+    return base + this.getKerning(prevCp, cp);
+  }
+
   toAdvanceResolver(options = {}) {
     this._requireFace();
     const mode = options.mode ?? (options.includeKerning === false ? 'base' : 'cp_prev');
@@ -314,45 +432,24 @@ export class FontShaper {
       if (mode === 'fontKeyId_cp' || mode === 'fontKeyId_cp_prev') {
         const cp = normalizeCodePoint(arg2);
         if (cp < 0) return undefined;
-        const base = this.getAdvance(cp);
-        if (mode === 'fontKeyId_cp_prev') {
-          const prev = normalizeCodePoint(arg3);
-          if (prev >= 0) {
-            const pair = this.checkShaping([prev, cp]);
-            if (!pair.ok) return undefined;
-            return base + this.getKerning(prev, cp);
-          }
-        }
-        return base;
+        if (mode === 'fontKeyId_cp_prev') return this._advanceStep(cp, arg3);
+        return this._advanceStep(cp, undefined);
       }
       if (mode === 'ch' || mode === 'ch_prev') {
         const cp = normalizeCodePoint(arg1);
         if (cp < 0) return undefined;
-        const base = this.getAdvance(cp);
-        if (mode === 'ch_prev' && arg2) {
-          const prevCp = normalizeCodePoint(arg2);
-          if (prevCp >= 0) {
-            const pair = this.checkShaping([prevCp, cp]);
-            if (!pair.ok) return undefined;
-            return base + this.getKerning(prevCp, cp);
-          }
-        }
-        return base;
+        if (mode === 'ch_prev' && arg2) return this._advanceStep(cp, arg2);
+        return this._advanceStep(cp, undefined);
       }
       const cp = normalizeCodePoint(arg1);
       if (cp < 0) return undefined;
-      const base = this.getAdvance(cp);
-      if (mode === 'cp_prev' && arg2 !== undefined && arg2 !== null && arg2 !== -1) {
-        const prev = normalizeCodePoint(arg2);
-        if (prev >= 0) {
-          const pair = this.checkShaping([prev, cp]);
-          if (!pair.ok) return undefined;
-          return base + this.getKerning(prev, cp);
-        }
-      }
-      return base;
+      const prev = mode === 'cp_prev' ? arg2 : undefined;
+      return this._advanceStep(cp, prev);
     };
-    const kerningResolver = (left, right) => this.getKerning(left, right);
+    const kerningResolver = (left, right) => {
+      this._seqWindow = [];
+      return this.getKerning(left, right);
+    };
     return {
       advanceResolver,
       advanceResolverArg: mode,
@@ -363,27 +460,94 @@ export class FontShaper {
       getKerning: (left, right) => this.getKerning(left, right),
       getKerningForFont: (_fontKeyId, left, right) => this.getKerning(left, right),
       hasKerning: true,
-      advanceOf: (fontKeyId, cp, prevCp) => {
-        const base = this.getAdvance(cp);
-        if (prevCp !== undefined && prevCp !== null && prevCp !== -1) {
-          const pair = this.checkShaping([prevCp, cp]);
-          if (!pair.ok) return undefined;
-          return base + this.getKerning(prevCp, cp);
-        }
-        return base;
-      },
+      advanceOf: (fontKeyId, cp, prevCp) => this._advanceStep(normalizeCodePoint(cp), prevCp),
       fontKeyId: options.fontKeyId,
     };
   }
 
   createAdvanceCache(options = {}) {
     const bridge = this.toAdvanceResolver(options);
-    return createAdvanceCache({
+    const wantsKern = options.mode !== undefined
+      ? (options.includeKerning === false ? false : options.mode !== 'base' && options.mode !== 'fontKeyId_cp' && options.mode !== 'cp' && options.mode !== 'ch')
+      : bridge.advanceResolverArg !== 'base' && bridge.advanceResolverArg !== 'fontKeyId_cp' && bridge.advanceResolverArg !== 'cp' && bridge.advanceResolverArg !== 'ch';
+    // The cache below is fed plain base advances (arg 'cp'/'fontKeyId_cp'
+    // shapes); kerned steps come from advanceOf -> _lookupKern. Feeding the
+    // prev-qualified resolver instead would double-note the window and
+    // fail-close every GSUB fill.
+    // Feed the cache plain per-cp base advances; the wrapper below owns
+    // the run-history probe. A prev-qualified resolver here would fail
+    // closed on every GSUB fill (AdvanceCache always passes prev=-1).
+    const innerResolver = typeof options.advanceResolver === 'function'
+      ? options.advanceResolver
+      : (cp) => this.getAdvance(normalizeCodePoint(cp));
+    const innerArg = typeof options.advanceResolver === 'function'
+      ? (options.advanceResolverArg ?? bridge.advanceResolverArg)
+      : 'cp';
+    // AdvanceCache.resolveBaseAdvance asks for base advances by cp and
+    // deduplicates repeats, so a >=3-component ligature never reaches the
+    // resolver's pair probe. Wrap its resolveBaseAdvance to consult the
+    // full run history before trusting the cached base: a
+    // suffix-completing rule on a GSUB font refuses, and longer-than-
+    // window bursts never trust the cache either.
+    const cache = createAdvanceCache({
       ...options,
-      advanceResolver: options.advanceResolver ?? bridge.advanceResolver,
-      advanceResolverArg: options.advanceResolverArg ?? bridge.advanceResolverArg,
+      advanceResolver: innerResolver,
+      advanceResolverArg: innerArg,
       kerningResolver: options.kerningResolver ?? bridge.kerningResolver,
     });
+    cache._advanceResolver = innerResolver;
+    cache._advanceResolverArg = innerArg;
+    if (typeof cache.resolveBaseAdvance === 'function' && this._hasGsubTable) {
+      // This wrapper carries the run history: AdvanceCache calls the
+      // resolver with prev=-1 and deduplicates repeats, so the resolver's
+      // own window never sees the cp sequence. Probe the suffix ending at
+      // each cp before returning a cached base; poisoned cps refuse,
+      // and bursts past the window refuse outright.
+      const probeStep = (cpCode) => {
+        const prevWin = this._seqWindow.slice();
+        if (prevWin.length >= 8) return false;
+        if (this._seqSuffixIsUnsupported(prevWin, cpCode)) {
+          this._noteSeqCp(cpCode);
+          return false;
+        }
+        this._noteSeqCp(cpCode);
+        return true;
+      };
+      const rawResolve = cache.resolveBaseAdvance.bind(cache);
+      cache.resolveBaseAdvance = (fontKeyId, codePoint) => {
+        const cpCode = normalizeCodePoint(codePoint);
+        if (cpCode >= 0 && !probeStep(cpCode)) return undefined;
+        return rawResolve(fontKeyId, codePoint);
+      };
+      cache.getCharAdvance = cache.resolveBaseAdvance;
+      if (typeof cache.fillAdvances === 'function') {
+        const rawFill = cache.fillAdvances.bind(cache);
+        cache.fillAdvances = (fontKeyId, text, out, fillOptions) => {
+          const value = text == null ? '' : String(text);
+          const cps = [];
+          for (const ch of value) cps.push(ch.codePointAt(0));
+          // Preflight the whole run against the window without mutating
+          // it: a refused run returns -1 with `out` untouched.
+          const window = this._seqWindow.slice();
+          for (let idx = 0; idx < cps.length; idx += 1) {
+            const cpCode = cps[idx];
+            if (window.length >= 8 || this._seqSuffixIsUnsupported(window, cpCode)) return -1;
+            window.push(cpCode);
+            if (window.length > 8) window.shift();
+          }
+          if (cps.length === 0) return rawFill(fontKeyId, text, out, fillOptions);
+          // The raw fill replays through advanceOf -> wrapped
+          // resolveBaseAdvance, which notes each cp again; snapshot the
+          // prefill window around it so the history stays single-counted.
+          const snapshot = this._seqWindow.slice();
+          const result = rawFill(fontKeyId, text, out, fillOptions);
+          this._seqWindow = snapshot;
+          for (const cpCode of cps) this._noteSeqCp(cpCode);
+          return result;
+        };
+      }
+    }
+    return cache;
   }
 
   createRuntimeAdvanceProvider() {
