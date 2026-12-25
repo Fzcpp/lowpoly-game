@@ -1127,10 +1127,13 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
   if (patch.changedSlots || patch.slots || patch.fields || patch.stylePatches) {
     const cs = patch.changedSlots || patch.slots || patch.fields || patch.stylePatches;
     for (const item of normalizeSlotItems(cs)) {
-      if (item.style || item.props) {
+      if (item.style || item.props || item.text !== undefined) {
         const local = resolveTargetLocal(next, item, options);
         const k = modelKeyAtLocal(next, local);
-        if (k !== undefined) {
+        if (k === undefined || k === null || !next.nodes.has(k)) {
+          throw createUnsupportedPatchInputError(`applyRawPatchToModel: slot change references missing local node index ${String(local)} (node does not exist)`, 'MISSING_NODE_REF', { ref: local });
+        }
+        if (item.style || item.props) {
           upsertNode({ key: k, style: item.style || item.props });
         }
       }
@@ -1225,14 +1228,47 @@ function resolveTargetLocal(model, item, options = {}) {
   if (item.nodeLocalIndex !== undefined) return Number(item.nodeLocalIndex);
   if (item.targetLocalIndex !== undefined) return Number(item.targetLocalIndex);
   if (item.index !== undefined && typeof item.index === 'number') return item.index;
-  if (item.kernelNodeId !== undefined) {
-    const k = model.keyById.get(Number(item.kernelNodeId));
-    return (model.orderedKeys || model.order).indexOf(k);
-  }
-  if (item.nodeId !== undefined && options.defaultLocalIndex === undefined) {
-    const rk = resolveModelKey(model, item.nodeId);
+  if (item.kernelNodeId !== undefined && item.kernelNodeId !== null) {
+    // kernelNodeId lives in the kernel-id namespace only: resolve strictly through
+    // keyById (kernel id -> model key). Never fall back to a same-valued model key,
+    // which would misjudge a missing kernel id as an existing node.
+    const numericId = Number(item.kernelNodeId);
+    let k;
+    if (Number.isInteger(numericId)) k = model.keyById.get(numericId);
+    if (k === undefined && typeof item.kernelNodeId === 'string' && /^\d+$/.test(item.kernelNodeId)) k = model.keyById.get(Number(item.kernelNodeId));
+    const idx = k === undefined ? -1 : (model.orderedKeys || model.order).indexOf(k);
+    if (idx >= 0) return idx;
+    if (options.defaultLocalIndex === undefined) {
+      throw createUnsupportedPatchInputError(`slot change references missing node ${String(item.kernelNodeId)} (node does not exist)`, 'MISSING_NODE_REF', { ref: item.kernelNodeId, key: 'kernelNodeId' });
+    }
+  } else if (item.key !== undefined && item.key !== null) {
+    const rk = resolveExistingModelKey(model, item.key);
     const idx = (model.orderedKeys || model.order).indexOf(rk);
     if (idx >= 0) return idx;
+    if (options.defaultLocalIndex === undefined) {
+      throw createUnsupportedPatchInputError(`slot change references missing node ${String(item.key)} (node does not exist)`, 'MISSING_NODE_REF', { ref: item.key, key: 'key' });
+    }
+  } else if (item.nodeKey !== undefined && item.nodeKey !== null) {
+    const rk = resolveExistingModelKey(model, item.nodeKey);
+    const idx = (model.orderedKeys || model.order).indexOf(rk);
+    if (idx >= 0) return idx;
+    if (options.defaultLocalIndex === undefined) {
+      throw createUnsupportedPatchInputError(`slot change references missing node ${String(item.nodeKey)} (node does not exist)`, 'MISSING_NODE_REF', { ref: item.nodeKey, key: 'nodeKey' });
+    }
+  } else if (item.nodeId !== undefined && item.nodeId !== null) {
+    const rk = resolveExistingModelKey(model, item.nodeId);
+    const idx = (model.orderedKeys || model.order).indexOf(rk);
+    if (idx >= 0) return idx;
+    if (options.defaultLocalIndex === undefined) {
+      throw createUnsupportedPatchInputError(`slot change references missing node ${String(item.nodeId)} (node does not exist)`, 'MISSING_NODE_REF', { ref: item.nodeId, key: 'nodeId' });
+    }
+  } else if (item.id !== undefined && item.id !== null && item.prop === undefined && item.property === undefined) {
+    const rk = resolveExistingModelKey(model, item.id);
+    const idx = (model.orderedKeys || model.order).indexOf(rk);
+    if (idx >= 0) return idx;
+    if (options.defaultLocalIndex === undefined) {
+      throw createUnsupportedPatchInputError(`slot change references missing node ${String(item.id)} (node does not exist)`, 'MISSING_NODE_REF', { ref: item.id, key: 'id' });
+    }
   }
   return options.defaultLocalIndex !== undefined ? options.defaultLocalIndex : 0;
 }

@@ -161,6 +161,9 @@ function fieldPropOpsToSlotItems(ops) {
     ...(op.localNodeIndex !== undefined ? { localNodeIndex: op.localNodeIndex } : {}),
     ...(op.targetLocalIndex !== undefined ? { targetLocalIndex: op.targetLocalIndex } : {}),
     ...(op.nodeId !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined ? { nodeId: op.nodeId } : {}),
+    ...(op.kernelNodeId !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined && op.targetLocalIndex === undefined ? { kernelNodeId: op.kernelNodeId } : {}),
+    ...(op.key !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined && op.targetLocalIndex === undefined ? { key: op.key } : {}),
+    ...(op.nodeKey !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined && op.targetLocalIndex === undefined ? { nodeKey: op.nodeKey } : {}),
   }));
 }
 
@@ -171,6 +174,27 @@ function onlyPaintPropOps(ops) {
 
 function assertPaintPropOpsTargetExisting(entry, ops) {
   const ordered = (entry.model && (entry.model.orderedKeys || entry.model.order)) || [];
+  const model = entry.model || null;
+  // Per-field namespaces: kernelNodeId resolves only through the kernel-id map
+  // (keyById / idByKey); every other addressing field resolves through the model-key
+  // space (nodes / keyById / numeric-string id). A same-valued key in the wrong
+  // namespace must not count as existing.
+  const resolveKernelRef = (ref) => {
+    if (!model) return undefined;
+    if (model.keyById && model.keyById.has(ref)) return model.keyById.get(ref);
+    if (typeof ref === 'string' && /^\d+$/.test(ref) && model.keyById && model.keyById.has(Number(ref))) return model.keyById.get(Number(ref));
+    if (model.idByKey) {
+      for (const [k, id] of model.idByKey) if (id === ref || Number(id) === Number(ref)) return k;
+    }
+    return undefined;
+  };
+  const resolveModelRef = (ref) => {
+    if (!model) return undefined;
+    if (model.nodes && model.nodes.has(ref)) return ref;
+    if (model.keyById && model.keyById.has(ref)) return model.keyById.get(ref);
+    if (typeof ref === 'string' && /^\d+$/.test(ref) && model.keyById && model.keyById.has(Number(ref))) return model.keyById.get(Number(ref));
+    return undefined;
+  };
   ops.forEach((op, index) => {
     const localRaw = op.nodeLocalIndex ?? op.localNodeIndex ?? op.targetLocalIndex;
     if (localRaw !== undefined && localRaw !== null && localRaw !== '') {
@@ -180,10 +204,21 @@ function assertPaintPropOpsTargetExisting(entry, ops) {
       }
       return;
     }
-    if (op.nodeId !== undefined && op.nodeId !== null) {
-      const keyIdx = ordered.findIndex((k) => k === op.nodeId || (entry.model.keyById && entry.model.keyById.get(Number(op.nodeId)) === k));
-      if (keyIdx < 0) {
-        throw createUnsupportedPatchInputError(`paint-only prop op at ops[${index}] references missing node ${String(op.nodeId)} (node does not exist)`, 'MISSING_NODE_REF', { index, ref: op.nodeId });
+    let addressRef;
+    let addressField = '';
+    if (op.kernelNodeId !== undefined && op.kernelNodeId !== null) { addressRef = op.kernelNodeId; addressField = 'kernelNodeId'; }
+    else if (op.key !== undefined && op.key !== null) { addressRef = op.key; addressField = 'key'; }
+    else if (op.nodeKey !== undefined && op.nodeKey !== null) { addressRef = op.nodeKey; addressField = 'nodeKey'; }
+    else if (op.nodeId !== undefined && op.nodeId !== null) { addressRef = op.nodeId; addressField = 'nodeId'; }
+    else if (op.id !== undefined && op.id !== null) { addressRef = op.id; addressField = 'id'; }
+    if (addressField !== '') {
+      let exists = false;
+      if (model) {
+        const resolvedKey = addressField === 'kernelNodeId' ? resolveKernelRef(addressRef) : resolveModelRef(addressRef);
+        exists = resolvedKey !== undefined && resolvedKey !== null && ordered.includes(resolvedKey);
+      }
+      if (!exists) {
+        throw createUnsupportedPatchInputError(`paint-only prop op at ops[${index}] references missing node ${String(addressRef)} (node does not exist)`, 'MISSING_NODE_REF', { index, ref: addressRef, key: addressField });
       }
     }
   });
