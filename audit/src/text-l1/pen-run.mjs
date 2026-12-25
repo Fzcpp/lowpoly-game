@@ -1,4 +1,4 @@
-import { readGlyphAdvanceFromSource, createKerningLookup } from './advance-cache.mjs';
+import { readGlyphAdvanceFromSource, createKerningLookup, numericOrUndefined } from './advance-cache.mjs';
 
 const DEFAULT_WHITE_SPACE = 'normal';
 
@@ -152,7 +152,13 @@ function makeKernLookupPositional(kerningResolver, kerningTableRaw, specAdvances
   // (legacy makeKernLookup semantics): the cache/advanceTable/glyphAdvances
   // aliases resolve advances but never enabled the getKerning fallback.
   if (specAdvancesRef != null && typeof specAdvancesRef === 'object' && specAdvancesRef.hasKerning && typeof specAdvancesRef.getKerning === 'function') {
-    return (left, right, fk) => specAdvancesRef.getKerning(fk !== undefined ? fk : fontKeyId, left, right);
+    return (left, right, fk) => {
+      try {
+        return specAdvancesRef.getKerning(fk !== undefined ? fk : fontKeyId, left, right);
+      } catch {
+        return 0;
+      }
+    };
   }
   return null;
 }
@@ -254,11 +260,15 @@ function penRunCore(
   for (let i = 0; i < n; i += 1) {
     const cp = codePoints[i];
     let base;
-    if (advancesRef != null && typeof advancesRef !== 'function' && typeof advancesRef.resolveBaseAdvance === 'function') {
-      base = advancesRef.resolveBaseAdvance(fontKeyId, cp);
-    } else if (advancesRef != null) {
-      base = readGlyphAdvanceFromSource(advancesRef, fontKeyId, cp, -1, advanceResolverArg);
-    } else {
+    try {
+      if (advancesRef != null && typeof advancesRef !== 'function' && typeof advancesRef.resolveBaseAdvance === 'function') {
+        base = numericOrUndefined(advancesRef.resolveBaseAdvance(fontKeyId, cp));
+      } else if (advancesRef != null) {
+        base = readGlyphAdvanceFromSource(advancesRef, fontKeyId, cp, -1, advanceResolverArg);
+      } else {
+        base = undefined;
+      }
+    } catch {
       base = undefined;
     }
     if (typeof base === 'number' && Number.isFinite(base)) {
@@ -582,6 +592,30 @@ function unwrapPen(penOrResult) {
   return penOrResult;
 }
 
+function typedRangesOverlap(a, b) {
+  if (!a || !b || !a.buffer || a.buffer !== b.buffer) return false;
+  const aEnd = a.byteOffset + a.byteLength;
+  const bEnd = b.byteOffset + b.byteLength;
+  return a.byteOffset < bEnd && b.byteOffset < aEnd;
+}
+
+function penSharesOutBuffers(penObj, outObj) {
+  if (!penObj || !outObj) return false;
+  return typedRangesOverlap(penObj.codePoints, outObj.codePoints)
+    || typedRangesOverlap(penObj.x, outObj.x)
+    || typedRangesOverlap(penObj.widths, outObj.widths);
+}
+
+function snapshotPen(pen) {
+  return {
+    ...pen,
+    codePoints: pen.codePoints ? Uint32Array.from(pen.codePoints) : pen.codePoints,
+    x: pen.x ? Float32Array.from(pen.x) : pen.x,
+    widths: pen.widths ? Float32Array.from(pen.widths) : pen.widths,
+    advances: pen.widths ? Float32Array.from(pen.widths) : pen.advances,
+  };
+}
+
 function generationTag(pen) {
   return pen.epoch !== undefined ? pen.epoch : (pen.fontGeneration !== undefined ? pen.fontGeneration : undefined);
 }
@@ -839,6 +873,12 @@ export function measureSlotText(slotSpec, text, deps = {}) {
   const dirRtl = String(slot.direction !== undefined ? slot.direction : d.direction || '').toLowerCase() === 'rtl';
   const epochVal = epochNow !== undefined ? epochNow : slotEpoch;
 
+  const previousPenEarly = slot.previousPen ?? slot.prevPen ?? d.previousPen ?? d.prevPen;
+  const outBufEarly = slot.out ?? d.out;
+  const prevSnapshot = previousPenEarly && outBufEarly && penSharesOutBuffers(previousPenEarly, outBufEarly)
+    ? snapshotPen(previousPenEarly)
+    : null;
+
   const pen = penRunCore(
     textStr,
     fontKeyId,
@@ -875,7 +915,7 @@ export function measureSlotText(slotSpec, text, deps = {}) {
     epochVal,
     slot.out ?? d.out,
   );
-  const previousPen = slot.previousPen ?? slot.prevPen ?? d.previousPen ?? d.prevPen;
+  const previousPen = prevSnapshot || (slot.previousPen ?? slot.prevPen ?? d.previousPen ?? d.prevPen);
   const previousPenMismatch = Boolean(previousPen && epochNow !== undefined && (
     (generationTag(previousPen) !== undefined && generationTag(previousPen) !== epochNow)
     || (previousPen.metricsRev !== undefined && metricsRevNow !== undefined && previousPen.metricsRev !== metricsRevNow)

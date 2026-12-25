@@ -38,7 +38,7 @@ export function splitKerningPairKey(pairKey) {
   return [left, right];
 }
 
-function numericOrUndefined(value) {
+export function numericOrUndefined(value) {
   if (value != null && typeof value === 'object') {
     if (value.delta !== undefined) value = value.delta;
     else if (value.advance !== undefined) value = value.advance;
@@ -184,7 +184,13 @@ export function createKerningLookup(options = {}, maybeTable) {
   const usableTable = table != null && typeof table !== 'boolean' && typeof table !== 'number' ? table : null;
   let builtIndex = null;
   const getIndex = () => {
-    if (!builtIndex) builtIndex = buildKerningIndex(usableTable);
+    if (!builtIndex) {
+      try {
+        builtIndex = buildKerningIndex(usableTable);
+      } catch {
+        builtIndex = new Map();
+      }
+    }
     return builtIndex;
   };
   // Per-font bucket cache so a repeated lookup for the same fontKeyId does
@@ -372,11 +378,15 @@ export function readGlyphAdvanceFromSource(source, fontKeyId, codePoint, prevCod
   if (source == null || codePoint < 0 || codePoint > MAX_CODE_POINT) return undefined;
   if (typeof source === 'function') return callAdvanceResolver(source, fontKeyId, codePoint, prevCodePoint, argKindOrOptions);
 
-  if (typeof source.getCharAdvance === 'function') {
-    return numericOrUndefined(source.getCharAdvance(fontKeyId, codePoint));
-  }
-  if (typeof source.resolveBaseAdvance === 'function') {
-    return numericOrUndefined(source.resolveBaseAdvance(fontKeyId, codePoint));
+  try {
+    if (typeof source.getCharAdvance === 'function') {
+      return numericOrUndefined(source.getCharAdvance(fontKeyId, codePoint));
+    }
+    if (typeof source.resolveBaseAdvance === 'function') {
+      return numericOrUndefined(source.resolveBaseAdvance(fontKeyId, codePoint));
+    }
+  } catch {
+    return undefined;
   }
 
   if (source instanceof Map || (typeof source.get === 'function' && typeof source.has === 'function')) {
@@ -766,20 +776,26 @@ export class AdvanceCache {
   preloadCharAdvances(fontKeyId, entries) {
     if (entries == null) return 0;
     let count = 0;
+    const trySet = (cp, adv) => {
+      if (cp < 0 || typeof adv !== 'number' || !Number.isFinite(adv)) return;
+      try {
+        if (this.setCharAdvance(fontKeyId, cp, adv)) count += 1;
+      } catch {
+      }
+    };
     if (typeof entries.forEach === 'function' && typeof entries.get === 'function') {
       for (const [k, v] of entries) {
-        const cp = normalizeCodePoint(k);
-        if (cp >= 0 && this.setCharAdvance(fontKeyId, cp, Number(v))) count += 1;
+        trySet(normalizeCodePoint(k), Number(v));
       }
       return count;
     }
     for (const item of entries) {
       if (Array.isArray(item)) {
-        if (this.setCharAdvance(fontKeyId, item[0], Number(item[1]))) count += 1;
+        trySet(normalizeCodePoint(item[0]), Number(item[1]));
       } else if (item && typeof item === 'object') {
         const cp = normalizeCodePoint(item.codePoint !== undefined ? item.codePoint : item.ch);
         const adv = Number(item.advance !== undefined ? item.advance : item.width);
-        if (cp >= 0 && this.setCharAdvance(fontKeyId, cp, adv)) count += 1;
+        trySet(cp, adv);
       }
     }
     return count;
@@ -819,12 +835,16 @@ export class AdvanceCache {
   _callKerningResolver(fontKeyId, left, right) {
     const fn = this._kerningResolver;
     let v;
-    if (fn.length >= 3) {
-      v = numericOrUndefined(fn(fontKeyId, left, right));
-      if (v === undefined) v = numericOrUndefined(fn(left, right, fontKeyId));
-    } else {
-      v = numericOrUndefined(fn(left, right));
-      if (v === undefined && fontKeyId !== this.defaultFontKeyId) v = numericOrUndefined(fn(fontKeyId, left, right));
+    try {
+      if (fn.length >= 3) {
+        v = numericOrUndefined(fn(fontKeyId, left, right));
+        if (v === undefined) v = numericOrUndefined(fn(left, right, fontKeyId));
+      } else {
+        v = numericOrUndefined(fn(left, right));
+        if (v === undefined && fontKeyId !== this.defaultFontKeyId) v = numericOrUndefined(fn(fontKeyId, left, right));
+      }
+    } catch {
+      return undefined;
     }
     return v;
   }
@@ -977,7 +997,8 @@ export class AdvanceCache {
     if (out.length < codePointCount) {
       throw new RangeError(`fillAdvances: out length ${out.length} is smaller than text codePoint count ${codePointCount}`);
     }
-    const letterSpacing = Number(options.letterSpacing || 0);
+    const letterSpacingRaw = Number(options.letterSpacing || 0);
+    const letterSpacing = Number.isFinite(letterSpacingRaw) ? letterSpacingRaw : 0;
     let count = 0;
     let prev = -1;
     for (let i = 0; i < value.length; ) {
