@@ -18,6 +18,12 @@ import {
   deletePath,
 } from './helpers.mjs';
 
+function expectedRenderScale(dpr, width, height, maxRenderScale = 2, maxPixels = 2200000) {
+  let s = Math.min(maxRenderScale, Math.max(1, dpr));
+  while (s > 1 && width * s * (height * s) > maxPixels) s *= 0.9;
+  return s;
+}
+
 const AUDIT_DIR = fileURLToPath(new URL('../..', import.meta.url));
 
 function errorsOf(result) {
@@ -313,12 +319,15 @@ test('schema: outerMeta 清洁窗原始字段逐项必需', () => {
     'drainTimedOut',
     'slotsBeforeLock',
     'preSlotsBeforeLock',
+    'postSlotsBeforeRelease',
     'preChromeCount',
     'postChromeCount',
     'foreignChromeMax',
+    'foreignAccountingConsistent',
     'lockCreatedByWrapper',
     'lockHeldThroughout',
     'lockMissingDuringRunCount',
+    'outerLockMissingCount',
     'lockReleased',
     'lockExistsAfterRelease',
     'scriptExitCode',
@@ -328,6 +337,7 @@ test('schema: outerMeta 清洁窗原始字段逐项必需', () => {
     'contextLeakMax',
     'contextTrackingValid',
     'probesPass',
+    'preLockProbeRequired',
     'allLoadsOk',
     'maxLoadPctObserved',
     'functionalPass',
@@ -428,6 +438,163 @@ test('schema: 非对象、数组与抛错 getter 报告安全拒绝且不抛异�
   assert.doesNotThrow(() => { result = validateM1ReportSchema(proxyHostile); });
   assert.equal(result.ok, false);
   assertHasPath(result, 'evidenceLayers.measured', '抛错数组 length');
+});
+
+test('schema: 拒绝 ink/inkMass 硬门的 capabilities/textMode/矢量豁免声明', () => {
+  const cases = [
+    ['capabilities.textRendering=false', (r) => { r.capabilities = { textRendering: false }; }, ['capabilities.textRendering']],
+    ['capabilities.sceneHasText=false', (r) => { r.capabilities = { textRendering: false, sceneHasText: false }; }, ['capabilities.textRendering', 'capabilities.sceneHasText']],
+    ['capabilities 非对象', (r) => { r.capabilities = 'none'; }, ['capabilities'], 'invalid-type'],
+    ['textMode=disabled', (r) => { r.textMode = 'disabled'; }, ['textMode']],
+    ['textMode 对象 disabled', (r) => { r.textMode = { ink: 'disabled', inkMass: 'disabled' }; }, ['textMode.ink', 'textMode.inkMass']],
+    ['sceneKind=vector-only', (r) => { r.sceneKind = 'vector-only'; }, ['sceneKind']],
+    ['sceneType=vector-only', (r) => { r.sceneType = 'vector-only'; }, ['sceneType']],
+    ['pureVector=true', (r) => { r.pureVector = true; }, ['pureVector']],
+    ['vectorOnly=true', (r) => { r.vectorOnly = true; }, ['vectorOnly']],
+    ['hasText=false', (r) => { r.hasText = false; }, ['hasText']],
+    ['notApplicable=true', (r) => { r.notApplicable = true; }, ['notApplicable']],
+    ['notApplicable 对象', (r) => { r.notApplicable = { ink: true, inkMass: true }; }, ['notApplicable']],
+    ['notApplicable 数组', (r) => { r.notApplicable = ['ink', 'inkMass']; }, ['notApplicable']],
+    ['inkApplicable=false', (r) => { r.inkApplicable = false; }, ['inkApplicable']],
+    ['inkMassApplicable=false', (r) => { r.inkMassApplicable = false; }, ['inkMassApplicable']],
+    ['vsChrome.inkApplicable=false', (r) => { r.vsChrome.inkApplicable = false; }, ['vsChrome.inkApplicable']],
+    ['vsChrome.inkMassApplicable=false', (r) => { r.vsChrome.inkMassApplicable = false; }, ['vsChrome.inkMassApplicable']],
+  ];
+  for (const [label, mutate, expectedPaths, expectedCode = 'exemption-not-allowed'] of cases) {
+    const result = validateM1ReportSchema(cloneReport(mutate));
+    assertRejected(result, expectedPaths[0], label);
+    for (const path of expectedPaths) {
+      assert.ok(
+        result.errors.some((e) => e.path === path),
+        `${label} 应报告 ${path}，实际 ${JSON.stringify(result.errors.map((e) => e.path))}`,
+      );
+    }
+    const exemptionError = result.errors.find((e) => e.path === expectedPaths[0]);
+    assert.equal(exemptionError.code, expectedCode, `${label} 应为 ${expectedCode}，实际 ${exemptionError.code}`);
+  }
+  const harmless = cloneReport((r) => {
+    r.capabilities = { textRendering: true, sceneHasText: true };
+    r.textMode = 'enabled';
+    r.sceneKind = 'scroll';
+    r.notApplicable = {};
+  });
+  const harmlessResult = validateM1ReportSchema(harmless);
+  assert.equal(harmlessResult.ok, true, `非豁免声明应合法：${JSON.stringify(harmlessResult.errors)}`);
+});
+
+test('schema: outerMeta 强制 preLockProbeRequired=true、probes.preLock、postSlotsBeforeRelease=0、foreignAccountingConsistent=true、outerLockMissingCount=0', () => {
+  const deleteCases = [
+    'outerMeta.preLockProbeRequired',
+    'outerMeta.probes.preLock',
+    'outerMeta.postSlotsBeforeRelease',
+    'outerMeta.foreignAccountingConsistent',
+    'outerMeta.outerLockMissingCount',
+  ];
+  for (const path of deleteCases) {
+    const result = validateM1ReportSchema(cloneReport((r) => deletePath(r, path)));
+    assertHasPath(result, path, `删除 ${path}`);
+    const err = result.errors.find((e) => e.path === path);
+    assert.equal(err.code, 'missing-field', `删除 ${path} 应为 missing-field，实际 ${err.code}`);
+  }
+  for (const key of ['preLockProbeRequired', 'postSlotsBeforeRelease', 'foreignAccountingConsistent', 'outerLockMissingCount']) {
+    assert.ok(M1_FORMAL_REQUIRED_OUTER_META_FIELDS.includes(key), `${key} 应列入导出必需字段`);
+  }
+  const badValues = [
+    ['outerMeta.preLockProbeRequired', false],
+    ['outerMeta.preLockProbeRequired', 'true'],
+    ['outerMeta.postSlotsBeforeRelease', 1],
+    ['outerMeta.postSlotsBeforeRelease', -1],
+    ['outerMeta.postSlotsBeforeRelease', '0'],
+    ['outerMeta.foreignAccountingConsistent', false],
+    ['outerMeta.foreignAccountingConsistent', 'true'],
+    ['outerMeta.outerLockMissingCount', 1],
+    ['outerMeta.outerLockMissingCount', '0'],
+  ];
+  for (const [path, value] of badValues) {
+    const result = validateM1ReportSchema(cloneReport((r) => setPath(r, path, value)));
+    assertHasPath(result, path, `${path}=${JSON.stringify(value)}`);
+  }
+  const preLockBad = [
+    ['outerMeta.probes.preLock.maxDeviationPct', '6.2'],
+    ['outerMeta.probes.preLock.maxDeviationPct', Number.NaN],
+    ['outerMeta.probes.preLock.ratioValues', []],
+    ['outerMeta.probes.preLock.ratioValues', [1.0, '1.1']],
+    ['outerMeta.probes.preLock', 'ok'],
+  ];
+  for (const [path, value] of preLockBad) {
+    assertHasPath(validateM1ReportSchema(cloneReport((r) => setPath(r, path, value))), path, `${path}=${String(value)}`);
+  }
+  const preLockPassBad = cloneReport((r) => { r.outerMeta.probes.preLock.pass = 'yes'; });
+  assertHasPath(validateM1ReportSchema(preLockPassBad), 'outerMeta.probes.preLock.pass', 'preLock.pass 非布尔');
+});
+
+test('schema: dprReadback.renderScale 必须按 viewport/DPR 默认公式（min(2,max(1,dpr))，220 万像素预算），禁止降倍率', () => {
+  assert.equal(expectedRenderScale(1, 390, 844), 1);
+  assert.equal(expectedRenderScale(2, 390, 844), 2);
+  const badValues = [
+    ['disclosure.dprReadback.1.renderScale', 0.25],
+    ['disclosure.dprReadback.2.renderScale', 0.5],
+    ['disclosure.dprReadback.2.renderScale', 1],
+    ['disclosure.dprReadback.2.renderScale', 1.99],
+    ['disclosure.dprReadback.2.renderScale', 2.5],
+    ['disclosure.dprReadback.1.renderScale', 2],
+    ['disclosure.dprReadback.1.renderScale', 1.5],
+  ];
+  for (const [path, value] of badValues) {
+    const result = validateM1ReportSchema(cloneReport((r) => setPath(r, path, value)));
+    assertHasPath(result, path, `${path}=${value}`);
+    const err = result.errors.find((e) => e.path === path);
+    assert.equal(err.code, 'invalid-value', `${path}=${value} 应为 invalid-value，实际 ${err.code}`);
+  }
+
+  const bigViewport = { width: 1000, height: 1000 };
+  const expectedBigDpr2 = expectedRenderScale(2, bigViewport.width, bigViewport.height);
+  assert.ok(expectedBigDpr2 < 2 && expectedBigDpr2 >= 1, `1000x1000 DPR2 应触发像素预算收缩，实际 ${expectedBigDpr2}`);
+  assert.ok(1000 * expectedBigDpr2 * 1000 * expectedBigDpr2 <= 2200000);
+  const shrunkOk = cloneReport((r) => {
+    r.environment.viewport = bigViewport;
+    r.disclosure.dprReadback[2].renderScale = expectedBigDpr2;
+  });
+  const shrunkOkResult = validateM1ReportSchema(shrunkOk);
+  assert.equal(shrunkOkResult.ok, true, JSON.stringify(shrunkOkResult.errors));
+
+  for (const value of [2, 1.5, expectedBigDpr2 * 0.9]) {
+    const shrunkBad = cloneReport((r) => {
+      r.environment.viewport = bigViewport;
+      r.disclosure.dprReadback[2].renderScale = value;
+    });
+    assertHasPath(validateM1ReportSchema(shrunkBad), 'disclosure.dprReadback.2.renderScale', `超预算视口 renderScale=${value}`);
+  }
+
+  const hugeDpr1 = cloneReport((r) => {
+    r.environment.viewport = { width: 1500, height: 1000 };
+    r.disclosure.dprReadback[2].renderScale = expectedRenderScale(2, 1500, 1000);
+  });
+  assert.ok(expectedRenderScale(2, 1500, 1000) >= 1 && expectedRenderScale(2, 1500, 1000) < 2);
+  assert.equal(validateM1ReportSchema(hugeDpr1).ok, true, 'DPR1 renderScale=1 始终合法（公式不压到 1 以下）');
+  const hugeDpr1Down = cloneReport((r) => {
+    r.environment.viewport = { width: 1500, height: 1000 };
+    r.disclosure.dprReadback[1].renderScale = 0.5;
+    r.disclosure.dprReadback[2].renderScale = expectedRenderScale(2, 1500, 1000);
+  });
+  assertHasPath(validateM1ReportSchema(hugeDpr1Down), 'disclosure.dprReadback.1.renderScale', 'DPR1 降到 0.5');
+
+  // 极大视口：boot.js 公式收缩结果可低于 1，如实记录公式值合法，改大/改小都拒绝
+  const giantExpected = expectedRenderScale(2, 1920, 1080);
+  assert.ok(giantExpected < 1, `1920x1080 DPR2 公式收缩应低于 1，实际 ${giantExpected}`);
+  const giantOk = cloneReport((r) => {
+    r.environment.viewport = { width: 1920, height: 1080 };
+    r.disclosure.dprReadback[2].renderScale = giantExpected;
+  });
+  const giantOkResult = validateM1ReportSchema(giantOk);
+  assert.equal(giantOkResult.ok, true, `如实记录公式收缩值应合法：${JSON.stringify(giantOkResult.errors)}`);
+  for (const value of [2, 1, 0.5, giantExpected * 0.9]) {
+    const giantBad = cloneReport((r) => {
+      r.environment.viewport = { width: 1920, height: 1080 };
+      r.disclosure.dprReadback[2].renderScale = value;
+    });
+    assertHasPath(validateM1ReportSchema(giantBad), 'disclosure.dprReadback.2.renderScale', `1920x1080 DPR2 renderScale=${value}`);
+  }
 });
 
 test('schema: 已落盘非正式报告（batch 原型 / mountir 参考结果）被拒绝', () => {

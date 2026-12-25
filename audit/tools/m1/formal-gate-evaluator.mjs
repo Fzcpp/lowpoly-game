@@ -4,10 +4,11 @@
 // Verdict = strict formal report schema (formal-gate-schema.mjs)
 //          AND outerMeta-backed clean-window verification (evaluateCleanWindow via evaluateM1Gates)
 //          AND all 17 M1 hard gates under the official M1_THRESHOLDS.
-// Missing fields, invalid windows, or self-declared windowValid=true without a passing
-// outerMeta cross-check are rejected (fail-closed; no false green).
+// Missing fields, invalid windows, notApplicable gate exemptions (e.g. ink/inkMass skipped via
+// self-reported capabilities.textRendering=false), or self-declared windowValid=true without a
+// passing outerMeta cross-check are rejected (fail-closed; no false green).
 
-import { M1_THRESHOLDS, evaluateM1Gates } from '../../src/perf-gate/evaluator.mjs';
+import { M1_THRESHOLDS, M1_GATE_IDS, evaluateM1Gates } from '../../src/perf-gate/evaluator.mjs';
 import {
   validateM1ReportSchema,
   M1_FORMAL_GATE_FIELDS,
@@ -20,6 +21,7 @@ export {
 };
 
 export const M1_FORMAL_VERDICT_SCHEMA_VERSION = 'audit-m1-formal-gate-verdict/1';
+export const M1_FORMAL_REQUIRED_GATE_COUNT = Object.keys(M1_GATE_IDS).length;
 
 function hasOwn(obj, key) {
   try {
@@ -88,7 +90,7 @@ export function renderM1FormalVerdictMarkdown(verdict) {
   lines.push(`- 裁决 schema：\`${M1_FORMAL_VERDICT_SCHEMA_VERSION}\``);
   lines.push(`- 报告 schema：\`${safeText(v.reportSchemaVersion ?? '—')}\`（校验 ${schema.ok === true ? '通过' : `失败 ${safeText(schema.errorCount ?? 0)} 项`}）`);
   lines.push(`- 窗口：windowValid=${safeText(windowInfo.windowValid)}，exclusiveWindow=${safeText(windowInfo.exclusiveWindow)}，source=${safeText(windowInfo.source)}，outerMetaPresent=${safeText(windowInfo.outerMetaPresent)}`);
-  lines.push(`- 门统计：共 ${safeText(summary.totalCount ?? 0)} 项，pass=${safeText(summary.passedCount ?? 0)}，fail=${safeText(summary.failedCount ?? 0)}，not-measured=${safeText(summary.notMeasuredCount ?? 0)}，missing=${safeText(summary.missingCount ?? 0)}，partial=${safeText(summary.partial)}`);
+  lines.push(`- 门统计：共 ${safeText(summary.totalCount ?? 0)} 项，pass=${safeText(summary.passedCount ?? 0)}，fail=${safeText(summary.failedCount ?? 0)}，not-measured=${safeText(summary.notMeasuredCount ?? 0)}，notApplicable=${safeText(summary.notApplicableCount ?? 0)}，missing=${safeText(summary.missingCount ?? 0)}，partial=${safeText(summary.partial)}`);
   if (reasons.length === 0) {
     lines.push('- 拒绝原因：无');
   } else {
@@ -166,6 +168,7 @@ export function evaluateM1FormalGateReport(report, options = {}) {
   const gates = Array.isArray(gateResult.gates) ? gateResult.gates : [];
   const failedGates = gates.filter((g) => isPlainObject(g) && g.status === 'fail');
   const notMeasuredGates = gates.filter((g) => isPlainObject(g) && g.status === 'not-measured');
+  const notApplicableGates = gates.filter((g) => isPlainObject(g) && g.status === 'notApplicable');
 
   const rejectedReasons = [];
   if (!schema.ok) {
@@ -221,6 +224,15 @@ export function evaluateM1FormalGateReport(report, options = {}) {
       notMeasuredGateIds: notMeasuredGates.map((g) => g.gateId),
     });
   }
+  if (notApplicableGates.length > 0 || gateResult.notApplicableCount > 0) {
+    const notApplicableGateIds = notApplicableGates.map((g) => g.gateId);
+    rejectedReasons.push({
+      code: 'gate-not-applicable',
+      message: `正式 M1 硬门不允许 notApplicable 豁免（17/17 门必须实测）：${notApplicableGateIds.join(', ') || `notApplicableCount=${gateResult.notApplicableCount}`}`,
+      notApplicableGateIds,
+      notApplicableCount: gateResult.notApplicableCount,
+    });
+  }
   if (gateResult.missingCount > 0) {
     rejectedReasons.push({
       code: 'gate-missing',
@@ -264,6 +276,13 @@ export function evaluateM1FormalGateReport(report, options = {}) {
   const formalPass = schema.ok === true
     && gateResult.overallPass === true
     && gateResult.partial !== true
+    && gateResult.totalCount === M1_FORMAL_REQUIRED_GATE_COUNT
+    && gates.length === M1_FORMAL_REQUIRED_GATE_COUNT
+    && gateResult.passedCount === M1_FORMAL_REQUIRED_GATE_COUNT
+    && gateResult.failedCount === 0
+    && gateResult.missingCount === 0
+    && gateResult.notMeasuredCount === 0
+    && gateResult.notApplicableCount === 0
     && windowInfo.windowValid === true
     && windowInfo.exclusiveWindow === true
     && windowInfo.source === 'outerMeta-verified'

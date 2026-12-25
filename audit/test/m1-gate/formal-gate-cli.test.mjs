@@ -160,6 +160,56 @@ test('CLI: 用法错误/文件缺失/非法 JSON 返回退出码 2 且 stderr �
   });
 });
 
+test('CLI: P1 回归 — failing ink/inkMass + capabilities/textMode 豁免退出码 1 且不假绿', (t) => {
+  withTempDir(t, (dir) => {
+    const reportPath = path.join(dir, 'exempt.json');
+    fs.writeFileSync(reportPath, JSON.stringify(cloneReport((r) => {
+      r.capabilities = { textRendering: false };
+      r.textMode = 'disabled';
+      r.vsChrome.ink = 99;
+      r.vsChrome.inkMass = 99;
+    })), 'utf8');
+    const res = runCli(['--report', reportPath]);
+    assert.equal(res.status, 1, `stdout=${res.stdout}\nstderr=${res.stderr}`);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.formalPass, false);
+    assert.equal(out.accepted, false);
+    assert.equal(out.summary.notApplicableCount, 2);
+    assert.ok(out.rejectedReasons.some((r) => r.code === 'gate-not-applicable'));
+    assert.ok(out.rejectedReasons.some((r) => r.code === 'schema-invalid'));
+    const schemaOnly = runCli(['--report', reportPath, '--schema-only']);
+    assert.equal(schemaOnly.status, 1, `stdout=${schemaOnly.stdout}\nstderr=${schemaOnly.stderr}`);
+    assert.equal(JSON.parse(schemaOnly.stdout).schema.ok, false);
+  });
+});
+
+test('CLI: P2 回归 — outerMeta 缺 preLock/锁字段与 renderScale 降倍率均退出码 1', (t) => {
+  withTempDir(t, (dir) => {
+    const noPreLockPath = path.join(dir, 'no-prelock.json');
+    fs.writeFileSync(noPreLockPath, JSON.stringify(cloneReport((r) => {
+      delete r.outerMeta.preLockProbeRequired;
+      delete r.outerMeta.probes.preLock;
+    })), 'utf8');
+    const noPreLock = runCli(['--report', noPreLockPath]);
+    assert.equal(noPreLock.status, 1, `stdout=${noPreLock.stdout}\nstderr=${noPreLock.stderr}`);
+    const noPreLockOut = JSON.parse(noPreLock.stdout);
+    assert.equal(noPreLockOut.formalPass, false);
+    assert.ok(noPreLockOut.rejectedReasons.some((r) => r.code === 'schema-invalid'));
+
+    const scalePath = path.join(dir, 'scale.json');
+    fs.writeFileSync(scalePath, JSON.stringify(cloneReport((r) => {
+      r.disclosure.dprReadback[1].renderScale = 0.25;
+      r.disclosure.dprReadback[2].renderScale = 0.5;
+    })), 'utf8');
+    const scale = runCli(['--report', scalePath]);
+    assert.equal(scale.status, 1, `stdout=${scale.stdout}\nstderr=${scale.stderr}`);
+    const scaleOut = JSON.parse(scale.stdout);
+    assert.equal(scaleOut.formalPass, false);
+    assert.ok(scaleOut.schema.errors.some((e) => e.path === 'disclosure.dprReadback.1.renderScale'));
+    assert.ok(scaleOut.schema.errors.some((e) => e.path === 'disclosure.dprReadback.2.renderScale'));
+  });
+});
+
 test('CLI: --help 退出码 0 并打印用法', () => {
   const res = runCli(['--help']);
   assert.equal(res.status, 0);

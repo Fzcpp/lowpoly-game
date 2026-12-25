@@ -23,6 +23,13 @@ import {
 } from './helpers.mjs';
 
 const AUDIT_DIR = fileURLToPath(new URL('../..', import.meta.url));
+
+function expectedRenderScale(dpr, width, height, maxRenderScale = 2, maxPixels = 2200000) {
+  let s = Math.min(maxRenderScale, Math.max(1, dpr));
+  while (s > 1 && width * s * (height * s) > maxPixels) s *= 0.9;
+  return s;
+}
+
 const TIMING_GATE_IDS = [
   M1_GATE_IDS.coldMountFrameMs,
   M1_GATE_IDS.hudL1SlotJsMs,
@@ -499,6 +506,136 @@ test('evaluator: 已落盘 batch 原型与 mountir 报告被正式评估器拒�
   assert.equal(mountirVerdict.formalPass, false);
   assert.equal(mountirVerdict.schema.ok, false);
   assert.ok(rejectionCodes(mountirVerdict).includes('schema-invalid'));
+});
+
+test('evaluator: ink/inkMass 超阈值叠加 capabilities/textMode/矢量等豁免声明不得假绿（P1 回归）', () => {
+  const variants = [
+    ['capabilities.textRendering=false + textMode=disabled', (r) => { r.capabilities = { textRendering: false }; r.textMode = 'disabled'; }, ['capabilities.textRendering', 'textMode']],
+    ['textMode 对象 disabled', (r) => { r.capabilities = { textRendering: false }; r.textMode = { ink: 'disabled', inkMass: 'disabled' }; }, ['textMode.ink', 'textMode.inkMass']],
+    ['sceneKind=vector-only', (r) => { r.capabilities = { textRendering: false }; r.sceneKind = 'vector-only'; }, ['sceneKind']],
+    ['sceneType=vector-only', (r) => { r.capabilities = { textRendering: false }; r.sceneType = 'vector-only'; }, ['sceneType']],
+    ['pureVector=true', (r) => { r.capabilities = { textRendering: false }; r.pureVector = true; }, ['pureVector']],
+    ['vectorOnly=true', (r) => { r.capabilities = { textRendering: false }; r.vectorOnly = true; }, ['vectorOnly']],
+    ['hasText=false', (r) => { r.capabilities = { textRendering: false }; r.hasText = false; }, ['hasText']],
+    ['capabilities.sceneHasText=false', (r) => { r.capabilities = { textRendering: false, sceneHasText: false }; }, ['capabilities.sceneHasText']],
+    ['notApplicable 对象', (r) => { r.capabilities = { textRendering: false }; r.notApplicable = { ink: true, inkMass: true }; }, ['notApplicable']],
+    ['notApplicable 数组', (r) => { r.capabilities = { textRendering: false }; r.notApplicable = ['ink', 'inkMass']; }, ['notApplicable']],
+    ['vsChrome applicable=false', (r) => { r.capabilities = { textRendering: false }; r.vsChrome.inkApplicable = false; r.vsChrome.inkMassApplicable = false; }, ['vsChrome.inkApplicable', 'vsChrome.inkMassApplicable']],
+  ];
+  for (const [label, mutate, expectedPaths] of variants) {
+    const report = cloneReport((r) => {
+      mutate(r);
+      r.vsChrome.ink = 99;
+      r.vsChrome.inkMass = 99;
+    });
+    const verdict = evaluateM1FormalGateReport(report);
+    assert.equal(verdict.formalPass, false, `${label}: formalPass 必须 false`);
+    assert.equal(verdict.accepted, false, label);
+    assert.equal(verdict.summary.overallPass, true, `${label}: 门引擎按报告自报豁免会判 overallPass=true（证明 formal 层必须拦截）`);
+    assert.equal(verdict.summary.notApplicableCount, 2, `${label}: ink/inkMass 应为 notApplicable`);
+    assert.equal(verdict.summary.passedCount, 15, label);
+    for (const gateId of [M1_GATE_IDS.vsChromeInk, M1_GATE_IDS.vsChromeInkMass]) {
+      assert.equal(gateById(verdict, gateId).status, 'notApplicable', `${label}: ${gateId} 应 notApplicable`);
+    }
+    const codes = rejectionCodes(verdict);
+    assert.ok(codes.includes('gate-not-applicable'), `${label}: 应含 gate-not-applicable，实际 ${codes.join(',')}`);
+    const naReason = verdict.rejectedReasons.find((r) => r.code === 'gate-not-applicable');
+    assert.ok(naReason.notApplicableGateIds.includes(M1_GATE_IDS.vsChromeInk), label);
+    assert.ok(naReason.notApplicableGateIds.includes(M1_GATE_IDS.vsChromeInkMass), label);
+    assert.equal(verdict.schema.ok, false, `${label}: schema 应拒绝豁免声明`);
+    assert.ok(codes.includes('schema-invalid'), label);
+    for (const path of expectedPaths) {
+      assert.ok(
+        verdict.schema.errors.some((e) => e.path === path),
+        `${label}: 错误路径应含 ${path}，实际 ${JSON.stringify(verdict.schema.errors.map((e) => e.path))}`,
+      );
+    }
+  }
+  // ink/inkMass 数值达标也不允许通过豁免变成 notApplicable（formalPass 要求 17/17 pass 且 notApplicable=0）
+  const goodInkWithExemption = cloneReport((r) => {
+    r.capabilities = { textRendering: false };
+    r.textMode = 'disabled';
+  });
+  const verdict = evaluateM1FormalGateReport(goodInkWithExemption);
+  assert.equal(verdict.formalPass, false);
+  assert.equal(verdict.summary.notApplicableCount, 2);
+  assert.equal(verdict.summary.passedCount, 15);
+  assert.ok(rejectionCodes(verdict).includes('gate-not-applicable'));
+  assert.ok(rejectionCodes(verdict).includes('schema-invalid'));
+});
+
+test('evaluator: outerMeta 缺失/改坏 preLock 探针与锁/外来进程必填字段均拒绝（P2 回归）', () => {
+  const deleteCases = [
+    'outerMeta.preLockProbeRequired',
+    'outerMeta.probes.preLock',
+    'outerMeta.postSlotsBeforeRelease',
+    'outerMeta.foreignAccountingConsistent',
+    'outerMeta.outerLockMissingCount',
+  ];
+  for (const path of deleteCases) {
+    const verdict = evaluateM1FormalGateReport(cloneReport((r) => deletePath(r, path)));
+    assert.equal(verdict.schema.ok, false, `删除 ${path}: schema 必须拒绝`);
+    assert.ok(verdict.schema.errors.some((e) => e.path === path && e.code === 'missing-field'), `删除 ${path}: 应为 missing-field`);
+    assert.equal(verdict.formalPass, false, `删除 ${path}: formalPass 必须 false`);
+    assert.ok(rejectionCodes(verdict).includes('schema-invalid'), `删除 ${path}: 应含 schema-invalid`);
+  }
+  const badCases = [
+    ['preLockProbeRequired=false', (r) => { r.outerMeta.preLockProbeRequired = false; }, 'outerMeta.preLockProbeRequired', 'invalid-value'],
+    ['postSlotsBeforeRelease=1', (r) => { r.outerMeta.postSlotsBeforeRelease = 1; }, 'outerMeta.postSlotsBeforeRelease', 'invalid-value'],
+    ['foreignAccountingConsistent=false', (r) => { r.outerMeta.foreignAccountingConsistent = false; }, 'outerMeta.foreignAccountingConsistent', 'invalid-value'],
+    ['outerLockMissingCount=1', (r) => { r.outerMeta.outerLockMissingCount = 1; }, 'outerMeta.outerLockMissingCount', 'invalid-value'],
+  ];
+  for (const [label, mutate, path, expectedCode] of badCases) {
+    const verdict = evaluateM1FormalGateReport(cloneReport(mutate));
+    assert.equal(verdict.formalPass, false, `${label}: formalPass 必须 false`);
+    assert.equal(verdict.schema.ok, false, `${label}: schema 应拒绝`);
+    const err = verdict.schema.errors.find((e) => e.path === path);
+    assert.ok(err, `${label}: 应报告路径 ${path}`);
+    assert.equal(err.code, expectedCode, `${label}: code`);
+    assert.ok(rejectionCodes(verdict).includes('schema-invalid'), label);
+  }
+  const postSlots = evaluateM1FormalGateReport(cloneReport((r) => { r.outerMeta.postSlotsBeforeRelease = 1; }));
+  assert.equal(postSlots.window.windowValid, false, '尾态 slot 非 0 时窗口复核也必须无效');
+  assert.ok(postSlots.window.failedChecks.includes('postSlotsBeforeReleaseZero'));
+  const foreign = evaluateM1FormalGateReport(cloneReport((r) => { r.outerMeta.foreignAccountingConsistent = false; }));
+  assert.equal(foreign.window.windowValid, false, '外来进程记账不一致时窗口复核也必须无效');
+  assert.ok(foreign.window.failedChecks.includes('foreignAccountingConsistent'));
+  const outerLock = evaluateM1FormalGateReport(cloneReport((r) => { r.outerMeta.outerLockMissingCount = 1; }));
+  assert.equal(outerLock.window.windowValid, false, '锁外缺失计数非 0 时窗口复核也必须无效');
+  assert.ok(outerLock.window.failedChecks.includes('lockMissingDuringRunCountZero'));
+
+  const preLockDev = evaluateM1FormalGateReport(cloneReport((r) => { r.outerMeta.probes.preLock.maxDeviationPct = 30; }));
+  assert.equal(preLockDev.schema.ok, true, '类型合法应通过 schema');
+  assert.equal(preLockDev.formalPass, false);
+  assert.equal(preLockDev.window.windowValid, false);
+  assert.ok(preLockDev.window.failedChecks.includes('preLockProbeWithinThreshold'));
+
+  const preLockEmptyRatios = evaluateM1FormalGateReport(cloneReport((r) => { r.outerMeta.probes.preLock.ratioValues = []; }));
+  assert.equal(preLockEmptyRatios.schema.ok, false);
+  assert.ok(preLockEmptyRatios.schema.errors.some((e) => e.path === 'outerMeta.probes.preLock.ratioValues'));
+  assert.equal(preLockEmptyRatios.formalPass, false);
+});
+
+test('evaluator: dprReadback.renderScale 降倍率（0.25/0.5）被 schema 拒绝且不得正式 PASS（P2 回归）', () => {
+  const cases = [
+    ['DPR1 降到 0.25', (r) => { r.disclosure.dprReadback[1].renderScale = 0.25; }, 'disclosure.dprReadback.1.renderScale'],
+    ['DPR2 降到 0.5', (r) => { r.disclosure.dprReadback[2].renderScale = 0.5; }, 'disclosure.dprReadback.2.renderScale'],
+    ['DPR2 降到 1（预算允许 2）', (r) => { r.disclosure.dprReadback[2].renderScale = 1; }, 'disclosure.dprReadback.2.renderScale'],
+  ];
+  for (const [label, mutate, path] of cases) {
+    const verdict = evaluateM1FormalGateReport(cloneReport(mutate));
+    assert.equal(verdict.summary.overallPass, true, `${label}: 门引擎本身仍全绿`);
+    assert.equal(verdict.schema.ok, false, `${label}: schema 应拒绝`);
+    assert.ok(verdict.schema.errors.some((e) => e.path === path), `${label}: 应报告 ${path}`);
+    assert.equal(verdict.formalPass, false, `${label}: 不得正式 PASS`);
+    assert.ok(rejectionCodes(verdict).includes('schema-invalid'), label);
+  }
+  const big = cloneReport((r) => {
+    r.environment.viewport = { width: 1000, height: 1000 };
+    r.disclosure.dprReadback[2].renderScale = expectedRenderScale(2, 1000, 1000);
+  });
+  const okVerdict = evaluateM1FormalGateReport(big);
+  assert.equal(okVerdict.formalPass, true, JSON.stringify(okVerdict.rejectedReasons));
 });
 
 test('evaluator: renderM1FormalVerdictMarkdown 输出 PASS/REJECT、门表与拒绝原因', () => {

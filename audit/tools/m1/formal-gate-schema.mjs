@@ -20,12 +20,15 @@ export const M1_FORMAL_REQUIRED_OUTER_META_FIELDS = Object.freeze([
   'drainTimedOut',
   'slotsBeforeLock',
   'preSlotsBeforeLock',
+  'postSlotsBeforeRelease',
   'preChromeCount',
   'postChromeCount',
   'foreignChromeMax',
+  'foreignAccountingConsistent',
   'lockCreatedByWrapper',
   'lockHeldThroughout',
   'lockMissingDuringRunCount',
+  'outerLockMissingCount',
   'lockReleased',
   'lockExistsAfterRelease',
   'scriptExitCode',
@@ -35,12 +38,32 @@ export const M1_FORMAL_REQUIRED_OUTER_META_FIELDS = Object.freeze([
   'contextLeakMax',
   'contextTrackingValid',
   'probesPass',
+  'preLockProbeRequired',
   'allLoadsOk',
   'maxLoadPctObserved',
   'functionalPass',
   'sampleCounts',
   'probes',
 ]);
+
+export const M1_FORMAL_RENDER_SCALE_LIMITS = Object.freeze({
+  maxRenderScale: 2,
+  maxPixels: 2200000,
+});
+
+/**
+ * 默认渲染倍率公式（与 docs/00 H2、typora src/page/boot.js computeRenderScaleFor 一致）：
+ * s = min(2, max(1, dpr))；仅当 w*s*(h*s) 超 220 万像素预算时按 s *= 0.9 收缩。
+ * 注意：极大视口下循环收缩结果可低于 1（与 boot.js 逐位一致），报告必须如实记录该值，
+ * 不得自行下调；390×844（M1 目标视口）DPR1→1、DPR2→2 未触顶预算。
+ * @param {{ dpr: number, width: number, height: number }} input
+ * @returns {number}
+ */
+export function computeM1ExpectedRenderScale({ dpr, width, height }) {
+  let s = Math.min(M1_FORMAL_RENDER_SCALE_LIMITS.maxRenderScale, Math.max(1, dpr));
+  while (s > 1 && width * s * (height * s) > M1_FORMAL_RENDER_SCALE_LIMITS.maxPixels) s *= 0.9;
+  return s;
+}
 
 export const M1_FORMAL_GATE_FIELDS = Object.freeze({
   coldMountFrameMs: Object.freeze({
@@ -154,6 +177,22 @@ const VERIFIED_FIELDS = [
   'generatedAt',
   'windowValid',
   'exclusiveWindow',
+  'capabilities',
+  'capabilities.textRendering',
+  'capabilities.sceneHasText',
+  'textMode',
+  'textMode.ink',
+  'textMode.inkMass',
+  'sceneKind',
+  'sceneType',
+  'pureVector',
+  'vectorOnly',
+  'hasText',
+  'notApplicable',
+  'inkApplicable',
+  'inkMassApplicable',
+  'vsChrome.inkApplicable',
+  'vsChrome.inkMassApplicable',
   'outerMeta',
   ...M1_FORMAL_REQUIRED_OUTER_META_FIELDS.map((key) => `outerMeta.${key}`),
   'outerMeta.lockHeldThroughoutOuterRun',
@@ -164,6 +203,7 @@ const VERIFIED_FIELDS = [
   'outerMeta.probes.postWindow.pass',
   'outerMeta.probes.postWindow.ratioValues',
   'outerMeta.probes.preLock',
+  'outerMeta.probes.preLock.pass',
   'outerMeta.probes.preLock.maxDeviationPct',
   'outerMeta.probes.preLock.ratioValues',
   'outerMeta.postDriftRatio',
@@ -386,6 +426,146 @@ function requireStrictTrue(obj, key, err) {
   }
 }
 
+function requireStrictBooleanValue(obj, key, path, expected, err) {
+  const field = requireField(obj, key, path, err);
+  if (!field) return;
+  if (typeof field.value !== 'boolean') {
+    err(path, 'invalid-type', `${path} 必须为布尔值（收到 ${describe(field.value)}）`);
+    return;
+  }
+  if (field.value !== expected) {
+    err(path, 'invalid-value', `${path} 必须为布尔 ${expected}（正式窗强制，收到 ${field.value}）`);
+  }
+}
+
+function requireZero(obj, key, path, err) {
+  const field = requireField(obj, key, path, err);
+  if (!field) return;
+  if (!isNonNegativeInteger(field.value)) {
+    err(path, 'invalid-type', `${path} 必须为非负整数（收到 ${describe(field.value)}）`);
+    return;
+  }
+  if (field.value !== 0) {
+    err(path, 'invalid-value', `${path} 必须等于 0（正式窗强制，收到 ${describe(field.value)}）`);
+  }
+}
+
+function readOwnFieldNoErr(obj, key) {
+  if (!isPlainObject(obj) || !hasOwn(obj, key)) return null;
+  const value = safeGet(obj, key);
+  if (value === UNREADABLE || value === undefined) return null;
+  return { value };
+}
+
+function readViewportForRenderScale(report) {
+  const env = readOwnFieldNoErr(report, 'environment');
+  if (!env || !isPlainObject(env.value)) return null;
+  const viewport = readOwnFieldNoErr(env.value, 'viewport');
+  if (!viewport || !isPlainObject(viewport.value)) return null;
+  const widthField = readOwnFieldNoErr(viewport.value, 'width');
+  const heightField = readOwnFieldNoErr(viewport.value, 'height');
+  if (!widthField || !heightField) return null;
+  const width = widthField.value;
+  const height = heightField.value;
+  if (!(isFiniteNumber(width) && width > 0 && isFiniteNumber(height) && height > 0)) return null;
+  return { width, height };
+}
+
+function arrayIncludesSafe(arr, token) {
+  try {
+    return Array.isArray(arr) && arr.includes(token);
+  } catch {
+    return false;
+  }
+}
+
+function mentionsInkExemption(value) {
+  if (value === true) return true;
+  if (Array.isArray(value)) return arrayIncludesSafe(value, 'ink') || arrayIncludesSafe(value, 'inkMass');
+  if (isPlainObject(value)) {
+    if (safeGet(value, 'ink') === true || safeGet(value, 'inkMass') === true) return true;
+    if (safeGet(value, 'inkApplicable') === false || safeGet(value, 'inkMassApplicable') === false) return true;
+    const nestedVsChrome = safeGet(value, 'vsChrome');
+    if (isPlainObject(nestedVsChrome)
+      && (safeGet(nestedVsChrome, 'inkApplicable') === false || safeGet(nestedVsChrome, 'inkMassApplicable') === false)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// M1 硬门要求 ink ≤0.5 与 inkMass ≤0.15 始终实测；报告自报的
+// capabilities.textRendering=false / textMode:'disabled' / 纯矢量声明等
+// 在通用门引擎里可触发 notApplicable 豁免，正式 schema 必须显式拒绝。
+function validateNoExemptionDeclarations(report, err) {
+  const capabilitiesField = readField(report, 'capabilities', 'capabilities', err);
+  if (capabilitiesField && !capabilitiesField.unreadable && capabilitiesField.present) {
+    if (!isPlainObject(capabilitiesField.value)) {
+      err('capabilities', 'invalid-type', `capabilities 若提供必须为对象（收到 ${describe(capabilitiesField.value)}）`);
+    } else {
+      const caps = capabilitiesField.value;
+      const textRendering = readField(caps, 'textRendering', 'capabilities.textRendering', err);
+      if (textRendering && !textRendering.unreadable && textRendering.present && textRendering.value === false) {
+        err('capabilities.textRendering', 'exemption-not-allowed', '正式 M1 报告禁止 capabilities.textRendering=false（不得豁免 ink/inkMass 硬门）');
+      }
+      const sceneHasText = readField(caps, 'sceneHasText', 'capabilities.sceneHasText', err);
+      if (sceneHasText && !sceneHasText.unreadable && sceneHasText.present && sceneHasText.value === false) {
+        err('capabilities.sceneHasText', 'exemption-not-allowed', '正式 M1 报告禁止 capabilities.sceneHasText=false（不得豁免 ink/inkMass 硬门）');
+      }
+    }
+  }
+
+  const textMode = readField(report, 'textMode', 'textMode', err);
+  if (textMode && !textMode.unreadable && textMode.present) {
+    if (textMode.value === 'disabled') {
+      err('textMode', 'exemption-not-allowed', '正式 M1 报告禁止 textMode="disabled"（不得豁免 ink/inkMass 硬门）');
+    } else if (isPlainObject(textMode.value)) {
+      for (const metric of ['ink', 'inkMass']) {
+        const sub = readField(textMode.value, metric, `textMode.${metric}`, err);
+        if (sub && !sub.unreadable && sub.present && sub.value === 'disabled') {
+          err(`textMode.${metric}`, 'exemption-not-allowed', `正式 M1 报告禁止 textMode.${metric}="disabled"（不得豁免 ink/inkMass 硬门）`);
+        }
+      }
+    }
+  }
+
+  for (const key of ['sceneKind', 'sceneType']) {
+    const field = readField(report, key, key, err);
+    if (field && !field.unreadable && field.present && field.value === 'vector-only') {
+      err(key, 'exemption-not-allowed', `正式 M1 报告禁止 ${key}="vector-only"（不得豁免 ink/inkMass 硬门）`);
+    }
+  }
+  for (const key of ['pureVector', 'vectorOnly']) {
+    const field = readField(report, key, key, err);
+    if (field && !field.unreadable && field.present && field.value === true) {
+      err(key, 'exemption-not-allowed', `正式 M1 报告禁止 ${key}=true（不得豁免 ink/inkMass 硬门）`);
+    }
+  }
+  const hasText = readField(report, 'hasText', 'hasText', err);
+  if (hasText && !hasText.unreadable && hasText.present && hasText.value === false) {
+    err('hasText', 'exemption-not-allowed', '正式 M1 报告禁止 hasText=false（不得豁免 ink/inkMass 硬门）');
+  }
+  for (const key of ['inkApplicable', 'inkMassApplicable']) {
+    const field = readField(report, key, key, err);
+    if (field && !field.unreadable && field.present && field.value === false) {
+      err(key, 'exemption-not-allowed', `正式 M1 报告禁止 ${key}=false（不得豁免 ink/inkMass 硬门）`);
+    }
+  }
+  const vsChrome = readField(report, 'vsChrome', 'vsChrome', err);
+  if (vsChrome && !vsChrome.unreadable && vsChrome.present && isPlainObject(vsChrome.value)) {
+    for (const key of ['inkApplicable', 'inkMassApplicable']) {
+      const field = readField(vsChrome.value, key, `vsChrome.${key}`, err);
+      if (field && !field.unreadable && field.present && field.value === false) {
+        err(`vsChrome.${key}`, 'exemption-not-allowed', `正式 M1 报告禁止 vsChrome.${key}=false（不得豁免 ink/inkMass 硬门）`);
+      }
+    }
+  }
+  const notApplicable = readField(report, 'notApplicable', 'notApplicable', err);
+  if (notApplicable && !notApplicable.unreadable && notApplicable.present && mentionsInkExemption(notApplicable.value)) {
+    err('notApplicable', 'exemption-not-allowed', '正式 M1 报告禁止通过 notApplicable 豁免 ink/inkMass 硬门');
+  }
+}
+
 function validateOuterMeta(report, err) {
   const metaField = requireField(report, 'outerMeta', 'outerMeta', err);
   if (!metaField) return;
@@ -425,6 +605,10 @@ function validateOuterMeta(report, err) {
   for (const key of countFields) {
     requireNumber(meta, key, `outerMeta.${key}`, isNonNegativeInteger, '非负整数', err);
   }
+  requireZero(meta, 'postSlotsBeforeRelease', 'outerMeta.postSlotsBeforeRelease', err);
+  requireZero(meta, 'outerLockMissingCount', 'outerMeta.outerLockMissingCount', err);
+  requireStrictBooleanValue(meta, 'foreignAccountingConsistent', 'outerMeta.foreignAccountingConsistent', true, err);
+  requireStrictBooleanValue(meta, 'preLockProbeRequired', 'outerMeta.preLockProbeRequired', true, err);
   requireNumber(meta, 'maxLoadPctObserved', 'outerMeta.maxLoadPctObserved', isNonNegativeNumber, '非负有限数值', err);
 
   // lockHeldThroughout 允许 lockHeldThroughoutOuterRun 别名，但至少一个必须是布尔值
@@ -498,27 +682,10 @@ function validateOuterMeta(report, err) {
     const probes = probesField.value;
     validateProbe(probes, 'preWindow', 'outerMeta.probes.preWindow', err, { requirePass: true });
     validateProbe(probes, 'postWindow', 'outerMeta.probes.postWindow', err, { requirePass: true });
-
-    const requiredField = readField(meta, 'preLockProbeRequired', 'outerMeta.preLockProbeRequired', err);
-    let preLockRequired = false;
-    if (requiredField.present && !requiredField.unreadable) {
-      if (typeof requiredField.value !== 'boolean') {
-        err('outerMeta.preLockProbeRequired', 'invalid-type', 'outerMeta.preLockProbeRequired 必须为布尔值');
-      } else {
-        preLockRequired = requiredField.value === true;
-      }
-    }
-    const preLock = readField(probes, 'preLock', 'outerMeta.probes.preLock', err);
-    if (!preLock.present) {
-      if (!preLock.unreadable && preLockRequired) {
-        err('outerMeta.probes.preLock', 'missing-field', 'preLockProbeRequired=true 时必须提供 outerMeta.probes.preLock');
-      }
-    } else if (!preLock.unreadable) {
-      validateProbe(probes, 'preLock', 'outerMeta.probes.preLock', err, {
-        requirePass: false,
-        requireMaxDeviationPct: true,
-      });
-    }
+    validateProbe(probes, 'preLock', 'outerMeta.probes.preLock', err, {
+      requirePass: false,
+      requireMaxDeviationPct: true,
+    });
   }
 }
 
@@ -678,7 +845,29 @@ function validateDisclosure(report, err) {
             err(dprPath, 'invalid-value', `${dprPath} 必须等于 ${key}（实际回读 DPR 双测）`);
           }
         }
-        requireNumber(entryField.value, 'renderScale', `${path}.renderScale`, (v) => isFiniteNumber(v) && v > 0, '正有限数值', err);
+        const scalePath = `${path}.renderScale`;
+        const scaleField = requireField(entryField.value, 'renderScale', scalePath, err);
+        if (scaleField) {
+          const scale = scaleField.value;
+          if (!isFiniteNumber(scale)) {
+            err(scalePath, 'invalid-type', `${scalePath} 必须为有限数值（收到 ${describe(scale)}）`);
+          } else if (scale <= 0) {
+            err(scalePath, 'invalid-value', `${scalePath} 必须为正数（收到 ${describe(scale)}）`);
+          } else {
+            const viewport = readViewportForRenderScale(report);
+            if (viewport) {
+              const dpr = Number(key);
+              const expected = computeM1ExpectedRenderScale({ dpr, width: viewport.width, height: viewport.height });
+              if (Math.abs(scale - expected) > 1e-6) {
+                err(
+                  scalePath,
+                  'invalid-value',
+                  `${scalePath} 必须等于默认公式 min(2,max(1,dpr))（像素预算 ${M1_FORMAL_RENDER_SCALE_LIMITS.maxPixels}）的 ${expected}（DPR=${dpr}, viewport=${viewport.width}x${viewport.height}，收到 ${describe(scale)}）`,
+                );
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -909,6 +1098,7 @@ export function validateM1ReportSchema(report) {
   requireStrictTrue(report, 'windowValid', err);
   requireStrictTrue(report, 'exclusiveWindow', err);
 
+  validateNoExemptionDeclarations(report, err);
   validateOuterMeta(report, err);
   validateEnvironment(report, err);
   validateEvidenceLayers(report, err);
@@ -932,5 +1122,6 @@ export const M1_FORMAL_SCHEMA = Object.freeze({
   requiredOuterMetaFields: M1_FORMAL_REQUIRED_OUTER_META_FIELDS,
   gateFields: M1_FORMAL_GATE_FIELDS,
   verifiedFields: M1_FORMAL_VERIFIED_FIELDS,
+  renderScaleLimits: M1_FORMAL_RENDER_SCALE_LIMITS,
   thresholds: M1_THRESHOLDS,
 });
