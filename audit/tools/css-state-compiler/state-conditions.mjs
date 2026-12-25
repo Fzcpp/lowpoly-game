@@ -969,6 +969,22 @@ function describeAttrChecks(attrChecks) {
   }));
 }
 
+// Freeze requirement items built for the public branch surface (ancestorRequirements /
+// siblingRequirements). They are rebuilt from scratch per branch, so freezing them never
+// touches the shared compound/check objects (describeAttrChecks returns fresh objects).
+function freezeRequirement(item) {
+  item.requiredClasses = Object.freeze(item.requiredClasses.slice());
+  item.forbiddenClasses = Object.freeze(item.forbiddenClasses.slice());
+  item.attrChecks = Object.freeze(item.attrChecks.map((check) => Object.freeze({ ...check })));
+  item.pseudoRequirements = Object.freeze({ ...item.pseudoRequirements });
+  item.pseudoKeys = Object.freeze(item.pseudoKeys.slice());
+  item.structuralPseudos = Object.freeze(item.structuralPseudos.map((entry) => Object.freeze({
+    ...entry,
+    ...(entry.anPlusB ? { anPlusB: Object.freeze({ ...entry.anPlusB }) } : {}),
+  })));
+  return Object.freeze(item);
+}
+
 function hasComplexCompound(comp) {
   if (comp.terms.length > comp.requiredClasses.length) return true;
   for (const t of comp.terms) {
@@ -1076,9 +1092,9 @@ function createBranchCondition(chain, branchText, ctx) {
     }
     if (pureAncSide) {
       item.ancestorIndex = ancestorRequirements.length;
-      ancestorRequirements.push(item);
+      ancestorRequirements.push(freezeRequirement(item));
     } else {
-      siblingRequirements.push(item);
+      siblingRequirements.push(freezeRequirement(item));
     }
   }
 
@@ -1220,8 +1236,8 @@ export function compileSelectorList(cssSelectorText, options = {}) {
         selectorText: text,
         get conditions() { return conditions.slice(); },
         pseudoElements: [],
-        pseudoElementTargets: [],
-        unsupported,
+        get pseudoElementTargets() { return []; },
+        get unsupported() { return unsupported.slice(); },
         evaluate() { return false; },
         evaluateDetailed() {
           return {
@@ -1338,8 +1354,8 @@ export function compileSelectorList(cssSelectorText, options = {}) {
     selectorText: text,
     get conditions() { return conditions.slice(); },
     get pseudoElements() { return pseudoElements.slice(); },
-    pseudoElementTargets,
-    unsupported,
+    get pseudoElementTargets() { return pseudoElementTargets.slice(); },
+    get unsupported() { return unsupported.slice(); },
     evaluate(ctx, evalOptions) {
       // Boolean helper: uncertain conditions yield false. Callers needing L2/L3 fallback
       // should use evaluateDetailed(ctx) or evaluateStateCondition(cond, ctx).

@@ -144,6 +144,45 @@ test('ADV-5R3 compounds 直通残余：tag/id/terms/compounds/combinators 写入
   assert.equal(cComb.evaluate(combEnt), true);
 });
 
+test('ADV-5R4 ancestorRequirements/siblingRequirements 元素冻结：attrChecks 改写不得让 toJSON 崩溃或翻转求值', () => {
+  const cAnc = compileSelectorList('.deck .card');
+  const ancEnt = { self: { classes: ['card'] }, ancestors: [{ classes: ['deck'] }] };
+  const beforeAnc = JSON.stringify(cAnc.toJSON());
+  try { cAnc.conditions[0].ancestorRequirements[0].attrChecks = 'x'; } catch { /* frozen element */ }
+  try { cAnc.conditions[0].ancestorRequirements[0].requiredClasses.push('bogus'); } catch { /* frozen */ }
+  try { cAnc.conditions[0].ancestorRequirements[0].pseudoRequirements.hover = true; } catch { /* frozen */ }
+  try { cAnc.conditions[0].ancestorRequirements[0].tag = 'span'; } catch { /* frozen */ }
+  assert.equal(JSON.stringify(cAnc.toJSON()), beforeAnc);
+  assert.equal(cAnc.evaluate(ancEnt), true);
+
+  const cAttr = compileSelectorList('[data-x="v"] .card');
+  const attrEnt = { self: { classes: ['card'] }, ancestors: [{ attrs: { 'data-x': 'v' } }] };
+  try { cAttr.conditions[0].ancestorRequirements[0].attrChecks[0].value = 'other'; } catch { /* frozen check */ }
+  try { cAttr.conditions[0].ancestorRequirements[0].attrChecks.push({ name: 'data-x', op: '=', value: 'other' }); } catch { /* frozen */ }
+  assert.equal(JSON.stringify(cAttr.toJSON()).includes('"other"'), false);
+  assert.equal(cAttr.evaluate(attrEnt), true);
+
+  const cSib = compileSelectorList('.a + .b');
+  const sibEnt = { self: { classes: ['b'] }, prevSiblings: [{ classes: ['a'] }] };
+  const beforeSib = JSON.stringify(cSib.toJSON());
+  try { cSib.conditions[0].siblingRequirements[0].requiredClasses = null; } catch { /* frozen */ }
+  try { cSib.conditions[0].siblingRequirements[0].attrChecks = 'x'; } catch { /* frozen */ }
+  assert.equal(JSON.stringify(cSib.toJSON()), beforeSib);
+  assert.equal(cSib.evaluate(sibEnt), true);
+});
+
+test('ADV-5R5 compiled.unsupported/pseudoElementTargets 防别名：外部 push 不得翻转 evaluateDetailed', () => {
+  const c = compileSelectorList('.card::before');
+  const miss = { self: { classes: ['other'] } };
+  const before = c.evaluateDetailed(miss);
+  try { c.unsupported.push({ selector: 'bogus', reason: 'bogus', feature: 'bogus-feature' }); } catch { /* defensive copy */ }
+  try { c.pseudoElementTargets.push({ selector: 'bogus', targetPseudo: 'bogus' }); } catch { /* defensive copy */ }
+  assert.equal(c.unsupported.length, 0);
+  assert.equal(c.pseudoElementTargets.length, 1);
+  assert.deepEqual(c.evaluateDetailed(miss), before);
+  assert.equal(c.toJSON().unsupported.length, 0);
+});
+
 test('ADV-6 options === null 不应崩溃：公开 API 容忍 null options', () => {
   assert.doesNotThrow(() => parseSelector('.a', null));
   assert.doesNotThrow(() => compileSelectorList('.a', null));
