@@ -66,6 +66,16 @@ const WRITE_KINDS = Object.freeze([
 ]);
 
 const IDENT_RE = /^[A-Za-z_$][\w$-]*$/;
+// ENGINE_SLOT_TYPES is the slot-type surface the opt-in manager can actually route.
+// The runtime vocabulary (SLOT_TYPES) also lists 'image', but manager has no image
+// updater (buildDefaultSlotMapping returns null -> L3), so admitting 'image' would
+// silently engage a component whose slots can never apply. Reject it at validation.
+const ENGINE_SLOT_TYPES = Object.freeze(['text', 'progress', 'state', 'visibility']);
+const RESERVED_COMPONENT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+// Provenance for configs actually produced by validateOptInConfig in this module instance.
+// A hand-forged deep-frozen lookalike with the same shape is NOT in this set and is
+// re-validated, so it cannot bypass the game whitelist or slot-type checks.
+const VALIDATED_CONFIGS = new WeakSet();
 
 export function deepFreeze(value, seen = new WeakSet()) {
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
@@ -145,8 +155,8 @@ function validateSlotSpec(raw, index, labelPrefix) {
   assertNonEmptyString(raw.name, `${label}.name`);
 
   if (raw.type !== undefined) {
-    if (!SLOT_TYPES.includes(raw.type)) {
-      throw new Error(`${label}.type must be one of ${SLOT_TYPES.join('|')}, got '${String(raw.type)}'`);
+    if (!ENGINE_SLOT_TYPES.includes(raw.type)) {
+      throw new Error(`${label}.type must be one of ${ENGINE_SLOT_TYPES.join('|')}, got '${String(raw.type)}'`);
     }
   }
   if (raw.domKind !== undefined) {
@@ -222,7 +232,9 @@ function validateSlotSpec(raw, index, labelPrefix) {
 
   const normalized = { name: raw.name };
   for (const key of SLOT_SPEC_KEYS) {
-    if (key !== 'name' && raw[key] !== undefined) normalized[key] = raw[key];
+    if (key === 'name' || raw[key] === undefined) continue;
+    // Copy caller-owned nested maps so validation never freezes the caller's objects.
+    normalized[key] = (key === 'stateMap' || key === 'valueMap') ? { ...raw[key] } : raw[key];
   }
   return deepFreeze(normalized);
 }
@@ -267,7 +279,12 @@ function validateComponentEntry(raw, label) {
   };
   if (raw.l1Allowed !== undefined) out.l1Allowed = raw.l1Allowed;
   if (raw.fallbackEnabled !== undefined) out.fallbackEnabled = raw.fallbackEnabled;
-  if (raw.knownTemplates !== undefined) out.knownTemplates = raw.knownTemplates;
+  if (raw.knownTemplates !== undefined) {
+    // Deep-copy caller-owned template descriptors so validation never freezes them.
+    out.knownTemplates = Array.isArray(raw.knownTemplates)
+      ? raw.knownTemplates.map((item) => (isPlainObject(item) ? { ...item } : item))
+      : { ...raw.knownTemplates };
+  }
   if (raw.fragmentSlotName !== undefined) out.fragmentSlotName = raw.fragmentSlotName;
   return deepFreeze(out);
 }
@@ -307,6 +324,9 @@ function normalizeRawShape(config, allowedGamesSet) {
     throw new TypeError('opt-in config must be a plain object');
   }
 
+  if (config.version !== undefined && config.schemaVersion !== undefined && config.version !== config.schemaVersion) {
+    throw new Error(`opt-in config version '${String(config.version)}' disagrees with schemaVersion '${String(config.schemaVersion)}'`);
+  }
   let version = OPT_IN_SCHEMA_VERSION;
   if (config.version !== undefined) version = config.version;
   else if (config.schemaVersion !== undefined) version = config.schemaVersion;
@@ -314,9 +334,21 @@ function normalizeRawShape(config, allowedGamesSet) {
     throw new RangeError(`opt-in config version must be ${OPT_IN_SCHEMA_VERSION}, got ${String(version)}`);
   }
 
+  if (config.enabled !== undefined) assertBoolean(config.enabled, 'enabled');
+  if (config.optInEnabled !== undefined) assertBoolean(config.optInEnabled, 'optInEnabled');
+  if (config.enabled !== undefined && config.optInEnabled !== undefined && config.enabled !== config.optInEnabled) {
+    throw new Error(`opt-in config enabled '${String(config.enabled)}' disagrees with optInEnabled '${String(config.optInEnabled)}'`);
+  }
   let enabled = false;
-  if (config.enabled !== undefined) enabled = assertBoolean(config.enabled, 'enabled');
-  else if (config.optInEnabled !== undefined) enabled = assertBoolean(config.optInEnabled, 'optInEnabled');
+  if (config.enabled !== undefined) enabled = config.enabled;
+  else if (config.optInEnabled !== undefined) enabled = config.optInEnabled;
+
+  if (config.gameId !== undefined) {
+    assertNonEmptyString(config.gameId, 'gameId');
+    if (!allowedGamesSet.has(config.gameId)) {
+      throw new Error(`unknown game id '${config.gameId}'`);
+    }
+  }
 
   let enabledGames = [];
   if (config.enabledGames !== undefined) {
@@ -345,6 +377,9 @@ function normalizeRawShape(config, allowedGamesSet) {
     assertPlainObject(config.components, 'components');
     for (const key of Object.keys(config.components)) {
       assertNonEmptyString(key, 'componentKey');
+      if (RESERVED_COMPONENT_KEYS.has(key)) {
+        throw new Error(`components key '${key}' is reserved and cannot be a component entry`);
+      }
       if (!IDENT_RE.test(key)) {
         throw new Error(`components key '${key}' is not a valid component identifier`);
       }
@@ -380,11 +415,16 @@ function normalizeRawShape(config, allowedGamesSet) {
   };
   if (budget !== undefined) normalized.budget = budget;
   if (config.gameId !== undefined) normalized.gameId = config.gameId;
-  return deepFreeze(normalized);
+  const frozen = deepFreeze(normalized);
+  VALIDATED_CONFIGS.add(frozen);
+  return frozen;
 }
 
 export function validateOptInConfig(config, options = {}) {
-  const opts = isPlainObject(options) ? options : {};
+  if (!isPlainObject(options)) {
+    throw new TypeError('validateOptInConfig: options must be a plain object');
+  }
+  const opts = options;
   const allowedGamesSet = normalizeAllowedGames(opts.allowedGames);
   if (config !== undefined) {
     assertPlainObject(config, 'opt-in config');
@@ -420,16 +460,41 @@ function looksLikeConfigRoot(config) {
   return true;
 }
 
-export function isOptInEnabledForGame(config, gameId) {
+export function isOptInEnabledForGame(config, gameId, options) {
   if (typeof gameId !== 'string' || gameId.trim() === '') return false;
-  const cfg = isNormalizedOptInConfig(config) ? config : validateOptInConfig(config);
+  let cfg;
+  let allowedSet;
+  try {
+    const opts = options === undefined ? {} : options;
+    if (!isPlainObject(opts)) return false;
+    allowedSet = normalizeAllowedGames(opts.allowedGames);
+    cfg = isNormalizedOptInConfig(config, allowedSet) ? config : validateOptInConfig(config, opts);
+  } catch {
+    return false;
+  }
   if (!cfg.enabled) return false;
+  if (!VALIDATED_CONFIGS.has(cfg) && !allowedSet.has(gameId)) return false;
   if (cfg.gameId !== undefined && cfg.gameId !== gameId) return false;
   return cfg.enabledGames.includes(gameId);
 }
 
-export function resolveComponentOptIn(config, gameId, componentKey) {
-  const cfg = isNormalizedOptInConfig(config) ? config : validateOptInConfig(config);
+export function resolveComponentOptIn(config, gameId, componentKey, options) {
+  let cfg;
+  try {
+    const opts = options === undefined ? {} : options;
+    if (!isPlainObject(opts)) throw new TypeError('resolveComponentOptIn: options must be a plain object');
+    const allowedSet = normalizeAllowedGames(opts.allowedGames);
+    cfg = isNormalizedOptInConfig(config, allowedSet) ? config : validateOptInConfig(config, opts);
+  } catch {
+    const offForged = {
+      enabled: false, engaged: false, mode: 'off', status: 'bypassed-native', reason: 'invalid-config',
+      componentKey: typeof componentKey === 'string' ? componentKey : '',
+      gameId: typeof gameId === 'string' ? gameId : '',
+      templateId: null, slots: Object.freeze([]), l1Allowed: true, fallbackEnabled: true,
+      component: null, config: null,
+    };
+    return offForged;
+  }
   const offResult = (reason, component = null) => ({
     enabled: false,
     engaged: false,
@@ -449,7 +514,7 @@ export function resolveComponentOptIn(config, gameId, componentKey) {
   if (typeof componentKey !== 'string' || componentKey.length === 0) {
     return offResult('missing-component-key');
   }
-  if (!isOptInEnabledForGame(cfg, gameId)) {
+  if (!isOptInEnabledForGame(cfg, gameId, options)) {
     return offResult(cfg.enabled ? 'game-not-enabled' : 'opt-in-disabled');
   }
   const component = Object.prototype.hasOwnProperty.call(cfg.components, componentKey)
@@ -495,18 +560,33 @@ export function resolveComponentOptIn(config, gameId, componentKey) {
   };
 }
 
-function isNormalizedOptInConfig(config) {
-  return Boolean(
-    config
-    && typeof config === 'object'
-    && Object.isFrozen(config)
-    && config.version === OPT_IN_SCHEMA_VERSION
-    && typeof config.enabled === 'boolean'
-    && Array.isArray(config.enabledGames)
-    && Object.isFrozen(config.enabledGames)
-    && config.components
-    && typeof config.components === 'object'
-    && Object.isFrozen(config.components),
-  );
+function isNormalizedOptInConfig(config, allowedGamesSet) {
+  if (config && typeof config === 'object' && VALIDATED_CONFIGS.has(config)) return true;
+  const allowed = allowedGamesSet || new Set(KNOWN_GAME_IDS);
+  if (!config || typeof config !== 'object' || Array.isArray(config) || !Object.isFrozen(config)) return false;
+  if (config.version !== OPT_IN_SCHEMA_VERSION) return false;
+  if (typeof config.enabled !== 'boolean') return false;
+  if (!Array.isArray(config.enabledGames) || !Object.isFrozen(config.enabledGames)) return false;
+  for (const gameId of config.enabledGames) {
+    if (!allowed.has(gameId)) return false;
+  }
+  if (config.gameId !== undefined && !allowed.has(config.gameId)) return false;
+  if (!config.components || typeof config.components !== 'object' || Array.isArray(config.components)) return false;
+  if (!Object.isFrozen(config.components)) return false;
+  for (const key of Object.keys(config.components)) {
+    if (RESERVED_COMPONENT_KEYS.has(key)) return false;
+    const entry = config.components[key];
+    if (!entry || typeof entry !== 'object' || !Object.isFrozen(entry)) return false;
+    if (typeof entry.templateId !== 'string' || entry.templateId.length === 0) return false;
+    if (!OPT_IN_MODES.includes(entry.mode)) return false;
+    if (!Array.isArray(entry.slots) || !Object.isFrozen(entry.slots)) return false;
+    if (entry.mode === 'ir' && entry.slots.length === 0) return false;
+    for (const slot of entry.slots) {
+      if (!slot || typeof slot !== 'object' || Array.isArray(slot)) return false;
+      if (typeof slot.name !== 'string' || slot.name.length === 0) return false;
+      if (slot.type !== undefined && !ENGINE_SLOT_TYPES.includes(slot.type)) return false;
+    }
+  }
+  return true;
 }
 
