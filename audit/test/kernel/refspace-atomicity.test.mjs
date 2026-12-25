@@ -1318,3 +1318,204 @@ test('session.mjs hygiene: pure LF, zero node: imports, zero non-browser globals
     assert.equal(raw.includes(token), false, `session.mjs must not contain ${token}`);
   }
 });
+
+test('P1 R2: tag UTF-8 encoding replaces lone surrogates with U+FFFD and matches standard UTF-8 on boundary cases', async () => {
+  const session = await createAuditKernelSession(wasmBytes());
+  const stdEncoder = new TextEncoder();
+  try {
+    const encodeTagViaRealPath = (tag) => {
+      const records = session._buildFullRecords({
+        orderedNodes: [{
+          key: 't',
+          tag,
+          parentKey: null,
+          kernelNodeId: 1,
+          styleId: 1,
+          order: 0,
+          intrinsic: null,
+          firstLine: null,
+          colSpan: 1,
+          rowSpan: 1,
+          transformContainingBlock: false,
+        }],
+      });
+      const rec = records[0];
+      return Uint8Array.from(session._auxScratch.subarray(rec.tagOff, rec.tagOff + rec.tagLen));
+    };
+
+    const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    const fixedStrings = [
+      '', '\u0000', '\u007f', '\u0080', '\u07ff', '\u0800', '\ud7ff', '\ue000', '\uffff', '\ufffd',
+      '\uD800', '\uDC00', '\uDFFF', '\uDBFF',
+      '\uD800\uDC00', '\uDC00\uD800', '\uD800\uD800\uDC00', '\uD800\uD800', '\uDC00\uDC00',
+      'a\uD800b\uDC00c', 'di\uD800v', 'a\uDC00b', '😀', '😀\uD800', '\uDC00😀',
+      String.fromCharCode(0xd800, 0xdfff), String.fromCharCode(0xdbff, 0xdc00), String.fromCharCode(0xdbff, 0xdfff),
+    ];
+    const alphabet = [0xd7ff, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0xe000, 0xfffd];
+    for (const a of alphabet) {
+      for (const b of alphabet) fixedStrings.push(String.fromCharCode(a, b));
+    }
+    for (const a of alphabet) {
+      for (const b of alphabet) {
+        for (const c of alphabet) fixedStrings.push(String.fromCharCode(a, b, c));
+      }
+    }
+    for (const s of fixedStrings) {
+      const got = encodeTagViaRealPath(s);
+      const expected = stdEncoder.encode(s);
+      assert.ok(
+        Buffer.from(got).equals(Buffer.from(expected)),
+        `tag UTF-8 mismatch for ${JSON.stringify(s)}: got ${hex(got)} expected ${hex(expected)}`,
+      );
+    }
+
+    assert.deepEqual(Array.from(encodeTagViaRealPath('\uD800')), [0xef, 0xbf, 0xbd]);
+    assert.deepEqual(Array.from(encodeTagViaRealPath('\uDC00')), [0xef, 0xbf, 0xbd]);
+    assert.deepEqual(Array.from(encodeTagViaRealPath('\uD800\uDC00')), [0xf0, 0x90, 0x80, 0x80], 'valid surrogate pair must stay one supplementary code point');
+    assert.deepEqual(Array.from(encodeTagViaRealPath('\uDC00\uD800')), [0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd]);
+    assert.deepEqual(Array.from(encodeTagViaRealPath('\uD800\uD800\uDC00')), [0xef, 0xbf, 0xbd, 0xf0, 0x90, 0x80, 0x80]);
+    assert.deepEqual(Array.from(encodeTagViaRealPath('😀')), [0xf0, 0x9f, 0x98, 0x80], 'emoji must stay 4-byte UTF-8, never two U+FFFD');
+  } finally {
+    session.disposeAll();
+  }
+});
+
+test('P1 R2 real wasm: lone surrogate tags succeed in mountTree and updateDelta without box loss or extra resync; emoji tag intact', async () => {
+  const session = await createAuditKernelSession(wasmBytes());
+  const clean = await createAuditKernelSession(wasmBytes());
+  try {
+    for (let i = 0; i < 3; i += 1) {
+      const tag = ['\uD800', '\uDC00', 'a\uD800b\uDC00c'][i];
+      const res = session.mountTree(`lone-${i}`, {
+        viewport: { width: 400, height: 300, dpr: 1 },
+        nodes: [
+          { key: 'root', tag, style: { display: 'block', width: '120px', height: '40px' } },
+          { key: 'kid', parentKey: 'root', tag: 'div', style: { display: 'block', width: '50px', height: '20px' } },
+        ],
+      });
+      assert.equal(res.status, AUDIT_STATUS_OK, `mountTree tag ${JSON.stringify(tag)} status`);
+      assert.equal(res.boxCount, 2, 'both boxes present');
+      const rootIdx = res.boxesSoA.nodeKeys.indexOf('root');
+      assert.ok(rootIdx >= 0);
+      assert.equal(res.boxesSoA.w[rootIdx], 120);
+      assert.equal(res.boxesSoA.w[res.boxesSoA.nodeKeys.indexOf('kid')], 50);
+      assert.equal(session.sessionInfo(`lone-${i}`).live, true);
+    }
+
+    const combined = session.mountTree('lone-all', {
+      viewport: { width: 400, height: 300, dpr: 1 },
+      nodes: [
+        { key: 'r', tag: 'div', style: { display: 'block', width: '200px' } },
+        { key: 't1', parentKey: 'r', tag: '\uD800', style: { width: '40px', height: '10px' } },
+        { key: 't2', parentKey: 'r', tag: '\uDC00', style: { width: '50px', height: '10px' } },
+        { key: 't3', parentKey: 'r', tag: 'a\uD800b\uDC00c', style: { width: '60px', height: '10px' } },
+        { key: 'emoji', parentKey: 'r', tag: '😀', style: { width: '70px', height: '10px' } },
+      ],
+    });
+    assert.equal(combined.status, AUDIT_STATUS_OK);
+    assert.equal(combined.boxCount, 5);
+
+    const viewport = { width: 400, height: 300, dpr: 1 };
+    assert.equal(session.mountTree('upd-tag', {
+      viewport,
+      nodes: [
+        { key: 'root', tag: 'div', style: { display: 'block', width: '300px', height: '100px' } },
+        { key: 'a', parentKey: 'root', tag: 'div', style: { display: 'block', width: '80px', height: '20px' } },
+        { key: 'b', parentKey: 'root', tag: 'div', style: { display: 'block', width: '60px', height: '20px' } },
+      ],
+    }).status, AUDIT_STATUS_OK);
+
+    const r = session.updateDelta('upd-tag', { nodes: [{ key: 'a', tag: 'di\uD800v' }] });
+    assert.equal(r.status, AUDIT_STATUS_OK, `updateDelta lone surrogate tag status=${r.status}`);
+    assert.equal(r.boxCount, 3, 'boxCount > 0 and all 3 boxes retained, no empty frame');
+    assert.equal(r.boxCount > 0, true);
+    assert.equal(r.kind, 'delta', 'valid UTF-8 tag runs pure Delta instead of failing into Full');
+    assert.equal(r.resyncRecovered, false, 'no extra Full self-heal triggered');
+    assert.equal(r.needsFull, false);
+    assert.equal(session.sessionInfo('upd-tag').live, true);
+
+    const cleanFull = clean.mountTree('clean-tag-fffd', {
+      viewport,
+      nodes: [
+        { key: 'root', tag: 'div', style: { display: 'block', width: '300px', height: '100px' } },
+        { key: 'a', parentKey: 'root', tag: 'di\uFFFDv', style: { display: 'block', width: '80px', height: '20px' } },
+        { key: 'b', parentKey: 'root', tag: 'div', style: { display: 'block', width: '60px', height: '20px' } },
+      ],
+    });
+    assert.equal(cleanFull.status, AUDIT_STATUS_OK);
+    assert.ok(maxRectDiff(rectsByKey(r), rectsByKey(cleanFull)) <= 0.05, 'delta geometry matches Clean Full with U+FFFD tag semantics');
+
+    const follow = session.updateDelta('upd-tag', { nodes: [{ key: 'b', style: { width: '77px', height: '20px' } }] });
+    assert.equal(follow.status, AUDIT_STATUS_OK);
+    assert.equal(follow.resyncRecovered, false);
+    assert.equal(follow.boxCount, 3);
+
+    const emojiFull = session.mountTree('emoji-only', {
+      viewport,
+      nodes: [{ key: 'e', tag: '😀', style: { display: 'block', width: '50px', height: '30px' } }],
+    });
+    assert.equal(emojiFull.status, AUDIT_STATUS_OK);
+    assert.equal(emojiFull.boxCount, 1);
+  } finally {
+    session.disposeAll();
+    clean.disposeAll();
+  }
+});
+
+test('Full non-OK branch syncs record.live=false and needsFull=true without committing model, then next updateDelta Full-heals cleanly', async () => {
+  const session = await createAuditKernelSession(wasmBytes());
+  const treeKey = 'full-non-ok';
+  try {
+    assert.equal(session.mountTree(treeKey, {
+      viewport: { width: 400, height: 300, dpr: 1 },
+      nodes: [
+        { key: 'r', tag: 'div', style: { display: 'block', width: '300px', height: '100px' } },
+        { key: 'a', parentKey: 'r', tag: 'div', style: { display: 'block', width: '80px', height: '20px' } },
+        { key: 'b', parentKey: 'r', tag: 'div', style: { display: 'block', width: '60px', height: '20px' } },
+      ],
+    }).status, AUDIT_STATUS_OK);
+    assert.equal(session.sessionInfo(treeKey).live, true);
+
+    const before = captureSessionState(session, treeKey);
+    const realApi = session.exports;
+    session.exports = {
+      ...realApi,
+      audit_step: (sid, kind, count, w, h) => {
+        if (kind === 0) return 2; // Force Full PROTOCOL_ERROR once until restored
+        return realApi.audit_step(sid, kind, count, w, h);
+      },
+    };
+
+    // replaceChildren sets model.forceFull = true so updateDelta takes the direct Full branch (no delta attempt).
+    const failed = session.updateDelta(treeKey, {
+      ops: [{ op: 'replaceChildren', parentKey: 'r', childKeys: ['b'] }],
+    });
+    session.exports = realApi;
+
+    assert.equal(failed.status, 2, 'status preserves real Rust non-OK status code');
+    assert.equal(failed.needsFull, true, 'non-OK Full result honestly reports needsFull=true');
+    assert.equal(failed.boxCount, 0);
+    assert.equal(failed.kind, 'full');
+    assert.equal(session.sessionInfo(treeKey).live, false, 'record.live synced to false on non-OK Full');
+    const afterFailRec = session._trees.get(treeKey);
+    assert.equal(afterFailRec.nodes, before.refs.nodesMap, 'uncommitted model nodes Map identity unchanged');
+    assert.equal(afterFailRec.nodeIdByKey, before.refs.n2kMap);
+    assert.equal(afterFailRec.keyByNodeId, before.refs.k2nMap);
+    assertModelSnapshotEqual(modelSnapshot(afterFailRec), { ...before.model, live: false }, 'failed Full must not commit model state');
+    assert.equal(session.sessionInfo(treeKey).internedStyleCount, before.styleInternCount, 'uncommitted styles rolled back on failed Full');
+
+    // With record.live=false, next normal updateDelta immediately rebuilds via Full and restores boxes.
+    const healed = session.updateDelta(treeKey, { nodes: [{ key: 'b', style: { width: '95px', height: '20px' } }] });
+    assert.equal(healed.status, AUDIT_STATUS_OK);
+    assert.equal(healed.kind, 'full');
+    assert.equal(healed.needsFull, false);
+    assert.equal(healed.resyncRecovered, false);
+    assert.equal(healed.boxCount, 3, 'node a from failed replaceChildren removal must still exist after recovery');
+    assert.deepEqual(Array.from(healed.boxesSoA.nodeKeys).sort(), ['a', 'b', 'r']);
+    assert.equal(healed.boxesSoA.w[healed.boxesSoA.nodeKeys.indexOf('b')], 95);
+    assert.equal(session.sessionInfo(treeKey).live, true);
+    assertLiveBijection(afterFailRec);
+  } finally {
+    session.disposeAll();
+  }
+});

@@ -368,12 +368,16 @@ function encodeUtf8Local(str) {
       p += 1;
       continue;
     }
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
-      const next = s.charCodeAt(i + 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
       if (next >= 0xdc00 && next <= 0xdfff) {
         code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
         i += 1;
+      } else {
+        code = 0xfffd;
       }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      code = 0xfffd;
     }
     if (code < 0x800) {
       out[p] = 0xc0 | (code >> 6);
@@ -1862,8 +1866,15 @@ export class AuditKernelSession {
             resyncRecovered: false,
           });
         }
+        record.live = false;
         this._rollbackUncommittedInterns(internMark);
-        return this._makeResult(status, viewport, { kind: 'full', treeKey, keyByNodeId: record.liveKeyByNodeId, resyncRecovered: false });
+        return this._makeResult(status, viewport, {
+          kind: 'full',
+          treeKey,
+          keyByNodeId: record.liveKeyByNodeId,
+          resyncRecovered: false,
+          needsFull: true,
+        });
       }
 
       this._stats.deltaCount += 1;
@@ -1983,7 +1994,7 @@ export class AuditKernelSession {
       status,
       boxesSoA: this._buildPublicSoa(boxCount, meta.keyByNodeId || null),
       boxCount,
-      needsFull: status === AUDIT_STATUS_RESYNC,
+      needsFull: meta.needsFull !== undefined ? Boolean(meta.needsFull) : status === AUDIT_STATUS_RESYNC,
       resyncRecovered: Boolean(meta.resyncRecovered),
       kind: meta.kind || 'delta',
       viewport,
