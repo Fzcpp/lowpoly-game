@@ -151,9 +151,22 @@ export function lookupFieldDescriptor(name, extraLookupMap = null, extraDescMap 
 
 export function dirtyMaskFromSpec(spec) {
   if (spec === undefined || spec === null) return 0;
-  if (typeof spec === 'number') return spec & 7;
+  if (typeof spec === 'number') {
+    if (!Number.isInteger(spec) || spec < 0 || (spec & ~7) !== 0) {
+      throw new RangeError(`dirtyMaskFromSpec: numeric dirty spec ${spec} must be an integer in 0..7 (LAYOUT|GEOM|FIELD bits only)`);
+    }
+    return spec;
+  }
   const names = { L: 1, LAYOUT: 1, G: 2, GEOM: 2, F: 4, FIELD: 4 };
-  return String(spec).split(/[|+,\s]+/).filter(Boolean).reduce((acc, tok) => acc | (names[tok.toUpperCase()] || 0), 0);
+  let mask = 0;
+  for (const tok of String(spec).split(/[|+,\s]+/).filter(Boolean)) {
+    const bit = names[tok.toUpperCase()];
+    if (bit === undefined) {
+      throw new RangeError(`dirtyMaskFromSpec: unknown dirty token '${tok}' in spec '${spec}' (allowed: L/LAYOUT, G/GEOM, F/FIELD)`);
+    }
+    mask |= bit;
+  }
+  return mask;
 }
 
 export function pickCssValue(fields, cssNames) {
@@ -179,11 +192,33 @@ export function canonicalizeFieldDict(fields, extraLookupMap = null) {
       for (let i = 0; i < 4; i += 1) out[longhands[i]] = sides[i];
     }
   }
+  const plain = [];
   for (const [rawKey, val] of entries) {
     if (shorthandLonghands(rawKey)) continue;
+    plain.push([rawKey, val]);
+  }
+  // Canonical key beats any css/kebab alias when both spellings appear in the
+  // same dict, independent of key order; among non-canonical aliases the
+  // descriptor css order decides, then first occurrence.
+  const rankOf = (rawKey, k) => {
+    if (rawKey === k) return 0;
+    const desc = KEY_TO_DESCRIPTOR.get(k);
+    if (desc) {
+      const idx = desc.css.indexOf(rawKey);
+      if (idx >= 0) return 1 + idx;
+    }
+    return 100;
+  };
+  const bestRank = new Map();
+  for (const [rawKey, val] of plain) {
     const k = canonicalFieldKey(rawKey, extraLookupMap);
-    if (k) out[k] = val;
-    else out[rawKey] = val;
+    if (!k) { out[rawKey] = val; continue; }
+    const rank = rankOf(rawKey, k);
+    const prev = bestRank.get(k);
+    if (prev === undefined || rank < prev) {
+      bestRank.set(k, rank);
+      out[k] = val;
+    }
   }
   return out;
 }
@@ -221,7 +256,7 @@ export function normalizeTypedValue(valueType, value) {
   const ranges = { 2: [0, 0xffffffff], 3: [-0x80000000, 0x7fffffff], 4: [0, 0xffff], 5: [0, 0xff], 6: [-0x8000, 0x7fff] };
   const r = ranges[code];
   if (!r || value < r[0] || value > r[1]) throw new RangeError(`state-baker: value ${value} out of range for valueType ${code}`);
-  return code === 6 && value < 0 ? value & 0xffff : value;
+  return value;
 }
 
 export function parseCssColor(input) {
@@ -463,7 +498,9 @@ function buildPlanOffsets() {
     }
   }
   const childColorBase = alignUp(Math.max(lenCursor, u16Cursor + 2), 16);
-  let tsCursor = childColorBase + 16;
+  // Reserve 4 child-color slots (64B) so translateScalar slots placed after
+  // the child region can never collide with child indices 1..3.
+  let tsCursor = childColorBase + 64;
   for (const d of FIELD_DESCRIPTORS) {
     if (d.kind === 'translateScalar') {
       d._lengthOffset = tsCursor;
@@ -539,7 +576,12 @@ export function normalizeBlockViews(block) {
 
 function addEntry(map, pool, byteOffset, valueType, value, fieldKey, sourceProperty) {
   const normVal = normalizeTypedValue(valueType, value);
-  map.set(`${pool}:${byteOffset}`, {
+  const key = `${pool}:${byteOffset}`;
+  const prev = map.get(key);
+  if (prev && prev.fieldKey !== fieldKey) {
+    throw new Error(`field-mapper: entry collision at ${key}: ${prev.fieldKey} and ${fieldKey} both write the same slot (valueType ${valueType}); field plan offsets overlap`);
+  }
+  map.set(key, {
     pool, byteOffset, valueType, value: normVal,
     fieldKey, sourceProperty,
   });
@@ -563,9 +605,41 @@ function writeDescriptorEntries(desc, fields, map, context) {
     if (!Number.isInteger(byteOffset) || byteOffset < 0) {
       throw new RangeError(`field-mapper custom field '${desc.key}': byteOffset must be a non-negative integer, got ${byteOffset}`);
     }
+    const expectedPool = POOL_FOR_VALUE_TYPE[valueType];
+    if (expectedPool === undefined) {
+      throw new RangeError(`field-mapper custom field '${desc.key}': unsupported valueType ${valueType}`);
+    }
+    if (pool !== expectedPool) {
+      throw new RangeError(`field-mapper custom field '${desc.key}': pool '${pool}' does not match valueType ${valueType} pool '${expectedPool}'`);
+    }
+    if (byteOffset % BPE_FOR_VALUE_TYPE[valueType] !== 0) {
+      throw new RangeError(`field-mapper custom field '${desc.key}': byteOffset ${byteOffset} is not ${BPE_FOR_VALUE_TYPE[valueType]}-byte aligned for valueType ${valueType}`);
+    }
     if (typeof desc.encode === 'function') {
       const sub = desc.encode(rawVal, { context });
-      for (const s of sub) addEntry(map, s.pool || pool, s.byteOffset !== undefined ? s.byteOffset : byteOffset, s.valueType || valueType, s.value, `${desc.key}:${s.suffix || 0}`, desc.key);
+      if (!sub || typeof sub[Symbol.iterator] !== 'function') {
+        throw new TypeError(`field-mapper custom field '${desc.key}': encode() must return an iterable of entry objects`);
+      }
+      for (const s of sub) {
+        if (!s || typeof s !== 'object') {
+          throw new TypeError(`field-mapper custom field '${desc.key}': encode() returned a non-object entry ${s === null ? 'null' : typeof s}`);
+        }
+        const sPool = s.pool !== undefined && s.pool !== null && s.pool !== '' ? String(s.pool) : pool;
+        const sVt = s.valueType !== undefined && s.valueType !== null ? Number(s.valueType) : valueType;
+        const sExpected = POOL_FOR_VALUE_TYPE[sVt];
+        if (sExpected === undefined) {
+          throw new RangeError(`field-mapper custom field '${desc.key}': encode() returned unsupported valueType ${s.valueType}`);
+        }
+        if (sPool !== sExpected) {
+          throw new RangeError(`field-mapper custom field '${desc.key}': encode() returned pool '${sPool}' which does not match valueType ${sVt} pool '${sExpected}'`);
+        }
+        const sOff = s.byteOffset !== undefined ? s.byteOffset : byteOffset;
+        const sBpe = BPE_FOR_VALUE_TYPE[sVt];
+        if (!Number.isInteger(sOff) || sOff < 0 || sOff % sBpe !== 0) {
+          throw new RangeError(`field-mapper custom field '${desc.key}': encode() returned byteOffset ${sOff} which is not ${sBpe}-byte aligned for valueType ${sVt}`);
+        }
+        addEntry(map, sPool, sOff, sVt, s.value, `${desc.key}:${s.suffix || 0}`, desc.key);
+      }
     } else {
       let value = rawVal;
       if (valueType === 1 && typeof value !== 'number') {
@@ -751,7 +825,12 @@ export function validatePatchEntries(entries, block) {
     throw new TypeError(`writeEntriesIntoBlock: entries must be an array, got ${entries === null ? 'null' : typeof entries}`);
   }
   const spans = block
-    ? { f32: block.f32.byteLength, u32: block.u32.byteLength, u16: block.u16.byteLength, u8: block.u8.byteLength }
+    ? {
+      f32: block.f32 ? block.f32.byteLength : 0,
+      u32: block.u32 ? block.u32.byteLength : 0,
+      u16: block.u16 ? block.u16.byteLength : 0,
+      u8: block.u8 ? block.u8.byteLength : 0,
+    }
     : undefined;
   return entries.map((e, i) => validatePatchEntry(e, i, spans));
 }
