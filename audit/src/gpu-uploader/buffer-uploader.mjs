@@ -329,10 +329,19 @@ export function createInstanceBufferUploader(gl, options = {}) {
   let dirtyFlat = new Int32Array(512);
   let dirtyCount = 0;
   let mergeScratch = new Int32Array(512);
+  let mergeScratchSpare = null;
   let lastFlushFlat = new Int32Array(512);
   let lastFlushCount = 0;
   let orderRangesFlat = new Int32Array(1024);
   let orderMergedFlat = new Int32Array(1024);
+  let orderMergedSpare = null;
+  // Reentrancy guards: a bufferSubData callback may re-enter flushUploads /
+  // setOrderIndex on the same uploader. The outermost upload owns the shared
+  // report fields (lastUploads / lastOrderUpload); nested uploads take a spare
+  // scratch array so the outer loop keeps reading its own merged ranges.
+  let flushActive = false;
+  let orderActive = false;
+  let markSnapshotFlat = null;
   const boundsScratch = [0, 0];
 
   let viewMemoBuffer = null;
@@ -458,6 +467,9 @@ export function createInstanceBufferUploader(gl, options = {}) {
   }
 
   function allocateInstanceBuffer(cap, stride, isGrowth) {
+    if (flushActive || orderActive) {
+      throw new Error('allocateInstanceBuffer: reentrant capacity growth during bufferSubData upload');
+    }
     const byteLength = requireByteLengthWithinInt32(cap * stride, 'allocateInstanceBuffer');
     const nextStaging = new Uint8Array(byteLength);
     if (staging && staging.byteLength > 0 && nextStaging.byteLength > 0) {
@@ -471,14 +483,17 @@ export function createInstanceBufferUploader(gl, options = {}) {
         }
       }
     }
+    // Commit CPU-side capacity only after the GPU upload succeeds: a throwing
+    // bufferData (context loss) must leave staging/capacity/stride pointing at
+    // the buffer the GPU actually holds, so a retry re-attempts the same grow.
+    ensureInstanceBufferObject();
+    stateCache.bindBuffer(target, buffer);
+    gl.bufferData(target, nextStaging, usage);
+    instanceBufferDataCalls += 1;
     staging = nextStaging;
     stagingF32 = new Float32Array(staging.buffer, staging.byteOffset, Math.floor(staging.byteLength / 4));
     capacityInstances = cap;
     strideBytes = stride;
-    ensureInstanceBufferObject();
-    stateCache.bindBuffer(target, buffer);
-    gl.bufferData(target, staging, usage);
-    instanceBufferDataCalls += 1;
     initialized = true;
     dirtyCount = 0;
     lastFlushCount = 0;
@@ -490,12 +505,19 @@ export function createInstanceBufferUploader(gl, options = {}) {
   }
 
   function ensureOrderCapacity(minIndices, preserveUsedIndices) {
+    if ((flushActive || orderActive) && (!orderInitialized || minIndices > orderCapacityIndices)) {
+      throw new Error('ensureOrderCapacity: reentrant capacity growth during bufferSubData upload');
+    }
     requireByteLengthWithinInt32(minIndices * 4, 'ensureOrderCapacity');
     if (!orderInitialized || minIndices > orderCapacityIndices) {
       const required = Math.max(minIndices, 1);
       const nextCap = !orderInitialized
         ? nextPowerOfTwo(Math.max(MIN_ORDER_CAPACITY_INDICES, required))
         : Math.max(nextPowerOfTwo(required), orderCapacityIndices * 2);
+      // The power-of-two rounding can push the byte length past the Int32
+      // dirty-range limit even when minIndices * 4 fits (e.g. minIndices =
+      // 2^29 - 1 rounds to 2^29 indices = 2^31 bytes). Reject before allocating.
+      requireByteLengthWithinInt32(nextCap * 4, 'ensureOrderCapacity');
       const isGrowth = orderInitialized;
       const nextMirror = new Uint32Array(nextCap);
       const nextBytes = new Uint8Array(nextMirror.buffer);
@@ -503,13 +525,15 @@ export function createInstanceBufferUploader(gl, options = {}) {
         const keep = Math.min(orderMirror.length, preserveUsedIndices);
         nextMirror.set(orderMirror.subarray(0, keep));
       }
+      // Same transactional rule as allocateInstanceBuffer: only commit the new
+      // mirror/capacity after bufferData succeeds with the preserved prefix.
+      ensureOrderBufferObject();
+      stateCache.bindBuffer(orderTarget, orderBuffer);
+      gl.bufferData(orderTarget, nextBytes, orderUsage);
+      orderBufferDataCalls += 1;
       orderMirror = nextMirror;
       orderBytes = nextBytes;
       orderCapacityIndices = nextCap;
-      ensureOrderBufferObject();
-      stateCache.bindBuffer(orderTarget, orderBuffer);
-      gl.bufferData(orderTarget, orderBytes, orderUsage);
-      orderBufferDataCalls += 1;
       orderInitialized = true;
       if (isGrowth) growthEvents += 1;
       return true;
@@ -601,15 +625,20 @@ export function createInstanceBufferUploader(gl, options = {}) {
       requireNonNegInt(cap, 'init.capacityInstances');
       requirePositiveInt(stride, 'init.strideBytes');
       const opts = initOptions && typeof initOptions === 'object' ? initOptions : {};
+      if (flushActive || orderActive) {
+        throw new Error('init: reentrant call during bufferSubData upload');
+      }
       if (initialized && opts.force !== true) {
-        if (cap > capacityInstances || stride !== strideBytes) {
-          if (stride !== strideBytes && cap < capacityInstances) {
-            throw new RangeError(`init: changing stride from ${strideBytes} to ${stride} requires force=true`);
-          }
-          const targetCap = cap > capacityInstances
-            ? Math.max(cap, Math.ceil(capacityInstances * growthFactor))
-            : capacityInstances;
-          allocateInstanceBuffer(targetCap, stride, cap > capacityInstances);
+        // Changing stride without force is rejected at every capacity: silently
+        // reallocating the layout would strand consumers holding the old stride,
+        // and silently keeping it would lie about the requested geometry. The
+        // only stride-change path is the explicit force=true re-init below.
+        if (stride !== strideBytes) {
+          throw new RangeError(`init: changing stride from ${strideBytes} to ${stride} requires force=true`);
+        }
+        if (cap > capacityInstances) {
+          const targetCap = Math.max(cap, Math.ceil(capacityInstances * growthFactor));
+          allocateInstanceBuffer(targetCap, stride, true);
         }
         return uploader.snapshot();
       }
@@ -642,23 +671,33 @@ export function createInstanceBufferUploader(gl, options = {}) {
       if (entryCount === 0) return 0;
       const hasExternalSrc = sourceBytes !== undefined && sourceBytes !== null;
       const src = hasExternalSrc ? byteViewCached(sourceBytes, 'markDirtyRanges.sourceBytes') : staging;
+      // Snapshot every range exactly once into plain scalars before any copy or
+      // grow: a hostile getter that changes its answer on a second read must not
+      // be able to pass validation with one range and then copy/dirty a longer
+      // one, nor leave earlier ranges half-committed when a later read throws.
       let maxEnd = 0;
+      // Reused across calls (grown only when a larger batch arrives) so the
+      // steady-state markDirtyRanges path allocates nothing for the snapshot.
+      if (!markSnapshotFlat || markSnapshotFlat.length < entryCount * 2) {
+        markSnapshotFlat = new Int32Array(Math.max(entryCount * 2, 64));
+      }
+      const snapshotFlat = markSnapshotFlat;
       for (let i = 0; i < entryCount; i += 1) {
         const raw = singleEntry ? entries : entries[i];
         normalizeBoundsInto(raw, `markDirtyRanges.ranges[${i}]`, boundsScratch);
         const start = boundsScratch[0];
         const end = boundsScratch[1];
-        if (end > maxEnd) maxEnd = end;
         if (hasExternalSrc && end - start > src.byteLength) {
           throw new RangeError(`markDirtyRanges: range [${start}, ${end}) byteLength ${end - start} exceeds sourceBytes (${src.byteLength})`);
         }
+        snapshotFlat[i * 2] = start;
+        snapshotFlat[i * 2 + 1] = end;
+        if (end > maxEnd) maxEnd = end;
       }
       if (maxEnd > capacityInstances * strideBytes) uploader.grow(Math.ceil(maxEnd / strideBytes));
       for (let i = 0; i < entryCount; i += 1) {
-        const raw = singleEntry ? entries : entries[i];
-        normalizeBoundsInto(raw, `markDirtyRanges.ranges[${i}]`, boundsScratch);
-        const start = boundsScratch[0];
-        const end = boundsScratch[1];
+        const start = snapshotFlat[i * 2];
+        const end = snapshotFlat[i * 2 + 1];
         if (end <= start) continue;
         if (hasExternalSrc) copySourcePrefix(staging, start, src, end - start);
         pushDirtyPair(start, end);
@@ -728,6 +767,11 @@ export function createInstanceBufferUploader(gl, options = {}) {
         allocateInstanceBuffer(Math.max(minCapacityInstances, 1), strideBytes, false);
         return capacityInstances;
       }
+      // Already at or above the requested capacity: growing again would only
+      // churn a full bufferData upload. Capacity only ever moves upward here;
+      // a bufferData failure leaves the previous capacity untouched (see
+      // allocateInstanceBuffer) so the same grow can be retried.
+      if (minCapacityInstances <= capacityInstances) return capacityInstances;
       const doubled = Math.max(capacityInstances + 1, Math.ceil(capacityInstances * growthFactor));
       const nextCap = Math.max(doubled, minCapacityInstances);
       allocateInstanceBuffer(nextCap, strideBytes, true);
@@ -735,45 +779,62 @@ export function createInstanceBufferUploader(gl, options = {}) {
     },
 
     flushUploads() {
+      const outermost = !flushActive;
       if (!initialized || dirtyCount === 0) {
-        lastFlushCount = 0;
+        if (outermost) lastFlushCount = 0;
         return { calls: 0, bytesUploaded: 0, fullUploads: 0 };
       }
       ensureMergeScratch(dirtyCount);
+      // A nested flush (reentered from a bufferSubData callback) must not reuse
+      // the outer flush's merge scratch: take the spare so the outer loop keeps
+      // reading its own merged ranges. The spare is allocated lazily, once.
+      let scratch = mergeScratch;
+      if (!outermost) {
+        if (!mergeScratchSpare || mergeScratchSpare.length < mergeScratch.length) {
+          mergeScratchSpare = new Int32Array(Math.max(mergeScratch.length, dirtyCount * 2));
+        }
+        scratch = mergeScratchSpare;
+      }
       const mergedCount = mergeNormalizedFlatInto(
         dirtyFlat,
         dirtyCount,
         mergeGapBytes,
         alignBytes,
         staging.byteLength,
-        mergeScratch,
+        scratch,
       );
       dirtyCount = 0;
-      lastFlushCount = mergedCount;
-      if (mergedCount === 0) return { calls: 0, bytesUploaded: 0, fullUploads: 0 };
+      if (mergedCount === 0) {
+        if (outermost) lastFlushCount = 0;
+        return { calls: 0, bytesUploaded: 0, fullUploads: 0 };
+      }
+      if (outermost) lastFlushCount = mergedCount;
 
       stateCache.bindBuffer(target, buffer);
       let calls = 0;
       let bytesUploaded = 0;
+      flushActive = true;
       try {
         for (let i = 0; i < mergedCount; i += 1) {
-          const start = mergeScratch[i * 2];
-          const end = mergeScratch[i * 2 + 1];
-          lastFlushFlat[i * 2] = start;
-          lastFlushFlat[i * 2 + 1] = end;
+          const start = scratch[i * 2];
+          const end = scratch[i * 2 + 1];
+          if (outermost) {
+            lastFlushFlat[i * 2] = start;
+            lastFlushFlat[i * 2 + 1] = end;
+          }
           gl.bufferSubData(target, start, staging.subarray(start, end));
           calls += 1;
           bytesUploaded += end - start;
         }
       } catch (error) {
-        lastFlushCount = calls;
+        if (outermost) lastFlushCount = calls;
         // Flush may have added dirty pairs via reentrancy; only re-queue uploaded-but-unwritten ranges.
         const notYetUploaded = mergedCount - calls;
         if (notYetUploaded > 0) {
           const requeued = new Int32Array(notYetUploaded * 2);
           for (let i = 0; i < notYetUploaded; i += 1) {
-            requeued[i * 2] = mergeScratch[(calls + i) * 2];
-            requeued[i * 2 + 1] = mergeScratch[(calls + i) * 2 + 1];
+            requeued[i * 2] = scratch[(calls + i) * 2];
+            requeued[i * 2 + 1] = scratch[(calls + i) * 2 + 1];
           }
           const neededInts = (notYetUploaded + dirtyCount) * 2;
           if (neededInts > dirtyFlat.length) {
@@ -786,8 +847,10 @@ export function createInstanceBufferUploader(gl, options = {}) {
         }
         totalBufferSubDataCalls += calls;
         totalBufferSubDataBytes += bytesUploaded;
+        flushActive = false;
         throw error;
       }
+      flushActive = false;
       totalBufferSubDataCalls += calls;
       totalBufferSubDataBytes += bytesUploaded;
       return { calls, bytesUploaded, fullUploads: 0 };
@@ -804,24 +867,34 @@ export function createInstanceBufferUploader(gl, options = {}) {
     getDirtyRanges() {
       if (!staging || dirtyCount === 0) return [];
       ensureMergeScratch(dirtyCount);
+      // Reentered during a flush (or another getDirtyRanges), this preview must
+      // not merge into the scratch array the outer upload is iterating.
+      let scratch = mergeScratch;
+      if (flushActive) {
+        if (!mergeScratchSpare || mergeScratchSpare.length < mergeScratch.length) {
+          mergeScratchSpare = new Int32Array(Math.max(mergeScratch.length, dirtyCount * 2));
+        }
+        scratch = mergeScratchSpare;
+      }
       const mergedCount = mergeNormalizedFlatInto(
         dirtyFlat,
         dirtyCount,
         mergeGapBytes,
         alignBytes,
         staging.byteLength,
-        mergeScratch,
+        scratch,
       );
       const result = new Array(mergedCount);
       for (let i = 0; i < mergedCount; i += 1) {
-        const start = mergeScratch[i * 2];
-        const end = mergeScratch[i * 2 + 1];
+        const start = scratch[i * 2];
+        const end = scratch[i * 2 + 1];
         result[i] = { byteOffset: start, byteLength: end - start };
       }
       return result;
     },
 
     setOrderIndex(indices, dirtyRangesInput, orderOptions = {}) {
+      const outermostOrder = !orderActive;
       if (!indices || (typeof indices.length !== 'number')) {
         throw new TypeError('setOrderIndex: indices must be a Uint32Array or array of u32 integers');
       }
@@ -914,32 +987,47 @@ export function createInstanceBufferUploader(gl, options = {}) {
 
       prevOrderLength = nextU32.length;
       if (rangeCount === 0) {
-        lastOrderCalls = 0;
-        lastOrderBytes = 0;
+        if (outermostOrder) {
+          lastOrderCalls = 0;
+          lastOrderBytes = 0;
+        }
         return { calls: 0, bytesUploaded: 0 };
       }
 
+      // A nested setOrderIndex (reentered from a bufferSubData callback) merges
+      // into the spare scratch so the outer call keeps reading its own merged
+      // ranges; lastOrderUpload reporting stays with the outermost call.
+      let orderScratch = orderMergedFlat;
+      if (!outermostOrder) {
+        if (!orderMergedSpare || orderMergedSpare.length < orderMergedFlat.length) {
+          orderMergedSpare = new Int32Array(Math.max(orderMergedFlat.length, rangeCount * 2));
+        }
+        orderScratch = orderMergedSpare;
+      }
       const mergedCount = mergeNormalizedFlatInto(
         orderRangesFlat,
         rangeCount,
         orderOpts.mergeGapBytes !== undefined ? orderOpts.mergeGapBytes : orderMergeGapBytes,
         4,
         orderBytes.byteLength,
-        orderMergedFlat,
+        orderScratch,
       );
       if (mergedCount === 0) {
-        lastOrderCalls = 0;
-        lastOrderBytes = 0;
+        if (outermostOrder) {
+          lastOrderCalls = 0;
+          lastOrderBytes = 0;
+        }
         return { calls: 0, bytesUploaded: 0 };
       }
 
       stateCache.bindBuffer(orderTarget, orderBuffer);
       let calls = 0;
       let bytesUploaded = 0;
+      orderActive = true;
       try {
         for (let i = 0; i < mergedCount; i += 1) {
-          const start = orderMergedFlat[i * 2];
-          const end = orderMergedFlat[i * 2 + 1];
+          const start = orderScratch[i * 2];
+          const end = orderScratch[i * 2 + 1];
           // Upload from nextU32 bytes: the mirror is written only after a
           // successful upload, so on failure it already matches the GPU for
           // completed ranges and keeps the pre-call words for the failed
@@ -956,14 +1044,20 @@ export function createInstanceBufferUploader(gl, options = {}) {
         prevOrderLength = prevOrderLengthSnapshot;
         totalBufferSubDataCalls += calls;
         totalBufferSubDataBytes += bytesUploaded;
-        lastOrderCalls = calls;
-        lastOrderBytes = bytesUploaded;
+        if (outermostOrder) {
+          lastOrderCalls = calls;
+          lastOrderBytes = bytesUploaded;
+        }
+        orderActive = false;
         throw error;
       }
+      orderActive = false;
       totalBufferSubDataCalls += calls;
       totalBufferSubDataBytes += bytesUploaded;
-      lastOrderCalls = calls;
-      lastOrderBytes = bytesUploaded;
+      if (outermostOrder) {
+        lastOrderCalls = calls;
+        lastOrderBytes = bytesUploaded;
+      }
       return { calls, bytesUploaded };
     },
 
