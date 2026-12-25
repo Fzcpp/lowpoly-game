@@ -27,9 +27,11 @@
 // official hard gate rejects the input; a stricter one is honored.
 
 import { M1_THRESHOLDS } from '../../src/perf-gate/evaluator.mjs';
-import {
+import { validateM1FormalEnvManifest } from './formal-env-manifest.mjs';
+import { computeM1ExpectedRenderScale } from './formal-gate-schema.mjs';
+
+export {
   M1_FORMAL_ENV_MANIFEST_SCHEMA_VERSION,
-  validateM1FormalEnvManifest,
   assertSameFormalEnv,
 } from './formal-env-manifest.mjs';
 
@@ -77,6 +79,32 @@ function describe(value) {
   if (value === null) return 'null';
   if (Array.isArray(value)) return 'array';
   return typeof value;
+}
+
+function safeOptionThresholds(options) {
+  let raw;
+  try {
+    raw = isPlainObject(options) ? options.thresholds : undefined;
+  } catch {
+    return UNREADABLE;
+  }
+  return isPlainObject(raw) ? raw : {};
+}
+
+function safeManifestViewport(manifest) {
+  try {
+    const viewport = safeGet(manifest, 'viewport');
+    if (!isPlainObject(viewport)) return null;
+    const width = safeGet(viewport, 'width');
+    const height = safeGet(viewport, 'height');
+    if (
+      typeof width !== 'number' || !Number.isFinite(width) || width <= 0
+      || typeof height !== 'number' || !Number.isFinite(height) || height <= 0
+    ) return null;
+    return { width, height };
+  } catch {
+    return null;
+  }
 }
 
 function isFiniteNumber(v) {
@@ -170,8 +198,11 @@ function resolveEffectiveThresholds(options, errors) {
     maxDelta: M1_THRESHOLDS.irVsOld.maxDelta,
   };
   const effective = { ...official };
-  if (!isPlainObject(options)) return effective;
-  const rawOverrides = isPlainObject(options.thresholds) ? options.thresholds : {};
+  const rawOverrides = safeOptionThresholds(options);
+  if (rawOverrides === UNREADABLE) {
+    errors.push({ code: 'unreadable-field', path: 'options.thresholds', message: 'options.thresholds 无法读取（getter 抛错）' });
+    return effective;
+  }
   const aliases = {
     box: ['box', 'maxBoxDelta', 'boxTolerancePx'],
     paint: ['paint', 'paintMax'],
@@ -377,12 +408,18 @@ export function normalizeVisualEvidence(input, options = {}) {
   for (const e of manifestCheck.errors) {
     errors.push({ code: e.code, path: `manifest.${e.path === '$' ? '' : e.path}`, message: e.message });
   }
+  const manifestValue = manifestField.value;
+  const manifestChrome = isPlainObject(manifestValue) ? safeGet(manifestValue, 'chrome') : UNREADABLE;
   const manifestIdentity = {
     osPlatform: manifestCheck.derived.osPlatform,
     chromeMajor: manifestCheck.derived.chromeMajor,
-    chromeVersion: isPlainObject(manifestField.value.chrome) ? safeGet(manifestField.value.chrome, 'version') : undefined,
+    chromeVersion: isPlainObject(manifestChrome) ? safeGet(manifestChrome, 'version') : undefined,
     gpuText: manifestCheck.derived.gpuText,
   };
+  const manifestViewport = isPlainObject(manifestValue) ? safeManifestViewport(manifestValue) : null;
+  if (!manifestCheck.ok && manifestCheck.errors.length === 0) {
+    errors.push({ code: 'invalid-manifest', path: 'manifest', message: '正式环境 manifest 校验失败（拒绝产出测量段）' });
+  }
 
   // --- Arms ---
   const boxArm = requireArm(cloned, 'box', errors);
@@ -481,6 +518,14 @@ export function normalizeVisualEvidence(input, options = {}) {
   }
 
   if (errors.length > 0) return fail();
+  if (!manifestViewport) {
+    errors.push({
+      code: 'missing-field',
+      path: 'manifest.viewport',
+      message: '缺少有效 manifest.viewport（width/height 必须为正有限数值），无法按 schema 公式计算 dprReadback，拒绝产出测量段',
+    });
+    return fail();
+  }
 
   // --- Aggregate across DPRs (worst value wins; never clamped) ---
   const measurements = {
@@ -503,8 +548,14 @@ export function normalizeVisualEvidence(input, options = {}) {
     disclosure: {
       golden: { provenance: goldenProvenance },
       dprReadback: {
-        1: { devicePixelRatio: 1, renderScale: 1 },
-        2: { devicePixelRatio: 2, renderScale: 2 },
+        1: {
+          devicePixelRatio: 1,
+          renderScale: computeM1ExpectedRenderScale({ dpr: 1, width: manifestViewport.width, height: manifestViewport.height }),
+        },
+        2: {
+          devicePixelRatio: 2,
+          renderScale: computeM1ExpectedRenderScale({ dpr: 2, width: manifestViewport.width, height: manifestViewport.height }),
+        },
       },
     },
   };
@@ -554,11 +605,6 @@ export function normalizeVisualEvidence(input, options = {}) {
  * normalizeVisualEvidence (measurements === null on any rejection).
  */
 export function adaptVisualEvidenceToBundleSection(input, options = {}) {
-  // Cross-arm identity is already enforced inside normalizeVisualEvidence
-  // against the binding manifest; assertSameFormalEnv is exported for
-  // callers that collect arms before adaptation.
-  void assertSameFormalEnv;
-  void M1_FORMAL_ENV_MANIFEST_SCHEMA_VERSION;
   return normalizeVisualEvidence(input, options);
 }
 

@@ -14,7 +14,7 @@ import {
   assertSameFormalEnv,
 } from '../../tools/m1/formal-env-manifest.mjs';
 import { M1_THRESHOLDS } from '../../src/perf-gate/evaluator.mjs';
-import { validateM1ReportSchema } from '../../tools/m1/formal-gate-schema.mjs';
+import { validateM1ReportSchema, computeM1ExpectedRenderScale } from '../../tools/m1/formal-gate-schema.mjs';
 import { produceM1FormalGateReport } from '../../tools/m1/formal-gate-producer.mjs';
 import {
   makeGoodReport,
@@ -383,6 +383,108 @@ test('adapter: normalizeVisualEvidence 拒绝旧行内报告形状（mountir/tex
   const missingManifest = normalizeVisualEvidence(makeVisualEvidenceInput((i) => { delete i.manifest; }));
   assert.equal(missingManifest.ok, false);
   assert.ok(hasError(missingManifest, 'missing-input', 'manifest'));
+});
+
+test('P2-1: manifest=null 等畸形 manifest 均 fail-closed 不抛异常（旧行 383 TypeError 复现）', () => {
+  for (const bad of [null, 42, 'x', []]) {
+    const input = makeVisualEvidenceInput();
+    input.manifest = bad;
+    let res;
+    assert.doesNotThrow(() => { res = adaptVisualEvidenceToBundleSection(input); }, `manifest=${String(bad)}`);
+    assert.equal(res.ok, false, `manifest=${String(bad)}`);
+    assert.equal(res.measurements, null, `manifest=${String(bad)}`);
+    assert.ok(res.errors.length > 0, `manifest=${String(bad)}`);
+  }
+});
+
+test('P2-1: hostile dprs 数组（includes 抛错）不抛异常，校验 fail-closed', () => {
+  const hostileDprs = [1, 2];
+  hostileDprs.includes = () => { throw new Error('boom'); };
+  const manifest = makeFormalEnvManifest();
+  manifest.dprs = hostileDprs;
+  let res;
+  assert.doesNotThrow(() => { res = validateM1FormalEnvManifest(manifest); });
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.some((e) => e.path === 'dprs'), JSON.stringify(res.errors));
+});
+
+test('P2-1: options.thresholds 抛出 getter 时 fail-closed 不抛异常', () => {
+  const opts = {};
+  Object.defineProperty(opts, 'thresholds', {
+    enumerable: true,
+    get() { throw new Error('boom'); },
+  });
+  let res;
+  assert.doesNotThrow(() => { res = adaptVisualEvidenceToBundleSection(makeVisualEvidenceInput(), opts); });
+  assert.equal(res.ok, false);
+  assert.equal(res.measurements, null);
+});
+
+test('P2-1: assertSameFormalEnv 对 env 内 throwing getter 不抛异常', () => {
+  const hostileEnv = makeFormalEnvManifest();
+  Object.defineProperty(hostileEnv, 'chrome', {
+    enumerable: true,
+    get() { throw new Error('boom'); },
+  });
+  let res;
+  assert.doesNotThrow(() => {
+    res = assertSameFormalEnv([
+      { name: 'box', env: makeFormalEnvManifest() },
+      { name: 'vsChrome', env: hostileEnv },
+    ]);
+  });
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.length > 0);
+});
+
+test('P2-2: 大视口（1920x1080）manifest 时 dprReadback.renderScale 按像素预算公式导出且 producer 端到端通过', () => {
+  const input = makeVisualEvidenceInput((i) => {
+    for (const env of [i.manifest, i.box.environment, i.vsChrome.goldenEnvironment, i.irVsOld.environment]) {
+      env.viewport = { width: 1920, height: 1080 };
+    }
+  });
+  const adapted = adaptVisualEvidenceToBundleSection(input);
+  assert.equal(adapted.ok, true, JSON.stringify(adapted.errors));
+  const expected2 = computeM1ExpectedRenderScale({ dpr: 2, width: 1920, height: 1080 });
+  const expected1 = computeM1ExpectedRenderScale({ dpr: 1, width: 1920, height: 1080 });
+  assert.equal(adapted.measurements.disclosure.dprReadback[1].renderScale, expected1);
+  assert.equal(adapted.measurements.disclosure.dprReadback[2].renderScale, expected2);
+  assert.ok(Math.abs(expected2 - 0.9565938) < 1e-6, `expected2=${expected2}`);
+
+  const bundle = cloneBundle((b) => {
+    b.box = structuredClone(adapted.measurements.box);
+    b.vsChrome = structuredClone(adapted.measurements.vsChrome);
+    b.irVsOld = structuredClone(adapted.measurements.irVsOld);
+    b.disclosure.golden = structuredClone(adapted.measurements.disclosure.golden);
+    b.disclosure.dprReadback = structuredClone(adapted.measurements.disclosure.dprReadback);
+    b.environment = structuredClone(input.manifest);
+  });
+  const produced = produceM1FormalGateReport({
+    outerMeta: makeValidOuterMeta(),
+    bundle,
+    generatedAt: FIXED_GENERATED_AT,
+  });
+  assert.equal(produced.ok, true, JSON.stringify(produced.errors));
+  assert.equal(validateM1ReportSchema(produced.report).ok, true);
+  assert.equal(produced.verdict.formalPass, true, JSON.stringify(produced.verdict.rejectedReasons));
+});
+
+test('P2-3: assertSameFormalEnv 同主版不同补丁版 Chrome 漂移拒绝（固定完整版本一致性）', () => {
+  const drift = assertSameFormalEnv([
+    { name: 'box', env: makeFormalEnvManifest((m) => { m.chrome.version = '159.0.8154.113'; }) },
+    { name: 'vsChrome', env: makeFormalEnvManifest((m) => { m.chrome.version = '159.0.9999.0'; }) },
+  ]);
+  assert.equal(drift.ok, false);
+  assert.ok(
+    drift.errors.some((e) => e.code === 'env-mismatch' && e.path.includes('vsChrome')),
+    JSON.stringify(drift.errors),
+  );
+
+  const same = assertSameFormalEnv([
+    { name: 'box', env: makeFormalEnvManifest((m) => { m.chrome.version = '159.0.8154.113'; }) },
+    { name: 'vsChrome', env: makeFormalEnvManifest((m) => { m.chrome.version = '159.0.8154.113'; }) },
+  ]);
+  assert.equal(same.ok, true, JSON.stringify(same.errors));
 });
 
 test('adapter: options 阈值覆盖更宽松时拒绝（不放宽硬门）', () => {

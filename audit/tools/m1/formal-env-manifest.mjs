@@ -90,6 +90,21 @@ function isNonEmptyString(v) {
   return typeof v === 'string' && v.length > 0;
 }
 
+function safeArrayIncludes(value, needle) {
+  try {
+    return Array.isArray(value) && value.includes(needle);
+  } catch {
+    return false;
+  }
+}
+
+function safeReadNested(obj, parentKey, key) {
+  const parent = safeGet(obj, parentKey);
+  if (parent === UNREADABLE || !isPlainObject(parent)) return UNREADABLE;
+  const value = safeGet(parent, key);
+  return value === UNREADABLE ? UNREADABLE : value;
+}
+
 export function parseChromeMajor(version) {
   if (typeof version !== 'string') return null;
   const m = /^(\d+)/.exec(version.trim());
@@ -253,7 +268,7 @@ export function validateM1FormalEnvManifest(manifest, options = {}) {
     const v = dprsField.value;
     if (!Array.isArray(v)) {
       err('dprs', 'invalid-type', 'dprs 必须为数值数组');
-    } else if (!v.includes(1) || !v.includes(2)) {
+    } else if (!safeArrayIncludes(v, 1) || !safeArrayIncludes(v, 2)) {
       err('dprs', 'invalid-value', 'dprs 必须同时包含 DPR=1 与 DPR=2（双测硬要求）');
     }
   }
@@ -263,7 +278,7 @@ export function validateM1FormalEnvManifest(manifest, options = {}) {
 
 /**
  * Cross-environment guard: every evidence arm must declare the SAME formal
- * environment identity (os.platform + chrome major + gpu fingerprint text).
+ * environment identity (os.platform + full chrome version + gpu fingerprint text).
  * Any arm pinned to a different environment (e.g. remote Linux Chromium 140
  * SwiftShader) is rejected so reference evidence cannot be laundered into a
  * formal bundle. `arms` entries look like `{ name, env }` where env is a
@@ -280,19 +295,22 @@ export function assertSameFormalEnv(arms) {
 
   const identities = [];
   arms.forEach((arm, index) => {
-    const name = isPlainObject(arm) && typeof arm.name === 'string' && arm.name ? arm.name : `arms[${index}]`;
-    if (!isPlainObject(arm) || !isPlainObject(arm.env)) {
+    const rawName = isPlainObject(arm) ? safeGet(arm, 'name') : UNREADABLE;
+    const name = typeof rawName === 'string' && rawName ? rawName : `arms[${index}]`;
+    const env = isPlainObject(arm) ? safeGet(arm, 'env') : UNREADABLE;
+    if (env === UNREADABLE || !isPlainObject(env)) {
       err(`arms.${name}.env`, 'missing-field', '每个证据臂必须声明 env 环境清单');
       identities.push({ name, identity: null });
       return;
     }
-    const check = validateM1FormalEnvManifest(arm.env);
+    const check = validateM1FormalEnvManifest(env);
     for (const e of check.errors) {
       errors.push({ ...e, path: `arms.${name}.env.${e.path === '$' ? '' : e.path}`, message: `[${name}] ${e.message}` });
     }
-    const osP = isPlainObject(arm.env.os) ? safeGet(arm.env.os, 'platform') : undefined;
-    const chromeV = isPlainObject(arm.env.chrome) ? safeGet(arm.env.chrome, 'version') : undefined;
-    const gpuT = isPlainObject(arm.env.gpu) ? gpuFingerprintText(arm.env.gpu) : '';
+    const osP = safeReadNested(env, 'os', 'platform');
+    const chromeV = safeReadNested(env, 'chrome', 'version');
+    const gpu = safeGet(env, 'gpu');
+    const gpuT = gpu !== UNREADABLE && isPlainObject(gpu) ? gpuFingerprintText(gpu) : '';
     identities.push({
       name,
       identity: {
@@ -312,10 +330,11 @@ export function assertSameFormalEnv(arms) {
       const b = other.identity;
       const differs = a.osPlatform !== b.osPlatform
         || a.chromeMajor !== b.chromeMajor
+        || a.chromeVersion !== b.chromeVersion
         || a.gpuText !== b.gpuText;
       if (differs) {
         err(`arms.${other.name}.env`, 'env-mismatch',
-          `跨环境混用：证据臂 ${JSON.stringify(other.name)} 环境（os=${JSON.stringify(b.osPlatform)}, chromeMajor=${b.chromeMajor}, gpu=${JSON.stringify(b.gpuText)}）与基线臂 ${JSON.stringify(comparable[0].name)}（os=${JSON.stringify(a.osPlatform)}, chromeMajor=${a.chromeMajor}, gpu=${JSON.stringify(a.gpuText)}）不一致，拒绝合并`);
+          `跨环境混用：证据臂 ${JSON.stringify(other.name)} 环境（os=${JSON.stringify(b.osPlatform)}, chromeMajor=${b.chromeMajor}, chromeVersion=${JSON.stringify(b.chromeVersion)}, gpu=${JSON.stringify(b.gpuText)}）与基线臂 ${JSON.stringify(comparable[0].name)}（os=${JSON.stringify(a.osPlatform)}, chromeMajor=${a.chromeMajor}, chromeVersion=${JSON.stringify(a.chromeVersion)}, gpu=${JSON.stringify(a.gpuText)}）不一致，拒绝合并`);
       }
     }
   }
