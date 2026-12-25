@@ -337,6 +337,8 @@ function collectAttrMap(spec, isText, preserveCase) {
       const key = attrMapKey(rawKey, preserveCase, isSvg);
       const val = src[rawKey];
       if (val === undefined || val === null) continue;
+      if (typeof val !== 'string' && typeof val !== 'number' && typeof val !== 'boolean') continue;
+      if (val === false) continue;
       attrs[key] = String(val);
     }
   }
@@ -344,6 +346,7 @@ function collectAttrMap(spec, isText, preserveCase) {
     if (FACTORY_META_KEYS.has(key)) continue;
     const lower = key.toLowerCase();
     if (lower === 'id' || lower === 'class' || lower === 'classname' || lower === 'style') continue;
+    if (lower === 'key' || lower === 'namespaceuri') continue;
     if (key.startsWith('_') || key.startsWith('on')) continue;
     if (key === 'hidden' || key === 'src') {
       const val = spec[key];
@@ -352,13 +355,19 @@ function collectAttrMap(spec, isText, preserveCase) {
         if (val === false) continue;
         const attrKey = attrMapKey(key, preserveCase, isSvg);
         attrs[attrKey] = val === true || val === '' ? '' : String(val);
-      } else {
-        attrs[attrMapKey(key, preserveCase, isSvg)] = String(val);
+      } else if (val !== '') {
+        const valType = typeof val;
+        if (valType === 'string' || valType === 'number' || valType === 'boolean') {
+          attrs[attrMapKey(key, preserveCase, isSvg)] = String(val);
+        }
       }
       continue;
     }
     const val = spec[key];
     if (val === undefined || val === null) continue;
+    const valType = typeof val;
+    if (valType !== 'string' && valType !== 'number' && valType !== 'boolean') continue;
+    if (val === false) continue;
     const attrKey = attrMapKey(key, preserveCase, isSvg);
     if (attrKey !== undefined) attrs[attrKey] = String(val);
   }

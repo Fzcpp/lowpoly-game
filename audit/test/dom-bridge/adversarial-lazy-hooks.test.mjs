@@ -50,6 +50,68 @@ test('M148-1: cssReferencedAttrs without candidateRules does not throw and downg
   assert.equal(node2.attrs['aria-label'], 'hi');
 });
 
+// M148-R1-P1-1: the no-candidateRules downgrade must cover selector-kind keys too
+// (role/type/id/title/lang/hidden/tabindex/disabled/…). The data/aria branch alone
+// left those kinds dereferencing a null rule list after the value had landed.
+test('M148-R1-P1-1: referenced selector-kind attrs without candidateRules do not throw', () => {
+  const env = createFakeDomEnv();
+  const keys = ['role', 'type', 'id', 'title', 'lang', 'hidden', 'tabindex', 'disabled'];
+
+  for (const form of ['set', 'array']) {
+    for (const key of keys) {
+      const node = env.makeNode('div');
+      const ctx = trackingCtx({ cssReferencedAttrs: form === 'set' ? new Set([key]) : [key] });
+      const res = setAttributeGuarded(node, key, 'v1', ctx);
+      if (key === 'id') {
+        assert.equal(node._id, 'v1', `id ${form} form must land`);
+      } else {
+        assert.equal(node.attrs[key], 'v1', `${key} (${form} form) must land`);
+      }
+      assert.equal(res.dirty, 'none', `${key} (${form} form) matches the empty-table outcome`);
+    }
+  }
+
+  // Removal shares the same resolution path — it must neither throw nor keep the attr.
+  const node = env.makeNode('div');
+  const seeded = trackingCtx();
+  setAttributeGuarded(node, 'role', 'button', seeded);
+  const ctx = trackingCtx({ cssReferencedAttrs: new Set(['role']) });
+  const removed = removeAttributeGuarded(node, 'role', ctx);
+  assert.equal(removed.changed, true);
+  assert.equal(removed.dirty, 'none');
+  assert.equal(hasOwnAttr(node, 'role'), false);
+});
+
+// M148-R1-P1-2: the top-level spec loop must not invent attributes from planner
+// metadata (key/namespaceURI), stringify objects/arrays/functions, invert boolean
+// attributes with the literal 'false', or let an empty src clobber attrs.src.
+test('M148-R1-P1-2: top-level spec loop does not pollute attrs or clobber src', () => {
+  const env = createFakeDomEnv();
+  const factory = createLazyNodeFactory(env.UINode, {});
+
+  const planner = factory({ tag: 'div', key: 'name', namespaceURI: 'http://www.w3.org/2000/svg' });
+  assert.equal('key' in planner.attrs, false);
+  assert.equal('namespaceURI' in planner.attrs, false);
+
+  const input = factory({ tag: 'input', disabled: false, checked: true, required: false });
+  assert.equal('disabled' in input.attrs, false);
+  assert.equal('required' in input.attrs, false);
+  assert.equal(input.attrs.checked, 'true');
+
+  const composite = factory({ tag: 'div', foo: { a: 1 }, bar: [1, 2], fn: () => 1 });
+  assert.equal('foo' in composite.attrs, false);
+  assert.equal('bar' in composite.attrs, false);
+  assert.equal('fn' in composite.attrs, false);
+
+  const img = factory({ tag: 'img', src: '', attrs: { src: 'a.png' } });
+  assert.equal(img.attrs.src, 'a.png');
+
+  const dataNums = factory({ tag: 'div', attrs: { disabled: false }, tabindex: 0, 'data-count': 3 });
+  assert.equal('disabled' in dataNums.attrs, false);
+  assert.equal(dataNums.attrs.tabindex, '0');
+  assert.equal(dataNums.attrs['data-count'], '3');
+});
+
 // M148-2: factory spec top-level plain fields are attributes, not factory metadata.
 // `collectAttrMap` walks Object.keys(spec) picking md entries but never writes them,
 // so { tag:'div', title:'hi', width:'10', 'data-foo':'bar' } silently dropped every

@@ -491,7 +491,7 @@ function resolveSelectorAwareImpact(key, baseImpact, kind, node, ctx, changedKey
   let paint = false;
   const layoutPropNames = new Set();
 
-  for (const rule of rules) {
+  for (const rule of rules || []) {
     const affectsLayout = ruleAffectsLayout(rule, ctx);
     const beforeMatch = beforeSnapshot ? matchesBeforeSnapshot(node, rule, beforeSnapshot, changedKeyList, kind) : false;
     const afterMatch = ruleMatches(node, rule, ctx, changedKeyList);
