@@ -29,7 +29,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-import { evaluateGolden, GOLDEN_THRESHOLDS } from './compare-metrics.mjs';
+import { evaluateGolden, assertMode, GOLDEN_THRESHOLDS } from './compare-metrics.mjs';
 
 export const MODULE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 export const AUDIT_DIR = path.resolve(MODULE_DIR, '..', '..');
@@ -85,7 +85,14 @@ export function parseArgs(argv) {
       case '--candidate-boxes-from-page': out.candidateBoxesFromPage = true; break;
       case '--boxes-from-dom': out.boxesFromDom = true; break;
       case '--perturb': out.perturb = next(); break;
-      case '--mode': out.mode = next(); break;
+      case '--mode': {
+        const v = next();
+        if (typeof v !== 'string' || v.trim() === '') {
+          throw new Error(`--mode 值非法（空串/非字符串拒绝降级，收到 ${String(v)}）`);
+        }
+        out.mode = v.trim();
+        break;
+      }
       case '--no-text': out.text = false; break;
       case '--text': out.text = true; break;
       case '--no-boxes': out.requireBoxes = false; break;
@@ -589,7 +596,7 @@ export async function runCompare(options) {
 
   if (!referencePng) throw new Error('必须提供 --reference <png>');
 
-  const mode = options.mode || 'golden';
+  const mode = assertMode(options.mode);
   const result = evaluateGolden({
     golden,
     referencePng,

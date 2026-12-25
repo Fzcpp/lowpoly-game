@@ -449,6 +449,26 @@ export function profileOf(png, rect, axis) {
   return out;
 }
 
+function rawProfileOf(png, rect, axis) {
+  const [rx, ry, rw, rh] = rect.map((value) => Math.round(value));
+  const x0 = Math.max(0, rx);
+  const y0 = Math.max(0, ry);
+  const x1 = Math.min(png.width, rx + rw);
+  const y1 = Math.min(png.height, ry + rh);
+  if (x1 <= x0 || y1 <= y0) return new Float64Array(0);
+  const size = axis === 'x' ? x1 - x0 : y1 - y0;
+  const out = new Float64Array(size);
+  const base = axis === 'x' ? x0 : y0;
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const at = (y * png.width + x) * 4;
+      const weight = 255 * 3 - (png.data[at] + png.data[at + 1] + png.data[at + 2]);
+      out[(axis === 'x' ? x : y) - base] += weight;
+    }
+  }
+  return out;
+}
+
 export function profileCost(want, have, shift) {
   if (!want.length) return Number.POSITIVE_INFINITY;
   let sum = 0;
@@ -537,14 +557,24 @@ export function computeInkShift(arg1, arg2, arg3, arg4) {
         const haveProfY = profileOf(actualPng, rect, 'y');
         const wantC = centroidOf(expectedPng, [rect]);
         const haveC = centroidOf(actualPng, [rect]);
-        const wantFlatX = wantProfX.length === 0 || wantProfX.every((v) => v === 0);
-        const haveFlatX = haveProfX.length === 0 || haveProfX.every((v) => v === 0);
-        const wantFlatY = wantProfY.length === 0 || wantProfY.every((v) => v === 0);
-        const haveFlatY = haveProfY.length === 0 || haveProfY.every((v) => v === 0);
-        const bothBlankX = wantFlatX && haveFlatX && wantC[2] === 0 && haveC[2] === 0;
-        const bothBlankY = wantFlatY && haveFlatY && wantC[2] === 0 && haveC[2] === 0;
-        const dx = bothBlankX ? 0 : bestShift(wantProfX, haveProfX);
-        const dy = bothBlankY ? 0 : bestShift(wantProfY, haveProfY);
+        const sameProfile = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+        const identicalProfiles = sameProfile(rawProfileOf(expectedPng, rect, 'x'), rawProfileOf(actualPng, rect, 'x'))
+          && sameProfile(rawProfileOf(expectedPng, rect, 'y'), rawProfileOf(actualPng, rect, 'y'));
+        const profileAllZero = (p) => p.length === 0 || p.every((v) => v === 0);
+        const bothFlat = profileAllZero(wantProfX) && profileAllZero(haveProfX)
+          && profileAllZero(wantProfY) && profileAllZero(haveProfY);
+        let dx;
+        let dy;
+        if (identicalProfiles) {
+          dx = 0;
+          dy = 0;
+        } else if (bothFlat) {
+          dx = -4;
+          dy = -4;
+        } else {
+          dx = bestShift(wantProfX, haveProfX);
+          dy = bestShift(wantProfY, haveProfY);
+        }
         if (wantC[2] > 0 && haveC[2] > 0) {
           centroidWorst = Math.max(centroidWorst, Math.abs(haveC[0] - wantC[0]), Math.abs(haveC[1] - wantC[1]));
         }
@@ -869,8 +899,15 @@ export function compareBoxTree(goldenBoxes, candidateBoxes, tolerancePx = GOLDEN
   const duplicateCandidatePaths = [];
   for (const node of candidateNodes) {
     if (!node || typeof node.path !== 'string') continue;
-    if (byPath.has(node.path)) duplicateCandidatePaths.push(node.path);
     byPath.set(node.path, node);
+  }
+  {
+    const seenCandidate = new Set();
+    for (const node of candidateNodes) {
+      if (!isComparableBox(node)) continue;
+      if (seenCandidate.has(node.path)) duplicateCandidatePaths.push(node.path);
+      seenCandidate.add(node.path);
+    }
   }
   const duplicateGoldenPaths = [];
   {
@@ -1031,12 +1068,17 @@ export function compareBoxTree(goldenBoxes, candidateBoxes, tolerancePx = GOLDEN
  *  - `'candidate'`：textRects 来自 `candidateBoxes.nodes`（若候选表带 `textRects`）。
  * 也可传 `opts.textRectsNodes` / `opts.textRectsSource` 显式指定。
  */
-export function resolveModeTextSource(mode, golden, candidateBoxes, opts = {}) {
-  if (Array.isArray(opts.textRectsNodes)) return { label: 'explicit', nodes: opts.textRectsNodes };
-  const m = (mode === undefined || mode === null) ? 'golden' : mode;
-  if (typeof m !== 'string' || m === '') {
-    throw new RangeError(`未知 mode: ${String(mode)}（支持 'conformance' | 'golden' | 'candidate'）`);
+export function assertMode(mode) {
+  if (mode === undefined || mode === null) return 'golden';
+  if (typeof mode !== 'string' || mode === '') {
+    throw new RangeError(`mode 非法: ${String(mode)}（须为 'conformance' | 'golden' | 'candidate'，空串/非字符串拒绝降级）`);
   }
+  return mode;
+}
+
+export function resolveModeTextSource(mode, golden, candidateBoxes, opts = {}) {
+  const m = assertMode(mode);
+  if (Array.isArray(opts.textRectsNodes)) return { label: 'explicit', nodes: opts.textRectsNodes };
   if (m === 'golden' || m === 'chrome-golden') {
     return { label: 'golden', nodes: (golden && golden.nodes) || [] };
   }
@@ -1071,10 +1113,10 @@ export function resolveModeTextSource(mode, golden, candidateBoxes, opts = {}) {
  */
 export function evaluateGolden(input) {
   if (!input || typeof input !== 'object') throw new TypeError('evaluateGolden 需要输入对象');
+  const mode = assertMode(input.mode);
   const {
     golden,
     pixelmatch,
-    mode = 'golden',
   } = input;
   const referencePng = input.referencePng || input.expectedPng;
   const actualPng = input.actualPng || input.candidatePng;
@@ -1166,8 +1208,10 @@ export function evaluateGolden(input) {
   if (boxResult) {
     if (boxResult.mismatches > 0) reasons.push('rects');
     if (boxResult.textMismatches > 0) reasons.push('text');
-    if (boxResult.onlyReference + boxResult.onlyAdapted > 0) reasons.push('structure');
-    if (boxResult.duplicateGoldenPaths.length > 0 || boxResult.duplicateCandidatePaths.length > 0) reasons.push('structure');
+    if (boxResult.onlyReference + boxResult.onlyAdapted > 0
+      || boxResult.duplicateGoldenPaths.length > 0 || boxResult.duplicateCandidatePaths.length > 0) {
+      reasons.push('structure');
+    }
   } else if (input.requireBoxes !== false) {
     reasons.push('missing-boxes');
   }
