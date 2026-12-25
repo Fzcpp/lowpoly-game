@@ -22,6 +22,102 @@ export function normalizeIdTokensInString(value) {
 // being coerced through String(value): String() would make e.g. a symbol equal to its
 // rendered string form, and Object.keys() would collapse every Date to {}. Markers never
 // collide with a real string marker because a genuine string value is also wrapped.
+// Exotic objects are marker payloads extracted structurally (Map/Set entries, own fields,
+// exact ms times, bytes) — never String() alone, which is '[object Map]' for every Map.
+// A plain object carrying a forged $nonJson key is re-tagged under $escapedNonJson so a
+// hand-made object can never equal a genuine exotic marker.
+function tagOf(value) {
+  try { return Object.prototype.toString.call(value); } catch { return ''; }
+}
+
+function collectionEntries(value) {
+  const tag = tagOf(value);
+  if (tag === '[object Map]') {
+    const entries = [];
+    value.forEach((v, k) => entries.push([normalizeTraceValue(k), normalizeTraceValue(v)]));
+    return entries;
+  }
+  if (tag === '[object Set]') {
+    const entries = [];
+    value.forEach((v) => entries.push([normalizeTraceValue(v), null]));
+    return entries;
+  }
+  return null;
+}
+
+function stableKeyOf(normalized) {
+  return JSON.stringify(normalized);
+}
+
+function sortEntries(entries) {
+  return entries
+    .map((pair) => ({ pair, key: stableKeyOf(pair) }))
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    .map(({ pair }) => pair);
+}
+
+function ownFieldsOf(value) {
+  const out = {};
+  for (const k of Object.keys(value).sort()) {
+    if (k === '__proto__' || NON_SEMANTIC_ID_KEYS.has(k)) continue;
+    const v = normalizeTraceValue(value[k], k);
+    if (v !== undefined) out[k] = v;
+  }
+  // Symbol-keyed own fields are invisible to Object.keys(); dropping them would
+  // silently collapse objects differing only there. Keep them as sorted pairs
+  // keyed by the symbol description (cross-arm symbols compare by description).
+  const symEntries = Object.getOwnPropertySymbols(value)
+    .filter((s) => Object.prototype.propertyIsEnumerable.call(value, s))
+    .map((s) => [String(s), normalizeTraceValue(value[s])])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : stableKeyOf(a[1]) < stableKeyOf(b[1]) ? -1 : 1));
+  if (symEntries.length > 0) out.$symbolFields = symEntries;
+  return out;
+}
+
+const irrecoverableIds = new WeakMap();
+let irrecoverableSeq = 0;
+
+function irrecoverableToken(value) {
+  let id = irrecoverableIds.get(value);
+  if (id === undefined) {
+    irrecoverableSeq += 1;
+    id = irrecoverableSeq;
+    irrecoverableIds.set(value, id);
+  }
+  return id;
+}
+
+function exoticMarker(value) {
+  const ctor = (value.constructor && typeof value.constructor.name === 'string' && value.constructor.name) || 'Object';
+  const tag = tagOf(value);
+  let payload;
+  if (tag === '[object Date]') {
+    const ms = Date.prototype.getTime.call(value);
+    payload = { value: Number.isFinite(ms) ? ms : 'invalid-date' };
+  } else if (tag === '[object RegExp]') {
+    payload = { value: `${RegExp.prototype.toString.call(value)}@${value.lastIndex}` };
+  } else if (tag === '[object Map]' || tag === '[object Set]') {
+    payload = { entries: sortEntries(collectionEntries(value)) };
+  } else if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') {
+    payload = { bytes: Array.from(new Uint8Array(value)) };
+  } else if (ArrayBuffer.isView(value)) {
+    payload = { bytes: Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)) };
+  } else if (tag === '[object Error]' || value instanceof Error) {
+    payload = { name: value.name, message: value.message, fields: ownFieldsOf(value) };
+  } else if (tag === '[object WeakMap]' || tag === '[object WeakSet]' || tag === '[object Promise]') {
+    payload = { valueIrrecoverable: true, identity: irrecoverableToken(value), fields: ownFieldsOf(value) };
+  } else {
+    const fields = ownFieldsOf(value);
+    // Empty own-field payloads on non-plain prototypes are irrecoverable: private
+    // fields (#x) and non-enumerable state cannot be enumerated from JS, so two
+    // distinct instances would silently collapse. Keep identity semantics instead.
+    payload = Object.keys(fields).length === 0
+      ? { valueIrrecoverable: true, identity: irrecoverableToken(value), fields }
+      : { fields };
+  }
+  return { $nonJson: 'object', ctor, ...payload };
+}
+
 export function normalizeTraceValue(value, keyHint = '') {
   if (NON_SEMANTIC_ID_KEYS.has(keyHint)) return undefined;
   if (value === undefined) return null;
@@ -31,23 +127,28 @@ export function normalizeTraceValue(value, keyHint = '') {
   if (typeof value === 'string') return normalizeIdTokensInString(value);
   if (typeof value === 'bigint') return { $nonJson: 'bigint', value: String(value) };
   if (typeof value === 'symbol') return { $nonJson: 'symbol' };
-  if (typeof value === 'function') return { $nonJson: 'function', value: String(value) };
+  if (typeof value === 'function') return { $nonJson: 'function', valueIrrecoverable: true, identity: irrecoverableToken(value) };
   if (Array.isArray(value)) {
     return value.map((item) => normalizeTraceValue(item)).filter((v) => v !== undefined);
   }
   if (typeof value === 'object') {
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) {
-      const ctor = (value.constructor && value.constructor.name) || 'Object';
-      let text;
-      try { text = String(value); } catch { text = ''; }
-      return { $nonJson: 'object', ctor, value: text };
+      try {
+        return exoticMarker(value);
+      } catch {
+        const ctor = (value.constructor && value.constructor.name) || 'Object';
+        let text = '';
+        try { text = String(value); } catch { /* keep empty */ }
+        return { $nonJson: 'object', ctor, value: text, valueIrrecoverable: true };
+      }
     }
-    const out = {};
-    for (const k of Object.keys(value).sort()) {
-      if (k === '__proto__' || NON_SEMANTIC_ID_KEYS.has(k)) continue;
-      const v = normalizeTraceValue(value[k], k);
-      if (v !== undefined) out[k] = v;
+    const out = ownFieldsOf(value);
+    const hasReservedKey = ['$nonJson', '$escapedNonJson', '$symbolFields'].some(
+      (k) => Object.prototype.hasOwnProperty.call(value, k),
+    );
+    if (hasReservedKey) {
+      return { $escapedNonJson: { fields: out } };
     }
     return out;
   }
