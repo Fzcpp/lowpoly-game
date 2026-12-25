@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -322,4 +323,98 @@ test('M215 check-wx-evidence CLI 拒绝重复 flag；pickGamesRoot 仅非显式�
     const sheep = report.packageGateTrial.games.find((g) => g.gameId === 'sheep-sheep');
     assert.equal(sheep.status, 'pending-missing-artifact');
   });
+});
+
+test('M215 R2 P1 parseCssRules 在尾随非规则文本/旧式 HTML 注释包裹上必须终止（子进程限时）', () => {
+  const moduleUrl = new URL('../../tools/wx-evidence-prep/capsule-audit.mjs', import.meta.url).href;
+  const script = `
+    import { parseCssRules } from ${JSON.stringify(moduleUrl)};
+    const out = {
+      garbage: parseCssRules('  garbage without braces').map((r) => r.selector),
+      trailing: parseCssRules('a { color: red } trailing').map((r) => r.selector),
+      htmlComment: parseCssRules('<!-- .hud-right { top: 1px } -->').map((r) => r.selector),
+      afterSemicolon: parseCssRules('@import url("x.css"); .hud-right { top: 1px; }').map((r) => r.selector),
+    };
+    console.log(JSON.stringify(out));
+  `;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.equal(res.error ?? null, null, `parseCssRules 子进程不得超时或出错：${res.error?.message ?? ''} stderr=${res.stderr}`);
+  assert.equal(res.status, 0, `stderr=${res.stderr}`);
+  const out = JSON.parse(res.stdout.trim());
+  assert.deepEqual(out.garbage, []);
+  assert.deepEqual(out.trailing, ['a']);
+  assert.equal(out.htmlComment.length, 1);
+  assert.match(out.htmlComment[0], /hud-right/);
+  assert.deepEqual(out.afterSemicolon, ['.hud-right'], '前导 @import; 之后的规则仍须解析');
+});
+
+test('M215 R2 P2 typeof 守卫方向：反向比较（=== undefined / !== function）不得判 guarded', () => {
+  const callGuarded = (src) => {
+    const hits = scanWxApiUsages(src, 'g.mjs').filter((h) => h.kind === 'wx-call');
+    assert.ok(hits.length > 0, `缺少 wx-call：${src}`);
+    return hits.at(-1).guarded;
+  };
+  assert.equal(callGuarded("if (typeof wx === 'undefined') { wx.createCanvas(); }"), false);
+  assert.equal(callGuarded("if (typeof wx !== 'function') { wx.createCanvas(); }"), false);
+  assert.equal(callGuarded("if (typeof wx == 'undefined') { wx.createCanvas(); }"), false);
+  assert.equal(callGuarded("if (typeof wx === 'function') { wx.createCanvas(); }"), true);
+  assert.equal(callGuarded("if (typeof wx !== 'undefined') { wx.createCanvas(); }"), true);
+  assert.equal(callGuarded("if (typeof wx != 'undefined') { wx.createCanvas(); }"), true);
+
+  const wasmGuarded = (src) => {
+    const hits = scanWxApiUsages(src, 'g.mjs').filter((h) => h.kind === 'wxwebassembly-global');
+    assert.ok(hits.length > 0, `缺少 WXWebAssembly 引用：${src}`);
+    return hits.at(-1).guarded;
+  };
+  assert.equal(wasmGuarded("if (typeof WXWebAssembly === 'undefined') { WXWebAssembly.instantiate('a', {}); }"), false);
+  assert.equal(wasmGuarded("if (typeof WXWebAssembly !== 'function') { WXWebAssembly.instantiate('a', {}); }"), false);
+  assert.equal(wasmGuarded("if (typeof WXWebAssembly !== 'undefined') { WXWebAssembly.instantiate('a', {}); }"), true);
+  assert.equal(wasmGuarded("if (typeof WXWebAssembly === 'function') { WXWebAssembly.instantiate('a', {}); }"), true);
+});
+
+test('M215 R2 P2 bottom 锚定语义统一：bottom:16px 与 bottom:200px 均判 no-candidate，top 落区内仍为候选', () => {
+  const verdictOf = (decl) => evaluateCapsuleOverlap([{
+    path: 's.css', kind: 'css', text: `.hud-right { position: fixed; ${decl} }`,
+  }]).findings.find((f) => f.selector === '.hud-right')?.verdict;
+
+  assert.equal(verdictOf('bottom: 16px; right: 16px;'), 'no-candidate', '贴底 bottom:16px 不得误报为顶部胶囊候选');
+  assert.equal(verdictOf('bottom: 200px; right: 16px;'), 'no-candidate');
+  assert.equal(verdictOf('bottom: 0; right: 16px;'), 'no-candidate');
+  assert.equal(verdictOf('top: 8px; bottom: 16px; right: 16px;'), 'candidate-overlap', '同时声明 top 落区内时仍压入避让区');
+
+  const unpositioned = evaluateCapsuleOverlap([{
+    path: 's.css', kind: 'css',
+    text: '.hud { position: fixed; top: 0; right: 0; }\n.hud-right { bottom: 16px; right: 16px; }',
+  }]);
+  assert.equal(unpositioned.findings.find((f) => f.selector === '.hud-right')?.verdict, 'no-candidate');
+
+  const inline = evaluateCapsuleOverlap([{
+    path: 'index.html', kind: 'html',
+    text: "<div id='b' style='position: fixed; bottom: 16px; right: 16px;'></div>",
+  }]);
+  assert.equal(inline.findings.find((f) => f.selector.includes('inline style'))?.verdict, 'no-candidate');
+});
+
+test('M215 R2 P2 内联 style 属性边界：data-style / v-bind:style 不得当内联样式扫描，真实 style 仍命中', () => {
+  const html = [
+    '<div data-style="position:fixed;top:4px;right:4px"></div>',
+    '<div v-bind:style="position:fixed;top:4px;right:4px"></div>',
+    "<div style='position:fixed;top:4px;right:4px'></div>",
+  ].join('');
+  const result = evaluateCapsuleOverlap([{ path: 'index.html', kind: 'html', text: html }]);
+  const inlineFindings = result.findings.filter((f) => f.selector.includes('inline style'));
+  assert.equal(inlineFindings.length, 1, `仅真实 style 属性应产出内联 finding：${JSON.stringify(inlineFindings)}`);
+  assert.equal(inlineFindings[0].verdict, 'candidate-overlap');
+  assert.equal(inlineFindings[0].topRaw, '4px');
+  assert.equal(result.candidateCount, 1);
+
+  const negativeOnly = evaluateCapsuleOverlap([{
+    path: 'index.html', kind: 'html',
+    text: '<div data-style="position:fixed;top:4px;right:4px"></div>',
+  }]);
+  assert.equal(negativeOnly.findings.length, 0);
+  assert.equal(negativeOnly.candidateCount, 0);
 });

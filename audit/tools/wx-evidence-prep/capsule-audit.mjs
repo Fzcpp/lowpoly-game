@@ -11,7 +11,8 @@
 // - 判定方法：元素具名（含 hud-right / topbar / hud-tr 等右上语义类名/id）；
 //   position:absolute|fixed 且向下/向右声明超界（top>64px 或 right>110px）
 //   → no-candidate（负 top/负 right 更贴近视口顶缘/右缘，仍属避让区内而非区外）；
-//   显式 bottom>64px 且 top 未落区内的底部锚定元素也排除。两者均落入区内
+//   显式声明 bottom（数值 px）且 top 未落区内的底部锚定元素一律排除，与 bottom
+//   数值大小无关（bottom:16px 贴底与 bottom:200px 同样不属顶部避让区）。两者均落入区内
 //   → candidate；声明缺失（未声明 top 或 right）时位置静态不可确证，按 candidate
 //   上报；或元素为 HUD 容器子元素且容器贴右上角（top 与 right 同时 ≤ 阈值）——
 //   这类「语义命中」只报候选，不冒称像素级重叠。未显式定位且声明 right 超界的
@@ -157,6 +158,7 @@ export function parseCssRules(cssText) {
       while (i < n && (/\s/.test(text[i]) || text[i] === ';' || text[i] === '}')) i += 1;
       if (i >= n) break;
       let open = -1;
+      let skippedStatement = false;
       let quote = null;
       for (let j = i; j < n; j += 1) {
         const ch = text[j];
@@ -167,11 +169,11 @@ export function parseCssRules(cssText) {
         }
         if (ch === '"' || ch === "'") { quote = ch; continue; }
         if (ch === '{') { open = j; break; }
-        if (ch === ';') { i = j + 1; open = -1; break; }
+        if (ch === ';') { i = j + 1; open = -1; skippedStatement = true; break; }
       }
       if (open < 0) {
-        if (i <= 0) break;
-        continue;
+        if (skippedStatement) continue;
+        break;
       }
       const selectorRaw = text.slice(i, open).trim();
       const close = findBlockEnd(text, open);
@@ -269,9 +271,10 @@ export function findTopRightContainers(rules) {
 }
 
 // 判定区间：假定胶囊位于视口顶部 0..topMaxPx、右侧右缘回退 rightMaxPx 的矩形内。
-// topPx <= topMaxPx（含负值，负值更靠上仍在顶部区域，仅当 bottom 明确在阈值外才排除）；
-// rightPx <= rightMaxPx（含负值，负值更贴右缘仍在胶囊区）。top > topMaxPx 或 right > rightMaxPx
-// 才是硬拒绝方向；显式 bottom 且 bottomPx > 64 且无 top 在区内时按底部锚定排除。
+// topPx <= topMaxPx（含负值，负值更靠上仍在顶部区域）；rightPx <= rightMaxPx
+// （含负值，负值更贴右缘仍在胶囊区）。top > topMaxPx 或 right > rightMaxPx 才是
+// 硬拒绝方向；显式声明 bottom（数值 px）且 top 未落区内时按底部锚定排除，
+// 不论 bottom 数值是 16px 还是 200px（贴底元素不属顶部避让区）。
 function evaluateOverlapVerdict({ positioned, facts, topRaw, rightRaw }) {
   const topPx = facts.topPx;
   const rightPx = facts.rightPx;
@@ -287,8 +290,8 @@ function evaluateOverlapVerdict({ positioned, facts, topRaw, rightRaw }) {
   if (positioned) {
     if (topOut) return { verdict: 'no-candidate', reason: 'top-out', topIn, rightIn, topOut, rightOut };
     if (rightOut) return { verdict: 'no-candidate', reason: 'right-out', topIn, rightIn, topOut, rightOut };
-    // bottom 锚定在避让区下方且 top 未落入区内 → 非顶部重叠候选
-    if (!topIn && facts.bottomPx !== null && facts.bottomPx > topMax && facts.bottomRaw != null) {
+    // 底部锚定（声明 bottom 数值）且 top 未落入区内 → 非顶部重叠候选
+    if (!topIn && facts.bottomPx !== null && facts.bottomRaw != null) {
       return { verdict: 'no-candidate', reason: 'bottom-out', topIn, rightIn, topOut, rightOut };
     }
     if (topIn && rightIn) return { verdict: 'candidate-overlap', reason: 'both-in', topIn, rightIn, topOut, rightOut };
@@ -332,7 +335,7 @@ export function evaluateCapsuleOverlap(inputs) {
       basis = check.reason === 'top-out'
         ? `选择器 ${rule.selector} 带右上语义 token，但 top:${facts.topRaw} 超出假定避让区上界 ${CAPSULE_AVOIDANCE_ASSUMED.topMaxPx}px（top 硬拒绝门，与 right 侧对称）`
         : (check.reason === 'bottom-out'
-          ? `选择器 ${rule.selector} 带右上语义 token 但为底部锚定（bottom:${facts.bottomRaw} 超出顶部假定避让区 ${CAPSULE_AVOIDANCE_ASSUMED.topMaxPx}px 且 top 未落区内），排除右上角候选`
+          ? `选择器 ${rule.selector} 带右上语义 token 但为底部锚定（声明 bottom:${facts.bottomRaw} 且 top 未落顶部假定避让区 ${CAPSULE_AVOIDANCE_ASSUMED.topMaxPx}px 内），排除右上角候选`
           : `选择器 ${rule.selector} 带右上语义 token，但 right:${facts.rightRaw} 超出假定避让区右界 ${CAPSULE_AVOIDANCE_ASSUMED.rightMaxPx}px`);
     } else if (positioned) {
       verdict = 'candidate-overlap';
@@ -344,7 +347,7 @@ export function evaluateCapsuleOverlap(inputs) {
       const selectorTokens = [...selectorClassTokens(rule.selector), ...selectorIdTokens(rule.selector)];
       const hasHudAncestor = selectorTokens.some((tok) => TOPBAR_TOKENS.some((t) => tok.toLowerCase().includes(t)));
       const rightDeclared = facts.rightPx !== null;
-      const bottomOut = facts.bottomPx !== null && facts.bottomPx > CAPSULE_AVOIDANCE_ASSUMED.topMaxPx && !check.topIn;
+      const bottomOut = facts.bottomPx !== null && !check.topIn;
       const upgrade = !bottomOut && (hasContainer || (hasHudAncestor && rightDeclared && check.rightIn));
       verdict = upgrade ? 'candidate-overlap' : 'no-candidate';
       const padTokens = selectorTokens.join(' ');
@@ -386,7 +389,7 @@ export function evaluateCapsuleOverlap(inputs) {
     let inlineIndex = 0;
     while ((tagMatch = tagRe.exec(text)) !== null) {
       const tagText = tagMatch[0];
-      const styleAttr = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tagText);
+      const styleAttr = /(?:^|\s)style\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tagText);
       if (!styleAttr) continue;
       const styleText = styleAttr[1] ?? styleAttr[2] ?? styleAttr[3] ?? '';
       const declarations = expandInsetShorthand(parseDeclarationBlock(styleText));

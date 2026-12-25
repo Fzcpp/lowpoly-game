@@ -300,8 +300,17 @@ function lineSnippet(source, lineStarts, line) {
 // 内嵌守卫（wx?.api()、WXWebAssembly?.x）直接检查匹配点自身；
 // 前置 typeof 守卫要求：(a) 位于包含调用点的同一个未闭合花括号块（或函数/if 条件）内；
 // (b) typeof 检查的目标与调用的全局/属性一致（检查 wx.a 不能保护 wx.b）；
-// (c) 守卫与调用点之间没有语句终止分号或闭合花括号 `}`。
-const TYPEOF_GUARD_RE = /\btypeof\s+(wx|WXWebAssembly)(?:\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*[!=]==?\s*(undefined|function)\b/g;
+// (c) 守卫与调用点之间没有语句终止分号或闭合花括号 `}`；
+// (d) 比较方向必须是防护方向：`!==`/`!=` 比较 `undefined`（缺失才跳过），
+//     或 `===`/`==` 比较 `function`（存在才进入）；反向比较（`=== undefined`、
+//     `!== function`）不产生运行时保护，不得计为 guarded。
+const TYPEOF_GUARD_RE = /\btypeof\s+(wx|WXWebAssembly)(?:\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(!==|!=|===|==)\s*(undefined|function)\b/g;
+
+function isProtectiveTypeofComparison(operator, compared) {
+  if (operator === '!==' || operator === '!=') return compared === 'undefined';
+  if (operator === '===' || operator === '==') return compared === 'function';
+  return false;
+}
 
 // 在掩码文本基础上仅回填值恰为 'undefined' 或 'function' 的字符串字面量内容（引号仍留空格），
 // 使 typeof 守卫正则可识别字面量比较，而普通字符串/注释里的 `typeof wx...` 文本仍被掩码。
@@ -363,6 +372,7 @@ function findGuardContext(guardText, api, matchIndex, matchLength) {
     if (m.index >= matchIndex) break;
     const holder = m[1];
     const prop = m[2] || null;
+    if (!isProtectiveTypeofComparison(m[3], m[4])) continue;
 
     if (holder === 'WXWebAssembly' && api !== 'WXWebAssembly') continue;
     if (holder === 'wx' && api === 'WXWebAssembly') continue;
