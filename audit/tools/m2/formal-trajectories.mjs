@@ -44,7 +44,8 @@
 //         querySelector reads and remain the primary probe source);
 //       * evaluateFormalAssertions(gameId, runResult) to turn per-step
 //         snapshots/probes + readbacks + travel measurements into a fail-closed
-//         assertion verdict.
+//         assertion verdict; every declared step must appear exactly once with
+//         ok !== false (missing/duplicate/failed steps fail closed in errors).
 //   - The clash deck scroll segments (§7.2 CDP touch 60Hz sine and JS 64-point
 //     half-sine scrollTop=30+1070*sin(pi*s/63), travel 2139.3348494817474px)
 //     cannot be expressed in the existing step action set, so they are
@@ -94,9 +95,10 @@
 //     - site/ui/menu.js: BH.CHARS 4 (p1-row .char-card), BH.LEVELS 18
 //       (#map-grid .map-card), mode-seg 3 buttons, diff-seg 4 buttons;
 //       #adv-toggle toggles #adv-panel.hidden + aria-expanded.
-//     - site/ui/hud.js: BH.hotkeys / bh:stop detach hides #pause, #results,
-//       clears slots; pause/resume via Game events; quit opens BH.confirm
-//       (#m-confirm).
+//     - site/ui/hud.js: BH.hotkeys; detach() hides #pause/#results and clears
+//       toasts/pops/banner/vignette (it does not touch el.slots; attach()
+//       resets slots and el.slots.innerHTML); pause/resume via Game events;
+//       quit opens BH.confirm (#m-confirm).
 //     - src/demo/gameDemo.ts: GAME_ASPECT = 4/3; layout() letterboxes the
 //       stage: w=390, h=292.5, x=0, y=275.75 at 390x844 -> canvas backing
 //       390x292 + style 390px x 292.5px; `in-game` class added only after
@@ -253,6 +255,10 @@ function isNonNegativeInteger(value) {
   return isFiniteNumber(value) && Number.isInteger(value) && value >= 0;
 }
 
+function isUint32(value) {
+  return isFiniteNumber(value) && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
@@ -378,19 +384,48 @@ export function readSeedReadbackInPage() {
   }
 }
 
+function validateExpectedSeedReadback(expected) {
+  if (!isPlainObject(expected)) return ['expected must be a plain object'];
+  const problems = [];
+  const seed = own(expected, 'seed');
+  const seedOk = isUint32(seed);
+  if (!seedOk) problems.push(`expected.seed must be a uint32 integer (got ${String(seed)})`);
+  if (own(expected, 'algorithm') !== M2_FORMAL_SEED_ALGORITHM) {
+    problems.push(`expected.algorithm must equal ${M2_FORMAL_SEED_ALGORITHM} (got ${String(own(expected, 'algorithm'))})`);
+  }
+  if (own(expected, 'expectedStateAtBoot') !== seed) {
+    problems.push(`expected.expectedStateAtBoot must equal expected.seed (got ${String(own(expected, 'expectedStateAtBoot'))})`);
+  }
+  if (seedOk) {
+    const expectedBootPeek = lcgNext(seed) / 4294967296;
+    if (own(expected, 'bootFirstPeek') !== expectedBootPeek) {
+      problems.push(`expected.bootFirstPeek must equal lcgNext(expected.seed)/4294967296 (got ${String(own(expected, 'bootFirstPeek'))})`);
+    }
+  }
+  return problems;
+}
+
 /**
  * Fail-closed verifier for the seed readback object. Verifies the seed, the
  * LCG algorithm tag, that Math.random is still the seeded function, that the
  * boot peek matches lcgNext(seed)/2^32, and that the live state/peekNext/draws
- * are internally consistent.
+ * are internally consistent. `expected` falls back to the M2 formal seed only
+ * when omitted (`undefined`); any other malformed expected spec returns
+ * `{ ok:false, problems }` instead of falling back or throwing.
  * @param {unknown} actual
  * @param {{ seed: number, algorithm: string, bootFirstPeek: number, expectedStateAtBoot: number }|undefined} [expected]
  * @returns {{ ok: boolean, problems: string[] }}
  */
-export function verifySeedReadback(actual, expected = expectedSeedReadback(M2_FORMAL_SEED)) {
+export function verifySeedReadback(actual, expected) {
   const problems = [];
+  if (expected !== undefined) {
+    const expectedProblems = validateExpectedSeedReadback(expected);
+    if (expectedProblems.length > 0) {
+      return { ok: false, problems: expectedProblems.map((p) => `malformed expected seed readback spec: ${p}`) };
+    }
+  }
   if (!isPlainObject(actual)) return { ok: false, problems: ['seed readback missing or not a plain object'] };
-  const exp = isPlainObject(expected) ? expected : expectedSeedReadback(M2_FORMAL_SEED);
+  const exp = expected === undefined ? expectedSeedReadback(M2_FORMAL_SEED) : expected;
   if (own(actual, 'seed') !== exp.seed) problems.push(`seed=${String(own(actual, 'seed'))} != ${exp.seed}`);
   if (own(actual, 'algorithm') !== exp.algorithm) problems.push(`algorithm=${String(own(actual, 'algorithm'))} != ${exp.algorithm}`);
   if (own(actual, 'installed') !== true) problems.push('installed must be true');
@@ -401,7 +436,7 @@ export function verifySeedReadback(actual, expected = expectedSeedReadback(M2_FO
     problems.push(`bootFirstPeek=${String(boot)} != ${exp.bootFirstPeek}`);
   }
   const state = own(actual, 'state');
-  const stateOk = isFiniteNumber(state) && Number.isInteger(state) && state >= 0 && state <= 0xffffffff;
+  const stateOk = isUint32(state);
   if (!stateOk) problems.push(`state=${String(state)} must be a uint32 integer`);
   const draws = own(actual, 'draws');
   if (!isNonNegativeInteger(draws)) problems.push(`draws=${String(draws)} must be a non-negative integer`);
@@ -1762,9 +1797,9 @@ const BOXHEAD_ASSERTIONS = [
     requiresReadback: true,
     evidence: [
       'docs/06 §7.2 boxhead-menu-and-hud：返回菜单后无残留战斗 HUD（onlyAdapted 检查）',
-      'games/boxhead/site/ui/core.js:546-552 bh:stop -> root.classList.remove(\'in-game\') + BH.screen.show(\'title\')；hud.js:361-375 detach 清空 pause/results/slots',
+      'games/boxhead/site/ui/core.js:547-550 bh:stop -> root.classList.remove(\'in-game\') + BH.screen.show(\'title\')；hud.js:361-376 detach 隐藏 pause/results 并清空 toasts/pops/banner/vignette（不触碰 el.slots；slots/el.slots.innerHTML 只在 attach() 385-386 重置）',
       'games/boxhead/site/ui/game.css:261 html.in-game #menu{display:none}；:644 html.in-game .hud{display:block}；:58 [hidden]{display:none!important}',
-      'M310 raw trace native boxhead confirm-quit/title-again: inGame=false, hudVisible=false, boxTitleActive=true, pauseVisible=false, boxConfirm=false；hud.js detach 不清 el.slots（#h-slots 仍留 10 个 .slot 节点，但 #hud display:none 且 in-game 已移除），故 quit-clean 以 in-game/hudVisible/display:none 为准',
+      'M310 raw trace native boxhead confirm-quit/title-again: inGame=false, hudVisible=false, boxTitleActive=true, pauseVisible=false, boxConfirm=false；hud.js:361-376 detach 不清 el.slots（#h-slots 仍留 10 个 .slot 节点，attach() 385-386 才重置；但 #hud display:none 且 in-game 已移除），故 quit-clean 以 in-game/hudVisible/display:none 为准',
     ],
   },
 ];
@@ -2418,8 +2453,9 @@ export function validateFormalTrajectory(trajectory) {
       || segmentStepOrder.some((n, i) => n !== stepOrder[i]))) {
       push('segments', 'segment-steps-mismatch', 'segment stepNames must cover exactly all steps in declared order');
     }
-    for (let i = 0; i < steps.length; i += 1) {
-      const s = steps[i];
+    const stepList = Array.isArray(steps) ? steps : [];
+    for (let i = 0; i < stepList.length; i += 1) {
+      const s = stepList[i];
       if (!isPlainObject(s)) continue;
       const segId = own(s, 'segment');
       if (isNonEmptyString(segId) && !segmentMap.has(segId)) {
@@ -2655,6 +2691,7 @@ export function getRunnerCompatibility(gameId) {
     extendedSegments,
     notes: [
       '现有 M310 remote-worker 与 M343 opt-in-arm 直接执行全部 steps（动作集一致：waitMs/click/hover/pressKey/mouseMove/waitFor），但不会评估 assertions/seed readback/dom readback；runner 需在每步后采集 readback 并调用 evaluateFormalAssertions(gameId, runResult)。',
+      'evaluateFormalAssertions 步骤覆盖 fail-closed：runResult.steps 必须把每个声明的轨迹步骤各记录一次且 ok!==false（缺失/重复/ok:false 进入 errors 并使 ok=false），包括没有被断言直接引用的 hover 轨迹与准备步骤。',
       'seed 必须在页加载前以 seedInitScriptSource(M2_FORMAL_SEED) 通过 addInitScript 注入（双臂对称），首步后调用 readSeedReadbackInPage() 并通过 verifySeedReadback() 核对回读。',
       '直接 DOM readback 是必需的：M310 snapshot.mjs 默认 maxChildren=24，body 子节点 clash 43 / boxhead 52，截断树不含 #screen-battle/#pause-modal/#m-help/#m-settings/#m-scores/#m-confirm；boxhead hasModal 的 sheet 尺寸与 4:3 canvas 几何只能由 collectFormalDomReadbackInPage 提供。',
       'clash deck-scroll-touch / deck-scroll-js 为 extended-driver 段（现有 worker 无 touch/scroll 动作），按 travelAssertions + scrollPlans 由扩展驱动执行并交 evaluateTravelAssertion 判定；未执行时不得视为通过。',
@@ -2704,6 +2741,12 @@ export function toFormalConsumerAdapter(gameId) {
 //     pageErrors?: [],                           // required: empty array
 //     pageErrorsBySegment?: { [segmentId]: [] },
 //   }
+// Step coverage is fail-closed: every declared trajectory step must appear
+// exactly once in steps and must not be marked ok=false. Violations (missing,
+// duplicate or failed declared steps, malformed step entries) are reported in
+// `errors` and force ok:false, which also witnesses declared steps that no
+// assertion references directly (e.g. boxhead's 6-point hover track and
+// clash hover-card).
 // ---------------------------------------------------------------------------
 
 function findStepRecord(stepMap, duplicateSet, name) {
@@ -2746,8 +2789,8 @@ function evaluateReadbackChecks(checks, readback, problems) {
 
 /**
  * Evaluate all declared formal assertions (including travel assertions) for a
- * game against a run result. Unknown game throws; malformed run results fail
- * closed (ok:false, never throws).
+ * game against a run result. Unknown game throws; malformed run results and
+ * missing/duplicate/failed declared steps fail closed (ok:false, never throws).
  * @param {string} gameId
  * @param {unknown} runResult
  * @returns {object}
@@ -2769,12 +2812,34 @@ export function evaluateFormalAssertions(gameId, runResult) {
   const stepMap = new Map();
   const duplicateSet = new Set();
   if (steps) {
-    for (const s of steps) {
-      if (!isPlainObject(s)) continue;
+    const stepCounts = new Map();
+    for (let i = 0; i < steps.length; i += 1) {
+      const s = steps[i];
+      if (!isPlainObject(s)) {
+        structuralErrors.push(`runResult.steps[${i}] must be a plain object with a string name`);
+        continue;
+      }
       const name = own(s, 'name');
-      if (!isNonEmptyString(name)) continue;
+      if (!isNonEmptyString(name)) {
+        structuralErrors.push(`runResult.steps[${i}].name must be a non-empty string`);
+        continue;
+      }
       if (stepMap.has(name)) duplicateSet.add(name);
       else stepMap.set(name, s);
+      stepCounts.set(name, (stepCounts.get(name) || 0) + 1);
+    }
+    for (const [name, count] of stepCounts) {
+      if (count > 1) {
+        structuralErrors.push(`duplicate step result ${name} in runResult.steps (${count} entries; expected exactly one)`);
+      }
+    }
+    for (const declared of traj.steps) {
+      const count = stepCounts.get(declared.name) || 0;
+      if (count === 0) {
+        structuralErrors.push(`missing step result ${declared.name} (declared trajectory step was not executed)`);
+      } else if (own(stepMap.get(declared.name), 'ok') === false) {
+        structuralErrors.push(`step ${declared.name} failed (ok=false)`);
+      }
     }
   }
 

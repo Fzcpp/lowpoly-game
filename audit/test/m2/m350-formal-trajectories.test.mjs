@@ -669,6 +669,40 @@ test('M350: seed readback verification fails closed on wrong seed, overwritten M
   assert.equal(vm.runInContext(`(${String(readSeedReadbackInPage)})()`, bad), null);
 });
 
+test('M350: verifySeedReadback validates expected shape, defaults only on undefined, and never throws', () => {
+  const good = hostSeedReadback();
+  const seed = M2_FORMAL_SEED;
+  const advanced = { ...good, draws: 2, state: lcgNext(lcgNext(seed)) };
+  advanced.peekNext = lcgNext(advanced.state) / 4294967296;
+  assert.equal(verifySeedReadback(advanced).ok, true);
+  assert.equal(verifySeedReadback(advanced, undefined).ok, true, 'undefined expected falls back to the default seed spec');
+  assert.equal(verifySeedReadback(advanced, expectedSeedReadback(seed)).ok, true);
+  // malformed expected specs fail closed with { ok:false, problems } and never throw
+  const valid = expectedSeedReadback(seed);
+  for (const [label, badExpected] of [
+    ['{}', {}],
+    ['{seed}', { seed }],
+    ['null', null],
+    ["'x'", 'x'],
+    ['42', 42],
+    ['[]', []],
+    ['wrong algorithm', { ...valid, algorithm: 'mulberry32' }],
+    ['wrong bootFirstPeek', { ...valid, bootFirstPeek: 0.5 }],
+    ['wrong expectedStateAtBoot', { ...valid, expectedStateAtBoot: 1 }],
+    ['negative seed', { ...valid, seed: -1, expectedStateAtBoot: -1 }],
+    ['string seed', { ...valid, seed: String(seed), expectedStateAtBoot: String(seed) }],
+    ['NaN bootFirstPeek', { ...valid, bootFirstPeek: NaN }],
+  ]) {
+    let res;
+    assert.doesNotThrow(() => { res = verifySeedReadback(advanced, badExpected); }, `expected=${label} must not throw`);
+    assert.equal(res.ok, false, `expected=${label} must fail closed`);
+    assert.ok(Array.isArray(res.problems) && res.problems.length > 0, `expected=${label} must report problems`);
+    assert.ok(res.problems.every((p) => p.includes('malformed expected seed readback spec')), `expected=${label}: ${JSON.stringify(res.problems)}`);
+  }
+  // malformed expected is rejected even when actual is also malformed (no throw)
+  assert.equal(verifySeedReadback(null, {}).ok, false);
+});
+
 test('M350: seed script / LCG input validation and seed fallback mirror page-hooks semantics', () => {
   assert.throws(() => seedInitScriptSource('not-a-number'), RangeError);
   assert.throws(() => seedInitScriptSource(NaN), RangeError);
@@ -961,6 +995,7 @@ test('M350: runner compatibility and adapter expose seed script, readback helper
     assert.equal(compat.requiresSeedReadbackEvaluation, true);
     assert.ok(compat.notes.length >= 4);
     assert.ok(compat.notes.some((n) => n.includes('evaluateFormalAssertions')));
+    assert.ok(compat.notes.some((n) => n.includes('每个声明的轨迹步骤各记录一次')));
     assert.ok(compat.notes.some((n) => n.includes('maxChildren=24')));
     assert.equal(Object.isFrozen(compat), true);
     const adapter = toFormalConsumerAdapter(id);
@@ -1027,6 +1062,27 @@ test('M350: validateFormalTrajectory rejects malformed top-level values and thro
   const res = validateFormalTrajectory(nullProto);
   assert.equal(res.ok, false);
   assert.ok(res.errors.length > 0);
+});
+
+test('M350: validateFormalTrajectory returns structured errors (never throws) for null/missing/non-array steps', () => {
+  for (const gameId of M2_FORMAL_PREFERRED_GAMES) {
+    for (const [label, stepsValue] of [['null', null], ['missing', undefined], ['string', 'steps'], ['number', 42], ['object', {}]]) {
+      const copy = clone(getFormalTrajectory(gameId));
+      if (stepsValue === undefined) delete copy.steps; else copy.steps = stepsValue;
+      let res;
+      assert.doesNotThrow(() => { res = validateFormalTrajectory(copy); }, `${gameId} steps=${label} must not throw`);
+      assert.equal(res.ok, false, `${gameId} steps=${label} must fail closed`);
+      assert.equal(res.gameId, gameId);
+      assert.ok(Array.isArray(res.errors) && res.errors.length > 0);
+      assert.ok(res.errors.some((e) => e.path === 'steps' && e.code === 'empty-steps'),
+        `${gameId} steps=${label}: ${JSON.stringify(res.errors.map((e) => e.code))}`);
+      for (const e of res.errors) {
+        assert.equal(typeof e.path, 'string');
+        assert.equal(typeof e.code, 'string');
+        assert.equal(typeof e.message, 'string');
+      }
+    }
+  }
 });
 
 test('M350: validateFormalTrajectory mutation teeth — schema/id/viewport/seed/action/step/segment/threshold mutants rejected', () => {
@@ -1327,6 +1383,71 @@ test('M350: malformed runResult fails closed (null/array/missing steps/missing p
   assert.ok(res.assertions.find((a) => a.id === 'cr-deck-min-cards').problems.some((p) => p.includes('duplicate step')));
 });
 
+test('M350: evaluateFormalAssertions witnesses every declared step (exactly once, ok!==false) including unreferenced hover track', () => {
+  for (const [id, makeFixture] of [['clash-royale', clashPassingRunResult], ['boxhead', boxheadPassingRunResult]]) {
+    const traj = getFormalTrajectory(id);
+    const referenced = new Set(traj.assertions.filter((a) => typeof a.step === 'string').map((a) => a.step));
+    const unreferenced = traj.steps.map((s) => s.name).filter((n) => !referenced.has(n));
+    assert.ok(unreferenced.length > 0, `${id} fixture must exercise unreferenced steps`);
+    // baseline fixture: all declared steps present exactly once with ok=true passes
+    const base = evaluateFormalAssertions(id, makeFixture());
+    assert.equal(base.ok, true, `${id} baseline: ${JSON.stringify(base.errors)}`);
+    assert.deepEqual(base.errors, []);
+    // each unreferenced step is individually witnessed: omitting it fails closed
+    for (const name of unreferenced) {
+      const run = makeFixture();
+      run.steps = run.steps.filter((s) => s.name !== name);
+      const res = evaluateFormalAssertions(id, run);
+      assert.equal(res.ok, false, `${id}: omitting unreferenced step ${name} must fail closed`);
+      assert.ok(res.errors.some((e) => e.includes('missing step result') && e.includes(name)), `${id}/${name}: ${JSON.stringify(res.errors)}`);
+    }
+    // ok=false on an unreferenced step fails closed
+    for (const name of unreferenced.slice(0, 3)) {
+      const run = makeFixture();
+      stepRecord(run, name).ok = false;
+      const res = evaluateFormalAssertions(id, run);
+      assert.equal(res.ok, false, `${id}: ${name} ok=false must fail closed`);
+      assert.ok(res.errors.some((e) => e.includes(`step ${name} failed (ok=false)`)), `${id}/${name}: ${JSON.stringify(res.errors)}`);
+    }
+    // duplicate unreferenced step fails closed ("exactly once")
+    {
+      const run = makeFixture();
+      run.steps.push(clone(stepRecord(run, unreferenced[0])));
+      const res = evaluateFormalAssertions(id, run);
+      assert.equal(res.ok, false, `${id}: duplicate ${unreferenced[0]} must fail closed`);
+      assert.ok(res.errors.some((e) => e.includes('duplicate step result') && e.includes(unreferenced[0])));
+    }
+    // ok omitted (undefined) is tolerated (ok !== false): only an explicit false fails
+    {
+      const run = makeFixture();
+      delete stepRecord(run, unreferenced[0]).ok;
+      const res = evaluateFormalAssertions(id, run);
+      assert.equal(res.ok, true, `${id}: ok!==false must still pass: ${JSON.stringify(res.errors)}`);
+    }
+    // malformed step entries fail closed
+    {
+      const run = makeFixture();
+      run.steps.push(null);
+      const res = evaluateFormalAssertions(id, run);
+      assert.equal(res.ok, false);
+      assert.ok(res.errors.some((e) => e.includes('must be a plain object with a string name')));
+    }
+  }
+  // boxhead 6-point hover track: the full 11-step hover/wait set is witnessed
+  const hoverNames = ['hover-help-1', 'hover-wait-1', 'hover-help-2', 'hover-wait-2', 'hover-help-3', 'hover-wait-3', 'hover-help-4', 'hover-wait-4', 'hover-help-5', 'hover-wait-5', 'hover-help-6'];
+  const runHover = boxheadPassingRunResult();
+  runHover.steps = runHover.steps.filter((s) => !hoverNames.includes(s.name));
+  const resHover = evaluateFormalAssertions('boxhead', runHover);
+  assert.equal(resHover.ok, false);
+  for (const name of hoverNames) assert.ok(resHover.errors.some((e) => e.includes(name)), `missing hover step ${name} must be reported`);
+  // clash hover-card is witnessed too
+  const runClashHover = clashPassingRunResult();
+  runClashHover.steps = runClashHover.steps.filter((s) => s.name !== 'hover-card');
+  const resClashHover = evaluateFormalAssertions('clash-royale', runClashHover);
+  assert.equal(resClashHover.ok, false);
+  assert.ok(resClashHover.errors.some((e) => e.includes('hover-card')));
+});
+
 test('M350: assertion mutation teeth — deck cards, battle/HUD state, pause cycle and clean quit regress', () => {
   const mutateClash = (fn) => {
     const run = clashPassingRunResult();
@@ -1582,33 +1703,123 @@ test('M350: selectors and assertion facts match shipped game HTML/source (skips 
   const keyWeapons = bhGame.match(/const KEY_WEAPONS[^=]*=\s*(\[[^\]]+\])/);
   assert.ok(keyWeapons, 'KEY_WEAPONS declaration');
   assert.equal(vm.runInNewContext(keyWeapons[1]).length, 10, 'KEY_WEAPONS -> 10 #h-slots .slot');
-  // Every formal step selector/expect must be grounded in the shipped game source/HTML
-  for (const s of getFormalSteps('clash-royale')) {
-    for (const sel of [s.selector, s.expect].filter(Boolean)) {
-      if (sel === '#screen-title') assert.ok(clashHtml.includes('id="screen-title"'));
-      if (sel === '#card-collection > [data-card-id]') assert.ok(clashMain.includes('cardCollection.appendChild(el)') && clashHtml.includes('id="card-collection"'));
-      if (sel === '#card-filters button[data-filter="spell"]' || sel === '#card-filters button[data-filter="all"]') {
-        assert.ok(clashHtml.includes(`data-filter="${sel.includes('spell') ? 'spell' : 'all'}"`));
-      }
-      if (sel === '#main-menu [data-action="deck"]' || sel === '#main-menu [data-action="play"]') {
-        assert.ok(clashHtml.includes(`data-action="${sel.includes('deck') ? 'deck' : 'play'}"`));
-      }
-      if (sel === '#hand > .card') assert.ok(/btn\.className = `card rarity-/.test(clashMain) && clashHtml.includes('id="hand"'));
-      if (sel === '#screen-deck [data-back="title"]') assert.ok(clashHtml.includes('data-back="title"'));
-      if (sel === '#start-battle' || sel === '#quit-battle-btn') assert.ok(clashHtml.includes(`id="${sel.slice(1)}"`));
+  // Every formal step selector/expect must be grounded in the shipped game
+  // source/HTML. Per-game explicit allowlists are compared by set equality, so
+  // any new, renamed or typo'd selector fails closed; each selector's id /
+  // attribute / class fragments are then checked against the original source.
+  const bounded = (html, startMarker, endMarker, label) => {
+    const start = html.indexOf(startMarker);
+    assert.ok(start >= 0, `${label}: missing ${startMarker}`);
+    const end = html.indexOf(endMarker, start + startMarker.length);
+    assert.ok(end > start, `${label}: missing ${endMarker} after ${startMarker}`);
+    return html.slice(start, end);
+  };
+  const clashGrounding = {
+    '#main-menu [data-action="deck"]': () => {
+      const nav = bounded(clashHtml, 'id="main-menu"', '</nav>', '#main-menu');
+      assert.ok(nav.includes('data-action="deck"'), '#main-menu [data-action="deck"] button in game.html');
+    },
+    '#main-menu [data-action="play"]': () => {
+      const nav = bounded(clashHtml, 'id="main-menu"', '</nav>', '#main-menu');
+      assert.ok(nav.includes('data-action="play"'), '#main-menu [data-action="play"] button in game.html');
+    },
+    '#card-collection > [data-card-id]': () => {
+      assert.ok(clashHtml.includes('id="card-collection"'), '#card-collection in clash game.html');
+      assert.ok(clashMain.includes('cardCollection.appendChild(el)'), 'collection cards appended into #card-collection');
+      assert.ok(clashMain.includes('el.dataset.cardId = card.id'), 'collection cards carry data-card-id');
+    },
+    '#card-filters button[data-filter="spell"]': () => {
+      const tabs = bounded(clashHtml, 'id="card-filters"', '</div>', '#card-filters');
+      assert.ok(tabs.includes('<button data-filter="spell"'), '#card-filters has a spell filter button');
+    },
+    '#card-filters button[data-filter="all"]': () => {
+      const tabs = bounded(clashHtml, 'id="card-filters"', '</div>', '#card-filters');
+      assert.ok(tabs.includes('<button data-filter="all"'), '#card-filters has an all filter button');
+    },
+    '#screen-deck [data-back="title"]': () => {
+      const deck = bounded(clashHtml, 'id="screen-deck"', '</section>', '#screen-deck');
+      assert.ok(deck.includes('data-back="title"'), '#screen-deck has a [data-back="title"] back button');
+    },
+    '#screen-title': () => assert.ok(clashHtml.includes('id="screen-title"'), '#screen-title in clash game.html'),
+    '#start-battle': () => assert.ok(clashHtml.includes('id="start-battle"'), '#start-battle in clash game.html'),
+    '#hand > .card': () => {
+      assert.ok(clashHtml.includes('id="hand"'), '#hand in clash game.html');
+      assert.ok(/btn\.className = `card rarity-/.test(clashMain), 'hand cards use class "card"');
+    },
+    '#quit-battle-btn': () => assert.ok(clashHtml.includes('id="quit-battle-btn"'), '#quit-battle-btn in clash game.html'),
+  };
+  const bhModalBlock = (id) => {
+    const start = bhHtml.indexOf(`<div class="modal" id="${id}"`);
+    assert.ok(start >= 0, `boxhead game.html must declare modal ${id}`);
+    const next = bhHtml.indexOf('<div class="modal"', start + 1);
+    return bhHtml.slice(start, next === -1 ? bhHtml.length : next);
+  };
+  const bhSheet = (id) => {
+    const block = bhModalBlock(id);
+    const sheet = new RegExp(`^<div class="modal" id="${id}"[^>]*>\\s*<div class="sheet(?:\\s[^"]*)?">`);
+    assert.ok(sheet.test(block), `#${id} must contain a direct .sheet container`);
+    return block;
+  };
+  const bhCloseButton = (id) => {
+    const block = bhModalBlock(id);
+    assert.ok(/<button[^>]*\sdata-close(\s|>)/.test(block), `#${id} contains a [data-close] button`);
+  };
+  const bhMenuAction = (act) => {
+    const nav = bounded(bhHtml, 'id="main-menu"', '</nav>', '#main-menu');
+    assert.ok(nav.includes(`data-act="${act}"`), `#main-menu [data-act="${act}"] button in game.html`);
+  };
+  const bhPauseBlock = () => bounded(bhHtml, 'class="overlay" id="pause"', 'id="results"', '#pause');
+  const boxheadGrounding = {
+    '#stage[width="390"]': () => {
+      assert.ok(bhDemo.includes("renderer.domElement.id = 'stage'"), '#stage canvas is created by gameDemo');
+      assert.ok(bhDemo.includes('renderer.setSize(v.w, v.h)'), 'letterboxed stage size');
+      assert.ok(bhDemo.includes('GAME_ASPECT = 4 / 3'), '4:3 stage aspect');
+      assert.equal(M2_VIEWPORT.width, 390, 'letterboxed stage width equals viewport width');
+      assert.equal(M2_VIEWPORT.height, 844, 'viewport height');
+    },
+    '#main-menu [data-act="help"]': () => bhMenuAction('help'),
+    '#m-help .sheet': () => { bhSheet('m-help'); },
+    '#m-help [data-close]': () => bhCloseButton('m-help'),
+    '#main-menu [data-act="settings"]': () => bhMenuAction('settings'),
+    '#set-tabs button[data-tab="game"]': () => {
+      const tabs = bounded(bhHtml, 'id="set-tabs"', '</div>', '#set-tabs');
+      assert.ok(tabs.includes('<button data-tab="game"'), '#set-tabs has a game tab button');
+    },
+    '#m-settings [data-close]': () => bhCloseButton('m-settings'),
+    '#main-menu [data-act="scores"]': () => bhMenuAction('scores'),
+    '#m-scores [data-close]': () => bhCloseButton('m-scores'),
+    '#main-menu [data-act="play"]': () => bhMenuAction('play'),
+    '#start-btn': () => assert.ok(bhHtml.includes('id="start-btn"'), '#start-btn in boxhead game.html'),
+    '#adv-toggle': () => assert.ok(bhHtml.includes('id="adv-toggle"'), '#adv-toggle in boxhead game.html'),
+    '#hud': () => assert.ok(bhHtml.includes('id="hud"'), '#hud in boxhead game.html'),
+    '#pause [data-act="resume"]': () => {
+      assert.ok(/<button[^>]*\sdata-act="resume"/.test(bhPauseBlock()), '#pause has a [data-act="resume"] button');
+    },
+    '#pause': () => assert.ok(bhHtml.includes('id="pause"'), '#pause in boxhead game.html'),
+    '#pause [data-act="quit"]': () => {
+      assert.ok(/<button[^>]*\sdata-act="quit"/.test(bhPauseBlock()), '#pause has a [data-act="quit"] button');
+    },
+    '#m-confirm .sheet': () => { bhSheet('m-confirm'); },
+    '#confirm-ok': () => {
+      const block = bhModalBlock('m-confirm');
+      assert.ok(block.includes('id="confirm-ok"'), '#m-confirm contains #confirm-ok');
+    },
+    '#scr-title': () => assert.ok(bhHtml.includes('id="scr-title"'), '#scr-title in boxhead game.html'),
+  };
+  const collectStepSelectors = (steps) => {
+    const out = new Set();
+    for (const s of steps) {
+      if (s.selector) out.add(s.selector);
+      if (s.expect) out.add(s.expect);
     }
-  }
-  const bhSources = bhHtml + '\n' + bhCore + '\n' + bhMenu + '\n' + bhHud + '\n' + bhDemo + '\n' + bhGame;
-  for (const s of getFormalSteps('boxhead')) {
-    const sel = s.selector || s.expect;
-    if (!sel) continue;
-    if (sel === '#stage[width="390"]') {
-      assert.ok(bhDemo.includes("renderer.domElement.id = 'stage'"));
-      assert.ok(bhDemo.includes('renderer.setSize(v.w, v.h)'));
-    } else if (sel.startsWith('#')) {
-      const id = sel.slice(1).split(/[\s.[]/)[0];
-      assert.ok(bhSources.includes(`id="${id}"`), `boxhead selector ${sel} must reference an id present in shipped source/HTML (${id})`);
-    }
-    if (sel.startsWith('html.in-game')) assert.ok(bhDemo.includes("root.classList.add('in-game')") && bhDemo.includes("root.classList.remove('loading')"));
-  }
+    return out;
+  };
+  const clashObserved = collectStepSelectors(getFormalSteps('clash-royale'));
+  assert.deepEqual([...clashObserved].sort(), Object.keys(clashGrounding).sort(),
+    'clash step selectors/expects must equal the pinned grounded allowlist (add grounding for any new selector)');
+  for (const ground of Object.values(clashGrounding)) ground();
+  const boxheadObserved = collectStepSelectors(getFormalSteps('boxhead'));
+  assert.deepEqual([...boxheadObserved].sort(), Object.keys(boxheadGrounding).sort(),
+    'boxhead step selectors/expects must equal the pinned grounded allowlist (add grounding for any new selector)');
+  for (const ground of Object.values(boxheadGrounding)) ground();
 });
