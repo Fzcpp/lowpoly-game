@@ -19,6 +19,7 @@ import {
 } from './gl-counter-init.mjs';
 import {
   evaluateGlGates,
+  validateCounterFrame,
   GL_GATE_THRESHOLDS,
   REQUIRED_COUNTER_FIELDS,
 } from './gl-gate-evaluator.mjs';
@@ -45,6 +46,22 @@ export const GL_WRAPPER_WINDOW_FLAG_KEYS = Object.freeze([
   'wrapperLosslessPass',
 ]);
 
+// Every boolean check emitted by gl-counter-init wrapSelfCheck() must be literally true.
+export const WRAPPER_SELF_CHECK_REQUIRED_CHECKS = Object.freeze([
+  'contextWrapperInstalled',
+  'wrapperInstallOk',
+  'noProxyUsed',
+  'instanceofWebGL2',
+  'constructorIntact',
+  'prototypeChainIntact',
+  'drawMethodIsWrapped',
+  'allCounterIdentitiesHold',
+  'scopeExceptionSafe',
+  'selfCheckLeftCountersUnchanged',
+  'uiPassDepthBalanced',
+  'uiPassDepthZero',
+]);
+
 export const GL_BASELINE_REPORT_FIELD_CONTRACT = Object.freeze([
   'schemaVersion',
   'gate',
@@ -56,8 +73,11 @@ export const GL_BASELINE_REPORT_FIELD_CONTRACT = Object.freeze([
   'chromeLockHeld',
   'formalWindow',
   'wrapperLosslessPass',
+  'wrapperSelfCheckPass',
+  'wrapperSelfCheck',
   'losslessGate',
   'overheadGate',
+  'overheadGateSource',
   'glGate',
   'fullM1FourScenarioCertificate',
   'formalM1GlGateRunOnRealGames',
@@ -322,6 +342,40 @@ function losslessInvalid(reasons, partial = {}) {
 }
 
 /**
+ * Strict shape validator for an evaluateWrapperLosslessGate(...) result used as passthrough evidence
+ * by other gates. A bare `{gate, gateStatus:'pass', pass:true}` claim is not evidence: all positive
+ * evidence fields must be present, carry the frozen docs/06 §5.4 requirements, and meet the thresholds.
+ */
+export function isStrictLosslessGatePass(gate) {
+  if (!isPlainObject(gate)) return false;
+  if (gate.gate !== 'wrapper-lossless') return false;
+  if (gate.gateStatus !== 'pass' || gate.pass !== true || gate.wrapperLosslessPass !== true) return false;
+  const req = gate.requirements;
+  if (!isPlainObject(req)
+    || req.deltaGt4PixelsMax !== LOSS.deltaGt4PixelsMax
+    || req.maxDeltaMax !== LOSS.maxDeltaMax
+    || req.maxBoxDeltaPx !== LOSS.maxBoxDeltaPx
+    || req.maxPageErrors !== LOSS.maxPageErrors
+    || req.requireTrajectoryEndStateMatch !== LOSS.requireTrajectoryEndStateMatch) return false;
+  if (!isPlainObject(gate.pixels) || gate.pixels.pass !== true) return false;
+  if (gate.pixels.deltaGt4Pixels !== LOSS.deltaGt4PixelsMax) return false;
+  if (!isNonNegativeFiniteNumber(gate.pixels.maxDelta) || gate.pixels.maxDelta > LOSS.maxDeltaMax) return false;
+  if (!isPlainObject(gate.boxes) || gate.boxes.valid !== true || gate.boxes.pass !== true) return false;
+  if (!isNonNegativeFiniteNumber(gate.boxes.maxBoxDelta) || gate.boxes.maxBoxDelta > LOSS.maxBoxDeltaPx) return false;
+  if (!isPlainObject(gate.pageErrors) || gate.pageErrors.pass !== true) return false;
+  if (!Array.isArray(gate.pageErrors.off) || gate.pageErrors.off.length > LOSS.maxPageErrors) return false;
+  if (!Array.isArray(gate.pageErrors.on) || gate.pageErrors.on.length > LOSS.maxPageErrors) return false;
+  if (!isPlainObject(gate.trajectoryEndState)
+    || gate.trajectoryEndState.compared !== true
+    || gate.trajectoryEndState.equal !== true) return false;
+  if (!Array.isArray(gate.violations) || gate.violations.length !== 0) return false;
+  if (!Array.isArray(gate.invalidReasons) || gate.invalidReasons.length !== 0) return false;
+  if (!Array.isArray(gate.reasonCodes) || gate.reasonCodes.length !== 0) return false;
+  if (gate.formalWindow === true || gate.formalM1GlGateRunOnRealGames === true) return false;
+  return true;
+}
+
+/**
  * Evaluate the docs/06 §5.4 wrapper-OFF vs wrapper-ON lossless gate.
  *
  * Input:
@@ -337,7 +391,7 @@ function losslessInvalid(reasons, partial = {}) {
  *   }
  *
  * pixels: { width, height, data } RGBA bytes (or pixelComparison).
- * trajectoryEndState is REQUIRED by docs/06 §5.4 ("轨迹终态一致"): missing evidence => invalid.
+ * trajectoryEndState is REQUIRED by docs/06 §5.4 ("轨迹终态一致"): missing/null evidence => invalid.
  */
 export function evaluateWrapperLosslessGate(input) {
   try {
@@ -445,7 +499,8 @@ function evaluateWrapperLosslessGateUnchecked(input) {
     const topTraj = isPlainObject(input.trajectoryEndState) ? input.trajectoryEndState : null;
     const offTraj = hasOwn(off, 'trajectoryEndState') ? off.trajectoryEndState : (topTraj ? topTraj.off : undefined);
     const onTraj = hasOwn(on, 'trajectoryEndState') ? on.trajectoryEndState : (topTraj ? topTraj.on : undefined);
-    if (offTraj === undefined || onTraj === undefined) {
+    // null is the natural serialization of a failed/uncaptured trajectory collection: treat it as missing, never equal.
+    if (offTraj === undefined || offTraj === null || onTraj === undefined || onTraj === null) {
       invalidReasons.push('trajectory-end-state-missing');
     } else {
       const equal = deepEqualJson(offTraj, onTraj);
@@ -527,6 +582,7 @@ function invalidOverheadResult(reasons) {
     meetsTarget: false,
     referenceTargetCheck: { meetsReferenceTargetInThisNonFormalWindow: false, target: { ...GL_WRAPPER_OVERHEAD_TARGETS }, rule: GL_WRAPPER_OVERHEAD_TARGETS.rule },
     targets: { ...GL_WRAPPER_OVERHEAD_TARGETS },
+    losslessGate: null,
     offSamplesMs: [],
     onSamplesMs: [],
     offSampleCount: 0,
@@ -584,12 +640,7 @@ function evaluateWrapperOverheadGateUnchecked(input) {
   const windowFlagsSrc = isPlainObject(input.windowFlags) ? input.windowFlags : {};
   const hasLossless = hasOwn(input, 'losslessGate');
   const losslessGate = hasLossless && isPlainObject(input.losslessGate) ? input.losslessGate : null;
-  const losslessPass = Boolean(
-    losslessGate
-    && losslessGate.gate === 'wrapper-lossless'
-    && losslessGate.pass === true
-    && (losslessGate.gateStatus === undefined || losslessGate.gateStatus === 'pass'),
-  );
+  const losslessPass = isStrictLosslessGatePass(losslessGate);
   const windowFlagFailures = [];
   if (!isPlainObject(input.windowFlags)) windowFlagFailures.push('window-flags-missing');
   if (!hasLossless) windowFlagFailures.push('lossless-evidence-missing');
@@ -651,6 +702,7 @@ function evaluateWrapperOverheadGateUnchecked(input) {
       rule: GL_WRAPPER_OVERHEAD_TARGETS.rule,
     },
     targets: { ...GL_WRAPPER_OVERHEAD_TARGETS },
+    losslessGate: losslessPass ? losslessGate : null,
     offSamplesMs: offSamples.slice(),
     onSamplesMs: onSamples.slice(),
     offSampleCount: offSamples.length,
@@ -681,12 +733,7 @@ export function buildGlGateWindowFlags(input = {}) {
   const src = isPlainObject(input) ? input : {};
   const hasLossless = hasOwn(src, 'losslessGate');
   const losslessGate = hasLossless && isPlainObject(src.losslessGate) ? src.losslessGate : null;
-  const losslessPass = Boolean(
-    losslessGate
-    && losslessGate.gate === 'wrapper-lossless'
-    && losslessGate.pass === true
-    && (losslessGate.gateStatus === undefined || losslessGate.gateStatus === 'pass'),
-  );
+  const losslessPass = isStrictLosslessGatePass(losslessGate);
   return Object.freeze({
     windowValid: src.windowValid === true,
     chromeLockHeld: src.chromeLockHeld === true,
@@ -697,15 +744,59 @@ export function buildGlGateWindowFlags(input = {}) {
 }
 
 /**
- * Validate one wrapper snapshotCounters() frame against the evaluator's required-field and
- * accounting-identity contract before it is shipped to evaluateGlGates. Does not drop frames.
+ * Strict validator for gl-counter-init wrapSelfCheck() output (docs/06 §5.1: wrapper install failure
+ * invalidates the GL gate). Requires pass/readOnly/glStateTouched/uiPassDepth/errors plus every
+ * boolean check literally true and counter identity evidence all true.
+ */
+export function validateWrapperSelfCheck(selfCheck) {
+  const reasons = [];
+  if (!isPlainObject(selfCheck)) return { ok: false, reasons: ['self-check-not-object'] };
+  if (selfCheck.pass !== true) reasons.push('pass-not-true');
+  if (selfCheck.readOnly !== true) reasons.push('read-only-not-true');
+  if (selfCheck.glStateTouched !== false) reasons.push('gl-state-touched');
+  if (selfCheck.uiPassDepth !== 0) reasons.push('ui-pass-depth-not-zero');
+  if (!Array.isArray(selfCheck.errors)) reasons.push('errors-not-array');
+  else if (selfCheck.errors.length !== 0) reasons.push('errors-nonempty');
+  const checks = isPlainObject(selfCheck.checks) ? selfCheck.checks : null;
+  if (!checks) reasons.push('checks-missing');
+  else {
+    for (const key of WRAPPER_SELF_CHECK_REQUIRED_CHECKS) {
+      if (checks[key] !== true) reasons.push('check-not-true:' + key);
+    }
+  }
+  const info = isPlainObject(selfCheck.info) ? selfCheck.info : null;
+  if (!info) {
+    reasons.push('info-missing');
+  } else {
+    if (info.prototypeWrapperInstalled !== true && info.instanceWrapped !== true) {
+      reasons.push('wrapper-not-installed');
+    }
+    if (!isNonNegativeInt(info.passEnters) || !isNonNegativeInt(info.passExits) || info.passEnters !== info.passExits) {
+      reasons.push('pass-counters-unbalanced');
+    }
+    if (info.passUnderflowCount !== 0) reasons.push('pass-underflow-nonzero');
+    if (!isPlainObject(info.counterIdentities) || Object.keys(info.counterIdentities).length === 0) {
+      reasons.push('counter-identities-missing');
+    } else if (!Object.keys(info.counterIdentities).every((k) => info.counterIdentities[k] === true)) {
+      reasons.push('counter-identities-not-all-true');
+    }
+  }
+  const uniq = dedupeStrings(reasons);
+  return { ok: uniq.length === 0, reasons: uniq };
+}
+
+/**
+ * Validate one wrapper snapshotCounters() frame before it is shipped to evaluateGlGates.
+ * Delegates to the evaluator's exported validateCounterFrame (single source of truth) so every
+ * required/optional field type, frame-level window flag/pageErrors check, uiPassDepth check and
+ * draw/FBO/instance accounting identity matches evaluateGlGates exactly. Accepts the same frame
+ * shapes as the evaluator (flat record, JSON string, `{ gl: {...} }` envelope). Does not drop frames.
  */
 export function validateWrapperSnapshot(snapshot) {
   const missingRequired = [];
   const badFields = [];
-  const reasonCodes = [];
   try {
-    if (!isPlainObject(snapshot)) {
+    if (!isPlainObject(snapshot) && typeof snapshot !== 'string') {
       return {
         ok: false,
         missingRequired: REQUIRED_COUNTER_FIELDS.slice(),
@@ -713,40 +804,23 @@ export function validateWrapperSnapshot(snapshot) {
         reasonCodes: ['snapshot-not-object'],
       };
     }
-    const rec = {};
-    for (const k of Object.keys(snapshot)) rec[k] = snapshot[k];
-    for (const field of REQUIRED_COUNTER_FIELDS) {
-      if (!hasOwn(rec, field) || rec[field] === undefined || rec[field] === null) {
-        missingRequired.push(field);
-        reasonCodes.push('missing-field:' + field);
-      } else if (!isNonNegativeInt(rec[field])) {
-        badFields.push(field);
-        reasonCodes.push('non-integer-or-negative-field:' + field);
+    const result = validateCounterFrame(snapshot);
+    const record = isPlainObject(result.record) ? result.record : null;
+    if (!record) {
+      missingRequired.push(...REQUIRED_COUNTER_FIELDS);
+    } else {
+      for (const field of REQUIRED_COUNTER_FIELDS) {
+        if (!hasOwn(record, field) || record[field] === undefined || record[field] === null) missingRequired.push(field);
+        else if (!isNonNegativeInt(record[field])) badFields.push(field);
       }
     }
-    if (missingRequired.length === 0 && badFields.length === 0) {
-      if (rec.allGlDrawCalls !== rec.glDrawCallsUi + rec.otherDrawCalls) reasonCodes.push('identity-total-draw-mismatch');
-      if (rec.glDrawCallsUi !== rec.glDrawCallsDirect + rec.glDrawCallsBuildRun + rec.otherUiBucket) reasonCodes.push('identity-ui-subbuckets-mismatch');
-      if (rec.irGlDrawCallsUi !== rec.irGlDrawCallsBatch + rec.irGlDrawCallsSlot + rec.irGlDrawCallsBackdrop + rec.irGlDrawCallsText + rec.otherIrPass) {
-        reasonCodes.push('identity-ir-subbuckets-mismatch');
-      }
-      if (rec.irGlDrawCallsUi > rec.glDrawCallsUi) reasonCodes.push('identity-ir-ui-exceeds-total-ui');
-      const invalidTarget = hasOwn(rec, 'invalidTargetFboBinds') && rec.invalidTargetFboBinds !== undefined ? rec.invalidTargetFboBinds : 0;
-      if (!isNonNegativeInt(invalidTarget) || rec.fboBindCalls !== rec.fboSwitches + rec.redundantFboBinds + invalidTarget) {
-        reasonCodes.push('fbo-bind-partition-mismatch');
-      }
-      if (hasOwn(rec, 'validFboBindCalls') && rec.validFboBindCalls !== undefined && rec.validFboBindCalls !== rec.fboSwitches + rec.redundantFboBinds) {
-        reasonCodes.push('fbo-valid-bind-calls-mismatch');
-      }
-      if (rec.programSwitches > rec.useProgramCalls) reasonCodes.push('program-switches-exceed-calls');
-      if (hasOwn(rec, 'zeroInstanceDrawCallsUi') && rec.zeroInstanceDrawCallsUi !== undefined
-        && rec.instanceDrawCalls + rec.nonInstancedDrawCallsUi + rec.zeroInstanceDrawCallsUi !== rec.glDrawCallsUi) {
-        reasonCodes.push('ui-draw-kind-partition-mismatch');
-      }
-      if (rec.uiPassDepth !== 0) reasonCodes.push('ui-pass-depth-not-zero');
-      if (hasOwn(rec, 'passUnderflowCount') && rec.passUnderflowCount !== undefined && rec.passUnderflowCount > 0) reasonCodes.push('pass-underflow-nonzero');
-      if (rec.uiPassDepthBalanced === false) reasonCodes.push('ui-pass-depth-unbalanced');
-    }
+    const reasonCodes = dedupeStrings(Array.isArray(result.reasons) ? result.reasons : []);
+    return {
+      ok: result.valid === true && reasonCodes.length === 0,
+      missingRequired: dedupeStrings(missingRequired),
+      badFields: dedupeStrings(badFields),
+      reasonCodes,
+    };
   } catch (err) {
     return {
       ok: false,
@@ -755,8 +829,6 @@ export function validateWrapperSnapshot(snapshot) {
       reasonCodes: ['snapshot-unreadable:' + safeErrorLabel(err)],
     };
   }
-  const codes = dedupeStrings(reasonCodes);
-  return { ok: codes.length === 0, missingRequired, badFields, reasonCodes: codes };
 }
 
 /**
@@ -871,8 +943,11 @@ function buildInvalidBaselineResult(reasons, base = {}) {
     chromeLockHeld: false,
     formalWindow: false,
     wrapperLosslessPass: false,
+    wrapperSelfCheckPass: false,
+    wrapperSelfCheck: base.wrapperSelfCheck !== undefined ? base.wrapperSelfCheck : null,
     losslessGate: base.losslessGate !== undefined ? base.losslessGate : null,
     overheadGate: base.overheadGate !== undefined ? base.overheadGate : invalidOverheadResult(['overhead-gate-missing']),
+    overheadGateSource: 'missing',
     glGate: evaluation,
     fullM1FourScenarioCertificate: false,
     formalM1GlGateRunOnRealGames: false,
@@ -883,6 +958,7 @@ function buildInvalidBaselineResult(reasons, base = {}) {
       chromeLockHeld: false,
       uiPassDepthBalanced: false,
       wrapperLosslessPass: false,
+      wrapperSelfCheckPass: false,
       fourScenariosEvaluated: false,
       fourScenarioCertificate: false,
       overheadFormalPass: false,
@@ -895,8 +971,69 @@ function buildInvalidBaselineResult(reasons, base = {}) {
 }
 
 /**
+ * Reconcile a precomputed evaluateWrapperOverheadGate(...) passthrough with the CURRENT evaluation.
+ * Never trusts precomputed pass/formalWindow claims: the provider must carry its raw samples,
+ * frozen targets, passing lossless evidence and windowFlags that are all literally true AND match
+ * the current derived flags; the gate is then recomputed from those raw samples under the current
+ * window flags and lossless evidence.
+ */
+function reconcileOverheadPassthrough(provided, currentFlags, losslessGate) {
+  const reasons = [];
+  if (!isPlainObject(provided)) {
+    return { gate: invalidOverheadResult(['overhead-passthrough-not-object']), source: 'passthrough-rejected' };
+  }
+  if (provided.gate !== 'wrapper-overhead') reasons.push('overhead-passthrough-gate-invalid');
+  const offSamples = provided.offSamplesMs;
+  const onSamples = provided.onSamplesMs;
+  if (!Array.isArray(offSamples) || offSamples.length === 0) reasons.push('overhead-passthrough-off-samples-missing');
+  if (!Array.isArray(onSamples) || onSamples.length === 0) reasons.push('overhead-passthrough-on-samples-missing');
+  if (!isNonNegativeInt(provided.offSampleCount) || provided.offSampleCount <= 0
+    || !Array.isArray(offSamples) || provided.offSampleCount !== offSamples.length) {
+    reasons.push('overhead-passthrough-off-sample-count-invalid');
+  }
+  if (!isNonNegativeInt(provided.onSampleCount) || provided.onSampleCount <= 0
+    || !Array.isArray(onSamples) || provided.onSampleCount !== onSamples.length) {
+    reasons.push('overhead-passthrough-on-sample-count-invalid');
+  }
+  if (!isPlainObject(provided.targets)
+    || provided.targets.maxExtraPct !== OVERHEAD.maxExtraPct
+    || provided.targets.maxExtraMsPerFrame !== OVERHEAD.maxExtraMsPerFrame) {
+    reasons.push('overhead-passthrough-targets-mismatch');
+  }
+  if (!isStrictLosslessGatePass(provided.losslessGate)) {
+    reasons.push('overhead-passthrough-lossless-evidence-not-pass');
+  }
+  if (!isPlainObject(provided.windowFlags)) {
+    reasons.push('overhead-passthrough-window-flags-missing');
+  } else {
+    for (const k of GL_WRAPPER_WINDOW_FLAG_KEYS) {
+      if (provided.windowFlags[k] !== true) reasons.push('overhead-passthrough-window-flag-not-true:' + k);
+      if (currentFlags[k] !== true) reasons.push('overhead-passthrough-window-flag-conflict:' + k);
+    }
+  }
+  if (reasons.length > 0) {
+    return { gate: invalidOverheadResult(dedupeStrings(reasons)), source: 'passthrough-rejected' };
+  }
+  return {
+    gate: evaluateWrapperOverheadGate({
+      offSamplesMs: offSamples,
+      onSamplesMs: onSamples,
+      windowFlags: {
+        windowValid: currentFlags.windowValid,
+        chromeLockHeld: currentFlags.chromeLockHeld,
+        uiPassDepthBalanced: currentFlags.uiPassDepthBalanced,
+        wrapperLosslessPass: currentFlags.wrapperLosslessPass,
+      },
+      losslessGate: losslessGate || undefined,
+    }),
+    source: 'recomputed-from-passthrough-samples',
+  };
+}
+
+/**
  * Baseline harness entry point: assemble the report-ready GL gate section from the wrapper
- * snapshots of the four M1 scenarios, the lossless gate evidence and the overhead evidence.
+ * snapshots of the four M1 scenarios, the lossless gate evidence, the wrapper install self-check
+ * and the overhead evidence.
  *
  * Input:
  *   {
@@ -904,9 +1041,12 @@ function buildInvalidBaselineResult(reasons, base = {}) {
  *     windowValid: boolean,            // from outerMeta (formal clean window only)
  *     chromeLockHeld: boolean,         // from outerMeta (exclusive chrome.lock held throughout)
  *     uiPassDepthBalanced: boolean,    // caller's assertion; AND-ed with per-snapshot uiPassDepth checks
- *     losslessGate: evaluateWrapperLosslessGate(...) result,
+ *     losslessGate: evaluateWrapperLosslessGate(...) result (full evidence shape required),
+ *     wrapperSelfCheck: wrapSelfCheck() result (required fail-closed; wrapperInstallOk/wrapOk must hold),
  *     overheadSamples?: { offSamplesMs: number[], onSamplesMs: number[] },
- *     overheadGate?: evaluateWrapperOverheadGate(...) result (used when overheadSamples is absent),
+ *     overheadGate?: evaluateWrapperOverheadGate(...) result (used when overheadSamples is absent;
+ *                    must carry its raw samples + matching windowFlags/targets/lossless evidence and is
+ *                    recomputed under the current window flags, never trusted as a bare claim),
  *     thresholds?: stricter-only overrides passed through to evaluateGlGates,
  *     statRule?: 'mean-and-median' (anything else invalid),
  *     realGameRun: boolean,            // true only for a real-game run (mock/self-check must never set)
@@ -914,7 +1054,8 @@ function buildInvalidBaselineResult(reasons, base = {}) {
  *
  * Formal honesty: formalM1GlGateRunOnRealGames is true ONLY when realGameRun=true, the evaluator
  * issues the four-scenario certificate (all 4 scenarios pass, all window flags true, mean+median
- * within official thresholds) AND the formal overhead gate passed with lossless evidence.
+ * within official thresholds), the wrapper self-check passed AND the formal overhead gate passed
+ * under a formal window with strict lossless evidence.
  */
 export function evaluateBaselineGlGate(input) {
   try {
@@ -929,14 +1070,18 @@ function evaluateBaselineGlGateUnchecked(input) {
   const invalidReasons = [];
 
   const losslessGate = isPlainObject(input.losslessGate) ? input.losslessGate : null;
-  const losslessPass = Boolean(
-    losslessGate
-    && losslessGate.gate === 'wrapper-lossless'
-    && losslessGate.pass === true
-    && (losslessGate.gateStatus === undefined || losslessGate.gateStatus === 'pass'),
-  );
+  const losslessPass = isStrictLosslessGatePass(losslessGate);
   if (!losslessGate) invalidReasons.push('lossless-evidence-missing');
   else if (!losslessPass) invalidReasons.push('wrapper-lossless-not-pass');
+
+  const wrapperSelfCheckInput = isPlainObject(input.wrapperSelfCheck) ? input.wrapperSelfCheck : null;
+  const wrapperSelfCheckResult = validateWrapperSelfCheck(wrapperSelfCheckInput);
+  const wrapperSelfCheckPass = wrapperSelfCheckResult.ok === true;
+  if (!wrapperSelfCheckInput) invalidReasons.push('wrapper-self-check-missing');
+  else if (!wrapperSelfCheckPass) {
+    invalidReasons.push('wrapper-self-check-not-pass');
+    for (const r of wrapperSelfCheckResult.reasons) invalidReasons.push('wrapper-self-check:' + r);
+  }
 
   const snapshotsByScenario = input.snapshotsByScenario;
   const depthInfo = snapshotDepthInfo(snapshotsByScenario);
@@ -962,39 +1107,47 @@ function evaluateBaselineGlGateUnchecked(input) {
   if (input.statRule !== undefined) evalOptions.statRule = input.statRule;
   const evaluation = evaluateGlGates(recordsInput, evalOptions);
 
-  // Overhead evidence: recompute from samples when supplied, else use provided evaluated gate.
-  let overheadGate;
-  if (isPlainObject(input.overheadSamples)) {
-    overheadGate = evaluateWrapperOverheadGate({
-      offSamplesMs: input.overheadSamples.offSamplesMs,
-      onSamplesMs: input.overheadSamples.onSamplesMs,
-      windowFlags: {
-        windowValid: flags.windowValid,
-        chromeLockHeld: flags.chromeLockHeld,
-        uiPassDepthBalanced: flags.uiPassDepthBalanced,
-        wrapperLosslessPass: flags.wrapperLosslessPass,
-      },
-      losslessGate: losslessGate || undefined,
-    });
-  } else if (isPlainObject(input.overheadGate)) {
-    overheadGate = input.overheadGate;
-  } else {
-    overheadGate = invalidOverheadResult(['overhead-evidence-missing']);
-  }
-  const overheadFormalPass = Boolean(
-    overheadGate
-    && overheadGate.gate === 'wrapper-overhead'
-    && overheadGate.gateStatus === 'pass'
-    && overheadGate.pass === true
-    && overheadGate.formalWindow === true,
-  );
-
   const realGameRun = input.realGameRun === true;
   const certificate = evaluation.fullM1FourScenarioCertificate === true;
   const formalWindow = flags.windowValid === true
     && flags.chromeLockHeld === true
     && flags.uiPassDepthBalanced === true
-    && flags.wrapperLosslessPass === true;
+    && flags.wrapperLosslessPass === true
+    && wrapperSelfCheckPass === true;
+
+  // Overhead evidence: always recomputed under the CURRENT window flags + lossless evidence.
+  const currentOverheadFlags = {
+    windowValid: flags.windowValid,
+    chromeLockHeld: flags.chromeLockHeld,
+    uiPassDepthBalanced: flags.uiPassDepthBalanced,
+    wrapperLosslessPass: flags.wrapperLosslessPass,
+  };
+  let overheadGate;
+  let overheadGateSource;
+  if (isPlainObject(input.overheadSamples)) {
+    overheadGate = evaluateWrapperOverheadGate({
+      offSamplesMs: input.overheadSamples.offSamplesMs,
+      onSamplesMs: input.overheadSamples.onSamplesMs,
+      windowFlags: currentOverheadFlags,
+      losslessGate: losslessGate || undefined,
+    });
+    overheadGateSource = 'raw-samples';
+  } else if (isPlainObject(input.overheadGate)) {
+    const reconciled = reconcileOverheadPassthrough(input.overheadGate, flags, losslessGate);
+    overheadGate = reconciled.gate;
+    overheadGateSource = reconciled.source;
+  } else {
+    overheadGate = invalidOverheadResult(['overhead-evidence-missing']);
+    overheadGateSource = 'missing';
+  }
+  const overheadFormalPass = Boolean(
+    formalWindow
+    && overheadGate
+    && overheadGate.gate === 'wrapper-overhead'
+    && overheadGate.gateStatus === 'pass'
+    && overheadGate.pass === true
+    && overheadGate.formalWindow === true,
+  );
   const formalM1GlGateRunOnRealGames = Boolean(realGameRun && certificate && overheadFormalPass && formalWindow);
 
   const extraReasons = [];
@@ -1015,6 +1168,7 @@ function evaluateBaselineGlGateUnchecked(input) {
     chromeLockHeld: flags.chromeLockHeld === true,
     uiPassDepthBalanced: flags.uiPassDepthBalanced === true,
     wrapperLosslessPass: flags.wrapperLosslessPass === true,
+    wrapperSelfCheckPass,
     fourScenariosEvaluated: evaluation.allFourScenariosEvaluated === true,
     fourScenarioCertificate: certificate,
     overheadFormalPass,
@@ -1033,8 +1187,11 @@ function evaluateBaselineGlGateUnchecked(input) {
     chromeLockHeld: flags.chromeLockHeld === true,
     formalWindow,
     wrapperLosslessPass: flags.wrapperLosslessPass === true,
+    wrapperSelfCheckPass,
+    wrapperSelfCheck: wrapperSelfCheckInput,
     losslessGate: losslessGate || null,
     overheadGate,
+    overheadGateSource,
     glGate: evaluation,
     fullM1FourScenarioCertificate: certificate,
     formalM1GlGateRunOnRealGames,
@@ -1109,6 +1266,32 @@ function makeSyntheticLosslessInput({ badPixels = false, includeTrajectory = tru
   return { off, on };
 }
 
+function makeSyntheticWrapperSelfCheck(overrides = {}) {
+  const baseChecks = {};
+  for (const key of WRAPPER_SELF_CHECK_REQUIRED_CHECKS) baseChecks[key] = true;
+  const baseInfo = {
+    prototypeWrapperInstalled: true,
+    instanceWrapped: true,
+    passEnters: 1,
+    passExits: 1,
+    passUnderflowCount: 0,
+    counterIdentities: { totalDraw: true, uiSubBuckets: true, fboBindPartition: true },
+  };
+  const opts = isPlainObject(overrides) ? overrides : {};
+  const checks = { ...baseChecks, ...(isPlainObject(opts.checks) ? opts.checks : {}) };
+  const info = { ...baseInfo, ...(isPlainObject(opts.info) ? opts.info : {}) };
+  return {
+    pass: true,
+    readOnly: true,
+    glStateTouched: false,
+    uiPassDepth: 0,
+    errors: [],
+    ...opts,
+    checks,
+    info,
+  };
+}
+
 /**
  * Pure-Node self-check for the baseline integration helper contract itself.
  * A baseline harness (and the M101 --local-mock self-check) can call this at startup to prove
@@ -1119,6 +1302,14 @@ export function runBaselineIntegrationSelfCheck() {
   const llGood = evaluateWrapperLosslessGate(makeSyntheticLosslessInput());
   const llBadPixel = evaluateWrapperLosslessGate(makeSyntheticLosslessInput({ badPixels: true }));
   const llNoTraj = evaluateWrapperLosslessGate(makeSyntheticLosslessInput({ includeTrajectory: false }));
+  const llNullTrajInput = makeSyntheticLosslessInput();
+  llNullTrajInput.off.trajectoryEndState = null;
+  llNullTrajInput.on.trajectoryEndState = null;
+  const llNullTraj = evaluateWrapperLosslessGate(llNullTrajInput);
+  const llForged = { gate: 'wrapper-lossless', gateStatus: 'pass', pass: true };
+  const flagsForgedLossless = buildGlGateWindowFlags({
+    windowValid: true, chromeLockHeld: true, uiPassDepthBalanced: true, losslessGate: llForged,
+  });
   const windowFlagsAll = {
     windowValid: true, chromeLockHeld: true, uiPassDepthBalanced: true, wrapperLosslessPass: true,
   };
@@ -1156,12 +1347,14 @@ export function runBaselineIntegrationSelfCheck() {
     deckScrollPrebaked: [makeSyntheticSnapshot(5)],
     deckScrollLive: [makeSyntheticSnapshot(5)],
   });
+  const syntheticSelfCheck = makeSyntheticWrapperSelfCheck();
   const baselineInput = (over = {}) => ({
     snapshotsByScenario: snapsFour(),
     windowValid: true,
     chromeLockHeld: true,
     uiPassDepthBalanced: true,
     losslessGate: llGood,
+    wrapperSelfCheck: syntheticSelfCheck,
     overheadSamples: { offSamplesMs: [10, 10, 10], onSamplesMs: [10.1, 10.1, 10.1] },
     realGameRun: true,
     ...over,
@@ -1170,8 +1363,23 @@ export function runBaselineIntegrationSelfCheck() {
   const baseDirty = evaluateBaselineGlGate(baselineInput({ windowValid: false }));
   const baseLoosen = evaluateBaselineGlGate(baselineInput({ thresholds: { battleNoBackdrop: 100 } }));
   const baseNoOverhead = evaluateBaselineGlGate(baselineInput({ overheadSamples: undefined }));
+  const baseNoSelfCheck = evaluateBaselineGlGate(baselineInput({ wrapperSelfCheck: undefined }));
+  const baseBadSelfCheck = evaluateBaselineGlGate(baselineInput({
+    wrapperSelfCheck: makeSyntheticWrapperSelfCheck({ checks: { wrapperInstallOk: false }, pass: false, errors: ['wrapper-install-not-ok'] }),
+  }));
+  const baseForgedOverhead = evaluateBaselineGlGate(baselineInput({
+    overheadSamples: undefined,
+    overheadGate: { gate: 'wrapper-overhead', gateStatus: 'pass', pass: true, formalWindow: true },
+  }));
+  const basePassthroughDirtyWindow = evaluateBaselineGlGate(baselineInput({
+    overheadSamples: undefined,
+    overheadGate: ohGood,
+    windowValid: false,
+  }));
   const tamperedSnap = { ...makeSyntheticSnapshot(5) };
   tamperedSnap.allGlDrawCalls += 1;
+  const instanceTamperedSnap = { ...makeSyntheticSnapshot(5), instanceDrawCalls: 5, instancesDrawnTotal: 0 };
+  const uiInstanceTamperedSnap = { ...makeSyntheticSnapshot(5), uiInstancesDrawnTotal: 30, instancesDrawnTotal: 20 };
 
   checks.thresholdsFrozenExact = GL_GATE_THRESHOLDS.battleNoBackdrop === 40
     && GL_GATE_THRESHOLDS.battleTwoLiveBackdrop === 120
@@ -1218,6 +1426,30 @@ export function runBaselineIntegrationSelfCheck() {
     && baseNoOverhead.readiness.overheadFormalPass === false;
   checks.snapshotValidationFlagsTampering = validateWrapperSnapshot(makeSyntheticSnapshot(5)).ok === true
     && validateWrapperSnapshot(tamperedSnap).ok === false;
+  checks.losslessRejectsNullTrajectory = llNullTraj.pass === false && llNullTraj.gateStatus === 'invalid'
+    && llNullTraj.invalidReasons.includes('trajectory-end-state-missing')
+    && llNullTraj.trajectoryEndState.compared !== true;
+  checks.losslessShapeHardened = flagsForgedLossless.wrapperLosslessPass === false
+    && isStrictLosslessGatePass(llGood) === true && isStrictLosslessGatePass(llForged) === false;
+  checks.snapshotValidatorMirrorsEvaluator = validateWrapperSnapshot(instanceTamperedSnap).ok === false
+    && validateWrapperSnapshot(instanceTamperedSnap).reasonCodes.includes('instances-drawn-less-than-instance-draw-calls')
+    && validateWrapperSnapshot(uiInstanceTamperedSnap).ok === false
+    && validateWrapperSnapshot(uiInstanceTamperedSnap).reasonCodes.includes('ui-instances-exceed-total-instances')
+    && validateWrapperSnapshot(makeSyntheticSnapshot(5)).reasonCodes.length === 0;
+  checks.overheadPassthroughReconciled = baseForgedOverhead.readiness.overheadFormalPass === false
+    && baseForgedOverhead.formalM1GlGateRunOnRealGames === false
+    && baseForgedOverhead.overheadGate.gateStatus === 'invalid'
+    && basePassthroughDirtyWindow.readiness.overheadFormalPass === false
+    && basePassthroughDirtyWindow.readiness.formalWindow === false
+    && basePassthroughDirtyWindow.formalM1GlGateRunOnRealGames === false;
+  checks.wrapperSelfCheckRequired = baseGood.wrapperSelfCheckPass === true
+    && baseGood.readiness.wrapperSelfCheckPass === true
+    && baseNoSelfCheck.wrapperSelfCheckPass === false
+    && baseNoSelfCheck.formalM1GlGateRunOnRealGames === false
+    && baseNoSelfCheck.reasonCodes.includes('wrapper-self-check-missing')
+    && baseBadSelfCheck.wrapperSelfCheckPass === false
+    && baseBadSelfCheck.formalM1GlGateRunOnRealGames === false
+    && baseBadSelfCheck.reasonCodes.includes('wrapper-self-check-not-pass');
 
   const failures = Object.keys(checks).filter((k) => checks[k] !== true);
   return {
