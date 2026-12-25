@@ -46,6 +46,7 @@ import {
   decodeAtlasGlyphIndex,
   ensureNativeGlyphPages,
   nativeGlyphPageForFontSize,
+  ATLAS_PAGE_SLOTS,
 } from './text-atlas.mjs';
 
 export const PROGRAM_KIND = Object.freeze({ VECTOR: 0, TEXT: 1 });
@@ -333,17 +334,28 @@ export function snapKernelGlyphItem(item, glyphMetrics) {
     const dpr = glyphMetrics.nativePlan.dpr;
     const scale = item.node.fontSize / glyphMetrics.fontSize;
     const nominalOffset = (glyphMetrics.cellH / 2 + glyphMetrics.fontSize * 0.35) * scale;
-    const designStartY = Math.round(r[1]);
-    const baselineY = Math.round(designStartY + nominalOffset);
     const rasterBaseline = Math.round(glyphMetrics.cellH / 2 + glyphMetrics.fontSize * 0.35);
     const nativeQuadW = (glyphMetrics.cellW - 1) / dpr;
     const nativeQuadH = (glyphMetrics.cellH - 1) / dpr;
     const designCenterX = (r[0] + r[2]) / 2;
+    // M318-R1: an item that already carries the native quad shape (integer
+    // design quads can never equal the fractional (cell-1)/dpr quad) is
+    // recovered from its own snapped rect so re-snapping is idempotent in Y as
+    // well as in the glyph index.
+    const alreadyNative = Math.abs((r[2] - r[0]) - nativeQuadW) < 1e-6
+      && Math.abs((r[3] - r[1]) - nativeQuadH) < 1e-6;
+    const baselineY = alreadyNative
+      ? Math.round(r[1] + (rasterBaseline - 0.5) / dpr)
+      : Math.round(Math.round(r[1]) + nominalOffset);
     const x0 = designCenterX - nativeQuadW / 2;
     const y0 = baselineY - (rasterBaseline - 0.5) / dpr;
     const x1 = Math.fround(x0 + nativeQuadW);
     const y1 = Math.fround(y0 + nativeQuadH);
-    const baseSlot = item.glyphIndex;
+    // M318-R1: page-addressed glyph indexes (>= ATLAS_PAGE_SLOTS) are decoded
+    // back to the logical code-point slot before re-encoding so snapping a
+    // native glyph item twice is idempotent instead of double-adding slotBase.
+    const rawSlot = item.glyphIndex;
+    const baseSlot = rawSlot >= ATLAS_PAGE_SLOTS ? decodeAtlasGlyphIndex(rawSlot) : rawSlot;
     const glyphIndex = item.active === false || !(baseSlot >= 0)
       ? -1
       : encodeAtlasGlyphIndex(nativeEntry.slotBase || 0, baseSlot);
