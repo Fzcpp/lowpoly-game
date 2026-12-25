@@ -175,10 +175,18 @@ function formatFontString(style = {}, fontSizePx = 16) {
 
 function normalizeReferenceProbesF32(input) {
   const probes = normalizeReferenceProbes(input || []);
-  return probes.map((p) => ({
-    probeString: String(p.probeString),
-    advance: finiteF32(p.advance, `referenceProbe(${p.probeString}) advance`),
-  }));
+  return probes.map((p) => {
+    const probeString = String(p.probeString);
+    if (probeString === '') throw new RangeError('reference probeString must be non-empty');
+    const byteLen = encodeUtf8(probeString).byteLength;
+    if (byteLen > PROBE_STRING_MAX_BYTES) {
+      throw new RangeError(`reference probeString exceeds max UTF-8 byte length ${PROBE_STRING_MAX_BYTES} (got ${byteLen})`);
+    }
+    return {
+      probeString,
+      advance: finiteF32(p.advance, `referenceProbe(${probeString}) advance`),
+    };
+  });
 }
 
 function normalizeAdvanceRuns(data) {
@@ -284,6 +292,7 @@ function normalizeKernPairs(data, quantizeKern) {
       value = Math.fround(value);
     }
     if (value === 0) value = 0;
+    if (value === 0) throw new RangeError(`${label}: zero kern adjust for (${l}, ${r}) must be omitted (unlisted pairs mean 0)`);
     const key = l * 0x110000 + r;
     if (entries.has(key)) throw new RangeError(`duplicate kern pair (${l}, ${r}) in input`);
     entries.set(key, value);
@@ -367,6 +376,15 @@ export function normalizeFontMetricsPackage(data, options = {}) {
   const sizeInput = data.fontSizePx !== undefined ? data.fontSizePx : (style.fontSize !== undefined ? style.fontSize : 16);
   const sizePx = finiteF32(typeof sizeInput === 'string' ? Number(sizeInput.trim().replace(/px$/i, '')) : sizeInput, 'fontSizePx');
   if (sizePx <= 0) throw new RangeError(`fontSizePx must be positive, got ${sizePx}`);
+  if (data.fontSizePx !== undefined && style.fontSize !== undefined) {
+    const styleSize = finiteF32(
+      typeof style.fontSize === 'string' ? Number(String(style.fontSize).trim().replace(/px$/i, '')) : style.fontSize,
+      'style.fontSize',
+    );
+    if (!Object.is(sizePx, styleSize === 0 ? 0 : styleSize)) {
+      throw new RangeError(`fontSizePx ${sizePx} conflicts with style.fontSize ${JSON.stringify(String(style.fontSize))} (${styleSize}px)`);
+    }
+  }
 
   const fontFamily = normalizeStringField(
     data.fontFamily !== undefined ? data.fontFamily : style.fontFamily,
@@ -377,23 +395,57 @@ export function normalizeFontMetricsPackage(data, options = {}) {
   const styleForKey = { ...style };
   if (styleForKey.fontFamily === undefined) styleForKey.fontFamily = fontFamily;
   if (styleForKey.fontSize === undefined) styleForKey.fontSize = `${sizePx}px`;
+  if (styleForKey.fontWeight === undefined && data.fontWeight !== undefined) styleForKey.fontWeight = data.fontWeight;
+  if (styleForKey.fontStyle === undefined && data.fontStyle !== undefined) styleForKey.fontStyle = data.fontStyle;
+  if (styleForKey.fontKerning === undefined && data.fontKerning !== undefined) styleForKey.fontKerning = data.fontKerning;
+  if (styleForKey.fontVariantNumeric === undefined && data.fontVariantNumeric !== undefined) styleForKey.fontVariantNumeric = data.fontVariantNumeric;
+  if (styleForKey.fontFeatureSettings === undefined && data.fontFeatureSettings !== undefined) styleForKey.fontFeatureSettings = data.fontFeatureSettings;
+  if (styleForKey.letterSpacing === undefined && data.letterSpacingCss !== undefined) styleForKey.letterSpacing = data.letterSpacingCss;
+  if (styleForKey.wordSpacing === undefined) styleForKey.wordSpacing = '0px';
+  if (styleForKey.textTransform === undefined) styleForKey.textTransform = 'none';
+  if (styleForKey.direction === undefined) styleForKey.direction = 'ltr';
 
   const computedFontKey = computeFontMetricsKey(styleForKey);
   const computedFontKeyId = computeFontMetricsId(styleForKey);
 
-  let fontKey = data.fontKey !== undefined ? String(data.fontKey) : computedFontKey;
-  let fontKeyId = data.fontKeyId !== undefined ? assertU32Int(data.fontKeyId, 'fontKeyId') : computedFontKeyId;
-  if (fontKeyId === computedFontKeyId && fontKey !== computedFontKey) {
-    fontKey = computedFontKey;
+  const fontKey = data.fontKey !== undefined ? String(data.fontKey) : computedFontKey;
+  const fontKeyId = data.fontKeyId !== undefined ? assertU32Int(data.fontKeyId, 'fontKeyId') : computedFontKeyId;
+  if (fontKeyId !== computedFontKeyId) {
+    throw new RangeError(`fontKeyId ${fontKeyId} does not match computeFontMetricsId(style) ${computedFontKeyId}`);
+  }
+  if (fontKey !== computedFontKey) {
+    throw new RangeError(`fontKey mismatch: got ${JSON.stringify(fontKey)}, computeFontMetricsKey(style) is ${JSON.stringify(computedFontKey)}`);
   }
 
   const fontString = normalizeStringField(
     data.fontString !== undefined ? data.fontString : formatFontString(styleForKey, sizePx),
     'fontString',
   );
+  if (typeof data.fontString === 'string' && data.fontString === '') {
+    throw new RangeError('fontString must be non-empty when provided');
+  }
+
+  const assertAliasAgree = (topName, topValue, styleName, styleValue) => {
+    if (topValue === undefined || styleValue === undefined) return;
+    if (String(topValue) !== String(styleValue)) {
+      throw new RangeError(`${topName} ${JSON.stringify(String(topValue))} conflicts with style.${styleName} ${JSON.stringify(String(styleValue))}`);
+    }
+  };
+  assertAliasAgree('fontFamily', data.fontFamily, 'fontFamily', style.fontFamily);
+  assertAliasAgree('fontWeight', data.fontWeight, 'fontWeight', style.fontWeight);
+  assertAliasAgree('fontStyle', data.fontStyle, 'fontStyle', style.fontStyle);
+  assertAliasAgree('fontKerning', data.fontKerning, 'fontKerning', style.fontKerning);
+  assertAliasAgree('fontVariantNumeric', data.fontVariantNumeric, 'fontVariantNumeric', style.fontVariantNumeric);
+  assertAliasAgree('fontFeatureSettings', data.fontFeatureSettings, 'fontFeatureSettings', style.fontFeatureSettings);
 
   const letterSpacingInput = data.letterSpacingCss !== undefined ? data.letterSpacingCss : style.letterSpacing;
   const ls = normalizeCssLengthPx(letterSpacingInput, '0px');
+  if (data.letterSpacingCss !== undefined && style.letterSpacing !== undefined) {
+    const lsFromStyle = normalizeCssLengthPx(style.letterSpacing, '0px');
+    if (ls.css !== lsFromStyle.css) {
+      throw new RangeError(`letterSpacingCss ${JSON.stringify(ls.css)} conflicts with style.letterSpacing ${JSON.stringify(lsFromStyle.css)}`);
+    }
+  }
 
   const fontKerningRaw = data.fontKerning !== undefined ? data.fontKerning : (style.fontKerning !== undefined ? style.fontKerning : 'auto');
   const fontKerning = normalizeStringField(fontKerningRaw, 'fontKerning', 'auto');
@@ -425,9 +477,15 @@ export function normalizeFontMetricsPackage(data, options = {}) {
     throw new RangeError(`fontProfileHash ${expectedHash} does not match computeFontProfileHash(referenceProbes) ${hashPair.profileHash}`);
   }
 
+  if (data.kernEncoding !== undefined && data.kernEncoding !== 'f32' && data.kernEncoding !== 'i16-q8') {
+    throw new RangeError(`unsupported kernEncoding ${JSON.stringify(String(data.kernEncoding))} (expected "f32" or "i16-q8")`);
+  }
   const quantizeKern = options.quantizeKern !== undefined
     ? Boolean(options.quantizeKern)
     : (data.kernEncoding ? data.kernEncoding === 'i16-q8' : Boolean(options.flags != null && (options.flags & FBM_FLAG_KERN_Q16)));
+  if (data.kernEncoding !== undefined && Boolean(options.quantizeKern) !== (data.kernEncoding === 'i16-q8') && options.quantizeKern !== undefined) {
+    throw new RangeError(`options.quantizeKern ${Boolean(options.quantizeKern)} conflicts with kernEncoding ${JSON.stringify(data.kernEncoding)}`);
+  }
 
   const advanceRuns = normalizeAdvanceRuns(data);
   const kernPairs = normalizeKernPairs(data, quantizeKern);
@@ -600,19 +658,33 @@ function decodeError(message) {
   return new RangeError(`FBM1 decode error: ${message}`);
 }
 
+function readCanonicalUtf8(reader, label) {
+  const len = reader.varint();
+  const raw = reader.raw(len);
+  const text = decodeUtf8(raw);
+  const roundtripped = encodeUtf8(text);
+  if (roundtripped.byteLength !== raw.byteLength) {
+    throw decodeError(`${label} is not canonical UTF-8 (length ${len} re-encodes to ${roundtripped.byteLength} bytes)`);
+  }
+  for (let i = 0; i < raw.byteLength; i += 1) {
+    if (raw[i] !== roundtripped[i]) throw decodeError(`${label} is not canonical UTF-8 (byte ${i} differs)`);
+  }
+  return text;
+}
+
 function readMetaSection(bytes, byteOffset, byteLength) {
   const r = new ByteReader(bytes, byteOffset, byteLength);
-  const fontFamily = r.utf8();
-  const fontString = r.utf8();
-  const fontKey = r.utf8();
-  const letterSpacingCss = r.utf8();
-  const fontKerning = r.utf8();
-  const fontVariantNumeric = r.utf8();
-  const fontFeatureSettings = r.utf8();
-  const fontWeight = r.utf8();
-  const fontStyle = r.utf8();
-  const environmentTag = r.utf8();
-  const measureRule = r.utf8();
+  const fontFamily = readCanonicalUtf8(r, 'META fontFamily');
+  const fontString = readCanonicalUtf8(r, 'META fontString');
+  const fontKey = readCanonicalUtf8(r, 'META fontKey');
+  const letterSpacingCss = readCanonicalUtf8(r, 'META letterSpacingCss');
+  const fontKerning = readCanonicalUtf8(r, 'META fontKerning');
+  const fontVariantNumeric = readCanonicalUtf8(r, 'META fontVariantNumeric');
+  const fontFeatureSettings = readCanonicalUtf8(r, 'META fontFeatureSettings');
+  const fontWeight = readCanonicalUtf8(r, 'META fontWeight');
+  const fontStyle = readCanonicalUtf8(r, 'META fontStyle');
+  const environmentTag = readCanonicalUtf8(r, 'META environmentTag');
+  const measureRule = readCanonicalUtf8(r, 'META measureRule');
   const epoch = r.u32();
   const revision = r.u32();
   const metadataByteLength = r.u32();
@@ -620,6 +692,15 @@ function readMetaSection(bytes, byteOffset, byteLength) {
   if (revision < 1) throw decodeError(`revision must be >= 1, got ${revision}`);
   const metadataSlice = r.raw(metadataByteLength);
   const metadataJson = decodeUtf8(metadataSlice);
+  {
+    const roundtripped = encodeUtf8(metadataJson);
+    if (roundtripped.byteLength !== metadataSlice.byteLength) {
+      throw decodeError(`META metadata is not canonical UTF-8 (length ${metadataSlice.byteLength} re-encodes to ${roundtripped.byteLength} bytes)`);
+    }
+    for (let i = 0; i < metadataSlice.byteLength; i += 1) {
+      if (metadataSlice[i] !== roundtripped[i]) throw decodeError(`META metadata is not canonical UTF-8 (byte ${i} differs)`);
+    }
+  }
   let metadata;
   try {
     metadata = JSON.parse(metadataJson);
@@ -739,11 +820,16 @@ function decodeFontMetricsBinaryInner(buf) {
   }
   ranges.sort((a, b) => a.byteOffset - b.byteOffset);
   let prevEnd = minSectionStart;
+  let prevKind = 0;
   for (const range of ranges) {
+    if (range.byteOffset < prevEnd) {
+      throw decodeError(`overlapping section ranges: kind ${prevKind} ends at ${prevEnd}, kind ${range.kind} starts at ${range.byteOffset}`);
+    }
     for (let p = prevEnd; p < range.byteOffset; p += 1) {
       if (bytes[p] !== 0) throw decodeError(`non-zero inter-section padding byte at offset ${p}`);
     }
     prevEnd = range.byteOffset + range.byteLength;
+    prevKind = range.kind;
   }
   for (let p = prevEnd; p < totalByteLength; p += 1) {
     if (bytes[p] !== 0) throw decodeError(`non-zero trailing padding byte at offset ${p}`);
@@ -756,7 +842,8 @@ function decodeFontMetricsBinaryInner(buf) {
   if (referenceProbeCount > pr.remaining()) throw decodeError(`referenceProbeCount ${referenceProbeCount} exceeds probes section capacity`);
   const referenceProbes = [];
   for (let i = 0; i < referenceProbeCount; i += 1) {
-    const probeString = pr.utf8();
+    const probeString = readCanonicalUtf8(pr, `PROBES[${i}].probeString`);
+    if (probeString === '') throw decodeError(`PROBES[${i}].probeString must be non-empty`);
     const advance = readFiniteF32(pr, `referenceProbes[${i}].advance`);
     referenceProbes.push({ probeString, advance });
   }
@@ -855,14 +942,25 @@ function decodeFontMetricsBinaryInner(buf) {
   };
 }
 
+function isDecodedPackageShape(input) {
+  return input && typeof input === 'object'
+    && Array.isArray(input.advanceRuns)
+    && Array.isArray(input.kernPairs)
+    && input.fontMetrics && typeof input.fontMetrics === 'object'
+    && typeof input.fontFamily === 'string'
+    && typeof input.fontString === 'string'
+    && typeof input.fontKey === 'string'
+    && Number.isInteger(input.fontKeyId) && input.fontKeyId >= 0 && input.fontKeyId <= 0xffffffff
+    && Number.isFinite(input.fontSizePx);
+}
+
 function asCanonicalPackage(input, options = {}) {
   if (input instanceof Uint8Array || input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
     return decodeFontMetricsBinary(input);
   }
   if (input == null || typeof input !== 'object') throw new TypeError('font metrics package must be decoded object, JSON package, or .fbm1 bytes');
-  if (Array.isArray(input.advanceRuns) && Array.isArray(input.kernPairs) && input.fontMetrics && typeof input.fontFamily === 'string' && input.fontString) {
-    const normalized = normalizeFontMetricsPackage(input, options);
-    return normalized;
+  if (isDecodedPackageShape(input)) {
+    return normalizeFontMetricsPackage(input, options);
   }
   return normalizeFontMetricsPackage(input, options);
 }
@@ -1034,11 +1132,7 @@ export function createFontMetricsAdvanceCache(decodedOrBytes, options = {}) {
   const cacheOptions = toAdvanceCacheOptions(decodedOrBytes, options);
   const cache = createAdvanceCache(cacheOptions);
   if (options.preload !== false) {
-    const pkg = decodedOrBytes && Array.isArray(decodedOrBytes.advanceRuns)
-      ? decodedOrBytes
-      : (decodedOrBytes instanceof Uint8Array || decodedOrBytes instanceof ArrayBuffer || ArrayBuffer.isView(decodedOrBytes)
-        ? decodeFontMetricsBinary(decodedOrBytes)
-        : normalizeFontMetricsPackage(decodedOrBytes, options));
+    const pkg = asCanonicalPackage(decodedOrBytes, options);
     const expanded = expandAdvanceRuns(pkg.advanceRuns);
     const pairs = new Array(expanded.count);
     for (let i = 0; i < expanded.count; i += 1) pairs[i] = [expanded.codePoints[i], expanded.advances[i]];
