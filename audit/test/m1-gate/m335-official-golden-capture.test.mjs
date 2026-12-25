@@ -54,6 +54,7 @@ import {
   activeSlotNames,
   shouldReleaseSlot,
   parseOfficialGoldenArgs,
+  buildOfficialGoldenCapturePlan,
   resolveOfficialGoldenOutDir,
   buildOfficialGoldenEnvironment,
   validateSceneMetadata,
@@ -61,6 +62,7 @@ import {
   buildOfficialGoldenVsChromeArm,
   buildOfficialGoldenCorpusArtifacts,
   writeOfficialGoldenCorpusFiles,
+  finalizeOfficialGoldenCorpus,
   verifyOfficialGoldenCorpus,
 } from '../../tools/m1/official-golden-capture.mjs';
 import {
@@ -119,8 +121,8 @@ function makeSceneMetadata(sceneId, dpr) {
     canvas: {
       id: 'stage',
       rect: [0, 0, 390, 844],
-      width: Math.round(390 * Math.min(dpr, 1.75)),
-      height: Math.round(844 * Math.min(dpr, 1.75)),
+      width: Math.floor(390 * Math.min(dpr, 1.75)),
+      height: Math.floor(844 * Math.min(dpr, 1.75)),
       cssWidth: 390,
       cssHeight: 844,
       devicePixelRatio: dpr,
@@ -287,6 +289,25 @@ function rewriteCorpusFile(dir, rel, data) {
   manifest.corpusHash = hashes.corpusHash;
   manifest.files = Object.keys(hashes.files).sort().map((p) => ({ path: p, sha256: hashes.files[p].sha256, bytes: hashes.files[p].bytes }));
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+}
+
+function makeFinalizeResults() {
+  return {
+    windowValid: false,
+    exclusiveWindow: false,
+    chromeLockHeld: false,
+    slot: { lockName: 'slot-audit-m335-official-golden-1.lock' },
+    cleanup: {
+      slotRelease: { released: true, renamedTo: 'released-slot-audit-m335-official-golden-1.lock-1.lock' },
+      chromeLockExistsAfterRun: false,
+      chromeCountBefore: 0,
+      chromeCountAfterClose: 0,
+    },
+    pageErrors: [],
+    consoleErrors: [],
+    badResponses: [],
+    captureDurationMsObservationOnly: 1,
+  };
 }
 
 // --------------------------------------------------------------- runtime init script
@@ -739,6 +760,72 @@ test('M335 parseOfficialGoldenArgs + out-dir guard', () => {
   assert.throws(() => resolveOfficialGoldenOutDir(null), /non-empty string/);
 });
 
+test('M335 capture plan: environment collected on the first captured scene/DPR (deck-only subset is self-contained)', () => {
+  const full = buildOfficialGoldenCapturePlan();
+  assert.deepEqual(full, [
+    { sceneId: 'battle', dpr: 1, collectEnvironment: true },
+    { sceneId: 'battle', dpr: 2, collectEnvironment: false },
+    { sceneId: 'deck', dpr: 1, collectEnvironment: false },
+    { sceneId: 'deck', dpr: 2, collectEnvironment: false },
+  ]);
+  // Regression teeth for P2-1: before the fix env was hardcoded to battle/dpr1,
+  // so a `--scenes deck` run captured both DPRs and then exited 1 missing-environment.
+  assert.deepEqual(buildOfficialGoldenCapturePlan(['deck']), [
+    { sceneId: 'deck', dpr: 1, collectEnvironment: true },
+    { sceneId: 'deck', dpr: 2, collectEnvironment: false },
+  ]);
+  assert.deepEqual(buildOfficialGoldenCapturePlan(['battle']), [
+    { sceneId: 'battle', dpr: 1, collectEnvironment: true },
+    { sceneId: 'battle', dpr: 2, collectEnvironment: false },
+  ]);
+  // Canonical order regardless of input order; exactly one env collection per run, always first.
+  assert.deepEqual(buildOfficialGoldenCapturePlan(['deck', 'battle']), full);
+  for (const subset of [undefined, ['battle'], ['deck'], ['battle', 'deck'], ['deck', 'battle']]) {
+    const plan = buildOfficialGoldenCapturePlan(subset);
+    assert.equal(plan.filter((p) => p.collectEnvironment).length, 1, JSON.stringify(subset));
+    assert.equal(plan[0].collectEnvironment, true, JSON.stringify(subset));
+    for (const p of plan) {
+      assert.ok(OFFICIAL_GOLDEN_SCENES.includes(p.sceneId));
+      assert.ok(OFFICIAL_GOLDEN_DPRS.includes(p.dpr));
+      assert.equal(typeof p.collectEnvironment, 'boolean');
+    }
+  }
+  // Returns fresh objects/arrays (mutating a plan cannot poison later runs).
+  full[0].collectEnvironment = false;
+  full.push({ sceneId: 'battle', dpr: 3, collectEnvironment: true });
+  assert.deepEqual(buildOfficialGoldenCapturePlan()[0], { sceneId: 'battle', dpr: 1, collectEnvironment: true });
+  assert.equal(buildOfficialGoldenCapturePlan().length, 4);
+  // Hostile / malformed inputs fail closed.
+  for (const [i, bad] of [null, '', 'battle', 42, [], {}, [''], [42], ['nope'], ['battle', 'battle'], ['__proto__'], Object.create(null)].entries()) {
+    assert.throws(() => buildOfficialGoldenCapturePlan(bad), /buildOfficialGoldenCapturePlan/, `bad input #${i}`);
+  }
+  // Production wiring: runCapture drives capture from the plan and passes its
+  // per-entry collectEnvironment flag (never the old battle+dpr1 literal).
+  const src = fs.readFileSync(SRC_PATH, 'utf8');
+  assert.match(src, /const capturePlan = buildOfficialGoldenCapturePlan\(args\.scenes\)/);
+  assert.match(src, /wantEnv: collectEnvironment/);
+  assert.equal(src.includes("wantEnv: sceneId === 'battle' && dpr === 1"), false);
+  assert.match(src, /if \(!results\.rawEnv\) return failWrite\('missing-environment'\)/);
+});
+
+test('M335 P2-3: DPR2 canvas backing disclosure matches the recorded 682x1477 (not 683)', () => {
+  const diffs = SCENE_SPECS.battle.mapping.differences;
+  const backing = diffs.filter((d) => /min\(dpr, 1\.75\)/.test(d));
+  assert.equal(backing.length, 1);
+  assert.equal(diffs.join('\n').includes('683'), false);
+  // Matches the recorded DPR2 canvas backing: 390*1.75=682.5 floored by the
+  // canvas width setter, 844*1.75=1477 (battle/dpr2/metadata.json + environment.json).
+  const dpr2 = makeSceneMetadata('battle', 2);
+  assert.equal(dpr2.canvas.width, 682);
+  assert.equal(dpr2.canvas.height, 1477);
+  assert.equal(Math.floor(390 * 1.75), 682);
+  assert.equal(Math.floor(844 * 1.75), 1477);
+  assert.ok(backing[0].includes(`${dpr2.canvas.width}x${dpr2.canvas.height}`), backing[0]);
+  const src = fs.readFileSync(SRC_PATH, 'utf8');
+  assert.equal(/\b683\b/.test(src), false, 'source must not claim 683px DPR2 backing');
+  assert.match(src, /DPR2 backing 682x1477/);
+});
+
 // --------------------------------------------------------------- environment
 
 test('M335 buildOfficialGoldenEnvironment: live-derived os/dprs, cloned fingerprints, formal check honest about host', () => {
@@ -1097,6 +1184,100 @@ test('M335 corpus artifacts + write + verify round trip (official golden, determ
     assert.equal(r.ok, false);
     assert.ok(hasCode(r, 'invalid-arg'));
   }
+});
+
+test('M335 P2-2: summary markdown is written only after verifyOfficialGoldenCorpus passes; failures leave no ok=true summary', () => {
+  // Success path: verify runs first, real result is embedded in the summary.
+  withTempDir((dir) => {
+    const artifacts = makeArtifacts();
+    const out = finalizeOfficialGoldenCorpus({ outDir: dir, artifacts, results: makeFinalizeResults() });
+    assert.equal(out.ok, true, JSON.stringify(out.failure));
+    assert.equal(out.verify.ok, true);
+    assert.equal(out.failure, null);
+    assert.equal(out.summaryPath, path.join(dir, 'M335-OFFICIAL-GOLDEN.md'));
+    assert.equal(fs.existsSync(out.summaryPath), true);
+    const md = fs.readFileSync(out.summaryPath, 'utf8');
+    assert.match(md, /- self-verification \(verifyOfficialGoldenCorpus\): ok=true\n/);
+    assert.match(md, /- corpusHash: [0-9a-f]{64}\n/);
+    assert.ok(md.includes(artifacts.hashes.corpusHash));
+    const verify = verifyOfficialGoldenCorpus(dir);
+    assert.equal(verify.ok, true, JSON.stringify(verify.errors));
+    assert.equal(verify.corpusHash, artifacts.hashes.corpusHash);
+  });
+
+  // Verify failure path: a corrupted hash manifest makes verify fail after write.
+  withTempDir((dir) => {
+    const stale = path.join(dir, 'M335-OFFICIAL-GOLDEN.md');
+    fs.writeFileSync(stale, '- self-verification (verifyOfficialGoldenCorpus): ok=true\n', 'utf8');
+    const bad = makeArtifacts();
+    const badSha = 'f'.repeat(64);
+    bad.hashes.files['battle/dpr1/golden.png'].sha256 = badSha;
+    bad.hashes.corpusHash = computeCorpusHashFromFiles(bad.hashes.files);
+    bad.manifest.corpusHash = bad.hashes.corpusHash;
+    bad.manifest.files = bad.manifest.files.map((f) => (f.path === 'battle/dpr1/golden.png' ? { ...f, sha256: badSha } : f));
+    const out = finalizeOfficialGoldenCorpus({ outDir: dir, artifacts: bad, results: makeFinalizeResults() });
+    assert.equal(out.ok, false);
+    assert.equal(out.summaryPath, null);
+    assert.equal(out.verify.ok, false);
+    assert.ok(hasCode(out.verify, 'hash-mismatch'));
+    assert.equal(out.failure.code, 'self-verify-failed');
+    assert.ok(out.failure.blocker.includes('hash-mismatch@battle/dpr1/golden.png'), out.failure.blocker);
+    assert.ok(out.failure.verifyErrors.some((e) => e.code === 'hash-mismatch'));
+    assert.equal(fs.existsSync(stale), false, 'stale ok=true summary must be removed on verify failure');
+    assert.equal(fs.readdirSync(dir).some((n) => n.endsWith('.md')), false);
+  });
+
+  // corpusHash drift after write (verify ok, declared hash differs) → failure, no summary.
+  withTempDir((dir) => {
+    const drift = makeArtifacts();
+    const realHash = drift.hashes.corpusHash;
+    let reads = 0;
+    Object.defineProperty(drift.hashes, 'corpusHash', {
+      enumerable: true,
+      configurable: true,
+      get() { reads += 1; return reads === 1 ? realHash : 'd'.repeat(64); },
+    });
+    const out = finalizeOfficialGoldenCorpus({ outDir: dir, artifacts: drift, results: makeFinalizeResults() });
+    assert.equal(out.ok, false);
+    assert.equal(out.verify.ok, true);
+    assert.equal(out.verify.corpusHash, realHash);
+    assert.equal(out.failure.code, 'self-verify-failed');
+    assert.equal(out.failure.blocker, 'corpusHash drift after write');
+    assert.equal(out.summaryPath, null);
+    assert.equal(fs.existsSync(path.join(dir, 'M335-OFFICIAL-GOLDEN.md')), false);
+  });
+
+  // Hostile / malformed options fail closed (own-property reads only).
+  const own = { outDir: '', artifacts: makeArtifacts(), results: makeFinalizeResults() };
+  assert.throws(() => finalizeOfficialGoldenCorpus(), /outDir/);
+  assert.throws(() => finalizeOfficialGoldenCorpus(null), /plain object/);
+  assert.throws(() => finalizeOfficialGoldenCorpus([]), /plain object/);
+  assert.throws(() => finalizeOfficialGoldenCorpus(own), /outDir/);
+  assert.throws(() => finalizeOfficialGoldenCorpus({ outDir: 42, artifacts: makeArtifacts(), results: makeFinalizeResults() }), /outDir/);
+  assert.throws(() => finalizeOfficialGoldenCorpus({ outDir: path.join(os.tmpdir(), 'm335-never-written'), artifacts: null, results: makeFinalizeResults() }), /artifacts/);
+  assert.throws(() => finalizeOfficialGoldenCorpus({ outDir: path.join(os.tmpdir(), 'm335-never-written'), artifacts: makeArtifacts(), results: null }), /results/);
+  assert.throws(() => finalizeOfficialGoldenCorpus(Object.create({ outDir: os.tmpdir(), artifacts: makeArtifacts(), results: makeFinalizeResults() })), /outDir/);
+  const throwing = { artifacts: makeArtifacts(), results: makeFinalizeResults() };
+  Object.defineProperty(throwing, 'outDir', { enumerable: true, get() { throw new Error('boom'); } });
+  assert.throws(() => finalizeOfficialGoldenCorpus(throwing), /unreadable/);
+  // Object.create(null) options with own fields are accepted.
+  withTempDir((dir) => {
+    const nullProto = Object.assign(Object.create(null), { outDir: dir, artifacts: makeArtifacts(), results: makeFinalizeResults() });
+    const out = finalizeOfficialGoldenCorpus(nullProto);
+    assert.equal(out.ok, true);
+    assert.equal(fs.existsSync(out.summaryPath), true);
+  });
+
+  // Source teeth: verify runs before the summary is built, never a hardcoded verify result.
+  const src = fs.readFileSync(SRC_PATH, 'utf8');
+  assert.equal(src.includes('verify: { ok: true'), false);
+  assert.match(src, /finalizeOfficialGoldenCorpus\(\{ outDir, artifacts, results \}\)/);
+  const verifyIdx = src.indexOf('const verify = verifyOfficialGoldenCorpus(outDir);');
+  const summaryIdx = src.indexOf('const summary = buildSummaryMarkdown({ artifacts, verify, results, outDir });');
+  assert.ok(verifyIdx > 0 && summaryIdx > verifyIdx, 'verifyOfficialGoldenCorpus must run before buildSummaryMarkdown');
+  assert.match(src, /results\.blockers\.push\(\{ arm: 'self-verify', error: finalized\.failure\.blocker \}\)/);
+  // failWrite removes any stale summary so an early failure cannot leave an ok=true md beside capture-failure.json.
+  assert.match(src, /fs\.rmSync\(path\.join\(outDir, 'M335-OFFICIAL-GOLDEN\.md'\), \{ force: true \}\)/);
 });
 
 test('M335 verifyOfficialGoldenCorpus tamper teeth: hash/env/metadata/png/manifest/goldenKind layers all fail closed', () => {

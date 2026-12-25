@@ -243,7 +243,7 @@ export const SCENE_SPECS = Object.freeze({
         'preset elixirProgress is a single continuous 0..1 fill (0.75); original elixir is 10 discrete DOM segments (at 8: eight full, two empty)',
         'crown pills mirrored: original left=enemy(red, 1 filled)/right=player(blue, 2 filled); preset left blue-ish pill=2/right red-ish pill=1',
         'original frozen state has no selected hand card (selected=-1, no deploy overlay/ghost); preset marks hand-0 selected',
-        'original high-quality renderer caps canvas pixelRatio at min(dpr, 1.75) (DPR2 backing 683px wide), not 2.0; preset/mountIR uses renderScale=2',
+        'original high-quality renderer caps canvas pixelRatio at min(dpr, 1.75) (DPR2 backing 682x1477: 390*1.75=682.5 floored by the canvas width setter, 844*1.75=1477), not 2.0; preset/mountIR uses renderScale=2',
       ]),
     }),
     expectedReadback: Object.freeze({
@@ -852,6 +852,30 @@ export function parseOfficialGoldenArgs(argv) {
     else throw new Error(`unknown argument ${t}`);
   }
   return args;
+}
+
+// Capture plan for a run: one entry per (scene, DPR) pair in canonical order.
+// The formal environment manifest is collected exactly once, on the FIRST
+// captured scene/DPR (not hardcoded to battle DPR1), so documented subsets
+// such as `--scenes deck` are self-contained end-to-end.
+export function buildOfficialGoldenCapturePlan(scenes = OFFICIAL_GOLDEN_SCENES) {
+  if (!Array.isArray(scenes) || scenes.length === 0) throw new TypeError('buildOfficialGoldenCapturePlan: scenes must be a non-empty array');
+  const seen = new Set();
+  for (const scene of scenes) {
+    if (typeof scene !== 'string' || !OFFICIAL_GOLDEN_SCENES.includes(scene)) {
+      throw new Error(`buildOfficialGoldenCapturePlan: unknown scene ${JSON.stringify(scene)}`);
+    }
+    if (seen.has(scene)) throw new Error(`buildOfficialGoldenCapturePlan: duplicate scene ${JSON.stringify(scene)}`);
+    seen.add(scene);
+  }
+  const ordered = OFFICIAL_GOLDEN_SCENES.filter((id) => seen.has(id));
+  const plan = [];
+  for (const sceneId of ordered) {
+    for (const dpr of OFFICIAL_GOLDEN_DPRS) {
+      plan.push({ sceneId, dpr, collectEnvironment: plan.length === 0 });
+    }
+  }
+  return plan;
 }
 
 function realpathForGuard(p) {
@@ -1779,6 +1803,49 @@ export function verifyOfficialGoldenCorpus(corpusDir) {
   };
 }
 
+// Writes the corpus, self-verifies it with verifyOfficialGoldenCorpus, and
+// only writes M335-OFFICIAL-GOLDEN.md AFTER verification succeeds with the
+// real verify result. On failure the summary is never written and any stale
+// M335-OFFICIAL-GOLDEN.md from an earlier run in the same out-dir is removed,
+// so a failed corpus cannot leave behind a summary claiming self-verification
+// ok=true (the caller writes capture-failure.json and exits 1).
+export function finalizeOfficialGoldenCorpus(options = {}) {
+  if (!isPlainObject(options)) throw new TypeError('finalizeOfficialGoldenCorpus: options must be a plain object');
+  const readOwn = (key) => {
+    if (!hasOwn(options, key)) return undefined;
+    const value = safeGet(options, key);
+    if (value === UNREADABLE) throw new TypeError(`finalizeOfficialGoldenCorpus: options.${key} unreadable`);
+    return value;
+  };
+  const outDir = readOwn('outDir');
+  const artifacts = readOwn('artifacts');
+  const results = readOwn('results');
+  if (!isNonEmptyString(outDir)) throw new TypeError('finalizeOfficialGoldenCorpus: outDir must be a non-empty string');
+  if (!isPlainObject(artifacts)) throw new TypeError('finalizeOfficialGoldenCorpus: artifacts must be a plain object');
+  if (!isPlainObject(results)) throw new TypeError('finalizeOfficialGoldenCorpus: results must be a plain object');
+  const summaryPath = path.join(outDir, 'M335-OFFICIAL-GOLDEN.md');
+  writeOfficialGoldenCorpusFiles(outDir, artifacts);
+  const verify = verifyOfficialGoldenCorpus(outDir);
+  const declaredCorpusHash = isPlainObject(artifacts.hashes) ? safeGet(artifacts.hashes, 'corpusHash') : undefined;
+  let failure = null;
+  if (!verify.ok) {
+    failure = {
+      code: 'self-verify-failed',
+      blocker: verify.errors.map((e) => `${e.code}@${e.path}`).join(', '),
+      verifyErrors: verify.errors,
+    };
+  } else if (verify.corpusHash !== declaredCorpusHash) {
+    failure = { code: 'self-verify-failed', blocker: 'corpusHash drift after write', verifyErrors: [] };
+  }
+  if (failure) {
+    try { fs.rmSync(summaryPath, { force: true }); } catch { /* ignore */ }
+    return { ok: false, verify, failure, summaryPath: null };
+  }
+  const summary = buildSummaryMarkdown({ artifacts, verify, results, outDir });
+  fs.writeFileSync(summaryPath, summary, 'utf8');
+  return { ok: true, verify, failure: null, summaryPath };
+}
+
 // --------------------------------------------------------------- in-page collectors (serialized into the page)
 
 // Runs inside the original page via page.evaluate. Reads WebGL GPU fingerprint,
@@ -2667,24 +2734,23 @@ async function runCapture(args) {
     console.log(`[browser] Chrome/Chromium ${results.browserVersion} launched (1 instance total; headless=${headless})`);
 
     const captureStart = Date.now();
-    for (const sceneId of args.scenes) {
+    const capturePlan = buildOfficialGoldenCapturePlan(args.scenes);
+    for (const { sceneId, dpr, collectEnvironment } of capturePlan) {
       const spec = SCENE_SPECS[sceneId];
-      const sceneEntry = { dprs: {}, durationsMsObservationOnly: {} };
-      for (const dpr of OFFICIAL_GOLDEN_DPRS) {
-        const t0 = Date.now();
-        const shotPath = path.join(outDir, sceneId, `dpr${dpr}`, 'golden.png');
-        fs.mkdirSync(path.dirname(shotPath), { recursive: true });
-        console.log(`[capture] scene=${sceneId} DPR=${dpr}`);
-        const cap = await captureSceneDpr({ browser, origin: serverHandle.origin, sceneSpec: spec, dpr, shotPath, seed: args.seed, wantEnv: sceneId === 'battle' && dpr === 1 });
-        sceneEntry.dprs[dpr] = cap;
-        sceneEntry.durationsMsObservationOnly[String(dpr)] = Date.now() - t0;
-        results.pageErrors.push(...cap.pageErrors.map((e) => `${sceneId}/dpr${dpr}: ${e}`));
-        results.consoleErrors.push(...cap.consoleErrors.map((e) => `${sceneId}/dpr${dpr}: ${e}`));
-        results.badResponses.push(...cap.badResponses.map((b) => ({ scene: sceneId, dpr, ...b })));
-        if (cap.rawEnv) results.rawEnv = cap.rawEnv;
-        console.log(`  -> boxes=${cap.metadata.counts.boxes} textBoxes=${cap.metadata.counts.textBoxes} textRects=${cap.metadata.counts.textRects} clippedTextBoxes=${cap.metadata.counts.clippedTextBoxes} png=${cap.metadata.screenshot.width}x${cap.metadata.screenshot.height} sha256=${cap.screenshotSha256.slice(0, 16)}…`);
-      }
-      results.perScene[sceneId] = sceneEntry;
+      if (!results.perScene[sceneId]) results.perScene[sceneId] = { dprs: {}, durationsMsObservationOnly: {} };
+      const sceneEntry = results.perScene[sceneId];
+      const t0 = Date.now();
+      const shotPath = path.join(outDir, sceneId, `dpr${dpr}`, 'golden.png');
+      fs.mkdirSync(path.dirname(shotPath), { recursive: true });
+      console.log(`[capture] scene=${sceneId} DPR=${dpr}`);
+      const cap = await captureSceneDpr({ browser, origin: serverHandle.origin, sceneSpec: spec, dpr, shotPath, seed: args.seed, wantEnv: collectEnvironment });
+      sceneEntry.dprs[dpr] = cap;
+      sceneEntry.durationsMsObservationOnly[String(dpr)] = Date.now() - t0;
+      results.pageErrors.push(...cap.pageErrors.map((e) => `${sceneId}/dpr${dpr}: ${e}`));
+      results.consoleErrors.push(...cap.consoleErrors.map((e) => `${sceneId}/dpr${dpr}: ${e}`));
+      results.badResponses.push(...cap.badResponses.map((b) => ({ scene: sceneId, dpr, ...b })));
+      if (cap.rawEnv) results.rawEnv = cap.rawEnv;
+      console.log(`  -> boxes=${cap.metadata.counts.boxes} textBoxes=${cap.metadata.counts.textBoxes} textRects=${cap.metadata.counts.textRects} clippedTextBoxes=${cap.metadata.counts.clippedTextBoxes} png=${cap.metadata.screenshot.width}x${cap.metadata.screenshot.height} sha256=${cap.screenshotSha256.slice(0, 16)}…`);
     }
     results.captureDurationMsObservationOnly = Date.now() - captureStart;
   } catch (err) {
@@ -2714,6 +2780,7 @@ async function runCapture(args) {
   }
 
   const failWrite = (code, extra = {}) => {
+    try { fs.rmSync(path.join(outDir, 'M335-OFFICIAL-GOLDEN.md'), { force: true }); } catch { /* ignore */ }
     const payload = { schemaVersion: OFFICIAL_GOLDEN_SCHEMA_VERSION, ok: false, code, generatedAt: new Date().toISOString(), results, ...extra };
     try { fs.writeFileSync(path.join(outDir, 'capture-failure.json'), `${JSON.stringify(payload, null, 2)}\n`, 'utf8'); } catch { /* ignore */ }
     console.error(`[fail] ${code}`);
@@ -2789,6 +2856,7 @@ async function runCapture(args) {
   }
 
   let artifacts;
+  let finalized;
   try {
     artifacts = buildOfficialGoldenCorpusArtifacts({
       environment,
@@ -2834,23 +2902,16 @@ async function runCapture(args) {
         lockMaxWaitMs: args.lockMaxWaitMs,
       },
     });
-    writeOfficialGoldenCorpusFiles(outDir, artifacts);
-    const summary = buildSummaryMarkdown({ artifacts, verify: { ok: true, errors: [] }, results, outDir });
-    fs.writeFileSync(path.join(outDir, 'M335-OFFICIAL-GOLDEN.md'), summary, 'utf8');
+    finalized = finalizeOfficialGoldenCorpus({ outDir, artifacts, results });
   } catch (err) {
     results.fatalError = err && err.stack ? err.stack : String(err);
     results.blockers.push({ arm: 'artifacts', error: String(err && err.message ? err.message : err) });
     return failWrite('artifact-build-failed');
   }
 
-  const verify = verifyOfficialGoldenCorpus(outDir);
-  if (!verify.ok) {
-    results.blockers.push({ arm: 'self-verify', error: verify.errors.map((e) => `${e.code}@${e.path}`).join(', ') });
-    return failWrite('self-verify-failed', { verifyErrors: verify.errors });
-  }
-  if (verify.corpusHash !== artifacts.hashes.corpusHash) {
-    results.blockers.push({ arm: 'self-verify', error: 'corpusHash drift after write' });
-    return failWrite('self-verify-failed');
+  if (!finalized.ok) {
+    results.blockers.push({ arm: 'self-verify', error: finalized.failure.blocker });
+    return failWrite(finalized.failure.code, { verifyErrors: finalized.failure.verifyErrors });
   }
 
   const exitCode = envCheck.ok ? 0 : 1;
