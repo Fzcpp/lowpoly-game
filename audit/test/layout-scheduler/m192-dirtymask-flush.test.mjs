@@ -297,6 +297,53 @@ test('M192-11 failed allowReplace rolls back to the previous record and its queu
   assert.equal(cur.dirtyLevel, DIRTY_CLEAN);
 });
 
+test('M192-12 kernel responses in every box shape are revalidated before any record write', () => {
+  const shapes = [
+    ['boxesSoA Float32Array overflow', { status: 0, boxesSoA: Float32Array.from([0, 0, 1e39, 1]) }],
+    ['object SoA boxRect Float64 overflow', { status: 0, boxesSoA: { boxRect: Float64Array.from([0, 0, 1e39, 1]), boxIds: [101] } }],
+    ['object SoA boxRect Float32 Infinity', { status: 0, boxesSoA: { boxRect: Float32Array.from([0, 0, Infinity, 1]), boxIds: [101] } }],
+    ['object SoA boxRect Float64 NaN', { status: 0, boxesSoA: { boxRect: Float64Array.from([0, 0, NaN, 1]), boxIds: [101] } }],
+    ['object SoA boxRect plain NaN', { status: 0, boxesSoA: { boxRect: [0, 0, NaN, 1], boxIds: [101] } }],
+    ['boxes array overflow', { status: 0, boxes: [{ id: 101, rect: [0, 0, 1e39, 1] }] }],
+    ['boxes array NaN', { status: 0, boxes: [{ id: 101, rect: [0, 0, NaN, 1] }] }],
+  ];
+  for (const [name, response] of shapes) {
+    const session = makeSession(() => response);
+    const scheduler = new LayoutScheduler({ session });
+    add(scheduler, 'x');
+    const rec = scheduler.getInstance('x');
+    const beforeRel = Array.from(rec.relativeRects);
+    const beforeAbs = Array.from(rec.absoluteRects);
+    scheduler.markLayout('x', [{ tag: 'x' }]);
+    assert.throws(() => scheduler.flush(), TypeError, name);
+    assert.equal(rec.dirtyLevel, DIRTY_LAYOUT, name);
+    assert.deepEqual(Array.from(rec.relativeRects), beforeRel, name);
+    assert.deepEqual(Array.from(rec.absoluteRects), beforeAbs, name);
+  }
+});
+
+test('M192-13 caller Float32Array inputs are copied on register and kernel responses', () => {
+  const scheduler = new LayoutScheduler({ session: makeSession() });
+  const reg = new Float32Array([0, 0, 50, 20]);
+  add(scheduler, 'regAlias', { relativeRects: reg });
+  const registered = scheduler.getInstance('regAlias');
+  reg[2] = 999;
+  assert.equal(registered.relativeRects[2], 50, '注册后修改调用方 Float32Array 不得回流');
+  reg[2] = Infinity;
+  assert.equal(registered.relativeRects[2], 50);
+
+  const respArr = new Float32Array([1, 2, 30, 40]);
+  const session = makeSession(() => ({ status: 0, boxesSoA: respArr }));
+  const s2 = new LayoutScheduler({ session });
+  add(s2, 'respAlias');
+  s2.markLayout('respAlias', [{ tag: 'x' }]);
+  s2.flush();
+  const respRec = s2.getInstance('respAlias');
+  assert.equal(respRec.relativeRects[2], 30);
+  respArr[2] = 999;
+  assert.equal(respRec.relativeRects[2], 30, '修改内核响应的 Float32Array 不得回流到记录');
+});
+
 test('M192-9 raw dirty level 4 without ops still resolves via local Full (R1 non-regression)', () => {
   const session = makeSession();
   const scheduler = new LayoutScheduler({ session });

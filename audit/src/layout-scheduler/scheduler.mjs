@@ -120,7 +120,7 @@ function toF32Array(value, label = 'rects') {
   if (value == null) return new Float32Array(0);
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
     for (let i = 0; i < value.length; i += 1) assertFiniteNumber(value[i], `${label}[${i}]`);
-    const out = value instanceof Float32Array ? value : Float32Array.from(value);
+    const out = Float32Array.from(value);
     return assertFiniteRectComponents(out, `${label} (float32 overflow)`);
   }
   if (isObject(value) && Array.isArray(value.rect)) {
@@ -422,11 +422,28 @@ function extractResponseEntries(response, options = {}) {
     if (source.length < 4) {
       return { entries: [], fullSnapshot: options.forceFullSnapshot === true, hasBoxes: false, totalFrameBoxes: 0 };
     }
-    const flat = source instanceof Float32Array ? source : toF32Array(source);
+    const flat = toF32Array(source);
     const ids = response.boxIds || source.boxIds || options.nodeIds || null;
     return { entries: flatToEntries(flat, ids), fullSnapshot: options.forceFullSnapshot === true, hasBoxes: flat.length >= 4, totalFrameBoxes: flat.length >>> 2 };
   }
   return null;
+}
+
+function validateResponseRects(entriesResult) {
+  if (!entriesResult || !Array.isArray(entriesResult.entries)) return entriesResult;
+  for (let i = 0; i < entriesResult.entries.length; i += 1) {
+    const rect = entriesResult.entries[i] && entriesResult.entries[i].rect;
+    if (!Array.isArray(rect) || rect.length !== 4) {
+      throw new TypeError(`kernel response boxes[${i}]: expected rect with 4 components`);
+    }
+    for (let k = 0; k < 4; k += 1) {
+      assertFiniteNumber(rect[k], `kernel response boxes[${i}] rect[${k}]`);
+      if (!Number.isFinite(Math.fround(rect[k]))) {
+        throw new TypeError(`kernel response boxes[${i}] rect[${k}] (float32 overflow): expected finite number representable as float32, got ${String(rect[k])}`);
+      }
+    }
+  }
+  return entriesResult;
 }
 
 function flatToEntries(flat, ids) {
@@ -1905,8 +1922,8 @@ export class LayoutScheduler {
     const n = record.relativeRects.length;
     if (record.absoluteRects.length !== n) record.absoluteRects = new Float32Array(n);
     for (let i = 0; i < n; i += 4) {
-      record.absoluteRects[i] = Math.fround(record.relativeRects[i] + eff.x);
-      record.absoluteRects[i + 1] = Math.fround(record.relativeRects[i + 1] + eff.y);
+      record.absoluteRects[i] = froundFinite(record.relativeRects[i] + eff.x, `absoluteRects[${i}] (float32 overflow)`);
+      record.absoluteRects[i + 1] = froundFinite(record.relativeRects[i + 1] + eff.y, `absoluteRects[${i + 1}] (float32 overflow)`);
       record.absoluteRects[i + 2] = record.relativeRects[i + 2];
       record.absoluteRects[i + 3] = record.relativeRects[i + 3];
     }
@@ -2433,6 +2450,7 @@ export class LayoutScheduler {
       };
     }
 
+    validateResponseRects(entriesResult);
     if (!entriesResult) {
       return false;
     }
@@ -2447,7 +2465,11 @@ export class LayoutScheduler {
 
     const normalizeRectToRelative = (r) => {
       if (!isScreenAbsolute) return [r[0], r[1], r[2], r[3]];
-      return [Math.fround(r[0] - eff.x), Math.fround(r[1] - eff.y), r[2], r[3]];
+      return [
+        froundFinite(r[0] - eff.x, 'kernel response normalized x (float32 overflow)'),
+        froundFinite(r[1] - eff.y, 'kernel response normalized y (float32 overflow)'),
+        r[2], r[3],
+      ];
     };
 
     const isFullSnapshot = entriesResult.fullSnapshot === true || kind === 'full';
