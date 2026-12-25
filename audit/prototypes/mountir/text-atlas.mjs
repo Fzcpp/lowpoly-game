@@ -239,8 +239,13 @@ export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints, segmentsOut = null
   const tBake0 = seg ? perfNow() : 0;
   // M279: ctx.font (and the other bake state) is configured at most once per context.
   // The read-back check also covers contexts whose state was changed between bakes
-  // (e.g. by the scratch-canvas cell copies that share this context), so pixels and
-  // advances stay identical to configuring unconditionally on every batch.
+  // (e.g. by unrelated drawing on this atlas ctx; the mountir scratch canvas keeps its
+  // own 2D context and never touches this one), so pixels and advances stay identical to
+  // configuring unconditionally on every batch. Caveat: a real browser's font getter may
+  // serialize ATLAS_FONT differently from the literal string, in which case this guard
+  // simply re-configures on every bake exactly as pre-M279 — correctness is unaffected,
+  // only the font-set saving is inert (the fake recording ctx stores the literal string,
+  // so it cannot prove the guard is a no-op in a real browser).
   if (ctx.font !== ATLAS_FONT || ctx.fillStyle !== '#ffffff' || ctx.textBaseline !== 'alphabetic' || ctx.textAlign !== 'center') {
     configureAtlasContext(ctx);
   }
