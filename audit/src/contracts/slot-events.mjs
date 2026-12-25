@@ -108,8 +108,11 @@ function assertSlotValueForKind(kind, value, label, { allowAbsent = false } = {}
         throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: kind 'visibility' expects boolean or 0/1, got ${String(value)}`, { kind });
       }
       break;
-    case 'offset':
+    case 'offset': {
       if (value !== null && typeof value === 'object') {
+        // Snapshot each component exactly once and RETURN the frozen snapshot:
+        // createSlotChangeEvent stores the validated values verbatim and never
+        // re-reads the caller's object (a getter could flip to NaN/shape-shift).
         const ox = Array.isArray(value) ? value[0] : value.x;
         const oy = Array.isArray(value) ? value[1] : value.y;
         if (typeof ox === 'number' && Number.isNaN(ox) || typeof oy === 'number' && Number.isNaN(oy)) {
@@ -118,10 +121,10 @@ function assertSlotValueForKind(kind, value, label, { allowAbsent = false } = {}
         if (typeof ox !== 'number' || !Number.isFinite(ox) || typeof oy !== 'number' || !Number.isFinite(oy)) {
           throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: offset must have finite x/y`, { kind });
         }
-      } else {
-        throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: kind 'offset' expects { x, y } or [x, y], got ${String(value)}`, { kind });
+        return Object.freeze({ x: ox, y: oy });
       }
-      break;
+      throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: kind 'offset' expects { x, y } or [x, y], got ${String(value)}`, { kind });
+    }
     default:
       break;
   }
@@ -153,12 +156,10 @@ export function createSlotChangeEvent(init) {
   }
 
   const oldAbsent = oldValue === undefined || oldValue === null;
-  assertSlotValueForKind(kind, oldValue, 'createSlotChangeEvent.oldValue', { allowAbsent: true });
-  assertSlotValueForKind(kind, newValue, 'createSlotChangeEvent.newValue');
-
-  const keepOffset = (v) => Object.freeze({ x: Array.isArray(v) ? v[0] : v.x, y: Array.isArray(v) ? v[1] : v.y });
-  const outOld = oldAbsent ? oldValue : (kind === 'offset' ? keepOffset(oldValue) : oldValue);
-  const outNew = kind === 'offset' ? keepOffset(newValue) : newValue;
+  const validatedOld = assertSlotValueForKind(kind, oldValue, 'createSlotChangeEvent.oldValue', { allowAbsent: true });
+  const validatedNew = assertSlotValueForKind(kind, newValue, 'createSlotChangeEvent.newValue');
+  const outOld = oldAbsent ? oldValue : validatedOld;
+  const outNew = validatedNew;
 
   let changed;
   if (kind === 'offset') {
@@ -185,26 +186,23 @@ export function createSlotChangeEvent(init) {
   });
 }
 
+const CANONICAL_ERROR_CODES = new Set(Object.values(CONTRACT_ERRORS));
+
 // Map known upstream error/reason codes from runtime, slots, LK2 and scheduler
-// modules onto canonical CONTRACT_ERRORS codes.
+// modules onto canonical CONTRACT_ERRORS codes. Canonical codes pass through
+// unchanged so normalizeContractError never re-derives (and can mis-derive) them
+// from message patterns; unknown codes map to null (never silently remapped).
 export function mapUpstreamErrorCode(code) {
   if (typeof code !== 'string') return null;
+  if (CANONICAL_ERROR_CODES.has(code)) return code;
   switch (code) {
     case 'state-patch-missing':
-    case 'ERR_STATE_PATCH_MISSING':
       return CONTRACT_ERRORS.ERR_STATE_PATCH_MISSING;
     case 'TREE_KEY_IN_USE':
-    case 'ERR_TREE_KEY_COLLISION':
       return CONTRACT_ERRORS.ERR_TREE_KEY_COLLISION;
     case 'POOL_EXHAUSTED':
     case 'TREE_KEY_NOT_IN_POOL':
       return CONTRACT_ERRORS.ERR_POOL_OUT_OF_BOUNDS;
-    case 'ERR_SLOT_NOT_FOUND':
-      return CONTRACT_ERRORS.ERR_SLOT_NOT_FOUND;
-    case 'ERR_NAN_VALUE':
-      return CONTRACT_ERRORS.ERR_NAN_VALUE;
-    case 'ERR_DIRTY_AMBIGUOUS':
-      return CONTRACT_ERRORS.ERR_DIRTY_AMBIGUOUS;
     default:
       return null;
   }
