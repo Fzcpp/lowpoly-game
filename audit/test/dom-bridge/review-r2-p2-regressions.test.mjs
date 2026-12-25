@@ -227,7 +227,7 @@ test('R2 P2-1 (real UINode): default createGuardedClassList(node) and setAttribu
 test('R2 P2-1 (real UINode): native path keeps _computed, RULE_CANDIDATE_CACHE, dirty flags and TreeMutationObserver consistent', async (t) => {
   const tree = await loadTreeModule;
   if (!tree) return t.skip('typora-wt-audit baseline not available');
-  const { UINode, setActiveRules, layoutStyleOf, TreeMutationObserver } = tree;
+  const { UINode, setActiveRules, layoutStyleOf, TreeMutationObserver, takeInvalidations } = tree;
 
   setActiveRules([
     { selector: '.narrow', style: { width: '40px' } },
@@ -252,6 +252,18 @@ test('R2 P2-1 (real UINode): native path keeps _computed, RULE_CANDIDATE_CACHE, 
   assert.equal(String(layoutStyleOf(el2).width), '40px');
   assert.equal(tree.candidateRulesForNode(el2).some((r) => r.selector === '.narrow'), true);
 
+  // Reference record count of ONE native host ClassList.value assignment on identical token sets.
+  // Note: host ClassList.value setter (tree.js:923-925) emits 1 {property:'class'} record plus
+  // 1 {property:'layout'} record when previous/next contains LAYOUT_CLASSES tokens (e.g. width).
+  function nativeValueRecords(initTokens, nextVal) {
+    const n = new UINode('div');
+    setAttributeGuarded(n, 'class', initTokens);
+    TreeMutationObserver.reset();
+    n.classList.value = nextVal;
+    return takeInvalidations();
+  }
+
+  const refReplace = nativeValueRecords('narrow \u00A0', 'wide \u00A0');
   TreeMutationObserver.reset();
   if (typeof el2.clearDirty === 'function') el2.clearDirty();
   cl2.replace('narrow', 'wide');
@@ -259,18 +271,128 @@ test('R2 P2-1 (real UINode): native path keeps _computed, RULE_CANDIDATE_CACHE, 
   assert.equal(el2.classList.contains('\u00A0'), true);
   assert.equal(String(layoutStyleOf(el2).width), '300px');
   assert.ok(el2.dirty.style === true || el2.dirty.paint === true, 'host dirty flags set after native class replace');
-  assert.ok(TreeMutationObserver.pending > 0, 'native path emits official host style mutation records');
+  assert.equal(TreeMutationObserver.pending, refReplace.length, 'native replace emits same record count as ONE host classList.value write');
+  const batch1 = takeInvalidations();
+  assert.equal(batch1.length, refReplace.length, 'takeInvalidations matches single native value write');
+  assert.equal(batch1.filter((r) => r.property === 'class').length, 1, 'exactly one class style record (no remove+add duplicate class records)');
 
+  const refAdd = nativeValueRecords('wide \u00A0', 'wide \u00A0 on');
+  TreeMutationObserver.reset();
   cl2.add('on');
   assert.equal(String(layoutStyleOf(el2).width), '123px');
   assert.equal(cl2.contains('\u00A0'), true);
+  assert.equal(TreeMutationObserver.pending, refAdd.length, 'native add emits same record count as ONE host classList.value write');
+  assert.equal(takeInvalidations().filter((r) => r.property === 'class').length, 1);
+
+  const refRemove = nativeValueRecords('wide \u00A0 on', 'wide \u00A0');
+  TreeMutationObserver.reset();
   cl2.remove('on');
   assert.equal(String(layoutStyleOf(el2).width), '300px');
   assert.equal(cl2.contains('\u00A0'), true);
+  assert.equal(TreeMutationObserver.pending, refRemove.length, 'native remove emits same record count as ONE host classList.value write');
+  assert.equal(takeInvalidations().filter((r) => r.property === 'class').length, 1);
 
+  const refClear = nativeValueRecords('wide \u00A0', '');
+  TreeMutationObserver.reset();
   removeAttributeGuarded(el2, 'class');
   assert.deepEqual(Array.from(el2._classes), []);
   assert.equal(el2.classList.length, 0);
+  assert.equal(TreeMutationObserver.pending, refClear.length, 'native removeAttribute class emits same record count as ONE host classList.value write');
+  assert.equal(takeInvalidations().filter((r) => r.property === 'class').length, 1);
+});
+
+test('R3 P2-1 + P2-2 (real UINode): order-only and token changes emit exactly 1 TreeMutationObserver record with no stale _computed', async (t) => {
+  const tree = await loadTreeModule;
+  if (!tree) return t.skip('typora-wt-audit baseline not available');
+  const { UINode, setActiveRules, layoutStyleOf, TreeMutationObserver, takeInvalidations } = tree;
+
+  // Host ClassList.value setter verified from live instance: setter source uses split(/\s+/)
+  // once, assigns _classes once, calls recordStyleMutation + markDirty (with _pendingAutoStyleSkip).
+  assert.equal(typeof UINode.prototype, 'object');
+  const el = new UINode('div');
+  assert.equal(el.classList.constructor && el.classList.constructor.name, 'ClassList');
+
+  // 1) [class="b a"] order-only 'a b' -> 'b a' must invalidate _computed and emit 1 record.
+  setActiveRules([
+    { selector: '[class="b a"]', style: { width: '123px' } },
+    { selector: '.c', style: { width: '77px' } },
+  ]);
+  t.after(() => setActiveRules([]));
+
+  setAttributeGuarded(el, 'class', 'a b');
+  assert.equal(layoutStyleOf(el).width, undefined, 'before order-only, [class="b a"] does not match and _computed caches undefined width');
+  tree.candidateRulesForNode(el);
+  TreeMutationObserver.reset();
+  const ro = setAttributeGuarded(el, 'class', 'b a');
+  assert.equal(ro.changed, true);
+  assert.equal(layoutStyleOf(el).width, '123px', 'order-only setAttribute updates [class="b a"] match immediately');
+  assert.equal(el.getAttribute('class'), 'b a');
+  assert.equal(TreeMutationObserver.pending, 1, 'order-only emits exactly 1 TreeMutationObserver record');
+  assert.equal(takeInvalidations().length, 1, 'takeInvalidations() returns 1 record after order-only');
+
+  // 2) Four exact single-record cases with non-layout CSS rules active (so LAYOUT_CLASSES is
+  // empty, matching host ClassList.value baseline of 1 record): replace('a','z'),
+  // setAttribute('c') from 'b', order-only 'a b' -> 'b a', replace('a', '\u00A0').
+  setActiveRules([
+    { selector: '.c', style: { color: 'red' } },
+    { selector: '.z', style: { color: 'blue' } },
+  ]);
+  const cases = [
+    {
+      name: "replace('a','z') on 'a b'",
+      init: 'a b',
+      run: (node, cl) => cl.replace('a', 'z'),
+      expectedTokens: ['z', 'b'],
+    },
+    {
+      name: "setAttribute('class','c') from 'b'",
+      init: 'b',
+      run: (node) => setAttributeGuarded(node, 'class', 'c'),
+      expectedTokens: ['c'],
+    },
+    {
+      name: "order-only 'a b' -> 'b a'",
+      init: 'a b',
+      run: (node) => setAttributeGuarded(node, 'class', 'b a'),
+      expectedTokens: ['b', 'a'],
+    },
+    {
+      name: "replace('a','\\u00A0') on 'a b c'",
+      init: 'a b c',
+      run: (node, cl) => cl.replace('a', '\u00A0'),
+      expectedTokens: ['\u00A0', 'b', 'c'],
+    },
+  ];
+
+  for (const c of cases) {
+    const node = new UINode('div');
+    setAttributeGuarded(node, 'class', c.init);
+    const cl = createGuardedClassList(node);
+    TreeMutationObserver.reset();
+    c.run(node, cl);
+    assert.deepEqual(Array.from(node._classes), c.expectedTokens, `${c.name}: exact tokens`);
+    assert.deepEqual(Array.from(node.classList), c.expectedTokens, `${c.name}: host classList tokens unfragmented`);
+    assert.equal(TreeMutationObserver.pending, 1, `${c.name}: TreeMutationObserver.pending === 1`);
+    const records = takeInvalidations();
+    assert.equal(records.length, 1, `${c.name}: takeInvalidations().length === 1`);
+    assert.equal(records[0].kind, 'style');
+  }
+
+  // Bridge ctx.recordMutation on non-native path also fires exactly once with oldValue = pre-op class string.
+  const nPure = { tagName: 'DIV', nodeType: 1, attrs: {}, _classes: new Set(['a', 'b']), _children: [], style: { _values: {} } };
+  const moRecs = [];
+  let markDirtyCount = 0;
+  const ctx = {
+    useNativeDomMethods: false,
+    deferDomEffectsToBridge: true,
+    recordMutation(n, m) { moRecs.push(m); },
+    markDirty() { markDirtyCount += 1; },
+  };
+  const rOrder = setAttributeGuarded(nPure, 'class', 'b a', ctx);
+  assert.equal(rOrder.changed, true);
+  assert.equal(moRecs.length, 1, 'non-native order-only calls ctx.recordMutation exactly once');
+  assert.equal(moRecs[0].oldValue, 'a b', 'ctx.recordMutation oldValue is pre-op class string');
+  assert.equal(markDirtyCount, 1, 'non-native order-only triggers dirty hook once');
 });
 
 // ===========================================================================

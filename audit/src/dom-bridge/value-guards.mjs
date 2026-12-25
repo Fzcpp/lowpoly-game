@@ -95,6 +95,7 @@ const ASCII_UPPER_RE = /[A-Z]/g;
 const DATASET_UPPER_RE = /[A-Z]/g;
 const DATASET_KEBAB_LOWER_RE = /-([a-z])/g;
 const HTML_SPACE_RUN_RE = /[\t\n\f\r ]+/;
+const JS_SPACE_RE = /\s/;
 
 function asciiLowerChar(ch) {
   return ch.toLowerCase();
@@ -830,7 +831,16 @@ function applyRemoveAttrValue(node, key) {
 
 function invokeObserverHooks(node, key, dirtyInfo, ctx, removed) {
   if (ctx && typeof ctx.recordMutation === 'function') {
-    ctx.recordMutation(node, { attribute: key, dirty: dirtyInfo.dirty, removed: !!removed });
+    if (key === 'class') {
+      ctx.recordMutation(node, {
+        attribute: key,
+        dirty: dirtyInfo.dirty,
+        removed: !!removed,
+        oldValue: dirtyInfo.oldValue !== undefined ? dirtyInfo.oldValue : null,
+      });
+    } else {
+      ctx.recordMutation(node, { attribute: key, dirty: dirtyInfo.dirty, removed: !!removed });
+    }
   }
   const dirty = dirtyInfo.dirty;
   if (dirty === 'none') {
@@ -943,15 +953,6 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
     const added = [];
     for (const c of prevSet) if (!nextSet.has(c)) removed.push(c);
     for (const c of nextSet) if (!prevSet.has(c)) added.push(c);
-    if (added.length === 0 && removed.length === 0) {
-      applyClassesDirect(node, nextTokens);
-      if (node.attrs && hasOwnAttr(node, 'class')) delete node.attrs.class;
-      node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
-      return makeResult(
-        { changed: true, dirty: 'none', reloaded: false },
-        { added, removed, classes: nextTokens.slice(), reason: 'order-only' },
-      );
-    }
     return applyClassChange(node, nextTokens, nextSet, { added, removed }, ctx);
   }
 
@@ -1012,6 +1013,7 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
 function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
   const { added, removed } = diff;
   const beforeClasses = currentClassSet(node);
+  const beforeClassString = beforeClasses.size > 0 ? Array.from(beforeClasses).join(' ') : null;
   const removedRules = [];
   if (ctx && ctx.classRules && typeof ctx.classRules === 'object') {
     for (const cls of removed) {
@@ -1021,16 +1023,28 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
   }
 
   let nativeClassRecordsPushed = false;
-  if (shouldUseNativeMethods(node, ctx) && node.classList && typeof node.classList.add === 'function' && typeof node.classList.remove === 'function') {
-    // Native ClassList token methods run clearRuleCandidateCache, notePseudoClassChange,
-    // recordStyleMutation, markDirty and invalidateSelectorCache on real UINode without
-    // re-splitting tokens on /\s+/ (classList.value setter would corrupt tokens like \u00A0).
-    // Sync exact ordered nextTokens for positional replace / order-only, then drop _computed
-    // so the next read resolves against the final token set and cleared candidate cache.
-    if (removed.length > 0) node.classList.remove(...removed);
-    if (added.length > 0) node.classList.add(...added);
-    applyClassesDirect(node, nextTokens);
-    if (typeof node.invalidateComputed === 'function') node.invalidateComputed();
+  if (shouldUseNativeMethods(node, ctx) && node.classList && typeof node.classList.add === 'function' && typeof node.classList.remove === 'function' && 'value' in Object(node.classList)) {
+    // Single native classList.value assignment runs notePseudoClassChange,
+    // clearRuleCandidateCache, recordStyleMutation (exactly 1 TreeMutationObserver record),
+    // markDirty and invalidateSelectorCache once with no intermediate remove/add state.
+    // Host ClassList.value setter (tree.js:913-927) splits on /\s+/: safe only when no
+    // nextToken contains any JS whitespace (\u00A0, \v, \u2003 etc. would be split/dropped).
+    const hasUnsafeToken = nextTokens.some((t) => JS_SPACE_RE.test(t));
+    if (!hasUnsafeToken) {
+      node.classList.value = nextTokens.join(' ');
+    } else {
+      // Stage prevSet + unsafe added tokens in _classes and pass safe next tokens so host
+      // computes `changed` containing every real added/removed token verbatim, then write
+      // exact ordered nextTokens and drop the intermediate _computed resolved by markDirty.
+      const nextSafeTokens = [];
+      for (const t of nextTokens) if (!JS_SPACE_RE.test(t)) nextSafeTokens.push(t);
+      const prevPlusUnsafeAdded = new Set(beforeClasses);
+      for (const t of added) if (JS_SPACE_RE.test(t)) prevPlusUnsafeAdded.add(t);
+      node._classes = prevPlusUnsafeAdded;
+      node.classList.value = nextSafeTokens.join(' ');
+      applyClassesDirect(node, nextTokens);
+      if (typeof node.invalidateComputed === 'function') node.invalidateComputed();
+    }
     nativeClassRecordsPushed = true;
   } else {
     applyClassesDirect(node, nextTokens);
@@ -1100,6 +1114,11 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
     }
   }
 
+  // Pure order-only rewrite ('a b' -> 'b a') changes the class attribute string even
+  // though class token membership diff is empty; [class="..."] selectors can still match
+  // differently, so route through normal invalidation + single notification (never 'none').
+  if (dirty === 'none' && added.length === 0 && removed.length === 0) dirty = 'style';
+
   const info = {
     dirty,
     layout: dirty === 'layout',
@@ -1109,6 +1128,7 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
     hasVar: false,
     props: candidateProps,
     layoutProps: Array.from(layoutPropsFound),
+    oldValue: beforeClassString,
   };
   if (dirty !== 'none' && !nativeClassRecordsPushed) {
     invokeObserverHooks(node, 'class', info, ctx, false);
@@ -1119,7 +1139,7 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
   } else {
     node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
     if (ctx && typeof ctx.recordMutation === 'function') {
-      ctx.recordMutation(node, { attribute: 'class', dirty: 'none', classChange: { added, removed } });
+      ctx.recordMutation(node, { attribute: 'class', dirty: 'none', classChange: { added, removed }, oldValue: beforeClassString });
     }
   }
 
@@ -1129,6 +1149,7 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
       added: added.slice(),
       removed: removed.slice(),
       classes: nextTokens.slice(),
+      oldValue: beforeClassString,
       cssProps: info.props,
       layoutProps: info.layoutProps,
       nativeRecordsPushed: nativeClassRecordsPushed,
