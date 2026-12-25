@@ -112,14 +112,56 @@ function isPointerEventsNone(node, deps) {
   return effectivePointerEvents(node, deps) === 'none';
 }
 
+function isSingleNodeHidden(node, deps) {
+  if (!isObject(node)) return true;
+  if (node.visible === false || node.isVisible === false) return true;
+  if (node.hidden === true || hasAttr(node, 'hidden')) return true;
+  if (node.display === 'none') return true;
+  if (getStyleProp(node, 'display', deps) === 'none') return true;
+  const vis = getStyleProp(node, 'visibility', deps) ?? node.visibility;
+  if (typeof vis === 'string'
+    && (vis.trim().toLowerCase() === 'hidden' || vis.trim().toLowerCase() === 'collapse')) return true;
+  return false;
+}
+
+function normalizedVisibilityValue(node, deps) {
+  const raw = getStyleProp(node, 'visibility', deps) ?? (isObject(node) ? node.visibility : undefined);
+  if (typeof raw !== 'string') return null;
+  const value = raw.trim().toLowerCase();
+  return value === '' ? null : value;
+}
+
 function isNodeVisible(node, deps) {
   if (!isObject(node)) return false;
-  if (node.visible === false || node.isVisible === false) return false;
-  if (node.hidden === true || hasAttr(node, 'hidden')) return false;
-  if (node.display === 'none') return false;
-  if (getStyleProp(node, 'display', deps) === 'none') return false;
-  const vis = getStyleProp(node, 'visibility', deps) ?? node.visibility;
-  if (vis === 'hidden' || vis === 'collapse') return false;
+  // display:none / [hidden] / visible===false on any ancestor hides the
+  // whole subtree in a real browser. visibility inherits but an explicit
+  // `visible` on the node itself overrides a hidden ancestor.
+  if (isSingleNodeHidden(node, deps)) return false;
+  const ownVisibility = normalizedVisibilityValue(node, deps);
+  if (ownVisibility !== 'visible') {
+    const seen = new Set([node]);
+    let current = node.parentElement || node.parentNode || node.logicalParent || node.parent || node.hostParent || null;
+    for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
+      seen.add(current);
+      if (current.display === 'none' || getStyleProp(current, 'display', deps) === 'none'
+        || current.hidden === true || hasAttr(current, 'hidden')) return false;
+      const ancestorVis = normalizedVisibilityValue(current, deps);
+      if (ancestorVis === 'hidden' || ancestorVis === 'collapse') return false;
+      current = current.parentElement || current.parentNode || current.logicalParent || current.parent || current.hostParent || null;
+    }
+    return true;
+  }
+  // Own visibility:visible still dies under display:none / [hidden].
+  {
+    const seen = new Set([node]);
+    let current = node.parentElement || node.parentNode || node.logicalParent || node.parent || node.hostParent || null;
+    for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
+      seen.add(current);
+      if (current.display === 'none' || getStyleProp(current, 'display', deps) === 'none'
+        || current.hidden === true || hasAttr(current, 'hidden')) return false;
+      current = current.parentElement || current.parentNode || current.logicalParent || current.parent || current.hostParent || null;
+    }
+  }
 
   if (node.store && typeof node.store.getInstanceView === 'function' && node.slotIndex !== undefined) {
     try {
@@ -650,8 +692,26 @@ export function createPointerRouter(deps = {}) {
     return guardResult;
   }
 
+  function hasZeroAreaBox(node) {
+    // A hitTest distractor may carry a fully degenerate box. Only an
+    // explicit rect-like shape counts: {x,y,width,height} or
+    // {left,top,right,bottom}. Nodes without geometry fields stay eligible
+    // (the injected hitTest already proved containment).
+    const width = typeof node.width === 'number' && Number.isFinite(node.width)
+      ? node.width
+      : (typeof node.right === 'number' && typeof node.left === 'number'
+        && (typeof node.x === 'number' || typeof node.left === 'number') ? node.right - node.left : null);
+    const height = typeof node.height === 'number' && Number.isFinite(node.height)
+      ? node.height
+      : (typeof node.bottom === 'number' && typeof node.top === 'number'
+        ? node.bottom - node.top : null);
+    if (width === null || height === null) return false;
+    return width <= 0 || height <= 0;
+  }
+
   function isLogicalCandidateEligible(node, { forClick }) {
     if (!isObject(node)) return false;
+    if (hasZeroAreaBox(node)) return false;
     if (!isNodeVisible(node, deps)) return false;
     if (isPointerEventsNone(node, deps)) return false;
     if (isDisabled(node)) return false;
@@ -677,21 +737,59 @@ export function createPointerRouter(deps = {}) {
     return true;
   }
 
+  function explicitZIndex(node) {
+    if (!isObject(node)) return null;
+    const candidates = [node.zIndex, node.z_index, node.zOrder, node.paintOrder, node.order];
+    for (const value of candidates) {
+      if (typeof value === 'number' && Number.isFinite(value)) return value;
+      if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
+        return Number(value);
+      }
+    }
+    // Style may carry z-index even when the node model does not expose a field.
+    // Reading it here must not fall back to inherited values: getStyleProp only
+    // looks at the node's own computed/inline style, which matches hit-testing.
+    const styled = getStyleProp(node, 'z-index', deps);
+    if (typeof styled === 'string' && styled.trim() !== '' && styled.trim().toLowerCase() !== 'auto'
+      && Number.isFinite(Number(styled))) return Number(styled);
+    return null;
+  }
+
+  function zIndexOf(node) {
+    // Follow shell refs: logical candidates carry their paint z on the
+    // host shell ({ shell, zIndex } wrappers), not on the wrapper itself.
+    const direct = explicitZIndex(node);
+    if (direct !== null) return direct;
+    if (isObject(node)) {
+      for (const key of SHELL_REF_KEYS) {
+        const ref = node[key];
+        if (isObject(ref)) {
+          const viaRef = explicitZIndex(ref);
+          if (viaRef !== null) return viaRef;
+        }
+      }
+    }
+    return null;
+  }
+
+  function candidateOutranks(candidate, best) {
+    // Ancestor-related pair: the deeper node paints above its ancestor.
+    if (isAncestorOf(best, candidate)) return true;
+    if (isAncestorOf(candidate, best)) return false;
+    // Unrelated overlapping nodes: explicit z-index decides; auto counts
+    // as 0. Equal z falls back to later position in the hit list, which
+    // hitTest sources return in back-to-front paint order.
+    const zCandidate = zIndexOf(candidate) ?? 0;
+    const zBest = zIndexOf(best) ?? 0;
+    if (zCandidate !== zBest) return zCandidate > zBest;
+    return true;
+  }
+
   function deepestCandidate(candidates) {
     let best = null;
-    let bestScore = -1;
     for (let i = 0; i < candidates.length; i += 1) {
       const candidate = candidates[i];
-      let score = 0;
-      for (let j = 0; j < candidates.length; j += 1) {
-        if (i !== j && isAncestorOf(candidates[j], candidate)) score += 1;
-      }
-      if (typeof candidate.depth === 'number') score = score * 1000 + candidate.depth;
-      else if (typeof candidate.treeDepth === 'number') score = score * 1000 + candidate.treeDepth;
-      if (score >= bestScore) {
-        best = candidate;
-        bestScore = score;
-      }
+      if (best === null || candidateOutranks(candidate, best)) best = candidate;
     }
     return best;
   }
@@ -1164,7 +1262,17 @@ export function createPointerRouter(deps = {}) {
     if (isIrManagedShell(input.targetShell)) ensureGeometryFresh(input, input.pointerId, input.pointerType);
     const rawHit = typeof hitTest === 'function' ? hitTest(input.clientX, input.clientY, { type: 'elementFromPoint' }) : null;
     const { list } = hitCandidates(rawHit);
-    for (const item of list) {
+    // elementFromPoint returns the topmost element: scan paint order
+    // top-down (explicit z, then later position), never first-in-list.
+    const ordered = list.slice().sort((a, b) => {
+      if (isAncestorOf(a, b)) return 1;
+      if (isAncestorOf(b, a)) return -1;
+      const za = zIndexOf(a) ?? 0;
+      const zb = zIndexOf(b) ?? 0;
+      if (za !== zb) return zb - za;
+      return list.indexOf(b) - list.indexOf(a);
+    });
+    for (const item of ordered) {
       if (!isLogicalCandidateEligible(item, { forClick: false })) continue;
       const shell = mapToHostShell(item, input) || item;
       if (shell && isNodeVisible(shell, deps) && !isInertNode(shell) && !isPointerEventsNone(shell, deps)) return shell;
