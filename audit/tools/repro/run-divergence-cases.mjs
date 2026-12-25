@@ -121,7 +121,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     headless: true,
   };
   const needValue = (name, next) => {
-    if (next === undefined || String(next).startsWith('--')) throw new Error(`参数 ${name} 需要一个值`);
+    if (next === undefined || next === '' || String(next).startsWith('--')) throw new Error(`参数 ${name} 需要一个值`);
     return next;
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -130,7 +130,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     const eq = raw.indexOf('=');
     const flag = eq >= 0 ? raw.slice(0, eq) : raw;
     const inlineVal = eq >= 0 ? raw.slice(eq + 1) : undefined;
-    const take = () => (inlineVal !== undefined ? inlineVal : needValue(flag, argv[++i]));
+    const take = () => (inlineVal !== undefined ? needValue(flag, inlineVal) : needValue(flag, argv[++i]));
     switch (flag) {
       case '--mode': {
         const mode = take();
@@ -374,6 +374,7 @@ export function resolveStaticRequest(urlPath, mounts) {
   let decoded = String(urlPath || '/').split('?')[0].split('#')[0];
   try { decoded = decodeURIComponent(decoded); } catch { return null; }
   if (decoded.includes('\0')) return null;
+  if (decoded.includes('%')) return null;
   for (const mount of mounts) {
     const prefix = mount.prefix.endsWith('/') ? mount.prefix : mount.prefix + '/';
     if (decoded === prefix.slice(0, -1) || decoded.startsWith(prefix)) {
