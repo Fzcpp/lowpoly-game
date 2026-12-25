@@ -273,7 +273,21 @@ export function buildMarkdownReport(results) {
   L.push(`| \`wallToSettled\` (ms，含 ≥3 稳定 rAF + 一次 \`gl.finish()\`) | ${cold1.wallToSettled} | ${d2.coldMount.wallToSettled} |`);
   L.push(`| 稳态每帧 GL draw calls / \`useProgram\` | ${cold1.drawCallsPerSteadyFrame} / ${cold1.steadyGlFinishFrame ? cold1.steadyGlFinishFrame.useProgram : 1} | ${d2.coldMount.drawCallsPerSteadyFrame} / ${d2.coldMount.steadyGlFinishFrame ? d2.coldMount.steadyGlFinishFrame.useProgram : 1} |`);
   L.push(`| 稳态无脏槽时 \`bufferSubData\` 次数/字节 | ${cold1.steadyFrame ? cold1.steadyFrame.bufferSubDataCalls + ' / ' + cold1.steadyFrame.bufferSubDataBytes : '0 / 0'} | ${d2.coldMount.steadyFrame ? d2.coldMount.steadyFrame.bufferSubDataCalls + ' / ' + d2.coldMount.steadyFrame.bufferSubDataBytes : '0 / 0'} |`);
-  L.push(`| 冷挂载 \`measureText\` / wasm 实例化增量 | ${cold1.kernelPathEvidence.measureTextCallsDuringMountIR} / ${cold1.kernelPathEvidence.wasmInstantiateCallsDuringMountIR} | ${d2.coldMount.kernelPathEvidence.measureTextCallsDuringMountIR} / ${d2.coldMount.kernelPathEvidence.wasmInstantiateCallsDuringMountIR} |`);
+  const kp1 = cold1.kernelPathEvidence;
+  const kp2 = d2.coldMount.kernelPathEvidence;
+  const hasMeasureTextExcludingBake = typeof kp1.measureTextCallsDuringMountIRExcludingGlyphAtlasBake === 'number'
+    || typeof kp2.measureTextCallsDuringMountIRExcludingGlyphAtlasBake === 'number';
+  const fmtMeasureTextCell = (kp) => {
+    if (typeof kp.measureTextCallsDuringMountIRExcludingGlyphAtlasBake === 'number') {
+      return `${kp.measureTextCallsDuringMountIRExcludingGlyphAtlasBake}（raw=${kp.measureTextCallsDuringMountIR}，其中一次性 glyph atlas bake=${fmt(kp.glyphAtlasBakeMeasureTextCallsDuringMountIR)}）`;
+    }
+    return `${kp.measureTextCallsDuringMountIR}`;
+  };
+  if (hasMeasureTextExcludingBake) {
+    L.push(`| 冷挂载 \`measureText\`（排除一次性 glyph atlas bake；raw/bake 见括号）/ wasm 实例化增量 | ${fmtMeasureTextCell(kp1)} / ${kp1.wasmInstantiateCallsDuringMountIR} | ${fmtMeasureTextCell(kp2)} / ${kp2.wasmInstantiateCallsDuringMountIR} |`);
+  } else {
+    L.push(`| 冷挂载 \`measureText\` / wasm 实例化增量 | ${kp1.measureTextCallsDuringMountIR} / ${kp1.wasmInstantiateCallsDuringMountIR} | ${kp2.measureTextCallsDuringMountIR} / ${kp2.wasmInstantiateCallsDuringMountIR} |`);
+  }
   L.push('');
   L.push('**冷挂载口径诚实说明**：');
   if (ownRust) {
@@ -287,7 +301,11 @@ export function buildMarkdownReport(results) {
     const b1e = (boot1 && boot1.evidence) || {};
     const b1t = (boot1 && boot1.stageTimingsMs) || {};
     const stageSummary = Object.entries(b1t).map(([k, v]) => `${k}=${fmt(v)}ms`).join(', ');
-    L.push(`- **引擎级 boot prewarm 单列披露（M252）**：DPR1 \`bootPrewarmMs=${fmt(boot1 && boot1.bootPrewarmMs)}ms\`、DPR2 \`bootPrewarmMs=${fmt(boot2 && boot2.bootPrewarmMs)}ms\`（阶段：${stageSummary || 'n/a'}）；仅引擎级资源（performed: ${b1p}），**不计入 M1 冷挂载 ≤20ms 门**。冷挂载计时从真实 \`mountIR\` 调用开始（\`tTrigger\` → \`mountIR\`），冷模板状态（目标模板编译在 mountIR 内），\`coldMount.frameMs\` 仍取保守 max(raw rAF 样本, syncMs)。boundary 证据（DPR1）：target mountTree=${fmt(b1e.targetMountTreeCallsAtBoot)}、audit_step=${fmt(b1e.targetAuditStepCallsAtBoot)}、style/text encode=${fmt(b1e.targetStyleTextEncodeCallsAtBoot)}、target templates compiled at boot=${fmt(b1e.targetTemplatesCompiledAtBoot)}、target drawPlan=${fmt(b1e.targetDrawPlanConstructedAtBoot)}、target pool=${fmt(b1e.targetInstancePoolAllocatedAtBoot)}、glyph atlas at boot=${fmt(b1e.glyphAtlasBuiltAtBoot)}、GL target uploads=${fmt(b1e.glTargetDataUploadsAtBoot)}。`);
+    const b1mt = kp1.measureTextCallsDuringMountIRExcludingGlyphAtlasBake;
+    const coldMeasureTextNote = typeof b1mt === 'number'
+      ? `冷挂载 \`measureText\` 排除一次性 glyph atlas bake 后为 ${b1mt}（raw=${fmt(kp1.measureTextCallsDuringMountIR)}，其中 glyph atlas bake=${fmt(kp1.glyphAtlasBakeMeasureTextCallsDuringMountIR)}；\`hudBurst.atlasBuildMeasureTextCallsOnceAtInit=${fmt(hud1.kernelPathEvidence.atlasBuildMeasureTextCallsOnceAtInit)}\`）。`
+      : '';
+    L.push(`- **引擎级 boot prewarm 单列披露（M252）**：DPR1 \`bootPrewarmMs=${fmt(boot1 && boot1.bootPrewarmMs)}ms\`、DPR2 \`bootPrewarmMs=${fmt(boot2 && boot2.bootPrewarmMs)}ms\`（阶段：${stageSummary || 'n/a'}）；仅引擎级资源（performed: ${b1p}），**不计入 M1 冷挂载 ≤20ms 门**。冷挂载计时从真实 \`mountIR\` 调用开始（\`tTrigger\` → \`mountIR\`），冷模板状态（目标模板编译在 mountIR 内），\`coldMount.frameMs\` 仍取保守 max(raw rAF 样本, syncMs)。${coldMeasureTextNote}boundary 证据（DPR1）：target mountTree=${fmt(b1e.targetMountTreeCallsAtBoot)}、audit_step=${fmt(b1e.targetAuditStepCallsAtBoot)}、style/text encode=${fmt(b1e.targetStyleTextEncodeCallsAtBoot)}（probe=${fmt(b1e.styleTextEncodeProbe)}）、target templates compiled at boot=${fmt(b1e.targetTemplatesCompiledAtBoot)}、target drawPlan=${fmt(b1e.targetDrawPlanConstructedAtBoot)}、target pool=${fmt(b1e.targetInstancePoolAllocatedAtBoot)}、glyph atlas at boot=${fmt(b1e.glyphAtlasBuiltAtBoot)}、GL target uploads=${fmt(b1e.glTargetDataUploadsAtBoot)}、glBufferDataCallsAtBoot=${fmt(b1e.glBufferDataCallsAtBoot)}、glBufferDataBytesAtBoot=${fmt(b1e.glBufferDataBytesAtBoot)}B（仅静态 quad VBO）、glInstanceBufferAllocatedAtBoot=${fmt(b1e.glInstanceBufferAllocatedAtBoot)}、glInstanceBufferBytesAtBoot=${fmt(b1e.glInstanceBufferBytesAtBoot)}B、glParamTextureAllocatedAtBoot=${fmt(b1e.glParamTextureAllocatedAtBoot)}、glTexImage2DLargeCallsAtBoot=${fmt(b1e.glTexImage2DLargeCallsAtBoot)}；GPU 实例缓冲 + 实例 VAO 属性 + 32 行 param table 纹理在计时内首个 \`mountIR\` 分配。`);
   }
   L.push('- 计时前做了 2 个 rAF 合成器预热帧（只画清屏、不预建业务实例），避免 headless SwiftShader 首次合成器启动（可达 1–2s）混入业务实例冷挂载；29 个业务组件实例全部在预热后由全新 `createRuntime` + 新 `drawPlan` 创建。`wallToSettled` 因 headless 无 vsync 节流的 rAF 间隔很大而显著拉长，如实同报。');
   L.push('');

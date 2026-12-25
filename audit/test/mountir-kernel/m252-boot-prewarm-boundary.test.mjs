@@ -60,6 +60,7 @@ function makeBootRecord({ bootPrewarmMs, kernelMode = 'own-rust', performed, evi
     bootPrewarmMs,
     stageTimingsMs: {
       'module-load': 12.5,
+      'module-graph-load': 4.5,
       'font-shaper-open': 18.25,
       'engine-init': 2.5,
       'webgl-context-shader-compile-link': 24.75,
@@ -75,6 +76,7 @@ function makeBootRecord({ bootPrewarmMs, kernelMode = 'own-rust', performed, evi
       'engine-init',
     ],
     evidence: {
+      kernelMode,
       documentAvailable: true,
       webglPipelineCreated: true,
       mountIRCallCountAtBoot: 0,
@@ -83,6 +85,8 @@ function makeBootRecord({ bootPrewarmMs, kernelMode = 'own-rust', performed, evi
       targetAuditStepCallsAtBoot: 0,
       targetAuditStepFullCallsAtBoot: 0,
       targetStyleTextEncodeCallsAtBoot: 0,
+      styleTextEncodeProbe: 'own-kernel-session._cacheStats',
+      styleTextEncodeCountersAtBoot: { styleRecordEncodes: 0, textBundleEncodes: 0, tagEncodes: 0 },
       targetTemplatesCompiledAtBoot: false,
       targetDrawPlanConstructedAtBoot: false,
       targetInstancePoolAllocatedAtBoot: false,
@@ -90,9 +94,24 @@ function makeBootRecord({ bootPrewarmMs, kernelMode = 'own-rust', performed, evi
       glyphAtlasBuiltAtBoot: false,
       glyphAtlasDeferredToFirstMountIR: true,
       glTargetDataUploadsAtBoot: 0,
+      glBufferSubDataCallsAtBoot: 0,
+      glTexImage2DFromCanvasCallsAtBoot: 0,
+      glBufferDataCallsAtBoot: 1,
+      glBufferDataBytesAtBoot: 32,
+      glInstanceBufferAllocatedAtBoot: false,
+      glInstanceBufferBytesAtBoot: 0,
+      glTexImage2DCallsAtBoot: 2,
+      glTexImage2DBytesAtBoot: 20,
+      glTexImage2DLargeCallsAtBoot: 0,
+      glParamTextureAllocatedAtBoot: false,
       wasmKernelCompiledInPageBoot: true,
+      wasmCompileInstantiateStageMs: 31.5,
       wasmInstantiateCallsAtBoot: 1,
+      wasmInstantiateCallsTotalSeenByProbe: 1,
+      kernelBundleAtBootIsEnginePlaceholder: true,
       kernelCountersBeforeFirstMount: { mountTreeCalls: 0, updateDeltaCalls: 0, auditStepCalls: 0, auditStepFullCalls: 0 },
+      moduleLoadStageMeasured: true,
+      moduleLoadStartSource: 'index-inline-pre-module-script',
       ...evidence,
     },
   });
@@ -113,7 +132,11 @@ function makeOwnRustResults({ withBootPrewarm = true } = {}) {
         rowT: d === 1 ? 31.5 : 44.25,
         wallToSettled: d === 1 ? 210.5 : 290.25,
         coldSyncMs: d === 1 ? 22.4 : 18.75,
-        mountTiming: { syncTotalMs: d === 1 ? 22.5 : 18.8, timingStart: 'mountIR-invocation', bootPrewarmIncludedInSyncMs: false },
+        mountTiming: {
+          syncTotalMs: d === 1 ? 22.5 : 18.8,
+          ...(withBootPrewarm ? { timingStart: 'mountIR-invocation' } : {}),
+          bootPrewarmIncludedInSyncMs: false,
+        },
         kernelPathEvidence: { ownKernel: { kernelBoxCount: 211, kernelCounters: { mountTreeCalls: 1 } } },
       },
       viewportActual: {
@@ -291,7 +314,10 @@ test('M252 own-rust page boot prewarm: engine resources only (wasm compile/insta
   assert.deepEqual(bp.forbidden, [...ENGINE_BOOT_PREWARM_FORBIDDEN_IDS]);
 
   // Allowed engine-level prewarm happened at boot: kernel wasm compile/instantiate + engine init.
-  assert.ok(bp.performed.includes('module-load'));
+  // Node API call has no module-load stage, so module-load must not be claimed in performed.
+  assert.equal(bp.performed.includes('module-load'), false);
+  assert.equal(bp.evidence.moduleLoadStageMeasured, false);
+  assert.equal(bp.evidence.moduleLoadStartSource, 'not-measured');
   assert.ok(bp.performed.includes('wasm-compile'));
   assert.ok(bp.performed.includes('wasm-instantiate'));
   assert.ok(bp.performed.includes('engine-init'));
@@ -307,11 +333,18 @@ test('M252 own-rust page boot prewarm: engine resources only (wasm compile/insta
   assert.equal(ev.targetAuditStepCallsAtBoot, 0);
   assert.equal(ev.targetAuditStepFullCallsAtBoot, 0);
   assert.equal(ev.targetStyleTextEncodeCallsAtBoot, 0);
+  assert.equal(ev.styleTextEncodeProbe, 'own-kernel-session._cacheStats');
+  assert.deepEqual(ev.styleTextEncodeCountersAtBoot, { styleRecordEncodes: 0, textBundleEncodes: 0, tagEncodes: 0 });
   assert.equal(ev.targetTemplatesCompiledAtBoot, false);
   assert.equal(ev.targetDrawPlanConstructedAtBoot, false);
   assert.equal(ev.targetInstancePoolAllocatedAtBoot, false);
   assert.equal(ev.glyphAtlasBuiltAtBoot, false);
   assert.equal(ev.glTargetDataUploadsAtBoot, 0);
+  assert.equal(ev.glBufferDataCallsAtBoot, 0);
+  assert.equal(ev.glBufferDataBytesAtBoot, 0);
+  assert.equal(ev.glInstanceBufferAllocatedAtBoot, false);
+  assert.equal(ev.glInstanceBufferBytesAtBoot, 0);
+  assert.equal(ev.glTexImage2DLargeCallsAtBoot, 0);
   assert.equal(ev.wasmKernelCompiledInPageBoot, true);
   assert.ok(ev.kernelCountersBeforeFirstMount, 'own-rust boot captures kernel counters before first mount');
   for (const key of ['mountTreeCalls', 'updateDeltaCalls', 'auditStepCalls', 'auditStepFullCalls', 'auditStepDeltaCalls']) {
@@ -400,9 +433,10 @@ test('M252 engine placeholder plan/bundle: no target bundle compile, no target i
   assert.equal(plan.enginePlaceholder, true);
   assert.equal(plan.targetBundleCompiled, false);
   assert.equal(plan.bundleId, ENGINE_PLACEHOLDER_BUNDLE_ID);
-  assert.equal(plan.pool.capacity, ENGINE_INSTANCE_BUFFER_CAPACITY);
+  assert.equal(plan.pool.capacity, 0, 'placeholder carries no target instance pool capacity (GPU buffer allocated in mountIR)');
   assert.equal(plan.pool.slotCount, 0);
   assert.equal(plan.pool.slotF32, null, 'placeholder must not allocate the 16384x52 (3.25MiB) target instance pool');
+  assert.equal(ENGINE_INSTANCE_BUFFER_CAPACITY, 16384);
   assert.deepEqual(plan.getDrawSegments(), []);
   assert.deepEqual(plan.flushUploads(), []);
   assert.deepEqual(plan.components, []);
@@ -437,7 +471,8 @@ test('M252 prototype branch stays compatible: boot prewarm record exists with en
   assert.equal(bp.kernelMode, 'prototype');
   assert.equal(bp.includedIn20msGate, false);
   assert.deepEqual(bp.boundaryViolations, []);
-  assert.deepEqual(bp.performed, ['module-load', 'engine-init']);
+  assert.deepEqual(bp.performed, ['engine-init']);
+  assert.equal(bp.evidence.moduleLoadStageMeasured, false);
   assert.equal(bp.performed.some((id) => ENGINE_BOOT_PREWARM_FORBIDDEN_IDS.includes(id)), false);
   assert.equal(bp.evidence.targetTemplatesCompiledAtBoot, false);
   assert.equal(bp.evidence.targetDrawPlanConstructedAtBoot, false);
@@ -646,8 +681,10 @@ test('M252 runner wiring: results summarize boot prewarm per DPR, stage list is 
     'tools/mountir/run-mountir.mjs',
     'tools/mountir/render-report.mjs',
     'prototypes/mountir/mountir.mjs',
+    'prototypes/mountir/renderer.mjs',
     'prototypes/mountir/index.html',
     'test/mountir-kernel/m252-boot-prewarm-boundary.test.mjs',
+    'test/mountir-kernel/m252-r2-p1-p2-regressions.test.mjs',
   ];
   for (const rel of lfFiles) {
     const raw = fs.readFileSync(path.join(AUDIT_DIR, rel), 'utf8');

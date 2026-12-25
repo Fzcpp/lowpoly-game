@@ -32,6 +32,8 @@ import {
 import {
   buildResultsBootPrewarmSummary,
   readBootPrewarmRecordFromResults,
+  findBootPrewarmBoundaryViolations,
+  resultsRequireBootPrewarm,
 } from './boot-prewarm-manifest.mjs';
 
 
@@ -1039,6 +1041,81 @@ async function runKernelTeethScenario(browser, origin, dpr, pageSetup) {
   }
 }
 
+/**
+ * M252-R2 P2-1: boot prewarm post checks. New-runner results (cold mount timing starts at
+ * mountIR) MUST carry a bootPrewarm record per DPR; missing records fail closed. Legacy
+ * M35/M243 results (no timingStart) skip these checks entirely.
+ * Exported for directed tests.
+ */
+export function evaluateBootPrewarmPostChecks(results) {
+  const checks = [];
+  const newRunner = resultsRequireBootPrewarm(results);
+  for (const d of ['1', '2']) {
+    const ev = results.dprEvidence && results.dprEvidence[d];
+    const cold = ev && ev.coldMount;
+    const mt = cold && cold.mountTiming;
+    const isNewRunnerDpr = Boolean(mt && mt.timingStart === 'mountIR-invocation');
+    const rec = readBootPrewarmRecordFromResults(results, d);
+    if (isNewRunnerDpr) {
+      checks.push({
+        name: `dpr${d}.bootPrewarmRecordPresentForNewRunner`,
+        pass: Boolean(rec),
+        value: rec ? { bootPrewarmMs: rec.bootPrewarmMs } : null,
+      });
+    }
+    if (!rec) continue;
+    const violations = findBootPrewarmBoundaryViolations(rec);
+    const evd = rec.evidence || {};
+    checks.push({
+      name: `dpr${d}.bootPrewarmNoTargetComponentLevelPrewarm`,
+      pass: violations.length === 0,
+      value: {
+        boundaryViolations: violations,
+        mountTreeCallsAtBoot: evd.targetMountTreeCallsAtBoot,
+        updateDeltaCallsAtBoot: evd.targetUpdateDeltaCallsAtBoot,
+        auditStepCallsAtBoot: evd.targetAuditStepCallsAtBoot,
+        styleTextEncodeCallsAtBoot: evd.targetStyleTextEncodeCallsAtBoot,
+        targetTemplatesCompiledAtBoot: evd.targetTemplatesCompiledAtBoot,
+        targetDrawPlanConstructedAtBoot: evd.targetDrawPlanConstructedAtBoot,
+        targetInstancePoolAllocatedAtBoot: evd.targetInstancePoolAllocatedAtBoot,
+        glyphAtlasBuiltAtBoot: evd.glyphAtlasBuiltAtBoot,
+        glBufferDataCallsAtBoot: evd.glBufferDataCallsAtBoot,
+        glBufferDataBytesAtBoot: evd.glBufferDataBytesAtBoot,
+        glInstanceBufferAllocatedAtBoot: evd.glInstanceBufferAllocatedAtBoot,
+        glInstanceBufferBytesAtBoot: evd.glInstanceBufferBytesAtBoot,
+        glTexImage2DLargeCallsAtBoot: evd.glTexImage2DLargeCallsAtBoot,
+        moduleLoadStageMeasured: evd.moduleLoadStageMeasured,
+      },
+    });
+  }
+  const summary = results.bootPrewarm && results.bootPrewarm.disclosure ? results.bootPrewarm.disclosure : null;
+  if (summary) {
+    checks.push({
+      name: 'bootPrewarmEngineLevelOnlyExcludedFrom20msGate',
+      pass: summary.includedIn20msGate === false
+        && summary.excludedFrom20msGate === true
+        && summary.measured === true
+        && summary.evidenceCompleteAll === true
+        && typeof summary.bootPrewarmMs === 'number'
+        && summary.bootPrewarmMs >= 0,
+      value: {
+        bootPrewarmMs: summary.bootPrewarmMs,
+        bootPrewarmMsPerDpr: summary.bootPrewarmMsPerDpr,
+        includedIn20msGate: summary.includedIn20msGate,
+        measured: summary.measured,
+        evidenceCompleteAll: summary.evidenceCompleteAll,
+      },
+    });
+  } else if (newRunner) {
+    checks.push({
+      name: 'bootPrewarmEngineLevelOnlyExcludedFrom20msGate',
+      pass: false,
+      value: { measured: false, reason: 'new-runner results (timingStart=mountIR-invocation) missing bootPrewarm summary' },
+    });
+  }
+  return checks;
+}
+
 function computePostChecks(results) {
   const checks = [];
   for (const d of ['1', '2']) {
@@ -1062,34 +1139,7 @@ function computePostChecks(results) {
   }
   const kt = results.kernelStepTeeth;
   checks.push({ name: 'kernelStepWrapperTeethSyntheticWasmDelta1', pass: Boolean(kt && kt.ok && kt.kernelStepWrappedCallDelta === 1), value: kt });
-  if (results.bootPrewarm && results.bootPrewarm.disclosure) {
-    const bp = results.bootPrewarm.disclosure;
-    checks.push({
-      name: 'bootPrewarmEngineLevelOnlyExcludedFrom20msGate',
-      pass: bp.includedIn20msGate === false && bp.excludedFrom20msGate === true && bp.measured === true && typeof bp.bootPrewarmMs === 'number' && bp.bootPrewarmMs >= 0,
-      value: { bootPrewarmMs: bp.bootPrewarmMs, bootPrewarmMsPerDpr: bp.bootPrewarmMsPerDpr, includedIn20msGate: bp.includedIn20msGate, measured: bp.measured },
-    });
-    for (const d of ['1', '2']) {
-      const rec = readBootPrewarmRecordFromResults(results, d);
-      if (!rec) continue;
-      const violations = Array.isArray(rec.boundaryViolations) ? rec.boundaryViolations : [];
-      const ev = rec.evidence || {};
-      checks.push({
-        name: `dpr${d}.bootPrewarmNoTargetComponentLevelPrewarm`,
-        pass: violations.length === 0,
-        value: {
-          mountTreeCallsAtBoot: ev.targetMountTreeCallsAtBoot,
-          auditStepCallsAtBoot: ev.targetAuditStepCallsAtBoot,
-          styleTextEncodeCallsAtBoot: ev.targetStyleTextEncodeCallsAtBoot,
-          targetTemplatesCompiledAtBoot: ev.targetTemplatesCompiledAtBoot,
-          targetDrawPlanConstructedAtBoot: ev.targetDrawPlanConstructedAtBoot,
-          targetInstancePoolAllocatedAtBoot: ev.targetInstancePoolAllocatedAtBoot,
-          glyphAtlasBuiltAtBoot: ev.glyphAtlasBuiltAtBoot,
-          boundaryViolations: violations,
-        },
-      });
-    }
-  }
+  checks.push(...evaluateBootPrewarmPostChecks(results));
   results.prototypeFunctionalChecks = checks;
   results.prototypeFunctionalAllPass = checks.every((c) => c.pass);
   return buildMarkdownReport(results);
@@ -1602,6 +1652,11 @@ async function main() {
       if (results.bootPrewarm && results.bootPrewarm.disclosure) {
         const bp = results.bootPrewarm.disclosure;
         console.log(`[boot-prewarm] engine-level only; includedIn20msGate=${bp.includedIn20msGate}; bootPrewarmMs DPR1=${bp.bootPrewarmMsPerDpr[1]} / DPR2=${bp.bootPrewarmMsPerDpr[2]} (disclosed separately, cold mount clock starts at mountIR)`);
+      }
+      if (resultsRequireBootPrewarm(results) && (!results.bootPrewarm || !results.bootPrewarm.disclosure || results.bootPrewarm.disclosure.measured !== true)) {
+        results.bootPrewarmMissingForNewRunner = true;
+        console.error('[boot-prewarm] new-runner results (timingStart=mountIR-invocation) missing bootPrewarm record — fail-closed');
+        process.exitCode = 1;
       }
     }
 
