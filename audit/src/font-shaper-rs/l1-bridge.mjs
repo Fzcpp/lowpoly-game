@@ -942,8 +942,13 @@ function createStandaloneCore(options, primaryShaper) {
         return { code, ok: code === 0, reason: result.reason || shapingReasonForCode(code) };
       }
       return { code: 0, ok: true, reason: 'ok' };
-    } catch {
-      return { code: 0, ok: true, reason: 'ok' };
+    } catch (err) {
+      // Fail closed: a font that cannot be checked must never be treated as
+      // shapeable. report the exception in the result instead of silently
+      // returning ok; callers that probe sequence support (penRun gating)
+      // must refuse unsupported sequences rather than meter them as plain
+      // dual-glyph advances.
+      return { code: 41, ok: false, reason: 'unsupported-ligature', error: err && err.message ? err.message : String(err) };
     }
   }
 
@@ -1501,29 +1506,107 @@ function attachCommonMethods(target, core, boundOpts = {}) {
 
   // Object view for penRun advancesRef auto-discovery: pen-run.mjs checks `typeof ref === 'object'`
   // before reading `ref.getKerning`, so expose a non-function advancesRef alongside the callable provider.
+  //
+  // P1 (M124 R1) sequence poisoning: penRun resolves advances strictly per code
+  // point via resolveBaseAdvance(fk, cp) — it never calls checkShaping. A bare
+  // advancesRef therefore metered GSUB ligature sequences (e.g. 'AV') as plain
+  // dual-glyph widths at tier 1. penRun calls resolveBaseAdvance once per code
+  // point in run order, then calls the kerning resolver for every adjacent
+  // pair. The ref exploits that order: it remembers the previous cp of the
+  // current burst and poisons (returns undefined) the current cp when the
+  // directional pair (prev, cp) is an unsupported GSUB substitution — the
+  // same probe perCharAdvanceResolver uses with an explicit prev. Any kern
+  // call ends the burst (penRun always kerns after its base-advance burst),
+  // so the tracker resets between runs. Pair probes are cached per
+  // (fk, prev, cp); fonts without GSUB lookups short-circuit in Rust.
+  const poisonCache = new Map();
+  const MAX_POISON_CACHE_ENTRIES = 8192;
+  function pairIsUnsupported(fk, a, b) {
+    const key = `${fk}|${a}|${b}`;
+    let hit = poisonCache.get(key);
+    if (hit === undefined) {
+      const res = core.checkShapingForFontKeyId(fk, [a, b], boundSizePx);
+      hit = !res.ok && isUnsupportedShapingCode(res.code);
+      if (poisonCache.size < MAX_POISON_CACHE_ENTRIES) poisonCache.set(key, hit);
+    }
+    return hit;
+  }
+  const lastCpByFk = new Map();
+  function resolveBaseAdvancePoisoned(fk, cpRaw) {
+    const cp = normalizeCodePoint(cpRaw);
+    if (cp >= 0 && !isCombiningMarkOrVariationSelector(cp)) {
+      // Poison only fires for adjacent cps inside one penRun burst: the
+      // tracker holds at most the previous cp, and kern calls clear it, so a
+      // lone per-cp lookup (or a fresh burst) can never pair across runs.
+      const prev = lastCpByFk.get(fk);
+      lastCpByFk.set(fk, cp);
+      if (prev !== undefined && pairIsUnsupported(fk, prev, cp)) {
+        return undefined;
+      }
+    }
+    return target.resolveBaseAdvance(fk, cpRaw);
+  }
+  // NOTE: target.resolveBaseAdvance stays the plain per-cp lookup — direct
+  // callers querying a single code point must still get its advance (existing
+  // tests pin provider.resolveBaseAdvance(fk, cp) for every cp). Only the
+  // advancesRef handed to penRun carries burst poisoning, because penRun's
+  // per-run call order (base burst, then kern calls) is what makes the burst
+  // boundary observable. Kern calls also end a burst: they only happen after
+  // a run's base-advance burst has finished.
+  // Shared with createFontShaperGlyphProvider (packTextRun path): resolveChar-
+  // Advance falls back to getGlyph synthesis when resolveBaseAdvance returns
+  // undefined, so glyph synthesis must consult the same burst tracker rather
+  // than the plain lookup, or the pack path resurrects the refused ligature.
+  const burstPoison = {
+    resolveBaseAdvance: resolveBaseAdvancePoisoned,
+    resetBurst: () => lastCpByFk.clear(),
+    isPoisoned: (fk, cpRaw) => {
+      const cp = normalizeCodePoint(cpRaw);
+      if (cp < 0 || isCombiningMarkOrVariationSelector(cp)) return false;
+      const prev = lastCpByFk.get(fk);
+      return prev !== undefined && pairIsUnsupported(fk, prev, cp);
+    },
+    noteCp: (fk, cpRaw) => {
+      const cp = normalizeCodePoint(cpRaw);
+      if (cp >= 0 && !isCombiningMarkOrVariationSelector(cp)) lastCpByFk.set(fk, cp);
+    },
+  };
+  function kerningResolverPoisoned(fontKeyId, left, right) {
+    lastCpByFk.clear();
+    return kernPxForPairPub(fontKeyId, left, right);
+  }
+  function kernPxForPairPub(fontKeyId, left, right) {
+    if (!defaultIncludeKerning) return 0;
+    return core.kernPxForFontKeyId(fontKeyId, left, right, boundSizePx, true);
+  }
   const advancesObject = {
     advanceResolverArg: 'fontKeyId_cp',
     hasKerning: defaultIncludeKerning,
     usesStaticPrebaked: false,
     isRuntimeCharCache: true,
-    resolveBaseAdvance: (fk, cp) => target.resolveBaseAdvance(fk, cp),
-    getCharAdvance: (fk, cp) => target.resolveBaseAdvance(fk, cp),
+    resolveBaseAdvance: resolveBaseAdvancePoisoned,
+    getCharAdvance: resolveBaseAdvancePoisoned,
     getAdvance: (cp) => target.getAdvance(cp),
     checkShaping: (fk, codePoints) => core.checkShapingForFontKeyId(fk, codePoints, boundSizePx),
     getKerning: function getKerning(fontKeyId, left, right) {
-      return target.kerningResolver(fontKeyId, left, right);
+      // Auto-discovery kern path used by penRun when no explicit kerningResolver
+      // is supplied: it also only runs after the base-advance burst, so it
+      // clears the burst tracker exactly like kerningResolverPoisoned.
+      lastCpByFk.clear();
+      return kernPxForPairPub(fontKeyId, left, right);
     },
-    kerningResolver: target.kerningResolver,
+    kerningResolver: kerningResolverPoisoned,
   };
   target.advancesRef = advancesObject;
   target.penRef = advancesObject;
   target.perCharAdvanceResolver = perCharAdvanceResolver;
+  Object.defineProperty(target, '_burstPoison', { value: burstPoison, enumerable: false, configurable: true });
 
   Object.defineProperty(target, 'penRunSpec', {
     get: () => ({
       advancesRef: advancesObject,
       advanceResolverArg: 'fontKeyId_cp',
-      kerningResolver: target.kerningResolver,
+      kerningResolver: kerningResolverPoisoned,
     }),
     enumerable: true,
   });
@@ -1552,7 +1635,7 @@ function attachCommonMethods(target, core, boundOpts = {}) {
       fontKeyId,
       advancesRef,
       advanceResolverArg: 'fontKeyId_cp',
-      kerningResolver: target.kerningResolver,
+      kerningResolver: kerningResolverPoisoned,
     };
   };
 
@@ -1796,6 +1879,23 @@ export function createFontShaperGlyphProvider(shaperOrProvider, options = {}) {
     ? provider.kerningResolver
     : (fk, l, r) => provider.getKerning(l, r);
 
+  // P1 (M124 R1) production pack path: packTextRun resolves advances through
+  // this glyph provider per code point (pack-text-slots
+  // createAdvanceResolverForPen -> resolveCharAdvance -> resolveBaseAdvance)
+  // and only checks pen.reason afterwards, so a bare penRunSpec fix alone
+  // leaves packTextRun metering ligatures at tier 1. Reuse the bridge's own
+  // poisoned advancesRef when the provider carries one (createFontShaper-
+  // AdvanceProvider): its resolveBaseAdvance is burst-poisoned by penRun's
+  // call order, and this provider's getCharAdvance now delegates to it.
+  // resolveCharAdvance also falls back to getGlyph synthesis when the advance
+  // lookup refuses, so getGlyph consults the same burst tracker (isPoisoned)
+  // and records the cp (noteCp); kern calls reset the burst via the shared
+  // kerningResolver. Providers without an advancesRef keep plain resolution.
+  const burst = provider._burstPoison || null;
+  const refBase = provider.advancesRef && typeof provider.advancesRef.resolveBaseAdvance === 'function'
+    ? (fk, cp) => provider.advancesRef.resolveBaseAdvance(fk, cp)
+    : (fk, cp) => provider.resolveBaseAdvance(fk, cp);
+
   return {
     fontKeyId: fkDefault,
     defaultFontKeyId: fkDefault,
@@ -1804,26 +1904,39 @@ export function createFontShaperGlyphProvider(shaperOrProvider, options = {}) {
     usesStaticPrebaked: false,
     isRuntimeCharCache: true,
     hasKerning: provider.hasKerning !== undefined ? Boolean(provider.hasKerning) : true,
-    getCharAdvance: (fk, cp) => provider.resolveBaseAdvance(fk, cp),
-    resolveBaseAdvance: (fk, cp) => provider.resolveBaseAdvance(fk, cp),
-    getAdvance: (fkOrCp, maybeCp) => (maybeCp !== undefined ? provider.resolveBaseAdvance(fkOrCp, maybeCp) : provider.getAdvance(fkOrCp)),
+    getCharAdvance: (fk, cp) => refBase(fk, cp),
+    resolveBaseAdvance: (fk, cp) => refBase(fk, cp),
+    getAdvance: (fkOrCp, maybeCp) => (maybeCp !== undefined ? refBase(fkOrCp, maybeCp) : provider.getAdvance(fkOrCp)),
     // Length-2 (left, right) closures bound to opts.fontKeyId (or provider default): M53 resolveKernDelta
     // calls fn(left, right) when fn.length <= 2, and length >= 3 as fn(fontKeyId, left, right).
+    // Kern calls end a poison burst: packTextRun's glyph pass starts from the
+    // first glyph of the next run, so without this reset the previous run's
+    // last cp would falsely pair with the next run's first cp.
     getKerning: function getKerning(left, right) {
+      if (burst) burst.resetBurst();
       return kernResolver(fkDefault, left, right);
     },
     kern: function kern(left, right) {
+      if (burst) burst.resetBurst();
       return kernResolver(fkDefault, left, right);
     },
     measureRun: (text, fontSpec) => provider.measureRun(text, fontSpec),
     buildTextBundle: (text, fontSpec) => provider.buildTextBundle(text, fontSpec),
     sizeBucketOf: (fontSizePx) => (glyphTable && typeof glyphTable.sizeBucketOf === 'function' ? glyphTable.sizeBucketOf(fontSizePx) : 0),
     getGlyph: (fk, cp, sizeBucketPx) => {
+      if (burst && burst.isPoisoned(fk, cp)) {
+        burst.noteCp(fk, cp);
+        return null;
+      }
       if (glyphTable && typeof glyphTable.getGlyph === 'function') {
         const hit = glyphTable.getGlyph(fk, cp, sizeBucketPx);
-        if (hit) return hit;
+        if (hit) {
+          if (burst) burst.noteCp(fk, cp);
+          return hit;
+        }
       }
       if (!syntheticGlyphUv) return null;
+      if (burst) burst.noteCp(fk, cp);
       const baseAdv = provider.resolveBaseAdvance(fk, cp);
       if (!Number.isFinite(baseAdv)) return null;
       const bucket = sizeBucketPx && sizeBucketPx > 0 ? sizeBucketPx : opts.fontSizePx;

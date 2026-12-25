@@ -1,0 +1,159 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadFontShaper } from '../../src/font-shaper-rs/index.mjs';
+import { createFontShaperAdvanceProvider, createFontShaperGlyphProvider } from '../../src/font-shaper-rs/l1-bridge.mjs';
+import { measureSlotText, penRun } from '../../src/text-l1/pen-run.mjs';
+import { packTextRun } from '../../src/text-pack/pack-text-slots.mjs';
+import { buildCustomTtf } from './ttf-builder.mjs';
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const WASM_PATH = path.resolve(TEST_DIR, '../../crates/audit-font-shaper/dist/audit_font_shaper.wasm');
+const WASM_BYTES = fs.readFileSync(WASM_PATH);
+
+function ligaFont() {
+  return buildCustomTtf({
+    unitsPerEm: 1000,
+    glyph0Advance: 500,
+    charAdvances: { A: 600, V: 620, '\u0301': 450 },
+    kernUnits: { '65,769': -100, '65,86': -50 },
+    gsubLigature: true,
+  });
+}
+
+function plainFont() {
+  return buildCustomTtf({
+    unitsPerEm: 1000,
+    glyph0Advance: 500,
+    charAdvances: { A: 600, V: 620, '\u0301': 450 },
+    kernUnits: { '65,769': -100, '65,86': -50 },
+  });
+}
+
+// P1 regression: the bare penRunSpec / advancesRef direct-concatenation paths must not
+// silently meter a GSUB ligature sequence as ordinary dual-glyph widths (tier 1).
+// penRun only calls the per-code-point resolveBaseAdvance(fk, cp), so the bridge ref
+// must carry per-cp poisoning for code points that participate in an unsupported
+// GSUB substitution (returned as undefined -> advance-missing -> tier 2).
+test('P1 regression: bare penRunSpec direct-concat ligature AV falls to tier 2 (never tier 1 wrong width)', () => {
+  const provider = createFontShaperAdvanceProvider({ wasmBytes: WASM_BYTES, fontBytes: ligaFont(), fontKey: 'liga', fontKeyId: 3, fontSizePx: 16 });
+  try {
+    const pen = penRun({ text: 'AV', ...provider.penRunSpec, fontKeyId: 3, whiteSpace: 'nowrap' });
+    assert.equal(pen.tier, 2, `ligature AV via bare penRunSpec must refuse L1, got tier=${pen.tier} width=${pen.width}`);
+    assert.equal(pen.fastPath, false);
+    assert.equal(pen.reason, 'advance-missing');
+    assert.equal(pen.needsLayout, false);
+    // Control: reverse direction is not substituted by this font and stays tier 1.
+    const ok = penRun({ text: 'VA', ...provider.penRunSpec, fontKeyId: 3, whiteSpace: 'nowrap' });
+    assert.equal(ok.tier, 1);
+    assert.equal(ok.fastPath, true);
+  } finally {
+    provider.dispose();
+  }
+});
+
+test('P1 regression: bare advancesRef direct-concat ligature AV falls to tier 2 in penRun and measureSlotText', () => {
+  const provider = createFontShaperAdvanceProvider({ wasmBytes: WASM_BYTES, fontBytes: ligaFont(), fontKey: 'liga', fontKeyId: 3, fontSizePx: 16 });
+  try {
+    const pen = penRun({ text: 'AV', fontKeyId: 3, advancesRef: provider.advancesRef, advanceResolverArg: 'fontKeyId_cp', whiteSpace: 'nowrap' });
+    assert.equal(pen.tier, 2, `ligature AV via provider.advancesRef must refuse L1, got tier=${pen.tier} width=${pen.width}`);
+    assert.equal(pen.fastPath, false);
+    assert.equal(pen.reason, 'advance-missing');
+    const slot = measureSlotText({ fontKeyId: 3, advancesRef: provider.advancesRef, advanceResolverArg: 'fontKeyId_cp', kerningResolver: provider.kerningResolver, whiteSpace: 'nowrap', intrinsicWidthIsolation: true }, 'AV');
+    assert.equal(slot.tier, 2);
+    assert.equal(slot.needsLayout, true);
+    // Bare callable provider (perCharAdvanceResolver path) must also refuse.
+    const bare = penRun({ text: 'AV', fontKeyId: 3, advancesRef: provider, advanceResolverArg: 'fontKeyId_cp', whiteSpace: 'nowrap' });
+    assert.equal(bare.tier, 2);
+    assert.equal(bare.reason, 'advance-missing');
+    // Per-char controls: VA stays tier 1 through the same object ref.
+    const okPen = penRun({ text: 'VA', fontKeyId: 3, advancesRef: provider.advancesRef, advanceResolverArg: 'fontKeyId_cp', whiteSpace: 'nowrap' });
+    assert.equal(okPen.tier, 1);
+  } finally {
+    provider.dispose();
+  }
+});
+
+test('P1 regression: FontShaper.toPenRunSpec poison survives spread (ligature refuses L1 in penRun)', async () => {
+  const shaper = await loadFontShaper(WASM_BYTES);
+  shaper.openFont(ligaFont(), { fontSizePx: 16 });
+  // Direct poisoned spec: penRun must refuse tier 1 for AV.
+  const spec = shaper.toPenRunSpec('AV');
+  const pen = penRun(spec);
+  assert.equal(pen.tier, 2, `FontShaper.toPenRunSpec AV must refuse L1, got tier=${pen.tier} width=${pen.width}`);
+  assert.equal(pen.fastPath, false);
+  assert.equal(pen.reason, 'advance-missing');
+  // A spread copy (the pattern used by production callers) must poison too.
+  const spread = penRun({ ...shaper.toPenRunSpec('AV') });
+  assert.equal(spread.tier, 2);
+  // Control via shaper itself: VA not substituted -> tier 1.
+  const okPen = penRun(shaper.toPenRunSpec('VA'));
+  assert.equal(okPen.tier, 1);
+  assert.equal(okPen.fastPath, true);
+});
+
+test('P1 regression: FontShaper.advanceOf with prev refuses ligature pairs (undefined) but VA stays numeric', async () => {
+  const shaper = await loadFontShaper(WASM_BYTES);
+  shaper.openFont(ligaFont(), { fontSizePx: 16 });
+  const resolver = shaper.toAdvanceResolver({ mode: 'cp_prev' });
+  // advanceOf(fontKeyId, cp, prev): AV ligature pair must refuse, VA must meter.
+  assert.equal(resolver.advanceOf(0, 86, 65), undefined, 'A followed by V is a GSUB ligature: advanceOf must refuse');
+  const va = resolver.advanceOf(0, 65, 86);
+  assert.equal(typeof va, 'number');
+  assert.ok(Number.isFinite(va));
+  // cp_prev advanceResolver (fk absent): first char is base, second must refuse.
+  assert.equal(typeof resolver.advanceResolver(65), 'number');
+  assert.equal(resolver.advanceResolver(86, 65), undefined);
+});
+
+test('P1 regression: combining mark advanceOf / perChar stays 0 through every advanceOf shape', async () => {
+  const provider = createFontShaperAdvanceProvider({ wasmBytes: WASM_BYTES, fontBytes: plainFont(), fontKey: 'plain', fontKeyId: 3, fontSizePx: 16 });
+  try {
+    // advanceOf(fk, combiningCp, prev=A): base 0 + kern suppressed to 0.
+    assert.equal(provider.advanceOf(3, 0x0301, 65), 0);
+    // advanceOf(fk, A, prev=combining): kern suppressed to 0, base A advance.
+    const aAfterComb = provider.advanceOf(3, 65, 0x0301);
+    assert.ok(Math.abs(aAfterComb - 9.6) < 1e-4, `expected plain A advance 9.6, got ${aAfterComb}`);
+    // perCharAdvanceResolver with prev = combining must equal plain base.
+    const per = provider.perCharAdvanceResolver(3, 65, 0x0301);
+    assert.ok(Math.abs(per - 9.6) < 1e-4);
+  } finally {
+    provider.dispose();
+  }
+});
+
+test('P1 regression: ligature middle sequence XAV poisons via bare penRunSpec; non-hit controls stay tier 1', () => {
+  const provider = createFontShaperAdvanceProvider({ wasmBytes: WASM_BYTES, fontBytes: ligaFont(), fontKey: 'liga', fontKeyId: 3, fontSizePx: 16 });
+  try {
+    const pen = penRun({ text: 'XAV', ...provider.penRunSpec, fontKeyId: 3, whiteSpace: 'nowrap' });
+    assert.equal(pen.tier, 2, `XAV contains AV ligature mid-run, must refuse L1, got tier=${pen.tier} width=${pen.width}`);
+    assert.equal(pen.reason, 'advance-missing');
+    // Control: reversing both pairs (VAX) has no AV hit and stays tier 1.
+    const ok = penRun({ text: 'VAX', ...provider.penRunSpec, fontKeyId: 3, whiteSpace: 'nowrap' });
+    assert.equal(ok.tier, 1);
+  } finally {
+    provider.dispose();
+  }
+});
+
+test('P1 regression: packTextRun via bridge glyph provider refuses ligature AV at tier 2 (production path)', () => {
+  const provider = createFontShaperAdvanceProvider({ wasmBytes: WASM_BYTES, fontBytes: ligaFont(), fontKey: 'liga', fontKeyId: 3, fontSizePx: 16 });
+  try {
+    const gp = createFontShaperGlyphProvider(provider, { fontKeyId: 3, fontSizePx: 16 });
+    const target = new Float32Array(64 * 32);
+    const packed = packTextRun({ text: 'AV', fontKeyId: 3, fontSizePx: 16 }, gp, { targetF32: target });
+    assert.equal(packed.tier, 2, `packTextRun ligature AV must refuse L1, got tier=${packed.tier} width=${packed.width} reason=${packed.reason}`);
+    assert.equal(packed.needsLayout, true);
+    // The packer surfaces the refused ligature member as glyph-uv-missing
+    // (the V glyph cannot be synthesized); penRun underneath reported
+    // advance-missing. Either way: tier 2, never the plain-width tier 1.
+    assert.notEqual(packed.reason, 'ok');
+    const ok = packTextRun({ text: 'VA', fontKeyId: 3, fontSizePx: 16 }, gp, { targetF32: new Float32Array(64 * 32) });
+    assert.equal(ok.tier, 1);
+    assert.equal(ok.reason, 'ok');
+  } finally {
+    provider.dispose();
+  }
+});

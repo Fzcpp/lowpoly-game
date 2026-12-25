@@ -406,7 +406,14 @@ export class FontShaper {
       if (cps.length >= 2) {
         const shaping = this.checkShaping(cps);
         if (!shaping.ok) {
-          advancesRef = { ...this, resolveBaseAdvance: () => undefined, getCharAdvance: () => undefined, checkShaping: () => shaping };
+          // Object.create keeps the FontShaper prototype chain: spread copies
+          // only own fields and silently drops resolveBaseAdvance/
+          // getCharAdvance, which would un-poison the spec for penRun.
+          advancesRef = Object.create(this, {
+            resolveBaseAdvance: { value: () => undefined, enumerable: true },
+            getCharAdvance: { value: () => undefined, enumerable: true },
+            checkShaping: { value: () => shaping, enumerable: true },
+          });
         }
       }
     }
