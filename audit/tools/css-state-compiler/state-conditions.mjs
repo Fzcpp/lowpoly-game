@@ -249,7 +249,7 @@ function compileAttrCheck(attr) {
     label: attr.op ? `[${attr.name}${attr.op}${attr.value}]` : `[${attr.name}]`,
   };
   Object.defineProperty(check, 'caseInsensitive', { value: Boolean(attr.caseInsensitive), enumerable: true, writable: false });
-  return check;
+  return Object.freeze(check);
 }
 
 function evalPseudoFlag(name, ps) {
@@ -459,9 +459,9 @@ function compileCompound(comp, ctx) {
     id: selfMask.id,
     classes: comp.classes.slice(),
     selfMask,
-    requiredClasses: maskRequiredClasses.slice(),
-    forbiddenClasses: maskForbiddenClasses.slice(),
-    attrChecks,
+    requiredClasses: Object.freeze(maskRequiredClasses.slice()),
+    forbiddenClasses: Object.freeze(maskForbiddenClasses.slice()),
+    attrChecks: Object.freeze(attrChecks),
     pseudoRequirements: Object.freeze({ ...pseudoRequirements }),
     pseudoKeys,
     terms,
@@ -469,7 +469,7 @@ function compileCompound(comp, ctx) {
     requiresAncestors,
     requiresPrevSiblings,
     l2Only,
-    l2Reasons,
+    l2Reasons: Object.freeze(l2Reasons.slice()),
   };
 }
 
@@ -1218,7 +1218,7 @@ export function compileSelectorList(cssSelectorText, options = {}) {
       const unsupported = [toStructuredUnsupported(err, text)];
       return {
         selectorText: text,
-        conditions,
+        get conditions() { return conditions.slice(); },
         pseudoElements: [],
         pseudoElementTargets: [],
         unsupported,
@@ -1336,7 +1336,7 @@ export function compileSelectorList(cssSelectorText, options = {}) {
 
   return {
     selectorText: text,
-    conditions,
+    get conditions() { return conditions.slice(); },
     get pseudoElements() { return pseudoElements.slice(); },
     pseudoElementTargets,
     unsupported,

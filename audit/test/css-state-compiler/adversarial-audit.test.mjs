@@ -82,6 +82,32 @@ test('ADV-5 编译结果公开字段防别名篡改：外部修改不回污染�
   assert.equal(c4.evaluate({ self: { classes: ['card'], pseudoStates: { hover: true } } }), true);
 });
 
+test('ADV-5R1 compounds[] 直通路径不得篡改求值：attrChecks 与 requiredClasses 冻结', () => {
+  const c1 = compileSelectorList('[data-x="v"]');
+  try { c1.conditions[0].compounds[0].attrChecks[0].value = 'other'; } catch { /* frozen check object */ }
+  try { c1.conditions[0].compounds[0].attrChecks.push({ name: 'data-x', op: '=', value: 'other' }); } catch { /* frozen array */ }
+  try { c1.conditions[0].compounds[0].requiredClasses.push('bogus'); } catch { /* frozen array */ }
+  try { c1.conditions[0].compounds[0].forbiddenClasses.push('bogus'); } catch { /* frozen array */ }
+  assert.equal(c1.evaluate({ self: { attrs: { 'data-x': 'v' } } }), true);
+  assert.equal(c1.evaluate({ self: { attrs: { 'data-x': 'other' } } }), false);
+  // 冻结不得破环 terms 直通求值（同一 check 引用）
+  assert.equal(c1.evaluateDetailed({ self: { attrs: { 'data-x': 'v' } } }).matched, true);
+
+  const c2 = compileSelectorList('.card');
+  try { c2.conditions[0].compounds[0].requiredClasses.push('bogus'); } catch { /* frozen array */ }
+  assert.equal(c2.evaluate({ self: { classes: ['card'] } }), true);
+});
+
+test('ADV-5R2 conditions 公开数组防别名：push 畸形条目后 evaluate 不崩溃', () => {
+  const c = compileSelectorList('.card');
+  c.conditions.push({ selector: 'bogus' });
+  assert.equal(c.conditions.length, 1);
+  assert.equal(c.evaluate({ self: { classes: ['card'] } }), true);
+  assert.equal(c.evaluate({ self: { classes: ['other'] } }), false);
+  assert.equal(c.evaluateDetailed({ self: { classes: ['card'] } }).matched, true);
+  assert.equal(c.toJSON().conditions.length, 1);
+});
+
 test('ADV-6 options === null 不应崩溃：公开 API 容忍 null options', () => {
   assert.doesNotThrow(() => parseSelector('.a', null));
   assert.doesNotThrow(() => compileSelectorList('.a', null));
