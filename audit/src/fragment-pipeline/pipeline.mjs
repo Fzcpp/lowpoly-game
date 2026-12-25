@@ -11,6 +11,7 @@ import {
 } from '../dom-bridge/innerhtml-bridge.mjs';
 import {
   classifyFragmentUpdate,
+  extractFragmentSkeleton,
 } from '../reconcile-ir/slot-fragment-bridge.mjs';
 import { createCommitQueue } from '../reconcile-ir/commit-coalescer.mjs';
 import { planReconcile as defaultPlanReconcile } from '../reconcile/reconcile.mjs';
@@ -32,6 +33,9 @@ import {
   virtualTreeFromDom,
   applyPlanOps,
   isTextNode,
+  recordAdapterKnownAttrs,
+  recordNodeKnownAttrs,
+  hasReliableAttrEnumeration,
 } from './dom-adapter.mjs';
 
 const ROUTE_COUNTER = Object.freeze({
@@ -274,9 +278,9 @@ const FALLBACK_CANDIDATE_ATTRS = [
   'alt', 'role', 'hidden', 'placeholder', 'data-id', 'data-v', 'draggable', 'aria-label',
 ];
 
-// Extract candidate attribute names from HTML strings using the pure tokenizer (never parseHtml).
-function candidateAttrNamesFromHtml(htmlList) {
-  const out = new Set(FALLBACK_CANDIDATE_ATTRS);
+// Extract attribute names present in HTML strings using the pure tokenizer (never parseHtml).
+function extractAttrNamesFromTokens(htmlList) {
+  const out = new Set();
   for (const html of htmlList || []) {
     if (typeof html !== 'string' || html.indexOf('<') === -1) continue;
     try {
@@ -288,6 +292,12 @@ function candidateAttrNamesFromHtml(htmlList) {
       }
     } catch { /* ignore malformed snippet hints */ }
   }
+  return Array.from(out).sort(codeUnitCompare);
+}
+
+function candidateAttrNamesFromHtml(htmlList) {
+  const out = new Set(FALLBACK_CANDIDATE_ATTRS);
+  for (const name of extractAttrNamesFromTokens(htmlList)) out.add(name);
   return Array.from(out).sort(codeUnitCompare);
 }
 
@@ -308,13 +318,23 @@ export function collectLiveDomSlots(rootNode, domAdapter, candidateAttrNames = n
     if (!node) return false;
     if (node._styleAttrPresent !== undefined) return Boolean(node._styleAttrPresent || (node.style && node.style._values && Object.keys(node.style._values).length > 0));
     if (node.attrs && Object.prototype.hasOwnProperty.call(node.attrs, 'style')) return true;
-    return Boolean(node.style && node.style._values && Object.keys(node.style._values).length > 0);
+    if (node.style && node.style._values && Object.keys(node.style._values).length > 0) return true;
+    if (domAdapter && typeof domAdapter.getAttribute === 'function') {
+      const v = domAdapter.getAttribute(node, 'style');
+      return v !== null && v !== undefined;
+    }
+    return false;
   };
   const hasClassAttr = (node) => {
     if (!node) return false;
     if (node._classAttrPresent !== undefined) return Boolean(node._classAttrPresent || (node._classes && node._classes.size > 0));
     if (node.attrs && Object.prototype.hasOwnProperty.call(node.attrs, 'class')) return true;
-    return Boolean(node._classes && node._classes.size > 0) || (typeof node.className === 'string' && node.className !== '');
+    if (node._classes && node._classes.size > 0) return true;
+    if (domAdapter && typeof domAdapter.getAttribute === 'function') {
+      const v = domAdapter.getAttribute(node, 'class');
+      return v !== null && v !== undefined;
+    }
+    return (typeof node.className === 'string' && node.className !== '');
   };
   const styleValueOf = (node) => {
     if (domAdapter && typeof domAdapter.getAttribute === 'function') {
@@ -358,15 +378,17 @@ export function collectLiveDomSlots(rootNode, domAdapter, candidateAttrNames = n
       const tag = String(node.tagName || node.tag || 'div').toLowerCase();
       const path = `${parentPath}/${tag}[${i}]`;
       const attrs = {};
-      if (node.attrs && typeof node.attrs === 'object' && Object.keys(node.attrs).length > 0) {
+      if (node.attrs && typeof node.attrs === 'object') {
         for (const k of Object.keys(node.attrs)) {
           if (k === 'class' || k === 'style') continue;
-          if (node.attrs[k] !== undefined && node.attrs[k] !== null) attrs[k] = String(node.attrs[k]);
+          if (node.attrs[k] !== undefined && node.attrs[k] !== null) attrs[k.toLowerCase()] = String(node.attrs[k]);
         }
-      } else if (domAdapter && typeof domAdapter.getAttribute === 'function') {
-        // Pure-interface adapter storing attributes in a WeakMap: probe candidate names via getAttribute.
+      }
+      if (domAdapter && typeof domAdapter.getAttribute === 'function') {
+        // Probe known/candidate names via adapter interface so WeakMap-backed or mixed stores stay complete.
         const candidates = new Set(FALLBACK_CANDIDATE_ATTRS);
         if (Array.isArray(candidateAttrNames)) for (const n of candidateAttrNames) candidates.add(String(n).toLowerCase());
+        else if (candidateAttrNames instanceof Set) for (const n of candidateAttrNames) candidates.add(String(n).toLowerCase());
         if (typeof domAdapter.attributesOf === 'function') {
           try {
             const list = domAdapter.attributesOf(node);
@@ -375,7 +397,7 @@ export function collectLiveDomSlots(rootNode, domAdapter, candidateAttrNames = n
           } catch { /* ignore */ }
         }
         for (const name of candidates) {
-          if (name === 'class' || name === 'style') continue;
+          if (name === 'class' || name === 'style' || Object.prototype.hasOwnProperty.call(attrs, name)) continue;
           const v = domAdapter.getAttribute(node, name);
           if (v !== undefined && v !== null) attrs[name] = String(v);
         }
@@ -976,16 +998,74 @@ export function createFragmentPipeline(options = {}) {
     });
   }
 
+  function noteHostAttrNames(host, names) {
+    if (!host || !host.knownAttrNames || names == null) return;
+    const list = typeof names === 'string' ? [names] : names;
+    for (const raw of list) {
+      if (raw === undefined || raw === null || raw === '') continue;
+      const n = String(raw).toLowerCase();
+      if (n === 'class' || n === 'style') continue;
+      host.knownAttrNames.add(n);
+    }
+    recordAdapterKnownAttrs(baseAdapter, host.knownAttrNames);
+  }
+
+  function noteHostAttrNamesFromHtml(host, htmlList) {
+    noteHostAttrNames(host, extractAttrNamesFromTokens(htmlList));
+  }
+
+  function setAttrTracked(host, node, name, value) {
+    noteHostAttrNames(host, [name]);
+    recordNodeKnownAttrs(node, [name]);
+    return baseAdapter.setAttribute(node, name, value);
+  }
+
+  function removeAttrTracked(host, node, name) {
+    noteHostAttrNames(host, [name]);
+    recordNodeKnownAttrs(node, [name]);
+    return baseAdapter.removeAttribute(node, name);
+  }
+
   function buildAttrHintsForDom(host) {
-    // Collect candidate attribute names from host templates and last committed HTML (tokenize only, no parseHtml).
+    // Collect candidate attribute names from host known-attribute ledger, templates and requested HTML.
     const htmls = [host.lastCommittedHtml || '', host.lastRequestedHtml || ''];
     if (typeof host.templateNorm.templateSource === 'string') htmls.push(host.templateNorm.templateSource);
     for (const kt of host.knownTemplates || []) {
       if (typeof kt === 'string') htmls.push(kt);
       else if (kt && typeof kt.html === 'string') htmls.push(kt.html);
     }
-    const names = candidateAttrNamesFromHtml(htmls);
-    return { get: () => names };
+    const names = new Set(candidateAttrNamesFromHtml(htmls));
+    if (host.knownAttrNames) for (const n of host.knownAttrNames) names.add(n);
+    const list = Array.from(names).sort(codeUnitCompare);
+    return { get: () => list };
+  }
+
+  function allLiveElementsHaveReliableAttrEnumeration(children, found) {
+    let ok = true;
+    const walk = (list) => {
+      for (const n of list || []) {
+        if (!n) continue;
+        const isTxt = baseAdapter.isTextNode ? baseAdapter.isTextNode(n) : isTextNode(n);
+        if (isTxt) continue;
+        found.count += 1;
+        if (!hasReliableAttrEnumeration(n, baseAdapter)) ok = false;
+        walk(getChildren(n));
+      }
+    };
+    walk(children);
+    return ok;
+  }
+
+  // String-equality noop shortcut is only trustworthy when live attributes are fully enumerable;
+  // pure-interface WeakMap adapters must prove canonical DOM (including all known attrs) equals target.
+  function canTrustStringNoop(host, targetHtml) {
+    if (baseAdapter.isDefaultFragmentAdapter === true || typeof baseAdapter.attributesOf === 'function') return true;
+    const found = { count: 0 };
+    if (!allLiveElementsHaveReliableAttrEnumeration(getChildren(host.rootNode), found) || found.count === 0) {
+      const targetParsed = parseHtmlTracked(targetHtml, host);
+      return treesDeepEqual(liveRootCanonical(host), toCanonicalRootFromParse(targetParsed));
+    }
+    return true;
   }
 
   function serializeLiveDom(host) {
@@ -1462,16 +1542,41 @@ export function createFragmentPipeline(options = {}) {
     }, host._decisionPlanStart);
   }
 
-  function findTableEntryForUpdate(table, u) {
-    if (!Array.isArray(table) || table.length === 0) return null;
-    if (Number.isInteger(u.slotIndex) && table[u.slotIndex] && table[u.slotIndex].kind === u.kind) {
+  function findTableEntryForUpdate(table, u, context = {}) {
+    if (!Array.isArray(table) || table.length === 0 || !u) return null;
+    const kind = u.kind;
+    if (kind !== 'text' && kind !== 'attr' && kind !== 'class' && kind !== 'style') return null;
+    const oldSlot = context.oldSlot || null;
+    if (!oldSlot && !u.path && !context.path && !u.node && !context.node) return null;
+    if (oldSlot) {
+      if (oldSlot.kind !== kind) return null;
+      if (u.oldValue !== undefined && oldSlot.value !== u.oldValue) return null;
+    }
+    const expectedAttrName = kind === 'attr'
+      ? (u.attrName != null ? String(u.attrName).toLowerCase() : null)
+      : (kind === 'class' ? 'class' : (kind === 'style' ? 'style' : null));
+    if (kind === 'attr' && expectedAttrName === null) return null;
+    if (oldSlot && kind === 'attr' && String(oldSlot.attrName || '').toLowerCase() !== expectedAttrName) return null;
+
+    const expectedPath = u.path || context.path || (oldSlot && oldSlot.path) || null;
+    const targetNode = u.node || context.node || null;
+
+    const matches = (e) => {
+      if (!e || e.kind !== kind) return false;
+      if (kind === 'attr' && String(e.attrName || '').toLowerCase() !== expectedAttrName) return false;
+      if ((kind === 'class' || kind === 'style') && e.attrName !== expectedAttrName) return false;
+      if (kind === 'text' && e.attrName != null) return false;
+      if (expectedPath && e.path !== expectedPath) return false;
+      if (targetNode && e.node !== targetNode) return false;
+      return true;
+    };
+
+    if (Number.isInteger(u.slotIndex) && u.slotIndex >= 0 && table[u.slotIndex] && matches(table[u.slotIndex])) {
       return table[u.slotIndex];
     }
-    for (const entry of table) {
-      if (entry.kind !== u.kind) continue;
-      if (u.attrName != null && entry.attrName !== u.attrName) continue;
-      if (entry.slotIndex === u.slotIndex) return entry;
-    }
+    const found = table.filter(matches);
+    if (found.length === 1) return found[0];
+    if (found.length > 1 && targetNode) return found.find((e) => e.node === targetNode) || null;
     return null;
   }
 
@@ -1480,8 +1585,13 @@ export function createFragmentPipeline(options = {}) {
     bump(host, 'committedBatchCount', 1);
   }
 
-  function applyClassifiedPatchSlots(host, cls, writeOptions) {
+  function applyClassifiedPatchSlots(host, cls, writeOptions, oldHtml) {
     host.domSlotTable = collectLiveDomSlots(host.rootNode, baseAdapter, buildAttrHintsForDom(host).get());
+    const oldHtmlForSlots = typeof cls.baseHtml === 'string' ? cls.baseHtml : (typeof oldHtml === 'string' ? oldHtml : null);
+    let m63OldSlots = null;
+    if (oldHtmlForSlots !== null) {
+      try { m63OldSlots = extractFragmentSkeleton(oldHtmlForSlots).slots || []; } catch { m63OldSlots = null; }
+    }
     const updates = Array.isArray(cls.slotUpdates) ? cls.slotUpdates : [];
     const slotDetails = [];
     const reasons = [];
@@ -1492,7 +1602,13 @@ export function createFragmentPipeline(options = {}) {
     let totalDomWrites = 0;
 
     for (const u of updates) {
-      const tableEntry = findTableEntryForUpdate(host.domSlotTable, u);
+      const oldSlot = m63OldSlots && Number.isInteger(u.slotIndex) && u.slotIndex >= 0 ? m63OldSlots[u.slotIndex] : null;
+      const verifiedOldSlot = oldSlot && oldSlot.kind === u.kind
+        && (u.kind !== 'attr' || (u.attrName != null && String(oldSlot.attrName) === String(u.attrName).toLowerCase()))
+        && (u.oldValue === undefined || oldSlot.value === u.oldValue)
+        ? oldSlot
+        : null;
+      const tableEntry = findTableEntryForUpdate(host.domSlotTable, u, { oldSlot: verifiedOldSlot });
       const irSlot = matchesIrSlotForUpdate(host, u, tableEntry, writeOptions, usedIrSlots);
 
       if (u.kind === 'text') {
@@ -1619,7 +1735,7 @@ export function createFragmentPipeline(options = {}) {
         }
         if (!equivalent) {
           if (baseAdapter.setAttribute) {
-            baseAdapter.setAttribute(node, attrName, nextVal);
+            setAttrTracked(host, node, attrName, nextVal);
             totalDomWrites += 1;
           }
           attrOps += 1;
@@ -1721,19 +1837,19 @@ export function createFragmentPipeline(options = {}) {
           : String(dom.getAttribute(node, 'class') || '');
         if (curCls !== targetCls) {
           countFn(() => {
-            if (targetCls === '' && !(t.attrs && t.attrs.class !== undefined)) dom.removeAttribute(node, 'class');
-            else dom.setAttribute(node, 'class', targetCls);
+            if (targetCls === '' && !(t.attrs && t.attrs.class !== undefined)) removeAttrTracked(host, node, 'class');
+            else setAttrTracked(host, node, 'class', targetCls);
           });
         }
         for (const k of Object.keys(t.attrs || {})) {
           if (dom.getAttribute(node, k) !== t.attrs[k]) {
-            countFn(() => dom.setAttribute(node, k, t.attrs[k]));
+            countFn(() => setAttrTracked(host, node, k, t.attrs[k]));
           }
         }
         const targetStyle = styleMapToText(t.style || {});
         const curStyle = styleMapToText(parseInlineStyle(String(dom.getAttribute(node, 'style') || '')));
         if (targetStyle !== '' && curStyle !== targetStyle) {
-          countFn(() => dom.setAttribute(node, 'style', targetStyle));
+          countFn(() => setAttrTracked(host, node, 'style', targetStyle));
         }
         visit(node, t.children || []);
       }
@@ -1806,11 +1922,6 @@ export function createFragmentPipeline(options = {}) {
         children: childrenToVNodeListForKeyScan(getChildren(node)),
       };
     }).filter(Boolean);
-  }
-
-  function escapeAttrText(value) {
-    return String(value == null ? '' : value)
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
 
   function extractPartsFromConcrete(parts, s, out) {
@@ -1898,26 +2009,6 @@ export function createFragmentPipeline(options = {}) {
     return { html, parsed, itemRoot };
   }
 
-  function escapeHtmlTemplateText(value) {
-    return String(value == null ? '' : value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  }
-
-  function renderFixedNodeTemplateHtml(node) {
-    if (node.type === 'text') return escapeHtmlTemplateText(String(node.text || ''));
-    if (node.type !== 'element') return '';
-    let attrs = '';
-    for (const k of Object.keys(node.attrs || {})) {
-      if (k === '__proto__') continue;
-      attrs += ` ${k}="${escapeAttrText(node.attrs[k])}"`;
-    }
-    if ((node.classes || []).length) attrs += ` class="${escapeAttrText(node.classes.join(' '))}"`;
-    if (Object.keys(node.style || {}).length) {
-      attrs += ` style="${escapeAttrText(Object.keys(node.style).map((k) => `${k}:${node.style[k]}`).join(';'))}"`;
-    }
-    const inner = (node.children || []).map(renderFixedNodeTemplateHtml).join('');
-    return `<${node.tag}${attrs}>${inner}</${node.tag}>`;
-  }
-
   function buildSynthesizedKeyedPlan(host, newHtml, targetParsedOpt, writeOptions) {
     let targetParsed = targetParsedOpt;
     if (!targetParsed) {
@@ -1930,10 +2021,9 @@ export function createFragmentPipeline(options = {}) {
       if (elements.length > 0) {
         const keyed = elements.filter((n) => {
           const a = n.attrs || {};
-          return a['data-key'] !== undefined && a['data-key'] !== '' || (a.id !== undefined && a.id !== '');
+          return (a['data-key'] !== undefined && a['data-key'] !== '') || (a.id !== undefined && a.id !== '');
         });
         if (keyed.length === elements.length) {
-          // All element siblings carry keys and share the same tag:
           if (elements.every((n) => n.tag === elements[0].tag)) {
             return { items: elements, parentNodes: nodes };
           }
@@ -1959,31 +2049,16 @@ export function createFragmentPipeline(options = {}) {
       itemsData.push(data);
     }
 
-    // Build template HTML preserving fixed non-item siblings inside the same parent container:
-    const buildChildrenTplHtml = (siblingNodes) => {
-      let out = '';
-      let inserted = false;
-      for (const n of siblingNodes) {
-        if (itemEls.includes(n)) {
-          if (!inserted) {
-            out += '${__ikItems}';
-            inserted = true;
-          }
-        } else {
-          out += renderFixedNodeTemplateHtml(n);
-        }
-      }
-      return out;
-    };
-
-    const childrenTplInner = buildChildrenTplHtml(parentNodes);
-    // Determine container chain from target root to the parent of itemEls:
+    // Single container chain from target root down to parent of itemEls (supports nested wrappers like <div><ul>).
     const containerChain = [];
+    const containerChildIndices = [];
     const walkChain = (nodes) => {
       if (nodes === parentNodes) return true;
-      for (const el of nodes) {
-        if (el.type === 'element' && el.children && walkChain(el.children)) {
+      for (let i = 0; i < (nodes || []).length; i += 1) {
+        const el = nodes[i];
+        if (el && el.type === 'element' && Array.isArray(el.children) && walkChain(el.children)) {
           containerChain.unshift(el);
+          containerChildIndices.unshift(i);
           return true;
         }
       }
@@ -1991,17 +2066,11 @@ export function createFragmentPipeline(options = {}) {
     };
     walkChain(targetParsed.children || []);
 
-    // Only construct single-chain container templates (parallel sibling lists stay honest L3, never cross-container fake plans):
-    if (containerChain.length > 1) return null;
-
-    let tplHtml = '';
-    if (containerChain.length === 1) {
-      const c = containerChain[0];
-      tplHtml = renderFixedNodeOpenTag(c) + childrenTplInner + `</${c.tag}>`;
-    } else {
-      // parentNodes is root-level: keep root-level non-item siblings as fixed template nodes around ${__ikItems}
-      tplHtml = childrenTplInner;
-    }
+    // Pure fragment template over the container chain: no static whitespace/anchor vnodes that could
+    // misalign oldTree positions. Whitespace-only Text nodes are aligned after element reconcile.
+    const openChain = containerChain.map((c) => `<${c.tag}>`).join('');
+    const closeChain = containerChain.slice().reverse().map((c) => `</${c.tag}>`).join('');
+    const tplHtml = openChain + '${__ikItems}' + closeChain;
 
     const fragTpl = parseTemplate({
       html: tplHtml,
@@ -2023,176 +2092,110 @@ export function createFragmentPipeline(options = {}) {
       const idv = realAttr(n, 'id');
       return idv !== null && idv !== '' ? idv : null;
     };
+    const readRealStyleMap = (n) => {
+      if (n.style && n.style._values && typeof n.style._values === 'object') {
+        const out = {};
+        for (const k of Object.keys(n.style._values)) {
+          const v = n.style._values[k];
+          if (v !== undefined && v !== null && v !== '') out[k] = String(v);
+        }
+        return out;
+      }
+      const st = realAttr(n, 'style');
+      return st ? parseInlineStyle(st) : {};
+    };
+    const readRealClasses = (n) => {
+      if (n._classes instanceof Set) return Array.from(n._classes).map(String);
+      const raw = realAttr(n, 'class') || '';
+      return Array.from(new Set(raw.split(/[\t\n\f\r ]+/).filter(Boolean)));
+    };
 
     const idToReal = new Map();
     let seq = 0;
 
-    // Build oldTree children for a given real parent + template plan child list.
-    const buildOldChildren = (realContainer, tplChildList) => {
-      const realChildren = getChildren(realContainer);
-      const consumed = new Array(realChildren.length).fill(false);
-      const findRealMatching = (pred, fromIdx) => {
-        for (let k = Math.max(0, fromIdx); k < realChildren.length; k += 1) {
-          if (!consumed[k] && pred(realChildren[k])) {
-            consumed[k] = true;
-            return k;
-          }
-        }
-        return -1;
-      };
-
-      let cursor = 0;
-      const out = [];
-      for (const tn of tplChildList) {
-        if (tn.type === 'fragment-slot') {
-          const regionRealIndices = [];
-          // Consume real children up to the next fixed anchor in tplChildList (or end of container):
-          // Use simple sequential element collection of matching item tag:
-          const itemTag = itemEls[0].tag;
-          for (let k = cursor; k < realChildren.length; k += 1) {
-            if (!consumed[k] && !realIsText(realChildren[k]) && String(realChildren[k].tagName || '').toLowerCase() === itemTag) {
-              regionRealIndices.push(k);
-            }
-          }
-
-          // Emit ONLY surviving real items into oldTree (items that exist in targetItems).
-          // Items removed from target are emitted ONLY in `fragItems`? No: M24 needs old items in oldTree to emit `remove` ops!
-          // So emit ALL region real elements (old items) as virtual nodes with their current real key + text!
-          // We get old item data for each old real item from its real DOM attrs/texts by matching sample.itemRoot shape:
-          for (const rk of regionRealIndices) {
-            consumed[rk] = true;
-            const realNode = realChildren[rk];
-            const vid = 'vo' + (seq++);
-            idToReal.set(vid, realNode);
-            const kv = realKeyVal(realNode);
-            out.push({
-              type: 'element',
-              id: vid,
-              tag: String(realNode.tagName || itemTag).toLowerCase(),
-              attrs: {
-                ...(kv !== null && realAttr(realNode, 'data-key') !== null ? { 'data-key': kv } : {}),
-                ...(kv !== null && realAttr(realNode, 'id') !== null && realAttr(realNode, 'data-key') === null ? { id: kv } : {}),
-              },
-              classes: [],
-              style: {},
-              children: buildItemChildOldVirtuals(realNode, vid),
-              key: kv !== null ? 'k:' + kv : null,
-            });
-          }
-          cursor = realChildren.length;
-        } else if (tn.type === 'text') {
-          // Fixed text anchor (including whitespace): find next unconsumed real text node:
-          const foundIdx = findRealMatching((n) => realIsText(n), cursor);
-          const vid = 'vt' + (seq++);
-          if (foundIdx !== -1) {
-            idToReal.set(vid, realChildren[foundIdx]);
-            const txt = baseAdapter.getText ? baseAdapter.getText(realChildren[foundIdx]) : String(realChildren[foundIdx]._text || '');
-            out.push({ type: 'text', id: vid, text: txt, key: null });
-            cursor = foundIdx + 1;
-          } else {
-            const expectedTxt = (tn.parts || []).map((p) => (p.type === 'static' ? p.value : '')).join('');
-            out.push({ type: 'text', id: vid, text: expectedTxt, key: null });
-          }
-        } else if (tn.type === 'element') {
-          // Fixed non-item element (e.g. <header>): find next unconsumed real element of same tag:
-          const foundIdx = findRealMatching((n) => !realIsText(n) && String(n.tagName || '').toLowerCase() === tn.tag, cursor);
-          const vid = 've' + (seq++);
-          if (foundIdx !== -1) {
-            idToReal.set(vid, realChildren[foundIdx]);
-            out.push({
-              type: 'element', id: vid, tag: tn.tag,
-              attrs: {}, classes: tn.staticClasses || [], style: {},
-              children: [], key: null,
-            });
-            cursor = foundIdx + 1;
-          }
-        }
-      }
-      return out;
-    };
-
-    const buildRealNodeOldVNode = (realNode, vidPrefix) => {
+    const buildRealNodeOldVNode = (realNode, vid) => {
+      idToReal.set(vid, realNode);
       if (realIsText(realNode)) {
-        const vid = vidPrefix;
-        idToReal.set(vid, realNode);
         const t = baseAdapter.getText ? baseAdapter.getText(realNode) : String(realNode._text || '');
         return { type: 'text', id: vid, text: t, key: null };
       }
-      const vid = vidPrefix;
-      idToReal.set(vid, realNode);
       const kv = realKeyVal(realNode);
       const attrs = {};
-      if (baseAdapter.getAttribute && !realNode.attrs) {
-        // Probe attrs for item template matching:
-        for (const k of ['data-key', 'id', 'src', 'href', 'title', 'alt', 'type']) {
-          const v = realAttr(realNode, k);
-          if (v !== null) attrs[k] = v;
+      if (realNode.attrs && typeof realNode.attrs === 'object') {
+        for (const k of Object.keys(realNode.attrs)) {
+          if (k === 'class' || k === 'style' || k === '__proto__') continue;
+          if (realNode.attrs[k] !== undefined && realNode.attrs[k] !== null) attrs[k.toLowerCase()] = String(realNode.attrs[k]);
         }
-      } else if (realNode.attrs) {
-        for (const k of Object.keys(realNode.attrs)) attrs[k] = String(realNode.attrs[k]);
       }
-      const classes = realNode._classes instanceof Set ? Array.from(realNode._classes) : [];
+      const probeNames = new Set(['data-key', 'id', ...FALLBACK_CANDIDATE_ATTRS, ...host.knownAttrNames]);
+      for (const k of probeNames) {
+        if (k === 'class' || k === 'style' || Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+        const v = realAttr(realNode, k);
+        if (v !== null) attrs[k] = v;
+      }
       return {
         type: 'element',
         id: vid,
-        tag: String(realNode.tagName || 'div').toLowerCase(),
+        tag: String(realNode.tagName || realNode.tag || 'div').toLowerCase(),
         attrs,
-        classes,
-        style: {},
-        children: (getChildren(realNode) || []).map((c, idx) => buildRealNodeOldVNode(c, `${vidPrefix}_${idx}`)),
+        classes: readRealClasses(realNode),
+        style: readRealStyleMap(realNode),
+        children: (getChildren(realNode) || []).map((c, idx) => buildRealNodeOldVNode(c, `${vid}_${idx}`)),
         key: kv !== null ? 'k:' + kv : null,
       };
     };
 
-    const buildItemChildOldVirtuals = (realItemNode, parentVId) => {
-      return (getChildren(realItemNode) || []).map((c, idx) => buildRealNodeOldVNode(c, `${parentVId}_c${idx}`));
-    };
-
-    function renderFixedNodeOpenTag(c) {
-      let attrs = '';
-      for (const k of Object.keys(c.attrs || {})) {
-        if (k === '__proto__') continue;
-        attrs += ` ${k}="${escapeAttrText(c.attrs[k])}"`;
+    const realChainEls = [];
+    let curReal = host.rootNode;
+    for (let level = 0; level < containerChain.length; level += 1) {
+      const c = containerChain[level];
+      const kids = getChildren(curReal) || [];
+      const expectedIdx = containerChildIndices[level];
+      const tagAt = (n) => (n && !realIsText(n) ? String(n.tagName || n.tag || '').toLowerCase() : null);
+      let foundNode = null;
+      if (expectedIdx >= 0 && expectedIdx < kids.length && tagAt(kids[expectedIdx]) === c.tag) {
+        foundNode = kids[expectedIdx];
+      } else {
+        const matches = kids.filter((k) => tagAt(k) === c.tag);
+        if (matches.length === 1) foundNode = matches[0];
       }
-      if ((c.classes || []).length) attrs += ` class="${escapeAttrText(c.classes.join(' '))}"`;
-      if (Object.keys(c.style || {}).length) {
-        attrs += ` style="${escapeAttrText(Object.keys(c.style).map((k) => `${k}:${c.style[k]}`).join(';'))}"`;
-      }
-      return `<${c.tag}${attrs}>`;
+      if (!foundNode) return null;
+      realChainEls.push(foundNode);
+      curReal = foundNode;
+    }
+    const realInnerContainer = containerChain.length > 0 ? realChainEls[realChainEls.length - 1] : host.rootNode;
+
+    const itemTag = itemEls[0].tag;
+    const innerOldItems = [];
+    for (const n of getChildren(realInnerContainer) || []) {
+      if (!n || realIsText(n)) continue;
+      if (String(n.tagName || n.tag || '').toLowerCase() !== itemTag) continue;
+      if (realKeyVal(n) === null) continue;
+      innerOldItems.push(buildRealNodeOldVNode(n, 'vitem' + (seq++)));
     }
 
-    // Match template root structure with real container:
-    // When containerChain has length 1, the real container holding the items is that same single outer element in root.
-    let realOuterRootChild = null;
-    if (containerChain.length === 1) {
-      const realTopEls = getChildren(host.rootNode).filter((n) => !realIsText(n));
-      if (realTopEls.length === 1) realOuterRootChild = realTopEls[0];
-      else return null; // multiple top-level wrappers (parallel <ul>s) -> honest L3 path
+    let currentChildren = innerOldItems;
+    for (let level = containerChain.length - 1; level >= 0; level -= 1) {
+      const vid = 'vwrap' + level;
+      idToReal.set(vid, realChainEls[level]);
+      currentChildren = [{
+        type: 'element',
+        id: vid,
+        tag: containerChain[level].tag,
+        attrs: {},
+        classes: [],
+        style: {},
+        children: currentChildren,
+        key: null,
+      }];
     }
-
-    let oldTreeChildren;
-    if (realOuterRootChild) {
-      // topPlan is [outerElementPlan] whose plan.children is the container's plan children:
-      const outerPlan = (fragTpl.root.children || []).find((n) => n.type === 'element');
-      if (!outerPlan) return null;
-      const innerOld = buildOldChildren(realOuterRootChild, outerPlan.children || []);
-      // Also pair the outer element's id in idToReal so parent ops (remove/insert on items inside outer) resolve via idToReal:
-      const rootWrapper = {
-        type: 'element', id: 'vroot_outer', tag: outerPlan.tag,
-        attrs: {}, classes: outerPlan.staticClasses || [], style: {},
-        children: innerOld, key: null,
-      };
-      idToReal.set('vroot_outer', realOuterRootChild);
-      oldTreeChildren = [rootWrapper];
-    } else {
-      oldTreeChildren = buildOldChildren(host.rootNode, fragTpl.root.children || []);
-    }
+    idToReal.set('root', host.rootNode);
 
     const oldTree = {
       type: 'root', id: 'root', tag: '#root',
       shapeKey: fragTpl.componentShapeKey, componentShapeKey: fragTpl.componentShapeKey,
       tagShapeKey: fragTpl.tagShapeKey, templateKey: fragTpl.templateKey,
-      children: oldTreeChildren,
+      children: currentChildren,
     };
 
     let plan;
@@ -2200,13 +2203,7 @@ export function createFragmentPipeline(options = {}) {
       plan = runTrackedPlanReconcile(host, oldTree, fragTpl, { __ikItems: itemsData }, writeOptions && writeOptions.planReconcileOptions);
     } catch { return null; }
     if (!plan || plan.fullReplace !== false || !Array.isArray(plan.ops) || !plan.tree) return null;
-
-    for (const op of plan.ops) {
-      if (op && (op.op === 'updateAttr' || op.type === 'updateAttr')) {
-        const attrName = op.name || op.attr || op.attrName;
-        if (isKeyAttrName(attrName)) return null;
-      }
-    }
+    if (planContainsKeyMutation(plan, oldTree)) return null;
 
     return {
       action: 'keyed-reconcile',
@@ -2217,6 +2214,7 @@ export function createFragmentPipeline(options = {}) {
       childrenPlan: { template: fragTpl, oldTree, slotData: { __ikItems: itemsData }, tree: plan.tree, plan },
       idToReal,
       bridgeAdapted: true,
+      isFragmentKeyedPlan: true,
       dataKeyIdentity: true,
     };
   }
@@ -2231,32 +2229,58 @@ export function createFragmentPipeline(options = {}) {
   }
 
   function snapshotNodeKeys(rootNode) {
-    const map = new Map();
+    const entries = [];
+    const tokenToNodes = new Map();
     const isTxt = (n) => (baseAdapter.isTextNode ? baseAdapter.isTextNode(n) : isTextNode(n));
-    const readKey = (n) => {
+    const readAttrSafe = (n, name) => {
       if (baseAdapter.getAttribute) {
-        const dk = baseAdapter.getAttribute(n, 'data-key');
-        if (dk !== null && dk !== undefined && dk !== '') return 'dk:' + dk;
-        const id = baseAdapter.getAttribute(n, 'id');
-        if (id !== null && id !== undefined && id !== '') return 'id:' + id;
-        return null;
+        const v = baseAdapter.getAttribute(n, name);
+        return v === undefined || v === null ? null : String(v);
       }
-      if (n.attrs) {
-        if (n.attrs['data-key'] !== undefined && n.attrs['data-key'] !== '') return 'dk:' + n.attrs['data-key'];
-        if (n.attrs.id !== undefined && n.attrs.id !== '') return 'id:' + n.attrs.id;
-      }
+      if (n.attrs && n.attrs[name] !== undefined && n.attrs[name] !== null) return String(n.attrs[name]);
       return null;
+    };
+    const readTokens = (n) => {
+      const out = [];
+      const dk = readAttrSafe(n, 'data-key');
+      if (dk !== null && dk !== '') out.push('dk:' + dk);
+      const idv = readAttrSafe(n, 'id');
+      if (idv !== null && idv !== '') out.push('id:' + idv);
+      return out;
     };
     const visit = (parent) => {
       for (const child of getChildren(parent) || []) {
         if (!child || isTxt(child)) continue;
-        const k = readKey(child);
-        if (k !== null) map.set(child, k);
+        const tokens = readTokens(child);
+        if (tokens.length > 0) {
+          entries.push({ node: child, tokens });
+          for (const t of tokens) {
+            if (!tokenToNodes.has(t)) tokenToNodes.set(t, []);
+            tokenToNodes.get(t).push(child);
+          }
+        }
         visit(child);
       }
     };
     visit(rootNode);
-    return { map, readKey };
+    return { entries, tokenToNodes, readTokens };
+  }
+
+  function collectTargetKeyTokens(children) {
+    const set = new Set();
+    const visit = (n) => {
+      if (!n || n.type !== 'element') return;
+      const attrs = n.attrs || {};
+      if (attrs['data-key'] !== undefined && attrs['data-key'] !== null && String(attrs['data-key']) !== '') {
+        set.add('dk:' + String(attrs['data-key']));
+      }
+      if (attrs.id !== undefined && attrs.id !== null && String(attrs.id) !== '') {
+        set.add('id:' + String(attrs.id));
+      }
+      for (const c of n.children || []) visit(c);
+    };
+    for (const c of children || []) visit(c);
+    return set;
   }
 
   function isNodeStillAttached(node, rootNode) {
@@ -2322,20 +2346,51 @@ export function createFragmentPipeline(options = {}) {
     }
   }
 
-  function planContainsKeyMutation(planResult) {
+  function planContainsKeyMutation(planResult, oldTree = null, options = {}) {
     if (!planResult || typeof planResult !== 'object') return true;
     if (planResult.fullReplace === true) return true;
     const ops = Array.isArray(planResult.ops) ? planResult.ops : [];
+    const rejectAnyElementReplace = options.rejectAnyElementReplace === true;
+
+    let byId = null;
+    const getById = () => {
+      if (!byId) {
+        byId = new Map();
+        const walk = (n) => {
+          if (!n || typeof n !== 'object') return;
+          if (n.id !== undefined && !byId.has(n.id)) byId.set(n.id, n);
+          for (const c of n.children || []) walk(c);
+        };
+        if (oldTree) walk(oldTree);
+      }
+      return byId;
+    };
+    const vnodeHasKey = (vn) => {
+      if (!vn || vn.type !== 'element') return false;
+      const a = vn.attrs || {};
+      if (a['data-key'] !== undefined && a['data-key'] !== null && String(a['data-key']) !== '') return true;
+      if (a.id !== undefined && a.id !== null && String(a.id) !== '') return true;
+      return typeof vn.key === 'string' && vn.key !== '' && !vn.key.startsWith('pos:');
+    };
+
     for (const op of ops) {
       if (!op || typeof op !== 'object') continue;
       const type = op.op || op.type || op.kind;
       if (type === 'fullReplace') return true;
       if (type === 'updateAttr') {
-        const attrName = op.name || op.attrName || op.attr;
+        const attrName = op.name || op.attrName || op.attr || op.attribute;
         if (isKeyAttrName(attrName)) return true;
       }
-      if (type === 'updateClass' || type === 'updateStyle') {
-        // Non-key styles/classes allowed; only key attributes are gated.
+      if (type === 'replaceNode' || type === 'replace') {
+        const rawOld = op.oldNode !== undefined ? op.oldNode
+          : (op.oldNodeId !== undefined ? op.oldNodeId : (op.oldId !== undefined ? op.oldId : undefined));
+        const oldNode = rawOld && typeof rawOld === 'object'
+          ? rawOld
+          : (rawOld !== undefined ? getById().get(rawOld) || null : null);
+        if (!oldNode) return true;
+        if (oldNode.type !== 'text') {
+          if (rejectAnyElementReplace || vnodeHasKey(oldNode)) return true;
+        }
       }
     }
     return false;
@@ -2345,33 +2400,28 @@ export function createFragmentPipeline(options = {}) {
     const { rootNode } = host;
     const planMeta = cls.plan || (cls.childrenPlan && cls.childrenPlan.plan) || {};
     const planTree = cls.tree || (cls.childrenPlan && cls.childrenPlan.tree) || planMeta.tree || null;
-    const oldTree = (cls.childrenPlan && cls.childrenPlan.oldTree) || virtualTreeFromDom(rootNode, baseAdapter);
+    const oldTree = (cls.childrenPlan && cls.childrenPlan.oldTree) || virtualTreeFromDom(rootNode, baseAdapter, buildAttrHintsForDom(host));
 
-    // Hard gate A (before touching DOM): reject positional `updateAttr` rewrites of data-key / id
-    // (non-fragment templates must NEVER rewrite key attributes on existing nodes).
-    if (cls.isFragmentKeyedPlan !== true) {
-      for (const op of cls.ops || []) {
-        if (!op || typeof op !== 'object') continue;
-        const type = op.op || op.type || op.kind;
-        if (type === 'fullReplace') {
-          return runL3Path(host, cls.newHtml, writeOptions, {
-            reason: 'keyed-plan-full-replace-not-allowed', reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
-            extraReasons: ['rejected-fullreplace-in-keyed-path'],
-          });
-        }
-        if (type === 'updateAttr' && isKeyAttrName(op.name || op.attr || op.attrName)) {
-          return runL3Path(host, cls.newHtml, writeOptions, {
-            reason: 'rejected-positional-key-attr-rewrite', reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
-            extraReasons: ['plan-attempted-updateAttr-on-key-attribute-fell-back-l3'],
-          });
-        }
-      }
+    // Hard gate A (before touching DOM): reject fullReplace, key-attribute rewrites on ANY plan,
+    // and `replaceNode` replacing element nodes in non-fragment positional plans (fragment plans
+    // are separately barred from replacing keyed elements). Never swap a surviving element shell.
+    const rejectAnyElementReplace = cls.isFragmentKeyedPlan !== true;
+    if (planContainsKeyMutation(
+      { fullReplace: cls.fullReplace === true || planMeta.fullReplace === true, ops: cls.ops || [] },
+      oldTree,
+      { rejectAnyElementReplace },
+    )) {
+      return runL3Path(host, cls.newHtml, writeOptions, {
+        reason: 'keyed-plan-key-attr-or-element-replace-rejected',
+        reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
+        extraReasons: ['plan-attempted-key-rewrite-fullreplace-or-element-replace-fell-back-l3'],
+      });
     }
 
-    // Hard gate B: snapshot pre-existing node -> key bindings so NO surviving attached node can
-    // ever be renamed from key X to key Y (by ANY plan or custom adapter applyOps).
+    // Hard gate B: snapshot pre-existing node -> key bindings AND key token -> original node references.
     const keySnapshot = snapshotNodeKeys(rootNode);
-    const prevKeysMap = keySnapshot.map;
+    const prevEntries = keySnapshot.entries;
+    const prevTokenToNodes = keySnapshot.tokenToNodes;
 
     const idToReal = cls.idToReal || null;
 
@@ -2396,12 +2446,16 @@ export function createFragmentPipeline(options = {}) {
       });
     }
 
-    // Hard gate B verification: any pre-existing element still attached to the live tree must still
-    // carry its exact original key (never renamed to impersonate another key).
-    const currentKeyOf = (n) => keySnapshot.readKey(n);
-    for (const [node, originalKey] of prevKeysMap.entries()) {
+    const targetParsed = parseHtmlTracked(cls.newHtml, host);
+    const targetCanonical = toCanonicalRootFromParse(targetParsed);
+
+    // Hard gate B verification (1): every original element still attached to the live tree must keep
+    // its exact original data-key / id token set (never renamed to impersonate another key).
+    for (const { node, tokens } of prevEntries) {
       if (isNodeStillAttached(node, rootNode)) {
-        if (currentKeyOf(node) !== originalKey) {
+        const curTokens = keySnapshot.readTokens(node);
+        const sameTokens = curTokens.length === tokens.length && tokens.every((t) => curTokens.includes(t));
+        if (!sameTokens) {
           return runL3Path(host, cls.newHtml, writeOptions, {
             reason: 'surviving-node-key-identity-mutated', reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
             extraReasons: ['surviving-node-key-was-rewritten-rebuilding-via-honest-l3'],
@@ -2410,10 +2464,41 @@ export function createFragmentPipeline(options = {}) {
       }
     }
 
+    // Hard gate B verification (2): object-reference identity invariant. For every key token that
+    // existed uniquely in the original DOM AND still exists in the target tree, the original node
+    // object itself must still be attached in the live tree (never replaceNode-cloned or removed+reinserted).
+    const targetTokenSet = collectTargetKeyTokens(targetParsed.children || []);
+    const liveTokenToNodes = new Map();
+    const collectLiveTokens = (parent) => {
+      for (const child of getChildren(parent) || []) {
+        if (!child || (baseAdapter.isTextNode ? baseAdapter.isTextNode(child) : isTextNode(child))) continue;
+        for (const t of keySnapshot.readTokens(child)) {
+          if (!liveTokenToNodes.has(t)) liveTokenToNodes.set(t, []);
+          liveTokenToNodes.get(t).push(child);
+        }
+        collectLiveTokens(child);
+      }
+    };
+    collectLiveTokens(rootNode);
+
+    for (const [token, origNodes] of prevTokenToNodes.entries()) {
+      if (origNodes.length !== 1) continue; // ambiguous duplicate key in original DOM: conservative skip
+      if (!targetTokenSet.has(token)) continue; // key removed from target: node may be detached
+      const origNode = origNodes[0];
+      const liveNodes = liveTokenToNodes.get(token) || [];
+      if (!isNodeStillAttached(origNode, rootNode)
+        || !keySnapshot.readTokens(origNode).includes(token)
+        || !liveNodes.includes(origNode)) {
+        return runL3Path(host, cls.newHtml, writeOptions, {
+          reason: 'surviving-key-node-reference-replaced',
+          reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
+          extraReasons: ['surviving-key-node-reference-not-preserved-rebuilding-via-honest-l3'],
+        });
+      }
+    }
+
     // Strictly verify the actual DOM tree produced by planner ops equals parseHtml(newHtml).
     // First try aligning pure-whitespace text nodes (only whitespace Text nodes, never elements/attrs/keys).
-    const targetParsed = parseHtmlTracked(cls.newHtml, host);
-    const targetCanonical = toCanonicalRootFromParse(targetParsed);
     let currentCanonical = liveRootCanonical(host);
     if (!treesDeepEqual(currentCanonical, targetCanonical)) {
       alignPureWhitespaceTextNodes(rootNode, targetCanonical.children, rootNode);
@@ -2504,6 +2589,7 @@ export function createFragmentPipeline(options = {}) {
     if (typeof baseAdapter.setInnerHTML !== 'function') {
       throw new Error('fragment-pipeline: domAdapter must provide setInnerHTML for L3 fallback');
     }
+    noteHostAttrNamesFromHtml(host, [newHtml]);
     baseAdapter.setInnerHTML(rootNode, newHtml);
     bump(host, 'l3FallbackCount');
     bump(host, 'innerHtmlFullWrites');
@@ -2603,7 +2689,7 @@ export function createFragmentPipeline(options = {}) {
     const tpl = exact.parsedTemplate;
     if (!tpl || tpl.fastEligible !== true || !tpl.root || !Array.isArray(tpl.root.children)) return null;
 
-    const liveVirtual = virtualTreeFromDom(host.rootNode, baseAdapter);
+    const liveVirtual = virtualTreeFromDom(host.rootNode, baseAdapter, buildAttrHintsForDom(host));
     const oldTree = {
       type: 'root',
       id: 'root',
@@ -2624,7 +2710,7 @@ export function createFragmentPipeline(options = {}) {
     if (!planResult || planResult.fullReplace !== false || !Array.isArray(planResult.ops) || !planResult.tree) return null;
     // Hard rule: a plan from a non-fragment positional template that rewrites data-key/id must
     // NEVER be reported as keyed-reconcile; let caller handle honestly (L3 or real fragment keyed).
-    if (planContainsKeyMutation(planResult)) return null;
+    if (planContainsKeyMutation(planResult, oldTree, { rejectAnyElementReplace: true })) return null;
 
     const plannedCanonical = toCanonicalRootFromSnapshot({ children: planResult.tree.children.map(canonicalVNode) });
     const targetCanonical = toCanonicalRootFromParse(targetParsed);
@@ -2656,11 +2742,8 @@ export function createFragmentPipeline(options = {}) {
   function executeMarkupImmediate(host, cls, writeOptions, oldHtml) {
     if (cls.action === 'noop') {
       const curCanonical = liveRootCanonical(host);
-      let targetCanonical = curCanonical;
-      if (cls.newHtml !== host.lastCommittedHtml) {
-        const targetParsed = parseHtmlTracked(cls.newHtml, host);
-        targetCanonical = toCanonicalRootFromParse(targetParsed);
-      }
+      const targetParsed = parseHtmlTracked(cls.newHtml, host);
+      const targetCanonical = toCanonicalRootFromParse(targetParsed);
       if (!treesDeepEqual(curCanonical, targetCanonical)) {
         return executeReconcileOrL3ForMarkup(host, cls.newHtml, writeOptions, 'classifier-noop-but-dom-differs');
       }
@@ -2689,7 +2772,7 @@ export function createFragmentPipeline(options = {}) {
         // use live-DOM reconcile or honest L3 full rebuild.
         return executeReconcileOrL3ForMarkup(host, cls.newHtml, writeOptions, 'key-identity-change-fell-back-from-patch-slots');
       }
-      const d = applyClassifiedPatchSlots(host, cls, writeOptions);
+      const d = applyClassifiedPatchSlots(host, cls, writeOptions, oldHtml);
       if (typeof writeOptions.onClassified === 'function') callSafe(writeOptions.onClassified, [cls, d]);
       // Verify the applied slot patch actually converged DOM to target; if not, reconcile honestly.
       const targetParsed = parseHtmlTracked(cls.newHtml, host);
@@ -2733,7 +2816,7 @@ export function createFragmentPipeline(options = {}) {
       try {
         const exact = buildExactSlotTemplate(targetParsed);
         if (exact.parsedTemplate && exact.parsedTemplate.fastEligible) {
-          const liveVirtual = virtualTreeFromDom(host.rootNode, baseAdapter);
+          const liveVirtual = virtualTreeFromDom(host.rootNode, baseAdapter, buildAttrHintsForDom(host));
           const oldTreeLive = {
             type: 'root',
             id: 'root',
@@ -2745,7 +2828,7 @@ export function createFragmentPipeline(options = {}) {
             children: liveVirtual.children,
           };
           const plan = runTrackedPlanReconcile(host, oldTreeLive, exact.parsedTemplate, exact.slotData, writeOptions && writeOptions.planReconcileOptions);
-          if (plan && plan.fullReplace === false && Array.isArray(plan.ops) && plan.tree && !planContainsKeyMutation(plan)) {
+          if (plan && plan.fullReplace === false && Array.isArray(plan.ops) && plan.tree && !planContainsKeyMutation(plan, oldTreeLive, { rejectAnyElementReplace: true })) {
             const adapted = {
               action: 'keyed-reconcile',
               newHtml: targetHtml,
@@ -2771,7 +2854,7 @@ export function createFragmentPipeline(options = {}) {
     host._decisionPlanStart = host.stats.planReconcileCalls;
     const wOpts = lastWriteOptions || {};
     const currentDomHtml = serializeLiveDom(host);
-    if (currentDomHtml === targetHtml) {
+    if (currentDomHtml === targetHtml && canTrustStringNoop(host, targetHtml)) {
       bump(host, 'noopCount');
       bumpCommittedBatch(host);
       syncCommittedFromDom(host);
@@ -2866,6 +2949,7 @@ export function createFragmentPipeline(options = {}) {
       pinnedAt: null,
       visible: true,
       stats: createStatsRecord(),
+      knownAttrNames: new Set(),
       lastCommittedHtml: '',
       lastRequestedHtml: '',
       committedAst: { type: 'root', tag: '#root', children: [] },
@@ -2885,12 +2969,20 @@ export function createFragmentPipeline(options = {}) {
       host.slotStates[s.slotName || key] = { text: undefined, lastTier: null, lastResult: null };
     }
 
+    noteHostAttrNamesFromHtml(host, [typeof host.templateNorm.templateSource === 'string' ? host.templateNorm.templateSource : '']);
+    for (const kt of knownTemplates) {
+      if (typeof kt === 'string') noteHostAttrNamesFromHtml(host, [kt]);
+      else if (kt && typeof kt.html === 'string') noteHostAttrNamesFromHtml(host, [kt.html]);
+    }
+
     if (hostSpec.htmlInitial !== undefined && hostSpec.htmlInitial !== null) {
+      const initialHtml = String(hostSpec.htmlInitial);
+      noteHostAttrNamesFromHtml(host, [initialHtml]);
       const beforeL3 = globalStats.innerHtmlFullWrites;
       const beforeHostL3 = host.stats.innerHtmlFullWrites;
       const beforeDomCommits = host.stats.domCommitCount;
       const beforeGlobalDomCommits = globalStats.domCommitCount;
-      baseAdapter.setInnerHTML(rootNode, String(hostSpec.htmlInitial));
+      baseAdapter.setInnerHTML(rootNode, initialHtml);
       host.stats.innerHtmlFullWrites = beforeHostL3;
       globalStats.innerHtmlFullWrites = beforeL3;
       host.stats.domCommitCount = beforeDomCommits;
@@ -2937,6 +3029,7 @@ export function createFragmentPipeline(options = {}) {
 
     const pinned = circuitIsPinned(host);
     const strHtml = normalizeHtmlInput(html);
+    noteHostAttrNamesFromHtml(host, [strHtml]);
     const desc = describeInnerHTMLInput(html, wOpts.slotData, wOpts);
 
     const isCoalesced = wOpts.coalesce !== undefined
@@ -3002,7 +3095,9 @@ export function createFragmentPipeline(options = {}) {
 
     const liveHtml = serializeLiveDom(host);
     const liveClean = liveHtml === host.lastCommittedHtml;
-    if (liveClean && ((host.lastRequestedHtml !== undefined && strHtml === host.lastRequestedHtml) || strHtml === host.lastCommittedHtml)) {
+    if (liveClean
+      && ((host.lastRequestedHtml !== undefined && strHtml === host.lastRequestedHtml) || strHtml === host.lastCommittedHtml)
+      && canTrustStringNoop(host, strHtml)) {
       bump(host, 'noopCount');
       bumpCommittedBatch(host);
       syncCommittedFromDom(host, strHtml);

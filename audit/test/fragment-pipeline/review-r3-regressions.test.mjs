@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { createFragmentPipeline, collectLiveDomSlots } from '../../src/fragment-pipeline/pipeline.mjs';
 import { parseHtml } from '../../src/reconcile/skeleton.mjs';
-import { createTestDom, assertDomMatchesHtml } from './helpers.mjs';
+import { createTestDom, assertDomMatchesHtml, createWeakMapAttrAdapter, assertWeakDomMatchesHtml } from './helpers.mjs';
 
 function collectLiveKeyedNodes(rootNode) {
   const out = [];
@@ -113,7 +113,10 @@ for (const [label, h0, h1] of MAIN_CASES) {
 
     const beforeNodes = collectLiveKeyedNodes(root);
     const keyToOriginalNode = new Map();
-    for (const n of beforeNodes) keyToOriginalNode.set(keyOfNode(n), n);
+    for (const n of beforeNodes) {
+      const k = keyOfNode(n);
+      if (k !== null && !keyToOriginalNode.has(k)) keyToOriginalNode.set(k, n);
+    }
     beforeNodes.forEach((n) => {
       const k = keyOfNode(n);
       n.onclick = `handler-${k}`;
@@ -134,32 +137,51 @@ for (const [label, h0, h1] of MAIN_CASES) {
       if (n.onclick) assert.equal(n.onclick, `handler-${k}`, `node with key '${k}' must carry its own handler`);
     }
 
-    // If route is keyed-reconcile, assert surviving keys preserved their exact node references:
-    if (dec.route === 'keyed-reconcile') {
-      const targetKeys = [...new Set((h1.match(/data-key="[^"]+"/g) || []).map((s) => s.slice(10, -1)))];
-      for (const k of targetKeys) {
-        if (keyToOriginalNode.has(k)) {
-          const origNode = keyToOriginalNode.get(k);
-          assert.ok(isStillInLiveTree(root, origNode), `surviving key '${k}' must keep its original node reference on keyed-reconcile`);
-          assert.equal(keyOfNode(origNode), k);
-        }
-      }
-    }
+    assertSurvivingKeyReferencesOnKeyed(root, dec, keyToOriginalNode, label);
   });
 }
 
-test('R3: executing all 6 cases with allowBridgeKeyedAdaptation: true also never rewrites keys in place', () => {
+function assertSurvivingKeyReferencesOnKeyed(root, dec, keyToOriginalNode, label) {
+  // Verify every surviving key's node in the DOM carries its own handler:
+  for (const n of collectLiveKeyedNodes(root)) {
+    const k = keyOfNode(n);
+    if (n.onclick && keyToOriginalNode.has(k)) {
+      assert.equal(n.onclick, `handler-${k}`, `${label}: node at key '${k}' must carry that key's handler, got ${n.onclick}`);
+    }
+  }
+  if (dec.route === 'keyed-reconcile') {
+    const afterKeyedNodes = collectLiveKeyedNodes(root);
+    for (const [k, origNode] of keyToOriginalNode.entries()) {
+      const foundAtKey = afterKeyedNodes.find((n) => keyOfNode(n) === k);
+      // Only keys still present in the final DOM must survive with the exact same node reference:
+      if (!foundAtKey) continue;
+      assert.ok(isStillInLiveTree(root, origNode), `surviving key '${k}' original node must remain attached on keyed-reconcile`);
+      assert.equal(keyOfNode(origNode), k, `surviving key '${k}' node must not change its own key`);
+      assert.equal(foundAtKey, origNode, `DOM node at key '${k}' must === original node reference on keyed-reconcile`);
+    }
+  }
+}
+
+test('R3: executing all 6 cases with allowBridgeKeyedAdaptation: true also never rewrites keys in place or replaces surviving refs on keyed-reconcile', () => {
   for (const [label, h0, h1] of MAIN_CASES) {
     const dom = createTestDom();
     const root = dom.createElement('div');
     const pipe = createFragmentPipeline({ domAdapter: dom, allowBridgeKeyedAdaptation: true });
     pipe.registerFragmentHost('h', { rootNode: root, htmlInitial: h0 });
     const beforeNodes = collectLiveKeyedNodes(root);
+    const keyToOriginalNode = new Map();
+    for (const n of beforeNodes) {
+      const k = keyOfNode(n);
+      n.onclick = k !== null ? `handler-${k}` : null;
+      n._listeners = k !== null ? { click: `listener-${k}` } : null;
+      if (k !== null && !keyToOriginalNode.has(k)) keyToOriginalNode.set(k, n);
+    }
     const beforeStats = pipe.getHostStats('h');
     const dec = pipe.writeHtml('h', h1);
     const afterStats = pipe.getHostStats('h');
     assertRouteIdentityContract(dom, dec, beforeStats, afterStats, root, h1, `bridgeAdapt=true ${label}`);
     assertNeverRenamedInLiveTree(root, beforeNodes);
+    assertSurvivingKeyReferencesOnKeyed(root, dec, keyToOriginalNode, `bridgeAdapt=true ${label}`);
   }
 });
 
@@ -177,6 +199,12 @@ test('R3: multiline indented <ul> with real M24 fragment knownTemplates also nev
   const afterStats = pipe.getHostStats('h');
   assertRouteIdentityContract(dom, dec, beforeStats, afterStats, root, h1, 'knownTemplates multiline');
   assertNeverRenamedInLiveTree(root, beforeNodes);
+  const keyToOriginalNode = new Map();
+  for (const n of beforeNodes) {
+    const k = keyOfNode(n);
+    if (k !== null && !keyToOriginalNode.has(k)) keyToOriginalNode.set(k, n);
+  }
+  assertSurvivingKeyReferencesOnKeyed(root, dec, keyToOriginalNode, 'knownTemplates multiline');
 });
 
 test('R3-P2: pure interface adapter storing attributes in WeakMap (no node.attrs, only getAttribute/setAttribute/removeAttribute) runs non-L3 patch-slots', () => {
@@ -292,18 +320,52 @@ test('R3-P2: pure interface adapter storing attributes in WeakMap (no node.attrs
   assert.ok(dataVSlot, 'collectLiveDomSlots finds data-v attr slot via getAttribute probing');
   assert.equal(dataVSlot.value, '1');
 
-  const r1 = pipe.writeHtml('h', '<div class="card" data-v="2"><span>B</span></div>');
-  assert.notEqual(r1.route, 'l3', `same-skeleton attr patch must not fall back to L3, got route=${r1.route} reasons=${JSON.stringify(r1.reasons)}`);
-  assert.equal(pipe.getHostStats('h').l3FallbackCount, 0);
-  assert.equal(adapter.getAttribute(root, 'data-v'), null, 'root host container attribute not touched');
+  // Pure attribute patch (text unchanged) -> real slot-attr route, 0 planReconcile calls, 0 L3:
+  const p0 = pipe.getHostStats('h');
+  const r0 = pipe.writeHtml('h', '<div class="card" data-v="2"><span>A</span></div>');
+  const p1 = pipe.getHostStats('h');
+  assert.equal(r0.route, 'slot-attr', `pure attr patch must take slot-attr route, got ${r0.route}`);
+  assert.equal(p1.planReconcileCalls - p0.planReconcileCalls, 0, 'slot-attr patch runs 0 planReconcile');
+  assert.equal(p1.slotPatchAttrCount - p0.slotPatchAttrCount, 1, 'slotPatchAttrCount incremented');
+  assert.equal(p1.l3FallbackCount, 0);
   const cardDiv = adapter.childrenOf(root)[0];
-  assert.equal(adapter.getAttribute(cardDiv, 'data-v'), '2', 'data-v updated to 2 via setAttribute');
-  assert.equal(adapter.getAttribute(cardDiv, 'class'), 'card', 'class remains card');
+  assert.equal(adapter.getAttribute(cardDiv, 'data-v'), '2');
+  assert.equal(adapter.getAttribute(cardDiv, 'class'), 'card');
+  assertWeakDomMatchesHtml(adapter, root, '<div class="card" data-v="2"><span>A</span></div>', ['data-v']);
 
-  // Second class change on same skeleton -> non-L3 too:
-  const r2 = pipe.writeHtml('h', '<div class="card2" data-v="3"><span>C</span></div>');
-  assert.notEqual(r2.route, 'l3', `class change same-skeleton must not fall back to L3, got route=${r2.route}`);
-  assert.equal(pipe.getHostStats('h').l3FallbackCount, 0);
+  // Pure class + attr change on same skeleton (text unchanged) -> slot-attr route, 0 planReconcile:
+  const p2 = pipe.getHostStats('h');
+  const rClass = pipe.writeHtml('h', '<div class="card2" data-v="3"><span>A</span></div>');
+  const p3 = pipe.getHostStats('h');
+  assert.equal(rClass.route, 'slot-attr', `same-skeleton class patch must take slot-attr route, got ${rClass.route}`);
+  assert.equal(p3.planReconcileCalls - p2.planReconcileCalls, 0, 'class slot patch runs 0 planReconcile');
+  assert.equal(p3.slotPatchAttrCount - p2.slotPatchAttrCount, 1);
+  assert.equal(p3.l3FallbackCount, 0);
   assert.equal(adapter.getAttribute(cardDiv, 'class'), 'card2');
   assert.equal(adapter.getAttribute(cardDiv, 'data-v'), '3');
+  assertWeakDomMatchesHtml(adapter, root, '<div class="card2" data-v="3"><span>A</span></div>', ['data-v']);
+
+  // Mixed attr + text change on same skeleton -> slot-l2-text route (still 0 planReconcile, 0 L3):
+  const p4 = pipe.getHostStats('h');
+  const r1 = pipe.writeHtml('h', '<div class="card2" data-v="4"><span>B</span></div>');
+  const p5 = pipe.getHostStats('h');
+  assert.equal(r1.route, 'slot-l2-text', `same-skeleton text patch must take slot-l2-text route, got route=${r1.route} reasons=${JSON.stringify(r1.reasons)}`);
+  assert.equal(p5.planReconcileCalls - p4.planReconcileCalls, 0, 'slot-l2-text patch runs 0 planReconcile');
+  assert.equal(p5.slotPatchL2TextCount - p4.slotPatchL2TextCount, 1);
+  assert.equal(p5.l3FallbackCount, 0);
+  assert.equal(adapter.getAttribute(root, 'data-v'), null, 'root host container attribute not touched');
+  assert.equal(adapter.getAttribute(cardDiv, 'data-v'), '4');
+  assert.equal(adapter.getAttribute(cardDiv, 'class'), 'card2');
+  assertWeakDomMatchesHtml(adapter, root, '<div class="card2" data-v="4"><span>B</span></div>', ['data-v']);
+
+  // Second class + text change on same skeleton -> non-L3 slot-l2-text with 0 planReconcile too:
+  const p6 = pipe.getHostStats('h');
+  const r2 = pipe.writeHtml('h', '<div class="card3" data-v="5"><span>C</span></div>');
+  const p7 = pipe.getHostStats('h');
+  assert.equal(r2.route, 'slot-l2-text');
+  assert.equal(p7.planReconcileCalls - p6.planReconcileCalls, 0);
+  assert.equal(p7.l3FallbackCount, 0);
+  assert.equal(adapter.getAttribute(cardDiv, 'class'), 'card3');
+  assert.equal(adapter.getAttribute(cardDiv, 'data-v'), '5');
+  assertWeakDomMatchesHtml(adapter, root, '<div class="card3" data-v="5"><span>C</span></div>', ['data-v']);
 });
