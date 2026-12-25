@@ -51,12 +51,22 @@ test('探针在 wx-env shim 下输出结构合法：7 节齐全且 system/capsul
   assert.equal(res.sections.texture.data.readback, undefined);
 });
 
-test('探针纹理条带在完整 GL stub 下：局部更新回读正确才记 ok', () => {
+function makeFboGlStub() {
+  // 符合 WebGL 语义的 stub：texImage2D/texSubImage2D 写「纹理」像素数组；
+  // readPixels 只读当前绑定 framebuffer——绑有该纹理的 FBO 时读纹理像素，
+  // 未绑 FBO 时读默认 backbuffer（全零）。删除纹理清 FBO 附件。
   const pixels = new Uint8Array(64 * 64 * 4);
+  const backbuffer = new Uint8Array(64 * 64 * 4);
+  const texObj = {};
+  const fbObj = {};
+  let boundTex = null;
+  let boundFb = null;
   const gl = {
     TEXTURE_2D: 0x0de1, RGBA: 0x1908, UNSIGNED_BYTE: 0x1401, VERSION: 0x1f02,
-    createTexture: () => ({}),
-    bindTexture: () => undefined,
+    FRAMEBUFFER: 0x8d40, COLOR_ATTACHMENT0: 0x8ce0, FRAMEBUFFER_COMPLETE: 0x8cd5,
+    createTexture: () => texObj,
+    bindTexture: (target, t) => { boundTex = t; },
+    deleteTexture: () => { boundTex = null; },
     texImage2D: (target, level, internal, w, h, border, format, type, data) => { pixels.set(data); },
     texSubImage2D: (target, level, x, y, w, h, format, type, data) => {
       for (let row = 0; row < h; row += 1) {
@@ -65,19 +75,92 @@ test('探针纹理条带在完整 GL stub 下：局部更新回读正确才记 o
         pixels.set(data.subarray(srcOff, srcOff + w * 4), dstOff);
       }
     },
+    createFramebuffer: () => fbObj,
+    bindFramebuffer: (target, fb) => { boundFb = fb; },
+    framebufferTexture2D: () => undefined,
+    checkFramebufferStatus: () => 0x8cd5,
+    deleteFramebuffer: () => { boundFb = null; },
     readPixels: (x, y, w, h, format, type, out) => {
+      const src = boundFb ? pixels : backbuffer;
       const off = (y * 64 + x) * 4;
-      out.set(pixels.subarray(off, off + 4));
+      out.set(src.subarray(off, off + 4));
     },
     getParameter: () => 'WebGL 2.0 (stub)',
+    getError: () => 0,
   };
-  const wx = {
+  return { gl, texObj };
+}
+
+test('探针纹理条带在完整 FBO GL stub 下：绑 FBO 回读正确记 ok，未绑 FBO 回读全零记 error（负控）', () => {
+  const makeWxWithGl = (gl) => ({
     createOffscreenCanvas: () => ({ getContext: (type) => (type === 'webgl2' || type === 'webgl' ? gl : null) }),
-  };
-  const res = runL4Probe(wx, { log: null, sections: ['texture'] });
+  });
+
+  // 正路径：探针绑 FBO 回读纹理像素，两标志像素同时正确 → ok（readbackMode='fbo'）。
+  const { gl } = makeFboGlStub();
+  const res = runL4Probe(makeWxWithGl(gl), { log: null, sections: ['texture'] });
   assert.equal(res.sections.texture.status, 'ok');
+  assert.equal(res.sections.texture.data.readbackMode, 'fbo');
+  assert.equal(res.sections.texture.data.fboComplete, true);
   assert.equal(res.sections.texture.data.readback.topLeftIsRed, true);
   assert.equal(res.sections.texture.data.readback.offsetIsBlue, true);
+
+  // 负控 1：回读全零（stub 强制未绑 FBO 时 readPixels 读默认 backbuffer）→ error。
+  // 用「FBO 路径禁用」的 stub：无 createFramebuffer 时探针走降级，
+  // 但 getError 返回非 0 以模拟无法取证 → error，验证降级披露。
+  const { gl: glNoFbo } = makeFboGlStub();
+  delete glNoFbo.createFramebuffer;
+  delete glNoFbo.bindFramebuffer;
+  glNoFbo.getError = () => 0x0501;
+  const resNoFbo = runL4Probe(makeWxWithGl(glNoFbo), { log: null, sections: ['texture'] });
+  assert.equal(resNoFbo.sections.texture.status, 'error');
+  assert.equal(resNoFbo.sections.texture.data.readbackMode, 'no-fbo-degraded');
+
+  // 负控 2：FBO 存在但纹理像素错误（左上角被清零）→ 回读不一致记 error。
+  const { gl: glBroken } = makeFboGlStub();
+  const origCreate = glBroken.createTexture;
+  glBroken.createTexture = () => origCreate();
+  glBroken.texSubImage2D = () => { /* 故意不写：偏移处保持绿色标志 */ };
+  const resBroken = runL4Probe(makeWxWithGl(glBroken), { log: null, sections: ['texture'] });
+  assert.equal(resBroken.sections.texture.status, 'error');
+  assert.equal(resBroken.sections.texture.data.readback.offsetIsBlue, false);
+});
+
+test('探针纹理节：缺 texSubImage2D 或 readPixels 记 unavailable（不冒称 error）', () => {
+  const baseGl = {
+    TEXTURE_2D: 0x0de1, RGBA: 0x1908, UNSIGNED_BYTE: 0x1401,
+    FRAMEBUFFER: 0x8d40, COLOR_ATTACHMENT0: 0x8ce0, FRAMEBUFFER_COMPLETE: 0x8cd5,
+    createTexture: () => ({}),
+    bindTexture: () => undefined,
+    texImage2D: () => undefined,
+    texSubImage2D: () => undefined,
+    readPixels: () => undefined,
+    getError: () => 0,
+  };
+  const mkWx = (gl) => ({
+    createOffscreenCanvas: () => ({ getContext: () => gl }),
+  });
+  assert.equal(runL4Probe(mkWx({ ...baseGl, texSubImage2D: undefined }), { log: null, sections: ['texture'] }).sections.texture.status, 'unavailable');
+  const noRead = { ...baseGl };
+  delete noRead.readPixels;
+  assert.equal(runL4Probe(mkWx(noRead), { log: null, sections: ['texture'] }).sections.texture.status, 'unavailable');
+});
+
+test('探针 gl 节：双路 getContext 抛错记 error，仅返回 null 记 unavailable', () => {
+  const throwingWx = {
+    createOffscreenCanvas: () => ({ getContext: () => { throw new Error('gl boom'); } }),
+  };
+  const threw = runL4Probe(throwingWx, { log: null, sections: ['gl'] });
+  assert.equal(threw.sections.gl.status, 'error');
+  assert.equal(threw.sections.gl.data.webgl2.threw, true);
+  assert.equal(threw.sections.gl.data.webgl1.threw, true);
+
+  const nullWx = {
+    createOffscreenCanvas: () => ({ getContext: () => null }),
+  };
+  const nulled = runL4Probe(nullWx, { log: null, sections: ['gl'] });
+  assert.equal(nulled.sections.gl.status, 'unavailable');
+  assert.equal(nulled.sections.gl.data.webgl2.threw, false);
 });
 
 test('缺能力 fail-closed：空 wx / 无 canvas / 无 getSystemInfoSync 只记 unavailable 不抛错', () => {

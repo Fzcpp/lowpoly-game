@@ -164,50 +164,61 @@ function probeGl(wx) {
     ? wx.createOffscreenCanvas({ width: 8, height: 8 })
     : wx.createCanvas());
   // 先 webgl2 后 webgl（同 canvas 只能取一种上下文；各用独立 canvas 互不干扰）。
+  // 状态语义（与文件头契约一致）：getContext 抛错记 threw=true；无任一路成功时，
+  // 只要有抛错即 status='error'；仅返回 null/无 canvas 才记 'unavailable'。
   const tryVersion = (type) => {
     try {
       const canvas = makeCanvas();
-      if (!canvas || typeof canvas.getContext !== 'function') return { type, ok: false, reason: 'no canvas' };
+      if (!canvas || typeof canvas.getContext !== 'function') return { type, ok: false, threw: false, reason: 'no canvas' };
       const gl = canvas.getContext(type);
-      if (!gl) return { type, ok: false, reason: 'getContext returned null' };
+      if (!gl) return { type, ok: false, threw: false, reason: 'getContext returned null' };
       const versionConst = typeof gl.VERSION === 'number' ? gl.VERSION : 0x1f02;
       const version = typeof gl.getParameter === 'function' ? gl.getParameter(versionConst) : null;
       return {
         type,
         ok: typeof version === 'string' && version.length > 0,
+        threw: false,
         version: typeof version === 'string' ? version : null,
         constructorName: (gl.constructor && typeof gl.constructor.name === 'string') ? gl.constructor.name : null,
       };
     } catch (e) {
-      return { type, ok: false, reason: e && e.message ? String(e.message) : String(e) };
+      return { type, ok: false, threw: true, reason: e && e.message ? String(e.message) : String(e) };
     }
   };
   const webgl2 = tryVersion('webgl2');
   const webgl1 = tryVersion('webgl');
   const anyOk = webgl2.ok || webgl1.ok;
+  const anyThrew = webgl2.threw === true || webgl1.threw === true;
   return {
     section: 'gl',
-    status: anyOk ? 'ok' : 'unavailable',
+    status: anyOk ? 'ok' : (anyThrew ? 'error' : 'unavailable'),
     data: { webgl2, webgl1 },
   };
 }
 
 function probeTexture(wx) {
-  // 纹理条带探针只证明「CPU 拼条带 + 一次 texSubImage2D 调用形态可达」：
-  // 创建连续条带源（Uint8Array）→ texImage2D 上传 → texSubImage2D 局部更新，
-  // 并回读左上角与偏移处像素验证无串字。这里不做任何正确性宣称；
-  // 读回不一致只记录 status=error 的证据行供真机对照（docs/07 §8.3 第 5 项）。
+  // 纹理条带探针（docs/07 §8.3 第 5 项，真机 texSubImage2D 局部更新取证）：
+  // CPU 拼 64x64 条带 → texImage2D 上传 → texSubImage2D 局部更新 → 绑定 FBO
+  // 回读左上角与偏移处像素。WebGL 规范下 readPixels 只读当前绑定
+  // framebuffer，故必须把纹理绑到 FBO 颜色附件后回读；直接对无附件的默认
+  // backbuffer 回读会恒读全零（默认帧缓冲为空）。ok 条件：FBO 路径回读标志像素
+  // 同时正确；若宿主缺 FBO/readPixels 能力，则退为 ok=texImage2D/texSubImage2D
+  // 调用成功且 gl.getError()===0，并用 readbackMode/reason 显式披露降级。
+  // 状态语义：缺能力 → unavailable；调用抛错/回读不一致 → error。
   if (typeof wx.createOffscreenCanvas !== 'function' && typeof wx.createCanvas !== 'function') {
     return { section: 'texture', status: 'unavailable', data: { reason: 'no canvas factory on wx' } };
   }
   const makeCanvas = () => (typeof wx.createOffscreenCanvas === 'function'
-    ? wx.createOffscreenCanvas({ width: 64, height: 64 })
+    ? wx.createOffscreenCanvas({ type: 'webgl', width: 64, height: 64 })
     : wx.createCanvas());
   const canvas = makeCanvas();
   const gl = (canvas && typeof canvas.getContext === 'function' ? canvas.getContext('webgl2') : null)
     || (canvas && typeof canvas.getContext === 'function' ? canvas.getContext('webgl') : null);
   if (!gl || typeof gl.createTexture !== 'function') {
     return { section: 'texture', status: 'unavailable', data: { reason: 'webgl context unavailable' } };
+  }
+  if (typeof gl.texSubImage2D !== 'function' || typeof gl.readPixels !== 'function') {
+    return { section: 'texture', status: 'unavailable', data: { reason: 'gl.texSubImage2D or gl.readPixels unavailable' } };
   }
   const W = 64;
   const H = 64;
@@ -222,17 +233,27 @@ function probeTexture(wx) {
   const tex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, strip);
-  // 局部更新：偏移目标处写入颜色 (0,0,255,255) 的 4x4 块，源起点必须 0
-  // （docs/07: 真机忽略 UNPACK_SKIP_*，源起点非 0 会取错像素）。
   const patch = new Uint8Array(4 * 4 * 4);
   for (let i = 0; i < patch.length; i += 4) { patch[i] = 0; patch[i + 1] = 0; patch[i + 2] = 255; patch[i + 3] = 255; }
-  if (typeof gl.texSubImage2D === 'function') {
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 32, 0, 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, patch);
-  }
+  // 局部更新：偏移目标处写入 4x4 蓝色块，源起点必须 0
+  // （真机忽略 UNPACK_SKIP_*，源起点非 0 会取错像素；docs/07 §7.3）。
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 32, 0, 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, patch);
+
   let readback = null;
   let readbackError = null;
-  if (typeof gl.readPixels === 'function') {
-    try {
+  let readbackMode = null;
+  let fboComplete = null;
+  try {
+    const haveFbo = typeof gl.createFramebuffer === 'function'
+      && typeof gl.bindFramebuffer === 'function'
+      && typeof gl.framebufferTexture2D === 'function'
+      && typeof gl.checkFramebufferStatus === 'function';
+    if (haveFbo) {
+      const fb = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+      fboComplete = st === gl.FRAMEBUFFER_COMPLETE;
       const px = new Uint8Array(4);
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
       const topLeft = [px[0], px[1], px[2], px[3]];
@@ -240,15 +261,36 @@ function probeTexture(wx) {
       gl.readPixels(32, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px2);
       const offset = [px2[0], px2[1], px2[2], px2[3]];
       readback = { topLeft, offset, topLeftIsRed: topLeft[0] === 255 && topLeft[3] === 255, offsetIsBlue: offset[2] === 255 && offset[3] === 255 };
-    } catch (e) {
-      readbackError = e && e.message ? String(e.message) : String(e);
+      readbackMode = 'fbo';
+      try { gl.bindFramebuffer(gl.FRAMEBUFFER, null); } catch { /* ignore */ }
+      try { gl.deleteFramebuffer(fb); } catch { /* ignore */ }
     }
+  } catch (e) {
+    readbackError = e && e.message ? String(e.message) : String(e);
   }
-  const ok = readback !== null && readback.topLeftIsRed && readback.offsetIsBlue;
+  if (readbackMode !== 'fbo') {
+    // FBO 不可用时降级：调用已成功发出，以 getError 复核后记 ok 并披露 reason
+    // （回读不可达时 readback=null，status 仅证明调用形态+无 GL 错误）。
+    const glError = typeof gl.getError === 'function' ? gl.getError() : null;
+    const degradedOk = glError === 0;
+    try { gl.deleteTexture(tex); } catch { /* ignore */ }
+    return {
+      section: 'texture',
+      status: degradedOk ? 'ok' : 'error',
+      data: {
+        stripBytes: strip.byteLength, patchBytes: patch.byteLength,
+        readbackMode: 'no-fbo-degraded',
+        readback: null, readbackError, fboComplete, glError,
+        ...(degradedOk ? {} : { reason: 'fbo readback unavailable and gl.getError() !== 0' }),
+      },
+    };
+  }
+  try { gl.deleteTexture(tex); } catch { /* ignore */ }
+  const ok = readback.topLeftIsRed && readback.offsetIsBlue && fboComplete === true;
   return {
     section: 'texture',
     status: ok ? 'ok' : 'error',
-    data: { stripBytes: strip.byteLength, patchBytes: patch.byteLength, readback, readbackError },
+    data: { stripBytes: strip.byteLength, patchBytes: patch.byteLength, readback, readbackError, readbackMode: 'fbo', fboComplete },
   };
 }
 

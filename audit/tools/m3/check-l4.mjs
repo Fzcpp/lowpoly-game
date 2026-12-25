@@ -84,11 +84,16 @@ export function parseCheckL4Args(argv) {
     out.file = arg;
     i += 1;
   }
+  // template 子命令不接受位置参数与 --probe-log（迟绑定在解析后统一拒绝，
+  // 避免 `template x --probe-log y` 被静默接受）。
+  if (out.command === 'template' && out.file) throw fail(2, `template 子命令不接受位置参数：${out.file}`);
+  if (out.command === 'template' && out.probeLog !== undefined) throw fail(2, 'template 子命令不接受 --probe-log');
   return out;
 }
 
-/** 把一轮探针日志行与已回填 verified 格的探针节做覆盖核对：
- *  每格 probeSection 必须在日志中出现至少一行 `probe=<section> status=ok`。 */
+/** 把一轮探针日志行与已回填格的探针节做覆盖核对：
+ *  verdict=pass 或 status=verified 的每格 probeSection 必须在日志中
+ *  出现至少一行 `probe=<section> status=ok`（两者任一回填均须留痕）。 */
 export function checkProbeLogCoverage(matrix, logLines) {
   const missing = [];
   const okSections = new Set();
@@ -98,7 +103,7 @@ export function checkProbeLogCoverage(matrix, logLines) {
   }
   const cells = isPlainObjectMatrixCells(matrix);
   for (const cell of cells) {
-    if (cell.status === 'verified' && !okSections.has(cell.probeSection)) {
+    if ((cell.status === 'verified' || cell.verdict === 'pass') && !okSections.has(cell.probeSection)) {
       missing.push(`${cell.checkId}@${cell.device}/${cell.wechatVersion}/${cell.sdkVersion} 需要 probe=${cell.probeSection} status=ok 日志行，日志中未找到`);
     }
   }
@@ -144,35 +149,45 @@ if (isInvokedAsMainModule()) {
     process.exitCode = err.exitCode || 2;
   }
   if (args && args.command === 'template') {
-    const sheet = buildAcceptanceSheet({
-      devices: args.devices,
-      wechatVersions: args.wechatVersions,
-      sdkVersions: args.sdkVersions,
-    });
-    const text = `${JSON.stringify(sheet, null, 2)}\n`;
-    if (args.out) {
-      const outPath = path.resolve(args.out);
-      fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      fs.writeFileSync(outPath, text, 'utf8');
-      const s = summarizeL4DeviceMatrix(sheet);
-      process.stdout.write(`L4 acceptance sheet written: ${outPath}\n`);
-      process.stdout.write(`combos=${s.cells} verified=${s.verified} failed=${s.failed} pending=${s.pending} overall=${s.overallVerdict}\n`);
-    } else {
-      process.stdout.write(text);
+    try {
+      const sheet = buildAcceptanceSheet({
+        devices: args.devices,
+        wechatVersions: args.wechatVersions,
+        sdkVersions: args.sdkVersions,
+      });
+      const text = `${JSON.stringify(sheet, null, 2)}\n`;
+      if (args.out) {
+        const outPath = path.resolve(args.out);
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        fs.writeFileSync(outPath, text, 'utf8');
+        const s = summarizeL4DeviceMatrix(sheet);
+        process.stdout.write(`L4 acceptance sheet written: ${outPath}\n`);
+        process.stdout.write(`combos=${s.cells} verified=${s.verified} failed=${s.failed} pending=${s.pending} overall=${s.overallVerdict}\n`);
+      } else {
+        process.stdout.write(text);
+      }
+    } catch (e) {
+      // 参数层错误（重复维度等）归 exit 2：stderr 提示 + 退出码 2，绝不抛栈。
+      process.stderr.write(`[audit-wx-l4-check] 参数错误：${e.message}\n`);
+      process.exitCode = 2;
     }
   } else if (args && args.command === 'validate') {
     if (!args.file) {
       process.stderr.write('[audit-wx-l4-check] validate 缺少验收表文件路径\n');
       process.exitCode = 2;
     } else {
+      // parsed 标志独立于 matrix 真值：null/false/0/"" 等合法 JSON 的非对象
+      // 值也必须进入 validateAcceptanceSheet 并被判 INVALID（fail-closed）。
       let matrix;
+      let parsed = false;
       try {
         matrix = JSON.parse(fs.readFileSync(path.resolve(args.file), 'utf8'));
+        parsed = true;
       } catch (e) {
         process.stderr.write(`[audit-wx-l4-check] 读取验收表失败：${e.message}\n`);
         process.exitCode = 1;
       }
-      if (matrix) {
+      if (parsed) {
         let logLines = null;
         if (args.probeLog) {
           try {

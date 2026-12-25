@@ -48,6 +48,8 @@ test('验收表校验与探针日志交叉核对：已验格缺对应节 ok 行�
   sheet.cells[0].status = 'verified';
   sheet.cells[0].verdict = 'pass';
   sheet.cells[0].evidence = 'probe log attached';
+  sheet.summary.verified = 1;
+  sheet.summary.pending = 6;
 
   // 有对应节 ok 行（system）→ 覆盖通过。
   assert.equal(checkProbeLogCoverage(sheet, probe.lines).ok, true);
@@ -89,6 +91,41 @@ test('CLI template 端到端：落盘验收表全 pending', () => {
   });
 });
 
+test('CLI validate 对 JSON null/非对象验收表 fail-closed：exit 1 + INVALID（P1-2）', () => {
+  withTempDir('m296-check-null-', (dir) => {
+    for (const [name, content] of [
+      ['null.json', 'null\n'],
+      ['false.json', 'false\n'],
+      ['zero.json', '0\n'],
+      ['empty-str.json', '""\n'],
+    ]) {
+      const f = path.join(dir, name);
+      fs.writeFileSync(f, content, 'utf8');
+      const res = spawnSync(process.execPath, [
+        path.join(AUDIT_DIR, 'tools', 'm3', 'check-l4.mjs'), 'validate', f,
+      ], { cwd: AUDIT_DIR, encoding: 'utf8' });
+      assert.equal(res.status, 1, `${name}: expected exit 1, got ${res.status} (stdout=${res.stdout} stderr=${res.stderr})`);
+      assert.match(res.stderr, /INVALID/);
+    }
+  });
+});
+
+test('CLI template 多余位置参数/--probe-log 与重复维度：参数错 exit 2（P2-3）', () => {
+  const cli = path.join(AUDIT_DIR, 'tools', 'm3', 'check-l4.mjs');
+  const extra = spawnSync(process.execPath, [cli, 'template', 'sheet.json'], { cwd: AUDIT_DIR, encoding: 'utf8' });
+  assert.equal(extra.status, 2, extra.stderr);
+  assert.match(extra.stderr, /参数错误/);
+
+  const withLog = spawnSync(process.execPath, [cli, 'template', '--probe-log', 'x.log'], { cwd: AUDIT_DIR, encoding: 'utf8' });
+  assert.equal(withLog.status, 2, withLog.stderr);
+  assert.match(withLog.stderr, /参数错误/);
+
+  const dup = spawnSync(process.execPath, [cli, 'template', '--devices', 'a,a'], { cwd: AUDIT_DIR, encoding: 'utf8' });
+  assert.equal(dup.status, 2, dup.stderr);
+  assert.match(dup.stderr, /参数错误/);
+  assert.doesNotMatch(dup.stderr, /at .*\(.*:\d+:\d+\)/);
+});
+
 test('CLI validate 端到端：合法表 exit 0、坏表 exit 1、缺子命令 exit 2', () => {
   withTempDir('m296-check-validate-', (dir) => {
     const good = path.join(dir, 'good.json');
@@ -128,6 +165,8 @@ test('CLI validate 端到端：合法表 exit 0、坏表 exit 1、缺子命令 e
     // 故结构校验先红（exit 1）；设 evidence 后应只剩覆盖校验决定结果。
     assert.equal(cov.status, 1);
     badSheet.cells[0].evidence = 'see probe.log';
+    badSheet.summary.verified = 1;
+    badSheet.summary.pending = 6;
     fs.writeFileSync(badFile, JSON.stringify(badSheet), 'utf8');
     const cov2 = spawnSync(process.execPath, [
       path.join(AUDIT_DIR, 'tools', 'm3', 'check-l4.mjs'), 'validate', badFile, '--probe-log', logFile,
