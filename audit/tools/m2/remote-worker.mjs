@@ -155,7 +155,7 @@ async function runArm(browser, game, arm, payload) {
         if (s.action === 'waitMs') {
           await page.waitForTimeout(Math.min(5000, Number(s.ms) || 0));
         } else if (s.action === 'click') {
-          await page.locator(s.selector).first().click({ timeout: timeoutMs });
+          await page.locator(s.selector).first().click({ timeout: timeoutMs, force: s.force === true });
         } else if (s.action === 'hover') {
           await page.locator(s.selector).first().hover({ timeout: timeoutMs });
         } else if (s.action === 'pressKey') {
@@ -178,6 +178,7 @@ async function runArm(browser, game, arm, payload) {
           rootSelector: 'body',
           screenSelectors: game.screenSelectors || [],
           probeNames: game.probes || [],
+          genericSelectors: game.genericSelectors || [],
         }), 30000, `snapshot(${s.name})`);
       } catch (err) {
         rec.snapshot = { error: String(err && err.message ? err.message : err).slice(0, 300) };
@@ -233,9 +234,38 @@ async function main() {
   const startedAt = new Date().toISOString();
   try {
     const traces = [];
+    const writeTraces = () => {
+      fs.writeFileSync(outPath, JSON.stringify({
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        environment: {
+          host: 'tencent-cloud audit-tencent (Linux x86_64)',
+          browserLock: 'audit-with-browser-lock',
+          executablePath,
+          partial: traces.length < payload.games.length * 3,
+        },
+        traces,
+      }), 'utf8');
+    };
     for (const game of payload.games) {
       for (const arm of ['native', 'native-again', 'bridge-guard']) {
-        traces.push(await runArm(browser, game, arm, payload));
+        try {
+          traces.push(await runArm(browser, game, arm, payload));
+        } catch (err) {
+          // Per-arm fault isolation (M281 run1: a browser/context
+          // crash mid-sweep lost every earlier arm's traces because
+          // raw.json was only written at the very end). Record the
+          // arm as flowError and keep sweeping; writeTraces persists
+          // progress after every arm so a later hard kill still
+          // leaves a usable partial artifact.
+          logLine(`ARM CRASH game=${game.id} arm=${arm}: ${String(err && err.message ? err.message : err).slice(0, 300)}`);
+          traces.push({
+            gameId: game.id, arm, steps: [], pageErrors: [], consoleErrors: [],
+            flowError: String(err && err.message ? err.message : err).slice(0, 800),
+            bridgeStats: null, installStatus: 'missing-stats', installError: null, bridgeArmOk: arm !== 'bridge-guard',
+          });
+        }
+        writeTraces();
       }
     }
     const envInfo = await browser.newContext().then(async (c) => {
@@ -255,6 +285,7 @@ async function main() {
         host: 'tencent-cloud audit-tencent (Linux x86_64)',
         browserLock: 'audit-with-browser-lock',
         executablePath,
+        partial: traces.length < payload.games.length * 3,
         ...envInfo,
       },
       traces,

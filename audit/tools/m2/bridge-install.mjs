@@ -40,6 +40,28 @@
 //     planner rejects fall back to native parsing (handled:false),
 //     which is the bridge's own L3 contract.
 //
+// Style writeback (M281, M265 run5 defects): the reconcile path
+// materializes fresh nodes and applies updateStyle ops through the
+// value-guards' storage-shaped bag (wrapper.style._values), which the
+// dom-storage adapter mirrors into the REAL CSSOM via
+// style.setProperty/removeProperty. Two observable defects came from
+// that route: (a) real-Chromium CSSOM reserializes the whole style
+// attribute (rgb() expansion, trailing ';', declaration reordering),
+// so the bridge arm's attribute text diverged from the native arm's
+// byte-original text even when the effective style was equivalent;
+// (b) updateStyle changes applied only to the wrapper bag never
+// reached the real element at all (custom property dropped: clash
+// --detail-rarity 4x missing in run5). The installer therefore owns
+// style writeback on real elements itself: it wraps the interceptor
+// with an `applyOps` hook (the documented extension point) that runs
+// the default applier and then syncs every touched element's real
+// `style` ATTRIBUTE from the guarded bag, writing the attribute text
+// directly (native setAttribute) in the game's original declaration
+// order. Fresh nodes built by makeFreshNodeFromSpec likewise set the
+// style attribute verbatim instead of per-property setProperty calls.
+// el.style.setProperty/removeProperty called by GAME code is NOT
+// patched (the host CSSOM owns it, identical in both arms).
+//
 // Reentrancy (M265 review P1-1): the installer patches
 // Element.prototype.setAttribute/removeAttribute and the classList
 // getter, while the dom-storage adapter internally reads/writes the
@@ -151,13 +173,95 @@ export function installBridgeGuard(win) {
       const nl = nativeGetClassList ? nativeGetClassList.call(real) : real.classList;
       if (nl && typeof nl.add === 'function') nl.add(...clsArr);
     }
-    if (spec.style && typeof spec.style === 'object') {
-      for (const k of Object.keys(spec.style)) {
-        const kebab = String(k).startsWith('--') ? String(k) : String(k).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
-        real.style.setProperty(kebab, String(spec.style[k]));
-      }
+    if (spec.style && typeof spec.style === 'object' && Object.keys(spec.style).length) {
+      // Verbatim attribute writeback (M281): the spec carries the
+      // game's original declaration order in the wrapper bag (the
+      // adapter parses the real attribute in order at wrap time and
+      // the reconcile planner clones that order into `style`), so
+      // serialize as `name: value` joined by '; ' — exactly the text
+      // the native innerHTML parser produced (this is also
+      // skeleton.formatStyleAttr's shape). Going through
+      // el.style.setProperty here would let the host CSSOM
+      // reserialize (rgb() expansion, reordering) and diverge from
+      // the native arm's attribute bytes.
+      const text = Object.keys(spec.style)
+        .filter((k) => spec.style[k] !== undefined && spec.style[k] !== null)
+        .map((k) => `${String(k)}: ${String(spec.style[k])}`)
+        .join('; ');
+      if (text) nativeSetAttribute.call(real, 'style', text);
     }
     return el;
+  }
+
+  const interceptorAdapter = {
+    nodeFactory: (spec) => makeFreshNodeFromSpec(spec),
+    createElement: (tag) => wrap(doc.createElement(String(tag))),
+    createTextNode: (t) => wrap(doc.createTextNode(String(t))),
+    valueGuardContext: VG_CTX,
+  };
+
+  // Serialize a wrapper style bag to attribute text in bag order:
+  // `name: value` joined with '; '. The bag built by the adapter /
+  // planner preserves the game's original declaration order, and
+  // this shape is byte-identical to what the native parser stored
+  // (skeleton.formatStyleAttr). Custom properties keep their
+  // verbatim `--name: value` text.
+  function styleBagToAttrText(bag) {
+    if (!bag || typeof bag !== 'object') return '';
+    return Object.keys(bag)
+      .filter((k) => bag[k] !== undefined && bag[k] !== null && bag[k] !== '')
+      .map((k) => `${String(k)}: ${String(bag[k])}`)
+      .join('; ');
+  }
+
+  // Post-reconcile style writeback (M281): the default applier's
+  // updateStyle handling mutates only the wrapper's style bag
+  // (VG_CTX defers native methods), and fresh-node materialization
+  // serializes the bag as `name: value` — neither reproduces the
+  // game's literal attribute bytes (`--detail-rarity:#8cb4d4`), and
+  // routing through el.style.setProperty would let the host CSSOM
+  // reserialize (rgb() expansion, reordering: run5's 10 diffs). So
+  // after a handled reconcile write the installer parses the SAME
+  // html string once into a detached native twin (captured native
+  // setter, never the patched one) and copies each element's
+  // literal style attribute onto the bridge element at the same
+  // structural position. Reused elements get their new values
+  // (run5's 4x missing --detail-rarity), fresh elements get exact
+  // bytes, and elements whose style the new html omits lose the
+  // attribute — matching the native arm, which rebuilt the subtree.
+  // Structural mismatches (parser normalization) are skipped, never
+  // guessed. This runs only on the installer's own write path;
+  // game-side el.style.setProperty stays host-owned in both arms.
+  function copyStyleLiteralsFromTwin(realRoot, htmlStr, origInnerSet) {
+    if (!realRoot || typeof origInnerSet !== 'function') return;
+    let twin;
+    try {
+      twin = doc.createElement('div');
+      origInnerSet.call(twin, String(htmlStr));
+    } catch {
+      return;
+    }
+    const elementChildren = (el) => Array.from(el.childNodes || []).filter((n) => n && n.nodeType === 1);
+    const walk = (bridgeEl, twinEl) => {
+      const bKids = elementChildren(bridgeEl);
+      const tKids = elementChildren(twinEl);
+      const len = Math.min(bKids.length, tKids.length);
+      for (let i = 0; i < len; i += 1) {
+        const b = bKids[i];
+        const t = tKids[i];
+        if (String(b.tagName || '').toLowerCase() !== String(t.tagName || '').toLowerCase()) continue;
+        const twinStyle = nativeGetAttribute.call(t, 'style');
+        if (twinStyle !== null) {
+          if (nativeGetAttribute.call(b, 'style') !== twinStyle) {
+            nativeSetAttribute.call(b, 'style', twinStyle);
+          }
+        } else if (nativeGetAttribute.call(b, 'style') !== null) {
+          nativeRemoveAttribute.call(b, 'style');
+        }
+        walk(b, t);
+      }
+    };
+    walk(realRoot, twin);
   }
 
   const interceptor = makeInnerHTMLInterceptor({
@@ -165,12 +269,7 @@ export function installBridgeGuard(win) {
     reconcileFn: planReconcile,
     reconcileWorksOnVirtual: true,
     reconcileInputMode: 'virtual',
-    adapter: {
-      nodeFactory: (spec) => makeFreshNodeFromSpec(spec),
-      createElement: (tag) => wrap(doc.createElement(String(tag))),
-      createTextNode: (t) => wrap(doc.createTextNode(String(t))),
-      valueGuardContext: VG_CTX,
-    },
+    adapter: interceptorAdapter,
   });
 
   // Reads the guarded wrapper's live mirror (adapter attrs proxy reads
@@ -420,6 +519,11 @@ export function installBridgeGuard(win) {
           stats.innerHTML.handled += 1;
           if (res.kind === 'reconcile') stats.innerHTML.reconcile += 1;
           else stats.innerHTML.fastPath += 1;
+          if (res.kind === 'reconcile') {
+            try {
+              withDepth(() => copyStyleLiteralsFromTwin(this, str, origInnerSet));
+            } catch { /* literal copy is best-effort; bag state remains */ }
+          }
           return;
         }
         stats.innerHTML.fallback += 1;

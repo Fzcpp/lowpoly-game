@@ -3,7 +3,7 @@
 //
 // Discipline (audit AGENTS.md §5A + mission instructions):
 //  - NEVER starts a local browser. Chromium runs ONLY on audit-tencent
-//    inside `audit-with-browser-lock` (AUDIT_BROWSER_LOCK_TIMEOUT_SEC=900).
+//    inside `audit-with-browser-lock` (AUDIT_BROWSER_LOCK_TIMEOUT_SEC=1800).
 //  - Remote work happens in a `mktemp -d` directory removed in `finally`.
 //  - No token is ever printed or persisted; ssh uses BatchMode alias only.
 //  - Outputs are gitignored reference artifacts under out/m265-m2-dom-p0/
@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 
 import { buildM2InitScript, assertBundleSelfContained } from './bundle.mjs';
 import { snapshotInPage } from './snapshot.mjs';
-import { M2_GAMES, M2_VIEWPORT, GAME_ENTRY, getGameSteps, getGameProbes, assertValidSteps } from './trajectories.mjs';
+import { M2_GAMES, M2_VIEWPORT, GAME_ENTRY, GAME_GENERIC_SELECTORS, getGameSteps, getGameProbes, getGameLiveFields, assertValidSteps } from './trajectories.mjs';
 import { buildDualRunReport, renderMarkdownReport } from './compare.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -32,11 +32,25 @@ export const AUDIT_ROOT = path.resolve(HERE, '..', '..');
 const READY_SELECTOR = Object.freeze({
   'clash-royale': '#screen-title',
   boxhead: '#scr-title',
+  'metro-dash': '#start-overlay',
+  'fruit-ninja': '#screen-start',
+  'brick-breaker': '#screen-title',
+  'crossy-road': '#menu',
+  'flippy-knife': '#screen-start',
+  'sheep-sheep': '#menu',
+  'random-dice': '#ui',
 });
 
 const SCREEN_SELECTORS = Object.freeze({
   'clash-royale': Object.freeze(['#screen-title', '#screen-deck', '#screen-battle', '#screen-help', '#loading']),
   boxhead: Object.freeze(['#scr-title', '#scr-play', '#m-help', '#m-settings', '#m-scores', '#m-confirm', '#pause']),
+  'metro-dash': Object.freeze(['#start-overlay', '#pause-overlay', '#over-overlay', '#hud']),
+  'fruit-ninja': Object.freeze(['#screen-start', '#screen-pause', '#screen-over', '#hud']),
+  'brick-breaker': Object.freeze(['#screen-title', '#screen-level', '#screen-pause', '#screen-help', '#hud']),
+  'crossy-road': Object.freeze(['#menu', '#tutorial', '#pause', '#over']),
+  'flippy-knife': Object.freeze(['#screen-start', '#screen-shop', '#screen-pause', '#screen-over', '#hud']),
+  'sheep-sheep': Object.freeze(['#menu', '#tutorial', '#help', '#pause', '#result', '#play-ui']),
+  'random-dice': Object.freeze(['#ui', '#stage']),
 });
 
 export function parseArgs(argv = process.argv.slice(2)) {
@@ -135,6 +149,7 @@ export function buildRemotePayload({ games, sitesRemote, bundleScript, snapshotS
       steps: getGameSteps(id),
       probes: getGameProbes(id),
       screenSelectors: SCREEN_SELECTORS[id] || [],
+      genericSelectors: GAME_GENERIC_SELECTORS[id] || [],
     })),
     sites: sitesRemote,
     bundleScript,
@@ -210,22 +225,30 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
     execFileSync('ssh', ['-o', 'BatchMode=yes', 'audit-tencent', untarCmd], { stdio: ['ignore', 'inherit', 'inherit'], timeout: 60000 });
 
     const remoteCmd = [
-      'export AUDIT_BROWSER_LOCK_TIMEOUT_SEC=900',
+      'export AUDIT_BROWSER_LOCK_TIMEOUT_SEC=1800',
       'export PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright',
       'export NODE_PATH=/opt/audit-runner-tools/node_modules',
-      `audit-with-browser-lock timeout 900 node '${remoteTmpDir}/remote-worker.mjs' '${remoteTmpDir}/input.json' '${remoteTmpDir}/raw.json'`,
+      `audit-with-browser-lock timeout 1800 node '${remoteTmpDir}/remote-worker.mjs' '${remoteTmpDir}/input.json' '${remoteTmpDir}/raw.json'`,
     ].join(' && ');
     onLog('[m2-dual] launching remote Chromium 140 inside audit-with-browser-lock ...');
     onLog(`[m2-dual] orchestrator started (local): ${orchestratorStartedAt.toISOString()} (browser-lock acquired timestamp is printed by the remote lock tool on stderr)`);
-    // Local wait must exceed lock-wait (900s) + remote run cap (900s):
-    // a 900s local cap kills ssh while the remote worker still holds the
-    // lock, orphaning the run. Allow the full queue + run window.
-    execFileSync('ssh', ['-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', 'audit-tencent', remoteCmd], {
-      stdio: ['ignore', 'inherit', 'inherit'], timeout: 1800000,
-    });
+    // Local wait must exceed lock-wait (1800s) + remote run cap (1800s):
+    // a shorter local cap kills ssh while the remote worker still holds
+    // the lock, orphaning the run. Allow the full queue + run window.
+    // A remote timeout exit is tolerated when the worker already wrote
+    // a partial raw.json (incremental writes); the report marks it.
+    let remoteExit = 0;
+    try {
+      execFileSync('ssh', ['-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', 'audit-tencent', remoteCmd], {
+        stdio: ['ignore', 'inherit', 'inherit'], timeout: 3900000,
+      });
+    } catch (err) {
+      remoteExit = typeof err.status === 'number' ? err.status : 1;
+      onLog(`[m2-dual] WARNING remote worker exited ${remoteExit}; attempting to fetch partial raw.json`);
+    }
     onLog(`[m2-dual] browser lock window finished (local): ${new Date().toISOString()}`);
 
-    execFileSync('scp', ['-q', '-o', 'BatchMode=yes', `audit-tencent:${remoteTmpDir}/raw.json`, path.join(tmpRoot, 'raw.json')], {
+    execFileSync('scp', ['-q', '-O', '-o', 'BatchMode=yes', `audit-tencent:${remoteTmpDir}/raw.json`, path.join(tmpRoot, 'raw.json')], {
       stdio: ['ignore', 'inherit', 'inherit'], timeout: 120000,
     });
     const raw = JSON.parse(fs.readFileSync(path.join(tmpRoot, 'raw.json'), 'utf8'));
@@ -237,10 +260,12 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
         localNodeVersion: process.version,
         orchestratorStartedAtLocal: orchestratorStartedAt.toISOString(),
         browserLock: 'audit-with-browser-lock (remote; acquired timestamp in remote lock log on stderr)',
-        orchestrator: 'tools/m2/run-m2-dual.mjs (M265)',
+        orchestrator: 'tools/m2/run-m2-dual.mjs (M265+M281)',
+        remoteExitCode: remoteExit,
       },
       games,
       ignoreRects,
+      liveProbeFields: getGameLiveFields(games[0]),
     });
     fs.mkdirSync(outDir, { recursive: true });
     fs.writeFileSync(path.join(outDir, 'm2-dom-p0-results.json'), JSON.stringify(report, null, 2) + '\n', 'utf8');
@@ -271,7 +296,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
     process.exit(2);
   }
   if (opts.help) {
-    console.log('Usage: node tools/m2/run-m2-dual.mjs [--games clash-royale,boxhead] [--out-dir out/m265-m2-dom-p0] [--games-root <dir>] [--ignore-rects] [--step-timeout-ms 20000]');
+    console.log('Usage: node tools/m2/run-m2-dual.mjs [--games clash-royale,boxhead,...] [--out-dir out/m265-m2-dom-p0] [--games-root <dir>] [--ignore-rects] [--step-timeout-ms 20000]');
     process.exit(0);
   }
   try {

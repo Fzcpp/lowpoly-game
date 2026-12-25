@@ -142,7 +142,7 @@ test('buildDualRunReport + markdown render honest stats', () => {
 
 test('parseArgs defaults and validation', () => {
   const d = parseArgs([]);
-  assert.deepEqual(d.games, ['clash-royale', 'boxhead']);
+  assert.deepEqual(d.games, ['clash-royale', 'boxhead', 'metro-dash', 'fruit-ninja', 'brick-breaker', 'crossy-road', 'flippy-knife', 'sheep-sheep', 'random-dice']);
   assert.ok(d.outDir.endsWith('m265-m2-dom-p0'));
   const c = parseArgs(['--games=boxhead', '--ignore-rects']);
   assert.deepEqual(c.games, ['boxhead']);
@@ -184,13 +184,14 @@ test('snapshotInPage is a plain function with bounded output keys', () => {
 test('orchestrator source enforces remote-only + lock + cleanup + no reports writes', () => {
   const src = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'm2', 'run-m2-dual.mjs'), 'utf8');
   assert.ok(src.includes('audit-with-browser-lock'));
-  assert.ok(src.includes('AUDIT_BROWSER_LOCK_TIMEOUT_SEC=900'));
+  assert.ok(src.includes('AUDIT_BROWSER_LOCK_TIMEOUT_SEC=1800'));
   assert.ok(src.includes('mktemp -d /tmp/m2-dual-'));
   assert.ok(src.includes("rm -rf"));
   // Every module the remote worker imports must be staged to the
   // remote temp dir (bridge-verdict.mjs was missed in run2 -> ESM
   // not-found inside the lock window).
   assert.ok(src.includes("'bridge-verdict.mjs'"), 'orchestrator must stage bridge-verdict.mjs alongside remote-worker.mjs');
+  // remote-worker imports ./bridge-verdict.mjs only; nothing else to stage.
   assert.ok(!src.includes("reports', 'dom-p0'"), 'must not write shared reports');
   assert.ok(src.includes('m265-m2-dom-p0'));
   // token env var names must never be referenced
@@ -220,6 +221,7 @@ test('resolveGamesRoot finds a real games root with markers or throws listing at
   }
   assert.ok(fs.existsSync(path.join(root, 'clash-royale', 'lowpoly.json')));
   assert.ok(fs.existsSync(path.join(root, 'boxhead', 'lowpoly.json')));
+  assert.ok(fs.existsSync(path.join(root, 'random-dice', 'lowpoly.json')));
 });
 
 test('normalizeTrace keeps step order (never sorts)', () => {
