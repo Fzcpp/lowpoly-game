@@ -16,9 +16,19 @@ function isObject(value) {
   return value !== null && typeof value === 'object';
 }
 
+// Describe a rejected value without ever throwing: String() itself throws on
+// null-prototype objects, and a hostile toString can throw anything.
+function describeValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return `<${typeof value}>`;
+  }
+}
+
 function assertFiniteNumber(value, label) {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new TypeError(`${label}: expected finite number, got ${String(value)}`);
+    throw new TypeError(`${label}: expected finite number, got ${describeValue(value)}`);
   }
   return value;
 }
@@ -50,8 +60,14 @@ function extractRectFields(input, label) {
   const y = yPrimary !== undefined ? yPrimary : (y0 !== undefined ? y0 : input.top);
   let width = input.width;
   let height = input.height;
-  if (width === undefined && input.w !== undefined) width = input.w;
-  if (height === undefined && input.h !== undefined) height = input.h;
+  if (width === undefined) {
+    const wAlias = input.w;
+    if (wAlias !== undefined) width = wAlias;
+  }
+  if (height === undefined) {
+    const hAlias = input.h;
+    if (hAlias !== undefined) height = hAlias;
+  }
   if (width === undefined) {
     const x1 = input.x1;
     if (x1 !== undefined && x !== undefined) width = x1 - x;
@@ -172,7 +188,7 @@ export function screenToLocal(rect, originX, originY, options = {}) {
 
 export function convertRectSpace(rect, fromSpace, toSpace, originX = 0, originY = 0, options = {}) {
   if (!COORD_SPACES.includes(fromSpace) || !COORD_SPACES.includes(toSpace)) {
-    throw new RangeError(`convertRectSpace: spaces must be one of ${COORD_SPACES.join(', ')}; got '${String(fromSpace)}' -> '${String(toSpace)}'`);
+    throw new RangeError(`convertRectSpace: spaces must be one of ${COORD_SPACES.join(', ')}; got '${describeValue(fromSpace)}' -> '${describeValue(toSpace)}'`);
   }
   if (fromSpace === toSpace) return normalizeRect(rect, options);
   if (fromSpace === COORD_COMPONENT_RELATIVE) return localToScreen(rect, originX, originY, options);
@@ -224,7 +240,7 @@ export function unionRects(a, b, options = {}) {
 export function subtractRect(rect, cut, options = {}) {
   const r = normalizeRect(rect, options);
   const c = normalizeRect(cut, options);
-  const inter = intersectRects(r, c, { includeEmpty: false });
+  const inter = intersectRects(r, c, { ...(options || {}), includeEmpty: false });
   if (!inter) return [r];
   const rRight = r.x + r.width;
   const rBottom = r.y + r.height;
@@ -270,7 +286,23 @@ export function mergeByteRanges(ranges, maxGap = 0, options = {}) {
   // Canonicalize -0 to +0 so gap arithmetic and downstream comparisons never see -0.
   if (gap === 0) gap = 0;
   if (maxGap !== null && typeof maxGap === 'object') {
-    opts = maxGap;
+    const secondOpts = maxGap;
+    // When a third options argument is also declared, the two options objects must
+    // agree on every shared key; differing declarations are ambiguous and must
+    // never silently drop one (same rule as positional-vs-options maxGap below).
+    const thirdDeclared = arguments.length >= 3 && arguments[2] !== undefined
+      && arguments[2] !== null && typeof arguments[2] === 'object';
+    if (thirdDeclared) {
+      const thirdOpts = arguments[2];
+      for (const key of ['maxGap', 'format', 'maxByteLength', 'keepEmpty']) {
+        if (secondOpts[key] !== undefined && thirdOpts[key] !== undefined && secondOpts[key] !== thirdOpts[key]) {
+          throw new RangeError(`mergeByteRanges: conflicting ${key} declarations (${describeValue(secondOpts[key])} vs ${describeValue(thirdOpts[key])})`);
+        }
+      }
+      opts = { ...thirdOpts, ...secondOpts };
+    } else {
+      opts = secondOpts;
+    }
     gap = opts.maxGap !== undefined ? opts.maxGap : 0;
     if (gap === 0) gap = 0;
   } else if (opts && typeof opts === 'object' && opts.maxGap !== undefined) {
@@ -281,12 +313,12 @@ export function mergeByteRanges(ranges, maxGap = 0, options = {}) {
     // Raw arguments[1]: the defaulted parameter cannot distinguish omitted/undefined from explicit 0.
     const positionalDeclared = arguments.length >= 2 && arguments[1] !== undefined;
     if (positionalDeclared && optGap !== maxGap) {
-      throw new RangeError(`mergeByteRanges: conflicting maxGap declarations (positional ${String(maxGap)} vs options.maxGap ${String(optGap)})`);
+      throw new RangeError(`mergeByteRanges: conflicting maxGap declarations (positional ${describeValue(maxGap)} vs options.maxGap ${describeValue(optGap)})`);
     }
     if (!positionalDeclared) gap = optGap;
   }
   if (!Number.isInteger(gap) || gap < 0) {
-    throw new RangeError(`mergeByteRanges: maxGap must be a non-negative integer, got ${String(gap)}`);
+    throw new RangeError(`mergeByteRanges: maxGap must be a non-negative integer, got ${describeValue(gap)}`);
   }
   if (ranges == null) return [];
   if (typeof ranges === 'string' || typeof ranges[Symbol.iterator] !== 'function') {
@@ -296,11 +328,11 @@ export function mergeByteRanges(ranges, maxGap = 0, options = {}) {
   const input = Array.from(ranges);
   let format = opts && opts.format !== undefined ? opts.format : null;
   if (format !== null && format !== 'tuple' && format !== 'object') {
-    throw new RangeError(`mergeByteRanges: options.format must be 'tuple' or 'object', got '${String(format)}'`);
+    throw new RangeError(`mergeByteRanges: options.format must be 'tuple' or 'object', got '${describeValue(format)}'`);
   }
   const maxByteLength = opts && opts.maxByteLength !== undefined ? opts.maxByteLength : undefined;
   if (maxByteLength !== undefined && (!Number.isSafeInteger(maxByteLength) || maxByteLength < 0)) {
-    throw new RangeError(`mergeByteRanges: options.maxByteLength must be a non-negative safe integer, got ${String(maxByteLength)}`);
+    throw new RangeError(`mergeByteRanges: options.maxByteLength must be a non-negative safe integer, got ${describeValue(maxByteLength)}`);
   }
 
   const intervals = [];
@@ -327,24 +359,36 @@ export function mergeByteRanges(ranges, maxGap = 0, options = {}) {
         format = 'object';
         formatDecided = true;
       }
-      if (item.start !== undefined || item.end !== undefined) {
-        start = item.start;
-        end = item.end;
-      } else if (item.startByte !== undefined || item.endByte !== undefined) {
-        start = item.startByte;
-        end = item.endByte;
-      } else if (item.byteOffset !== undefined && item.byteLength !== undefined) {
-        start = item.byteOffset;
-        end = item.byteOffset + item.byteLength;
+      // Read each candidate field exactly once: a getter that flips between the
+      // presence probe and the value read must not smuggle an unvalidated value.
+      const itemStart = item.start;
+      const itemEnd = item.end;
+      if (itemStart !== undefined || itemEnd !== undefined) {
+        start = itemStart;
+        end = itemEnd;
       } else {
-        throw new TypeError(`mergeByteRanges: object range at index ${i} lacks start/end (or byteOffset/byteLength)`);
+        const itemStartByte = item.startByte;
+        const itemEndByte = item.endByte;
+        if (itemStartByte !== undefined || itemEndByte !== undefined) {
+          start = itemStartByte;
+          end = itemEndByte;
+        } else {
+          const itemByteOffset = item.byteOffset;
+          const itemByteLength = item.byteLength;
+          if (itemByteOffset !== undefined && itemByteLength !== undefined) {
+            start = itemByteOffset;
+            end = itemByteOffset + itemByteLength;
+          } else {
+            throw new TypeError(`mergeByteRanges: object range at index ${i} lacks start/end (or byteOffset/byteLength)`);
+          }
+        }
       }
     } else {
-      throw new TypeError(`mergeByteRanges: unsupported range entry at index ${i}: ${String(item)}`);
+      throw new TypeError(`mergeByteRanges: unsupported range entry at index ${i}: ${describeValue(item)}`);
     }
 
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
-      throw new RangeError(`mergeByteRanges: invalid byte range [${String(start)}, ${String(end)}) at index ${i} (expected safe integers with 0 <= start <= end)`);
+      throw new RangeError(`mergeByteRanges: invalid byte range [${describeValue(start)}, ${describeValue(end)}) at index ${i} (expected safe integers with 0 <= start <= end)`);
     }
     // Canonicalize -0 boundaries to +0 (Number.isSafeInteger(-0) is true and start < 0 is false).
     if (start === 0) start = 0;
