@@ -39,6 +39,8 @@ test('M173: buildMarkdownReport window claims follow the results data (local run
   const committed = JSON.parse(fs.readFileSync(path.join(AUDIT_DIR, 'reports', 'mountir', 'mountir-results.json'), 'utf8'));
   const remoteMd = buildMarkdownReport(structuredClone(committed));
   assert.ok(remoteMd.includes('腾讯云 Linux'), 'committed remote results still render the remote window claim');
+  const onDiskMd = fs.readFileSync(path.join(AUDIT_DIR, 'reports', 'mountir', 'MOUNTIR-PROTOTYPE-REPORT.md'), 'utf8').replace(/\r\n?/g, '\n');
+  assert.equal(remoteMd, onDiskMd, 'committed remote results render LF-normalized byte-identical to the on-disk report (content and line order unchanged)');
 
   const local = structuredClone(committed);
   local.windowDeclaration = '本地 Windows 非独占参考窗实测（本机 .team/slots 槽位）；非正式达标窗。';
@@ -54,4 +56,36 @@ test('M173: buildMarkdownReport refuses malformed results with a named missing-s
   assert.throws(() => buildMarkdownReport(null), /missing required section/);
   assert.throws(() => buildMarkdownReport({}), /missing required section\(s\): dprEvidence/);
   assert.throws(() => buildMarkdownReport({ dprEvidence: {} }), /missing required section/);
+});
+
+test('M173-R1 P2-2: buildMarkdownReport names deep missing paths instead of leaking a bare TypeError', () => {
+  const committed = JSON.parse(fs.readFileSync(path.join(AUDIT_DIR, 'reports', 'mountir', 'mountir-results.json'), 'utf8'));
+  const cases = [
+    ['all ten top-level sections present but empty', (r) => {
+      for (const section of ['dprEvidence', 'hudBurst', 'scroll', 'realAir1', 'coldMountRepeats', 'kernelStepTeeth', 'slot', 'environment', 'versions', 'cleanup']) r[section] = {};
+    }, /missing required (?:section|subpath)/],
+    ['dprEvidence.1 missing', (r) => { delete r.dprEvidence['1']; }, /dprEvidence\.1/],
+    ['dprEvidence.2 missing', (r) => { delete r.dprEvidence['2']; }, /dprEvidence\.2/],
+    ['dprEvidence.1.coldMount missing', (r) => { delete r.dprEvidence['1'].coldMount; }, /dprEvidence\.1\.coldMount/],
+    ['dprEvidence.2.coldMount missing', (r) => { delete r.dprEvidence['2'].coldMount; }, /dprEvidence\.2\.coldMount/],
+    ['hudBurst.1 missing', (r) => { delete r.hudBurst['1']; }, /hudBurst\.1/],
+    ['scroll.2 missing', (r) => { delete r.scroll['2']; }, /scroll\.2/],
+    ['realAir1.1.clashRoyaleAir1 missing', (r) => { delete r.realAir1['1'].clashRoyaleAir1; }, /realAir1\.1\.clashRoyaleAir1/],
+    ['realAir1.2.m0aCompiledAir1 missing', (r) => { delete r.realAir1['1'].m0aCompiledAir1; }, /realAir1\.1\.m0aCompiledAir1/],
+    ['coldMountRepeats.1 missing', (r) => { delete r.coldMountRepeats['1']; }, /coldMountRepeats\.1/],
+    ['remote cleanup.slotRelease missing', (r) => { delete r.cleanup.slotRelease; }, /cleanup\.slotRelease/],
+  ];
+  for (const [label, mutate, pattern] of cases) {
+    const results = structuredClone(committed);
+    mutate(results);
+    let thrown = null;
+    try {
+      buildMarkdownReport(results);
+    } catch (error) {
+      thrown = error;
+    }
+    assert.ok(thrown instanceof Error, `${label}: buildMarkdownReport must throw`);
+    assert.ok(!(thrown instanceof TypeError), `${label}: must not leak a bare TypeError (got: ${thrown.message})`);
+    assert.match(thrown.message, pattern, `${label}: error must name the missing path`);
+  }
 });
