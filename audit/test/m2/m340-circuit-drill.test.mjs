@@ -113,6 +113,24 @@ test('M340 teeth: offscreen detach unpins, clears metrics pin, and remount recov
   assert.ok(r.metrics.fallbackEventsByReason.CIRCUIT_OPEN > 0, 'blocked updates are attributed to CIRCUIT_OPEN');
 });
 
+test('M340 R2 teeth: config.slotIdLabel is a display label only; drill.slotId is the real InstanceStore id', () => {
+  const r = runNodeCircuitDrill();
+  assert.equal(r.config.slotIdLabel, 340001, 'label echoed under slotIdLabel, not slotId');
+  assert.equal(r.config.slotId, undefined, 'no misleading config.slotId field');
+  assert.equal(r.drill.slotId, 1, 'first mounted handle gets slotId 1 from InstanceStore');
+  assert.notEqual(r.config.slotIdLabel, r.drill.slotId);
+  // Changing the label must not change the real mounted id.
+  const relabelled = runNodeCircuitDrill({ slotIdLabel: 424242 });
+  assert.equal(relabelled.config.slotIdLabel, 424242);
+  assert.equal(relabelled.drill.slotId, 1, 'label never applied to the handle');
+  // Legacy `slotId` option still accepted as the label alias.
+  const legacy = runNodeCircuitDrill({ slotId: 777 });
+  assert.equal(legacy.config.slotIdLabel, 777);
+  assert.equal(legacy.drill.slotId, 1);
+  assert.throws(() => runNodeCircuitDrill({ slotIdLabel: 0 }), RangeError);
+  assert.throws(() => runNodeCircuitDrill({ slotId: -3 }), RangeError);
+});
+
 test('M340 teeth: window drill — exact 1000ms boundary expires, spaced failures never pin', () => {
   const r = runWindowResetDrill();
   assert.equal(r.ok, true, JSON.stringify(r.checks));
@@ -160,6 +178,14 @@ test('M340 teeth: malformed options fail closed (bad reason, non-object, NaN/Inf
   assert.throws(() => runNodeCircuitDrill({ forcedReasonCode: 99 }), RangeError);
   assert.throws(() => runNodeCircuitDrill({ forcedReasonCode: -1 }), RangeError);
   assert.throws(() => runNodeCircuitDrill({ forcedReasonCode: 1.5 }), RangeError);
+  // Reason 0 (OK) must be rejected, not silently mapped to OTHER by
+  // TierController (which would make the by-reason check always fail).
+  assert.throws(() => runNodeCircuitDrill({ forcedReasonCode: 0 }), RangeError);
+  assert.throws(() => runWindowResetDrill({ forcedReasonCode: 0 }), RangeError);
+  // Window drill shares the node drill's RangeError contract.
+  assert.throws(() => runWindowResetDrill({ forcedReasonCode: 1.5 }), RangeError);
+  assert.throws(() => runWindowResetDrill({ forcedReasonCode: 99 }), RangeError);
+  assert.throws(() => runWindowResetDrill({ forcedReasonCode: -1 }), RangeError);
   // snake_case alias must agree with camelCase, not silently diverge.
   const aliased = runNodeCircuitDrill({ forced_reason_code: FALLBACK_REASON_CODES.OTHER });
   assert.equal(aliased.config.forcedReasonKey, 'OTHER');
@@ -190,7 +216,7 @@ test('M340 teeth: malformed options fail closed (bad reason, non-object, NaN/Inf
   );
 });
 
-test('M340 teeth: getter-bearing options are read once per key and hostile getters propagate fail-closed', () => {
+test('M340 teeth: getter-bearing options are read exactly once per key and hostile getters propagate fail-closed', () => {
   let reads = 0;
   const tricky = {};
   Object.defineProperty(tricky, 'forcedReasonCode', {
@@ -199,7 +225,16 @@ test('M340 teeth: getter-bearing options are read once per key and hostile gette
   });
   const r = runNodeCircuitDrill(tricky);
   assert.equal(r.ok, true);
-  assert.ok(reads >= 1, 'getter was consulted');
+  assert.equal(reads, 1, 'forcedReasonCode getter must be read exactly once (single-read normalize)');
+  // Window drill likewise reads its reason once.
+  let wReads = 0;
+  const wTricky = {};
+  Object.defineProperty(wTricky, 'forcedReasonCode', {
+    enumerable: true,
+    get() { wReads += 1; return FALLBACK_REASON_CODES.BRIDGE_REJECT; },
+  });
+  assert.equal(runWindowResetDrill(wTricky).ok, true);
+  assert.equal(wReads, 1, 'window drill reads forcedReasonCode exactly once');
   const hostile = {};
   Object.defineProperty(hostile, 'forcedReasonCode', {
     enumerable: true,
@@ -256,6 +291,9 @@ test('M340 teeth: browser arm is fail-closed not-run by default and driven only 
   // Default node drill embeds a not-run browser arm, never a pass.
   const r = runNodeCircuitDrill();
   assert.equal(r.browser.status, 'not-run');
+  // CLI --browser (no driver available on the CLI path) is exit 2.
+  const cli = spawnSync(process.execPath, [DRILL_PATH, '--browser', '--json'], { encoding: 'utf8' });
+  assert.equal(cli.status, 2, `--browser CLI must exit 2 without a driver: ${cli.stderr}`);
 });
 
 test('M340 teeth: formal section assembly fails closed on missing data and carries stable field notes', () => {
@@ -281,21 +319,60 @@ test('M340 teeth: formal section assembly fails closed on missing data and carri
   assert.ok(degraded.summary.failedChecks.includes('window-drill'));
 });
 
+test('M340 R2 teeth: --skip-probe is honoured fail-closed (no probe rows, summary flags it, exit 1)', () => {
+  const r = runNodeCircuitDrill({ skipProbe: true });
+  assert.equal(r.ok, false, 'skipping the probe must fail closed, never a pass');
+  assert.equal(r.config.skipProbe, true);
+  assert.equal(r.probe.skipped, true);
+  assert.equal(r.probe.status, 'skipped');
+  assert.deepEqual(r.probe.rows, []);
+  assert.equal(r.probe.staticChangedSlotsZeroVisits, false);
+  assert.equal(checkById(r, 'probe-static-zero-visits').ok, false);
+  assert.equal(checkById(r, 'probe-emitted-equals-changed').ok, false);
+  assert.equal(checkById(r, 'probe-linear-visits').ok, false);
+  // Non-probe checks are unaffected.
+  assert.equal(checkById(r, 'pin-at-sixth').ok, true);
+  const section = buildCircuitDrillSection(r, runWindowResetDrill(), null);
+  assert.equal(section.summary.ok, false);
+  assert.equal(section.summary.probeSkipped, true);
+  assert.ok(section.summary.failedChecks.includes('probe-static-zero-visits'));
+  assert.match(section.fieldNotes['probe.status/skipped'], /fail closed/);
+  // True CLI path: --skip-probe parses and exits 1 with the flag set.
+  const cli = spawnSync(process.execPath, [DRILL_PATH, '--json', '--skip-probe'], { encoding: 'utf8' });
+  assert.equal(cli.status, 1, `--skip-probe CLI must exit 1 (fail-closed drill red): ${cli.stderr}`);
+  const cliReport = JSON.parse(cli.stdout);
+  assert.equal(cliReport.circuitDrill.summary.probeSkipped, true);
+  assert.equal(cliReport.circuitDrill.config.skipProbe, true);
+  assert.deepEqual(cliReport.circuitDrill.probe.rows, []);
+});
+
 test('M340 teeth: CLI parses args, rejects unknown flags/values, and emits parseable JSON with exit 0', () => {
   const parsed = parseArgs(['--json', '--step-ms=15', '--reason-code', '7']);
   assert.equal(parsed.json, true);
   assert.equal(parsed.stepMs, 15);
   assert.equal(parsed.forcedReasonCode, 7);
   assert.equal(parsed.browser, false);
+  assert.equal(parsed.skipProbe, false);
   assert.throws(() => parseArgs(['--bogus']), /Unknown argument/);
   assert.throws(() => parseArgs(['--out']), /Missing value/);
   const run = spawnSync(process.execPath, [DRILL_PATH, '--json'], { encoding: 'utf8' });
   assert.equal(run.status, 0, `CLI drill must exit 0: ${run.stderr}`);
   const report = JSON.parse(run.stdout);
   assert.equal(report.circuitDrill.summary.ok, true);
+  assert.equal(report.circuitDrill.summary.probeSkipped, false);
   assert.equal(report.circuitDrill.browser.status, 'not-run');
+  assert.equal(report.circuitDrill.probe.rows.length, 3);
+  // Invalid option VALUES are usage errors (exit 2), not drill reds.
   const badRun = spawnSync(process.execPath, [DRILL_PATH, '--reason-code', '99'], { encoding: 'utf8' });
-  assert.notEqual(badRun.status, 0, 'invalid reason code must exit non-zero');
+  assert.equal(badRun.status, 2, `invalid reason code value must exit 2: ${badRun.stderr}`);
+  const badStep = spawnSync(process.execPath, [DRILL_PATH, '--step-ms', 'abc'], { encoding: 'utf8' });
+  assert.equal(badStep.status, 2, `non-numeric step-ms must exit 2: ${badStep.stderr}`);
+  const zeroReason = spawnSync(process.execPath, [DRILL_PATH, '--reason-code', '0'], { encoding: 'utf8' });
+  assert.equal(zeroReason.status, 2, `reason-code 0 (OK) must exit 2: ${zeroReason.stderr}`);
+  // --browser without an injected page driver is a usage error too.
+  const browserRun = spawnSync(process.execPath, [DRILL_PATH, '--browser'], { encoding: 'utf8' });
+  assert.equal(browserRun.status, 2, `--browser without a driver must exit 2: ${browserRun.stderr}`);
+  assert.match(browserRun.stderr, /no page driver/);
 });
 
 test('M340 teeth: source hygiene — pure LF, no node: imports beyond tooling, never writes reports/, no Chrome launch', () => {
@@ -307,4 +384,11 @@ test('M340 teeth: source hygiene — pure LF, no node: imports beyond tooling, n
   assert.ok(src.includes('L3_PIN_THRESHOLD'), 'drill references the real threshold constant');
   assert.ok(src.includes('createDirtyProbeLayout'), 'probe evidence comes from the real delta-probe');
   assert.ok(src.includes('fallbackToL3'), 'forced failures go through the real runtime entry point');
+  // R2 hygiene: dead snake_case key and the identical-branch ternary
+  // must not come back; skip-probe and slotIdLabel must be wired.
+  assert.ok(!src.includes('forced_reason_count'), 'dead forced_reason_count key removed');
+  assert.ok(!src.includes('opts.json || opts.out ? JSON.stringify(report, null, 2) : JSON.stringify(report, null, 2)'), 'identical-branch ternary removed');
+  assert.ok(src.includes('skipProbe'), 'skipProbe is wired into the drill');
+  assert.ok(src.includes('slotIdLabel'), 'slotIdLabel replaces the cosmetic slotId field');
+  assert.ok(src.includes('drillHandle.slotId'), 'report carries the real mounted slotId');
 });

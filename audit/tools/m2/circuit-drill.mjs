@@ -29,6 +29,11 @@
 // driver (slot + page injection) that is out of scope here. Default
 // tests never start Chrome. This tool never writes reports/ and
 // never relaxes a hard-gate threshold; its verdicts are its own.
+//
+// CLI exit codes: 0 = every check passed, 1 = drill ran and failed
+// (including --skip-probe, which deliberately fails closed), 2 = bad
+// arguments (unknown flag, missing/invalid value, or --browser with
+// no page driver). A `not-run` browser arm is never a pass.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -64,7 +69,12 @@ export const DEFAULT_DRILL = Object.freeze({
   stepMs: 20,
   forcedReasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
   pinnedProbeUpdates: 14,
-  slotId: 340001,
+  // Display label only: echoed as config.slotIdLabel. The mounted
+  // handle's slotId is assigned by InstanceStore (sequential from 1)
+  // and TierController keys state by THAT value; report.drill.slotId
+  // carries the real id. Never correlate slotIdLabel with controller
+  // state.
+  slotIdLabel: 340001,
   totalProbeSlots: 2048,
   probeChangedCounts: Object.freeze([0, 100, 1000]),
   probeRepeats: 5,
@@ -83,30 +93,47 @@ function toFiniteNumber(v, fallback) {
 
 function normalizeDrillOptions(options) {
   const o = isPlainishObject(options) ? options : {};
-  const pick = (key, fallback) => (o[key] !== undefined ? o[key] : fallback);
-  const reasonRaw = o.forcedReasonCode !== undefined ? o.forcedReasonCode : o.forced_reason_code;
-  const forcedReasonCode = reasonRaw !== undefined
-    ? reasonRaw
-    : DEFAULT_DRILL.forcedReasonCode;
+  // Read each relevant key exactly once, by plain property access
+  // (inherited values are honoured — see tests; getter reads are
+  // single-shot so a hostile getter cannot flip a value mid-check).
+  const readOnce = (key) => o[key];
+  const forcedReasonCodeRaw = readOnce('forcedReasonCode');
+  const forcedReasonCodeSnake = readOnce('forced_reason_code');
+  const forcedL3Count = readOnce('forcedL3Count');
+  const stepMs = readOnce('stepMs');
+  const pinnedProbeUpdates = readOnce('pinnedProbeUpdates');
+  const slotIdLabelRaw = readOnce('slotIdLabel');
+  const slotIdLegacy = readOnce('slotId');
+  const totalProbeSlots = readOnce('totalProbeSlots');
+  const probeChangedCounts = readOnce('probeChangedCounts');
+  const probeRepeats = readOnce('probeRepeats');
+  const skipProbe = readOnce('skipProbe') === true;
+  const pick = (value, fallback) => (value !== undefined ? value : fallback);
+  // Code 0 (OK) is rejected: TierController.recordTier maps L3 reason
+  // 0 to OTHER internally, so a "forced OK" drill could never pass
+  // its own by-reason check. Fail loudly here instead.
+  const forcedReasonCode = forcedReasonCodeRaw !== undefined
+    ? forcedReasonCodeRaw
+    : (forcedReasonCodeSnake !== undefined ? forcedReasonCodeSnake : DEFAULT_DRILL.forcedReasonCode);
   if (!Number.isInteger(forcedReasonCode)
-    || forcedReasonCode < 0
+    || forcedReasonCode < 1
     || forcedReasonCode >= FALLBACK_REASON_COUNT) {
     throw new RangeError(
-      `circuit-drill: forcedReasonCode must be an integer in [0, ${FALLBACK_REASON_COUNT - 1}], got ${String(forcedReasonCode)}`,
+      `circuit-drill: forcedReasonCode must be an integer in [1, ${FALLBACK_REASON_COUNT - 1}] (0=OK is not a forced fallback; TierController maps it to OTHER), got ${String(forcedReasonCode)}`,
     );
   }
   const merged = {
     windowMs: L3_WINDOW_MS,
     pinThreshold: L3_PIN_THRESHOLD,
-    forcedL3Count: pick('forcedL3Count', DEFAULT_DRILL.forcedL3Count),
-    forced_reason_count: pick('forcedL3Count', DEFAULT_DRILL.forcedL3Count),
-    stepMs: pick('stepMs', DEFAULT_DRILL.stepMs),
+    forcedL3Count: pick(forcedL3Count, DEFAULT_DRILL.forcedL3Count),
+    stepMs: pick(stepMs, DEFAULT_DRILL.stepMs),
     forcedReasonCode,
-    pinnedProbeUpdates: pick('pinnedProbeUpdates', DEFAULT_DRILL.pinnedProbeUpdates),
-    slotId: pick('slotId', DEFAULT_DRILL.slotId),
-    totalProbeSlots: pick('totalProbeSlots', DEFAULT_DRILL.totalProbeSlots),
-    probeChangedCounts: pick('probeChangedCounts', DEFAULT_DRILL.probeChangedCounts),
-    probeRepeats: pick('probeRepeats', DEFAULT_DRILL.probeRepeats),
+    pinnedProbeUpdates: pick(pinnedProbeUpdates, DEFAULT_DRILL.pinnedProbeUpdates),
+    slotIdLabel: pick(slotIdLabelRaw !== undefined ? slotIdLabelRaw : slotIdLegacy, DEFAULT_DRILL.slotIdLabel),
+    totalProbeSlots: pick(totalProbeSlots, DEFAULT_DRILL.totalProbeSlots),
+    probeChangedCounts: pick(probeChangedCounts, DEFAULT_DRILL.probeChangedCounts),
+    probeRepeats: pick(probeRepeats, DEFAULT_DRILL.probeRepeats),
+    skipProbe,
   };
   if (!Number.isInteger(merged.forcedL3Count) || merged.forcedL3Count < 1) {
     throw new RangeError(`circuit-drill: forcedL3Count must be a positive integer, got ${String(merged.forcedL3Count)}`);
@@ -117,8 +144,8 @@ function normalizeDrillOptions(options) {
   if (!Number.isInteger(merged.pinnedProbeUpdates) || merged.pinnedProbeUpdates < 0) {
     throw new RangeError(`circuit-drill: pinnedProbeUpdates must be a non-negative integer, got ${String(merged.pinnedProbeUpdates)}`);
   }
-  if (!Number.isInteger(merged.slotId) || merged.slotId <= 0) {
-    throw new RangeError(`circuit-drill: slotId must be a positive integer, got ${String(merged.slotId)}`);
+  if (!Number.isInteger(merged.slotIdLabel) || merged.slotIdLabel <= 0) {
+    throw new RangeError(`circuit-drill: slotIdLabel must be a positive integer, got ${String(merged.slotIdLabel)}`);
   }
   if (!Number.isInteger(merged.totalProbeSlots) || merged.totalProbeSlots < 1) {
     throw new RangeError(`circuit-drill: totalProbeSlots must be a positive integer, got ${String(merged.totalProbeSlots)}`);
@@ -305,8 +332,40 @@ export function measureProbeComplexity(options = {}) {
   };
 }
 
+function probeSkippedResult(reason) {
+  return {
+    status: 'skipped',
+    skipped: true,
+    reason: String(reason),
+    totalSlots: null,
+    rows: [],
+    ratios: {},
+    maxChangedSlots: null,
+    staticChangedSlotsZeroVisits: false,
+    timingCaliber: 'probe not measured (--skip-probe); no O(slots) evidence claimed',
+  };
+}
+
 function probeComplexityChecks(probe) {
   const checks = [];
+  if (probe && probe.skipped === true) {
+    checks.push({
+      id: 'probe-static-zero-visits',
+      ok: false,
+      detail: `probe skipped (${probe.reason || 'requested'}): fail-closed, no O(slots) evidence`,
+    });
+    checks.push({
+      id: 'probe-emitted-equals-changed',
+      ok: false,
+      detail: 'probe skipped: fail-closed',
+    });
+    checks.push({
+      id: 'probe-linear-visits',
+      ok: false,
+      detail: 'probe skipped: fail-closed',
+    });
+    return checks;
+  }
   const rows = (probe && probe.rows) || [];
   const zero = rows.find((r) => r.changedSlots === 0) || null;
   const hundred = rows.find((r) => r.changedSlots === 100) || null;
@@ -361,9 +420,10 @@ export function runNodeCircuitDrill(options = {}) {
   const guard = createCountingTierController(innerTc);
   const runtime = buildDrillRuntime(clockCtl.clock, guard);
   const handle = runtime.mountInstance('circuit-drill-hud');
-  // Drill targets a fixed slotId via the guarded controller's view;
-  // routing uses the runtime handle (which the controller keys by
-  // slotId internally). tie handle slotId for reporting stability.
+  // InstanceStore assigns handle.slotId sequentially (1, 2, ...);
+  // TierController keys state by that value. opts.slotIdLabel is a
+  // display label only and is NOT applied here — report.drill.slotId
+  // carries the real mounted id.
   const drillHandle = handle;
 
   const events = [];
@@ -498,7 +558,9 @@ export function runNodeCircuitDrill(options = {}) {
     `l3FallbackCount=${remountState ? remountState.l3FallbackCount : 'n/a'} l3EventsInWindow=${remountState ? remountState.l3EventsInWindow : 'n/a'} (expected 0/0)`,
   );
 
-  const probe = measureProbeComplexity(opts);
+  const probe = opts.skipProbe
+    ? probeSkippedResult('--skip-probe requested: intentionally omitting the O(slots) probe; the drill fails closed rather than claiming unmeasured evidence')
+    : measureProbeComplexity(opts);
   checks.push(...probeComplexityChecks(probe));
 
   const finalMetrics = metrics.snapshot();
@@ -524,13 +586,17 @@ export function runNodeCircuitDrill(options = {}) {
       forcedReasonCode: opts.forcedReasonCode,
       forcedReasonKey: FALLBACK_REASON_KEYS[opts.forcedReasonCode],
       pinnedProbeUpdates: opts.pinnedProbeUpdates,
-      slotId: opts.slotId,
+      slotIdLabel: opts.slotIdLabel,
+      skipProbe: opts.skipProbe === true,
       totalProbeSlots: opts.totalProbeSlots,
       probeChangedCounts: opts.probeChangedCounts.slice(),
       probeRepeats: opts.probeRepeats,
       ringSize: L3_RING_SIZE,
     },
     drill: {
+      // Real id assigned by InstanceStore.mountInstance; the value
+      // TierController keys state by. Distinct from config.slotIdLabel.
+      slotId: drillHandle.slotId,
       forcedL3Events: forced,
       firstPinnedIndex,
       pinnedPhase: {
@@ -565,7 +631,18 @@ export function runNodeCircuitDrill(options = {}) {
 // its window timestamps cannot contaminate the pin-index evidence.
 export function runWindowResetDrill(options = {}) {
   const o = isPlainishObject(options) ? options : {};
-  const reasonCode = Number.isInteger(o.forcedReasonCode) ? o.forcedReasonCode : DEFAULT_DRILL.forcedReasonCode;
+  // Same validation contract as runNodeCircuitDrill: read once, and a
+  // non-integer / out-of-range / zero (OK) code is a RangeError rather
+  // than a silent fallback to the default.
+  const rawReason = o.forcedReasonCode;
+  const reasonCode = rawReason !== undefined ? rawReason : DEFAULT_DRILL.forcedReasonCode;
+  if (!Number.isInteger(reasonCode)
+    || reasonCode < 1
+    || reasonCode >= FALLBACK_REASON_COUNT) {
+    throw new RangeError(
+      `circuit-drill: forcedReasonCode must be an integer in [1, ${FALLBACK_REASON_COUNT - 1}] (0=OK is not a forced fallback; TierController maps it to OTHER), got ${String(reasonCode)}`,
+    );
+  }
   const clockCtl = makeFakeClock(0);
   const metrics = createMetrics();
   const guard = createCountingTierController(new TierController({ clock: clockCtl.clock, metrics }));
@@ -708,6 +785,7 @@ export function buildCircuitDrillSection(nodeResult, windowResult, browserResult
       nodeOk: nodeResult.ok === true,
       windowOk: win.ok === true,
       browserStatus: browser.status || 'not-run',
+      probeSkipped: Boolean(nodeResult.probe && nodeResult.probe.skipped === true),
       checkCount: allChecks.length,
       failedChecks: allChecks.filter((c) => !c.ok).map((c) => c.id),
     },
@@ -729,7 +807,9 @@ export function buildCircuitDrillSection(nodeResult, windowResult, browserResult
       'metrics.l3FallbackEventsTotal / l3PinnedComponentsCount': 'spec-named aliases of tierCounts.l3 / tierCounts.pinnedComponents (docs/06 §8.2)',
       'probe.rows[].strideVisitsPerCall': 'deterministic DirtyProbeLayout visit counter — primary O(slots) evidence, machine-independent',
       'probe.rows[].medianMsPerCall': 'wall-clock median, secondary/noisy evidence only; verdicts never rest on timings alone',
-      'browser.status': 'not-run unless a host page driver was explicitly supplied; not-run is never a pass',
+      'config.slotIdLabel vs drill.slotId': 'slotIdLabel is a display label only (DEFAULT_DRILL.slotIdLabel); drill.slotId is the real InstanceStore-assigned id TierController keys state by — do not correlate the label with controller state',
+      'probe.status/skipped': 'when --skip-probe is passed the probe is not measured, probe checks fail closed and summary.ok is false; summary.probeSkipped mirrors this',
+      'browser.status': 'not-run unless a host page driver was explicitly supplied; not-run is never a pass; CLI --browser without a driver exits 2 (usage error)',
     },
   };
 }
@@ -773,6 +853,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   let opts;
   try {
     opts = parseArgs(process.argv.slice(2));
+    // --browser can only be satisfied by an injected page driver,
+    // which this CLI does not have; requesting it is a usage error,
+    // not a not-run pass.
+    if (opts.browser && !opts.help) {
+      throw new Error('--browser requested but this CLI has no page driver (browser arm is interface-only; supply a host driver via runBrowserCircuitDrill({ drivePage }))');
+    }
   } catch (err) {
     console.error(err && err.message ? err.message : String(err));
     process.exit(2);
@@ -782,15 +868,17 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
     process.exit(0);
   }
   try {
-    const drillOptions = { stepMs: opts.stepMs, forcedReasonCode: opts.forcedReasonCode };
+    const drillOptions = {
+      stepMs: opts.stepMs,
+      forcedReasonCode: opts.forcedReasonCode,
+      skipProbe: opts.skipProbe,
+    };
     const nodeResult = runNodeCircuitDrill(drillOptions);
     const windowResult = runWindowResetDrill({ forcedReasonCode: opts.forcedReasonCode });
-    const browserResult = opts.browser
-      ? await runBrowserCircuitDrill({})
-      : browserArmNotRun('browser arm not requested (--browser not passed)');
+    const browserResult = browserArmNotRun('browser arm not requested (--browser not passed)');
     const section = buildCircuitDrillSection(nodeResult, windowResult, browserResult);
     const report = { circuitDrill: section };
-    const text = opts.json || opts.out ? JSON.stringify(report, null, 2) : JSON.stringify(report, null, 2);
+    const text = JSON.stringify(report, null, 2);
     if (opts.out) {
       fs.mkdirSync(path.dirname(opts.out), { recursive: true });
       const tmp = `${opts.out}.tmp`;
@@ -801,6 +889,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
     }
     process.exit(section.summary.ok ? 0 : 1);
   } catch (err) {
+    // Invalid option values (RangeError from normalizeDrillOptions)
+    // are usage errors: exit 2, matching the documented contract.
+    if (err instanceof RangeError) {
+      console.error(err.message);
+      process.exit(2);
+    }
     console.error(err && err.stack ? err.stack : String(err));
     process.exit(1);
   }
