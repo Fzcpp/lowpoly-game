@@ -1,0 +1,299 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  detectOwnRustKernel,
+  extractOwnBoxesMap,
+  maxRectDiff,
+  toLk2FullPayload,
+} from '../../tools/ms1/rust-kernel-adapter.mjs';
+import { createRecordingGL } from '../../tools/ms1/mock-gl.mjs';
+import {
+  createMs1Pipeline,
+  applyM50PatchViaM14,
+} from '../../tools/ms1/pipeline.mjs';
+import { runScenarioB } from '../../tools/ms1/run-scenarios.mjs';
+import {
+  parseMs1AuditCliArgs,
+  runMs1Audit,
+} from '../../tools/ms1/run-ms1-audit.mjs';
+
+const AUDIT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+function makeTempAudit(files) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ms1-adv-'));
+  const auditDir = path.join(root, 'audit');
+  for (const [rel, content] of Object.entries(files)) {
+    const full = path.join(auditDir, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, 'utf8');
+  }
+  return { root, auditDir };
+}
+
+async function auditFixture(files) {
+  const { root, auditDir } = makeTempAudit(files);
+  try {
+    const res = await runMs1Audit({
+      auditDir,
+      outDir: path.join(root, 'out'),
+      skipGateTests: true,
+    });
+    const md = fs.readFileSync(res.mdPath, 'utf8');
+    return { res, md };
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('adversarial: maxRectDiff honestly rejects NaN, missing and extra boxes', () => {
+  const nanDiff = maxRectDiff(new Map([[1, [NaN, 0, 10, 10]]]), new Map([[1, [0, 0, 10, 10]]]));
+  assert.equal(nanDiff.maxErr, Infinity, 'NaN coordinate must not pass as zero error');
+  assert.equal(nanDiff.invalidId, 1);
+
+  const missing = maxRectDiff(new Map([[1, [0, 0, 1, 1]], [2, [0, 0, 1, 1]]]), new Map([[1, [0, 0, 1, 1]]]));
+  assert.equal(missing.maxErr, Infinity);
+  assert.equal(missing.missingId, 2);
+
+  const extra = maxRectDiff(new Map([[1, [0, 0, 1, 1]]]), new Map([[1, [0, 0, 1, 1]], [2, [0, 0, 1, 1]]]));
+  assert.equal(extra.maxErr, Infinity, 'extra boxes in the other map must not be silently ignored');
+  assert.equal(extra.extraIds, 1);
+
+  const emptyVsNonEmpty = maxRectDiff(new Map(), new Map([[1, [0, 0, 1, 1]]]));
+  assert.equal(emptyVsNonEmpty.maxErr, Infinity);
+
+  assert.equal(maxRectDiff(new Map(), new Map()).maxErr, 0, 'both empty stays a legitimate zero diff');
+  assert.deepEqual(
+    maxRectDiff(new Map([[1, [1, 2, 3, 4]]]), new Map([[1, [1, 2, 3, 4]]])),
+    { maxErr: 0, missingId: null },
+  );
+});
+
+test('adversarial: extractOwnBoxesMap clamps claimed boxCount to available SoA data', () => {
+  const oversized = extractOwnBoxesMap({
+    boxCount: 5,
+    boxesSoA: { boxCount: 5, nodeKeys: ['k1', 'k2'], x: [1], y: [2], w: [3], h: [4] },
+  });
+  assert.equal(oversized.size, 1, 'must not fabricate boxes beyond available SoA arrays');
+  assert.deepEqual(oversized.get(1), [1, 2, 3, 4]);
+  assert.equal(oversized.has('undefined'), false, 'must not invent an "undefined" box id');
+
+  const fractional = extractOwnBoxesMap({
+    boxesSoA: new Float32Array([10, 20, 30, 40, 50, 60]),
+  });
+  assert.equal(fractional.size, 1, 'odd-length typed array keeps only whole quads');
+  assert.deepEqual(fractional.get(1), [10, 20, 30, 40]);
+});
+
+test('adversarial: toLk2FullPayload assigns positional ids and keeps duplicate-id collapse explicit', () => {
+  const scenario = {
+    viewport: { width: 100, height: 100, dpr: 1 },
+    nodes: [{ tag: 'div', style: { width: '1px' } }, { tag: 'div', style: { width: '2px' } }],
+  };
+  const payload = toLk2FullPayload('adv', scenario);
+  assert.deepEqual(payload.nodes.map((n) => n.id), [1, 2], 'missing ids get stable positional ids, not undefined');
+  assert.deepEqual(payload.nodes.map((n) => n.order), [0, 1]);
+  assert.deepEqual(payload.styles.map((s) => s.id), [1, 2]);
+
+  const dup = toLk2FullPayload('adv-dup', {
+    viewport: { width: 1, height: 1, dpr: 1 },
+    nodes: [
+      { id: 1, parentId: null, order: 0, style: { width: '1px' } },
+      { id: 1, parentId: null, order: 1, style: { width: '2px' } },
+    ],
+  });
+  assert.equal(dup.nodes.length, 2, 'node list keeps both entries');
+  assert.equal(dup.styles.length, 1, 'style map collapses duplicate ids (last write wins)');
+
+  assert.throws(() => detectOwnRustKernel({ auditDir: '', wasmPath: 'x.wasm' }), /auditDir must be a non-empty path/);
+  assert.throws(() => detectOwnRustKernel({ auditDir: AUDIT_DIR, wasmPath: '   ' }), /wasmPath must be a non-empty path/);
+});
+
+test('adversarial: mock-gl rejects NaN/negative bufferSubData offsets without writing', () => {
+  const gl = createRecordingGL();
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array([1, 2, 3, 4]));
+
+  assert.throws(() => gl.bufferSubData(gl.ARRAY_BUFFER, NaN, new Uint8Array([9, 9])), /invalid dstByteOffset/);
+  assert.deepEqual([...buf.gpuBytes], [1, 2, 3, 4], 'rejected NaN write must not corrupt the buffer');
+  assert.throws(() => gl.bufferSubData(gl.ARRAY_BUFFER, -1, new Uint8Array([9])), /invalid dstByteOffset/);
+  assert.throws(() => gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array([9]), -1), /invalid srcOffset/);
+  assert.throws(() => gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array([9]), 0, -1), /invalid length/);
+  assert.throws(() => gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array([9]), 0, 1.5), /invalid length/);
+
+  gl.bufferSubData(gl.ARRAY_BUFFER, 2, new Uint8Array([7, 8]));
+  assert.deepEqual([...buf.gpuBytes], [1, 2, 7, 8], 'valid sub-data still lands');
+});
+
+test('adversarial: pipeline alias traps are rejected instead of silently falling back', async () => {
+  const pipeline = await createMs1Pipeline({ useRealWasm: false });
+  const before = pipeline.snapshotCounters();
+
+  assert.throws(
+    () => pipeline.applyWrite({ type: 'set-hud-text', target: 'timerrr', text: '9:99' }),
+    /unknown target/,
+  );
+  assert.equal(pipeline.snapshotCounters().l1Writes, before.l1Writes, 'rejected write must not count as L1 write');
+
+  assert.throws(
+    () => pipeline.applyWrite({ type: 'set-card-state', cardId: 'card-0', stateKey: 'bogus-state' }),
+    /unknown stateKey/,
+  );
+  assert.throws(
+    () => pipeline.applyWrite({ type: 'set-card-state', cardId: 'nope-card', stateKey: 'normal' }),
+    /unknown cardId/,
+  );
+  assert.throws(
+    () => pipeline.applyWrite({ type: 'set-card-state', index: 99, stateKey: 'normal' }),
+    /out of range/,
+  );
+  assert.throws(
+    () => pipeline.applyWrite({ type: 'geometry-read', index: 99 }),
+    /out of range/,
+  );
+  assert.throws(
+    () => pipeline.applyWrite({ type: 'geometry-read', index: -1 }),
+    /out of range/,
+  );
+  assert.throws(() => pipeline.buildHandHtml({ selectedIndex: 99 }), /out of range/);
+  assert.throws(() => pipeline.commitUnmergedSequence(null), /must be an array/);
+  assert.throws(
+    () => applyM50PatchViaM14({ f32: new Float32Array(4) }, null),
+    /must be an entries array or a patch object/,
+  );
+  assert.equal(pipeline.stateChangeLog.length, 0, 'no rejected state change may be logged as applied');
+
+  const ok = pipeline.applyWrite({ type: 'set-card-state', cardId: 'card-1', stateKey: 'selected' });
+  assert.equal(ok.stateKey, 'selected', 'valid stateKey still applies');
+});
+
+test('adversarial: runScenarioB honors explicit zero and rejects negative updatesPerKind', async () => {
+  const zero = await runScenarioB(
+    async () => createMs1Pipeline({ useRealWasm: false }),
+    { updatesPerKind: 0, batchRepetitions: 1, warmupBatches: 0 },
+  );
+  assert.equal(zero.totalSlotUpdates, 0, 'explicit 0 means zero updates, not the 600 default');
+  assert.equal(zero.l1WritesDelta, 0);
+
+  await assert.rejects(
+    () => runScenarioB(async () => createMs1Pipeline({ useRealWasm: false }), { updatesPerKind: -5 }),
+    /non-negative integer/,
+  );
+});
+
+test('adversarial: CLI parsing rejects missing values instead of swallowing flags', () => {
+  assert.throws(() => parseMs1AuditCliArgs(['--out']), /--out requires a non-empty value/);
+  assert.throws(() => parseMs1AuditCliArgs(['--out', '--help']), /--out requires a non-empty value/);
+  assert.throws(() => parseMs1AuditCliArgs(['--audit-dir']), /--audit-dir requires a non-empty value/);
+  assert.throws(() => parseMs1AuditCliArgs(['--out', '']), /--out requires a non-empty value/);
+  assert.throws(() => parseMs1AuditCliArgs(['--bogus']), /unknown argument/);
+
+  const ok = parseMs1AuditCliArgs(['--out', 'out/adv', '--skip-gate-tests']);
+  assert.equal(ok.skipGateTests, true);
+  assert.ok(ok.outDir.endsWith(path.join('out', 'adv')));
+});
+
+test('adversarial: gate1 fails on empty src scan and catches require(node:) escapes', async () => {
+  const emptySrc = await auditFixture({ 'src/keep.mjs': 'export const keep = 1;\n' });
+  assert.equal(emptySrc.res.results.gates.gate1.runtimeSrcScannedFileCount, 1);
+  assert.equal(emptySrc.res.results.gates.gate1.status, 'pass');
+
+  const noSrc = await auditFixture({});
+  assert.equal(noSrc.res.results.gates.gate1.runtimeSrcScannedFileCount, 0);
+  assert.equal(noSrc.res.results.gates.gate1.status, 'fail', 'zero scanned files must not pass as zero violations');
+  assert.match(noSrc.md, /扫描 0 个文件/);
+
+  const requireEscape = await auditFixture({
+    'src/bad.mjs': "const fs = require('node:fs');\nexport const x = fs;\n",
+  });
+  assert.equal(requireEscape.res.results.gates.gate1.status, 'fail');
+  assert.equal(requireEscape.res.results.gates.gate1.runtimeSrcNodeImportCount, 1);
+  assert.equal(requireEscape.res.results.gates.gate1.runtimeSrcNodeImports[0].specifier, 'node:fs');
+});
+
+test('adversarial: gate4 marks broken or empty evidence honestly instead of collected', async () => {
+  const broken = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/pixel-gates/pixel-gates-results.json': '{broken json',
+    'reports/divergences/results.json': '{}',
+    'reports/golden-selftest/remote-results.json': '{}',
+  });
+  assert.equal(broken.res.results.gates.gate4.pixelGates.status, 'unreadable');
+  assert.equal(broken.res.results.gates.gate4.divergences.status, 'empty');
+  assert.equal(broken.res.results.gates.gate4.goldenSelftest.status, 'empty');
+  assert.equal(broken.res.results.gates.gate4.status, 'missing', 'no usable evidence must not claim evidence-collected');
+  assert.match(broken.md, /pixel-gates：\*\*unreadable\*\*/);
+
+  const emptyPixel = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/pixel-gates/pixel-gates-results.json': JSON.stringify({ perDpr: {}, environment: {} }),
+  });
+  assert.equal(emptyPixel.res.results.gates.gate4.pixelGates.status, 'empty');
+  assert.equal(emptyPixel.res.results.gates.gate4.pixelGates.rows.length, 0);
+
+  const partialRow = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/pixel-gates/pixel-gates-results.json': JSON.stringify({
+      perDpr: { dpr1: { comparisons: { 'irOriginal.vsChrome': { paint: 0 } } } },
+      summary: {},
+    }),
+  });
+  assert.equal(partialRow.res.results.gates.gate4.pixelGates.status, 'collected');
+  assert.equal(partialRow.res.results.gates.gate4.pixelGates.checks.vsChromePaintAndBlobPass, false,
+    'rows with missing pass/blob fields must not claim a pass');
+});
+
+test('adversarial: gate5 reports the actual baseline windowValid value and gate3 requires AIR1 packages', async () => {
+  const noBaseline = await auditFixture({ 'src/keep.mjs': 'export const keep = 1;\n' });
+  assert.equal(noBaseline.res.results.gates.gate5.m34WindowValidActual, null);
+  assert.ok(
+    noBaseline.res.results.gates.gate5.knownUnmet.some((item) => item.item.includes('windowValid=null')),
+    'missing baseline file must render null, not a fabricated false',
+  );
+  assert.equal(noBaseline.res.results.gates.gate3.status, 'fail', 'gate3 cannot pass without validated AIR1 packages');
+  assert.equal(noBaseline.res.results.gates.gate3.checks.air1Packages, false);
+
+  const falseBaseline = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/baseline/c8b2f04-four-blocks.json': JSON.stringify({ windowValid: false, summary: {} }),
+  });
+  assert.equal(falseBaseline.res.results.gates.gate5.m34WindowValidActual, false);
+  assert.ok(
+    falseBaseline.res.results.gates.gate5.knownUnmet.some((item) => item.item.includes('windowValid=false')),
+  );
+});
+
+test('adversarial: gate4 tolerates a null DPR summary bucket without crashing', async () => {
+  const { res } = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/pixel-gates/pixel-gates-results.json': JSON.stringify({
+      perDpr: { dpr1: { comparisons: {} } },
+      summary: { dpr1: null, dpr2: { 'irOriginal.irVsOld': { pass: false, deltaGt4: 9, maxDelta: 99, diffPixels: 10 } } },
+    }),
+  });
+  const gate5Items = res.results.gates.gate5.knownUnmet.map((item) => item.item).join('\n');
+  assert.match(gate5Items, /dpr2 irOriginal\.irVsOld/);
+});
+
+test('adversarial: audit JSON/MD never embed absolute machine paths', async () => {
+  const { root, auditDir } = makeTempAudit({ 'src/keep.mjs': 'export const keep = 1;\n' });
+  try {
+    const res = await runMs1Audit({
+      auditDir,
+      outDir: path.join(root, 'out'),
+      skipGateTests: true,
+    });
+    const jsonText = fs.readFileSync(res.jsonPath, 'utf8');
+    const mdText = fs.readFileSync(res.mdPath, 'utf8');
+    assert.equal(jsonText.includes(root), false);
+    assert.equal(mdText.includes(root), false);
+    assert.equal(jsonText.includes(AUDIT_DIR), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
