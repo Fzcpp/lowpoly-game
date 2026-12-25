@@ -985,3 +985,36 @@ test('M203 adversarial: bundle with manifest hashes.schemaHash=null still reject
   assert.equal(res.ok, false, `bundle must reject zero-schema package even with null expected hash, got errors=${JSON.stringify(res.errors)}`);
   assert.ok(hasErrorCode(res, 'SCHEMA_HASH_INVALID'));
 });
+
+test('M203 adversarial: hostile entry-level synthetic fields are snapshotted as structured errors; synthetic flags still honored', () => {
+  const fix = makeAdvFixture();
+  const baseEntry = () => ({
+    gameId: 'g203s',
+    file: 'bin/g203s.air1',
+    sha256: sha256Node(fix),
+    byteLength: fix.byteLength,
+  });
+  const files = new Map([['bin/g203s.air1', fix]]);
+  for (const field of ['syntheticSlotOffsets', 'slotOffsetsMode', 'syntheticSlotOffsetsMode']) {
+    const entry = baseEntry();
+    Object.defineProperty(entry, field, { get() { throw new Error(`hostile ${field}`); } });
+    let res;
+    assert.doesNotThrow(() => { res = validatePackageBundle(files, { schemaVersion: 'compiled-ir-manifest-1', games: [entry] }); },
+      `entry-level ${field} getter must not throw through`);
+    assert.equal(res.ok, false, `entry-level ${field} getter must reject the entry`);
+    assert.ok(hasErrorCode(res, 'MANIFEST_ENTRY_INVALID'), `expected MANIFEST_ENTRY_INVALID for ${field}, got ${JSON.stringify(res.errors.map((e) => e.code))}`);
+  }
+
+  for (const [field, value] of [
+    ['syntheticSlotOffsets', true],
+    ['slotOffsetsMode', 'synthetic-layout-v1'],
+    ['syntheticSlotOffsetsMode', 'synthetic-layout-v1'],
+  ]) {
+    const entry = baseEntry();
+    entry[field] = value;
+    const res = validatePackageBundle(files, { schemaVersion: 'compiled-ir-manifest-1', games: [entry] });
+    assert.equal(res.ok, true, `entry-level ${field} positive control errors: ${JSON.stringify(res.errors)}`);
+    assert.equal(res.info.syntheticSlotOffsets, true, `entry-level ${field}=${String(value)} must be honored`);
+    assert.ok(res.warnings.includes(SYNTHETIC_SLOT_WARNING), `expected synthetic warning for ${field}=${String(value)}`);
+  }
+});

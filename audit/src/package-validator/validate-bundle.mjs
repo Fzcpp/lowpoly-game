@@ -1782,11 +1782,10 @@ function normalizeFileEntries(filesInput, errors) {
   return { resolve, exactCount: exact.size };
 }
 
-function isSyntheticManifestEntry(entry) {
-  if (!entry || typeof entry !== 'object') return false;
-  return entry.syntheticSlotOffsets === true
-    || entry.slotOffsetsMode === SYNTHETIC_SLOT_OFFSETS_MODE
-    || entry.syntheticSlotOffsetsMode === SYNTHETIC_SLOT_OFFSETS_MODE;
+function isSyntheticManifestEntry(syntheticSlotOffsets, slotOffsetsMode, syntheticSlotOffsetsMode) {
+  return syntheticSlotOffsets === true
+    || slotOffsetsMode === SYNTHETIC_SLOT_OFFSETS_MODE
+    || syntheticSlotOffsetsMode === SYNTHETIC_SLOT_OFFSETS_MODE;
 }
 
 export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, options = {}) {
@@ -1947,9 +1946,13 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
     const eSchemaHash = safeReadOption(gm, 'schemaHash');
     const eEngineHash = safeReadOption(gm, 'engineHash');
     const eFontProfileHash = safeReadOption(gm, 'fontProfileHash');
+    const eSynthetic = safeReadOption(gm, 'syntheticSlotOffsets');
+    const eSlotOffsetsMode = safeReadOption(gm, 'slotOffsetsMode');
+    const eSyntheticMode = safeReadOption(gm, 'syntheticSlotOffsetsMode');
     const entrySnaps = [
       eGameId, eId, eFile, eFileName, eStandalone, eSha256, eByteLength,
       eTemplateCount, eSchemaHash, eEngineHash, eFontProfileHash,
+      eSynthetic, eSlotOffsetsMode, eSyntheticMode,
     ];
     if (entrySnaps.some((snap) => !snap.ok)) {
       errors.push({ code: 'MANIFEST_ENTRY_INVALID', message: `manifest.games[${gi}] field accessor threw while reading` });
@@ -2065,7 +2068,7 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
     if (Number.isInteger(eTemplateCount.value) && single.info.templateCount !== eTemplateCount.value) {
       warnings.push(`[${gameId}] manifest templateCount ${eTemplateCount.value} differs from parsed SEC_TEMPLATES count ${single.info.templateCount}`);
     }
-    if (single.info.syntheticSlotOffsets || isSyntheticManifestEntry(gm) || (globalSynthetic && optSyntheticFromManifest !== false)) {
+    if (single.info.syntheticSlotOffsets || isSyntheticManifestEntry(eSynthetic.value, eSlotOffsetsMode.value, eSyntheticMode.value) || (globalSynthetic && optSyntheticFromManifest !== false)) {
       pkgInfo.syntheticSlotOffsets = true;
       info.syntheticSlotOffsets = true;
       syntheticGames.push(gameId);
