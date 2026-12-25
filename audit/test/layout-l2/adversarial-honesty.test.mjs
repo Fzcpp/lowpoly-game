@@ -252,6 +252,107 @@ test('M145 R1 P1-2: forceNeedsFull path honestly rejects unknown slots (kind:tag
   assert.equal(bridge.getRect('A', 1).w, 150);
 });
 
+test('M145 R2 P1-1: indexed entries carrying an unknown slot name are honestly rejected (UNKNOWN_SLOT, no slotValues pollution, no Full/delta)', () => {
+  const { session, state } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  bridge.mount('A', makeCardTemplate());
+  const fullBefore = state.fullCalls.length;
+  for (const changedSlots of [
+    [{ index: 0, name: 'bogus', value: 'x' }],
+    [{ index: 0, name: 'bogus', value: 'x', needsFull: true }],
+    [{ nodeLocalIndex: 0, name: 'bogus', value: 'x' }],
+    [{ nodeLocalIndex: 0, name: 'bogus', value: 'x', needsFull: true }],
+    [{ localNodeIndex: 0, name: 'bogus', value: 'x' }],
+    [{ index: 1, name: 'color', value: 'red' }],
+    [{ index: 1, name: 'color', value: 'red', needsFull: true }],
+  ]) {
+    assert.throws(
+      () => bridge.applyDelta('A', changedSlots),
+      (err) => err.code === 'UNKNOWN_SLOT',
+      `indexed unknown slot must throw: ${JSON.stringify(changedSlots)}`,
+    );
+  }
+  assert.throws(
+    () => bridge.buildDeltaOps('A', [{ index: 0, name: 'bogus', value: 'x' }], { forceNeedsFull: true }),
+    (err) => err.code === 'UNKNOWN_SLOT',
+  );
+  // Mixed batch: valid indexed width change + indexed unknown slot is rejected atomically.
+  assert.throws(
+    () => bridge.applyDelta('A', [{ index: 1, value: { width: '180px' } }, { index: 0, name: 'bogus', value: 'x' }]),
+    (err) => err.code === 'UNKNOWN_SLOT',
+  );
+  const e = bridge.getInstanceState('A');
+  assert.equal(e.slotValues?.bogus, undefined, 'indexed unknown slot must not pollute slotValues');
+  assert.equal(e.slotValues?.color, undefined);
+  assert.equal(state.fullCalls.length, fullBefore, 'rejected indexed delta sends no Full');
+  assert.equal(bridge.metrics.kernelDeltaCalls, 0, 'rejected indexed delta sends no kernel delta');
+  assert.equal(bridge.getRect('A', 1).w, 80, 'rejected indexed batch leaves geometry unchanged');
+  // A subsequent valid delta still works.
+  const ok = bridge.applyDelta('A', [{ name: 'leftWidth', value: '150px' }]);
+  assert.equal(ok.kind, 'delta');
+  assert.equal(bridge.getRect('A', 1).w, 150);
+});
+
+test('M145 R2 P1-1: indexed paint-only style patches that apply nothing are honestly rejected (no silent Full)', () => {
+  const { session, state } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  bridge.mount('A', makeCardTemplate());
+  const fullBefore = state.fullCalls.length;
+  for (const changedSlots of [
+    [{ nodeLocalIndex: 1, style: { color: 'red' } }],
+    [{ nodeLocalIndex: 1, style: { color: 'red' }, needsFull: true }],
+    [{ nodeLocalIndex: 1, value: { color: 'red' }, needsFull: true }],
+    [{ index: 1, props: { background: 'blue' } }],
+  ]) {
+    assert.throws(
+      () => bridge.applyDelta('A', changedSlots),
+      (err) => err.code === 'UNKNOWN_SLOT',
+      `paint-only indexed patch must throw: ${JSON.stringify(changedSlots)}`,
+    );
+  }
+  assert.equal(state.fullCalls.length, fullBefore, 'paint-only indexed patch must not trigger a Full');
+  assert.equal(bridge.metrics.kernelDeltaCalls, 0);
+  assert.equal(bridge.getRect('A', 1).w, 80);
+});
+
+test('M145 R2 P1-1 scheduler: indexed unknown slot rejects at flush without polluting slotValues or sending Full/delta', () => {
+  const { session, state } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  const scheduler = bridge.createScheduler();
+  bridge.mount('A', makeCardTemplate());
+  const fullBefore = state.fullCalls.length;
+  bridge.markStyleChange('A', { kind: 'layout', changedSlots: [{ index: 0, name: 'bogus', value: 'x' }] });
+  assert.throws(
+    () => scheduler.flush('m145-r2'),
+    (err) => err.code === 'UNKNOWN_SLOT',
+  );
+  const e = bridge.getInstanceState('A');
+  assert.equal(e.slotValues?.bogus, undefined, 'scheduler flush rejection must not pollute slotValues');
+  assert.equal(state.fullCalls.length, fullBefore, 'scheduler flush rejection sends no Full');
+  assert.equal(bridge.metrics.kernelDeltaCalls, 0, 'scheduler flush rejection sends no kernel delta');
+});
+
+test('M145 R2 P1-1 guard: legitimate indexed entries still work (value-object width, styled patch, slot name, text, structural tag)', () => {
+  const { session } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  bridge.mount('A', makeCardTemplate());
+  const r1 = bridge.applyDelta('A', [{ index: 1, value: { width: '180px' } }]);
+  assert.equal(r1.kind, 'delta');
+  assert.equal(bridge.getRect('A', 1).w, 180);
+  const r2 = bridge.applyDelta('A', [{ nodeLocalIndex: 1, style: { width: '170px' } }]);
+  assert.equal(r2.kind, 'delta');
+  assert.equal(bridge.getRect('A', 1).w, 170);
+  const r3 = bridge.applyDelta('A', [{ index: 1, name: 'leftWidth', value: '160px' }]);
+  assert.equal(r3.kind, 'delta');
+  assert.equal(bridge.getRect('A', 1).w, 160);
+  const r4 = bridge.applyDelta('A', [{ index: 3, text: 'INDEXED-TEXT' }]);
+  assert.equal(r4.kind, 'delta');
+  const r5 = bridge.applyDelta('A', [{ nodeLocalIndex: 1, tag: 'span' }]);
+  assert.ok(r5.kind === 'noop' || r5.kind === 'delta', 'structural field entry stays a no-op delta entry');
+  const r6 = bridge.applyDelta('A', [{ needsFull: true, reason: 'tag-changed', name: 'tag' }]);
+  assert.equal(r6.kind, 'full', 'legitimate structural forceFull still falls back to Full');
+});
+
 test('M145 R1 P1-2 guard: legitimate structural forceFull ({needsFull:true,name:tag}) still falls back to Full and commits valid slots', () => {
   const { session, state } = createMockLk2Session();
   const bridge = createLk2LayoutBridge({ lk2Session: session });

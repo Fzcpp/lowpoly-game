@@ -726,12 +726,20 @@ export function createTemplateDescriptorContext(templatePlan, options = {}) {
       const kernelIdIn = item.kernelNodeId !== undefined ? item.kernelNodeId : (item.nodeId !== undefined && item.nodeLocalIndex === undefined && item.localNodeIndex === undefined ? item.nodeId : undefined);
       const localFromKernel = kernelIdIn !== undefined ? kernelFromLocalMap(current.localToKernel).get(kernelIdIn) : undefined;
 
-      // Unnamed slot → direct node-local-index / style patch entry
+      // Direct node-local-index / style patch entry. An explicit name the caller
+      // also carries must resolve the same way as the unnamed path below:
+      // known layout prop applies, structural name is Full-only, anything
+      // else is an unknown slot (never silently dropped or committed).
       if (item.nodeLocalIndex !== undefined || item.localNodeIndex !== undefined || item.index !== undefined || localFromKernel !== undefined) {
         const local = item.nodeLocalIndex ?? item.localNodeIndex ?? item.index ?? localFromKernel;
+        const named = slotName !== undefined && slotName !== null && String(slotName) !== '';
+        const structuralName = named && (STRUCTURAL_CHANGE_NAMES.has(String(slotName)) || STRUCTURAL_CHANGE_NAMES.has(normalizeCssPropName(String(slotName))));
+        const layoutNamed = named && !structuralName && isLayoutStyleProp(slotName);
+        let applied = false;
         if (item.text !== undefined) {
           textChanges.set(local, String(item.text));
           touchedLocals.add(local);
+          applied = true;
         }
         const stylePatch = item.style || item.styles || item.props || (isPlainObject(item.value) ? item.value : null);
         if (stylePatch) {
@@ -740,6 +748,22 @@ export function createTemplateDescriptorContext(templatePlan, options = {}) {
             if (!isLayoutStyleProp(key)) continue;
             propChanges.set(`${local}:${key}`, { kind: 'prop', local, key, value: v });
             touchedLocals.add(local);
+            applied = true;
+          }
+        }
+        if (!applied && layoutNamed && !stylePatch) {
+          let value = item.value;
+          if (!item.hasExplicitValue) value = readInstanceField(instance, slotName, item.fieldType, item.fieldIndex);
+          const key = normalizeCssPropName(slotName);
+          propChanges.set(`${local}:${key}`, { kind: 'prop', local, key, value });
+          touchedLocals.add(local);
+          applied = true;
+        }
+        if (!applied && named && !structuralName) {
+          unknownSlots.push(String(slotName));
+        } else if (!applied && stylePatch && !named) {
+          for (const k of Object.keys(stylePatch)) {
+            unknownSlots.push(normalizeCssPropName(String(k)));
           }
         }
         continue;
