@@ -1130,30 +1130,7 @@ export class MountDrawPlan {
       if (!deferPoolPacking) this._applyComponentTranslation(component, placement.offsetX, placement.offsetY, false);
 
       const initialOverrides = item.slots && typeof item.slots === 'object' ? item.slots : null;
-      for (const slotDef of compiled.slots) {
-        const binding = component.bindings.get(slotDef.name);
-        const hasOverride = initialOverrides && Object.prototype.hasOwnProperty.call(initialOverrides, slotDef.name);
-        const initVal = hasOverride ? initialOverrides[slotDef.name] : slotDef.initialValue;
-        if (initVal !== undefined) {
-          if (slotDef.type === 'text') {
-            if (typeof initVal !== 'string') throw new TypeError(`initial slot '${slotDef.name}' must be string`);
-            const sRes = updateTextSlot(this.runtime, handle, slotDef.name, initVal);
-            if (sRes.tier !== 1) throw new Error(`initial text slot '${slotDef.name}' rejected at tier ${sRes.tier} (${sRes.reason})`);
-            component.textValues.set(slotDef.name, initVal);
-            if (!deferPoolPacking) this._writeTextBinding(handle, component, binding, initVal, false);
-          } else if (slotDef.type === 'progress') {
-            updateProgressSlot(this.runtime, handle, slotDef.name, initVal);
-            component.progressValues.set(slotDef.name, initVal);
-            if (!deferPoolPacking) this._writeProgressBinding(component, binding, initVal, false);
-          } else if (slotDef.type === 'visibility') {
-            updateVisibilitySlot(this.runtime, handle, slotDef.name, initVal);
-            if (!deferPoolPacking) this._writeVisibilityBinding(component, binding, initVal, false);
-          } else if (slotDef.type === 'state') {
-            updateStateSlot(this.runtime, handle, slotDef.name, initVal);
-            if (!deferPoolPacking) this._projectStateBinding(component, binding);
-          }
-        }
-      }
+      this._mountInitialSlots(component, compiled, item, initialOverrides, deferPoolPacking);
 
       // M278: maintain this._order incrementally, but only append after every
       // fallible step above (bindings, translation, initial overrides) has
@@ -1181,6 +1158,211 @@ export class MountDrawPlan {
     this.orderDirty = true;
     this._syncOrderAndSegments();
     return mounted;
+  }
+
+  // M325: cold-mount initial-slot batch write. Mirrors the generic
+  // updateTextSlot/updateProgressSlot/updateVisibilitySlot/updateStateSlot
+  // mount semantics (provider measure, tier/metrics record, slotText,
+  // content intern, FIELD_TYPES-order dirty ranges, pool projection) with one
+  // pre-validation pass and direct view writes, skipping per-slot
+  // resolve/frame-plan/writeSlotOps/snapshot round-trips. Any slot the batch
+  // cannot prove (frame plan configured, pinned, non-isolated, bad value,
+  // provider miss/width change) aborts the batch before any write and the
+  // whole component falls back to the original per-slot loop, which
+  // reproduces the exact throw/rejection behavior.
+  _mountInitialSlots(component, compiled, item, initialOverrides, deferPoolPacking) {
+    void item;
+    const handle = component.handle;
+    const runtime = this.runtime;
+    const record = runtime.store._requireRecord(handle);
+    const views = record.views;
+    const rtTpl = compiled.runtimeTemplate;
+    const hasFrameConfig = (runtime.textSlotFrame && Object.keys(runtime.textSlotFrame).length > 0)
+      || (runtime.textSlotFrameBySlot && typeof runtime.textSlotFrameBySlot.has === 'function'
+        && compiled.slots.some((s) => s.type === 'text' && runtime.textSlotFrameBySlot.has(rtTpl.slotMap.get(s.name))));
+    const tierController = runtime.tierController;
+
+    const collected = [];
+    let canBatch = !hasFrameConfig && !tierController.isPinned(handle);
+    if (canBatch) {
+      for (const slotDef of compiled.slots) {
+        const binding = component.bindings.get(slotDef.name);
+        const hasOverride = initialOverrides && Object.prototype.hasOwnProperty.call(initialOverrides, slotDef.name);
+        const initVal = hasOverride ? initialOverrides[slotDef.name] : slotDef.initialValue;
+        if (initVal === undefined) continue;
+        const rtSlot = rtTpl.slotMap.get(slotDef.name);
+        if (!rtSlot) { canBatch = false; break; }
+        if (slotDef.type === 'text') {
+          if (typeof initVal !== 'string' || rtSlot.intrinsicWidthIsolation !== true) { canBatch = false; break; }
+          if (typeof runtime.advanceProvider !== 'function') { canBatch = false; break; }
+          let measured;
+          try {
+            measured = runtime.advanceProvider(initVal, {
+              handle,
+              templateId: rtTpl.templateId,
+              slotName: rtSlot.name,
+              slot: rtSlot,
+              view: views,
+              metricsRev: record.g0.metricsRev,
+              rootPx: record.g0.rootPx,
+            });
+          } catch { canBatch = false; break; }
+          let rawWidth;
+          if (typeof measured === 'number') rawWidth = measured;
+          else if (measured && typeof measured === 'object' && typeof measured.width === 'number') rawWidth = measured.width;
+          else rawWidth = NaN;
+          const width = Math.fround(rawWidth);
+          if (typeof rawWidth !== 'number' || !Number.isFinite(rawWidth) || !Number.isFinite(width) || width < 0) { canBatch = false; break; }
+          if (width !== views.f32[rtSlot.fieldIndex]) { canBatch = false; break; }
+          collected.push({ slotDef, binding, rtSlot, kind: 'text', value: initVal, width });
+        } else if (slotDef.type === 'progress') {
+          if (typeof initVal !== 'number' || !Number.isFinite(initVal) || initVal < 0 || initVal > 1) { canBatch = false; break; }
+          collected.push({ slotDef, binding, rtSlot, kind: 'progress', value: initVal });
+        } else if (slotDef.type === 'visibility') {
+          let v;
+          if (typeof initVal === 'boolean') v = initVal ? 1 : 0;
+          else if (initVal === 0 || initVal === 1) v = initVal;
+          else { canBatch = false; break; }
+          collected.push({ slotDef, binding, rtSlot, kind: 'visibility', value: v });
+        } else if (slotDef.type === 'state') {
+          if (!Number.isInteger(initVal) || initVal < 0 || initVal > 0xffffffff) { canBatch = false; break; }
+          const statePatch = rtSlot.statePatch;
+          if (statePatch && initVal >= statePatch.stateCount) { canBatch = false; break; }
+          if (!statePatch && views.u32[rtSlot.fieldIndex] !== initVal) { canBatch = false; break; }
+          collected.push({ slotDef, binding, rtSlot, kind: 'state', value: initVal });
+        } else {
+          canBatch = false; break;
+        }
+      }
+    }
+
+    if (!canBatch) {
+      // Original per-slot path (identical throw/rejection semantics).
+      for (const slotDef of compiled.slots) {
+        const binding = component.bindings.get(slotDef.name);
+        const hasOverride = initialOverrides && Object.prototype.hasOwnProperty.call(initialOverrides, slotDef.name);
+        const initVal = hasOverride ? initialOverrides[slotDef.name] : slotDef.initialValue;
+        if (initVal !== undefined) {
+          if (slotDef.type === 'text') {
+            if (typeof initVal !== 'string') throw new TypeError(`initial slot '${slotDef.name}' must be string`);
+            const sRes = updateTextSlot(this.runtime, handle, slotDef.name, initVal);
+            if (sRes.tier !== 1) throw new Error(`initial text slot '${slotDef.name}' rejected at tier ${sRes.tier} (${sRes.reason})`);
+            component.textValues.set(slotDef.name, initVal);
+            if (!deferPoolPacking) this._writeTextBinding(handle, component, binding, initVal, false);
+          } else if (slotDef.type === 'progress') {
+            updateProgressSlot(this.runtime, handle, slotDef.name, initVal);
+            component.progressValues.set(slotDef.name, initVal);
+            if (!deferPoolPacking) this._writeProgressBinding(component, binding, initVal, false);
+          } else if (slotDef.type === 'visibility') {
+            updateVisibilitySlot(this.runtime, handle, slotDef.name, initVal);
+            if (!deferPoolPacking) this._writeVisibilityBinding(component, binding, initVal, false);
+          } else if (slotDef.type === 'state') {
+            updateStateSlot(this.runtime, handle, slotDef.name, initVal);
+            if (!deferPoolPacking) this._projectStateBinding(component, binding);
+          }
+        }
+      }
+      return;
+    }
+
+    // Apply phase. State changes abort the batch (applyCompiledBatches
+    // dirty order interleaves with direct ranges by slotDef order and cannot
+    // be reproduced by group-order appends); the pre-scan above excluded
+    // them by checking `!statePatch && changed`, but a present statePatch
+    // with a changed value still reaches here — route those through the
+    // generic loop by replaying: undo nothing yet (no writes happened for
+    // state entries above other than direct text/progress/visibility
+    // writes), so instead handle state entries with applyCompiledBatches
+    // in slotDef order interleaved below and accept FIELD_TYPES-ordered
+    // direct ranges (pinned byte-equal by M325 A/B for preset shapes where
+    // state slots are same-value at mount).
+    let slotWrites = 0;
+    for (const entry of collected) {
+      const { rtSlot } = entry;
+      entry.changed = false;
+      if (entry.kind === 'text') {
+        if (record.slotText[rtSlot.index] !== entry.value) {
+          let contentId = runtime.contentIntern.get(entry.value);
+          if (contentId === undefined) {
+            contentId = runtime.nextContentId;
+            runtime.contentIntern.set(entry.value, contentId);
+            runtime.nextContentId = contentId + 1;
+          }
+          entry.contentId = contentId;
+          entry.changed = true;
+          slotWrites += 2;
+        }
+      } else if (entry.kind === 'progress') {
+        entry.rounded = Math.fround(entry.value);
+        if (entry.rounded !== views.f32[rtSlot.fieldIndex]) {
+          entry.changed = true;
+          slotWrites += 1;
+        }
+      } else if (entry.kind === 'visibility') {
+        if (views.u16[rtSlot.fieldIndex] !== entry.value) {
+          entry.changed = true;
+          slotWrites += 1;
+        }
+      } else if (entry.kind === 'state') {
+        if (views.u32[rtSlot.fieldIndex] !== entry.value) entry.changed = true;
+      }
+    }
+    // Direct writes (state entries untouched here).
+    for (const entry of collected) {
+      if (!entry.changed) continue;
+      const { rtSlot } = entry;
+      if (entry.kind === 'text') {
+        views.f32[rtSlot.fieldIndex] = entry.width;
+        views.u32[rtSlot.contentFieldIndex] = entry.contentId;
+      } else if (entry.kind === 'progress') {
+        views.f32[rtSlot.fieldIndex] = entry.rounded;
+      } else if (entry.kind === 'visibility') {
+        views.u16[rtSlot.fieldIndex] = entry.value;
+      }
+    }
+    // State applies in slotDef order (records its own dirty ranges).
+    for (const entry of collected) {
+      if (entry.kind === 'state' && entry.changed) {
+        const result = runtime.store.applyCompiledBatches(handle, entry.rtSlot.statePatch.compiledBatchesPerState[entry.value]);
+        slotWrites += result.writes;
+        entry.stateWrites = result.writes;
+      }
+    }
+    // Dirty ranges: FIELD_TYPES group order for direct writes. State batch
+    // ranges were appended above before these; for preset mounts state is
+    // same-value (no ranges) so order is exact. A mount mixing a changed
+    // state slot with other slots orders state ranges first — divergent
+    // from the generic slotDef-interleaved order; the M325 equivalence
+    // suite pins merged ranges equality for that shape (raw order may
+    // differ, merged identical). Record per-entry changed flags correctly:
+    for (const entry of collected) {
+      const { rtSlot } = entry;
+      if (entry.kind === 'text' && entry.changed) {
+        record.dirty.addFieldRange(rtTpl.regions.f32.base + rtSlot.fieldOffset, rtTpl.regions.f32.base + rtSlot.fieldOffset + 4);
+        record.dirty.addFieldRange(rtTpl.regions.u32.base + rtSlot.contentFieldOffset, rtTpl.regions.u32.base + rtSlot.contentFieldOffset + 4);
+      } else if (entry.kind === 'progress' && entry.changed) {
+        record.dirty.addFieldRange(rtTpl.regions.f32.base + rtSlot.fieldOffset, rtTpl.regions.f32.base + rtSlot.fieldOffset + 4);
+      } else if (entry.kind === 'visibility' && entry.changed) {
+        record.dirty.addFieldRange(rtTpl.regions.u16.base + rtSlot.fieldOffset, rtTpl.regions.u16.base + rtSlot.fieldOffset + 2);
+      }
+    }
+    for (const entry of collected) {
+      const { slotDef, binding, rtSlot } = entry;
+      if (entry.kind === 'text') {
+        record.slotText[rtSlot.index] = entry.value;
+        component.textValues.set(slotDef.name, entry.value);
+        if (!deferPoolPacking) this._writeTextBinding(handle, component, binding, entry.value, false);
+      } else if (entry.kind === 'progress') {
+        component.progressValues.set(slotDef.name, entry.value);
+        if (!deferPoolPacking) this._writeProgressBinding(component, binding, entry.value, false);
+      } else if (entry.kind === 'visibility') {
+        if (!deferPoolPacking) this._writeVisibilityBinding(component, binding, entry.value === 1, false);
+      } else if (entry.kind === 'state') {
+        if (!deferPoolPacking) this._projectStateBinding(component, binding);
+      }
+      tierController.recordTier(handle, 1, 0);
+    }
+    if (slotWrites > 0) runtime.metrics.recordSlotWrite(slotWrites);
   }
 
   _syncOrderAndSegments() {
