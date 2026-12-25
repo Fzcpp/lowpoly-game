@@ -151,7 +151,17 @@ function makeKernLookupPositional(kerningResolver, kerningTableRaw, specAdvances
   // Fallback only when the ref was supplied as spec.advancesRef itself
   // (legacy makeKernLookup semantics): the cache/advanceTable/glyphAdvances
   // aliases resolve advances but never enabled the getKerning fallback.
-  if (specAdvancesRef != null && typeof specAdvancesRef === 'object' && specAdvancesRef.hasKerning && typeof specAdvancesRef.getKerning === 'function') {
+  // Guard the accessor reads too: a hostile hasKerning/getKerning getter
+  // must degrade to "no kern fallback", never escape penRun.
+  let kernFallbackOk = false;
+  try {
+    kernFallbackOk = specAdvancesRef != null && typeof specAdvancesRef === 'object'
+      && Boolean(specAdvancesRef.hasKerning)
+      && typeof specAdvancesRef.getKerning === 'function';
+  } catch {
+    kernFallbackOk = false;
+  }
+  if (kernFallbackOk) {
     return (left, right, fk) => {
       try {
         return specAdvancesRef.getKerning(fk !== undefined ? fk : fontKeyId, left, right);
@@ -601,9 +611,37 @@ function typedRangesOverlap(a, b) {
 
 function penSharesOutBuffers(penObj, outObj) {
   if (!penObj || !outObj) return false;
-  return typedRangesOverlap(penObj.codePoints, outObj.codePoints)
-    || typedRangesOverlap(penObj.x, outObj.x)
-    || typedRangesOverlap(penObj.widths, outObj.widths);
+  // Compare every previous-pen field against every out field: cross-field
+  // sharing (e.g. previousPen.x over out.widths) corrupts the diff just as
+  // same-field sharing does, because penRunCore overwrites all three out
+  // buffers through shared scratch roles during the run.
+  const prevFields = [penObj.codePoints, penObj.x, penObj.widths];
+  const outFields = [outObj.codePoints, outObj.x, outObj.widths];
+  for (let p = 0; p < prevFields.length; p += 1) {
+    for (let o = 0; o < outFields.length; o += 1) {
+      if (typedRangesOverlap(prevFields[p], outFields[o])) return true;
+    }
+  }
+  return false;
+}
+
+function penSharesOutBuffersSafe(penObj, outObj) {
+  try {
+    return penSharesOutBuffers(penObj, outObj);
+  } catch {
+    // A hostile previous-pen getter must not abort measurement: treat the
+    // buffers as shared so the snapshot fallback below runs (and itself
+    // degrades to the live pen if snapshotting throws).
+    return true;
+  }
+}
+
+function trySnapshotPen(pen) {
+  try {
+    return snapshotPen(pen);
+  } catch {
+    return null;
+  }
 }
 
 function snapshotPen(pen) {
@@ -875,8 +913,8 @@ export function measureSlotText(slotSpec, text, deps = {}) {
 
   const previousPenEarly = slot.previousPen ?? slot.prevPen ?? d.previousPen ?? d.prevPen;
   const outBufEarly = slot.out ?? d.out;
-  const prevSnapshot = previousPenEarly && outBufEarly && penSharesOutBuffers(previousPenEarly, outBufEarly)
-    ? snapshotPen(previousPenEarly)
+  const prevSnapshot = previousPenEarly && outBufEarly && penSharesOutBuffersSafe(previousPenEarly, outBufEarly)
+    ? trySnapshotPen(previousPenEarly)
     : null;
 
   const pen = penRunCore(

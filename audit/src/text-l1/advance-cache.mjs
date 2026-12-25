@@ -390,22 +390,26 @@ export function readGlyphAdvanceFromSource(source, fontKeyId, codePoint, prevCod
   }
 
   if (source instanceof Map || (typeof source.get === 'function' && typeof source.has === 'function')) {
-    if (fontKeyId !== undefined && fontKeyId !== null && source.has(fontKeyId)) {
-      const inner = source.get(fontKeyId);
-      if (inner != null && typeof inner !== 'number' && typeof inner !== 'string') {
-        const nested = readInnerAdvance(inner, fontKeyId, codePoint);
-        if (nested !== undefined) return nested;
+    try {
+      if (fontKeyId !== undefined && fontKeyId !== null && source.has(fontKeyId)) {
+        const inner = source.get(fontKeyId);
+        if (inner != null && typeof inner !== 'number' && typeof inner !== 'string') {
+          const nested = readInnerAdvance(inner, fontKeyId, codePoint);
+          if (nested !== undefined) return nested;
+        }
       }
+      const direct = numericOrUndefined(source.get(codePoint));
+      if (direct !== undefined) return direct;
+      const ch = String.fromCodePoint(codePoint);
+      const byCh = numericOrUndefined(source.get(ch));
+      if (byCh !== undefined) return byCh;
+      if (fontKeyId !== undefined && fontKeyId !== null) {
+        return numericOrUndefined(source.get(String(fontKeyId) + '\0' + codePoint));
+      }
+      return undefined;
+    } catch {
+      return undefined;
     }
-    const direct = numericOrUndefined(source.get(codePoint));
-    if (direct !== undefined) return direct;
-    const ch = String.fromCodePoint(codePoint);
-    const byCh = numericOrUndefined(source.get(ch));
-    if (byCh !== undefined) return byCh;
-    if (fontKeyId !== undefined && fontKeyId !== null) {
-      return numericOrUndefined(source.get(String(fontKeyId) + '\0' + codePoint));
-    }
-    return undefined;
   }
 
   if (ArrayBuffer.isView(source) || Array.isArray(source)) {
@@ -413,30 +417,34 @@ export function readGlyphAdvanceFromSource(source, fontKeyId, codePoint, prevCod
   }
 
   if (typeof source === 'object') {
-    if (source.tables || source.byFont || source.advancesByFont) {
-      const outer = source.tables || source.byFont || source.advancesByFont;
-      const sub = outer[fontKeyId] !== undefined ? outer[fontKeyId] : outer[String(fontKeyId)];
-      if (sub !== undefined) {
-        const v = readGlyphAdvanceFromSource(sub, fontKeyId, codePoint, prevCodePoint, argKindOrOptions);
+    try {
+      if (source.tables || source.byFont || source.advancesByFont) {
+        const outer = source.tables || source.byFont || source.advancesByFont;
+        const sub = outer[fontKeyId] !== undefined ? outer[fontKeyId] : outer[String(fontKeyId)];
+        if (sub !== undefined) {
+          const v = readGlyphAdvanceFromSource(sub, fontKeyId, codePoint, prevCodePoint, argKindOrOptions);
+          if (v !== undefined) return v;
+        }
+      }
+      if ((source.codePoints || source.cps) && (source.advances || source.widths)) {
+        return binarySearchAdvances(source, codePoint);
+      }
+      if (fontKeyId !== undefined && fontKeyId !== null) {
+        const nested = source[fontKeyId];
+        if (nested != null && typeof nested === 'object') {
+          const v = readGlyphAdvanceFromSource(nested, fontKeyId, codePoint, prevCodePoint, argKindOrOptions);
+          if (v !== undefined) return v;
+        }
+      }
+      const byCp = source[codePoint];
+      if (byCp !== undefined) {
+        const v = numericOrUndefined(byCp);
         if (v !== undefined) return v;
       }
+      return numericOrUndefined(source[String.fromCodePoint(codePoint)]);
+    } catch {
+      return undefined;
     }
-    if ((source.codePoints || source.cps) && (source.advances || source.widths)) {
-      return binarySearchAdvances(source, codePoint);
-    }
-    if (fontKeyId !== undefined && fontKeyId !== null) {
-      const nested = source[fontKeyId];
-      if (nested != null && typeof nested === 'object') {
-        const v = readGlyphAdvanceFromSource(nested, fontKeyId, codePoint, prevCodePoint, argKindOrOptions);
-        if (v !== undefined) return v;
-      }
-    }
-    const byCp = source[codePoint];
-    if (byCp !== undefined) {
-      const v = numericOrUndefined(byCp);
-      if (v !== undefined) return v;
-    }
-    return numericOrUndefined(source[String.fromCodePoint(codePoint)]);
   }
   return undefined;
 }
@@ -776,6 +784,13 @@ export class AdvanceCache {
   preloadCharAdvances(fontKeyId, entries) {
     if (entries == null) return 0;
     let count = 0;
+    const toNumber = (value) => {
+      try {
+        return Number(value);
+      } catch {
+        return NaN;
+      }
+    };
     const trySet = (cp, adv) => {
       if (cp < 0 || typeof adv !== 'number' || !Number.isFinite(adv)) return;
       try {
@@ -783,20 +798,29 @@ export class AdvanceCache {
       } catch {
       }
     };
-    if (typeof entries.forEach === 'function' && typeof entries.get === 'function') {
-      for (const [k, v] of entries) {
-        trySet(normalizeCodePoint(k), Number(v));
+    const tryItem = (item) => {
+      try {
+        if (Array.isArray(item)) {
+          trySet(normalizeCodePoint(item[0]), toNumber(item[1]));
+        } else if (item && typeof item === 'object') {
+          const cp = normalizeCodePoint(item.codePoint !== undefined ? item.codePoint : item.ch);
+          const adv = toNumber(item.advance !== undefined ? item.advance : item.width);
+          trySet(cp, adv);
+        }
+      } catch {
       }
-      return count;
-    }
-    for (const item of entries) {
-      if (Array.isArray(item)) {
-        trySet(normalizeCodePoint(item[0]), Number(item[1]));
-      } else if (item && typeof item === 'object') {
-        const cp = normalizeCodePoint(item.codePoint !== undefined ? item.codePoint : item.ch);
-        const adv = Number(item.advance !== undefined ? item.advance : item.width);
-        trySet(cp, adv);
+    };
+    try {
+      if (typeof entries.forEach === 'function' && typeof entries.get === 'function') {
+        for (const [k, v] of entries) {
+          trySet(normalizeCodePoint(k), toNumber(v));
+        }
+        return count;
       }
+      for (const item of entries) tryItem(item);
+    } catch {
+      // A hostile iterator must not abort preloading: entries already
+      // loaded stay loaded and the count so far is returned.
     }
     return count;
   }
