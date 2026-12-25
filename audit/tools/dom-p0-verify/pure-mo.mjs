@@ -1,12 +1,21 @@
 // Pure-JS MutationObserver model for the pure-js-bridge-core host.
 // Watches primitive mutations on pure-JS host nodes (`_children` array edits, `attrs`
-// property writes, `_classes` Set add/delete, `_text` data changes) on nodes that are
-// currently inside the observation root subtree. Queues records into a microtask queue
-// and flushes them as ONE batch per microtask checkpoint — matching Chrome's behavior
-// for:
+// property writes, `_classes` Set add/delete, `_id` stores, `_text` data changes) on
+// nodes that are currently inside the observation root subtree. Queues records into a
+// microtask queue and flushes them as ONE batch per microtask checkpoint — matching
+// Chrome's behavior for:
 //   - same-value setAttribute -> queues an attributes record
 //   - removeAttribute on absent attribute -> queues NO record
 //   - multiple mutations in one synchronous turn -> ONE callback batch
+// Host `id` is stored in the `_id` field (docs/05 §5.2.2), never in `attrs`; the
+// accessor installed by wrapId emits the equivalent `id` attributes record:
+//   - first write _id '' -> 'x'         : oldValue null (attribute absent)
+//   - write _id 'x' -> 'y'              : oldValue 'x'
+//   - remove _id 'x' -> '' (both set '' and removeAttributeGuarded clear it)
+//                                         : oldValue 'x'
+//   - same-value _id write 'x' -> 'x'   : queues a record (Chrome setAttribute
+//                                         semantics; value-guards still
+//                                         short-circuits layout/dirty)
 
 export function createPureMutationObserver(ctx) {
   const state = {
@@ -33,6 +42,21 @@ export function createPureMutationObserver(ctx) {
     return st;
   }
 
+  // Same-value attribute writes: value-guards short-circuits layout/dirty for
+  // unchanged values (docs/05 §6.3.2), but Chrome still queues a W3C
+  // MutationObserver attributes record for an explicit setAttribute /
+  // applyAttributeDiff / dataset same-value write. The harness backend calls
+  // this BEFORE delegating to the guard (which then no-ops), so only the
+  // lightweight MO buffer hears about it — engine semantics stay untouched.
+  function queueSameValueAttribute(node, attributeName, oldValue) {
+    notifyAttr(node, String(attributeName), oldValue === undefined ? null : oldValue);
+  }
+
+  function peekClassAttrState(node) {
+    const st = readClassAttrState(node);
+    return { present: st.present, value: st.value };
+  }
+
   function isObserved(node) {
     if (!state.observing || !node) return false;
     let cur = node;
@@ -53,15 +77,18 @@ export function createPureMutationObserver(ctx) {
 
   function notifyAttr(node, key, oldValue) {
     const k = String(key);
-    pushRecord({
+    const rec = {
       type: 'attributes',
       target: node,
       attributeName: k,
-      oldValue: oldValue === undefined ? null : String(oldValue),
       targetPath: pathOf(node),
       addedCount: 0,
       removedCount: 0,
-    });
+    };
+    // Absent-before records carry no oldValue key (Chrome trace omits it);
+    // a JS null sentinel must never be stringified into 'null'.
+    if (oldValue !== undefined && oldValue !== null) rec.oldValue = String(oldValue);
+    pushRecord(rec);
   }
 
   function wrapAttrs(node) {
@@ -185,6 +212,29 @@ export function createPureMutationObserver(ctx) {
     };
   }
 
+  // Host `id` storage: value-guards keeps the id value in `node._id` only
+  // (docs/05 §5.2.2), so the identity attribute is invisible to the attrs Proxy.
+  // Install an accessor over `_id` that mirrors Chrome's id attributes records:
+  // absent is represented by '' (host getAttribute('id') returns null then).
+  function wrapId(node) {
+    if (!node || typeof node !== 'object' || node.__moIdWrapped) return;
+    if (node.nodeType !== 1) return;
+    node.__moIdWrapped = true;
+    let val = node._id === undefined || node._id === null ? '' : String(node._id);
+    Object.defineProperty(node, '_id', {
+      configurable: true,
+      enumerable: true,
+      get() { return val; },
+      set(v) {
+        const next = v === undefined || v === null ? '' : String(v);
+        const prev = val;
+        val = next;
+        if (prev === '' && next === '') return;
+        notifyAttr(node, 'id', prev === '' ? null : prev);
+      },
+    });
+  }
+
   function wrapText(node) {
     if (node.__moTextWrapped || node.nodeType !== 3) return;
     node.__moTextWrapped = true;
@@ -217,6 +267,7 @@ export function createPureMutationObserver(ctx) {
     wrapAttrs(node);
     wrapClasses(node);
     wrapChildren(node);
+    wrapId(node);
     wrapText(node);
     const kids = Array.isArray(node._children) ? node._children : [];
     for (const c of kids) ensureNodeObserved(c);
@@ -252,6 +303,35 @@ export function createPureMutationObserver(ctx) {
   function disconnect() {
     state.observing = false;
     state.queue.length = 0;
+  }
+
+  function queueIndex() { return state.queue.length; }
+
+  // Order pending attributes records in the queue tail (from `fromIndex`)
+  // by the given attribute-name order. Only records whose attributeName is
+  // listed are repositioned (stable among equal keys); unlisted records
+  // (childList / characterData / other attributes) keep exact positions.
+  // Used by the harness after applyAttributeDiff, whose guard writes changed
+  // keys in union order during the run while same-value records are queued
+  // afterwards; Chrome emits the whole batch in target-key order.
+  function reorderPendingAttributes(fromIndex, orderedKeys) {
+    if (!Array.isArray(orderedKeys) || orderedKeys.length === 0) return;
+    const start = Math.max(0, Math.min(fromIndex, state.queue.length));
+    const rank = new Map(orderedKeys.map((k, i) => [String(k), i]));
+    const listed = [];
+    for (let i = start; i < state.queue.length; i += 1) {
+      const rec = state.queue[i];
+      if (rec.type === 'attributes' && rank.has(rec.attributeName)) listed.push({ rec, idx: i });
+    }
+    const slots = listed.map((e) => e.idx);
+    listed.sort((a, b) => {
+      const ra = rank.get(a.rec.attributeName);
+      const rb = rank.get(b.rec.attributeName);
+      return ra !== rb ? ra - rb : a.idx - b.idx;
+    });
+    for (let j = 0; j < listed.length; j += 1) {
+      state.queue[slots[j]] = listed[j].rec;
+    }
   }
 
   const batchDepthByNode = new WeakMap();
@@ -295,5 +375,5 @@ export function createPureMutationObserver(ctx) {
       }
     }
   }
-  return { attachTo, ensureNodeObserved, flush, disconnect, runClassBatch, get pending() { return state.queue.length; } };
+  return { attachTo, ensureNodeObserved, flush, disconnect, runClassBatch, queueSameValueAttribute, peekClassAttrState, reorderPendingAttributes, queueIndex, get pending() { return state.queue.length; } };
 }

@@ -295,8 +295,22 @@ export function createBridgeBackend(armMode, deps = {}) {
 
     setAttribute(ctx, el, name, value) {
       ctxCurrent = ctx;
-      if (String(name).toLowerCase() === 'class') return runClassBatchOn(el, () => setAttributeGuarded(el, name, value, getVgCtx(ctx, el)), { type: 'set', value: String(value) });
-      return setAttributeGuarded(el, name, value, getVgCtx(ctx, el));
+      const key = String(name).toLowerCase();
+      const strValue = String(value);
+      // Same-value MO fidelity (docs/05 §6.3.2 decoupling): value-guards
+      // short-circuits layout/dirty for unchanged values, but Chrome still
+      // queues a W3C MutationObserver attributes record. Capture the
+      // pre-write attribute state so the pure-mo buffer can queue the
+      // record after the guard's no-op; engine semantics stay untouched.
+      const preMo = (!useDom && ctx.pureMo && el) ? peekSameValueMoState(ctx, el, key) : null;
+      if (key === 'class') {
+        const res = runClassBatchOn(el, () => setAttributeGuarded(el, name, value, getVgCtx(ctx, el)), { type: 'set', value: String(value) });
+        if (preMo && !useDom && res && res.changed === false && preMo.present) ctx.pureMo.queueSameValueAttribute(el, 'class', preMo.value);
+        return res;
+      }
+      const res = setAttributeGuarded(el, name, value, getVgCtx(ctx, el));
+      if (preMo && res && res.changed === false && preMo.present) ctx.pureMo.queueSameValueAttribute(el, key, preMo.value);
+      return res;
     },
     removeAttribute(ctx, el, name) {
       ctxCurrent = ctx;
@@ -345,8 +359,13 @@ export function createBridgeBackend(armMode, deps = {}) {
     datasetSet(ctx, el, key, value) {
       // Always exercise bridge `createDataset` Proxy traps (get/set/delete/has/ownKeys).
       // On DOM storage adapter, `node` is our wrapper — its `attrs` writes real DOM attributes.
+      const strValue = String(value);
+      const attrName = 'data-' + String(key).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+      const preMo = (!useDom && ctx.pureMo && el) ? peekSameValueMoState(ctx, el, attrName) : null;
       const ds = createDataset(el, getVgCtx(ctx, el));
-      ds[key] = String(value);
+      ds[key] = strValue;
+      // Dataset same-value write: guard short-circuits, Chrome queues MO record.
+      if (preMo && preMo.present && preMo.value === strValue) ctx.pureMo.queueSameValueAttribute(el, attrName, preMo.value);
     },
     datasetDelete(ctx, el, key) {
       const ds = createDataset(el, getVgCtx(ctx, el));
@@ -385,7 +404,31 @@ export function createBridgeBackend(armMode, deps = {}) {
       // Whatever the bridge throws (or does not throw / partially applies) is measured as-is.
       const guard = createGuardedClassList(el, getVgCtx(ctx, el));
       ctxCurrent = ctx;
+      // Chrome DOMTokenList no-op writes (add existing token, toggle with
+      // force matching current state, replace same token) still queue one
+      // attributes record per call. Capture pre-call class state; when the
+      // guard reports no change (result changed === false, or toggle returns
+      // the unchanged presence boolean without an applyClassChange), queue a
+      // single same-value record into the pure-mo buffer. runClassBatch has
+      // already finalized its (empty) queue slice by then.
+      const preMo = (!useDom && ctx.pureMo && el) ? peekSameValueMoState(ctx, el, 'class') : null;
+      const preTokens = (!useDom && el && el._classes) ? Array.from(el._classes) : null;
       const result = runClassBatchOn(el, () => guard[method](...args));
+      if (preMo && preMo.present && method !== 'contains' && method !== 'item' && method !== 'toString') {
+        const afterTokens = el && el._classes ? Array.from(el._classes) : [];
+        const tokensUnchanged = preTokens && preTokens.length === afterTokens.length && preTokens.every((t, i) => t === afterTokens[i]);
+        // DOMTokenList.update steps queue a mutation record only when the
+        // token set actually changes OR when the call routes through
+        // setAttribute (add/remove always serialize; toggle/replace with an
+        // unchanged token list do NOT queue — Chromium 140 oracle cl-007 /
+        // cl-013). add/remove unchanged results arrive as changed===false
+        // objects; toggle unchanged returns a boolean presence flag.
+        const guardNoop = (method === 'add' || method === 'remove')
+          ? (result && typeof result === 'object' && 'changed' in result && result.changed === false)
+          : (method === 'replace' && result === true && tokensUnchanged && preTokens && args[0] === args[1]);
+        if (guardNoop) ctx.pureMo.queueSameValueAttribute(el, 'class', preMo.value);
+        void tokensUnchanged;
+      }
       if (result && typeof result === 'object' && 'changed' in result) return undefined;
       return result;
     },
@@ -600,7 +643,34 @@ export function createBridgeBackend(armMode, deps = {}) {
     applyAttrDiff(ctx, el, attrs) {
       const prevMap = {};
       for (const k of Object.keys(attrs)) prevMap[k.toLowerCase()] = backend.getAttribute(ctx, el, k);
-      applyAttributeDiff(el, attrs, getVgCtx(ctx, el));
+      const preMoEntries = (!useDom && ctx.pureMo && el)
+        ? Object.keys(attrs).map((k) => ({ key: k.toLowerCase(), state: peekSameValueMoState(ctx, el, k.toLowerCase()) })).filter((e) => e.state && e.state.present)
+        : [];
+      const moQueueStart = (!useDom && ctx.pureMo && typeof ctx.pureMo.queueIndex === 'function') ? ctx.pureMo.queueIndex() : 0;
+      const diffResults = applyAttributeDiff(el, attrs, getVgCtx(ctx, el));
+      // Chrome setAttribute-per-key semantics: an unchanged target value
+      // still queues an attributes record. applyAttributeDiff preserves
+      // target-key order in its results array aligned with normalized keys.
+      if (!useDom && ctx.pureMo && el && Array.isArray(diffResults)) {
+        // The guard writes changed keys in union order during the run; queue
+        // same-value records afterwards in TARGET-key order so the combined
+        // batch matches Chrome's per-key setAttribute order (attr-015 oracle:
+        // data-a, data-b, data-c). Results align via the normalized union.
+        const normKeys = applyAttrDiffNormalizedKeys(el, attrs);
+        const targetOrder = Object.keys(attrs || {}).map((k) => String(k).toLowerCase());
+        for (const key of targetOrder) {
+          const st = peekSameValueMoStateFromPreMap(preMoEntries, key);
+          if (!st) continue;
+          const idx = normKeys.indexOf(key);
+          const r = idx >= 0 ? diffResults[idx] : null;
+          if (r && r.changed === false) ctx.pureMo.queueSameValueAttribute(el, key, st.value);
+        }
+        // Changed keys queued during the guard run in union order; stable-
+        // sort the whole pending tail into target-key order (Chrome order).
+        if (typeof ctx.pureMo.reorderPendingAttributes === 'function') {
+          ctx.pureMo.reorderPendingAttributes(moQueueStart, targetOrder);
+        }
+      }
       // Semantic summary (no non-standard bridge return shape): attribute names whose
       // actual DOM attribute value differed before vs after this call, sorted.
       const changedAttributes = Object.keys(attrs).map((k) => k.toLowerCase()).filter((k) => {
@@ -629,6 +699,48 @@ export function createBridgeBackend(armMode, deps = {}) {
 
   function getVgCtx(ctx, el) {
     return { useNativeDomMethods: false, deferDomEffectsToBridge: true };
+  }
+
+  // Pre-write attribute presence/value for same-value MO queueing. Mirrors
+  // host storage: id lives in `_id` only; class in the pure-mo classAttrState
+  // cache (raw string incl. whitespace/duplicates); others in `attrs`.
+  function peekSameValueMoState(ctx, el, key) {
+    if (!el) return { present: false, value: null };
+    if (key === 'id') {
+      const v = el._id === undefined || el._id === null ? '' : String(el._id);
+      return { present: v !== '', value: v === '' ? null : v };
+    }
+    if (key === 'class') {
+      if (ctx.pureMo && typeof ctx.pureMo.peekClassAttrState === 'function') {
+        const st = ctx.pureMo.peekClassAttrState(el);
+        return { present: !!st.present, value: st.present ? st.value : null };
+      }
+      const toks = el._classes ? Array.from(el._classes) : [];
+      return { present: toks.length > 0, value: toks.length ? toks.join(' ') : null };
+    }
+    const has = el.attrs && Object.prototype.hasOwnProperty.call(el.attrs, key);
+    if (!has) return { present: false, value: null };
+    const v = el.attrs[key];
+    return { present: v !== undefined, value: v === undefined ? null : String(v) };
+  }
+
+  // Mirror of value-guards applyAttributeDiff normalized-key construction:
+  // union of existing attr keys + _id/class markers + target keys, lowercased
+  // via attrKeyFor semantics (HTML lowercase). Order only matters for align-
+  // ing results[] entries with target keys that existed before the diff.
+  function applyAttrDiffNormalizedKeys(el, attrs) {
+    const keys = new Set(Object.keys(el && el.attrs ? el.attrs : {}));
+    if (el && el._id) keys.add('id');
+    if (el && el._classes && el._classes.size) keys.add('class');
+    for (const k of Object.keys(attrs || {})) keys.add(k);
+    const normalized = new Map();
+    for (const k of keys) normalized.set(String(k).toLowerCase(), k);
+    return Array.from(normalized.keys());
+  }
+
+  function peekSameValueMoStateFromPreMap(preMoEntries, key) {
+    for (const e of preMoEntries) if (e.key === key) return e.state;
+    return null;
   }
 
   function makeFreshBridgeNode(ctx, spec) {

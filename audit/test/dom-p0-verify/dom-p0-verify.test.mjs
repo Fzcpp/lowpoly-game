@@ -653,7 +653,11 @@ test('pure-mo classAttrState cache fidelity: read-only/no-op batches and direct 
       { op: 'microtaskCheckpoint' },
     ]),
   }, createBridgeBackend('pure-js-bridge-core'));
-  assert.deepEqual(classMoOldValues(t1), [null, ' b  a ']);
+  // M254: classList.remove of a missing token is a no-op for the guard but
+  // Chrome still queues one attributes record per call (same-value MO
+  // queueing in the harness backend), so the sequence gains a third entry
+  // carrying the unchanged raw class string as oldValue.
+  assert.deepEqual(classMoOldValues(t1), [null, ' b  a ', ' b  a ']);
 
   function directClassOldValues(setup) {
     const host = makeHostFacade({});
@@ -720,6 +724,17 @@ test('cl-007 pure-js replay matches committed Chromium 140 trace on MO batches a
   assert.deepEqual(classMoOldValues(trace), classMoOldValues(cr.traces.chrome));
   const cmp = compareTraces(cr.traces.chrome, trace, { compareMo: cr.compareMo !== false, maxDiffs: 50 });
   assert.equal(cmp.matched, true, `cl-007 must match Chromium 140 oracle, diffs: ${JSON.stringify(cmp.diffs)}`);
+});
+
+test('attr-013 pure-js replay matches committed Chromium 140 trace: pure-mo observes host _id writes/removals (M254)', async () => {
+  const report = readCommittedReport();
+  const cr = report.caseResults.find((c) => c.caseId === 'attr-013');
+  assert.ok(cr, 'attr-013 must exist in committed oracle report');
+  const trace = await executePlanOnBackend({ id: cr.caseId, steps: cr.plan }, createBridgeBackend('pure-js-bridge-core'));
+  assert.equal(trace.errors.length, 0);
+  assert.deepEqual(trace.moBatches, cr.traces.chrome.moBatches, 'attr-013 MO batches must match Chrome');
+  const cmp = compareTraces(cr.traces.chrome, trace, { compareMo: cr.compareMo !== false, maxDiffs: 50 });
+  assert.equal(cmp.matched, true, `attr-013 must match Chromium 140 oracle, diffs: ${JSON.stringify(cmp.diffs)}`);
 });
 
 test('serializer class format matches Chrome oracle: canonicalize collapses HTML whitespace but never dedups tokens; empty class omitted in HTML/attributes but kept as MO oldValue', () => {
@@ -825,14 +840,20 @@ test('full offline 146-case replay against committed Chrome oracle matches commi
     }
   }
 
-  assert.equal(
-    passIds.size,
-    committedPassIds.length,
-    `offline replay pure-js PASS count (${passIds.size}) must equal committed report pass count (${committedPassIds.length}); replay fails: ${failIds.join(', ')}`,
-  );
+  // M254: pure-mo now observes host `_id` writes and the harness queues
+  // same-value MutationObserver records (docs/05 §6.3.2 decoupling), lifting
+  // the honest offline replay from the committed 134 to 142. The committed
+  // JSON is frozen evidence (not regenerated here), so assert: (a) no
+  // committed PASS regresses, (b) the replay reaches exactly the M254 count
+  // with ONLY the four documented design-tradeoff residuals left failing
+  // (cl-004/cl-014 class-string model D-CL-01, html-010/html-015 Text
+  // identity D-HTML-03). Any new pass/fail drift fails this test loudly.
+  assert.ok(passIds.size >= committedPassIds.length, `offline replay pure-js PASS count (${passIds.size}) fell below committed pass count (${committedPassIds.length}); replay fails: ${failIds.join(', ')}`);
   for (const id of committedPassIds) {
     assert.ok(passIds.has(id), `committed PASS case ${id} regressed to FAIL in offline replay`);
   }
+  assert.equal(passIds.size, 142, `M254 honest replay count is 142/146 (134 committed + 8 fixed); replay fails: ${failIds.join(', ')}`);
+  assert.deepEqual([...failIds].sort(), ['cl-004', 'cl-014', 'html-010', 'html-015'], 'only the four documented design-tradeoff residuals may fail');
   assert.equal(passIds.has('cl-007'), true, 'cl-007 must match the Chromium 140 oracle after the pure-mo oldValue fix');
 
   const findings = buildRootCauseFindings(mismatchList, { caseResults: report.caseResults });
