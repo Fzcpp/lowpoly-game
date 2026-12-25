@@ -671,6 +671,24 @@ function writeFirstLineText(w, firstLine) {
 // legacy path untouched, otherwise the sniff's reads change getter read
 // order/count relative to legacy normalizeTextBundle (which
 // textBundleContentKey's read sequence is pinned against).
+//
+// M327 R2 (review P2-1): one descriptor probe per advances element costs far
+// more than a plain read, so the descriptor pass only pays off on tiny
+// bundles (empty inline and <=4 advances at parity or better; >=6 advances,
+// multi-entry bundles whose advances total >=8, or firstLine-bearing entries
+// slower than legacy in interleaved same-host measurements). normalizeTextBundle
+// therefore gates the fast path on a tiny-bundle budget (at most 2 inline
+// entries and at most 6 advances elements in total, firstLine included),
+// probed with descriptors only (inline/entry/advances/firstLine descriptors
+// plus array lengths, never values), so the gate itself stays getter-read-free
+// and costs a few hundred ns at most. Over-budget bundles take the legacy
+// path, which is already getter-order-correct. Admission is only an
+// optimization hint: the full sniff re-validates every field, so anything the
+// gate miscounts (element entries carrying advances, first_line aliases,
+// non-plain entries) still resolves correctly via sniff-reject -> legacy.
+// isAlreadyNormalizedBundleForMount keeps its size-independent semantics.
+const SNIFF_MAX_ADVANCE_ELEMENTS = 6;
+const SNIFF_MAX_INLINE_ENTRIES = 2;
 const SNIFF_ACCESSOR = Symbol('sniffAccessor');
 const SNIFF_INVALID = Symbol('sniffInvalid');
 
@@ -902,6 +920,66 @@ export function isAlreadyNormalizedBundleForMount(input) {
   return sniffCanonicalBundle(input) !== null;
 }
 
+// M327 R2 size gate for the normalizeTextBundle fast path: returns true only
+// when the bundle is provably tiny — at most SNIFF_MAX_INLINE_ENTRIES inline
+// entries and at most SNIFF_MAX_ADVANCE_ELEMENTS advances elements in total
+// (text entries plus their firstLine, when present). Probing uses descriptor
+// values and array lengths only — no property values are read through getters,
+// so accessor-backed inputs cost zero getter reads here as well, and anything
+// not provably tiny (missing/accessor fields, non-array inline/advances)
+// returns false and takes the legacy path untouched. The gate is purely an
+// optimization hint: the full sniff re-validates every field of an admitted
+// bundle, and element entries simply contribute their advances/firstLine
+// descriptors when present (the sniff then builds the element shape), so a
+// gate/sniff disagreement only ever costs a legacy fallback, never a wrong
+// result.
+// Cost discipline (R2 measurement): the gate must stay a few hundred ns, so
+// it probes only inline/entry/advances/firstLine descriptors — no 'kind'
+// probe — and early-outs on entry count before touching any entry.
+function sniffBundleWithinAdvanceBudget(input) {
+  // Precondition: normalizeTextBundle already verified input is a plain
+  // object before calling, so the gate does not repeat that check.
+  const inlineDesc = Object.getOwnPropertyDescriptor(input, 'inline');
+  if (inlineDesc === undefined || !('value' in inlineDesc)) return false;
+  const inline = inlineDesc.value;
+  if (inline === null) return true;
+  if (!Array.isArray(inline)) return false;
+  if (inline.length > SNIFF_MAX_INLINE_ENTRIES) return false;
+  let total = 0;
+  for (let i = 0; i < inline.length; i += 1) {
+    const entryDesc = Object.getOwnPropertyDescriptor(inline, i);
+    if (entryDesc === undefined || !('value' in entryDesc)) return false;
+    const entry = entryDesc.value;
+    if (!isPlainObject(entry)) return false;
+    const advances = sniffOwnDataField(entry, 'advances');
+    if (advances === SNIFF_ACCESSOR || advances === undefined) return false;
+    if (advances !== null) {
+      if (!Array.isArray(advances)) return false;
+      total += advances.length;
+      if (total > SNIFF_MAX_ADVANCE_ELEMENTS) return false;
+    }
+    if (contentKeyHasOwn.call(entry, 'firstLine')) {
+      const firstLine = sniffOwnDataField(entry, 'firstLine');
+      if (firstLine === SNIFF_ACCESSOR) return false;
+      if (firstLine !== null && firstLine !== undefined) {
+        if (!isPlainObject(firstLine)) return false;
+        const firstAdvances = sniffOwnDataField(firstLine, 'advances');
+        if (firstAdvances === SNIFF_ACCESSOR || firstAdvances === undefined) return false;
+        if (firstAdvances !== null) {
+          if (!Array.isArray(firstAdvances)) return false;
+          total += firstAdvances.length;
+          if (total > SNIFF_MAX_ADVANCE_ELEMENTS) return false;
+        }
+      }
+    } else if (contentKeyHasOwn.call(entry, 'first_line')) {
+      // Legacy normalize reads the first_line alias via pick; any own alias
+      // is left to the legacy path rather than sized here.
+      return false;
+    }
+  }
+  return true;
+}
+
 function normalizeInlineAdvanceOnly(raw, label) {
   if (raw === undefined) return false;
   return assertBoolean(raw, label);
@@ -991,9 +1069,13 @@ export function normalizeTextBundle(input = {}) {
   if (!isPlainObject(input)) fail('INVALID_TYPE', 'textBundle: expected plain object');
   // M320 cold path: already-canonical bundles (the mountIR provider output)
   // are rebuilt into a fresh canonical object in one descriptor pass; anything
-  // else takes the canonical path below.
-  const sniffed = sniffCanonicalBundle(input);
-  if (sniffed !== null) return sniffed;
+  // else takes the canonical path below. M327 R2: the descriptor pass is only
+  // attempted within the small advances budget (see SNIFF_MAX_ADVANCE_ELEMENTS);
+  // larger bundles go straight to the canonical path.
+  if (sniffBundleWithinAdvanceBudget(input)) {
+    const sniffed = sniffCanonicalBundle(input);
+    if (sniffed !== null) return sniffed;
+  }
   const textRaw = pick(input, ['text']);
   const text = textRaw === undefined ? '' : assertString(textRaw, 'textBundle.text');
   const inlineRaw = pick(input, ['inline']);
