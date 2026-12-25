@@ -1620,13 +1620,147 @@ function attachCommonMethods(target, core, boundOpts = {}) {
     fontKeyId: resolverOptions.fontKeyId !== undefined ? resolverOptions.fontKeyId : defaultFontKeyIdRef(),
   });
 
-  target.createAdvanceCache = (cacheOptions = {}) => createAdvanceCache({
-    ...cacheOptions,
-    advanceTable: null,
-    advanceResolver: (fk, cp) => target.resolveBaseAdvance(fk, cp),
-    advanceResolverArg: 'fontKeyId_cp',
-    kerningResolver: target.kerningResolver,
-  });
+  // Same run-level burst guard as FontShaper.createAdvanceCache: the
+  // cache asks for plain per-cp base advances and deduplicates repeats, so
+  // a >=3-component GSUB rule never reaches any resolver probe on a fresh
+  // cache. Wrap resolveBaseAdvance/fillAdvances/advanceOf with the shared
+  // suffix probe (poisonCache/burstSuffixIsUnsupported): a suffix-
+  // completing rule refuses the whole run, and any burst past the window
+  // on a GSUB font fails closed instead of silently metering plain widths.
+  // Fonts without a GSUB table keep the plain cache behaviour (long runs
+  // stay honest). Kern calls end a burst, exactly as kerningResolverPoisoned.
+  target.createAdvanceCache = (cacheOptions = {}) => {
+    const cache = createAdvanceCache({
+      ...cacheOptions,
+      advanceTable: null,
+      advanceResolver: (fk, cp) => target.resolveBaseAdvance(fk, cp),
+      advanceResolverArg: 'fontKeyId_cp',
+      kerningResolver: target.kerningResolver,
+    });
+    const guardedFks = new Map(); // fk -> true if any registered entry behind fk has a GSUB table
+    const cacheFontHasGsub = (fk) => {
+      let hit = guardedFks.get(fk);
+      if (hit !== undefined) return hit;
+      let answer = false;
+      try {
+        const entry = core.lookupByFontKeyId(fk);
+        if (entry && fontHasGsubTable(entry.fontKeyIds[0])) {
+          answer = true;
+        } else {
+          for (const e of core.entries) {
+            if (fontHasGsubTable(e.fontKeyIds[0])) { answer = true; break; }
+          }
+        }
+      } catch {
+        answer = false;
+      }
+      if (guardedFks.size < 1024) guardedFks.set(fk, answer);
+      return answer;
+    };
+    const runGuardByFk = new Map();
+    const clearRunGuard = () => { runGuardByFk.clear(); };
+    burstResetHooks.push(clearRunGuard);
+    const probeStep = (fk, cpRaw) => {
+      const cp = normalizeCodePoint(cpRaw);
+      if (cp < 0 || isCombiningMarkOrVariationSelector(cp)) return true;
+      if (!cacheFontHasGsub(fk)) return true;
+      const prevWin = runGuardByFk.get(fk) || [];
+      if (prevWin.length >= BURST_WINDOW_SIZE) return false;
+      const poisoned = prevWin.length > 0 && burstSuffixIsUnsupported(fk, prevWin, cp);
+      const candidate = prevWin.concat(cp);
+      runGuardByFk.set(fk, candidate.length > BURST_WINDOW_SIZE
+        ? candidate.slice(candidate.length - BURST_WINDOW_SIZE)
+        : candidate);
+      return !poisoned;
+    };
+    const rawResolve = cache.resolveBaseAdvance.bind(cache);
+    cache.resolveBaseAdvance = (fontKeyId, codePoint) => {
+      if (!probeStep(fontKeyId, codePoint)) return undefined;
+      return rawResolve(fontKeyId, codePoint);
+    };
+    cache.getCharAdvance = cache.resolveBaseAdvance;
+    const rawAdvanceOf = cache.advanceOf.bind(cache);
+    cache.advanceOf = (fontKeyId, codePoint, prevCodePoint) => {
+      const hasPrev = prevCodePoint !== undefined && prevCodePoint !== null && prevCodePoint !== -1;
+      if (hasPrev) {
+        const cp = normalizeCodePoint(codePoint);
+        const prev = normalizeCodePoint(prevCodePoint);
+        if (cp >= 0 && prev >= 0 && cacheFontHasGsub(fontKeyId)) {
+          if (isCombiningMarkOrVariationSelector(cp) || isCombiningMarkOrVariationSelector(prev)) return rawResolve(fontKeyId, codePoint);
+          const win = runGuardByFk.get(fontKeyId) || [];
+          const continuous = win.length > 0 && win[win.length - 1] === prev;
+          const baseWin = continuous ? win : [prev];
+          if (baseWin.length >= BURST_WINDOW_SIZE) return undefined;
+          if (burstSuffixIsUnsupported(fontKeyId, baseWin, cp)) {
+            const candidate = baseWin.concat(cp);
+            runGuardByFk.set(fontKeyId, candidate.length > BURST_WINDOW_SIZE
+              ? candidate.slice(candidate.length - BURST_WINDOW_SIZE)
+              : candidate);
+            return undefined;
+          }
+          const candidate = baseWin.concat(cp);
+          runGuardByFk.set(fontKeyId, candidate.length > BURST_WINDOW_SIZE
+            ? candidate.slice(candidate.length - BURST_WINDOW_SIZE)
+            : candidate);
+          // The raw cache advanceOf would re-enter the wrapped
+          // resolveBaseAdvance and double-note this cp; compose the
+          // kerned step from the raw resolve + cache kerning instead.
+          // The kern lookup fires target.kerningResolver, which clears
+          // the run guard (burst boundary); restore this step's window
+          // afterwards so a prev-qualified chain keeps its history.
+          // A pair-only step never completes a >=3 rule by itself: the
+          // window stays unseeded so a following no-prev step cannot
+          // chain it into a phantom triple.
+          const base = rawResolve(fontKeyId, codePoint);
+          if (base === undefined) return undefined;
+          const stepped = continuous ? baseWin.concat(cp) : [];
+          const value = typeof cache.getKerning === 'function' && cache.hasKerning
+            ? base + cache.getKerning(fontKeyId, prev, cp)
+            : base;
+          runGuardByFk.set(fontKeyId, stepped.length > BURST_WINDOW_SIZE
+            ? stepped.slice(stepped.length - BURST_WINDOW_SIZE)
+            : stepped);
+          return value;
+        }
+        return rawAdvanceOf(fontKeyId, codePoint, prevCodePoint);
+      }
+      if (!probeStep(fontKeyId, codePoint)) return undefined;
+      return rawResolve(fontKeyId, codePoint);
+    };
+    const rawFill = cache.fillAdvances.bind(cache);
+    cache.fillAdvances = (fontKeyId, text, out, fillOptions) => {
+      const value = text == null ? '' : String(text);
+      const cps = [];
+      for (let i = 0; i < value.length;) {
+        const cp = value.codePointAt(i);
+        cps.push(cp);
+        i += cp > 0xffff ? 2 : 1;
+      }
+      if (cps.length > 0 && cacheFontHasGsub(fontKeyId)) {
+        const rawMode = Boolean(fillOptions && fillOptions.rawAdvances);
+        if (!rawMode || defaultIncludeKerning) {
+          const window = (runGuardByFk.get(fontKeyId) || []).slice();
+          for (let idx = 0; idx < cps.length; idx += 1) {
+            const cp = cps[idx];
+            if (isCombiningMarkOrVariationSelector(cp)) continue;
+            if (window.length >= BURST_WINDOW_SIZE || burstSuffixIsUnsupported(fontKeyId, window, cp)) return -1;
+            window.push(cp);
+            if (window.length > BURST_WINDOW_SIZE) window.shift();
+          }
+          const snapshot = (runGuardByFk.get(fontKeyId) || []).slice();
+          const result = rawFill(fontKeyId, text, out, fillOptions);
+          runGuardByFk.set(fontKeyId, snapshot.concat(cps.filter((c) => !isCombiningMarkOrVariationSelector(c))).slice(-BURST_WINDOW_SIZE));
+          return result;
+        }
+      }
+      return rawFill(fontKeyId, text, out, fillOptions);
+    };
+    const rawClear = typeof cache.clear === 'function' ? cache.clear.bind(cache) : null;
+    if (rawClear) {
+      cache.clear = () => { clearRunGuard(); return rawClear(); };
+    }
+    return cache;
+  };
 
   // Object view for penRun advancesRef auto-discovery: pen-run.mjs checks `typeof ref === 'object'`
   // before reading `ref.getKerning`, so expose a non-function advancesRef alongside the callable provider.

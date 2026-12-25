@@ -308,11 +308,10 @@ test('R3 P1-2: ffi refuses L1 via toAdvanceResolver(cp_prev) AdvanceCache; fi co
   assert.equal(shaper.checkShaping([102, 102]).code, 0);
   assert.equal(shaper.checkShaping([102, 105]).code, 0);
   const resolver = shaper.toAdvanceResolver({ mode: 'cp_prev' });
-  const cache = createAdvanceCache({
-    advanceResolver: resolver.advanceResolver,
-    advanceResolverArg: 'cp_prev',
-    kerningResolver: resolver.kerningResolver,
-  });
+  // Bound to the bundle's generation source (the supported construction):
+  // the cache re-resolves every cp, so the noted window sees the true run.
+  // An unbound cache on a GSUB font fails closed instead (R4 P1-1).
+  const cache = createAdvanceCache({ ...resolver, advanceResolverArg: 'cp_prev' });
   const pen = penRun({ text: 'ffi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
   assert.equal(pen.tier, 2, `ffi via AdvanceCache(cp_prev) must refuse L1, got tier=${pen.tier} width=${pen.width}`);
   assert.equal(pen.fastPath, false);
@@ -328,4 +327,114 @@ test('R3 P1-2: ffi refuses L1 via toAdvanceResolver(cp_prev) AdvanceCache; fi co
   assert.equal(pen2.reason, 'advance-missing');
   const fi2 = penRun({ text: 'fi', fontKeyId: 0, advancesRef: own, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
   assert.equal(fi2.tier, 1);
+});
+
+// R4 P1-1: the external cp_prev AdvanceCache path must be order-independent.
+// AdvanceCache serves per-cp hits without calling the resolver, so the old
+// fail-closed-on-history no-step rejected 'fi' outright on some orders and
+// let 'ffi' meter as three plain advances on others. The resolver bundle now
+// carries a read-counting generation source: a cache bound to it drops its
+// stores every lookup and re-resolves every cp, so the window accumulates
+// the true run and 'ffi' refuses while 'fi'/'ff' stay tier 1 — at every
+// call order, including a fresh cache whose first run is 'fi'.
+test('R4 P1-1: external cp_prev AdvanceCache is order-independent (fi->ffi, ff->fi->ffi, fresh fi)', async () => {
+  async function externalCache(seq) {
+    const shaper = await loadFontShaper(WASM_BYTES);
+    shaper.openFont(ffiFont(), { fontSizePx: 16 });
+    const resolver = shaper.toAdvanceResolver({ mode: 'cp_prev' });
+    const cache = createAdvanceCache({ ...resolver, advanceResolverArg: 'cp_prev' });
+    const out = {};
+    for (const t of seq) {
+      out[t] = penRun({ text: t, fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+    }
+    return { shaper, cache, out };
+  }
+  {
+    const { out } = await externalCache(['fi', 'ffi']);
+    assert.equal(out.fi.tier, 1, `fresh fi must stay tier 1, got tier=${out.fi.tier} reason=${out.fi.reason}`);
+    assert.equal(out.ffi.tier, 2, `ffi after fi must refuse L1, got tier=${out.ffi.tier} width=${out.ffi.width}`);
+    assert.equal(out.ffi.reason, 'advance-missing');
+  }
+  {
+    const { out } = await externalCache(['ff', 'fi', 'ffi']);
+    assert.equal(out.ff.tier, 1);
+    assert.equal(out.fi.tier, 1, `fi must stay tier 1 in ff->fi->ffi order, got tier=${out.fi.tier}`);
+    assert.equal(out.ffi.tier, 2, `ffi in ff->fi->ffi order must refuse L1, got tier=${out.ffi.tier} width=${out.ffi.width}`);
+    assert.equal(out.ffi.reason, 'advance-missing');
+  }
+  {
+    const { out } = await externalCache(['ffi', 'fi']);
+    assert.equal(out.ffi.tier, 2);
+    assert.equal(out.fi.tier, 1);
+  }
+  {
+    const { out } = await externalCache(['fi']);
+    assert.equal(out.fi.tier, 1, `fresh-cache fi must stay tier 1, got tier=${out.fi.tier} reason=${out.fi.reason}`);
+  }
+  // Wrapped-cache entry: wrapAdvanceCache probes every cp even on hits,
+  // and fillAdvances refuses the whole run with `out` untouched.
+  {
+    const shaper = await loadFontShaper(WASM_BYTES);
+    shaper.openFont(ffiFont(), { fontSizePx: 16 });
+    const resolver = shaper.toAdvanceResolver({ mode: 'cp_prev' });
+    const bare = createAdvanceCache({
+      advanceResolver: resolver.advanceResolver,
+      advanceResolverArg: 'cp_prev',
+      kerningResolver: resolver.kerningResolver,
+    });
+    const cache = shaper.wrapAdvanceCache(bare);
+    const fi = penRun({ text: 'fi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+    assert.equal(fi.tier, 1, `wrapped cache fi must stay tier 1, got tier=${fi.tier}`);
+    const ffi = penRun({ text: 'ffi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+    assert.equal(ffi.tier, 2, `wrapped cache ffi must refuse L1, got tier=${ffi.tier} width=${ffi.width}`);
+    const outBuf = new Float32Array(3).fill(9);
+    assert.equal(cache.fillAdvances(0, 'ffi', outBuf), -1, 'wrapped fillAdvances must refuse ffi');
+    assert.deepEqual([...outBuf], [9, 9, 9], 'refused fillAdvances leaves out untouched');
+    const okBuf = new Float32Array(2);
+    assert.equal(cache.fillAdvances(0, 'fi', okBuf), 2, 'wrapped fillAdvances meters fi');
+    assert.ok(okBuf[0] > 0 && okBuf[1] > 0);
+  }
+});
+
+// R4 P1-2: bridge provider.createAdvanceCache must carry the same run-level
+// guard. A fresh cache metered 'ffi' as three plain advances (tier 1) and
+// fillAdvances returned the plain width sum; now the wrapped cache probes
+// every cp (hits included), refuses suffix-completing rules at any order,
+// and fillAdvances returns -1 with `out` untouched.
+test('R4 P1-2: provider.createAdvanceCache refuses ffi at every order; fi stays tier 1', () => {
+  function bridgeCache(seq) {
+    const provider = createFontShaperAdvanceProvider({ wasmBytes: WASM_BYTES, fontBytes: ffiFont(), fontKey: 'ffi-bridge', fontKeyId: 3, fontSizePx: 16 });
+    try {
+      const cache = provider.createAdvanceCache({});
+      const out = {};
+      for (const t of seq) {
+        out[t] = penRun({ text: t, fontKeyId: 3, advancesRef: cache, whiteSpace: 'nowrap' });
+      }
+      const buf = new Float32Array(3).fill(9);
+      const fillResult = cache.fillAdvances(3, 'ffi', buf);
+      return { out, fillResult, buf: [...buf] };
+    } finally {
+      provider.dispose();
+    }
+  }
+  {
+    const { out, fillResult, buf } = bridgeCache(['ffi', 'fi']);
+    assert.equal(out.ffi.tier, 2, `fresh bridge ffi must refuse L1, got tier=${out.ffi.tier} width=${out.ffi.width}`);
+    assert.equal(out.ffi.reason, 'advance-missing');
+    assert.equal(out.fi.tier, 1);
+    assert.equal(fillResult, -1, 'bridge fillAdvances must refuse ffi');
+    assert.deepEqual(buf, [9, 9, 9], 'refused bridge fillAdvances leaves out untouched');
+  }
+  {
+    const { out, fillResult } = bridgeCache(['fi', 'ffi']);
+    assert.equal(out.fi.tier, 1, `bridge fi must stay tier 1, got tier=${out.fi.tier}`);
+    assert.equal(out.ffi.tier, 2, `bridge ffi after fi must refuse L1, got tier=${out.ffi.tier} width=${out.ffi.width}`);
+    assert.equal(fillResult, -1);
+  }
+  {
+    const { out } = bridgeCache(['ff', 'fi', 'ffi']);
+    assert.equal(out.ff.tier, 1);
+    assert.equal(out.fi.tier, 1);
+    assert.equal(out.ffi.tier, 2);
+  }
 });

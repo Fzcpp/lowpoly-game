@@ -351,6 +351,176 @@ export class FontShaper {
     return hit;
   }
 
+  // Wrap an AdvanceCache with the run-level suffix probe (same guard as
+  // createAdvanceCache). The cache asks for plain per-cp base advances and
+  // deduplicates repeats, so a >=3-component GSUB rule never reaches any
+  // resolver probe once values are cached. The wrapper consults the run
+  // history before trusting a cached base: a suffix-completing rule on a
+  // GSUB font refuses, and longer-than-window bursts refuse outright.
+  // Kern calls end a burst (penRun kerns only after its base burst), so
+  // consecutive runs never pair across boundaries. Used by
+  // createAdvanceCache and exposed for callers that build their own cache
+  // from toAdvanceResolver(): wrapAdvanceCache(cache).
+  wrapAdvanceCache(cache) {
+    if (!cache || typeof cache !== 'object') return cache;
+    if (cache._shapedGuardWrapped === true) return cache;
+    if (typeof cache.resolveBaseAdvance !== 'function' || !this._hasGsubTable) return cache;
+    // The wrapper owns run history, so the cache must be fed plain
+    // per-cp base advances; a poison-aware resolver would reject
+    // proven-clean suffix steps (second no-prev step) that the
+    // wrapper has already cleared.
+    if (typeof cache._advanceResolver === 'function') {
+      cache._advanceResolver = (cp) => this.getAdvance(normalizeCodePoint(cp));
+      cache._advanceResolverArg = 'cp';
+    }
+    const state = {
+      seqWindow: [],
+    };
+    const probeStep = (cpCode) => {
+      const prevWin = state.seqWindow;
+      if (prevWin.length >= 8) return false;
+      if (this._seqSuffixIsUnsupported(prevWin, cpCode)) {
+        state.seqWindow = prevWin.concat(cpCode).slice(-8);
+        return false;
+      }
+      state.seqWindow = prevWin.concat(cpCode).slice(-8);
+      return true;
+    };
+    const rawResolve = cache.resolveBaseAdvance.bind(cache);
+    const rawGetKerning = typeof cache.getKerning === 'function' ? cache.getKerning.bind(cache) : null;
+    cache.resolveBaseAdvance = (fontKeyId, codePoint) => {
+      const cpCode = normalizeCodePoint(codePoint);
+      if (cpCode >= 0 && !probeStep(cpCode)) return undefined;
+      return rawResolve(fontKeyId, codePoint);
+    };
+    cache.getCharAdvance = cache.resolveBaseAdvance;
+    if (typeof cache.fillAdvances === 'function') {
+      const rawFill = cache.fillAdvances.bind(cache);
+      cache.fillAdvances = (fontKeyId, text, out, fillOptions) => {
+        const value = text == null ? '' : String(text);
+        const cps = [];
+        for (let i = 0; i < value.length;) {
+          const cp = value.codePointAt(i);
+          cps.push(cp);
+          i += cp > 0xffff ? 2 : 1;
+        }
+        if (cps.length === 0) return rawFill(fontKeyId, text, out, fillOptions);
+        const rawMode = Boolean(fillOptions && fillOptions.rawAdvances);
+        if (!rawMode) {
+          const window = state.seqWindow.slice();
+          for (let idx = 0; idx < cps.length; idx += 1) {
+            const cpCode = cps[idx];
+            if (window.length >= 8 || this._seqSuffixIsUnsupported(window, cpCode)) return -1;
+            window.push(cpCode);
+            if (window.length > 8) window.shift();
+          }
+          const snapshot = state.seqWindow.slice();
+          const result = rawFill(fontKeyId, text, out, fillOptions);
+          state.seqWindow = snapshot.concat(cps).slice(-8);
+          return result;
+        }
+        return rawFill(fontKeyId, text, out, fillOptions);
+      };
+    }
+    if (typeof cache.advanceOf === 'function') {
+      const rawAdvanceOf = cache.advanceOf.bind(cache);
+      cache.advanceOf = (fontKeyId, codePoint, prevCodePoint) => {
+        const hasPrev = prevCodePoint !== undefined && prevCodePoint !== null && prevCodePoint !== -1;
+        if (!hasPrev) {
+          const cpCode = normalizeCodePoint(codePoint);
+          if (cpCode >= 0 && !probeStep(cpCode)) return undefined;
+          return rawResolve(fontKeyId, codePoint);
+        }
+        const cp = normalizeCodePoint(codePoint);
+        const prev = normalizeCodePoint(prevCodePoint);
+        if (cp >= 0 && prev >= 0) {
+          const win = state.seqWindow;
+          const continuous = win.length > 0 && win[win.length - 1] === prev;
+          const baseWin = continuous ? win : [prev];
+          if (baseWin.length >= 8) {
+            state.seqWindow = baseWin.concat(cp).slice(-8);
+            return undefined;
+          }
+          if (this._seqSuffixIsUnsupported(baseWin, cp)) {
+            state.seqWindow = baseWin.concat(cp).slice(-8);
+            return undefined;
+          }
+          // A pair-only step never completes a >=3 rule by itself: it
+          // probes the pair, then leaves the window unseeded so a
+          // following no-prev step cannot chain it into a phantom
+          // triple. Continuous chains accumulate normally.
+          const stepped = continuous ? baseWin.concat(cp).slice(-8) : [];
+          state.seqWindow = stepped;
+          const base = rawResolve(fontKeyId, codePoint);
+          if (base === undefined) return undefined;
+          // The kern lookup is a burst boundary for plain calls, but
+          // inside a prev-qualified chain it must not erase this step's
+          // history; restore the window after the lookup.
+          const value = rawGetKerning && cache.hasKerning
+            ? base + rawGetKerning(fontKeyId, prev, cp)
+            : base;
+          state.seqWindow = stepped;
+          return value;
+        }
+        return rawAdvanceOf(fontKeyId, codePoint, prevCodePoint);
+      };
+    }
+    const resetWindow = () => { state.seqWindow = []; };
+    if (typeof cache.getKerning === 'function') {
+      const rawKerning = cache.getKerning.bind(cache);
+      cache.getKerning = (...args) => {
+        resetWindow();
+        return rawKerning(...args);
+      };
+    }
+    if (typeof cache.advance === 'function') {
+      const rawAdvance = cache.advance.bind(cache);
+      cache.advance = (...args) => {
+        resetWindow();
+        return rawAdvance(...args);
+      };
+    }
+    if (typeof cache.kern === 'function') {
+      const rawKern = cache.kern.bind(cache);
+      cache.kern = (...args) => {
+        resetWindow();
+        return rawKern(...args);
+      };
+    }
+    if (cache.kerningResolver) {
+      const rawKernResolver = cache.kerningResolver;
+      cache.kerningResolver = (...args) => {
+        resetWindow();
+        return rawKernResolver(...args);
+      };
+    }
+    if (typeof cache.clear === 'function') {
+      const rawClear = cache.clear.bind(cache);
+      cache.clear = () => {
+        resetWindow();
+        return rawClear();
+      };
+    }
+    if (typeof cache.bindGeneration === 'function') {
+      const rawBind = cache.bindGeneration.bind(cache);
+      cache.bindGeneration = (source) => {
+        resetWindow();
+        return rawBind(source);
+      };
+    }
+    Object.defineProperty(cache, '_shapedGuardWrapped', {
+      value: true,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.defineProperty(cache, '_shapedGuardState', {
+      value: state,
+      enumerable: false,
+      configurable: true,
+    });
+    return cache;
+  }
+
   // Record one cp in the sliding window without probing (AdvanceCache
   // fed through createAdvanceCache only ever asks for base advances by cp,
   // and deduplicates repeats before the resolver sees them). Pair probes
@@ -384,18 +554,22 @@ export class FontShaper {
   // (undefined) instead of returning a plain advance that would silently
   // resurrect a refused ligature as ordinary dual-glyph widths; GSUB-less
   // fonts short-circuit in Rust and keep metering long runs honestly.
-  _advanceStep(cp, prev) {
+  _advanceStep(cp, prev, boundGeneration = false) {
     const base = this.getAdvance(cp);
     const hasPrev = prev !== undefined && prev !== null && prev !== -1;
     if (!hasPrev) {
-      // Stateless single-step: the caller supplied no prefix, so a
-      // >=3-component rule completing at cp from earlier cps can never
-      // be disproven from this call alone. With an empty noted window
-      // nothing can complete yet (rules need >= 2 cps), so the step is
-      // honest and seeds the window. With noted history on a GSUB font
-      // the step fails closed: callers that dribble cps without prev
-      // (AdvanceCache fills deduplicate repeats before the resolver
-      // sees them) may have eaten cps this window never recorded.
+      // No-prev step (AdvanceCache always asks with prev=-1): record cp
+      // in the window and probe every suffix ending at cp.
+      // - Bound generation (an AdvanceCache bound to the bundled
+      //   read-counting source drops its stores every lookup, so every
+      //   cp reaches this resolver): continuity is proven, the step
+      //   meters plainly unless a rule completes at cp.
+      // - Unbound: cps the caller ate between calls (cache hits serve
+      //   repeats without ever calling this resolver) can neither be
+      //   seen nor disproven — 'ffi' and 'fi' produce identical resolver
+      //   call sequences — so every step after the first fails closed
+      //   on GSUB fonts instead of resurrecting a refused ligature as
+      //   ordinary widths. penRun lands at tier 2 (advance-missing).
       // GSUB-less fonts short-circuit in Rust: plain advance is honest.
       if (this._hasGsubTable && this._seqWindow.length >= 8) {
         this._noteSeqCp(cp);
@@ -404,7 +578,7 @@ export class FontShaper {
       const poisoned = this._seqSuffixIsUnsupported(this._seqWindow, cp);
       this._noteSeqCp(cp);
       if (poisoned) return undefined;
-      if (this._hasGsubTable && this._seqWindow.length > 1) return undefined;
+      if (this._hasGsubTable && !boundGeneration && this._seqWindow.length > 1) return undefined;
       return base;
     }
     const prevCp = normalizeCodePoint(prev);
@@ -428,23 +602,79 @@ export class FontShaper {
   toAdvanceResolver(options = {}) {
     this._requireFace();
     const mode = options.mode ?? (options.includeKerning === false ? 'base' : 'cp_prev');
+    // On GSUB fonts the resolver alone cannot see cps an external
+    // AdvanceCache serves from hits (a repeated 'f' never reaches it),
+    // so the resolver's no-prev steps fail closed once a burst is under
+    // way (see _advanceStep) and the bundled generation source below
+    // forces a bound cache to re-resolve instead of hitting. GSUB-less
+    // fonts keep plain cache behaviour.
+    let epochCounter = 1;
+    let generationReads = 0;
+    let lastResolverReads = 0;
+    const generationSource = options.generation !== undefined
+      ? (() => {
+          const userGen = options.generation;
+          return {
+            // Wrap a caller-supplied source so bound sequential steps
+            // stay detectable (see consumeBoundRead) while the caller's
+            // own epoch/revision bumps still take effect.
+            get epoch() {
+              generationReads += 1;
+              return userGen.epoch;
+            },
+            get metricsRev() { return userGen.metricsRev; },
+            get revision() { return userGen.revision; },
+            get fontProfileHash() { return userGen.fontProfileHash; },
+          };
+        })()
+      : {
+          // Read-counting epoch: AdvanceCache._syncGeneration reads
+          // `epoch` exactly once per lookup, so a bound cache sees a
+          // fresh epoch on every lookup, drops its stores, and
+          // re-resolves every cp through this resolver — the noted
+          // window then accumulates the true run sequence and
+          // suffix-completing rules refuse at any call order.
+          get epoch() {
+            generationReads += 1;
+            return ++epochCounter;
+          },
+          metricsRev: 0,
+          revision: 1,
+          fontProfileHash: null,
+        };
+    // A no-prev step is proven-continuous only when a generation-bound
+    // cache synced (read the epoch) since the previous resolver step:
+    // the cache syncs on every lookup, then misses and calls us, so a
+    // read-counter advance between steps proves every intervening cp
+    // reached this resolver. Direct calls never sync, so they stay
+    // fail-closed after the first step on GSUB fonts.
+    const consumeBoundRead = () => {
+      const bound = generationReads > lastResolverReads;
+      lastResolverReads = generationReads;
+      return bound;
+    };
+    const noteGenerationStep = (value) => value;
     const advanceResolver = (arg1, arg2, arg3) => {
       if (mode === 'fontKeyId_cp' || mode === 'fontKeyId_cp_prev') {
         const cp = normalizeCodePoint(arg2);
         if (cp < 0) return undefined;
-        if (mode === 'fontKeyId_cp_prev') return this._advanceStep(cp, arg3);
-        return this._advanceStep(cp, undefined);
+        if (mode === 'fontKeyId_cp_prev') {
+          if (arg3 === undefined || arg3 === null || arg3 === -1) return noteGenerationStep(this._advanceStep(cp, undefined, consumeBoundRead()));
+          return noteGenerationStep(this._advanceStep(cp, arg3));
+        }
+        return noteGenerationStep(this._advanceStep(cp, undefined, consumeBoundRead()));
       }
       if (mode === 'ch' || mode === 'ch_prev') {
         const cp = normalizeCodePoint(arg1);
         if (cp < 0) return undefined;
-        if (mode === 'ch_prev' && arg2) return this._advanceStep(cp, arg2);
-        return this._advanceStep(cp, undefined);
+        if (mode === 'ch_prev' && arg2) return noteGenerationStep(this._advanceStep(cp, arg2));
+        return noteGenerationStep(this._advanceStep(cp, undefined, consumeBoundRead()));
       }
       const cp = normalizeCodePoint(arg1);
       if (cp < 0) return undefined;
       const prev = mode === 'cp_prev' ? arg2 : undefined;
-      return this._advanceStep(cp, prev);
+      if (prev === undefined || prev === null || prev === -1) return noteGenerationStep(this._advanceStep(cp, undefined, consumeBoundRead()));
+      return noteGenerationStep(this._advanceStep(cp, prev));
     };
     const kerningResolver = (left, right) => {
       this._seqWindow = [];
@@ -460,7 +690,29 @@ export class FontShaper {
       getKerning: (left, right) => this.getKerning(left, right),
       getKerningForFont: (_fontKeyId, left, right) => this.getKerning(left, right),
       hasKerning: true,
-      advanceOf: (fontKeyId, cp, prevCp) => this._advanceStep(normalizeCodePoint(cp), prevCp),
+      advanceOf: (fontKeyId, cp, prevCp) => {
+        const hasPrev = prevCp !== undefined && prevCp !== null && prevCp !== -1;
+        return hasPrev
+          ? this._advanceStep(normalizeCodePoint(cp), prevCp)
+          : this._advanceStep(normalizeCodePoint(cp), undefined, consumeBoundRead());
+      },
+      // Wrap a caller-built AdvanceCache fed by this resolver with the
+      // run-level suffix guard, so >=3-component GSUB rules refuse even
+      // when per-cp values are already cached.
+      wrapAdvanceCache: (cache) => this.wrapAdvanceCache(cache),
+      // AdvanceCache reads a bound generation source on every lookup and
+      // drops its stores when the epoch changes. On GSUB fonts the
+      // resolver alone cannot see cps the cache serves from hits (a
+      // repeated 'f' never reaches it), so every resolver call advances
+      // the bundled source's epoch after noting its cp: the cache drops
+      // its stores on the next lookup, each burst re-resolves every cp
+      // through this resolver, the noted window accumulates the true
+      // run sequence, and suffix-completing rules refuse at any call
+      // order. GSUB-less fonts keep a constant source and normal cache
+      // hits. Callers may override via options.generation (e.g. a
+      // FontGenerationController) and bump epoch/revision to drop stale
+      // entries in O(1) instead (font-generation.mjs).
+      generation: generationSource,
       fontKeyId: options.fontKeyId,
     };
   }
@@ -497,56 +749,13 @@ export class FontShaper {
     });
     cache._advanceResolver = innerResolver;
     cache._advanceResolverArg = innerArg;
-    if (typeof cache.resolveBaseAdvance === 'function' && this._hasGsubTable) {
-      // This wrapper carries the run history: AdvanceCache calls the
-      // resolver with prev=-1 and deduplicates repeats, so the resolver's
-      // own window never sees the cp sequence. Probe the suffix ending at
-      // each cp before returning a cached base; poisoned cps refuse,
-      // and bursts past the window refuse outright.
-      const probeStep = (cpCode) => {
-        const prevWin = this._seqWindow.slice();
-        if (prevWin.length >= 8) return false;
-        if (this._seqSuffixIsUnsupported(prevWin, cpCode)) {
-          this._noteSeqCp(cpCode);
-          return false;
-        }
-        this._noteSeqCp(cpCode);
-        return true;
-      };
-      const rawResolve = cache.resolveBaseAdvance.bind(cache);
-      cache.resolveBaseAdvance = (fontKeyId, codePoint) => {
-        const cpCode = normalizeCodePoint(codePoint);
-        if (cpCode >= 0 && !probeStep(cpCode)) return undefined;
-        return rawResolve(fontKeyId, codePoint);
-      };
-      cache.getCharAdvance = cache.resolveBaseAdvance;
-      if (typeof cache.fillAdvances === 'function') {
-        const rawFill = cache.fillAdvances.bind(cache);
-        cache.fillAdvances = (fontKeyId, text, out, fillOptions) => {
-          const value = text == null ? '' : String(text);
-          const cps = [];
-          for (const ch of value) cps.push(ch.codePointAt(0));
-          // Preflight the whole run against the window without mutating
-          // it: a refused run returns -1 with `out` untouched.
-          const window = this._seqWindow.slice();
-          for (let idx = 0; idx < cps.length; idx += 1) {
-            const cpCode = cps[idx];
-            if (window.length >= 8 || this._seqSuffixIsUnsupported(window, cpCode)) return -1;
-            window.push(cpCode);
-            if (window.length > 8) window.shift();
-          }
-          if (cps.length === 0) return rawFill(fontKeyId, text, out, fillOptions);
-          // The raw fill replays through advanceOf -> wrapped
-          // resolveBaseAdvance, which notes each cp again; snapshot the
-          // prefill window around it so the history stays single-counted.
-          const snapshot = this._seqWindow.slice();
-          const result = rawFill(fontKeyId, text, out, fillOptions);
-          this._seqWindow = snapshot;
-          for (const cpCode of cps) this._noteSeqCp(cpCode);
-          return result;
-        };
-      }
-    }
+    // Run-level burst guard (see wrapAdvanceCache): AdvanceCache calls
+    // the resolver with prev=-1 and deduplicates repeats, so the
+    // resolver's own window never sees the cp sequence; the wrapper
+    // probes the suffix ending at each cp before trusting a cached
+    // base, poisons suffix-completing rules, and fails closed past the
+    // window. Kern calls (penRun's kern phase) clear the history.
+    this.wrapAdvanceCache(cache);
     return cache;
   }
 
@@ -619,6 +828,33 @@ export class FontShaper {
     }
     return { text: value, advances };
   }
+}
+
+// Build a fresh AdvanceCache fed by `resolver` and wrapped with the
+// shaper's run-level suffix guard. The order-independent entry for
+// callers that construct their own caches: the guard probes every cp of
+// every run even when the cache later serves cached per-cp bases, so a
+// >=3-component GSUB ligature refuses at any call order. The returned
+// cache also carries a mutable `generation` source (from
+// `options.generation` or the resolver's) that can be bound and bumped
+// to drop stale entries in O(1).
+export function createShapedAdvanceCache(shaper, options = {}) {
+  const resolver = options.advanceResolver !== undefined || options.advanceResolverArg !== undefined
+    ? options
+    : shaper.toAdvanceResolver(options);
+  // The run guard alone is order-independent (it probes every cp even
+  // on cache hits), so no generation source is forced here; an explicit
+  // options.generation is still honoured when the caller supplies one.
+  const generation = options.generation;
+  const cache = createAdvanceCache({
+    ...options,
+    advanceResolver: resolver.advanceResolver,
+    advanceResolverArg: resolver.advanceResolverArg ?? resolver.mode ?? 'cp_prev',
+    kerningResolver: resolver.kerningResolver,
+    ...(generation !== undefined ? { generation } : {}),
+  });
+  shaper.wrapAdvanceCache(cache);
+  return cache;
 }
 
 export async function loadFontShaper(wasmSource) {
