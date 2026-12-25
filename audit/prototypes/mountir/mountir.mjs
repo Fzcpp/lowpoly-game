@@ -507,6 +507,78 @@ export function createMountIRPageApi(options = {}) {
     ownKernelDisposed: false,
   };
 
+  // M328: per-bundle inventory template manifest cache (bundle -> rows).
+  // Bundles are immutable after normalize, so primitive rows are built once
+  // per bundle; each mount emits fresh row copies (mutation isolation). A
+  // WeakMap keeps the cache from pinning bundles.
+  const bundleManifestCache = new WeakMap();
+  // M328: lazy input-trajectory snapshot. mountIR freezes only the mounted
+  // list + caller instances array reference; the trajectory object itself is
+  // built on the first getIndependentTrajectorySnapshot() read (and cached).
+  // A new mount replaces the pending reference, dropping the previous mount's
+  // unbuilt trajectory with it -- lifecycle/rollback clean by construction.
+  let pendingTrajectory = null;
+  let cachedTrajectory = null;
+
+  // M328: capture the caller-owned input trajectory inputs exactly as the
+  // eager mountIR tail read them (never read from runtime.store): candidate-key
+  // pairing is first-match-wins (the same item the old Array#find returned)
+  // via a one-pass index instead of the O(components x instances) rescan, and
+  // placement scalars + slot values are copied at mount time, so later caller
+  // mutation of instancesData cannot change the snapshot -- identical to the
+  // eager copy. Only the trajectory object tree wrapping is deferred.
+  function captureInputTrajectory(mountedList, instancesData) {
+    const byCandidateKey = new Map();
+    for (let idx = 0; idx < instancesData.length; idx += 1) {
+      const it = instancesData[idx];
+      const candidateKey = it.key !== undefined ? String(it.key) : `${it.template || it.templateName || it.name}#${idx}`;
+      if (!byCandidateKey.has(candidateKey)) byCandidateKey.set(candidateKey, it);
+    }
+    const capture = new Array(mountedList.length);
+    for (let mi = 0; mi < mountedList.length; mi += 1) {
+      const comp = mountedList[mi].component;
+      const item = byCandidateKey.get(comp.key);
+      const defaultVals = {};
+      const itemSlots = item && item.slots ? item.slots : null;
+      const slots = comp.compiled.slots;
+      for (let si = 0; si < slots.length; si += 1) {
+        const sd = slots[si];
+        if (itemSlots && Object.prototype.hasOwnProperty.call(itemSlots, sd.name)) defaultVals[sd.name] = itemSlots[sd.name];
+        else if (sd.initialValue !== undefined) defaultVals[sd.name] = sd.initialValue;
+      }
+      capture[mi] = {
+        key: comp.key,
+        x: item && item.x !== undefined ? item.x : 0,
+        y: item && item.y !== undefined ? item.y : 0,
+        offsetX: item && item.offsetX ? item.offsetX : 0,
+        offsetY: item && item.offsetY ? item.offsetY : 0,
+        logicalValues: defaultVals,
+      };
+    }
+    return capture;
+  }
+
+  function buildInputTrajectory(capture) {
+    const trajectory = {};
+    for (let i = 0; i < capture.length; i += 1) {
+      const e = capture[i];
+      trajectory[e.key] = {
+        placement: { key: e.key, x: e.x, y: e.y, offsetX: e.offsetX, offsetY: e.offsetY },
+        logicalValues: e.logicalValues,
+      };
+    }
+    return trajectory;
+  }
+
+  let trajectoryAccessorInstalled = false;
+  function ensureInputTrajectory() {
+    if (cachedTrajectory) return cachedTrajectory;
+    if (!pendingTrajectory) return null;
+    cachedTrajectory = buildInputTrajectory(pendingTrajectory);
+    pendingTrajectory = null;
+    return cachedTrajectory;
+  }
+
   function syncGlyphAtlasStateCounters() {
     const baked = glyphMetrics && glyphMetrics.bakedSlots
       ? Array.from(glyphMetrics.bakedSlots).reduce((sum, v) => sum + (v ? 1 : 0), 0)
@@ -1022,35 +1094,61 @@ export function createMountIRPageApi(options = {}) {
     const tAfterFirstFrame = performance.now();
     drawPlan.clearRuntimeDirtyForAll();
 
+    // M328: one fused pass collects handles, per-template counts, part-kind
+    // tallies and the inventory template manifest. Semantics are unchanged:
+    // same keys in the same insertion order, same values, same caps.
     const handlesByKey = {};
-    const handleRecords = [];    for (const m of mounted) {
-      handlesByKey[m.component.key] = m.handle;
-      if (handleRecords.length < 50) {
-        handleRecords.push({
-          key: m.component.key,
-          slotId: m.handle.slotId,
-          templateName: m.component.templateName,
-          poolInstanceCount: m.component.poolSlots.length,
-        });
-      }
-    }
-
+    const handleRecords = [];
     const componentCountsByTemplate = {};
     let logicalNodes = 0;
     let prototypeTextBlocks = 0;
     let glyphInstances = 0;
     let vectorInstances = 0;
-    for (const m of mounted) {
-      componentCountsByTemplate[m.component.templateName] = (componentCountsByTemplate[m.component.templateName] || 0) + 1;
-      logicalNodes += m.component.compiled.nodes.length;
-      for (const parts of m.component.nodeParts.values()) {
-        for (const p of parts) {
-          if (p.kindLabel === 'glyph') glyphInstances += 1;
+    for (let mi = 0; mi < mounted.length; mi += 1) {
+      const m = mounted[mi];
+      const comp = m.component;
+      handlesByKey[comp.key] = m.handle;
+      if (handleRecords.length < 50) {
+        handleRecords.push({
+          key: comp.key,
+          slotId: m.handle.slotId,
+          templateName: comp.templateName,
+          poolInstanceCount: comp.poolSlots.length,
+        });
+      }
+      componentCountsByTemplate[comp.templateName] = (componentCountsByTemplate[comp.templateName] || 0) + 1;
+      logicalNodes += comp.compiled.nodes.length;
+      for (const parts of comp.nodeParts.values()) {
+        for (let pi = 0; pi < parts.length; pi += 1) {
+          const kindLabel = parts[pi].kindLabel;
+          if (kindLabel === 'glyph') glyphInstances += 1;
           else vectorInstances += 1;
-          if (p.kindLabel === 'prototypeTextBlock') prototypeTextBlocks += 1;
+          if (kindLabel === 'prototypeTextBlock') prototypeTextBlocks += 1;
         }
       }
     }
+    // M328: the inventory template manifest is a pure function of the bundle
+    // (order + templateId/componentShapeKey/skeletonElementCount fixed at
+    // normalize time), so the primitive rows are built once per bundle and
+    // cached. Each mount still receives fresh row objects (same key order
+    // and values as the eager map), so mutating a returned inventory cannot
+    // pollute the next mount's snapshot.
+    let templateManifest = bundleManifestCache.get(bundle);
+    if (!templateManifest) {
+      templateManifest = bundle.order.map((name) => ({
+        name,
+        templateId: bundle.templates[name].templateId,
+        componentShapeKey: bundle.templates[name].componentShapeKey,
+        skeletonElementCount: bundle.templates[name].runtimeTemplate.skeletonElementCount,
+      }));
+      bundleManifestCache.set(bundle, templateManifest);
+    }
+    const templateManifestRows = templateManifest.map((row) => ({
+      name: row.name,
+      templateId: row.templateId,
+      componentShapeKey: row.componentShapeKey,
+      skeletonElementCount: row.skeletonElementCount,
+    }));
 
     apiState.runtime = runtime;
     apiState.drawPlan = drawPlan;
@@ -1061,26 +1159,23 @@ export function createMountIRPageApi(options = {}) {
     apiState.currentInstancesData = instancesData;
     apiState.currentOptions = mountOptions;
     apiState.mountCallCount += 1;
-    // Snapshot caller-owned input trajectory for independent oracle checks (never read from runtime.store).
-    apiState.lastInputTrajectory = {};
-    for (const m of mounted) {
-      const item = instancesData.find((it, idx) => (it.key !== undefined ? String(it.key) : `${it.template || it.templateName || it.name}#${idx}`) === m.component.key);
-      const defaultVals = {};
-      for (const sd of m.component.compiled.slots) {
-        if (item && item.slots && Object.prototype.hasOwnProperty.call(item.slots, sd.name)) defaultVals[sd.name] = item.slots[sd.name];
-        else if (sd.initialValue !== undefined) defaultVals[sd.name] = sd.initialValue;
-      }
-      apiState.lastInputTrajectory[m.component.key] = {
-        placement: {
-          key: m.component.key,
-          x: item && item.x !== undefined ? item.x : 0,
-          y: item && item.y !== undefined ? item.y : 0,
-          offsetX: item && item.offsetX ? item.offsetX : 0,
-          offsetY: item && item.offsetY ? item.offsetY : 0,
-        },
-        logicalValues: defaultVals,
-      };
+    // M328: caller-owned input trajectory capture for independent oracle
+    // checks (never read from runtime.store). Placement scalars and slot
+    // values are copied at mount time exactly as the eager tail did; only
+    // the trajectory object-tree wrapping is deferred to first read through
+    // the enumerable lastInputTrajectory accessor (installed on first mount
+    // so the pre-mount apiState shape is unchanged).
+    if (!trajectoryAccessorInstalled) {
+      trajectoryAccessorInstalled = true;
+      Object.defineProperty(apiState, 'lastInputTrajectory', {
+        configurable: true,
+        enumerable: true,
+        get() { return ensureInputTrajectory() || undefined; },
+        set(v) { cachedTrajectory = v; pendingTrajectory = null; },
+      });
     }
+    cachedTrajectory = null;
+    pendingTrajectory = captureInputTrajectory(mounted, instancesData);
     renderer.state.lastFrame = null;
     renderer.state.firstFrame = null;
     renderer.state.frameHistory.length = 0;
@@ -1126,14 +1221,9 @@ export function createMountIRPageApi(options = {}) {
         vectorInstances,
         glyphInstances,
         prototypeTextBlocks,
-        drawSegmentsInitial: drawPlan.getDrawSegments().length,
+        drawSegmentsInitial: drawPlan.drawSegments.length,
         templateCount: bundle.order.length,
-        templates: bundle.order.map((name) => ({
-          name,
-          templateId: bundle.templates[name].templateId,
-          componentShapeKey: bundle.templates[name].componentShapeKey,
-          skeletonElementCount: bundle.templates[name].runtimeTemplate.skeletonElementCount,
-        })),
+        templates: templateManifestRows,
       },
       kernelPathEvidence: {
         wasmInstantiateCallsDuringMountIR: activeKernelProbe.wasmInstantiateCalls + activeKernelProbe.wasmInstantiateStreamingCalls - kernelBefore,
@@ -1972,7 +2062,8 @@ export function createMountIRPageApi(options = {}) {
   function getIndependentTrajectorySnapshot() {
     // Deep copy of caller input trajectory snapshot (maintained by caller/test on updates).
     const out = {};
-    for (const [k, v] of Object.entries(apiState.lastInputTrajectory || {})) out[k] = { placement: { ...v.placement }, logicalValues: { ...v.logicalValues } };
+    const source = ensureInputTrajectory() || apiState.lastInputTrajectory || {};
+    for (const [k, v] of Object.entries(source)) out[k] = { placement: { ...v.placement }, logicalValues: { ...v.logicalValues } };
     return out;
   }
 
