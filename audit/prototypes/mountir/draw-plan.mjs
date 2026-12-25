@@ -335,6 +335,10 @@ export function computeProgressBox(node, value, boxOverride) {
 // keep writing r[2]/r[3] directly like writeGlyphInstanceAt. On any shape
 // mismatch they return false before touching `out`, and the caller falls back
 // to the original writers so validation/error semantics stay byte-identical.
+// Finite corners whose width/height overflow float64 to +/-Infinity also miss
+// the fast path (the caller checks Number.isFinite(x1-x0) / (y1-y0)), so the
+// original writers' RangeError from snap/frame rect normalization is kept
+// instead of silently writing +/-Infinity into the pool.
 function kernelColor4(color) {
   if (!Array.isArray(color) || color.length !== 4) return null;
   const c0 = color[0];
@@ -479,7 +483,8 @@ function writeKernelInstanceF32(out, base, item) {
   const finiteRect = typeof x0 === 'number' && Number.isFinite(x0)
     && typeof y0 === 'number' && Number.isFinite(y0)
     && typeof x1 === 'number' && Number.isFinite(x1)
-    && typeof y1 === 'number' && Number.isFinite(y1);
+    && typeof y1 === 'number' && Number.isFinite(y1)
+    && Number.isFinite(x1 - x0) && Number.isFinite(y1 - y0);
   if (finiteRect) {
     // The object writers rebuild the box from rect=[x0,y0,x1-x0,y1-y0] as
     // [x, y, x+w, y+h]; pass those recomputed edges so the scalar writers stay

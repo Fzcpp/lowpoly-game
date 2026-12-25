@@ -131,8 +131,11 @@ function actualRawDirtyRanges(plan) {
 
 // Post-pack writers inside applyKernelDrawList rewrite the translation floats
 // (_applyComponentTranslation), the opacity float (visibility bindings) and —
-// for progress fills — the rect floats. Compare the remaining floats against
-// the pack* builders and pin those rewritten floats separately.
+// for progress fills — the rect floats. assertPackedEquals skips all four
+// trans-vec4 floats (tx/ty/opacity/prim) and pins only tx/ty/prim separately;
+// opacity is intentionally not compared here because visibility bindings may
+// have rewritten it after packing. Compare the remaining 48 floats against
+// the pack* builders.
 function assertPackedEquals(plan, comp, part, expected, label) {
   assert.equal(expected.length, V_FLOATS, `${label}: expected is ${V_FLOATS} floats`);
   const base = part.poolSlot * V_FLOATS;
@@ -179,10 +182,10 @@ test('M291: scalar kernel writers are byte-identical to pack* across every kind'
           const baseOpacity = comp.baseOpacities[comp.poolSlots.indexOf(part.poolSlot)];
           if (part.kindLabel === 'glyph') {
             assert.equal(primOf(part.poolSlot), 5, `${comp.key}::${nodeId} glyph prim`);
-            // Pin all 52 floats against the inline writeGlyphInstanceAt
-            // layout (trans floats are rewritten by
-            // _applyComponentTranslation, so compare through
-            // assertPackedEquals like the pack* kinds).
+            // Pin the 48 non-trans floats against the inline
+            // writeGlyphInstanceAt layout via assertPackedEquals (tx/ty/prim
+            // pinned separately there; opacity intentionally skipped because
+            // visibility bindings may rewrite it after packing).
             const glyphIndex = part.quadIndex !== undefined && comp.nodeParts.get(nodeId)
               ? plan.pool.slotF32[part.poolSlot * V_FLOATS + AUX0_FLOAT]
               : part.glyphIndex;
@@ -326,6 +329,49 @@ test('M291: non-scalar shapes still route through the original writers (fallback
       });
       plan.applyKernelDrawList(extreme, {});
       assertSlotEquals(plan, 0, expectedExtreme, 'extreme rect writes recomputed box edge like packFillInstance');
+      // Finite corners whose width overflows float64 to +Infinity must keep
+      // the original writers' RangeError instead of silently writing
+      // +/-Infinity into the pool. Scalar radii + Array color would take the
+      // fast path without the width/height finite guard; forcing the
+      // fallback (array radii) throws the same RangeError.
+      const overflowRect = [-1e308, 0, 1e308, 10];
+      assert.equal(Number.isFinite(overflowRect[0]), true, 'fixture: corner x0 finite');
+      assert.equal(Number.isFinite(overflowRect[2]), true, 'fixture: corner x1 finite');
+      assert.equal(Number.isFinite(overflowRect[2] - overflowRect[0]), false, 'fixture: width overflows float64');
+      const overflowItems = (kindLabel) => [{
+        compKey: comp.key,
+        nodeId: node.id,
+        node,
+        kindLabel,
+        kind: kindLabel,
+        quadIndex: undefined,
+        glyphIndex: undefined,
+        active: undefined,
+        localRect: overflowRect.slice(),
+        rect: overflowRect.slice(),
+        opacity: node.opacity,
+        baseOpacity: node.opacity,
+        kernelBox: overflowRect.slice(),
+      }];
+      const savedGradientRow = node.gradientRow;
+      node.gradientRow = 0;
+      try {
+        for (const [kindLabel, fallbackRadii, applyFallback] of [
+          ['rect', [2, 2, 2, 2], () => plan.applyKernelDrawList(overflowItems('rect'), {})],
+          ['ring', [2, 2, 2, 2], () => plan.applyKernelDrawList(overflowItems('ring'), {})],
+          ['gradient', [2, 2, 2, 2], () => plan.applyKernelDrawList(overflowItems('gradient'), {})],
+        ]) {
+          node.radii = 2;
+          node.color = nodeColor;
+          assert.throws(() => plan.applyKernelDrawList(overflowItems(kindLabel), {}), RangeError,
+            `overflow ${kindLabel}: scalar fast path keeps RangeError`);
+          node.radii = fallbackRadii;
+          assert.throws(applyFallback, /rect\[2\]/, `overflow ${kindLabel}: fallback throws rect[2] RangeError`);
+          node.radii = 2;
+        }
+      } finally {
+        node.gradientRow = savedGradientRow;
+      }
       // Invalid radii on the fallback path still throws (old validation kept).
       node.radii = 'not-a-radii';
       assert.throws(() => plan.applyKernelDrawList(items, {}), TypeError, 'invalid radii still throws');
@@ -375,6 +421,46 @@ test('M291: non-scalar shapes still route through the original writers (fallback
       } finally {
         glyphNode.textColor = savedTextColor;
         if (glyphSlotDef && savedTextValue !== undefined) comp.textValues.set(glyphSlotDef.name, savedTextValue);
+      }
+      // Scalar glyph aux0 pin: Array color + scalar glyph path. Without
+      // stashing the stored text value the text rebind would overwrite aux0
+      // from textValues, so delete that entry first (same technique as the
+      // fallback probe above) and pin aux0 === glyphIndex independently
+      // instead of reading the pool back into the expectation.
+      const scalarGlyphColor = [0.25, 0.5, 0.75, 1];
+      const scalarGlyphNode = comp.compiled.nodes.find((n) => n.kind === 'text' && !n.prototypeTextBlock);
+      assert.ok(scalarGlyphNode, 'hud has a plain text node for scalar glyph pin');
+      const scalarGlyphSlotDef = comp.compiled.slots.find((s) => s.type === 'text' && s.nodeId === scalarGlyphNode.id);
+      const savedScalarTextValue = scalarGlyphSlotDef ? comp.textValues.get(scalarGlyphSlotDef.name) : undefined;
+      if (scalarGlyphSlotDef) comp.textValues.delete(scalarGlyphSlotDef.name);
+      const savedScalarTextColor = scalarGlyphNode.textColor;
+      const scalarGlyphItems = [{
+        compKey: comp.key,
+        nodeId: scalarGlyphNode.id,
+        node: scalarGlyphNode,
+        kindLabel: 'glyph',
+        kind: 'glyph',
+        quadIndex: 1,
+        glyphIndex: 11,
+        active: true,
+        localRect: [5, 6, 35, 24],
+        rect: [5, 6, 35, 24],
+        opacity: 0.6,
+        baseOpacity: 0.6,
+        kernelBox: [5, 6, 35, 24],
+      }];
+      scalarGlyphNode.textColor = scalarGlyphColor;
+      try {
+        plan.applyKernelDrawList(scalarGlyphItems, {});
+        const expectedScalarGlyph = expectedGlyphFloats([5, 6, 35, 24], scalarGlyphColor, 0.6, 11);
+        for (let f = 0; f < V_FLOATS; f += 1) {
+          if (f === TRANS_FLOAT || f === TRANS_FLOAT + 1) continue;
+          assert.equal(plan.pool.slotF32[f], expectedScalarGlyph[f], `scalar glyph float ${f}`);
+        }
+        assert.equal(plan.pool.slotF32[AUX0_FLOAT], 11, 'scalar glyph aux0 === glyphIndex (independent pin)');
+      } finally {
+        scalarGlyphNode.textColor = savedScalarTextColor;
+        if (scalarGlyphSlotDef && savedScalarTextValue !== undefined) comp.textValues.set(scalarGlyphSlotDef.name, savedScalarTextValue);
       }
     } finally {
       node.radii = savedNode.radii;
@@ -593,7 +679,7 @@ test('M291: raw dirty queue matches the old closed-run + mergeDirtyRanges list e
       plan.applyKernelDrawList(useItems, {});
       assert.deepEqual(actualRawDirtyRanges(plan),
         expectedRawDirtyRanges(prevF32, plan.pool.slotF32, prevCount, plan.pool.slotCount),
-        `random ${mode === 0 ? 'equal' : mode === 1 ? 'shrink' : 'grow'} case ${iter}: raw dirty list equals baseline`);
+        `random ${mode === 0 ? 'same-length (item count unchanged; rects may still shift)' : mode === 1 ? 'shrink' : 'grow'} case ${iter}: raw dirty list equals baseline`);
     }
   } finally {
     try { page.ownKernelController?.dispose(); } catch {}
