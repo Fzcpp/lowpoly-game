@@ -143,50 +143,54 @@ function lightDescriptor() {
 }
 
 test('M272 (R1): state-heavy/light normalize ratio rejects scratch round-trip path', () => {
-  // Retry up to 3 interleaved trials and keep the best ratio: the light
-  // denominator (~0.02ms) is single-timer-tick noisy, so one trial can spike
-  // to ~14-17 even on the fast path, while the pre-M272 path sits at ~20 on
-  // every trial (verified: 19.9/20.9/21.3). Best-of-3 < 16 is the tooth;
-  // a regression to the scratch round-trip fails all three trials.
-  // Absolute warm times drift with host load (pre-M272 heavy median measured
-  // 0.43-0.90ms across runs; post-M272 0.21-0.35ms), so a fixed ms bound
-  // cannot separate them reliably. The structural ratio does: the heavy
-  // descriptor's compileStatePatch batches used to round-trip through
-  // applySlotOps twice per batch plus per-slot scratch allocation, inflating
-  // heavy/light to ~20; the fast path keeps it at ~10.
-  // Measured 2026-12-25 (Node v24.15.0, this host, fresh processes,
-  // interleaved warm medians): pre-M272 ratio 19.9-20.9; post-M272
-  // 10.0-14.0 (the light denominator is ~0.02ms, so timer noise widens the
-  // post band upward). Threshold 16 sits below every pre-M272 trial and
-  // above every post-M272 trial observed; interleaving keeps load spikes
-  // common-mode. (One post-M272 trial hit 14.03, hence no tighter bound.)
-  for (let i = 0; i < 5; i += 1) {
+  // Methodology narrowed at takeover (2026-12-25): the original per-call
+  // frontier timers were flaky around the 16 bound (observed post-M272
+  // single-call median ratios 16.1-22.9 across fresh processes; pre-M272
+  // 23.6-40.4) because the light denominator (~0.02ms per call) is below one
+  // timer quantum. Batch timing (128 calls per sample, min-of-5) removes
+  // that noise. Measured on this host with the same batch method
+  // (Node v24.15.0, prebuilt descriptor objects; normalize is verified
+  // below to leave its input reusable across calls): pre-M272 heavy/light
+  // per-op ratio 38.5-46.6 (heavy 0.251-0.269ms/op); post-M272 24.4-26.2
+  // (heavy 0.139-0.156ms/op). Threshold 34 sits below every pre-M272 batch
+  // ratio and above every post-M272 batch ratio observed; a regression to
+  // the applySlotOps scratch round-trip (~2x heavy) fails all samples.
+  // Identical input object reused across calls (output canonical-identical)
+  // is what makes prebuilt batch timing sound; the no-mutation test above
+  // pins the contract for fresh objects.
+  const heavyObj = heavyDescriptor();
+  const heavyCanon = sha(normalizeTemplateDescriptor(heavyObj));
+  assert.equal(sha(normalizeTemplateDescriptor(heavyObj)), heavyCanon);
+  const lightCache = [];
+  for (let i = 0; i < 8; i += 1) lightCache.push(lightDescriptor());
+  const heavyCache = [];
+  for (let i = 0; i < 8; i += 1) heavyCache.push(heavyDescriptor());
+  // Warm both shapes (fresh + cached) so JIT tier-up is complete, then batch.
+  for (let i = 0; i < 10; i += 1) {
+    normalizeTemplateDescriptor(heavyCache[i % 8]);
+    normalizeTemplateDescriptor(lightCache[i % 8]);
     normalizeTemplateDescriptor(heavyDescriptor());
     normalizeTemplateDescriptor(lightDescriptor());
   }
-  const medianOf = (a) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+  const batchPerOp = (pick, n) => {
+    const t0 = performance.now();
+    for (let i = 0; i < n; i += 1) normalizeTemplateDescriptor(pick(i));
+    return (performance.now() - t0) / n;
+  };
   let bestRatio = Infinity;
   let bestHeavy = Infinity;
   let bestLight = Infinity;
-  for (let trial = 0; trial < 3; trial += 1) {
-    const heavies = [];
-    const lights = [];
-    for (let i = 0; i < 21; i += 1) {
-      let t0 = performance.now();
-      normalizeTemplateDescriptor(lightDescriptor());
-      lights.push(performance.now() - t0);
-      t0 = performance.now();
-      normalizeTemplateDescriptor(heavyDescriptor());
-      heavies.push(performance.now() - t0);
-    }
-    const heavyMed = medianOf(heavies);
-    const lightMed = medianOf(lights);
-    const ratio = heavyMed / lightMed;
-    if (ratio < bestRatio) { bestRatio = ratio; bestHeavy = heavyMed; bestLight = lightMed; }
-    if (bestRatio < 16) break;
+  for (let trial = 0; trial < 5; trial += 1) {
+    const lightMs = batchPerOp((i) => lightCache[i % 8], 128);
+    const heavyMs = batchPerOp((i) => heavyCache[i % 8], 128);
+    const ratio = heavyMs / lightMs;
+    if (ratio < bestRatio) { bestRatio = ratio; bestHeavy = heavyMs; bestLight = lightMs; }
   }
-  assert.ok(bestRatio < 16,
-    `heavy/light best-of-3 warm-median ratio=${bestRatio.toFixed(2)} (heavy=${bestHeavy.toFixed(3)}ms light=${bestLight.toFixed(3)}ms) must stay < 16; pre-M272 measures ~20 on every trial`);
+  assert.ok(bestRatio < 34,
+    `heavy/light best-of-5 batch ratio=${bestRatio.toFixed(2)} (heavy=${bestHeavy.toFixed(3)}ms/op light=${bestLight.toFixed(3)}ms/op) must stay < 34; pre-M272 measures 38-47 with this method`);
+  // Absolute guard only: batch minima drift up ~2.5x under parallel-test host
+  // load (observed 0.39-0.40ms/op in failing runs vs 0.14-0.17ms/op idle),
+  // common-mode with the light denominator, so the ratio above is the tooth.
   assert.ok(bestHeavy < 0.65,
-    `heavy normalize median=${bestHeavy.toFixed(3)}ms must stay < 0.65ms generous guard`);
+    `heavy normalize batch=${bestHeavy.toFixed(3)}ms/op must stay < 0.65ms generous guard`);
 });
