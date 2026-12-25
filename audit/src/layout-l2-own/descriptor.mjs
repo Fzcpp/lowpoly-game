@@ -17,7 +17,7 @@ const RAW_PATCH_NAMED_OPS = new Set([
   'setstyle', 'style', 'settext', 'text', 'insertnode', 'insert',
   'removesubtree', 'removenode', 'remove', 'movenode', 'move',
   'invalidate', 'dirty', 'setchildrenorder', 'setviewport',
-  'upsertstyle', 'upsertext', 'reset', 'full',
+  'upsertstyle', 'upserttext', 'upsertext', 'reset', 'full',
 ]);
 
 export function createUnsupportedPatchInputError(message, code = 'UNSUPPORTED_PATCH_OP', detail = undefined) {
@@ -758,8 +758,10 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
   }
 
   const removeSubtree = (ref) => {
-    const key = resolveModelKey(next, ref);
-    if (key === undefined || key === null || !next.nodes.has(key)) return;
+    const key = resolveExistingModelKey(next, ref);
+    if (key === undefined || key === null || !next.nodes.has(key)) {
+      throw createUnsupportedPatchInputError(`applyRawPatchToModel: remove references missing node ${String(ref)} (node does not exist)`, 'MISSING_NODE_REF', { ref, key: key !== undefined && key !== null ? key : null });
+    }
     const toDelete = new Set([key]);
     let grew = true;
     while (grew) {
@@ -823,7 +825,7 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
     movedNode.lk2Order = targetIdx;
   };
 
-  const upsertNode = (raw, defaultOrder) => {
+  const upsertNode = (raw, defaultOrder, opts = {}) => {
     if (!isPlainObject(raw)) return;
     if (raw.remove === true) {
       removeSubtree(extractNodeKey(raw));
@@ -836,6 +838,9 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       key = resolveModelKey(next, raw);
     }
     if (key === undefined || key === null) key = extractNodeKey(raw, undefined);
+    if (key !== undefined && key !== null && !next.nodes.has(key) && !opts.allowCreate) {
+      assertExplicitNodeCreation(next, raw, key);
+    }
     const prev = next.nodes.get(key);
     const isNew = !prev;
     const hasStyleField = raw.style !== undefined || raw.computedStyle !== undefined;
@@ -872,7 +877,14 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       }
       if (raw.tag !== undefined || raw.tagName !== undefined) entry.tag = String(raw.tag ?? raw.tagName);
       if (raw.parentKey !== undefined || raw.parentId !== undefined || raw.parent !== undefined || raw.newParentId !== undefined) {
-        entry.parentKey = resolveModelKey(next, extractParentRef(raw));
+        const parentRef = extractParentRef(raw);
+        if (parentRef !== undefined && parentRef !== null && parentRef !== -1 && parentRef !== ROOT_SENTINEL) {
+          const resolvedParent = resolveExistingModelKey(next, parentRef);
+          if (resolvedParent === undefined || (resolvedParent !== null && !next.nodes.has(resolvedParent))) {
+            throw createUnsupportedPatchInputError(`applyRawPatchToModel: patch.nodes upsert for node ${String(key)} references missing parent node ${String(parentRef)} (node does not exist)`, 'MISSING_NODE_REF', { key, ref: parentRef });
+          }
+        }
+        entry.parentKey = resolveModelKey(next, parentRef);
       }
       if (raw.order !== undefined) { entry.order = Number(raw.order); entry.lk2Order = Number(raw.order); }
       if (raw.intrinsic !== undefined) entry.intrinsic = raw.intrinsic ? Array.from(raw.intrinsic) : null;
@@ -992,6 +1004,18 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       if (isInvalidateOpEntry(op)) explicitInvalidate = true;
       flushLk2Segment();
       if (!op.op && (op.prop || op.property)) {
+        const explicitTargetRef = firstDefined(op, ['key', 'nodeKey', 'nodeId', 'id']);
+        if (op.nodeLocalIndex !== undefined || op.localNodeIndex !== undefined) {
+          const localKey = modelKeyAtLocal(next, Number(op.nodeLocalIndex ?? op.localNodeIndex));
+          if (localKey === undefined || !next.nodes.has(localKey)) {
+            throw createUnsupportedPatchInputError(`applyRawPatchToModel: prop op at ops[${opIndex}] references missing local node index ${String(op.nodeLocalIndex ?? op.localNodeIndex)} (node does not exist)`, 'MISSING_NODE_REF', { index: opIndex, ref: op.nodeLocalIndex ?? op.localNodeIndex });
+          }
+        } else if (explicitTargetRef !== undefined && explicitTargetRef !== null) {
+          const existingKey = resolveExistingModelKey(next, explicitTargetRef);
+          if (existingKey === undefined || existingKey === null || !next.nodes.has(existingKey)) {
+            throw createUnsupportedPatchInputError(`applyRawPatchToModel: prop op at ops[${opIndex}] references missing node ${String(explicitTargetRef)} (node does not exist)`, 'MISSING_NODE_REF', { index: opIndex, ref: explicitTargetRef });
+          }
+        }
         const tKey = op.nodeLocalIndex !== undefined || op.localNodeIndex !== undefined
           ? modelKeyAtLocal(next, Number(op.nodeLocalIndex ?? op.localNodeIndex))
           : resolveModelKey(next, op);
@@ -1019,21 +1043,49 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
           throw createUnsupportedPatchInputError(`applyRawPatchToModel: ${name} op at ops[${opIndex}] is missing target key/nodeId`, 'MISSING_NODE_REF', { index: opIndex });
         }
       }
+      if (name === 'setstyle' || name === 'style' || name === 'settext' || name === 'text') {
+        const existingKey = resolveExistingModelKey(next, targetRefRaw);
+        if (existingKey === undefined || existingKey === null || !next.nodes.has(existingKey)) {
+          throw createUnsupportedPatchInputError(`applyRawPatchToModel: ${name} op at ops[${opIndex}] references missing node ${String(targetRefRaw)} (node does not exist)`, 'MISSING_NODE_REF', { index: opIndex, ref: targetRefRaw, key: existingKey !== undefined && existingKey !== null ? existingKey : null });
+        }
+      } else if (name === 'movenode' || name === 'move') {
+        const existingKey = resolveExistingModelKey(next, targetRefRaw);
+        if (existingKey === undefined || existingKey === null || !next.nodes.has(existingKey)) {
+          throw createUnsupportedPatchInputError(`applyRawPatchToModel: ${name} op at ops[${opIndex}] references missing node ${String(targetRefRaw)} (node does not exist)`, 'MISSING_NODE_REF', { index: opIndex, ref: targetRefRaw, key: existingKey !== undefined && existingKey !== null ? existingKey : null });
+        }
+        const newParentRaw = firstDefined(op, ['parentKey', 'parentId', 'newParentId']);
+        if (newParentRaw !== undefined && newParentRaw !== null && newParentRaw !== -1 && newParentRaw !== ROOT_SENTINEL) {
+          const resolvedParentCheck = resolveExistingModelKey(next, newParentRaw);
+          if (resolvedParentCheck === undefined || (resolvedParentCheck !== null && !next.nodes.has(resolvedParentCheck))) {
+            throw createUnsupportedPatchInputError(`applyRawPatchToModel: ${name} op at ops[${opIndex}] references missing parent node ${String(newParentRaw)} (parent node does not exist)`, 'MISSING_NODE_REF', { index: opIndex, ref: newParentRaw, parentRef: newParentRaw });
+          }
+        }
+      }
       if (name === 'setstyle' || name === 'style') {
         upsertNode({ key, style: op.style || op.props || op.value || {} });
       } else if (name === 'settext' || name === 'text') {
         upsertNode({ key, text: op.text !== undefined ? String(op.text) : (op.value !== undefined ? String(op.value) : ''), ...(op.textBundle || op.bundle ? { textBundle: op.textBundle || op.bundle } : {}) });
       } else if (name === 'insertnode' || name === 'insert') {
-        upsertNode(op.record || op.node || op);
+        const recRaw = op.record || op.node || op;
+        const insertParentRef = extractParentRef(recRaw);
+        if (insertParentRef !== undefined && insertParentRef !== null && insertParentRef !== -1 && insertParentRef !== ROOT_SENTINEL) {
+          const resolvedInsertParent = resolveExistingModelKey(next, insertParentRef);
+          if (resolvedInsertParent === undefined || (resolvedInsertParent !== null && !next.nodes.has(resolvedInsertParent))) {
+            throw createUnsupportedPatchInputError(`applyRawPatchToModel: ${name} op at ops[${opIndex}] references missing parent node ${String(insertParentRef)} (parent node does not exist)`, 'MISSING_NODE_REF', { index: opIndex, ref: insertParentRef, parentRef: insertParentRef });
+          }
+        }
+        upsertNode(op.record || op.node || op, undefined, { allowCreate: true });
       } else if (name === 'removesubtree' || name === 'removenode' || name === 'remove') {
         removeSubtree(key !== undefined && key !== null ? key : firstDefined(op, ['key', 'nodeKey', 'nodeId', 'id']));
       } else if (name === 'movenode' || name === 'move') {
         const newParentRaw = firstDefined(op, ['parentKey', 'parentId', 'newParentId']);
-        const resolvedParent = newParentRaw === undefined || newParentRaw === null ? null : resolveModelKey(next, newParentRaw);
+        const resolvedParent = newParentRaw === undefined || newParentRaw === null || newParentRaw === -1 || newParentRaw === ROOT_SENTINEL ? null : resolveModelKey(next, newParentRaw);
         const moved = next.nodes.get(key);
         if (moved && (resolvedParent === null || next.nodes.has(resolvedParent)) && resolvedParent !== key) {
           placeNodeAtSiblingIndex(key, resolvedParent, op.order !== undefined ? Number(op.order) : null);
           changedKeys.add(key);
+        } else {
+          throw createUnsupportedPatchInputError(`applyRawPatchToModel: ${name} op at ops[${opIndex}] could not move node ${String(targetRefRaw)} (missing node or parent)`, 'MISSING_NODE_REF', { index: opIndex, ref: targetRefRaw, key });
         }
       } else if (name === 'invalidate' || name === 'dirty') {
         explicitInvalidate = true;
@@ -1043,19 +1095,25 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
         } else forceFull = true;
       } else if (name === 'setchildrenorder') {
         const ids = op.childKeys || op.childIds || op.children || [];
-        const parentKeyForOrder = key !== undefined && key !== null ? key : resolveModelKey(next, op.parentKey);
+        const parentKeyForOrder = key !== undefined && key !== null && next.nodes.has(key)
+          ? key
+          : resolveExistingModelKey(next, op.parentKey);
+        if (op.parentKey !== undefined && op.parentKey !== null && parentKeyForOrder !== null && (parentKeyForOrder === undefined || !next.nodes.has(parentKeyForOrder))) {
+          throw createUnsupportedPatchInputError(`applyRawPatchToModel: setchildrenorder op at ops[${opIndex}] references missing parent node ${String(op.parentKey)} (parent node does not exist)`, 'MISSING_NODE_REF', { index: opIndex, ref: op.parentKey });
+        }
         ids.forEach((ck, idx) => {
-          const rk = resolveModelKey(next, ck);
-          if (next.nodes.has(rk)) {
-            next.nodes.get(rk).order = idx;
-            next.nodes.get(rk).lk2Order = idx;
-            next.nodes.get(rk).parentKey = parentKeyForOrder ?? null;
-            changedKeys.add(rk);
+          const rk = resolveExistingModelKey(next, ck);
+          if (rk === undefined || rk === null || !next.nodes.has(rk)) {
+            throw createUnsupportedPatchInputError(`applyRawPatchToModel: setchildrenorder op at ops[${opIndex}] references missing child node ${String(ck)} (node does not exist)`, 'MISSING_NODE_REF', { index: opIndex, ref: ck });
           }
+          next.nodes.get(rk).order = idx;
+          next.nodes.get(rk).lk2Order = idx;
+          next.nodes.get(rk).parentKey = parentKeyForOrder ?? null;
+          changedKeys.add(rk);
         });
       } else if (name === 'setviewport') {
         next.viewport = normalizeViewportInput(op.viewport || op, next.viewport);
-      } else if (name === 'upsertstyle' || name === 'upsertext') {
+      } else if (name === 'upsertstyle' || name === 'upserttext' || name === 'upsertext') {
         forceFull = true;
       } else if (name === 'reset' || name === 'full') {
         forceFull = true;
@@ -1096,6 +1154,46 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
     lk2Styles: lk2StylesMap,
     lk2Texts: lk2TextsMap,
   };
+}
+
+export function resolveExistingModelKey(model, ref) {
+  if (ref === undefined || ref === null || ref === -1 || ref === ROOT_SENTINEL) return null;
+  if (ref && typeof ref === 'object') {
+    const localIdx = ref.nodeLocalIndex ?? ref.localNodeIndex ?? ref.targetLocalIndex;
+    if (localIdx !== undefined && localIdx !== null) {
+      const k = modelKeyAtLocal(model, Number(localIdx));
+      return k === undefined ? undefined : k;
+    }
+    if (ref.kernelNodeId !== undefined && ref.kernelNodeId !== null) return resolveExistingModelKey(model, ref.kernelNodeId);
+    if (ref.key !== undefined && ref.key !== null) return resolveExistingModelKey(model, ref.key);
+    if (ref.nodeKey !== undefined && ref.nodeKey !== null) return resolveExistingModelKey(model, ref.nodeKey);
+    if (ref.nodeId !== undefined && ref.nodeId !== null) return resolveExistingModelKey(model, ref.nodeId);
+    if (ref.id !== undefined && ref.id !== null) return resolveExistingModelKey(model, ref.id);
+    return undefined;
+  }
+  if (model.nodes.has(ref)) return ref;
+  if (model.keyById.has(ref)) return model.keyById.get(ref);
+  if (typeof ref === 'string' && /^\d+$/.test(ref) && model.keyById.has(Number(ref))) return model.keyById.get(Number(ref));
+  return undefined;
+}
+
+function assertExplicitNodeCreation(model, raw, key) {
+  const parentRef = extractParentRef(raw);
+  const hasExplicitParent = parentRef !== undefined;
+  if (hasExplicitParent && parentRef !== null && parentRef !== -1 && parentRef !== ROOT_SENTINEL) {
+    const resolvedParent = resolveExistingModelKey(model, parentRef);
+    if (resolvedParent === undefined) {
+      throw createUnsupportedPatchInputError(`applyRawPatchToModel: patch.nodes upsert for node ${String(key)} references missing parent node ${String(parentRef)} (node does not exist)`, 'MISSING_NODE_REF', { key: key !== undefined && key !== null ? key : null, ref: parentRef });
+    }
+  }
+  if (hasExplicitParent) return;
+  if (raw.__isNewNode === true || raw.isNew === true || raw.__explicitCreate === true || raw.create === true) return;
+  if (raw.order !== undefined || raw.lk2Order !== undefined) return;
+  if (raw.tag !== undefined || raw.tagName !== undefined) return;
+  if (Array.isArray(raw.children)) return;
+  if (raw.intrinsic !== undefined || raw.colSpan !== undefined || raw.rowSpan !== undefined) return;
+  const refForMessage = key !== undefined && key !== null ? key : extractNodeKey(raw, undefined);
+  throw createUnsupportedPatchInputError(`applyRawPatchToModel: patch.nodes upsert references missing node ${String(refForMessage)} (node does not exist); a style/text-only patch to a nonexistent or deleted node is not an implicit create — use an explicit insert record with parentKey/order to create a node`, 'MISSING_NODE_REF', { key: refForMessage, ref: refForMessage });
 }
 
 export function resolveModelKey(model, ref) {
@@ -1190,7 +1288,7 @@ export function isLk2SingleOp(op) {
   if (typeof rawOp !== 'string') return false;
   const name = rawOp.replace(/[_\-\s]/g, '').toLowerCase();
   if (name === 'upsertstyle') return op.styleId !== undefined && op.style !== undefined;
-  if (name === 'upsertext') return (op.textId !== undefined || op.textRef !== undefined) && (op.bundle !== undefined || op.textBundle !== undefined);
+  if (name === 'upserttext' || name === 'upsertext') return (op.textId !== undefined || op.textRef !== undefined) && (op.bundle !== undefined || op.textBundle !== undefined);
   if (name === 'reset') return true;
   if (name === 'insertnode') {
     const rec = op.record || op.node || null;
@@ -1264,8 +1362,10 @@ function applyRawPatchToModelWithoutOps(prevModel, patch, options) {
   const removeRefs = (patch && (patch.remove || patch.removeKeys)) || [];
   const removedSet = new Set();
   for (const ref of removeRefs) {
-    const key = resolveModelKey(next, ref);
-    if (!next.nodes.has(key)) continue;
+    const key = resolveExistingModelKey(next, ref);
+    if (key === undefined || key === null || !next.nodes.has(key)) {
+      throw createUnsupportedPatchInputError(`applyRawPatchToModelWithoutOps: remove references missing node ${String(ref)} (node does not exist)`, 'MISSING_NODE_REF', { ref, key: key !== undefined && key !== null ? key : null });
+    }
     const stack = [key];
     while (stack.length) {
       const cur = stack.pop();
@@ -1280,9 +1380,16 @@ function applyRawPatchToModelWithoutOps(prevModel, patch, options) {
     if (idx >= 0) next.order.splice(idx, 1);
   }
   for (const raw of patch.nodes || []) {
-    const key = raw.key !== undefined ? raw.key : raw.nodeId;
+    const resolvedKey = resolveExistingModelKey(next, raw);
+    if (resolvedKey === undefined || resolvedKey === null) {
+      const refForMessage = raw.key !== undefined ? raw.key : raw.nodeId;
+      throw createUnsupportedPatchInputError(`applyRawPatchToModelWithoutOps: patch.nodes upsert references missing node ${String(refForMessage)} (node does not exist)`, 'MISSING_NODE_REF', { ref: refForMessage, key: null });
+    }
+    const key = resolvedKey;
     const node = next.nodes.get(key);
-    if (!node) continue;
+    if (!node) {
+      throw createUnsupportedPatchInputError(`applyRawPatchToModelWithoutOps: patch.nodes upsert references missing node ${String(key)} (node does not exist)`, 'MISSING_NODE_REF', { ref: key, key });
+    }
     if (raw.style) node.style = mergeOwnKernelStyle(node.style || {}, raw.style, { rootPx });
     if (raw.text !== undefined) { node.text = String(raw.text); delete node.textBundle; delete node.advances; node.textBundle = buildTextBundle({ text: node.text, style: node.style }, { fontMetricsProvider: options.fontMetricsProvider || null, metricsRev: options.metricsRev || 0, rootPx }); }
     changedKeys.push(key);
@@ -1327,6 +1434,21 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
     if (next.keyById.has(num)) return next.keyById.get(num);
     if (next.nodes.has(num)) return num;
     return num;
+  };
+  const requireExistingNodeForLk2Op = (opName, nodeId) => {
+    const key = keyFromLk2Id(nodeId);
+    if (!next.nodes.has(key)) {
+      throw createUnsupportedPatchInputError(`${opName} node ${String(nodeId)} does not exist`, 'MISSING_NODE_REF', { ref: nodeId, key: null });
+    }
+    return key;
+  };
+  const requireExistingParentForLk2Op = (opName, parentId) => {
+    if (parentId === null || parentId === undefined || parentId === ROOT_SENTINEL) return null;
+    const parentKey = keyFromLk2Id(parentId);
+    if (!next.nodes.has(parentKey)) {
+      throw createUnsupportedPatchInputError(`${opName} new parent ${String(parentId)} does not exist`, 'MISSING_NODE_REF', { ref: parentId, key: null });
+    }
+    return parentKey;
   };
 
   const changedKeys = new Set();
@@ -1378,7 +1500,7 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         const key = next.keyById.get(rec.id) !== undefined && next.nodes.has(next.keyById.get(rec.id))
           ? next.keyById.get(rec.id)
           : rec.id;
-        const parentKey = rec.parentId === null || rec.parentId === ROOT_SENTINEL ? null : keyFromLk2Id(rec.parentId);
+        const parentKey = requireExistingParentForLk2Op('InsertNode', rec.parentId);
         const styleObj = tableEntryStyle(styles.get(rec.styleId) || {}, rootPx);
         const entry = {
           key,
@@ -1412,7 +1534,7 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         break;
       }
       case LK2_OPCODES.REMOVE_SUBTREE: {
-        const key = keyFromLk2Id(op.nodeId);
+        const key = requireExistingNodeForLk2Op('RemoveSubtree', op.nodeId);
         const toRemove = new Set([key]);
         let grew = true;
         while (grew) {
@@ -1448,10 +1570,10 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         break;
       }
       case LK2_OPCODES.MOVE_NODE: {
-        const key = keyFromLk2Id(op.nodeId);
+        const key = requireExistingNodeForLk2Op('MoveNode', op.nodeId);
         const node = next.nodes.get(key);
-        const newParentKey = op.parentId === null || op.parentId === ROOT_SENTINEL ? null : keyFromLk2Id(op.parentId);
-        if (!node || (newParentKey !== null && !next.nodes.has(newParentKey)) || newParentKey === key || isAncestorInModel(next, key, newParentKey)) {
+        const newParentKey = requireExistingParentForLk2Op('MoveNode', op.parentId);
+        if (newParentKey === key || isAncestorInModel(next, key, newParentKey)) {
           forceFull = true;
         } else {
           node.parentKey = newParentKey;
@@ -1464,18 +1586,14 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         break;
       }
       case LK2_OPCODES.SET_CHILDREN_ORDER: {
-        const pk = op.parentId === null || op.parentId === ROOT_SENTINEL ? null : keyFromLk2Id(op.parentId);
+        const pk = requireExistingParentForLk2Op('SetChildrenOrder', op.parentId);
         op.childIds.forEach((cid, idx) => {
-          const ck = keyFromLk2Id(cid);
+          const ck = requireExistingNodeForLk2Op('SetChildrenOrder', cid);
           const child = next.nodes.get(ck);
-          if (child) {
-            child.lk2Order = idx;
-            child.order = idx;
-            child.parentKey = pk;
-            changedKeys.add(ck);
-          } else {
-            forceFull = true;
-          }
+          child.lk2Order = idx;
+          child.order = idx;
+          child.parentKey = pk;
+          changedKeys.add(ck);
         });
         touchedLayout = true;
         nonLayoutOnly = false;
@@ -1483,10 +1601,10 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
       }
       case LK2_OPCODES.SET_STYLE: {
         // LK2 SET_STYLE (0x05) = full style record replacement.
-        const key = keyFromLk2Id(op.nodeId);
+        const key = requireExistingNodeForLk2Op('SetStyle', op.nodeId);
         const node = next.nodes.get(key);
         const st = styles.get(op.styleId);
-        if (!node || !st) {
+        if (!st) {
           forceFull = true;
         } else {
           const nextStyle = tableEntryStyle(st, rootPx);
@@ -1501,10 +1619,10 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         break;
       }
       case LK2_OPCODES.SET_TEXT: {
-        const key = keyFromLk2Id(op.nodeId);
+        const key = requireExistingNodeForLk2Op('SetText', op.nodeId);
         const node = next.nodes.get(key);
         const bundle = texts.get(op.textRef);
-        if (!node || !bundle) {
+        if (!bundle) {
           forceFull = true;
         } else {
           node.textBundle = bundle;
