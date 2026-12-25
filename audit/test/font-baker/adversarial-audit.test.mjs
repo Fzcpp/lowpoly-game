@@ -191,6 +191,67 @@ test('adversarial: encoder rejects zero-width kern pairs, unknown kern encodings
   );
 });
 
+test('adversarial: decoder rejects zero-kern entries in both f32 and quantized modes (non-canonical listed zero)', () => {
+  const f32Bytes = encodeFontMetricsBinary(makePackage({ kernPairs: [[65, 86, -1]] }));
+  const f32Secs = sectionMap(f32Bytes);
+  const zeroF32 = patchAndRehash(f32Bytes, (view) => {
+    view.setFloat32(f32Secs[4].offset + 8, 0, true);
+  });
+  assert.throws(() => decodeFontMetricsBinary(zeroF32), /FBM1 decode error:.*zero kern adjust/);
+
+  const quantBytes = encodeFontMetricsBinary(makePackage({ kernPairs: [[65, 86, -1]] }), { quantizeKern: true });
+  const quantSecs = sectionMap(quantBytes);
+  const zeroQuant = patchAndRehash(quantBytes, (view) => {
+    view.setInt16(quantSecs[4].offset + 4, 0, true);
+  });
+  assert.throws(() => decodeFontMetricsBinary(zeroQuant), /FBM1 decode error:.*zero kern adjust/);
+});
+
+test('adversarial: semantically-equal weight/family aliases agree (bold=700, normal=400, quoting-only family difference)', () => {
+  const base = makePackage();
+  const style = base.style;
+
+  const boldTop = normalizeFontMetricsPackage(makePackage({
+    fontWeight: 'bold',
+    style: { ...style, fontWeight: '700' },
+  }));
+  assert.equal(boldTop.fontKeyId, computeFontMetricsId({ ...style, fontWeight: '700' }));
+
+  assert.doesNotThrow(() => normalizeFontMetricsPackage(makePackage({
+    fontWeight: '700',
+    style: { ...style, fontWeight: 'bold' },
+  })));
+  assert.doesNotThrow(() => normalizeFontMetricsPackage(makePackage({
+    fontWeight: '400',
+    style: { ...style, fontWeight: 'normal' },
+  })));
+  assert.doesNotThrow(() => normalizeFontMetricsPackage(makePackage({
+    fontWeight: 'normal',
+    style: { ...style, fontWeight: '400' },
+  })));
+  assert.doesNotThrow(() => normalizeFontMetricsPackage(makePackage({
+    fontFamily: 'DejaVu Sans, sans-serif',
+  })));
+  assert.doesNotThrow(() => normalizeFontMetricsPackage(makePackage({
+    fontFamily: "'DejaVu Sans',sans-serif",
+  })));
+
+  assert.throws(
+    () => normalizeFontMetricsPackage(makePackage({
+      fontWeight: 'bold',
+      style: { ...style, fontWeight: '400' },
+    })),
+    /fontWeight .* conflicts with style\.fontWeight/,
+  );
+  assert.throws(
+    () => normalizeFontMetricsPackage(makePackage({
+      fontFamily: 'DejaVu Sans, sans-serif',
+      style: { ...style, fontFamily: '"Noto Sans", sans-serif' },
+    })),
+    /fontFamily .* conflicts with style\.fontFamily/,
+  );
+});
+
 test('adversarial: decoder rejects non-canonical UTF-8 bytes in META strings instead of lossy U+FFFD replacement', () => {
   const bytes = encodeFontMetricsBinary(makePackage());
   const secs = sectionMap(bytes);

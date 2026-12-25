@@ -5,7 +5,7 @@ import {
   normalizeReferenceProbes,
 } from '../../src/text-l1/font-generation.mjs';
 import { createAdvanceCache } from '../../src/text-l1/advance-cache.mjs';
-import { computeFontMetricsId, computeFontMetricsKey } from '../../src/lk2/style-font-id.mjs';
+import { computeFontMetricsId, computeFontMetricsKey, normalizeFamilyList } from '../../src/lk2/style-font-id.mjs';
 
 export const FBM_MAGIC = 'FBM1';
 export const FBM_VERSION = 1;
@@ -86,7 +86,8 @@ const PROBE_STRING_MAX_BYTES = 64 * 1024;
  *   - 可选 i16 量化模式（options.quantizeKern=true，flag bit0=1）：`kernCount` 条 8 字节记录
  *     `(leftCp:u16, rightCp:u16, adjustQ:i16, reserved:u16=0)`，adjust = adjustQ / 256 px（1/256 px 步长），
  *     最大舍入误差为 1/512 px ≈ 0.001953125 px（远小于 0.5px 门），仅支持 BMP 内 codePoint（<=0xFFFF）且 |adjust| <= 127.99609375。
- *   两种模式下 (leftCp, rightCp) 均按字典序严格递增且不重复；未列出的字对 kern 语义为 0。
+ *   两种模式下 (leftCp, rightCp) 均按字典序严格递增且不重复；未列出的字对 kern 语义为 0，
+ *   adjust === 0 的条目为非规范形，编码与解码均拒绝（量化后舍入为 0 同理）。
  *
  * 精度与 letterSpacing 口径：
  *   advance0 与 kern 均在 `letterSpacing='0px'` 下测量（Chrome canvas 对每个字形后附加 letterSpacing），
@@ -425,14 +426,22 @@ export function normalizeFontMetricsPackage(data, options = {}) {
     throw new RangeError('fontString must be non-empty when provided');
   }
 
-  const assertAliasAgree = (topName, topValue, styleName, styleValue) => {
+  const canonicalWeight = (value) => {
+    const raw = String(value).trim().toLowerCase();
+    if (raw === 'normal' || raw === '') return '400';
+    if (raw === 'bold') return '700';
+    return raw;
+  };
+  const assertAliasAgree = (topName, topValue, styleName, styleValue, canonicalize) => {
     if (topValue === undefined || styleValue === undefined) return;
-    if (String(topValue) !== String(styleValue)) {
+    const topCmp = canonicalize ? canonicalize(topValue) : String(topValue);
+    const styleCmp = canonicalize ? canonicalize(styleValue) : String(styleValue);
+    if (topCmp !== styleCmp) {
       throw new RangeError(`${topName} ${JSON.stringify(String(topValue))} conflicts with style.${styleName} ${JSON.stringify(String(styleValue))}`);
     }
   };
-  assertAliasAgree('fontFamily', data.fontFamily, 'fontFamily', style.fontFamily);
-  assertAliasAgree('fontWeight', data.fontWeight, 'fontWeight', style.fontWeight);
+  assertAliasAgree('fontFamily', data.fontFamily, 'fontFamily', style.fontFamily, (v) => JSON.stringify(normalizeFamilyList(v)));
+  assertAliasAgree('fontWeight', data.fontWeight, 'fontWeight', style.fontWeight, canonicalWeight);
   assertAliasAgree('fontStyle', data.fontStyle, 'fontStyle', style.fontStyle);
   assertAliasAgree('fontKerning', data.fontKerning, 'fontKerning', style.fontKerning);
   assertAliasAgree('fontVariantNumeric', data.fontVariantNumeric, 'fontVariantNumeric', style.fontVariantNumeric);
@@ -908,6 +917,7 @@ function decodeFontMetricsBinaryInner(buf) {
       value = readFiniteF32(kernReader, `kernPairs[${i}].adjust`);
     }
     if (l > MAX_CODE_POINT || r > MAX_CODE_POINT) throw decodeError(`kern pair code point out of range at index ${i}`);
+    if (value === 0) throw decodeError(`zero kern adjust for (${l}, ${r}) at index ${i} must be omitted (unlisted pairs mean 0)`);
     const pairKey = l * 0x110000 + r;
     if (pairKey <= prevPairKey) throw decodeError(`duplicate or unsorted kern pair at index ${i} (${l}, ${r})`);
     prevPairKey = pairKey;
