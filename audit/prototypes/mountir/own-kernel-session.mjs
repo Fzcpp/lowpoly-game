@@ -57,12 +57,16 @@ export function emptyControllerMountSegments() {
   };
 }
 
+/** M270-R2: cached like the bridge estimator; the 2000-call loop runs once per process. */
+let _controllerPerfNowOverheadMs = null;
 export function estimateControllerPerfNowOverheadMs() {
+  if (_controllerPerfNowOverheadMs !== null) return _controllerPerfNowOverheadMs;
   const n = 2000;
   const t0 = perfNow();
   for (let i = 0; i < n; i += 1) perfNow();
   const dt = perfNow() - t0;
-  return Number.isFinite(dt) && dt > 0 ? dt / n : 0;
+  _controllerPerfNowOverheadMs = Number.isFinite(dt) && dt > 0 ? dt / n : 0;
+  return _controllerPerfNowOverheadMs;
 }
 
 export function parseFixedPxWidth(rawWidth) {

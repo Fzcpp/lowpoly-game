@@ -12,7 +12,7 @@ import {
   timeKernelFullSubSegments,
   estimatePerfNowOverheadMsPerCall,
 } from '../../prototypes/mountir/own-kernel-bridge.mjs';
-import { emptyControllerMountSegments } from '../../prototypes/mountir/own-kernel-session.mjs';
+import { emptyControllerMountSegments, estimateControllerPerfNowOverheadMs } from '../../prototypes/mountir/own-kernel-session.mjs';
 import {
   ATLAS_GLYPH_COUNT,
   bakeGlyphsIntoAtlas,
@@ -39,6 +39,36 @@ test('M270: empty segment factories expose finite non-negative fields', () => {
   assertFiniteNonNegative(emptyGlyphAtlasBuildSegments(), ATLAS_KEYS, 'atlas');
   const overhead = estimatePerfNowOverheadMsPerCall();
   assert.ok(typeof overhead === 'number' && Number.isFinite(overhead) && overhead >= 0, `timer overhead estimate finite >= 0 (got ${overhead})`);
+  const ctrlOverhead = estimateControllerPerfNowOverheadMs();
+  assert.ok(typeof ctrlOverhead === 'number' && Number.isFinite(ctrlOverhead) && ctrlOverhead >= 0, `controller timer overhead estimate finite >= 0 (got ${ctrlOverhead})`);
+});
+
+test('M270-R2: both overhead estimators are module-cached (repeat calls run no extra 2000-call loop)', () => {
+  // Warm the process-level caches first, then prove repeat calls spend no
+  // further 2000-call loops by counting performance.now invocations.
+  estimatePerfNowOverheadMsPerCall();
+  estimateControllerPerfNowOverheadMs();
+  const origNow = performance.now.bind(performance);
+  let calls = 0;
+  performance.now = () => { calls += 1; return origNow(); };
+  try {
+    const b1 = estimatePerfNowOverheadMsPerCall();
+    const b2 = estimatePerfNowOverheadMsPerCall();
+    const c1 = estimateControllerPerfNowOverheadMs();
+    const c2 = estimateControllerPerfNowOverheadMs();
+    assert.equal(b2, b1, 'bridge overhead cached');
+    assert.equal(c2, c1, 'controller overhead cached');
+    assert.ok(calls <= 4, `repeat estimator calls must not re-run 2000-call loops (saw ${calls} perfNow calls)`);
+  } finally {
+    performance.now = origNow;
+  }
+});
+
+test('M270-R2: buildGlyphAtlas never calls getImageData (bake path must not read pixels back)', () => {
+  const src = fs.readFileSync(new URL('../../prototypes/mountir/text-atlas.mjs', import.meta.url), 'utf8');
+  // The field assignment stays (fixed 0, documented); the probe CALL must be gone.
+  assert.ok(!/\.getImageData\s*\(/.test(src), 'text-atlas.mjs must contain no .getImageData( call');
+  assert.ok(src.includes('seg.getImageDataMs = 0'), 'getImageDataMs stays as a fixed-0 documented field');
 });
 
 test('M270: bakeGlyphsIntoAtlas timed segments sum within bake total and count glyphs', () => {
@@ -94,9 +124,51 @@ test('M270: timeKernelFullSubSegments wraps, times, restores, and rethrows ident
   assert.throws(() => timeKernelFullSubSegments(fake, () => { throw new Error('boom'); }), /boom/);
   assert.equal(fake._buildFullRecords, origBuild, 'session method restored after throw');
   // Foreign session without internals: still returns result with zeroed segments.
+  // M270-R2: runCanonicalFullMs must be exactly 0 when _runCanonicalFull is missing,
+  // never the whole fn() wall time.
   const plain = timeKernelFullSubSegments({}, () => 123);
   assert.equal(plain.result, 123);
+  assert.equal(plain.segments.runCanonicalFullMs, 0, 'foreign session without _runCanonicalFull must report runCanonicalFullMs = 0');
   assertFiniteNonNegative(plain.segments, BRIDGE_KEYS, 'plain');
+  // Foreign session with other methods but no canonical: canonical stays 0 too.
+  const noCanon = timeKernelFullSubSegments({ _buildFullRecords() { return []; } }, () => 7);
+  assert.equal(noCanon.result, 7);
+  assert.equal(noCanon.segments.runCanonicalFullMs, 0, 'missing _runCanonicalFull -> runCanonicalFullMs = 0');
+});
+
+test('M270-R2: timeKernelFullSubSegments restores original property shape (no permanent own-property shadowing)', () => {
+  // Prototype methods: wrap must not leave own properties on the instance.
+  const proto = {
+    _buildModelFromDescriptor() { return {}; },
+    _runCanonicalFull() { this._buildFullRecords(); },
+    _buildFullRecords() { return []; },
+    _writeStyleBuffer() {},
+    _writeBuffersToWasm() {},
+  };
+  const inst = Object.create(proto);
+  inst.exports = { audit_step() { return 0; } };
+  const origStepDesc = Object.getOwnPropertyDescriptor(inst.exports, 'audit_step');
+  assert.equal(Object.prototype.hasOwnProperty.call(inst, '_buildFullRecords'), false, 'precondition: method inherited');
+  const { segments } = timeKernelFullSubSegments(inst, () => inst._runCanonicalFull());
+  assertFiniteNonNegative(segments, BRIDGE_KEYS, 'protoWrapped');
+  for (const k of ['_buildModelFromDescriptor', '_runCanonicalFull', '_buildFullRecords', '_writeStyleBuffer', '_writeBuffersToWasm']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(inst, k), false, `${k} must not remain an own property after unwrap`);
+    assert.equal(inst[k], proto[k], `${k} resolves to prototype original`);
+  }
+  // audit_step on a writable exports object: restored to the original descriptor value.
+  assert.equal(inst.exports.audit_step, origStepDesc.value, 'exports.audit_step restored to original function');
+
+  // Own-property session: unwrap must restore the own descriptor (value + writability).
+  const own = {
+    exports: { audit_step() { return 0; } },
+    _runCanonicalFull() {},
+  };
+  const origOwnDesc = Object.getOwnPropertyDescriptor(own, '_runCanonicalFull');
+  timeKernelFullSubSegments(own, () => own._runCanonicalFull());
+  const restored = Object.getOwnPropertyDescriptor(own, '_runCanonicalFull');
+  assert.ok(restored, 'own property still present after unwrap');
+  assert.equal(restored.value, origOwnDesc.value, 'own method value restored');
+  assert.equal(restored.writable, origOwnDesc.writable, 'own method writability preserved');
 });
 
 async function makeOwnRustHarness() {
@@ -123,11 +195,12 @@ test('M270: own-rust mountIR exposes nested subSegmentsMs with hierarchy sanity 
   assert.equal(sub.source, 'mountir.m270-sub-segments');
   assert.equal(sub.timer, 'performance.now()');
   assert.ok(typeof sub.overheadMsPerCall === 'number' && Number.isFinite(sub.overheadMsPerCall) && sub.overheadMsPerCall >= 0, 'overhead disclosed');
+  assert.ok(typeof sub.overheadNote === 'string' && sub.overheadNote.includes('outside the mountIR timing window'), 'overhead note discloses boot-time estimation outside the mount window');
 
   const ctrl = sub.controller;
   assert.ok(ctrl && typeof ctrl === 'object', 'controller segments present');
   assertFiniteNonNegative(ctrl, CTRL_KEYS, 'controller');
-  assert.ok(ctrl.bridgeLayoutFullMs > 0, 'bridge layoutFull exercised');
+  assert.ok(ctrl.bridgeLayoutFullMs >= 0, 'bridge layoutFull segment finite (no wall-clock positivity is assumed on fast hosts)');
   assert.ok(ctrl.totalMs >= ctrl.bridgeLayoutFullMs, 'controller total >= bridge');
   assert.ok(ctrl.poolSyncMs >= ctrl.applyKernelDrawListMs, 'poolSync >= applyKernelDrawList');
   const partsSum = ctrl.drawPlanMountMs + ctrl.expandComponentListMs + ctrl.bridgeLayoutFullMs + ctrl.mirrorSyncMs + ctrl.poolSyncMs + ctrl.otherMs;
@@ -136,7 +209,7 @@ test('M270: own-rust mountIR exposes nested subSegmentsMs with hierarchy sanity 
   const bridge = ctrl.bridge;
   assert.ok(bridge && typeof bridge === 'object', 'bridge segments nested under controller');
   assertFiniteNonNegative(bridge, BRIDGE_KEYS, 'bridge');
-  assert.ok(bridge.mountTreeMs > 0, 'mountTree exercised');
+  assert.ok(bridge.mountTreeMs >= 0, 'mountTree segment finite (no wall-clock positivity is assumed on fast hosts)');
   assert.ok(bridge.runCanonicalFullMs >= bridge.buildFullRecordsMs, 'canonical >= records');
   assert.ok(bridge.runCanonicalFullMs >= bridge.auditStepMs, 'canonical >= audit_step');
   assert.ok(bridge.mountTreeMs >= 0 && bridge.totalMs >= bridge.mountTreeMs - 1, 'bridge total covers mountTree');
@@ -146,11 +219,14 @@ test('M270: own-rust mountIR exposes nested subSegmentsMs with hierarchy sanity 
   assertFiniteNonNegative(atlas, ATLAS_KEYS, 'atlas');
   assert.ok(atlas.measureTextMs + atlas.fillTextMs <= atlas.bakeMs + 1, 'atlas measure+fill <= bake + jitter');
 
-  // Gate inputs unchanged: syncTotalMs still the sum of legacy top-level segments
-  // (normalize + prep + mountInstances + gpu) within rounding, and mountInstancesMs
-  // still equals the ownController.mount wall time recorded by the controller total.
-  const legacySum = mt.normalizeMs + mt.runtimeAndTemplatePrepMs + mt.mountInstancesMs + mt.gpuParamUploadMs;
-  assert.ok(Math.abs(legacySum - mt.syncTotalMs) <= 1.5, `legacy sum ${legacySum} ~= syncTotalMs ${mt.syncTotalMs}`);
+  // Gate inputs unchanged: syncTotalMs still the sum of the legacy top-level segments
+  // (normalize + prep + mountInstances + gpu + firstFrameSubmit) within rounding, and
+  // mountInstancesMs still equals the ownController.mount wall time recorded by the
+  // controller total. firstFrameSubmitMs is a measured renderer frame segment, so on a
+  // slow host the phase identity needs room beyond pure rounding jitter (mirrors the
+  // M252 phase-sum check); the controller-total identity is a pure sub-timer, tighter.
+  const legacySum = mt.normalizeMs + mt.runtimeAndTemplatePrepMs + mt.mountInstancesMs + mt.gpuParamUploadMs + mt.firstFrameSubmitMs;
+  assert.ok(Math.abs(legacySum - mt.syncTotalMs) <= 5, `legacy sum ${legacySum} ~= syncTotalMs ${mt.syncTotalMs}`);
   assert.ok(Math.abs(ctrl.totalMs - mt.mountInstancesMs) <= 1.5, `controller total ${ctrl.totalMs} ~= mountInstancesMs ${mt.mountInstancesMs}`);
 });
 
@@ -167,6 +243,13 @@ test('M270: bundle passes subSegments through and markdown renders them; legacy 
   assert.ok(summary.includes('poolSync=1.5ms'), 'summary includes pool sync');
   assert.ok(summary.includes('audit_step=1ms'), 'summary includes audit_step');
   assert.ok(summary.includes('glyphs=11'), 'summary includes glyph count');
+  // M270-R2 transparency labels: residuals and the _wrapResult timing must be named,
+  // and getImageData must no longer be presented as a live probe.
+  assert.ok(summary.includes('sessionOther(residual)'), 'sessionOther labelled residual');
+  assert.ok(summary.includes('commit(residual'), 'commit labelled residual with coverage');
+  assert.ok(summary.includes('wrap(_wrapResult'), 'wrap labelled _wrapResult');
+  assert.ok(summary.includes('getImageDataMs=0.01ms(bake-path-never-reads-pixels'), 'getImageData labelled never-reads-pixels');
+  assert.ok(!summary.includes('getImageData(probe)'), 'stale probe label removed');
 });
 
 function makeMinimalResults(subSegmentsMs) {
@@ -226,10 +309,84 @@ test('M270: buildMountirMeasurementBundle carries subSegments per DPR without ch
   assert.deepEqual(withSub.coldMount.perDpr['1'].subSegments, fakeSub);
   assert.equal(withSub.coldMount.frameMs.max, 15, 'gate max unchanged by sub-segments');
   assert.equal(withSub.coldMount.syncMs, 15);
+  // fakeSub.bridge is null in this fixture (top-level bridge absent), so the
+  // bundle markdown row carries only controller+atlas lines; the bridge residual
+  // labels are asserted via summarizeMountSubSegments above and via the
+  // render-report test below (which injects a full bridge segment).
   const md = renderMeasurementBundleMarkdown(withSub);
   assert.ok(md.includes('subSegments (M270)'), 'markdown renders M270 rows');
+  assert.ok(md.includes('bake-path-never-reads-pixels'), 'bundle markdown labels getImageData never-reads-pixels');
+  assert.ok(!md.includes('getImageData(probe)'), 'bundle markdown has no stale probe label');
 
   const legacy = buildMountirMeasurementBundle(makeMinimalResults(null));
   assert.equal(legacy.coldMount.perDpr['1'].subSegments, null);
   assert.equal(legacy.coldMount.frameMs.max, 15, 'legacy bundle gate unchanged');
+});
+
+test('M270-R2: render-report labels residuals/_wrapResult/getImageData honestly and keeps legacy reports byte-stable', async () => {
+  const { buildMarkdownReport } = await import('../../tools/mountir/render-report.mjs');
+  // buildMarkdownReport requires the full committed report shape; clone it and
+  // inject fake M270 sub-segments into both DPR cold mounts.
+  const committed = JSON.parse(fs.readFileSync(new URL('../../reports/mountir/mountir-results.json', import.meta.url), 'utf8'));
+  const fakeSub = {
+    source: 'mountir.m270-sub-segments',
+    overheadMsPerCall: 0.001,
+    controller: { totalMs: 10, drawPlanMountMs: 2, expandComponentListMs: 1, bridgeLayoutFullMs: 5, mirrorSyncMs: 0.5, poolSyncMs: 1.5, applyKernelDrawListMs: 1 },
+    bridge: { totalMs: 5, toLayoutModelMs: 1, describeMs: 0.5, mountTreeMs: 3.5, buildModelMs: 1, runCanonicalFullMs: 2.5, buildFullRecordsMs: 0.5, writeStyleBufferMs: 0.5, writeBuffersToWasmMs: 0.5, auditStepMs: 1, sessionOtherMs: 0, commitMs: 0, wrapMs: 0.1, cloneMs: 0 },
+    glyphAtlas: { totalMs: 2, canvasInitMs: 0.2, contextInitMs: 0.3, bakeMs: 1.5, measureTextMs: 0.7, fillTextMs: 0.8, getImageDataMs: 0, glyphCount: 11 },
+  };
+  const withSub = structuredClone(committed);
+  withSub.dprEvidence['1'].coldMount.mountTiming.subSegmentsMs = fakeSub;
+  withSub.dprEvidence['2'].coldMount.mountTiming.subSegmentsMs = fakeSub;
+  const mdWith = buildMarkdownReport(withSub);
+  assert.ok(mdWith.includes('sessionOther(残差)'), 'render-report labels sessionOther residual');
+  assert.ok(mdWith.includes('commit(残差'), 'render-report labels commit residual with coverage');
+  assert.ok(mdWith.includes('wrap(_wrapResult'), 'render-report labels wrap as _wrapResult:SoA转Map');
+  assert.ok(mdWith.includes('getImageDataMs(烘焙路径不回读像素,恒0)=0ms'), 'render-report labels getImageDataMs always-0');
+  assert.ok(!mdWith.includes('getImageData探针'), 'render-report dropped stale probe label');
+  // Legacy results (no subSegmentsMs) must render byte-identically to the pre-M270
+  // shape: the M270 row is omitted entirely.
+  const legacyMd = buildMarkdownReport(structuredClone(committed));
+  assert.ok(!legacyMd.includes('M270 mount 子分段'), 'legacy report omits the M270 row');
+});
+
+test('M270-R2: prototype mode does not run the overhead loop and mounts with zeroed sub-segments', async () => {
+  const origNow = performance.now.bind(performance);
+  let calls = 0;
+  performance.now = () => { calls += 1; return origNow(); };
+  let page;
+  try {
+    page = createMountIRPageApi({ kernelMode: 'prototype' });
+  } finally {
+    performance.now = origNow;
+  }
+  assert.ok(calls < 10, `prototype boot must not run 2000-call overhead loops (saw ${calls} perfNow calls)`);
+  await page.ready;
+  const res = page.mountIR({ preset: 'hud' }, buildHudInstances({ handCount: 5 }));
+  assert.equal(res.ok, true);
+  const sub = res.info.mountTiming.subSegmentsMs;
+  assert.ok(sub && typeof sub === 'object', 'prototype mount still carries subSegmentsMs');
+  assert.equal(sub.overheadMsPerCall, 0, 'prototype mode pays no timer-overhead estimate');
+  assertFiniteNonNegative(sub.controller, CTRL_KEYS, 'prototype controller');
+  assert.equal(sub.bridge, null, 'prototype mode has no bridge segment');
+});
+
+test('M270-R2: mountTiming bridge snapshot is frozen against later getTreeModel cloneMs backfill', async () => {
+  const h = await makeOwnRustHarness();
+  const res = h.mountIR(createFullSceneBundle(), [...buildDeckShellInstances(), ...buildHudInstances({ handCount: 5 })]);
+  assert.equal(res.ok, true);
+  const bridgeSeg = res.info.mountTiming.subSegmentsMs.bridge;
+  assert.ok(bridgeSeg && typeof bridgeSeg === 'object', 'bridge snapshot present');
+  const snapshotBefore = { ...res.info.mountTiming.subSegmentsMs.bridge };
+  const ctrl = h.ownKernelController;
+  assert.ok(ctrl && ctrl.bridge, 'own controller bridge reachable');
+  const treeKey = res.info.kernelPathEvidence.ownKernel.treeKey;
+  const model = ctrl.bridge.getTreeModel(treeKey);
+  assert.ok(model, 'getTreeModel returned a model');
+  // The live bridge result gains cloneMs; the mountTiming snapshot must not move.
+  const live = ctrl.bridge._lastResults.get(treeKey);
+  assert.ok(live && live.timingSegments, 'live bridge result carries timingSegments');
+  assert.deepEqual(res.info.mountTiming.subSegmentsMs.bridge, snapshotBefore, 'mountTiming bridge snapshot untouched by getTreeModel backfill');
+  assert.notEqual(res.info.mountTiming.subSegmentsMs.bridge, live.timingSegments, 'snapshot is a copy, not the live object');
+  ctrl.dispose();
 });

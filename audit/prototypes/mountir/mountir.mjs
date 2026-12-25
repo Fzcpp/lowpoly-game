@@ -282,11 +282,28 @@ export function createMountIRPageApi(options = {}) {
   // M262-R2: a caller-supplied glyphMetrics table may omit bakedSlots (the pre-M262 shape).
   // Normalize it on adoption so lazy-bake bookkeeping (which keys off bakedSlots) works instead
   // of silently re-measuring every glyph on every update.
+  // M270-R2: precompute the 2000-call timer-overhead estimate here in createMountIRPageApi
+  // (page boot / prewarm window), never inside mountIR: buildMountSubSegments runs after
+  // syncTotalMs is fixed but before mountIR returns, so a first-call loop there would land
+  // in the runner's coldSyncMs. Deps are cached after one boot-time measurement, so mounts
+  // only read the cached number. Prototype mode does not pay the loop at all.
+  let subSegmentTimerOverheadMs = 0;
+  if (isOwnRust) {
+    const bridgeOverhead = estimatePerfNowOverheadMsPerCall();
+    const controllerOverhead = estimateControllerPerfNowOverheadMs();
+    subSegmentTimerOverheadMs = Math.max(
+      Number.isFinite(bridgeOverhead) ? bridgeOverhead : 0,
+      Number.isFinite(controllerOverhead) ? controllerOverhead : 0,
+    );
+  }
   // M270: assemble mountTiming.subSegmentsMs from controller + bridge + atlas
   // sub-segment records (measurement only; flat fields above stay authoritative).
   function buildMountSubSegments(controller, glyphAtlasThisMount) {
     const controllerSeg = (controller && controller.lastMountSegments) || emptyControllerMountSegments();
-    const bridgeSeg = controllerSeg.bridge || null;
+    // M270-R2: shallow-copy the bridge segment at snapshot time. getTreeModel() backfills
+    // cloneMs into res.timingSegments on the live bridge result object; without the copy a
+    // getTreeModel call between mountIR return and serialization would mutate this snapshot.
+    const bridgeSeg = controllerSeg.bridge ? { ...controllerSeg.bridge } : null;
     const atlasSeg = glyphAtlasThisMount && glyphAtlasThisMount.builtNow
       ? (glyphAtlasState.buildSegments || emptyGlyphAtlasBuildSegments())
       : (glyphAtlasThisMount && glyphAtlasThisMount.supplementalBakeMeasureTextCalls
@@ -295,15 +312,11 @@ export function createMountIRPageApi(options = {}) {
     if (glyphAtlasThisMount && glyphAtlasThisMount.buildMs) {
       atlasSeg.totalMs = round6(glyphAtlasThisMount.buildMs);
     }
-    const overheadPerCall = Math.max(
-      Number.isFinite(estimatePerfNowOverheadMsPerCall()) ? estimatePerfNowOverheadMsPerCall() : 0,
-      Number.isFinite(estimateControllerPerfNowOverheadMs()) ? estimateControllerPerfNowOverheadMs() : 0,
-    );
     return {
       source: 'mountir.m270-sub-segments',
       timer: 'performance.now()',
-      overheadMsPerCall: round6(overheadPerCall),
-      overheadNote: 'estimated by 2000-call loop on this page; sub-segment values include this overhead per timed boundary and are not subtracted',
+      overheadMsPerCall: round6(subSegmentTimerOverheadMs),
+      overheadNote: 'estimated once per page at createMountIRPageApi (outside the mountIR timing window) by a 2000-call performance.now() loop; sub-segment values include this overhead per timed boundary and are not subtracted',
       controller: controllerSeg,
       bridge: bridgeSeg,
       glyphAtlas: atlasSeg,

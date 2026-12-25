@@ -265,13 +265,12 @@ export function buildGlyphAtlas(codePoints) {
     source: `canvas-2d-rasterized-ascii (${ATLAS_FONT})`,
   };
   const subset = codePoints ? [...codePoints].sort((a, b) => a - b) : ATLAS_CHARSET.map((_, i) => ATLAS_FIRST_CODE + i);
-  const tImg0 = perfNow();
-  // getImageData is probed (not used for baking) so its cost is disclosed honestly:
-  // the bake path never reads pixels back, hence this stays a separate probe segment.
-  if (typeof ctx.getImageData === 'function') {
-    try { ctx.getImageData(0, 0, 1, 1); } catch { /* probe only */ }
-  }
-  seg.getImageDataMs = round6Ms(perfNow() - tImg0);
+  // M270-R2: the bake path never reads pixels back (uploadGlyphAtlasToRenderer sends the
+  // canvas straight to a texture), so getImageDataMs stays 0 by construction. The prior
+  // 1x1 probe in this timed window added a real GPU->CPU readback (~8.9ms DPR1) to the
+  // measured cold mount; pixel-readback cost, if ever needed, belongs in an opt-in probe
+  // outside the mountIR timing window.
+  seg.getImageDataMs = 0;
   const { measureTextCalls } = bakeGlyphsIntoAtlas(ctx, metrics, subset, seg);
   seg.totalMs = round6Ms(perfNow() - t0);
   return { canvas, metrics, ctx, measureTextCalls, segments: seg };

@@ -579,10 +579,10 @@ export function summarizeMountSubSegments(subSegments) {
     parts.push(`mount total=${f(ctrl.totalMs)} drawPlan=${f(ctrl.drawPlanMountMs)} expand=${f(ctrl.expandComponentListMs)} bridge=${f(ctrl.bridgeLayoutFullMs)} mirror=${f(ctrl.mirrorSyncMs)} poolSync=${f(ctrl.poolSyncMs)}(apply=${f(ctrl.applyKernelDrawListMs)})`);
   }
   if (bridge) {
-    parts.push(`bridge total=${f(bridge.totalMs)} toLayout=${f(bridge.toLayoutModelMs)} describe=${f(bridge.describeMs)} mountTree=${f(bridge.mountTreeMs)}(buildModel=${f(bridge.buildModelMs)} canonicalFull=${f(bridge.runCanonicalFullMs)}[records=${f(bridge.buildFullRecordsMs)} styleBuf=${f(bridge.writeStyleBufferMs)} writeBufs=${f(bridge.writeBuffersToWasmMs)} audit_step=${f(bridge.auditStepMs)} sessionOther=${f(bridge.sessionOtherMs)}] commit=${f(bridge.commitMs)}) wrap=${f(bridge.wrapMs)} clone=${f(bridge.cloneMs)}`);
+    parts.push(`bridge total=${f(bridge.totalMs)} toLayout=${f(bridge.toLayoutModelMs)} describe=${f(bridge.describeMs)} mountTree=${f(bridge.mountTreeMs)}(buildModel=${f(bridge.buildModelMs)} canonicalFull=${f(bridge.runCanonicalFullMs)}[records=${f(bridge.buildFullRecordsMs)} styleBuf=${f(bridge.writeStyleBufferMs)} writeBufs=${f(bridge.writeBuffersToWasmMs)} audit_step=${f(bridge.auditStepMs)} sessionOther(residual)=${f(bridge.sessionOtherMs)}] commit(residual:_commitModel+_makeResult+untimed-rest)=${f(bridge.commitMs)}) wrap(_wrapResult:SoA->Map)=${f(bridge.wrapMs)} clone=${f(bridge.cloneMs)}`);
   }
   if (atlas) {
-    parts.push(`atlas total=${f(atlas.totalMs)} canvasInit=${f(atlas.canvasInitMs)} ctx=${f(atlas.contextInitMs)} bake=${f(atlas.bakeMs)}(measureText=${f(atlas.measureTextMs)} fillText=${f(atlas.fillTextMs)}) getImageData(probe)=${f(atlas.getImageDataMs)} glyphs=${atlas.glyphCount ?? 'n/a'}`);
+    parts.push(`atlas total=${f(atlas.totalMs)} canvasInit=${f(atlas.canvasInitMs)} ctx=${f(atlas.contextInitMs)} bake=${f(atlas.bakeMs)}(measureText=${f(atlas.measureTextMs)} fillText=${f(atlas.fillTextMs)}) getImageDataMs=${f(atlas.getImageDataMs)}(bake-path-never-reads-pixels,always-0) glyphs=${atlas.glyphCount ?? 'n/a'}`);
   }
   if (typeof subSegments.overheadMsPerCall === 'number') {
     parts.push(`timerOverhead=${subSegments.overheadMsPerCall}ms/call`);
