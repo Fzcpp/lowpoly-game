@@ -15,7 +15,6 @@ import {
   styleContentKeyNormalized,
   styleFontMetricsCacheKey,
   textBundleContentKey,
-  isAlreadyNormalizedBundleForMount,
 } from '../src/lk2/frame.mjs';
 
 export const AUDIT_STATUS_OK = 0;
@@ -430,32 +429,33 @@ function taggedValueByteLengthFast(value) {
 // _registerStyle mount memo. Returns null (memo miss -> canonical path) for
 // anything that is not a plain object with only string/number/boolean/null
 // values. undefined-valued fields are dropped (normalizeStyle semantics);
-// numeric tokens use the same encoding as styleContentKey so equal keys
-// imply equal normalized styles. Never throws: exotic inputs (symbol keys,
-// getters that throw, non-finite numbers, -0) simply miss.
+// entries are serialized as [key, value] pairs sorted by key so equal keys
+// imply equal normalized styles (pairing is preserved -- swapping values
+// between two keys never produces the same key). Never throws: exotic inputs
+// (symbol keys, getters that throw, non-finite numbers, -0) simply miss.
 function rawStyleMemoKey(styleObj) {
   try {
     if (styleObj === null || styleObj === undefined) return '';
     if (!isPlainObject(styleObj)) return null;
     const keys = Object.keys(styleObj);
     if (Object.getOwnPropertySymbols(styleObj).length > 0) return null;
-    const kept = [];
+    const entries = [];
     for (let i = 0; i < keys.length; i += 1) {
       const key = keys[i];
       if (key.length === 0) return null;
       const value = styleObj[key];
       if (value === undefined) continue;
       if (value === null || typeof value === 'string' || typeof value === 'boolean') {
-        kept.push(key, value);
+        entries.push([key, value]);
       } else if (typeof value === 'number') {
         if (!Number.isFinite(value) || Object.is(value, -0)) return null;
-        kept.push(key, value);
+        entries.push([key, value]);
       } else {
         return null;
       }
     }
-    kept.sort();
-    return JSON.stringify(kept);
+    entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    return JSON.stringify(entries);
   } catch {
     return null;
   }
@@ -480,13 +480,10 @@ function normalizeBundleForNode(node, resolveExternalKeyToKernelId) {
   if (explicitBundle === undefined) explicitBundle = node.text_bundle;
   if (explicitBundle === undefined) explicitBundle = node.bundle;
   if (explicitBundle !== undefined && explicitBundle !== null) {
-    // M320 cold path: already-canonical bundles (mountIR provider output)
-    // normalize to themselves; skip the full re-normalization. Only bundles
-    // whose inline entries need element remapping take the canonical path
-    // (mapInlineEntries still runs on the unchanged object for those).
-    const normalized = isAlreadyNormalizedBundleForMount(explicitBundle)
-      ? explicitBundle
-      : normalizeTextBundle(explicitBundle);
+    // normalizeTextBundle has its own already-canonical fast path (strict
+    // own-property sniff + canonical reconstruction); calling it keeps the
+    // exact canonical 5-field object shape and error contract.
+    const normalized = normalizeTextBundle(explicitBundle);
     return mapInlineEntries(normalized, resolveExternalKeyToKernelId);
   }
   const rawText = node.text;
@@ -884,17 +881,18 @@ export class AuditKernelSession {
   }
 
   _registerStyle(styleObj) {
-    // M320 cold path: identity fast path. _stylesById holds the exact
-    // normalized style objects this session registered; re-registering one of
-    // them skips normalizeStyle + styleContentKeyNormalized, which are pure
-    // functions of the object. Content-key semantics, error contract and
-    // returned style object are identical to the canonical path below; only
-    // the duplicate lookup cost disappears.
+    // M320 cold path: identity fast path. _styleObjectIds holds only the
+    // normalized style objects this session created and never hands out (the
+    // registry object is private; callers always receive a fresh copy below),
+    // so an identity hit cannot observe caller mutation. Re-registering one
+    // skips normalizeStyle + styleContentKeyNormalized, which are pure
+    // functions of the object. Content-key semantics and the error contract
+    // are identical to the canonical path.
     if (styleObj !== null && typeof styleObj === 'object') {
       const knownId = this._styleObjectIds.get(styleObj);
       if (knownId !== undefined) {
         const liveStyle = this._stylesById.get(knownId);
-        if (liveStyle !== undefined) return { id: knownId, style: liveStyle, isNew: false };
+        if (liveStyle !== undefined) return { id: knownId, style: { ...liveStyle }, isNew: false };
         this._styleObjectIds.delete(styleObj); // stale after rollback: fall through
       }
     }
@@ -913,19 +911,18 @@ export class AuditKernelSession {
     if (memoKey !== null) {
       const hit = this._styleMemoByRawKey.get(memoKey);
       if (hit !== undefined) {
-        this._styleObjectIds.set(styleObj, hit.id);
-        return { id: hit.id, style: hit.style, isNew: false };
+        const liveStyle = this._stylesById.get(hit.id);
+        if (liveStyle !== undefined) return { id: hit.id, style: { ...liveStyle }, isNew: false };
+        this._styleMemoByRawKey.delete(memoKey); // stale after rollback: fall through
       }
     }
+    // Canonical style objects stay private to the registry: every branch
+    // returns a shallow copy so caller mutation cannot corrupt _stylesById.
     const style = normalizeStyle(styleObj || {});
     const key = styleContentKeyNormalized(style);
     const existing = this._styleIds.get(key);
     if (existing !== undefined) {
-      this._styleObjectIds.set(style, existing);
-      if (memoKey !== null && this._styleMemoByRawKey.size < MAX_STYLE_RAW_MEMO) {
-        this._styleMemoByRawKey.set(memoKey, { id: existing, style: this._stylesById.get(existing) });
-      }
-      return { id: existing, style, isNew: false };
+      return { id: existing, style: { ...style }, isNew: false };
     }
     const id = this._nextStyleId++;
     if (id === 0 || id >= MAX_EXACT_F32_ID) {
@@ -938,7 +935,7 @@ export class AuditKernelSession {
     if (memoKey !== null && this._styleMemoByRawKey.size < MAX_STYLE_RAW_MEMO) {
       this._styleMemoByRawKey.set(memoKey, { id, style });
     }
-    return { id, style, isNew: true };
+    return { id, style: { ...style }, isNew: true };
   }
 
   _internTextBundle(bundle, key) {

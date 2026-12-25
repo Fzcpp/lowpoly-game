@@ -655,15 +655,25 @@ function writeFirstLineText(w, firstLine) {
 
 // M320 cold path: exact sniff for a bundle that is already the output of
 // normalizeTextBundle() (buildTextBundleFromShaped shape). True only when
-// every field normalizeTextBundle would read is present in canonical form:
-// f32-stable numbers, no -0, canonical metrics objects with every field a
-// finite f32 (or null where allowed), inline entries with the full canonical
-// field set, advances f32-stable. Anything else returns false and the caller
-// takes the canonical normalizeTextBundle path, so bytes, content keys and
-// error behaviour are unchanged. normalizeTextBundle of such a bundle is the
-// identity (modulo -0 which is already excluded), hence skipping it is safe.
+// every field normalizeTextBundle would read is an OWN property in canonical
+// form: f32-stable numbers, no -0, canonical metrics objects with every field
+// own (or null where allowed), inline entries with the full canonical field
+// set, advances as dense arrays of f32-stable numbers. Anything else returns
+// false and the caller takes the canonical normalizeTextBundle path, so bytes,
+// content keys, output shape and error behaviour are unchanged. The fast path
+// reconstructs a fresh canonical bundle (exactly the five normalized keys,
+// nested objects rebuilt) so extra or inherited keys and shared references
+// never leak through.
+function ownBundleField(obj, key) {
+  return contentKeyHasOwn.call(obj, key) ? obj[key] : undefined;
+}
+
 function isF32StableNumber(v) {
   return typeof v === 'number' && Number.isFinite(v) && Math.fround(v) === v;
+}
+
+function isCanonicalF32(v) {
+  return isF32StableNumber(v) && !Object.is(v, -0);
 }
 
 function isCanonicalFontMetricsObject(fm) {
@@ -671,14 +681,13 @@ function isCanonicalFontMetricsObject(fm) {
   if (!isPlainObject(fm)) return false;
   const req = ['ascent', 'descent', 'strutAscent', 'lineAscent', 'lineBoxHeight'];
   for (let i = 0; i < req.length; i += 1) {
-    const v = fm[req[i]];
-    if (v === undefined || !isF32StableNumber(v) || Object.is(v, -0)) return false;
+    if (!isCanonicalF32(ownBundleField(fm, req[i]))) return false;
   }
   const opt = ['normalLineHeight', 'primaryNormalLineHeight', 'primaryLineAscent'];
   for (let i = 0; i < opt.length; i += 1) {
-    const v = fm[opt[i]];
+    const v = ownBundleField(fm, opt[i]);
     if (v === undefined) return false;
-    if (v !== null && (!isF32StableNumber(v) || Object.is(v, -0))) return false;
+    if (v !== null && !isCanonicalF32(v)) return false;
   }
   return true;
 }
@@ -688,11 +697,11 @@ function isCanonicalTextMetricsObject(tm) {
   if (!isPlainObject(tm)) return false;
   const req = ['width', 'ascent', 'descent', 'xHeight', 'strutAscent', 'lineAscent', 'lineBoxHeight'];
   for (let i = 0; i < req.length; i += 1) {
-    const v = tm[req[i]];
-    if (v === undefined || !isF32StableNumber(v) || Object.is(v, -0)) return false;
+    if (!isCanonicalF32(ownBundleField(tm, req[i]))) return false;
   }
-  if (tm.normalLineHeight === undefined) return false;
-  if (tm.normalLineHeight !== null && (!isF32StableNumber(tm.normalLineHeight) || Object.is(tm.normalLineHeight, -0))) return false;
+  const nlh = ownBundleField(tm, 'normalLineHeight');
+  if (nlh === undefined) return false;
+  if (nlh !== null && !isCanonicalF32(nlh)) return false;
   return true;
 }
 
@@ -700,8 +709,8 @@ function isCanonicalAdvancesArray(adv) {
   if (adv === null) return true;
   if (!Array.isArray(adv)) return false;
   for (let i = 0; i < adv.length; i += 1) {
-    const v = adv[i];
-    if (v === undefined || !isF32StableNumber(v) || Object.is(v, -0)) return false;
+    if (!contentKeyHasOwn.call(adv, i)) return false;
+    if (!isCanonicalF32(adv[i])) return false;
   }
   return true;
 }
@@ -711,60 +720,150 @@ function isCanonicalFirstLineObject(fl) {
   if (!isPlainObject(fl)) return false;
   const req = ['width', 'ascent', 'descent', 'strutAscent', 'lineAscent', 'lineBoxHeight'];
   for (let i = 0; i < req.length; i += 1) {
-    const v = fl[req[i]];
-    if (v === undefined || !isF32StableNumber(v) || Object.is(v, -0)) return false;
+    if (!isCanonicalF32(ownBundleField(fl, req[i]))) return false;
   }
   const opt = ['normalLineHeight', 'trimWidth', 'naturalLineHeight'];
   for (let i = 0; i < opt.length; i += 1) {
-    const v = fl[opt[i]];
+    const v = ownBundleField(fl, opt[i]);
     if (v === undefined) return false;
-    if (v !== null && (!isF32StableNumber(v) || Object.is(v, -0))) return false;
+    if (v !== null && !isCanonicalF32(v)) return false;
   }
-  return fl.advances !== undefined && isCanonicalAdvancesArray(fl.advances);
+  const advances = ownBundleField(fl, 'advances');
+  return advances !== undefined && isCanonicalAdvancesArray(advances);
 }
 
 function isCanonicalInlineEntryObject(entry) {
-  if (entry.kind === 'element') {
-    return Number.isInteger(entry.nodeId) && entry.nodeId >= 1 && entry.nodeId <= MAX_NODE_ID;
+  const kind = ownBundleField(entry, 'kind');
+  if (kind === 'element') {
+    const nodeId = ownBundleField(entry, 'nodeId');
+    return Number.isInteger(nodeId) && nodeId >= 1 && nodeId <= MAX_NODE_ID;
   }
-  if (entry.kind !== 'text') return false;
+  if (kind !== 'text') return false;
   const req = ['width', 'ascent', 'descent', 'strutAscent', 'lineAscent', 'lineBoxHeight'];
   for (let i = 0; i < req.length; i += 1) {
-    const rv = entry[req[i]];
-    if (rv === undefined || !isF32StableNumber(rv) || Object.is(rv, -0)) return false;
+    if (!isCanonicalF32(ownBundleField(entry, req[i]))) return false;
   }
   const opt = ['normalLineHeight', 'trimWidth', 'naturalLineHeight'];
   for (let i = 0; i < opt.length; i += 1) {
-    const v = entry[opt[i]];
+    const v = ownBundleField(entry, opt[i]);
     if (v === undefined) return false;
-    if (v !== null && (!isF32StableNumber(v) || Object.is(v, -0))) return false;
+    if (v !== null && !isCanonicalF32(v)) return false;
   }
-  if (entry.text === undefined) return false;
-  if (entry.text !== null && typeof entry.text !== 'string') return false;
-  if (entry.textOffset === undefined) return false;
-  if (entry.textOffset !== null && !(Number.isInteger(entry.textOffset) && entry.textOffset >= 0 && entry.textOffset <= 0xffffffff)) return false;
-  if (entry.advances === undefined || !isCanonicalAdvancesArray(entry.advances)) return false;
-  if (entry.advanceOnly === undefined) return false;
-  if (entry.advanceOnly !== true && entry.advanceOnly !== false) return false;
-  if (entry.firstLine === undefined) return true; // buildTextBundleFromShaped omits firstLine; normalize adds null
-  return isCanonicalFirstLineObject(entry.firstLine);
+  const text = ownBundleField(entry, 'text');
+  if (text === undefined) return false;
+  if (text !== null && typeof text !== 'string') return false;
+  const textOffset = ownBundleField(entry, 'textOffset');
+  if (textOffset === undefined) return false;
+  if (textOffset !== null && !(Number.isInteger(textOffset) && textOffset >= 0 && textOffset <= 0xffffffff)) return false;
+  const advances = ownBundleField(entry, 'advances');
+  if (advances === undefined || !isCanonicalAdvancesArray(advances)) return false;
+  const advanceOnly = ownBundleField(entry, 'advanceOnly');
+  if (advanceOnly !== true && advanceOnly !== false) return false;
+  const firstLine = ownBundleField(entry, 'firstLine');
+  if (firstLine === undefined) return true; // buildTextBundleFromShaped omits firstLine; normalize adds null
+  return isCanonicalFirstLineObject(firstLine);
 }
 
 export function isAlreadyNormalizedBundleForMount(input) {
   if (!isPlainObject(input)) return false;
-  if (typeof input.text !== 'string') return false;
-  if (input.textMetrics === undefined || input.fontMetrics === undefined) return false;
-  if (!isCanonicalTextMetricsObject(input.textMetrics)) return false;
-  if (!isCanonicalFontMetricsObject(input.fontMetrics)) return false;
-  if (!(Number.isInteger(input.metricsRev) && input.metricsRev >= 0 && input.metricsRev <= 0xffffffff)) return false;
-  if (input.inline === null) return true;
-  if (!Array.isArray(input.inline)) return false;
-  for (let i = 0; i < input.inline.length; i += 1) {
-    if (!(i in input.inline)) return false;
-    if (!isPlainObject(input.inline[i])) return false;
-    if (!isCanonicalInlineEntryObject(input.inline[i])) return false;
+  if (typeof ownBundleField(input, 'text') !== 'string') return false;
+  const textMetrics = ownBundleField(input, 'textMetrics');
+  if (textMetrics === undefined || !isCanonicalTextMetricsObject(textMetrics)) return false;
+  const fontMetrics = ownBundleField(input, 'fontMetrics');
+  if (fontMetrics === undefined || !isCanonicalFontMetricsObject(fontMetrics)) return false;
+  const metricsRev = ownBundleField(input, 'metricsRev');
+  if (!(Number.isInteger(metricsRev) && metricsRev >= 0 && metricsRev <= 0xffffffff)) return false;
+  const inline = ownBundleField(input, 'inline');
+  if (inline === null) return true;
+  if (!Array.isArray(inline)) return false;
+  for (let i = 0; i < inline.length; i += 1) {
+    if (!contentKeyHasOwn.call(inline, i)) return false;
+    if (!isPlainObject(inline[i])) return false;
+    if (!isCanonicalInlineEntryObject(inline[i])) return false;
   }
   return true;
+}
+
+function cloneCanonicalAdvances(adv) {
+  return adv === null ? null : adv.slice();
+}
+
+function cloneCanonicalFirstLine(fl) {
+  if (fl === null) return null;
+  return {
+    width: ownBundleField(fl, 'width'),
+    ascent: ownBundleField(fl, 'ascent'),
+    descent: ownBundleField(fl, 'descent'),
+    normalLineHeight: ownBundleField(fl, 'normalLineHeight'),
+    trimWidth: ownBundleField(fl, 'trimWidth'),
+    strutAscent: ownBundleField(fl, 'strutAscent'),
+    naturalLineHeight: ownBundleField(fl, 'naturalLineHeight'),
+    lineAscent: ownBundleField(fl, 'lineAscent'),
+    lineBoxHeight: ownBundleField(fl, 'lineBoxHeight'),
+    advances: cloneCanonicalAdvances(ownBundleField(fl, 'advances')),
+  };
+}
+
+// Rebuilds the exact canonical normalizeTextBundle() output from a bundle
+// that passed isAlreadyNormalizedBundleForMount().
+function canonicalBundleFromSniffed(input) {
+  const rawInline = ownBundleField(input, 'inline');
+  let inline = null;
+  if (rawInline !== null) {
+    inline = new Array(rawInline.length);
+    for (let i = 0; i < rawInline.length; i += 1) {
+      const entry = rawInline[i];
+      if (ownBundleField(entry, 'kind') === 'element') {
+        inline[i] = { kind: 'element', nodeId: ownBundleField(entry, 'nodeId') };
+      } else {
+        const firstLine = ownBundleField(entry, 'firstLine');
+        inline[i] = {
+          kind: 'text',
+          width: ownBundleField(entry, 'width'),
+          ascent: ownBundleField(entry, 'ascent'),
+          descent: ownBundleField(entry, 'descent'),
+          normalLineHeight: ownBundleField(entry, 'normalLineHeight'),
+          trimWidth: ownBundleField(entry, 'trimWidth'),
+          strutAscent: ownBundleField(entry, 'strutAscent'),
+          text: ownBundleField(entry, 'text'),
+          textOffset: ownBundleField(entry, 'textOffset'),
+          advances: cloneCanonicalAdvances(ownBundleField(entry, 'advances')),
+          lineAscent: ownBundleField(entry, 'lineAscent'),
+          lineBoxHeight: ownBundleField(entry, 'lineBoxHeight'),
+          advanceOnly: ownBundleField(entry, 'advanceOnly'),
+          naturalLineHeight: ownBundleField(entry, 'naturalLineHeight'),
+          firstLine: firstLine === undefined ? null : cloneCanonicalFirstLine(firstLine),
+        };
+      }
+    }
+  }
+  const tm = ownBundleField(input, 'textMetrics');
+  const fm = ownBundleField(input, 'fontMetrics');
+  return {
+    text: ownBundleField(input, 'text'),
+    inline,
+    textMetrics: tm === null ? null : {
+      width: ownBundleField(tm, 'width'),
+      ascent: ownBundleField(tm, 'ascent'),
+      descent: ownBundleField(tm, 'descent'),
+      normalLineHeight: ownBundleField(tm, 'normalLineHeight'),
+      xHeight: ownBundleField(tm, 'xHeight'),
+      strutAscent: ownBundleField(tm, 'strutAscent'),
+      lineAscent: ownBundleField(tm, 'lineAscent'),
+      lineBoxHeight: ownBundleField(tm, 'lineBoxHeight'),
+    },
+    fontMetrics: fm === null ? null : {
+      ascent: ownBundleField(fm, 'ascent'),
+      descent: ownBundleField(fm, 'descent'),
+      strutAscent: ownBundleField(fm, 'strutAscent'),
+      normalLineHeight: ownBundleField(fm, 'normalLineHeight'),
+      lineAscent: ownBundleField(fm, 'lineAscent'),
+      lineBoxHeight: ownBundleField(fm, 'lineBoxHeight'),
+      primaryNormalLineHeight: ownBundleField(fm, 'primaryNormalLineHeight'),
+      primaryLineAscent: ownBundleField(fm, 'primaryLineAscent'),
+    },
+    metricsRev: ownBundleField(input, 'metricsRev'),
+  };
 }
 
 function normalizeInlineEntry(input, index) {
@@ -850,20 +949,10 @@ export function normalizeTextBundle(input = {}) {
   if (input == null) input = {};
   if (!isPlainObject(input)) fail('INVALID_TYPE', 'textBundle: expected plain object');
   // M320 cold path: already-canonical bundles (the mountIR provider output)
-  // normalize to themselves; return the input object unchanged. The strict
-  // sniff above guarantees bit-identical downstream bytes/keys/errors.
+  // are rebuilt into a fresh canonical object after a strict own-property
+  // sniff; anything else takes the canonical path below.
   if (isAlreadyNormalizedBundleForMount(input)) {
-    // Provider bundles omit inline.firstLine (normalizes to null); return a
-    // shallow-normalized copy in that case, the input itself otherwise.
-    let needsCopy = false;
-    if (input.inline !== null) {
-      for (let i = 0; i < input.inline.length; i += 1) {
-        if (input.inline[i].kind === 'text' && input.inline[i].firstLine === undefined) { needsCopy = true; break; }
-      }
-    }
-    if (!needsCopy) return input;
-    const inline = input.inline.map((entry) => (entry.kind === 'text' && entry.firstLine === undefined ? { ...entry, firstLine: null } : entry));
-    return { ...input, inline };
+    return canonicalBundleFromSniffed(input);
   }
   const textRaw = pick(input, ['text']);
   const text = textRaw === undefined ? '' : assertString(textRaw, 'textBundle.text');

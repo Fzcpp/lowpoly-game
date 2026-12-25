@@ -5,10 +5,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  MountIRKernelBridge,
   buildLayoutModel,
   modelToMountDescriptor,
 } from '../../prototypes/mountir/own-kernel-bridge.mjs';
 import { createSyntheticAdvanceTable } from '../../prototypes/mountir/font-metrics-provider.mjs';
+import { readOwnKernelWasm } from './helpers.mjs';
 
 function countingProvider() {
   const provider = createSyntheticAdvanceTable({ fontSizePx: 20, digitAdvance: 12, colonAdvance: 6, defaultAdvance: 11 });
@@ -72,4 +74,78 @@ test('M320: memo never merges different letterSpacing and never caches explicit 
   assert.equal(byKey.get('c').textBundle, explicit, 'explicit bundle must pass through untouched');
   assert.notEqual(byKey.get('a').textBundle, byKey.get('b').textBundle, 'different letterSpacing must not merge');
   assert.equal(byKey.get('a').textBundle.inline[0].advances[0] - byKey.get('b').textBundle.inline[0].advances[0], -3);
+});
+
+test('M320-R2: shape memo is provider-scoped across buildLayoutModel calls', () => {
+  const providerA = createSyntheticAdvanceTable({ fontSizePx: 20, digitAdvance: 12, colonAdvance: 6, defaultAdvance: 11 });
+  const providerB = createSyntheticAdvanceTable({ fontSizePx: 20, digitAdvance: 30, colonAdvance: 15, defaultAdvance: 25 });
+  const nodes = [
+    { key: 'root', tag: 'div', style: { width: '300px', height: '200px' } },
+    { key: 'a', parentKey: 'root', tag: 'span', style: { fontSize: '16px' }, text: '12:34' },
+    { key: 'b', parentKey: 'root', tag: 'span', style: { fontSize: '16px' }, text: '12:34' },
+  ];
+  const viewport = { width: 300, height: 200, dpr: 1 };
+  const modelA = buildLayoutModel(nodes, { viewport, textProvider: providerA });
+  const descA = modelToMountDescriptor(modelA, providerA);
+  const modelB = buildLayoutModel(nodes, { viewport, textProvider: providerB });
+  const descB = modelToMountDescriptor(modelB, providerB);
+  const bundleA = new Map(descA.nodes.map((n) => [n.key, n.textBundle])).get('a');
+  const bundleB = new Map(descB.nodes.map((n) => [n.key, n.textBundle])).get('a');
+  assert.notEqual(bundleB, bundleA, 'provider B must not receive provider A cached bundle');
+  // fontSize 16 at base 20: A digits 12*0.8 = 9.6; B digits 30*0.8 = 24.
+  assert.ok(Math.abs(bundleA.inline[0].advances[0] - 9.6) < 1e-4, `A advance expected 9.6, got ${bundleA.inline[0].advances[0]}`);
+  assert.ok(Math.abs(bundleB.inline[0].advances[0] - 24) < 1e-4, `B advance expected 24, got ${bundleB.inline[0].advances[0]}`);
+  // a second build with B again yields B, never a stale provider's bundle
+  const modelB2 = buildLayoutModel(nodes, { viewport, textProvider: providerB });
+  const descB2 = modelToMountDescriptor(modelB2, providerB);
+  assert.ok(Math.abs(new Map(descB2.nodes.map((n) => [n.key, n.textBundle])).get('a').inline[0].advances[0] - 24) < 1e-4);
+});
+
+test('M320-R2: standalone modelToMountDescriptor shapes with the provider it is given', () => {
+  const providerA = createSyntheticAdvanceTable({ fontSizePx: 20, digitAdvance: 12, colonAdvance: 6, defaultAdvance: 11 });
+  const providerB = createSyntheticAdvanceTable({ fontSizePx: 20, digitAdvance: 30, colonAdvance: 15, defaultAdvance: 25 });
+  const rawModel = () => {
+    const nodes = [
+      { key: 'a', parentKey: null, order: 0, tag: 'span', style: { fontSize: '16px' }, text: '12:34' },
+      { key: 'b', parentKey: null, order: 1, tag: 'span', style: { fontSize: '16px' }, text: '12:34' },
+    ];
+    return {
+      viewport: { width: 300, height: 200, dpr: 1 },
+      nodes,
+      roots: nodes.slice(),
+      byKey: new Map(nodes.map((n) => [n.key, n])),
+    };
+  };
+  const descA = modelToMountDescriptor(rawModel(), providerA);
+  const descB = modelToMountDescriptor(rawModel(), providerB);
+  const advA = new Map(descA.nodes.map((n) => [n.key, n.textBundle])).get('a').inline[0].advances[0];
+  const advB = new Map(descB.nodes.map((n) => [n.key, n.textBundle])).get('a').inline[0].advances[0];
+  assert.ok(Math.abs(advA - 9.6) < 1e-4, `A advance expected 9.6, got ${advA}`);
+  assert.ok(Math.abs(advB - 24) < 1e-4, `B advance expected 24, got ${advB}`);
+  // within a single call identical text nodes still share one shaped bundle
+  const byKeyB = new Map(descB.nodes.map((n) => [n.key, n.textBundle]));
+  assert.equal(byKeyB.get('a'), byKeyB.get('b'));
+});
+
+test('M320-R2: multiple bridge instances with different providers keep separate shape memos', async () => {
+  const providerA = createSyntheticAdvanceTable({ fontSizePx: 20, digitAdvance: 12, colonAdvance: 6, defaultAdvance: 11 });
+  const providerB = createSyntheticAdvanceTable({ fontSizePx: 20, digitAdvance: 30, colonAdvance: 15, defaultAdvance: 25 });
+  const nodes = [
+    { key: 'root', tag: 'div', style: { width: '300px', height: '200px' } },
+    { key: 'a', parentKey: 'root', tag: 'span', style: { fontSize: '16px' }, text: '12:34' },
+    { key: 'b', parentKey: 'root', tag: 'span', style: { fontSize: '16px' }, text: '12:34' },
+  ];
+  const bridgeA = await MountIRKernelBridge.create({ wasmBytes: readOwnKernelWasm(), textProvider: providerA });
+  const bridgeB = await MountIRKernelBridge.create({ wasmBytes: readOwnKernelWasm(), textProvider: providerB });
+  try {
+    const resA = bridgeA.layoutFull('tA', nodes, { viewport: { width: 300, height: 200, dpr: 1 } });
+    const resB = bridgeB.layoutFull('tB', nodes, { viewport: { width: 300, height: 200, dpr: 1 } });
+    const advA = new Map(resA.descriptor.nodes.map((n) => [n.key, n.textBundle])).get('a').inline[0].advances[0];
+    const advB = new Map(resB.descriptor.nodes.map((n) => [n.key, n.textBundle])).get('a').inline[0].advances[0];
+    assert.ok(Math.abs(advA - 9.6) < 1e-4, `bridge A advance expected 9.6, got ${advA}`);
+    assert.ok(Math.abs(advB - 24) < 1e-4, `bridge B advance expected 24, got ${advB}`);
+  } finally {
+    bridgeA.disposeAll();
+    bridgeB.disposeAll();
+  }
 });
