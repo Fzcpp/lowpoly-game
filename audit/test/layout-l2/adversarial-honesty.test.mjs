@@ -367,3 +367,79 @@ test('M145 R1 P1-2 guard: legitimate structural forceFull ({needsFull:true,name:
   assert.equal(bridge.getRect('A', 1).w, 170, 'valid slot in a legitimate structural Full batch is committed');
   assert.equal(bridge.getInstanceState('A').slotValues?.leftWidth, '170px');
 });
+
+test('M145 R3 P2-1: applied indexed entries carrying an unknown slot name are honestly rejected (value-object/style/text/needsFull forms, no slotValues pollution)', () => {
+  const { session, state } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  bridge.mount('A', makeCardTemplate());
+  const fullBefore = state.fullCalls.length;
+  for (const changedSlots of [
+    [{ index: 1, name: 'bogus', value: { width: '180px' } }],
+    [{ index: 1, name: 'bogus', value: 'x', style: { width: '180px' } }],
+    [{ index: 1, name: 'bogus', value: { width: '180px' }, needsFull: true }],
+    [{ index: 1, name: 'bogus', text: 'hello', value: 'x' }],
+    [{ nodeLocalIndex: 1, name: 'color', value: 'red', style: { width: '180px' } }],
+    [{ index: 1, value: { width: '180px' } }, { index: 1, name: 'bogus', value: 'x', style: { width: '170px' } }],
+  ]) {
+    assert.throws(
+      () => bridge.applyDelta('A', changedSlots),
+      (err) => err.code === 'UNKNOWN_SLOT',
+      `applied indexed entry with unknown slot must throw: ${JSON.stringify(changedSlots)}`,
+    );
+  }
+  const e = bridge.getInstanceState('A');
+  assert.equal(e.slotValues?.bogus, undefined, 'rejected applied indexed entry must not pollute slotValues');
+  assert.equal(e.slotValues?.color, undefined);
+  assert.equal(state.fullCalls.length, fullBefore, 'rejected applied indexed entry sends no Full');
+  assert.equal(bridge.metrics.kernelDeltaCalls, 0, 'rejected applied indexed entry sends no kernel delta');
+  assert.equal(bridge.getRect('A', 1).w, 80, 'rejected applied indexed batch leaves geometry unchanged');
+  // A subsequent valid delta still works.
+  const ok = bridge.applyDelta('A', [{ name: 'leftWidth', value: '150px' }]);
+  assert.equal(ok.kind, 'delta');
+  assert.equal(bridge.getRect('A', 1).w, 150);
+});
+
+test('M145 R3 P2-1: unnamed text entries carrying an unknown slot name are honestly rejected (no slotValues pollution)', () => {
+  const { session, state } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  bridge.mount('A', makeCardTemplate());
+  const fullBefore = state.fullCalls.length;
+  for (const changedSlots of [
+    [{ name: 'bogus', text: 'hello', value: 'x' }],
+    [{ name: 'bogus', text: 'hello' }],
+    [{ name: 'color', text: 'hello', value: 'red' }],
+  ]) {
+    assert.throws(
+      () => bridge.applyDelta('A', changedSlots),
+      (err) => err.code === 'UNKNOWN_SLOT',
+      `unnamed text entry with unknown slot must throw: ${JSON.stringify(changedSlots)}`,
+    );
+  }
+  const e = bridge.getInstanceState('A');
+  assert.equal(e.slotValues?.bogus, undefined, 'rejected unnamed text entry must not pollute slotValues');
+  assert.equal(e.slotValues?.color, undefined);
+  assert.equal(state.fullCalls.length, fullBefore, 'rejected unnamed text entry sends no Full');
+  assert.equal(bridge.metrics.kernelDeltaCalls, 0, 'rejected unnamed text entry sends no kernel delta');
+  assert.equal(bridge.getRect('A', 1).w, 80);
+  // A subsequent valid delta still works.
+  const ok = bridge.applyDelta('A', [{ name: 'leftWidth', value: '150px' }]);
+  assert.equal(ok.kind, 'delta');
+  assert.equal(bridge.getRect('A', 1).w, 150);
+});
+
+test('M145 R3 P2-1 guard: layout-prop and structural names on applied entries still work', () => {
+  const { session } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  bridge.mount('A', makeCardTemplate());
+  const r1 = bridge.applyDelta('A', [{ index: 1, name: 'width', value: { width: '180px' } }]);
+  assert.equal(r1.kind, 'delta', 'layout prop name on an applied indexed entry stays legal');
+  assert.equal(bridge.getRect('A', 1).w, 180);
+  const r2 = bridge.applyDelta('A', [{ index: 1, name: 'width', value: '170px' }]);
+  assert.equal(r2.kind, 'delta');
+  assert.equal(bridge.getRect('A', 1).w, 170);
+  const r3 = bridge.applyDelta('A', [{ index: 1, name: 'tag', value: { width: '160px' } }]);
+  assert.equal(r3.kind, 'delta', 'structural name stays exempt on an applied indexed entry');
+  assert.equal(bridge.getRect('A', 1).w, 160);
+  const r4 = bridge.applyDelta('A', [{ name: 'tag', text: 'hello' }]);
+  assert.equal(r4.ok, true, 'structural name stays exempt on the unnamed text path');
+});

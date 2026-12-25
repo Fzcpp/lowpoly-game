@@ -759,7 +759,7 @@ export function createTemplateDescriptorContext(templatePlan, options = {}) {
           touchedLocals.add(local);
           applied = true;
         }
-        if (!applied && named && !structuralName) {
+        if (named && !structuralName && !layoutNamed && !slot) {
           unknownSlots.push(String(slotName));
         } else if (!applied && stylePatch && !named) {
           for (const k of Object.keys(stylePatch)) {
@@ -778,6 +778,9 @@ export function createTemplateDescriptorContext(templatePlan, options = {}) {
         propChanges.set(`${local}:${normalizeCssPropName(slotName)}`, { kind: 'prop', local, key: normalizeCssPropName(slotName), value });
         touchedLocals.add(local);
       } else if (item.text !== undefined) {
+        if (slotName && !STRUCTURAL_CHANGE_NAMES.has(String(slotName)) && !STRUCTURAL_CHANGE_NAMES.has(normalizeCssPropName(String(slotName)))) {
+          unknownSlots.push(String(slotName));
+        }
         const local = options2.defaultLocalIndex || 0;
         textChanges.set(local, String(item.text));
         touchedLocals.add(local);
