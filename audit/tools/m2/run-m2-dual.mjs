@@ -154,7 +154,13 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'm2-dual-local-'));
   let remoteTmpDir = null;
-  const lockStartedAt = new Date();
+  // Orchestrator start time (staging begins). The browser-lock window
+  // itself starts later, when audit-with-browser-lock acquires the
+  // lock on the remote host; that real acquired timestamp is only
+  // visible in the remote lock tool's own log line ([browser-lock]
+  // acquired ...), which this orchestrator inherits on stderr. Do not
+  // label this value as the lock window start (M265 review P2-4).
+  const orchestratorStartedAt = new Date();
   try {
     const sitesLocal = {};
     const sitesRemote = {};
@@ -184,8 +190,9 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
     });
     fs.writeFileSync(path.join(tmpRoot, 'input.json'), JSON.stringify(payload), 'utf8');
     fs.copyFileSync(path.join(HERE, 'remote-worker.mjs'), path.join(tmpRoot, 'remote-worker.mjs'));
+    fs.copyFileSync(path.join(HERE, 'bridge-verdict.mjs'), path.join(tmpRoot, 'bridge-verdict.mjs'));
 
-    const scpArgs = ['-q', '-o', 'BatchMode=yes', path.join(tmpRoot, 'input.json'), path.join(tmpRoot, 'remote-worker.mjs')];
+    const scpArgs = ['-q', '-o', 'BatchMode=yes', path.join(tmpRoot, 'input.json'), path.join(tmpRoot, 'remote-worker.mjs'), path.join(tmpRoot, 'bridge-verdict.mjs')];
     for (const id of games) {
       const localSite = path.join(tmpRoot, 'sites', id);
       // stage via tar-over-ssh to keep file modes and avoid per-file scp churn
@@ -209,7 +216,7 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
       `audit-with-browser-lock timeout 900 node '${remoteTmpDir}/remote-worker.mjs' '${remoteTmpDir}/input.json' '${remoteTmpDir}/raw.json'`,
     ].join(' && ');
     onLog('[m2-dual] launching remote Chromium 140 inside audit-with-browser-lock ...');
-    onLog(`[m2-dual] browser lock window start (local): ${lockStartedAt.toISOString()}`);
+    onLog(`[m2-dual] orchestrator started (local): ${orchestratorStartedAt.toISOString()} (browser-lock acquired timestamp is printed by the remote lock tool on stderr)`);
     // Local wait must exceed lock-wait (900s) + remote run cap (900s):
     // a 900s local cap kills ssh while the remote worker still holds the
     // lock, orphaning the run. Allow the full queue + run window.
@@ -228,7 +235,8 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
       environment: {
         ...(raw.environment || {}),
         localNodeVersion: process.version,
-        lockWindowStartLocal: lockStartedAt.toISOString(),
+        orchestratorStartedAtLocal: orchestratorStartedAt.toISOString(),
+        browserLock: 'audit-with-browser-lock (remote; acquired timestamp in remote lock log on stderr)',
         orchestrator: 'tools/m2/run-m2-dual.mjs (M265)',
       },
       games,

@@ -19,7 +19,9 @@
 //     the shared serializer canonicalizer semantics (see below)
 // It NEVER sorts children, steps, or class tokens, and NEVER drops a
 // semantic field silently: unknown extra fields are kept verbatim so a
-// difference in them still fails the step.
+// difference in them still fails the step. A failed snapshot carries
+// its `error` through normalization so two arms that failed differently
+// mismatch instead of both normalizing to an empty {} (M265 P2-3).
 
 import { canonicalizeOuterHtml } from '../dom-p0-verify/serializer.mjs';
 
@@ -119,6 +121,9 @@ export function normalizeNode(node) {
 export function normalizeSnapshot(snap) {
   if (!snap || typeof snap !== 'object') return null;
   const out = {};
+  if (snap.error !== undefined && snap.error !== null && snap.error !== '') {
+    out.error = String(snap.error);
+  }
   if (snap.root) out.root = normalizeNode(snap.root);
   if (snap.screens && typeof snap.screens === 'object') {
     const screens = {};
@@ -161,6 +166,7 @@ export function normalizeTrace(trace) {
   return {
     gameId: String(t.gameId || ''),
     arm: String(t.arm || ''),
+    flowError: t.flowError ? String(t.flowError) : null,
     steps: steps.map((s, i) => {
       const step = s && typeof s === 'object' ? s : {};
       const out = {

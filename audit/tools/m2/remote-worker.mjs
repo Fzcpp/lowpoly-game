@@ -10,11 +10,22 @@
 //   { games: [{ id, entry, steps, probes, screenSelectors }],
 //     sites: { <id>: "</tmp/.../sites/<id>" },
 //     bundleScript, snapshotScript, stepTimeoutMs, viewport }
+//
+// Bridge-arm honesty (M265 review P1-1): the bridge-guard arm is only
+// a bridge measurement when the installer actually ran. The worker
+// reads back __m2InstallError/__m2BridgeStats at arm end and, when the
+// arm is 'bridge-guard', derives installStatus + ok from them: a
+// missing install (stats null / installError present) marks the arm
+// failed (ok=false) instead of silently degrading to native-vs-native.
+// The pure verdict lives in ./bridge-verdict.mjs so Node unit tests
+// can pin the "missing stats must fail" contract without launching a
+// browser or resolving the remote-only playwright path.
 
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { bridgeArmVerdict } from './bridge-verdict.mjs';
 
 const require = createRequire('/opt/audit-runner-tools/node_modules/');
 const { chromium } = require('playwright');
@@ -69,6 +80,10 @@ function startServer(rootByGame) {
 function logLine(...args) {
   console.error('[m2-worker]', ...args);
 }
+
+// bridgeArmVerdict is imported from ./bridge-verdict.mjs (pure module)
+// so Node unit tests pin the "missing stats must fail" contract without
+// loading this file's playwright-only createRequire path.
 
 async function withStepTimeout(promise, ms, label) {
   let timer = null;
@@ -174,16 +189,33 @@ async function runArm(browser, game, arm, payload) {
   } catch (err) {
     flowError = String(err && err.stack ? err.stack : err).slice(0, 800);
   } finally {
-    let bridgeStats = null;
+    let readback = null;
     try {
-      bridgeStats = await page.evaluate(() => {
-        if (globalThis.__m2InstallError) return { installError: globalThis.__m2InstallError };
+      readback = await page.evaluate(() => {
         const s = globalThis.__m2BridgeStats;
-        return s ? JSON.parse(JSON.stringify(s)) : null;
+        return {
+          installError: globalThis.__m2InstallError || null,
+          bridgeStats: s ? JSON.parse(JSON.stringify(s)) : null,
+        };
       });
-    } catch { bridgeStats = null; }
+    } catch { readback = null; }
+    const verdict = bridgeArmVerdict(arm, readback);
+    if (arm === 'bridge-guard' && !verdict.ok) {
+      logLine(`bridge arm INVALID game=${game.id} status=${verdict.installStatus} installError=${String(verdict.installError).slice(0, 200)}`);
+    }
     await context.close().catch(() => {});
-    return { gameId: game.id, arm, steps, pageErrors, consoleErrors, flowError, bridgeStats };
+    return {
+      gameId: game.id,
+      arm,
+      steps,
+      pageErrors,
+      consoleErrors,
+      flowError,
+      bridgeStats: verdict.bridgeStats,
+      installStatus: verdict.installStatus,
+      installError: verdict.installError,
+      bridgeArmOk: verdict.ok,
+    };
   }
 }
 

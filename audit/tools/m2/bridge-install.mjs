@@ -17,6 +17,9 @@
 //     is exactly the bridge's documented fallback contract.
 //   - el.dataset is replaced by the bridge createDataset proxy.
 //   - el.classList getter returns the bridge guarded class list.
+//   - el.className setter delegates to the same guarded class path
+//     (the raw string is written back natively so the class attribute
+//     stays byte-identical to the native arm).
 //
 // Honesty boundaries (stated in the report, never hidden):
 //   - Events still dispatch through the host. The bridge event engine
@@ -36,6 +39,18 @@
 //     (dom-storage adapter). Structurally complex templates that the
 //     planner rejects fall back to native parsing (handled:false),
 //     which is the bridge's own L3 contract.
+//
+// Reentrancy (M265 review P1-1): the installer patches
+// Element.prototype.setAttribute/removeAttribute and the classList
+// getter, while the dom-storage adapter internally reads/writes the
+// SAME patched surface (attrs proxy -> setAttribute, _id/_classes ->
+// classList/setAttribute). Every internal write therefore uses the
+// native implementations captured BEFORE patching, and a depth counter
+// makes the patched entry points fall through to the captured natives
+// while a guarded operation is already in flight. Without this, a
+// single setAttribute recurses installer -> guard -> adapter ->
+// installer until RangeError (reproduced with a fake DOM; the pre-fix
+// installer had never actually run in a browser).
 
 import { createDomStorageAdapter } from '../dom-p0-verify/dom-storage-adapter.mjs';
 import {
@@ -72,6 +87,34 @@ export function installBridgeGuard(win) {
   const wrap = (n) => adapter.wrap(n);
   const unwrap = (n) => adapter.unwrap(n);
 
+  // Capture native implementations BEFORE patching anything. All
+  // installer/adapter-internal DOM mutations go through these captured
+  // references so they can never re-enter the patched surface.
+  const elProto = win.Element.prototype;
+  const nativeSetAttribute = elProto.setAttribute;
+  const nativeRemoveAttribute = elProto.removeAttribute;
+  const nativeGetAttribute = elProto.getAttribute;
+  const nativeGetAttributeNames = elProto.getAttributeNames;
+  const nativeClassListDesc = Object.getOwnPropertyDescriptor(elProto, 'classList');
+  const nativeGetClassList = nativeClassListDesc && typeof nativeClassListDesc.get === 'function'
+    ? function m2NativeGetClassList() { return nativeClassListDesc.get.call(this); }
+    : null;
+  const nativeClassNameDesc = Object.getOwnPropertyDescriptor(elProto, 'className');
+
+  // Depth guard: while a guarded operation is in flight, the patched
+  // entry points (and the classList getter) fall through to the natives
+  // above. This is what breaks the installer -> guard -> adapter ->
+  // domNode.classList/setAttribute recursion cycle.
+  let m2Depth = 0;
+  function withDepth(fn) {
+    m2Depth += 1;
+    try {
+      return fn();
+    } finally {
+      m2Depth -= 1;
+    }
+  }
+
   const templateCache = new Map();
   const templateRegistry = {
     lookup(meta) {
@@ -97,14 +140,17 @@ export function installBridgeGuard(win) {
     if (spec.attrs) {
       for (const k of Object.keys(spec.attrs)) {
         if (k === 'id' || k === 'class' || k === 'style') continue;
-        real.setAttribute(k, String(spec.attrs[k]));
+        nativeSetAttribute.call(real, k, String(spec.attrs[k]));
       }
-      if (spec.attrs.id !== undefined) real.setAttribute('id', String(spec.attrs.id));
+      if (spec.attrs.id !== undefined) nativeSetAttribute.call(real, 'id', String(spec.attrs.id));
     }
     const clsArr = Array.isArray(spec.classes) && spec.classes.length
       ? spec.classes.map(String)
       : (spec.class ? String(spec.class).split(/\s+/).filter(Boolean) : []);
-    if (clsArr.length) real.classList.add(...clsArr);
+    if (clsArr.length) {
+      const nl = nativeGetClassList ? nativeGetClassList.call(real) : real.classList;
+      if (nl && typeof nl.add === 'function') nl.add(...clsArr);
+    }
     if (spec.style && typeof spec.style === 'object') {
       for (const k of Object.keys(spec.style)) {
         const kebab = String(k).startsWith('--') ? String(k) : String(k).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
@@ -127,27 +173,63 @@ export function installBridgeGuard(win) {
     },
   });
 
-  function syncAttrsMirrorToReal(wrapped, real) {
+  // Reads the guarded wrapper's live mirror (adapter attrs proxy reads
+  // real attributes via getAttribute, which stays native) and writes
+  // diffs back through the CAPTURED native setters only.
+  function syncAttrsMirrorToReal(wrapped, real, opts = {}) {
     const wanted = new Set();
     for (const k of Object.keys(wrapped.attrs || {})) {
       const v = wrapped.attrs[k];
       if (v === undefined) continue;
       wanted.add(k.toLowerCase());
-      const cur = real.getAttribute(k);
-      if (cur !== String(v)) real.setAttribute(k, String(v));
+      // style: the guard stores the string verbatim, but the adapter
+      // mirror may normalize it (trailing ';' dropped when the wrapper
+      // was built from a parsed style). The snapshot compares the raw
+      // attribute, so write the game-provided string byte-identically
+      // (run3 diff; see guardedSetAttribute rawStyle).
+      const want = (k.toLowerCase() === 'style' && opts.rawStyle !== undefined) ? opts.rawStyle : String(v);
+      const cur = nativeGetAttribute.call(real, k);
+      if (cur !== want) nativeSetAttribute.call(real, k, want);
     }
     if (wrapped._id) {
       wanted.add('id');
-      if (real.getAttribute('id') !== String(wrapped._id)) real.setAttribute('id', String(wrapped._id));
+      if (nativeGetAttribute.call(real, 'id') !== String(wrapped._id)) {
+        nativeSetAttribute.call(real, 'id', String(wrapped._id));
+      }
     }
-    const classStr = wrapped._classes && typeof wrapped._classes[Symbol.iterator] === 'function'
-      ? Array.from(wrapped._classes, String).join(' ')
-      : '';
-    if (classStr) {
+    if (opts.rawClass !== undefined) {
+      // setAttribute('class', v) / className = v: write the value exactly
+      // as the native arm would (including '' and duplicate tokens); the
+      // guard's token model lives on the wrapper only.
       wanted.add('class');
-      if (real.getAttribute('class') !== classStr) real.setAttribute('class', classStr);
+      if (nativeGetAttribute.call(real, 'class') !== String(opts.rawClass)) {
+        nativeSetAttribute.call(real, 'class', String(opts.rawClass));
+      }
+    } else {
+      const classStr = wrapped._classes && typeof wrapped._classes[Symbol.iterator] === 'function'
+        ? Array.from(wrapped._classes, String).join(' ')
+        : '';
+      // Only sync class when the wrapper actually models tokens. A
+      // managed element whose class was never set/removed through the
+      // guarded class path has an empty wrapper token set, but its real
+      // class attribute may be ABSENT (native arm: no attribute) —
+      // writing '' there would invent class="" (run3: 90x attrs.class
+      // diffs). Once the guarded class path DID run (rawClass provided,
+      // or the __m2ClassTouched marker set by the guarded entry
+      // points), mirror exactly, including '' after the last token is
+      // removed (native classList.remove rewrites, never deletes).
+      if (opts.classDeleted === true) {
+        // Deleted: keep 'class' out of `wanted` so the cleanup loop
+        // below drops any stale real attribute through the native
+        // remover (managed elements only).
+      } else if (classStr || opts.rawClass !== undefined || real.__m2ClassTouched) {
+        wanted.add('class');
+        if (nativeGetAttribute.call(real, 'class') !== classStr) {
+          nativeSetAttribute.call(real, 'class', classStr);
+        }
+      }
     }
-    for (const name of real.getAttributeNames()) {
+    for (const name of nativeGetAttributeNames.call(real)) {
       const lower = name.toLowerCase();
       if (lower === 'data-uid') continue;
       const mirrorHas = Object.prototype.hasOwnProperty.call(wrapped.attrs || {}, name)
@@ -156,7 +238,7 @@ export function installBridgeGuard(win) {
       if (!mirrorHas && !wanted.has(lower)) {
         // Guard removed (or never mirrored) this attribute: drop it natively
         // only when the guard actually managed this element's mirror.
-        if (wrapped.__m2GuardManaged) real.removeAttribute(name);
+        if (wrapped.__m2GuardManaged) nativeRemoveAttribute.call(real, name);
       }
     }
   }
@@ -171,82 +253,149 @@ export function installBridgeGuard(win) {
     return w;
   }
 
-  const elProto = win.Element.prototype;
-  const origSetAttribute = elProto.setAttribute;
-  const origRemoveAttribute = elProto.removeAttribute;
-
-  elProto.setAttribute = function m2SetAttribute(name, value) {
-    if (this.nodeType !== 1) return origSetAttribute.call(this, name, value);
-    const w = ensureManaged(this);
+  function guardedSetAttribute(el, name, value) {
+    const w = ensureManaged(el);
     stats.setAttribute.calls += 1;
     let result;
     try {
-      result = setAttributeGuarded(w, name, value, VG_CTX);
+      result = withDepth(() => setAttributeGuarded(w, name, value, VG_CTX));
     } catch {
-      return origSetAttribute.call(this, name, value);
+      return nativeSetAttribute.call(el, name, value);
     }
     if (result && result.changed) stats.setAttribute.changed += 1;
     else stats.setAttribute.sameValue += 1;
-    syncAttrsMirrorToReal(w, this);
+    const rawClass = String(name).toLowerCase() === 'class' ? String(value) : undefined;
+    if (rawClass !== undefined) el.__m2ClassTouched = true;
+    const rawStyle = String(name).toLowerCase() === 'style' ? String(value) : undefined;
+    withDepth(() => syncAttrsMirrorToReal(w, el, { rawClass, rawStyle }));
     return undefined;
-  };
+  }
 
-  elProto.removeAttribute = function m2RemoveAttribute(name) {
-    if (this.nodeType !== 1) return origRemoveAttribute.call(this, name);
-    const w = ensureManaged(this);
+  function guardedRemoveAttribute(el, name) {
+    const w = ensureManaged(el);
     stats.removeAttribute.calls += 1;
     let result;
     try {
-      result = removeAttributeGuarded(w, name, VG_CTX);
+      result = withDepth(() => removeAttributeGuarded(w, name, VG_CTX));
     } catch {
-      return origRemoveAttribute.call(this, name);
+      return nativeRemoveAttribute.call(el, name);
     }
     if (result && result.changed) stats.removeAttribute.changed += 1;
     else stats.removeAttribute.absent += 1;
-    syncAttrsMirrorToReal(w, this);
+    // removeAttribute('class') deletes the attribute natively; the
+    // post-guard sync must see "class deleted", not "class now empty"
+    // (writing '' back would resurrect class="" after every remove).
+    withDepth(() => syncAttrsMirrorToReal(w, el, { classDeleted: String(name).toLowerCase() === 'class' }));
     return undefined;
+  }
+
+  elProto.setAttribute = function m2SetAttribute(name, value) {
+    if (this.nodeType !== 1 || m2Depth > 0) return nativeSetAttribute.call(this, name, value);
+    return guardedSetAttribute(this, name, value);
   };
 
-  // dataset: shadow the native getter with the bridge proxy.
+  elProto.removeAttribute = function m2RemoveAttribute(name) {
+    if (this.nodeType !== 1 || m2Depth > 0) return nativeRemoveAttribute.call(this, name);
+    return guardedRemoveAttribute(this, name);
+  };
+
+  // dataset: shadow the native getter with the bridge proxy. Writes are
+  // depth-guarded (the guard's own adapter writes fall through to
+  // natives) and counted once at this outer trap.
   const datasetOwnerProto = win.HTMLElement.prototype;
+  const datasetProxyCache = new WeakMap();
   try {
     Object.defineProperty(datasetOwnerProto, 'dataset', {
       configurable: true,
       enumerable: true,
       get() {
+        const cached = datasetProxyCache.get(this);
+        if (cached) return cached;
         const w = ensureManaged(this);
-        return createDataset(w, VG_CTX);
+        const inner = createDataset(w, VG_CTX);
+        const outer = new Proxy(inner, {
+          set(target, prop, value) {
+            stats.datasetWrites += 1;
+            return withDepth(() => Reflect.set(target, prop, value));
+          },
+          deleteProperty(target, prop) {
+            stats.datasetWrites += 1;
+            return withDepth(() => Reflect.deleteProperty(target, prop));
+          },
+        });
+        datasetProxyCache.set(this, outer);
+        return outer;
       },
     });
   } catch { /* keep native dataset if the host forbids redefinition */ }
 
   // classList: shadow with the bridge guarded list (writes go through
   // value-guards; the mirror sync keeps the real class attribute equal).
+  // While a guarded operation is in flight the getter returns the
+  // captured native list, which is what stops the adapter's
+  // classList reads from recursing into this facade.
   try {
     Object.defineProperty(elProto, 'classList', {
       configurable: true,
       enumerable: true,
       get() {
+        if (m2Depth > 0 && nativeGetClassList) return nativeGetClassList.call(this);
         const w = ensureManaged(this);
         const guard = createGuardedClassList(w, VG_CTX);
         const self = this;
-        const sync = () => syncAttrsMirrorToReal(w, self);
+        // Sync only when the token set actually changed. A no-op native
+        // classList call does NOT materialize class="" on an element
+        // that never had a class attribute, so an unconditional sync
+        // would invent class="" (run4 residual, one path per game).
+        // Detection is a before/after token-string compare, NOT the
+        // guard result: toggle() returns a boolean, and add/remove
+        // return guard result objects whose changed flag is reliable
+        // only for those — the string compare is exact for all four.
+        const classNow = () => Array.from(w._classes || [], String).join(' ');
+        const syncIfChanged = (before) => {
+          const rawClass = classNow();
+          if (rawClass === before) return;
+          self.__m2ClassTouched = true;
+          withDepth(() => syncAttrsMirrorToReal(w, self, { rawClass }));
+        };
         return {
-          add(...t) { stats.classListWrites += 1; const r = guard.add(...t); sync(); return r; },
-          remove(...t) { stats.classListWrites += 1; const r = guard.remove(...t); sync(); return r; },
-          toggle(t, f) { stats.classListWrites += 1; const r = guard.toggle(t, f); sync(); return r; },
-          replace(a, b) { stats.classListWrites += 1; const r = guard.replace(a, b); sync(); return r; },
-          contains(t) { return guard.contains(t); },
-          item(i) { return guard.item(i); },
-          get length() { return guard.length; },
-          get value() { return guard.value; },
-          set value(v) { stats.classListWrites += 1; guard.value = v; sync(); },
-          toString() { return guard.toString(); },
-          [Symbol.iterator]() { return guard[Symbol.iterator](); },
+          add(...t) { stats.classListWrites += 1; const before = classNow(); const r = withDepth(() => guard.add(...t)); syncIfChanged(before); return r; },
+          remove(...t) { stats.classListWrites += 1; const before = classNow(); const r = withDepth(() => guard.remove(...t)); syncIfChanged(before); return r; },
+          toggle(t, f) { stats.classListWrites += 1; const before = classNow(); const r = withDepth(() => guard.toggle(t, f)); syncIfChanged(before); return r; },
+          replace(a, b) { stats.classListWrites += 1; const before = classNow(); const r = withDepth(() => guard.replace(a, b)); syncIfChanged(before); return r; },
+          contains(t) { return withDepth(() => guard.contains(t)); },
+          item(i) { return withDepth(() => guard.item(i)); },
+          get length() { return withDepth(() => guard.length); },
+          get value() { return withDepth(() => guard.value); },
+          set value(v) { stats.classListWrites += 1; const before = classNow(); withDepth(() => { guard.value = v; }); syncIfChanged(before); },
+          toString() { return withDepth(() => guard.toString()); },
+          [Symbol.iterator]() { return withDepth(() => guard[Symbol.iterator]()); },
         };
       },
     });
   } catch { /* keep native classList if redefinition is forbidden */ }
+
+  // className setter: route through the same guarded class path so the
+  // wrapper mirror stays authoritative; the raw string is written back
+  // natively (see rawClass in syncAttrsMirrorToReal). SVG elements
+  // expose a non-string className (SVGAnimatedString) and keep native.
+  if (nativeClassNameDesc && typeof nativeClassNameDesc.set === 'function' && nativeClassNameDesc.configurable) {
+    const origClassNameGet = nativeClassNameDesc.get;
+    const origClassNameSet = nativeClassNameDesc.set;
+    try {
+      Object.defineProperty(elProto, 'className', {
+        configurable: true,
+        enumerable: nativeClassNameDesc.enumerable,
+        get: origClassNameGet,
+        set(value) {
+          if (m2Depth > 0) return origClassNameSet.call(this, value);
+          const cur = typeof origClassNameGet === 'function' ? origClassNameGet.call(this) : '';
+          if (typeof cur !== 'string') return origClassNameSet.call(this, value);
+          return guardedSetAttribute(this, 'class', value == null ? '' : String(value));
+        },
+      });
+    } catch { /* keep native className if redefinition is forbidden */ }
+  }
 
   // innerHTML setter: bridge interceptor first, native fallback (L3).
   const innerDesc = Object.getOwnPropertyDescriptor(elProto, 'innerHTML');
@@ -257,12 +406,13 @@ export function installBridgeGuard(win) {
       enumerable: innerDesc.enumerable,
       get: innerDesc.get,
       set(value) {
+        if (m2Depth > 0) return origInnerSet.call(this, value);
         const str = value == null ? '' : String(value);
         stats.innerHTML.writes += 1;
         const w = ensureManaged(this);
         let res = null;
         try {
-          res = interceptor(w, str, undefined, {});
+          res = withDepth(() => interceptor(w, str, undefined, {}));
         } catch {
           res = null;
         }

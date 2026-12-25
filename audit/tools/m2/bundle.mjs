@@ -24,7 +24,12 @@ export function buildM2RunnerSource(auditRoot) {
 
 // The eval'able init-script body: expose the installer on globalThis so
 // the worker can call it from Node via page.evaluate, and also auto-run
-// it when executed as an init script before any game code.
+// it when executed as an init script before any game code. Auto-install
+// must NOT require document.documentElement: Playwright addInitScript
+// runs at document-start when documentElement is still null, and
+// installBridgeGuard only needs Element/HTMLElement prototypes (which
+// exist at document-start), so gating on documentElement silently
+// skipped installation in real Chromium (M265 review P1-1).
 export function buildM2InitScript(auditRoot) {
   const bundle = buildM2RunnerSource(auditRoot);
   const tail = [
@@ -32,7 +37,7 @@ export function buildM2InitScript(auditRoot) {
     '  try {',
     "    var mod = globalThis.__M2Modules.__load('tools/m2/bridge-install.mjs');",
     '    globalThis.__m2InstallBridge = function(){ return mod.installBridgeGuard(globalThis); };',
-    "    if (globalThis.__M2_AUTO_INSTALL__ !== false && typeof document !== 'undefined' && document.documentElement) {",
+    "    if (globalThis.__M2_AUTO_INSTALL__ !== false) {",
     '      mod.installBridgeGuard(globalThis);',
     '    }',
     '  } catch (e) { globalThis.__m2InstallError = String(e && e.stack ? e.stack : e); }',

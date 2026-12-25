@@ -98,8 +98,12 @@ test('trajectories valid for both games with probes', () => {
 });
 
 test('compareGameTraces distinguishes determinism from bridge agreement', () => {
+  // Bridge traces carry real installer stats: agreement requires the
+  // installer to have run (M265 P1-1 gate), so fixtures model that.
+  const STUB_STATS = { setAttribute: { calls: 1, changed: 1, sameValue: 0 } };
   const mk = (arm, cls) => ({
     gameId: 'clash-royale', arm, steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: { node: 'element', tag: 'div', id: '', attrs: { class: cls }, children: [{ node: 'text', text: 'hi' }] }, screens: {} } }], pageErrors: [],
+    bridgeStats: arm === 'bridge-guard' ? STUB_STATS : null,
   });
   const native = mk('native', 'a');
   const nativeAgain = mk('native-again', 'a');
@@ -117,6 +121,7 @@ test('compareGameTraces distinguishes determinism from bridge agreement', () => 
 test('buildDualRunReport + markdown render honest stats', () => {
   const mk = (gameId, arm, cls) => ({
     gameId, arm, steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: { node: 'element', tag: 'div', id: '', attrs: { class: cls }, children: [{ node: 'text', text: 'x' }] }, screens: {} } }], pageErrors: arm === 'bridge-guard' && gameId === 'clash-royale' ? [{ message: 'boom' }] : [],
+    bridgeStats: arm === 'bridge-guard' ? { setAttribute: { calls: 1, changed: 1, sameValue: 0 } } : null,
   });
   const raw = [
     mk('clash-royale', 'native', 'a'), mk('clash-royale', 'native-again', 'a'), mk('clash-royale', 'bridge-guard', 'a'),
@@ -181,6 +186,10 @@ test('orchestrator source enforces remote-only + lock + cleanup + no reports wri
   assert.ok(src.includes('AUDIT_BROWSER_LOCK_TIMEOUT_SEC=900'));
   assert.ok(src.includes('mktemp -d /tmp/m2-dual-'));
   assert.ok(src.includes("rm -rf"));
+  // Every module the remote worker imports must be staged to the
+  // remote temp dir (bridge-verdict.mjs was missed in run2 -> ESM
+  // not-found inside the lock window).
+  assert.ok(src.includes("'bridge-verdict.mjs'"), 'orchestrator must stage bridge-verdict.mjs alongside remote-worker.mjs');
   assert.ok(!src.includes("reports', 'dom-p0'"), 'must not write shared reports');
   assert.ok(src.includes('m265-m2-dom-p0'));
   // token env var names must never be referenced
