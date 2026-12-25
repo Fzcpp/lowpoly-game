@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2: 575,947 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314: 565,141 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -195,10 +195,46 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2: 575,947 B) and 0
   // size, touched numbers not re-measured in r2).
   // Exports 23 / imports 0 unchanged; cargo test 60/0; targeted node
   // suites in the M306 commit messages.
-  assert.equal(bytes.byteLength, 575947, `audit_layout_kernel.wasm size expected 575947, got ${bytes.byteLength}`);
+  // M314 (round 3, semantics-preserving only): cold-path shrink of the
+  // M306-r2 artifact 575,947 -> 565,141 B (-10,806 B, -1.9%, still within
+  // the 584,723 B budget). Changes:
+  // - compiled_style: replaced every reachable format!/write!/integer
+  //   Display with manual string building (style::push_u32_dec,
+  //   key_value_string, fs_i64_to_string), dropping core::fmt
+  //   monomorphizations from the touched set; fs_parse_number keeps its
+  //   parse::<f64>() + `as f32` path (font-signature-parity stays green).
+  // - compiled_style: heavy font sub-parsers marked #[inline(never)] and
+  //   empty/normal inputs short-circuited (family, weight, style, stretch,
+  //   spacing, enum, variant-numeric, features), so default styles never
+  //   compile them; grid.rs add_area_names builds suffixes manually;
+  //   audit_abi inline element path uses style::push_u32_dec.
+  // - style::contains_sub #[inline(never)] (one shared function instead of
+  //   inline copies in finish_compile/layout functions); style::resolved
+  //   skips math_function unless the first byte is c/C/m/M.
+  // - compiled_style::field_index match -> binary search over the already
+  //   lexicographically sorted FIELD_SORT_ORDER (same results for all 90
+  //   keys, cargo-tested); from_typed_entries extras branch moved to
+  //   #[inline(never)] typed_entries_with_extras.
+  // - audit_abi: SessionTree::with_capacity + store_session pre-size FULL
+  //   maps/Vecs (with_capacity_and_hasher), removing every reserve_rehash
+  //   from the cold path (last one was audit_session_new inserting into the
+  //   empty SESSIONS map); build_full_session drops the unused children_map
+  //   order sort (reachability only), orders small children/roots lists
+  //   (<=16) with a stable insertion sort (sort_by fallback kept), and
+  //   drops two redundant live_slots.sort_unstable calls (slots are pushed
+  //   in ascending index order).
+  // Before/after (same harness: cold WebAssembly.compile + 11-node
+  // buildMixedTree via real bridge + dispose, --trace-wasm-compilation-times,
+  // 3 fresh processes each): touched Liftoff functions 172 -> 152;
+  // bodysizes 293,896 -> 260,668 B; V8 codesizes 775,888 -> 696,456 B
+  // (-79,432 B, -10.2%); module function count 504 -> 483. Two fresh
+  // offline rebuilds byte-identical sha256 617bed4d...f414. Exports 23 /
+  // imports 0 unchanged; cargo test --offline --locked 60 passed / 0 failed;
+  // directed node suites in the M314 commit message.
+  assert.equal(bytes.byteLength, 565141, `audit_layout_kernel.wasm size expected 565141, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, 'fd143c86aa9666c49234cb3a0b72f6bcdbee43669343a4e98b526f9721b6ac82', 'wasm sha256 matches M306-r2 artifact');
+  assert.equal(sha, '617bed4d840fb4eebc80986ba3330f70840ff5f6e4d404b10d4cea38c334f414', 'wasm sha256 matches M314 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 
