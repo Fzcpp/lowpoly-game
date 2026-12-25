@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
@@ -196,8 +197,27 @@ test('orchestrator source enforces remote-only + lock + cleanup + no reports wri
   assert.ok(!new RegExp('GITHUB' + '_TOKEN|GH' + '_TOKEN').test(src));
 });
 
-test('resolveGamesRoot finds a real games root with markers or throws listing attempts', () => {
-  const root = resolveGamesRoot(undefined);
+test('resolveGamesRoot resolves an explicit games root with markers (self-contained)', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm2-games-root-'));
+  try {
+    for (const id of M2_GAMES) {
+      fs.mkdirSync(path.join(tmp, id), { recursive: true });
+      fs.writeFileSync(path.join(tmp, id, 'lowpoly.json'), JSON.stringify({ id }), 'utf8');
+    }
+    assert.equal(resolveGamesRoot(tmp), path.resolve(tmp));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveGamesRoot finds a real games root with markers or throws listing attempts', (t) => {
+  let root;
+  try {
+    root = resolveGamesRoot(undefined);
+  } catch {
+    t.skip('external games sibling/outer repo not present in this checkout');
+    return;
+  }
   assert.ok(fs.existsSync(path.join(root, 'clash-royale', 'lowpoly.json')));
   assert.ok(fs.existsSync(path.join(root, 'boxhead', 'lowpoly.json')));
 });
