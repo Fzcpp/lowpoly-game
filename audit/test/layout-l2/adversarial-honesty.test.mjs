@@ -1,0 +1,218 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { createLk2LayoutBridge, createBoundedTreeKeyPool } from '../../src/layout-l2/bridge.mjs';
+import { buildGeometryStore } from '../../src/layout-l2/geometry-sync.mjs';
+import { createMockLk2Session, makeCardTemplate } from './helpers.mjs';
+
+test('M145: invalid sendFull responses (undefined/null/string) never report ok:true and never commit a baseline', () => {
+  for (const bad of [undefined, null, 'ok']) {
+    const { session } = createMockLk2Session();
+    const bridge = createLk2LayoutBridge({ lk2Session: session });
+    session.sendFull = () => bad;
+    const m = bridge.mount('A', makeCardTemplate());
+    assert.equal(m.ok, false, `sendFull=${String(bad)} must not report success`);
+    assert.equal(m.failed, true);
+    assert.equal(bridge.getInstanceState('A').baseline, null, 'no baseline committed on invalid response');
+  }
+});
+
+test('M145: invalid sendDelta responses trigger local Full fallback instead of silent success', () => {
+  const { session, state } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  bridge.mount('A', makeCardTemplate());
+  const orig = session.sendDelta.bind(session);
+  session.sendDelta = (p) => { orig(p); return undefined; };
+  const fullBefore = state.fullCalls.length;
+  const d = bridge.applyDelta('A', [{ name: 'leftWidth', value: '150px' }]);
+  assert.equal(d.ok, true);
+  assert.equal(d.kind, 'full');
+  assert.equal(d.fallback, true);
+  assert.equal(state.fullCalls.length, fullBefore + 1, 'exactly one recovery Full');
+  assert.equal(bridge.getRect('A', 1).w, 150);
+});
+
+test('M145: unknown slot names and paint-only props are honestly rejected (UNKNOWN_SLOT), never silent noop + slotValues pollution', () => {
+  const { session } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  bridge.mount('A', makeCardTemplate());
+  assert.throws(
+    () => bridge.applyDelta('A', [{ name: 'doesNotExistSlot', value: '999px' }]),
+    (err) => err.code === 'UNKNOWN_SLOT',
+  );
+  assert.throws(
+    () => bridge.applyDelta('A', [{ name: 'color', value: 'red' }]),
+    (err) => err.code === 'UNKNOWN_SLOT',
+  );
+  const e = bridge.getInstanceState('A');
+  assert.equal(e.slotValues?.doesNotExistSlot, undefined, 'rejected slot must not pollute slotValues');
+  assert.equal(e.slotValues?.color, undefined);
+  assert.equal(bridge.metrics.kernelDeltaCalls, 0, 'rejected slots send no kernel delta');
+  // A subsequent valid delta still works.
+  const ok = bridge.applyDelta('A', [{ name: 'leftWidth', value: '150px' }]);
+  assert.equal(ok.kind, 'delta');
+  assert.equal(bridge.getRect('A', 1).w, 150);
+});
+
+test('M145: failed initial Full registers in scheduler WITHOUT a layout baseline (hasLayoutBaseline/g0Valid false)', () => {
+  const { session } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  const scheduler = bridge.createScheduler();
+  session.sendFull = () => { const err = new Error('full boom'); err.code = 'PROTOCOL_ERROR'; err.status = 2; throw err; };
+  const m = bridge.mount('A', makeCardTemplate());
+  assert.equal(m.ok, false);
+  const rec = scheduler.records.get('A');
+  assert.ok(rec, 'instance still registered for retry');
+  assert.equal(rec.hasLayoutBaseline, false);
+  assert.equal(rec.g0Valid, false);
+});
+
+test('M145: strictErrors mount failure throws AND leaves no zombie instance/key/scheduler record', () => {
+  const { session } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session, strictErrors: true });
+  const scheduler = bridge.createScheduler();
+  session.sendFull = () => { const err = new Error('full boom'); err.code = 'PROTOCOL_ERROR'; err.status = 2; throw err; };
+  assert.throws(() => bridge.mount('A', makeCardTemplate()), (err) => err.code === 'PROTOCOL_ERROR');
+  assert.equal(bridge.hasInstance('A'), false);
+  assert.equal(scheduler.records.has('A'), false);
+  assert.equal(bridge.treeKeyPool.inUse, 0);
+  assert.equal(bridge.treeKeyPool.available, bridge.treeKeyPool.keys.length);
+});
+
+test('M145: tree key pool free/owned are defensive copies — external mutation cannot break pool invariants', () => {
+  const pool = createBoundedTreeKeyPool(['k0', 'k1']);
+  const { session } = createMockLk2Session({ poolKeys: ['k0', 'k1'] });
+  const bridge = createLk2LayoutBridge({ lk2Session: session, treeKeyPool: pool });
+  bridge.mount('A', makeCardTemplate());
+  pool.free.length = 0;
+  pool.owned.clear();
+  assert.equal(pool.available, 1, 'clearing the returned copy must not destroy the real free list');
+  assert.equal(pool.inUse, 1);
+  const b = bridge.mount('B', makeCardTemplate());
+  assert.equal(b.ok, true);
+});
+
+test('M145: same templateId with different shapes are distinct templates (identity cache, no id-collision aliasing)', () => {
+  const { session, state } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  const wide = { templateId: 'dup', nodes: [{ tag: 'div', style: { display: 'block', width: '300px', height: '10px' }, children: [{ tag: 'div', style: { display: 'block', width: '100px', height: '10px' } }] }], slots: [] };
+  const narrow = { templateId: 'dup', nodes: [{ tag: 'div', style: { display: 'block', width: '50px', height: '10px' } }], slots: [] };
+  bridge.mount('A', wide);
+  bridge.mount('B', narrow);
+  assert.equal(bridge.getInstanceState('A').nodeIds.length, 2);
+  assert.equal(bridge.getInstanceState('B').nodeIds.length, 1);
+  assert.equal(bridge.getRect('A', 0).w, 300);
+  assert.equal(bridge.getRect('B', 0).w, 50);
+  assert.deepEqual(state.fullCalls.map((c) => (c.payload.nodes || []).length), [2, 1]);
+});
+
+test('M145: negative/fractional/out-of-range local indices throw RangeError instead of fabricating zero rects', () => {
+  const { session } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  bridge.mount('A', makeCardTemplate());
+  assert.throws(() => bridge.getRelativeRect('A', -1), RangeError);
+  assert.throws(() => bridge.getRelativeRect('A', 0.5), RangeError);
+  assert.throws(() => bridge.getRect('A', -1), RangeError);
+  assert.throws(() => bridge.getRect('A', 1.5), RangeError);
+  assert.throws(() => bridge.clientRect('A', -1), RangeError);
+  assert.throws(() => bridge.getKernelNodeId('A', -1), RangeError);
+  assert.throws(() => bridge.getKernelNodeId('A', 999), RangeError);
+  // Geometry store direct accessors agree.
+  const store = buildGeometryStore();
+  store.register('c', { nodeIds: [1], relativeRects: new Float32Array([0, 0, 10, 10]) });
+  assert.throws(() => store.getRelativeRect('c', -1), RangeError);
+  assert.throws(() => store.getAbsoluteRect('c', 0.5), RangeError);
+});
+
+test('M145: buildPatchedLk2TemplateFrame never mutates an ArrayBuffer source (fresh copy)', () => {
+  const { session } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  const src = new ArrayBuffer(32);
+  const out = bridge.buildPatchedLk2TemplateFrame(src, 1, [], 42, { width: 640, height: 480, dpr: 2 });
+  assert.notEqual(out.buffer, src);
+  assert.deepEqual(Array.from(new Uint8Array(src)), new Array(32).fill(0), 'source ArrayBuffer stays zeroed');
+  assert.equal(out[8], 42, 'patch landed on the copy');
+});
+
+test('M145: duplicate mount reused summary is a defensive copy — caller mutation cannot poison the cached summary', () => {
+  const { session } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  const m1 = bridge.mount('A', makeCardTemplate());
+  m1.nodeIds.push(424242);
+  m1.rects[0] = 99999;
+  const m2 = bridge.mount('A', makeCardTemplate());
+  assert.equal(m2.reused, true);
+  assert.equal(m2.nodeIds.includes(424242), false);
+  assert.notEqual(m2.rects[0], 99999);
+  assert.equal(bridge.getInstanceState('A').nodeIds.includes(424242), false);
+});
+
+test('M145: invalid markStyleChange kind throws TypeError and sends no kernel delta', () => {
+  const { session, state } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  bridge.mount('A', makeCardTemplate());
+  const before = state.deltaCalls.length;
+  assert.throws(() => bridge.markStyleChange('A', { kind: 'bogusKind' }), TypeError);
+  assert.equal(state.deltaCalls.length, before);
+});
+
+test('M145: mountPatchedTemplate failures (throwing rawStep / non-zero status / undersized frame) detach and release the tree key', () => {
+  // Throwing rawStep with a valid-length frame.
+  {
+    const { session } = createMockLk2Session();
+    session.rawStep = () => { const e = new Error('raw boom'); e.code = 'PROTOCOL_ERROR'; throw e; };
+    const bridge = createLk2LayoutBridge({ lk2Session: session });
+    assert.throws(
+      () => bridge.mountPatchedTemplate('P', new Uint8Array(64), { nodes: [{ tag: 'div', style: { width: '10px', height: '10px' } }] }),
+      /raw boom/,
+    );
+    assert.equal(bridge.hasInstance('P'), false);
+    assert.equal(bridge.treeKeyPool.inUse, 0);
+  }
+  // Non-zero status result.
+  {
+    const { session } = createMockLk2Session();
+    session.rawStep = () => ({ header: {}, result: { status: 2 }, summary: { status: 2, fullSnapshot: false } });
+    const bridge = createLk2LayoutBridge({ lk2Session: session });
+    const res = bridge.mountPatchedTemplate('P', new Uint8Array(64), { nodes: [{ tag: 'div', style: { width: '10px', height: '10px' } }] });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 2);
+    assert.equal(bridge.hasInstance('P'), false);
+    assert.equal(bridge.treeKeyPool.inUse, 0);
+  }
+  // Undersized frame bytes (patchFrameAndViewport throws) must not leak either.
+  {
+    const { session } = createMockLk2Session();
+    session.rawStep = () => ({ header: {}, result: { status: 0 } });
+    const bridge = createLk2LayoutBridge({ lk2Session: session });
+    assert.throws(
+      () => bridge.mountPatchedTemplate('P', new Uint8Array(16), { nodes: [{ tag: 'div', style: { width: '10px', height: '10px' } }] }),
+      RangeError,
+    );
+    assert.equal(bridge.hasInstance('P'), false);
+    assert.equal(bridge.treeKeyPool.inUse, 0);
+  }
+});
+
+test('M145: mountPatchedTemplate with a failed initial Full detaches instead of running raw frames on a baseline-less key', () => {
+  const { session } = createMockLk2Session();
+  session.sendFull = () => { const e = new Error('full boom'); e.code = 'PROTOCOL_ERROR'; e.status = 2; throw e; };
+  let rawCalls = 0;
+  session.rawStep = () => { rawCalls += 1; return { header: {}, result: { status: 0 } }; };
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  const res = bridge.mountPatchedTemplate('P', new Uint8Array(64), { nodes: [{ tag: 'div', style: { width: '10px', height: '10px' } }] });
+  assert.equal(res.ok, false);
+  assert.equal(rawCalls, 0, 'raw frame must not run without a committed baseline');
+  assert.equal(bridge.hasInstance('P'), false);
+  assert.equal(bridge.treeKeyPool.inUse, 0);
+});
+
+test('M145: runPatchedLk2Frame rejects invalid rawStep results instead of returning a summary-less success', () => {
+  const { session } = createMockLk2Session();
+  session.rawStep = () => ({ header: {}, result: undefined });
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  assert.throws(
+    () => bridge.runPatchedLk2Frame(new Uint8Array(64), { nodeBaseId: 1 }),
+    (err) => err.code === 'RESULT_DECODE_ERROR',
+  );
+});

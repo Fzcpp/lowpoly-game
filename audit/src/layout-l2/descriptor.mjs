@@ -685,6 +685,7 @@ export function createTemplateDescriptorContext(templatePlan, options = {}) {
     const textChanges = new Map();
     const explicitOps = [];
     const touchedLocals = new Set();
+    const unknownSlots = [];
     const collectScratchStyles = current.nodeStyles.map((s) => ({ ...s }));
     const collector = [];
 
@@ -751,6 +752,8 @@ export function createTemplateDescriptorContext(templatePlan, options = {}) {
         const local = options2.defaultLocalIndex || 0;
         textChanges.set(local, String(item.text));
         touchedLocals.add(local);
+      } else if (slotName) {
+        unknownSlots.push(String(slotName));
       }
     }
 
@@ -841,6 +844,7 @@ export function createTemplateDescriptorContext(templatePlan, options = {}) {
       needsFull: false,
       ops,
       rawOps,
+      unknownSlots,
       touchedLocals: Array.from(touchedLocals).sort((a, b) => a - b),
       next: {
         nodeStyles: nextStyles,
