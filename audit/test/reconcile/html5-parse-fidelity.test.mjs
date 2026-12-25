@@ -16,6 +16,11 @@ import {
   shapeKeysOfPlan,
 } from '../../src/reconcile/skeleton.mjs';
 import { planReconcile } from '../../src/reconcile/reconcile.mjs';
+import { classifyFragmentUpdate, extractFragmentSkeleton } from '../../src/reconcile-ir/slot-fragment-bridge.mjs';
+import { createMs1Pipeline } from '../../tools/ms1/pipeline.mjs';
+import { generateP0Cases } from '../../tools/dom-p0-verify/cases.mjs';
+import { executePlanOnBackend } from '../../tools/dom-p0-verify/plan-executor.mjs';
+import { createBridgeBackend } from '../../tools/dom-p0-verify/bridge-backends.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SKELETON_PATH = path.resolve(TEST_DIR, '../../src/reconcile/skeleton.mjs');
@@ -142,8 +147,8 @@ test('HTML5 stray </p> recovery: in-scope check, empty <p></p> insertion and no 
   );
 });
 
-test('HTML comments preserved in parseHtml: node shape, boundary text nodes, textContent and HTML serialization match Chrome', () => {
-  const rootComment = parseHtml('<!-- note -->');
+test('HTML comments preserved in parseHtml with preserveComments:true: node shape, boundary texts, textContent and serialization match Chrome', () => {
+  const rootComment = parseHtml('<!-- note -->', { preserveComments: true });
   assert.equal(rootComment.children.length, 1);
   const cn = rootComment.children[0];
   assert.equal(cn.type, 'comment');
@@ -156,7 +161,7 @@ test('HTML comments preserved in parseHtml: node shape, boundary text nodes, tex
   assert.equal(textContentOf(rootComment), '', 'container textContent excludes comment data');
   assert.equal(textContentOf(cn), ' note ', 'comment node own textContent/data is its data');
 
-  const inDiv = parseHtml('<div>a<!--c-->b</div>');
+  const inDiv = parseHtml('<div>a<!--c-->b</div>', { preserveComments: true });
   const div = inDiv.children[0];
   assert.deepEqual(div.children.map(nodeSummary), [
     { type: 'text', text: 'a' },
@@ -168,7 +173,7 @@ test('HTML comments preserved in parseHtml: node shape, boundary text nodes, tex
   assert.equal(textContentOf(inDiv), 'ab');
   assert.equal(textContentOf(div), 'ab');
 
-  const inUl = parseHtml('<ul><!--item--><li>x</li></ul>');
+  const inUl = parseHtml('<ul><!--item--><li>x</li></ul>', { preserveComments: true });
   assert.equal(inUl.children[0].children.length, 2);
   assert.equal(inUl.children[0].children[0].type, 'comment');
   assert.equal(inUl.children[0].children[0].text, 'item');
@@ -176,7 +181,7 @@ test('HTML comments preserved in parseHtml: node shape, boundary text nodes, tex
   assert.equal(textContentOf(inUl), 'x');
 
   // M102 html-029 structure: Chrome innerHTML keeps <!--c--> and textContent is 'Hello &  world ' (two spaces).
-  const html029 = parseHtml('Hello &amp; <!--c--> world ');
+  const html029 = parseHtml('Hello &amp; <!--c--> world ', { preserveComments: true });
   assert.equal(textContentOf(html029), 'Hello &  world ');
   assert.equal(serializeHtml(html029), 'Hello &amp; <!--c--> world ');
   const rootKids = html029.children;
@@ -186,11 +191,13 @@ test('HTML comments preserved in parseHtml: node shape, boundary text nodes, tex
   assert.equal(rootKids[2].text, ' world ');
 
   // Text nodes separated by adjacent comments are not merged either.
-  assert.equal(serializeHtml(parseHtml('<div>a<!--1--><!--2-->b</div>')), '<div>a<!--1--><!--2-->b</div>');
-  assert.equal(textContentOf(parseHtml('<div>a<!--1--><!--2-->b</div>')), 'ab');
+  assert.equal(serializeHtml(parseHtml('<div>a<!--1--><!--2-->b</div>', { preserveComments: true })), '<div>a<!--1--><!--2-->b</div>');
+  assert.equal(textContentOf(parseHtml('<div>a<!--1--><!--2-->b</div>', { preserveComments: true })), 'ab');
 
-  // Backwards-compatible opt-out for element+text consumers.
+  // Backwards-compatible default (preserveComments defaults to false).
+  const defaultTree = parseHtml('<div>a<!--c-->b</div>');
   const noComments = parseHtml('<div>a<!--c-->b</div>', { preserveComments: false });
+  assert.deepEqual(defaultTree, noComments);
   assert.equal(serializeHtml(noComments), '<div>ab</div>');
   assert.deepEqual(elementTags(noComments), ['div']);
   assert.deepEqual(noComments.children[0].children.map(nodeSummary), [
@@ -217,7 +224,7 @@ test('HTML comment tokenizer handles abrupt closings, bang closings, EOF and nev
     assert.equal(toks[0].type, 'comment');
     assert.equal(toks[0].data, expectedData, `token data for ${JSON.stringify(input)}`);
     assert.equal(commentDataFromRaw(toks[0].raw), expectedData);
-    const parsed = parseHtml(input);
+    const parsed = parseHtml(input, { preserveComments: true });
     const commentSer = serializeNodeToHtml(parsed.children[0]);
     if (input.endsWith('b') && input.includes('--!>')) {
       assert.equal(commentSer, '<!--a-->');
@@ -235,7 +242,7 @@ test('HTML comment tokenizer handles abrupt closings, bang closings, EOF and nev
   assert.equal(tpl.flags.hasScriptTag, false, 'script tag inside comment must not set hasScriptTag flag');
   assert.equal(elementTags(tpl.root).join(','), 'div', 'no script element created inside comment');
 
-  const concrete = parseHtml(hostileComment);
+  const concrete = parseHtml(hostileComment, { preserveComments: true });
   const divKids = concrete.children[0].children;
   assert.equal(divKids.length, 1);
   assert.equal(divKids[0].type, 'comment');
@@ -288,7 +295,7 @@ test('parseTemplate comment contracts: backward-compatible skeleton default, hos
   assert.equal(commented.tagShapeKey, bare.tagShapeKey);
   assert.equal(commentedDifferent.componentShapeKey, bare.componentShapeKey);
   assert.equal(shapeKeysOfPlan(parseHtml('<div><!--x--><span>a</span></div>').children.length ? parseTemplate('<div><span>a</span></div>').root : null).componentShapeKey, bare.componentShapeKey);
-  assert.equal(parseHtml('<div>a<!--1-->b</div>').shapeKey, parseHtml('<div>a<!--2-->b</div>').shapeKey);
+  assert.equal(parseHtml('<div>a<!--1-->b</div>', { preserveComments: true }).shapeKey, parseHtml('<div>a<!--2-->b</div>', { preserveComments: true }).shapeKey);
   assert.equal(parseHtml('<div><span>a</span></div>').shapeKey, bare.componentShapeKey);
 
   // Pure virtual-tree reconcile with preserveComments + allowIneligible reuses comments and
@@ -343,7 +350,7 @@ test('HTML5 input stream newline normalization (\\r\\n and \\r -> \\n) is consis
 
   // Attribute values, comments, raw text and interpolation expressions also see normalized newlines.
   assert.equal(parseHtml('<div title="a\r\nb\rc">t\r\nu</div>').children[0].attrs.title, 'a\nb\nc');
-  assert.equal(serializeHtml(parseHtml('<!--a\r\nb\rc-->')), '<!--a\nb\nc-->');
+  assert.equal(serializeHtml(parseHtml('<!--a\r\nb\rc-->', { preserveComments: true })), '<!--a\nb\nc-->');
   assert.equal(parseHtml('<script>var x = "a\r\nb";</script>').children[0].children[0].text, 'var x = "a\nb";');
 
   const interp = parseTemplate('<div>${a\r\n  + b}</div>');
@@ -385,11 +392,11 @@ test('serialization security and determinism: text nodes never bypass escaping a
 
   // Serialization determinism & round-trip idempotence.
   const sample = '<div class="b a" title="a &quot;b&quot;">x &amp; y<!-- note --><br><p>a</p></p>';
-  const first = serializeHtml(parseHtml(sample));
-  const second = serializeHtml(parseHtml(sample));
+  const first = serializeHtml(parseHtml(sample, { preserveComments: true }));
+  const second = serializeHtml(parseHtml(sample, { preserveComments: true }));
   assert.equal(first, second);
-  assert.equal(serializeHtml(parseHtml(first)), first);
-  assert.equal(nodeToHtml(parseHtml(sample).children[0]), nodeToHtml(parseHtml(first).children[0]));
+  assert.equal(serializeHtml(parseHtml(first, { preserveComments: true })), first);
+  assert.equal(nodeToHtml(parseHtml(sample, { preserveComments: true }).children[0]), nodeToHtml(parseHtml(first, { preserveComments: true }).children[0]));
 
   // Raw-text elements (script/style) are not entity-escaped on serialization; normal text is.
   const raw = parseHtml('<style>.a > .b { content: "&amp;"; }</style><p>a &gt; b &amp; c</p>');
@@ -410,4 +417,314 @@ test('src/reconcile files keep pure LF and browser-safe hygiene', () => {
     assert.equal(src.includes('TextEncoder'), false);
     assert.equal(src.includes('TextDecoder'), false);
   }
+});
+
+test('parseHtml default contract (preserveComments omitted or false) matches base element+text schema, ids and unmerged boundary texts', () => {
+  const html = '<ul><li>a<!--c-->b</li><!--mid--><li>c</li></ul>';
+  const def = parseHtml(html);
+  const explicitFalse = parseHtml(html, { preserveComments: false });
+  assert.deepEqual(def, explicitFalse);
+  assert.equal(def.children.length, 1);
+  const ul = def.children[0];
+  assert.equal(ul.id, 'n1');
+  assert.equal(ul.tag, 'ul');
+  assert.deepEqual(ul.children.map((n) => ({ id: n.id, type: n.type, text: n.text })), [
+    { id: 'n2', type: 'element', text: undefined },
+    { id: 'n5', type: 'element', text: undefined },
+  ]);
+  assert.deepEqual(ul.children[0].children.map((n) => ({ id: n.id, type: n.type, text: n.text })), [
+    { id: 'n3', type: 'text', text: 'a' },
+    { id: 'n4', type: 'text', text: 'b' },
+  ], 'text nodes across a skipped comment stay two separate nodes (never merged into ab)');
+  assert.deepEqual(ul.children[1].children.map((n) => ({ id: n.id, type: n.type, text: n.text })), [
+    { id: 'n6', type: 'text', text: 'c' },
+  ]);
+  assert.equal(textContentOf(def), 'abc');
+  assert.equal(parseHtml('<!--only-->').children.length, 0);
+});
+
+test('slot-fragment-bridge patch-slots paths and nodeIds stay aligned with DOM sibling walk when HTML has comments', () => {
+  const scenarios = [
+    {
+      h1: '<!--c--><li data-key="k1" class="a"><span>1</span><span>alpha</span></li><li data-key="k2" class="b"><span>2</span><span>beta</span></li>',
+      h2: '<!--c--><li data-key="k1" class="a"><span>1</span><span>ALPHA</span></li><li data-key="k2" class="b"><span>2</span><span>BETA</span></li>',
+    },
+    {
+      h1: '<li data-key="k1" class="a"><span>1</span><span>alpha</span></li><!--c--><li data-key="k2" class="b"><span>2</span><span>beta</span></li>',
+      h2: '<li data-key="k1" class="a"><span>1</span><span>ALPHA</span></li><!--c--><li data-key="k2" class="b"><span>2</span><span>BETA</span></li>',
+    },
+  ];
+
+  for (const { h1, h2 } of scenarios) {
+    const cls = classifyFragmentUpdate({ oldHtml: h1, newHtml: h2 });
+    assert.equal(cls.action, 'patch-slots');
+    assert.deepEqual(cls.slotUpdates.map((u) => u.value), ['ALPHA', 'BETA']);
+
+    const concrete = parseHtml(h1);
+    const byId = new Map();
+    const collectIds = (n) => {
+      byId.set(n.id, n);
+      for (const c of n.children || []) collectIds(c);
+    };
+    collectIds(concrete);
+
+    // Build mock DOM that DOES contain Comment nodes (like real innerHTML DOM) to mirror tools/ms1 walkDom.
+    const toDom = (vn, parent) => {
+      if (vn.type === 'text') return { nodeType: 3, tagName: '#text', _text: vn.text, _children: [], parentElement: parent, attrs: {} };
+      if (vn.type === 'comment') return { nodeType: 8, tagName: '#comment', _text: vn.text, _children: [], parentElement: parent, attrs: {} };
+      const el = { nodeType: 1, tagName: String(vn.tag).toUpperCase(), _text: '', _children: [], parentElement: parent, attrs: { ...(vn.attrs || {}) } };
+      for (const c of vn.children || []) el._children.push(toDom(c, el));
+      return el;
+    };
+    const host = { nodeType: 1, tagName: 'DIV', _children: [], parentElement: null, attrs: {} };
+    for (const c of parseHtml(h1, { preserveComments: true }).children) host._children.push(toDom(c, host));
+
+    const domByPath = new Map();
+    const walkDom = (dn, path) => {
+      const tag = dn.nodeType === 3 || dn.tagName === '#text' ? '#text' : String(dn.tagName || '').toLowerCase();
+      const parentChildren = dn.parentElement ? dn.parentElement._children : host._children;
+      const siblings = parentChildren.filter((c) => (c.nodeType === 3 || c.tagName === '#text' ? '#text' : String(c.tagName || '').toLowerCase()) === tag);
+      const idx = Math.max(0, siblings.indexOf(dn));
+      const nextPath = `${path}/${tag}[${idx}]`;
+      domByPath.set(nextPath, dn);
+      for (const c of dn._children) walkDom(c, nextPath);
+    };
+    for (const c of host._children) walkDom(c, '');
+
+    const sk = extractFragmentSkeleton(h1);
+    const textSlots = sk.slots.filter((s) => s.kind === 'text');
+    assert.equal(textSlots.length, 4);
+    for (const slot of textSlots) {
+      const parsedNode = byId.get(slot.nodeId);
+      const domTarget = domByPath.get(slot.path);
+      assert.ok(parsedNode, `nodeId ${slot.nodeId} found in default parseHtml tree`);
+      assert.ok(domTarget, `path ${slot.path} resolves in DOM containing comments`);
+      assert.equal(parsedNode.text, slot.value, 'nodeId resolves to the matching text node');
+      assert.equal(domTarget._text, slot.value, 'meta.path resolves to the same text node (no comment index shift)');
+    }
+    for (const update of cls.slotUpdates) {
+      const meta = sk.slots[update.slotIndex];
+      const target = domByPath.get(meta.path);
+      let p = target.parentElement;
+      while (p && p.tagName !== 'LI') p = p.parentElement;
+      assert.ok(p, 'text slot target is inside an li');
+      const expectedKey = update.value.startsWith('ALPHA') ? 'k1' : 'k2';
+      assert.equal(p.attrs['data-key'], expectedKey, `update ${update.value} targets li[data-key=${expectedKey}]`);
+    }
+  }
+});
+
+test('ms1 createMs1Pipeline().commitUnmergedSequence patches correct li nodes across comments (review scenarios A and B)', async () => {
+  const pipeline = await createMs1Pipeline({ useRealWasm: false });
+  const scenarios = [
+    {
+      hostId: 'm107-review-scen-a',
+      h1: '<!--c--><li data-key="k1" class="a"><span>1</span><span>alpha</span></li><li data-key="k2" class="b"><span>2</span><span>beta</span></li>',
+      h2: '<!--c--><li data-key="k1" class="a"><span>1</span><span>ALPHA</span></li><li data-key="k2" class="b"><span>2</span><span>BETA</span></li>',
+    },
+    {
+      hostId: 'm107-review-scen-b',
+      h1: '<li data-key="k1" class="a"><span>1</span><span>alpha</span></li><!--c--><li data-key="k2" class="b"><span>2</span><span>beta</span></li>',
+      h2: '<li data-key="k1" class="a"><span>1</span><span>ALPHA</span></li><!--c--><li data-key="k2" class="b"><span>2</span><span>BETA</span></li>',
+    },
+  ];
+  const expectedDom = '<li class="a" data-key="k1"><span class="cost">1</span><span class="name">ALPHA</span></li><li class="b" data-key="k2"><span class="cost">2</span><span class="name">BETA</span></li>';
+  for (const { hostId, h1, h2 } of scenarios) {
+    pipeline.commitUnmergedSequence([h1], hostId);
+    const r2 = pipeline.commitUnmergedSequence([h2], hostId);
+    assert.equal(r2.perWrite[0].action, 'patch-slots');
+    assert.equal(r2.perWrite[0].path, 'slot-patch');
+    assert.equal(r2.perWrite[0].textWrites, 2);
+    assert.equal(r2.perWrite[0].domOpCount, 2);
+    assert.equal(pipeline.getVirtualDomHtml(hostId), expectedDom);
+    assert.equal(pipeline.getCommittedHtml(hostId), h2);
+  }
+});
+
+test('M102 real bridge pure-JS arm passes html-013, html-019, html-020 and html-029 with expected fallback/reconcile routes', async () => {
+  const plans = generateP0Cases();
+  const runCase = async (id) => {
+    const plan = plans.find((p) => p.id === id);
+    assert.ok(plan, `M102 case ${id} exists`);
+    return executePlanOnBackend(plan, createBridgeBackend('pure-js-bridge-core'));
+  };
+
+  const t13 = await runCase('html-013');
+  assert.equal(t13.steps.find((s) => s.op === 'getInnerHTML' && String(s.value).startsWith('<p>')).value, '<p>a\nb\nc</p>');
+  assert.ok(t13.steps.some((s) => s.op === 'textContentGet' && s.value === 'a\nb\nc'));
+
+  const t19 = await runCase('html-019');
+  assert.equal(t19.innerHTMLRoutes[t19.innerHTMLRoutes.length - 1].kind, 'reconcile');
+  assert.equal(t19.steps.find((s) => s.op === 'getInnerHTML').value, '<p>para</p><div>block</div><p></p>');
+  assert.equal(t19.steps.find((s) => s.op === 'textContentGet').value, 'parablock');
+
+  const t20 = await runCase('html-020');
+  assert.equal(t20.innerHTMLRoutes.length, 1);
+  assert.equal(t20.innerHTMLRoutes[0].kind, 'bridge-fallback-host-parser', 'html-020 comment template falls back to host HTML5 parser instead of reconcile-dropping comment');
+  assert.equal(t20.innerHTMLRoutes[0].fallback, 'parseFragment');
+  assert.equal(t20.steps.find((s) => s.op === 'getInnerHTML').value, '<p>a<!-- note -->b</p>');
+  assert.equal(t20.steps.find((s) => s.op === 'textContentGet').value, 'ab');
+
+  const t29 = await runCase('html-029');
+  assert.equal(t29.innerHTMLRoutes[0].kind, 'bridge-fallback-host-parser');
+  assert.equal(t29.innerHTMLRoutes[0].fallback, 'parseFragment');
+  assert.equal(t29.steps.find((s) => s.op === 'getInnerHTML').value, 'Hello &amp; <!--c--> world &nbsp;&amp;&lt;');
+  assert.equal(t29.steps.find((s) => s.op === 'textContentGet').value, 'Hello &  world \u00a0&<');
+
+  // Bogus comments and processing instructions also take host fallback rather than silent reconcile drop.
+  const bogusPlan = {
+    id: 'm107-bogus-fallback', category: 'innerhtml', title: 'bogus fallback', compareOptions: { compareMo: false }, tags: [],
+    steps: [
+      { op: 'createElement', tag: 'div', as: 'host', recordCheckpoint: false },
+      { op: 'appendChild', targetRef: '$root', childRef: 'host', recordCheckpoint: false },
+      { checkpoint: false, op: 'setInnerHTML', targetRef: 'host', html: '<div><?xml version="1.0"?><span>a</span></div>' },
+      { checkpoint: false, op: 'setInnerHTML', targetRef: 'host', html: '<p>a<?pi b?>c</p>' },
+    ],
+  };
+  const bogusTrace = await executePlanOnBackend(bogusPlan, createBridgeBackend('pure-js-bridge-core'));
+  assert.equal(bogusTrace.innerHTMLRoutes.length, 2);
+  assert.ok(bogusTrace.innerHTMLRoutes.every((r) => r.kind === 'bridge-fallback-host-parser'), 'bogus comments and PIs are marked template-ineligible and delegated to host parser');
+});
+
+test('HTML5 first-LF ignore after <pre>/<listing>/<textarea> matches Chrome for literal, CRLF, CR and LF character references', () => {
+  const cases = [
+    ['<pre>\r\nabc</pre>', '<pre>abc</pre>', 'abc'],
+    ['<pre>\nabc</pre>', '<pre>abc</pre>', 'abc'],
+    ['<pre>\rabc</pre>', '<pre>abc</pre>', 'abc'],
+    ['<pre>\n\nabc</pre>', '<pre>\nabc</pre>', '\nabc'],
+    ['<pre>&#10;abc</pre>', '<pre>abc</pre>', 'abc'],
+    ['<pre>&#10abc</pre>', '<pre>abc</pre>', 'abc'],
+    ['<pre>&#xA;abc</pre>', '<pre>abc</pre>', 'abc'],
+    ['<pre>&#x0a;abc</pre>', '<pre>abc</pre>', 'abc'],
+    ['<pre>&#xA0;abc</pre>', '<pre>&nbsp;abc</pre>', '\u00a0abc'],
+    ['<pre>&#13;abc</pre>', '<pre>\rabc</pre>', '\rabc'],
+    ['<pre>&#10x</pre>', '<pre>x</pre>', 'x'],
+    ['<pre><!--c-->\nx</pre>', '<pre><!--c-->\nx</pre>', '\nx'],
+    ['<pre><b>a</b>\nb</pre>', '<pre><b>a</b>\nb</pre>', 'a\nb'],
+    ['<pre> a\nb</pre>', '<pre> a\nb</pre>', ' a\nb'],
+    ['<pre><br>\n</pre>', '<pre><br>\n</pre>', '\n'],
+    ['<pre>\n</pre>', '<pre></pre>', ''],
+    ['<listing>\nabc</listing>', '<listing>abc</listing>', 'abc'],
+    ['<textarea>\r\nabc</textarea>', '<textarea>abc</textarea>', 'abc'],
+    ['<textarea>&#10;abc</textarea>', '<textarea>abc</textarea>', 'abc'],
+    ['<textarea><!--c-->\nx</textarea>', '<textarea>&lt;!--c--&gt;\nx</textarea>', '<!--c-->\nx'],
+  ];
+  for (const [html, expectedHtml, expectedText] of cases) {
+    const keep = parseHtml(html, { preserveComments: true });
+    assert.equal(serializeHtml(keep), expectedHtml, `parseHtml preserveComments serialization for ${JSON.stringify(html)}`);
+    assert.equal(textContentOf(keep), expectedText, `textContent for ${JSON.stringify(html)}`);
+    assert.equal(textContentOf(parseHtml(html)), expectedText, `default parseHtml textContent for ${JSON.stringify(html)}`);
+
+    const tpl = parseTemplate(html);
+    if (!tpl.hasComments) {
+      assert.equal(tpl.fastEligible, true, `no-comment pre/textarea template stays fastEligible: ${JSON.stringify(html)}`);
+      assert.equal(serializeHtml(tpl.root), expectedHtml, `parseTemplate serialization for ${JSON.stringify(html)}`);
+      assert.equal(serializeHtml(planReconcile(null, tpl, {}).tree), expectedHtml, `reconcile tree serialization for ${JSON.stringify(html)}`);
+    } else {
+      assert.equal(tpl.fastEligible, false, `comment template falls back: ${JSON.stringify(html)}`);
+      assert.equal(tpl.ineligibleReason, 'comment-nodes');
+    }
+  }
+  assert.equal(parseHtml('<pre title="a\nb">\nc</pre>').children[0].attrs.title, 'a\nb', 'attribute newline untouched by first-LF text rule');
+});
+
+test('HTML5 in-template stray </p> handling matches Chrome <template> innerHTML', () => {
+  const cases = [
+    ['<template></p></template>', '<template></template>'],
+    ['<p><template></p></template>', '<p><template></template></p>'],
+    ['<template><span></p></span></template>', '<template><span><p></p></span></template>'],
+    ['<template><div></p></div></template>', '<template><div><p></p></div></template>'],
+    ['<template><p>x</p></template>', '<template><p>x</p></template>'],
+    ['<p>a<template></p></template>b', '<p>a<template></template>b</p>'],
+  ];
+  for (const [html, expectedHtml] of cases) {
+    assert.equal(serializeHtml(parseHtml(html)), expectedHtml, `parseHtml for ${JSON.stringify(html)}`);
+    assert.equal(serializeHtml(parseHtml(html, { preserveComments: true })), expectedHtml);
+    assert.equal(serializeHtml(parseTemplate(html).root), expectedHtml, `parseTemplate for ${JSON.stringify(html)}`);
+  }
+});
+
+test('HTML5 bogus comments, </> empty close tags and Chrome 140 processing instructions follow spec/Chrome boundaries', () => {
+  // Chrome 140 verified comment-producing bogus declarations/end tags.
+  // Note: <?xml version="1.0"?> has data '?xml version="1.0"?' (includes the trailing '?', verified in Chrome).
+  const commentCases = [
+    ['<!foo>', 'foo', '<!--foo-->'],
+    ['<?xml version="1.0"?>', '?xml version="1.0"?', '<!--?xml version="1.0"?-->'],
+    ['<?xml-stylesheet href="a"?>', '?xml-stylesheet href="a"?', '<!--?xml-stylesheet href="a"?-->'],
+    ['<![CDATA[x]]>', '[CDATA[x]]', '<!--[CDATA[x]]-->'],
+    ['</ foo>', ' foo', '<!-- foo-->'],
+    ['</3>', '3', '<!--3-->'],
+    ['<!>', '', '<!---->'],
+    ['<?xml version="1.0"', '?xml version="1.0"', '<!--?xml version="1.0"-->'],
+    ['<!foo', 'foo', '<!--foo-->'],
+  ];
+  for (const [input, data, expectedHtml] of commentCases) {
+    const toks = tokenizeHtml(input);
+    assert.equal(toks.length, 1, `one token for ${JSON.stringify(input)}`);
+    assert.equal(toks[0].type, 'comment', `comment token type for ${JSON.stringify(input)}`);
+    assert.equal(toks[0].data, data, `token data for ${JSON.stringify(input)}`);
+    assert.equal(commentDataFromRaw(toks[0].raw), data, `commentDataFromRaw for ${JSON.stringify(input)}`);
+
+    const keep = parseHtml(input, { preserveComments: true });
+    assert.equal(serializeHtml(keep), expectedHtml, `parseHtml preserveComments serialization for ${JSON.stringify(input)}`);
+    assert.equal(textContentOf(keep), '');
+    assert.equal(parseHtml(input).children.length, 0, 'default parseHtml keeps element+text contract without bogus text');
+
+    const tpl = parseTemplate(input);
+    assert.equal(tpl.hasComments, true, `hasComments true for ${JSON.stringify(input)}`);
+    assert.equal(tpl.fastEligible, false, `fastEligible false for ${JSON.stringify(input)}`);
+    assert.equal(tpl.ineligibleReason, 'comment-nodes');
+    const fr = planReconcile(null, tpl, {});
+    assert.equal(fr.fullReplace, true);
+    assert.equal(fr.reason, 'ineligible-template:comment-nodes');
+  }
+
+  // </3> inside a container produces a comment in preserveComments mode and NO bogus text in default mode.
+  const nestedBogus = '<div></3><span>x</span></div>';
+  assert.equal(serializeHtml(parseHtml(nestedBogus, { preserveComments: true })), '<div><!--3--><span>x</span></div>');
+  assert.equal(serializeHtml(parseHtml(nestedBogus)), '<div><span>x</span></div>');
+  assert.equal(textContentOf(parseHtml(nestedBogus)), 'x');
+
+  // </> is dropped by HTML5 (emits nothing), so surrounding text merges just like Chrome.
+  assert.deepEqual(tokenizeHtml('a</>b'), [{ type: 'text', text: 'ab' }]);
+  assert.equal(parseHtml('a</>b').children.length, 1);
+  assert.equal(parseHtml('a</>b').children[0].text, 'ab');
+  assert.equal(serializeHtml(parseHtml('</>')), '');
+  assert.equal(parseTemplate('a</>b').fastEligible, true);
+
+  // DOCTYPE stays a non-comment declaration token (ignored in HTML fragment innerHTML, as in Chrome).
+  const doctypeToks = tokenizeHtml('<!DOCTYPE html><p>x</p>');
+  assert.equal(doctypeToks[0].type, 'decl');
+  assert.equal(parseTemplate('<!doctype html><p>x</p>').fastEligible, true);
+  assert.equal(serializeHtml(parseHtml('<!doctype html><p>x</p>', { preserveComments: true })), '<p>x</p>');
+
+  // EOF after '</' emits '</' text; EOF inside an ASCII-alpha end tag discards the incomplete end tag (Chrome verified).
+  assert.equal(parseHtml('</').children[0].text, '</');
+  assert.equal(textContentOf(parseHtml('a</b')), 'a');
+
+  // Chrome 140 HTML processing instructions: non-xml targets are ProcessingInstruction (nodeType 7) nodes,
+  // not comments; our element/text/comment vnode schema omits PI nodes and routes templates to host innerHTML fallback.
+  for (const input of ['<?pi data?>', '<p>a<?pi b?>c</p>', '<?xmlfoo?>', '<?abc']) {
+    const piTok = tokenizeHtml(input).find((t) => t.type === 'pi');
+    assert.ok(piTok, `pi token emitted for ${JSON.stringify(input)}`);
+    const tpl = parseTemplate(input);
+    assert.equal(tpl.hasComments, false, `PI is not reported as comment for ${JSON.stringify(input)}`);
+    assert.equal(tpl.fastEligible, false, `PI template ineligible for fast reconcile: ${JSON.stringify(input)}`);
+    assert.equal(tpl.ineligibleReason, 'processing-instruction');
+    const fr = planReconcile(null, tpl, {});
+    assert.equal(fr.fullReplace, true);
+    assert.equal(fr.reason, 'ineligible-template:processing-instruction');
+  }
+  assert.deepEqual(parseHtml('<p>a<?pi b?>c</p>').children[0].children.map((n) => n.text), ['a', 'c'], 'PI does not inject text');
+  assert.equal(textContentOf(parseHtml('<p>a<?pi b?>c</p>')), 'ac');
+  assert.equal(parseHtml('<?abc').children.length, 0, 'EOF-unclosed PI produces no node just like Chrome');
+});
+
+test('parseHtml and parseTemplate forward normalizeNewlines option to tokenizeHtml', () => {
+  assert.equal(parseHtml('<p>a\r\nb\rc</p>', { normalizeNewlines: false }).children[0].children[0].text, 'a\r\nb\rc');
+  assert.equal(parseHtml('<p>a\r\nb\rc</p>').children[0].children[0].text, 'a\nb\nc');
+  assert.equal(parseHtml('<p>a\r\nb\rc</p>', { normalizeNewlines: true }).children[0].children[0].text, 'a\nb\nc');
+
+  assert.equal(parseTemplate('<p>a\r\nb</p>', { normalizeNewlines: false }).root.children[0].children[0].parts[0].value, 'a\r\nb');
+  assert.equal(parseTemplate('<p>a\r\nb</p>').root.children[0].children[0].parts[0].value, 'a\nb');
 });

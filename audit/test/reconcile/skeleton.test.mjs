@@ -63,14 +63,18 @@ test('tokenizer handles quotes, > inside quoted values, comments, void tags, br 
   assert.equal(div.attrs.hidden, '');
   assert.equal(div.attrs['data-x'], 'hello world');
   assert.equal(div.classes.join(' '), 'outer');
-  assert.deepEqual(div.children.map((n) => n.tag), ['#comment', 'img', 'br', 'br', 'input']);
-  assert.equal(div.children[0].type, 'comment');
-  assert.equal(div.children[0].nodeType, 8);
-  assert.equal(div.children[0].text, ' <b>comment</b> ');
-  assert.equal(div.children[1].attrs.alt, 'a>b');
-  assert.equal(div.children[4].attrs.value, 'q');
+  assert.deepEqual(div.children.map((n) => n.tag), ['img', 'br', 'br', 'input']);
+  assert.equal(div.children[0].attrs.alt, 'a>b');
+  assert.equal(div.children[3].attrs.value, 'q');
   const rootNoComments = parseHtml(html, { preserveComments: false });
-  assert.deepEqual(rootNoComments.children[0].children.map((n) => n.tag), ['img', 'br', 'br', 'input']);
+  assert.deepEqual(rootNoComments, root);
+  const divKeep = parseHtml(html, { preserveComments: true }).children[0];
+  assert.deepEqual(divKeep.children.map((n) => n.tag), ['#comment', 'img', 'br', 'br', 'input']);
+  assert.equal(divKeep.children[0].type, 'comment');
+  assert.equal(divKeep.children[0].nodeType, 8);
+  assert.equal(divKeep.children[0].text, ' <b>comment</b> ');
+  assert.equal(divKeep.children[1].attrs.alt, 'a>b');
+  assert.equal(divKeep.children[4].attrs.value, 'q');
 
   const textOnly = parseHtml('<p>a < b and c<3</p>');
   assert.equal(textOnly.children[0].children[0].text, 'a < b and c<3');
