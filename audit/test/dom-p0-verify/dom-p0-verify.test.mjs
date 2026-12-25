@@ -620,6 +620,81 @@ test('pure-mo oldValue fidelity: absent class -> add (null), class="" -> remove/
   assert.ok(!/oldCls\s*\|\|\s*null/.test(pureMoSrc), 'pure-mo must not use `oldCls || null` which loses empty-string oldValue');
 });
 
+test('pure-mo classAttrState cache fidelity: read-only/no-op batches and direct attrs.class writes never drift oldValue (P2)', async () => {
+  // P2-1 (backend path): backend.classList wraps EVERY method (incl. read-only contains
+  // and no-op remove) in runClassBatchOn without a hint. A tokensChanged===false batch
+  // must not overwrite the cached class string with the normalized join: after
+  // setAttribute('class', ' b  a ') (hint 'set' caches the RAW string), a contains()
+  // read-only batch, then add('c') must report oldValue ' b  a ' (the raw string),
+  // not the normalized 'b a'.
+  const t1 = await executePlanOnBackend({
+    id: 'p2-readonly-batch-keeps-raw-class',
+    steps: makeClassSteps([
+      { op: 'setAttribute', name: 'class', value: ' b  a ' },
+      { op: 'classList', method: 'contains', args: ['b'] },
+      { op: 'classList', method: 'remove', args: ['missing'] },
+      { op: 'microtaskCheckpoint' },
+      { op: 'classList', method: 'add', args: ['c'] },
+      { op: 'microtaskCheckpoint' },
+    ]),
+  }, createBridgeBackend('pure-js-bridge-core'));
+  assert.deepEqual(classMoOldValues(t1), [null, ' b  a ']);
+
+  function directClassOldValues(setup) {
+    const host = makeHostFacade({});
+    const root = host.createElement('div');
+    const child = host.createElement('span');
+    root._children.push(child);
+    child.parentNode = root;
+    child.parentElement = root;
+    const ctx = {
+      rootHandle: root,
+      moBatches: [],
+      moRecordCount: 0,
+      pathOf: (n) => (n === root ? '$root' : '$root/span0'),
+    };
+    const mo = createPureMutationObserver(ctx);
+    mo.attachTo(root);
+    setup(child, mo);
+    mo.flush();
+    mo.disconnect();
+    return ctx.moBatches.flat()
+      .filter((r) => r.type === 'attributes' && r.attributeName === 'class')
+      .map((r) => (Object.prototype.hasOwnProperty.call(r, 'oldValue') ? r.oldValue : null));
+  }
+
+  // P2-2a: direct attrs.class write (initial present class with raw whitespace) ->
+  // empty no-op batch -> _classes.add. The attrs write itself emits the leading null
+  // record; the batch add must then read the RAW ' b  a ' from the synced cache
+  // (previously the stale cache said present:false/value:'' and reported '').
+  assert.deepEqual(directClassOldValues((el, mo) => {
+    el.attrs.class = ' b  a ';
+    mo.runClassBatch(el, () => {});
+    mo.runClassBatch(el, () => el._classes.add('c'));
+  }), [null, ' b  a ']);
+
+  // P2-2b: cache primed to {present:true, value:'a'} by a batch add, then a direct
+  // attrs.class='z' write (through the Proxy), then a batch add('b'): oldValue must
+  // be 'z', not the stale cached 'a'. (Middle null is the attrs write's own record,
+  // whose previous attrs.class was absent.)
+  assert.deepEqual(directClassOldValues((el, mo) => {
+    mo.runClassBatch(el, () => el._classes.add('a'));
+    el.attrs.class = 'z';
+    mo.runClassBatch(el, () => el._classes.add('b'));
+  }), [null, null, 'z']);
+
+  // P2-2d control: deleting attrs.class through the Proxy must restore present:false
+  // (cache deleted -> re-derived as absent), so the next batch add reports null —
+  // never the empty string of the deleted class="".
+  const deletedSeq = directClassOldValues((el, mo) => {
+    el.attrs.class = '';
+    delete el.attrs.class;
+    mo.runClassBatch(el, () => el._classes.add('c'));
+  });
+  assert.deepEqual(deletedSeq, [null, '', null]);
+  assert.equal(deletedSeq[deletedSeq.length - 1], null);
+});
+
 test('cl-007 pure-js replay matches committed Chromium 140 trace on MO batches and oldValue', async () => {
   const report = readCommittedReport();
   const cr = report.caseResults.find((c) => c.caseId === 'cl-007');

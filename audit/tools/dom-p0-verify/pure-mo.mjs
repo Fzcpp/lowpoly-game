@@ -72,6 +72,7 @@ export function createPureMutationObserver(ctx) {
       set(target, prop, value) {
         const old = Object.prototype.hasOwnProperty.call(target, prop) ? target[prop] : undefined;
         target[prop] = value;
+        if (prop === 'class') classAttrStateByNode.set(node, { present: true, value: String(value == null ? '' : value) });
         if (typeof prop === 'string') notifyAttr(node, prop, old);
         return true;
       },
@@ -79,6 +80,7 @@ export function createPureMutationObserver(ctx) {
         if (Object.prototype.hasOwnProperty.call(target, prop)) {
           const old = target[prop];
           delete target[prop];
+          if (prop === 'class') classAttrStateByNode.delete(node);
           if (typeof prop === 'string') notifyAttr(node, prop, old);
         }
         return true;
@@ -279,17 +281,13 @@ export function createPureMutationObserver(ctx) {
         const afterToks = node._classes ? Array.from(node._classes) : [];
         const afterJoined = afterToks.join(' ');
         const tokensChanged = meta.oldTokens.length !== afterToks.length || meta.oldTokens.some((t, idx) => t !== afterToks[idx]);
-        let nextState;
         if (hint && hint.type === 'set') {
-          nextState = { present: true, value: String(hint.value == null ? '' : hint.value) };
+          classAttrStateByNode.set(node, { present: true, value: String(hint.value == null ? '' : hint.value) });
         } else if (hint && hint.type === 'remove') {
-          nextState = { present: false, value: '' };
-        } else {
-          nextState = tokensChanged
-            ? { present: true, value: afterJoined }
-            : { present: meta.prevPresent || afterToks.length > 0, value: afterJoined };
+          classAttrStateByNode.set(node, { present: false, value: '' });
+        } else if (tokensChanged) {
+          classAttrStateByNode.set(node, { present: true, value: afterJoined });
         }
-        classAttrStateByNode.set(node, nextState);
         if (tokensChanged && isObserved(node)) {
           state.queue.push({ type: 'attributes', target: node, attributeName: 'class', oldValue: meta.oldVal });
         }
