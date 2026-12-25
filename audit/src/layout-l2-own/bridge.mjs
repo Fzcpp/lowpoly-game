@@ -169,6 +169,26 @@ function onlyPaintPropOps(ops) {
   return ops.every((op) => isPlainObject(op) && typeof (op.prop || op.property) === 'string' && isPaintOnlyStyleProp(op.prop || op.property));
 }
 
+function assertPaintPropOpsTargetExisting(entry, ops) {
+  const ordered = (entry.model && (entry.model.orderedKeys || entry.model.order)) || [];
+  ops.forEach((op, index) => {
+    const localRaw = op.nodeLocalIndex ?? op.localNodeIndex ?? op.targetLocalIndex;
+    if (localRaw !== undefined && localRaw !== null && localRaw !== '') {
+      const local = Number(localRaw);
+      if (!Number.isInteger(local) || local < 0 || local >= ordered.length) {
+        throw createUnsupportedPatchInputError(`paint-only prop op at ops[${index}] references missing local node index ${String(localRaw)} (node does not exist)`, 'MISSING_NODE_REF', { index, ref: localRaw });
+      }
+      return;
+    }
+    if (op.nodeId !== undefined && op.nodeId !== null) {
+      const keyIdx = ordered.findIndex((k) => k === op.nodeId || (entry.model.keyById && entry.model.keyById.get(Number(op.nodeId)) === k));
+      if (keyIdx < 0) {
+        throw createUnsupportedPatchInputError(`paint-only prop op at ops[${index}] references missing node ${String(op.nodeId)} (node does not exist)`, 'MISSING_NODE_REF', { index, ref: op.nodeId });
+      }
+    }
+  });
+}
+
 function createBridgeSoa(capacity = 64) {
   const cap = Math.max(16, capacity | 0);
   return {
@@ -1622,6 +1642,7 @@ export function createOwnKernelLayoutBridge(options = {}) {
       }
       if (isFieldPropOps(changedSlots)) {
         if (onlyPaintPropOps(changedSlots) && options2.forceLayout !== true) {
+          assertPaintPropOpsTargetExisting(entry, changedSlots);
           return makeReusedResult(entry, 'paint-only-non-layout');
         }
         return runBridgeUpdate(entry, fieldPropOpsToSlotItems(changedSlots), options2);
@@ -1777,7 +1798,10 @@ export function createOwnKernelLayoutBridge(options = {}) {
               return bridge.applyDelta(entry.instanceId, null, { ...ctx, viewport: payload.viewport || ctx.viewport });
             }
             if (isFieldPropOps(ops)) {
-              if (onlyPaintPropOps(ops) && !payload.forceLayout) return makeReusedResult(entry, 'paint-only-non-layout');
+              if (onlyPaintPropOps(ops) && !payload.forceLayout) {
+                assertPaintPropOpsTargetExisting(entry, ops);
+                return makeReusedResult(entry, 'paint-only-non-layout');
+              }
               return runBridgeUpdate(entry, fieldPropOpsToSlotItems(ops), { ...ctx, viewport: payload.viewport || ctx.viewport });
             }
             return runBridgeUpdate(entry, { ...payload, ops }, { ...ctx, viewport: payload.viewport || ctx.viewport });
@@ -2029,6 +2053,7 @@ export function createOwnKernelLayoutBridge(options = {}) {
 
       if (patchObjects.length > 0 || effectiveConsumed.length > 0) {
         if (effectiveConsumed.length > 0 && onlyPaintPropOps(effectiveConsumed) && patchObjects.length === 0) {
+          assertPaintPropOpsTargetExisting(entry, effectiveConsumed);
           if (!wantsInvalidate) return null;
         }
         const pureSlotItems = patchObjects.length === 0

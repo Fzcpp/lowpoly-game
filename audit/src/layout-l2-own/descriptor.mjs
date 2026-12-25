@@ -1406,6 +1406,10 @@ function seedLk2Tables(prevModel, options) {
   mergeEntriesIntoMap(texts, prevModel._initialLk2Texts);
   mergeEntriesIntoMap(texts, prevModel._lk2Texts);
   mergeEntriesIntoMap(texts, options.textsMap);
+  // M48/LK2 convention: textRef 1 is the empty-text sentinel seeded by every Full
+  // (buildLk2FullForOracle interns it first). A plain-descriptor mount never seeded
+  // the table, so restore the sentinel here; a genuinely missing id still throws.
+  if (!texts.has(1)) texts.set(1, normalizeEmptyBundle());
   return { styles, texts };
 }
 
@@ -1501,6 +1505,15 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
           ? next.keyById.get(rec.id)
           : rec.id;
         const parentKey = requireExistingParentForLk2Op('InsertNode', rec.parentId);
+        if (!styles.has(rec.styleId)) {
+          throw createUnsupportedPatchInputError(`InsertNode node ${String(rec.id)} references missing style ${String(rec.styleId)} (style does not exist)`, 'MISSING_STYLE_REF', { ref: rec.styleId, key: key !== undefined && key !== null ? key : null });
+        }
+        if (!texts.has(rec.textRef) && rec.textRef !== 1) {
+          throw createUnsupportedPatchInputError(`InsertNode node ${String(rec.id)} references missing text ${String(rec.textRef)} (text does not exist)`, 'MISSING_TEXT_REF', { ref: rec.textRef, key: key !== undefined && key !== null ? key : null });
+        }
+        if (rec.firstLine && !styles.has(rec.firstLine.styleId)) {
+          throw createUnsupportedPatchInputError(`InsertNode node ${String(rec.id)} firstLine references missing style ${String(rec.firstLine.styleId)} (style does not exist)`, 'MISSING_STYLE_REF', { ref: rec.firstLine.styleId, key: key !== undefined && key !== null ? key : null });
+        }
         const styleObj = tableEntryStyle(styles.get(rec.styleId) || {}, rootPx);
         const entry = {
           key,
@@ -1518,6 +1531,8 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         if (texts.has(rec.textRef)) {
           entry.textBundle = texts.get(rec.textRef);
           entry.hasTextPayload = true;
+        } else if (rec.textRef === 1) {
+          entry.textBundle = normalizeEmptyBundle();
         }
         if (rec.intrinsic) entry.intrinsic = Array.from(rec.intrinsic);
         if (rec.transformContainingBlock) entry.transformContainingBlock = true;
@@ -1604,9 +1619,10 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         const key = requireExistingNodeForLk2Op('SetStyle', op.nodeId);
         const node = next.nodes.get(key);
         const st = styles.get(op.styleId);
-        if (!st) {
-          forceFull = true;
-        } else {
+        if (!styles.has(op.styleId)) {
+          throw createUnsupportedPatchInputError(`SetStyle node ${String(op.nodeId)} references missing style ${String(op.styleId)} (style does not exist)`, 'MISSING_STYLE_REF', { ref: op.styleId, key });
+        }
+        {
           const nextStyle = tableEntryStyle(st, rootPx);
           node.style = nextStyle;
           node.lk2StyleId = op.styleId;
@@ -1622,10 +1638,11 @@ export function applyLk2OpsToModel(prevModel, rawOps, options = {}) {
         const key = requireExistingNodeForLk2Op('SetText', op.nodeId);
         const node = next.nodes.get(key);
         const bundle = texts.get(op.textRef);
-        if (!bundle) {
-          forceFull = true;
-        } else {
-          node.textBundle = bundle;
+        if (!texts.has(op.textRef) && op.textRef !== 1) {
+          throw createUnsupportedPatchInputError(`SetText node ${String(op.nodeId)} references missing text ${String(op.textRef)} (text does not exist)`, 'MISSING_TEXT_REF', { ref: op.textRef, key });
+        }
+        {
+          node.textBundle = bundle || normalizeEmptyBundle();
           node.lk2TextRef = op.textRef;
           node.hasTextPayload = true;
           delete node.text;
@@ -1717,6 +1734,15 @@ export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
   let sawAnyItem = false;
   const consumedIndices = [];
 
+  const patchOrigins = new Map();
+  let currentItemIndex = -1;
+  const notePatchOrigin = (local) => {
+    if (!patchOrigins.has(local)) patchOrigins.set(local, currentItemIndex);
+  };
+  const setTextPatch = (local, txt) => {
+    textPatches.set(local, txt);
+    notePatchOrigin(local);
+  };
   const mergeStyleAt = (local, patchObj) => {
     if (!patchObj || typeof patchObj !== 'object') return;
     const prevRaw = stylePatches.get(local) || {};
@@ -1724,11 +1750,13 @@ export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
     const mergedRaw = { ...prevRaw };
     for (const [k, v] of Object.entries(expanded)) mergedRaw[k] = v;
     stylePatches.set(local, mergedRaw);
+    notePatchOrigin(local);
     const mk = modelKeyAtLocal(next, local);
     if (mk !== undefined && mk !== null) changedKeys.add(mk);
   };
 
   for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
+    currentItemIndex = itemIndex;
     const item = items[itemIndex];
     if (!item) continue;
     sawAnyItem = true;
@@ -1760,7 +1788,7 @@ export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
       if (type === 'text' || slot.kind === 1) {
         const txt = value !== null && typeof value === 'object' && 'text' in value ? String(value.text ?? '') : String(value ?? '');
         for (const local of targets) {
-          textPatches.set(Number(local), txt);
+          setTextPatch(Number(local), txt);
           changedKeys.add(modelKeyAtLocal(next, Number(local)));
         }
         nonLayoutOnly = false;
@@ -1795,7 +1823,7 @@ export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
     }
     if (item.text !== undefined && (!slotName || slotName === 'text' || slotName === 'label')) {
       const local = explicitLocal !== undefined ? Number(explicitLocal) : resolveTargetLocal(next, item, options);
-      textPatches.set(local, String(item.text));
+      setTextPatch(local, String(item.text));
       changedKeys.add(modelKeyAtLocal(next, local));
       nonLayoutOnly = false;
       consumedIndices.push(itemIndex);
@@ -1813,33 +1841,37 @@ export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
     }
     if (propName === 'text' || propName === '#text') {
       const local = explicitLocal !== undefined ? Number(explicitLocal) : resolveTargetLocal(next, item, options);
-      textPatches.set(local, String(item.value ?? ''));
+      setTextPatch(local, String(item.value ?? ''));
       nonLayoutOnly = false;
       consumedIndices.push(itemIndex);
       continue;
     }
   }
 
-  for (const [local, style] of stylePatches) {
+  const requireSlotNode = (kindName, local) => {
     const k = modelKeyAtLocal(next, local);
-    if (k !== undefined && next.nodes.has(k)) {
-      next.nodes.get(k).style = mergeOwnKernelStyle(next.nodes.get(k).style || {}, style, { rootPx });
-      changedKeys.add(k);
-      if (!isOnlyNonLayout(style)) nonLayoutOnly = false;
+    if (k === undefined || k === null || !next.nodes.has(k)) {
+      throw createUnsupportedPatchInputError(`applySlotChangesToModel: ${kindName} patch at changedSlots[${String(patchOrigins.get(local))}] references missing local node index ${String(local)} (node does not exist)`, 'MISSING_NODE_REF', { ref: local, index: patchOrigins.get(local) });
     }
+    return k;
+  };
+
+  for (const [local, style] of stylePatches) {
+    const k = requireSlotNode('style', local);
+    next.nodes.get(k).style = mergeOwnKernelStyle(next.nodes.get(k).style || {}, style, { rootPx });
+    changedKeys.add(k);
+    if (!isOnlyNonLayout(style)) nonLayoutOnly = false;
   }
 
   for (const [local, txt] of textPatches) {
-    const k = modelKeyAtLocal(next, local);
-    if (k !== undefined && next.nodes.has(k)) {
-      const n = next.nodes.get(k);
-      n.text = txt;
-      delete n.textBundle;
-      delete n.inline;
-      n.hasTextPayload = true;
-      n.metricsRev = metricsRev;
-      changedKeys.add(k);
-    }
+    const k = requireSlotNode('text', local);
+    const n = next.nodes.get(k);
+    n.text = txt;
+    delete n.textBundle;
+    delete n.inline;
+    n.hasTextPayload = true;
+    n.metricsRev = metricsRev;
+    changedKeys.add(k);
   }
 
   void fontMetricsProvider;
