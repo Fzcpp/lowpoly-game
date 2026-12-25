@@ -108,6 +108,7 @@ export class FontShaper {
     this.fontBytesLength = 0;
     this._hasGsubTable = false;
     this._seqWindow = [];
+    this._seqBurstDone = false;
     this._seqCache = new Map();
     this._inputDataPtr = 0;
     this._inputDataLen = 0;
@@ -165,6 +166,8 @@ export class FontShaper {
     // window or arrive without prev context; GSUB-less fonts keep metering
     // long runs honestly at the plain advance+kern rate.
     this._hasGsubTable = false;
+    this._seqWindow = [];
+    this._seqBurstDone = false;
     try {
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       const magic = bytes.byteLength >= 4 ? view.getUint32(0, false) : 0;
@@ -375,10 +378,18 @@ export class FontShaper {
     }
     const state = {
       seqWindow: [],
+      burstDone: false,
     };
     const probeStep = (cpCode) => {
+      if (state.burstDone) {
+        state.seqWindow = [];
+        state.burstDone = false;
+      }
       const prevWin = state.seqWindow;
-      if (prevWin.length >= 8) return false;
+      if (prevWin.length >= 8) {
+        state.seqWindow = [];
+        return false;
+      }
       if (this._seqSuffixIsUnsupported(prevWin, cpCode)) {
         state.seqWindow = prevWin.concat(cpCode).slice(-8);
         return false;
@@ -438,18 +449,20 @@ export class FontShaper {
           const continuous = win.length > 0 && win[win.length - 1] === prev;
           const baseWin = continuous ? win : [prev];
           if (baseWin.length >= 8) {
-            state.seqWindow = baseWin.concat(cp).slice(-8);
+            state.seqWindow = [];
+            state.burstDone = false;
             return undefined;
           }
           if (this._seqSuffixIsUnsupported(baseWin, cp)) {
             state.seqWindow = baseWin.concat(cp).slice(-8);
             return undefined;
           }
-          // A pair-only step never completes a >=3 rule by itself: it
-          // probes the pair, then leaves the window unseeded so a
-          // following no-prev step cannot chain it into a phantom
-          // triple. Continuous chains accumulate normally.
-          const stepped = continuous ? baseWin.concat(cp).slice(-8) : [];
+          // A pair step seeds the window with its evidenced prefix
+          // ([prev, cp]): a following prev-qualified step then probes
+          // the full triple. A following no-prev step starts from the
+          // seed, but the kern lookup below seals the burst, so the
+          // next base burst starts fresh — no phantom triple.
+          const stepped = baseWin.concat(cp).slice(-8);
           state.seqWindow = stepped;
           const base = rawResolve(fontKeyId, codePoint);
           if (base === undefined) return undefined;
@@ -460,37 +473,42 @@ export class FontShaper {
             ? base + rawGetKerning(fontKeyId, prev, cp)
             : base;
           state.seqWindow = stepped;
+          state.burstDone = false;
           return value;
         }
         return rawAdvanceOf(fontKeyId, codePoint, prevCodePoint);
       };
     }
-    const resetWindow = () => { state.seqWindow = []; };
+    const resetWindow = () => {
+      state.seqWindow = [];
+      state.burstDone = false;
+    };
+    const sealWindow = () => { state.burstDone = true; };
     if (typeof cache.getKerning === 'function') {
       const rawKerning = cache.getKerning.bind(cache);
       cache.getKerning = (...args) => {
-        resetWindow();
+        sealWindow();
         return rawKerning(...args);
       };
     }
     if (typeof cache.advance === 'function') {
       const rawAdvance = cache.advance.bind(cache);
       cache.advance = (...args) => {
-        resetWindow();
+        sealWindow();
         return rawAdvance(...args);
       };
     }
     if (typeof cache.kern === 'function') {
       const rawKern = cache.kern.bind(cache);
       cache.kern = (...args) => {
-        resetWindow();
+        sealWindow();
         return rawKern(...args);
       };
     }
     if (cache.kerningResolver) {
       const rawKernResolver = cache.kerningResolver;
       cache.kerningResolver = (...args) => {
-        resetWindow();
+        sealWindow();
         return rawKernResolver(...args);
       };
     }
@@ -528,6 +546,10 @@ export class FontShaper {
   // repeated cp; >=3-component rules on such a cache stay invisible and
   // are refused by its resolveBaseAdvance wrapper instead (see below).
   _noteSeqCp(cp) {
+    if (this._seqBurstDone) {
+      this._seqWindow = [];
+      this._seqBurstDone = false;
+    }
     this._seqWindow.push(cp);
     if (this._seqWindow.length > 8) this._seqWindow.shift();
   }
@@ -571,14 +593,29 @@ export class FontShaper {
       //   on GSUB fonts instead of resurrecting a refused ligature as
       //   ordinary widths. penRun lands at tier 2 (advance-missing).
       // GSUB-less fonts short-circuit in Rust: plain advance is honest.
+      if (this._hasGsubTable && !boundGeneration) {
+        // Unbound step: earlier cps are unprovable (cache hits never
+        // reach this resolver, and even a sealed previous burst cannot
+        // prove this step sits at run position 0), so fail closed and
+        // leave no window residue — a noted tail joined by cache hits
+        // in a later run would meter a refused triple as plain widths.
+        // Metering on GSUB fonts requires the bound/wrapped paths.
+        this._seqWindow = [];
+        this._seqBurstDone = false;
+        return undefined;
+      }
       if (this._hasGsubTable && this._seqWindow.length >= 8) {
-        this._noteSeqCp(cp);
+        this._seqWindow = [];
+        this._seqBurstDone = false;
         return undefined;
       }
       const poisoned = this._seqSuffixIsUnsupported(this._seqWindow, cp);
       this._noteSeqCp(cp);
-      if (poisoned) return undefined;
-      if (this._hasGsubTable && !boundGeneration && this._seqWindow.length > 1) return undefined;
+      if (poisoned) {
+        this._seqWindow = [];
+        this._seqBurstDone = false;
+        return undefined;
+      }
       return base;
     }
     const prevCp = normalizeCodePoint(prev);
@@ -589,12 +626,14 @@ export class FontShaper {
     const continuous = this._seqWindow.length > 0 && this._seqWindow[this._seqWindow.length - 1] === prevCp;
     const baseWin = continuous ? this._seqWindow : [prevCp];
     if (baseWin.length >= 8 && this._hasGsubTable) {
-      this._seqWindow = baseWin.concat(cp).slice(-8);
+      this._seqWindow = [];
+      this._seqBurstDone = false;
       return undefined;
     }
     const poisoned = this._seqSuffixIsUnsupported(baseWin, cp);
     this._seqWindow = baseWin.concat(cp);
     if (this._seqWindow.length > 8) this._seqWindow.shift();
+    this._seqBurstDone = false;
     if (poisoned) return undefined;
     return base + this.getKerning(prevCp, cp);
   }
@@ -676,9 +715,23 @@ export class FontShaper {
       if (prev === undefined || prev === null || prev === -1) return noteGenerationStep(this._advanceStep(cp, undefined, consumeBoundRead()));
       return noteGenerationStep(this._advanceStep(cp, prev));
     };
-    const kerningResolver = (left, right) => {
-      this._seqWindow = [];
-      return this.getKerning(left, right);
+    const kerningResolver = (...args) => {
+      // Seed the window with the evidenced pair (left, right): a cache
+      // advanceOf(cp, prev) resolves cp through the no-prev steps
+      // above, then kerns (prev, cp) here — without this seed a
+      // pair-start chain (prev,cp) -> (next,prev) never assembles the
+      // evidenced triple. The seed replaces any prior window with the
+      // evidenced pair and seals the burst, so next no-prev step
+      // starts fresh — residue adds only conservative evidence.
+      const kernLeft = normalizeCodePoint(args.length >= 3 ? args[1] : args[0]);
+      const kernRight = normalizeCodePoint(args.length >= 3 ? args[2] : args[1]);
+      if (kernLeft < 0 || kernRight < 0) {
+        this._seqBurstDone = true;
+      } else {
+        this._seqWindow = [kernLeft, kernRight];
+        this._seqBurstDone = true;
+      }
+      return this.getKerning(args[args.length >= 3 ? 1 : 0], args[args.length >= 3 ? 2 : 1]);
     };
     return {
       advanceResolver,

@@ -1708,12 +1708,14 @@ function attachCommonMethods(target, core, boundOpts = {}) {
           // The kern lookup fires target.kerningResolver, which clears
           // the run guard (burst boundary); restore this step's window
           // afterwards so a prev-qualified chain keeps its history.
-          // A pair-only step never completes a >=3 rule by itself: the
-          // window stays unseeded so a following no-prev step cannot
-          // chain it into a phantom triple.
+          // A pair step seeds the window with its evidenced prefix
+          // ([prev, cp]): a following prev-qualified step then probes
+          // the full triple. The kern lookup below seals the burst,
+          // so a following no-prev step starts fresh instead of
+          // chaining the seed into a phantom triple.
           const base = rawResolve(fontKeyId, codePoint);
           if (base === undefined) return undefined;
-          const stepped = continuous ? baseWin.concat(cp) : [];
+          const stepped = baseWin.concat(cp);
           const value = typeof cache.getKerning === 'function' && cache.hasKerning
             ? base + cache.getKerning(fontKeyId, prev, cp)
             : base;

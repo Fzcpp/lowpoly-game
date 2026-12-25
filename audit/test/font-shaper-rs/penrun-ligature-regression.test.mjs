@@ -438,3 +438,105 @@ test('R4 P1-2: provider.createAdvanceCache refuses ffi at every order; fi stays 
     assert.equal(out.ffi.tier, 2);
   }
 });
+
+// R5 P1-1: the unbound hand-built cache (no generation spread, no wrap —
+// the exact construction in font-shaper.test.mjs) must not meter 'ffi'
+// as three plain advances at any call order. The resolver's unbound
+// no-prev steps fail closed AND leave no window residue, so a noted
+// tail from one run joined by cache hits in the next can never
+// resurrect the refused triple. Bound construction stays tier 1 for
+// 'fi' (controls), unbound 'ffi'/'fi' both land at tier 2.
+test('R5 P1-1: unbound external AdvanceCache fails closed (fi->ffi, ffi again, fresh ffi)', async () => {
+  async function unboundCache() {
+    const shaper = await loadFontShaper(WASM_BYTES);
+    shaper.openFont(ffiFont(), { fontSizePx: 16 });
+    const resolver = shaper.toAdvanceResolver({ mode: 'cp_prev' });
+    const cache = createAdvanceCache({
+      advanceResolver: resolver.advanceResolver,
+      advanceResolverArg: 'cp_prev',
+      kerningResolver: resolver.kerningResolver,
+    });
+    return { shaper, cache };
+  }
+  {
+    const { cache } = await unboundCache();
+    const fi = penRun({ text: 'fi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+    assert.equal(fi.tier, 2, `unbound fi must fail closed, got tier=${fi.tier} w=${fi.width}`);
+    const ffi = penRun({ text: 'ffi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+    assert.equal(ffi.tier, 2, `unbound ffi after fi must refuse L1 (never plain-sum tier 1), got tier=${ffi.tier} w=${ffi.width}`);
+    assert.equal(ffi.reason, 'advance-missing');
+    const ffi2 = penRun({ text: 'ffi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+    assert.equal(ffi2.tier, 2);
+    assert.equal(ffi2.reason, 'advance-missing');
+  }
+  {
+    const { cache } = await unboundCache();
+    const ffi = penRun({ text: 'ffi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+    assert.equal(ffi.tier, 2);
+  }
+  // Control: bound construction meters fi at tier 1 (same shaper/resolver).
+  {
+    const shaper = await loadFontShaper(WASM_BYTES);
+    shaper.openFont(ffiFont(), { fontSizePx: 16 });
+    const resolver = shaper.toAdvanceResolver({ mode: 'cp_prev' });
+    const cache = createAdvanceCache({ ...resolver, advanceResolverArg: 'cp_prev' });
+    const fi = penRun({ text: 'fi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+    assert.equal(fi.tier, 1, `bound fi control must stay tier 1, got tier=${fi.tier} reason=${fi.reason}`);
+    const ffi = penRun({ text: 'ffi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+    assert.equal(ffi.tier, 2);
+  }
+});
+
+// R5 P1-2: bound/wrapped cache public metering entries (fillAdvances,
+// advanceOf prev chains) must carry the run-level probe, not just
+// resolveBaseAdvance. A bound cache previously returned the plain
+// three-width sum from fillAdvances and numeric steps from the
+// pair-start advanceOf chain; a wrapped cache returned a numeric
+// second step from the pair-start chain.
+test('R5 P1-2: bound cache fillAdvances refuses ffi; advanceOf triple/pair-start chains refuse', async () => {
+  const shaper = await loadFontShaper(WASM_BYTES);
+  shaper.openFont(ffiFont(), { fontSizePx: 16 });
+  const resolver = shaper.toAdvanceResolver({ mode: 'cp_prev' });
+  const cache = createAdvanceCache({ ...resolver, advanceResolverArg: 'cp_prev' });
+  // fillAdvances must refuse the whole run; out holds only the steps
+  // written before the refusal (advance-cache semantics).
+  const buf = new Float32Array(3).fill(9);
+  assert.equal(cache.fillAdvances(0, 'ffi', buf), -1, 'bound fillAdvances must refuse ffi');
+  assert.equal(buf[2], 9, 'refused fillAdvances leaves the completing step unwritten');
+  const okBuf = new Float32Array(2);
+  assert.equal(cache.fillAdvances(0, 'fi', okBuf), 2, 'bound fillAdvances meters fi');
+  // Third step of the no-prev/pair/triple chain refuses at any order.
+  assert.equal(typeof cache.advanceOf(0, 102), 'number');
+  assert.equal(typeof cache.advanceOf(0, 102, 102), 'number');
+  assert.equal(cache.advanceOf(0, 105, 102), undefined, 'bound advanceOf triple step must refuse');
+  // Pair-start chain: (f,f) then (i,f) — the evidenced triple completes.
+  assert.equal(typeof cache.advanceOf(0, 102, 102), 'number');
+  assert.equal(cache.advanceOf(0, 105, 102), undefined, 'bound advanceOf pair-start step must refuse');
+  // penRun mainline stays correct after the chain probes.
+  const fi = penRun({ text: 'fi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+  assert.equal(fi.tier, 1);
+  const ffi = penRun({ text: 'ffi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+  assert.equal(ffi.tier, 2);
+});
+
+test('R5 P1-2: wrapped cache advanceOf pair-start chain refuses at the completing step', async () => {
+  const shaper = await loadFontShaper(WASM_BYTES);
+  shaper.openFont(ffiFont(), { fontSizePx: 16 });
+  const resolver = shaper.toAdvanceResolver({ mode: 'cp_prev' });
+  const bare = createAdvanceCache({
+    advanceResolver: resolver.advanceResolver,
+    advanceResolverArg: 'cp_prev',
+    kerningResolver: resolver.kerningResolver,
+  });
+  const cache = shaper.wrapAdvanceCache(bare);
+  assert.equal(typeof cache.advanceOf(0, 102, 102), 'number');
+  assert.equal(cache.advanceOf(0, 105, 102), undefined, 'wrapped advanceOf pair-start step must refuse');
+  // no-prev/pair/triple chain also refuses at the third step.
+  assert.equal(typeof cache.advanceOf(0, 102), 'number');
+  assert.equal(typeof cache.advanceOf(0, 102, 102), 'number');
+  assert.equal(cache.advanceOf(0, 105, 102), undefined);
+  const fi = penRun({ text: 'fi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+  assert.equal(fi.tier, 1);
+  const ffi = penRun({ text: 'ffi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+  assert.equal(ffi.tier, 2);
+});
