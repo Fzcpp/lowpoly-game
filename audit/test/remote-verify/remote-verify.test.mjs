@@ -33,6 +33,7 @@ import {
 import {
   HELP_TEXT,
   buildRemoteSetupScript,
+  buildSkippedReport,
   parseArgs,
   renderMarkdownReport,
 } from '../../tools/remote-verify/run-remote-verify.mjs';
@@ -351,6 +352,23 @@ test('parseArgs defaults, flags, validation and --help dry-run via CLI', () => {
   assert.match(cli.stdout, /--keep-remote/);
 });
 
+test('parseArgs remote opt-in gate: defaults off, --remote/--no-remote toggle, env AUDIT_REMOTE_VERIFY=1 enables', () => {
+  const savedEnv = process.env.AUDIT_REMOTE_VERIFY;
+  try {
+    delete process.env.AUDIT_REMOTE_VERIFY;
+    assert.equal(parseArgs([]).remote, false, 'no opt-in must default to not contacting the remote');
+    assert.equal(parseArgs(['--remote']).remote, true);
+    assert.equal(parseArgs(['--remote', '--no-remote']).remote, false);
+    assert.equal(parseArgs(['--no-remote', '--remote']).remote, true);
+    process.env.AUDIT_REMOTE_VERIFY = '1';
+    assert.equal(parseArgs([]).remote, true, 'AUDIT_REMOTE_VERIFY=1 is an explicit opt-in');
+    assert.equal(parseArgs(['--no-remote']).remote, false, 'explicit --no-remote overrides the env opt-in');
+  } finally {
+    if (savedEnv === undefined) delete process.env.AUDIT_REMOTE_VERIFY;
+    else process.env.AUDIT_REMOTE_VERIFY = savedEnv;
+  }
+});
+
 test('orchestration source files use LF only, no eval(/new Function, and orchestrator spawns ssh/scp with BatchMode', () => {
   const files = [
     'run-remote-verify.mjs',
@@ -511,6 +529,32 @@ test('renderMarkdownReport never fabricates pass evidence for skipped or fatal r
   assert.equal(fatalMd.includes('未发现 M71'), false);
   assert.equal(fatalMd.includes('0**（公开仓'), false);
   assert.equal(fatalMd.includes('undefined'), false, 'fatal markdown must not print undefined evidence');
+
+  // Section 6 must not claim remote transfer/cleanup that never happened.
+  const skippedS6 = skippedMd.split('## 6.')[1] || '';
+  assert.equal(skippedS6.includes('传输 tar 包'), false, 'skipped section 6 must not claim a tar transfer happened');
+  assert.equal(skippedS6.includes('已清理'), false, 'skipped section 6 must not claim the remote temp dir was cleaned');
+  assert.match(skippedS6, /未连接远端/);
+  assert.match(skippedS6, /未执行/);
+
+  const fatalS6 = fatalMd.split('## 6.')[1] || '';
+  assert.equal(fatalS6.includes('传输 tar 包'), false, 'fatal section 6 must not claim a tar transfer happened');
+  assert.equal(fatalS6.includes('已清理'), false, 'fatal section 6 must not claim cleanup when validation did not pass');
+  assert.match(fatalS6, /不声称/);
+
+  // The real fatalReport shape carries no remoteCleanup at all (no-result branch).
+  const fatalNoCleanupMd = renderMarkdownReport({
+    fatalError: 'Remote runner did not produce structured JSON result',
+    overallPass: false,
+    generatedAt: '2026-12-25T00:00:00.000Z',
+    gitCommit: 'abc123',
+    environment: { hostAlias: 'audit-tencent' },
+    browserFindings: [],
+  });
+  const fatalNoCleanupS6 = fatalNoCleanupMd.split('## 6.')[1] || '';
+  assert.equal(fatalNoCleanupMd.includes('undefined'), false, 'fatal report without remoteCleanup must not print undefined');
+  assert.equal(fatalNoCleanupS6.includes('已清理'), false);
+  assert.equal(fatalNoCleanupS6.includes('传输 tar 包'), false);
 });
 
 test('parseNodeTestSummary keeps counters honest when counts are missing or duplicated', () => {
@@ -533,6 +577,51 @@ test('parseNodeTestSummary keeps counters honest when counts are missing or dupl
   assert.deepEqual(extractSummaryCounts(zeroByDefault), {
     tests: 10, pass: 10, fail: 0, skipped: 0, cancelled: 0, todo: 0,
   });
+});
+
+test('buildSkippedReport produces the honest skipped shape the renderer expects', () => {
+  const report = buildSkippedReport({ host: 'audit-tencent' }, 'abc123');
+  assert.equal(report.skipped, true);
+  assert.equal(report.overallPass, false);
+  assert.equal(report.gitCommit, 'abc123');
+  assert.equal(report.environment.hostAlias, 'audit-tencent');
+  assert.equal('remoteCleanup' in report, false, 'a report that never contacted the host must not carry cleanup claims');
+  assert.match(report.reason, /not explicitly enabled/);
+  const md = renderMarkdownReport(report);
+  assert.match(md, /SKIP/);
+  assert.equal(md.includes('undefined'), false);
+});
+
+test('CLI without opt-in writes an honest SKIP report to --out-dir and never contacts the host', () => {
+  const outDir = makeTempRoot('m84-skip-out-');
+  try {
+    const env = { ...process.env };
+    delete env.AUDIT_REMOTE_VERIFY;
+    const cli = spawnSync(process.execPath, [path.join(TOOLS_DIR, 'run-remote-verify.mjs'), '--out-dir', outDir], {
+      encoding: 'utf8',
+      timeout: 15000,
+      env,
+    });
+    assert.equal(cli.status, 0, cli.stderr);
+    const report = JSON.parse(fs.readFileSync(path.join(outDir, 'linux-chromium-results.json'), 'utf8'));
+    assert.equal(report.skipped, true);
+    assert.equal(report.overallPass, false);
+    assert.equal('remoteCleanup' in report, false);
+    const md = fs.readFileSync(path.join(outDir, 'REMOTE-VERIFY-REPORT.md'), 'utf8');
+    assert.match(md, /SKIP（未显式启用远端验证/);
+    assert.equal(md.includes('undefined'), false);
+    const s6 = md.split('## 6.')[1] || '';
+    assert.equal(s6.includes('传输 tar 包'), false);
+    assert.equal(s6.includes('已清理'), false);
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI --remote is accepted as an explicit opt-in (parse-only, never connects in test)', () => {
+  assert.equal(parseArgs(['--remote']).remote, true);
+  assert.equal(parseArgs(['--remote', '--out-dir', '/tmp/m84-out']).remote, true);
+  assert.throws(() => parseArgs(['--remote', '--bogus-flag']));
 });
 
 function extractSummaryCounts(text) {

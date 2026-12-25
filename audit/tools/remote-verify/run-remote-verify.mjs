@@ -26,6 +26,8 @@ Usage:
   node tools/remote-verify/run-remote-verify.mjs [options]
 
 Options:
+  --remote               Explicitly enable remote verification (required to contact the host)
+  --no-remote            Do not contact the host; write an honest SKIP report instead (default)
   --host <alias>         Passwordless SSH host alias (default: audit-tencent)
   --keep-remote          Keep remote temporary directory after run (default: clean up)
   --remote-dir <dir>     Remote work directory under ~/audit-work/m84-remote (default: ${DEFAULT_REMOTE_DIR})
@@ -35,6 +37,7 @@ Options:
 Security:
   Uses ssh -o BatchMode=yes and scp -o BatchMode=yes only (passwordless key auth only; no passwords, no private key reads).
   Never runs git push or writes git config or tokens on the remote host.
+  Without --remote (or AUDIT_REMOTE_VERIFY=1) the tool never contacts the host and writes an honest SKIP report instead.
 `;
 
 const SKIP_DIR_NAMES = new Set(['node_modules', 'target', '.git', 'out', 'verify-output', '.cache']);
@@ -46,12 +49,17 @@ export function parseArgs(argv) {
     remoteDir: DEFAULT_REMOTE_DIR,
     outDir: DEFAULT_REPORT_DIR,
     help: false,
+    remote: process.env.AUDIT_REMOTE_VERIFY === '1',
   };
   const args = Array.from(argv || []);
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') {
       options.help = true;
+    } else if (arg === '--remote') {
+      options.remote = true;
+    } else if (arg === '--no-remote') {
+      options.remote = false;
     } else if (arg === '--keep-remote') {
       options.keepRemote = true;
     } else if (arg === '--host') {
@@ -367,12 +375,46 @@ export function renderMarkdownReport(report) {
 
   lines.push('## 6. 远端安全与清理');
   lines.push('');
-  lines.push('- 全程仅用免密 SSH 别名（`ssh -o BatchMode=yes`）与 `scp -o BatchMode=yes` 传输 tar 包，仅走免密密钥认证（不用密码工具）、无私钥读取、远端无 token 落盘、无 `git push`、无远端 `git config` 写入。');
-  lines.push(`- 远端临时目录保留策略：\`${cleanup.keptRemote ? '已保留 (--keep-remote)' : '已清理'}\`；清理路径校验通过=${cleanup.validationOk}，清理命令退出码=${cleanup.exitCode ?? 'n/a'}。`);
-  lines.push('- 系统字体文件仅经远端临时 HTTP 在内存/网络中供给测试页，未复制进仓库或提交。');
+  const cleanupExecuted = cleanup.validationOk === true && typeof cleanup.exitCode === 'number' && Number.isFinite(cleanup.exitCode);
+  if (skipped) {
+    lines.push('- 本报告为 SKIP：未显式启用远端验证，未连接远端主机，未执行任何传输与清理，不得据此认定远端通过。');
+  } else if (fatal) {
+    lines.push('- 远端执行未产出结构化结果：本报告不声称已执行远端传输或清理；工具的安全约束为仅用免密 SSH 别名（`ssh -o BatchMode=yes`）与 `scp -o BatchMode=yes`，仅走免密密钥认证（不用密码工具）、无私钥读取、远端无 token 落盘、无 `git push`、无远端 `git config` 写入。');
+  } else if (!browserRan && !npmRan) {
+    lines.push('- 本报告未产出远端执行证据：未连接远端或未完成传输，不声称已执行远端传输与清理。');
+  } else {
+    lines.push('- 全程仅用免密 SSH 别名（`ssh -o BatchMode=yes`）与 `scp -o BatchMode=yes` 传输 tar 包，仅走免密密钥认证（不用密码工具）、无私钥读取、远端无 token 落盘、无 `git push`、无远端 `git config` 写入。');
+  }
+  if (skipped) {
+    lines.push('- 远端临时目录：未创建，未清理（无 `remoteCleanup` 记录）。系统字体文件未经远端供给测试页。');
+  } else if (cleanup.keptRemote) {
+    lines.push('- 远端临时目录保留策略：已保留 (--keep-remote)。');
+  } else if (cleanupExecuted) {
+    lines.push('- 远端临时目录保留策略：已清理；清理路径校验通过=true，清理命令退出码=' + cleanup.exitCode + '。');
+  } else if (fatal || (!browserRan && !npmRan)) {
+    lines.push('- 远端临时目录：本报告无已验证的清理记录，不对清理状态作结论；清理路径校验通过=' + fmtValue(cleanup.validationOk) + '，清理命令退出码=' + fmtValue(cleanup.exitCode) + '。');
+  } else {
+    lines.push('- 远端临时目录保留策略：未验证清理（清理路径校验通过=' + fmtValue(cleanup.validationOk) + '，清理命令退出码=' + fmtValue(cleanup.exitCode) + '），不对清理状态作结论。');
+  }
+  if (!skipped && browserRan) {
+    lines.push('- 系统字体文件仅经远端临时 HTTP 在内存/网络中供给测试页，未复制进仓库或提交。');
+  }
   lines.push('');
 
   return lines.join('\n');
+}
+
+export function buildSkippedReport(options, gitCommit) {
+  return {
+    mission: 'M84',
+    skipped: true,
+    reason: 'remote verification not explicitly enabled (pass --remote or set AUDIT_REMOTE_VERIFY=1 to contact the host); no remote host was contacted',
+    generatedAt: new Date().toISOString(),
+    gitCommit,
+    overallPass: false,
+    environment: { hostAlias: options.host },
+    browserFindings: [],
+  };
 }
 
 export function main(argv = process.argv.slice(2)) {
@@ -384,6 +426,22 @@ export function main(argv = process.argv.slice(2)) {
 
   const gitHead = runLocal('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT });
   const gitCommit = gitHead.exitCode === 0 ? gitHead.stdout.trim() : 'unknown';
+
+  if (!options.remote) {
+    const skippedReport = buildSkippedReport(options, gitCommit);
+    const skippedJson = JSON.stringify(skippedReport, null, 2) + '\n';
+    assertNoCredentials(skippedJson, 'linux-chromium-results.json');
+    const skippedMdText = renderMarkdownReport(skippedReport);
+    assertNoCredentials(skippedMdText, 'REMOTE-VERIFY-REPORT.md');
+    fs.mkdirSync(options.outDir, { recursive: true });
+    fs.writeFileSync(path.join(options.outDir, 'linux-chromium-results.json'), skippedJson, 'utf8');
+    fs.writeFileSync(path.join(options.outDir, 'REMOTE-VERIFY-REPORT.md'), skippedMdText, 'utf8');
+    process.stdout.write(`Report written: ${path.join(options.outDir, 'linux-chromium-results.json')}\n`);
+    process.stdout.write(`Markdown report: ${path.join(options.outDir, 'REMOTE-VERIFY-REPORT.md')}\n`);
+    process.stdout.write('Overall pass: false (SKIP: remote verification not explicitly enabled; no remote host was contacted)\n');
+    process.exitCode = 0;
+    return { exitCode: 0, report: skippedReport };
+  }
 
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'm84-remote-staging-'));
   const stagingAudit = path.join(stagingRoot, 'audit');
@@ -452,6 +510,8 @@ export function main(argv = process.argv.slice(2)) {
         generatedAt: new Date().toISOString(),
         gitCommit,
         overallPass: false,
+        environment: { hostAlias: options.host },
+        remoteCleanup,
         fatalError: 'Remote runner did not produce structured JSON result',
         sshExitCode: sshRun.exitCode,
         sshStderrTail: redactString(normalizedStderr),
