@@ -4,6 +4,7 @@ import { TransitionController, TransitionTrack } from '../../src/transition/time
 import {
   ColorTransitionTrack,
   TransitionManager,
+  interpolateByKind,
   linearLightToSrgb,
   mixCssInteger,
   mixDiscrete,
@@ -268,8 +269,8 @@ test('M182 timeline boundaries: cubic-bezier with extreme finite y stays finite 
 test('M182 honest rejection: NaN eased progress is a TypeError from the mixers (never a silent endpoint pick)', () => {
   // NaN comparisons are all false, so the discrete family quietly returned the
   // `to` endpoint — a plausible-looking value that masks an upstream non-finite
-  // easing result. The module contract is to reject non-finite progress loudly,
-  // exactly like mixRgba / the linear spec-family already do.
+  // easing result. The module contract is to reject non-finite progress loudly;
+  // the linear/color paths reject it too (M182 r1, reviewer P2-1, next test).
   assert.throws(() => mixDiscrete(10, 20, NaN), TypeError);
   assert.throws(() => mixVisibility(1, 0, NaN), TypeError);
   assert.throws(() => mixVisibility(0, 2, NaN), TypeError);
@@ -282,6 +283,62 @@ test('M182 honest rejection: NaN eased progress is a TypeError from the mixers (
   assert.equal(mixVisibility(1, 0, 1.5), 0);
   assert.equal(mixDisplay(1, 2, -0.5), 1);
   assert.equal(mixCssInteger(0, 10, 0.5), 5);
+});
+
+test('M182 r1 honest rejection: NaN eased progress throws in mixRgba / linear paths and never writes NaN into a track view', () => {
+  // mixRgba: NaN t previously fell through (premul -> [0,0,0,NaN], straight ->
+  // [NaN x4]) writing NaN into the caller's out4; now a loud TypeError and
+  // out4 left untouched. Finite overshoot (bezier overshoot t>1 / t<0) and
+  // endpoint exactness are unchanged.
+  for (const premul of [false, true]) {
+    const out = [9, 9, 9, 9];
+    assert.throws(() => mixRgba([0, 0, 0, 1], [1, 1, 1, 1], NaN, out, premul), TypeError);
+    assert.deepEqual(out, [9, 9, 9, 9], 'rejected mixRgba leaves out4 untouched');
+  }
+  const over = [0, 0, 0, 0];
+  mixRgba([0, 0, 0, 1], [1, 1, 1, 1], 1.5, over, false);
+  assert.equal(over[0], 1.5, 'finite overshoot still extrapolates (t>1 bezier overshoot)');
+  mixRgba([0, 0, 0, 1], [1, 1, 1, 1], 0, over, true);
+  assert.deepEqual(over, [0, 0, 0, 1], 'endpoint exactness unchanged');
+
+  // interpolateByKind linear: NaN p previously returned NaN silently.
+  assert.throws(() => interpolateByKind(0, 10, NaN, 'linear'), TypeError);
+  assert.equal(interpolateByKind(0, 10, 0.25, 'linear'), 2.5);
+  assert.equal(interpolateByKind(0, 10, 1.5, 'linear'), 15, 'finite overshoot unchanged');
+
+  // Custom easingFn returning NaN (parseEasing easings reject NaN input, but a
+  // user-supplied easingFn is accepted verbatim) must not silently corrupt the
+  // caller's Float32Array view: configure() throws TypeError before writing.
+  const sv = new Float32Array([7]);
+  assert.throws(
+    () => new TransitionTrack().configure(sv, 0, 0, 10, { duration: 100, delay: 0, easingFn: () => NaN, kind: 'linear' }, 0),
+    TypeError,
+  );
+  assert.equal(sv[0], 7, 'scalar view untouched by NaN easing');
+
+  const cv = new Float32Array([7, 7, 7, 7]);
+  assert.throws(
+    () => new ColorTransitionTrack().configure(cv, 0, [0, 0, 0, 1], [1, 1, 1, 1], { duration: 100, delay: 0, easingFn: () => NaN, premul: true }, 0),
+    TypeError,
+  );
+  assert.deepEqual([...cv], [7, 7, 7, 7], 'color view untouched by NaN easing');
+
+  // A track that later degrades to NaN easing: valueAt throws instead of
+  // returning NaN, so advance() never writes NaN into the view either.
+  let bad = false;
+  const tr = new TransitionTrack();
+  const tv = new Float32Array([3]);
+  tr.configure(tv, 0, 0, 10, { duration: 100, delay: 0, easingFn: () => (bad ? NaN : 0.5), kind: 'linear' }, 0);
+  assert.equal(tv[0], 5);
+  bad = true;
+  assert.throws(() => tr.valueAt(50), TypeError);
+  assert.throws(() => tr.advance(50), TypeError);
+  assert.equal(tv[0], 5, 'advance with NaN easing writes nothing');
+  const ctr = new ColorTransitionTrack();
+  const cv2 = new Float32Array(4);
+  ctr.configure(cv2, 0, [0, 0, 0, 1], [1, 1, 1, 1], { duration: 100, delay: 0, easingFn: (x) => x, premul: false }, 0);
+  ctr.easingFn = () => NaN;
+  assert.throws(() => ctr.sampleAt(50, [0, 0, 0, 0]), TypeError);
 });
 
 test('M182 timeline boundaries: negative-combined-duration retarget lands on the target immediately in both controllers (CSS Transitions 1 §3)', () => {

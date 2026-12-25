@@ -27,6 +27,7 @@ export const INTERP_INTEGER = 'integer';
  * (premultiplied zero -> straight zero), avoiding transparent-black fringes.
  */
 export function mixRgba(a, b, t, out4, premul = false) {
+  if (Number.isNaN(t)) throw new TypeError(`color progress must not be NaN (got ${String(t)})`);
   if (!out4 || out4.length < 4) {
     throw new RangeError('mixRgba: out4 must be an array or TypedArray of length >= 4');
   }
@@ -161,6 +162,7 @@ export function interpolateByKind(fromVal, toVal, p, kind = INTERP_LINEAR) {
     case INTERP_LINEAR:
     case 'number':
     case 'float':
+      if (Number.isNaN(p)) throw new TypeError(`linear progress must not be NaN (got ${String(p)})`);
       return fromVal + (toVal - fromVal) * p;
     case INTERP_DISCRETE:
     case INTERP_ENUM:
@@ -348,6 +350,7 @@ function computeLinearOrDiscrete(track, p, localMs) {
     case INTERP_LINEAR:
     case 'number':
     case 'float':
+      if (Number.isNaN(p)) throw new TypeError(`linear progress must not be NaN (got ${String(p)})`);
       if (localMs < 0) return track.fromVal;
       if (localMs >= track.duration) return track.toVal;
       return track.fromVal + (track.toVal - track.fromVal) * p;
