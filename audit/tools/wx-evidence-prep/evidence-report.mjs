@@ -163,6 +163,8 @@ export function buildEvidenceChecklist({ enumeration, completeness, capsuleAudit
       missingRoots: enumeration.missingRoots,
       apiCount: enumeration.apiCount,
       callSiteCount: enumeration.callSiteCount,
+      dynamicAccessSiteCount: enumeration.dynamicAccessSiteCount,
+      dynamicAccessSites: enumeration.dynamicAccessSites,
       apis: enumeration.apis,
       stubDefinitions: enumeration.stubDefinitions,
       stubAssignmentCount: enumeration.stubAssignmentCount,
@@ -247,6 +249,7 @@ export function formatEvidenceChecklistMarkdown(report) {
   lines.push('## wx API 面枚举（audit/src + audit/crates 静态扫描）');
   lines.push('');
   lines.push(`- 扫描文件: ${report.wxApiAudit.scannedFileCount}；API 条目: ${report.wxApiAudit.apiCount}；调用点: ${report.wxApiAudit.callSiteCount}`);
+  lines.push(`- 动态访问留痕: ${report.wxApiAudit.dynamicAccessSiteCount ?? report.stubCompleteness.dynamicAccessSiteCount ?? 0} 处（wx['拼接/变量']、globalThis['wx']、别名括号等静态不可精确枚举形态只显式留痕，不冒称已审计全貌）`);
   lines.push(`- stub 赋值定义数: ${report.wxApiAudit.stubAssignmentCount}；已真 stub 的 API: ${report.wxApiAudit.stubbedApiNames.join(', ') || '（无）'}`);
   lines.push('');
   lines.push('| API | 分类 | mock 有 | mock 发散 | 守卫调用 | 裸调用 | 证据层级 |');

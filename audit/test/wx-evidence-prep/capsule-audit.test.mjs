@@ -74,6 +74,22 @@ test('胶囊重叠判定（合成夹具）：显式定位落入避让区 → can
   assert.equal(result.candidateCount, 1);
 });
 
+test('胶囊 top 硬拒绝门（M128 R1 P2-3）：64px 临界内/外双侧锁定，top200/right10 与 right200 不误报', () => {
+  const topMax = CAPSULE_AVOIDANCE_ASSUMED.topMaxPx;
+  const verdictOf = (decl) => evaluateCapsuleOverlap([{ path: 'styles.css', kind: 'css', text: `.hud-right { position: absolute; ${decl} }` }])
+    .findings.find((f) => f.selector === '.hud-right').verdict;
+  assert.equal(verdictOf(`top: ${topMax}px; right: 10px;`), 'candidate-overlap', 'top 恰在上界内应为候选');
+  assert.equal(verdictOf(`top: ${topMax + 1}px; right: 110px;`), 'no-candidate', 'top 超上界 1px 即拒绝');
+  assert.equal(verdictOf('top: 200px; right: 10px;'), 'no-candidate', 'top 200px 超上界须拒绝');
+  assert.equal(verdictOf('top: 8px; right: 200px;'), 'no-candidate', 'right 超界须拒绝');
+
+  const unpos = evaluateCapsuleOverlap([{ path: 'styles.css', kind: 'css', text: '.hud-tr { right: 200px; }' }]);
+  assert.equal(unpos.findings.find((f) => f.selector === '.hud-tr').verdict, 'no-candidate', '无定位声明 right 超界也不得升级');
+
+  const unposIn = evaluateCapsuleOverlap([{ path: 'styles.css', kind: 'css', text: '.hud-tr { right: 12px; }' }]);
+  assert.equal(unposIn.findings.find((f) => f.selector === '.hud-tr').verdict, 'candidate-overlap', '无定位声明 right 落区仍为候选');
+});
+
 test('胶囊重叠判定：flex 子项 hud-right + 贴右上 .hud 容器 → candidate（子项继承）', () => {
   const css = `
     .hud { position: fixed; top: 0; right: 0; }

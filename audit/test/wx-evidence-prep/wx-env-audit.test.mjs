@@ -23,21 +23,23 @@ function makeTempTree(files) {
   return root;
 }
 
-test('掩码：字符串与注释里的 wx. 提及不计作调用点，模板字面量整体掩码', () => {
+test('掩码：字符串与注释里的 wx. 提及不计作调用点，模板插值内真实调用可枚举（M128 R1 P2-1）', () => {
   const src = [
     "// wx.createCanvas() in line comment",
     "/* wx.createImage() in block comment */",
     "const a = 'wx.loadFont() in string';",
     'const b = `wx.getSystemInfoSync() in template`;',
-    'const c = `prefix ${1 + 2} wx.request({}) suffix`;',
+    'const c = `prefix ${wx.request({})} suffix wx.createImage() text`;',
     'wx.createCanvas();',
   ].join('\n');
   const masked = maskStringsAndComments(src);
-  assert.equal(/\bwx\./.test(masked.replace(/^wx\.createCanvas\(\);$/m, '')), false, '掩码后除真实调用行外不应残留 wx.');
+  assert.equal(/\bwx\./.test(masked.replace(/^wx\.createCanvas\(\);$/m, '').replace(/wx\.request/, '')), false, '掩码后除真实调用行与模板插值外不应残留 wx.');
   const hits = scanWxApiUsages(src, 'fixture.mjs');
-  assert.equal(hits.length, 1);
-  assert.equal(hits[0].api, 'createCanvas');
-  assert.equal(hits[0].line, 6);
+  assert.equal(hits.length, 2, `模板文本中的 wx.* 不计，插值内 ${'${wx.request}'} 与裸调用各计一：${JSON.stringify(hits)}`);
+  const apis = [...new Set(hits.map((h) => h.api))].sort();
+  assert.deepEqual(apis, ['createCanvas', 'request']);
+  assert.ok(hits.find((h) => h.api === 'request')?.line === 5);
+  assert.equal(hits.find((h) => h.api === 'createCanvas').line, 6);
 });
 
 test('守卫识别：typeof / ?. / || 回退形态标 guarded，裸调用不标', () => {
@@ -57,6 +59,65 @@ test('守卫识别：typeof / ?. / || 回退形态标 guarded，裸调用不标'
   assert.deepEqual(byApi.get('WXWebAssembly'), [true, true, true]);
   assert.deepEqual(byApi.get('createCanvas'), [false]);
   assert.deepEqual(byApi.get('getSystemInfoSync'), [true]);
+});
+
+test('动态访问形态（M128 R1 P2-1）：静态括号/插值/别名精确枚举，拼接与持有者括号留痕', () => {
+  const src = [
+    "wx['getSystemInfoSync']();",
+    'wx["createCanvas"]();',
+    "wx['get' + 'Sync']();",
+    'const w = globalThis.wx;',
+    "w.loadFont('a.ttf');",
+    "w['getTextLineHeight']();",
+    'w[apiName]();',
+    "globalThis['wx'].createCanvas();",
+    'const t = `${wx.loadFont(\'b.ttf\')}`;',
+  ].join('\n');
+  const hits = scanWxApiUsages(src, 'fixture.mjs');
+  const precise = hits.filter((h) => h.kind !== 'wx-dynamic').map((h) => h.api).sort();
+  assert.ok(precise.includes('getSystemInfoSync'), `静态括号应精确枚举：${JSON.stringify(hits)}`);
+  assert.ok(precise.includes('createCanvas'));
+  assert.equal(hits.filter((h) => h.kind === 'wx-alias-call' && h.api === 'loadFont').length, 1);
+  assert.equal(hits.filter((h) => h.kind === 'wx-alias-call' && h.api === 'getTextLineHeight').length, 1);
+  assert.ok(hits.some((h) => h.api === 'loadFont' && h.line === 9), '模板插值内调用应枚举');
+  const dynamic = hits.filter((h) => h.kind === 'wx-dynamic');
+  assert.ok(dynamic.length >= 2, `拼接/变量括号与 globalThis['wx'] 须显式留痕：${JSON.stringify(hits)}`);
+  assert.ok(dynamic.every((h) => h.api === '(dynamic)' && h.guarded === false));
+  assert.ok(dynamic.some((h) => h.line === 3), '拼接形态留痕');
+  assert.ok(dynamic.some((h) => h.line === 8), "globalThis['wx'] 留痕");
+});
+
+test('桩完整性审计：动态访问恒记缺口一例且不宣称完整（M128 R1 P2-1）', () => {
+  const root = makeTempTree({
+    'src/game.mjs': "wx['get' + 'Sync']();\nwx['createCanvas']();\nglobalThis['wx'].createImage();\n",
+  });
+  try {
+    const en = enumerateWxApiSurface([{ label: 'audit/src-fixture', dir: path.join(root, 'src') }]);
+    const comp = auditWxStubCompleteness(en);
+    assert.ok((en.dynamicAccessSiteCount ?? 0) >= 2, JSON.stringify(en.dynamicAccessSites));
+    assert.ok(comp.dynamicAccessApis.includes('(dynamic)'));
+    assert.ok(comp.missing.some((m2) => m2.api === '(dynamic)'));
+    assert.equal(comp.complete, false);
+    const dynEntry = en.apis.find((a) => a.api === '(dynamic)');
+    assert.equal(dynEntry.classification, 'dynamic');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('守卫判定（M128 R1 P2-2）：同行两语句与守卫在后不标 guarded，内嵌与前置守卫仍标 guarded', () => {
+  const leak = scanWxApiUsages("if (typeof wx !== 'undefined') {} ; wx.createCanvas();", 'f.mjs');
+  assert.equal(leak.length, 1);
+  assert.equal(leak[0].guarded, false, `前序语句守卫不得泄漏到同行裸调用：${JSON.stringify(leak)}`);
+
+  const after = scanWxApiUsages("wx.createCanvas(); if (typeof wx !== 'undefined') {}", 'f.mjs');
+  assert.equal(after[0].guarded, false, '守卫在调用之后不得计为守卫');
+
+  const nested = scanWxApiUsages('wx?.getSystemInfoSync?.();', 'f.mjs');
+  assert.equal(nested[0].guarded, true, '内嵌 ?. 守卫仍应识别');
+
+  const front = scanWxApiUsages("if (typeof wx !== 'undefined') { wx.loadFont('a.ttf'); }", 'f.mjs');
+  assert.ok(front.some((h) => h.api === 'loadFont' && h.guarded), '守卫在前且同一花括号内应识别');
 });
 
 test('成员访问误报排除：obj.wx.foo 不计，globalThis.wx.foo 计，g.WXWebAssembly 与裸 WXWebAssembly 计', () => {

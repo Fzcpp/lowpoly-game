@@ -8,10 +8,13 @@
 // - 右上角矩形：top 0..64px、right 0..110px（常见胶囊宽度约 87px + 右边距，
 //   高度约 32px + 状态栏；取保守上界 64×110）。该假定来自公开经验值，
 //   真机须以 wx.getMenuButtonBoundingClientRect() 实测替换。
-// - 判定方法：元素具名（含 hud-right / topbar / hud-tr 等右上语义类名/id）
-//   且样式为 position:absolute|fixed 且 top/right 声明落入避让区；
-//   或元素为 HUD 容器子元素且容器贴右上角（top 与 right 同时 ≤ 阈值）——
-//   这类「语义命中」只报候选，不冒称像素级重叠。
+// - 判定方法：元素具名（含 hud-right / topbar / hud-tr 等右上语义类名/id）；
+//   position:absolute|fixed 且 top/right 任一声明超界（top>64px 或 right>110px，
+//   含负值）→ no-candidate（双侧硬拒绝门，top 与 right 对称）；两者均落入区内
+//   → candidate；声明缺失（未声明 top 或 right）时位置静态不可确证，按 candidate
+//   上报；或元素为 HUD 容器子元素且容器贴右上角（top 与 right 同时 ≤ 阈值）——
+//   这类「语义命中」只报候选，不冒称像素级重叠。未显式定位且声明 right 超界的
+//   元素即使含 hud 祖先语义也不升级（right 硬门同样适用，M128 R1 P2-3）。
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -195,12 +198,17 @@ export function evaluateCapsuleOverlap(inputs) {
     const topIn = facts.topPx !== null && facts.topPx >= 0 && facts.topPx <= CAPSULE_AVOIDANCE_ASSUMED.topMaxPx;
     const rightIn = facts.rightPx !== null && facts.rightPx >= 0 && facts.rightPx <= CAPSULE_AVOIDANCE_ASSUMED.rightMaxPx;
     const rightDeclared = facts.rightPx !== null;
+    const topDeclaredOut = facts.topPx !== null && !topIn;
+    const rightDeclaredOut = rightDeclared && !rightIn;
     let verdict;
     let basis;
-    if (positioned && topIn && rightIn) {
+    if (positioned && topDeclaredOut) {
+      verdict = 'no-candidate';
+      basis = `选择器 ${rule.selector} 带右上语义 token，但 top:${facts.topRaw} 超出假定避让区上界 ${CAPSULE_AVOIDANCE_ASSUMED.topMaxPx}px（top 硬拒绝门，与 right 侧对称）`;
+    } else if (positioned && topIn && rightIn) {
       verdict = 'candidate-overlap';
       basis = `选择器 ${rule.selector} 带右上语义 token [${anchorTokens.join(', ')}]，且 position:${facts.position}、top:${facts.topRaw}、right:${facts.rightRaw} 落入假定避让区（top≤${CAPSULE_AVOIDANCE_ASSUMED.topMaxPx}px、right≤${CAPSULE_AVOIDANCE_ASSUMED.rightMaxPx}px）`;
-    } else if (positioned && rightDeclared && !rightIn) {
+    } else if (positioned && rightDeclaredOut) {
       verdict = 'no-candidate';
       basis = `选择器 ${rule.selector} 带右上语义 token，但 right:${facts.rightRaw} 超出假定避让区右界 ${CAPSULE_AVOIDANCE_ASSUMED.rightMaxPx}px`;
     } else if (positioned) {
@@ -215,13 +223,14 @@ export function evaluateCapsuleOverlap(inputs) {
       const hasContainer = containers.length > 0;
       const selectorTokens = [...selectorClassTokens(rule.selector), ...selectorIdTokens(rule.selector)];
       const hasHudAncestor = selectorTokens.some((tok) => TOPBAR_TOKENS.some((t) => tok.toLowerCase().includes(t)));
-      const rightDeclared = facts.rightPx !== null;
-      const upgrade = hasContainer || (hasHudAncestor && rightDeclared);
+      const upgrade = !rightDeclaredOut && (hasContainer || (hasHudAncestor && rightDeclared && rightIn));
       verdict = upgrade ? 'candidate-overlap' : 'no-candidate';
       const padTokens = selectorTokens.join(' ');
       basis = upgrade
         ? `选择器 ${rule.selector} 带右上语义 token [${anchorTokens.join(', ')}] 且无显式定位；${hasContainer ? `页面存在贴右上角容器 [${containers.map((c) => c.selector).join(', ')}]` : `选择器 [${padTokens}] 含 hud/topbar 祖先语义且声明 right:${facts.rightRaw}，元素贴父容器右缘可能压入胶囊避让区`}`
-        : `选择器 ${rule.selector} 带右上语义 token 但无显式定位、未声明 right 且未发现贴右上角容器；静态证据不足以判重叠`;
+        : (rightDeclaredOut
+          ? `选择器 ${rule.selector} 带右上语义 token 但无显式定位且声明 right:${facts.rightRaw} 超出假定避让区右界 ${CAPSULE_AVOIDANCE_ASSUMED.rightMaxPx}px（right 硬门），即使含 hud 祖先语义也不升级`
+          : `选择器 ${rule.selector} 带右上语义 token 但无显式定位、未声明 right 且未发现贴右上角容器；静态证据不足以判重叠`);
     }
     findings.push({
       selector: rule.selector,
@@ -261,7 +270,9 @@ export function evaluateCapsuleOverlap(inputs) {
       const rightPx = rightM ? parseCssLengthPx(rightM[1]) : null;
       const topIn = topPx !== null && topPx >= 0 && topPx <= CAPSULE_AVOIDANCE_ASSUMED.topMaxPx;
       const rightIn = rightPx !== null && rightPx >= 0 && rightPx <= CAPSULE_AVOIDANCE_ASSUMED.rightMaxPx;
-      if (topIn || rightIn) {
+      const topDeclaredOut = topPx !== null && !topIn;
+      const rightDeclaredOut = rightPx !== null && !rightIn;
+      if (!topDeclaredOut && !rightDeclaredOut && (topIn || rightIn)) {
         findings.push({
           selector: '(inline style)',
           anchorTokens: [],
