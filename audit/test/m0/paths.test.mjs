@@ -208,6 +208,22 @@ test('对抗：多行 HTML 注释内的 script/style 不计入生产资源，行
   }
 });
 
+test('对抗：注释等长剥离口径统一——注释内标签不计数，注释拼接不吞真实元素', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm0a-commentcount-'));
+  try {
+    const gameDir = makeGameDir(tmp, 'count-game', {
+      html: '<!-- <div>hidden</div> --><p>shown</p>',
+    });
+    assert.equal(readGameSourceManifest(gameDir).staticHtmlElementCounts['game.html'], 1, '注释内 div 不计数');
+    writeFileEnsured(path.join(gameDir, 'game.html'), '<scr<!--x-->ipt>var a = 1;</scr<!--y-->ipt><div>real</div>');
+    const m2 = readGameSourceManifest(gameDir);
+    assert.equal(m2.inlineScripts.length, 0, '注释拼接不构成 script 资源');
+    assert.equal(m2.staticHtmlElementCounts['game.html'], 2, '真实 div 保留计数（另 bogus scr 开标签计 1），不被拼接出的虚假 script 擦除吞掉');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('对抗：../ 路径逃逸被拦截（lowpoly entry 与 CSS href 均不可逃逸游戏目录）', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm0a-escape-'));
   try {

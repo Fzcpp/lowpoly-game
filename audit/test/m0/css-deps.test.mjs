@@ -173,6 +173,41 @@ test('对抗：同 componentShapeKey 不同宿主上下文不串扰 CSS 结果�
   }
 });
 
+test('对抗：同 componentShapeKey 不同 staticId 的 records 不串扰，uniqueComponentShapeCount 按形态计数', () => {
+  const src = [
+    'el.innerHTML = `<span class="k" id="alpha">${a}</span>`;',
+    'el2.innerHTML = `<span class="k" id="beta">${b}</span>`;',
+  ].join('\n');
+  const scan = scanProject([{ file: 'src/m.ts', source: src }]);
+  const skA = analyzeSkeleton(scan.fragments[0]);
+  const skB = analyzeSkeleton(scan.fragments[1]);
+  assert.equal(skA.componentShapeKey, skB.componentShapeKey, '两片段同形态');
+  assert.equal(skA.elementRecords[0].staticId, 'alpha');
+  assert.equal(skB.elementRecords[0].staticId, 'beta');
+  const skMap = new Map([
+    [scan.fragments[0].templateSourceId, skA],
+    [scan.fragments[1].templateSourceId, skB],
+  ]);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'm0a-cssid-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 't.css'), '#alpha.k{color:red}.k{color:blue}', 'utf8');
+    const res = computeGameCssDependencies({
+      gameDir: tmpDir,
+      manifest: { cssFiles: ['t.css'], inlineStyles: [] },
+      fragments: scan.fragments,
+      skeletonForFragment: (f) => skMap.get(f.templateSourceId),
+    });
+    const dA = res.byTemplateSourceId[scan.fragments[0].templateSourceId];
+    const dB = res.byTemplateSourceId[scan.fragments[1].templateSourceId];
+    assert.equal(dA.matchedRuleCount, 2, 'A 匹配 #alpha.k 与 .k');
+    assert.equal(dB.matchedRuleCount, 1, 'B 不匹配 #alpha.k，只匹配 .k');
+    assert.notEqual(dA, dB, 'records 不同得到不同依赖对象');
+    assert.equal(res.summary.uniqueComponentShapeCount, 1, '同形态只计 1');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('computeGameCssDependencies 端到端汇总平均外部依赖与回退计数', () => {
   const src = 'box.innerHTML = `<div class="card"><span>${name}</span></div>`;';
   const scan = scanProject([{ file: 'src/main.ts', source: src }]);

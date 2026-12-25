@@ -1065,11 +1065,25 @@ export function computeGameCssDependencies({ gameDir, manifest, fragments, skele
       Array.isArray(h.dynamicClassCandidates) ? h.dynamicClassCandidates : [],
       h.staticId || null,
     ])).join('|');
-    return `${sk.componentShapeKey}::${hostKey}`;
+    const recordsKey = (Array.isArray(sk.elementRecords) ? sk.elementRecords : []).map((r) => JSON.stringify([
+      r.tag || null,
+      Array.isArray(r.staticClasses) ? r.staticClasses : [],
+      Array.isArray(r.dynamicClassCandidates) ? r.dynamicClassCandidates : [],
+      Boolean(r.dynamicClassPossible),
+      r.staticId || null,
+      Boolean(r.idDynamic),
+      Array.isArray(r.styleVarsConsumed) ? r.styleVarsConsumed : [],
+      Array.isArray(r.styleVarsDefined) ? r.styleVarsDefined : [],
+      typeof r.parentIndex === 'number' ? r.parentIndex : -1,
+      Array.isArray(r.prevSiblingIndices) ? r.prevSiblingIndices : [],
+    ])).join('|');
+    return `${sk.componentShapeKey}::${hostKey}::${recordsKey}`;
   };
 
+  const componentShapeKeys = new Set();
   for (const frag of fragments) {
     const sk = skeletonForFragment(frag);
+    componentShapeKeys.add(sk.componentShapeKey);
     const cacheKey = cacheKeyFor(sk);
     if (!depsByShape.has(cacheKey)) {
       depsByShape.set(cacheKey, computeCssDepsForSkeleton(sk, loaded.rules));
@@ -1099,7 +1113,7 @@ export function computeGameCssDependencies({ gameDir, manifest, fragments, skele
       ratioBasis: '主口径为非基线规则（排除仅含 * 或 *::before/*::after 的全局重置选择器），并将已知宿主 createElement/className 或 BH.el tag/cls 作为骨架父节点参与匹配；rawConservative 给出不排除 * 重置的原始保守结果',
       avgExternalDepsPerTemplate: round4(sumNb((d) => d.externalDepCount) / n),
       avgMatchedRulesPerTemplate: round4(sumNb((d) => d.matchedRuleCount) / n),
-      uniqueComponentShapeCount: depsByShape.size,
+      uniqueComponentShapeCount: componentShapeKeys.size,
       withPseudoElementCount,
       withPseudoElementRatio: round4(withPseudoElementCount / n),
       withNthChildCount,

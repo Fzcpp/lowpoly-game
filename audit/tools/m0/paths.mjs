@@ -141,8 +141,7 @@ function parseHtmlResources(htmlText) {
     });
   }
 
-  const stripped = htmlText
-    .replace(/<!--[\s\S]*?-->/g, '')
+  const stripped = withoutComments
     .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
     .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '');
   const tagRe = /<([a-zA-Z][\w:-]*)(?:\s[^<>]*?)?\/?>/g;
