@@ -173,6 +173,115 @@ test('M122 display:none / hidden ancestor hides descendants; visibility:visible 
   assert.equal(router.elementFromPoint(7, 7), visibleVisChild);
 });
 
+test('M122 multi-level visibility inheritance: nearest explicit value wins on both routes', () => {
+  const dispatchDomEvent = makeDispatcher();
+  const root = makeNode('DIV');
+
+  // hidden > visible > plain leaf: the intermediate `visible` covers the
+  // hidden grandparent, so the plain leaf is hittable (CSS inheritance).
+  const hiddenGp = connect(root, makeNode('DIV'));
+  hiddenGp.style.visibility = 'hidden';
+  const visibleMid = connect(hiddenGp, makeNode('DIV'));
+  visibleMid.style.visibility = 'visible';
+  const plainLeaf = connect(visibleMid, makeNode('BUTTON'));
+
+  // visible > hidden > plain leaf: nearest explicit `hidden` blocks it.
+  const visibleGp = connect(root, makeNode('DIV'));
+  visibleGp.style.visibility = 'visible';
+  const hiddenMid = connect(visibleGp, makeNode('DIV'));
+  hiddenMid.style.visibility = 'hidden';
+  const plainLeaf2 = connect(hiddenMid, makeNode('BUTTON'));
+
+  // hidden > inherit > plain leaf: `inherit` is not an explicit override.
+  const hiddenGpI = connect(root, makeNode('DIV'));
+  hiddenGpI.style.visibility = 'hidden';
+  const inheritMid = connect(hiddenGpI, makeNode('DIV'));
+  inheritMid.style.visibility = 'inherit';
+  const plainLeaf3 = connect(inheritMid, makeNode('BUTTON'));
+
+  // display:none grandparent > visibility:visible mid > plain leaf: the
+  // display check still spans the whole chain and blocks the leaf.
+  const displayGp = connect(root, makeNode('DIV'));
+  displayGp.style.display = 'none';
+  const visibleMidD = connect(displayGp, makeNode('DIV'));
+  visibleMidD.style.visibility = 'visible';
+  const plainLeaf4 = connect(visibleMidD, makeNode('BUTTON'));
+
+  const hits = new Map();
+  const router = createPointerRouter({
+    hitTest: (x, y) => hits.get(`${x},${y}`) ?? null,
+    dispatchDomEvent,
+  });
+
+  hits.set('1,1', [{ shell: plainLeaf }]);
+  assert.equal(router.elementFromPoint(1, 1), plainLeaf, 'hidden>visible>plain 经 elementFromPoint 可命中');
+  const r1 = router.handleEvent({ type: 'click', pointerId: 1, clientX: 1, clientY: 1 });
+  assert.equal(r1.dispatched, true, 'hidden>visible>plain 经 handleEvent 可命中');
+  assert.equal(r1.target, plainLeaf);
+
+  hits.set('2,2', [{ shell: plainLeaf2 }]);
+  assert.equal(router.elementFromPoint(2, 2), null, 'visible>hidden>plain 不可命中 (elementFromPoint)');
+  assert.equal(
+    router.handleEvent({ type: 'click', pointerId: 1, clientX: 2, clientY: 2 }).dispatched,
+    false,
+    'visible>hidden>plain 不可命中 (handleEvent)',
+  );
+
+  hits.set('3,3', [{ shell: plainLeaf3 }]);
+  assert.equal(router.elementFromPoint(3, 3), null, 'hidden>inherit>plain 不可命中');
+
+  hits.set('4,4', [{ shell: plainLeaf4 }]);
+  assert.equal(router.elementFromPoint(4, 4), null, 'display:none 祖先全链拦截，visibility:visible 中间层不放行');
+  assert.equal(
+    router.handleEvent({ type: 'click', pointerId: 1, clientX: 4, clientY: 4 }).dispatched,
+    false,
+    'display:none 祖先下子孙不可命中 (handleEvent)',
+  );
+});
+
+test('M122 {shell} wrapper candidates: child paints above parent regardless of z and list order', () => {
+  const dispatchDomEvent = makeDispatcher();
+  const root = makeNode('DIV');
+  const parent = connect(root, makeNode('DIV'));
+  parent.zIndex = 100;
+  const child = connect(parent, makeNode('BUTTON'));
+  child.zIndex = 1;
+
+  const clicks = [];
+  parent.addEventListener('click', () => clicks.push('parent'));
+  child.addEventListener('click', () => clicks.push('child'));
+
+  const hits = new Map();
+  const router = createPointerRouter({
+    hitTest: (x, y) => hits.get(`${x},${y}`) ?? null,
+    dispatchDomEvent,
+  });
+
+  const orders = [
+    ['1,1', () => [{ shell: parent }, { shell: child }]],
+    ['2,2', () => [{ shell: child }, { shell: parent }]],
+    ['3,3', () => [{ shell: child, zIndex: 1 }, { shell: parent, zIndex: 100 }]],
+    ['4,4', () => [{ shell: parent, zIndex: 100 }, { shell: child, zIndex: 1 }]],
+    ['5,5', () => [{ shell: parent }, { shell: { shell: child } }]],
+  ];
+
+  for (const [coord, build] of orders) {
+    hits.set(coord, build());
+    const [cx, cy] = coord.split(',').map(Number);
+    assert.equal(router.elementFromPoint(cx, cy), child, `子压父：${coord} elementFromPoint 选子节点`);
+    const res = router.handleEvent({ type: 'click', pointerId: 1, clientX: cx, clientY: cy });
+    assert.equal(res.dispatched, true, `子压父：${coord} handleEvent 派发`);
+    assert.equal(res.target, child, `子压父：${coord} handleEvent 选子节点（父 z=100 不压子）`);
+  }
+  // Each dispatched click targets the child first (then bubbles to the
+  // parent), so the child handler leads every pair.
+  assert.deepEqual(clicks, ['child', 'parent', 'child', 'parent', 'child', 'parent', 'child', 'parent', 'child', 'parent'], '点击先落在子节点再冒泡到父');
+
+  // Direct (no wrapper) form must agree with the wrapper form.
+  hits.set('6,6', [parent, child]);
+  assert.equal(router.elementFromPoint(6, 6), child, '直传真实节点形态与 {shell} 包装形态结果一致');
+});
+
 test('M122 zero-area / negative-size candidates are skipped and fall through to the next candidate', () => {
   const dispatchDomEvent = makeDispatcher();
   const root = makeNode('DIV');

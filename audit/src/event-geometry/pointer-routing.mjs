@@ -133,34 +133,27 @@ function normalizedVisibilityValue(node, deps) {
 
 function isNodeVisible(node, deps) {
   if (!isObject(node)) return false;
-  // display:none / [hidden] / visible===false on any ancestor hides the
-  // whole subtree in a real browser. visibility inherits but an explicit
-  // `visible` on the node itself overrides a hidden ancestor.
+  // display:none / [hidden] on any ancestor hides the whole subtree in a
+  // real browser, so that check spans the full chain. visibility instead
+  // inherits: the nearest node with an explicit value decides, and an
+  // explicit `visible` there covers any hidden ancestor above it.
   if (isSingleNodeHidden(node, deps)) return false;
   const ownVisibility = normalizedVisibilityValue(node, deps);
-  if (ownVisibility !== 'visible') {
-    const seen = new Set([node]);
-    let current = node.parentElement || node.parentNode || node.logicalParent || node.parent || node.hostParent || null;
-    for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
-      seen.add(current);
-      if (current.display === 'none' || getStyleProp(current, 'display', deps) === 'none'
-        || current.hidden === true || hasAttr(current, 'hidden')) return false;
+  let visibilityResolved = ownVisibility !== null && ownVisibility !== 'inherit' && ownVisibility !== 'unset';
+  const seen = new Set([node]);
+  let current = node.parentElement || node.parentNode || node.logicalParent || node.parent || node.hostParent || null;
+  for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
+    seen.add(current);
+    if (current.display === 'none' || getStyleProp(current, 'display', deps) === 'none'
+      || current.hidden === true || hasAttr(current, 'hidden')) return false;
+    if (!visibilityResolved) {
       const ancestorVis = normalizedVisibilityValue(current, deps);
       if (ancestorVis === 'hidden' || ancestorVis === 'collapse') return false;
-      current = current.parentElement || current.parentNode || current.logicalParent || current.parent || current.hostParent || null;
+      if (ancestorVis !== null && ancestorVis !== 'inherit' && ancestorVis !== 'unset') {
+        visibilityResolved = true;
+      }
     }
-    return true;
-  }
-  // Own visibility:visible still dies under display:none / [hidden].
-  {
-    const seen = new Set([node]);
-    let current = node.parentElement || node.parentNode || node.logicalParent || node.parent || node.hostParent || null;
-    for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
-      seen.add(current);
-      if (current.display === 'none' || getStyleProp(current, 'display', deps) === 'none'
-        || current.hidden === true || hasAttr(current, 'hidden')) return false;
-      current = current.parentElement || current.parentNode || current.logicalParent || current.parent || current.hostParent || null;
-    }
+    current = current.parentElement || current.parentNode || current.logicalParent || current.parent || current.hostParent || null;
   }
 
   if (node.store && typeof node.store.getInstanceView === 'function' && node.slotIndex !== undefined) {
@@ -193,27 +186,91 @@ function isBuiltInInert(node) {
 }
 
 function ancestorsOf(node) {
+  // Logical wrappers may sit between a candidate and its real parent chain
+  // ({ shell: { shell: realNode } }); step through shell refs before
+  // following each parent hop so the chain never breaks at a wrapper.
   const out = [];
-  const seen = new Set([node]);
-  let current = node && (node.parentElement || node.parentNode || node.logicalParent || node.parent || node.hostParent);
+  const seen = new Set();
+  let current = node;
   for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
     seen.add(current);
-    out.push(current);
-    current = current.parentElement || current.parentNode || current.logicalParent || current.parent || null;
+    let next = current.parentElement || current.parentNode || current.logicalParent || current.parent || current.hostParent || null;
+    if (!next) {
+      for (const key of SHELL_REF_KEYS) {
+        if (isObject(current[key])) { next = current[key]; break; }
+      }
+      if (next && next !== current) {
+        let hop = next;
+        for (let j = 0; hop && j < MAX_WALK && !seen.has(hop); j += 1) {
+          seen.add(hop);
+          const hopParent = hop.parentElement || hop.parentNode || hop.logicalParent || hop.parent || hop.hostParent || null;
+          if (hopParent) { next = hopParent; break; }
+          if (!isObject(hop)) { next = null; break; }
+          let following = null;
+          for (const key of SHELL_REF_KEYS) {
+            if (isObject(hop[key])) { following = hop[key]; break; }
+          }
+          if (!following || following === hop || seen.has(following)) { next = null; break; }
+          hop = following;
+        }
+      }
+    }
+    if (!next || next === current || seen.has(next)) break;
+    out.push(next);
+    current = next;
+    if (next.parentElement || next.parentNode || next.logicalParent || next.parent || next.hostParent) continue;
+    // A parent reached through wrappers may itself be a plain shell-less
+    // node; its own hop is resolved at the top of the next iteration.
   }
   return out;
 }
 
+function unwrapShellRef(node) {
+  const seen = new Set();
+  let current = node;
+  for (let i = 0; isObject(current) && i < MAX_WALK && !seen.has(current); i += 1) {
+    seen.add(current);
+    let next = null;
+    for (const key of SHELL_REF_KEYS) {
+      if (isObject(current[key])) {
+        next = current[key];
+        break;
+      }
+    }
+    if (!next || next === current) return current;
+    current = next;
+  }
+  return current;
+}
+
 function isAncestorOf(ancestor, descendant) {
-  if (!isObject(ancestor) || !isObject(descendant) || ancestor === descendant) return false;
-  if (typeof ancestor.contains === 'function') {
+  if (!isObject(ancestor) || !isObject(descendant)) return false;
+  const unwrappedAncestor = unwrapShellRef(ancestor);
+  const unwrappedDescendant = unwrapShellRef(descendant);
+  if (!isObject(unwrappedAncestor) || !isObject(unwrappedDescendant)) return false;
+  if (unwrappedAncestor === unwrappedDescendant) return false;
+  if (typeof unwrappedAncestor.contains === 'function') {
     try {
-      return Boolean(ancestor.contains(descendant));
+      if (Boolean(unwrappedAncestor.contains(descendant))) return true;
+    } catch {
+      // fall back to parent chain traversal
+    }
+    try {
+      if (Boolean(unwrappedAncestor.contains(unwrappedDescendant))) return true;
     } catch {
       // fall back to parent chain traversal
     }
   }
-  return ancestorsOf(descendant).includes(ancestor);
+  if (typeof ancestor.contains === 'function') {
+    try {
+      if (Boolean(ancestor.contains(descendant))) return true;
+    } catch {
+      // fall back to parent chain traversal
+    }
+  }
+  const chain = ancestorsOf(descendant);
+  if (chain.includes(ancestor) || chain.includes(unwrappedAncestor)) return true;
+  return ancestorsOf(unwrappedDescendant).includes(unwrappedAncestor);
 }
 
 function blockedReasonOfNode(node, deps, isInertCheck) {
@@ -829,6 +886,10 @@ export function createPointerRouter(deps = {}) {
   function mapToHostShell(node, input) {
     if (!isObject(node)) return null;
 
+    // Multi-hop wrappers ({ shell: { shell: realNode } }) must land on the
+    // real shell, matching the unwrap used by ancestor/z lookups.
+    const unwrappedNode = unwrapShellRef(node);
+    if (unwrappedNode !== node && isDomShell(unwrappedNode)) return unwrappedNode;
     for (const key of SHELL_REF_KEYS) {
       if (isDomShell(node[key])) return node[key];
     }
