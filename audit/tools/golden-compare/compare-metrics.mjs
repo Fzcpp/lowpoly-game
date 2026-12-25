@@ -92,6 +92,19 @@ function pickOption(opts, keys, fallback) {
   return fallback;
 }
 
+function assertNoLooseAlias(opts, keys, label, max) {
+  if (!opts || typeof opts !== 'object') return;
+  for (const key of keys) {
+    const value = opts[key];
+    if (value === undefined || value === null) continue;
+    const ok = typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= max
+      && (label !== 'blobMax' || Number.isInteger(value));
+    if (!ok) {
+      throw new RangeError(`${label} 别名 ${key}=${String(value)} 超过硬门上限 ${max} 或非有限数值（禁止放宽）`);
+    }
+  }
+}
+
 function assertFiniteNumber(value, label) {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     throw new RangeError(`${label} 必须是有限数值，收到 ${String(value)}`);
@@ -104,6 +117,11 @@ function assertFiniteNumber(value, label) {
  * 支持同时识别 `paintMax` 与 `computePaintBlob` 的 `threshold` 别名（其余同理）。
  */
 export function resolveThresholds(opts = {}) {
+  assertNoLooseAlias(opts, ['paintMax', 'threshold'], 'paintMax', GOLDEN_THRESHOLDS.paintMax);
+  assertNoLooseAlias(opts, ['blobMax', 'blob'], 'blobMax', GOLDEN_THRESHOLDS.blobMax);
+  assertNoLooseAlias(opts, ['inkMax', 'ink'], 'inkMax', GOLDEN_THRESHOLDS.inkMax);
+  assertNoLooseAlias(opts, ['inkMassMax', 'inkMass'], 'inkMassMax', GOLDEN_THRESHOLDS.inkMassMax);
+  assertNoLooseAlias(opts, ['boxTolerancePx', 'tolerancePx', 'tolerance'], 'boxTolerancePx', GOLDEN_THRESHOLDS.boxTolerancePx);
   const paintMax = assertFiniteNumber(pickOption(opts, ['paintMax', 'threshold'], GOLDEN_THRESHOLDS.paintMax), 'paintMax');
   const blobMaxRaw = pickOption(opts, ['blobMax', 'blob'], GOLDEN_THRESHOLDS.blobMax);
   const blobMax = assertFiniteNumber(blobMaxRaw, 'blobMax');
@@ -163,9 +181,10 @@ export function resolveThresholds(opts = {}) {
 }
 
 function assertPngLike(png, label) {
-  if (!png || typeof png !== 'object' || !Number.isInteger(png.width) || !Number.isInteger(png.height)
-    || png.width <= 0 || png.height <= 0 || !png.data || png.data.length < png.width * png.height * 4) {
-    throw new TypeError(`${label} 必须是 { width, height, data } 且 data 长度 >= width*height*4 的 PNG-like 对象`);
+  const isTyped = png && png.data && (png.data instanceof Uint8Array || png.data instanceof Uint8ClampedArray);
+  if (!isTyped || !Number.isInteger(png.width) || !Number.isInteger(png.height)
+    || png.width <= 0 || png.height <= 0 || png.data.length < png.width * png.height * 4) {
+    throw new TypeError(`${label} 必须是 { width, height, data: Uint8Array|Uint8ClampedArray } 且 data 长度 >= width*height*4 的 PNG-like 对象`);
   }
 }
 
@@ -312,6 +331,9 @@ export function computePaintBlob(actualPng, expectedPng, opts = {}) {
   const diffPixels = opts.pixelmatch(actual.data, expected.data, diffData, W, H, {
     threshold: thresholds.pixelmatchThreshold,
   });
+  if (!Number.isInteger(diffPixels) || diffPixels < 0 || diffPixels > W * H) {
+    throw new RangeError(`pixelmatch 返回值非法（须为 [0, ${W * H}] 整数，收到 ${String(diffPixels)}），拒绝据此判门`);
+  }
   const paint = diffPixels / (W * H);
 
   // ⑤ 4 连通块：跳过 edge[i]，比较涂白后两张图的最大 RGB 通道差 > blobDelta
@@ -509,12 +531,22 @@ export function computeInkShift(arg1, arg2, arg3, arg4) {
   if (enabled) {
     for (const node of nodes) {
       for (const rect of (node && node.textRects) || []) {
-        const dx = bestShift(profileOf(expectedPng, rect, 'x'), profileOf(actualPng, rect, 'x'));
-        const dy = bestShift(profileOf(expectedPng, rect, 'y'), profileOf(actualPng, rect, 'y'));
-        const want = centroidOf(expectedPng, [rect]);
-        const have = centroidOf(actualPng, [rect]);
-        if (want[2] > 0 && have[2] > 0) {
-          centroidWorst = Math.max(centroidWorst, Math.abs(have[0] - want[0]), Math.abs(have[1] - want[1]));
+        const wantProfX = profileOf(expectedPng, rect, 'x');
+        const haveProfX = profileOf(actualPng, rect, 'x');
+        const wantProfY = profileOf(expectedPng, rect, 'y');
+        const haveProfY = profileOf(actualPng, rect, 'y');
+        const wantC = centroidOf(expectedPng, [rect]);
+        const haveC = centroidOf(actualPng, [rect]);
+        const wantFlatX = wantProfX.length === 0 || wantProfX.every((v) => v === 0);
+        const haveFlatX = haveProfX.length === 0 || haveProfX.every((v) => v === 0);
+        const wantFlatY = wantProfY.length === 0 || wantProfY.every((v) => v === 0);
+        const haveFlatY = haveProfY.length === 0 || haveProfY.every((v) => v === 0);
+        const bothBlankX = wantFlatX && haveFlatX && wantC[2] === 0 && haveC[2] === 0;
+        const bothBlankY = wantFlatY && haveFlatY && wantC[2] === 0 && haveC[2] === 0;
+        const dx = bothBlankX ? 0 : bestShift(wantProfX, haveProfX);
+        const dy = bothBlankY ? 0 : bestShift(wantProfY, haveProfY);
+        if (wantC[2] > 0 && haveC[2] > 0) {
+          centroidWorst = Math.max(centroidWorst, Math.abs(haveC[0] - wantC[0]), Math.abs(haveC[1] - wantC[1]));
         }
         shiftTotal += Math.abs(dx) + Math.abs(dy);
         const worst = Math.max(Math.abs(dx), Math.abs(dy));
@@ -840,6 +872,15 @@ export function compareBoxTree(goldenBoxes, candidateBoxes, tolerancePx = GOLDEN
     if (byPath.has(node.path)) duplicateCandidatePaths.push(node.path);
     byPath.set(node.path, node);
   }
+  const duplicateGoldenPaths = [];
+  {
+    const seenGolden = new Set();
+    for (const node of goldenNodes) {
+      if (!isComparableBox(node)) continue;
+      if (seenGolden.has(node.path)) duplicateGoldenPaths.push(node.path);
+      seenGolden.add(node.path);
+    }
+  }
 
   let compared = 0;
   let mismatches = 0;
@@ -853,8 +894,11 @@ export function compareBoxTree(goldenBoxes, candidateBoxes, tolerancePx = GOLDEN
   const onlyReferencePaths = [];
   let withinTolerancePositive = 0;
 
+  const seenGoldenForCompare = new Set();
   for (const node of goldenNodes) {
     if (!isComparableBox(node)) continue;
+    if (seenGoldenForCompare.has(node.path)) continue;
+    seenGoldenForCompare.add(node.path);
     want.add(node.path);
     const got = byPath.get(node.path);
     if (!got || !Array.isArray(got.layout)) {
@@ -864,10 +908,41 @@ export function compareBoxTree(goldenBoxes, candidateBoxes, tolerancePx = GOLDEN
     compared += 1;
     let delta = 0;
     const axisDeltas = [];
+    let layoutInvalid = false;
     for (let i = 0; i < 4; i += 1) {
-      const d = Math.abs(Number(node.layout[i]) - Number(got.layout[i]));
+      const wantV = node.layout[i];
+      const gotV = got.layout[i];
+      const invalid = typeof wantV !== 'number' || !Number.isFinite(wantV)
+        || typeof gotV !== 'number' || !Number.isFinite(gotV);
+      if (invalid) layoutInvalid = true;
+      const d = invalid ? 0 : Math.abs(wantV - gotV);
       axisDeltas.push(d);
       delta = Math.max(delta, d);
+    }
+    if (layoutInvalid) {
+      mismatches += 1;
+      mismatchDetails.push({
+        path: node.path,
+        delta: Number.POSITIVE_INFINITY,
+        deltaRounded: Number.POSITIVE_INFINITY,
+        axisDeltas,
+        want: node.layout.slice(0, 4),
+        got: got.layout.slice(0, 4),
+        invalidLayout: true,
+      });
+      maxDeltaExact = Number.POSITIVE_INFINITY;
+      maxDelta = Number.POSITIVE_INFINITY;
+      const wantLines = joinLines(lineTextsOf(node));
+      const gotLines = joinLines(lineTextsOf(got));
+      if (wantLines !== gotLines) {
+        textMismatches += 1;
+        textMismatchDetails.push({
+          path: node.path,
+          want: lineTextsOf(node),
+          got: lineTextsOf(got),
+        });
+      }
+      continue;
     }
     if (delta > maxDeltaExact) maxDeltaExact = delta;
     const roundedDelta = round2(delta);
@@ -916,7 +991,8 @@ export function compareBoxTree(goldenBoxes, candidateBoxes, tolerancePx = GOLDEN
   const onlyReferenceCount = want.size - compared;
   const onlyAdaptedCount = onlyAdaptedPaths.length;
   const structureMismatches = onlyReferenceCount + onlyAdaptedCount;
-  const pass = mismatches === 0 && textMismatches === 0 && structureMismatches === 0;
+  const pass = mismatches === 0 && textMismatches === 0 && structureMismatches === 0
+    && duplicateGoldenPaths.length === 0 && duplicateCandidatePaths.length === 0;
 
   return {
     tolerance: tol,
@@ -940,6 +1016,7 @@ export function compareBoxTree(goldenBoxes, candidateBoxes, tolerancePx = GOLDEN
     legacy3pxWouldPass,
     legacy3pxWouldPassCount: legacy3pxWouldPass.length,
     duplicateCandidatePaths,
+    duplicateGoldenPaths,
     pass,
   };
 }
@@ -956,7 +1033,10 @@ export function compareBoxTree(goldenBoxes, candidateBoxes, tolerancePx = GOLDEN
  */
 export function resolveModeTextSource(mode, golden, candidateBoxes, opts = {}) {
   if (Array.isArray(opts.textRectsNodes)) return { label: 'explicit', nodes: opts.textRectsNodes };
-  const m = mode || 'conformance';
+  const m = (mode === undefined || mode === null) ? 'golden' : mode;
+  if (typeof m !== 'string' || m === '') {
+    throw new RangeError(`未知 mode: ${String(mode)}（支持 'conformance' | 'golden' | 'candidate'）`);
+  }
   if (m === 'golden' || m === 'chrome-golden') {
     return { label: 'golden', nodes: (golden && golden.nodes) || [] };
   }
@@ -1087,6 +1167,7 @@ export function evaluateGolden(input) {
     if (boxResult.mismatches > 0) reasons.push('rects');
     if (boxResult.textMismatches > 0) reasons.push('text');
     if (boxResult.onlyReference + boxResult.onlyAdapted > 0) reasons.push('structure');
+    if (boxResult.duplicateGoldenPaths.length > 0 || boxResult.duplicateCandidatePaths.length > 0) reasons.push('structure');
   } else if (input.requireBoxes !== false) {
     reasons.push('missing-boxes');
   }

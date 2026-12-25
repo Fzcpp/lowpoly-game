@@ -40,7 +40,6 @@ export const USAGE = [
   '  抓页: node tools/golden-compare/run-golden-compare.mjs --reference <png> --golden <json> --capture-url <url> --candidate-boxes-from-page [--perturb <json>] [--out <report.json>]',
   '选项: --mode golden|conformance|candidate (默认 golden：textRects 取黄金表使 ink 位移门生效；conformance 复刻官方 runtime 表口径)',
   '      --no-text 关闭 ink/inkMass 文字门（默认开启）  --no-boxes 允许缺 --boxes 时不因 missing-boxes 判 fail',
-  '      --reference-fresh: 在 capture-url 原版页抓基准参考图（仅 Chrome 原生页可用，记录来源，绝不用于替代已有 golden）',
 ].join('\n');
 
 export function parseArgs(argv) {
@@ -68,7 +67,14 @@ export function parseArgs(argv) {
     const eq = arg.indexOf('=');
     const key = arg.startsWith('--') && eq > 0 ? arg.slice(0, eq) : arg;
     const inlineVal = arg.startsWith('--') && eq > 0 ? arg.slice(eq + 1) : undefined;
-    const next = () => (inlineVal !== undefined ? inlineVal : argv[++i]);
+    const next = () => {
+      if (inlineVal !== undefined) return inlineVal;
+      i += 1;
+      if (i >= argv.length || argv[i] === undefined) throw new Error(`参数 ${key} 缺少值`);
+      const v = argv[i];
+      if (typeof v === 'string' && v.startsWith('--')) throw new Error(`参数 ${key} 缺少值（下一项是选项 ${v}）`);
+      return v;
+    };
     switch (key) {
       case '--reference': out.reference = next(); break;
       case '--golden': out.golden = next(); break;
@@ -83,8 +89,18 @@ export function parseArgs(argv) {
       case '--no-text': out.text = false; break;
       case '--text': out.text = true; break;
       case '--no-boxes': out.requireBoxes = false; break;
-      case '--wait-ms': out.waitMs = Number(next()); break;
-      case '--timeout-ms': out.timeoutMs = Number(next()); break;
+      case '--wait-ms': {
+        const v = Number(next());
+        if (!Number.isFinite(v) || v < 0) throw new Error(`--wait-ms 必须是 >=0 有限数值，收到 ${String(v)}`);
+        out.waitMs = v;
+        break;
+      }
+      case '--timeout-ms': {
+        const v = Number(next());
+        if (!Number.isFinite(v) || v <= 0) throw new Error(`--timeout-ms 必须是 >0 有限数值，收到 ${String(v)}`);
+        out.timeoutMs = v;
+        break;
+      }
       case '--ready-expression': out.readyExpression = next(); break;
       case '--typora-root': out.typoraRoot = next(); break;
       case '--help':
