@@ -162,6 +162,10 @@ function internalValidatePackage(source, options, label) {
   }
   const pool = decodeStringPool(container.viewU8(stringsSec.index), 0);
   const stringCount = pool.offsets.length - 1;
+  const poolByteLength = 12 + pool.offsets.length * 4 + pool.units.length * 2;
+  if (stringsSec.byteLength !== poolByteLength) {
+    throw new Error(`${label}: SEC_STRINGS byteLength ${stringsSec.byteLength} != pool byteLength ${poolByteLength} (stringCount=${stringCount}, unitCount=${pool.units.length})`);
+  }
   if (pool.offsets[0] !== 0) {
     throw new Error(`${label}: SEC_STRINGS offsets[0] must be 0, got ${pool.offsets[0]}`);
   }
@@ -288,6 +292,8 @@ function internalValidatePackage(source, options, label) {
   const tplExtU32 = container.viewU32(tplExtSec.index);
 
   const templatesMeta = new Array(templateCount);
+  const seenTemplateIds = new Set();
+  const seenTemplateKeys = new Set();
   for (let t = 0; t < templateCount; t += 1) {
     const tb = t * TEMPLATE_U32_FIELDS;
     const eb = t * TEMPLATE_EXT_U32_FIELDS;
@@ -299,6 +305,17 @@ function internalValidatePackage(source, options, label) {
     const slotCountT = tplU32[tb + 5];
     const firstSlotIndex = tplU32[tb + 6];
     const flags = tplU32[tb + 7];
+
+    const templateIdValue = tplExtU32[eb + 1];
+    if (seenTemplateIds.has(templateIdValue) && variantKeyStrIdx === U32_NONE && variantOfTemplateId === U32_NONE) {
+      throw new Error(`${label}: duplicate templateId ${templateIdValue} (template[${t}] collides with an earlier template)`);
+    }
+    seenTemplateIds.add(templateIdValue);
+    const templateKeyValue = tplExtU32[eb];
+    if (seenTemplateKeys.has(templateKeyValue)) {
+      throw new Error(`${label}: duplicate templateKeyU32 ${templateKeyValue} (template[${t}] collides with an earlier template)`);
+    }
+    seenTemplateKeys.add(templateKeyValue);
 
     requireStringIdx(templateSourceStrIdx, `template[${t}].templateSourceStrIdx`);
     if (variantKeyStrIdx !== U32_NONE) requireStringIdx(variantKeyStrIdx, `template[${t}].variantKeyStrIdx`);
@@ -610,24 +627,40 @@ function buildTemplateDescriptor(ctx, templateIndex, options) {
 function resolveTemplateIndex(ctx, options, label) {
   const count = ctx.templatesMeta.length;
   const opts = options || {};
-  if (opts.templateIndex !== undefined && opts.templateIndex !== null) {
+  const hasIndex = opts.templateIndex !== undefined && opts.templateIndex !== null;
+  const hasId = opts.templateId !== undefined && opts.templateId !== null;
+  const hasKey = opts.templateKeyU32 !== undefined && opts.templateKeyU32 !== null;
+  if (!hasIndex && !hasId && !hasKey) {
+    if (count === 0) throw new RangeError(`${label}: package contains no templates`);
+    return 0;
+  }
+  let resolved = -1;
+  const select = (idx, selectorLabel) => {
+    if (resolved === -1) {
+      resolved = idx;
+      return;
+    }
+    if (resolved !== idx) {
+      throw new Error(`${label}: conflicting template selector (${selectorLabel} resolves to template[${idx}], earlier selector resolved to template[${resolved}])`);
+    }
+  };
+  if (hasIndex) {
     if (!Number.isInteger(opts.templateIndex) || opts.templateIndex < 0 || opts.templateIndex >= count) {
       throw new RangeError(`${label}: templateIndex ${opts.templateIndex} out of range [0, ${count})`);
     }
-    return opts.templateIndex;
+    select(opts.templateIndex, 'templateIndex');
   }
-  if (opts.templateId !== undefined) {
+  if (hasId) {
     const idx = ctx.templatesMeta.findIndex((m) => m.templateId === opts.templateId);
     if (idx < 0) throw new Error(`${label}: templateId ${opts.templateId} not found in package (${count} templates)`);
-    return idx;
+    select(idx, 'templateId');
   }
-  if (opts.templateKeyU32 !== undefined) {
+  if (hasKey) {
     const idx = ctx.templatesMeta.findIndex((m) => m.templateKeyU32 === opts.templateKeyU32);
     if (idx < 0) throw new Error(`${label}: templateKeyU32 ${opts.templateKeyU32} not found in package (${count} templates)`);
-    return idx;
+    select(idx, 'templateKeyU32');
   }
-  if (count === 0) throw new RangeError(`${label}: package contains no templates`);
-  return 0;
+  return resolved;
 }
 
 export function openTemplatePackage(arrayBufferOrUint8Array, options = {}) {
