@@ -364,6 +364,42 @@ test('M123 adversarial: NaN/Infinity endpoints are rejected without polluting th
     assert.deepEqual([...v.slice(4, 8)], [0, 0, 1, 1], 'original color target still reached');
   }
 
+  // TransitionManager scalar: a rejected forceUseFromVal retarget mid-flight must
+  // keep the running track alive (mirror of the color-path check above). Without
+  // pre-validation the effective start (the forced non-finite fromVal) slipped
+  // past the retire step and the old track was killed before configure threw.
+  {
+    const v = new Float32Array(1);
+    const mgr = new TransitionManager();
+    const tr = mgr.startProperty(v, 0, 0, 10, { duration: 200, easing: 'linear' }, 0);
+    mgr.tick(50);
+    assert.ok(Math.abs(v[0] - 2.5) < 1e-6, 'mid-flight at 2.5');
+    for (const bad of [NaN, 'bad']) {
+      assert.throws(
+        () => mgr.startProperty(v, 0, bad, 20, { duration: 100, easing: 'linear' }, 50, { useFromVal: true }),
+        TypeError,
+        `forced fromVal rejected: ${String(bad)}`,
+      );
+      assert.equal(mgr.getTrack(v, 0), tr, 'running scalar track survives rejected forceUseFromVal retarget');
+      assert.equal(mgr.activeCount, 1);
+    }
+    mgr.tick(300);
+    assert.equal(v[0], 10, 'original scalar target still reached (not frozen at midpoint)');
+
+    // Positive control: a finite forced fromVal retarget mid-flight still starts
+    // from the forced value.
+    const tr2 = mgr.startProperty(v, 0, 0, 10, { duration: 200, easing: 'linear' }, 400);
+    mgr.tick(500);
+    assert.ok(Math.abs(v[0] - 5) < 1e-6, 'second track mid-flight at 5');
+    mgr.startProperty(v, 0, 8, 20, { duration: 100, easing: 'linear' }, 500, { useFromVal: true });
+    assert.equal(Math.abs(v[0] - 8) < 1e-6, true, 'finite forced fromVal starts from 8');
+    // Supersede retires the old track to the pool and re-acquires (possibly the
+    // same pooled object); the live track now targets the forced destination.
+    assert.equal(mgr.getTrack(v, 0).toVal, 20, 'finite forced retarget supersedes the old track');
+    mgr.tick(700);
+    assert.equal(v[0], 20, 'forced retarget settles on its target');
+  }
+
   // TransitionManager fresh-start rejection must not leak pooled tracks.
   {
     const v = new Float32Array(1);

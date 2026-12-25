@@ -1037,10 +1037,11 @@ export class TransitionManager {
 
     const hadActive = existing !== null && existing.active && !existing.isColor;
     // Validate the effective fromVal before retiring the running transition, so a
-    // rejected (re)start cannot kill it or leak a pooled track. On the interrupt path
-    // the fromVal argument is ignored by design (resume from current interpolation),
-    // so only fresh starts validate it.
-    if (!hadActive && fromVal !== undefined && fromVal !== null
+    // rejected (re)start cannot kill it or leak a pooled track. On the interrupt
+    // path the fromVal argument is ignored by design (resume from current
+    // interpolation), so it is only validated on fresh starts — and when forced
+    // via useFromVal, where it becomes the effective start even mid-flight.
+    if ((forceUseFromVal || !hadActive) && fromVal !== undefined && fromVal !== null
       && (typeof fromVal !== 'number' || !Number.isFinite(fromVal))) {
       throw new TypeError(`transition fromVal must be a finite number, got ${fromVal}`);
     }
