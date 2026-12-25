@@ -542,10 +542,15 @@ export class ScrollModel {
     return { x, y, w, h, width: w, height: h, x0: x, y0: y, x1: x + w, y1: y + h };
   }
 
-  _onViewportRectFieldMutation() {
+  _onViewportRectFieldMutation(field) {
     // Guard: the viewport object is created before the child/dirty fields exist during
     // construction; a mutation can only be observed after the constructor completes.
     if (!this._children) return;
+    // Target bases depend only on viewport x/y (the origin), never on w/h (the size):
+    // a size-only resize moves no target, so invalidating applied state here would wedge
+    // _unappliedSyncCount (no later shift ever re-applies the child) and degrade every
+    // idle probe to a full-table scan. Size effects (bounds/clamp) ride the dirty path.
+    if (field !== 'x' && field !== 'y') return;
     this._invalidateTargetBases();
   }
 
@@ -695,6 +700,11 @@ export class ScrollModel {
   }
 
   scrollBy(dx, dy) {
+    if (Array.isArray(dx)) {
+      // No array form is documented for scrollBy (only {left,top}/{x,y} objects): reject
+      // instead of silently defaulting both axes to 0, which looks like an applied write.
+      throw new TypeError('scrollBy: expected finite number offsets or {left, top}/{x, y} object, got array');
+    }
     let offX = dx;
     let offY = dy;
     if (dx !== null && typeof dx === 'object') {

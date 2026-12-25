@@ -241,6 +241,83 @@ test('M181 stickyLeft drift repair re-applies absolute origin on flush', () => {
   assert.equal(getOffset(h).x, -90, 'pinned horizontal drift repaired to absolute origin');
 });
 
+test('M181 w/h-only viewport mutation does not wedge unapplied counter or degrade probes', () => {
+  const runtime = makeRuntime();
+  const h = runtime.mountInstance('scroll.card', {
+    'rect.x0': 0, 'rect.y0': 100, 'rect.x1': 100, 'rect.y1': 130,
+  });
+  const m = makeModel();
+  for (let i = 0; i < 30; i += 1) {
+    m.registerChild(`n-${i}`, { localX: 0, localY: i * 50, width: 100, height: 20 });
+  }
+  m.registerChild('tgt', { localX: 0, localY: 100, width: 100, height: 30, handle: h });
+  const write = m.setScroll(0, 40);
+  m.applyOriginShiftToTargets(write.items);
+  assert.equal(getOffset(h).y, -40);
+  assert.equal(m.getIncMetrics().unappliedSyncCount, 0);
+
+  // Baseline idle probe is target-set cheap (1 target out of 31 children).
+  m.resetIncMetrics();
+  assert.equal(m.hasPendingTargetSync(), false);
+  assert.ok(m.getIncMetrics().nodeVisitCount <= 3,
+    `baseline probe stays O(targets), got ${m.getIncMetrics().nodeVisitCount}`);
+
+  // w-only direct write: sizes move no origin, so applied state must survive.
+  m.viewportRect.w = 250;
+  assert.equal(m.getIncMetrics().unappliedSyncCount, 0, 'w-only mutation must not wedge unappliedSyncCount');
+  assert.equal(m.getIncMetrics().dirtyUnapplied, false, 'w-only mutation must not set dirtyUnapplied');
+  m.resetIncMetrics();
+  assert.equal(m.hasPendingTargetSync(), false);
+  assert.ok(m.getIncMetrics().nodeVisitCount <= 3,
+    `probe after w-only mutation stays O(targets), got ${m.getIncMetrics().nodeVisitCount}`);
+  m.resetIncMetrics();
+  assert.equal(m.hasPendingTargetSync(), false, 'repeated idle probe stays settled');
+  assert.ok(m.getIncMetrics().nodeVisitCount <= 3,
+    `repeated probe stays O(targets), got ${m.getIncMetrics().nodeVisitCount}`);
+
+  // h-only direct write: same contract.
+  m.viewportRect.h = 320;
+  assert.equal(m.getIncMetrics().unappliedSyncCount, 0, 'h-only mutation must not wedge unappliedSyncCount');
+  assert.equal(m.getIncMetrics().dirtyUnapplied, false);
+  m.resetIncMetrics();
+  assert.equal(m.hasPendingTargetSync(), false);
+  assert.ok(m.getIncMetrics().nodeVisitCount <= 3,
+    `probe after h-only mutation stays O(targets), got ${m.getIncMetrics().nodeVisitCount}`);
+
+  // setViewportRect with only w/h: counter survives and probes settle cheap.
+  m.setViewportRect({ w: 280, h: 340 });
+  assert.equal(m.getIncMetrics().unappliedSyncCount, 0, 'setViewportRect w/h-only must not wedge unappliedSyncCount');
+  assert.equal(m.hasPendingTargetSync(), false);
+  m.resetIncMetrics();
+  assert.equal(m.hasPendingTargetSync(), false);
+  assert.ok(m.getIncMetrics().nodeVisitCount <= 3,
+    `probe after setViewportRect w/h stays O(targets), got ${m.getIncMetrics().nodeVisitCount}`);
+
+  // Positions untouched by size-only mutations.
+  assert.equal(absoluteRect(h).y0, 60);
+  assert.equal(absoluteRect(h).x0, 0);
+});
+
+test('M181 scrollBy rejects array argument atomically like setScroll', () => {
+  const m = makeModel();
+  m.registerChild('a', { localX: 0, localY: 500, width: 100, height: 30 });
+  m.setScroll(20, 30);
+
+  assert.throws(() => m.scrollBy([5, 7]), TypeError);
+  assert.equal(m.scrollLeft, 20, 'array scrollBy must not silently no-op or move one axis');
+  assert.equal(m.scrollTop, 30);
+
+  // Valid forms still apply.
+  const r1 = m.scrollBy({ left: 5, top: 7 });
+  assert.equal(r1.changed, true);
+  assert.equal(m.scrollLeft, 25);
+  assert.equal(m.scrollTop, 37);
+  const r2 = m.scrollBy(5, 3);
+  assert.equal(r2.changed, true);
+  assert.equal(m.scrollLeft, 30);
+  assert.equal(m.scrollTop, 40);
+});
+
 test('M181 stickyLeft horizontal pinning mirrors stickyTop boundaries', () => {
   const m = makeModel();
   m.registerChild('sx', { localX: 100, localY: 0, width: 100, height: 30, stickyLeft: 10 });
