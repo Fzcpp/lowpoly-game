@@ -163,12 +163,20 @@ export function writeColorRgba(color, out, outOffset = 0) {
     });
     const maxRgb = Math.max(...finiteRgb);
     const minRgb = Math.min(...finiteRgb);
-    const looksByteRange = maxRgb > 1.0001 && minRgb >= 0 && ArrayBuffer.isView(color);
-    const scale = looksByteRange ? 1 / 255 : 1;
+    // Byte-range contract (pinned by M134-C4/C5/C6): integer typed views are
+    // always byte range; any input whose RGB looks byte-range (max > 1.0001,
+    // min >= 0, the legacy heuristic) scales all four channels by 1/255.
+    // Otherwise channels are already 0..1 floats and only clamp.
+    const isIntView = ArrayBuffer.isView(color)
+      && !(color instanceof Float32Array)
+      && !(color instanceof Float64Array)
+      && !(typeof Float16Array !== 'undefined' && color instanceof Float16Array);
+    const byteRange = isIntView || (maxRgb > 1.0001 && minRgb >= 0);
+    const scale = byteRange ? 1 / 255 : 1;
     out[outOffset] = clamp01(finiteOr(Number(r) * scale, 1));
     out[outOffset + 1] = clamp01(finiteOr(Number(g) * scale, 1));
     out[outOffset + 2] = clamp01(finiteOr(Number(b) * scale, 1));
-    out[outOffset + 3] = a !== undefined && Number.isFinite(Number(a)) ? clamp01(Number(a)) : 1;
+    out[outOffset + 3] = a !== undefined && Number.isFinite(Number(a)) ? clamp01(Number(a) * scale) : 1;
     return out;
   }
   out[outOffset] = 1; out[outOffset + 1] = 1; out[outOffset + 2] = 1; out[outOffset + 3] = 1;

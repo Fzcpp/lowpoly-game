@@ -173,6 +173,42 @@ test('M134-C3: byte-range typed-array colors (0..255) scale into [0,1]', () => {
   assert.equal(rgba[3], 1);
 });
 
+test('M134-C4: plain byte-range array/object colors keep the legacy 1/255 RGB scale (no saturation)', () => {
+  const arr = normalizeColorRgba([255, 0, 128, 255]);
+  assert.equal(arr[0], 1);
+  assert.ok(Math.abs(arr[2] - 128 / 255) < 1e-6, `plain byte blue must scale, got ${arr[2]}`);
+  const obj = normalizeColorRgba({ r: 255, g: 0, b: 128, a: 255 });
+  assert.equal(obj[0], 1);
+  assert.ok(Math.abs(obj[2] - 128 / 255) < 1e-6, `object byte blue must scale, got ${obj[2]}`);
+  const within = normalizeColorRgba([0.25, 0.5, 0.75, 1]);
+  assert.deepEqual(Array.from(within), [0.25, 0.5, 0.75, 1]);
+});
+
+test('M134-C5: Uint8 byte alpha scales with byte range; plain byte alpha clamps without scaling', () => {
+  const bytes = normalizeColorRgba(new Uint8Array([1, 0, 0, 128]));
+  assert.ok(Math.abs(bytes[3] - 128 / 255) < 1e-6, `byte alpha must scale, got ${bytes[3]}`);
+  const plain = normalizeColorRgba([1, 0, 0, 128]);
+  assert.equal(plain[3], 1, 'plain alpha > 1 clamps to 1 (no 1/255 scale for plain arrays)');
+  const plain255 = normalizeColorRgba([255, 0, 128, 255]);
+  assert.equal(plain255[3], 1);
+});
+
+test('M134-C6: Float32/Float64 byte-range views scale, HDR values clamp after scale', () => {
+  const f32 = normalizeColorRgba(new Float32Array([255, 0, 128, 255]));
+  assert.ok(Math.abs(f32[2] - 128 / 255) < 1e-6);
+  assert.equal(f32[3], 1);
+  const f64 = normalizeColorRgba(new Float64Array([255, 0, 128, 255]));
+  assert.ok(Math.abs(f64[2] - 128 / 255) < 1e-6);
+  assert.equal(f64[3], 1);
+  const hdr = normalizeColorRgba(new Float32Array([500, -3, 0.5, 5]));
+  assert.equal(hdr[0], 1, 'HDR red above byte max saturates after 1/255 scale');
+  assert.equal(hdr[1], 0, 'negative channel clamps to 0');
+  assert.equal(hdr[2], 0.5, 'negative channel disables byte-range scaling, values clamp only');
+  assert.equal(hdr[3], 1);
+  const white = normalizeColorRgba(new Float32Array([1, 1, 1, 1]));
+  assert.deepEqual(Array.from(white), [1, 1, 1, 1], 'float white stays identity (no spurious 1/255 scale)');
+});
+
 test('M134-D1: GlyphAtlasTable.clear() resets advance and kerning tables and fixed-id counter', () => {
   const table = new GlyphAtlasTable({ capacity: 16 });
   table.register({ fontKeyId: 1, codePoint: 65, advance: 11 });
@@ -190,7 +226,32 @@ test('M134-D1: GlyphAtlasTable.clear() resets advance and kerning tables and fix
   assert.equal(table.fixedIdOf(1, 67, 0), rec.fixedId);
 });
 
-test('M134-E1: L1 update after bindTarget to a new view rewrites the slot instead of short-circuiting', () => {
+test('M134-D2: GlyphAtlasTable.clear() preserves generation binding and page-limit configuration', () => {
+  const table = new GlyphAtlasTable({ capacity: 16 });
+  table.bindGeneration(3, 7);
+  table.setPageLimit(0, 1);
+  table.register({ fontKeyId: 1, codePoint: 65, atlasPage: 0, advance: 10 });
+  assert.equal(table.register({ fontKeyId: 1, codePoint: 66, atlasPage: 0, advance: 10 }).ok, false);
+  table.clear();
+  assert.equal(table.epoch, 3, 'clear() must keep the bound generation epoch');
+  assert.equal(table.metricsRev, 7, 'clear() must keep metricsRev');
+  assert.equal(table.register({ fontKeyId: 1, codePoint: 65, atlasPage: 0, advance: 10 }).ok, true);
+  const full = table.register({ fontKeyId: 1, codePoint: 66, atlasPage: 0, advance: 10 });
+  assert.equal(full.ok, false, 'clear() must keep per-page limits');
+  assert.equal(full.reason, 'page-full');
+});
+
+test('M134-D3: GlyphAtlasTable.clear() keeps the registered advance source', () => {
+  const table = new GlyphAtlasTable({ capacity: 16 });
+  let calls = 0;
+  table.registerAdvances({ getCharAdvance: () => { calls += 1; return 42; } });
+  table.register({ fontKeyId: 1, codePoint: 65, advance: 11 });
+  table.clear();
+  assert.equal(table.getCharAdvance(1, 99), 42, 'clear() must keep _advanceSource');
+  assert.ok(calls >= 1);
+});
+
+test('M134-E1 (guard): L1 update after bindTarget to a new view rewrites the slot instead of short-circuiting', () => {
   const pool = new Float32Array(64 * 32).fill(-7);
   const packer = createTextSlotPacker({
     slotByteOffsetInPool: 0, maxGlyphs: 4, target: pool,

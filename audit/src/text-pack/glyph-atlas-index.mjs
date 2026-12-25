@@ -778,6 +778,8 @@ export class GlyphAtlasTable {
     return this.resolveFromGlyphSource(fontKeyIdOrQuery, codePoint, sizeBucketPx);
   }
 
+  // Explicit-sizeBucketPx calls are exact-bucket only (miss -> null) so a
+  // wrong-size glyph is never substituted; omit the bucket for any-bucket.
   getGlyph(fontKeyId, codePoint, sizeBucketPx) {
     if (sizeBucketPx !== undefined) {
       return this.lookup(fontKeyId, codePoint, sizeBucketPx);
@@ -1071,21 +1073,21 @@ export class GlyphAtlasTable {
     return glyphAtlasBatchKey(page, options);
   }
 
+  // Data-only reset: records, indexes, page counts, fixed ids, explicit
+  // advance/kerning tables. Generation binding (_epoch/_metricsRev),
+  // per-page limits (_pageLimits) and the registered advance source are
+  // configuration and survive clear() (legacy behavior; pinned by M134-D1/D2/D3).
   clear() {
     this._records.length = 0;
     this._index.clear();
     this._subkeyIndex.clear();
     this._glyphKeyIndex.clear();
     this._pageCounts.clear();
-    this._pageLimits.clear();
     this._activePage = 0;
     this._fixedIds.clear();
     this._nextFixedId = 1;
     this._advanceMap.clear();
-    this._advanceSource = null;
     this._kernExplicit.clear();
-    this._epoch = undefined;
-    this._metricsRev = undefined;
   }
 }
 
