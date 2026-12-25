@@ -191,6 +191,7 @@ export function createKerningLookup(options = {}, maybeTable) {
   // not rebuild the Map iterator that lookupCompactKern walks. Identical
   // results: the bucket map for a font is read-only after buildKerningIndex.
   let cachedFk = null;
+  let cachedFkValid = false;
   let cachedHasFk = false;
   let cachedFkBucket = null;
   let cachedAnyBucket = null;
@@ -218,9 +219,10 @@ export function createKerningLookup(options = {}, maybeTable) {
       const index = getIndex();
       const pairKey = left * CODE_POINT_RADIX + right;
       let bucket;
-      if (fk === cachedFk) {
+      if (cachedFkValid && fk === cachedFk) {
         bucket = cachedFkBucket;
       } else {
+        cachedFkValid = true;
         cachedFk = fk;
         cachedHasFk = index.has(String(fk));
         cachedFkBucket = index.get(fk) ?? null;

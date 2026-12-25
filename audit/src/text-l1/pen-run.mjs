@@ -139,7 +139,7 @@ function isBreakBetween(prevCp, nextCp) {
 // Positional kern lookup factory. Avoids allocating the intermediate
 // { kerningResolver, kerningTable, fontKeyId } options object that
 // createKerningLookup would otherwise need on every penRun call.
-function makeKernLookupPositional(kerningResolver, kerningTableRaw, ref, fontKeyId) {
+function makeKernLookupPositional(kerningResolver, kerningTableRaw, specAdvancesRef, fontKeyId) {
   const hasExplicitKern = kerningTableRaw != null || typeof kerningResolver === 'function';
   if (hasExplicitKern) {
     return createKerningLookup({
@@ -148,8 +148,11 @@ function makeKernLookupPositional(kerningResolver, kerningTableRaw, ref, fontKey
       fontKeyId,
     });
   }
-  if (ref != null && typeof ref === 'object' && ref.hasKerning && typeof ref.getKerning === 'function') {
-    return (left, right, fk) => ref.getKerning(fk !== undefined ? fk : fontKeyId, left, right);
+  // Fallback only when the ref was supplied as spec.advancesRef itself
+  // (legacy makeKernLookup semantics): the cache/advanceTable/glyphAdvances
+  // aliases resolve advances but never enabled the getKerning fallback.
+  if (specAdvancesRef != null && typeof specAdvancesRef === 'object' && specAdvancesRef.hasKerning && typeof specAdvancesRef.getKerning === 'function') {
+    return (left, right, fk) => specAdvancesRef.getKerning(fk !== undefined ? fk : fontKeyId, left, right);
   }
   return null;
 }
@@ -193,6 +196,7 @@ function penRunCore(
   advanceResolverArg,
   kerningResolver,
   kerningTableRaw,
+  kernFallbackRef,
   letterSpacingToAdd,
   letterSpacingRaw,
   whiteSpace,
@@ -243,7 +247,7 @@ function penRunCore(
 
   const stepOrigins = new Float32Array(n);
 
-  const kernLookup = makeKernLookupPositional(kerningResolver, kerningTableRaw, advancesRef, fontKeyId);
+  const kernLookup = makeKernLookupPositional(kerningResolver, kerningTableRaw, kernFallbackRef, fontKeyId);
 
   const ls = Math.fround(letterSpacingToAdd);
   let missingAdvance = false;
@@ -265,14 +269,16 @@ function penRunCore(
     }
   }
   if (kernLookup) {
-    let prevCp = n > 0 ? codePoints[0] : 0;
+    // Two passes, exactly as legacy: kernPrev pass then kernNext pass.
+    // A stateful resolver therefore sees the identical call sequence
+    // (and AdvanceCache records the identical hit/miss pattern).
     for (let i = 1; i < n; i += 1) {
-      const cp = codePoints[i];
-      const k = kernLookup(prevCp, cp, fontKeyId);
-      const kf = Number.isFinite(k) ? Math.fround(k) : 0;
-      stepOrigins[i] = kf;
-      xs[i - 1] = kf;
-      prevCp = cp;
+      const k = kernLookup(codePoints[i - 1], codePoints[i], fontKeyId);
+      stepOrigins[i] = Number.isFinite(k) ? Math.fround(k) : 0;
+    }
+    for (let i = 0; i + 1 < n; i += 1) {
+      const k = kernLookup(codePoints[i], codePoints[i + 1], fontKeyId);
+      xs[i] = Number.isFinite(k) ? Math.fround(k) : 0;
     }
     if (n > 0) xs[n - 1] = 0;
   } else {
@@ -531,6 +537,7 @@ export function penRun(spec = {}) {
     advanceResolverArg,
     kerningResolver,
     kerningTableRaw,
+    spec.advancesRef ?? null,
     letterSpacingToAdd,
     letterSpacing,
     whiteSpace,
@@ -839,6 +846,7 @@ export function measureSlotText(slotSpec, text, deps = {}) {
     slot.advanceResolverArg ?? slot.advanceProviderArg ?? d.advanceResolverArg ?? d.advanceProviderArg,
     slot.kerningResolver ?? d.kerningResolver,
     slot.kerningTable ?? slot.kerning ?? d.kerningTable ?? d.kerning,
+    wholeTextProviderOnly ? null : advancesRef,
     letterSpacingToAdd,
     letterSpacingNum,
     whiteSpace,
