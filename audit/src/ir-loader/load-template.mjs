@@ -1,4 +1,4 @@
-import { readU16 } from '../ir/bytes.mjs';
+import { asUint8Array, readU16 } from '../ir/bytes.mjs';
 import { decodeStringPool, getString, openContainer } from '../ir/container.mjs';
 import { APPLY_STATE_PATCH } from '../ir/slots.mjs';
 import {
@@ -50,6 +50,8 @@ import {
 
 const IS_LITTLE_ENDIAN = new Uint8Array(Uint32Array.of(1).buffer)[0] === 1;
 const EMPTY_FROZEN_OPS = Object.freeze([]);
+const VALUE_TYPE_POOL_KEY = Object.freeze({ 1: 'f32', 2: 'u32', 3: 'u32', 4: 'u16', 5: 'u8', 6: 'u16' });
+const VALIDATED_CTX = new WeakMap();
 
 function hex32(value) {
   return `0x${(value >>> 0).toString(16).padStart(8, '0')}`;
@@ -288,6 +290,7 @@ function internalValidatePackage(source, options, label) {
     throw new Error(`${label}: SEC_TEMPLATE_EXT elementCount ${tplExtSec.elementCount} != SEC_TEMPLATES elementCount ${templateCount}`);
   }
   const nodesSec = sectionsByType.get(SEC_NODES) || null;
+  const nodesU32 = nodesSec ? container.viewU32(nodesSec.index) : null;
   const tplU32 = container.viewU32(tplSec.index);
   const tplExtU32 = container.viewU32(tplExtSec.index);
 
@@ -338,7 +341,6 @@ function internalValidatePackage(source, options, label) {
       if (firstNodeIndex > nodesSec.elementCount || nodeCount > nodesSec.elementCount - firstNodeIndex) {
         throw new RangeError(`${label}: template[${t}] node range [${firstNodeIndex}, ${firstNodeIndex + nodeCount}) out of bounds of nodeCount ${nodesSec.elementCount}`);
       }
-      const nodesU32 = container.viewU32(nodesSec.index);
       for (let n = 0; n < nodeCount; n += 1) {
         const nb = (firstNodeIndex + n) * 8;
         const parentLocalIndex = nodesU32[nb];
@@ -394,7 +396,6 @@ function internalValidatePackage(source, options, label) {
 
   // 跨引用完整性：slot byteOffset 与 statePatch entry 目标字节偏移均须落在模板实例字段块有效范围内
   // （模板默认块 byteLength 非 0 时按该模板块长度约束，为 0 时回退全局实例默认池字节长度）。
-  const VALUE_TYPE_POOL_KEY = Object.freeze({ 1: 'f32', 2: 'u32', 3: 'u32', 4: 'u16', 5: 'u8', 6: 'u16' });
   for (const tm of templatesMeta) {
     const effectiveLimit = (key) => (tm.blockRanges[key][1] > 0 ? tm.blockRanges[key][1] : poolByteLengths[key]);
 
@@ -449,8 +450,51 @@ function internalValidatePackage(source, options, label) {
   };
 }
 
+function decodePoolString(pool, idx) {
+  const { offsets, units } = pool;
+  const start = offsets[idx];
+  const end = offsets[idx + 1];
+  if (start === undefined) return getString(pool, idx);
+  if (start === end) return '';
+  if (end - start <= 8192) return String.fromCharCode.apply(null, units.subarray(start, end));
+  return getString(pool, idx);
+}
+
+function resolveValidatedContext(source, options, label) {
+  const opts = options || {};
+  if (opts.validatedContext !== undefined && opts.validatedContext !== null) {
+    const ctx = VALIDATED_CTX.get(opts.validatedContext);
+    if (!ctx) {
+      throw new TypeError(`${label}: options.validatedContext is not a context returned by createValidatedContext`);
+    }
+    return ctx;
+  }
+  return internalValidatePackage(source, opts, label);
+}
+
+// Validate-once context (M272): createValidatedContext runs the full
+// internalValidatePackage once and returns an opaque token. Passing
+// { validatedContext: token } to validatePackage / openTemplatePackage /
+// openTemplateDescriptors reuses that validation instead of re-checking the
+// whole package on every call (the cold-normalize cost M268 left behind).
+// The token binds the exact bytes validated at creation time via WeakMap —
+// the source argument is ignored while a token is supplied, so callers must
+// pass the same bytes they created the context from. Bytes are NOT copied:
+// returned defaultBytes/stringPool views still alias the source buffer, so
+// in-place mutation of the source remains visible (same as fresh opens).
+// Different tokens never share state; there is no identity-based caching of
+// arbitrary inputs, so distinct byte contents can never be conflated.
+export function createValidatedContext(arrayBufferOrUint8Array, options = {}) {
+  const opts = options || {};
+  const { validatedContext: _dropped, ...rest } = opts;
+  const ctx = internalValidatePackage(arrayBufferOrUint8Array, rest, 'createValidatedContext');
+  const token = Object.freeze({});
+  VALIDATED_CTX.set(token, ctx);
+  return token;
+}
+
 export function validatePackage(arrayBufferOrUint8Array, options = {}) {
-  const ctx = internalValidatePackage(arrayBufferOrUint8Array, options, 'validatePackage');
+  const ctx = resolveValidatedContext(arrayBufferOrUint8Array, options, 'validatePackage');
   return {
     valid: true,
     formatVersion: ctx.container.formatVersion,
@@ -526,7 +570,7 @@ function buildSlotDescriptor(ctx, slotIdx, localSlotIndex) {
     slotIndex: slotIdx,
     localIndex: localSlotIndex,
     slotLocalIndex: localSlotIndex,
-    name: getString(ctx.pool, meta.nameStrIdx),
+    name: decodePoolString(ctx.pool, meta.nameStrIdx),
     nameStringIdx: meta.nameStrIdx,
     nameStrIdx: meta.nameStrIdx,
     type: SLOT_KIND_NAMES[meta.slotKind],
@@ -587,9 +631,9 @@ function buildTemplateDescriptor(ctx, templateIndex, options) {
     nodeCount: meta.nodeCount,
     firstNodeIndex: meta.firstNodeIndex,
     templateSourceStrIdx: meta.templateSourceStrIdx,
-    templateSourceId: getString(ctx.pool, meta.templateSourceStrIdx),
+    templateSourceId: decodePoolString(ctx.pool, meta.templateSourceStrIdx),
     variantKeyStrIdx: meta.variantKeyStrIdx,
-    variantKey: meta.variantKeyStrIdx === U32_NONE ? null : getString(ctx.pool, meta.variantKeyStrIdx),
+    variantKey: meta.variantKeyStrIdx === U32_NONE ? null : decodePoolString(ctx.pool, meta.variantKeyStrIdx),
     variantOfTemplateId: meta.variantOfTemplateId === U32_NONE ? null : meta.variantOfTemplateId,
     flags: meta.flags,
     slotStart: meta.slotStart,
@@ -685,15 +729,19 @@ function resolveTemplateIndex(ctx, options, label) {
 
 export function openTemplatePackage(arrayBufferOrUint8Array, options = {}) {
   const opts = options || {};
-  const ctx = internalValidatePackage(arrayBufferOrUint8Array, opts, 'openTemplatePackage');
+  const ctx = resolveValidatedContext(arrayBufferOrUint8Array, opts, 'openTemplatePackage');
   const templateIndex = resolveTemplateIndex(ctx, opts, 'openTemplatePackage');
   return buildTemplateDescriptor(ctx, templateIndex, opts);
 }
 
 export function openTemplateDescriptors(arrayBufferOrUint8Array, options = {}) {
   const opts = options || {};
-  const ctx = internalValidatePackage(arrayBufferOrUint8Array, opts, 'openTemplateDescriptors');
-  return ctx.templatesMeta.map((m) => buildTemplateDescriptor(ctx, m.templateIndex, opts));
+  const ctx = resolveValidatedContext(arrayBufferOrUint8Array, opts, 'openTemplateDescriptors');
+  const out = new Array(ctx.templatesMeta.length);
+  for (let i = 0; i < ctx.templatesMeta.length; i += 1) {
+    out[i] = buildTemplateDescriptor(ctx, ctx.templatesMeta[i].templateIndex, opts);
+  }
+  return out;
 }
 
 // 把 statePatch 转成 ../ir/slots.mjs applySlotOps(target, ops, dirtyRanges) 可直接消费的 op 列表。
