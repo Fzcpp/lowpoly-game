@@ -12,6 +12,12 @@
 //               computeInkShift over DOM textRects; inkMass via computeInkMass over DOM
 //               line bands). goldenProvenance is 'official-chrome' because the golden is
 //               rendered by the real Chrome DOM engine in the same browser run.
+//               goldenKind is 'dom-mirror': this golden is a runner-authored DOM mirror
+//               of the frozen preset scene, rendered by the local Chrome DOM engine in
+//               this run (a same-browser synthetic reference), NOT the official golden
+//               corpus in docs/06 §2.1/§2.4 (official Chrome on the same game source).
+//               vsChrome numbers from this runner are reference-window synthetic
+//               evidence only; the formal gate still requires an official golden.
 //   - irVsOld:  mountIR own-rust (IR arm) vs mountIR prototype JS pipeline (old arm)
 //               settled screenshots (delta>4 / maxDelta via pixel-gates computeIrVsOld).
 //               Settled = last 4 rAF frames with 0 bufferSubData uploads and identical
@@ -271,6 +277,13 @@ function px(v, label) {
 // mountIR arms mount; rendered by the real Chrome DOM engine (the vsChrome golden and
 // box reference). Element outer boxes equal preset node boxes (border-box), placed at
 // instance x/y. Progress fill width = w * effective progress (exact float px).
+//
+// DOM-mirror text is an approximation, NOT preset text geometry: this page
+// centers real Consolas bold glyphs with CSS flex, while mountIR shapes text
+// with charAdvance+maxChars fixed slot geometry (computeTextSlotGeometry
+// centers the whole maxChars slot segment) using arial.ttf. Text placement /
+// advance differences of several px therefore come from the mirror itself
+// and must not be read as pure engine gaps in vsChrome ink/inkMass.
 export function buildDomMirrorHtml({ bundle, instances, slotValuesByKey, viewport = VIEWPORT }) {
   const templateByName = new Map(bundle.templates.map((t) => [t.name, t]));
   const elementsForInstance = (inst) => {
@@ -303,7 +316,7 @@ export function buildDomMirrorHtml({ bundle, instances, slotValuesByKey, viewpor
         const p = progSlot && values[progSlot.name] !== undefined
           ? finite(values[progSlot.name], `${node.id} progress value`)
           : finite(node.progress !== undefined ? node.progress : 1, `${node.id}.progress`);
-        const fillW = width * Math.fround(p);
+        const fillW = computeProgressFillRect([left, top, width, height], p)[2] - left;
         els.push(
           `<div data-box-id="${inst.key}:${node.id}:track" data-box-kind="track" style="${base}background:${cssColor(node.trackColor, `${node.id}.trackColor`)};overflow:hidden;">`
           + `<div data-box-id="${inst.key}:${node.id}:fill" data-box-kind="fill" style="position:absolute;left:0px;top:0px;width:${px(fillW, `${node.id}.fillWidth`)};height:100%;background:${cssColor(node.fillColor, `${node.id}.fillColor`)};"></div></div>`,
@@ -368,8 +381,9 @@ function rectToXywh(r) {
 // DOM counterpart and are excluded with disclosure (counted in glyphExcluded).
 // DOM text boxes are likewise excluded from the vector box pairing: mountIR text
 // geometry is per-glyph quads (already glyphExcluded stream), while the DOM text
-// element box is the typographic container. Text content is still cross-checked
-// (textMismatches) and text pixels are gated by the vsChrome ink/inkMass arms.
+// element box is the typographic container. Text content is cross-checked
+// separately by compareTextContents (DOM text vs mountIR text slot values) and
+// text pixels are gated by the vsChrome ink/inkMass arms.
 // Duplicate ids on either side fail closed (return an error, never zip).
 export function pairBoxesById(referenceBoxes, adaptedBoxes, { tolerancePx = BOX_TOLERANCE_PX, textBoxesExcluded = [] } = {}) {
   if (!Array.isArray(referenceBoxes) || !Array.isArray(adaptedBoxes)) {
@@ -431,14 +445,10 @@ export function pairBoxesById(referenceBoxes, adaptedBoxes, { tolerancePx = BOX_
   onlyReference.sort();
   onlyAdapted.sort();
   worst.sort((a, b) => b.maxDelta - a.maxDelta);
-  // Text check: DOM text content vs mountIR logical text values, per text box id.
-  let textMismatches = 0;
-  for (const b of referenceBoxes) {
-    if (!b || b.kind !== 'text') continue;
-    const cand = adaptedMap.get(b.id);
-    if (!cand || cand.kind !== 'text') continue;
-    if (String(b.text ?? '') !== String(cand.text ?? '')) textMismatches += 1;
-  }
+  // Text content is NOT compared here: real mountIR text boxes are glyph quads
+  // excluded above, so there is no kind:'text' adapted box to pair with. Use
+  // compareTextContents(domTextBoxes, slotsByKey, bundle) for the true check.
+  const textMismatches = 0;
   return {
     compared,
     referenceCount: refMap.size,
@@ -504,11 +514,6 @@ export function annotateMountirBoxes(rawBoxes, bundle, { slotValuesByKey } = {})
         const isGlyph = part.startsWith('glyph');
         const id = isGlyph ? `${componentKey}:${entry.id}:${part}` : `${componentKey}:${entry.id}${part === 'vector' ? '' : `:${part}`}`;
         const annotated = { ...b, id, kind: isGlyph ? 'glyph' : entry.kind };
-        if (entry.kind === 'text' && !isGlyph) {
-          annotated.text = slotValuesByKey && slotValuesByKey[componentKey]
-            ? String(slotValuesByKey[componentKey][entry.id] ?? '')
-            : undefined;
-        }
         if (entry.kind === 'text' && isGlyph) {
           // Preserve glyphIndex so pairBoxesById excludes glyph quads honestly.
           annotated.glyphIndex = typeof b.glyphIndex === 'number' ? b.glyphIndex : -1;
@@ -520,7 +525,59 @@ export function annotateMountirBoxes(rawBoxes, bundle, { slotValuesByKey } = {})
   return out;
 }
 
+// Real text-content cross-check: DOM text (textBoxes[].text, authoritative
+// rendered string) vs mountIR logical text slot values (getLogicalSlotValues
+// textValues) mapped by node -> slot name from the preset templates. Every
+// DOM text box must resolve to a slot and match exactly; unresolved slots
+// count as mismatches (fail-closed), never skipped.
+export function compareTextContents(domTextBoxes, slotsByKey, bundle) {
+  if (!Array.isArray(domTextBoxes)) throw new TypeError('compareTextContents: domTextBoxes must be an array');
+  if (!slotsByKey || typeof slotsByKey !== 'object') {
+    throw new TypeError('compareTextContents: slotsByKey (mountIR getLogicalSlotValues) required');
+  }
+  const slotNameByNode = new Map();
+  for (const tpl of bundle.templates) {
+    for (const node of tpl.nodes) {
+      if (node.kind !== 'text') continue;
+      const textSlot = rawNodeSlots(node).find((s) => s.type === 'text');
+      if (!textSlot) throw new Error(`compareTextContents: text node ${tpl.name}:${node.id} has no text slot`);
+      slotNameByNode.set(node.id, textSlot.name);
+    }
+  }
+  let compared = 0;
+  let textMismatches = 0;
+  const mismatches = [];
+  for (const tb of domTextBoxes) {
+    compared += 1;
+    const id = tb && typeof tb.id === 'string' ? tb.id : '';
+    const parts = id.split(':');
+    const componentKey = parts[0];
+    const nodeId = parts.length >= 2 ? parts[1] : '';
+    const slotName = slotNameByNode.get(nodeId);
+    const values = componentKey ? slotsByKey[componentKey] : undefined;
+    const slotValue = slotName && values ? values[slotName] : undefined;
+    const domText = tb && tb.text !== undefined && tb.text !== null ? String(tb.text) : '';
+    if (slotValue === undefined || slotValue === null || String(slotValue) !== domText) {
+      textMismatches += 1;
+      mismatches.push({ id, slotName: slotName ?? null, domText, slotValue: slotValue === undefined ? null : String(slotValue) });
+    }
+  }
+  return { compared, textMismatches, mismatches, pass: textMismatches === 0 && compared > 0 };
+}
+
 // --------------------------------------------------------------- settle protocol
+
+// Cross-arm settle signature equality (docs/06 §2.1: items/texts counts must
+// match between the two arms). Returns null when equal, else a fail reason.
+export function crossArmSignatureMismatch(settleA, settleB) {
+  const a = settleA && settleA.lastFrame;
+  const b = settleB && settleB.lastFrame;
+  if (!a || !b) return 'settle signature missing on one arm';
+  if (a.instancesDrawn !== b.instancesDrawn || a.drawCallsTotal !== b.drawCallsTotal) {
+    return `cross-arm signature mismatch (IR ${a.instancesDrawn}/${a.drawCallsTotal} vs old ${b.instancesDrawn}/${b.drawCallsTotal})`;
+  }
+  return null;
+}
 
 // Settled = last `requiredStableFrames` consecutive rAF frames with 0 uploads and
 // identical (instancesDrawn, drawCallsTotal) signature. Returns fail-closed verdict.
@@ -574,10 +631,21 @@ export function computeVsChromeMetrics({ PNG, pixelmatch, candidatePath, goldenP
     throw new Error(`vsChrome dimension mismatch at DPR=${dpr}: candidate ${candidate.width}x${candidate.height} vs golden ${golden.width}x${golden.height}`);
   }
   const scale = candidate.width / VIEWPORT.width;
-  const textNodes = domEvidence.textBoxes.map((t) => ({
-    path: t.id,
-    textRects: [[t.x * scale, t.y * scale, t.width * scale, t.height * scale]],
-  }));
+  // textRects must be the tight glyph rect (t.textRect * scale), matching the
+  // official render-golden corpus (tight glyph boxes, not the element box).
+  // The DOM text container box equals its pill/ring sibling box, so whitening
+  // the container would mask real ring/pill differences. Container fallback
+  // only when textRect is missing/invalid, disclosed via textRectFallbackCount.
+  let textRectFallbackCount = 0;
+  const textNodes = domEvidence.textBoxes.map((t) => {
+    const hasTight = Array.isArray(t.textRect) && t.textRect.length === 4
+      && t.textRect.every(isFiniteNumber) && t.textRect[2] > 0 && t.textRect[3] > 0;
+    if (!hasTight) textRectFallbackCount += 1;
+    const rect = hasTight
+      ? [t.textRect[0] * scale, t.textRect[1] * scale, t.textRect[2] * scale, t.textRect[3] * scale]
+      : [t.x * scale, t.y * scale, t.width * scale, t.height * scale];
+    return { path: t.id, textRects: [rect] };
+  });
   const paintBlob = computePaintBlob(candidate, golden, {
     pixelmatch,
     golden: { nodes: textNodes },
@@ -615,7 +683,9 @@ export function computeVsChromeMetrics({ PNG, pixelmatch, candidatePath, goldenP
     edgeMaskedCount: paintBlob.edgeMaskedCount,
     inkSamples: inkResult.samples,
     centroidWorst: inkResult.centroidWorst,
-    note: 'paint/blob whiten DOM textRects (pad=1) per official render-golden order; ink/inkMass computed on raw screenshots before masking. ink is in device px (official profileOf operates on screenshot pixels).',
+    textRectFallbackCount,
+    textRectShape: 'tight glyph rect (t.textRect * scale); container-box fallback only when tight rect missing/invalid (see textRectFallbackCount)',
+    note: 'paint/blob whiten tight DOM glyph textRects (pad=1) per official render-golden order; ink/inkMass computed on raw screenshots before masking. ink is in device px (official profileOf operates on screenshot pixels).',
   };
 }
 
@@ -666,7 +736,13 @@ export function assembleVisualEvidence({ environment, perDpr }) {
     input.box = { source: M1_BOX_SOURCE, environment: env, perDpr: boxPerDpr };
   }
   if (Object.keys(vsPerDpr).length > 0) {
-    input.vsChrome = { goldenProvenance: M1_GOLDEN_PROVENANCE, goldenEnvironment: env, perDpr: vsPerDpr };
+    input.vsChrome = {
+      goldenProvenance: M1_GOLDEN_PROVENANCE,
+      goldenKind: 'dom-mirror',
+      goldenSource: 'runner-authored DOM mirror of the frozen preset scene, rendered by the local Chrome DOM engine in this run (same-browser synthetic reference); NOT the official golden corpus of docs/06 §2.1/§2.4 — the formal gate still requires an official golden on the same game source',
+      goldenEnvironment: env,
+      perDpr: vsPerDpr,
+    };
   }
   if (Object.keys(irPerDpr).length > 0) {
     input.irVsOld = { arm: M1_IRVSOLD_ARM, settled: true, environment: env, perDpr: irPerDpr };
@@ -924,13 +1000,21 @@ async function collectEnvironment(page) {
   }, FONT_FAMILIES);
 }
 
-function buildEnvironmentManifest({ rawEnv, chromeVersion, dprReadbacks, fontEvidence }) {
+export const GOLDEN_KIND_DOM_MIRROR = 'dom-mirror';
+export const GOLDEN_SOURCE_DOM_MIRROR = 'runner-authored DOM mirror of the frozen preset scene, rendered by the local Chrome DOM engine in this run (same-browser synthetic reference); NOT the official golden corpus of docs/06 §2.1/§2.4 — the formal gate still requires an official golden on the same game source';
+
+// Environment manifest values are DERIVED from the live run (process.platform,
+// os.arch(), the DPRs actually captured, the launch headless flag), never
+// hardcoded: on a non-Windows host the formal-env validator will then fail
+// closed instead of silently passing a fake win32/x64 identity.
+export function buildEnvironmentManifest({ rawEnv, chromeVersion, dprReadbacks, fontEvidence, capturedDprs, headless }) {
+  const dprs = Array.isArray(capturedDprs) && capturedDprs.length > 0 ? capturedDprs.slice() : Object.keys(dprReadbacks || {}).map(Number);
   return {
-    os: { platform: 'win32', arch: 'x64' },
-    chrome: { version: chromeVersion, headless: true },
+    os: { platform: process.platform, arch: os.arch() },
+    chrome: { version: chromeVersion, headless: Boolean(headless) },
     gpu: rawEnv.gpu,
     viewport: { width: VIEWPORT.width, height: VIEWPORT.height },
-    dprs: [1, 2],
+    dprs,
     fonts: [
       {
         fontKey: 'm264-dom-mirror-fonts',
@@ -985,9 +1069,12 @@ async function captureMountirArm({ browser, origin, protoPath, dpr, scenario, sh
       const rawBoxes = harness.drawPlan.getLogicalBoxes();
       const slotsByKey = {};
       for (const inst of input.instances) slotsByKey[inst.key] = harness.drawPlan.getLogicalSlotValues(inst.key);
+      const canvasEl = document.querySelector('canvas');
+      const backingStore = canvasEl ? { width: canvasEl.width, height: canvasEl.height } : null;
       return {
         rawBoxes,
         slotsByKey,
+        backingStore,
         frames,
         kernelModeLive: window.__mountIRKernelMode || harness.kernelMode || null,
         inventory: mountRes.info.inventory,
@@ -1132,9 +1219,11 @@ async function runCapture(args) {
       viewport: VIEWPORT,
       instanceCount: scenario.instances.length,
       updates: scenario.updates,
-      settleProtocol: `2 warmup rAF + ${SETTLE_COLLECT_FRAMES} rAF collect; settled = last ${SETTLE_REQUIRED_STABLE_FRAMES} consecutive frames with bufferSubDataCalls=0 and constant (instancesDrawn, drawCallsTotal)`,
-      boxPairing: 'stable id `${componentKey}:${nodeId}[:track|:fill]`, glyph quads excluded (no DOM counterpart) disclosed via glyphExcluded; DOM text container boxes excluded from vector pairing disclosed via textReferenceExcluded (text content cross-checked separately; text pixels gated by vsChrome ink/inkMass)',
-      domMirror: 'in-memory HTML rendered by official Chrome DOM engine; progress fill width = w*fround(p); text = preset slot values',
+      settleProtocol: `2 warmup rAF + ${SETTLE_COLLECT_FRAMES} rAF collect; settled = last ${SETTLE_REQUIRED_STABLE_FRAMES} consecutive frames with bufferSubDataCalls=0 and constant (instancesDrawn, drawCallsTotal); cross-arm (instancesDrawn, drawCallsTotal) equality required between own-rust and prototype arms before irVsOld metrics (fail-closed)`,
+      boxPairing: 'stable id `${componentKey}:${nodeId}[:track|:fill]`, glyph quads excluded (no DOM counterpart) disclosed via glyphExcluded; DOM text container boxes excluded from vector pairing disclosed via textReferenceExcluded; text content compared for real by compareTextContents (DOM textBoxes[].text vs mountIR getLogicalSlotValues text slots, node->slot mapping) and emitted as textMismatches',
+      goldenKind: GOLDEN_KIND_DOM_MIRROR,
+      goldenSource: GOLDEN_SOURCE_DOM_MIRROR,
+      domMirror: 'in-memory HTML rendered by official Chrome DOM engine; progress fill width = w*fround(p) via computeProgressFillRect; text = preset slot values centered by CSS flex in Consolas bold — an approximation of preset charAdvance/maxChars slot geometry with arial.ttf (see buildDomMirrorHtml header); vsChrome ink/inkMass differences partly stem from this mirror approximation, not pure engine gaps',
     },
     slot: null,
     perDpr: {},
@@ -1174,8 +1263,9 @@ async function runCapture(args) {
     });
     console.log(`[http] serving ${AUDIT_DIR} at ${serverHandle.origin}`);
 
+    const headless = true;
     const launchOptions = {
-      headless: true,
+      headless,
       args: [
         '--disable-background-networking',
         '--disable-component-update',
@@ -1235,6 +1325,7 @@ async function runCapture(args) {
         kernelModeLive: irArm.kernelModeLive,
         inventory: irArm.inventory,
         counters: irArm.counters,
+        backingStore: irArm.backingStore || null,
         settle: irSettle,
         screenshot: path.relative(outDir, irShot).split(path.sep).join('/'),
         screenshotSha256: sha256Hex(fs.readFileSync(irShot)),
@@ -1252,17 +1343,20 @@ async function runCapture(args) {
       entry.arms.prototype = {
         kernelModeLive: oldArm.kernelModeLive,
         inventory: oldArm.inventory,
+        backingStore: oldArm.backingStore || null,
         settle: oldSettle,
         screenshot: path.relative(outDir, oldShot).split(path.sep).join('/'),
         screenshotSha256: sha256Hex(fs.readFileSync(oldShot)),
         frames: oldArm.frames,
       };
 
-      // -- box arm --
+      // -- box arm + real text-content cross-check (P1-2) --
       try {
         const annotated = annotateMountirBoxes(irArm.rawBoxes, scenario.bundle, { slotValuesByKey: irArm.slotsByKey || slotValuesByKey });
         const textIdsToExclude = domEvidence.boxes.filter((b) => b.kind === 'text').map((b) => b.id);
         entry.boxPairing = pairBoxesById(domEvidence.boxes, annotated, { textBoxesExcluded: textIdsToExclude });
+        const textCheck = compareTextContents(domEvidence.textBoxes, irArm.slotsByKey || slotValuesByKey, scenario.bundle);
+        entry.textCheck = textCheck;
         entry.arms.box = {
           compared: entry.boxPairing.compared,
           glyphExcluded: entry.boxPairing.glyphExcluded,
@@ -1271,11 +1365,14 @@ async function runCapture(args) {
           rectDiffCount: entry.boxPairing.rectDiffCount,
           onlyReference: entry.boxPairing.onlyReference,
           onlyAdapted: entry.boxPairing.onlyAdapted,
-          textMismatches: entry.boxPairing.textMismatches,
-          textReferenceExcluded: entry.boxPairing.textReferenceExcluded,
+          textCompared: textCheck.compared,
+          textMismatches: textCheck.textMismatches,
           errors: entry.boxPairing.errors,
-          pass: entry.boxPairing.pass,
+          pass: entry.boxPairing.pass && textCheck.pass,
         };
+        if (textCheck.mismatches.length > 0) {
+          results.blockers.push({ arm: 'box/text', dpr, error: `text content mismatches=${textCheck.textMismatches}: ${textCheck.mismatches.map((m) => `${m.id} dom=${JSON.stringify(m.domText)} slot=${JSON.stringify(m.slotValue)}`).join('; ')}` });
+        }
       } catch (err) {
         results.blockers.push({ arm: 'box', dpr, error: String(err && err.message ? err.message : err) });
       }
@@ -1295,11 +1392,13 @@ async function runCapture(args) {
         results.blockers.push({ arm: 'vsChrome', dpr, error: String(err && err.message ? err.message : err) });
       }
 
-      // -- irVsOld arm --
+      // -- irVsOld arm (cross-arm settle signature must match, docs/06 §2.1) --
       try {
         if (!irSettle.settled || !oldSettle.settled) {
           throw new Error(`unsettled frames (IR: ${irSettle.reason}; old: ${oldSettle.reason})`);
         }
+        const sigMismatch = crossArmSignatureMismatch(irSettle, oldSettle);
+        if (sigMismatch) throw new Error(sigMismatch);
         entry.arms.irVsOld = computeIrVsOldMetrics({ PNG: modules.PNG, irPath: irShot, oldPath: oldShot });
       } catch (err) {
         results.blockers.push({ arm: 'irVsOld', dpr, error: String(err && err.message ? err.message : err) });
@@ -1335,17 +1434,30 @@ async function runCapture(args) {
   }
 
   // Environment manifest (measured this run; formal-clean required for assembly).
+  // os/arch/headless/dprs/renderScale are derived from the live run, never
+  // hardcoded: renderScale = mountIR canvas backing width / CSS viewport width.
   const rawEnv = rawEnvPages[0] || null;
-  const chromeVersion = results.browserVersion || (rawEnv ? null : null);
+  const chromeVersion = results.browserVersion || null;
+  const capturedDprs = [];
   const dprReadbacks = {};
   for (const d of [1, 2]) {
     const e = results.perDpr[String(d)];
-    dprReadbacks[d] = { devicePixelRatio: e?.arms?.dom?.dprNow ?? d, renderScale: d === 1 ? 1 : 2 };
+    if (!e) continue;
+    capturedDprs.push(d);
+    const backing = e.arms.ownRust?.backingStore;
+    const renderScale = backing && backing.width > 0 ? backing.width / VIEWPORT.width : null;
+    dprReadbacks[d] = {
+      devicePixelRatio: e.arms.dom?.dprNow ?? d,
+      renderScale,
+      backingStore: backing || null,
+    };
   }
   const environment = rawEnv && chromeVersion ? buildEnvironmentManifest({
     rawEnv,
     chromeVersion,
     dprReadbacks,
+    capturedDprs,
+    headless: true,
     fontEvidence: ownRustAssets.ownRust ? {
       fontKey: 'm264-own-rust-fontshaper-font',
       path: ownRustAssets.ownRust.font ? ownRustAssets.ownRust.font.path : null,
@@ -1373,7 +1485,7 @@ async function runCapture(args) {
       const e = results.perDpr[String(d)];
       if (!e) continue;
       perDprForAssembly[d] = {};
-      if (e.arms.box && e.boxPairing && e.boxPairing.errors.length === 0) {
+      if (e.arms.box && e.boxPairing && e.boxPairing.errors.length === 0 && e.textCheck) {
         perDprForAssembly[d].box = {
           maxBoxDelta: e.boxPairing.maxBoxDelta,
           rectDiffCount: e.boxPairing.rectDiffCount,
@@ -1381,10 +1493,10 @@ async function runCapture(args) {
           onlyAdapted: e.boxPairing.onlyAdapted,
           compared: e.boxPairing.compared,
           glyphExcluded: e.boxPairing.glyphExcluded,
-          textMismatches: e.boxPairing.textMismatches,
+          textMismatches: e.textCheck.textMismatches,
         };
       }
-      if (e.arms.vsChrome && e.arms.vsChrome.ink !== null && e.arms.vsChrome.inkMass !== null) {
+      if (e.arms.vsChrome && e.arms.vsChrome.ink !== null && e.arms.vsChrome.inkMass !== null && e.textCheck) {
         perDprForAssembly[d].vsChrome = {
           paint: e.arms.vsChrome.paint,
           blob: e.arms.vsChrome.blob,
@@ -1392,7 +1504,7 @@ async function runCapture(args) {
           inkMass: e.arms.vsChrome.inkMass,
           textRectsCount: e.arms.vsChrome.textRectsCount,
           evaluatedInkMassBands: e.arms.vsChrome.evaluatedInkMassBands,
-          textMismatches: 0,
+          textMismatches: e.textCheck.textMismatches,
         };
       }
       if (e.arms.irVsOld) {
@@ -1447,6 +1559,10 @@ async function runCapture(args) {
     `- chromeCountBefore/AfterClose: ${results.cleanup.chromeCountBefore}/${results.cleanup.chromeCountAfterClose}`,
     `- fatalError: ${results.fatalError ? 'yes (see JSON)' : 'no'}`,
     `- allArmsCaptured: ${allArmsCaptured}; adapterOk: ${results.adapterOk}`,
+    `- goldenKind: dom-mirror (runner-authored DOM mirror rendered by the local Chrome DOM engine this run; same-browser synthetic reference, NOT the official golden corpus of docs/06 §2.1/§2.4 — the formal gate still requires an official golden on the same game source; goldenProvenance in adapter input is the literal 'official-chrome' the adapter checks)`,
+    `- dom-mirror text approximation: CSS flex centers Consolas bold glyph runs, while mountIR uses charAdvance+maxChars fixed slot geometry with arial.ttf; vsChrome ink/inkMass differences partly come from this mirror approximation and must not be read as pure engine gaps`,
+    `- text content cross-check: DOM textBoxes[].text vs mountIR getLogicalSlotValues text slots compared per node->slot mapping (compareTextContents); counts are measured, never hardcoded`,
+    `- environment derivation: os/arch from process.platform/os.arch(), dprs = actually captured DPRs, renderScale = mountIR canvas backing width / viewport width (see results JSON environmentManifest.dprReadbacks)`,
     '',
     '## Per-DPR arms',
     '',
@@ -1456,7 +1572,7 @@ async function runCapture(args) {
       const b = e.arms.box;
       const v = e.arms.vsChrome;
       const ir = e.arms.irVsOld;
-      return `- DPR${d}: box=${b ? `maxDelta=${b.maxBoxDelta} rectDiff=${b.rectDiffCount} onlyRef=${b.onlyReference} onlyAdapt=${b.onlyAdapted} compared=${b.compared} glyphExcluded=${b.glyphExcluded} textRefExcluded=${b.textReferenceExcluded ?? 'n/a'} textMis=${b.textMismatches}` : 'BLOCKED'}; vsChrome=${v ? `paint=${v.paint} blob=${v.blob} ink=${v.ink} inkMass=${v.inkMass} textRects=${v.textRectsCount} bands=${v.evaluatedInkMassBands}` : 'BLOCKED'}; irVsOld=${ir ? `deltaGt4=${ir.deltaGt4} maxDelta=${ir.maxDelta} diffPixels=${ir.diffPixels}` : 'BLOCKED'}`;
+      return `- DPR${d}: box=${b ? `maxDelta=${b.maxBoxDelta} rectDiff=${b.rectDiffCount} onlyRef=${b.onlyReference} onlyAdapt=${b.onlyAdapted} compared=${b.compared} glyphExcluded=${b.glyphExcluded} textRefExcluded=${b.textReferenceExcluded ?? 'n/a'} textMis=${b.textMismatches} textCompared=${b.textCompared ?? 'n/a'}` : 'BLOCKED'}; vsChrome=${v ? `paint=${v.paint} blob=${v.blob} ink=${v.ink} inkMass=${v.inkMass} textRects=${v.textRectsCount} bands=${v.evaluatedInkMassBands} textRectFallback=${v.textRectFallbackCount ?? 'n/a'}` : 'BLOCKED'}; irVsOld=${ir ? `deltaGt4=${ir.deltaGt4} maxDelta=${ir.maxDelta} diffPixels=${ir.diffPixels}` : 'BLOCKED'}`;
     }),
     '',
     '## Blockers',

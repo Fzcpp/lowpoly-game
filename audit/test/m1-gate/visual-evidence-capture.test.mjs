@@ -11,10 +11,14 @@ import {
   buildDomMirrorHtml,
   pairBoxesById,
   annotateMountirBoxes,
+  compareTextContents,
   evaluateSettled,
+  crossArmSignatureMismatch,
   computeVsChromeMetrics,
   computeIrVsOldMetrics,
   assembleVisualEvidence,
+  buildEnvironmentManifest,
+  GOLDEN_KIND_DOM_MIRROR,
   parseCaptureArgs,
   resolveCaptureOutDir,
 } from '../../tools/m1/visual-evidence-capture.mjs';
@@ -125,7 +129,9 @@ test('capture: pairBoxesById pairs strictly by id, flags both-sided orphans, exc
   assert.equal(res.glyphExcluded, 1);
   assert.ok(Math.abs(res.maxBoxDelta - 0.4) < 1e-9, `max=${res.maxBoxDelta}`);
   assert.equal(res.rectDiffCount, 0);
-  assert.equal(res.textMismatches, 0);
+  // pairBoxesById does not compare text (real mountIR text is glyph quads);
+  // compareTextContents owns the text check with a separate test below.
+  assert.equal(res.textCompared, undefined);
   assert.equal(res.pass, false, 'orphans on either side must fail the pass verdict');
 
   const clean = pairBoxesById(
@@ -134,13 +140,57 @@ test('capture: pairBoxesById pairs strictly by id, flags both-sided orphans, exc
   );
   assert.equal(clean.pass, true);
   assert.equal(clean.maxBoxDelta, 0.3);
+});
 
-  const textBad = pairBoxesById(
-    [{ id: 't', kind: 'text', rect: [0, 0, 10, 10], text: '2:00' }],
-    [{ id: 't', kind: 'text', rect: [0, 0, 10, 10], glyphIndex: null, text: '1:45' }],
+test('capture: compareTextContents compares DOM text vs mountIR text slots for real (node->slot mapping)', () => {
+  const s = buildFrozenScenario();
+  const eff = effectiveSlotValues(s.bundle, s.instances, s.updates);
+  // Real getLogicalSlotValues also carries template-compiler defaults
+  // (text slot initialValue = node.text when no instance/update override);
+  // mirror that here for slots the pure-Node effective values leave unset.
+  const vals = { ...eff, shell: { ...eff.shell, capacity: '8/8' } };
+  const domTextBoxes = [
+    { id: 'hud:timerText:text', text: vals.hud.timer },
+    { id: 'hud:elixirNum:text', text: vals.hud.elixirValue },
+    { id: 'card-2:levelText:text', text: vals['card-2'].level },
+    { id: 'shell:capacityText:text', text: vals.shell.capacity },
+  ];
+  const ok = compareTextContents(domTextBoxes, vals, s.bundle);
+  assert.equal(ok.compared, 4);
+  assert.equal(ok.textMismatches, 0, JSON.stringify(ok.mismatches));
+  assert.equal(ok.pass, true);
+  // A wrong DOM string must be caught (not silently counted as pass).
+  const bad = compareTextContents(
+    [{ id: 'hud:timerText:text', text: '2:00' }],
+    vals,
+    s.bundle,
   );
-  assert.equal(textBad.textMismatches, 1);
-  assert.equal(textBad.pass, false);
+  assert.equal(bad.textMismatches, 1);
+  assert.equal(bad.pass, false);
+  assert.equal(bad.mismatches[0].slotName, 'timer');
+  assert.equal(bad.mismatches[0].slotValue, '1:45');
+  // Missing slot value fails closed as a mismatch, never skipped.
+  const missing = compareTextContents(domTextBoxes, {}, s.bundle);
+  assert.equal(missing.textMismatches, 4);
+  assert.equal(missing.pass, false);
+  assert.throws(() => compareTextContents(domTextBoxes, vals, { templates: [{ name: 'x', nodes: [{ id: 'timerText', kind: 'text' }] }] }), /no text slot/);
+});
+
+test('capture: annotateMountirBoxes real output carries no kind:text boxes (text check lives in compareTextContents)', () => {
+  const s = buildFrozenScenario();
+  const vals = effectiveSlotValues(s.bundle, s.instances, s.updates);
+  const cardNodes = s.bundle.templates.find((t) => t.name === 'cardTile').nodes;
+  const raw = [];
+  let poolSlot = 0;
+  for (const node of cardNodes) {
+    const push = (glyphIndex) => { raw.push({ componentKey: 'card-9', templateName: 'cardTile', poolSlot: poolSlot, glyphIndex, rect: [0, 0, 1, 1] }); poolSlot += 1; };
+    if (node.kind === 'progress') { push(null); push(null); }
+    else if (node.kind === 'text') { for (let i = 0; i < node.maxChars; i += 1) push(-1); }
+    else push(null);
+  }
+  const annotated = annotateMountirBoxes(raw, s.bundle, { slotValuesByKey: vals });
+  assert.ok(!annotated.some((b) => b.kind === 'text'), 'text nodes expand to glyph quads only');
+  assert.ok(annotated.filter((b) => b.kind === 'glyph').length === 4);
 });
 
 test('capture: pairBoxesById refuses tolerance loosening and duplicate ids (anti-fake)', () => {
@@ -206,6 +256,20 @@ test('capture: evaluateSettled requires consecutive zero-upload stable frames', 
   assert.equal(evaluateSettled(null).settled, false);
 });
 
+test('capture: crossArmSignatureMismatch enforces (instancesDrawn, drawCallsTotal) equality', () => {
+  const settle = (inst, draws) => evaluateSettled([
+    { instancesDrawn: inst, drawCallsTotal: draws, bufferSubDataCalls: 1 },
+    { instancesDrawn: inst, drawCallsTotal: draws, bufferSubDataCalls: 0 },
+    { instancesDrawn: inst, drawCallsTotal: draws, bufferSubDataCalls: 0 },
+    { instancesDrawn: inst, drawCallsTotal: draws, bufferSubDataCalls: 0 },
+    { instancesDrawn: inst, drawCallsTotal: draws, bufferSubDataCalls: 0 },
+  ]);
+  assert.equal(crossArmSignatureMismatch(settle(333, 3), settle(333, 3)), null);
+  assert.match(crossArmSignatureMismatch(settle(333, 3), settle(334, 3)), /cross-arm signature mismatch/);
+  assert.match(crossArmSignatureMismatch(settle(333, 3), settle(333, 4)), /cross-arm signature mismatch/);
+  assert.match(crossArmSignatureMismatch(null, settle(333, 3)), /signature missing/);
+});
+
 // --------------------------------------------------------------- pixel metrics (synthetic PNGs)
 
 function makePng(PngClass, width, height, fill, pixelFn) {
@@ -220,9 +284,9 @@ function makePng(PngClass, width, height, fill, pixelFn) {
   return png;
 }
 
-test('capture: computeIrVsOldMetrics reports delta>4/maxDelta honestly (identical vs perturbed)', async () => {
+test('capture: computeIrVsOldMetrics reports delta>4/maxDelta honestly (identical vs perturbed)', async (t) => {
   const deps = await loadTestDeps();
-  if (!deps) return; // pngjs unavailable in this env; browser run covers it.
+  if (!deps) { t.skip('pngjs/pixelmatch unavailable in this env (clean clone without typora-wt-audit); browser run covers the wiring'); return; }
   const pngjsMod = deps.PNG;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm264-test-'));
   try {
@@ -248,9 +312,9 @@ test('capture: computeIrVsOldMetrics reports delta>4/maxDelta honestly (identica
   }
 });
 
-test('capture: computeVsChromeMetrics requires DOM text evidence; identical images give paint=0/ink=0', async () => {
+test('capture: computeVsChromeMetrics requires DOM text evidence; identical images give paint=0/ink=0', async (t) => {
   const deps = await loadTestDeps();
-  if (!deps) return; // deps unavailable in this env; browser run covers the wiring.
+  if (!deps) { t.skip('pngjs/pixelmatch unavailable in this env (clean clone without typora-wt-audit); browser run covers the wiring'); return; }
   const { PNG, pixelmatch } = deps;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm264-test-'));
   try {
@@ -274,6 +338,8 @@ test('capture: computeVsChromeMetrics requires DOM text evidence; identical imag
     assert.equal(res.blob, 0);
     assert.equal(res.ink, 0);
     assert.equal(res.textRectsCount, 1);
+    // No tight textRect in fixture -> container fallback must be disclosed.
+    assert.equal(res.textRectFallbackCount, 1);
     assert.ok(res.evaluatedInkMassBands >= 1, `bands=${res.evaluatedInkMassBands}`);
     assert.ok(res.inkMass >= 0 && res.inkMass <= 0.15, `inkMass=${res.inkMass}`);
     // Missing DOM evidence must fail closed (no fabricated ink).
@@ -282,6 +348,49 @@ test('capture: computeVsChromeMetrics requires DOM text evidence; identical imag
     const small = path.join(tmp, 'small.png');
     fs.writeFileSync(small, PNG.sync.write(makePng(PNG, 10, 10, [0, 0, 0])));
     assert.throws(() => computeVsChromeMetrics({ PNG, pixelmatch, candidatePath: small, goldenPath, domEvidence, dpr: 1 }), /dimension mismatch/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('capture: computeVsChromeMetrics tight textRect does not mask ring/pill difference behind text container (P1-1)', async (t) => {
+  const deps = await loadTestDeps();
+  if (!deps) { t.skip('pngjs/pixelmatch unavailable in this env (clean clone without typora-wt-audit); browser run covers the wiring'); return; }
+  const { PNG, pixelmatch } = deps;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm264-test-'));
+  try {
+    const goldenPath = path.join(tmp, 'golden.png');
+    const candPath = path.join(tmp, 'cand.png');
+    // Pill container [20,20,100,20]; tight glyph rect is the inner [50,26,40,10].
+    // Candidate differs ONLY outside the tight rect but inside the container
+    // (ring band x=20..30). Container-box whitening would hide it (paint=0);
+    // tight-rect whitening must surface it (paint>0).
+    const goldenDraw = () => [13, 21, 38];
+    const candDraw = (x, y) => (x >= 20 && x < 30 && y >= 20 && y < 40 ? [240, 240, 240] : [13, 21, 38]);
+    fs.writeFileSync(goldenPath, PNG.sync.write(makePng(PNG, 390, 844, null, goldenDraw)));
+    fs.writeFileSync(candPath, PNG.sync.write(makePng(PNG, 390, 844, null, candDraw)));
+    const tightEvidence = {
+      textBoxes: [{
+        id: 'hud:timerText:text', x: 20, y: 20, width: 100, height: 20,
+        text: '1:45', fontSizeCss: 24, baselineCss: 36, textWidthCss: 40,
+        textRect: [50, 26, 40, 10],
+      }],
+    };
+    const tight = computeVsChromeMetrics({ PNG, pixelmatch, candidatePath: candPath, goldenPath, domEvidence: tightEvidence, dpr: 1 });
+    assert.equal(tight.textRectFallbackCount, 0);
+    assert.ok(tight.paint > 0, `tight textRect must not mask pill-band difference, paint=${tight.paint}`);
+    assert.ok(tight.blob > 0, `blob=${tight.blob}`);
+    // Same images with the (old, masking) container evidence must hide it,
+    // proving the difference really sits in the container-minus-glyph band.
+    const containerEvidence = {
+      textBoxes: [{
+        id: 'hud:timerText:text', x: 20, y: 20, width: 100, height: 20,
+        text: '1:45', fontSizeCss: 24, baselineCss: 36, textWidthCss: 100,
+      }],
+    };
+    const masked = computeVsChromeMetrics({ PNG, pixelmatch, candidatePath: candPath, goldenPath, domEvidence: containerEvidence, dpr: 1 });
+    assert.equal(masked.textRectFallbackCount, 1);
+    assert.equal(masked.paint, 0, 'container-box fallback is expected to mask (disclosed path)');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -309,6 +418,10 @@ test('capture: assembleVisualEvidence feeds normalizeVisualEvidence (happy path)
   assert.equal(res.measurements.box.maxBoxDelta, 0.2);
   assert.equal(res.measurements.vsChrome.inkMass, 0.08);
   assert.equal(res.measurements.irVsOld.deltaGt4, 0);
+  // DOM-mirror disclosure rides along on the assembled vsChrome arm.
+  assert.equal(input.vsChrome.goldenKind, GOLDEN_KIND_DOM_MIRROR);
+  assert.match(input.vsChrome.goldenSource, /dom mirror/i);
+  assert.match(input.vsChrome.goldenSource, /NOT the official golden corpus/);
 
   // Blocked arm (e.g. irVsOld unsettled at DPR2) is omitted; adapter fails closed
   // with missing-dpr instead of consuming a fabricated zero.
@@ -320,6 +433,29 @@ test('capture: assembleVisualEvidence feeds normalizeVisualEvidence (happy path)
 
   // Non-formal environment (Linux reference) must refuse assembly entirely.
   assert.throws(() => assembleVisualEvidence({ environment: makeLinuxReferenceEnvManifest(), perDpr }), /formal-clean/);
+});
+
+test('capture: buildEnvironmentManifest derives os/arch/dprs from the live run (never hardcoded)', () => {
+  const manifest = buildEnvironmentManifest({
+    rawEnv: {
+      gpu: { unmaskedRenderer: 'ANGLE (AMD, D3D11)' },
+      wantedFamilies: ['Consolas'],
+      loadedFamilies: ['Consolas'],
+      canvasAdvanceFingerprint: { probe: 'p', advance: 1 },
+      webgl2: true,
+      ua: 'ua',
+      platform: 'Win32',
+    },
+    chromeVersion: '159.0.8154.113',
+    dprReadbacks: { 1: { devicePixelRatio: 1, renderScale: 1, backingStore: { width: 390, height: 844 } } },
+    capturedDprs: [1],
+    headless: true,
+    fontEvidence: null,
+  });
+  assert.equal(manifest.os.platform, process.platform);
+  assert.equal(manifest.os.arch, os.arch());
+  assert.deepEqual(manifest.dprs, [1]);
+  assert.equal(manifest.chrome.headless, true);
 });
 
 // --------------------------------------------------------------- CLI / out-dir guards
