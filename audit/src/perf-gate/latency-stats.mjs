@@ -102,7 +102,7 @@ export function summarizeSamples(values, options = {}) {
   for (let i = 0; i < values.length; i += 1) {
     if (hasLoadPcts) {
       const load = opts.loadPcts[i];
-      if (!isFiniteNumber(load)) {
+      if (!isFiniteNumber(load) || load < 0) {
         invalidLoadExcludedCount += 1;
         continue;
       }
