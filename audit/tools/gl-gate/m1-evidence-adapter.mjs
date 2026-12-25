@@ -41,7 +41,11 @@
 //     "mean-and-median <= threshold" criterion. Missing/invalid scenarios are null (never 0).
 //   disclosure.glCounting: { source, threeExcluded, method }  (schema-aligned; threeExcluded is
 //     only true when the caller literally attests counting.threeExcluded === true).
+//   glDrawDetails: per-scenario mean/median/max/frames plus uiInstancesDrawnTotal
+//     ({ count, mean, median, max, sum } of UI-scope instances, disclosed alongside glDraw).
 //   lossless: { gateStatus, pass, aggregate, scenarios }
+//     Conflicted tiers (duplicate aliases) and missing tiers expose null per-scenario gates,
+//     never a passing gate from whichever alias happened to arrive first.
 //   overhead: { gateStatus, pass, worstScenario, scenarios, reasonCodes, targets, rule }
 //   plus glGate (evaluateGlGates result), baseline (evaluateBaselineGlGate result), reasonCodes.
 //
@@ -369,7 +373,7 @@ function buildAggregateLosslessGate(entries) {
       continue;
     }
     const gate = entry.losslessGate;
-    scenarios[reportKey] = gate || null;
+    scenarios[reportKey] = entry.conflict ? null : (gate || null);
     if (entry.conflict || !isStrictLosslessGatePass(gate)) {
       allStrictPass = false;
       if (entry.conflict || !gate || gate.gateStatus === 'invalid') anyInvalid = true;
@@ -543,6 +547,18 @@ function buildOverheadAggregate(entries, worstKey) {
   };
 }
 
+function summarizeUiInstances(stats) {
+  if (!isPlainObject(stats)) return null;
+  const out = {};
+  const keys = ['count', 'mean', 'median', 'max', 'sum'];
+  for (const key of keys) {
+    out[key] = isFiniteNumber(stats[key]) ? stats[key] : null;
+  }
+  if (!isNonNegativeInt(out.count)) out.count = 0;
+  if (!isFiniteNumber(out.sum)) out.sum = 0;
+  return out;
+}
+
 function emptyGlDrawDetail(reportKey, evaluatorKey, threshold, reasonCodes) {
   return {
     scenario: reportKey,
@@ -563,6 +579,7 @@ function emptyGlDrawDetail(reportKey, evaluatorKey, threshold, reasonCodes) {
     uiFrameCount: 0,
     samplingWindow: null,
     invalidFrameCount: 0,
+    uiInstancesDrawnTotal: null,
     reasonCodes,
   };
 }
@@ -758,6 +775,7 @@ function adaptM1GlEvidenceUnchecked(input) {
       uiFrameCount,
       samplingWindow: sr && sr.samplingWindow ? sr.samplingWindow : null,
       invalidFrameCount: sr && isNonNegativeInt(sr.invalidFrameCount) ? sr.invalidFrameCount : 0,
+      uiInstancesDrawnTotal: summarizeUiInstances(sr && sr.uiInstancesDrawnTotal),
       reasonCodes: sr && Array.isArray(sr.reasonCodes) ? sr.reasonCodes.slice() : ['scenario-missing-or-invalid'],
     };
   }
@@ -834,7 +852,9 @@ function adaptM1GlEvidenceUnchecked(input) {
   const overheadScenarios = {};
   for (const { reportKey } of M1_GL_SCENARIO_CONTRACT) {
     const entry = entries[reportKey];
-    losslessScenarios[reportKey] = entry.present ? (entry.losslessGate || null) : null;
+    losslessScenarios[reportKey] = entry.present
+      ? (entry.conflict ? null : (entry.losslessGate || null))
+      : null;
     overheadScenarios[reportKey] = entry.present ? (entry.overheadGate || null) : null;
   }
 

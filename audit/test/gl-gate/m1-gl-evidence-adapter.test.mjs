@@ -264,6 +264,11 @@ test('M239 positive: four-scenario evidence maps to {glDraw.*, disclosure.glCoun
     assert.equal(detail.mean, 5);
     assert.equal(detail.median, 5);
     assert.equal(detail.max, 5);
+    assert.equal(detail.uiInstancesDrawnTotal.count, 1);
+    assert.equal(detail.uiInstancesDrawnTotal.mean, 20);
+    assert.equal(detail.uiInstancesDrawnTotal.median, 20);
+    assert.equal(detail.uiInstancesDrawnTotal.max, 20);
+    assert.equal(detail.uiInstancesDrawnTotal.sum, 20);
     assert.equal(detail.threshold, GL_GATE_THRESHOLDS[M1_GL_SCENARIO_TO_EVALUATOR[key]]);
     assert.equal(detail.gateStatus, 'pass');
     assert.equal(detail.framesValid, true);
@@ -576,6 +581,16 @@ test('M239 aliases: evaluator canonical names accepted; duplicate aliases and un
   assert.equal(r2.gateStatus, 'invalid');
   assert.equal(r2.glDraw.battleTwoBackdrops, null);
   assert.ok(r2.reasonCodes.includes('duplicate-scenario-alias-conflict:battleTwoBackdrops'));
+  // A conflicted tier must not expose a passing per-scenario lossless gate (fail-closed across fragments).
+  const conflictedLossless = r2.lossless.scenarios.battleTwoBackdrops;
+  assert.equal(conflictedLossless === null || conflictedLossless.gateStatus === 'invalid', true,
+    'conflicted tier must not expose a passing lossless gate: ' + JSON.stringify(conflictedLossless));
+  assert.equal(r2.lossless.scenarios.battleTwoBackdrops, null);
+  assert.equal(r2.lossless.aggregate.scenarios.battleTwoBackdrops, null);
+  assert.equal(r2.lossless.aggregate.gateStatus, 'invalid');
+  assert.equal(r2.lossless.aggregate.pass, false);
+  // Non-conflicted tiers keep their per-scenario gates.
+  assert.equal(r2.lossless.scenarios.battleNoBackdrop.gateStatus, 'pass');
 
   const unknown = goodEvidence();
   unknown.scenarios.battleThreeBackdrops = goodScenario({ uiDraws: 5 });
