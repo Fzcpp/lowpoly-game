@@ -411,3 +411,136 @@ test('M154-R2 P2-1 forged configs with out-of-domain slot field values must not 
   const clone = deepFreezeConfig(JSON.parse(JSON.stringify(genuine)));
   assert.equal(resolveComponentOptIn(clone, 'boxhead', 'w').engaged, true);
 });
+
+test('M154-R3 P2-1 forged fallback parity: min/max domain, target domain, string trim semantics, map plain-object', () => {
+  const badSlots = [
+    // min/max must mirror assertPositiveFinite(allowZero=true).
+    { name: 's', type: 'text', min: -1 },
+    { name: 's', type: 'text', min: Infinity },
+    { name: 's', type: 'text', min: NaN },
+    { name: 's', type: 'text', min: 'a' },
+    { name: 's', type: 'text', min: null },
+    { name: 's', type: 'text', max: -1 },
+    { name: 's', type: 'text', max: 'x' },
+    // target must be 'host' | 'root' or a non-empty trimmed string.
+    { name: 's', type: 'text', target: 42 },
+    { name: 's', type: 'text', target: '' },
+    { name: 's', type: 'text', target: ' ' },
+    { name: 's', type: 'text', target: ' host' },
+    { name: 's', type: 'text', target: null },
+    // Trim semantics: pure-whitespace and edge-padded strings are rejected too.
+    { name: ' ', type: 'text' },
+    { name: ' s', type: 'text' },
+    { name: 's', type: 'text', attrName: ' ' },
+    { name: 's', type: 'text', attrName: ' x' },
+    { name: 's', type: 'text', property: 'x ' },
+    { name: 's', type: 'text', prop: ' ' },
+    { name: 's', type: 'text', selector: ' x' },
+  ];
+  for (const slot of badSlots) {
+    const forged = deepFreezeConfig({
+      version: 1, enabled: true, enabledGames: ['boxhead'],
+      components: { w: { templateId: 't', mode: 'ir', slots: [slot] } },
+    });
+    const res = resolveComponentOptIn(forged, 'boxhead', 'w');
+    assert.equal(res.enabled, false, `forged slot must not resolve enabled: ${JSON.stringify(slot)}`);
+    assert.equal(res.engaged, false);
+    assert.equal(res.mode, 'off');
+    assert.equal(res.reason, 'invalid-config');
+    assert.equal(isOptInEnabledForGame(forged, 'boxhead'), false);
+    assert.throws(() => validateOptInConfig({
+      enabled: true, enabledGames: ['boxhead'],
+      components: { w: { templateId: 't', mode: 'ir', slots: [slot] } },
+    }));
+  }
+
+  // stateMap/valueMap must be plain objects (class instances are rejected even with valid values).
+  class FakeMap { constructor() { this.on = 1; } }
+  for (const slot of [
+    { name: 's', type: 'state', stateMap: new FakeMap() },
+    { name: 's', type: 'state', valueMap: new FakeMap() },
+  ]) {
+    const forged = deepFreezeConfig({
+      version: 1, enabled: true, enabledGames: ['boxhead'],
+      components: { w: { templateId: 't', mode: 'ir', slots: [slot] } },
+    });
+    const res = resolveComponentOptIn(forged, 'boxhead', 'w');
+    assert.equal(res.enabled, false, `class-instance map must not engage: ${slot.stateMap ? 'stateMap' : 'valueMap'}`);
+    assert.equal(res.reason, 'invalid-config');
+    assert.throws(() => validateOptInConfig({
+      enabled: true, enabledGames: ['boxhead'],
+      components: { w: { templateId: 't', mode: 'ir', slots: [slot] } },
+    }));
+  }
+
+  // Entry-level parity: templateId / fragmentSlotName trim semantics, knownTemplates shape.
+  const badEntries = [
+    { templateId: ' ' },
+    { templateId: ' t' },
+    { fragmentSlotName: ' ' },
+    { fragmentSlotName: ' x' },
+    { knownTemplates: 42 },
+    { knownTemplates: 'x' },
+    { knownTemplates: new FakeMap() },
+  ];
+  for (const extra of badEntries) {
+    const entry = { templateId: 't', mode: 'ir', slots: [{ name: 's', type: 'text' }], ...extra };
+    const forged = deepFreezeConfig({
+      version: 1, enabled: true, enabledGames: ['boxhead'],
+      components: { w: entry },
+    });
+    const res = resolveComponentOptIn(forged, 'boxhead', 'w');
+    assert.equal(res.enabled, false, `forged entry must not resolve enabled: ${JSON.stringify(extra)}`);
+    assert.equal(res.reason, 'invalid-config');
+    assert.equal(isOptInEnabledForGame(forged, 'boxhead'), false);
+    assert.throws(() => validateOptInConfig({
+      enabled: true, enabledGames: ['boxhead'],
+      components: { w: { templateId: 't', mode: 'ir', slots: [{ name: 's', type: 'text' }], ...extra } },
+    }));
+  }
+
+  // Component keys must be valid identifiers (authoritative check); reserved keys stay rejected.
+  for (const key of ['bad key', ' leading', '9digit']) {
+    const forgedComponents = {};
+    Object.defineProperty(forgedComponents, key, {
+      value: { templateId: 't', mode: 'ir', slots: [{ name: 's', type: 'text' }] },
+      enumerable: true,
+    });
+    const forged = deepFreezeConfig({ version: 1, enabled: true, enabledGames: ['boxhead'], components: forgedComponents });
+    const res = resolveComponentOptIn(forged, 'boxhead', key);
+    assert.equal(res.enabled, false, `invalid component key must not engage: ${JSON.stringify(key)}`);
+    assert.equal(res.reason, 'invalid-config');
+  }
+
+  // Positive controls: boundary-valid forged clones still engage through the fallback path.
+  const genuine = validateOptInConfig({
+    enabled: true,
+    enabledGames: ['boxhead'],
+    components: {
+      w: {
+        templateId: 't', mode: 'ir',
+        slots: [{ name: 'st', type: 'state', min: 0, max: 0, target: 'host', stateMap: { off: 0, on: 1 } }],
+      },
+      v: {
+        templateId: 't', mode: 'reconcile',
+        slots: [{ name: 'free', type: 'text', target: 'some.where' }],
+        knownTemplates: { a: { templateId: 'x' } },
+        fragmentSlotName: 'st',
+      },
+    },
+  });
+  const clone = deepFreezeConfig(JSON.parse(JSON.stringify(genuine)));
+  assert.equal(resolveComponentOptIn(clone, 'boxhead', 'w').engaged, true);
+  assert.equal(resolveComponentOptIn(clone, 'boxhead', 'v').engaged, true);
+  // Null-prototype maps count as plain objects on both sides.
+  const nullProtoMap = Object.assign(Object.create(null), { on: 1 });
+  assert.doesNotThrow(() => validateOptInConfig({
+    enabled: true, enabledGames: ['boxhead'],
+    components: { w: { templateId: 't', mode: 'ir', slots: [{ name: 's', type: 'state', stateMap: nullProtoMap }] } },
+  }));
+  const forgedNullProto = deepFreezeConfig({
+    version: 1, enabled: true, enabledGames: ['boxhead'],
+    components: { w: { templateId: 't', mode: 'ir', slots: [{ name: 's', type: 'state', stateMap: nullProtoMap }] } },
+  });
+  assert.equal(resolveComponentOptIn(forgedNullProto, 'boxhead', 'w').engaged, true);
+});

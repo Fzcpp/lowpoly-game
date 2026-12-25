@@ -609,26 +609,30 @@ function isNormalizedOptInConfig(config, allowedGamesSet) {
   if (!config.components || typeof config.components !== 'object' || Array.isArray(config.components)) return false;
   if (!Object.isFrozen(config.components)) return false;
   for (const key of Object.keys(config.components)) {
+    if (key.trim() === '' || key !== key.trim() || !IDENT_RE.test(key)) return false;
     if (RESERVED_COMPONENT_KEYS.has(key)) return false;
     const entry = config.components[key];
     if (!entry || typeof entry !== 'object' || !Object.isFrozen(entry)) return false;
     for (const k of Object.keys(entry)) {
       if (!COMPONENT_KEYS.includes(k)) return false;
     }
-    if (typeof entry.templateId !== 'string' || entry.templateId.length === 0) return false;
+    if (typeof entry.templateId !== 'string' || entry.templateId.trim() === '' || entry.templateId !== entry.templateId.trim()) return false;
     if (!OPT_IN_MODES.includes(entry.mode)) return false;
     if (!Array.isArray(entry.slots) || !Object.isFrozen(entry.slots)) return false;
     if (entry.mode === 'ir' && entry.slots.length === 0) return false;
     if (entry.l1Allowed !== undefined && typeof entry.l1Allowed !== 'boolean') return false;
     if (entry.fallbackEnabled !== undefined && typeof entry.fallbackEnabled !== 'boolean') return false;
-    if (entry.fragmentSlotName !== undefined && (typeof entry.fragmentSlotName !== 'string' || entry.fragmentSlotName.length === 0)) return false;
+    if (entry.fragmentSlotName !== undefined && (typeof entry.fragmentSlotName !== 'string' || entry.fragmentSlotName.trim() === '' || entry.fragmentSlotName !== entry.fragmentSlotName.trim())) return false;
+    if (entry.knownTemplates !== undefined
+      && !Array.isArray(entry.knownTemplates)
+      && !isPlainObject(entry.knownTemplates)) return false;
     const seen = new Set();
     for (const slot of entry.slots) {
       if (!slot || typeof slot !== 'object' || Array.isArray(slot) || !Object.isFrozen(slot)) return false;
       for (const k of Object.keys(slot)) {
         if (!SLOT_SPEC_KEYS.includes(k)) return false;
       }
-      if (typeof slot.name !== 'string' || slot.name.length === 0) return false;
+      if (typeof slot.name !== 'string' || slot.name.trim() === '' || slot.name !== slot.name.trim()) return false;
       if (seen.has(slot.name)) return false;
       seen.add(slot.name);
       if (slot.type !== undefined && !ENGINE_SLOT_TYPES.includes(slot.type)) return false;
@@ -642,17 +646,20 @@ function isNormalizedOptInConfig(config, allowedGamesSet) {
         if (slot.domKind === 'style' && slot.prop === undefined && slot.property === undefined) return false;
       }
       // Mirror validateSlotSpec field domains so a forged config cannot smuggle
-      // slot values the authoritative validator would reject (M154-R2 P2-1).
+      // slot values the authoritative validator would reject (M154-R2 P2-1; R3 residual).
       for (const key of ['attrName', 'property', 'prop', 'selector']) {
-        if (slot[key] !== undefined && (typeof slot[key] !== 'string' || slot[key] === '')) return false;
+        const v = slot[key];
+        if (v !== undefined && (typeof v !== 'string' || v.trim() === '' || v !== v.trim())) return false;
       }
+      if (slot.target !== undefined && slot.target !== 'host' && slot.target !== 'root'
+        && (typeof slot.target !== 'string' || slot.target.trim() === '' || slot.target !== slot.target.trim())) return false;
       if (slot.index !== undefined && (!Number.isInteger(slot.index) || slot.index < 0)) return false;
       if (slot.fixedWidth !== undefined && typeof slot.fixedWidth !== 'boolean') return false;
       if (slot.width !== undefined && (typeof slot.width !== 'number' || !Number.isFinite(slot.width) || slot.width <= 0)) return false;
       for (const key of ['stateMap', 'valueMap']) {
         const map = slot[key];
         if (map === undefined) continue;
-        if (!map || typeof map !== 'object' || Array.isArray(map) || !Object.isFrozen(map)) return false;
+        if (!isPlainObject(map) || !Object.isFrozen(map)) return false;
         for (const mapKey of Object.keys(map)) {
           const val = map[mapKey];
           const ok = (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= 0xffffffff)
@@ -660,6 +667,8 @@ function isNormalizedOptInConfig(config, allowedGamesSet) {
           if (!ok) return false;
         }
       }
+      if (slot.min !== undefined && (typeof slot.min !== 'number' || !Number.isFinite(slot.min) || slot.min < 0)) return false;
+      if (slot.max !== undefined && (typeof slot.max !== 'number' || !Number.isFinite(slot.max) || slot.max < 0)) return false;
       if (slot.min !== undefined && slot.max !== undefined && slot.max < slot.min) return false;
     }
   }
