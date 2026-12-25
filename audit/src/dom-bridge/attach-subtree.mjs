@@ -43,7 +43,7 @@
 //   and zero offscreen mutation records are produced during suspended linking.
 
 import { attachComputedCache } from './computed-cache.mjs';
-import { stylePropKey, parseClassTokens } from './value-guards.mjs';
+import { stylePropKey, parseClassTokens, setOwnAttr } from './value-guards.mjs';
 
 const VOID_TAGS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
@@ -309,7 +309,9 @@ function attrMapKey(rawKey, preserveCase, isSvg) {
   if (preserveCase) return rawKey;
   const lower = rawKey.toLowerCase();
   if (isSvg) return rawKey;
-  const canonical = SVG_CAMEL_ATTRS[lower];
+  const canonical = Object.prototype.hasOwnProperty.call(SVG_CAMEL_ATTRS, lower)
+    ? SVG_CAMEL_ATTRS[lower]
+    : undefined;
   return canonical !== undefined ? canonical : lower;
 }
 
@@ -339,7 +341,7 @@ function collectAttrMap(spec, isText, preserveCase) {
       if (val === undefined || val === null) continue;
       if (typeof val !== 'string' && typeof val !== 'number' && typeof val !== 'boolean') continue;
       if (val === false) continue;
-      attrs[key] = String(val);
+      setOwnAttr(attrs, key, String(val));
     }
   }
   for (const key of Object.keys(spec)) {
@@ -347,18 +349,18 @@ function collectAttrMap(spec, isText, preserveCase) {
     const lower = key.toLowerCase();
     if (lower === 'id' || lower === 'class' || lower === 'classname' || lower === 'style') continue;
     if (lower === 'key' || lower === 'namespaceuri') continue;
-    if (key.startsWith('_') || key.startsWith('on')) continue;
+    if ((key.startsWith('_') && key !== '__proto__') || key.startsWith('on')) continue;
     if (key === 'hidden' || key === 'src') {
       const val = spec[key];
       if (val === undefined || val === null) continue;
       if (key === 'hidden') {
         if (val === false) continue;
         const attrKey = attrMapKey(key, preserveCase, isSvg);
-        attrs[attrKey] = val === true || val === '' ? '' : String(val);
+        setOwnAttr(attrs, attrKey, val === true || val === '' ? '' : String(val));
       } else if (val !== '') {
         const valType = typeof val;
         if (valType === 'string' || valType === 'number' || valType === 'boolean') {
-          attrs[attrMapKey(key, preserveCase, isSvg)] = String(val);
+          setOwnAttr(attrs, attrMapKey(key, preserveCase, isSvg), String(val));
         }
       }
       continue;
@@ -369,19 +371,19 @@ function collectAttrMap(spec, isText, preserveCase) {
     if (valType !== 'string' && valType !== 'number' && valType !== 'boolean') continue;
     if (val === false) continue;
     const attrKey = attrMapKey(key, preserveCase, isSvg);
-    if (attrKey !== undefined) attrs[attrKey] = String(val);
+    if (attrKey !== undefined) setOwnAttr(attrs, attrKey, String(val));
   }
   if (spec.dataAttrs && typeof spec.dataAttrs === 'object') {
     for (const dk of Object.keys(spec.dataAttrs)) {
       const attrName = 'data-' + dk.replace(/[A-Z]/g, (ch) => '-' + ch.toLowerCase());
-      attrs[attrName] = String(spec.dataAttrs[dk]);
+      setOwnAttr(attrs, attrName, String(spec.dataAttrs[dk]));
     }
   }
   if (isText) {
     for (const k of Object.keys(attrs)) delete attrs[k];
   }
   if (spec.src !== undefined && spec.src !== null && spec.src !== '') {
-    attrs.src = String(spec.src);
+    setOwnAttr(attrs, 'src', String(spec.src));
   }
   return attrs;
 }
@@ -502,7 +504,7 @@ export function createLazyNodeFactory(UINodeClass, options = {}) {
         ? !!spec.hidden
         : Object.prototype.hasOwnProperty.call(attrs, 'hidden'));
     if (node._hidden) {
-      attrs.hidden = Object.prototype.hasOwnProperty.call(attrs, 'hidden') && attrs.hidden !== '' ? attrs.hidden : '';
+      setOwnAttr(attrs, 'hidden', Object.prototype.hasOwnProperty.call(attrs, 'hidden') && attrs.hidden !== '' ? attrs.hidden : '');
     } else if (Object.prototype.hasOwnProperty.call(attrs, 'hidden')) {
       delete attrs.hidden;
     }
@@ -590,12 +592,29 @@ export function createLazyNodeFactory(UINodeClass, options = {}) {
     return node;
   }
 
+  const activeSpecs = new Set();
+
   function createInternal(spec) {
     if (spec === null || spec === undefined) return null;
     if (isNodeLikeObject(spec, UINodeClass)) return spec;
     if (typeof spec === 'string' || typeof spec === 'number') {
       return createTextNode(String(spec));
     }
+    // A spec whose children (transitively) contain itself is a programming
+    // error; fail fast instead of overflowing the stack. Shared DAG specs
+    // are fine: entries leave the active set when their build completes.
+    if (activeSpecs.has(spec)) {
+      throw new TypeError('createLazyNodeFactory: cyclic spec (a node spec contains itself in its children)');
+    }
+    activeSpecs.add(spec);
+    try {
+      return buildInternal(spec);
+    } finally {
+      activeSpecs.delete(spec);
+    }
+  }
+
+  function buildInternal(spec) {
     const kind = normalizeSpecKind(spec);
 
     // Identity caching ONLY for explicit per-instance slot keys (never tag+class!).
@@ -625,7 +644,7 @@ export function createLazyNodeFactory(UINodeClass, options = {}) {
         const tokens = collectClassTokens(spec);
         for (const t of tokens) node._classes.add(t);
         const attrs = collectAttrMap(spec, false, preserveCase);
-        Object.assign(node.attrs, attrs);
+        for (const ak of Object.keys(attrs)) setOwnAttr(node.attrs, ak, attrs[ak]);
         const canvasStyle = parseInlineStyleSafe(spec.style !== undefined ? spec.style : spec.inlineStyle);
         if (!node.style || !node.style._values) node.style = createStyleObject(node);
         for (const k of Object.keys(canvasStyle)) node.style._values[k] = canvasStyle[k];

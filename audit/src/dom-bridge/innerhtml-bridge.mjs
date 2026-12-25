@@ -30,6 +30,7 @@ import {
   setAttributeGuarded,
   removeAttributeGuarded,
   setSrcGuarded,
+  setOwnAttr,
 } from './value-guards.mjs';
 import { linkChildDirect, unlinkChildDirect } from './attach-subtree.mjs';
 
@@ -517,7 +518,7 @@ function makeGenericRealNode(virtualNode, textContentFallback = '') {
   if (virtualNode.attrs) {
     for (const k of Object.keys(virtualNode.attrs)) {
       if (k === 'id' || k === 'class' || k === 'style') continue;
-      n.attrs[k] = String(virtualNode.attrs[k]);
+      setOwnAttr(n.attrs, k, String(virtualNode.attrs[k]));
     }
   }
   n.className = Array.from(clsSet).join(' ');
@@ -547,7 +548,7 @@ function materializeVirtualNode(vnode, adapter, options, nodeMap) {
     if (vnode.attrs) {
       for (const k of Object.keys(vnode.attrs)) {
         if (k === 'id' || k === 'class' || k === 'style') continue;
-        target.attrs[k] = String(vnode.attrs[k]);
+        setOwnAttr(target.attrs, k, String(vnode.attrs[k]));
       }
     }
     if (vnode.attrs && vnode.attrs.id !== undefined) target._id = String(vnode.attrs.id);
@@ -587,7 +588,7 @@ function materializeVirtualNode(vnode, adapter, options, nodeMap) {
       }
       if (vnode.attrs) {
         for (const k of Object.keys(vnode.attrs)) {
-          if (k !== 'id' && k !== 'class' && k !== 'style') realNode.attrs[k] = String(vnode.attrs[k]);
+          if (k !== 'id' && k !== 'class' && k !== 'style') setOwnAttr(realNode.attrs, k, String(vnode.attrs[k]));
         }
       }
       if (vnode.style && realNode.style && realNode.style._values) Object.assign(realNode.style._values, vnode.style);
@@ -602,7 +603,7 @@ function materializeVirtualNode(vnode, adapter, options, nodeMap) {
       if (!realNode.attrs) realNode.attrs = {};
       if (!realNode._classes) realNode._classes = new Set(Array.isArray(vnode.classes) ? vnode.classes : []);
       if (vnode.attrs) for (const k of Object.keys(vnode.attrs)) {
-        if (k !== 'id' && k !== 'class' && k !== 'style') realNode.attrs[k] = String(vnode.attrs[k]);
+        if (k !== 'id' && k !== 'class' && k !== 'style') setOwnAttr(realNode.attrs, k, String(vnode.attrs[k]));
       }
       if (vnode.style) {
         if (!realNode.style) realNode.style = { _values: {} };
