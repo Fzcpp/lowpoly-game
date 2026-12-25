@@ -326,13 +326,26 @@ function extractForDefinition(raw, def) {
   return { values: [found.value], measured: found.value, missingReason: null, problem: null };
 }
 
+function toSafeString(value) {
+  try {
+    return String(value);
+  } catch {
+    try {
+      return Object.prototype.toString.call(value);
+    } catch {
+      return '[unprintable]';
+    }
+  }
+}
+
 function formatValue(value) {
   if (typeof value === 'number') return Number.isNaN(value) ? 'NaN' : String(value);
   if (value === undefined) return 'undefined';
   try {
-    return JSON.stringify(value);
+    const s = JSON.stringify(value);
+    return typeof s === 'string' ? s : toSafeString(value);
   } catch {
-    return String(value);
+    return toSafeString(value);
   }
 }
 
@@ -792,8 +805,8 @@ function resolveWindowContext(report, options) {
   const optMeta = ownProp(options, 'outerMeta');
   const reportWin = ownProp(report, 'windowValid');
   const reportExcl = ownProp(report, 'exclusiveWindow');
-  const hasReportMeta = reportMeta !== undefined && reportMeta !== null;
-  const hasOptMeta = optMeta !== undefined && optMeta !== null;
+  const hasReportMeta = reportMeta !== undefined;
+  const hasOptMeta = optMeta !== undefined;
 
   if (!hasReportMeta && !hasOptMeta) {
     const windowValid = reportWin === true;
@@ -1194,26 +1207,32 @@ function firstDefinedNumber(list) {
   return null;
 }
 
-function renderSummaryMarkdown(report, gates, summary) {
+export function renderSummaryMarkdown(report, gates, summary) {
+  const r = isPlainObject(report) ? report : {};
+  const resolvedGates = Array.isArray(gates) ? gates : (Array.isArray(r.gates) ? r.gates : []);
+  const resolvedSummary = isPlainObject(summary)
+    ? summary
+    : (isPlainObject(r.summary) ? r.summary : r);
   const lines = [];
-  const milestone = report.milestone || 'M1';
-  lines.push(`## ${milestone} 运行指标与硬门裁决汇总`);
+  const milestone = ownProp(r, 'milestone') || 'M1';
+  lines.push(`## ${toSafeString(milestone)} 运行指标与硬门裁决汇总`);
   lines.push('');
-  lines.push(`- 总体结论：**${summary.overallPass ? 'PASS（通过）' : 'FAIL / 未达标'}**`);
-  if (summary.partial) {
-    lines.push(`- 评估范围：**子集评估（partial=true，scope='subset'）**，overallPass 恒为 false；所选子集门结论 gateSubsetPass=${summary.gateSubsetPass}`);
+  lines.push(`- 总体结论：**${resolvedSummary.overallPass ? 'PASS（通过）' : 'FAIL / 未达标'}**`);
+  if (resolvedSummary.partial) {
+    lines.push(`- 评估范围：**子集评估（partial=true，scope='subset'）**，overallPass 恒为 false；所选子集门结论 gateSubsetPass=${toSafeString(resolvedSummary.gateSubsetPass)}`);
   }
-  lines.push(`- 门统计：共 ${gates.length} 项，pass=${summary.passedCount}，fail=${summary.failedCount}，not-measured=${summary.notMeasuredCount}，notApplicable=${summary.notApplicableCount}（其中 missing=${summary.missingCount}）`);
-  lines.push(`- 窗口状态：windowValid=${JSON.stringify(summary.windowValid)}，exclusiveWindow=${JSON.stringify(summary.exclusiveWindow)}，windowEvidenceSource=${summary.windowEvidenceSource}`);
+  lines.push(`- 门统计：共 ${resolvedGates.length} 项，pass=${toSafeString(resolvedSummary.passedCount)}，fail=${toSafeString(resolvedSummary.failedCount)}，not-measured=${toSafeString(resolvedSummary.notMeasuredCount)}，notApplicable=${toSafeString(resolvedSummary.notApplicableCount)}（其中 missing=${toSafeString(resolvedSummary.missingCount)}）`);
+  lines.push(`- 窗口状态：windowValid=${toSafeString(resolvedSummary.windowValid)}，exclusiveWindow=${toSafeString(resolvedSummary.exclusiveWindow)}，windowEvidenceSource=${toSafeString(resolvedSummary.windowEvidenceSource)}`);
   lines.push('');
   lines.push('| 序号 | 门 ID | 检查项 | 阈值 | 实测值 | 状态 | 原因说明 |');
   lines.push('| --- | --- | --- | --- | --- | --- | --- |');
-  gates.forEach((g, idx) => {
-    const measuredText = g.measured === null || g.measured === undefined
+  resolvedGates.forEach((g, idx) => {
+    const gate = isPlainObject(g) ? g : {};
+    const measuredText = (gate.measured === null || gate.measured === undefined
       ? '—'
-      : formatValue(g.measured).replace(/\|/g, '\\|');
-    const msg = String(g.message || g.reason || '').replace(/\|/g, '\\|');
-    lines.push(`| ${idx + 1} | \`${g.gateId}\` | ${g.label || g.gateId} | ${g.threshold} | ${measuredText} | ${g.status} | ${msg} |`);
+      : formatValue(gate.measured)).replace(/\|/g, '\\|');
+    const msg = toSafeString(gate.message || gate.reason || '').replace(/\|/g, '\\|');
+    lines.push(`| ${idx + 1} | \`${toSafeString(gate.gateId)}\` | ${toSafeString(gate.label || gate.gateId)} | ${toSafeString(gate.threshold)} | ${measuredText} | ${toSafeString(gate.status)} | ${msg} |`);
   });
   lines.push('');
   return lines.join('\n');

@@ -8,6 +8,7 @@ import {
   M1_THRESHOLDS,
   M1_GATE_IDS,
   evaluateM1Gates,
+  renderSummaryMarkdown,
 } from '../../src/perf-gate/evaluator.mjs';
 import {
   evaluateCleanWindow,
@@ -645,6 +646,69 @@ test('evaluateCleanWindow 遇到 BigInt / 循环引用样本元数据不抛错�
   assert.ok(clean.failedChecks.includes('slotsBeforeLockZero'));
   const m1 = evaluateM1Gates(makePassingReport({ outerMeta: meta }));
   assertTimingGatesNotMeasured(m1, 'BigInt/循环引用 outerMeta');
+});
+
+test('P2-1 回归：显式 outerMeta=null（report 或 options）失败关闭，outerMeta=undefined 走 self-declared', () => {
+  for (const res of [
+    evaluateM1Gates(makePassingReport({ outerMeta: null })),
+    evaluateM1Gates(makePassingReport(), { outerMeta: null }),
+    evaluateM1Gates(makePassingReport({ outerMeta: null }), { outerMeta: null }),
+  ]) {
+    assert.equal(res.windowEvidenceSource, 'outerMeta-verified');
+    assert.equal(res.summary.windowEvidenceSource, 'outerMeta-verified');
+    assert.equal(res.overallPass, false);
+    assert.equal(res.allPass, false);
+    assertTimingGatesNotMeasured(res, '显式 outerMeta=null');
+  }
+
+  for (const res of [
+    evaluateM1Gates(makePassingReport({ outerMeta: undefined })),
+    evaluateM1Gates({ ...makePassingReport(), outerMeta: undefined }),
+    evaluateM1Gates(makePassingReport(), { outerMeta: undefined }),
+    evaluateM1Gates({ ...makePassingReport(), outerMeta: undefined }, { outerMeta: undefined }),
+  ]) {
+    assert.equal(res.windowEvidenceSource, 'self-declared');
+    assert.equal(res.summary.windowEvidenceSource, 'self-declared');
+    assert.equal(res.overallPass, true);
+  }
+});
+
+test('P2-2 回归：函数/Symbol/异常 toString 等 measured 值不导致 formatValue 或 Markdown 渲染抛错', () => {
+  const throwingToString = { toString() { throw new Error('boom toString'); } };
+  throwingToString.self = throwingToString;
+  const inputs = [
+    () => 0,
+    Symbol('x'),
+    { max: () => 1 },
+    { max: Symbol('s') },
+    throwingToString,
+    { max: throwingToString },
+  ];
+  for (const val of inputs) {
+    let res;
+    assert.doesNotThrow(() => {
+      res = evaluateM1Gates(makePassingReport({ frameMs: val }));
+    }, `frameMs=${typeof val} 不得抛错`);
+    assert.equal(res.overallPass, false);
+    assert.equal(typeof res.summaryMarkdown, 'string');
+    assert.ok(res.summaryMarkdown.length > 0);
+
+    let md1;
+    assert.doesNotThrow(() => { md1 = renderSummaryMarkdown(res); });
+    assert.equal(typeof md1, 'string');
+    assert.ok(md1.length > 0);
+
+    let md2;
+    assert.doesNotThrow(() => { md2 = renderSummaryMarkdown(res, res.gates, res.summary); });
+    assert.equal(typeof md2, 'string');
+
+    const weirdReport = makePassingReport({ frameMs: val, milestone: Symbol('milestone') });
+    assert.doesNotThrow(() => {
+      const r2 = evaluateM1Gates(weirdReport);
+      assert.equal(typeof r2.summaryMarkdown, 'string');
+      assert.equal(typeof renderSummaryMarkdown(r2), 'string');
+    });
+  }
 });
 
 test('src/perf-gate 额外静态守卫：无 process 全局引用、无 CR、无 node: 导入', () => {
