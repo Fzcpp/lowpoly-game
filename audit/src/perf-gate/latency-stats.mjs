@@ -11,13 +11,14 @@ function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
-function assertNonEmptyFiniteArray(values, name) {
+function snapshotFiniteArray(values, name) {
   if (!Array.isArray(values)) {
     throw new TypeError(`${name} must be an array`);
   }
   if (values.length === 0) {
     throw new RangeError(`${name} must not be empty (refusing to return 0/null as fake data)`);
   }
+  const snapshot = [];
   for (let i = 0; i < values.length; i += 1) {
     let element;
     try {
@@ -30,7 +31,9 @@ function assertNonEmptyFiniteArray(values, name) {
       try { shown = String(element); } catch { shown = '[unprintable]'; }
       throw new TypeError(`${name}[${i}] must be a finite number, got ${shown}`);
     }
+    snapshot.push(element);
   }
+  return snapshot;
 }
 
 /**
@@ -39,8 +42,8 @@ function assertNonEmptyFiniteArray(values, name) {
  * @returns {number}
  */
 export function median(values) {
-  assertNonEmptyFiniteArray(values, 'values');
-  const sorted = values.slice().sort((a, b) => a - b);
+  const snapshot = snapshotFiniteArray(values, 'values');
+  const sorted = snapshot.slice().sort((a, b) => a - b);
   const n = sorted.length;
   const mid = Math.floor(n / 2);
   return n % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
@@ -54,11 +57,11 @@ export function median(values) {
  * @returns {number}
  */
 export function percentile(sortedArr, p) {
-  assertNonEmptyFiniteArray(sortedArr, 'sortedArr');
+  const snapshot = snapshotFiniteArray(sortedArr, 'sortedArr');
   if (!isFiniteNumber(p) || p < 0 || p > 100) {
     throw new RangeError(`p must be a finite number in [0, 100], got ${String(p)}`);
   }
-  const sorted = sortedArr.slice().sort((a, b) => a - b);
+  const sorted = snapshot.slice().sort((a, b) => a - b);
   const rank = (p / 100) * (sorted.length - 1);
   const lo = Math.floor(rank);
   const hi = Math.ceil(rank);
@@ -109,7 +112,13 @@ export function summarizeSamples(values, options = {}) {
 
   for (let i = 0; i < values.length; i += 1) {
     if (hasLoadPcts) {
-      const load = opts.loadPcts[i];
+      let load;
+      try {
+        load = opts.loadPcts[i];
+      } catch {
+        invalidLoadExcludedCount += 1;
+        continue;
+      }
       if (!isFiniteNumber(load) || load < 0) {
         invalidLoadExcludedCount += 1;
         continue;

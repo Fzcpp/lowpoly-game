@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { M1_GATE_IDS, evaluateM1Gates } from '../../src/perf-gate/evaluator.mjs';
 import { evaluateCleanWindow } from '../../src/perf-gate/window-validator.mjs';
 import {
-  median, summarizeSamples, measureBatchLoop,
+  median, percentile, summarizeSamples, measureBatchLoop,
 } from '../../src/perf-gate/latency-stats.mjs';
 
 const TIMING_GATE_IDS = [
@@ -201,6 +201,61 @@ test('M195 回归：measureBatchLoop 参数错误须在调用 fn 前失败（无
     RangeError,
   );
   assert.equal(calls, 0);
+});
+
+test('M195-R1 回归 P2-A：median/percentile 元素只读一次快照（首读合法、二读漂移 NaN/小值不得污染结果）', () => {
+  function driftArray(first, second) {
+    let reads = 0;
+    const arr = [0];
+    Object.defineProperty(arr, '0', {
+      get() { reads += 1; return reads === 1 ? first : second; },
+      enumerable: true,
+    });
+    return { arr, reads: () => reads };
+  }
+
+  const nanDrift = driftArray(5, NaN);
+  assert.equal(median(nanDrift.arr), 5, '首读 5、二读 NaN 不得返回 NaN');
+  assert.equal(nanDrift.reads(), 1, 'median 元素应只读一次（单次快照）');
+
+  const pctDrift = driftArray(5, NaN);
+  assert.equal(percentile(pctDrift.arr, 50), 5, '首读 5、二读 NaN 不得返回 NaN');
+  assert.equal(pctDrift.reads(), 1, 'percentile 元素应只读一次（单次快照）');
+
+  const smallDrift = driftArray(100, 1);
+  assert.equal(median(smallDrift.arr), 100, '首读 100、二读 1 不得静默采信第二次读数');
+  assert.equal(smallDrift.reads(), 1);
+
+  const pctSmallDrift = driftArray(100, 1);
+  assert.equal(percentile(pctSmallDrift.arr, 50), 100, 'percentile 不得采信二读漂移值');
+  assert.equal(pctSmallDrift.reads(), 1);
+});
+
+test('M195-R1 回归 P2-B：summarizeSamples 的 loadPcts 元素 getter 抛错转译为 invalidLoadExcludedCount 与 values 路径对称', () => {
+  const loadPcts = [0, 0];
+  Object.defineProperty(loadPcts, '0', {
+    get() { throw new Error('load boom'); },
+    enumerable: true,
+  });
+  let s;
+  assert.doesNotThrow(
+    () => { s = summarizeSamples([10, 20], { loadPcts, minSamples: 1 }); },
+    'loadPcts getter 抛错不得裸穿透',
+  );
+  assert.equal(s.invalidLoadExcludedCount, 1);
+  assert.equal(s.includedCount, 1);
+  assert.equal(s.median, 20);
+  assert.deepEqual(s.includedIndices, [1]);
+
+  const loadPctsTail = [10, 0];
+  Object.defineProperty(loadPctsTail, '1', {
+    get() { throw new Error('load boom tail'); },
+    enumerable: true,
+  });
+  const sTail = summarizeSamples([10, 20], { loadPcts: loadPctsTail, minSamples: 1 });
+  assert.equal(sTail.invalidLoadExcludedCount, 1);
+  assert.equal(sTail.includedCount, 1);
+  assert.equal(sTail.median, 10);
 });
 
 test('M195 回归：median 元素 getter 抛错转译为带下标的 TypeError 而非裸穿透', () => {
