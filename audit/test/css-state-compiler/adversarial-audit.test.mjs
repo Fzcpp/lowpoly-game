@@ -108,6 +108,42 @@ test('ADV-5R2 conditions 公开数组防别名：push 畸形条目后 evaluate �
   assert.equal(c.toJSON().conditions.length, 1);
 });
 
+test('ADV-5R3 compounds 直通残余：tag/id/terms/compounds/combinators 写入不得翻转或崩溃求值', () => {
+  // tag/id：fastRejectCompound 直读公开 compound.tag/id，且 toJSON 同步公开面
+  const cTag = compileSelectorList('div.card');
+  try { cTag.conditions[0].compounds[0].tag = 'span'; } catch { /* frozen */ }
+  assert.equal(cTag.evaluate({ self: { tag: 'div', classes: ['card'] } }), true);
+  assert.equal(JSON.stringify(cTag.toJSON()).includes('"span"'), false);
+
+  const cId = compileSelectorList('#main.card');
+  try { cId.conditions[0].compounds[0].id = 'other'; } catch { /* frozen */ }
+  assert.equal(cId.evaluate({ self: { id: 'main', classes: ['card'] } }), true);
+
+  // terms：matchCompoundTerms 直读 compiled.terms，push 与改值均不得翻转
+  const cTermsPush = compileSelectorList('.card');
+  try { cTermsPush.conditions[0].compounds[0].terms.push({ type: 3, value: 'bogus' }); } catch { /* frozen */ }
+  assert.equal(cTermsPush.evaluate({ self: { classes: ['card'] } }), true);
+
+  const cTermsVal = compileSelectorList('.card');
+  try { cTermsVal.conditions[0].compounds[0].terms[0].value = 'bogus'; } catch { /* frozen */ }
+  assert.equal(cTermsVal.evaluate({ self: { classes: ['card'] } }), true);
+
+  // compounds：替换元素或清空数组不得让 evaluate 抛 TypeError
+  const cCompEl = compileSelectorList('.card');
+  try { cCompEl.conditions[0].compounds[0] = {}; } catch { /* frozen */ }
+  assert.equal(cCompEl.evaluate({ self: { classes: ['card'] } }), true);
+
+  const cCompArr = compileSelectorList('.card');
+  try { cCompArr.conditions[0].compounds = []; } catch { /* frozen */ }
+  assert.equal(cCompArr.evaluate({ self: { classes: ['card'] } }), true);
+
+  // combinators：matchChainAt 直读 branch.combinators[compIdx-1]，深层祖先命中不得翻转
+  const cComb = compileSelectorList('.deck .card');
+  const combEnt = { self: { classes: ['card'] }, ancestors: [{ classes: ['x'] }, { classes: ['deck'] }] };
+  try { cComb.conditions[0].combinators[0] = '>'; } catch { /* frozen */ }
+  assert.equal(cComb.evaluate(combEnt), true);
+});
+
 test('ADV-6 options === null 不应崩溃：公开 API 容忍 null options', () => {
   assert.doesNotThrow(() => parseSelector('.a', null));
   assert.doesNotThrow(() => compileSelectorList('.a', null));

@@ -265,39 +265,39 @@ function compilePseudoTerm(pseudo, ctx) {
   const name = pseudo.name;
   if (name === 'not' || name === 'is' || name === 'where') {
     const innerBranches = pseudo.selectors.map((chain) => createBranchCondition(chain, pseudo.arg, ctx));
-    return {
+    return Object.freeze({
       kind: name,
       name,
       arg: pseudo.arg,
-      branches: innerBranches,
-      pseudoKeys: uniqueStrings(innerBranches.flatMap((b) => b.pseudoKeys || [])),
+      branches: Object.freeze(innerBranches),
+      pseudoKeys: Object.freeze(uniqueStrings(innerBranches.flatMap((b) => b.pseudoKeys || []))),
       requiresStructural: innerBranches.some((b) => b.requiresStructural),
       requiresAncestors: innerBranches.some((b) => b.requiresAncestors),
       requiresPrevSiblings: innerBranches.some((b) => b.requiresPrevSiblings),
       l2Only: innerBranches.some((b) => b.l2Only),
-      l2Reasons: uniqueStrings(innerBranches.flatMap((b) => b.l2Reasons || [])),
-    };
+      l2Reasons: Object.freeze(uniqueStrings(innerBranches.flatMap((b) => b.l2Reasons || []))),
+    });
   }
 
   if (name === 'nth-child' || name === 'nth-last-child') {
     const nth = parseAnPlusB(pseudo.arg);
-    return {
+    return Object.freeze({
       kind: 'structural-pseudo',
       name,
       arg: pseudo.arg,
       a: nth.a,
       b: nth.b,
-      nth,
-      pseudoKeys: [],
+      nth: Object.freeze({ ...nth }),
+      pseudoKeys: Object.freeze([]),
       requiresStructural: true,
       requiresAncestors: false,
       requiresPrevSiblings: false,
       l2Only: false,
-      l2Reasons: [],
+      l2Reasons: Object.freeze([]),
       evalSelf(ctxObj) {
         return evalStructuralPseudo(name, pseudo.arg, ctxObj ? ctxObj.structural : undefined, nth);
       },
-    };
+    });
   }
 
   if (OF_TYPE_STRUCTURAL_PSEUDOS.has(name)) {
@@ -308,55 +308,55 @@ function compilePseudoTerm(pseudo, ctx) {
         'structural-pseudo',
       );
     }
-    return {
+    return Object.freeze({
       kind: 'structural-pseudo',
       name,
       arg: null,
-      pseudoKeys: [],
+      pseudoKeys: Object.freeze([]),
       requiresStructural: true,
       requiresAncestors: false,
       requiresPrevSiblings: false,
       l2Only: true,
-      l2Reasons: [`structural-pseudo:${name}`],
+      l2Reasons: Object.freeze([`structural-pseudo:${name}`]),
       evalSelf(ctxObj) {
         return evalStructuralPseudo(name, null, ctxObj ? ctxObj.structural : undefined);
       },
-    };
+    });
   }
 
   if (SUPPORTED_STRUCTURAL_PSEUDOS.has(name)) {
-    return {
+    return Object.freeze({
       kind: 'structural-pseudo',
       name,
       arg: null,
-      pseudoKeys: [],
+      pseudoKeys: Object.freeze([]),
       requiresStructural: true,
       requiresAncestors: false,
       requiresPrevSiblings: false,
       l2Only: false,
-      l2Reasons: [],
+      l2Reasons: Object.freeze([]),
       evalSelf(ctxObj) {
         return evalStructuralPseudo(name, null, ctxObj ? ctxObj.structural : undefined);
       },
-    };
+    });
   }
 
   if (SIMPLE_FLAG_PSEUDOS.has(name) || name === 'enabled' || name === 'disabled') {
-    return {
+    return Object.freeze({
       kind: 'pseudo-state',
       name,
       arg: null,
       key: name,
-      pseudoKeys: [name],
+      pseudoKeys: Object.freeze([name]),
       requiresStructural: false,
       requiresAncestors: false,
       requiresPrevSiblings: false,
       l2Only: false,
-      l2Reasons: [],
+      l2Reasons: Object.freeze([]),
       evalSelf(ctxObj) {
         return evalPseudoFlag(name, ctxObj ? ctxObj.self && ctxObj.self.pseudoStates : undefined);
       },
-    };
+    });
   }
 
   const reason = UNSUPPORTED_NON_FUNCTIONAL_PSEUDOS.has(name)
@@ -454,23 +454,23 @@ function compileCompound(comp, ctx) {
     hasPseudoStateChecks: pseudoKeys.length > 0,
   });
 
-  return {
+  return Object.freeze({
     tag: selfMask.tag,
     id: selfMask.id,
-    classes: comp.classes.slice(),
+    classes: Object.freeze(comp.classes.slice()),
     selfMask,
     requiredClasses: Object.freeze(maskRequiredClasses.slice()),
     forbiddenClasses: Object.freeze(maskForbiddenClasses.slice()),
     attrChecks: Object.freeze(attrChecks),
     pseudoRequirements: Object.freeze({ ...pseudoRequirements }),
-    pseudoKeys,
-    terms,
+    pseudoKeys: Object.freeze(pseudoKeys.slice()),
+    terms: Object.freeze(terms.map((t) => Object.freeze({ ...t }))),
     requiresStructural,
     requiresAncestors,
     requiresPrevSiblings,
     l2Only,
     l2Reasons: Object.freeze(l2Reasons.slice()),
-  };
+  });
 }
 
 function fastRejectCompound(compiled, entityRaw) {
@@ -1092,20 +1092,20 @@ function createBranchCondition(chain, branchText, ctx) {
   const branch = {
     kind: 'selector-branch',
     selector: branchText,
-    compounds,
-    combinators,
+    compounds: Object.freeze(compounds),
+    combinators: Object.freeze(combinators.slice()),
     targetPseudo,
-    pseudoElements,
+    pseudoElements: Object.freeze(pseudoElements.slice()),
     selfMask: subject.selfMask,
-    requiredClasses: subject.requiredClasses.slice(),
-    forbiddenClasses: subject.forbiddenClasses.slice(),
-    attrChecks: subject.attrChecks.map((c) => Object.freeze({ ...c })),
+    requiredClasses: Object.freeze(subject.requiredClasses.slice()),
+    forbiddenClasses: Object.freeze(subject.forbiddenClasses.slice()),
+    attrChecks: Object.freeze(subject.attrChecks.map((c) => Object.freeze({ ...c }))),
     pseudoRequirements: Object.freeze({ ...subject.pseudoRequirements }),
-    ancestorPseudoRequirements,
-    ancestorRequirements,
-    siblingRequirements,
+    ancestorPseudoRequirements: Object.freeze({ ...ancestorPseudoRequirements }),
+    ancestorRequirements: Object.freeze(ancestorRequirements),
+    siblingRequirements: Object.freeze(siblingRequirements),
     hasComplexTerms: compounds.some((c) => hasComplexCompound(c)),
-    pseudoKeys: uniqueStrings(compounds.flatMap((c) => c.pseudoKeys)),
+    pseudoKeys: Object.freeze(uniqueStrings(compounds.flatMap((c) => c.pseudoKeys))),
     requiresStructural: compounds.some((c) => c.requiresStructural),
     requiresAncestors: compounds.length > 1 && combinators.some((c) => c === '>' || c === ' '),
     requiresPrevSiblings: combinators.some((c) => c === '+' || c === '~'),
@@ -1113,18 +1113,18 @@ function createBranchCondition(chain, branchText, ctx) {
     usesChildCombinator: combinators.includes('>'),
     usesDescendantCombinator: combinators.includes(' '),
     l2Only: compounds.some((c) => c.l2Only) || combinators.some((c) => c === '+' || c === '~'),
-    l2Reasons: uniqueStrings([
+    l2Reasons: Object.freeze(uniqueStrings([
       ...compounds.flatMap((c) => c.l2Reasons),
       ...(combinators.includes('+') ? ['combinator:+'] : []),
       ...(combinators.includes('~') ? ['combinator:~'] : []),
-    ]),
+    ])),
   };
 
   branch.evaluate = (stateContext, evalOptions) => evaluateBranch(branch, stateContext, evalOptions).matched;
   branch.evaluateDetailed = (stateContext, evalOptions) => evaluateBranch(branch, stateContext, evalOptions);
   branch.matches = branch.evaluate;
   branch.toJSON = () => serializeBranch(branch);
-  return branch;
+  return Object.freeze(branch);
 }
 
 function serializeBranch(branch) {
