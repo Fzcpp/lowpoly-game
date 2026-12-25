@@ -68,7 +68,7 @@ export function createBootToken() {
 }
 
 export function assertTokenLive(token, label) {
-  if (!token || token.stopped === true) {
+  if (!isTokenLive(token)) {
     throw new WxEntryError(`${label || 'wx-entry'}: boot token is stopped (stale generation callback dropped)`, 'WX_ENTRY_BOOT_STOPPED');
   }
 }

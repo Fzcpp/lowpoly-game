@@ -250,6 +250,33 @@ test('saveFile fails closed for missing temp and package-only temp', () => {
   assert.deepEqual([...fsm.readFileSync(ok.success.savedFilePath)], [7, 7, 7]);
 });
 
+test('rmdir refuses non-empty directories (files, subdirectories, package files)', () => {
+  const { wx } = makeEnv();
+  const fsm = wx.getFileSystemManager();
+  const rmdirOnce = (dirPath) => {
+    const seen = { success: null, fail: null };
+    fsm.rmdir({ dirPath, success: (r) => { seen.success = r; }, fail: (e) => { seen.fail = e; } });
+    return seen;
+  };
+  // 含可写文件。
+  fsm.writeFileSync('tree/inner.txt', 'x');
+  const withFile = rmdirOnce('tree');
+  assert.equal(withFile.success, null);
+  assert.equal(withFile.fail.errCode, 'WX_SHIM_DIR_NOT_EMPTY');
+  // 仅含空子目录（无文件）也要拒绝。
+  fsm.mkdir({ dirPath: 'tree2/child', recursive: true });
+  const withSubdir = rmdirOnce('tree2');
+  assert.equal(withSubdir.fail.errCode, 'WX_SHIM_DIR_NOT_EMPTY');
+  // 仅含 package 文件也要拒绝（种子 packageFiles 位于 games/audit-smoke/）。
+  const withPackage = rmdirOnce('games/audit-smoke');
+  assert.equal(withPackage.fail.errCode, 'WX_SHIM_DIR_NOT_EMPTY');
+  // 真正为空的目录可删。
+  fsm.mkdir({ dirPath: 'empty-dir', recursive: true });
+  const empty = rmdirOnce('empty-dir');
+  assert.equal(empty.fail, null);
+  assert.equal(empty.success.errMsg, 'rmdir:ok');
+});
+
 test('async FS invalid paths go through fail callback, never throw synchronously', () => {
   const { wx } = makeEnv();
   const fsm = wx.getFileSystemManager();

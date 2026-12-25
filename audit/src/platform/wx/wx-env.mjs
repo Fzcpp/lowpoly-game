@@ -570,6 +570,12 @@ class ShimFileSystem {
           for (const f of self._files.keys()) {
             if (f.startsWith(p + '/')) return done(cb, fsError('rmdir', `directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY'));
           }
+          for (const d of self._dirs) {
+            if (d !== p && d.startsWith(p + '/')) return done(cb, fsError('rmdir', `directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY'));
+          }
+          for (const pk of self._packageFiles) {
+            if (pk.startsWith(p + '/')) return done(cb, fsError('rmdir', `directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY'));
+          }
           self._dirs.delete(p);
           return done(cb, null, { errMsg: 'rmdir:ok' });
         } catch (e) { return done(cb, fsError('rmdir', e.message, e.code || 1)); }

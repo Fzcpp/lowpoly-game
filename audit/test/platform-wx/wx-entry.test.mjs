@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   WxEntryError,
+  assertTokenLive,
   createBootToken,
   createWxEntry,
   isTokenLive,
@@ -98,6 +99,13 @@ test('isTokenLive rejects tokens without a boolean stopped field', () => {
   assert.equal(isTokenLive(undefined), false);
   assert.equal(isTokenLive({ stopped: false }), true);
   assert.equal(isTokenLive({ stopped: true }), false);
+  // assertTokenLive 与 isTokenLive 共用同一判定：无 stopped 字段同样拒绝。
+  assert.throws(
+    () => assertTokenLive({}, 'x'),
+    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_BOOT_STOPPED',
+  );
+  assert.throws(() => assertTokenLive({ stopped: 'no' }, 'x'), WxEntryError);
+  assert.doesNotThrow(() => assertTokenLive({ stopped: false }, 'x'));
 });
 
 test('createBootToken returns a fresh live token', () => {

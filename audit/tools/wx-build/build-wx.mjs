@@ -30,6 +30,20 @@ export const DEFAULT_OUT_DIR = 'out/wx-build';
 
 const GAME_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 
+// P2-1（R2 评审）：--out 路径守卫。历史教训是无校验 rmSync 全目录删除曾
+// 清空过传入目录；现改为 (1) 拒绝 outDir === cwd、文件系统根，(2) 拒绝
+// outDir 为 cwd 或任一输入路径的祖先目录，(3) 对已存在非空且无 wx-build
+// 标记的 outDir 拒绝（需显式 --force），(4) 清理只删固定已知生成项
+// （game.json/project.config.json/game.js/games/），绝不递归删除用户目录本体。
+export const WX_BUILD_MARKER_FILE = 'wx-build.marker.json';
+export const WX_BUILD_MARKER_SCHEMA = 'audit-wx-build-out/1';
+export const WX_BUILD_KNOWN_GENERATED = Object.freeze([
+  'game.json',
+  'project.config.json',
+  'game.js',
+  'games',
+]);
+
 export const EXIT_OK = 0;
 export const EXIT_BUILD_FAILED = 1;
 export const EXIT_USAGE_ERROR = 2;
@@ -51,6 +65,71 @@ function assertGameId(id, label) {
     throw new WxBuildError(`${label}: invalid game id "${String(id)}" (expected ${GAME_ID_RE})`, 'WX_BUILD_INVALID_GAME_ID');
   }
   return id;
+}
+
+function normalizeComparablePath(absPath) {
+  const resolved = path.resolve(String(absPath)).replace(/\\/g, '/');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isPathWithinOrEqual(childAbs, parentAbs) {
+  const child = normalizeComparablePath(childAbs);
+  const parent = normalizeComparablePath(parentAbs);
+  if (child === parent) return true;
+  const prefix = parent.endsWith('/') ? parent : `${parent}/`;
+  return child.startsWith(prefix);
+}
+
+function assertSafeOutDir({ cwdAbs, outDirAbs, inputPaths, force }) {
+  const outNorm = normalizeComparablePath(outDirAbs);
+  const rootNorm = normalizeComparablePath(path.parse(path.resolve(outDirAbs)).root);
+  if (outNorm === rootNorm) {
+    throw new WxBuildError(`--out "${outDirAbs}" is the filesystem root; refusing to use it as a build output directory`, 'WX_BUILD_INVALID_OUT_DIR');
+  }
+  if (outNorm === normalizeComparablePath(cwdAbs)) {
+    throw new WxBuildError(`--out "${outDirAbs}" equals the working directory; refusing to clean it (pass a dedicated subdirectory such as out/wx-build)`, 'WX_BUILD_INVALID_OUT_DIR');
+  }
+  if (isPathWithinOrEqual(cwdAbs, outDirAbs)) {
+    throw new WxBuildError(`--out "${outDirAbs}" is the working directory or an ancestor of it; refusing to clean it`, 'WX_BUILD_INVALID_OUT_DIR');
+  }
+  for (const inputAbs of inputPaths || []) {
+    if (inputAbs && isPathWithinOrEqual(inputAbs, outDirAbs)) {
+      throw new WxBuildError(`--out "${outDirAbs}" contains template input "${inputAbs}" (it is the input or an ancestor of it); refusing to clean it`, 'WX_BUILD_INVALID_OUT_DIR');
+    }
+  }
+  let stat;
+  try {
+    stat = fs.statSync(outDirAbs);
+  } catch (e) {
+    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return;
+    throw e;
+  }
+  if (!stat.isDirectory()) {
+    throw new WxBuildError(`--out "${outDirAbs}" exists and is not a directory; refusing to overwrite it`, 'WX_BUILD_INVALID_OUT_DIR');
+  }
+  const entries = fs.readdirSync(outDirAbs);
+  if (entries.length === 0) return;
+  if (entries.includes(WX_BUILD_MARKER_FILE)) return;
+  if (force !== true) {
+    throw new WxBuildError(
+      `--out "${outDirAbs}" already exists, is non-empty, and has no ${WX_BUILD_MARKER_FILE} marker; refusing to write into it (nothing was deleted). Empty the directory, remove it, or pass --force to reuse it (only known generated entries are refreshed).`,
+      'WX_BUILD_INVALID_OUT_DIR',
+    );
+  }
+}
+
+function cleanWxBuildOutDir(outDirAbs, force) {
+  fs.mkdirSync(outDirAbs, { recursive: true });
+  const entries = fs.readdirSync(outDirAbs);
+  if (entries.length > 0 && !entries.includes(WX_BUILD_MARKER_FILE) && force !== true) {
+    throw new WxBuildError(
+      `--out "${outDirAbs}" already exists, is non-empty, and has no ${WX_BUILD_MARKER_FILE} marker; refusing to write into it (nothing was deleted). Empty the directory, remove it, or pass --force to reuse it (only known generated entries are refreshed).`,
+      'WX_BUILD_INVALID_OUT_DIR',
+    );
+  }
+  for (const name of WX_BUILD_KNOWN_GENERATED) {
+    fs.rmSync(path.join(outDirAbs, name), { recursive: true, force: true });
+  }
 }
 
 
@@ -88,7 +167,8 @@ export function slugFromAir1Path(p) {
 
 function assertInputModeExclusive(options) {
   const modes = [];
-  if (options.ir) modes.push('--ir');
+  const hasIr = Array.isArray(options.ir) ? options.ir.length > 0 : Boolean(options.ir);
+  if (hasIr) modes.push('--ir');
   if (options.templatesDir) modes.push('--templates');
   if (options.synthetic === true) modes.push('--synthetic');
   if (modes.length > 1) {
@@ -100,7 +180,8 @@ export function collectTemplateInputs(options = {}) {
   assertInputModeExclusive(options);
   const cwd = path.resolve(options.cwd || process.cwd());
   const inputs = [];
-  if (options.ir) {
+  const hasIrInput = Array.isArray(options.ir) ? options.ir.length > 0 : Boolean(options.ir);
+  if (hasIrInput) {
     const list = Array.isArray(options.ir) ? options.ir : [options.ir];
     for (const p of list) {
       const abs = path.resolve(cwd, String(p));
@@ -183,7 +264,7 @@ export function launcherGameJs(plan) {
     '        },',
     '        fail: function (error) {',
     "          console.error('[audit-wx-build] subpackage load failed: ' + name, error);",
-    '        },',
+    '        }',
     '      });',
     '    });',
     '  } else {',
@@ -208,7 +289,8 @@ function subpackageGameJs(gameId) {
 }
 
 export function planWxBuild(options = {}) {
-  const outDir = path.resolve(options.cwd || process.cwd(), options.outDir || DEFAULT_OUT_DIR);
+  const cwdAbs = path.resolve(options.cwd || process.cwd());
+  const outDir = path.resolve(cwdAbs, options.outDir || DEFAULT_OUT_DIR);
   const templates = collectTemplateInputs(options);
   if (templates.length === 0) {
     throw new WxBuildError('no template inputs (pass --ir <path.air1>, --templates <dir>, or --synthetic)', 'WX_BUILD_NO_INPUT');
@@ -221,11 +303,18 @@ export function planWxBuild(options = {}) {
   if (options.appId !== undefined && options.appId !== null && (typeof options.appId !== 'string' || !options.appId.trim())) {
     throw new WxBuildError('--appid must be a non-empty string', 'WX_BUILD_INVALID_APPID');
   }
+  assertSafeOutDir({
+    cwdAbs,
+    outDirAbs: outDir,
+    inputPaths: templates.map((t) => t.sourcePath).filter(Boolean),
+    force: options.force === true,
+  });
   return {
     outDir,
     appId: options.appId || 'audit-wx-build',
     templates,
     runGate: options.runGate !== false,
+    force: options.force === true,
   };
 }
 
@@ -234,15 +323,14 @@ export function buildWxPackage(options = {}) {
   const outDir = plan.outDir;
 
   // 1) 先对全部模板校验并载入字节（非法 AIR1 在写任何文件之前即拒绝，
-  //    outDir 不留半成品）。2) 校验通过后清空并重建 outDir 再写入，
-  //    避免重建同目录残留旧分包污染包体门。
+  //    outDir 不留半成品）。2) 校验通过后只删除已知生成项并重写，
+  //    避免同目录重建残留旧分包污染包体门（P2-1：不递归删 outDir 本体）。
   const loadedTemplates = plan.templates.map((item) => ({
     item,
     bytes: loadTemplateBytes(item, options),
   }));
 
-  fs.rmSync(outDir, { recursive: true, force: true });
-  fs.mkdirSync(outDir, { recursive: true });
+  cleanWxBuildOutDir(outDir, plan.force === true);
 
   const manifest = {
     deviceOrientation: 'portrait',
@@ -284,6 +372,14 @@ export function buildWxPackage(options = {}) {
     });
   }
 
+  const marker = {
+    schema: WX_BUILD_MARKER_SCHEMA,
+    tool: 'audit/tools/wx-build/build-wx.mjs',
+    schemaVersion: WX_BUILD_SCHEMA_VERSION,
+  };
+  writeTextFile(path.join(outDir, WX_BUILD_MARKER_FILE), `${JSON.stringify(marker, null, 2)}\n`);
+  written.push(WX_BUILD_MARKER_FILE);
+
   const buildInfo = {
     schemaVersion: WX_BUILD_SCHEMA_VERSION,
     evidenceLayer: WX_BUILD_EVIDENCE_LAYER,
@@ -292,6 +388,7 @@ export function buildWxPackage(options = {}) {
     subpackages: manifest.subpackages,
     air1: air1Manifest,
     files: written,
+    markerFile: WX_BUILD_MARKER_FILE,
   };
 
   let gate = null;
@@ -306,7 +403,7 @@ export function buildWxPackage(options = {}) {
 
 export function parseBuildWxArgs(argv) {
   if (!Array.isArray(argv)) throw new TypeError('argv must be an array');
-  const options = { ir: [], templatesDir: null, outDir: null, gameId: null, appId: null, synthetic: false, noGate: false, help: false };
+  const options = { ir: [], templatesDir: null, outDir: null, gameId: null, appId: null, synthetic: false, noGate: false, force: false, help: false };
   const needValue = (flag, idx) => {
     const v = argv[idx + 1];
     if (typeof v !== 'string' || !v || (v.startsWith('--') && v !== '--')) throw new Error(`option ${flag} requires a value`);
@@ -318,6 +415,7 @@ export function parseBuildWxArgs(argv) {
     if (arg === '--help' || arg === '-h') { options.help = true; continue; }
     if (arg === '--synthetic') { options.synthetic = true; continue; }
     if (arg === '--no-gate') { options.noGate = true; continue; }
+    if (arg === '--force') { options.force = true; continue; }
     const eq = arg.indexOf('=');
     const flag = eq > 0 && arg.startsWith('--') ? arg.slice(0, eq) : arg;
     if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid') {
@@ -349,13 +447,20 @@ export function parseBuildWxArgs(argv) {
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>]',
-    '  node tools/wx-build/build-wx.mjs --templates <dir> [--out <dir>]',
-    '  node tools/wx-build/build-wx.mjs --synthetic [--game <id>] [--out <dir>]',
+    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--force]',
+    '  node tools/wx-build/build-wx.mjs --templates <dir> [--out <dir>] [--force]',
+    '  node tools/wx-build/build-wx.mjs --synthetic [--game <id>] [--out <dir>] [--force]',
     '',
     'Output layout (default out/wx-build/, gitignored):',
     '  game.json / project.config.json / game.js (main package launcher)',
     '  games/<id>/package.bin (AIR1 bytes, uncompressed) + games/<id>/game.js',
+    '  wx-build.marker.json (marks a directory as a wx-build output)',
+    '',
+    '--out safety: the target must not equal the working directory, be the',
+    'filesystem root, or contain templates/inputs. A pre-existing non-empty',
+    'directory without wx-build.marker.json is refused unless --force is',
+    'passed; rebuilds only refresh known generated entries and never delete',
+    'unknown files.',
     '',
     'After writing, the existing wx-package-gate (fail-level) validates the',
     'output directory; any size failure exits non-zero. Pass --no-gate only',
@@ -387,6 +492,7 @@ export function runCli(argv, io = {}) {
       gameId: opts.gameId,
       appId: opts.appId,
       outDir: opts.outDir || DEFAULT_OUT_DIR,
+      force: opts.force === true,
       runGate: !opts.noGate,
     });
     stdout.write(`[wx-build] wrote ${buildInfo.files.length} file(s) to ${buildInfo.outDir}\n`);
