@@ -941,6 +941,17 @@ function pickDefined(obj, keys) {
   return undefined;
 }
 
+function pickNullish(obj, keys) {
+  // previousPen/out aliases keep the published `??` chain semantics: an
+  // explicit null means "inherit the next level", unlike pickDefined
+  // where null is a defined (e.g. epoch) value.
+  for (let i = 0; i < keys.length; i += 1) {
+    const v = safeField(obj, keys[i]);
+    if (v != null) return v;
+  }
+  return undefined;
+}
+
 function epochOfSource(source) {
   if (source == null || typeof source !== 'object') return undefined;
   const v = pickDefined(source, ['boundEpoch', 'prebakedEpoch', 'fontGeneration', 'epoch']);
@@ -1022,10 +1033,12 @@ export function measureSlotText(slotSpec, text, deps = {}) {
   const dirRtl = String(slot.direction !== undefined ? slot.direction : d.direction || '').toLowerCase() === 'rtl';
   const epochVal = epochNow !== undefined ? epochNow : slotEpoch;
 
-  const previousPenEarly = pickDefined(slot, ['previousPen', 'prevPen']) !== undefined
-    ? pickDefined(slot, ['previousPen', 'prevPen'])
-    : pickDefined(d, ['previousPen', 'prevPen']);
-  const outBufEarly = pickDefined(slot, ['out']) !== undefined ? pickDefined(slot, ['out']) : pickDefined(d, ['out']);
+  const slotPreviousPen = pickNullish(slot, ['previousPen', 'prevPen']);
+  const previousPenEarly = slotPreviousPen !== undefined
+    ? slotPreviousPen
+    : pickNullish(d, ['previousPen', 'prevPen']);
+  const slotOut = pickNullish(slot, ['out']);
+  const outBufEarly = slotOut !== undefined ? slotOut : pickNullish(d, ['out']);
   const prevSnapshot = previousPenEarly && outBufEarly && penSharesOutBuffersSafe(previousPenEarly, outBufEarly)
     ? trySnapshotPen(previousPenEarly)
     : null;
@@ -1066,9 +1079,10 @@ export function measureSlotText(slotSpec, text, deps = {}) {
     epochVal,
     outBufEarly,
   );
-  const previousPenLate = pickDefined(slot, ['previousPen', 'prevPen']) !== undefined
-    ? pickDefined(slot, ['previousPen', 'prevPen'])
-    : pickDefined(d, ['previousPen', 'prevPen']);
+  const lateSlotPreviousPen = pickNullish(slot, ['previousPen', 'prevPen']);
+  const previousPenLate = lateSlotPreviousPen !== undefined
+    ? lateSlotPreviousPen
+    : pickNullish(d, ['previousPen', 'prevPen']);
   const previousPen = prevSnapshot || previousPenLate;
   let previousPenMismatch = false;
   if (previousPen && epochNow !== undefined) {

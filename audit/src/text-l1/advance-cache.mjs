@@ -543,6 +543,9 @@ export class AdvanceCache {
     this._lastRevision = undefined;
     this._lastProfileHash = undefined;
     this._lastRawGeneration = undefined;
+    this._cachedGenTag = null;
+    this._cachedGenTagEpoch = undefined;
+    this._cachedGenTagMetricsRev = undefined;
     this._syncGeneration(true);
   }
 
@@ -842,18 +845,13 @@ export class AdvanceCache {
 
   resolveBaseAdvance(fontKeyId, codePoint) {
     this._syncGeneration();
-    const genSnapshot = [
-      this._lastEpoch,
-      this._lastMetricsRev,
-      this._lastRevision,
-      this._lastProfileHash,
-      this._lastRawGeneration,
-    ];
-    const genUnchanged = () => genSnapshot[0] === this._lastEpoch
-      && genSnapshot[1] === this._lastMetricsRev
-      && genSnapshot[2] === this._lastRevision
-      && genSnapshot[3] === this._lastProfileHash
-      && genSnapshot[4] === this._lastRawGeneration;
+    // Scalar snapshot (zero allocation on the per-glyph hot path); the
+    // unchanged check below inlines the comparison after resolution.
+    const snapEpoch = this._lastEpoch;
+    const snapMetricsRev = this._lastMetricsRev;
+    const snapRevision = this._lastRevision;
+    const snapProfileHash = this._lastProfileHash;
+    const snapRawGeneration = this._lastRawGeneration;
     const cp = (typeof codePoint === 'number' && Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= MAX_CODE_POINT)
       ? codePoint
       : normalizeCodePoint(codePoint);
@@ -881,7 +879,11 @@ export class AdvanceCache {
       // A resolver/table that bumps the generation mid-resolution must not
       // store a stale-generation value under the new generation. The
       // in-flight value is still returned to its caller, just not cached.
-      if (genUnchanged()) {
+      if (snapEpoch === this._lastEpoch
+        && snapMetricsRev === this._lastMetricsRev
+        && snapRevision === this._lastRevision
+        && snapProfileHash === this._lastProfileHash
+        && snapRawGeneration === this._lastRawGeneration) {
         this.setCharAdvance(fontKeyId, cp, base);
       }
       return base;
@@ -891,10 +893,19 @@ export class AdvanceCache {
 
   generationTag() {
     this._syncGeneration();
-    return {
-      epoch: this._lastEpoch !== undefined ? this._lastEpoch : this._lastRawGeneration,
-      metricsRev: this._lastMetricsRev !== undefined ? this._lastMetricsRev : (typeof this._lastRawGeneration === 'number' ? this._lastRawGeneration : undefined),
-    };
+    const epoch = this._lastEpoch !== undefined ? this._lastEpoch : this._lastRawGeneration;
+    const metricsRev = this._lastMetricsRev !== undefined ? this._lastMetricsRev : (typeof this._lastRawGeneration === 'number' ? this._lastRawGeneration : undefined);
+    const cached = this._cachedGenTag;
+    if (cached !== null && cached.epoch === epoch && cached.metricsRev === metricsRev) {
+      if (cached.epoch === this._cachedGenTagEpoch && cached.metricsRev === this._cachedGenTagMetricsRev) {
+        return cached;
+      }
+    }
+    const tag = { epoch, metricsRev };
+    this._cachedGenTag = tag;
+    this._cachedGenTagEpoch = epoch;
+    this._cachedGenTagMetricsRev = metricsRev;
+    return tag;
   }
 
   _callKerningResolver(fontKeyId, left, right) {

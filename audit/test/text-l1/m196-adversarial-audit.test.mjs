@@ -196,6 +196,58 @@ test('M196-3b: kerning resolver that bumps generation mid-resolution does not po
   assert.equal(calls, 2);
 });
 
+test('M196-4a: explicit null previousPen/out on the slot falls back to deps (baseline ?? chain, published semantics)', () => {
+  // Baseline computed the previous pen/out with `??`, so an explicit null
+  // on the slot meant "inherit deps"; only `undefined`/absent rejected.
+  const mPrev = measureSlotText({ ...base, previousPen: null }, 'AV', { previousPen: goodPen });
+  assert.ok(mPrev.delta, 'null slot.previousPen must inherit deps.previousPen');
+  assert.equal(mPrev.delta.reason, 'position-unchanged');
+
+  const mPrevAlias = measureSlotText({ ...base, prevPen: null }, 'AV', { prevPen: goodPen });
+  assert.ok(mPrevAlias.delta, 'null slot.prevPen must inherit deps.prevPen');
+  assert.equal(mPrevAlias.delta.reason, 'position-unchanged');
+
+  const mBothNull = measureSlotText(
+    { ...base, previousPen: null, prevPen: null },
+    'AV',
+    { previousPen: null, prevPen: null },
+  );
+  assert.equal(mBothNull.delta, null, 'null on both levels still means no previous pen');
+
+  const depsOut = { codePoints: new Uint32Array(4), x: new Float32Array(4), widths: new Float32Array(4) };
+  const mOut = measureSlotText({ ...base, out: null }, 'AV', { out: depsOut });
+  assert.equal(mOut.pen.codePoints.buffer, depsOut.codePoints.buffer, 'null slot.out must inherit the deps.out buffer');
+  assert.equal(mOut.pen.widths.buffer, depsOut.widths.buffer);
+  assert.equal(mOut.pen.width, 21);
+});
+
+test('M196-4b: AdvanceCache.generationTag is allocation-free while the generation is stable', () => {
+  // Zero-allocation hot path (M119): resolveBaseAdvance runs per glyph and
+  // penRunCore reads the tag twice per run, so neither may allocate on the
+  // stable-generation path. A reused tag proves no per-call object exists;
+  // a generation bump must still surface as a fresh tag (and a caller
+  // mutating a tag must not corrupt the cache's own state).
+  const ctrl = new FontGenerationController({ epoch: 1, metricsRev: 1, prebakedVerified: true });
+  const cache = new AdvanceCache({ generation: ctrl, advanceTable: advMap });
+  const tag1 = cache.generationTag();
+  assert.equal(tag1.epoch, 1);
+  assert.equal(tag1.metricsRev, 1);
+  assert.equal(cache.generationTag(), tag1, 'stable generation reuses the tag object (zero allocation)');
+  tag1.epoch = 999;
+  assert.equal(cache.generationTag().epoch, 1, 'caller mutation must not corrupt cache state');
+  ctrl.invalidate('m196-4b');
+  const tag2 = cache.generationTag();
+  assert.notEqual(tag2, tag1, 'generation bump surfaces as a fresh tag');
+  assert.equal(tag2.epoch, 2);
+  assert.equal(cache.generationTag(), tag2);
+
+  const unbound = new AdvanceCache({ advanceTable: advMap });
+  const u1 = unbound.generationTag();
+  assert.equal(u1.epoch, undefined);
+  assert.equal(u1.metricsRev, undefined);
+  assert.equal(unbound.generationTag(), u1, 'unbound cache also reuses its stable tag');
+});
+
 test('M196-3c: penRun never assembles tier-1 geometry from mixed generations (cache bound to controller)', () => {
   const ctrl = new FontGenerationController({ epoch: 1, metricsRev: 1, prebakedVerified: true });
   let bumped = false;
