@@ -141,10 +141,20 @@ function sanitizeReasonText(value) {
 function containsWindowsOrUnixAbsolutePath(value) {
   if (typeof value !== 'string') return false;
   const v = value.trim();
-  return /^[A-Za-z]:[\\/]/.test(v)
+  if (/^[A-Za-z]:[\\/]/.test(v)
     || /^file:\/\//i.test(v)
     || v.startsWith('/')
-    || v.startsWith('\\');
+    || v.startsWith('\\')) {
+    return true;
+  }
+  if (/^[A-Za-z][\w+.-]*:/.test(v)) {
+    const rest = v.slice(v.indexOf(':') + 1);
+    if (/^[\\/]/.test(rest) || /^[A-Za-z]:[\\/]/.test(rest) || /^\/\//.test(rest) || /^file:\/\//i.test(rest)) {
+      return true;
+    }
+    if (rest.includes('://')) return true;
+  }
+  return /:(?:[A-Za-z]:)?[\\/]/.test(v) || /:\/\//.test(v);
 }
 
 function sanitizeReportStrings(value) {
