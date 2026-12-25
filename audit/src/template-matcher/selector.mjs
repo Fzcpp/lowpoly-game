@@ -14,30 +14,90 @@ function compareCodeUnits(a, b) {
 }
 
 function stableStringifyForSort(value, seen) {
-  if (value === null || value === undefined) return '';
+  if (value === null) return 'null';
   const t = typeof value;
-  if (t === 'string') return value;
-  if (t === 'number' || t === 'boolean' || t === 'bigint') return String(value);
-  if (t !== 'object') return String(value);
+  if (t === 'string') return `s:${JSON.stringify(value)}`;
+  if (t === 'number') {
+    if (Number.isNaN(value)) return 'n:NaN';
+    if (value === Infinity) return 'n:Infinity';
+    if (value === -Infinity) return 'n:-Infinity';
+    if (Object.is(value, -0)) return 'n:-0';
+    return `n:${JSON.stringify(value)}`;
+  }
+  if (t === 'boolean') return value ? 'b:true' : 'b:false';
+  if (t === 'bigint') return `bi:${value.toString()}`;
+  if (t === 'undefined') return 'undefined';
+  if (t === 'symbol') return `sym:${JSON.stringify(String(value))}`;
+  if (t === 'function') return `fn:${JSON.stringify(value.name || '')}`;
   const cache = seen || new Set();
   if (cache.has(value)) return '[circular]';
   cache.add(value);
   try {
+    const tag = Object.prototype.toString.call(value);
     if (Array.isArray(value)) {
-      return `[${value.map((item) => stableStringifyForSort(item, cache)).join(',')}]`;
+      return `arr:[${value.map((item) => stableStringifyForSort(item, cache)).join(',')}]`;
+    }
+    if (ArrayBuffer.isView(value)) {
+      if (value instanceof DataView || tag === '[object DataView]') {
+        const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        return `dv:[${Array.from(bytes).join(',')}]`;
+      }
+      return `ta:${tag}:[${Array.from(value, (item) => stableStringifyForSort(item, cache)).join(',')}]`;
+    }
+    if (tag === '[object ArrayBuffer]' && value instanceof ArrayBuffer) {
+      return `ab:[${Array.from(new Uint8Array(value)).join(',')}]`;
+    }
+    if (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) {
+      return `sab:[${Array.from(new Uint8Array(value)).join(',')}]`;
+    }
+    if (tag === '[object Date]' && value instanceof Date) {
+      const ms = value.getTime();
+      return `date:${Number.isNaN(ms) ? 'NaN' : ms}`;
+    }
+    if (tag === '[object RegExp]' && value instanceof RegExp) {
+      return `re:${JSON.stringify(value.source)}:${value.flags}`;
+    }
+    if (tag === '[object Map]' && value instanceof Map) {
+      const parts = [];
+      for (const [entryKey, entryValue] of value) {
+        parts.push(`${stableStringifyForSort(entryKey, cache)}=>${stableStringifyForSort(entryValue, cache)}`);
+      }
+      parts.sort(compareCodeUnits);
+      return `map:${parts.length}:[${parts.join(',')}]`;
+    }
+    if (tag === '[object Set]' && value instanceof Set) {
+      const parts = [];
+      for (const item of value) parts.push(stableStringifyForSort(item, cache));
+      parts.sort(compareCodeUnits);
+      return `set:${parts.length}:[${parts.join(',')}]`;
     }
     const keys = Object.keys(value).sort(compareCodeUnits);
-    return `{${keys.map((k) => `${k}:${stableStringifyForSort(value[k], cache)}`).join(',')}}`;
+    const parts = keys.map((k) => `${JSON.stringify(k)}:${stableStringifyForSort(value[k], cache)}`);
+    const symbolKeys = Object.getOwnPropertySymbols(value)
+      .filter((key) => Object.prototype.propertyIsEnumerable.call(value, key))
+      .map((key) => ({
+        tag: JSON.stringify(String(key)),
+        serialized: stableStringifyForSort(value[key], cache),
+      }))
+      .sort((a, b) => compareCodeUnits(a.tag, b.tag) || compareCodeUnits(a.serialized, b.serialized));
+    for (const item of symbolKeys) parts.push(`symkey:${item.tag}:${item.serialized}`);
+    return `obj:${parts.length}:{${parts.join(',')}}`;
   } finally {
     cache.delete(value);
   }
 }
 
+const ENTRY_SORT_KEY_CACHE = new WeakMap();
+
 function entrySortKey(entry) {
+  const cached = ENTRY_SORT_KEY_CACHE.get(entry);
+  if (cached !== undefined) return cached;
   const templateId = entry.templateId === undefined || entry.templateId === null ? '' : String(entry.templateId);
   const templateSourceId = entry.templateSourceId === undefined || entry.templateSourceId === null ? '' : String(entry.templateSourceId);
   const componentShapeKey = entry.componentShapeKey === undefined || entry.componentShapeKey === null ? '' : String(entry.componentShapeKey);
-  return `${templateId}\u0000${templateSourceId}\u0000${componentShapeKey}\u0000${stableStringifyForSort(entry)}`;
+  const key = `${templateId}\u0000${templateSourceId}\u0000${componentShapeKey}\u0000${stableStringifyForSort(entry)}`;
+  ENTRY_SORT_KEY_CACHE.set(entry, key);
+  return key;
 }
 
 function stableEntryOrder(entries) {
@@ -47,8 +107,34 @@ function stableEntryOrder(entries) {
     .map((item) => item.entry);
 }
 
+function defineClonedProperty(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function cloneArrayBufferView(value) {
+  if (value instanceof DataView || Object.prototype.toString.call(value) === '[object DataView]') {
+    const buffer = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    return new DataView(buffer);
+  }
+  const proto = Object.getPrototypeOf(value);
+  const ctor = proto && proto.constructor;
+  try {
+    if (typeof ctor === 'function') return new ctor(value);
+  } catch {
+    // fall through to a byte copy when the view cannot be reconstructed from its own constructor
+  }
+  return new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
+}
+
 function cloneRegistryValue(value, seen) {
-  if (value === null || typeof value !== 'object') return value;
+  if (value === null) return value;
+  const type = typeof value;
+  if (type !== 'object') return value;
   const cache = seen || new Map();
   if (cache.has(value)) return cache.get(value);
   if (Array.isArray(value)) {
@@ -57,14 +143,56 @@ function cloneRegistryValue(value, seen) {
     for (const item of value) out.push(cloneRegistryValue(item, cache));
     return out;
   }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return value;
+  if (ArrayBuffer.isView(value)) {
+    const out = cloneArrayBufferView(value);
+    cache.set(value, out);
+    return out;
+  }
+  const tag = Object.prototype.toString.call(value);
+  if (tag === '[object ArrayBuffer]' && value instanceof ArrayBuffer) {
+    const out = value.slice(0);
+    cache.set(value, out);
+    return out;
+  }
+  if (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) {
+    const out = new SharedArrayBuffer(value.byteLength);
+    new Uint8Array(out).set(new Uint8Array(value));
+    cache.set(value, out);
+    return out;
+  }
+  if (tag === '[object Date]' && value instanceof Date) {
+    const out = new Date(value.getTime());
+    cache.set(value, out);
+    return out;
+  }
+  if (tag === '[object RegExp]' && value instanceof RegExp) {
+    const out = new RegExp(value.source, value.flags);
+    out.lastIndex = value.lastIndex;
+    cache.set(value, out);
+    return out;
+  }
+  if (tag === '[object Map]' && value instanceof Map) {
+    const out = new Map();
+    cache.set(value, out);
+    for (const [entryKey, entryValue] of value) {
+      out.set(cloneRegistryValue(entryKey, cache), cloneRegistryValue(entryValue, cache));
+    }
+    return out;
+  }
+  if (tag === '[object Set]' && value instanceof Set) {
+    const out = new Set();
+    cache.set(value, out);
+    for (const item of value) out.add(cloneRegistryValue(item, cache));
+    return out;
+  }
   const out = {};
   cache.set(value, out);
-  for (const key of Object.keys(value)) out[key] = cloneRegistryValue(value[key], cache);
+  for (const key of Object.keys(value)) {
+    defineClonedProperty(out, key, cloneRegistryValue(value[key], cache));
+  }
   for (const key of Object.getOwnPropertySymbols(value)) {
     if (Object.prototype.propertyIsEnumerable.call(value, key)) {
-      out[key] = cloneRegistryValue(value[key], cache);
+      defineClonedProperty(out, key, cloneRegistryValue(value[key], cache));
     }
   }
   return out;
@@ -72,15 +200,33 @@ function cloneRegistryValue(value, seen) {
 
 function deepFreezeRegistryValue(value, seen) {
   if (value === null || typeof value !== 'object') return value;
+  if (ArrayBuffer.isView(value)) return value;
   const cache = seen || new Set();
   if (cache.has(value)) return value;
   cache.add(value);
   if (Array.isArray(value)) {
     for (const item of value) deepFreezeRegistryValue(item, cache);
   } else {
-    for (const key of Object.keys(value)) deepFreezeRegistryValue(value[key], cache);
-    for (const key of Object.getOwnPropertySymbols(value)) {
-      if (Object.prototype.propertyIsEnumerable.call(value, key)) deepFreezeRegistryValue(value[key], cache);
+    const tag = Object.prototype.toString.call(value);
+    if (tag === '[object Map]' && value instanceof Map) {
+      for (const [entryKey, entryValue] of value) {
+        deepFreezeRegistryValue(entryKey, cache);
+        deepFreezeRegistryValue(entryValue, cache);
+      }
+    } else if (tag === '[object Set]' && value instanceof Set) {
+      for (const item of value) deepFreezeRegistryValue(item, cache);
+    } else if (
+      (tag === '[object Date]' && value instanceof Date)
+      || (tag === '[object RegExp]' && value instanceof RegExp)
+      || (tag === '[object ArrayBuffer]' && value instanceof ArrayBuffer)
+      || (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer)
+    ) {
+      // built-in internal slots stay mutable under Object.freeze; isolation comes from cloning at boundaries
+    } else {
+      for (const key of Object.keys(value)) deepFreezeRegistryValue(value[key], cache);
+      for (const key of Object.getOwnPropertySymbols(value)) {
+        if (Object.prototype.propertyIsEnumerable.call(value, key)) deepFreezeRegistryValue(value[key], cache);
+      }
     }
   }
   return Object.freeze(value);
@@ -862,7 +1008,7 @@ export function createTemplateSelector(options = {}) {
   return {
     matchElement,
     batchMatchSnapshot,
-    entries: Object.freeze(entries.slice()),
+    entries: Object.freeze(entries.map((entry) => deepFreezeRegistryValue(cloneRegistryValue(entry)))),
     size: entries.length,
   };
 }
