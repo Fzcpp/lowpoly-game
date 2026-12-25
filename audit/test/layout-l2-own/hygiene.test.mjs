@@ -153,11 +153,22 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2: Fx hasher for internal map
   // M285-r2 (review P2 fixes, comment/visibility only): removed unused
   // HashMap/HashSet import in layout/cache.rs, narrowed LayoutCache::new to
   // pub(crate) (kills private_interfaces; all callers in-crate), and rewrote
-  // the FxHasher safety comment. Two fresh builds byte-identical; codegen
-  // shifted 526 -> 525 functions (dead pub constructor now DCE-eligible in
-  // cdylib; remaining bodies same-size, call indices renumbered), artifact
-  // 584,617 -> 584,723 B, exports 23 / imports 0 unchanged. Behavior proven
-  // by cargo test + targeted node suite below (see commit message).
+  // the FxHasher safety comment. Two fresh builds byte-identical. Codegen
+  // shift vs r1 (reviewer-measured on unstripped rebuilds; a controlled
+  // build with only the visibility change reproduces r2's code/func/export/
+  // elem sections exactly, so comments and the unused import have zero
+  // codegen effect): LayoutCache::new was already DCE'd in r1 and is not
+  // the body that disappeared; the removed body is
+  // LayoutCache::new_with_scratch (1,995 B standalone in r1), inlined into
+  // its sole remaining caller SessionTree::layout_and_write
+  // (12,890 -> 14,994 B, +2,104 B) - function count 526 -> 525, function
+  // order permuted, remaining bodies not all same-size (net body bytes
+  // +109: code section +107 incl. LEB, func section -1, total +106 =
+  // 584,723 B). The data section keeps its 30,751 B size but differs in
+  // 117 bytes: panic-location line numbers shifted by the +31 lines added
+  // to the audit_abi.rs doc comment. Exports 23 / imports 0 unchanged.
+  // Behavior proven by cargo test + targeted node suite below (see commit
+  // message).
   assert.equal(bytes.byteLength, 584723, `audit_layout_kernel.wasm size expected 584723, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
