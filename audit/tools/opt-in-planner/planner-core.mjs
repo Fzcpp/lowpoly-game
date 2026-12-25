@@ -15,6 +15,20 @@ export const DEFAULT_PLANNER_GAME_ID = 'clash-royale';
 
 const IDENT_RE = /^[A-Za-z_$][\w$-]*$/;
 const INTRINSIC_WIDTH_ISOLATION_FLAG = 0x01;
+const RESERVED_COMPONENT_KEYS = new Set(['enabled', '__proto__']);
+
+const TARGET_TYPE_POOL = Object.freeze({
+  f32: 'f32', float32: 'f32',
+  u32: 'u32', uint32: 'u32',
+  i32: 'u32', int32: 'u32',
+  u16: 'u16', uint16: 'u16',
+  u8: 'u8', uint8: 'u8',
+  i16: 'u16', int16: 'u16',
+});
+
+const POOL_FOR_TARGET_CODE = Object.freeze({ 1: 'f32', 2: 'u32', 3: 'u32', 4: 'u16', 5: 'u8', 6: 'u16' });
+const POOL_BYTES = Object.freeze({ f32: 4, u32: 4, i32: 4, u16: 2, u8: 1 });
+const POOL_ORDER = Object.freeze(['f32', 'u32', 'i32', 'u16', 'u8']);
 
 const KIND_CODE_TO_TYPE = Object.freeze({
   1: 'text',
@@ -100,6 +114,19 @@ function ownHas(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
+function setOwnKey(obj, key, value) {
+  Object.defineProperty(obj, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function align4(value) {
+  return Math.ceil(value / 4) * 4;
+}
+
 function sanitizeReasonText(value) {
   if (value === undefined || value === null) return '';
   return String(value).replace(/[A-Za-z]:\\[^\s]+|\/[^\s]+/g, '<path>');
@@ -140,8 +167,8 @@ export function deriveRuntimeTemplateId(raw, options = {}) {
 
 function normalizeSlotType(rawSlot) {
   const candidates = [
-    rawSlot.slotType,
     rawSlot.type,
+    rawSlot.slotType,
     rawSlot.kind,
     rawSlot.slotKind,
     rawSlot.m0aSlotType,
@@ -211,28 +238,48 @@ function normalizeDescriptorSlot(rawSlot, position) {
     : (Number.isInteger(rawSlot.localSlotIndex)
       ? rawSlot.localSlotIndex
       : (Number.isInteger(rawSlot.slotLocalIndex) ? rawSlot.slotLocalIndex : position));
-  const byteOffset = Number.isInteger(rawSlot.byteOffset)
+  const rawByteOffset = rawSlot.byteOffset !== undefined
     ? rawSlot.byteOffset
-    : (Number.isInteger(rawSlot.fieldByteOffset) ? rawSlot.fieldByteOffset : null);
+    : (rawSlot.fieldByteOffset !== undefined ? rawSlot.fieldByteOffset : rawSlot.fieldByteOffsetInInstanceBlock);
+  const hasByteOffsetValue = rawByteOffset !== undefined && rawByteOffset !== null;
+  const byteOffset = hasByteOffsetValue ? rawByteOffset : null;
+  const rawTarget = rawSlot.targetType !== undefined ? rawSlot.targetType : rawSlot.targetTypeCode;
+  const targetTypeName = typeof rawTarget === 'string'
+    ? rawTarget
+    : (typeof rawTarget === 'number' && POOL_FOR_TARGET_CODE[rawTarget] ? POOL_FOR_TARGET_CODE[rawTarget] : null);
+  const targetPoolKey = typeof rawTarget === 'number'
+    ? (POOL_FOR_TARGET_CODE[rawTarget] || null)
+    : (typeof rawTarget === 'string' ? (TARGET_TYPE_POOL[rawTarget.toLowerCase()] || null) : null);
+  const attrMatch = /^AttrSlot_([A-Za-z_:][A-Za-z0-9_:.-]*)_[0-9]+(?:__[0-9]+)?$/.exec(name);
+  const inferredAttrName = typeof rawSlot.attrName === 'string'
+    ? rawSlot.attrName
+    : (attrMatch ? attrMatch[1] : (rawSlot.m0aSlotType === 'AttrSlot' ? undefined : undefined));
   return {
     name,
+    syntheticNameUncertain: rawSlot.syntheticNameUncertain === true,
     localIndex,
     type: domKindHint ? null : type,
     domKindHint,
-    targetType: typeof rawSlot.targetType === 'string' ? rawSlot.targetType : null,
+    targetType: targetTypeName,
+    targetTypeCode: typeof rawTarget === 'number' ? rawTarget : (typeof rawTarget === 'string' ? ({ f32: 1, float32: 1, u32: 2, uint32: 2, i32: 3, int32: 3, u16: 4, uint16: 4, u8: 5, uint8: 5, i16: 6, int16: 6 })[rawTarget.toLowerCase()] || null : null),
+    poolKey: targetPoolKey,
     byteOffset,
+    hasExplicitByteOffset: hasByteOffsetValue,
+    widthByteOffset: Number.isInteger(rawSlot.widthByteOffset) ? rawSlot.widthByteOffset : (Number.isInteger(rawSlot.textWidthByteOffset) ? rawSlot.textWidthByteOffset : null),
+    contentByteOffset: Number.isInteger(rawSlot.contentByteOffset) ? rawSlot.contentByteOffset : (Number.isInteger(rawSlot.contentFieldByteOffset) ? rawSlot.contentFieldByteOffset : null),
     slotFlags,
     intrinsicWidthIsolation: iso.value,
     isoFlagBit: iso.fromFlags || iso.value,
     m0aSlotType: typeof rawSlot.m0aSlotType === 'string' ? rawSlot.m0aSlotType : null,
     stateIds: Array.isArray(rawSlot.stateIds) ? rawSlot.stateIds.slice() : undefined,
+    fixedOuterFrame: rawSlot.fixedOuterFrame === true ? true : undefined,
     ownerNodeLocalIndex: Number.isInteger(rawSlot.ownerNodeLocalIndex) ? rawSlot.ownerNodeLocalIndex : null,
     min: typeof rawSlot.min === 'number' && Number.isFinite(rawSlot.min) && rawSlot.min >= 0 ? rawSlot.min : undefined,
     max: typeof rawSlot.max === 'number' && Number.isFinite(rawSlot.max) && rawSlot.max >= 0 ? rawSlot.max : undefined,
     statePatch: rawSlot.statePatch !== undefined ? rawSlot.statePatch : null,
     fieldName: typeof rawSlot.fieldName === 'string' ? rawSlot.fieldName : null,
     rawDomKind: rawSlot.domKind !== undefined ? rawSlot.domKind : (rawSlot.writeKind !== undefined ? rawSlot.writeKind : null),
-    attrName: typeof rawSlot.attrName === 'string' ? rawSlot.attrName : undefined,
+    attrName: inferredAttrName,
     prop: typeof rawSlot.prop === 'string' ? rawSlot.prop : (typeof rawSlot.property === 'string' ? rawSlot.property : undefined),
     selector: typeof rawSlot.selector === 'string' ? rawSlot.selector : undefined,
     stateMap: isPlainObject(rawSlot.stateMap) ? rawSlot.stateMap : undefined,
@@ -283,6 +330,9 @@ function normalizeTemplateRecord(raw, contextLabel, sourceLabel) {
     skeletonKey: typeof raw.skeletonKey === 'string' ? raw.skeletonKey : null,
     nodeCount: Number.isInteger(raw.nodeCount) ? raw.nodeCount : (Number.isInteger(raw.skeletonElementCount) ? raw.skeletonElementCount : null),
     flags,
+    defaultBytes: isPlainObject(raw.defaultBytes) ? raw.defaultBytes : null,
+    states: Array.isArray(raw.states) ? raw.states : [],
+    bridgeOptions: isPlainObject(raw.bridgeOptions) ? raw.bridgeOptions : null,
     syntheticSlotOffsets,
     slots: normalizedSlots,
     slotsProvided: rawSlots !== null,
@@ -305,7 +355,7 @@ function isTemplateLike(value) {
 function toTemplateList(value, label, inheritedGameId) {
   if (value === undefined || value === null) return [];
   if (Array.isArray(value)) {
-    return value.flatMap((item, i) => toTemplateList(item, `${label}[${i}]`, inheritedGameId));
+    return value.flatMap((item) => toTemplateList(item, label, inheritedGameId));
   }
   if (isTemplateLike(value)) {
     const withGame = inheritedGameId !== undefined && value.gameId === undefined ? { ...value, gameId: inheritedGameId } : value;
@@ -325,19 +375,19 @@ function toTemplateList(value, label, inheritedGameId) {
       const item = value[key];
       const keyGameId = KNOWN_GAME_IDS.includes(key) ? key : inheritedGameId;
       if (Array.isArray(item)) {
-        out.push(...toTemplateList(item, `${label}.${key}`, keyGameId));
+        out.push(...toTemplateList(item, label, keyGameId));
       } else if (isPlainObject(item)) {
         if (Array.isArray(item.slots) || Array.isArray(item.descriptors)) {
-          out.push(...toTemplateList({ ...item, gameId: item.gameId || keyGameId }, `${label}.${key}`, keyGameId));
+          out.push(...toTemplateList({ ...item, gameId: item.gameId || keyGameId }, label, keyGameId));
         } else if (item.templateId !== undefined || item.templateSourceId !== undefined || item.runtimeTemplateId !== undefined) {
           if (typeof item.templateId === 'string') {
-            const t = normalizeTemplateRecord({ ...item, gameId: item.gameId || keyGameId }, `${label}.${key}`, label);
+            const t = normalizeTemplateRecord({ ...item, gameId: item.gameId || keyGameId }, label, label);
             out.push(t);
           } else {
-            out.push(...toTemplateList({ ...item, gameId: item.gameId || keyGameId }, `${label}.${key}`, keyGameId));
+            out.push(...toTemplateList({ ...item, gameId: item.gameId || keyGameId }, label, keyGameId));
           }
         } else if (item.templates !== undefined || item.descriptors !== undefined) {
-          out.push(...toTemplateList(item, `${label}.${key}`, keyGameId));
+          out.push(...toTemplateList(item, label, keyGameId));
         }
       }
     }
@@ -419,7 +469,7 @@ function extractM0bSignals(m0bReports) {
 function buildTemplateIndex(input) {
   const records = [];
   const addList = (value, label) => {
-    for (const t of toTemplateList(value, label)) records.push(t);
+    for (const t of toTemplateList(value, label)) records.push({ ...t, originLabel: label });
   };
   addList(input.templates, 'input.templates');
   addList(input.templateDescriptors, 'input.templateDescriptors');
@@ -437,53 +487,83 @@ function buildTemplateIndex(input) {
     const manifest = input.manifest;
     if (isPlainObject(manifest) && Array.isArray(manifest.games) && manifest.games.some((g) => isPlainObject(g) && Array.isArray(g.templates) && g.templates.some((t) => isPlainObject(t) && (t.templateSourceId !== undefined || Array.isArray(t.slots))))) {
       const binaryDescriptors = input.templateDescriptors !== undefined ? toTemplateList(input.templateDescriptors, 'input.templateDescriptors') : [];
-      for (const game of manifest.games) {
+      for (const game of manifest.games.slice().sort((a, b) => compareCodeUnit(String(a && (a.gameId || a.id) || ''), String(b && (b.gameId || b.id) || '')))) {
         if (!isPlainObject(game) || !Array.isArray(game.templates)) continue;
         const gameId = game.gameId || game.id;
         const m0aGame = isPlainObject(input.m0aReport) && Array.isArray(input.m0aReport.games)
-          ? input.m0aReport.games.find((g) => isPlainObject(g) && (g.id === gameId || g.gameId === gameId))
+          ? input.m0aReport.games.slice().sort((a, b) => compareCodeUnit(String(a && (a.id || a.gameId) || ''), String(b && (b.id || b.gameId) || ''))).find((g) => isPlainObject(g) && (g.id === gameId || g.gameId === gameId))
           : null;
-        const enriched = game.templates.map((t) => {
+        const enriched = game.templates.slice().sort((a, b) => compareCodeUnit(String(a && a.templateSourceId || ''), String(b && b.templateSourceId || '')) || compareCodeUnit(String(a && a.variantKey || ''), String(b && b.variantKey || ''))).map((t) => {
           const m0aTpl = m0aGame && Array.isArray(m0aGame.topTemplates)
-            ? m0aGame.topTemplates.find((x) => isPlainObject(x) && x.templateSourceId === t.templateSourceId)
+            ? m0aGame.topTemplates.slice().sort((a, b) => compareCodeUnit(String(a && a.templateSourceId || ''), String(b && b.templateSourceId || ''))).find((x) => isPlainObject(x) && x.templateSourceId === t.templateSourceId)
             : null;
-          const mergedT = !Array.isArray(t.variationEvidence) && m0aTpl && Array.isArray(m0aTpl.variationEvidence)
+          const hasOwnEvidence = Array.isArray(t.variationEvidence) && t.variationEvidence.length > 0;
+          const mergedT = !hasOwnEvidence && m0aTpl && Array.isArray(m0aTpl.variationEvidence)
             ? { ...t, variationEvidence: m0aTpl.variationEvidence }
             : t;
           return enrichManifestTemplate(mergedT, gameId, binaryDescriptors, manifest);
         });
-        addList(enriched, 'input.manifest.templates');
+        for (const t of enriched) {
+          const record = normalizeTemplateRecord(t, 'input.manifest.templates', 'input.manifest.templates');
+          records.push({ ...record, originLabel: 'input.manifest.templates' });
+        }
       }
     } else {
       addList(manifest, 'input.manifest');
     }
   }
 
+  const canonicalRecord = (record) => JSON.stringify([
+    record.slotsProvided ? 1 : 0,
+    record.slots.map((s) => [s.name, s.type, s.targetType, s.byteOffset, s.slotFlags, s.localIndex]),
+    record.gameId || '',
+    record.syntheticSlotOffsets ? 1 : 0,
+    record.componentShapeKey || '',
+    record.templateSourceId || '',
+    record.variantKey || '',
+  ]);
+  const manifestRuntimeIds = new Set(records.filter((r) => r.originLabel === 'input.manifest.templates').map((r) => r.runtimeTemplateId));
   const byRuntimeId = new Map();
-  const allRecords = [...records];
-  for (const record of allRecords) {
-    const existing = byRuntimeId.get(record.runtimeTemplateId);
-    if (!existing) {
-      byRuntimeId.set(record.runtimeTemplateId, { ...record });
-      continue;
-    }
-    const merged = { ...existing };
-    const seenNames = new Set(existing.slots.map((s) => s.name));
-    for (const s of record.slots) {
-      if (!seenNames.has(s.name) || (seenNames.has(s.name) && !existing.slotsProvided && record.slotsProvided)) {
-        if (!existing.slotsProvided && record.slotsProvided) {
-          merged.slots = merged.slots.filter((x) => x.name !== s.name);
+  const groupedByRuntimeId = new Map();
+  for (const record of records) {
+    if (manifestRuntimeIds.has(record.runtimeTemplateId) && record.originLabel !== 'input.manifest.templates') continue;
+    if (!groupedByRuntimeId.has(record.runtimeTemplateId)) groupedByRuntimeId.set(record.runtimeTemplateId, []);
+    groupedByRuntimeId.get(record.runtimeTemplateId).push(record);
+  }
+  const sortedRuntimeIds = Array.from(groupedByRuntimeId.keys()).sort(compareCodeUnit);
+  for (const runtimeId of sortedRuntimeIds) {
+    const group = groupedByRuntimeId.get(runtimeId).slice().sort((a, b) => compareCodeUnit(canonicalRecord(a), canonicalRecord(b)));
+    let merged = { ...group[0], slots: group[0].slots.slice() };
+    for (let i = 1; i < group.length; i += 1) {
+      const record = group[i];
+      const existing = merged;
+      const next = { ...existing };
+      const bySlotName = new Map(existing.slots.map((s) => [s.name, s]));
+      for (const s of record.slots) {
+        if (!bySlotName.has(s.name)) {
+          next.slots.push(s);
+          bySlotName.set(s.name, s);
+        } else {
+          const cur = bySlotName.get(s.name);
+          const patched = { ...cur };
+          for (const field of ['m0aSlotType', 'attrName', 'stateIds', 'min', 'max']) {
+            if ((patched[field] === undefined || patched[field] === null) && s[field] !== undefined && s[field] !== null) {
+              patched[field] = s[field];
+            }
+          }
+          bySlotName.set(s.name, patched);
         }
-        merged.slots.push(s);
-        seenNames.add(s.name);
       }
+      next.slots = Array.from(bySlotName.values());
+      if (!existing.slotsProvided && record.slotsProvided) next.slotsProvided = true;
+      for (const field of ['gameId', 'templateSourceId', 'variantKey', 'componentShapeKey', 'tagShapeKey', 'skeletonKey', 'm0aSlotCounts', 'externalDeps', 'variationEvidence', 'defaultBytes', 'states', 'bridgeOptions']) {
+        if (next[field] === undefined || next[field] === null) next[field] = record[field];
+      }
+      if (record.syntheticSlotOffsets) next.syntheticSlotOffsets = true;
+      merged = next;
     }
-    if (!existing.slotsProvided && record.slotsProvided) merged.slotsProvided = true;
-    for (const field of ['gameId', 'templateSourceId', 'variantKey', 'componentShapeKey', 'tagShapeKey', 'skeletonKey', 'm0aSlotCounts', 'externalDeps', 'variationEvidence']) {
-      if (merged[field] === undefined || merged[field] === null) merged[field] = record[field];
-    }
-    if (record.syntheticSlotOffsets) merged.syntheticSlotOffsets = true;
-    byRuntimeId.set(record.runtimeTemplateId, merged);
+    merged.sourceLabel = 'template-index';
+    byRuntimeId.set(runtimeId, merged);
   }
 
   const byKey = new Map();
@@ -513,7 +593,7 @@ function buildTemplateIndex(input) {
     }
   }
 
-  const m0bByShape = extractM0bSignals(input.m0bReports);
+  const m0bByShape = extractM0bSignals(Array.isArray(input.m0bReports) ? input.m0bReports.slice().sort((a, b) => compareCodeUnit(JSON.stringify(a), JSON.stringify(b))) : input.m0bReports);
   for (const record of byRuntimeId.values()) {
     if (record.componentShapeKey && m0bByShape.has(record.componentShapeKey)) {
       record.m0bRuntimeNodes = m0bByShape.get(record.componentShapeKey).runtimeNodes;
@@ -521,58 +601,301 @@ function buildTemplateIndex(input) {
     }
   }
 
-  return { byRuntimeId, byKey, allRecords: Array.from(byRuntimeId.values()), m0aGames: m0aExtracted.games, m0bByShape };
+  return { byRuntimeId, byKey, allRecords: Array.from(byRuntimeId.values()), m0aGames: m0aExtracted.games.slice().sort(compareCodeUnit), m0bByShape };
+}
+
+function bridgeSlotKindName(descSlot) {
+  if (descSlot.domKindHint) return descSlot.domKindHint;
+  if (descSlot.type && SLOT_TYPES.includes(descSlot.type)) return descSlot.type;
+  const rawKind = descSlot.rawTypeName || descSlot.type;
+  if (typeof rawKind === 'string' && rawKind.trim() !== '') return rawKind.toLowerCase();
+  return null;
+}
+
+function analyzeBridgeSlotMapping(record, options = {}) {
+  const descSlots = Array.isArray(record && record.slots) ? record.slots : [];
+  const bridgeOpts = {
+    ...((record && record.bridgeOptions) || {}),
+    ...(isPlainObject(options.air1BridgeOptions) ? options.air1BridgeOptions : {}),
+  };
+  const infos = descSlots.map((s, index) => {
+    const rawByteOffset = s.byteOffset !== null && s.byteOffset !== undefined ? s.byteOffset : s.rawByteOffset;
+    const slotFlags = s.slotFlags !== null && s.slotFlags !== undefined ? s.slotFlags : 0;
+    return {
+      descSlot: s,
+      localIndex: Number.isInteger(s.localIndex) ? s.localIndex : index,
+      type: bridgeSlotKindName(s),
+      targetTypeCode: s.targetTypeCode !== undefined ? s.targetTypeCode : null,
+      poolKey: s.poolKey || null,
+      byteOffset: rawByteOffset !== undefined ? rawByteOffset : null,
+      slotFlags,
+      iso: s.intrinsicWidthIsolation !== undefined && s.intrinsicWidthIsolation !== null
+        ? Boolean(s.intrinsicWidthIsolation)
+        : (slotFlags & INTRINSIC_WIDTH_ISOLATION_FLAG) !== 0,
+    };
+  });
+
+  const resultByName = new Map();
+  const resultBySlot = new Map();
+  const visCandidates = infos
+    .filter((x) => x.type === 'visibility' && x.targetTypeCode === 4 && x.byteOffset !== null && Number.isInteger(x.byteOffset) && x.byteOffset >= 0 && x.byteOffset % 2 === 0)
+    .map((x) => x.byteOffset)
+    .sort((a, b) => (a === 0 ? -1 : b === 0 ? 1 : a - b));
+  let visibleFieldOffset = bridgeOpts.visibleFieldOffset !== undefined
+    ? bridgeOpts.visibleFieldOffset
+    : (visCandidates.length > 0 ? visCandidates[0] : 0);
+
+  const nonVisU16Spans = infos
+    .filter((x) => x.type !== 'visibility' && x.poolKey === 'u16' && x.byteOffset !== null && Number.isInteger(x.byteOffset))
+    .map((x) => [x.byteOffset, x.byteOffset + 2]);
+  const overlapsNonVis = (off) => nonVisU16Spans.some(([a, b]) => off < b && off + 2 > a);
+  if (Number.isInteger(visibleFieldOffset) && overlapsNonVis(visibleFieldOffset)) {
+    let candidate = 0;
+    while (overlapsNonVis(candidate)) candidate += 2;
+    visibleFieldOffset = candidate;
+  }
+
+  const defaultBytes = record && record.defaultBytes;
+  const initialU32PoolByteLength = defaultBytes && (Array.isArray(defaultBytes.u32) || ArrayBuffer.isView(defaultBytes.u32))
+    ? defaultBytes.u32.length * 4
+    : 0;
+  const nonTextU32Spans = infos
+    .filter((x) => (x.type === 'state' || x.type === 'image') && x.poolKey === 'u32' && x.byteOffset !== null && Number.isInteger(x.byteOffset))
+    .map((x) => [x.byteOffset, x.byteOffset + 4]);
+  const overlapsNonTextU32 = (o) => nonTextU32Spans.some(([a, b]) => o < b && o + 4 > a);
+  const claimedContentOffsets = new Set();
+  const resolvedTextContentOffsets = new Map();
+  let nextExtensionU32 = align4(initialU32PoolByteLength);
+  const allocateAppendedU32 = () => {
+    const off = nextExtensionU32;
+    nextExtensionU32 += 4;
+    return off;
+  };
+  let nextDerivedF32 = align4(infos.reduce((acc, x) => Math.max(acc, x.poolKey === 'f32' && Number.isInteger(x.byteOffset) ? x.byteOffset + 4 : 0), 0)) + 64;
+  const allocateDerivedF32 = () => {
+    const off = nextDerivedF32;
+    nextDerivedF32 += 4;
+    return off;
+  };
+
+  const validTypes = new Set(['text', 'image', 'progress', 'state', 'visibility']);
+  for (const info of infos) {
+    const s = info.descSlot;
+    const name = s.name;
+    const fail = (reasonCode, reason) => {
+      const entry = { mapped: false, reasonCode, reason, type: info.type };
+      resultBySlot.set(s, entry);
+      if (!resultByName.has(name)) resultByName.set(name, entry);
+    };
+
+    if (!info.type || !validTypes.has(info.type)) {
+      fail('unsupported-slot-kind', `bridge 槽类型 '${String(info.type)}' 不属于 AIR1_SLOT_EXPECTED_TARGET 五种 IR 槽类型，slotMap 不包含该槽`);
+      continue;
+    }
+    if (info.type !== 'text' && info.iso) {
+      fail('intrinsic-width-isolation-non-text', `非文本槽 '${name}' 设置了 intrinsicWidthIsolation（slotFlags bit0=1），bridge 按 intrinsic-width-isolation-non-text 从 runtime slotMap 剔除`);
+      continue;
+    }
+    if (info.byteOffset === null || !Number.isInteger(info.byteOffset) || info.byteOffset < 0) {
+      fail('invalid-byte-offset', `槽 '${name}' byteOffset=${String(info.byteOffset)} 缺失或非非负整数，bridge 按 invalid-byte-offset 从 runtime slotMap 剔除`);
+      continue;
+    }
+
+    if (info.type === 'text') {
+      let widthOffset = null;
+      if (info.targetTypeCode === 1 || info.poolKey === 'f32') {
+        widthOffset = info.byteOffset;
+      } else if (s.widthByteOffset !== null && s.widthByteOffset !== undefined) {
+        widthOffset = s.widthByteOffset;
+      } else if (bridgeOpts.synthesizeTextWidthFields !== false) {
+        widthOffset = allocateDerivedF32();
+      }
+      if (widthOffset === null || widthOffset === undefined) {
+        fail('text-f32-width-offset-missing', `文本槽 '${name}' 无 f32 宽度偏移且 bridge 禁止合成宽度字段`);
+        continue;
+      }
+      if (!Number.isInteger(widthOffset) || widthOffset < 0 || widthOffset % 4 !== 0) {
+        fail('invalid-text-width-offset', `文本槽 '${name}' f32 宽度偏移 ${String(widthOffset)} 未按 4 字节对齐`);
+        continue;
+      }
+      const contentPolicy = bridgeOpts.contentFieldPolicy === undefined ? 'slot-offset' : bridgeOpts.contentFieldPolicy;
+      if (contentPolicy === 'none') {
+        fail('text-content-field-unavailable', `文本槽 '${name}' contentFieldPolicy='none' 无法提供 u32 content 字段`);
+        continue;
+      }
+      const explicitContent = s.contentByteOffset !== null && s.contentByteOffset !== undefined
+        ? s.contentByteOffset
+        : (bridgeOpts.contentFieldByteOffset !== undefined ? bridgeOpts.contentFieldByteOffset : bridgeOpts.contentByteOffset);
+      if (explicitContent !== undefined) {
+        if (!Number.isInteger(explicitContent) || explicitContent < 0 || explicitContent % 4 !== 0) {
+          fail('invalid-content-offset', `文本槽 '${name}' 显式 contentByteOffset ${String(explicitContent)} 未按 4 字节对齐`);
+          continue;
+        }
+        if (explicitContent + 4 <= initialU32PoolByteLength && (overlapsNonTextU32(explicitContent) || claimedContentOffsets.has(explicitContent))) {
+          fail('content-offset-conflict', `文本槽 '${name}' 显式 contentByteOffset ${explicitContent} 与其它槽冲突，bridge claimExplicitContentOffset 会抛错`);
+          continue;
+        }
+        claimedContentOffsets.add(explicitContent);
+      } else if (contentPolicy === 'slot-offset' && info.poolKey === 'u32') {
+        if (info.byteOffset % 4 !== 0) {
+          fail('invalid-byte-offset', `u32 文本槽 '${name}' byteOffset ${info.byteOffset} 未按 4 字节对齐`);
+          continue;
+        }
+        if (!overlapsNonTextU32(info.byteOffset) && !claimedContentOffsets.has(info.byteOffset)) {
+          claimedContentOffsets.add(info.byteOffset);
+        } else {
+          claimedContentOffsets.add(allocateAppendedU32());
+        }
+      } else if (contentPolicy === 'slot-offset' || contentPolicy === 'first-fit') {
+        let found = null;
+        for (let c = 0; c + 4 <= initialU32PoolByteLength; c += 4) {
+          if (claimedContentOffsets.has(c) || overlapsNonTextU32(c)) continue;
+          found = c;
+          break;
+        }
+        claimedContentOffsets.add(found === null ? allocateAppendedU32() : found);
+      } else {
+        claimedContentOffsets.add(allocateAppendedU32());
+      }
+      resolvedTextContentOffsets.set(info.localIndex, widthOffset);
+      resultBySlot.set(s, { mapped: true, type: 'text', intrinsicWidthIsolation: info.iso });
+      if (!resultByName.has(name)) resultByName.set(name, resultBySlot.get(s));
+      continue;
+    }
+
+    if (info.type === 'progress') {
+      if (info.targetTypeCode !== 1 || info.poolKey !== 'f32') {
+        fail('slot-target-type-mismatch', `progress 槽 '${name}' targetType=${String(s.targetType)} 不是 bridge 要求的 f32（targetTypeCode=${String(info.targetTypeCode)}）`);
+        continue;
+      }
+      if (info.byteOffset % 4 !== 0) {
+        fail('invalid-f32-alignment', `progress 槽 '${name}' byteOffset ${info.byteOffset} 未按 f32 4 字节对齐，bridge addCell 会拒绝`);
+        continue;
+      }
+      resultBySlot.set(s, { mapped: true, type: 'progress' });
+      if (!resultByName.has(name)) resultByName.set(name, resultBySlot.get(s));
+      continue;
+    }
+    if (info.type === 'image' || info.type === 'state') {
+      if (info.targetTypeCode !== 2 || info.poolKey !== 'u32') {
+        fail('slot-target-type-mismatch', `${info.type} 槽 '${name}' targetType=${String(s.targetType)} 不是 bridge 要求的 u32`);
+        continue;
+      }
+      if (info.byteOffset % 4 !== 0) {
+        fail('invalid-u32-alignment', `${info.type} 槽 '${name}' byteOffset ${info.byteOffset} 未按 u32 4 字节对齐，bridge addCell 会拒绝`);
+        continue;
+      }
+      resultBySlot.set(s, { mapped: true, type: info.type });
+      if (!resultByName.has(name)) resultByName.set(name, resultBySlot.get(s));
+      continue;
+    }
+    if (info.type === 'visibility') {
+      if (info.targetTypeCode !== 4 || info.poolKey !== 'u16') {
+        fail('slot-target-type-mismatch', `visibility 槽 '${name}' targetType=${String(s.targetType)} 不是 bridge 要求的 u16`);
+        continue;
+      }
+      if (info.byteOffset !== visibleFieldOffset) {
+        fail('visibility-non-conventional-u16-offset', `visibility 槽 '${name}' byteOffset=${info.byteOffset} 未绑定 conventional visibleFlag（u16 offset ${visibleFieldOffset}），bridge 会剔除`);
+        continue;
+      }
+      resultBySlot.set(s, {
+        mapped: true,
+        type: 'visibility',
+        visibleFieldOffset,
+        bindsConventionalVisibleFlag: true,
+      });
+      if (!resultByName.has(name)) resultByName.set(name, resultBySlot.get(s));
+    }
+  }
+
+  return { byName: resultByName, bySlot: resultBySlot, visibleFieldOffset };
 }
 
 function inferCompiledIrSlotsFromManifestTemplate(t, manifest) {
+  const syn = Array.isArray(t.syntheticSlotOffsets)
+    ? t.syntheticSlotOffsets.filter((s) => isPlainObject(s)).slice().sort((a, b) => (a.slotIndex || 0) - (b.slotIndex || 0))
+    : [];
   const counts = isPlainObject(t.m0aSlotCounts) ? t.m0aSlotCounts : (isPlainObject(t.slotCounts) ? t.slotCounts : {});
+  const defaultOrder = ['TextSlot', 'AttrSlot', 'ClassSlot', 'StyleSlot', 'FragmentSlot'];
   const order = isPlainObject(manifest) && isPlainObject(manifest.syntheticLayoutRule) && Array.isArray(manifest.syntheticLayoutRule.bucketOrder)
     ? manifest.syntheticLayoutRule.bucketOrder
-    : ['TextSlot', 'AttrSlot', 'ClassSlot', 'StyleSlot', 'FragmentSlot'];
-  const bucketProj = isPlainObject(manifest) && isPlainObject(manifest.syntheticLayoutRule) && isPlainObject(manifest.syntheticLayoutRule.m0aBucketProjection)
-    ? manifest.syntheticLayoutRule.m0aBucketProjection
-    : null;
+    : defaultOrder;
 
-  const items = [];
-  for (const m0aType of order) {
-    const count = Number.isInteger(counts[m0aType]) ? counts[m0aType] : 0;
-    const evList = Array.isArray(t.variationEvidence) ? t.variationEvidence.filter((e) => e && e.slotType === m0aType) : [];
-    for (let k = 0; k < count; k += 1) {
-      const ev = evList[k] || null;
-      const attrName = ev && typeof ev.attrName === 'string' && /^[A-Za-z_:][A-Za-z0-9_:.-]*$/.test(ev.attrName) ? ev.attrName : null;
-      items.push({ m0aSlotType: m0aType, ordinal: k, attrName, originalOrdinal: items.length });
+  const viewOfTarget = { f32: 'f32', float32: 'f32', u32: 'u32', uint32: 'u32', i32: 'u32', int32: 'u32', u16: 'u16', uint16: 'u16', i16: 'u16', int16: 'u16', u8: 'u8', uint8: 'u8' };
+  const bpeOfView = { f32: 4, u32: 4, u16: 2, u8: 1 };
+
+  if (syn.length === 0) return [];
+
+  const ranges = {};
+  let cursor = 0;
+  for (const m of order) {
+    const count = Number.isInteger(counts[m]) ? counts[m] : syn.filter((s) => s.m0aSlotType === m).length;
+    ranges[m] = [cursor, cursor + count];
+    cursor += count;
+  }
+  for (const s of syn) {
+    const m = s.m0aSlotType || 'TextSlot';
+    if (!ranges[m]) {
+      ranges[m] = [cursor, cursor + 1];
+      cursor += 1;
     }
   }
-  const nodeTotal = Number.isInteger(t.nodeCount) ? t.nodeCount : (Number.isInteger(t.skeletonElementCount) ? t.skeletonElementCount : 1);
-  for (const it of items) it.ownerNodeLocalIndex = nodeTotal > 0 ? it.originalOrdinal % nodeTotal : 0;
-  items.sort((a, b) => (a.ownerNodeLocalIndex - b.ownerNodeLocalIndex) || (a.originalOrdinal - b.originalOrdinal));
 
+  const maxOwner = syn.reduce((acc, s) => Math.max(acc, Number.isInteger(s.ownerNodeLocalIndex) ? s.ownerNodeLocalIndex : 0), 0);
+  let matchedPre = null;
+  const preTotalUpper = Math.max(maxOwner + 64, cursor * 2, 64);
+  for (let nt = Math.max(1, maxOwner + 1); nt <= preTotalUpper && !matchedPre; nt += 1) {
+    const pre = [];
+    for (const m of Object.keys(ranges)) {
+      const [a, b] = ranges[m];
+      for (let i = a; i < b; i += 1) pre.push({ m, i, owner: i % nt });
+    }
+    pre.sort((x, y) => (x.owner - y.owner) || (x.i - y.i));
+    if (pre.length === syn.length && pre.every((p, idx) => p.m === (syn[idx].m0aSlotType || 'TextSlot'))) {
+      matchedPre = pre;
+    }
+  }
+
+  const cursors = { f32: 0, u32: 0, u16: 0, u8: 0 };
   const nameCounters = new Map();
-  return items.map((it, index) => {
-    const baseName = it.attrName && it.m0aSlotType === 'AttrSlot'
-      ? `AttrSlot_${it.attrName}_${it.ordinal}`
-      : `${it.m0aSlotType}_${it.ordinal}`;
-    const seenCount = nameCounters.get(baseName) || 0;
-    nameCounters.set(baseName, seenCount + 1);
-    const name = seenCount === 0 ? baseName : `${baseName}__${seenCount}`;
-    const defaultProj = {
-      TextSlot: { kind: 'text', targetType: 'u32' },
-      AttrSlot: { kind: it.attrName === 'src' ? 'image' : 'state', targetType: 'u32' },
-      ClassSlot: { kind: 'state', targetType: 'u32' },
-      StyleSlot: { kind: 'progress', targetType: 'f32' },
-      FragmentSlot: { kind: 'visibility', targetType: 'u16' },
-    }[it.m0aSlotType] || { kind: 'text', targetType: 'u32' };
-    const manifestProj = bucketProj && bucketProj[it.m0aSlotType] ? bucketProj[it.m0aSlotType] : null;
-    const kind = defaultProj.kind;
-    const targetType = (manifestProj && manifestProj.targetType) || defaultProj.targetType;
+  return syn.map((s, index) => {
+    const m0aSlotType = s.m0aSlotType || 'TextSlot';
+    const range = ranges[m0aSlotType] || [0, 1];
+    const k = matchedPre ? Math.max(0, matchedPre[index].i - range[0]) : index;
+    const evList = Array.isArray(t.variationEvidence) ? t.variationEvidence.filter((e) => e && e.slotType === m0aSlotType) : [];
+    const ev = evList[k] || null;
+    const evAttr = ev && typeof ev.attrName === 'string' && /^[A-Za-z_:][A-Za-z0-9_:.-]*$/.test(ev.attrName) ? ev.attrName : null;
+    const attrName = s.attrName || s.attribute || evAttr || null;
+    const inferredAttrName = m0aSlotType === 'AttrSlot'
+      ? (typeof attrName === 'string' && attrName !== '' ? attrName : (s.kind === 'image' || s.type === 'image' ? 'src' : null))
+      : null;
+    const hasEvidenceAttr = m0aSlotType === 'AttrSlot' ? Boolean(inferredAttrName) : true;
+    const fallbackName = m0aSlotType === 'AttrSlot'
+      ? (inferredAttrName ? `AttrSlot_${inferredAttrName}_${k}` : `AttrSlot_${k}`)
+      : `${m0aSlotType}_${k}`;
+    const seenCount = nameCounters.get(fallbackName) || 0;
+    nameCounters.set(fallbackName, seenCount + 1);
+    const name = seenCount === 0 ? fallbackName : `${fallbackName}__${seenCount}`;
+
+    const targetType = s.targetType || ({ StyleSlot: 'f32', FragmentSlot: 'u16' }[m0aSlotType] || 'u32');
+    const kind = s.kind || (m0aSlotType === 'AttrSlot' ? (inferredAttrName === 'src' ? 'image' : 'state') : ({ TextSlot: 'text', ClassSlot: 'state', StyleSlot: 'progress', FragmentSlot: 'visibility' }[m0aSlotType] || 'text'));
+    const view = viewOfTarget[String(targetType).toLowerCase()] || 'u32';
+    const bpe = bpeOfView[view] || 4;
+    const byteOffset = Number.isInteger(s.byteOffset) ? s.byteOffset : (cursors[view] + bpe - 1) - ((cursors[view] + bpe - 1) % bpe);
+    cursors[view] = Math.max(cursors[view], byteOffset + bpe);
+
     return {
       name,
+      syntheticNameUncertain: !hasEvidenceAttr,
       type: kind,
       targetType,
-      slotFlags: 0,
-      m0aSlotType: it.m0aSlotType,
-      ownerNodeLocalIndex: it.ownerNodeLocalIndex,
-      localIndex: index,
+      byteOffset,
+      slotFlags: Number.isInteger(s.slotFlags) ? s.slotFlags : 0,
+      intrinsicWidthIsolation: Number.isInteger(s.slotFlags) ? (s.slotFlags & 1) !== 0 : false,
+      m0aSlotType,
+      ownerNodeLocalIndex: Number.isInteger(s.ownerNodeLocalIndex) ? s.ownerNodeLocalIndex : (matchedPre ? matchedPre[index].owner : 0),
+      localIndex: Number.isInteger(s.slotIndex) ? s.slotIndex : index,
+      ...(inferredAttrName ? { attrName: inferredAttrName } : {}),
       ...(kind === 'progress' || kind === 'visibility' ? { min: 0, max: 1 } : {}),
     };
   });
@@ -585,32 +908,54 @@ function enrichManifestTemplate(t, gameId, binaryDescriptors, manifest) {
   }
   const binary = binaryDescriptors.find((d) => d.runtimeTemplateId === base.templateId)
     || binaryDescriptors.find((d) => d.gameId === gameId && d.templateIndex === t.templateIndex);
-  if (binary && binary.slotsProvided) {
-    const synthetic = Array.isArray(t.syntheticSlotOffsets) ? t.syntheticSlotOffsets : [];
-    base.slots = binary.slots.map((s) => {
-      const syn = synthetic.find((item) => isPlainObject(item) && item.slotIndex === s.localIndex) || null;
+  if ((t.m0aSlotCounts || t.slotCounts || Array.isArray(t.syntheticSlotOffsets)) && Array.isArray(t.syntheticSlotOffsets) && t.syntheticSlotOffsets.length > 0) {
+    const inferred = inferCompiledIrSlotsFromManifestTemplate(t, manifest);
+    base.slots = inferred.map((s, i) => {
+      const binSlot = binary && binary.slotsProvided ? binary.slots[i] : null;
       return {
         ...s,
-        localIndex: s.localIndex,
-        byteOffset: s.byteOffset !== null ? s.byteOffset : (syn ? syn.byteOffset : undefined),
-        m0aSlotType: syn && typeof syn.m0aSlotType === 'string' ? syn.m0aSlotType : s.m0aSlotType,
-        slotFlags: s.slotFlags !== null ? s.slotFlags : (syn ? syn.slotFlags : undefined),
+        byteOffset: binSlot && Number.isInteger(binSlot.byteOffset) ? binSlot.byteOffset : s.byteOffset,
+        slotFlags: binSlot && Number.isInteger(binSlot.slotFlags) ? binSlot.slotFlags : s.slotFlags,
+        intrinsicWidthIsolation: binSlot && typeof binSlot.intrinsicWidthIsolation === 'boolean' ? binSlot.intrinsicWidthIsolation : s.intrinsicWidthIsolation,
       };
     });
+    base.slotsProvided = true;
+    base.syntheticSlotOffsets = Boolean((manifest && manifest.syntheticSlotOffsets) || t.slotOffsetsMode === 'synthetic-layout-v1' || (binary && binary.syntheticSlotOffsets));
+  } else if (binary && binary.slotsProvided) {
+    base.slots = binary.slots.slice();
     base.slotsProvided = true;
     base.syntheticSlotOffsets = Boolean((manifest && manifest.syntheticSlotOffsets) || t.slotOffsetsMode === 'synthetic-layout-v1' || binary.syntheticSlotOffsets);
   } else if (t.m0aSlotCounts || t.slotCounts) {
-    const inferred = inferCompiledIrSlotsFromManifestTemplate(t, manifest);
-    const syn = Array.isArray(t.syntheticSlotOffsets) ? t.syntheticSlotOffsets : [];
-    base.slots = inferred.map((s, i) => {
-      const matched = syn.find((item) => isPlainObject(item) && item.slotIndex === i) || null;
-      return {
-        ...s,
-        byteOffset: matched && Number.isInteger(matched.byteOffset) ? matched.byteOffset : undefined,
-      };
-    });
+    const counts = isPlainObject(t.m0aSlotCounts) ? t.m0aSlotCounts : t.slotCounts;
+    const total = Object.values(counts).reduce((acc, n) => acc + (Number.isInteger(n) ? n : 0), 0);
+    const order = ['TextSlot', 'AttrSlot', 'ClassSlot', 'StyleSlot', 'FragmentSlot'];
+    const synFallback = [];
+    const cursors = { u32: 0, f32: 0, u16: 0 };
+    for (const m of order) {
+      const count = Number.isInteger(counts[m]) ? counts[m] : 0;
+      for (let k = 0; k < count; k += 1) {
+        const kind = m === 'TextSlot' ? 'text' : (m === 'StyleSlot' ? 'progress' : (m === 'FragmentSlot' ? 'visibility' : 'state'));
+        const targetType = kind === 'progress' ? 'f32' : (kind === 'visibility' ? 'u16' : 'u32');
+        const pool = targetType === 'f32' ? 'f32' : (targetType === 'u16' ? 'u16' : 'u32');
+        const bpe = targetType === 'f32' || targetType === 'u32' ? 4 : 2;
+        const byteOffset = cursors[pool];
+        cursors[pool] += bpe;
+        synFallback.push({
+          slotIndex: synFallback.length,
+          ownerNodeLocalIndex: total > 0 ? synFallback.length % Math.max(1, t.nodeCount || 1) : 0,
+          m0aSlotType: m,
+          kind,
+          targetType,
+          byteOffset,
+          attrName: null,
+        });
+      }
+    }
+    synFallback.sort((a, b) => (a.ownerNodeLocalIndex - b.ownerNodeLocalIndex) || (a.slotIndex - b.slotIndex));
+    synFallback.forEach((s, idx) => { s.slotIndex = idx; });
+    base.slots = inferCompiledIrSlotsFromManifestTemplate({ ...t, syntheticSlotOffsets: synFallback }, manifest);
     base.slotsProvided = true;
-    base.syntheticSlotOffsets = Boolean((manifest && manifest.syntheticSlotOffsets) || t.slotOffsetsMode === 'synthetic-layout-v1' || syn.length > 0);
+    base.syntheticSlotOffsets = true;
   }
   return base;
 }
@@ -841,8 +1186,13 @@ function buildSlotSpecFromDescriptor(descSlot, requestInfo) {
     else spec.valueMap = normalizedMap.value;
   } else if (descSlot.type === 'state' && Array.isArray(descSlot.stateIds) && descSlot.stateIds.length > 0) {
     const map = {};
-    for (let i = 0; i < descSlot.stateIds.length; i += 1) map[String(i)] = descSlot.stateIds[i];
-    spec.stateMap = map;
+    for (let i = 0; i < descSlot.stateIds.length; i += 1) {
+      const entry = descSlot.stateIds[i];
+      if (typeof entry === 'number' && Number.isInteger(entry) && entry >= 0 && entry <= 0xffffffff) {
+        map[String(i)] = entry;
+      }
+    }
+    if (Object.keys(map).length > 0) spec.stateMap = map;
   }
 
   for (const key of Object.keys(spec)) {
@@ -862,7 +1212,7 @@ function normalizeStateMap(map) {
     if (!valid) {
       return { ok: false, reason: `stateMap['${key}'] 的值必须是非负 u32 整数、字符串或 boolean` };
     }
-    out[key] = val;
+    setOwnKey(out, key, val);
   }
   return { ok: true, value: out };
 }
@@ -873,8 +1223,15 @@ function normalizeSlotRequests(candidate) {
       : (candidate.requestedSlots !== undefined ? candidate.requestedSlots
         : (candidate.writableSlots !== undefined ? candidate.writableSlots : undefined)));
   const auto = candidate.autoSlots !== undefined ? Boolean(candidate.autoSlots) : raw === undefined;
-  if (raw !== undefined && !Array.isArray(raw)) {
-    throw new TypeError(`候选组件 '${candidate.componentKey}' 的 slots/allowedSlots 必须是数组`);
+  let rawItems = raw;
+  if (raw !== undefined && isPlainObject(raw)) {
+    rawItems = Object.keys(raw).sort(compareCodeUnit).map((key) => {
+      const val = raw[key];
+      return isPlainObject(val) ? (val.name === undefined && val.slotName === undefined && val.slot === undefined ? { ...val, name: key } : val) : val;
+    });
+  }
+  if (rawItems !== undefined && !Array.isArray(rawItems)) {
+    throw new TypeError(`候选组件 '${candidate.componentKey}' 的 slots/allowedSlots 必须是数组或槽名映射对象`);
   }
 
   let autoExclude = [];
@@ -883,12 +1240,11 @@ function normalizeSlotRequests(candidate) {
     autoExclude = candidate.excludeSlots.map((x) => (typeof x === 'string' ? x : (isPlainObject(x) ? x.name : ''))).filter((x) => typeof x === 'string' && x !== '');
   }
 
-  if (raw === undefined) return { auto, requests: [], invalidRequests: [], excludeSet: new Set(autoExclude) };
+  if (rawItems === undefined) return { auto, requests: [], invalidRequests: [], excludeSet: new Set(autoExclude) };
   const requests = [];
   const invalidRequests = [];
-  const seenRequestedNames = new Set();
-  for (let i = 0; i < raw.length; i += 1) {
-    const item = raw[i];
+  const itemsByName = new Map();
+  for (const item of rawItems) {
     let name;
     let info = null;
     if (typeof item === 'string') {
@@ -897,13 +1253,13 @@ function normalizeSlotRequests(candidate) {
       info = item;
       name = item.name !== undefined ? item.name : (item.slotName !== undefined ? item.slotName : item.slot);
     } else {
-      invalidRequests.push({ index: i, slotName: String(item), reason: 'slot 请求必须是非空字符串或包含 name 的普通对象', reasonCode: 'invalid-slot-request' });
+      const bad = { slotName: String(item), reason: 'slot 请求必须是非空字符串或包含 name 的普通对象', reasonCode: 'invalid-slot-request' };
+      invalidRequests.push(bad);
       continue;
     }
 
     if (!isNonEmptyTrimmed(name)) {
       invalidRequests.push({
-        index: i,
         slotName: typeof name === 'string' ? name : String(name),
         reason: 'slot 名为空、非字符串或首尾含空白（validateSlotSpec 要求 non-empty trimmed string）',
         reasonCode: 'invalid-slot-name',
@@ -911,21 +1267,36 @@ function normalizeSlotRequests(candidate) {
       continue;
     }
 
-    const nameKey = name;
-    if (seenRequestedNames.has(nameKey)) {
+    if (!itemsByName.has(name)) itemsByName.set(name, []);
+    itemsByName.get(name).push(info);
+  }
+
+  const sortedNames = Array.from(itemsByName.keys()).sort(compareCodeUnit);
+  for (const name of sortedNames) {
+    const infos = itemsByName.get(name).slice().sort((a, b) => compareCodeUnit(stableInfoKey(a), stableInfoKey(b)));
+    requests.push({ name, info: infos[0], occurrence: 1 });
+    for (let k = 1; k < infos.length; k += 1) {
       invalidRequests.push({
-        index: i,
         slotName: name,
-        reason: `slot '${name}' 在候选请求中重复出现（validateSlotSpec 拒绝重复槽名）`,
+        reason: `slot '${name}' 在候选请求中重复出现（validateSlotSpec 拒绝重复槽名，已按规范化顺序保留首项）`,
         reasonCode: 'duplicate-requested-slot',
       });
-      continue;
     }
-    seenRequestedNames.add(nameKey);
-    requests.push({ name, info, index: i });
   }
   requests.sort(compareByKey((r) => r.name));
+  invalidRequests.sort((a, b) => compareCodeUnit(String(a.slotName), String(b.slotName)) || compareCodeUnit(a.reasonCode, b.reasonCode) || compareCodeUnit(a.reason, b.reason));
+  invalidRequests.forEach((item, idx) => { item.ordinal = idx; });
   return { auto, requests, invalidRequests, excludeSet: new Set(autoExclude) };
+}
+
+function stableInfoKey(info) {
+  if (!isPlainObject(info)) return '';
+  try {
+    const keys = Object.keys(info).sort(compareCodeUnit);
+    return JSON.stringify(keys.map((k) => [k, info[k]]));
+  } catch {
+    return Object.keys(info).sort(compareCodeUnit).join(',');
+  }
 }
 
 function hasDynamicClassOrStructure(record, mappedDescSlots, candidate) {
@@ -955,8 +1326,11 @@ function hasDynamicClassOrStructure(record, mappedDescSlots, candidate) {
   return Array.from(new Set(reasons));
 }
 
-function evaluateSlotL1(descSlot, spec, requestInfo, componentFixedOuterFrame = false) {
+function evaluateSlotL1(descSlot, spec, requestInfo, componentFixedOuterFrame = false, bridgeMapping = null) {
   const req = isPlainObject(requestInfo) ? requestInfo : {};
+  if (!bridgeMapping || !bridgeMapping.mapped) {
+    return { l1Eligible: false, reason: `槽 '${descSlot.name}' 未被 AIR1 runtime bridge 映射进 runtime slotMap（${bridgeMapping ? bridgeMapping.reasonCode : 'unknown'}），不可准入 L1` };
+  }
   if (descSlot.type === 'text') {
     if (!descSlot.isoFlagBit && descSlot.intrinsicWidthIsolation !== true) {
       return { l1Eligible: false, reason: '文本槽 intrinsicWidthIsolation 未证明（slotFlags bit0 === 0）' };
@@ -975,23 +1349,39 @@ function evaluateSlotL1(descSlot, spec, requestInfo, componentFixedOuterFrame = 
     return { l1Eligible: true, reason: `文本槽 slotFlags bit0=1 且组件显式声明固定外框（targetType=${descSlot.targetType || 'unknown'}）` };
   }
 
-  if (descSlot.type === 'progress') {    if (descSlot.m0aSlotType && descSlot.m0aSlotType !== 'StyleSlot' && descSlot.m0aSlotType !== 'ProgressSlot') {
+  if (descSlot.type === 'progress') {
+    if ((descSlot.slotFlags !== null && descSlot.slotFlags !== undefined && (descSlot.slotFlags & INTRINSIC_WIDTH_ISOLATION_FLAG) !== 0) || descSlot.intrinsicWidthIsolation === true) {
+      return { l1Eligible: false, reason: `progress 非文本槽 '${descSlot.name}' 设置了 intrinsicWidthIsolation（slotFlags bit0=1），bridge 会剔除该槽` };
+    }
+    if (!bridgeMapping || !bridgeMapping.mapped) {
+      return { l1Eligible: false, reason: `progress 槽 '${descSlot.name}' 未被 runtime bridge 映射进 slotMap（${bridgeMapping ? bridgeMapping.reasonCode : 'unknown'}），不可 L1` };
+    }
+    if (descSlot.m0aSlotType && descSlot.m0aSlotType !== 'StyleSlot' && descSlot.m0aSlotType !== 'ProgressSlot') {
       return { l1Eligible: false, reason: `progress 槽来源于 ${descSlot.m0aSlotType} 桶，非明确数值进度槽` };
     }
     if (spec.domKind && spec.domKind !== 'progress') {
       return { l1Eligible: false, reason: `progress 槽 domKind='${spec.domKind}' 非纯 progress 数值写入` };
     }
-    if (descSlot.targetType && descSlot.targetType !== 'f32') {
-      return { l1Eligible: false, reason: `progress 槽 targetType=${descSlot.targetType} 不是 M20 要求的 f32` };
+    if (descSlot.targetType !== 'f32' || (descSlot.targetTypeCode !== 1 && descSlot.targetTypeCode !== null) || (descSlot.poolKey !== 'f32' && descSlot.targetTypeCode !== 1)) {
+      return { l1Eligible: false, reason: `progress 槽 targetType=${String(descSlot.targetType)} 不是 M20 bridge 要求的显式 f32` };
     }
-    return { l1Eligible: true, reason: 'progress 数值槽目标字段固定（f32 [0,1]），无需改变固有宽度结构' };
+    return { l1Eligible: true, reason: 'progress 数值槽目标字段固定（f32 [0,1]、slotFlags bit0=0 且经 bridge 映射验证），无需改变固有宽度结构' };
   }
 
   if (descSlot.type === 'visibility') {
+    if ((descSlot.slotFlags !== null && descSlot.slotFlags !== undefined && (descSlot.slotFlags & INTRINSIC_WIDTH_ISOLATION_FLAG) !== 0) || descSlot.intrinsicWidthIsolation === true) {
+      return { l1Eligible: false, reason: `visibility 非文本槽 '${descSlot.name}' 设置了 intrinsicWidthIsolation（slotFlags bit0=1），bridge 会剔除该槽` };
+    }
+    if (!bridgeMapping || !bridgeMapping.mapped || !bridgeMapping.bindsConventionalVisibleFlag) {
+      return { l1Eligible: false, reason: `visibility 槽 '${descSlot.name}' 未绑定 conventional visibleFlag（bridge 映射结果：${bridgeMapping ? bridgeMapping.reasonCode : 'unmapped'}），不可 L1` };
+    }
+    if (descSlot.targetTypeCode !== 4 && String(descSlot.targetType).toLowerCase() !== 'u16' && String(descSlot.targetType).toLowerCase() !== 'uint16') {
+      return { l1Eligible: false, reason: `visibility 槽 targetType=${String(descSlot.targetType)} 不是 bridge 要求的 u16` };
+    }
     if (spec.domKind !== 'visibility') {
       return { l1Eligible: false, reason: `visibility 槽 domKind='${spec.domKind}' 非直接 visibleFlag 写入` };
     }
-    return { l1Eligible: true, reason: 'visibility 槽直接写 u16 visibleFlag（0/1），字段固定' };
+    return { l1Eligible: true, reason: 'visibility 槽 targetType=u16 且唯一绑定 conventional visibleFlag（0/1），字段固定且经 bridge 映射验证' };
   }
 
   if (spec.domKind === 'class') {
@@ -1030,7 +1420,7 @@ function sanitizeKnownTemplates(knownTemplates, componentKey) {
     const out = {};
     for (const key of Object.keys(knownTemplates).sort(compareCodeUnit)) {
       const item = sanitizeKnownTemplateItem(knownTemplates[key], `${componentKey}.knownTemplates.${key}`);
-      if (item !== null) out[key] = item;
+      if (item !== null) setOwnKey(out, key, item);
     }
     return out;
   }
@@ -1043,7 +1433,7 @@ function sanitizeKnownTemplateItem(item, label) {
     if (item.includes('<')) {
       throw new TypeError(`${label} 为字符串 HTML 时包含不可静态证明安全的标记，planner 仅接受模板 ID 或对象描述（拒绝裸 HTML 字符串）`);
     }
-    return item;
+    return { templateId: item.trim() };
   }
   if (!isPlainObject(item)) return null;
   const out = {};
@@ -1095,9 +1485,25 @@ function resolveAllowedGames(options, rootInput) {
   const custom = options.allowedGames !== undefined ? options.allowedGames : rootInput.allowedGames;
   if (custom !== undefined) {
     if (!Array.isArray(custom) || custom.length === 0) throw new TypeError('allowedGames 必须是非空数组');
+    for (const gid of custom) {
+      if (typeof gid !== 'string' || !KNOWN_GAME_IDS.includes(gid)) {
+        throw new Error(`allowedGames 包含未知 gameId '${String(gid)}'（仅允许权威 KNOWN_GAME_IDS: ${KNOWN_GAME_IDS.join(', ')}，禁止自造 allowedGames 绕过权威校验）`);
+      }
+    }
     return Array.from(new Set(custom)).sort(compareCodeUnit);
   }
   return Array.from(KNOWN_GAME_IDS).sort(compareCodeUnit);
+}
+
+function isOffShorthand(item) {
+  if (item === false || item === 'off') return true;
+  return isPlainObject(item)
+    && item.mode === 'off'
+    && item.templateId === undefined
+    && item.templateSourceId === undefined
+    && item.templateIndex === undefined
+    && item.componentShapeKey === undefined
+    && (item.slots === undefined || (Array.isArray(item.slots) && item.slots.length === 0));
 }
 
 function extractCandidates(input) {
@@ -1105,20 +1511,35 @@ function extractCandidates(input) {
     : (isPlainObject(input) ? (input.candidates !== undefined ? input.candidates : (input.components !== undefined ? input.components : undefined)) : undefined);
   if (Array.isArray(rawCandidates)) {
     return rawCandidates.map((item, i) => {
+      if (item === false || item === 'off') throw new TypeError(`candidates[${i}] 为 off 简写时请使用 components 对象映射（如 { foo: false }）`);
       if (!isPlainObject(item)) throw new TypeError(`candidates[${i}] 必须是普通对象`);
       const key = item.componentKey !== undefined ? item.componentKey : item.key;
+      if (isOffShorthand(item)) {
+        return { ...item, componentKey: key, mode: 'off', __offShorthand: true };
+      }
       return { ...item, componentKey: key };
     });
   }
   if (isPlainObject(rawCandidates)) {
     return Object.keys(rawCandidates).sort(compareCodeUnit).map((key) => {
       const item = rawCandidates[key];
-      if (item === false || item === 'off') return { componentKey: key, mode: 'off' };
-      if (!isPlainObject(item)) throw new TypeError(`candidates['${key}'] 必须是普通对象`);
+      if (isOffShorthand(item)) return { componentKey: key, mode: 'off', __offShorthand: true };
+      if (!isPlainObject(item)) throw new TypeError(`candidates['${key}'] 必须是普通对象、false 或 'off'`);
       return { componentKey: key, ...item };
     });
   }
-  throw new TypeError('planOptInConfig 需要 input.candidates 数组（或 candidates 对象映射 / 直接传候选数组）');
+  throw new TypeError('planOptInConfig 需要 input.candidates 数组（或 candidates/components 对象映射 / 直接传候选数组）');
+}
+
+function recordOrNullTemplateId(candidate, templateIndex) {
+  try {
+    const r = resolveTemplateForCandidate(candidate, 0, templateIndex);
+    return r && r.record && typeof r.record.runtimeTemplateId === 'string' && r.record.runtimeTemplateId.trim() !== ''
+      ? r.record.runtimeTemplateId
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function buildCandidatePlan(candidate, candidateIndex, context) {
@@ -1130,14 +1551,14 @@ function buildCandidatePlan(candidate, candidateIndex, context) {
   if (!IDENT_RE.test(componentKey)) {
     throw new Error(`组件 componentKey '${componentKey}' 不是合法标识符（需匹配 /^[A-Za-z_$][\\w$-]*$/）`);
   }
-  if (componentKey === 'enabled') {
-    throw new Error(`组件 componentKey 'enabled' 是 validateOptInConfig 保留键，不能用作组件名`);
+  if (RESERVED_COMPONENT_KEYS.has(componentKey)) {
+    throw new Error(`组件 componentKey '${componentKey}' 是保留/原型危险键：'enabled' 为 validateOptInConfig 保留键；'__proto__' 会被 config.mjs 内部普通对象累加触发原型 setter 静默丢弃（拒绝输出 config.components 与 plannedComponentCount 自相矛盾的配置）`);
   }
 
   const candidateGameId = candidate.gameId !== undefined ? candidate.gameId : gameId;
   if (candidateGameId !== undefined) {
-    if (typeof candidateGameId !== 'string' || !allowedGames.includes(candidateGameId)) {
-      throw new Error(`候选组件 '${componentKey}' 的 gameId '${String(candidateGameId)}' 不在已知游戏列表（${allowedGames.join(', ')}）内`);
+    if (typeof candidateGameId !== 'string' || !allowedGames.includes(candidateGameId) || !KNOWN_GAME_IDS.includes(candidateGameId)) {
+      throw new Error(`候选组件 '${componentKey}' 的 gameId '${String(candidateGameId)}' 不在已知游戏列表 KNOWN_GAME_IDS（${allowedGames.join(', ')}）内`);
     }
   }
 
@@ -1149,6 +1570,50 @@ function buildCandidatePlan(candidate, candidateIndex, context) {
     throw new Error(`候选组件 '${componentKey}' 的 mode '${String(desiredMode)}' 非法（支持 ir|reconcile|off|auto）`);
   }
 
+  if (candidate.__offShorthand === true || desiredMode === 'off') {
+    const offTemplateId = typeof candidate.templateId === 'string' && isNonEmptyTrimmed(candidate.templateId)
+      ? candidate.templateId
+      : (recordOrNullTemplateId(candidate, templateIndex) || '__disabled__');
+    const offEntry = {
+      templateId: offTemplateId,
+      slots: [],
+      mode: 'off',
+      l1Allowed: false,
+    };
+    const offNotes = [candidate.__offShorthand === true
+      ? "使用 off 简写（false / 'off'），对齐 validateOptInConfig 转换为 { templateId:'__disabled__', mode:'off', slots:[] }"
+      : "用户显式指定 mode='off'，组件保持关闭"];
+    return {
+      entry: offEntry,
+      candidateGameId,
+      candidateGameIds: candidateGameId ? [candidateGameId] : [],
+      report: {
+        componentKey,
+        gameId: candidateGameId || gameId || null,
+        templateId: offTemplateId,
+        templateResolvedBy: candidate.__offShorthand === true ? 'off-shorthand' : 'explicit-off',
+        desiredMode: 'off',
+        mode: 'off',
+        recommendedMode: 'off',
+        l1Allowed: false,
+        l1Recommended: false,
+        l1Reason: 'mode=off 组件不参与 IR/L1 写入',
+        reasons: offNotes,
+        downgradeReasons: [],
+        mappedSlotCount: 0,
+        requestedSlotCount: Array.isArray(candidate.slots) ? candidate.slots.length : 0,
+        autoSlots: false,
+        mappedSlots: [],
+        templateFacts: {
+          slotOffsetsMode: 'off',
+          slotCount: 0,
+          dynamicStructureSignals: [],
+          sourceLabel: 'off',
+        },
+      },
+    };
+  }
+
   const resolved = resolveTemplateForCandidate(candidate, candidateIndex, templateIndex);
   const record = resolved.record;
   const runtimeTemplateId = record ? record.runtimeTemplateId : null;
@@ -1156,24 +1621,12 @@ function buildCandidatePlan(candidate, candidateIndex, context) {
     throw new Error(`候选组件 '${componentKey}' 无法确定合法 templateId（请提供 templateId、templateSourceId+variantKey、templateIndex 或 templateDescriptor）`);
   }
 
-  const templateIdCollision = context.seenTemplateIds.get(runtimeTemplateId);
-  if (templateIdCollision !== undefined) {
-    warnings.push(`组件 '${context.componentKeysByTemplate.get(runtimeTemplateId)}' 与 '${componentKey}' 共用 templateId '${runtimeTemplateId}'（配置合法；运行时注册请确保模板 ID 一致）`);
-  } else {
-    context.seenTemplateIds.set(runtimeTemplateId, componentKey);
-    context.componentKeysByTemplate.set(runtimeTemplateId, componentKey);
-  }
-
   const { auto, requests, invalidRequests, excludeSet } = normalizeSlotRequests(candidate);
-  if (!auto && requests.length === 0 && invalidRequests.length === 0) {
-    // Explicit empty slot whitelist: respected for off, downgraded from ir to reconcile.
-  }
   for (const bad of invalidRequests) {
     context.unmappedSlots.push({
       componentKey,
       gameId: candidateGameId || null,
       slotName: bad.slotName,
-      index: bad.index,
       reason: bad.reason,
       reasonCode: bad.reasonCode,
       source: 'candidate.slots',
@@ -1188,10 +1641,15 @@ function buildCandidatePlan(candidate, candidateIndex, context) {
     else templateSlotMap.set(s.name, s);
   }
 
+  const bridgeMap = record.slotsProvided
+    ? analyzeBridgeSlotMapping(record, options)
+    : { byName: new Map(), bySlot: new Map(), visibleFieldOffset: 0 };
+
   let targetRequests;
+  const skipSyntheticUncertainName = (s) => Boolean(s.syntheticNameUncertain || /__[0-9]+$/.test(s.name));
   if (auto) {
     targetRequests = descSlots
-      .filter((s) => s.validDescriptor && typeof s.name === 'string' && s.name.trim() !== '' && !excludeSet.has(s.name))
+      .filter((s) => s.validDescriptor && typeof s.name === 'string' && s.name.trim() !== '' && !excludeSet.has(s.name) && !skipSyntheticUncertainName(s))
       .map((s) => ({ name: s.name, info: null, auto: true }));
     const uniqueByName = new Map();
     for (const req of targetRequests) {
@@ -1233,6 +1691,38 @@ function buildCandidatePlan(candidate, candidateIndex, context) {
         ...(req.info && req.info.type !== undefined ? { requestedType: req.info.type } : {}),
       });
       continue;
+    }
+
+    if (record.slotsProvided && descSlot.syntheticNameUncertain === true) {
+      context.unmappedSlots.push({
+        componentKey,
+        gameId: candidateGameId || null,
+        slotName,
+        type: descSlot.type,
+        reason: `槽 '${slotName}' 仅有合成 manifest 偏移而缺少精确 attrName/variationEvidence 证据，名称未经真实模板包证实，保守跳过不硬塞 config.slots`,
+        reasonCode: 'synthetic-slot-name-unverified',
+        source: 'synthetic-manifest',
+      });
+      continue;
+    }
+
+    if (record.slotsProvided) {
+      const bridgeEntry = bridgeMap.bySlot.get(descSlot) || bridgeMap.byName.get(slotName);
+      if (!bridgeEntry || !bridgeEntry.mapped) {
+        context.unmappedSlots.push({
+          componentKey,
+          gameId: candidateGameId || null,
+          slotName,
+          type: descSlot.type,
+          reason: bridgeEntry
+            ? bridgeEntry.reason
+            : `槽 '${slotName}' 无法被 AIR1 runtime bridge 映射进 runtime slotMap（缺少可验证的槽偏移/类型描述），放入 config.slots 会导致 updateXxxSlot 抛 unknown slot`,
+          reasonCode: bridgeEntry ? `runtime-unmapped-${bridgeEntry.reasonCode}` : 'runtime-slot-mapping-unverified',
+          source: 'air1-runtime-bridge',
+        });
+        slotDecisions.push({ name: slotName, mapped: false, reasonCode: 'runtime-slot-unmapped' });
+        continue;
+      }
     }
 
     if (isPlainObject(req.info)) {
@@ -1292,8 +1782,11 @@ function buildCandidatePlan(candidate, candidateIndex, context) {
     seenMappedNames.add(slotName);
     mappedSpecs.push(built.spec);
     mappedDescSlots.push(descSlot);
-    const l1Eval = evaluateSlotL1(descSlot, built.spec, req.info, candidate.fixedOuterFrame === true || candidate.hasFixedOuterFrame === true);
-    mappedInfo.push({ spec: built.spec, descSlot, requestInfo: req.info, l1Eval });
+    const bridgeEntry = record.slotsProvided
+      ? (bridgeMap.bySlot.get(descSlot) || bridgeMap.byName.get(slotName) || null)
+      : { mapped: false, reasonCode: 'no-template-descriptors' };
+    const l1Eval = evaluateSlotL1(descSlot, built.spec, req.info, candidate.fixedOuterFrame === true || candidate.hasFixedOuterFrame === true, bridgeEntry);
+    mappedInfo.push({ spec: built.spec, descSlot, requestInfo: req.info, l1Eval, bridgeEntry });
     slotDecisions.push({ name: slotName, mapped: true, type: descSlot.type, l1Eligible: l1Eval.l1Eligible });
   }
 
@@ -1352,14 +1845,27 @@ function buildCandidatePlan(candidate, candidateIndex, context) {
     downgradeReasons.push(l1Reason);
   }
 
-  if (options.forceL1Allowed === false) {
+  if (candidate.l1Allowed !== undefined && typeof candidate.l1Allowed !== 'boolean') {
+    throw new TypeError(`候选 '${componentKey}' l1Allowed 必须是 boolean`);
+  }
+
+  if (options.forceL1Allowed === false || candidate.l1Allowed === false) {
     l1Allowed = false;
+    if (candidate.l1Allowed === false) l1Reason = `${l1Reason}（候选显式声明 l1Allowed=false，已关闭 L1 准入）`;
     if (recommendedMode === 'ir') recommendedMode = 'reconcile';
+    downgradeReasons.push(candidate.l1Allowed === false ? '候选显式 l1Allowed=false，auto 推荐同步保守降级为 reconcile' : 'options.forceL1Allowed=false');
   }
 
   let finalMode;
   let effectiveL1Allowed = l1Allowed;
   const modeNotes = [];
+  if (options.preserveExplicitIr !== undefined && typeof options.preserveExplicitIr !== 'boolean') {
+    throw new TypeError('options.preserveExplicitIr 必须是 boolean');
+  }
+  if (candidate.preserveIrMode !== undefined && typeof candidate.preserveIrMode !== 'boolean') {
+    throw new TypeError(`候选 '${componentKey}' preserveIrMode 必须是 boolean`);
+  }
+  const preserveIrMode = options.preserveExplicitIr ?? candidate.preserveIrMode ?? true;
 
   if (desiredMode === 'off') {
     finalMode = 'off';
@@ -1367,33 +1873,31 @@ function buildCandidatePlan(candidate, candidateIndex, context) {
     modeNotes.push('用户显式指定 mode=off，组件保持关闭');
   } else if (desiredMode === 'auto') {
     finalMode = recommendedMode;
-    if (finalMode === 'reconcile') {
+    effectiveL1Allowed = l1Allowed;
+    if (candidate.l1Allowed === false) {
+      modeNotes.push('候选显式指定 l1Allowed=false，auto 模式尊重该设置并推荐 mode=reconcile');
+    } else if (finalMode === 'reconcile') {
       modeNotes.push(`auto 保守推荐 mode='reconcile'、l1Allowed=false：${l1Reason}`);
     } else {
       modeNotes.push(`auto 推荐 mode='ir'：${l1Reason}`);
     }
   } else if (desiredMode === 'reconcile') {
     finalMode = 'reconcile';
-    if (candidate.l1Allowed !== undefined) {
-      if (typeof candidate.l1Allowed !== 'boolean') throw new TypeError(`候选 '${componentKey}' l1Allowed 必须是 boolean`);
-      effectiveL1Allowed = candidate.l1Allowed && l1Allowed;
-      if (candidate.l1Allowed === true && effectiveL1Allowed !== true) {
-        modeNotes.push(`用户请求 l1Allowed=true，但未通过 L1 准入（${l1Reason}），已强制 l1Allowed=false`);
-      }
-    } else if (!l1Allowed) {
-      effectiveL1Allowed = false;
+    effectiveL1Allowed = candidate.l1Allowed === undefined ? false : Boolean(candidate.l1Allowed && l1Allowed);
+    if (candidate.l1Allowed === true && effectiveL1Allowed !== true) {
+      modeNotes.push(`用户请求 l1Allowed=true，但未通过 L1 准入（${l1Reason}），已强制 l1Allowed=false`);
     }
     modeNotes.push('用户显式指定 mode=reconcile，予以保留');
   } else {
     finalMode = 'ir';
-    if (!l1Allowed) {
+    if (!l1Allowed || candidate.l1Allowed === false) {
       effectiveL1Allowed = false;
-      if (candidate.preserveIrMode !== false || options.preserveExplicitIr !== false) {
+      if (preserveIrMode) {
         modeNotes.push(`用户显式指定 mode=ir，按请求保留 mode='ir'，但强制降级 l1Allowed=false（原因：${l1Reason}）`);
         warnings.push(`组件 '${componentKey}' 请求 mode='ir' 但未满足 L1 准入，已设 l1Allowed=false（${l1Reason}）`);
       } else {
         finalMode = 'reconcile';
-        modeNotes.push(`用户请求 mode='ir' 但未满足 L1 准入，按 preserveExplicitIr=false 降级为 mode='reconcile'、l1Allowed=false`);
+        modeNotes.push(`用户请求 mode='ir' 但未满足 L1 准入，按 preserveExplicitIr=false / preserveIrMode=false 降级为 mode='reconcile'、l1Allowed=false`);
       }
     } else {
       effectiveL1Allowed = candidate.l1Allowed === undefined ? true : Boolean(candidate.l1Allowed);
@@ -1457,6 +1961,7 @@ function buildCandidatePlan(candidate, candidateIndex, context) {
       slotFlags: item.descSlot.slotFlags,
       l1Eligible: item.l1Eval.l1Eligible,
       l1Reason: item.l1Eval.reason,
+      runtimeSlotMapped: item.bridgeEntry ? Boolean(item.bridgeEntry.mapped) : false,
       m0aSlotType: item.descSlot.m0aSlotType,
     })),
     templateFacts: record ? {
@@ -1473,7 +1978,7 @@ function buildCandidatePlan(candidate, candidateIndex, context) {
     delete componentReport.templateFacts.m0aSlotCounts;
   }
   if (resolved.ambiguous) {
-    warnings.push(`组件 '${componentKey}' 的模板引用存在多个候选（${resolved.ambiguous.join(', ')}），已按 code-unit 序确定性选择 '${runtimeTemplateId}'`);
+    warnings.push(`组件 '${componentKey}' 的模板引用存在多个候选（${resolved.ambiguous.slice().sort(compareCodeUnit).join(', ')}），已按 code-unit 序确定性选择 '${runtimeTemplateId}'`);
   }
 
   return { entry, report: componentReport, candidateGameId: candidateGameId || gameId };
@@ -1564,15 +2069,37 @@ export function planOptInConfig(input, options = {}) {
     candidates = extractCandidates(rootInput);
   }
 
-  const enabledGamesInput = opts.enabledGames !== undefined ? opts.enabledGames
-    : (rootInput.enabledGames !== undefined ? rootInput.enabledGames : [resolvedGameId]);
-  if (!Array.isArray(enabledGamesInput)) {
+  const explicitEnabledGames = opts.enabledGames !== undefined ? opts.enabledGames
+    : (rootInput.enabledGames !== undefined ? rootInput.enabledGames : undefined);
+  if (explicitEnabledGames !== undefined && !Array.isArray(explicitEnabledGames)) {
     throw new TypeError('enabledGames 必须是数组');
   }
-  const enabledGames = Array.from(new Set(enabledGamesInput)).sort(compareCodeUnit);
+
+  const candidateDeclaredGames = new Set();
+  for (const candidate of candidates) {
+    if (candidate.gameId !== undefined) {
+      if (typeof candidate.gameId !== 'string' || !KNOWN_GAME_IDS.includes(candidate.gameId)) {
+        throw new Error(`候选组件 '${String(candidate.componentKey)}' 声明了未知 gameId '${String(candidate.gameId)}'（必须属于 KNOWN_GAME_IDS）`);
+      }
+      candidateDeclaredGames.add(candidate.gameId);
+    }
+  }
+
+  const rootGameExplicit = (opts.gameId !== undefined) || (rootInput.gameId !== undefined);
+  let enabledGamesSource;
+  if (explicitEnabledGames !== undefined) {
+    enabledGamesSource = explicitEnabledGames.concat(Array.from(candidateDeclaredGames));
+  } else if (candidateDeclaredGames.size > 0 && !rootGameExplicit) {
+    enabledGamesSource = Array.from(candidateDeclaredGames);
+  } else if (candidateDeclaredGames.size > 0) {
+    enabledGamesSource = [resolvedGameId].concat(Array.from(candidateDeclaredGames));
+  } else {
+    enabledGamesSource = [resolvedGameId];
+  }
+  const enabledGames = Array.from(new Set(enabledGamesSource)).sort(compareCodeUnit);
   if (enabledGames.length === 0) throw new Error('enabledGames 不能为空数组（至少启用一个 KNOWN_GAME_IDS 中的游戏）');
   for (const gid of enabledGames) {
-    if (typeof gid !== 'string' || !allowedGames.includes(gid)) {
+    if (typeof gid !== 'string' || !allowedGames.includes(gid) || !KNOWN_GAME_IDS.includes(gid)) {
       throw new Error(`enabledGames 包含未知 gameId '${String(gid)}'（不在 KNOWN_GAME_IDS / allowedGames 内）`);
     }
   }
@@ -1595,7 +2122,8 @@ export function planOptInConfig(input, options = {}) {
   const unmappedSlots = [];
   const warnings = [];
   const componentReports = [];
-  const rawComponents = {};
+  const rawComponents = new Map();
+  const candidateGameByKey = new Map();
   const context = {
     options: opts,
     rootInput,
@@ -1616,16 +2144,26 @@ export function planOptInConfig(input, options = {}) {
 
   for (let i = 0; i < orderedCandidates.length; i += 1) {
     const planned = buildCandidatePlan(orderedCandidates[i], i, context);
-    rawComponents[planned.entry.componentKey || orderedCandidates[i].componentKey] = planned.entry;
+    const key = planned.entry.componentKey || orderedCandidates[i].componentKey;
+    rawComponents.set(key, planned.entry);
+    candidateGameByKey.set(key, planned.candidateGameId || resolvedGameId);
     componentReports.push(planned.report);
   }
 
-  unmappedSlots.sort((a, b) => compareCodeUnit(a.componentKey || '', b.componentKey || '') || compareCodeUnit(String(a.slotName), String(b.slotName)) || (a.index || 0) - (b.index || 0));
+  unmappedSlots.sort((a, b) => {
+    const keys = Array.from(new Set([...Object.keys(a), ...Object.keys(b)])).sort(compareCodeUnit);
+    for (const k of keys) {
+      const cmp = compareCodeUnit(JSON.stringify(a[k] === undefined ? null : a[k]), JSON.stringify(b[k] === undefined ? null : b[k]));
+      if (cmp !== 0) return cmp;
+    }
+    return 0;
+  });
+  const finalUnmapped = unmappedSlots;
   warnings.sort(compareCodeUnit);
 
   const sortedComponents = {};
-  for (const key of Object.keys(rawComponents).sort(compareCodeUnit)) {
-    sortedComponents[key] = rawComponents[key];
+  for (const key of Array.from(rawComponents.keys()).sort(compareCodeUnit)) {
+    setOwnKey(sortedComponents, key, rawComponents.get(key));
   }
 
   const config = {
@@ -1634,18 +2172,24 @@ export function planOptInConfig(input, options = {}) {
     enabledGames,
     components: sortedComponents,
   };
-  if (enabledGames.length === 1 && enabledGames[0] === resolvedGameId) {
-    config.gameId = resolvedGameId;
+  if (enabledGames.length === 1 && (rootGameExplicit || candidateDeclaredGames.size > 0 || enabledGames[0] === resolvedGameId)) {
+    config.gameId = enabledGames[0];
   }
   if (budget !== undefined) config.budget = budget;
 
-  const validated = validateOptInConfig(config, { allowedGames });
+  const validated = validateOptInConfig(config);
+  const validatedKeyCount = Object.keys(validated.components).length;
+  if (validatedKeyCount !== Object.keys(sortedComponents).length) {
+    throw new Error(`权威 validateOptInConfig 规范化后组件数量不一致（输入 ${Object.keys(sortedComponents).length}，输出 ${validatedKeyCount}），拒绝输出自相矛盾配置`);
+  }
   const resolvedChecks = [];
-  const sortedGids = enabledGames.slice().sort(compareCodeUnit);
-  for (const key of Object.keys(sortedComponents)) {
+  for (const key of Object.keys(sortedComponents).sort(compareCodeUnit)) {
     const component = sortedComponents[key];
-    const effectiveGame = component.mode === 'off' ? resolvedGameId : (sortedGids.includes(resolvedGameId) ? resolvedGameId : sortedGids[0] || resolvedGameId);
+    const effectiveGame = candidateGameByKey.get(key) || resolvedGameId;
     const r = resolveComponentOptIn(validated, effectiveGame, key);
+    if (enabled && component.mode !== 'off' && !r.engaged) {
+      throw new Error(`组件 '${key}' 在目标游戏 '${effectiveGame}' 下未能 engaged（reason=${r.reason}），拒绝输出会串游戏/漏启用的配置`);
+    }
     resolvedChecks.push({
       componentKey: key,
       gameId: effectiveGame,
@@ -1671,20 +2215,22 @@ export function planOptInConfig(input, options = {}) {
     },
     summary: {
       candidateCount: candidates.length,
-      plannedComponentCount: componentReports.length,
+      plannedComponentCount: Object.keys(sortedComponents).length,
       mappedSlotCount: componentReports.reduce((acc, c) => acc + c.mappedSlotCount, 0),
-      unmappedSlotCount: unmappedSlots.length,
+      unmappedSlotCount: finalUnmapped.length,
       l1AllowedComponentCount: componentReports.filter((c) => c.l1Allowed === true).length,
       modeCounts: modeSummary,
     },
     components: componentReports,
-    unmappedSlots,
+    unmappedSlots: finalUnmapped,
     warnings: Array.from(new Set(warnings)).sort(compareCodeUnit),
     resolution: resolvedChecks,
   };
 
   const result = deepFreeze({ config, report });
-  return JSON.parse(JSON.stringify(result));
+  const cloned = JSON.parse(JSON.stringify(result));
+  validateOptInConfig(cloned.config);
+  return cloned;
 }
 
 export { KNOWN_GAME_IDS, OPT_IN_SCHEMA_VERSION };

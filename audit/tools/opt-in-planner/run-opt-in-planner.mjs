@@ -23,7 +23,9 @@ export const USAGE = `用法:
   --game <id>                目标 gameId（默认 clash-royale，须属于 KNOWN_GAME_IDS）
   --mode <mode>              给候选统一指定默认 mode（auto|ir|reconcile|off，默认 auto）
   --builtin-example <game>   基于仓库内真实 reports/compiled-ir 与 reports/m0a 生成指定游戏的内置示例候选
-  --out <path>               输出文件路径（仅写 JSON；拒绝指向 reports/、src/、docs/、games/、.git 等受保护目录）
+  --out <path>               输出文件路径（仅写 JSON；拒绝指向 reports/、src/、docs/、kernel/、games/、.git、package.json 等受保护路径；
+                             已存在文件默认拒绝覆盖，需显式传 --force；父目录 realpath 防符号链接越界）
+  --force                    允许覆盖 --out 指定的已存在文件（受保护目录与受保护文件仍拒绝）
   --no-m0b                   内置示例不读取默认 M0b 报告
   --help, -h                 显示帮助
 
@@ -192,20 +194,37 @@ function parseCandidatesValue(raw, defaultMode) {
 
   let candidates;
   let gameId;
+  const extraTemplates = [];
+  const extraTemplateDescriptors = [];
   if (Array.isArray(data)) {
     candidates = data;
   } else if (isPlainObject(data)) {
     gameId = data.gameId;
+    if (data.templates !== undefined) extraTemplates.push(...(Array.isArray(data.templates) ? data.templates : [data.templates]));
+    if (data.templateDescriptors !== undefined) {
+      extraTemplateDescriptors.push(data.templateDescriptors);
+    }
     if (Array.isArray(data.candidates)) candidates = data.candidates;
     else if (isPlainObject(data.components) || isPlainObject(data.candidates)) {
       const map = data.components || data.candidates;
       candidates = Object.keys(map).sort().map((key) => {
         const entry = map[key];
-        if (entry === false || entry === 'off') return { componentKey: key, mode: 'off' };
+        if (entry === false || entry === 'off' || (isPlainObject(entry) && entry.mode === 'off' && entry.templateId === undefined)) {
+          return { componentKey: key, mode: 'off' };
+        }
         return { componentKey: key, ...entry };
       });
     } else {
-      candidates = Object.keys(data).filter((k) => k !== 'gameId').sort().map((key) => ({ componentKey: key, ...data[key] }));
+      const reservedTopKeys = new Set(['gameId', 'enabledGames', 'budget', 'templates', 'templateDescriptors', 'descriptors']);
+      candidates = Object.keys(data).filter((k) => !reservedTopKeys.has(k)).sort().map((key) => {
+        const entry = data[key];
+        if (entry === false || entry === 'off') return { componentKey: key, mode: 'off' };
+        if (!isPlainObject(entry)) throw new Error(`--candidates 组件 '${key}' 必须是普通对象、false 或 'off'`);
+        return { componentKey: key, ...entry };
+      });
+      if (candidates.length === 0 && Array.isArray(data.descriptors)) {
+        extraTemplates.push(...data.descriptors);
+      }
     }
   } else {
     throw new Error('--candidates 必须是 JSON 数组或对象');
@@ -214,12 +233,51 @@ function parseCandidatesValue(raw, defaultMode) {
   if (defaultMode && defaultMode !== 'auto') {
     candidates = candidates.map((c) => ({ ...c, mode: c.mode !== undefined ? c.mode : defaultMode }));
   }
-  return { candidates, gameId };
+  const out = { candidates, gameId };
+  if (extraTemplates.length > 0) out.templates = extraTemplates;
+  if (extraTemplateDescriptors.length > 0) out.extraTemplateDescriptors = extraTemplateDescriptors;
+  if (isPlainObject(data) && Array.isArray(data.enabledGames)) out.enabledGames = data.enabledGames.slice();
+  if (isPlainObject(data) && isPlainObject(data.budget)) out.budget = data.budget;
+  return out;
+}
+
+function mergeTemplateDescriptorSources(primary, extraList) {
+  if (!extraList || extraList.length === 0) return primary;
+  if (!primary) {
+    if (extraList.length === 1 && !Array.isArray(extraList[0])) return extraList[0];
+    return extraList.flat();
+  }
+  const base = Array.isArray(primary) ? primary.slice() : [primary];
+  for (const item of extraList) {
+    if (Array.isArray(item)) base.push(...item);
+    else base.push(item);
+  }
+  return base;
 }
 
 function isInsideOrSame(parent, target) {
   const rel = path.relative(path.resolve(parent), path.resolve(target));
   return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+function realpathWithMissingTail(targetPath) {
+  let current = path.resolve(targetPath);
+  const missingSegments = [];
+  while (true) {
+    if (fs.existsSync(current)) {
+      let realBase;
+      try {
+        realBase = fs.realpathSync(current);
+      } catch (err) {
+        throw new Error(`无法解析 --out 父目录真实路径 (${current}): ${err && err.message ? err.message : String(err)}`);
+      }
+      return missingSegments.length === 0 ? realBase : path.join(realBase, ...missingSegments.reverse());
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return path.resolve(targetPath);
+    missingSegments.push(path.basename(current));
+    current = parent;
+  }
 }
 
 export function validateOutputFilePath(outPath, options = {}) {
@@ -229,27 +287,67 @@ export function validateOutputFilePath(outPath, options = {}) {
   const auditRoot = options.auditRoot ? path.resolve(options.auditRoot) : AUDIT_ROOT;
   const workspaceRoot = path.resolve(auditRoot, '..');
   const resolved = path.resolve(outPath);
-  const protectedDirs = [
-    path.join(auditRoot, 'reports'),
-    path.join(auditRoot, 'src'),
-    path.join(auditRoot, 'docs'),
-    path.join(auditRoot, 'tools'),
-    path.join(auditRoot, 'test'),
-    path.join(auditRoot, 'crates'),
-    path.join(workspaceRoot, 'games'),
-    path.join(workspaceRoot, '.git'),
-    path.join(workspaceRoot, '.tower'),
-    path.join(workspaceRoot, '.team'),
+  const realResolved = realpathWithMissingTail(resolved);
+  const realAuditRoot = realpathWithMissingTail(auditRoot);
+  const realWorkspaceRoot = realpathWithMissingTail(workspaceRoot);
+
+  const protectedDirPairs = [
+    ['reports', path.join(auditRoot, 'reports')],
+    ['src', path.join(auditRoot, 'src')],
+    ['docs', path.join(auditRoot, 'docs')],
+    ['tools', path.join(auditRoot, 'tools')],
+    ['test', path.join(auditRoot, 'test')],
+    ['crates', path.join(auditRoot, 'crates')],
+    ['kernel', path.join(auditRoot, 'kernel')],
+    ['audit/kernel', path.join(auditRoot, 'kernel')],
+    ['games', path.join(workspaceRoot, 'games')],
+    ['.git', path.join(workspaceRoot, '.git')],
+    ['.tower', path.join(workspaceRoot, '.tower')],
+    ['.team', path.join(workspaceRoot, '.team')],
+    ['audit/.git', path.join(auditRoot, '.git')],
   ];
-  for (const protectedDir of protectedDirs) {
-    if (isInsideOrSame(protectedDir, resolved) || isInsideOrSame(resolved, protectedDir)) {
-      throw new Error(`拒绝把 --out 写入受保护目录或其父级: ${resolved}（受保护: ${protectedDir}）；请写到系统临时目录或 audit/out/`);
+  const realProtectedDirs = protectedDirPairs.map(([label, p]) => [label, p, realpathWithMissingTail(p)]);
+  for (const [label, literalDir, realDir] of realProtectedDirs) {
+    for (const candidate of [resolved, realResolved]) {
+      if (isInsideOrSame(literalDir, candidate) || isInsideOrSame(realDir, candidate) || isInsideOrSame(candidate, literalDir) || isInsideOrSame(candidate, realDir)) {
+        throw new Error(`拒绝把 --out 写入受保护目录或其父级: ${resolved}（受保护: ${label}，真实路径检查含符号链接）`);
+      }
     }
   }
-  if (!resolved.endsWith('.json')) {
+
+  if (!resolved.endsWith('.json') || !realResolved.endsWith('.json')) {
     throw new Error(`--out 必须指向 .json 文件: ${resolved}`);
   }
-  return resolved;
+
+  const protectedFiles = [
+    path.join(auditRoot, 'package.json'),
+    path.join(auditRoot, 'package-lock.json'),
+    path.join(auditRoot, 'typora-baseline.json'),
+    path.join(workspaceRoot, 'package.json'),
+    path.join(workspaceRoot, 'package-lock.json'),
+    path.join(workspaceRoot, 'typora-baseline.json'),
+  ];
+  const protectedBaseNames = new Set(['package.json', 'package-lock.json', 'typora-baseline.json']);
+  if (protectedBaseNames.has(path.basename(resolved).toLowerCase()) || protectedBaseNames.has(path.basename(realResolved).toLowerCase())) {
+    throw new Error(`拒绝覆盖受保护文件名 (${path.basename(resolved)}): ${resolved}（即使传入 --force 也拒绝）`);
+  }
+  for (const protectedFile of protectedFiles) {
+    const realProtectedFile = realpathWithMissingTail(protectedFile);
+    if (resolved === protectedFile || realResolved === protectedFile || realResolved === realProtectedFile) {
+      throw new Error(`拒绝覆盖受保护文件: ${protectedFile}（即使传入 --force 也拒绝）`);
+    }
+  }
+
+  const targetExists = fs.existsSync(resolved) || fs.existsSync(realResolved);
+  if (targetExists) {
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      throw new Error(`--out 指向的是已存在目录而非文件: ${resolved}`);
+    }
+    if (options.force !== true) {
+      throw new Error(`--out 目标文件已存在，默认拒绝覆盖: ${resolved}（如确认覆盖请显式传 --force）`);
+    }
+  }
+  return realResolved;
 }
 
 export function parseCliArgs(argv) {
@@ -263,6 +361,10 @@ export function parseCliArgs(argv) {
     }
     if (arg === '--no-m0b') {
       out.noM0b = true;
+      continue;
+    }
+    if (arg === '--force') {
+      out.force = true;
       continue;
     }
     let flag = arg;
@@ -309,17 +411,25 @@ export function runCli(argv, io = {}) {
   let input;
   const directDescriptors = manifestHasInlineDescriptors(loaded.manifest);
 
+  let explicitRootGame = false;
   if (parsed.candidates !== undefined) {
     const parsedCandidates = parseCandidatesValue(parsed.candidates, parsed.defaultMode || 'auto');
-    const gameId = targetGame || parsedCandidates.gameId || 'clash-royale';
+    const gameId = targetGame || parsedCandidates.gameId || undefined;
     if (parsedCandidates.gameId !== undefined && targetGame !== undefined && parsedCandidates.gameId !== targetGame) {
       throw new Error(`--candidates 的 gameId '${parsedCandidates.gameId}' 与 --game '${targetGame}' 冲突`);
     }
+    explicitRootGame = gameId !== undefined;
     input = {
-      gameId,
+      ...(gameId !== undefined ? { gameId } : {}),
+      ...(parsedCandidates.enabledGames ? { enabledGames: parsedCandidates.enabledGames } : {}),
+      ...(parsedCandidates.budget ? { budget: parsedCandidates.budget } : {}),
+      ...(parsedCandidates.templates ? { templates: parsedCandidates.templates } : {}),
       candidates: parsedCandidates.candidates,
       manifest: loaded.manifest && !directDescriptors ? loaded.manifest : undefined,
-      templateDescriptors: loaded.templateDescriptors || (directDescriptors ? loaded.manifest : undefined),
+      templateDescriptors: mergeTemplateDescriptorSources(
+        loaded.templateDescriptors || (directDescriptors ? loaded.manifest : undefined),
+        parsedCandidates.extraTemplateDescriptors,
+      ),
       m0aReport: loaded.m0aReport,
       m0bReports: loaded.m0bReports,
     };
@@ -338,9 +448,10 @@ export function runCli(argv, io = {}) {
     throw new Error(`未提供 --candidates 或 --builtin-example，拒绝生成空猜测配置。\n\n${USAGE}`);
   }
 
-  const planOptions = {
-    gameId: targetGame || input.gameId,
-  };
+  const planOptions = {};
+  if (targetGame || (explicitRootGame && input.gameId)) {
+    planOptions.gameId = targetGame || input.gameId;
+  }
   if (parsed.builtinExample && parsed.candidates === undefined) {
     planOptions.builtinExample = parsed.builtinExample;
   }
@@ -353,12 +464,13 @@ export function runCli(argv, io = {}) {
 
   const serialized = `${JSON.stringify(result, null, 2)}\n`;
   if (parsed.out) {
-    const safeOut = validateOutputFilePath(parsed.out, { auditRoot });
+    const safeOut = validateOutputFilePath(parsed.out, { auditRoot, force: parsed.force === true });
     fs.mkdirSync(path.dirname(safeOut), { recursive: true });
-    fs.writeFileSync(safeOut, serialized, 'utf8');
+    const revalidatedOut = validateOutputFilePath(safeOut, { auditRoot, force: parsed.force === true });
+    fs.writeFileSync(revalidatedOut, serialized, 'utf8');
     const summaryLine = `[opt-in-planner] 已写出 ${result.report.summary.plannedComponentCount} 个组件（unmapped=${result.report.summary.unmappedSlotCount}）\n`;
     stderr(summaryLine);
-    return { exitCode: 0, result, outPath: safeOut, serialized };
+    return { exitCode: 0, result, outPath: revalidatedOut, serialized };
   }
 
   stdout(serialized);

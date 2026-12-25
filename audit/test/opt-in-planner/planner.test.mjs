@@ -13,6 +13,9 @@ import {
   validateOptInConfig,
 } from '../../src/opt-in/config.mjs';
 import { openTemplateDescriptors } from '../../src/ir-loader/load-template.mjs';
+import { adaptAir1TemplateForRuntime } from '../../src/runtime/air1-runtime-bridge.mjs';
+import { createRuntime } from '../../src/runtime/slots-update.mjs';
+import { createOptInManager } from '../../src/opt-in/manager.mjs';
 import {
   PLANNER_VERSION,
   planOptInConfig,
@@ -55,30 +58,33 @@ const FIXTURE_TEMPLATES = [
     templateId: 'fixture.isolated-card',
     componentShapeKey: 'shape:isolated-card',
     flags: 0,
+    defaultBytes: { f32: new Array(8).fill(0), u32: new Array(8).fill(0), u16: new Array(4).fill(1), u8: [] },
     slots: [
-      { name: 'title', type: 'text', targetType: 'f32', slotFlags: 0x01, intrinsicWidthIsolation: true, min: 0 },
-      { name: 'hpBar', type: 'progress', targetType: 'f32', min: 0, max: 1 },
-      { name: 'visible', type: 'visibility', targetType: 'u16', min: 0, max: 1 },
-      { name: 'cardState', type: 'state', targetType: 'u32', stateMap: { idle: 0, active: 1 } },
-      { name: 'icon', type: 'image', targetType: 'u32', attrName: 'src' },
-      { name: '', type: 'text', targetType: 'f32' },
+      { name: 'title', type: 'text', targetType: 'f32', byteOffset: 0, slotFlags: 0x01, intrinsicWidthIsolation: true, min: 0 },
+      { name: 'hpBar', type: 'progress', targetType: 'f32', byteOffset: 4, slotFlags: 0, min: 0, max: 1 },
+      { name: 'visible', type: 'visibility', targetType: 'u16', byteOffset: 0, slotFlags: 0, min: 0, max: 1 },
+      { name: 'cardState', type: 'state', targetType: 'u32', byteOffset: 0, slotFlags: 0, stateMap: { idle: 0, active: 1 } },
+      { name: 'icon', type: 'image', targetType: 'u32', byteOffset: 4, slotFlags: 0, attrName: 'src' },
+      { name: '', type: 'text', targetType: 'f32', byteOffset: 8, slotFlags: 0 },
     ],
   },
   {
     templateId: 'fixture.non-isolated-text',
     componentShapeKey: 'shape:non-isolated-text',
+    defaultBytes: { f32: new Array(8).fill(0), u32: new Array(8).fill(0), u16: new Array(4).fill(1), u8: [] },
     slots: [
-      { name: 'label', type: 'text', targetType: 'f32', slotFlags: 0 },
-      { name: 'value', type: 'text', targetType: 'u32', flags: 0 },
+      { name: 'label', type: 'text', targetType: 'f32', byteOffset: 0, slotFlags: 0 },
+      { name: 'value', type: 'text', targetType: 'u32', byteOffset: 0, slotFlags: 0 },
     ],
   },
   {
     templateId: 'fixture.dynamic-class-frag',
+    defaultBytes: { f32: new Array(8).fill(0), u32: new Array(8).fill(0), u16: new Array(4).fill(1), u8: [] },
     m0aSlotCounts: { TextSlot: 1, ClassSlot: 2, StyleSlot: 1, FragmentSlot: 1, AttrSlot: 1 },
     slots: [
-      { name: 'txt', type: 'text', targetType: 'f32', slotFlags: 1, intrinsicWidthIsolation: true },
-      { name: 'dynClass', kind: 'class', name2: 'unused' },
-    ].map(({ name2, ...rest }) => rest),
+      { name: 'txt', type: 'text', targetType: 'f32', byteOffset: 0, slotFlags: 1, intrinsicWidthIsolation: true },
+      { name: 'dynClass', kind: 'class', byteOffset: 4 },
+    ],
   },
 ];
 
@@ -251,11 +257,12 @@ test('02. 对照 30+ 组合法/非法 slot 输入：输出 100% 过 validateOptI
   await t.test('模板描述符自身携带未知 kind（数字 99 / 字符串 banana）时不进入 slots 且记入 unmappedSlots', () => {
     const customTemplate = {
       templateId: 'fixture.unknown-kinds',
+      defaultBytes: { f32: new Array(8).fill(0), u32: new Array(8).fill(0), u16: [1, 1], u8: [] },
       slots: [
-        { name: 'goodText', type: 'text', targetType: 'f32', slotFlags: 1 },
-        { name: 'weirdKind99', type: 99, kind: 99 },
-        { name: 'bananaKind', kind: 'banana' },
-        { name: 'imageNoAttr', type: 'image' },
+        { name: 'goodText', type: 'text', targetType: 'f32', byteOffset: 0, slotFlags: 1 },
+        { name: 'weirdKind99', type: 99, kind: 99, byteOffset: 4, targetType: 'u32' },
+        { name: 'bananaKind', kind: 'banana', byteOffset: 8, targetType: 'u32' },
+        { name: 'imageNoAttr', type: 'image', byteOffset: 12, targetType: 'u32' },
       ],
     };
     const { config, report } = planOptInConfig({
@@ -382,8 +389,8 @@ test('04. 确定性：连续两次 planOptInConfig 与 CLI（stdout 与 --out）
       ],
     }), 'utf8');
 
-    const run1 = spawnSync(process.execPath, [CLI_PATH, '--candidates', candPath, '--game', 'clash-royale', '--out', outA], { encoding: 'utf8' });
-    const run2 = spawnSync(process.execPath, [CLI_PATH, '--candidates', candPath, '--game', 'clash-royale', '--out', outB], { encoding: 'utf8' });
+    const run1 = spawnSync(process.execPath, [CLI_PATH, '--candidates', candPath, '--game', 'clash-royale', '--out', outA, '--force'], { encoding: 'utf8' });
+    const run2 = spawnSync(process.execPath, [CLI_PATH, '--candidates', candPath, '--game', 'clash-royale', '--out', outB, '--force'], { encoding: 'utf8' });
     assert.equal(run1.status, 0, run1.stderr);
     assert.equal(run2.status, 0, run2.stderr);
     const bufA = fs.readFileSync(outA);
@@ -459,6 +466,10 @@ test('04c. CLI --out 安全守卫拒绝写入 reports/ 等受保护目录，且�
   assert.throws(() => validateOutputFilePath(path.join(AUDIT_ROOT, 'reports', 'evil.json')), /受保护/);
   assert.throws(() => validateOutputFilePath(path.join(AUDIT_ROOT, 'src', 'opt-in', 'config.mjs')), /受保护/);
   assert.throws(() => validateOutputFilePath(path.join(AUDIT_ROOT, 'out', 'not-json.txt')), /\.json/);
+  assert.throws(() => validateOutputFilePath(path.join(AUDIT_ROOT, 'kernel', 'planner-out.json')), /受保护/);
+  assert.throws(() => validateOutputFilePath(path.join(AUDIT_ROOT, 'package.json'), { force: true }), /受保护文件|\.json|已存在/);
+  assert.throws(() => validateOutputFilePath(path.join(AUDIT_ROOT, 'package-lock.json'), { force: true }), /受保护文件/);
+  assert.throws(() => validateOutputFilePath(path.join(AUDIT_ROOT, 'typora-baseline.json'), { force: true }), /受保护文件|已存在/);
   const protectedAttempt = spawnSync(process.execPath, [
     CLI_PATH,
     '--builtin-example', 'boxhead',
@@ -480,6 +491,7 @@ test('05. planner-core.mjs 浏览器安全：纯 LF、0 个 node: 导入、无 e
   assert.equal(/(?:^|[^\w$])eval\s*\(/m.test(raw), false, '不得使用 eval(');
   assert.equal(/new\s+Function\b/.test(raw), false, '不得使用 new Function');
   assert.equal(/Date\.now|new\s+Date\b|Math\.random/.test(raw), false, '不得使用非确定性时钟/随机源');
+  assert.equal(/(?:^|[^\w$])window(?:[^\w$]|$)/m.test(raw), false, '不得引用全局 window');
 
   const coreUrl = pathToFileURL(CORE_PATH).href;
   const mod = await import(coreUrl);
