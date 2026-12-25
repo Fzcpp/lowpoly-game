@@ -26,6 +26,9 @@ function assertCodePoint(value, label) {
   if (!Number.isInteger(value) || value < 0 || value > MAX_CODE_POINT) {
     throw new RangeError(`${label} must be an integer code point in [0, 0x10FFFF], got ${value}`);
   }
+  if (value >= 0xd800 && value <= 0xdfff) {
+    throw new RangeError(`${label}: surrogate code point U+${value.toString(16).toUpperCase()} (0x${value.toString(16)}) is not a valid character`);
+  }
   return value;
 }
 
@@ -43,6 +46,9 @@ function expandRange(startRaw, endRaw, label) {
   if (start === null || end === null) throw new RangeError(`${label}: invalid range bounds ${startRaw}..${endRaw}`);
   assertCodePoint(start, `${label} start`);
   assertCodePoint(end, `${label} end`);
+  if (start <= 0xdfff && end >= 0xd800) {
+    throw new RangeError(`${label}: range ${start}..${end} overlaps surrogate code points U+D800..U+DFFF (not valid characters)`);
+  }
   if (end < start) throw new RangeError(`${label}: range end ${end} < start ${start}`);
   if (end - start + 1 > MAX_CODE_POINT + 1) throw new RangeError(`${label}: range too large`);
   const out = [];
@@ -151,7 +157,7 @@ export function collectCodePointsInput(input, label = 'codePoints') {
       const chars = Array.from(item);
       if (chars.length === 0) return;
       if (chars.length !== 1) throw new RangeError(`${label}: string item "${item}" must be a single character or code point number`);
-      out.push(chars[0].codePointAt(0));
+      out.push(assertCodePoint(chars[0].codePointAt(0), label));
       return;
     }
     if (item && typeof item === 'object') {
@@ -174,7 +180,7 @@ export function collectCodePointsInput(input, label = 'codePoints') {
   };
 
   if (typeof input === 'string') {
-    for (const ch of input) out.push(ch.codePointAt(0));
+    for (const ch of input) out.push(assertCodePoint(ch.codePointAt(0), label));
   } else if (Array.isArray(input)) {
     const allNumbers = input.every((x) => typeof x === 'number');
     if (allNumbers) {

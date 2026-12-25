@@ -31,6 +31,9 @@ function assertCodePoint(value, label) {
   if (!Number.isInteger(value) || value < 0 || value > MAX_CODE_POINT) {
     throw new RangeError(`${label} must be an integer code point in [0, 0x10FFFF], got ${value}`);
   }
+  if (value >= 0xd800 && value <= 0xdfff) {
+    throw new RangeError(`${label}: surrogate code point U+${value.toString(16).toUpperCase()} (0x${value.toString(16)}) is not a valid character`);
+  }
   return value;
 }
 

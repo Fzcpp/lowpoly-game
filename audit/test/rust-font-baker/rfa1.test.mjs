@@ -33,6 +33,8 @@ import {
 } from '../../tools/rust-font-baker/rfa1-reader.mjs';
 import {
   bakeRustFontAdvanceTable,
+  collectCodePointsInput,
+  extractCodePointsFromJson,
   parseRfa1CliArgs,
   parseCodePointsSpec,
   selectKernPool,
@@ -1056,6 +1058,65 @@ test('M179 R2 P2-1: bare astral literal characters parse as their scalar code po
   assert.throws(() => parseCodePointsSpec('\uD83D'), RangeError);
   assert.throws(() => parseCodePointsSpec('\uDE00'), RangeError);
   assert.throws(() => parseCodePointsSpec('A\uD83DB'), RangeError);
+});
+
+test('M179 R3 P2-1: surrogate-valued code points are refused via every numeric/collect/encode entry point', () => {
+  const SURROGATE_RANGE = 0xd800;
+  const SURROGATE_END = 0xdfff;
+  const isSurrogateRange = (err) => err instanceof RangeError
+    && /code point|codePoints|lone surrogate/.test(err.message)
+    && /D83D|55296|55357|56576|57343|surrogate|D800/i.test(err.message);
+  // Numeric forms in the string spec and array spec take the same refusal
+  // as the lone-surrogate literal branch fixed in R2.
+  for (const bad of ['0xD83D', '55357', '0xD800..0xD801', '0xD7FF..0xE000', 'U+D83D', '0xdfff']) {
+    assert.throws(() => parseCodePointsSpec(bad), isSurrogateRange, `spec ${JSON.stringify(bad)}`);
+  }
+  assert.throws(() => parseCodePointsSpec([0xD83D]), isSurrogateRange);
+  // A bare number is not a supported spec shape at all (long-standing
+  // TypeError); the refusal still happens before any bake.
+  assert.throws(() => parseCodePointsSpec(0xD83D), TypeError);
+  assert.throws(() => parseCodePointsSpec({ codePoint: 0xD83D }), isSurrogateRange);
+
+  // collectCodePointsInput: string input, string item, number, object and
+  // range forms all reject surrogate values instead of baking unmapped slots.
+  assert.throws(() => collectCodePointsInput(['\uD83D']), isSurrogateRange);
+  assert.throws(() => collectCodePointsInput('\uD83D'), isSurrogateRange);
+  assert.throws(() => collectCodePointsInput([0xD83D]), isSurrogateRange);
+  assert.throws(() => collectCodePointsInput([{ codePoint: 0xD83D }]), isSurrogateRange);
+  assert.throws(() => collectCodePointsInput([[0xD800, 0xD801]]), isSurrogateRange);
+  assert.throws(() => collectCodePointsInput([[0xD7FF, 0xE000]]), isSurrogateRange);
+  assert.throws(() => collectCodePointsInput(new Uint32Array([0xD83D])), isSurrogateRange);
+  // JSON paths inherit the collect refusal (text path), including through
+  // a JSON round-trip (a parser may carry a lone surrogate as \uD83D).
+  assert.throws(() => extractCodePointsFromJson({ text: '\uD83D' }), isSurrogateRange);
+  assert.throws(() => extractCodePointsFromJson(JSON.parse('{"text":"\\uD83D"}')), isSurrogateRange);
+  assert.throws(() => extractCodePointsFromJson({ codePoints: [0xD83D] }), isSurrogateRange);
+  assert.throws(() => normalizeCodePointSet({ codePoints: [0xD83D] }), isSurrogateRange);
+
+  // Range endpoints touching the surrogate band from either side, and the
+  // full band itself, are refused rather than expanded into unmapped slots.
+  assert.throws(() => parseCodePointsSpec('0xD7FF..0xD800'), isSurrogateRange);
+  assert.throws(() => parseCodePointsSpec('0xDFFF..0xE000'), isSurrogateRange);
+  assert.throws(() => parseCodePointsSpec('0xD800..0xDFFF'), isSurrogateRange);
+  // A leading '-' is a dangling range operator, refused before the operand
+  // is even read (the R1 strict-range refusal keeps priority).
+  assert.throws(() => parseCodePointsSpec('-0xD800'), RangeError);
+
+  // The encoder is the last line: a direct encodeRfa1 (and kern pairs)
+  // must never write a surrogate value into a .rfa1 header.
+  assert.throws(() => encodeRfa1({ codePoints: [0xD83D], advances: [8] }), isSurrogateRange);
+  assert.throws(() => encodeRfa1({ codePoints: [0xD800, 0xDFFF], advances: [8, 8] }), isSurrogateRange);
+  assert.throws(() => encodeRfa1({ codePoints: [65, 86], advances: [8, 8], kernPairs: [[65, 0xD83D, 1]] }), isSurrogateRange);
+  assert.throws(() => encodeRfa1({ codePoints: [65, 86], advances: [8, 8], kernPairs: [[0xD800, 65, 1]] }), isSurrogateRange);
+
+  // Scalar values adjacent to the band and a valid pair still encode.
+  const adjacent = encodeRfa1({ codePoints: [0xD7FF, 0xE000], advances: [1, 2] });
+  assert.equal(decodeRfa1(adjacent).codePointU32[0], 0xD7FF);
+  assert.doesNotThrow(() => parseCodePointsSpec('0xD7FF,0xE000'));
+  assert.doesNotThrow(() => collectCodePointsInput(['\uD83D\uDE00']));
+  assert.equal(collectCodePointsInput(['\uD83D\uDE00'])[0], 0x1F600);
+  void SURROGATE_RANGE;
+  void SURROGATE_END;
 });
 
 test('M179 R1 P2-1: bake refuses when the shaper cannot prove which face it opened', async () => {
