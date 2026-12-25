@@ -431,7 +431,9 @@ export function removeAllListenersW3C(target, type) {
   } else {
     const types = type !== undefined ? [type] : Object.keys(s.map);
     for (const t of types) {
-      const col = s.map[t];
+      // Own-property reads only (same rule as getRawCollection): inherited
+      // collections belong to the store's prototype, not to this target.
+      const col = Object.prototype.hasOwnProperty.call(s.map, t) ? s.map[t] : undefined;
       if (col) for (const raw of Array.from(col || [])) if (raw && typeof raw === 'object') raw.removed = true;
       delete s.map[t];
     }

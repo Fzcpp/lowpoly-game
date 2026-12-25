@@ -170,6 +170,9 @@ function isHtmlDocumentNode(node) {
 }
 
 export function attrKeyFor(node, name) {
+  if (typeof name === 'symbol') {
+    throw new TypeError('attribute name must not be a Symbol');
+  }
   return isHtmlDocumentNode(node) ? asciiLower(name) : String(name);
 }
 
@@ -997,7 +1000,7 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
     return unchangedResult('same-value');
   }
 
-  const beforeSnapshot = snapshotBefore(node, key, key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : (DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key] || {}).kind || 'attr'), ctx);
+  const beforeSnapshot = snapshotBefore(node, key, key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : (builtinAttrKind(key) || 'attr')), ctx);
   const prevInlineStyle = key === 'style' ? Object.assign(Object.create(null), styleValuesBag(node, false) || {}) : null;
   applyAttributeValue(node, key, strValue, isBooleanAttr, ctx);
   if (key === 'style') {

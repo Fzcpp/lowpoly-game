@@ -13,6 +13,7 @@ import {
 import {
   addEventListenerW3C,
   dispatchEventW3C,
+  removeAllListenersW3C,
   createEventTargetNode,
 } from '../../src/dom-bridge/events.mjs';
 import { createLazyNodeFactory } from '../../src/dom-bridge/attach-subtree.mjs';
@@ -101,6 +102,28 @@ test('M189-ATTR-03: throwing toString aborts before write; Symbol values throw T
   assert.throws(() => setSrcGuarded(node, Symbol('s')), TypeError);
 });
 
+// M189-ATTR-04 (R1): Symbol attribute NAMES must throw TypeError like the
+// values in ATTR-03 — WebIDL setAttribute/hasAttribute/removeAttribute all
+// take a DOMString name. Pre-fix the name was silently stringified into an
+// attrs entry ('symbol(x)'), on both the HTML and SVG branches of attrKeyFor.
+test('M189-ATTR-04: Symbol attribute names throw TypeError and write nothing', () => {
+  const html = plainNode();
+  const svg = plainNode('svg');
+  svg._namespace = 'http://www.w3.org/2000/svg';
+
+  for (const node of [html, svg]) {
+    assert.throws(() => setAttributeGuarded(node, Symbol('x'), 'v'), TypeError);
+    assert.throws(() => removeAttributeGuarded(node, Symbol('x')), TypeError);
+    assert.throws(() => classifyAttributeChange(node, Symbol('x')), TypeError);
+    assert.deepEqual(Object.keys(node.attrs), [], 'no attrs entry may be written for a Symbol name');
+  }
+
+  // Normal names unaffected (guard is typeof-specific, not a blanket reject).
+  assert.equal(setAttributeGuarded(html, 'title', 'ok').changed, true);
+  assert.equal(html.attrs.title, 'ok');
+  assert.equal(classifyAttributeChange(html, 'title').dirty, 'none');
+});
+
 // M189-EVENT-01: a throwing listener must not abort dispatch. Chrome reports
 // the exception and keeps invoking remaining listeners in every phase; the
 // bridge additionally rethrows the first error after dispatch completes so
@@ -159,6 +182,32 @@ test('M189-EVENT-02: plain-object listener store keeps __proto__/constructor eve
       'store prototype must not be replaced by the type collection',
     );
   }
+});
+
+// M189-EVENT-03 (R1): removeAllListenersW3C typed removal must not read or
+// mutate collections inherited through the plain-object store's prototype —
+// only own collections are the target's listeners. Pre-fix it resolved
+// `s.map[t]` through the chain and marked inherited records removed.
+test('M189-EVENT-03: removeAllListenersW3C ignores inherited plain-store collections', () => {
+  const inheritedRecord = { removed: false };
+  const proto = { click: [inheritedRecord] };
+  const node = { tagName: 'DIV', _listeners: Object.create(proto), parentElement: null, parentNode: null };
+
+  removeAllListenersW3C(node, 'click');
+  assert.equal(inheritedRecord.removed, false, 'inherited record must not be touched');
+  assert.equal(proto.click.length, 1, 'inherited collection must stay intact');
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(node._listeners, 'click'),
+    false,
+    'no own collection may be materialized by removal',
+  );
+
+  // Unregistered prototype-colliding types on a plain {} store stay inert.
+  const plain = { tagName: 'DIV', _listeners: {}, parentElement: null, parentNode: null };
+  removeAllListenersW3C(plain, '__proto__');
+  removeAllListenersW3C(plain, 'constructor');
+  assert.deepEqual(Object.keys(plain._listeners), []);
+  assert.equal(Object.getPrototypeOf(plain._listeners), Object.prototype);
 });
 
 // M189-DATASET-01: installing a dataset on a non-extensible node must degrade
