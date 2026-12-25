@@ -552,6 +552,7 @@ test('M281 teeth: reconcile value change rewrites reused element style attribute
   host.innerHTML = '<div class="detail-hero" style="--detail-rarity:#e3344f"><span>法师</span></div>';
   assert.ok(win.__m2BridgeStats.innerHTML.handled > handledBefore, 'second write must go through the reconcile path');
   const second = host.childNodes[0];
+  assert.equal(second, first, 'reconcile must REUSE the existing element, not rebuild it');
   assert.equal(second.getAttribute('style'), '--detail-rarity:#e3344f', 'reused element must receive the new custom-property value byte-identically');
   assert.equal(second.textContent.includes('法师'), true);
 });

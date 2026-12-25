@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 
 import { buildM2InitScript, assertBundleSelfContained } from './bundle.mjs';
 import { snapshotInPage } from './snapshot.mjs';
-import { M2_GAMES, M2_VIEWPORT, GAME_ENTRY, GAME_GENERIC_SELECTORS, getGameSteps, getGameProbes, getGameLiveFields, assertValidSteps } from './trajectories.mjs';
+import { M2_GAMES, M2_VIEWPORT, GAME_ENTRY, GAME_GENERIC_SELECTORS, getGameSteps, getGameProbes, assertValidSteps } from './trajectories.mjs';
 import { buildDualRunReport, renderMarkdownReport } from './compare.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -265,7 +265,9 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
       },
       games,
       ignoreRects,
-      liveProbeFields: getGameLiveFields(games[0]),
+      // liveProbeFields omitted: buildDualRunReport defaults to the
+      // union of the swept games' per-game declarations (timer-text
+      // only; see trajectories.mjs GAME_LIVE_FIELDS).
     });
     fs.mkdirSync(outDir, { recursive: true });
     fs.writeFileSync(path.join(outDir, 'm2-dom-p0-results.json'), JSON.stringify(report, null, 2) + '\n', 'utf8');

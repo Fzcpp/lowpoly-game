@@ -17,15 +17,16 @@
 //     presses Escape (the game's own keyboard handler pauses/resumes)
 //     and force-clicks the modal buttons, which are covered at
 //     document start / during the opening countdown.
-//   - boxhead timing probes: hudState.timeText / zombiesText are
-//     wall-clock values (elapsed seconds, alive count over time), so
-//     two native passes diverge whenever sampling straddles a 1s
-//     boundary (run5: native-vs-native mismatch at aim-move). The
-//     probe now records them as `live` values; the normalizer keeps
-//     them out of the matched comparison ONLY when a game declares
-//     them live (see LIVE_PROBE_FIELDS), while still reporting the
-//     raw values in the trace. Deterministic HUD fields (score,
-//     wave, pause visibility, ...) stay compared.
+//   - boxhead timing probe: hudState.timeText is a wall-clock value
+//     (elapsed seconds), so two native passes diverge whenever
+//     sampling straddles a 1s boundary (run5: native-vs-native
+//     mismatch at aim-move). Only timeText is declared live (see
+//     LIVE_PROBE_FIELDS); zombiesText stays compared so a real
+//     #h-zombies regression cannot be masked. The normalizer keeps
+//     exactly the declared fields out of the matched comparison,
+//     while still reporting the raw values in the trace.
+//     Deterministic HUD fields (score, wave, pause visibility, ...)
+//     stay compared.
 //   - the other seven games get minimal declared trajectories
 //     (title-stable -> one safe modal/entry interaction -> optional
 //     battle entry -> pause/quit where deterministic) so the
@@ -61,19 +62,47 @@ export const PROBE_NAMES = Object.freeze([
   'lobbyState', 'pauseState', 'titleState', 'genericState',
 ]);
 
-// Probe fields that are WALL-CLOCK / live-simulation values by nature:
-// they describe *when* the sample was taken, not DOM behaviour, so
-// they are excluded from trace matching (kept verbatim in the raw
-// trace and in the normalized snapshot for the report). Declared per
-// probe name; the normalizer drops exactly these keys/nested paths.
+// Probe fields that are WALL-CLOCK values by nature: they describe
+// *when* the sample was taken, not DOM behaviour, so they are excluded
+// from trace matching (kept verbatim in the raw trace and in the
+// normalized snapshot for the report). The caliber is NARROW and
+// per-game (M281 review P2-2): only elapsed-timer text is live —
+// `zombiesText` stays COMPARED (a real #h-zombies text regression must
+// not be masked), and `genericState` declares nothing because
+// snapshot.mjs genericState never emits timer/score text fields.
 // This is a disclosed caliber, never a forged match: the report
-// renders ignoreLiveFields=true whenever any game declares live
+// renders ignoreLiveFields=true whenever any swept game declares live
 // fields, and the raw traces still carry the values.
 export const LIVE_PROBE_FIELDS = Object.freeze({
-  hudState: Object.freeze(['timeText', 'zombiesText']),
+  hudState: Object.freeze(['timeText']),
   battleState: Object.freeze(['timerText']),
-  genericState: Object.freeze(['timerText', 'scoreText', 'coinsText', 'distanceText', 'hpText', 'zombiesText', 'timeText']),
 });
+
+// Per-game live-field maps. Only games whose probes actually emit a
+// wall-clock timer text declare one; every other game gets {}.
+export const GAME_LIVE_FIELDS = Object.freeze({
+  'clash-royale': Object.freeze({ battleState: Object.freeze(['timerText']) }),
+  boxhead: Object.freeze({ hudState: Object.freeze(['timeText']) }),
+  'metro-dash': Object.freeze({}),
+  'fruit-ninja': Object.freeze({}),
+  'brick-breaker': Object.freeze({}),
+  'crossy-road': Object.freeze({}),
+  'flippy-knife': Object.freeze({}),
+  'sheep-sheep': Object.freeze({}),
+  'random-dice': Object.freeze({}),
+});
+
+// Union of per-game live fields across a game set (report caliber).
+export function unionLiveProbeFields(gameIds) {
+  const out = {};
+  for (const id of gameIds || []) {
+    const map = GAME_LIVE_FIELDS[id] || {};
+    for (const [probe, fields] of Object.entries(map)) {
+      out[probe] = [...new Set([...(out[probe] || []), ...fields])];
+    }
+  }
+  return out;
+}
 
 function step(name, action, extra = {}) {
   return { name, action, ...extra };
@@ -217,6 +246,7 @@ export const RANDOM_DICE_STEPS = Object.freeze([
   step('open-help', 'click', { selector: '.screen:not(.hidden) button:nth-of-type(4)', force: true }),
   step('close-help', 'click', { selector: '.panel button:last-child', force: true }),
   step('open-difficulty', 'click', { selector: '.screen:not(.hidden) .primary.big', force: true }),
+  step('return-to-title', 'click', { selector: '.screen:not(.hidden) button:last-of-type', force: true }),
 ].map((s) => Object.freeze(s)));
 
 export const GAME_STEPS = Object.freeze({
@@ -262,8 +292,10 @@ export const GAME_GENERIC_SELECTORS = Object.freeze({
 });
 
 export function getGameLiveFields(gameId) {
-  void gameId;
-  return LIVE_PROBE_FIELDS;
+  if (!Object.prototype.hasOwnProperty.call(GAME_LIVE_FIELDS, gameId)) {
+    throw new Error(`Unsupported M2 game: ${gameId} (supported: ${M2_GAMES.join(', ')})`);
+  }
+  return GAME_LIVE_FIELDS[gameId];
 }
 
 export function getGameSteps(gameId) {
@@ -282,8 +314,8 @@ export function assertValidSteps(gameId, steps) {
   if (!Array.isArray(steps)) {
     throw new Error(`Trajectory for ${gameId} must be an array`);
   }
-  if (steps.length < 4) {
-    throw new Error(`Trajectory for ${gameId} must have at least 4 steps`);
+  if (steps.length < 5) {
+    throw new Error(`Trajectory for ${gameId} must have at least 5 steps`);
   }
   const names = new Set();
   for (const s of steps) {

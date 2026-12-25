@@ -7,8 +7,11 @@ import {
   GAME_PROBES,
   GAME_ENTRY,
   LIVE_PROBE_FIELDS,
+  GAME_LIVE_FIELDS,
   getGameSteps,
   getGameProbes,
+  getGameLiveFields,
+  unionLiveProbeFields,
   assertValidSteps,
 } from '../../tools/m2/trajectories.mjs';
 import {
@@ -37,7 +40,7 @@ test('M281 teeth: all 9 games declare valid trajectories, entries and probes', (
     assert.equal(assertValidSteps(id, getGameSteps(id)), true, `${id} trajectory must validate`);
     assert.ok(GAME_ENTRY[id], `${id} must declare an entry html`);
     assert.ok(getGameProbes(id).length >= 1, `${id} must declare probes`);
-    assert.ok(GAME_STEPS[id].length >= 4, `${id} must have a minimal trajectory`);
+    assert.ok(GAME_STEPS[id].length >= 5, `${id} must have a minimal trajectory`);
   }
 });
 
@@ -104,19 +107,23 @@ function hudTrace(arm, timeText, zombiesText, scoreText = '0') {
 
 test('M281 teeth: boxhead wall-clock fields are live (native passes match), deterministic fields still compared', () => {
   const a = hudTrace('native', '0:07', '3');
-  const b = hudTrace('native-again', '0:08', '4');
+  const b = hudTrace('native-again', '0:08', '3');
   // The dual-run report's caliber declares live fields: the
   // 1s-boundary tick must not break determinism under it.
   assert.equal(compareTraces(a, b, { liveProbeFields: LIVE_PROBE_FIELDS }).matched, true);
   // With the live caliber disabled the tick is a real mismatch again
   // (proves the exclusion is exactly the declared fields).
   assert.equal(compareTraces(a, b, { liveProbeFields: {} }).matched, false);
+  // zombiesText is NOT live (P2-2): a real #h-zombies regression must
+  // mismatch even under the caliber.
+  const z = hudTrace('native-again', '0:08', '4');
+  assert.equal(compareTraces(a, z, { liveProbeFields: LIVE_PROBE_FIELDS }).matched, false);
   // A deterministic HUD difference (score) still mismatches.
-  const c = hudTrace('native-again', '0:08', '4', '500');
-  assert.equal(compareTraces(a, c).matched, false);
+  const c = hudTrace('native-again', '0:08', '3', '500');
+  assert.equal(compareTraces(a, c, { liveProbeFields: LIVE_PROBE_FIELDS }).matched, false);
   const cmp = compareStepSnapshots(
     hudTrace('native', '0:07', '3').steps[0].snapshot,
-    hudTrace('bridge-guard', '0:09', '9').steps[0].snapshot,
+    hudTrace('bridge-guard', '0:09', '3').steps[0].snapshot,
     { liveProbeFields: LIVE_PROBE_FIELDS },
   );
   assert.equal(cmp.matched, true);
@@ -125,11 +132,21 @@ test('M281 teeth: boxhead wall-clock fields are live (native passes match), dete
 test('M281 teeth: live values stay in the trace under snapshot.live', () => {
   const snap = normalizeSnapshot(hudTrace('native', '0:07', '3').steps[0].snapshot, { liveProbeFields: LIVE_PROBE_FIELDS });
   assert.equal(snap.live.hudState.timeText, '0:07');
-  assert.equal(snap.live.hudState.zombiesText, '3');
   assert.equal('timeText' in snap.probes.hudState, false);
+  assert.equal(snap.probes.hudState.zombiesText, '3', 'zombiesText stays compared in probes');
   assert.equal(snap.probes.hudState.scoreText, '0');
   assert.ok(liveFieldNames().includes('hudState.timeText'));
   assert.ok(liveFieldNames().includes('battleState.timerText'));
+  // liveFieldNames respects its argument (P2-4): no caliber, no names.
+  assert.deepEqual(liveFieldNames({}), []);
+  assert.deepEqual(liveFieldNames(getGameLiveFields('boxhead')), ['hudState.timeText']);
+  assert.deepEqual(getGameLiveFields('metro-dash'), {});
+  assert.deepEqual(unionLiveProbeFields(['boxhead', 'clash-royale']), {
+    hudState: ['timeText'],
+    battleState: ['timerText'],
+  });
+  assert.equal('genericState' in LIVE_PROBE_FIELDS, false, 'genericState never emits timer fields; no dead declaration');
+  assert.deepEqual(GAME_LIVE_FIELDS['random-dice'], {});
 });
 
 test('M281 teeth: pageerror sweep summary rolls up honestly', () => {
@@ -167,6 +184,69 @@ test('M281 teeth: pageerror sweep summary rolls up honestly', () => {
   assert.equal(dirty.stats.totalPageErrors, 3);
   assert.equal(dirty.stats.bridgePageErrorsTotal, 2);
 });
+
+test('M281 R2 teeth: crashed-arm placeholder never sweeps green (P2-1)', () => {
+  // Model the remote-worker's fault-isolation placeholder exactly:
+  // present trace, steps: [], pageErrors: [], flowError set. The
+  // sweep must read it as missing/unknown, not a measured zero.
+  const crashedBridge = {
+    gameId: 'boxhead', arm: 'bridge-guard',
+    steps: [], pageErrors: [], consoleErrors: [],
+    flowError: 'context crashed mid-arm',
+    bridgeStats: null, installStatus: 'missing-stats', installError: null, bridgeArmOk: false,
+    completedArm: false, expectedSteps: 20,
+  };
+  const report = buildDualRunReport({
+    rawTraces: [
+      hudTrace('native', '0:01', '1'),
+      hudTrace('native-again', '0:01', '1'),
+      crashedBridge,
+      hudTraceFor('clash-royale', 'native'),
+      hudTraceFor('clash-royale', 'native-again'),
+      hudTraceFor('clash-royale', 'bridge-guard'),
+    ],
+    games: ['boxhead', 'clash-royale'],
+    environment: { fake: true },
+  });
+  assert.equal(report.stats.allPageErrorsZero, false, 'crashed arm must not report all-zero sweep');
+  assert.equal(report.pageErrorSummary.allZero, false);
+  const box = report.pageErrorSummary.perGame.find((g) => g.gameId === 'boxhead');
+  assert.equal(box.missing, true);
+  assert.ok(box.missingArms.includes('bridge-guard'), `missingArms=${JSON.stringify(box.missingArms)}`);
+  assert.equal(box.total, 0, 'placeholder contributes no counted errors, only missing state');
+  const clash = report.pageErrorSummary.perGame.find((g) => g.gameId === 'clash-royale');
+  assert.equal(clash.missing, false);
+  // Native crash placeholder likewise blocks the sweep.
+  const natCrash = buildDualRunReport({
+    rawTraces: [
+      { gameId: 'boxhead', arm: 'native', steps: [], pageErrors: [], flowError: 'goto timeout', completedArm: false },
+      hudTrace('native-again', '0:01', '1'),
+      hudTrace('bridge-guard', '0:01', '1'),
+    ],
+    games: ['boxhead'],
+    environment: { fake: true },
+  });
+  assert.equal(natCrash.pageErrorSummary.allZero, false);
+  assert.ok(natCrash.pageErrorSummary.perGame[0].missingArms.includes('native'));
+  // A completed arm with zero steps is likewise unknown (defensive:
+  // steps.length === 0 without flowError still blocks green).
+  const emptySteps = buildDualRunReport({
+    rawTraces: [
+      { gameId: 'boxhead', arm: 'native', steps: [], pageErrors: [], flowError: null },
+      hudTrace('native-again', '0:01', '1'),
+      hudTrace('bridge-guard', '0:01', '1'),
+    ],
+    games: ['boxhead'],
+    environment: { fake: true },
+  });
+  assert.equal(emptySteps.pageErrorSummary.allZero, false);
+});
+
+function hudTraceFor(gameId, arm) {
+  const t = hudTrace(arm, '0:01', '1');
+  t.gameId = gameId;
+  return t;
+}
 
 test('M281 teeth: missing traces never sweep clean', () => {
   const report = buildDualRunReport({

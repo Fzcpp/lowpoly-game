@@ -52,15 +52,18 @@
 // (b) updateStyle changes applied only to the wrapper bag never
 // reached the real element at all (custom property dropped: clash
 // --detail-rarity 4x missing in run5). The installer therefore owns
-// style writeback on real elements itself: it wraps the interceptor
-// with an `applyOps` hook (the documented extension point) that runs
-// the default applier and then syncs every touched element's real
-// `style` ATTRIBUTE from the guarded bag, writing the attribute text
-// directly (native setAttribute) in the game's original declaration
-// order. Fresh nodes built by makeFreshNodeFromSpec likewise set the
-// style attribute verbatim instead of per-property setProperty calls.
-// el.style.setProperty/removeProperty called by GAME code is NOT
-// patched (the host CSSOM owns it, identical in both arms).
+// style writeback on real elements itself, with no applyOps hook:
+// (1) fresh nodes built by makeFreshNodeFromSpec serialize the spec
+// style bag verbatim as a `style` ATTRIBUTE (native setAttribute) in
+// the game's original declaration order instead of per-property
+// setProperty calls; (2) after a handled reconcile write,
+// copyStyleLiteralsFromTwin() re-parses the same html into a detached
+// twin via the captured native innerHTML setter and copies each
+// element's literal style attribute onto the bridge element at the
+// same structural position, so reused elements receive the new
+// values byte-identically. el.style.setProperty/removeProperty
+// called by GAME code is NOT patched (the host CSSOM owns it,
+// identical in both arms).
 //
 // Reentrancy (M265 review P1-1): the installer patches
 // Element.prototype.setAttribute/removeAttribute and the classList
@@ -178,10 +181,9 @@ export function installBridgeGuard(win) {
       // game's original declaration order in the wrapper bag (the
       // adapter parses the real attribute in order at wrap time and
       // the reconcile planner clones that order into `style`), so
-      // serialize as `name: value` joined by '; ' — exactly the text
-      // the native innerHTML parser produced (this is also
-      // skeleton.formatStyleAttr's shape). Going through
-      // el.style.setProperty here would let the host CSSOM
+      // serialize as `name: value` joined by '; ' in bag order —
+      // unlike skeleton.formatStyleAttr, which SORTS keys. Going
+      // through el.style.setProperty here would let the host CSSOM
       // reserialize (rgb() expansion, reordering) and diverge from
       // the native arm's attribute bytes.
       const text = Object.keys(spec.style)
@@ -199,20 +201,6 @@ export function installBridgeGuard(win) {
     createTextNode: (t) => wrap(doc.createTextNode(String(t))),
     valueGuardContext: VG_CTX,
   };
-
-  // Serialize a wrapper style bag to attribute text in bag order:
-  // `name: value` joined with '; '. The bag built by the adapter /
-  // planner preserves the game's original declaration order, and
-  // this shape is byte-identical to what the native parser stored
-  // (skeleton.formatStyleAttr). Custom properties keep their
-  // verbatim `--name: value` text.
-  function styleBagToAttrText(bag) {
-    if (!bag || typeof bag !== 'object') return '';
-    return Object.keys(bag)
-      .filter((k) => bag[k] !== undefined && bag[k] !== null && bag[k] !== '')
-      .map((k) => `${String(k)}: ${String(bag[k])}`)
-      .join('; ');
-  }
 
   // Post-reconcile style writeback (M281): the default applier's
   // updateStyle handling mutates only the wrapper's style bag

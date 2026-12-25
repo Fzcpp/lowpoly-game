@@ -93,6 +93,7 @@ test('compareStepSnapshots ignoreRects drops geometry only', () => {
 test('trajectories valid for both games with probes', () => {
   for (const id of M2_GAMES) {
     assert.equal(assertValidSteps(id, getGameSteps(id)), true);
+    assert.ok(getGameSteps(id).length >= 5, `${id} must keep the >=5 step guard`);
     assert.ok(getGameProbes(id).length >= 2);
   }
   assert.throws(() => assertValidSteps('clash-royale', [{ name: 'x', action: 'click' }]));
