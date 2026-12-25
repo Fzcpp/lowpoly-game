@@ -77,6 +77,10 @@ test('M216: boxhead bridge-keyed L3 details distinguish unpinned SVG misses from
   for (const e of unpinned) {
     assert.equal(e.reasons.some((r) => r.endsWith('-complex-skeleton')), true);
   }
+
+  const text = formatReplaySummary({ games: { boxhead: res } });
+  assert.match(text, /L3 其余 6 例见 JSON l3EventDetails/);
+  assert.doesNotMatch(text, /因上限未记录/, '14 L3 events fit inside the 64-entry detail cap');
 });
 
 test('M216: l3EventDetails stays bounded for long L3 traces and reports truncation honestly', () => {
@@ -103,4 +107,50 @@ test('M216: l3EventDetails stays bounded for long L3 traces and reports truncati
   assert.equal(res.l3EventDetails[63].seq, 64);
   assert.equal(res.l3EventDetails[0].htmlPrefix, '<table><tr><td>0</td></tr></table>');
   assert.equal(res.l3EventDetails.some((e) => e.pinnedWrite), true, 'late events are circuit-pinned');
+
+  const text = formatReplaySummary({
+    games: {
+      synthetic: {
+        primary: { denominator: { totalWrites: 70 } },
+        profiles: { 'physical-bridge-keyed': res },
+        estimateComparison: {
+          allApi: { L1Share: 0, L2Share: 0, wrappedCalls: 0 },
+          innerHTMLSubset: { L1Share: 0, L2Share: 0, L3Share: 1 },
+        },
+        physicalReconstruction: { changedFlagAgreementRate: 1, sampleCount: 0 },
+      },
+    },
+  });
+  assert.match(text, /L3 其余 62 例（JSON 仅记录前 64 例，另有 6 例因上限未记录）/);
+  assert.doesNotMatch(text, /L3 其余 62 例见 JSON l3EventDetails/, 'must not claim all remaining events are in JSON');
+});
+
+test('M216: replayEvents rejects non-string seedInitialHtml with a named TypeError and treats undefined as empty', () => {
+  const l3Event = {
+    index: 0,
+    seq: 1,
+    traceTimeMs: 0,
+    instanceId: 'table-host',
+    selector: 'div#t',
+    topFunction: 'renderTable',
+    isNewElement: true,
+    html: '<table><tr><td>0</td></tr></table>',
+    targetTag: 'div',
+  };
+
+  for (const bad of [123, true, null, { html: '' }]) {
+    assert.throws(
+      () => replayEvents([{ ...l3Event, seedInitialHtml: bad }], 'physical-bridge-keyed'),
+      (err) => err instanceof TypeError
+        && /seedInitialHtml must be a string, got /.test(err.message)
+        && !/slice/.test(err.message),
+      `seedInitialHtml=${String(bad)} must be rejected with the field name`,
+    );
+  }
+
+  const res = replayEvents([{ ...l3Event, seedInitialHtml: undefined }], 'physical-bridge-keyed');
+  assert.equal(res.buckets.l3Fallback, 1);
+  assert.equal(res.l3EventDetails.length, 1);
+  assert.equal(res.l3EventDetails[0].oldHtmlLength, 0);
+  assert.equal(res.l3EventDetails[0].oldHtmlPrefix, '');
 });

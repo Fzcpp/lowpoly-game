@@ -415,6 +415,11 @@ export function replayEvents(events, profile, options = {}) {
         `replayEvents: event #${totalWrites} (seq=${String(event.seq)}) html must be a string, got ${typeof event.html}`,
       );
     }
+    if (event.seedInitialHtml !== undefined && typeof event.seedInitialHtml !== 'string') {
+      throw new TypeError(
+        `replayEvents: event #${totalWrites} (seq=${String(event.seq)}) seedInitialHtml must be a string, got ${typeof event.seedInitialHtml}`,
+      );
+    }
     if (useTraceClock) {
       const t = Number(event.traceTimeMs);
       if (Number.isFinite(t) && t > logicalNow) logicalNow = t;
@@ -422,7 +427,9 @@ export function replayEvents(events, profile, options = {}) {
     const hk = hostKeyOf(event);
     if (!registeredHosts.has(hk)) {
       const rootNode = adapter.createElement(event.targetTag || 'div');
-      const initialHtml = profileSpec.useTracePreexistingSeed ? event.seedInitialHtml : '';
+      const initialHtml = profileSpec.useTracePreexistingSeed
+        ? (event.seedInitialHtml === undefined ? '' : event.seedInitialHtml)
+        : '';
       pipeline.registerFragmentHost(hk, { rootNode, htmlInitial: initialHtml });
       rootByHost.set(hk, rootNode);
       registeredHosts.add(hk);
@@ -803,9 +810,17 @@ export function formatReplaySummary(result) {
           `reason=${e.reasonKey} reasonCode=${e.reasonCode} oldLen=${e.oldHtmlLength} newLen=${e.htmlLength} pinned=${e.pinnedWrite}`,
         );
       }
-      const remaining = (p.buckets.l3Fallback || 0) - shown.length;
+      const totalL3 = p.buckets.l3Fallback || 0;
+      const remaining = totalL3 - shown.length;
       if (remaining > 0) {
-        lines.push(`    L3 其余 ${remaining} 例见 JSON l3EventDetails（最多保留 ${MAX_L3_EVENT_DETAILS} 条）`);
+        const unrecorded = Math.max(0, totalL3 - details.length);
+        if (p.l3EventDetailsTruncated === true || unrecorded > 0) {
+          lines.push(
+            `    L3 其余 ${remaining} 例（JSON 仅记录前 ${details.length} 例，另有 ${unrecorded} 例因上限未记录）`,
+          );
+        } else {
+          lines.push(`    L3 其余 ${remaining} 例见 JSON l3EventDetails`);
+        }
       }
     }
     const est = g.estimateComparison;
