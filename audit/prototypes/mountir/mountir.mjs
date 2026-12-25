@@ -507,18 +507,27 @@ export function createMountIRPageApi(options = {}) {
     ownKernelDisposed: false,
   };
 
-  // M328: per-bundle inventory template manifest cache (bundle -> rows).
-  // Bundles are immutable after normalize, so primitive rows are built once
-  // per bundle; each mount emits fresh row copies (mutation isolation). A
-  // WeakMap keeps the cache from pinning bundles.
-  const bundleManifestCache = new WeakMap();
-  // M328: lazy input-trajectory snapshot. mountIR freezes only the mounted
-  // list + caller instances array reference; the trajectory object itself is
-  // built on the first getIndependentTrajectorySnapshot() read (and cached).
-  // A new mount replaces the pending reference, dropping the previous mount's
+  // M328-R2: the inventory template manifest is rebuilt per mount from the
+  // (possibly caller-mutated) bundle -- no per-bundle cache. normalizeBundle
+  // returns caller-owned mutable objects and the raw-spec cold-mount path
+  // normalizes a fresh bundle every mount, so an identity cache would both
+  // serve stale rows for a reused-and-mutated bundle and always miss on the
+  // cold path. Rebuilding matches the pre-M328 observable contract exactly.
+  //
+  // M328: lazy input-trajectory snapshot. At mount time only placement
+  // scalars and slot values are copied (see captureInputTrajectory); the
+  // trajectory object tree is built on the first read (and cached). A new
+  // mount replaces the pending capture, dropping the previous mount's
   // unbuilt trajectory with it -- lifecycle/rollback clean by construction.
-  let pendingTrajectory = null;
-  let cachedTrajectory = null;
+  // pendingTrajectory/cachedTrajectory use sentinel wrappers instead of
+  // truthiness so a caller direct-write of ANY value (including falsy
+  // null/0/''/false) round-trips exactly like the old data property, and a
+  // failed capture never leaves the previous mount's trajectory exposed:
+  // mountIR resets both to the empty sentinel before capturing, matching the
+  // old eager `apiState.lastInputTrajectory = {}` pre-write.
+  const NO_TRAJECTORY = { empty: true };
+  let pendingTrajectory = NO_TRAJECTORY;
+  let cachedTrajectory = NO_TRAJECTORY;
 
   // M328: capture the caller-owned input trajectory inputs exactly as the
   // eager mountIR tail read them (never read from runtime.store): candidate-key
@@ -527,14 +536,13 @@ export function createMountIRPageApi(options = {}) {
   // placement scalars + slot values are copied at mount time, so later caller
   // mutation of instancesData cannot change the snapshot -- identical to the
   // eager copy. Only the trajectory object tree wrapping is deferred.
-  function captureInputTrajectory(mountedList, instancesData) {
+  function captureInputTrajectory(mountedList, instancesData, capture) {
     const byCandidateKey = new Map();
     for (let idx = 0; idx < instancesData.length; idx += 1) {
       const it = instancesData[idx];
       const candidateKey = it.key !== undefined ? String(it.key) : `${it.template || it.templateName || it.name}#${idx}`;
       if (!byCandidateKey.has(candidateKey)) byCandidateKey.set(candidateKey, it);
     }
-    const capture = new Array(mountedList.length);
     for (let mi = 0; mi < mountedList.length; mi += 1) {
       const comp = mountedList[mi].component;
       const item = byCandidateKey.get(comp.key);
@@ -546,16 +554,15 @@ export function createMountIRPageApi(options = {}) {
         if (itemSlots && Object.prototype.hasOwnProperty.call(itemSlots, sd.name)) defaultVals[sd.name] = itemSlots[sd.name];
         else if (sd.initialValue !== undefined) defaultVals[sd.name] = sd.initialValue;
       }
-      capture[mi] = {
+      capture.push({
         key: comp.key,
         x: item && item.x !== undefined ? item.x : 0,
         y: item && item.y !== undefined ? item.y : 0,
         offsetX: item && item.offsetX ? item.offsetX : 0,
         offsetY: item && item.offsetY ? item.offsetY : 0,
         logicalValues: defaultVals,
-      };
+      });
     }
-    return capture;
   }
 
   function buildInputTrajectory(capture) {
@@ -570,13 +577,23 @@ export function createMountIRPageApi(options = {}) {
     return trajectory;
   }
 
-  let trajectoryAccessorInstalled = false;
   function ensureInputTrajectory() {
-    if (cachedTrajectory) return cachedTrajectory;
-    if (!pendingTrajectory) return null;
-    cachedTrajectory = buildInputTrajectory(pendingTrajectory);
-    pendingTrajectory = null;
-    return cachedTrajectory;
+    if (cachedTrajectory !== NO_TRAJECTORY) return cachedTrajectory.value;
+    if (pendingTrajectory === NO_TRAJECTORY) return null;
+    cachedTrajectory = { value: buildInputTrajectory(pendingTrajectory) };
+    pendingTrajectory = NO_TRAJECTORY;
+    return cachedTrajectory.value;
+  }
+
+  // Raw read behind the enumerable lastInputTrajectory accessor: returns the
+  // built/captured trajectory, or the exact value a caller direct-write left
+  // behind (any type, falsy included). The mountIR tail resetting both slots
+  // to NO_TRAJECTORY is what makes a capture failure read back as {} (the
+  // old eager pre-write) instead of undefined or the previous mount's tree.
+  function readLastInputTrajectory() {
+    if (cachedTrajectory !== NO_TRAJECTORY) return cachedTrajectory.value;
+    if (pendingTrajectory !== NO_TRAJECTORY) return ensureInputTrajectory();
+    return {};
   }
 
   function syncGlyphAtlasStateCounters() {
@@ -1127,27 +1144,15 @@ export function createMountIRPageApi(options = {}) {
         }
       }
     }
-    // M328: the inventory template manifest is a pure function of the bundle
-    // (order + templateId/componentShapeKey/skeletonElementCount fixed at
-    // normalize time), so the primitive rows are built once per bundle and
-    // cached. Each mount still receives fresh row objects (same key order
-    // and values as the eager map), so mutating a returned inventory cannot
-    // pollute the next mount's snapshot.
-    let templateManifest = bundleManifestCache.get(bundle);
-    if (!templateManifest) {
-      templateManifest = bundle.order.map((name) => ({
-        name,
-        templateId: bundle.templates[name].templateId,
-        componentShapeKey: bundle.templates[name].componentShapeKey,
-        skeletonElementCount: bundle.templates[name].runtimeTemplate.skeletonElementCount,
-      }));
-      bundleManifestCache.set(bundle, templateManifest);
-    }
-    const templateManifestRows = templateManifest.map((row) => ({
-      name: row.name,
-      templateId: row.templateId,
-      componentShapeKey: row.componentShapeKey,
-      skeletonElementCount: row.skeletonElementCount,
+    // M328-R2: rebuilt per mount from the live bundle (see the cache-removal
+    // note at the NO_TRAJECTORY sentinel). Fresh row objects per mount keep the old
+    // mutation-isolation contract: mutating a returned inventory cannot
+    // pollute a later mount, and a caller-mutated reused bundle is honored.
+    const templateManifestRows = bundle.order.map((name) => ({
+      name,
+      templateId: bundle.templates[name].templateId,
+      componentShapeKey: bundle.templates[name].componentShapeKey,
+      skeletonElementCount: bundle.templates[name].runtimeTemplate.skeletonElementCount,
     }));
 
     apiState.runtime = runtime;
@@ -1165,17 +1170,31 @@ export function createMountIRPageApi(options = {}) {
     // the trajectory object-tree wrapping is deferred to first read through
     // the enumerable lastInputTrajectory accessor (installed on first mount
     // so the pre-mount apiState shape is unchanged).
-    if (!trajectoryAccessorInstalled) {
-      trajectoryAccessorInstalled = true;
+    // M328-R2: both slots are reset to NO_TRAJECTORY BEFORE capture, so if
+    // captureInputTrajectory throws mid-tail (e.g. a caller level getter
+    // that fails on its second read) the raw property and the snapshot read
+    // back the partial/empty capture -- exactly the old eager loop, which
+    // pre-wrote {} and filled it in place -- instead of the previous
+    // mount's stale trajectory or undefined. The accessor is reinstalled
+    // unless the OWN property already is our accessor (pre-mount data
+    // property or a caller-deleted property both get replaced, mirroring
+    // the old unconditional data-property assignment).
+    const existingTrajDesc = Object.getOwnPropertyDescriptor(apiState, 'lastInputTrajectory');
+    if (!existingTrajDesc || typeof existingTrajDesc.get !== 'function') {
       Object.defineProperty(apiState, 'lastInputTrajectory', {
         configurable: true,
         enumerable: true,
-        get() { return ensureInputTrajectory() || undefined; },
-        set(v) { cachedTrajectory = v; pendingTrajectory = null; },
+        get() { return readLastInputTrajectory(); },
+        set(v) { cachedTrajectory = { value: v }; pendingTrajectory = NO_TRAJECTORY; },
       });
     }
-    cachedTrajectory = null;
-    pendingTrajectory = captureInputTrajectory(mounted, instancesData);
+    cachedTrajectory = NO_TRAJECTORY;
+    // Publish the live (initially empty) capture BEFORE filling it: if the
+    // capture throws mid-tail the already-pushed entries stay exposed --
+    // exactly the old eager loop, which wrote each entry into the fresh {}
+    // as it went and left the partial entries behind on failure.
+    pendingTrajectory = [];
+    captureInputTrajectory(mounted, instancesData, pendingTrajectory);
     renderer.state.lastFrame = null;
     renderer.state.firstFrame = null;
     renderer.state.frameHistory.length = 0;
@@ -2062,7 +2081,16 @@ export function createMountIRPageApi(options = {}) {
   function getIndependentTrajectorySnapshot() {
     // Deep copy of caller input trajectory snapshot (maintained by caller/test on updates).
     const out = {};
-    const source = ensureInputTrajectory() || apiState.lastInputTrajectory || {};
+    // R2: when pending/cached hold a value, ensureInputTrajectory() IS the
+    // current source (a caller direct-write of a falsy value must snapshot
+    // as {} like base `|| {}`; a caller `delete` of the own property must
+    // not resurrect the dead closure capture). Only when neither slot holds
+    // a value (pre-mount, after a caller delete cleared the property) fall
+    // back to the public property read, which is undefined there.
+    const source = (cachedTrajectory !== NO_TRAJECTORY || pendingTrajectory !== NO_TRAJECTORY)
+      && Object.prototype.hasOwnProperty.call(apiState, 'lastInputTrajectory')
+      ? (ensureInputTrajectory() || {})
+      : (apiState.lastInputTrajectory || {});
     for (const [k, v] of Object.entries(source)) out[k] = { placement: { ...v.placement }, logicalValues: { ...v.logicalValues } };
     return out;
   }

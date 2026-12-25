@@ -19,6 +19,12 @@
 //   - the tail genuinely shrank: deferred trajectory build is provably not
 //     on the mountIR hot path (slot-read counting getter), and the fused
 //     single-pass assembly is pinned by source structure.
+//   - M328-R2 (review round 1): a tail capture failure must expose {} like
+//     the old eager pre-write (never the previous mount's stale trajectory
+//     or undefined); a reused already-normalized bundle mutated between
+//     mounts must be re-read per mount (no identity-cached manifest); the
+//     enumerable accessor round-trips falsy direct-writes and reinstalls
+//     after a caller `delete`.
 //
 // Pure Node, fake headless renderer only -- no browser is launched. Timing
 // numbers reported by the bench are Node/hot-JIT scale evidence, not the
@@ -30,6 +36,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createMountIRPageApi } from '../../prototypes/mountir/mountir.mjs';
+import { normalizeBundle } from '../../prototypes/mountir/template-compiler.mjs';
 import { createSyntheticAdvanceTable } from '../../prototypes/mountir/font-metrics-provider.mjs';
 import {
   createFullSceneBundle,
@@ -337,12 +344,155 @@ test('M328: source pins the fused tail (single mounted traversal, indexed pairin
   // drawSegmentsInitial reads the plan length directly, not a copying call.
   assert.ok(src.includes('drawSegmentsInitial: drawPlan.drawSegments.length'));
   assert.equal(src.includes('drawSegmentsInitial: drawPlan.getDrawSegments().length'), false);
-  // Trajectory is captured at mount and built lazily behind the accessor.
-  assert.ok(src.includes('pendingTrajectory = captureInputTrajectory(mounted, instancesData)'));
+  // Trajectory is captured at mount (into the pre-published live array so a
+  // mid-tail throw keeps base partial writes) and built lazily behind the accessor.
+  assert.ok(src.includes('captureInputTrajectory(mounted, instancesData, pendingTrajectory)'));
+  assert.ok(src.includes('pendingTrajectory = [];'));
   assert.ok(src.includes("Object.defineProperty(apiState, 'lastInputTrajectory'"));
   assert.ok(src.includes('function ensureInputTrajectory()'));
   // Fused loop still advances every counter the old loops did.
   for (const needle of ['handleRecords', 'componentCountsByTemplate[comp.templateName]', 'logicalNodes += comp.compiled.nodes.length', "kindLabel === 'glyph'", "kindLabel === 'prototypeTextBlock'"]) {
     assert.ok(src.includes(needle), `tail keeps ${needle}`);
   }
+  // M328-R2: no per-bundle manifest cache (identity cache served stale rows
+  // for a reused-and-mutated bundle and always missed on the raw-spec path).
+  assert.equal(src.includes('bundleManifestCache'), false, 'no bundle manifest cache');
+  assert.equal(src.includes('new WeakMap()'), false, 'no WeakMap manifest cache in mountir.mjs');
+  // Capture failure must clear prior state BEFORE capturing (reset-then-capture).
+  const resetAt = src.indexOf('cachedTrajectory = NO_TRAJECTORY;');
+  const captureAt = src.indexOf('captureInputTrajectory(mounted, instancesData, pendingTrajectory)');
+  assert.ok(resetAt >= 0 && captureAt > resetAt, 'tail resets trajectory slots before capture');
+});
+
+test('M328-R2: tail capture failure exposes {} (never the previous mount trajectory or undefined)', () => {
+  // Throwing on the SECOND read of a slot getter: draw-plan mount reads once,
+  // the tail capture reads again -- so the failure lands in the tail, after
+  // the old eager code had already written `lastInputTrajectory = {}`.
+  const mkThrowingItem = () => {
+    let reads = 0;
+    return {
+      template: 'cardTile', key: 'bad', x: 1, y: 2,
+      slots: {
+        get level() { reads += 1; if (reads >= 2) throw new Error('getter boom'); return '1'; },
+        progress: 0.5, selected: false,
+      },
+    };
+  };
+  // (a) First mount succeeds and its trajectory is never read; second mount
+  // fails in the tail. Raw property and snapshot must be {} -- regression:
+  // the pre-R2 code kept the first mount pending capture and leaked 'shell'.
+  const page = makePrototypePage();
+  page.mountIR(createFullSceneBundle(), buildDeckShellInstances());
+  assert.throws(() => page.mountIR(createFullSceneBundle(), [mkThrowingItem()]), /getter boom/);
+  assert.deepEqual(page.state.lastInputTrajectory, {});
+  assert.deepEqual(page.getIndependentTrajectorySnapshot(), {});
+  // (b) First mount already fails in the tail: raw must be {} (pre-R2: undefined).
+  const page2 = makePrototypePage();
+  assert.throws(() => page2.mountIR(createFullSceneBundle(), [mkThrowingItem()]), /getter boom/);
+  assert.deepEqual(page2.state.lastInputTrajectory, {});
+  assert.deepEqual(page2.getIndependentTrajectorySnapshot(), {});
+  assert.equal(Object.prototype.hasOwnProperty.call(page2.state, 'lastInputTrajectory'), true);
+  // (c) Trajectory already built/cached before the failing remount: the reset
+  // must still clear it (pre-R2: raw read back undefined).
+  const page3 = makePrototypePage();
+  page3.mountIR(createFullSceneBundle(), buildDeckShellInstances());
+  assert.deepEqual(Object.keys(page3.getIndependentTrajectorySnapshot()), ['shell']);
+  assert.throws(() => page3.mountIR(createFullSceneBundle(), [mkThrowingItem()]), /getter boom/);
+  assert.deepEqual(page3.state.lastInputTrajectory, {});
+  assert.deepEqual(page3.getIndependentTrajectorySnapshot(), {});
+});
+
+test('M328-R2: reused already-normalized bundle mutated between mounts is re-read per mount', () => {
+  const page = makePrototypePage();
+  const bundle = normalizeBundle(createFullSceneBundle());
+  const mkInst = () => [{ template: 'cardTile', key: 'c1', x: 0, y: 0, slots: { level: '3', progress: 0.1, selected: true } }];
+  const first = page.mountIR(bundle, mkInst());
+  assert.deepEqual(first.info.inventory.templates, MANIFEST_ROWS);
+  // Mutate the caller-owned normalized bundle between mounts: shape key and
+  // order. The pre-R2 identity cache returned the FIRST mount's rows here.
+  bundle.templates.cardTile.componentShapeKey = 'MUTATED/shape';
+  bundle.order = [...bundle.order].reverse();
+  const second = page.mountIR(bundle, mkInst());
+  assert.deepEqual(second.info.inventory.templates, [
+    { name: 'handCard', templateId: 'mountir.cr.hand-card', componentShapeKey: 'cr.hand-card/v1', skeletonElementCount: 7 },
+    { name: 'battleHud', templateId: 'mountir.cr.battle-hud', componentShapeKey: 'cr.battle-hud/v1', skeletonElementCount: 12 },
+    { name: 'cardTile', templateId: 'mountir.cr.card-tile', componentShapeKey: 'MUTATED/shape', skeletonElementCount: 7 },
+    { name: 'deckShell', templateId: 'mountir.cr.deck-shell', componentShapeKey: 'cr.deck-shell/v1', skeletonElementCount: 10 },
+  ]);
+  // Length changes stay consistent: templateCount is the live order length.
+  bundle.order.push('cardTile');
+  const third = page.mountIR(bundle, mkInst());
+  assert.equal(third.info.inventory.templateCount, 5);
+  assert.equal(third.info.inventory.templates.length, 5);
+  assert.deepEqual(third.info.inventory.templates.map((t) => t.name), ['handCard', 'battleHud', 'cardTile', 'deckShell', 'cardTile']);
+});
+
+test('M328-R2: lastInputTrajectory direct-write round-trips falsy values exactly', () => {
+  const page = makePrototypePage();
+  page.mountIR(createFullSceneBundle(), buildDeckShellInstances());
+  for (const v of [null, 0, '', false]) {
+    page.state.lastInputTrajectory = v;
+    assert.equal(page.state.lastInputTrajectory, v, `direct-write of ${String(v)} must read back exactly`);
+  }
+  // Snapshot falls back to {} for a falsy stored value, like the old
+  // `apiState.lastInputTrajectory || {}` read.
+  assert.deepEqual(page.getIndependentTrajectorySnapshot(), {});
+  // A truthy direct-write is served verbatim by both reads (old contract).
+  const custom = { custom: { placement: { key: 'custom', x: 1, y: 2, offsetX: 0, offsetY: 0 }, logicalValues: { level: '7' } } };
+  page.state.lastInputTrajectory = custom;
+  assert.equal(page.state.lastInputTrajectory, custom);
+  assert.deepEqual(page.getIndependentTrajectorySnapshot(), custom);
+});
+
+test('M328-R2: multi-component tail failure keeps the already-written entries (base partial-write parity)', () => {
+  // Two components; the SECOND one's tail slot read throws. The old eager
+  // loop had already written the first component into the fresh {} -- the
+  // partial state must survive identically (reviewer R1 note).
+  const page = makePrototypePage();
+  let reads = 0;
+  const bad = {
+    template: 'cardTile', key: 'bad2', x: 3, y: 4,
+    slots: {
+      get level() { reads += 1; if (reads >= 2) throw new Error('getter boom'); return '8'; },
+      progress: 0.2, selected: true,
+    },
+  };
+  const instances = [buildDeckShellInstances()[0], bad];
+  assert.throws(() => page.mountIR(createFullSceneBundle(), instances), /getter boom/);
+  assert.deepEqual(Object.keys(page.state.lastInputTrajectory), ['shell']);
+  assert.equal(page.state.lastInputTrajectory.shell.logicalValues.capacity, '8/8');
+  assert.deepEqual(Object.keys(page.getIndependentTrajectorySnapshot()), ['shell']);
+});
+
+test('M328-R2: delete without remount snapshots {} and a pre-mount direct-write is replaced by the accessor', () => {
+  const page = makePrototypePage();
+  page.mountIR(createFullSceneBundle(), buildDeckShellInstances());
+  assert.equal(delete page.state.lastInputTrajectory, true);
+  // Property gone: base snapshot reads `undefined || {}` -> {}. The dead
+  // closure capture must not resurrect the deleted mount's trajectory.
+  assert.deepEqual(page.getIndependentTrajectorySnapshot(), {});
+  // Pre-mount direct-write: base mount overwrites the data property with
+  // the new trajectory; here the accessor must be installed over the stale
+  // data property (hasOwnProperty check alone would keep the stale value).
+  const page2 = makePrototypePage();
+  page2.state.lastInputTrajectory = { stale: true };
+  page2.mountIR(createFullSceneBundle(), buildDeckShellInstances());
+  assert.deepEqual(Object.keys(page2.state.lastInputTrajectory), ['shell']);
+  assert.deepEqual(Object.keys(page2.getIndependentTrajectorySnapshot()), ['shell']);
+});
+
+test('M328-R2: delete lastInputTrajectory then remount reinstalls the property', () => {
+  const page = makePrototypePage();
+  page.mountIR(createFullSceneBundle(), buildDeckShellInstances());
+  assert.equal(delete page.state.lastInputTrajectory, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(page.state, 'lastInputTrajectory'), false);
+  // Pre-R2 kept a stale installed flag and never redefined the property, so
+  // the remount's trajectory landed in a dead closure slot.
+  page.mountIR(createFullSceneBundle(), fullSceneInstances());
+  assert.equal(Object.prototype.hasOwnProperty.call(page.state, 'lastInputTrajectory'), true);
+  assert.equal(Object.keys(page.state).includes('lastInputTrajectory'), true);
+  const traj = page.getIndependentTrajectorySnapshot();
+  assert.equal(Object.keys(traj).length, 29);
+  assert.equal(traj['card-0'].logicalValues.level, '10');
+  assert.equal(page.state.lastInputTrajectory['card-0'].logicalValues.level, '10');
 });
