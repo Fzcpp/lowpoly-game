@@ -542,7 +542,7 @@ export function buildTemplatePackage(input = {}, options = {}) {
 
   const templateU32 = new Uint32Array(templateCount * TEMPLATE_U32_FIELDS);
   const templateExtU32 = new Uint32Array(templateCount * TEMPLATE_EXT_U32_FIELDS);
-  const seenTemplateIdsForBuild = new Set();
+  const seenTemplateIdsForBuild = new Map();
   const seenTemplateKeysForBuild = new Set();
   let nodeCursor = 0;
 
@@ -581,15 +581,19 @@ export function buildTemplatePackage(input = {}, options = {}) {
       templateKeyIsDefault = true;
     }
 
-    if (seenTemplateIdsForBuild.has(templateId) && !isVariantRow) {
+    const identityKey = `${templateId}#${variantKeyStrIdx}#${variantOfTemplateId}`;
+    if (seenTemplateIdsForBuild.has(identityKey)) {
       const origin = templateIdIsDefault
-        ? `templates[${ti}] omits templateId (defaults to ${templateId}, its row index) and collides with an earlier template; give templates[${ti}] an explicit templateId`
-        : `templates[${ti}] collides with an earlier template`;
+        ? `templates[${ti}] omits templateId (defaults to ${templateId}, its row index) and collides with templates[${seenTemplateIdsForBuild.get(identityKey)}] on (templateId, variantKey, variantOf); give templates[${ti}] an explicit templateId`
+        : `templates[${ti}] has the same (templateId, variantKey, variantOf) identity as templates[${seenTemplateIdsForBuild.get(identityKey)}]`;
       throw new Error(`buildTemplatePackage: duplicate templateId ${templateId} (${origin})`);
     }
-    seenTemplateIdsForBuild.add(templateId);
-    if (!templateKeyIsDefault && seenTemplateKeysForBuild.has(templateKeyU32)) {
-      throw new Error(`buildTemplatePackage: duplicate templateKeyU32 ${templateKeyU32} (templates[${ti}] collides with an earlier template)`);
+    seenTemplateIdsForBuild.set(identityKey, ti);
+    if (seenTemplateKeysForBuild.has(templateKeyU32) && (validate || !templateKeyIsDefault)) {
+      const origin = templateKeyIsDefault
+        ? `templates[${ti}] default templateKeyU32 ${templateKeyU32} collides with an earlier template; give templates[${ti}] an explicit templateKeyU32`
+        : `templates[${ti}] collides with an earlier template`;
+      throw new Error(`buildTemplatePackage: duplicate templateKeyU32 ${templateKeyU32} (${origin})`);
     }
     seenTemplateKeysForBuild.add(templateKeyU32);
 
