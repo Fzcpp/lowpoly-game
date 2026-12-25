@@ -622,6 +622,7 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
   }
 
   const resolved = [];
+  const slotCacheWritten = new Set();
   const claimedSlotIds = new Map();
   let overflowCountFromSlots = 0;
 
@@ -650,7 +651,10 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
       while (claimedSlotIds.has(alt)) alt += 1;
       slotId = alt;
     }
-    if (slotCache) slotCache.set(pre.nodeKey, slotIndexInPool);
+    if (slotCache && !slotCacheWritten.has(pre.nodeKey)) {
+      slotCacheWritten.add(pre.nodeKey);
+      slotCache.set(pre.nodeKey, slotIndexInPool);
+    }
     claimedSlotIds.set(slotId, pre.claimKey);
     resolved.push({
       soaIndex: pre.soaIndex,

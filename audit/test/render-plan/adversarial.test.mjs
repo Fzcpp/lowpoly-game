@@ -282,6 +282,88 @@ test('adversarial: short nodeKeys column is an explicit error, not a silent unde
   assert.deepEqual(ok.nodeKeys, ['a', 'b']);
 });
 
+test('adversarial R2: packed words + consistent blendMode hybrid round-trips (P2-1)', () => {
+  assert.deepEqual(
+    packBatchKey({ word0: 0, word1: 0, word2: 0, blendMode: 'straight-alpha' }),
+    { word0: 0, word1: 0, word2: 0 },
+  );
+  assert.deepEqual(
+    packBatchKey({ word0: 0, word1: 0, word2: 0, blendMode: 0 }),
+    { word0: 0, word1: 0, word2: 0 },
+  );
+  assert.deepEqual(
+    packBatchKey({ word0: 0, word1: 0, word2: 0, blendMode: 'normal' }),
+    { word0: 0, word1: 0, word2: 0 },
+    'blendMode aliases normalize to the same state as the packed word',
+  );
+  assert.equal(normalizeBatchKey({ word0: 8192, word1: 0, word2: 0, blendMode: 'premult-over' }).blendState, 2);
+  assert.equal(normalizeBatchKey({ word0: 8192, word1: 0, word2: 0, blendMode: 2 }).blendState, 2);
+  assert.throws(
+    () => packBatchKey({ word0: 8192, word1: 0, word2: 0, blendMode: 'straight-alpha' }),
+    RangeError,
+    'inconsistent blendMode still throws',
+  );
+  assert.throws(
+    () => normalizeBatchKey({ word0: 0, word1: 0, word2: 0, blendMode: 'premult-over' }),
+    RangeError,
+  );
+});
+
+test('adversarial R2: plan items deep-snapshot nested caller fields (P2-2)', () => {
+  const item = mk({
+    id: 'orig', slotId: 1, orderPath: [0],
+    passIsland: { kind: 'group', id: 1 }, textureSet: [3, 0],
+    renderGroupChain: ['g1'], hostPath: [0],
+    clipChain: [{ rect: [0, 0, 10, 10] }],
+  });
+  item.clipSetId = undefined;
+  const plan = buildDrawPlan([item], { clipInterner: createClipSetInterner() });
+  const drawCmd = plan.commands.find((c) => c.items && c.kind !== 'barrier');
+  item.orderPath.push(99);
+  item.textureSet[0] = 999;
+  item.passIsland.id = 63;
+  item.renderGroupChain.push('x');
+  item.clipChain[0].rect[0] = 777;
+  item.clipChain.push({ rect: [1, 1, 2, 2] });
+  item.hostPath.push(88);
+  const snap = drawCmd.items[0];
+  assert.deepEqual(snap.orderPath, [0], 'orderPath slice survives caller push');
+  assert.deepEqual(snap.textureSet, [3, 0]);
+  assert.deepEqual(snap.passIsland, { kind: 'group', id: 1 });
+  assert.deepEqual(snap.renderGroupChain, ['g1']);
+  assert.deepEqual(snap.clipChain, [{ rect: [0, 0, 10, 10] }], 'clipChain deep copy survives rect/push mutation');
+  assert.deepEqual(snap.hostPath, [0]);
+
+  const item2 = mk({
+    id: 'second', slotId: 2, orderPath: [1],
+    islandChain: [{ kind: 'group', id: 2 }, { kind: 'mask', id: 3 }],
+  });
+  item2.passIsland = undefined;
+  const plan2 = buildDrawPlan([item2]);
+  const cmd2 = plan2.commands.find((c) => c.items && c.kind !== 'barrier');
+  item2.islandChain[0].id = 99;
+  item2.islandChain.push({ kind: 'filter', id: 5 });
+  assert.deepEqual(cmd2.items[0].islandChain, [{ kind: 'group', id: 2 }, { kind: 'mask', id: 3 }]);
+});
+
+test('adversarial R2: duplicate nodeKey slotCache stabilizes, first row wins (P2-3)', () => {
+  const boxes = {
+    boxCount: 2, nodeKeys: ['a', 'a'], nodeIds: [1, 2],
+    x: [0, 100], y: [0, 0], w: [10, 10], h: [10, 10],
+    contentX: [0, 100], contentY: [0, 0], contentW: [10, 10], contentH: [10, 10],
+  };
+  const soa = readKernelSoa(boxes);
+  const slotCache = new Map();
+  const r1 = resolveSoaMapping(boxes, null, { normalizedSoa: soa, slotCache });
+  const r2 = resolveSoaMapping(boxes, null, { normalizedSoa: soa, slotCache });
+  const r3 = resolveSoaMapping(boxes, null, { normalizedSoa: soa, slotCache });
+  assert.deepEqual(r1.entries.map((e) => e.slotIndexInPool), [0, 1]);
+  assert.deepEqual(r2.entries.map((e) => e.slotIndexInPool), r1.entries.map((e) => e.slotIndexInPool),
+    'second resolve with shared cache must not flip duplicate slots');
+  assert.deepEqual(r3.entries.map((e) => e.slotIndexInPool), r1.entries.map((e) => e.slotIndexInPool));
+  assert.equal(slotCache.get('a'), 0, 'first resolved row wins the cache write');
+});
+
 test('adversarial: empty inputs stay empty and extreme scales stay functional', () => {
   const emptyPlan = buildDrawPlan([]);
   assert.deepEqual(emptyPlan.commands, []);

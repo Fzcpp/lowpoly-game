@@ -410,8 +410,8 @@ function checkPackedDescriptiveConsistency(input, unpacked) {
       }
     } else if (field === 'blendMode') {
       const normalized = normalizeBlendState(provided);
-      if (normalized !== canonical) {
-        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${normalized} vs ${canonical})`);
+      if (normalized !== unpacked.blendState) {
+        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${normalized} vs ${unpacked.blendState})`);
       }
     } else if (field === 'targetId') {
       requireInteger(provided, 0, 63, 'targetId');

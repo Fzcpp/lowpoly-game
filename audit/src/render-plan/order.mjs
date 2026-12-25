@@ -729,6 +729,30 @@ function explicitBarrierCommand(barrierKind, island, extra) {
   return cmd;
 }
 
+function cloneSnapshotValue(value, seen = new Map()) {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const out = [];
+    seen.set(value, out);
+    for (const entry of value) out.push(cloneSnapshotValue(entry, seen));
+    return out;
+  }
+  if (ArrayBuffer.isView(value)) return Array.from(value);
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out = {};
+  seen.set(value, out);
+  for (const k of Object.keys(value)) out[k] = cloneSnapshotValue(value[k], seen);
+  return out;
+}
+
+function snapshotItem(raw) {
+  const out = {};
+  for (const k of Object.keys(raw)) out[k] = cloneSnapshotValue(raw[k]);
+  return out;
+}
+
 function buildDrawCommand(kind, entries, packed, island, arrayMode) {
   const keyInfo = unpackBatchKey(packed);
   const slots = new Array(entries.length);
@@ -752,7 +776,7 @@ function buildDrawCommand(kind, entries, packed, island, arrayMode) {
     passIslandId: island ? island.passIslandId : 0,
     count: entries.length,
     instanceIndices,
-    items: entries.map((entry) => ({ ...entry.raw })),
+    items: entries.map((entry) => snapshotItem(entry.raw)),
   };
 }
 
