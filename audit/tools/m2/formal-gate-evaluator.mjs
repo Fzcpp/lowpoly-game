@@ -44,6 +44,8 @@ import {
   validateM2ReportSnapshot,
   isM2SnapshotUnreadable,
   validateM2ReportSchema,
+  toM2FormalCircuitSection,
+  M2_FORMAL_CIRCUIT_SOURCE_SCHEMA_VERSION,
 } from './formal-gate-schema.mjs';
 
 export {
@@ -58,6 +60,8 @@ export {
   M2_FORMAL_REQUIRED_REGION,
   M2_FORMAL_REQUIRED_LIVE_FIELDS,
   validateM2ReportSchema,
+  toM2FormalCircuitSection,
+  M2_FORMAL_CIRCUIT_SOURCE_SCHEMA_VERSION,
 };
 
 export const M2_FORMAL_VERDICT_SCHEMA_VERSION = 'audit-m2-formal-gate-verdict/1';
@@ -115,6 +119,10 @@ function isNonNegativeInteger(value) {
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.length > 0;
+}
+
+function isNonWhitespaceString(value) {
+  return typeof value === 'string' && value.trim().length > 0;
 }
 
 // Read one field of an already-snapshotted object; recognizes the schema's
@@ -408,8 +416,8 @@ function readRuling(snapshot, metric) {
     zone: typeof zone === 'string' ? zone : null,
     upperEdgePass: flag === true,
     upperEdgePassRaw: typeof flag === 'boolean' ? flag : null,
-    approvedBy: isNonEmptyString(approvedBy) ? approvedBy : null,
-    decisionRef: isNonEmptyString(decisionRef) ? decisionRef : null,
+    approvedBy: isNonWhitespaceString(approvedBy) ? approvedBy : null,
+    decisionRef: isNonWhitespaceString(decisionRef) ? decisionRef : null,
   };
 }
 
@@ -617,8 +625,8 @@ function evaluateIntervalRulingGate(snapshot, interval) {
     declared[metric] = {
       declaredZone: typeof zone === 'string' ? zone : null,
       upperEdgePass: typeof flag === 'boolean' ? flag : null,
-      approvedBy: isNonEmptyString(approvedBy) ? approvedBy : null,
-      decisionRef: isNonEmptyString(decisionRef) ? decisionRef : null,
+      approvedBy: isNonWhitespaceString(approvedBy) ? approvedBy : null,
+      decisionRef: isNonWhitespaceString(decisionRef) ? decisionRef : null,
     };
     if (info.zone === null) {
       add('invalid', `${metric}: 实测分布无效，无法裁决区间`);
@@ -1019,8 +1027,9 @@ function evaluateEnvGate(snapshot) {
     for (const needle of rules.gpuRequiredSubstrings) {
       if (!gpuText.includes(needle)) add('gpu-mismatch', `env.gpu 指纹须包含 ${JSON.stringify(needle)}（收到 ${JSON.stringify(gpuText)}）`);
     }
+    const gpuTextLower = gpuText.toLowerCase();
     for (const needle of rules.gpuForbiddenSubstrings) {
-      if (gpuText.includes(needle)) add('gpu-mismatch', `env.gpu 指纹含参考环境标记 ${JSON.stringify(needle)}（SwiftShader/Linux 仅参考）`);
+      if (gpuTextLower.includes(needle.toLowerCase())) add('gpu-mismatch', `env.gpu 指纹含参考环境标记 ${JSON.stringify(needle)}（SwiftShader/Linux 仅参考）`);
     }
   }
 
