@@ -15,6 +15,8 @@ import { dirname, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import { normalizeAir1Bundle, decodeAir1WithM27 } from '../../prototypes/mountir/air1-loader-adapter.mjs';
+import { buildTemplatePackage, openTemplateDescriptors } from '../../src/ir-loader/index.mjs';
+import { openContainer } from '../../src/ir/container.mjs';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 
@@ -43,6 +45,40 @@ function loadClashAir1() {
 
 function counter() {
   return { decodeCounts: {}, normalizeCounts: {} };
+}
+
+function syntheticPackage() {
+  return buildTemplatePackage({
+    schemaHash: 0x01020304,
+    engineHash: 0x05060708,
+    fontProfileHash: 0x11223344,
+    strings: ['s0', 'src/main.ts:1:1', 'v1', 'div'],
+    templates: [{
+      templateKey: 'card:hand',
+      templateSourceId: 'src/main.ts:428:10',
+      variantKey: 'hand',
+      nodeCount: 1,
+      defaultBytes: { f32: [1.25, -2.5], u32: [101, 202], u16: [11, 22], u8: [1, 2] },
+      slots: [{ name: 't0', kind: 'text', targetType: 'u32', byteOffset: 4, intrinsicWidthIsolation: true, min: 0, max: 9999, param0: 42 }],
+      states: [{ stateId: 100, patches: [[0, 'f32', 0.75]] }],
+    }],
+  });
+}
+
+function sectionView(bytes, sectionType) {
+  const container = openContainer(bytes);
+  const section = container.sectionByType(sectionType);
+  assert.ok(section, `missing section 0x${sectionType.toString(16)}`);
+  return new DataView(bytes.buffer, bytes.byteOffset + section.byteOffset, section.byteLength);
+}
+
+function captureError(fn) {
+  try {
+    fn();
+  } catch (err) {
+    return err;
+  }
+  assert.fail('expected function to throw');
 }
 
 // Pre-M268/post-M268 canonical shas (see m268-normalize-cold.test.mjs GOLDEN).
@@ -110,13 +146,20 @@ test('M298: same-range views share one validation; clones and ranges do not', ()
 test('M298: error contract unchanged and failures are never cached', () => {
   const b = loadClashAir1();
   const c = counter();
-  // Bad bytes: identical fresh-open error text, attempted every call.
-  assert.throws(() => normalizeAir1Bundle(new Uint8Array(4), { _diagnosticCounter: c }),
+  // Bad bytes: identical fresh-open error text, attempted every call on the
+  // same buffer, so a cached failure would be caught by the count tooth.
+  const bad = new Uint8Array(4);
+  assert.throws(() => normalizeAir1Bundle(bad, { _diagnosticCounter: c }),
     (e) => e instanceof RangeError && e.message === 'openContainer: file too small for header (4 < 28)');
   assert.equal(c.validateCounts, 1);
-  assert.throws(() => normalizeAir1Bundle(new Uint8Array(4), { _diagnosticCounter: c }),
+  assert.throws(() => normalizeAir1Bundle(bad, { _diagnosticCounter: c }),
     /openContainer: file too small for header \(4 < 28\)/);
-  assert.equal(c.validateCounts, 2, 'failed validation must not be cached');
+  assert.equal(c.validateCounts, 2, 'failed validation must not be cached for the same buffer');
+  // A new view over that same failed range also retries rather than reusing.
+  const badView = new Uint8Array(bad.buffer, bad.byteOffset, bad.byteLength);
+  assert.throws(() => normalizeAir1Bundle(badView, { _diagnosticCounter: c }),
+    /openContainer: file too small for header \(4 < 28\)/);
+  assert.equal(c.validateCounts, 3, 'failed validation must not be cached for another view of the same range');
   // Zeroed buffer: bad-magic error keeps the fresh-open text.
   assert.throws(() => decodeAir1WithM27(new Uint8Array(64)), /openContainer: bad magic/);
   // Argument/order errors surface exactly as before the token wiring.
@@ -128,6 +171,37 @@ test('M298: error contract unchanged and failures are never cached', () => {
     /visibility slot 'FragmentSlot_1' byteOffset 2 != 0/);
   // The good range still works after all of the above (no cache poisoning).
   assert.equal(sha(normalizeAir1Bundle(b, { templateIndices: [0] })), GOLDEN.air1Tpl0);
+});
+
+test('M298: composite-label validation errors match fresh openTemplateDescriptors verbatim', () => {
+  const base = syntheticPackage();
+
+  // SEC_SLOT_META_EXT extFlags (u32 field 2) -> `${label} slot[0]` branch.
+  const extFlagsBad = new Uint8Array(base);
+  sectionView(extFlagsBad, 0x0021).setUint32(2 * 4, 0x80000000, true);
+  const extFresh = captureError(() => openTemplateDescriptors(extFlagsBad));
+  const extAdapter = captureError(() => normalizeAir1Bundle(extFlagsBad, { templateIndices: [0] }));
+  assert.equal(extAdapter.constructor, extFresh.constructor);
+  assert.equal(extAdapter.message, extFresh.message);
+  assert.equal(extAdapter.message, 'openTemplateDescriptors slot[0]: unknown SEC_SLOT_META_EXT flags 0x80000000');
+
+  // SEC_TEMPLATE_EXT f32ByteLength (u32 field 5) -> `${label} template[0] default f32 block` branch.
+  const blockBad = new Uint8Array(base);
+  sectionView(blockBad, 0x0020).setUint32(5 * 4, 1000000, true);
+  const blockFresh = captureError(() => openTemplateDescriptors(blockBad));
+  const blockAdapter = captureError(() => normalizeAir1Bundle(blockBad, { templateIndices: [0] }));
+  assert.equal(blockAdapter.constructor, blockFresh.constructor);
+  assert.equal(blockAdapter.message, blockFresh.message);
+  assert.equal(blockAdapter.message, 'openTemplateDescriptors template[0] default f32 block: range [0, 1000000) out of bounds of size 8');
+
+  // SEC_STATE_PATCH_OPS valueType (u32 at entry +4) -> `${label} statePatch[0](stateId=100)` branch.
+  const patchBad = new Uint8Array(base);
+  sectionView(patchBad, 0x0008).setUint32(4, 99, true);
+  const patchFresh = captureError(() => openTemplateDescriptors(patchBad));
+  const patchAdapter = captureError(() => normalizeAir1Bundle(patchBad, { templateIndices: [0] }));
+  assert.equal(patchAdapter.constructor, patchFresh.constructor);
+  assert.equal(patchAdapter.message, patchFresh.message);
+  assert.equal(patchAdapter.message, 'openTemplateDescriptors statePatch[0](stateId=100) entry[0]: unsupported patch valueType 99 (expected 1..6)');
 });
 
 test('M298: cold chain timing — same-bytes chain beats cloned-bytes chain (fresh process)', () => {

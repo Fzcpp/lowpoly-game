@@ -90,8 +90,8 @@ function getOrCreateValidatedContext(bytes, counter) {
   try {
     token = createValidatedContext(bytes);
   } catch (err) {
-    if (err && typeof err.message === 'string' && err.message.startsWith('createValidatedContext:')) {
-      err.message = `openTemplateDescriptors:${err.message.slice('createValidatedContext:'.length)}`;
+    if (err && typeof err.message === 'string') {
+      err.message = err.message.replace(/^createValidatedContext(?=:|\s)/, 'openTemplateDescriptors');
     }
     throw err;
   }
