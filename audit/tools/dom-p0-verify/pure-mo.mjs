@@ -1,21 +1,27 @@
 // Pure-JS MutationObserver model for the pure-js-bridge-core host.
 // Watches primitive mutations on pure-JS host nodes (`_children` array edits, `attrs`
-// property writes, `_classes` Set add/delete, `_id` stores, `_text` data changes) on
-// nodes that are currently inside the observation root subtree. Queues records into a
-// microtask queue and flushes them as ONE batch per microtask checkpoint — matching
-// Chrome's behavior for:
-//   - same-value setAttribute -> queues an attributes record
+// property writes, `_classes` Set add/delete, `_id` stores, `_text` data changes,
+// `_classAttr` raw class attribute writes) on nodes that are currently inside the
+// observation root subtree. Queues records into a microtask queue and flushes them as ONE
+// batch per microtask checkpoint — matching Chrome's behavior for:
+//   - same-value setAttribute -> queues an attributes record (M348: value-guards writes
+//     host storage even when the result stays the changed:false / dirty:'none' /
+//     no-hook short-circuit, so pure-mo observes that write and queues the record)
 //   - removeAttribute on absent attribute -> queues NO record
 //   - multiple mutations in one synchronous turn -> ONE callback batch
+//   - one guarded class operation (setAttribute / removeAttribute / classList update
+//     steps) -> ONE class attributes record: the guarded call runs inside the per-node
+//     `__runClassRecordScope(fn)` hook installed below, which collapses its intermediate
+//     `_classes` / `_classAttr` writes into a single record whose oldValue is the raw
+//     class attribute before the operation.
 // Host `id` is stored in the `_id` field (docs/05 §5.2.2), never in `attrs`; the
 // accessor installed by wrapId emits the equivalent `id` attributes record:
 //   - first write _id '' -> 'x'         : oldValue null (attribute absent)
 //   - write _id 'x' -> 'y'              : oldValue 'x'
 //   - remove _id 'x' -> '' (guarded clear): oldValue 'x'
-// Same-value writes never reach this observer: value-guards short-circuits
-// them (changed === false, no `_id`/`attrs` write), so pure-mo queues no
-// record — the documented D-ATTR-01 tradeoff (docs/05 §6.3.2). This file
-// must not synthesize records for writes the bridge did not make.
+// Host `class` raw attribute string lives in `_classAttr` when the host declares that
+// own field (wrapClassAttr emits its record; wrapClasses covers hosts without it).
+// This file must not synthesize records for writes the bridge did not make.
 
 export function createPureMutationObserver(ctx) {
   const state = {
@@ -27,6 +33,7 @@ export function createPureMutationObserver(ctx) {
   };
   const pathOf = (n) => ctx.pathOf(n);
   const classAttrStateByNode = new WeakMap();
+  const classScopeByNode = new WeakMap();
 
   function readClassAttrState(node) {
     let st = classAttrStateByNode.get(node);
@@ -59,6 +66,18 @@ export function createPureMutationObserver(ctx) {
     if (!state.observing) return;
     // Only queue if target is inside observed subtree at time of mutation
     if (!isObserved(rec.target)) return;
+    // Inside one guarded class operation the raw class writes are collapsed into a single
+    // record emitted by the scope hook (see wrapClassRecordScope).
+    if (rec.type === 'attributes' && rec.attributeName === 'class') {
+      const scope = classScopeByNode.get(rec.target);
+      if (scope && scope.depth > 0) {
+        if (!scope.saw) {
+          scope.saw = true;
+          scope.firstOld = rec.oldValue === undefined ? null : rec.oldValue;
+        }
+        return;
+      }
+    }
     state.queue.push(rec);
   }
 
@@ -251,8 +270,9 @@ export function createPureMutationObserver(ctx) {
 
   // Hosts that declare a raw `class` attribute string field (`_classAttr`, undefined =
   // absent; MemoryUINode / Chrome-DOM-equivalent class attribute) record attribute writes
-  // through this accessor: every write (including same-value writes) queues a class
-  // attributes record whose oldValue is the previous raw string, matching Chrome.
+  // through this accessor: each write (including same-value writes) queues a class
+  // attributes record whose oldValue is the previous raw string. Writes made inside one
+  // guarded class operation are collapsed into a single record by wrapClassRecordScope.
   function wrapClassAttr(node) {
     if (!node || typeof node !== 'object' || node.__moClassAttrWrapped) return;
     if (!Object.prototype.hasOwnProperty.call(node, '_classAttr')) return;
@@ -268,7 +288,13 @@ export function createPureMutationObserver(ctx) {
         const next = v === undefined || v === null ? undefined : String(v);
         const prev = val;
         val = next;
-        if (prev === undefined && next === undefined) return;
+        if (prev === undefined && next === undefined) {
+          // Guarded remove of an already-absent raw store (e.g. tokens were only in
+          // `_classes`): drop the cached state so the next read re-derives absence from
+          // the node (`_classAttr`/`_classes`/`attrs.class`).
+          classAttrStateByNode.delete(node);
+          return;
+        }
         pushRecord({
           type: 'attributes',
           target: node,
@@ -283,6 +309,54 @@ export function createPureMutationObserver(ctx) {
     });
   }
 
+  // Guarded class operations (value-guards setAttributeGuarded / removeAttributeGuarded /
+  // createGuardedClassList) run inside the per-node `__runClassRecordScope(fn)` hook. All
+  // intermediate host-storage writes of that one call collapse into ONE attributes record
+  // whose oldValue is the class state before the call — matching Chrome, which queues
+  // exactly one record per setAttribute / removeAttribute / DOMTokenList update-steps call.
+  function wrapClassRecordScope(node) {
+    if (!node || typeof node !== 'object' || node.nodeType !== 1 || node.__moClassScopeWrapped) return;
+    if (typeof node.__runClassRecordScope === 'function') return;
+    const scope = { depth: 0, saw: false, firstOld: null };
+    try {
+      Object.defineProperty(node, '__runClassRecordScope', {
+        configurable: true,
+        enumerable: false,
+        value(fn) {
+          if (scope.depth === 0) {
+            scope.saw = false;
+            scope.firstOld = null;
+          }
+          scope.depth += 1;
+          try {
+            return fn();
+          } finally {
+            scope.depth -= 1;
+            if (scope.depth === 0 && scope.saw) {
+              const old = scope.firstOld;
+              scope.saw = false;
+              scope.firstOld = null;
+              const rec = {
+                type: 'attributes',
+                target: node,
+                attributeName: 'class',
+                targetPath: pathOf(node),
+                addedCount: 0,
+                removedCount: 0,
+              };
+              if (old !== undefined && old !== null) rec.oldValue = String(old);
+              pushRecord(rec);
+            }
+          }
+        },
+      });
+      classScopeByNode.set(node, scope);
+      node.__moClassScopeWrapped = true;
+    } catch {
+      // Non-extensible host node: guarded class ops fall back to uncoalesced writes.
+    }
+  }
+
   function ensureNodeObserved(node) {
     if (!node) return;
     wrapAttrs(node);
@@ -291,6 +365,7 @@ export function createPureMutationObserver(ctx) {
     wrapId(node);
     wrapText(node);
     wrapClassAttr(node);
+    wrapClassRecordScope(node);
     const kids = Array.isArray(node._children) ? node._children : [];
     for (const c of kids) ensureNodeObserved(c);
   }

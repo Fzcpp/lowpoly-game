@@ -673,9 +673,19 @@ export function createBridgeBackend(armMode, deps = {}) {
       : (spec.class ? parseClassTokens(spec.class) : []);
     if (clsArr.length) {
       if (useDom) unwrap(el).classList.add(...clsArr);
-      else el._classes = new Set(clsArr);
+      else {
+        el._classes = new Set(clsArr);
+        // Mirror Chrome's parsed class attribute: fresh reconcile nodes keep the raw class
+        // string too, so later guarded class ops report the right oldValue/records.
+        if (Object.prototype.hasOwnProperty.call(el, '_classAttr')) {
+          const raw = spec.attrs && spec.attrs.class !== undefined && spec.attrs.class !== null && spec.attrs.class !== ''
+            ? String(spec.attrs.class)
+            : clsArr.join(' ');
+          el._classAttr = raw;
+        }
+      }
     }
-    if (spec.style && typeof spec.style === 'object') {
+    if (spec.style && typeof spec.style === 'object' && Object.keys(spec.style).length > 0) {
       if (useDom) {
         for (const k of Object.keys(spec.style)) unwrap(el).style.setProperty(toKebabLocal(k), String(spec.style[k]));
       } else {

@@ -1,12 +1,13 @@
 // Host adapters used by the bridge arms (zero browser globals in pure-js mode).
 //
 // mode='memory'       : pure-JS host nodes (`UINode`-shaped fields `_children`, `attrs`,
-//                       `_classes`, `_id`, `_text`, `style._values`, `parentElement`,
-//                       `parentNode`, `namespaceURI`). Structure, text and innerHTML
-//                       serialization come from this pure-JS tree model — NEVER from
-//                       a browser DOM. InnerHTML string parsing uses a self-contained
-//                       pure-JS HTML fragment parser for generic innerHTML fallback
-//                       (with decodeHtmlEntities from src/reconcile/skeleton.mjs).
+//                       `_classes`, `_classAttr` (raw class attribute string, undefined =
+//                       attribute absent), `_id`, `_text`, `style._values`,
+//                       `parentElement`, `parentNode`, `namespaceURI`). Structure, text
+//                       and innerHTML serialization come from this pure-JS tree model —
+//                       NEVER from a browser DOM. InnerHTML string parsing uses a
+//                       self-contained pure-JS HTML fragment parser for generic innerHTML
+//                       fallback (with decodeHtmlEntities from src/reconcile/skeleton.mjs).
 //                       Event listeners are NOT dispatched by the host — all dispatch
 //                       goes through src/dom-bridge/events.mjs `dispatchEventW3C`.
 //                       (Only synchronous default activation — checkbox toggle & label
