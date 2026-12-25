@@ -109,6 +109,40 @@ test('custom policies honour off and reject malformed policy containers honestly
   assert.throws(() => buildRulePolicies({ ruleSeverities: [] }), /ruleSeverities must be/);
 });
 
+test('Map-form policies get the same severity and rule-name validation as plain objects', () => {
+  assert.throws(
+    () => scanSourceText(EC + 'x);', 'f.js', { policies: new Map([['no-eval', 'errr']]) }),
+    /invalid severity.*no-eval/,
+  );
+  assert.throws(
+    () => scanSourceText(EC + 'x);', 'f.js', { policies: new Map([['no-eval', 'ERROR']]) }),
+    /invalid severity.*no-eval/,
+  );
+  assert.throws(
+    () => scanSourceText(EC + 'x);', 'f.js', { policies: new Map([['no-eval', undefined]]) }),
+    /invalid severity.*no-eval/,
+  );
+  assert.throws(
+    () => scanSourceText(EC + 'x);', 'f.js', { policies: new Map([['no-such-rule', 'error']]) }),
+    /unknown rule.*no-such-rule/,
+  );
+  assert.throws(
+    () => scanSourceText(EC + 'x);', 'f.js', { policies: { 'no-such-rule': 'off' } }),
+    /unknown rule.*no-such-rule/,
+  );
+  assert.throws(
+    () => buildRulePolicies({ ruleSeverities: { 'no-such-rule': 'error' } }),
+    /unknown rule.*no-such-rule/,
+  );
+  assert.equal(buildRulePolicies({ ruleSeverities: { 'no-eval': null } }).get('no-eval'), null);
+
+  assert.equal(scanSourceText(EC + 'x);', 'f.js', { policies: new Map([['no-eval', 'warn']]) })[0].severity, 'warn');
+  assert.equal(scanSourceText(EC + 'x);', 'f.js', { policies: new Map([['no-eval', null]]) }).length, 0);
+
+  const roundTripped = buildRulePolicies({ ruleSeverities: { 'no-eval': 'off' } });
+  assert.equal(scanSourceText(EC + 'x);', 'f.js', { policies: roundTripped }).length, 0);
+});
+
 test('zero-file scans never report PASS in library or CLI', () => {
   withTempDir((dir) => {
     const report = checkWxSources({ inputs: [dir], cwd: dir });

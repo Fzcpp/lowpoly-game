@@ -79,9 +79,15 @@ const RULE_DEFS = [
 export const RULE_INFO = Object.freeze(RULE_DEFS.map((r) => Object.freeze({ ...r })));
 
 function normalizeSeverity(value) {
-  if (value === 'off' || value === false) return null;
+  if (value === 'off' || value === false || value === null) return null;
   if (value === 'error' || value === 'warn') return value;
   return undefined;
+}
+
+function assertKnownRule(rule, origin) {
+  if (!RULE_DEFS.some((r) => r.rule === rule)) {
+    throw new TypeError(`${origin}: unknown rule ${JSON.stringify(rule)}`);
+  }
 }
 
 export function buildRulePolicies(options = {}) {
@@ -101,7 +107,7 @@ export function buildRulePolicies(options = {}) {
       throw new TypeError('buildRulePolicies: ruleSeverities must be a plain object mapping rule to severity');
     }
     for (const [rule, value] of Object.entries(overrides)) {
-      if (!policies.has(rule)) continue;
+      assertKnownRule(rule, 'buildRulePolicies');
       const sev = normalizeSeverity(value);
       if (sev === undefined) {
         throw new TypeError(`buildRulePolicies: invalid severity ${JSON.stringify(value)} for rule ${rule} (expected error|warn|off)`);
@@ -114,9 +120,14 @@ export function buildRulePolicies(options = {}) {
 
 function normalizePolicies(policies) {
   if (policies instanceof Map) {
-    const normalized = new Map();
-    for (const [rule, severity] of policies) {
-      normalized.set(rule, severity === 'off' || severity === false ? null : severity);
+    const normalized = buildRulePolicies();
+    for (const [rule, value] of policies) {
+      assertKnownRule(rule, 'scanSourceText: options.policies');
+      const sev = normalizeSeverity(value);
+      if (sev === undefined) {
+        throw new TypeError(`scanSourceText: options.policies: invalid severity ${JSON.stringify(value)} for rule ${rule} (expected error|warn|off)`);
+      }
+      normalized.set(rule, sev);
     }
     return normalized;
   }
