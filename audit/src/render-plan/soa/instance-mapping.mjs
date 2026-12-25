@@ -777,6 +777,7 @@ export function computeSoaFieldPatches(soa, i, spec = {}, options = {}) {
     : (spec.stride !== undefined ? requirePositiveInt(spec.stride, 'spec.stride') : resolveInstanceStride(programFamily));
   const familyOffsets = family === 'vec' ? INSTANCE_FIELD_BYTE_OFFSETS.vec : INSTANCE_FIELD_BYTE_OFFSETS.tex;
   const patches = [];
+  let texAuxUvDefaultPending = false;
 
   const hasExplicitOrigin = spec.originX !== undefined || spec.originY !== undefined
     || spec.translateX !== undefined || spec.translateY !== undefined;
@@ -867,6 +868,10 @@ export function computeSoaFieldPatches(soa, i, spec = {}, options = {}) {
     }
     if (spec.auxUv !== undefined && spec.auxUv !== null) {
       pushF32Patch(patches, familyOffsets.auxUv, spec.auxUv, stride, 'auxUv');
+    } else if (spec.writeAuxUv !== false) {
+      // Deferred until after content/extra fields so an explicit field patch targeting
+      // AUX_UV is never clobbered (and never double-dirtied).
+      texAuxUvDefaultPending = true;
     }
   }
 
@@ -895,6 +900,15 @@ export function computeSoaFieldPatches(soa, i, spec = {}, options = {}) {
     const val = soaSourceValue(sourceName, soa, i);
     const values = isArrayLikeSequence(val) ? Array.from(val) : [val];
     pushF32Patch(patches, f.byteOffset !== undefined ? f.byteOffset : f.offset, values, stride, `fields[${k}]`);
+  }
+
+  if (texAuxUvDefaultPending) {
+    const auxOff = familyOffsets.auxUv;
+    const auxEnd = auxOff + 16;
+    const overlapped = patches.some((p) => p.byteOffset < auxEnd && p.byteOffset + p.values.length * 4 > auxOff);
+    if (auxEnd <= stride && !overlapped) {
+      pushF32Patch(patches, auxOff, [0, 0, 0, 0], stride, 'auxUv');
+    }
   }
 
   return patches;
@@ -1016,8 +1030,8 @@ export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
   let writtenFieldValues = 0;
   let changedFieldValues = 0;
   let defaultStride = null;
-  const scratchF32 = new Float32Array(16);
-  const scratchU32 = new Uint32Array(scratchF32.buffer);
+  let scratchF32 = new Float32Array(16);
+  let scratchU32 = new Uint32Array(scratchF32.buffer);
 
   const writtenByNodeKey = new Map();
   const slotToNodeKey = new Map();
@@ -1048,6 +1062,12 @@ export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
 
     for (const patch of patches) {
       const values = patch.values;
+      if (values.length > scratchF32.length) {
+        let nextLen = scratchF32.length;
+        while (nextLen < values.length) nextLen *= 2;
+        scratchF32 = new Float32Array(nextLen);
+        scratchU32 = new Uint32Array(scratchF32.buffer);
+      }
       scratchF32.set(values, 0);
       for (let j = 0; j < values.length; j += 1) {
         const byteOffsetInPool = slotByteBase + patch.byteOffset + j * 4;
