@@ -183,7 +183,9 @@ function readRectEdges(rectInput, label) {
     const y = requireFiniteNumber(Number(rect[1]), `${label}[1]`);
     const w = requireFiniteNumber(Number(rect[2]), `${label}[2]`);
     const h = requireFiniteNumber(Number(rect[3]), `${label}[3]`);
-    return [x, y, x + w, y + h];
+    const x1 = requireFiniteNumber(x + w, `${label}.x1`);
+    const y1 = requireFiniteNumber(y + h, `${label}.y1`);
+    return [x, y, x1, y1];
   }
   if (rect && typeof rect === 'object') {
     if (rect.x0 !== undefined || rect.x1 !== undefined) {
@@ -201,7 +203,9 @@ function readRectEdges(rectInput, label) {
     const fy = requireFiniteNumber(Number(y), `${label}.y`);
     const fw = requireFiniteNumber(Number(w), `${label}.width`);
     const fh = requireFiniteNumber(Number(h), `${label}.height`);
-    return [fx, fy, fx + fw, fy + fh];
+    const fx1 = requireFiniteNumber(fx + fw, `${label}.x1`);
+    const fy1 = requireFiniteNumber(fy + fh, `${label}.y1`);
+    return [fx, fy, fx1, fy1];
   }
   throw new TypeError(`${label}: unsupported rect shape`);
 }
@@ -761,12 +765,13 @@ function normalizeLocalRect(localRect, label) {
   if (!isArrayLike(localRect) || localRect.length !== 4) {
     throw new RangeError(`${label}: localRect must be [x, y, w, h]`);
   }
-  return Object.freeze([
-    requireFiniteNumber(Number(localRect[0]), `${label}[0]`),
-    requireFiniteNumber(Number(localRect[1]), `${label}[1]`),
-    requireFiniteNumber(Number(localRect[2]), `${label}[2]`),
-    requireFiniteNumber(Number(localRect[3]), `${label}[3]`),
-  ]);
+  const lx = requireFiniteNumber(Number(localRect[0]), `${label}[0]`);
+  const ly = requireFiniteNumber(Number(localRect[1]), `${label}[1]`);
+  const lw = requireFiniteNumber(Number(localRect[2]), `${label}[2]`);
+  const lh = requireFiniteNumber(Number(localRect[3]), `${label}[3]`);
+  requireFiniteNumber(lx + lw, `${label}.x1`);
+  requireFiniteNumber(ly + lh, `${label}.y1`);
+  return Object.freeze([lx, ly, lw, lh]);
 }
 
 function normalizeTemplateItem(raw, index, templateId) {
@@ -861,27 +866,31 @@ function normalizeTemplateItem(raw, index, templateId) {
   });
 }
 
+function clampRadius(v) {
+  return Math.max(0, v);
+}
+
 export function packRadiiFlat(radii) {
   if (radii === undefined || radii === null) return [0, 0, 0, 0, 0, 0, 0, 0];
   if (typeof radii === 'number') {
-    const r = requireFiniteNumber(radii, 'radii');
+    const r = clampRadius(requireFiniteNumber(radii, 'radii'));
     return [r, r, r, r, r, r, r, r];
   }
   if (isArrayLike(radii)) {
     if (radii.length === 8) {
-      return Array.from(radii, (v, i) => requireFiniteNumber(Number(v), `radii[${i}]`));
+      return Array.from(radii, (v, i) => clampRadius(requireFiniteNumber(Number(v), `radii[${i}]`)));
     }
     if (radii.length === 4) {
       const out = [];
       for (let i = 0; i < radii.length; i += 1) {
         const p = radii[i];
         if (typeof p === 'number') {
-          const v = requireFiniteNumber(p, `radii[${i}]`);
+          const v = clampRadius(requireFiniteNumber(p, `radii[${i}]`));
           out.push(v, v);
         } else if (isArrayLike(p) && p.length === 2) {
           out.push(
-            requireFiniteNumber(Number(p[0]), `radii[${i}][0]`),
-            requireFiniteNumber(Number(p[1]), `radii[${i}][1]`),
+            clampRadius(requireFiniteNumber(Number(p[0]), `radii[${i}][0]`)),
+            clampRadius(requireFiniteNumber(Number(p[1]), `radii[${i}][1]`)),
           );
         } else {
           throw new TypeError('radii corner must be a number or [rx, ry]');
@@ -890,8 +899,8 @@ export function packRadiiFlat(radii) {
       return out;
     }
     if (radii.length === 2 && typeof radii[0] === 'number') {
-      const a = requireFiniteNumber(radii[0], 'radii[0]');
-      const b = requireFiniteNumber(radii[1], 'radii[1]');
+      const a = clampRadius(requireFiniteNumber(radii[0], 'radii[0]'));
+      const b = clampRadius(requireFiniteNumber(radii[1], 'radii[1]'));
       return [a, b, a, b, a, b, a, b];
     }
   }
@@ -1009,6 +1018,8 @@ export class SceneBuilder {
     // Preflight every affected expansion before swapping the template, so an
     // invalid re-registration leaves the previous working template untouched.
     const expansions = affected.map((comp) => this._prepareComponentItems(comp, normalized, true));
+    const slotCursorBefore = this._nextSlotId;
+    const poolSlotCountBefore = this._poolSlotCount;
     this.templates.set(templateId, Object.freeze(normalized));
     try {
       const slotsToAllocate = expansions.reduce(
@@ -1031,6 +1042,8 @@ export class SceneBuilder {
       this._ensurePoolCapacity();
       for (const { comp, items } of expansions) this._commitComponentItems(comp, items);
     } catch (error) {
+      this._nextSlotId = slotCursorBefore;
+      this._poolSlotCount = poolSlotCountBefore;
       this.templates.set(templateId, previousTemplate);
       if (previousTemplate) {
         // Template contents were normalized once and pool rewrites are idempotent
@@ -1424,6 +1437,15 @@ export class SceneBuilder {
         slotPatches.push([k, value]);
       }
     }
+    let nextRenderGroupChain = comp.renderGroupChain;
+    if (patch.renderGroupChain !== undefined) {
+      if (patch.renderGroupChain && !isArrayLike(patch.renderGroupChain)) {
+        throw new TypeError('updateComponent.renderGroupChain: expected array');
+      }
+      nextRenderGroupChain = patch.renderGroupChain
+        ? Object.freeze(Array.from(patch.renderGroupChain))
+        : Object.freeze([]);
+    }
     if (originChanged) {
       comp.originX = nextOriginX;
       comp.originY = nextOriginY;
@@ -1444,7 +1466,7 @@ export class SceneBuilder {
       comp.dirtyClip = true;
     }
     if (patch.renderGroupChain !== undefined) {
-      comp.renderGroupChain = patch.renderGroupChain ? Object.freeze(Array.from(patch.renderGroupChain)) : Object.freeze([]);
+      comp.renderGroupChain = nextRenderGroupChain;
     }
     for (const [k, value] of slotPatches) this.updateSlot(componentId, k, value);
     this._needsRebuild = true;
@@ -1477,6 +1499,9 @@ export class SceneBuilder {
       if (comp) this._syncOriginField(comp);
       this.uploadTracker.markInstanceFieldDirty(slotIndex, this._originByteOffsetForItem(item), 8);
       return;
+    }
+    if (this._poolSlotCount === 0 || slotIndex < 0 || slotIndex >= this._poolSlotCount) {
+      throw new RangeError(`markOriginDirty: unknown slot ${String(componentIdOrSlot)}`);
     }
     this.uploadTracker.markOriginDirty(slotIndex);
   }
@@ -1557,7 +1582,11 @@ export class SceneBuilder {
     };
 
     const kind = binding.kind;
-    if (value === undefined || (value === null && kind !== 'rect')) return patches;
+    if (value === undefined || value === null) {
+      if (kind === 'rect') return patches;
+      if (kind === 'progressWidth') value = 1;
+      else return patches;
+    }
     if (kind === 'color') {
       const rgba = normalizeColorValue(value);
       if (binding.fieldByteOffset !== null) {
