@@ -19,8 +19,16 @@ function assertNonEmptyFiniteArray(values, name) {
     throw new RangeError(`${name} must not be empty (refusing to return 0/null as fake data)`);
   }
   for (let i = 0; i < values.length; i += 1) {
-    if (!isFiniteNumber(values[i])) {
-      throw new TypeError(`${name}[${i}] must be a finite number, got ${String(values[i])}`);
+    let element;
+    try {
+      element = values[i];
+    } catch {
+      throw new TypeError(`${name}[${i}] is unreadable (getter threw, refusing to trust it)`);
+    }
+    if (!isFiniteNumber(element)) {
+      let shown;
+      try { shown = String(element); } catch { shown = '[unprintable]'; }
+      throw new TypeError(`${name}[${i}] must be a finite number, got ${shown}`);
     }
   }
 }
@@ -111,8 +119,14 @@ export function summarizeSamples(values, options = {}) {
         continue;
       }
     }
-    const v = values[i];
-    if (!isFiniteNumber(v)) {
+    let v;
+    try {
+      v = values[i];
+    } catch {
+      invalidExcludedCount += 1;
+      continue;
+    }
+    if (!isFiniteNumber(v) || v < 0) {
       invalidExcludedCount += 1;
       continue;
     }
@@ -299,6 +313,16 @@ export function measureBatchLoop(iterations, K, fn, options = {}) {
   if (!isFiniteNumber(timerResolutionMs) || timerResolutionMs <= 0) {
     throw new RangeError(`timerResolutionMs must be a positive finite number, got ${String(opts.timerResolutionMs)}`);
   }
+  // 校验须在首次调用 fn 前完成：参数错误不得先产生时钟/被测函数副作用
+  if (opts.loadPcts !== undefined && opts.loadPcts !== null) {
+    if (!Array.isArray(opts.loadPcts) || opts.loadPcts.length !== iterations) {
+      throw new RangeError(`loadPcts must be an array with the same length as iterations (${iterations}), got ${Array.isArray(opts.loadPcts) ? opts.loadPcts.length : typeof opts.loadPcts}`);
+    }
+  }
+  if (opts.maxLoadPct !== undefined && (!isFiniteNumber(opts.maxLoadPct) || opts.maxLoadPct <= 0)) {
+    throw new RangeError(`maxLoadPct must be a positive finite number, got ${String(opts.maxLoadPct)}`);
+  }
+  normalizeMinSamples(opts);
 
   const batchElapsedMs = [];
   const perBatchAmortizedMs = [];
