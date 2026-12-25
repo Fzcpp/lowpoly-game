@@ -47,6 +47,11 @@ const ROUTE_TO_BUCKET = Object.freeze({
 
 const PREEXISTING_SEED_HTML = '<span data-m0b-preexisting="1"></span>';
 
+// Per-L3-event diagnostics are bounded so a pathological trace cannot balloon the
+// replay result; truncation is reported explicitly via l3EventDetailsTruncated.
+const MAX_L3_EVENT_DETAILS = 64;
+const L3_HTML_PREFIX_CHARS = 160;
+
 function topStackFunctionName(stack) {
   const top = Array.isArray(stack) && stack[0] ? String(stack[0]) : '';
   const m = top.match(/^at\s+(?:async\s+)?([^\s(]+)/);
@@ -383,6 +388,8 @@ export function replayEvents(events, profile, options = {}) {
   const buckets = Object.fromEntries(BUCKET_KEYS.map((k) => [k, 0]));
   const subRoutes = {};
   const l3Reasons = {};
+  const l3EventDetails = [];
+  let l3EventDetailsTruncated = false;
   const hostLastHtml = new Map();
   const rootByHost = new Map();
   const registeredHosts = new Set();
@@ -439,6 +446,27 @@ export function replayEvents(events, profile, options = {}) {
     if (decision.route === 'l3') {
       const reasonKey = (decision.reasons || []).join('|') || 'l3';
       l3Reasons[reasonKey] = (l3Reasons[reasonKey] || 0) + 1;
+      if (l3EventDetails.length < MAX_L3_EVENT_DETAILS) {
+        const previous = hostLastHtml.get(hk) || '';
+        l3EventDetails.push({
+          index: event.index !== undefined ? event.index : totalWrites,
+          seq: event.seq !== undefined ? event.seq : null,
+          hostId: hk !== undefined ? hk : null,
+          selector: event.selector !== undefined ? event.selector : null,
+          topFunction: event.topFunction !== undefined ? event.topFunction : null,
+          isNewElement: event.isNewElement === true,
+          reasonKey,
+          reasons: (decision.reasons || []).slice(),
+          reasonCode: decision.reasonCode !== undefined ? decision.reasonCode : null,
+          pinnedWrite: decision.pinnedWrite === true,
+          oldHtmlLength: previous.length,
+          htmlLength: event.html.length,
+          oldHtmlPrefix: previous.slice(0, L3_HTML_PREFIX_CHARS),
+          htmlPrefix: event.html.slice(0, L3_HTML_PREFIX_CHARS),
+        });
+      } else {
+        l3EventDetailsTruncated = true;
+      }
     }
 
     if (isTextFast) {
@@ -493,6 +521,8 @@ export function replayEvents(events, profile, options = {}) {
     bucketPercentages,
     subRoutes,
     l3Reasons,
+    l3EventDetails,
+    l3EventDetailsTruncated,
     counters: {
       planReconcileCalls: globalStats.planReconcileCalls,
       htmlParseCalls: globalStats.htmlParseCalls,
@@ -765,6 +795,18 @@ export function formatReplaySummary(result) {
         `l2DeltaTriggers=${p.counters.l2DeltaTriggers}, kernelStepCalls=${p.counters.kernelStepCalls}; ` +
         `快路径非noop planReconcile增量=${p.invariants.textFastExecutedPlanReconcileDeltaSum}, DOM一致=${p.invariants.allWritesDomEquivalentToParseHtml}`,
       );
+      const details = Array.isArray(p.l3EventDetails) ? p.l3EventDetails : [];
+      const shown = details.slice(0, 8);
+      for (const e of shown) {
+        lines.push(
+          `    L3 逐例: seq=${e.seq} index=${e.index} fn=${e.topFunction || '?'} selector=${e.selector || '?'} ` +
+          `reason=${e.reasonKey} reasonCode=${e.reasonCode} oldLen=${e.oldHtmlLength} newLen=${e.htmlLength} pinned=${e.pinnedWrite}`,
+        );
+      }
+      const remaining = (p.buckets.l3Fallback || 0) - shown.length;
+      if (remaining > 0) {
+        lines.push(`    L3 其余 ${remaining} 例见 JSON l3EventDetails（最多保留 ${MAX_L3_EVENT_DETAILS} 条）`);
+      }
     }
     const est = g.estimateComparison;
     lines.push(
