@@ -5,9 +5,10 @@ const CHUNK_SIZE = 8192;
 export class WxPoolViewError extends Error {
   constructor(message, info = {}) {
     super(message);
+    const meta = info === null || info === undefined ? {} : info;
     this.name = 'WxPoolViewError';
-    this.code = info.code || 'WX_POOL_VIEW_ERROR';
-    if (info.index !== undefined) this.index = info.index;
+    this.code = meta.code || 'WX_POOL_VIEW_ERROR';
+    if (meta.index !== undefined) this.index = meta.index;
   }
 }
 
@@ -58,10 +59,13 @@ function assertByteRange(buffer, byteOffset, byteLength, label) {
   if (!Number.isInteger(byteOffset) || byteOffset < 0) {
     throw new RangeError(`${label}: byteOffset must be a non-negative integer, got ${byteOffset}`);
   }
+  if (byteOffset > total) {
+    throw new RangeError(`${label}: byteOffset ${byteOffset} exceeds buffer byteLength ${total}`);
+  }
   if (!Number.isInteger(byteLength) || byteLength < 0) {
     throw new RangeError(`${label}: byteLength must be a non-negative integer, got ${byteLength}`);
   }
-  if (byteOffset > total || byteLength > total - byteOffset) {
+  if (byteLength > total - byteOffset) {
     throw new RangeError(`${label}: range [${byteOffset}, ${byteOffset + byteLength}) exceeds buffer byteLength ${total}`);
   }
 }
