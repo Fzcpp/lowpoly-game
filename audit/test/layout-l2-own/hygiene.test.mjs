@@ -136,15 +136,18 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267: codegen-units=1 + strip, 591,061 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267: codegen-units=1 + strip; M267-R2: register_styles count guard, 590,910 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
   // Size budget replaces the old M71 677,514 B lock; sha stays hard-pinned.
-  assert.equal(bytes.byteLength, 591061, `audit_layout_kernel.wasm size expected 591061, got ${bytes.byteLength}`);
-  assert.ok(bytes.byteLength <= 591061, `wasm size budget 591061 exceeded: ${bytes.byteLength}`);
+  // M267-R2: register_styles validates count <= (style_len - 4) / 8 before
+  // reserve (forged counts returned PROTOCOL_ERROR instead of trapping /
+  // forcing a ~1.3 GiB reserve); rebuild shrank the artifact by 151 B.
+  assert.equal(bytes.byteLength, 590910, `audit_layout_kernel.wasm size expected 590910, got ${bytes.byteLength}`);
+  assert.ok(bytes.byteLength <= 590910, `wasm size budget 590910 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, '40d18bd9e163e513774fa0ed34ee0b41fcc5bf3bb1ce3a4be2085e82174559b8', 'wasm sha256 matches M267 artifact');
+  assert.equal(sha, 'fe1390145d604824bc3fbb8f2dd2de852a1b2ce992d0bfc52c6df037a7768a6e', 'wasm sha256 matches M267-R2 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 
