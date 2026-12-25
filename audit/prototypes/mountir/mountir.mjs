@@ -567,6 +567,12 @@ export function createMountIRPageApi(options = {}) {
         if (itemSlots && Object.prototype.hasOwnProperty.call(itemSlots, sd.name)) defaultVals[sd.name] = itemSlots[sd.name];
         else if (sd.initialValue !== undefined) defaultVals[sd.name] = sd.initialValue;
       }
+      // M328-R4: on the caller-owned route base's assignment evaluated its
+      // LHS (the public trajectory getter) BEFORE the RHS placement reads
+      // (`trajectory[key] = {placement: {x: item.x...}}`), while the slot
+      // values above are already captured. Read the target at that exact
+      // point so getter-vs-placement interleaving matches base.
+      const entryTarget = onEntry ? apiState.lastInputTrajectory : undefined;
       const entry = {
         key: comp.key,
         x: item && item.x !== undefined ? item.x : 0,
@@ -576,7 +582,7 @@ export function createMountIRPageApi(options = {}) {
         logicalValues: defaultVals,
       };
       capture.push(entry);
-      if (onEntry) onEntry(entry);
+      if (onEntry) onEntry(entry, entryTarget);
     }
   }
 
@@ -617,14 +623,27 @@ export function createMountIRPageApi(options = {}) {
   let trajectorySetter = null;
 
   function readLastInputTrajectory() {
+    // M328-R4: self-disarm when the setter half is no longer ours. A caller
+    // defineProperty({set}) over our accessor merges {get: ours, set: caller};
+    // base's data property merges to {get: undefined, set: caller}, so the
+    // retained getter must read back undefined instead of leaking the closed
+    // capture. (isOwnTrajectoryAccessor already excludes the merged form for
+    // snapshot/remount routing; this makes the RAW read match too.)
+    const ownDesc = Object.getOwnPropertyDescriptor(apiState, 'lastInputTrajectory');
+    if (!ownDesc || ownDesc.set !== trajectorySetter) return undefined;
     if (cachedTrajectory !== NO_TRAJECTORY) return cachedTrajectory.value;
     if (pendingTrajectory !== NO_TRAJECTORY) return ensureInputTrajectory();
     return {};
   }
 
   function isOwnTrajectoryAccessor() {
+    // M328-R4: BOTH halves must still be ours. A caller defineProperty({set})
+    // merged over our accessor keeps our getter but swaps the setter; base's
+    // data property merged to {get: undefined, set: caller} instead, so the
+    // merged form must not count as ours (raw reads undefined, snapshot {}).
+    if (trajectoryGetter === null || trajectorySetter === null) return false;
     const ownDesc = Object.getOwnPropertyDescriptor(apiState, 'lastInputTrajectory');
-    return Boolean(ownDesc && ownDesc.get === trajectoryGetter && trajectoryGetter !== null);
+    return Boolean(ownDesc && ownDesc.get === trajectoryGetter && ownDesc.set === trajectorySetter);
   }
 
   function syncGlyphAtlasStateCounters() {
@@ -1221,35 +1240,61 @@ export function createMountIRPageApi(options = {}) {
     // the closure's own state). Base's eager `= {}` pre-write happens at
     // the same point for the caller-owned branches.
     cachedTrajectory = NO_TRAJECTORY;
+    let useCallerOwnedRoute = false;
     if (!isOwnTrajectoryAccessor()) {
       if (trajectoryGetter === null) {
         trajectoryGetter = () => readLastInputTrajectory();
         trajectorySetter = (v) => { cachedTrajectory = { value: v }; pendingTrajectory = NO_TRAJECTORY; };
       }
+      // M328-R4: an own property counts as caller-owned when it is not our
+      // untouched accessor -- a data descriptor ('value' in desc) or an
+      // accessor descriptor ('get'/'set' in desc), including setter-only
+      // forms all three typeof-get sniffed checks missed. `in` also catches
+      // {get: undefined} merges, not just `typeof get === 'function'`.
       const existingTrajDesc = Object.getOwnPropertyDescriptor(apiState, 'lastInputTrajectory');
-      if (existingTrajDesc && typeof existingTrajDesc.get === 'function'
-        && (typeof existingTrajDesc.set !== 'function' || existingTrajDesc.set === trajectorySetter)) {
-        // M328-R3: caller getter-only accessor. The retained-setter case is
-        // a caller defineProperty({get}) merged over OUR accessor (the
-        // unspecified set kept ours) -- base's data property had no setter
-        // to retain, so its eager assignment threw TypeError. Strip OUR
-        // retained setter first so the assignment hits a true getter-only
-        // descriptor exactly like base; snapshot then reads via the
-        // caller's getter, matching base's post-throw raw/snapshot state.
-        if (existingTrajDesc.set === trajectorySetter) {
+      const callerOwned = Boolean(existingTrajDesc && ('value' in existingTrajDesc || 'get' in existingTrajDesc || 'set' in existingTrajDesc));
+      if (callerOwned) {
+        useCallerOwnedRoute = true;
+        // Retained-ours strips (base data property has no get/set to merge):
+        // DPP({get}) over our accessor keeps OUR setter -- undefined and let
+        // the assignment hit a true getter-only descriptor with base's exact
+        // TypeError. DPP({set}) over our accessor keeps OUR getter -- restore
+        // {get: undefined, set: caller} so reads/snapshot match base before
+        // the same assignment path. Only when configurable allows the strip;
+        // a non-configurable merged accessor is left as-is and the assignment
+        // below still produces base-class errors (messages may differ; the
+        // strip itself would throw Cannot redefine instead).
+        if (existingTrajDesc.configurable && existingTrajDesc.set === trajectorySetter && existingTrajDesc.get !== trajectoryGetter) {
           Object.defineProperty(apiState, 'lastInputTrajectory', {
             configurable: true, enumerable: true,
             get: existingTrajDesc.get, set: undefined,
           });
+        } else if (existingTrajDesc.configurable && existingTrajDesc.get === trajectoryGetter && existingTrajDesc.set !== trajectorySetter) {
+          Object.defineProperty(apiState, 'lastInputTrajectory', {
+            configurable: true, enumerable: true,
+            get: undefined, set: existingTrajDesc.set,
+          });
         }
+        // Base eager assignment `apiState.lastInputTrajectory = {}`: writable
+        // data properties succeed in place (non-configurable writable too,
+        // enumerable/writable flags preserved); accessor setters are called;
+        // getter-only / read-only / non-extensible failures surface with
+        // base's exact messages. Our retained setter (merged case) is gone
+        // by the strips above, so no closure state is disturbed here.
         apiState.lastInputTrajectory = {};
-      } else if (existingTrajDesc && typeof existingTrajDesc.get === 'function') {
-        // Caller's own accessor (get+set): assignment routes through it --
-        // base parity. M328-R3: OUR setter would also reset
-        // pendingTrajectory here, so on this mount the capture list is
-        // (re)published right after.
+      } else if (existingTrajDesc && !existingTrajDesc.configurable) {
+        // Own but descriptor-less form (impossible from getOwnPropertyDescriptor
+        // in practice): never defineProperty over a non-configurable property.
+        useCallerOwnedRoute = true;
         apiState.lastInputTrajectory = {};
       } else {
+        // No own property (first mount / caller `delete`): try the plain
+        // assignment first so a non-extensible apiState fails with base's
+        // "Cannot add property" message instead of defineProperty's
+        // "Cannot define property", then install our accessor over the fresh
+        // data property. A setter on the prototype chain (if any) has run
+        // and is made whole by the accessor install + the reset above.
+        apiState.lastInputTrajectory = {};
         Object.defineProperty(apiState, 'lastInputTrajectory', {
           configurable: true,
           enumerable: true,
@@ -1269,11 +1314,17 @@ export function createMountIRPageApi(options = {}) {
     // the fresh {} -- entry by entry, interleaved with the slot reads, so
     // partial writes and getter observation order match base. On our own
     // accessor the raw read already builds from pendingTrajectory.
-    if (isOwnTrajectoryAccessor()) {
+    // M328-R4: trust the install decision over a fresh identity re-check.
+    // A caller accessor/meta-merged descriptor (e.g. ours stripped to
+    // {get: undefined, set: caller}) does not pass isOwnTrajectoryAccessor,
+    // and a caller getter fired during capture could redefine the property
+    // mid-loop -- the route chosen at install time stays authoritative,
+    // exactly like base kept writing into its {} binding for the whole loop.
+    if (!useCallerOwnedRoute) {
       captureInputTrajectory(mounted, instancesData, pendingTrajectory);
     } else {
-      captureInputTrajectory(mounted, instancesData, pendingTrajectory, (entry) => {
-        apiState.lastInputTrajectory[entry.key] = {
+      captureInputTrajectory(mounted, instancesData, pendingTrajectory, (entry, entryTarget) => {
+        entryTarget[entry.key] = {
           placement: { key: entry.key, x: entry.x, y: entry.y, offsetX: entry.offsetX, offsetY: entry.offsetY },
           logicalValues: entry.logicalValues,
         };
@@ -2171,8 +2222,8 @@ export function createMountIRPageApi(options = {}) {
     // not resurrect the dead closure capture). Only when neither slot holds
     // a value (pre-mount, after a caller delete cleared the property) fall
     // back to the public property read, which is undefined there.
-    const source = (cachedTrajectory !== NO_TRAJECTORY || pendingTrajectory !== NO_TRAJECTORY)
-      && isOwnTrajectoryAccessor()
+    const source = isOwnTrajectoryAccessor()
+      && (cachedTrajectory !== NO_TRAJECTORY || pendingTrajectory !== NO_TRAJECTORY)
       ? (ensureInputTrajectory() || {})
       : (apiState.lastInputTrajectory || {});
     for (const [k, v] of Object.entries(source)) out[k] = { placement: { ...v.placement }, logicalValues: { ...v.logicalValues } };
