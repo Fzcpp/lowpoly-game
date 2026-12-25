@@ -175,3 +175,68 @@ test('M170: parseArgs rejects missing option values with a clear error and never
   assert.throws(() => parseArgs(['--out-dir=']), /Missing value for --out-dir/);
   assert.throws(() => parseArgs(['--host=']), /Invalid --host/);
 });
+
+test('M170-r1: throwing accessor getters return invalid instead of propagating (honest rejection)', () => {
+  const throwing = (obj, key) => {
+    Object.defineProperty(obj, key, {
+      enumerable: true,
+      configurable: true,
+      get() { throw new Error('boom-' + key); },
+    });
+    return obj;
+  };
+  const assertHonestInvalid = (res, label) => {
+    assert.equal(res.gateStatus, 'invalid', `${label}: throwing getter must yield invalid, got ${res.gateStatus}`);
+    assert.equal(res.pass, false, label);
+    assert.equal(res.fullM1FourScenarioCertificate, false, label);
+    assert.equal(res.windowValid, false, `${label}: windowValid must be false after accessor failure`);
+    assert.ok(
+      res.reasonCodes.some((c) => c.startsWith('accessor-threw')),
+      `${label}: reasonCodes must carry accessor-threw, got ${JSON.stringify(res.reasonCodes)}`,
+    );
+  };
+
+  // (a) Frame counter getter throws (snapshot materialization path).
+  const f1 = throwing(makeFrame(20), 'glDrawCallsUi');
+  assertHonestInvalid(
+    evaluateGlGates([f1], { ...V, scenario: 'battleNoBackdrop' }),
+    'frame counter getter',
+  );
+
+  // (b) Frame window-flag getter throws (metadata scanner path).
+  const f2 = throwing(makeFrame(20), 'windowValid');
+  assertHonestInvalid(
+    evaluateGlGates([f2], { ...V, scenario: 'battleNoBackdrop' }),
+    'frame windowValid getter',
+  );
+
+  // (c) options.windowValid getter throws (options metadata scan path).
+  const o3 = throwing({ ...V, scenario: 'battleNoBackdrop' }, 'windowValid');
+  assertHonestInvalid(evaluateGlGates(recs(20), o3), 'options windowValid getter');
+
+  // (d) Nested { gl: ... } inner counter getter throws.
+  const inner4 = throwing(makeFrame(20), 'glDrawCallsUi');
+  assertHonestInvalid(
+    evaluateGlGates([{ gl: inner4 }], { ...V, scenario: 'battleNoBackdrop' }),
+    'nested gl counter getter',
+  );
+
+  // (e) Throwing frame inside full four-scenario map mode stays invalid overall.
+  const four = {
+    battleNoBackdrop: [throwing(makeFrame(20), 'glDrawCallsUi')],
+    battleTwoLiveBackdrop: recs(20),
+    deckScrollPrebaked: recs(20),
+    deckScrollLive: recs(20),
+  };
+  assertHonestInvalid(evaluateGlGates(four, { ...V }), 'map-mode frame getter');
+});
+
+test('M170-r1: parseArgs refuses a following flag as the option value instead of swallowing it', () => {
+  assert.throws(() => parseArgs(['--out-dir', '--host']), /Missing value for --out-dir/);
+  assert.throws(() => parseArgs(['--host', '--out-dir', 'x']), /Missing value for --host/);
+  assert.throws(() => parseArgs(['--out-dir', '--local-mock']), /Missing value for --out-dir/);
+  assert.throws(() => parseArgs(['--host', '--json']), /Missing value for --host/);
+  // Normal value forms keep working.
+  assert.equal(parseArgs(['--host', 'my-host']).host, 'my-host');
+  assert.ok(parseArgs(['--out-dir', 'some-dir']).outDir.includes('some-dir'));
+});

@@ -679,7 +679,8 @@ function validateAndCheckFrame(rawRec) {
 
 function isHardInvalidReason(r) {
   return (
-    r === 'window-valid-not-true'
+    r.startsWith('accessor-threw')
+    || r === 'window-valid-not-true'
     || r === 'chrome-lock-not-held'
     || r === 'window-ui-pass-depth-unbalanced'
     || r === 'wrapper-lossless-not-pass'
@@ -924,6 +925,26 @@ function evaluateOneScenario(scenarioKey, scenarioEntry, winFlags, thresholds, g
  * - Every record must explicitly include integer `uiPassDepth === 0`, `instanceDrawCalls`, `nonInstancedDrawCallsUi`.
  */
 export function evaluateGlGates(records, options = {}) {
+  try {
+    return evaluateGlGatesUnchecked(records, options);
+  } catch (err) {
+    // Fail-closed honesty: a hostile accessor (throwing getter) anywhere in
+    // the input must surface as an explicit invalid result, never as a bare
+    // exception that callers may mishandle or that could be mistaken for a
+    // counting failure mode outside the gate contract.
+    const label = err && err.message ? String(err.message) : String(err);
+    const reason = 'accessor-threw:' + label;
+    const flags = {
+      windowValid: false,
+      chromeLockHeld: false,
+      uiPassDepthBalanced: false,
+      wrapperLosslessPass: false,
+    };
+    return buildTopLevelResult('invalid', [reason], {}, [], flags, { ...GL_GATE_THRESHOLDS }, [reason], true, []);
+  }
+}
+
+function evaluateGlGatesUnchecked(records, options = {}) {
   const opts = isPlainObject(options) ? options : {};
   const earlyReasons = [];
   // A non-string `scenario` option means the caller intended single-scenario
