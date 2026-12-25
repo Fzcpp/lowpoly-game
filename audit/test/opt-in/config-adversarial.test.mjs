@@ -544,3 +544,236 @@ test('M154-R3 P2-1 forged fallback parity: min/max domain, target domain, string
   });
   assert.equal(resolveComponentOptIn(forgedNullProto, 'boxhead', 'w').engaged, true);
 });
+
+test('M154-R4 P2-1 forged fallback container parity: class instances, array subclasses, getter entries, knownTemplates inner freeze', () => {
+  const baseRaw = () => ({
+    version: 1, enabled: true, enabledGames: ['boxhead'],
+    components: { w: { templateId: 't', mode: 'ir', slots: [{ name: 'label', type: 'text' }] } },
+  });
+
+  // The-authoritative validator rejects class-instance containers in raw form
+  // (assertPlainObject), so deep-frozen forged clones must fail closed too.
+  class FakeRoot { constructor(o) { Object.assign(this, o); } }
+  class FakeComponents { constructor(o) { Object.assign(this, o); } }
+  class FakeEntry { constructor(o) { Object.assign(this, o); } }
+  class FakeSlot { constructor(o) { Object.assign(this, o); } }
+  class FakeBudget { constructor(o) { Object.assign(this, o); } }
+
+  const forgedClassContainers = [];
+  {
+    const raw = baseRaw();
+    forgedClassContainers.push(['components class instance',
+      (() => { const c = baseRaw(); c.components = new FakeComponents(c.components); return c; })(),
+      (() => { const r = baseRaw(); r.components = new FakeComponents(r.components); return r; })()]);
+    forgedClassContainers.push(['entry class instance',
+      (() => { const c = baseRaw(); c.components.w = new FakeEntry(c.components.w); return c; })(),
+      (() => { const r = baseRaw(); r.components.w = new FakeEntry(r.components.w); return r; })()]);
+    forgedClassContainers.push(['slot class instance',
+      (() => { const c = baseRaw(); c.components.w.slots = [new FakeSlot(c.components.w.slots[0])]; return c; })(),
+      (() => { const r = baseRaw(); r.components.w.slots = [new FakeSlot(r.components.w.slots[0])]; return r; })()]);
+    forgedClassContainers.push(['budget class instance',
+      (() => { const c = baseRaw(); c.budget = new FakeBudget({ maxL3PerWindow: 1 }); return c; })(),
+      (() => { const r = baseRaw(); r.budget = new FakeBudget({ maxL3PerWindow: 1 }); return r; })()]);
+    void raw;
+  }
+  for (const [label, forged, raw] of forgedClassContainers) {
+    deepFreezeConfig(forged);
+    const res = resolveComponentOptIn(forged, 'boxhead', 'w');
+    assert.equal(res.enabled, false, `${label} must not resolve enabled`);
+    assert.equal(res.engaged, false, `${label} must not engage`);
+    assert.equal(res.reason, 'invalid-config', `${label} must fail closed`);
+    assert.equal(isOptInEnabledForGame(forged, 'boxhead'), false, `${label} must not enable the game`);
+    assert.throws(() => validateOptInConfig(raw), /plain object/, `${label}: authority rejects the same shape in raw form`);
+  }
+
+  // Root class instance: the authoritative path accepts the shape after
+  // normalization, so the fallback must not adopt the forged instance itself.
+  {
+    const forged = new FakeRoot(baseRaw());
+    deepFreezeConfig(forged);
+    const res = resolveComponentOptIn(forged, 'boxhead', 'w');
+    assert.notEqual(res.config, forged, 'root class instance must not be adopted as-is');
+    if (res.engaged) {
+      assert.ok(Object.isFrozen(res.config), 'snapshot must be frozen');
+      assert.equal(Object.getPrototypeOf(res.config), Object.prototype);
+    }
+    assert.equal(isPlainShape(res.config), res.engaged);
+  }
+
+  // Array-subclass instances (enabledGames / slots) with extra own keys: the
+  // authoritative path normalizes them into plain arrays; the forged instance
+  // itself must never be adopted.
+  class SubArr extends Array {}
+  const withExtraArray = (config, mutate) => { mutate(config); return config; };
+  const arrayVariants = [
+    ['enabledGames subclass+extra',
+      withExtraArray(baseRaw(), (c) => { const a = new SubArr('boxhead'); a.extra = 1; c.enabledGames = a; }),
+      withExtraArray(baseRaw(), (c) => { const a = new SubArr('boxhead'); a.extra = 1; c.enabledGames = a; })],
+    ['slots subclass+extra',
+      withExtraArray(baseRaw(), (c) => { const a = new SubArr(c.components.w.slots[0]); a.extra = 1; c.components.w.slots = a; }),
+      withExtraArray(baseRaw(), (c) => { const a = new SubArr(c.components.w.slots[0]); a.extra = 1; c.components.w.slots = a; })],
+    ['enabledGames plain+extra key',
+      withExtraArray(baseRaw(), (c) => { c.enabledGames = ['boxhead']; c.enabledGames.extra = 1; }),
+      withExtraArray(baseRaw(), (c) => { c.enabledGames = ['boxhead']; c.enabledGames.extra = 1; })],
+  ];
+  for (const [label, forged, raw] of arrayVariants) {
+    deepFreezeConfig(forged);
+    const res = resolveComponentOptIn(forged, 'boxhead', 'w');
+    assert.notEqual(res.config, forged, `${label}: forged array must not be adopted as-is`);
+    if (res.engaged) {
+      assert.ok(Object.isFrozen(res.config), `${label}: snapshot frozen`);
+      assert.equal(Object.getPrototypeOf(res.config.enabledGames), Array.prototype, `${label}: enabledGames normalized to a plain array`);
+      assert.equal(Object.getPrototypeOf(res.config.components.w.slots), Array.prototype, `${label}: slots normalized to a plain array`);
+    }
+    // The authoritative validator accepts these shapes but normalizes them;
+    // pin that it never preserves the subclass/extra-key shape.
+    const normalized = validateOptInConfig(raw);
+    assert.equal(Object.getPrototypeOf(normalized.enabledGames), Array.prototype, `${label}: authority normalizes enabledGames`);
+    assert.equal('extra' in normalized.enabledGames, false, `${label}: authority drops extra array keys`);
+  }
+
+  // Getter-bearing forged entries: the fallback must not sample a flipping
+  // getter; an engaged result, if any, comes from the authoritative snapshot.
+  {
+    let reads = 0;
+    const entry = {};
+    Object.defineProperty(entry, 'templateId', { value: 't', enumerable: true });
+    Object.defineProperty(entry, 'mode', {
+      get() { reads += 1; return reads <= 2 ? 'ir' : 'off'; },
+      enumerable: true,
+    });
+    Object.defineProperty(entry, 'slots', {
+      value: Object.freeze([Object.freeze({ name: 'label', type: 'text' })]),
+      enumerable: true,
+    });
+    const forged = baseRaw();
+    forged.components.w = entry;
+    deepFreezeConfig(forged);
+    const res = resolveComponentOptIn(forged, 'boxhead', 'w');
+    assert.notEqual(res.config, forged, 'getter entry must not be adopted as-is');
+    assert.ok(res.engaged === false || res.config !== forged);
+    void reads;
+  }
+
+  // knownTemplates inner descriptors: unfrozen or class-instance inners must
+  // not be adopted forged; engagement only via the authoritative deep-frozen copy.
+  const ktVariants = [
+    ['dict inner unfrozen', { a: { templateId: 'x' } }, false],
+    ['array inner unfrozen', [{ templateId: 'x' }], false],
+    ['dict inner class instance frozen', null, true],
+  ];
+  for (const [label, kt, isClassInner] of ktVariants) {
+    const forged = baseRaw();
+    if (isClassInner) {
+      class FakeKT { constructor() { this.templateId = 'x'; } }
+      forged.components.w.knownTemplates = { a: new FakeKT() };
+    } else {
+      forged.components.w.knownTemplates = kt;
+    }
+    // Deep-freeze everything except leave the inner descriptor mutable when
+    // the variant says unfrozen: freeze entry/kt containers only.
+    if (!isClassInner) {
+      Object.freeze(forged); Object.freeze(forged.enabledGames); Object.freeze(forged.components);
+      const e = forged.components.w;
+      Object.freeze(e.slots); Object.freeze(e.slots[0]); Object.freeze(e.knownTemplates); Object.freeze(e);
+    } else {
+      deepFreezeConfig(forged);
+    }
+    const res = resolveComponentOptIn(forged, 'boxhead', 'w');
+    assert.notEqual(res.config, forged, `${label}: forged knownTemplates shape must not be adopted as-is`);
+    if (res.engaged) {
+      const adopted = res.config.components.w.knownTemplates;
+      const inner = Array.isArray(adopted) ? adopted[0] : Object.values(adopted)[0];
+      assert.ok(Object.isFrozen(inner), `${label}: snapshot inner descriptor must be frozen`);
+      assert.ok(Object.isFrozen(adopted), `${label}: snapshot knownTemplates must be frozen`);
+    }
+    if (isClassInner) {
+      const raw = baseRaw();
+      class FakeKT2 { constructor() { this.templateId = 'x'; } }
+      raw.components.w.knownTemplates = { a: new FakeKT2() };
+      const normalized = validateOptInConfig(raw);
+      // Non-plain inners pass through verbatim (only plain items get a copy),
+      // then the outer knownTemplates freezes them in place.
+      assert.equal(normalized.components.w.knownTemplates.a, raw.components.w.knownTemplates.a, `${label}: authority passes non-plain inners through`);
+      assert.ok(Object.isFrozen(normalized.components.w.knownTemplates), `${label}: authority freezes knownTemplates`);
+      assert.ok(Object.isFrozen(normalized.components.w.knownTemplates.a), `${label}: pass-through inner ends up frozen`);
+      assert.equal(Object.getPrototypeOf(normalized.components.w.knownTemplates.a), FakeKT2.prototype, `${label}: inner class shape preserved by authority`);
+    }
+  }
+
+  // Positive controls: genuine shapes still engage (WeakSet fast path and
+  // deep-frozen JSON clones of validated configs, incl. knownTemplates).
+  const genuine = validateOptInConfig(baseRaw());
+  assert.equal(resolveComponentOptIn(genuine, 'boxhead', 'w').engaged, true);
+  const clone = deepFreezeConfig(JSON.parse(JSON.stringify(genuine)));
+  assert.equal(resolveComponentOptIn(clone, 'boxhead', 'w').engaged, true);
+  // Null-prototype containers count as plain objects on both sides.
+  const np = (o) => Object.assign(Object.create(null), o);
+  const nullProtoForged = deepFreezeConfig(np({
+    version: 1, enabled: true, enabledGames: Object.freeze(['boxhead']),
+    components: np({ w: np({ templateId: 't', mode: 'ir', slots: Object.freeze([np({ name: 'label', type: 'text' })]) }) }),
+  }));
+  assert.equal(resolveComponentOptIn(nullProtoForged, 'boxhead', 'w').engaged, true);
+  const genuineKT = validateOptInConfig({
+    enabled: true, enabledGames: ['boxhead'],
+    components: {
+      w: { templateId: 't', mode: 'reconcile', slots: [], knownTemplates: { a: { templateId: 'x' } } },
+      v: { templateId: 't', mode: 'reconcile', slots: [], knownTemplates: [{ templateId: 'x' }] },
+      u: { templateId: 't', mode: 'reconcile', slots: [], knownTemplates: ['x', 42] },
+    },
+  });
+  const ktClone = deepFreezeConfig(JSON.parse(JSON.stringify(genuineKT)));
+  assert.equal(resolveComponentOptIn(ktClone, 'boxhead', 'w').engaged, true);
+  assert.equal(resolveComponentOptIn(ktClone, 'boxhead', 'v').engaged, true);
+  assert.equal(resolveComponentOptIn(ktClone, 'boxhead', 'u').engaged, true);
+});
+
+function isPlainShape(value) {
+  if (!value || typeof value !== 'object') return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+test('M154-R4 P2-2 forged fallback must mirror the components.enabled reserved-key rule', () => {
+  const entry = { templateId: 't', mode: 'ir', slots: [{ name: 'label', type: 'text' }] };
+  const forged = deepFreezeConfig({
+    version: 1, enabled: true, enabledGames: ['boxhead'],
+    components: { enabled: entry, w: entry },
+  });
+  // Whole forged config denied through the fallback: neither key engages.
+  for (const key of ['enabled', 'w']) {
+    const res = resolveComponentOptIn(forged, 'boxhead', key);
+    assert.equal(res.enabled, false, `components.enabled forged must deny resolve('${key}')`);
+    assert.equal(res.engaged, false);
+    assert.equal(res.reason, 'invalid-config');
+  }
+  assert.equal(isOptInEnabledForGame(forged, 'boxhead'), false);
+  // Parity: the authoritative validator rejects the same raw shape.
+  assert.throws(() => validateOptInConfig({
+    enabled: true, enabledGames: ['boxhead'],
+    components: { enabled: entry, w: entry },
+  }), /enabled/);
+
+  // The disabled shorthand normalizes to mode:'off'; that sentinel (and only
+  // that sentinel) stays admissible under components.enabled.
+  const genuine = validateOptInConfig({
+    enabled: true, enabledGames: ['boxhead'],
+    components: { enabled: false, w: entry },
+  });
+  assert.deepEqual(genuine.components.enabled, { templateId: '__disabled__', slots: [], mode: 'off' });
+  assert.equal(resolveComponentOptIn(genuine, 'boxhead', 'w').engaged, true);
+  const clone = deepFreezeConfig(JSON.parse(JSON.stringify(genuine)));
+  assert.equal(resolveComponentOptIn(clone, 'boxhead', 'w').engaged, true);
+  assert.equal(resolveComponentOptIn(clone, 'boxhead', 'enabled').engaged, false);
+  assert.equal(resolveComponentOptIn(clone, 'boxhead', 'enabled').reason, 'component-mode-off');
+
+  // A forged non-sentinel entry under components.enabled (here: reconcile with
+  // slots) is denied even though it is otherwise well-formed.
+  const forgedReconcile = deepFreezeConfig({
+    version: 1, enabled: true, enabledGames: ['boxhead'],
+    components: { enabled: { templateId: 't', mode: 'reconcile', slots: [{ name: 'label', type: 'text' }] } },
+  });
+  const resR = resolveComponentOptIn(forgedReconcile, 'boxhead', 'enabled');
+  assert.equal(resR.enabled, false);
+  assert.equal(resR.reason, 'invalid-config');
+});

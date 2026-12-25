@@ -578,9 +578,49 @@ export function resolveComponentOptIn(config, gameId, componentKey, options) {
 
 const NORMALIZED_ROOT_KEYS = Object.freeze(['version', 'enabled', 'enabledGames', 'components', 'budget', 'gameId']);
 
+function isPlainFrozenObject(value) {
+  if (!isPlainObject(value) || !Object.isFrozen(value)) return false;
+  // A validated config only carries data properties (deepFreeze preserves
+  // shapes, never getters); an accessor property is a forged shape the
+  // fallback must not sample value-by-value.
+  for (const key of Object.keys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (!desc || !('value' in desc)) return false;
+  }
+  return true;
+}
+
+// Mirrors the authoritative validator's array shape: a genuine array (not a
+// subclass) carrying exactly its index keys, deep-frozen.
+function isPlainFrozenArray(value) {
+  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) return false;
+  if (!Object.isFrozen(value)) return false;
+  for (const key of Object.keys(value)) {
+    const n = Number(key);
+    if (!Number.isInteger(n) || n < 0 || n >= value.length || String(n) !== key) return false;
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (!desc || !('value' in desc)) return false;
+  }
+  return true;
+}
+
+// knownTemplates items are adopted verbatim by the authoritative validator
+// (only plain-object items get a copy); the forged-config fallback must mirror
+// that contract: primitives pass through, plain objects must be deep-frozen,
+// and any other object shape (arrays or class instances) never appears in a
+// validated config.
+function isForgedKnownTemplateItem(item) {
+  if (item === null || typeof item !== 'object') return true;
+  if (!isPlainFrozenObject(item)) return false;
+  for (const key of Object.keys(item)) {
+    if (!isForgedKnownTemplateItem(item[key])) return false;
+  }
+  return true;
+}
+
 function isValidForgedBudget(budget) {
   if (budget === undefined) return true;
-  if (!budget || typeof budget !== 'object' || Array.isArray(budget) || !Object.isFrozen(budget)) return false;
+  if (!isPlainFrozenObject(budget)) return false;
   for (const key of Object.keys(budget)) {
     if (!BUDGET_KEYS.includes(key)) return false;
   }
@@ -594,41 +634,62 @@ function isValidForgedBudget(budget) {
 function isNormalizedOptInConfig(config, allowedGamesSet) {
   if (config && typeof config === 'object' && VALIDATED_CONFIGS.has(config)) return true;
   const allowed = allowedGamesSet || new Set(KNOWN_GAME_IDS);
-  if (!config || typeof config !== 'object' || Array.isArray(config) || !Object.isFrozen(config)) return false;
+  if (!isPlainFrozenObject(config)) return false;
   for (const key of Object.keys(config)) {
     if (!NORMALIZED_ROOT_KEYS.includes(key)) return false;
   }
   if (config.version !== OPT_IN_SCHEMA_VERSION) return false;
   if (typeof config.enabled !== 'boolean') return false;
-  if (!Array.isArray(config.enabledGames) || !Object.isFrozen(config.enabledGames)) return false;
+  if (!isPlainFrozenArray(config.enabledGames)) return false;
   for (const gameId of config.enabledGames) {
     if (!allowed.has(gameId)) return false;
   }
   if (config.gameId !== undefined && !allowed.has(config.gameId)) return false;
   if (!isValidForgedBudget(config.budget)) return false;
-  if (!config.components || typeof config.components !== 'object' || Array.isArray(config.components)) return false;
-  if (!Object.isFrozen(config.components)) return false;
+  if (!isPlainFrozenObject(config.components)) return false;
   for (const key of Object.keys(config.components)) {
     if (key.trim() === '' || key !== key.trim() || !IDENT_RE.test(key)) return false;
     if (RESERVED_COMPONENT_KEYS.has(key)) return false;
     const entry = config.components[key];
-    if (!entry || typeof entry !== 'object' || !Object.isFrozen(entry)) return false;
+    if (!isPlainFrozenObject(entry)) return false;
     for (const k of Object.keys(entry)) {
       if (!COMPONENT_KEYS.includes(k)) return false;
     }
+    // Mirror the authoritative reserved-'enabled' rule: a normalized entry
+    // under components.enabled is rejected unless it is exactly the disabled
+    // sentinel the validator itself produces from the false/'off' shorthand.
+    if (key === 'enabled') {
+      const isDisabledSentinel = entry.templateId === '__disabled__'
+        && entry.mode === 'off'
+        && isPlainFrozenArray(entry.slots)
+        && entry.slots.length === 0
+        && Object.keys(entry).length === 3;
+      if (!isDisabledSentinel) return false;
+    }
     if (typeof entry.templateId !== 'string' || entry.templateId.trim() === '' || entry.templateId !== entry.templateId.trim()) return false;
     if (!OPT_IN_MODES.includes(entry.mode)) return false;
-    if (!Array.isArray(entry.slots) || !Object.isFrozen(entry.slots)) return false;
+    if (!isPlainFrozenArray(entry.slots)) return false;
     if (entry.mode === 'ir' && entry.slots.length === 0) return false;
     if (entry.l1Allowed !== undefined && typeof entry.l1Allowed !== 'boolean') return false;
     if (entry.fallbackEnabled !== undefined && typeof entry.fallbackEnabled !== 'boolean') return false;
     if (entry.fragmentSlotName !== undefined && (typeof entry.fragmentSlotName !== 'string' || entry.fragmentSlotName.trim() === '' || entry.fragmentSlotName !== entry.fragmentSlotName.trim())) return false;
-    if (entry.knownTemplates !== undefined
-      && !Array.isArray(entry.knownTemplates)
-      && !isPlainObject(entry.knownTemplates)) return false;
+    if (entry.knownTemplates !== undefined) {
+      const kt = entry.knownTemplates;
+      if (isPlainFrozenArray(kt)) {
+        for (const item of kt) {
+          if (!isForgedKnownTemplateItem(item)) return false;
+        }
+      } else if (isPlainFrozenObject(kt)) {
+        for (const ktKey of Object.keys(kt)) {
+          if (!isForgedKnownTemplateItem(kt[ktKey])) return false;
+        }
+      } else {
+        return false;
+      }
+    }
     const seen = new Set();
     for (const slot of entry.slots) {
-      if (!slot || typeof slot !== 'object' || Array.isArray(slot) || !Object.isFrozen(slot)) return false;
+      if (!isPlainFrozenObject(slot)) return false;
       for (const k of Object.keys(slot)) {
         if (!SLOT_SPEC_KEYS.includes(k)) return false;
       }
