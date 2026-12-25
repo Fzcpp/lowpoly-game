@@ -1262,7 +1262,7 @@ function resolveTargetLocal(model, item, options = {}) {
     if (options.defaultLocalIndex === undefined) {
       throw createUnsupportedPatchInputError(`slot change references missing node ${String(item.nodeId)} (node does not exist)`, 'MISSING_NODE_REF', { ref: item.nodeId, key: 'nodeId' });
     }
-  } else if (item.id !== undefined && item.id !== null && item.prop === undefined && item.property === undefined) {
+  } else if (item.id !== undefined && item.id !== null) {
     const rk = resolveExistingModelKey(model, item.id);
     const idx = (model.orderedKeys || model.order).indexOf(rk);
     if (idx >= 0) return idx;
@@ -1286,7 +1286,7 @@ export function normalizeSlotItems(changedSlots) {
       else if (Array.isArray(item) && item.length >= 2) out.push({ name: item[0], value: item[1], hasExplicitValue: true });
       else if (typeof item === 'object') {
         const hasValue = 'value' in item || 'newValue' in item;
-        out.push({ ...item, name: item.name ?? item.slotName ?? item.prop ?? item.key, hasExplicitValue: hasValue, value: 'value' in item ? item.value : item.newValue });
+        out.push({ ...item, name: item.name ?? item.slotName ?? item.prop ?? item.property ?? item.key, hasExplicitValue: hasValue, value: 'value' in item ? item.value : item.newValue });
       }
     }
     return out;
@@ -1866,7 +1866,7 @@ export function applySlotChangesToModel(prevModel, changedSlots, options = {}) {
       continue;
     }
 
-    const propName = item.prop || slotName;
+    const propName = item.prop || item.property || slotName;
     if (propName && (isLayoutStyleProp(propName) || isPaintOnlyStyleProp(propName) || normalizeCssPropName(propName) === 'opacity')) {
       const local = explicitLocal !== undefined ? Number(explicitLocal) : resolveTargetLocal(next, item, options);
       const value = item.hasExplicitValue ? item.value : readSlotValue(item, options.instance || options.handle || null, options.slotValues, undefined);

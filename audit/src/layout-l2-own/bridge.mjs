@@ -164,6 +164,7 @@ function fieldPropOpsToSlotItems(ops) {
     ...(op.kernelNodeId !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined && op.targetLocalIndex === undefined ? { kernelNodeId: op.kernelNodeId } : {}),
     ...(op.key !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined && op.targetLocalIndex === undefined ? { key: op.key } : {}),
     ...(op.nodeKey !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined && op.targetLocalIndex === undefined ? { nodeKey: op.nodeKey } : {}),
+    ...(op.id !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined && op.targetLocalIndex === undefined ? { id: op.id } : {}),
   }));
 }
 
