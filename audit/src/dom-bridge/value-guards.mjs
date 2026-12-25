@@ -249,6 +249,24 @@ export function parseClassTokens(value) {
   return tokens;
 }
 
+// Hosts that keep a raw `class` attribute string (Chrome DOM `getAttribute('class')`
+// preserves the authored string verbatim; classList is an ordered token view over it)
+// opt in by declaring an own `_classAttr` field (`undefined` = attribute absent).
+function hasClassAttrStorage(node) {
+  return !!(node && typeof node === 'object' && Object.prototype.hasOwnProperty.call(node, '_classAttr'));
+}
+
+function writeClassAttrStorage(node, raw) {
+  if (!hasClassAttrStorage(node)) return;
+  node._classAttr = raw === undefined ? undefined : String(raw);
+}
+
+function hasClassAttrValue(node) {
+  if (hasClassAttrStorage(node) && node._classAttr !== undefined && node._classAttr !== null) return true;
+  if (node && node.attrs && Object.prototype.hasOwnProperty.call(node.attrs, 'class') && node.attrs.class !== undefined && node.attrs.class !== null) return true;
+  return false;
+}
+
 function setsEqual(a, b) {
   if (a.size !== b.size) return false;
   for (const v of a) if (!b.has(v)) return false;
@@ -985,18 +1003,27 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
       }
     }
     if (sameOrder) {
+      // Raw host storage (Chrome DOM attribute) still receives the authored string;
+      // return contract stays the same-value short-circuit (no dirty/mutation hooks).
+      if (hasClassAttrStorage(node) && node._classAttr !== strValue) writeClassAttrStorage(node, strValue);
       return unchangedResult('same-value');
     }
     const removed = [];
     const added = [];
     for (const c of prevSet) if (!nextSet.has(c)) removed.push(c);
     for (const c of nextSet) if (!prevSet.has(c)) added.push(c);
-    return applyClassChange(node, nextTokens, nextSet, { added, removed }, ctx);
+    const classRes = applyClassChange(node, nextTokens, nextSet, { added, removed }, ctx);
+    if (hasClassAttrStorage(node)) writeClassAttrStorage(node, strValue);
+    return classRes;
   }
 
   const hadKey = key === 'id' ? (!!node._id || hasOwnAttr(node, 'id')) : hasOwnAttr(node, key);
   const prevVal = readAttrRaw(node, key);
   if (hadKey && String(prevVal) === strValue) {
+    // Chrome queues an attributes mutation record for same-value setAttribute: write the
+    // host attribute storage so the host MutationObserver observes it, while keeping the
+    // bridge short-circuit contract (changed:false / dirty:'none' / no dirty or reload hooks).
+    applyAttributeValue(node, key, strValue, isBooleanAttr, ctx);
     return unchangedResult('same-value');
   }
 
@@ -1087,6 +1114,7 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
   } else {
     applyClassesDirect(node, nextTokens);
   }
+  if (hasClassAttrStorage(node)) writeClassAttrStorage(node, nextTokens.join(' '));
   if (node.attrs && hasOwnAttr(node, 'class')) delete node.attrs.class;
 
   let dirty = 'none';
@@ -1200,10 +1228,12 @@ export function removeAttributeGuarded(node, name, ctx = {}) {
   const key = attrKeyFor(node, name);
   if (key === 'class') {
     const prevSet = currentClassSet(node);
-    if (prevSet.size === 0) {
+    if (prevSet.size === 0 && !hasClassAttrValue(node)) {
       return unchangedResult('absent');
     }
-    return applyClassChange(node, [], new Set(), { added: [], removed: Array.from(prevSet) }, ctx);
+    const res = applyClassChange(node, [], new Set(), { added: [], removed: Array.from(prevSet) }, ctx);
+    writeClassAttrStorage(node, undefined);
+    return res;
   }
 
   let hadKey = key === 'id' ? (!!node._id || hasOwnAttr(node, 'id')) : hasOwnAttr(node, key);
@@ -1520,6 +1550,13 @@ export function createGuardedClassList(node, ctx = {}) {
     const prevSet = currentClassSet(node);
     const nextSet = nextSetFn(new Set(prevSet));
     if (setsEqual(prevSet, nextSet) && orderedSetEquals(prevSet, nextSet)) {
+      // DOMTokenList update steps re-serialize the ordered token set into the class
+      // attribute even when the token set is unchanged; keep raw host storage in sync.
+      if (hasClassAttrStorage(node)) {
+        const nextRaw = Array.from(nextSet).join(' ');
+        const curRaw = node._classAttr;
+        if ((curRaw !== undefined || nextSet.size > 0) && curRaw !== nextRaw) writeClassAttrStorage(node, nextRaw);
+      }
       return unchangedResult('same-value');
     }
     const added = [];

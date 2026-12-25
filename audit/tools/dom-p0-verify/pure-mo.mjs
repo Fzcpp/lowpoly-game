@@ -33,6 +33,8 @@ export function createPureMutationObserver(ctx) {
     if (st) return st;
     if (node && node.attrs && Object.prototype.hasOwnProperty.call(node.attrs, 'class') && node.attrs.class !== undefined) {
       st = { present: true, value: String(node.attrs.class == null ? '' : node.attrs.class) };
+    } else if (node && Object.prototype.hasOwnProperty.call(node, '_classAttr') && node._classAttr !== undefined && node._classAttr !== null) {
+      st = { present: true, value: String(node._classAttr) };
     } else if (node && node._classes && node._classes.size > 0) {
       st = { present: true, value: Array.from(node._classes).join(' ') };
     } else {
@@ -247,6 +249,40 @@ export function createPureMutationObserver(ctx) {
     });
   }
 
+  // Hosts that declare a raw `class` attribute string field (`_classAttr`, undefined =
+  // absent; MemoryUINode / Chrome-DOM-equivalent class attribute) record attribute writes
+  // through this accessor: every write (including same-value writes) queues a class
+  // attributes record whose oldValue is the previous raw string, matching Chrome.
+  function wrapClassAttr(node) {
+    if (!node || typeof node !== 'object' || node.__moClassAttrWrapped) return;
+    if (!Object.prototype.hasOwnProperty.call(node, '_classAttr')) return;
+    const desc = Object.getOwnPropertyDescriptor(node, '_classAttr');
+    if (desc && !desc.configurable) return;
+    node.__moClassAttrWrapped = true;
+    let val = node._classAttr === undefined || node._classAttr === null ? undefined : String(node._classAttr);
+    Object.defineProperty(node, '_classAttr', {
+      configurable: true,
+      enumerable: true,
+      get() { return val; },
+      set(v) {
+        const next = v === undefined || v === null ? undefined : String(v);
+        const prev = val;
+        val = next;
+        if (prev === undefined && next === undefined) return;
+        pushRecord({
+          type: 'attributes',
+          target: node,
+          targetPath: pathOf(node),
+          attributeName: 'class',
+          oldValue: prev === undefined ? null : prev,
+          addedCount: 0,
+          removedCount: 0,
+        });
+        classAttrStateByNode.set(node, next === undefined ? { present: false, value: '' } : { present: true, value: next });
+      },
+    });
+  }
+
   function ensureNodeObserved(node) {
     if (!node) return;
     wrapAttrs(node);
@@ -254,6 +290,7 @@ export function createPureMutationObserver(ctx) {
     wrapChildren(node);
     wrapId(node);
     wrapText(node);
+    wrapClassAttr(node);
     const kids = Array.isArray(node._children) ? node._children : [];
     for (const c of kids) ensureNodeObserved(c);
   }
@@ -297,11 +334,22 @@ export function createPureMutationObserver(ctx) {
     if (depth === 0) {
       const toks = node._classes ? Array.from(node._classes) : [];
       const prevState = readClassAttrState(node);
-      batchMetaByNode.set(node, { oldTokens: toks, oldVal: prevState.present ? prevState.value : null, prevPresent: prevState.present, startIdx: state.queue.length });
+      batchMetaByNode.set(node, {
+        oldTokens: toks,
+        oldVal: prevState.present ? prevState.value : null,
+        oldPresent: prevState.present,
+        startIdx: state.queue.length,
+        hint: hint || null,
+        failed: false,
+      });
     }
     batchDepthByNode.set(node, depth + 1);
+    let threw = false;
     try {
       return fn();
+    } catch (err) {
+      threw = true;
+      throw err;
     } finally {
       const nextDepth = (batchDepthByNode.get(node) || 1) - 1;
       batchDepthByNode.set(node, nextDepth);
@@ -317,15 +365,46 @@ export function createPureMutationObserver(ctx) {
         const afterToks = node._classes ? Array.from(node._classes) : [];
         const afterJoined = afterToks.join(' ');
         const tokensChanged = meta.oldTokens.length !== afterToks.length || meta.oldTokens.some((t, idx) => t !== afterToks[idx]);
-        if (hint && hint.type === 'set') {
-          classAttrStateByNode.set(node, { present: true, value: String(hint.value == null ? '' : hint.value) });
-        } else if (hint && hint.type === 'remove') {
-          classAttrStateByNode.set(node, { present: false, value: '' });
-        } else if (tokensChanged) {
-          classAttrStateByNode.set(node, { present: true, value: afterJoined });
+        const h = meta.hint;
+        const hintFailed = meta.failed || threw || !!(h && h.failed);
+        let emitRecord = false;
+        if (!hintFailed) {
+          if (h && h.type === 'set') {
+            // Chrome setAttribute('class', v) always queues an attributes record (oldValue is
+            // the previous raw attribute string, or absent); token set may be unchanged.
+            emitRecord = true;
+            classAttrStateByNode.set(node, { present: true, value: String(h.value == null ? '' : h.value) });
+          } else if (h && h.type === 'remove') {
+            // Chrome removeAttribute('class') queues a record only when the attribute existed.
+            if (meta.oldPresent || tokensChanged) emitRecord = true;
+            classAttrStateByNode.delete(node);
+          } else if (h && h.type === 'classList') {
+            if (h.updateSteps) {
+              // DOMTokenList update steps set the class attribute from the ordered token
+              // serializer even when the token set/order is unchanged — provided the element
+              // has the attribute or the token set is non-empty (spec early-return otherwise).
+              if (meta.oldPresent || afterToks.length > 0) {
+                emitRecord = true;
+                classAttrStateByNode.set(node, { present: true, value: afterJoined });
+              }
+            } else if (tokensChanged) {
+              emitRecord = true;
+              classAttrStateByNode.set(node, { present: true, value: afterJoined });
+            }
+          } else if (tokensChanged) {
+            classAttrStateByNode.set(node, { present: true, value: afterJoined });
+            emitRecord = true;
+          }
         }
-        if (tokensChanged && isObserved(node)) {
-          state.queue.push({ type: 'attributes', target: node, attributeName: 'class', oldValue: meta.oldVal });
+        if (emitRecord && isObserved(node)) {
+          state.queue.push({
+            type: 'attributes',
+            target: node,
+            attributeName: 'class',
+            oldValue: meta.oldPresent ? meta.oldVal : null,
+            addedCount: 0,
+            removedCount: 0,
+          });
         }
         batchMetaByNode.delete(node);
       }
