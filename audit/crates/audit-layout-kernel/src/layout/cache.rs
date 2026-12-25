@@ -1,7 +1,6 @@
 // Adapted from typora layout-kernel c8b2f04 (PolyForm Noncommercial 1.0.0)
 use crate::audit_abi::{FxHashMap, FxHashSet};
 use super::*;
-use std::collections::{HashMap, HashSet};
 
 /// WasmBody10：LayoutCache 分配复用与 cache_store/lookup 瘦身（独立编译期回退开关）。
 /// 默认 true：复用跨帧 scratch/快照缓冲、扁平化行存储、cache_lookup 单次查表命中与命中早退。
@@ -267,7 +266,7 @@ pub struct LayoutCache {
 }
 
 impl LayoutCache {
-    pub fn new(dirty: FxHashSet<usize>, entries: FxHashMap<usize, Vec<CachedSubtree>>) -> Self {
+    pub(crate) fn new(dirty: FxHashSet<usize>, entries: FxHashMap<usize, Vec<CachedSubtree>>) -> Self {
         Self::new_with_scratch(dirty, entries, CacheScratch::default())
     }
 

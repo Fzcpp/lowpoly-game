@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285: Fx hasher for internal integer maps, 584,617 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2: Fx hasher for internal maps, 584,723 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -150,10 +150,18 @@ test('⑥ own kernel wasm provenance (M267 + M285: Fx hasher for internal intege
   // strip (opt-level=s/z, panic=abort, serde-derive removal measured
   // byte-identical or cold/warm-worse and rejected). Artifact 590,910 ->
   // 584,617 B; touched Liftoff codesize 662,480 -> 645,952 B (241-node FULL).
-  assert.equal(bytes.byteLength, 584617, `audit_layout_kernel.wasm size expected 584617, got ${bytes.byteLength}`);
-  assert.ok(bytes.byteLength <= 584617, `wasm size budget 584617 exceeded: ${bytes.byteLength}`);
+  // M285-r2 (review P2 fixes, comment/visibility only): removed unused
+  // HashMap/HashSet import in layout/cache.rs, narrowed LayoutCache::new to
+  // pub(crate) (kills private_interfaces; all callers in-crate), and rewrote
+  // the FxHasher safety comment. Two fresh builds byte-identical; codegen
+  // shifted 526 -> 525 functions (dead pub constructor now DCE-eligible in
+  // cdylib; remaining bodies same-size, call indices renumbered), artifact
+  // 584,617 -> 584,723 B, exports 23 / imports 0 unchanged. Behavior proven
+  // by cargo test + targeted node suite below (see commit message).
+  assert.equal(bytes.byteLength, 584723, `audit_layout_kernel.wasm size expected 584723, got ${bytes.byteLength}`);
+  assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, 'a0ba67150484d2ec944b942e088a3b8b4353341aa0c87c70b28b86b6e156ce4c', 'wasm sha256 matches M285 artifact');
+  assert.equal(sha, 'cb12530099ae8b63e9c31f55a3b6228a6b0e35966df87aef7bf972f8efcef53f', 'wasm sha256 matches M285-r2 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 
