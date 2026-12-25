@@ -393,6 +393,57 @@ test('adversarial R1 P2-3: buildHandHtml rejects negative/NaN selectedIndex inst
   assert.doesNotThrow(() => pipeline.buildHandHtml({}));
 });
 
+test('adversarial R2 P2: gate5 irVsOld impact follows actual aligned-arm evidence, not a hardcoded claim', async () => {
+  const pgFile = (summary) => JSON.stringify({ perDpr: {}, summary, environment: {} });
+
+  // Aligned arm itself fails: its own knownUnmet row must not claim it reaches delta>4=0.
+  const alignedFailing = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/pixel-gates/pixel-gates-results.json': pgFile({
+      dpr1: { 'irAlignedTemplate.irVsOld': { pass: false, deltaGt4: 7, maxDelta: 99, diffPixels: 3 } },
+    }),
+  });
+  const afItems = alignedFailing.res.results.gates.gate5.knownUnmet
+    .filter((item) => item.item.includes('irAlignedTemplate.irVsOld'));
+  assert.equal(afItems.length, 1);
+  assert.equal(afItems[0].impact.includes('达到内部 delta>4=0 / maxDelta=0'), false,
+    'impact must not claim the failing aligned arm reaches delta>4=0');
+  assert.match(afItems[0].impact, /delta>4=7/, 'impact must name the actual aligned delta');
+  assert.equal(alignedFailing.md.includes('达到内部 delta>4=0 / maxDelta=0'), false,
+    'MD gate5 table must not carry the hardcoded claim when the aligned arm fails');
+
+  // Only the original arm fails while the aligned arm truly passes: impact may cite the real values.
+  const originalFailing = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/pixel-gates/pixel-gates-results.json': pgFile({
+      dpr1: {
+        'irOriginal.irVsOld': { pass: false, deltaGt4: 24331, maxDelta: 215, diffPixels: 29685 },
+        'irAlignedTemplate.irVsOld': { pass: true, deltaGt4: 0, maxDelta: 0, diffPixels: 0 },
+      },
+    }),
+  });
+  const ofItems = originalFailing.res.results.gates.gate5.knownUnmet
+    .filter((item) => item.item.includes('irOriginal.irVsOld') && item.item.includes('dpr1'));
+  assert.equal(ofItems.length, 1);
+  assert.match(ofItems[0].impact, /delta>4=0 \/ maxDelta=0/,
+    'passing aligned arm values may be cited from evidence');
+  assert.match(ofItems[0].impact, /dpr1/, 'impact must name the DPR bucket the aligned values come from');
+
+  // Aligned arm absent from evidence: impact must say unmeasured, never invent a pass.
+  const alignedMissing = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/pixel-gates/pixel-gates-results.json': pgFile({
+      dpr2: { 'irOriginal.irVsOld': { pass: false, deltaGt4: 9, maxDelta: 42, diffPixels: 10 } },
+    }),
+  });
+  const amItems = alignedMissing.res.results.gates.gate5.knownUnmet
+    .filter((item) => item.item.includes('irOriginal.irVsOld') && item.item.includes('dpr2'));
+  assert.equal(amItems.length, 1);
+  assert.equal(amItems[0].impact.includes('达到内部 delta>4=0 / maxDelta=0'), false,
+    'absent aligned evidence must not be reported as a measured pass');
+  assert.match(amItems[0].impact, /未测|无数据|缺失/, 'impact must honestly mark the aligned arm as unmeasured');
+});
+
 test('adversarial R1 P2-4: malformed null nodes/keys never become fake string ids', () => {
   const boxes = extractOwnBoxesMap({
     boxesSoA: { nodeKeys: [null, 'k2'], x: [1, 2], y: [3, 4], w: [5, 6], h: [7, 8] },

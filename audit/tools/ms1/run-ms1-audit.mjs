@@ -594,6 +594,16 @@ function collectGate5(auditDir, gate2, gate3) {
 
   const pgForGate5 = readJsonSafe(path.join(auditDir, 'reports', 'pixel-gates', 'pixel-gates-results.json'));
   if (pgForGate5.present && pgForGate5.data && pgForGate5.data.summary) {
+    // Impact tail derives from the irAlignedTemplate entries actually present in the
+    // evidence (per DPR bucket); a bucket without that arm is reported as unmeasured,
+    // never upgraded to the hardcoded delta>4=0 / maxDelta=0 claim.
+    const alignedImpactParts = Object.keys(pgForGate5.data.summary).map((key) => {
+      const bucket = pgForGate5.data.summary[key];
+      const aligned = bucket ? bucket['irAlignedTemplate.irVsOld'] : null;
+      if (!aligned) return key + ' 未测（证据无 irAlignedTemplate.irVsOld）';
+      return key + ' delta>4=' + aligned.deltaGt4 + ' / maxDelta=' + aligned.maxDelta + ' / pass=' + aligned.pass;
+    });
+    const alignedImpact = alignedImpactParts.length > 0 ? alignedImpactParts.join('；') : '无数据';
     for (const dprKey of Object.keys(pgForGate5.data.summary)) {
       const dprSummary = pgForGate5.data.summary[dprKey] || {};
       for (const arm of ['irOriginal', 'irAlignedTemplate']) {
@@ -603,7 +613,7 @@ function collectGate5(auditDir, gate2, gate3) {
             item: 'pixel-gates ' + dprKey + ' ' + arm + '.irVsOld 未通过内部停稳门（delta>4 / maxDelta 超标）',
             evidenceFile: 'reports/pixel-gates/pixel-gates-results.json',
             actual: { dpr: dprKey, arm, deltaGt4: entry.deltaGt4, maxDelta: entry.maxDelta, diffPixels: entry.diffPixels, pass: entry.pass },
-            impact: '存在未过内部停稳门的对比臂；对齐模板臂 irAlignedTemplate 在 DPR1/DPR2 达到内部 delta>4=0 / maxDelta=0',
+            impact: '存在未过内部停稳门的对比臂；对齐模板臂 irAlignedTemplate 实测：' + alignedImpact,
           });
         }
       }
