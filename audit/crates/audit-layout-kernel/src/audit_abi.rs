@@ -1263,6 +1263,13 @@ fn register_styles(session: &mut SessionTree, style_bytes: &[u8]) -> Result<(), 
         return Err(AUDIT_STATUS_PROTOCOL_ERROR);
     }
     let count = read_u32le_at(style_bytes, 0) as usize;
+    // Pre-size so a fresh FULL session does not grow the style maps while
+    // inserting (M267 cold-first-call: HashMap growth on first touch).
+    let incoming = count.saturating_sub(session.style_ids.len());
+    if incoming > 0 {
+        session.style_ids.reserve(incoming);
+        session.styles.reserve(incoming);
+    }
     let mut pos = 4usize;
     for _ in 0..count {
         if pos.checked_add(8).map_or(true, |end| end > style_bytes.len()) {
@@ -1666,6 +1673,15 @@ fn build_full_session(
     session.subtree_cache.clear();
     session.last_viewport = None;
     let count = node_count as usize;
+    // Pre-size per-FULL containers (M267): a fresh session would otherwise
+    // grow id/text maps and slot vectors repeatedly during build. Every
+    // node allocates exactly one text ref in FULL, so text maps size to count.
+    session.slots.reserve(count);
+    session.id_to_slot.reserve(count);
+    session.texts.reserve(count);
+    session.text_refs.reserve(count);
+    session.text_ref_counts.reserve(count);
+    session.live_slots.reserve(count);
 
     for i in 0..count {
         let rec = RecordView { buf: input_bytes, base: i * AUDIT_NODE_STRIDE as usize, aux: aux_bytes };
@@ -1700,7 +1716,7 @@ fn build_full_session(
         session.id_to_slot.insert(node_id, slot);
     }
 
-    let mut children_map: HashMap<usize, Vec<(usize, u32)>> = HashMap::new();
+    let mut children_map: HashMap<usize, Vec<(usize, u32)>> = HashMap::with_capacity(count);
     let mut roots_local: Vec<usize> = Vec::new();
     for i in 0..count {
         let base = i * AUDIT_NODE_STRIDE as usize;
