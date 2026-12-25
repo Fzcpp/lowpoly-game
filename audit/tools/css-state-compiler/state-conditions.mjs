@@ -71,17 +71,21 @@ export class NeedsStructuralContextError extends Error {
 function readAttr(attrs, name) {
   if (!attrs) return undefined;
   if (typeof attrs.get === 'function' && typeof attrs.has === 'function') {
-    if (!attrs.has(name)) {
-      const lower = String(name).toLowerCase();
-      if (lower !== name && attrs.has(lower)) return attrs.get(lower);
-      return undefined;
+    if (attrs.has(name)) return attrs.get(name);
+    const lower = String(name).toLowerCase();
+    if (lower !== name && attrs.has(lower)) return attrs.get(lower);
+    for (const key of attrs.keys()) {
+      if (typeof key === 'string' && key.toLowerCase() === lower) return attrs.get(key);
     }
-    return attrs.get(name);
+    return undefined;
   }
   if (typeof attrs === 'object') {
     if (Object.prototype.hasOwnProperty.call(attrs, name)) return attrs[name];
     const lower = String(name).toLowerCase();
     if (lower !== name && Object.prototype.hasOwnProperty.call(attrs, lower)) return attrs[lower];
+    for (const key of Object.keys(attrs)) {
+      if (key.toLowerCase() === lower) return attrs[key];
+    }
     return undefined;
   }
   return undefined;
@@ -238,17 +242,20 @@ function evalStructuralPseudo(name, arg, structural, nthCache) {
 }
 
 function compileAttrCheck(attr) {
-  return {
+  const check = {
     name: attr.name,
     op: attr.op || null,
     value: attr.value,
-    caseInsensitive: Boolean(attr.caseInsensitive),
     label: attr.op ? `[${attr.name}${attr.op}${attr.value}]` : `[${attr.name}]`,
   };
+  Object.defineProperty(check, 'caseInsensitive', { value: Boolean(attr.caseInsensitive), enumerable: true, writable: false });
+  return check;
 }
 
 function evalPseudoFlag(name, ps) {
-  if (!ps || typeof ps !== 'object') return NO;
+  if (!ps || typeof ps !== 'object') {
+    return name === 'enabled' ? YES : NO;
+  }
   if (name === 'enabled') return ps.disabled === true || ps.disabled === 1 ? NO : YES;
   if (name === 'disabled') return ps.disabled === true || ps.disabled === 1 ? YES : NO;
   return ps[name] === true || ps[name] === 1 ? YES : NO;
@@ -436,24 +443,26 @@ function compileCompound(comp, ctx) {
     for (const r of term.l2Reasons || []) if (!l2Reasons.includes(r)) l2Reasons.push(r);
   }
 
-  const selfMask = {
+  const maskRequiredClasses = Object.freeze(uniqueStrings(requiredClasses));
+  const maskForbiddenClasses = Object.freeze(uniqueStrings(forbiddenClasses));
+  const selfMask = Object.freeze({
     tag: comp.tag && comp.tag !== '*' ? String(comp.tag).toLowerCase() : null,
     id: comp.id || null,
-    requiredClasses: uniqueStrings(requiredClasses),
-    forbiddenClasses: uniqueStrings(forbiddenClasses),
+    requiredClasses: maskRequiredClasses,
+    forbiddenClasses: maskForbiddenClasses,
     hasAttributeChecks: attrChecks.length > 0,
     hasPseudoStateChecks: pseudoKeys.length > 0,
-  };
+  });
 
   return {
     tag: selfMask.tag,
     id: selfMask.id,
     classes: comp.classes.slice(),
     selfMask,
-    requiredClasses: selfMask.requiredClasses,
-    forbiddenClasses: selfMask.forbiddenClasses,
+    requiredClasses: maskRequiredClasses.slice(),
+    forbiddenClasses: maskForbiddenClasses.slice(),
     attrChecks,
-    pseudoRequirements,
+    pseudoRequirements: Object.freeze({ ...pseudoRequirements }),
     pseudoKeys,
     terms,
     requiresStructural,
@@ -1088,10 +1097,10 @@ function createBranchCondition(chain, branchText, ctx) {
     targetPseudo,
     pseudoElements,
     selfMask: subject.selfMask,
-    requiredClasses: subject.requiredClasses,
-    forbiddenClasses: subject.forbiddenClasses,
-    attrChecks: subject.attrChecks,
-    pseudoRequirements: subject.pseudoRequirements,
+    requiredClasses: subject.requiredClasses.slice(),
+    forbiddenClasses: subject.forbiddenClasses.slice(),
+    attrChecks: subject.attrChecks.map((c) => Object.freeze({ ...c })),
+    pseudoRequirements: Object.freeze({ ...subject.pseudoRequirements }),
     ancestorPseudoRequirements,
     ancestorRequirements,
     siblingRequirements,
@@ -1194,11 +1203,50 @@ function branchContainsPseudoClassOutsideL1(chain) {
 }
 
 export function compileSelectorList(cssSelectorText, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
   const text = String(cssSelectorText == null ? '' : cssSelectorText).replace(/\r\n?/g, '\n');
-  const branchesText = splitSelectorListText(text);
   const ctx = {
-    allowComplexInnerNot: options.allowComplexInnerNot !== false,
+    allowComplexInnerNot: opts.allowComplexInnerNot !== false,
   };
+  let branchesText;
+  try {
+    branchesText = splitSelectorListText(text);
+  } catch (err) {
+    if (opts.strict) throw err;
+    if (opts.collectErrors) {
+      const conditions = [];
+      const unsupported = [toStructuredUnsupported(err, text)];
+      return {
+        selectorText: text,
+        conditions,
+        pseudoElements: [],
+        pseudoElementTargets: [],
+        unsupported,
+        evaluate() { return false; },
+        evaluateDetailed() {
+          return {
+            matched: false,
+            uncertain: true,
+            targetPseudo: null,
+            pseudoElements: [],
+            reasons: [`unsupported:${unsupported[0].feature}`],
+            branchResults: [],
+          };
+        },
+        evaluateState() { return this.evaluateDetailed(); },
+        toJSON() {
+          return {
+            selectorText: text,
+            targetPseudo: null,
+            pseudoElements: [],
+            conditions: [],
+            unsupported: unsupported.map((u) => ({ selector: u.selector, reason: u.reason, feature: u.feature })),
+          };
+        },
+      };
+    }
+    throw err;
+  }
   const conditions = [];
   const unsupported = [];
   const pseudoElements = [];
@@ -1210,12 +1258,12 @@ export function compileSelectorList(cssSelectorText, options = {}) {
     try {
       parsed = parseSelector(branchText);
     } catch (err) {
-      if (options.strict) throw err;
+      if (opts.strict) throw err;
       if (err && err.unsupported === true) {
         unsupported.push(toStructuredUnsupported(err, branchText));
         continue;
       }
-      if (options.collectErrors) {
+      if (opts.collectErrors) {
         unsupported.push(toStructuredUnsupported(err, branchText));
         continue;
       }
@@ -1225,7 +1273,7 @@ export function compileSelectorList(cssSelectorText, options = {}) {
     for (const chain of parsed.selectors) {
       try {
         const built = createBranchCondition(chain, branchText, ctx);
-        if (options.strict && branchContainsPseudoClassOutsideL1(chain)) {
+        if (opts.strict && branchContainsPseudoClassOutsideL1(chain)) {
           throw new SelectorUnsupportedError(
             `Selector '${branchText}' uses *-of-type structural pseudo-class which requires extended typeIndex/typeCount context`,
             'structural-pseudo:of-type',
@@ -1241,7 +1289,7 @@ export function compileSelectorList(cssSelectorText, options = {}) {
           }
         }
       } catch (err) {
-        if (options.strict) throw err;
+        if (opts.strict) throw err;
         if (err && err.unsupported === true) {
           unsupported.push(toStructuredUnsupported(err, branchText));
           continue;
@@ -1289,7 +1337,7 @@ export function compileSelectorList(cssSelectorText, options = {}) {
   return {
     selectorText: text,
     conditions,
-    pseudoElements,
+    get pseudoElements() { return pseudoElements.slice(); },
     pseudoElementTargets,
     unsupported,
     evaluate(ctx, evalOptions) {
