@@ -496,7 +496,7 @@ http.createServer((req, res) => {
 
 - **代码位置（实读 CLI 源码 `run-own-kernel-check.mjs`）**：参数解析函数 `parseOwnKernelArgs` 支持：
   `--out <dir|file.json>`、`--baseline-root <dir>`（默认 `process.env.AUDIT_TYPORA_ROOT || ''`）、`--font <ttf/ttc 路径>`、`--seed <整数>`（默认 `20261224`）、`--synthetic`（强制合成 advance 表）、`--pretty`、`--help`。
-- **性质与输出保护**：文件头注释明确 `NODE-ONLY pure Node CLI for M78 mountIR own Rust kernel + FontShaper integration check. Never launches a browser or Playwright.` 直接 `WebAssembly.instantiate` 已提交的 `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm`（当前 **584,723 B**，sha256 `cb12530099ae8b63e9c31f55a3b6228a6b0e35966df87aef7bf972f8efcef53f`，M285-r2 后；590,910 B/`fe139014…a6e` 为 M267-R2 时点值、677,514 B/`f43bf2e2…7c6` 为 M71 合入时点快照）与 `audit_font_shaper.wasm`（105,858 B），只读系统字体（如 `C:/Windows/Fonts/arial.ttf`，可用 `--font`/`--synthetic` 改变来源），有基线路径时加载外部只读 `layout_kernel.wasm` 做 LK2 对拍。
+- **性质与输出保护**：文件头注释明确 `NODE-ONLY pure Node CLI for M78 mountIR own Rust kernel + FontShaper integration check. Never launches a browser or Playwright.` 直接 `WebAssembly.instantiate` 已提交的 `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm`（当前 **584,723 B**，sha256 `cb12530099ae8b63e9c31f55a3b6228a6b0e35966df87aef7bf972f8efcef53f`，M285-r2 后；590,910 B/`fe139014…a6e` 为 M267-R2 时点值、677,514 B/`f43bf2e2…7c6` 为 M71 合入时点快照）与 `audit_font_shaper.wasm`（当前 **120,527 B**），只读系统字体（如 `C:/Windows/Fonts/arial.ttf`，可用 `--font`/`--synthetic` 改变来源），有基线路径时加载外部只读 `layout_kernel.wasm` 做 LK2 对拍。
 - **`--out` 防污染保护**：`resolveOutFile` 会检查目标路径是否在 `audit/reports/` 内——若是则直接抛错 `refusing --out inside committed reports/ directory`；`--out` 传目录（或后缀非 `.json` 的路径）时自动追加文件名 `mountir-own-kernel-summary.json`；不传 `--out` 只打印 JSON 到 stdout。`summary.pass === true` 退出码 0，否则 1。
 - **示例（在 `audit/` 下运行）**：
   ```bash
