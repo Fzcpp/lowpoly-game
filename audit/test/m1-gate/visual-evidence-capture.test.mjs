@@ -16,6 +16,9 @@ import {
   crossArmSignatureMismatch,
   computeVsChromeMetrics,
   computeIrVsOldMetrics,
+  intersectRects,
+  clipVisibleRect,
+  computeVerticalCorrectionPx,
   assembleVisualEvidence,
   buildEnvironmentManifest,
   GOLDEN_KIND_DOM_MIRROR,
@@ -472,6 +475,118 @@ test('capture: computeVsChromeMetrics tight textRect does not mask ring/pill dif
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('capture R1 P2-1: clipVisibleRect intersects tight rects with every clipping ancestor', () => {
+  // Fully below the cardTile scissor (reviewer geometry): no visible overlap.
+  assert.equal(clipVisibleRect([55.09, 754.59, 19.8, 19], [[12, 92, 366, 520], [0, 0, 390, 844]]), null);
+  // Partial overlap shrinks to the visible part.
+  assert.deepEqual(clipVisibleRect([50, 600, 40, 30], [[12, 92, 366, 520]]), [50, 600, 40, 12]);
+  // Fully inside: unchanged.
+  assert.deepEqual(clipVisibleRect([50, 100, 40, 30], [[12, 92, 366, 520], [0, 0, 390, 844]]), [50, 100, 40, 30]);
+  // No clips / empty clips: unchanged; invalid rects rejected.
+  assert.deepEqual(clipVisibleRect([50, 100, 40, 30], []), [50, 100, 40, 30]);
+  assert.deepEqual(clipVisibleRect([50, 100, 40, 30], undefined), [50, 100, 40, 30]);
+  assert.equal(clipVisibleRect([50, 100, 0, 30], []), null);
+  assert.equal(clipVisibleRect([50, 100, 40, NaN], []), null);
+  assert.equal(clipVisibleRect(null, []), null);
+  assert.deepEqual(intersectRects([0, 0, 10, 10], [5, 5, 10, 10]), [5, 5, 5, 5]);
+  assert.equal(intersectRects([0, 0, 10, 10], [10, 0, 10, 10]), null, 'touching edges have no visible area');
+  assert.equal(intersectRects([0, 0, 10, 10], null), null);
+});
+
+test('capture R1 P2-1: fully clipped textBox is skipped from ink/inkMass/paint and disclosed', async (t) => {
+  const deps = await loadTestDeps();
+  if (!deps) { t.skip('pngjs/pixelmatch unavailable in this env (clean clone without typora-wt-audit); browser run covers the wiring'); return; }
+  const { PNG, pixelmatch } = deps;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm264-test-'));
+  try {
+    const goldenPath = path.join(tmp, 'golden.png');
+    const candPath = path.join(tmp, 'cand.png');
+    // Visible text block + a bright "elixir bar" band below the scissor line.
+    // The clipped box rect sits on that bar, so pre-R1 it measured the bar as
+    // fake text ink; post-R1 it must be skipped entirely.
+    const draw = (x, y) => {
+      if (x >= 20 && x < 120 && y >= 20 && y < 40) return [240, 240, 240];
+      if (y >= 200 && y < 220) return [240, 240, 240];
+      return [13, 21, 38];
+    };
+    fs.writeFileSync(goldenPath, PNG.sync.write(makePng(PNG, 390, 844, null, draw)));
+    fs.writeFileSync(candPath, PNG.sync.write(makePng(PNG, 390, 844, null, draw)));
+    const domEvidence = {
+      textBoxes: [
+        {
+          id: 'hud:timerText:text', x: 20, y: 20, width: 100, height: 20,
+          text: '1:45', fontSizeCss: 24, baselineCss: 36, textWidthCss: 100,
+          textRect: [20, 20, 100, 20], clipRects: [[0, 0, 390, 844]],
+        },
+        {
+          id: 'card-12:levelText:text', x: 50, y: 200, width: 20, height: 20,
+          text: '12', fontSizeCss: 16, baselineCss: 215, textWidthCss: 20,
+          textRect: [50, 200, 20, 20], clipRects: [[12, 92, 366, 100], [0, 0, 390, 844]],
+        },
+      ],
+    };
+    const res = computeVsChromeMetrics({ PNG, pixelmatch, candidatePath: candPath, goldenPath, domEvidence, dpr: 1 });
+    assert.equal(res.clippedTextBoxCount, 1);
+    assert.equal(res.clippedTextBoxes[0].id, 'card-12:levelText:text');
+    assert.match(res.clippedTextBoxes[0].reason, /fully-clipped/);
+    assert.equal(res.textRectsCount, 1, 'clipped box must not enter paint/blob masking');
+    assert.ok(!res.inkMassRows.some((r) => r.path === 'card-12:levelText:text'), 'clipped box must not enter inkMass bands');
+    assert.ok(res.inkMassRows.some((r) => r.path === 'hud:timerText:text'), 'visible box must still be measured');
+    assert.ok(!res.inkSamples.some((s) => s.path === 'card-12:levelText:text'), 'clipped box must not enter ink shift');
+    // Partially visible box: shrunk to the visible part, not skipped.
+    const partial = computeVsChromeMetrics({
+      PNG, pixelmatch, candidatePath: candPath, goldenPath, dpr: 1,
+      domEvidence: {
+        textBoxes: [{
+          id: 'card-0:levelText:text', x: 50, y: 180, width: 40, height: 30,
+          text: '10', fontSizeCss: 16, baselineCss: 195, textWidthCss: 40,
+          textRect: [50, 180, 40, 30], clipRects: [[12, 92, 366, 100]],
+        }],
+      },
+    });
+    assert.equal(partial.clippedTextBoxCount, 0);
+    assert.equal(partial.textRectsCount, 1);
+    assert.ok(partial.inkMassRows.some((r) => r.path === 'card-0:levelText:text'), 'partially visible box stays measurable');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('capture R1 P2-3: vertical correction is stage-space (independent of stage viewport offset)', () => {
+  // target = startY + offset*scale; current = spanTop(stage) + fontAscent.
+  assert.equal(
+    computeVerticalCorrectionPx({ startY: 15, atlasBaselineOffset: 26.4, scale: 1, spanTopCss: 35, fontAscentCss: 8.4 }),
+    -2,
+  );
+  // Same geometry with the stage shifted down 40px in the viewport: spanTop
+  // in stage space is unchanged, so the correction must be identical. The
+  // pre-R1 formula subtracted base.top from the target only, so a non-zero
+  // base.top silently shifted dy by -base.top.
+  assert.equal(
+    computeVerticalCorrectionPx({ startY: 15, atlasBaselineOffset: 26.4, scale: 1, spanTopCss: 35, fontAscentCss: 8.4 }),
+    Math.round(((15 + 26.4) - (35 + 8.4)) * 100) / 100,
+  );
+  // Scaled atlas (fontSize 16 -> scale 2/3): target shrinks with the quad.
+  assert.equal(
+    computeVerticalCorrectionPx({ startY: 100, atlasBaselineOffset: 26.4, scale: 16 / 24, spanTopCss: 112, fontAscentCss: 12 }),
+    Math.round((100 + 26.4 * (16 / 24) - 124) * 100) / 100,
+  );
+  assert.throws(
+    () => computeVerticalCorrectionPx({ startY: NaN, atlasBaselineOffset: 26.4, scale: 1, spanTopCss: 35, fontAscentCss: 8.4 }),
+    /finite/,
+  );
+  // The three R1 source fixes must be present (anti-regression on stale text):
+  // no viewport-mixed targetBaseline, no actualBoundingBoxAscent baseline
+  // comments, and the clipped-attribution wording replaced.
+  const src = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'm1', 'visual-evidence-capture.mjs'), 'utf8').replace(/\r\n?/g, '\n');
+  assert.ok(!src.includes('atlasBaselineOffset * scale - base.top'), 'P2-3: targetBaseline must not mix viewport space');
+  assert.ok(!src.includes('(actualBoundingBoxAscent)'), 'P2-2: stale actualBoundingBoxAscent comment must be gone');
+  assert.ok(!src.includes('measured canvas baseline (actualBoundingBoxAscent'), 'P2-2: stale header comment must be gone');
+  assert.ok(!src.includes('remaining vsChrome text residuals are engine raster/scale differences'), 'P2-1: false attribution must be gone');
+  assert.ok(src.includes('fontBoundingBoxAscent'), 'P2-2: font ascent口径 must be present');
+  assert.ok(src.includes('clippedTextBoxes'), 'P2-1: clipped disclosure must be present');
 });
 
 // --------------------------------------------------------------- assembly + adapter wiring
