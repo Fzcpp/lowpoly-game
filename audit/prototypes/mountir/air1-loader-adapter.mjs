@@ -28,6 +28,21 @@ function normalizeAir1Bytes(source) {
   throw new TypeError('air1: expected Uint8Array or ArrayBuffer');
 }
 
+const PALETTE = [
+  [0.18, 0.34, 0.66, 1],
+  [0.24, 0.56, 0.84, 1],
+  [0.86, 0.62, 0.24, 1],
+  [0.32, 0.72, 0.52, 1],
+  [0.68, 0.36, 0.78, 1],
+  [0.82, 0.34, 0.38, 1],
+];
+
+const TEXT_TAGS = new Set(['h1', 'h2', 'h3', 'p', 'span', 'i']);
+const TEXT_DARK = [0.1, 0.18, 0.34, 1];
+const TEXT_COLOR_FG = [1, 0.95, 0.72, 1];
+const PROGRESS_TRACK = [0.1, 0.14, 0.24, 1];
+const PROGRESS_FILL = [0.35, 0.86, 0.52, 1];
+
 // Deterministic visual layout for nodes of an M27 template descriptor, driven by explicit
 // style parameters (static M0a-derived AIR1 carries tag skeletons + slot layout, not prebaked CSS boxes).
 // When options.styleParams[nodeIndex] or options.nodeBoxWidth/Height is provided it is used;
@@ -66,31 +81,19 @@ export function decodeAir1WithM27(air1Bytes, adapterOptions = {}) {
     byteLength: s.byteLength,
   }));
 
-  for (let ti = 0; ti < descriptors.length; ti += 1) {
-    const desc = openTemplatePackage(bytes, { templateIndex: ti });
-    const nodes = [];
-    for (let ni = 0; ni < desc.nodeCount; ni += 1) {
-      const base = (desc.firstNodeIndex + ni) * 8;
-      const parentLocalIndex = nodesU32[base];
-      const tag = getString(pool, nodesU32[base + 1]);
-      const staticClasses = getString(pool, nodesU32[base + 2]);
-      const firstSlotLocalIdx = nodesU32[base + 5];
-      const slotLocalCount = nodesU32[base + 6];
-      const flags = nodesU32[base + 7];
-      const explicitBox = adapterOptions.nodeBoxes && adapterOptions.nodeBoxes[ni];
-      const box = explicitBox || defaultBoxForNode(ni, tag, desc.nodeCount, adapterOptions);
-      nodes.push({
-        localIndex: ni,
-        tag,
-        staticClasses,
-        parentLocalIndex: parentLocalIndex === U32_NONE ? null : parentLocalIndex,
-        firstSlotLocalIdx,
-        slotLocalCount,
-        nodeFlags: flags,
-        box,
-      });
+  const selectedIndices = adapterOptions && adapterOptions.templateIndices
+    ? adapterOptions.templateIndices
+    : null;
+  if (selectedIndices) {
+    for (let si = 0; si < selectedIndices.length; si += 1) {
+      const ti = selectedIndices[si];
+      const desc = openTemplatePackage(bytes, { templateIndex: ti });
+      templates.push({ desc, nodes: materializeM27Nodes(desc, nodesU32, pool, adapterOptions) });
     }
-    templates.push({ desc, nodes });
+  } else {
+    for (let ti = 0; ti < descriptors.length; ti += 1) {
+      templates.push({ desc: descriptors[ti], nodes: materializeM27Nodes(descriptors[ti], nodesU32, pool, adapterOptions) });
+    }
   }
 
   return {
@@ -102,6 +105,29 @@ export function decodeAir1WithM27(air1Bytes, adapterOptions = {}) {
     descriptors,
     templates,
   };
+}
+
+function materializeM27Nodes(desc, nodesU32, pool, adapterOptions) {
+  const nodes = new Array(desc.nodeCount);
+  const nodeBoxes = adapterOptions.nodeBoxes;
+  for (let ni = 0; ni < desc.nodeCount; ni += 1) {
+    const base = (desc.firstNodeIndex + ni) * 8;
+    const parentLocalIndex = nodesU32[base];
+    const tag = getString(pool, nodesU32[base + 1]);
+    const staticClasses = getString(pool, nodesU32[base + 2]);
+    const explicitBox = nodeBoxes && nodeBoxes[ni];
+    nodes[ni] = {
+      localIndex: ni,
+      tag,
+      staticClasses,
+      parentLocalIndex: parentLocalIndex === U32_NONE ? null : parentLocalIndex,
+      firstSlotLocalIdx: nodesU32[base + 5],
+      slotLocalCount: nodesU32[base + 6],
+      nodeFlags: nodesU32[base + 7],
+      box: explicitBox || defaultBoxForNode(ni, tag, desc.nodeCount, adapterOptions),
+    };
+  }
+  return nodes;
 }
 
 // Convert M27-decoded template packages into the prototype's compiled template shape while
@@ -116,35 +142,35 @@ export function materializeM27TemplateAsPrototypeCompiled(decodedTemplate, optio
   const declaredOffsets = { f32: new Set([0]), u32: new Set(), u16: new Set([0]) };
   // Reserve rect.x0..3 f32 defaults (they auto-allocate elsewhere) and ensure u32 offset 0 maps to 'content'.
   let usedContent0 = false;
+  let hasContent0Field = false;
+  const progressFieldNames = new Set();
 
-  // Palette deterministic per node index
-  const palette = [
-    [0.18, 0.34, 0.66, 1],
-    [0.24, 0.56, 0.84, 1],
-    [0.86, 0.62, 0.24, 1],
-    [0.32, 0.72, 0.52, 1],
-    [0.68, 0.36, 0.78, 1],
-    [0.82, 0.34, 0.38, 1],
-  ];
-
-  const nodeSlotsFromM27 = nodes.map(() => []);
-  for (const mSlot of desc.slots) {
+  const nodeSlotsFromM27 = new Array(nodes.length);
+  for (let i = 0; i < nodes.length; i += 1) nodeSlotsFromM27[i] = [];
+  for (let si = 0; si < desc.slots.length; si += 1) {
+    const mSlot = desc.slots[si];
     nodeSlotsFromM27[mSlot.ownerNodeLocalIndex].push(mSlot);
   }
 
-  for (const n of nodes) {
-    const mSlots = nodeSlotsFromM27[n.localIndex];
-    const isTextTag = n.tag === 'h1' || n.tag === 'h2' || n.tag === 'h3' || n.tag === 'p' || n.tag === 'span' || n.tag === 'i';
-    const hasTextSlot = mSlots.some((s) => s.type === 'text');
-    const hasProgress = mSlots.some((s) => s.type === 'progress');
-    const kind = hasProgress ? 'progress' : (hasTextSlot && (isTextTag || options.renderTextNodes !== false) ? 'text' : (n.tag === 'img' ? 'rect' : 'rect'));
+  for (let ni = 0; ni < nodes.length; ni += 1) {
+    const n = nodes[ni];
+    const mSlots = nodeSlotsFromM27[ni];
+    const isTextTag = TEXT_TAGS.has(n.tag);
+    let hasTextSlot = false;
+    let hasProgress = false;
+    let textSlotInfo = null;
+    for (let si = 0; si < mSlots.length; si += 1) {
+      if (mSlots[si].type === 'text') { hasTextSlot = true; if (!textSlotInfo) textSlotInfo = mSlots[si]; }
+      else if (mSlots[si].type === 'progress') hasProgress = true;
+    }
+    const kind = hasProgress ? 'progress' : (hasTextSlot && (isTextTag || options.renderTextNodes !== false) ? 'text' : 'rect');
 
     const nodeDef = {
       id: `n${n.localIndex}_${n.staticClasses || n.tag || 'node'}`,
       kind: 'rect',
       box: n.box.slice(),
       radii: 6,
-      color: palette[n.localIndex % palette.length],
+      color: PALETTE[n.localIndex % PALETTE.length],
       opacity: 1,
       visible: true,
       initialProgress: 0.5,
@@ -166,13 +192,12 @@ export function materializeM27TemplateAsPrototypeCompiled(decodedTemplate, optio
         kind: 'rect',
         box: n.box.slice(),
         radii: 5,
-        color: [0.1, 0.18, 0.34, 1],
+        color: TEXT_DARK,
         opacity: 1,
         visible: true,
         group: `m27node-${n.localIndex}`,
         slots: [],
       });
-      const textSlotInfo = mSlots.find((s) => s.type === 'text');
       const maxChars = options.maxChars || 4;
       const fontSize = options.fontSize || 18;
       nodeDef.kind = 'text';
@@ -181,32 +206,26 @@ export function materializeM27TemplateAsPrototypeCompiled(decodedTemplate, optio
       nodeDef.charAdvance = options.charAdvance || 14;
       nodeDef.maxChars = maxChars;
       nodeDef.align = 'center';
-      nodeDef.textColor = [1, 0.95, 0.72, 1];
+      nodeDef.textColor = TEXT_COLOR_FG;
     } else if (kind === 'progress') {
-      nodeDef.trackColor = [0.1, 0.14, 0.24, 1];
-      nodeDef.fillColor = [0.35, 0.86, 0.52, 1];
-      nodeDef.progress = mSlots.find((s) => s.type === 'progress') && mSlots.find((s) => s.type === 'progress').min !== null ? 0.5 : 0.5;
+      nodeDef.trackColor = PROGRESS_TRACK;
+      nodeDef.fillColor = PROGRESS_FILL;
+      nodeDef.progress = 0.5;
     }
 
     nodeDef.kind = kind;
     prototypeNodes.push(nodeDef);
-    const protoNodeIndex = prototypeNodes.length - 1;
-    nodeSlotsFromM27[n.localIndex] = { nodeDefIndex: protoNodeIndex, mSlots };
-  }
+    const nodeDefIndex = prototypeNodes.length - 1;
 
-  // Now wire M27 slots to the prototype node indices & InstanceStore fields at exact M27 byteOffsets.
-  for (let i = 0; i < nodeSlotsFromM27.length; i += 1) {
-    const entry = nodeSlotsFromM27[i];
-    if (!entry || Array.isArray(entry)) continue;
-    const { nodeDefIndex, mSlots } = entry;
-    const nodeDef = prototypeNodes[nodeDefIndex];
-    for (const mSlot of mSlots) {
+    // Wire M27 slots to this node and InstanceStore fields at exact M27 byteOffsets.
+    for (let si = 0; si < mSlots.length; si += 1) {
+      const mSlot = mSlots[si];
       if (mSlot.type === 'text') {
         // Bind contentFieldName to a u32 field at EXACT M27 byteOffset.
         let contentFieldName;
         if (mSlot.byteOffset === 0) {
           contentFieldName = 'content';
-          if (!fields.some((f) => f.name === 'content')) fields.push({ name: 'content', type: 'u32', byteOffset: 0, default: 0 });
+          if (!hasContent0Field) { fields.push({ name: 'content', type: 'u32', byteOffset: 0, default: 0 }); hasContent0Field = true; }
           declaredOffsets.u32.add(0);
           usedContent0 = true;
         } else {
@@ -230,9 +249,11 @@ export function materializeM27TemplateAsPrototypeCompiled(decodedTemplate, optio
         prototypeSlots.push({ ...sDef, nodeId: nodeDef.id, nodeIndex: nodeDefIndex, targetByteOffset: mSlot.byteOffset, m27Type: mSlot.type, m27TargetType: mSlot.targetType });
       } else if (mSlot.type === 'progress') {
         let fieldName = `m27_f32_${mSlot.byteOffset}`;
-        if (mSlot.byteOffset === 0) fieldName = `m27_progress_off0_${i}`;
-        const existing = fields.find((f) => f.name === fieldName);
-        if (!existing) fields.push({ name: fieldName, type: 'f32', byteOffset: mSlot.byteOffset, default: nodeDef.progress });
+        if (mSlot.byteOffset === 0) fieldName = `m27_progress_off0_${ni}`;
+        if (!progressFieldNames.has(fieldName)) {
+          progressFieldNames.add(fieldName);
+          fields.push({ name: fieldName, type: 'f32', byteOffset: mSlot.byteOffset, default: nodeDef.progress });
+        }
         const sDef = {
           name: mSlot.name,
           type: 'progress',
@@ -321,15 +342,18 @@ export function normalizeAir1Bundle(air1Bytes, options = {}) {
   const decoded = decodeAir1WithM27(air1Bytes, options);
   const templates = {};
   const order = [];
-  const selected = options.templateIndices ? options.templateIndices.map((i) => decoded.templates[i]) : decoded.templates;
-  selected.forEach((td, idx) => {
-    const compiled = materializeM27TemplateAsPrototypeCompiled(td, {
-      ...(options.perTemplate && options.perTemplate[td.desc.templateIndex] ? options.perTemplate[td.desc.templateIndex] : options),
-      name: (options.names && options.names[idx]) || `air1T${td.desc.templateIndex}`,
-    });
+  const selected = decoded.templates;
+  for (let idx = 0; idx < selected.length; idx += 1) {
+    const td = selected[idx];
+    const baseOpts = options.perTemplate && options.perTemplate[td.desc.templateIndex] ? options.perTemplate[td.desc.templateIndex] : options;
+    const name = (options.names && options.names[idx]) || `air1T${td.desc.templateIndex}`;
+    // Avoid spreading options when there is nothing to override besides the name.
+    const compiled = (baseOpts === options && !options.names && !options.perTemplate)
+      ? materializeM27TemplateAsPrototypeCompiled(td, { name })
+      : materializeM27TemplateAsPrototypeCompiled(td, { ...baseOpts, name });
     templates[compiled.name] = compiled;
     order.push(compiled.name);
-  });
+  }
   return {
     format: 'air1-m27-bundle',
     bundleId: options.bundleId || `air1-real-${decoded.byteLength}B`,
@@ -342,7 +366,7 @@ export function normalizeAir1Bundle(air1Bytes, options = {}) {
       formatVersion: decoded.formatVersion,
       schemaHash: decoded.schemaHash,
       sections: decoded.sections,
-      templateCountTotal: decoded.templates.length,
+      templateCountTotal: decoded.descriptors.length,
       mountedTemplateNames: order,
       totalSlotsAcrossPackage: decoded.descriptors.reduce((a, d) => a + d.slotCount, 0),
       loader: 'audit/src/ir-loader openTemplateDescriptors/openTemplatePackage',
