@@ -19,7 +19,12 @@ function isPlainObject(value) {
   return isObject(value) && !Array.isArray(value) && !ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer);
 }
 
-export function styleContentKey(style) {
+export const STRUCTURAL_CHANGE_NAMES = new Set([
+  'tag', 'intrinsic', 'transformContainingBlock', 'transform_containing_block',
+  'colSpan', 'colspan', 'columnSpan', 'rowSpan', 'rowspan', 'firstLine', 'first-line',
+]);
+
+function styleContentKey(style) {
   return JSON.stringify(normalizeStyle(style || {}));
 }
 
@@ -752,7 +757,7 @@ export function createTemplateDescriptorContext(templatePlan, options = {}) {
         const local = options2.defaultLocalIndex || 0;
         textChanges.set(local, String(item.text));
         touchedLocals.add(local);
-      } else if (slotName) {
+      } else if (slotName && !STRUCTURAL_CHANGE_NAMES.has(String(slotName)) && !STRUCTURAL_CHANGE_NAMES.has(normalizeCssPropName(String(slotName)))) {
         unknownSlots.push(String(slotName));
       }
     }
@@ -827,6 +832,7 @@ export function createTemplateDescriptorContext(templatePlan, options = {}) {
         reason: forceNeedsFullReason,
         ops: [],
         rawOps: [],
+        unknownSlots,
         touchedLocals: Array.from(touchedLocals).sort((a, b) => a - b),
         next: {
           nodeStyles: nextStyles,

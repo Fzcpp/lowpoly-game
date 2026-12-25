@@ -216,3 +216,53 @@ test('M145: runPatchedLk2Frame rejects invalid rawStep results instead of return
     (err) => err.code === 'RESULT_DECODE_ERROR',
   );
 });
+
+test('M145 R1 P1-2: forceNeedsFull path honestly rejects unknown slots (kind:tag+color, needsFull+bogus, forceNeedsFull option) without polluting slotValues or sending Full', () => {
+  const { session, state } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  bridge.mount('A', makeCardTemplate());
+  const fullBefore = state.fullCalls.length;
+  assert.throws(
+    () => bridge.applyDelta('A', [{ kind: 'tag', name: 'color', value: 'red' }]),
+    (err) => err.code === 'UNKNOWN_SLOT',
+  );
+  assert.throws(
+    () => bridge.applyDelta('A', [{ needsFull: true, name: 'bogus', value: 'x' }]),
+    (err) => err.code === 'UNKNOWN_SLOT',
+  );
+  assert.throws(
+    () => bridge.buildDeltaOps('A', [{ name: 'color', value: 'red' }], { forceNeedsFull: true }),
+    (err) => err.code === 'UNKNOWN_SLOT',
+  );
+  // Mixed batch: valid slot + unknown slot on the forceFull path is rejected atomically.
+  assert.throws(
+    () => bridge.applyDelta('A', [{ name: 'leftWidth', value: '150px' }, { kind: 'tag', name: 'color', value: 'red' }]),
+    (err) => err.code === 'UNKNOWN_SLOT',
+  );
+  const e = bridge.getInstanceState('A');
+  assert.equal(e.slotValues?.color, undefined, 'forceFull path must not pollute slotValues with unknown slots');
+  assert.equal(e.slotValues?.bogus, undefined);
+  assert.equal(e.slotValues?.leftWidth, undefined, 'rejected mixed batch commits nothing');
+  assert.equal(state.fullCalls.length, fullBefore, 'rejected forceFull delta sends no Full');
+  assert.equal(bridge.metrics.kernelDeltaCalls, 0, 'rejected forceFull delta sends no kernel delta');
+  assert.equal(bridge.getRect('A', 1).w, 80, 'rejected mixed batch leaves geometry unchanged');
+  // A subsequent valid delta still works.
+  const ok = bridge.applyDelta('A', [{ name: 'leftWidth', value: '150px' }]);
+  assert.equal(ok.kind, 'delta');
+  assert.equal(bridge.getRect('A', 1).w, 150);
+});
+
+test('M145 R1 P1-2 guard: legitimate structural forceFull ({needsFull:true,name:tag}) still falls back to Full and commits valid slots', () => {
+  const { session, state } = createMockLk2Session();
+  const bridge = createLk2LayoutBridge({ lk2Session: session });
+  bridge.mount('A', makeCardTemplate());
+  const fullBefore = state.fullCalls.length;
+  const r = bridge.applyDelta('A', [{ needsFull: true, reason: 'tag-changed', name: 'tag' }]);
+  assert.equal(r.ok, true);
+  assert.equal(r.kind, 'full');
+  assert.equal(state.fullCalls.length, fullBefore + 1);
+  const r2 = bridge.applyDelta('A', [{ needsFull: true, reason: 'tag-changed', name: 'tag' }, { name: 'leftWidth', value: '170px' }]);
+  assert.equal(r2.kind, 'full');
+  assert.equal(bridge.getRect('A', 1).w, 170, 'valid slot in a legitimate structural Full batch is committed');
+  assert.equal(bridge.getInstanceState('A').slotValues?.leftWidth, '170px');
+});
