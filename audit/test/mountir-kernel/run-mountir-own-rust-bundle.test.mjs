@@ -359,9 +359,11 @@ test('M243 buildMountirMeasurementBundle maps own-rust browser results into audi
   assert.match(bundle.windowDeclaration, /非独占/);
   assert.match(bundle.windowDeclaration, /非正式/);
 
-  // coldMount: max of raw samples/reported peaks, max rowT/wallToSettled/syncMs across DPRs, raw samples preserved.
-  assert.equal(bundle.coldMount.frameMs.max, 6.5);
-  assert.deepEqual(bundle.coldMount.frameMs.samples, [4.25, 0.31, 0.28, 0.33, 6.5, 0.52, 0.47, 0.5]);
+  // coldMount: conservative frameMs.max = max(raw rAF samples/peaks, syncMs 22.4); raw rAF samples preserved separately.
+  assert.equal(bundle.coldMount.frameMs.max, 22.4);
+  assert.equal(bundle.coldMount.frameMs.rawRenderOnlyMax, 6.5);
+  assert.deepEqual(bundle.coldMount.frameMs.rawRenderOnlySamples, [4.25, 0.31, 0.28, 0.33, 6.5, 0.52, 0.47, 0.5]);
+  assert.deepEqual(bundle.coldMount.frameMs.samples, [4.25, 0.31, 0.28, 0.33, 6.5, 0.52, 0.47, 0.5, 22.4, 18.75]);
   assert.equal(bundle.coldMount.rowT, 44.25);
   assert.equal(bundle.coldMount.wallToSettled, 290.25);
   assert.equal(bundle.coldMount.syncMs, 22.4);

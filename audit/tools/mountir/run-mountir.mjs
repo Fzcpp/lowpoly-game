@@ -42,6 +42,12 @@ const RESULT_JSON_PATH = path.join(REPORT_DIR, 'mountir-results.json');
 const REPORT_MD_PATH = path.join(REPORT_DIR, 'MOUNTIR-PROTOTYPE-REPORT.md');
 
 export const MOUNTIR_KERNEL_MODES = Object.freeze(['prototype', 'own-rust']);
+// Remote run budget: browser-lock wait (audit-with-browser-lock) + timed run + kill grace + ssh overhead.
+// The local ssh exec timeout must cover the full wrapper budget so it never kills the ssh channel while the
+// remote wrapper/temp dir is still alive (cleanup would race the local timeout).
+export const REMOTE_BROWSER_LOCK_TIMEOUT_SEC = 900;
+export const REMOTE_RUN_TIMEOUT_SEC = 600;
+export const REMOTE_SSH_EXEC_TIMEOUT_MS = (REMOTE_BROWSER_LOCK_TIMEOUT_SEC + REMOTE_RUN_TIMEOUT_SEC + 120) * 1000;
 export const OWN_KERNEL_WASM_REL = 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm';
 export const FONT_SHAPER_WASM_REL = 'crates/audit-font-shaper/dist/audit_font_shaper.wasm';
 export const MOUNTIR_FONT_ROUTE = '/__mountir-font';
@@ -273,7 +279,11 @@ export function parsePostProcessArgs(argv) {
   if (outIdx < 0) {
     throw new Error('--post-process-only requires --out-dir <dir>');
   }
-  return { rawPath: path.resolve(raw), outDir: path.resolve(requireValue(argv, outIdx, '--out-dir')) };
+  return {
+    rawPath: path.resolve(raw),
+    outDir: path.resolve(requireValue(argv, outIdx, '--out-dir')),
+    allowReportsWrite: argv.includes('--allow-reports-write'),
+  };
 }
 
 function gitCommonDir() {
@@ -1131,14 +1141,14 @@ export function buildRemoteRunScript(remoteDir, options = {}) {
   return [
     'set -euo pipefail',
     `REMOTE_DIR='${remoteDir}'`,
-    'export AUDIT_BROWSER_LOCK_TIMEOUT_SEC=900',
+    `export AUDIT_BROWSER_LOCK_TIMEOUT_SEC=${REMOTE_BROWSER_LOCK_TIMEOUT_SEC}`,
     'export PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright',
     'export NODE_PATH=/opt/audit-runner-tools/node_modules',
     'export AUDIT_MOUNTIR_INSIDE_BROWSER_LOCK=1',
     'export AUDIT_MOUNTIR_EXECUTION_HOST=audit-tencent',
     'mkdir -p "$REMOTE_DIR/out"',
     'cd "$REMOTE_DIR"',
-    `audit-with-browser-lock timeout --kill-after=15s 600s /usr/local/bin/node tools/mountir/run-mountir.mjs --remote-linux --kernel-mode ${kernelMode} --out-dir "$REMOTE_DIR/out" --tools-node-modules /opt/audit-runner-tools/node_modules${extraArgs.length ? ` ${extraArgs.join(' ')}` : ''}`,
+    `audit-with-browser-lock timeout --kill-after=15s ${REMOTE_RUN_TIMEOUT_SEC}s /usr/local/bin/node tools/mountir/run-mountir.mjs --remote-linux --kernel-mode ${kernelMode} --out-dir "$REMOTE_DIR/out" --tools-node-modules /opt/audit-runner-tools/node_modules${extraArgs.length ? ` ${extraArgs.join(' ')}` : ''}`,
   ].join('\n');
 }
 
@@ -1208,7 +1218,7 @@ export function runRemoteMountir(args) {
     browserLock: {
       wrapper: 'audit-with-browser-lock',
       lockFile: '/tmp/audit-remote-browser.lock',
-      envTimeoutSec: 900,
+      envTimeoutSec: REMOTE_BROWSER_LOCK_TIMEOUT_SEC,
       acquired: false,
       released: false,
       stderrTail: [],
@@ -1252,7 +1262,7 @@ export function runRemoteMountir(args) {
     if (upload.exitCode !== 0) throw new Error(`remote tar extract failed (exit=${upload.exitCode}): ${(upload.stderr || '').slice(-2000)}`);
 
     const script = buildRemoteRunScript(remoteDir, { kernelMode: args.kernelMode || 'own-rust', remoteFontPath: args.remoteFontPath || '' });
-    const execRes = runCmd('ssh', ['-o', 'BatchMode=yes', host, 'bash', '-s'], { input: script, encoding: 'utf8', timeoutMs: 720000 });
+    const execRes = runCmd('ssh', ['-o', 'BatchMode=yes', host, 'bash', '-s'], { input: script, encoding: 'utf8', timeoutMs: REMOTE_SSH_EXEC_TIMEOUT_MS });
     info.remoteExitCode = execRes.exitCode;
     const stderrText = execRes.stderr || '';
     const stdoutText = execRes.stdout || '';
@@ -1308,7 +1318,8 @@ export function runRemoteMountir(args) {
 async function main() {
   const postProcess = parsePostProcessArgs(process.argv);
   if (postProcess) {
-    const { rawPath, outDir } = postProcess;
+    const { rawPath, outDir: rawOutDir, allowReportsWrite } = postProcess;
+    const outDir = resolveOutMountirDir(rawOutDir, { allowReportsWrite });
     const results = JSON.parse(fs.readFileSync(rawPath, 'utf8'));
     const md = computePostChecks(results);
     fs.mkdirSync(outDir, { recursive: true });
@@ -1340,7 +1351,7 @@ async function main() {
       '  --remote-linux                     Internal flag: running on the remote Linux host itself',
       '  --tools-node-modules <dir>         Remote Playwright/pngjs node_modules dir (/opt/audit-runner-tools/node_modules)',
       '  --lock-poll-ms <n> --lock-max-wait-ms <n> --chrome <path>',
-      '  --post-process-only <raw.json> --out-dir <dir>  Re-render an existing results JSON + bundle',
+      '  --post-process-only <raw.json> --out-dir <dir>  Re-render an existing results JSON + bundle (refuses reports/ unless --allow-reports-write)',
     ].join('\n'));
     return;
   }

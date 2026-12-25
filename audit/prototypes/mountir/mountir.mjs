@@ -1229,7 +1229,9 @@ export function createMountIRPageApi(options = {}) {
       kernelStepWrappedCallDelta: afterCallDelta,
       returnedValue: ret,
       wasmByteLength: wasmBytes.byteLength,
-      note: 'Synthetic standalone wasm module exporting kernel_step loaded via WebAssembly.instantiate AFTER prototype measurement; prototype L1/cold/scroll windows themselves loaded 0 wasm modules.',
+      note: isOwnRust
+        ? 'Synthetic standalone wasm module exporting kernel_step loaded via WebAssembly.instantiate AFTER measurement windows; this page runs kernelMode=own-rust (own layout kernel wasm is loaded at boot and exports audit_step, not kernel_step), so the kernel_step wrapper counts 0 own-kernel calls; own-kernel activity is evidenced by hudBurst[*].ownKernelEvidence controller counters.'
+        : 'Synthetic standalone wasm module exporting kernel_step loaded via WebAssembly.instantiate AFTER prototype measurement; prototype L1/cold/scroll windows themselves loaded 0 wasm modules.',
     };
   }
 

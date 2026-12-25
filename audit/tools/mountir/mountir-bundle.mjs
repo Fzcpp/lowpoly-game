@@ -204,33 +204,53 @@ export function buildMountirMeasurementBundle(results, options = {}) {
   const allFrameSamples = [...perDpr['1'].cold.samples, ...perDpr['2'].cold.samples];
   const rawPeakMax = Math.max(...allFrameSamples);
   const reportedPeakMax = Math.max(perDpr['1'].cold.peakFrameMsWindow, perDpr['2'].cold.peakFrameMsWindow);
-  const frameMsMax = round6(Math.max(rawPeakMax, reportedPeakMax));
+  // Conservative mapping: rAF frameMs samples cover first-frame submit/render only, not the synchronous
+  // mountIR solve (coldSyncMs). frameMs.max includes syncMs so the M1 cold-mount gate can never pass on a
+  // low render-only peak while the cold synchronous mount is far above 20ms.
+  const rawRenderOnlyMax = round6(Math.max(rawPeakMax, reportedPeakMax));
+  const syncMsMax = round6(Math.max(perDpr['1'].cold.syncMs, perDpr['2'].cold.syncMs));
+  const frameMsMax = round6(Math.max(rawRenderOnlyMax, syncMsMax));
+  const syncMsSamples = [perDpr['1'].cold.syncMs, perDpr['2'].cold.syncMs].map(round6);
 
   const coldPerDpr = {};
   for (const dpr of DPR_KEYS) {
     const c = perDpr[dpr].cold;
+    const renderOnlyMax = Math.max(c.peakFrameMsWindow, ...c.samples);
     coldPerDpr[dpr] = {
-      frameMs: { peak: round6(c.peakFrameMsWindow), maxSample: round6(Math.max(...c.samples)), samples: c.samples.map(round6) },
+      frameMs: {
+        peak: round6(c.peakFrameMsWindow),
+        maxSample: round6(Math.max(...c.samples)),
+        samples: c.samples.map(round6),
+        conservativeMax: round6(Math.max(renderOnlyMax, c.syncMs)),
+      },
       rowT: round6(c.rowT),
       wallToSettled: round6(c.wallToSettled),
       syncMs: round6(c.syncMs),
       mountTiming: c.mountTiming,
     };
   }
+  // The M1 gate reads coldMount.frameMs.max and cross-checks it against samples, so the conservative
+  // cold-mount peak sample set = raw rAF render samples + cold syncMs samples (raw rAF samples stay in
+  // rawRenderOnlySamples). A low render-only rAF peak can therefore never pass the <=20ms cold-mount gate.
   const coldMount = {
     frameMs: {
       max: frameMsMax,
-      samples: allFrameSamples.map(round6),
+      rawRenderOnlyMax,
+      samples: [...allFrameSamples.map(round6), ...syncMsSamples],
+      rawRenderOnlySamples: allFrameSamples.map(round6),
     },
     rowT: round6(Math.max(perDpr['1'].cold.rowT, perDpr['2'].cold.rowT)),
     wallToSettled: round6(Math.max(perDpr['1'].cold.wallToSettled, perDpr['2'].cold.wallToSettled)),
-    syncMs: round6(Math.max(perDpr['1'].cold.syncMs, perDpr['2'].cold.syncMs)),
+    syncMs: syncMsMax,
     perDpr: coldPerDpr,
     definitions: {
-      frameMs: 'peak mountIR frameMs across first-frame submit + rAF window, max of raw samples and reported per-DPR peak; non-exclusive reference window',
+      frameMs: 'conservative cold-mount peak for the M1 cold-mount gate: max(raw mountIR rAF frameMs samples, reported per-DPR peak, cold syncMs max over DPR1/DPR2); samples = raw rAF frameMs samples + cold syncMs samples; rAF-only frameMs excludes the synchronous mountIR solve, so it is never used alone; non-exclusive reference window',
+      rawRenderOnlyMax: 'raw render-only peak across first-frame submit + rAF window (max of raw samples and reported per-DPR peak), kept for transparency; NOT the cold-mount gate value',
+      rawRenderOnlySamples: 'raw mountIR rAF frameMs samples only (first-frame submit + rAF window), excluding cold syncMs; kept for transparency',
+      samples: 'conservative cold-mount frameMs sample set = raw rAF frameMs samples + cold syncMs samples (DPR1, DPR2)',
       rowT: 'tTrigger before mountIR -> performance.now() at end of rAF callback carrying peak frameMs (includes rAF alignment), max over DPR1/DPR2',
       wallToSettled: 'performance.now() - tTrigger at checkpoint after >=4 stable rAF frames with 0 bufferSubData uploads, confirmed by gl.finish() once, max over DPR1/DPR2',
-      syncMs: 'coldSyncMs (mountIR synchronous wall time including first-frame submit), max over DPR1/DPR2',
+      syncMs: 'coldSyncMs (mountIR synchronous wall time including first-frame submit), max over DPR1/DPR2; authoritative cold-mount <=20ms comparison',
     },
   };
 
@@ -381,6 +401,7 @@ export function buildMountirMeasurementBundle(results, options = {}) {
   ];
   const unverified = [
     '[未证实待验] M1 正式窗（windowValid=true / exclusiveWindow=true）未取得：本轮为非独占参考窗，未持 .team/chrome.lock，未走 M1 干净窗协议；本 bundle 不构成正式门报告',
+    `[未证实待验] coldMount.frameMs.max 采用保守口径 max(raw rAF frameMs 样本, syncMs)：本轮 raw render-only 峰 ${rawRenderOnlyMax}ms，syncMs ${syncMsMax}ms；rAF frameMs 只覆盖首帧提交/渲染、不含同步 mountIR 求解，M1 冷挂载 ≤20ms 门须以 syncMs 口径为准`,
     '[未证实待验] box / vsChrome / irVsOld / glDraw / scroll 未测量，字段诚实为 null：无 Chrome DOM getBoundingClientRect 盒对拍、无官方 Chrome golden、无旧管线臂、无 M1 GL 包装器四档 draw 场景、无 backdrop + gpuMs 场景',
     '[未证实待验] M1 靶子组件公开交互用例与 M2 真游戏接入未覆盖',
   ];
@@ -481,7 +502,7 @@ export function renderMeasurementBundleMarkdown(bundle) {
   L.push('');
   L.push('| 段 | 值 |');
   L.push('| --- | --- |');
-  L.push(`| coldMount.frameMs.max / samples | ${bundle.coldMount.frameMs.max} ms / [${bundle.coldMount.frameMs.samples.map((v) => v.toFixed(4)).join(', ')}] |`);
+  L.push(`| coldMount.frameMs.max / samples | ${bundle.coldMount.frameMs.max} ms（保守口径=max(raw render-only ${bundle.coldMount.frameMs.rawRenderOnlyMax}ms, syncMs ${bundle.coldMount.syncMs}ms)；samples=raw rAF + syncMs）/ [${bundle.coldMount.frameMs.samples.map((v) => v.toFixed(4)).join(', ')}] |`);
   L.push(`| coldMount.rowT / wallToSettled / syncMs | ${bundle.coldMount.rowT} / ${bundle.coldMount.wallToSettled} / ${bundle.coldMount.syncMs} ms |`);
   L.push(`| hudL1.kernelStep / measureText | ${bundle.hudL1.kernelStep} / ${bundle.hudL1.measureText}（kernelMode=${bundle.hudL1.kernelMode}, kernelLoaded=${bundle.hudL1.kernelLoaded}） |`);
   L.push(`| hudL1.slotJsMs median / max / samples | ${bundle.hudL1.slotJsMs.median} / ${bundle.hudL1.slotJsMs.max} / n=${bundle.hudL1.slotJsMs.samples.length} |`);
