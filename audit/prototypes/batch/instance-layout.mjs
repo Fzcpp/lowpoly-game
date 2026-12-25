@@ -130,7 +130,11 @@ export function normalizeInsets(insets) {
     assertFiniteNumber(insets, 'insets');
     return [insets, insets, insets, insets];
   }
-  if (insets && typeof insets === 'object' && !Array.isArray(insets)) {
+  if (insets && typeof insets === 'object' && typeof insets.length === 'number') {
+    if (insets.length !== 4) throw new TypeError('normalizeInsets: expected [left,top,right,bottom] with length 4');
+    return [0, 1, 2, 3].map((i) => assertFiniteNumber(insets[i], `insets[${i}]`));
+  }
+  if (insets && typeof insets === 'object') {
     const pick = (value, label) => (value === undefined ? 0 : assertFiniteNumber(value, label));
     return [
       pick(insets.left, 'insets.left'),
@@ -138,9 +142,6 @@ export function normalizeInsets(insets) {
       pick(insets.right, 'insets.right'),
       pick(insets.bottom, 'insets.bottom'),
     ];
-  }
-  if (Array.isArray(insets) && insets.length === 4) {
-    return insets.map((v, i) => assertFiniteNumber(v, `insets[${i}]`));
   }
   throw new TypeError('normalizeInsets: expected number, {left,top,right,bottom} or [left,top,right,bottom]');
 }

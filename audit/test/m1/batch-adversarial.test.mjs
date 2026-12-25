@@ -197,6 +197,44 @@ test('M206: scene-spec guards reject unknown clip, bad alpha and out-of-range pr
   assert.deepEqual(rgbaFromHex('ff0000'), [1, 0, 0, 1]);
 });
 
+test('M206 r2: computeOrderSlots rejects prototype-chain clip names', () => {
+  for (const clip of ['toString', 'constructor', '__proto__', 'hasOwnProperty', 'valueOf']) {
+    assert.throws(() => computeOrderSlots([{ clip }]), RangeError, `clip ${clip}`);
+  }
+  assert.throws(() => computeOrderSlots([{ clip: 'inner' }, { clip: 'toString' }, { clip: 'none' }]), RangeError);
+  assert.deepEqual(
+    computeOrderSlots([{ clip: 'inner' }, { clip: 'none' }, { clip: 'outer' }, { clip: 'none' }]),
+    [1, 3, 2, 0],
+  );
+});
+
+test('M206 r2: InstancePool.addSlot rejects non-finite initial values without consuming capacity', () => {
+  const pool = new InstancePool(2);
+  const nanInit = new Float32Array(V_FLOATS); nanInit[0] = NaN;
+  assert.throws(() => pool.addSlot(nanInit), RangeError);
+  const infInit = new Float32Array(V_FLOATS); infInit[5] = Infinity;
+  assert.throws(() => pool.addSlot(infInit), RangeError);
+  const arrInit = new Array(V_FLOATS).fill(0); arrInit[3] = -Infinity;
+  assert.throws(() => pool.addSlot(arrInit), RangeError);
+  assert.equal(pool.slotCount, 0);
+  assert.equal(pool.stats.slotAdds, 0);
+  assert.ok(pool.slotF32.every((v) => v === 0));
+  assert.equal(pool.addSlot(inst(7)), 0);
+  assert.equal(pool.slotCount, 1);
+  assert.equal(pool.slotF32[0], 7);
+});
+
+test('M206 r2: normalizeInsets treats 4-element typed arrays as insets and rejects non-finite entries', () => {
+  assert.deepEqual(normalizeInsets(new Float32Array([1, 2, 3, 4])), [1, 2, 3, 4]);
+  assert.deepEqual(normalizeInsets(new Float64Array([4, 3, 2, 1])), [4, 3, 2, 1]);
+  assert.throws(() => normalizeInsets(new Float32Array([NaN, 0, 0, 0])), RangeError);
+  assert.throws(() => normalizeInsets(new Float32Array([0, 0, 0, Infinity])), RangeError);
+  assert.throws(() => normalizeInsets(new Float32Array(3)), TypeError);
+  const ring = packRingInstance({ rect: [0, 0, 100, 100], radii: 10, color: [1, 1, 1, 1], insets: new Float32Array([2, 3, 4, 5]) });
+  assert.deepEqual(Array.from(ring.subarray(24, 28)), [2, 3, 4, 5]);
+  assert.deepEqual(normalizeInsets({ left: 1 }), [1, 0, 0, 0]);
+});
+
 test('M206: repeated scene builds are deterministic (packed bytes identical across runs)', () => {
   const buildAll = () => {
     const model = buildSceneModel();

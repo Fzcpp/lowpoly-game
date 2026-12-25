@@ -236,7 +236,7 @@ export function computeOrderSlots(slots) {
   const rank = { none: 0, outer: 1, inner: 2 };
   return slots
     .map((slot, index) => {
-      if (!slot || !(slot.clip in rank)) throw new RangeError(`computeOrderSlots: unknown clip ${slot && slot.clip} at index ${index}`);
+      if (!slot || !Object.hasOwn(rank, slot.clip)) throw new RangeError(`computeOrderSlots: unknown clip ${slot && slot.clip} at index ${index}`);
       return { index, clip: slot.clip };
     })
     .sort((a, b) => (rank[a.clip] - rank[b.clip]) || (a.index - b.index))

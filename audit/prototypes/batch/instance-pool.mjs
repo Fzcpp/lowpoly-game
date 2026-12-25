@@ -38,6 +38,13 @@ export class InstancePool {
     if (initialF32 && initialF32.length !== V_FLOATS) {
       throw new RangeError(`InstancePool.addSlot: expected ${V_FLOATS} floats`);
     }
+    if (initialF32) {
+      for (let i = 0; i < V_FLOATS; i += 1) {
+        if (typeof initialF32[i] !== 'number' || !Number.isFinite(initialF32[i])) {
+          throw new RangeError(`InstancePool.addSlot: initial[${i}] expected finite number, got ${initialF32[i]}`);
+        }
+      }
+    }
     const index = this.slotCount;
     this.slotCount += 1;
     if (initialF32) {
