@@ -95,6 +95,14 @@ function assertFiniteNumber(value, label) {
   return value;
 }
 
+function froundFinite(value, label) {
+  const rounded = Math.fround(value);
+  if (!Number.isFinite(rounded)) {
+    throw new TypeError(`${label}: expected finite number representable as float32, got ${String(value)}`);
+  }
+  return rounded;
+}
+
 function sameValue(a, b) {
   return Object.is(a, b) || a === b;
 }
@@ -112,7 +120,8 @@ function toF32Array(value, label = 'rects') {
   if (value == null) return new Float32Array(0);
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
     for (let i = 0; i < value.length; i += 1) assertFiniteNumber(value[i], `${label}[${i}]`);
-    return Float32Array.from(value);
+    const out = value instanceof Float32Array ? value : Float32Array.from(value);
+    return assertFiniteRectComponents(out, `${label} (float32 overflow)`);
   }
   if (isObject(value) && Array.isArray(value.rect)) {
     const out = new Float32Array(value.rect.length * 4);
@@ -811,8 +820,8 @@ export class LayoutScheduler {
       assertFiniteNumber(spec.cbH !== undefined ? spec.cbH : spec.cbHeight, 'cbH');
     }
 
-    const originX = Math.fround(assertFiniteNumber(pick(spec, ['originX'], 0), 'originX'));
-    const originY = Math.fround(assertFiniteNumber(pick(spec, ['originY'], 0), 'originY'));
+    const originX = froundFinite(assertFiniteNumber(pick(spec, ['originX'], 0), 'originX'), 'originX');
+    const originY = froundFinite(assertFiniteNumber(pick(spec, ['originY'], 0), 'originY'), 'originY');
     const width = spec.width !== undefined ? assertFiniteNumber(spec.width, 'width') : relativeRects[2];
     const height = spec.height !== undefined ? assertFiniteNumber(spec.height, 'height') : relativeRects[3];
 
@@ -929,7 +938,24 @@ export class LayoutScheduler {
       _extraG0Context: null,
     };
 
-    if (this.records.has(instanceId)) {
+    const prevRecord = this.records.has(instanceId) ? this.records.get(instanceId) : null;
+    const prevSnapshot = prevRecord ? {
+      inLayoutQueue: this.layoutQueue.has(instanceId),
+      inOriginQueue: this.originQueue.has(instanceId),
+      inFieldQueue: this.fieldQueue.has(instanceId),
+      inGeomQueue: this.geomQueue.has(instanceId),
+      circuit: this.circuits.has(instanceId) ? this.circuits.get(instanceId) : undefined,
+      hasCircuit: this.circuits.has(instanceId),
+      geometry: this.geometryStore && typeof this.geometryStore.get === 'function'
+        ? this.geometryStore.get(instanceId)
+        : undefined,
+      hasGeometry: this.geometryStore && typeof this.geometryStore.has === 'function'
+        ? this.geometryStore.has(instanceId)
+        : this.geometryStore && typeof this.geometryStore.get === 'function'
+          ? this.geometryStore.get(instanceId) !== undefined
+          : false,
+    } : null;
+    if (prevRecord) {
       if (this.sessionAdapter && typeof this.sessionAdapter.releaseTreeKeyFor === 'function') {
         try { this.sessionAdapter.releaseTreeKeyFor({ instanceId }); } catch {}
       }
@@ -950,12 +976,28 @@ export class LayoutScheduler {
       }
       this.geometryStore.set(instanceId, record);
     } catch (err) {
-      this.records.delete(instanceId);
-      this.circuits.delete(instanceId);
-      try { this._recomputeDepths(); } catch {}
-      if (this.geometryStore && typeof this.geometryStore.delete === 'function') {
-        try { this.geometryStore.delete(instanceId); } catch {}
+      if (prevRecord) {
+        this.records.set(instanceId, prevRecord);
+        if (prevSnapshot.inLayoutQueue) this.layoutQueue.set(instanceId, true); else this.layoutQueue.delete(instanceId);
+        if (prevSnapshot.inOriginQueue) this.originQueue.add(instanceId); else this.originQueue.delete(instanceId);
+        if (prevSnapshot.inFieldQueue) this.fieldQueue.add(instanceId); else this.fieldQueue.delete(instanceId);
+        if (prevSnapshot.inGeomQueue) this.geomQueue.add(instanceId); else this.geomQueue.delete(instanceId);
+        if (prevSnapshot.hasCircuit) this.circuits.set(instanceId, prevSnapshot.circuit); else this.circuits.delete(instanceId);
+        if (this.geometryStore && typeof this.geometryStore.set === 'function') {
+          if (prevSnapshot.hasGeometry) {
+            try { this.geometryStore.set(instanceId, prevSnapshot.geometry); } catch {}
+          } else if (typeof this.geometryStore.delete === 'function') {
+            try { this.geometryStore.delete(instanceId); } catch {}
+          }
+        }
+      } else {
+        this.records.delete(instanceId);
+        this.circuits.delete(instanceId);
+        if (this.geometryStore && typeof this.geometryStore.delete === 'function') {
+          try { this.geometryStore.delete(instanceId); } catch {}
+        }
       }
+      try { this._recomputeDepths(); } catch { /* keep original error; restored graph was acyclic before */ }
       throw err;
     }
     this._writeAbsoluteInto(record);
@@ -1333,8 +1375,8 @@ export class LayoutScheduler {
     const record = this._requireInstance(instanceId);
     assertFiniteNumber(x, 'setOrigin.x');
     assertFiniteNumber(y, 'setOrigin.y');
-    const nextX = Math.fround(x);
-    const nextY = Math.fround(y);
+    const nextX = froundFinite(x, 'setOrigin.x');
+    const nextY = froundFinite(y, 'setOrigin.y');
     if ((record.originX === nextX) && (record.originY === nextY)) return false;
     record.originX = nextX;
     record.originY = nextY;

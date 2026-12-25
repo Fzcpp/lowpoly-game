@@ -225,6 +225,78 @@ test('M192-8 allowReplace discards the replaced record stale queue entries', () 
   assert.equal(scheduler.metrics.originOnlyFlushes, 0);
 });
 
+test('M192-10 float32-overflowing finite doubles are rejected on every rect/origin ingress', () => {
+  const scheduler = new LayoutScheduler({ session: makeSession() });
+  // 1e39 is a finite JS double but overflows float32 to Infinity on conversion.
+  assert.throws(() => add(scheduler, 'flatPos', { relativeRects: [0, 0, 1e39, 1] }), TypeError);
+  assert.throws(() => add(scheduler, 'flatNeg', { relativeRects: [0, 0, -1e39, 1] }), TypeError);
+  assert.throws(() => add(scheduler, 'flatTyped', { relativeRects: Float64Array.from([0, 0, 1e39, 1]) }), TypeError);
+  assert.throws(() => add(scheduler, 'objPos', { relativeRects: { rect: [[0, 0, 1e39, 1]] } }), TypeError);
+  assert.throws(() => add(scheduler, 'originBig', { originX: 1e39 }), TypeError);
+  assert.throws(() => add(scheduler, 'originBigY', { originY: -1e39 }), TypeError);
+  for (const id of ['flatPos', 'flatNeg', 'flatTyped', 'objPos', 'originBig', 'originBigY']) {
+    assert.throws(() => scheduler.getInstance(id), /unknown instanceId/, id);
+  }
+
+  // Largest finite float32 magnitudes remain accepted.
+  add(scheduler, 'maxFinite', { relativeRects: [0, 0, 3.4028235e38, 1], originX: 3.4028235e38 });
+  assert.equal(Number.isFinite(scheduler.getInstance('maxFinite').relativeRects[2]), true);
+  assert.equal(Number.isFinite(scheduler.getInstance('maxFinite').originX), true);
+
+  // setOrigin overflow is rejected atomically: origin and epochs untouched.
+  add(scheduler, 'x');
+  const rec = scheduler.getInstance('x');
+  const before = { x: rec.originX, y: rec.originY, epoch: rec.dirtyEpoch, originDirty: rec.originDirty };
+  assert.throws(() => scheduler.setOrigin('x', 1e39, 0), TypeError);
+  assert.throws(() => scheduler.setOrigin('x', 0, -1e39), TypeError);
+  assert.equal(rec.originX, before.x);
+  assert.equal(rec.originY, before.y);
+  assert.equal(rec.dirtyEpoch, before.epoch);
+  assert.equal(rec.originDirty, before.originDirty);
+
+  // Kernel response carrying an overflowing box must not commit Infinity absolutes.
+  const badSession = makeSession(() => ({ status: 0, boxesSoA: [0, 0, 1e39, 1] }));
+  const s2 = new LayoutScheduler({ session: badSession });
+  add(s2, 'resp');
+  s2.markLayout('resp', [{ tag: 'x' }]);
+  assert.throws(() => s2.flush(), TypeError);
+  const resp = s2.getInstance('resp');
+  assert.equal(resp.dirtyLevel, DIRTY_LAYOUT, '溢出响应不得清脏，记录保持待重试');
+  assert.equal(Number.isFinite(resp.absoluteRects[2]), true, 'absoluteRects 不得写入 Infinity');
+});
+
+test('M192-11 failed allowReplace rolls back to the previous record and its queues', () => {
+  const session = makeSession(() => ({ status: 0, boxesSoA: [7, 7, 30, 40] }));
+  const scheduler = new LayoutScheduler({ session });
+  add(scheduler, 'A', { parentInstanceId: 'B' });
+  add(scheduler, 'B');
+  scheduler.markLayout('B', [{ tag: 'keepme' }]);
+  scheduler.setOrigin('B', 5, 5);
+  const prev = scheduler.getInstance('B');
+  assert.equal(scheduler.layoutQueue.has('B'), true);
+  assert.equal(scheduler.originQueue.has('B'), true);
+
+  assert.throws(
+    () => add(scheduler, 'B', { parentInstanceId: 'A', allowReplace: true }),
+    /parent cycle/,
+  );
+
+  const cur = scheduler.getInstance('B');
+  assert.equal(cur, prev, '替换失败须保留旧记录对象本身');
+  assert.equal(cur.generation, 1);
+  assert.equal(cur.dirtyLevel, DIRTY_LAYOUT, '旧记录脏位不得因失败替换丢失');
+  assert.equal(scheduler.layoutQueue.has('B'), true, '失败替换须恢复旧 layout 队列项');
+  assert.equal(scheduler.originQueue.has('B'), true, '失败替换须恢复旧 origin 队列项');
+  assert.equal(scheduler.getInstance('A').depth, 1, '深度在回滚后仍一致');
+  assert.equal(cur.depth, 0);
+
+  // The preserved record still flushes its pending state normally.
+  scheduler.flush();
+  assert.equal(session.calls.delta.length, 1);
+  assert.deepEqual(session.calls.delta[0], [{ tag: 'keepme' }]);
+  assert.equal(cur.dirtyLevel, DIRTY_CLEAN);
+});
+
 test('M192-9 raw dirty level 4 without ops still resolves via local Full (R1 non-regression)', () => {
   const session = makeSession();
   const scheduler = new LayoutScheduler({ session });
