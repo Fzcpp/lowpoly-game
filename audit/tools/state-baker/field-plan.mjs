@@ -181,15 +181,37 @@ export function pickCssValue(fields, cssNames) {
   return undefined;
 }
 
+export const SHORTHAND_ALIAS_RANK = Object.freeze({
+  'border-width': 0,
+  borderWidth: 1,
+  borderwidth: 2,
+});
+
+function shorthandRankOf(rawKey) {
+  const key = String(rawKey);
+  if (Object.prototype.hasOwnProperty.call(SHORTHAND_ALIAS_RANK, key)) return SHORTHAND_ALIAS_RANK[key];
+  const kebab = kebabOf(key);
+  if (Object.prototype.hasOwnProperty.call(SHORTHAND_ALIAS_RANK, kebab)) return 10 + SHORTHAND_ALIAS_RANK[kebab];
+  return 100;
+}
+
 export function canonicalizeFieldDict(fields, extraLookupMap = null) {
   const out = {};
   if (!fields || typeof fields !== 'object') return out;
   const entries = Object.entries(fields).filter(([, v]) => v !== undefined && v !== null);
+  const shorthandBest = new Map();
   for (const [rawKey, val] of entries) {
     const longhands = shorthandLonghands(rawKey);
-    if (longhands) {
+    if (!longhands) continue;
+    const rank = shorthandRankOf(rawKey);
+    const prev = shorthandBest.get(longhands[0]);
+    if (prev === undefined || rank < prev) {
+      shorthandBest.set(longhands[0], rank);
+      const locked = shorthandLonghands(rawKey) === shorthandLonghands('border-width')
+        ? ['borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth']
+        : longhands;
       const sides = expandShorthandValue(val);
-      for (let i = 0; i < 4; i += 1) out[longhands[i]] = sides[i];
+      for (let i = 0; i < 4; i += 1) out[locked[i]] = sides[i];
     }
   }
   const plain = [];
@@ -225,7 +247,10 @@ export function canonicalizeFieldDict(fields, extraLookupMap = null) {
 
 export function expandMutableFieldNames(list, extraLookupMap = null) {
   const out = new Set();
-  if (!Array.isArray(list)) return out;
+  if (list === undefined || list === null) return out;
+  if (!Array.isArray(list)) {
+    throw new TypeError(`expandMutableFieldNames: expected an array of field names, got ${typeof list} (${JSON.stringify(list) ?? String(list)})`);
+  }
   for (const item of list) {
     const s = String(item);
     const longhands = shorthandLonghands(s);
@@ -832,7 +857,18 @@ export function validatePatchEntries(entries, block) {
       u8: block.u8 ? block.u8.byteLength : 0,
     }
     : undefined;
-  return entries.map((e, i) => validatePatchEntry(e, i, spans));
+  const checked = entries.map((e, i) => validatePatchEntry(e, i, spans));
+  const seen = new Map();
+  for (let i = 0; i < checked.length; i += 1) {
+    const c = checked[i];
+    const key = `${c.pool}:${c.byteOffset}`;
+    const prev = seen.get(key);
+    if (prev !== undefined && !Object.is(prev.value, c.value)) {
+      throw new RangeError(`writeEntriesIntoBlock: entries[${i}] and entries[${prev.index}] both write ${key} with different values (${prev.value} vs ${c.value}); conflicting duplicate writes must be resolved before applying`);
+    }
+    if (prev === undefined) seen.set(key, { index: i, value: c.value });
+  }
+  return checked;
 }
 
 export function writeEntriesIntoBlock(block, entries) {

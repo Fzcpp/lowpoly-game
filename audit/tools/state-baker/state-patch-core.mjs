@@ -209,13 +209,33 @@ function normalizeCustomDescriptor(raw, fallbackKey) {
 
 export function buildIdempotentStatePatches(baseFields, perStateFields, options = {}) {
   const opts = options || {};
-  const statesInput = Array.isArray(perStateFields)
-    ? perStateFields
-    : Object.entries(perStateFields || {}).map(([stateKey, val]) => (
+  if (opts.mutableFieldNames !== undefined && opts.mutableFieldNames !== null && !Array.isArray(opts.mutableFieldNames)) {
+    throw new TypeError(`buildIdempotentStatePatches: mutableFieldNames must be an array, got ${typeof opts.mutableFieldNames}`);
+  }
+  if (opts.skippedProperties !== undefined && opts.skippedProperties !== null && !Array.isArray(opts.skippedProperties)) {
+    throw new TypeError(`buildIdempotentStatePatches: skippedProperties must be an array, got ${typeof opts.skippedProperties}`);
+  }
+  if (opts.staticFieldNames !== undefined && opts.staticFieldNames !== null && !Array.isArray(opts.staticFieldNames)) {
+    throw new TypeError(`buildIdempotentStatePatches: staticFieldNames must be an array, got ${typeof opts.staticFieldNames}`);
+  }
+  if (opts.dirtyClassByField !== undefined && opts.dirtyClassByField !== null && (typeof opts.dirtyClassByField !== 'object' || Array.isArray(opts.dirtyClassByField))) {
+    throw new TypeError(`buildIdempotentStatePatches: dirtyClassByField must be an object map, got ${typeof opts.dirtyClassByField}`);
+  }
+  if (opts.childColorTargets !== undefined && opts.childColorTargets !== null && !Array.isArray(opts.childColorTargets)) {
+    throw new TypeError(`buildIdempotentStatePatches: childColorTargets must be an array, got ${typeof opts.childColorTargets}`);
+  }
+  let statesInput;
+  if (Array.isArray(perStateFields)) {
+    statesInput = perStateFields;
+  } else if (perStateFields && typeof perStateFields === 'object' && !(perStateFields instanceof Map)) {
+    statesInput = Object.entries(perStateFields).map(([stateKey, val]) => (
       val && typeof val === 'object' && !Array.isArray(val) && (val.fields !== undefined || val.stateKey !== undefined)
         ? { stateKey, ...val }
         : { stateKey, fields: val }
     ));
+  } else {
+    throw new TypeError('buildIdempotentStatePatches: perStateFields must be an array of state records or a plain object map keyed by stateKey');
+  }
 
   const descMap = new Map(FIELD_DESCRIPTORS.map((d) => [d.key, d]));
   const customLookupMap = new Map();
@@ -226,6 +246,16 @@ export function buildIdempotentStatePatches(baseFields, perStateFields, options 
     const key = String(raw.key || raw.name || fallbackKey || '');
     if (!key) return;
     const d = normalizeCustomDescriptor(raw, key);
+    if (d.key !== key && FIELD_DESCRIPTORS.some((b) => b.key === key)) {
+      throw new RangeError(`fieldDescriptors entry for '${key}': builtin field '${key}' must be overridden under its own key`);
+    }
+    for (const alias of d.css) {
+      if (alias === d.key) continue;
+      const owner = FIELD_DESCRIPTORS.find((b) => b.key === alias || (b.css || []).includes(alias));
+      if (owner && owner.key !== d.key) {
+        throw new RangeError(`fieldDescriptors entry for '${d.key}': css alias '${alias}' already belongs to builtin field '${owner.key}'`);
+      }
+    }
     descMap.set(d.key, d);
     customLookupMap.set(d.key, d.key);
     customLookupMap.set(String(key), d.key);
@@ -270,6 +300,9 @@ export function buildIdempotentStatePatches(baseFields, perStateFields, options 
   for (const st of states) {
     if (seenIds.has(st.stateId)) throw new Error(`buildIdempotentStatePatches: duplicate stateId ${st.stateId}`);
     seenIds.add(st.stateId);
+  }
+  if (states.length === 0) {
+    throw new RangeError('buildIdempotentStatePatches: at least one state is required (empty state set cannot produce an idempotent patch plan)');
   }
 
   const context = { ...(opts.context || {}) };
@@ -510,13 +543,29 @@ export function buildIdempotentStatePatches(baseFields, perStateFields, options 
 }
 
 export function toCompilerStateSpecList(bakedOrPatches) {
-  const list = Array.isArray(bakedOrPatches) ? bakedOrPatches : bakedOrPatches.patches;
-  return list.map((sp) => ({
-    stateId: sp.stateId,
-    dirtyClassMask: sp.dirtyClassMask !== undefined ? sp.dirtyClassMask : DIRTY_BITS.FIELD,
-    flagsAndTransitionSpec: sp.flagsAndTransitionSpec || 0,
-    patches: sp.entries.map((e) => [e.byteOffset, e.valueType !== undefined ? e.valueType : 1, e.value]),
-  }));
+  const list = Array.isArray(bakedOrPatches) ? bakedOrPatches : bakedOrPatches && bakedOrPatches.patches;
+  if (!Array.isArray(list)) {
+    throw new TypeError('toCompilerStateSpecList: expected a baked result with a patches array or a patches array');
+  }
+  return list.map((sp, patchIndex) => {
+    if (!sp || typeof sp !== 'object' || !Array.isArray(sp.entries)) {
+      throw new TypeError(`toCompilerStateSpecList: patches[${patchIndex}] must carry an entries array`);
+    }
+    return {
+      stateId: sp.stateId,
+      dirtyClassMask: sp.dirtyClassMask !== undefined ? sp.dirtyClassMask : DIRTY_BITS.FIELD,
+      flagsAndTransitionSpec: sp.flagsAndTransitionSpec || 0,
+      patches: sp.entries.map((e, entryIndex) => {
+        if (!e || typeof e !== 'object') {
+          throw new TypeError(`toCompilerStateSpecList: patches[${patchIndex}].entries[${entryIndex}] must be an entry object`);
+        }
+        if (e.valueType === undefined || e.valueType === null) {
+          throw new TypeError(`toCompilerStateSpecList: patches[${patchIndex}].entries[${entryIndex}] is missing valueType (writes fieldKey=${JSON.stringify(e.fieldKey ?? null)})`);
+        }
+        return [e.byteOffset, e.valueType, e.value];
+      }),
+    };
+  });
 }
 
 export function buildAir1CompilerInput(baked, options = {}) {
@@ -634,10 +683,16 @@ function ensureScratchCapacity(workspace, neededEntries) {
 export function applyStatePatch16BByPool(target, entryU32, entryF32, dirU32, patchIndex, dirtyRanges, workspace) {
   const ws = workspace || createWorkspaceWithScratch(256);
   if (!dirtyRanges) throw new TypeError('applyStatePatch16BByPool requires a preallocated dirtyRanges array');
+  validateDirtyRanges(dirtyRanges);
+  validateWorkspaceTuples(ws);
+  if (!target || typeof target !== 'object') throw new TypeError('applyStatePatch16B: target must be an object of typed array views');
+  validatePoolByteOffset(target);
+  if (!(dirU32 instanceof Uint32Array)) throw new TypeError('applyStatePatch16B: entryU32 and dirU32 must be Uint32Array');
+  if (!Number.isInteger(patchIndex)) throw new RangeError(`applyStatePatch16B: patchIndex must be an integer, got ${patchIndex}`);
   const db = patchIndex * 4;
+  if (db < 0 || db + 4 > dirU32.length) throw new RangeError(`applyStatePatch16B: patchIndex ${patchIndex} out of range`);
   const start = dirU32[db];
   const count = dirU32[db + 1];
-  ensureScratchCapacity(ws, count);
 
   const outerMost = !ws.inBatch;
   // Validate BEFORE touching ws/dirtyRanges so a rejected patch leaves the
@@ -653,6 +708,7 @@ export function applyStatePatch16BByPool(target, entryU32, entryF32, dirU32, pat
   };
   validateStatePatch16B(normTargetForValidate, entryU32, dirU32, patchIndex);
   validateEntryF32(entryU32, entryF32, dirU32, patchIndex);
+  ensureScratchCapacity(ws, count);
   if (outerMost) { ws.inBatch = true; ws.poolCursor = 0; dirtyRanges.length = 0; }
 
   const runPool = (poolCode, poolTarget) => {
@@ -704,6 +760,8 @@ const POOL_NAMES_BY_IDX = [null, 'f32', 'u32', 'u16', 'u8'];
 
 export function beginBatch(workspace, dirtyRanges) {
   if (!workspace) throw new TypeError('beginBatch: workspace is required');
+  validateDirtyRanges(dirtyRanges);
+  validateWorkspaceTuples(workspace);
   if (!workspace.tuplePool && workspace.pool) workspace.tuplePool = workspace.pool;
   if (!workspace.tuplePool) workspace.tuplePool = [];
   workspace.batchDepth = (workspace.batchDepth || 0) + 1;
@@ -732,7 +790,48 @@ function validateEntryF32(entryU32, entryF32, dirU32, patchIndex) {
   if (entryF32.length !== entryU32.length) {
     throw new RangeError(`applyStatePatch16B: entryF32 length ${entryF32.length} does not match entryU32 length ${entryU32.length}`);
   }
-  void dirU32; void patchIndex;
+  if (!dirU32 || !(dirU32 instanceof Uint32Array) || !Number.isInteger(patchIndex)) return;
+  const db = patchIndex * 4;
+  if (db < 0 || db + 4 > dirU32.length) return;
+  const startByte = dirU32[db];
+  const count = dirU32[db + 1];
+  for (let i = 0; i < count; i += 1) {
+    const w = (startByte >> 2) + i * 4;
+    if (w + 2 >= entryU32.length) break;
+    if (entryU32[w + 1] !== 1) continue;
+    const v = entryF32[w + 2];
+    if (!Number.isFinite(v)) {
+      throw new RangeError(`applyStatePatch16B: patch ${patchIndex} entry ${i} f32 value must be finite, got ${v}`);
+    }
+  }
+}
+
+function validatePoolByteOffset(target) {
+  const poolByteOffset = target.poolByteOffset;
+  if (poolByteOffset === undefined) return 0;
+  if (!Number.isInteger(poolByteOffset) || poolByteOffset < 0) {
+    throw new RangeError(`applyStatePatch16B: target.poolByteOffset must be a non-negative integer, got ${poolByteOffset}`);
+  }
+  return poolByteOffset;
+}
+
+function validateDirtyRanges(dirtyRanges) {
+  if (dirtyRanges === null || dirtyRanges === undefined) return;
+  if (!Array.isArray(dirtyRanges)) {
+    throw new TypeError(`applyStatePatch16B: dirtyRanges must be an array when provided, got ${typeof dirtyRanges}`);
+  }
+}
+
+function validateWorkspaceTuples(workspace) {
+  if (!workspace) return;
+  const pool = workspace.tuplePool || workspace.pool;
+  if (pool !== undefined && pool !== null && !Array.isArray(pool)) {
+    throw new TypeError('applyStatePatch16B: workspace tuplePool/pool must be an array when provided');
+  }
+  const cursor = workspace.poolCursor;
+  if (cursor !== undefined && (!Number.isInteger(cursor) || cursor < 0)) {
+    throw new RangeError(`applyStatePatch16B: workspace.poolCursor must be a non-negative integer, got ${cursor}`);
+  }
 }
 
 export function applyStatePatch16B(target, entryU32, entryF32, dirU32, patchIndex, dirtyRanges, workspace, poolFilterOrOptions) {
@@ -742,6 +841,8 @@ export function applyStatePatch16B(target, entryU32, entryF32, dirU32, patchInde
   // Strict poolFilter (throws on unknown values) resolved BEFORE any
   // workspace/dirty mutation, so a rejected call is side-effect free.
   const filterIdx = normalizePoolFilter(opts.poolFilter);
+  validateDirtyRanges(dirtyRanges);
+  validateWorkspaceTuples(workspace);
   // Full pre-validation up front: a rejected patch must leave the target,
   // the caller's dirtyRanges and the workspace exactly as they were.
   validateStatePatch16B(target, entryU32, dirU32, patchIndex, filterIdx);
@@ -763,6 +864,7 @@ const HOT_POOL_VIEW = Object.freeze([null, 'f32', 'u32', 'u32', 'u16', 'u8', 'u1
 
 export function validateStatePatch16B(target, entryU32, dirU32, patchIndex, poolFilter) {
   if (!target || typeof target !== 'object') throw new TypeError('applyStatePatch16B: target must be an object of typed array views');
+  validatePoolByteOffset(target);
   if (!(entryU32 instanceof Uint32Array) || !(dirU32 instanceof Uint32Array)) {
     throw new TypeError('applyStatePatch16B: entryU32 and dirU32 must be Uint32Array');
   }
@@ -814,19 +916,30 @@ function applyStatePatch16BInner(target, entryU32, entryF32, dirU32, patchIndex,
   if (!(entryU32 instanceof Uint32Array) || !(dirU32 instanceof Uint32Array)) {
     throw new TypeError('applyStatePatch16B: entryU32 and dirU32 must be Uint32Array');
   }
+  validateDirtyRanges(dirtyRanges);
+  validateWorkspaceTuples(workspace);
   const filterIdx = normalizePoolFilter(poolFilter);
   const f32Src = entryF32 || new Float32Array(entryU32.buffer, entryU32.byteOffset, entryU32.length);
   const db = patchIndex * 4;
   if (db < 0 || db + 4 > dirU32.length) throw new RangeError(`applyStatePatch16B: patchIndex ${patchIndex} out of range`);
   const { startByte, count } = validateStatePatch16B(target, entryU32, dirU32, patchIndex, poolFilter);
+  validateEntryF32(entryU32, entryF32, dirU32, patchIndex);
   const f32 = target.f32;
   const u32 = target.u32;
   const i32 = target.i32;
   const u16 = target.u16;
   const u8 = target.u8;
-  const poolBase = target.poolByteOffset !== undefined ? target.poolByteOffset : 0;
+  const poolBase = validatePoolByteOffset(target);
   const tuplePool = (workspace && (workspace.tuplePool || workspace.pool)) || sharedTuplePool;
-  let cursor = workspace ? workspace.poolCursor : 0;
+  if (tuplePool !== sharedTuplePool && dirtyRanges) {
+    for (let ti = 0; ti < tuplePool.length; ti += 1) {
+      const t = tuplePool[ti];
+      if (!Array.isArray(t) || t.length < 2) {
+        throw new TypeError(`applyStatePatch16B: workspace tuplePool[${ti}] must be a [start, end] array tuple`);
+      }
+    }
+  }
+  let cursor = workspace ? (workspace.poolCursor || 0) : 0;
   let dLen = dirtyRanges ? dirtyRanges.length : 0;
 
   for (let i = 0, w = startByte >> 2; i < count; i += 1, w += 4) {
@@ -894,6 +1007,8 @@ function applyStatePatch16BInner(target, entryU32, entryF32, dirU32, patchIndex,
 
 export function applyStatePatch16BToBlock(block, entryU32, entryF32, dirU32, patchIndex, workspace) {
   if (workspace) {
+    validateWorkspaceTuples(workspace);
+    if (workspace.dirtyRanges !== undefined && workspace.dirtyRanges !== null) validateDirtyRanges(workspace.dirtyRanges);
     if (workspace.tuplePool === undefined && workspace.pool) workspace.tuplePool = workspace.pool;
     workspace.poolCursor = 0;
   }
