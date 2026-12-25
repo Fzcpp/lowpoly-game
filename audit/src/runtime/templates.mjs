@@ -529,9 +529,9 @@ function normalizeFields(rawFields, templateId, allocateDefaults = true) {
   const nextFreeByType = {};
   for (const t of FIELD_TYPES) { occupiedByType[t] = []; nextFreeByType[t] = 0; }
 
-  // Explicit-offset fields first (overlap rejection order follows declaration
-  // order, as before), keeping each type's interval list sorted by start so
-  // the auto-allocation scan below can binary-search instead of rescanning.
+  // Pass 1: reject overlapping explicit offsets in declaration order (the
+  // pre-M321 scan also ran this before any allocation). Each type's interval
+  // list is kept sorted by start so both checks below can binary-search.
   for (const field of ordered) {
     if (field.explicitOffset === undefined) continue;
     const size = FIELD_SIZES[field.type];
@@ -544,34 +544,31 @@ function normalizeFields(rawFields, templateId, allocateDefaults = true) {
       throw new RangeError(`template '${templateId}' field '${field.name}': explicit offset ${start} overlaps another ${field.type} field`);
     }
     list.splice(at, 0, [start, end]);
-    const free = nextFreeByType[field.type];
-    if (end > free) nextFreeByType[field.type] = end;
-    if (end > MAX_BLOCK_BYTES) {
-      throw new RangeError(`template '${templateId}' field '${field.name}': layout exceeds max block bytes ${MAX_BLOCK_BYTES}`);
-    }
-    field.offset = start;
   }
 
+  // Pass 2: declaration-order placement. nextFreeByType advances at each
+  // field's declaration position exactly like the pre-M321 scan, so an auto
+  // field declared before a same-type explicit field is placed from the lower
+  // watermark and only skips intervals it actually overlaps.
   for (const field of ordered) {
-    if (field.offset !== undefined) continue;
     const size = FIELD_SIZES[field.type];
-    const align = FIELD_ALIGN[field.type];
-    const list = occupiedByType[field.type];
-    let candidate = Math.ceil(nextFreeByType[field.type] / align) * align;
-    let moved = true;
-    while (moved) {
-      moved = false;
-      const at = firstIntervalAfter(list, candidate);
-      const hit = list[at];
-      if (hit && candidate < hit[1] && candidate + size > hit[0]) {
-        candidate = Math.ceil(hit[1] / align) * align;
-        moved = true;
+    let offset;
+    if (field.explicitOffset !== undefined) {
+      offset = field.explicitOffset;
+    } else {
+      const align = FIELD_ALIGN[field.type];
+      const list = occupiedByType[field.type];
+      let candidate = Math.ceil(nextFreeByType[field.type] / align) * align;
+      let insertAt = firstIntervalAfter(list, candidate);
+      while (insertAt < list.length && candidate + size > list[insertAt][0]) {
+        candidate = Math.ceil(list[insertAt][1] / align) * align;
+        insertAt = firstIntervalAfter(list, candidate);
       }
+      offset = candidate;
+      list.splice(insertAt, 0, [offset, offset + size]);
     }
-    field.offset = candidate;
-    const insertAt = firstIntervalAfter(list, candidate);
-    list.splice(insertAt, 0, [candidate, candidate + size]);
-    const end = candidate + size;
+    field.offset = offset;
+    const end = offset + size;
     if (end > nextFreeByType[field.type]) nextFreeByType[field.type] = end;
     if (end > MAX_BLOCK_BYTES) {
       throw new RangeError(`template '${templateId}' field '${field.name}': layout exceeds max block bytes ${MAX_BLOCK_BYTES}`);
@@ -628,8 +625,9 @@ function normalizeFields(rawFields, templateId, allocateDefaults = true) {
   return { fields, fieldMap, fieldByRegionOffset, fieldByBlockOffset, regions, blockBytes, defaults };
 }
 
-// First explicit interval with end > offset, in a list sorted by start
-// (all starts are distinct per type, kept ascending by insertExplicitInterval).
+// First interval with end > offset, in a per-type list kept sorted by start
+// (starts are distinct and ascending, maintained by the sorted insertions in
+// normalizeFields).
 function firstIntervalAfter(list, offset) {
   let lo = 0;
   let hi = list.length;
@@ -643,8 +641,10 @@ function firstIntervalAfter(list, offset) {
 
 // Layout-only entry used by mountIR state-slot patches: computes field
 // blockOffsets (the only thing pass1 consumers read) without building the
-// default views, slot metadata or compiled batches. normalizeFields keeps
-// the thrown error contract identical because it is reused as-is.
+// default views, slot metadata or compiled batches. On the returned object
+// `defaults` is always null; only fields/fieldMap/fieldBy*/regions/blockBytes
+// are meant for consumption. normalizeFields keeps the thrown error contract
+// identical because it is reused as-is.
 export function computeFieldLayout(fields, templateId) {
   return normalizeFields(fields, templateId, false);
 }

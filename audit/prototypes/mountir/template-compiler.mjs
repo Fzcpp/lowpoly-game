@@ -162,23 +162,41 @@ function normalizeNode(raw, index, templateName, paramRows) {
   const kind = raw.kind || 'rect';
   if (!NODE_KIND_SET.has(kind)) throw new Error(`template '${templateName}' node[${index}]: unsupported kind '${kind}'`);
   const id = raw.id || `node-${index}`;
-  // Error labels are built lazily per suffix: on the happy path a node costs
-  // no label strings; a bad value still produces the identical message.
-  const labelCache = {};
-  const label = (suffix) => (labelCache[suffix] ??= `node '${id}' ${suffix}`);
+  // Labels are formatted only when a property is present (box always formats
+  // one `node '<id>' box` label), avoiding the pre-M321 eager label strings
+  // for default-only nodes; failures still produce identical messages.
+  const label = (suffix) => `node '${id}' ${suffix}`;
   const box = assertBox(raw.box, `node '${id}' box`);
-  const rawText = raw.text;
-  const text = rawText !== undefined ? String(rawText) : '';
-  const color = raw.color === undefined || raw.color === null ? DEFAULT_NODE_COLOR : assertColor(raw.color, label('color'));
-  const trackColor = raw.trackColor === undefined || raw.trackColor === null ? DEFAULT_TRACK_COLOR : assertColor(raw.trackColor, label('trackColor'));
-  const fillColor = raw.fillColor === undefined || raw.fillColor === null ? DEFAULT_FILL_COLOR : assertColor(raw.fillColor, label('fillColor'));
+  // Field evaluation follows the pre-M321 object-literal order exactly so
+  // validation errors and getter reads keep their precedence: group,
+  // scissorId, radii, insets, colors, opacities, visible, progress, text,
+  // fontSize, charAdvance, align, maxChars, textColor, prototypeTextBlock.
+  // Each color-ish raw property is read once here (base also read them once).
+  // raw.text is read once and converted once, unlike base which re-read it in
+  // the maxChars fallback and called String() again (see M321 getter pin).
+  const group = raw.group || 'root';
+  const scissorId = assertNonNegInt(raw.scissorId !== undefined ? raw.scissorId : 0, 'scissorId');
+  const radii = raw.radii !== undefined ? raw.radii : DEFAULT_RADII;
+  const insets = raw.insets !== undefined ? raw.insets : 2;
+  const rawColor = raw.color;
+  const color = rawColor === undefined || rawColor === null ? DEFAULT_NODE_COLOR : assertColor(rawColor, label('color'));
+  const rawTrackColor = raw.trackColor;
+  const trackColor = rawTrackColor === undefined || rawTrackColor === null ? DEFAULT_TRACK_COLOR : assertColor(rawTrackColor, label('trackColor'));
+  const rawFillColor = raw.fillColor;
+  const fillColor = rawFillColor === undefined || rawFillColor === null ? DEFAULT_FILL_COLOR : assertColor(rawFillColor, label('fillColor'));
   const opacity = raw.opacity !== undefined ? finite(raw.opacity, label('opacity')) : 1;
   const visibleOpacity = raw.visibleOpacity !== undefined ? finite(raw.visibleOpacity, label('visibleOpacity')) : 1;
+  const visible = raw.visible !== undefined ? Boolean(raw.visible) : true;
   const initialProgress = raw.progress !== undefined ? finite(raw.progress, label('progress')) : 1;
+  const rawText = raw.text;
+  const text = rawText !== undefined ? String(rawText) : '';
   const fontSize = raw.fontSize !== undefined ? finite(raw.fontSize, label('fontSize')) : 20;
   const charAdvance = raw.charAdvance !== undefined ? finite(raw.charAdvance, label('charAdvance')) : undefined;
-  const maxChars = raw.maxChars !== undefined ? assertNonNegInt(raw.maxChars, 'maxChars') : Math.max(1, text.length);
-  const textColor = raw.textColor === undefined || raw.textColor === null ? WHITE : assertColor(raw.textColor, label('textColor'));
+  const align = raw.align || 'center';
+  const maxChars = raw.maxChars !== undefined ? assertNonNegInt(raw.maxChars, 'maxChars') : Math.max(1, rawText ? text.length : 0);
+  const rawTextColor = raw.textColor;
+  const textColor = rawTextColor === undefined || rawTextColor === null ? WHITE : assertColor(rawTextColor, label('textColor'));
+  const prototypeTextBlock = Boolean(raw.prototypeTextBlock);
   if (initialProgress < 0 || initialProgress > 1) {
     throw new RangeError(`node '${id}' progress must be in [0,1]`);
   }
@@ -186,25 +204,25 @@ function normalizeNode(raw, index, templateName, paramRows) {
     index,
     id,
     kind,
-    group: raw.group || 'root',
-    scissorId: assertNonNegInt(raw.scissorId !== undefined ? raw.scissorId : 0, 'scissorId'),
+    group,
+    scissorId,
     box,
-    radii: raw.radii !== undefined ? raw.radii : DEFAULT_RADII,
-    insets: raw.insets !== undefined ? raw.insets : 2,
+    radii,
+    insets,
     color,
     trackColor,
     fillColor,
     opacity,
     visibleOpacity,
-    visible: raw.visible !== undefined ? Boolean(raw.visible) : true,
+    visible,
     initialProgress,
     text,
     fontSize,
     charAdvance,
-    align: raw.align || 'center',
+    align,
     maxChars,
     textColor,
-    prototypeTextBlock: Boolean(raw.prototypeTextBlock),
+    prototypeTextBlock,
     gradientRow: -1,
     slots: [],
   };
