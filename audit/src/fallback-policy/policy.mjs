@@ -267,15 +267,13 @@ export class FallbackPolicy {
     if (write < events.length) events.length = write;
   }
 
-  _countWindowL3(state, now = null) {
+  _countWindowL3(state, now) {
     let count = 0;
     const events = state.windowEvents;
     for (let i = 0; i < events.length; i += 1) {
       if (!events[i].l3New) continue;
-      if (now !== null) {
-        const delta = now - events[i].t;
-        if (!(delta >= 0 && delta < this.windowMs)) continue;
-      }
+      const delta = now - events[i].t;
+      if (!(delta >= 0 && delta < this.windowMs)) continue;
       count += 1;
     }
     return count;
@@ -356,7 +354,7 @@ export class FallbackPolicy {
         timestamp: now,
         cooldownMs: state.cooldownMs,
         nextProbeAt: null,
-        l3EventsInWindow: this._countWindowL3(state),
+        l3EventsInWindow: this._countWindowL3(state, now),
         consecutiveSuccesses: state.consecutiveSuccesses,
       });
     }
@@ -397,7 +395,7 @@ export class FallbackPolicy {
       timestamp: now,
       cooldownMs: state.cooldownMs,
       nextProbeAt: state.nextProbeAt,
-      l3EventsInWindow: this._countWindowL3(state),
+      l3EventsInWindow: this._countWindowL3(state, now),
       consecutiveSuccesses: state.consecutiveSuccesses,
     });
   }
@@ -606,7 +604,7 @@ export class FallbackPolicy {
     let circuitClosed = false;
 
     if (state.phase === CLOSED) {
-      const l3InWindow = this._countWindowL3(state);
+      const l3InWindow = this._countWindowL3(state, now);
       const externalCircuit = reasonCode === FALLBACK_REASON_CODES.CIRCUIT_OPEN && (
         result.blocked === true || result.pinnedL3 === true || result.tier === 3 || result.tier === '3'
       );
@@ -643,7 +641,7 @@ export class FallbackPolicy {
       phase,
       circuitOpened,
       circuitClosed,
-      l3EventsInWindow: this._countWindowL3(state),
+      l3EventsInWindow: this._countWindowL3(state, now),
       consecutiveSuccesses: state.consecutiveSuccesses,
       cooldownMs: state.cooldownMs,
       nextProbeAt: state.nextProbeAt,
@@ -704,7 +702,7 @@ export class FallbackPolicy {
       phase,
       circuitOpened: false,
       circuitClosed: false,
-      l3EventsInWindow: this._countWindowL3(state),
+      l3EventsInWindow: this._countWindowL3(state, now),
       consecutiveSuccesses: state.consecutiveSuccesses,
       cooldownMs: state.cooldownMs,
       nextProbeAt: state.nextProbeAt,
@@ -970,7 +968,7 @@ export class FallbackPolicy {
       retryAfterMs: state.phase === OPEN && state.nextProbeAt !== null ? Math.max(0, state.nextProbeAt - now) : 0,
       cooldownMs: state.cooldownMs,
       consecutiveSuccesses: state.consecutiveSuccesses,
-      l3EventsInWindow: this._countWindowL3(state),
+      l3EventsInWindow: this._countWindowL3(state, now),
       l2EventsInWindow,
       l2FailuresInWindow,
       l2RetriesInWindow,
@@ -1017,12 +1015,6 @@ export class FallbackPolicy {
       else if (item.state === HALF_OPEN) halfOpenCount += 1;
     }
     this._tierCounts.pinnedComponents = pinnedList.length;
-    const shared = this.metricsSink && typeof this.metricsSink === 'object' && this.metricsSink.tierCounts
-      ? this.metricsSink.tierCounts
-      : null;
-    if (shared) {
-      shared.pinnedComponents = pinnedList.length;
-    }
 
     const halfOpenSuccessRate = this._totals.halfOpenTrials > 0
       ? this._totals.halfOpenSuccesses / this._totals.halfOpenTrials

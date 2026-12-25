@@ -896,6 +896,7 @@ test('M133 adversarial: clock rollback must not permanently drop future window e
   time.set(100);
   assert.equal(policy.getState('x').reasonCounts[FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED], 1);
   assert.equal(policy.getState('x').windowReasonCounts.BOX_TOLERANCE_EXCEEDED, 0);
+  assert.equal(policy.getState('x').l3EventsInWindow, 0, 'future event is retained but outside the rolled-back window');
 
   // Rolling forward again makes the retained event count once more.
   time.set(600);
@@ -957,6 +958,37 @@ test('M133 adversarial: snapshot() reports pinnedComponents without mutating the
   tripDefaultPolicy({ policy, time }, 'sink-inst');
   assert.equal(policy.snapshot().tierCounts.pinnedComponents, 1);
   assert.equal(realMetrics.tierCounts.pinnedComponents, 0, 'read-only snapshot must not write back into the caller sink');
+});
+
+// makeHarness wraps metricsSink in a forwarding function, which hides the
+// object-sink branch; construct the policy directly for the real sink shape.
+test('M133 adversarial: snapshot() reads must not write back into a createMetrics() object sink', () => {
+  const time = makeClock(0);
+  const realMetrics = createMetrics();
+  const policy = createFallbackPolicy({
+    windowMs: DEFAULT_WINDOW_MS,
+    recoveryCooldownMs: 5000,
+    clock: time.clock,
+    metricsSink: realMetrics,
+  });
+  tripDefaultPolicy({ policy, time }, 'sink-direct');
+  assert.equal(policy.snapshot().tierCounts.pinnedComponents, 1);
+  assert.equal(realMetrics.tierCounts.pinnedComponents, 0, 'read-only snapshot must not write back into the caller sink');
+});
+
+test('M133 adversarial: an L3 during a rolled-back window must not trip early from future events', () => {
+  const { policy, time } = makeHarness({ maxL3PerWindow: 1 });
+  time.set(500);
+  policy.classifyResult('y', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED });
+  assert.equal(policy.classifyResult('y', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED }).circuitOpened, true);
+
+  time.set(100);
+  const res = policy.classifyResult('z', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED });
+  assert.equal(res.l3EventsInWindow, 1);
+  assert.equal(res.circuitOpened, false, 'a single in-window L3 must not exceed maxL3PerWindow=1');
+  assert.equal(res.pinned, false);
+  // The second in-window L3 at the rolled-back time trips on its own merit.
+  assert.equal(policy.classifyResult('z', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED }).circuitOpened, true);
 });
 
 test('M133 adversarial: late async bypass L3 settling after reset() must not resurrect the forgotten instance', async () => {
