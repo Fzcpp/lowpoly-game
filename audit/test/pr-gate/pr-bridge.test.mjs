@@ -171,6 +171,63 @@ test('resolveConfig：--apply 与 --check-auth 冲突拒绝', () => {
   );
 });
 
+// M198 r1 P2-1 回归：真实调用只认命令行 --apply，PR_BRIDGE_APPLY 环境变量不得绕过显式 flag（fail-closed 到 dry-run）。
+test('resolveConfig：PR_BRIDGE_APPLY 环境变量不能绕过 --apply（只认命令行 flag）', async () => {
+  for (const value of ['1', 'true', 'yes', 'TRUE']) {
+    assert.equal(
+      resolveConfig(['--head', 'feat/x'], { PR_BRIDGE_APPLY: value }).apply,
+      false,
+      `PR_BRIDGE_APPLY=${value} 不应启用 apply`,
+    );
+  }
+  // flag 本身仍是唯一开关：显式 --apply 仍生效，环境变量置 0 不干扰
+  assert.equal(resolveConfig(['--apply', '--head', 'feat/x'], { PR_BRIDGE_APPLY: '0' }).apply, true);
+  // 经 resolveConfig 的配置进 runBridge 时仍为 dry-run：零 mock fetch（无真实网络）
+  const config = resolveConfig(['--head', 'feat/x'], { PR_BRIDGE_APPLY: '1' });
+  let fetchCalls = 0;
+  const result = await runBridge(config, {
+    token: FAKE_TOKEN,
+    fetchImpl: async () => { fetchCalls += 1; throw new Error('dry-run must not fetch'); },
+  });
+  assert.equal(result.dryRun, true);
+  assert.equal(fetchCalls, 0);
+});
+
+// M198 r1 P2-2 回归：--check-auth 与 --dry-run 同传必须诚实拒绝，不能带着 dry-run 发真实 GET /user。
+test('resolveConfig：--check-auth 与 --dry-run 同传拒绝（conflicting-mode），--dry-run=false 不算冲突', () => {
+  assert.throws(
+    () => resolveConfig(['--check-auth', '--dry-run', '--head', 'feat/x'], {}),
+    (e) => e instanceof BridgeError && e.code === 'conflicting-mode',
+  );
+  assert.throws(
+    () => resolveConfig(['--dry-run', '--check-auth'], {}),
+    (e) => e instanceof BridgeError && e.code === 'conflicting-mode',
+  );
+  const onlyCheckAuth = resolveConfig(['--check-auth', '--dry-run=false'], {});
+  assert.equal(onlyCheckAuth.checkAuth, true);
+  assert.equal(onlyCheckAuth.dryRun, false);
+  const onlyDryRun = resolveConfig(['--dry-run', '--head', 'feat/x'], {});
+  assert.equal(onlyDryRun.dryRun, true);
+  assert.equal(onlyDryRun.apply, false);
+});
+
+test('模式矛盾（apply+dryRun / apply+checkAuth / checkAuth+dryRun）在 validate/runBridge 层任何 fetch 前拒绝', () => {
+  let fetchCalls = 0;
+  const fetchImpl = async () => { fetchCalls += 1; throw new Error('conflicting modes must not fetch'); };
+  // 校验同步抛错（runBridge 先同步校验再进异步）；吞掉修复前可能返回的浮动 promise 避免未处理拒绝污染红跑输出
+  const expectConflict = (cfg) => assert.throws(
+    () => {
+      const p = runBridge(cfg, { token: FAKE_TOKEN, fetchImpl });
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    },
+    (e) => e instanceof BridgeError && e.code === 'conflicting-mode',
+  );
+  expectConflict(baseConfig({ apply: true, dryRun: true }));
+  expectConflict(baseConfig({ apply: true, checkAuth: true }));
+  expectConflict(baseConfig({ apply: false, checkAuth: true, dryRun: true }));
+  assert.equal(fetchCalls, 0);
+});
+
 // ---- 配置校验（validateBridgeConfig 层，经 resolveConfig 与 runBridge 双路） ----
 
 test('校验：非法 state / review 与 ready-to-merge 缺 review-clean 均拒绝（不放宽合并准入）', () => {

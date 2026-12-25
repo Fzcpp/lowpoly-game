@@ -165,6 +165,23 @@ export const validateBridgeConfig = (config) => {
     });
   }
   if (config.mission != null) config.mission = String(config.mission).trim() || null;
+  // 模式唯一性（校验层兜底，resolveConfig 的 flag 层同口径）：三模式两两互斥，矛盾组合在任何请求前拒绝。
+  // --check-auth 与 --dry-run 同传尤其危险：CLI 层若只看 checkAuth 就会带着 dry-run 发真实请求，故在此硬拒绝。
+  if (config.apply === true && config.checkAuth === true) {
+    throw new BridgeError('conflicting-mode', '--apply 与 --check-auth 不能同时使用', {
+      nextStep: '二选一：--check-auth 只验证登录名；真正开 PR/评论/打标签请去掉 --check-auth 只写 --apply',
+    });
+  }
+  if (config.apply === true && config.dryRun === true) {
+    throw new BridgeError('conflicting-mode', '--apply 与 --dry-run 不能同时使用', {
+      nextStep: '默认即 dry-run；真实执行只写 --apply，不要同时写 --dry-run',
+    });
+  }
+  if (config.checkAuth === true && config.dryRun === true) {
+    throw new BridgeError('conflicting-mode', '--check-auth 与 --dry-run 不能同时使用', {
+      nextStep: '二选一：去掉 --dry-run 用 --check-auth 真实验证登录名；或去掉 --check-auth 看开 PR/评论/标签的 dry-run 计划（脚本不会带着 dry-run 发真实请求）',
+    });
+  }
   if (config.state === 'ready-to-merge' && config.review !== 'clean') {
     throw new BridgeError('review-required-for-ready', 'ready-to-merge 必须同时带 review=clean（评审结论标签门），拒绝放宽合并准入', {
       nextStep: '独立评审 clean 后用 --state ready-to-merge --review clean 重跑；有阻断意见时改用 changes-requested',
@@ -198,7 +215,8 @@ const envDefaults = (env) => {
     apiUrl: pick(source.PR_BRIDGE_API_URL) || DEFAULT_API_URL,
     draft: parseBool(source.PR_BRIDGE_DRAFT),
     push: parseBool(source.PR_BRIDGE_PUSH),
-    applyEnv: parseBool(source.PR_BRIDGE_APPLY),
+    // PR_BRIDGE_APPLY 不再作为启用真实调用的来源：apply 只认命令行 --apply（任务书「显式 --apply 才真实调用」，M198 r1 P2-1）。
+    // 环境变量 set 了 PR_BRIDGE_APPLY 也只会保持 dry-run，杜绝 CI/父进程环境误带变量绕过显式确认。
   };
 };
 
@@ -237,11 +255,12 @@ const parseBoolFlagValue = (flag, raw) => {
 
 // CLI/环境配置解析（纯函数，不读文件不发请求；--body-file/--comment-file 由 CLI 入口读入）。
 // 优先级：命令行 flag > PR_BRIDGE_* 环境变量 > GITHUB_REPOSITORY > 安全默认值。
+// 例外：apply（真实调用开关）只认命令行 --apply，PR_BRIDGE_APPLY 环境变量不启用（M198 r1 P2-1，fail-closed 到 dry-run）。
 export const resolveConfig = (argv = [], env = process.env) => {
   const args = Array.isArray(argv) ? argv.map(String) : [];
   const defaults = envDefaults(env);
   const config = {
-    apply: defaults.applyEnv,
+    apply: false,
     dryRun: false,
     checkAuth: false,
     owner: defaults.owner,
@@ -316,6 +335,13 @@ export const resolveConfig = (argv = [], env = process.env) => {
   if (config.apply && config.dryRun) {
     throw new BridgeError('conflicting-mode', '--apply 与 --dry-run 不能同时使用', {
       nextStep: '默认即 dry-run；真实执行只写 --apply，不要同时写 --dry-run',
+    });
+  }
+  if (config.checkAuth && config.dryRun) {
+    // P2-2：check-auth 是真实只读请求，dry-run 在该路径没有计划语义；同传直接拒绝，绝不带着 dry-run 发请求。
+    // 注：--dry-run=false 写出 false 则不算冲突（见 flag 值解析），可正常单用 --check-auth。
+    throw new BridgeError('conflicting-mode', '--check-auth 与 --dry-run 不能同时使用', {
+      nextStep: '二选一：去掉 --dry-run 用 --check-auth 真实验证登录名；或去掉 --check-auth 看开 PR/评论/标签的 dry-run 计划（脚本不会带着 dry-run 发真实请求）',
     });
   }
   if (config.dryRun) config.apply = false;
