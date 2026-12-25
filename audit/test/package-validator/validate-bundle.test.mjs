@@ -653,6 +653,12 @@ test('adversarial: duplicate templateId in SEC_TEMPLATE_EXT is rejected', () => 
   const res = validateAir1Bytes(pkg);
   assert.equal(res.ok, false, `duplicate templateId must be rejected, got errors=${JSON.stringify(res.errors)}`);
   assert.ok(hasErrorCode(res, 'TEMPLATE_ID_DUPLICATE'));
+
+  // Symmetric opt-out with allowDuplicateTemplateKeys (R1 P2-2): the compiler
+  // defaults templateId to templateSourceStrIdx, so two templates compiled
+  // from the same source string legitimately share an id.
+  assert.equal(validateAir1Bytes(pkg, { allowDuplicateTemplateIds: true }).ok, true,
+    JSON.stringify(validateAir1Bytes(pkg, { allowDuplicateTemplateIds: true }).errors));
 });
 
 test('adversarial: overlapping template node/slot/statePatch ranges are rejected', () => {
@@ -733,6 +739,55 @@ test('adversarial: duplicate slot name and overlapping slot target cells within 
   const aliasRes = validateAir1Bytes(aliasCell);
   assert.equal(aliasRes.ok, false, `overlapping slot target cells in one template must be rejected, got errors=${JSON.stringify(aliasRes.errors)}`);
   assert.ok(hasErrorCode(aliasRes, 'SLOT_TARGET_OVERLAP'));
+});
+
+test('adversarial R1: two slots naming equal text via different string-pool indices are rejected', () => {
+  const pkg = new Uint8Array(compileAir1Package({
+    schemaHash: EXPECTED_SCHEMA_HASH,
+    templates: [{
+      templateSourceId: 'dn2/a.ts:1:1',
+      templateKeyU32: 0x55550002,
+      nodes: [{ parentLocalIndex: null, tag: 'div' }],
+      slots: [
+        { name: 'aaaaa', kind: 'text', targetType: 'u32', byteOffset: 0, ownerNodeLocalIndex: 0 },
+        { name: 'bbbbb', kind: 'image', targetType: 'u32', byteOffset: 4, ownerNodeLocalIndex: 0 },
+      ],
+      defaultU32: [0, 0],
+    }],
+  })).slice();
+  assert.equal(validateAir1Bytes(pkg).ok, true, JSON.stringify(validateAir1Bytes(pkg).errors));
+
+  // Hand-craft a pool alias: rewrite slot1's string units in place so its
+  // decoded text equals slot0's, while nameStrIdx values stay distinct.
+  const aliasName = pkg.slice();
+  const dv = new DataView(aliasName.buffer, aliasName.byteOffset, aliasName.byteLength);
+  const stringsEntry = findSectionEntry(aliasName, SEC_STRINGS);
+  const stringCount = dv.getUint32(stringsEntry.byteOffset, true);
+  const offsetsBase = stringsEntry.byteOffset + 12;
+  const unitsBase = offsetsBase + (stringCount + 1) * 4;
+  const readUnits = (idx) => {
+    const start = dv.getUint32(offsetsBase + idx * 4, true);
+    const end = dv.getUint32(offsetsBase + (idx + 1) * 4, true);
+    const out = [];
+    for (let u = start; u < end; u += 1) out.push(dv.getUint16(unitsBase + u * 2, true));
+    return out;
+  };
+  const extEntry = findSectionEntry(aliasName, SEC_SLOT_META_EXT);
+  const name0 = dv.getUint32(extEntry.byteOffset, true);
+  const name1 = dv.getUint32(extEntry.byteOffset + 20, true);
+  assert.notEqual(name0, name1, 'fixture must start with distinct name indices');
+  const name0Units = readUnits(name0);
+  const start1 = dv.getUint32(offsetsBase + name1 * 4, true);
+  const len1 = dv.getUint32(offsetsBase + (name1 + 1) * 4, true) - start1;
+  assert.equal(len1, name0Units.length, 'fixture slot names must have equal unit length');
+  for (let u = 0; u < name0Units.length; u += 1) {
+    dv.setUint16(unitsBase + (start1 + u) * 2, name0Units[u], true);
+  }
+  assert.deepEqual(readUnits(name1), name0Units, 'fixture must decode to identical text at both indices');
+
+  const res = validateAir1Bytes(aliasName);
+  assert.equal(res.ok, false, `equal slot name text via different pool indices must be rejected, got errors=${JSON.stringify(res.errors)}`);
+  assert.ok(hasErrorCode(res, 'SLOT_NAME_DUPLICATE'));
 });
 
 test('adversarial: drawPlan owner is checked even when slotCount=0', () => {

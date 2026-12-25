@@ -883,7 +883,24 @@ function f32FromBits(bits) {
   return f32Scratch.getFloat32(0, true);
 }
 
+function stringTextKey(stringInfo, dv, stringsSec, idx) {
+  if (!stringInfo || !stringsSec || !stringInfo.offsets || idx < 0 || idx >= stringInfo.stringCount) return null;
+  const start = stringInfo.offsets[idx];
+  const end = stringInfo.offsets[idx + 1];
+  if (start === undefined || end === undefined || end < start || end > stringInfo.unitCount) return null;
+  const unitsBase = stringsSec.byteOffset + 12 + (stringInfo.stringCount + 1) * 4;
+  const parts = [];
+  for (let u = start; u < end; u += 8192) {
+    const chunkEnd = Math.min(end, u + 8192);
+    const chunk = [];
+    for (let p = u; p < chunkEnd; p += 1) chunk.push(dv.getUint16(unitsBase + p * 2, true));
+    parts.push(String.fromCharCode.apply(null, chunk));
+  }
+  return parts.join('');
+}
+
 function checkTemplatesAndNodes(byType, dv, stringInfo, slotInfo, patchInfo, fileLength, report, options) {
+  const stringsSecForNames = byType.get(SEC_STRINGS);
   const { errors } = report;
   const tplSec = byType.get(SEC_TEMPLATES);
   const tplExtSec = byType.get(SEC_TEMPLATE_EXT);
@@ -1046,12 +1063,14 @@ function checkTemplatesAndNodes(byType, dv, stringInfo, slotInfo, patchInfo, fil
         seenTemplateKeys.set(templateKeyU32, t);
       }
       if (seenTemplateIds.has(templateId)) {
-        errors.push({
-          code: 'TEMPLATE_ID_DUPLICATE',
-          sectionType: SEC_TEMPLATE_EXT,
-          message: `duplicate templateId ${templateId} at template[${seenTemplateIds.get(templateId)}] and template[${t}] within the same package`,
-          detail: { templateId, firstTemplateIndex: seenTemplateIds.get(templateId), duplicateTemplateIndex: t },
-        });
+        if (!options.allowDuplicateTemplateIds) {
+          errors.push({
+            code: 'TEMPLATE_ID_DUPLICATE',
+            sectionType: SEC_TEMPLATE_EXT,
+            message: `duplicate templateId ${templateId} at template[${seenTemplateIds.get(templateId)}] and template[${t}] within the same package`,
+            detail: { templateId, firstTemplateIndex: seenTemplateIds.get(templateId), duplicateTemplateIndex: t },
+          });
+        }
       } else {
         seenTemplateIds.set(templateId, t);
       }
@@ -1124,15 +1143,17 @@ function checkTemplatesAndNodes(byType, dv, stringInfo, slotInfo, patchInfo, fil
         if (!sm) continue;
         const nameStrIdx = sm.nameStrIdx;
         if (nameStrIdx !== null && nameStrIdx !== undefined && !(stringInfo && stringInfo.valid && nameStrIdx >= stringInfo.stringCount)) {
-          if (seenSlotNames.has(nameStrIdx)) {
+          const nameText = stringTextKey(stringInfo, dv, stringsSecForNames, nameStrIdx);
+          const nameKey = nameText !== null ? `t:${nameText}` : `i:${nameStrIdx}`;
+          if (seenSlotNames.has(nameKey)) {
             push({
               code: 'SLOT_NAME_DUPLICATE',
               sectionType: SEC_SLOT_META_EXT,
-              message: `template[${t}] duplicate slot nameStrIdx ${nameStrIdx} at slot[${seenSlotNames.get(nameStrIdx)}] and slot[${s}]`,
-              detail: { templateIndex: t, slotIndex: s, firstSlotIndex: seenSlotNames.get(nameStrIdx), nameStrIdx },
+              message: `template[${t}] duplicate slot name '${nameText !== null ? nameText : nameStrIdx}' at slot[${seenSlotNames.get(nameKey)}] and slot[${s}]`,
+              detail: { templateIndex: t, slotIndex: s, firstSlotIndex: seenSlotNames.get(nameKey), nameStrIdx, nameText },
             });
           } else {
-            seenSlotNames.set(nameStrIdx, s);
+            seenSlotNames.set(nameKey, s);
           }
         }
         if (sm.targetType !== null && sm.targetPoolKey) {
@@ -1685,6 +1706,8 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
   const { resolve } = normalizeFileEntries(filesMapOrArrayBufferMap);
   const allowDuplicateTemplateKeys = opts.allowDuplicateTemplateKeys === true
     || manifest.allowDuplicateTemplateKeys === true;
+  const allowDuplicateTemplateIds = opts.allowDuplicateTemplateIds === true
+    || manifest.allowDuplicateTemplateIds === true;
   const manifestHashes = manifest.hashes || {};
   const expectedVersion = opts.expectedVersion !== undefined ? opts.expectedVersion : (manifest.formatVersion ?? FORMAT_VERSION);
   const defaultSchemaHash = opts.expectedSchemaHash !== undefined
@@ -1791,6 +1814,7 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
       expectedEngineHash: gm.engineHash !== undefined && gm.engineHash !== null ? gm.engineHash : defaultEngineHash,
       expectedFontProfileHash: gm.fontProfileHash !== undefined && gm.fontProfileHash !== null ? gm.fontProfileHash : defaultFontProfileHash,
       allowDuplicateTemplateKeys,
+      allowDuplicateTemplateIds,
     });
     for (const e of single.errors) {
       errors.push({
