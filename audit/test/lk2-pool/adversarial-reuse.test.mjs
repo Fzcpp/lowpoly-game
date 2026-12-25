@@ -101,10 +101,12 @@ test('object-form free matches the full handle identity (owner, baseId, nodeCoun
   assert.throws(() => allocator.freeBlock(staleCopy), StaleBlockError, 'stale snapshot copy rejected');
   assert.equal(allocator.owns('victim', current.baseId), true);
 
-  assert.equal(allocator.freeBlock({
+  assert.equal(allocator.freeBlock(allocator.blocksOf('victim')[0]).freed, true,
+    'a snapshot minted from the live block still frees it exactly once');
+  assert.throws(() => allocator.freeBlock({
     ownerId: current.ownerId, baseId: current.baseId, nodeCount: current.nodeCount,
     span: current.span, alignTo: current.alignTo,
-  }).freed, true, 'exact-shape object still works');
+  }), StaleBlockError, 'hand-built shape copies carry no snapshot token and cannot free');
   assert.equal(allocator.owns('victim', current.baseId), false);
 
   // Bare {ownerId, baseId} carries exactly the authority of the two-arg form.
@@ -259,4 +261,125 @@ test('TreeKeyPool class export is directly constructible with symmetric behavior
   const pool = new TreeKeyPool({ size: 1 });
   const lease = pool.acquire('owner-A');
   assert.equal(pool.release(lease).released, true);
+});
+
+// ---------------------------------------------------------------------------
+// R1-round-2 residuals (m138-rev-r1 P2-1/P2-2 + m138-rev-r2 P2-1/P2-2/P2-3)
+// ---------------------------------------------------------------------------
+
+test('R1-P2-1: a lease minted by another TreeKeyPool instance cannot release this pool slot (object form)', () => {
+  const p1 = createTreeKeyPool({ size: 1 });
+  const p2 = createTreeKeyPool({ size: 1 });
+  const mine = p1.acquire('shared-owner');
+  const foreign = p2.acquire('shared-owner');
+  assert.equal(foreign.slotIndex, mine.slotIndex);
+  assert.equal(foreign.generation, mine.generation);
+  assert.equal(foreign.ownerId, mine.ownerId);
+
+  assert.throws(() => p1.release(foreign), StaleLeaseError, 'foreign branded lease is rejected by identity, not by trailing args');
+  assert.equal(p1.checkLease(mine).ok, true, 'p1 lease survives cross-pool release attempt');
+  assert.equal(p2.checkLease(foreign).ok, true);
+  assert.deepEqual(p1.release(mine), { released: true });
+  assert.deepEqual(p2.release(foreign), { released: true });
+});
+
+test('R1-P2-1: branded lease checks reject foreign pools while plain positional shapes keep working', () => {
+  const p1 = createTreeKeyPool({ size: 1 });
+  const p2 = createTreeKeyPool({ size: 1 });
+  const mine = p1.acquire('shared-owner');
+  const foreign = p2.acquire('shared-owner');
+
+  assert.throws(() => p1.checkLease(foreign), StaleLeaseError, 'foreign lease does not validate against p1');
+  assert.equal(p1.checkLease(mine).ok, true);
+  assert.throws(() => p1.assertLease(foreign), StaleLeaseError);
+  assert.throws(() => p1.touch(foreign), StaleLeaseError);
+  assert.throws(() => p1.pin(foreign), StaleLeaseError);
+  assert.throws(() => p1.unpin(foreign), StaleLeaseError);
+  assert.equal(p1.isPinned(foreign), false, 'foreign lease does not observe p1 pin state');
+  assert.equal(p1.inspectSlot(mine.slotIndex).pinCount, 0, 'foreign pin attempt left no trace');
+
+  // Positional form is an explicit (slotIndex, generation, ownerId) claim and
+  // stays valid — the brand only binds the object form.
+  assert.equal(p1.checkLease(mine.slotIndex, mine.generation, 'shared-owner').ok, true);
+  assert.deepEqual(p1.release({ slotIndex: mine.slotIndex, generation: mine.generation, ownerId: 'shared-owner' }), { released: true },
+    'plain-object shape without brand still works as a positional claim');
+  assert.deepEqual(p2.release(foreign), { released: true });
+});
+
+test('R1-P2-2/R2-P2-1: stale blocksOf snapshot with identical shape cannot free the successor block', () => {
+  const allocator = createNodeIdAllocator({ alignTo: 256, maxNodeId: 65536 });
+  const first = allocator.allocateBlock('victim', 10);
+  const snapshot = allocator.blocksOf('victim')[0];
+  assert.deepEqual(
+    { ownerId: snapshot.ownerId, baseId: snapshot.baseId, nodeCount: snapshot.nodeCount, span: snapshot.span, alignTo: snapshot.alignTo },
+    { ownerId: first.ownerId, baseId: first.baseId, nodeCount: first.nodeCount, span: first.span, alignTo: first.alignTo },
+  );
+  allocator.freeBlock(first);
+  const successor = allocator.allocateBlock('victim', 10);
+  assert.equal(successor.baseId, first.baseId, 'successor reuses the same address with the identical shape');
+
+  assert.throws(() => allocator.freeBlock(snapshot), StaleBlockError,
+    'stale snapshot copy must not release the new block even when the shape matches exactly');
+  assert.equal(allocator.owns('victim', successor.baseId), true, 'successor block survives stale snapshot replay');
+
+  const fresh = allocator.blocksOf('victim')[0];
+  assert.equal(allocator.freeBlock(fresh).freed, true, 'a snapshot taken from the live block still frees it exactly once');
+  assert.equal(allocator.owns('victim', successor.baseId), false);
+  assert.throws(() => allocator.freeBlock(fresh), StaleBlockError, 'replaying the same snapshot is stale after free');
+});
+
+test('R1-P2-2/R2-P2-1: listBlocks/findBlock snapshots cannot free a same-shape successor, but live snapshots can', () => {
+  const allocator = createNodeIdAllocator({ alignTo: 256, maxNodeId: 65536 });
+  const first = allocator.allocateBlock('victim', 10);
+  const listed = allocator.listBlocks()[0];
+  const found = allocator.findBlock(first.baseId);
+  allocator.freeBlock(first);
+  const successor = allocator.allocateBlock('victim', 10);
+  assert.equal(successor.baseId, first.baseId);
+
+  assert.throws(() => allocator.freeBlock(listed), StaleBlockError);
+  assert.throws(() => allocator.freeBlock(found), StaleBlockError);
+  assert.equal(allocator.owns('victim', successor.baseId), true);
+
+  assert.equal(allocator.freeBlock(allocator.listBlocks()[0]).freed, true, 'fresh listBlocks snapshot frees the live block');
+});
+
+test('R2-P2-2: REJECT policy fails fast — acquireAsync rejects immediately and never enqueues', async () => {
+  const pool = createTreeKeyPool({ size: 1, policy: 'reject' });
+  const held = pool.acquire('holder');
+  assert.equal(pool.policy, 'reject');
+
+  const late = pool.acquireAsync('late');
+  assert.equal(pool.queueLength, 0, 'REJECT must not queue a waiter');
+  await assert.rejects(late, PoolExhaustedError);
+  assert.equal(pool.queueLength, 0);
+
+  assert.throws(() => pool.acquire('sync-late'), PoolExhaustedError);
+  assert.equal(pool.checkLease(held).ok, true, 'holder untouched by rejected borrows');
+
+  assert.deepEqual(pool.release(held), { released: true });
+  const next = pool.acquire('next');
+  assert.equal(next.slotIndex, held.slotIndex);
+  assert.ok(next.generation > held.generation);
+  assert.deepEqual(pool.release(next), { released: true });
+});
+
+test('R2-P2-3: dual-form calls are rejected by argument count, including explicit undefined trailing args', () => {
+  const pool = createTreeKeyPool({ size: 1 });
+  const lease = pool.acquire('owner-A');
+
+  for (const invoke of [
+    () => pool.release(lease, undefined, undefined),
+    () => pool.release(lease, undefined),
+    () => pool.checkLease(lease, undefined, undefined),
+    () => pool.touch(lease, undefined, undefined),
+    () => pool.assertLease(lease, undefined),
+    () => pool.pin(lease, undefined, undefined),
+    () => pool.unpin(lease, undefined),
+    () => pool.isPinned(lease, undefined, undefined),
+  ]) {
+    assert.throws(invoke, TypeError, 'lease object plus any trailing positional argument is a dual-form call');
+  }
+  assert.equal(pool.checkLease(lease).ok, true, 'lease survives rejected dual-form calls');
+  assert.deepEqual(pool.release(lease), { released: true });
 });

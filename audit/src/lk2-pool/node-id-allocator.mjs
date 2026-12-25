@@ -52,6 +52,19 @@ function assertOwnerId(ownerId, label) {
 }
 
 const HANDLE_BRAND = Symbol('lk2-pool.nodeIdHandle');
+const SNAPSHOT_TOKEN = Symbol('lk2-pool.nodeIdSnapshot');
+
+function snapshotOfRecord(record) {
+  const snapshot = {
+    ownerId: record.ownerId,
+    baseId: record.baseId,
+    nodeCount: record.nodeCount,
+    span: record.span,
+    alignTo: record.alignTo,
+  };
+  Object.defineProperty(snapshot, SNAPSHOT_TOKEN, { value: record._snapshotToken, enumerable: false });
+  return snapshot;
+}
 
 function makeHandle(ownerId, baseId, nodeCount, span, alignTo, record, allocator) {
   const endId = baseId + span - 1;
@@ -129,6 +142,7 @@ export class NodeIdAllocator {
     this._free = [{ start: firstBaseId, end: this._endExclusive }];
     this._blocks = new Map();
     this._sortedBases = [];
+    this._snapshotSeq = 0;
   }
 
   get alignTo() { return this._alignTo; }
@@ -197,7 +211,8 @@ export class NodeIdAllocator {
       if (nextFreeBase < range.end) replacements.push({ start: nextFreeBase, end: range.end });
       this._free.splice(i, 1, ...replacements);
 
-      const record = { ownerId, baseId, nodeCount, span, alignTo };
+      this._snapshotSeq += 1;
+      const record = { ownerId, baseId, nodeCount, span, alignTo, _snapshotToken: this._snapshotSeq };
       const handle = makeHandle(ownerId, baseId, nodeCount, span, alignTo, record, this);
       this._blocks.set(baseId, record);
       insertSorted(this._sortedBases, baseId);
@@ -254,7 +269,8 @@ export class NodeIdAllocator {
           && handleIdentity.baseId === record.baseId
           && handleIdentity.nodeCount === record.nodeCount
           && handleIdentity.span === record.span
-          && handleIdentity.alignTo === record.alignTo;
+          && handleIdentity.alignTo === record.alignTo
+          && handleIdentity[SNAPSHOT_TOKEN] === record._snapshotToken;
       }
       if (!identityOk) {
         throw new StaleBlockError(`freeBlock: handle [baseId=${baseId}] does not match the live block identity`, { baseId });
@@ -332,14 +348,14 @@ export class NodeIdAllocator {
     if (!Number.isInteger(nodeId)) return null;
     const record = this._recordForNodeId(nodeId);
     if (!record || nodeId >= record.baseId + record.span) return null;
-    return { ...record };
+    return snapshotOfRecord(record);
   }
 
   blocksOf(ownerId) {
     assertOwnerId(ownerId, 'blocksOf');
     const out = [];
     for (const record of this._blocks.values()) {
-      if (record.ownerId === ownerId) out.push({ ...record });
+      if (record.ownerId === ownerId) out.push(snapshotOfRecord(record));
     }
     out.sort((a, b) => a.baseId - b.baseId);
     return out;
@@ -347,7 +363,7 @@ export class NodeIdAllocator {
 
   listBlocks() {
     const out = [];
-    for (const record of this._blocks.values()) out.push({ ...record });
+    for (const record of this._blocks.values()) out.push(snapshotOfRecord(record));
     out.sort((a, b) => a.baseId - b.baseId);
     return out;
   }
