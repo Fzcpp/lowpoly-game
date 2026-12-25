@@ -574,3 +574,70 @@ test('M131 对抗回归：签名派生 base key 对类序不敏感且与 HTML �
   const sigB = shapeKeysFromSignature('root(div.is-active.box())', { normalized: true }).componentShapeKey;
   assert.equal(sigA, sigB, '签名类序变化不得改变 normalized base key');
 });
+
+test('M200 对抗回归：主键三元组完全相同（仅无关载荷不同）时平局裁决与注册顺序无关', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const mkSame = (marker) => ({
+    templateId: 'same-id', templateSourceId: 'src/s.ts:1:1',
+    componentShapeKey: shape.componentShapeKey, tagShapeKey: shape.tagShapeKey,
+    variantKeys: ['default'], marker,
+  });
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const fwd = createTemplateSelector({ registryEntries: [mkSame('first'), mkSame('second')] }).matchElement(el);
+  const rev = createTemplateSelector({ registryEntries: [mkSame('second'), mkSame('first')] }).matchElement(el);
+  assert.equal(fwd.matched, true);
+  assert.equal(rev.template.marker, fwd.template.marker, '三元组全同仅 marker 不同时，胜出者不得随注册顺序翻转');
+});
+
+test('M200 对抗回归：仅 variantKeys 不同的同分候选裁决与注册顺序无关', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const mkEmpty = (variantKeys) => ({
+    templateId: '', componentShapeKey: shape.componentShapeKey, tagShapeKey: shape.tagShapeKey, variantKeys,
+  });
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const ab = createTemplateSelector({ registryEntries: [mkEmpty(['onlyA']), mkEmpty(['onlyB'])] }).matchElement(el);
+  const ba = createTemplateSelector({ registryEntries: [mkEmpty(['onlyB']), mkEmpty(['onlyA'])] }).matchElement(el);
+  assert.equal(ab.matched, true);
+  assert.equal(ba.variantKey, ab.variantKey, 'variantKeys 不同的同分候选胜出 variantKey 不得随注册顺序变化');
+  assert.ok(['onlyA', 'onlyB'].includes(ab.variantKey));
+});
+
+test('M200 对抗回归：返回的 template 与暴露 entries 均为隔离副本，外部突变不得污染后续裁决', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const entry = {
+    templateId: 'alias-target', templateSourceId: 'src/a.ts:1:1',
+    componentShapeKey: shape.componentShapeKey, tagShapeKey: shape.tagShapeKey, variantKeys: ['default'],
+  };
+  const sel = createTemplateSelector({ registryEntries: [entry] });
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const r1 = sel.matchElement(el);
+  assert.equal(r1.templateId, 'alias-target');
+  r1.template.templateId = 'HACKED';
+  r1.template.componentShapeKey = 'cs_hacked00000000';
+  const r2 = sel.matchElement(el);
+  assert.equal(r2.matched, true, '突变返回的 template 不得破坏已建索引裁决');
+  assert.equal(r2.templateId, 'alias-target');
+  assert.equal(sel.entries[0].templateId, 'alias-target', '暴露的 entries 不得被返回副本突变污染');
+  try { sel.entries[0].variantKeys.push('sneak'); } catch { /* 冻结时抛错同样接受 */ }
+  const r3 = sel.matchElement(el, { context: { variantKey: 'sneak' } });
+  assert.equal(r3.matched, false, '经 entries 注入的变体不得被当作已注册变体命中');
+  assert.equal(sel.matchElement(el).templateId, 'alias-target');
+});
+
+test('M200 补强：空 componentShapeKey 的条目永不命中；同一对象重复注册不改变裁决', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const emptySel = createTemplateSelector({ registryEntries: [{
+    templateId: 'empty-key', templateSourceId: 'src/e.ts:1:1',
+    componentShapeKey: '', tagShapeKey: 'root(span())', variantKeys: ['default'],
+  }] });
+  assert.equal(emptySel.matchElement(el).matched, false, 'componentShapeKey 为空串的条目不得误命中真实元素');
+
+  const sameObj = {
+    templateId: 'dup', templateSourceId: 'src/d.ts:1:1',
+    componentShapeKey: shape.componentShapeKey, tagShapeKey: shape.tagShapeKey, variantKeys: ['default'],
+  };
+  const dupSel = createTemplateSelector({ registryEntries: [sameObj, sameObj] });
+  assert.equal(dupSel.size, 2);
+  assert.equal(dupSel.matchElement(el).templateId, 'dup');
+});

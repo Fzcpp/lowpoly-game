@@ -13,11 +13,31 @@ function compareCodeUnits(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function stableStringifyForSort(value, seen) {
+  if (value === null || value === undefined) return '';
+  const t = typeof value;
+  if (t === 'string') return value;
+  if (t === 'number' || t === 'boolean' || t === 'bigint') return String(value);
+  if (t !== 'object') return String(value);
+  const cache = seen || new Set();
+  if (cache.has(value)) return '[circular]';
+  cache.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => stableStringifyForSort(item, cache)).join(',')}]`;
+    }
+    const keys = Object.keys(value).sort(compareCodeUnits);
+    return `{${keys.map((k) => `${k}:${stableStringifyForSort(value[k], cache)}`).join(',')}}`;
+  } finally {
+    cache.delete(value);
+  }
+}
+
 function entrySortKey(entry) {
   const templateId = entry.templateId === undefined || entry.templateId === null ? '' : String(entry.templateId);
   const templateSourceId = entry.templateSourceId === undefined || entry.templateSourceId === null ? '' : String(entry.templateSourceId);
   const componentShapeKey = entry.componentShapeKey === undefined || entry.componentShapeKey === null ? '' : String(entry.componentShapeKey);
-  return `${templateId}\u0000${templateSourceId}\u0000${componentShapeKey}`;
+  return `${templateId}\u0000${templateSourceId}\u0000${componentShapeKey}\u0000${stableStringifyForSort(entry)}`;
 }
 
 function stableEntryOrder(entries) {
@@ -48,6 +68,22 @@ function cloneRegistryValue(value, seen) {
     }
   }
   return out;
+}
+
+function deepFreezeRegistryValue(value, seen) {
+  if (value === null || typeof value !== 'object') return value;
+  const cache = seen || new Set();
+  if (cache.has(value)) return value;
+  cache.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) deepFreezeRegistryValue(item, cache);
+  } else {
+    for (const key of Object.keys(value)) deepFreezeRegistryValue(value[key], cache);
+    for (const key of Object.getOwnPropertySymbols(value)) {
+      if (Object.prototype.propertyIsEnumerable.call(value, key)) deepFreezeRegistryValue(value[key], cache);
+    }
+  }
+  return Object.freeze(value);
 }
 
 function collectStateClasses(elInfo) {
@@ -549,7 +585,7 @@ export function createTemplateSelector(options = {}) {
   const rawEntries = Array.isArray(options && options.registryEntries) ? options.registryEntries.slice() : [];
   const entries = rawEntries
     .filter((e) => e && typeof e === 'object')
-    .map((e) => cloneRegistryValue(e));
+    .map((e) => deepFreezeRegistryValue(cloneRegistryValue(e)));
   const byComponentShapeKey = new Map();
   const byVariantShapeKey = new Map();
   const byBaseShapeKey = new Map();
@@ -579,11 +615,12 @@ export function createTemplateSelector(options = {}) {
   }
 
   function finishMatch(entry, matchTier, variantKey, elInfo, context) {
+    const templateCopy = cloneRegistryValue(entry);
     const base = {
       matched: true,
       tier: 2,
       matchTier,
-      template: entry,
+      template: templateCopy,
       templateId: entry.templateId !== undefined ? entry.templateId : null,
       templateSourceId: entry.templateSourceId !== undefined ? entry.templateSourceId : null,
       componentShapeKey: entry.componentShapeKey !== undefined ? entry.componentShapeKey : null,
@@ -599,7 +636,7 @@ export function createTemplateSelector(options = {}) {
         tier: 2,
         downgradeReason: 'l1-not-admitted',
         matchTier,
-        template: entry,
+        template: templateCopy,
         templateId: base.templateId,
         templateSourceId: base.templateSourceId,
         variantKey: base.variantKey,
