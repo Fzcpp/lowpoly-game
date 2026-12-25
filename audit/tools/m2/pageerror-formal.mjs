@@ -28,8 +28,12 @@
 //   - non-favicon 404: only 404 response events carrying a URL are accepted
 //     (`http404s`: URL strings or { url, status? } records; a numeric count is
 //     rejected because the favicon exception cannot be applied without the
-//     URL). Favicon URLs (favicon / favicon.ico / favicon.svg / favicon.png,
-//     path-prefix match, query ignored) are excluded from the count.
+//     URL). Favicon URLs are excluded from the count: the final path segment
+//     must be exactly `favicon`, `favicon.ico` / `favicon.svg` / `favicon.png`
+//     (case-insensitive, query/hash ignored), or the explicit sized form
+//     `favicon-<W>x<H>.ico|svg|png` (e.g. `/assets/favicon-32x32.png`). Other
+//     `/favicon...` names (`/favicon-other.js`, `/favicon-maker/game.js`,
+//     `/favicon.ico.bak`, `/favicon.ico2`) are NOT favicons and count.
 //   - unhandledRejections / whiteScreens / crashes: raw event arrays (length),
 //     non-negative integer counts, and (for whiteScreens / crashes) booleans
 //     are accepted; pageErrors accepts event arrays or non-negative integer
@@ -37,6 +41,12 @@
 //   - 9-game completeness: the trace set must cover exactly the M2 nine games
 //     (M2_FORMAL_GAMES). An unknown gameId, a missing game, an unknown arm
 //     name or a duplicate (gameId, arm) pair rejects the whole input.
+//   - allowed arms: the M310 remote sweep arms (`native`, `native-again`,
+//     `bridge-guard`) plus the M343 local dual-run ABBA arms (`opt-in`,
+//     `opt-in-again`; `OPTIN_DUAL_ARMS` in tools/m2/optin-arm.mjs). Arm
+//     aliases are not normalized here — only exact canonical names are
+//     accepted. Arm coverage within a game is caller-trusted: one complete
+//     arm is enough to measure a game, every present arm must be complete.
 //
 // Fail-closed input hygiene (M344/M346 pattern):
 //   - every consumed field is read exactly once from own enumerable
@@ -52,13 +62,19 @@
 //   - the input is never mutated; the returned result/section (including
 //     errors/warnings) is deep-frozen.
 //
-// The input envelope is a trace array or `{ schemaVersion?, traces: [...] }`
-// where schemaVersion (when present) must be 'm2-pageerror-sweep/1'. M310's
-// dual-run *report* (`m2-dom-p0/1`, gameResults/pageErrorSummary) is rejected
-// as input: it is a derived report, not raw traces. Feeding M310 raw-traces
-// (which only carry pageErrors) is accepted as an envelope, but the four
-// unrecorded channels make every game measured=false — the M310 reference
-// sweep is not §2.1 formal evidence.
+// The input envelope is a trace array or `{ schemaVersion?, traces: [...] }`.
+// schemaVersion (when present) must be 'm2-pageerror-sweep/1' or the M343
+// local-dual-run raw envelope 'm2-optin-dual-run-raw/1' (written by
+// tools/m2/local-dual-run.mjs as `{ schemaVersion, mission: 'M343', traces }`;
+// extra camelCase metadata is tolerated); callers holding only the raw
+// `traces` array may pass it directly. M310's dual-run *report*
+// (`m2-dom-p0/1`, gameResults/pageErrorSummary) and M343's *report*
+// (`m2-dom-p0-optin/1` / `m2-optin-dual-run/1`) are rejected as input: they
+// are derived reports, not raw traces. Feeding M310 raw-traces (only
+// pageErrors) or M343 raw-traces (pageErrors plus flowError/completedArm/
+// expectedSteps) is accepted, but the four unrecorded channels
+// (http404s/unhandledRejections/whiteScreens/crashes) make every game
+// measured=false — neither reference sweep is §2.1 formal evidence.
 //
 // This module performs no browser access, no file writes, no reports/ writes
 // and relaxes no hard-gate threshold.
@@ -66,6 +82,11 @@
 import { M2_FORMAL_GAMES } from './formal-gate-schema.mjs';
 
 export const M2_PAGEERROR_SWEEP_SCHEMA_VERSION = 'm2-pageerror-sweep/1';
+export const M2_PAGEERROR_OPTIN_DUAL_RUN_RAW_SCHEMA_VERSION = 'm2-optin-dual-run-raw/1';
+export const M2_PAGEERROR_ACCEPTED_ENVELOPE_SCHEMAS = Object.freeze([
+  M2_PAGEERROR_SWEEP_SCHEMA_VERSION,
+  M2_PAGEERROR_OPTIN_DUAL_RUN_RAW_SCHEMA_VERSION,
+]);
 export const M2_PAGEERROR_FORMAL_GAMES = Object.freeze([...M2_FORMAL_GAMES]);
 
 export const M2_PAGEERROR_ALLOWED_ARMS = Object.freeze([
@@ -73,6 +94,7 @@ export const M2_PAGEERROR_ALLOWED_ARMS = Object.freeze([
   'native-again',
   'bridge-guard',
   'opt-in',
+  'opt-in-again',
 ]);
 
 export const M2_PAGEERROR_PER_GAME_FIELDS = Object.freeze([
@@ -93,7 +115,10 @@ export const M2_PAGEERROR_TOTAL_FIELDS = Object.freeze([
 
 const GAME_SET = new Set(M2_PAGEERROR_FORMAL_GAMES);
 const ARM_SET = new Set(M2_PAGEERROR_ALLOWED_ARMS);
+const ACCEPTED_SCHEMA_SET = new Set(M2_PAGEERROR_ACCEPTED_ENVELOPE_SCHEMAS);
 const MAX_ARRAY_LENGTH = 1000000;
+const FAVICON_PATH_RE = /(?:^|\/)favicon(?:\.(?:ico|svg|png))?$/i;
+const FAVICON_SIZED_PATH_RE = /(?:^|\/)favicon-\d+x\d+\.(?:ico|svg|png)$/i;
 
 function deepFreeze(value) {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -237,9 +262,11 @@ function readList(value, path, errors) {
 
 /**
  * True for favicon request URLs excluded from the non-favicon 404 count:
- * favicon / favicon.ico / favicon.svg / favicon.png as a path segment
- * (query/hash ignored; /assets/favicon-32x32.png matches like the M86
- * safety-audit favicon caliber).
+ * the final path segment must be exactly `favicon`, `favicon.ico` /
+ * `favicon.svg` / `favicon.png`, or the explicit sized form
+ * `favicon-<W>x<H>.(ico|svg|png)` (case-insensitive; query/hash ignored).
+ * `/favicon-other.js`, `/favicon-maker/game.js`, `/favicon.ico.bak` and
+ * `/favicon.ico2` are not favicons.
  * @param {string} url
  * @returns {boolean}
  */
@@ -251,8 +278,7 @@ export function isFavicon404Url(url) {
   } catch {
     pathname = url.split(/[?#]/)[0];
   }
-  return /\/favicon(?:\.(?:ico|svg|png))?(?:\b|$)/i.test(pathname)
-    || /^favicon(?:\.(?:ico|svg|png))?$/i.test(pathname);
+  return FAVICON_PATH_RE.test(pathname) || FAVICON_SIZED_PATH_RE.test(pathname);
 }
 
 function readSteps(trace, path, errors) {
@@ -540,12 +566,12 @@ export function buildM2PageErrorSection(input) {
     const schemaField = readOwn(input, 'schemaVersion', '$', errors);
     if (schemaField.unreadable) return failResult(errors);
     if (schemaField.present) {
-      if (typeof schemaField.value !== 'string' || schemaField.value !== M2_PAGEERROR_SWEEP_SCHEMA_VERSION) {
+      if (typeof schemaField.value !== 'string' || !ACCEPTED_SCHEMA_SET.has(schemaField.value)) {
         pushError(
           errors,
           'unsupported-schema-version',
           '$.schemaVersion',
-          `schemaVersion 若提供必须为 ${JSON.stringify(M2_PAGEERROR_SWEEP_SCHEMA_VERSION)}（收到 ${describeValue(schemaField.value)}）；M310 dual-run 报告（m2-dom-p0/1 等）不是 §2.1 全量安全节原始输入`,
+          `schemaVersion 若提供必须为 ${M2_PAGEERROR_ACCEPTED_ENVELOPE_SCHEMAS.map((v) => JSON.stringify(v)).join(' 或 ')}（收到 ${describeValue(schemaField.value)}）；M310/M343 dual-run 报告（m2-dom-p0/1、m2-dom-p0-optin/1 等）不是 §2.1 全量安全节原始输入`,
         );
         return failResult(errors);
       }

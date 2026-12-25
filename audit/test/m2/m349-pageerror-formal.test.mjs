@@ -7,6 +7,8 @@ import assert from 'node:assert/strict';
 
 import {
   M2_PAGEERROR_SWEEP_SCHEMA_VERSION,
+  M2_PAGEERROR_OPTIN_DUAL_RUN_RAW_SCHEMA_VERSION,
+  M2_PAGEERROR_ACCEPTED_ENVELOPE_SCHEMAS,
   M2_PAGEERROR_FORMAL_GAMES,
   M2_PAGEERROR_ALLOWED_ARMS,
   M2_PAGEERROR_PER_GAME_FIELDS,
@@ -305,7 +307,7 @@ function makeBundleWithPageErrors(pageErrors) {
 // Constants & happy path.
 // ---------------------------------------------------------------------------
 
-test('M349 constants: 9 M2 games, five per-game fields, five total fields, four arms', () => {
+test('M349 constants: 9 M2 games, five per-game fields, five total fields, five arms (incl. M343 opt-in-again)', () => {
   assert.deepEqual(NINE, [...M2_FORMAL_GAMES]);
   assert.equal(NINE.length, 9);
   assert.deepEqual([...M2_PAGEERROR_PER_GAME_FIELDS], [
@@ -321,10 +323,23 @@ test('M349 constants: 9 M2 games, five per-game fields, five total fields, four 
       ['crashCount', 'crashes'],
     ],
   );
-  assert.deepEqual([...M2_PAGEERROR_ALLOWED_ARMS], ['native', 'native-again', 'bridge-guard', 'opt-in']);
+  assert.deepEqual(
+    [...M2_PAGEERROR_ALLOWED_ARMS],
+    ['native', 'native-again', 'bridge-guard', 'opt-in', 'opt-in-again'],
+  );
+  for (const arm of ['native', 'native-again', 'opt-in', 'opt-in-again']) {
+    assert.ok(M2_PAGEERROR_ALLOWED_ARMS.includes(arm), `M343 OPTIN_DUAL_ARMS 臂 ${arm} 必须被允许`);
+  }
+  assert.equal(Object.isFrozen(M2_PAGEERROR_ALLOWED_ARMS), true);
   assert.equal(Object.isFrozen(M2_PAGEERROR_FORMAL_GAMES), true);
   assert.equal(Object.isFrozen(M2_PAGEERROR_PER_GAME_FIELDS), true);
   assert.equal(M2_PAGEERROR_SWEEP_SCHEMA_VERSION, 'm2-pageerror-sweep/1');
+  assert.equal(M2_PAGEERROR_OPTIN_DUAL_RUN_RAW_SCHEMA_VERSION, 'm2-optin-dual-run-raw/1');
+  assert.deepEqual(
+    [...M2_PAGEERROR_ACCEPTED_ENVELOPE_SCHEMAS],
+    ['m2-pageerror-sweep/1', 'm2-optin-dual-run-raw/1'],
+  );
+  assert.equal(Object.isFrozen(M2_PAGEERROR_ACCEPTED_ENVELOPE_SCHEMAS), true);
 });
 
 test('happy path: 9 games all channels zero -> allZero true, 9/9 measured, M339 schema + evaluator + producer pass', () => {
@@ -567,17 +582,24 @@ test('语义等价对拍 base: pageErrors totals & missing semantics match compa
 // Favicon 404 exception.
 // ---------------------------------------------------------------------------
 
-test('favicon 404: URL classifier excludes favicon variants and keeps real assets', () => {
+test('favicon 404: URL classifier excludes only whole-segment favicon variants and keeps real assets', () => {
   const faviconUrls = [
     'http://127.0.0.1:8080/boxhead/favicon.ico',
     'http://127.0.0.1:8080/favicon.ico',
     'favicon.ico',
     '/favicon.svg',
+    '/favicon.png',
+    '/favicon',
+    '/boxhead/favicon',
     '/assets/favicon.png',
     '/assets/favicon-32x32.png',
+    '/assets/favicon-16x16.ico',
+    '/assets/favicon-48x48.svg',
+    '/assets/FAVICON-32X32.PNG',
     'http://127.0.0.1:8080/favicon.ico?v=2',
     'https://example.test/app/FAVICON.ICO',
     'http://127.0.0.1:8080/favicon',
+    '//cdn.example.test/favicon.ico',
   ];
   for (const url of faviconUrls) assert.equal(isFavicon404Url(url), true, `${url} 应识别为 favicon`);
   const nonFaviconUrls = [
@@ -585,6 +607,15 @@ test('favicon 404: URL classifier excludes favicon variants and keeps real asset
     'http://127.0.0.1:8080/assets/icon.png',
     'http://127.0.0.1:8080/myfavicon.ico',
     'http://127.0.0.1:8080/faviconish.png',
+    'http://127.0.0.1:8080/favicon-other.js',
+    'http://127.0.0.1:8080/favicon-maker/game.js',
+    'http://127.0.0.1:8080/favicon.ico.bak',
+    'http://127.0.0.1:8080/favicon.ico2',
+    'http://127.0.0.1:8080/favicon-32x32.png.bak',
+    'http://127.0.0.1:8080/favicon-abc.png',
+    'http://127.0.0.1:8080/favicon/',
+    'http://127.0.0.1:8080/favicon/x.png',
+    'http://127.0.0.1:8080/favicon.jpg',
     '',
   ];
   for (const url of nonFaviconUrls) assert.equal(isFavicon404Url(url), false, `${url} 不应识别为 favicon`);
@@ -621,6 +652,24 @@ test('favicon 404: favicon-only 404s are excluded (still allZero), non-favicon 4
   assert.equal(dirty.allZero, false);
   assert.equal(dirty.nonFavicon404Total, 2);
   assert.equal(dirty.perGame.find((e) => e.gameId === 'boxhead').nonFavicon404, 2);
+
+  // Lookalike favicon paths are NOT favicons: a 404 for them counts and
+  // breaks the green gate (whole-segment rule, not a loose /favicon prefix).
+  for (const lookalike of [
+    '/boxhead/favicon-other.js',
+    '/boxhead/favicon-maker/game.js',
+    '/boxhead/favicon.ico.bak',
+    '/boxhead/favicon.ico2',
+  ]) {
+    const traces = makeTraces((list) => {
+      list[0].http404s = [{ url: lookalike, status: 404 }];
+    });
+    const lookalikeSection = assertAccepted(buildM2PageErrorSection(traces));
+    assert.equal(lookalikeSection.allZero, false, `${lookalike} 必须计入 nonFavicon404`);
+    assert.equal(lookalikeSection.nonFavicon404Total, 1, `${lookalike}`);
+    const lookalikeVerdict = evaluateM2FormalGateReport(makeReportWithPageErrors(lookalikeSection));
+    assert.equal(lookalikeVerdict.formalPass, false, `${lookalike}`);
+  }
   const dirtyVerdict = evaluateM2FormalGateReport(makeReportWithPageErrors(dirty));
   assert.equal(dirtyVerdict.formalPass, false);
   assert.equal(gateById(dirtyVerdict, M2_FORMAL_GATE_IDS.pageErrorsSweep).reason, 'nonzero');
@@ -836,7 +885,8 @@ test('9-game completeness: missing game / unknown game / duplicate arm / unknown
   assertRejected(buildM2PageErrorSection([]), 'missing-game', 'traces');
 });
 
-test('arm set: all four allowed arms are accepted and summed; a single arm per game is enough', () => {
+test('arm set: all allowed arms (incl. M343 opt-in-again) are accepted and summed; a single arm per game is enough', () => {
+  assert.equal(M2_PAGEERROR_ALLOWED_ARMS.length, 5);
   const traces = [];
   for (const gameId of NINE) {
     for (const arm of M2_PAGEERROR_ALLOWED_ARMS) traces.push(makeTrace(gameId, arm));
@@ -845,10 +895,145 @@ test('arm set: all four allowed arms are accepted and summed; a single arm per g
   assert.equal(section.perGame.every((e) => e.measured === true), true);
   assert.equal(section.allZero, true);
 
+  // M343 OPTIN_DUAL_ARMS ABBA four-arm set alone is accepted and green when
+  // every channel is recorded on every arm.
+  const abbaTraces = [];
+  for (const gameId of NINE) {
+    for (const arm of ['native', 'opt-in', 'opt-in-again', 'native-again']) abbaTraces.push(makeTrace(gameId, arm));
+  }
+  const abbaSection = assertAccepted(buildM2PageErrorSection(abbaTraces));
+  assert.equal(abbaSection.allZero, true);
+  assert.equal(abbaSection.perGame.every((e) => e.measured === true), true);
+
   const singleArm = NINE.map((gameId) => makeTrace(gameId, 'native'));
   const singleSection = assertAccepted(buildM2PageErrorSection(singleArm));
   assert.equal(singleSection.allZero, true);
   assert.equal(singleSection.perGame.every((e) => e.measured === true), true);
+});
+
+// M343 raw trace shape (tools/m2/optin-arm.mjs runTrajectoryArm): ABBA arms,
+// steps with nested snapshots, extra camelCase metadata, and only the
+// pageErrors channel recorded.
+function makeM343Traces(mutator) {
+  const traces = [];
+  for (const gameId of NINE) {
+    for (const arm of ['native', 'opt-in', 'opt-in-again', 'native-again']) {
+      const isOptIn = arm === 'opt-in' || arm === 'opt-in-again';
+      const trace = {
+        gameId,
+        arm,
+        role: isOptIn ? 'opt-in' : 'native',
+        steps: [
+          { index: 0, name: 'enter-battle', action: 'click', ok: true, snapshot: { screen: 'battle', nodes: 12 } },
+          { index: 1, name: 'wait', action: 'waitMs', ok: true, snapshot: { screen: 'battle', nodes: 12 } },
+        ],
+        pageErrors: [],
+        consoleErrors: [],
+        flowError: null,
+        completedArm: true,
+        expectedSteps: 2,
+        eventTap: { installed: true, version: 'm2-event-tap/1', order: 4, dropped: 0, events: [{ type: 'click' }] },
+        optInReadback: { installed: true, status: 'installed', tierCounts: { l1: 3, l2: 1 }, fallbackEventsByReason: {} },
+        optInInstall: { ok: true, installStatus: 'installed' },
+        optInStats: isOptIn ? { tierCounts: { l1: 3, l2: 1 }, fallbackEventsByReason: {}, stats: { draws: 2 } } : null,
+        optInArmOk: isOptIn,
+        installStatus: isOptIn ? 'installed' : 'not-applicable',
+        installError: null,
+      };
+      if (typeof mutator === 'function') mutator(trace, gameId, arm);
+      traces.push(trace);
+    }
+  }
+  return traces;
+}
+
+test('M343 compatibility: 9×4 opt-in dual-run array + m2-optin-dual-run-raw/1 envelope accepted; missing channels stay unknown', () => {
+  const traces = makeM343Traces();
+  const arraySection = assertAccepted(buildM2PageErrorSection(traces));
+  assert.equal(arraySection.perGame.length, 9);
+  assert.equal(arraySection.allZero, false, 'M343 原始 trace 缺四通道，绝不得判绿');
+  assert.equal(arraySection.missingGames.length, 9);
+  assert.equal(arraySection.pageErrorsTotal, 0);
+  for (const entry of arraySection.perGame) {
+    assert.equal(entry.measured, false);
+    for (const reason of ['nonFavicon404', 'unhandledRejections', 'whiteScreens', 'crashes']) {
+      for (const arm of ['native', 'opt-in', 'opt-in-again', 'native-again']) {
+        assert.ok(
+          arraySection.missingReasons[entry.gameId].includes(`${arm}:unmeasured:${reason}`),
+          `${entry.gameId} 应记录 ${arm}:unmeasured:${reason}，实际 ${JSON.stringify(arraySection.missingReasons[entry.gameId])}`,
+        );
+      }
+    }
+  }
+  const verdict = evaluateM2FormalGateReport(makeReportWithPageErrors(arraySection));
+  assert.equal(verdict.formalPass, false);
+  assert.equal(gateById(verdict, M2_FORMAL_GATE_IDS.pageErrorsSweep).status, 'fail');
+
+  // M343 raw envelope as written by tools/m2/local-dual-run.mjs writeLocalDualOutputs.
+  const envelope = {
+    schemaVersion: M2_PAGEERROR_OPTIN_DUAL_RUN_RAW_SCHEMA_VERSION,
+    mission: 'M343',
+    traces,
+  };
+  const envelopeSection = assertAccepted(buildM2PageErrorSection(envelope));
+  assert.deepEqual(envelopeSection, arraySection);
+  // Traces-only envelope (no schemaVersion) also accepted.
+  assert.deepEqual(assertAccepted(buildM2PageErrorSection({ traces })), arraySection);
+
+  // Four-arm M343 set with the remaining four channels recorded is complete.
+  const addChannels = (trace) => {
+    trace.http404s = [];
+    trace.unhandledRejections = [];
+    trace.whiteScreens = false;
+    trace.crashes = false;
+  };
+  const complete = makeM343Traces(addChannels);
+  const completeSection = assertAccepted(buildM2PageErrorSection({
+    schemaVersion: M2_PAGEERROR_OPTIN_DUAL_RUN_RAW_SCHEMA_VERSION,
+    mission: 'M343',
+    traces: complete,
+  }));
+  assert.equal(completeSection.allZero, true);
+  assert.deepEqual(completeSection.missingGames, []);
+  assert.equal(completeSection.perGame.every((entry) => entry.measured === true), true);
+  const greenVerdict = evaluateM2FormalGateReport(makeReportWithPageErrors(completeSection));
+  assert.equal(greenVerdict.formalPass, true, JSON.stringify(greenVerdict.rejectedReasons));
+
+  // opt-in-again is aggregated like any other arm: a pageerror on it counts.
+  const withOptInAgainError = makeM343Traces((trace, gameId, arm) => {
+    addChannels(trace);
+    if (gameId === 'clash-royale' && arm === 'opt-in-again') trace.pageErrors = [{ message: 'opt-in bundle boom' }];
+  });
+  const errSection = assertAccepted(buildM2PageErrorSection(withOptInAgainError));
+  const clashEntry = errSection.perGame.find((entry) => entry.gameId === 'clash-royale');
+  assert.equal(clashEntry.measured, true);
+  assert.equal(clashEntry.pageErrors, 1);
+  assert.equal(errSection.pageErrorsTotal, 1);
+  assert.equal(errSection.allZero, false);
+  assert.deepEqual(errSection.missingGames, []);
+  const errVerdict = evaluateM2FormalGateReport(makeReportWithPageErrors(errSection));
+  assert.equal(errVerdict.formalPass, false);
+  assert.equal(gateById(errVerdict, M2_FORMAL_GATE_IDS.pageErrorsSweep).reason, 'nonzero');
+
+  // Arm aliases are not normalized here: only exact canonical names accepted.
+  for (const alias of ['optin-again', 'opt_in_again', 'optin_again', 'audit']) {
+    const aliased = makeTraces((list) => { list[1] = makeTrace('clash-royale', alias); });
+    const result = buildM2PageErrorSection(aliased);
+    assert.equal(result.ok, false, `arm alias ${alias} 不得被接受`);
+    assert.ok(result.errors.some((e) => e.code === 'unknown-arm'), JSON.stringify(result.errors));
+  }
+
+  // M343 derived report and unknown raw versions remain rejected.
+  assertRejected(
+    buildM2PageErrorSection({ schemaVersion: 'm2-dom-p0-optin/1', mission: 'M343', gameResults: [] }),
+    'unsupported-schema-version',
+    '$.schemaVersion',
+  );
+  assertRejected(
+    buildM2PageErrorSection({ schemaVersion: 'm2-optin-dual-run-raw/2', traces }),
+    'unsupported-schema-version',
+    '$.schemaVersion',
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -882,6 +1067,9 @@ test('malformed envelope: invalid types, missing traces, unsupported schemaVersi
   // Other schemaVersion shapes rejected.
   assertRejected(buildM2PageErrorSection({ schemaVersion: 'm2-pageerror-sweep/2', traces: makeTraces() }), 'unsupported-schema-version', '$.schemaVersion');
   assertRejected(buildM2PageErrorSection({ schemaVersion: 1, traces: makeTraces() }), 'unsupported-schema-version', '$.schemaVersion');
+  // M343 derived report shapes are rejected too (only raw traces are input).
+  assertRejected(buildM2PageErrorSection({ schemaVersion: 'm2-dom-p0-optin/1', traces: makeTraces() }), 'unsupported-schema-version', '$.schemaVersion');
+  assertRejected(buildM2PageErrorSection({ schemaVersion: 'm2-optin-dual-run-raw/2', traces: makeTraces() }), 'unsupported-schema-version', '$.schemaVersion');
   // Raw.json metadata keys (camelCase) are tolerated alongside traces.
   const rawEnvelope = { startedAt: '2026-12-26T00:00:00Z', finishedAt: '2026-12-26T00:01:00Z', environment: { host: 'x' }, traces: makeTraces() };
   assertAccepted(buildM2PageErrorSection(rawEnvelope));
@@ -1121,6 +1309,11 @@ test('mutation table: defects on a valid 9-game sweep never stay green', () => {
     ['completedArm false', (l) => { l[0].completedArm = false; }, 'missing'],
     ['expectedSteps mismatch', (l) => { l[0].expectedSteps = 5; }, 'missing'],
     ['ref favicon only no longer hides real 404', (l) => { l[0].http404s = [{ url: '/favicon.ico' }, { url: '/game.css' }]; }, 'nonzero'],
+    ['favicon-other.js 404 counts', (l) => { l[0].http404s = [{ url: '/boxhead/favicon-other.js' }]; }, 'nonzero'],
+    ['favicon-maker path 404 counts', (l) => { l[0].http404s = [{ url: '/boxhead/favicon-maker/game.js' }]; }, 'nonzero'],
+    ['favicon.ico.bak 404 counts', (l) => { l[0].http404s = [{ url: '/boxhead/favicon.ico.bak' }]; }, 'nonzero'],
+    ['favicon.ico2 404 counts', (l) => { l[0].http404s = [{ url: '/boxhead/favicon.ico2' }]; }, 'nonzero'],
+    ['opt-in-again arm pageerror', (l) => { l.push(makeTrace('boxhead', 'opt-in-again', { pageErrors: [{ message: 'boom' }] })); }, 'nonzero'],
   ];
   for (const [label, mutate, kind] of cases) {
     const traces = makeTraces(mutate);
