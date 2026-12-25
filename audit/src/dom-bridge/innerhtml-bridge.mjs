@@ -2471,6 +2471,14 @@ export function makeInnerHTMLInterceptor(options = {}) {
     const skeletonFingerprint = skeletonFingerprintOf(desc, opts);
     const mode = normalizeMode(desc.mode);
 
+    if (mode !== 0) {
+      // Non-innerHTML insertion modes (1=beforebegin, 2=afterbegin, 3=beforeend,
+      // 4=afterend) APPEND around the host instead of replacing its children.
+      // The planner/ops pipeline here only promises mode-0 replace semantics, so
+      // refuse honestly and let the host insertAdjacentHTML path own the write.
+      return failReturn('non-innerHTML-mode', { skeletonFingerprint, targetTag, contextFingerprint, mode });
+    }
+
     const meta = {
       skeletonFingerprint,
       skeleton: desc.skeleton,

@@ -482,7 +482,7 @@ function resolveSelectorAwareImpact(key, baseImpact, kind, node, ctx, changedKey
     return { ...baseImpact, kind: baseImpact.kind || kind };
   }
 
-  if (attrReferenced && (kind === 'data' || kind === 'aria') && rules.length === 0) {
+  if (attrReferenced && (kind === 'data' || kind === 'aria') && (!rules || rules.length === 0)) {
     return { dirty: 'style', layout: false, paint: false, style: true, inherited: false, hasVar: false, props: [], layoutProps: [], kind };
   }
 
@@ -491,7 +491,7 @@ function resolveSelectorAwareImpact(key, baseImpact, kind, node, ctx, changedKey
   let paint = false;
   const layoutPropNames = new Set();
 
-  for (const rule of rules) {
+  for (const rule of rules || []) {
     const affectsLayout = ruleAffectsLayout(rule, ctx);
     const beforeMatch = beforeSnapshot ? matchesBeforeSnapshot(node, rule, beforeSnapshot, changedKeyList, kind) : false;
     const afterMatch = ruleMatches(node, rule, ctx, changedKeyList);
