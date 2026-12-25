@@ -307,9 +307,8 @@ function escapeStyleContentToken(value) {
 // undefined), lexicographic key sort, then one value read per key in sorted order -- so
 // accessor read counts/order match normalizeStyle(). Anything non-plain (or with a
 // __proto__/empty key) delegates to the frame functions for the exact error behaviour.
-function normalizeStyleWithContentKey(styleObj) {
-  const input = styleObj || {};
-  if (!isPlainStyleObject(input)) {
+function normalizeStyleWithContentKey(input, inputIsPlain) {
+  if (!inputIsPlain) {
     const style = normalizeStyle(input);
     return { style, key: styleContentKeyNormalized(style), exotic: true, hasNegZero: false };
   }
@@ -1057,7 +1056,8 @@ export class AuditKernelSession {
     // Identity fast path: _styleObjectIds holds only normalized style objects this
     // session created and never hands out (the registry object is private; callers
     // always receive a fresh copy), so an identity hit cannot observe caller mutation.
-    if (styleObj !== null && typeof styleObj === 'object') {
+    const isObject = styleObj !== null && typeof styleObj === 'object';
+    if (isObject) {
       const knownId = this._styleObjectIds.get(styleObj);
       if (knownId !== undefined) {
         const liveStyle = this._stylesById.get(knownId);
@@ -1065,12 +1065,14 @@ export class AuditKernelSession {
         this._styleObjectIds.delete(styleObj);
       }
     }
+    const input = styleObj || {};
+    const inputIsPlain = isPlainStyleObject(input);
     // Base raw-content memo ran before normalizeStyle() and used the loose
     // isPlainObject(): non-strict-plain loose objects (Map/Date/ArrayBuffer...)
     // could hit a previously stored raw entry instead of throwing. Reconstruct
     // that lookup only for those exotic inputs; strict-plain inputs stay on the
     // fused canonical path below.
-    if (styleObj !== null && typeof styleObj === 'object' && !isPlainStyleObject(styleObj)) {
+    if (!inputIsPlain && isObject) {
       const baseMemoHit = this._lookupBaseRawStyleMemo(styleObj);
       if (baseMemoHit !== undefined) return baseMemoHit;
     }
@@ -1081,7 +1083,7 @@ export class AuditKernelSession {
     // (same object/key/error/accessor-read semantics as normalizeStyle() +
     // styleContentKeyNormalized()), so the memo key preserves exact key/value
     // pairing and type tags. A hit reuses the canonical registered style.
-    const normalized = normalizeStyleWithContentKey(styleObj);
+    const normalized = normalizeStyleWithContentKey(input, inputIsPlain);
     const style = normalized.style;
     const key = normalized.key;
     if (!normalized.exotic) {
@@ -1106,7 +1108,7 @@ export class AuditKernelSession {
     if (id === 0 || id >= MAX_EXACT_F32_ID) {
       throw new AuditKernelSessionError('style_id space exhausted', { code: 'STYLE_ID_EXHAUSTED' });
     }
-    const rawMemoEligible = !normalized.exotic && styleObj !== null && typeof styleObj === 'object'
+    const rawMemoEligible = !normalized.exotic && isObject
       && !normalized.hasNegZero && isBaseRawMemoEligible(styleObj);
     this._styleIds.set(key, id);
     this._stylesById.set(id, style);
