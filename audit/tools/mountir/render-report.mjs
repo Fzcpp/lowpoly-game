@@ -319,10 +319,17 @@ export function buildMarkdownReport(results) {
     return typeof v === 'number' ? String(v) : 'n/a';
   };
   const airLazyCell = (air) => (typeof air.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number' ? String(air.glyphAtlasLazyBakeMeasureTextCallsTotal) : 'n/a');
+  const coldBakedCell = (ev, kp) => (typeof ev.glyphAtlasLazyBakedGlyphCount === 'number'
+    ? String(ev.glyphAtlasLazyBakedGlyphCount)
+    : (kp && typeof kp === 'object' ? String(kp.glyphAtlasLazyBakedGlyphCount ?? 'n/a') : 'n/a'));
+  const airBakedCell = (air) => (typeof air.glyphAtlasLazyBakedGlyphCount === 'number' ? String(air.glyphAtlasLazyBakedGlyphCount) : 'n/a');
+  const hasLazyBaked = typeof d1.glyphAtlasLazyBakedGlyphCount === 'number' || typeof d2.glyphAtlasLazyBakedGlyphCount === 'number'
+    || typeof air1_1.glyphAtlasLazyBakedGlyphCount === 'number' || typeof air1_2.glyphAtlasLazyBakedGlyphCount === 'number';
   const hasLazy = typeof kp1.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number' || typeof kp2.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number'
-    || typeof air1_1.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number' || typeof air1_2.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number';
+    || typeof air1_1.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number' || typeof air1_2.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number'
+    || hasLazyBaked;
   if (hasLazy) {
-    L.push(`| glyph atlas 懒烘 \`measureText\` 总数（M300；\`glyphAtlasLazyBakedGlyphCount\` 页面未落盘记 n/a） | cold=${lazyCell(kp1)}, realAir1=${airLazyCell(air1_1)}（delta=${fmt(air1_1.glyphAtlasLazyBakeMeasureTextCallsDelta)}，accountingConsistent=${air1_1.glyphAtlasAccountingConsistent === true || air1_1.glyphAtlasAccountingConsistent === false ? air1_1.glyphAtlasAccountingConsistent : 'n/a'}） | cold=${lazyCell(kp2)}, realAir1=${airLazyCell(air1_2)}（delta=${fmt(air1_2.glyphAtlasLazyBakeMeasureTextCallsDelta)}，accountingConsistent=${air1_2.glyphAtlasAccountingConsistent === true || air1_2.glyphAtlasAccountingConsistent === false ? air1_2.glyphAtlasAccountingConsistent : 'n/a'}） |`);
+    L.push(`| glyph atlas 懒烘 \`measureText\` 总数（M300；\`glyphAtlasLazyBakedGlyphCount\` 页面 API 懒烘字形数，缺失记 n/a 不反推） | cold=${lazyCell(kp1)}, coldBaked=${coldBakedCell(d1, kp1)}, realAir1=${airLazyCell(air1_1)}（delta=${fmt(air1_1.glyphAtlasLazyBakeMeasureTextCallsDelta)}，air1Baked=${airBakedCell(air1_1)}，accountingConsistent=${air1_1.glyphAtlasAccountingConsistent === true || air1_1.glyphAtlasAccountingConsistent === false ? air1_1.glyphAtlasAccountingConsistent : 'n/a'}） | cold=${lazyCell(kp2)}, coldBaked=${coldBakedCell(d2, kp2)}, realAir1=${airLazyCell(air1_2)}（delta=${fmt(air1_2.glyphAtlasLazyBakeMeasureTextCallsDelta)}，air1Baked=${airBakedCell(air1_2)}，accountingConsistent=${air1_2.glyphAtlasAccountingConsistent === true || air1_2.glyphAtlasAccountingConsistent === false ? air1_2.glyphAtlasAccountingConsistent : 'n/a'}） |`);
   }
   L.push('');
   L.push('**冷挂载口径诚实说明**：');

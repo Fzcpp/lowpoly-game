@@ -48,7 +48,12 @@ function makeOwnRustResults({ withM300 = false } = {}) {
       ownRustBoot: { textProviderKind: 'font-shaper-rs' },
       pageErrors: [],
     };
-    if (withM300) dprEvidence[dpr].texSubImage2DCalls = d === 1 ? 4 : 5;
+    if (withM300) {
+      dprEvidence[dpr].texSubImage2DCalls = d === 1 ? 4 : 5;
+      // M300-R2: page API glyphAtlasState.lazyBakedGlyphCount total after the cold window
+      // (DPR1 measured 0, DPR2 measured 2 — distinct values prove per-DPR pass-through).
+      dprEvidence[dpr].glyphAtlasLazyBakedGlyphCount = d === 1 ? 0 : 2;
+    }
     hudBurst[dpr] = {
       dpr: d,
       iterations: 600,
@@ -87,6 +92,8 @@ function makeOwnRustResults({ withM300 = false } = {}) {
         texSubImage2DCalls: 3,
         glyphAtlasLazyBakeMeasureTextCallsDelta: 3,
         glyphAtlasLazyBakeMeasureTextCallsTotal: 3,
+        glyphAtlasLazyBakedGlyphCount: 3,
+        glyphAtlasLazyBakedGlyphCountTotal: 3,
         glyphAtlasAccountingConsistent: true,
       };
     }
@@ -157,6 +164,8 @@ test('M300 bundle legacy results: texSubImage2DCalls null everywhere, measured l
     assert.equal(per.glyphAtlasLazyBakedGlyphCount, null);
     assert.equal(per.realAir1.texSubImage2DCalls, null);
     assert.equal(per.realAir1.glyphAtlasLazyBakeMeasureTextCallsTotal, null);
+    assert.equal(per.realAir1.glyphAtlasLazyBakedGlyphCount, null, 'missing page-API count records null on legacy results');
+    assert.equal(per.realAir1.glyphAtlasLazyBakedGlyphCountTotal, null);
   }
   assert.equal(bundle.evidenceLayers.measured.some((s) => s.includes('texSubImage2D 子上传次数')), false, 'legacy bundle must not claim measured texSub counts');
   assert.ok(bundle.evidenceLayers.unverified.some((s) => s.includes('逐次计数未落盘')), 'legacy bundle keeps the honest unverified note');
@@ -164,7 +173,7 @@ test('M300 bundle legacy results: texSubImage2DCalls null everywhere, measured l
   assert.equal(md.includes('texSubImage2DCalls (M300)'), false, 'legacy bundle markdown omits M300 rows');
 });
 
-test('M300 bundle new results: per-DPR texSub/lazy counters pass through, baked-glyph count stays null', () => {
+test('M300 bundle new results: per-DPR texSub/lazy counters pass through incl. page-API lazyBakedGlyphCount', () => {
   const bundle = buildMountirMeasurementBundle(makeOwnRustResults({ withM300: true }));
   const p1 = bundle.coldMount.perDpr['1'];
   const p2 = bundle.coldMount.perDpr['2'];
@@ -173,11 +182,14 @@ test('M300 bundle new results: per-DPR texSub/lazy counters pass through, baked-
   assert.equal(p1.hudBurstTexSubImage2DCalls, 0, 'measured zero preserved');
   assert.equal(p1.scrollTexSubImage2DCalls, 2);
   assert.equal(p1.glyphAtlasLazyBakeMeasureTextCallsTotal, 0);
-  assert.equal(p1.glyphAtlasLazyBakedGlyphCount, null, 'page API does not record baked-glyph count; null, never derived');
+  assert.equal(p1.glyphAtlasLazyBakedGlyphCount, 0, 'cold DPR1 page-API total preserved (true zero)');
+  assert.equal(p2.glyphAtlasLazyBakedGlyphCount, 2, 'cold DPR2 page-API total passes through per DPR');
   assert.deepEqual(p1.realAir1, {
     texSubImage2DCalls: 3,
     glyphAtlasLazyBakeMeasureTextCallsDelta: 3,
     glyphAtlasLazyBakeMeasureTextCallsTotal: 3,
+    glyphAtlasLazyBakedGlyphCount: 3,
+    glyphAtlasLazyBakedGlyphCountTotal: 3,
     glyphAtlasAccountingConsistent: true,
   });
   assert.ok(bundle.evidenceLayers.measured.some((s) => s.includes('GL texSubImage2D 子上传次数')), 'measured layer discloses texSub counts');
@@ -187,6 +199,8 @@ test('M300 bundle new results: per-DPR texSub/lazy counters pass through, baked-
   assert.ok(md.includes('texSubImage2DCalls (M300)'), 'bundle markdown renders M300 rows');
   assert.ok(md.includes('cold=4'), 'bundle markdown shows DPR1 cold count');
   assert.ok(md.includes('air1LazyTotal=3'), 'bundle markdown shows lazy total');
+  assert.ok(md.includes('coldLazyBakedGlyphCount=0'), 'bundle markdown shows cold lazyBakedGlyphCount');
+  assert.ok(md.includes('air1LazyBakedGlyphCount=3'), 'bundle markdown shows AIR1 lazyBakedGlyphCount');
 });
 
 test('M300 bundle malformed texSub values fail closed to null instead of throwing or fabricating', () => {
@@ -194,10 +208,15 @@ test('M300 bundle malformed texSub values fail closed to null instead of throwin
   results.dprEvidence['1'].texSubImage2DCalls = 'many';
   results.dprEvidence['2'].texSubImage2DCalls = -1;
   results.hudBurst['1'].texSubImage2DCalls = 1.5;
+  results.dprEvidence['1'].glyphAtlasLazyBakedGlyphCount = 'three';
+  results.realAir1['1'].clashRoyaleAir1.glyphAtlasLazyBakedGlyphCount = 2.5;
   const bundle = buildMountirMeasurementBundle(results);
   assert.equal(bundle.coldMount.perDpr['1'].texSubImage2DCalls, null);
   assert.equal(bundle.coldMount.perDpr['2'].texSubImage2DCalls, null);
   assert.equal(bundle.coldMount.perDpr['1'].hudBurstTexSubImage2DCalls, null);
+  assert.equal(bundle.coldMount.perDpr['1'].glyphAtlasLazyBakedGlyphCount, null, 'malformed page-API count fails closed to null');
+  assert.equal(bundle.coldMount.perDpr['2'].glyphAtlasLazyBakedGlyphCount, 2, 'well-formed sibling DPR still passes through');
+  assert.equal(bundle.coldMount.perDpr['1'].realAir1.glyphAtlasLazyBakedGlyphCount, null, 'fractional AIR1 baked count fails closed to null');
 });
 
 test('M300 report legacy committed results stay byte-identical (no M300 rows injected)', () => {
@@ -216,10 +235,12 @@ test('M300 report new keys render texSub/lazy rows with values', () => {
     results.hudBurst[dpr].texSubImage2DCalls = 0;
     results.scroll[dpr].texSubImage2DCalls = 2;
     results.dprEvidence[dpr].coldMount.kernelPathEvidence.glyphAtlasLazyBakeMeasureTextCallsTotal = 0;
+    results.dprEvidence[dpr].glyphAtlasLazyBakedGlyphCount = dpr === '1' ? 0 : 2;
     const air = results.realAir1[dpr].clashRoyaleAir1;
     air.texSubImage2DCalls = 3;
     air.glyphAtlasLazyBakeMeasureTextCallsDelta = 3;
     air.glyphAtlasLazyBakeMeasureTextCallsTotal = 3;
+    air.glyphAtlasLazyBakedGlyphCount = 3;
     air.glyphAtlasAccountingConsistent = true;
   }
   const md = buildMarkdownReport(results);
@@ -228,6 +249,8 @@ test('M300 report new keys render texSub/lazy rows with values', () => {
   assert.ok(md.includes('hudBurst=0'), 'report shows measured zero hud count');
   assert.ok(md.includes('glyph atlas 懒烘'), 'report renders the lazy row');
   assert.ok(md.includes('realAir1=3'), 'report shows real-AIR1 lazy total');
+  assert.ok(md.includes('coldBaked=0'), 'report shows DPR1 cold lazyBakedGlyphCount');
+  assert.ok(md.includes('air1Baked=3'), 'report shows real-AIR1 lazyBakedGlyphCount delta');
 });
 
 test('M300 runner source wiring: probe installed on every measured page, teeth check present', () => {
@@ -239,4 +262,11 @@ test('M300 runner source wiring: probe installed on every measured page, teeth c
   assert.ok(src.includes('texSubImage2DProbeTeethDelta: texSubTeethDelta'), 'teeth scenario records the probe delta');
   assert.ok(src.includes('texSubImage2DProbeTeethDelta1'), 'post-check asserts probe teeth');
   assert.ok(src.includes('window.__mountIRTexSubImage2DProbe'), 'scenario evaluates read the probe');
+  // M300-R2 (P2-1): lazyBakedGlyphCount must be read from the page API in both the cold and
+  // real-AIR1 evaluates, and recorded under the results keys the bundle/report consume.
+  assert.ok(src.includes('state.lazyBakedGlyphCount'), 'runner reads glyphAtlasState.lazyBakedGlyphCount');
+  assert.ok(src.includes('glyphAtlasLazyBakedGlyphCount: lazyBakedGlyphCount'), 'cold evaluate records the page-API count');
+  assert.ok(src.includes('glyphAtlasLazyBakedGlyphCount: meta.glyphAtlasLazyBakedGlyphCount'), 'cold return carries the count');
+  assert.ok(src.includes('glyphAtlasLazyBakedGlyphCount: glyphAtlasLazyBakedGlyphCountDelta'), 'real-AIR1 clash record carries the window delta');
+  assert.ok(src.includes('glyphAtlasLazyBakedGlyphCountTotal: glyphAtlasLazyBakedGlyphCountTotal'), 'real-AIR1 clash record carries the page-API total');
 });

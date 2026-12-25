@@ -196,7 +196,11 @@ function readDprEvidence(results) {
         // M300 (measured window delta; null on legacy results / unavailable probe).
         texSubImage2DCalls: optionalNonNegativeInteger(ev.texSubImage2DCalls),
         glyphAtlasLazyBakeMeasureTextCallsTotal: cold.kernelPathEvidence ? optionalNonNegativeInteger(cold.kernelPathEvidence.glyphAtlasLazyBakeMeasureTextCallsTotal) : null,
-        glyphAtlasLazyBakedGlyphCount: null,
+        // M300-R2: page API glyphAtlasState.lazyBakedGlyphCount total read after the cold window
+        // (results.dprEvidence[<dpr>].glyphAtlasLazyBakedGlyphCount). Some pre-R2 results carry it
+        // only inside coldMount.kernelPathEvidence (the page's own snapshot); accept that too.
+        // Missing/malformed records null (fail-closed), never fabricated or derived.
+        glyphAtlasLazyBakedGlyphCount: optionalNonNegativeInteger(ev.glyphAtlasLazyBakedGlyphCount ?? (cold.kernelPathEvidence ? cold.kernelPathEvidence.glyphAtlasLazyBakedGlyphCount : undefined)),
       },
       hudBurstTexSubImage2DCalls: optionalNonNegativeInteger(hub.texSubImage2DCalls),
       scrollTexSubImage2DCalls: isPlainObject(results.scroll) && isPlainObject(results.scroll[dpr]) ? optionalNonNegativeInteger(results.scroll[dpr].texSubImage2DCalls) : null,
@@ -204,6 +208,10 @@ function readDprEvidence(results) {
         texSubImage2DCalls: optionalNonNegativeInteger(air1Clash.texSubImage2DCalls),
         glyphAtlasLazyBakeMeasureTextCallsDelta: optionalNonNegativeInteger(air1Clash.glyphAtlasLazyBakeMeasureTextCallsDelta),
         glyphAtlasLazyBakeMeasureTextCallsTotal: optionalNonNegativeInteger(air1Clash.glyphAtlasLazyBakeMeasureTextCallsTotal),
+        // M300-R2: lazily baked glyph count for the AIR1 window (runner delta; or total on pre-R2
+        // results that recorded only the total). Fail-closed null when absent/malformed.
+        glyphAtlasLazyBakedGlyphCount: optionalNonNegativeInteger(air1Clash.glyphAtlasLazyBakedGlyphCount ?? air1Clash.glyphAtlasLazyBakedGlyphCountTotal),
+        glyphAtlasLazyBakedGlyphCountTotal: optionalNonNegativeInteger(air1Clash.glyphAtlasLazyBakedGlyphCountTotal),
         glyphAtlasAccountingConsistent: air1Clash.glyphAtlasAccountingConsistent === true ? true : (air1Clash.glyphAtlasAccountingConsistent === false ? false : null),
       } : null,
       viewportActual: {
@@ -323,7 +331,7 @@ export function buildMountirMeasurementBundle(results, options = {}) {
       rawRenderOnlySamples: 'raw mountIR rAF frameMs samples only (first-frame submit + rAF window), excluding cold syncMs; kept for transparency',
       samples: 'conservative cold-mount frameMs sample set = raw rAF frameMs samples + cold syncMs samples (DPR1, DPR2)',
       texSubImage2DCalls: 'GL texSubImage2D sub-upload calls during the runner scenario window (WebGL2 prototype probe installed before page scripts; renderers own totals.texSubImage2DCalls is closure-private so the runner wraps the prototype like the measureText probe). Includes param-texture sub-uploads and glyph-cell sub-uploads on the shared context; glyph-atlas boot texImage2D is outside the window. null when the probe was unavailable or in legacy results (never fabricated); a measured value (incl. true zero) is a non-negative integer',
-      glyphAtlasLazyBakeMeasureTextCallsTotal: 'kernelPathEvidence.glyphAtlasLazyBakeMeasureTextCallsTotal (lazy bake measureText total at cold-mount snapshot; null on legacy results). glyphAtlasLazyBakedGlyphCount is not recorded by the current page API and is emitted null rather than derived from measureText counts',
+      glyphAtlasLazyBakeMeasureTextCallsTotal: 'kernelPathEvidence.glyphAtlasLazyBakeMeasureTextCallsTotal (lazy bake measureText total at cold-mount snapshot; null on legacy results). glyphAtlasLazyBakedGlyphCount is window.__mountIR.glyphAtlasState.lazyBakedGlyphCount (cumulative lazily baked glyph count, read after the scenario window; AIR1 records the window delta plus total). Missing or malformed readings record null (fail-closed); it is never derived from measureText counts',
       rowT: 'tTrigger before mountIR -> performance.now() at end of rAF callback carrying peak frameMs (includes rAF alignment), max over DPR1/DPR2',
       wallToSettled: 'performance.now() - tTrigger at checkpoint after >=4 stable rAF frames with 0 bufferSubData uploads, confirmed by gl.finish() once, max over DPR1/DPR2',
       syncMs: 'coldSyncMs (mountIR synchronous wall time including first-frame submit), max over DPR1/DPR2; authoritative cold-mount <=20ms comparison',
@@ -510,7 +518,7 @@ export function buildMountirMeasurementBundle(results, options = {}) {
   const lazyMeasured = DPR_KEYS.map((dpr) => coldPerDpr[dpr].realAir1 && coldPerDpr[dpr].realAir1.glyphAtlasLazyBakeMeasureTextCallsTotal).every((v) => typeof v === 'number');
   if (lazyMeasured) {
     measured.push(
-      `[报告实测·非独占参考窗] glyph atlas 懒烘计数（real-AIR1 场景）: lazyBakeMeasureTextCallsTotal DPR1=${coldPerDpr['1'].realAir1.glyphAtlasLazyBakeMeasureTextCallsTotal}, DPR2=${coldPerDpr['2'].realAir1.glyphAtlasLazyBakeMeasureTextCallsTotal}; delta DPR1=${coldPerDpr['1'].realAir1.glyphAtlasLazyBakeMeasureTextCallsDelta}, DPR2=${coldPerDpr['2'].realAir1.glyphAtlasLazyBakeMeasureTextCallsDelta}; accountingConsistent DPR1=${coldPerDpr['1'].realAir1.glyphAtlasAccountingConsistent}, DPR2=${coldPerDpr['2'].realAir1.glyphAtlasAccountingConsistent}（glyphAtlasLazyBakedGlyphCount 未由页面 API 落盘，保持 null 不反推）`,
+      `[报告实测·非独占参考窗] glyph atlas 懒烘计数（real-AIR1 场景）: lazyBakeMeasureTextCallsTotal DPR1=${coldPerDpr['1'].realAir1.glyphAtlasLazyBakeMeasureTextCallsTotal}, DPR2=${coldPerDpr['2'].realAir1.glyphAtlasLazyBakeMeasureTextCallsTotal}; delta DPR1=${coldPerDpr['1'].realAir1.glyphAtlasLazyBakeMeasureTextCallsDelta}, DPR2=${coldPerDpr['2'].realAir1.glyphAtlasLazyBakeMeasureTextCallsDelta}; accountingConsistent DPR1=${coldPerDpr['1'].realAir1.glyphAtlasAccountingConsistent}, DPR2=${coldPerDpr['2'].realAir1.glyphAtlasAccountingConsistent}；懒烘字形数 glyphAtlasLazyBakedGlyphCount（页面 API window.__mountIR.glyphAtlasState.lazyBakedGlyphCount 窗口增量，缺失记 null 不反推）DPR1=${coldPerDpr['1'].realAir1.glyphAtlasLazyBakedGlyphCount === null ? 'n/a' : coldPerDpr['1'].realAir1.glyphAtlasLazyBakedGlyphCount}, DPR2=${coldPerDpr['2'].realAir1.glyphAtlasLazyBakedGlyphCount === null ? 'n/a' : coldPerDpr['2'].realAir1.glyphAtlasLazyBakedGlyphCount}`,
     );
   }
   const coldMt1 = coldPerDpr['1'].measureTextDuringMountIR;
@@ -676,9 +684,9 @@ export function renderMeasurementBundleMarkdown(bundle) {
     if (typeof per.texSubImage2DCalls === 'number' || typeof per.hudBurstTexSubImage2DCalls === 'number' || typeof per.scrollTexSubImage2DCalls === 'number') {
       L.push(`| coldMount.perDpr.${dpr}.texSubImage2DCalls (M300) | cold=${f(per.texSubImage2DCalls)}, hudBurst=${f(per.hudBurstTexSubImage2DCalls)}, scroll=${f(per.scrollTexSubImage2DCalls)}, realAir1=${per.realAir1 ? f(per.realAir1.texSubImage2DCalls) : 'n/a'} |`);
     }
-    if (typeof per.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number' || (per.realAir1 && typeof per.realAir1.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number')) {
+    if (typeof per.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number' || typeof per.glyphAtlasLazyBakedGlyphCount === 'number' || (per.realAir1 && (typeof per.realAir1.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number' || typeof per.realAir1.glyphAtlasLazyBakedGlyphCount === 'number'))) {
       const air1 = per.realAir1 || {};
-      L.push(`| coldMount.perDpr.${dpr}.glyphAtlasLazy (M300) | coldTotal=${f(per.glyphAtlasLazyBakeMeasureTextCallsTotal)}, lazyBakedGlyphCount=${f(per.glyphAtlasLazyBakedGlyphCount)}, air1LazyTotal=${f(air1.glyphAtlasLazyBakeMeasureTextCallsTotal)}, air1LazyDelta=${f(air1.glyphAtlasLazyBakeMeasureTextCallsDelta)}, accountingConsistent=${air1.glyphAtlasAccountingConsistent === null || air1.glyphAtlasAccountingConsistent === undefined ? 'n/a' : air1.glyphAtlasAccountingConsistent} |`);
+      L.push(`| coldMount.perDpr.${dpr}.glyphAtlasLazy (M300) | coldTotal=${f(per.glyphAtlasLazyBakeMeasureTextCallsTotal)}, coldLazyBakedGlyphCount=${f(per.glyphAtlasLazyBakedGlyphCount)}, air1LazyTotal=${f(air1.glyphAtlasLazyBakeMeasureTextCallsTotal)}, air1LazyDelta=${f(air1.glyphAtlasLazyBakeMeasureTextCallsDelta)}, air1LazyBakedGlyphCount=${f(air1.glyphAtlasLazyBakedGlyphCount)}, accountingConsistent=${air1.glyphAtlasAccountingConsistent === null || air1.glyphAtlasAccountingConsistent === undefined ? 'n/a' : air1.glyphAtlasAccountingConsistent} |`);
     }
   }
   const d1 = bundle.disclosure.dprReadback['1'];
