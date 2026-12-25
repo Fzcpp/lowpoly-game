@@ -112,6 +112,7 @@ test('M143-3: host pinned after enqueue commits via pinned L3 at flush, never in
   const dec = pipe.lastDecision('B');
   assert.equal(dec.route, 'l3', 'pinned-at-flush commit must be honest L3');
   assert.equal(dec.pinnedWrite, true);
+  assert.equal(dec.coalescedCommit, true, 'pinned coalesced commit must carry coalescedCommit flag');
   const st = pipe.getHostStats('B');
   assert.equal(st.l3FallbackCount, 1);
   assert.equal(st.slotPatchL2TextCount, 0, 'no incremental slot patch while pinned');

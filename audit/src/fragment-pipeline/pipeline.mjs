@@ -2857,12 +2857,15 @@ export function createFragmentPipeline(options = {}) {
     // after this write was enqueued. Commit-time pin state wins: honest pinned L3, never an
     // incremental patch against a host that is supposed to be fully rebuilt by L3 only.
     if (circuitIsPinned(host)) {
-      return runL3Path(host, targetHtml, wOpts, {
+      const pinnedDecision = runL3Path(host, targetHtml, wOpts, {
         reason: 'circuit-open-pinned',
         reasonCode: FALLBACK_REASON_CODES.CIRCUIT_OPEN,
         pinned: true,
         extraReasons: ['host-pinned-at-coalesced-flush'],
       });
+      pinnedDecision.coalescedCommit = true;
+      pinnedDecision.lastCommittedHtml = host.lastCommittedHtml;
+      return pinnedDecision;
     }
     const currentDomHtml = serializeLiveDom(host);
     if (currentDomHtml === targetHtml && canTrustStringNoop(host, targetHtml)) {
