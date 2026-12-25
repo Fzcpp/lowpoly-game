@@ -17,7 +17,7 @@ import {
   assertBootPrewarmBoundary,
   assertBootPrewarmResultsCoverage,
 } from './boot-prewarm-manifest.mjs';
-import { buildM1ScrollSection, evaluateM1GlArm } from './m1-gl-scroll-arms.mjs';
+import { buildM1ScrollSection, evaluateM1GlArm, summarizeM1GlArmError } from './m1-gl-scroll-arms.mjs';
 
 export const MOUNTIR_MEASUREMENT_BUNDLE_SCHEMA_VERSION = 'audit-m1-measurement-bundle/1';
 export const MOUNTIR_MEASUREMENT_BUNDLE_KIND = 'audit-m1-measurement-bundle';
@@ -265,6 +265,13 @@ export function buildMountirMeasurementBundle(results, options = {}) {
   const glArmRaw = (() => {
     try { return Object.prototype.hasOwnProperty.call(results, 'm1GlArm') ? results.m1GlArm : undefined; } catch { return undefined; }
   })();
+  // M336-R2 P2-2: the runner records collection failure on results.m1GlArmError (stack string)
+  // instead of results.m1GlArm. Surface it honestly instead of the legacy "not wired" wording.
+  const glArmErrorRaw = (() => {
+    try { return Object.prototype.hasOwnProperty.call(results, 'm1GlArmError') ? results.m1GlArmError : undefined; } catch { return undefined; }
+  })();
+  const glArmErrorSummary = glArmErrorRaw === undefined ? null : summarizeM1GlArmError(glArmErrorRaw);
+  const glArmErrorPresent = glArmErrorRaw !== undefined;
   const glDrawSection = evaluateM1GlArm(glArmRaw).section;
   const scrollRaw = (() => { try { return results.scroll; } catch { return undefined; } })();
   const scrollSection = buildM1ScrollSection(scrollRaw);
@@ -548,7 +555,9 @@ export function buildMountirMeasurementBundle(results, options = {}) {
   const unmeasuredSuffixParts = ['无 Chrome DOM getBoundingClientRect 盒对拍', '无官方 Chrome golden', '无旧管线臂'];
   if (!glDrawMeasured) {
     unmeasuredSectionNames.push('glDraw');
-    unmeasuredSuffixParts.push('无 M1 GL 包装器四档 draw 场景');
+    unmeasuredSuffixParts.push(glArmErrorPresent
+      ? `gl arm 采集失败（gl arm collection failed: ${glArmErrorSummary || 'unknown error'}）`
+      : '无 M1 GL 包装器四档 draw 场景');
   }
   if (!scrollMeasured) {
     unmeasuredSectionNames.push('scroll');
@@ -563,11 +572,19 @@ export function buildMountirMeasurementBundle(results, options = {}) {
   if (glDrawMeasured) {
     const glM = glDrawSection.measured && glDrawSection.measured.battleNoBackdrop ? glDrawSection.measured.battleNoBackdrop : null;
     const fmtGl = (v) => (typeof v === 'number' && Number.isFinite(v) ? String(v) : 'n/a');
-    if (glM) {
+    // M336-R2 P2-1: the arm record exists but battleNoBackdrop fail-closed to null (missing
+    // DPR / invalid snapshot / adapter rejection). Such an arm must not be described as
+    // measured; keep it in unverified with the honest fail-closed reason instead.
+    const glMHasValue = glM !== null && typeof glM.value === 'number' && Number.isFinite(glM.value);
+    if (glMHasValue) {
       measured.push(
         `[报告实测·非独占参考窗] M336 GL draw 归属计数（gl-counter-init uiPass instance wrapper + m1-evidence-adapter；${glM.mountirScene}）：battleNoBackdrop=${fmtGl(glM.value)}（DPR1=${fmtGl(glM.perDprValues['1'])}, DPR2=${fmtGl(glM.perDprValues['2'])}; threshold=${glM.threshold}; basis=${glM.valueBasis}）；battleTwoBackdrops/scrollPrebakedBackdrop/scrollLiveBackdrop 未测量（原型渲染器无 backdrop 通路，诚实 null/not-measured）`,
       );
       estimatedOrInference.push('[估算/推断] M336 glDraw.battleNoBackdrop 取自 mountIR 原型页 battleHud×1+handCard×5 单 UI pass 场景的 max(mean, median) glDrawCallsUi（DPR1/DPR2 保守 max；adapter 强制 windowValid=false / chromeLockHeld=false / realGameRun=false，非真游戏正式门结论）；overhead 采样为 OFF/ON 页面逐帧 renderer drawMs（单页非隔离基准，含 rAF/合成噪声，仅作非正式参考，不单独归因包装器成本）');
+    } else {
+      unverified.push(
+        `[未证实待验] M336 gl arm 已采集但 battleNoBackdrop fail-closed 为 null（DPR 缺失/快照无效/被 adapter 拒绝；DPR1=${fmtGl(glM && glM.perDprValues ? glM.perDprValues['1'] : null)}, DPR2=${fmtGl(glM && glM.perDprValues ? glM.perDprValues['2'] : null)}；数值为 n/a，不写成已测出）`,
+      );
     }
     if (glDrawSection.scrollNoBackdrop && typeof glDrawSection.scrollNoBackdrop.value === 'number') {
       const sn = glDrawSection.scrollNoBackdrop;
@@ -673,19 +690,24 @@ export function buildMountirMeasurementBundle(results, options = {}) {
     vsChrome: null,
     irVsOld: null,
     glDraw: glDrawSection,
+    // M336-R2 P2-2: runner-side gl arm collection failure summary (first error line only).
+    // Key present only when results carried m1GlArmError, so legacy bundles keep the old shape.
+    ...(glArmErrorPresent ? { glArmError: glArmErrorSummary } : {}),
     scroll: scrollSection,
-    unmeasuredSections: buildUnmeasuredSections(glDrawSection, scrollSection),
+    unmeasuredSections: buildUnmeasuredSections(glDrawSection, scrollSection, glArmErrorSummary, glArmErrorPresent),
   };
 }
 
-function buildUnmeasuredSections(glDrawSection, scrollSection) {
+function buildUnmeasuredSections(glDrawSection, scrollSection, glArmErrorSummary = null, glArmErrorPresent = false) {
   const unmeasuredSections = {
     box: 'Chrome DOM getBoundingClientRect oracle not implemented in mountIR prototype (independent formula self-consistency checks stay in results.dprEvidence)',
     vsChrome: 'no official-Chrome golden collected; paint/blob/ink/inkMass not measured',
     irVsOld: 'old-pipeline arm not wired into the browser runner',
   };
   if (!glDrawSection) {
-    unmeasuredSections.glDraw = 'M101 GL counter wrapper and four-tier backdrop scenarios not wired into mountIR prototype';
+    unmeasuredSections.glDraw = glArmErrorPresent
+      ? `gl arm collection failed: ${glArmErrorSummary || 'unknown error'} (runner recorded results.m1GlArmError; glDraw stays null, honest failure not "not wired")`
+      : 'M101 GL counter wrapper and four-tier backdrop scenarios not wired into mountIR prototype';
   }
   if (!scrollSection) {
     unmeasuredSections.scroll = 'backdrop live/prebaked scroll drawMs + gpuMs + frameIntervalP95 not measured in this bundle';
@@ -775,6 +797,10 @@ export function renderMeasurementBundleMarkdown(bundle) {
       const s2v = sn.perDpr && sn.perDpr['2'] ? sn.perDpr['2'].value : null;
       L.push(`| glDraw.scrollNoBackdrop (M336，非门披露) | formalGate=false；glDrawCallsUi value=${fv(sn.value)}（DPR1=${fv(s1v)}, DPR2=${fv(s2v)}；${sn.valueBasis}） |`);
     }
+  }
+  // M336-R2 P2-2: collection-failure row renders only when the runner recorded m1GlArmError.
+  if (Object.prototype.hasOwnProperty.call(bundle, 'glArmError')) {
+    L.push(`| glDraw 采集失败 (M336-R2) | gl arm collection failed: ${bundle.glArmError || 'unknown error'}（results.m1GlArmError 首行；glDraw=null，诚实失败） |`);
   }
   if (bundle.scroll) {
     const sc = bundle.scroll;

@@ -130,8 +130,8 @@ function makeGlArmFixture({ dpr1 = [5, 5, 5], dpr2 = [7, 7, 7], mutate } = {}) {
       measured: true,
       formalGate: false,
       byDpr: {
-        1: { uiPassFrames: captureFrames(harness, [2, 2, 2]) },
-        2: { uiPassFrames: captureFrames(harness, [2, 2, 3]) },
+        1: { uiPassFrames: captureFrames(harness, [2, 2, 2]), capturedFrames: 3, expectedFrames: 3, scenarioError: null },
+        2: { uiPassFrames: captureFrames(harness, [2, 2, 3]), capturedFrames: 3, expectedFrames: 3, scenarioError: null },
       },
     },
     windowDeclaration: MOUNTIR_REFERENCE_WINDOW_DECLARATION,
@@ -612,7 +612,18 @@ test('M336 scroll section: measured no-backdrop drawMsMean/gpuMs/frameIntervalP9
   const hostile = { get 1() { throw new Error('boom'); }, 2: synth['2'] };
   let hostileRes;
   assert.doesNotThrow(() => { hostileRes = buildM1ScrollSection(hostile); });
-  assert.equal(hostileRes.measuredNoBackdrop.drawMsMean, 0.5, 'throwing DPR1 getter treated as missing; DPR2 still measured');
+  // M336-R2 P2-3: both DPRs are required for any conservative-max claim. A throwing DPR1
+  // getter fails the whole section closed instead of silently keeping only DPR2.
+  assert.equal(hostileRes, null, 'throwing DPR1 getter -> missing DPR -> null section (no single-DPR max claimed as DPR1/DPR2)');
+
+  // M336-R2 P2-3: one DPR missing drawMsMean -> null section, even when the other DPR
+  // (and the missing one's gpuMs/frameIntervalP95) carry real numbers.
+  const oneDpr = structuredClone(synth);
+  delete oneDpr['1'].drawMsStats;
+  assert.equal(buildM1ScrollSection(oneDpr), null, 'single-DPR drawMsMean coverage fails closed');
+  const oneDpr2 = structuredClone(synth);
+  oneDpr2['2'].drawMsStats.mean = '0.5';
+  assert.equal(buildM1ScrollSection(oneDpr2), null, 'non-numeric DPR2 drawMsMean fails closed');
 
   const neg = structuredClone(synth);
   neg['1'].drawMsStats.mean = -1;
@@ -624,6 +635,13 @@ test('M336 scroll section: measured no-backdrop drawMsMean/gpuMs/frameIntervalP9
   inf['2'].frameIntervalStatsMs.p95 = -0;
   const infSec = buildM1ScrollSection(inf);
   assert.equal(Object.is(infSec.frameIntervalP95, 0), true, 'Infinity rejected on DPR1; -0 canonicalized to 0');
+  // collectMax only reads DPRs with valid drawMsMean coverage (both here); a DPR whose
+  // drawMsMean is invalid no longer donates its gpuMs/p95 to the section maxima.
+  const partial = structuredClone(synth);
+  partial['1'].drawMsStats.mean = -1;
+  partial['1'].gpuMsStats = { n: 3, mean: 99 };
+  partial['1'].frameIntervalStatsMs.p95 = 999;
+  assert.equal(buildM1ScrollSection(partial), null, 'invalid DPR1 drawMsMean nulls the section; its gpuMs/p95 never leak in');
 
   const badGpu = structuredClone(synth);
   badGpu['1'].gpuMsStats.mean = NaN;
@@ -708,6 +726,21 @@ test('M336 bundle fail-closed: stored gl arm evidence is re-validated through th
   assert.equal(b.glDraw.battleNoBackdrop, null, 'invalid DPR1 snapshot -> combined value fail-closed to null');
   assert.equal(b.glDraw.measured.battleNoBackdrop.perDprValues['2'], 7, 'valid DPR2 still disclosed per-DPR');
   assert.ok(b.glDraw.notMeasured.battleNoBackdrop);
+  // M336-R2 P2-1: an arm that fail-closed to null must not be described as measured.
+  assert.equal(
+    b.evidenceLayers.measured.some((s) => s.includes('M336 GL draw')),
+    false,
+    'fail-closed battleNoBackdrop stays out of evidenceLayers.measured',
+  );
+  assert.equal(
+    b.evidenceLayers.estimatedOrInference.some((s) => s.includes('M336 glDraw.battleNoBackdrop 取自')),
+    false,
+    'fail-closed battleNoBackdrop carries no max(mean,median) basis claim',
+  );
+  assert.ok(
+    b.evidenceLayers.unverified.some((s) => s.includes('已采集但 battleNoBackdrop fail-closed 为 null')),
+    'fail-closed reason is disclosed in unverified',
+  );
 
   const garbage = makeResults({ withArm: true, withScrollStats: true });
   garbage.m1GlArm = 'garbage';
@@ -758,6 +791,118 @@ test('M336 report: committed legacy results render byte-identical; arm results r
   let malShapeMd;
   assert.doesNotThrow(() => { malShapeMd = buildMarkdownReport(malformedShape); });
   assert.ok(malShapeMd.includes('glDraw.battleNoBackdrop = n/a'), 'malformed arm evidence renders honest n/a instead of fabricating');
+
+  // M336-R2 P2-2: runner collection failure renders the honest error, not "未能映射".
+  const failed = structuredClone(COMMITTED_RESULTS);
+  failed.m1GlArmError = 'Error: page.goto timeout\n    at runM1GlArm (run-mountir.mjs:1:1)';
+  let failedMd;
+  assert.doesNotThrow(() => { failedMd = buildMarkdownReport(failed); });
+  assert.ok(failedMd.includes('gl arm collection failed: Error: page.goto timeout'));
+  assert.equal(failedMd.includes('未能映射为有效 glDraw 证据'), false, 'collection failure is not dressed up as unmapped evidence');
+});
+
+// ---------------------------------------------------------------------------
+// M336-R2 P2-2: results.m1GlArmError bundle disclosure (collection failed, not "not wired")
+// ---------------------------------------------------------------------------
+
+test('M336-R2 bundle: m1GlArmError surfaces as gl arm collection failed in JSON + markdown (never the legacy not-wired wording)', () => {
+  const failed = makeResults({ withArm: false, withScrollStats: false });
+  failed.m1GlArmError = 'Error: page.goto timeout of 30000ms exceeded\n    at runM1GlArm (run-mountir.mjs:1155:3)\n    at main (run-mountir.mjs:2193:1)';
+  const b = buildMountirMeasurementBundle(failed);
+  assert.equal(b.glDraw, null);
+  assert.equal(b.glArmError, 'Error: page.goto timeout of 30000ms exceeded', 'only the first line is persisted');
+  assert.match(b.unmeasuredSections.glDraw, /gl arm collection failed: Error: page\.goto timeout/);
+  assert.equal(b.unmeasuredSections.glDraw.includes('not wired into mountIR prototype'), false, 'failure is not dressed up as "not wired"');
+  assert.ok(b.evidenceLayers.unverified.some((s) => s.includes('gl arm 采集失败')), 'unverified layer names the collection failure');
+  assert.equal(b.evidenceLayers.unverified.some((s) => s.includes('无 M1 GL 包装器四档 draw 场景')), false);
+
+  const md = renderMeasurementBundleMarkdown(b);
+  assert.ok(md.includes('gl arm collection failed: Error: page.goto timeout'));
+  assert.ok(md.includes('glDraw 采集失败 (M336-R2)'));
+
+  // malformed error payloads fail closed to null but still disclose that collection failed
+  const bad = makeResults({ withArm: false, withScrollStats: false });
+  bad.m1GlArmError = 42;
+  const bBad = buildMountirMeasurementBundle(bad);
+  assert.equal(bBad.glArmError, null);
+  assert.match(bBad.unmeasuredSections.glDraw, /gl arm collection failed:/);
+  const bBadMd = renderMeasurementBundleMarkdown(bBad);
+  assert.ok(bBadMd.includes('glDraw 采集失败 (M336-R2)'));
+});
+
+// ---------------------------------------------------------------------------
+// M336-R2 P2-3: scrollNoBackdrop completeness fail-closed + counting getter hardening
+// ---------------------------------------------------------------------------
+
+test('M336-R2 scrollNoBackdrop: partial capture / scenarioError nulls the value but keeps diagnostics; missing completeness fields fail closed', () => {
+  const incomplete = makeGlArmFixture({
+    mutate: (arm) => {
+      arm.scrollNoBackdrop.byDpr['1'].capturedFrames = 2;
+      arm.scrollNoBackdrop.byDpr['1'].expectedFrames = 3;
+      arm.scrollNoBackdrop.byDpr['2'].scenarioError = 'Error: renderFrame exploded\n    at harness (x)';
+    },
+  });
+  const res = evaluateM1GlArm(incomplete);
+  const sn = res.section.scrollNoBackdrop;
+  assert.ok(sn);
+  assert.equal(sn.complete, false);
+  assert.equal(sn.value, null, 'partial capture never contributes a conservative-max value');
+  assert.equal(sn.perDpr['1'].complete, false);
+  assert.equal(sn.perDpr['1'].capturedFrames, 2);
+  assert.equal(sn.perDpr['1'].expectedFrames, 3);
+  assert.equal(sn.perDpr['1'].value, null);
+  assert.equal(sn.perDpr['1'].mean, 2, 'frames were captured and stay disclosed for diagnosis');
+  assert.equal(sn.perDpr['2'].scenarioError, 'Error: renderFrame exploded', 'only the first error line is disclosed');
+  assert.equal(sn.perDpr['2'].complete, false);
+
+  // legacy arm records without completeness fields fail closed too (no silent single-arm pass)
+  const legacy = makeGlArmFixture({
+    mutate: (arm) => {
+      delete arm.scrollNoBackdrop.byDpr['1'].capturedFrames;
+      delete arm.scrollNoBackdrop.byDpr['1'].expectedFrames;
+      delete arm.scrollNoBackdrop.byDpr['2'].capturedFrames;
+      delete arm.scrollNoBackdrop.byDpr['2'].expectedFrames;
+    },
+  });
+  const rLegacy = evaluateM1GlArm(legacy);
+  assert.equal(rLegacy.section.scrollNoBackdrop.complete, false);
+  assert.equal(rLegacy.section.scrollNoBackdrop.value, null);
+  assert.equal(rLegacy.section.scrollNoBackdrop.perDpr['1'].capturedFrames, null);
+
+  // complete capture still yields the conservative max (happy path unchanged)
+  const ok = evaluateM1GlArm(makeGlArmFixture());
+  assert.equal(ok.section.scrollNoBackdrop.complete, true);
+  assert.equal(ok.section.scrollNoBackdrop.value, 2.333333);
+});
+
+test('M336-R2 counting getters: throwing counting.source/method/threeExcluded fall back to attestation defaults instead of escaping', () => {
+  const hostileCount = makeGlArmFixture({
+    mutate: (arm) => {
+      arm.counting = {
+        get source() { throw new Error('boom-source'); },
+        get method() { throw new Error('boom-method'); },
+        get threeExcluded() { throw new Error('boom-three'); },
+      };
+    },
+  });
+  let res;
+  assert.doesNotThrow(() => { res = evaluateM1GlArm(hostileCount); });
+  assert.equal(res.section.counting.source, MOUNTIR_GL_COUNTING_ATTESTATION.source);
+  assert.equal(res.section.counting.method, MOUNTIR_GL_COUNTING_ATTESTATION.method);
+  assert.equal(res.section.counting.threeExcluded, false);
+  assert.equal(res.section.battleNoBackdrop, 7, 'draw measurement itself is unaffected');
+
+  // direct adapter-input path hardens the same way
+  const harness = createCounterHarness();
+  let input;
+  assert.doesNotThrow(() => {
+    input = buildM1GlArmDprAdapterInput(
+      makeDprEvidence(harness, [5, 5, 5]),
+      { get source() { throw new Error('boom'); }, threeExcluded: true },
+    );
+  });
+  assert.equal(input.counting.source, MOUNTIR_GL_COUNTING_ATTESTATION.source);
+  assert.equal(input.counting.threeExcluded, true);
 });
 
 // ---------------------------------------------------------------------------

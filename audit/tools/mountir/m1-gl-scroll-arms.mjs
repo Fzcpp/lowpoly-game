@@ -327,12 +327,13 @@ export function buildM1GlArmDprAdapterInput(rawDprEvidence, rawCounting) {
     scenarios[key] = scenario;
   }
   const counting = isPlainRecord(rawCounting) ? rawCounting : {};
-  const source = typeof counting.source === 'string' && counting.source.length > 0
-    ? counting.source
-    : MOUNTIR_GL_COUNTING_ATTESTATION.source;
-  const method = typeof counting.method === 'string' && counting.method.length > 0
-    ? counting.method
-    : MOUNTIR_GL_COUNTING_ATTESTATION.method;
+  const countingString = (key, fallback) => {
+    const field = ownField(counting, key);
+    return field.readable && field.present && typeof field.value === 'string' && field.value.length > 0
+      ? field.value
+      : fallback;
+  };
+  const countingThreeField = ownField(counting, 'threeExcluded');
   return {
     scenarios,
     wrapperSelfCheck: evidence.wrapperSelfCheck,
@@ -340,7 +341,11 @@ export function buildM1GlArmDprAdapterInput(rawDprEvidence, rawCounting) {
     chromeLockHeld: false,
     uiPassDepthBalanced: evidence.uiPassDepthBalanced === true,
     realGameRun: false,
-    counting: { source, method, threeExcluded: counting.threeExcluded === true },
+    counting: {
+      source: countingString('source', MOUNTIR_GL_COUNTING_ATTESTATION.source),
+      method: countingString('method', MOUNTIR_GL_COUNTING_ATTESTATION.method),
+      threeExcluded: countingThreeField.readable && countingThreeField.present && countingThreeField.value === true,
+    },
   };
 }
 
@@ -408,6 +413,24 @@ function summarizeAdapterStatus(adapter) {
   };
 }
 
+function readScrollNoBackdropCompleteness(entry) {
+  const capturedField = ownField(entry, 'capturedFrames');
+  const expectedField = ownField(entry, 'expectedFrames');
+  const errorField = ownField(entry, 'scenarioError');
+  const capturedFrames = capturedField.readable && capturedField.present && isNonNegInt(capturedField.value)
+    ? capturedField.value
+    : null;
+  const expectedFrames = expectedField.readable && expectedField.present && isNonNegInt(expectedField.value)
+    ? expectedField.value
+    : null;
+  const scenarioError = errorField.readable && errorField.present && typeof errorField.value === 'string' && errorField.value.trim().length > 0
+    ? errorField.value.trim().split(/\r\n|\r|\n/)[0].slice(0, 400)
+    : null;
+  const complete = capturedFrames !== null && expectedFrames !== null && expectedFrames > 0
+    && capturedFrames === expectedFrames && scenarioError === null;
+  return { capturedFrames, expectedFrames, scenarioError, complete };
+}
+
 function buildScrollNoBackdropDisclosure(raw) {
   if (!isPlainRecord(raw)) return null;
   const byDprField = pickAliased(raw, 'byDpr', 'by_dpr');
@@ -415,27 +438,44 @@ function buildScrollNoBackdropDisclosure(raw) {
   const byDpr = byDprField.value;
   const perDpr = {};
   const values = [];
+  let allComplete = true;
   for (const dpr of M1_GL_ARM_DPR_KEYS) {
     const entryField = ownField(byDpr, dpr);
     const entry = entryField.readable && entryField.present && isPlainRecord(entryField.value) ? entryField.value : null;
     if (!entry) {
       perDpr[dpr] = null;
+      allComplete = false;
       continue;
     }
+    const completeness = readScrollNoBackdropCompleteness(entry);
     const framesField = pickAliased(entry, 'uiPassFrames', 'ui_pass_frames');
     const frames = framesField.ok && framesField.present && Array.isArray(framesField.value) ? framesField.value : [];
     const summary = summarizeGlDrawFrames(frames);
-    perDpr[dpr] = summary;
-    if (isNonNegFiniteNumber(summary.value)) values.push(summary.value);
+    // Fail-closed (M336-R2 P2-3): a scroll scenario that threw mid-run or captured fewer
+    // frames than expected must not contribute a gate-style value from partial frames.
+    // The summary statistics stay disclosed for diagnosis; only the value is nulled.
+    const disclosed = completeness.complete
+      ? summary
+      : { ...summary, value: null, incomplete: true };
+    perDpr[dpr] = {
+      ...disclosed,
+      capturedFrames: completeness.capturedFrames,
+      expectedFrames: completeness.expectedFrames,
+      complete: completeness.complete,
+      scenarioError: completeness.scenarioError,
+    };
+    if (!completeness.complete) allComplete = false;
+    if (isNonNegFiniteNumber(disclosed.value)) values.push(disclosed.value);
   }
   if (values.length === 0 && !Object.values(perDpr).some((entry) => entry !== null)) return null;
   return {
     formalGate: false,
     note: 'deck scroll on mountIR prototype (backdropMode=none): UI-scope glDrawCallsUi disclosure only — NOT one of the four formal glDraw tiers and NOT a gate value; scrollPrebakedBackdrop / scrollLiveBackdrop stay not-measured',
     scenario: 'm1-deck-scroll-origin-offset (backdropMode=none)',
-    value: values.length > 0 ? Math.max(...values) : null,
+    value: allComplete && values.length === M1_GL_ARM_DPR_KEYS.length ? Math.max(...values) : null,
     valueBasis: M1_GL_DRAW_VALUE_BASIS,
-    conservativeRule: 'max over DPR1 and DPR2 of per-DPR max(mean, median) glDrawCallsUi on UI-drawing frames',
+    conservativeRule: 'max over DPR1 and DPR2 of per-DPR max(mean, median) glDrawCallsUi on UI-drawing frames; fail-closed to null unless every DPR captured all expected frames without scenarioError',
+    complete: allComplete,
     perDpr,
   };
 }
@@ -452,14 +492,19 @@ export function evaluateM1GlArm(glArmRaw) {
   }
   const countingField = ownField(glArmRaw, 'counting');
   const countingRaw = countingField.readable && isPlainRecord(countingField.value) ? countingField.value : {};
+  // ownField reads (M336-R2 nit): a throwing getter on counting.source/method/threeExcluded
+  // must fall back to the attestation defaults instead of escaping evaluation.
+  const countingString = (key, fallback) => {
+    const field = ownField(countingRaw, key);
+    return field.readable && field.present && typeof field.value === 'string' && field.value.length > 0
+      ? field.value
+      : fallback;
+  };
+  const countingThreeField = ownField(countingRaw, 'threeExcluded');
   const countingOut = {
-    source: typeof countingRaw.source === 'string' && countingRaw.source.length > 0
-      ? countingRaw.source
-      : MOUNTIR_GL_COUNTING_ATTESTATION.source,
-    method: typeof countingRaw.method === 'string' && countingRaw.method.length > 0
-      ? countingRaw.method
-      : MOUNTIR_GL_COUNTING_ATTESTATION.method,
-    threeExcluded: countingRaw.threeExcluded === true,
+    source: countingString('source', MOUNTIR_GL_COUNTING_ATTESTATION.source),
+    method: countingString('method', MOUNTIR_GL_COUNTING_ATTESTATION.method),
+    threeExcluded: countingThreeField.readable && countingThreeField.present && countingThreeField.value === true,
   };
 
   const scenariosField = ownField(glArmRaw, 'scenarios');
@@ -510,6 +555,7 @@ export function evaluateM1GlArm(glArmRaw) {
     }
   }
   const battleContract = MOUNTIR_GL_ARM_SCENARIO_CONTRACT.find((entry) => entry.reportKey === 'battleNoBackdrop');
+  const scrollField = ownField(glArmRaw, 'scrollNoBackdrop');
 
   const section = {
     battleNoBackdrop: combinedByScenario.battleNoBackdrop,
@@ -551,7 +597,7 @@ export function evaluateM1GlArm(glArmRaw) {
         formalM1GlGateRunOnRealGames: false,
       },
     },
-    scrollNoBackdrop: buildScrollNoBackdropDisclosure(ownField(glArmRaw, 'scrollNoBackdrop').value),
+    scrollNoBackdrop: buildScrollNoBackdropDisclosure(scrollField.readable && scrollField.present ? scrollField.value : undefined),
   };
   if (combinedByScenario.battleNoBackdrop === null) {
     notMeasured.battleNoBackdrop = {
@@ -571,6 +617,21 @@ export function evaluateM1GlArm(glArmRaw) {
  * using the same max(mean, median) basis as the M1 GL evidence adapter. Used for the
  * non-gate deck-scroll (no backdrop) disclosure; invalid snapshots fail closed to null.
  */
+/**
+ * First-line summary of a runner-side arm collection error (results.m1GlArmError). Accepts the
+ * stack string the runner persists (or any value), keeps only the first non-empty line so bundle
+ * JSON/markdown never embed a whole stack trace. Returns null for empty/garbage input.
+ */
+export function summarizeM1GlArmError(raw) {
+  if (typeof raw !== 'string') return null;
+  const lines = raw.split(/\r\n|\r|\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.length > 0) return trimmed.slice(0, 400);
+  }
+  return null;
+}
+
 export function summarizeGlDrawFrames(framesRaw) {
   const empty = {
     value: null,
@@ -688,11 +749,14 @@ export function buildM1ScrollSection(scrollRaw) {
     const entry = entryField.readable && entryField.present && isPlainRecord(entryField.value) ? entryField.value : null;
     perDpr[dpr] = entry ? readScrollDprStats(entry) : null;
   }
+  // Both DPRs are required before any conservative-max claim is made (aligned with the
+  // glDraw arm). A single-DPR or partial capture fails closed to a null section; the
+  // missing DPRs stay visible through the bundle's unmeasuredSections.scroll disclosure.
   const validDprs = M1_GL_ARM_DPR_KEYS.filter((dpr) => perDpr[dpr] !== null && perDpr[dpr].drawMsMean !== null);
-  if (validDprs.length === 0) return null;
+  if (validDprs.length !== M1_GL_ARM_DPR_KEYS.length) return null;
   const collectMax = (key) => {
     const values = [];
-    for (const dpr of M1_GL_ARM_DPR_KEYS) {
+    for (const dpr of validDprs) {
       if (perDpr[dpr] !== null && perDpr[dpr][key] !== null) values.push(perDpr[dpr][key]);
     }
     return values.length > 0 ? Math.max(...values) : null;

@@ -1,7 +1,7 @@
 // Pure Node report renderer for M35 mountIR prototype results (no browser required).
 
 import { readBootPrewarmRecordFromResults } from './boot-prewarm-manifest.mjs';
-import { buildM1ScrollSection, evaluateM1GlArm } from './m1-gl-scroll-arms.mjs';
+import { buildM1ScrollSection, evaluateM1GlArm, summarizeM1GlArmError } from './m1-gl-scroll-arms.mjs';
 
 function fmt(v, digits = 4) {
   if (v === null || v === undefined) return 'n/a';
@@ -443,6 +443,17 @@ export function buildMarkdownReport(results) {
   L.push('');
 
   const hasM1GlArm = results.m1GlArm !== undefined && results.m1GlArm !== null;
+  const hasM1GlArmError = Object.prototype.hasOwnProperty.call(results, 'm1GlArmError');
+  if (hasM1GlArmError && !hasM1GlArm) {
+    // M336-R2 P2-2: the runner failed to collect the gl arm (results.m1GlArmError holds the
+    // stack). Render the honest failure instead of the old "not wired" wording; legacy
+    // results without the field keep the byte-identical pre-M336 report.
+    const errSummary = summarizeM1GlArmError(results.m1GlArmError);
+    L.push('## 7A. M336 正式门 glDraw / scroll 两臂接线（非独占参考窗 · 非正式）');
+    L.push('');
+    L.push(`- gl arm collection failed: ${errSummary || 'unknown error'}（\`results.m1GlArmError\` 首行；glDraw 诚实记为 null，采集失败而非未接线）。`);
+    L.push('');
+  }
   if (hasM1GlArm) {
     const glSec = evaluateM1GlArm(results.m1GlArm).section;
     const scrollSec = buildM1ScrollSection(results.scroll);
