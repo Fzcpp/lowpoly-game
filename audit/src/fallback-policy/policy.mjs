@@ -99,6 +99,9 @@ function resolveExplicitReasonCode(result) {
       if (code !== null) return code;
       throw new RangeError(`FallbackPolicy: reasonCode must be an integer in [0, ${FALLBACK_REASON_COUNT - 1}], got ${String(result.reasonCode)}`);
     }
+    if (typeof result.reasonCode === 'string' && /^[+-]?\d/.test(result.reasonCode.trim())) {
+      throw new RangeError(`FallbackPolicy: reasonCode must be an integer in [0, ${FALLBACK_REASON_COUNT - 1}], got ${String(result.reasonCode)}`);
+    }
     const named = lookupReasonCode(result.reasonCode);
     if (named !== null) return named;
   }
@@ -256,7 +259,7 @@ export class FallbackPolicy {
     for (let read = 0; read < events.length; read += 1) {
       const ev = events[read];
       const delta = now - ev.t;
-      if (delta >= 0 && delta < this.windowMs) {
+      if (delta < 0 || delta < this.windowMs) {
         events[write] = ev;
         write += 1;
       }
@@ -264,19 +267,28 @@ export class FallbackPolicy {
     if (write < events.length) events.length = write;
   }
 
-  _countWindowL3(state) {
+  _countWindowL3(state, now = null) {
     let count = 0;
     const events = state.windowEvents;
     for (let i = 0; i < events.length; i += 1) {
-      if (events[i].l3New) count += 1;
+      if (!events[i].l3New) continue;
+      if (now !== null) {
+        const delta = now - events[i].t;
+        if (!(delta >= 0 && delta < this.windowMs)) continue;
+      }
+      count += 1;
     }
     return count;
   }
 
-  _windowReasonCounts(state) {
+  _windowReasonCounts(state, now = null) {
     const counts = new Array(FALLBACK_REASON_COUNT).fill(0);
     const events = state.windowEvents;
     for (let i = 0; i < events.length; i += 1) {
+      if (now !== null) {
+        const delta = now - events[i].t;
+        if (!(delta >= 0 && delta < this.windowMs)) continue;
+      }
       const code = events[i].reasonCode;
       if (code > 0) counts[code] += 1;
     }
@@ -467,7 +479,7 @@ export class FallbackPolicy {
       || result.success === false
       || result.failed === true
     );
-    return { tier, reasonCode, reason, isBlockedBypass, isL2Failure, isFailure };
+    return { tier, reasonCode, reason, isBlockedBypass, isL2Failure, isFailure, changed: Boolean(result.changed) };
   }
 
   classifyResult(instanceId, result) {
@@ -478,6 +490,28 @@ export class FallbackPolicy {
   }
 
   _classify(instanceId, result, bypassed, probeInfo = null) {
+    const existed = this._instances.has(instanceId);
+    if (!existed && (bypassed || (probeInfo && probeInfo.isProbe))) {
+      const outcome = this._normalizeOutcome(result, bypassed, null);
+      return {
+        instanceId,
+        tier: outcome.tier,
+        reason: outcome.reason,
+        reasonCode: outcome.reasonCode,
+        changed: outcome.changed,
+        action: bypassed ? 'bypass-l3' : 'allow',
+        pinned: bypassed,
+        pinnedL3: bypassed,
+        state: bypassed ? OPEN : CLOSED,
+        phase: bypassed ? OPEN : CLOSED,
+        circuitOpened: false,
+        circuitClosed: false,
+        l3EventsInWindow: 0,
+        consecutiveSuccesses: 0,
+        cooldownMs: this.baseCooldownMs,
+        nextProbeAt: null,
+      };
+    }
     const state = this._ensureState(instanceId);
     const now = this._now();
     this._refresh(state, now);
@@ -617,7 +651,7 @@ export class FallbackPolicy {
   }
 
   _classifyObservationOnly(state, outcome, now, bypassed) {
-    const { tier, reasonCode, reason, isBlockedBypass } = outcome;
+    const { tier, reasonCode, reason, isBlockedBypass, changed } = outcome;
     const prevTier = state.hasTier ? state.currentTier : null;
     if (tier === 1) {
       this._tierCounts.l1 += 1;
@@ -662,7 +696,7 @@ export class FallbackPolicy {
       tier,
       reason,
       reasonCode,
-      changed: Boolean(outcome.changed),
+      changed: Boolean(changed),
       action: bypassed || phase === OPEN ? 'bypass-l3' : 'allow',
       pinned: bypassed || phase === OPEN,
       pinnedL3: bypassed || phase === OPEN,
@@ -903,12 +937,14 @@ export class FallbackPolicy {
 
   _snapshotInstance(state, now) {
     this._pruneWindow(state, now);
-    const windowReasonCounts = this._windowReasonCounts(state);
+    const windowReasonCounts = this._windowReasonCounts(state, now);
     let l2EventsInWindow = 0;
     let l2FailuresInWindow = 0;
     let l2RetriesInWindow = 0;
     for (let i = 0; i < state.windowEvents.length; i += 1) {
       const ev = state.windowEvents[i];
+      const delta = now - ev.t;
+      if (!(delta >= 0 && delta < this.windowMs)) continue;
       if (ev.tier === 2) l2EventsInWindow += 1;
       if (ev.l2Failure) l2FailuresInWindow += 1;
       if (ev.l2Retry) l2RetriesInWindow += 1;
