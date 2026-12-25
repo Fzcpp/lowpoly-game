@@ -651,6 +651,7 @@ function resolveTemplateIndex(ctx, options, label) {
     }
     select(opts.templateIndex, 'templateIndex');
   }
+  let idMatches = null;
   if (hasId) {
     const matches = [];
     for (let i = 0; i < count; i += 1) {
@@ -665,7 +666,8 @@ function resolveTemplateIndex(ctx, options, label) {
       } else if (!hasKey) {
         throw new Error(`${label}: ambiguous templateId ${opts.templateId} matches ${matches.length} templates [${matches.join(', ')}]; disambiguate with templateIndex or templateKeyU32`);
       }
-      // hasKey 时由下方 templateKeyU32 选择器选定唯一行，templateId 仅作集合成员校验（已含 resolved 前置分支）
+      // hasKey 时由下方 templateKeyU32 选择器选定唯一行，并校验该行 ∈ matches 集合（见 hasKey 分支）
+      idMatches = matches;
     } else {
       select(matches[0], 'templateId');
     }
@@ -673,6 +675,9 @@ function resolveTemplateIndex(ctx, options, label) {
   if (hasKey) {
     const idx = ctx.templatesMeta.findIndex((m) => m.templateKeyU32 === opts.templateKeyU32);
     if (idx < 0) throw new Error(`${label}: templateKeyU32 ${opts.templateKeyU32} not found in package (${count} templates)`);
+    if (idMatches !== null && !idMatches.includes(idx)) {
+      throw new Error(`${label}: conflicting template selector (templateKeyU32 resolves to template[${idx}], not in templateId matches [${idMatches.join(', ')}])`);
+    }
     select(idx, 'templateKeyU32');
   }
   return resolved;

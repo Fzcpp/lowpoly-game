@@ -364,6 +364,19 @@ test('adversarial-9 (M187): selecting by templateId that matches multiple varian
   assert.equal(openTemplatePackage(bytes, { templateId: 5, templateIndex: 0 }).templateKeyU32, 1);
   const unique = fixture();
   assert.equal(openTemplatePackage(unique, { templateId: 20 }).templateIndex, 1);
+
+  // P1-1（round1 复查）：templateId 多命中时 templateKeyU32 的行必须属于 id 命中集合，
+  // 跨行 key 不得静默送错行（key 行 templateId≠所请求 id 时抛 conflicting）
+  const three = buildTemplatePackage({
+    templates: [
+      { templateKeyU32: 1, templateId: 5, defaultBytes: { f32: [1] } },
+      { templateKeyU32: 2, templateId: 5, variantKey: 'other', defaultBytes: { f32: [2] } },
+      { templateKeyU32: 3, templateId: 6, defaultBytes: { f32: [3] } },
+    ],
+  });
+  assert.throws(() => openTemplatePackage(three, { templateId: 5, templateKeyU32: 3 }), /conflicting/i);
+  assert.equal(openTemplatePackage(three, { templateId: 6, templateKeyU32: 3 }).templateIndex, 2);
+  assert.equal(openTemplatePackage(three, { templateId: 5, templateKeyU32: 2 }).templateIndex, 1);
 });
 
 test('adversarial-10 (M187): builder never emits a package its own loader rejects (default-key collision)', () => {
