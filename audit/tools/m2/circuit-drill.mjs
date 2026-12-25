@@ -626,7 +626,7 @@ export function runNodeCircuitDrill(options = {}) {
     },
     probe,
     checks,
-    browser: browserArmNotRun('node drill does not launch a browser; pass --browser to request the (currently interface-only) browser arm'),
+    browser: browserArmNotRun('node drill does not launch a browser; pass --browser to request the real browser driver arm (tools/m2/circuit-drill-browser.mjs)'),
   };
 }
 
@@ -820,13 +820,21 @@ export function buildCircuitDrillSection(nodeResult, windowResult, browserResult
       }))
     : [];
   const browserRequested = browser.requested === true;
-  const browserOk = browser.ok === true;
+  const browserStatus = browser.status || 'not-run';
+  // Defense-in-depth: browserOk is true only when the arm actually ran
+  // (status === 'driven'), reported ok, and carries a non-empty all-green
+  // check list. A contradictory { status: 'not-run', ok: true } arm can
+  // never leak browserOk/overallOk.
+  const browserOk = browserStatus === 'driven'
+    && browser.ok === true
+    && browserChecks.length > 0
+    && browserChecks.every((c) => c.ok === true);
   const nodeOk = nodeResult.ok === true;
   const windowOk = win.ok === true;
   const summaryOk = nodeOk && windowOk;
   const overallOk = summaryOk && (!browserRequested || browserOk);
   const browserOut = {
-    status: browser.status || 'not-run',
+    status: browserStatus,
     ok: browserOk,
     requested: browserRequested,
     reason: browser.reason || null,
@@ -845,7 +853,7 @@ export function buildCircuitDrillSection(nodeResult, windowResult, browserResult
       ok: summaryOk,
       nodeOk,
       windowOk,
-      browserStatus: browser.status || 'not-run',
+      browserStatus,
       browserRequested,
       browserOk,
       overallOk,
@@ -871,7 +879,7 @@ export function buildCircuitDrillSection(nodeResult, windowResult, browserResult
       'browser.status': 'not-run unless a real browser driver actually ran and produced a valid readback; not-run is never a pass; --browser without a resolvable browser exits 1 (fail-closed, honest non-zero), never a pass',
       'browser.checks': 'browser-* checks are re-evaluated in Node from raw page observations + readback hook; browser.ok is true only when status=driven and every check is ok',
       'browser.raw/probe': 'raw in-page observations from the real runtime modules on performance.now(); probe deterministic counters are primary evidence, timings secondary only',
-      'summary.browserRequested/browserOk/overallOk': 'overallOk = nodeOk && windowOk && (!browserRequested || browserOk); CLI exit 0 requires overallOk',
+      'summary.browserRequested/browserOk/overallOk': 'overallOk = nodeOk && windowOk && (!browserRequested || browserOk); browserOk requires browserStatus === driven, browser.ok === true and a non-empty all-green browserChecks list; CLI exit 0 requires overallOk',
     },
   };
 }

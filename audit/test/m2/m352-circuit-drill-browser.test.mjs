@@ -563,6 +563,13 @@ test('M352 teeth: O(changed slots) probe teeth — static zero, emitted==changed
     fn(row, raw);
     return evaluateCircuitDrillBrowserChecks({ raw, readback: base.readback, pageErrors: [], config: base.config });
   };
+  const mutateAllPositiveRows = (fn) => {
+    const raw = cloneJson(base.raw);
+    for (const row of raw.drill.probe.rows) {
+      if (row.changedSlots > 0) fn(row, raw);
+    }
+    return evaluateCircuitDrillBrowserChecks({ raw, readback: base.readback, pageErrors: [], config: base.config });
+  };
 
   // 0-changed row must do exactly zero work.
   let ev = mutateRow(0, (row) => { row.strideVisitsPerCall = 1; });
@@ -577,16 +584,37 @@ test('M352 teeth: O(changed slots) probe teeth — static zero, emitted==changed
   ev = mutateRow(100, (row) => { row.emittedSlots = 99; });
   assert.equal(ev.checks.find((c) => c.id === 'browser-probe-emitted-equals-changed').ok, false);
 
-  // Doubling changed slots must stay near-linear: 4x (quadratic-ish) fails...
-  ev = mutateRow(400, (row) => { row.strideVisitsPerCall = 800; });
+  // Doubling changed slots must stay near-linear. Each bound is isolated so a
+  // single-bound weakening cannot hide behind the other bound failing on the
+  // same fixture.
+  // Pure upper-bound violation: only 400->800 jumps to 4x (pairs 2, 2, 4).
+  ev = mutateRow(800, (row) => { row.strideVisitsPerCall = 1600; });
   assert.equal(ev.ok, false);
-  assert.equal(ev.checks.find((c) => c.id === 'browser-probe-linear-doubling').ok, false);
-  assert.match(ev.checks.find((c) => c.id === 'browser-probe-linear-doubling').detail, /4\.000/);
-  // ...and flat visits (O(1) / independent of K) fail too: 200 changed slots
-  // doing only 100 stride visits means the 100->200 ratio collapses to 1x.
-  ev = mutateRow(200, (row) => { row.strideVisitsPerCall = 100; });
-  assert.equal(ev.checks.find((c) => c.id === 'browser-probe-linear-doubling').ok, false);
-  assert.match(ev.checks.find((c) => c.id === 'browser-probe-linear-doubling').detail, /1\.000/);
+  let linear = ev.checks.find((c) => c.id === 'browser-probe-linear-doubling');
+  assert.equal(linear.ok, false);
+  assert.match(linear.detail, /400->800:4\.000/);
+  assert.doesNotMatch(linear.detail, /:1\.000/, 'pure-4x case must not also trip the lower bound');
+
+  // Pure lower-bound violation: flat O(1) visits (all positive rows do 100
+  // visits) make every ratio 1.000 with no upper-bound violation present.
+  ev = mutateAllPositiveRows((row) => { row.strideVisitsPerCall = 100; });
+  assert.equal(ev.ok, false);
+  linear = ev.checks.find((c) => c.id === 'browser-probe-linear-doubling');
+  assert.equal(linear.ok, false);
+  assert.match(linear.detail, /100->200:1\.000, 200->400:1\.000, 400->800:1\.000/);
+  assert.doesNotMatch(linear.detail, /:4\.000/, 'flat case must not also trip the upper bound');
+
+  // At least two doubling pairs are required: [0,100,200] gives a single valid
+  // 2.000 pair, which is not enough evidence for linear scaling.
+  const onePair = runCoreInNode({ probeChangedCounts: [0, 100, 200] });
+  assert.deepEqual(onePair.raw.drill.probe.rows.map((r) => r.changedSlots), [0, 100, 200]);
+  const onePairEval = evaluateCircuitDrillBrowserChecks({ raw: onePair.raw, readback: onePair.readback, pageErrors: [], config: onePair.config });
+  const onePairLinear = onePairEval.checks.find((c) => c.id === 'browser-probe-linear-doubling');
+  assert.equal(onePairLinear.ok, false);
+  assert.match(onePairLinear.detail, /doubling pairs=1 ratios=100->200:2\.000/);
+  assert.equal(onePairEval.ok, false);
+  assert.equal(onePairEval.checks.find((c) => c.id === 'browser-probe-static-zero').ok, true, 'single-pair fixture itself is well-formed');
+  assert.equal(onePairEval.checks.find((c) => c.id === 'browser-probe-emitted-equals-changed').ok, true, 'single-pair fixture itself is well-formed');
 
   // Timings are secondary but must be present/finite when the probe ran.
   ev = mutateRow(100, (row) => { row.medianMsPerCall = 'not-a-number'; });
@@ -1319,6 +1347,62 @@ test('M352 teeth: circuit-drill wiring routes real/fake browsers to the new driv
   assert.equal(section3.summary.overallOk, true);
   assert.equal(section3.browser.status, 'not-run');
   assert.equal(section3.browser.ok, false);
+});
+
+test('M352 teeth: section summary fails closed on contradictory browser arms and the node-drill browser reason names the real driver', async () => {
+  const node = runNodeCircuitDrill();
+  const win = runWindowResetDrill();
+
+  // P2-2: the embedded not-run arm in runNodeCircuitDrill must describe the
+  // real M352 driver, not the retired interface-only arm.
+  assert.equal(node.browser.status, 'not-run');
+  assert.equal(node.browser.ok, false);
+  assert.equal(node.browser.requested, false);
+  assert.match(node.browser.reason, /tools\/m2\/circuit-drill-browser\.mjs/);
+  assert.doesNotMatch(node.browser.reason, /interface-only/);
+  assert.match(node.browser.note, /never a pass/);
+
+  // P2-3: ok=true on a non-driven or contradictory arm must never count as
+  // browserOk/overallOk, regardless of what the caller supplies.
+  const contradictory = [
+    { status: 'not-run', ok: true, requested: true, checks: [] },
+    { status: 'not-run', ok: true, requested: true },
+    { status: 'driver-error', ok: true, requested: true, checks: [{ id: 'browser-driven', ok: true, detail: '' }] },
+    { status: 'invalid-result', ok: true, requested: true, checks: [{ id: 'browser-driven', ok: true, detail: '' }] },
+    { ok: true, requested: true, checks: [{ id: 'browser-driven', ok: true, detail: '' }] },
+    { status: 'driven', ok: true, requested: true, checks: [] },
+    { status: 'driven', ok: true, requested: true },
+    { status: 'driven', ok: true, requested: true, checks: [{ id: 'browser-driven', ok: 'true', detail: '' }] },
+    { status: 'driven', ok: true, requested: true, checks: [{ id: 'browser-driven', ok: false, detail: 'fail' }, { id: 'browser-other', ok: true, detail: 'ok' }] },
+    { status: 'driven', ok: false, requested: true, checks: [{ id: 'browser-driven', ok: true, detail: 'ok' }] },
+  ];
+  for (const arm of contradictory) {
+    const section = buildCircuitDrillSection(node, win, arm);
+    const label = JSON.stringify(arm);
+    assert.equal(section.summary.ok, true, `node+window stay green: ${label}`);
+    assert.equal(section.summary.browserRequested, true, label);
+    assert.equal(section.summary.browserStatus, arm.status || 'not-run', label);
+    assert.equal(section.summary.browserOk, false, `contradictory arm must not be browserOk: ${label}`);
+    assert.equal(section.summary.overallOk, false, `contradictory arm must not yield overallOk: ${label}`);
+    assert.equal(section.browser.ok, false, `contradictory arm must not report browser.ok: ${label}`);
+  }
+  // A non-requested arm with ok=true stays browserOk=false and does not gate overallOk.
+  const notRequested = buildCircuitDrillSection(node, win, { status: 'not-run', ok: true, requested: false, checks: [] });
+  assert.equal(notRequested.summary.browserOk, false);
+  assert.equal(notRequested.summary.overallOk, true);
+  assert.equal(notRequested.browser.ok, false);
+
+  // Control: a genuinely driven arm with ok=true and non-empty all-green checks counts.
+  const good = buildCircuitDrillSection(node, win, {
+    status: 'driven',
+    ok: true,
+    requested: true,
+    checks: [{ id: 'browser-driven', ok: true, detail: 'ok' }],
+  });
+  assert.equal(good.summary.browserStatus, 'driven');
+  assert.equal(good.summary.browserOk, true);
+  assert.equal(good.summary.overallOk, true);
+  assert.equal(good.browser.ok, true);
 });
 
 // ---------------------------------------------------------------------------
