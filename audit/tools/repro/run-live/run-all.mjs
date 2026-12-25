@@ -59,12 +59,19 @@ export function discoverCaseDirs(casesDir, only = null) {
   const byGroup = new Map();
   for (const name of entries) {
     const g = matchGroupCode('', name);
-    if (g && !byGroup.has(g)) byGroup.set(g, name);
+    if (!g) continue;
+    if (byGroup.has(g)) {
+      throw new Error(`duplicate case dir for group ${g}: '${byGroup.get(g)}' and '${name}' both match; refusing to silently drop a fixture`);
+    }
+    byGroup.set(g, name);
   }
   let ordered = GROUP_DEFS.map((def) => byGroup.get(def.code)).filter(Boolean);
   if (ordered.length === 0) ordered = entries.sort((a, b) => a.localeCompare(b));
   if (only && only.length) {
     ordered = ordered.filter((name) => only.some((o) => name.includes(o) || name.slice(0, 2) === String(o).padStart(2, '0')));
+    if (ordered.length === 0) {
+      throw new Error('--only matched no cases: ' + only.join(', ') + ' (available: ' + entries.join(', ') + ')');
+    }
   }
   return ordered;
 }

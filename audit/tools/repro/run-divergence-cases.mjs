@@ -244,6 +244,8 @@ export function computeDivergences(chromeReport, typoReport) {
   const comparisons = [];
   const perCase = [];
   let divergenceCount = 0;
+  let missingInTypoCount = 0;
+  let missingInChromeCount = 0;
   let invalidCount = 0;
   let chromePassCount = 0;
   let typoraPassCount = 0;
@@ -266,15 +268,18 @@ export function computeDivergences(chromeReport, typoReport) {
       const typoPass = t ? t.pass === true : false;
       const chromePresent = !!c;
       const typoPresent = !!t;
-      const divergence = chromePass && (!typoPresent || !typoPass);
+      const divergence = chromePass && typoPresent && !typoPass;
       let status = 'match';
-      if (divergence) status = typoPresent ? 'divergence' : 'missing-in-typo';
+      if (!chromePresent) status = 'missing-in-chrome';
+      else if (!typoPresent) status = 'missing-in-typo';
+      else if (divergence) status = 'divergence';
       else if (!chromePass && !typoPass) status = 'both-fail';
       else if (!chromePass && typoPass) status = 'chrome-fail-only';
-      else if (!chromePresent || !typoPresent) status = 'presence-mismatch';
       if (chromePass) chromePassCount += 1;
       if (typoPass) typoraPassCount += 1;
       totalChecks += 1;
+      if (!typoPresent) missingInTypoCount += 1;
+      if (!chromePresent) missingInChromeCount += 1;
       if (divergence) {
         divergenceCount += 1;
         caseDiv += 1;
@@ -325,6 +330,9 @@ export function computeDivergences(chromeReport, typoReport) {
       chromePassCount,
       typoPassCount: typoraPassCount,
       divergenceCount,
+      missingCount: missingInTypoCount + missingInChromeCount,
+      missingInTypoCount,
+      missingInChromeCount,
       invalidChromeFailCount: invalidCount,
       chromeExpectedPassViolations: comparisons.filter((r) => r.chromePresent && !r.chromePass).map((r) => `${r.caseId}:${r.id}`),
     },
@@ -340,8 +348,8 @@ export function renderMarkdownReport(report, comparison) {
   lines.push('');
   lines.push(`- mode: \`${(report && report.mode) || 'unknown'}\``);
   lines.push(`- generatedAt: ${(report && report.generatedAt) || new Date().toISOString()}`);
-  lines.push(`- divergence definition: \`chromePass && !typoPass\`（含 externalChecks；Chrome 端 fail 的条目在 \`status\` 中标为 \`both-fail\` / \`chrome-fail-only\`，不计 confirmed divergence）`);
-  lines.push(`- summary: divergenceCount=${cmp.summary.divergenceCount}, casesWithDivergences=${cmp.summary.casesWithDivergences}/${cmp.summary.totalCases}, chromePass=${cmp.summary.chromePassCount}/${cmp.summary.totalChecks}, typoPass=${cmp.summary.typoPassCount}/${cmp.summary.totalChecks}, invalidChromeFail=${cmp.summary.invalidChromeFailCount}`);
+  lines.push(`- divergence definition: \`chromePass && typoPresent && !typoPass\`（含 externalChecks；单侧缺失标 \`missing-in-typo\` / \`missing-in-chrome\` 只算未测、不计 divergence；Chrome 端 fail 的条目在 \`status\` 中标为 \`both-fail\` / \`chrome-fail-only\`，不计 confirmed divergence）`);
+  lines.push(`- summary: divergenceCount=${cmp.summary.divergenceCount}, casesWithDivergences=${cmp.summary.casesWithDivergences}/${cmp.summary.totalCases}, chromePass=${cmp.summary.chromePassCount}/${cmp.summary.totalChecks}, typoPass=${cmp.summary.typoPassCount}/${cmp.summary.totalChecks}, invalidChromeFail=${cmp.summary.invalidChromeFailCount}, missingInTypo=${cmp.summary.missingInTypoCount || 0}, missingInChrome=${cmp.summary.missingInChromeCount || 0}`);
   lines.push('');
   lines.push('## 每案汇总');
   lines.push('');
