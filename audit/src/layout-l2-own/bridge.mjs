@@ -814,8 +814,46 @@ export function createOwnKernelLayoutBridge(options = {}) {
     const needsFull1 = Boolean(res && (res.needsFull === true || res.needFull === true || res.needs_full === true));
     const infoAfter = sessionInfoSafe(session, entry.treeKey);
     const liveAfter = !infoAfter || infoAfter.live !== false;
+    const expectedNodeCount = (nextModel.orderedKeys || nextModel.order || []).length;
+    const kernelNodeCount = infoAfter && typeof infoAfter.nodeCount === 'number'
+      ? infoAfter.nodeCount
+      : (res && typeof res.boxCount === 'number' ? res.boxCount : expectedNodeCount);
+    const nodeCountMismatch = kernelNodeCount !== expectedNodeCount;
 
     const deltaOk = !error && status1 === AUDIT_STATUS_OK && !needsFull1 && liveAfter;
+
+    if (deltaOk && (nodeCountMismatch || (res && res.kind === 'full'))) {
+      // session.updateDelta escalated internally to Full on its own intermediate model (which may have
+      // lost moved-out descendants during cascading remove) or node counts diverged. Never commit
+      // nextModel on top of that state; re-send an authoritative clean Full from nextModel.
+      entry.model = cloneModel(nextModel);
+      entry.pendingModel = cloneModel(nextModel);
+      entry.needsFullPending = true;
+      const cause = meta.cause || (nodeCountMismatch
+        ? `delta-node-count-mismatch:${kernelNodeCount}!=${expectedNodeCount}`
+        : 'session-delta-escalated-full');
+      const fullRes = runKernelFull(entry, nextModel, vp, cause, true);
+      fullRes.healed = true;
+      fullRes.fallback = false;
+      fullRes.resyncRecovered = false;
+      fullRes.sessionEscalatedFull = Boolean(res && res.kind === 'full');
+      fullRes.nodeCountMismatch = nodeCountMismatch;
+      fullRes.failedDeltaResponse = res || undefined;
+      fullRes.kernelSteps = (fullRes.kernelSteps || 1) + deltaMade + fullMade1;
+      fullRes.kernelDeltaCalls = metrics.kernelDeltaCalls;
+      fullRes.kernelFullCalls = metrics.kernelFullCalls;
+      fullRes.fullFallbacks = metrics.fullFallbacks;
+      fullRes.fullCallsThisOp = fullMade1 + (fullRes.fullCallsThisOp || 0);
+      fullRes.deltaCallsThisOp = deltaMade + (fullRes.deltaCallsThisOp || 0);
+      fullRes.attempts = [
+        { kind: res && res.kind === 'full' ? 'full' : 'delta', status: status1 },
+        { kind: 'full', status: fullRes.status },
+      ];
+      if (fullRes.ok) {
+        notifyFallback(entry, cause, fullRes);
+      }
+      return fullRes;
+    }
 
     if (deltaOk) {
       refreshEntryNodeListFromModel(entry, nextModel);

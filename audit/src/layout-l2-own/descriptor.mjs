@@ -1681,6 +1681,20 @@ export function buildAuditDeltaPatch(prevModel, nextModel, changedKeys = null, r
   const nodes = [];
   const ordered = nextModel.orderedKeys || nextModel.order;
 
+  // Nodes whose ancestor chain in prevModel intersects a removed subtree were still deleted by the
+  // kernel's cascading removeRef() even if they moved out in nextModel; emit their full records too.
+  const hasRemovedPrevAncestor = (key) => {
+    let cursor = prevModel.nodes.get(key) ? prevModel.nodes.get(key).parentKey : null;
+    let guard = 0;
+    while (cursor !== null && cursor !== undefined && guard < prevModel.nodes.size + 2) {
+      if (!nextModel.nodes.has(cursor)) return true;
+      const pn = prevModel.nodes.get(cursor);
+      cursor = pn ? pn.parentKey : null;
+      guard += 1;
+    }
+    return false;
+  };
+
   const resolveNextRef = (ref) => {
     if (ref === undefined || ref === null) return null;
     if (nextModel.nodes.has(ref)) return ref;
@@ -1699,7 +1713,8 @@ export function buildAuditDeltaPatch(prevModel, nextModel, changedKeys = null, r
     const nextParent = nextNode.parentKey !== null && nextNode.parentKey !== undefined && nextModel.nodes.has(nextNode.parentKey) && nextNode.parentKey !== key
       ? nextNode.parentKey
       : null;
-    if (!prevNode) {
+    const needsFullRecord = !prevNode || hasRemovedPrevAncestor(key);
+    if (needsFullRecord) {
       item.parentKey = nextParent;
       item.order = Number(nextNode.order || 0);
       item.tag = nextNode.tag || 'div';
@@ -1759,6 +1774,20 @@ export function buildAuditDeltaPatch(prevModel, nextModel, changedKeys = null, r
       touched = true;
     }
     if (touched) nodes.push(item);
+  }
+
+  // Keep patch.nodes in topological (parent-before-child) DFS order so same-batch forward parent refs
+  // resolve via parentLocal regardless of input patch order.
+  if (nodes.length > 1) {
+    const orderPosByKey = new Map();
+    for (let i = 0; i < ordered.length; i += 1) orderPosByKey.set(ordered[i], i);
+    const posByKey = new Map();
+    for (let i = 0; i < nodes.length; i += 1) posByKey.set(nodes[i].key, i);
+    nodes.sort((a, b) => {
+      const ia = orderPosByKey.get(a.key);
+      const ib = orderPosByKey.get(b.key);
+      return (ia !== undefined ? ia : posByKey.get(a.key)) - (ib !== undefined ? ib : posByKey.get(b.key));
+    });
   }
 
   void removedKeys;
