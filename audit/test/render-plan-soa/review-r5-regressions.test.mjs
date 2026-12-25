@@ -229,7 +229,10 @@ test('R5-2c: explicit fields targeting tex AUX_UV are not clobbered by the defau
   const spec = { programFamily: 'tex-b', fields: [{ source: 'x', byteOffset: TEX_OFFSETS.AUX_UV }] };
   const patches = computeSoaFieldPatches(readKernelSoa(soa), 0, spec);
   const auxPatches = patches.filter((p) => p.byteOffset >= TEX_OFFSETS.AUX_UV && p.byteOffset < TEX_OFFSETS.AUX_UV + 16);
-  assert.deepEqual(auxPatches, [{ byteOffset: TEX_OFFSETS.AUX_UV, values: [7] }], 'only the explicit field patch targets AUX_UV');
+  assert.deepEqual(auxPatches, [
+    { byteOffset: TEX_OFFSETS.AUX_UV, values: [7] },
+    { byteOffset: TEX_OFFSETS.AUX_UV + 4, values: [0, 0, 0] },
+  ], 'explicit field patch targets AUX_UV word 0; uncovered words 1..3 are zeroed without touching word 0');
 
   for (const mode of ['pool', 'scene-builder']) {
     const bridge = createKernelSoaRenderBridge({ gl: createRecordingMockGL(), mode, capacitySlots: 2, maxMergeGapBytes: 0 });

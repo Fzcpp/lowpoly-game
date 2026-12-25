@@ -905,9 +905,31 @@ export function computeSoaFieldPatches(soa, i, spec = {}, options = {}) {
   if (texAuxUvDefaultPending) {
     const auxOff = familyOffsets.auxUv;
     const auxEnd = auxOff + 16;
-    const overlapped = patches.some((p) => p.byteOffset < auxEnd && p.byteOffset + p.values.length * 4 > auxOff);
-    if (auxEnd <= stride && !overlapped) {
-      pushF32Patch(patches, auxOff, [0, 0, 0, 0], stride, 'auxUv');
+    if (auxEnd <= stride) {
+      // Zero only the 4-byte words of AUX_UV that no earlier patch covers: a partial explicit
+      // field keeps its words intact while the dropped auxUv words are still cleared (and no
+      // covered word is double-dirtied by a second overlapping patch).
+      const covered = [false, false, false, false];
+      for (const p of patches) {
+        const pStart = p.byteOffset;
+        const pEnd = p.byteOffset + p.values.length * 4;
+        if (pEnd <= auxOff || pStart >= auxEnd) continue;
+        for (let w = 0; w < covered.length; w += 1) {
+          const wordStart = auxOff + w * 4;
+          if (pStart < wordStart + 4 && pEnd > wordStart) covered[w] = true;
+        }
+      }
+      for (let w = 0; w < covered.length; ) {
+        if (covered[w]) {
+          w += 1;
+          continue;
+        }
+        let runEnd = w + 1;
+        while (runEnd < covered.length && !covered[runEnd]) runEnd += 1;
+        const zeros = new Array(runEnd - w).fill(0);
+        pushF32Patch(patches, auxOff + w * 4, zeros, stride, 'auxUv');
+        w = runEnd;
+      }
     }
   }
 
