@@ -1004,21 +1004,34 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
       if (isInvalidateOpEntry(op)) explicitInvalidate = true;
       flushLk2Segment();
       if (!op.op && (op.prop || op.property)) {
-        const explicitTargetRef = firstDefined(op, ['key', 'nodeKey', 'nodeId', 'id']);
-        if (op.nodeLocalIndex !== undefined || op.localNodeIndex !== undefined) {
-          const localKey = modelKeyAtLocal(next, Number(op.nodeLocalIndex ?? op.localNodeIndex));
-          if (localKey === undefined || !next.nodes.has(localKey)) {
-            throw createUnsupportedPatchInputError(`applyRawPatchToModel: prop op at ops[${opIndex}] references missing local node index ${String(op.nodeLocalIndex ?? op.localNodeIndex)} (node does not exist)`, 'MISSING_NODE_REF', { index: opIndex, ref: op.nodeLocalIndex ?? op.localNodeIndex });
+        const explicitTargetRef = firstDefined(op, ['key', 'nodeKey', 'nodeId', 'id', 'kernelNodeId']);
+        const hasNamedLocalIndex = op.nodeLocalIndex !== undefined || op.localNodeIndex !== undefined || op.targetLocalIndex !== undefined;
+        const hasIndexRef = typeof op.index === 'number';
+        const explicitLocalRaw = hasNamedLocalIndex
+          ? (op.nodeLocalIndex ?? op.localNodeIndex ?? op.targetLocalIndex)
+          : (hasIndexRef ? op.index : undefined);
+        if (hasNamedLocalIndex || hasIndexRef) {
+          const localKey = modelKeyAtLocal(next, Number(explicitLocalRaw));
+          if (localKey === undefined || localKey === null || !next.nodes.has(localKey)) {
+            throw createUnsupportedPatchInputError(`applyRawPatchToModel: prop op at ops[${opIndex}] references missing local node index ${String(explicitLocalRaw)} (node does not exist)`, 'MISSING_NODE_REF', { index: opIndex, ref: explicitLocalRaw });
           }
         } else if (explicitTargetRef !== undefined && explicitTargetRef !== null) {
-          const existingKey = resolveExistingModelKey(next, explicitTargetRef);
+          const existingKey = op.kernelNodeId !== undefined && op.kernelNodeId !== null && explicitTargetRef === op.kernelNodeId
+            ? resolveExistingModelKey(next, { kernelNodeId: op.kernelNodeId })
+            : resolveExistingModelKey(next, explicitTargetRef);
           if (existingKey === undefined || existingKey === null || !next.nodes.has(existingKey)) {
             throw createUnsupportedPatchInputError(`applyRawPatchToModel: prop op at ops[${opIndex}] references missing node ${String(explicitTargetRef)} (node does not exist)`, 'MISSING_NODE_REF', { index: opIndex, ref: explicitTargetRef });
           }
         }
-        const tKey = op.nodeLocalIndex !== undefined || op.localNodeIndex !== undefined
-          ? modelKeyAtLocal(next, Number(op.nodeLocalIndex ?? op.localNodeIndex))
-          : resolveModelKey(next, op);
+        let tKey;
+        if (hasNamedLocalIndex || hasIndexRef) {
+          tKey = modelKeyAtLocal(next, Number(explicitLocalRaw));
+        } else if (op.kernelNodeId !== undefined && op.kernelNodeId !== null
+          && explicitTargetRef !== undefined && explicitTargetRef !== null && explicitTargetRef === op.kernelNodeId) {
+          tKey = resolveExistingModelKey(next, { kernelNodeId: op.kernelNodeId });
+        } else {
+          tKey = resolveModelKey(next, op);
+        }
         upsertNode({ key: tKey, style: { [op.prop || op.property]: op.value !== undefined ? op.value : op.newValue } });
         continue;
       }

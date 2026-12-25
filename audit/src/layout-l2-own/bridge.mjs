@@ -153,19 +153,23 @@ function isFieldPropOps(ops) {
 }
 
 function fieldPropOpsToSlotItems(ops) {
-  return ops.map((op) => ({
-    name: op.prop || op.property,
-    value: op.value !== undefined ? op.value : op.newValue,
-    hasExplicitValue: true,
-    ...(op.nodeLocalIndex !== undefined ? { nodeLocalIndex: op.nodeLocalIndex } : {}),
-    ...(op.localNodeIndex !== undefined ? { localNodeIndex: op.localNodeIndex } : {}),
-    ...(op.targetLocalIndex !== undefined ? { targetLocalIndex: op.targetLocalIndex } : {}),
-    ...(op.nodeId !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined ? { nodeId: op.nodeId } : {}),
-    ...(op.kernelNodeId !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined && op.targetLocalIndex === undefined ? { kernelNodeId: op.kernelNodeId } : {}),
-    ...(op.key !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined && op.targetLocalIndex === undefined ? { key: op.key } : {}),
-    ...(op.nodeKey !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined && op.targetLocalIndex === undefined ? { nodeKey: op.nodeKey } : {}),
-    ...(op.id !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined && op.targetLocalIndex === undefined ? { id: op.id } : {}),
-  }));
+  return ops.map((op) => {
+    const hasLocalIndex = op.nodeLocalIndex !== undefined || op.localNodeIndex !== undefined || op.targetLocalIndex !== undefined;
+    return {
+      name: op.prop || op.property,
+      value: op.value !== undefined ? op.value : op.newValue,
+      hasExplicitValue: true,
+      ...(op.nodeLocalIndex !== undefined ? { nodeLocalIndex: op.nodeLocalIndex } : {}),
+      ...(op.localNodeIndex !== undefined ? { localNodeIndex: op.localNodeIndex } : {}),
+      ...(op.targetLocalIndex !== undefined ? { targetLocalIndex: op.targetLocalIndex } : {}),
+      ...(op.index !== undefined && !hasLocalIndex ? { index: op.index } : {}),
+      ...(op.nodeId !== undefined && op.nodeLocalIndex === undefined && op.localNodeIndex === undefined ? { nodeId: op.nodeId } : {}),
+      ...(op.kernelNodeId !== undefined && !hasLocalIndex ? { kernelNodeId: op.kernelNodeId } : {}),
+      ...(op.key !== undefined && !hasLocalIndex ? { key: op.key } : {}),
+      ...(op.nodeKey !== undefined && !hasLocalIndex ? { nodeKey: op.nodeKey } : {}),
+      ...(op.id !== undefined && !hasLocalIndex ? { id: op.id } : {}),
+    };
+  });
 }
 
 function onlyPaintPropOps(ops) {
@@ -197,7 +201,7 @@ function assertPaintPropOpsTargetExisting(entry, ops) {
     return undefined;
   };
   ops.forEach((op, index) => {
-    const localRaw = op.nodeLocalIndex ?? op.localNodeIndex ?? op.targetLocalIndex;
+    const localRaw = op.nodeLocalIndex ?? op.localNodeIndex ?? op.targetLocalIndex ?? (typeof op.index === 'number' ? op.index : undefined);
     if (localRaw !== undefined && localRaw !== null && localRaw !== '') {
       const local = Number(localRaw);
       if (!Number.isInteger(local) || local < 0 || local >= ordered.length) {
