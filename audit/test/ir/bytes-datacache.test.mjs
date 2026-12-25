@@ -284,3 +284,55 @@ test('public view-producing helpers preserve fresh-view and window contracts wit
   assert.equal(r2.byteOffset, u1.byteOffset + 2);
   assert.deepEqual(Array.from(r1), Array.from(r2));
 });
+
+function detachArrayBuffer(buffer) {
+  if (typeof buffer.transfer === 'function') return buffer.transfer();
+  return structuredClone(buffer, { transfer: [buffer] });
+}
+
+test('zero-length UTF-16 reads and writes on detached buffers throw TypeError regardless of DataView cache warmup (R1 P2-2)', () => {
+  for (const warmUp of [true, false]) {
+    for (const nonZeroViewOffset of [0, 5, 13]) {
+      const backing = new ArrayBuffer(64);
+      const view = new Uint8Array(backing, nonZeroViewOffset, 24);
+      view.fill(0x3c);
+      if (warmUp) {
+        readU32(view, 0);
+        writeU32(view, 4, 0x11223344);
+        readUtf16Units(view, 0, 2);
+        writeUtf16Units(view, 2, [0x0041]);
+      }
+      detachArrayBuffer(backing);
+      assert.equal(backing.byteLength, 0, 'buffer must be detached');
+
+      assert.throws(() => readUtf16Units(view, 0, 0), TypeError, `warmUp=${warmUp} readUtf16Units(view, 0, 0) must throw TypeError`);
+      assert.throws(() => readUtf16Units(view, 0), TypeError, `warmUp=${warmUp} readUtf16Units(view, 0) must throw TypeError`);
+      assert.throws(() => writeUtf16Units(view, 0, []), TypeError, `warmUp=${warmUp} writeUtf16Units(view, 0, []) must throw TypeError`);
+      assert.throws(() => writeUtf16Units(view, 0, ''), TypeError, `warmUp=${warmUp} writeUtf16Units(view, 0, '') must throw TypeError`);
+    }
+  }
+
+  const directBuf = new ArrayBuffer(16);
+  readU32(directBuf, 0);
+  detachArrayBuffer(directBuf);
+  assert.throws(() => readUtf16Units(directBuf, 0, 0), TypeError);
+  assert.throws(() => writeUtf16Units(directBuf, 0, []), TypeError);
+});
+
+test('zero-length non-detached buffers (including zero-byteLength subviews at non-zero offset) still succeed for UTF-16 ops', () => {
+  const empty = new Uint8Array(new ArrayBuffer(0));
+  assert.equal(readUtf16Units(empty, 0, 0).length, 0);
+  assert.equal(readUtf16Units(empty).length, 0);
+  assert.strictEqual(writeUtf16Units(empty, 0, []), empty);
+  assert.strictEqual(writeUtf16Units(empty, 0, ''), empty);
+
+  const backing = new ArrayBuffer(32);
+  const zeroWindow = new Uint8Array(backing, 11, 0);
+  readU32(new Uint8Array(backing, 0, 16), 0);
+  assert.equal(readUtf16Units(zeroWindow, 0, 0).length, 0);
+  assert.strictEqual(writeUtf16Units(zeroWindow, 0, []), zeroWindow);
+
+  const nonEmpty = new Uint8Array(new ArrayBuffer(16), 3, 10);
+  writeUtf16Units(nonEmpty, 0, [0x0041, 0x4e2d]);
+  assert.deepEqual(Array.from(readUtf16Units(nonEmpty, 0, 2)), [0x0041, 0x4e2d]);
+});

@@ -688,7 +688,7 @@ function writeContentAdvances(parts, p, input, label, field) {
   return p;
 }
 
-function writeContentFirstLine(parts, p, input, label) {
+function writeContentFirstLineHead(parts, p, input, label) {
   if (input == null) {
     parts[p] = 'n';
     return p + 1;
@@ -706,8 +706,7 @@ function writeContentFirstLine(parts, p, input, label) {
   writeContentOptF32(parts, p, pickContentField2(input, 'naturalLineHeight', 'natural_line_height'), label, 'firstLine.naturalLineHeight');
   parts[p + 1] = contentF32OrZero(pickContentField2(input, 'lineAscent', 'line_ascent'), label, 'firstLine.lineAscent');
   parts[p + 2] = contentF32OrZero(pickContentField2(input, 'lineBoxHeight', 'line_box_height'), label, 'firstLine.lineBoxHeight');
-  p += 3;
-  return writeContentAdvances(parts, p, ownContentField(input, 'advances'), label, 'firstLine.advances');
+  return p + 3;
 }
 
 function growContentParts(parts, p, extra) {
@@ -730,27 +729,8 @@ export function textBundleContentKey(input = {}) {
   const tmPossible = contentKeyHasOwn.call(input, 'textMetrics') || contentKeyHasOwn.call(input, 'text_metrics');
   const fmPossible = contentKeyHasOwn.call(input, 'fontMetrics') || contentKeyHasOwn.call(input, 'font_metrics');
   const tailCap = (tmPossible ? 9 : 1) + (fmPossible ? 9 : 1) + 1;
-  let cap = 2 + tailCap + 1;
-  if (inlineRaw != null) {
-    let advSum = 0;
-    let flCount = 0;
-    for (let i = 0; i < inlineLen; i += 1) {
-      if (!(i in inlineRaw)) continue;
-      const entry = inlineRaw[i];
-      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue;
-      const adv = ownContentField(entry, 'advances');
-      if (adv != null && typeof adv.length === 'number') advSum += adv.length;
-      const fl = pickContentField2(entry, 'firstLine', 'first_line');
-      if (fl !== null && fl !== undefined) {
-        flCount += 1;
-        if (typeof fl === 'object' && !Array.isArray(fl)) {
-          const flAdv = ownContentField(fl, 'advances');
-          if (flAdv != null && typeof flAdv.length === 'number') advSum += flAdv.length;
-        }
-      }
-    }
-    cap = 4 + tailCap + inlineLen * 18 + flCount * 12 + advSum;
-  }
+  const inlineCapLen = inlineLen > 0 && inlineLen < 100000 ? inlineLen : 0;
+  const cap = inlineRaw == null ? 2 + tailCap + 1 : 4 + tailCap + inlineCapLen * 26 + 8;
 
   let parts = new Array(cap);
   let p = 0;
@@ -761,10 +741,9 @@ export function textBundleContentKey(input = {}) {
     p += 1;
   } else {
     parts[p] = 'a';
-    parts[p + 1] = inlineRaw.length;
+    parts[p + 1] = inlineLen;
     p += 2;
-    for (let i = 0; i < inlineRaw.length; i += 1) {
-      if (p + 12 > parts.length) parts = growContentParts(parts, p, 12);
+    for (let i = 0; i < inlineLen; i += 1) {
       if (!(i in inlineRaw)) {
         parts[p] = 'h';
         p += 1;
@@ -807,8 +786,8 @@ export function textBundleContentKey(input = {}) {
       parts[p] = textOffset == null ? 'n' : assertU32(textOffset, `${label}.textOffset`);
       p += 1;
       const adv = ownContentField(entry, 'advances');
-      const advLenEst = adv != null && typeof adv.length === 'number' ? adv.length : 0;
-      if (p + advLenEst + 8 > parts.length) parts = growContentParts(parts, p, advLenEst + 8);
+      const advLen = adv != null && (Array.isArray(adv) || adv instanceof Float32Array) ? adv.length : 0;
+      if (p + advLen + 8 > parts.length) parts = growContentParts(parts, p, advLen + 8);
       p = writeContentAdvances(parts, p, adv, label, 'advances');
       parts[p] = contentF32OrZero(pickContentField2(entry, 'lineAscent', 'line_ascent'), label, 'lineAscent');
       parts[p + 1] = contentF32OrZero(pickContentField2(entry, 'lineBoxHeight', 'line_box_height'), label, 'lineBoxHeight');
@@ -819,14 +798,19 @@ export function textBundleContentKey(input = {}) {
       writeContentOptF32(parts, p, pickContentField2(entry, 'naturalLineHeight', 'natural_line_height'), label, 'naturalLineHeight');
       p += 1;
       const fl = pickContentField2(entry, 'firstLine', 'first_line');
-      const flAdv = fl != null && isPlainObject(fl) ? ownContentField(fl, 'advances') : null;
-      const flAdvLenEst = flAdv != null && typeof flAdv.length === 'number' ? flAdv.length : 0;
-      if (p + flAdvLenEst + 14 > parts.length) parts = growContentParts(parts, p, flAdvLenEst + 14);
-      p = writeContentFirstLine(parts, p, fl, label);
+      if (p + 12 > parts.length) parts = growContentParts(parts, p, 12);
+      p = writeContentFirstLineHead(parts, p, fl, label);
+      if (fl !== null && fl !== undefined) {
+        const flAdv = ownContentField(fl, 'advances');
+        const flAdvLen = Array.isArray(flAdv) || flAdv instanceof Float32Array ? flAdv.length : 0;
+        if (p + flAdvLen + 4 > parts.length) parts = growContentParts(parts, p, flAdvLen + 4);
+        p = writeContentAdvances(parts, p, flAdv, label, 'firstLine.advances');
+      }
     }
   }
 
   if (p + tailCap + 1 > parts.length) parts = growContentParts(parts, p, tailCap + 1);
+  const metricsRevRaw = pickContentField2(input, 'metricsRev', 'metrics_rev');
   const tm = pickContentField2(input, 'textMetrics', 'text_metrics');
   if (tm == null) {
     parts[p] = 'n';
@@ -868,7 +852,6 @@ export function textBundleContentKey(input = {}) {
     p += 2;
   }
 
-  const metricsRevRaw = pickContentField2(input, 'metricsRev', 'metrics_rev');
   parts[p] = metricsRevRaw === undefined ? 0 : assertU32(metricsRevRaw, 'textBundle.metricsRev');
   p += 1;
   parts.length = p;

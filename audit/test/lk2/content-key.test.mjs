@@ -626,3 +626,199 @@ test('frame.mjs source hygiene: pure LF, no node:/eval/TextEncoder/process/Date.
   assert.equal(/(^|[^\w.])window\s*[.[]/.test(source), false);
   assert.equal(source.includes('document.'), false);
 });
+
+test('textBundleContentKey never pre-reads entry fields before validation (R1 P2-1 regressions)', () => {
+  const withThrowingUnusedGetters = (base) => {
+    Object.defineProperties(base, {
+      advances: { enumerable: true, get() { throw new Error('element advances getter must never be read'); } },
+      firstLine: { enumerable: true, get() { throw new Error('element firstLine getter must never be read'); } },
+      first_line: { enumerable: true, get() { throw new Error('element first_line getter must never be read'); } },
+      text: { enumerable: true, get() { throw new Error('element text getter must never be read'); } },
+    });
+    return base;
+  };
+  const elementInputs = [
+    { kind: 'element', nodeId: 7 },
+    { kind: 1, node_id: 9 },
+    { type: 'Element', id: 11 },
+    { nodeId: 13 },
+  ];
+  for (const base of elementInputs) {
+    const bundle = { text: 'with-element', inline: [withThrowingUnusedGetters(base)], metricsRev: 4 };
+    const expected = legacyBundleKey(bundle);
+    assert.equal(expected.ok, true);
+    assert.equal(typeof textBundleContentKey(bundle), 'string');
+    assert.equal(textBundleContentKey(bundle), textBundleContentKey(normalizeTextBundle(bundle)));
+  }
+
+  const log = [];
+  const tracked = (tag, props) => {
+    const obj = {};
+    for (const [key, value] of Object.entries(props)) {
+      Object.defineProperty(obj, key, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          log.push(`${tag}.${key}`);
+          return value;
+        },
+      });
+    }
+    return obj;
+  };
+
+  const firstLineObj = tracked('fl', {
+    width: 20, ascent: 10, descent: 3, advances: [4, 5, 6], lineHeight: 99,
+  });
+  const textEntry = tracked('e0', {
+    kind: 'text',
+    width: 48.5,
+    ascent: 12,
+    descent: 3,
+    normalLineHeight: 18,
+    lineHeight: 99,
+    text: 'hi',
+    advances: [8, 8],
+    firstLine: firstLineObj,
+  });
+  const elementEntry = tracked('e1', {
+    kind: 'element',
+    nodeId: 42,
+    advances: [1, 2],
+    firstLine: { width: 5 },
+    text: 'ignored',
+  });
+  const tm = tracked('tm', { width: 80, ascent: 12, descent: 3 });
+  const fm = tracked('fm', { ascent: 12, descent: 3, strutAscent: 11 });
+  const bundle = tracked('b', {
+    text: 'outer',
+    inline: [textEntry, elementEntry],
+    textMetrics: tm,
+    fontMetrics: fm,
+    metricsRev: 7,
+  });
+
+  log.length = 0;
+  const keyWithGetters = textBundleContentKey(bundle);
+  const keyLog = log.slice();
+  log.length = 0;
+  const legacyJson = JSON.stringify(normalizeTextBundle(bundle));
+  const legacyLog = log.slice();
+  const normalized = normalizeTextBundle(bundle);
+  assert.equal(typeof legacyJson, 'string');
+  assert.equal(keyWithGetters, textBundleContentKey(normalized), 'getter-backed bundle key matches normalized bundle key');
+  assert.deepEqual(keyLog, legacyLog, 'getter read sequence matches legacy normalizeTextBundle exactly');
+
+  for (const forbidden of [
+    'e1.advances', 'e1.firstLine', 'e1.text',
+    'e0.lineHeight', 'fl.lineHeight',
+  ]) {
+    assert.equal(keyLog.includes(forbidden), false, `${forbidden} must never be read by normalize`);
+  }
+  assert.ok(keyLog.includes('e0.width') && keyLog.includes('fl.width'), 'text entry and firstLine getters were read');
+  assert.ok(keyLog.includes('e1.nodeId'), 'element entry nodeId was read');
+
+  log.length = 0;
+  const elementOnly = { inline: [tracked('el', { kind: 'element', nodeId: 5, advances: [1], firstLine: null })] };
+  textBundleContentKey(elementOnly);
+  assert.deepEqual(log.filter((x) => x === 'el.advances' || x === 'el.firstLine'), [], 'element entry advances/firstLine never touched');
+
+  const makeAbortBundle = () => {
+    const laterLog = [];
+    const later = {};
+    for (const prop of ['kind', 'width', 'advances', 'firstLine', 'text']) {
+      Object.defineProperty(later, prop, {
+        enumerable: true,
+        get() {
+          laterLog.push(prop);
+          return prop === 'kind' ? 'text' : prop === 'advances' ? [1] : 1;
+        },
+      });
+    }
+    return { bundle: { inline: [{ kind: 'text', width: 'bad' }, later] }, laterLog };
+  };
+  {
+    const expected = legacyBundleKey(makeAbortBundle().bundle);
+    assert.equal(expected.ok, false);
+    const { bundle, laterLog } = makeAbortBundle();
+    const actual = captureOutcome(textBundleContentKey, bundle);
+    assertSameOutcome(actual, expected, 'inline[0] invalid width abort');
+    assert.equal(actual.code, 'INVALID_NUMBER');
+    assert.deepEqual(laterLog, [], 'later inline entries must not be touched after inline[0] width validation fails');
+  }
+  {
+    const laterLog = [];
+    const later = {};
+    Object.defineProperty(later, 'advances', { enumerable: true, get() { laterLog.push('advances'); return [1]; } });
+    const input = { inline: [null, later] };
+    const expected = legacyBundleKey(input);
+    const actual = captureOutcome(textBundleContentKey, input);
+    assertSameOutcome(actual, expected, 'inline[0] null abort');
+    assert.deepEqual(laterLog, [], 'inline[1] untouched when inline[0] is null');
+  }
+});
+
+test('textBundleContentKey matches legacy errors for non-array advances lengths (R1 P2-1)', () => {
+  const badLengths = [1.5, -100, NaN, Infinity, -Infinity, 1e10, 0.1, '4', {}];
+  const placements = [
+    (adv) => ({ inline: [{ kind: 'text', advances: adv }] }),
+    (adv) => ({ inline: [{ kind: 'text', firstLine: { advances: adv } }] }),
+    (adv) => ({ inline: [{ kind: 'text', first_line: { advances: adv } }] }),
+    (adv) => ({ inline: [{ kind: 'text', width: 'bad', advances: adv }] }),
+    (adv) => ({ inline: [{ kind: 'text', width: 10, firstLine: { width: 'bad', advances: adv } }] }),
+    (adv) => ({ inline: [{ kind: 'text', advances: adv }, null] }),
+  ];
+
+  for (const advInput of badLengths) {
+    for (const wrap of placements) {
+      const input = wrap(advInput);
+      const expected = legacyBundleKey(input);
+      const actual = captureOutcome(textBundleContentKey, input);
+      assertSameOutcome(actual, expected, `bad advances ${String(advInput && advInput.length)} in ${JSON.stringify(Object.keys(input.inline[0] || {}))}`);
+      assert.equal(expected.ok, false);
+      assert.equal(actual.name, 'Lk2EncodeError');
+      assert.ok(actual.code === 'INVALID_TYPE' || actual.code === 'INVALID_NUMBER');
+      assert.notEqual(actual.code, undefined);
+      assert.equal(actual.message.startsWith('RangeError'), false);
+    }
+  }
+
+  const nonIntegerContainer = { advances: { length: 1.5, 0: 2 } };
+  assertSameOutcome(captureOutcome(textBundleContentKey, { inline: [nonIntegerContainer] }), legacyBundleKey({ inline: [nonIntegerContainer] }), 'array-like non-array advances');
+});
+
+test('textBundleContentKey handles large advances arrays beyond initial capacity without collision', () => {
+  const rng = makeRng(0x12345678);
+  const samples = [];
+  for (let i = 0; i < 300; i += 1) {
+    const inlineCount = rng.int(40);
+    const inline = [];
+    for (let j = 0; j < inlineCount; j += 1) {
+      if (rng.next() < 0.3) {
+        inline.push({ kind: 'element', nodeId: j + 1 });
+      } else {
+        const advLen = rng.int(250);
+        const advances = [];
+        for (let k = 0; k < advLen; k += 1) advances.push((rng.int(10000) - 5000) / 8);
+        const flAdvLen = rng.int(200);
+        const flAdvances = [];
+        for (let k = 0; k < flAdvLen; k += 1) flAdvances.push(k * 0.5);
+        inline.push({
+          kind: 'text',
+          width: rng.int(500),
+          text: `t${j}|${i}`,
+          advances,
+          firstLine: { width: 12, advances: flAdvances },
+        });
+      }
+    }
+    const input = { text: `bundle-${i}`, inline, metricsRev: i };
+    const expected = legacyBundleKey(input);
+    assert.equal(expected.ok, true);
+    const key = textBundleContentKey(input);
+    assert.equal(typeof key, 'string');
+    assert.equal(key, textBundleContentKey(normalizeTextBundle(input)), 'large advances key must be idempotent');
+    samples.push({ input, key, expected });
+  }
+  assertIsomorphicSamples(samples, 'large-advances-bundle', 200);
+});

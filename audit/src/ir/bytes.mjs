@@ -408,6 +408,7 @@ export function readUtf16Units(source, byteOffset = 0, unitCount) {
   assertInt(count, 0, 0x7fffffff, 'readUtf16Units count');
   checkRange(bytes, byteOffset, count * 2, 'readUtf16Units');
   const dv = dataViewOf(bytes);
+  void dv.byteLength;
   const base = bytes.byteOffset + byteOffset;
   const out = new Uint16Array(count);
   for (let i = 0; i < count; i += 1) out[i] = dv.getUint16(base + i * 2, true);
@@ -420,6 +421,7 @@ export function writeUtf16Units(target, byteOffset, unitsOrString) {
   if (!units || typeof units.length !== 'number') throw new TypeError('writeUtf16Units: expected string or code unit array');
   checkRange(bytes, byteOffset, units.length * 2, 'writeUtf16Units');
   const dv = dataViewOf(bytes);
+  void dv.byteLength;
   const base = bytes.byteOffset + byteOffset;
   for (let i = 0; i < units.length; i += 1) {
     assertInt(units[i], 0, 0xffff, 'writeUtf16Units unit');
