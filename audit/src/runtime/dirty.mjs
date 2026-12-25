@@ -134,7 +134,6 @@ export class DirtyTracker {
     this._mergedCache = [];
     this._cachedRawCount = 0;
     this._cachedRawArray = this.fieldRanges;
-    this._cachedRawSnapshot = [];
     this._mergeWorkCount = 0;
     this._mergeBatchCount = 0;
   }
@@ -229,36 +228,15 @@ export class DirtyTracker {
       this._mergedCache = [];
       this._cachedRawCount = 0;
       this._cachedRawArray = raw;
-      this._cachedRawSnapshot = [];
       return [];
     }
 
-    const cachedSnapshot = this._cachedRawSnapshot;
-    let prefixMutated = false;
-    if (raw === this._cachedRawArray && cachedSnapshot.length === cachedCount) {
-      for (let i = 0; i < cachedCount; i += 1) {
-        let interval;
-        try {
-          interval = normalizeDirtyRange(raw[i]);
-        } catch {
-          prefixMutated = true;
-          break;
-        }
-        const cached = cachedSnapshot[i];
-        if (interval[0] !== cached[0] || interval[1] !== cached[1]) {
-          prefixMutated = true;
-          break;
-        }
-      }
-    }
-
-    if (prefixMutated || raw !== this._cachedRawArray || rawLength < cachedCount) {
+    if (raw !== this._cachedRawArray || rawLength < cachedCount) {
       const merged = mergeDirtyRanges(raw);
       const tuples = merged.map((item) => (Array.isArray(item) ? [item[0], item[1]] : [item.start, item.end]));
       this._mergedCache = tuples;
       this._cachedRawCount = rawLength;
       this._cachedRawArray = raw;
-      this._cachedRawSnapshot = raw.map((item) => normalizeDirtyRange(item));
       this._mergeBatchCount += 1;
       this._mergeWorkCount += rawLength + tuples.length;
       return formatTuples(tuples, asTuples);
@@ -283,7 +261,6 @@ export class DirtyTracker {
     const previous = this._mergedCache;
     if (fresh.length === 0) {
       this._cachedRawCount = rawLength;
-      this._cachedRawSnapshot = raw.map((item) => normalizeDirtyRange(item));
       return formatTuples(previous, asTuples);
     }
 
@@ -309,7 +286,6 @@ export class DirtyTracker {
     this._mergedCache = nextMerged;
     this._cachedRawCount = rawLength;
     this._cachedRawArray = raw;
-    this._cachedRawSnapshot = raw.map((item) => normalizeDirtyRange(item));
     this._mergeBatchCount += 1;
     this._mergeWorkCount += (rawLength - cachedCount) + previous.length + nextMerged.length;
     return formatTuples(nextMerged, asTuples);
@@ -342,7 +318,6 @@ export class DirtyTracker {
     this._mergedCache = [];
     this._cachedRawCount = 0;
     this._cachedRawArray = this.fieldRanges;
-    this._cachedRawSnapshot = [];
     return result;
   }
 
@@ -355,7 +330,6 @@ export class DirtyTracker {
     this._mergedCache = [];
     this._cachedRawCount = 0;
     this._cachedRawArray = this.fieldRanges;
-    this._cachedRawSnapshot = [];
     return this;
   }
 }

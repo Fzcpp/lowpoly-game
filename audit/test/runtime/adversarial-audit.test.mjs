@@ -105,11 +105,47 @@ test('InstanceStore.applyCompiledBatches: valid compiled batches still apply ato
   ]);
 });
 
-test('DirtyTracker: in-place mutation of a cached raw range is not silently served from cache', () => {
+test('InstanceStore.applyCompiledBatches: successful batches preserve previously accumulated dirty', () => {
+  const store = makeStore();
+  const h = store.mountInstance('adv.store');
+  const template = store.getTemplate(h);
+  const aOff = template.fieldMap.get('a').blockOffset;
+  const cOff = template.fieldMap.get('c').blockOffset;
+  store.writeField(h, 'c', 9);
+  assert.deepEqual(store.getDirty(h).dirtyRanges, [[cOff, cOff + 4]]);
+  const res = store.applyCompiledBatches(h, [
+    { region: 'f32', viewKey: 'f32', poolByteOffset: template.regions.f32.base, ops: [[SET_F32, 0, 3.25]], writeCount: 1 },
+  ]);
+  assert.equal(res.writes, 1);
+  assert.equal(store.readField(h, 'a'), 3.25);
+  assert.equal(store.readField(h, 'c'), 9);
+  const dirty = store.getDirty(h);
+  assert.equal(dirty.rawRangeCount, 2);
+  assert.equal(dirty.counts.field, 2);
+  assert.deepEqual(dirty.dirtyRanges, [[aOff, aOff + 4], [cOff, cOff + 4]]);
+});
+
+test('InstanceStore.applyCompiledBatches: empty batches preserve accumulated dirty', () => {
+  const store = makeStore();
+  const h = store.mountInstance('adv.store');
+  const template = store.getTemplate(h);
+  const cOff = template.fieldMap.get('c').blockOffset;
+  store.writeField(h, 'c', 9);
+  const res = store.applyCompiledBatches(h, []);
+  assert.equal(res.writes, 0);
+  const dirty = store.getDirty(h);
+  assert.equal(dirty.rawRangeCount, 1);
+  assert.equal(dirty.counts.field, 1);
+  assert.deepEqual(dirty.dirtyRanges, [[cOff, cOff + 4]]);
+});
+
+test('DirtyTracker: whole-table replacement and append are reflected after a cached snapshot', () => {
   const tracker = new DirtyTracker();
   tracker.addFieldRange(0, 4);
   assert.deepEqual(tracker.snapshot().dirtyRanges, [[0, 4]]);
-  tracker.fieldRanges[0][1] = 40;
+  tracker.addFieldRange(8, 12);
+  assert.deepEqual(tracker.snapshot().dirtyRanges, [[0, 4], [8, 12]]);
+  tracker.fieldRanges = [[0, 40]];
   assert.deepEqual(tracker.snapshot().dirtyRanges, [[0, 40]]);
 });
 

@@ -422,7 +422,8 @@ export class InstanceStore {
       u16: record.views.u16.slice(),
       u8: record.views.u8.slice(),
     };
-    const savedDirty = record.dirty.take();
+    const savedDirty = record.dirty.snapshot();
+    const savedRawRanges = record.dirty.fieldRanges.slice();
     try {
       for (const item of prepared) {
         applySlotOps(item.target, item.batch.ops, record.scratchDirty);
@@ -438,9 +439,8 @@ export class InstanceStore {
       record.dirty.flags = savedDirty.flags;
       record.dirty.counts.layout = savedDirty.counts.layout;
       record.dirty.counts.geom = savedDirty.counts.geom;
-      record.dirty.counts.field = 0;
-      record.dirty.addFieldRanges(savedDirty.dirtyRanges);
       record.dirty.counts.field = savedDirty.counts.field;
+      record.dirty.fieldRanges.push(...savedRawRanges);
       record.scratchDirty.length = 0;
       throw err;
     }
