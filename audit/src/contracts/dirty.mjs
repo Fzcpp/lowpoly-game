@@ -65,11 +65,21 @@ export function isLevel(value) {
   return Number.isInteger(value) && value >= DIRTY_LEVEL.CLEAN && value <= DIRTY_LEVEL.LAYOUT;
 }
 
+// Describe a rejected value without ever throwing: String() itself throws on
+// null-prototype objects, and a hostile toString can throw anything.
+function describeValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return `<${typeof value}>`;
+  }
+}
+
 function assertMask(mask, label = 'mask') {
   // Use arithmetic range check via isMask, never `mask & ~7`, because JS bitwise
   // operators coerce to int32 and silently truncate multiples of 2**32 (e.g. 2**32 -> 0).
   if (!isMask(mask)) {
-    throw new RangeError(`${label}: expected a DIRTY_MASK bitmask integer in [0, 7], got ${String(mask)}`);
+    throw new RangeError(`${label}: expected a DIRTY_MASK bitmask integer in [0, 7], got ${describeValue(mask)}`);
   }
   // Canonicalize -0 to +0 so downstream SameValue/serialization never sees a negative zero mask.
   return mask === 0 ? 0 : mask;
@@ -77,7 +87,7 @@ function assertMask(mask, label = 'mask') {
 
 function assertLevel(level, label = 'level') {
   if (!isLevel(level)) {
-    throw new RangeError(`${label}: expected a DIRTY_LEVEL integer in [0, 3], got ${String(level)}`);
+    throw new RangeError(`${label}: expected a DIRTY_LEVEL integer in [0, 3], got ${describeValue(level)}`);
   }
   return level === 0 ? 0 : level;
 }
@@ -102,7 +112,7 @@ export function levelToSchedulerMask(level) {
 
 export function schedulerMaskToLevel(mask) {
   if (!isMask(mask)) {
-    throw new RangeError(`schedulerMaskToLevel: expected scheduler-internal bitmask in [0, 7], got ${String(mask)}`);
+    throw new RangeError(`schedulerMaskToLevel: expected scheduler-internal bitmask in [0, 7], got ${describeValue(mask)}`);
   }
   if ((mask & 4) !== 0) return DIRTY_LEVEL.LAYOUT;
   if ((mask & 2) !== 0) return DIRTY_LEVEL.GEOM;
