@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { ByteWriter, readVarint5 } from '../../src/ir/bytes.mjs';
 import { buildContainer, openContainer } from '../../src/ir/container.mjs';
@@ -25,6 +28,7 @@ import {
   parseSelfContainedDeltaTemplateLayout,
   patchTemplateTreeKeyInPlace,
 } from '../../tools/lk2-baker/lk2-instantiate.mjs';
+import { REMOTE_STAGING_SRC_FILES } from '../../tools/lk2-baker/cli.mjs';
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 const EMPTY_TEXT = { text: '', inline: null, textMetrics: null, fontMetrics: null, metricsRev: 0 };
@@ -531,4 +535,50 @@ test('recheck: tree_key patch without lengthPrefixOffset cannot overwrite payloa
   const okBytes = t.bytes.slice();
   patchTemplateTreeKeyInPlace(okBytes, 'ir:l2:0', { byteOffset: t.treeKeyMeta.byteOffset, byteLength: t.treeKeyMeta.byteLength });
   assert.equal(validateLk2Header(okBytes).treeKey, 'ir:l2:0');
+});
+
+const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+// 合并基线 66530ce 已存在的 staging 缺口：intrinsic-width-proof.mjs 含 `node:` 文本（对象键/注释），
+// 无法通过 staging 的 node: 守卫，属独立的既有基线问题，不在 M205 引入范围内。
+const BASELINE_REMOTE_STAGING_GAPS = [
+  'tools/compiler/intrinsic-width-proof.mjs',
+  'tools/css-state-compiler/selector-ast.mjs',
+  'tools/css-state-compiler/state-conditions.mjs',
+];
+
+function relativeImportClosure(entryRel) {
+  const visited = new Set();
+  const queue = [entryRel];
+  while (queue.length > 0) {
+    const cur = queue.pop();
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    const src = readFileSync(path.join(AUDIT_ROOT, cur), 'utf8');
+    const importRe = /(?:import|export)\s+(?:[^'"]+\s+from\s+)?['"]([^'"]+)['"]/g;
+    let m;
+    while ((m = importRe.exec(src)) !== null) {
+      const spec = m[1];
+      if (spec.startsWith('.')) queue.push(path.posix.normalize(path.posix.join(path.posix.dirname(cur), spec)));
+    }
+  }
+  return visited;
+}
+
+test('recheck: remote verification staging list covers bake-lk2.mjs transitive import closure', () => {
+  const staged = new Set(REMOTE_STAGING_SRC_FILES);
+  assert.equal(staged.size, REMOTE_STAGING_SRC_FILES.length, 'staging list must not contain duplicates');
+
+  for (const rel of staged) {
+    const raw = readFileSync(path.join(AUDIT_ROOT, rel), 'utf8');
+    assert.equal(raw.includes('\r'), false, `staged source ${rel} must be LF only`);
+    assert.equal(raw.includes('node:'), false, `staged source ${rel} must pass the CLI node: guard`);
+  }
+
+  const closure = relativeImportClosure('tools/lk2-baker/bake-lk2.mjs');
+  assert.ok(closure.has('tools/lk2-baker/lk2-delta-layout.mjs'), 'shared delta layout module must be part of the runtime closure');
+  assert.ok(staged.has('tools/lk2-baker/lk2-delta-layout.mjs'), 'staging list must include the shared delta layout module');
+
+  const missing = [...closure].filter((rel) => !staged.has(rel)).sort();
+  assert.deepEqual(missing, [...BASELINE_REMOTE_STAGING_GAPS].sort(), 'staging list must cover the bake-lk2.mjs relative import closure except documented pre-existing baseline gaps');
 });
