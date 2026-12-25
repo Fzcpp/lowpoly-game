@@ -93,6 +93,55 @@ test('M141 P2: bound authority rejects bogus fontFaceDigest/fontFingerprint at r
   }
 });
 
+test('M141 R2 P2-1: both digest aliases present -> each field fail-closed (route/pen/packer agree)', () => {
+  const auth = boundAuthority();
+  const digest = boundDigestOf(auth);
+
+  const bogusDualSpecs = [
+    { fontFaceDigest: digest, fontFingerprint: 'totally-bogus' },
+    { fontFaceDigest: digest, fontFingerprint: '' },
+    { fontKeyId: 7, fontFaceDigest: digest, fontFingerprint: 'bogus-digest' },
+    { fontKeyId: 7, fontFaceDigest: 'totally-bogus', fontFingerprint: digest },
+    { fontFaceDigest: 'totally-bogus', fontFingerprint: 'also-bogus' },
+    { fontFaceDigest: digest, fontFingerprint: 12345 },
+  ];
+  for (const spec of bogusDualSpecs) {
+    const decision = auth.routeFor('AV', spec);
+    assert.notEqual(decision.route, 'l1-direct', `routeFor must not stay on l1-direct for dual-alias spec ${JSON.stringify(spec)}`);
+    assert.equal(decision.needsAdvancedShaping, true, `needsAdvancedShaping must be true for ${JSON.stringify(spec)}`);
+    assert.equal(decision.reasonCode, REJECT_REASONS.FONT_HASH_MISMATCH, `routeFor reasonCode for ${JSON.stringify(spec)}`);
+
+    assert.equal(auth.classifyShaping('AV', spec).route, decision.route, 'classifyShaping agrees with routeFor');
+    assert.equal(auth.needsAdvancedShaping('AV', spec), true, 'needsAdvancedShaping() helper agrees');
+
+    const pen = auth.penRun('AV', spec);
+    assert.equal(pen.fastPath, false, `penRun must reject ${JSON.stringify(spec)}`);
+    assert.equal(pen.reason, REJECT_REASONS.FONT_HASH_MISMATCH, `penRun reason for ${JSON.stringify(spec)}`);
+
+    assert.throws(
+      () => auth.createSlotPacker(spec),
+      (err) => err && err.reasonCode === REJECT_REASONS.FONT_HASH_MISMATCH,
+      `createSlotPacker must throw FONT_HASH_MISMATCH for ${JSON.stringify(spec)}`,
+    );
+  }
+
+  // Both aliases correct (or one null/absent alias with the other correct) still binds.
+  const goodDualSpecs = [
+    { fontFaceDigest: digest, fontFingerprint: digest },
+    { fontKeyId: 7, fontFaceDigest: digest, fontFingerprint: digest },
+    { fontFaceDigest: digest, fontFingerprint: null },
+    { fontFaceDigest: null, fontFingerprint: digest },
+  ];
+  for (const spec of goodDualSpecs) {
+    const decision = auth.routeFor('AV', spec);
+    assert.equal(decision.route, 'l1-direct', `dual-alias correct spec ${JSON.stringify(spec)} stays l1-direct`);
+    assert.equal(decision.needsAdvancedShaping, false);
+    const pen = auth.penRun('AV', spec);
+    assert.equal(pen.fastPath, true, `penRun fastPath for dual-alias correct spec ${JSON.stringify(spec)}`);
+    assert.doesNotThrow(() => auth.createSlotPacker(spec), `createSlotPacker accepts ${JSON.stringify(spec)}`);
+  }
+});
+
 test('M141 P2: empty authority still rejects any explicit digest/fingerprint constraint (no D1b regression)', () => {
   const empty = createFontMetricsAuthority({ fontSizePx: 16 });
   assert.equal(empty.authorityId, null);
