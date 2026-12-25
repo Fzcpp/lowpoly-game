@@ -1507,42 +1507,154 @@ function attachCommonMethods(target, core, boundOpts = {}) {
   // Object view for penRun advancesRef auto-discovery: pen-run.mjs checks `typeof ref === 'object'`
   // before reading `ref.getKerning`, so expose a non-function advancesRef alongside the callable provider.
   //
-  // P1 (M124 R1) sequence poisoning: penRun resolves advances strictly per code
-  // point via resolveBaseAdvance(fk, cp) — it never calls checkShaping. A bare
-  // advancesRef therefore metered GSUB ligature sequences (e.g. 'AV') as plain
-  // dual-glyph widths at tier 1. penRun calls resolveBaseAdvance once per code
-  // point in run order, then calls the kerning resolver for every adjacent
-  // pair. The ref exploits that order: it remembers the previous cp of the
-  // current burst and poisons (returns undefined) the current cp when the
-  // directional pair (prev, cp) is an unsupported GSUB substitution — the
-  // same probe perCharAdvanceResolver uses with an explicit prev. Any kern
-  // call ends the burst (penRun always kerns after its base-advance burst),
-  // so the tracker resets between runs. Pair probes are cached per
-  // (fk, prev, cp); fonts without GSUB lookups short-circuit in Rust.
+  // P1 (M124 R1+R2) sequence poisoning: penRun resolves advances strictly per
+  // code point via resolveBaseAdvance(fk, cp) — it never calls checkShaping. A
+  // bare advancesRef therefore metered GSUB ligature sequences (e.g. 'AV') as
+  // plain dual-glyph widths at tier 1. penRun calls resolveBaseAdvance once
+  // per code point in run order, then calls the kerning resolver for every
+  // adjacent pair. The ref exploits that order: it remembers the recent cps
+  // of the current burst and poisons (returns undefined) the current cp when
+  // any suffix ending at the current cp is an unsupported GSUB substitution.
+  //
+  // R2: an adjacent-pair probe alone cannot see ligatures/contextual rules
+  // whose input length is >= 3 (e.g. 'ffi' -> one glyph with no ff/fi pair
+  // rules): checkShaping([f,f,i]) is 41 while both pairs are ok. The probe
+  // therefore keeps a sliding window of the last BURST_WINDOW_SIZE cps and,
+  // for each new cp, checks every suffix of that window (smallest first, so
+  // the >=2 pair case is the first probe and longer hits follow). Rust
+  // check_supported_shaping scans every start position, so suffix probes
+  // cover backtrack/lookahead context inside the window as well. Ligature
+  // component counts have no spec cap, so a burst longer than the window
+  // cannot be cleared by suffix probes alone: it fails closed (poison)
+  // when the font actually carries a GSUB table — probed once per fontKeyId
+  // via the entry's sfntInfo/glyphLookup presence. Fonts without GSUB (the
+  // common case) short-circuit in Rust and keep metering long runs at tier 1.
+  // Any kern call ends the burst (penRun always kerns after its base-advance
+  // burst), so the tracker resets between runs. Probes are cached per
+  // (fk, suffix sequence); fonts without GSUB lookups short-circuit in Rust.
+  const BURST_WINDOW_SIZE = 8;
   const poisonCache = new Map();
   const MAX_POISON_CACHE_ENTRIES = 8192;
-  function pairIsUnsupported(fk, a, b) {
-    const key = `${fk}|${a}|${b}`;
+  function seqIsUnsupported(fk, cps) {
+    const key = `${fk}|${cps.join(',')}`;
     let hit = poisonCache.get(key);
     if (hit === undefined) {
-      const res = core.checkShapingForFontKeyId(fk, [a, b], boundSizePx);
+      const res = core.checkShapingForFontKeyId(fk, cps, boundSizePx);
       hit = !res.ok && isUnsupportedShapingCode(res.code);
       if (poisonCache.size < MAX_POISON_CACHE_ENTRIES) poisonCache.set(key, hit);
     }
     return hit;
   }
-  const lastCpByFk = new Map();
+  function pairIsUnsupported(fk, a, b) {
+    return seqIsUnsupported(fk, [a, b]);
+  }
+  // Past the window, a rule longer than the window could complete with its
+  // head clipped off. Suffix probes already catch every rule fully inside
+  // the window; the residual risk is a rule longer than the window itself.
+  // For GSUB fonts the burst therefore also probes the whole retained
+  // window as one sequence (Rust scans every start inside it): a hit there
+  // means a rule reaching into the window exists even though no suffix
+  // ending at the current cp matched yet, so the run is already dishonest
+  // and must refuse now. A clean full-window probe does not prove safety
+  // against a >window rule, so overflowed GSUB bursts keep failing closed
+  // at the overflow point (tier 2, never a wrong width); the window probe
+  // is defense in depth for rules that end before the current cp. Fonts
+  // without a GSUB table (sfnt directory check, cached per fontKeyId)
+  // short-circuit: no rule can fire, long runs meter honestly at tier 1.
+  const gsubPresenceCache = new Map();
+  function fontHasGsubTable(fk) {
+    let hit = gsubPresenceCache.get(fk);
+    if (hit !== undefined) return hit;
+    hit = false;
+    try {
+      const entry = core.lookupByFontKeyId(fk);
+      const bytes = entry && entry.fontBytes;
+      if (bytes && bytes.length >= 12) {
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const sfntOffset = resolveSfntOffset(bytes, entry.faceIndex || 0);
+        if (sfntOffset >= 0 && sfntOffset + 6 <= bytes.byteLength) {
+          const numTables = view.getUint16(sfntOffset + 4, false);
+          for (let i = 0; i < numTables; i += 1) {
+            const rec = sfntOffset + 12 + i * 16;
+            if (rec + 4 > bytes.byteLength) break;
+            // 'GSUB' = 0x47535542
+            if (view.getUint32(rec, false) === 0x47535542) { hit = true; break; }
+          }
+        }
+      }
+    } catch {
+      hit = false;
+    }
+    if (gsubPresenceCache.size < 1024) gsubPresenceCache.set(fk, hit);
+    return hit;
+  }
+  // Two phases share the sequence probes but must never pair across phase
+  // boundaries: the pen phase (resolveBaseAdvance burst, cleared by kern
+  // calls) and the glyph phase (packTextRun replays each run's cps through
+  // getGlyph after penRun). Each phase keeps its own per-fk window; a kern
+  // call clears the pen window, and the glyph window is cleared whenever a
+  // pen burst starts (mode switch), so consecutive packTextRun calls and
+  // consecutive penRuns never see each other's tail cps.
+  const burstByFk = new Map();
+  const glyphBurstByFk = new Map();
+  let burstPhase = 'pen';
+  function noteBurstCp(fk, cp) {
+    let win = burstByFk.get(fk);
+    if (!win) {
+      win = [];
+      burstByFk.set(fk, win);
+    }
+    win.push(cp);
+    if (win.length > BURST_WINDOW_SIZE) win.shift();
+    return win;
+  }
+  function noteGlyphBurstCp(fk, cp) {
+    let win = glyphBurstByFk.get(fk);
+    if (!win) {
+      win = [];
+      glyphBurstByFk.set(fk, win);
+    }
+    win.push(cp);
+    if (win.length > BURST_WINDOW_SIZE) win.shift();
+    return win;
+  }
+  function burstSuffixIsUnsupported(fk, prevWin, cp) {
+    // prevWin holds the previous cps of this burst (current cp not yet
+    // pushed). Probe every suffix ending at cp, smallest (pair) first so
+    // the common AV case hits on the first probe. A suffix only poisons
+    // when its rule COMPLETES at cp: the full suffix is unsupported while
+    // the same suffix without cp is supported. Without the delta, a rule
+    // that completed earlier in the window (already poisoned in this burst,
+    // or stale tail cps from a previous run whose kern path did not clear
+    // the tracker) would keep poisoning every later cp.
+    for (let k = prevWin.length - 1; k >= 0; k -= 1) {
+      const seq = prevWin.slice(k).concat(cp);
+      if (!seqIsUnsupported(fk, seq)) continue;
+      if (seq.length <= 2) return true;
+      if (!seqIsUnsupported(fk, seq.slice(0, -1))) return true;
+    }
+    return false;
+  }
   function resolveBaseAdvancePoisoned(fk, cpRaw) {
     const cp = normalizeCodePoint(cpRaw);
     if (cp >= 0 && !isCombiningMarkOrVariationSelector(cp)) {
       // Poison only fires for adjacent cps inside one penRun burst: the
-      // tracker holds at most the previous cp, and kern calls clear it, so a
+      // tracker holds at most the recent window, kern calls clear it, so a
       // lone per-cp lookup (or a fresh burst) can never pair across runs.
-      const prev = lastCpByFk.get(fk);
-      lastCpByFk.set(fk, cp);
-      if (prev !== undefined && pairIsUnsupported(fk, prev, cp)) {
-        return undefined;
+      if (burstPhase !== 'pen') {
+        burstPhase = 'pen';
+        glyphBurstByFk.clear();
       }
+      const prevWin = burstByFk.get(fk) || [];
+      const overflowing = prevWin.length >= BURST_WINDOW_SIZE;
+      const poisoned = prevWin.length > 0
+        && (burstSuffixIsUnsupported(fk, prevWin, cp)
+          || (overflowing && fontHasGsubTable(fk)));
+      const candidate = prevWin.concat(cp);
+      burstByFk.set(fk, candidate.length > BURST_WINDOW_SIZE
+        ? candidate.slice(candidate.length - BURST_WINDOW_SIZE)
+        : candidate);
+      if (poisoned) return undefined;
     }
     return target.resolveBaseAdvance(fk, cpRaw);
   }
@@ -1559,20 +1671,28 @@ function attachCommonMethods(target, core, boundOpts = {}) {
   // than the plain lookup, or the pack path resurrects the refused ligature.
   const burstPoison = {
     resolveBaseAdvance: resolveBaseAdvancePoisoned,
-    resetBurst: () => lastCpByFk.clear(),
+    resetBurst: () => { burstByFk.clear(); glyphBurstByFk.clear(); burstPhase = 'pen'; },
     isPoisoned: (fk, cpRaw) => {
       const cp = normalizeCodePoint(cpRaw);
       if (cp < 0 || isCombiningMarkOrVariationSelector(cp)) return false;
-      const prev = lastCpByFk.get(fk);
-      return prev !== undefined && pairIsUnsupported(fk, prev, cp);
+      if (burstPhase !== 'glyph') {
+        burstPhase = 'glyph';
+        burstByFk.clear();
+      }
+      const prevWin = glyphBurstByFk.get(fk) || [];
+      if (prevWin.length === 0) return false;
+      if (burstSuffixIsUnsupported(fk, prevWin, cp)) return true;
+      return prevWin.length >= BURST_WINDOW_SIZE && fontHasGsubTable(fk);
     },
     noteCp: (fk, cpRaw) => {
       const cp = normalizeCodePoint(cpRaw);
-      if (cp >= 0 && !isCombiningMarkOrVariationSelector(cp)) lastCpByFk.set(fk, cp);
+      if (cp >= 0 && !isCombiningMarkOrVariationSelector(cp)) noteGlyphBurstCp(fk, cp);
     },
   };
   function kerningResolverPoisoned(fontKeyId, left, right) {
-    lastCpByFk.clear();
+    burstByFk.clear();
+    glyphBurstByFk.clear();
+    burstPhase = 'pen';
     return kernPxForPairPub(fontKeyId, left, right);
   }
   function kernPxForPairPub(fontKeyId, left, right) {
@@ -1592,7 +1712,9 @@ function attachCommonMethods(target, core, boundOpts = {}) {
       // Auto-discovery kern path used by penRun when no explicit kerningResolver
       // is supplied: it also only runs after the base-advance burst, so it
       // clears the burst tracker exactly like kerningResolverPoisoned.
-      lastCpByFk.clear();
+      burstByFk.clear();
+      glyphBurstByFk.clear();
+      burstPhase = 'pen';
       return kernPxForPairPub(fontKeyId, left, right);
     },
     kerningResolver: kerningResolverPoisoned,
@@ -1924,6 +2046,10 @@ export function createFontShaperGlyphProvider(shaperOrProvider, options = {}) {
     buildTextBundle: (text, fontSpec) => provider.buildTextBundle(text, fontSpec),
     sizeBucketOf: (fontSizePx) => (glyphTable && typeof glyphTable.sizeBucketOf === 'function' ? glyphTable.sizeBucketOf(fontSizePx) : 0),
     getGlyph: (fk, cp, sizeBucketPx) => {
+      // packTextRun replays each run's cps through getGlyph after penRun.
+      // isPoisoned/noteCp use the glyph-phase window (separate from the pen
+      // burst window, cleared on phase switch and on kern calls), so a run's
+      // tail cps never pair with the next run's head cps.
       if (burst && burst.isPoisoned(fk, cp)) {
         burst.noteCp(fk, cp);
         return null;

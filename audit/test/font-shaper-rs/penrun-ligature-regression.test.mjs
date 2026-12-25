@@ -32,6 +32,20 @@ function plainFont() {
   });
 }
 
+// R2 P1 font: the ONLY GSUB ligature rule is f+f+i -> one glyph. There are no
+// ff/fi pair rules, so checkShaping([f,f]) and ([f,i]) are ok while
+// ([f,f,i]) is unsupported-ligature (41). An adjacent-pair probe can never
+// see it; only a sliding-window (multi-cp suffix) probe can.
+function ffiFont() {
+  return buildCustomTtf({
+    unitsPerEm: 1000,
+    glyph0Advance: 500,
+    charAdvances: { f: 440, i: 300 },
+    kernUnits: {},
+    gsubLigatureFFI: true,
+  });
+}
+
 // P1 regression: the bare penRunSpec / advancesRef direct-concatenation paths must not
 // silently meter a GSUB ligature sequence as ordinary dual-glyph widths (tier 1).
 // penRun only calls the per-code-point resolveBaseAdvance(fk, cp), so the bridge ref
@@ -153,6 +167,84 @@ test('P1 regression: packTextRun via bridge glyph provider refuses ligature AV a
     const ok = packTextRun({ text: 'VA', fontKeyId: 3, fontSizePx: 16 }, gp, { targetF32: new Float32Array(64 * 32) });
     assert.equal(ok.tier, 1);
     assert.equal(ok.reason, 'ok');
+  } finally {
+    provider.dispose();
+  }
+});
+
+// R2 P1: a >=3-component ligature ('ffi' here, no ff/fi pair rules) must refuse
+// L1 on every direct-concat path. The pair probe alone reports ok for both
+// adjacent pairs, so only the sliding-window suffix probe catches it.
+test('R2 P1: three-component ligature ffi (no pair rules) refuses L1 in penRun (tier 2)', () => {
+  const provider = createFontShaperAdvanceProvider({ wasmBytes: WASM_BYTES, fontBytes: ffiFont(), fontKey: 'ffi', fontKeyId: 3, fontSizePx: 16 });
+  try {
+    // Ground truth at the Rust layer: triple matches, both pairs do not.
+    assert.equal(provider.advancesRef.checkShaping(3, [102, 102, 105]).code, 41);
+    assert.equal(provider.advancesRef.checkShaping(3, [102, 102]).code, 0);
+    assert.equal(provider.advancesRef.checkShaping(3, [102, 105]).code, 0);
+    const pen = penRun({ text: 'ffi', ...provider.penRunSpec, fontKeyId: 3, whiteSpace: 'nowrap' });
+    assert.equal(pen.tier, 2, `ffi ligature via bare penRunSpec must refuse L1, got tier=${pen.tier} width=${pen.width}`);
+    assert.equal(pen.fastPath, false);
+    assert.equal(pen.reason, 'advance-missing');
+    // Controls: the pairs alone are NOT substituted by this font and stay tier 1.
+    const ff = penRun({ text: 'ff', ...provider.penRunSpec, fontKeyId: 3, whiteSpace: 'nowrap' });
+    assert.equal(ff.tier, 1);
+    const fi = penRun({ text: 'fi', ...provider.penRunSpec, fontKeyId: 3, whiteSpace: 'nowrap' });
+    assert.equal(fi.tier, 1);
+    // Mid-run triple (iffi) also refuses; a non-matching 4-cp control stays tier 1.
+    const mid = penRun({ text: 'iffi', ...provider.penRunSpec, fontKeyId: 3, whiteSpace: 'nowrap' });
+    assert.equal(mid.tier, 2);
+    const ctrl = penRun({ text: 'fifi', ...provider.penRunSpec, fontKeyId: 3, whiteSpace: 'nowrap' });
+    assert.equal(ctrl.tier, 1);
+  } finally {
+    provider.dispose();
+  }
+});
+
+test('R2 P1: ffi refuses L1 in packTextRun via glyph provider, fi control stays tier 1 (incl. consecutive packs)', () => {
+  const provider = createFontShaperAdvanceProvider({ wasmBytes: WASM_BYTES, fontBytes: ffiFont(), fontKey: 'ffi', fontKeyId: 3, fontSizePx: 16 });
+  try {
+    const gp = createFontShaperGlyphProvider(provider, { fontKeyId: 3, fontSizePx: 16 });
+    const packed = packTextRun({ text: 'ffi', fontKeyId: 3, fontSizePx: 16 }, gp, { targetF32: new Float32Array(64 * 32) });
+    assert.equal(packed.tier, 2, `packTextRun ffi ligature must refuse L1, got tier=${packed.tier} width=${packed.width} reason=${packed.reason}`);
+    assert.equal(packed.needsLayout, true);
+    assert.notEqual(packed.reason, 'ok');
+    const ok = packTextRun({ text: 'fi', fontKeyId: 3, fontSizePx: 16 }, gp, { targetF32: new Float32Array(64 * 32) });
+    assert.equal(ok.tier, 1, `packTextRun fi control must stay tier 1, got tier=${ok.tier} reason=${ok.reason}`);
+    assert.equal(ok.reason, 'ok');
+    // Consecutive packs on the same provider must not leak burst state:
+    // fi again stays tier 1 and ffi again stays tier 2.
+    const ok2 = packTextRun({ text: 'fi', fontKeyId: 3, fontSizePx: 16 }, gp, { targetF32: new Float32Array(64 * 32) });
+    assert.equal(ok2.tier, 1);
+    const packed2 = packTextRun({ text: 'ffi', fontKeyId: 3, fontSizePx: 16 }, gp, { targetF32: new Float32Array(64 * 32) });
+    assert.equal(packed2.tier, 2);
+  } finally {
+    provider.dispose();
+  }
+});
+
+test('R2 P1: long runs without GSUB matches keep metering honestly (no blanket refusal)', () => {
+  // A font with NO GSUB table must never fail closed past the window.
+  const plain = createFontShaperAdvanceProvider({
+    wasmBytes: WASM_BYTES,
+    fontBytes: buildCustomTtf({ unitsPerEm: 1000, glyph0Advance: 500, charAdvances: { f: 440, i: 300 } }),
+    fontKey: 'plainfi', fontKeyId: 4, fontSizePx: 16,
+  });
+  try {
+    const longPen = penRun({ text: 'f'.repeat(20) + 'i', ...plain.penRunSpec, fontKeyId: 4, whiteSpace: 'nowrap' });
+    assert.equal(longPen.tier, 1, `no-GSUB long run must stay tier 1, got tier=${longPen.tier} reason=${longPen.reason}`);
+    assert.equal(longPen.reason, 'ok');
+  } finally {
+    plain.dispose();
+  }
+  // An ffi font's long non-matching repetition: the triple fires inside the
+  // window well before overflow, so tier 2 here comes from the suffix probe,
+  // not from a blanket overflow refusal.
+  const provider = createFontShaperAdvanceProvider({ wasmBytes: WASM_BYTES, fontBytes: ffiFont(), fontKey: 'ffi', fontKeyId: 3, fontSizePx: 16 });
+  try {
+    const pen = penRun({ text: 'f'.repeat(20) + 'i', ...provider.penRunSpec, fontKeyId: 3, whiteSpace: 'nowrap' });
+    assert.equal(pen.tier, 2);
+    assert.equal(pen.reason, 'advance-missing');
   } finally {
     provider.dispose();
   }
