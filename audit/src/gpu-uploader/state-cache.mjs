@@ -82,10 +82,6 @@ export function createGLStateCache(gl) {
     return bufferBindings.has(gl.ARRAY_BUFFER) ? bufferBindings.get(gl.ARRAY_BUFFER) : UNKNOWN;
   }
 
-  function currentVaoBucketKey() {
-    return currentVao === UNKNOWN ? null : currentVao;
-  }
-
   function textureBucketForCurrentUnit() {
     let bucket = textureBindingsByUnit.get(activeTextureUnit);
     if (!bucket) {
@@ -96,21 +92,19 @@ export function createGLStateCache(gl) {
   }
 
   function attribPointerBucketForCurrentVao() {
-    const key = currentVaoBucketKey();
-    let bucket = vaoAttribPointers.get(key);
+    let bucket = vaoAttribPointers.get(currentVao);
     if (!bucket) {
       bucket = new Map();
-      vaoAttribPointers.set(key, bucket);
+      vaoAttribPointers.set(currentVao, bucket);
     }
     return bucket;
   }
 
   function attribEnabledBucketForCurrentVao() {
-    const key = currentVaoBucketKey();
-    let bucket = vaoAttribEnabled.get(key);
+    let bucket = vaoAttribEnabled.get(currentVao);
     if (!bucket) {
       bucket = new Map();
-      vaoAttribEnabled.set(key, bucket);
+      vaoAttribEnabled.set(currentVao, bucket);
     }
     return bucket;
   }
@@ -248,10 +242,13 @@ export function createGLStateCache(gl) {
 
     bindBuffer(target, buffer) {
       if (isElementArrayBufferTarget(target)) {
-        const vaoKey = currentVaoBucketKey();
-        if (elementBufferByVao.has(vaoKey) && Object.is(elementBufferByVao.get(vaoKey), buffer)) return skip();
+        if (currentVao === UNKNOWN) {
+          callGL('bindBuffer', [target, buffer]);
+          return undefined;
+        }
+        if (elementBufferByVao.has(currentVao) && Object.is(elementBufferByVao.get(currentVao), buffer)) return skip();
         callGL('bindBuffer', [target, buffer]);
-        elementBufferByVao.set(vaoKey, buffer);
+        elementBufferByVao.set(currentVao, buffer);
         return undefined;
       }
       if (bufferBindings.has(target) && Object.is(bufferBindings.get(target), buffer)) return skip();
@@ -267,8 +264,12 @@ export function createGLStateCache(gl) {
     },
 
     vertexAttribPointer(index, size, type, normalized, stride, offset) {
-      const bucket = attribPointerBucketForCurrentVao();
       const arrayBuffer = currentArrayBufferBinding();
+      if (currentVao === UNKNOWN) {
+        callGL('vertexAttribPointer', [index, size, type, normalized, stride, offset]);
+        return undefined;
+      }
+      const bucket = attribPointerBucketForCurrentVao();
       const prev = bucket.get(index);
       if (prev
         && prev.size === size
@@ -293,6 +294,10 @@ export function createGLStateCache(gl) {
     },
 
     enableVertexAttribArray(index) {
+      if (currentVao === UNKNOWN) {
+        callGL('enableVertexAttribArray', [index]);
+        return undefined;
+      }
       const bucket = attribEnabledBucketForCurrentVao();
       if (bucket.get(index) === true) return skip();
       callGL('enableVertexAttribArray', [index]);
@@ -300,6 +305,10 @@ export function createGLStateCache(gl) {
     },
 
     disableVertexAttribArray(index) {
+      if (currentVao === UNKNOWN) {
+        callGL('disableVertexAttribArray', [index]);
+        return undefined;
+      }
       const bucket = attribEnabledBucketForCurrentVao();
       if (bucket.get(index) === false) return skip();
       callGL('disableVertexAttribArray', [index]);
@@ -372,9 +381,9 @@ export function createGLStateCache(gl) {
       for (const [target, buf] of bufferBindings) {
         buffers[String(target)] = buf;
       }
-      const vaoKey = currentVaoBucketKey();
-      if (isElementArrayBufferTarget(gl.ELEMENT_ARRAY_BUFFER) && elementBufferByVao.has(vaoKey)) {
-        buffers[String(gl.ELEMENT_ARRAY_BUFFER)] = elementBufferByVao.get(vaoKey);
+      if (currentVao !== UNKNOWN && isElementArrayBufferTarget(gl.ELEMENT_ARRAY_BUFFER)
+        && elementBufferByVao.has(currentVao)) {
+        buffers[String(gl.ELEMENT_ARRAY_BUFFER)] = elementBufferByVao.get(currentVao);
       }
       const textures = {};
       for (const [unit, bucket] of textureBindingsByUnit) {

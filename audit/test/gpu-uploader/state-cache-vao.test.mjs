@@ -14,13 +14,14 @@ test('state-cache VAO: bindVertexArray deduped, ELEMENT_ARRAY_BUFFER tracked per
   const e2 = { eb: 2 };
   const ab1 = { ab: 1 };
 
+  c.bindVertexArray(null);
   c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, e0);
   c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, e0);
   assert.equal(gl.callsTo('bindBuffer').length, 1);
 
   c.bindVertexArray(vao1);
   c.bindVertexArray(vao1);
-  assert.equal(gl.callsTo('bindVertexArray').length, 1);
+  assert.equal(gl.callsTo('bindVertexArray').length, 2);
 
   c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, e1);
   c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, e1);
@@ -67,6 +68,7 @@ test('state-cache VAO: vertexAttribPointer cache keyed by VAO and bound ARRAY_BU
   const b1 = { buf: 'b1' };
   const b2 = { buf: 'b2' };
 
+  c.bindVertexArray(null);
   c.bindBuffer(gl.ARRAY_BUFFER, b1);
   c.vertexAttribPointer(0, 4, gl.FLOAT, false, 64, 0);
   c.vertexAttribPointer(0, 4, gl.FLOAT, false, 64, 0);
@@ -108,6 +110,7 @@ test('state-cache VAO: enableVertexAttribArray / disableVertexAttribArray dedupe
   const c = createGLStateCache(gl);
   const vao1 = { vao: 1 };
 
+  c.bindVertexArray(null);
   c.enableVertexAttribArray(3);
   c.enableVertexAttribArray(3);
   assert.equal(gl.callsTo('enableVertexAttribArray').length, 1);
@@ -168,4 +171,119 @@ test('VBO growth reuses WebGLBuffer handles so VAO vertexAttribPointer bindings 
   assert.equal(attrib0, instHandle, 'VAO attrib 0 still bound to the same WebGLBuffer object');
   assert.equal(attrib1, instHandle, 'VAO attrib 1 still bound to the same WebGLBuffer object');
   assert.equal(uploader.buffer.gpuBytes.length, uploader.byteLength);
+});
+
+test('state-cache VAO R1 P2-1: UNKNOWN currentVao never dedupes or pollutes default/vao1 element buffer buckets', () => {
+  const gl = createMockGL();
+  const c = createGLStateCache(gl);
+  const vao1 = { vao: 1 };
+  const elemDefault = { eb: 'default' };
+  const elemVao1 = { eb: 'vao1' };
+  const elemTarget = { eb: 'target' };
+  const elemOther = { eb: 'other' };
+
+  c.bindVertexArray(null);
+  c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, elemDefault);
+  c.bindVertexArray(vao1);
+  c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, elemVao1);
+  c.invalidateAll();
+
+  assert.equal(gl.boundVertexArray, vao1, 'raw GL still has vao1 bound after invalidateAll');
+  assert.equal(c.snapshot().bindVertexArrayKnown, false);
+  assert.equal(c.snapshot().bindVertexArray, null);
+
+  gl.resetCalls();
+  c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, elemTarget);
+  c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, elemTarget);
+  assert.equal(gl.callsTo('bindBuffer').length, 2, 'UNKNOWN VAO never skips ELEMENT_ARRAY_BUFFER binds');
+  assert.equal(gl.boundBuffers.get('element'), elemTarget);
+  assert.equal(c.snapshot().bindBuffer[String(gl.ELEMENT_ARRAY_BUFFER)], undefined, 'UNKNOWN VAO element binding is not reported as known');
+
+  c.bindVertexArray(null);
+  assert.equal(gl.boundBuffers.get('element'), elemDefault, 'real default VAO still has elemDefault bound');
+  gl.resetCalls();
+  c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, elemTarget);
+  assert.equal(gl.callsTo('bindBuffer').length, 1, 'switching to default VAO re-issues bindBuffer instead of skipping');
+  assert.equal(gl.boundBuffers.get('element'), elemTarget);
+
+  // Second pass: populate real buckets after invalidateAll, then go UNKNOWN again and verify vao1/null buckets are untouched.
+  c.bindVertexArray(vao1);
+  c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, elemVao1);
+  c.bindVertexArray(null);
+  c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, elemDefault);
+  c.invalidateAll();
+
+  c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, elemOther);
+  c.bindVertexArray(vao1);
+  assert.equal(gl.boundBuffers.get('element'), elemVao1, 'switching back to vao1 restores vao1 element binding in GL');
+  gl.resetCalls();
+  c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, elemOther);
+  assert.equal(gl.callsTo('bindBuffer').length, 1, 'vao1 cache was not polluted by UNKNOWN-period writes');
+  assert.equal(gl.boundBuffers.get('element'), elemOther);
+
+  // Fresh cache that never called bindVertexArray at all is also UNKNOWN.
+  const gl2 = createMockGL();
+  const fresh = createGLStateCache(gl2);
+  fresh.bindBuffer(gl2.ELEMENT_ARRAY_BUFFER, elemDefault);
+  fresh.bindBuffer(gl2.ELEMENT_ARRAY_BUFFER, elemDefault);
+  assert.equal(gl2.callsTo('bindBuffer').length, 2);
+  assert.deepEqual(fresh.snapshot().bindBuffer, {});
+});
+
+test('state-cache VAO R1 P2-1: UNKNOWN currentVao never dedupes or pollutes vertexAttribPointer/enable/disable', () => {
+  const gl = createMockGL();
+  const c = createGLStateCache(gl);
+  const vao1 = { vao: 1 };
+  const bOld = { buf: 'old' };
+  const bNew = { buf: 'new' };
+
+  c.bindVertexArray(null);
+  c.bindBuffer(gl.ARRAY_BUFFER, bOld);
+  c.vertexAttribPointer(0, 4, gl.FLOAT, false, 64, 0);
+  c.disableVertexAttribArray(1);
+
+  c.bindVertexArray(vao1);
+  c.bindBuffer(gl.ARRAY_BUFFER, bOld);
+  c.vertexAttribPointer(0, 4, gl.FLOAT, false, 64, 0);
+  c.enableVertexAttribArray(1);
+  c.invalidateAll();
+
+  c.bindBuffer(gl.ARRAY_BUFFER, bNew);
+  c.vertexAttribPointer(0, 4, gl.FLOAT, false, 64, 0);
+  c.vertexAttribPointer(0, 4, gl.FLOAT, false, 64, 0);
+  c.disableVertexAttribArray(1);
+  c.disableVertexAttribArray(1);
+  c.enableVertexAttribArray(2);
+  c.enableVertexAttribArray(2);
+
+  assert.equal(gl.callsTo('vertexAttribPointer').length, 4, 'UNKNOWN VAO issues every vertexAttribPointer');
+  assert.equal(gl.callsTo('disableVertexAttribArray').length, 3, 'UNKNOWN VAO issues every disableVertexAttribArray');
+  assert.equal(gl.callsTo('enableVertexAttribArray').length, 3, 'UNKNOWN VAO issues every enableVertexAttribArray');
+
+  c.bindVertexArray(null);
+  assert.equal(gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING), bOld, 'default VAO attrib 0 still points to bOld');
+  gl.resetCalls();
+  c.vertexAttribPointer(0, 4, gl.FLOAT, false, 64, 0);
+  assert.equal(gl.callsTo('vertexAttribPointer').length, 1, 'default VAO vertexAttribPointer re-issued after bindVertexArray(null)');
+  assert.equal(gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING), bNew);
+  c.vertexAttribPointer(0, 4, gl.FLOAT, false, 64, 0);
+  assert.equal(gl.callsTo('vertexAttribPointer').length, 1, 'once currentVao is known (null), repeat is deduped again');
+
+  gl.resetCalls();
+  c.enableVertexAttribArray(1);
+  assert.equal(gl.callsTo('enableVertexAttribArray').length, 1, 'default VAO enableVertexAttribArray re-issued, not skipped from UNKNOWN writes');
+  c.enableVertexAttribArray(1);
+  assert.equal(gl.callsTo('enableVertexAttribArray').length, 1);
+
+  c.disableVertexAttribArray(1);
+  c.disableVertexAttribArray(1);
+  assert.equal(gl.callsTo('disableVertexAttribArray').length, 1, 'disable dedupes within known default VAO bucket');
+
+  // Verify vao1 bucket was not polluted by UNKNOWN-period attrib writes either.
+  c.bindVertexArray(vao1);
+  assert.equal(gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING), bNew, 'vao1 attrib 0 was changed during UNKNOWN period');
+  gl.resetCalls();
+  c.bindBuffer(gl.ARRAY_BUFFER, bOld);
+  c.vertexAttribPointer(0, 4, gl.FLOAT, false, 64, 0);
+  assert.equal(gl.callsTo('vertexAttribPointer').length, 1, 'vao1 attrib pointer cache reflects pre-invalidate knowledge only, re-issues after invalidateAll');
 });

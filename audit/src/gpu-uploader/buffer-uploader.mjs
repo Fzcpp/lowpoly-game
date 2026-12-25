@@ -374,11 +374,14 @@ export function createInstanceBufferUploader(gl, options = {}) {
   }
 
   function ensureMergeScratch(pairCapacity) {
-    if (pairCapacity * 2 > mergeScratch.length) {
-      mergeScratch = new Int32Array(Math.max(pairCapacity * 2, mergeScratch.length * 2));
+    const neededInts = pairCapacity * 2;
+    if (neededInts > mergeScratch.length) {
+      mergeScratch = new Int32Array(Math.max(neededInts, mergeScratch.length * 2));
     }
-    if (pairCapacity * 2 > lastFlushFlat.length) {
-      lastFlushFlat = new Int32Array(Math.max(pairCapacity * 2, lastFlushFlat.length * 2));
+    if (neededInts > lastFlushFlat.length) {
+      const grown = new Int32Array(Math.max(neededInts, lastFlushFlat.length * 2, lastFlushCount * 2));
+      grown.set(lastFlushFlat);
+      lastFlushFlat = grown;
     }
   }
 
