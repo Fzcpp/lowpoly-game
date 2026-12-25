@@ -300,6 +300,30 @@ export function buildMarkdownReport(results) {
   } else {
     L.push(`| 冷挂载 \`measureText\` / wasm 实例化增量 | ${kp1.measureTextCallsDuringMountIR} / ${kp1.wasmInstantiateCallsDuringMountIR} | ${kp2.measureTextCallsDuringMountIR} / ${kp2.wasmInstantiateCallsDuringMountIR} |`);
   }
+  // M300: texSubImage2D / lazy-bake rows only when the new keys land on at least one DPR;
+  // legacy results (no key) render byte-identical to the pre-M300 shape (no row injected).
+  const texSubCell = (dprKey) => {
+    const ev = results.dprEvidence[dprKey];
+    return ev && typeof ev.texSubImage2DCalls === 'number' ? String(ev.texSubImage2DCalls) : 'n/a';
+  };
+  const hasTexSub = typeof d1.texSubImage2DCalls === 'number' || typeof d2.texSubImage2DCalls === 'number'
+    || typeof hud1.texSubImage2DCalls === 'number' || typeof hud2.texSubImage2DCalls === 'number'
+    || typeof s1.texSubImage2DCalls === 'number' || typeof s2.texSubImage2DCalls === 'number'
+    || typeof air1_1.texSubImage2DCalls === 'number' || typeof air1_2.texSubImage2DCalls === 'number';
+  if (hasTexSub) {
+    const airCell = (air) => (typeof air.texSubImage2DCalls === 'number' ? String(air.texSubImage2DCalls) : 'n/a');
+    L.push(`| GL \`texSubImage2D\` 子上传次数（M300 窗口增量，WebGL2 原型探针） | cold=${texSubCell('1')}, hudBurst=${fmt(hud1.texSubImage2DCalls)}, scroll=${fmt(s1.texSubImage2DCalls)}, realAir1=${airCell(air1_1)} | cold=${texSubCell('2')}, hudBurst=${fmt(hud2.texSubImage2DCalls)}, scroll=${fmt(s2.texSubImage2DCalls)}, realAir1=${airCell(air1_2)} |`);
+  }
+  const lazyCell = (kp) => {
+    const v = kp && typeof kp === 'object' ? kp.glyphAtlasLazyBakeMeasureTextCallsTotal : undefined;
+    return typeof v === 'number' ? String(v) : 'n/a';
+  };
+  const airLazyCell = (air) => (typeof air.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number' ? String(air.glyphAtlasLazyBakeMeasureTextCallsTotal) : 'n/a');
+  const hasLazy = typeof kp1.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number' || typeof kp2.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number'
+    || typeof air1_1.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number' || typeof air1_2.glyphAtlasLazyBakeMeasureTextCallsTotal === 'number';
+  if (hasLazy) {
+    L.push(`| glyph atlas 懒烘 \`measureText\` 总数（M300；\`glyphAtlasLazyBakedGlyphCount\` 页面未落盘记 n/a） | cold=${lazyCell(kp1)}, realAir1=${airLazyCell(air1_1)}（delta=${fmt(air1_1.glyphAtlasLazyBakeMeasureTextCallsDelta)}，accountingConsistent=${air1_1.glyphAtlasAccountingConsistent === true || air1_1.glyphAtlasAccountingConsistent === false ? air1_1.glyphAtlasAccountingConsistent : 'n/a'}） | cold=${lazyCell(kp2)}, realAir1=${airLazyCell(air1_2)}（delta=${fmt(air1_2.glyphAtlasLazyBakeMeasureTextCallsDelta)}，accountingConsistent=${air1_2.glyphAtlasAccountingConsistent === true || air1_2.glyphAtlasAccountingConsistent === false ? air1_2.glyphAtlasAccountingConsistent : 'n/a'}） |`);
+  }
   L.push('');
   L.push('**冷挂载口径诚实说明**：');
   if (ownRust) {
