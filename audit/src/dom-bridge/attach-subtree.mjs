@@ -68,7 +68,24 @@ export function setOwnerDocumentSafe(node, doc) {
   }
 }
 
+function hierarchyCycleError() {
+  const err = new Error('linkChildDirect: cannot insert a node into itself or one of its descendants (cycle)');
+  err.name = 'HierarchyRequestError';
+  return err;
+}
+
+function assertNoHierarchyCycle(parent, child) {
+  if (!parent || !child) return;
+  let cur = parent;
+  let guard = 0;
+  while (cur && guard++ < 10000) {
+    if (cur === child) throw hierarchyCycleError();
+    cur = cur.parentElement || cur.parentNode || null;
+  }
+}
+
 export function linkChildDirect(parent, child, index = -1) {
+  assertNoHierarchyCycle(parent, child);
   if (!parent._children) parent._children = [];
   const kids = parent._children;
 
@@ -245,24 +262,105 @@ function collectClassTokens(spec) {
   return out;
 }
 
+const SVG_CAMEL_ATTRS = Object.freeze({
+  viewbox: 'viewBox',
+  preserveaspectratio: 'preserveAspectRatio',
+  refx: 'refX',
+  refy: 'refY',
+  gradientunits: 'gradientUnits',
+  gradienttransform: 'gradientTransform',
+  patternunits: 'patternUnits',
+  patterntransform: 'patternTransform',
+  patterncontentunits: 'patternContentUnits',
+  clippathunits: 'clipPathUnits',
+  maskunits: 'maskUnits',
+  maskcontentunits: 'maskContentUnits',
+  filterunits: 'filterUnits',
+  primitiveunits: 'primitiveUnits',
+  textlength: 'textLength',
+  lengthadjust: 'lengthAdjust',
+  startoffset: 'startOffset',
+  markerunits: 'markerUnits',
+  markerwidth: 'markerWidth',
+  markerheight: 'markerHeight',
+  stddeviation: 'stdDeviation',
+  basefrequency: 'baseFrequency',
+  numoctaves: 'numOctaves',
+  kernelmatrix: 'kernelMatrix',
+  kernelunitlength: 'kernelUnitLength',
+  surfacescale: 'surfaceScale',
+  specularexponent: 'specularExponent',
+  specularconstant: 'specularConstant',
+  diffuseconstant: 'diffuseConstant',
+  limitingconeangle: 'limitingConeAngle',
+  pathlength: 'pathLength',
+  keypoints: 'keyPoints',
+  keysplines: 'keySplines',
+  keytimes: 'keyTimes',
+  calcmode: 'calcMode',
+  zoomandpan: 'zoomAndPan',
+  attributename: 'attributeName',
+  attributetype: 'attributeType',
+  repeatcount: 'repeatCount',
+  repeatdur: 'repeatDur',
+});
+
+function attrMapKey(rawKey, preserveCase, isSvg) {
+  if (preserveCase) return rawKey;
+  const lower = rawKey.toLowerCase();
+  if (isSvg) return rawKey;
+  const canonical = SVG_CAMEL_ATTRS[lower];
+  return canonical !== undefined ? canonical : lower;
+}
+
+const FACTORY_META_KEYS = new Set([
+  'tag', 'tagName', 'name', 'type', 'nodeType', 'id', 'role', 'class', 'classes', 'className',
+  'attrs', 'style', 'styles', 'inlineStyle', 'children', '_children', '_text', 'text', 'textContent',
+  'computed', 'computedStyle', 'slot', 'slotIndex', 'templateNodeIndex', 'identity',
+  'parentIndex', 'data', 'dataAttrs', 'pseudo', 'box', 'layout', 'contentLayout',
+  'ownerDocument', 'canvasRef', 'forceNew', 'slotHandle', 'slotKey',
+  'initCanvasNode', 'tagHook',
+]);
+
 function collectAttrMap(spec, isText, preserveCase) {
   const attrs = {};
+  const isSvg = String(spec.tag || spec.tagName || spec.name || '').toLowerCase() === 'svg'
+    || spec.namespaceURI === 'http://www.w3.org/2000/svg'
+    || spec._namespace === 'http://www.w3.org/2000/svg';
   const src = spec.attrs;
   if (src && typeof src === 'object') {
     for (const rawKey of Object.keys(src)) {
-      const key = preserveCase ? rawKey : rawKey.toLowerCase();
-      if (key === 'id' || key === 'class' || key === 'style') continue;
+      const lower = rawKey.toLowerCase();
+      if (lower === 'class' || lower === 'classname') continue;
+      if (lower === 'id') continue;
+      if (lower === 'style') continue;
+      const key = attrMapKey(rawKey, preserveCase, isSvg);
       const val = src[rawKey];
       if (val === undefined || val === null) continue;
       attrs[key] = String(val);
     }
   }
   for (const key of Object.keys(spec)) {
-    if (['tag', 'tagName', 'name', 'type', 'nodeType', 'id', 'role', 'class', 'classes', 'className',
-      'attrs', 'style', 'styles', 'inlineStyle', 'children', '_children', '_text', 'text', 'textContent',
-      'hidden', 'src', 'computed', 'computedStyle', 'slot', 'slotIndex', 'templateNodeIndex', 'identity',
-      'parentIndex', 'data', 'dataAttrs', 'pseudo', 'box', 'layout', 'contentLayout'].includes(key)) continue;
+    if (FACTORY_META_KEYS.has(key)) continue;
+    const lower = key.toLowerCase();
+    if (lower === 'id' || lower === 'class' || lower === 'classname' || lower === 'style') continue;
     if (key.startsWith('_') || key.startsWith('on')) continue;
+    if (key === 'hidden' || key === 'src') {
+      const val = spec[key];
+      if (val === undefined || val === null) continue;
+      if (key === 'hidden') {
+        if (val === false) continue;
+        const attrKey = attrMapKey(key, preserveCase, isSvg);
+        attrs[attrKey] = val === true || val === '' ? '' : String(val);
+      } else {
+        attrs[attrMapKey(key, preserveCase, isSvg)] = String(val);
+      }
+      continue;
+    }
+    const val = spec[key];
+    if (val === undefined || val === null) continue;
+    const attrKey = attrMapKey(key, preserveCase, isSvg);
+    if (attrKey !== undefined) attrs[attrKey] = String(val);
   }
   if (spec.dataAttrs && typeof spec.dataAttrs === 'object') {
     for (const dk of Object.keys(spec.dataAttrs)) {
@@ -389,7 +487,11 @@ export function createLazyNodeFactory(UINodeClass, options = {}) {
     node._text = kind.isText
       ? String(spec.text !== undefined ? spec.text : (spec._text !== undefined ? spec._text : (spec.textContent !== undefined ? spec.textContent : '')))
       : '';
-    node._hidden = spec.hidden !== undefined ? !!spec.hidden : Object.prototype.hasOwnProperty.call(attrs, 'hidden');
+    node._hidden = spec.hidden === '' || spec.hidden === true
+      ? true
+      : (spec.hidden !== undefined && spec.hidden !== null && spec.hidden !== false
+        ? !!spec.hidden
+        : Object.prototype.hasOwnProperty.call(attrs, 'hidden'));
     if (node._hidden) {
       attrs.hidden = Object.prototype.hasOwnProperty.call(attrs, 'hidden') && attrs.hidden !== '' ? attrs.hidden : '';
     } else if (Object.prototype.hasOwnProperty.call(attrs, 'hidden')) {
@@ -710,6 +812,12 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
     : null;
 
   const linkResult = callSuspend(adapter, () => {
+    // Reject hierarchy cycles (parent itself or any ancestor) before building
+    // or linking anything, so a bad call cannot leave a partial cyclic tree.
+    for (const item of childrenInput) {
+      if (item == null) continue;
+      assertNoHierarchyCycle(parent, item);
+    }
     // Offscreen prebuild: all children built detached with direct links only.
     const built = [];
     for (const item of childrenInput) {
@@ -717,6 +825,7 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
       if (isPlainIRSpec(item, UINodeClass)) {
         const node = factory(item);
         if (node) {
+          assertNoHierarchyCycle(parent, node);
           built.push(node);
         }
       } else {

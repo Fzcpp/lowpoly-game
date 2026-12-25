@@ -482,7 +482,7 @@ function resolveSelectorAwareImpact(key, baseImpact, kind, node, ctx, changedKey
     return { ...baseImpact, kind: baseImpact.kind || kind };
   }
 
-  if (attrReferenced && (kind === 'data' || kind === 'aria') && rules.length === 0) {
+  if (attrReferenced && (kind === 'data' || kind === 'aria') && (!rules || rules.length === 0)) {
     return { dirty: 'style', layout: false, paint: false, style: true, inherited: false, hasVar: false, props: [], layoutProps: [], kind };
   }
 
