@@ -205,6 +205,17 @@ test('M118 multi-session isolation across interleaved mount/update/dispose with 
   assert.equal(session.dispose('iso-a'), false);
   assert.equal(session.dispose('never-mounted'), false);
 
+  // P2-2: updateDelta after dispose must throw TREE_NOT_MOUNTED (session.mjs
+  // _resolveTree) and must not resurrect the record or touch the other tree.
+  assert.throws(
+    () => session.updateDelta('iso-a', { nodes: [{ key: 'a', style: { width: '1px', height: '40px' } }] }),
+    (err) => err && err.code === 'TREE_NOT_MOUNTED' && err.treeKey === 'iso-a',
+    'updateDelta on a disposed tree must throw TREE_NOT_MOUNTED',
+  );
+  assert.equal(session.hasTree('iso-a'), false, 'failed updateDelta must not resurrect the disposed tree');
+  assert.equal(session.sessionInfo('iso-a'), null);
+  assert.equal(api.audit_session_count(), baseCount + 1, 'TREE_NOT_MOUNTED must not allocate a session');
+
   const bStill = session.updateDelta('iso-b', { nodes: [{ key: 'b', style: { width: '83px', height: '40px' } }] });
   assert.equal(bStill.status, AUDIT_STATUS_OK);
   assert.equal(boxByKey(bStill, 'b').w, 83);
@@ -219,6 +230,70 @@ test('M118 multi-session isolation across interleaved mount/update/dispose with 
   assert.equal(api.audit_session_count(), baseCount + 2);
   const infoA2 = session.sessionInfo('iso-a');
   assert.equal(api.audit_debug_slot_len(infoA2.sessionId), 3);
+
+  session.disposeAll();
+  assert.equal(api.audit_session_count(), baseCount);
+});
+
+test('M118 repeated mountTree on same treeKey without dispose reuses one session with no residue', async () => {
+  const session = await createAuditKernelSession(wasmBytes());
+  const api = session.exports;
+  const baseCount = api.audit_session_count();
+
+  const first = session.mountTree('remount', flexDescriptor('300px'));
+  assert.equal(first.status, AUDIT_STATUS_OK);
+  assert.equal(first.boxCount, 3);
+  const info1 = session.sessionInfo('remount');
+  assert.equal(info1.live, true);
+  assert.equal(info1.nodeCount, 3);
+  assert.equal(api.audit_session_count(), baseCount + 1);
+
+  // Same treeKey, no dispose: mountTree reuses the existing record and runs a
+  // canonical Full (_runCanonicalFull calls audit_session_new on the same
+  // sessionId), so the registry count and sessionId must not double-count.
+  const secondDescriptor = {
+    viewport: { width: 400, height: 300, dpr: 1 },
+    nodes: [
+      { key: 'root2', tag: 'div', style: { display: 'flex', width: '640px', height: '120px', columnGap: '10px' } },
+      { key: 'only', parentKey: 'root2', tag: 'div', style: { width: '123px', height: '44px' } },
+    ],
+  };
+  const second = session.mountTree('remount', secondDescriptor);
+  assert.equal(second.status, AUDIT_STATUS_OK);
+  assert.equal(second.boxCount, 2);
+  assert.deepEqual([...second.boxesSoA.nodeKeys].sort(), ['only', 'root2']);
+  assert.equal(api.audit_session_count(), baseCount + 1, 'same-key remount must not double-count sessions');
+  const info2 = session.sessionInfo('remount');
+  assert.equal(info2.sessionId, info1.sessionId, 'same-key remount must reuse the session id');
+  assert.equal(info2.live, true);
+  assert.equal(info2.nodeCount, 2, 'sessionInfo must reflect the new tree, not the old one');
+  assert.equal(api.audit_debug_slot_len(info2.sessionId), 2, 'Rust slot table must hold only the new tree');
+  assert.equal(boxByKey(second, 'root2').w, 640);
+  assert.equal(boxByKey(second, 'only').w, 123);
+
+  // Delta after same-key remount operates on the NEW tree geometry.
+  const upd = session.updateDelta('remount', { nodes: [{ key: 'only', style: { width: '200px', height: '44px' } }] });
+  assert.equal(upd.status, AUDIT_STATUS_OK);
+  assert.equal(boxByKey(upd, 'only').w, 200);
+  assert.equal(boxByKey(upd, 'root2').w, 640);
+  // Non-remove op on an old-tree key must throw atomically (nodes-patch form
+  // would upsert, so use the explicit ops form here).
+  assert.throws(
+    () => session.updateDelta('remount', { ops: [{ op: 'SetStyle', key: 'a', style: { width: '1px' } }] }),
+    (err) => err && err.code === 'UNKNOWN_NODE_KEY',
+    'old-tree key a must be gone after same-key remount',
+  );
+  assert.equal(session.sessionInfo('remount').nodeCount, 2, 'rejected old-key op must not add residue');
+
+  // A third mount with the original flex shape restores three live nodes.
+  const third = session.mountTree('remount', flexDescriptor('300px'));
+  assert.equal(third.status, AUDIT_STATUS_OK);
+  assert.equal(third.boxCount, 3);
+  assert.equal(api.audit_session_count(), baseCount + 1);
+  assert.equal(session.sessionInfo('remount').nodeCount, 3);
+  assert.equal(api.audit_debug_slot_len(info2.sessionId), 3);
+  assert.equal(boxByKey(third, 'a').w, 50);
+  assert.equal(boxByKey(third, 'b').w, 80);
 
   session.disposeAll();
   assert.equal(api.audit_session_count(), baseCount);
@@ -456,6 +531,7 @@ test('M118 dist wasm is present and crate hygiene holds for new boundary coverag
     'delta_unknown_first_line_style_is_protocol_error',
     'text_pool_allocates_per_node_and_reclaims_on_remove_and_set_text',
     'oversize_claimed_strings_are_rejected_without_panic',
+    'delta_set_text_with_unregistered_text_payload_is_protocol_error_without_pool_pollution',
   ]) {
     assert.ok(abiSource.includes(name), `audit_abi.rs must contain boundary test '${name}'`);
   }

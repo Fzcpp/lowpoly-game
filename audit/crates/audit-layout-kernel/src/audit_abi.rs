@@ -3077,4 +3077,93 @@ mod tests {
         assert_eq!(audit_box_count(), 0);
         audit_session_free(88061);
     }
+
+    #[test]
+    fn delta_set_text_with_unregistered_text_payload_is_protocol_error_without_pool_pollution() {
+        // Review P2-1: a SET_TEXT record whose inline text payload was never
+        // registered (here: a dangling aux offset into bytes that are not a
+        // decodable bundle) must be PROTOCOL_ERROR(2), set awaiting_full,
+        // leave boxCount 0, and not half-register the bad bundle into the
+        // text pool. The next Delta answers RESYNC(1) and a valid Full heals.
+        let text_styles = typed_style_blob(&[
+            (20, &[("display", "block"), ("fontSize", "14px"), ("lineHeight", "20px")]),
+        ]);
+        let (input, aux) = encode_nodes(&[
+            NodeSpec { id: 210, parent_local: -1, style_id: 20, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None },
+            NodeSpec { id: 211, parent_local: 0, style_id: 20, flags: 0, order: 0, text: Some("hello"), advances: Some(&[10.0, 10.0, 10.0, 10.0, 10.0]), font_metrics: Some((14.0, 4.0, 0.0)), width: None },
+        ]);
+        assert_eq!(
+            local_step_for_tests(88071, AUDIT_STEP_FULL, 2, 300.0, 100.0, &input, &text_styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_box_count(), 2);
+        let (text_count_before, style_count_before, leaf_ref_before, leaf_text_before) = SESSIONS.with(|s| {
+            let borrowed = s.borrow();
+            let tree = borrowed.get(&88071).unwrap();
+            let leaf_ref = tree.slots[tree.id_to_slot[&211]].as_ref().unwrap().text_ref;
+            let leaf_text = tree.texts.get(&leaf_ref).map(|b| b.text.clone()).unwrap_or_default();
+            (tree.texts.len(), tree.styles.len(), leaf_ref, leaf_text)
+        });
+        assert_eq!(leaf_text_before, "hello");
+        assert_eq!(text_count_before, 2, "root default bundle + hello leaf bundle");
+
+        // SET_TEXT on 211 pointing at aux bytes that are not a bundle: the
+        // leading varint claims ~2GiB of text, so decode fails before any
+        // alloc_text_ref can register the payload.
+        let mut bad_aux = Vec::new();
+        write_varint(&mut bad_aux, 0x7FFF_FFFFu32);
+        bad_aux.extend_from_slice(b"short");
+        let mut bad = vec![0u8; AUDIT_NODE_STRIDE as usize];
+        put_u32(&mut bad, 0, 211);
+        put_i32(&mut bad, AUDIT_NODE_OFF_PARENT_LOCAL as usize, AUDIT_PARENT_UNCHANGED);
+        put_u32(&mut bad, AUDIT_NODE_OFF_STYLE_ID as usize, 20);
+        put_u32(&mut bad, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_SET_TEXT | AUDIT_NODE_FLAG_KEEP_PARENT);
+        put_u32(&mut bad, AUDIT_NODE_OFF_TEXT_INDEX as usize, 0);
+        assert_eq!(
+            local_step_for_tests(88071, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &bad, &[], &bad_aux),
+            AUDIT_STATUS_PROTOCOL_ERROR,
+            "SET_TEXT with unregistered/undecodable text payload must return PROTOCOL_ERROR(2)"
+        );
+        assert_eq!(audit_box_count(), 0);
+        assert_eq!(audit_status(), AUDIT_STATUS_PROTOCOL_ERROR);
+        assert_eq!(
+            audit_debug_text_count(88071), text_count_before as u32,
+            "failed Delta must not half-register the bad bundle (text pool unchanged)"
+        );
+        let (text_count_after, style_count_after, leaf_ref_after, leaf_text_after, awaiting) = SESSIONS.with(|s| {
+            let borrowed = s.borrow();
+            let tree = borrowed.get(&88071).unwrap();
+            let leaf_ref = tree.slots[tree.id_to_slot[&211]].as_ref().unwrap().text_ref;
+            let leaf_text = tree.texts.get(&leaf_ref).map(|b| b.text.clone()).unwrap_or_default();
+            (tree.texts.len(), tree.styles.len(), leaf_ref, leaf_text, tree.awaiting_full)
+        });
+        assert_eq!(text_count_after, text_count_before, "text pool size must be unchanged after refusal");
+        assert_eq!(style_count_after, style_count_before, "style pool must be unchanged after refusal");
+        assert_eq!(leaf_ref_after, leaf_ref_before, "leaf text_ref must be unchanged after refusal");
+        assert_eq!(leaf_text_after, "hello", "leaf bundle must be unchanged after refusal");
+        assert!(awaiting, "protocol error must set awaiting_full");
+
+        // Next Delta is RESYNC(1) (awaiting_full), then a valid Full recovers
+        // with the same pools and the restored leaf text.
+        let mut good = vec![0u8; AUDIT_NODE_STRIDE as usize];
+        put_u32(&mut good, 0, 211);
+        put_i32(&mut good, AUDIT_NODE_OFF_PARENT_LOCAL as usize, AUDIT_PARENT_UNCHANGED);
+        put_u32(&mut good, AUDIT_NODE_OFF_STYLE_ID as usize, 20);
+        put_u32(&mut good, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        assert_eq!(
+            local_step_for_tests(88071, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &good, &[], &aux),
+            AUDIT_STATUS_RESYNC,
+            "Delta after protocol error must answer RESYNC(1) while awaiting_full"
+        );
+        assert_eq!(audit_box_count(), 0);
+        assert_eq!(
+            local_step_for_tests(88071, AUDIT_STEP_FULL, 2, 300.0, 100.0, &input, &text_styles, &aux),
+            AUDIT_STATUS_OK,
+            "valid Full must recover after unregistered-text rejection"
+        );
+        assert_eq!(audit_box_count(), 2);
+        assert_eq!(audit_debug_text_count(88071), text_count_before as u32);
+        audit_session_free(88071);
+        assert_eq!(audit_debug_text_count(88071), 0);
+    }
 }
