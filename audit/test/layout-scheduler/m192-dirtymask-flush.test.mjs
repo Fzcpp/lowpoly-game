@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   LayoutScheduler,
   DIRTY_CLEAN,
+  DIRTY_GEOM,
   DIRTY_LAYOUT,
 } from '../../src/layout-scheduler/scheduler.mjs';
 
@@ -342,6 +343,74 @@ test('M192-13 caller Float32Array inputs are copied on register and kernel respo
   assert.equal(respRec.relativeRects[2], 30);
   respArr[2] = 999;
   assert.equal(respRec.relativeRects[2], 30, '修改内核响应的 Float32Array 不得回流到记录');
+});
+
+test('M192-14 register absolute-overflow rejects without ghost and rolls back allowReplace', () => {
+  const MAX = Math.fround(3e38);
+  const scheduler = new LayoutScheduler({ session: makeSession() });
+  add(scheduler, 'p', { originX: MAX, originY: 0 });
+  const parentRec = scheduler.getInstance('p');
+  assert.throws(
+    () => add(scheduler, 'c', { parentInstanceId: 'p', originX: MAX, originY: 0 }),
+    TypeError,
+    'parent-chain origin sum overflow must reject registration',
+  );
+  assert.equal(scheduler.getInstance('p'), parentRec, 'parent record untouched');
+  assert.throws(() => scheduler.getInstance('c'), /unknown instanceId/, 'overflowed registration must not leave a ghost record');
+
+  const s2 = new LayoutScheduler({ session: makeSession() });
+  add(s2, 'x');
+  const old = s2.getInstance('x');
+  const oldRel = Array.from(old.relativeRects);
+  const oldAbs = Array.from(old.absoluteRects);
+  assert.throws(
+    () => s2.registerInstance({
+      instanceId: 'x', allowReplace: true, relativeRects: [3e38, 0, 10, 10],
+      originX: 3e38, originY: 0, cbW: 200, cbH: 200,
+      textAdvancesKey: 'a', metricsRev: 1, rootPx: 16, nodeIds: [101],
+    }),
+    TypeError,
+    'replacement whose absolutes overflow must reject',
+  );
+  assert.equal(s2.getInstance('x'), old, 'failed allowReplace keeps the previous record object');
+  assert.deepEqual(Array.from(old.relativeRects), oldRel);
+  assert.deepEqual(Array.from(old.absoluteRects), oldAbs);
+  assert.equal(old.dirtyLevel, DIRTY_CLEAN);
+});
+
+test('M192-15 kernel absolute-overflow and origin-overflow flushes keep prior boxes and dirty state', () => {
+  // Kernel returns finite components, but relative + origin overflows float32.
+  const response = { status: 0, boxesSoA: [3e38, 0, 10, 10] };
+  let fail = true;
+  const session = makeSession(() => (fail ? response : { status: 0, boxesSoA: [1, 2, 30, 40] }));
+  const scheduler = new LayoutScheduler({ session });
+  add(scheduler, 'x', { originX: 3e38, originY: 0 });
+  const rec = scheduler.getInstance('x');
+  const beforeRel = Array.from(rec.relativeRects);
+  const beforeAbs = Array.from(rec.absoluteRects);
+  scheduler.markLayout('x', [{ tag: 'x' }]);
+  assert.throws(() => scheduler.flush(), TypeError, 'kernel box absolute overflow must throw');
+  assert.equal(rec.dirtyLevel, DIRTY_LAYOUT, 'LAYOUT bit retained after overflow');
+  assert.deepEqual(Array.from(rec.relativeRects), beforeRel, 'relative boxes unchanged after overflow');
+  assert.deepEqual(Array.from(rec.absoluteRects), beforeAbs, 'absolute boxes unchanged after overflow');
+  fail = false;
+  scheduler.retryFaulted('x');
+  scheduler.flush();
+  assert.equal(rec.dirtyLevel, DIRTY_CLEAN, 'record recovers after a finite response');
+  assert.deepEqual(Array.from(rec.relativeRects), [1, 2, 30, 40]);
+
+  // Origin-only commit: setOrigin is fround-finite, but rel + origin overflows.
+  const s2 = new LayoutScheduler({ session: makeSession() });
+  add(s2, 'y', { relativeRects: [3e38, 0, 10, 10] });
+  const y = s2.getInstance('y');
+  const yAbs = Array.from(y.absoluteRects);
+  assert.equal(s2.setOrigin('y', 3e38, 0), true);
+  assert.equal(y.originDirty, true);
+  assert.ok(s2.originQueue.has('y'), 'uncommitted origin is queued');
+  assert.throws(() => s2.flush('origin-overflow'), TypeError, 'origin absolute overflow must throw');
+  assert.equal(y.originDirty, true, 'origin stays uncommitted after overflow throw');
+  assert.ok(s2.originQueue.has('y'), 'origin item stays queued for retry');
+  assert.deepEqual(Array.from(y.absoluteRects), yAbs, 'absolute boxes unchanged after origin overflow');
 });
 
 test('M192-9 raw dirty level 4 without ops still resolves via local Full (R1 non-regression)', () => {
