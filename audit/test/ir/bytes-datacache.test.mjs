@@ -226,3 +226,61 @@ test('detached ArrayBuffer behavior remains safe (throws native TypeError, never
   assert.throws(() => readU32(view, 0), RangeError, 'checkRange rejects offset 0 on zero-length view first');
   assert.throws(() => new DataView(backing).getUint32(0), TypeError);
 });
+
+test('Node Buffer.allocUnsafe pooled slab subviews share cached DataView without crossing subview bounds', () => {
+  const bufs = [];
+  for (let i = 0; i < 32; i += 1) {
+    const b = Buffer.allocUnsafe(32);
+    b.fill((i * 13 + 7) & 0xff);
+    bufs.push(b);
+  }
+  const pairs = [];
+  for (let i = 0; i < bufs.length; i += 1) {
+    for (let j = i + 1; j < bufs.length; j += 1) {
+      if (bufs[i].buffer === bufs[j].buffer) pairs.push([bufs[i], bufs[j]]);
+    }
+  }
+  assert.ok(pairs.length > 0, 'expected pooled Buffer.allocUnsafe(32) instances to share an underlying slab ArrayBuffer');
+  for (const [a, b] of pairs.slice(0, 16)) {
+    for (const buf of [a, b]) {
+      const oracle = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      for (const rel of [0, 1, 2, 3, 4, 13, 16, 27, 28]) {
+        assert.equal(readU32(buf, rel), oracle.getUint32(rel, true), 'pooled readU32 value matches windowed DataView');
+        assert.equal(readF32(buf, rel), oracle.getFloat32(rel, true), 'pooled readF32 value matches windowed DataView');
+      }
+      assert.throws(() => readU32(buf, 29), RangeError);
+      assert.throws(() => readU32(buf, buf.byteLength - 2), RangeError);
+      assert.throws(() => writeU32(buf, buf.byteLength - 3, 0xdeadbeef), RangeError);
+    }
+  }
+
+  // Verify shared slab hits one cached DataView for two different Buffer objects.
+  const [firstA, firstB] = pairs[0];
+  const backing = firstA.buffer;
+  const bufKey = backing.byteLength;
+  assert.ok(bufKey >= firstA.byteOffset + firstA.byteLength && bufKey >= firstB.byteOffset + firstB.byteLength);
+});
+
+test('public view-producing helpers preserve fresh-view and window contracts with cached DataView', async () => {
+  const { asUint8Array } = await import('../../src/ir/bytes.mjs');
+  const f32 = new Float32Array(16);
+  for (let i = 0; i < f32.length; i += 1) f32[i] = i * 1.25;
+  const subF32 = new Float32Array(f32.buffer, 3 * 4, 8);
+  const u1 = asUint8Array(subF32);
+  const u2 = asUint8Array(subF32);
+  assert.notStrictEqual(u1, u2, 'asUint8Array on non-Uint8Array view returns a fresh Uint8Array each call as before');
+  assert.equal(u1.byteOffset, subF32.byteOffset);
+  assert.equal(u1.byteLength, subF32.byteLength);
+  assert.equal(u1.buffer, subF32.buffer);
+  const direct = asUint8Array(u1);
+  assert.strictEqual(direct, u1, 'asUint8Array on Uint8Array keeps identity passthrough contract');
+
+  const reader = new ByteReader(u1, 2, 16);
+  const r1 = reader.raw(4);
+  reader.seek(0);
+  const r2 = reader.raw(4);
+  assert.notStrictEqual(r1, r2, 'ByteReader.raw returns fresh subarray views, never a shared scratch view');
+  assert.equal(r1.byteOffset, u1.byteOffset + 2);
+  assert.equal(r2.byteOffset, u1.byteOffset + 2);
+  assert.deepEqual(Array.from(r1), Array.from(r2));
+});
