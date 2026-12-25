@@ -526,7 +526,7 @@ export class EnvDependencyRegistry {
       ? instanceActions.concat(templateActions.filter((a) => !templateIdsWithInstances.has(a.templateId)))
       : templateActions;
 
-    const schedulerResult = this._forwardToScheduler(prevSnapshot, nextSnapshot, changedEnvBits, affectedSet, opts);
+    const schedulerResult = this._forwardToScheduler(prevSnapshot, nextSnapshot, changedEnvBits, affectedSet, opts, prepared);
 
     const result = {
       changedEnvBits,
@@ -543,8 +543,20 @@ export class EnvDependencyRegistry {
     if (schedulerResult !== undefined) result.schedulerResult = schedulerResult;
 
     this.lastResult = result;
-    if (this.onEnvChange) this.onEnvChange(result, this.envState);
+    if (changedEnvBits !== 0 && this.onEnvChange) this.onEnvChange(result, this.envState);
     return result;
+  }
+
+  _instanceAxisHit(entry, info, changedEnvBits) {
+    if (!info) return true;
+    if (info.dependsOnViewport === false) return false;
+    if (Array.isArray(info.dims) && info.dims.length > 0) {
+      if (info.dims.includes('width') && (changedEnvBits & ENV_W)) return true;
+      if (info.dims.includes('height') && (changedEnvBits & ENV_H)) return true;
+      return false;
+    }
+    if (info.allViewport) return true;
+    return (changedEnvBits & (ENV_W | ENV_H)) !== 0;
   }
 
   _makeTemplateAction(entry, affected, templateFlips, changedEnvBits, nextSnapshot, prevSnapshot, info = null) {
@@ -554,6 +566,14 @@ export class EnvDependencyRegistry {
       templateId: entry.templateId,
     };
     if (info) base.instanceId = info.instanceId;
+
+    if (!this._instanceAxisHit(entry, info, changedEnvBits)) {
+      return {
+        ...base,
+        action: 'keep-g0',
+        reason: `instance-opted-out: instance axes do not intersect changedEnvBits=${changedEnvBits}`,
+      };
+    }
 
     if (templateFlips.length > 0) {
       const first = templateFlips[0];
@@ -594,7 +614,7 @@ export class EnvDependencyRegistry {
     };
   }
 
-  _forwardToScheduler(prevEnv, nextEnv, changedEnvBits, affectedSet, opts) {
+  _forwardToScheduler(prevEnv, nextEnv, changedEnvBits, affectedSet, opts, prepared = null) {
     const scheduler = this.scheduler;
     if (!scheduler) return undefined;
 
@@ -618,7 +638,13 @@ export class EnvDependencyRegistry {
             viewportDependencies: record.viewportDependencies,
             cbFollowsViewport: record.cbFollowsViewport,
           });
-          const isAffected = affectedSet.has(entry.templateId);
+          let isAffected = affectedSet.has(entry.templateId);
+          if (isAffected) {
+            const info = this.instances.get(id);
+            if (info && !this._instanceAxisHit(entry, info, changedEnvBits)) {
+              isAffected = false;
+            }
+          }
           record.dependsOnViewport = isAffected;
           record.dependsOnRootPx = isAffected && (entry.envMask & ENV_ROOT_PX) !== 0;
           record.cbFollowsViewport = false;
