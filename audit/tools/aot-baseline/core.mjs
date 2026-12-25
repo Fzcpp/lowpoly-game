@@ -408,34 +408,94 @@ function mdCell(value) {
   return String(value == null ? '' : value).replace(/\|/g, '\\|').replace(/[\r\n]/g, ' ');
 }
 
+function compareRecomputed(problems, label, actual, expected) {
+  if (actual !== expected) problems.push(`${label}=${actual} vs recomputed=${expected}`);
+}
+
 function checkResultConsistency(result) {
+  // Recompute every summary from the detail rows and compare against both
+  // the per-game summary and the top-level totals. Comparing totals only
+  // against summaries would let a consistently hand-edited summary+totals
+  // pair (or a forged snapshot commit) render as authoritative markdown.
   const problems = [];
-  const totals = result.totals;
-  let templateCount = 0;
-  const byClass = { CLONE_READY: 0, NEEDS_DYNAMIC_SLOTS: 0, DYNAMIC_ONLY: 0 };
-  const slotTotals = { TextSlot: 0, AttrSlot: 0, ClassSlot: 0, StyleSlot: 0, FragmentSlot: 0 };
-  let skeletonNodeTotal = 0;
-  let cloneReadySkeletonNodes = 0;
+  const seenGames = new Set();
+  const allRows = [];
   for (const g of result.games) {
+    if (!isObjectLike(g)) { problems.push('games[] entry must be an object'); continue; }
+    const gid = g.gameId;
+    if (typeof gid !== 'string' || !gid.trim()) problems.push(`game ${gid} missing string gameId`);
+    else if (seenGames.has(gid)) problems.push(`duplicate gameId ${gid}`);
+    else seenGames.add(gid);
+    if (typeof g.gitCommit !== 'string' || !GIT_COMMIT_RE.test(g.gitCommit)) {
+      problems.push(`game ${gid} gitCommit=${g.gitCommit} (expected 40-hex snapshot commit)`);
+    }
+    if (!Array.isArray(g.templates)) {
+      problems.push(`game ${gid} templates must be an array`);
+      continue;
+    }
+    if (g.templatesAudited !== undefined && g.templatesAudited !== g.templates.length) {
+      problems.push(`game ${gid} templatesAudited=${g.templatesAudited} vs templates.length=${g.templates.length}`);
+    }
+    const seenTemplates = new Set();
+    const validRows = [];
+    for (const t of g.templates) {
+      if (!isObjectLike(t)) { problems.push(`game ${gid} template row must be an object`); continue; }
+      const sid = t.templateSourceId;
+      if (typeof sid !== 'string' || !sid.trim()) problems.push(`game ${gid} template row missing templateSourceId`);
+      else if (seenTemplates.has(sid)) problems.push(`game ${gid} duplicate templateSourceId ${sid}`);
+      else seenTemplates.add(sid);
+      let rowOk = true;
+      if (!CLASSIFICATIONS.includes(t.classification)) {
+        problems.push(`game ${gid} template ${sid} classification=${t.classification} (expected one of ${CLASSIFICATIONS.join(', ')})`);
+        rowOk = false;
+      }
+      if (!isObjectLike(t.slotCounts)) {
+        problems.push(`game ${gid} template ${sid} slotCounts must be an object`);
+        rowOk = false;
+      } else {
+        for (const k of SLOT_TYPES) {
+          if (!Number.isInteger(t.slotCounts[k]) || t.slotCounts[k] < 0) {
+            problems.push(`game ${gid} template ${sid} slotCounts.${k}=${t.slotCounts[k]} (expected non-negative integer)`);
+            rowOk = false;
+          }
+        }
+      }
+      if (!Number.isInteger(t.skeletonElementCount) || t.skeletonElementCount < 0) {
+        problems.push(`game ${gid} template ${sid} skeletonElementCount=${t.skeletonElementCount} (expected non-negative integer)`);
+        rowOk = false;
+      }
+      if (rowOk) { validRows.push(t); allRows.push(t); }
+    }
     const s = g.summary;
-    if (!isObjectLike(s)) { problems.push(`game ${g.gameId} missing summary`); continue; }
-    templateCount += s.templateCount;
-    for (const k of Object.keys(byClass)) byClass[k] += s.byClassification?.[k] ?? 0;
-    for (const k of SLOT_TYPES) slotTotals[k] += s.slotTotals?.[k] ?? 0;
-    skeletonNodeTotal += s.skeletonNodeTotal ?? 0;
-    cloneReadySkeletonNodes += s.cloneReadySkeletonNodes ?? 0;
-    const detailCount = Array.isArray(g.templates) ? g.templates.length : -1;
-    if (detailCount !== s.templateCount) problems.push(`game ${g.gameId} summary.templateCount=${s.templateCount} vs templates.length=${detailCount}`);
+    if (!isObjectLike(s)) { problems.push(`game ${gid} missing summary`); continue; }
+    const recomputed = summarizeTemplates(validRows);
+    compareRecomputed(problems, `game ${gid} summary.templateCount`, s.templateCount, recomputed.templateCount);
+    for (const k of CLASSIFICATIONS) {
+      compareRecomputed(problems, `game ${gid} summary.byClassification.${k}`, s.byClassification?.[k], recomputed.byClassification[k]);
+    }
+    for (const k of SLOT_TYPES) {
+      compareRecomputed(problems, `game ${gid} summary.slotTotals.${k}`, s.slotTotals?.[k], recomputed.slotTotals[k]);
+    }
+    compareRecomputed(problems, `game ${gid} summary.skeletonNodeTotal`, s.skeletonNodeTotal, recomputed.skeletonNodeTotal);
+    compareRecomputed(problems, `game ${gid} summary.cloneReadySkeletonNodes`, s.cloneReadySkeletonNodes, recomputed.cloneReadySkeletonNodes);
+    if (s.cloneReadyShare !== undefined) {
+      compareRecomputed(problems, `game ${gid} summary.cloneReadyShare`, s.cloneReadyShare, recomputed.cloneReadyShare);
+    }
   }
-  if (totals.templateCount !== templateCount) problems.push(`totals.templateCount=${totals.templateCount} vs sum=${templateCount}`);
-  for (const k of Object.keys(byClass)) {
-    if (totals.byClassification?.[k] !== byClass[k]) problems.push(`totals.byClassification.${k}=${totals.byClassification?.[k]} vs sum=${byClass[k]}`);
+  const totals = result.totals;
+  const recomputedTotals = summarizeTemplates(allRows);
+  compareRecomputed(problems, 'totals.templateCount', totals.templateCount, recomputedTotals.templateCount);
+  for (const k of CLASSIFICATIONS) {
+    compareRecomputed(problems, `totals.byClassification.${k}`, totals.byClassification?.[k], recomputedTotals.byClassification[k]);
   }
   for (const k of SLOT_TYPES) {
-    if (totals.slotTotals?.[k] !== slotTotals[k]) problems.push(`totals.slotTotals.${k}=${totals.slotTotals?.[k]} vs sum=${slotTotals[k]}`);
+    compareRecomputed(problems, `totals.slotTotals.${k}`, totals.slotTotals?.[k], recomputedTotals.slotTotals[k]);
   }
-  if (totals.skeletonNodeTotal !== skeletonNodeTotal) problems.push(`totals.skeletonNodeTotal=${totals.skeletonNodeTotal} vs sum=${skeletonNodeTotal}`);
-  if (totals.cloneReadySkeletonNodes !== cloneReadySkeletonNodes) problems.push(`totals.cloneReadySkeletonNodes=${totals.cloneReadySkeletonNodes} vs sum=${cloneReadySkeletonNodes}`);
+  compareRecomputed(problems, 'totals.skeletonNodeTotal', totals.skeletonNodeTotal, recomputedTotals.skeletonNodeTotal);
+  compareRecomputed(problems, 'totals.cloneReadySkeletonNodes', totals.cloneReadySkeletonNodes, recomputedTotals.cloneReadySkeletonNodes);
+  if (totals.cloneReadyShare !== undefined) {
+    compareRecomputed(problems, 'totals.cloneReadyShare', totals.cloneReadyShare, recomputedTotals.cloneReadyShare);
+  }
   return problems;
 }
 

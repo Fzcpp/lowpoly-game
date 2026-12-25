@@ -326,6 +326,56 @@ test('M178: markdown rejects tampered or malformed results', () => {
   );
 });
 
+test('M178 R1: markdown rejects summary+totals tamper consistent with each other but not detail rows', () => {
+  const result = auditM0aReport(reportWith([['g', [tmpl('a.ts:1:1', {}), tmpl('a.ts:2:1', { TextSlot: 1 })]]]), {});
+  const tampered = JSON.parse(JSON.stringify(result));
+  // Reviewer P1 shape: summary and totals flipped together stay mutually
+  // consistent, but the detail rows still say CLONE_READY for a.ts:1:1.
+  tampered.games[0].summary.byClassification.CLONE_READY -= 1;
+  tampered.games[0].summary.byClassification.DYNAMIC_ONLY += 1;
+  tampered.totals.byClassification.CLONE_READY -= 1;
+  tampered.totals.byClassification.DYNAMIC_ONLY += 1;
+  assert.throws(() => renderMarkdownReport(tampered), /totals consistency/);
+  assert.throws(() => renderMarkdownReport(tampered), /byClassification/);
+});
+
+test('M178 R1: markdown rejects detail-row tamper and unknown classification', () => {
+  const result = auditM0aReport(reportWith([['g', [tmpl('a.ts:1:1', {})]]]), {});
+  // Reviewer P2 shape: only the detail row classification flips.
+  const rowFlip = JSON.parse(JSON.stringify(result));
+  rowFlip.games[0].templates[0].classification = 'DYNAMIC_ONLY';
+  assert.throws(() => renderMarkdownReport(rowFlip), /totals consistency/);
+  const bogusClass = JSON.parse(JSON.stringify(result));
+  bogusClass.games[0].templates[0].classification = 'BOGUS';
+  assert.throws(() => renderMarkdownReport(bogusClass), /classification/);
+  const slotTamper = JSON.parse(JSON.stringify(result));
+  slotTamper.games[0].templates[0].slotCounts.TextSlot = 5;
+  assert.throws(() => renderMarkdownReport(slotTamper), /totals consistency/);
+  const skeletonTamper = JSON.parse(JSON.stringify(result));
+  skeletonTamper.games[0].templates[0].skeletonElementCount = 99;
+  assert.throws(() => renderMarkdownReport(skeletonTamper), /totals consistency/);
+  const noCounts = JSON.parse(JSON.stringify(result));
+  delete noCounts.games[0].templates[0].slotCounts.ClassSlot;
+  assert.throws(() => renderMarkdownReport(noCounts), /slotCounts/);
+  const auditedTamper = JSON.parse(JSON.stringify(result));
+  auditedTamper.games[0].templatesAudited = 999;
+  assert.throws(() => renderMarkdownReport(auditedTamper), /templatesAudited/);
+  const shareTamper = JSON.parse(JSON.stringify(result));
+  shareTamper.games[0].summary.cloneReadyShare = 0.25;
+  assert.throws(() => renderMarkdownReport(shareTamper), /cloneReadyShare/);
+});
+
+test('M178 R1: markdown rejects forged snapshot commit', () => {
+  const result = auditM0aReport(reportWith([['g', [tmpl('a.ts:1:1', {})]]]), {});
+  // Reviewer P3 shape: bogus commit must not print into the snapshot column.
+  for (const bad of ['deadbeef', 'main', '', null, 42, '0123456789ABCDEF0123456789abcdef01234567']) {
+    const tampered = JSON.parse(JSON.stringify(result));
+    tampered.games[0].gitCommit = bad;
+    assert.throws(() => renderMarkdownReport(tampered), /gitCommit/);
+  }
+  assert.match(renderMarkdownReport(result), /0123456789abcdef/);
+});
+
 test('M178: CLI missing value throws honestly, flag-like value is kept', () => {
   assert.throws(() => parseAuditCliArgs(['--m0a']), /--m0a requires a value/);
   assert.throws(() => parseAuditCliArgs(['--games-root']), /--games-root requires a value/);
