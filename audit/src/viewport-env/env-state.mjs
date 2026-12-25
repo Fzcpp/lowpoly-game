@@ -328,7 +328,8 @@ class EnvState {
     const nextDpr = nextDprRaw !== undefined ? nextDprRaw : prevDpr;
 
     const prevRootPx = this.rootPx;
-    const nextRootPx = patch.rootPx !== undefined ? positive(patch.rootPx, 'rootPx') : prevRootPx;
+    const nextRootPxRaw = patch.rootPx !== undefined ? patch.rootPx : patch.rootFontPx;
+    const nextRootPx = nextRootPxRaw !== undefined ? positive(nextRootPxRaw, 'rootPx') : prevRootPx;
     const nextOrientationOverride = patch.orientation !== undefined
       ? normalizeOrientation(patch.orientation)
       : this._orientationOverride;

@@ -648,10 +648,13 @@ export class EnvDependencyRegistry {
               isAffected = false;
             }
           }
+          const savedViewportDeps = record.viewportDependencies;
+          const followsCb = record.cbFollowsViewport === true
+            || (savedViewportDeps && (savedViewportDeps.has('cbW') || savedViewportDeps.has('cbH')));
           record.dependsOnViewport = isAffected;
           record.dependsOnRootPx = isAffected && (entry.envMask & ENV_ROOT_PX) !== 0;
-          record.cbFollowsViewport = false;
-          record.viewportDependencies = null;
+          record.cbFollowsViewport = followsCb ? true : false;
+          record.viewportDependencies = followsCb ? savedViewportDeps : null;
           void id;
         }
       }
