@@ -444,6 +444,83 @@ test('adversarial R2 P2: gate5 irVsOld impact follows actual aligned-arm evidenc
   assert.match(amItems[0].impact, /未测|无数据|缺失/, 'impact must honestly mark the aligned arm as unmeasured');
 });
 
+test('adversarial R3 P2: fieldless irVsOld evidence renders unmeasured, never undefined/null metrics', async () => {
+  const pgFile = (perDpr, summary) => JSON.stringify({ perDpr, summary, environment: {} });
+
+  // (a) Aligned arm present but empty: gate5 impact must say unmeasured, not undefined metrics.
+  const emptyAligned = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/pixel-gates/pixel-gates-results.json': pgFile({}, {
+      dpr2: {
+        'irOriginal.irVsOld': { pass: false, deltaGt4: 9, maxDelta: 42, diffPixels: 10 },
+        'irAlignedTemplate.irVsOld': {},
+      },
+    }),
+  });
+  const eaItems = emptyAligned.res.results.gates.gate5.knownUnmet
+    .filter((item) => item.item.includes('irOriginal.irVsOld') && item.item.includes('dpr2'));
+  assert.equal(eaItems.length, 1);
+  assert.match(eaItems[0].impact, /dpr2 未测/, 'fieldless aligned arm must be marked unmeasured');
+  assert.equal(eaItems[0].impact.includes('undefined'), false, 'impact must not render undefined metrics');
+  const eaGate5Md = emptyAligned.md.slice(emptyAligned.md.indexOf('## 闸 5'), emptyAligned.md.indexOf('## 闸 6'));
+  assert.equal(eaGate5Md.includes('undefined'), false, 'MD gate5 table must not render undefined metrics');
+
+  // (b) Aligned arm with only pass=true (no numeric fields): still unmeasured, never a delta claim.
+  const passOnlyAligned = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/pixel-gates/pixel-gates-results.json': pgFile({}, {
+      dpr1: {
+        'irOriginal.irVsOld': { pass: false, deltaGt4: 9, maxDelta: 42, diffPixels: 10 },
+        'irAlignedTemplate.irVsOld': { pass: true },
+      },
+    }),
+  });
+  const poItems = passOnlyAligned.res.results.gates.gate5.knownUnmet
+    .filter((item) => item.item.includes('irOriginal.irVsOld') && item.item.includes('dpr1'));
+  assert.equal(poItems.length, 1);
+  assert.match(poItems[0].impact, /dpr1 未测/, 'pass-only aligned arm without delta fields must be unmeasured');
+  assert.equal(poItems[0].impact.includes('undefined'), false);
+  assert.equal(passOnlyAligned.md.includes('delta>4=undefined'), false);
+
+  // (c) Fieldless failing entry (pass=false only): actual normalizes missing metrics to null, MD never shows undefined.
+  const fieldlessFailing = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/pixel-gates/pixel-gates-results.json': pgFile({}, {
+      dpr1: { 'irOriginal.irVsOld': { pass: false } },
+    }),
+  });
+  const ffItems = fieldlessFailing.res.results.gates.gate5.knownUnmet
+    .filter((item) => item.item.includes('irOriginal.irVsOld'));
+  assert.equal(ffItems.length, 1);
+  assert.equal(ffItems[0].actual.deltaGt4, null, 'missing deltaGt4 must normalize to null, not undefined');
+  assert.equal(ffItems[0].actual.maxDelta, null);
+  const ffGate5Md = fieldlessFailing.md.slice(fieldlessFailing.md.indexOf('## 闸 5'), fieldlessFailing.md.indexOf('## 闸 6'));
+  assert.equal(ffGate5Md.includes('undefined'), false, 'MD gate5 table must not render undefined for a fieldless entry');
+
+  // (d) 4.1 narrative/table: fieldless aligned row renders unmeasured/dash, never undefined or null metrics.
+  const fieldless41 = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/pixel-gates/pixel-gates-results.json': pgFile({
+      dpr1: { dpr: 1, comparisons: { 'irOriginal.irVsOld': { 'delta>4': 5, maxDelta: 9, diffPixels: 2, pass: false } }, arms: {} },
+      dpr2: { dpr: 2, comparisons: { 'irAlignedTemplate.irVsOld': {} }, arms: {} },
+    }, {}),
+  });
+  const sec41 = fieldless41.md.slice(fieldless41.md.indexOf('### 4.1'), fieldless41.md.indexOf('### 4.2'));
+  assert.equal(sec41.includes('undefined'), false, 'MD 4.1 must not render undefined metrics');
+  assert.equal(sec41.includes('null'), false, 'MD 4.1 must not render raw null metrics');
+  assert.match(sec41, /irAlignedTemplate[\s\S]*未测/, '4.1 aligned narrative must mark the fieldless arm unmeasured');
+
+  // (e) Measured delta but missing maxDelta must not claim the maxDelta<=2 check passes via null coercion.
+  const missingMaxDelta = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/pixel-gates/pixel-gates-results.json': pgFile({
+      dpr1: { dpr: 1, comparisons: { 'irOriginal.irVsOld': { 'delta>4': 0, diffPixels: 0, pass: true } }, arms: {} },
+    }, { dpr1: { 'irOriginal.irVsOld': { deltaGt4: 0, pass: true } } }),
+  });
+  assert.equal(missingMaxDelta.res.results.gates.gate4.pixelGates.checks.irVsOldMaxDeltaAllLe2, false,
+    'missing maxDelta must not pass the <=2 check through null coercion');
+});
+
 test('adversarial R1 P2-4: malformed null nodes/keys never become fake string ids', () => {
   const boxes = extractOwnBoxesMap({
     boxesSoA: { nodeKeys: [null, 'k2'], x: [1, 2], y: [3, 4], w: [5, 6], h: [7, 8] },

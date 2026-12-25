@@ -14,6 +14,12 @@ function toLf(text) {
   return String(text).replace(/\r\n?/g, '\n');
 }
 
+function isMeasuredIrEntry(entry) {
+  return Boolean(entry) && typeof entry.deltaGt4 === 'number' && Number.isFinite(entry.deltaGt4)
+    && typeof entry.maxDelta === 'number' && Number.isFinite(entry.maxDelta)
+    && typeof entry.pass === 'boolean';
+}
+
 function readJsonSafe(absPath) {
   if (!fs.existsSync(absPath)) return { present: false, pathLabel: null, data: null };
   try {
@@ -398,10 +404,10 @@ function collectGate4(auditDir) {
               diffPixels: irVsOld.diffPixels ?? sumIo?.diffPixels ?? null,
               pass: irVsOld.pass ?? sumIo?.pass ?? null,
             } : (sumIo ? {
-              deltaGt4: sumIo.deltaGt4,
-              maxDelta: sumIo.maxDelta,
-              diffPixels: sumIo.diffPixels,
-              pass: sumIo.pass,
+              deltaGt4: sumIo.deltaGt4 ?? null,
+              maxDelta: sumIo.maxDelta ?? null,
+              diffPixels: sumIo.diffPixels ?? null,
+              pass: sumIo.pass ?? null,
             } : null),
             drawCalls: dprData.arms && dprData.arms[arm] && dprData.arms[arm].glCounts
               ? dprData.arms[arm].glCounts.drawCallsTotal
@@ -411,8 +417,8 @@ function collectGate4(auditDir) {
       }
     }
     const irRows = rows.filter((r) => r.irVsOld);
-    const allIrDeltaGt4Zero = irRows.length > 0 && irRows.every((r) => r.irVsOld.deltaGt4 === 0);
-    const allIrMaxDeltaLe2 = irRows.length > 0 && irRows.every((r) => r.irVsOld.maxDelta <= 2);
+    const allIrDeltaGt4Zero = irRows.length > 0 && irRows.every((r) => isMeasuredIrEntry(r.irVsOld) && r.irVsOld.deltaGt4 === 0);
+    const allIrMaxDeltaLe2 = irRows.length > 0 && irRows.every((r) => isMeasuredIrEntry(r.irVsOld) && r.irVsOld.maxDelta <= 2);
     const chromeRows = rows.filter((r) => r.vsChrome && r.arm !== 'oldPipeline');
     const allChromePaintBlobPass = chromeRows.length > 0 && chromeRows.every((r) => r.vsChrome.pass === true && r.vsChrome.paint <= 0.005 && r.vsChrome.blob <= 16);
     pixelGates = {
@@ -601,6 +607,7 @@ function collectGate5(auditDir, gate2, gate3) {
       const bucket = pgForGate5.data.summary[key];
       const aligned = bucket ? bucket['irAlignedTemplate.irVsOld'] : null;
       if (!aligned) return key + ' 未测（证据无 irAlignedTemplate.irVsOld）';
+      if (!isMeasuredIrEntry(aligned)) return key + ' 未测（irAlignedTemplate.irVsOld 字段缺失）';
       return key + ' delta>4=' + aligned.deltaGt4 + ' / maxDelta=' + aligned.maxDelta + ' / pass=' + aligned.pass;
     });
     const alignedImpact = alignedImpactParts.length > 0 ? alignedImpactParts.join('；') : '无数据';
@@ -612,7 +619,7 @@ function collectGate5(auditDir, gate2, gate3) {
           knownUnmet.push({
             item: 'pixel-gates ' + dprKey + ' ' + arm + '.irVsOld 未通过内部停稳门（delta>4 / maxDelta 超标）',
             evidenceFile: 'reports/pixel-gates/pixel-gates-results.json',
-            actual: { dpr: dprKey, arm, deltaGt4: entry.deltaGt4, maxDelta: entry.maxDelta, diffPixels: entry.diffPixels, pass: entry.pass },
+            actual: { dpr: dprKey, arm, deltaGt4: entry.deltaGt4 ?? null, maxDelta: entry.maxDelta ?? null, diffPixels: entry.diffPixels ?? null, pass: entry.pass },
             impact: '存在未过内部停稳门的对比臂；对齐模板臂 irAlignedTemplate 实测：' + alignedImpact,
           });
         }
@@ -893,30 +900,36 @@ function renderMarkdownReport(results) {
     push('| DPR | 对比臂 | vsChrome paint | vsChrome blob | vsChrome maxBoxDelta | vsChrome 是否过门 | irVsOld delta>4 | irVsOld maxDelta | irVsOld diffPixels | draw calls |');
     push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const r of pg.rows) {
-      push(`| ${r.dpr} | ${r.arm} | ${r.vsChrome ? r.vsChrome.paint : '—'} | ${r.vsChrome ? r.vsChrome.blob : '—'} | ${r.vsChrome && r.vsChrome.maxBoxDelta !== null ? r.vsChrome.maxBoxDelta : '—'} | ${r.vsChrome ? r.vsChrome.pass : '—'} | **${r.irVsOld ? r.irVsOld.deltaGt4 : '—'}** | ${r.irVsOld ? r.irVsOld.maxDelta : '—'} | ${r.irVsOld ? r.irVsOld.diffPixels : '—'} | ${r.drawCalls !== null ? r.drawCalls : '—'} |`);
+      push(`| ${r.dpr} | ${r.arm} | ${r.vsChrome ? (r.vsChrome.paint ?? '—') : '—'} | ${r.vsChrome ? (r.vsChrome.blob ?? '—') : '—'} | ${r.vsChrome && r.vsChrome.maxBoxDelta != null ? r.vsChrome.maxBoxDelta : '—'} | ${r.vsChrome ? (r.vsChrome.pass ?? '—') : '—'} | **${r.irVsOld ? (r.irVsOld.deltaGt4 ?? '—') : '—'}** | ${r.irVsOld ? (r.irVsOld.maxDelta ?? '—') : '—'} | ${r.irVsOld ? (r.irVsOld.diffPixels ?? '—') : '—'} | ${r.drawCalls != null ? r.drawCalls : '—'} |`);
     }
     push('');
     const irRows = pg.rows.filter((r) => r.irVsOld);
-    const irFailingRows = irRows.filter((r) => r.irVsOld.deltaGt4 !== 0 || r.irVsOld.maxDelta > 2 || r.irVsOld.pass === false);
+    const irFailingRows = irRows.filter((r) => r.irVsOld.pass === false || (isMeasuredIrEntry(r.irVsOld) && (r.irVsOld.deltaGt4 !== 0 || r.irVsOld.maxDelta > 2)));
     push('核对结论【代码实证】：');
     const chromeRows = pg.rows.filter((r) => r.vsChrome && r.arm !== 'oldPipeline');
-    const chromeDesc = chromeRows.map((r) => `DPR${r.dpr} ${r.arm}: paint=${r.vsChrome.paint}, blob=${r.vsChrome.blob}, maxBoxDelta=${r.vsChrome.maxBoxDelta}`).join('；');
+    const chromeDesc = chromeRows.map((r) => `DPR${r.dpr} ${r.arm}: paint=${r.vsChrome.paint ?? '—'}, blob=${r.vsChrome.blob ?? '—'}, maxBoxDelta=${r.vsChrome.maxBoxDelta ?? '—'}`).join('；');
     const chromeAllZero = chromeRows.length > 0 && chromeRows.every((r) => r.vsChrome.paint === 0 && r.vsChrome.blob === 0 && r.vsChrome.maxBoxDelta === 0);
     push(`- **vsChrome paint/blob**：全部门通过 = **${pg.checks.vsChromePaintAndBlobPass}**（${chromeDesc || '无 vsChrome 行'}；ink/inkMass 因纯矢量夹具无文本节点为 notApplicable；paint/blob/maxBoxDelta 全 0 = ${chromeAllZero}）。`);
     push(`- **irVsOld（内部增强门 delta>4=0 / maxDelta≤2）**：全部通过 = **${pg.checks.irVsOldDeltaGt4AllZero && pg.checks.irVsOldMaxDeltaAllLe2}**。分组实测：`);
     for (const arm of ['irOriginal', 'irAlignedTemplate']) {
       const armRows = irRows.filter((r) => r.arm === arm);
-      const desc = armRows.map((r) => `DPR${r.dpr}: delta>4=${r.irVsOld.deltaGt4}, maxDelta=${r.irVsOld.maxDelta}, pass=${r.irVsOld.pass}`).join('；');
-      const armAllPass = armRows.length > 0 && armRows.every((r) => r.irVsOld.deltaGt4 === 0 && r.irVsOld.maxDelta <= 2);
+      const desc = armRows.map((r) => isMeasuredIrEntry(r.irVsOld)
+        ? `DPR${r.dpr}: delta>4=${r.irVsOld.deltaGt4}, maxDelta=${r.irVsOld.maxDelta}, pass=${r.irVsOld.pass}`
+        : `DPR${r.dpr}: 未测（irVsOld 字段缺失）`).join('；');
+      const armAllPass = armRows.length > 0 && armRows.every((r) => isMeasuredIrEntry(r.irVsOld) && r.irVsOld.deltaGt4 === 0 && r.irVsOld.maxDelta <= 2);
       push(`  - **${arm}**：${desc}（全过=${armAllPass}）。`);
     }
     if (irFailingRows.length > 0) {
-      const failSummary = irFailingRows.map((r) => `DPR${r.dpr} 的 ${r.arm} 未过内部 irVsOld 门（delta>4=${r.irVsOld.deltaGt4}，maxDelta=${r.irVsOld.maxDelta}）`).join('；');
+      const failSummary = irFailingRows.map((r) => isMeasuredIrEntry(r.irVsOld)
+        ? `DPR${r.dpr} 的 ${r.arm} 未过内部 irVsOld 门（delta>4=${r.irVsOld.deltaGt4}，maxDelta=${r.irVsOld.maxDelta}）`
+        : `DPR${r.dpr} 的 ${r.arm} irVsOld 字段缺失（未测）`).join('；');
       const alignedRows = irRows.filter((r) => r.arm === 'irAlignedTemplate');
       const alignedPassDesc = alignedRows.length > 0
-        ? alignedRows.map((r) => `DPR${r.dpr}: delta>4=${r.irVsOld.deltaGt4}, maxDelta=${r.irVsOld.maxDelta}, pass=${r.irVsOld.pass}`).join('；')
+        ? alignedRows.map((r) => isMeasuredIrEntry(r.irVsOld)
+          ? `DPR${r.dpr}: delta>4=${r.irVsOld.deltaGt4}, maxDelta=${r.irVsOld.maxDelta}, pass=${r.irVsOld.pass}`
+          : `DPR${r.dpr}: 未测（irVsOld 字段缺失）`).join('；')
         : '无数据';
-      const alignedAllPass = alignedRows.length > 0 && alignedRows.every((r) => r.irVsOld.deltaGt4 === 0 && r.irVsOld.maxDelta <= 2);
+      const alignedAllPass = alignedRows.length > 0 && alignedRows.every((r) => isMeasuredIrEntry(r.irVsOld) && r.irVsOld.deltaGt4 === 0 && r.irVsOld.maxDelta <= 2);
       push(`- **未达标警示**：${failSummary}。对齐模板臂 \`irAlignedTemplate\` 实测为 ${alignedPassDesc}（全过=${alignedAllPass}）。本报告绝不把该残差写成全部通过。`);
     }
     push('- 口径区分：JSON 中的 `rawDiffGt4Pixels` 是未白化参考梯度的原始像素差，与官方白化参考梯度后的 `paint` 和内部 `delta>4` 口径不同，上表严格取官方 `paint`/`blob` 与 irVsOld `delta>4`。');
