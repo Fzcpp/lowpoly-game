@@ -66,6 +66,9 @@ export function toLk2FullPayload(treeKey, scenario, textBundleFallback) {
   let nextTextId = 2;
   const rawNodes = (scenario && scenario.nodes) || [];
   rawNodes.forEach((n, index) => {
+    if (!n || typeof n !== 'object') {
+      throw new TypeError(`toLk2FullPayload: nodes[${index}] must be an object`);
+    }
     const id = n.id !== undefined && n.id !== null ? n.id : index + 1;
     let parentId = null;
     if (n.parentId !== undefined && n.parentId !== null) parentId = n.parentId;
@@ -108,7 +111,9 @@ export function extractOwnBoxesMap(result) {
     const claimed = result.boxCount ?? soa.boxCount ?? soa.nodeKeys.length;
     const count = Number.isFinite(claimed) ? Math.max(0, Math.min(Math.trunc(claimed), available)) : available;
     for (let i = 0; i < count; i += 1) {
-      const rawKey = String(soa.nodeKeys[i]);
+      const keyValue = soa.nodeKeys[i];
+      if (keyValue === null || keyValue === undefined) continue;
+      const rawKey = String(keyValue);
       const id = rawKey.startsWith('k') && /^\d+$/.test(rawKey.slice(1)) ? Number(rawKey.slice(1)) : rawKey;
       map.set(id, [Number(soa.x[i]), Number(soa.y[i]), Number(soa.w[i]), Number(soa.h[i])]);
     }
@@ -146,15 +151,20 @@ export function extractBaselineBoxesMap(lk2Session, fullSummary) {
 }
 
 export function maxRectDiff(mapA, mapB) {
+  if (!(mapA instanceof Map)) {
+    throw new TypeError('maxRectDiff: mapA must be a Map');
+  }
+  if (!(mapB instanceof Map)) {
+    throw new TypeError('maxRectDiff: mapB must be a Map');
+  }
   let maxErr = 0;
   let missingId = null;
-  const entriesA = mapA instanceof Map ? mapA.entries() : [];
-  const isMapLikeB = mapB && typeof mapB.get === 'function';
-  const bSize = mapB && typeof mapB.size === 'number' ? mapB.size : null;
+  const entriesA = mapA.entries();
+  const bSize = mapB.size;
   let iterated = 0;
   for (const [id, rectA] of entriesA) {
     iterated += 1;
-    const rectB = isMapLikeB ? mapB.get(id) : undefined;
+    const rectB = mapB.get(id);
     if (!rectB) {
       missingId = id;
       return { maxErr: Infinity, missingId };
@@ -169,10 +179,10 @@ export function maxRectDiff(mapA, mapB) {
       if (err > maxErr) maxErr = err;
     }
   }
-  if (bSize !== null && bSize > iterated) {
+  if (bSize > iterated) {
     return { maxErr: Infinity, missingId: null, extraIds: bSize - iterated };
   }
-  if (iterated === 0 && bSize !== null && bSize > 0) {
+  if (iterated === 0 && bSize > 0) {
     return { maxErr: Infinity, missingId: null, extraIds: bSize };
   }
   return { maxErr, missingId };

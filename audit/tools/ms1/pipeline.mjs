@@ -964,9 +964,9 @@ export async function createMs1Pipeline(options = {}) {
     if (Array.isArray(options2.cards)) {
       for (let i = 0; i < options2.cards.length && i < base.length; i += 1) Object.assign(base[i], options2.cards[i]);
     }
-    if (options2.selectedIndex !== undefined && options2.selectedIndex !== null && options2.selectedIndex >= 0) {
+    if (options2.selectedIndex !== undefined && options2.selectedIndex !== null) {
       const idx = options2.selectedIndex;
-      if (!Number.isInteger(idx) || idx >= base.length) {
+      if (!Number.isInteger(idx) || idx < 0 || idx >= base.length) {
         throw new RangeError(`buildHandHtml: selectedIndex ${idx} out of range (0..${base.length - 1})`);
       }
       base[idx].selected = true;

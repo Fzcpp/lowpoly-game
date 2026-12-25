@@ -83,8 +83,8 @@ function collectGate1(auditDir) {
   const srcFiles = walkFiles(srcDir, (f) => f.endsWith('.mjs') || f.endsWith('.js')).sort();
   const nodeImportMatches = [];
   const nodeImportSpecifiers = new Set();
-  const importRe = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"])(node:[^'"]+)\1/g;
-  const requireRe = /\brequire\s*\(\s*(['"])(node:[^'"]+)\1\s*\)/g;
+  const importRe = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"`])((?:node:)[^'"`]*)\1/g;
+  const requireRe = /\brequire\s*\(\s*(['"`])((?:node:)[^'"`]*)\1\s*\)/g;
 
   for (const file of srcFiles) {
     const raw = fs.readFileSync(file, 'utf8');
@@ -889,7 +889,10 @@ function renderMarkdownReport(results) {
     const irRows = pg.rows.filter((r) => r.irVsOld);
     const irFailingRows = irRows.filter((r) => r.irVsOld.deltaGt4 !== 0 || r.irVsOld.maxDelta > 2 || r.irVsOld.pass === false);
     push('核对结论【代码实证】：');
-    push(`- **vsChrome paint/blob**：全部门通过 = **${pg.checks.vsChromePaintAndBlobPass}**（DPR1/DPR2 各臂 paint=0、blob=0、maxBoxDelta=0；ink/inkMass 因纯矢量夹具无文本节点为 notApplicable）。`);
+    const chromeRows = pg.rows.filter((r) => r.vsChrome && r.arm !== 'oldPipeline');
+    const chromeDesc = chromeRows.map((r) => `DPR${r.dpr} ${r.arm}: paint=${r.vsChrome.paint}, blob=${r.vsChrome.blob}, maxBoxDelta=${r.vsChrome.maxBoxDelta}`).join('；');
+    const chromeAllZero = chromeRows.length > 0 && chromeRows.every((r) => r.vsChrome.paint === 0 && r.vsChrome.blob === 0 && r.vsChrome.maxBoxDelta === 0);
+    push(`- **vsChrome paint/blob**：全部门通过 = **${pg.checks.vsChromePaintAndBlobPass}**（${chromeDesc || '无 vsChrome 行'}；ink/inkMass 因纯矢量夹具无文本节点为 notApplicable；paint/blob/maxBoxDelta 全 0 = ${chromeAllZero}）。`);
     push(`- **irVsOld（内部增强门 delta>4=0 / maxDelta≤2）**：全部通过 = **${pg.checks.irVsOldDeltaGt4AllZero && pg.checks.irVsOldMaxDeltaAllLe2}**。分组实测：`);
     for (const arm of ['irOriginal', 'irAlignedTemplate']) {
       const armRows = irRows.filter((r) => r.arm === arm);
@@ -899,7 +902,12 @@ function renderMarkdownReport(results) {
     }
     if (irFailingRows.length > 0) {
       const failSummary = irFailingRows.map((r) => `DPR${r.dpr} 的 ${r.arm} 未过内部 irVsOld 门（delta>4=${r.irVsOld.deltaGt4}，maxDelta=${r.irVsOld.maxDelta}）`).join('；');
-      push(`- **未达标警示**：${failSummary}。对齐模板臂 \`irAlignedTemplate\` 在 DPR1/DPR2 均 \`delta>4=0\`、\`maxDelta=0\`，但未对齐的原版模板臂 \`irOriginal\` 在 DPR=2 下 \`irVsOld\` **未达标**（delta>4=${irFailingRows[0].irVsOld.deltaGt4}）。本报告绝不把该残差写成全部通过。`);
+      const alignedRows = irRows.filter((r) => r.arm === 'irAlignedTemplate');
+      const alignedPassDesc = alignedRows.length > 0
+        ? alignedRows.map((r) => `DPR${r.dpr}: delta>4=${r.irVsOld.deltaGt4}, maxDelta=${r.irVsOld.maxDelta}, pass=${r.irVsOld.pass}`).join('；')
+        : '无数据';
+      const alignedAllPass = alignedRows.length > 0 && alignedRows.every((r) => r.irVsOld.deltaGt4 === 0 && r.irVsOld.maxDelta <= 2);
+      push(`- **未达标警示**：${failSummary}。对齐模板臂 \`irAlignedTemplate\` 实测为 ${alignedPassDesc}（全过=${alignedAllPass}）。本报告绝不把该残差写成全部通过。`);
     }
     push('- 口径区分：JSON 中的 `rawDiffGt4Pixels` 是未白化参考梯度的原始像素差，与官方白化参考梯度后的 `paint` 和内部 `delta>4` 口径不同，上表严格取官方 `paint`/`blob` 与 irVsOld `delta>4`。');
   }
@@ -910,6 +918,10 @@ function renderMarkdownReport(results) {
   push('');
   if (dv.status === 'missing') {
     push(`- **missing**（未找到 \`${dv.file}\`）。`);
+  } else if (dv.status === 'unreadable') {
+    push(`- **unreadable**（\`${dv.file}\` 解析失败：${dv.parseError || 'unknown'}）。`);
+  } else if (dv.status === 'empty') {
+    push(`- **empty**（\`${dv.file}\` 可解析但无可用用例，不能计作已收集证据）。`);
   } else {
     push(`| 指标 | 实测值（来自 \`${dv.file}\`） |`);
     push('| --- | --- |');
@@ -927,6 +939,10 @@ function renderMarkdownReport(results) {
   push('');
   if (gs.status === 'missing') {
     push(`- **missing**（未找到 \`${gs.file}\`）。`);
+  } else if (gs.status === 'unreadable') {
+    push(`- **unreadable**（\`${gs.file}\` 解析失败：${gs.parseError || 'unknown'}）。`);
+  } else if (gs.status === 'empty') {
+    push(`- **empty**（\`${gs.file}\` 可解析但无可用正例/CLI 检查，不能计作已收集证据）。`);
   } else {
     push(`- overallPass=**${gs.overallPass}**；正例通过 **${gs.positivePass}/${gs.positiveTotal}**；负例被正确拒绝 **${gs.negativeRejectedCount}/${gs.negativeTotal}**（negativeAllRejected=${gs.negativeAllRejected}）；CLI 检查共 ${gs.cliChecksTotal} 项（正例 exit=0 有 ${gs.cliPositiveExit0Count} 项，负例 exit≠0 拒绝有 ${gs.cliNegativeExitNonZeroCount} 项）。（来源 \`${gs.file}\`）`);
   }

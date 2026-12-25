@@ -297,3 +297,113 @@ test('adversarial: audit JSON/MD never embed absolute machine paths', async () =
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('adversarial R1 P1-1: gate1 catches backtick template dynamic imports and require', async () => {
+  const escaped = await auditFixture({
+    'src/bad.mjs': [
+      'export async function dyn() { return import(`node:fs`); }',
+      'const r = require(`node:os`);',
+      'export const viaRequire = r;',
+      'export async function dyn2(name) { return import(`node:${name}`); }',
+      '',
+    ].join('\n'),
+  });
+  const g1 = escaped.res.results.gates.gate1;
+  assert.equal(g1.status, 'fail', 'backtick node: imports must not vacuously pass gate1');
+  assert.equal(g1.runtimeSrcNodeImportCount, 3);
+  assert.ok(g1.runtimeSrcNodeImportSpecifiers.includes('node:fs'));
+  assert.ok(g1.runtimeSrcNodeImportSpecifiers.includes('node:os'));
+  assert.ok(g1.runtimeSrcNodeImportSpecifiers.some((s) => s.startsWith('node:')), 'interpolated template specifier must be captured');
+
+  const cleanBacktick = await auditFixture({
+    'src/ok.mjs': 'export async function ok() { return import(`./local.mjs`); }\n',
+  });
+  assert.equal(cleanBacktick.res.results.gates.gate1.status, 'pass', 'backtick non-node import must not be flagged');
+  assert.equal(cleanBacktick.res.results.gates.gate1.runtimeSrcNodeImportCount, 0);
+});
+
+test('adversarial R1 P1-2: gate4 MD renders unreadable/empty honestly for divergences and golden-selftest', async () => {
+  const broken = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/divergences/results.json': '{broken divergences',
+    'reports/golden-selftest/remote-results.json': '{broken golden',
+  });
+  assert.equal(broken.res.results.gates.gate4.divergences.status, 'unreadable');
+  assert.equal(broken.res.results.gates.gate4.goldenSelftest.status, 'unreadable');
+  const sec42 = broken.md.slice(broken.md.indexOf('### 4.2'), broken.md.indexOf('### 4.3'));
+  const sec43 = broken.md.slice(broken.md.indexOf('### 4.3'), broken.md.indexOf('### 4.4'));
+  assert.match(sec42, /\*\*unreadable\*\*/);
+  assert.match(sec43, /\*\*unreadable\*\*/);
+  assert.equal(sec42.includes('undefined'), false, 'MD 4.2 must not render undefined metrics for unreadable evidence');
+  assert.equal(sec43.includes('undefined'), false, 'MD 4.3 must not render undefined metrics for unreadable evidence');
+
+  const empties = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/divergences/results.json': '{}',
+    'reports/golden-selftest/remote-results.json': '{}',
+  });
+  assert.equal(empties.res.results.gates.gate4.divergences.status, 'empty');
+  assert.equal(empties.res.results.gates.gate4.goldenSelftest.status, 'empty');
+  const e42 = empties.md.slice(empties.md.indexOf('### 4.2'), empties.md.indexOf('### 4.3'));
+  const e43 = empties.md.slice(empties.md.indexOf('### 4.3'), empties.md.indexOf('### 4.4'));
+  assert.match(e42, /\*\*empty\*\*/);
+  assert.match(e43, /\*\*empty\*\*/);
+  assert.equal(e42.includes('undefined'), false);
+  assert.equal(e43.includes('undefined'), false);
+  assert.equal(e42.includes('0 / 0'), false, 'empty evidence must not masquerade as measured 0/0 metrics');
+});
+
+test('adversarial R1 P2-1: gate4 MD 4.1 narrative follows the actual rows, not hardcoded DPR claims', async () => {
+  const failing = await auditFixture({
+    'src/keep.mjs': 'export const keep = 1;\n',
+    'reports/pixel-gates/pixel-gates-results.json': JSON.stringify({
+      perDpr: {
+        dpr1: {
+          dpr: 1,
+          comparisons: {
+            'irOriginal.vsChrome': { paint: 0, blob: 0, pass: true },
+            'irOriginal.irVsOld': { 'delta>4': 24331, maxDelta: 215, diffPixels: 999, pass: false },
+          },
+          arms: {},
+        },
+      },
+      summary: { dpr1: { 'irOriginal.vsChrome': { pass: true }, 'irOriginal.irVsOld': { pass: false } } },
+      environment: {},
+    }),
+  });
+  assert.equal(failing.res.results.gates.gate4.pixelGates.status, 'collected');
+  assert.equal(failing.md.includes('DPR1/DPR2 各臂 paint=0'), false, 'narrative must not claim unmeasured DPR2 data');
+  assert.match(failing.md, /24331/, 'actual failing delta must be named in the narrative');
+  assert.equal(failing.md.includes('在 DPR1/DPR2 均'), false, 'warning tail must not assert hardcoded per-arm DPR outcomes');
+});
+
+test('adversarial R1 P2-2: maxRectDiff throws TypeError for non-Map inputs', () => {
+  assert.throws(() => maxRectDiff({ 1: [0, 0, 1, 1] }, new Map()), { name: 'TypeError', message: /must be a Map/ });
+  assert.throws(() => maxRectDiff(new Map([[1, [0, 0, 1, 1]]]), null), { name: 'TypeError', message: /must be a Map/ });
+  assert.throws(() => maxRectDiff(null, new Map()), { name: 'TypeError', message: /must be a Map/ });
+  assert.throws(() => maxRectDiff([[1, [0, 0, 1, 1]]], new Map()), { name: 'TypeError', message: /must be a Map/ });
+});
+
+test('adversarial R1 P2-3: buildHandHtml rejects negative/NaN selectedIndex instead of ignoring it', async () => {
+  const pipeline = await createMs1Pipeline({ useRealWasm: false });
+  assert.throws(() => pipeline.buildHandHtml({ selectedIndex: -1 }), /selectedIndex/);
+  assert.throws(() => pipeline.buildHandHtml({ selectedIndex: NaN }), /selectedIndex/);
+  assert.throws(() => pipeline.buildHandHtml({ selectedIndex: '1' }), /selectedIndex/);
+  assert.match(pipeline.buildHandHtml({ selectedIndex: 0 }), /is-selected/);
+  assert.doesNotThrow(() => pipeline.buildHandHtml({}));
+});
+
+test('adversarial R1 P2-4: malformed null nodes/keys never become fake string ids', () => {
+  const boxes = extractOwnBoxesMap({
+    boxesSoA: { nodeKeys: [null, 'k2'], x: [1, 2], y: [3, 4], w: [5, 6], h: [7, 8] },
+  });
+  assert.equal(boxes.has('null'), false, 'null nodeKey must not become a string "null" box id');
+  assert.equal(boxes.has(null), false);
+  assert.equal(boxes.size, 1, 'only the usable keyed box remains');
+  assert.deepEqual(boxes.get(2), [2, 4, 6, 8]);
+
+  assert.throws(
+    () => toLk2FullPayload('adv-null', { viewport: { width: 1, height: 1, dpr: 1 }, nodes: [null] }),
+    { name: 'TypeError', message: /nodes\[0\] must be an object/ },
+  );
+});
