@@ -16,6 +16,8 @@ import {
   RFA1_HEADER_BYTES,
   RFA1_FLAG_KERN,
   encodeRfa1,
+  fnv1a32Bytes,
+  createCmapGlyphMapper,
 } from '../../tools/rust-font-baker/rfa1-encoder.mjs';
 import {
   decodeRfa1,
@@ -33,6 +35,8 @@ import {
   parseRfa1CliArgs,
   parseCodePointsSpec,
   selectKernPool,
+  normalizeCodePointSet,
+  writeRfa1Artifacts,
   runRfa1Cli,
   DEFAULT_WASM_PATH,
 } from '../../tools/rust-font-baker/bake-rfa1.mjs';
@@ -906,4 +910,106 @@ test('P2-2 regression: non-integer fontSizePx lineGapPx matches exact Rust f32 s
     assertF32Exact(table.descentPx, smeta.descenderPx, `descentPx at ${fontSizePx}px`);
     assertF32Exact(table.normalLineHeightPx, smeta.lineHeightPx, `normalLineHeightPx at ${fontSizePx}px`);
   }
+});
+
+test('M179 adversarial: binding provenance cannot be forged; numeric aliases and corrupt cmap fail honestly', async () => {
+  const ttf = buildMinimalTtf({ includeKern: true, includeGpos: true });
+  // Numeric inputs must be real finite numbers: null/''/true/'12.5' never silently become 0/1 advances.
+  for (const bad of [null, '', true, '12.5', undefined]) {
+    assert.throws(() => encodeRfa1({ codePoints: [65], advances: [bad] }), TypeError, `advance ${String(bad)}`);
+  }
+  assert.throws(() => encodeRfa1({ codePoints: [65], advances: [1], fontSha256: 'aa'.repeat(32), fontSha256Lo: 0x1234 }), RangeError);
+  assert.equal(decodeRfa1(encodeRfa1({ codePoints: [65], advances: [1], fontSha256: 'aabbccdd' + '00'.repeat(28), fontSha256Lo: 0xaabbccdd })).fontSha256Lo, 0xaabbccdd);
+
+  // Truncated TTC redirect must not throw a bare DataView RangeError; corrupting segCountX2 must not invent a mapping.
+  const truncatedTtc = new Uint8Array(12);
+  truncatedTtc.set([0x74, 0x74, 0x63, 0x66]);
+  new DataView(truncatedTtc.buffer).setUint32(8, 2, false);
+  assert.equal(createCmapGlyphMapper(truncatedTtc, 0)(65), false);
+  const corrupt = new Uint8Array(ttf);
+  const cdv = new DataView(corrupt.buffer);
+  const numTables = cdv.getUint16(4, false);
+  let cmapOff = -1;
+  for (let i = 0; i < numTables; i += 1) {
+    const rec = 12 + i * 16;
+    if (String.fromCharCode(corrupt[rec], corrupt[rec + 1], corrupt[rec + 2], corrupt[rec + 3]) === 'cmap') cmapOff = cdv.getUint32(rec + 8, false);
+  }
+  const sub = cmapOff + cdv.getUint32(cmapOff + 4 + 4, false);
+  cdv.setUint16(sub + 6, 0xfffe, false);
+  assert.equal(createCmapGlyphMapper(corrupt, 0)(65), false);
+
+  // Forged provenance is rejected: the header is only as honest as the bake inputs.
+  const realHash = fnv1a32Bytes(ttf);
+  const fakeForge = {
+    openFont: () => ({ fontHash: 0xdeadbeef, unitsPerEm: 1000, ascenderPx: 12.8, descenderPx: -3.2, lineHeightPx: 16 }),
+    getAdvances: (cps) => new Float32Array(cps.length).fill(9),
+    getKerning: () => 0,
+    exports: { fs_advance_of: () => 8 },
+  };
+  await assert.rejects(bakeRustFontAdvanceTable({ fontBytes: ttf, codePoints: [65], shaper: fakeForge }), /fontHash mismatch/);
+  await assert.rejects(
+    bakeRustFontAdvanceTable({ wasmBytes: WASM_BYTES, fontBytes: ttf, codePoints: [65], fontSha256: '00'.repeat(32) }),
+    /fontSha256 mismatch/,
+  );
+  const fakeShort = {
+    openFont: () => ({ fontHash: realHash, unitsPerEm: 1000, ascenderPx: 12.8, descenderPx: -3.2, lineHeightPx: 16 }),
+    getAdvances: (cps) => new Float32Array(Math.max(0, cps.length - 1)).fill(9),
+    getKerning: () => 0,
+    exports: { fs_advance_of: () => 8 },
+  };
+  await assert.rejects(bakeRustFontAdvanceTable({ fontBytes: ttf, codePoints: [65, 86], shaper: fakeShort }), /getAdvances returned/);
+
+  // fillAdvances: fallback without a value throws before any write; undersized array out never partially fills.
+  const baked = await bakeRustFontAdvanceTable({ wasmBytes: WASM_BYTES, fontBytes: ttf, codePoints: [65, 86], kernScope: 'all' });
+  const table = decodeRfa1(baked.bytes);
+  const sentinel = new Float32Array(3).fill(-777);
+  assert.throws(() => fillAdvances('A\u4e2dV', table, sentinel, { onMissing: 'fallback' }), RangeError);
+  assert.deepEqual(Array.from(sentinel), [-777, -777, -777]);
+  const undersized = new Float32Array(1).fill(-777);
+  assert.throws(() => fillAdvances([65, 86], table, undersized), RangeError);
+  assert.equal(undersized[0], -777);
+  const aliasTable = {
+    codePointU32: table.codePointU32,
+    advanceData: table.advanceData,
+    kernLeftU32: table.kernLeftU32,
+    kernRightU32: table.kernRightU32,
+    kernF32: table.kernF32,
+    letterSpacingPx: 0,
+    hasKerning: table.hasKerning,
+    kernCount: table.kernCount,
+    glyph0AdvancePx: table.glyph0AdvancePx,
+  };
+  const aliasOut = new Float32Array(1);
+  assert.equal(fillAdvances('A', aliasTable, aliasOut), 1);
+  assertF32Exact(aliasOut[0], lookupAdvance(table, 65), 'advanceData-alias table fills');
+});
+
+test('M179 adversarial: output paths cannot escape --out and on-disk meta matches the returned meta', async () => {
+  const ttf = buildMinimalTtf({ includeKern: true, includeGpos: true });
+  await withTempDir(async (tmpDir) => {
+    const outDir = path.join(tmpDir, 'out');
+    const baked = await bakeRustFontAdvanceTable({ wasmBytes: WASM_BYTES, fontBytes: ttf, codePoints: [65] });
+    assert.throws(() => writeRfa1Artifacts(outDir, baked, { basename: '../evil.rfa1' }), RangeError);
+    assert.throws(() => writeRfa1Artifacts(outDir, baked, { metaFileName: '../evil-meta.json' }), RangeError);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'evil.rfa1')), false);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'evil-meta.json')), false);
+
+    const fontPath = path.join(tmpDir, 'fixture.ttf');
+    fs.writeFileSync(fontPath, ttf);
+    const res = await runRfa1Cli(['--font', fontPath, '--out', outDir, '--codepoints', 'A,B']);
+    const onDisk = JSON.parse(fs.readFileSync(res.metaPath, 'utf8'));
+    assert.equal(onDisk.fontFile, 'fixture.ttf');
+    assert.equal(onDisk.outputFile, res.meta.outputFile);
+    assert.equal(onDisk.fontFile, res.meta.fontFile);
+  });
+});
+
+test('M179 adversarial: spaced code-point ranges parse and appendToDefaultAscii is reachable', () => {
+  assert.deepEqual(parseCodePointsSpec('0x20 .. 0x22'), [0x20, 0x21, 0x22]);
+  assert.deepEqual(parseCodePointsSpec('0x20 ..0x22, 65'), [0x20, 0x21, 0x22, 65]);
+  assert.deepEqual(parseCodePointsSpec('0x20..0x22, 65'), [0x20, 0x21, 0x22, 65]);
+  assert.throws(() => parseCodePointsSpec('..'), RangeError);
+  assert.throws(() => parseCodePointsSpec('0x20 ..'), RangeError);
+  const appended = normalizeCodePointSet({ codePoints: [0x4e2d], appendToDefaultAscii: true });
+  assert.ok(appended.includes(65) && appended.includes(0x4e2d) && appended.length > 1);
 });

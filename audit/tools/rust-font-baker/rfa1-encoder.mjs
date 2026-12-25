@@ -35,9 +35,10 @@ function assertCodePoint(value, label) {
 }
 
 function finiteF32(value, label) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) throw new TypeError(`${label} must be a finite number, got ${value}`);
-  const f = Math.fround(n);
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new TypeError(`${label} must be a finite number, got ${value}`);
+  }
+  const f = Math.fround(value);
   return f === 0 ? 0 : f;
 }
 
@@ -149,7 +150,15 @@ export function encodeRfa1(input = {}) {
   const letterSpacingPx = finiteF32(input.letterSpacingPx !== undefined ? input.letterSpacingPx : (input.letterSpacing !== undefined ? input.letterSpacing : 0), 'letterSpacingPx');
   const glyph0AdvancePx = finiteF32(input.glyph0AdvancePx !== undefined ? input.glyph0AdvancePx : 0, 'glyph0AdvancePx');
   const fontHash = assertU32(input.fontHash !== undefined ? input.fontHash : 0, 'fontHash');
-  const fontSha256Lo = input.fontSha256Lo !== undefined ? assertU32(input.fontSha256Lo, 'fontSha256Lo') : sha256PrefixLo(input.fontSha256);
+  let fontSha256Lo;
+  if (input.fontSha256 !== undefined && input.fontSha256 !== null && input.fontSha256 !== '') {
+    fontSha256Lo = sha256PrefixLo(input.fontSha256);
+    if (input.fontSha256Lo !== undefined && assertU32(input.fontSha256Lo, 'fontSha256Lo') !== fontSha256Lo) {
+      throw new RangeError('fontSha256Lo conflicts with the fontSha256 prefix (the header value must match the full digest)');
+    }
+  } else {
+    fontSha256Lo = input.fontSha256Lo !== undefined ? assertU32(input.fontSha256Lo, 'fontSha256Lo') : 0;
+  }
 
   let mappedFlags = null;
   if (input.mappedFlags != null) {
@@ -224,8 +233,9 @@ export function createCmapGlyphMapper(fontBytes, faceIndex = 0) {
   let base = 0;
   const tag0 = dv.getUint32(0, false);
   if (tag0 === 0x74746366) {
+    if (!Number.isInteger(faceIndex) || faceIndex < 0) return () => false;
     const numFonts = dv.getUint32(8, false);
-    if (!Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex >= numFonts) return () => false;
+    if (faceIndex >= numFonts || 12 + faceIndex * 4 + 4 > b.byteLength) return () => false;
     base = dv.getUint32(12 + faceIndex * 4, false);
   } else if (faceIndex !== 0) {
     return () => false;
@@ -274,9 +284,10 @@ export function createCmapGlyphMapper(fontBytes, faceIndex = 0) {
       const segCount = dv.getUint16(so + 6, false) >>> 1;
       if (segCount === 0) return 0;
       const endOff = so + 14;
+      const roOff = endOff + segCount * 6 + 2;
+      if (segCount >= 0x8000 || roOff + segCount * 2 > b.byteLength) return 0;
       const startOff = endOff + segCount * 2 + 2;
       const deltaOff = startOff + segCount * 2;
-      const roOff = deltaOff + segCount * 2;
       let lo = 0;
       let hi = segCount - 1;
       let found = -1;

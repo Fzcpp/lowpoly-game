@@ -5,7 +5,7 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { loadFontShaper } from '../../src/font-shaper-rs/index.mjs';
-import { encodeRfa1, readHheaVerticalUnits, RFA1_HEADER_BYTES } from './rfa1-encoder.mjs';
+import { encodeRfa1, readHheaVerticalUnits, fnv1a32Bytes, RFA1_HEADER_BYTES } from './rfa1-encoder.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_AUDIT_ROOT = path.resolve(MODULE_DIR, '..', '..');
@@ -56,17 +56,41 @@ export function parseCodePointsSpec(spec) {
   const text = spec.trim();
   if (!text) return [];
   const out = [];
-  const parts = text.split(/[\s,;]+/).filter(Boolean);
+  const rangeRe = /^\s*(0x[0-9a-f]+|u\+[0-9a-f]+|\d+)\s*(\.\.|-|~)\s*(0x[0-9a-f]+|u\+[0-9a-f]+|\d+)\s*$/i;
+  const joined = text.replace(/(0x[0-9a-f]+|u\+[0-9a-f]+|\d+)\s+(\.\.|-|~)\s+(0x[0-9a-f]+|u\+[0-9a-f]+|\d+)/gi, '$1$2$3')
+    .replace(/(0x[0-9a-f]+|u\+[0-9a-f]+|\d+)\s+(\.\.|-|~)(0x[0-9a-f]+|u\+[0-9a-f]+|\d+)/gi, '$1$2$3')
+    .replace(/(0x[0-9a-f]+|u\+[0-9a-f]+|\d+)(\.\.|-|~)\s+(0x[0-9a-f]+|u\+[0-9a-f]+|\d+)/gi, '$1$2$3');
+  const parts = joined.split(/[\s,;]+/).filter(Boolean);
+  let pendingRangeStart = null;
   for (const part of parts) {
-    if (/^(0x[0-9a-f]+|u\+[0-9a-f]+|\d+)\s*(\.\.|-|~)\s*(0x[0-9a-f]+|u\+[0-9a-f]+|\d+)$/i.test(part)) {
-      const m = part.split(/\s*(?:\.\.|-|~)\s*/);
-      out.push(...expandRange(m[0], m[1], 'codePoints spec'));
+    if (part === '..' || part === '-' || part === '~') {
+      if (pendingRangeStart === null) {
+        throw new RangeError(`codePoints spec: dangling range operator "${part}" without a start bound`);
+      }
+      pendingRangeStart = { value: pendingRangeStart, awaitingEnd: true };
+      continue;
+    }
+    if (pendingRangeStart !== null && typeof pendingRangeStart === 'object') {
+      const start = pendingRangeStart.value;
+      pendingRangeStart = null;
+      const endToken = part.startsWith('0x') || part.startsWith('u+') || part.startsWith('U+') || /^\d+$/.test(part) ? part : null;
+      if (endToken === null) throw new RangeError('codePoints spec: range is missing its end bound');
+      out.push(...expandRange(start, endToken, 'codePoints spec'));
+      continue;
+    }
+    if (pendingRangeStart !== null) {
+      out.push(pendingRangeStart);
+      pendingRangeStart = null;
+    }
+    const m = part.match(rangeRe);
+    if (m) {
+      out.push(...expandRange(m[1], m[3], 'codePoints spec'));
       continue;
     }
     const num = parseIntToken(part);
     if (num !== null) {
       assertCodePoint(num, 'codePoints spec');
-      out.push(num);
+      pendingRangeStart = num;
       continue;
     }
     const chars = Array.from(part);
@@ -74,6 +98,10 @@ export function parseCodePointsSpec(spec) {
       for (const ch of chars) out.push(ch.codePointAt(0));
     }
   }
+  if (pendingRangeStart !== null && typeof pendingRangeStart === 'object') {
+    throw new RangeError('codePoints spec: range is missing its end bound');
+  }
+  if (pendingRangeStart !== null) out.push(pendingRangeStart);
   return Array.from(new Set(out)).sort((a, b) => a - b);
 }
 
@@ -188,9 +216,15 @@ export function normalizeCodePointSet(options = {}) {
 
   if (options.codePoints != null) {
     addAll(collectCodePointsInput(options.codePoints, 'codePoints'));
+    if (options.appendToDefaultAscii === true) {
+      addAll(expandRange(ASCII_PRINTABLE_START, ASCII_PRINTABLE_END, 'default ASCII'));
+    }
   } else if (options.codepoints != null) {
     if (typeof options.codepoints === 'string') addAll(parseCodePointsSpec(options.codepoints));
     else addAll(collectCodePointsInput(options.codepoints, 'codepoints'));
+    if (options.appendToDefaultAscii === true) {
+      addAll(expandRange(ASCII_PRINTABLE_START, ASCII_PRINTABLE_END, 'default ASCII'));
+    }
   } else if (set.size === 0) {
     addAll(expandRange(ASCII_PRINTABLE_START, ASCII_PRINTABLE_END, 'default ASCII'));
   } else if (options.appendToDefaultAscii === true) {
@@ -330,11 +364,18 @@ export async function bakeRustFontAdvanceTable(options = {}) {
   const tStart = performance.now();
   const shaper = options.shaper || (await getFontShaperForWasm(options.wasmBytes));
   const faceMeta = shaper.openFont(fontBytes, { faceIndex, fontSizePx });
+  const computedFontHash = fnv1a32Bytes(fontBytes) >>> 0;
+  if ((faceMeta.fontHash >>> 0) !== computedFontHash) {
+    throw new RangeError(`fontHash mismatch: FontShaper reported 0x${(faceMeta.fontHash >>> 0).toString(16)} but fontBytes FNV-1a32 is 0x${computedFontHash.toString(16)} (refusing to bake a forged binding)`);
+  }
 
   const tFaceDone = performance.now();
   const advs = shaper.getAdvances(codePoints);
+  if (advs.length !== codePoints.length) {
+    throw new RangeError(`getAdvances returned ${advs.length} advances for ${codePoints.length} code points (refusing to zero-fill missing slots)`);
+  }
   const advanceF32 = new Float32Array(codePoints.length);
-  advanceF32.set(advs.subarray(0, codePoints.length));
+  advanceF32.set(advs);
   const tAdvanceDone = performance.now();
 
   let kernLeftU32 = new Uint32Array(0);
@@ -384,9 +425,9 @@ export async function bakeRustFontAdvanceTable(options = {}) {
   const glyph0AdvancePx = shaper.exports.fs_advance_of(0xd800);
   const tBeforeEncode = performance.now();
 
-  const fontSha256 = options.fontSha256 !== undefined ? String(options.fontSha256).toLowerCase() : computeSha256Hex(fontBytes);
-  if (!/^[0-9a-f]{64}$/.test(fontSha256)) {
-    throw new RangeError('fontSha256 must be a 64-character hex SHA-256 digest');
+  const fontSha256 = computeSha256Hex(fontBytes);
+  if (options.fontSha256 !== undefined && options.fontSha256 !== null && String(options.fontSha256).toLowerCase() !== fontSha256) {
+    throw new RangeError('fontSha256 mismatch: supplied digest does not match the fontBytes SHA-256 (refusing to bake a forged binding)');
   }
 
   const bytes = encodeRfa1({
@@ -408,6 +449,10 @@ export async function bakeRustFontAdvanceTable(options = {}) {
     fontBytes,
   });
   const tEnd = performance.now();
+
+  if (options.faceIndex !== undefined && faceMeta.faceIndex !== undefined && (faceMeta.faceIndex >>> 0) !== faceIndex) {
+    throw new RangeError(`faceIndex mismatch: requested ${faceIndex} but FontShaper opened face ${faceMeta.faceIndex}`);
+  }
 
   const family = options.family !== undefined && options.family !== null
     ? String(options.family)
@@ -491,6 +536,9 @@ function countMappedFlags(bytes) {
 }
 
 export function writeRfa1Artifacts(outDir, bakeResult, options = {}) {
+  if (bakeResult == null || bakeResult.meta == null || bakeResult.bytes == null || bakeResult.metaJson == null) {
+    throw new TypeError('writeRfa1Artifacts requires a bake result with meta, bytes and metaJson');
+  }
   const resolvedOut = path.resolve(outDir);
   fs.mkdirSync(resolvedOut, { recursive: true });
   let basename = options.basename;
@@ -498,15 +546,24 @@ export function writeRfa1Artifacts(outDir, bakeResult, options = {}) {
     basename = `${sanitizeFilePart(bakeResult.meta.family || 'font')}-${sanitizeFilePart(bakeResult.meta.faceIndex)}face-${sanitizeFilePart(bakeResult.meta.fontSizePx)}px`;
   }
   if (!basename.toLowerCase().endsWith('.rfa1')) basename += '.rfa1';
-  const rfa1Path = path.join(resolvedOut, basename);
-  const metaPath = path.join(resolvedOut, options.metaFileName || 'meta.json');
+  const rfa1Path = resolveInsideOutDir(resolvedOut, basename, 'rfa1 basename');
+  const metaPath = resolveInsideOutDir(resolvedOut, options.metaFileName || 'meta.json', 'meta file name');
   fs.writeFileSync(rfa1Path, bakeResult.bytes);
   fs.writeFileSync(metaPath, bakeResult.metaJson, 'utf8');
   return { rfa1Path, metaPath, outDir: resolvedOut };
 }
 
 function sanitizeFilePart(value) {
-  return String(value).replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'x';
+  return String(value).replace(/[^A-Za-z0-9._-]+/g, '-').replace(/\.{2,}/g, '.').replace(/^-+|-+$/g, '') || 'x';
+}
+
+function resolveInsideOutDir(resolvedOut, fileName, label) {
+  const candidate = path.resolve(resolvedOut, fileName);
+  const rel = path.relative(resolvedOut, candidate);
+  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new RangeError(`${label} must stay inside the output directory, got "${fileName}"`);
+  }
+  return candidate;
 }
 
 export function parseRfa1CliArgs(argv = process.argv.slice(2)) {
@@ -646,9 +703,10 @@ export async function runRfa1Cli(argv = process.argv.slice(2)) {
 
   const fontStem = path.basename(cli.fontPath, path.extname(cli.fontPath));
   const basename = cli.basename || `${fontStem}-face${result.meta.faceIndex}-${result.meta.fontSizePx}px.rfa1`;
-  const written = writeRfa1Artifacts(cli.outDir, result, { basename });
   result.meta.fontFile = path.basename(cli.fontPath);
-  result.meta.outputFile = path.basename(written.rfa1Path);
+  result.meta.outputFile = path.basename(basename);
+  result.metaJson = `${JSON.stringify(result.meta, null, 2)}\n`;
+  const written = writeRfa1Artifacts(cli.outDir, result, { basename });
 
   return { ...result, ...written, help: false };
 }
