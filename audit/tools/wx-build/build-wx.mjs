@@ -26,6 +26,11 @@ import { runPackageGate } from '../wx-package-gate/package-gate.mjs';
 
 export const WX_BUILD_SCHEMA_VERSION = 'audit-wx-build/1';
 export const WX_BUILD_EVIDENCE_LAYER = 'L1-static-file-bytes-only';
+
+// L3 探针在模拟器中必须保持最小面：默认绝不伪造真实 appid（仅占位值
+// audit-wx-build，真实测试号由调用方经 --appid / options.appid 注入），
+// game.json 默认不写空 workers 键（模拟器 code 10009，M286 实测，B2）。
+export const WX_BUILD_DEFAULT_APPID = 'audit-wx-build';
 export const DEFAULT_OUT_DIR = 'out/wx-build';
 
 const GAME_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
@@ -241,26 +246,158 @@ function writeBytesFile(absPath, bytes) {
   fs.writeFileSync(absPath, bytes);
 }
 
+export const PROBE_LOG_PREFIX = '[audit-wx-build]';
+export const WASM_URL_RE = /\.wasm(?:\.br)?$/i;
+
 export function launcherGameJs(plan) {
   // 小游戏主包启动器（纯 IIFE，无 App()）：触发 wx.loadSubpackage；
-  // 分包根 game.js 由宿主在加载成功时自动执行，载荷读取面走
-  // src/platform/wx/wx-entry.mjs 契约（AIR1 经 openContainer 解析）。
-  // 零/单文件 vm 沙箱（仅 console/module/exports/wx）可直接执行本脚本。
+  // 分包根 game.js 由宿主在加载成功时自动执行，成功回调里跑最小 L3 探针：
+  // 经 wx.getFileSystemManager().readFileSync 读分包 AIR1 package.bin，
+  // 以与 src/ir/container.mjs openContainer 一致的布局（28B 头 + 20B 目录
+  // 项）验 sections/bytes，再按冻结区段表（docs/07 §9.2，SEC_STRINGS=0x0002
+  // elementStride=0）校验字符串池（池头 stringCount 与目录 elementCount
+  // 一致 ⇔ ir-wx/air1-pool-view 口径），并尽力触达 WXWebAssembly.instantiate
+  // （仅当 plan.wasmUrl 指向包内 .wasm/.wasm.br 路径字符串）/wx.loadFont/
+  // 2D canvas 能力，各打一行结构化日志。探针纯同步、零依赖、绝不抛错中断
+  // 启动器（能力缺失/读取失败都只记日志），且只用 ES5 语法以兼容模拟器
+  // 编译（仓库文件零 node: 导入、零 eval/Function，check-wx-sources 门）。
+  // 零/单文件 vm 沙箱（仅 console/module/exports/wx）可直接执行本脚本；
+  // Node 侧等价逻辑在 src/platform/wx/wx-entry.mjs runL3Probe（L1 可测）。
   const names = (plan && plan.templates ? plan.templates : []).map((t) => t.gameId);
+  const wasmUrl = plan && typeof plan.wasmUrl === 'string' && WASM_URL_RE.test(plan.wasmUrl) ? plan.wasmUrl : null;
+  if (plan && plan.wasmUrl && !wasmUrl) {
+    throw new WxBuildError(`launcher: wasmUrl must be a package path ending in .wasm or .wasm.br, got "${String(plan.wasmUrl)}"`, 'WX_BUILD_INVALID_WASM_URL');
+  }
+  const roots = {};
+  for (const t of (plan && plan.templates ? plan.templates : [])) {
+    roots[t.gameId] = `games/${t.gameId}`;
+  }
   return [
     '(function () {',
     "  'use strict';",
     '  // audit wx-build launcher (generated). Evidence: L1-static-file-bytes-only;',
-    '  // not L3 simulator / L4 device proof. Subpackage roots auto-execute on',
-    '  // loadSubpackage success; payload reads go through wx-entry contract.',
+    '  // the in-launcher probe below prints [audit-wx-build] lines for L3',
+    '  // simulator review only; none of its lines claim L3/L4 pass by themselves.',
     `  var SUBPACKAGES = ${JSON.stringify(names)};`,
+    `  var ROOTS = ${JSON.stringify(roots)};`,
+    `  var WASM_URL = ${JSON.stringify(wasmUrl)};`,
     "  var wxApi = (typeof wx !== 'undefined' && wx) ? wx : null;",
+    '  function probeLog(msg) {',
+    "    console.log('[audit-wx-build] ' + msg);",
+    '  }',
+    '  function u16(b, o) { return b[o] | (b[o + 1] << 8); }',
+    '  function u32(b, o) {',
+    '    return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;',
+    '  }',
+    '  function probeAir1(name) {',
+    '    var path = ROOTS[name] + \'/package.bin\';',
+    '    try {',
+    '      var fsm = wxApi.getFileSystemManager ? wxApi.getFileSystemManager() : null;',
+    "      if (!fsm || typeof fsm.readFileSync !== 'function') {",
+    "        probeLog('probe air1 unavailable: ' + name + ' (readFileSync)');",
+    '        return;',
+    '      }',
+    '      var raw = fsm.readFileSync(path);',
+    '      var bytes;',
+    '      if (raw instanceof ArrayBuffer) bytes = new Uint8Array(raw);',
+    '      else if (raw && typeof raw.byteLength === \'number\') bytes = new Uint8Array(raw.buffer || raw, raw.byteOffset || 0, raw.byteLength);',
+    '      else bytes = raw;',
+    "      if (!bytes || !(bytes instanceof Uint8Array) || bytes.byteLength < 28) {",
+    "        probeLog('probe air1 invalid: ' + name + ' bytes=' + (bytes ? bytes.byteLength : 0));",
+    '        return;',
+    '      }',
+    "      var magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);",
+    "      if (magic !== 'AIR1') {",
+    "        probeLog('probe air1 invalid: ' + name + ' magic=' + magic + ' bytes=' + bytes.byteLength);",
+    '        return;',
+    '      }',
+    '      var sectionCount = u16(bytes, 24);',
+    '      var poolOk = false;',
+    '      var poolCount = -1;',
+    '      for (var i = 0; i < sectionCount; i += 1) {',
+    '        var dir = 28 + i * 20;',
+    '        var sectionType = u16(bytes, dir);',
+    '        var offset = u32(bytes, dir + 12);',
+    '        var length = u32(bytes, dir + 16);',
+    '        if (sectionType === 2) {',
+    '          var count = u32(bytes, dir + 8);',
+    '          poolCount = count;',
+    '          var head = bytes.subarray ? bytes.subarray(offset, offset + 12) : bytes.slice(offset, offset + 12);',
+    '          if (head.length >= 12 && u32(bytes, offset) === count) poolOk = true;',
+    '        }',
+    '      }',
+    "      probeLog('air1 sections=' + sectionCount + ' bytes=' + bytes.byteLength + ' pool=' + (poolOk ? 'ok' : 'none') + ' poolCount=' + poolCount + ' name=' + name);",
+    '    } catch (e) {',
+    "      probeLog('probe air1 error: ' + name + ' ' + (e && e.message ? e.message : String(e)));",
+    '    }',
+    '  }',
+    '  function probeWasm() {',
+    '    try {',
+    '      var host = (typeof WXWebAssembly !== \'undefined\' && WXWebAssembly) ? WXWebAssembly : (typeof WebAssembly !== \'undefined\' ? WebAssembly : null);',
+    "      if (!host || typeof host.instantiate !== 'function') {",
+    "        probeLog('probe wasm unavailable: no instantiate host');",
+    '        return;',
+    '      }',
+    "      if (!WASM_URL) {",
+    "        probeLog('probe wasm skipped: no wasm asset in package');",
+    '        return;',
+    '      }',
+    '      var clean = String(WASM_URL).replace(/^\\.\\//, \'\').replace(/^\\/+/, \'\');',
+    '      var out = host.instantiate(clean, {});',
+    '      var done = function (res) {',
+    "        var inst = (res && res.instance) || res;",
+    "        probeLog('probe wasm instantiate ok: ' + clean + ' exports=' + (inst && inst.exports ? Object.keys(inst.exports).join(',') : ''));",
+    '      };',
+    '      if (out && typeof out.then === \'function\') {',
+    '        out.then(done, function (err) {',
+    "          probeLog('probe wasm instantiate failed: ' + clean + ' ' + (err && err.message ? err.message : String(err)));",
+    '        });',
+    '      } else {',
+    '        done(out);',
+    '      }',
+    '    } catch (e) {',
+    "      probeLog('probe wasm error: ' + (e && e.message ? e.message : String(e)));",
+    '    }',
+    '  }',
+    '  function probeLoadFont() {',
+    '    try {',
+    "      if (!wxApi || typeof wxApi.loadFont !== 'function') {",
+    "        probeLog('probe loadFont unavailable');",
+    '        return;',
+    '      }',
+    "      var family = wxApi.loadFont('fonts/audit-probe.ttf');",
+    "      probeLog('probe loadFont family=' + (typeof family === 'string' && family ? family : (family === null ? 'null' : String(family))));",
+    '    } catch (e) {',
+    "      probeLog('probe loadFont error: ' + (e && e.message ? e.message : String(e)));",
+    '    }',
+    '  }',
+    '  function probeCanvas2d() {',
+    '    try {',
+    "      if (!wxApi || typeof wxApi.createCanvas !== 'function') {",
+    "        probeLog('probe canvas2d unavailable');",
+    '        return;',
+    '      }',
+    '      var canvas = wxApi.createCanvas();',
+    "      var ctx = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;",
+    '      var ok = !!(ctx && typeof ctx.measureText === \'function\');',
+    "      probeLog('probe canvas2d ' + (ok ? 'ok' : 'unavailable') + ' measure=' + (ok ? ctx.measureText('Ag').width : -1));",
+    '    } catch (e) {',
+    "      probeLog('probe canvas2d error: ' + (e && e.message ? e.message : String(e)));",
+    '    }',
+    '  }',
+    '  function runProbe(name) {',
+    '    probeAir1(name);',
+    '    probeWasm();',
+    '    probeLoadFont();',
+    '    probeCanvas2d();',
+    '  }',
     "  if (wxApi && typeof wxApi.loadSubpackage === 'function') {",
     '    SUBPACKAGES.forEach(function (name) {',
     '      wxApi.loadSubpackage({',
     '        name: name,',
     '        success: function () {',
     "          console.log('[audit-wx-build] subpackage loaded: ' + name);",
+    '          runProbe(name);',
     '        },',
     '        fail: function (error) {',
     "          console.error('[audit-wx-build] subpackage load failed: ' + name, error);",
@@ -311,7 +448,9 @@ export function planWxBuild(options = {}) {
   });
   return {
     outDir,
-    appId: options.appId || 'audit-wx-build',
+    appId: options.appId || WX_BUILD_DEFAULT_APPID,
+    workers: options.workers,
+    wasmUrl: options.wasmUrl,
     templates,
     runGate: options.runGate !== false,
     force: options.force === true,
@@ -332,14 +471,22 @@ export function buildWxPackage(options = {}) {
 
   cleanWxBuildOutDir(outDir, plan.force === true);
 
+  // game.json 不得写空 workers 键：模拟器对 workers:"" 以 code 10009 拒绝
+  //（M286 实测 B2）。默认只写 deviceOrientation + subpackages；仅当调用方
+  // 经 options.workers 显式给出非空 workers 路径（字符串或数组）时才写入。
   const manifest = {
     deviceOrientation: 'portrait',
-    workers: '',
     subpackages: plan.templates.map((t) => ({
       name: t.gameId,
       root: `games/${t.gameId}`,
     })),
   };
+  if (typeof plan.workers === 'string' && plan.workers.trim()) manifest.workers = plan.workers;
+  else if (Array.isArray(plan.workers) && plan.workers.length > 0 && plan.workers.every((w) => typeof w === 'string' && w.trim())) {
+    manifest.workers = plan.workers;
+  } else if (plan.workers !== undefined && plan.workers !== null && plan.workers !== '') {
+    throw new WxBuildError('options.workers must be a non-empty string or a non-empty array of non-empty strings (empty workers is omitted from game.json)', 'WX_BUILD_INVALID_WORKERS');
+  }
   const projectConfig = {
     appid: plan.appId,
     compileType: 'game',
@@ -403,7 +550,7 @@ export function buildWxPackage(options = {}) {
 
 export function parseBuildWxArgs(argv) {
   if (!Array.isArray(argv)) throw new TypeError('argv must be an array');
-  const options = { ir: [], templatesDir: null, outDir: null, gameId: null, appId: null, synthetic: false, noGate: false, force: false, help: false };
+  const options = { ir: [], templatesDir: null, outDir: null, gameId: null, appId: null, synthetic: false, noGate: false, force: false, help: false, wasmUrl: null };
   const needValue = (flag, idx) => {
     const v = argv[idx + 1];
     if (typeof v !== 'string' || !v || (v.startsWith('--') && v !== '--')) throw new Error(`option ${flag} requires a value`);
@@ -418,7 +565,7 @@ export function parseBuildWxArgs(argv) {
     if (arg === '--force') { options.force = true; continue; }
     const eq = arg.indexOf('=');
     const flag = eq > 0 && arg.startsWith('--') ? arg.slice(0, eq) : arg;
-    if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid') {
+    if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid' || flag === '--wasm') {
       let value;
       if (eq > 0 && arg.startsWith('--')) value = arg.slice(eq + 1);
       else { value = needValue(flag, i); i += 1; }
@@ -436,6 +583,9 @@ export function parseBuildWxArgs(argv) {
       } else if (flag === '--appid') {
         if (options.appId) throw new Error('option --appid may be specified only once');
         options.appId = value;
+      } else if (flag === '--wasm') {
+        if (options.wasmUrl) throw new Error('option --wasm may be specified only once');
+        options.wasmUrl = value;
       }
       continue;
     }
@@ -447,9 +597,18 @@ export function parseBuildWxArgs(argv) {
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--force]',
+    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <path.wasm[.br]>] [--force]',
     '  node tools/wx-build/build-wx.mjs --templates <dir> [--out <dir>] [--force]',
     '  node tools/wx-build/build-wx.mjs --synthetic [--game <id>] [--out <dir>] [--force]',
+    '',
+    'project.config.json appid: --appid injects the given id verbatim.',
+    'Default (no --appid) keeps the placeholder audit-wx-build and never',
+    'forges a real mini-game appid. L3 simulator runs REQUIRE a real test',
+    'mini-game appid: inject one with --appid (or rewrite the out/ copy)',
+    'before opening in WeChat DevTools; the placeholder is rejected with',
+    'APPID_ERROR. game.json never carries an empty workers key (the',
+    'simulator rejects workers:"" with code 10009); workers is only written',
+    'when explicitly given via options.workers.',
     '',
     'Output layout (default out/wx-build/, gitignored):',
     '  game.json / project.config.json / game.js (main package launcher)',
@@ -491,6 +650,7 @@ export function runCli(argv, io = {}) {
       synthetic: opts.synthetic,
       gameId: opts.gameId,
       appId: opts.appId,
+      wasmUrl: opts.wasmUrl,
       outDir: opts.outDir || DEFAULT_OUT_DIR,
       force: opts.force === true,
       runGate: !opts.noGate,
