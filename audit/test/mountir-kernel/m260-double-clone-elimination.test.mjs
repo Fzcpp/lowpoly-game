@@ -46,6 +46,29 @@ function serializeModel(model) {
   });
 }
 
+function serializeStoredModel(model) {
+  return JSON.stringify({
+    viewport: model.viewport,
+    nodes: model.nodes.map((n) => ({
+      key: n.key,
+      parentKey: n.parentKey === undefined ? null : n.parentKey,
+      order: n.order === undefined ? null : n.order,
+      tag: n.tag,
+      style: n.style,
+      text: n.text === undefined ? null : n.text,
+      textBundle: n.textBundle === undefined ? null : n.textBundle,
+      advances: n.advances === undefined ? null : n.advances,
+      children: (n.children || []).map((c) => c.key),
+    })),
+    byKeyOrder: [...model.byKey.keys()],
+    roots: model.roots.map((n) => n.key),
+  });
+}
+
+function deepCopy(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
 async function createBridge() {
   return MountIRKernelBridge.create({
     wasmBytes: readOwnKernelWasm(),
@@ -246,5 +269,142 @@ test('M260 controller mirror is a byKey view over the bridge model; l1Eligible f
     assert.equal(ctrl.bridge.getTreeModelRef(ctrl.treeKey).byKey.get('hud::timerText').text !== '7:30', true, 'L1 text stays out of the kernel model (buildCurrentLayoutTree copy only)');
   } finally {
     page.dispose();
+  }
+});
+
+test('M260-R2 full-snapshot / ops:Full then text delta keeps stored textBundle byte-identical to the old clone impl', async () => {
+  const bridge = await createBridge();
+  try {
+    const cases = [
+      {
+        name: 'array-full',
+        full: () => flexTree(),
+        textPatch: () => ({ nodes: [{ key: 'label', text: 'final' }] }),
+        finalText: 'final',
+      },
+      {
+        name: 'fullsnapshot',
+        full: () => ({ __fullSnapshot: true, nodes: flexTree() }),
+        textPatch: () => ({ ops: [{ op: 'SetText', key: 'label', text: 'after' }] }),
+        finalText: 'after',
+      },
+      {
+        name: 'ops-full',
+        full: () => ({ ops: [{ op: 'Full' }], full: { nodes: flexTree() } }),
+        textPatch: () => ({ ops: [{ op: 'SetText', key: 'label', text: 'afterops' }] }),
+        finalText: 'afterops',
+      },
+    ];
+    for (const c of cases) {
+      const tk = `m260r2-${c.name}`;
+      bridge.layoutFull(tk, flexTree(), { viewport: { width: 400, height: 200, dpr: 1 } });
+      const fullRes = bridge.layoutDelta(tk, c.full());
+      assert.equal(fullRes.ok, true, `${c.name}: full delta ok`);
+      // The COW mount path must carry the text provider on the stored model (old clone impl carried it via cloneModel's textBundle snapshot + diff side effect).
+      assert.equal(bridge.getTreeModelRef(tk).textProvider, bridge.textProvider, `${c.name}: stored model keeps the bridge textProvider after full`);
+      const textRes = bridge.layoutDelta(tk, c.textPatch());
+      assert.equal(textRes.ok, true, `${c.name}: text delta ok`);
+      const stored = bridge.getTreeModelRef(tk);
+      const label = stored.byKey.get('label');
+      assert.equal(label.text, c.finalText, `${c.name}: stored label text`);
+      assert.ok(label.textBundle, `${c.name}: stored label keeps a textBundle after the text delta (P2-1 regression)`);
+      assert.equal(label.textBundle.text, c.finalText, `${c.name}: stored textBundle text matches`);
+      assert.equal(bridge.compareWithCleanFull(tk).ok, true, `${c.name}: boxes match Clean Full after text delta`);
+      // Stored-model bytes equal a direct fresh mount of the final tree (what the old clone impl produced).
+      const direct = await createBridge();
+      try {
+        const finalTree = flexTree();
+        finalTree[0].children[0].text = c.finalText;
+        direct.layoutFull(tk, finalTree, { viewport: { width: 400, height: 200, dpr: 1 } });
+        assert.equal(serializeStoredModel(stored), serializeStoredModel(direct.getTreeModelRef(tk)), `${c.name}: stored model bytes equal direct-mount final tree`);
+      } finally {
+        direct.disposeAll();
+      }
+    }
+    // Literal pin of the old-impl kernel patch for the array-full -> text sequence (guards patch serialization drift).
+    const tk = 'm260r2-literal';
+    bridge.layoutFull(tk, flexTree(), { viewport: { width: 400, height: 200, dpr: 1 } });
+    bridge.layoutDelta(tk, flexTree());
+    const lit = bridge.layoutDelta(tk, { nodes: [{ key: 'label', text: 'final' }] });
+    assert.deepEqual(lit.appliedKernelPatch, {
+      nodes: [{
+        key: 'label',
+        textBundle: {
+          text: 'final',
+          inline: [{
+            kind: 'text', width: 55, ascent: 19.200000762939453, descent: 4.800000190734863,
+            normalLineHeight: 24, trimWidth: 55, strutAscent: 19.200000762939453, text: 'final',
+            textOffset: 0, advances: [11, 11, 11, 11, 11], lineAscent: 19.200000762939453,
+            lineBoxHeight: 24, advanceOnly: false, naturalLineHeight: 24,
+          }],
+          textMetrics: {
+            width: 55, ascent: 19.200000762939453, descent: 4.800000190734863, normalLineHeight: 24,
+            xHeight: 10, strutAscent: 19.200000762939453, lineAscent: 19.200000762939453,
+            lineBoxHeight: 24,
+          },
+          fontMetrics: {
+            ascent: 19.200000762939453, descent: 4.800000190734863, strutAscent: 19.200000762939453,
+            normalLineHeight: 24, lineAscent: 19.200000762939453, lineBoxHeight: 24,
+            primaryNormalLineHeight: 24, primaryLineAscent: 19.200000762939453,
+          },
+          metricsRev: 1,
+        },
+      }],
+    }, 'appliedKernelPatch for array-full -> text delta matches the old clone impl literal');
+  } finally {
+    bridge.disposeAll();
+  }
+});
+
+test('M260-R2 multi-step patch sequence (add/remove/L1/L2) stored bytes equal direct-mount final tree; remove order is DFS', async () => {
+  const bridge = await createBridge();
+  try {
+    // Bridge-level multi-step sequence ending in a forceFull (old impl stored cloneModel(nextModel) there).
+    bridge.layoutFull('mix', flexTree(), { viewport: { width: 400, height: 200, dpr: 1 } });
+    bridge.layoutDelta('mix', { nodes: [{ key: 'label', text: 'hello' }, { key: 'bar', style: { width: '200px' } }] });
+    bridge.layoutDelta('mix', { ops: [{ op: 'InsertNode', record: { key: 'badge', parentKey: 'row', order: 1, tag: 'div', style: { width: '40px', height: '15px' } } }] });
+    bridge.layoutDelta('mix', { nodes: [{ key: 'badge', parentKey: 'row', order: 2 }] });
+    bridge.layoutDelta('mix', { ops: [{ op: 'SetChildrenOrder', parentKey: 'row', childKeys: ['bar', 'label'] }] });
+    bridge.layoutDelta('mix', { viewport: { width: 500, height: 300, dpr: 1 } });
+    bridge.layoutDelta('mix', { remove: ['badge'] });
+    const forced = bridge.layoutDelta('mix', { forceFull: true, nodes: [{ key: 'label', text: 'forced' }] });
+    assert.equal(forced.ok, true);
+    assert.equal(bridge.compareWithCleanFull('mix').ok, true, 'multi-step sequence boxes match Clean Full');
+    const mixFinal = [
+      { key: 'row', tag: 'div', style: { display: 'flex', width: '320px', height: '64px', columnGap: '12px' }, children: [
+        { key: 'bar', tag: 'div', style: { width: '200px', height: '32px', flexShrink: '1' } },
+        { key: 'label', tag: 'span', style: { fontSize: '20px', lineHeight: '24px', flexShrink: '1' }, text: 'forced' },
+      ] },
+      { key: 'footer', tag: 'div', style: { width: '80px', height: '20px' } },
+    ];
+    const direct = await createBridge();
+    try {
+      direct.layoutFull('mix', mixFinal, { viewport: { width: 500, height: 300, dpr: 1 } });
+      assert.equal(serializeStoredModel(bridge.getTreeModelRef('mix')), serializeStoredModel(direct.getTreeModelRef('mix')), 'multi-step stored model bytes equal direct-mount final tree');
+    } finally {
+      direct.disposeAll();
+    }
+
+    // Bulk-remove order: prev byKey is rebuilt in DFS order, so appliedKernelPatch.remove is DFS order (as after cloneModel) — no insertion-order drift.
+    const nestTree = [
+      { key: 'row', tag: 'div', style: { display: 'flex', width: '320px', height: '80px', columnGap: '12px' }, children: [
+        { key: 'label', tag: 'span', style: { fontSize: '20px', lineHeight: '24px' }, text: 'Hi', children: [
+          { key: 'inner', tag: 'span', style: { fontSize: '20px', lineHeight: '24px' }, text: 'in' },
+        ] },
+      ] },
+      { key: 'bar', tag: 'div', style: { width: '260px', height: '32px' } },
+      { key: 'nest', tag: 'div', style: { width: '100px', height: '40px' }, children: [
+        { key: 'nestKid', tag: 'div', style: { width: '50px', height: '10px' } },
+      ] },
+    ];
+    bridge.layoutFull('rm', nestTree, { viewport: { width: 400, height: 200, dpr: 1 } });
+    bridge.layoutDelta('rm', { nodes: [{ key: 'extra', parentKey: 'row', order: 1, tag: 'div', style: { width: '40px', height: '15px' } }] });
+    const rmRes = bridge.layoutDelta('rm', { remove: ['row', 'nest'] });
+    assert.equal(rmRes.ok, true);
+    assert.deepEqual(rmRes.appliedKernelPatch.remove, ['row', 'label', 'inner', 'extra', 'nest', 'nestKid'], 'bulk remove order is DFS (cloneModel parity, P2-2)');
+    assert.deepEqual([...bridge.getTreeModelRef('rm').byKey.keys()], ['bar']);
+    assert.equal(bridge.compareWithCleanFull('rm').ok, true, 'after bulk remove matches Clean Full');
+  } finally {
+    bridge.disposeAll();
   }
 });

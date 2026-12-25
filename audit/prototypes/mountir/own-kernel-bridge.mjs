@@ -446,13 +446,14 @@ function cloneModelNodeForWrite(n) {
   };
 }
 
-function applyPatchToLocalModel(model, patch) {
+function applyPatchToLocalModel(model, patch, textProvider) {
+  const activeTextProvider = textProvider || model.textProvider;
   const next = {
     viewport: { ...model.viewport },
     nodes: Array.isArray(model.nodes) ? model.nodes.slice() : [],
     roots: Array.isArray(model.roots) ? model.roots.slice() : [],
     byKey: new Map(model.byKey),
-    textProvider: model.textProvider,
+    textProvider: activeTextProvider,
   };
   if (patch.viewport) {
     next.viewport = { ...next.viewport, ...patch.viewport };
@@ -669,9 +670,11 @@ function applyPatchToLocalModel(model, patch) {
   }
 
   next.nodes = [];
+  next.byKey = new Map();
   const rebuildFlat = (list) => {
     for (const n of list) {
       next.nodes.push(n);
+      next.byKey.set(n.key, n);
       rebuildFlat(n.children);
     }
   };
@@ -679,7 +682,7 @@ function applyPatchToLocalModel(model, patch) {
   for (let i = 0; i < next.nodes.length; i += 1) {
     const n = next.nodes[i];
     if (n.text !== undefined && (!n.textBundle || n.textBundle.text !== String(n.text))) {
-      const tb = makeTextBundleForNode({ text: n.text }, n.style || {}, next.textProvider || model.textProvider);
+      const tb = makeTextBundleForNode({ text: n.text }, n.style || {}, activeTextProvider);
       if (tb) cowNode(n.key).textBundle = tb;
     }
   }
@@ -1071,12 +1074,14 @@ export class MountIRKernelBridge {
     let inputKind = 'delta';
     if (Array.isArray(patch) || (patch && Array.isArray(patch.nodes) && patch.__fullSnapshot === true)) {
       nextModel = patch && patch.byKey ? patch : this._toLayoutModel(patch, rec.model.viewport);
+      nextModel.textProvider = this.textProvider;
       kernelPatch = { __full: modelToMountDescriptor(nextModel, this.textProvider) };
     } else if (patch && Array.isArray(patch.ops) && patch.ops.some((o) => String(o.op || '').toLowerCase() === 'full')) {
       nextModel = this._toLayoutModel(patch.full || patch.descriptor, rec.model.viewport);
+      nextModel.textProvider = this.textProvider;
       kernelPatch = { __full: modelToMountDescriptor(nextModel, this.textProvider) };
     } else {
-      nextModel = applyPatchToLocalModel(rec.model, patch || {});
+      nextModel = applyPatchToLocalModel(rec.model, patch || {}, this.textProvider);
       nextModel.textProvider = this.textProvider;
       kernelPatch = diffModelsForKernel(rec.model, nextModel, this.textProvider);
       if (patch && patch.forceFull) kernelPatch = { __full: modelToMountDescriptor(nextModel, this.textProvider) };
