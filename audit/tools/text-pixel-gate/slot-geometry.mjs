@@ -102,7 +102,7 @@ export function collectSceneCodePoints(scenes = SCENE_DEFINITIONS, extraTexts = 
     for (const t of sc.initial || []) addText(t);
     for (const t of sc.target || []) addText(t);
   }
-  for (const t of extraTexts) addText(t);
+  for (const t of Array.isArray(extraTexts) ? extraTexts : []) addText(t);
   return Array.from(set).sort((a, b) => a - b);
 }
 
@@ -354,12 +354,17 @@ export function buildDeviceGoldenTable(cssGolden, dpr) {
     const fontSizeCss = Number.parseFloat(String((node.style && node.style.fontSize) || '16px')) || 16;
     const lines = (node.lines || []).map((line) => {
       for (const k of ['x', 'width', 'baseline']) assertGateFiniteNumber(line && line[k], `buildDeviceGoldenTable line.${k}`);
+      const starts = line.starts === undefined || line.starts === null
+        ? undefined
+        : Array.isArray(line.starts)
+          ? line.starts.map((s, i) => Number((assertGateFiniteNumber(s, `buildDeviceGoldenTable line.starts[${i}]`) * dpr).toFixed(4)))
+          : (() => { throw new TypeError('buildDeviceGoldenTable: line.starts must be an array'); })();
       return {
         ...line,
         x: Number((line.x * dpr).toFixed(4)),
         width: Number((line.width * dpr).toFixed(4)),
         baseline: Number((line.baseline * dpr).toFixed(4)),
-        starts: Array.isArray(line.starts) ? line.starts.map((s) => Number((s * dpr).toFixed(4))) : undefined,
+        starts,
       };
     });
     return {
@@ -378,10 +383,14 @@ export function buildDeviceGoldenTable(cssGolden, dpr) {
       },
     };
   });
+  const viewport = cssGolden.viewport
+    ? {
+      width: Number((assertGateFiniteNumber(cssGolden.viewport.width, 'buildDeviceGoldenTable viewport.width') * dpr).toFixed(4)),
+      height: Number((assertGateFiniteNumber(cssGolden.viewport.height, 'buildDeviceGoldenTable viewport.height') * dpr).toFixed(4)),
+    }
+    : undefined;
   return {
-    viewport: cssGolden.viewport
-      ? { width: cssGolden.viewport.width * dpr, height: cssGolden.viewport.height * dpr }
-      : undefined,
+    viewport,
     coordinateSpace: `device-px (CSS px * dpr=${dpr})`,
     nodes,
   };
@@ -447,7 +456,8 @@ export function computeGlyphQuadFromCrop(crop, dpr) {
 }
 
 export function evaluateTextPixelGateResult(evaled, options = {}) {
-  const thresholds = resolveThresholds(options.thresholds || {});
+  const opts = options && typeof options === 'object' ? options : {};
+  const thresholds = resolveThresholds(opts.thresholds || {});
   if (!evaled || typeof evaled !== 'object' || !evaled.metrics || typeof evaled.metrics !== 'object') {
     return { pass: false, reasons: ['invalid-eval-result'], warnings: [], thresholds };
   }
@@ -465,27 +475,49 @@ export function evaluateTextPixelGateResult(evaled, options = {}) {
   ];
   for (const [key, max, reason] of metricChecks) {
     const v = metrics[key];
-    if (key === 'ink' && evaled.textEnabled === false) continue;
-    if (key === 'inkMass' && evaled.textEnabled === false) continue;
-    if (!(typeof v === 'number' && Number.isFinite(v) && v <= max)) reasons.push(reason);
+    const textMetricDisabled = evaled.textEnabled === false && (key === 'ink' || key === 'inkMass');
+    if (textMetricDisabled && (v === null || v === undefined)) continue;
+    if (!(typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= max)) reasons.push(reason);
   }
-  if (evaled.boxes && typeof evaled.boxes === 'object') {
-    if (Number(evaled.boxes.mismatches) > 0) reasons.push('rects');
-    if (Number(evaled.boxes.textMismatches) > 0) reasons.push('text');
-    if (Number(evaled.boxes.onlyReference) + Number(evaled.boxes.onlyAdapted) > 0) reasons.push('structure');
-    if (evaled.boxes.pass === false && !(Number(evaled.boxes.mismatches) > 0 || Number(evaled.boxes.textMismatches) > 0 || Number(evaled.boxes.onlyReference) + Number(evaled.boxes.onlyAdapted) > 0)) {
-      reasons.push('boxes-fail');
-    }
+  const boxesObj = evaled.boxes && typeof evaled.boxes === 'object' ? evaled.boxes : null;
+  const countStatus = (v) => {
+    if (v === null || v === undefined) return 'absent';
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && Number.isInteger(v)) return v > 0 ? 'positive' : 'zero';
+    return 'corrupt';
+  };
+  const countBad = (boxesName, metricsName) => {
+    const a = boxesObj ? countStatus(boxesObj[boxesName]) : 'absent';
+    const b = countStatus(metrics[metricsName]);
+    return a === 'positive' || a === 'corrupt' || b === 'positive' || b === 'corrupt';
+  };
+  const rectsBad = countBad('mismatches', 'rects') || countBad('rects', 'rects');
+  const textBad = countBad('textMismatches', 'text') || countBad('text', 'text');
+  const structureBad = countBad('onlyReference', 'onlyReference') || countBad('onlyAdapted', 'onlyAdapted');
+  if (rectsBad) reasons.push('rects');
+  if (textBad) reasons.push('text');
+  if (structureBad) reasons.push('structure');
+  if (boxesObj && boxesObj.pass === false && !rectsBad && !textBad && !structureBad) {
+    reasons.push('boxes-fail');
   }
-  const effectiveBoxDelta = options.maxBoxDelta !== undefined && options.maxBoxDelta !== null
-    ? options.maxBoxDelta
-    : (typeof metrics.maxBoxDeltaPx === 'number' ? metrics.maxBoxDeltaPx : undefined);
-  if (effectiveBoxDelta !== undefined) {
+  const hasBoxEvidence = boxesObj !== null
+    || Object.prototype.hasOwnProperty.call(metrics, 'maxBoxDeltaPx')
+    || Object.prototype.hasOwnProperty.call(metrics, 'rects')
+    || Object.prototype.hasOwnProperty.call(metrics, 'text')
+    || Object.prototype.hasOwnProperty.call(metrics, 'onlyReference')
+    || Object.prototype.hasOwnProperty.call(metrics, 'onlyAdapted');
+  const optionBoxDelta = opts.maxBoxDelta;
+  const hasOptionBoxDelta = optionBoxDelta !== undefined && optionBoxDelta !== null;
+  const effectiveBoxDelta = hasOptionBoxDelta ? optionBoxDelta : metrics.maxBoxDeltaPx;
+  const hasBoxDeltaValue = effectiveBoxDelta !== undefined && effectiveBoxDelta !== null;
+  if (hasOptionBoxDelta) {
     if (!(typeof effectiveBoxDelta === 'number' && Number.isFinite(effectiveBoxDelta) && effectiveBoxDelta >= 0 && effectiveBoxDelta <= thresholds.boxTolerancePx)) {
       reasons.push('box-tolerance');
     }
+  } else if (hasBoxEvidence) {
+    const deltaOk = typeof effectiveBoxDelta === 'number' && Number.isFinite(effectiveBoxDelta) && effectiveBoxDelta >= 0 && effectiveBoxDelta <= thresholds.boxTolerancePx;
+    if (!hasBoxDeltaValue || !deltaOk) reasons.push('box-tolerance');
   }
-  const rawTextRectsCount = options.textRectsCount ?? countTextRects(evaled);
+  const rawTextRectsCount = opts.textRectsCount ?? countTextRects(evaled);
   const textRectsCountValid = Number.isInteger(rawTextRectsCount) && rawTextRectsCount >= 0;
   const textRectsCount = textRectsCountValid ? rawTextRectsCount : -1;
   const evaluatedBands = evaled.inkMassDetail ? evaled.inkMassDetail.evaluatedBands : 0;
