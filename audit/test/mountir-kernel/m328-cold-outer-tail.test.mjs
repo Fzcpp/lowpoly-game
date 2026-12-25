@@ -25,6 +25,13 @@
 //     mounts must be re-read per mount (no identity-cached manifest); the
 //     enumerable accessor round-trips falsy direct-writes and reinstalls
 //     after a caller `delete`.
+//   - M328-R3 (review round 2): a candidate-key getter throwing on a LATER
+//     instance must keep the earlier components' already-written entries
+//     (the scan advances lazily inside the capture loop, like base's eager
+//     per-component find); and the trajectory accessor is recognized by
+//     getter identity, so a caller-owned data property or accessor is
+//     honored on snapshot reads (and a getter-only accessor fails the
+//     mount with TypeError) exactly like base's data property.
 //
 // Pure Node, fake headless renderer only -- no browser is launched. Timing
 // numbers reported by the bench are Node/hot-JIT scale evidence, not the
@@ -362,6 +369,12 @@ test('M328: source pins the fused tail (single mounted traversal, indexed pairin
   const resetAt = src.indexOf('cachedTrajectory = NO_TRAJECTORY;');
   const captureAt = src.indexOf('captureInputTrajectory(mounted, instancesData, pendingTrajectory)');
   assert.ok(resetAt >= 0 && captureAt > resetAt, 'tail resets trajectory slots before capture');
+  // M328-R3: candidate scan is lazy (no full pre-index before the first push)
+  // and our accessor is recognized by getter identity.
+  assert.equal(src.includes('byCandidateKey'), false, 'no eager full-instance pre-index');
+  assert.ok(src.includes('firstSeenByCandidateKey'), 'lazy candidate memo');
+  assert.ok(src.includes('ownDesc.get === trajectoryGetter'), 'own accessor recognized by getter identity');
+  assert.equal(/typeof existingTrajDesc\.get === 'function'\) \{\n\s*\/\*|typeof existingTrajDesc\.get !== 'function'\) \{\n\s*Object\.defineProperty/.test(src), false, 'no typeof-get accessor sniff');
 });
 
 test('M328-R2: tail capture failure exposes {} (never the previous mount trajectory or undefined)', () => {

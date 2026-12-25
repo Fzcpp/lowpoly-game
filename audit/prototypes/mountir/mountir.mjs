@@ -531,21 +531,34 @@ export function createMountIRPageApi(options = {}) {
 
   // M328: capture the caller-owned input trajectory inputs exactly as the
   // eager mountIR tail read them (never read from runtime.store): candidate-key
-  // pairing is first-match-wins (the same item the old Array#find returned)
-  // via a one-pass index instead of the O(components x instances) rescan, and
-  // placement scalars + slot values are copied at mount time, so later caller
-  // mutation of instancesData cannot change the snapshot -- identical to the
-  // eager copy. Only the trajectory object tree wrapping is deferred.
-  function captureInputTrajectory(mountedList, instancesData, capture) {
-    const byCandidateKey = new Map();
-    for (let idx = 0; idx < instancesData.length; idx += 1) {
-      const it = instancesData[idx];
-      const candidateKey = it.key !== undefined ? String(it.key) : `${it.template || it.templateName || it.name}#${idx}`;
-      if (!byCandidateKey.has(candidateKey)) byCandidateKey.set(candidateKey, it);
+  // pairing is first-match-wins (the same item the old Array#find returned).
+  // The instance scan is LAZY/INCREMENTAL rather than a full pre-index: a
+  // cursor advances through instancesData only while the current mounted
+  // component's key has no match yet, so a candidate-key getter that throws
+  // on a LATER instance leaves the earlier components' captures already
+  // pushed -- exactly the old eager loop, which wrote each entry into the
+  // fresh {} before scanning for the next one. Candidates already scanned
+  // are memoized in firstSeenByCandidateKey, so the cursor never re-reads a
+  // getter; in the common case (instances listed in mounted order) this is
+  // one pass with no Map pre-build and no rescan.
+  function captureInputTrajectory(mountedList, instancesData, capture, onEntry) {
+    const firstSeenByCandidateKey = new Map();
+    let scanIdx = 0;
+    function findCandidate(targetKey) {
+      if (firstSeenByCandidateKey.has(targetKey)) return firstSeenByCandidateKey.get(targetKey);
+      while (scanIdx < instancesData.length) {
+        const idx = scanIdx;
+        scanIdx += 1;
+        const it = instancesData[idx];
+        const candidateKey = it.key !== undefined ? String(it.key) : `${it.template || it.templateName || it.name}#${idx}`;
+        if (!firstSeenByCandidateKey.has(candidateKey)) firstSeenByCandidateKey.set(candidateKey, it);
+        if (candidateKey === targetKey) return it;
+      }
+      return undefined;
     }
     for (let mi = 0; mi < mountedList.length; mi += 1) {
       const comp = mountedList[mi].component;
-      const item = byCandidateKey.get(comp.key);
+      const item = findCandidate(comp.key);
       const defaultVals = {};
       const itemSlots = item && item.slots ? item.slots : null;
       const slots = comp.compiled.slots;
@@ -554,14 +567,16 @@ export function createMountIRPageApi(options = {}) {
         if (itemSlots && Object.prototype.hasOwnProperty.call(itemSlots, sd.name)) defaultVals[sd.name] = itemSlots[sd.name];
         else if (sd.initialValue !== undefined) defaultVals[sd.name] = sd.initialValue;
       }
-      capture.push({
+      const entry = {
         key: comp.key,
         x: item && item.x !== undefined ? item.x : 0,
         y: item && item.y !== undefined ? item.y : 0,
         offsetX: item && item.offsetX ? item.offsetX : 0,
         offsetY: item && item.offsetY ? item.offsetY : 0,
         logicalValues: defaultVals,
-      });
+      };
+      capture.push(entry);
+      if (onEntry) onEntry(entry);
     }
   }
 
@@ -590,10 +605,26 @@ export function createMountIRPageApi(options = {}) {
   // behind (any type, falsy included). The mountIR tail resetting both slots
   // to NO_TRAJECTORY is what makes a capture failure read back as {} (the
   // old eager pre-write) instead of undefined or the previous mount's tree.
+  // M328-R3: the trajectory accessor's get function is kept so mount-time
+  // reinstall checks and snapshot reads can recognize OUR accessor by
+  // identity (`ownDesc.get === trajectoryGetter`). A caller who deletes the
+  // property and writes a data value, defineProperty-overwrites it, or
+  // installs their own accessor must be honored exactly like the old data
+  // property: snapshot reads fall back to the public property, and a
+  // getter-only caller accessor makes the mount-time assignment throw
+  // TypeError just as base `apiState.lastInputTrajectory = {}` did.
+  let trajectoryGetter = null;
+  let trajectorySetter = null;
+
   function readLastInputTrajectory() {
     if (cachedTrajectory !== NO_TRAJECTORY) return cachedTrajectory.value;
     if (pendingTrajectory !== NO_TRAJECTORY) return ensureInputTrajectory();
     return {};
+  }
+
+  function isOwnTrajectoryAccessor() {
+    const ownDesc = Object.getOwnPropertyDescriptor(apiState, 'lastInputTrajectory');
+    return Boolean(ownDesc && ownDesc.get === trajectoryGetter && trajectoryGetter !== null);
   }
 
   function syncGlyphAtlasStateCounters() {
@@ -1179,22 +1210,75 @@ export function createMountIRPageApi(options = {}) {
     // unless the OWN property already is our accessor (pre-mount data
     // property or a caller-deleted property both get replaced, mirroring
     // the old unconditional data-property assignment).
-    const existingTrajDesc = Object.getOwnPropertyDescriptor(apiState, 'lastInputTrajectory');
-    if (!existingTrajDesc || typeof existingTrajDesc.get !== 'function') {
-      Object.defineProperty(apiState, 'lastInputTrajectory', {
-        configurable: true,
-        enumerable: true,
-        get() { return readLastInputTrajectory(); },
-        set(v) { cachedTrajectory = { value: v }; pendingTrajectory = NO_TRAJECTORY; },
-      });
-    }
+    // M328-R3: reinstall unless the own property is still OUR accessor
+    // (identified by getter identity). A caller data property must be
+    // replaced; a caller accessor (get+set) must keep serving reads/writes
+    // through the caller's functions, so the capture lands via assignment --
+    // which also reproduces base's TypeError on a getter-only accessor.
+    // Reset the closure slots FIRST: on our own accessor the raw read must
+    // never expose the previous mount's trajectory mid-capture, and on a
+    // caller accessor the assignment below must not matter (the reset is
+    // the closure's own state). Base's eager `= {}` pre-write happens at
+    // the same point for the caller-owned branches.
     cachedTrajectory = NO_TRAJECTORY;
+    if (!isOwnTrajectoryAccessor()) {
+      if (trajectoryGetter === null) {
+        trajectoryGetter = () => readLastInputTrajectory();
+        trajectorySetter = (v) => { cachedTrajectory = { value: v }; pendingTrajectory = NO_TRAJECTORY; };
+      }
+      const existingTrajDesc = Object.getOwnPropertyDescriptor(apiState, 'lastInputTrajectory');
+      if (existingTrajDesc && typeof existingTrajDesc.get === 'function'
+        && (typeof existingTrajDesc.set !== 'function' || existingTrajDesc.set === trajectorySetter)) {
+        // M328-R3: caller getter-only accessor. The retained-setter case is
+        // a caller defineProperty({get}) merged over OUR accessor (the
+        // unspecified set kept ours) -- base's data property had no setter
+        // to retain, so its eager assignment threw TypeError. Strip OUR
+        // retained setter first so the assignment hits a true getter-only
+        // descriptor exactly like base; snapshot then reads via the
+        // caller's getter, matching base's post-throw raw/snapshot state.
+        if (existingTrajDesc.set === trajectorySetter) {
+          Object.defineProperty(apiState, 'lastInputTrajectory', {
+            configurable: true, enumerable: true,
+            get: existingTrajDesc.get, set: undefined,
+          });
+        }
+        apiState.lastInputTrajectory = {};
+      } else if (existingTrajDesc && typeof existingTrajDesc.get === 'function') {
+        // Caller's own accessor (get+set): assignment routes through it --
+        // base parity. M328-R3: OUR setter would also reset
+        // pendingTrajectory here, so on this mount the capture list is
+        // (re)published right after.
+        apiState.lastInputTrajectory = {};
+      } else {
+        Object.defineProperty(apiState, 'lastInputTrajectory', {
+          configurable: true,
+          enumerable: true,
+          get: trajectoryGetter,
+          set: trajectorySetter,
+        });
+      }
+    }
     // Publish the live (initially empty) capture BEFORE filling it: if the
     // capture throws mid-tail the already-pushed entries stay exposed --
     // exactly the old eager loop, which wrote each entry into the fresh {}
     // as it went and left the partial entries behind on failure.
     pendingTrajectory = [];
-    captureInputTrajectory(mounted, instancesData, pendingTrajectory);
+    // M328-R3: while the own property is caller-owned (their accessor, or a
+    // non-configurable data property we could not replace), route each
+    // capture entry through the public property exactly as base wrote into
+    // the fresh {} -- entry by entry, interleaved with the slot reads, so
+    // partial writes and getter observation order match base. On our own
+    // accessor the raw read already builds from pendingTrajectory.
+    if (isOwnTrajectoryAccessor()) {
+      captureInputTrajectory(mounted, instancesData, pendingTrajectory);
+    } else {
+      captureInputTrajectory(mounted, instancesData, pendingTrajectory, (entry) => {
+        apiState.lastInputTrajectory[entry.key] = {
+          placement: { key: entry.key, x: entry.x, y: entry.y, offsetX: entry.offsetX, offsetY: entry.offsetY },
+          logicalValues: entry.logicalValues,
+        };
+      });
+    }
     renderer.state.lastFrame = null;
     renderer.state.firstFrame = null;
     renderer.state.frameHistory.length = 0;
@@ -2088,7 +2172,7 @@ export function createMountIRPageApi(options = {}) {
     // a value (pre-mount, after a caller delete cleared the property) fall
     // back to the public property read, which is undefined there.
     const source = (cachedTrajectory !== NO_TRAJECTORY || pendingTrajectory !== NO_TRAJECTORY)
-      && Object.prototype.hasOwnProperty.call(apiState, 'lastInputTrajectory')
+      && isOwnTrajectoryAccessor()
       ? (ensureInputTrajectory() || {})
       : (apiState.lastInputTrajectory || {});
     for (const [k, v] of Object.entries(source)) out[k] = { placement: { ...v.placement }, logicalValues: { ...v.logicalValues } };
