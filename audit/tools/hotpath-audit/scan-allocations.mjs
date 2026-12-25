@@ -1498,8 +1498,13 @@ export function collectTargetFiles(options = {}) {
   const extraFiles = options.files || [];
   const set = new Set();
   const missingTargets = [];
+  const skippedTargets = [];
+  const explicitTargets = options.targets !== undefined;
 
   for (const t of targets) {
+    if (typeof t !== 'string' || t.trim() === '') {
+      throw new TypeError(`collectTargetFiles target must be a non-empty string, got ${JSON.stringify(t)} (empty target would resolve to the audit root and trigger a full scan)`);
+    }
     const abs = path.resolve(auditRoot, t);
     if (!fs.existsSync(abs)) {
       missingTargets.push(String(t).replace(/\\/g, '/'));
@@ -1510,12 +1515,18 @@ export function collectTargetFiles(options = {}) {
       for (const f of walkMjsFiles(abs)) set.add(f);
     } else if (stat.isFile() && abs.endsWith('.mjs') && !isTestFilePath(abs)) {
       set.add(abs);
+    } else if (explicitTargets) {
+      skippedTargets.push(String(t).replace(/\\/g, '/'));
     }
   }
   for (const f of extraFiles) {
+    if (typeof f !== 'string' || f.trim() === '') {
+      throw new TypeError(`collectTargetFiles file must be a non-empty string, got ${JSON.stringify(f)}`);
+    }
     const abs = path.resolve(auditRoot, f);
-    if (fs.existsSync(abs) && fs.statSync(abs).isFile() && abs.endsWith('.mjs') && !isTestFilePath(abs)) set.add(abs);
-    else if (!fs.existsSync(abs)) missingTargets.push(String(f).replace(/\\/g, '/'));
+    if (!fs.existsSync(abs)) missingTargets.push(String(f).replace(/\\/g, '/'));
+    else if (fs.statSync(abs).isFile() && abs.endsWith('.mjs') && !isTestFilePath(abs)) set.add(abs);
+    else skippedTargets.push(String(f).replace(/\\/g, '/'));
   }
 
   const absList = Array.from(set).sort((a, b) => compareCodeUnits(a, b));
@@ -1524,6 +1535,7 @@ export function collectTargetFiles(options = {}) {
     relPath: path.relative(auditRoot, abs).replace(/\\/g, '/'),
   }));
   collected.missingTargets = missingTargets;
+  collected.skippedTargets = skippedTargets;
   return collected;
 }
 
@@ -1540,6 +1552,7 @@ export function scanHotpathAllocations(options = {}) {
     : collectTargetFiles({ ...options, auditRoot });
   const files = collected;
   const missingTargets = collected.missingTargets || [];
+  const skippedTargets = collected.skippedTargets || [];
 
   const fileResults = [];
   for (const item of files) {
@@ -1619,6 +1632,7 @@ export function scanHotpathAllocations(options = {}) {
     kind: 'hotpath-allocation-static-scan',
     targets: (options.targets !== undefined ? (Array.isArray(options.targets) ? options.targets : [options.targets]) : [...DEFAULT_TARGETS]).map((t) => String(t).replace(/\\/g, '/')),
     missingTargets: [...missingTargets],
+    skippedTargets: [...skippedTargets],
     methodology: {
       lexer: '纯 JS 词法扫描：跳过 // 与 /* */ 注释、单双引号字符串与正则字面量；模板字符串按 ${...} 平衡递归切回代码 token，模板文本本身不参与节点匹配；/ 与正则以语法前驱判定并带回退。',
       hotFunctionRule: '默认候选：export 导出函数、名称匹配 update|write|pack|apply|penRun|measure|flush|step|merge|read|view|build（不区分大小写）的函数/类方法，以及 kernel/session.mjs 的 mountTree/updateDelta 等热路径段；--entry 可追加指定名称或正则。',
@@ -1630,6 +1644,7 @@ export function scanHotpathAllocations(options = {}) {
     summary: {
       fileCount: fileResults.length,
       missingTargets: [...missingTargets],
+      skippedTargets: [...skippedTargets],
       totalFunctionCount,
       candidateFunctionCount,
       functionsWithAllocations,
@@ -1686,7 +1701,7 @@ if (isMainModule()) {
       targets: opts.targets.length ? opts.targets : undefined,
       files: opts.files.length ? opts.files : undefined,
       entries: opts.entries,
-      topLimit: Number.isInteger(opts.top) && opts.top > 0 ? opts.top : 20,
+      topLimit: opts.top,
     });
     const text = JSON.stringify(result, null, 2) + '\n';
     if (opts.out) {

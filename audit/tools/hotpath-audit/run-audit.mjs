@@ -202,6 +202,10 @@ export function buildMarkdownReport(report) {
   if (missingTargets.length) {
     lines.push(`- **未找到的目标（本次扫描未覆盖，不计为「干净」）**：${missingTargets.map((t) => `\`${t}\``).join(', ')}。【代码实证（collectTargetFiles 缺失披露）】`);
   }
+  const skippedTargets = report.scan.summary.skippedTargets || report.scan.skippedTargets || [];
+  if (skippedTargets.length) {
+    lines.push(`- **存在但被扫描规则过滤的目标（本次扫描未覆盖，不计为「干净」）**：${skippedTargets.map((t) => `\`${t}\``).join(', ')}（非 \`.mjs\` 文件或命中 \`test/\` / \`*.test.mjs\` 排除规则）。【代码实证（collectTargetFiles 过滤披露）】`);
+  }
   lines.push('- 默认候选热路径函数规则：导出函数（`export function` / 导出的顶层函数表达式与箭头函数绑定）、类方法或函数名匹配 `update|write|pack|apply|penRun|measure|flush|step|merge|read|view|build`（不区分大小写）、以及 `kernel/session.mjs` 中的 `mountTree` / `updateDelta` / `_applyPatchToModel` / `_runDeltaBatch` 等热路径段；CLI 支持 `--entry <名称或正则>` 追加指定入口。');
   lines.push(`- 权重公式：\`weight = baseWeight × ${LOOP_DEPTH_WEIGHT_BASE}^loopDepth\`（1 层循环 ×${LOOP_DEPTH_WEIGHT_BASE}，2 层 ×100）。函数体直属节点计入该函数 \`allocScore\`，嵌套函数/闭包体内节点归嵌套函数自身统计（外层函数仅计一次 \`closure\` 创建）。`);
   lines.push('');
@@ -287,7 +291,7 @@ export function buildMarkdownReport(report) {
     for (let i = 0; i < m.benchmarks.length; i++) {
       const b = m.benchmarks[i];
       const label = b.qualifiedName && b.qualifiedName !== b.name ? `${b.name} (${b.modulePath})` : `${b.name} (${b.modulePath})`;
-      lines.push(`| ${i + 1} | \`${escapeMd(label)}\` | ${escapeMd(b.inputNote)} | **${fmtNum(b.heapBytesPerOp.median, 1)}**（${fmtNum(b.heapBytesPerOp.p95, 1)}） | ${fmtNum(b.heapBytesPerOp.median / 1024 * 1000, 1)} KiB | **${fmtNum(b.nsPerOp.median, 1)}**（${fmtNum(b.nsPerOp.p95, 1)}） | ${fmtNum(b.nsPerOpExcludingGc.median, 1)} | ${b.jsonStringifyCallsPerOp} |`);
+      lines.push(`| ${i + 1} | \`${escapeMd(label)}\` | ${escapeMd(b.inputNote)} | **${fmtNum(b.heapBytesPerOp?.median, 1)}**（${fmtNum(b.heapBytesPerOp?.p95, 1)}） | ${fmtNum(b.heapBytesPerOp?.median != null ? b.heapBytesPerOp.median / 1024 * 1000 : undefined, 1)} KiB | **${fmtNum(b.nsPerOp?.median, 1)}**（${fmtNum(b.nsPerOp?.p95, 1)}） | ${fmtNum(b.nsPerOpExcludingGc?.median, 1)} | ${b.jsonStringifyCallsPerOp} |`);
     }
     lines.push('');
     const hookRestoredCount = m.benchmarks.filter((b) => b.jsonHookRestored).length;
@@ -301,9 +305,9 @@ export function buildMarkdownReport(report) {
     const overBudget = m.benchmarks.filter((b) => Number.isFinite(b.nsPerOp?.median) && b.nsPerOp.median > budgetNs);
     if (slowest) {
       if (overBudget.length === 0) {
-        lines.push(`- 自设参考预算 0.05ms（50,000ns/op）在本次 Node 环境没有被任何一个基准触及（最慢项 \`${slowest.name}\` 中位 ${fmtNum(slowest.nsPerOp.median, 1)} ns/op）。`);
+        lines.push(`- 自设参考预算 0.05ms（50,000ns/op）在本次 Node 环境没有被任何一个基准触及（最慢项 \`${slowest.name}\` 中位 ${fmtNum(slowest.nsPerOp?.median, 1)} ns/op）。`);
       } else {
-        lines.push(`- 自设参考预算 0.05ms（50,000ns/op）在本次 Node 环境被 ${overBudget.length}/${m.benchmarks.length} 个基准超过：${overBudget.map((b) => `\`${b.name}\` 中位 ${fmtNum(b.nsPerOp.median, 1)} ns/op`).join('、')}；最慢项 \`${slowest.name}\` 中位 ${fmtNum(slowest.nsPerOp.median, 1)} ns/op。`);
+        lines.push(`- 自设参考预算 0.05ms（50,000ns/op）在本次 Node 环境被 ${overBudget.length}/${m.benchmarks.length} 个基准超过：${overBudget.map((b) => `\`${b.name}\` 中位 ${fmtNum(b.nsPerOp.median, 1)} ns/op`).join('、')}；最慢项 \`${slowest.name}\` 中位 ${fmtNum(slowest.nsPerOp?.median, 1)} ns/op。`);
       }
     }
     const penRunBench = m.benchmarks.find((b) => b.id === 'text-l1-pen-run' || b.name === 'penRun');
@@ -322,7 +326,7 @@ export function buildMarkdownReport(report) {
       lines.push('| 对照探针 | 说明 | heapBytesPerOp 中位（p95） | ns/op 中位（p95） |');
       lines.push('| --- | --- | ---: | ---: |');
       for (const p of m.supplementaryProbes) {
-        lines.push(`| \`${escapeMd(p.name)} (${p.modulePath})\` | ${escapeMd(p.inputNote)} | ${fmtNum(p.heapBytesPerOp.median, 1)}（${fmtNum(p.heapBytesPerOp.p95, 1)}） | ${fmtNum(p.nsPerOp.median, 1)}（${fmtNum(p.nsPerOp.p95, 1)}） |`);
+        lines.push(`| \`${escapeMd(p.name)} (${p.modulePath})\` | ${escapeMd(p.inputNote)} | ${fmtNum(p.heapBytesPerOp?.median, 1)}（${fmtNum(p.heapBytesPerOp?.p95, 1)}） | ${fmtNum(p.nsPerOp?.median, 1)}（${fmtNum(p.nsPerOp?.p95, 1)}） |`);
       }
       lines.push('');
     }
@@ -377,7 +381,7 @@ export async function runFullAudit(options = {}) {
   const auditRoot = path.resolve(options.auditRoot || AUDIT_ROOT);
   const outDir = path.resolve(options.outDir || DEFAULT_OUT_DIR);
   const writeFiles = options.writeFiles !== false;
-  const topLimit = options.topLimit || 20;
+  const topLimit = options.topLimit === undefined || options.topLimit === null ? 20 : options.topLimit;
 
   const scan = scanHotpathAllocations({
     auditRoot,

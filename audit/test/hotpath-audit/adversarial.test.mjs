@@ -2,6 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 
+import fs from 'node:fs';
+import os from 'node:os';
+import { execFileSync } from 'node:child_process';
+
 import {
   scanSource,
   tokenizeJavaScript,
@@ -18,6 +22,7 @@ import {
 import {
   buildMarkdownReport,
   buildOptimizationRecommendations,
+  runFullAudit,
 } from '../../tools/hotpath-audit/run-audit.mjs';
 
 function makeFakeBenchmark(overrides = {}) {
@@ -285,6 +290,59 @@ test('recommendations tolerate partial benchmark objects without crashing', () =
   );
   assert.equal(recs[0].measured.heapBytesPerOpMedian, null, 'partial measurement yields nulls, not a crash');
   assert.ok(recs[0].supplementaryEvidence.includes('n/a'), 'partial supplementary probe renders as n/a');
+});
+
+test('markdown report tolerates partial benchmark objects in main and supplementary tables', () => {
+  const partial = { id: 'partial-bench', name: 'partialHot', modulePath: 'src/fake.mjs', inputNote: 'partial input', jsonStringifyCallsPerOp: 2, jsonHookRestored: true };
+  const report = makeFakeReport({ benchmarks: [partial, makeFakeBenchmark()] });
+  report.benchmarks.supplementaryProbes = [{ name: 'partialProbe', modulePath: 'src/fake.mjs', inputNote: 'partial probe' }];
+  let md;
+  assert.doesNotThrow(() => { md = buildMarkdownReport(report); }, 'partial benchmark objects must render as n/a, not throw TypeError reading .median');
+  assert.ok(md.includes('partialHot'), 'partial benchmark row still listed by name');
+  assert.ok(md.includes('partialProbe'), 'partial supplementary probe row still listed by name');
+});
+
+test('runFullAudit honors topLimit 0 instead of falling back to 20', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hotpath-audit-top0-'));
+  try {
+    const out = await runFullAudit({ auditRoot: AUDIT_ROOT, outDir: tmpDir, targets: ['src/ir'], topLimit: 0, skipMeasure: true, writeFiles: false, deterministicMeta: true });
+    assert.equal(out.report.scan.summary.topFunctions.length, 0, 'topLimit 0 must yield empty top list through runFullAudit');
+    assert.equal(out.report.scan.summary.topOffenders.length, 0);
+    const def = await runFullAudit({ auditRoot: AUDIT_ROOT, outDir: tmpDir, targets: ['src/ir'], skipMeasure: true, writeFiles: false, deterministicMeta: true });
+    assert.ok(def.report.scan.summary.topFunctions.length > 0, 'omitted topLimit still defaults to a non-empty top list');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('scan CLI honors --top 0 instead of falling back to 20', () => {
+  const cliPath = path.join(AUDIT_ROOT, 'tools/hotpath-audit/scan-allocations.mjs');
+  const stdout = execFileSync(process.execPath, [cliPath, '--targets', 'src/ir', '--top', '0'], { cwd: AUDIT_ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.summary.topFunctions.length, 0, 'CLI --top 0 must yield empty top list');
+  assert.equal(parsed.summary.topOffenders.length, 0);
+});
+
+test('existing but rule-filtered explicit targets are disclosed as skippedTargets, not silent clean scans', () => {
+  const byExtension = scanHotpathAllocations({ targets: ['package.json'], topLimit: 20 });
+  assert.equal(byExtension.summary.fileCount, 0);
+  assert.deepEqual(byExtension.summary.missingTargets, [], 'package.json exists, so it is not missing');
+  assert.deepEqual(byExtension.summary.skippedTargets, ['package.json'], 'existing non-.mjs explicit target must be disclosed as skipped');
+
+  const byTestRule = scanHotpathAllocations({ targets: ['test/hotpath-audit/adversarial.test.mjs'], topLimit: 20 });
+  assert.equal(byTestRule.summary.fileCount, 0);
+  assert.deepEqual(byTestRule.summary.missingTargets, []);
+  assert.deepEqual(byTestRule.summary.skippedTargets, ['test/hotpath-audit/adversarial.test.mjs'], 'explicit test-file target filtered by rule must be disclosed as skipped');
+
+  const report = makeFakeReport({ scanOverrides: { skippedTargets: ['package.json'] } });
+  const md = buildMarkdownReport(report);
+  assert.ok(md.includes('package.json') && md.includes('被扫描规则过滤'), 'markdown must disclose skipped targets distinctly from missing ones');
+});
+
+test('collectTargetFiles rejects empty or whitespace explicit targets instead of scanning the whole audit root', () => {
+  assert.throws(() => collectTargetFiles({ targets: [''] }), /empty/, 'empty-string target must throw, not resolve to auditRoot');
+  assert.throws(() => collectTargetFiles({ targets: ['   '] }), /empty/, 'whitespace-only target must throw');
+  assert.throws(() => scanHotpathAllocations({ targets: ['src/ir', ''], topLimit: 20 }), /empty/, 'any empty target in the list must throw');
 });
 
 test('repeated scans are byte-identical (determinism guard)', () => {
