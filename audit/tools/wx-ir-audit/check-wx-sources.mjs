@@ -279,7 +279,8 @@ const GLOBAL_HOLDER_NAMES = new Set(['globalThis', 'window', 'self', 'global']);
 const TD_NAME = 'Text' + 'Decoder';
 const TE_NAME = 'Text' + 'Encoder';
 
-function isPropertyKeyOrLabelIdentifier(node, parent) {
+function isPropertyKeyOrLabelIdentifier(node, parent, inParamBinding = false) {
+  if (inParamBinding) return true;
   if (!parent) return false;
   if (parent.type === 'MemberExpression' && parent.property === node && !parent.computed) {
     if (parent.object && parent.object.type === 'Identifier' && GLOBAL_HOLDER_NAMES.has(parent.object.name)) return false;
@@ -447,10 +448,31 @@ function createViolationCollector(source, fileName, policies) {
   };
 }
 
+function bindingFlagForAstChild(node, key) {
+  if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') {
+    return key === 'params';
+  }
+  return node.type === 'CatchClause' && key === 'param';
+}
+
+function bindingFlagInPattern(node, key, parentBinding) {
+  if (!parentBinding) return false;
+  if (node.type === 'ArrayPattern') return key === 'elements';
+  if (node.type === 'ObjectPattern') return key === 'properties';
+  if (node.type === 'Property') {
+    if (key === 'key') return !node.computed;
+    if (key === 'value') return true;
+    return false;
+  }
+  if (node.type === 'RestElement') return key === 'argument';
+  if (node.type === 'AssignmentPattern') return key === 'left';
+  return false;
+}
+
 function walkAst(root, policies, collector) {
-  const stack = [{ node: root, parent: null }];
+  const stack = [{ node: root, parent: null, binding: false }];
   while (stack.length > 0) {
-    const { node, parent } = stack.pop();
+    const { node, parent, binding } = stack.pop();
     if (!node || typeof node !== 'object' || typeof node.type !== 'string') continue;
 
     if (node.type === 'CallExpression' || node.type === 'NewExpression') {
@@ -509,7 +531,7 @@ function walkAst(root, policies, collector) {
       if (node.left && node.left.type === 'ObjectPattern' && node.right && node.right.type === 'Identifier') {
         reportDestructuredBindings(node.right, node.left, collector);
       }
-    } else if (node.type === 'Identifier' && !isPropertyKeyOrLabelIdentifier(node, parent)) {
+    } else if (node.type === 'Identifier' && !isPropertyKeyOrLabelIdentifier(node, parent, binding)) {
       const isMemberProperty = parent && parent.type === 'MemberExpression' && parent.property === node && !parent.computed;
       if (!isMemberProperty) {
         const name = node.name;
@@ -536,13 +558,14 @@ function walkAst(root, policies, collector) {
     for (const key of Object.keys(node)) {
       if (key === 'loc' || key === 'start' || key === 'end' || key === 'range') continue;
       const value = node[key];
+      const childBinding = bindingFlagForAstChild(node, key) || bindingFlagInPattern(node, key, binding);
       if (Array.isArray(value)) {
         for (let i = value.length - 1; i >= 0; i -= 1) {
           const child = value[i];
-          if (child && typeof child === 'object' && typeof child.type === 'string') stack.push({ node: child, parent: node });
+          if (child && typeof child === 'object' && typeof child.type === 'string') stack.push({ node: child, parent: node, binding: childBinding });
         }
       } else if (value && typeof value === 'object' && typeof value.type === 'string') {
-        stack.push({ node: value, parent: node });
+        stack.push({ node: value, parent: node, binding: childBinding });
       }
     }
   }
@@ -754,16 +777,128 @@ function isParamListParen(tokens, openIdx, contextAt) {
   return false;
 }
 
+function findMatchingCloseInRange(tokens, openIdx, endIdx) {
+  const stack = [];
+  for (let j = openIdx; j < endIdx; j += 1) {
+    const ty = tokens[j].type;
+    if (ty === tt.parenL) stack.push(tt.parenR);
+    else if (ty === tt.bracketL) stack.push(tt.bracketR);
+    else if (ty === tt.braceL || ty === tt.dollarBraceL) stack.push(tt.braceR);
+    else if (ty === tt.parenR || ty === tt.bracketR || ty === tt.braceR) {
+      if (stack.length === 0 || stack[stack.length - 1] !== ty) return -1;
+      stack.pop();
+      if (stack.length === 0) return j;
+    }
+  }
+  return -1;
+}
+
+function skipInitializerExpression(tokens, startIdx, endIdx) {
+  let depth = 0;
+  for (let j = startIdx; j < endIdx; j += 1) {
+    const ty = tokens[j].type;
+    if (ty === tt.parenL || ty === tt.bracketL || ty === tt.braceL || ty === tt.dollarBraceL) depth += 1;
+    else if (ty === tt.parenR || ty === tt.bracketR || ty === tt.braceR) depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ty === tt.comma) return j;
+  }
+  return endIdx;
+}
+
+function collectParameterBindingIndices(tokens, openIdx, closeIdx) {
+  const bindings = new Set();
+
+  const parseBindingTarget = (j, endIdx) => {
+    if (j >= endIdx) return -1;
+    const t = tokens[j];
+    if (t.type === tt.name) {
+      bindings.add(j);
+      return j + 1;
+    }
+    if (t.type === tt.bracketL) {
+      const close = findMatchingCloseInRange(tokens, j, endIdx);
+      if (close === -1) return -1;
+      let k = j + 1;
+      while (k < close) {
+        if (tokens[k].type === tt.comma) { k += 1; continue; }
+        if (tokens[k].type === tt.ellipsis) k = parseBindingTarget(k + 1, close);
+        else k = parseBindingElement(k, close);
+        if (k < 0) return -1;
+        if (k < close && tokens[k].type === tt.comma) { k += 1; continue; }
+        if (k === close) break;
+        return -1;
+      }
+      return close + 1;
+    }
+    if (t.type === tt.braceL) {
+      const close = findMatchingCloseInRange(tokens, j, endIdx);
+      if (close === -1) return -1;
+      let k = j + 1;
+      while (k < close) {
+        if (tokens[k].type === tt.comma) { k += 1; continue; }
+        if (tokens[k].type === tt.ellipsis) {
+          k = parseBindingTarget(k + 1, close);
+          if (k < 0) return -1;
+        } else if (tokens[k].type === tt.bracketL) {
+          const keyClose = findMatchingCloseInRange(tokens, k, close);
+          if (keyClose === -1 || keyClose + 1 >= close || tokens[keyClose + 1].type !== tt.colon) return -1;
+          k = parseBindingElement(keyClose + 2, close);
+          if (k < 0) return -1;
+        } else {
+          const keyIdx = k;
+          const keyIsName = tokens[keyIdx].type === tt.name;
+          k += 1;
+          if (k < close && tokens[k].type === tt.colon) {
+            k = parseBindingElement(k + 1, close);
+            if (k < 0) return -1;
+          } else if (k < close && tokens[k].type === tt.eq) {
+            if (keyIsName) bindings.add(keyIdx);
+            k = skipInitializerExpression(tokens, k + 1, close);
+          } else if (k === close || tokens[k].type === tt.comma) {
+            if (keyIsName) bindings.add(keyIdx);
+          } else {
+            return -1;
+          }
+        }
+        if (k < close && tokens[k].type === tt.comma) { k += 1; continue; }
+        if (k === close) break;
+        return -1;
+      }
+      return close + 1;
+    }
+    return -1;
+  };
+
+  const parseBindingElement = (j, endIdx) => {
+    if (j >= endIdx) return -1;
+    let k = tokens[j].type === tt.ellipsis ? parseBindingTarget(j + 1, endIdx) : parseBindingTarget(j, endIdx);
+    if (k < 0) return -1;
+    if (k < endIdx && tokens[k].type === tt.eq) k = skipInitializerExpression(tokens, k + 1, endIdx);
+    return k;
+  };
+
+  let k = openIdx + 1;
+  while (k < closeIdx) {
+    k = parseBindingElement(k, closeIdx);
+    if (k < 0) return null;
+    if (k < closeIdx) {
+      if (tokens[k].type !== tt.comma) return null;
+      k += 1;
+    }
+  }
+  return k === closeIdx ? bindings : null;
+}
+
 function isParameterBindingToken(tokens, i, contextAt) {
-  const prev = i > 0 ? tokens[i - 1] : null;
   const next = i + 1 < tokens.length ? tokens[i + 1] : null;
   if (next && next.type === tt.arrow) return true;
-  if (!prev) return false;
-  const prevType = prev.type;
-  if (prevType !== tt.parenL && prevType !== tt.comma && prevType !== tt.ellipsis && prevType !== tt.bracketL) return false;
+  if (i === 0) return false;
   const openIdx = findEnclosingParenOpen(tokens, i);
   if (openIdx === -1) return false;
-  return isParamListParen(tokens, openIdx, contextAt);
+  if (!isParamListParen(tokens, openIdx, contextAt)) return false;
+  const closeIdx = matchParenClose(tokens, openIdx);
+  if (closeIdx === -1 || i >= closeIdx) return false;
+  const bindings = collectParameterBindingIndices(tokens, openIdx, closeIdx);
+  return Boolean(bindings && bindings.has(i));
 }
 
 function isMethodOrPropertyKeyToken(tokens, i, contextAt) {

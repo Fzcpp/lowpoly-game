@@ -555,3 +555,102 @@ test('--out guard canonicalizes symlinked ancestors and rejects hardlink aliases
     }
   });
 });
+
+test('tokenizer fallback scans parameter-default expressions instead of mistaking them for bindings (M220 r3)', () => {
+  const positives = [
+    [`function f(a = [${E}(payload)]) {}`, 'no-eval'],
+    [`function f(a = [1, ${E}(payload)]) {}`, 'no-eval'],
+    [`function f(a = { ...${E}(payload) }) {}`, 'no-eval'],
+    [`function f(a = arr[${E}(payload)]) {}`, 'no-eval'],
+    [`function f(a = [...${FN}('x')]) {}`, 'no-new-function'],
+    [`function f(a = [...${E}(payload)]) {}`, 'no-eval'],
+    [`function f(a = [${TD}()]) {}`, 'no-text-decoder'],
+    [`function f(a = [${TE}()]) {}`, 'no-text-encoder'],
+    [`function f(a = [inflateSync(payload)]) {}`, 'no-runtime-inflate'],
+    [`function f(a = [${E}]) {}`, 'no-eval'],
+    [`function f(a = { x: [${E}(payload)] }) {}`, 'no-eval'],
+    [`function f([x = [${E}(payload)]]) {}`, 'no-eval'],
+    [`function f({ x = [${E}(payload)] }) {}`, 'no-eval'],
+    [`function f({ a: { x = [${E}(payload)] } }) {}`, 'no-eval'],
+    [`function f(a = 1, b = [${E}(payload)]) {}`, 'no-eval'],
+    [`function f(a = (x = [${E}(payload)]) => x) {}`, 'no-eval'],
+    [`function f(a = (1, ${E}(payload))) {}`, 'no-eval'],
+    [`function f(a = foo(${E}(payload))) {}`, 'no-eval'],
+    [`function f(a = { x: ${E}(payload) }) {}`, 'no-eval'],
+    [`function f(a = ${E}(payload)) {}`, 'no-eval'],
+    [`function f(${E} = [${E}(payload)]) {}`, 'no-eval'],
+    [`function f({ [${E}]: x }) {}`, 'no-eval'],
+    [`const f = (a = [${E}(payload)]) => a;`, 'no-eval'],
+    [`class C { m(a = [${E}(payload)]) {} }`, 'no-eval'],
+    [`const o = { m(a = [${E}(payload)]) {} };`, 'no-eval'],
+    [`const o = { m(a = { ...${FN}(payload) }) {} };`, 'no-new-function'],
+    [`try {} catch ({ x = [${E}(payload)] }) {}`, 'no-eval'],
+  ];
+
+  for (const [code, rule] of positives) {
+    const astViolations = scanSourceText(code, 'valid.mjs');
+    assert.ok(
+      astViolations.some((v) => v.rule === rule),
+      `AST mode must flag ${rule} in ${JSON.stringify(code)}, got ${JSON.stringify(astViolations)}`,
+    );
+    const detailed = scanSourceDetailed(brokenFragment(code), 'broken.js');
+    assert.equal(detailed.meta.parseFallback, true, `fixture must exercise tokenizer fallback: ${JSON.stringify(code)}`);
+    const hits = detailed.violations.filter((v) => v.rule === rule);
+    assert.equal(
+      hits.length,
+      1,
+      `${JSON.stringify(code)} must flag ${rule} exactly once in fallback, got ${JSON.stringify(detailed.violations)}`,
+    );
+    assert.equal(hits[0].severity, 'error', `fallback hit must stay error-severity: ${JSON.stringify(hits[0])}`);
+    assert.deepEqual(
+      normalizeRulePositions(detailed.violations, -1),
+      normalizeRulePositions(astViolations, 0),
+      `fallback must match AST mode for ${JSON.stringify(code)}`,
+    );
+  }
+
+  const bindingNegatives = [
+    `function f(${E}){ return; }`,
+    `function f([${E}]) {}`,
+    `function f({ ${E}: x }) {}`,
+    `function f({ ${E} }) {}`,
+    `function f({ ${E} = 1 }) {}`,
+    `function f({ a: ${E} = 1 }) {}`,
+    `function f({ a: [${E} = 1] }) {}`,
+    `function f({ a: { ${E}: y } }) {}`,
+    `function f([{ ${E} }]) {}`,
+    `function g(...${E}) {}`,
+    `const f = ([${E}]) => {};`,
+    `const f = ({ ${E} }) => {};`,
+    `const f = (...${E}) => {};`,
+    `const f = (${E}) => {};`,
+    `try {} catch (${E}) {}`,
+    `try {} catch ([${E}]) {}`,
+    `try {} catch ({ ${E} }) {}`,
+    `try {} catch ({ ${E}: x }) {}`,
+    `function f(${E} = 1) {}`,
+  ];
+
+  for (const code of bindingNegatives) {
+    const astViolations = scanSourceText(code, 'valid.mjs');
+    assert.deepEqual(astViolations, [], `binding identifier in ${JSON.stringify(code)} must stay clean in AST mode, got ${JSON.stringify(astViolations)}`);
+    const detailed = scanSourceDetailed(brokenFragment(code), 'broken.js');
+    assert.equal(detailed.meta.parseFallback, true, `fixture must exercise tokenizer fallback: ${JSON.stringify(code)}`);
+    assert.deepEqual(
+      normalizeRulePositions(detailed.violations, -1),
+      normalizeRulePositions(astViolations, 0),
+      `binding identifier in ${JSON.stringify(code)} must stay clean in fallback, got ${JSON.stringify(detailed.violations)}`,
+    );
+  }
+
+  const usageAfterBinding = `function f(${E}){ return ${E}; }`;
+  const usageAst = scanSourceText(usageAfterBinding, 'valid.mjs');
+  const usageFallback = scanSourceDetailed(brokenFragment(usageAfterBinding), 'broken.js');
+  assert.deepEqual(
+    normalizeRulePositions(usageFallback.violations, -1),
+    normalizeRulePositions(usageAst, 0),
+    'a binding parameter named eval must not hide the body reference',
+  );
+  assert.equal(usageFallback.violations.length, 1, `body reference must be reported exactly once: ${JSON.stringify(usageFallback.violations)}`);
+  assert.equal(usageFallback.violations[0].col, usageAfterBinding.lastIndexOf(E) + 1, 'reported column must point at the body reference');
+});
