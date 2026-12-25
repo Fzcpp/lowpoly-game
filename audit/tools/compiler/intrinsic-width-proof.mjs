@@ -55,6 +55,7 @@ export const INTRINSIC_WIDTH_REASON_CODES = Object.freeze({
   UNPROVEN_VALUE_IN_EFFECT: 'unproven-value-in-effect',
   DIRECTION_RTL_NOT_L1_COMPATIBLE: 'direction-rtl-not-l1-compatible',
   ATTRIBUTE_SOURCE_CONFLICT: 'attribute-source-conflict',
+  CONTEXT_SOURCE_CONFLICT: 'context-source-conflict',
 });
 
 const PX_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))px$/i;
@@ -1399,15 +1400,26 @@ function normalizeClassAttr(str) {
   return String(str).trim().replace(/\s+/g, ' ');
 }
 
+function hasRawStringClassSource(node, stringsPool) {
+  if (Array.isArray(node)) return Boolean(stringsPool && typeof stringsPool[node[2]] === 'string');
+  if (!node || typeof node !== 'object') return false;
+  const candidates = [node.staticClasses, node.className, node.staticClassList, node.classes];
+  if (isPlainObj(node.attrs)) candidates.push(node.attrs.class);
+  if (isPlainObj(node.attributes)) candidates.push(node.attributes.class);
+  if (node.staticClassListStrIdx !== undefined && stringsPool) candidates.push(stringsPool[node.staticClassListStrIdx]);
+  return candidates.some((v) => typeof v === 'string');
+}
+
 function resolveClassInfo(node, stringsPool) {
   const sources = collectClassSources(node, stringsPool);
-  if (sources.length === 0) return { attrString: undefined, classes: [], conflict: false, sources };
+  if (sources.length === 0) return { attrString: undefined, classes: [], conflict: false, sources, syntheticString: false };
   const normSources = sources.map(normalizeClassAttr);
   const firstNorm = normSources[0];
   const conflict = normSources.some((s) => s !== firstNorm);
   const authoritative = firstNorm;
   const classes = authoritative.split(' ').filter(Boolean);
-  return { attrString: authoritative, classes, conflict, sources: normSources };
+  const syntheticString = !hasRawStringClassSource(node, stringsPool);
+  return { attrString: authoritative, classes, conflict, sources: normSources, syntheticString };
 }
 
 // Strip CSS comments with a quote-aware state machine so comment markers inside strings ('a/*b') are preserved.
@@ -1609,21 +1621,18 @@ function resolveDirInfo(node) {
 }
 
 function resolveIdInfo(node) {
-  const vals = [];
   const rawStrs = [];
-  if (!node || typeof node !== 'object' || Array.isArray(node)) return { value: undefined, conflict: false, sources: vals, attrPresent: false, rawSources: rawStrs };
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return { value: undefined, conflict: false, sources: [], attrPresent: false, rawSources: rawStrs };
   const add = (raw) => {
     if (raw === undefined || raw === null) return;
     if (typeof raw === 'object') return;
     const rs = String(raw);
     if (!rawStrs.includes(rs)) rawStrs.push(rs);
-    const v = rs.trim();
-    if (!vals.includes(v)) vals.push(v);
   };
   add(node.id);
   if (isPlainObj(node.attrs)) add(node.attrs.id);
   if (isPlainObj(node.attributes)) add(node.attributes.id);
-  return { value: vals.length > 0 ? vals[0] : undefined, conflict: vals.length > 1, sources: vals, attrPresent: vals.length > 0, rawSources: rawStrs };
+  return { value: rawStrs.length > 0 ? rawStrs[0] : undefined, conflict: rawStrs.length > 1, sources: rawStrs.slice(), attrPresent: rawStrs.length > 0, rawSources: rawStrs.slice() };
 }
 
 function hasAnyNodeSourceConflict(node, stringsPool) {
@@ -1869,6 +1878,27 @@ function selectorUsesStyleAttr(chainAst) {
     for (const pc of comp.pseudoClasses || []) {
       if (Array.isArray(pc.selectors)) {
         for (const sub of pc.selectors) if (selectorUsesStyleAttr(sub)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Attribute selectors on `class` other than presence [class] or token-list ~=[...] compare the literal
+// serialized attribute string. When a node's class info comes ONLY from array/Set `classes` sources (no raw
+// string source), the serialized string order/spacing is not proven, so such selectors are uncertain.
+function selectorUsesClassStringForm(chainAst) {
+  if (!Array.isArray(chainAst)) return false;
+  for (let i = 0; i < chainAst.length; i += 2) {
+    const comp = chainAst[i];
+    if (!comp) continue;
+    for (const a of comp.attributes || []) {
+      if (String(a.name).toLowerCase() !== 'class') continue;
+      if (a.op !== null && a.op !== undefined && a.op !== '~=') return true;
+    }
+    for (const pc of comp.pseudoClasses || []) {
+      if (Array.isArray(pc.selectors)) {
+        for (const sub of pc.selectors) if (selectorUsesClassStringForm(sub)) return true;
       }
     }
   }
@@ -2123,7 +2153,12 @@ function buildSelfAttrVariants(baseSelf, node, stringsPool) {
     variants = next;
   }
   if (variants.length <= 1) return [baseSelf];
-  return variants.map((attrs) => ({ ...baseSelf, attrs }));
+  return variants.map((attrs) => {
+    const nextSelf = { ...baseSelf, attrs };
+    if (Object.prototype.hasOwnProperty.call(attrs, 'id')) nextSelf.id = attrs.id;
+    else delete nextSelf.id;
+    return nextSelf;
+  });
 }
 
 function chainHasSiblingCombinator(chainAst) {
@@ -2281,6 +2316,13 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
   const contextEntitiesHaveConflict = (Array.isArray(stateContext.prevSiblings) && stateContext.prevSiblings.some((s) => s.hasAttrSourceConflict))
     || (Array.isArray(stateContext.ancestors) && stateContext.ancestors.some((s) => s.hasAttrSourceConflict));
 
+  const selfClassSynthetic = Boolean(info.node && resolveClassInfo(info.node, stringsPool).syntheticString);
+  const contextClassSynthetic = Boolean(
+    (Array.isArray(info.ancestorNodesNearestFirst) && info.ancestorNodesNearestFirst.some((n) => resolveClassInfo(n, stringsPool).syntheticString))
+    || (Array.isArray(info.prevSiblingNodes) && info.prevSiblingNodes.some((n) => resolveClassInfo(n, stringsPool).syntheticString)),
+  );
+  const anyClassSynthetic = selfClassSynthetic || contextClassSynthetic;
+
   const selfVariants = buildSelfAttrVariants(stateContext.self, info.node || {}, stringsPool);
   const selfVariantList = selfVariants.tooMany ? [stateContext.self] : selfVariants;
   let order = 0;
@@ -2366,6 +2408,13 @@ function computeResolvedStyleMap(info, flatRules, model, opts, contextFlags) {
       definitelyMatched = false;
       definitelyNotMatched = false;
       if (!reasonLabel) reasonLabel = variantSplit ? 'attribute-source-variant-divergence' : 'context-entity-attribute-conflict';
+    }
+
+    if (anyClassSynthetic && selectorUsesClassStringForm(parsed.chainAst)) {
+      isUncertain = true;
+      definitelyMatched = false;
+      definitelyNotMatched = false;
+      if (!reasonLabel) reasonLabel = 'class-attr-string-from-array-source-unproven';
     }
 
     if (isUncertain && riskRelevant && !exemptFromExternalUncertainty) {
@@ -2503,6 +2552,45 @@ function computePrevSiblingsForAncestorNode(nodeObj, model) {
   return null; // external host ancestors & template roots: prev siblings unknown unless explicitly provided
 }
 
+function siblingSignatureForCompare(sib, stringsPool) {
+  if (sib === null || sib === undefined) return 'null';
+  if (typeof sib !== 'object') return 'primitive:' + String(sib);
+  const idInfo = resolveIdInfo(sib);
+  return JSON.stringify({
+    tag: tagOfNode(sib, stringsPool),
+    classes: normalizeClasses(sib, stringsPool),
+    id: idInfo.attrPresent ? idInfo.value : null,
+    hasConflict: hasAnyNodeSourceConflict(sib, stringsPool),
+  });
+}
+
+function prevSiblingListsEqual(a, b, stringsPool) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (siblingSignatureForCompare(a[i], stringsPool) !== siblingSignatureForCompare(b[i], stringsPool)) return false;
+  }
+  return true;
+}
+
+function explicitStructuralConflictsWithPrevCount(nodeObj, prevCount) {
+  if (!nodeObj || typeof nodeObj !== 'object' || !isPlainObj(nodeObj.structural)) return false;
+  const st = nodeObj.structural;
+  if (typeof st.prevSiblingCount === 'number' && st.prevSiblingCount !== prevCount) return true;
+  if (typeof st.index === 'number' && st.index !== prevCount + 1) return true;
+  if (typeof st.siblingCount === 'number' && st.siblingCount < prevCount + 1) return true;
+  return false;
+}
+
+function structuralWithKnownPrev(baseStructural, nodeObj, prevList, stringsPool) {
+  const out = { ...(baseStructural || {}) };
+  const prevCount = prevList.length;
+  out.prevSiblingCount = prevCount;
+  out.index = prevCount + 1;
+  const tag = tagOfNode(nodeObj, stringsPool);
+  out.typeIndex = 1 + prevList.filter((sib) => tagOfNode(sib, stringsPool) === tag).length;
+  return out;
+}
+
 function findTargetAndAncestors(slot, ctx, model) {
   const { flat, parentIdx, childrenOfParent, rawIndexOf } = model;
 
@@ -2637,62 +2725,116 @@ function findTargetAndAncestors(slot, ctx, model) {
 
   const nodeFlatIdxOf = (n) => (model.hasNodes && n ? (rawIndexOf.has(n) ? rawIndexOf.get(n) : (flat.indexOf(n) >= 0 ? flat.indexOf(n) : null)) : null);
 
+  const prevConflictDetails = [];
+  const stringsPool = model.stringsPool;
+  const reconciledAncByNode = new Map();
   const rootChainInfos = ancestorsRootFirst.map((a, i) => {
     const fIdx = nodeFlatIdxOf(a);
     const higherAncRootFirst = ancestorsRootFirst.slice(0, i);
     const isTemplateRootHere = a && a === templateRootNode;
-    // Prev siblings: for nodes inside model use model.childrenOfParent; for template root without host context, prev siblings above root unknown:
+    const isDocRootHere = Boolean(isExplicitDocRoot && isTemplateRootHere);
     const prevForFlat = computePrevSiblingsForFlatIdx(fIdx, model);
     let prevSibs = prevForFlat || [];
     let knowsPrev = prevForFlat !== null;
     const nodeExplicitPrev = a && Array.isArray(a.prevSiblings) ? a.prevSiblings : null;
     if (nodeExplicitPrev !== null) { knowsPrev = true; prevSibs = nodeExplicitPrev; }
-    if (isExplicitDocRoot && isTemplateRootHere) { knowsPrev = true; prevSibs = []; }
+    if (isDocRootHere) { knowsPrev = true; prevSibs = []; }
+    if (prevForFlat !== null && nodeExplicitPrev !== null && !prevSiblingListsEqual(nodeExplicitPrev, prevForFlat, stringsPool)) {
+      prevConflictDetails.push('chain node prevSiblings array conflicts with model-derived preceding siblings');
+    }
+    if (isDocRootHere && nodeExplicitPrev !== null && nodeExplicitPrev.length > 0) {
+      prevConflictDetails.push('document root node has non-empty explicit prevSiblings');
+    }
+    let structural = buildStructuralWrapped(a, fIdx);
+    if (knowsPrev) {
+      if (explicitStructuralConflictsWithPrevCount(a, prevSibs.length)) {
+        prevConflictDetails.push('chain node explicit structural index/prevSiblingCount conflicts with known prevSiblings length');
+      }
+      if (!isDocRootHere) structural = structuralWithKnownPrev(structural, a, prevSibs, stringsPool);
+    }
+    reconciledAncByNode.set(a, { structural, prevSibs, knowsPrev });
     return {
       node: a,
       flatIdx: fIdx,
       ancestorNodesNearestFirst: higherAncRootFirst.slice().reverse(),
-      ancestorStructuresNearestFirst: higherAncRootFirst.slice().reverse().map((ancNode) => buildStructuralWrapped(ancNode, nodeFlatIdxOf(ancNode))),
+      ancestorStructuresNearestFirst: higherAncRootFirst.slice().reverse().map((ancNode) => {
+        const rec = reconciledAncByNode.get(ancNode);
+        return rec ? rec.structural : buildStructuralWrapped(ancNode, nodeFlatIdxOf(ancNode));
+      }),
       prevSiblingNodes: knowsPrev ? prevSibs : [],
       knowsPrevSiblingsForSelf: knowsPrev,
-      structural: buildStructuralWrapped(a, fIdx),
+      structural,
       externalAboveUnknown: i === 0 ? externalAboveUnknown : false, // i===0 is root-most chain node
     };
   });
 
   let targetInfo = null;
   if (targetNode) {
-    const prevSiblingNodes = [];
+    let prevSiblingNodes = [];
     let knowsPrevSiblings = false;
     const isTargetTemplateRoot = targetNode === templateRootNode && targetFlatIdx !== null && parentIdx[targetFlatIdx] === null;
-    if (targetFlatIdx !== null && !isTargetTemplateRoot) {
+    const isDocRootTarget = Boolean(isExplicitDocRoot && isTargetTemplateRoot);
+
+    const explicitPrevSources = [];
+    if (slot && Array.isArray(slot.prevSiblings)) explicitPrevSources.push({ label: 'slot.prevSiblings', list: slot.prevSiblings });
+    if (Array.isArray(ctx.prevSiblings)) explicitPrevSources.push({ label: 'ctx.prevSiblings', list: ctx.prevSiblings });
+    if (Array.isArray(targetNode.prevSiblings)) explicitPrevSources.push({ label: 'targetNode.prevSiblings', list: targetNode.prevSiblings });
+
+    let modelPrevList = null;
+    if (targetFlatIdx !== null && model.hasNodes && !isTargetTemplateRoot) {
       const p = parentIdx[targetFlatIdx];
-      const sibs = childrenOfParent.get(p) || [];
-      const pos = sibs.indexOf(targetFlatIdx);
-      if (pos > 0) for (let k = pos - 1; k >= 0; k -= 1) prevSiblingNodes.push(flat[sibs[k]]);
-      knowsPrevSiblings = true;
-    } else if (isTargetTemplateRoot && !isExplicitDocRoot) {
-      if (knowsPrevExplicit) {
-        const arr = (slot && Array.isArray(slot.prevSiblings)) ? slot.prevSiblings : (Array.isArray(ctx.prevSiblings) ? ctx.prevSiblings : []);
-        prevSiblingNodes.push(...arr);
-        knowsPrevSiblings = true;
-      } else {
-        knowsPrevSiblings = false;
+      if (p !== null && p !== undefined) {
+        const sibs = childrenOfParent.get(p) || [];
+        const pos = sibs.indexOf(targetFlatIdx);
+        if (pos >= 0) {
+          modelPrevList = [];
+          for (let k = pos - 1; k >= 0; k -= 1) modelPrevList.push(flat[sibs[k]]);
+        }
       }
-    } else if (targetFlatIdx !== null && isExplicitDocRoot && isTargetTemplateRoot) {
-      knowsPrevSiblings = true; // document root <html> has no preceding element siblings
-    } else if (knowsPrevExplicit) {
-      const arr = (slot && Array.isArray(slot.prevSiblings)) ? slot.prevSiblings : (Array.isArray(ctx.prevSiblings) ? ctx.prevSiblings : targetNode.prevSiblings);
-      prevSiblingNodes.push(...arr);
-      knowsPrevSiblings = true;
     }
+
+    if (isDocRootTarget) {
+      knowsPrevSiblings = true;
+      prevSiblingNodes = [];
+      for (const src of explicitPrevSources) {
+        if (src.list.length !== 0) prevConflictDetails.push(src.label + ' non-empty on explicit document root (expected 0 preceding element siblings)');
+      }
+    } else if (modelPrevList !== null) {
+      knowsPrevSiblings = true;
+      prevSiblingNodes = modelPrevList.slice();
+      for (const src of explicitPrevSources) {
+        if (!prevSiblingListsEqual(src.list, modelPrevList, stringsPool)) {
+          prevConflictDetails.push(src.label + ' conflicts with model-derived preceding siblings for non-root target');
+        }
+      }
+    } else if (explicitPrevSources.length > 0) {
+      knowsPrevSiblings = true;
+      prevSiblingNodes = explicitPrevSources[0].list.slice();
+      for (let k = 1; k < explicitPrevSources.length; k += 1) {
+        if (!prevSiblingListsEqual(explicitPrevSources[k].list, prevSiblingNodes, stringsPool)) {
+          prevConflictDetails.push(explicitPrevSources[k].label + ' conflicts with ' + explicitPrevSources[0].label + ' (distinct prevSiblings sources disagree)');
+        }
+      }
+    }
+
+    let targetStructural = buildStructuralWrapped(targetNode, targetFlatIdx !== null ? targetFlatIdx : nodeFlatIdxOf(targetNode));
+    if (knowsPrevSiblings) {
+      if (explicitStructuralConflictsWithPrevCount(targetNode, prevSiblingNodes.length)) {
+        prevConflictDetails.push('targetNode.structural index/prevSiblingCount conflicts with explicit prevSiblings length (' + prevSiblingNodes.length + ')');
+      }
+      if (!isDocRootTarget) targetStructural = structuralWithKnownPrev(targetStructural, targetNode, prevSiblingNodes, stringsPool);
+    }
+
     targetInfo = {
       node: targetNode,
       flatIdx: targetFlatIdx,
       ancestorNodesNearestFirst: ancestorsRootFirst.slice().reverse(),
-      ancestorStructuresNearestFirst: ancestorsRootFirst.slice().reverse().map((ancNode) => buildStructuralWrapped(ancNode, nodeFlatIdxOf(ancNode))),
+      ancestorStructuresNearestFirst: ancestorsRootFirst.slice().reverse().map((ancNode) => {
+        const rec = reconciledAncByNode.get(ancNode);
+        return rec ? rec.structural : buildStructuralWrapped(ancNode, nodeFlatIdxOf(ancNode));
+      }),
       prevSiblingNodes,
-      structural: buildStructuralWrapped(targetNode, targetFlatIdx !== null ? targetFlatIdx : nodeFlatIdxOf(targetNode)),
+      structural: targetStructural,
       knowsAncestorsForSelf: ancestorsRootFirst.length > 0 || Boolean(isExplicitDocRoot),
       knowsPrevSiblingsForSelf: knowsPrevSiblings,
       externalAboveUnknown: isTargetTemplateRoot || internalAncRootFirst.length === 0 ? externalAboveUnknown : externalAboveUnknown,
@@ -2710,6 +2852,7 @@ function findTargetAndAncestors(slot, ctx, model) {
     externalAboveUnknown,
     templateRootNode,
     isExplicitDocRoot,
+    prevConflictDetails,
   };
 }
 
@@ -2900,9 +3043,6 @@ function evaluateElementWidth(map, env) {
       if (!(Number.isFinite(flex.fg) && flex.fg === 0)) {
         return { fixed: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.FLEX_ITEM_UNPROVEN_FLEX, evidence: [`flex item flex-basis:${flex.fbRaw} has flex-grow:${flex.fgRaw} != 0 (can stretch into leftover space affected by sibling text)`] };
       }
-      if (!env.cbFixed) {
-        return { fixed: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.PERCENTAGE_UNPROVEN_CONTAINING_BLOCK, evidence: [`flex item flex-basis:${flex.fbRaw} sits inside unproven-width flex container (${env.cbLabel})`] };
-      }
       const maxBad = maxLessThanPx(flex.fbL.value, `flex-basis:${flex.fbRaw}`);
       if (maxBad) return maxBad;
       const minPx = mm.minL.kind === 'px' ? Math.max(0, mm.minL.value) : 0;
@@ -2931,9 +3071,6 @@ function evaluateElementWidth(map, env) {
       }
       if (!(Number.isFinite(flex.fg) && flex.fg === 0)) {
         return { fixed: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.FLEX_ITEM_UNPROVEN_FLEX, evidence: [`flex item width:${wL.raw} has flex-grow:${flex.fgRaw} != 0 (stretches into leftover main-axis space)`] };
-      }
-      if (!env.cbFixed) {
-        return { fixed: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.PERCENTAGE_UNPROVEN_CONTAINING_BLOCK, evidence: [`flex item width:${wL.raw} sits inside unproven-width flex container (${env.cbLabel})`] };
       }
       const maxBad = maxLessThanPx(wL.value, `width:${wL.raw}`);
       if (maxBad) return maxBad;
@@ -3240,7 +3377,10 @@ function blockifyDisplayForContainerItem(display) {
 function resolveGlobalDisplay(rawDisplay, uaDisplay, parentResolvedDisplay, hasKnownDomParent) {
   if (rawDisplay === undefined || rawDisplay === null || rawDisplay === "") return uaDisplay;
   const r = normVal(rawDisplay);
-  if (r === "initial" || r === "unset" || r === "revert" || r === "revert-layer") return uaDisplay;
+  // CSS Cascading: initial/unset resolve to the property's initial value ('inline'), NOT UA display.
+  // Only revert/revert-layer roll back to UA origin (and revert-layer is conservative here since @layer rules are non-flat).
+  if (r === "initial" || r === "unset") return LONGHAND_INITIAL_VALUES.display;
+  if (r === "revert" || r === "revert-layer") return uaDisplay;
   if (r === "inherit") return hasKnownDomParent ? parentResolvedDisplay : null;
   return r;
 }
@@ -3334,6 +3474,13 @@ function runSlotProof(slot, ctx, opts, prepared) {
   const located = findTargetAndAncestors(slot, ctx, model);
   if (located.cycle) {
     return { proven: false, reasonCode: INTRINSIC_WIDTH_REASON_CODES.ANCESTOR_CYCLE, evidence: ['cycle detected in ancestor/parent chain'] };
+  }
+  if (located.prevConflictDetails && located.prevConflictDetails.length > 0) {
+    return {
+      proven: false,
+      reasonCode: INTRINSIC_WIDTH_REASON_CODES.CONTEXT_SOURCE_CONFLICT,
+      evidence: located.prevConflictDetails.slice(0, 6),
+    };
   }
 
   const chainInfos = located.rootChainInfos.slice();
@@ -3515,8 +3662,8 @@ function runSlotProof(slot, ctx, opts, prepared) {
     const parentWm = (dp !== null && dp !== undefined && dp >= 0) ? resolvedWritingMode[dp] : 'horizontal-tb';
     const rawWm = maps[i].values.get('writing-mode');
     const w = rawWm === undefined ? 'inherit' : normVal(rawWm);
-    if (w === 'inherit') resolvedWritingMode[i] = parentWm;
-    else if (w === 'initial' || w === 'unset' || w === 'revert' || w === 'revert-layer') resolvedWritingMode[i] = 'horizontal-tb';
+    if (w === 'inherit' || w === 'unset') resolvedWritingMode[i] = parentWm;
+    else if (w === 'initial' || w === 'revert' || w === 'revert-layer') resolvedWritingMode[i] = 'horizontal-tb';
     else resolvedWritingMode[i] = w;
   }
 
@@ -3657,11 +3804,13 @@ function runSlotProof(slot, ctx, opts, prepared) {
       };
     }
 
+    const isDocRootNode = Boolean((idx === 0 && located.isExplicitDocRoot) || (chainInfos[idx].node && chainInfos[idx].node.isDocumentRoot === true));
     return {
       cbFixed: hasExternalFixedCb || hasFixedViewport,
       cbLabel: hasExternalFixedCb ? `explicit containingBlockWidthPx=${externalCbPx}px` : (hasFixedViewport ? `viewport (${viewportWidthPx}px)` : 'unproven root containing block'),
       isFlexItem: false,
       isGridItem: false,
+      layoutParentUnproven: !isDocRootNode,
       cbNodeIndex: -1,
     };
   };
@@ -3684,6 +3833,14 @@ function runSlotProof(slot, ctx, opts, prepared) {
     const env = cbEnvForNode(i);
     const evaluated = evaluateElementWidth(map, { ...env, label: i === lastIdx ? 'slot element' : `chain[${i}]` });
     results[i] = { ...evaluated, display: disp };
+    if (i !== lastIdx && env.layoutParentUnproven && results[i].fixed && !ABSOLUTE_POSITIONS.has(resolvedPositionArr[i] || 'static')) {
+      results[i] = {
+        fixed: false,
+        reasonCode: INTRINSIC_WIDTH_REASON_CODES.FLEX_ITEM_PARENT_UNPROVEN,
+        display: disp,
+        evidence: [...(results[i].evidence || []), `chain[${i}] in-flow layout parent above known chain is unproven (cannot rule out flex/grid item shrink/auto-min-size changing chain[${i}] width with text)`],
+      };
+    }
 
     // For out-of-flow elements, evaluateElementWidth doesn't check % horizontal padding / left+right overconstraint:
     // enforce right here for every chain element (and stricter below for target):
@@ -3767,6 +3924,14 @@ function runSlotProof(slot, ctx, opts, prepared) {
   }
 
   if (softUncertainBlocker) return softUncertainBlocker;
+
+  if (targetCbEnv.layoutParentUnproven && !ABSOLUTE_POSITIONS.has(targetPos)) {
+    return {
+      proven: false,
+      reasonCode: INTRINSIC_WIDTH_REASON_CODES.FLEX_ITEM_PARENT_UNPROVEN,
+      evidence: [...targetRes.evidence, 'in-flow target direct layout parent is missing from known chain or its display is unresolved (layoutParentIndexOf -1/null); cannot hardcode isFlexItem:false/isGridItem:false because default flex-shrink:1 + min-width:auto or grid auto track/min-width:auto can make used width depend on text'],
+    };
+  }
 
   const evidence = [...targetRes.evidence, ...sideEffects.advisories];
   if (opts.allowComputedStyleOverlay !== true && ((slot && slot.computedStyle != null) || (located.targetInfo && located.targetInfo.node && located.targetInfo.node.computedStyle != null))) {

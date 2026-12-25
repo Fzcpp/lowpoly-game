@@ -402,6 +402,7 @@ test('positive composition: ancestor 100% chain, min=max px lock, box-sizing:bor
         { tag: 'div', parentLocalIndex: 0, style: 'width: 50%;' },
         { tag: 'div', parentLocalIndex: 1, style: 'width: 100%;' },
       ],
+      ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }],
     },
   );
   assert.equal(chain.proven, true);
@@ -410,7 +411,7 @@ test('positive composition: ancestor 100% chain, min=max px lock, box-sizing:bor
   // 1b) Same chain via explicit ancestors array (nearest-first):
   const chainExplicit = proveIntrinsicWidthIsolation(
     { type: 'text', style: { width: '100%', display: 'block' } },
-    { ancestors: [{ tag: 'div', style: 'width: 50%' }, { tag: 'div', style: 'width: 300px' }] },
+    { ancestors: [{ tag: 'div', style: 'width: 50%' }, { tag: 'div', style: 'width: 300px' }, { tag: 'section', style: 'display:block; width: 1600px' }] },
   );
   assert.equal(chainExplicit.proven, true);
   assert.equal(chainExplicit.reasonCode, 'ancestor-100-percent-chain');
@@ -418,7 +419,7 @@ test('positive composition: ancestor 100% chain, min=max px lock, box-sizing:bor
   // 2) min-width === max-width identical px lock with width:auto:
   const lock = proveIntrinsicWidthIsolation(
     { type: 'text', style: { display: 'block', 'min-width': '120px', 'max-width': '120px', 'white-space': 'nowrap', overflow: 'hidden' } },
-    { containingBlockWidthPx: 500 },
+    { containingBlockWidthPx: 500, ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] },
   );
   assert.equal(lock.proven, true);
   assert.equal(lock.reasonCode, 'min-max-px-lock');
@@ -427,7 +428,7 @@ test('positive composition: ancestor 100% chain, min=max px lock, box-sizing:bor
   // 3) box-sizing:border-box with fixed padding/border still has fixed border-box width:
   const borderBox = proveIntrinsicWidthIsolation(
     { type: 'text', style: { display: 'block', width: '160px', boxSizing: 'border-box', paddingLeft: '10px', paddingRight: '10px', border: '2px solid #000' } },
-    null,
+    { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] },
   );
   assert.equal(borderBox.proven, true);
   assert.equal(borderBox.provenWidthPx, 160);
@@ -440,6 +441,7 @@ test('positive composition: ancestor 100% chain, min=max px lock, box-sizing:bor
         { selector: '.score', declarations: 'width: auto;' },
         { selector: '.score.active', declarations: 'width: 175px;' },
       ],
+      ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }],
     },
   );
   assert.equal(specA.proven, true);
@@ -494,6 +496,7 @@ test('positive composition: ancestor 100% chain, min=max px lock, box-sizing:bor
         { tag: 'div', parentLocalIndex: 0, style: 'display: contents' },
         { tag: 'div', parentLocalIndex: 1, style: 'display: block; width: 100%; overflow: hidden; white-space: nowrap' },
       ],
+      ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }],
     },
   );
   assert.equal(contentsAnc.proven, true);
@@ -504,7 +507,7 @@ test('positive composition: ancestor 100% chain, min=max px lock, box-sizing:bor
     { type: 'text', style: { display: 'block', width: '100%', overflow: 'hidden', whiteSpace: 'nowrap' } },
     {
       nodes: [{ tag: 'div', style: 'width: auto' }],
-      ancestors: [{ tag: 'section', style: 'width: 260px' }],
+      ancestors: [{ tag: 'section', style: 'width: 260px' }, { tag: 'div', style: 'display:block; width: 1600px' }],
     },
   );
   assert.equal(explicitOverNodes.proven, true);
@@ -513,7 +516,7 @@ test('positive composition: ancestor 100% chain, min=max px lock, box-sizing:bor
   // display:table with explicit table-layout:fixed + fixed px width is fixed (auto table-layout is rejected in negatives).
   const fixedTable = proveIntrinsicWidthIsolation(
     { type: 'text', style: { display: 'table', tableLayout: 'fixed', width: '200px' } },
-    null,
+    { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] },
   );
   assert.equal(fixedTable.proven, true);
   assert.equal(fixedTable.reasonCode, 'fixed-px-block-width');
@@ -572,6 +575,7 @@ test('compile-time options policies: default pass-through, preserve-explicit vs 
   // styleRules provided alone enables proof (unless intrinsicWidthProof === false):
   const viaStyleRules = compileAir1Package(mkInput({
     styleRules: [{ selector: '.fixed', style: 'width: 150px' }],
+    styleContext: { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] },
     templates: [{
       templateSourceId: 'test/styleRules-only',
       nodes: [
@@ -662,7 +666,10 @@ test('proveTemplatesIntrinsicWidth batch API returns per-template and flat proof
     },
   ];
   const before = JSON.stringify(templates);
-  const out = proveTemplatesIntrinsicWidth(templates, { rules: [{ selector: 'div', declarations: 'box-sizing: border-box' }] });
+  const out = proveTemplatesIntrinsicWidth(templates, {
+    rules: [{ selector: 'div', declarations: 'box-sizing: border-box' }],
+    ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }],
+  });
   assert.equal(JSON.stringify(templates), before, 'batch API does not mutate templates');
   assert.equal(out.version, INTRINSIC_WIDTH_PROOF_VERSION);
   assert.equal(out.summary.templateCount, 2);
@@ -834,7 +841,7 @@ test('R1 review P1-1 reproductions: flex-basis precedence, column flex-direction
   }
 
   // 5c. Valid unitless zero '0' and '0px' are still accepted:
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', style: 'display:block; width: 0' } }).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', style: 'display:block; width: 0' } }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] }).proven, true);
 });
 
 test('R1 review P1-2 reproductions: display initial/unset/revert/inherit and UA default inline tags (white-list blocks only)', () => {
@@ -847,13 +854,22 @@ test('R1 review P1-2 reproductions: display initial/unset/revert/inherit and UA 
     assert.equal(r.proven, false, `span display:unset must be inline -> false, got ${JSON.stringify(r)}`);
   }
 
-  // initial / unset / revert / revert-layer on span or div -> UA default (span inline, div block):
-  for (const kw of ['initial', 'unset', 'revert', 'revert-layer']) {
-    const rs = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'span', style: `display: ${kw}; width: 150px` }, null);
+  // initial / unset on non-inherited display resolve to CSS initial value 'inline' (NOT UA block), even on div (R10 P1-4):
+  for (const kw of ['initial', 'unset']) {
+    for (const tag of ['span', 'div']) {
+      const r = proveIntrinsicWidthIsolation({ kind: 'text', tag, style: `display: ${kw}; width: 150px` }, null);
+      assert.equal(r.proven, false, `${tag} display:${kw} -> initial value inline -> false`);
+      assert.equal(r.reasonCode, 'inline-non-blockified');
+    }
+  }
+  // revert / revert-layer roll back to UA origin (span inline, div block) — with proven non-flex block parent:
+  for (const kw of ['revert', 'revert-layer']) {
+    const rs = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'span', style: `display: ${kw}; width: 150px` }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] });
     assert.equal(rs.proven, false, `span display:${kw} -> UA inline -> false`);
     assert.equal(rs.reasonCode, 'inline-non-blockified');
-    const rd = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: `display: ${kw}; width: 150px` }, null);
-    assert.equal(rd.proven, true, `div display:${kw} -> UA block -> fixed width true`);
+    const rd = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: `display: ${kw}; width: 150px` }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] });
+    assert.equal(rd.proven, true, `div display:${kw} -> UA block under proven non-flex block parent -> fixed width true`);
+    assert.equal(rd.reasonCode, 'fixed-px-block-width');
   }
 
   // inherit from known parent display:inline -> false; inherit from display:block parent -> true; unknown parent -> false:
@@ -888,11 +904,13 @@ test('R1 review P1-2 reproductions: display initial/unset/revert/inherit and UA 
     assert.equal(r.proven, false, `<${tag}> with only width:150px must be proven=false`);
   }
 
-  // And block tag whitelist does get UA block:
+  // And block tag whitelist does get UA block when direct layout parent is proven non-flex block (R10 P1-3):
   const blockTags = ['div', 'p', 'section', 'article', 'header', 'footer', 'main', 'nav', 'aside', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'h1', 'h6', 'form', 'fieldset', 'figure', 'figcaption', 'blockquote', 'pre', 'details'];
   for (const tag of blockTags) {
-    const r = proveIntrinsicWidthIsolation({ kind: 'text', node: { tag, style: 'width: 150px' } }, null);
-    assert.equal(r.proven, true, `<${tag}> UA block with width:150px should be true, got ${r.reasonCode}`);
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', node: { tag, style: 'width: 150px' } }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] });
+    assert.equal(r.proven, true, `<${tag}> UA block with width:150px under non-flex block parent should be true, got ${r.reasonCode}`);
+    const bare = proveIntrinsicWidthIsolation({ kind: 'text', node: { tag, style: 'width: 150px' } }, null);
+    assert.equal(bare.proven, false, `<${tag}> with unknown host layout parent must NOT hardcode non-flex item (R10 P1-3)`);
   }
 
   // Retain confirmed-good behavior: flex item blockifies inline tags AFTER UA default display:
@@ -930,7 +948,7 @@ test('R1 review P1-3 reproductions: uncertain selectors, :where/:is/:not specifi
   // Non-width uncertain rule (e.g. color) does NOT block width proof:
   assert.equal(proveIntrinsicWidthIsolation(
     { kind: 'text', tag: 'div', style: 'width: 150px' },
-    { rules: [{ selector: '.panel div', declarations: 'color: red' }] },
+    { rules: [{ selector: '.panel div', declarations: 'color: red' }], ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] },
   ).proven, true);
 
   // 1b. Unsupported pseudo-class rule with width declarations (e.g. :has()) conservatively rejected:
@@ -1121,6 +1139,7 @@ test('R1 review P1-3 reproductions: uncertain selectors, :where/:is/:not specifi
             children: [{ tag: 'div', style: 'display: block; width: 100%' }],
           }],
         }],
+        ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }],
       },
     );
     assert.equal(rPos.proven, true, `nested fixed 300px -> 100% -> 100% should prove true: ${JSON.stringify(rPos)}`);
@@ -1132,12 +1151,12 @@ test('R1 review positive cases still proven true (prover is strict, not degenera
     {
       label: 'block div width:150px',
       slot: { kind: 'text', node: { tag: 'div', style: 'width: 150px' } },
-      ctx: null,
+      ctx: { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] },
     },
     {
       label: 'min-width:100px; max-width:100px',
       slot: { kind: 'text', node: { tag: 'div', style: 'min-width: 100px; max-width: 100px' } },
-      ctx: { containingBlockWidthPx: 400 },
+      ctx: { containingBlockWidthPx: 400, ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] },
     },
     {
       label: 'flex:0 0 150px; min-width:0 in fixed flex container',
@@ -1158,6 +1177,7 @@ test('R1 review positive cases still proven true (prover is strict, not degenera
           { tag: 'div', parentLocalIndex: 0, style: 'width: 50%' },
           { tag: 'div', parentLocalIndex: 1, style: 'display: block; width: 100%' },
         ],
+        ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }],
       },
     },
     {
@@ -1396,9 +1416,10 @@ test('R2 review P1-2 reproductions: shorthands (flex-flow, grid-template, grid-a
   }).proven, false);
 
   // border shorthand resets earlier border-left-width: border-left-width:5px; border:none -> 0 (positive), border-left:2px (style none) -> 0:
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; border-left-width: 5px; border: none' }, null).proven, true);
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; border-left: 2px solid #000' }, null).proven, true);
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; border-left-width: 5px; border-style: solid' }, null).proven, true);
+  const nonFlexHostCtx = { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] };
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; border-left-width: 5px; border: none' }, nonFlexHostCtx).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; border-left: 2px solid #000' }, nonFlexHostCtx).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; border-left-width: 5px; border-style: solid' }, nonFlexHostCtx).proven, true);
 
   // place-self / place-items expansion tracked (justify-self changes width:auto stretch on grid item):
   assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: auto; place-self: center' }, { ancestors: [{ tag: 'div', style: 'width:300px' }] }).proven, false);
@@ -1535,12 +1556,12 @@ test('R2 non-P1 observations & property fallback whitelist guards', () => {
   // 3) Negative min-width / negative width invalid declaration dropped (does not clobber prior valid value):
   {
     // min-width:50px then invalid min-width:-50px (dropped by browser): min-width stays 50px (< width 150px) -> width stays 150px fixed -> true!
-    const rMin = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; min-width: 50px; min-width: -50px' }, null);
+    const rMin = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; min-width: 50px; min-width: -50px' }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] });
     assert.equal(rMin.proven, true, `negative min-width is invalid CSS and dropped so earlier min-width:50px survives: ${JSON.stringify(rMin)}`);
     assert.equal(rMin.provenWidthPx, 150);
 
     // Negative width dropped: width:100px then width:-50px -> width remains 100px fixed -> true; bare width:-50px only -> dropped -> width:auto -> false!
-    const rW1 = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 100px; width: -50px' }, null);
+    const rW1 = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 100px; width: -50px' }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] });
     assert.equal(rW1.proven, true);
     assert.equal(rW1.provenWidthPx, 100);
     const rW2 = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'display: block; width: -50px' }, null);
@@ -1549,7 +1570,7 @@ test('R2 non-P1 observations & property fallback whitelist guards', () => {
 
   // 4) Unmodeled layout-affecting properties rejected (inline-size, inset*, zoom, top/bottom):
   for (const decl of ['inline-size: 120px', 'block-size: 40px', 'inset: 0', 'inset-inline-start: 10px', 'zoom: 1.5', 'width: 150px; zoom: 2', 'top: 10px', 'transform: translateX(0)', 'inline-size: auto']) {
-    const r = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: `display: block; width: 150px; ${decl}` }, null);
+    const r = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: `display: block; width: 150px; ${decl}` }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] });
     // Note: `transform: translateX(0)` IS modeled (createsContainingBlock for descendants, does NOT change own width):
     if (decl.startsWith('transform:')) {
       assert.equal(r.proven, true, `own transform does not change own box width: ${JSON.stringify(r)}`);
@@ -1560,7 +1581,7 @@ test('R2 non-P1 observations & property fallback whitelist guards', () => {
   }
 
   // Pure decorative properties from safe whitelist do NOT block proof:
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; color: red; opacity: 0.8; visibility: visible; text-decoration: underline' }, null).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; color: red; opacity: 0.8; visibility: visible; text-decoration: underline' }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] }).proven, true);
 
   // 5) Required flex positive cases stay true:
   for (const flexDecl of ['flex: none', 'flex: 0 0 auto']) {
@@ -1698,7 +1719,7 @@ test('R3 review P1-2 & P1-3 reproductions: var() shorthands and inherit padding 
   assertStrictBitZero({ template: { templateSourceId: 'ui/r3-pad-inherit', nodes: ctx.nodes, slots: [{ name: 't', ownerNodeLocalIndex: 2 }] } }, 'padding:inherit');
 
   // Later valid explicit longhand DOES overwrite an earlier unresolved shorthand (true CSS cascade — no false negative):
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'padding: inherit; padding-left: 0px; padding-right: 0px; width: 150px; display: block' }, null).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'padding: inherit; padding-left: 0px; padding-right: 0px; width: 150px; display: block' }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] }).proven, true);
 });
 
 test('shorthand completeness invariant: parameterized sweep over SHORTHAND_CHILDREN_MAP x dangerous override values', () => {
@@ -1752,9 +1773,9 @@ test('shorthand completeness invariant: parameterized sweep over SHORTHAND_CHILD
   }
 
   // Explicit positive safety: `padding: initial` (0px x4) and `margin: initial` (0px x4) are real fixed resets -> true:
-  const pInit = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'display:block; width: 150px; padding-left: 20px; padding: initial' }, null);
+  const pInit = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'display:block; width: 150px; padding-left: 20px; padding: initial' }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] });
   assert.equal(pInit.proven, true, `padding:initial resets all 4 sides to 0px (independent of CB): ${JSON.stringify(pInit)}`);
-  const mInit = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; margin-left: auto; margin: initial' }, null);
+  const mInit = proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; margin-left: auto; margin: initial' }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] });
   assert.equal(mInit.proven, true, `margin:initial resets margins to 0px: ${JSON.stringify(mInit)}`);
 
   console.log(`    [shorthand sweep] checked ${checkedCount} shorthand x dangerous-value combinations, all proven=false`);
@@ -1769,10 +1790,10 @@ test('R3 non-blocking items: direction rtl rejected for L1, contain /\\s+/ split
     ancestors: [{ tag: 'div', style: 'direction: rtl; width: 300px' }],
   }).proven, false);
   // direction:ltr default positive unaffected:
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; direction: ltr' }, null).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; direction: ltr' }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] }).proven, true);
 
   // contain split(/\s+/) check: contain:'size paint' with requireOverflowClip:true passes paint containment check:
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; contain: size paint' }, null, { requireOverflowClip: true }).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; contain: size paint' }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] }, { requireOverflowClip: true }).proven, true);
 
   // from-m0a manifest version matches INTRINSIC_WIDTH_PROOF_VERSION:
   const loaded = loadM0aReport(DEFAULT_M0A_REPORT_PATH);
@@ -1790,7 +1811,7 @@ test('R3 previously approved positive cases remain proven true (no regression)',
     { kind: 'text', tag: 'div', style: 'width: 150px; margin: initial' },
   ];
   for (const p of pos) {
-    const ctx = p.flexParent ? { ancestors: [{ tag: 'div', style: 'display: flex; width: 400px' }] } : { containingBlockWidthPx: 400 };
+    const ctx = p.flexParent ? { ancestors: [{ tag: 'div', style: 'display: flex; width: 400px' }] } : { containingBlockWidthPx: 400, ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] };
     const r = proveIntrinsicWidthIsolation(p, ctx);
     assert.equal(r.proven, true, `positive regression failed for ${p.style}: ${JSON.stringify(r)}`);
   }
@@ -1800,6 +1821,7 @@ test('R3 previously approved positive cases remain proven true (no regression)',
       { tag: 'div', style: 'display: block; width: 400px; transform: translateZ(0)' },
       { tag: 'div', parentLocalIndex: 0, style: 'position: fixed; width: 100%' },
     ],
+    ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }],
   }, { viewportWidthPx: 1280 }).proven, true);
 });
 
@@ -1969,7 +1991,7 @@ test('R4 review P1-2 reproductions: flex longhand calc()/attr() values are not d
       { tag: 'div', parentLocalIndex: 0, style: 'width: 150px; flex-shrink: 0 !important; flex-shrink: calc(2 - 1); min-width: 0px' },
     ],
   }).proven, true, 'important flex-shrink:0 survives non-important later calc() override per CSS cascade');
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px !important; width: var(--w)' }, null).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px !important; width: var(--w)' }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] }).proven, true);
 
   // Later normal important calc still beats earlier normal:
   assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; width: calc(100px) !important' }, null).proven, false);
@@ -1997,10 +2019,11 @@ test('R4 review P1-3 reproductions and all 7 dir attribute cascade combinations'
     ],
   }).proven, false);
   // ③ <div dir="rtl" style="direction:ltr; width:150px"> -> true
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'rtl', style: 'direction: ltr; width: 150px' } }, {}).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'rtl', style: 'direction: ltr; width: 150px' } }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] }).proven, true);
   // ④ <div dir="rtl"> + author rule div { direction: ltr } -> ltr -> true
   assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', attrs: { dir: 'rtl' }, style: 'width: 150px' }, {
     rules: [{ selector: 'div', declarations: 'direction: ltr' }],
+    ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }],
   }).proven, true);
   // ⑤ <div dir="ltr"> + .a { direction: rtl } -> rtl -> false
   assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'ltr', staticClasses: 'a', style: 'width: 150px' } }, {
@@ -2008,7 +2031,7 @@ test('R4 review P1-3 reproductions and all 7 dir attribute cascade combinations'
   }).proven, false);
   // ⑥ dir="auto" (no higher-priority CSS direction override) -> false; and with CSS direction:ltr override -> true
   assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'auto', style: 'width: 150px' } }, {}).proven, false);
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'auto', style: 'direction: ltr; width: 150px' } }, {}).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'auto', style: 'direction: ltr; width: 150px' } }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] }).proven, true);
   // ⑦ node.dir, attrs.dir, attributes.dir all supported:
   for (const field of ['top', 'attrs', 'attributes']) {
     const node = { tag: 'div', style: 'width: 150px' };
@@ -2519,6 +2542,7 @@ test('R5 review P1-2 reproductions: class/dir source consistency and conflict ha
   // 1) staticClasses:'score' and attrs.class:'score' consistent -> [class="score"] with harmless rule does not block:
   assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', staticClasses: 'score', attrs: { class: 'score' }, style: 'width: 150px' } }, {
     rules: [{ selector: '[class="score"]', declarations: 'box-sizing: content-box' }],
+    ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }],
   }).proven, true);
   // 2) staticClasses:'score' and attrs.class:'score' -> [class="score"] { width:auto } DOES match and block!
   assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', staticClasses: 'score', attrs: { class: 'score' } } }, {
@@ -2539,6 +2563,7 @@ test('R5 review P1-2 reproductions: class/dir source consistency and conflict ha
   assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'rtl', attrs: { dir: 'rtl' }, style: 'width: 150px' } }, {}).proven, false);
   assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', dir: 'ltr', attrs: { dir: 'ltr' }, style: 'width: 150px' } }, {
     rules: [{ selector: '[dir="ltr"]', declarations: 'box-sizing: content-box' }],
+    ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }],
   }).proven, true);
 });
 
@@ -2571,7 +2596,7 @@ test('R5 review P1-3 reproductions: shared monotonic localOrder across multiple 
     assert.equal(r.reasonCode, 'attribute-source-conflict');
   }
   // Single source internal declaration order monotonicity (direction:rtl; direction:ltr in same style string -> ltr wins -> true):
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; direction: rtl; direction: ltr' }, null).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', tag: 'div', style: 'width: 150px; direction: rtl; direction: ltr' }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] }).proven, true);
 
   // flex-shrink cross-source order reproduction: node.style flex-shrink:0 (last token) + attrs.style flex-shrink:1 -> false:
   {
@@ -2925,12 +2950,13 @@ test('R6 review P1-3 reproductions: style/class/id/dir multi-source conflicts re
 });
 
 test('R7 hard invariants: single-source and semantically-consistent positive cases do not collapse', () => {
+  const hostAnc = [{ tag: 'section', style: 'display:block; width: 1600px' }];
   // 1) Pure node.style fixed px block:
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', style: 'width: 150px; display: block' } }, null).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', style: 'width: 150px; display: block' } }, { ancestors: hostAnc }).proven, true);
   // Only attrs.style fixed px block:
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', attrs: { style: 'width: 150px; display: block' } } }, null).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', attrs: { style: 'width: 150px; display: block' } } }, { ancestors: hostAnc }).proven, true);
   // 2) Only staticClasses: 'score' + rule .score { display:block; width:150px }:
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', staticClasses: 'score' } }, { rules: [{ selector: '.score', declarations: 'display: block; width: 150px' }] }).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', staticClasses: 'score' } }, { rules: [{ selector: '.score', declarations: 'display: block; width: 150px' }], ancestors: hostAnc }).proven, true);
   // 3) Consistent multi-source class + consistent semantically-equivalent multi-source style (different order/formatting):
   assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: {
     tag: 'div',
@@ -2939,6 +2965,7 @@ test('R7 hard invariants: single-source and semantically-consistent positive cas
     style: 'width:150px; display:block',
   } }, {
     rules: [{ selector: '.score', declarations: 'box-sizing: content-box' }],
+    ancestors: hostAnc,
   }).proven, true, 'semantically equivalent style declarations in different source fields/order are NOT a conflict');
 
   // 4) flex-direction:column parent + flex:0 0 150px; min-width:0 + explicit width:150px with body pure width:1200px rule and hostAnc:
@@ -4044,7 +4071,7 @@ test('R8 review P1-2 reproductions: explicit empty/whitespace class/style/id/dir
   });
   assert.equal(openTemplateDescriptors(abInline)[0].slots[0].slotFlags & 1, 1, 'compileAir1Package strict bit0 must be 1 for clean inline fixed-width node without class');
   // Also explicit staticClasses:'' alone + inline style is one class source (no conflict) and remains proven:true:
-  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', staticClasses: '', style: 'display:block; width:150px' } }).proven, true);
+  assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', staticClasses: '', style: 'display:block; width:150px' } }, { ancestors: [{ tag: 'section', style: 'display:block; width: 1600px' }] }).proven, true);
 });
 
 test('R8 targeted fuzz (>= 5,000 cases mixing subject :is/:where/:not combinator variants and empty/whitespace attribute sources) vs independent mini-DOM oracle', () => {
