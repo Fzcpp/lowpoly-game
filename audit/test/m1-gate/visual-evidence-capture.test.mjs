@@ -23,6 +23,8 @@ import {
   resolveCaptureOutDir,
 } from '../../tools/m1/visual-evidence-capture.mjs';
 import { normalizeVisualEvidence } from '../../tools/m1/visual-evidence-adapter.mjs';
+import { computeTextSlotGeometry } from '../../prototypes/mountir/draw-plan.mjs';
+import { createFallbackGlyphMetrics } from '../../prototypes/mountir/text-atlas.mjs';
 import { makeFormalEnvManifest, makeLinuxReferenceEnvManifest } from './helpers.mjs';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -98,11 +100,87 @@ test('capture: DOM mirror emits one stable-id element per expected box (no glyph
   assert.ok(ids.includes('hud:timerText:text'));
   assert.ok(ids.includes('shell:pageBg'));
   assert.ok(ids.includes('hand-0:selectedRing'));
-  assert.ok(!ids.some((id) => id.includes('glyph')), 'glyph quads must not get DOM elements');
-  // Updated text values must be what the golden page actually paints.
-  assert.ok(html.includes('>1:45<'));
-  assert.ok(html.includes('>14<'));
-  assert.ok(html.includes('>8<'));
+  assert.ok(!ids.some((id) => id.includes('glyph')), 'glyph quads must not get data-box-id elements');
+  // M297: text paints as per-character slot spans (no whole-string node), so
+  // updated values appear char by char in slot order within their container.
+  const spanText = [...html.matchAll(/<span data-glyph-slot="\d+"[^>]*>([^<]*)<\/span>/g)].map((m) => m[1]);
+  assert.ok(spanText.length > 0, 'M297 per-slot spans must exist');
+  assert.ok(!html.includes('>1:45<'), 'whole-string text node must be gone (no flex centering)');
+  for (const expected of ['1', ':', '4', '5', '1', '8']) {
+    assert.ok(spanText.includes(expected), `span char ${expected} must be painted`);
+  }
+  // The timerText container carries the full value in slot order.
+  const timerContainer = html.match(/data-box-id="hud:timerText:text"[^>]*>(.*?)<\/div>/);
+  assert.ok(timerContainer, 'timerText container must exist');
+  const timerChars = [...timerContainer[1].matchAll(/<span data-glyph-slot="\d+"[^>]*>([^<]*)<\/span>/g)].map((m) => m[1]).join('');
+  assert.equal(timerChars, '1:45');
+});
+
+test('capture M297: DOM mirror text spans follow preset slot geometry (computeTextSlotGeometry)', () => {
+  const s = buildFrozenScenario();
+  const vals = effectiveSlotValues(s.bundle, s.instances, s.updates);
+  const html = buildDomMirrorHtml({ bundle: s.bundle, instances: s.instances, slotValuesByKey: vals });
+  const gm = createFallbackGlyphMetrics();
+  // hud instance at (0,0), offset (0,0): timerText box [137,12,116,42].
+  const timerNode = s.bundle.templates.find((t) => t.name === 'battleHud').nodes.find((n) => n.id === 'timerText');
+  const geo = computeTextSlotGeometry(timerNode, gm);
+  const container = html.match(/data-box-id="hud:timerText:text"[^>]*data-slot-base-x="(\d+)" data-slot-start-y="(\d+)" data-slot-quad-w="(\d+)" data-slot-quad-h="(\d+)" data-slot-step-x="(\d+)" data-slot-max-chars="(\d+)"/);
+  assert.ok(container, 'timerText container must carry slot geometry attributes');
+  assert.equal(Number(container[1]), geo.baseX);
+  assert.equal(Number(container[2]), geo.startY);
+  assert.equal(Number(container[3]), geo.quadW);
+  assert.equal(Number(container[4]), geo.quadH);
+  assert.equal(Number(container[5]), geo.stepX);
+  assert.equal(Number(container[6]), geo.maxChars);
+  // Each span sits at quad index * stepX from the segment base (container-
+  // relative left = xs[i] - boxLeft), glyph chars in slot order ('1:45').
+  const spanBlock = html.match(/data-box-id="hud:timerText:text"[^>]*>(.*?)<\/div>/s);
+  assert.ok(spanBlock);
+  const spans = [...spanBlock[1].matchAll(/<span data-glyph-slot="(\d+)" style="[^"]*left:([\d.]+)px;top:([\d.]+)px;width:([\d.]+)px;height:([\d.]+)px;[^"]*">([^<]*)<\/span>/g)];
+  assert.equal(spans.length, 4, 'timer "1:45" must paint 4 slot spans');
+  assert.equal(spans.map((m) => m[6]).join(''), '1:45');
+  spans.forEach((m, i) => {
+    assert.equal(Number(m[1]), i);
+    assert.equal(Number(m[2]), geo.xs[i] - timerNode.box[0], `slot ${i} left`);
+    assert.equal(Number(m[3]), geo.startY - timerNode.box[1], `slot ${i} top`);
+    assert.equal(Number(m[4]), geo.quadW);
+    assert.equal(Number(m[5]), geo.quadH);
+  });
+  // Short centered values anchor to the maxChars segment, NOT string center:
+  // elixirNum '8' (maxChars 2) starts at slot 0 of the centered segment.
+  const elixirNode = s.bundle.templates.find((t) => t.name === 'battleHud').nodes.find((n) => n.id === 'elixirNum');
+  const elixirGeo = computeTextSlotGeometry(elixirNode, gm);
+  const elixirBlock = html.match(/data-box-id="hud:elixirNum:text"[^>]*>(.*?)<\/div>/s);
+  assert.ok(elixirBlock);
+  const elixirSpans = [...elixirBlock[1].matchAll(/<span data-glyph-slot="(\d+)" style="[^"]*left:([\d.]+)px;[^"]*">([^<]*)<\/span>/g)];
+  assert.equal(elixirSpans.length, 1);
+  assert.equal(elixirSpans[0][3], '8');
+  assert.equal(Number(elixirSpans[0][2]), elixirGeo.xs[0] - elixirNode.box[0]);
+  // Consolas bold atlas font on every span; no whole-string flex container.
+  assert.ok(!/justify-content:(center|flex-start|flex-end);[^"]*white-space/.test(html), 'old flex-centered string container must be gone');
+  const boldSpans = (html.match(/font-weight:bold/g) || []).length;
+  assert.ok(boldSpans >= 38, `expected >=38 bold slot spans, got ${boldSpans}`);
+});
+
+test('capture M297: slot geometry skips out-of-atlas code points like mountIR', () => {
+  const bundle = {
+    templates: [{
+      name: 't',
+      nodes: [{
+        id: 'label', kind: 'text', box: [0, 0, 120, 30], text: 'A中B', fontSize: 20,
+        charAdvance: 12, maxChars: 4, align: 'left', textColor: [1, 1, 1, 1],
+        slot: { name: 'label', type: 'text' },
+      }],
+    }],
+  };
+  const html = buildDomMirrorHtml({
+    bundle,
+    instances: [{ template: 't', key: 'inst', x: 0, y: 0 }],
+    slotValuesByKey: { inst: { label: 'A中B' } },
+  });
+  const spans = [...html.matchAll(/<span data-glyph-slot="(\d+)"[^>]*>([^<]*)<\/span>/g)];
+  // '中' (U+4E2D) is outside 0x20..0x7e: skipped, B lands in slot 1.
+  assert.deepEqual(spans.map((m) => [Number(m[1]), m[2]]), [[0, 'A'], [1, 'B']]);
 });
 
 // --------------------------------------------------------------- box pairing
