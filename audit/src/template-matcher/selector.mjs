@@ -13,6 +13,8 @@ function compareCodeUnits(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+// Serialization mirrors cloneRegistryValue's representation (key/entry iteration order,
+// shared references, RegExp.lastIndex) so equal sort keys imply equivalent snapshots.
 function stableStringifyForSort(value, seen) {
   if (value === null) return 'null';
   const t = typeof value;
@@ -29,62 +31,56 @@ function stableStringifyForSort(value, seen) {
   if (t === 'undefined') return 'undefined';
   if (t === 'symbol') return `sym:${JSON.stringify(String(value))}`;
   if (t === 'function') return `fn:${JSON.stringify(value.name || '')}`;
-  const cache = seen || new Set();
-  if (cache.has(value)) return '[circular]';
-  cache.add(value);
-  try {
-    const tag = Object.prototype.toString.call(value);
-    if (Array.isArray(value)) {
-      return `arr:[${value.map((item) => stableStringifyForSort(item, cache)).join(',')}]`;
-    }
-    if (ArrayBuffer.isView(value)) {
-      if (value instanceof DataView || tag === '[object DataView]') {
-        const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-        return `dv:[${Array.from(bytes).join(',')}]`;
-      }
-      return `ta:${tag}:[${Array.from(value, (item) => stableStringifyForSort(item, cache)).join(',')}]`;
-    }
-    if (tag === '[object ArrayBuffer]' && value instanceof ArrayBuffer) {
-      return `ab:[${Array.from(new Uint8Array(value)).join(',')}]`;
-    }
-    if (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) {
-      return `sab:[${Array.from(new Uint8Array(value)).join(',')}]`;
-    }
-    if (tag === '[object Date]' && value instanceof Date) {
-      const ms = value.getTime();
-      return `date:${Number.isNaN(ms) ? 'NaN' : ms}`;
-    }
-    if (tag === '[object RegExp]' && value instanceof RegExp) {
-      return `re:${JSON.stringify(value.source)}:${value.flags}`;
-    }
-    if (tag === '[object Map]' && value instanceof Map) {
-      const parts = [];
-      for (const [entryKey, entryValue] of value) {
-        parts.push(`${stableStringifyForSort(entryKey, cache)}=>${stableStringifyForSort(entryValue, cache)}`);
-      }
-      parts.sort(compareCodeUnits);
-      return `map:${parts.length}:[${parts.join(',')}]`;
-    }
-    if (tag === '[object Set]' && value instanceof Set) {
-      const parts = [];
-      for (const item of value) parts.push(stableStringifyForSort(item, cache));
-      parts.sort(compareCodeUnits);
-      return `set:${parts.length}:[${parts.join(',')}]`;
-    }
-    const keys = Object.keys(value).sort(compareCodeUnits);
-    const parts = keys.map((k) => `${JSON.stringify(k)}:${stableStringifyForSort(value[k], cache)}`);
-    const symbolKeys = Object.getOwnPropertySymbols(value)
-      .filter((key) => Object.prototype.propertyIsEnumerable.call(value, key))
-      .map((key) => ({
-        tag: JSON.stringify(String(key)),
-        serialized: stableStringifyForSort(value[key], cache),
-      }))
-      .sort((a, b) => compareCodeUnits(a.tag, b.tag) || compareCodeUnits(a.serialized, b.serialized));
-    for (const item of symbolKeys) parts.push(`symkey:${item.tag}:${item.serialized}`);
-    return `obj:${parts.length}:{${parts.join(',')}}`;
-  } finally {
-    cache.delete(value);
+  const cache = seen || new Map();
+  if (cache.has(value)) return `@${cache.get(value)}`;
+  cache.set(value, cache.size + 1);
+  const tag = Object.prototype.toString.call(value);
+  if (Array.isArray(value)) {
+    const parts = [];
+    for (const item of value) parts.push(stableStringifyForSort(item, cache));
+    return `arr:${parts.length}:[${parts.join(',')}]`;
   }
+  if (ArrayBuffer.isView(value)) {
+    if (value instanceof DataView || tag === '[object DataView]') {
+      const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      return `dv:[${Array.from(bytes).join(',')}]`;
+    }
+    return `ta:${tag}:[${Array.from(value, (item) => stableStringifyForSort(item, cache)).join(',')}]`;
+  }
+  if (tag === '[object ArrayBuffer]' && value instanceof ArrayBuffer) {
+    return `ab:[${Array.from(new Uint8Array(value)).join(',')}]`;
+  }
+  if (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) {
+    return `sab:[${Array.from(new Uint8Array(value)).join(',')}]`;
+  }
+  if (tag === '[object Date]' && value instanceof Date) {
+    const ms = value.getTime();
+    return `date:${Number.isNaN(ms) ? 'NaN' : ms}`;
+  }
+  if (tag === '[object RegExp]' && value instanceof RegExp) {
+    return `re:${JSON.stringify(value.source)}:${value.flags}:${stableStringifyForSort(value.lastIndex, cache)}`;
+  }
+  if (tag === '[object Map]' && value instanceof Map) {
+    const parts = [];
+    for (const [entryKey, entryValue] of value) {
+      parts.push(`${stableStringifyForSort(entryKey, cache)}=>${stableStringifyForSort(entryValue, cache)}`);
+    }
+    return `map:${parts.length}:[${parts.join(',')}]`;
+  }
+  if (tag === '[object Set]' && value instanceof Set) {
+    const parts = [];
+    for (const item of value) parts.push(stableStringifyForSort(item, cache));
+    return `set:${parts.length}:[${parts.join(',')}]`;
+  }
+  const parts = [];
+  for (const key of Object.keys(value)) {
+    parts.push(`${JSON.stringify(key)}:${stableStringifyForSort(value[key], cache)}`);
+  }
+  for (const key of Object.getOwnPropertySymbols(value)) {
+    if (!Object.prototype.propertyIsEnumerable.call(value, key)) continue;
+    parts.push(`symkey:${JSON.stringify(String(key))}:${stableStringifyForSort(value[key], cache)}`);
+  }
+  return `obj:${parts.length}:{${parts.join(',')}}`;
 }
 
 const ENTRY_SORT_KEY_CACHE = new WeakMap();
@@ -116,18 +112,24 @@ function defineClonedProperty(target, key, value) {
   });
 }
 
+const TYPED_ARRAY_CTORS = Object.create(null);
+for (const name of [
+  'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
+  'Int32Array', 'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array',
+  'BigInt64Array', 'BigUint64Array',
+]) {
+  const ctor = globalThis[name];
+  if (typeof ctor === 'function') TYPED_ARRAY_CTORS[`[object ${name}]`] = ctor;
+}
+
 function cloneArrayBufferView(value) {
-  if (value instanceof DataView || Object.prototype.toString.call(value) === '[object DataView]') {
+  const tag = Object.prototype.toString.call(value);
+  if (value instanceof DataView || tag === '[object DataView]') {
     const buffer = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
     return new DataView(buffer);
   }
-  const proto = Object.getPrototypeOf(value);
-  const ctor = proto && proto.constructor;
-  try {
-    if (typeof ctor === 'function') return new ctor(value);
-  } catch {
-    // fall through to a byte copy when the view cannot be reconstructed from its own constructor
-  }
+  const ctor = TYPED_ARRAY_CTORS[tag];
+  if (ctor) return new ctor(value);
   return new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
 }
 
@@ -167,8 +169,8 @@ function cloneRegistryValue(value, seen) {
   }
   if (tag === '[object RegExp]' && value instanceof RegExp) {
     const out = new RegExp(value.source, value.flags);
-    out.lastIndex = value.lastIndex;
     cache.set(value, out);
+    out.lastIndex = cloneRegistryValue(value.lastIndex, cache);
     return out;
   }
   if (tag === '[object Map]' && value instanceof Map) {
@@ -761,17 +763,23 @@ export function createTemplateSelector(options = {}) {
   }
 
   function finishMatch(entry, matchTier, variantKey, elInfo, context) {
-    const templateCopy = cloneRegistryValue(entry);
+    const cloneCache = new Map();
+    const templateCopy = cloneRegistryValue(entry, cloneCache);
+    const variantCopy = variantKey === undefined || variantKey === null
+      ? variantKey
+      : (typeof variantKey === 'object' && cloneCache.has(variantKey)
+        ? cloneCache.get(variantKey)
+        : (typeof variantKey === 'object' ? cloneRegistryValue(variantKey) : variantKey));
     const base = {
       matched: true,
       tier: 2,
       matchTier,
       template: templateCopy,
-      templateId: entry.templateId !== undefined ? entry.templateId : null,
-      templateSourceId: entry.templateSourceId !== undefined ? entry.templateSourceId : null,
-      componentShapeKey: entry.componentShapeKey !== undefined ? entry.componentShapeKey : null,
-      tagShapeKey: entry.tagShapeKey !== undefined ? entry.tagShapeKey : null,
-      variantKey: variantKey !== undefined ? variantKey : null,
+      templateId: templateCopy.templateId !== undefined ? templateCopy.templateId : null,
+      templateSourceId: templateCopy.templateSourceId !== undefined ? templateCopy.templateSourceId : null,
+      componentShapeKey: templateCopy.componentShapeKey !== undefined ? templateCopy.componentShapeKey : null,
+      tagShapeKey: templateCopy.tagShapeKey !== undefined ? templateCopy.tagShapeKey : null,
+      variantKey: variantCopy !== undefined ? variantCopy : null,
     };
     if (isTextTarget(elInfo, context)) {
       if (checkL1Admission(entry, elInfo, context)) {
