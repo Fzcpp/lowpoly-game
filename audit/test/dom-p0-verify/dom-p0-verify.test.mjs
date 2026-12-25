@@ -638,10 +638,13 @@ test('pure-mo oldValue fidelity: absent class -> add (null), class="" -> remove/
 
 test('pure-mo classAttrState cache fidelity: read-only/no-op batches and direct attrs.class writes never drift oldValue (P2)', async () => {
   // P2-1 (backend path): backend.classList wraps EVERY method (incl. read-only contains
-  // and no-op remove) in runClassBatchOn with its DOMTokenList update-steps hint; no-op
-  // batches must not overwrite the cached class string with the normalized join: after
-  // setAttribute('class', ' b  a ') (hint 'set' caches the RAW string), a contains()
-  // read-only batch emits no record, and the following guarded ops observe the raw string.
+  // and no-op remove) in runClassBatchOn with its DOMTokenList update-steps hint. Only
+  // read-only batches (contains/item/length) emit no record and must not overwrite the
+  // cached RAW class string with the normalized join: after setAttribute('class', ' b  a ')
+  // (hint 'set' caches the RAW string), a contains() read-only batch emits no record and
+  // leaves the cached raw string untouched. Update-steps batches (hint updateSteps=true,
+  // incl. add-existing / remove-missing / toggle flip) re-serialize the class attribute
+  // from the ordered token set, so later ops observe the serialized string, not the raw.
   // M348 update (old assertion expected only [null, ' b  a ']): Chrome DOMTokenList
   // remove('missing') still runs the update steps — it re-serializes the class attribute
   // from the ordered token set (' b  a ' -> 'b a') and queues an attributes record whose
