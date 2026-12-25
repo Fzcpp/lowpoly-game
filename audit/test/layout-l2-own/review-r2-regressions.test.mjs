@@ -467,11 +467,12 @@ test('R2 P2: ambiguous simple-mode multi-instance never silently corrupts tree A
       const e = b.getInstanceState(id);
       schedRaw.registerInstance({ instanceId: id, treeKey: e.treeKey, nodeIds: e.nodeIds.slice(), relativeRects: new Float32Array(e.geometryTable.relativeRects) });
     }
+    const recB = schedRaw.getInstance('B');
     schedRaw.markLayout('B', [{ op: 'UpsertStyle', styleId: 991, style: { width: '99px', height: '20px' } }, { op: 'SetStyle', nodeId: b.getInstanceState('B').nodeIds[1], styleId: 991 }]);
-    const sumRaw = schedRaw.flush('ambiguous');
-    // Bridge must NOT have mutated tree A!
+    assert.throws(() => schedRaw.flush('ambiguous'), /ambiguous multi-instance/, 'ambiguous simple-mode flush throws instead of committing stale geometry as ok');
+    // Bridge must NOT have mutated tree A, and B must NOT be marked clean (dirtyMask === 0):
     assert.ok(Math.abs(b.getRelativeRect('A', 1).w - 50) <= 0.01, 'tree A child NOT corrupted (still 50px)');
-    assert.ok(Math.abs(b.getRelativeRect('B', 1).w - 50) <= 0.01 || Math.abs(b.getRelativeRect('B', 1).w - 99) <= 0.01, 'tree B either unmutated or correctly updated (never tree A)');
+    assert.notEqual(recB.dirtyMask, 0, 'B record dirtyMask NOT falsely cleared to 0 after ambiguous routing failure');
     // Direct sendDelta without treeKey on multi-instance throws clear AMBIGUOUS error
     assert.throws(
       () => b.sendDelta([{ op: 'UpsertStyle', styleId: 992, style: { width: '123px' } }, { op: 'SetStyle', nodeId: 2, styleId: 992 }]),
@@ -479,7 +480,6 @@ test('R2 P2: ambiguous simple-mode multi-instance never silently corrupts tree A
       'bridge.sendDelta without routing on 2 instances throws explicit ambiguity error',
     );
     assert.ok(Math.abs(b.getRelativeRect('A', 1).w - 50) <= 0.01, 'tree A still unchanged after ambiguous call');
-    void sumRaw;
 
     // Explicit bound session via forInstance works cleanly:
     const boundB = adapters.session.forInstance('B');

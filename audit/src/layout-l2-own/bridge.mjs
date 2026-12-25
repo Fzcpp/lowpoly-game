@@ -424,12 +424,18 @@ export function createOwnKernelLayoutBridge(options = {}) {
 
     const usedRows = new Set();
     let slot = 0;
+    const placedKeys = new Array(count);
     const placeRow = (b, keyForSlot, idForSlot) => {
       if (b < 0 || b >= count || usedRows.has(b) || slot >= count) return;
       usedRows.add(b);
       const s = slot;
       slot += 1;
-      const id = idForSlot >>> 0;
+      const realKey = kSoa && kSoa.nodeKeys ? kSoa.nodeKeys[b] : keyForSlot;
+      placedKeys[s] = realKey;
+      const mappedId = entry.model && entry.model.idByKey && entry.model.idByKey.has(realKey)
+        ? entry.model.idByKey.get(realKey)
+        : idForSlot;
+      const id = Number(mappedId) >>> 0;
       const x = kSoa ? Number(kSoa.x[b]) || 0 : 0;
       const y = kSoa ? Number(kSoa.y[b]) || 0 : 0;
       const w = kSoa ? Number(kSoa.w[b]) || 0 : 0;
@@ -493,12 +499,9 @@ export function createOwnKernelLayoutBridge(options = {}) {
       }
     }
 
-    // Strict invariant: slots [0, boxCount) have unique non-zero live IDs; slots >= boxCount are 0.
-    soa.nodeKeys = new Array(count);
-    for (let i = 0; i < count; i += 1) {
-      const origIdx = i < ordered.length ? i : -1;
-      soa.nodeKeys[i] = origIdx >= 0 ? ordered[origIdx] : (kSoa && kSoa.nodeKeys ? kSoa.nodeKeys[i] : undefined);
-    }
+    // Strict invariant: slots [0, boxCount) have unique non-zero live IDs; nodeKeys[s] is the exact kernel row key
+    // whose coordinates were written into slot s (so nodeKeys[s] and x/y/w/h/s describe the same node).
+    soa.nodeKeys = placedKeys;
 
     return soa;
   }
@@ -2993,42 +2996,16 @@ export function createSchedulerOwnKernelAdapters(bridge, options = {}) {
   // Simple-mode session proxy: M28 simple adapter calls session.sendDelta(ops) / session.sendFull(desc)
   // WITHOUT passing context (and _buildFullDescriptor wraps base with instanceId). To route precisely in simple mode,
   // buildDeltaFn/buildFullFn below also tag envelopes with treeKey/instanceId (non-enumerable so LK2 op checks ignore them).
-  function isAmbiguityError(err) {
-    return Boolean(err && err.code === 'AMBIGUOUS_INSTANCE_ROUTING');
-  }
-
-  function ambiguousFailure(err, kind) {
-    return {
-      status: 2,
-      ok: false,
-      kind: kind || 'delta',
-      healed: false,
-      fullSnapshot: false,
-      needsFull: true,
-      fallback: false,
-      kernelSteps: 0,
-      error: err,
-      code: err && err.code ? err.code : 'AMBIGUOUS_INSTANCE_ROUTING',
-    };
-  }
-
   const simpleSessionProxy = {
     __isOwnKernelSimpleSession: true,
     sendFull(descriptor, context) {
-      try {
-        return sendFull(descriptor, context);
-      } catch (err) {
-        if (isAmbiguityError(err)) return ambiguousFailure(err, 'full');
-        throw err;
-      }
+      // Propagate ambiguous-routing errors (never return a fake status:0 that would trigger M28 _runLocalFull
+      // committing stale model geometry). Without status/recoverable codes M28 records the instance as failed/faulted
+      // and rethrows on flush() with dirtyMask preserved.
+      return sendFull(descriptor, context);
     },
     sendDelta(ops, context) {
-      try {
-        return sendDelta(ops, context);
-      } catch (err) {
-        if (isAmbiguityError(err)) return ambiguousFailure(err, 'delta');
-        throw err;
-      }
+      return sendDelta(ops, context);
     },
     // Bind a simple-mode session to one specific instance/treeKey for M28 single-tree routing.
     forInstance(instanceIdOrTreeKey) {

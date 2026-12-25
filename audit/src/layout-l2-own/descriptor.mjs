@@ -1696,7 +1696,7 @@ export function buildAuditDeltaPatch(prevModel, nextModel, changedKeys = null, r
     // diff whole model so sibling order numbers are always consistent with committedModel.
 
     const item = { key };
-    const nextParent = nextNode.parentKey !== null && nextNode.parentKey !== undefined && nextModel.nodes.has(nextNode.parentKey)
+    const nextParent = nextNode.parentKey !== null && nextNode.parentKey !== undefined && nextModel.nodes.has(nextNode.parentKey) && nextNode.parentKey !== key
       ? nextNode.parentKey
       : null;
     if (!prevNode) {
@@ -1762,9 +1762,24 @@ export function buildAuditDeltaPatch(prevModel, nextModel, changedKeys = null, r
   }
 
   void removedKeys;
+  // Only emit TOP-LEVEL removed subtree roots: kernel/session.mjs removeRef() already removes the entire
+  // subtree, and iterating descendant keys afterwards causes mapExternalFromRef to fall back to
+  // keyByNodeId.get(descendantKey) (treating numeric keys as internal kernelNodeIds -> deleting surviving nodes).
+  const isTopRemovedRoot = (key) => {
+    if (nextModel.nodes.has(key)) return false;
+    let cursor = prevModel.nodes.get(key) ? prevModel.nodes.get(key).parentKey : null;
+    let guard = 0;
+    while (cursor !== null && cursor !== undefined && guard < prevModel.nodes.size + 2) {
+      if (!nextModel.nodes.has(cursor)) return false; // an ancestor was also removed -> ancestor root covers it
+      const pn = prevModel.nodes.get(cursor);
+      cursor = pn ? pn.parentKey : null;
+      guard += 1;
+    }
+    return true;
+  };
   const remove = [];
   for (const key of prevModel.nodes.keys()) {
-    if (!nextModel.nodes.has(key)) remove.push(key);
+    if (isTopRemovedRoot(key)) remove.push(key);
   }
 
   const prevVp = normalizeViewportInput(prevModel.viewport);
