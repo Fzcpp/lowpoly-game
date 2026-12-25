@@ -16,7 +16,15 @@
 //    while a stale handle on a later instance still falls back per-comp;
 //  - malformed nodes (null slots, empty slots, getter-kinded node, throwing
 //    kind getter) behave like base and never leave a poisoned skeleton;
-//  - cold/warm mounts and direct re-syncs keep pool bytes + boxes identical.
+//  - cold/warm mounts and direct re-syncs keep pool bytes + boxes identical
+//    (warm/live plans are re-read from ctrl.drawPlan after every mount —
+//    mountIR swaps in a fresh MountDrawPlan, so hashing the cold plan
+//    captured before a warm mount would be tautological);
+//  - M322-R2: a handle mounted from a DIFFERENT template than comp.templateId
+//    (cardTile compiled paired with a battleHud handle) must resolve rectIdx
+//    null and fall back to writeField on the handle's own record (base
+//    parity), never overwriting the other template's f32 slots through a
+//    shared skeleton.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -366,12 +374,30 @@ test('M322: cold/warm mounts and direct re-syncs keep pool bytes and boxes ident
       assert.equal(boxHash(plan), coldBoxHash, `direct re-sync ${i} boxes identical`);
     }
     // Warm mounts rebuild components/plans in the same controller.
+    // mountIR constructs a fresh MountDrawPlan and attachTo swaps
+    // ctrl.drawPlan, so the live plan must be re-read after each mount;
+    // hashing the captured cold `plan` here would re-hash the pre-mount
+    // object and prove nothing (R1 P2-1).
     for (let i = 0; i < 2; i += 1) {
       page.mountIR(bundle, instances);
-      assert.equal(poolHash(plan), coldHash, `warm mount ${i} pool bytes identical`);
-      assert.equal(boxHash(plan), coldBoxHash, `warm mount ${i} boxes identical`);
+      const live = ctrl.drawPlan;
+      assert.notEqual(live, plan, `warm mount ${i} swapped in a fresh drawPlan`);
+      assert.equal(poolHash(live), coldHash, `warm mount ${i} pool bytes identical`);
+      assert.equal(boxHash(live), coldBoxHash, `warm mount ${i} boxes identical`);
       assert.equal(ctrl.computeKernelBoxReport().ok, true, `warm mount ${i} kernel-clean`);
     }
+    // Structural add on the live plan (post-warm drawPlan) must hash live too.
+    const addRes = page.applyLayoutPatch({
+      addComponents: [{ template: 'cardTile', key: 'extra-0', x: 24, y: 300, slots: { level: '7', progress: 0.5 } }],
+    });
+    assert.equal(addRes.ok, true);
+    const liveAfterAdd = ctrl.drawPlan;
+    assert.equal(liveAfterAdd.pool.slotCount, 344, 'added component grew the live pool');
+    assert.equal(ctrl.computeKernelBoxReport().ok, true, 'kernel-clean after addComponents');
+    const addedHash = poolHash(liveAfterAdd);
+    ctrl._syncPoolFromKernel(ctrl.lastKernelResult, { fullUpload: true });
+    assert.equal(poolHash(ctrl.drawPlan), addedHash, 'post-add re-sync keeps live pool bytes');
+    assert.notEqual(addedHash, coldHash, 'live pool grew with the added component');
     // L1/L2 text updates still route and sync correctly through shared skeletons.
     const l1 = page.updateSlot('hud', 'timer', '1:23');
     assert.equal(l1.tier, 1);
@@ -380,6 +406,73 @@ test('M322: cold/warm mounts and direct re-syncs keep pool bytes and boxes ident
     const l2 = page.updateSlot('hud', 'timer', '4:56');
     assert.equal(l2.tier, 2);
     assert.equal(ctrl.computeKernelBoxReport().ok, true, 'kernel-clean after L2 update');
+  } finally {
+    disposePage(page);
+  }
+});
+
+test('M322-R2: mismatched handle (other template) resolves rectIdx null and falls back without overwriting its f32 slots', async () => {
+  const page = await makePage();
+  try {
+    page.mountIR(createFullSceneBundle(), fullSceneInstances());
+    const ctrl = page.ownKernelController;
+    const store = ctrl.runtime.store;
+    const card = ctrl.drawPlan.components.find((c) => c.templateName === 'cardTile');
+    const hud = ctrl.drawPlan.components.find((c) => c.key === 'hud');
+    assert.ok(card && hud, 'cardTile and hud comps present');
+    const cardPlan = ctrl._poolSyncPlanFor(card);
+    const cardRectIdx = referencePlan(ctrl, card).rectIdx;
+    assert.deepEqual(cardPlan.rectIdx, cardRectIdx, 'cardTile rectIdx resolves');
+    assert.ok(Array.isArray(cardRectIdx) && cardRectIdx.length === 4, 'cardTile rectIdx is a 4-index array');
+
+    // Hand-pair the cardTile compiled template (and its templateId) with a
+    // live battleHud handle. Unsupported via mount flows (MountDrawPlan
+    // always mounts handles from compiled.templateId), but base semantics
+    // are well-defined: rectIdx null, then writeField on the handle record.
+    const fake = {
+      key: card.key,
+      compiled: card.compiled,
+      bindings: card.bindings,
+      handle: hud.handle,
+      templateId: card.templateId,
+    };
+    const fakePlan = ctrl._poolSyncPlanFor(fake);
+    assert.equal(fakePlan.rectIdx, null, 'mismatched handle resolves rectIdx null like base');
+    assert.deepEqual(fakePlan.rectIdx, referencePlan(ctrl, fake).rectIdx, 'mismatched rectIdx equals reference oracle');
+
+    const hudRecord = store._requireRecord(hud.handle);
+    const base = hudRecord.template.regions.f32.base;
+    // Pin the four battleHud fields at their own indexes to known values.
+    const hudRectIdx = referencePlan(ctrl, hud).rectIdx;
+    assert.ok(Array.isArray(hudRectIdx), 'hud rectIdx resolves');
+    const probe = [11, 22, 33, 44];
+    hudRectIdx.forEach((idx, i) => { hudRecord.views.f32[idx] = probe[i] + 100; });
+    // Mirror the _syncPoolFromKernel write arm: fast path, else writeField.
+    if (!ctrl._writeCompRectFast(fakePlan, fake, 11, 22, 33, 44)) {
+      store.writeField(fake.handle, 'rect.x0', 11);
+      store.writeField(fake.handle, 'rect.y0', 22);
+      store.writeField(fake.handle, 'rect.x1', 33);
+      store.writeField(fake.handle, 'rect.y1', 44);
+    }
+    // The write lands on the handle record's OWN rect fields...
+    hudRectIdx.forEach((idx, i) => {
+      assert.equal(hudRecord.views.f32[idx], probe[i], `hud own rect field ${i} written by name`);
+    });
+    // ...and never through the cardTile indexes (R1 bug overwrote f32[2..5]).
+    cardRectIdx.forEach((idx, i) => {
+      if (hudRectIdx.includes(idx)) return;
+      assert.notEqual(hudRecord.views.f32[idx], probe[i], `cardTile index ${idx} not written through the mismatched handle`);
+    });
+    // Direct fast-path call with the mismatched comp must refuse (guard
+    // returns false -> caller falls back to writeField), not corrupt.
+    assert.equal(ctrl._writeCompRectFast(fakePlan, fake, 1, 2, 3, 4), false, 'fast write refuses a template-mismatched handle');
+    // Stale handle: with rectIdx null the fast path returns false before any
+    // record access, so the _syncPoolFromKernel write arm falls into
+    // writeField, which throws the store stale error (base parity).
+    const stale = { ...fake, handle: { slotId: 2147483000, templateId: fake.templateId, slotIndex: 2147483000, store } };
+    assert.equal(ctrl._writeCompRectFast(fakePlan, stale, 1, 2, 3, 4), false, 'null rectIdx fast write refuses before record access');
+    assert.throws(() => store.writeField(stale.handle, 'rect.x0', 1), /stale or unmounted handle/, 'writeField fallback throws the store stale error');
+    void base;
   } finally {
     disposePage(page);
   }
