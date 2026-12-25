@@ -53,8 +53,9 @@ function assertOwnerId(ownerId, label) {
 
 const HANDLE_BRAND = Symbol('lk2-pool.nodeIdHandle');
 const SNAPSHOT_TOKEN = Symbol('lk2-pool.nodeIdSnapshot');
+const SNAPSHOT_OWNER = Symbol('lk2-pool.nodeIdSnapshotOwner');
 
-function snapshotOfRecord(record) {
+function snapshotOfRecord(record, allocator) {
   const snapshot = {
     ownerId: record.ownerId,
     baseId: record.baseId,
@@ -63,6 +64,7 @@ function snapshotOfRecord(record) {
     alignTo: record.alignTo,
   };
   Object.defineProperty(snapshot, SNAPSHOT_TOKEN, { value: record._snapshotToken, enumerable: false });
+  Object.defineProperty(snapshot, SNAPSHOT_OWNER, { value: allocator, enumerable: false });
   return snapshot;
 }
 
@@ -104,7 +106,12 @@ function isHandleLike(value) {
 
 export class NodeIdAllocator {
   constructor(options = {}) {
-    if (options === null || typeof options !== 'object') {
+    if (
+      options === null
+      || typeof options !== 'object'
+      || Array.isArray(options)
+      || Object.prototype.toString.call(options) !== '[object Object]'
+    ) {
       throw new TypeError('createNodeIdAllocator: options must be an object');
     }
     const alignTo = options.alignTo === undefined ? DEFAULT_NODE_ID_ALIGN : options.alignTo;
@@ -229,6 +236,13 @@ export class NodeIdAllocator {
     let ownerId;
     let baseId;
     let handleIdentity = null;
+    if (
+      typeof ownerIdOrHandle === 'object'
+      && ownerIdOrHandle !== null
+      && arguments.length > 1
+    ) {
+      throw new TypeError('freeBlock: pass either the handle object or positional owner/baseId arguments, not both');
+    }
     if (typeof ownerIdOrHandle === 'object' && ownerIdOrHandle !== null) {
       ownerId = ownerIdOrHandle.ownerId;
       baseId = ownerIdOrHandle.baseId;
@@ -265,7 +279,8 @@ export class NodeIdAllocator {
           && handleIdentity.alignTo === record.alignTo
           && handleIdentity._record === record;
       } else {
-        identityOk = handleIdentity.ownerId === record.ownerId
+        identityOk = handleIdentity[SNAPSHOT_OWNER] === this
+          && handleIdentity.ownerId === record.ownerId
           && handleIdentity.baseId === record.baseId
           && handleIdentity.nodeCount === record.nodeCount
           && handleIdentity.span === record.span
@@ -348,14 +363,14 @@ export class NodeIdAllocator {
     if (!Number.isInteger(nodeId)) return null;
     const record = this._recordForNodeId(nodeId);
     if (!record || nodeId >= record.baseId + record.span) return null;
-    return snapshotOfRecord(record);
+    return snapshotOfRecord(record, this);
   }
 
   blocksOf(ownerId) {
     assertOwnerId(ownerId, 'blocksOf');
     const out = [];
     for (const record of this._blocks.values()) {
-      if (record.ownerId === ownerId) out.push(snapshotOfRecord(record));
+      if (record.ownerId === ownerId) out.push(snapshotOfRecord(record, this));
     }
     out.sort((a, b) => a.baseId - b.baseId);
     return out;
@@ -363,7 +378,7 @@ export class NodeIdAllocator {
 
   listBlocks() {
     const out = [];
-    for (const record of this._blocks.values()) out.push(snapshotOfRecord(record));
+    for (const record of this._blocks.values()) out.push(snapshotOfRecord(record, this));
     out.sort((a, b) => a.baseId - b.baseId);
     return out;
   }

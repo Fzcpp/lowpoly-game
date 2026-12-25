@@ -383,3 +383,75 @@ test('R2-P2-3: dual-form calls are rejected by argument count, including explici
   assert.equal(pool.checkLease(lease).ok, true, 'lease survives rejected dual-form calls');
   assert.deepEqual(pool.release(lease), { released: true });
 });
+
+// ---------------------------------------------------------------------------
+// M194 second-pass residuals: NodeId snapshot instance binding, freeBlock
+// dual-form symmetry with TreeKeyPool, constructor options honesty.
+// ---------------------------------------------------------------------------
+
+test('M194: cross-allocator snapshot with colliding sequence cannot free this pool block', () => {
+  const a = createNodeIdAllocator({ alignTo: 256, maxNodeId: 65536 });
+  const b = createNodeIdAllocator({ alignTo: 256, maxNodeId: 65536 });
+  const aBlock = a.allocateBlock('shared-owner', 10);
+  const bBlock = b.allocateBlock('shared-owner', 10);
+  assert.equal(bBlock.baseId, aBlock.baseId);
+
+  const foreignSnapshots = [
+    b.blocksOf('shared-owner')[0],
+    b.listBlocks()[0],
+    b.findBlock(bBlock.baseId),
+  ];
+  for (const snap of foreignSnapshots) {
+    assert.deepEqual(
+      { ownerId: snap.ownerId, baseId: snap.baseId, nodeCount: snap.nodeCount, span: snap.span, alignTo: snap.alignTo },
+      { ownerId: aBlock.ownerId, baseId: aBlock.baseId, nodeCount: aBlock.nodeCount, span: aBlock.span, alignTo: aBlock.alignTo },
+      'foreign snapshot shape is indistinguishable from the live a block by fields alone',
+    );
+    assert.throws(() => a.freeBlock(snap), StaleBlockError, 'foreign snapshot must not free a block');
+    assert.equal(a.owns('shared-owner', aBlock.baseId), true, 'a block survives foreign snapshot replay');
+    assert.equal(b.owns('shared-owner', bBlock.baseId), true, 'b block untouched by a-side attempts');
+  }
+
+  // The very same snapshot object still frees its own pool block exactly once.
+  assert.equal(b.freeBlock(foreignSnapshots[0]).freed, true);
+  assert.equal(a.freeBlock(aBlock).freed, true);
+});
+
+test('M194: freeBlock rejects dual-form handle plus positional baseId (trailing arg never silently ignored)', () => {
+  const allocator = createNodeIdAllocator({ alignTo: 256, maxNodeId: 65536 });
+  const h1 = allocator.allocateBlock('victim', 10);
+  const h2 = allocator.allocateBlock('victim', 10);
+
+  assert.throws(() => allocator.freeBlock(h1, h2.baseId), TypeError);
+  assert.throws(() => allocator.freeBlock(h1, undefined), TypeError);
+  assert.equal(allocator.owns('victim', h1.baseId), true, 'rejected dual-form call freed nothing');
+  assert.equal(allocator.owns('victim', h2.baseId), true);
+
+  assert.equal(allocator.freeBlock(h1).freed, true);
+  assert.equal(allocator.freeBlock(h2).freed, true);
+});
+
+test('M194: NodeIdAllocator constructor rejects array options', () => {
+  assert.throws(() => createNodeIdAllocator([]), TypeError);
+  assert.throws(() => new NodeIdAllocator([]), TypeError);
+});
+
+test('M194: spread copy of a live snapshot carries no snapshot token and cannot free', () => {
+  const allocator = createNodeIdAllocator({ alignTo: 256, maxNodeId: 65536 });
+  const handle = allocator.allocateBlock('victim', 10);
+  const snap = allocator.blocksOf('victim')[0];
+
+  assert.throws(() => allocator.freeBlock({ ...snap }), StaleBlockError);
+  assert.equal(allocator.owns('victim', handle.baseId), true, 'token-less copy leaves the block live');
+  assert.equal(allocator.freeBlock(snap).freed, true, 'the snapshot object itself still frees exactly once');
+});
+
+test('M194: numeric and string ownerIds are distinct identities (no coercion)', () => {
+  const allocator = createNodeIdAllocator({ alignTo: 256, maxNodeId: 65536 });
+  const handle = allocator.allocateBlock(1, 10);
+
+  assert.throws(() => allocator.freeBlock('1', handle.baseId), StaleBlockError);
+  assert.equal(allocator.owns(1, handle.baseId), true);
+  assert.equal(allocator.owns('1', handle.baseId), false);
+  assert.equal(allocator.freeBlock(1, handle.baseId).freed, true);
+});
