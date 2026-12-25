@@ -300,15 +300,25 @@ export function createMountIRPageApi(options = {}) {
   // sub-segment records (measurement only; flat fields above stay authoritative).
   function buildMountSubSegments(controller, glyphAtlasThisMount) {
     const controllerSeg = (controller && controller.lastMountSegments) || emptyControllerMountSegments();
-    // M270-R2: shallow-copy the bridge segment at snapshot time. getTreeModel() backfills
-    // cloneMs into res.timingSegments on the live bridge result object; without the copy a
-    // getTreeModel call between mountIR return and serialization would mutate this snapshot.
+    // M270-R2/R3: shallow-copy the bridge segment and the controller segment at snapshot
+    // time. The controller already copies bridge segments at source (own-kernel-session
+    // mount), and getTreeModel() backfills cloneMs into res.timingSegments on the live
+    // bridge result object; the copies here keep mountTiming, controller.bridge and the
+    // top-level bridge identical and untouched by any later clone.
     const bridgeSeg = controllerSeg.bridge ? { ...controllerSeg.bridge } : null;
-    const atlasSeg = glyphAtlasThisMount && glyphAtlasThisMount.builtNow
+    const controllerBridgeSeg = controllerSeg.bridge ? { ...bridgeSeg } : null;
+    const controllerSnap = { ...controllerSeg, bridge: controllerBridgeSeg };
+    // M270-R3: supplemental lazy bakes also report builtNow=true, so initial-built must be
+    // checked first-class: an initial-built flag selects buildSegments, otherwise a
+    // supplemental measure count selects lastLazyBakeSegments. Always snapshot-copy the
+    // selected atlas record so overwriting totalMs below cannot mutate the shared segments
+    // object already returned in an earlier mount's snapshot.
+    const atlasSource = glyphAtlasThisMount && glyphAtlasThisMount.initialBuilt
       ? (glyphAtlasState.buildSegments || emptyGlyphAtlasBuildSegments())
-      : (glyphAtlasThisMount && glyphAtlasThisMount.supplementalBakeMeasureTextCalls
+      : (glyphAtlasThisMount && glyphAtlasThisMount.supplementalBakeMeasureTextCalls > 0
         ? (glyphAtlasState.lastLazyBakeSegments || emptyGlyphAtlasBuildSegments())
         : emptyGlyphAtlasBuildSegments());
+    const atlasSeg = { ...atlasSource };
     if (glyphAtlasThisMount && glyphAtlasThisMount.buildMs) {
       atlasSeg.totalMs = round6(glyphAtlasThisMount.buildMs);
     }
@@ -317,7 +327,7 @@ export function createMountIRPageApi(options = {}) {
       timer: 'performance.now()',
       overheadMsPerCall: round6(subSegmentTimerOverheadMs),
       overheadNote: 'estimated once per page at createMountIRPageApi (outside the mountIR timing window) by a 2000-call performance.now() loop; sub-segment values include this overhead per timed boundary and are not subtracted',
-      controller: controllerSeg,
+      controller: controllerSnap,
       bridge: bridgeSeg,
       glyphAtlas: atlasSeg,
     };
@@ -537,7 +547,7 @@ export function createMountIRPageApi(options = {}) {
 
   function ensureGlyphAtlasForMount(bundle, instancesData) {
     if (!hasDom) {
-      return { builtNow: false, buildMs: 0, bakeMeasureTextCalls: 0, subsetGlyphCount: null, supplementalBakeMeasureTextCalls: 0 };
+      return { builtNow: false, initialBuilt: false, buildMs: 0, bakeMeasureTextCalls: 0, subsetGlyphCount: null, supplementalBakeMeasureTextCalls: 0 };
     }
     const usedCodePoints = collectUsedGlyphCodePoints(bundle, instancesData);
     if (!glyphAtlasState.built) {
@@ -571,6 +581,7 @@ export function createMountIRPageApi(options = {}) {
       syncGlyphAtlasStateCounters();
       return {
         builtNow: true,
+        initialBuilt: true,
         buildMs: glyphAtlasState.buildMs,
         bakeMeasureTextCalls: glyphAtlasState.bakeMeasureTextCalls,
         subsetGlyphCount: usedCodePoints.size,
@@ -581,6 +592,7 @@ export function createMountIRPageApi(options = {}) {
     const supplemental = bakeMissingGlyphsNow(usedCodePoints);
     return {
       builtNow: supplemental.bakedNow,
+      initialBuilt: false,
       buildMs: supplemental.buildMs,
       bakeMeasureTextCalls: supplemental.bakeMeasureTextCalls,
       subsetGlyphCount: usedCodePoints.size,

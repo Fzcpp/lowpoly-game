@@ -511,7 +511,12 @@ export class OwnRustKernelMountController {
     const tBridge0 = perfNow();
     const res = this.bridge.layoutFull(this.treeKey, expandedLayout, { viewport: vp });
     seg.bridgeLayoutFullMs = round6Ms(perfNow() - tBridge0);
-    seg.bridge = res && res.timingSegments ? res.timingSegments : (this.bridge.lastLayoutFullSegments || null);
+    // M270-R3: copy the bridge segment at source. getTreeModel() backfills cloneMs into the
+    // live res.timingSegments object; aliasing it here would let a later clone rewrite this
+    // controller's lastMountSegments bridge record (and the mountTiming snapshot derived
+    // from it) after mount() returns.
+    const bridgeSegments = res && res.timingSegments ? res.timingSegments : (this.bridge.lastLayoutFullSegments || null);
+    seg.bridge = bridgeSegments ? { ...bridgeSegments } : null;
     this.lastKernelResult = res;
     this.state.mountedOnce = true;
     const tMirror0 = perfNow();

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 
 import { createMountIRPageApi } from '../../prototypes/mountir/mountir.mjs';
 import { createFontShaperTextProvider, createSyntheticAdvanceTable } from '../../prototypes/mountir/font-metrics-provider.mjs';
-import { createFullSceneBundle, buildDeckShellInstances, buildHudInstances } from '../../prototypes/mountir/presets.mjs';
+import { createFullSceneBundle, buildDeckCardInstances, buildDeckShellInstances, buildHudInstances } from '../../prototypes/mountir/presets.mjs';
 import {
   emptyBridgeLayoutFullSegments,
   timeKernelFullSubSegments,
@@ -389,4 +389,127 @@ test('M270-R2: mountTiming bridge snapshot is frozen against later getTreeModel 
   assert.deepEqual(res.info.mountTiming.subSegmentsMs.bridge, snapshotBefore, 'mountTiming bridge snapshot untouched by getTreeModel backfill');
   assert.notEqual(res.info.mountTiming.subSegmentsMs.bridge, live.timingSegments, 'snapshot is a copy, not the live object');
   ctrl.dispose();
+});
+
+test('M270-R3: mountTiming controller segment is frozen against getTreeModel cloneMs backfill', async () => {
+  const h = await makeOwnRustHarness();
+  const res = h.mountIR(createFullSceneBundle(), [...buildDeckShellInstances(), ...buildHudInstances({ handCount: 5 })]);
+  assert.equal(res.ok, true);
+  const sub = res.info.mountTiming.subSegmentsMs;
+  assert.ok(sub.controller && typeof sub.controller === 'object', 'controller snapshot present');
+  assert.ok(sub.controller.bridge && typeof sub.controller.bridge === 'object', 'controller.bridge snapshot present');
+  // The two duplicated bridge copies inside one snapshot must agree immediately.
+  assert.deepEqual(sub.controller.bridge, sub.bridge, 'controller.bridge and top-level bridge agree right after mount');
+  const bridgeBefore = { ...sub.bridge };
+  const ctrlBridgeBefore = { ...sub.controller.bridge };
+  const ctrl = h.ownKernelController;
+  assert.ok(ctrl && ctrl.bridge, 'own controller bridge reachable');
+  const treeKey = res.info.kernelPathEvidence.ownKernel.treeKey;
+  const model = ctrl.bridge.getTreeModel(treeKey);
+  assert.ok(model, 'getTreeModel returned a model');
+  const live = ctrl.bridge._lastResults.get(treeKey);
+  assert.ok(live && live.timingSegments, 'live bridge result carries timingSegments');
+  // R2 gap: controller.bridge must neither alias the live object nor move when the live
+  // cloneMs backfill lands; the controller's own lastMountSegments must stay frozen too.
+  assert.notEqual(sub.controller.bridge, live.timingSegments, 'controller.bridge is a snapshot copy, not the live object');
+  assert.notEqual(sub.controller.bridge, sub.bridge, 'controller.bridge is its own copy, not the top-level bridge object');
+  assert.notEqual(sub.controller, ctrl.lastMountSegments, 'controller snapshot is its own copy, not the live lastMountSegments');
+  assert.deepEqual(sub.controller.bridge, ctrlBridgeBefore, 'controller.bridge snapshot untouched by getTreeModel backfill');
+  assert.deepEqual(sub.bridge, bridgeBefore, 'top-level bridge snapshot untouched by getTreeModel backfill');
+  assert.deepEqual(sub.controller.bridge, sub.bridge, 'the two bridge copies still agree after getTreeModel');
+  assert.ok(ctrl.lastMountSegments && typeof ctrl.lastMountSegments === 'object', 'controller lastMountSegments reachable');
+  assert.notEqual(ctrl.lastMountSegments.bridge, live.timingSegments, 'controller lastMountSegments.bridge is a source copy, not the live object');
+  assert.deepEqual(ctrl.lastMountSegments.bridge, bridgeBefore, 'controller lastMountSegments.bridge untouched by getTreeModel backfill');
+  ctrl.dispose();
+});
+
+// M270-R3: supplemental-bake regression. The fake-DOM pattern mirrors
+// m262-glyph-atlas-subset.test.mjs (installFakeDom) so the first HUD mount bakes the
+// 6-glyph subset and the second full-scene mount lazily bakes the 5 missing glyphs.
+// The atlas sub-segment of the second mount must report the supplemental bake (never the
+// initial buildSegments), and neither mount's snapshot may be mutated by the later mount.
+function installFakeDom() {
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    CanvasRenderingContext2D: globalThis.CanvasRenderingContext2D,
+    probe: globalThis.__mountIRMeasureTextProbe,
+  };
+  class FakeCanvasRenderingContext2D {
+    constructor() {
+      this.font = '';
+      this.fillStyle = '';
+      this.textBaseline = '';
+      this.textAlign = '';
+      this.widthByChar = new Map();
+    }
+    measureText(ch) {
+      return { width: 8 + (String(ch).charCodeAt(0) % 7) };
+    }
+    fillText() {}
+    clearRect() {}
+  }
+  const ctx2d = new FakeCanvasRenderingContext2D();
+  const makeCanvas = () => ({
+    width: 0,
+    height: 0,
+    style: {},
+    getContext(kind) { return kind === '2d' ? ctx2d : null; },
+  });
+  globalThis.CanvasRenderingContext2D = FakeCanvasRenderingContext2D;
+  globalThis.window = globalThis;
+  globalThis.window.devicePixelRatio = 1;
+  globalThis.document = {
+    createElement(tag) { return tag === 'canvas' ? makeCanvas() : {}; },
+    getElementById() { return null; },
+    body: { appendChild() {} },
+  };
+  delete globalThis.__mountIRMeasureTextProbe;
+  const restore = () => {
+    if (prev.window === undefined) delete globalThis.window; else globalThis.window = prev.window;
+    if (prev.document === undefined) delete globalThis.document; else globalThis.document = prev.document;
+    if (prev.CanvasRenderingContext2D === undefined) delete globalThis.CanvasRenderingContext2D; else globalThis.CanvasRenderingContext2D = prev.CanvasRenderingContext2D;
+    if (prev.probe === undefined) delete globalThis.__mountIRMeasureTextProbe; else globalThis.__mountIRMeasureTextProbe = prev.probe;
+  };
+  return { restore, ctx2d, makeCanvas };
+}
+
+test('M270-R3: second mount with supplemental bake reports lazy segments and leaves the first snapshot untouched', async () => {
+  const dom = installFakeDom();
+  try {
+    const page = createMountIRPageApi({ kernelMode: 'prototype', headless: true, canvas: dom.makeCanvas() });
+    const first = page.mountIR({ preset: 'hud' }, buildHudInstances({ handCount: 5 }));
+    assert.equal(first.ok, true);
+    const firstAtlas = first.info.mountTiming.subSegmentsMs.glyphAtlas;
+    assert.ok(firstAtlas && typeof firstAtlas === 'object', 'first mount atlas segments present');
+    assertFiniteNonNegative(firstAtlas, ATLAS_KEYS, 'first atlas');
+    // HUD subset is {0,1,2,3,5,:}; the initial bake covers exactly those 6 glyphs.
+    assert.equal(firstAtlas.glyphCount, 6, 'first mount reports the initial HUD subset bake');
+    const firstAtlasBefore = { ...firstAtlas };
+    const firstBuildMs = first.info.mountTiming.glyphAtlasBuildMs;
+    assert.ok(Math.abs(firstAtlas.totalMs - firstBuildMs) <= 0.5, `first atlas totalMs ${firstAtlas.totalMs} tracks buildMs ${firstBuildMs}`);
+
+    const fullInstances = [...buildDeckShellInstances(), ...buildDeckCardInstances({ count: 22 }), ...buildHudInstances({ handCount: 5 })];
+    const second = page.mountIR(createFullSceneBundle(), fullInstances);
+    assert.equal(second.ok, true);
+    const secondAtlas = second.info.mountTiming.subSegmentsMs.glyphAtlas;
+    assert.ok(secondAtlas && typeof secondAtlas === 'object', 'second mount atlas segments present');
+    assertFiniteNonNegative(secondAtlas, ATLAS_KEYS, 'second atlas');
+    // Full-scene subset adds {.,/,4,6,8} beyond the HUD bake: only those 5 are baked now.
+    assert.equal(second.info.mountTiming.glyphAtlasSupplementalBakeMeasureTextCallsThisMount, 5, 'second mount supplementally bakes 5 new glyphs');
+    assert.equal(secondAtlas.glyphCount, 5, 'second mount reports the supplemental bake, not the initial-bake glyph count');
+    const secondBuildMs = second.info.mountTiming.glyphAtlasBuildMs;
+    assert.ok(Math.abs(secondAtlas.totalMs - secondBuildMs) <= 0.5, `second atlas totalMs ${secondAtlas.totalMs} tracks supplemental buildMs ${secondBuildMs}`);
+    assert.ok(secondAtlas.totalMs >= secondAtlas.bakeMs - 0.5, `second atlas totalMs ${secondAtlas.totalMs} covers bakeMs ${secondAtlas.bakeMs}`);
+    assert.equal(secondAtlas.canvasInitMs, 0, 'supplemental bake creates no canvas');
+    assert.equal(secondAtlas.contextInitMs, 0, 'supplemental bake creates no context');
+    // The pivot of the R2 finding: the first mount's snapshot object must not have moved.
+    assert.deepEqual(firstAtlas, firstAtlasBefore, 'first mount atlas snapshot untouched by the second mount');
+    assert.notEqual(secondAtlas, firstAtlas, 'second mount atlas is its own snapshot object');
+    const state = page.glyphAtlasState;
+    assert.notEqual(state.buildSegments, firstAtlas, 'shared initial segments object is not the snapshot');
+    assert.notEqual(state.lastLazyBakeSegments, secondAtlas, 'shared lazy segments object is not the snapshot');
+  } finally {
+    dom.restore();
+  }
 });
