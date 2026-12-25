@@ -129,7 +129,42 @@ function align4(value) {
 
 function sanitizeReasonText(value) {
   if (value === undefined || value === null) return '';
-  return String(value).replace(/[A-Za-z]:\\[^\s]+|\/[^\s]+/g, '<path>');
+  return String(value)
+    .replace(/\\\\[^\s'"<>\]]+/g, '<path>')
+    .replace(/[A-Za-z]:\\[^\s'"<>\]]+/g, '<path>')
+    .replace(/[A-Za-z]:\/[^\s'"<>\]]+/g, '<path>')
+    .replace(/\bfile:\/\/[^\s'"<>\]]+/g, '<path>')
+    .replace(/(^|[\s'"([{<:=;,])\/(?:[\w.\-~]+\/)+[\w.\-~]*/g, '$1<path>')
+    .replace(/(^|[\s'"([{<:=;,])\/[\w.\-~]+(?:\.[\w.\-~]+)+/g, '$1<path>');
+}
+
+function containsWindowsOrUnixAbsolutePath(value) {
+  if (typeof value !== 'string') return false;
+  const v = value.trim();
+  return /^[A-Za-z]:[\\/]/.test(v)
+    || /^file:\/\//i.test(v)
+    || v.startsWith('/')
+    || v.startsWith('\\');
+}
+
+function sanitizeReportStrings(value) {
+  if (typeof value === 'string') return sanitizeReasonText(value);
+  if (Array.isArray(value)) return value.map((item) => sanitizeReportStrings(item));
+  if (isPlainObject(value)) {
+    const out = {};
+    for (const key of Object.keys(value)) {
+      setOwnKey(out, key, sanitizeReportStrings(value[key]));
+    }
+    return out;
+  }
+  return value;
+}
+
+function assertNoAbsolutePathLeak(value, label) {
+  if (typeof value !== 'string' || value === '') return;
+  if (containsWindowsOrUnixAbsolutePath(value)) {
+    throw new TypeError(`${label} 含绝对路径样式文本，planner 拒绝将其写进 opt-in config/report（请改用命名空间 templateId/槽名，不要传入本机文件路径）`);
+  }
 }
 
 function toArrayOrNull(value) {
@@ -289,7 +324,7 @@ function normalizeDescriptorSlot(rawSlot, position) {
 }
 
 function normalizeTemplateRecord(raw, contextLabel, sourceLabel) {
-  const label = contextLabel || 'template';
+  const label = (contextLabel || 'template').replace(/\[[^\]]+\]/g, '[]');
   if (!isPlainObject(raw)) {
     throw new TypeError(`${label} 必须是普通对象（模板描述符）`);
   }
@@ -306,6 +341,7 @@ function normalizeTemplateRecord(raw, contextLabel, sourceLabel) {
   }
 
   const runtimeTemplateId = deriveRuntimeTemplateId(raw);
+  assertNoAbsolutePathLeak(runtimeTemplateId, `${label} 的 templateId`);
   if (typeof runtimeTemplateId !== 'string' || runtimeTemplateId.trim() === '' || runtimeTemplateId !== runtimeTemplateId.trim()) {
     throw new Error(`${label}: 缺少合法 templateId（字符串或可派生 templateSourceId/templateIndex 的描述符）`);
   }
@@ -671,7 +707,13 @@ function analyzeBridgeSlotMapping(record, options = {}) {
     nextExtensionU32 += 4;
     return off;
   };
-  let nextDerivedF32 = align4(infos.reduce((acc, x) => Math.max(acc, x.poolKey === 'f32' && Number.isInteger(x.byteOffset) ? x.byteOffset + 4 : 0), 0)) + 64;
+  const initialF32PoolByteLength = defaultBytes && (Array.isArray(defaultBytes.f32) || ArrayBuffer.isView(defaultBytes.f32))
+    ? defaultBytes.f32.length * 4
+    : 0;
+  let nextDerivedF32 = align4(Math.max(
+    initialF32PoolByteLength,
+    infos.reduce((acc, x) => Math.max(acc, x.poolKey === 'f32' && Number.isInteger(x.byteOffset) ? x.byteOffset + 4 : 0), 0),
+  ));
   const allocateDerivedF32 = () => {
     const off = nextDerivedF32;
     nextDerivedF32 += 4;
@@ -705,10 +747,15 @@ function analyzeBridgeSlotMapping(record, options = {}) {
       let widthOffset = null;
       if (info.targetTypeCode === 1 || info.poolKey === 'f32') {
         widthOffset = info.byteOffset;
-      } else if (s.widthByteOffset !== null && s.widthByteOffset !== undefined) {
-        widthOffset = s.widthByteOffset;
-      } else if (bridgeOpts.synthesizeTextWidthFields !== false) {
-        widthOffset = allocateDerivedF32();
+      } else {
+        const explicitWidth = s.widthByteOffset !== null && s.widthByteOffset !== undefined
+          ? s.widthByteOffset
+          : bridgeOpts.textWidthFieldByteOffset;
+        if (explicitWidth !== undefined && explicitWidth !== null) {
+          widthOffset = explicitWidth;
+        } else if (bridgeOpts.synthesizeTextWidthFields !== false) {
+          widthOffset = allocateDerivedF32();
+        }
       }
       if (widthOffset === null || widthOffset === undefined) {
         fail('text-f32-width-offset-missing', `文本槽 '${name}' 无 f32 宽度偏移且 bridge 禁止合成宽度字段`);
@@ -723,29 +770,40 @@ function analyzeBridgeSlotMapping(record, options = {}) {
         fail('text-content-field-unavailable', `文本槽 '${name}' contentFieldPolicy='none' 无法提供 u32 content 字段`);
         continue;
       }
-      const explicitContent = s.contentByteOffset !== null && s.contentByteOffset !== undefined
-        ? s.contentByteOffset
-        : (bridgeOpts.contentFieldByteOffset !== undefined ? bridgeOpts.contentFieldByteOffset : bridgeOpts.contentByteOffset);
-      if (explicitContent !== undefined) {
+      // air1-runtime-bridge.mjs resolveContentFieldForTextSlot :567-621 的 planner 复刻：
+      // 显式 options/slot contentByteOffset 最高优先，冲突时 claimExplicitContentOffset 只发
+      // content-offset-explicit-overlap-non-text 类 warning 并仍映射（:550-565），planner 不再
+      // 因显式冲突判 content-offset-conflict 剔除；slot-offset 自有冲突走 conflict-fallback 追加，
+      // dedicated/dedicated-extension 追加，shared/shared-only 复用已解析首个文本内容字段。
+      const optionExplicitContent = bridgeOpts.contentFieldByteOffset !== undefined
+        ? bridgeOpts.contentFieldByteOffset
+        : bridgeOpts.contentByteOffset;
+      const slotExplicitContent = s.contentByteOffset;
+      const explicitContent = optionExplicitContent !== undefined ? optionExplicitContent : slotExplicitContent;
+      let contentOffset = null;
+      if (explicitContent !== undefined && explicitContent !== null) {
         if (!Number.isInteger(explicitContent) || explicitContent < 0 || explicitContent % 4 !== 0) {
-          fail('invalid-content-offset', `文本槽 '${name}' 显式 contentByteOffset ${String(explicitContent)} 未按 4 字节对齐`);
+          fail('invalid-content-offset', `文本槽 '${name}' 显式 contentByteOffset ${String(explicitContent)} 未按 4 字节对齐，bridge claimExplicitContentOffset 会抛 RangeError`);
           continue;
         }
-        if (explicitContent + 4 <= initialU32PoolByteLength && (overlapsNonTextU32(explicitContent) || claimedContentOffsets.has(explicitContent))) {
-          fail('content-offset-conflict', `文本槽 '${name}' 显式 contentByteOffset ${explicitContent} 与其它槽冲突，bridge claimExplicitContentOffset 会抛错`);
-          continue;
-        }
-        claimedContentOffsets.add(explicitContent);
+        if (explicitContent + 4 > nextExtensionU32) nextExtensionU32 = align4(explicitContent + 4);
+        contentOffset = explicitContent;
       } else if (contentPolicy === 'slot-offset' && info.poolKey === 'u32') {
         if (info.byteOffset % 4 !== 0) {
           fail('invalid-byte-offset', `u32 文本槽 '${name}' byteOffset ${info.byteOffset} 未按 4 字节对齐`);
           continue;
         }
         if (!overlapsNonTextU32(info.byteOffset) && !claimedContentOffsets.has(info.byteOffset)) {
-          claimedContentOffsets.add(info.byteOffset);
+          contentOffset = info.byteOffset;
         } else {
-          claimedContentOffsets.add(allocateAppendedU32());
+          contentOffset = allocateAppendedU32();
         }
+      } else if (contentPolicy === 'dedicated' || contentPolicy === 'dedicated-extension') {
+        contentOffset = allocateAppendedU32();
+      } else if (contentPolicy === 'shared' || contentPolicy === 'shared-only') {
+        const firstText = infos.find((x) => x.type === 'text' && resolvedTextContentOffsets.has(x.localIndex));
+        const firstOff = firstText ? resolvedTextContentOffsets.get(firstText.localIndex) : undefined;
+        contentOffset = firstOff !== undefined && firstOff !== null ? firstOff : allocateAppendedU32();
       } else if (contentPolicy === 'slot-offset' || contentPolicy === 'first-fit') {
         let found = null;
         for (let c = 0; c + 4 <= initialU32PoolByteLength; c += 4) {
@@ -753,11 +811,12 @@ function analyzeBridgeSlotMapping(record, options = {}) {
           found = c;
           break;
         }
-        claimedContentOffsets.add(found === null ? allocateAppendedU32() : found);
+        contentOffset = found === null ? allocateAppendedU32() : found;
       } else {
-        claimedContentOffsets.add(allocateAppendedU32());
+        contentOffset = allocateAppendedU32();
       }
-      resolvedTextContentOffsets.set(info.localIndex, widthOffset);
+      claimedContentOffsets.add(contentOffset);
+      resolvedTextContentOffsets.set(info.localIndex, contentOffset);
       resultBySlot.set(s, { mapped: true, type: 'text', intrinsicWidthIsolation: info.iso });
       if (!resultByName.has(name)) resultByName.set(name, resultBySlot.get(s));
       continue;
@@ -960,10 +1019,10 @@ function enrichManifestTemplate(t, gameId, binaryDescriptors, manifest) {
   return base;
 }
 
-function resolveTemplateForCandidate(candidate, candidateIndex, index) {
+function resolveTemplateForCandidate(candidate, index) {
   const explicitDescriptor = candidate.templateDescriptor || candidate.template || candidate.descriptor;
   if (isPlainObject(explicitDescriptor)) {
-    const normalized = normalizeTemplateRecord(explicitDescriptor, `candidates[${candidateIndex}].templateDescriptor`, 'candidate');
+    const normalized = normalizeTemplateRecord(explicitDescriptor, 'candidates[].templateDescriptor', 'candidate');
     index.byRuntimeId.set(normalized.runtimeTemplateId, { ...index.byRuntimeId.get(normalized.runtimeTemplateId), ...normalized });
     return { record: normalized, resolvedBy: 'candidate.templateDescriptor' };
   }
@@ -1131,11 +1190,13 @@ function buildSlotSpecFromDescriptor(descSlot, requestInfo) {
   const selector = (isPlainObject(requestInfo) && requestInfo.selector !== undefined) ? requestInfo.selector : descSlot.selector;
   if (selector !== undefined) {
     if (!isNonEmptyTrimmed(selector)) return { ok: false, code: 'invalid-slot-field', reason: 'selector 必须是非空且已 trim 的字符串' };
+    if (containsWindowsOrUnixAbsolutePath(selector)) return { ok: false, code: 'invalid-slot-field', reason: 'selector 含绝对路径样式文本，拒绝写入 config.slots' };
     spec.selector = selector;
   }
   const target = isPlainObject(requestInfo) && requestInfo.target !== undefined ? requestInfo.target : undefined;
   if (target !== undefined) {
     if (!isNonEmptyTrimmed(target)) return { ok: false, code: 'invalid-slot-field', reason: 'target 必须是非空字符串' };
+    if (containsWindowsOrUnixAbsolutePath(target)) return { ok: false, code: 'invalid-slot-field', reason: 'target 含绝对路径样式文本，拒绝写入 config.slots' };
     spec.target = target;
   }
 
@@ -1405,6 +1466,7 @@ function sanitizeComponentExtras(candidate) {
     if (!isNonEmptyTrimmed(candidate.fragmentSlotName)) {
       throw new TypeError(`候选 '${candidate.componentKey}' fragmentSlotName 必须是非空且已 trim 的字符串`);
     }
+    assertNoAbsolutePathLeak(candidate.fragmentSlotName, `候选 '${candidate.componentKey}' fragmentSlotName`);
     out.fragmentSlotName = candidate.fragmentSlotName;
   }
   return out;
@@ -1413,7 +1475,7 @@ function sanitizeComponentExtras(candidate) {
 function sanitizeKnownTemplates(knownTemplates, componentKey) {
   if (Array.isArray(knownTemplates)) {
     return knownTemplates
-      .map((item, i) => sanitizeKnownTemplateItem(item, `${componentKey}.knownTemplates[${i}]`))
+      .map((item) => sanitizeKnownTemplateItem(item, `${componentKey}.knownTemplates[]`))
       .filter((x) => x !== null);
   }
   if (isPlainObject(knownTemplates)) {
@@ -1433,12 +1495,16 @@ function sanitizeKnownTemplateItem(item, label) {
     if (item.includes('<')) {
       throw new TypeError(`${label} 为字符串 HTML 时包含不可静态证明安全的标记，planner 仅接受模板 ID 或对象描述（拒绝裸 HTML 字符串）`);
     }
+    assertNoAbsolutePathLeak(item.trim(), label);
     return { templateId: item.trim() };
   }
   if (!isPlainObject(item)) return null;
   const out = {};
   for (const key of ['templateId', 'skeletonKey', 'componentShapeKey', 'tagShapeKey', 'shapeKey', 'key', 'keyField']) {
-    if (typeof item[key] === 'string' && item[key].trim() !== '') out[key] = item[key];
+    if (typeof item[key] === 'string' && item[key].trim() !== '') {
+      assertNoAbsolutePathLeak(item[key], `${label}.${key}`);
+      out[key] = item[key];
+    }
   }
   return Object.keys(out).length > 0 ? out : null;
 }
@@ -1510,9 +1576,9 @@ function extractCandidates(input) {
   const rawCandidates = Array.isArray(input) ? input
     : (isPlainObject(input) ? (input.candidates !== undefined ? input.candidates : (input.components !== undefined ? input.components : undefined)) : undefined);
   if (Array.isArray(rawCandidates)) {
-    return rawCandidates.map((item, i) => {
-      if (item === false || item === 'off') throw new TypeError(`candidates[${i}] 为 off 简写时请使用 components 对象映射（如 { foo: false }）`);
-      if (!isPlainObject(item)) throw new TypeError(`candidates[${i}] 必须是普通对象`);
+    return rawCandidates.map((item) => {
+      if (item === false || item === 'off') throw new TypeError('candidates[] 为 off 简写时请使用 components 对象映射（如 { foo: false }）');
+      if (!isPlainObject(item)) throw new TypeError('candidates[] 必须是普通对象');
       const key = item.componentKey !== undefined ? item.componentKey : item.key;
       if (isOffShorthand(item)) {
         return { ...item, componentKey: key, mode: 'off', __offShorthand: true };
@@ -1533,7 +1599,7 @@ function extractCandidates(input) {
 
 function recordOrNullTemplateId(candidate, templateIndex) {
   try {
-    const r = resolveTemplateForCandidate(candidate, 0, templateIndex);
+    const r = resolveTemplateForCandidate(candidate, templateIndex);
     return r && r.record && typeof r.record.runtimeTemplateId === 'string' && r.record.runtimeTemplateId.trim() !== ''
       ? r.record.runtimeTemplateId
       : null;
@@ -1542,12 +1608,13 @@ function recordOrNullTemplateId(candidate, templateIndex) {
   }
 }
 
-function buildCandidatePlan(candidate, candidateIndex, context) {
+function buildCandidatePlan(candidate, context) {
   const { options, rootInput, allowedGames, templateIndex, gameId, warnings } = context;
   const componentKey = candidate.componentKey;
   if (!isNonEmptyTrimmed(componentKey)) {
-    throw new TypeError(`candidates[${candidateIndex}].componentKey 必须是非空且已 trim 的字符串`);
+    throw new TypeError('candidates[].componentKey 必须是非空且已 trim 的字符串');
   }
+  assertNoAbsolutePathLeak(componentKey, '候选 componentKey');
   if (!IDENT_RE.test(componentKey)) {
     throw new Error(`组件 componentKey '${componentKey}' 不是合法标识符（需匹配 /^[A-Za-z_$][\\w$-]*$/）`);
   }
@@ -1574,6 +1641,7 @@ function buildCandidatePlan(candidate, candidateIndex, context) {
     const offTemplateId = typeof candidate.templateId === 'string' && isNonEmptyTrimmed(candidate.templateId)
       ? candidate.templateId
       : (recordOrNullTemplateId(candidate, templateIndex) || '__disabled__');
+    assertNoAbsolutePathLeak(offTemplateId, `候选组件 '${componentKey}' 的 templateId`);
     const offEntry = {
       templateId: offTemplateId,
       slots: [],
@@ -1614,12 +1682,13 @@ function buildCandidatePlan(candidate, candidateIndex, context) {
     };
   }
 
-  const resolved = resolveTemplateForCandidate(candidate, candidateIndex, templateIndex);
+  const resolved = resolveTemplateForCandidate(candidate, templateIndex);
   const record = resolved.record;
   const runtimeTemplateId = record ? record.runtimeTemplateId : null;
   if (!record || typeof runtimeTemplateId !== 'string' || runtimeTemplateId.trim() === '') {
     throw new Error(`候选组件 '${componentKey}' 无法确定合法 templateId（请提供 templateId、templateSourceId+variantKey、templateIndex 或 templateDescriptor）`);
   }
+  assertNoAbsolutePathLeak(runtimeTemplateId, `候选组件 '${componentKey}' 的 templateId`);
 
   const { auto, requests, invalidRequests, excludeSet } = normalizeSlotRequests(candidate);
   for (const bad of invalidRequests) {
@@ -2143,7 +2212,7 @@ export function planOptInConfig(input, options = {}) {
   });
 
   for (let i = 0; i < orderedCandidates.length; i += 1) {
-    const planned = buildCandidatePlan(orderedCandidates[i], i, context);
+    const planned = buildCandidatePlan(orderedCandidates[i], context);
     const key = planned.entry.componentKey || orderedCandidates[i].componentKey;
     rawComponents.set(key, planned.entry);
     candidateGameByKey.set(key, planned.candidateGameId || resolvedGameId);
@@ -2204,7 +2273,7 @@ export function planOptInConfig(input, options = {}) {
   const modeSummary = { ir: 0, reconcile: 0, off: 0 };
   for (const c of componentReports) modeSummary[c.mode] = (modeSummary[c.mode] || 0) + 1;
 
-  const report = {
+  const report = sanitizeReportStrings({
     plannerVersion: PLANNER_VERSION,
     gameId: resolvedGameId,
     enabledGames,
@@ -2225,7 +2294,7 @@ export function planOptInConfig(input, options = {}) {
     unmappedSlots: finalUnmapped,
     warnings: Array.from(new Set(warnings)).sort(compareCodeUnit),
     resolution: resolvedChecks,
-  };
+  });
 
   const result = deepFreeze({ config, report });
   const cloned = JSON.parse(JSON.stringify(result));
