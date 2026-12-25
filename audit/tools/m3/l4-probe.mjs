@@ -243,11 +243,11 @@ function probeTexture(wx) {
   let readbackError = null;
   let readbackMode = null;
   let fboComplete = null;
+  const haveFbo = typeof gl.createFramebuffer === 'function'
+    && typeof gl.bindFramebuffer === 'function'
+    && typeof gl.framebufferTexture2D === 'function'
+    && typeof gl.checkFramebufferStatus === 'function';
   try {
-    const haveFbo = typeof gl.createFramebuffer === 'function'
-      && typeof gl.bindFramebuffer === 'function'
-      && typeof gl.framebufferTexture2D === 'function'
-      && typeof gl.checkFramebufferStatus === 'function';
     if (haveFbo) {
       const fb = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
@@ -269,19 +269,26 @@ function probeTexture(wx) {
     readbackError = e && e.message ? String(e.message) : String(e);
   }
   if (readbackMode !== 'fbo') {
-    // FBO 不可用时降级：调用已成功发出，以 getError 复核后记 ok 并披露 reason
-    // （回读不可达时 readback=null，status 仅证明调用形态+无 GL 错误）。
+    // 降级仅限「宿主缺 FBO API 且未抛错」：调用已成功发出，以 getError 复核
+    // 后记 ok 并披露 reason（回读不可达时 status 仅证明调用形态+无 GL 错误）。
+    // FBO API 齐全但 createFramebuffer/readPixels 抛错（即使 getError===0）
+    // 属真实失败，一律记 error 并保留 readbackError，不得冒称降级 ok。
     const glError = typeof gl.getError === 'function' ? gl.getError() : null;
-    const degradedOk = glError === 0;
+    const degradedEligible = !haveFbo && readbackError === null;
+    const degradedOk = degradedEligible && glError === 0;
     try { gl.deleteTexture(tex); } catch { /* ignore */ }
     return {
       section: 'texture',
       status: degradedOk ? 'ok' : 'error',
       data: {
         stripBytes: strip.byteLength, patchBytes: patch.byteLength,
-        readbackMode: 'no-fbo-degraded',
+        readbackMode: degradedEligible ? 'no-fbo-degraded' : 'fbo-failed',
         readback: null, readbackError, fboComplete, glError,
-        ...(degradedOk ? {} : { reason: 'fbo readback unavailable and gl.getError() !== 0' }),
+        reason: degradedOk
+          ? 'fbo apis unavailable on host'
+          : (degradedEligible
+            ? 'fbo readback unavailable and gl.getError() !== 0'
+            : 'fbo readback attempt threw'),
       },
     };
   }

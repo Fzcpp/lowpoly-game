@@ -61,6 +61,8 @@ function makeFboGlStub() {
   const fbObj = {};
   let boundTex = null;
   let boundFb = null;
+  // FBO 附件记录：校验探针挂的是当前绑定纹理且目标为 COLOR_ATTACHMENT0。
+  let attachedTex = null;
   const gl = {
     TEXTURE_2D: 0x0de1, RGBA: 0x1908, UNSIGNED_BYTE: 0x1401, VERSION: 0x1f02,
     FRAMEBUFFER: 0x8d40, COLOR_ATTACHMENT0: 0x8ce0, FRAMEBUFFER_COMPLETE: 0x8cd5,
@@ -77,11 +79,13 @@ function makeFboGlStub() {
     },
     createFramebuffer: () => fbObj,
     bindFramebuffer: (target, fb) => { boundFb = fb; },
-    framebufferTexture2D: () => undefined,
+    framebufferTexture2D: (target, attachment, texTarget, tex, level) => {
+      if (boundFb === fbObj && attachment === 0x8ce0 && tex === boundTex && tex === texObj) attachedTex = tex;
+    },
     checkFramebufferStatus: () => 0x8cd5,
     deleteFramebuffer: () => { boundFb = null; },
     readPixels: (x, y, w, h, format, type, out) => {
-      const src = boundFb ? pixels : backbuffer;
+      const src = boundFb && attachedTex === texObj ? pixels : backbuffer;
       const off = (y * 64 + x) * 4;
       out.set(src.subarray(off, off + 4));
     },
@@ -105,9 +109,8 @@ test('探针纹理条带在完整 FBO GL stub 下：绑 FBO 回读正确记 ok�
   assert.equal(res.sections.texture.data.readback.topLeftIsRed, true);
   assert.equal(res.sections.texture.data.readback.offsetIsBlue, true);
 
-  // 负控 1：回读全零（stub 强制未绑 FBO 时 readPixels 读默认 backbuffer）→ error。
-  // 用「FBO 路径禁用」的 stub：无 createFramebuffer 时探针走降级，
-  // 但 getError 返回非 0 以模拟无法取证 → error，验证降级披露。
+  // 负控 1：宿主缺 FBO API → 降级路径记 readbackMode='no-fbo-degraded'：
+  // getError 非 0 时无法取证 → error（且给 reason 披露）。
   const { gl: glNoFbo } = makeFboGlStub();
   delete glNoFbo.createFramebuffer;
   delete glNoFbo.bindFramebuffer;
@@ -115,15 +118,57 @@ test('探针纹理条带在完整 FBO GL stub 下：绑 FBO 回读正确记 ok�
   const resNoFbo = runL4Probe(makeWxWithGl(glNoFbo), { log: null, sections: ['texture'] });
   assert.equal(resNoFbo.sections.texture.status, 'error');
   assert.equal(resNoFbo.sections.texture.data.readbackMode, 'no-fbo-degraded');
+  assert.equal(resNoFbo.sections.texture.data.reason, 'fbo readback unavailable and gl.getError() !== 0');
 
-  // 负控 2：FBO 存在但纹理像素错误（左上角被清零）→ 回读不一致记 error。
+  // 负控 2：FBO 存在但 texSubImage2D 是 no-op → 偏移处仍保留绿色标志，
+  // offsetIsBlue=false → error（局部更新未生效的取证）。
   const { gl: glBroken } = makeFboGlStub();
-  const origCreate = glBroken.createTexture;
-  glBroken.createTexture = () => origCreate();
   glBroken.texSubImage2D = () => { /* 故意不写：偏移处保持绿色标志 */ };
   const resBroken = runL4Probe(makeWxWithGl(glBroken), { log: null, sections: ['texture'] });
   assert.equal(resBroken.sections.texture.status, 'error');
   assert.equal(resBroken.sections.texture.data.readback.offsetIsBlue, false);
+});
+
+test('探针纹理节 R3：仅宿主缺 FBO API 且无抛错时走降级 ok（readbackMode/reason 披露）', () => {
+  const makeWxWithGl = (gl) => ({
+    createOffscreenCanvas: () => ({ getContext: (type) => (type === 'webgl2' || type === 'webgl' ? gl : null) }),
+  });
+  // 无 FBO API + getError=0 + 调用全成功 → ok，readbackMode/reason 显式披露降级。
+  const { gl: glNoFboOk } = makeFboGlStub();
+  delete glNoFboOk.createFramebuffer;
+  delete glNoFboOk.bindFramebuffer;
+  const resOk = runL4Probe(makeWxWithGl(glNoFboOk), { log: null, sections: ['texture'] });
+  assert.equal(resOk.sections.texture.status, 'ok');
+  assert.equal(resOk.sections.texture.data.readbackMode, 'no-fbo-degraded');
+  assert.equal(resOk.sections.texture.data.reason, 'fbo apis unavailable on host');
+  assert.equal(resOk.sections.texture.data.readbackError, null);
+  assert.equal(resOk.sections.texture.data.readback, null);
+  assert.equal(resOk.sections.texture.data.glError, 0);
+
+  // FBO API 齐全但 readPixels 抛错、getError=0 → 记 error（不得冒称降级 ok），
+  // readbackMode='fbo-failed' 且保留 readbackError。
+  const { gl: glThrow } = makeFboGlStub();
+  glThrow.readPixels = () => { throw new Error('readPixels boom'); };
+  const resThrow = runL4Probe(makeWxWithGl(glThrow), { log: null, sections: ['texture'] });
+  assert.equal(resThrow.sections.texture.status, 'error');
+  assert.equal(resThrow.sections.texture.data.readbackMode, 'fbo-failed');
+  assert.match(resThrow.sections.texture.data.readbackError, /readPixels boom/);
+
+  // FBO API 齐全但 createFramebuffer 抛错、getError=0 → error。
+  const { gl: glFboThrow } = makeFboGlStub();
+  glFboThrow.createFramebuffer = () => { throw new Error('fbo boom'); };
+  const resFboThrow = runL4Probe(makeWxWithGl(glFboThrow), { log: null, sections: ['texture'] });
+  assert.equal(resFboThrow.sections.texture.status, 'error');
+  assert.equal(resFboThrow.sections.texture.data.readbackMode, 'fbo-failed');
+  assert.match(resFboThrow.sections.texture.data.readbackError, /fbo boom/);
+
+  // FBO 不完整（checkFramebufferStatus !== FRAMEBUFFER_COMPLETE）→ error。
+  const { gl: glIncomplete } = makeFboGlStub();
+  glIncomplete.checkFramebufferStatus = () => 0x8cd6;
+  const resInc = runL4Probe(makeWxWithGl(glIncomplete), { log: null, sections: ['texture'] });
+  assert.equal(resInc.sections.texture.status, 'error');
+  assert.equal(resInc.sections.texture.data.readbackMode, 'fbo');
+  assert.equal(resInc.sections.texture.data.fboComplete, false);
 });
 
 test('探针纹理节：缺 texSubImage2D 或 readPixels 记 unavailable（不冒称 error）', () => {

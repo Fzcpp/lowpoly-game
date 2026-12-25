@@ -110,6 +110,29 @@ test('CLI validate 对 JSON null/非对象验收表 fail-closed：exit 1 + INVAL
   });
 });
 
+test('CLI validate cells:[null] fail-closed：exit 1 + INVALID 且无 Node 栈（R3 P2-1）', () => {
+  withTempDir('m296-check-nullcell-', (dir) => {
+    const sheet = buildAcceptanceSheet({ devices: ['Pixel'] });
+    sheet.cells = [null];
+    sheet.summary.cells = 1;
+    sheet.summary.pending = 1;
+    const f = path.join(dir, 'nullcell.json');
+    fs.writeFileSync(f, JSON.stringify(sheet), 'utf8');
+    const res = spawnSync(process.execPath, [
+      path.join(AUDIT_DIR, 'tools', 'm3', 'check-l4.mjs'), 'validate', f,
+    ], { cwd: AUDIT_DIR, encoding: 'utf8' });
+    assert.equal(res.status, 1, `${res.status} stdout=${res.stdout} stderr=${res.stderr}`);
+    assert.match(res.stderr, /INVALID: cells\[0\] must be an object/);
+    assert.doesNotMatch(res.stderr, /TypeError|at .*\(.*:\d+:\d+\)/);
+  });
+
+  // 函数级：validateAcceptanceSheet / checkProbeLogCoverage 对非对象格不抛错。
+  assert.doesNotThrow(() => validateAcceptanceSheet({ cells: [null] }, null));
+  assert.equal(validateAcceptanceSheet({ cells: [null] }, null).ok, false);
+  assert.doesNotThrow(() => checkProbeLogCoverage({ cells: [null, 42, 'x'] }, []));
+  assert.equal(checkProbeLogCoverage({ cells: [null] }, []).ok, true);
+});
+
 test('CLI template 多余位置参数/--probe-log 与重复维度：参数错 exit 2（P2-3）', () => {
   const cli = path.join(AUDIT_DIR, 'tools', 'm3', 'check-l4.mjs');
   const extra = spawnSync(process.execPath, [cli, 'template', 'sheet.json'], { cwd: AUDIT_DIR, encoding: 'utf8' });

@@ -242,6 +242,7 @@ export function summarizeL4DeviceMatrix(matrix) {
   let failed = 0;
   let pending = 0;
   for (const c of cells) {
+    if (!isPlainObject(c)) { pending += 1; continue; }
     if (c.status === 'verified') verified += 1;
     else if (c.status === 'failed' || c.verdict === 'fail') failed += 1;
     else pending += 1;

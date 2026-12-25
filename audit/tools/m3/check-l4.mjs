@@ -103,6 +103,7 @@ export function checkProbeLogCoverage(matrix, logLines) {
   }
   const cells = isPlainObjectMatrixCells(matrix);
   for (const cell of cells) {
+    if (!cell || typeof cell !== 'object' || Array.isArray(cell)) continue;
     if ((cell.status === 'verified' || cell.verdict === 'pass') && !okSections.has(cell.probeSection)) {
       missing.push(`${cell.checkId}@${cell.device}/${cell.wechatVersion}/${cell.sdkVersion} 需要 probe=${cell.probeSection} status=ok 日志行，日志中未找到`);
     }

@@ -150,6 +150,20 @@ test('矩阵完整性校验（P2-1）：空 cells、伪造 overall/summary、sta
   assert.equal(dupBad.ok, false);
   assert.ok(dupBad.errors.some((e) => /duplicate/.test(e)));
 
+  // 非对象格（null/42/"x"）须走结构化 errors 而非未捕获 TypeError（R3 P2-1）。
+  for (const badCell of [null, 42, 'x']) {
+    const weird = structuredClone(m);
+    weird.cells = [badCell];
+    weird.summary.cells = 1;
+    weird.summary.pending = 1;
+    assert.doesNotThrow(() => validateL4DeviceMatrix(weird));
+    const weirdBad = validateL4DeviceMatrix(weird);
+    assert.equal(weirdBad.ok, false);
+    assert.ok(weirdBad.errors.some((e) => /cells\[0\] must be an object/.test(e)), JSON.stringify(weirdBad.errors));
+    assert.doesNotThrow(() => summarizeL4DeviceMatrix(weird));
+    assert.deepEqual(summarizeL4DeviceMatrix(weird).pending, 1);
+  }
+
   // 全部 verified+pass 时 overall=pass 才合法（summary 同步回填）。
   const allPass = structuredClone(m);
   for (const cell of allPass.cells) {
