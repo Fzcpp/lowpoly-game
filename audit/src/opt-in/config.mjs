@@ -611,16 +611,25 @@ function isPlainFrozenArray(value) {
   return true;
 }
 
-// knownTemplates items are adopted verbatim by the authoritative validator
-// (only plain-object items get a copy); the forged-config fallback must mirror
-// that contract: primitives pass through, plain objects must be deep-frozen,
-// and any other object shape (arrays or class instances) never appears in a
-// validated config.
+// The authoritative validator shallow-copies plain-object knownTemplates items
+// ({...item}) and builds the dict form from Object.keys, so non-enumerable
+// and Symbol keys never reach the snapshot item level; nested sub-objects are
+// passed through by reference and frozen in place. The forged-config fallback
+// may therefore adopt a forged shape only when every level of the
+// knownTemplates tree carries enumerable string data keys alone; any hidden
+// key at the dict container, item, or nested-object level rejects adoption
+// and engagement comes from the authoritative snapshot instead. Primitives
+// pass through; non-plain object shapes (arrays or class instances at item
+// level) are stricter-rejected by the fallback and likewise go through the
+// validator, which passes them through verbatim.
 function isForgedKnownTemplateItem(item) {
   if (item === null || typeof item !== 'object') return true;
   if (!isPlainFrozenObject(item)) return false;
   for (const key of Reflect.ownKeys(item)) {
-    if (!isForgedKnownTemplateItem(item[key])) return false;
+    if (typeof key !== 'string') return false;
+    const desc = Object.getOwnPropertyDescriptor(item, key);
+    if (!desc || !('value' in desc) || !desc.enumerable) return false;
+    if (!isForgedKnownTemplateItem(desc.value)) return false;
   }
   return true;
 }
@@ -689,7 +698,10 @@ function isNormalizedOptInConfig(config, allowedGamesSet) {
         }
       } else if (isPlainFrozenObject(kt)) {
         for (const ktKey of Reflect.ownKeys(kt)) {
-          if (!isForgedKnownTemplateItem(kt[ktKey])) return false;
+          if (typeof ktKey !== 'string') return false;
+          const ktDesc = Object.getOwnPropertyDescriptor(kt, ktKey);
+          if (!ktDesc || !('value' in ktDesc) || !ktDesc.enumerable) return false;
+          if (!isForgedKnownTemplateItem(ktDesc.value)) return false;
         }
       } else {
         return false;

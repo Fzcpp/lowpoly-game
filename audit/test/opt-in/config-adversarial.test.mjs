@@ -911,3 +911,134 @@ test('M154-R5 P2-1/P2-2 forged fallback own-key parity: non-enumerable/Symbol ke
   const clone = deepFreezeConfig(JSON.parse(JSON.stringify(genuine)));
   assert.equal(resolveComponentOptIn(clone, 'boxhead', 'w').engaged, true);
 });
+
+// --- M154 R6 review P2 regression -------------------------------------------
+// knownTemplates inner plain-object items (array form and dict values) carrying
+// non-enumerable or Symbol *data* keys were still adopted as-is by the forged
+// fallback: isForgedKnownTemplateItem read item[key] for every own key and let
+// primitive hidden values pass, while the authoritative validator's shallow
+// copy ({...item} / Object.keys dict construction) drops hidden keys from the
+// snapshot. Same-keyset caliber at dict-container, item, and nested-object
+// levels: only enumerable string data keys may be adopted; hidden keys reject
+// adoption and engagement comes from the authoritative snapshot instead.
+
+test('M154-R6 P2 knownTemplates hidden data keys (dict container, array/dict items, nested object) must not be adopted as-is', () => {
+  const baseRaw = () => ({
+    version: 1, enabled: true, enabledGames: ['boxhead'],
+    components: { w: { templateId: 't', mode: 'ir', slots: [{ name: 'label', type: 'text' }] } },
+  });
+  const assertNotAdopted = (label, forged) => {
+    const res = resolveComponentOptIn(forged, 'boxhead', 'w');
+    assert.notEqual(res.config, forged, `${label}: forged object must not be adopted as-is`);
+    assert.equal(res.engaged, true, `${label}: authoritative snapshot must engage`);
+    return res;
+  };
+
+  // Array-form item with a non-enumerable data key.
+  {
+    const forged = baseRaw();
+    forged.components.w.knownTemplates = [{ templateId: 'x' }];
+    Object.defineProperty(forged.components.w.knownTemplates[0], 'hidden', { value: 1, enumerable: false });
+    deepFreezeConfig(forged);
+    const res = assertNotAdopted('array item non-enumerable data key', forged);
+    const snapItem = res.config.components.w.knownTemplates[0];
+    assert.equal(Reflect.ownKeys(snapItem).includes('hidden'), false, 'snapshot item drops the hidden key');
+    assert.equal(snapItem.templateId, 'x');
+  }
+
+  // Array-form item with a non-enumerable Symbol data key.
+  {
+    const forged = baseRaw();
+    const sym = Symbol('hidden');
+    forged.components.w.knownTemplates = [{ templateId: 'x' }];
+    Object.defineProperty(forged.components.w.knownTemplates[0], sym, { value: 1, enumerable: false });
+    deepFreezeConfig(forged);
+    const res = assertNotAdopted('array item Symbol data key', forged);
+    assert.equal(Reflect.ownKeys(res.config.components.w.knownTemplates[0]).includes(sym), false);
+  }
+
+  // Array-form item with an enumerable Symbol data key: the validator's spread
+  // re-materializes it, so only the forged identity must be rejected.
+  {
+    const forged = baseRaw();
+    const sym = Symbol('listed');
+    forged.components.w.knownTemplates = [{ templateId: 'x' }];
+    Object.defineProperty(forged.components.w.knownTemplates[0], sym, { value: 1, enumerable: true });
+    deepFreezeConfig(forged);
+    assertNotAdopted('array item enumerable Symbol key', forged);
+  }
+
+  // Dict-form value item with a non-enumerable data key.
+  {
+    const forged = baseRaw();
+    forged.components.w.knownTemplates = { a: { templateId: 'x' } };
+    Object.defineProperty(forged.components.w.knownTemplates.a, 'hidden', { value: 1, enumerable: false });
+    deepFreezeConfig(forged);
+    const res = assertNotAdopted('dict value item non-enumerable data key', forged);
+    assert.equal(Reflect.ownKeys(res.config.components.w.knownTemplates.a).includes('hidden'), false);
+  }
+
+  // Dict-form value item with a Symbol data key.
+  {
+    const forged = baseRaw();
+    const sym = Symbol('hidden');
+    forged.components.w.knownTemplates = { a: { templateId: 'x' } };
+    Object.defineProperty(forged.components.w.knownTemplates.a, sym, { value: 1, enumerable: false });
+    deepFreezeConfig(forged);
+    const res = assertNotAdopted('dict value item Symbol data key', forged);
+    assert.equal(Reflect.ownKeys(res.config.components.w.knownTemplates.a).includes(sym), false);
+  }
+
+  // Dict container itself carrying a hidden entry (Object.keys drops it).
+  {
+    const forged = baseRaw();
+    forged.components.w.knownTemplates = { a: { templateId: 'x' } };
+    Object.defineProperty(forged.components.w.knownTemplates, 'hiddenItem', {
+      value: Object.freeze({ templateId: 'y' }), enumerable: false,
+    });
+    deepFreezeConfig(forged);
+    const res = assertNotAdopted('dict container non-enumerable entry', forged);
+    assert.deepEqual(Object.keys(res.config.components.w.knownTemplates), ['a']);
+  }
+
+  // Nested sub-object inside an item carrying a hidden data key: authority
+  // keeps the sub-object by reference, but the forged root must not be adopted.
+  {
+    const forged = baseRaw();
+    forged.components.w.knownTemplates = [{ templateId: 'x', meta: { level: 1 } }];
+    Object.defineProperty(forged.components.w.knownTemplates[0].meta, 'hidden', { value: 1, enumerable: false });
+    deepFreezeConfig(forged);
+    const res = assertNotAdopted('nested sub-object hidden data key', forged);
+    const snapItem = res.config.components.w.knownTemplates[0];
+    assert.notEqual(snapItem, forged.components.w.knownTemplates[0], 'snapshot item must be the validator copy');
+    assert.equal(snapItem.meta, forged.components.w.knownTemplates[0].meta, 'authority passes sub-objects through by reference');
+  }
+
+  // Positive controls unchanged: fully enumerable knownTemplates shapes engage
+  // (WeakSet fast path, JSON deep-frozen clones, hand-built enumerable forged
+  // clones), and the disabled path stays closed.
+  const genuine = validateOptInConfig({
+    enabled: true, enabledGames: ['boxhead'],
+    components: {
+      w: { templateId: 't', mode: 'reconcile', slots: [], knownTemplates: { a: { templateId: 'x' } } },
+      v: { templateId: 't', mode: 'reconcile', slots: [], knownTemplates: [{ templateId: 'x' }, 'y', 42] },
+    },
+  });
+  assert.equal(resolveComponentOptIn(genuine, 'boxhead', 'w').engaged, true);
+  assert.equal(resolveComponentOptIn(genuine, 'boxhead', 'v').engaged, true);
+  const clone = deepFreezeConfig(JSON.parse(JSON.stringify(genuine)));
+  assert.equal(resolveComponentOptIn(clone, 'boxhead', 'w').engaged, true);
+  assert.equal(resolveComponentOptIn(clone, 'boxhead', 'v').engaged, true);
+  const enumerableForged = baseRaw();
+  enumerableForged.components.w.knownTemplates = [{ templateId: 'x', html: '<div/>' }];
+  deepFreezeConfig(enumerableForged);
+  assert.equal(resolveComponentOptIn(enumerableForged, 'boxhead', 'w').engaged, true);
+  const disabled = baseRaw();
+  disabled.enabled = false;
+  disabled.components.w.knownTemplates = [{ templateId: 'x' }];
+  Object.defineProperty(disabled.components.w.knownTemplates[0], 'hidden', { value: 1, enumerable: false });
+  deepFreezeConfig(disabled);
+  const off = resolveComponentOptIn(disabled, 'boxhead', 'w');
+  assert.equal(off.engaged, false, 'disabled path must stay closed');
+  assert.equal(off.reason, 'opt-in-disabled');
+});
