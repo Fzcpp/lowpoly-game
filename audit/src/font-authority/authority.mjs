@@ -1460,11 +1460,19 @@ export class FontMetricsAuthority {
         return rejectFail('FONT_BYTES_INVALID', err && err.message ? err.message : String(err));
       }
     }
-    const callerFaceDigest = mergedOpts.fontFaceDigest || mergedOpts.fontFingerprint || null;
-    if (callerFaceDigest !== null) {
+    const callerFaceDigests = [];
+    for (const field of ['fontFaceDigest', 'fontFingerprint']) {
+      const value = mergedOpts[field];
+      if (value === undefined || value === null) continue;
+      callerFaceDigests.push(typeof value === 'string' ? value : String(value));
+    }
+    if (callerFaceDigests.length > 0) {
       const refDigest = boundFace && boundFace.fontFaceDigest ? boundFace.fontFaceDigest : fontFaceDigest;
-      if (refDigest && callerFaceDigest !== refDigest) {
-        return rejectFail(REJECT_REASONS.FONT_HASH_MISMATCH, 'supplied face-level SFNT fingerprint (fontFaceDigest/fontFingerprint) does not match bound face tables', { fontFingerprint: refDigest }, { fontFingerprint: callerFaceDigest });
+      if (refDigest) {
+        const badCallerFaceDigest = callerFaceDigests.find((digest) => digest !== refDigest);
+        if (badCallerFaceDigest !== undefined) {
+          return rejectFail(REJECT_REASONS.FONT_HASH_MISMATCH, 'supplied face-level SFNT fingerprint (fontFaceDigest/fontFingerprint) does not match bound face tables', { fontFingerprint: refDigest }, { fontFingerprint: badCallerFaceDigest });
+        }
       }
     }
     if (!fontFaceDigest && boundFace && boundFace.faceIndex === faceIndex && boundFace.fontHash === (Number(effectiveFontHash) >>> 0)) {
@@ -1953,10 +1961,47 @@ export class FontMetricsAuthority {
     return binding;
   }
 
+  _bindingDigest(binding) {
+    const face = binding && binding.face;
+    return (binding && (binding.fontFaceDigest || binding.fontFingerprint))
+      || (face && face.fontFaceDigest)
+      || (face && face.fingerprint && face.fingerprint.digest)
+      || null;
+  }
+
+  _requestFaceDigests(spec) {
+    if (!spec) return [];
+    const digests = [];
+    for (const field of ['fontFaceDigest', 'fontFingerprint']) {
+      const value = spec[field];
+      if (value === undefined || value === null) continue;
+      digests.push(typeof value === 'string' ? value : String(value));
+    }
+    return digests;
+  }
+
+  _requestFaceDigest(spec) {
+    const digests = this._requestFaceDigests(spec);
+    return digests.length > 0 ? digests[0] : null;
+  }
+
+  _hasRequestFaceDigest(spec) {
+    return Boolean(spec) && (spec.fontFaceDigest !== undefined || spec.fontFingerprint !== undefined);
+  }
+
+  _requestDigestMatches(spec, expectedDigest) {
+    const expected = expectedDigest === undefined || expectedDigest === null ? null : String(expectedDigest);
+    return this._requestFaceDigests(spec).every((digest) => String(digest) === expected);
+  }
+
   _bindingMismatch(binding, spec, opts, { ignoreKerning = false, ignoreSizeAndSpacing = false } = {}) {
     if (!binding || binding.retired) return { reasonCode: REJECT_REASONS.FONT_NOT_BOUND };
     if (spec.fontHash !== undefined && spec.fontHash !== null && !hashValuesEqual(spec.fontHash, binding.fontHash)) {
       return { reasonCode: REJECT_REASONS.FONT_HASH_MISMATCH, expected: spec.fontHash, actual: binding.fontHash };
+    }
+    const reqFaceDigest = this._requestFaceDigest(spec);
+    if (reqFaceDigest !== null && !this._requestDigestMatches(spec, this._bindingDigest(binding))) {
+      return { reasonCode: REJECT_REASONS.FONT_HASH_MISMATCH, expected: reqFaceDigest, actual: this._bindingDigest(binding) };
     }
     if (spec.metricAlgoVersion !== undefined && String(spec.metricAlgoVersion) !== String(binding.metricAlgoVersion)) {
       return { reasonCode: REJECT_REASONS.METRIC_ALGO_VERSION_MISMATCH, expected: spec.metricAlgoVersion, actual: binding.metricAlgoVersion };
@@ -2047,8 +2092,10 @@ export class FontMetricsAuthority {
 
     if (pool.length === 0) {
       if (this._activeFace && this._autoRestoreFaceOnGenerationChange) {
-        const b = this._resolveOrCreateFaceBinding(this._activeFace, { ...spec, makeActive: true });
-        if (b && b.authorityId && !b.retired) return { binding: b };
+        if (!this._hasRequestFaceDigest(spec)) {
+          const b = this._resolveOrCreateFaceBinding(this._activeFace, { ...spec, makeActive: true });
+          if (b && b.authorityId && !b.retired) return { binding: b };
+        }
       }
       return { error: { reasonCode: REJECT_REASONS.FONT_NOT_BOUND } };
     }
@@ -2065,6 +2112,13 @@ export class FontMetricsAuthority {
   }
 
   _tryDeriveBinding(spec, fallbackFace) {
+    const reqFaceDigest = this._requestFaceDigest(spec);
+    if (reqFaceDigest !== null) {
+      const expected = (this._activeBinding && this._bindingDigest(this._activeBinding))
+        || (fallbackFace && (fallbackFace.fontFaceDigest || (fallbackFace.fingerprint && fallbackFace.fingerprint.digest)))
+        || (this._activeFace && (this._activeFace.fontFaceDigest || (this._activeFace.fingerprint && this._activeFace.fingerprint.digest)));
+      if (!expected || !this._requestDigestMatches(spec, expected)) return null;
+    }
     const hasFontHash = spec.fontHash !== undefined && spec.fontHash !== null;
     if (hasFontHash && (!this._activeBinding || !hashValuesEqual(spec.fontHash, this._activeBinding.fontHash))) {
       if (!this._activeFace || !hashValuesEqual(spec.fontHash, this._activeFace.fontHash)) return null;
@@ -2118,7 +2172,7 @@ export class FontMetricsAuthority {
 
   _explainRequestMismatch(candidates, spec, opts) {
     const first = candidates.find((b) => !b.retired) || candidates[0];
-    const code = spec.fontHash !== undefined ? REJECT_REASONS.FONT_HASH_MISMATCH
+    const code = (this._requestFaceDigest(spec) !== null || spec.fontHash !== undefined) ? REJECT_REASONS.FONT_HASH_MISMATCH
       : (spec.metricAlgoVersion !== undefined ? REJECT_REASONS.METRIC_ALGO_VERSION_MISMATCH
         : (spec.faceIndex !== undefined ? REJECT_REASONS.FACE_INDEX_MISMATCH
           : (spec.fontSizePx !== undefined || spec.fontSize !== undefined ? REJECT_REASONS.FONT_SIZE_MISMATCH
@@ -2144,6 +2198,8 @@ export class FontMetricsAuthority {
       if (!allowCrossKey && fontKeyId !== undefined && b.fontKeyId !== fontKeyId) continue;
       if (spec.faceIndex !== undefined && Number(spec.faceIndex) !== b.faceIndex) continue;
       if (spec.fontHash !== undefined && spec.fontHash !== null && !hashValuesEqual(spec.fontHash, b.fontHash)) continue;
+      const reqFaceDigest = this._requestFaceDigest(spec);
+      if (reqFaceDigest !== null && !this._requestDigestMatches(spec, this._bindingDigest(b))) continue;
       if (spec.metricAlgoVersion !== undefined && String(spec.metricAlgoVersion) !== String(b.metricAlgoVersion)) continue;
 
       const reqSize = spec.fontSizePx !== undefined ? spec.fontSizePx : (spec.fontSize !== undefined && typeof spec.fontSize === 'number' ? spec.fontSize : undefined);
@@ -2414,8 +2470,22 @@ export class FontMetricsAuthority {
     const mergedFontSpec = { ...spec };
     if (execOpts.fontBytes && !mergedFontSpec.fontBytes) mergedFontSpec.fontBytes = execOpts.fontBytes;
 
-    // If a hard request constraint (hash/algo/size/kern) explicitly failed to resolve, never silently route as L1.
-    if (!binding && error && error.reasonCode && error.reasonCode !== REJECT_REASONS.FONT_NOT_BOUND) {
+    // If a hard request constraint (hash/algo/size/kern/identity) explicitly failed to resolve, never
+    // silently route as L1. FONT_NOT_BOUND only falls through when the caller stated no binding
+    // constraint at all: routeFor doubles as a stateless shaping classifier, and an unconstrained
+    // request on an unbound authority keeps its pure shape classification. Any explicit identity
+    // (fontKeyId/fontKey/fontFamily) or hash/algo/face constraint that failed to resolve rejects.
+    const hasExplicitBindingConstraint = (
+      mergedReqSpec.fontKeyId !== undefined
+      || mergedReqSpec.fontKey !== undefined
+      || mergedReqSpec.fontFamily !== undefined
+      || mergedReqSpec.fontHash !== undefined
+      || mergedReqSpec.fontFaceDigest !== undefined
+      || mergedReqSpec.fontFingerprint !== undefined
+      || mergedReqSpec.metricAlgoVersion !== undefined
+      || mergedReqSpec.faceIndex !== undefined
+    );
+    if (!binding && error && error.reasonCode && (error.reasonCode !== REJECT_REASONS.FONT_NOT_BOUND || hasExplicitBindingConstraint)) {
       return {
         route: 'l2-layout-fallback',
         reasonCode: error.reasonCode || 'FONT_REQUEST_MISMATCH',
@@ -3434,23 +3504,33 @@ export class FontMetricsAuthority {
     }
     const expected = this._activeBinding ? this._activeBinding.authorityId : null;
     const target = options.authorityId || expected;
-    const fields = ['sourceKind', 'faceIndex', 'metricAlgoVersion', 'fontSizePx', 'letterSpacingPx', 'fontKerning'];
-    for (const field of fields) {
-      if (target && candidate[field] !== undefined && target[field] !== undefined && candidate[field] !== target[field]) {
-        const codeMap = {
-          faceIndex: REJECT_REASONS.FACE_INDEX_MISMATCH,
-          metricAlgoVersion: REJECT_REASONS.METRIC_ALGO_VERSION_MISMATCH,
-          fontSizePx: REJECT_REASONS.FONT_SIZE_MISMATCH,
-          letterSpacingPx: REJECT_REASONS.LETTER_SPACING_MISMATCH,
-          fontKerning: REJECT_REASONS.FONT_KERNING_MISMATCH,
-          sourceKind: REJECT_REASONS.SOURCE_KIND_MISMATCH,
-        };
-        const reasonCode = codeMap[field] || REJECT_REASONS.SOURCE_KIND_MISMATCH;
-        return { ok: false, match: false, reasonCode, field };
-      }
+    if (!target) {
+      return { ok: false, match: false, reasonCode: REJECT_REASONS.FONT_NOT_BOUND };
     }
-    if (target && candidate.fontHash !== undefined && !hashValuesEqual(candidate.fontHash, target.fontHash)) {
-      return { ok: false, match: false, reasonCode: REJECT_REASONS.FONT_HASH_MISMATCH };
+    const codeMap = {
+      fontHash: REJECT_REASONS.FONT_HASH_MISMATCH,
+      faceIndex: REJECT_REASONS.FACE_INDEX_MISMATCH,
+      metricAlgoVersion: REJECT_REASONS.METRIC_ALGO_VERSION_MISMATCH,
+      fontSizePx: REJECT_REASONS.FONT_SIZE_MISMATCH,
+      letterSpacingPx: REJECT_REASONS.LETTER_SPACING_MISMATCH,
+      fontKerning: REJECT_REASONS.FONT_KERNING_MISMATCH,
+      sourceKind: REJECT_REASONS.SOURCE_KIND_MISMATCH,
+    };
+    // Exact match required: every canonical authorityId field must be present on the candidate and
+    // equal to the target. A partial candidate carrying only a correct fontHash is not proof of
+    // binding completeness, so missing (undefined/null) fields fail closed with the field named.
+    for (const field of ['sourceKind', 'fontHash', 'faceIndex', 'metricAlgoVersion', 'fontSizePx', 'letterSpacingPx', 'fontKerning']) {
+      const expectedValue = target[field];
+      const candidateValue = candidate[field];
+      if (candidateValue === undefined || candidateValue === null || expectedValue === undefined || expectedValue === null) {
+        return { ok: false, match: false, reasonCode: codeMap[field], field, expected: expectedValue, actual: candidateValue };
+      }
+      const equal = field === 'fontHash'
+        ? hashValuesEqual(candidateValue, expectedValue)
+        : candidateValue === expectedValue;
+      if (!equal) {
+        return { ok: false, match: false, reasonCode: codeMap[field], field, expected: expectedValue, actual: candidateValue };
+      }
     }
     if (options.checkGeneration !== false && candidate.generation !== undefined && candidate.generation !== this._generation) {
       return { ok: false, match: false, reasonCode: 'FONT_GENERATION_MISMATCH', expected: this._generation, actual: candidate.generation };
