@@ -261,6 +261,35 @@ test('adversarial: steady-state flushes keep staging/views/handles identical (ze
   assert.equal(uploader.growthEvents, 0);
 });
 
+test('adversarial: setOrderIndex steady-state success path allocates no mirror snapshot', () => {
+  const gl = createMockGL();
+  const uploader = createInstanceBufferUploader(gl, { capacityInstances: 4, strideBytes: 16 });
+  uploader.setOrderIndex(new Uint32Array(16));
+  assert.equal(uploader.orderIndices.length >= 16, true);
+
+  let sliceCalls = 0;
+  let setCalls = 0;
+  const mirror = uploader.orderIndices;
+  const originalSlice = mirror.slice;
+  mirror.slice = (...args) => { sliceCalls += 1; return originalSlice.call(mirror, ...args); };
+  const originalSet = mirror.set;
+  mirror.set = (...args) => { setCalls += 1; return originalSet.call(mirror, ...args); };
+  try {
+    for (let frame = 0; frame < 3; frame += 1) {
+      const indices = new Uint32Array(16);
+      indices[0] = frame + 1;
+      const res = uploader.setOrderIndex(indices);
+      assert.equal(res.calls, 1);
+    }
+  } finally {
+    mirror.slice = originalSlice;
+    mirror.set = originalSet;
+  }
+  assert.equal(sliceCalls, 0, 'setOrderIndex must not slice-snapshot the mirror on the success path');
+  assert.equal(setCalls, 0, 'setOrderIndex must not copy via mirror.set on the success path');
+  assert.equal(uploader.orderIndices, mirror, 'order mirror identity stable');
+});
+
 test('adversarial: zero-length writes beyond capacity are no-ops that never grow or dirty', () => {
   const gl = createMockGL();
   const uploader = createInstanceBufferUploader(gl, { capacityInstances: 4, strideBytes: 64 });

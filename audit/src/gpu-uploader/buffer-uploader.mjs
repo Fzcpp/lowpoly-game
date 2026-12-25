@@ -936,28 +936,23 @@ export function createInstanceBufferUploader(gl, options = {}) {
       stateCache.bindBuffer(orderTarget, orderBuffer);
       let calls = 0;
       let bytesUploaded = 0;
-      const prevMirrorWords = orderMirror.slice(0, prevOrderLengthSnapshot);
       try {
         for (let i = 0; i < mergedCount; i += 1) {
           const start = orderMergedFlat[i * 2];
           const end = orderMergedFlat[i * 2 + 1];
+          // Upload from nextU32 bytes: the mirror is written only after a
+          // successful upload, so on failure it already matches the GPU for
+          // completed ranges and keeps the pre-call words for the failed
+          // tail; the retry re-uploads exactly that tail. No full-mirror
+          // snapshot is allocated on the success path.
+          gl.bufferSubData(orderTarget, start, new Uint8Array(nextU32.buffer, nextU32.byteOffset + start, end - start));
           const wordStart = start >>> 2;
           const wordEnd = end >>> 2;
           for (let w = wordStart; w < wordEnd; w += 1) orderMirror[w] = nextU32[w];
-          gl.bufferSubData(orderTarget, start, orderBytes.subarray(start, end));
           calls += 1;
           bytesUploaded += end - start;
         }
       } catch (error) {
-        for (let w = 0; w < prevMirrorWords.length; w += 1) orderMirror[w] = prevMirrorWords[w];
-        for (let w = prevMirrorWords.length; w < orderMirror.length; w += 1) orderMirror[w] = 0;
-        // Ranges completed before the failure are already on the GPU; keep their
-        // new words in the mirror so the retry re-uploads only the failed tail.
-        for (let i = 0; i < calls; i += 1) {
-          const wordStart = orderMergedFlat[i * 2] >>> 2;
-          const wordEnd = orderMergedFlat[i * 2 + 1] >>> 2;
-          for (let w = wordStart; w < wordEnd; w += 1) orderMirror[w] = nextU32[w];
-        }
         prevOrderLength = prevOrderLengthSnapshot;
         totalBufferSubDataCalls += calls;
         totalBufferSubDataBytes += bytesUploaded;
