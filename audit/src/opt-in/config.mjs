@@ -283,7 +283,12 @@ function validateComponentEntry(raw, label) {
     // Deep-copy caller-owned template descriptors so validation never freezes them.
     out.knownTemplates = Array.isArray(raw.knownTemplates)
       ? raw.knownTemplates.map((item) => (isPlainObject(item) ? { ...item } : item))
-      : { ...raw.knownTemplates };
+      : Object.fromEntries(
+        Object.keys(raw.knownTemplates).map((key) => [
+          key,
+          isPlainObject(raw.knownTemplates[key]) ? { ...raw.knownTemplates[key] } : raw.knownTemplates[key],
+        ]),
+      );
   }
   if (raw.fragmentSlotName !== undefined) out.fragmentSlotName = raw.fragmentSlotName;
   return deepFreeze(out);
@@ -420,10 +425,21 @@ function normalizeRawShape(config, allowedGamesSet) {
   return frozen;
 }
 
-export function validateOptInConfig(config, options = {}) {
+const OPTIONS_KEYS = Object.freeze(['allowedGames']);
+
+function assertOptionsKeys(options, fnName) {
   if (!isPlainObject(options)) {
-    throw new TypeError('validateOptInConfig: options must be a plain object');
+    throw new TypeError(`${fnName}: options must be a plain object`);
   }
+  for (const key of Object.keys(options)) {
+    if (!OPTIONS_KEYS.includes(key)) {
+      throw new TypeError(`${fnName}: options has unknown key '${key}'`);
+    }
+  }
+}
+
+export function validateOptInConfig(config, options = {}) {
+  assertOptionsKeys(options, 'validateOptInConfig');
   const opts = options;
   const allowedGamesSet = normalizeAllowedGames(opts.allowedGames);
   if (config !== undefined) {
@@ -466,7 +482,7 @@ export function isOptInEnabledForGame(config, gameId, options) {
   let allowedSet;
   try {
     const opts = options === undefined ? {} : options;
-    if (!isPlainObject(opts)) return false;
+    assertOptionsKeys(opts, 'isOptInEnabledForGame');
     allowedSet = normalizeAllowedGames(opts.allowedGames);
     cfg = isNormalizedOptInConfig(config, allowedSet) ? config : validateOptInConfig(config, opts);
   } catch {
@@ -482,7 +498,7 @@ export function resolveComponentOptIn(config, gameId, componentKey, options) {
   let cfg;
   try {
     const opts = options === undefined ? {} : options;
-    if (!isPlainObject(opts)) throw new TypeError('resolveComponentOptIn: options must be a plain object');
+    assertOptionsKeys(opts, 'resolveComponentOptIn');
     const allowedSet = normalizeAllowedGames(opts.allowedGames);
     cfg = isNormalizedOptInConfig(config, allowedSet) ? config : validateOptInConfig(config, opts);
   } catch {
@@ -560,10 +576,28 @@ export function resolveComponentOptIn(config, gameId, componentKey, options) {
   };
 }
 
+const NORMALIZED_ROOT_KEYS = Object.freeze(['version', 'enabled', 'enabledGames', 'components', 'budget', 'gameId']);
+
+function isValidForgedBudget(budget) {
+  if (budget === undefined) return true;
+  if (!budget || typeof budget !== 'object' || Array.isArray(budget) || !Object.isFrozen(budget)) return false;
+  for (const key of Object.keys(budget)) {
+    if (!BUDGET_KEYS.includes(key)) return false;
+  }
+  if (budget.maxL3PerWindow !== undefined && (!Number.isInteger(budget.maxL3PerWindow) || budget.maxL3PerWindow < 0)) return false;
+  for (const key of ['l3WindowMs', 'windowMs', 'pinDurationMs', 'maxFrameMs', 'maxWallToSettledMs']) {
+    if (budget[key] !== undefined && (typeof budget[key] !== 'number' || !Number.isFinite(budget[key]) || budget[key] <= 0)) return false;
+  }
+  return true;
+}
+
 function isNormalizedOptInConfig(config, allowedGamesSet) {
   if (config && typeof config === 'object' && VALIDATED_CONFIGS.has(config)) return true;
   const allowed = allowedGamesSet || new Set(KNOWN_GAME_IDS);
   if (!config || typeof config !== 'object' || Array.isArray(config) || !Object.isFrozen(config)) return false;
+  for (const key of Object.keys(config)) {
+    if (!NORMALIZED_ROOT_KEYS.includes(key)) return false;
+  }
   if (config.version !== OPT_IN_SCHEMA_VERSION) return false;
   if (typeof config.enabled !== 'boolean') return false;
   if (!Array.isArray(config.enabledGames) || !Object.isFrozen(config.enabledGames)) return false;
@@ -571,20 +605,43 @@ function isNormalizedOptInConfig(config, allowedGamesSet) {
     if (!allowed.has(gameId)) return false;
   }
   if (config.gameId !== undefined && !allowed.has(config.gameId)) return false;
+  if (!isValidForgedBudget(config.budget)) return false;
   if (!config.components || typeof config.components !== 'object' || Array.isArray(config.components)) return false;
   if (!Object.isFrozen(config.components)) return false;
   for (const key of Object.keys(config.components)) {
     if (RESERVED_COMPONENT_KEYS.has(key)) return false;
     const entry = config.components[key];
     if (!entry || typeof entry !== 'object' || !Object.isFrozen(entry)) return false;
+    for (const k of Object.keys(entry)) {
+      if (!COMPONENT_KEYS.includes(k)) return false;
+    }
     if (typeof entry.templateId !== 'string' || entry.templateId.length === 0) return false;
     if (!OPT_IN_MODES.includes(entry.mode)) return false;
     if (!Array.isArray(entry.slots) || !Object.isFrozen(entry.slots)) return false;
     if (entry.mode === 'ir' && entry.slots.length === 0) return false;
+    if (entry.l1Allowed !== undefined && typeof entry.l1Allowed !== 'boolean') return false;
+    if (entry.fallbackEnabled !== undefined && typeof entry.fallbackEnabled !== 'boolean') return false;
+    if (entry.fragmentSlotName !== undefined && (typeof entry.fragmentSlotName !== 'string' || entry.fragmentSlotName.length === 0)) return false;
+    const seen = new Set();
     for (const slot of entry.slots) {
-      if (!slot || typeof slot !== 'object' || Array.isArray(slot)) return false;
+      if (!slot || typeof slot !== 'object' || Array.isArray(slot) || !Object.isFrozen(slot)) return false;
+      for (const k of Object.keys(slot)) {
+        if (!SLOT_SPEC_KEYS.includes(k)) return false;
+      }
       if (typeof slot.name !== 'string' || slot.name.length === 0) return false;
+      if (seen.has(slot.name)) return false;
+      seen.add(slot.name);
       if (slot.type !== undefined && !ENGINE_SLOT_TYPES.includes(slot.type)) return false;
+      if (slot.domKind !== undefined) {
+        if (!WRITE_KINDS.includes(slot.domKind) || slot.domKind === 'innerHTML' || slot.domKind === 'scroll') return false;
+        if (slot.type === 'text' && slot.domKind !== 'text') return false;
+        if (slot.type === 'visibility' && slot.domKind !== 'visibility' && slot.domKind !== 'attr' && slot.domKind !== 'class') return false;
+        if (slot.type === 'progress' && slot.domKind !== 'progress' && slot.domKind !== 'style' && slot.domKind !== 'attr') return false;
+        if (slot.type === 'state' && slot.domKind !== 'state' && slot.domKind !== 'class' && slot.domKind !== 'attr') return false;
+        if (slot.domKind === 'attr' && slot.attrName === undefined && slot.property === undefined) return false;
+        if (slot.domKind === 'style' && slot.prop === undefined && slot.property === undefined) return false;
+      }
+      if (slot.min !== undefined && slot.max !== undefined && slot.max < slot.min) return false;
     }
   }
   return true;

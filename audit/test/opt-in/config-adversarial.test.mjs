@@ -284,3 +284,82 @@ test('M154 config validation does not freeze caller-owned nested objects (stateM
   assert.equal(cfg.components.a.slots[0].stateMap.active, 1);
   assert.equal(cfg.components.b.knownTemplates[0].html, '<div/>');
 });
+
+// --- M154 R1 review P2 regressions -------------------------------------------
+
+function deepFreezeConfig(value) {
+  if (value && typeof value === 'object') {
+    for (const key of Object.keys(value)) deepFreezeConfig(value[key]);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+test('M154-R1 P2-1 forged deep-frozen configs with unknown root key / duplicate slot / bad budget / slot unknown key / incompatible domKind must not engage', () => {
+  const baseSlot = { name: 'label', type: 'text' };
+  const forgedVariants = [
+    // Unknown root key on an otherwise valid normalized shape.
+    {
+      version: 1, enabled: true, enabledGames: ['boxhead'], surprise: true,
+      components: { w: { templateId: 't', mode: 'ir', slots: [baseSlot] } },
+    },
+    // Duplicate slot names inside one component.
+    {
+      version: 1, enabled: true, enabledGames: ['boxhead'],
+      components: { w: { templateId: 't', mode: 'ir', slots: [{ name: 'label', type: 'text' }, { name: 'label', type: 'text' }] } },
+    },
+    // Invalid budget shape.
+    {
+      version: 1, enabled: true, enabledGames: ['boxhead'], budget: { maxL3PerWindow: 'lots' },
+      components: { w: { templateId: 't', mode: 'ir', slots: [baseSlot] } },
+    },
+    // Unknown slot key.
+    {
+      version: 1, enabled: true, enabledGames: ['boxhead'],
+      components: { w: { templateId: 't', mode: 'ir', slots: [{ name: 'label', type: 'text', banana: true }] } },
+    },
+    // domKind/type incompatibility: text slot with domKind 'progress'.
+    {
+      version: 1, enabled: true, enabledGames: ['boxhead'],
+      components: { w: { templateId: 't', mode: 'ir', slots: [{ name: 'label', type: 'text', domKind: 'progress' }] } },
+    },
+  ];
+  for (const forged of forgedVariants) {
+    deepFreezeConfig(forged);
+    const res = resolveComponentOptIn(forged, 'boxhead', 'w');
+    assert.equal(res.enabled, false, `forged config must not resolve enabled: ${JSON.stringify(forged)}`);
+    assert.equal(res.engaged, false);
+    assert.equal(res.mode, 'off');
+    assert.equal(res.reason, 'invalid-config');
+    assert.equal(isOptInEnabledForGame(forged, 'boxhead'), false);
+  }
+});
+
+test('M154-R1 P2-2 object-form knownTemplates inner entries must not be frozen in the caller object', () => {
+  const kt = { a: { templateId: 'x' }, b: { templateId: 'y' } };
+  const cfg = validateOptInConfig({
+    enabled: true,
+    enabledGames: ['boxhead'],
+    components: { w: { templateId: 't', mode: 'reconcile', slots: [], knownTemplates: kt } },
+  });
+  assert.equal(Object.isFrozen(kt), false);
+  assert.equal(Object.isFrozen(kt.a), false);
+  assert.equal(Object.isFrozen(kt.b), false);
+  assert.ok(Object.isFrozen(cfg.components.w.knownTemplates));
+  assert.ok(Object.isFrozen(cfg.components.w.knownTemplates.a));
+  assert.ok(Object.isFrozen(cfg.components.w.knownTemplates.b));
+  kt.a.templateId = 'changed-by-caller';
+  assert.equal(cfg.components.w.knownTemplates.a.templateId, 'x');
+});
+
+test('M154-R1 P2-3 unknown options keys must be rejected, not silently ignored', () => {
+  const cfg = { enabled: true, enabledGames: ['boxhead'], components: {} };
+  assert.throws(() => validateOptInConfig(cfg, { surprise: 1 }), /surprise/);
+  assert.throws(() => validateOptInConfig(cfg, { allowedGames: ['boxhead'], surprise: 1 }), /surprise/);
+  // resolve/isEnabled must fail closed on unknown options keys.
+  const good = validateOptInConfig(cfg);
+  assert.equal(resolveComponentOptIn(good, 'boxhead', 'w', { surprise: 1 }).enabled, false);
+  assert.equal(isOptInEnabledForGame(good, 'boxhead', { surprise: 1 }), false);
+  // Known key still works.
+  assert.doesNotThrow(() => validateOptInConfig(cfg, { allowedGames: ['boxhead'] }));
+});
