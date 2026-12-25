@@ -30,7 +30,6 @@ export const WX_ENTRY_EVIDENCE_LAYER = 'L1-static-host-shim';
 // `probe canvas2d ...`。纯 Node 单测对本行格式做正则断言，L3 模拟器
 // console 过滤只认该前缀（与 M286 取证口径一致）。
 export const PROBE_LOG_PREFIX = '[audit-wx-build]';
-export const PROBE_FONT_PATH = 'fonts/audit-probe.ttf';
 export const WASM_URL_RE = /\.wasm(?:\.br)?$/i;
 
 export class WxEntryError extends Error {

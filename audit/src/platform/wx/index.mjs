@@ -19,7 +19,6 @@ export {
   WX_ENTRY_SCHEMA_VERSION,
   WX_ENTRY_EVIDENCE_LAYER,
   PROBE_LOG_PREFIX,
-  PROBE_FONT_PATH,
   WASM_URL_RE,
   WxEntryError,
   createWxEntry,

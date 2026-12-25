@@ -282,6 +282,8 @@ test('R2 P2-1: invalid workers/wasmUrl/font/asset opts are rejected before clean
     assert.equal(first.gate.pass, true);
     const beforeGameJs = fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8');
     const beforeManifest = fs.readFileSync(path.join(outAbs, 'game.json'), 'utf8');
+    const beforeMarker = fs.readFileSync(path.join(outAbs, WX_BUILD_MARKER_FILE), 'utf8');
+    const beforePackageBin = fs.readFileSync(path.join(outAbs, 'games', 'audit-smoke', 'package.bin'));
     const isCode = (code) => (e) => e instanceof WxBuildError && e.code === code;
 
     const cases = [
@@ -304,8 +306,8 @@ test('R2 P2-1: invalid workers/wasmUrl/font/asset opts are rejected before clean
       );
       assert.equal(fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8'), beforeGameJs, `previous game.js destroyed by ${code}`);
       assert.equal(fs.readFileSync(path.join(outAbs, 'game.json'), 'utf8'), beforeManifest, `previous game.json destroyed by ${code}`);
-      assert.ok(fs.existsSync(path.join(outAbs, WX_BUILD_MARKER_FILE)), `marker lost after ${code}`);
-      assert.ok(fs.existsSync(path.join(outAbs, 'games', 'audit-smoke', 'package.bin')), `subpackage lost after ${code}`);
+      assert.equal(fs.readFileSync(path.join(outAbs, WX_BUILD_MARKER_FILE), 'utf8'), beforeMarker, `marker bytes changed after ${code}`);
+      assert.deepEqual(fs.readFileSync(path.join(outAbs, 'games', 'audit-smoke', 'package.bin')), beforePackageBin, `package.bin bytes changed after ${code}`);
     }
 
     // 无既有产物的目录：非法值同样不留下半成品。
@@ -420,4 +422,127 @@ test('R2 P2-3: launcher with packaged font calls wx.loadFont(FONT_PATH); validat
   assert.equal(opts.fontSource, 'f.ttf');
   assert.equal(opts.fontPath, 'fonts/f.ttf');
   assert.equal(PROBE_LOG_PREFIX, '[audit-wx-build]');
+});
+
+test('R3 P2-1: asset destinations colliding with generated entries are rejected in planWxBuild (copy + declared-only), previous build untouched', () => {
+  withTempDir('audit-wx-probe-r3-reserved-', (tmp) => {
+    const outRel = 'out/keep';
+    const outAbs = path.join(tmp, 'out', 'keep');
+    const first = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel });
+    assert.equal(first.gate.pass, true);
+    const snap = {
+      'game.js': fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8'),
+      'game.json': fs.readFileSync(path.join(outAbs, 'game.json'), 'utf8'),
+      [WX_BUILD_MARKER_FILE]: fs.readFileSync(path.join(outAbs, WX_BUILD_MARKER_FILE), 'utf8'),
+    };
+    const beforeBin = fs.readFileSync(path.join(outAbs, 'games', 'audit-smoke', 'package.bin'));
+    const assertUnchanged = (label) => {
+      for (const [name, bytes] of Object.entries(snap)) {
+        assert.equal(fs.readFileSync(path.join(outAbs, name), 'utf8'), bytes, `${name} changed after ${label}`);
+      }
+      assert.deepEqual(fs.readFileSync(path.join(outAbs, 'games', 'audit-smoke', 'package.bin')), beforeBin, `package.bin changed after ${label}`);
+    };
+    const isCode = (code) => (e) => e instanceof WxBuildError && e.code === code;
+
+    const fontHost = path.join(tmp, 'probe.ttf');
+    fs.writeFileSync(fontHost, Uint8Array.from([0x00, 0x01, 0x00, 0x00, 0x42]));
+    const wasmHost = path.join(tmp, 'k.wasm');
+    fs.writeFileSync(wasmHost, Uint8Array.from([0x00, 0x61, 0x73, 0x6d]));
+
+    // copy 模式：宿主文件存在，但目标是保留条目 → plan 阶段按对应码拒绝，
+    // 绝不覆盖启动器/清单/marker/分包 AIR1（评审复现的 exit 0 PASS 损坏）。
+    const copyCases = [
+      [{ fontSource: fontHost, fontPath: 'game.js' }, 'WX_BUILD_INVALID_FONT_PATH'],
+      [{ fontSource: fontHost, fontPath: 'game.json' }, 'WX_BUILD_INVALID_FONT_PATH'],
+      [{ fontSource: fontHost, fontPath: 'project.config.json' }, 'WX_BUILD_INVALID_FONT_PATH'],
+      [{ fontSource: fontHost, fontPath: WX_BUILD_MARKER_FILE }, 'WX_BUILD_INVALID_FONT_PATH'],
+      [{ fontSource: fontHost, fontPath: 'games/audit-smoke/package.bin' }, 'WX_BUILD_INVALID_FONT_PATH'],
+      [{ fontSource: fontHost, fontPath: 'games/audit-smoke/k.wasm' }, 'WX_BUILD_INVALID_FONT_PATH'],
+      [{ wasmSource: wasmHost, wasmUrl: 'games/audit-smoke/kernel.wasm' }, 'WX_BUILD_INVALID_WASM_URL'],
+      [{ wasmSource: wasmHost, wasmUrl: 'GAME.JS' }, 'WX_BUILD_INVALID_WASM_URL'],
+    ];
+    for (const [extra, code] of copyCases) {
+      assert.throws(
+        () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, ...extra }),
+        isCode(code),
+        `copy mode must reject reserved dest for code ${code}: ${JSON.stringify(Object.values(extra).at(-1))}`,
+      );
+      assertUnchanged(code);
+    }
+
+    // declared-only 模式：无宿主源、仅声明保留目标路径。即使该文件已在
+    // outDir 预置（game.js 本就存在），也先被保留目标校验拒绝，不再被
+    // clean 删除资产却报成功（评审复现的 declared-only 绕过）。
+    const declaredCases = [
+      [{ fontPath: 'game.js' }, 'WX_BUILD_INVALID_FONT_PATH'],
+      [{ fontPath: 'game.json' }, 'WX_BUILD_INVALID_FONT_PATH'],
+      [{ fontPath: 'games/audit-smoke/package.bin' }, 'WX_BUILD_INVALID_FONT_PATH'],
+      [{ fontPath: WX_BUILD_MARKER_FILE }, 'WX_BUILD_INVALID_FONT_PATH'],
+      [{ wasmUrl: 'games/audit-smoke/k.wasm' }, 'WX_BUILD_INVALID_WASM_URL'],
+    ];
+    for (const [extra, code] of declaredCases) {
+      assert.throws(
+        () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, ...extra }),
+        isCode(code),
+        `declared-only mode must reject reserved dest for code ${code}`,
+      );
+      assertUnchanged(code);
+    }
+
+    // 正常预置（根级 kernel.wasm.br）仍可达，保留目标拒绝未误伤合法路径。
+    fs.writeFileSync(path.join(outAbs, 'kernel.wasm.br'), Uint8Array.from([0x00, 0x61, 0x73, 0x6d]));
+    const ok = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, wasmUrl: 'kernel.wasm.br' });
+    assert.equal(ok.gate.pass, true);
+  });
+});
+
+test('R3 parity: leading "/" and trailing-space/dot segments rejected in plan; workers [] message matches behavior; PROBE_FONT_PATH removed', async () => {
+  const isCode = (code) => (e) => e instanceof WxBuildError && e.code === code;
+  // 前导 '/' 显式拒绝（旧实现规范化吞掉，与「绝对前缀一律拒绝」表述矛盾）。
+  assert.throws(() => validateWasmUrl('/kernel.wasm'), isCode('WX_BUILD_INVALID_WASM_URL'));
+  assert.throws(() => validateFontPath('/fonts/ui.ttf'), isCode('WX_BUILD_INVALID_FONT_PATH'));
+  assert.throws(() => validateFontPath('//fonts/ui.ttf'), isCode('WX_BUILD_INVALID_FONT_PATH'));
+  // 既有口径：仅首个 './' 前缀被剥除（规范化），其后 '.'/'..' 段仍拒绝。
+  assert.equal(validateFontPath('./fonts/ui.ttf'), 'fonts/ui.ttf');
+  assert.throws(() => validateFontPath('fonts/./ui.ttf'), isCode('WX_BUILD_INVALID_FONT_PATH'));
+  assert.throws(() => validateFontPath('fonts/../ui.ttf'), isCode('WX_BUILD_INVALID_FONT_PATH'));
+  // 尾随空格/点段在 plan 阶段拒绝（此前只在包门 INVALID_FILE_PATH 晚期拒绝）。
+  assert.throws(() => validateFontPath('fonts/.. ./x.ttf'), isCode('WX_BUILD_INVALID_FONT_PATH'));
+  assert.throws(() => validateFontPath('fonts/x.ttf '), isCode('WX_BUILD_INVALID_FONT_PATH'));
+  assert.throws(() => validateFontPath('fonts./x.ttf'), isCode('WX_BUILD_INVALID_FONT_PATH'));
+  assert.throws(() => validateFontPath('fonts/ui.ttf.'), isCode('WX_BUILD_INVALID_FONT_PATH'));
+  assert.throws(() => validateWasmUrl('native/kernel.wasm '), isCode('WX_BUILD_INVALID_WASM_URL'));
+  // Windows 保留设备名段（normalizeSubpackageRoot 同口径）。
+  assert.throws(() => validateFontPath('fonts/con.ttf'), isCode('WX_BUILD_INVALID_FONT_PATH'));
+  assert.throws(() => validateFontPath('fonts/nul'), isCode('WX_BUILD_INVALID_FONT_PATH'));
+  assert.equal(validateFontPath('fonts/custom.ttf'), 'fonts/custom.ttf');
+  assert.equal(validateWasmUrl('native/kernel.wasm.br'), 'native/kernel.wasm.br');
+
+  // workers 文案与行为一致：''/null 省略，[] 显式拒绝且报错文案说明之。
+  assert.equal(validateWorkersOption(null), undefined);
+  let workersErr = null;
+  try { validateWorkersOption([]); } catch (e) { workersErr = e; }
+  assert.ok(workersErr instanceof WxBuildError && workersErr.code === 'WX_BUILD_INVALID_WORKERS');
+  assert.match(workersErr.message, /empty array \[\] is rejected/);
+  assert.match(workersErr.message, /''\/null are omitted|'' is omitted/);
+
+  // 构建级：尾随空格目标在写任何文件前拒绝，旧产物字节不变。
+  withTempDir('audit-wx-probe-r3-parity-', (tmp) => {
+    const outAbs = path.join(tmp, 'out', 'keep');
+    buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/keep' });
+    const before = fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8');
+    const fontHost = path.join(tmp, 'probe.ttf');
+    fs.writeFileSync(fontHost, Uint8Array.from([0x00, 0x01, 0x00, 0x00, 0x42]));
+    assert.throws(
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/keep', fontSource: fontHost, fontPath: 'fonts/.. ./x.ttf' }),
+      isCode('WX_BUILD_INVALID_FONT_PATH'),
+    );
+    assert.equal(fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8'), before, 'trailing-segment refusal must not touch previous build');
+  });
+
+  // PROBE_FONT_PATH 已无引用：wx-entry/index 不再导出该名字。
+  const wxEntry = await import('../../src/platform/wx/wx-entry.mjs');
+  const wxIndex = await import('../../src/platform/wx/index.mjs');
+  assert.equal('PROBE_FONT_PATH' in wxEntry, false);
+  assert.equal('PROBE_FONT_PATH' in wxIndex, false);
 });

@@ -10,7 +10,11 @@
 //   或 `--synthetic` 最小合法夹具。
 // - 可选探针资产：`--wasm <host.wasm[.br]>` / `--font <host.ttf>`
 //   是宿主文件路径，构建时拷入包内（目标路径缺省取 basename /
-//   fonts/<basename>，可分别用 --wasm-out / --font-out 覆盖；拒绝 .. 段）；
+//   fonts/<basename>，可分别用 --wasm-out / --font-out 覆盖）；
+//   目标路径拒绝 .. 段、POSIX 绝对前缀、盘符/scheme 前缀、尾随空格/点段、
+//   Windows 保留设备名段，以及与生成条目
+//   （game.json/project.config.json/game.js/wx-build.marker.json/games/**）
+//   冲突的保留目标（R3 P2-1）；校验在 plan 阶段（clean/写文件之前）。
 //   缺失宿主文件在写任何文件之前即拒绝。启动器探针仅在对应资产入包后才
 //   触达 WXWebAssembly.instantiate / wx.loadFont（R2 P2-2/P2-3）。
 // - 构建完成后以 fail 级语义调用既有 wx-package-gate
@@ -264,14 +268,43 @@ export function validateWorkersOption(workers) {
   if (workers === undefined || workers === null || workers === '') return undefined;
   if (typeof workers === 'string' && workers.trim()) return workers;
   if (Array.isArray(workers) && workers.length > 0 && workers.every((w) => typeof w === 'string' && w.trim())) return workers;
-  throw new WxBuildError('options.workers must be a non-empty string or a non-empty array of non-empty strings (empty workers is omitted from game.json)', 'WX_BUILD_INVALID_WORKERS');
+  throw new WxBuildError("options.workers must be a non-empty string or a non-empty array of non-empty strings; undefined/null/'' is omitted from game.json (an explicitly empty array [] is rejected, not silently dropped)", 'WX_BUILD_INVALID_WORKERS');
 }
 
+// R3 P2-1：资产目标路径必须与构建生成的包条目互斥（game.json /
+// project.config.json / game.js / wx-build.marker.json / games/**），否则
+// 拷入资产会静默覆盖启动器/清单/分包 AIR1 仍报 PASS；校验在 plan 阶段
+// （assertSafeOutDir/clean 之前），copy 与 declared-only 两模式共用。
+// 前导 '/' 显式拒绝（不再规范化吞掉，与 normalizeSubpackageRoot 同口径；
+// 运行时 wx-entry readPackageFile 的读侧规范化不受影响）。段级校验与
+// tools/wx-package-gate 的 normalizeSubpackageRoot 对齐：拒 '.'/'..' 段、
+// 空段、尾随空格/点段、Windows 保留设备名段与非法字符。反斜杠先经
+// toPosix 归一为 '/' 再逐段检查（故穿越段同样被拒）。
 function assertSafePackageRelPath(value, label, code) {
   const raw = String(value);
-  const posix = toPosix(raw).replace(/^\.\//, '').replace(/^\/+/, '');
-  if (!posix || posix.startsWith('/') || /^[a-z]:/i.test(posix) || posix.includes('\\') || posix.split('/').includes('..')) {
-    throw new WxBuildError(`${label}: invalid package-relative path "${raw}" (must be a non-empty relative path without ".." segments or a drive/absolute prefix)`, code);
+  const fail = (why) => {
+    throw new WxBuildError(`${label}: invalid package-relative path "${raw}" (${why})`, code);
+  };
+  if (!raw || raw.includes('\0')) fail('must be a non-empty relative path without NUL');
+  const slashed = toPosix(raw);
+  if (slashed.startsWith('/')) fail('POSIX absolute prefix is rejected; use a package-relative path without a leading "/"');
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(slashed)) fail('drive-letter or URI-scheme prefix is rejected');
+  const posix = slashed.replace(/^\.\//, '');
+  if (!posix) fail('must be a non-empty relative path');
+  for (const seg of posix.split('/')) {
+    if (seg === '') fail('empty path segment (leading, double, or trailing "/")');
+    if (seg === '.' || seg === '..') fail('".." and "." segments are rejected');
+    if (/[\x00-\x1f\x7f]/.test(seg) || /[<>:"|?*]/.test(seg)) fail('segment contains illegal characters');
+    if (seg.endsWith(' ') || seg.endsWith('.')) fail('segment has a trailing space or dot');
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(seg.split('.')[0])) fail('segment is a Windows reserved device name');
+  }
+  const lower = posix.toLowerCase();
+  if (
+    lower === WX_BUILD_MARKER_FILE.toLowerCase()
+    || WX_BUILD_KNOWN_GENERATED.some((name) => name.toLowerCase() === lower)
+    || lower.startsWith('games/')
+  ) {
+    fail('destination collides with a generated package entry (game.json / project.config.json / game.js / wx-build.marker.json / games/**)');
   }
   return posix;
 }
@@ -751,13 +784,20 @@ export function usageText() {
     'before opening in WeChat DevTools; the placeholder is rejected with',
     'APPID_ERROR. game.json never carries an empty workers key (the',
     'simulator rejects workers:"" with code 10009); workers is only written',
-    'when explicitly given via options.workers.',
+    "when explicitly given via options.workers (''/null are omitted; [] is",
+    'rejected as a usage error).',
     '',
     'Probe assets (L3 launcher): --wasm <host-file> copies a host .wasm/.wasm.br',
     'file into the package (package path defaults to its basename; override',
-    'with --wasm-out <package-path.wasm[.br]>; ".." segments are rejected).',
+    'with --wasm-out <package-path.wasm[.br]>).',
     '--font <host-file> likewise copies a host font file (default package',
-    'path fonts/<basename>; override with --font-out <package-path>). The',
+    'path fonts/<basename>; override with --font-out <package-path>).',
+    'Package destinations reject ".." segments, leading "/" or drive/scheme',
+    'prefixes, trailing-space/dot segments, Windows reserved device names,',
+    'and reserved targets colliding with generated entries (game.json,',
+    'project.config.json, game.js, wx-build.marker.json, games/**); the',
+    'check runs in planWxBuild before any write, in both copy and',
+    'declared-only modes. The',
     'launcher only calls WXWebAssembly.instantiate / wx.loadFont when the',
     'respective asset was placed in the package; without one it logs',
     '"probe wasm skipped"/"probe loadFont skipped" and never triggers a',
