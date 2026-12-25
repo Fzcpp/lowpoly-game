@@ -1,0 +1,238 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  LayoutScheduler,
+  DIRTY_CLEAN,
+  DIRTY_LAYOUT,
+} from '../../src/layout-scheduler/scheduler.mjs';
+
+function makeSession(deltaHandler, fullHandler) {
+  const calls = { delta: [], full: [] };
+  return {
+    calls,
+    get kernelStepCount() { return calls.delta.length + calls.full.length; },
+    sendDelta(ops) {
+      calls.delta.push(ops);
+      return deltaHandler ? deltaHandler(ops) : { status: 0, boxesSoA: [1, 2, 30, 40] };
+    },
+    sendFull(desc) {
+      calls.full.push(desc);
+      return fullHandler ? fullHandler(desc) : { status: 0, boxesSoA: [1, 2, 30, 40] };
+    },
+  };
+}
+
+function add(scheduler, id, extra = {}) {
+  return scheduler.registerInstance(Object.assign({
+    instanceId: id,
+    relativeRects: [0, 0, 50, 20],
+    originX: 0,
+    originY: 0,
+    cbW: 200,
+    cbH: 200,
+    textAdvancesKey: 'a',
+    metricsRev: 1,
+    rootPx: 16,
+    nodeIds: [101],
+  }, extra));
+}
+
+test('M192-1 late parent registration invalidates existing descendants (0 kernel calls)', () => {
+  const session = makeSession();
+  const scheduler = new LayoutScheduler({ session });
+  add(scheduler, 'child', { parentInstanceId: 'lateParent', originX: 1, originY: 2, relativeRects: [3, 4, 50, 20] });
+  add(scheduler, 'grandchild', { parentInstanceId: 'child', originX: 10, originY: 20, relativeRects: [0, 0, 5, 5] });
+  assert.deepEqual({ ...scheduler.getRect('child') }, { x: 4, y: 6, w: 50, h: 20 });
+
+  add(scheduler, 'lateParent', { originX: 100, originY: 200, relativeRects: [0, 0, 300, 300] });
+  assert.equal(scheduler.getInstance('child').depth, 1);
+  assert.equal(scheduler.getInstance('grandchild').depth, 2);
+  assert.equal(scheduler.getInstance('child').originDirty, true, '晚注册父实例须使既有子孙 origin 失效');
+  assert.equal(scheduler.getInstance('child').dirtyLevel, DIRTY_CLEAN, '纯平移失效不升级 LAYOUT');
+  assert.deepEqual({ ...scheduler.getRect('child') }, { x: 104, y: 206, w: 50, h: 20 });
+  assert.deepEqual({ ...scheduler.getRect('grandchild') }, { x: 111, y: 222, w: 5, h: 5 });
+  assert.equal(session.calls.delta.length, 0);
+  assert.equal(session.calls.full.length, 0);
+});
+
+test('M192-2 unregistering a parent invalidates descendants instead of leaving stale absolutes', () => {
+  const session = makeSession();
+  const scheduler = new LayoutScheduler({ session });
+  add(scheduler, 'parent', { originX: 100, originY: 200, relativeRects: [0, 0, 300, 300] });
+  add(scheduler, 'child', { parentInstanceId: 'parent', originX: 1, originY: 2, relativeRects: [3, 4, 50, 20] });
+  add(scheduler, 'grandchild', { parentInstanceId: 'child', originX: 10, originY: 20, relativeRects: [0, 0, 5, 5] });
+  assert.deepEqual({ ...scheduler.getRect('grandchild') }, { x: 111, y: 222, w: 5, h: 5 });
+
+  scheduler.unregisterInstance('parent');
+  assert.equal(scheduler.getInstance('child').originDirty, true);
+  assert.deepEqual({ ...scheduler.getRect('child') }, { x: 4, y: 6, w: 50, h: 20 }, '父注销后子绝对盒按缺失祖先（0 origin）重算，不保留陈旧值');
+  assert.deepEqual({ ...scheduler.getRect('grandchild') }, { x: 11, y: 22, w: 5, h: 5 });
+  assert.equal(session.calls.delta.length, 0);
+  assert.equal(session.calls.full.length, 0);
+});
+
+test('M192-3 explicit flush commits origin of an unresolved-layout record without consuming its retry', () => {
+  let allowBoxes = false;
+  const session = makeSession(
+    () => (allowBoxes ? { status: 0, boxesSoA: [10, 10, 30, 40] } : { status: 0 }),
+    () => ({ status: 0, boxesSoA: [1, 2, 30, 40] }),
+  );
+  const scheduler = new LayoutScheduler({ session });
+  add(scheduler, 'x');
+  scheduler.markLayout('x', [{ op: 1 }]);
+  scheduler.flush();
+  const rec = scheduler.getInstance('x');
+  assert.equal(rec.needsLayoutRetry, true);
+  assert.equal(rec.dirtyLevel, DIRTY_LAYOUT);
+
+  scheduler.setOrigin('x', 7, 8);
+  const deltaBefore = session.calls.delta.length;
+  const fullBefore = session.calls.full.length;
+  scheduler.flush('explicit-origin-only');
+  assert.equal(session.calls.delta.length, deltaBefore, '显式 flush 不得在本轮重试未解决布局');
+  assert.equal(session.calls.full.length, fullBefore);
+  assert.equal(rec.originDirty, false, '纯 origin 平移必须在显式 flush 中提交，不得被待重试 LAYOUT 位饿死');
+  assert.equal(rec.needsLayoutRetry, true, 'LAYOUT 待重试标记保留');
+  assert.equal(rec.dirtyLevel, DIRTY_LAYOUT);
+  assert.equal(scheduler.metrics.originOnlyFlushes, 1);
+
+  const r = scheduler.getRect('x');
+  assert.deepEqual({ ...r }, { x: 8, y: 10, w: 30, h: 40 }, '几何读经局部 Full 受控重试一次并拿到新盒');
+  assert.equal(session.calls.full.length, fullBefore + 1);
+  assert.equal(rec.dirtyLevel, DIRTY_CLEAN);
+  assert.equal(rec.needsLayoutRetry, false);
+});
+
+test('M192-4 non-finite context fields are rejected atomically (record untouched)', () => {
+  const scheduler = new LayoutScheduler({ session: makeSession() });
+  add(scheduler, 'x');
+  const rec = scheduler.getInstance('x');
+  const snapshot = {
+    cbW: rec.cbW, cbH: rec.cbH, rootPx: rec.rootPx,
+    dirtyMask: rec.dirtyMask, dirtyEpoch: rec.dirtyEpoch, generation: rec.generation,
+  };
+
+  assert.throws(() => scheduler.markStyleChange('x', { kind: 'layout', cbW: NaN }), TypeError);
+  assert.throws(() => scheduler.markStyleChange('x', { kind: 'layout', rootPx: Infinity }), TypeError);
+  assert.throws(() => scheduler.markStyleChange('x', { kind: 'layout', context: { cbH: NaN } }), TypeError);
+  assert.throws(() => scheduler.markStyleChange('x', { kind: 'layout', patch: { cbW: -Infinity } }), TypeError);
+  assert.throws(() => scheduler.setDependencies('x', { cbH: NaN }), TypeError);
+  assert.throws(() => scheduler.registerInstance({
+    instanceId: 'badRoot', relativeRects: [0, 0, 10, 10], rootPx: NaN,
+  }), TypeError);
+
+  assert.equal(rec.cbW, snapshot.cbW);
+  assert.equal(rec.cbH, snapshot.cbH);
+  assert.equal(rec.rootPx, snapshot.rootPx);
+  assert.equal(rec.dirtyMask, snapshot.dirtyMask, '非法输入不得产生任何脏标');
+  assert.equal(rec.dirtyEpoch, snapshot.dirtyEpoch);
+  assert.equal(rec.generation, snapshot.generation);
+  assert.throws(() => scheduler.getInstance('badRoot'), /unknown instanceId/);
+});
+
+test('M192-5 registerInstance rejects non-finite rect components and duplicate nodeIds without phantom records', () => {
+  const scheduler = new LayoutScheduler({ session: makeSession() });
+  assert.throws(() => add(scheduler, 'nanRect', { relativeRects: [0, 0, NaN, 20] }), TypeError);
+  assert.throws(() => add(scheduler, 'infRect', { relativeRects: [0, 0, 10, Infinity] }), TypeError);
+  assert.throws(() => add(scheduler, 'objRect', { relativeRects: { rect: [[0, 0, NaN, 20]] } }), TypeError);
+  assert.throws(() => add(scheduler, 'dupNodes', { nodeIds: [101, 101] }), TypeError);
+  assert.throws(() => add(scheduler, 'nullNode', { nodeIds: [101, null] }), TypeError);
+  for (const id of ['nanRect', 'infRect', 'objRect', 'dupNodes', 'nullNode']) {
+    assert.throws(() => scheduler.getInstance(id), /unknown instanceId/, id);
+  }
+  add(scheduler, 'okNodes', { nodeIds: [101, 102], relativeRects: [0, 0, 10, 10, 5, 5, 10, 10] });
+  assert.deepEqual(scheduler.getInstance('okNodes').nodeIds, [101, 102]);
+});
+
+test('M192-6 constructor budgets reject invalid values honestly and keep defaults when omitted', () => {
+  const session = makeSession();
+  const fallback = new LayoutScheduler({ session });
+  assert.equal(fallback.maxFlushIterations, 8);
+  assert.equal(fallback.l3WindowMs, 1000);
+  assert.equal(fallback.l3MaxFallbacks, 5);
+
+  for (const opts of [
+    { maxFlushIterations: 0 },
+    { maxFlushIterations: -1 },
+    { maxFlushIterations: 1.5 },
+    { maxFlushIterations: '3' },
+    { l3WindowMs: -5 },
+    { l3WindowMs: NaN },
+    { l3MaxFallbacks: 0 },
+    { l3MaxFallbacks: 2.5 },
+  ]) {
+    assert.throws(
+      () => new LayoutScheduler(Object.assign({ session }, opts)),
+      TypeError,
+      JSON.stringify(opts),
+    );
+  }
+
+  const custom = new LayoutScheduler({ session, maxFlushIterations: 3, l3WindowMs: 0, l3MaxFallbacks: 1 });
+  assert.equal(custom.maxFlushIterations, 3);
+  assert.equal(custom.l3WindowMs, 0);
+  assert.equal(custom.l3MaxFallbacks, 1);
+});
+
+test('M192-7 markLayout() without ops preserves pending ops on a healthy record, clears poison on a faulted one', () => {
+  const session = makeSession(() => ({ status: 0, boxesSoA: [9, 9, 30, 40] }));
+  const scheduler = new LayoutScheduler({ session });
+  add(scheduler, 'x');
+  scheduler.markLayout('x', [{ tag: 'first' }]);
+  scheduler.markLayout('x');
+  scheduler.flush();
+  assert.deepEqual(session.calls.delta[0], [{ tag: 'first' }], '空参 markLayout 不得丢弃已累积的待发 ops');
+  assert.equal(scheduler.getInstance('x').dirtyLevel, DIRTY_CLEAN);
+
+  let fail = true;
+  const session2 = makeSession(() => {
+    if (fail) {
+      const err = new Error('custom boom');
+      err.code = 'CUSTOM_FAULT';
+      throw err;
+    }
+    return { status: 0, boxesSoA: [3, 3, 30, 40] };
+  });
+  const s2 = new LayoutScheduler({ session: session2 });
+  add(s2, 'y');
+  s2.markLayout('y', [{ tag: 'poison' }]);
+  assert.throws(() => s2.flush(), /custom boom/);
+  assert.equal(s2.getInstance('y').faulted, true);
+  s2.markLayout('y');
+  assert.equal(s2.getInstance('y').pendingDeltaOps.length, 0, 'faulted 后空参 markLayout 仍清毒 ops（M140/R 恢复语义）');
+  fail = false;
+  s2.flush();
+  assert.equal(session2.calls.full.length, 1, '清毒后走局部 Full 恢复，不重放毒 ops');
+  assert.equal(s2.getInstance('y').dirtyLevel, DIRTY_CLEAN);
+});
+
+test('M192-8 allowReplace discards the replaced record stale queue entries', () => {
+  const session = makeSession(() => ({ status: 0, boxesSoA: [7, 7, 30, 40] }));
+  const scheduler = new LayoutScheduler({ session });
+  add(scheduler, 'x');
+  scheduler.markLayout('x', [{ tag: 'old' }]);
+  scheduler.setOrigin('x', 5, 5);
+
+  add(scheduler, 'x', { allowReplace: true, relativeRects: [0, 0, 60, 25] });
+  const cur = scheduler.getInstance('x');
+  assert.equal(cur.dirtyLevel, DIRTY_CLEAN);
+  assert.equal(scheduler.layoutQueue.has('x'), false, '替换后新记录不得继承旧 layout 队列项');
+  assert.equal(scheduler.originQueue.has('x'), false, '替换后新记录不得继承旧 origin 队列项');
+
+  scheduler.flush();
+  assert.equal(session.calls.delta.length, 0);
+  assert.equal(session.calls.full.length, 0);
+  assert.equal(scheduler.metrics.originOnlyFlushes, 0);
+});
+
+test('M192-9 raw dirty level 4 without ops still resolves via local Full (R1 non-regression)', () => {
+  const session = makeSession();
+  const scheduler = new LayoutScheduler({ session });
+  add(scheduler, 'x');
+  assert.equal(scheduler.markDirty('x', 4), DIRTY_LAYOUT);
+  scheduler.flush();
+  assert.equal(session.calls.full.length, 1);
+  assert.equal(session.calls.delta.length, 0);
+  assert.equal(scheduler.getInstance('x').dirtyLevel, DIRTY_CLEAN);
+  assert.equal(scheduler.getInstance('x').needsLayoutRetry, false);
+});
