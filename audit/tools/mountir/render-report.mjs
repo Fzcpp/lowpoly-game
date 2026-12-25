@@ -1,5 +1,7 @@
 // Pure Node report renderer for M35 mountIR prototype results (no browser required).
 
+import { readBootPrewarmRecordFromResults } from './boot-prewarm-manifest.mjs';
+
 function fmt(v, digits = 4) {
   if (v === null || v === undefined) return 'n/a';
   if (typeof v === 'number') return Number.isInteger(v) ? String(v) : v.toFixed(digits);
@@ -155,6 +157,9 @@ export function buildMarkdownReport(results) {
   const cr1 = results.coldMountRepeats['1'];
   const cr2 = results.coldMountRepeats['2'];
   const ownRust = detectKernelMode(results) === 'own-rust';
+  const boot1 = readBootPrewarmRecordFromResults(results, '1');
+  const boot2 = readBootPrewarmRecordFromResults(results, '2');
+  const hasBootPrewarm = Boolean(boot1 || boot2 || results.bootPrewarm);
 
   const L = [];
   if (ownRust) {
@@ -257,6 +262,9 @@ export function buildMarkdownReport(results) {
   L.push(`| 独立复跑 4 次 \`syncMs\` 样本（含主运行） | [${cr1.syncMsSamples.join(', ')}]（min=${cr1.syncMsMin}, median=${cr1.syncMsMedian}, max=${cr1.syncMsMax}） | [${cr2.syncMsSamples.join(', ')}]（min=${cr2.syncMsMin}, median=${cr2.syncMsMedian}, max=${cr2.syncMsMax}） |`);
   L.push(`| \`syncMs\` 复跑波动范围 | **${cr1.syncMsMin}–${cr1.syncMsMax} ms**（非单点代表上界） | **${cr2.syncMsMin}–${cr2.syncMsMax} ms** |`);
   L.push(`| GPU 管线页面 boot 一次性初始化（独立披露） | ${cold1.mountTiming.sharedGpuPipelineInitMsOnceAtPageBoot} ms | ${d2.coldMount.mountTiming.sharedGpuPipelineInitMsOnceAtPageBoot} ms |`);
+  if (hasBootPrewarm) {
+    L.push(`| 引擎级 boot prewarm（单列披露，**不计入 20ms 冷挂载门**） | ${fmt(boot1 && boot1.bootPrewarmMs)} ms | ${fmt(boot2 && boot2.bootPrewarmMs)} ms |`);
+  }
   L.push(`| 首帧绘制提交 \`firstFrameMs\` (ms) | ${cold1.firstFrameMsAfterMount} | ${d2.coldMount.firstFrameMsAfterMount} |`);
   L.push(`| rAF 窗口内峰值 \`frameMs\` (ms) | ${cold1.peakFrameMsRafOnly} | ${d2.coldMount.peakFrameMsRafOnly} |`);
   L.push(`| rAF \`frameMs\` p50 / p95 / max (ms) | ${cold1.frameMsStatsRafWindow.p50} / ${cold1.frameMsStatsRafWindow.p95} / ${cold1.frameMsStatsRafWindow.max} | ${d2.coldMount.frameMsStatsRafWindow.p50} / ${d2.coldMount.frameMsStatsRafWindow.p95} / ${d2.coldMount.frameMsStatsRafWindow.max} |`);
@@ -273,6 +281,13 @@ export function buildMarkdownReport(results) {
     L.push(`- 4 次复跑 \`syncMs\` 分布见上表（本轮 DPR1 波动范围 ${cr1.syncMsMin}–${cr1.syncMsMax}ms、DPR2 波动范围 ${cr2.syncMsMin}–${cr2.syncMsMax}ms）。own-rust 模式下 \`syncMs\` 包含自有内核全量布局求解（DPR1 kernelBoxCount=${fmt(ownK1Cold && ownK1Cold.kernelBoxCount)}）与首帧提交。**M1 冷挂载 ≤20ms 门应以 \`syncMs\` 口径判定**；rAF 窗口 \`frameMs\` 只覆盖首帧提交/渲染，不含同步 mountIR 求解，不能单独作为冷挂载门依据。当前非独占参考窗未获正式达标确认。`);
   } else {
     L.push(`- 4 次复跑 \`syncMs\` 分布见上表（本轮 DPR1 波动范围 ${cr1.syncMsMin}–${cr1.syncMsMax}ms、DPR2 波动范围 ${cr2.syncMsMin}–${cr2.syncMsMax}ms；评审上一轮复跑亦曾出现 20.1–21.4ms）。**不拿某一次较低的单点值当作稳定代表上界**。若正式 M1 冷挂载门把 \`mountIR\` 同步 JS 与首帧对齐墙钟一起卡 ≤20ms，当前原型在非独占窗处于**波动跨 20ms 线的区间，未获正式达标确认**。`);
+  }
+  if (hasBootPrewarm) {
+    const b1p = boot1 && Array.isArray(boot1.performed) ? boot1.performed.join(', ') : 'n/a';
+    const b1e = (boot1 && boot1.evidence) || {};
+    const b1t = (boot1 && boot1.stageTimingsMs) || {};
+    const stageSummary = Object.entries(b1t).map(([k, v]) => `${k}=${fmt(v)}ms`).join(', ');
+    L.push(`- **引擎级 boot prewarm 单列披露（M252）**：DPR1 \`bootPrewarmMs=${fmt(boot1 && boot1.bootPrewarmMs)}ms\`、DPR2 \`bootPrewarmMs=${fmt(boot2 && boot2.bootPrewarmMs)}ms\`（阶段：${stageSummary || 'n/a'}）；仅引擎级资源（performed: ${b1p}），**不计入 M1 冷挂载 ≤20ms 门**。冷挂载计时从真实 \`mountIR\` 调用开始（\`tTrigger\` → \`mountIR\`），冷模板状态（目标模板编译在 mountIR 内），\`coldMount.frameMs\` 仍取保守 max(raw rAF 样本, syncMs)。boundary 证据（DPR1）：target mountTree=${fmt(b1e.targetMountTreeCallsAtBoot)}、audit_step=${fmt(b1e.targetAuditStepCallsAtBoot)}、style/text encode=${fmt(b1e.targetStyleTextEncodeCallsAtBoot)}、target templates compiled at boot=${fmt(b1e.targetTemplatesCompiledAtBoot)}、target drawPlan=${fmt(b1e.targetDrawPlanConstructedAtBoot)}、target pool=${fmt(b1e.targetInstancePoolAllocatedAtBoot)}、glyph atlas at boot=${fmt(b1e.glyphAtlasBuiltAtBoot)}、GL target uploads=${fmt(b1e.glTargetDataUploadsAtBoot)}。`);
   }
   L.push('- 计时前做了 2 个 rAF 合成器预热帧（只画清屏、不预建业务实例），避免 headless SwiftShader 首次合成器启动（可达 1–2s）混入业务实例冷挂载；29 个业务组件实例全部在预热后由全新 `createRuntime` + 新 `drawPlan` 创建。`wallToSettled` 因 headless 无 vsync 节流的 rAF 间隔很大而显著拉长，如实同报。');
   L.push('');

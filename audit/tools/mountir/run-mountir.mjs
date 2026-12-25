@@ -29,6 +29,10 @@ import {
   renderMeasurementBundleMarkdown,
   MOUNTIR_MEASUREMENT_BUNDLE_SCHEMA_VERSION,
 } from './mountir-bundle.mjs';
+import {
+  buildResultsBootPrewarmSummary,
+  readBootPrewarmRecordFromResults,
+} from './boot-prewarm-manifest.mjs';
 
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -692,6 +696,10 @@ async function runDprEvidence(browser, origin, dpr, PNG, shotDirTarget, pageSetu
         gpuInfo,
         kernelModeLive: window.__mountIRKernelMode || 'prototype',
         ownRustBoot: window.__mountIROwnRustBoot || null,
+        bootPrewarm: (window.__mountIR && window.__mountIR.bootPrewarm)
+          || window.__mountIRBootPrewarm
+          || (window.__mountIROwnRustBoot && window.__mountIROwnRustBoot.bootPrewarm)
+          || null,
         hudVisibilityProbe: {
           leftCrownPillPixel: pPill,
           handCardPixel: pHand,
@@ -758,6 +766,7 @@ async function runDprEvidence(browser, origin, dpr, PNG, shotDirTarget, pageSetu
       gpuInfo: meta.gpuInfo,
       kernelModeLive: meta.kernelModeLive,
       ownRustBoot: meta.ownRustBoot,
+      bootPrewarm: meta.bootPrewarm,
       hudVisibilityProbe: meta.hudVisibilityProbe,
       boxesAfterUpdate: updatedEval.boxesAfterUpdate,
       postUpdateFrames: updatedEval.postUpdateFrames,
@@ -961,6 +970,12 @@ async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirst
       const boxCheck = window.__mountIR.verifyLogicalBoxes(indep);
       await window.__mountIR.runNextRafFrame('real-air1-cr-after-update');
       const lastFrame = window.__mountIR.renderer.state.lastFrame;
+      // M252: the generic ASCII glyph atlas is rasterized on the first (cold) mountIR, which calls
+      // Canvas2D measureText for the atlas advance bake. Exclude that one-time engine/atlas bake
+      // from the runtime text-measurement delta and disclose it separately.
+      const glyphAtlasBake = (mMount && mMount.info && mMount.info.kernelPathEvidence
+        && mMount.info.kernelPathEvidence.glyphAtlasBakeMeasureTextCallsDuringMountIR) || 0;
+      const measureTextRawDelta = window.__mountIR.measureTextProbe.count - mText0;
       results.clashRoyaleAir1 = {
         inputByteLength: crBytes.byteLength,
         magic: Array.from(crBytes.subarray(0, 4)).map((b) => String.fromCharCode(b)).join(''),
@@ -974,7 +989,9 @@ async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirst
         mountedSlotCount: comp.compiled.air1Source.slotCount,
         measuredSlotOffsets: slots.map((s) => ({ name: s.name, type: s.type, targetByteOffset: s.targetByteOffset })),
         drawCallsAfterUpdateFrame: lastFrame ? lastFrame.drawCallsTotal : null,
-        measureTextDeltaDuringMountAndUpdates: window.__mountIR.measureTextProbe.count - mText0,
+        measureTextDeltaDuringMountAndUpdates: measureTextRawDelta - glyphAtlasBake,
+        measureTextDeltaDuringMountAndUpdatesRaw: measureTextRawDelta,
+        glyphAtlasBakeMeasureTextCallsDuringMount: glyphAtlasBake,
         updates,
         boxesOk: boxCheck.ok,
         maxAbsDiffPx: boxCheck.maxAbsDiffPx,
@@ -1045,6 +1062,34 @@ function computePostChecks(results) {
   }
   const kt = results.kernelStepTeeth;
   checks.push({ name: 'kernelStepWrapperTeethSyntheticWasmDelta1', pass: Boolean(kt && kt.ok && kt.kernelStepWrappedCallDelta === 1), value: kt });
+  if (results.bootPrewarm && results.bootPrewarm.disclosure) {
+    const bp = results.bootPrewarm.disclosure;
+    checks.push({
+      name: 'bootPrewarmEngineLevelOnlyExcludedFrom20msGate',
+      pass: bp.includedIn20msGate === false && bp.excludedFrom20msGate === true && bp.measured === true && typeof bp.bootPrewarmMs === 'number' && bp.bootPrewarmMs >= 0,
+      value: { bootPrewarmMs: bp.bootPrewarmMs, bootPrewarmMsPerDpr: bp.bootPrewarmMsPerDpr, includedIn20msGate: bp.includedIn20msGate, measured: bp.measured },
+    });
+    for (const d of ['1', '2']) {
+      const rec = readBootPrewarmRecordFromResults(results, d);
+      if (!rec) continue;
+      const violations = Array.isArray(rec.boundaryViolations) ? rec.boundaryViolations : [];
+      const ev = rec.evidence || {};
+      checks.push({
+        name: `dpr${d}.bootPrewarmNoTargetComponentLevelPrewarm`,
+        pass: violations.length === 0,
+        value: {
+          mountTreeCallsAtBoot: ev.targetMountTreeCallsAtBoot,
+          auditStepCallsAtBoot: ev.targetAuditStepCallsAtBoot,
+          styleTextEncodeCallsAtBoot: ev.targetStyleTextEncodeCallsAtBoot,
+          targetTemplatesCompiledAtBoot: ev.targetTemplatesCompiledAtBoot,
+          targetDrawPlanConstructedAtBoot: ev.targetDrawPlanConstructedAtBoot,
+          targetInstancePoolAllocatedAtBoot: ev.targetInstancePoolAllocatedAtBoot,
+          glyphAtlasBuiltAtBoot: ev.glyphAtlasBuiltAtBoot,
+          boundaryViolations: violations,
+        },
+      });
+    }
+  }
   results.prototypeFunctionalChecks = checks;
   results.prototypeFunctionalAllPass = checks.every((c) => c.pass);
   return buildMarkdownReport(results);
@@ -1412,6 +1457,7 @@ async function main() {
     kernelMode: args.kernelMode,
     ownRust: assets.ownRust,
     kernelModeBoot: null,
+    bootPrewarm: null,
     measurementBundle: null,
     measurementBundleError: null,
     windowDeclaration: args.remoteLinux
@@ -1510,7 +1556,7 @@ async function main() {
           if (repBootError) throw new Error(`prototype page boot failed (cold repeat): ${repBootError}`);
           const r = await pageRep.evaluate(async () => window.__mountIR.runColdMountScenario({ rafWindowFrames: 24 }));
           syncSamples.push(r.mountTiming.syncTotalMs);
-          coldRepeatsDetail.push({ run: rep, syncMs: r.mountTiming.syncTotalMs, peakFrameMsRafOnly: r.peakFrameMsRafOnly, wallToSettled: r.wallToSettled });
+          coldRepeatsDetail.push({ run: rep, syncMs: r.mountTiming.syncTotalMs, peakFrameMsRafOnly: r.peakFrameMsRafOnly, wallToSettled: r.wallToSettled, bootPrewarmMs: r.bootPrewarm ? r.bootPrewarm.bootPrewarmMs : null });
         } finally {
           await ctxRep.close();
         }
@@ -1551,6 +1597,11 @@ async function main() {
       if (results.ownRust) {
         results.ownRust.textProviderKind = boot1 ? boot1.textProviderKind : null;
         results.ownRust.kernelModeLive = results.dprEvidence['1'] ? results.dprEvidence['1'].kernelModeLive : null;
+      }
+      results.bootPrewarm = buildResultsBootPrewarmSummary(results);
+      if (results.bootPrewarm && results.bootPrewarm.disclosure) {
+        const bp = results.bootPrewarm.disclosure;
+        console.log(`[boot-prewarm] engine-level only; includedIn20msGate=${bp.includedIn20msGate}; bootPrewarmMs DPR1=${bp.bootPrewarmMsPerDpr[1]} / DPR2=${bp.bootPrewarmMsPerDpr[2]} (disclosed separately, cold mount clock starts at mountIR)`);
       }
     }
 
