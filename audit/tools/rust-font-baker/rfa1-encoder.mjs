@@ -36,7 +36,7 @@ function assertCodePoint(value, label) {
 
 function finiteF32(value, label) {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new TypeError(`${label} must be a finite number, got ${value}`);
+    throw new TypeError(`${label} must be a finite number, got ${typeof value} ${String(value)}`);
   }
   const f = Math.fround(value);
   return f === 0 ? 0 : f;
