@@ -343,12 +343,18 @@ function makeTextBundleForNodeInner(node, style, textProvider, options) {
   if (!text) return undefined;
   if (node.advances) {
     const rawAdvances = node.advances;
-    const advances = new Array(rawAdvances.length);
+    let advances;
     let width = 0;
-    for (let i = 0; i < rawAdvances.length; i += 1) {
-      const v = Number(rawAdvances[i]);
-      advances[i] = v;
-      width += v;
+    if (typeof rawAdvances.length === 'number') {
+      advances = new Array(rawAdvances.length);
+      for (let i = 0; i < rawAdvances.length; i += 1) {
+        const v = Number(rawAdvances[i]);
+        advances[i] = v;
+        width += v;
+      }
+    } else {
+      advances = Array.from(rawAdvances, (v) => Number(v));
+      for (let i = 0; i < advances.length; i += 1) width += advances[i];
     }
     width = Math.fround(width);
     const lh = resolveLineHeightPx(lineHeight, fontSize, fontSize * 1.2);

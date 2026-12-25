@@ -103,6 +103,17 @@ test('M277: makeTextBundleForNode skips empty text and preserves advances bundle
   assert.ok(withAdv && withAdv.text === 'AB', 'advances bundle built without provider');
   assert.deepEqual(withAdv.inline[0].advances, [10, 5]);
 
+  // advances without .length (Set / generator) must match the old Array.from
+  // iterable semantics; the indexed fast path must not turn them into [NaN].
+  const fromStyle = { fontSize: '20px', lineHeight: '24px' };
+  const fromSet = makeTextBundleForNode({ text: 'AB', advances: new Set([10, '5']) }, fromStyle, provider);
+  assert.deepEqual(fromSet.inline[0].advances, [10, 5], 'Set advances copied via iterable path');
+  function* advanceGen() { yield 10; yield '5'; }
+  const fromGen = makeTextBundleForNode({ text: 'AB', advances: advanceGen() }, fromStyle, provider);
+  assert.deepEqual(fromGen.inline[0].advances, [10, 5], 'generator advances copied via iterable path');
+  const fromTyped = makeTextBundleForNode({ text: 'AB', advances: new Float32Array([10, 5]) }, fromStyle, provider);
+  assert.deepEqual(fromTyped.inline[0].advances, [10, 5], 'TypedArray advances match Array output');
+
   const fake = { text: 'X' };
   assert.equal(makeTextBundleForNode({ textBundle: fake }, {}, null), fake);
 });
@@ -162,6 +173,59 @@ test('M277: expandComponentsToLayoutTree keeps first-text-slot and L1 flags', ()
     }
   }
   assert.ok(textMetas > 0, 'text nodes present');
+});
+
+test('M277: expand picks first text slot and flags L1 only for fixed-width nowrap text', () => {
+  // Two text slots on one node: meta.slotName must be the FIRST text slot.
+  // Taking the last would change which value is written/measured, so this
+  // assertion has teeth against a last-slot scan.
+  const twoSlots = {
+    nodes: [{
+      id: 'label', kind: 'text', box: [0, 0, 120, 20], fontSize: 16, text: 'init',
+      slots: [
+        { name: 'beforeText', type: 'image' },
+        { name: 'firstText', type: 'text', initialValue: 'first' },
+        { name: 'secondText', type: 'text', initialValue: 'second' },
+      ],
+    }],
+  };
+  const expanded = expandComponentsToLayoutTree(
+    [{ key: 'cmp', template: 'twoSlots', x: 0, y: 0 }],
+    { twoSlots },
+    { viewport: { width: 390, height: 844, dpr: 1 } },
+  );
+  const labelKey = 'cmp::label';
+  const labelMeta = expanded.nodeMeta.get(labelKey);
+  assert.ok(labelMeta, 'label meta present');
+  assert.equal(labelMeta.slotName, 'firstText', 'slotName is the first text slot, not the last');
+  const labelNode = expanded.nodes.find((n) => n.key === labelKey);
+  assert.equal(labelNode.text, 'first', 'expanded text comes from the first text slot');
+  // Default isolation turns the fixed box width + nowrap into an L1 node.
+  assert.equal(labelNode.style.width, '120px');
+  assert.equal(labelNode.style.whiteSpace, 'nowrap');
+  assert.equal(labelMeta.fixedWidthPx, 120);
+  assert.equal(labelMeta.l1Eligible, true, 'fixed-width + nowrap + isolation => l1Eligible true');
+
+  // width:auto must never be L1-eligible, even with an isolation default.
+  const autoWidth = {
+    nodes: [{
+      id: 'auto', kind: 'text', box: [0, 0, 80, 20], fontSize: 16, text: 'auto',
+      slots: [{ name: 'autoText', type: 'text', initialValue: 'auto' }],
+    }],
+  };
+  const autoExpanded = expandComponentsToLayoutTree(
+    [{ key: 'ac', template: 'autoWidth', x: 0, y: 0 }],
+    { autoWidth },
+    {
+      viewport: { width: 390, height: 844, dpr: 1 },
+      layoutOverrides: { 'ac::auto': { textWidthMode: 'auto', style: { width: 'auto' } } },
+    },
+  );
+  const autoMeta = autoExpanded.nodeMeta.get('ac::auto');
+  assert.ok(autoMeta, 'auto-width meta present');
+  assert.equal(autoMeta.slotName, 'autoText');
+  assert.equal(autoMeta.fixedWidthPx, null, 'width:auto parses to no fixed width');
+  assert.equal(autoMeta.l1Eligible, false, 'width:auto is never l1Eligible');
 });
 
 async function makeHarness() {
