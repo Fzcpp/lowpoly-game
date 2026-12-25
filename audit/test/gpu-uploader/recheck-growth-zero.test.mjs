@@ -91,35 +91,42 @@ test('M199-3: order capacity rounding past the Int32 byte limit is rejected befo
   assert.equal(uploader.orderCapacityIndices, 16);
 });
 
-test('M199-4: markDirtyRanges snapshots ranges once — hostile getters cannot bypass source-length validation or partially commit', () => {
+test('M199-4: markDirtyRanges reads each range once — real second-pass TOCTOU getters cannot bypass source-length validation', () => {
   const gl = createMockGL();
-  const uploader = createInstanceBufferUploader(gl, { capacityInstances: 64, strideBytes: 64 });
+  const uploader = createInstanceBufferUploader(gl, { capacityInstances: 64, strideBytes: 64, mergeGapBytes: 0, alignBytes: 1 });
   const src = new Uint8Array(8).fill(0xee);
 
-  // First read answers a short range, second read answers an enormous one.
-  let reads = 0;
+  // The first byteEnd read (single snapshot pass) answers the valid short
+  // range; a second read (what a two-pass re-read would do) answers a range
+  // far longer than sourceBytes. Base queued [0, 4096) here.
+  let endReads = 0;
   const evil = {};
-  Object.defineProperty(evil, 'byteStart', { get() { reads += 1; return 0; } });
-  Object.defineProperty(evil, 'byteEnd', { get() { reads += 1; return reads <= 2 ? 8 : 0x7ffff000; } });
-  assert.throws(() => uploader.markDirtyRanges([evil], src), RangeError);
-  assert.equal(uploader.pendingDirtyCount, 0, 'rejected range queues no dirty pair');
-  assert.equal(uploader.staging[0], 0, 'rejected range copies nothing into staging');
+  Object.defineProperty(evil, 'byteStart', { get() { return 0; } });
+  Object.defineProperty(evil, 'byteEnd', { get() { endReads += 1; return endReads === 1 ? 8 : 0x1000; } });
+  assert.equal(uploader.markDirtyRanges([evil], src), 1);
+  assert.equal(endReads, 1, 'byteEnd bound is read exactly once');
+  assert.deepEqual(uploader.getDirtyRanges(), [{ byteOffset: 0, byteLength: 8 }], 'no oversized range queued');
+  assert.equal(uploader.pendingDirtyCount, 1);
+  uploader.flushUploads();
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(0, 8), src, 'only the snapshotted 8 bytes uploaded');
+  assert.equal(uploader.buffer.gpuBytes[8], 0, 'bytes past the snapshotted range untouched');
 
-  // A getter that throws on the second pass must not leave earlier copies committed.
-  let reads2 = 0;
+  // A getter that throws on a second pass is never read a second time: the
+  // call succeeds and commits both ranges (base re-read and threw with the
+  // first range already half-committed).
+  let endReads2 = 0;
   const evil2 = {};
-  Object.defineProperty(evil2, 'byteStart', { get() { reads2 += 1; return 32; }, enumerable: true });
+  Object.defineProperty(evil2, 'byteStart', { get() { return 32; } });
   Object.defineProperty(evil2, 'byteEnd', {
-    // normalizeBoundsInto probes byteStart with !== undefined before reading
-    // the values, so an object-form range reads start,start,end; throw on the
-    // end read (reads2 reaches 3) after the first range was already validated.
-    get() { reads2 += 1; if (reads2 >= 3) throw new Error('getter boom'); return 40; },
-    enumerable: true,
+    get() { endReads2 += 1; if (endReads2 >= 2) throw new Error('getter boom'); return 40; },
   });
   const src2 = new Uint8Array(64).fill(0x22);
-  assert.throws(() => uploader.markDirtyRanges([[0, 8], evil2], src2), /getter boom/);
-  assert.equal(uploader.pendingDirtyCount, 0, 'throwing read leaves no partial dirty pairs');
-  assert.equal(uploader.staging[0], 0, 'valid first range is not copied when a later range read throws');
+  assert.equal(uploader.markDirtyRanges([[0, 8], evil2], src2), 2);
+  assert.equal(endReads2, 1, 'second range bounds read once');
+  assert.equal(uploader.pendingDirtyCount, 2);
+  assertBytesEqual(uploader.staging.subarray(0, 8), src2.subarray(0, 8), 'first range copied');
+  assertBytesEqual(uploader.staging.subarray(32, 40), src2.subarray(0, 8), 'second range copied');
+  assert.equal(uploader.staging[8], 0, 'bytes outside the ranges are not copied');
 });
 
 test('M199-5: reentrant flush inside bufferSubData cannot corrupt the outer flush scratch or lastUploads', () => {
@@ -170,34 +177,48 @@ test('M199-5: reentrant flush inside bufferSubData cannot corrupt the outer flus
   assert.equal(uploader.pendingDirtyCount, 0);
 });
 
-test('M199-6: reentrant setOrderIndex inside bufferSubData keeps outer ranges, mirror and lastOrderUpload consistent', () => {
+test('M199-6: multi-range reentrant setOrderIndex keeps every outer range, scratch and report intact', () => {
   const gl = createMockGL();
   const uploader = createInstanceBufferUploader(gl, { capacityInstances: 4, strideBytes: 16 });
   uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 6, 7, 8]));
+  const initialReport = uploader.lastOrderUpload;
 
   const original = gl.bufferSubData;
-  let done = false;
-  let innerResult;
+  let firedFirst = false;
+  let firedSecond = false;
+  let innerFirstResult;
+  let innerSecondResult;
+  let reportDuringSecondInner;
   gl.bufferSubData = (...args) => {
     const r = original(...args);
-    if (!done) {
-      done = true;
-      innerResult = uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 6, 77, 88]));
+    const offset = args[1];
+    if (offset === 8 && !firedFirst) {
+      firedFirst = true;
+      // Nested call on the outer call's first range: changes word 6 only.
+      innerFirstResult = uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 6, 66, 8]));
+    } else if (offset === 20 && !firedSecond) {
+      firedSecond = true;
+      // Nested call on the outer call's second range: three ranges (words 0,
+      // 4 and 6). Before the guard fix it was misclassified outermost and
+      // overwrote the outer's remaining scratch pair plus lastOrderUpload.
+      innerSecondResult = uploader.setOrderIndex(new Uint32Array([11, 2, 99, 4, 55, 6, 77, 8]));
+      reportDuringSecondInner = uploader.lastOrderUpload;
     }
     return r;
   };
-  const outer = uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 6, 7, 8]));
+  // Outer changes words 2, 5 and 7 -> three disjoint ranges [8,12), [20,24), [28,32).
+  const outer = uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 88, 7, 77]));
   gl.bufferSubData = original;
 
-  assert.deepEqual(innerResult, { calls: 1, bytesUploaded: 8 });
-  assert.deepEqual(outer, { calls: 1, bytesUploaded: 4 }, 'outer result describes the outer upload');
-  assert.deepEqual(uploader.lastOrderUpload, { calls: 1, bytesUploaded: 4 }, 'report stays with the outermost call');
-  // Inner completes first with [.., 77, 88]; the outer call's single range is
-  // word 2 only, so the inner words 6..7 survive untouched.
-  assert.deepEqual(gpuWords(uploader, 8), [1, 2, 99, 4, 5, 6, 77, 88]);
-  assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [1, 2, 99, 4, 5, 6, 77, 88], 'mirror matches GPU');
+  assert.deepEqual(innerFirstResult, { calls: 1, bytesUploaded: 4 });
+  assert.deepEqual(innerSecondResult, { calls: 3, bytesUploaded: 12 });
+  assert.deepEqual(reportDuringSecondInner, initialReport, 'nested report never replaces the outermost report');
+  assert.deepEqual(outer, { calls: 3, bytesUploaded: 12 }, 'outer result describes the outer upload');
+  assert.deepEqual(uploader.lastOrderUpload, { calls: 3, bytesUploaded: 12 }, 'report stays with the outermost call');
+  assert.deepEqual(gpuWords(uploader, 8), [11, 2, 99, 4, 55, 88, 77, 77], 'outer words 2/5/7 and nested words 0/4/6 all landed');
+  assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [11, 2, 99, 4, 55, 88, 77, 77], 'mirror matches GPU');
   // Converges: re-submitting the final logical order is a no-op.
-  assert.deepEqual(uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 6, 77, 88])), { calls: 0, bytesUploaded: 0 });
+  assert.deepEqual(uploader.setOrderIndex(new Uint32Array([11, 2, 99, 4, 55, 88, 77, 77])), { calls: 0, bytesUploaded: 0 });
 });
 
 test('M199-7: capacity growth reentered during an upload is rejected honestly, writes still work', () => {
@@ -373,7 +394,7 @@ test('M199-14: mergeByteRanges hostile inputs never throw and never emit out-of-
   );
 });
 
-test('M199-16: getDirtyRanges reentered during a flush cannot corrupt the outer upload ranges', () => {
+test('M199-16: multi-range getDirtyRanges reentered inside a nested flush cannot corrupt upload ranges at any depth', () => {
   const gl = createMockGL();
   const uploader = createInstanceBufferUploader(gl, {
     capacityInstances: 16, strideBytes: 64, mergeGapBytes: 0, alignBytes: 1,
@@ -383,13 +404,25 @@ test('M199-16: getDirtyRanges reentered during a flush cannot corrupt the outer 
   uploader.writeBytes(896, Uint8Array.of(9, 10, 11, 12));
 
   const original = gl.bufferSubData;
-  let done = false;
+  let didOuter = false;
+  let didInner = false;
+  let innerResult;
   let preview;
   gl.bufferSubData = (...args) => {
     const r = original(...args);
-    if (!done) {
-      done = true;
-      uploader.writeBytes(256, Uint8Array.of(21, 22, 23, 24));
+    const offset = args[1];
+    if (offset === 0 && !didOuter) {
+      didOuter = true;
+      // Nested flush with two ranges; its first range reenters getDirtyRanges
+      // after queueing two more ranges. On the buggy code the preview merged
+      // into the nested flush's own spare and redirected its second range.
+      uploader.writeBytes(128, Uint8Array.of(31, 32, 33, 34));
+      uploader.writeBytes(256, Uint8Array.of(41, 42, 43, 44));
+      innerResult = uploader.flushUploads();
+    } else if (offset === 128 && !didInner) {
+      didInner = true;
+      uploader.writeBytes(320, Uint8Array.of(51, 52, 53, 54));
+      uploader.writeBytes(640, Uint8Array.of(61, 62, 63, 64));
       preview = uploader.getDirtyRanges();
     }
     return r;
@@ -397,14 +430,22 @@ test('M199-16: getDirtyRanges reentered during a flush cannot corrupt the outer 
   const outer = uploader.flushUploads();
   gl.bufferSubData = original;
 
-  assert.deepEqual(preview, [{ byteOffset: 256, byteLength: 4 }], 'reentrant preview sees only the pending reentrant write');
+  assert.deepEqual(preview, [
+    { byteOffset: 320, byteLength: 4 },
+    { byteOffset: 640, byteLength: 4 },
+  ], 'reentrant preview sees only the pending reentrant writes');
+  assert.deepEqual(innerResult, { calls: 2, bytesUploaded: 8, fullUploads: 0 }, 'nested flush uploads its own two ranges');
   assert.deepEqual(outer, { calls: 3, bytesUploaded: 12, fullUploads: 0 }, 'outer upload unaffected by the preview');
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(128, 132), Uint8Array.of(31, 32, 33, 34), 'nested range 0 landed');
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(256, 260), Uint8Array.of(41, 42, 43, 44), 'nested range 1 landed (not redirected)');
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(320, 324), Uint8Array.of(0, 0, 0, 0), 'preview alone does not upload');
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(640, 644), Uint8Array.of(0, 0, 0, 0), 'preview alone does not upload');
   assertBytesEqual(uploader.buffer.gpuBytes.subarray(512, 516), Uint8Array.of(5, 6, 7, 8));
   assertBytesEqual(uploader.buffer.gpuBytes.subarray(896, 900), Uint8Array.of(9, 10, 11, 12));
-  assertBytesEqual(uploader.buffer.gpuBytes.subarray(256, 260), Uint8Array.of(0, 0, 0, 0), 'preview alone does not upload the reentrant write');
-  assert.equal(uploader.pendingDirtyCount, 1, 'reentrant range stays pending for the next flush');
-  assert.deepEqual(uploader.flushUploads(), { calls: 1, bytesUploaded: 4, fullUploads: 0 });
-  assertBytesEqual(uploader.buffer.gpuBytes.subarray(256, 260), Uint8Array.of(21, 22, 23, 24));
+  assert.equal(uploader.pendingDirtyCount, 2, 'reentrant ranges stay pending for the next flush');
+  assert.deepEqual(uploader.flushUploads(), { calls: 2, bytesUploaded: 8, fullUploads: 0 });
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(320, 324), Uint8Array.of(51, 52, 53, 54));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(640, 644), Uint8Array.of(61, 62, 63, 64));
 });
 
 test('M199-17: steady-state markDirtyRanges/flush perform no typed-array copies (snapshot buffer reused, no per-call snapshot churn)', () => {
@@ -448,4 +489,383 @@ test('M199-15: extreme coordinates fail fast with prior state intact (no allocat
   assert.equal(uploader.pendingDirtyCount, 0);
   assert.equal(uploader.growthEvents, 0);
   assertBytesEqual(uploader.buffer.gpuBytes.subarray(0, 4), Uint8Array.of(1, 2, 3, 4));
+});
+
+test('M199-18: multi-range nested flush keeps guards held after sibling reentry; grow/init stay rejected', () => {
+  const gl = createMockGL();
+  const uploader = createInstanceBufferUploader(gl, {
+    capacityInstances: 16, strideBytes: 64, mergeGapBytes: 0, alignBytes: 1,
+  });
+  uploader.writeBytes(0, Uint8Array.of(1, 2, 3, 4));
+  uploader.writeBytes(512, Uint8Array.of(5, 6, 7, 8));
+  uploader.writeBytes(896, Uint8Array.of(9, 10, 11, 12));
+
+  const original = gl.bufferSubData;
+  let didFirst = false;
+  let didSecond = false;
+  let innerFirst;
+  let innerSecond;
+  let lastDuringSecondInner;
+  const rejected = [];
+  gl.bufferSubData = (...args) => {
+    const r = original(...args);
+    const offset = args[1];
+    if (offset === 0 && !didFirst) {
+      didFirst = true;
+      uploader.writeBytes(256, Uint8Array.of(21, 22, 23, 24));
+      innerFirst = uploader.flushUploads();
+    } else if (offset === 512 && !didSecond) {
+      didSecond = true;
+      // The first nested flush has returned; the outer guard must still be
+      // held, so capacity growth and re-init stay honestly rejected.
+      for (const attempt of [
+        () => uploader.grow(1024),
+        () => uploader.initOrder(1024),
+        () => uploader.init(32, 64),
+      ]) {
+        try {
+          attempt();
+        } catch (error) {
+          rejected.push(error);
+        }
+      }
+      for (const [off, val] of [[300, 31], [600, 41], [700, 51], [800, 61]]) {
+        uploader.writeBytes(off, Uint8Array.of(val, val + 1, val + 2, val + 3));
+      }
+      innerSecond = uploader.flushUploads();
+      lastDuringSecondInner = uploader.lastUploads;
+    }
+    return r;
+  };
+  const outer = uploader.flushUploads();
+  gl.bufferSubData = original;
+
+  assert.equal(rejected.length, 3, 'all three reentrant growth/init attempts are rejected');
+  for (const error of rejected) assert.match(error.message, /reentrant/);
+  assert.equal(uploader.capacityInstances, 16, 'rejected grow changes no capacity');
+  assert.equal(uploader.orderCapacityIndices, 0, 'rejected initOrder allocates no order buffer');
+  assert.equal(uploader.bufferDataCalls, 1);
+  assert.equal(uploader.growthEvents, 0);
+
+  assert.deepEqual(innerFirst, { calls: 1, bytesUploaded: 4, fullUploads: 0 });
+  assert.deepEqual(innerSecond, { calls: 4, bytesUploaded: 16, fullUploads: 0 });
+  assert.deepEqual(lastDuringSecondInner, [
+    { byteOffset: 0, byteLength: 4 },
+    { byteOffset: 512, byteLength: 4 },
+    { byteOffset: 0, byteLength: 0 },
+  ], 'second nested flush still sees the outer in-flight ranges, never its own');
+  assert.deepEqual(outer, { calls: 3, bytesUploaded: 12, fullUploads: 0 }, 'outer upload keeps its three ranges');
+  assert.deepEqual(uploader.lastUploads, [
+    { byteOffset: 0, byteLength: 4 },
+    { byteOffset: 512, byteLength: 4 },
+    { byteOffset: 896, byteLength: 4 },
+  ], 'after the outer flush the report holds exactly the outer ranges');
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(0, 4), Uint8Array.of(1, 2, 3, 4));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(256, 260), Uint8Array.of(21, 22, 23, 24));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(300, 304), Uint8Array.of(31, 32, 33, 34));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(512, 516), Uint8Array.of(5, 6, 7, 8));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(600, 604), Uint8Array.of(41, 42, 43, 44));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(700, 704), Uint8Array.of(51, 52, 53, 54));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(800, 804), Uint8Array.of(61, 62, 63, 64));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(896, 900), Uint8Array.of(9, 10, 11, 12));
+  assert.equal(uploader.pendingDirtyCount, 0);
+  assert.ok(uploader.grow(64) >= 64, 'growth works again once the upload finished');
+});
+
+test('M199-19: nested uploads with orderTarget === target rebind the owner buffer in both directions', () => {
+  // Outer flush of two instance ranges; the nested setOrderIndex shares ARRAY_BUFFER.
+  {
+    const gl = createMockGL();
+    const uploader = createInstanceBufferUploader(gl, {
+      capacityInstances: 16, strideBytes: 64, mergeGapBytes: 0, alignBytes: 1, orderTarget: gl.ARRAY_BUFFER,
+    });
+    uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 6]));
+    uploader.writeBytes(0, Uint8Array.of(1, 2, 3, 4));
+    uploader.writeBytes(16, Uint8Array.of(5, 6, 7, 8));
+
+    const original = gl.bufferSubData;
+    let fired = false;
+    let innerResult;
+    gl.bufferSubData = (...args) => {
+      const r = original(...args);
+      if (!fired && args[0] === gl.ARRAY_BUFFER && args[1] === 0) {
+        fired = true;
+        innerResult = uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 10, 6]));
+      }
+      return r;
+    };
+    const outer = uploader.flushUploads();
+    gl.bufferSubData = original;
+
+    assert.deepEqual(innerResult, { calls: 1, bytesUploaded: 4 });
+    assert.deepEqual(outer, { calls: 2, bytesUploaded: 8, fullUploads: 0 });
+    assert.deepEqual(gpuWords(uploader, 6), [1, 2, 3, 4, 10, 6], 'order buffer holds the nested update');
+    assertBytesEqual(uploader.orderBuffer.gpuBytes.subarray(16, 20), Uint8Array.of(10, 0, 0, 0), 'order word 4 updated');
+    assertBytesEqual(uploader.buffer.gpuBytes.subarray(0, 4), Uint8Array.of(1, 2, 3, 4));
+    assertBytesEqual(uploader.buffer.gpuBytes.subarray(16, 20), Uint8Array.of(5, 6, 7, 8), 'outer range 1 landed in the instance buffer');
+  }
+  // Outer setOrderIndex of two ranges; the nested flush shares ARRAY_BUFFER.
+  {
+    const gl = createMockGL();
+    const uploader = createInstanceBufferUploader(gl, {
+      capacityInstances: 16, strideBytes: 64, mergeGapBytes: 0, alignBytes: 1, orderTarget: gl.ARRAY_BUFFER,
+    });
+    uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 6]));
+
+    const original = gl.bufferSubData;
+    let fired = false;
+    let innerResult;
+    gl.bufferSubData = (...args) => {
+      const r = original(...args);
+      if (!fired && args[0] === gl.ARRAY_BUFFER && args[1] === 0) {
+        fired = true;
+        uploader.writeBytes(32, Uint8Array.of(7, 7, 7, 7));
+        innerResult = uploader.flushUploads();
+      }
+      return r;
+    };
+    const outer = uploader.setOrderIndex(new Uint32Array([9, 2, 3, 4, 10, 6]));
+    gl.bufferSubData = original;
+
+    assert.deepEqual(innerResult, { calls: 1, bytesUploaded: 4, fullUploads: 0 });
+    assert.deepEqual(outer, { calls: 2, bytesUploaded: 8 });
+    assert.deepEqual(gpuWords(uploader, 6), [9, 2, 3, 4, 10, 6], 'order buffer holds both outer ranges');
+    assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 6)), [9, 2, 3, 4, 10, 6], 'mirror matches GPU');
+    assertBytesEqual(uploader.buffer.gpuBytes.subarray(32, 36), Uint8Array.of(7, 7, 7, 7), 'nested instance write landed');
+    assertBytesEqual(uploader.buffer.gpuBytes.subarray(16, 20), Uint8Array.of(0, 0, 0, 0), 'nested flush did not touch instance bytes 16..20');
+  }
+});
+
+test('M199-20: reentrant markDirtyRanges from a hostile getter or iterable keeps the outer snapshot intact', () => {
+  // Hostile getter reenters markDirtyRanges during the outer snapshot pass.
+  const gl = createMockGL();
+  const uploader = createInstanceBufferUploader(gl, {
+    capacityInstances: 64, strideBytes: 64, mergeGapBytes: 0, alignBytes: 1,
+  });
+  const src = new Uint8Array(200).fill(0x11);
+  let fired = false;
+  const evil = {};
+  Object.defineProperty(evil, 'byteStart', {
+    get() {
+      if (!fired) {
+        fired = true;
+        assert.equal(uploader.markDirtyRanges([[100, 104]], src), 1);
+      }
+      return 16;
+    },
+  });
+  Object.defineProperty(evil, 'byteEnd', { get() { return 24; } });
+  assert.equal(uploader.markDirtyRanges([[0, 8], evil], src), 2);
+  assert.equal(uploader.pendingDirtyCount, 3);
+  assert.deepEqual(uploader.getDirtyRanges(), [
+    { byteOffset: 0, byteLength: 8 },
+    { byteOffset: 16, byteLength: 8 },
+    { byteOffset: 100, byteLength: 4 },
+  ], 'outer range [0,8), reentrant entry and nested range all queued');
+  assertBytesEqual(uploader.staging.subarray(0, 8), src.subarray(0, 8), 'outer range copied');
+  assertBytesEqual(uploader.staging.subarray(16, 24), src.subarray(0, 8), 'reentrant entry copied');
+  assertBytesEqual(uploader.staging.subarray(100, 104), src.subarray(0, 4), 'nested range copied');
+  assert.equal(uploader.staging[24], 0, 'no stray write past the snapshotted ranges');
+  assert.deepEqual(uploader.flushUploads(), { calls: 3, bytesUploaded: 20, fullUploads: 0 });
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(0, 8), src.subarray(0, 8));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(16, 24), src.subarray(0, 8));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(100, 104), src.subarray(0, 4));
+
+  // Hostile iterable: the inner call consumes an iterable while the outer ranges are a generator.
+  const uploader2 = createInstanceBufferUploader(gl, {
+    capacityInstances: 64, strideBytes: 64, mergeGapBytes: 0, alignBytes: 1,
+  });
+  const src2 = new Uint8Array(200).fill(0x22);
+  let fired2 = false;
+  const evilIterable = {};
+  Object.defineProperty(evilIterable, 'byteStart', {
+    get() {
+      if (!fired2) {
+        fired2 = true;
+        const nested = { *[Symbol.iterator]() { yield [100, 104]; } };
+        assert.equal(uploader2.markDirtyRanges(nested, src2), 1);
+      }
+      return 16;
+    },
+  });
+  Object.defineProperty(evilIterable, 'byteEnd', { get() { return 24; } });
+  function* outerRanges() {
+    yield [0, 8];
+    yield evilIterable;
+    yield [48, 56];
+  }
+  assert.equal(uploader2.markDirtyRanges(outerRanges(), src2), 3);
+  assert.equal(uploader2.pendingDirtyCount, 4);
+  assert.deepEqual(uploader2.getDirtyRanges(), [
+    { byteOffset: 0, byteLength: 8 },
+    { byteOffset: 16, byteLength: 8 },
+    { byteOffset: 48, byteLength: 8 },
+    { byteOffset: 100, byteLength: 4 },
+  ]);
+  assertBytesEqual(uploader2.staging.subarray(0, 8), src2.subarray(0, 8));
+  assertBytesEqual(uploader2.staging.subarray(48, 56), src2.subarray(0, 8));
+  assertBytesEqual(uploader2.staging.subarray(100, 104), src2.subarray(0, 4));
+
+  // A getter that reenters and then throws: the completed nested call stays
+  // committed, the failing outer call commits nothing.
+  const uploader3 = createInstanceBufferUploader(gl, {
+    capacityInstances: 64, strideBytes: 64, mergeGapBytes: 0, alignBytes: 1,
+  });
+  const src3 = new Uint8Array(200).fill(0x33);
+  let fired3 = false;
+  let startReads = 0;
+  const evilThrows = {};
+  Object.defineProperty(evilThrows, 'byteStart', {
+    get() {
+      startReads += 1;
+      if (startReads === 1) {
+        if (!fired3) {
+          fired3 = true;
+          uploader3.markDirtyRanges([[100, 104]], src3);
+        }
+        return 16;
+      }
+      throw new Error('getter boom');
+    },
+  });
+  Object.defineProperty(evilThrows, 'byteEnd', { get() { return 24; } });
+  assert.throws(() => uploader3.markDirtyRanges([[0, 8], evilThrows], src3), /getter boom/);
+  assert.equal(uploader3.pendingDirtyCount, 1, 'only the completed nested call committed');
+  assert.deepEqual(uploader3.getDirtyRanges(), [{ byteOffset: 100, byteLength: 4 }]);
+  assertBytesEqual(uploader3.staging.subarray(100, 104), src3.subarray(0, 4));
+  assert.equal(uploader3.staging[0], 0, 'failing outer call copied nothing');
+});
+
+test('M199-21: order explicit dirtyRanges growth preserves earlier ranges and merged scratch capacity', () => {
+  // Growing orderRangesFlat used to zero every pair appended so far: 512
+  // leading explicit ranges were lost and only the final range uploaded.
+  const gl = createMockGL();
+  const uploader = createInstanceBufferUploader(gl, { capacityInstances: 4, strideBytes: 16 });
+  uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4]));
+  const ranges = [];
+  for (let i = 0; i < 512; i += 1) ranges.push([0, 12]);
+  ranges.push([12, 16]);
+  const res = uploader.setOrderIndex(new Uint32Array([11, 22, 33, 99]), ranges);
+  assert.deepEqual(res, { calls: 1, bytesUploaded: 16 }, 'all explicit ranges merged and uploaded');
+  assert.deepEqual(gpuWords(uploader, 4), [11, 22, 33, 99]);
+  assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 4)), [11, 22, 33, 99], 'mirror matches GPU');
+
+  // A diff with 600 single-word ranges: more pairs than the initial 512-pair
+  // merged scratch, so the merge destination must grow before merging.
+  const gl2 = createMockGL();
+  const uploader2 = createInstanceBufferUploader(gl2, { capacityInstances: 4, strideBytes: 16 });
+  const base = new Uint32Array(1200).fill(5);
+  uploader2.setOrderIndex(base);
+  const next = base.slice();
+  for (let w = 0; w < 1200; w += 2) next[w] = 77;
+  const diff = uploader2.setOrderIndex(next);
+  assert.deepEqual(diff, { calls: 600, bytesUploaded: 2400 });
+  assert.deepEqual(gpuWords(uploader2, 1200), Array.from(next), 'all 600 changed words uploaded');
+  assert.deepEqual(Array.from(uploader2.orderIndices.subarray(0, 1200)), Array.from(next), 'mirror matches GPU');
+});
+
+test('M199-22: deep nested flush chain keeps each nesting level scratch isolated', () => {
+  const gl = createMockGL();
+  const uploader = createInstanceBufferUploader(gl, {
+    capacityInstances: 16, strideBytes: 64, mergeGapBytes: 0, alignBytes: 1,
+  });
+  uploader.writeBytes(0, Uint8Array.of(1, 2, 3, 4));
+  uploader.writeBytes(512, Uint8Array.of(5, 6, 7, 8));
+
+  const original = gl.bufferSubData;
+  const results = [];
+  const fired = new Set();
+  gl.bufferSubData = (...args) => {
+    const r = original(...args);
+    const offset = args[1];
+    if (offset === 0 && !fired.has('l1')) {
+      fired.add('l1');
+      uploader.writeBytes(128, Uint8Array.of(11, 12, 13, 14));
+      uploader.writeBytes(256, Uint8Array.of(21, 22, 23, 24));
+      results.push(uploader.flushUploads());
+    } else if (offset === 128 && !fired.has('l2')) {
+      fired.add('l2');
+      uploader.writeBytes(320, Uint8Array.of(31, 32, 33, 34));
+      uploader.writeBytes(448, Uint8Array.of(41, 42, 43, 44));
+      results.push(uploader.flushUploads());
+    } else if (offset === 320 && !fired.has('l3')) {
+      fired.add('l3');
+      uploader.writeBytes(640, Uint8Array.of(51, 52, 53, 54));
+      uploader.writeBytes(768, Uint8Array.of(61, 62, 63, 64));
+      results.push(uploader.flushUploads());
+    }
+    return r;
+  };
+  const outer = uploader.flushUploads();
+  gl.bufferSubData = original;
+
+  assert.deepEqual(results, [
+    { calls: 2, bytesUploaded: 8, fullUploads: 0 },
+    { calls: 2, bytesUploaded: 8, fullUploads: 0 },
+    { calls: 2, bytesUploaded: 8, fullUploads: 0 },
+  ], 'each nested flush uploads its own two ranges');
+  assert.deepEqual(outer, { calls: 2, bytesUploaded: 8, fullUploads: 0 });
+  assert.deepEqual(uploader.lastUploads, [
+    { byteOffset: 0, byteLength: 4 },
+    { byteOffset: 512, byteLength: 4 },
+  ]);
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(0, 4), Uint8Array.of(1, 2, 3, 4));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(128, 132), Uint8Array.of(11, 12, 13, 14));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(256, 260), Uint8Array.of(21, 22, 23, 24));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(320, 324), Uint8Array.of(31, 32, 33, 34));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(448, 452), Uint8Array.of(41, 42, 43, 44));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(512, 516), Uint8Array.of(5, 6, 7, 8));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(640, 644), Uint8Array.of(51, 52, 53, 54));
+  assertBytesEqual(uploader.buffer.gpuBytes.subarray(768, 772), Uint8Array.of(61, 62, 63, 64));
+  assert.equal(uploader.pendingDirtyCount, 0);
+});
+
+test('M199-23: reentrant setOrderIndex during explicit dirtyRanges normalization is rejected without dropping outer ranges', () => {
+  const gl = createMockGL();
+  const uploader = createInstanceBufferUploader(gl, { capacityInstances: 4, strideBytes: 16 });
+  uploader.setOrderIndex(new Uint32Array([1, 2, 3, 4, 5, 6, 7, 8]));
+
+  let fired = false;
+  let nestedError = null;
+  let nestedResult;
+  const evil = {};
+  Object.defineProperty(evil, 'byteStart', {
+    get() {
+      if (!fired) {
+        fired = true;
+        try {
+          nestedResult = uploader.setOrderIndex(new Uint32Array([9, 2, 3, 4, 5, 6, 7, 8]));
+        } catch (error) {
+          nestedError = error;
+        }
+      }
+      return 28;
+    },
+  });
+  Object.defineProperty(evil, 'byteEnd', { get() { return 32; } });
+
+  // Outer explicit dirty ranges: word 2 ([8,12)) and word 7 ([28,32)). The evil
+  // getter reenters setOrderIndex while the outer call is normalizing ranges;
+  // before the guard that nested call overwrote orderRangesFlat[0..1], so the
+  // outer [8,12) range was dropped and word 2 stayed at 3.
+  const outer = uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 6, 7, 77]), [[8, 12], evil]);
+
+  assert.ok(nestedError instanceof Error && /reentrant/.test(nestedError.message), 'nested normalization call is rejected honestly');
+  assert.equal(nestedResult, undefined);
+  assert.deepEqual(outer, { calls: 2, bytesUploaded: 8 }, 'outer keeps both explicit ranges');
+  assert.deepEqual(gpuWords(uploader, 8), [1, 2, 99, 4, 5, 6, 7, 77], 'both outer words uploaded, nested word 0 not applied');
+  assert.deepEqual(Array.from(uploader.orderIndices.subarray(0, 8)), [1, 2, 99, 4, 5, 6, 7, 77], 'mirror matches GPU');
+  // The guard clears after normalization: nested order updates during a later
+  // upload still work.
+  const original = gl.bufferSubData;
+  let nestedLater;
+  gl.bufferSubData = (...args) => {
+    const r = original(...args);
+    if (args[1] === 28) nestedLater = uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 6, 44, 77]));
+    return r;
+  };
+  uploader.setOrderIndex(new Uint32Array([1, 2, 99, 4, 5, 6, 7, 55]));
+  gl.bufferSubData = original;
+  assert.deepEqual(nestedLater, { calls: 1, bytesUploaded: 4 });
+  assert.deepEqual(gpuWords(uploader, 8), [1, 2, 99, 4, 5, 6, 44, 55]);
 });
