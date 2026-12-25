@@ -334,8 +334,14 @@ export function renderMarkdownReport(report) {
       failed.nativeAgain?.length ? `native-again: ${failed.nativeAgain.join(', ')}` : '',
       failed.bridge?.length ? `bridge-guard: ${failed.bridge.join(', ')}` : '',
     ].filter(Boolean);
+    const flowFailed = Object.entries(g.flowErrors || {}).filter(([, v]) => v).map(([k]) => k);
+    const missingArms = report.pageErrorSummary?.perGame?.find((p) => p.gameId === g.gameId)?.missingArms;
     if (failedParts.length) {
       lines.push(`- 失败步骤（ok=false）：${mdCell(failedParts.join('；'))}`);
+    } else if (g.error) {
+      lines.push(`- 失败步骤：无记录（游戏错误：${mdCell(g.error)}）。`);
+    } else if (flowFailed.length || (missingArms && missingArms.length)) {
+      lines.push(`- 崩溃占位：${[flowFailed.length ? `flowError: ${flowFailed.join(', ')}` : '', missingArms?.length ? `missingArms: ${missingArms.join(', ')}` : ''].filter(Boolean).join('；')}（无已执行步骤记录，不计 ok=true）。`);
     } else if (g.summaries?.native) {
       lines.push('- 失败步骤：无（全臂 ok=true）。');
     }

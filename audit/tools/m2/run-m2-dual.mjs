@@ -140,6 +140,31 @@ function shellQuote(p) {
   return "'" + String(p).replace(/'/g, "'\\''") + "'";
 }
 
+// Merge the per-arm files the remote worker persists incrementally
+// (<raw>.arms/<game>__<arm>.json, atomic tmp+rename) into the raw.json
+// shape { traces } when the worker was hard-killed before its single
+// end-of-run write. Ordering is the sweep order (games as declared x
+// native/native-again/bridge-guard) so a partial fetch compares
+// exactly like a completed one; environment.partial is still derived
+// downstream from completedArmCount < totalArms. Pure: inputs are
+// { filename, trace } pairs in any order, unreadable entries skipped.
+export function mergeArmFiles(entries, { games = M2_GAMES } = {}) {
+  const byKey = new Map();
+  for (const e of entries || []) {
+    const t = e && e.trace;
+    if (!t || !t.gameId || !t.arm) continue;
+    byKey.set(`${t.gameId}::${t.arm}`, t);
+  }
+  const traces = [];
+  for (const gameId of games) {
+    for (const arm of ['native', 'native-again', 'bridge-guard']) {
+      const t = byKey.get(`${gameId}::${arm}`);
+      if (t) traces.push(t);
+    }
+  }
+  return { traces };
+}
+
 export function buildRemotePayload({ games, sitesRemote, bundleScript, snapshotScriptFnSource, stepTimeoutMs, serverUrl = '' }) {
   return {
     games: games.map((id) => ({
@@ -235,8 +260,11 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
     // Local wait must exceed lock-wait (1800s) + remote run cap (1800s):
     // a shorter local cap kills ssh while the remote worker still holds
     // the lock, orphaning the run. Allow the full queue + run window.
-    // A remote timeout exit is tolerated when the worker already wrote
-    // a partial raw.json (incremental writes); the report marks it.
+    // A remote timeout/kill exit is tolerated by fetching whatever the
+    // worker persisted: the end-of-run raw.json when present, else the
+    // per-arm files under <raw>.arms/ merged by mergeArmFiles (the
+    // worker writes those incrementally, one atomic file per arm);
+    // the report marks it partial via completedArmCount < totalArms.
     let remoteExit = 0;
     try {
       execFileSync('ssh', ['-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', 'audit-tencent', remoteCmd], {
@@ -248,10 +276,39 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
     }
     onLog(`[m2-dual] browser lock window finished (local): ${new Date().toISOString()}`);
 
-    execFileSync('scp', ['-q', '-O', '-o', 'BatchMode=yes', `audit-tencent:${remoteTmpDir}/raw.json`, path.join(tmpRoot, 'raw.json')], {
-      stdio: ['ignore', 'inherit', 'inherit'], timeout: 120000,
-    });
-    const raw = JSON.parse(fs.readFileSync(path.join(tmpRoot, 'raw.json'), 'utf8'));
+    // Fetch the result: end-of-run raw.json when the worker finished,
+    // otherwise the incremental per-arm files (hard-kill partial).
+    // Fetch failure of BOTH must still not abort before cleanup.
+    let raw = null;
+    try {
+      execFileSync('scp', ['-q', '-O', '-o', 'BatchMode=yes', `audit-tencent:${remoteTmpDir}/raw.json`, path.join(tmpRoot, 'raw.json')], {
+        stdio: ['ignore', 'inherit', 'inherit'], timeout: 120000,
+      });
+      raw = JSON.parse(fs.readFileSync(path.join(tmpRoot, 'raw.json'), 'utf8'));
+    } catch (err) {
+      onLog(`[m2-dual] WARNING no raw.json (${String(err && err.message ? err.message : err).slice(0, 200)}); fetching per-arm files from .arms/`);
+      const armsLocal = path.join(tmpRoot, 'raw.arms');
+      try {
+        execFileSync('scp', ['-q', '-O', '-r', '-o', 'BatchMode=yes', `audit-tencent:${remoteTmpDir}/raw.json.arms`, armsLocal], {
+          stdio: ['ignore', 'inherit', 'inherit'], timeout: 120000,
+        });
+        const armEntries = [];
+        for (const name of fs.readdirSync(armsLocal).filter((n) => n.endsWith('.json'))) {
+          try {
+            armEntries.push({ filename: name, trace: JSON.parse(fs.readFileSync(path.join(armsLocal, name), 'utf8')) });
+          } catch { /* skip unreadable/half-written arm file */ }
+        }
+        raw = {
+          startedAt: orchestratorStartedAt.toISOString(),
+          finishedAt: new Date().toISOString(),
+          environment: { partial: true, fetchedFrom: '.arms per-arm files (worker hard-killed before raw.json)' },
+          ...mergeArmFiles(armEntries, { games }),
+        };
+        onLog(`[m2-dual] merged ${raw.traces.length} arm trace(s) from per-arm files`);
+      } catch (armsErr) {
+        throw new Error(`no raw.json and no per-arm files fetched: ${String(armsErr && armsErr.message ? armsErr.message : armsErr).slice(0, 300)}`);
+      }
+    }
 
     const report = buildDualRunReport({
       rawTraces: raw.traces,

@@ -24,6 +24,7 @@ import {
   compareGameTraces,
   summarizePageErrors,
   liveFieldNames,
+  renderMarkdownReport,
 } from '../../tools/m2/compare.mjs';
 
 // ---------------------------------------------------------------------------
@@ -247,6 +248,58 @@ function hudTraceFor(gameId, arm) {
   t.gameId = gameId;
   return t;
 }
+
+test('M281-R3 teeth: random-dice return-to-title targets the panel 返回 button, not a diff-card 出战 (P2-1)', () => {
+  // Verified against games/random-dice/src/ui/screens.ts buildDifficulty
+  // (L195-221) and site/dist/game.js (isomorphic): the difficulty
+  // panel's direct-child buttons are only the 返回 ghost button;
+  // 出战 lives inside .diff-card, 编辑卡组 inside .diff-current.
+  // The R2 `.screen:not(.hidden) button:last-of-type` matched the
+  // easy card's 出战 first (Playwright .first()) and entered a
+  // randomly-seeded live battle. Pin the exact replacement chain and
+  // forbid the broad-match shape from coming back.
+  const steps = GAME_STEPS['random-dice'];
+  const byName = new Map(steps.map((s) => [s.name, s]));
+  const ret = byName.get('return-to-title');
+  assert.equal(ret.action, 'click');
+  assert.equal(ret.selector, '.screen.difficulty .panel > button.ghost:last-child');
+  assert.equal(byName.get('menu-again').action, 'waitFor', 'must assert the menu is actually shown again');
+  assert.equal(byName.get('menu-again').expect, '.screen.menu');
+  for (const s of steps) {
+    if (s.selector) assert.ok(!s.selector.includes(':last-of-type'), `${s.name} must not use :last-of-type wide match: ${s.selector}`);
+  }
+});
+
+test('M281-R3 teeth: unionLiveProbeFields throws on unknown gameId like its sibling getters', () => {
+  assert.throws(() => unionLiveProbeFields(['no-such-game']), /Unsupported M2 game/);
+  assert.throws(() => getGameLiveFields('no-such-game'), /Unsupported M2 game/);
+  assert.deepEqual(unionLiveProbeFields([]), {});
+});
+
+test('M281-R3 teeth: crashed placeholder renders missing/flowError, never 全臂 ok=true (non-blocking)', () => {
+  const crashedBridge = {
+    gameId: 'boxhead', arm: 'bridge-guard',
+    steps: [], pageErrors: [], consoleErrors: [],
+    flowError: 'context crashed mid-arm',
+    bridgeStats: null, installStatus: 'missing-stats', installError: null, bridgeArmOk: false,
+    completedArm: false, expectedSteps: 20,
+  };
+  const report = buildDualRunReport({
+    rawTraces: [
+      hudTrace('native', '0:01', '1'),
+      hudTrace('native-again', '0:01', '1'),
+      crashedBridge,
+    ],
+    games: ['boxhead'],
+    environment: { fake: true },
+  });
+  const md = renderMarkdownReport(report);
+  const section = md.slice(md.indexOf('## boxhead'));
+  assert.ok(section.includes('崩溃占位'), `section must disclose the placeholder:\n${section.slice(0, 600)}`);
+  assert.ok(section.includes('missingArms: bridge-guard'), 'section must name the missing arm');
+  assert.ok(!section.includes('失败步骤：无（全臂 ok=true）'), 'placeholder must not render as all-ok');
+  assert.ok(!section.includes('全部步骤快照与 native 一致'), 'placeholder must not claim snapshot agreement');
+});
 
 test('M281 teeth: missing traces never sweep clean', () => {
   const report = buildDualRunReport({

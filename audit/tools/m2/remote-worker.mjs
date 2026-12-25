@@ -261,8 +261,9 @@ async function main() {
     // rewriting the full growing raw.json after every arm (~79MB
     // final file, O(n^2) I/O on the shared host). raw.json itself is
     // written once at the end; a hard kill mid-sweep leaves the
-    // per-arm files plus no raw.json, which the orchestrator already
-    // treats as a failed fetch (same as today's partial-write loss).
+    // per-arm files plus no raw.json, which the orchestrator fetches
+    // and merges into { traces } (mergeArmFiles), marking the run
+    // partial from completedArmCount < totalArms (M281-R3 P2-2).
     const armsDir = `${outPath}.arms`;
     const writeArmFile = (trace) => {
       fs.mkdirSync(armsDir, { recursive: true });

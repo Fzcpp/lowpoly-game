@@ -93,10 +93,14 @@ export const GAME_LIVE_FIELDS = Object.freeze({
 });
 
 // Union of per-game live fields across a game set (report caliber).
+// Keyed strictly through getGameLiveFields: an unknown game id throws,
+// exactly like getGameSteps/getGameProbes — silently treating an
+// unknown game as "no live fields" would let a typo'd swept set
+// shrink the declared caliber without any signal (M281-R3).
 export function unionLiveProbeFields(gameIds) {
   const out = {};
   for (const id of gameIds || []) {
-    const map = GAME_LIVE_FIELDS[id] || {};
+    const map = getGameLiveFields(id);
     for (const [probe, fields] of Object.entries(map)) {
       out[probe] = [...new Set([...(out[probe] || []), ...fields])];
     }
@@ -246,7 +250,14 @@ export const RANDOM_DICE_STEPS = Object.freeze([
   step('open-help', 'click', { selector: '.screen:not(.hidden) button:nth-of-type(4)', force: true }),
   step('close-help', 'click', { selector: '.panel button:last-child', force: true }),
   step('open-difficulty', 'click', { selector: '.screen:not(.hidden) .primary.big', force: true }),
-  step('return-to-title', 'click', { selector: '.screen:not(.hidden) button:last-of-type', force: true }),
+  // Difficulty screen (screens.ts buildDifficulty): the panel's only
+  // direct-child button is the 返回 ghost button (btn ghost); the
+  // 出战 buttons live inside .diff-card, and 编辑卡组 inside
+  // .diff-current. The R2 `.screen:not(.hidden) button:last-of-type`
+  // selector matched the easy card's 出战 first (document order) and
+  // entered a randomly-seeded live battle instead (M281-R3 P2-1).
+  step('return-to-title', 'click', { selector: '.screen.difficulty .panel > button.ghost:last-child', force: true }),
+  step('menu-again', 'waitFor', { expect: '.screen.menu' }),
 ].map((s) => Object.freeze(s)));
 
 export const GAME_STEPS = Object.freeze({
