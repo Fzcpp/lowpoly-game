@@ -163,7 +163,9 @@ test('reports annotate static-scan evidence boundary, coverage, and excluded fil
     assert.deepEqual(report.wxEvidenceTiers, []);
     assert.match(report.evidenceBoundary, /static source scan only/i);
     assert.match(report.evidenceBoundary, /not.*package/i);
+    assert.match(report.evidenceBoundary, /error-severity/i);
     assert.match(report.evidenceBoundary, /L1/i);
+    assert.match(report.evidenceBoundary, /L2/i);
     assert.match(report.evidenceBoundary, /L3/i);
     assert.match(report.evidenceBoundary, /L4/i);
     assert.deepEqual(report.excludedFiles, ['excluded.mjs']);
@@ -321,5 +323,235 @@ test('default directory scan covers .cjs alongside .js/.mjs and ignores unrelate
     assert.equal(report.violations[0].rule, 'no-eval');
     assert.equal(report.violations[0].file, 'a.cjs');
     assert.equal(report.pass, false);
+  });
+});
+
+
+function normalizeRulePositions(violations, lineShift) {
+  return violations
+    .map((v) => `${v.rule}@${v.line + lineShift}:${v.col}`)
+    .sort();
+}
+
+test('tokenizer fallback keeps AST parity for ASI blocks, case/ternary colons, declarations, parameters, and methods (M220 r2)', () => {
+  const shapes = [
+    `function h() { }\n${E}(payload)\n{ }`,
+    `foo();\n${E}(payload)\n{ }`,
+    `function h() { }\n${FN}('x')\n{ }`,
+    `foo();\n${FN}('x')\n{ }`,
+    `function h() { }\n${TD}()\n{ }`,
+    `foo();\n${TD}()\n{ }`,
+    `function h() { }\n${TE}()\n{ }`,
+    `foo();\n${TE}()\n{ }`,
+    `switch (x) { case ${E}: break; }`,
+    `switch (x) { case ${TD}: break; }`,
+    `const t = cond ? ${E} : 1;`,
+    `const t = cond ? ${TE} : 1;`,
+    `function f(${E}){ return ${E}; }`,
+    `var ${E};`,
+    `let ${E} = 1;`,
+    `const ${E} = 1;`,
+    `function ${E}(){}`,
+    `function ${FN}(){}`,
+    `class ${E} {}`,
+    `var ${FN};`,
+    `const ${FN} = 1;`,
+    `try {} catch (${E}) {}`,
+    `try {} catch (${TD}) {}`,
+    `function f(${TD}) { return new ${TD}(); }`,
+    `function f(${FN}) { return ${FN}; }`,
+    `const f = (${E}) => ${E}(x);`,
+    `const f = async (${E}) => ${E};`,
+    `function g(x = ${E}) {}`,
+    `function g(x = ${TD}) {}`,
+    `function* gen(${E}) { yield ${E}; }`,
+    `async function f(${E}) { return ${E}; }`,
+    `class C { m(${E}) { return ${E}; } }`,
+    `const a = [1, 2].map(function (${E}) { return ${E}; });`,
+    `class C { *${E}(){} }`,
+    `const o = { *${E}(){} };`,
+    `class C { static ${E}() {} }`,
+    `class C { async ${E}() {} }`,
+    `class C { async *${E}() {} }`,
+    `class C { set ${E}(v) {} }`,
+    `class C { ${E} = 1; }`,
+    `class C { static ${E} = 1; }`,
+    `class C { static ${TD}() {} }`,
+    `class C { *${TD}(){} }`,
+    `class C { [${E}]() {} }`,
+    `const o = { ${E}() {} };`,
+    `const o = { async ${E}() {} };`,
+    `const o = { get ${E}() { return 1; } };`,
+    `const o = { set ${E}(v) {} };`,
+    `const o = { ${TE}() {} };`,
+    `const o = { a: 1, ${E}() {} };`,
+    `const o = { ${E}: 1 };`,
+    `const o = { ${TD}: 1 };`,
+    `const o = { ${E} };`,
+    `const t = cond ? a : { ${E}() {} };`,
+    `obj.${E}(x);`,
+    `${E}: for(;;) break ${E};`,
+    `if (${E}(x)) { }`,
+    `foo(${E})\n{}`,
+    `const f = x => ${E};`,
+    `const f = x => ${E}(x);`,
+    `for (const ${E} of xs) {}`,
+    `function f({ ${E}: x }) {}`,
+    `function f({ ${E} }) {}`,
+  ];
+
+  for (const code of shapes) {
+    const astViolations = scanSourceText(code, 'valid.mjs');
+    const detailed = scanSourceDetailed(brokenFragment(code), 'broken.js');
+    assert.equal(detailed.meta.parseFallback, true, `shape must exercise tokenizer fallback: ${JSON.stringify(code)}`);
+    assert.deepEqual(
+      normalizeRulePositions(detailed.violations, -1),
+      normalizeRulePositions(astViolations, 0),
+      `fallback must match AST mode for ${JSON.stringify(code)}`,
+    );
+    for (const v of detailed.violations) {
+      assert.equal(v.severity, 'error', `every parity hit must stay error-severity: ${JSON.stringify(v)}`);
+    }
+  }
+
+  const direct = `const s = 'unclosed\nfunction h() { }\n${E}(payload)\n{ }\n`;
+  const directDetailed = scanSourceDetailed(direct, 'broken.js');
+  assert.equal(directDetailed.meta.parseFallback, true);
+  assert.deepEqual(
+    directDetailed.violations.map((v) => `${v.line}:${v.col}:${v.rule}:${v.severity}`),
+    ['3:1:no-eval:error'],
+    'an unclosed string followed by an ASI call and a block must still report the call',
+  );
+
+  const lastLineCase = `const s = 'unclosed\nswitch (x) { case ${E}: break; }\n`;
+  const lastLineDetailed = scanSourceDetailed(lastLineCase, 'broken.js');
+  assert.deepEqual(
+    lastLineDetailed.violations.map((v) => `${v.line}:${v.col}:${v.rule}`),
+    [`2:${lastLineCase.split('\n')[1].indexOf(E) + 1}:no-eval`],
+    'case label identifier inside switch must still be reported in fallback',
+  );
+
+  const ternaryCase = `const s = 'unclosed\nconst t = cond ? ${FN} : 1;\n`;
+  const ternaryDetailed = scanSourceDetailed(ternaryCase, 'broken.js');
+  assert.deepEqual(
+    ternaryDetailed.violations.map((v) => `${v.line}:${v.col}:${v.rule}`),
+    [`2:${ternaryCase.split('\n')[1].indexOf(FN) + 1}:no-new-function`],
+    'ternary consequent identifier must still be reported in fallback',
+  );
+});
+
+test('evidenceBoundary states error-severity PASS semantics and lists all four evidence tiers (M220 r2)', () => {
+  withTempDir((dir) => {
+    writeFile(dir, 'warn.mjs', 'WebAssembly.compileStreaming(fetch(u));\n');
+    const warnReport = checkWxSources({ inputs: [dir], cwd: dir });
+    assert.equal(warnReport.pass, true, 'warn-severity match still PASSes under default policies');
+    assert.equal(warnReport.errorCount, 0);
+    assert.equal(warnReport.warnCount, 1);
+    assert.equal(warnReport.summaryByRule['no-wasm-streaming'], 1);
+    assert.match(warnReport.evidenceBoundary, /PASS means no error-severity configured source patterns matched/i);
+    assert.match(warnReport.evidenceBoundary, /warn-severity matches and --warn-only downgrades do not block PASS/i);
+    assert.match(warnReport.evidenceBoundary, /L1 browser-mock/i);
+    assert.match(warnReport.evidenceBoundary, /L2 H5 plugin preview/i);
+    assert.match(warnReport.evidenceBoundary, /L3 WeChat devtools simulator/i);
+    assert.match(warnReport.evidenceBoundary, /L4 real-device acceptance/i);
+
+    writeFile(dir, 'bad.mjs', `${E}('x');\n`);
+    const warnOnlyReport = checkWxSources({ inputs: [dir], cwd: dir, ruleSeverities: { 'no-eval': 'warn' } });
+    assert.equal(warnOnlyReport.pass, true, 'downgrading an error rule to warn yields PASS with matched patterns');
+    assert.equal(warnOnlyReport.warnCount, 2);
+    assert.equal(warnOnlyReport.errorCount, 0);
+
+    const outFile = path.join(dir, 'warn-only-report.json');
+    const cli = runCliProcess([dir, '--warn-only', '--out', outFile], dir);
+    assert.equal(cli.status, 0, `${cli.stdout}\n${cli.stderr}`);
+    assert.match(cli.stdout, /evidence boundary: static source scan only; PASS means no error-severity configured pattern matched/i);
+    assert.match(cli.stdout, /L2 H5 plugin preview/i);
+    assert.match(cli.stdout, /L4 real-device evidence/i);
+    const saved = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+    assert.equal(saved.pass, true);
+    assert.equal(saved.errorCount, 0);
+    assert.match(saved.evidenceBoundary, /error-severity/i);
+  });
+});
+
+test('empty scans report parseCoverage "none" instead of "full-ast" (M220 r2)', () => {
+  withTempDir((dir) => {
+    const emptyReport = checkWxSources({ inputs: [dir], cwd: dir });
+    assert.equal(emptyReport.filesScanned, 0);
+    assert.equal(emptyReport.filesAstParsed, 0);
+    assert.equal(emptyReport.scannedNothing, true);
+    assert.equal(emptyReport.pass, false);
+    assert.equal(emptyReport.parseCoverage, 'none');
+
+    writeFile(dir, 'note.txt', 'not a scanned extension\n');
+    const txtOnly = checkWxSources({ inputs: [dir], cwd: dir });
+    assert.equal(txtOnly.filesScanned, 0);
+    assert.equal(txtOnly.scannedNothing, true);
+    assert.equal(txtOnly.parseFallbackCount, 0);
+    assert.equal(txtOnly.parseCoverage, 'none');
+  });
+});
+
+test('--out guard canonicalizes symlinked ancestors and rejects hardlink aliases to scanned sources (M220 r2)', () => {
+  const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+  withTempDir((dir) => {
+    const srcDir = path.join(dir, 'src');
+    const appFile = writeFile(srcDir, 'app.js', 'export const ok = 1;\n');
+    const linkPath = path.join(dir, 'scanlink');
+    fs.symlinkSync(srcDir, linkPath, dirLinkType);
+
+    for (const name of ['generated.js', 'generated.mjs', 'generated.cjs']) {
+      const viaLink = runCliProcess([srcDir, '--out', path.join(linkPath, name)], dir);
+      assert.equal(viaLink.status, 2, `${name} via symlinked ancestor: ${viaLink.stdout}\n${viaLink.stderr}`);
+      assert.match(viaLink.stderr, /scanned input directory/i);
+      assert.equal(fs.existsSync(path.join(srcDir, name)), false, `--out via symlinked ancestor must not create ${name} inside the scanned tree`);
+    }
+
+    const linkAsInput = runCliProcess([linkPath, '--out', path.join(srcDir, 'generated.js')], dir);
+    assert.equal(linkAsInput.status, 2, `${linkAsInput.stdout}\n${linkAsInput.stderr}`);
+    assert.match(linkAsInput.stderr, /scanned input directory/i);
+    assert.equal(fs.existsSync(path.join(srcDir, 'generated.js')), false);
+
+    const viaLinkReport = path.join(linkPath, 'reports', 'result.json');
+    const allowedReport = runCliProcess([srcDir, '--out', viaLinkReport], dir);
+    assert.equal(allowedReport.status, 0, `${allowedReport.stdout}\n${allowedReport.stderr}`);
+    assert.equal(fs.existsSync(path.join(srcDir, 'reports', 'result.json')), true, 'non-scanned report extension through a symlinked ancestor stays allowed');
+
+    const hardlink = path.join(dir, 'report.json');
+    let hardlinkReady = true;
+    try {
+      fs.linkSync(appFile, hardlink);
+    } catch (err) {
+      hardlinkReady = false;
+      assert.ok(['EPERM', 'EACCES', 'ENOSYS', 'ENOTSUP', 'EXDEV', 'EINVAL'].includes(err.code), `unexpected linkSync error: ${err.code}`);
+    }
+    if (hardlinkReady) {
+      const forcedHardlink = runCliProcess([srcDir, '--out', hardlink, '--force'], dir);
+      assert.equal(forcedHardlink.status, 2, `${forcedHardlink.stdout}\n${forcedHardlink.stderr}`);
+      assert.match(forcedHardlink.stderr, /input source file/i);
+      assert.equal(fs.readFileSync(appFile, 'utf8'), 'export const ok = 1;\n', '--force must never overwrite an input source through a hardlink alias');
+
+      const hardlinkExplicit = path.join(dir, 'report-explicit.json');
+      fs.linkSync(appFile, hardlinkExplicit);
+      const forcedExplicit = runCliProcess([appFile, '--out', hardlinkExplicit, '--force'], dir);
+      assert.equal(forcedExplicit.status, 2, `${forcedExplicit.stdout}\n${forcedExplicit.stderr}`);
+      assert.match(forcedExplicit.stderr, /input source file/i);
+      assert.equal(fs.readFileSync(appFile, 'utf8'), 'export const ok = 1;\n');
+    }
+
+    const danglingLink = path.join(dir, 'outlink.json');
+    let fileSymlinkReady = true;
+    try {
+      fs.symlinkSync(path.join(srcDir, 'generated.js'), danglingLink, 'file');
+    } catch (err) {
+      fileSymlinkReady = false;
+      assert.ok(['EPERM', 'EACCES', 'ENOSYS', 'EINVAL'].includes(err.code), `unexpected symlink error: ${err.code}`);
+    }
+    if (fileSymlinkReady) {
+      assert.equal(fs.lstatSync(danglingLink).isSymbolicLink(), true);
+      const dangling = runCliProcess([srcDir, '--out', danglingLink], dir);
+      assert.equal(dangling.status, 2, `${dangling.stdout}\n${dangling.stderr}`);
+      assert.equal(fs.existsSync(path.join(srcDir, 'generated.js')), false, 'dangling --out symlink targeting a scanned extension inside the tree must be refused');
+    }
   });
 });

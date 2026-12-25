@@ -10,7 +10,7 @@ export const EXIT_VIOLATIONS = 1;
 export const EXIT_USAGE_ERROR = 2;
 
 export const REPORT_SCHEMA_VERSION = 'wx-ir-audit-report/1';
-export const EVIDENCE_BOUNDARY = 'Static source scan only: PASS means no configured source patterns matched the scanned files. It is not a wx package build gate, not L1 browser-mock evidence, not L3 WeChat devtools simulator evidence, and not L4 real-device acceptance (docs/07-WEIXIN-PLATFORM-CONSTRAINTS.md §8.2).';
+export const EVIDENCE_BOUNDARY = 'Static source scan only: PASS means no error-severity configured source patterns matched the scanned files (warn-severity matches and --warn-only downgrades do not block PASS). It is not a wx package build gate, not L1 browser-mock evidence, not L2 H5 plugin preview evidence, not L3 WeChat devtools simulator evidence, and not L4 real-device acceptance (docs/07-WEIXIN-PLATFORM-CONSTRAINTS.md §8.2).';
 
 const DEFAULT_EXTENSIONS = Object.freeze(['.js', '.mjs', '.cjs']);
 
@@ -369,6 +369,28 @@ function computeLineOffsets(source) {
   return offsets;
 }
 
+function makeLineLookup(source) {
+  const lineOffsets = computeLineOffsets(source);
+  return (offset) => {
+    let lo = 0;
+    let hi = lineOffsets.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineOffsets[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+}
+
+function annotateTokenLines(tokens, source) {
+  const lineOf = makeLineLookup(source);
+  for (const tok of tokens) {
+    tok._line = lineOf(tok.start);
+    tok._endLine = lineOf(Math.max(tok.start, tok.end - 1));
+  }
+}
+
 function makeSnippetBuilder(source, lineOffsets) {
   const lineCache = new Map();
   return (line) => {
@@ -547,24 +569,229 @@ function isKeywordToken(t, keyword) {
   return Boolean(t && t.type && t.type.keyword === keyword);
 }
 
-function isMethodOrPropertyKeyToken(tokens, i) {
+const OBJECT_LITERAL_PRECEDER_TYPES = new Set([
+  tt.eq, tt.assign, tt.comma, tt.parenL, tt.bracketL, tt.question, tt.ellipsis,
+  tt.plusMin, tt.star, tt.slash, tt.modulo, tt.starstar, tt.logicalOR, tt.logicalAND,
+  tt.coalesce, tt.bitwiseOR, tt.bitwiseXOR, tt.bitwiseAND, tt.equality, tt.relational,
+  tt.bitShift, tt.prefix,
+]);
+const OBJECT_LITERAL_PRECEDER_KEYWORDS = new Set([
+  'return', 'throw', 'typeof', 'void', 'delete', 'new', 'in', 'instanceof', 'case', 'default',
+]);
+const CLASS_HEADER_TERMINATOR_KEYWORDS = new Set([
+  'var', 'const', 'function', 'return', 'if', 'while', 'for', 'switch', 'try', 'throw', 'do',
+  'with', 'break', 'continue', 'export', 'import', 'debugger',
+]);
+const MEMBER_MODIFIER_NAMES = new Set([
+  'static', 'async', 'get', 'set', 'public', 'private', 'protected', 'readonly', 'abstract',
+  'override', 'declare', 'accessor',
+]);
+
+function tokenKeyword(t) {
+  return t && t.type ? t.type.keyword : undefined;
+}
+
+function findEnclosingParenOpen(tokens, i) {
+  let depth = 0;
+  for (let j = i - 1; j >= 0; j -= 1) {
+    const t = tokens[j];
+    if (t.type === tt.parenR) depth += 1;
+    else if (t.type === tt.parenL) {
+      if (depth === 0) return j;
+      depth -= 1;
+    }
+  }
+  return -1;
+}
+
+function isTernaryColon(tokens, colonIdx, contextAt) {
+  if (contextAt[colonIdx] === 'object' || contextAt[colonIdx] === 'template') return true;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  for (let j = colonIdx - 1; j >= 0; j -= 1) {
+    const t = tokens[j];
+    const ty = t.type;
+    if (ty === tt.parenR) paren += 1;
+    else if (ty === tt.parenL) {
+      if (paren === 0) return false;
+      paren -= 1;
+    } else if (ty === tt.bracketR) bracket += 1;
+    else if (ty === tt.bracketL) {
+      if (bracket === 0) return false;
+      bracket -= 1;
+    } else if (ty === tt.braceR) brace += 1;
+    else if (ty === tt.braceL) {
+      if (brace === 0) return false;
+      brace -= 1;
+    } else if (paren === 0 && bracket === 0 && brace === 0) {
+      if (ty === tt.question) return true;
+      if (ty === tt.colon || ty === tt.semi || ty === tt.comma) return false;
+      const kw = tokenKeyword(t);
+      if (kw === 'case' || kw === 'default' || kw === 'return' || kw === 'throw') return false;
+    }
+  }
+  return false;
+}
+
+function classifyBraceContext(tokens, i, contextAt) {
+  const prev = i > 0 ? tokens[i - 1] : null;
+  if (!prev) return 'block';
+  const type = prev.type;
+  if (type === tt.colon) return isTernaryColon(tokens, i - 1, contextAt) ? 'object' : 'block';
+  if (type === tt.dollarBraceL) return 'object';
+  if (OBJECT_LITERAL_PRECEDER_TYPES.has(type)) return 'object';
+  const kw = tokenKeyword(prev);
+  if (kw) return OBJECT_LITERAL_PRECEDER_KEYWORDS.has(kw) ? 'object' : 'block';
+  if (type === tt.name && (prev.value === 'yield' || prev.value === 'await' || prev.value === 'of')) return 'object';
+  return 'block';
+}
+
+function computeTokenBraceContexts(tokens) {
+  const contextAt = new Array(tokens.length).fill(null);
+  const stack = [];
+  const pendingClasses = [];
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    contextAt[i] = stack.length > 0 ? stack[stack.length - 1] : null;
+    const type = t.type;
+    if (type === tt.parenL) { parenDepth += 1; continue; }
+    if (type === tt.parenR) { parenDepth = Math.max(0, parenDepth - 1); continue; }
+    if (type === tt.bracketL) { bracketDepth += 1; continue; }
+    if (type === tt.bracketR) { bracketDepth = Math.max(0, bracketDepth - 1); continue; }
+    if (type === tt.dollarBraceL) { stack.push('template'); continue; }
+    if (type === tt.braceR) {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    if (tokenKeyword(t) === 'class') {
+      const prev = i > 0 ? tokens[i - 1] : null;
+      const next = i + 1 < tokens.length ? tokens[i + 1] : null;
+      const nextIsMemberKey = next && (next.type === tt.colon || next.type === tt.braceR || next.type === tt.comma || next.type === tt.semi);
+      if (!isDotToken(prev) && !nextIsMemberKey) pendingClasses.push({ parenDepth, bracketDepth });
+      continue;
+    }
+    if (type === tt.braceL) {
+      const top = pendingClasses.length > 0 ? pendingClasses[pendingClasses.length - 1] : null;
+      if (top && top.parenDepth === parenDepth && top.bracketDepth === bracketDepth) {
+        pendingClasses.pop();
+        stack.push('class');
+      } else {
+        stack.push(classifyBraceContext(tokens, i, contextAt));
+      }
+      continue;
+    }
+    if (pendingClasses.length > 0 && (type === tt.semi || type === tt.eq || CLASS_HEADER_TERMINATOR_KEYWORDS.has(tokenKeyword(t)))) {
+      for (let k = pendingClasses.length - 1; k >= 0; k -= 1) {
+        if (pendingClasses[k].parenDepth === parenDepth && pendingClasses[k].bracketDepth === bracketDepth) pendingClasses.splice(k, 1);
+      }
+    }
+  }
+  return contextAt;
+}
+
+function memberStartIndex(tokens, idx) {
+  let start = idx;
+  while (start > 0) {
+    const p = tokens[start - 1];
+    if (p.type === tt.star) { start -= 1; continue; }
+    if (p.type === tt.name && MEMBER_MODIFIER_NAMES.has(String(p.value))) { start -= 1; continue; }
+    break;
+  }
+  return start;
+}
+
+function isMemberBoundary(before, firstTok, ctx) {
+  if (!before) return false;
+  if (before.type === tt.braceL) return true;
+  if (before.type === tt.comma) return ctx === 'object';
+  if (before.type === tt.semi || before.type === tt.braceR) return ctx === 'class';
+  if (ctx === 'class' && before._endLine !== undefined && firstTok && firstTok._line !== undefined && before._endLine < firstTok._line) return true;
+  return false;
+}
+
+function isStatementStartBefore(tokens, i) {
+  const prev = i > 0 ? tokens[i - 1] : null;
+  if (!prev) return true;
+  if (prev.type === tt.braceL || prev.type === tt.braceR || prev.type === tt.semi || prev.type === tt.colon) return true;
+  const t = tokens[i];
+  if (prev._endLine !== undefined && t._line !== undefined && prev._endLine < t._line) return true;
+  return false;
+}
+
+function isDeclarationKeywordToken(t) {
+  if (!t) return false;
+  const kw = tokenKeyword(t);
+  if (kw === 'var' || kw === 'const') return true;
+  return t.type === tt.name && String(t.value) === 'let';
+}
+
+function isParamListParen(tokens, openIdx, contextAt) {
+  const closeIdx = matchParenClose(tokens, openIdx);
+  if (closeIdx === -1) return false;
+  const after = tokens[closeIdx + 1];
+  if (!after) return false;
+  if (after.type === tt.arrow) return true;
+  const before = openIdx > 0 ? tokens[openIdx - 1] : null;
+  if (isKeywordToken(before, 'catch')) return true;
+  if (after.type !== tt.braceL) return false;
+  if (isKeywordToken(before, 'function')) return true;
+  if (before && before.type === tt.star && openIdx >= 2 && isKeywordToken(tokens[openIdx - 2], 'function')) return true;
+  if (before && before.type === tt.name) {
+    const nameIdx = openIdx - 1;
+    const nameBefore = nameIdx > 0 ? tokens[nameIdx - 1] : null;
+    if (isKeywordToken(nameBefore, 'function')) return true;
+    if (nameBefore && nameBefore.type === tt.star && nameIdx >= 2 && isKeywordToken(tokens[nameIdx - 2], 'function')) return true;
+    const ctx = contextAt[nameIdx];
+    if (ctx === 'class' || ctx === 'object') {
+      const start = memberStartIndex(tokens, nameIdx);
+      const boundaryBefore = start > 0 ? tokens[start - 1] : null;
+      if (isMemberBoundary(boundaryBefore, tokens[start], ctx)) return true;
+    }
+  }
+  return false;
+}
+
+function isParameterBindingToken(tokens, i, contextAt) {
+  const prev = i > 0 ? tokens[i - 1] : null;
+  const next = i + 1 < tokens.length ? tokens[i + 1] : null;
+  if (next && next.type === tt.arrow) return true;
+  if (!prev) return false;
+  const prevType = prev.type;
+  if (prevType !== tt.parenL && prevType !== tt.comma && prevType !== tt.ellipsis && prevType !== tt.bracketL) return false;
+  const openIdx = findEnclosingParenOpen(tokens, i);
+  if (openIdx === -1) return false;
+  return isParamListParen(tokens, openIdx, contextAt);
+}
+
+function isMethodOrPropertyKeyToken(tokens, i, contextAt) {
   const N = tokens.length;
   const prev = i > 0 ? tokens[i - 1] : null;
   const next = i + 1 < N ? tokens[i + 1] : null;
-  if (next && next.type === tt.colon) return true;
+  const ctx = contextAt[i];
+
+  if (next && next.type === tt.colon) {
+    if (isKeywordToken(prev, 'case') || (prev && prev.type === tt.question)) return false;
+    if (ctx === 'object' || ctx === 'class') return true;
+    return isStatementStartBefore(tokens, i);
+  }
   if (isKeywordToken(prev, 'function') || isKeywordToken(prev, 'class')) return true;
   if (isKeywordToken(prev, 'break') || isKeywordToken(prev, 'continue')) return true;
-  if ((isKeywordToken(prev, 'var') || isKeywordToken(prev, 'const') || isKeywordToken(prev, 'let')) && next && next.type === tt.eq) return true;
-  if (prev && prev.type === tt.name && (String(prev.value) === 'let' || String(prev.value) === 'var' || String(prev.value) === 'const') && next && next.type === tt.eq) return true;
-  if (next && next.type === tt.parenL) {
-    const closeIdx = matchParenClose(tokens, i + 1);
-    const afterClose = closeIdx !== -1 ? tokens[closeIdx + 1] : null;
-    if (afterClose && afterClose.type === tt.braceL) {
-      if (prev && (prev.type === tt.braceL || prev.type === tt.braceR || prev.type === tt.comma || prev.type === tt.semi)) return true;
-      if (prev && prev.type === tt.name && (String(prev.value) === 'async' || String(prev.value) === 'get' || String(prev.value) === 'set' || String(prev.value) === 'static')) {
-        const beforePrev = i > 1 ? tokens[i - 2] : null;
-        if (beforePrev && (beforePrev.type === tt.braceL || beforePrev.type === tt.braceR || beforePrev.type === tt.comma || beforePrev.type === tt.semi)) return true;
+  if (prev && prev.type === tt.star && i >= 2 && isKeywordToken(tokens[i - 2], 'function')) return true;
+  if (isDeclarationKeywordToken(prev)) return true;
+
+  if (ctx === 'class' || ctx === 'object') {
+    const start = memberStartIndex(tokens, i);
+    const before = start > 0 ? tokens[start - 1] : null;
+    if (isMemberBoundary(before, tokens[start], ctx)) {
+      if (next && next.type === tt.parenL) {
+        const closeIdx = matchParenClose(tokens, i + 1);
+        const afterClose = closeIdx !== -1 ? tokens[closeIdx + 1] : null;
+        if (afterClose && afterClose.type === tt.braceL) return true;
       }
+      if (ctx === 'class' && (!next || next.type === tt.eq || next.type === tt.semi || next.type === tt.braceR)) return true;
     }
   }
   return false;
@@ -598,9 +825,11 @@ function isCallStartAt(tokens, idx) {
   return isDotToken(t) && Boolean(tokens[idx + 1] && tokens[idx + 1].type === tt.parenL);
 }
 
-function walkTokens(tokens, policies, collector) {
+function walkTokens(tokens, policies, collector, source) {
   const N = tokens.length;
   const consumed = new Set();
+  annotateTokenLines(tokens, source);
+  const contextAt = computeTokenBraceContexts(tokens);
   for (let i = 0; i < N; i += 1) {
     if (consumed.has(i)) continue;
     const t = tokens[i];
@@ -647,7 +876,7 @@ function walkTokens(tokens, policies, collector) {
       }
 
       if (name === 'eval') {
-        if (afterDot || isMethodOrPropertyKeyToken(tokens, i)) continue;
+        if (afterDot || isMethodOrPropertyKeyToken(tokens, i, contextAt) || isParameterBindingToken(tokens, i, contextAt)) continue;
         collector.pushAtOffset('no-eval', t.start);
         continue;
       }
@@ -659,19 +888,19 @@ function walkTokens(tokens, policies, collector) {
           collector.pushAtOffset('no-new-function', prev.start);
           continue;
         }
-        if (isMethodOrPropertyKeyToken(tokens, i)) continue;
+        if (isMethodOrPropertyKeyToken(tokens, i, contextAt) || isParameterBindingToken(tokens, i, contextAt)) continue;
         collector.pushAtOffset('no-new-function', t.start);
         continue;
       }
 
       if (name === TD_NAME || name === TE_NAME) {
-        if (afterDot || isMethodOrPropertyKeyToken(tokens, i)) continue;
+        if (afterDot || isMethodOrPropertyKeyToken(tokens, i, contextAt) || isParameterBindingToken(tokens, i, contextAt)) continue;
         collector.pushAtOffset(name === TD_NAME ? 'no-text-decoder' : 'no-text-encoder', t.start);
         continue;
       }
 
       if (INFLATE_NAME_SET.has(name)) {
-        if (afterDot || isMethodOrPropertyKeyToken(tokens, i)) continue;
+        if (afterDot || isMethodOrPropertyKeyToken(tokens, i, contextAt) || isParameterBindingToken(tokens, i, contextAt)) continue;
         collector.pushAtOffset('no-runtime-inflate', t.start);
         continue;
       }
@@ -712,7 +941,7 @@ function analyzeSource(sourceText, fileName, policies) {
   } catch (tokErr) {
     stream = { tokens: [], comments: [], errors: [{ message: tokErr && tokErr.message ? tokErr.message : String(tokErr) }] };
   }
-  walkTokens(stream.tokens, policies, collector);
+  walkTokens(stream.tokens, policies, collector, sourceText);
   const reasons = [parsed.error ? parsed.error.message : null, ...stream.errors.slice(0, 3).map((e) => e.message)].filter(Boolean);
   return {
     violations: collector.finish(),
@@ -776,11 +1005,8 @@ function makeInputError(message, code) {
 }
 
 function safeRealpath(abs) {
-  try {
-    return fs.realpathSync(abs);
-  } catch {
-    return path.resolve(abs);
-  }
+  const real = realpathNativeOrNull(abs);
+  return real !== null ? real : path.resolve(abs);
 }
 
 function addCollectedFile(absFile, extensions, out, seen, isExplicitFile) {
@@ -974,7 +1200,7 @@ export function checkWxSources(options = {}) {
     ruleSeverities: Object.fromEntries(policies.entries()),
     parseFallbackCount: parseFallbackFiles.length,
     parseFallbackFiles,
-    parseCoverage: parseFallbackFiles.length === 0 ? 'full-ast' : 'partial-tokenizer-fallback',
+    parseCoverage: filesScanned === 0 ? 'none' : parseFallbackFiles.length === 0 ? 'full-ast' : 'partial-tokenizer-fallback',
   };
 }
 
@@ -1075,8 +1301,8 @@ export function usageText() {
     'Rules and default severity:',
     ...RULE_INFO.map((r) => `  ${r.rule.padEnd(21)} ${r.severity.padEnd(6)} ${r.label}`),
     '',
-    'Static scan only (evidenceClass=static-source-scan, staticScanOnly=true, wxPlatformAcceptance=false): reports source-pattern violations; a PASS is not wx package, devtools, emulator, or device acceptance.',
-    'Output safety: --out refuses to overwrite existing files unless --force and never writes over scanned input files; use a temp directory for trial runs.',
+    'Static scan only (evidenceClass=static-source-scan, staticScanOnly=true, wxPlatformAcceptance=false): a PASS means no error-severity configured source patterns matched (warn matches and --warn-only downgrades still PASS); it is not wx package, L1 mock, L2 H5 plugin, L3 devtools simulator, or L4 device acceptance.',
+    'Output safety: --out refuses to overwrite existing files unless --force and never writes over scanned input files (including symlink/junction/hardlink aliases), nor scanned-extension outputs inside scanned input directories; use a temp directory for trial runs.',
     '',
     'Exit codes:',
     '  0  no error-severity violations',
@@ -1090,6 +1316,68 @@ function pathIsInside(parent, child) {
   return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
+function realpathNativeOrNull(absPath) {
+  try {
+    return fs.realpathSync.native(absPath);
+  } catch {
+    try {
+      return fs.realpathSync(absPath);
+    } catch {
+      return null;
+    }
+  }
+}
+
+function canonicalizeOutputPath(absPath, depth = 0) {
+  const resolved = path.resolve(absPath);
+  if (depth > 40) return resolved;
+  let lstat = null;
+  try {
+    lstat = fs.lstatSync(resolved);
+  } catch (err) {
+    if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+  }
+  if (lstat) {
+    const real = realpathNativeOrNull(resolved);
+    if (real) return real;
+    if (lstat.isSymbolicLink()) {
+      try {
+        const linkTarget = fs.readlinkSync(resolved);
+        const targetAbs = path.resolve(path.dirname(resolved), linkTarget);
+        return canonicalizeOutputPath(targetAbs, depth + 1);
+      } catch {
+        return resolved;
+      }
+    }
+    return resolved;
+  }
+  const parent = path.dirname(resolved);
+  if (parent === resolved) return resolved;
+  return path.join(canonicalizeOutputPath(parent, depth + 1), path.basename(resolved));
+}
+
+function isSameFileIdentity(statA, statB) {
+  if (!statA || !statB) return false;
+  if (statA.ino === 0 || statB.ino === 0) return false;
+  return statA.dev === statB.dev && statA.ino === statB.ino;
+}
+
+function collectInputFileTargets(inputs, cwd) {
+  const out = [];
+  const seen = new Set();
+  const visitedDirs = new Set();
+  const extensions = new Set(DEFAULT_EXTENSIONS);
+  for (const input of inputs) {
+    if (typeof input !== 'string' || input.length === 0) continue;
+    try {
+      collectFilesFromTarget(input, cwd, extensions, out, seen, true, visitedDirs);
+    } catch {
+      // Missing/unreadable inputs are surfaced as input errors by checkWxSources.
+    }
+  }
+  return out;
+}
+
 function resolveOutputTarget(outArg, inputs, cwd, force) {
   const outAbs = path.resolve(cwd, outArg);
   let outStat = null;
@@ -1099,7 +1387,17 @@ function resolveOutputTarget(outArg, inputs, cwd, force) {
     if (err.code !== 'ENOENT') return { error: `cannot inspect --out path ${outArg} (${err.code || err.message})` };
   }
   if (outStat && outStat.isDirectory()) return { error: `--out path is a directory: ${outArg}` };
-  const outIdentity = outStat ? safeRealpath(outAbs) : outAbs;
+  if (outStat && !outStat.isFile()) return { error: `--out path is not a regular file: ${outArg}` };
+
+  let outCanonical;
+  try {
+    outCanonical = canonicalizeOutputPath(outAbs);
+  } catch (err) {
+    return { error: `cannot inspect --out path ${outArg} (${err.code || err.message})` };
+  }
+
+  const refuseSource = (label) => ({ error: `refusing to write --out over input source file: ${label}` });
+
   for (const input of inputs) {
     if (typeof input !== 'string' || input.length === 0) continue;
     const inAbs = path.resolve(cwd, input);
@@ -1109,21 +1407,42 @@ function resolveOutputTarget(outArg, inputs, cwd, force) {
     } catch {
       continue;
     }
+    const inReal = safeRealpath(inAbs);
     if (inStat.isFile()) {
-      if (outAbs === inAbs || outIdentity === safeRealpath(inAbs)) {
-        return { error: `refusing to write --out over input source file: ${input}` };
-      }
+      if (outAbs === inAbs || outCanonical === inReal || outCanonical === inAbs) return refuseSource(input);
+      if (outStat && isSameFileIdentity(outStat, inStat)) return refuseSource(input);
     } else if (inStat.isDirectory()) {
-      const inside = pathIsInside(inAbs, outAbs) || pathIsInside(safeRealpath(inAbs), outIdentity);
+      const inside = pathIsInside(inAbs, outAbs)
+        || pathIsInside(inReal, outCanonical)
+        || pathIsInside(inAbs, outCanonical)
+        || pathIsInside(inReal, outAbs);
       if (inside) {
-        const ext = path.extname(outAbs).toLowerCase();
-        const identityExt = path.extname(outIdentity).toLowerCase();
-        if (DEFAULT_EXTENSIONS.includes(ext) || DEFAULT_EXTENSIONS.includes(identityExt)) {
+        const outExt = path.extname(outAbs).toLowerCase();
+        const canonicalExt = path.extname(outCanonical).toLowerCase();
+        if (DEFAULT_EXTENSIONS.includes(outExt) || DEFAULT_EXTENSIONS.includes(canonicalExt)) {
           return { error: `refusing to write --out inside scanned input directory with a scanned extension: ${outArg}` };
         }
       }
     }
   }
+
+  if (outStat) {
+    for (const fileAbs of collectInputFileTargets(inputs, cwd)) {
+      let fileStat;
+      try {
+        fileStat = fs.statSync(fileAbs);
+      } catch {
+        continue;
+      }
+      if (!fileStat.isFile()) continue;
+      const relFile = normalizeRelativePath(path.relative(cwd, fileAbs)) || fileAbs;
+      if (outAbs === fileAbs || outCanonical === safeRealpath(fileAbs)) return refuseSource(relFile);
+      if (isSameFileIdentity(outStat, fileStat)) {
+        return { error: `refusing to write --out over input source file (same file identity / hardlink alias of ${relFile}): ${outArg}` };
+      }
+    }
+  }
+
   if (outStat && !force) {
     return { error: `refusing to overwrite existing --out file: ${outArg} (pass --force to overwrite; use a temp dir for trial runs)` };
   }
@@ -1200,7 +1519,7 @@ export function runCli(argv, io = {}) {
   if (report.parseFallbackCount > 0) {
     stderr.write(`[wx-ir-audit] info: ${report.parseFallbackCount} file(s) used Acorn tokenizer fallback because full AST parsing failed (reported token violations above; parse fallback itself is non-blocking).\n`);
   }
-  stdout.write('[wx-ir-audit] evidence boundary: static source scan only; not wx platform acceptance (not wx package build, L1 browser mock, L3 devtools simulator, or L4 real-device evidence).\n');
+  stdout.write('[wx-ir-audit] evidence boundary: static source scan only; PASS means no error-severity configured pattern matched (warn matches and --warn-only do not block PASS); not wx platform acceptance (not wx package build, L1 browser mock, L2 H5 plugin preview, L3 devtools simulator, or L4 real-device evidence).\n');
   if (report.scannedNothing) {
     stdout.write(`[wx-ir-audit] FAIL: no files scanned (filesScanned=0, skipped=${report.skippedFiles}); refusing to report PASS for an empty scan.\n`);
     return EXIT_VIOLATIONS;
