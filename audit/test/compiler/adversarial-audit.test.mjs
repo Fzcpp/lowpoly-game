@@ -124,6 +124,31 @@ test('M156: mixing per-template and global statePatches fails honestly instead o
     }),
     /statePatch/,
   );
+
+  // Explicit null per-template patches mean "no states" (normalized like an omitted
+  // key), so they must not be misclassified as per-template intent against globals.
+  const omitted = compileAir1Package({
+    templates: [{ templateSourceId: 't', slots: [] }],
+    statePatches: [{ stateId: 2, entries: [] }],
+  });
+  const withNull = compileAir1Package({
+    templates: [{ templateSourceId: 't', slots: [], statePatches: null }],
+    statePatches: [{ stateId: 2, entries: [] }],
+  });
+  assert.deepEqual(Buffer.from(withNull), Buffer.from(omitted), 'statePatches:null must compile identically to omitting the key');
+  const withNullStates = compileAir1Package({
+    templates: [{ templateSourceId: 't', slots: [], states: null }],
+    statePatches: [{ stateId: 2, entries: [] }],
+  });
+  assert.deepEqual(Buffer.from(withNullStates), Buffer.from(omitted), 'states:null must compile identically to omitting the key');
+  // An explicit empty per-template array is still per-template intent and keeps throwing.
+  assertThrowsCompile(
+    () => compileAir1Package({
+      templates: [{ templateSourceId: 't', slots: [], statePatches: [] }],
+      statePatches: [{ stateId: 2, entries: [] }],
+    }),
+    /statePatch/,
+  );
 });
 
 test('M156: from-m0a game ids cannot escape the output bin directory and duplicates are rejected', () => {
@@ -140,6 +165,15 @@ test('M156: from-m0a game ids cannot escape the output bin directory and duplica
     () => compileM0aReportToAir1({ games: [{ id: 'g', topTemplates: [entry] }, { id: 'g', topTemplates: [entry] }] }),
     /duplicate/i,
   );
+
+  // Whitespace-only and whitespace-padded ids are rejected like the empty id above:
+  // they would produce `bin/ .air1`-style artifacts.
+  for (const badId of [' ', '   ', '\t', ' g', 'g ', ' g ']) {
+    assertThrowsCompile(
+      () => compileM0aReportToAir1({ games: [{ id: badId, topTemplates: [entry] }] }),
+      /game id|invalid|non-empty/i,
+    );
+  }
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'm156-audit-'));
   try {

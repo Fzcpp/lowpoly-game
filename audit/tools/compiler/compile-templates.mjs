@@ -1297,7 +1297,7 @@ export function compileAir1Package(input = {}) {
   };
 
   const allGlobalStates = [...globalStatePatches];
-  const hasPerTemplateStates = templates.some((t) => t.states.length > 0 || (t.raw.statePatches !== undefined || t.raw.states !== undefined));
+  const hasPerTemplateStates = templates.some((t) => t.states.length > 0 || (t.raw.statePatches != null || t.raw.states != null));
 
   let globalStateRecords = [];
   if (!hasPerTemplateStates && allGlobalStates.length > 0) {

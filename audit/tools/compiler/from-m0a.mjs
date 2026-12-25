@@ -436,9 +436,9 @@ export function compileM0aReportToAir1(m0aReport, options = {}) {
 
   const seenGameIds = new Set();
   for (const g of m0aReport.games) {
-    if (!g || typeof g.id !== 'string' || !g.id) throw new TypeError('compileM0aReportToAir1: each game entry requires a non-empty string id');
+    if (!g || typeof g.id !== 'string' || !g.id.trim()) throw new TypeError('compileM0aReportToAir1: each game entry requires a non-empty string id');
     const gameId = g.id;
-    if (gameId === '.' || gameId === '..' || /[/\\]/.test(gameId) || gameId.includes('\0')) {
+    if (gameId !== gameId.trim() || gameId === '.' || gameId === '..' || /[/\\]/.test(gameId) || gameId.includes('\0')) {
       throw new Error(`compileM0aReportToAir1: invalid game id '${gameId}' (path separators and dot segments are not allowed)`);
     }
     if (seenGameIds.has(gameId)) throw new Error(`compileM0aReportToAir1: duplicate game id '${gameId}'`);
