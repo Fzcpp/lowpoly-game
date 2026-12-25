@@ -2,6 +2,7 @@
 // Pure JS, browser-safe: no builtin imports, no host DOM globals, no code evaluation.
 
 import {
+  VOID_TAGS,
   decodeHtmlEntities,
   parseHtml,
   parseTemplate,
@@ -275,7 +276,7 @@ function isUnsafeUrlValue(rawValue, attrName) {
   return false;
 }
 
-const SMIL_VALUE_ATTRS = new Set(['values', 'to']);
+const SMIL_VALUE_ATTRS = new Set(['values', 'to', 'from']);
 const SMIL_ANIMATION_TAGS = new Set(['animate', 'set', 'animateTransform', 'animateMotion']);
 
 function isScriptCapableSvgDataUrl(rawValue) {
@@ -292,15 +293,51 @@ function inspectHtml(html) {
   let unsafeUrl = null;
   let malformed = false;
   let maxDepth = 0;
-  let depth = 0;
+  // Depth tracking mirrors buildPlanTree in skeleton.mjs: void/self-closing
+  // elements never enter the stack, implied end tags pop, and a close tag
+  // truncates the stack at its matching open (no match = no-op). Counting
+  // raw open/close tokens instead would inflate depth for flat void-element
+  // siblings and let mismatched closes shrink the count.
+  const openStack = [];
+  const pCloserTags = new Set([
+    'address', 'article', 'aside', 'blockquote', 'center', 'details', 'dialog', 'dir',
+    'div', 'dl', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3',
+    'h4', 'h5', 'h6', 'header', 'hgroup', 'hr', 'listing', 'main', 'menu', 'nav', 'ol',
+    'p', 'plaintext', 'pre', 'search', 'section', 'summary', 'table', 'ul', 'xmp',
+  ]);
+  const buttonScopeBoundaryTags = new Set([
+    'applet', 'caption', 'html', 'table', 'td', 'th', 'marquee', 'object', 'template', 'button',
+  ]);
+  const impliesCloseTag = (openTag, topTag) => {
+    if (openTag === 'li') return topTag === 'li';
+    if (pCloserTags.has(openTag)) return topTag === 'p';
+    if (openTag === 'tr') return topTag === 'tr' || topTag === 'td' || topTag === 'th';
+    if (openTag === 'td' || openTag === 'th') return topTag === 'td' || topTag === 'th';
+    if (openTag === 'option') return topTag === 'option';
+    return false;
+  };
+  const closeOpenTag = (tag) => {
+    if (tag === 'p') {
+      for (let s = openStack.length - 1; s >= 0; s -= 1) {
+        if (openStack[s] === 'p') { openStack.length = s; break; }
+        if (buttonScopeBoundaryTags.has(openStack[s])) break;
+      }
+      return;
+    }
+    for (let s = openStack.length - 1; s >= 0; s -= 1) {
+      if (openStack[s] === tag) { openStack.length = s; break; }
+    }
+  };
   let smilValueUnsafe = false;
+  let smilUnsafeAttr = null;
 
   for (let ti = 0; ti < tokens.length; ti += 1) {
     const tok = tokens[ti];
     if (tok.type === 'open') {
-      if (!tok.selfClosing) {
-        depth += 1;
-        if (depth > maxDepth) maxDepth = depth;
+      if (!tok.selfClosing && !VOID_TAGS.has(tok.tag)) {
+        while (openStack.length > 0 && impliesCloseTag(tok.tag, openStack[openStack.length - 1])) openStack.pop();
+        openStack.push(tok.tag);
+        if (openStack.length > maxDepth) maxDepth = openStack.length;
       }
       if (maxDepth > MAX_FRAGMENT_DEPTH) {
         malformed = true;
@@ -308,7 +345,7 @@ function inspectHtml(html) {
         break;
       }
     } else if (tok.type === 'close') {
-      depth = Math.max(0, depth - 1);
+      closeOpenTag(tok.tag);
       continue;
     } else {
       continue;
@@ -334,11 +371,14 @@ function inspectHtml(html) {
         // SMIL `values` is a semicolon-separated list; every segment is a candidate URL.
         const parts = String(attr.hasValue ? attr.value : '').split(';');
         for (const part of parts) {
-          if (isUnsafeUrlValue(part, 'href')) smilValueUnsafe = true;
+          if (isUnsafeUrlValue(part, 'href')) {
+            smilValueUnsafe = true;
+            if (smilUnsafeAttr === null) smilUnsafeAttr = name;
+          }
         }
       }
     }
-    if (smilValueUnsafe && !unsafeUrl) unsafeUrl = 'values';
+    if (smilValueUnsafe && unsafeUrl === null) unsafeUrl = smilUnsafeAttr;
   }
   if (maxDepth > MAX_FRAGMENT_DEPTH) malformed = true;
 

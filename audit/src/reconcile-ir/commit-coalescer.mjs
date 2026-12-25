@@ -249,10 +249,11 @@ export function createCommitQueue(options = {}) {
         const entry = pending.get(key);
         if (!entry) continue;
         pending.delete(key);
-        const committedTarget = entry.descriptor && typeof entry.descriptor === 'object'
-          ? (typeof entry.descriptor.finalHtml === 'string' ? entry.descriptor.finalHtml : targetHtmlOf(entry.descriptor))
-          : undefined;
+        let committedTarget;
         try {
+          committedTarget = entry.descriptor && typeof entry.descriptor === 'object'
+            ? (typeof entry.descriptor.finalHtml === 'string' ? entry.descriptor.finalHtml : targetHtmlOf(entry.descriptor))
+            : undefined;
           flushFn(entry.hostId, entry.descriptor);
         } catch (err) {
           pending.set(key, entry);
@@ -279,16 +280,24 @@ export function createCommitQueue(options = {}) {
     enqueue(hostId, descriptor) {
       assertHostId(hostId);
       const t = now();
-      if (!lastCommittedHtmlByHost.has(hostId)) {
+      const hadCommitted = lastCommittedHtmlByHost.has(hostId);
+      const priorCommitted = hadCommitted ? lastCommittedHtmlByHost.get(hostId) : undefined;
+      if (!hadCommitted) {
         const base = baseHtmlOf(descriptor);
         if (base !== undefined) lastCommittedHtmlByHost.set(hostId, base);
       }
       const existing = pending.get(hostId);
       let merged;
       if (existing) {
-        merged = mergeCommitDescriptors(existing.descriptor, descriptor, {
-          lastCommittedHtml: lastCommittedHtmlByHost.get(hostId),
-        });
+        try {
+          merged = mergeCommitDescriptors(existing.descriptor, descriptor, {
+            lastCommittedHtml: lastCommittedHtmlByHost.get(hostId),
+          });
+        } catch (err) {
+          if (hadCommitted) lastCommittedHtmlByHost.set(hostId, priorCommitted);
+          else lastCommittedHtmlByHost.delete(hostId);
+          throw err;
+        }
       }
       totalEnqueued += 1;
       if (existing) {

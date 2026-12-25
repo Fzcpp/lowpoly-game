@@ -33,9 +33,12 @@ test('M144-A1 flushFn throw restores the failed entry and leaves counters/commit
   failA = false;
   const res = q.flush();
   assert.equal(res.flushedCount, 2);
-  // a was attempted (and failed) once, then both remaining hosts flush on retry;
-  // the restored entry re-queues at the tail, so exact retry order is b then a.
-  assert.deepEqual(seen, ['a', 'b', 'a'], 'failed attempt recorded once; retry flushes both hosts');
+  // a was attempted (and failed) once, then both remaining hosts flush on retry.
+  // The failed entry is restored via pending.set(), which re-inserts it at the
+  // tail of the pending Map; with the whole batch in flight that makes the
+  // retry order b then a. Determinism is preserved (Map insertion order),
+  // but the failed host moves behind the hosts that were never reached.
+  assert.deepEqual(seen, ['a', 'b', 'a'], 'failed attempt recorded once; retry flushes both hosts (restored entry re-queued at the tail)');
   assert.equal(q.getFlushCount('a'), 1);
   assert.equal(q.getFlushCount('b'), 1);
   assert.equal(q.getCommittedHtml('a'), '<p>a1</p>');
@@ -86,7 +89,9 @@ test('M144-A3 re-entrant flush during flushFn is deferred, never crashes or doub
 
   const outer = queue.flush();
   assert.equal(outer.flushedCount, 2, 'outer flush completes the whole batch');
-  assert.deepEqual(seen, ['first', 'second'], 'each host flushed exactly once');
+  // Order-sensitive by construction: targets snapshot pending insertion order
+  // and the re-entrant flush is deferred, so first/second flush in enqueue order.
+  assert.deepEqual(seen, ['first', 'second'], 'each host flushed exactly once, in enqueue order');
   assert.ok(innerResult && innerResult.deferred === true, 're-entrant flush reports deferral');
   assert.equal(innerResult.flushedCount, 0);
   assert.equal(queue.getFlushCount('first'), 1);
