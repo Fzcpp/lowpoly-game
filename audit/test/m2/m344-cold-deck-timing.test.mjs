@@ -22,6 +22,9 @@ import {
 } from '../../tools/m2/cold-deck-timing.mjs';
 
 function cleanOuterMeta(overrides = {}) {
+  // Mirrors a real clean-window wrapper output (tools/bench-baseline/wrapper.mjs
+  // applyOuterWindowVerdict + reports/baseline/outerMeta-attempt-5.json):
+  // preLockProbeRequired is always true and probes.preLock is a probe object.
   return {
     drainTimedOut: false,
     slotsBeforeLock: 0,
@@ -44,15 +47,15 @@ function cleanOuterMeta(overrides = {}) {
     contextLeakMax: 0,
     contextTrackingValid: true,
     probesPass: true,
-    preLockProbeRequired: false,
+    preLockProbeRequired: true,
     allLoadsOk: true,
     maxLoadPctObserved: 10,
     functionalPass: true,
-    sampleCounts: { 'cold-deck': 16, 'cold-battle': 8, 'steady-deck': 16, 'steady-battle': 16 },
+    sampleCounts: { 'cold-deck': 16, 'cold-battle': 16, 'steady-deck': 32, 'steady-battle': 32 },
     probes: {
       preWindow: { pass: true, ratioValues: [1, 1.05] },
       postWindow: { pass: true, ratioValues: [0.95, 1] },
-      preLock: null,
+      preLock: { pass: true, maxDeviationPct: 5, ratioValues: [1] },
     },
     inLockPostDriftRatio: 1,
     outerPostDriftRatio: 1,
@@ -358,6 +361,32 @@ test('partition: snake_case aliases, inherited fields and throwing getters fail 
   assert.equal(flakyRes.kept[0].wallToSettled, 35);
 });
 
+test('partition: peak.frameMs is own-property only (inherited value never trusted)', () => {
+  // peak object itself is own, but frameMs lives on its prototype -> excluded
+  const peakProto = { frameMs: 12 };
+  const inheritedPeak = Object.create(peakProto);
+  const viaPeakProto = partitionColdDeckSamples([goodSample('audit', 0, 0, { peak: inheritedPeak })]);
+  assert.equal(viaPeakProto.kept.length, 0, 'inherited peak.frameMs must not be trusted');
+  assert.ok(viaPeakProto.excluded[0].reasons.some((r) => r.includes('peak-frameMs-missing-or-invalid')));
+
+  // peak object itself inherited from the record prototype -> excluded too
+  const record = goodSample('audit', 0, 0);
+  delete record.peak;
+  const viaRecordProto = partitionColdDeckSamples([Object.assign(Object.create({ peak: { frameMs: 12 } }), record)]);
+  assert.equal(viaRecordProto.kept.length, 0);
+
+  // own frameMs still wins over an inherited decoy
+  const decoyProto = { frameMs: 999 };
+  const ownPeak = Object.assign(Object.create(decoyProto), { frameMs: 12 });
+  const ownRes = partitionColdDeckSamples([goodSample('audit', 0, 0, { peak: ownPeak })]);
+  assert.equal(ownRes.kept.length, 1);
+  assert.equal(ownRes.kept[0].frameMs, 12);
+
+  // null-prototype peak object with own frameMs is still valid
+  const nullPeak = Object.assign(Object.create(null), { frameMs: 12 });
+  assert.equal(partitionColdDeckSamples([goodSample('audit', 0, 0, { peak: nullPeak })]).kept.length, 1);
+});
+
 test('partition: non-array input and non-object records fail closed', () => {
   const notArr = partitionColdDeckSamples(null);
   assert.equal(notArr.kept.length, 0);
@@ -425,6 +454,195 @@ test('outerMeta: throwing getter field fails closed without throwing', () => {
   assert.ok(v.missingFields.includes('probes'));
 });
 
+test('outerMeta: field types/values mirror M339 validateOuterMeta (fail closed)', () => {
+  const badValues = [
+    ['foreignAccountingConsistent', null],
+    ['foreignAccountingConsistent', undefined],
+    ['foreignAccountingConsistent', 'yes'],
+    ['foreignAccountingConsistent', 1],
+    ['foreignAccountingConsistent', false],
+    ['preLockProbeRequired', false],
+    ['preLockProbeRequired', null],
+    ['preLockProbeRequired', 'true'],
+    ['probesPass', null],
+    ['probesPass', undefined],
+    ['probesPass', 'yes'],
+    ['probesPass', false],
+    ['allLoadsOk', null],
+    ['allLoadsOk', 'yes'],
+    ['allLoadsOk', undefined],
+    ['drainTimedOut', 'false'],
+    ['lockCreatedByWrapper', 1],
+    ['lockReleased', null],
+    ['lockExistsAfterRelease', 'no'],
+    ['contextTrackingValid', undefined],
+    ['functionalPass', null],
+    ['postSlotsBeforeRelease', null],
+    ['postSlotsBeforeRelease', undefined],
+    ['postSlotsBeforeRelease', 1],
+    ['postSlotsBeforeRelease', '0'],
+    ['outerLockMissingCount', null],
+    ['outerLockMissingCount', 2],
+    ['slotsBeforeLock', 0.5],
+    ['preSlotsBeforeLock', '0'],
+    ['preChromeCount', null],
+    ['postChromeCount', -1],
+    ['foreignChromeMax', null],
+    ['lockMissingDuringRunCount', undefined],
+    ['scriptExitCode', '0'],
+    ['pageErrorsTotal', null],
+    ['contextsOpenAtEnd', undefined],
+    ['openContextsAfterClose', null],
+    ['contextLeakMax', 1.5],
+    ['maxLoadPctObserved', null],
+    ['maxLoadPctObserved', '10'],
+    ['maxLoadPctObserved', Infinity],
+    ['maxLoadPctObserved', -1],
+    ['lockHeldThroughout', null],
+    ['lockHeldThroughout', 'true'],
+    ['lockHeldThroughoutOuterRun', 'yes'],
+    ['inLockPostDriftRatio', null],
+    ['inLockPostDriftRatio', 0],
+    ['outerPostDriftRatio', '1'],
+    ['postDriftRatio', -1],
+    ['sampleCounts', null],
+    ['sampleCounts', 'x'],
+    ['sampleCounts', []],
+  ];
+  for (const [field, value] of badValues) {
+    const meta = cleanOuterMeta({ [field]: value });
+    const v = validateColdDeckOuterMeta(meta, { expectedColdSamples: 16 });
+    assert.equal(v.windowValid, false, `${field}=${String(value)} must fail closed`);
+    assert.equal(v.structOk, false, `${field}=${String(value)} must fail structOk`);
+    assert.ok(v.problems.length > 0, `${field}=${String(value)} must carry problems`);
+  }
+
+  // sampleCounts: every block must be a non-negative integer
+  for (const [block, value] of [['cold-deck', '16'], ['cold-battle', 16.5], ['steady-deck', null], ['steady-battle', -1]]) {
+    const counts = { ...cleanOuterMeta().sampleCounts, [block]: value };
+    const v = validateColdDeckOuterMeta(cleanOuterMeta({ sampleCounts: counts }), { expectedColdSamples: 16 });
+    assert.equal(v.windowValid, false, `sampleCounts.${block}=${String(value)} must fail`);
+    assert.equal(v.structOk, false);
+  }
+  const missingBlock = { ...cleanOuterMeta().sampleCounts };
+  delete missingBlock['steady-battle'];
+  assert.equal(
+    validateColdDeckOuterMeta(cleanOuterMeta({ sampleCounts: missingBlock }), { expectedColdSamples: 16 }).structOk,
+    false,
+  );
+
+  // probe shapes: null/missing/mistyped preLock and preWindow/postWindow
+  const probeCases = [
+    ['preLock null', (m) => { m.probes.preLock = null; }],
+    ['preLock missing', (m) => { delete m.probes.preLock; }],
+    ['preLock empty', (m) => { m.probes.preLock = {}; }],
+    ['preLock maxDeviationPct string', (m) => { m.probes.preLock.maxDeviationPct = '5'; }],
+    ['preLock maxDeviationPct NaN', (m) => { m.probes.preLock.maxDeviationPct = NaN; }],
+    ['preLock ratioValues empty', (m) => { m.probes.preLock.ratioValues = []; }],
+    ['preLock ratioValues string', (m) => { m.probes.preLock.ratioValues = ['1']; }],
+    ['preLock pass string', (m) => { m.probes.preLock.pass = 'true'; }],
+    ['preWindow null', (m) => { m.probes.preWindow = null; }],
+    ['preWindow missing', (m) => { delete m.probes.preWindow; }],
+    ['preWindow pass missing', (m) => { delete m.probes.preWindow.pass; }],
+    ['preWindow pass non-bool', (m) => { m.probes.preWindow.pass = 1; }],
+    ['preWindow ratioValues missing', (m) => { delete m.probes.preWindow.ratioValues; }],
+    ['preWindow ratioValues null', (m) => { m.probes.preWindow.ratioValues = null; }],
+    ['preWindow ratioValues NaN', (m) => { m.probes.preWindow.ratioValues = [1, NaN]; }],
+    ['postWindow string', (m) => { m.probes.postWindow = 'ok'; }],
+    ['probes null', (m) => { m.probes = null; }],
+    ['probes array', (m) => { m.probes = []; }],
+  ];
+  for (const [label, mutate] of probeCases) {
+    const meta = cleanOuterMeta();
+    mutate(meta);
+    const v = validateColdDeckOuterMeta(meta, { expectedColdSamples: 16 });
+    assert.equal(v.windowValid, false, `${label} must fail closed`);
+    assert.equal(v.structOk, false, `${label} must fail structOk`);
+  }
+
+  // the old fixture shape (preLockProbeRequired:false + probes.preLock:null)
+  // is not a clean wrapper output and must now be rejected
+  const legacy = cleanOuterMeta();
+  legacy.preLockProbeRequired = false;
+  legacy.probes = { ...legacy.probes, preLock: null };
+  assert.equal(validateColdDeckOuterMeta(legacy, { expectedColdSamples: 16 }).windowValid, false);
+});
+
+test('outerMeta: self-reported windowValid/exclusiveWindow are ANDed with recomputation', () => {
+  const wTrue = validateColdDeckOuterMeta(cleanOuterMeta({ windowValid: true }), { expectedColdSamples: 16 });
+  assert.equal(wTrue.windowValid, true);
+  assert.deepEqual(wTrue.problems, []);
+
+  const wFalse = validateColdDeckOuterMeta(cleanOuterMeta({ windowValid: false }), { expectedColdSamples: 16 });
+  assert.equal(wFalse.windowValid, false, 'self-reported false must not be overturned by recomputation');
+  assert.equal(wFalse.exclusiveWindow, true);
+  assert.ok(wFalse.problems.some((p) => p.includes('self-report-conflict') && p.includes('windowValid')));
+
+  for (const bad of ['yes', 1, 0, null, undefined, {}, []]) {
+    const v = validateColdDeckOuterMeta(cleanOuterMeta({ windowValid: bad }), { expectedColdSamples: 16 });
+    assert.equal(v.windowValid, false, `windowValid=${String(bad)} must fail closed`);
+    assert.equal(v.structOk, false, `windowValid=${String(bad)} must fail structOk`);
+    assert.ok(v.problems.some((p) => p.includes('self-report-invalid')), `windowValid=${String(bad)} must record self-report-invalid`);
+  }
+
+  const eFalse = validateColdDeckOuterMeta(cleanOuterMeta({ exclusiveWindow: false }), { expectedColdSamples: 16 });
+  assert.equal(eFalse.exclusiveWindow, false);
+  assert.equal(eFalse.windowValid, false, 'exclusiveWindow=false must reject the window');
+  assert.ok(eFalse.problems.some((p) => p.includes('self-report-conflict') && p.includes('exclusiveWindow')));
+
+  for (const bad of ['yes', 1, null, undefined]) {
+    const v = validateColdDeckOuterMeta(cleanOuterMeta({ exclusiveWindow: bad }), { expectedColdSamples: 16 });
+    assert.equal(v.exclusiveWindow, false);
+    assert.equal(v.windowValid, false);
+    assert.equal(v.structOk, false);
+    assert.ok(v.problems.some((p) => p.includes('self-report-invalid')));
+  }
+
+  const eTrue = validateColdDeckOuterMeta(cleanOuterMeta({ exclusiveWindow: true }), { expectedColdSamples: 16 });
+  assert.equal(eTrue.exclusiveWindow, true);
+  assert.equal(eTrue.windowValid, true);
+
+  // self-reported true contradicted by recomputation -> conflict
+  const conflict = validateColdDeckOuterMeta(
+    cleanOuterMeta({ windowValid: true, foreignChromeMax: 2 }),
+    { expectedColdSamples: 16 },
+  );
+  assert.equal(conflict.windowValid, false);
+  assert.ok(conflict.problems.some((p) => p.includes('self-report-conflict')));
+});
+
+test('outerMeta: snapshot depth is capped at 64 levels (no RangeError, fail closed)', () => {
+  const chain = (levels) => {
+    let node = { leaf: true };
+    for (let i = 0; i < levels; i += 1) node = { next: node };
+    return node;
+  };
+  // probes sits at depth 0, extra at depth 1: 63 wrappers + leaf fill depths 1..64
+  const okMeta = cleanOuterMeta();
+  okMeta.probes = { ...okMeta.probes, extra: chain(63) };
+  const ok = validateColdDeckOuterMeta(okMeta, { expectedColdSamples: 16 });
+  assert.equal(ok.windowValid, true, JSON.stringify(ok.problems));
+
+  // one level deeper crosses MAX_SNAPSHOT_DEPTH (depth 65 > 64)
+  const deepMeta = cleanOuterMeta();
+  deepMeta.probes = { ...deepMeta.probes, extra: chain(64) };
+  const deep = validateColdDeckOuterMeta(deepMeta, { expectedColdSamples: 16 });
+  assert.equal(deep.windowValid, false);
+  assert.equal(deep.structOk, false);
+  assert.ok(deep.missingFields.includes('probes'));
+  assert.ok(deep.problems.some((p) => p.includes('too-deep')));
+
+  // 20,000 nested objects are rejected structurally instead of throwing RangeError
+  const hugeMeta = cleanOuterMeta();
+  hugeMeta.probes = { ...hugeMeta.probes, extra: chain(20000) };
+  let huge;
+  assert.doesNotThrow(() => { huge = validateColdDeckOuterMeta(hugeMeta, { expectedColdSamples: 16 }); });
+  assert.equal(huge.windowValid, false);
+  assert.equal(huge.structOk, false);
+  assert.ok(huge.missingFields.includes('probes'));
+  assert.ok(huge.problems.some((p) => p.includes('too-deep')));
+});
+
 // --- full report -------------------------------------------------------------
 
 test('full report: 8 ABBA pairs + clean outerMeta -> ok with exact stats', () => {
@@ -448,9 +666,64 @@ test('full report: 8 ABBA pairs + clean outerMeta -> ok with exact stats', () =>
   assert.equal(r.pairs.frameMs.medianDiff, 3);
   assert.equal(r.pairs.frameMs.winsNative, 8);
   assert.equal(r.pairs.frameMs.winsAudit, 0);
+  assert.equal(r.pairs.frameMs.minDiff, 3);
+  assert.equal(r.pairs.frameMs.maxDiff, 3);
+  assert.equal(r.pairs.frameMs.minRatio, 12 / 9);
+  assert.equal(r.pairs.frameMs.maxRatio, 12 / 9);
+  assert.equal(r.pairs.frameMs.ratioN, 8);
   assert.equal(r.nativeCheck.ok, true);
   assert.equal(r.intervalRuling.frameMs.zone, 'target-pass');
   assert.equal(r.outerMetaCheck.windowValid, true);
+});
+
+test('full report: paired stats carry §4.4 paired interval (min/max) for diffs and ratios', () => {
+  const samples = goodSamples(8);
+  for (const s of samples) {
+    const pair = s.pairIndex;
+    if (s.arm === 'audit') {
+      s.peak = { frameMs: 10 + pair };
+      s.wallToSettled = 20 + pair * 2;
+    } else {
+      s.peak = { frameMs: 10 };
+      s.wallToSettled = 20;
+    }
+  }
+  const r = buildColdDeckTimingReport({ samples, outerMeta: cleanOuterMeta() });
+  assert.equal(r.ok, true, JSON.stringify(r.problems));
+  // frame diffs 0..7, ratios 1 + pair/10
+  assert.equal(r.pairs.frameMs.n, 8);
+  assert.equal(r.pairs.frameMs.medianDiff, 3.5);
+  assert.equal(r.pairs.frameMs.minDiff, 0);
+  assert.equal(r.pairs.frameMs.maxDiff, 7);
+  assert.ok(Math.abs(r.pairs.frameMs.medianRatio - 1.35) < 1e-12);
+  assert.equal(r.pairs.frameMs.minRatio, 1);
+  assert.equal(r.pairs.frameMs.maxRatio, 1.7);
+  assert.equal(r.pairs.frameMs.ratioN, 8);
+  // wall diffs 0,2..14, ratios 1 + pair/10
+  assert.equal(r.pairs.wallToSettled.medianDiff, 7);
+  assert.equal(r.pairs.wallToSettled.minDiff, 0);
+  assert.equal(r.pairs.wallToSettled.maxDiff, 14);
+  assert.ok(Math.abs(r.pairs.wallToSettled.medianRatio - 1.35) < 1e-12);
+  assert.equal(r.pairs.wallToSettled.minRatio, 1);
+  assert.equal(r.pairs.wallToSettled.maxRatio, 1.7);
+  assert.equal(r.pairs.wallToSettled.ratioN, 8);
+
+  // native value 0: diffs still counted, ratios skipped -> null ratio interval
+  const zero = goodSamples(8);
+  for (const s of zero) if (s.arm === 'native') { s.peak = { frameMs: 0 }; s.wallToSettled = 0; }
+  const rz = buildColdDeckTimingReport({ samples: zero, outerMeta: cleanOuterMeta() });
+  assert.equal(rz.ok, true, JSON.stringify(rz.problems));
+  assert.equal(rz.pairs.frameMs.n, 8);
+  assert.equal(rz.pairs.frameMs.medianDiff, 12);
+  assert.equal(rz.pairs.frameMs.minDiff, 12);
+  assert.equal(rz.pairs.frameMs.maxDiff, 12);
+  assert.equal(rz.pairs.frameMs.medianRatio, null);
+  assert.equal(rz.pairs.frameMs.minRatio, null);
+  assert.equal(rz.pairs.frameMs.maxRatio, null);
+  assert.equal(rz.pairs.frameMs.ratioN, 0);
+  assert.equal(rz.pairs.wallToSettled.minDiff, 35);
+  assert.equal(rz.pairs.wallToSettled.maxDiff, 35);
+  assert.equal(rz.pairs.wallToSettled.maxRatio, null);
 });
 
 test('full report: fails closed on every single defect (mutation table)', () => {

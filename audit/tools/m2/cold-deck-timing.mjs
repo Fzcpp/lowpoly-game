@@ -14,8 +14,14 @@
 //   - strict ABBA interleaving per SS4.4 (per-pair fresh context on the real
 //     driver), native arm n >= max(8, ceil(nPairs / 2)) -- never a single shot;
 //   - clean-window outerMeta (SS4.3, 27 required fields) is consumed as raw
-//     evidence and recomputed via perf-gate evaluateCleanWindow; a self-reported
-//     windowValid===true that the recomputation rejects is a hard conflict.
+//     evidence: every field is type/value checked like the M2 formal schema
+//     (bool fields strictly boolean, foreignAccountingConsistent /
+//     preLockProbeRequired strictly true, counts non-negative integers,
+//     postSlotsBeforeRelease / outerLockMissingCount === 0, probe shapes), then
+//     recomputed via perf-gate evaluateCleanWindow. Self-reported windowValid /
+//     exclusiveWindow are ANDed with the recomputation: a false or non-boolean
+//     self-report is a hard conflict, and a self-reported windowValid===true
+//     contradicted by recomputation is a hard conflict.
 //
 // Honesty boundaries:
 //   - This module is pure Node statistics/validation. It never launches a
@@ -31,6 +37,9 @@
 //     camelCase keys only). Inherited properties, snake_case aliases, values
 //     behind throwing getters, NaN/Infinity and string numbers are all treated
 //     as missing/invalid and fail closed -- never coerced, never trusted.
+//     Snapshots refuse nesting deeper than MAX_SNAPSHOT_DEPTH (64, same as the
+//     M2 formal schema) as a structured failure instead of recursing until the
+//     stack overflows.
 //   - No wallMs/cap window is ever accepted as wallToSettled; a sample without
 //     a settled wallToSettled value is excluded and breaks ok.
 
@@ -142,30 +151,42 @@ function safeShow(value) {
   }
 }
 
+const MAX_SNAPSHOT_DEPTH = 64;
+
 // Deep plain snapshot for outerMeta evidence: copies own enumerable data from
 // plain objects/arrays exactly once per key; any throwing getter marks the
-// whole subtree unreadable instead of propagating.
-function snapshotPlain(value, seen = new Set()) {
+// subtree unreadable, and nesting beyond MAX_SNAPSHOT_DEPTH fails closed
+// instead of overflowing the stack. Returns { value, ok, reason? }.
+function snapshotPlain(value, seen = new Set(), depth = 0) {
   if (value === null || typeof value !== 'object') {
     return { value, ok: true };
   }
-  if (seen.has(value)) return { value: null, ok: false };
+  if (depth > MAX_SNAPSHOT_DEPTH) return { value: null, ok: false, reason: 'too-deep' };
+  if (seen.has(value)) return { value: null, ok: false, reason: 'circular' };
   seen.add(value);
   try {
-    if (Array.isArray(value)) {
+    let isArr;
+    try {
+      isArr = Array.isArray(value);
+    } catch {
+      return { value: null, ok: false, reason: 'unreadable' };
+    }
+    if (isArr) {
       const out = [];
       let len;
       try {
         len = value.length;
       } catch {
-        return { value: null, ok: false };
+        return { value: null, ok: false, reason: 'unreadable' };
       }
-      if (typeof len !== 'number' || !Number.isInteger(len) || len < 0) return { value: null, ok: false };
+      if (typeof len !== 'number' || !Number.isInteger(len) || len < 0) {
+        return { value: null, ok: false, reason: 'invalid-length' };
+      }
       for (let i = 0; i < len; i += 1) {
         const item = safeGet(value, i);
-        if (item === READ_FAILED) return { value: null, ok: false };
-        const sub = snapshotPlain(item, seen);
-        if (!sub.ok) return { value: null, ok: false };
+        if (item === READ_FAILED) return { value: null, ok: false, reason: 'unreadable' };
+        const sub = snapshotPlain(item, seen, depth + 1);
+        if (!sub.ok) return sub;
         out.push(sub.value);
       }
       return { value: out, ok: true };
@@ -175,13 +196,13 @@ function snapshotPlain(value, seen = new Set()) {
     try {
       keys = Object.keys(value);
     } catch {
-      return { value: null, ok: false };
+      return { value: null, ok: false, reason: 'unreadable' };
     }
     for (const key of keys) {
       const item = safeGet(value, key);
-      if (item === READ_FAILED) return { value: null, ok: false };
-      const sub = snapshotPlain(item, seen);
-      if (!sub.ok) return { value: null, ok: false };
+      if (item === READ_FAILED) return { value: null, ok: false, reason: 'unreadable' };
+      const sub = snapshotPlain(item, seen, depth + 1);
+      if (!sub.ok) return sub;
       // defineProperty (not assignment) so a '__proto__' key stays inert data.
       Object.defineProperty(out, key, {
         value: sub.value, enumerable: true, writable: true, configurable: true,
@@ -497,9 +518,14 @@ function snapshotSample(record) {
     return v;
   };
   const peakRaw = read('peak');
-  const peak = isPlainObject(peakRaw) ? {
-    frameMs: (() => { const v = safeGet(peakRaw, 'frameMs'); if (v === READ_FAILED) unreadable.push('peak.frameMs'); return v; })(),
-  } : { frameMs: undefined };
+  let peakFrameMs;
+  if (isPlainObject(peakRaw)) {
+    peakFrameMs = ownProp(peakRaw, 'frameMs');
+    if (peakFrameMs === READ_FAILED) {
+      unreadable.push('peak.frameMs');
+      peakFrameMs = undefined;
+    }
+  }
   const snap = {
     arm: read('arm'),
     pairIndex: read('pairIndex'),
@@ -516,7 +542,7 @@ function snapshotSample(record) {
     excluded: read('excluded'),
     excludeReason: read('excludeReason'),
     loadPct: read('loadPct'),
-    frameMs: peak.frameMs,
+    frameMs: peakFrameMs,
   };
   return unreadable.length ? { unreadable } : { snap };
 }
@@ -611,10 +637,21 @@ function pairedStats(kept, valueOf) {
     else if (a > b) winsNative += 1;
     else ties += 1;
   }
+  // SS4.4 requires the paired sample interval next to the median and win rate:
+  // bench-baseline stats.pairedRatioSummary reports minRatio/maxRatio, so the
+  // paired diffs carry the matching minDiff/maxDiff (unrounded, like every
+  // other statistic in this module).
+  const diffSummary = diffs.length ? summarizeColdDeckMetric(diffs) : null;
+  const ratioSummary = ratios.length ? summarizeColdDeckMetric(ratios) : null;
   return {
     n: diffs.length,
-    medianDiff: diffs.length ? summarizeColdDeckMetric(diffs).median : null,
-    medianRatio: ratios.length ? summarizeColdDeckMetric(ratios).median : null,
+    medianDiff: diffSummary ? diffSummary.median : null,
+    minDiff: diffSummary ? diffSummary.min : null,
+    maxDiff: diffSummary ? diffSummary.max : null,
+    medianRatio: ratioSummary ? ratioSummary.median : null,
+    minRatio: ratioSummary ? ratioSummary.min : null,
+    maxRatio: ratioSummary ? ratioSummary.max : null,
+    ratioN: ratios.length,
     winsAudit,
     winsNative,
     ties,
@@ -625,61 +662,278 @@ function pairedStats(kept, valueOf) {
 // outerMeta consumption (SS4.3): structure + recomputation, never self-trust
 // ---------------------------------------------------------------------------
 
+const OUTER_META_REQUIRED_SET = new Set(COLD_DECK_REQUIRED_OUTER_META_FIELDS);
+const SAMPLE_COUNT_BLOCKS = Object.freeze(['cold-deck', 'cold-battle', 'steady-deck', 'steady-battle']);
+const OUTER_META_OPTIONAL_FIELDS = Object.freeze([
+  'inLockPostDriftRatio',
+  'outerPostDriftRatio',
+  'postDriftRatio',
+  'lockHeldThroughoutOuterRun',
+  'windowValid',
+  'exclusiveWindow',
+]);
+// Same field classes as M339 tools/m2/formal-gate-schema.mjs validateOuterMeta.
+const OUTER_META_BOOLEAN_FIELDS = Object.freeze([
+  'drainTimedOut',
+  'lockCreatedByWrapper',
+  'lockReleased',
+  'lockExistsAfterRelease',
+  'contextTrackingValid',
+  'functionalPass',
+  'probesPass',
+  'allLoadsOk',
+]);
+const OUTER_META_REQUIRED_TRUE_FIELDS = Object.freeze([
+  'foreignAccountingConsistent',
+  'preLockProbeRequired',
+]);
+const OUTER_META_STRICT_TRUE_BOOLEAN_FIELDS = Object.freeze(['probesPass', 'allLoadsOk']);
+const OUTER_META_COUNT_FIELDS = Object.freeze([
+  'slotsBeforeLock',
+  'preSlotsBeforeLock',
+  'preChromeCount',
+  'postChromeCount',
+  'lockMissingDuringRunCount',
+  'foreignChromeMax',
+  'scriptExitCode',
+  'pageErrorsTotal',
+  'contextsOpenAtEnd',
+  'openContextsAfterClose',
+  'contextLeakMax',
+]);
+const OUTER_META_ZERO_COUNT_FIELDS = Object.freeze([
+  'postSlotsBeforeRelease',
+  'outerLockMissingCount',
+]);
+const OUTER_META_DRIFT_FIELDS = Object.freeze([
+  'inLockPostDriftRatio',
+  'outerPostDriftRatio',
+]);
+
+function isNonNegativeInteger(value) {
+  return isFiniteNumber(value) && Number.isInteger(value) && value >= 0;
+}
+
+function describeValue(value) {
+  if (value === READ_FAILED) return '[unreadable]';
+  if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  if (typeof value === 'number') return Number.isNaN(value) ? 'NaN' : String(value);
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) return 'array';
+  return typeof value;
+}
+
+function validateProbeShape(probes, key, problems, { requirePass, requireMaxDeviationPct = false } = {}) {
+  const path = `outerMeta.probes.${key}`;
+  if (!hasOwn(probes, key)) {
+    problems.push(`${path} missing: required probe evidence`);
+    return;
+  }
+  const probe = ownProp(probes, key);
+  if (!isPlainObject(probe)) {
+    problems.push(`${path} must be an object, got ${describeValue(probe)}`);
+    return;
+  }
+  if (requirePass || hasOwn(probe, 'pass')) {
+    const pass = hasOwn(probe, 'pass') ? ownProp(probe, 'pass') : undefined;
+    if (typeof pass !== 'boolean') {
+      problems.push(`${path}.pass must be boolean, got ${describeValue(pass)}`);
+    }
+  }
+  if (requireMaxDeviationPct) {
+    const maxDeviationPct = hasOwn(probe, 'maxDeviationPct') ? ownProp(probe, 'maxDeviationPct') : undefined;
+    if (!isFiniteNumber(maxDeviationPct)) {
+      problems.push(`${path}.maxDeviationPct must be a finite number, got ${describeValue(maxDeviationPct)}`);
+    }
+  }
+  const ratioValues = hasOwn(probe, 'ratioValues') ? ownProp(probe, 'ratioValues') : undefined;
+  if (!Array.isArray(ratioValues)) {
+    problems.push(`${path}.ratioValues must be a non-empty finite-number array, got ${describeValue(ratioValues)}`);
+    return;
+  }
+  if (ratioValues.length === 0) {
+    problems.push(`${path}.ratioValues must not be empty`);
+    return;
+  }
+  for (let i = 0; i < ratioValues.length; i += 1) {
+    const r = ownProp(ratioValues, i);
+    if (!isFiniteNumber(r)) {
+      problems.push(`${path}.ratioValues[${i}] must be a finite number, got ${describeValue(r)}`);
+      return;
+    }
+  }
+}
+
+function validateOuterMetaShape(snapshot, problems, sampleCountProblems, expectedColdSamples) {
+  for (const field of OUTER_META_BOOLEAN_FIELDS) {
+    if (!hasOwn(snapshot, field)) continue;
+    const v = ownProp(snapshot, field);
+    if (typeof v !== 'boolean') {
+      problems.push(`outerMeta.${field} must be boolean, got ${describeValue(v)}`);
+    } else if (OUTER_META_STRICT_TRUE_BOOLEAN_FIELDS.includes(field) && v !== true) {
+      problems.push(`outerMeta.${field} must be true, got false`);
+    }
+  }
+  for (const field of OUTER_META_REQUIRED_TRUE_FIELDS) {
+    if (!hasOwn(snapshot, field)) continue;
+    const v = ownProp(snapshot, field);
+    if (typeof v !== 'boolean') {
+      problems.push(`outerMeta.${field} must be boolean, got ${describeValue(v)}`);
+    } else if (v !== true) {
+      problems.push(`outerMeta.${field} must be true, got false`);
+    }
+  }
+  for (const field of OUTER_META_COUNT_FIELDS) {
+    if (!hasOwn(snapshot, field)) continue;
+    const v = ownProp(snapshot, field);
+    if (!isNonNegativeInteger(v)) {
+      problems.push(`outerMeta.${field} must be a non-negative integer, got ${describeValue(v)}`);
+    }
+  }
+  for (const field of OUTER_META_ZERO_COUNT_FIELDS) {
+    if (!hasOwn(snapshot, field)) continue;
+    const v = ownProp(snapshot, field);
+    if (!isNonNegativeInteger(v)) {
+      problems.push(`outerMeta.${field} must be a non-negative integer, got ${describeValue(v)}`);
+    } else if (v !== 0) {
+      problems.push(`outerMeta.${field} must be 0, got ${v}`);
+    }
+  }
+  if (hasOwn(snapshot, 'maxLoadPctObserved')) {
+    const v = ownProp(snapshot, 'maxLoadPctObserved');
+    if (!isNonNegativeFinite(v)) {
+      problems.push(`outerMeta.maxLoadPctObserved must be a non-negative finite number, got ${describeValue(v)}`);
+    }
+  }
+  for (const field of ['lockHeldThroughout', 'lockHeldThroughoutOuterRun']) {
+    if (!hasOwn(snapshot, field)) continue;
+    const v = ownProp(snapshot, field);
+    if (typeof v !== 'boolean') {
+      problems.push(`outerMeta.${field} must be boolean, got ${describeValue(v)}`);
+    }
+  }
+  const driftValid = {};
+  for (const field of ['postDriftRatio', ...OUTER_META_DRIFT_FIELDS]) {
+    if (!hasOwn(snapshot, field)) { driftValid[field] = false; continue; }
+    const v = ownProp(snapshot, field);
+    if (isFiniteNumber(v) && v > 0) {
+      driftValid[field] = true;
+    } else {
+      driftValid[field] = false;
+      problems.push(`outerMeta.${field} must be a positive finite number, got ${describeValue(v)}`);
+    }
+  }
+  if (!driftValid.postDriftRatio) {
+    for (const field of OUTER_META_DRIFT_FIELDS) {
+      if (!hasOwn(snapshot, field)) problems.push(`outerMeta.${field} missing (or postDriftRatio)`);
+    }
+  }
+  if (!hasOwn(snapshot, 'sampleCounts')) {
+    sampleCountProblems.push('sampleCounts.cold-deck missing-or-invalid');
+  } else {
+    const counts = ownProp(snapshot, 'sampleCounts');
+    if (!isPlainObject(counts)) {
+      sampleCountProblems.push(`sampleCounts must be an object, got ${describeValue(counts)}`);
+    } else {
+      for (const block of SAMPLE_COUNT_BLOCKS) {
+        const v = hasOwn(counts, block) ? ownProp(counts, block) : undefined;
+        if (!isNonNegativeInteger(v)) {
+          sampleCountProblems.push(`sampleCounts.${block} must be a non-negative integer, got ${describeValue(v)}`);
+        }
+      }
+      const coldCount = hasOwn(counts, 'cold-deck') ? ownProp(counts, 'cold-deck') : undefined;
+      if (isNonNegativeInteger(coldCount) && expectedColdSamples !== undefined && coldCount !== expectedColdSamples) {
+        sampleCountProblems.push(`sampleCounts.cold-deck=${coldCount} != expectedColdSamples=${safeShow(expectedColdSamples)}`);
+      }
+    }
+  }
+  if (hasOwn(snapshot, 'probes')) {
+    const probes = ownProp(snapshot, 'probes');
+    if (!isPlainObject(probes)) {
+      problems.push(`outerMeta.probes must be an object, got ${describeValue(probes)}`);
+    } else {
+      validateProbeShape(probes, 'preWindow', problems, { requirePass: true });
+      validateProbeShape(probes, 'postWindow', problems, { requirePass: true });
+      validateProbeShape(probes, 'preLock', problems, { requirePass: false, requireMaxDeviationPct: true });
+    }
+  }
+}
+
 /**
  * Validate a clean-window outerMeta for the cold-deck arm.
  * - All 27 required fields must be present as own properties (single-read
- *   snapshot; a throwing getter or a cycle is a structural failure).
- * - sampleCounts['cold-deck'] must be a finite count and, when
- *   options.expectedColdSamples is given, must equal it exactly.
+ *   snapshot; a throwing getter, a cycle or nesting deeper than
+ *   MAX_SNAPSHOT_DEPTH is a structural failure, never an exception).
+ * - Every field is type/value checked like the M2 formal schema
+ *   (formal-gate-schema.mjs validateOuterMeta): 8 boolean fields strictly
+ *   boolean, foreignAccountingConsistent / preLockProbeRequired strictly true,
+ *   count fields non-negative integers, postSlotsBeforeRelease /
+ *   outerLockMissingCount exactly 0, maxLoadPctObserved non-negative finite,
+ *   post-drift ratios positive finite, sampleCounts four-block non-negative
+ *   integers, and probe shapes (preWindow/postWindow pass + ratioValues,
+ *   preLock pass/maxDeviationPct/ratioValues). Any mismatch is a problem and
+ *   makes structOk/windowValid false.
+ * - sampleCounts['cold-deck'] must equal options.expectedColdSamples when given.
  * - windowValid / exclusiveWindow are recomputed with evaluateCleanWindow on
- *   the snapshot and ANDed with structural validity; a self-reported
- *   windowValid===true contradicted by recomputation is reported as a
- *   'self-report-conflict' problem.
+ *   the snapshot and ANDed with structural validity and with any self-reported
+ *   windowValid / exclusiveWindow boolean in outerMeta (M339 semantics): a
+ *   self-reported false or non-boolean rejects the window and records a
+ *   self-report problem; a self-reported windowValid===true contradicted by
+ *   recomputation is a 'self-report-conflict' problem.
  */
 export function validateColdDeckOuterMeta(outerMeta, options = {}) {
   const opts = isPlainObject(options) ? options : {};
   const problems = [];
   const missingFields = [];
+  const snapshotFailures = [];
   if (!isPlainObject(outerMeta)) {
     return deepFreeze({
       structOk: false, windowValid: false, exclusiveWindow: false,
       failedChecks: ['outerMeta-not-object'], checks: {},
       missingFields: COLD_DECK_REQUIRED_OUTER_META_FIELDS.slice(),
+      snapshotFailures: ['outerMeta-not-object'],
       problems: ['outerMeta-not-object'],
     });
   }
+  const present = new Set();
   const snapshot = {};
-  let unreadable = false;
-  // Drift ratios are not among the 27 required evidence fields, but the
-  // recomputation reads them; carry them (when present) into the snapshot or
-  // SS4.3 post-drift checks would fail every well-formed wrapper output.
-  const DRIFT_FIELDS = ['inLockPostDriftRatio', 'outerPostDriftRatio', 'postDriftRatio'];
-  for (const field of [...COLD_DECK_REQUIRED_OUTER_META_FIELDS, ...DRIFT_FIELDS]) {
-    if (!hasOwn(outerMeta, field)) {
-      if (!DRIFT_FIELDS.includes(field)) missingFields.push(field);
+  for (const field of COLD_DECK_REQUIRED_OUTER_META_FIELDS) {
+    if (!hasOwn(outerMeta, field)) missingFields.push(field);
+  }
+  // Optional evidence: drift ratios and lockHeldThroughoutOuterRun are read by
+  // evaluateCleanWindow; windowValid/exclusiveWindow are the wrapper's
+  // self-report and must be snapshotted once like every other own field.
+  for (const field of [...COLD_DECK_REQUIRED_OUTER_META_FIELDS, ...OUTER_META_OPTIONAL_FIELDS]) {
+    if (!hasOwn(outerMeta, field)) continue;
+    present.add(field);
+    const raw = safeGet(outerMeta, field);
+    if (raw === READ_FAILED) {
+      snapshotFailures.push(`${field}:unreadable`);
+      if (OUTER_META_REQUIRED_SET.has(field)) missingFields.push(field);
       continue;
     }
-    const raw = safeGet(outerMeta, field);
-    if (raw === READ_FAILED) { missingFields.push(field); unreadable = true; continue; }
-    const sub = snapshotPlain(raw);
-    if (!sub.ok) { missingFields.push(field); unreadable = true; continue; }
+    const sub = snapshotPlain(raw, new Set(), 0);
+    if (!sub.ok) {
+      snapshotFailures.push(`${field}:${sub.reason || 'unreadable'}`);
+      if (OUTER_META_REQUIRED_SET.has(field)) missingFields.push(field);
+      continue;
+    }
     Object.defineProperty(snapshot, field, {
       value: sub.value, enumerable: true, writable: true, configurable: true,
     });
   }
   if (missingFields.length) problems.push(`missing-fields:${missingFields.join(',')}`);
-  if (unreadable) problems.push('unreadable-fields');
+  if (snapshotFailures.length) problems.push(`snapshot-failed:${snapshotFailures.join(',')}`);
 
-  const expected = ownProp(opts, 'expectedColdSamples');
-  const sampleCounts = isPlainObject(snapshot.sampleCounts) ? snapshot.sampleCounts : null;
-  const coldCount = sampleCounts && hasOwn(sampleCounts, 'cold-deck') ? snapshot.sampleCounts['cold-deck'] : undefined;
-  if (!isNonNegativeFinite(coldCount)) {
-    problems.push('sampleCounts.cold-deck missing-or-invalid');
-  } else if (expected !== undefined && coldCount !== expected) {
-    problems.push(`sampleCounts.cold-deck=${coldCount} != expectedColdSamples=${safeShow(expected)}`);
-  }
+  const shapeProblems = [];
+  const sampleCountProblems = [];
+  validateOuterMetaShape(snapshot, shapeProblems, sampleCountProblems, ownProp(opts, 'expectedColdSamples'));
+  for (const p of shapeProblems) problems.push(p);
+  for (const p of sampleCountProblems) problems.push(p);
 
   let recomputed = { windowValid: false, exclusiveWindow: false, failedChecks: ['recomputation-failed'], checks: {} };
+  let recomputationThrew = false;
   try {
     const res = evaluateCleanWindow({ outerMeta: snapshot });
     recomputed = {
@@ -689,20 +943,73 @@ export function validateColdDeckOuterMeta(outerMeta, options = {}) {
       checks: isPlainObject(res.checks) ? { ...res.checks } : {},
     };
   } catch {
+    recomputationThrew = true;
     problems.push('recomputation-threw');
   }
-  const selfReported = hasOwn(outerMeta, 'windowValid') ? safeGet(outerMeta, 'windowValid') : undefined;
-  if (selfReported === true && !recomputed.windowValid) {
-    problems.push('self-report-conflict: windowValid=true contradicted by outerMeta recomputation');
+  if (!recomputationThrew && !recomputed.windowValid) {
+    problems.push(`recomputation-window-invalid: failedChecks=${recomputed.failedChecks.join(',') || 'unknown'}`);
   }
-  const structOk = missingFields.length === 0 && problems.every((p) => !p.startsWith('sampleCounts'));
+
+  const readSelfReport = (field) => {
+    if (!present.has(field)) return { reported: false, invalid: false, isFalse: false, value: undefined };
+    if (!hasOwn(snapshot, field)) return { reported: true, invalid: true, isFalse: false, value: READ_FAILED };
+    const value = ownProp(snapshot, field);
+    if (typeof value !== 'boolean') return { reported: true, invalid: true, isFalse: false, value };
+    return { reported: true, invalid: false, isFalse: value === false, value };
+  };
+  const selfWin = readSelfReport('windowValid');
+  const selfExcl = readSelfReport('exclusiveWindow');
+  let selfReportInvalid = false;
+  if (selfWin.reported) {
+    if (selfWin.invalid) {
+      selfReportInvalid = true;
+      problems.push(`self-report-invalid: outerMeta.windowValid must be boolean, got ${describeValue(selfWin.value)}`);
+    } else if (selfWin.value === false) {
+      problems.push(
+        recomputed.windowValid
+          ? 'self-report-conflict: outerMeta.windowValid=false contradicts recomputed windowValid=true'
+          : 'self-report-conflict: outerMeta.windowValid=false rejects the window (recomputed.windowValid=false)',
+      );
+    } else if (!recomputed.windowValid) {
+      problems.push('self-report-conflict: windowValid=true contradicted by outerMeta recomputation');
+    }
+  }
+  if (selfExcl.reported) {
+    if (selfExcl.invalid) {
+      selfReportInvalid = true;
+      problems.push(`self-report-invalid: outerMeta.exclusiveWindow must be boolean, got ${describeValue(selfExcl.value)}`);
+    } else if (selfExcl.value === false) {
+      problems.push(
+        recomputed.exclusiveWindow
+          ? 'self-report-conflict: outerMeta.exclusiveWindow=false contradicts recomputed exclusiveWindow=true'
+          : 'self-report-conflict: outerMeta.exclusiveWindow=false rejects the window (recomputed.exclusiveWindow=false)',
+      );
+    } else if (!recomputed.exclusiveWindow) {
+      problems.push('self-report-conflict: exclusiveWindow=true contradicted by outerMeta recomputation');
+    }
+  }
+
+  const structOk = missingFields.length === 0
+    && snapshotFailures.length === 0
+    && shapeProblems.length === 0
+    && sampleCountProblems.length === 0
+    && !selfReportInvalid;
+  const exclusiveWindow = structOk
+    && recomputed.exclusiveWindow
+    && !selfExcl.isFalse
+    && !selfExcl.invalid;
+  const windowValid = exclusiveWindow
+    && recomputed.windowValid
+    && !selfWin.isFalse
+    && !selfWin.invalid;
   return deepFreeze({
     structOk,
-    windowValid: structOk && recomputed.windowValid,
-    exclusiveWindow: structOk && recomputed.exclusiveWindow,
+    windowValid,
+    exclusiveWindow,
     failedChecks: recomputed.failedChecks,
     checks: recomputed.checks,
     missingFields,
+    snapshotFailures,
     problems,
   });
 }
