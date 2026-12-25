@@ -199,6 +199,80 @@ test('adversarial-4: conflicting open selectors are rejected instead of silently
   assert.equal(openTemplatePackage(bytes, { templateIndex: 1, templateId: 20, templateKeyU32: 202 }).templateIndex, 1);
 });
 
+test('adversarial-6: builder omitted-id/key default paths do not collide with explicit ids (P2-1/P2-2)', () => {
+  // P2-2：变体行省略 templateKeyU32 时默认键不再等于 templateId（变体豁免放行），且键值互相区分
+  const variantBytes = buildTemplatePackage({
+    templates: [
+      { templateId: 5, defaultBytes: { f32: [1] } },
+      { templateId: 5, variantKey: 'other', defaultBytes: { f32: [2] } },
+      { templateId: 5, variantKey: 'third', defaultBytes: { f32: [3] } },
+    ],
+  });
+  const vds = openTemplateDescriptors(variantBytes);
+  assert.equal(vds.length, 3);
+  assert.deepEqual(vds.map((d) => d.templateId), [5, 5, 5]);
+  assert.deepEqual(vds.map((d) => d.variantKey), [null, 'other', 'third']);
+  assert.equal(new Set(vds.map((d) => d.templateKeyU32)).size, 3, 'omitted variant keys must be mutually distinct');
+  // 基础行（省略键）保持默认键 == templateId 的既成派生
+  assert.equal(vds[0].templateKeyU32, 5);
+
+  // P2-1：第一行显式 id=1、第二行省略 templateId（默认取下标 1）——字节中两行 templateId 同为 1
+  // 是真身份冲突：builder 必须在写出前诚实拒绝，且报错须点名省略行是默认下标撞号（R1 前为无信息
+  // 的通用 duplicate 报错；R1 后误拒面在于省略形态无回归）。任一侧去重放松都会让同 id 双行落盘，
+  // 违反 loader 字节层去重，故此处不放行、只补默认来源的报错与回归固化。
+  assert.throws(() => buildTemplatePackage({
+    templates: [
+      { templateId: 1, defaultBytes: { f32: [1] } },
+      { defaultBytes: { f32: [2] } },
+    ],
+  }), /duplicate templateId 1.*omits templateId.*defaults to 1/i);
+
+  // 对称形态：第一行省略（默认 0）、第二行显式 id=0——显式行撞默认行，builder 同样当场拒绝
+  assert.throws(() => buildTemplatePackage({
+    templates: [
+      { defaultBytes: { f32: [1] } },
+      { templateId: 0, defaultBytes: { f32: [2] } },
+    ],
+  }), /duplicate templateId 0/i);
+
+  // 省略 templateId 但显式 templateKeyU32 区分、且显式 id 不撞默认下标时全行放行（省略形态合法面）
+  const omittedOk = buildTemplatePackage({
+    templates: [
+      { templateKeyU32: 101, defaultBytes: { f32: [1] } },
+      { templateKeyU32: 202, defaultBytes: { f32: [2] } },
+    ],
+  });
+  assert.deepEqual(openTemplateDescriptors(omittedOk).map((d) => d.templateId), [0, 1]);
+
+  // 既有真冲突仍拒绝：builder 默认键豁免不放宽显式键双拒与 loader 双拒
+  assert.throws(() => buildTemplatePackage({
+    templates: [
+      { templateKeyU32: 9, templateId: 5, defaultBytes: { f32: [1] } },
+      { templateKeyU32: 9, templateId: 5, variantKey: 'other', defaultBytes: { f32: [2] } },
+    ],
+  }), /duplicate templateKeyU32/i);
+  assert.throws(() => buildTemplatePackage({
+    templates: [
+      { templateKeyU32: 1, templateId: 5, defaultBytes: { f32: [1] } },
+      { templateKeyU32: 2, templateId: 5, defaultBytes: { f32: [2] } },
+    ],
+  }), /duplicate templateId/i);
+});
+
+test('adversarial-7: null selectors are uniformly treated as unset (P2-3)', () => {
+  const bytes = fixture();
+  assert.equal(openTemplatePackage(bytes, { templateId: null }).templateIndex, 0);
+  assert.equal(openTemplatePackage(bytes, { templateKeyU32: null }).templateIndex, 0);
+  assert.equal(openTemplatePackage(bytes, { templateIndex: null }).templateIndex, 0);
+  assert.equal(openTemplatePackage(bytes, { templateId: null, templateIndex: 1 }).templateIndex, 1);
+  assert.equal(openTemplatePackage(bytes, { templateKeyU32: null, templateId: 20 }).templateIndex, 1);
+  assert.equal(openTemplatePackage(bytes, { templateIndex: null, templateId: null, templateKeyU32: null }).templateIndex, 0);
+  // 统一 null 语义不放宽其余拒绝：冲突多选择器与未命中仍抛错
+  assert.throws(() => openTemplatePackage(bytes, { templateIndex: 1, templateId: 10 }), /conflicting template selector/i);
+  assert.throws(() => openTemplatePackage(bytes, { templateId: 999 }), /templateId 999 not found/i);
+  assert.throws(() => openTemplatePackage(bytes, { templateKeyU32: 999 }), /templateKeyU32 999 not found/i);
+});
+
 test('adversarial-5: accepted-state matrix (documented tolerance stays accepted, structure stays rejected)', () => {
   const clean = fixture();
   // 已登记宽容面：未知/未消费区段、状态 ops 范围重叠、未达区段尾部垃圾、EnvBind 未校验均为既成口径

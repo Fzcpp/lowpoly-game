@@ -628,8 +628,8 @@ function resolveTemplateIndex(ctx, options, label) {
   const count = ctx.templatesMeta.length;
   const opts = options || {};
   const hasIndex = opts.templateIndex !== undefined && opts.templateIndex !== null;
-  const hasId = opts.templateId !== undefined;
-  const hasKey = opts.templateKeyU32 !== undefined;
+  const hasId = opts.templateId !== undefined && opts.templateId !== null;
+  const hasKey = opts.templateKeyU32 !== undefined && opts.templateKeyU32 !== null;
   if (!hasIndex && !hasId && !hasKey) {
     if (count === 0) throw new RangeError(`${label}: package contains no templates`);
     return 0;
