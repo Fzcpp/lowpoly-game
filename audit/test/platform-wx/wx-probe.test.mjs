@@ -1,6 +1,8 @@
 // M288: L3 探针（wx-entry runL3Probe + tools/wx-build 生成启动器内联探针）
 // 纯 Node 单测（L1-static-host-shim 口径）：只断言日志格式/报告结构/AIR1
 // 读取与能力触达形态，不证明微信模拟器（L3）或真机（L4）结论。
+// R2 增补：workers/wasmUrl/font 校验前置（非法值不清空旧产物）、--wasm/--font
+// 宿主文件拷入包并校验存在、loadFont 无资产时 skipped（不再无条件 ENOENT）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,7 +12,15 @@ import vm from 'node:vm';
 
 import { PROBE_LOG_PREFIX, createWxEntry } from '../../src/platform/wx/wx-entry.mjs';
 import { createWxEnv } from '../../src/platform/wx/wx-env.mjs';
-import { buildWxPackage } from '../../tools/wx-build/build-wx.mjs';
+import {
+  WX_BUILD_MARKER_FILE,
+  WxBuildError,
+  buildWxPackage,
+  parseBuildWxArgs,
+  validateFontPath,
+  validateWasmUrl,
+  validateWorkersOption,
+} from '../../tools/wx-build/build-wx.mjs';
 import { buildMinimalAir1BytesForTest } from './helpers.mjs';
 
 const AIR1_LOG_RE = /^\[audit-wx-build\] air1 sections=\d+ bytes=\d+ pool=ok poolCount=\d+ name=\S+$/m;
@@ -52,14 +62,25 @@ test('runL3Probe logs air1 section/bytes/pool and reports structured fields', as
   assert.equal(report.air1.pool, 'ok');
   assert.equal(report.air1.poolCount, 1);
   assert.ok(seen.some((l) => AIR1_LOG_RE.test(l)), `air1 log line missing: ${seen.join(' | ')}`);
-  // wasm 无资产 → skipped（不伪造 ok）；loadFont 探针路径无种子文件 → null；
-  // canvas2d 走 shim getContext('2d') + measureText → ok。
+  // wasm/loadFont 无资产 → skipped（不伪造 ok，更不凭空路径调用 loadFont，
+  // R2 P2-3）；canvas2d 走 shim getContext('2d') + measureText → ok。
   assert.equal(report.wasm.status, 'skipped');
-  assert.equal(report.loadFont.status, 'null');
+  assert.equal(report.loadFont.status, 'skipped');
   assert.equal(report.canvas2d.status, 'ok');
   assert.ok(seen.some((l) => l.includes('probe wasm skipped')));
-  assert.ok(seen.some((l) => l.includes('probe loadFont family=null')));
+  assert.ok(seen.some((l) => l.includes('probe loadFont skipped: no font asset in package')));
   assert.ok(seen.some((l) => l.includes('probe canvas2d ok measure=')));
+});
+
+test('runL3Probe loadFont is gated on explicit fontPath (null on missing file, invalid on .. path)', async () => {
+  const { entry } = makeProbeEnv();
+  await entry.loadSubpackage('audit-smoke');
+
+  const missing = entry.runL3Probe('audit-smoke', { log: () => undefined, fontPath: 'fonts/no-such.ttf' });
+  assert.equal(missing.loadFont.status, 'null', 'explicit fontPath with no file in host fs → null (wx.loadFont real call)');
+
+  const bad = entry.runL3Probe('audit-smoke', { log: () => undefined, fontPath: '../secret.ttf' });
+  assert.equal(bad.loadFont.status, 'invalid', '.. font path must be rejected without calling wx.loadFont');
 });
 
 test('runL3Probe with seeded font reports ok family and stable log format', async () => {
@@ -110,15 +131,19 @@ test('runL3Probe wasm path: invalid suffix and fake host ok/error branches', asy
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(failed.wasm.status, 'error');
   assert.match(failed.wasm.message, /only support file type/);
+
+  const traversal = entry.runL3Probe('audit-smoke', { log: silent, wasmUrl: '../kernel.wasm' });
+  assert.equal(traversal.wasm.status, 'invalid', '.. wasm path must be invalid, not instantiated');
 });
 
-test('generated launcher probe logs air1/loadFont/canvas2d in a full wx host, wasm skipped without asset', () => {
+test('generated launcher probe logs air1/loadFont/canvas2d in a full wx host, wasm+font skipped without assets', () => {
   withTempDir('audit-wx-probe-launcher-', (tmp) => {
     buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/probe' });
     const outDir = path.join(tmp, 'out', 'probe');
     const src = fs.readFileSync(path.join(outDir, 'game.js'), 'utf8');
     const air1 = fs.readFileSync(path.join(outDir, 'games', 'audit-smoke', 'package.bin'));
     const logs = [];
+    let loadFontCalls = 0;
     const files = new Map([['games/audit-smoke/package.bin', new Uint8Array(air1)]]);
     const sandbox = {
       console: { log: (m) => logs.push(String(m)), error: (m) => logs.push(`ERR ${String(m)}`) },
@@ -137,7 +162,7 @@ test('generated launcher probe logs air1/loadFont/canvas2d in a full wx host, wa
             },
           };
         },
-        loadFont() { return null; },
+        loadFont() { loadFontCalls += 1; return null; },
         createCanvas() {
           return { getContext: () => ({ measureText: (t) => ({ width: String(t).length * 8 }) }) };
         },
@@ -149,21 +174,30 @@ test('generated launcher probe logs air1/loadFont/canvas2d in a full wx host, wa
     assert.ok(logs.some((l) => l.includes('[audit-wx-build] subpackage loaded: audit-smoke')));
     assert.ok(AIR1_LOG_RE.test(joined), `launcher air1 line missing: ${joined}`);
     assert.ok(joined.includes('probe wasm skipped: no wasm asset in package'));
-    assert.ok(joined.includes('probe loadFont family=null'));
+    // R2 P2-3：无字体资产时只打 skipped 且绝不调用 wx.loadFont（不再产生
+    // 模拟器 [error] ENOENT 行）。
+    assert.ok(joined.includes('probe loadFont skipped: no font asset in package'));
+    assert.equal(loadFontCalls, 0, 'launcher must not call wx.loadFont without a packaged font asset');
     assert.ok(joined.includes('probe canvas2d ok measure=16'));
   });
 });
 
 test('generated launcher with --wasm asset probes WXWebAssembly.instantiate by package path', () => {
   withTempDir('audit-wx-probe-wasm-', (tmp) => {
-    buildWxPackage({
+    // R2 P2-2：--wasm 是宿主文件路径，构建时拷入包内（默认包内路径 = basename）。
+    const wasmHostPath = path.join(tmp, 'kernel.wasm.br');
+    fs.writeFileSync(wasmHostPath, Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+    const built = buildWxPackage({
       cwd: tmp,
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/probe-wasm',
-      wasmUrl: 'kernel.wasm.br',
+      wasmSource: wasmHostPath,
     });
+    assert.equal(built.gate.pass, true);
+    assert.deepEqual(built.buildInfo.assets.map((a) => a.dest), ['kernel.wasm.br']);
     const outDir = path.join(tmp, 'out', 'probe-wasm');
+    assert.ok(fs.existsSync(path.join(outDir, 'kernel.wasm.br')), 'host wasm must be copied into the package');
     const src = fs.readFileSync(path.join(outDir, 'game.js'), 'utf8');
     const air1 = fs.readFileSync(path.join(outDir, 'games', 'audit-smoke', 'package.bin'));
     const logs = [];
@@ -238,4 +272,152 @@ test('build defaults: game.json omits empty workers, --appid injects verbatim, p
     const manifest3 = JSON.parse(fs.readFileSync(path.join(tmp, 'out', 'wk', 'game.json'), 'utf8'));
     assert.equal(manifest3.workers, 'workers');
   });
+});
+
+test('R2 P2-1: invalid workers/wasmUrl/font/asset opts are rejected before clean (previous build survives, no half-built out)', () => {
+  withTempDir('audit-wx-probe-r2-early-', (tmp) => {
+    const outRel = 'out/keep';
+    const outAbs = path.join(tmp, 'out', 'keep');
+    const first = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel });
+    assert.equal(first.gate.pass, true);
+    const beforeGameJs = fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8');
+    const beforeManifest = fs.readFileSync(path.join(outAbs, 'game.json'), 'utf8');
+    const isCode = (code) => (e) => e instanceof WxBuildError && e.code === code;
+
+    const cases = [
+      [{ workers: [] }, 'WX_BUILD_INVALID_WORKERS'],
+      [{ workers: '  ' }, 'WX_BUILD_INVALID_WORKERS'],
+      [{ workers: ['workers', ''] }, 'WX_BUILD_INVALID_WORKERS'],
+      [{ wasmSource: path.join(tmp, 'kernel.wasm.br'), wasmUrl: 'kernel.wasm?v=1' }, 'WX_BUILD_INVALID_WASM_URL'],
+      [{ wasmSource: path.join(tmp, 'kernel.wasm.br'), wasmUrl: '../kernel.wasm.br' }, 'WX_BUILD_INVALID_WASM_URL'],
+      [{ wasmUrl: 'kernel.wasm.br' }, 'WX_BUILD_ASSET_NOT_IN_PACKAGE'],
+      [{ fontPath: '../secret.ttf' }, 'WX_BUILD_INVALID_FONT_PATH'],
+      [{ fontSource: path.join(tmp, 'missing.ttf'), fontPath: 'fonts/missing.ttf' }, 'WX_BUILD_ASSET_NOT_FOUND'],
+    ];
+    // wasmSource 宿主文件须真实存在，才能走进 wasm-out 校验分支。
+    fs.writeFileSync(path.join(tmp, 'kernel.wasm.br'), Uint8Array.from([0x00, 0x61, 0x73, 0x6d]));
+    for (const [extra, code] of cases) {
+      assert.throws(
+        () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, ...extra }),
+        isCode(code),
+        `expected ${code} for ${JSON.stringify(extra)}`,
+      );
+      assert.equal(fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8'), beforeGameJs, `previous game.js destroyed by ${code}`);
+      assert.equal(fs.readFileSync(path.join(outAbs, 'game.json'), 'utf8'), beforeManifest, `previous game.json destroyed by ${code}`);
+      assert.ok(fs.existsSync(path.join(outAbs, WX_BUILD_MARKER_FILE)), `marker lost after ${code}`);
+      assert.ok(fs.existsSync(path.join(outAbs, 'games', 'audit-smoke', 'package.bin')), `subpackage lost after ${code}`);
+    }
+
+    // 无既有产物的目录：非法值同样不留下半成品。
+    const freshRel = 'out/fresh-bad';
+    assert.throws(
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: freshRel, wasmUrl: 'kernel.wasm?v=1' }),
+      isCode('WX_BUILD_INVALID_WASM_URL'),
+    );
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 'fresh-bad', 'game.json')), false);
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 'fresh-bad', 'game.js')), false);
+  });
+});
+
+test('R2 P2-2: --wasm/--font host files are copied to package paths (defaults + overrides), declared-only paths must pre-exist', () => {
+  withTempDir('audit-wx-probe-r2-assets-', (tmp) => {
+    const wasmHost = path.join(tmp, 'k.wasm');
+    fs.writeFileSync(wasmHost, Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x99]));
+    const fontHost = path.join(tmp, 'probe.ttf');
+    fs.writeFileSync(fontHost, Uint8Array.from([0x00, 0x01, 0x00, 0x00, 0x42]));
+
+    const def = buildWxPackage({
+      cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/assets-def',
+      wasmSource: wasmHost, fontSource: fontHost,
+    });
+    assert.equal(def.gate.pass, true);
+    assert.deepEqual(def.buildInfo.assets.map((a) => a.dest), ['k.wasm', 'fonts/probe.ttf']);
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 'assets-def', 'k.wasm')));
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 'assets-def', 'fonts', 'probe.ttf')));
+    const launcherDef = fs.readFileSync(path.join(tmp, 'out', 'assets-def', 'game.js'), 'utf8');
+    assert.ok(launcherDef.includes('var FONT_PATH = "fonts/probe.ttf";'), 'launcher must embed the packaged font path');
+
+    const over = buildWxPackage({
+      cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/assets-over',
+      wasmSource: wasmHost, wasmUrl: 'native/kernel.wasm.br', fontSource: fontHost, fontPath: 'fonts/custom.ttf',
+    });
+    assert.equal(over.gate.pass, true);
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 'assets-over', 'native', 'kernel.wasm.br')));
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 'assets-over', 'fonts', 'custom.ttf')));
+
+    // 仅声明包内路径（无宿主源）且 outDir 无该文件：显式拒绝，不生成缺资产的包。
+    assert.throws(
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/assets-preseed', wasmUrl: 'kernel.wasm.br' }),
+      (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_ASSET_NOT_IN_PACKAGE',
+    );
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 'assets-preseed', 'game.js')), false);
+  });
+
+  withTempDir('audit-wx-probe-r2-preseed-', (tmp) => {
+    const outAbs = path.join(tmp, 'out', 'pre');
+    fs.mkdirSync(outAbs, { recursive: true });
+    fs.writeFileSync(path.join(outAbs, 'kernel.wasm.br'), Uint8Array.from([0x00, 0x61, 0x73, 0x6d]));
+    fs.writeFileSync(path.join(outAbs, WX_BUILD_MARKER_FILE), '{}\n');
+    const r = buildWxPackage({
+      cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/pre', wasmUrl: 'kernel.wasm.br',
+    });
+    assert.equal(r.gate.pass, true);
+    assert.ok(fs.existsSync(path.join(outAbs, 'kernel.wasm.br')), 'pre-existing package asset must be kept (only known generated entries refresh)');
+  });
+});
+
+test('R2 P2-3: launcher with packaged font calls wx.loadFont(FONT_PATH); validators reject traversal/bad suffix', () => {
+  withTempDir('audit-wx-probe-r2-font-', (tmp) => {
+    const fontHost = path.join(tmp, 'probe.ttf');
+    fs.writeFileSync(fontHost, Uint8Array.from([0x00, 0x01, 0x00, 0x00, 0x42]));
+    buildWxPackage({
+      cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/fontprobe',
+      fontSource: fontHost,
+    });
+    const outDir = path.join(tmp, 'out', 'fontprobe');
+    const src = fs.readFileSync(path.join(outDir, 'game.js'), 'utf8');
+    const air1 = fs.readFileSync(path.join(outDir, 'games', 'audit-smoke', 'package.bin'));
+    const logs = [];
+    const fontCalls = [];
+    const sandbox = {
+      console: { log: (m) => logs.push(String(m)), error: (m) => logs.push(`ERR ${String(m)}`) },
+      module: { exports: {} },
+      exports: {},
+      wx: {
+        loadSubpackage(opts) { if (opts && typeof opts.success === 'function') opts.success({}); },
+        getFileSystemManager() {
+          return {
+            readFileSync(p) {
+              if (p === 'games/audit-smoke/package.bin') return new Uint8Array(air1);
+              throw new Error(`no such file ${p}`);
+            },
+          };
+        },
+        loadFont(p) { fontCalls.push(p); return 'audit-probe'; },
+        createCanvas: () => ({ getContext: () => null }),
+      },
+    };
+    vm.createContext(sandbox);
+    assert.doesNotThrow(() => vm.runInContext(src, sandbox));
+    assert.deepEqual(fontCalls, ['fonts/probe.ttf'], 'explicit packaged font must be really loaded via wx.loadFont');
+    assert.ok(logs.some((l) => l.includes('probe loadFont family=audit-probe')), `font ok line missing: ${logs.join(' | ')}`);
+  });
+
+  // 纯校验器分支（R2 非阻塞项补测）。
+  const isCode = (code) => (e) => e instanceof WxBuildError && e.code === code;
+  assert.equal(validateWorkersOption(''), undefined, 'empty string workers omitted (not an error)');
+  assert.equal(validateWorkersOption('workers'), 'workers');
+  assert.throws(() => validateWorkersOption([]), isCode('WX_BUILD_INVALID_WORKERS'));
+  assert.throws(() => validateWorkersOption('  '), isCode('WX_BUILD_INVALID_WORKERS'));
+  assert.equal(validateWasmUrl('kernel.wasm.br'), 'kernel.wasm.br');
+  assert.throws(() => validateWasmUrl('../kernel.wasm'), isCode('WX_BUILD_INVALID_WASM_URL'));
+  assert.throws(() => validateWasmUrl('kernel.wasm?v=1'), isCode('WX_BUILD_INVALID_WASM_URL'));
+  assert.equal(validateFontPath('fonts/probe.ttf'), 'fonts/probe.ttf');
+  assert.throws(() => validateFontPath('../secret.ttf'), isCode('WX_BUILD_INVALID_FONT_PATH'));
+  const opts = parseBuildWxArgs(['--synthetic', '--wasm', 'h.wasm', '--wasm-out', 'k.wasm.br', '--font', 'f.ttf', '--font-out', 'fonts/f.ttf']);
+  assert.equal(opts.wasmSource, 'h.wasm');
+  assert.equal(opts.wasmUrl, 'k.wasm.br');
+  assert.equal(opts.fontSource, 'f.ttf');
+  assert.equal(opts.fontPath, 'fonts/f.ttf');
+  assert.equal(PROBE_LOG_PREFIX, '[audit-wx-build]');
 });
