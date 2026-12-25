@@ -16,6 +16,8 @@ import {
 } from './env-state.mjs';
 
 const VP_GEOM_MASK = ENV_W | ENV_H | ENV_DPR | ENV_ORIENTATION | ENV_ASPECT;
+const VP_AXIS_MASK = ENV_W | ENV_H;
+const NON_AXIS_MASK = ~(ENV_W | ENV_H | ENV_ORIENTATION | ENV_ASPECT);
 
 const ENV_BIT_LIST = [
   ENV_W,
@@ -549,6 +551,7 @@ export class EnvDependencyRegistry {
 
   _instanceAxisHit(entry, info, changedEnvBits) {
     if (!info) return true;
+    if ((changedEnvBits & NON_AXIS_MASK & entry.envMask) !== 0) return true;
     if (info.dependsOnViewport === false) return false;
     if (Array.isArray(info.dims) && info.dims.length > 0) {
       if (info.dims.includes('width') && (changedEnvBits & ENV_W)) return true;
@@ -556,7 +559,7 @@ export class EnvDependencyRegistry {
       return false;
     }
     if (info.allViewport) return true;
-    return (changedEnvBits & (ENV_W | ENV_H)) !== 0;
+    return (changedEnvBits & VP_AXIS_MASK) !== 0;
   }
 
   _makeTemplateAction(entry, affected, templateFlips, changedEnvBits, nextSnapshot, prevSnapshot, info = null) {
@@ -673,6 +676,8 @@ export class EnvDependencyRegistry {
     if (schedulerEnvChanged && typeof scheduler.invalidateG0 === 'function') {
       for (const info of this.instances.values()) {
         if (!affectedSet.has(info.templateId)) continue;
+        const entry = this.templates.get(info.templateId);
+        if (!entry || !this._instanceAxisHit(entry, info, changedEnvBits)) continue;
         const record = scheduler.getInstance ? scheduler.getInstance(info.instanceId) : null;
         if (record && record.g0) scheduler.invalidateG0(record);
       }

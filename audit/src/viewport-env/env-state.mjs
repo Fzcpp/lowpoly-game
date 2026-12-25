@@ -631,7 +631,7 @@ function parseResolutionLiteral(raw) {
   if (!m) return null;
   const n = Number(m[1]);
   const unit = m[2].toLowerCase();
-  if (!Number.isFinite(n)) return null;
+  if (!Number.isFinite(n) || n < 0) return null;
   if (unit === 'dpi') return n / 96;
   if (unit === 'dpcm') return (n * 2.54) / 96;
   return n;
@@ -743,6 +743,11 @@ function invertRangeOp(op) {
 
 function parseCondition(rawInner) {
   const inner = rawInner.trim().toLowerCase();
+  const colonIdx = inner.indexOf(':');
+  if (colonIdx >= 0 && /(<=|>=|<|>|=)/.test(inner.slice(colonIdx + 1))) {
+    const info = classifyFeature(inner.slice(0, colonIdx).trim());
+    return { evaluate: () => false, mask: info.mask };
+  }
   const chainedMatch = /^(.+?)\s*(<=|>=|<|>|=)\s*([a-z][\w-]*)\s*(<=|>=|<|>|=)\s*(.+)$/.exec(inner);
   if (chainedMatch) {
     const leftText = chainedMatch[1].trim();

@@ -10,7 +10,7 @@ import {
   computeEnvMaskFromMediaQueries,
 } from '../../src/viewport-env/env-state.mjs';
 import { EnvDependencyRegistry } from '../../src/viewport-env/dependency-tracker.mjs';
-import { LayoutScheduler, DIRTY_CLEAN } from '../../src/layout-scheduler/scheduler.mjs';
+import { LayoutScheduler, DIRTY_CLEAN, DIRTY_LAYOUT } from '../../src/layout-scheduler/scheduler.mjs';
 
 test('值在前的范围比较方向正确：(600px <= width) 等价 (min-width: 600px)', () => {
   const env = createEnvState({ width: 800, height: 600 });
@@ -144,4 +144,137 @@ test('别名与快照一致：any-hover 覆盖不改 hover、devicePixelRatio �
   assert.deepEqual(res.mediaFlips, [
     { templateId: 't-dpr', query: '(resolution: 2dppx)', from: false, to: true },
   ]);
+});
+
+function makeSchedulerSession() {
+  return {
+    sendFull() { return { status: 0 }; },
+    sendDelta() { return { status: 0, boxesSoA: { rects: [0, 0, 10, 10] } }; },
+  };
+}
+
+test('轴限制不得吞 rootPx：width 轴实例在 rootPx 引起 40rem 翻转时为 media-flip 且调度器标脏 (P1/P5)', () => {
+  const reg = new EnvDependencyRegistry({ envState: { width: 800, height: 600, rootPx: 16 } });
+  reg.registerTemplate('t-rem', { mediaQueries: ['(min-width: 40rem)'] });
+  reg.registerInstance('i-w', { templateId: 't-rem', viewportDependencies: ['width'] });
+  const res = reg.applyEnvChange({ rootPx: 25 });
+  assert.deepEqual(res.mediaFlips, [
+    { templateId: 't-rem', query: '(min-width: 40rem)', from: true, to: false },
+  ]);
+  const action = res.actions.find((a) => a.instanceId === 'i-w');
+  assert.equal(action.action, 'media-flip', 'rootPx-caused flip must not be suppressed by width-axis filter');
+
+  const scheduler = new LayoutScheduler({ session: makeSchedulerSession() });
+  scheduler.setViewport(800, 600, 16);
+  scheduler.registerInstance({
+    instanceId: 'i-w',
+    templateId: 't-rem',
+    relativeRects: [0, 0, 100, 40],
+    originX: 10,
+    originY: 20,
+    cbW: 300,
+    cbH: 600,
+    rootPx: 16,
+  });
+  const reg2 = new EnvDependencyRegistry({ envState: { width: 800, height: 600, rootPx: 16 } });
+  reg2.registerTemplate('t-rem', { mediaQueries: ['(min-width: 40rem)'] });
+  reg2.registerInstance('i-w', { templateId: 't-rem', viewportDependencies: ['width'] });
+  reg2.bindLayoutScheduler(scheduler);
+  reg2.applyEnvChange({ rootPx: 25 });
+  assert.equal(scheduler.getInstance('i-w').dirtyLevel, DIRTY_LAYOUT, 'scheduler record must dirty on rootPx change');
+});
+
+test('轴限制不得吞 dpr：width 轴实例在 resolution 翻转时为 media-flip (P2)', () => {
+  const reg = new EnvDependencyRegistry({ envState: { width: 800, height: 600, dpr: 1 } });
+  reg.registerTemplate('t-res', { mediaQueries: ['(resolution: 2dppx)'] });
+  reg.registerInstance('i-w', { templateId: 't-res', viewportDependencies: ['width'] });
+  const res = reg.applyEnvChange({ dpr: 2 });
+  assert.deepEqual(res.mediaFlips, [
+    { templateId: 't-res', query: '(resolution: 2dppx)', from: false, to: true },
+  ]);
+  const action = res.actions.find((a) => a.instanceId === 'i-w');
+  assert.equal(action.action, 'media-flip', 'dpr-caused flip must not be suppressed by width-axis filter');
+});
+
+test('dependsOnViewport:false 不吞 rootPx/dpr 依赖：relayout 且调度器标脏 (P3/P10)', () => {
+  const scheduler = new LayoutScheduler({ session: makeSchedulerSession() });
+  scheduler.setViewport(800, 600, 16);
+  for (const [instanceId, templateId] of [['i-root', 't-root'], ['i-dprlay', 't-dprlay']]) {
+    scheduler.registerInstance({
+      instanceId,
+      templateId,
+      relativeRects: [0, 0, 100, 40],
+      originX: 10,
+      originY: 20,
+      cbW: 300,
+      cbH: 600,
+      rootPx: 16,
+    });
+  }
+  const reg = new EnvDependencyRegistry({ envState: { width: 800, height: 600, rootPx: 16, dpr: 1 } });
+  reg.registerTemplate('t-root', { mediaQueries: [], usesRootPx: true });
+  reg.registerTemplate('t-dprlay', { mediaQueries: [], usesDpr: true });
+  reg.registerInstance('i-root', { templateId: 't-root', dependsOnViewport: false });
+  reg.registerInstance('i-dprlay', { templateId: 't-dprlay', dependsOnViewport: false });
+  reg.bindLayoutScheduler(scheduler);
+
+  const res = reg.applyEnvChange({ rootPx: 20, dpr: 2 });
+  for (const instanceId of ['i-root', 'i-dprlay']) {
+    const action = res.actions.find((a) => a.instanceId === instanceId);
+    assert.equal(action.action, 'relayout', `${instanceId} must relayout on its non-geometric dependency change`);
+    assert.equal(scheduler.getInstance(instanceId).dirtyLevel, DIRTY_LAYOUT, `${instanceId} record must dirty in scheduler`);
+  }
+});
+
+test('dependsOnViewport:false 不吞 hover 离散位：hover 翻转仍为 media-flip (R2)', () => {
+  const reg = new EnvDependencyRegistry({ envState: { width: 800, height: 600, hover: 'hover' } });
+  reg.registerTemplate('t-hover', { mediaQueries: ['(hover: none)'] });
+  reg.registerInstance('i-f', { templateId: 't-hover', dependsOnViewport: false });
+  const res = reg.applyEnvChange({ hover: 'none' });
+  assert.deepEqual(res.mediaFlips, [
+    { templateId: 't-hover', query: '(hover: none)', from: false, to: true },
+  ]);
+  const action = res.actions.find((a) => a.instanceId === 'i-f');
+  assert.equal(action.action, 'media-flip', 'hover flip must not be suppressed by dependsOnViewport:false');
+});
+
+test('invalidateG0 回退路径与主路径轴判定一致：opted-out 跳过、rootPx 命中放行 (P1-2)', () => {
+  const invalidated = [];
+  const fakeScheduler = {
+    records: new Map(),
+    getInstance(id) { return this.records.get(id); },
+    invalidateG0(record) { invalidated.push(record.instanceId); record.g0 = null; },
+  };
+  fakeScheduler.records.set('i-fb', { instanceId: 'i-fb', g0: {} });
+  fakeScheduler.records.set('i-fb-root', { instanceId: 'i-fb-root', g0: {} });
+
+  const reg = new EnvDependencyRegistry({ envState: { width: 800, height: 600, rootPx: 16 } });
+  reg.registerTemplate('t-h', { mediaQueries: ['(max-height: 850px)'] });
+  reg.registerTemplate('t-root', { mediaQueries: [], usesRootPx: true });
+  reg.registerInstance('i-fb', { templateId: 't-h', dependsOnViewport: false });
+  reg.registerInstance('i-fb-root', { templateId: 't-root', dependsOnViewport: false });
+  reg.bindLayoutScheduler(fakeScheduler);
+
+  const res = reg.applyEnvChange({ height: 900 });
+  const action = res.actions.find((a) => a.instanceId === 'i-fb');
+  assert.equal(action.action, 'keep-g0');
+  assert.deepEqual(invalidated, [], 'opted-out instance must not be invalidated via fallback path');
+
+  reg.applyEnvChange({ rootPx: 20 });
+  assert.deepEqual(invalidated, ['i-fb-root'], 'rootPx-dependent instance must still be invalidated via fallback path');
+});
+
+test('负 resolution 判非法：(min-resolution: -2dppx) 恒 false 且掩码仍跟踪 ENV_DPR (R2 P2)', () => {
+  const env = createEnvState({ width: 800, height: 600, dpr: 1 });
+  assert.equal(evaluateMediaQuery('(min-resolution: -2dppx)', env), false);
+  assert.equal(evaluateMediaQuery('(resolution: -1dppx)', env), false);
+  assert.equal(computeEnvMaskFromMediaQueries(['(min-resolution: -2dppx)']) & ENV_DPR, ENV_DPR);
+});
+
+test('冒号形态保持恒 false 且不被范围解析误读：(width: 400px <= width) 与 (min-width: 400px <= width)', () => {
+  const env = createEnvState({ width: 800, height: 600 });
+  assert.equal(evaluateMediaQuery('(width: 400px <= width)', env), false);
+  assert.equal(evaluateMediaQuery('(min-width: 400px <= width)', env), false);
+  assert.equal(computeEnvMaskFromMediaQueries(['(width: 400px <= width)']) & ENV_W, ENV_W);
+  assert.equal(computeEnvMaskFromMediaQueries(['(min-width: 400px <= width)']) & ENV_W, ENV_W);
 });
