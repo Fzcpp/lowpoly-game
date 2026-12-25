@@ -183,6 +183,35 @@ test('ADV-5R5 compiled.unsupported/pseudoElementTargets 防别名：外部 push 
   assert.equal(c.toJSON().unsupported.length, 0);
 });
 
+test('ADV-5R6 unsupported[]/pseudoElementTargets[] 元素冻结：字段改写不得翻转 evaluateDetailed 或污染 toJSON', () => {
+  const miss = { self: { classes: ['other'] } };
+
+  const c = compileSelectorList('.card:made-up-pseudo');
+  const beforeDetailed = c.evaluateDetailed(miss);
+  const beforeJSON = JSON.stringify(c.toJSON());
+  assert.equal(Object.isFrozen(c.unsupported[0]), true);
+  try { c.unsupported[0].feature = 'bogus-feature'; } catch { /* frozen element */ }
+  try { c.unsupported[0].kind = 'bogus'; } catch { /* frozen element */ }
+  assert.equal(c.unsupported[0].feature, 'pseudo-class');
+  assert.deepEqual(c.evaluateDetailed(miss), beforeDetailed);
+  assert.equal(JSON.stringify(c.toJSON()), beforeJSON);
+
+  const cFail = compileSelectorList('', { collectErrors: true });
+  const beforeFailJSON = JSON.stringify(cFail.toJSON());
+  assert.equal(Object.isFrozen(cFail.unsupported[0]), true);
+  try { cFail.unsupported[0].feature = 'bogus-feature'; } catch { /* frozen element */ }
+  assert.equal(cFail.unsupported[0].feature, 'syntax');
+  assert.equal(JSON.stringify(cFail.toJSON()), beforeFailJSON);
+  assert.deepEqual(cFail.evaluateDetailed(miss).reasons, ['unsupported:syntax']);
+
+  const cTarget = compileSelectorList('.card::before');
+  assert.equal(Object.isFrozen(cTarget.pseudoElementTargets[0]), true);
+  try { cTarget.pseudoElementTargets[0].targetPseudo = '::bogus'; } catch { /* frozen element */ }
+  try { cTarget.pseudoElementTargets[0].selector = 'bogus'; } catch { /* frozen element */ }
+  assert.equal(cTarget.pseudoElementTargets[0].targetPseudo, 'before');
+  assert.equal(cTarget.pseudoElementTargets[0].selector, '.card::before');
+});
+
 test('ADV-6 options === null 不应崩溃：公开 API 容忍 null options', () => {
   assert.doesNotThrow(() => parseSelector('.a', null));
   assert.doesNotThrow(() => compileSelectorList('.a', null));

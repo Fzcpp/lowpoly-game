@@ -1190,23 +1190,23 @@ function toStructuredUnsupported(err, selectorText) {
   if (err && err.unsupported === true) {
     const feature = err.category || categorizeUnsupportedFeature(err.feature);
     const isHas = feature === 'has';
-    return {
+    return Object.freeze({
       selector: selectorText,
       reason: String(err.message || err),
       feature,
       rawFeature: err.feature || feature,
       kind: isHas ? 'has' : 'unsupported',
       l2OrL3: isHas ? 'L3' : 'L2',
-    };
+    });
   }
-  return {
+  return Object.freeze({
     selector: selectorText,
     reason: String((err && err.message) || err),
     feature: 'syntax',
     kind: 'syntax-error',
     syntax: true,
     l2OrL3: 'L2',
-  };
+  });
 }
 
 function branchContainsPseudoClassOutsideL1(chain) {
@@ -1297,7 +1297,7 @@ export function compileSelectorList(cssSelectorText, options = {}) {
           );
         }
         conditions.push(built);
-        pseudoElementTargets.push({ selector: branchText, targetPseudo: built.targetPseudo });
+        pseudoElementTargets.push(Object.freeze({ selector: branchText, targetPseudo: built.targetPseudo }));
         for (const pe of built.pseudoElements) {
           if (!seenPseudo.has(pe)) {
             seenPseudo.add(pe);
