@@ -608,7 +608,7 @@ function normalizeSingleMediaQuery(trimmed) {
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     const lowerToken = token.toLowerCase();
-    if (i === 0 && !token.startsWith('(')) {
+    if (!token.startsWith('(')) {
       if (lowerToken === 'screen' || lowerToken === 'all' || lowerToken === 'only screen' || lowerToken === 'only all') {
         continue;
       }
@@ -630,8 +630,8 @@ function normalizeSingleMediaQuery(trimmed) {
           unsupported.push(token);
           continue;
         }
-        if (feature === 'min-width') minWidth = px;
-        else maxWidth = px;
+        if (feature === 'min-width') minWidth = minWidth === undefined ? px : Math.max(minWidth, px);
+        else maxWidth = maxWidth === undefined ? px : Math.min(maxWidth, px);
         sawConstraint = true;
       } else {
         unsupported.push(token);
@@ -967,8 +967,5 @@ export function normalizeDeclaration(prop, rawValue) {
     return { prop: normalizedProp, raw, kind: 'unit', normalized: { value, unit: '' } };
   }
 
-  if (KEYWORD_LIST_RE.test(lower)) {
-    return { prop: normalizedProp, raw, kind: 'enum', normalized: lower };
-  }
   return unsupported;
 }

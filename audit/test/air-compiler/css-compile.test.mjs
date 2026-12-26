@@ -365,6 +365,21 @@ test('normalizeMediaQuery parses min-width and max-width px constraints', () => 
   assert.deepEqual(normalizeMediaQuery('screen and (MAX-WIDTH: 320PX)'), { maxWidth: 320 });
 });
 
+test('normalizeMediaQuery intersects repeated min-width/max-width constraints', () => {
+  assert.deepEqual(normalizeMediaQuery('(min-width: 800px) and (min-width: 600px)'), { minWidth: 800 });
+  assert.deepEqual(normalizeMediaQuery('(min-width: 600px) and (min-width: 800px)'), { minWidth: 800 });
+  assert.deepEqual(normalizeMediaQuery('(max-width: 600px) and (max-width: 800px)'), { maxWidth: 600 });
+  assert.deepEqual(normalizeMediaQuery('(max-width: 800px) and (max-width: 600px)'), { maxWidth: 600 });
+  assert.deepEqual(normalizeMediaQuery('(min-width: 600px) and screen and (max-width: 900px)'), {
+    minWidth: 600,
+    maxWidth: 900,
+  });
+  assert.deepEqual(normalizeMediaQuery('(min-width: 600px) and only screen and (max-width: 800px) and (max-width: 900px)'), {
+    minWidth: 600,
+    maxWidth: 800,
+  });
+});
+
 test('normalizeMediaQuery handles media query lists', () => {
   assert.equal(normalizeMediaQuery('screen, print'), null);
   assert.deepEqual(normalizeMediaQuery('(min-width: 600px), (min-width: 600px)'), { minWidth: 600 });
@@ -564,6 +579,27 @@ test('normalizeDeclaration marks unsupported functions and CSS-wide keywords as 
   }
 });
 
+test('normalizeDeclaration classifies unknown keywords on non-enum properties as other', () => {
+  const cases = [
+    ['width', 'abc'],
+    ['font-size', 'bogus'],
+    ['opacity', 'bogus'],
+    ['z-index', 'abc'],
+    ['height', 'notalength'],
+  ];
+  for (const [prop, rawValue] of cases) {
+    const result = normalizeDeclaration(prop, rawValue);
+    assert.equal(result.kind, 'other', `${prop}: ${rawValue}`);
+    assert.equal(result.normalized, null);
+    assert.equal(result.raw, rawValue);
+  }
+  assert.equal(normalizeDeclaration('display', 'flex').kind, 'enum');
+  assert.equal(normalizeDeclaration('display', 'flex').normalized, 'flex');
+  assert.equal(normalizeDeclaration('overflow', 'hidden auto').kind, 'enum');
+  assert.equal(normalizeDeclaration('opacity', '0.5').kind, 'unit');
+  assert.equal(normalizeDeclaration('width', '10px').kind, 'length');
+});
+
 test('normalizeDeclaration rejects unitless nonzero values for length properties', () => {
   const width = normalizeDeclaration('width', '10');
   assert.equal(width.kind, 'other');
@@ -703,6 +739,39 @@ test('extractRulesFromPage handles empty sheets and nested media queries', async
   assert.equal(nested.stats.skippedSheets, 0);
   assert.equal(nested.stats.ruleCount, 1);
   assert.deepEqual(nested.rules[0].declarations[0].normalized, { value: 50, unit: '%' });
+});
+
+test('extractRulesFromPage intersects nested media queries with inner medium types', async () => {
+  const doc = {
+    styleSheets: [
+      {
+        href: 'nested-screen.css',
+        cssRules: [
+          makeMediaRule('(min-width: 600px)', [
+            makeMediaRule('screen and (max-width: 900px)', [
+              makeStyleRule('.nested-screen', [['width', '50%']]),
+            ]),
+          ]),
+          makeMediaRule('(max-width: 600px)', [
+            makeMediaRule('(max-width: 800px)', [
+              makeStyleRule('.nested-max', [['width', '25%']]),
+            ]),
+          ]),
+          makeMediaRule('(min-width: 800px)', [
+            makeMediaRule('only screen and (min-width: 600px)', [
+              makeStyleRule('.nested-min', [['width', '75%']]),
+            ]),
+          ]),
+        ],
+      },
+    ],
+  };
+  const result = await extractRulesFromPage(fakeEvaluate(doc));
+  assert.equal(result.rules.length, 3);
+  assert.deepEqual(result.rules[0].media, { minWidth: 600, maxWidth: 900 });
+  assert.deepEqual(result.rules[1].media, { maxWidth: 600 });
+  assert.deepEqual(result.rules[2].media, { minWidth: 800 });
+  assert.equal(result.stats.mediaRuleCount, 6);
 });
 
 test('extractRulesFromPage rejects invalid evaluateFn and propagates evaluate errors', async () => {

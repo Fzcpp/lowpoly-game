@@ -75,6 +75,52 @@ function airCollectPageRules(pageArg) {
     return out.join(', ');
   }
 
+  function splitMediaAnd(branch) {
+    var tokens = [];
+    var depth = 0;
+    var quote = null;
+    var start = 0;
+    for (var i = 0; i < branch.length; i++) {
+      var ch = branch.charAt(i);
+      if (quote) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === '(' || ch === '[') depth++;
+      else if (ch === ')' || ch === ']') { if (depth > 0) depth--; }
+      else if (depth === 0 && ch.toLowerCase() === 'a') {
+        if (branch.slice(i, i + 3).toLowerCase() === 'and') {
+          var prev = i > 0 ? branch.charAt(i - 1) : ' ';
+          var next = i + 3 < branch.length ? branch.charAt(i + 3) : ' ';
+          if (/\s/.test(prev) && /\s/.test(next)) {
+            tokens.push(collapse(branch.slice(start, i)));
+            start = i + 3;
+            i += 2;
+          }
+        }
+      }
+    }
+    tokens.push(collapse(branch.slice(start)));
+    var out = [];
+    for (var t = 0; t < tokens.length; t++) {
+      if (tokens[t]) out.push(tokens[t]);
+    }
+    return out;
+  }
+
+  function stripSupportedMediaType(branch) {
+    var tokens = splitMediaAnd(branch);
+    var rest = [];
+    for (var i = 0; i < tokens.length; i++) {
+      var lower = tokens[i].toLowerCase();
+      if (lower === 'screen' || lower === 'all' || lower === 'only screen' || lower === 'only all') continue;
+      rest.push(tokens[i]);
+    }
+    return rest.join(' and ');
+  }
+
   function combineMedia(parentText, childText) {
     var p = collapse(parentText);
     var c = collapse(childText);
@@ -88,7 +134,12 @@ function airCollectPageRules(pageArg) {
       for (var j = 0; j < children.length; j++) {
         var childBranch = collapse(children[j]);
         if (!parentBranch || !childBranch) continue;
-        out.push(parentBranch + ' and ' + childBranch);
+        var childRest = stripSupportedMediaType(childBranch);
+        if (!childRest) {
+          out.push(parentBranch);
+        } else {
+          out.push(parentBranch + ' and ' + childRest);
+        }
       }
     }
     return out.join(', ');
