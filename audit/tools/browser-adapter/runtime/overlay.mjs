@@ -1319,19 +1319,38 @@ function isTextOccludedAt(doc, el, rect, modals) {
   return centerOcc && occPoints >= Math.ceil(valid / 2);
 }
 
+function isUnderNativeModalScrim(seg, modals) {
+  if (!Array.isArray(modals) || !modals.length || !seg || !seg.parent) return false;
+  for (const m of modals) { if (m === seg.parent || (m.contains && m.contains(seg.parent))) return false; }
+  const r = seg.rawRect || seg.rect;
+  if (!r) return false;
+  const cx = r[0] + r[2] / 2; const cy = r[1] + r[3] / 2;
+  for (const m of modals) {
+    if (!m.getBoundingClientRect) continue;
+    let cs = null;
+    try { cs = m.ownerDocument.defaultView.getComputedStyle(m); } catch { cs = null; }
+    const bf = cs ? (cs.backdropFilter || cs.webkitBackdropFilter || 'none') : 'none';
+    const bg = cs ? parseColor(cs.backgroundColor || '') : null;
+    if ((bf === 'none' || !bf) && !(bg && bg[3] >= 0.3)) continue;
+    const mr = m.getBoundingClientRect();
+    if (cx >= mr.left && cx <= mr.right && cy >= mr.top && cy <= mr.bottom) return true;
+  }
+  return false;
+}
+
 function buildRenderedText(doc, webglSegs, domSegs, modals) {
-  const entries = [];
+  const nativeKeptEntries = [];
+  const webglEntries = [];
   for (const s of webglSegs) {
     const r = (s.rawRect || s.rect).slice();
-    if (r[2] >= 2 && r[3] >= 2) entries.push({ text: s.text, rect: r, source: 'webgl', priority: 1, seg: s });
+    if (r[2] >= 2 && r[3] >= 2) webglEntries.push({ text: s.text, rect: r, source: 'webgl', priority: 1, seg: s });
   }
   for (const s of domSegs) {
     const r = (s.rawRect || s.rect).slice();
-    if (r[2] >= 2 && r[3] >= 2) entries.push({ text: s.text, rect: r, source: 'dom', priority: 3, seg: s });
+    if (r[2] >= 2 && r[3] >= 2) nativeKeptEntries.push({ text: s.text, rect: r, source: 'dom', priority: 3, seg: s, nativeKept: true });
   }
-  entries.sort((a, b) => b.priority - a.priority || (a.rect[1] - b.rect[1]) || (a.rect[0] - b.rect[0]));
-  const accepted = [];
-  for (const cand of entries) {
+  const accepted = nativeKeptEntries.slice();
+  for (const cand of webglEntries) {
     let r = cand.rect;
     let ok = true;
     for (const prev of accepted) {
@@ -1349,7 +1368,8 @@ function buildRenderedText(doc, webglSegs, domSegs, modals) {
   for (const e of accepted) {
     const r = e.rect.map((v) => Math.round(v * 100) / 100);
     const item = { text: e.text, rect: r, source: e.source };
-    if (typeof e.seg.occluded === 'boolean') item.occluded = e.seg.occluded;
+    if (isUnderNativeModalScrim(e.seg, modals)) item.occluded = true;
+    else if (typeof e.seg.occluded === 'boolean') item.occluded = e.seg.occluded;
     else {
       try { item.occluded = isTextOccludedAt(doc, e.seg.parent, (e.seg.rawRect || e.rect).slice(), modals); } catch { item.occluded = false; }
     }
