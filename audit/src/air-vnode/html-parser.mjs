@@ -1,8 +1,10 @@
 /**
  * 轻量 HTML 解析器（纯 JS，无 DOM 依赖）。
  * 支持：doctype 跳过、注释、引号/无引号属性、自闭合、void 标签、
- * rawtext（script/style，内容不转义不解码）、RCDATA（textarea/title，解码实体但不解析标签）、
- * SVG 属性大小写白名单（viewBox/preserveAspectRatio 等）、实体解码、基础容错
+ * rawtext（script/style，内容不转义不解码）、RCDATA（textarea/title，解码实体但不解析标签；
+ * 二者仅限 HTML 上下文，SVG 子树内按普通元素解析）、
+ * SVG 上下文传播与大小写白名单（viewBox/preserveAspectRatio 等属性、linearGradient/clipPath
+ * 等标签；foreignObject 子树回到 HTML 上下文）、实体解码、基础容错
  * （未闭合标签在 EOF 自动收口、孤立结束标签忽略、错层结束标签回退到最近匹配）。
  * 不做 HTML5 的隐式关闭规则（如 <p> 嵌套自动闭合），属已知简化边界。
  *
@@ -12,7 +14,7 @@
  */
 import { VElement, VText, VComment, VFragment } from './nodes.mjs';
 import { decodeEntities } from './serialize.mjs';
-import { canonicalAttrName } from './helpers.mjs';
+import { canonicalAttrName, canonicalSvgTagName, SVG_NS } from './helpers.mjs';
 
 const PARSER_VOID_TAGS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
@@ -22,11 +24,23 @@ const PARSER_RAWTEXT_TAGS = new Set(['script', 'style']);
 const PARSER_RCDATA_TAGS = new Set(['textarea', 'title']);
 export { decodeEntities };
 
-function makeElement(ownerDocument, tagLower) {
-  if (ownerDocument && typeof ownerDocument.createElement === 'function') {
-    return ownerDocument.createElement(tagLower);
+function makeElement(ownerDocument, tag, inSvg) {
+  if (inSvg) {
+    if (ownerDocument && typeof ownerDocument.createElementNS === 'function') {
+      return ownerDocument.createElementNS(SVG_NS, tag);
+    }
+    const el = new VElement(tag, { svgNamespace: true, fixed: true });
+    if (ownerDocument) el.ownerDocument = ownerDocument;
+    return el;
   }
-  return new VElement(tagLower);
+  if (ownerDocument && typeof ownerDocument.createElement === 'function') {
+    const el = ownerDocument.createElement(tag);
+    el._svgFixed = true;
+    return el;
+  }
+  const el = new VElement(tag, { svgNamespace: false, fixed: true });
+  if (ownerDocument) el.ownerDocument = ownerDocument;
+  return el;
 }
 function makeText(ownerDocument, data) {
   if (ownerDocument && typeof ownerDocument.createTextNode === 'function') {
@@ -56,8 +70,9 @@ function parseStartTag(s, start, parentSvg) {
   let i = start + 1;
   const nameStart = i;
   while (i < s.length && TAG_NAME_CHAR_RE.test(s[i])) i++;
-  const tag = s.slice(nameStart, i).toLowerCase();
-  const inSvg = Boolean(parentSvg || tag === 'svg');
+  const tagLower = s.slice(nameStart, i).toLowerCase();
+  const inSvg = Boolean(parentSvg || tagLower === 'svg');
+  const tag = inSvg ? canonicalSvgTagName(tagLower) : tagLower;
   const attrs = [];
   let selfClosing = false;
   while (i < s.length) {
@@ -95,7 +110,7 @@ function parseStartTag(s, start, parentSvg) {
     }
     if (attrName) attrs.push([attrName, decodeEntities(value)]);
   }
-  return { tag, attrs, selfClosing, end: i, inSvg };
+  return { tag, tagLower, attrs, selfClosing, end: i, inSvg };
 }
 
 /**
@@ -120,20 +135,30 @@ function findRawtextClose(s, lower, from, tagLower) {
 /**
  * 解析 HTML 片段为 VFragment。
  * @param {string} html
- * @param {{ownerDocument?: object}} [options]
+ * @param {{ownerDocument?: object, contextElement?: object, inSvg?: boolean}} [options]
+ *   contextElement：innerHTML/insertAdjacentHTML/outerHTML 的接收者上下文；SVG 元素（非
+ *   foreignObject）内的片段按 SVG 命名空间解析，foreignObject 子树与 HTML 元素按 HTML 解析。
+ *   inSvg：显式覆盖初始 SVG 上下文。
  * @returns {VFragment}
  */
 export function parseHtmlFragment(html, options = {}) {
   const s = String(html == null ? '' : html);
   const lower = s.toLowerCase();
   const ownerDocument = options && options.ownerDocument ? options.ownerDocument : null;
+  let baseInSvg = false;
+  if (options && typeof options.inSvg === 'boolean') {
+    baseInSvg = options.inSvg;
+  } else if (options && options.contextElement && options.contextElement.nodeType === 1) {
+    baseInSvg = options.contextElement._svgNamespace === true && options.contextElement._tagLower !== 'foreignobject';
+  }
   const fragment = new VFragment();
   if (ownerDocument) fragment.ownerDocument = ownerDocument;
   const stack = [fragment];
   const top = () => stack[stack.length - 1];
   const currentSvg = () => {
     const t = top();
-    return t && t.nodeType === 1 ? t._svgNamespace === true : false;
+    if (t && t.nodeType === 1) return t._svgNamespace === true && t._tagLower !== 'foreignobject';
+    return baseInSvg;
   };
   let i = 0;
   const n = s.length;
@@ -167,20 +192,19 @@ export function parseHtmlFragment(html, options = {}) {
     }
     if (s[i] === '<' && /[A-Za-z]/.test(s[i + 1] || '')) {
       const parsed = parseStartTag(s, i, currentSvg());
-      const el = makeElement(ownerDocument, parsed.tag);
-      // foreignObject 自身属性仍属 SVG 上下文，但其子节点回到 HTML 上下文。
-      el._svgNamespace = parsed.tag === 'foreignobject' ? false : parsed.inSvg;
+      const el = makeElement(ownerDocument, parsed.tag, parsed.inSvg);
       for (const [name, value] of parsed.attrs) {
         el.setAttribute(name, value);
       }
       append(top(), el);
       i = parsed.end;
-      if (parsed.selfClosing || PARSER_VOID_TAGS.has(parsed.tag)) {
+      if (parsed.selfClosing || PARSER_VOID_TAGS.has(parsed.tagLower)) {
         continue;
       }
-      if (PARSER_RAWTEXT_TAGS.has(parsed.tag) || PARSER_RCDATA_TAGS.has(parsed.tag)) {
-        const isRcdata = PARSER_RCDATA_TAGS.has(parsed.tag);
-        const close = findRawtextClose(s, lower, i, parsed.tag);
+      // rawtext/RCDATA 只属于 HTML 上下文；SVG 子树内的 <title>/<script> 是普通容器元素。
+      if (!parsed.inSvg && (PARSER_RAWTEXT_TAGS.has(parsed.tagLower) || PARSER_RCDATA_TAGS.has(parsed.tagLower))) {
+        const isRcdata = PARSER_RCDATA_TAGS.has(parsed.tagLower);
+        const close = findRawtextClose(s, lower, i, parsed.tagLower);
         const raw = s.slice(i, close.contentEnd);
         if (raw) append(el, makeText(ownerDocument, isRcdata ? decodeEntities(raw) : raw));
         i = close.after;

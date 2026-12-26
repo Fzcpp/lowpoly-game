@@ -23,6 +23,7 @@ import { VEvent, EVENT_PHASE } from './events.mjs';
 import { queryAll, queryOne, collectElements, makeNodeList } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
+import { SVG_NS, compareTreeOrder } from './helpers.mjs';
 
 export class VirtualDocument extends VNode {
   constructor(defaultView = null, options = null) {
@@ -69,7 +70,15 @@ export class VirtualDocument extends VNode {
     el.ownerDocument = this;
     return el;
   }
-  createElementNS(_ns, tag) { return this.createElement(tag); }
+  createElementNS(ns, tag) {
+    const namespace = ns == null ? '' : String(ns).trim();
+    const isSvg = namespace === SVG_NS;
+    const el = isSvg
+      ? new VElement(tag, { svgNamespace: true, fixed: true })
+      : new VElement(tag, { svgNamespace: false, fixed: true });
+    el.ownerDocument = this;
+    return el;
+  }
   createTextNode(data) {
     const t = new VText(data == null ? '' : String(data));
     t.ownerDocument = this;
@@ -135,14 +144,23 @@ export class VirtualDocument extends VNode {
       },
     };
   }
-  // ---- id 索引 ----
+  // ---- id 索引（Map<id, Set<node>>，保留重复 id 的全部节点）----
+  _trackIdNode(id, node) {
+    let set = this._idIndex.get(id);
+    if (!set) { set = new Set(); this._idIndex.set(id, set); }
+    set.add(node);
+  }
+  _untrackIdNode(id, node) {
+    const set = this._idIndex.get(id);
+    if (!set) return;
+    set.delete(node);
+    if (set.size === 0) this._idIndex.delete(id);
+  }
   _registerSubtree(node) {
     if (!node) return;
     if (node.nodeType === 1) {
       const id = node._attrs.get('id');
-      if (id) {
-        if (!this._idIndex.has(id)) this._idIndex.set(id, node);
-      }
+      if (id) this._trackIdNode(id, node);
     }
     for (const c of node.childNodes || []) this._registerSubtree(c);
   }
@@ -150,16 +168,15 @@ export class VirtualDocument extends VNode {
     if (!node) return;
     if (node.nodeType === 1) {
       const id = node._attrs.get('id');
-      if (id && this._idIndex.get(id) === node) this._idIndex.delete(id);
+      if (id) this._untrackIdNode(id, node);
     }
     for (const c of node.childNodes || []) this._unregisterSubtree(c);
   }
   _updateIdIndex(node, oldId, newId) {
-    if (oldId && this._idIndex.get(oldId) === node) this._idIndex.delete(oldId);
+    if (oldId && oldId !== newId) this._untrackIdNode(oldId, node);
     if (newId) {
       // 仅当节点已接入文档树时登记；未接入的节点等挂载时再登记。
-      if (this.contains(node)) this._idIndex.set(newId, node);
-      else if (!node.parentNode && node === this.documentElement) this._idIndex.set(newId, node);
+      if (this.contains(node)) this._trackIdNode(newId, node);
     }
   }
   _rebuildIdIndex() {
@@ -169,15 +186,19 @@ export class VirtualDocument extends VNode {
   getElementById(id) {
     const key = String(id == null ? '' : id);
     if (!key) return null;
-    const hit = this._idIndex.get(key);
-    if (hit) {
-      // 索引可能与树脱节（节点被直接摘除后又改 id），回退时校验连通性。
-      if (this.contains(hit)) return hit;
-      this._idIndex.delete(key);
+    const set = this._idIndex.get(key);
+    if (set && set.size) {
+      let best = null;
+      for (const n of [...set]) {
+        if (n._attrs.get('id') !== key || !this.contains(n)) { set.delete(n); continue; }
+        if (best === null || compareTreeOrder(n, best) < 0) best = n;
+      }
+      if (set.size === 0) this._idIndex.delete(key);
+      if (best) return best;
     }
-    // 兜底全树扫描（索引未覆盖的路径）。
+    // 兜底全树扫描（索引未覆盖的路径）：返回文档顺序第一个命中。
     for (const el of collectElements(this, true)) {
-      if (el._attrs.get('id') === key) { this._idIndex.set(key, el); return el; }
+      if (el._attrs.get('id') === key) { this._trackIdNode(key, el); return el; }
     }
     return null;
   }
@@ -187,7 +208,7 @@ export class VirtualDocument extends VNode {
   getElementsByTagName(tag) {
     const t = String(tag).toUpperCase();
     return makeNodeList(collectElements(this.documentElement || this, true)
-      .filter((e) => t === '*' || e.tagName === t));
+      .filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
   }
   getElementsByClassName(cls) {
     const tokens = String(cls).trim().split(/\s+/).filter(Boolean);
@@ -228,6 +249,17 @@ export class VirtualDocument extends VNode {
     this._dirtyRecords = [];
     this._dirtyIndex.clear();
   }
+  /** 跨文档迁出子树时，清理旧文档脏队列里属于该子树的记录。 */
+  _pruneDirtySubtree(node) {
+    if (!node) return;
+    let removed = false;
+    const walk = (n) => {
+      if (this._dirtyIndex.delete(n)) removed = true;
+      for (const c of n.childNodes || []) walk(c);
+    };
+    walk(node);
+    if (removed) this._dirtyRecords = this._dirtyRecords.filter((r) => this._dirtyIndex.has(r.node));
+  }
   /** 兼容旧内部字段名（只读视图；不要在外部改 length）。 */
   get _dirtyQueue() { return this._dirtyRecords; }
   get dirtyPendingCount() { return this._dirtyRecords.length; }
@@ -252,21 +284,34 @@ export class VirtualDocument extends VNode {
   }
   _scheduleDelivery() {
     if (this._deliveryScheduled || this._delivering || this._inScheduleCall) return;
-    const requestFrame = this._resolveFrameScheduler();
+    let requestFrame = this._resolveFrameScheduler();
     if (!requestFrame) return;
-    this._deliveryScheduled = true;
-    this._inScheduleCall = true;
-    try {
-      requestFrame(() => {
+    let guard = 0;
+    while (requestFrame) {
+      this._deliveryScheduled = true;
+      this._inScheduleCall = true;
+      let ranSync = false;
+      try {
+        requestFrame(() => {
+          this._deliveryScheduled = false;
+          if (this._delivering) return;
+          ranSync = true;
+          try { this.deliverDirtyBatch(); } catch { /* 订阅者异常不打断宿主帧循环 */ }
+        });
+      } catch (err) {
         this._deliveryScheduled = false;
-        if (this._delivering) return;
-        try { this.deliverDirtyBatch(); } catch { /* 订阅者异常不打断宿主帧循环 */ }
-      });
-    } catch (err) {
-      this._deliveryScheduled = false;
-      throw err;
-    } finally {
+        this._inScheduleCall = false;
+        throw err;
+      }
       this._inScheduleCall = false;
+      // 异步调度：等真实帧回调触发后再投递。
+      if (!ranSync) break;
+      // 同步调度：回调内新增的脏记录在本次调用内按下一帧再排一次（有界循环）。
+      if (this._delivering) break;
+      if (!(this._dirtyRecords.length && this._dirtySubscribers.size)) break;
+      if (++guard >= 1000) break;
+      requestFrame = this._resolveFrameScheduler();
+      if (!requestFrame) break;
     }
   }
   /**

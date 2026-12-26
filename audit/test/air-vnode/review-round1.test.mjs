@@ -306,7 +306,7 @@ test('P1-3 SVG camelCase attributes survive innerHTML/setAttribute/serialization
     + '<clipPath id="c" clipPathUnits="objectBoundingBox"><path d="M8 5v14l11-7z"/></clipPath>'
     + '</svg>';
   const svg = el.firstChild;
-  assert.equal(svg.tagName, 'SVG');
+  assert.equal(svg.tagName, 'svg');
   assert.equal(svg.getAttribute('viewBox'), '0 0 24 24');
   assert.equal(svg.getAttribute('viewbox'), '0 0 24 24');
   assert.equal(svg.getAttribute('preserveAspectRatio'), 'xMidYMid meet');

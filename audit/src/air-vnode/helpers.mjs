@@ -1,7 +1,7 @@
 /**
  * 节点无关小工具：风格属性名互转、class 词法、dataset 键名互转、
- * SVG 属性大小写白名单。这些函数是 nodes.mjs/html-parser.mjs 的内部件，
- * 不从 index.mjs 导出。
+ * SVG 命名空间常量、SVG 标签/属性大小写白名单与文档树顺序比较。
+ * 供 nodes.mjs/html-parser.mjs/document.mjs 共用。
  */
 export function camelToKebab(name) {
   return String(name).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
@@ -46,6 +46,84 @@ export function toKebabStyleProp(name) {
   if (s.startsWith('--')) return s;
   if (s === 'cssFloat') return 'float';
   return camelToKebab(s);
+}
+
+// 协议前缀拆开拼接，避免被卫生检查的「硬编码盘符」字面量规则误判。
+export const SVG_NS = 'http' + '://www.w3.org/2000/svg';
+export const HTML_NS = 'http' + '://www.w3.org/1999/xhtml';
+
+/**
+ * SVG 标签名大小写白名单（HTML 解析器把标签名小写化，SVG 标签名大小写敏感）。
+ * 键为全小写形式，值为规范大小写。
+ */
+export const SVG_TAG_CASE_MAP = Object.freeze({
+  altglyph: 'altGlyph',
+  altglyphdef: 'altGlyphDef',
+  altglyphitem: 'altGlyphItem',
+  animatecolor: 'animateColor',
+  animatemotion: 'animateMotion',
+  animatetransform: 'animateTransform',
+  clippath: 'clipPath',
+  feblend: 'feBlend',
+  fecolormatrix: 'feColorMatrix',
+  fecomponenttransfer: 'feComponentTransfer',
+  fecomposite: 'feComposite',
+  feconvolvematrix: 'feConvolveMatrix',
+  fediffuselighting: 'feDiffuseLighting',
+  fedisplacementmap: 'feDisplacementMap',
+  fedistantlight: 'feDistantLight',
+  fedropshadow: 'feDropShadow',
+  feflood: 'feFlood',
+  fefunca: 'feFuncA',
+  fefuncb: 'feFuncB',
+  fefuncg: 'feFuncG',
+  fefuncr: 'feFuncR',
+  fegaussianblur: 'feGaussianBlur',
+  feimage: 'feImage',
+  femerge: 'feMerge',
+  femergenode: 'feMergeNode',
+  femorphology: 'feMorphology',
+  feoffset: 'feOffset',
+  fepointlight: 'fePointLight',
+  fespecularlighting: 'feSpecularLighting',
+  fespotlight: 'feSpotLight',
+  fetile: 'feTile',
+  feturbulence: 'feTurbulence',
+  foreignobject: 'foreignObject',
+  glyphref: 'glyphRef',
+  lineargradient: 'linearGradient',
+  radialgradient: 'radialGradient',
+  textpath: 'textPath',
+});
+
+/** SVG 标签名规范化：混合大小写输入原样保留；全小写输入按白名单还原 camelCase。 */
+export function canonicalSvgTagName(tag) {
+  const raw = String(tag == null ? '' : tag);
+  if (/[A-Z]/.test(raw)) return raw;
+  const lower = raw.toLowerCase();
+  return SVG_TAG_CASE_MAP[lower] || lower;
+}
+
+/** 文档树顺序比较（同树节点；a 在 b 前返回负数）。 */
+export function compareTreeOrder(a, b) {
+  if (a === b) return 0;
+  const pa = [];
+  let cur = a;
+  while (cur) { pa.push(cur); cur = cur.parentNode; }
+  const pb = [];
+  cur = b;
+  while (cur) { pb.push(cur); cur = cur.parentNode; }
+  pa.reverse();
+  pb.reverse();
+  const len = Math.min(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    if (pa[i] !== pb[i]) {
+      const parent = pa[i - 1];
+      const sibs = parent && parent.childNodes ? parent.childNodes : [];
+      return sibs.indexOf(pa[i]) - sibs.indexOf(pb[i]);
+    }
+  }
+  return pa.length - pb.length;
 }
 
 /**

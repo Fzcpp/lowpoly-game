@@ -8,14 +8,20 @@
  *   通知 document 更新索引（见 _notifyIdChange）；
  * - className/classList、dataset、style 全部以 `_attrs` 为单一事实源：
  *   style 声明变更会回写 `_attrs['style']`（不反向重解析、不循环），
- *   `attributes` 暴露 Map<string,string>（与 vnode-contract 一致）；
+ *   `attributes` 暴露 Map<string,string> 视图（读取直通 `_attrs`，写入转发到
+ *   setAttribute/removeAttribute，与 vnode-contract 一致）；
+ * - HTML/SVG 命名空间在元素创建/解析时固定（`createElementNS`、SVG 解析上下文、
+ *   `<svg>` 根），`createElement` 创建的未固定子树挂入固定 SVG 元素时整棵采用 SVG
+ *   身份并规范化属性键；SVG 元素保留规范标签大小写与 camelCase 属性键，不随父节点变化；
+ * - 通用 VElement 不暴露非标准 `.text` getter（文本语义只用 textContent/innerText；
+ *   VText/VComment 用 data/nodeValue），避免被下游布局模块误判为文本节点；
  * - 跨文档移动节点时整棵子树 adopt 到新 ownerDocument 并从旧文档注销 id 索引；
  * - 几何经 document._layoutProvider（函数或 {getRect}/{query} 对象）读取，
  *   支持 left/top/right/bottom 推导 width/height。
  */
 import { DIRTY } from '../air-contracts/index.mjs';
 import {
-  validateClassToken, parseClassList, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName,
+  validateClassToken, parseClassList, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
 } from './helpers.mjs';
 import { createStyleDeclaration, parseStyleTextToEntries } from './style.mjs';
 import { addListener, removeListener, dispatchTo, VEvent } from './events.mjs';
@@ -77,12 +83,31 @@ function normalizeNodeItems(contextNode, items) {
   }
   return out;
 }
-/** 跨文档插入：先让旧文档注销该子树（含 id 索引），再整棵 adopt 到新文档。 */
+/** 跨文档插入：先让旧文档注销该子树（含 id 索引与旧脏队列记录），再整棵 adopt 到新文档。 */
 function adoptForInsert(node, doc) {
   if (!doc || node.ownerDocument === doc) return;
   const oldDoc = node.ownerDocument;
   if (oldDoc && typeof oldDoc._unregisterSubtree === 'function') oldDoc._unregisterSubtree(node);
+  if (oldDoc && typeof oldDoc._pruneDirtySubtree === 'function') oldDoc._pruneDirtySubtree(node);
   adoptInto(node, doc);
+}
+
+/** 父元素为固定命名空间元素时，子节点所处的解析上下文（foreignObject 子树回到 HTML）。 */
+function svgChildContext(parent) {
+  if (!parent || parent.nodeType !== 1) return false;
+  return parent._svgNamespace === true && parent._tagLower !== 'foreignobject';
+}
+
+/** 挂载到固定命名空间父元素下时，为尚未固定命名空间的子树确定 SVG/HTML 身份并规范化属性键。 */
+function adoptSubtreeNamespace(node, inSvg) {
+  if (!node) return;
+  if (node.nodeType === 1) {
+    if (typeof node._adoptNamespace === 'function') node._adoptNamespace(inSvg);
+    const childSvg = inSvg && node._tagLower !== 'foreignobject';
+    for (const c of node.childNodes || []) adoptSubtreeNamespace(c, childSvg);
+  } else {
+    for (const c of node.childNodes || []) adoptSubtreeNamespace(c, inSvg);
+  }
 }
 
 function toFinite(v) {
@@ -225,12 +250,13 @@ export class VNode {
     const cls = this.constructor;
     let copy;
     if (this.nodeType === 1) {
-      copy = new VElement(this._tagLower);
+      copy = new VElement(this._tagLower, { svgNamespace: this._svgNamespace, fixed: this._svgFixed });
       copy._attrs = new Map(this._attrs);
       copy._cls = [...(this._cls || [])];
       copy._styleDecl._replaceEntries(this._styleDecl._entriesArray());
       copy._pseudo = new Set(this._pseudo);
       copy._svgNamespace = this._svgNamespace;
+      copy._svgFixed = this._svgFixed;
       copy._value = this._value;
       copy._checked = this._checked;
       copy._hidden = this._hidden;
@@ -289,6 +315,7 @@ export class VNode {
     if (node.parentNode) node.parentNode._detachChild(node);
     adoptForInsert(node, targetDoc);
     linkChild(this, node);
+    if (this.nodeType === 1 && this._svgFixed === true) adoptSubtreeNamespace(node, svgChildContext(this));
     this._afterChildInsert(node);
     return node;
   }
@@ -310,6 +337,7 @@ export class VNode {
     let idx = this.childNodes.indexOf(ref);
     if (wasChild) idx = this.childNodes.indexOf(ref);
     linkChild(this, node, idx);
+    if (this.nodeType === 1 && this._svgFixed === true) adoptSubtreeNamespace(node, svgChildContext(this));
     this._afterChildInsert(node);
     return node;
   }
@@ -353,11 +381,11 @@ export class VNode {
   replaceWith(...items) {
     const parent = this.parentNode;
     if (!parent) return;
-    const ref = this.nextSibling;
     const nodes = normalizeNodeItems(this, items);
+    if (nodes.length === 1 && nodes[0] === this) return;
+    const ref = this.nextSibling;
     parent._detachChild(this);
     for (const node of nodes) {
-      if (node === this) continue;
       parent.insertBefore(node, ref);
     }
   }
@@ -479,18 +507,67 @@ function createDataset(el) {
   });
 }
 
+/**
+ * attributes 视图：instanceof Map、get/has/size/迭代读取内部 `_attrs`；
+ * set/delete/clear 转发到 setAttribute/removeAttribute，保持 id 索引、class 缓存、
+ * style 声明与选择器判定单一事实源。
+ */
+function createAttributesView(el) {
+  const target = el._attrs;
+  const proxy = new Proxy(target, {
+    get(t, prop) {
+      if (prop === 'set') {
+        return (key, value) => {
+          el.setAttribute(String(key), value == null ? '' : String(value));
+          return proxy;
+        };
+      }
+      if (prop === 'delete') {
+        return (key) => {
+          const k = String(key);
+          const had = el.hasAttribute(k);
+          if (had) el.removeAttribute(k);
+          return had;
+        };
+      }
+      if (prop === 'clear') {
+        return () => {
+          for (const k of [...t.keys()]) el.removeAttribute(k);
+        };
+      }
+      if (prop === 'size') return t.size;
+      if (prop === Symbol.iterator) return t[Symbol.iterator].bind(t);
+      if (prop === 'forEach') {
+        return (cb, thisArg) => {
+          t.forEach((value, key) => cb.call(thisArg, value, key, proxy));
+        };
+      }
+      if (typeof prop === 'string' && typeof t[prop] === 'function') return t[prop].bind(t);
+      return Reflect.get(t, prop, t);
+    },
+  });
+  return proxy;
+}
+
 export class VElement extends VNode {
-  constructor(tag) {
+  constructor(tag, options) {
     const raw = String(tag == null || tag === '' ? 'div' : tag);
     const lower = raw.toLowerCase();
-    super(1, raw.toUpperCase());
+    const opts = options && typeof options === 'object' ? options : {};
+    const isSvg = opts.svgNamespace === true || (opts.svgNamespace === undefined && lower === 'svg');
+    const fixed = opts.fixed === true || lower === 'svg';
+    const displayTag = isSvg ? canonicalSvgTagName(raw) : raw.toUpperCase();
+    super(1, displayTag);
     this._tagLower = lower;
-    this.tagName = raw.toUpperCase();
-    this.nodeName = this.tagName;
+    this._tagCanonical = isSvg ? displayTag : lower;
+    this.tagName = displayTag;
+    this.nodeName = displayTag;
     this._attrs = new Map();
+    this._attributesView = null;
     this._cls = [];
     this._pseudo = new Set();
-    this._svgNamespace = lower === 'svg';
+    this._svgNamespace = isSvg;
+    this._svgFixed = fixed;
     this._value = undefined;
     this._checked = false;
     this._hidden = false;
@@ -544,22 +621,43 @@ export class VElement extends VNode {
         self._syncClassAttr(DIRTY.CLASS);
         return true;
       },
+      forEach(cb, thisArg) {
+        if (typeof cb !== 'function') throw new TypeError('classList.forEach requires a function');
+        const api = this;
+        self._cls.slice().forEach((token, index) => cb.call(thisArg, token, index, api));
+      },
+      get value() { return self._cls.join(' '); },
+      set value(v) {
+        self._cls = parseClassList(v == null ? '' : String(v));
+        self._syncClassAttr(DIRTY.CLASS);
+      },
       [Symbol.iterator]() { return self._cls[Symbol.iterator](); },
       toString() { return self._cls.join(' '); },
     };
   }
-  _isSvgContext() {
-    if (this._svgNamespace) return true;
-    for (let p = this.parentNode; p; p = p.parentNode) {
-      if (p.nodeType === 1) {
-        if (p._tagLower === 'svg') return true;
-        if (p._tagLower === 'foreignobject') return false;
-      }
+  /**
+   * 命名空间在元素创建/解析时固定；挂载时由 adoptSubtreeNamespace 为尚未固定者定型。
+   * SVG 元素保留规范标签大小写，属性键按 SVG 白名单规范化；HTML 元素一律小写。
+   */
+  _adoptNamespace(svg) {
+    if (this._svgFixed) return;
+    this._svgFixed = true;
+    this._svgNamespace = svg === true;
+    if (this._svgNamespace) {
+      const canonical = canonicalSvgTagName(this._tagLower);
+      this._tagCanonical = canonical;
+      this.tagName = canonical;
+      this.nodeName = canonical;
+      const entries = [...this._attrs.entries()];
+      this._attrs.clear();
+      for (const [k, v] of entries) this._attrs.set(canonicalAttrName(k, true), v);
     }
-    return false;
+  }
+  _isSvgContext() {
+    return this._svgNamespace === true;
   }
   _attrKey(name) {
-    return canonicalAttrName(String(name), this._isSvgContext());
+    return canonicalAttrName(String(name), this._svgNamespace === true);
   }
   _onStyleDeclarationChange() {
     if (this._styleAttrSyncing) return;
@@ -596,8 +694,8 @@ export class VElement extends VNode {
     if (key === 'checked') this._checked = true;
     if (key === 'disabled') this._disabled = true;
     if (key === 'hidden') this._hidden = true;
-    this._enqueueDirty(DIRTY.ATTR);
     if (key === 'id') this._notifyIdChange(oldId, val || null);
+    this._enqueueDirty(DIRTY.ATTR);
   }
   _removeAttrRaw(name) {
     const key = this._attrKey(name);
@@ -612,8 +710,8 @@ export class VElement extends VNode {
     if (key === 'disabled') this._disabled = false;
     if (key === 'hidden') this._hidden = false;
     if (key === 'value') this._value = undefined;
-    if (had) this._enqueueDirty(key === 'style' ? (DIRTY.ATTR | DIRTY.STYLE) : DIRTY.ATTR);
     if (key === 'id') this._notifyIdChange(oldId, null);
+    if (had) this._enqueueDirty(key === 'style' ? (DIRTY.ATTR | DIRTY.STYLE) : DIRTY.ATTR);
     return had;
   }
   _notifyIdChange(oldId, newId) {
@@ -654,8 +752,11 @@ export class VElement extends VNode {
   attributesList() {
     return [...this._attrs.entries()].map(([name, value]) => ({ name, value }));
   }
-  /** 契约面：attributes 为 Map<string,string>（单一事实源）。 */
-  get attributes() { return this._attrs; }
+  /** 契约面：attributes 为 Map<string,string> 视图（单一事实源；写入转发到 setAttribute/removeAttribute）。 */
+  get attributes() {
+    if (!this._attributesView) this._attributesView = createAttributesView(this);
+    return this._attributesView;
+  }
   // 属性反射（hidden/disabled/value/checked）
   get hidden() { return this._hidden; }
   set hidden(v) {
@@ -699,7 +800,7 @@ export class VElement extends VNode {
     const old = [...this.childNodes];
     for (const c of old) this._detachChild(c);
     if (s) {
-      const frag = parseHtmlFragment(s, { ownerDocument: this.ownerDocument });
+      const frag = parseHtmlFragment(s, { ownerDocument: this.ownerDocument, contextElement: this });
       for (const c of [...frag.childNodes]) this.appendChild(c);
     }
     this._enqueueDirty(DIRTY.CHILD_LIST | DIRTY.SUBTREE);
@@ -708,7 +809,8 @@ export class VElement extends VNode {
   set outerHTML(html) {
     const parent = this.parentNode;
     if (!parent) return;
-    const frag = parseHtmlFragment(String(html ?? ''), { ownerDocument: this.ownerDocument });
+    const contextElement = parent.nodeType === 1 ? parent : null;
+    const frag = parseHtmlFragment(String(html ?? ''), { ownerDocument: this.ownerDocument, contextElement });
     const idx = parent.childNodes.indexOf(this);
     const ref = parent.childNodes[idx + 1] || null;
     parent._detachChild(this);
@@ -716,31 +818,29 @@ export class VElement extends VNode {
   }
   insertAdjacentHTML(position, html) {
     const pos = String(position).toLowerCase();
+    if (pos !== 'beforebegin' && pos !== 'afterbegin' && pos !== 'beforeend' && pos !== 'afterend') {
+      throw new TypeError(`insertAdjacentHTML position "${position}" is not valid`);
+    }
     const s = html == null ? '' : String(html);
-    const parsed = parseHtmlFragment(s, { ownerDocument: this.ownerDocument });
-    const kids = [...parsed.childNodes];
-    if (pos === 'beforebegin') {
+    if (pos === 'beforebegin' || pos === 'afterend') {
       const parent = this.parentNode;
-      if (parent) for (const k of kids) parent.insertBefore(k, this);
-    } else if (pos === 'afterbegin') {
+      if (!parent) return;
+      const contextElement = parent.nodeType === 1 ? parent : null;
+      const kids = [...parseHtmlFragment(s, { ownerDocument: this.ownerDocument, contextElement }).childNodes];
+      const ref = pos === 'beforebegin' ? this : this.nextSibling;
+      for (const k of kids) parent.insertBefore(k, ref);
+      return;
+    }
+    const kids = [...parseHtmlFragment(s, { ownerDocument: this.ownerDocument, contextElement: this }).childNodes];
+    if (pos === 'afterbegin') {
       const ref = this.firstChild;
       for (const k of kids) this.insertBefore(k, ref);
-    } else if (pos === 'beforeend') {
-      for (const k of kids) this.appendChild(k);
-    } else if (pos === 'afterend') {
-      const parent = this.parentNode;
-      if (parent) {
-        const ref = this.nextSibling;
-        for (const k of kids) parent.insertBefore(k, ref);
-      }
     } else {
-      throw new TypeError(`insertAdjacentHTML position "${position}" is not valid`);
+      for (const k of kids) this.appendChild(k);
     }
   }
   get innerText() { return this.textContent; }
   set innerText(v) { this.textContent = v; }
-  get text() { return this.textContent; }
-  set text(v) { this.textContent = v; }
   // 伪类状态
   _hasPseudo(name) { return this._pseudo.has(String(name)); }
   setPseudoState(name, active) {
@@ -806,7 +906,7 @@ export class VElement extends VNode {
   querySelectorAll(selector) { return queryAll(this, selector, false); }
   getElementsByTagName(tag) {
     const t = String(tag).toUpperCase();
-    return makeNodeList(collectElements(this, false).filter((e) => t === '*' || e.tagName === t));
+    return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
   }
   getElementsByClassName(cls) {
     const tokens = String(cls).trim().split(/\s+/).filter(Boolean);
@@ -823,12 +923,18 @@ export class VElement extends VNode {
     return null;
   }
   cloneNode(deep) {
-    const copy = new VElement(this._tagLower);
+    const copy = new VElement(this._tagLower, { svgNamespace: this._svgNamespace, fixed: this._svgFixed });
+    if (this._svgNamespace && this._tagCanonical) {
+      copy._tagCanonical = this._tagCanonical;
+      copy.tagName = this._tagCanonical;
+      copy.nodeName = this._tagCanonical;
+    }
     copy._attrs = new Map(this._attrs);
     copy._cls = [...this._cls];
     copy._styleDecl._replaceEntries(this._styleDecl._entriesArray());
     copy._pseudo = new Set(this._pseudo);
     copy._svgNamespace = this._svgNamespace;
+    copy._svgFixed = this._svgFixed;
     copy._value = this._value;
     copy._checked = this._checked;
     copy._hidden = this._hidden;

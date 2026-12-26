@@ -28,16 +28,24 @@ export function serializeNode(node) {
   if (node.nodeType === 11) return (node.childNodes || []).map(serializeNode).join('');
   if (node.nodeType === 9) return (node.childNodes || []).map(serializeNode).join('');
   if (node.nodeType === 1) {
-    const tag = String(node._tagLower || node.tagName || 'div').toLowerCase();
+    const isSvg = node._svgNamespace === true;
+    const tag = typeof node._tagCanonical === 'string'
+      ? node._tagCanonical
+      : String(node._tagLower || node.tagName || 'div').toLowerCase();
+    const tagLower = String(node._tagLower || tag).toLowerCase();
     let attrs = '';
-    const names = typeof node.getAttributeNames === 'function' ? node.getAttributeNames() : [];
-    for (const name of names) {
-      const v = typeof node.getAttribute === 'function' ? node.getAttribute(name) : '';
-      attrs += ` ${name}="${escapeAttr(v ?? '')}"`;
+    if (node._attrs && typeof node._attrs.entries === 'function') {
+      for (const [name, value] of node._attrs) attrs += ` ${name}="${escapeAttr(value ?? '')}"`;
+    } else {
+      const names = typeof node.getAttributeNames === 'function' ? node.getAttributeNames() : [];
+      for (const name of names) {
+        const v = typeof node.getAttribute === 'function' ? node.getAttribute(name) : '';
+        attrs += ` ${name}="${escapeAttr(v ?? '')}"`;
+      }
     }
-    if (VOID_TAGS_FOR_SERIALIZE.has(tag)) return `<${tag}${attrs}>`;
-    const raw = RAWTEXT_TAGS_FOR_SERIALIZE.has(tag);
-    const rcdata = RCDATA_TAGS_FOR_SERIALIZE.has(tag);
+    if (!isSvg && VOID_TAGS_FOR_SERIALIZE.has(tagLower)) return `<${tag}${attrs}>`;
+    const raw = !isSvg && RAWTEXT_TAGS_FOR_SERIALIZE.has(tagLower);
+    const rcdata = !isSvg && RCDATA_TAGS_FOR_SERIALIZE.has(tagLower);
     const inner = (node.childNodes || []).map((c) => {
       if (raw && c.nodeType === 3) return String(c.data ?? '');
       if (rcdata && c.nodeType === 3) return escapeText(c.data ?? '');
