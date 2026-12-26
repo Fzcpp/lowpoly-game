@@ -689,3 +689,52 @@ test('viewport resolution order: getViewport > viewport > platform.getViewport >
   const bare = makeHarness({ noPlatform: true });
   assert.deepEqual(bare.bridge.getState().viewport, { width: 0, height: 0, dpr: 1 });
 });
+
+test('focus transition from an externally focused element enqueues PSEUDO_CLASS dirty for it', () => {
+  const h = focusScene();
+  h.btn.focus();
+  assert.equal(h.d.activeElement, h.btn);
+  assert.equal(h.btn._hasPseudo('focus'), false, 'VNode focus() only sets activeElement');
+  batchOf(h.d);
+
+  assert.equal(h.bridge.handleInput(ev('pointerdown', 150, 20, { pointerId: 1, buttons: 1, timeStamp: 1000 })), true);
+  assert.equal(h.d.activeElement, h.other);
+  assert.equal(h.btn._hasPseudo('focus'), false);
+  assert.equal(h.btn.matches(':focus'), false);
+  assert.equal(h.other._hasPseudo('focus'), true);
+  const batch = batchOf(h.d);
+  assert.equal(
+    hasMask(batch, h.btn, DIRTY.PSEUDO_CLASS),
+    true,
+    'previous externally focused element gets PSEUDO_CLASS dirty so :focus styles invalidate',
+  );
+  assert.equal(hasMask(batch, h.other, DIRTY.PSEUDO_CLASS), true);
+});
+
+test('stale :focus pseudo from external blur/focus is reconciled against doc.activeElement', () => {
+  const h = focusScene();
+  h.bridge.handleInput(ev('pointerdown', 20, 20, { pointerId: 1, buttons: 1, timeStamp: 1000 }));
+  h.bridge.handleInput(ev('pointerup', 20, 20, { pointerId: 1, buttons: 0, timeStamp: 1005 }));
+  assert.equal(h.d.activeElement, h.btn);
+  assert.equal(h.btn._hasPseudo('focus'), true);
+
+  h.btn.blur();
+  h.other.focus();
+  assert.equal(h.d.activeElement, h.other);
+  assert.equal(h.btn._hasPseudo('focus'), false, 'blur/focus observer reconciles the stale pseudo immediately');
+  assert.equal(h.btn.matches(':focus'), false);
+  assert.deepEqual(h.d.querySelectorAll(':focus').map((n) => n.id), ['other']);
+  let batch = batchOf(h.d);
+  assert.equal(hasMask(batch, h.btn, DIRTY.PSEUDO_CLASS), true, 'stale pseudo clear queues PSEUDO_CLASS dirty');
+
+  h.bridge.handleInput(ev('pointerdown', 20, 20, { pointerId: 1, buttons: 1, timeStamp: 2000 }));
+  assert.equal(h.d.activeElement, h.btn);
+  assert.equal(h.btn._hasPseudo('focus'), true);
+  batchOf(h.d);
+  h.d.activeElement = h.other;
+  h.bridge.handleInput(ev('pointermove', 200, 90, { pointerId: 1, timeStamp: 2004 }));
+  assert.equal(h.btn._hasPseudo('focus'), false, 'direct activeElement assignment reconciles on the next input');
+  assert.deepEqual(h.d.querySelectorAll(':focus').map((n) => n.id), ['other']);
+  batch = batchOf(h.d);
+  assert.equal(hasMask(batch, h.btn, DIRTY.PSEUDO_CLASS), true);
+});

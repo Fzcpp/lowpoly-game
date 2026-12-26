@@ -32,9 +32,14 @@
  *
  * ## 触摸 → 指针映射（显式声明）
  * - `touchstart/touchmove/touchend/touchcancel` 映射为 `pointerdown/pointermove/pointerup/pointercancel`，
- *   `pointerType: 'touch'`，`pointerId` 取 HostInputEvent 的 `pointerId`（input-transform 已把触摸
- *   `identifier` 写入其中），否则再取 `identifier`，再否则 0。原始 touch* 事件不重复派发。
+ *   `pointerType: 'touch'`，`pointerId` 依次取 HostInputEvent 的 `pointerId`、原始触摸 `identifier`，
+ *   再否则 0。原始 touch* 事件不重复派发。
  * - 触摸抬起（tap）在位移阈值内且 down/up 同目标时同样合成 click；触摸不产生兼容鼠标事件。
+ * - 平台契约依赖（air-platform 侧由 M536 处理）：当前 `air-platform/input-transform` 的
+ *   `normalizePointerLike` 尚未透传 `pointerType`/`metaKey`/`deltaX`/`deltaMode`，`BrowserHost` 也只订阅
+ *   `pointer*`/`wheel`/`key*` 而未转发 `touch*`。因此在平台补齐前，经真实 `BrowserHost` 到达的触摸会因
+ *   缺少 `pointerType` 被当作 `mouse`（并按鼠标策略合成兼容鼠标事件）。本桥对直接传入带
+ *   `pointerType: 'touch'` 的 `pointer*` 或 `touch*` 事件已按下列触摸策略处理；不在本桥内伪造平台字段。
  *
  * ## click 合成
  * - 主按键（button 0）在 `pointerup` 时：若按下期间未超过 `clickThresholdPx`（默认 4px，按 doc 坐标的
@@ -45,13 +50,23 @@
  *   （默认 500ms）内且与上次点击落点距离 ≤ 阈值时递增，否则重置为 1。
  *
  * ## 伪类与焦点
- * - hover：鼠标/笔 `pointermove`/`mousemove` 与任意 `pointerdown` 按命中目标同步 `:hover` 到祖先链
- *   （含根元素）；移出/按下落空时清空；触摸抬起或取消且无其它触摸按压时清空。
+ * - hover：鼠标/笔的 `pointermove`/`pointerdown`/`mousemove`/`mousedown` 同步 `:hover` 到目标祖先链
+ *   （含根元素）；指针捕获生效期间（鼠标/笔）hover 目标跟随捕获目标而非指针下的原始命中；
+ *   `pointerup`/`pointercancel` 释放捕获后按释放点映射坐标的命中重新计算（落空则清空）。
+ *   触摸按每个活动触摸指针记录当前目标：捕获生效时为捕获目标，否则为最近一次 down/move 的命中目标；
+ *   触摸悬停取最近更新且仍有目标的活动触摸，触摸抬起/取消后回退到剩余触摸的目标，无剩余则清空
+ *   （鼠标/笔 hover 链独立保留，此时恢复显示）。无命中且无捕获时 hover 清空。
  * - active：所有按下中的指针/鼠标按压目标祖先链并集同步 `:active`；按压释放/取消/断开时回收。
  * - focus：主按键（button 0 或触摸）`pointerdown`/`mousedown` 未被阻止时，把焦点移到命中目标的最近可聚焦
  *   祖先（含自身），无则让当前焦点元素失焦；派发 `blur`/`focus`（不冒泡、不可取消）并同步 `:focus`。
+ *   焦点切换时对前一焦点元素无条件调用 `doc.setPseudoState(prev, 'focus', false)`（即使其 `_pseudo`
+ *   未含 `focus`，例如外部 `node.focus()` 只改了 `activeElement`），保证 `:focus` 依赖样式获得
+ *   `DIRTY.PSEUDO_CLASS`。桥会跟踪自己设置过 `focus` 伪类的元素：只要仍有被跟踪元素，就在文档上挂捕获阶段
+ *   的 `blur`/`focus` 监听，使外部 `node.blur()/focus()` 即时对账；每个被处理的输入与焦点切换也会对账。
+ *   外部 `node.blur()/focus()` 或直接改 `doc.activeElement` 留下的过期 `focus` 伪类会被清除并入脏队列；
+ *   跟踪集合清空或 `dispose()` 时移除该监听。
  * - 伪类同步一律走 `doc.setPseudoState(node, name, active)`（入队 `DIRTY.PSEUDO_CLASS` 脏位），
- *   仅在集合进出时调用。
+ *   hover/active 仅在集合进出时调用；`:focus` 的清除通知例外（见上）。
  *
  * ## 滚轮
  * - `wheel` 命中测试后向目标派发 `wheel`（bubbles/cancelable，含 `deltaX/deltaY/deltaMode` 与修饰键），
@@ -68,12 +83,17 @@
  * ## 指针捕获
  * - `bridge.setPointerCapture(pointerId, node)` / `releasePointerCapture(pointerId, node?)` /
  *   `hasPointerCapture(pointerId, node?)`；被指针派发路径触及的元素也会惰性获得同名便捷方法
- *   （如 `event.target.setPointerCapture(event.pointerId)`），dispose 时移除。
+ *   （如 `event.target.setPointerCapture(event.pointerId)`），dispose 时按安装前保存的自有属性描述符
+ *   恢复节点（原本没有的删除，原本已有的恢复原描述符）；三种方法本已齐全的节点不接管。
  *   宽严口径：允许在按压之外预置/切换捕获（不抛 NotFoundError）；节点未接入文档或 pointerId 非法返回
  *   false；`releasePointerCapture(pointerId, node)` 的 node 与当前捕获元素不符时返回 false（不抛错）。
  * - 捕获生效时，该 pointerId 后续 `pointermove/pointerup/pointercancel` 一律重定向到捕获元素；
  *   捕获元素脱离文档则自动释放。捕获设置/释放/自动释放派发 `gotpointercapture`/`lostpointercapture`
- *   （bubbles=true, cancelable=false，按树冒泡到文档与 defaultView）。`pointerup`/`pointercancel` 后自动释放捕获。
+ *   （bubbles=true, cancelable=false，按树冒泡到文档与 defaultView）。`pointerup`/`pointercancel` 后的
+ *   自动释放、同 pointerId 新 `pointerdown` 抢占、捕获节点脱离文档后的惰性释放、`disconnect()` 与
+ *   `dispose()` 清理捕获都走同一释放路径派发 `lostpointercapture`。例外：捕获节点已脱离文档时
+ *   `lostpointercapture` 按规范改在文档上派发（不投递到脱离节点）；节点不可派发或捕获通知嵌套超过
+ *   深度上限时跳过派发。
  *
  * ## 返回值约定
  * - `handleInput(event)` 返回 true 表示事件类型被识别、已按上述策略处理且主事件未被 `preventDefault()`；
@@ -217,6 +237,10 @@ export function createAirInputBridge(options = {}) {
   };
   let hoverSet = new Set();
   let hoverChain = [];
+  let mouseHoverChain = [];
+  const touchHoverOrder = [];
+  const bridgeFocusNodes = new Set();
+  let focusObserverAttached = false;
   let activeSet = new Set();
   let activeChain = [];
   let captureNoticeDepth = 0;
@@ -344,6 +368,7 @@ export function createAirInputBridge(options = {}) {
   function resolveHit(norm) {
     const coords = mapCoordinates(norm.x, norm.y, norm.raw);
     if (!coords) {
+      stats.hitTests += 1;
       stats.misses += 1;
       state.lastHit = null;
       return { hit: null, x: norm.x, y: norm.y, outside: true };
@@ -396,6 +421,39 @@ export function createAirInputBridge(options = {}) {
     hoverChain = nextArr;
   }
 
+  function latestTouchHoverTarget() {
+    for (let i = touchHoverOrder.length - 1; i >= 0; i -= 1) {
+      const press = state.presses.get(`p:${touchHoverOrder[i]}`);
+      if (press && press.pointerType === 'touch' && press.hoverTarget) return press.hoverTarget;
+    }
+    return null;
+  }
+
+  function applyEffectiveHover() {
+    const touchTarget = latestTouchHoverTarget();
+    if (touchTarget) {
+      setHoverChain(elementChainOf(touchTarget));
+      return;
+    }
+    setHoverChain(mouseHoverChain);
+  }
+
+  function markTouchHover(pointerId) {
+    const idx = touchHoverOrder.indexOf(pointerId);
+    if (idx >= 0) touchHoverOrder.splice(idx, 1);
+    touchHoverOrder.push(pointerId);
+  }
+
+  function dropTouchHover(pointerId) {
+    const idx = touchHoverOrder.indexOf(pointerId);
+    if (idx >= 0) touchHoverOrder.splice(idx, 1);
+  }
+
+  function hoverTargetFor(captureTarget, hit) {
+    if (captureTarget) return captureTarget;
+    return hit ? hit.target : null;
+  }
+
   function recomputeActiveChain() {
     const nextArr = [];
     const nextSet = new Set();
@@ -419,12 +477,53 @@ export function createAirInputBridge(options = {}) {
   function setFocusPseudo(node, active) {
     if (!node || typeof node !== 'object') return;
     if (active) {
-      if (hasFocusPseudo(node)) return;
-      setPseudo(node, 'focus', true);
-    } else {
-      if (node._pseudo && typeof node._pseudo.has === 'function' && !node._pseudo.has('focus')) return;
-      setPseudo(node, 'focus', false);
+      if (!hasFocusPseudo(node)) setPseudo(node, 'focus', true);
+      bridgeFocusNodes.add(node);
+      syncFocusObserver();
+      return;
     }
+    // 无条件通知：即使 node._pseudo 未含 focus（外部 node.focus() 只改 activeElement），
+    // 失去 :focus 仍必须入队 PSEUDO_CLASS 脏位让依赖 :focus 的样式失效。
+    setPseudo(node, 'focus', false);
+    bridgeFocusNodes.delete(node);
+    syncFocusObserver();
+  }
+
+  function reconcileFocusPseudo() {
+    const active = activeElementNode();
+    for (const node of [...bridgeFocusNodes]) {
+      if (node !== active) {
+        setPseudo(node, 'focus', false);
+        bridgeFocusNodes.delete(node);
+      }
+    }
+    syncFocusObserver();
+  }
+
+  function syncFocusObserver() {
+    const shouldAttach = !state.disposed
+      && bridgeFocusNodes.size > 0
+      && typeof doc.addEventListener === 'function';
+    if (shouldAttach === focusObserverAttached) return;
+    if (shouldAttach) {
+      try {
+        doc.addEventListener('blur', reconcileFocusPseudo, true);
+        doc.addEventListener('focus', reconcileFocusPseudo, true);
+        focusObserverAttached = true;
+      } catch {
+        stats.errors += 1;
+      }
+      return;
+    }
+    try {
+      if (typeof doc.removeEventListener === 'function') {
+        doc.removeEventListener('blur', reconcileFocusPseudo, true);
+        doc.removeEventListener('focus', reconcileFocusPseudo, true);
+      }
+    } catch {
+      stats.errors += 1;
+    }
+    focusObserverAttached = false;
   }
 
   // ---- 事件构造与派发 ----
@@ -495,8 +594,14 @@ export function createAirInputBridge(options = {}) {
 
   function notifyCapture(type, target, pointerId, pointerType, x, y, timeStamp) {
     if (captureNoticeDepth >= 8) return;
-    if (!target || typeof target.dispatchEvent !== 'function') return;
-    if (!connectedToDoc(target)) return;
+    let dispatchTarget = target;
+    if (!connectedToDoc(dispatchTarget)) {
+      // 与 Pointer Events 规范/WPT 一致：捕获节点已脱离文档时 lostpointercapture 改在文档上派发；
+      // gotpointercapture 只能针对已接入文档的节点，脱离时放弃投递。
+      if (type !== 'lostpointercapture') return;
+      dispatchTarget = doc && typeof doc.dispatchEvent === 'function' ? doc : null;
+    }
+    if (!dispatchTarget || typeof dispatchTarget.dispatchEvent !== 'function') return;
     const press = state.presses.get(`p:${pointerId}`);
     captureNoticeDepth += 1;
     try {
@@ -512,7 +617,7 @@ export function createAirInputBridge(options = {}) {
         isPrimary: press ? press.isPrimary : true,
         timeStamp,
       });
-      dispatchEventSafe(target, ev);
+      dispatchEventSafe(dispatchTarget, ev);
     } finally {
       captureNoticeDepth -= 1;
     }
@@ -523,7 +628,7 @@ export function createAirInputBridge(options = {}) {
     if (!target) return false;
     state.captures.delete(pointerId);
     stats.captureReleases += 1;
-    if (releaseOpts.dispatch !== false && connectedToDoc(target)) {
+    if (releaseOpts.dispatch !== false) {
       const press = state.presses.get(`p:${pointerId}`);
       const pType = press ? press.pointerType : (releaseOpts.pointerType || pointerTypeForCapture(pointerId));
       const x = releaseOpts.x !== undefined ? releaseOpts.x : (press ? press.lastX : 0);
@@ -534,12 +639,11 @@ export function createAirInputBridge(options = {}) {
     return true;
   }
 
-  function activeCaptureTarget(pointerId) {
+  function activeCaptureTarget(pointerId, releaseOpts) {
     if (!state.captures.has(pointerId)) return null;
     const target = state.captures.get(pointerId);
     if (!connectedToDoc(target)) {
-      state.captures.delete(pointerId);
-      stats.captureReleases += 1;
+      releaseCaptureInternal(pointerId, { dispatch: true, ...(releaseOpts || {}) });
       return null;
     }
     return target;
@@ -595,23 +699,46 @@ export function createAirInputBridge(options = {}) {
       && typeof node.releasePointerCapture === 'function'
       && typeof node.hasPointerCapture === 'function'
     ) return;
-    const fns = {
-      set(pointerId) { return setPointerCapture(pointerId, node); },
-      release(pointerId) { return releasePointerCapture(pointerId, node); },
-      has(pointerId) { return hasPointerCapture(pointerId, node); },
-    };
+    const methods = [
+      ['setPointerCapture', function capture(pointerId) { return setPointerCapture(pointerId, node); }],
+      ['releasePointerCapture', function releaseCapture(pointerId) { return releasePointerCapture(pointerId, node); }],
+      ['hasPointerCapture', function hasCapture(pointerId) { return hasPointerCapture(pointerId, node); }],
+    ];
+    const saved = new Map();
+    for (const [name] of methods) {
+      saved.set(name, Object.getOwnPropertyDescriptor(node, name) || null);
+    }
+    const installed = new Map();
     try {
-      defineHiddenMethod(node, 'setPointerCapture', function capture(pointerId) { return fns.set(pointerId); });
-      defineHiddenMethod(node, 'releasePointerCapture', function releaseCapture(pointerId) { return fns.release(pointerId); });
-      defineHiddenMethod(node, 'hasPointerCapture', function hasCapture(pointerId) { return fns.has(pointerId); });
+      for (const [name, fn] of methods) {
+        defineHiddenMethod(node, name, fn);
+        installed.set(name, fn);
+      }
     } catch {
+      for (const [name, fn] of installed) {
+        if (node[name] !== fn) continue;
+        try {
+          const original = saved.get(name);
+          if (original) Object.defineProperty(node, name, original);
+          else delete node[name];
+        } catch { /* 回滚尽力而为 */ }
+      }
       return;
     }
-    state.captureApi.set(node, {
-      set: node.setPointerCapture,
-      release: node.releasePointerCapture,
-      has: node.hasPointerCapture,
-    });
+    state.captureApi.set(node, { saved, installed });
+  }
+
+  function restoreCaptureApi(node, entry) {
+    if (!entry || !(entry.saved instanceof Map)) return;
+    for (const [name, original] of entry.saved) {
+      try {
+        const installed = entry.installed ? entry.installed.get(name) : null;
+        const current = Object.getOwnPropertyDescriptor(node, name);
+        if (!installed || !current || current.value !== installed) continue;
+        if (original) Object.defineProperty(node, name, original);
+        else delete node[name];
+      } catch { /* 清理异常不阻塞 dispose */ }
+    }
   }
 
   function ensureCaptureApiOnPath(target) {
@@ -645,6 +772,7 @@ export function createAirInputBridge(options = {}) {
     if (!el || el.nodeType !== 1) return false;
     if (!connectedToDoc(el)) return false;
     if (!isFocusableElement(el, { isExcluded: isStyleExcluded })) return false;
+    reconcileFocusPseudo();
     const prev = activeElementNode();
     if (prev === el) return false;
     let prevFocused = null;
@@ -663,6 +791,7 @@ export function createAirInputBridge(options = {}) {
   }
 
   function blurActiveElement(relatedTarget = null) {
+    reconcileFocusPseudo();
     const prev = activeElementNode();
     if (!prev || prev === doc.body) return false;
     setFocusPseudo(prev, false);
@@ -727,13 +856,6 @@ export function createAirInputBridge(options = {}) {
     if (norm.pointerIdRaw !== null) pointerId = norm.pointerIdRaw;
     else pointerId = pointerType === 'touch' ? 0 : 1;
     return { pointerId, pointerType };
-  }
-
-  function anyTouchPress() {
-    for (const press of state.presses.values()) {
-      if (press.pointerType === 'touch') return true;
-    }
-    return false;
   }
 
   function mouseButtonsMask() {
@@ -835,16 +957,17 @@ export function createAirInputBridge(options = {}) {
     const { pointerId, pointerType } = pointerIdentity(norm, 'mouse');
     state.pointerTypes.set(pointerId, pointerType);
     const key = `p:${pointerId}`;
-    if (state.presses.has(key)) state.presses.delete(key);
-    if (state.captures.has(pointerId)) {
-      state.captures.delete(pointerId);
-      stats.captureReleases += 1;
-    }
     const resolved = resolveHit(norm);
     const hit = resolved.hit;
     const x = resolved.x;
     const y = resolved.y;
     const target = hit ? hit.target : rootElement();
+    if (state.presses.has(key)) state.presses.delete(key);
+    if (state.captures.has(pointerId)) {
+      releaseCaptureInternal(pointerId, {
+        dispatch: true, x, y, pointerType, timeStamp: norm.timeStamp,
+      });
+    }
     const button = pointerType === 'touch' ? 0 : norm.button;
     const buttons = norm.buttons !== null ? norm.buttons : defaultButtonsFor('pointerdown', button);
     let anySameType = false;
@@ -863,6 +986,7 @@ export function createAirInputBridge(options = {}) {
       downY: y,
       lastX: x,
       lastY: y,
+      hoverTarget: hit ? hit.target : null,
       button,
       buttons,
       timeStamp: norm.timeStamp,
@@ -871,7 +995,12 @@ export function createAirInputBridge(options = {}) {
       compatSuppressed: false,
     };
     state.presses.set(key, press);
-    setHoverChain(hit ? elementChainOf(hit.target) : []);
+    if (pointerType === 'touch') {
+      markTouchHover(pointerId);
+    } else {
+      mouseHoverChain = hit ? elementChainOf(hit.target) : [];
+    }
+    applyEffectiveHover();
     recomputeActiveChain();
     ensureCaptureApiOnPath(target);
     const ev = buildEvent('pointerdown', {
@@ -914,10 +1043,20 @@ export function createAirInputBridge(options = {}) {
     const hit = resolved.hit;
     const x = resolved.x;
     const y = resolved.y;
-    const captureTarget = activeCaptureTarget(pointerId);
+    const captureTarget = activeCaptureTarget(pointerId, {
+      x, y, pointerType, timeStamp: norm.timeStamp,
+    });
     const target = captureTarget || (hit ? hit.target : rootElement());
-    if (pointerType !== 'touch') {
-      setHoverChain(hit ? elementChainOf(hit.target) : []);
+    const hoverTarget = hoverTargetFor(captureTarget, hit);
+    if (pointerType === 'touch') {
+      if (press) {
+        press.hoverTarget = hoverTarget;
+        markTouchHover(pointerId);
+        applyEffectiveHover();
+      }
+    } else {
+      mouseHoverChain = hoverTarget ? elementChainOf(hoverTarget) : [];
+      applyEffectiveHover();
     }
     let buttons = norm.buttons;
     if (buttons === null) buttons = press ? press.buttons : 0;
@@ -968,7 +1107,9 @@ export function createAirInputBridge(options = {}) {
     const hit = resolved.hit;
     const x = resolved.x;
     const y = resolved.y;
-    const captureTarget = activeCaptureTarget(pointerId);
+    const captureTarget = activeCaptureTarget(pointerId, {
+      x, y, pointerType, timeStamp: norm.timeStamp,
+    });
     const target = captureTarget || (hit ? hit.target : rootElement());
     const button = press ? press.button : (pointerType === 'touch' ? 0 : norm.button);
     const buttons = norm.buttons !== null ? norm.buttons : 0;
@@ -1022,7 +1163,13 @@ export function createAirInputBridge(options = {}) {
       }
     }
     state.presses.delete(key);
-    if (pointerType === 'touch' && !anyTouchPress()) setHoverChain([]);
+    if (pointerType === 'touch') {
+      dropTouchHover(pointerId);
+      applyEffectiveHover();
+    } else {
+      mouseHoverChain = hit ? elementChainOf(hit.target) : [];
+      applyEffectiveHover();
+    }
     recomputeActiveChain();
     if (isMouseCompatiblePointer(pointerType, compatEnabled) && press && !press.compatSuppressed) {
       dispatchCompatMouse('mouseup', target, { x, y, button, buttons, norm, pointerType });
@@ -1042,7 +1189,9 @@ export function createAirInputBridge(options = {}) {
     const hit = resolved.hit;
     const x = resolved.x;
     const y = resolved.y;
-    const captureTarget = activeCaptureTarget(pointerId);
+    const captureTarget = activeCaptureTarget(pointerId, {
+      x, y, pointerType, timeStamp: norm.timeStamp,
+    });
     let target = captureTarget;
     if (!target && press && connectedToDoc(press.downTarget)) target = press.downTarget;
     if (!target) target = hit ? hit.target : rootElement();
@@ -1075,7 +1224,13 @@ export function createAirInputBridge(options = {}) {
       });
     }
     state.presses.delete(key);
-    if (pointerType === 'touch' && !anyTouchPress()) setHoverChain([]);
+    if (pointerType === 'touch') {
+      dropTouchHover(pointerId);
+      applyEffectiveHover();
+    } else {
+      mouseHoverChain = hit ? elementChainOf(hit.target) : [];
+      applyEffectiveHover();
+    }
     recomputeActiveChain();
     stats.pointercancel += 1;
     recordLastEvent('pointercancel', { x, y, timeStamp: norm.timeStamp, pointerId, pointerType });
@@ -1117,7 +1272,8 @@ export function createAirInputBridge(options = {}) {
       compatSuppressed: false,
     };
     state.presses.set(key, press);
-    setHoverChain(hit ? elementChainOf(hit.target) : []);
+    mouseHoverChain = hit ? elementChainOf(hit.target) : [];
+    applyEffectiveHover();
     recomputeActiveChain();
     const ev = buildEvent('mousedown', {
       bubbles: true,
@@ -1149,7 +1305,8 @@ export function createAirInputBridge(options = {}) {
     const x = resolved.x;
     const y = resolved.y;
     const target = hit ? hit.target : rootElement();
-    setHoverChain(hit ? elementChainOf(hit.target) : []);
+    mouseHoverChain = hit ? elementChainOf(hit.target) : [];
+    applyEffectiveHover();
     const buttons = norm.buttons !== null ? norm.buttons : mouseButtonsMask();
     for (const press of state.presses.values()) {
       if (press.channel !== 'mouse') continue;
@@ -1374,15 +1531,16 @@ export function createAirInputBridge(options = {}) {
   // ---- 生命周期 ----
   function clearTransient() {
     for (const pointerId of [...state.captures.keys()]) {
-      state.captures.delete(pointerId);
-      stats.captureReleases += 1;
+      releaseCaptureInternal(pointerId, { dispatch: true });
     }
+    mouseHoverChain = [];
+    touchHoverOrder.length = 0;
     state.presses.clear();
     state.pointerTypes.clear();
     state.duplicateMouse.clear();
     state.lastClick = null;
     state.lastHit = null;
-    setHoverChain([]);
+    applyEffectiveHover();
     recomputeActiveChain();
   }
 
@@ -1421,14 +1579,12 @@ export function createAirInputBridge(options = {}) {
   function dispose() {
     if (state.disposed) return false;
     if (state.connected) disconnect();
-    clearTransient();
     state.disposed = true;
-    for (const [node, fns] of state.captureApi.entries()) {
-      try {
-        if (node.setPointerCapture === fns.set) delete node.setPointerCapture;
-        if (node.releasePointerCapture === fns.release) delete node.releasePointerCapture;
-        if (node.hasPointerCapture === fns.has) delete node.hasPointerCapture;
-      } catch { /* 清理异常不阻塞 dispose */ }
+    syncFocusObserver();
+    bridgeFocusNodes.clear();
+    clearTransient();
+    for (const [node, entry] of state.captureApi.entries()) {
+      restoreCaptureApi(node, entry);
     }
     state.captureApi.clear();
     stats.disposes += 1;
@@ -1446,6 +1602,7 @@ export function createAirInputBridge(options = {}) {
       stats.invalid += 1;
       return false;
     }
+    reconcileFocusPseudo();
     let result = false;
     switch (norm.type) {
       case 'pointerdown': result = handlePointerDown(norm); break;

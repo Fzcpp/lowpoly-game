@@ -206,7 +206,7 @@ test('node.setPointerCapture retargets subsequent pointermove/pointerup and clic
   assert.equal(log[2].type, 'pointermove');
   assert.equal(log[2].target, h.btn);
   assert.equal(st.lastHit.target, h.side);
-  assert.equal(st.hovered, h.side);
+  assert.equal(st.hovered, h.btn, 'hover follows the capture target instead of the raw hit');
 
   h.bridge.handleInput(ev('pointerup', 114, 20, { pointerId: 5, buttons: 0, timeStamp: 3008 }));
   assert.deepEqual(names(log), ['pointerdown', 'gotpointercapture', 'pointermove', 'pointerup', 'lostpointercapture', 'click']);
@@ -218,6 +218,9 @@ test('node.setPointerCapture retargets subsequent pointermove/pointerup and clic
   st = h.bridge.getState();
   assert.equal(st.captures.length, 0);
   assert.equal(st.pointers.length, 0);
+  assert.equal(st.hovered, h.side, 'hover is recomputed from the release position after capture ends');
+  assert.equal(h.btn._hasPseudo('hover'), false);
+  assert.equal(h.side._hasPseudo('hover'), true);
 });
 
 test('bridge set/releasePointerCapture switches targets, validates input and reverts hit-testing', () => {
@@ -270,6 +273,15 @@ test('capture on a disconnected node is auto-released on next pointer event', ()
   collectAll(h.side, ['pointermove', 'pointerup'], log);
   h.bridge.handleInput(ev('pointerdown', 80, 20, { pointerId: 9, buttons: 1, timeStamp: 5000 }));
   assert.equal(h.bridge.setPointerCapture(9, h.btn), true);
+  const lostDoc = [];
+  const lostNode = [];
+  const order = [];
+  h.d.addEventListener('lostpointercapture', (e) => {
+    lostDoc.push(e);
+    order.push(['lost', e.target, e.pointerId]);
+  });
+  h.btn.addEventListener('lostpointercapture', (e) => lostNode.push(e));
+  h.d.addEventListener('pointermove', (e) => order.push(['move', e.target]));
   h.stage.removeChild(h.btn);
   assert.equal(h.bridge.hasPointerCapture(9, h.btn), true);
   h.bridge.handleInput(ev('pointermove', 220, 20, { pointerId: 9, buttons: 1, timeStamp: 5004 }));
@@ -278,6 +290,13 @@ test('capture on a disconnected node is auto-released on next pointer event', ()
   assert.equal(st.lastHit.target, h.side);
   assert.deepEqual(log.map((e) => [e.type, e.target]), [['pointermove', h.side]]);
   assert.equal(st.stats.captureReleases, 1);
+  assert.equal(lostNode.length, 0, 'detached capture node must not receive lostpointercapture');
+  assert.equal(lostDoc.length, 1, 'removed capture node releases lostpointercapture on the document');
+  assert.equal(lostDoc[0].type, 'lostpointercapture');
+  assert.equal(lostDoc[0].target, h.d);
+  assert.equal(lostDoc[0].pointerId, 9);
+  assert.equal(lostDoc[0].bubbles, true);
+  assert.deepEqual(order, [['lost', h.d, 9], ['move', h.side]], 'lostpointercapture precedes the next pointermove');
 });
 
 test('click threshold: within threshold clicks, beyond threshold cancels, drag back does not click', () => {
@@ -456,7 +475,9 @@ test('pointercancel targets the original down target for mouse pointers and skip
   const st = h.bridge.getState();
   assert.equal(st.pointers.length, 0);
   assert.equal(st.activeChain.length, 0);
-  assert.equal(st.hovered, h.btn, 'mouse hover is retained on cancel');
+  assert.equal(st.hovered, h.side, 'hover follows the cancel position for mouse pointers');
+  assert.equal(h.btn._hasPseudo('hover'), false);
+  assert.equal(h.side._hasPseudo('hover'), true);
 });
 
 test('explicit mouse stream dispatches only mouse events, focuses and synthesizes clicks', () => {
@@ -640,4 +661,194 @@ test('viewportToDocument returning null maps to no target (root element) and cle
   assert.equal(h.bridge.getState().hovered, null);
   assert.deepEqual(seen, [[h.d.documentElement, -5, 10]]);
   assert.equal(h.bridge.getState().pointers[0].target, h.d.documentElement);
+});
+
+test('capture keeps hover on the capture chain and release recomputes it without a trailing move', () => {
+  const h = makeHarness();
+  h.d.body.innerHTML = '<div id="a"></div><div id="b"></div>';
+  const a = h.d.getElementById('a');
+  const b = h.d.getElementById('b');
+  h.setRect(a, rect(0, 0, 100, 100));
+  h.setRect(b, rect(200, 0, 100, 100));
+  h.bridge.handleInput(ev('pointerdown', 20, 20, { pointerId: 1, buttons: 1, timeStamp: 1000 }));
+  assert.equal(h.bridge.getState().hovered, a);
+  assert.equal(h.bridge.setPointerCapture(1, a), true);
+
+  h.bridge.handleInput(ev('pointermove', 250, 20, { pointerId: 1, buttons: 1, timeStamp: 1004 }));
+  let st = h.bridge.getState();
+  assert.equal(st.lastHit.target, b, 'raw hit-testing still sees the pointer over b');
+  assert.equal(st.hovered, a, 'hover stays on the capture target while captured');
+  assert.equal(a._hasPseudo('hover'), true);
+  assert.equal(b._hasPseudo('hover'), false);
+
+  h.bridge.handleInput(ev('pointerup', 220, 20, { pointerId: 1, buttons: 0, timeStamp: 1008 }));
+  st = h.bridge.getState();
+  assert.equal(st.captures.length, 0);
+  assert.equal(st.hovered, b, 'release over b moves hover to b');
+  assert.equal(a._hasPseudo('hover'), false);
+  assert.equal(b._hasPseudo('hover'), true);
+});
+
+test('pointerup over another element recomputes hover from the release hit without pointermove', () => {
+  const h = makeHarness();
+  h.d.body.innerHTML = '<div id="a"></div><div id="b"></div>';
+  const a = h.d.getElementById('a');
+  const b = h.d.getElementById('b');
+  h.setRect(a, rect(0, 0, 100, 100));
+  h.setRect(b, rect(200, 0, 100, 100));
+  h.bridge.handleInput(ev('pointerdown', 20, 20, { pointerId: 1, buttons: 1, timeStamp: 1000 }));
+  assert.equal(h.bridge.setPointerCapture(1, a), true);
+  assert.equal(h.bridge.getState().hovered, a);
+  h.bridge.handleInput(ev('pointerup', 220, 20, { pointerId: 1, buttons: 0, timeStamp: 1008 }));
+  const st = h.bridge.getState();
+  assert.equal(st.hovered, b);
+  assert.equal(a._hasPseudo('hover'), false);
+  assert.equal(b._hasPseudo('hover'), true);
+});
+
+test('multi-touch hover tracks each active touch target and falls back to remaining touches', () => {
+  const h = makeHarness();
+  h.d.body.innerHTML = '<div id="a"></div><div id="b"></div>';
+  const a = h.d.getElementById('a');
+  const b = h.d.getElementById('b');
+  h.setRect(a, rect(0, 0, 100, 100));
+  h.setRect(b, rect(100, 0, 100, 100));
+  const touch = (type, x, pointerId, timeStamp) => h.bridge.handleInput(ev(type, x, 10, {
+    pointerType: 'touch',
+    pointerId,
+    buttons: type === 'pointerup' || type === 'pointercancel' ? 0 : 1,
+    timeStamp,
+  }));
+  touch('pointerdown', 20, 11, 1000);
+  assert.equal(h.bridge.getState().hovered, a);
+  touch('pointerdown', 150, 12, 1004);
+  assert.equal(h.bridge.getState().hovered, b, 'latest touch target wins');
+  touch('pointerup', 150, 12, 1008);
+  assert.equal(h.bridge.getState().hovered, a, 'lifting the latest touch falls back to the remaining touch');
+  assert.equal(a._hasPseudo('hover'), true);
+  assert.equal(b._hasPseudo('hover'), false);
+  touch('pointermove', 160, 11, 1012);
+  assert.equal(h.bridge.getState().hovered, b, 'remaining touch hover follows its move target');
+  touch('pointercancel', 160, 11, 1016);
+  assert.equal(h.bridge.getState().hovered, null);
+  assert.equal(a._hasPseudo('hover'), false);
+  assert.equal(b._hasPseudo('hover'), false);
+});
+
+test('lostpointercapture fires when touch cancel lifts the latest touch back to a remaining target', () => {
+  const h = makeHarness();
+  h.d.body.innerHTML = '<div id="a"></div><div id="b"></div>';
+  const a = h.d.getElementById('a');
+  const b = h.d.getElementById('b');
+  h.setRect(a, rect(0, 0, 100, 100));
+  h.setRect(b, rect(100, 0, 100, 100));
+  const touch = (type, x, pointerId, timeStamp) => h.bridge.handleInput(ev(type, x, 10, {
+    pointerType: 'touch', pointerId, buttons: type === 'pointercancel' ? 0 : 1, timeStamp,
+  }));
+  touch('pointerdown', 20, 21, 1000);
+  touch('pointerdown', 150, 22, 1004);
+  assert.equal(h.bridge.setPointerCapture(22, b), true);
+  touch('pointermove', 30, 22, 1008);
+  assert.equal(h.bridge.getState().hovered, b, 'captured touch keeps hover on its capture target');
+  touch('pointercancel', 30, 22, 1012);
+  assert.equal(h.bridge.getState().hovered, a, 'cancelling the captured touch falls back to the remaining touch');
+  assert.equal(h.bridge.getState().captures.length, 0);
+});
+
+test('disconnect and dispose release captures with lostpointercapture', () => {
+  const h = basicScene();
+  const lost = [];
+  h.d.addEventListener('lostpointercapture', (e) => lost.push([e.target, e.pointerId]));
+  assert.equal(h.bridge.connect(), true);
+  h.platform.emit(ev('pointerdown', 80, 20, { pointerId: 4, buttons: 1, timeStamp: 6000 }));
+  assert.equal(h.bridge.setPointerCapture(4, h.btn), true);
+  assert.equal(h.bridge.disconnect(), true);
+  assert.deepEqual(lost, [[h.btn, 4]]);
+  assert.equal(h.bridge.getState().captures.length, 0);
+  assert.equal(h.bridge.getState().stats.captureReleases, 1);
+
+  assert.equal(h.bridge.connect(), true);
+  h.platform.emit(ev('pointerdown', 80, 20, { pointerId: 5, buttons: 1, timeStamp: 6100 }));
+  assert.equal(h.bridge.setPointerCapture(5, h.stage), true);
+  assert.equal(h.bridge.dispose(), true);
+  assert.deepEqual(lost, [[h.btn, 4], [h.stage, 5]]);
+  assert.equal(h.bridge.getState().stats.captureReleases, 2);
+});
+
+test('a new pointerdown for the same pointerId preempts capture with lostpointercapture', () => {
+  const h = basicScene();
+  const log = [];
+  h.btn.addEventListener('lostpointercapture', (e) => log.push(['lost', e.target, e.pointerId]));
+  h.btn.addEventListener('pointerdown', (e) => log.push(['down', e.target]));
+  h.bridge.handleInput(ev('pointerdown', 80, 20, { pointerId: 6, buttons: 1, timeStamp: 7000 }));
+  assert.equal(h.bridge.setPointerCapture(6, h.btn), true);
+  h.bridge.handleInput(ev('pointerdown', 80, 20, { pointerId: 6, buttons: 1, timeStamp: 7004 }));
+  assert.deepEqual(log, [['down', h.btn], ['lost', h.btn, 6], ['down', h.btn]]);
+  assert.equal(h.bridge.getState().captures.length, 0);
+});
+
+test('unmapped viewportToDocument counts as a hit-test miss so hitTests === hits + misses', () => {
+  const h = makeHarness({
+    bridge: { viewportToDocument: (x, y) => (x < 0 ? null : { x, y }) },
+  });
+  h.d.body.innerHTML = '<div id="a"></div>';
+  const a = h.d.getElementById('a');
+  h.setRect(a, rect(0, 0, 100, 100));
+  h.bridge.handleInput(ev('pointermove', 10, 10, { pointerId: 1, timeStamp: 1000 }));
+  h.bridge.handleInput(ev('pointermove', -5, 10, { pointerId: 1, timeStamp: 1004 }));
+  h.bridge.handleInput(ev('pointermove', 500, 500, { pointerId: 1, timeStamp: 1008 }));
+  const st = h.bridge.getState().stats;
+  assert.equal(st.hits, 1);
+  assert.equal(st.misses, 2);
+  assert.equal(st.hitTests, 3);
+  assert.equal(st.hitTests, st.hits + st.misses);
+});
+
+test('dispose restores pre-existing capture method descriptors and removes only added methods', () => {
+  const h = basicScene();
+  const originalSet = function originalSet() { return 'orig'; };
+  Object.defineProperty(h.btn, 'setPointerCapture', {
+    value: originalSet,
+    writable: false,
+    configurable: true,
+    enumerable: false,
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(h.btn, 'releasePointerCapture'), false);
+  h.bridge.handleInput(ev('pointerdown', 80, 20, { pointerId: 1, buttons: 1, timeStamp: 8000 }));
+  assert.notEqual(h.btn.setPointerCapture, originalSet, 'partial pre-existing node is instrumented');
+  assert.equal(typeof h.btn.releasePointerCapture, 'function');
+  assert.equal(typeof h.btn.hasPointerCapture, 'function');
+  assert.equal(h.btn.setPointerCapture(1), true);
+  assert.equal(h.bridge.hasPointerCapture(1, h.btn), true);
+  h.bridge.handleInput(ev('pointerup', 80, 20, { pointerId: 1, buttons: 0, timeStamp: 8010 }));
+  assert.equal(h.bridge.hasPointerCapture(1, h.btn), false);
+
+  assert.equal(h.bridge.dispose(), true);
+  const desc = Object.getOwnPropertyDescriptor(h.btn, 'setPointerCapture');
+  assert.equal(desc.value, originalSet);
+  assert.equal(desc.writable, false);
+  assert.equal(desc.configurable, true);
+  assert.equal(desc.enumerable, false);
+  assert.equal(Object.prototype.hasOwnProperty.call(h.btn, 'releasePointerCapture'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(h.btn, 'hasPointerCapture'), false);
+});
+
+test('nodes with all three capture methods pre-existing are left untouched across dispose', () => {
+  const h = basicScene();
+  const custom = {
+    set: () => 'custom-set',
+    release: () => 'custom-release',
+    has: () => 'custom-has',
+  };
+  h.btn.setPointerCapture = custom.set;
+  h.btn.releasePointerCapture = custom.release;
+  h.btn.hasPointerCapture = custom.has;
+  h.bridge.handleInput(ev('pointerdown', 80, 20, { pointerId: 1, buttons: 1, timeStamp: 9000 }));
+  assert.equal(h.btn.setPointerCapture, custom.set);
+  assert.equal(h.btn.releasePointerCapture, custom.release);
+  assert.equal(h.btn.hasPointerCapture, custom.has);
+  assert.equal(h.bridge.dispose(), true);
+  assert.equal(h.btn.setPointerCapture, custom.set);
+  assert.equal(h.btn.releasePointerCapture, custom.release);
+  assert.equal(h.btn.hasPointerCapture, custom.has);
 });
