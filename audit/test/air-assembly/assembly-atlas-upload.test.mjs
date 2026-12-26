@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createGlyphAtlas } from '../../src/air-font/glyph-atlas.mjs';
+import { invalidateAtlasContent } from '../../src/air-assembly/atlas-tracker.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import { createAssemblyTexturePipeline } from '../../src/air-assembly/texture-pipeline.mjs';
@@ -204,7 +205,7 @@ test('evict-lru page eviction refilling the same page buffer triggers a full tex
   }
 });
 
-test('in-place pixel overwrite with unchanged glyph count is detected by the content hash', () => {
+test('in-place pixel overwrite requires explicit invalidation, then re-hashes and uploads', () => {
   const gl = createMockGL2({});
   const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64, padding: 2, maxPages: 1 });
   const pipeline = createAssemblyTexturePipeline({ gl, atlas });
@@ -214,15 +215,154 @@ test('in-place pixel overwrite with unchanged glyph count is detected by the con
     const page = atlas.getPages()[0];
     assert.equal(pipeline.sync().textureUploads, 0);
     // Same page object, same glyphCount, same shelf; only pixel bytes change in place.
+    const hashesBeforeRaw = pipeline.getStats().contentHashes;
     page.data.fill(200);
+    assert.equal(pipeline.sync().textureUploads, 0, 'raw out-of-band pixel edits are ignored until invalidated');
+    assert.equal(pipeline.getStats().contentHashes, hashesBeforeRaw, 'uninvalidated raw edits trigger no hashing');
+    invalidateAtlasContent(atlas, page);
     const directUpload = pipeline.sync();
-    assert.equal(directUpload.textureUploads, 1, 'content change without structural change re-uploads');
+    assert.equal(directUpload.textureUploads, 1, 'explicit invalidation re-hashes and uploads changed pixels');
+    assert.equal(pipeline.getStats().contentHashes, hashesBeforeRaw + 1, 'invalidated page re-hashed once');
     const record = replayGpuTextures(gl).get(pipeline.getTexture(0));
     assert.equal(countRegionMismatches(record.memory, page.data), 0);
     assert.equal(countNonZeroBytes(record.memory), page.width * page.height);
     assert.equal(pipeline.sync().textureUploads, 0);
   } finally {
     pipeline.dispose();
+  }
+});
+
+test('atlas mutation tracker hashes and uploads only pages whose content changed', () => {
+  const gl = createMockGL2({});
+  const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64, padding: 2, maxPages: 4 });
+  const pipeline = createAssemblyTexturePipeline({ gl, atlas });
+  try {
+    for (let i = 1; i <= 4; i += 1) {
+      assert.ok(atlas.addGlyph(makeAtlasGlyph(`p0g${i}`, 64 + i, 24, 24, i * 10)));
+      assert.equal(pipeline.sync().textureUploads, 1, `upload for page0 glyph ${i}`);
+    }
+    const page0 = atlas.getPages()[0];
+    assert.equal(atlas.getPages().length, 1, 'four 24px glyphs fill page 0');
+    let stats = pipeline.getStats();
+    const hashesAfterFill = stats.contentHashes;
+    const uploadsAfterFill = stats.totalGlyphUploads;
+    assert.equal(hashesAfterFill, 4, 'one page hash per structural change');
+    assert.equal(uploadsAfterFill, 4);
+
+    assert.equal(pipeline.sync().textureUploads, 0, 'unchanged sync uploads nothing');
+    stats = pipeline.getStats();
+    assert.equal(stats.contentHashes, hashesAfterFill, 'unchanged sync hashes nothing');
+    assert.equal(stats.totalGlyphUploads, uploadsAfterFill);
+
+    assert.ok(atlas.addGlyph(makeAtlasGlyph('p1g1', 75, 24, 24, 80)));
+    assert.equal(atlas.getPages().length, 2, 'fifth glyph allocates page 1');
+    assert.equal(pipeline.sync().textureUploads, 1, 'only the new page is uploaded');
+    stats = pipeline.getStats();
+    assert.equal(stats.contentHashes, hashesAfterFill + 1, 'only the new page is hashed; untouched page 0 skipped');
+    assert.equal(stats.totalGlyphUploads, uploadsAfterFill + 1);
+
+    assert.ok(atlas.addGlyph(makeAtlasGlyph('p1g2', 76, 24, 24, 90)));
+    assert.equal(pipeline.sync().textureUploads, 1, 'page 1 re-uploaded for its new glyph');
+    stats = pipeline.getStats();
+    assert.equal(stats.contentHashes, hashesAfterFill + 2, 'page 0 still not rehashed for page 1 mutations');
+    assert.equal(stats.totalGlyphUploads, uploadsAfterFill + 2);
+    const page1 = atlas.getPages()[1];
+    assert.equal(page1.glyphCount, 2, 'page 1 holds the two new glyphs');
+
+    const textures = replayGpuTextures(gl);
+    for (const page of [page0, page1]) {
+      const record = textures.get(pipeline.getTexture(page.pageIndex));
+      assert.ok(record, `texture for page ${page.pageIndex}`);
+      assert.equal(countRegionMismatches(record.memory, page.data), 0, 'GPU bytes match CPU page');
+    }
+
+    // Raw edit on page 1: page-scoped invalidation re-hashes and uploads only page 1.
+    page1.data.fill(170);
+    const hashesBeforePageInvalidation = stats.contentHashes;
+    assert.equal(pipeline.sync().textureUploads, 0, 'raw edit without invalidation is ignored');
+    assert.equal(pipeline.getStats().contentHashes, hashesBeforePageInvalidation, 'no hashing without invalidation');
+    assert.equal(invalidateAtlasContent(atlas, page1), true);
+    assert.equal(pipeline.sync().textureUploads, 1, 'page-scoped invalidation uploads changed page 1');
+    stats = pipeline.getStats();
+    assert.equal(stats.contentHashes, hashesBeforePageInvalidation + 1, 'page-scoped invalidation hashes only page 1');
+    assert.equal(stats.totalGlyphUploads, uploadsAfterFill + 3);
+    let record1 = replayGpuTextures(gl).get(pipeline.getTexture(1));
+    assert.equal(countRegionMismatches(record1.memory, page1.data), 0, 'GPU matches raw-overwritten page 1');
+
+    // Coarse invalidation re-hashes every page but still uploads only pages whose bytes changed.
+    page0.data.fill(150);
+    const hashesBeforeCoarse = stats.contentHashes;
+    assert.equal(pipeline.invalidate(), true);
+    assert.equal(pipeline.sync().textureUploads, 1, 'coarse invalidation uploads only the changed page');
+    stats = pipeline.getStats();
+    assert.equal(stats.contentHashes, hashesBeforeCoarse + 2, 'coarse invalidation re-hashes both pages');
+    assert.equal(stats.totalGlyphUploads, uploadsAfterFill + 4, 'only page 0 re-uploaded after coarse invalidation');
+    const texturesAfter = replayGpuTextures(gl);
+    assert.equal(countRegionMismatches(texturesAfter.get(pipeline.getTexture(0)).memory, page0.data), 0);
+    record1 = texturesAfter.get(pipeline.getTexture(1));
+    assert.equal(countRegionMismatches(record1.memory, page1.data), 0, 'unchanged page 1 GPU bytes still match');
+  } finally {
+    pipeline.dispose();
+  }
+});
+
+test('dirty rendered frames without atlas mutations perform zero pixel hashing and zero uploads', () => {
+  const gl = createMockGL2({});
+  const platform = createFakePlatform({ gl, viewport: { width: 800, height: 600, dpr: 1 } });
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    shaperWasmBytes: WASM,
+    html: '<div id="card" style="width: 100px; height: 40px; background: #112233; font-size: 20px; color: #ffffff">A</div>',
+  });
+  try {
+    const first = handle.renderFrame(10);
+    assert.equal(first.rendered, true);
+    assert.equal(first.drawnGlyphs, 1);
+    const stats1 = handle.getStats().textures;
+    assert.equal(stats1.totalGlyphUploads, 1, 'initial glyph page uploaded once');
+    assert.equal(stats1.contentHashes, 1, 'initial glyph page hashed once');
+    assert.equal(stats1.atlasGeneration, 1, 'one atlas mutation tracked for initial glyph');
+    const drawCursor = gl.state.draws.length;
+
+    const card = handle.doc.getElementById('card');
+    for (const bg of ['#223344', '#334455', '#445566']) {
+      const before = handle.getStats().textures;
+      card.style.background = bg;
+      assert.ok(handle.doc.dirtyPendingCount > 0, 'style write enqueues dirty record');
+      const frame = handle.renderFrame(20);
+      assert.equal(frame.rendered, true, 'style-only dirty frame still renders');
+      assert.ok(frame.drawCalls > 0, 'dirty frame issues draw calls');
+      const after = handle.getStats().textures;
+      assert.equal(after.totalGlyphUploads, before.totalGlyphUploads, 'dirty frame uploads no glyph page');
+      assert.equal(after.frameGlyphUploads, 0, 'no frame uploads reported');
+      assert.equal(after.contentHashes, before.contentHashes, 'dirty frame hashes zero pages');
+      assert.equal(after.atlasGeneration, before.atlasGeneration, 'no atlas mutation occurred');
+    }
+    assert.ok(gl.state.draws.length > drawCursor, 'dirty frames issued new GL draws');
+
+    const beforeLayout = handle.getStats().textures;
+    card.style.width = '150px';
+    const resized = handle.renderFrame(30);
+    assert.equal(resized.rendered, true, 'layout-affecting dirty frame renders');
+    const afterLayout = handle.getStats().textures;
+    assert.equal(afterLayout.totalGlyphUploads, beforeLayout.totalGlyphUploads);
+    assert.equal(afterLayout.contentHashes, beforeLayout.contentHashes);
+
+    const beforeText = handle.getStats().textures;
+    const rasterCallsBefore = platform.__state.rasterizeCalls.length;
+    card.textContent = 'AA';
+    const textFrame = handle.renderFrame(40);
+    assert.equal(textFrame.rendered, true, 'text update reusing cached glyph renders');
+    assert.equal(textFrame.drawnGlyphs, 2, 'two cached glyphs emitted');
+    const afterText = handle.getStats().textures;
+    assert.equal(platform.__state.rasterizeCalls.length, rasterCallsBefore, 'cached glyph not re-rasterized');
+    assert.equal(afterText.totalGlyphUploads, beforeText.totalGlyphUploads, 'cached-glyph text update uploads no page');
+    assert.equal(afterText.contentHashes, beforeText.contentHashes, 'cached-glyph text update hashes zero pages');
+    assert.equal(afterText.atlasGeneration, beforeText.atlasGeneration, 'cached-glyph text update mutates no atlas');
+    assert.equal(handle.textureManager.sync().textureUploads, 0, 'direct sync after dirty frames uploads nothing');
+    assert.equal(handle.getStats().textures.contentHashes, beforeText.contentHashes, 'direct sync hashes nothing');
+  } finally {
+    closeHandle(handle);
   }
 });
 

@@ -17,6 +17,7 @@ import { createFontShaper } from '../air-font/font-shaper.mjs';
 import { createGlyphAtlas, emitGlyphQuads as emitGlyphQuadsImpl } from '../air-font/glyph-atlas.mjs';
 import { layoutText as layoutTextImpl } from '../air-font/text-layout.mjs';
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
+import { trackAtlasMutations } from './atlas-tracker.mjs';
 
 export function toBytes(value) {
   if (value instanceof Uint8Array) return value;
@@ -176,6 +177,10 @@ export function createAssemblyFontEngine(options = {}) {
       );
     }
   }
+
+  // Install mutation tracking as soon as the atlas exists (idempotent for injected/prebuilt
+  // atlases): the texture pipeline uses per-page tokens to gate pixel hashing and re-uploads.
+  const atlasTracker = trackAtlasMutations(atlas);
 
   function hasRegisteredFamily(family) {
     if (!family) return false;
@@ -374,6 +379,7 @@ export function createAssemblyFontEngine(options = {}) {
         disposed,
         glyphCount: atlasStats ? atlasStats.glyphCount : 0,
         atlas: atlasStats,
+        atlasGeneration: atlasTracker ? atlasTracker.generation : 0,
       };
     },
     dispose() {

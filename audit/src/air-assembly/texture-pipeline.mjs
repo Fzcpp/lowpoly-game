@@ -5,11 +5,19 @@
  * contract expected by `air-runtime`:
  *   - every glyph atlas page (air-font atlas pages carry `{ pageIndex, width, height, format, data }`)
  *     gets a GL texture lazily and is re-uploaded whenever its real content changes;
- *   - content dirtiness is tracked from the page itself: page object identity, glyphCount, shelf
- *     placement cursor identity/state AND a full two-accumulator hash of the page pixel buffer. The
- *     atlas does not append to `page.placements`, and clearing/eviction/repacking refills the same
- *     pixel buffer in place, so structural counters alone would miss new glyphs, `atlas.clear()`
- *     repacks and `overflowPolicy: 'evict-lru'` page evictions;
+ *   - content dirtiness is tracked per page via (a) a cheap structural signature (page/buffer
+ *     identity, dimensions, format, byteLength, glyphCount, shelf identity/cursor) compared on
+ *     every sync and (b) per-page content tokens from `trackAtlasMutations` (atlas mutating
+ *     methods are wrapped when the atlas is created and idempotently here). The atlas does not
+ *     append to `page.placements`, and clearing/eviction/repacking refills the same pixel buffer
+ *     in place, so structural counters alone would miss new glyphs, `atlas.clear()` repacks and
+ *     `overflowPolicy: 'evict-lru'` page evictions;
+ *   - the full two-accumulator pixel hash runs only when a page's structural signature or content
+ *     token changed since the last sync (or when atlas page tracking is unavailable), so dirty
+ *     frames that never mutate the atlas perform zero pixel hashing and zero uploads;
+ *   - raw out-of-band `page.data` edits bypass the atlas API; call
+ *     `invalidateAtlasContent(atlas, page)` (or `pipeline.invalidate(page)`) so the next sync
+ *     re-hashes those pages and re-uploads only pages whose pixels actually changed;
  *   - unchanged pages (and unchanged frames) are never re-uploaded;
  *   - `sync` returns `{ textureUploads, textures }` where `textures(page)` resolves a texture handle
  *     for the WebGL2 renderer's page bindings (glyph pages first, then injected external textures);
@@ -20,6 +28,7 @@
 
 import { createTextureManager } from '../air-texture/texture-manager.mjs';
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
+import { trackAtlasMutations } from './atlas-tracker.mjs';
 
 function mapAtlasFormat(format) {
   const f = String(format === undefined || format === null ? 'r8' : format).toLowerCase();
@@ -71,8 +80,8 @@ function asByteView(data) {
 }
 
 // Complete content hash of a page pixel buffer (two independent 32-bit accumulators over 32-bit
-// words when aligned, falling back to bytes). ~0.7ms for a 1024x2048 r8 page; only runs on rendered
-// frames so clean frames never scan or upload.
+// words when aligned, falling back to bytes). ~0.7ms for a 1024x2048 r8 page; the pipeline only
+// calls it when a page's structural signature or atlas content token changed since the last sync.
 export function hashPagePixels(data) {
   const bytes = asByteView(data);
   if (!bytes) return 'nodata';
@@ -118,6 +127,8 @@ export function createAssemblyTexturePipeline(options = {}) {
   const atlas = options.atlas && typeof options.atlas === 'object' ? options.atlas : null;
   const externalTextures = normalizeExternalTextures(options.externalTextures);
   const identityOf = makeIdentityTracker();
+  const atlasTracker = trackAtlasMutations(atlas);
+  const pageTracker = atlasTracker && atlasTracker.tracksPages ? atlasTracker : null;
   let manager;
   if (options.manager && typeof options.manager === 'object' && typeof options.manager.createTexture === 'function') {
     manager = options.manager;
@@ -139,6 +150,7 @@ export function createAssemblyTexturePipeline(options = {}) {
   const entries = new Map();
   let frameUploads = 0;
   let totalUploads = 0;
+  let hashCalls = 0;
   let disposed = false;
 
   function releaseEntry(entry) {
@@ -150,7 +162,9 @@ export function createAssemblyTexturePipeline(options = {}) {
     }
   }
 
-  function pageSignature(page) {
+  // Cheap structural signature (no pixel scan): page/buffer identity, dimensions, format, byte
+  // length, glyphCount and shelf identity/cursor.
+  function structuralSignature(page) {
     const bytes = asByteView(page.data);
     const byteLength = bytes ? bytes.byteLength : 0;
     const shelf = page.shelf && typeof page.shelf === 'object' ? page.shelf : null;
@@ -162,19 +176,30 @@ export function createAssemblyTexturePipeline(options = {}) {
       mapAtlasFormat(page.format),
       byteLength,
       identityOf(page),
+      identityOf(page.data),
       glyphCount,
       shelfId,
       shelfCursor,
-      hashPagePixels(bytes),
     ].join(':');
   }
 
-  function pushFullPageUpload(entry, page, signature, reason) {
+  function tokenOf(page) {
+    return pageTracker ? pageTracker.pageToken(page) : null;
+  }
+
+  function computeContentHash(bytes) {
+    hashCalls += 1;
+    return hashPagePixels(bytes);
+  }
+
+  function pushFullPageUpload(entry, page, signature, reason, knownHash) {
     const bytes = asByteView(page.data);
     if (!bytes) {
       entry.signature = signature;
       entry.pageRef = page;
       entry.dataRef = page.data;
+      entry.contentHash = knownHash;
+      entry.contentToken = tokenOf(page);
       return false;
     }
     try {
@@ -197,6 +222,8 @@ export function createAssemblyTexturePipeline(options = {}) {
     entry.signature = signature;
     entry.pageRef = page;
     entry.dataRef = page.data;
+    entry.contentHash = knownHash !== undefined ? knownHash : computeContentHash(bytes);
+    entry.contentToken = tokenOf(page);
     return true;
   }
 
@@ -211,7 +238,7 @@ export function createAssemblyTexturePipeline(options = {}) {
     }
     const bytes = asByteView(page.data);
     if (!bytes) return null;
-    const signature = pageSignature(page);
+    const signature = structuralSignature(page);
     if (!entry) {
       let texId;
       try {
@@ -238,16 +265,41 @@ export function createAssemblyTexturePipeline(options = {}) {
         signature,
         pageRef: page,
         dataRef: page.data,
+        contentHash: computeContentHash(bytes),
+        contentToken: tokenOf(page),
       };
       entries.set(pageIndex, entry);
       frameUploads += 1;
       totalUploads += 1;
       return entry;
     }
-    if (entry.signature !== signature || entry.pageRef !== page || entry.dataRef !== page.data) {
-      if (entry.signature !== signature) {
-        pushFullPageUpload(entry, page, signature, 'content-changed');
+    if (entry.signature !== signature) {
+      // Page identity, counter, shelf or buffer changed: content definitely changed.
+      pushFullPageUpload(entry, page, signature, 'content-changed');
+      return entry;
+    }
+    if (!pageTracker) {
+      // No atlas mutation tracking available: fall back to hashing on every sync.
+      const hash = computeContentHash(bytes);
+      if (hash !== entry.contentHash) {
+        pushFullPageUpload(entry, page, signature, 'content-changed', hash);
       } else {
+        entry.contentHash = hash;
+        entry.pageRef = page;
+        entry.dataRef = page.data;
+      }
+      return entry;
+    }
+    const token = tokenOf(page);
+    if (token !== entry.contentToken) {
+      // Atlas generation advanced without a structural change (for example an explicit
+      // invalidation after raw out-of-band page edits): re-hash this page to verify content.
+      const hash = computeContentHash(bytes);
+      if (hash !== entry.contentHash) {
+        pushFullPageUpload(entry, page, signature, 'content-changed', hash);
+      } else {
+        entry.contentHash = hash;
+        entry.contentToken = token;
         entry.pageRef = page;
         entry.dataRef = page.data;
       }
@@ -311,8 +363,19 @@ export function createAssemblyTexturePipeline(options = {}) {
         glyphPages: entries.size,
         totalGlyphUploads: totalUploads,
         frameGlyphUploads: frameUploads,
+        contentHashes: hashCalls,
+        atlasGeneration: atlasTracker ? atlasTracker.generation : 0,
         manager: managerStats,
       };
+    },
+    /**
+     * Mark atlas pixels dirty after raw out-of-band edits (pass a page to invalidate one page, or
+     * omit it to re-hash every live page on the next sync).
+     */
+    invalidate(page) {
+      if (!atlasTracker) return false;
+      atlasTracker.invalidate(page);
+      return true;
     },
     getTextureBinding() {
       return texturesFor;

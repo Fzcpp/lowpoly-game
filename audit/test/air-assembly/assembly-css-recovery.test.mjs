@@ -6,6 +6,7 @@ import {
   compileCssTextsToRules,
   combineMediaQueries,
   parseCssTextToRules,
+  splitTopLevelCss,
 } from '../../src/air-assembly/css-text.mjs';
 import {
   createFakePlatform,
@@ -169,4 +170,68 @@ test('@media height and nested min-height queries evaluate against viewport heig
     closeHandle(tallScreen.handle);
     closeHandle(shortScreen.handle);
   }
+});
+
+test('escaped comma in a selector stays one complex selector instead of splitting the list', () => {
+  const single = compileCssTextsToRules([String.raw`.a\,b { width: 40px; height: 20px; background: #00ff00; }`]);
+  assert.equal(single.rules.length, 1);
+  assert.equal(single.rules[0].selector, String.raw`.a\,b`);
+  assert.equal(single.stats.ruleCount, 1);
+  assert.equal(single.stats.skippedSelectors.length, 0, 'escaped comma must not split into selectors');
+  assert.equal(single.stats.skippedRules, 0);
+
+  const mixed = compileCssTextsToRules([String.raw`.a\,b, .ok { color: red; }`]);
+  assert.equal(mixed.rules.length, 1);
+  assert.equal(mixed.rules[0].selector, String.raw`.a\,b, .ok`);
+  assert.equal(mixed.stats.skippedSelectors.length, 0);
+  assert.deepEqual(
+    splitTopLevelCss(String.raw`.a\,b, .ok`, ','),
+    [String.raw`.a\,b`, ' .ok'],
+  );
+
+  const recovery = compileCssTextsToRules([String.raw`.bad..syntax, .a\,b { color: blue; }`]);
+  assert.equal(recovery.rules.length, 1);
+  assert.equal(recovery.rules[0].selector, String.raw`.a\,b`);
+  assert.equal(recovery.stats.skippedSelectors.length, 1);
+  assert.equal(recovery.stats.skippedSelectors[0].selector, '.bad..syntax');
+
+  const { gl, handle } = build({
+    html: [
+      String.raw`<style>.a\,b { width: 40px; height: 20px; background: #00ff00; }</style>`,
+      '<b style="display:block;width:10px;height:10px;background:#ff0000"></b>',
+      '<div class="a,b"></div>',
+    ].join(''),
+  });
+  try {
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true);
+    assert.equal(handle.getStats().css.skippedSelectors.length, 0, 'escaped selector is valid as a whole');
+    const instances = decodeDrawInstances(gl);
+    const green = instances.filter((inst) => colorMatches(inst.color, [0, 1, 0, 1]));
+    const red = instances.filter((inst) => colorMatches(inst.color, [1, 0, 0, 1]));
+    assert.equal(green.length, 1, 'exactly the div with class "a,b" gets the green rule');
+    assertClose(assert, green[0].posSize[2], 40, 1e-4, 'escaped-comma class width');
+    assertClose(assert, green[0].posSize[3], 20, 1e-4, 'escaped-comma class height');
+    assert.equal(red.length, 1, 'the <b> element keeps only its own inline style');
+    assertClose(assert, red[0].posSize[2], 10, 1e-4, '<b> width');
+    assertClose(assert, red[0].posSize[3], 10, 1e-4, '<b> height');
+    assert.equal(instances.length, 2, 'bare <b> tag must not match the corrupted selector "b"');
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('escaped comma in media queries does not split OR groups', () => {
+  assert.deepEqual(
+    splitTopLevelCss(String.raw`screen\,print, print`, ','),
+    [String.raw`screen\,print`, ' print'],
+  );
+  assert.equal(
+    combineMediaQueries(String.raw`screen\,print, print`, '(min-width: 500px)'),
+    String.raw`screen\,print and (min-width: 500px), print and (min-width: 500px)`,
+  );
+  assert.equal(
+    combineMediaQueries(String.raw`screen\,print`, '(min-width: 500px)'),
+    String.raw`screen\,print and (min-width: 500px)`,
+  );
 });

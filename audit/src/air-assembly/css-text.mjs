@@ -78,6 +78,10 @@ function findBlockEnd(text, openIndex) {
       if (ch === quote) quote = null;
       continue;
     }
+    if (ch === '\\' && i + 1 < text.length) {
+      i += 1;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       quote = ch;
       continue;
@@ -92,7 +96,7 @@ function findBlockEnd(text, openIndex) {
   return -1;
 }
 
-/** Split text at top-level delimiters (outside quotes, parentheses, and brackets). */
+/** Split text at top-level delimiters (outside quotes, backslash escapes, parentheses, and brackets). */
 export function splitTopLevelCss(text, delimiter) {
   const src = String(text == null ? '' : text);
   const parts = [];
@@ -108,6 +112,11 @@ export function splitTopLevelCss(text, delimiter) {
         continue;
       }
       if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < src.length) {
+      // Escaped delimiters (for example `.a\,b`) stay inside the current part.
+      i += 1;
       continue;
     }
     if (ch === '"' || ch === "'") {
@@ -261,6 +270,10 @@ function parseBlock(text, parentMedia, state) {
         }
         if (ch === quote) quote = null;
         j += 1;
+        continue;
+      }
+      if (ch === '\\' && j + 1 < n) {
+        j += 2;
         continue;
       }
       if (ch === '"' || ch === "'") {

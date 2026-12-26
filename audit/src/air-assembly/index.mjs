@@ -6,6 +6,7 @@
  */
 
 export * from './errors.mjs';
+export * from './atlas-tracker.mjs';
 export * from './platform-view.mjs';
 export * from './css-text.mjs';
 export * from './font-engine.mjs';
