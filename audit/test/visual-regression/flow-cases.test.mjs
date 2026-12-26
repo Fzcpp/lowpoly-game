@@ -254,3 +254,213 @@ test('M499 F11 确定性 Math.random 种子：同源两次注入产生相同序�
   assert.equal(merged.renderedTexts[0].occluded, false);
   assert.equal(merged.renderedTexts[0].source, 'dom');
 });
+
+async function createSyntheticBrowser(domSpec, onClick, options = {}) {
+  const vm = await import('node:vm');
+  const calls = { clicks: [] };
+  const makeEntry = (sel) => domSpec[sel] || null;
+
+  const documentMock = {
+    querySelector(sel) {
+      const item = makeEntry(sel);
+      if (!item || item.exists === false) return null;
+      return {
+        _sel: sel,
+        hidden: item.hidden === true,
+        disabled: item.disabled === true,
+        getBoundingClientRect() {
+          const b = item.rect || [10, 10, 120, 40];
+          return { x: b[0], y: b[1], width: b[2], height: b[3] };
+        },
+        classList: item.classes || [],
+      };
+    },
+    get body() { return { classList: domSpec.__bodyClasses || [] }; },
+    get documentElement() { return { classList: domSpec.__htmlClasses || [] }; },
+  };
+  const windowMock = {
+    __auditAdapter: options.adapterReady === false ? { ready: false } : { ready: true },
+    getComputedStyle(el) {
+      const item = makeEntry(el._sel);
+      return {
+        display: item.display || 'block',
+        visibility: item.visibility || 'visible',
+        opacity: item.opacity !== undefined ? String(item.opacity) : '1',
+      };
+    },
+  };
+  const sandbox = { document: documentMock, window: windowMock };
+  const evalInPage = (fn, arg) => {
+    const fnSrc = `(${fn.toString()})`;
+    const script = arg === undefined ? `${fnSrc}()` : `${fnSrc}(${JSON.stringify(arg)})`;
+    return vm.runInNewContext(script, sandbox);
+  };
+
+  const pageListeners = [];
+  const page = {
+    on(evt, fn) { if (evt === 'pageerror') pageListeners.push(fn); },
+    off(evt, fn) {
+      const idx = pageListeners.indexOf(fn);
+      if (idx >= 0) pageListeners.splice(idx, 1);
+    },
+    async goto() {},
+    async waitForTimeout() {},
+    async waitForSelector(sel, opts = {}) {
+      const deadline = Date.now() + Math.min(opts.timeout || 1000, 150);
+      for (;;) {
+        const visible = evalInPage((s) => {
+          const el = document.querySelector(s);
+          if (!el) return false;
+          const cs = window.getComputedStyle(el);
+          return !(el.hidden || !cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0.01);
+        }, sel);
+        if (visible) return { selector: sel };
+        if (Date.now() > deadline) throw new Error(`synthetic waitForSelector timeout: ${sel}`);
+        await new Promise((r) => setTimeout(r, 3));
+      }
+    },
+    async waitForFunction(fn, arg, opts = {}) {
+      const deadline = Date.now() + Math.min(opts && opts.timeout ? opts.timeout : 1000, 250);
+      for (;;) {
+        let value = false;
+        try { value = evalInPage(fn, arg); } catch { value = false; }
+        if (value) return value;
+        if (Date.now() > deadline) throw new Error('synthetic waitForFunction timeout');
+        await new Promise((r) => setTimeout(r, 3));
+      }
+    },
+    async evaluate(fn, arg) {
+      return evalInPage(fn, arg);
+    },
+    mouse: {
+      async click(x, y) {
+        calls.clicks.push({ x, y });
+        if (onClick) onClick(domSpec, x, y);
+        if (options.emitPageErrorAfterClick) {
+          for (const fn of pageListeners.slice()) fn(new Error('synthetic click boom'));
+        }
+      },
+    },
+  };
+  const context = {
+    async addInitScript() {},
+    async newPage() { return page; },
+    async close() {},
+  };
+  const browser = {
+    async newContext(opts) {
+      calls.lastContextOpts = opts;
+      return context;
+    },
+  };
+  return { browser, calls };
+}
+
+test('M499 F12 合成浏览器验证 runGameFlow：metro-dash 正例坐标真实点击 + flowPass true', async () => {
+  const { runGameFlow } = await import('../../tools/visual-regression/main-screen-gate.mjs');
+  const dom = {
+    '#start-btn': { exists: true, display: 'block', rect: [100, 200, 200, 50] },
+    '#start-overlay': { exists: true, display: 'flex', rect: [0, 0, 1280, 800] },
+    __bodyClasses: ['state-menu'],
+    __htmlClasses: [],
+  };
+  const { browser, calls } = await createSyntheticBrowser(dom, (state) => {
+    state['#start-overlay'].display = 'none';
+    state.__bodyClasses = ['state-running'];
+  });
+  const res = await runGameFlow(browser, { auditUrl: 'http://synthetic/audit/metro-dash/index.html', waitAdapterReady: true }, FLOW_CASES['metro-dash'], 'metro-dash');
+  assert.equal(res.flowPass, true, `合成正例应通过，实得 reason=${res.reason} failed=${JSON.stringify(res.failed)}`);
+  assert.equal(res.stepsRun, 1);
+  assert.deepEqual(res.failed, []);
+  assert.deepEqual(calls.clicks, [{ x: 200, y: 225 }]);
+  assert.equal(calls.lastContextOpts.viewport.width, 1280);
+  assert.equal(calls.lastContextOpts.viewport.height, 800);
+  assert.equal(calls.lastContextOpts.deviceScaleFactor, 1);
+});
+
+test('M499 F13 合成浏览器验证 runGameFlow：点击后状态未变与新增 pageerror 均 fail-closed', async () => {
+  const { runGameFlow } = await import('../../tools/visual-regression/main-screen-gate.mjs');
+  const domUnchanged = {
+    '#start-btn': { exists: true, display: 'block', rect: [100, 200, 200, 50] },
+    '#start-overlay': { exists: true, display: 'flex' },
+    __bodyClasses: [],
+  };
+  const unchanged = await createSyntheticBrowser(domUnchanged, null);
+  const resUnchanged = await runGameFlow(unchanged.browser, { url: 'http://synthetic/original', waitAdapterReady: false }, FLOW_CASES['metro-dash'], 'metro-dash');
+  assert.equal(resUnchanged.flowPass, false);
+  assert.ok(resUnchanged.failed.includes('#start-overlay'));
+  assert.ok(resUnchanged.failed.includes('body.state-running'));
+  assert.ok(resUnchanged.reason && resUnchanged.reason.length > 0);
+
+  const domOk = {
+    '#start-btn': { exists: true, display: 'block' },
+    '#start-overlay': { exists: true, display: 'flex' },
+    __bodyClasses: [],
+  };
+  const withErr = await createSyntheticBrowser(domOk, (state) => {
+    state['#start-overlay'].display = 'none';
+    state.__bodyClasses = ['state-running'];
+  }, { emitPageErrorAfterClick: true });
+  const resErr = await runGameFlow(withErr.browser, { url: 'http://synthetic/original', waitAdapterReady: false }, FLOW_CASES['metro-dash'], 'metro-dash');
+  assert.equal(resErr.flowPass, false, 'expect 全过但点击后有 pageerror 也必须判失败');
+  assert.equal(resErr.pageErrorsAfterClick, 1);
+  assert.ok(resErr.reason.includes('pageerror'));
+});
+
+test('M499 F14 合成浏览器验证 runGameFlow：optional 步跳过、未知游戏 fail-closed、buildFlowSummary 子集口径', async () => {
+  const { runGameFlow, buildFlowSummary, resolveFlowOriginalUrl } = await import('../../tools/visual-regression/main-screen-gate.mjs');
+  const dom = {
+    '#start-btn': { exists: true, display: 'block', rect: [50, 60, 100, 40] },
+    '#menu': { exists: true, display: 'flex' },
+    '#tutorial': { exists: true, display: 'none' },
+    '#hud': { exists: true, display: 'none' },
+    '#play-ui': { exists: false },
+  };
+  const { browser, calls } = await createSyntheticBrowser(dom, (state, x, y) => {
+    if (Math.abs(x - 100) < 1 && Math.abs(y - 80) < 1) {
+      state['#menu'].display = 'none';
+      state['#hud'].display = 'flex';
+    }
+  });
+  const res = await runGameFlow(browser, { url: 'http://synthetic/sheep', waitAdapterReady: false }, FLOW_CASES['sheep-sheep'], 'sheep-sheep');
+  assert.equal(res.flowPass, true, `optional 教程步不可见时跳过仍应通过，实得 ${res.reason}`);
+  assert.equal(res.stepsRun, 1);
+  assert.equal(calls.clicks.length, 1);
+
+  const missingCase = await runGameFlow(browser, { url: 'http://synthetic/x', waitAdapterReady: false }, null, 'unknown-game');
+  assert.equal(missingCase.flowPass, false);
+  assert.ok(missingCase.failed.includes('flow-case-missing'));
+
+  const flows = [
+    { game: 'boxhead', flowPass: true },
+    { game: 'metro-dash', flowPass: false },
+  ];
+  assert.deepEqual(buildFlowSummary(flows, ['boxhead', 'metro-dash']), { flowsTotal: 2, flowsPassed: 1, pass: false });
+  assert.deepEqual(buildFlowSummary(flows, ['boxhead']), { flowsTotal: 1, flowsPassed: 1, pass: true });
+  assert.equal(buildFlowSummary([], []).pass, false);
+  assert.equal(resolveFlowOriginalUrl('http://127.0.0.1:9999', 'D:/nonexistent-site-root', 'boxhead', new Map()), null);
+});
+
+test('M499 F15 #floaters/.floater 瞬时战斗飘字采样排除：常量、纯函数与页面采集器一致，阈值不变', async () => {
+  const {
+    FLOATER_EXCLUDE_SELECTOR,
+    isFloaterAncestor,
+    collectVisibleTextsInPage,
+    collectAuditSnapshotInPage,
+  } = await import('../../tools/visual-regression/main-screen-gate.mjs');
+  const { DEFAULT_GATE_THRESHOLDS } = await import('../../tools/visual-regression/checks.mjs');
+  assert.equal(FLOATER_EXCLUDE_SELECTOR, '#floaters, .floater');
+
+  const inFloaters = { closest: (sel) => (sel === '#floaters, .floater' ? { id: 'floaters' } : null) };
+  const inFloaterClass = { closest: (sel) => (sel === '#floaters, .floater' ? { className: 'floater' } : null) };
+  const normalButton = { closest: () => null };
+  assert.equal(isFloaterAncestor(inFloaters), true);
+  assert.equal(isFloaterAncestor(inFloaterClass), true);
+  assert.equal(isFloaterAncestor(normalButton), false);
+  assert.equal(isFloaterAncestor(null), false);
+
+  assert.ok(collectVisibleTextsInPage.toString().includes("closest('#floaters, .floater')"), '原版 sourceTexts 采集器必须跳过飘字容器');
+  assert.ok(collectAuditSnapshotInPage.toString().includes("closest('#floaters, .floater')"), '降级 DOM 文本采集器必须跳过飘字容器');
+  assert.equal(DEFAULT_GATE_THRESHOLDS.recallMin, 0.98);
+  assert.equal(DEFAULT_GATE_THRESHOLDS.paintRatioMax, 0.08);
+});

@@ -93,6 +93,12 @@ const NAV_TIMEOUT_MS = 30000;
 export const FLOW_VIEWPORT = Object.freeze({ width: 1280, height: 800, label: '1280x800' });
 export const RANDOM_SEED = 20261226;
 export const RANDOM_SEED_NOTE = '测试固定 Math.random 种子（20261226）以消除开局随机数差异';
+export const FLOATER_EXCLUDE_SELECTOR = '#floaters, .floater';
+export const FLOATER_EXCLUDE_NOTE = '与 3D canvas 背景一致，采样排除 #floaters/.floater 瞬时动画飘字';
+
+export function isFloaterAncestor(parent) {
+  return Boolean(parent && typeof parent.closest === 'function' && parent.closest('#floaters, .floater'));
+}
 
 export function deterministicRandomInitScript(seed = RANDOM_SEED) {
   const initSeed = Number(seed) >>> 0;
@@ -697,6 +703,7 @@ export async function collectVisibleTextsInPage() {
       }
       const text = TEXT_NORM(node.nodeValue);
       if (text.length === 0) return NodeFilter.FILTER_REJECT;
+      if (parent.closest && parent.closest('#floaters, .floater')) return NodeFilter.FILTER_REJECT;
       if (!isVisible(parent)) return NodeFilter.FILTER_REJECT;
       return NodeFilter.FILTER_ACCEPT;
     },
@@ -770,6 +777,7 @@ export async function collectAuditSnapshotInPage() {
           anc = anc.parentElement;
         }
         if (TEXT_NORM(node.nodeValue).length === 0) return NodeFilter.FILTER_REJECT;
+        if (parent.closest && parent.closest('#floaters, .floater')) return NodeFilter.FILTER_REJECT;
         if (!isVisible(parent)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       },
@@ -1111,7 +1119,7 @@ export async function runGameFlow(browser, cfg, flowCase, gameId) {
       result.reason = String(waitErr && waitErr.message ? waitErr.message : waitErr).split('\n')[0];
     }
     const expectResult = await page.evaluate(expectInBrowser, { condition: flowCase, expect: flowCase.expect });
-    result.failed = Array.isArray(expectResult.failed) ? expectResult.failed.slice() : [];
+    result.failed = Array.isArray(expectResult.failed) ? Array.from(expectResult.failed) : [];
     result.pageErrorsAfterClick = collected.errors.length - errorsBefore;
     result.flowPass = expectResult.ok === true && result.pageErrorsAfterClick === 0;
     if (!result.flowPass) {
@@ -1133,7 +1141,7 @@ export async function runGameFlow(browser, cfg, flowCase, gameId) {
     if (page) {
       try {
         const state = await page.evaluate(expectInBrowser, { condition: flowCase, expect: flowCase.expect });
-        if (state && Array.isArray(state.failed)) result.failed = state.failed.slice();
+        if (state && Array.isArray(state.failed)) result.failed = Array.from(state.failed);
       } catch { /* 页面已崩溃或关闭时保留已记录 failed */ }
       if (result.pageErrorsAfterClick > 0) {
         result.reason += `；点击后新增 pageerror ${result.pageErrorsAfterClick} 个: ${collected.errors.slice(errorsBefore, errorsBefore + 3).join(' | ')}`;
@@ -1262,6 +1270,7 @@ export async function runGate(options) {
     'canvas 3D 区域与右下角 220x36 Audit 浮标在像素比对中掩码跳过；掩码后剩余可比对面积不足 15% 时该 case 仅 warn 并如实报告，不伪造。',
     '未暴露 window.__auditAdapter.renderedText 时回退 DOM 可见文字/drawnTexts，标 degradedSnapshot=true 且三项文本硬检查 unverified（除非显式 --allow-degraded-snapshot）。',
     RANDOM_SEED_NOTE + '（原版、Audit 与 flow 页面 context 在 goto 前注入同一 mulberry32 序列）。',
+    FLOATER_EXCLUDE_NOTE + '（#floaters 容器或 .floater 元素内由 rAF 推进、存活约 780ms 的瞬时伤害数字不参与 sourceTexts 与降级 DOM 文本采样；recallMin 等阈值不变）。',
     '交互门已替换为 FLOW_CASES 逐款已核实点击流程（M496 实测选择器 + 状态断言，fail-closed）：每款在 1280x800 独立 context 跑一次 Audit flow，summary.pass 额外要求 flowsPassed === flowsTotal。',
     'renderedText 项带 occluded:true 表示中心被无关不透明覆盖层遮挡，仅豁免文字重叠几何假阳性（recall 仍照常要求其出现，阈值不放宽）。',
     ...thresholdsPack.notes,
