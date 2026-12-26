@@ -1509,12 +1509,10 @@ class AuditOverlay {
 
       this.stats = { drawnBoxes, drawnTextRuns, drawnGlyphs, drawCalls };
       this.renderedText = buildRenderedText(doc, frame.webglSegments, frame.domSegments);
-      const nowPerf = this.view.performance && typeof this.view.performance.now === 'function' ? this.view.performance.now() : 3000;
-      const isReady = nowPerf >= 2000;
-      this.firstFrameDone = isReady;
+      this.firstFrameDone = true;
       this.publishSample(false);
       this.publishAdapter();
-      this.view.__auditReady = isReady;
+      this.view.__auditReady = true;
     } finally {
       this.inSnapshot = false;
     }
