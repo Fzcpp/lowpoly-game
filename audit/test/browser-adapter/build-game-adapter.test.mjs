@@ -19,11 +19,17 @@ import {
 import {
   computeAttrDiff,
   computeBadgeCandidates,
+  hasVisibleBoxShadow,
+  isOpaqueOccluderStyle,
+  isTextPseudoContent,
+  isVisiblePseudoStyle,
+  paddingBoxRect,
   parseBackgroundLayers,
   parseColor,
   parseLinearGradient,
   parseRadialGradient,
   pickBadgePlacement,
+  pickOccluder,
   resolveOriginalUrl,
 } from '../../tools/browser-adapter/runtime/overlay.mjs';
 
@@ -435,4 +441,60 @@ test('pickBadgePlacement：优先右下，与可点击按钮相交时避让到�
   const leftBottomFree = pickBadgePlacement(size, vp, [[1092, 745.6, 167.3, 43.5]]);
   assert.equal(leftBottomFree.corner, 'bl');
   assert.equal(leftBottomFree.overlapArea, 0);
+});
+
+test('Checkpoint B：paddingBoxRect、box-shadow 与伪元素纯函数', () => {
+  assert.deepEqual(paddingBoxRect([10, 20, 100, 50], { left: 1, top: 2, right: 3, bottom: 4 }), [11, 22, 96, 44]);
+  assert.deepEqual(paddingBoxRect([0, 0, 20, 10], { left: 0, top: 1, right: 0, bottom: 2 }), [0, 1, 20, 7]);
+  const tiny = paddingBoxRect([0, 0, 2, 2], { left: 2, top: 2, right: 2, bottom: 2 });
+  assert.ok(tiny[2] >= 0 && tiny[3] >= 0, '极小内缩宽高不得为负');
+
+  assert.equal(hasVisibleBoxShadow('none'), false);
+  assert.equal(hasVisibleBoxShadow(''), false);
+  assert.equal(hasVisibleBoxShadow('rgba(0, 0, 0, 0) 0px 0px 0px 0px'), false);
+  assert.equal(hasVisibleBoxShadow('0 14px 30px rgba(255, 138, 61, .22)'), true);
+  assert.equal(hasVisibleBoxShadow('0 0 0 1px #a6e15c inset'), true);
+  assert.equal(hasVisibleBoxShadow('inset 0 0 0 1px transparent, 0 5px 0 rgba(49, 64, 42, .28)'), true);
+
+  assert.equal(isVisiblePseudoStyle({ content: '""', backgroundColor: 'rgba(0,0,0,0)', backgroundImage: 'linear-gradient(red, blue)', borderTopWidth: '0px' }), true);
+  assert.equal(isVisiblePseudoStyle({ content: 'none', backgroundColor: 'red', borderTopWidth: '2px' }), false);
+  assert.equal(isVisiblePseudoStyle({ content: '""', backgroundColor: 'rgba(0,0,0,0)', backgroundImage: 'none', borderTopWidth: '0px' }), false);
+  assert.equal(isVisiblePseudoStyle({ content: '"未解锁"', backgroundColor: 'rgba(0,0,0,0)', backgroundImage: 'none', borderTopWidth: '0px', borderLeftWidth: '0px', borderBottomWidth: '0px' }), false);
+  assert.equal(isTextPseudoContent('"未解锁"'), true);
+  assert.equal(isTextPseudoContent('""'), false);
+  assert.equal(isTextPseudoContent('none'), false);
+  assert.equal(isTextPseudoContent('normal'), false);
+});
+
+test('Checkpoint B：pickOccluder 诚实遮挡判定（跳过 canvas、pointer-events:none 菜单不误判）', () => {
+  const stage = { tagName: 'CANVAS', id: 'stage' };
+  const parent = { tagName: 'SECTION', position: 'fixed', zIndex: '20', pointerEvents: 'none' };
+  const el = { tagName: 'H1' };
+  const getStyle = (h) => h.cs || h;
+  // elementsFromPoint 返回 [section(z20,pointer-events:none), h1, canvas, body]：section 是祖先/自身层叠，直接 break，不误判
+  const occ1 = pickOccluder([{ tagName: 'SECTION', position: 'fixed', zIndex: '20', backgroundColor: 'rgba(0,0,0,0)' }, el, stage], el, {
+    getStyle,
+    isSelfOrAncestor: (h) => h === parent || h === el || h.tagName === 'SECTION',
+  });
+  assert.equal(occ1, null, '菜单在 canvas 上方时不得把 canvas 误判为遮挡物');
+  assert.equal(isOpaqueOccluderStyle({ backgroundColor: 'rgba(10,20,30,0.4)' }, 'DIV', {}), false);
+  assert.equal(isOpaqueOccluderStyle({ backgroundColor: 'rgba(250,250,245,0.98)' }, 'DIV', {}), true);
+  assert.equal(isOpaqueOccluderStyle({ backgroundColor: 'rgba(255,255,255,0.75)' }, 'DIV', { inModal: true }), true);
+
+  const modalCard = { tagName: 'DIV', inModal: true, cs: { position: 'fixed', zIndex: '100', backgroundColor: 'rgba(255,253,246,0.98)' } };
+  const behindText = { tagName: 'SPAN', inModal: false, cs: { position: 'static', zIndex: 'auto' } };
+  const occ2 = pickOccluder([modalCard, behindText], behindText, {
+    getStyle,
+    isModalTree: (h) => !!(h && h.inModal),
+    isSelfOrAncestor: (h) => h === behindText,
+  });
+  assert.equal(occ2, modalCard, '弹窗内不透明卡片盖住底层文字时应判 occluded');
+});
+
+test('Checkpoint B：读取样式期间关闭隐藏规则表（hideStyle.disabled）且不删持续标记', () => {
+  const src = readText(RUNTIME_SRC);
+  assert.equal(src.includes('this.setHideRulesEnabled(false)'), true, '读取快照前须临时停用隐藏规则表');
+  assert.equal(src.includes('this.setHideRulesEnabled(true)'), true, '读取后须恢复隐藏规则表');
+  assert.equal(src.includes('isBackdrop(styles)'), true, 'backdrop-filter 元素须保留 DOM 原生');
+  assert.equal(src.includes("closest('#floaters, .floater')"), true, '#floaters 子树须跳过');
 });

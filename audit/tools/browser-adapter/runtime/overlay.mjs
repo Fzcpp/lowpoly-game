@@ -11,6 +11,7 @@ const CANVAS_ID = 'audit-ui-canvas';
 const BADGE_ID = 'audit-ui-badge';
 const STYLE_ID = 'audit-ui-style';
 const KEEP_STYLE_ID = 'audit-ui-keep';
+const HIDE_STYLE_ID = 'audit-ui-hide';
 const SNAP_STYLE_ID = 'audit-ui-snap';
 const SNAP_BLOCK_CSS = '*{transition:none!important;animation-play-state:paused!important}';
 const OVERLAY_MODULE_URL = (typeof import.meta !== 'undefined' && import.meta.url) ? import.meta.url : '';
@@ -632,6 +633,11 @@ function snapshotStyle(cs) {
     transform: cs.transform || 'none',
     clipPath: cs.clipPath || 'none',
     backdropFilter: cs.backdropFilter || cs.webkitBackdropFilter || 'none',
+    boxShadow: cs.boxShadow || 'none',
+    bLeft: parsePx(cs.borderLeftWidth, 0),
+    bTop: parsePx(cs.borderTopWidth, 0),
+    bRight: parsePx(cs.borderRightWidth, 0),
+    bBottom: parsePx(cs.borderBottomWidth, 0),
     display: cs.display || 'block',
     visibility: cs.visibility || 'visible',
     borderTopLeftRadius: cs.borderTopLeftRadius || '0px',
@@ -645,7 +651,7 @@ function isSkippedSubtree(el, doc) {
   if (!el || el.nodeType !== 1) return true;
   const tag = el.tagName || '';
   if (SKIP_TAGS.has(tag)) return true;
-  if (el.id === CANVAS_ID || el.id === BADGE_ID || el.id === STYLE_ID || el.id === KEEP_STYLE_ID || el.id === SNAP_STYLE_ID) return true;
+  if (el.id === CANVAS_ID || el.id === BADGE_ID || el.id === STYLE_ID || el.id === KEEP_STYLE_ID || el.id === HIDE_STYLE_ID || el.id === SNAP_STYLE_ID) return true;
   if (el.closest && (el.closest('#' + BADGE_ID))) return true;
   void doc;
   return false;
@@ -696,19 +702,108 @@ function isBackdrop(styles) {
   return !!bf && bf !== 'none';
 }
 
+export function paddingBoxRect(rect, borders) {
+  const x = Number(rect && rect[0]) || 0;
+  const y = Number(rect && rect[1]) || 0;
+  const w = Number(rect && rect[2]) || 0;
+  const h = Number(rect && rect[3]) || 0;
+  const b = borders || {};
+  const l = Math.max(0, Number(b.left) || 0);
+  const t = Math.max(0, Number(b.top) || 0);
+  const r = Math.max(0, Number(b.right) || 0);
+  const bt = Math.max(0, Number(b.bottom) || 0);
+  const nw = w - l - r;
+  const nh = h - t - bt;
+  return [x + l, y + t, nw >= 0.5 ? nw : Math.max(0, w * 0.5), nh >= 0.5 ? nh : Math.max(0, h * 0.5)];
+}
+
+export function hasVisibleBoxShadow(boxShadowStr) {
+  if (typeof boxShadowStr !== 'string' || !boxShadowStr.trim() || boxShadowStr.trim() === 'none') return false;
+  const layers = splitTopLevel(boxShadowStr, ',');
+  for (const raw of layers) {
+    const layer = raw.trim();
+    if (!layer || layer === 'none') continue;
+    const colorMatch = layer.match(/rgba?\([^)]*\)|hsla?\([^)]*\)|color\([^)]*\)|#[0-9a-f]{3,8}\b/i);
+    if (colorMatch) {
+      const c = parseColor(colorMatch[0]);
+      if (c && c[3] > 0.02) return true;
+      continue;
+    }
+    const words = layer.split(/\s+/).filter((w) => w && w.toLowerCase() !== 'inset' && !/^-?[\d.]+(px|em|rem|%)?$/i.test(w));
+    if (!words.length) return true;
+    for (const w of words) {
+      if (w.toLowerCase() === 'transparent') continue;
+      const c = parseColor(w);
+      if (!c || c[3] > 0.02) return true;
+    }
+  }
+  return false;
+}
+
+export function isVisiblePseudoStyle(pcs) {
+  if (!pcs || typeof pcs !== 'object') return false;
+  const content = String(pcs.content || '').trim();
+  if (!content || content === 'none' || content === 'normal') return false;
+  const bg = parseColor(pcs.backgroundColor || '');
+  const hasBg = !!(bg && bg[3] > 0.02);
+  const bgi = pcs.backgroundImage || 'none';
+  const hasImg = !!(bgi && bgi !== 'none');
+  const hasBorder = parsePx(pcs.borderTopWidth, 0) > 0 || parsePx(pcs.borderLeftWidth, 0) > 0 || parsePx(pcs.borderBottomWidth, 0) > 0;
+  return hasBg || hasImg || hasBorder;
+}
+
+export function isTextPseudoContent(content) {
+  if (typeof content !== 'string') return false;
+  const s = content.trim();
+  if (!s || s === 'none' || s === 'normal') return false;
+  let inner = s;
+  const m = s.match(/^(['"])([\s\S]*)\1$/);
+  if (m) inner = m[2];
+  else if (s.startsWith('"') || s.startsWith("'")) inner = s.slice(1, -1);
+  return inner.replace(/\\[0-9a-fA-F]{1,6}\s?/g, 'x').trim().length > 0;
+}
+
+function getPseudoStyles(el, view, pseudoCache) {
+  if (pseudoCache && pseudoCache.has(el)) return pseudoCache.get(el);
+  let out = { visibleBox: false, textContent: false };
+  if (el && typeof view.getComputedStyle === 'function') {
+    for (const pseudo of ['::before', '::after']) {
+      let pcs = null;
+      try { pcs = view.getComputedStyle(el, pseudo); } catch { pcs = null; }
+      if (!pcs) continue;
+      let op = 1;
+      try { op = parseFloat(pcs.opacity || '1'); } catch { op = 1; }
+      if (Number.isFinite(op) && op <= 0.03) continue;
+      if (isVisiblePseudoStyle(pcs)) out.visibleBox = true;
+      if (isTextPseudoContent(pcs.content)) out.textContent = true;
+    }
+  }
+  if (pseudoCache) pseudoCache.set(el, out);
+  return out;
+}
+
 // 把元素分类为盒子（overlay 画背景）或 nativeBg（背景留 DOM，文字仍由 overlay 画）。
-function classifyBox(el, styles, rect, view) {
+function classifyBox(el, styles, rect, view, pseudoCache) {
   if (hasNativeText(styles)) return { kind: 'none' };
+  if (isBackdrop(styles)) return { kind: 'nativeBg' };
+  const bgColor = parseColor(styles.backgroundColor);
+  const hasBgColor = !!(bgColor && bgColor[3] > 0.01);
+  const bgImage = styles.backgroundImage || '';
+  const hasBgi = !!(bgImage && bgImage !== 'none');
+  const hasBorderW = (styles.bLeft || 0) + (styles.bTop || 0) + (styles.bRight || 0) + (styles.bBottom || 0) > 0;
+  const needsPseudoCheck = hasBgColor || hasBgi || hasBorderW;
+  if (needsPseudoCheck) {
+    const ps = getPseudoStyles(el, view, pseudoCache);
+    if (ps.visibleBox) return { kind: 'nativeBg' };
+  }
+  if (hasVisibleBoxShadow(styles.boxShadow)) return { kind: 'nativeBg' };
   if (styles.transform && styles.transform !== 'none' && styles.transform !== 'matrix(1, 0, 0, 1, 0, 0)') {
     const tf = styles.transform;
     if (!/^matrix\(1, 0, 0, 1, [\d.-]+, [\d.-]+\)$/.test(tf)) return { kind: 'nativeBg' };
   }
-  const bgColor = parseColor(styles.backgroundColor);
-  const hasBgColor = !!(bgColor && bgColor[3] > 0.01);
-  const bgImage = styles.backgroundImage || '';
   void view;
   if (hasVisibleRetainedDescendant(el)) {
-    const hasVisibleBg = hasBgColor || (bgImage && bgImage !== 'none');
+    const hasVisibleBg = hasBgColor || hasBgi;
     return { kind: hasVisibleBg ? 'nativeBg' : 'none' };
   }
   if (styles.clipPath && styles.clipPath !== 'none') return { kind: 'nativeBg' };
@@ -921,34 +1016,127 @@ function subtractOccluder(rect, occ) {
   return pieces.length ? [pieces[0]] : [];
 }
 
-function isTextOccludedAt(doc, el, rect) {
-  if (!doc || typeof doc.elementFromPoint !== 'function') return false;
-  const cx = rect[0] + rect[2] / 2;
-  const cy = rect[1] + rect[3] / 2;
-  if (cx < 0 || cy < 0 || cx >= (doc.documentElement ? doc.documentElement.clientWidth : 1e9) || cy >= (doc.documentElement ? doc.documentElement.clientHeight : 1e9)) return false;
-  let hits;
-  try { hits = doc.elementsFromPoint(cx, cy); } catch { return false; }
-  if (!hits || !hits.length) return false;
-  for (const h of hits) {
-    if (h.nodeType !== 1) continue;
-    const id = h.id || '';
-    if (id === CANVAS_ID || id === BADGE_ID) continue;
-    const tag = h.tagName || '';
-    if (tag === 'HTML' || tag === 'BODY') return false;
-    if (h === el || (el && typeof el.contains === 'function' && el.contains(h)) || (el && typeof h.contains === 'function' && h.contains(el))) return false;
-    const cs = doc.defaultView ? doc.defaultView.getComputedStyle(h) : null;
-    const pe = cs ? cs.pointerEvents : '';
-    if (pe !== 'none') {
-      const bg = cs ? parseColor(cs.backgroundColor) : null;
-      const bgi = cs ? (cs.backgroundImage || '') : '';
-      const isOpaqueCover = (bg && bg[3] > 0.5) || (bgi && bgi !== 'none') || RETAINED_TAGS.has(tag);
-      if (isOpaqueCover) return true;
+export function isOpaqueOccluderStyle(csLike, tagName, opts) {
+  const tag = String(tagName || '').toUpperCase();
+  if (tag === 'HTML' || tag === 'BODY' || tag === 'CANVAS' || tag === 'SVG' || tag === 'IMG' || tag === 'VIDEO') return false;
+  const cs = csLike || {};
+  const bg = parseColor(cs.backgroundColor || '');
+  if (bg && bg[3] >= 0.85) return true;
+  if (opts && opts.inModal && bg && bg[3] >= 0.7) return true;
+  const bgi = cs.backgroundImage || '';
+  if (bgi && bgi !== 'none' && bgi.includes('gradient(')) {
+    const parsed = parseBackgroundLayers(bgi);
+    if (parsed.allSupported && parsed.layers.length === 1) {
+      const stops = parsed.layers[0].grad.stops || [];
+      if (stops.length && stops.every((s) => s.color && s.color[3] >= 0.85)) return true;
     }
   }
   return false;
 }
 
-function buildRenderedText(doc, webglSegs, domSegs) {
+export function pickOccluder(stackElements, selfParent, options = {}) {
+  const opts = options || {};
+  const getStyle = opts.getStyle || ((h) => (h && h.cs) || {});
+  const isModalTree = opts.isModalTree || ((h) => !!(h && h.inModal));
+  const isSelfOrAnc = opts.isSelfOrAncestor || ((h) => h === selfParent);
+  const isDescOfSelf = opts.isDescendant || (() => false);
+  const isAfterSelf = opts.isAfterSelf || ((h) => !!(h && h.afterSelf));
+  const stack = Array.isArray(stackElements) ? stackElements : [];
+  const selfInModal = isModalTree(selfParent);
+  for (const h of stack) {
+    if (!h) continue;
+    if (h.nodeType !== undefined && h.nodeType !== 1) continue;
+    const tag = String(h.tagName || '').toUpperCase();
+    const id = h.id || '';
+    if (id === CANVAS_ID || id === BADGE_ID) continue;
+    if (isSelfOrAnc(h)) break;
+    if (isDescOfSelf(h)) continue;
+    if (tag === 'HTML' || tag === 'BODY' || tag === 'CANVAS' || tag === 'SVG') continue;
+    const hInModal = isModalTree(h);
+    let above = false;
+    if (hInModal && !selfInModal) above = true;
+    else if (!hInModal && selfInModal) above = false;
+    else {
+      const csH = getStyle(h) || {};
+      const csS = getStyle(selfParent) || {};
+      const posH = !!(csH.position && csH.position !== 'static');
+      const posS = !!(csS.position && csS.position !== 'static');
+      const zh = parseInt(csH.zIndex, 10); const zs = parseInt(csS.zIndex, 10);
+      const zhn = Number.isFinite(zh) ? zh : 0; const zsn = Number.isFinite(zs) ? zs : 0;
+      if (zhn !== zsn && (posH || posS)) above = zhn > zsn;
+      else if (posH !== posS) above = posH && !posS;
+      else above = !!isAfterSelf(h);
+    }
+    if (!above) continue;
+    if (isOpaqueOccluderStyle(getStyle(h) || {}, tag, { inModal: hInModal })) return h;
+  }
+  return null;
+}
+
+function isTextOccludedAt(doc, el, rect, modals) {
+  if (!doc || !el || typeof doc.elementsFromPoint !== 'function') return false;
+  const vw = doc.documentElement ? doc.documentElement.clientWidth : 1e9;
+  const vh = doc.documentElement ? doc.documentElement.clientHeight : 1e9;
+  const pts = [
+    [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5],
+    [rect[0] + rect[2] * 0.2, rect[1] + rect[3] * 0.35],
+    [rect[0] + rect[2] * 0.8, rect[1] + rect[3] * 0.35],
+    [rect[0] + rect[2] * 0.2, rect[1] + rect[3] * 0.7],
+    [rect[0] + rect[2] * 0.8, rect[1] + rect[3] * 0.7],
+  ];
+  const view = doc.defaultView;
+  const inModal = (node) => {
+    if (!node) return false;
+    if (Array.isArray(modals)) {
+      for (const m of modals) { if (m === node || (m.contains && m.contains(node))) return true; }
+      return false;
+    }
+    try { return !!(node.closest && node.closest('[data-au-modal="1"]')); } catch { return false; }
+  };
+  const styleCache = new Map();
+  const getStyle = (h) => {
+    if (styleCache.has(h)) return styleCache.get(h);
+    let cs = {};
+    try { cs = view ? view.getComputedStyle(h) : {}; } catch { cs = {}; }
+    const wrap = {
+      backgroundColor: cs.backgroundColor || '',
+      backgroundImage: cs.backgroundImage || '',
+      position: cs.position || 'static',
+      zIndex: cs.zIndex || 'auto',
+    };
+    styleCache.set(h, wrap);
+    return wrap;
+  };
+  const isAfterSelf = (h) => {
+    try { return !!(el.compareDocumentPosition(h) & 4); } catch { return false; }
+  };
+  const opts = {
+    getStyle,
+    isModalTree: inModal,
+    isSelfOrAncestor: (h) => h === el || !!(h && h.contains && h.contains(el)),
+    isDescendant: (h) => !!(el && el.contains && el.contains(h)),
+    isAfterSelf,
+  };
+  let occPoints = 0;
+  let valid = 0;
+  let centerOcc = false;
+  for (let i = 0; i < pts.length; i += 1) {
+    const cx = pts[i][0]; const cy = pts[i][1];
+    if (cx < 0 || cy < 0 || cx >= vw || cy >= vh) continue;
+    let hits = [];
+    try { hits = doc.elementsFromPoint(cx, cy) || []; } catch { continue; }
+    valid += 1;
+    const occ = pickOccluder(hits, el, opts);
+    if (occ) {
+      occPoints += 1;
+      if (i === 0) centerOcc = true;
+    }
+  }
+  if (!valid) return false;
+  return centerOcc && occPoints >= Math.ceil(valid / 2);
+}
+
+function buildRenderedText(doc, webglSegs, domSegs, modals) {
   const entries = [];
   for (const s of webglSegs) {
     const r = (s.rawRect || s.rect).slice();
@@ -978,11 +1166,11 @@ function buildRenderedText(doc, webglSegs, domSegs) {
   for (const e of accepted) {
     const r = e.rect.map((v) => Math.round(v * 100) / 100);
     const item = { text: e.text, rect: r, source: e.source };
-    try {
-      item.occluded = isTextOccludedAt(doc, e.seg.parent, (e.seg.rawRect || e.rect).slice());
-    } catch {
-      item.occluded = false;
+    if (typeof e.seg.occluded === 'boolean') item.occluded = e.seg.occluded;
+    else {
+      try { item.occluded = isTextOccludedAt(doc, e.seg.parent, (e.seg.rawRect || e.rect).slice(), modals); } catch { item.occluded = false; }
     }
+    e.seg.occluded = item.occluded;
     out.push(item);
   }
   out.sort((a, b) => (a.rect[1] - b.rect[1]) || (a.rect[0] - b.rect[0]));
@@ -1048,6 +1236,34 @@ function collectFrameData(doc, overrides) {
   }
 
   const isInNativeModal = (el) => !!(el && el.closest && modals.some((m) => m === el || m.contains(el)));
+  const isInFloaters = (el) => !!(el && el.closest && el.closest('#floaters, .floater'));
+
+  // 可见原生模态遮罩信息：毛玻璃/全屏遮罩下的非模态子树保留原生 DOM，让模态 blur 直接作用于真 DOM。
+  const modalCovers = [];
+  for (const m of modals) {
+    let cs = null;
+    try { cs = view.getComputedStyle(m); } catch { continue; }
+    const r = m.getBoundingClientRect();
+    const areaRatio = (r.width * r.height) / Math.max(1, view.innerWidth * view.innerHeight);
+    const bf = cs ? (cs.backdropFilter || cs.webkitBackdropFilter || 'none') : 'none';
+    const pos = cs ? cs.position : '';
+    const hasBlur = !!bf && bf !== 'none';
+    if (hasBlur || ((pos === 'fixed' || pos === 'absolute') && areaRatio > 0.2)) {
+      modalCovers.push({ m, rect: [r.left, r.top, r.width, r.height], hasBlur });
+    }
+  }
+  const isUnderModalCover = (el) => {
+    if (!modalCovers.length || !el || isInNativeModal(el)) return false;
+    const r = el.getBoundingClientRect();
+    if (!r || r.width <= 0 || r.height <= 0) return false;
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    for (const mc of modalCovers) {
+      const mr = mc.rect;
+      if (cx >= mr[0] && cx <= mr[0] + mr[2] && cy >= mr[1] && cy <= mr[1] + mr[3]) return true;
+    }
+    return false;
+  };
 
   const boxes = [];
   const candidateElements = [];
@@ -1056,14 +1272,12 @@ function collectFrameData(doc, overrides) {
   const webglSegments = [];
   const domSegments = [];
   const keepElements = new Map(); // el -> originalColorString（DOM 原生文字颜色保护）
+  const pseudoCache = new Map();
 
   const inIgnored = (el) => matchAny(el, overrides && overrides.ignoreSelector);
   const inForceDom = (el) => matchAny(el, overrides && overrides.forceDomTextSelectors);
   const inSkipBox = (el) => matchAny(el, overrides && overrides.skipBoxSelectors);
 
-  // 文本遍历：同一父元素若有多个文本节点（含 span 混排），逐文本节点独立成段绘制，
-  // 每个文本节点由其直接 parent 承载字体样式。只有当一个元素下所有可见文本都由 overlay
-  // 绘制时才给它打 data-au-t；否则用 data-au-keep 给原生文字元素显式恢复原 color。
   const tw = doc.createTreeWalker(root, view.NodeFilter.SHOW_TEXT);
   const textNodes = [];
   let tn = tw.nextNode();
@@ -1073,14 +1287,19 @@ function collectFrameData(doc, overrides) {
   }
   const drawnParents = new Set();
   const nativeTextParents = new Set();
-  const parentDrawnNodes = new Map(); // parent -> count of drawn text nodes
-  const parentTotalNodes = new Map();
+
+  const pushNativeText = (parent, styles, cur) => {
+    nativeTextParents.add(parent);
+    keepElements.set(parent, styles.color || 'inherit');
+    const segs = collectTextSegments(doc, parent, cur, view, null);
+    for (const s of segs) { s.nativeKept = true; domSegments.push(s); }
+  };
 
   for (const cur of textNodes) {
     const parent = cur.parentElement;
     if (!parent || isSkippedSubtree(parent, doc)) continue;
     if (TEXT_SKIP_TAGS.has(parent.tagName || '')) continue;
-    if (parent.closest && parent.closest('svg')) continue;
+    if (parent.closest && (parent.closest('svg') || parent.closest('#floaters, .floater'))) continue;
     if (parent === doc.body || parent === doc.documentElement) continue;
     const rawText = cur.nodeValue;
     if (!rawText || !rawText.trim()) continue;
@@ -1093,12 +1312,10 @@ function collectFrameData(doc, overrides) {
     if (inRetained) continue;
     if (inIgnored(parent)) continue;
 
-    if (isInNativeModal(parent)) {
-      nativeTextParents.add(parent);
-      parentTotalNodes.set(parent, (parentTotalNodes.get(parent) || 0) + 1);
-      nativeTextParents.add(parent);
-      const segs = collectTextSegments(doc, parent, cur, view, null);
-      for (const s of segs) domSegments.push(s);
+    if (isInNativeModal(parent) || isUnderModalCover(parent)) {
+      let st = null;
+      try { st = snapshotStyle(view.getComputedStyle(parent)); } catch { continue; }
+      pushNativeText(parent, st, cur);
       continue;
     }
 
@@ -1116,21 +1333,17 @@ function collectFrameData(doc, overrides) {
     styles.cumOpacity = op;
 
     const forceDom = inForceDom(parent);
-    const nativeT = hasNativeText(styles) || forceDom;
-    parentTotalNodes.set(parent, (parentTotalNodes.get(parent) || 0) + 1);
+    const pseudoText = getPseudoStyles(parent, view, pseudoCache).textContent;
+    const nativeT = hasNativeText(styles) || forceDom || pseudoText;
 
     if (nativeT) {
-      nativeTextParents.add(parent);
-      keepElements.set(parent, styles.color || 'inherit');
-      const segs = collectTextSegments(doc, parent, cur, view, null);
-      for (const s of segs) domSegments.push(s);
+      pushNativeText(parent, styles, cur);
       continue;
     }
 
     const segs = collectTextSegments(doc, parent, cur, view, null);
     if (!segs.length) continue;
     drawnParents.add(parent);
-    parentDrawnNodes.set(parent, (parentDrawnNodes.get(parent) || 0) + 1);
     for (const s of segs) webglSegments.push(s);
   }
 
@@ -1143,7 +1356,7 @@ function collectFrameData(doc, overrides) {
     if (el === doc.documentElement || el === doc.body) continue;
     if (RETAINED_TAGS.has(el.tagName || '')) continue;
     if (el.ownerSVGElement) continue;
-    if (isInNativeModal(el)) continue;
+    if (isInNativeModal(el) || isInFloaters(el)) continue;
     if (inIgnored(el)) continue;
 
     let styles;
@@ -1164,16 +1377,22 @@ function collectFrameData(doc, overrides) {
     if (!rect || rect.width < 1 || rect.height < 1) continue;
     if (rect.bottom < -400 || rect.top > view.innerHeight + 400 || rect.right < -400 || rect.left > view.innerWidth + 400) continue;
 
-    const verdict = classifyBox(el, styles, rect, view);
+    const verdict = isUnderModalCover(el) ? { kind: 'nativeBg' } : classifyBox(el, styles, rect, view, pseudoCache);
     candidateElements.push({ el, rect, styles, verdict });
   }
 
+  // 受保护的 DOM 原生视觉元素：nativeBg 盒子、img/svg/video、所有保留原生 DOM 的文字父元素。
   const nativeVisuals = [];
   for (const c of candidateElements) {
     if (c.verdict.kind === 'nativeBg') nativeVisuals.push({ el: c.el, rect: [c.rect.left, c.rect.top, c.rect.width, c.rect.height] });
   }
+  for (const np of nativeTextParents) {
+    if (!np.getBoundingClientRect || isInNativeModal(np)) continue;
+    const r = np.getBoundingClientRect();
+    if (r.width >= 1 && r.height >= 1) nativeVisuals.push({ el: np, rect: [r.left, r.top, r.width, r.height], isText: true });
+  }
   for (const m of root.querySelectorAll('img, svg, video')) {
-    if (isSkippedSubtree(m) || isInNativeModal(m)) continue;
+    if (isSkippedSubtree(m) || isInNativeModal(m) || isInFloaters(m)) continue;
     const r = m.getBoundingClientRect();
     if (r.width >= 1 && r.height >= 1) nativeVisuals.push({ el: m, rect: [r.left, r.top, r.width, r.height] });
   }
@@ -1183,22 +1402,16 @@ function collectFrameData(doc, overrides) {
     if (verdict.kind !== 'box' || inSkipBox(el)) continue;
     if (!verdict.paintable || !(styles.cumOpacity > 0.01)) continue;
     const bRect = [rect.left, rect.top, rect.width, rect.height];
-    let occludedByNativeDom = false;
+    let hitsProtectedNative = false;
     for (let i = 0; i < nativeVisuals.length; i += 1) {
       const nv = nativeVisuals[i];
       if (nv.el === el || isInNativeModal(nv.el)) continue;
-      if (nv.el.contains(el)) continue;
       if (!intersectsRect(bRect, nv.rect)) continue;
-      const isDescendant = el.contains(nv.el);
-      const follows = isDescendant ? true : !!(el.compareDocumentPosition(nv.el) & 4);
-      if (follows) { occludedByNativeDom = true; break; }
+      const iw = Math.min(bRect[0] + bRect[2], nv.rect[0] + nv.rect[2]) - Math.max(bRect[0], nv.rect[0]);
+      const ih = Math.min(bRect[1] + bRect[3], nv.rect[1] + nv.rect[3]) - Math.max(bRect[1], nv.rect[1]);
+      if (iw > 1 && ih > 1) { hitsProtectedNative = true; break; }
     }
-    if (occludedByNativeDom) continue;
-    let hasDomNativeText = false;
-    for (const np of nativeTextParents) {
-      if (np !== el && el.contains(np)) { hasDomNativeText = true; break; }
-    }
-    if (hasDomNativeText) continue;
+    if (hitsProtectedNative) continue;
     markB.push(el);
     boxes.push({ rect: bRect, styles, verdict, seq: boxes.length });
   }
@@ -1329,36 +1542,37 @@ function buildRadialRingQuads(grad, x, y, w, h, radius, op) {
 
 function buildBoxQuads(item) {
   const { rect, styles, verdict } = item;
-  const [x, y, w, h] = rect;
-  if (w < 1 || h < 1) return [];
-  const radius = cornerRadius(styles, { width: w, height: h });
   const op = styles.cumOpacity !== undefined ? styles.cumOpacity : styles.opacity;
-  const out = [];
+  const radius = cornerRadius(styles, { width: rect[2], height: rect[3] });
   const fills = verdict.fills || [];
+  const pr = paddingBoxRect(rect, { left: styles.bLeft || 0, top: styles.bTop || 0, right: styles.bRight || 0, bottom: styles.bBottom || 0 });
+  const px = pr[0]; const py = pr[1]; const pw = pr[2]; const ph = pr[3];
+  if (pw < 0.5 || ph < 0.5) return [];
+  const pradius = Math.max(0, radius - Math.max(styles.bLeft || 0, styles.bTop || 0, styles.bRight || 0, styles.bBottom || 0));
   for (const f of fills) {
     if (f.kind === 'color') {
       const base = f.color;
       if (base[3] * op <= 0.001) continue;
       const c = [base[0], base[1], base[2], base[3] * op];
       const arr = emptyBatch();
-      const locals = [[0, 0], [w, 0], [w, h], [0, h]];
-      pushQuad(arr, [[x, y], [x + w, y], [x + w, y + h], [x, y + h]], locals, [c, c, c, c], locals.map(() => [w, h, radius]));
+      const locals = [[0, 0], [pw, 0], [pw, ph], [0, ph]];
+      pushQuad(arr, [[px, py], [px + pw, py], [px + pw, py + ph], [px, py + ph]], locals, [c, c, c, c], locals.map(() => [pw, ph, pradius]));
       out.push(arr);
     } else if (f.kind === 'linear') {
       const grad = f.grad;
-      const dir = gradientDirection(grad.angleDeg, w, h);
-      const locals = [[0, 0], [w, 0], [w, h], [0, h]];
+      const dir = gradientDirection(grad.angleDeg, pw, ph);
+      const locals = [[0, 0], [pw, 0], [pw, ph], [0, ph]];
       const colors = locals.map(([lx, ly]) => {
-        const t = clamp01(((lx - w / 2) * dir.dx + (ly - h / 2) * dir.dy) / dir.len + 0.5);
+        const t = clamp01(((lx - pw / 2) * dir.dx + (ly - ph / 2) * dir.dy) / dir.len + 0.5);
         const col = gradientColorAt(grad, t, dir.len);
         return [col[0], col[1], col[2], col[3] * op];
       });
       const arr = emptyBatch();
-      const quads = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
-      pushQuad(arr, quads, locals, colors, locals.map(() => [w, h, radius]));
+      const quads = [[px, py], [px + pw, py], [px + pw, py + ph], [px, py + ph]];
+      pushQuad(arr, quads, locals, colors, locals.map(() => [pw, ph, pradius]));
       out.push(arr);
     } else if (f.kind === 'radial') {
-      const q = buildRadialRingQuads(f.grad, x, y, w, h, radius, op);
+      const q = buildRadialRingQuads(f.grad, px, py, pw, ph, pradius, op);
       for (const itemQ of q) out.push(itemQ);
     }
   }
@@ -1422,6 +1636,7 @@ function buildTextRun(seg, atlas, overrides) {
 
   let penX = seg.penLeft;
   const baselineY = seg.baselineY + (overrides && Number.isFinite(overrides.textOffsetYPx) ? overrides.textOffsetYPx : 0);
+  if (seg.occluded === true) return { batches: new Map(), glyphs: 0 };
   let glyphs = 0;
   const tokens = tokenize(trimmed);
   for (let ti = 0; ti < tokens.length; ti += 1) {
@@ -1527,11 +1742,18 @@ class AuditOverlay {
     const style = doc.createElement('style');
     style.id = STYLE_ID;
     style.textContent =
-      `[${MARK_B}]{background-color:transparent!important;background-image:none!important;transition:none!important}\n` +
-      `[${MARK_T}]{color:transparent!important;-webkit-text-fill-color:transparent!important;transition:none!important}\n` +
+      `[${MARK_B}],[${MARK_T}]{transition:none!important}\n` +
       `[${MARK_MODAL}="1"]{z-index:2147483002!important}\n`;
     (doc.head || doc.documentElement).appendChild(style);
     this.styleEl = style;
+
+    const hideStyle = doc.createElement('style');
+    hideStyle.id = HIDE_STYLE_ID;
+    hideStyle.textContent =
+      `[${MARK_B}]{background-color:transparent!important;background-image:none!important;transition:none!important}\n` +
+      `[${MARK_T}]{color:transparent!important;-webkit-text-fill-color:transparent!important;transition:none!important}\n`;
+    (doc.head || doc.documentElement).appendChild(hideStyle);
+    this.hideStyle = hideStyle;
 
     const keepStyle = doc.createElement('style');
     keepStyle.id = KEEP_STYLE_ID;
@@ -1794,14 +2016,28 @@ class AuditOverlay {
     if (st.textContent !== next) st.textContent = next;
   }
 
+  setHideRulesEnabled(enabled) {
+    const hs = this.hideStyle;
+    if (hs && hs.disabled === enabled) hs.disabled = !enabled;
+  }
+
   snapshotAndDraw() {
     if (this.inSnapshot) return;
     this.inSnapshot = true;
     this.snapshotCount += 1;
     try {
       const doc = this.doc;
-      const frame = collectFrameData(doc, this.overrides);
-      this.lastFrame = frame;
+      this.setHideRulesEnabled(false);
+      let frame;
+      let renderedText;
+      try {
+        frame = collectFrameData(doc, this.overrides);
+        this.lastFrame = frame;
+        this.syncModalPromotion(frame.modals);
+        renderedText = buildRenderedText(doc, frame.webglSegments, frame.domSegments, frame.modals);
+      } finally {
+        this.setHideRulesEnabled(true);
+      }
 
       this.syncKeepAttrs(frame.keepColorMap);
 
@@ -1876,12 +2112,13 @@ class AuditOverlay {
       this.positionBadge();
 
       this.stats = { drawnBoxes, drawnTextRuns, drawnGlyphs, drawCalls };
-      this.renderedText = buildRenderedText(doc, frame.webglSegments, frame.domSegments);
+      this.renderedText = renderedText || [];
       this.firstFrameDone = true;
       this.publishSample(false);
       this.publishAdapter();
       this.view.__auditReady = true;
     } finally {
+      this.setHideRulesEnabled(true);
       this.inSnapshot = false;
     }
   }
@@ -1942,8 +2179,8 @@ class AuditOverlay {
   isOwnNode(target) {
     let n = target;
     while (n) {
-      if (n === this.canvas || n === this.badge || n === this.styleEl || n === this.keepStyle || n === this.snapshotStyle) return true;
-      if (n.nodeType === 1 && (n.id === CANVAS_ID || n.id === BADGE_ID || n.id === STYLE_ID || n.id === KEEP_STYLE_ID || n.id === SNAP_STYLE_ID)) return true;
+      if (n === this.canvas || n === this.badge || n === this.styleEl || n === this.keepStyle || n === this.hideStyle || n === this.snapshotStyle) return true;
+      if (n.nodeType === 1 && (n.id === CANVAS_ID || n.id === BADGE_ID || n.id === STYLE_ID || n.id === KEEP_STYLE_ID || n.id === HIDE_STYLE_ID || n.id === SNAP_STYLE_ID)) return true;
       n = n.parentNode;
     }
     return false;
