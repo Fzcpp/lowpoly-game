@@ -46,6 +46,23 @@ function isChecked(el) {
   return hasAttr(el, 'checked');
 }
 
+function isHexDigit(ch) {
+  return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
+/**
+ * 跳过一个 CSS 转义（供扫描器使用，不解码）：后跟 1–6 位十六进制时连带跳过
+ * 一个终止空白（CSS Syntax L3），否则跳过 `\` 与下一个字符（或串尾单个 `\`）。
+ * 与 readCssEscape 的消费语义保持一致，避免切分边界误判组合符。
+ */
+function skipEscapeEnd(s, i) {
+  if (i + 1 >= s.length) return i + 1;
+  if (!isHexDigit(s[i + 1])) return i + 2;
+  let j = i + 1;
+  let count = 0;
+  while (j < s.length && count < 6 && isHexDigit(s[j])) { j++; count++; }
+  if (j < s.length && /\s/.test(s[j])) j++;
+  return j;
+}
 /** CSS 反斜杠转义：支持 `\:` 这类单字符转义与 1–6 位十六进制转义（可带一个尾随空白）。 */
 function readCssEscape(s, i) {
   if (i + 1 >= s.length) return { ch: '', next: i + 1 };
@@ -180,7 +197,12 @@ function hasNthOfClause(text) {
   const unit = (t) => t.toLowerCase() === 'of';
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
-    if (c === '\\') { token += c + (text[i + 1] || ''); i++; continue; }
+    if (c === '\\') {
+      const end = skipEscapeEnd(text, i);
+      token += text.slice(i, end);
+      i = end - 1;
+      continue;
+    }
     if (quote) { token += c; if (c === quote) quote = null; continue; }
     if (c === '"' || c === "'") { quote = c; token += c; continue; }
     if (c === '(' || c === '[') { depth++; token += c; continue; }
@@ -196,7 +218,7 @@ function hasTopLevelCombinator(text) {
   let quote = null;
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
-    if (c === '\\') { i++; continue; }
+    if (c === '\\') { i = skipEscapeEnd(text, i) - 1; continue; }
     if (quote) { if (c === quote) quote = null; continue; }
     if (c === '"' || c === "'") { quote = c; continue; }
     if (c === '(' || c === '[') { depth++; continue; }
@@ -224,7 +246,7 @@ function findClosingBracket(s, start, selector) {
   let quote = null;
   for (let i = start + 1; i < s.length; i++) {
     const c = s[i];
-    if (c === '\\') { i++; continue; }
+    if (c === '\\') { i = skipEscapeEnd(s, i) - 1; continue; }
     if (quote) { if (c === quote) quote = null; continue; }
     if (c === '"' || c === "'") { quote = c; continue; }
     if (c === ']') return i;
@@ -236,7 +258,7 @@ function findClosingParen(s, openIdx, selector) {
   let quote = null;
   for (let i = openIdx; i < s.length; i++) {
     const c = s[i];
-    if (c === '\\') { i++; continue; }
+    if (c === '\\') { i = skipEscapeEnd(s, i) - 1; continue; }
     if (quote) { if (c === quote) quote = null; continue; }
     if (c === '"' || c === "'") { quote = c; continue; }
     if (c === '(') depth++;
@@ -335,8 +357,9 @@ function splitTopLevel(text, sep) {
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c === '\\') {
-      cur += c;
-      if (i + 1 < text.length) { cur += text[i + 1]; i++; }
+      const end = skipEscapeEnd(text, i);
+      cur += text.slice(i, end);
+      i = end - 1;
       continue;
     }
     if (quote) { cur += c; if (c === quote) quote = null; continue; }
@@ -377,7 +400,7 @@ export function parseComplexSelector(text, selector) {
     let depth = 0; let quote = null;
     while (i < s.length) {
       const c = s[i];
-      if (c === '\\') { i += 2; continue; }
+      if (c === '\\') { i = skipEscapeEnd(s, i); continue; }
       if (quote) { if (c === quote) quote = null; i++; continue; }
       if (c === '"' || c === "'") { quote = c; i++; continue; }
       if (c === '(' || c === '[') { depth++; i++; continue; }

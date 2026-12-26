@@ -83,6 +83,27 @@ function normalizeNodeItems(contextNode, items) {
   }
   return out;
 }
+/**
+ * 多参数插入的预检：参数中任一节点若为目标父节点的祖先（含自身），按规范在
+ * 任何变更前抛错，避免先摘除节点再失败留下半成品树。
+ */
+function assertInsertableNodes(nodes, parent) {
+  for (const n of nodes) {
+    if (isAncestor(n, parent)) throw new TypeError('cannot insert an ancestor into its own descendant');
+  }
+}
+/**
+ * 把参数列表依次 append 进临时 DocumentFragment（参数内部顺序即参数数组顺序，
+ * appendChild 自带摘除与跨文档 adopt 副作用）；调用方在建片段前先算好不在参数
+ * 列表中的 viable 兄弟作为插入参考点，片段再一次性插入（WHATWG DOM §4.2.8）。
+ */
+function buildNodeFragment(contextNode, nodes) {
+  const frag = new VFragment();
+  const doc = contextNode ? contextNode.ownerDocument : null;
+  if (doc) frag.ownerDocument = doc;
+  for (const n of nodes) frag.appendChild(n);
+  return frag;
+}
 /** 跨文档插入：先让旧文档注销该子树（含 id 索引与旧脏队列记录），再整棵 adopt 到新文档。 */
 function adoptForInsert(node, doc) {
   if (!doc || node.ownerDocument === doc) return;
@@ -356,38 +377,68 @@ export class VNode {
     return oldChild;
   }
   append(...items) {
-    for (const node of normalizeNodeItems(this, items)) this.appendChild(node);
+    const nodes = normalizeNodeItems(this, items);
+    if (!nodes.length) return;
+    assertInsertableNodes(nodes, this);
+    const frag = buildNodeFragment(this, nodes);
+    if (frag.childNodes.length) this.appendChild(frag);
   }
   prepend(...items) {
-    const ref = this.firstChild;
-    for (const node of normalizeNodeItems(this, items)) this.insertBefore(node, ref);
+    const nodes = normalizeNodeItems(this, items);
+    if (!nodes.length) return;
+    assertInsertableNodes(nodes, this);
+    const excluded = new Set(nodes);
+    let ref = this.firstChild;
+    while (ref && excluded.has(ref)) ref = ref.nextSibling;
+    const frag = buildNodeFragment(this, nodes);
+    if (frag.childNodes.length) this.insertBefore(frag, ref);
   }
   replaceChildren(...items) {
+    const nodes = normalizeNodeItems(this, items);
+    if (nodes.length) assertInsertableNodes(nodes, this);
     const old = [...this.childNodes];
     for (const c of old) this._detachChild(c);
-    for (const node of normalizeNodeItems(this, items)) this.appendChild(node);
+    if (nodes.length) {
+      const frag = buildNodeFragment(this, nodes);
+      if (frag.childNodes.length) this.appendChild(frag);
+    }
   }
   before(...items) {
     const parent = this.parentNode;
     if (!parent) return;
-    for (const node of normalizeNodeItems(this, items)) parent.insertBefore(node, this);
+    const nodes = normalizeNodeItems(this, items);
+    if (!nodes.length) return;
+    assertInsertableNodes(nodes, parent);
+    const excluded = new Set(nodes);
+    let ref = this.previousSibling;
+    while (ref && excluded.has(ref)) ref = ref.previousSibling;
+    const frag = buildNodeFragment(this, nodes);
+    if (frag.childNodes.length) parent.insertBefore(frag, ref ? ref.nextSibling : parent.firstChild);
   }
   after(...items) {
     const parent = this.parentNode;
     if (!parent) return;
-    const ref = this.nextSibling;
-    for (const node of normalizeNodeItems(this, items)) parent.insertBefore(node, ref);
+    const nodes = normalizeNodeItems(this, items);
+    if (!nodes.length) return;
+    assertInsertableNodes(nodes, parent);
+    const excluded = new Set(nodes);
+    let ref = this.nextSibling;
+    while (ref && excluded.has(ref)) ref = ref.nextSibling;
+    const frag = buildNodeFragment(this, nodes);
+    if (frag.childNodes.length) parent.insertBefore(frag, ref);
   }
   replaceWith(...items) {
     const parent = this.parentNode;
     if (!parent) return;
     const nodes = normalizeNodeItems(this, items);
-    if (nodes.length === 1 && nodes[0] === this) return;
-    const ref = this.nextSibling;
+    assertInsertableNodes(nodes, parent);
+    const excluded = new Set(nodes);
+    let ref = this.nextSibling;
+    while (ref && excluded.has(ref)) ref = ref.nextSibling;
     parent._detachChild(this);
-    for (const node of nodes) {
-      parent.insertBefore(node, ref);
-    }
+    if (!nodes.length) return;
+    const frag = buildNodeFragment(this, nodes);
+    if (frag.childNodes.length) parent.insertBefore(frag, ref);
   }
   remove() {
     if (this.parentNode) this.parentNode._detachChild(this);
