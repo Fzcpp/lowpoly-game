@@ -936,3 +936,343 @@ test('built-in draw with textureManager and non-zero defaultUnit invalidates man
   assert.equal(gl.state.texturesByUnit.get(0), prevUnit0, 'unit 0 binding preserved');
   assert.equal(gl.state.texturesByUnit.get(2), managerTex);
 });
+
+test('M546-R1 P1-1 builtIn:true on a full presentCtx binds presenter texture, never assembly handle', () => {
+  const gl = createQuadGl();
+  const { presenter } = uploadOne(gl);
+  const presenterHandle = presenter.getTextureHandle();
+  const assemblyHandle = { renderFrame() {}, renderer: { drawPlan() {} }, tag: 'assembly-handle' };
+  const backend = createCanvasBackend({ createHostCanvas: createFakeHostCanvasFactory() });
+  const presentCtx = {
+    presenter,
+    handle: assemblyHandle,
+    renderer: assemblyHandle.renderer,
+    gl,
+    backend,
+    doc: null,
+    mode: 'canvas2d',
+    timestamp: 16,
+    viewport: { width: 320, height: 180, dpr: 1 },
+    info: presenter.getTextureInfo(),
+    frameIndex: 1,
+  };
+  const uploadsBefore = presenter.getStats().uploadCalls;
+  const out = presenter.draw({ ...presentCtx, builtIn: true });
+  assert.equal(out.ok, true);
+  assert.equal(out.via, 'builtInQuad');
+  assert.equal(out.handle, presenterHandle);
+  assert.notEqual(out.handle, assemblyHandle);
+  assert.equal(gl.draws.length, 1);
+  assert.equal(gl.draws[0].texture, presenterHandle);
+  assert.notEqual(gl.draws[0].texture, assemblyHandle);
+  assert.equal(gl.callsTo('bindTexture').some((c) => c.args[1] === assemblyHandle), false, 'assembly handle never bound as a WebGL texture');
+  assert.equal(presenter.getStats().uploadCalls, uploadsBefore, 'presentCtx backend alone does not trigger implicit upload');
+  const out2 = presenter.draw(presentCtx);
+  assert.equal(out2.ok, true);
+  assert.equal(out2.handle, presenterHandle);
+  assert.equal(gl.draws[1].texture, presenterHandle);
+});
+
+test('M546-R1 P1-2 ready texture + presentCtx/minimal backend draws without re-upload or BACKING_UNAVAILABLE', () => {
+  const gl = createQuadGl();
+  const { presenter } = uploadOne(gl);
+  const handle = presenter.getTextureHandle();
+  const minimalBackend = {
+    getContext() { return null; },
+    toDataURL() { return 'data:,'; },
+  };
+  const statsBefore = presenter.getStats();
+  const texStorageBefore = gl.callsTo('texStorage2D').length;
+  const texSubBefore = gl.callsTo('texSubImage2D').length;
+  const presentCtx = {
+    presenter,
+    handle: { assembly: true },
+    renderer: {},
+    gl,
+    backend: minimalBackend,
+    viewport: { width: 100, height: 100, dpr: 1 },
+    frameIndex: 3,
+  };
+  const out = presenter.draw(presentCtx);
+  assert.equal(out.ok, true);
+  assert.equal(out.handle, handle);
+  const out2 = presenter.draw({ ...presentCtx, builtIn: true, backend: minimalBackend });
+  assert.equal(out2.ok, true);
+  assert.equal(out2.handle, handle);
+  const out3 = presenter.draw({ presenter, gl, backend: minimalBackend, viewport: { width: 50, height: 50, dpr: 2 } });
+  assert.equal(out3.ok, true);
+  const out4 = presenter.draw({ backend: minimalBackend });
+  assert.equal(out4.ok, true);
+  assert.equal(out4.handle, handle);
+  const statsAfter = presenter.getStats();
+  assert.equal(statsAfter.uploadCalls, statsBefore.uploadCalls, 'backend-only presentCtx never triggers upload');
+  assert.equal(statsAfter.textures, statsBefore.textures);
+  assert.equal(gl.callsTo('texStorage2D').length, texStorageBefore);
+  assert.equal(gl.callsTo('texSubImage2D').length, texSubBefore);
+  assert.equal(gl.draws.length, 4);
+  assert.ok(gl.draws.every((d) => d.texture === handle));
+  assert.deepEqual(gl.draws[2].viewport, [0, 0, 100, 100]);
+});
+
+test('M546-R1 P1-2 presentCtx draw does not allocate/upload backend offscreen primary when texture already ready', () => {
+  const gl = createQuadGl();
+  const backend = createCanvasBackend({ createHostCanvas: createFakeHostCanvasFactory() });
+  const offscreenEl = createVirtualCanvasElement({ width: 10, height: 10 });
+  const mainEl = createVirtualCanvasElement({ width: 64, height: 32 });
+  backend.getContext(offscreenEl, '2d').fillRect(0, 0, 2, 2);
+  backend.getContext(mainEl, '2d').fillRect(0, 0, 64, 32);
+  assert.equal(backend.getPrimaryElement(), offscreenEl);
+  const presenter = createCanvasTexturePresenter({ gl, backend });
+  const uploaded = presenter.upload(mainEl, { backend, frameId: 1 });
+  assert.equal(uploaded.uploaded, true);
+  assert.equal(uploaded.width, 64);
+  assert.equal(presenter.getStats().textures, 1);
+  const before = presenter.getStats();
+  const presentCtx = {
+    presenter,
+    handle: { assembly: true },
+    renderer: {},
+    gl,
+    backend,
+    viewport: { width: 640, height: 360, dpr: 1 },
+    frameIndex: 1,
+  };
+  const a = presenter.draw(presentCtx);
+  const b = presenter.draw(presentCtx);
+  const c = presenter.draw({ ...presentCtx, builtIn: true });
+  const after = presenter.getStats();
+  assert.equal(a.ok && b.ok && c.ok, true);
+  assert.equal(a.handle, presenter.getTextureHandle());
+  assert.equal(a.width, 64);
+  assert.equal(a.height, 32);
+  assert.equal(after.textures, before.textures, 'no offscreen entry created by presentCtx draw');
+  assert.equal(after.storageAllocations, before.storageAllocations, 'no extra GPU texture allocated');
+  assert.equal(after.uploadCalls, before.uploadCalls);
+  assert.equal(gl.callsTo('texSubImage2D').length, 1);
+  assert.equal(gl.draws.length, 3);
+  assert.ok(gl.draws.every((d) => d.texture === uploaded.handle));
+  assert.deepEqual(gl.draws[0].viewport, [0, 0, 640, 360]);
+});
+
+test('M546-R1 P1-2 explicit source B uploads and binds B entry handle instead of primary A', () => {
+  const gl = createQuadGl();
+  const presenter = createCanvasTexturePresenter({ gl });
+  const canvasA = createFakeHostCanvas(32, 32);
+  const canvasB = createFakeHostCanvas(64, 64);
+  const rA = presenter.upload(canvasA, { frameId: 1 });
+  assert.equal(presenter.getTextureInfo().width, 32);
+  assert.equal(presenter.getTextureHandle(), rA.handle);
+  const out = presenter.draw({ builtIn: true, source: canvasB });
+  assert.equal(out.ok, true);
+  assert.equal(out.via, 'builtInQuad');
+  assert.equal(out.width, 64);
+  assert.equal(out.height, 64);
+  assert.notEqual(out.handle, rA.handle);
+  assert.equal(gl.textures.length, 2);
+  assert.equal(out.handle, gl.textures[1]);
+  assert.equal(gl.draws[0].texture, gl.textures[1]);
+  assert.equal(gl.callsTo('texSubImage2D').length, 2);
+  assert.equal(presenter.getTextureInfo().width, 32, 'primary entry remains A for getTextureInfo');
+  assert.equal(presenter.getTextureHandle(), rA.handle);
+
+  const repeat = presenter.draw({ builtIn: true, source: canvasB });
+  assert.equal(repeat.ok, true);
+  assert.equal(repeat.handle, out.handle);
+  assert.equal(gl.draws[1].texture, out.handle);
+  assert.equal(gl.callsTo('texSubImage2D').length, 2, 'already-ready raw source draw does not re-upload');
+
+  const forced = presenter.draw({ builtIn: true, source: canvasB, upload: true });
+  assert.equal(forced.ok, true);
+  assert.equal(forced.handle, out.handle);
+  assert.equal(gl.callsTo('texSubImage2D').length, 3, 'opts.upload:true forces raw source re-upload');
+
+  presenter.markDirty(canvasB);
+  const dirty = presenter.draw({ builtIn: true, source: canvasB });
+  assert.equal(dirty.ok, true);
+  assert.equal(dirty.handle, out.handle);
+  assert.equal(gl.callsTo('texSubImage2D').length, 4, 'markDirty forces raw source re-upload');
+
+  canvasB.width = 80;
+  canvasB.height = 48;
+  const resized = presenter.draw({ builtIn: true, source: canvasB });
+  assert.equal(resized.ok, true);
+  assert.equal(resized.width, 80);
+  assert.equal(resized.height, 48);
+  assert.equal(gl.callsTo('texStorage2D').length, 3, 'size change reallocates B storage');
+  assert.equal(gl.draws[4].texture, resized.handle);
+});
+
+test('M546-R1 P1-2 explicit canvasEl/element B binds B entry handle when A is primary and both are uploaded', () => {
+  const gl = createQuadGl();
+  const backend = createCanvasBackend({ createHostCanvas: createFakeHostCanvasFactory() });
+  const elA = createVirtualCanvasElement({ width: 32, height: 32 });
+  const elB = createVirtualCanvasElement({ width: 64, height: 64 });
+  backend.getContext(elA, '2d').fillRect(0, 0, 32, 32);
+  backend.getContext(elB, '2d').fillRect(0, 0, 64, 64);
+  const presenter = createCanvasTexturePresenter({ gl, backend });
+  const rA = presenter.upload(elA, { backend, frameId: 1 });
+  const rB = presenter.upload(elB, { backend, frameId: 1 });
+  assert.notEqual(rA.handle, rB.handle);
+  assert.equal(presenter.getTextureHandle(), rA.handle, 'A stays primary');
+  const beforeSub = gl.callsTo('texSubImage2D').length;
+  const out = presenter.draw({ builtIn: true, canvasEl: elB, frameId: 1 });
+  assert.equal(out.ok, true);
+  assert.equal(out.handle, rB.handle);
+  assert.equal(out.width, 64);
+  assert.equal(gl.draws[0].texture, rB.handle);
+  assert.equal(gl.callsTo('texSubImage2D').length, beforeSub, 'unchanged backend canvas B skips re-upload but still binds B');
+  const out2 = presenter.draw({ builtIn: true, element: elB });
+  assert.equal(out2.ok, true);
+  assert.equal(out2.handle, rB.handle);
+  assert.equal(gl.draws[1].texture, rB.handle);
+  assert.equal(gl.callsTo('texSubImage2D').length, beforeSub + 1, 'backend dirty-version change re-uploads B entry, still binding B');
+});
+
+test('M546-R1 P1-2 upload:false disables implicit upload and resolves existing explicit backing entry', () => {
+  const gl = createQuadGl();
+  const presenter = createCanvasTexturePresenter({ gl });
+  const canvasA = createFakeHostCanvas(16, 16);
+  const canvasB = createFakeHostCanvas(24, 24);
+  assert.throws(
+    () => presenter.draw({ builtIn: true, source: canvasA, upload: false }),
+    (err) => err.code === CODES.TEXTURE_NOT_READY,
+  );
+  assert.equal(gl.textures.length, 0);
+  presenter.upload(canvasA, { frameId: 1 });
+  const rB = presenter.upload(canvasB, { frameId: 1 });
+  const beforeSub = gl.callsTo('texSubImage2D').length;
+  const out = presenter.draw({ builtIn: true, source: canvasB, upload: false });
+  assert.equal(out.ok, true);
+  assert.equal(out.handle, rB.handle);
+  assert.equal(out.width, 24);
+  assert.equal(gl.callsTo('texSubImage2D').length, beforeSub);
+});
+
+test('M546-R1 P2-1 drawBuiltIn/drawQuad/present aliases and draw() accept documented built-in options', () => {
+  const gl = createQuadGl({ viewport: [0, 0, 200, 100] });
+  const { presenter } = uploadOne(gl);
+  const a = presenter.drawBuiltIn({ opacity: 0.5 });
+  assert.equal(a.ok, true);
+  assert.equal(a.via, 'builtInQuad');
+  assert.equal(gl.draws[0].uniforms.uOpacity, 0.5);
+
+  const b = presenter.drawBuiltIn({ rect: [10, 20, 30, 40] });
+  assert.equal(b.ok, true);
+  assert.deepEqual(b.viewport, [10, 40, 30, 40]);
+
+  const c = presenter.drawBuiltIn({ blend: false });
+  assert.equal(c.ok, true);
+  assert.equal(c.blend, false);
+  assert.equal(gl.draws[2].blendEnabled, false);
+
+  const d = presenter.drawBuiltIn({ uvRect: [0, 0.25, 1, 0.75] });
+  assert.equal(d.ok, true);
+  assert.deepEqual(gl.draws[3].uniforms.uUvRect, [0, 0.25, 1, 0.75]);
+
+  const e = presenter.drawQuad({ opacity: 0.25, viewport: [0, 0, 20, 20], uvRect: [0, 0, 1, 1] });
+  assert.equal(e.ok, true);
+  assert.equal(gl.draws[4].uniforms.uOpacity, 0.25);
+  assert.deepEqual(gl.draws[4].viewport, [0, 0, 20, 20]);
+
+  const f = presenter.present({ opacity: 0.75 });
+  assert.equal(f.ok, true);
+  assert.equal(gl.draws[5].uniforms.uOpacity, 0.75);
+
+  const g = presenter.draw({ opacity: 0.1 });
+  assert.equal(g.ok, true);
+  assert.equal(gl.draws[6].uniforms.uOpacity, 0.1);
+
+  const h = presenter.draw({ rect: [0, 0, 10, 10] });
+  assert.equal(h.ok, true);
+  assert.deepEqual(h.viewport, [0, 90, 10, 10]);
+  assert.equal(gl.draws.length, 8);
+});
+
+test('M546-R1 P2-2 drawFn drawBuiltIn bridge forwards outer rect, uvRect, viewport and opacity while overrides win', () => {
+  const gl = createQuadGl({ viewport: [0, 0, 200, 100] });
+  const { presenter } = uploadOne(gl);
+  let received = null;
+  const out = presenter.draw({
+    drawFn(handle, info, opts) {
+      received = { handle, width: info.width };
+      return opts.drawBuiltIn({});
+    },
+    rect: [0, 0, 300, 150],
+    uvRect: [0, 0.25, 1, 0.75],
+    viewport: [5, 6, 320, 180],
+    opacity: 0.4,
+  });
+  assert.equal(received.handle, presenter.getTextureHandle());
+  assert.equal(received.width, 320);
+  assert.equal(out.ok, true);
+  const d0 = gl.draws[0];
+  assert.deepEqual(d0.viewport, [5, 6, 320, 180]);
+  assert.deepEqual(d0.uniforms.uUvRect, [0, 0.25, 1, 0.75]);
+  assert.equal(d0.uniforms.uOpacity, 0.4);
+
+  const out2 = presenter.draw({
+    drawFn: (handle, info, opts) => opts.drawBuiltIn({ opacity: 0.9, uvRect: [0, 0, 1, 1] }),
+    rect: [0, 0, 300, 150],
+    uvRect: [0, 0.25, 1, 0.75],
+    viewport: [5, 6, 320, 180],
+    opacity: 0.4,
+  });
+  assert.equal(out2.ok, true);
+  const d1 = gl.draws[1];
+  assert.deepEqual(d1.viewport, [5, 6, 320, 180]);
+  assert.deepEqual(d1.uniforms.uUvRect, [0, 0, 1, 1]);
+  assert.equal(d1.uniforms.uOpacity, 0.9);
+
+  const out3 = presenter.draw({
+    drawFn: (handle, info, opts) => opts.drawBuiltIn({ rect: [10, 10, 20, 20] }),
+    rect: [0, 0, 300, 150],
+  });
+  assert.equal(out3.ok, true);
+  assert.deepEqual(gl.draws[2].viewport, [10, 70, 20, 20]);
+});
+
+test('M546-R1 P2-3 validateBuiltInGl requires enable/disable and reports them in GL_REQUIRED missing', () => {
+  const gl = createQuadGl();
+  const { presenter } = uploadOne(gl);
+  const noEnable = { ...gl, enable: undefined };
+  assert.throws(
+    () => presenter.draw({ gl: noEnable, builtIn: true }),
+    (err) => {
+      assert.equal(err.code, CODES.GL_REQUIRED);
+      assert.ok(Array.isArray(err.missing) && err.missing.includes('enable'));
+      return true;
+    },
+  );
+  const noDisable = { ...gl, disable: undefined };
+  assert.throws(
+    () => presenter.draw({ gl: noDisable, builtIn: true }),
+    (err) => err.code === CODES.GL_REQUIRED && Array.isArray(err.missing) && err.missing.includes('disable'),
+  );
+  assert.equal(gl.draws.length, 0);
+});
+
+test('M546-R1 P2-4 falsy compile/link status 0 fails validation with DRAW_FAILED builtInQuadProgram', () => {
+  const gl = createQuadGl();
+  const { presenter } = uploadOne(gl);
+  gl.getShaderParameter = (shader, pname) => (pname === C.COMPILE_STATUS ? 0 : true);
+  assert.throws(
+    () => presenter.draw({ builtIn: true }),
+    (err) => err.code === CODES.DRAW_FAILED && err.target === 'builtInQuadProgram' && /compile failed/.test(err.message),
+  );
+  assert.equal(presenter.getStats().builtInProgramsActive, 0);
+  assert.ok(gl.shaders.every((s) => s.deleted));
+  assert.equal(gl.draws.length, 0);
+
+  const gl2 = createQuadGl();
+  const presenter2 = createCanvasTexturePresenter({ gl: gl2 });
+  presenter2.upload(createFakeHostCanvas(32, 32), { frameId: 1 });
+  gl2.getProgramParameter = (program, pname) => (pname === C.LINK_STATUS ? 0 : true);
+  assert.throws(
+    () => presenter2.draw({ builtIn: true }),
+    (err) => err.code === CODES.DRAW_FAILED && err.target === 'builtInQuadProgram' && /link failed/.test(err.message),
+  );
+  assert.equal(presenter2.getStats().builtInProgramsActive, 0);
+  assert.ok(gl2.programs[0].deleted);
+  assert.ok(gl2.shaders.every((s) => s.deleted));
+  assert.equal(gl2.draws.length, 0);
+});

@@ -43,29 +43,39 @@
 //
 // Readiness and resize atomicity:
 // - getTextureHandle() returns a live WebGLTexture only when the resolved entry is ready.
-// - draw() requires a ready entry (or explicit opts.handle, or a resolvable backing auto-uploaded
-//   for the built-in GL path) and throws TEXTURE_NOT_READY otherwise; exceptions from
-//   drawFn / drawTextureQuad / compositeLayer are wrapped in DRAW_FAILED.
+// - The legacy drawFn/renderer path of draw() requires a ready entry (or explicit opts.handle) and
+//   throws TEXTURE_NOT_READY otherwise; the built-in GL path binds the ready/resolved texture
+//   (override only with opts.textureHandle / opts.glTexture, or a backing uploaded/resolved by the
+//   draw) and throws TEXTURE_NOT_READY when none is ready; exceptions from drawFn /
+//   drawTextureQuad / compositeLayer are wrapped in DRAW_FAILED.
 //
 // Built-in WebGL2 textured quad draw (no host GL code required):
 // - Entry points (all equivalent, pure JS over injected WebGL2 context only):
 //     presenter.draw(presentCtx)         // e.g. options.present = (ctx) => ctx.presenter.draw(ctx)
 //     presenter.draw() / presenter.draw({ gl, viewport })   // { builtIn: true } also forces this path
 //     presenter.drawBuiltIn(opts) / presenter.drawQuad(opts) / presenter.present(presentCtx)
+//       // direct built-in entry points: accept any documented built-in option (opacity/rect/uvRect/
+//       // viewport/blend/upload/source/canvasEl/...) without requiring present-context keys
 //     drawGameTexture(handle, info, opts) => opts.drawBuiltIn({ viewport, rect, uvRect, opacity })
+//       // opts.drawBuiltIn falls back to outer presenter.draw({ drawFn, rect, uvRect, viewport, opacity })
 // - Dispatch order in draw(opts): explicit opts.builtIn === true first; then opts.drawFn; then
 //   opts.renderer.drawTextureQuad / compositeLayer; then built-in when opts carries a present-context
-//   shape (own `presenter` property, own `gl` property, or own `viewport` property). A bare
+//   shape (own `presenter`, `gl`, `viewport`, or a documented built-in option/backing key). A bare
 //   presenter.draw({}) with none of those still throws DRAW_TARGET_UNSUPPORTED as before.
 // - `presentCtx` shape accepted from air-web-boot `options.present(ctx)`: `{ presenter, gl, renderer,
 //   backend, viewport: { width, height, dpr }, frameIndex, ... }`. Note `presentCtx.handle` is the
-//   assembly handle, never used as a texture; built-in draw binds getTextureInfo().handle (override
-//   with opts.textureHandle). On a boot present hook use `options.present: (ctx) => ctx.presenter.draw(ctx)`.
-// - Backing upload: draw uploads only when the texture is not ready (or opts.upload === true) AND a
-//   backing source is supplied (opts.canvasEl / opts.element / opts.mainCanvas / opts.source /
-//   opts.backing / host-canvas opts.canvas, or opts.backend). It calls the same runUpload path, so
-//   dirty-version/frameId/markDirty semantics are unchanged; already-ready textures draw without
-//   re-uploading unless opts.upload === true.
+//   assembly handle, never used as a texture; built-in draw binds the resolved texture handle
+//   (override with opts.textureHandle or opts.glTexture only). On a boot present hook use
+//   `options.present: (ctx) => ctx.presenter.draw(ctx)`.
+// - Backing upload: explicit backing options (opts.canvasEl / opts.element / opts.mainCanvas /
+//   opts.source / opts.backing / host-canvas opts.canvas) delegate to the same runUpload path when
+//   opts.upload !== false, so dirty-version/frameId/markDirty skip semantics are unchanged; the entry
+//   returned by runUpload is the one bound for the draw (not the global primary entry). opts.backend
+//   alone (e.g. presentCtx.backend) is never an implicit upload request — it uploads only when
+//   opts.upload === true. Already-ready textures draw without re-uploading when no explicit backing
+//   is supplied; opts.upload === false disables upload entirely. Repeated explicit raw-host source
+//   draws reuse the ready entry until opts.upload === true, markDirty, a size change, or a
+//   frameId/version/dirty signal requests a check.
 // - Program & geometry: lazily compiled once per presenter (reused across draws, deleted on dispose()):
 //   a GLSL ES 3.00 program (aPosition loc 0, aUv loc 1) + 4-vertex TRIANGLE_STRIP quad in a VAO (when
 //   createVertexArray/bindVertexArray exist) and ARRAY_BUFFER. Vertex UVs are bottom-left origin
@@ -186,6 +196,13 @@ const QUAD_REQUIRED_METHODS = Object.freeze([
   'useProgram', 'createShader', 'shaderSource', 'compileShader', 'createProgram', 'linkProgram',
   'getUniformLocation', 'drawArrays', 'createBuffer', 'bindBuffer', 'bufferData',
   'vertexAttribPointer', 'enableVertexAttribArray', 'activeTexture', 'bindTexture', 'viewport',
+  'enable', 'disable',
+]);
+
+const PRESENT_CONTEXT_KEYS = Object.freeze([
+  'presenter', 'gl', 'viewport', 'builtIn', 'canvasEl', 'source', 'textureHandle', 'glTexture',
+  'opacity', 'rect', 'uvRect', 'blend', 'unit', 'upload', 'backend', 'backing', 'element',
+  'mainCanvas', 'hostCanvas', 'canvas',
 ]);
 
 export const PRESENTER_ORIENTATION = Object.freeze({
@@ -1139,8 +1156,7 @@ export function createCanvasTexturePresenter(options = {}) {
     return entry ? getHandleForEntry(entry, true) : null;
   }
 
-  function getTextureInfo() {
-    const entry = disposed ? null : resolvePrimaryEntry();
+  function buildTextureInfoForEntry(entry) {
     if (!entry) {
       return {
         texId: null,
@@ -1177,6 +1193,18 @@ export function createCanvasTexturePresenter(options = {}) {
       disposed: entry.disposed,
       orientation: PRESENTER_ORIENTATION.origin,
     };
+  }
+
+  function getTextureInfo() {
+    const entry = disposed ? null : resolvePrimaryEntry();
+    return buildTextureInfoForEntry(entry);
+  }
+
+  function findEntryById(entryId) {
+    for (const entry of entries.values()) {
+      if (entry.id === entryId) return entry;
+    }
+    return null;
   }
 
   function drawReady() {
@@ -1331,7 +1359,7 @@ export function createCanvasTexturePresenter(options = {}) {
       targetGl.compileShader(shader);
       if (typeof targetGl.getShaderParameter === 'function') {
         const status = targetGl.getShaderParameter(shader, enumOf('COMPILE_STATUS', targetGl) || targetGl.COMPILE_STATUS || FALLBACK_GL.COMPILE_STATUS);
-        if (status === false) {
+        if (!status) {
           const log = typeof targetGl.getShaderInfoLog === 'function' ? targetGl.getShaderInfoLog(shader) : '';
           throw new Error(`built-in ${label} shader compile failed: ${String(log || 'unknown error')}`);
         }
@@ -1388,9 +1416,12 @@ export function createCanvasTexturePresenter(options = {}) {
         targetGl.bindAttribLocation(program, 1, 'aUv');
       }
       targetGl.linkProgram(program);
-      if (typeof targetGl.getProgramParameter === 'function' && targetGl.getProgramParameter(program, e('LINK_STATUS')) === false) {
-        const log = typeof targetGl.getProgramInfoLog === 'function' ? targetGl.getProgramInfoLog(program) : '';
-        throw new Error(`built-in quad program link failed: ${String(log || 'unknown error')}`);
+      if (typeof targetGl.getProgramParameter === 'function') {
+        const linkStatus = targetGl.getProgramParameter(program, e('LINK_STATUS'));
+        if (!linkStatus) {
+          const log = typeof targetGl.getProgramInfoLog === 'function' ? targetGl.getProgramInfoLog(program) : '';
+          throw new Error(`built-in quad program link failed: ${String(log || 'unknown error')}`);
+        }
       }
       if (typeof targetGl.detachShader === 'function') {
         try {
@@ -1605,11 +1636,20 @@ export function createCanvasTexturePresenter(options = {}) {
     return flipY ? [0, 0, 1, 1] : [0, 1, 1, 0];
   }
 
+  function explicitBackingElement(opts) {
+    return opts.canvasEl || opts.element || opts.elementOrCanvas || opts.mainCanvas || opts.canvasElement || null;
+  }
+
+  function explicitBackingCanvas(opts) {
+    return opts.source || opts.hostCanvas || opts.backing
+      || (looksLikeHostCanvas(opts.canvas) ? opts.canvas : null) || null;
+  }
+
   function resolveBuiltInBackingForUpload(opts) {
-    const element = opts.canvasEl || opts.element || opts.elementOrCanvas || opts.mainCanvas || opts.canvasElement || null;
-    const explicitCanvas = opts.source || opts.hostCanvas || opts.backing
-      || (looksLikeHostCanvas(opts.canvas) ? opts.canvas : null);
-    if (!element && !explicitCanvas && !isBackendLike(opts.backend)) return null;
+    const element = explicitBackingElement(opts);
+    const explicitCanvas = explicitBackingCanvas(opts);
+    const backend = isBackendLike(opts.backend) ? opts.backend : null;
+    if (!element && !explicitCanvas && !(backend && opts.upload === true)) return null;
     const uploadOpts = {};
     if (opts.backend !== undefined) uploadOpts.backend = opts.backend;
     for (const key of ['frameId', 'version', 'dirty', 'key']) {
@@ -1617,7 +1657,39 @@ export function createCanvasTexturePresenter(options = {}) {
     }
     if (element) return { target: element, opts: uploadOpts };
     if (explicitCanvas) return { target: explicitCanvas, opts: uploadOpts };
-    return { target: opts.backend, opts: uploadOpts };
+    return { target: backend, opts: uploadOpts };
+  }
+
+  function findUploadedEntryForBacking(opts) {
+    const element = explicitBackingElement(opts);
+    if (element) {
+      const byElement = lookupEntryByElement(element);
+      if (byElement && !byElement.disposed) return byElement;
+    }
+    const explicitCanvas = explicitBackingCanvas(opts);
+    if (explicitCanvas) {
+      const canvas = explicitCanvas.__raw || explicitCanvas;
+      const byCanvas = lookupEntryByCanvas(canvas) || lookupEntryByCanvas(explicitCanvas);
+      if (byCanvas && !byCanvas.disposed) return byCanvas;
+    }
+    return null;
+  }
+
+  function canReuseReadyBackingEntry(opts, backing) {
+    if (opts.upload === true) return false;
+    if (hasOwn(opts, 'frameId') || hasOwn(opts, 'version') || hasOwn(opts, 'dirty')) return false;
+    const existing = findUploadedEntryForBacking(opts);
+    if (!existing || !existing.ready || existing.disposed) return false;
+    if (existing.forceNextUpload) return false;
+    if (existing.dirtyMode !== 'always') return false;
+    const raw = backing && backing.target ? (backing.target.__raw || backing.target) : null;
+    if (!raw) return false;
+    const width = Number(raw.width);
+    const height = Number(raw.height);
+    if (!Number.isFinite(width) || !Number.isFinite(height)) return false;
+    if (Math.floor(width) !== existing.width || Math.floor(height) !== existing.height) return false;
+    if (typeof raw.__drawVersion === 'function' || typeof raw.drawVersion === 'number') return false;
+    return true;
   }
 
   function runBuiltInDraw(optionsOrCtx = {}) {
@@ -1631,21 +1703,51 @@ export function createCanvasTexturePresenter(options = {}) {
       throw err;
     }
 
-    const explicitTexture = opts.textureHandle || opts.glTexture || (opts.builtIn === true ? opts.handle : null) || null;
+    const explicitTexture = opts.textureHandle || opts.glTexture || null;
+    let resolvedEntry = null;
+    let resolvedHandle = null;
     if (!explicitTexture && opts.upload !== false) {
       const backing = resolveBuiltInBackingForUpload(opts);
       if (backing) {
-        runUpload(backing.target, backing.opts, false);
+        if (canReuseReadyBackingEntry(opts, backing)) {
+          const existing = findUploadedEntryForBacking(opts);
+          if (existing) {
+            resolvedEntry = existing;
+            resolvedHandle = getHandleForEntry(existing, true);
+          }
+        } else {
+          const uploadResult = runUpload(backing.target, backing.opts, false);
+          if (uploadResult && uploadResult.entryId !== undefined && uploadResult.entryId !== null) {
+            const uploaded = findEntryById(uploadResult.entryId);
+            if (uploaded && !uploaded.disposed) {
+              resolvedEntry = uploaded;
+              resolvedHandle = uploadResult.handle || getHandleForEntry(uploaded, true);
+            }
+          }
+          if (!resolvedHandle && uploadResult && uploadResult.handle) {
+            resolvedHandle = uploadResult.handle;
+          }
+        }
+      }
+    }
+    if (!explicitTexture && !resolvedHandle && !resolvedEntry) {
+      const existingEntry = findUploadedEntryForBacking(opts);
+      if (existingEntry && existingEntry.ready) {
+        const existingHandle = getHandleForEntry(existingEntry, true);
+        if (existingHandle) {
+          resolvedEntry = existingEntry;
+          resolvedHandle = existingHandle;
+        }
       }
     }
 
-    const info = getTextureInfo();
-    const handle = explicitTexture || (info.ready ? info.handle : null);
+    const info = resolvedEntry ? buildTextureInfoForEntry(resolvedEntry) : getTextureInfo();
+    const handle = explicitTexture || resolvedHandle || (info.ready ? info.handle : null);
     if (!handle) {
       const err = createCanvasHostError(
         Error,
         CODES.TEXTURE_NOT_READY,
-        'createCanvasTexturePresenter.draw: texture is not ready; call upload() with a non-empty backing first (or pass canvasEl/source/backend to built-in draw to auto-upload)',
+        'createCanvasTexturePresenter.draw: texture is not ready; call upload() with a non-empty backing first (or pass canvasEl/source to built-in draw to auto-upload, or backend with upload:true)',
         { ready: false },
       );
       recordError(err);
@@ -1748,8 +1850,10 @@ export function createCanvasTexturePresenter(options = {}) {
   }
 
   function looksLikePresentContext(opts) {
-    return hasOwn(opts, 'presenter') || hasOwn(opts, 'gl') || hasOwn(opts, 'viewport') || hasOwn(opts, 'builtIn')
-      || hasOwn(opts, 'canvasEl') || hasOwn(opts, 'source') || hasOwn(opts, 'textureHandle');
+    for (const key of PRESENT_CONTEXT_KEYS) {
+      if (hasOwn(opts, key)) return true;
+    }
+    return false;
   }
 
   function draw(optionsOrTarget) {
@@ -1785,10 +1889,14 @@ export function createCanvasTexturePresenter(options = {}) {
       if (typeof opts.drawFn === 'function') {
         const drawOpts = {
           ...opts,
-          drawBuiltIn: (overrides) => runBuiltInDraw({
-            ...(overrides && typeof overrides === 'object' ? overrides : {}),
-            rect: overrides && overrides.rect !== undefined ? overrides.rect : opts.rect,
-          }),
+          drawBuiltIn: (overrides) => {
+            const ov = overrides && typeof overrides === 'object' ? overrides : {};
+            const merged = { ...ov };
+            for (const key of ['rect', 'uvRect', 'viewport', 'opacity']) {
+              if (merged[key] === undefined && opts[key] !== undefined) merged[key] = opts[key];
+            }
+            return runBuiltInDraw(merged);
+          },
         };
         return opts.drawFn(handle, info, drawOpts);
       }
@@ -1956,9 +2064,15 @@ export function createCanvasTexturePresenter(options = {}) {
     buildQuadInstance,
     getQuadInstance: buildQuadInstance,
     draw,
-    drawBuiltIn: draw,
-    drawQuad: draw,
-    present: draw,
+    drawBuiltIn(optionsOrCtx) {
+      return runBuiltInDraw(optionsOrCtx);
+    },
+    drawQuad(optionsOrCtx) {
+      return runBuiltInDraw(optionsOrCtx);
+    },
+    present(optionsOrCtx) {
+      return runBuiltInDraw(optionsOrCtx);
+    },
     markDirty,
     getStats,
     getErrors: () => errors.slice(),
