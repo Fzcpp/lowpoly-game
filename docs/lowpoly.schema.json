@@ -75,9 +75,13 @@
       "type": "string",
       "pattern": "^[^/].*$"
     },
+    "audit": {
+      "type": "boolean",
+      "description": "为 true 时总站构建生成 audit 适配版（site/audit/<id>/，own-rust 布局内核 + WebGL2 mountIR），并在 games.json 写入 auditUrl；原版与 Audit 二选一，播放器工具栏的 Audit 按钮据此切换。"
+    },
     "typora": {
       "type": "boolean",
-      "description": "为 true 时总站构建会额外生成 typora 适配版（site/typora/<id>/，Rust 布局内核 + WebGL2）；播放器工具栏的 Typora 按钮优先用它。"
+      "description": "已废弃兼容别名：构建期作为 audit opt-in 兼容读取，不再生成 typora 适配版。"
     },
     "build": {
       "oneOf": [
