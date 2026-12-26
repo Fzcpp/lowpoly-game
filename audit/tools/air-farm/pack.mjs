@@ -46,16 +46,16 @@ export function remoteJobDir(id) {
 }
 
 export function assertSafeRelPath(rel) {
-  if (typeof rel !== 'string' || !rel || rel.includes('\0') || rel.includes('\\') || rel.startsWith('/')) {
+  if (typeof rel !== 'string' || !rel || !/^[A-Za-z0-9._/-]+$/.test(rel) || rel.includes('\\') || rel.startsWith('/')) {
     throw new Error(`unsafe relative path: ${JSON.stringify(rel)}`);
   }
   if (/^[A-Za-z]:/.test(rel)) {
-    throw new Error(`unsafe drive-letter relative path: ${JSON.stringify(rel)}`);
+    throw new Error(`unsafe relative path (drive letter): ${JSON.stringify(rel)}`);
   }
   const segments = rel.split('/');
   for (const seg of segments) {
     if (!seg || seg === '.' || seg === '..' || seg.startsWith('-')) {
-      throw new Error(`unsafe path segment in ${JSON.stringify(rel)}`);
+      throw new Error(`unsafe relative path segment in ${JSON.stringify(rel)}`);
     }
   }
   return rel;

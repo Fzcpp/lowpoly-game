@@ -233,14 +233,14 @@ export function buildShardRunScript({ dirs, shardFiles, timeoutMs, nodeBin }) {
   const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000));
   const lines = [
     'set -u',
+    `printf 'AIR_FARM_NODE_VERSION=%s\\n' "$(${node} --version 2>/dev/null || echo unknown)"`,
     'run_one() {',
     '  job_dir="$1"',
     '  shard_tag="$2"',
     '  shift 2',
     '  (',
     '    cd "$job_dir" || { echo 125 > "$job_dir/exit-$shard_tag.code"; exit 125; }',
-    `    printf '=== AIR_FARM_NODE ' > "shard$shard_tag.nodever"; ${node} --version >> "shard$shard_tag.nodever" 2>/dev/null || true`,
-    `    timeout -k 10 ${timeoutSec} ${node} --test --test-concurrency=1 --test-reporter=tap "$@" > "shard$shard_tag.tap" 2>&1`,
+    `    timeout -k 10 ${timeoutSec} ${node} --test --test-concurrency=1 --test-reporter=tap "$@" > "$job_dir/shard$shard_tag.tap" 2>&1`,
     '    rc=$?',
     '    echo "$rc" > "exit-$shard_tag.code"',
     '  )',
@@ -254,6 +254,8 @@ export function buildShardRunScript({ dirs, shardFiles, timeoutMs, nodeBin }) {
     lines.push('pids="$pids $!"');
   });
   lines.push('for p in $pids; do wait "$p" || true; done');
+  lines.push(`printf '=== AIR_FARM_JOB_BASE ===\\n'`);
+  lines.push(`printf '%s\\n' ${shellQuote(REMOTE_ROOT)}`);
   dirs.forEach((dir, i) => {
     lines.push(`printf '=== AIR_FARM_SHARD ${i} TAP_BEGIN ===\\n'`);
     lines.push(`cat -- ${shellQuote(`${dir}/shard${i}.tap`)} 2>/dev/null || true`);
@@ -343,11 +345,13 @@ export async function runNodeTests(options = {}, deps = {}) {
     }
 
     const script = buildShardRunScript({ dirs, shardFiles, timeoutMs, nodeBin });
-    const execTimeoutMs = (timeoutMs + 30000) * Math.max(1, Math.min(shardsCount, filtered.length || 1)) + 60000;
+    const execTimeoutMs = timeoutMs + 90000;
     const runRes = runner.runRemoteScript(script, { timeoutMs: execTimeoutMs });
 
-    const verMatch = /=== AIR_FARM_NODE (.+) ===/.exec(runRes.stdout || '');
-    if (verMatch) remoteNodeVersion = verMatch[1].trim();
+    const verMatch = /AIR_FARM_NODE_VERSION=([^\r\n]+)/.exec(runRes.stdout || '');
+    if (verMatch && verMatch[1].trim() && verMatch[1].trim() !== 'unknown') {
+      remoteNodeVersion = verMatch[1].trim();
+    }
     const blocks = parseShardBlocks(runRes.stdout || '', shardsCount);
 
     const totals = { tests: 0, pass: 0, fail: 0, skipped: 0 };

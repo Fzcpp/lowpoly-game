@@ -88,8 +88,9 @@ export function createSshRunner(options = {}) {
       return { uploaded: 0, bytes: 0 };
     }
 
-    const tarRes = spawnSyncImpl('tar', ['-cf', '-', ...rels], {
+    const tarRes = spawnSyncImpl('tar', ['-cf', '-', '-T', '-'], {
       cwd: path.resolve(localDir),
+      input: `${rels.join('\n')}\n`,
       maxBuffer: 128 * 1024 * 1024,
       windowsHide: true,
     });
