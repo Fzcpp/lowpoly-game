@@ -1346,7 +1346,11 @@ function buildRenderedText(doc, webglSegs, domSegs, modals) {
     if (r[2] >= 2 && r[3] >= 2) webglEntries.push({ text: s.text, rect: r, source: 'webgl', priority: 1, seg: s });
   }
   for (const s of domSegs) {
-    const r = (s.rawRect || s.rect).slice();
+    const rawR = (s.rawRect || s.rect).slice();
+    const fp = Number.isFinite(s.fontPx) ? s.fontPx : rawR[3];
+    const tightH = Math.max(8, Math.min(rawR[3], fp * 1.1));
+    const cy = rawR[1] + rawR[3] / 2;
+    const r = [rawR[0], cy - tightH / 2, rawR[2], tightH];
     if (r[2] >= 2 && r[3] >= 2) nativeKeptEntries.push({ text: s.text, rect: r, source: 'dom', priority: 3, seg: s, nativeKept: true });
   }
   const accepted = nativeKeptEntries.slice();
