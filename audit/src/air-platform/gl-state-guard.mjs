@@ -11,9 +11,17 @@
  * - depthMask(false)
  * - bindFramebuffer(FRAMEBUFFER, null)
  *
- * 可选快照：默认对 SNAPSHOT_PARAMS 逐个 getParameter 保存，afterUiPass 时恢复
- * （FRAMEBUFFER_BINDING→bindFramebuffer，VIEWPORT→viewport，COLOR_WRITEMASK→colorMask，
- *  DEPTH_WRITEMASK→depthMask，其余→setParameter）。传 `snapshotKeys: []` / `false` 可关闭快照。
+ * 可选快照：默认对 SNAPSHOT_PARAMS 逐个 getParameter 保存，afterUiPass 时只调用真实 WebGL2 API 恢复：
+ * - 布尔开关（BLEND、CULL_FACE、DEPTH_TEST、STENCIL_TEST、SCISSOR_TEST、RASTERIZER_DISCARD 等）→
+ *   `value ? gl.enable(param) : gl.disable(param)`
+ * - BLEND_SRC_RGB / BLEND_DST_RGB / BLEND_SRC_ALPHA / BLEND_DST_ALPHA → 合并为一次 `gl.blendFuncSeparate`；
+ *   只快照其中任意一个因子时会自动补采同组 4 个因子，保证可完整恢复
+ * - FRAMEBUFFER_BINDING→bindFramebuffer、VIEWPORT→viewport、COLOR_WRITEMASK→colorMask、
+ *   DEPTH_WRITEMASK→depthMask
+ * 恢复逐项 try/catch：单项失败不阻断其余参数恢复，全部尝试后若仍有失败再抛出聚合错误
+ * （name='GlStateRestoreError'、code='GL_STATE_RESTORE_ERRORS'、errors=[{name,param,error}]），
+ * `stats.restoreErrors` 按失败项累计。WebGL2RenderingContext 没有 setParameter，本模块不依赖任何非标准接口。
+ * 传 `snapshotKeys: []` / `false` 可关闭快照。
  */
 
 export const SNAPSHOT_PARAMS = Object.freeze([
@@ -49,11 +57,38 @@ const GL_CONSTANT_VALUES = Object.freeze({
   BLEND_SRC_ALPHA: 0x80CB,
   BLEND_DST_ALPHA: 0x80CA,
   FRAMEBUFFER_BINDING: 0x8CA6,
+  DITHER: 0x0BD0,
+  POLYGON_OFFSET_FILL: 0x8037,
+  SAMPLE_ALPHA_TO_COVERAGE: 0x809E,
+  SAMPLE_COVERAGE: 0x80A0,
+  RASTERIZER_DISCARD: 0x8C89,
 });
 
 const PARAM_NAME_BY_VALUE = new Map(
   Object.entries(GL_CONSTANT_VALUES).map(([name, value]) => [value, name]),
 );
+
+const BOOLEAN_CAPABILITIES = new Set([
+  'BLEND',
+  'CULL_FACE',
+  'DEPTH_TEST',
+  'STENCIL_TEST',
+  'SCISSOR_TEST',
+  'DITHER',
+  'POLYGON_OFFSET_FILL',
+  'SAMPLE_ALPHA_TO_COVERAGE',
+  'SAMPLE_COVERAGE',
+  'RASTERIZER_DISCARD',
+]);
+
+const BLEND_FACTOR_NAMES = Object.freeze([
+  'BLEND_SRC_RGB',
+  'BLEND_DST_RGB',
+  'BLEND_SRC_ALPHA',
+  'BLEND_DST_ALPHA',
+]);
+
+const BLEND_FACTOR_SET = new Set(BLEND_FACTOR_NAMES);
 
 function glConst(gl, name) {
   const onGl = gl ? gl[name] : undefined;
@@ -136,10 +171,26 @@ export function createGlStateGuard(options = {}) {
 
   function captureSnapshot() {
     if (!snapshotEntries) return [];
-    const saved = [];
+    const resolvedList = [];
+    const seen = new Set();
+    let needsBlendGroup = false;
     for (const entry of snapshotEntries) {
       const resolved = paramFor(entry);
-      if (!resolved) continue;
+      if (!resolved || seen.has(resolved.param)) continue;
+      seen.add(resolved.param);
+      resolvedList.push(resolved);
+      if (BLEND_FACTOR_SET.has(resolved.name)) needsBlendGroup = true;
+    }
+    if (needsBlendGroup) {
+      for (const name of BLEND_FACTOR_NAMES) {
+        const resolved = paramFor(name);
+        if (!resolved || seen.has(resolved.param)) continue;
+        seen.add(resolved.param);
+        resolvedList.push(resolved);
+      }
+    }
+    const saved = [];
+    for (const resolved of resolvedList) {
       if (typeof gl.getParameter !== 'function') {
         stats.snapshotErrors += 1;
         continue;
@@ -155,8 +206,13 @@ export function createGlStateGuard(options = {}) {
     return saved;
   }
 
-  function restoreOne(entry) {
+  function restoreEntry(entry) {
     const { name, param, value } = entry;
+    if (BOOLEAN_CAPABILITIES.has(name)) {
+      if (value) gl.enable(param);
+      else gl.disable(param);
+      return;
+    }
     switch (name) {
       case 'FRAMEBUFFER_BINDING':
         gl.bindFramebuffer(glConst(gl, 'FRAMEBUFFER'), value);
@@ -166,31 +222,72 @@ export function createGlStateGuard(options = {}) {
           gl.viewport(value[0], value[1], value[2], value[3]);
           return;
         }
-        break;
+        throw new Error('GL state guard cannot restore VIEWPORT: invalid snapshot value');
       case 'COLOR_WRITEMASK':
         if (value && typeof value.length === 'number' && value.length >= 4) {
           gl.colorMask(!!value[0], !!value[1], !!value[2], !!value[3]);
           return;
         }
-        break;
+        throw new Error('GL state guard cannot restore COLOR_WRITEMASK: invalid snapshot value');
       case 'DEPTH_WRITEMASK':
         gl.depthMask(!!value);
         return;
       default:
-        break;
+        throw new Error(`GL state guard cannot restore parameter ${name}: unsupported WebGL2 parameter`);
     }
-    if (typeof gl.setParameter === 'function') {
-      gl.setParameter(param, value);
-      return;
+  }
+
+  function restoreBlendFactors(blendSaved) {
+    const values = BLEND_FACTOR_NAMES.map((name) => blendSaved.get(name));
+    const missingIndex = values.indexOf(undefined);
+    if (missingIndex >= 0) {
+      throw new Error(
+        `GL state guard cannot restore blend factor ${BLEND_FACTOR_NAMES[missingIndex]}: snapshot value missing`,
+      );
     }
-    throw new Error(`GL state guard cannot restore parameter ${name}: setParameter unavailable`);
+    if (typeof gl.blendFuncSeparate !== 'function') {
+      throw new TypeError('GL state guard cannot restore blend factors: blendFuncSeparate unavailable');
+    }
+    gl.blendFuncSeparate(values[0], values[1], values[2], values[3]);
   }
 
   function restoreSnapshot(saved) {
-    for (let i = saved.length - 1; i >= 0; i -= 1) {
-      restoreOne(saved[i]);
-    }
     stats.snapshotRestores += 1;
+    const errors = [];
+    const blendSaved = new Map();
+    for (const entry of saved) {
+      if (BLEND_FACTOR_SET.has(entry.name)) blendSaved.set(entry.name, entry.value);
+    }
+    let blendRestored = false;
+    for (let i = saved.length - 1; i >= 0; i -= 1) {
+      const entry = saved[i];
+      if (BLEND_FACTOR_SET.has(entry.name)) {
+        if (blendRestored) continue;
+        blendRestored = true;
+        try {
+          restoreBlendFactors(blendSaved);
+        } catch (error) {
+          errors.push({ name: 'BLEND_FACTORS', param: null, error });
+        }
+        continue;
+      }
+      try {
+        restoreEntry(entry);
+      } catch (error) {
+        errors.push({ name: entry.name, param: entry.param, error });
+      }
+    }
+    if (errors.length > 0) {
+      stats.restoreErrors += errors.length;
+      const names = errors.map((entry) => entry.name).join(', ');
+      const aggregate = new Error(
+        `GL state guard failed to restore ${errors.length} parameter(s): ${names}`,
+      );
+      aggregate.name = 'GlStateRestoreError';
+      aggregate.code = 'GL_STATE_RESTORE_ERRORS';
+      aggregate.errors = errors;
+      throw aggregate;
+    }
   }
 
   function applyUiState() {
@@ -261,16 +358,11 @@ export function createGlStateGuard(options = {}) {
       try {
         afterUiPass(saved);
       } catch (restoreErr) {
-        stats.restoreErrors += 1;
+        // 业务异常优先抛出；失败项已由 restoreSnapshot 逐项记入 stats.restoreErrors，其余参数已恢复
       }
       throw callbackError;
     }
-    try {
-      afterUiPass(saved);
-    } catch (restoreErr) {
-      stats.restoreErrors += 1;
-      throw restoreErr;
-    }
+    afterUiPass(saved);
     return result;
   }
 

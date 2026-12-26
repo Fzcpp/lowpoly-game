@@ -37,6 +37,7 @@ export const MOCK_GL_CONSTANTS = Object.freeze({
   BLEND: 0x0be2,
   ONE: 1,
   ONE_MINUS_SRC_ALPHA: 0x0303,
+  SRC_ALPHA: 0x0302,
   FRAMEBUFFER: 0x8d40,
   VIEWPORT: 0x0ba2,
   SCISSOR_TEST: 0x0c11,
@@ -47,6 +48,11 @@ export const MOCK_GL_CONSTANTS = Object.freeze({
   BLEND_SRC_ALPHA: 0x80cb,
   BLEND_DST_ALPHA: 0x80ca,
   FRAMEBUFFER_BINDING: 0x8ca6,
+  DITHER: 0x0bd0,
+  POLYGON_OFFSET_FILL: 0x8037,
+  SAMPLE_ALPHA_TO_COVERAGE: 0x809e,
+  SAMPLE_COVERAGE: 0x80a0,
+  RASTERIZER_DISCARD: 0x8c89,
 });
 
 export function createMockGl(options = {}) {
@@ -74,22 +80,42 @@ export function createMockGl(options = {}) {
     canvas: { width: options.canvasWidth ?? 640, height: options.canvasHeight ?? 360 },
     calls,
     state,
-    viewport(...args) { calls.push(['viewport', ...args]); state.set(MOCK_GL_CONSTANTS.VIEWPORT, args); },
-    disable(cap) { calls.push(['disable', cap]); },
-    enable(cap) { calls.push(['enable', cap]); },
-    blendFuncSeparate(...args) { calls.push(['blendFuncSeparate', ...args]); },
-    colorMask(...args) { calls.push(['colorMask', ...args]); },
-    depthMask(v) { calls.push(['depthMask', v]); },
-    bindFramebuffer(target, fb) { calls.push(['bindFramebuffer', target, fb]); state.set(MOCK_GL_CONSTANTS.FRAMEBUFFER_BINDING, fb); },
+    viewport(...args) {
+      calls.push(['viewport', ...args]);
+      state.set(MOCK_GL_CONSTANTS.VIEWPORT, args.slice(0, 4));
+    },
+    enable(cap) {
+      calls.push(['enable', cap]);
+      state.set(cap, true);
+    },
+    disable(cap) {
+      calls.push(['disable', cap]);
+      state.set(cap, false);
+    },
+    blendFuncSeparate(...args) {
+      calls.push(['blendFuncSeparate', ...args]);
+      state.set(MOCK_GL_CONSTANTS.BLEND_SRC_RGB, args[0]);
+      state.set(MOCK_GL_CONSTANTS.BLEND_DST_RGB, args[1]);
+      state.set(MOCK_GL_CONSTANTS.BLEND_SRC_ALPHA, args[2]);
+      state.set(MOCK_GL_CONSTANTS.BLEND_DST_ALPHA, args[3]);
+    },
+    colorMask(...args) {
+      calls.push(['colorMask', ...args]);
+      state.set(MOCK_GL_CONSTANTS.COLOR_WRITEMASK, args.slice(0, 4).map(Boolean));
+    },
+    depthMask(v) {
+      calls.push(['depthMask', v]);
+      state.set(MOCK_GL_CONSTANTS.DEPTH_WRITEMASK, !!v);
+    },
+    bindFramebuffer(target, fb) {
+      calls.push(['bindFramebuffer', target, fb]);
+      state.set(MOCK_GL_CONSTANTS.FRAMEBUFFER_BINDING, fb);
+    },
     getParameter(p) {
       calls.push(['getParameter', p]);
       const v = state.get(p);
       if (Array.isArray(v)) return v.slice();
       return v;
-    },
-    setParameter(p, v) {
-      calls.push(['setParameter', p, v]);
-      state.set(p, v);
     },
   };
   return gl;
