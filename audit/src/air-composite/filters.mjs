@@ -283,7 +283,11 @@ function normalizeFilterOffset(source) {
   if (raw === undefined || raw === null) return [0, 0, 0];
   if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
     if (raw.length < 3) throw new RangeError('buildFilterMatrix: offset must have 3 elements');
-    return [Number(raw[0]) || 0, Number(raw[1]) || 0, Number(raw[2]) || 0];
+    return raw.slice(0, 3).map((entry, index) => {
+      const n = Number(entry);
+      if (!Number.isFinite(n)) throw new RangeError(`buildFilterMatrix: offset[${index}] must be finite`);
+      return n;
+    });
   }
   throw new TypeError('buildFilterMatrix: offset must be a 3-element array');
 }

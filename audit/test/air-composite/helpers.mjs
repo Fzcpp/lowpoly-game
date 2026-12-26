@@ -100,13 +100,18 @@ const UNIFORM_SAMPLER_TYPES = new Set(['sampler2D', 'sampler2DArray', 'sampler3D
 const UNIFORM_ARRAY_RE = /uniform\s+(?:highp\s+|mediump\s+|lowp\s+)?(\w+)\s+(\w+)\s*(?:\[\s*(\d+)\s*\])?\s*;/g;
 
 function parseUniforms(source) {
-  const out = [];
+  const code = String(source).replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
+  const declarations = [];
   let m;
   UNIFORM_ARRAY_RE.lastIndex = 0;
-  while ((m = UNIFORM_ARRAY_RE.exec(source)) !== null) {
-    out.push({ type: m[1], name: m[2], size: m[3] !== undefined ? Number(m[3]) : 1 });
+  while ((m = UNIFORM_ARRAY_RE.exec(code)) !== null) {
+    declarations.push({ type: m[1], name: m[2], size: m[3] !== undefined ? Number(m[3]) : 1 });
   }
-  return out;
+  // Real WebGL drivers optimize uniforms that are never referenced in shader code away, so
+  // getUniformLocation returns null for them. Mirror that: only uniforms referenced outside
+  // their declaration are active.
+  const body = code.replace(UNIFORM_ARRAY_RE, ' ');
+  return declarations.filter((u) => new RegExp(`\\b${u.name}\\b`).test(body));
 }
 
 function texStorageFor(owner) {
@@ -689,6 +694,7 @@ export function createMockGL(options = {}) {
         scissorTest: state.enabled.has(gl.SCISSOR_TEST),
         stencilTest: state.enabled.has(gl.STENCIL_TEST),
         depthTest: state.enabled.has(gl.DEPTH_TEST),
+        cullFaceEnabled: state.enabled.has(gl.CULL_FACE),
       });
     },
     copyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height) {

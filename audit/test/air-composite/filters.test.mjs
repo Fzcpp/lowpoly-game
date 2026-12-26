@@ -421,3 +421,25 @@ test('filters: invalid filterMatrixFor/applyFilterMatrix arguments throw; out-of
   const inv = filterMatrixFor('invert', -0.5);
   assert.equal(inv.offset[0], 0);
 });
+
+test('filters: buildFilterMatrix rejects non-finite offset/alpha entries instead of silently zeroing them', () => {
+  const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  assert.throws(() => buildFilterMatrix({ matrix: identity, offset: ['x', 0, 0] }), RangeError);
+  assert.throws(() => buildFilterMatrix({ matrix: identity, offset: [0, undefined, 0] }), RangeError);
+  assert.throws(() => buildFilterMatrix({ matrix: identity, offsets: [0, 0, 'one'] }), RangeError);
+  const numericStrings = buildFilterMatrix({ matrix: identity, offsets: ['0', '0', '1'] });
+  assert.deepEqual(numericStrings.steps[0].offset, [0, 0, 1]);
+  assert.throws(() => buildFilterMatrix({ matrix: identity, offset: [0, Number.NaN, 0] }), RangeError);
+  assert.throws(() => buildFilterMatrix({ matrix: identity, offset: [0, Number.POSITIVE_INFINITY, 0] }), RangeError);
+  assert.throws(() => buildFilterMatrix({ matrix: identity, alpha: 'opaque' }), RangeError);
+  const arrayMeta = identity.slice();
+  arrayMeta.offset = ['bad', 0, 0];
+  assert.throws(() => buildFilterMatrix(arrayMeta), RangeError);
+
+  const valid = buildFilterMatrix({ matrix: identity, offset: ['0.25', 0.5, -1], alpha: '0.5' });
+  assert.deepEqual(valid.steps[0].offset, [0.25, 0.5, -1]);
+  assert.deepEqual(valid.composed.offset, [0.25, 0.5, -1]);
+  approxEqual(valid.alpha, 0.5);
+  assert.throws(() => buildFilterMatrix({ matrix: identity, offset: [0, 0] }), RangeError);
+  assert.throws(() => buildFilterMatrix({ matrix: identity, offset: 'bad' }), TypeError);
+});

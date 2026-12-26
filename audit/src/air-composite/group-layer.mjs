@@ -16,6 +16,7 @@ const GL_FALLBACK = Object.freeze({
   BLEND: 0x0be2,
   STENCIL_TEST: 0x0b90,
   DEPTH_TEST: 0x0b71,
+  CULL_FACE: 0x0b44,
   SCISSOR_TEST: 0x0c11,
   SRC_ALPHA: 0x0302,
   ONE_MINUS_SRC_ALPHA: 0x0303,
@@ -221,7 +222,7 @@ function compositeBlendFactors(gl, mode) {
 }
 
 export const groupLayerShaderSources = Object.freeze({
-  vertex: shaderSources.quadVertex,
+  vertex: shaderSources.groupLayerVertex,
   fragment: shaderSources.groupLayerFragment,
 });
 
@@ -254,7 +255,7 @@ function snapshotState(gl) {
     : null;
   const caps = {};
   const canQueryCaps = typeof gl.isEnabled === 'function';
-  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST', 'CULL_FACE']) {
     caps[key] = canQueryCaps ? Boolean(callIf(gl, 'isEnabled', enumOf(gl, key))) : undefined;
   }
   const blend = [
@@ -300,7 +301,7 @@ function restoreState(gl, saved) {
       gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
     }
   }
-  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST', 'CULL_FACE']) {
     if (saved.caps[key] === undefined) continue;
     if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
     else callIf(gl, 'disable', enumOf(gl, key));
@@ -442,6 +443,8 @@ export function createLayerCompositor(options = {}) {
 
   // Axis-aligned bounding box of `rect` after applying the 2D affine `matrix`
   // ([a, b, c, d, tx, ty]: x' = a*x + c*y + tx, y' = b*x + d*y + ty). Identity returns rect verbatim.
+  // Informational only (`placementRect` metadata); the draw itself uses layerQuadMatrix in the
+  // vertex stage, which preserves rotation, mirroring and skew.
   function transformRectBounds(rect, matrix) {
     if (matrix[0] === 1 && matrix[1] === 0 && matrix[2] === 0 && matrix[3] === 1 && matrix[4] === 0 && matrix[5] === 0) {
       return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
@@ -463,21 +466,40 @@ export function createLayerCompositor(options = {}) {
     return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
   }
 
+  // Column-major 3x3 affine mapping layer-local pixel coordinates to parent-target page
+  // coordinates. Layer-local pixels have origin at the rect top-left with y down
+  // (0..rect.width, 0..rect.height), matching the attributeless quad in GROUP_LAYER_VERTEX:
+  //   parentPage = localMatrix * (rect.x + localX, rect.y + localY)
+  // => [a, b, 0, c, d, 0, a*rect.x + c*rect.y + tx, b*rect.x + d*rect.y + ty, 1].
+  function layerQuadMatrix(rect, matrix) {
+    const [a, b, c, d, tx, ty] = matrix;
+    return [
+      a, b, 0,
+      c, d, 0,
+      a * rect.x + c * rect.y + tx,
+      b * rect.x + d * rect.y + ty,
+      1,
+    ];
+  }
+
   function drawCompositeQuad(entry) {
     const rect = entry.rect;
     const uvRect = [0, 0, rect.width / entry.fboHandle.width, rect.height / entry.fboHandle.height];
-    // Composite placement honors opts.matrix: each group's layer is rasterized in page
-    // coordinates, then this composite applies the group's own local matrix (parent matrices are
-    // applied by the ancestors' composites, matching world = parent * local). Translate/scale
-    // transform the rect; the direct GL viewport uses the transformed rect AABB in the parent's
-    // window space and u_matrix carries the same affine transform for custom shaders.
+    // Composite contract (vertex-stage affine transform, arbitrary 2D affine matrices):
+    // - Each group's layer is rasterized in page coordinates inside `rect` (layer FBO).
+    // - The composite draws a unit quad whose layer-local pixels (top-left origin, y down) are
+    //   transformed by the group's own localMatrix (via `u_matrix`, column-major 3x3) into
+    //   parent-target page coordinates. Ancestors apply their own localMatrix once when they
+    //   composite, matching world = parent * local; nested transforms never accumulate twice.
+    // - The GL viewport is fixed to the parent target viewport (`entry.parentViewport`), and
+    //   the vertex shader projects parent page coordinates through `u_viewport` (same
+    //   page->window mapping the parent target uses to capture content). Rotation, mirroring,
+    //   skew, translate and scale all work through this single vertex transform for both the
+    //   default groupLayer program and caller-supplied custom programs.
     const placement = transformRectBounds(rect, entry.localMatrix);
-    const drawViewport = [
-      placement.x + entry.parentOffX,
-      entry.parentOffY - (placement.y + placement.height),
-      placement.width,
-      placement.height,
-    ];
+    const drawViewport = entry.parentViewport.slice();
+    const quadMatrix = layerQuadMatrix(rect, entry.localMatrix);
+    const layerSize = [rect.width, rect.height];
     const params = {
       groupId: entry.groupId,
       texture: entry.fboHandle.texture,
@@ -491,18 +513,22 @@ export function createLayerCompositor(options = {}) {
       alpha: entry.opacity,
       matrix: entry.matrix.slice(),
       localMatrix: entry.localMatrix.slice(),
+      quadMatrix: quadMatrix.slice(),
+      matrix3: quadMatrix.slice(),
+      layerSize: layerSize.slice(),
+      frameSize: entry.frameSize.slice(),
       blendMode: entry.blendMode,
       cssBlendMode: entry.cssBlendMode,
       premultiplied: entry.premultiplied,
       rect: [rect.x, rect.y, rect.width, rect.height],
       placementRect: [placement.x, placement.y, placement.width, placement.height],
-      viewport: entry.parentViewport.slice(),
+      viewport: drawViewport.slice(),
       drawViewport,
       layerViewport: entry.layerViewport.slice(),
       filter: entry.filter || null,
       radii: entry.radii || [0, 0, 0, 0],
       targetFramebuffer: entry.parentFramebuffer,
-      targetViewport: entry.parentViewport.slice(),
+      targetViewport: drawViewport.slice(),
     };
     entry.compositeParams = params;
 
@@ -528,6 +554,7 @@ export function createLayerCompositor(options = {}) {
     callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
+    callIf(gl, 'disable', enumOf(gl, 'CULL_FACE'));
     if (entry.blendMode === 'none') {
       callIf(gl, 'disable', enumOf(gl, 'BLEND'));
     } else {
@@ -560,10 +587,15 @@ export function createLayerCompositor(options = {}) {
     }
     const matLoc = uniformLocation(program, 'u_matrix');
     if (matLoc !== null && matLoc !== undefined && typeof gl.uniformMatrix3fv === 'function') {
-      // Column-major 3x3 [a, b, 0, c, d, 0, tx, ty, 1] of the composite's local matrix (the same
-      // transform applied to the rect for the draw viewport; ancestors apply their own matrices).
-      const m = entry.localMatrix;
-      gl.uniformMatrix3fv(matLoc, false, new Float32Array([m[0], m[1], 0, m[2], m[3], 0, m[4], m[5], 1]));
+      gl.uniformMatrix3fv(matLoc, false, new Float32Array(quadMatrix));
+    }
+    const sizeLoc = uniformLocation(program, 'u_layerSize');
+    if (sizeLoc !== null && sizeLoc !== undefined && typeof gl.uniform2f === 'function') {
+      gl.uniform2f(sizeLoc, layerSize[0], layerSize[1]);
+    }
+    const vpLoc = uniformLocation(program, 'u_viewport');
+    if (vpLoc !== null && vpLoc !== undefined && typeof gl.uniform4f === 'function') {
+      gl.uniform4f(vpLoc, drawViewport[0], drawViewport[1], drawViewport[2], drawViewport[3]);
     }
 
     callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
@@ -597,8 +629,6 @@ export function createLayerCompositor(options = {}) {
     const parentFramebuffer = parentEntry
       ? parentEntry.fboHandle.framebuffer
       : (opts.parentFramebuffer !== undefined ? opts.parentFramebuffer : (currentFb === undefined ? null : currentFb));
-    const parentOffX = parentEntry ? parentEntry.coordOffX : baseViewport[0];
-    const parentOffY = parentEntry ? parentEntry.coordOffY : baseViewport[1] + frameH;
 
     const rect = computeTargetRect(opts.bounds, frameW, frameH);
     const premultiplied = opts.premultiplied !== undefined ? Boolean(opts.premultiplied) : true;
@@ -638,11 +668,10 @@ export function createLayerCompositor(options = {}) {
         localMatrix,
         bounds: opts.bounds !== undefined ? opts.bounds : null,
         rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+        frameSize: [frameW, frameH],
         layerViewport,
         coordOffX,
         coordOffY,
-        parentOffX,
-        parentOffY,
         fboHandle,
         framebuffer: fboHandle.framebuffer,
         texture: fboHandle.texture,

@@ -91,6 +91,76 @@ function installPixelCopy(env) {
   };
 }
 
+function gradientPixel(x, y) {
+  return [x & 255, y & 255, (x * 7 + y * 13 + 11) & 255, 255];
+}
+
+function makeGradientTarget(env, width, height) {
+  const target = makeTarget(env, width, height);
+  const data = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const p = gradientPixel(x, y);
+      const idx = (y * width + x) * 4;
+      data[idx] = p[0];
+      data[idx + 1] = p[1];
+      data[idx + 2] = p[2];
+      data[idx + 3] = p[3];
+    }
+  }
+  target.tex.pixels = { width, height, data };
+  return target;
+}
+
+// Pixel-level backend for the helpers mock: mirrors copy transfers and color-buffer clears into
+// backing RGBA arrays, so tests observe what GL would actually leave in a reused pool texture.
+function installPixelBackend(env) {
+  installPixelCopy(env);
+  const gl = env.gl;
+  const origClear = gl.clear;
+  gl.clear = function pixelClear(mask) {
+    origClear.call(this, mask);
+    if (!(Number(mask) & GL.COLOR_BUFFER_BIT)) return;
+    const fb = env.state.framebuffers.draw;
+    if (!fb) return;
+    const tex = fb.attachments.get(GL.COLOR_ATTACHMENT0);
+    if (!tex || !tex.pixels || !tex.pixels.data) return;
+    const { width, height, data } = tex.pixels;
+    const cc = env.state.clearColor;
+    const clampByte = (v) => Math.max(0, Math.min(255, Math.round(Number(v) * 255)));
+    const r = clampByte(cc[0]);
+    const g = clampByte(cc[1]);
+    const b = clampByte(cc[2]);
+    const a = clampByte(cc[3]);
+    const scissorOn = env.state.enabled.has(GL.SCISSOR_TEST);
+    const box = env.state.scissorBox;
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        if (scissorOn && (x < box[0] || y < box[1] || x >= box[0] + box[2] || y >= box[1] + box[3])) continue;
+        const idx = (y * width + x) * 4;
+        data[idx] = r;
+        data[idx + 1] = g;
+        data[idx + 2] = b;
+        data[idx + 3] = a;
+      }
+    }
+  };
+}
+
+function readPixel(texture, x, y) {
+  const px = texture.pixels;
+  const idx = (y * px.width + x) * 4;
+  return Array.from(px.data.slice(idx, idx + 4));
+}
+
+function sampleTextureUv(texture, uv) {
+  const px = texture.pixels;
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+  const tx = Math.min(px.width - 1, Math.max(0, Math.floor(clamp01(uv[0]) * px.width)));
+  const ty = Math.min(px.height - 1, Math.max(0, Math.floor(clamp01(uv[1]) * px.height)));
+  return { tx, ty, rgba: readPixel(texture, tx, ty) };
+}
+
 function evalCompositeSample(draw, pageX, pageY) {
   const uvRect = draw.uniforms.u_uvRect;
   const win = draw.uniforms.u_window;
@@ -252,6 +322,7 @@ test('blur: backdropFilterPassPlan computes half-res chain matching runBackdropP
 test('blur: shaderSources export GLSL ES 3.00 shaders; copy uses uvRect mixing and gaussian uses u_step, not u_step.yx', () => {
   const requiredKeys = [
     'quadVertex',
+    'groupLayerVertex',
     'copyFragment',
     'gaussianHorizontalFragment',
     'gaussianVerticalFragment',
@@ -270,7 +341,7 @@ test('blur: shaderSources export GLSL ES 3.00 shaders; copy uses uvRect mixing a
     const opens = (src.match(/\{/g) || []).length;
     const closes = (src.match(/\}/g) || []).length;
     assert.equal(opens, closes, `${key} braces balanced`);
-    if (key !== 'quadVertex') {
+    if (key !== 'quadVertex' && key !== 'groupLayerVertex') {
       assert.ok(src.includes('out vec4'), `${key} declares fragment output`);
       assert.ok(src.includes('texture('), `${key} samples texture`);
     }
@@ -589,6 +660,8 @@ test('blur: runBackdropPass preserves all touched GL state (texture units, caps,
   gl.enable(gl.DEPTH_TEST);
   gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   gl.blendEquationSeparate(gl.FUNC_SUBTRACT, gl.FUNC_SUBTRACT);
+  gl.clearColor(0.25, 0.5, 0.75, 1);
+  gl.scissor(300, 300, 100, 100);
 
   const pool = createFboPool({ gl, maxWidth: 1024, maxHeight: 1024 });
   const res = runBackdropPass({
@@ -604,6 +677,7 @@ test('blur: runBackdropPass preserves all touched GL state (texture units, caps,
   assert.equal(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), callerDraw, 'DRAW framebuffer restored');
   assert.equal(gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), callerRead, 'READ framebuffer restored');
   assert.deepEqual(env.state.viewport, [7, 8, 800, 600]);
+  assert.deepEqual(env.state.clearColor, [0.25, 0.5, 0.75, 1], 'caller clearColor restored after snapshot clear');
   assert.equal(gl.getParameter(gl.ACTIVE_TEXTURE), gl.TEXTURE5, 'active texture unit restored');
   assert.equal(env.state.texturesByUnit.get(gl.TEXTURE0), callerTex0, 'unit0 binding restored to caller texture, not a released pool texture');
   assert.equal(env.state.texturesByUnit.get(gl.TEXTURE5), callerTex5, 'caller active unit binding preserved');
@@ -792,6 +866,14 @@ test('blur: blitFramebuffer snapshot fallback disables SCISSOR_TEST so caller sc
   assert.equal(blit.scissorTest, false, 'snapshot blit must run with SCISSOR_TEST disabled');
   assert.deepEqual(blit.dst, [0, 0, 182, 112]);
   assert.equal(blit.writtenPixels, 182 * 112, 'all snapshot texels written despite caller scissor box');
+  const clear = env.state.clearHistory.find((c) => c.framebuffer === blit.drawFramebuffer);
+  assert.ok(clear, 'snapshot FBO is cleared before the blit copy');
+  assert.equal(clear.scissorTest, false, 'snapshot clear runs with SCISSOR_TEST disabled');
+  assert.equal(clear.mask & GL.COLOR_BUFFER_BIT, GL.COLOR_BUFFER_BIT);
+  assert.deepEqual(clear.clearColor, [0, 0, 0, 0], 'snapshot cleared to transparent');
+  const clearCallIdx = env.calls.findIndex((c) => c.method === 'clear' && c.args[0] & GL.COLOR_BUFFER_BIT);
+  const blitCallIdx = env.calls.findIndex((c) => c.method === 'blitFramebuffer');
+  assert.ok(clearCallIdx !== -1 && blitCallIdx !== -1 && clearCallIdx < blitCallIdx, 'clear precedes blit');
   assert.equal(env.gl.isEnabled(env.gl.SCISSOR_TEST), true, 'caller SCISSOR_TEST restored');
   assert.deepEqual(env.state.scissorBox, [300, 300, 100, 100]);
   assert.equal(env.state.framebuffers.draw, null);
@@ -895,16 +977,251 @@ test('blur: layer-shift FBO snapshot clips to the attachment and captures group 
   assert.deepEqual(readTexel(62, 42), [0, 100, 200, 255], 'element center carries group background, not zeros');
   assert.deepEqual(readTexel(0, 0), [0, 0, 0, 0], 'texel outside the attachment remains transparent');
 
-  // Composite writes back into the layer FBO at layer-local rect viewport; uvRect maps the
-  // snapshot window including its (2, 2) offset.
+  // Composite writes back into the layer FBO at layer-local rect viewport; window-local UV
+  // maps linearly from snapshot origin (0, 0), so clipped window pixels read transparent.
   const composite = env.state.drawHistory[env.state.drawHistory.length - 1];
   assert.equal(composite.framebuffer, layer.fb);
   assert.deepEqual(composite.viewport, [0, 0, 120, 80]);
   approxArray(composite.uniforms.u_quadRect, [200, 50, 120, 80], 1e-12);
-  approxArray(composite.uniforms.u_uvRect, [2 / 128, 2 / 96, 126 / 128, 86 / 96], 1e-12);
+  approxArray(composite.uniforms.u_uvRect, [0, 0, 124 / 128, 84 / 96], 1e-12);
   approxArray(composite.uniforms.u_window, [198, 48, 124, 84], 1e-12);
   assert.equal(env.state.framebuffers.draw, layer.fb);
   assert.equal(env.state.framebuffers.read, layer.fb);
   assert.deepEqual(env.state.viewport, [-200, -470, 800, 600]);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('blur: layer-shift snapshot UV maps every element page pixel to its source attachment pixel (blurPx=0)', () => {
+  const env = createMockGL({ defaultViewportWidth: 1280, defaultViewportHeight: 800 });
+  const layer = makeGradientTarget(env, 128, 96);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, layer.fb);
+  env.gl.bindFramebuffer(env.gl.READ_FRAMEBUFFER, layer.fb);
+  env.gl.viewport(-200, -470, 800, 600);
+  installPixelBackend(env);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const res = runBackdropPass({
+    gl: env.gl,
+    fboPool: pool,
+    region: [200, 50, 120, 80],
+    blurPx: 0,
+    sourceWidth: 128,
+    sourceHeight: 96,
+    targetFramebuffer: layer.fb,
+  });
+  assert.deepEqual(env.errors, []);
+  assert.deepEqual([res.snapshot.dstX, res.snapshot.dstY], [2, 2]);
+  assert.deepEqual([res.snapshot.textureWidth, res.snapshot.textureHeight], [128, 96]);
+
+  const composite = env.state.drawHistory[env.state.drawHistory.length - 1];
+  assert.equal(composite.framebuffer, layer.fb);
+  approxArray(composite.uniforms.u_uvRect, [0, 0, 124 / 128, 84 / 96], 1e-12, 'snapshot uvRect is anchored at snapshot origin');
+  const uvRect = composite.uniforms.u_uvRect;
+  const win = composite.uniforms.u_window;
+  assert.deepEqual(win, [198, 48, 124, 84]);
+
+  // Every page pixel center inside the element rect: composite shader windowUv -> uv -> snapshot
+  // texel must equal the source attachment texel behind that page point.
+  let checked = 0;
+  let mismatches = 0;
+  let firstMismatch = null;
+  for (let py = 50; py < 130; py += 1) {
+    for (let px = 200; px < 320; px += 1) {
+      const pageX = px + 0.5;
+      const pageY = py + 0.5;
+      const wuv = [(pageX - win[0]) / win[2], 1 - (pageY - win[1]) / win[3]];
+      const clamped = [Math.min(1, Math.max(0, wuv[0])), Math.min(1, Math.max(0, wuv[1]))];
+      const uv = [
+        uvRect[0] + clamped[0] * (uvRect[2] - uvRect[0]),
+        uvRect[1] + clamped[1] * (uvRect[3] - uvRect[1]),
+      ];
+      const sample = sampleTextureUv(res.snapshot.texture, uv);
+      const expectedTx = res.snapshot.dstX + (px - 200);
+      const expectedTy = res.snapshot.dstY + (129 - py);
+      const expectedRgba = gradientPixel(px - 200, 129 - py);
+      const ok = sample.tx === expectedTx
+        && sample.ty === expectedTy
+        && sample.rgba[0] === expectedRgba[0]
+        && sample.rgba[1] === expectedRgba[1]
+        && sample.rgba[2] === expectedRgba[2]
+        && sample.rgba[3] === expectedRgba[3];
+      if (!ok) {
+        mismatches += 1;
+        if (!firstMismatch) {
+          firstMismatch = { px, py, sample: { tx: sample.tx, ty: sample.ty, rgba: sample.rgba }, expectedTx, expectedTy, expectedRgba };
+        }
+      }
+      checked += 1;
+    }
+  }
+  assert.equal(checked, 120 * 80, 'checked every page pixel inside the element rect');
+  assert.equal(mismatches, 0, `every page pixel samples its own source pixel (first mismatch: ${JSON.stringify(firstMismatch)})`);
+
+  // Explicit spot check: page pixel center (210.5, 60.5) -> attachment texel (10, 69) ->
+  // snapshot texel (12, 71).
+  assert.deepEqual(readPixel(res.snapshot.texture, 12, 71), gradientPixel(10, 69));
+  assert.deepEqual(readPixel(res.snapshot.texture, 0, 0), [0, 0, 0, 0], 'clipped window texel stays transparent');
+  assert.doesNotThrow(() => readPixel(res.snapshot.texture, 127, 95));
+  assert.deepEqual(readPixel(res.snapshot.texture, 127, 95), [0, 0, 0, 0], 'bucket texel outside copy stays transparent');
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('blur: layer-shift snapshot UV maps the half-res copy pass to the source pixels behind it (blurPx=16)', () => {
+  const env = createMockGL({ defaultViewportWidth: 1280, defaultViewportHeight: 800 });
+  const layer = makeGradientTarget(env, 128, 96);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, layer.fb);
+  env.gl.bindFramebuffer(env.gl.READ_FRAMEBUFFER, layer.fb);
+  env.gl.viewport(-200, -470, 800, 600);
+  installPixelBackend(env);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const res = runBackdropPass({
+    gl: env.gl,
+    fboPool: pool,
+    region: [200, 50, 120, 80],
+    blurPx: 16,
+    sourceWidth: 128,
+    sourceHeight: 96,
+    targetFramebuffer: layer.fb,
+  });
+  assert.deepEqual(env.errors, []);
+  // reach = ceil(16 * 1.5) + 2 = 26; window [174, 24, 172, 132] maps to layer window
+  // [-26, -26, 172, 132], clipped to attachment bounds [0, 0, 128, 96] -> dst (26, 26).
+  assert.deepEqual(res.plan.windowRect, [174, 24, 172, 132]);
+  assert.deepEqual([res.snapshot.sourceX, res.snapshot.sourceY], [-26, -26]);
+  assert.deepEqual([res.snapshot.copyX, res.snapshot.copyY, res.snapshot.copyWidth, res.snapshot.copyHeight], [0, 0, 128, 96]);
+  assert.deepEqual([res.snapshot.dstX, res.snapshot.dstY], [26, 26]);
+  assert.deepEqual([res.snapshot.textureWidth, res.snapshot.textureHeight], [192, 160]);
+  assert.equal(res.snapshot.clipped, true);
+  assert.equal(res.passes[0].kind, 'copy');
+
+  const copyDraw = env.state.drawHistory[0];
+  approxArray(copyDraw.uniforms.u_uvRect, [0, 0, 172 / 192, 132 / 160], 1e-12, 'copy pass samples snapshot from origin, not dst offset');
+  const uvRect = copyDraw.uniforms.u_uvRect;
+  const texW = res.snapshot.textureWidth;
+  const texH = res.snapshot.textureHeight;
+
+  // For every window-local v_uv the copy pass samples the source pixel behind that window
+  // position: attachment continuous coordinate = sourceX + v_uv * (ww, wh).
+  let worst = 0;
+  for (let j = 0; j <= 24; j += 1) {
+    for (let i = 0; i <= 24; i += 1) {
+      const vuv = [i / 24, j / 24];
+      const uv = [
+        uvRect[0] + vuv[0] * (uvRect[2] - uvRect[0]),
+        uvRect[1] + vuv[1] * (uvRect[3] - uvRect[1]),
+      ];
+      const srcContinuous = [uv[0] * texW + res.snapshot.sourceX, uv[1] * texH + res.snapshot.sourceY];
+      const expected = [res.snapshot.sourceX + vuv[0] * res.snapshot.width, res.snapshot.sourceY + vuv[1] * res.snapshot.height];
+      worst = Math.max(worst, Math.abs(srcContinuous[0] - expected[0]), Math.abs(srcContinuous[1] - expected[1]));
+    }
+  }
+  assert.ok(worst <= 1e-9, `copy pass UV maps window pixel (u,v) to source coordinate (src + u*ww, src + v*wh), worst error ${worst}`);
+
+  // Element center window-local (0.5, 0.5) samples source attachment (60, 40), which the copy
+  // stored at snapshot texel (26 + 60, 26 + 40) = (86, 66).
+  const centerUv = [uvRect[0] + 0.5 * (uvRect[2] - uvRect[0]), uvRect[1] + 0.5 * (uvRect[3] - uvRect[1])];
+  approxArray(
+    [centerUv[0] * texW + res.snapshot.sourceX, centerUv[1] * texH + res.snapshot.sourceY],
+    [60, 40],
+    1e-9,
+    'copy pass center samples the source pixel behind the element center',
+  );
+  assert.deepEqual(readPixel(res.snapshot.texture, 86, 66), gradientPixel(60, 40));
+
+  // kClamp window UV maps the clamped element border box into the copied source region:
+  // windowUvClamp = [x0, vBottom, x1, vTop] with vBottom = 26/132, vTop = 106/132.
+  const clampTexels = [
+    res.plan.windowUvClamp[0] * res.snapshot.width + res.snapshot.sourceX,
+    res.plan.windowUvClamp[1] * res.snapshot.height + res.snapshot.sourceY,
+  ];
+  approxArray(clampTexels, [0, 0], 1e-9, 'kClamp bottom-left maps to attachment origin');
+  const clampTexels2 = [
+    res.plan.windowUvClamp[2] * res.snapshot.width + res.snapshot.sourceX,
+    res.plan.windowUvClamp[3] * res.snapshot.height + res.snapshot.sourceY,
+  ];
+  approxArray(clampTexels2, [120, 80], 1e-9, 'kClamp top-right maps to element extent');
+
+  // Clipped window regions are transparent after the snapshot clear; copied texels hold source.
+  for (const [tx, ty] of [[0, 0], [25, 25], [26, 25], [25, 26], [154, 60], [60, 122], [191, 159]]) {
+    assert.deepEqual(readPixel(res.snapshot.texture, tx, ty), [0, 0, 0, 0], `clipped snapshot texel (${tx}, ${ty}) is transparent`);
+  }
+  assert.deepEqual(readPixel(res.snapshot.texture, 26, 26), gradientPixel(0, 0));
+  assert.deepEqual(readPixel(res.snapshot.texture, 26 + 127, 26 + 95), gradientPixel(127, 95));
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('blur: reused pooled snapshot FBO is cleared to transparent before the clipped copy (no stale pool pixels)', () => {
+  const env = createMockGL({ defaultViewportWidth: 1280, defaultViewportHeight: 800 });
+  env.gl.viewport(-200, -470, 800, 600);
+  installPixelBackend(env);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+
+  const first = makeGradientTarget(env, 128, 96);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, first.fb);
+  env.gl.bindFramebuffer(env.gl.READ_FRAMEBUFFER, first.fb);
+  const res1 = runBackdropPass({
+    gl: env.gl,
+    fboPool: pool,
+    region: [200, 50, 120, 80],
+    blurPx: 16,
+    sourceWidth: 128,
+    sourceHeight: 96,
+    targetFramebuffer: first.fb,
+  });
+  assert.deepEqual(env.errors, []);
+  const snapTex = res1.snapshot.texture;
+  assert.ok(snapTex.pixels, 'first run populated snapshot pixel backing');
+  // Simulate stale content left in the pooled slot by a former owner.
+  const stale = snapTex.pixels.data;
+  for (let i = 0; i < stale.length; i += 4) {
+    stale[i] = 255;
+    stale[i + 1] = 0;
+    stale[i + 2] = 255;
+    stale[i + 3] = 255;
+  }
+
+  const second = makeGradientTarget(env, 128, 96);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, second.fb);
+  env.gl.bindFramebuffer(env.gl.READ_FRAMEBUFFER, second.fb);
+  env.clearCalls();
+  const res2 = runBackdropPass({
+    gl: env.gl,
+    fboPool: pool,
+    region: [200, 50, 120, 80],
+    blurPx: 16,
+    sourceWidth: 128,
+    sourceHeight: 96,
+    targetFramebuffer: second.fb,
+  });
+  assert.deepEqual(env.errors, []);
+  assert.equal(res2.snapshot.framebuffer, res1.snapshot.framebuffer, 'second run reuses the same pooled snapshot FBO');
+  assert.equal(res2.snapshot.texture, snapTex, 'second run reuses the same pooled snapshot texture');
+  assert.ok(pool.getStats().reuseCount >= 1, 'pool reported reuse');
+
+  // The snapshot clear must happen before the copy and use opaque-transparent black.
+  const clearIdx = env.calls.findIndex((c) => c.method === 'clear' && c.args[0] & GL.COLOR_BUFFER_BIT);
+  const copyIdx = env.calls.findIndex((c) => c.method === 'copyTexSubImage2D');
+  assert.ok(clearIdx !== -1 && copyIdx !== -1 && clearIdx < copyIdx, 'snapshot clear precedes copyTexSubImage2D');
+  const clearRecord = env.state.clearHistory[env.state.clearHistory.length - 1];
+  assert.equal(clearRecord.framebuffer, res2.snapshot.framebuffer);
+  assert.deepEqual(clearRecord.clearColor, [0, 0, 0, 0]);
+  assert.equal(clearRecord.scissorTest, false);
+
+  // Unwritten (clipped / bucket) texels are transparent, never stale magenta.
+  for (const [tx, ty] of [[0, 0], [10, 10], [25, 60], [154, 60], [60, 122], [60, 130], [86, 10], [17, 17], [191, 159]]) {
+    assert.deepEqual(readPixel(snapTex, tx, ty), [0, 0, 0, 0], `no stale magenta at (${tx}, ${ty})`);
+  }
+  // Copied texels hold the new source attachment pixels at dst offset (26, 26).
+  assert.deepEqual(readPixel(snapTex, 26, 26), gradientPixel(0, 0));
+  assert.deepEqual(readPixel(snapTex, 26 + 60, 26 + 40), gradientPixel(60, 40));
+  assert.deepEqual(readPixel(snapTex, 26 + 127, 26 + 95), gradientPixel(127, 95));
+
+  // Copy pass edge sampling at v_uv = (0, 0) reads the cleared transparent texel, not magenta.
+  const copyDraw = env.state.drawHistory[0];
+  approxArray(copyDraw.uniforms.u_uvRect, [0, 0, 172 / 192, 132 / 160], 1e-12);
+  const edge = sampleTextureUv(snapTex, [copyDraw.uniforms.u_uvRect[0], copyDraw.uniforms.u_uvRect[1]]);
+  assert.deepEqual(edge.rgba, [0, 0, 0, 0], 'clipped edge sample is transparent after clearing reused slot');
+  const uvAtSrcOrigin = [26 / 192, 26 / 160];
+  const inside = sampleTextureUv(snapTex, uvAtSrcOrigin);
+  assert.deepEqual(inside.rgba, gradientPixel(0, 0), 'copied source origin is present after clear + copy');
   assert.equal(pool.getStats().inUse, 0);
 });

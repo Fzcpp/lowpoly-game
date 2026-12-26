@@ -12,6 +12,7 @@ const GL_FALLBACK = Object.freeze({
   READ_FRAMEBUFFER_BINDING: 0x8ca8,
   VIEWPORT: 0x0ba2,
   COLOR_BUFFER_BIT: 0x4000,
+  COLOR_CLEAR_VALUE: 0x0c22,
   NEAREST: 0x2600,
   TRIANGLE_STRIP: 0x0005,
   BLEND: 0x0be2,
@@ -610,6 +611,29 @@ void main() {
 }
 `;
 
+// Group-layer composite vertex stage: attributeless unit quad (TRIANGLE_STRIP, gl_VertexID
+// 0..3 -> (0,0),(1,0),(0,1),(1,1)). Quad coordinates become layer-local pixel coordinates
+// (origin at the layer content top-left, y down, 0..layerSize), `u_matrix` (column-major 3x3)
+// maps them to parent-target page coordinates, and `u_viewport` (the fixed parent target
+// viewport [x, y, w, h]) projects page coordinates into clip space the same way the layer FBO
+// captured them: window = (vp.x + page.x, vp.y + vp.h - page.y), NDC in [-1, 1].
+const GROUP_LAYER_VERTEX = `#version 300 es
+precision highp float;
+uniform mat3 u_matrix;
+uniform vec2 u_layerSize;
+uniform vec4 u_viewport;
+out vec2 v_uv;
+void main() {
+  vec2 q = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  v_uv = q;
+  vec2 localPx = vec2(q.x, 1.0 - q.y) * u_layerSize;
+  vec2 page = (u_matrix * vec3(localPx, 1.0)).xy;
+  vec2 win = vec2(u_viewport.x + page.x, u_viewport.y + u_viewport.w - page.y);
+  vec2 ndc = ((win - u_viewport.xy) / u_viewport.zw) * 2.0 - 1.0;
+  gl_Position = vec4(ndc, 0.0, 1.0);
+}
+`;
+
 const GROUP_LAYER_FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 v_uv;
@@ -629,6 +653,7 @@ export const shaderSources = Object.freeze({
   fullscreenVertex: FULLSCREEN_VERTEX,
   vertex: FULLSCREEN_VERTEX,
   quadVertex: FULLSCREEN_VERTEX,
+  groupLayerVertex: GROUP_LAYER_VERTEX,
   copyFragment: COPY_FRAGMENT,
   gaussianHorizontalFragment: GAUSSIAN_FRAGMENT,
   gaussianVerticalFragment: GAUSSIAN_FRAGMENT,
@@ -680,9 +705,9 @@ function compileShader(gl, type, source) {
   return shader;
 }
 
-function createProgram(gl, fragmentSource) {
+function createProgram(gl, fragmentSource, vertexSource = FULLSCREEN_VERTEX) {
   const program = gl.createProgram();
-  const vs = compileShader(gl, enumOf(gl, 'VERTEX_SHADER'), FULLSCREEN_VERTEX);
+  const vs = compileShader(gl, enumOf(gl, 'VERTEX_SHADER'), vertexSource);
   const fs = compileShader(gl, enumOf(gl, 'FRAGMENT_SHADER'), fragmentSource);
   gl.attachShader(program, vs);
   gl.attachShader(program, fs);
@@ -718,7 +743,7 @@ export function createCompositePrograms(gl) {
     down: createProgram(gl, DUAL_KAWASE_DOWN_FRAGMENT),
     up: createProgram(gl, DUAL_KAWASE_UP_FRAGMENT),
     composite: createProgram(gl, BACKDROP_COMPOSITE_FRAGMENT),
-    groupLayer: createProgram(gl, GROUP_LAYER_FRAGMENT),
+    groupLayer: createProgram(gl, GROUP_LAYER_FRAGMENT, GROUP_LAYER_VERTEX),
     locations: new Map(),
   };
   PROGRAM_CACHE.set(gl, programs);
@@ -791,6 +816,10 @@ function snapshotGLState(gl) {
 
   const progRaw = safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM'));
   const vaoRaw = safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING'));
+  const clearRaw = safeGetParameter(gl, enumOf(gl, 'COLOR_CLEAR_VALUE'));
+  const clearColor = clearRaw && clearRaw.length >= 4
+    ? [Number(clearRaw[0]), Number(clearRaw[1]), Number(clearRaw[2]), Number(clearRaw[3])]
+    : null;
   const caps = {};
   const canQueryCaps = typeof gl.isEnabled === 'function';
   for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
@@ -813,6 +842,7 @@ function snapshotGLState(gl) {
     activeBinding: activeRawTex === undefined ? null : activeRawTex,
     prog: progRaw === undefined ? null : progRaw,
     vao: vaoRaw === undefined ? null : vaoRaw,
+    clearColor,
     caps,
     blend,
   };
@@ -833,6 +863,9 @@ function restoreGLState(gl, saved) {
   callIf(gl, 'useProgram', saved.prog || null);
   if (saved.vao !== null && typeof gl.bindVertexArray === 'function') {
     callIf(gl, 'bindVertexArray', saved.vao || null);
+  }
+  if (saved.clearColor && typeof gl.clearColor === 'function') {
+    gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
   }
   for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
     if (saved.caps[key] === undefined) continue;
@@ -868,12 +901,19 @@ function drawQuad(gl, state, count = 4) {
  *   frame, which may be a negative-offset layer viewport (docs/03 6.2): page (x, y) maps to
  *   framebuffer window coordinates x = viewport.x + x, y = viewport.y + viewport.height - y.
  * - When no `sourceTexture` is given, the snapshot is copied from the caller's saved DRAW
- *   framebuffer mapped through the saved viewport. The copy is clipped to the source attachment
- *   bounds: `sourceBounds: [x0, y0, x1, y1]` (window pixels), else `sourceWidth`/`sourceHeight`
- *   (attachment size, bounds `[0, 0, w, h]`), else the saved viewport's window extent
- *   `[vx, vy, vx + vw, vy + vh]`. Callers snapshotting a shifted layer FBO whose attachment is
- *   smaller than the viewport must pass `sourceWidth`/`sourceHeight` or `sourceBounds`; window
- *   pixels outside the bounds stay transparent in the snapshot (`result.snapshot.clipped`).
+ *   framebuffer mapped through the saved viewport. The snapshot FBO is cleared to transparent
+ *   before the copy, so window pixels clipped outside the source bounds stay transparent in the
+ *   snapshot (`result.snapshot.clipped`), even when the pooled snapshot texture is reused. The
+ *   copy is clipped to the source attachment bounds: `sourceBounds: [x0, y0, x1, y1]` (window
+ *   pixels), else `sourceWidth`/`sourceHeight` (attachment size, bounds `[0, 0, w, h]`), else
+ *   the saved viewport's window extent `[vx, vy, vx + vw, vy + vh]`.
+ * - Snapshot window pixels are addressed with `u_uvRect = [0, 0, ww/texW, wh/texH]`: pixel
+ *   `(w, h)` of the blur window always lands at snapshot texel `(w, h)` (copyTexSubImage2D
+ *   writes the clipped source rect at offset `(copyX0 - srcX0, copyY0 - srcY0)`, which keeps
+ *   window-local coordinates aligned with snapshot texels), while clipped regions are the
+ *   cleared transparent texels `[0, dstX)` / `[dstX + copyW, ww)`.
+ * - Every internal pass and the final composite use window-local UV clamped to kClamp mapped
+ *   through the same `[0, ...]`-anchored `u_uvRect`, so clipping never shifts the blur source.
  * - `targetFramebuffer` composites into the clipped rect sub-viewport (page coordinates mapped
  *   via `targetViewport` / saved viewport, with optional `targetOriginX`/`targetOriginY`).
  *   The default framebuffer composites over the full saved viewport with page-coordinate
@@ -1059,6 +1099,14 @@ export function runBackdropPass(options = {}) {
         dstY,
         clipped: copyW !== ww || copyH !== wh,
       };
+      // Pooled snapshot textures may still hold pixels from a previous owner: clear the whole
+      // color attachment to transparent so clipped / unwritten window pixels are transparent
+      // (never stale pool content). SCISSOR_TEST must be off for the clear and is restored by
+      // restoreGLState in the outer finally; clearColor is captured/restored the same way.
+      callIf(gl, 'bindFramebuffer', drawTarget, snapHandle.framebuffer);
+      callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+      if (typeof gl.clearColor === 'function') gl.clearColor(0, 0, 0, 0);
+      callIf(gl, 'clear', enumOf(gl, 'COLOR_BUFFER_BIT'));
       const canCopy = typeof gl.copyTexSubImage2D === 'function';
       const canBlit = typeof gl.blitFramebuffer === 'function';
       if (!canCopy && !canBlit) {
@@ -1097,7 +1145,11 @@ export function runBackdropPass(options = {}) {
       }
       working = {
         texture: snapHandle.texture,
-        uvRect: [dstX / snapHandle.width, dstY / snapHandle.height, (dstX + ww) / snapHandle.width, (dstY + wh) / snapHandle.height],
+        // Window-local UV (0..1) maps linearly to snapshot texels [0, ww) x [0, wh): texel
+        // (w, h) is always window pixel (w, h), because copyTexSubImage2D places the clipped
+        // copy at (dstX, dstY) = (copyX0 - srcX0, copyY0 - srcY0) and the cleared transparent
+        // texels represent the clipped-out window border.
+        uvRect: [0, 0, ww / snapHandle.width, wh / snapHandle.height],
         logicalW: ww,
         logicalH: wh,
       };
