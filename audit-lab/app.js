@@ -2804,6 +2804,12 @@
     }
     const filtered = rcFilteredCases(model.cases, rcState.group);
     const routedId = route && route.renderCaseId ? route.renderCaseId : null;
+    const routedInFiltered = routedId && filtered.some((item) => item.id === routedId);
+    if (routedInFiltered && rcState.caseId !== routedId) {
+      rcState.caseId = routedId;
+      rcState.viewKey = null;
+      rcState.viewMode = "single";
+    }
     let selectedId = rcState.caseId && filtered.some((item) => item.id === rcState.caseId) ? rcState.caseId : null;
     if (!selectedId) selectedId = rcDefaultCaseId(filtered, routedId);
     if (!selectedId) selectedId = rcDefaultCaseId(model.cases, routedId);
@@ -2857,7 +2863,7 @@
       el("h3", { text: "用例列表（" + filtered.length + "）" }),
       el("p", { class: "panel-sub", text: "点击用例查看详情；键盘 ← / → 可切换当前筛选列表的上/下一条。" })
     ]);
-    const list = el("div", { class: "rc-case-list", role: "list" });
+    const list = el("div", { class: "rc-case-list" });
     if (!filtered.length) {
       list.appendChild(el("p", { class: "rc-list-empty dim small", text: "当前分组暂无用例，请切换到「全部」。" }));
     }
@@ -2866,7 +2872,6 @@
       const btn = el("button", {
         class: "rc-case-item" + (isSelected ? " selected" : ""),
         type: "button",
-        role: "listitem",
         "data-case-id": item.id,
         "data-pass": item.pass === null ? "null" : String(item.pass),
         "aria-current": isSelected ? "true" : null,
@@ -3062,7 +3067,10 @@
     experimentCardsModel: experimentCardsModel,
     renderCompareModel: renderCompareModel,
     rcFilteredCases: rcFilteredCases,
-    rcDefaultCaseId: rcDefaultCaseId
+    rcDefaultCaseId: rcDefaultCaseId,
+    navigateTo: navigateTo,
+    renderView: renderView,
+    getState: () => state
   };
 
   if (document.readyState === "loading") {

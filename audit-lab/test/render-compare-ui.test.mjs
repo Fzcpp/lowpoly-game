@@ -495,6 +495,35 @@ test("深链进入指定用例时默认选中该用例", async () => {
   assert.equal(selected[0].getAttribute("data-case-id"), "case-pass");
 });
 
+test("P2-1/P2-2: 已选 A 后经 renderView 直达 #/render/B 时深链优先且用例按钮保留 button 语义", async () => {
+  const loaded = loadApp(fixtureReport(), "#/render");
+  await flushMicrotasks();
+  // 默认选中第一个 fail（A=case-fail）
+  let selected = collectNodes(loaded.view, (node) => node.tagName === "BUTTON" && node.getAttribute("aria-current") === "true");
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].getAttribute("data-case-id"), "case-fail", "初始应默认选中首个 fail 用例 A");
+  assert.equal(loaded.api.getState().renderCompare.caseId, "case-fail", "初始 state.caseId 应为 A");
+
+  // P2-2：用例按钮不应被 listitem 角色覆盖（保留原生 button 语义）
+  const caseButtons = collectNodes(loaded.view, (node) => node.tagName === "BUTTON" && node.getAttribute("data-case-id") !== null);
+  assert.equal(caseButtons.length, 3);
+  for (const btn of caseButtons) {
+    assert.equal(btn.getAttribute("role"), null, "用例按钮不应带 role=listitem 覆盖 button 角色");
+  }
+
+  // 模拟外部改 hash + 直接 renderView 直达 B（不经 onRouteChange 同步 state.caseId）
+  loaded.fakeLocation.hash = "#/render/case-pass";
+  loaded.api.getState().route = loaded.api.parseRoute(loaded.fakeLocation.hash);
+  loaded.api.renderView({ preserveScroll: true });
+  await flushMicrotasks();
+
+  selected = collectNodes(loaded.view, (node) => node.tagName === "BUTTON" && node.getAttribute("aria-current") === "true");
+  assert.equal(selected.length, 1, "直达后应恰有一个选中项");
+  assert.equal(selected[0].getAttribute("data-case-id"), "case-pass", "routedId 非空且在 filtered 内时应优先于旧 state.caseId(A)");
+  assert.equal(loaded.api.getState().renderCompare.caseId, "case-pass", "应同步 state.caseId 为深链指定用例 B");
+  assert.ok(loaded.view.textContent.includes("通过用例甲"), "详情应切换为深链用例 B");
+});
+
 test("switch-lab 可选字段：number 前缀、worst 偏差表与 source 源码折叠，缺字段时不渲染空表", async () => {
   const report = fixtureReport();
   report.renderingComparison.cases.push({
