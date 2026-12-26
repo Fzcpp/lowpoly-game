@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import {
   buildRenderPlan,
   createDrawRenderPlan,
@@ -183,6 +183,70 @@ test('runtime sends renderer a draw view without BACKDROP_BLUR while composite r
   assert.equal(composites[0].plan.backdropBlurs.length, 1);
   assert.equal(composites[0].plan.backdropBlurs[0].itemIndex, 1);
   assert.equal(composites[0].packed.instanceCount, 2, 'composite packed buffer still mirrors the full plan');
+});
+
+test('runtime with packOptions.target keeps composite full packed intact while draw view packs independently', () => {
+  const blurChild = makeEl('div', { nodeId: 102 });
+  const boxChild = makeEl('div', { nodeId: 103 });
+  const root = makeEl('div', { nodeId: 100, children: [blurChild, boxChild] });
+  const boxes = new Map([
+    [root, { x: 0, y: 0, w: 120, h: 80 }],
+    [blurChild, { x: 0, y: 0, w: 60, h: 40 }],
+    [boxChild, { x: 0, y: 40, w: 60, h: 40 }],
+  ]);
+  const frames = [];
+  const composites = [];
+  const beginFrames = [];
+  const target = new Float32Array(40 * INSTANCE_STRIDE_FLOATS);
+  const runtime = createAirRuntime({
+    styleResolver: {
+      resolveTree: () => ({ styles: null, sideTables: { fontFamilies: [] } }),
+      styleOf: (node) => {
+        if (node === blurChild) return { backdropBlur: 4 };
+        if (node === boxChild) return { bgColor: [1, 0, 0, 1] };
+        return {};
+      },
+    },
+    layoutEngine: { layoutTree: () => ({ nodes: boxes }) },
+    renderer: {
+      beginFrame(info) {
+        beginFrames.push(info);
+      },
+      drawPlan(input, packed) {
+        frames.push({ input, packed });
+        return { instanceCount: input.count, drawCalls: input.count > 0 ? 1 : 0, textureUploads: 0 };
+      },
+    },
+    composite: {
+      composite(ctx) {
+        composites.push(ctx);
+      },
+    },
+    packOptions: { target },
+    viewport: VP,
+  });
+  runtime.init({ root });
+  const result = runtime.renderFrame(16);
+  assert.equal(result.rendered, true, result.error || 'frame failed');
+
+  assert.equal(composites.length, 1);
+  const compositeCtx = composites[0];
+  assert.deepEqual(compositeCtx.plan.items.map((item) => item.kind), [RENDER_KIND.BACKDROP_BLUR, RENDER_KIND.BOX]);
+  assert.equal(compositeCtx.packed.buffer, target, 'full pack keeps the caller-supplied target');
+  assert.equal(compositeCtx.packed.instanceCount, 2);
+  const fullKinds = [0, 1].map((index) => compositeCtx.packed.buffer[index * INSTANCE_STRIDE_FLOATS + 20]);
+  assert.deepEqual(fullKinds, [RENDER_KIND.BACKDROP_BLUR, RENDER_KIND.BOX], 'draw packing must not overwrite the full buffer handed to composite');
+  assert.deepEqual(
+    Array.from(compositeCtx.packed.buffer.slice(0, compositeCtx.packed.floatLength)),
+    Array.from(packRenderPlan(compositeCtx.plan).buffer),
+    'composite packed instances match a fresh full-plan pack byte for byte',
+  );
+  assert.equal(beginFrames[0].packed.buffer === target, false, 'renderer receives an independent draw buffer');
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].input.items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR), false);
+  assert.equal(frames[0].packed.instanceCount, 1);
+  assert.equal(frames[0].packed.buffer[20], RENDER_KIND.BOX);
+  assert.equal(frames[0].input.instances, frames[0].packed.buffer);
 });
 
 test('runtime renders a backdrop-only plan with an empty draw batch and still hands the item to composite', () => {

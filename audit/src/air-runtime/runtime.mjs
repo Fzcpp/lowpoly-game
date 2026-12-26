@@ -78,7 +78,7 @@
  * `errorCount`, the previous frame plan remains intact, dirty state is preserved for retry, and renderFrame
  * returns `{ rendered: false, error, phase }` instead of throwing.
  */
-import { RENDER_KIND } from '../air-contracts/instance-layout.mjs';
+import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
 import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
 import {
@@ -1082,6 +1082,7 @@ export function createAirRuntime(deps) {
   let hasRenderedOnce = false;
   let lastPlan = null;
   let lastPacked = null;
+  let drawPackScratch = null;
   let lastViewport = null;
   let dirtyBatches = 0;
   let dirtyEvents = 0;
@@ -1371,8 +1372,22 @@ export function createAirRuntime(deps) {
       // inputs. Pack the renderer draw view (unchanged when the plan has no backdrop-blur item) and
       // keep the full plan for the composite hook.
       const drawPlan = createDrawRenderPlan(plan);
-      const packed = packRenderPlan(plan, deps.packOptions || {});
-      const drawPacked = drawPlan === plan ? packed : packRenderPlan(drawPlan, deps.packOptions || {});
+      const basePackOptions = deps.packOptions || {};
+      const packed = packRenderPlan(plan, basePackOptions);
+      let drawPacked = packed;
+      if (drawPlan !== plan) {
+        // `packOptions.target` belongs to the full-plan pack handed to composite; packing the
+        // draw view into the same buffer would overwrite the full instances starting at index 0.
+        let drawPackOptions = basePackOptions;
+        if (basePackOptions.target instanceof Float32Array) {
+          const needed = drawPlan.items.length * INSTANCE_STRIDE_FLOATS;
+          if (!drawPackScratch || drawPackScratch.length < needed) {
+            drawPackScratch = new Float32Array(needed);
+          }
+          drawPackOptions = { ...basePackOptions, target: drawPackScratch };
+        }
+        drawPacked = packRenderPlan(drawPlan, drawPackOptions);
+      }
       const buildMs = elapsed(buildT0);
 
       phase = 'upload';
