@@ -39,9 +39,12 @@
  * (including unclosed or CSS-escaped forms) must be well-formed local
  * fragments, and image-set()/-webkit-image-set()/image()/src() arguments may
  * only carry local fragments or safe data:image strings; CSS comments are
- * recognized only on unescaped `/*` outside strings before escapes are
- * decoded and @import/expression/URL checks run; a <style> element whose CSS
- * carries imports, external references or script schemes is dropped entirely.
+ * recognized only on unescaped `/*` outside strings and unquoted `url(...)`
+ * tokens (whose `/*` text is literal URL content per CSS Syntax 3) before
+ * escapes are decoded and @import/expression/URL checks run; presentation
+ * attributes outside the paint set (e.g. cursor, marker-*) still pass the
+ * URL and resource-function checks; a <style> element whose CSS carries
+ * imports, external references or script schemes is dropped entirely.
  * Text and attribute serialization strips XML 1.0-invalid control characters
  * and rejects unpaired UTF-16 surrogates.
  *
@@ -405,39 +408,103 @@ function nodeAttrValue(node, lowerName) {
   return null;
 }
 
-function stripCssComments(text) {
-  const s = String(text ?? '');
-  let out = '';
-  let i = 0;
-  while (i < s.length) {
-    const ch = s[i];
-    if (ch === '\\') {
-      // A CSS escape keeps the backslash and the escaped code point together:
-      // `\/` is an escaped slash, not the start of a comment, so `\/*` must
-      // survive comment stripping and be decoded for the safety checks.
-      out += ch;
-      if (i + 1 < s.length) {
-        out += s[i + 1];
-        i += 2;
-      } else {
-        i += 1;
-      }
+function cssNewlineLengthAt(s, i) {
+  const ch = s[i];
+  if (ch === '\r') return s[i + 1] === '\n' ? 2 : 1;
+  if (ch === '\n' || ch === '\f') return 1;
+  return 0;
+}
+
+function isCssValidEscapeAt(s, i) {
+  if (s[i] !== '\\' || i + 1 >= s.length) return false;
+  return cssNewlineLengthAt(s, i + 1) === 0;
+}
+
+function consumeCssEscapeEnd(s, i) {
+  const next = s[i + 1];
+  if (next === undefined) return i + 1;
+  if (next === '\r') return s[i + 2] === '\n' ? i + 3 : i + 2;
+  if (next === '\n' || next === '\f') return i + 2;
+  if (/[0-9a-fA-F]/.test(next)) {
+    let j = i + 1;
+    let count = 0;
+    while (j < s.length && count < 6 && /[0-9a-fA-F]/.test(s[j])) {
+      j += 1;
+      count += 1;
+    }
+    if (j < s.length) {
+      if (s[j] === '\r' && s[j + 1] === '\n') j += 2;
+      else if (' \t\n\r\f'.includes(s[j])) j += 1;
+    }
+    return j;
+  }
+  return i + 2;
+}
+
+function isCssIdentStartAt(s, i) {
+  const ch = s[i];
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)
+    || ch === '_' || code >= 0x80) {
+    return true;
+  }
+  if (ch === '-') {
+    const next = s[i + 1];
+    if (!next) return false;
+    if (next === '-' || next === '_' || /[A-Za-z]/.test(next)
+      || next.charCodeAt(0) >= 0x80) {
+      return true;
+    }
+    return isCssValidEscapeAt(s, i + 1);
+  }
+  return isCssValidEscapeAt(s, i);
+}
+
+function consumeCssIdentEnd(s, i) {
+  let j = i;
+  while (j < s.length) {
+    if (isCssValidEscapeAt(s, j)) {
+      j = consumeCssEscapeEnd(s, j);
       continue;
     }
+    const ch = s[j];
+    if (/[A-Za-z0-9_-]/.test(ch) || ch.charCodeAt(0) >= 0x80) {
+      j += 1;
+      continue;
+    }
+    break;
+  }
+  return j;
+}
+
+function stripCssComments(text) {
+  const s = String(text ?? '');
+  const len = s.length;
+  let out = '';
+  let i = 0;
+  while (i < len) {
+    const ch = s[i];
     if (ch === '"' || ch === "'") {
       const q = ch;
       out += ch;
       i += 1;
-      while (i < s.length) {
+      while (i < len) {
         const c = s[i];
-        out += c;
-        if (c === '\\' && i + 1 < s.length) {
-          out += s[i + 1];
-          i += 2;
+        if (c === '\\') {
+          const end = consumeCssEscapeEnd(s, i);
+          out += s.slice(i, end);
+          i = end;
           continue;
         }
+        if (c === q) {
+          out += c;
+          i += 1;
+          break;
+        }
+        if (cssNewlineLengthAt(s, i) > 0) break;
+        out += c;
         i += 1;
-        if (c === q) break;
       }
       continue;
     }
@@ -445,6 +512,54 @@ function stripCssComments(text) {
       const end = s.indexOf('*/', i + 2);
       if (end < 0) break;
       i = end + 2;
+      continue;
+    }
+    if (isCssIdentStartAt(s, i)) {
+      const identEnd = consumeCssIdentEnd(s, i);
+      if (identEnd < len && s[identEnd] === '('
+        && decodeCssEscapes(s.slice(i, identEnd)).toLowerCase() === 'url') {
+        let look = identEnd + 1;
+        while (look < len) {
+          const nl = cssNewlineLengthAt(s, look);
+          if (nl > 0) look += nl;
+          else if (s[look] === ' ' || s[look] === '\t') look += 1;
+          else break;
+        }
+        const quoted = look < len && (s[look] === '"' || s[look] === "'");
+        if (!quoted) {
+          // Unquoted url( token: CSS Syntax 3 §4.3.6 consumes everything up to
+          // the terminating ')' as literal URL text, so `/*` / `*/` inside it
+          // are never comments. Copy the token verbatim so the URL scanner
+          // inspects the same characters a browser would.
+          let j = identEnd + 1;
+          while (j < len) {
+            const c = s[j];
+            if (c === '\\') {
+              j = consumeCssEscapeEnd(s, j);
+              continue;
+            }
+            if (c === ')') {
+              j += 1;
+              break;
+            }
+            j += 1;
+          }
+          out += s.slice(i, j);
+          i = j;
+          continue;
+        }
+      }
+      out += s.slice(i, identEnd);
+      i = identEnd;
+      continue;
+    }
+    if (ch === '\\') {
+      // A CSS escape keeps the backslash and escaped code point together:
+      // `\/` is an escaped slash, not the start of a comment, so `\/*` must
+      // survive comment stripping and be decoded for the safety checks.
+      const end = consumeCssEscapeEnd(s, i);
+      out += s.slice(i, end);
+      i = end;
       continue;
     }
     out += ch;
@@ -905,12 +1020,15 @@ function isSafeAttrValue(nameLower, rawValue) {
   const probe = normalizeUrlProbe(value);
   if (/^(?:javascript|vbscript|livescript)\s*:/i.test(probe)) return false;
   const decoded = decodeCssForScan(value);
+  if (/@import\b/i.test(decoded)) return false;
+  if (/(?:javascript|vbscript|livescript)\s*:/i.test(decoded)) return false;
   if (/expression\s*\(/i.test(decoded)) return false;
   const scan = scanCssUrls(decoded);
   if (scan.malformed) return false;
   for (const u of scan.urls) {
     if (!isSafeFragmentUrl(u.target)) return false;
   }
+  if (!cssResourceFunctionsAreSafe(decoded)) return false;
   return true;
 }
 

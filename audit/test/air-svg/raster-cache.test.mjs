@@ -499,3 +499,20 @@ test('P2-2: rasterize strips XML-invalid control characters from the encoded mar
   assert.equal(res.width, 24);
   assert.equal(res.height, 24);
 });
+
+test('R3-P1-1: rasterize never forwards a comment-inside-url style payload to decodeImage', async () => {
+  const doc = makeDoc();
+  const css = '.a { fill: url(/*); background-image: url(https://evil.example/a.png); } */#x); }';
+  const svg = parseSvg(
+    doc,
+    `<svg viewBox="0 0 24 24"><style>${css}</style><rect width="10" height="10"/></svg>`,
+  );
+  const { decodeImage, calls } = fakeDecoder();
+  const cache = createSvgRasterCache({ decodeImage });
+  const res = await cache.rasterize(svg, { width: 24, height: 24, dpr: 1 });
+  assert.equal(calls.length, 1);
+  const markup = decodeURIComponent(calls[0].slice('data:image/svg+xml;charset=utf-8,'.length));
+  assert.doesNotMatch(markup, /evil\.example|<style|cursor/i);
+  assert.match(markup, /<rect width="10" height="10"\/>/);
+  assert.equal(typeof res.image, 'string');
+});
