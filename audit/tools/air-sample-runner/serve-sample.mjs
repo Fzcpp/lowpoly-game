@@ -1,0 +1,464 @@
+/**
+ * Zero-dependency Node static server for the air sample runner (M553).
+ *
+ * Serves, over one loopback HTTP origin:
+ *   `/runner` (or `/`)          -> generated runner page (`runner-page.mjs`)
+ *   `/game/<id>/...`            -> the sample game site directory
+ *   `/src/...`                  -> `audit/src/...` (browser ESM for the boot + webhost stack)
+ *   `/crates/...`               -> `audit/crates/...` (e.g. audit_font_shaper.wasm)
+ *   `/tools/air-sample-runner/...` -> `audit/tools/air-sample-runner/...` (browser-boot.mjs)
+ *
+ * The game code runs inside the virtual document produced by `src/air-web-boot`; the real
+ * browser document only hosts the single AIR screen canvas. Security posture mirrors
+ * `tools/air-demo/serve.mjs`: percent-decoding with malformed-escape rejection, NUL/backslash
+ * rejection, parent-segment rejection on the raw (pre-normalization) pathname, case-insensitive
+ * containment on Windows, and a realpath symlink-escape check. Only GET/HEAD are served;
+ * everything is `cache-control: no-store` so the runner page can bust caches with a `?v=` query.
+ *
+ * Pure Node built-ins only; no third-party dependencies.
+ *
+ * CLI:
+ *   node tools/air-sample-runner/serve-sample.mjs --game-dir <dir> [--game-id brick-breaker] [--port 0] [--host 127.0.0.1]
+ */
+
+/**
+ * @typedef {{ ok: true, filePath: string, rootDir: string, relativePath: string }} SampleResolveOk
+ * @typedef {{ ok: false, status: number, reason: string }} SampleResolveFail
+ */
+
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const AUDIT_ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
+export const RUNNER_TOOLS_ROOT = path.resolve(fileURLToPath(new URL('.', import.meta.url)));
+export const RUNNER_PAGE_PATH = '/runner';
+
+export const MIME_TYPES = Object.freeze({
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.txt': 'text/plain; charset=utf-8',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.map': 'application/json; charset=utf-8',
+  '.glb': 'model/gltf-binary',
+});
+
+export function getMimeType(filePath) {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  return Object.prototype.hasOwnProperty.call(MIME_TYPES, ext) ? MIME_TYPES[ext] : 'application/octet-stream';
+}
+
+/**
+ * Case-insensitive containment check (Windows rules apply on every host for win32-style
+ * paths, POSIX rules otherwise). Mirrors `tools/air-demo/serve.mjs` semantics.
+ */
+export function isPathInside(baseDir, candidatePath, platform = process.platform) {
+  const plat = platform === 'win32' ? path.win32 : path.posix;
+  const fold = platform === 'win32' ? (s) => s.toLowerCase() : (s) => s;
+  const resolveForPlatform = (value) => {
+    const s = String(value ?? '');
+    if (platform === 'win32') {
+      const { root } = plat.parse(s);
+      const isUnc = root.startsWith('\\\\');
+      const isDrive = /^[A-Za-z]:/.test(root);
+      if (isDrive || isUnc) return plat.resolve(s);
+      if (plat.isAbsolute(s)) return plat.resolve('C:\\', s);
+      return plat.resolve(s);
+    }
+    return plat.resolve(s);
+  };
+  const b = fold(resolveForPlatform(baseDir));
+  const c = fold(resolveForPlatform(candidatePath));
+  if (b === c) return true;
+  const prefix = b.endsWith(plat.sep) ? b : b + plat.sep;
+  return c.startsWith(prefix);
+}
+
+export function extractRawPathname(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) return null;
+  let s = rawUrl;
+  if (/^https?:\/\//i.test(s)) {
+    const schemeEnd = s.indexOf('://') + 3;
+    const slashIndex = s.indexOf('/', schemeEnd);
+    if (slashIndex === -1) return '/';
+    s = s.slice(slashIndex);
+  }
+  const hashIndex = s.indexOf('#');
+  if (hashIndex !== -1) s = s.slice(0, hashIndex);
+  const qIndex = s.indexOf('?');
+  if (qIndex !== -1) s = s.slice(0, qIndex);
+  return s;
+}
+
+function extractRawQueryValue(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const qIndex = rawUrl.indexOf('?');
+  if (qIndex === -1) return null;
+  const rest = rawUrl.slice(qIndex + 1);
+  const hashIndex = rest.indexOf('#');
+  const query = hashIndex === -1 ? rest : rest.slice(0, hashIndex);
+  return query;
+}
+
+/**
+ * Parse a raw query string into a plain map (last value wins, decoded leniently).
+ * Exposed for tests and for the runner page bootstrap contract.
+ */
+export function parseRawQuery(rawUrl) {
+  const query = extractRawQueryValue(rawUrl);
+  const out = {};
+  if (query === null || query === '') return out;
+  for (const pair of query.split('&')) {
+    if (!pair) continue;
+    const eq = pair.indexOf('=');
+    const rawKey = eq === -1 ? pair : pair.slice(0, eq);
+    const rawValue = eq === -1 ? '' : pair.slice(eq + 1);
+    let key = rawKey;
+    let value = rawValue;
+    try { key = decodeURIComponent(rawKey.replace(/\+/g, ' ')); } catch { /* keep raw */ }
+    try { value = decodeURIComponent(rawValue.replace(/\+/g, ' ')); } catch { /* keep raw */ }
+    out[key] = value;
+  }
+  return out;
+}
+
+const GAME_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * Validate a game id (single path segment). Throws TypeError on invalid input.
+ */
+export function validateGameId(gameId) {
+  if (typeof gameId !== 'string' || !GAME_ID_PATTERN.test(gameId)) {
+    throw new TypeError(`gameId must match ${GAME_ID_PATTERN}, got ${JSON.stringify(gameId)}`);
+  }
+  return gameId;
+}
+
+/**
+ * Resolve the absolute game site directory for a game id. Prefers `options.gameDir` when
+ * given; otherwise resolves `<gamesRoot>/<gameId>/site` (default gamesRoot is one level
+ * above the audit root, i.e. `../games` relative to `audit/`).
+ */
+export function resolveGameSiteDir(gameId, options = {}) {
+  validateGameId(gameId);
+  if (options.gameDir) return path.resolve(String(options.gameDir));
+  const gamesRoot = options.gamesRoot
+    ? path.resolve(String(options.gamesRoot))
+    : path.resolve(AUDIT_ROOT, '..', 'games');
+  return path.resolve(gamesRoot, gameId, 'site');
+}
+
+/**
+ * Pure request-path resolver. `options`:
+ *   { gameDir }          — served at `/game/<gameId>/...`; defaults resolved from gameId
+ *   { gameId }           — URL id (default `brick-breaker`)
+ *   { gamesRoot }        — games root for the default `gameDir` (default `../games`)
+ *   { auditRoot }        — audit tree root (default this repo's audit root)
+ *   { toolsRoot }        — air-sample-runner tools dir (default this module's directory)
+ * Returns `{ ok: true, filePath, rootDir, relativePath, mount }` or
+ * `{ ok: false, status, reason }`. The generated runner page resolves as
+ * `{ ok: true, virtualRunner: true, mount: 'runner', relativePath }` (no filePath).
+ *
+ * Query strings are stripped for resolution (cache-busting `?v=` never changes the file),
+ * but `?v=` is still surfaced via `cacheBust` for diagnostics.
+ */
+export function resolveSamplePath(rawUrl, options = {}) {
+  const rawPathname = extractRawPathname(rawUrl);
+  if (typeof rawPathname !== 'string' || rawPathname.length === 0) {
+    return { ok: false, status: 400, reason: 'empty request url or path' };
+  }
+  // Check raw (pre-normalization) segments first: WHATWG URL silently collapses `/../` and
+  // `/%2e%2e/` away, which would hide traversal intent.
+  for (const seg of rawPathname.split('/')) {
+    if (seg === '..' || /^%2e%2e$/i.test(seg) || /^\.%2e$/i.test(seg) || /^%2e\.$/i.test(seg)) {
+      return { ok: false, status: 403, reason: 'parent directory segment (..) forbidden' };
+    }
+  }
+
+  let pathname;
+  try {
+    pathname = decodeURIComponent(rawPathname);
+  } catch {
+    return { ok: false, status: 400, reason: 'malformed percent-encoding in path' };
+  }
+
+  if (pathname.includes('\0')) return { ok: false, status: 400, reason: 'NUL byte in path' };
+  if (pathname.includes('\\')) return { ok: false, status: 400, reason: 'backslash in path is forbidden' };
+  if (!pathname.startsWith('/')) return { ok: false, status: 400, reason: 'path must start with /' };
+  if (pathname.startsWith('//')) return { ok: false, status: 403, reason: 'protocol-relative or double-slash path forbidden' };
+
+  for (const seg of pathname.split('/')) {
+    if (seg === '..') return { ok: false, status: 403, reason: 'parent directory segment (..) forbidden' };
+  }
+
+  const segments = pathname.split('/').filter(Boolean);
+  const query = parseRawQuery(rawUrl);
+  const cacheBust = typeof query.v === 'string' && query.v.length > 0 ? query.v : null;
+
+  if (pathname === '/' || pathname === '/index.html' || pathname === RUNNER_PAGE_PATH) {
+    return { ok: true, virtualRunner: true, mount: 'runner', relativePath: 'runner', cacheBust, query };
+  }
+
+  const gameId = options.gameId || 'brick-breaker';
+  const gameDir = path.resolve(options.gameDir || resolveGameSiteDir(gameId, options));
+  const auditRoot = path.resolve(options.auditRoot || AUDIT_ROOT);
+  const toolsRoot = path.resolve(options.toolsRoot || RUNNER_TOOLS_ROOT);
+
+  let mount = null;
+  let mountDir = null;
+  let rel = '';
+
+  if (segments[0] === 'game') {
+    if (segments.length < 2 || segments[1] !== gameId) {
+      return { ok: false, status: 404, reason: 'unknown sample game' };
+    }
+    mount = 'game';
+    mountDir = gameDir;
+    rel = segments.slice(2).join('/') || 'index.html';
+  } else if (segments[0] === 'src' || segments[0] === 'crates') {
+    mount = segments[0];
+    mountDir = auditRoot;
+    rel = segments.join('/');
+  } else if (segments[0] === 'tools' && segments[1] === 'air-sample-runner') {
+    mount = 'tools';
+    mountDir = toolsRoot;
+    rel = segments.slice(2).join('/');
+  }
+
+  if (!mount) {
+    return { ok: false, status: 404, reason: 'unknown path mount' };
+  }
+
+  const filePath = path.resolve(mountDir, rel);
+  if (!isPathInside(mountDir, filePath)) {
+    return { ok: false, status: 403, reason: 'resolved path escapes mount root' };
+  }
+  return { ok: true, filePath, rootDir: mountDir, relativePath: rel, mount, cacheBust, query };
+}
+
+function sendText(res, status, text, extraHeaders = {}) {
+  res.writeHead(status, {
+    'content-type': 'text/plain; charset=utf-8',
+    'cache-control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(text);
+}
+
+/**
+ * HTTP request handler factory. `renderRunnerPage({ gameId, gameDir, baseUrl, query })`
+ * supplies the generated runner HTML (returns a string or a Promise<string>).
+ */
+export function createSampleRequestHandler(options = {}) {
+  const gameId = options.gameId || 'brick-breaker';
+  validateGameId(gameId);
+  const resolveOpts = {
+    gameId,
+    gameDir: options.gameDir,
+    gamesRoot: options.gamesRoot,
+    auditRoot: options.auditRoot,
+    toolsRoot: options.toolsRoot,
+  };
+  const renderRunnerPage = typeof options.renderRunnerPage === 'function'
+    ? options.renderRunnerPage
+    : null;
+
+  return function sampleRequestHandler(req, res) {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendText(res, 405, 'method not allowed\n', { allow: 'GET, HEAD' });
+      return;
+    }
+
+    const reqPathOnly = extractRawPathname(req.url || '/');
+    if (reqPathOnly === '/favicon.ico') {
+      res.writeHead(204, { 'cache-control': 'no-store' });
+      res.end();
+      return;
+    }
+
+    const resolved = resolveSamplePath(req.url || '/', resolveOpts);
+    if (!resolved.ok) {
+      sendText(res, resolved.status || 400, `${resolved.reason || 'bad request'}\n`);
+      return;
+    }
+
+    if (resolved.virtualRunner) {
+      if (!renderRunnerPage) {
+        sendText(res, 404, 'runner page renderer not configured\n');
+        return;
+      }
+      const baseUrl = `http://${req.headers.host || '127.0.0.1'}`;
+      Promise.resolve(renderRunnerPage({
+        gameId,
+        gameDir: resolveGameSiteDir(gameId, resolveOpts),
+        baseUrl,
+        query: resolved.query || {},
+        pathname: reqPathOnly,
+      })).then((html) => {
+        if (res.writableEnded) return;
+        const body = Buffer.from(String(html), 'utf8');
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': String(body.byteLength),
+          'cache-control': 'no-store',
+          'access-control-allow-origin': '*',
+        });
+        if (method === 'HEAD') res.end();
+        else res.end(body);
+      }).catch((err) => {
+        if (res.writableEnded) return;
+        sendText(res, 500, `runner page render failed: ${err && err.message ? err.message : String(err)}\n`);
+      });
+      return;
+    }
+
+    let realFile;
+    try {
+      const st = fs.statSync(resolved.filePath);
+      if (!st.isFile()) {
+        sendText(res, 404, 'not found\n');
+        return;
+      }
+      realFile = fs.realpathSync(resolved.filePath);
+      const realRoot = fs.realpathSync(resolved.rootDir);
+      if (!isPathInside(realRoot, realFile)) {
+        sendText(res, 403, 'forbidden: symlink escapes root\n');
+        return;
+      }
+    } catch (err) {
+      const code = err && err.code === 'ENOENT' ? 404 : 403;
+      sendText(res, code, code === 404 ? 'not found\n' : 'forbidden\n');
+      return;
+    }
+
+    const body = fs.readFileSync(realFile);
+    res.writeHead(200, {
+      'content-type': getMimeType(realFile),
+      'content-length': String(body.byteLength),
+      'cache-control': 'no-store',
+      'x-air-sample-cache-bust': resolved.cacheBust || '',
+      'access-control-allow-origin': '*',
+    });
+    if (method === 'HEAD') res.end();
+    else res.end(body);
+  };
+}
+
+/**
+ * Start the sample static server. Resolves `{ url, host, port, server, close, gameId, gameDir }`.
+ * `options.renderRunnerPage` is invoked with `{ gameId, gameDir, baseUrl, query }`.
+ */
+export async function startSampleServer(options = {}) {
+  const host = options.host || '127.0.0.1';
+  const port = Number.isInteger(options.port) && options.port >= 0 ? options.port : 0;
+  const gameId = options.gameId || 'brick-breaker';
+  validateGameId(gameId);
+  const gameDir = path.resolve(options.gameDir || resolveGameSiteDir(gameId, options));
+
+  let renderRunnerPage = options.renderRunnerPage || null;
+  if (!renderRunnerPage) {
+    const runnerPageModule = await import('./runner-page.mjs');
+    renderRunnerPage = runnerPageModule.renderRunnerPage;
+  }
+
+  const handler = createSampleRequestHandler({
+    gameId,
+    gameDir,
+    gamesRoot: options.gamesRoot,
+    auditRoot: options.auditRoot,
+    toolsRoot: options.toolsRoot,
+    renderRunnerPage,
+  });
+
+  const server = http.createServer(handler);
+
+  await new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, host);
+  });
+
+  const address = server.address();
+  const boundPort = address && typeof address === 'object' ? address.port : port;
+  const url = `http://${host}:${boundPort}`;
+
+  let closed = false;
+  const close = () => new Promise((resolve, reject) => {
+    if (closed) {
+      resolve();
+      return;
+    }
+    closed = true;
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    server.close((err) => (err ? reject(err) : resolve()));
+  });
+
+  return { url, host, port: boundPort, server, close, gameId, gameDir };
+}
+
+export const createSampleServer = startSampleServer;
+
+function parseServeArgs(argv = []) {
+  const options = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    const next = () => argv[++i];
+    switch (arg) {
+      case '--game-dir': options.gameDir = next(); break;
+      case '--game-id': options.gameId = next(); break;
+      case '--games-root': options.gamesRoot = next(); break;
+      case '--port': options.port = Number(next()); break;
+      case '--host': options.host = next(); break;
+      case '--help':
+      case '-h': options.help = true; break;
+      default: throw new Error(`unknown argument: ${arg}`);
+    }
+  }
+  return options;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  let options;
+  try {
+    options = parseServeArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(err && err.message ? err.message : String(err));
+    process.exit(1);
+  }
+  if (options.help) {
+    console.log('Usage: node tools/air-sample-runner/serve-sample.mjs --game-dir <dir> [--game-id brick-breaker] [--port 0] [--host 127.0.0.1]');
+    process.exit(0);
+  }
+  startSampleServer(options).then((srv) => {
+    console.log(`AIR sample server listening at ${srv.url}/runner (game ${srv.gameId} at ${srv.gameDir})`);
+    const shutdown = () => srv.close().then(() => process.exit(0));
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+  }).catch((err) => {
+    console.error(err && err.message ? err.message : String(err));
+    process.exit(1);
+  });
+}
