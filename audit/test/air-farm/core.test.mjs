@@ -316,3 +316,81 @@ test('auditCoreSource 正则字面量内含禁词不误报、除法与正则相�
   const hits = auditCoreSource('regex.mjs', src, { mode: 'air-core' });
   assert.deepEqual(hits, []);
 });
+
+test('auditCoreSource 控制头右括号后的正则内含 // 不吞掉同行 document', () => {
+  const src = 'if (input) /[//]/.test(input); document.title = 1;\n';
+  const hits = auditCoreSource('ctrl-regex.mjs', src, { mode: 'air-core' }).filter((h) => h.rule === 'no-dom-globals');
+  assert.deepEqual(hits.map((h) => h.line), [1]);
+});
+
+test('auditCoreSource 控制头右括号后的正则内含 /* 不吞掉后续多行真实代码', () => {
+  const src = [
+    'while (input) /[/*/]/.test(input);',
+    'const a = document.title;',
+    'const b = window.innerWidth;',
+    'import fs from "node:fs";',
+    '',
+  ].join('\n');
+  const hits = auditCoreSource('ctrl-regex2.mjs', src, { mode: 'air-core' });
+  assert.deepEqual(hits.filter((h) => h.rule === 'no-dom-globals').map((h) => h.line), [2, 3]);
+  assert.deepEqual(hits.filter((h) => h.rule === 'no-node-import').map((h) => h.line), [4]);
+});
+
+test('auditCoreSource if 头后正则含转义斜杠不吞掉下一行 document', () => {
+  const src = 'if (x) /https?:\\/\\//.test(s);\ndocument.title = 1;\n';
+  const hits = auditCoreSource('ctrl-regex3.mjs', src, { mode: 'air-core' }).filter((h) => h.rule === 'no-dom-globals');
+  assert.deepEqual(hits.map((h) => h.line), [2]);
+});
+
+test('auditCoreSource 函数调用与下标后的除法不被误判为正则吞掉 document', () => {
+  const src = [
+    'const q = foo() / 2; document.x = 1;',
+    'const r = arr[0] / 2;',
+    'document.y = 2;',
+    '',
+  ].join('\n');
+  const hits = auditCoreSource('div.mjs', src, { mode: 'air-core' }).filter((h) => h.rule === 'no-dom-globals');
+  assert.deepEqual(hits.map((h) => h.line), [1, 3]);
+});
+
+test('auditCoreSource no-node-import 覆盖裸内建名与 export-from 重导出', () => {
+  const src = [
+    'import fs from "fs";',
+    'import { readFileSync } from "fs";',
+    'const path = require("path");',
+    'const dyn = await import("node:os");',
+    'export { readFile } from "node:fs/promises";',
+    'export * from "fs";',
+    'export * as ns from "path";',
+    'import "crypto";',
+    'import promises from "fs/promises";',
+    '',
+  ].join('\n');
+  const hits = auditCoreSource('bare-builtin.mjs', src, { mode: 'air-core' }).filter((h) => h.rule === 'no-node-import');
+  assert.deepEqual(hits.map((h) => h.line), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+});
+
+test('auditCoreSource no-node-import 不误伤本地/三方模块与普通字符串常量', () => {
+  const src = [
+    'import local from "./local.mjs";',
+    'import lodash from "lodash";',
+    'const s = "fs";',
+    'const t = "node:fs";',
+    'export { x } from "./other.mjs";',
+    '',
+  ].join('\n');
+  const hits = auditCoreSource('ok-imports.mjs', src, { mode: 'air-core' }).filter((h) => h.rule === 'no-node-import');
+  assert.deepEqual(hits, []);
+});
+
+test('auditCoreSource 裸内建名拦截遵守 mode：node-only 不查、strict-webgl2 查', () => {
+  const src = 'import fs from "fs";\n';
+  assert.deepEqual(
+    auditCoreSource('mode.mjs', src, { mode: 'node-only' }).filter((h) => h.rule === 'no-node-import'),
+    [],
+  );
+  assert.equal(
+    auditCoreSource('mode.mjs', src, { mode: 'strict-webgl2' }).filter((h) => h.rule === 'no-node-import').length,
+    1,
+  );
+});

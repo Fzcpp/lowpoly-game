@@ -1,16 +1,22 @@
-// air-core 纯 JS 静态规则扫描（零依赖纯函数）。
+import { builtinModules } from 'node:module';
+
+// air-core 纯 JS 静态规则扫描（运行期零第三方依赖；仅 node:module 标准库自身用于内建名判定）。
 //
 // stripCommentsAndStrings(source, { keepStrings }) 使用字符状态机把注释（// 与 /* */）
 // 和字符串/模板字面量原始文本替换为等长空格（保留 \n / \r，因此行列号与原文件严格对齐）：
 // - 模板字符串 ${...} 表达式递归按代码扫描，内部代码保留、内部字符串/注释按规则抹除；
 // - 正则字面量采用「前一个有效 token」启发式识别（出现在 ( , = : [ ! & | ? { } ; 或 return/typeof
 //   等关键字之后视为正则），避免 /document/ 之类正则内容误报，同时保留 a / b 除法语义。
+//   控制语句右括号后（if/while/for/with/catch (...)）紧跟的 / 也视为正则起点：向后回溯配对 '('
+//   并检查其前关键字，普通函数调用 foo() / 2 与下标 arr[0] / 2 仍按除法处理，不会误判吞代码。
 //
 // 启发式边界（已知近似，不做完整 JS parser）：
 // 1. 正则与除法仅靠前导 token 判定，极特殊的标签模板/ASI 语境可能误判；
 // 2. 模板字符串里嵌套正则或注释含反引号的怪写法按常规语法近似；
 // 3. no-webgl1 只匹配 getContext('webgl1' | 'experimental-webgl') 直接字面量参数，
-//    变量拼接或模板插值生成的上下文名不在匹配范围。
+//    变量拼接或模板插值生成的上下文名不在匹配范围；
+// 4. no-node-import 覆盖 node: 前缀与裸内建名（含子路径，如 fs/promises）以及
+//    import/动态 import/require/export ... from 各种形态；变量拼接出的模块名不在匹配范围。
 
 export const NO_DOM_GLOBALS = Object.freeze([
   'document',
@@ -29,6 +35,8 @@ const REGEX_PRECEDING_WORDS = new Set([
   'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case',
   'yield', 'await', 'else', 'do', 'export', 'default',
 ]);
+// 控制语句头右括号后接正则字面量（if (x) /re/）。普通函数调用 foo() / 2 仍是除法，不在此列。
+const REGEX_CONTROL_WORDS = new Set(['if', 'while', 'for', 'with', 'catch']);
 
 export function stripCommentsAndStrings(source, options = {}) {
   const src = String(source ?? '');
@@ -45,6 +53,29 @@ export function stripCommentsAndStrings(source, options = {}) {
   const isIdentStart = (ch) => /[A-Za-z_$]/.test(ch);
   const isIdentPart = (ch) => /[A-Za-z0-9_$]/.test(ch);
 
+  const isAfterControlParen = (closeParenPos) => {
+    // 用已剥离文本 out 回溯：字符串/注释/正则内部的括号已被抹成空格，不会干扰配对。
+    let depth = 0;
+    let k = closeParenPos;
+    for (; k >= 0; k -= 1) {
+      const ch = out[k];
+      if (ch === ')') depth += 1;
+      else if (ch === '(') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+    }
+    if (k < 0) return false;
+    let j = k - 1;
+    while (j >= 0 && (out[j] === ' ' || out[j] === '\t' || out[j] === '\r' || out[j] === '\n')) {
+      j -= 1;
+    }
+    if (j < 0 || !isIdentPart(out[j])) return false;
+    let end = j + 1;
+    while (j >= 0 && isIdentPart(out[j])) j -= 1;
+    return REGEX_CONTROL_WORDS.has(out.slice(j + 1, end).join(''));
+  };
+
   const canStartRegex = (i) => {
     let j = i - 1;
     while (j >= 0 && (out[j] === ' ' || out[j] === '\t' || out[j] === '\r' || out[j] === '\n')) {
@@ -53,6 +84,7 @@ export function stripCommentsAndStrings(source, options = {}) {
     if (j < 0) return true;
     const ch = src[j];
     if (ch === '\n') return true;
+    if (ch === ')') return isAfterControlParen(j);
     if (isIdentPart(ch)) {
       let end = j + 1;
       while (j >= 0 && isIdentPart(src[j])) j -= 1;
@@ -185,6 +217,20 @@ export function stripCommentsAndStrings(source, options = {}) {
 
 const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+// 裸内建名与 node: 前缀在 Node 中等价解析（"fs" ≡ "node:fs"），统一去掉 node: 后比对，并覆盖子路径。
+const BUILTIN_BARE = new Set(
+  builtinModules.map((name) => String(name).replace(/^node:/, '')).filter(Boolean),
+);
+const BUILTIN_BARE_LIST = [...BUILTIN_BARE];
+
+const isBuiltinSpecifier = (specifier) => {
+  const raw = String(specifier ?? '');
+  const bare = raw.startsWith('node:') ? raw.slice('node:'.length) : raw;
+  if (!bare) return false;
+  if (BUILTIN_BARE.has(bare)) return true;
+  return BUILTIN_BARE_LIST.some((name) => bare.startsWith(`${name}/`));
+};
+
 const buildLineIndex = (source) => {
   const starts = [0];
   for (let i = 0; i < source.length; i += 1) {
@@ -238,11 +284,14 @@ export function auditCoreSource(relPath, source, rules = undefined) {
   };
 
   if (enabled.has('no-node-import')) {
+    // 在保字符串、去注释的文本上匹配 import/export-from/动态 import/require 形态，
+    // 再用 builtinModules 集合校验模块名（裸名与 node: 前缀、含子路径均拦截）。
     const patterns = [
-      /\bimport\s+["']node:[^"'\n]+["']/g,
-      /\bimport\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?(?:\{[^}]*\}|\*\s+as\s+[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*)\s+from\s*["']node:[^"'\n]+["']/g,
-      /\bimport\s*\(\s*["']node:[^"'\n]+["']\s*\)/g,
-      /\brequire\s*\(\s*["']node:[^"'\n]+["']\s*\)/g,
+      /\bimport\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?(?:\{[^}]*\}|\*\s+as\s+[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*)\s+from\s*(["'`])([^"'`\n]+)\1/g,
+      /\bexport\s+(?:\{[^}]*\}|\*(?:\s+as\s+[A-Za-z_$][\w$]*)?)\s+from\s*(["'`])([^"'`\n]+)\1/g,
+      /\bimport\s*(["'`])([^"'`\n]+)\1/g,
+      /\bimport\s*\(\s*(["'`])([^"'`\n]+)\1\s*\)/g,
+      /\brequire\s*\(\s*(["'`])([^"'`\n]+)\1\s*\)/g,
     ];
     const seen = new Set();
     for (const re of patterns) {
@@ -250,6 +299,8 @@ export function auditCoreSource(relPath, source, rules = undefined) {
       while ((m = re.exec(withStrings)) !== null) {
         const start = m.index;
         if (codeOnly[start] === ' ' || codeOnly[start] === '\t') continue;
+        const specifier = m[2];
+        if (!isBuiltinSpecifier(specifier)) continue;
         if (!seen.has(start)) {
           seen.add(start);
           pushHit('no-node-import', start);
