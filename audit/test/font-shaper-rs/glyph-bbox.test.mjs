@@ -121,6 +121,43 @@ test('M525: glyphBoundingBox throws structured GlyphBBoxError for missing glyph 
   assert.equal(shaper.getKerning('A', 'V'), 0);
 });
 
+test('M525 R1: U+FFFF sentinel and U+4E01 wrap-to-glyph-0 report no-glyph (2), never .notdef ink', async () => {
+  const shaper = await loadFontShaper(WASM_BYTES);
+
+  // (a) synthetic fixture: the format-4 sentinel maps U+FFFF to GlyphId(0) and the
+  // U+4E01 segment wraps to GlyphId(0); both must be no-glyph, buffer untouched.
+  shaper.openFont(buildOutlinedFont(), { fontSizePx: 16 });
+  assert.deepEqual(shaper.glyphBoundingBox('A'), { xMin: -20, yMin: -10, xMax: 580, yMax: 720 });
+  const advanceBefore = shaper.getAdvance('A');
+  for (const cp of [0xffff, '￿', 0x4e01]) {
+    assert.throws(() => shaper.glyphBoundingBox(cp), (err) => {
+      assert.ok(err instanceof GlyphBBoxError);
+      assert.equal(err.code, GLYPH_BBOX_NO_GLYPH);
+      assert.equal(err.reason, 'no-glyph');
+      assert.ok(err.message.includes('no-glyph'));
+      return true;
+    });
+    assert.equal(shaper.getAdvance('A'), advanceBefore, 'advance unaffected after rejection');
+  }
+  assert.deepEqual(shaper.glyphBoundingBox('A'), { xMin: -20, yMin: -10, xMax: 580, yMax: 720 });
+
+  // (b) real system font: Arial .notdef HAS ink, so pre-fix U+FFFF returned status 0
+  // with the .notdef box; post-fix it must throw GlyphBBoxError code 2.
+  const fontPath = 'C:/Windows/Fonts/arial.ttf';
+  if (fs.existsSync(fontPath)) {
+    shaper.openFont(fs.readFileSync(fontPath), { fontSizePx: 16 });
+    const aAdvance = shaper.getAdvance('A');
+    assert.throws(() => shaper.glyphBoundingBox(0xffff), (err) => {
+      assert.ok(err instanceof GlyphBBoxError);
+      assert.equal(err.code, GLYPH_BBOX_NO_GLYPH);
+      assert.equal(err.reason, 'no-glyph');
+      return true;
+    });
+    assert.equal(shaper.getAdvance('A'), aAdvance);
+    assert.ok(shaper.glyphBoundingBox('A').xMax > shaper.glyphBoundingBox('A').xMin);
+  }
+});
+
 test('M525: glyphBoundingBox before openFont fails the face guard and raw wasm export reports status 1 (no-face)', async () => {
   const shaper = await loadFontShaper(WASM_BYTES);
   assert.equal(typeof shaper.exports.fs_glyph_bbox, 'function');

@@ -270,7 +270,10 @@ mod tests {
         assert_eq!(face.glyph_index('A'), Some(ttf_parser::GlyphId(1)));
         assert_eq!(face.glyph_index('V'), Some(ttf_parser::GlyphId(2)));
         assert_eq!(face.glyph_index('\u{4E00}'), Some(ttf_parser::GlyphId(3)));
-        assert_eq!(face.glyph_index('\u{4E01}'), None);
+        // U+4E01's format-4 segment delta wraps to GlyphId(0); ttf-parser 0.25 returns
+        // Some(0) here (the M525 quirk), which glyph_bbox filters to NoGlyph.
+        assert_eq!(face.glyph_index('\u{4E01}'), Some(ttf_parser::GlyphId(0)));
+        assert_eq!(face.glyph_index('\u{4E02}'), None);
         assert_eq!(
             face.glyph_hor_advance(ttf_parser::GlyphId(1)),
             Some(600)
@@ -476,7 +479,9 @@ mod tests {
         assert_eq!(face.glyph_index('A'), Some(GlyphId(1)));
         assert_eq!(face.glyph_index('V'), Some(GlyphId(2)));
         assert_eq!(face.glyph_index('\u{4E00}'), Some(GlyphId(3)));
-        assert_eq!(face.glyph_index('\u{4E01}'), None);
+        // Same wrap-to-GlyphId(0) quirk as the base fixture (see above).
+        assert_eq!(face.glyph_index('\u{4E01}'), Some(GlyphId(0)));
+        assert_eq!(face.glyph_index('\u{4E02}'), None);
     }
 
     #[test]
@@ -587,6 +592,35 @@ mod tests {
         assert_eq!(engine.parse_face(0, 16.0), ShaperError::UnknownMagic.code());
         assert_eq!(engine.glyph_bbox(65), GlyphBBoxCode::NoFace.code());
         assert_eq!(engine.advance_output.as_slice(), &[-20.0f32, -10.0, 580.0, 720.0]);
+    }
+
+    #[test]
+    fn glyph_bbox_glyph0_cmap_results_report_no_glyph() {
+        // Glyph 0 (.notdef) HAS an outline in this fixture, so pre-fix the two
+        // GlyphId(0) cmap results below returned status 0 with that box.
+        let ttf = fixture::build_minimal_ttf_with_outlines();
+        let mut engine = Engine::new();
+        let ptr = engine.ensure_input_capacity(ttf.len() as u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(ttf.as_ptr(), ptr, ttf.len());
+        }
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_eq!(engine.glyph_bbox(65), 0);
+        assert_eq!(engine.advance_output.as_slice(), &[-20.0f32, -10.0, 580.0, 720.0]);
+
+        // U+FFFF hits the mandatory final segment (start=end=0xFFFF, idDelta=1,
+        // idRangeOffset=0), which ttf-parser maps to Some(GlyphId(0)).
+        assert_eq!(engine.glyph_bbox(0xFFFF), GlyphBBoxCode::NoGlyph.code());
+        // U+4E01 is a synthetic format-4 segment whose idDelta (-19969) wraps its
+        // code point to GlyphId(0) with idRangeOffset == 0 (non-sentinel path).
+        assert_eq!(engine.glyph_bbox(0x4E01), GlyphBBoxCode::NoGlyph.code());
+        assert_eq!(GlyphBBoxCode::NoGlyph.code(), 2);
+
+        // Failed queries leave the last successful bbox untouched (never .notdef's box).
+        assert_eq!(engine.advance_output.as_slice(), &[-20.0f32, -10.0, 580.0, 720.0]);
+        // Genuinely mapped glyphs still resolve after the rejections.
+        assert_eq!(engine.glyph_bbox(0x4E00), 0);
+        assert_eq!(engine.advance_output.as_slice(), &[0.0f32, -120.0, 1000.0, 880.0]);
     }
 
     #[test]

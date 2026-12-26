@@ -25,27 +25,28 @@ fn checksum(data: &[u8]) -> u32 {
 fn build_cmap_format4_subtable() -> Vec<u8> {
     let mut sub = Vec::new();
     push_u16(&mut sub, 4); // format
-    push_u16(&mut sub, 56); // length (14 header + 5*4 arrays + 2 reservedPad)
+    push_u16(&mut sub, 64); // length (14 header + 6*4 arrays + 2 reservedPad)
     push_u16(&mut sub, 0); // language
-    push_u16(&mut sub, 10); // segCountX2 (5 segments incl. sentinel)
+    push_u16(&mut sub, 12); // segCountX2 (6 segments incl. sentinel)
     push_u16(&mut sub, 8); // searchRange
     push_u16(&mut sub, 2); // entrySelector
-    push_u16(&mut sub, 2); // rangeShift
+    push_u16(&mut sub, 4); // rangeShift
 
-    for end in [65u16, 86, 0x4E00, 0x4E2D, 0xFFFF] {
+    for end in [65u16, 86, 0x4E00, 0x4E01, 0x4E2D, 0xFFFF] {
         push_u16(&mut sub, end);
     }
     push_u16(&mut sub, 0); // reservedPad
-    for start in [65u16, 86, 0x4E00, 0x4E2D, 0xFFFF] {
+    for start in [65u16, 86, 0x4E00, 0x4E01, 0x4E2D, 0xFFFF] {
         push_u16(&mut sub, start);
     }
-    for delta in [-64i16, -84, -19965, -20010, 1] {
+    // U+4E00(19968) maps to glyph 3, U+4E01(19969) wraps to glyph 0 (-19969), U+4E2D(20013) to 3.
+    for delta in [-64i16, -84, -19965, -19969, -20010, 1] {
         push_i16(&mut sub, delta);
     }
-    for _ in 0..5 {
+    for _ in 0..6 {
         push_u16(&mut sub, 0); // idRangeOffset
     }
-    assert_eq!(sub.len(), 56);
+    assert_eq!(sub.len(), 64);
     sub
 }
 
@@ -650,9 +651,13 @@ pub fn build_minimal_ttf_with_glyph_boxes(boxes: &[(u16, [i16; 4])]) -> Vec<u8> 
 }
 
 /// Outlined fixture: glyph 1 ('A') spans negative and positive x/y, glyph 2 ('V') sits in the
-/// positive quadrant, glyph 3 (CJK) carries a full-em box with a negative descender.
+/// positive quadrant, glyph 3 (CJK) carries a full-em box with a negative descender. Glyph 0
+/// (`.notdef`) also carries an outline so the `GlyphId(0)` regression is observable: pre-fix,
+/// `U+FFFF` (sentinel) and `U+4E01` (format-4 segment whose delta wraps to glyph 0) returned
+/// status 0 with this box; post-fix both report NoGlyph.
 pub fn build_minimal_ttf_with_outlines() -> Vec<u8> {
     build_minimal_ttf_with_glyph_boxes(&[
+        (0, [100, 200, 300, 400]),
         (1, [-20, -10, 580, 720]),
         (2, [10, 0, 600, 700]),
         (3, [0, -120, 1000, 880]),

@@ -1017,7 +1017,9 @@ impl FaceMetrics {
     /// box is the tight outline box computed by ttf-parser (`Face::glyph_bounding_box`, which
     /// covers `glyf` and CFF outlines). Unmapped code points do not fall back to `.notdef`; they
     /// report [`GlyphBBoxCode::NoGlyph`]. Combining marks are not special-cased here: the box is
-    /// whatever ink the mapped glyph outline has.
+    /// whatever ink the mapped glyph outline has. A cmap result of glyph 0 is reported as
+    /// [`GlyphBBoxCode::NoGlyph`] (ttf-parser's format-4 `idRangeOffset == 0` path can yield
+    /// `Some(GlyphId(0))` for the mandatory `U+FFFF` sentinel and for wrap-to-0 deltas).
     pub fn glyph_bbox(&self, code_point: u32) -> Result<[f32; 4], GlyphBBoxCode> {
         let Ok(face) = Face::parse(&self.font_bytes, self.face_index) else {
             return Err(GlyphBBoxCode::NoFace);
@@ -1025,7 +1027,7 @@ impl FaceMetrics {
         let Some(ch) = char::from_u32(code_point) else {
             return Err(GlyphBBoxCode::NoGlyph);
         };
-        let Some(glyph) = face.glyph_index(ch) else {
+        let Some(glyph) = face.glyph_index(ch).filter(|g| g.0 != 0) else {
             return Err(GlyphBBoxCode::NoGlyph);
         };
         let Some(rect) = face.glyph_bounding_box(glyph) else {
