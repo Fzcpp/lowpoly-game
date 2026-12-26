@@ -387,6 +387,14 @@ export function createFakeHostCanvas(initialWidth = 300, initialHeight = 150, op
   return canvas;
 }
 
+function isStrictHostCanvasSource(value) {
+  if (!value || typeof value !== 'object') return false;
+  if (typeof value.getContext !== 'function') return false;
+  if (typeof value.width !== 'number' || typeof value.height !== 'number') return false;
+  if (value._attrs || value.ownerDocument || typeof value.getAttribute === 'function') return false;
+  return true;
+}
+
 function createFake2DContext(canvas, opts) {
   const ops = [];
   const NON_PAINTING = new Set(['measureText', 'getImageData', 'beginPath', 'save', 'restore', 'translate', 'moveTo', 'lineTo', 'closePath']);
@@ -407,6 +415,9 @@ function createFake2DContext(canvas, opts) {
     'save', 'restore', 'translate', 'scale', 'rotate', 'setTransform', 'clip',
   ]) {
     ctx[name] = (...args) => {
+      if (opts.strictImageSource && name === 'drawImage' && !isStrictHostCanvasSource(args[0])) {
+        throw new TypeError("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': argument 1 is not a valid CanvasImageSource");
+      }
       ctx.opLog.push(name);
       ops.push({ name, args });
       if (!NON_PAINTING.has(name)) {
@@ -415,6 +426,15 @@ function createFake2DContext(canvas, opts) {
       if (opts.onDraw) opts.onDraw(name, args);
     };
   }
+
+  ctx.createPattern = (source, repetition) => {
+    if (opts.strictImageSource && !isStrictHostCanvasSource(source)) {
+      throw new TypeError("Failed to execute 'createPattern' on 'CanvasRenderingContext2D': argument 1 is not a valid CanvasImageSource");
+    }
+    ctx.opLog.push('createPattern');
+    ops.push({ name: 'createPattern', args: [source, repetition] });
+    return { source, repetition, setTransform() {} };
+  };
 
   ctx.measureText = (text) => {
     ctx.opLog.push('measureText');

@@ -141,6 +141,28 @@ function isHostCanvasLike(value) {
   return isObjectLike(value) && typeof value.getContext === 'function';
 }
 
+function isVirtualElementLike(value) {
+  if (!isObjectLike(value)) return false;
+  if (value.__airHostCanvas === true || value.__isFakeHostCanvas === true) return false;
+  if (value._attrs && typeof value._attrs.get === 'function') return true;
+  if (value.attributes && typeof value.attributes.get === 'function') return true;
+  if (value.ownerDocument && typeof value.getAttribute === 'function') return true;
+  if (typeof value.getAttribute === 'function' && typeof value.setAttribute === 'function') {
+    const fnSrc = typeof value.getContext === 'function' ? Function.prototype.toString.call(value.getContext) : '';
+    if (fnSrc.includes('[native code]')) return false;
+    return true;
+  }
+  return looksLikeCanvasElement(value) && typeof value.getAttribute !== 'function';
+}
+
+function readAttrsMapLike(element) {
+  if (!element || typeof element !== 'object') return null;
+  if (element._attrs && typeof element._attrs === 'object') return element._attrs;
+  if (element.attributes && typeof element.attributes.get === 'function') return element.attributes;
+  if (element.attributes && typeof element.attributes === 'object') return element.attributes;
+  return null;
+}
+
 function resolveFactoryFromEnv(env) {
   if (!env || typeof env !== 'object') return null;
 
@@ -372,12 +394,27 @@ export function createCanvasBackend(options = {}) {
 
   function resolveDrawSourceForBackend(source) {
     if (!isObjectLike(source)) return source;
+    if (source.__airHostCanvas === true) return source;
     const direct = unwrapSource(source);
-    if (direct !== source) return direct;
-    if (source._source) return unwrapSource(source._source);
-    if (source.attrs && source.attrs.canvasRef) return unwrapSource(source.attrs.canvasRef);
-    if (isHostCanvasLike(source)) return source;
-    if (looksLikeCanvasElement(source)) {
+    if (direct !== source) return resolveDrawSourceForBackend(direct);
+    if (source._source && source._source !== source) return resolveDrawSourceForBackend(source._source);
+    const attrsMap = readAttrsMapLike(source);
+    if (attrsMap && typeof attrsMap.get === 'function' && attrsMap.get('canvasRef')) {
+      return resolveDrawSourceForBackend(attrsMap.get('canvasRef'));
+    }
+    if (source.attrs && source.attrs.canvasRef) return resolveDrawSourceForBackend(source.attrs.canvasRef);
+
+    const rec = records.get(source);
+    if (rec) {
+      if (rec.webgl2Context && !rec.context2d) {
+        return rec.webgl2Context.canvas && isObjectLike(rec.webgl2Context.canvas) ? rec.webgl2Context.canvas : source;
+      }
+      const host = ensureHostCanvas(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'drawSource');
+      return host || source;
+    }
+
+    if (isHostCanvasLike(source) && !isVirtualElementLike(source)) return source;
+    if (looksLikeCanvasElement(source) || isVirtualElementLike(source)) {
       const host = getOrCreateHostCanvas(source);
       if (host) return host;
     }
@@ -532,9 +569,8 @@ export function createCanvasBackend(options = {}) {
       );
     }
 
-    let hostCanvas = rec && rec.context2d ? rec.hostCanvas : null;
-    if (!hostCanvas) {
-      if (rec && rec.webgl2Context) {
+    if (rec && rec.webgl2Context) {
+      if (!rec.context2d) {
         errors += 1;
         throw createCanvasHostError(
           Error,
@@ -543,11 +579,12 @@ export function createCanvasBackend(options = {}) {
           { kind: 'webgl2', mime },
         );
       }
-      const width = readDimension(canvasEl, 'width');
-      const height = readDimension(canvasEl, 'height');
-      const targetRec = rec || getOrCreateRecord(canvasEl, 'toDataURL');
-      hostCanvas = ensureHostCanvas(targetRec, width, height, 'toDataURL');
     }
+
+    const width = readDimension(canvasEl, 'width');
+    const height = readDimension(canvasEl, 'height');
+    const targetRec = rec || getOrCreateRecord(canvasEl, 'toDataURL');
+    const hostCanvas = ensureHostCanvas(targetRec, width, height, 'toDataURL');
 
     if (typeof hostCanvas.toDataURL !== 'function') {
       if (typeof hostCanvas.convertToBlob === 'function' && opts.asyncToDataURL !== true) {
@@ -590,9 +627,9 @@ export function createCanvasBackend(options = {}) {
     if (!isObjectLike(canvasElOrInput)) return null;
     const rec = records.get(canvasElOrInput);
     if (rec) {
-      return rec.context2d || rec.directHostCanvas ? rec.hostCanvas : null;
+      return rec.hostCanvas || null;
     }
-    if (isHostCanvasLike(canvasElOrInput) && (canvasElOrInput.__airHostCanvas || !looksLikeCanvasElement(canvasElOrInput))) {
+    if (isHostCanvasLike(canvasElOrInput) && (canvasElOrInput.__airHostCanvas || !isVirtualElementLike(canvasElOrInput))) {
       return unwrapSource(canvasElOrInput);
     }
     if (isHostCanvasLike(canvasElOrInput.hostCanvas)) {
@@ -613,6 +650,7 @@ export function createCanvasBackend(options = {}) {
   }
 
   function getRawContext2D(canvasEl) {
+    assertUsable('getRawContext2D');
     if (!isObjectLike(canvasEl)) return null;
     const rec = records.get(canvasEl);
     if (rec && rec.rawContext2d) return rec.rawContext2d;
@@ -620,7 +658,10 @@ export function createCanvasBackend(options = {}) {
   }
 
   function getDirtyVersion(canvasElOrInput) {
+    assertUsable('getDirtyVersion');
     if (!isObjectLike(canvasElOrInput)) return null;
+    const rec = records.get(canvasElOrInput);
+    if (rec) return rec.dirtyVersion;
     if (typeof canvasElOrInput.__drawVersion === 'function') {
       try {
         return canvasElOrInput.__drawVersion();
@@ -634,16 +675,14 @@ export function createCanvasBackend(options = {}) {
     if (typeof canvasElOrInput.dirtyVersion === 'number' && Number.isFinite(canvasElOrInput.dirtyVersion)) {
       return canvasElOrInput.dirtyVersion;
     }
-    if (typeof canvasElOrInput.getDirtyVersion === 'function' && canvasElOrInput !== api && !records.has(canvasElOrInput)) {
+    if (typeof canvasElOrInput.getDirtyVersion === 'function' && canvasElOrInput !== api) {
       try {
-        const v = canvasElOrInput.getDirtyVersion(canvasElOrInput);
+        const v = canvasElOrInput.getDirtyVersion();
         return typeof v === 'number' && Number.isFinite(v) ? v : null;
       } catch {
         return null;
       }
     }
-    const rec = records.get(canvasElOrInput);
-    if (rec) return rec.dirtyVersion;
     return null;
   }
 
@@ -668,6 +707,7 @@ export function createCanvasBackend(options = {}) {
   }
 
   function release(canvasEl) {
+    assertUsable('release');
     if (!isObjectLike(canvasEl)) return false;
     const rec = records.get(canvasEl);
     if (!rec) return false;
@@ -696,6 +736,7 @@ export function createCanvasBackend(options = {}) {
   }
 
   function getCanvasElements() {
+    assertUsable('getCanvasElements');
     const out = [];
     for (const rec of allRecords) {
       if (rec.context2d) out.push(rec.element);
@@ -704,6 +745,7 @@ export function createCanvasBackend(options = {}) {
   }
 
   function getPrimaryElement() {
+    assertUsable('getPrimaryElement');
     const list = getCanvasElements();
     return list.length > 0 ? list[0] : null;
   }

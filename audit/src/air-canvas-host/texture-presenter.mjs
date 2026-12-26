@@ -36,8 +36,18 @@
 //   different active unit selected.
 // - Previous ACTIVE_TEXTURE, TEXTURE_2D binding on that unit, and UNPACK_* pixelStorei values are
 //   snapshotted via real WebGL2 getParameter before mutating and restored in finally (on both
-//   success and failure). When textureManager is used, its own bind cache is invalidated afterwards
-//   so external restoration of bindings never leaves a stale cache hit.
+//   success and failure). When textureManager is used with a non-zero unit, unit 0 TEXTURE_BINDING_2D
+//   is also snapshotted and restored because air-texture createTexture binds on unit 0 internally.
+//   textureManager's own bind cache is invalidated afterwards so external restoration of bindings
+//   never leaves a stale cache hit.
+//
+// Readiness and resize atomicity:
+// - getTextureHandle() returns a live WebGLTexture only when the resolved entry is ready.
+// - draw() requires a ready entry (or explicit opts.handle) and throws TEXTURE_NOT_READY otherwise;
+//   exceptions from drawFn / drawTextureQuad / compositeLayer are wrapped in DRAW_FAILED.
+// - Zero-size uploads release any previously allocated GPU texture and mark the entry not ready.
+// - Resize allocates and uploads a NEW texture before releasing the old one: if texStorage2D or
+//   texSubImage2D fails, the previous texture, handle, dimensions and ready state stay intact.
 
 import {
   RENDER_KIND,
@@ -258,12 +268,50 @@ export function createCanvasTexturePresenter(options = {}) {
     }
   }
 
-  function bindOnActiveUnit(entry) {
-    if (entry.manager && typeof entry.manager.bindTexture === 'function') {
-      entry.manager.bindTexture(entry.texId, defaultUnit);
-    } else {
-      gl.bindTexture(TEXTURE_2D, entry.handle);
+  function captureUnit0Binding() {
+    const unit0Enum = TEXTURE0;
+    const capture = { unitEnum: unit0Enum, bound: null, readable: false };
+    if (typeof gl.getParameter !== 'function') return capture;
+    let active = unit0Enum;
+    try {
+      const a = gl.getParameter(ACTIVE_TEXTURE);
+      if (typeof a === 'number' && a >= TEXTURE0) active = a;
+    } catch {
+      // use default active unit fallback
     }
+    try {
+      gl.activeTexture(unit0Enum);
+      capture.bound = gl.getParameter(TEXTURE_BINDING_2D) || null;
+      capture.readable = true;
+    } catch {
+      capture.readable = false;
+    } finally {
+      try {
+        gl.activeTexture(active);
+      } catch {
+        // best-effort active unit restore during capture
+      }
+    }
+    return capture;
+  }
+
+  function restoreUnit0Binding(unit0Snapshot, finalActiveEnum) {
+    if (!unit0Snapshot || !unit0Snapshot.readable) return;
+    try {
+      gl.activeTexture(unit0Snapshot.unitEnum);
+      gl.bindTexture(TEXTURE_2D, unit0Snapshot.bound || null);
+    } finally {
+      gl.activeTexture(finalActiveEnum);
+    }
+  }
+
+  function bindOnActiveUnit(entry) {
+    const handle = getHandleForEntry(entry, false);
+    if (!handle) {
+      throw createCanvasHostError(Error, CODES.TEXTURE_NOT_READY, 'createCanvasTexturePresenter.upload: entry texture handle is unavailable');
+    }
+    gl.activeTexture(TEXTURE0 + defaultUnit);
+    gl.bindTexture(TEXTURE_2D, handle);
   }
 
   function applyUnpackState() {
@@ -278,52 +326,40 @@ export function createCanvasTexturePresenter(options = {}) {
     entry.manager = externalTextureManager;
     const unitEnum = TEXTURE0 + defaultUnit;
     const snapshot = captureGlSnapshot(unitEnum);
-    let createdViaManager = false;
-    let oldHandle = null;
-
+    const unit0Snapshot = entry.manager && defaultUnit !== 0 ? captureUnit0Binding() : null;
     const prevTexId = entry.texId;
     const prevHandle = entry.handle;
-    const prevManager = entry.manager;
+    let newTexId = null;
+    let newHandle = null;
+    let createdViaManager = false;
+    let succeeded = false;
 
     try {
       if (entry.manager) {
         // Do not pass `key` to textureManager.createTexture: air-texture keys are immutable
         // in width/height. We own an unkeyed texture and release/recreate on resize.
         invalidateManagerBindCache(entry.manager);
-        const newTexId = entry.manager.createTexture({
+        newTexId = entry.manager.createTexture({
           width,
           height,
           format: formatName,
           filter: filterMode,
           wrap: wrapMode,
         });
-        entry.texId = newTexId;
-        entry.handle = typeof entry.manager.getTextureHandle === 'function'
-          ? entry.manager.getTextureHandle(newTexId)
-          : (typeof entry.manager.getHandle === 'function' ? entry.manager.getHandle(newTexId) : null);
         createdViaManager = true;
-        if (!entry.handle) {
+        newHandle = getManagerHandle(entry.manager, newTexId);
+        if (!newHandle) {
           throw new Error('textureManager.getTextureHandle is unavailable');
         }
-        if (prevTexId !== null && prevTexId !== newTexId && typeof entry.manager.release === 'function') {
-          try {
-            entry.manager.release(prevTexId);
-          } catch {
-            // old texture release best-effort during resize
-          }
-        }
-        // Bind the newly created texture on the target unit for upload (manager caches unit 0 only).
         gl.activeTexture(unitEnum);
-        gl.bindTexture(TEXTURE_2D, entry.handle);
+        gl.bindTexture(TEXTURE_2D, newHandle);
         invalidateManagerBindCache(entry.manager);
       } else {
-        const newHandle = gl.createTexture();
+        newHandle = gl.createTexture();
         if (!newHandle) {
           throw new Error('gl.createTexture returned null');
         }
-        oldHandle = prevHandle;
-        entry.texId = newHandle;
-        entry.handle = newHandle;
+        newTexId = newHandle;
         gl.activeTexture(unitEnum);
         gl.bindTexture(TEXTURE_2D, newHandle);
         gl.texStorage2D(TEXTURE_2D, 1, formatSpec.internalFormat, width, height);
@@ -339,43 +375,58 @@ export function createCanvasTexturePresenter(options = {}) {
         }
       }
 
-      // Upload immediately while snapshot + storage context is intact (single state save/restore).
+      // Upload into the NEW texture before touching the previous texture or entry binding.
       applyUnpackState();
       gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, formatSpec.format, TYPE_UNSIGNED_BYTE, source);
 
-      if (!createdViaManager && oldHandle) {
-        gl.deleteTexture(oldHandle);
-      }
-      oldHandle = null;
-
+      entry.texId = newTexId;
+      entry.handle = newHandle;
       entry.width = width;
       entry.height = height;
       storageAllocations += 1;
       if (isResize) resizeReallocations += 1;
-      return;
+      succeeded = true;
     } catch (err) {
-      if (createdViaManager && entry.manager && entry.texId !== null && entry.texId !== prevTexId) {
+      // Clean up only the partially created new texture; entry still points at the old texture.
+      if (createdViaManager && entry.manager && newTexId !== null && newTexId !== prevTexId) {
         try {
-          entry.manager.release(entry.texId);
-        } catch {
-          // cleanup best-effort
+          entry.manager.release(newTexId);
+        } catch (cleanupErr) {
+          recordError(cleanupErr);
         }
-      } else if (!createdViaManager && entry.handle && entry.handle !== prevHandle) {
+      } else if (!createdViaManager && newHandle && newHandle !== prevHandle) {
         try {
-          gl.deleteTexture(entry.handle);
-        } catch {
-          // cleanup best-effort
+          gl.deleteTexture(newHandle);
+        } catch (cleanupErr) {
+          recordError(cleanupErr);
         }
       }
-      entry.texId = prevTexId;
-      entry.handle = prevHandle;
-      entry.manager = prevManager;
       throw err;
     } finally {
       try {
         restoreGlSnapshot(snapshot);
+        restoreUnit0Binding(unit0Snapshot, snapshot.activeTexture);
       } finally {
         invalidateManagerBindCache(entry.manager);
+      }
+    }
+
+    if (succeeded) {
+      if (entry.manager) {
+        if (prevTexId !== null && prevTexId !== newTexId && typeof entry.manager.release === 'function') {
+          try {
+            entry.manager.release(prevTexId);
+          } catch (err) {
+            recordError(err);
+          }
+        }
+        invalidateManagerBindCache(entry.manager);
+      } else if (prevHandle && prevHandle !== newHandle) {
+        try {
+          if (prevHandle.deleted !== true) gl.deleteTexture(prevHandle);
+        } catch (err) {
+          recordError(err);
+        }
       }
     }
   }
@@ -423,7 +474,7 @@ export function createCanvasTexturePresenter(options = {}) {
         recordError(err);
       }
       invalidateManagerBindCache(entry.manager);
-    } else if (entry.handle) {
+    } else if (entry.handle && entry.handle.deleted !== true) {
       try {
         gl.deleteTexture(entry.handle);
       } catch (err) {
@@ -526,6 +577,15 @@ export function createCanvasTexturePresenter(options = {}) {
         CODES.BACKING_UNAVAILABLE,
         'createCanvasTexturePresenter.upload: no canvas element or host canvas supplied (pass canvasEl, { canvasEl, backend }, a host canvas with getContext, or options.backend)',
         { field: 'canvasEl' },
+      );
+    }
+
+    if (backend && typeof backend !== 'function' && (typeof backend !== 'object' || (typeof backend.getOrCreateHostCanvas !== 'function' && typeof backend.getHostCanvas !== 'function' && typeof backend.getContext !== 'function'))) {
+      throw createCanvasHostError(
+        TypeError,
+        CODES.INVALID_BACKEND,
+        'createCanvasTexturePresenter.upload: backend must be a function or expose getContext/getHostCanvas',
+        { received: typeof backend },
       );
     }
 
@@ -691,11 +751,18 @@ export function createCanvasTexturePresenter(options = {}) {
 
     if (width <= 0 || height <= 0) {
       const zeroEntry = findOrCreateEntry(resolved, canvas, opts);
+      zeroEntry.element = resolved.element || zeroEntry.element;
+      zeroEntry.canvas = canvas;
+      if (zeroEntry.texId !== null || zeroEntry.handle) {
+        destroyEntryGpu(zeroEntry);
+      }
       zeroEntry.ready = false;
       zeroEntry.hasUploaded = false;
       zeroEntry.width = width;
       zeroEntry.height = height;
-      return buildUploadResult(zeroEntry, false, 'zero-size', width, height, false, 0);
+      const result = buildUploadResult(zeroEntry, false, 'zero-size', width, height, false, 0);
+      zeroEntry.lastResult = result;
+      return result;
     }
 
     const maxSize = resolveEffectiveMaxSize();
@@ -716,7 +783,7 @@ export function createCanvasTexturePresenter(options = {}) {
     const dirtyInfo = resolveDirtyVersion(resolved, resolved.element, canvas);
     const sizeChanged = !entry.hasUploaded || entry.width !== width || entry.height !== height;
     const modeChanged = entry.dirtyMode !== null && entry.dirtyMode !== dirtyInfo.mode;
-    let contentDirty = sizeChanged || !entry.hasUploaded || entry.forceNextUpload;
+    let contentDirty = sizeChanged || !entry.hasUploaded || !entry.ready || entry.forceNextUpload;
 
     if (!contentDirty) {
       if (dirtyInfo.mode === 'always') {
@@ -737,32 +804,28 @@ export function createCanvasTexturePresenter(options = {}) {
     }
 
     if (sizeChanged) {
-      const hadPreviousUpload = entry.hasUploaded;
-      if (entry.hasUploaded) {
-        destroyEntryGpu(entry);
-      }
+      const hadPreviousGpu = entry.texId !== null || Boolean(entry.handle);
       try {
-        allocateStorage(entry, width, height, canvas, hadPreviousUpload);
+        allocateStorage(entry, width, height, canvas, hadPreviousGpu);
       } catch (err) {
-        entry.width = 0;
-        entry.height = 0;
-        entry.ready = false;
+        // Keep the previous good texture, dimensions and ready flag intact on resize failure.
         const wrapped = createCanvasHostError(
           Error,
           CODES.UPLOAD_FAILED,
           `createCanvasTexturePresenter.upload: texture allocation/upload failed for ${width}x${height}: ${err && err.message ? err.message : String(err)}`,
-          { width, height },
+          { width, height, previousWidth: entry.width, previousHeight: entry.height },
           err,
         );
         recordError(wrapped);
         throw wrapped;
       }
-      if (hadPreviousUpload) entry.reallocations += 1;
+      if (hadPreviousGpu) entry.reallocations += 1;
     } else {
       try {
         uploadSource(entry, canvas);
       } catch (err) {
         entry.ready = false;
+        entry.forceNextUpload = true;
         const wrapped = createCanvasHostError(
           Error,
           CODES.UPLOAD_FAILED,
@@ -787,7 +850,7 @@ export function createCanvasTexturePresenter(options = {}) {
     if (opts.frameId !== undefined) entry.frameId = opts.frameId;
 
     const action = sizeChanged
-      ? (entry.uploads === 1 && entry.reallocations === 0 ? 'created' : 'resized')
+      ? (entry.reallocations === 0 ? 'created' : 'resized')
       : 'uploaded';
     const result = buildUploadResult(entry, true, action, width, height, entry.reallocations > 0 && sizeChanged, width * height * formatSpec.bytesPerPixel);
     entry.lastResult = result;
@@ -845,17 +908,33 @@ export function createCanvasTexturePresenter(options = {}) {
     return primaryEntry;
   }
 
+  function getManagerHandle(manager, texId) {
+    if (!manager || texId === null || texId === undefined) return null;
+    if (typeof manager.has === 'function') {
+      try {
+        if (!manager.has(texId)) return null;
+      } catch {
+        return null;
+      }
+    }
+    try {
+      if (typeof manager.getTextureHandle === 'function') return manager.getTextureHandle(texId);
+      if (typeof manager.getHandle === 'function') return manager.getHandle(texId);
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
   function buildUploadResult(entry, uploaded, reason, width, height, resized, uploadedBytes) {
-    const handle = entry.manager && entry.texId !== null && typeof entry.manager.getTextureHandle === 'function'
-      ? entry.manager.getTextureHandle(entry.texId)
-      : entry.handle;
+    const handle = getHandleForEntry(entry, true);
     return {
       ok: true,
       uploaded,
       skipped: !uploaded,
       reason,
       resized: Boolean(resized),
-      texId: entry.texId,
+      texId: handle ? entry.texId : null,
       handle,
       texture: handle,
       width,
@@ -877,40 +956,70 @@ export function createCanvasTexturePresenter(options = {}) {
     return null;
   }
 
-  function getHandleForEntry(entry) {
+  function getHandleForEntry(entry, requireReady = true) {
     if (!entry || entry.disposed) return null;
-    if (entry.manager && entry.texId !== null) {
-      if (typeof entry.manager.getTextureHandle === 'function') return entry.manager.getTextureHandle(entry.texId);
-      if (typeof entry.manager.getHandle === 'function') return entry.manager.getHandle(entry.texId);
+    if (requireReady && !entry.ready) return null;
+    if (entry.texId === null || entry.texId === undefined) return null;
+    if (entry.manager) {
+      const handle = getManagerHandle(entry.manager, entry.texId);
+      if (!handle) {
+        entry.texId = null;
+        entry.handle = null;
+        entry.ready = false;
+        entry.hasUploaded = false;
+        return null;
+      }
+      return handle;
     }
+    if (!entry.handle || entry.handle.deleted === true) return null;
     return entry.handle;
+  }
+
+  function getLiveTexIdForEntry(entry, requireReady = true) {
+    const handle = getHandleForEntry(entry, requireReady);
+    return handle ? entry.texId : null;
+  }
+
+  function resolveEntryFromArg(keyOrEntry) {
+    if (isObjectLike(keyOrEntry)) {
+      if (entries.get(keyOrEntry.key) === keyOrEntry) return keyOrEntry;
+      if (keyOrEntry.key !== undefined && keyOrEntry.key !== null) {
+        const strKey = `key:${typeof keyOrEntry.key}:${String(keyOrEntry.key)}`;
+        if (entries.has(strKey)) return entries.get(strKey);
+      }
+      if (keyOrEntry.id !== undefined && keyOrEntry.id !== null) {
+        for (const entry of entries.values()) {
+          if (entry.id === keyOrEntry.id) return entry;
+        }
+      }
+      return null;
+    }
+    const strKey = `key:${typeof keyOrEntry}:${String(keyOrEntry)}`;
+    if (entries.has(strKey)) return entries.get(strKey);
+    return null;
   }
 
   function getTextureId(keyOrEntry) {
     if (disposed) return null;
     if (keyOrEntry !== undefined && keyOrEntry !== null) {
-      if (isObjectLike(keyOrEntry) && keyOrEntry.id !== undefined && entries.get(keyOrEntry.key) === keyOrEntry) {
-        return keyOrEntry.texId;
-      }
-      const strKey = isObjectLike(keyOrEntry) ? null : `key:${typeof keyOrEntry}:${String(keyOrEntry)}`;
-      if (strKey && entries.has(strKey)) return entries.get(strKey).texId;
+      const resolved = resolveEntryFromArg(keyOrEntry);
+      if (resolved) return getLiveTexIdForEntry(resolved);
       for (const entry of entries.values()) {
-        if (entry.texId === keyOrEntry || entry.handle === keyOrEntry) return entry.texId;
+        if (entry.texId === keyOrEntry || entry.handle === keyOrEntry) return getLiveTexIdForEntry(entry);
       }
     }
     const entry = resolvePrimaryEntry();
-    return entry ? entry.texId : null;
+    return entry ? getLiveTexIdForEntry(entry) : null;
   }
 
   function getTextureHandle(keyOrEntry) {
     if (disposed) return null;
     if (keyOrEntry !== undefined && keyOrEntry !== null) {
-      if (isObjectLike(keyOrEntry) && keyOrEntry.id !== undefined) return getHandleForEntry(keyOrEntry);
-      const strKey = isObjectLike(keyOrEntry) ? null : `key:${typeof keyOrEntry}:${String(keyOrEntry)}`;
-      if (strKey && entries.has(strKey)) return getHandleForEntry(entries.get(strKey));
+      const resolved = resolveEntryFromArg(keyOrEntry);
+      if (resolved) return getHandleForEntry(resolved, true);
     }
     const entry = resolvePrimaryEntry();
-    return entry ? getHandleForEntry(entry) : null;
+    return entry ? getHandleForEntry(entry, true) : null;
   }
 
   function getTextureInfo() {
@@ -932,9 +1041,9 @@ export function createCanvasTexturePresenter(options = {}) {
         orientation: PRESENTER_ORIENTATION.origin,
       };
     }
-    const handle = getHandleForEntry(entry);
+    const handle = getHandleForEntry(entry, true);
     return {
-      texId: entry.texId,
+      texId: handle ? entry.texId : null,
       handle,
       texture: handle,
       width: entry.width,
@@ -975,9 +1084,22 @@ export function createCanvasTexturePresenter(options = {}) {
       rect = Array.from(targetOrOptions);
     }
 
-    if (isObjectLike(targetOrOptions) && targetOrOptions.aPosSize) {
-      const base = isObjectLike(targetOrOptions.instance) ? targetOrOptions.instance : {};
-      return writeInstanceInto(base, targetOrOptions);
+    const fieldSource = isObjectLike(targetOrOptions) && (targetOrOptions.aPosSize || isObjectLike(targetOrOptions.instance))
+      ? targetOrOptions
+      : null;
+
+    if (fieldSource) {
+      const mergedOpts = { ...targetOrOptions };
+      if (isObjectLike(targetOrOptions.instance)) {
+        for (const [k, v] of Object.entries(targetOrOptions.instance)) {
+          if (mergedOpts[k] === undefined) mergedOpts[k] = v;
+        }
+      }
+      const fields = defaultQuadFields(mergedOpts, mergedOpts.aPosSize || (isObjectLike(targetOrOptions.instance) ? targetOrOptions.instance.aPosSize : null) || rect);
+      applyQuadFieldOverrides(fields, targetOrOptions);
+      if (isObjectLike(targetOrOptions.instance)) applyQuadFieldOverrides(fields, targetOrOptions.instance);
+      const out = new Float32Array(INSTANCE_STRIDE_FLOATS);
+      return writeInstanceInto(out, fields);
     }
 
     if (isObjectLike(targetOrOptions) && (targetOrOptions.rect || targetOrOptions.x !== undefined || targetOrOptions.width !== undefined) && !Array.isArray(targetOrOptions)) {
@@ -989,94 +1111,129 @@ export function createCanvasTexturePresenter(options = {}) {
       rect = [rectArg.x, rectArg.y, rectArg.width, rectArg.height];
     }
 
+    const fields = defaultQuadFields(opts, rect);
+    applyQuadFieldOverrides(fields, opts);
+    const out = isObjectLike(targetOrOptions) && ArrayBuffer.isView(targetOrOptions) && targetOrOptions.length >= INSTANCE_STRIDE_FLOATS
+      ? targetOrOptions
+      : new Float32Array(INSTANCE_STRIDE_FLOATS);
+    return writeInstanceInto(out, fields);
+  }
+
+  function defaultQuadFields(opts, rectInput) {
+    let rect = rectInput;
     if (!rect || rect.length < 4) {
       const vp = queryParam(gl.VIEWPORT !== undefined ? gl.VIEWPORT : 0x0ba2, null);
       const glWidth = Array.isArray(vp) || ArrayBuffer.isView(vp) ? Number(vp[2]) : Number(gl.drawingBufferWidth);
       const glHeight = Array.isArray(vp) || ArrayBuffer.isView(vp) ? Number(vp[3]) : Number(gl.drawingBufferHeight);
-      rect = opts.x !== undefined
+      rect = opts.x !== undefined && opts.width !== undefined
         ? [opts.x, opts.y || 0, opts.width, opts.height]
         : [0, 0, Number.isFinite(glWidth) && glWidth > 0 ? glWidth : 0, Number.isFinite(glHeight) && glHeight > 0 ? glHeight : 0];
     }
 
     const entry = resolvePrimaryEntry();
-    const texId = opts.texId !== undefined ? opts.texId : (entry ? entry.texId : null);
-    // For air-render MAIN_VERTEX_SHADER (top-left CSS quad, vQuadUv.y=0 at top):
-    // flipY=false texture -> flags=0, uvRect [0,0,1,1]. Fullscreen GL pass consumers
-    // should read getUvTransform() instead of shader UV_FLIP_Y.
     const flags = opts.flags !== undefined ? opts.flags : (flipY ? 16 : 0);
-    const uvRect = Array.isArray(opts.uvRect) ? opts.uvRect : [0, 0, 1, 1];
-    const color = Array.isArray(opts.color) ? opts.color : [1, 1, 1, opts.opacity !== undefined ? opts.opacity : 1];
-    const clipRect = Array.isArray(opts.clipRect) ? opts.clipRect : [-1, -1, -1, -1];
-    const radius = Array.isArray(opts.radius) ? opts.radius : [0, 0, 0, 0];
+    const uvRect = Array.isArray(opts.uvRect) || ArrayBuffer.isView(opts.uvRect) ? opts.uvRect : [0, 0, 1, 1];
+    const color = Array.isArray(opts.color) || ArrayBuffer.isView(opts.color) ? opts.color : [1, 1, 1, opts.opacity !== undefined ? opts.opacity : 1];
+    const clipRect = Array.isArray(opts.clipRect) || ArrayBuffer.isView(opts.clipRect) ? opts.clipRect : [-1, -1, -1, -1];
+    const radius = Array.isArray(opts.radius) || ArrayBuffer.isView(opts.radius) ? opts.radius : [0, 0, 0, 0];
+    const texId = opts.texId !== undefined ? opts.texId : (entry ? getLiveTexIdForEntry(entry, false) : null);
 
-    const fields = {
-      aPosSize: [rect[0], rect[1], rect[2], rect[3]],
+    return {
+      aPosSize: [rect[0] || 0, rect[1] || 0, rect[2] || 0, rect[3] || 0],
       aMatLoc1: [1, 0, 0, 1],
       aMatLoc2: [0, 0, 0, 0],
-      aRadius: radius,
-      aColor: color,
-      aParams: [opts.kind !== undefined ? opts.kind : RENDER_KIND.TEXTURE_QUAD, opts.texturePage || 0, opts.auxHandle !== undefined ? opts.auxHandle : -1, flags],
+      aRadius: [radius[0] || 0, radius[1] || 0, radius[2] || 0, radius[3] || 0],
+      aColor: [color[0], color[1], color[2], color[3]],
+      aParams: [
+        opts.kind !== undefined ? opts.kind : RENDER_KIND.TEXTURE_QUAD,
+        opts.texturePage !== undefined ? opts.texturePage : (typeof texId === 'number' && opts.useTexIdAsPage === true ? texId : 0),
+        opts.auxHandle !== undefined ? opts.auxHandle : -1,
+        flags,
+      ],
       aExtra: [0, 0, 0, 0],
       aBorderColor: [0, 0, 0, 0],
-      aClipRect: clipRect,
-      aUVRect: uvRect,
+      aClipRect: [clipRect[0], clipRect[1], clipRect[2], clipRect[3]],
+      aUVRect: [uvRect[0], uvRect[1], uvRect[2], uvRect[3]],
     };
-
-    const out = isObjectLike(targetOrOptions) && ArrayBuffer.isView(targetOrOptions)
-      ? targetOrOptions
-      : new Float32Array(INSTANCE_STRIDE_FLOATS);
-    return writeInstanceInto(out, fields, getHandleForEntry(entry), texId);
   }
 
-  function writeInstanceInto(out, fields, handle, texId) {
-    if (out instanceof Float32Array || (ArrayBuffer.isView(out) && out.length >= INSTANCE_STRIDE_FLOATS)) {
-      writeInstance(out, 0, fields);
+  function applyQuadFieldOverrides(fields, source) {
+    if (!isObjectLike(source)) return;
+    for (const name of ['aPosSize', 'aMatLoc1', 'aMatLoc2', 'aRadius', 'aColor', 'aParams', 'aExtra', 'aBorderColor', 'aClipRect', 'aUVRect']) {
+      const v = source[name];
+      if (Array.isArray(v) || ArrayBuffer.isView(v)) {
+        const merged = fields[name].slice();
+        for (let i = 0; i < 4; i++) {
+          if (v[i] !== undefined) merged[i] = v[i];
+        }
+        fields[name] = merged;
+      }
     }
-    if (isObjectLike(out) && !ArrayBuffer.isView(out)) {
-      for (const [k, v] of Object.entries(fields)) out[k] = v;
-      out.kind = fields.aParams[0];
-      out.rect = fields.aPosSize;
-      out.uvRect = fields.aUVRect;
-      out.flags = fields.aParams[3];
-      out.color = fields.aColor;
-      out.clipRect = fields.aClipRect;
-      out.radius = fields.aRadius;
-      out.textureRef = texId !== null && texId !== undefined ? texId : undefined;
-      out.handle = handle;
-      out.texture = handle;
-    }
-    return out;
+  }
+
+  function writeInstanceInto(out, fields) {
+    const target = out instanceof Float32Array
+      ? out
+      : (ArrayBuffer.isView(out) && out.length >= INSTANCE_STRIDE_FLOATS ? out : new Float32Array(INSTANCE_STRIDE_FLOATS));
+    return writeInstance(target, 0, fields);
   }
 
   function draw(optionsOrTarget = {}) {
     assertNotDisposed('draw');
     const opts = isObjectLike(optionsOrTarget) ? optionsOrTarget : {};
-    const handle = opts.handle || getTextureHandle();
+    const info = getTextureInfo();
+    const handle = opts.handle || (info.ready ? info.handle : null);
     if (!handle) {
-      throw createCanvasHostError(Error, CODES.TEXTURE_NOT_READY, 'createCanvasTexturePresenter.draw: texture is not ready; call upload() first');
+      const err = createCanvasHostError(
+        Error,
+        CODES.TEXTURE_NOT_READY,
+        'createCanvasTexturePresenter.draw: texture is not ready; call upload() with a non-empty backing first',
+        { ready: false },
+      );
+      recordError(err);
+      throw err;
     }
 
-    if (typeof opts.drawFn === 'function') {
-      return opts.drawFn(handle, getTextureInfo(), opts);
+    try {
+      if (typeof opts.drawFn === 'function') {
+        return opts.drawFn(handle, info, opts);
+      }
+      if (opts.renderer && typeof opts.renderer.drawTextureQuad === 'function') {
+        return opts.renderer.drawTextureQuad(handle, opts.rect || null, opts);
+      }
+      if (opts.renderer && typeof opts.renderer.compositeLayer === 'function') {
+        return opts.renderer.compositeLayer({
+          ...opts,
+          texture: handle,
+          handle,
+          source: handle,
+          texId: info.texId,
+          width: info.width,
+          height: info.height,
+          rect: opts.rect || null,
+          opacity: opts.opacity !== undefined ? opts.opacity : 1,
+          uvRect: opts.uvRect || (flipY ? [0, 0, 1, 1] : [0, 1, 1, 0]),
+        });
+      }
+    } catch (err) {
+      if (err && err.name === 'AirCanvasHostError' && typeof err.code === 'string') {
+        recordError(err);
+        throw err;
+      }
+      const target = typeof opts.drawFn === 'function'
+        ? 'drawFn'
+        : (opts.renderer && typeof opts.renderer.drawTextureQuad === 'function' ? 'drawTextureQuad' : 'compositeLayer');
+      const wrapped = createCanvasHostError(
+        Error,
+        CODES.DRAW_FAILED,
+        `createCanvasTexturePresenter.draw: ${target} failed: ${err && err.message ? err.message : String(err)}`,
+        { target },
+        err,
+      );
+      recordError(wrapped);
+      throw wrapped;
     }
-    if (opts.renderer && typeof opts.renderer.drawTextureQuad === 'function') {
-      return opts.renderer.drawTextureQuad(handle, opts.rect || null, opts);
-    }
-    if (opts.renderer && typeof opts.renderer.compositeLayer === 'function') {
-      const info = getTextureInfo();
-      return opts.renderer.compositeLayer({
-        ...opts,
-        texture: handle,
-        handle,
-        source: handle,
-        texId: info.texId,
-        width: info.width,
-        height: info.height,
-        rect: opts.rect || null,
-        opacity: opts.opacity !== undefined ? opts.opacity : 1,
-        uvRect: opts.uvRect || (flipY ? [0, 0, 1, 1] : [0, 1, 1, 0]),
-      });
-    }
+
     throw createCanvasHostError(
       Error,
       CODES.DRAW_TARGET_UNSUPPORTED,
