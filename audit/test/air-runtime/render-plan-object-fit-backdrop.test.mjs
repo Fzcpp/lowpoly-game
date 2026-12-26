@@ -159,21 +159,20 @@ test('object-position center pairs with an explicit axis keyword in either order
   closeArray(none(['center', 'left']).uvRect, [0, 0.25, 0.25, 0.75], 1e-6, 'array form follows the same two-value grammar');
 });
 
-test('object-position length pairs with the opposite-axis keyword', () => {
+test('object-position two-value length/percentage form is positional', () => {
   const contain = (objectPosition) => makeImgPlan({ style: { objectFit: 'contain', objectPosition } }).item;
-  const topLength = contain('top 20px');
-  assert.deepEqual(topLength.rect, [30, 10, 80, 25]);
-  closeArray(topLength.uvRect, [0, 0, 0.8, 1]);
-  assert.deepEqual(contain('20px top').rect, topLength.rect, '20px top is the same value as top 20px');
-  assert.deepEqual(contain('left 15px').rect, [10, 25, 100, 25]);
-  assert.deepEqual(contain('15px left').rect, [10, 25, 100, 25], '15px left is the same value as left 15px');
-  assert.deepEqual(contain('bottom 10px').rect, [20, 85, 90, 25], 'bottom 10px leaves a 10px gap at the bottom edge and centered X');
-  const rightGap = contain('right 10px');
-  assert.deepEqual(rightGap.rect, [10, 20, 100, 25], 'right 10px aligns the right edge and offsets Y by 10px');
-  closeArray(rightGap.uvRect, [0, 0, 1, 1]);
+  // `<lp> top`: the length names X and `top` names Y (positional branch of the grammar).
+  assert.deepEqual(contain('40px top').rect, [50, 10, 60, 25]);
+  closeArray(contain('40px top').uvRect, [0, 0, 0.6, 1]);
+  // `right <lp>`: the keyword names X (right edge flush) and the length names Y.
+  assert.deepEqual(contain('right 40%').rect, [10, 40, 100, 25]);
+  closeArray(contain('right 40%').uvRect, [0, 0, 1, 1]);
+  // `center <lp>`: the length names Y with X centered (WPT object-position-valid).
+  assert.deepEqual(contain('center 50px').rect, [10, 60, 100, 25]);
+  closeArray(contain('center 50px').uvRect, [0, 0, 1, 1]);
 });
 
-test('object-position three and four value keyword offset groups', () => {
+test('object-position four-value forms are edge keyword offset groups', () => {
   const none = (objectPosition) => makeImgPlan({
     style: { objectFit: 'none', objectPosition },
     resource: { page: 2, naturalWidth: 400, naturalHeight: 200 },
@@ -182,9 +181,11 @@ test('object-position three and four value keyword offset groups', () => {
   assert.deepEqual(offsets.rect, [20, 30, 90, 80]);
   closeArray(offsets.uvRect, [0, 0, 0.225, 0.4]);
   closeArray(none('right 10px bottom 20px').uvRect, [0.775, 0.6, 1, 1]);
-  closeArray(none('right 10px top').uvRect, [0.775, 0, 1, 0.5], 1e-6, 'three-value form leaves the bare keyword at its edge');
-  closeArray(none('left top 20px').uvRect, [0, 0, 0.25, 0.4]);
   closeArray(none('right 10% bottom 5%').uvRect, [0.675, 0.475, 0.925, 0.975], 1e-6, 'percentage offsets resolve against the free space');
+  // Group order is free: `bottom 10% right 20%` is the same value as `right 20% bottom 10%` (WPT).
+  closeArray(none('bottom 10% right 20%').uvRect, [0.6, 0.45, 0.85, 0.95]);
+  closeArray(none('right 20% bottom 10%').uvRect, [0.6, 0.45, 0.85, 0.95]);
+  closeArray(none('right 30% top 60px').uvRect, [0.525, 0, 0.775, 0.2], 1e-6, 'WPT object-position-valid example');
 });
 
 test('object-position duplicated or wrong-axis tokens fall back to centered', () => {
@@ -198,6 +199,76 @@ test('object-position duplicated or wrong-axis tokens fall back to centered', ()
   closeArray(none(['left', 'right']).uvRect, centered, 1e-6, 'array form with two X keywords invalidates the value');
   closeArray(none({ x: 'top', y: 'left' }).uvRect, centered, 1e-6, 'object form tokens must name their own axis');
   closeArray(none({ x: 'left', y: 'left' }).uvRect, centered, 1e-6, 'one wrong-axis token invalidates the whole object form');
+});
+
+test('object-position unknown or garbage tokens invalidate the whole value', () => {
+  const none = (objectPosition) => makeImgPlan({
+    style: { objectFit: 'none', objectPosition },
+    resource: { page: 2, naturalWidth: 400, naturalHeight: 200 },
+  }).item;
+  const centered = [0.375, 0.25, 0.625, 0.75];
+  // WPT css-values/position position-invalid values: any unrecognized token drops the
+  // declaration instead of re-parsing the rest, so the initial 50% 50% applies.
+  for (const position of [
+    'left top garbage',
+    'garbage left top',
+    'left garbage top',
+    'left 10px top 10px garbage',
+    'left garbage 10px top 10px',
+    'left 10px bogus',
+    'garbage',
+    'left top auto',
+  ]) {
+    closeArray(none(position).uvRect, centered, 1e-6, `'${position}' must fall back to centered`);
+  }
+  closeArray(none(['left', 'top', 'garbage']).uvRect, centered, 1e-6, 'array form with a garbage token invalidates the value');
+  closeArray(none({ x: 'garbage', y: 'top' }).uvRect, centered, 1e-6, 'object form with a garbage token invalidates the value');
+});
+
+test('object-position invalid two and three value forms fall back to centered', () => {
+  const none = (objectPosition) => makeImgPlan({
+    style: { objectFit: 'none', objectPosition },
+    resource: { page: 2, naturalWidth: 400, naturalHeight: 200 },
+  }).item;
+  const centered = [0.375, 0.25, 0.625, 0.75];
+  // WPT css-images object-position-invalid: the positional two-value branch forbids a
+  // length/percentage after a Y keyword (or before an X keyword), and `<position>` has no
+  // three-value form (that is `<bg-position>` for background-position).
+  for (const position of [
+    'bottom 10%',
+    'top 20px',
+    '15px left',
+    'bottom 10px',
+    'left 4px top',
+    'right 3% center',
+    'center left 1px',
+    'center top 2px',
+    'right 10px top',
+    'left top 20px',
+    'bottom right 8%',
+    '1px 2px 3px',
+    'left 10px top',
+    'left center top',
+  ]) {
+    closeArray(none(position).uvRect, centered, 1e-6, `'${position}' is outside the <position> grammar and must fall back to centered`);
+  }
+});
+
+test('object-position valid WPT forms keep their spec offsets', () => {
+  const geo = (position) => resolveObjectFitGeometry({
+    fit: 'none',
+    contentRect: { x: 0, y: 0, w: 100, h: 100 },
+    natural: { width: 400, height: 200 },
+    position,
+  }).uvRect;
+  // `bottom right` (keyword-only two-value, Y keyword first) equals `right bottom`.
+  closeArray(geo('bottom right'), [0.75, 0.5, 1, 1]);
+  closeArray(geo('right bottom'), [0.75, 0.5, 1, 1]);
+  // `top center` equals `center top`.
+  closeArray(geo('top center'), [0.375, 0, 0.625, 0.5]);
+  // Negative length/percentage two-value form is valid (WPT); the image shifts right/down
+  // out of the box, leaving the visible slice at the box's bottom-right corner.
+  closeArray(geo('-20% -30px'), [0, 0.15, 0.1, 0.65]);
 });
 
 test('object-fit respects border widths: the content box is the reference rectangle', () => {

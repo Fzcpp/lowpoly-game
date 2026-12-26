@@ -23,15 +23,20 @@
  *     element rect with the resource UV. Explicit fit geometry is additionally clipped to the content box
  *     (the emitted `clipRect` becomes the intersection with the parent clip) and the item records
  *     `objectFit`, `objectPosition` and `contentRect`; `plan.images` mirrors the emitted rect/UV.
- *     `objectPosition` follows the CSS `<position>` grammar: one value names one axis (a
- *     `top`/`bottom` keyword names Y, everything else names X) and the other axis centers; in the
- *     two-value form `left`/`right` claim X and `top`/`bottom` claim Y wherever they appear, so
- *     `center left` means x=left, y=center just like `left center`, and `center`/length/percentage
- *     values fill the remaining axis in order (`top 20px` is y=top, x=20px); the three/four-value
- *     forms are `<keyword> [<offset>]` groups (`left 10px top 20px`, `right 10% bottom 5%`) where the
- *     offset moves inward from its keyword edge. A duplicated explicit axis invalidates the whole
- *     value and falls back to centered 50%/50%; array forms take the same token grammar and the
- *     `{ x, y }` form must name its own axis or the whole value also falls back to centered;
+ *     `objectPosition` follows the CSS Values 4 §8.3 `<position>` grammar (1/2/4 values; the
+ *     three-value `<bg-position>` form is invalid here): one value names one axis (a
+ *     `top`/`bottom` keyword names Y, everything else names X) and the other axis centers. In the
+ *     keyword-only two-value form `left`/`right` claim X and `top`/`bottom` claim Y wherever they
+ *     appear, so `center left` means x=left, y=center just like `left center`; once a
+ *     length/percentage is present the two-value form is positional
+ *     (`[left|center|right|<lp>] [top|center|bottom|<lp>]`), so `40px top` and `right 40%` are
+ *     valid while `top 20px`, `bottom 10%` and `15px left` are not. The four-value form is two
+ *     `<keyword> <offset>` groups, one per axis in either order (`left 10px top 20px`,
+ *     `right 10% bottom 5%`), where the offset moves inward from its keyword edge and `center`
+ *     cannot head a group. An unknown/garbage token, a duplicated explicit axis, or any other
+ *     value outside this grammar invalidates the whole value and falls back to centered 50%/50%;
+ *     array forms take the same token grammar and the `{ x, y }` form must name its own axis or
+ *     the whole value also falls back to centered;
  *   - `backdrop-filter: blur(...)` (`style.backdropBlur` > 0, plain styles and style records alike): one
  *     `RENDER_KIND.BACKDROP_BLUR` item (role `'backdrop-blur'`) per element, emitted after that element's
  *     shadow, background/border and IMG image items and before its descendants, in the same paint order.
@@ -632,34 +637,70 @@ function keywordOffsetSpec(keyword, axis, offsetToken) {
   return fromEnd ? { percent: 1, px: -offset.px } : { px: offset.px };
 }
 
-function positionKeywordGroupSpecs(tokens) {
+// CSS Values 4 §8.3 `<position-two>`: with no length/percentage both values are keywords and
+// `left`/`right` claim X while `top`/`bottom` claim Y in either order (`center left` is
+// `left center`); `center`/`start`/`end` fill the remaining axis in order. As soon as a
+// length/percentage appears the form is positional — `[left|center|right|<lp>] [top|center|bottom|<lp>]` —
+// so `40px top` and `right 40%` are valid but `top 20px`, `bottom 10%` and `15px left` are not.
+function positionTwoValueSpecs(tokens) {
+  const classes = tokens.map((token) => classifyObjectPositionToken(token));
+  if (classes[0] !== 'len' && classes[1] !== 'len') {
+    let xSpec = null;
+    let ySpec = null;
+    for (let i = 0; i < tokens.length; i++) {
+      if (classes[i] === 'x') {
+        if (xSpec !== null) return null;
+        xSpec = parseObjectPositionToken(tokens[i], 'x');
+      } else if (classes[i] === 'y') {
+        if (ySpec !== null) return null;
+        ySpec = parseObjectPositionToken(tokens[i], 'y');
+      }
+    }
+    for (let i = 0; i < tokens.length; i++) {
+      if (classes[i] !== 'flex') continue;
+      if (xSpec === null) xSpec = parseObjectPositionToken(tokens[i], 'x');
+      else if (ySpec === null) ySpec = parseObjectPositionToken(tokens[i], 'y');
+      else return null;
+    }
+    return { xSpec, ySpec };
+  }
+  if (classes[0] === 'y' || classes[1] === 'x') return null;
+  return { xSpec: parseObjectPositionToken(tokens[0], 'x'), ySpec: parseObjectPositionToken(tokens[1], 'y') };
+}
+
+// CSS Values 4 §8.3 `<position-four>`: two `<edge keyword> <offset>` groups, one for each axis,
+// in either order; the offset moves inward from its keyword edge. `center` takes no offset and
+// cannot head a group. There is no three-value form in `<position>` (that is `<bg-position>`).
+function positionFourValueSpecs(tokens) {
   const groups = [];
-  let i = 0;
-  while (i < tokens.length) {
+  for (let i = 0; i < tokens.length; i += 2) {
     const keyword = tokens[i];
     const cls = classifyObjectPositionToken(keyword);
-    if (cls !== 'x' && cls !== 'y' && cls !== 'flex') return null;
-    let offsetToken = null;
-    if (keyword !== 'center' && i + 1 < tokens.length && classifyObjectPositionToken(tokens[i + 1]) === 'len') {
-      offsetToken = tokens[i + 1];
-      i += 2;
-    } else {
-      i += 1;
-    }
-    groups.push({ keyword, cls, offsetToken });
-    if (groups.length > 2) return null;
+    if ((cls !== 'x' && cls !== 'y' && cls !== 'flex') || keyword === 'center') return null;
+    if (classifyObjectPositionToken(tokens[i + 1]) !== 'len') return null;
+    groups.push({ keyword, cls, offsetToken: tokens[i + 1] });
   }
-  if (groups.length !== 2) return null;
-  const explicitX = groups.some((group) => group.cls === 'x');
   let xSpec = null;
   let ySpec = null;
+  const flexGroups = [];
   for (const group of groups) {
-    const axis = group.cls === 'x' ? 'x' : group.cls === 'y' ? 'y' : (explicitX ? 'y' : 'x');
-    if (axis === 'x' && xSpec !== null) return null;
-    if (axis === 'y' && ySpec !== null) return null;
-    const spec = group.offsetToken !== null
-      ? keywordOffsetSpec(group.keyword, axis, group.offsetToken)
-      : parseObjectPositionToken(group.keyword, axis);
+    if (group.cls === 'flex') {
+      flexGroups.push(group);
+      continue;
+    }
+    const spec = keywordOffsetSpec(group.keyword, group.cls, group.offsetToken);
+    if (spec === null) return null;
+    if (group.cls === 'x') {
+      if (xSpec !== null) return null;
+      xSpec = spec;
+    } else {
+      if (ySpec !== null) return null;
+      ySpec = spec;
+    }
+  }
+  for (const group of flexGroups) {
+    const axis = xSpec === null ? 'x' : 'y';
+    const spec = keywordOffsetSpec(group.keyword, axis, group.offsetToken);
     if (spec === null) return null;
     if (axis === 'x') xSpec = spec;
     else ySpec = spec;
@@ -668,44 +709,21 @@ function positionKeywordGroupSpecs(tokens) {
   return { xSpec, ySpec };
 }
 
-// CSS `<position>` token grammar. One value names a single axis (lengths and `center` name X, a
-// `top`/`bottom` keyword names Y) and the other axis centers. Two values: `left`/`right` claim X and
-// `top`/`bottom` claim Y wherever they appear, so `center left` means x=left, y=center exactly like
-// `left center`; `center` and length/percentage values then fill the remaining axis in order (X first),
-// which keeps `10px 20px`, `top 20px` and `20px top` on their spec axes. Three/four values are
-// `<keyword> [<offset>]` groups parsed by positionKeywordGroupSpecs. A duplicated explicit axis or an
-// unparseable group invalidates the whole value (null specs -> centered fallback, the CSS initial value).
+// CSS Values 4 §8.3 `<position>` token grammar (1/2/4 values only; CSS Images 3 gives
+// `object-position` the `<position>` type, not `<bg-position>`). An unknown token anywhere
+// invalidates the whole value, as do a duplicated explicit axis and a three-value form;
+// callers fall back to centered 50%/50% (the CSS initial value) on null specs.
 function positionTokenSequenceSpecs(tokens) {
-  const known = tokens.filter((token) => classifyObjectPositionToken(token) !== 'unknown');
-  if (known.length === 0) return null;
-  if (known.length === 1) {
-    const token = known[0];
+  if (tokens.length === 0) return null;
+  if (tokens.some((token) => classifyObjectPositionToken(token) === 'unknown')) return null;
+  if (tokens.length === 1) {
+    const token = tokens[0];
     if (classifyObjectPositionToken(token) === 'y') return { xSpec: null, ySpec: parseObjectPositionToken(token, 'y') };
     return { xSpec: parseObjectPositionToken(token, 'x'), ySpec: null };
   }
-  if (known.length === 2) {
-    let xSpec = null;
-    let ySpec = null;
-    for (const token of known) {
-      const cls = classifyObjectPositionToken(token);
-      if (cls === 'x') {
-        if (xSpec !== null) return null;
-        xSpec = parseObjectPositionToken(token, 'x');
-      } else if (cls === 'y') {
-        if (ySpec !== null) return null;
-        ySpec = parseObjectPositionToken(token, 'y');
-      }
-    }
-    for (const token of known) {
-      const cls = classifyObjectPositionToken(token);
-      if (cls !== 'flex' && cls !== 'len') continue;
-      if (xSpec === null) xSpec = parseObjectPositionToken(token, 'x');
-      else if (ySpec === null) ySpec = parseObjectPositionToken(token, 'y');
-      else return null;
-    }
-    return { xSpec, ySpec };
-  }
-  return positionKeywordGroupSpecs(known);
+  if (tokens.length === 2) return positionTwoValueSpecs(tokens);
+  if (tokens.length === 4) return positionFourValueSpecs(tokens);
+  return null;
 }
 
 function objectPositionOffsets(raw, contentW, contentH, concreteW, concreteH) {
