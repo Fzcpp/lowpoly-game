@@ -402,15 +402,18 @@ export function layoutText(options = {}) {
   };
 
   // 行内从 start 起逐 item 累加（首字 kern 为 0，不含跨行 kern）；空格 / 制表符同样叠加 letterSpacing。
-  const widthOf = (start, contentEnd) => {
-    if (contentEnd <= start) return 0;
-    let w = 0;
-    for (let i = start; i < contentEnd; i += 1) {
-      if (items[i].kind === 'hard-break') break;
-      w += items[i].baseAdvance + (i > start ? items[i].kern : 0) + letterSpacing;
+  // prefixWidth[k] = items[start..k) 的行内宽度和，累加顺序与逐 item 求和一致（浮点结果逐位相同），
+  // 让断行扫描里每个候选断点 O(1) 取宽度。
+  const prefixWidth = new Float64Array(n + 1);
+  let allStepsNonNegative = true;
+  for (let i = 0; i < n; i += 1) {
+    const it = items[i];
+    if (it.kind === 'hard-break') continue;
+    if (it.baseAdvance + letterSpacing < 0 || it.baseAdvance + it.kern + letterSpacing < 0) {
+      allStepsNonNegative = false;
+      break;
     }
-    return w;
-  };
+  }
 
   const rawLines = [];
   const emptyLine = () => ({ text: '', width: 0, glyphs: [] });
@@ -451,27 +454,33 @@ export function layoutText(options = {}) {
 
       // 贪心 CSS 断行：找最后一个满足宽度的断行机会；若连第一个断行机会都超宽，则走到第一个机会再断
       // （单词/词组整体溢出而不乱切拉丁词）；若连第一个机会也切不开（纯长单词）则整段一行。
+      // 遇到硬换行时只有整段都放得下才直接收为一行；放不下就保留 chosenEnd = -1，交给下面的软折行路径。
       let chosenEnd = -1; // exclusive item index（不含 hard-break）
       let nextPos = -1;
       let bestOpportunity = -1;
       let firstOpportunity = -1;
+      prefixWidth[start] = 0;
       for (let i = start; i < n; i += 1) {
         if (items[i].kind === 'hard-break') {
           const contentEnd = lineEndInfo(start, i + 1, true);
-          if (widthOf(start, contentEnd) <= wrapLimit + 1e-6 || bestOpportunity < 0) {
+          if (prefixWidth[contentEnd] <= wrapLimit + 1e-6) {
             chosenEnd = contentEnd;
             nextPos = i + 1;
           }
           break;
         }
+        prefixWidth[i + 1] = prefixWidth[i] + items[i].baseAdvance + (i > start ? items[i].kern : 0) + letterSpacing;
         const isLastItem = i === n - 1;
         if (!isLastItem && !canBreakAtBoundary(items, i, preserveSpaces)) continue;
         const rawEnd = isLastItem ? n : i + 1;
         const contentEnd = lineEndInfo(start, rawEnd, false);
-        const w = widthOf(start, contentEnd);
+        const w = prefixWidth[contentEnd];
         if (firstOpportunity < 0 && contentEnd > start) firstOpportunity = contentEnd;
         if (w <= wrapLimit + 1e-6) {
           bestOpportunity = contentEnd;
+        } else if (allStepsNonNegative && bestOpportunity > start) {
+          // 步进全部非负时 contentEnd 单调不减、前缀宽度只会更大，后面的候选不可能再放下，提前结束扫描
+          break;
         }
         if (isLastItem) break;
       }
@@ -498,6 +507,9 @@ export function layoutText(options = {}) {
               }
               break;
             }
+            // 拉回后 nextPos 可能停在本段末尾的硬换行上（中间隔着被裁掉的可折叠空格）：
+            // 直接消费这个硬换行让本行在此结束，避免下一轮把同一个硬换行再当成新行起点生成幻影空行。
+            if (nextPos < n && items[nextPos].kind === 'hard-break') nextPos += 1;
           }
         } else {
           let end = start;

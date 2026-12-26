@@ -801,3 +801,192 @@ test('P2-1.5: lineHeightPx is strictly pixels; unitless multiplier only applies 
   });
   assert.equal(pxStr.lineHeightPx, 2);
 });
+
+// ---------- 复评 r2 回归：硬换行段内软折行（P1-1）+ 禁则拉回遇硬换行（P1-2） ----------
+
+test('P1-1 r2: hard-break terminated paragraphs soft-wrap identically to unterminated text', () => {
+  const cases = [
+    { text: 'hello world here', maxWidth: 40, preLine: ['hello', 'world', 'here'], preWrap: ['hello ', 'world ', 'here'] },
+    { text: 'abc defghijkl mnopq', maxWidth: 40, preLine: ['abc', 'defghijkl', 'mnopq'], preWrap: ['abc ', 'defghijkl ', 'mnopq'] },
+    { text: '你好世界你好世界', maxWidth: 36, preLine: ['你好', '世界', '你好', '世界'], preWrap: ['你好', '世界', '你好', '世界'] },
+    { text: 'a b c d e f g', maxWidth: 30, preLine: ['a b', 'c d', 'e f', 'g'], preWrap: ['a b ', 'c d ', 'e f ', 'g'] },
+  ];
+  for (const ws of ['pre-line', 'pre-wrap']) {
+    for (const c of cases) {
+      const expected = ws === 'pre-line' ? c.preLine : c.preWrap;
+      const opts = { whiteSpace: ws, maxWidth: c.maxWidth, font: { sizePx: 16 }, lineHeightPx: 20, metricsProvider: makeFakeProvider() };
+      const label = `${ws} ${JSON.stringify(c.text)}`;
+
+      const base = layoutText({ ...opts, text: c.text });
+      assert.deepEqual(base.lines.map((l) => l.text), expected, `${label} base wraps`);
+      assertGlyphInvariants(base, label);
+
+      // 尾部硬换行：与未终止文本折行结果相同 + 恰好一个尾空行
+      const trailing = layoutText({ ...opts, text: c.text + '\n' });
+      assert.deepEqual(trailing.lines.map((l) => l.text), [...expected, ''], `${label}+\\n must wrap identically then one trailing empty line`);
+      assert.deepEqual(trailing.lines.slice(0, expected.length).map((l) => l.width), base.lines.map((l) => l.width), `${label}+\\n widths`);
+      assert.equal(trailing.rect.height, (expected.length + 1) * 20, `${label}+\\n rect.height`);
+      assertGlyphInvariants(trailing, `${label}+\\n`);
+
+      // 硬换行后接下一段：首段折行结果不变、下一段正常排版、无幻影空行
+      const next = layoutText({ ...opts, text: c.text + '\nnext' });
+      assert.deepEqual(next.lines.map((l) => l.text), [...expected, 'next'], `${label}+\\nnext`);
+      assert.equal(next.rect.height, (expected.length + 1) * 20, `${label}+\\nnext rect.height`);
+      assertGlyphInvariants(next, `${label}+\\nnext`);
+
+      // 宽度约束：含内部可断点（多词）的行必须 <= maxWidth；单个不可断词（pre-wrap 含行尾空格）允许溢出
+      for (const r of [base, trailing, next]) {
+        for (const line of r.lines) {
+          const trimmed = ws === 'pre-wrap' ? line.text.trimEnd() : line.text;
+          if (trimmed.length > 0 && trimmed.includes(' ')) {
+            assert.ok(line.width <= c.maxWidth + 1e-6, `${label} multi-word line ${JSON.stringify(line.text)} width ${line.width} exceeds ${c.maxWidth}`);
+          }
+        }
+      }
+    }
+  }
+});
+
+test('P1-1 r2: every hard-break-delimited paragraph wraps independently and a fitting segment stays one line', () => {
+  const text = 'hello world here\nabc defghijkl mnopq\nnext';
+  const r = layoutText({ text, whiteSpace: 'pre-line', maxWidth: 40, font: { sizePx: 16 }, lineHeightPx: 20, metricsProvider: makeFakeProvider() });
+  assert.deepEqual(r.lines.map((l) => l.text), ['hello', 'world', 'here', 'abc', 'defghijkl', 'mnopq', 'next']);
+  assert.equal(r.rect.height, 7 * 20);
+  for (const line of r.lines) {
+    if (line.text.includes(' ')) assert.ok(line.width <= 40 + 1e-6, `multi-word line ${JSON.stringify(line.text)} width ${line.width}`);
+  }
+  assertGlyphInvariants(r, text);
+
+  // 整段放得下时硬换行直接收为一行
+  const fits = layoutText({ text: 'hello world\n', whiteSpace: 'pre-line', maxWidth: 200, font: { sizePx: 16 }, lineHeightPx: 20, metricsProvider: makeFakeProvider() });
+  assert.deepEqual(fits.lines.map((l) => l.text), ['hello world', '']);
+  assert.equal(fits.rect.height, 40);
+  assertGlyphInvariants(fits, 'hello world\\n');
+});
+
+test('P1-2 r2: kinsoku pull-back before a hard break yields no phantom blank line', () => {
+  const base = { font: { sizePx: 16 }, whiteSpace: 'pre-line', metricsProvider: makeFakeProvider() };
+
+  // 单行 + 尾随硬换行：恰好 2 行（'你好 ，' + 尾空行），不是 3 行
+  const single = layoutText({ ...base, text: '你好 ，\n', maxWidth: 36 });
+  assert.equal(single.lineHeightPx, 16);
+  assert.equal(single.lines.length, 2);
+  assert.deepEqual(single.lines.map((l) => l.text), ['你好 ，', '']);
+  assert.equal(single.rect.height, 32);
+  assertGlyphInvariants(single, '你好 ，\\n');
+
+  const singleLh20 = layoutText({ ...base, text: '你好 ，\n', maxWidth: 36, lineHeightPx: 20 });
+  assert.deepEqual(singleLh20.lines.map((l) => l.text), ['你好 ，', '']);
+  assert.equal(singleLh20.rect.height, 40);
+
+  const cases = [
+    { text: '你好 ，\n下一段', maxWidth: 36, expected: ['你好 ，', '下一', '段'] },
+    { text: '你好 ， \n下一段', maxWidth: 36, expected: ['你好 ，', '下一', '段'] },
+    { text: '你好 。\n下一段', maxWidth: 36, expected: ['你好 。', '下一', '段'] },
+    { text: 'hello ,\nworld here', maxWidth: 40, expected: ['hello ,', 'world', 'here'] },
+    { text: 'a ，\nbc', maxWidth: 14, expected: ['a ，', 'bc'] },
+    { text: '你好 ，。\n世界', maxWidth: 36, expected: ['你好 ，。', '世界'] },
+    { text: '你好 ，\n\n下一段', maxWidth: 36, expected: ['你好 ，', '', '下一', '段'] },
+    { text: '你好 ，\n\n', maxWidth: 36, expected: ['你好 ，', '', ''] },
+  ];
+  const countEmpty = (res) => res.lines.filter((l) => l.text === '').length;
+  for (const c of cases) {
+    const r = layoutText({ ...base, text: c.text, maxWidth: c.maxWidth });
+    assert.deepEqual(r.lines.map((l) => l.text), c.expected, `lines for ${JSON.stringify(c.text)}`);
+    assert.equal(r.rect.height, c.expected.length * 16, `rect.height for ${JSON.stringify(c.text)}`);
+    assert.equal(stripWhitespace(r.lines.map((l) => l.text).join('')), stripWhitespace(c.text), `non-whitespace preserved for ${JSON.stringify(c.text)}`);
+    assertGlyphInvariants(r, c.text);
+    // 幻影空行检测：空行数量必须与 maxWidth=Infinity 的硬换行段落结构一致
+    const inf = layoutText({ ...base, text: c.text, maxWidth: Infinity });
+    assert.equal(countEmpty(r), countEmpty(inf), `empty-line count for ${JSON.stringify(c.text)}`);
+  }
+
+  // 与 normal 折叠空白后的折行结果一致（reviewer 期望口径）
+  const preLine = layoutText({ ...base, text: '你好 ，\n下一段', maxWidth: 36 });
+  const normal = layoutText({ ...base, text: '你好 ，\n下一段', maxWidth: 36, whiteSpace: 'normal' });
+  assert.deepEqual(preLine.lines.map((l) => l.text), normal.lines.map((l) => l.text));
+});
+
+test('P1 r2 fuzz: pre-line empty-line structure and width bounds hold across multi-paragraph text', () => {
+  const makeRng = (seed) => {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  const rng = makeRng(514515);
+  const provider = makeFakeProvider();
+  const countEmpty = (res) => res.lines.filter((l) => l.text === '').length;
+
+  const alphabet = ['你', '好', '世', '界', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', ' ', ' ', '，', '。', '、', '！', '(', ')', ',', '.', '\n', '\n', '\t', '😀', 'é'];
+  const maxWidths = [8, 20, 30, 36, 40, 50, 70, 100];
+  const spacings = [0, 2, -1, 0.5];
+  for (let iter = 0; iter < 500; iter += 1) {
+    const len = Math.floor(rng() * 48);
+    let text = '';
+    for (let k = 0; k < len; k += 1) text += alphabet[Math.floor(rng() * alphabet.length)];
+    const maxWidth = maxWidths[Math.floor(rng() * maxWidths.length)];
+    const letterSpacing = spacings[Math.floor(rng() * spacings.length)];
+    const opts = { text, font: { sizePx: 16 }, whiteSpace: 'pre-line', maxWidth, letterSpacing, lineHeightPx: 20, metricsProvider: provider };
+    const fin = layoutText(opts);
+    const inf = layoutText({ ...opts, maxWidth: Infinity });
+    const label = `iter=${iter} text=${JSON.stringify(text)} maxWidth=${maxWidth} ls=${letterSpacing}`;
+    assertGlyphInvariants(fin, label);
+    const joined = (r) => stripWhitespace(r.lines.map((l) => l.text).join(''));
+    assert.equal(joined(fin), joined(inf), `${label} non-whitespace preserved`);
+    assert.equal(countEmpty(fin), countEmpty(inf), `${label} empty-line count must match hard-break structure; got ${JSON.stringify(fin.lines.map((l) => l.text))}`);
+  }
+
+  // 拉丁多词多行：宽于 maxWidth 的行只能是单个不可断词（不含内部空格）
+  const words = ['a', 'bb', 'ccc', 'dddd', 'eeeee', 'ffffff', 'ggggggg', 'hhhhhhhh'];
+  for (let iter = 0; iter < 200; iter += 1) {
+    const nw = 1 + Math.floor(rng() * 10);
+    const parts = [];
+    for (let k = 0; k < nw; k += 1) parts.push(words[Math.floor(rng() * words.length)]);
+    const text = parts.join(' ') + (rng() < 0.5 ? '\n' + parts.slice(0, 3).join(' ') : '');
+    const maxWidth = 20 + Math.floor(rng() * 8) * 10;
+    const r = layoutText({ text, font: { sizePx: 16 }, whiteSpace: 'pre-line', maxWidth, lineHeightPx: 20, metricsProvider: provider });
+    const label = `latin iter=${iter} text=${JSON.stringify(text)} maxWidth=${maxWidth}`;
+    assertGlyphInvariants(r, label);
+    for (const line of r.lines) {
+      if (line.width > maxWidth + 1e-6) {
+        assert.equal(line.text.includes(' '), false, `${label} overflowing line must be a single token, got ${JSON.stringify(line.text)} (${line.width}px)`);
+      }
+    }
+  }
+
+  // CJK 无标点：多字形行必须 <= maxWidth（maxWidth >= 单字 16px）
+  const cjk = ['你', '好', '世', '界', '中', '文', '测', '试', '排', '版'];
+  for (let iter = 0; iter < 200; iter += 1) {
+    const len = 1 + Math.floor(rng() * 30);
+    let text = '';
+    for (let k = 0; k < len; k += 1) text += cjk[Math.floor(rng() * cjk.length)];
+    const maxWidth = [16, 20, 32, 36, 48, 64][Math.floor(rng() * 6)];
+    const r = layoutText({ text, font: { sizePx: 16 }, whiteSpace: 'pre-line', maxWidth, lineHeightPx: 20, metricsProvider: provider });
+    const label = `cjk iter=${iter} text=${JSON.stringify(text)} maxWidth=${maxWidth}`;
+    assertGlyphInvariants(r, label);
+    for (const line of r.lines) {
+      if (line.glyphs.length > 1) assert.ok(line.width <= maxWidth + 1e-6, `${label} CJK line ${JSON.stringify(line.text)} width ${line.width} > ${maxWidth}`);
+    }
+  }
+});
+
+test('P1-1 r2: negative letterSpacing keeps selecting the last fitting opportunity (early-exit guard)', () => {
+  // 步进含负值（letterSpacing = -12）：候选宽度非单调，后面的断点仍可能重新放得下，
+  // 不能因为前一个候选超宽就提前结束扫描。
+  const r = layoutText({
+    text: '你好abc',
+    font: { sizePx: 16 },
+    whiteSpace: 'pre-line',
+    maxWidth: 6,
+    letterSpacing: -12,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.deepEqual(r.lines.map((l) => l.text), ['你好abc']);
+  assert.equal(r.lines[0].width, 2);
+  assertGlyphInvariants(r, '你好abc');
+});
