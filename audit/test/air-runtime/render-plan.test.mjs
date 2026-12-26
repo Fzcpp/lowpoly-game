@@ -373,7 +373,8 @@ test('buildRenderPlan reads style contract records and honors display/visibility
   writeStyleU32(rec, STYLE_U32.BORDER_STYLE, BORDER_STYLE.SOLID);
   writeStyleF32(rec, STYLE_U32.BT, 1.5);
   const child = { nodeId: 2, tagName: 'DIV', childNodes: [] };
-  const hiddenChild = { nodeId: 3, tagName: 'DIV', childNodes: [child] };
+  const inheritedChild = { nodeId: 4, tagName: 'DIV', childNodes: [] };
+  const hiddenChild = { nodeId: 3, tagName: 'DIV', childNodes: [child, inheritedChild] };
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [hiddenChild] };
   const styleOf = (n) => {
     if (n === root) return rec;
@@ -382,11 +383,12 @@ test('buildRenderPlan reads style contract records and honors display/visibility
       writeStyleU32(v, STYLE_U32.VISIBILITY, 1);
       return v;
     }
-    return { bgColor: [0, 1, 0, 1] };
+    if (n === child) return { bgColor: [0, 1, 0, 1], visibility: 'visible' };
+    return { bgColor: [1, 1, 0, 1] };
   };
   const layoutOf = () => ({ x: 0, y: 0, width: 20, height: 20 });
   const plan = buildRenderPlan({ root, styleOf, layoutOf, viewport: { width: 50, height: 50 } });
-  assert.deepEqual(plan.items.map((i) => i.nodeId), [1, 2], 'visibility hidden hides own box but keeps visible descendants');
+  assert.deepEqual(plan.items.map((i) => i.nodeId), [1, 2], 'visibility hidden hides own box; explicit visible descendant reappears while plain descendants inherit hidden');
   closeArray(plan.items[0].color, [0.25, 0.5, 0.75, 1]);
   closeArray(plan.items[0].radius, [3, 0, 0, 0]);
   close(plan.items[0].borderWidth, 1.5);
@@ -528,6 +530,231 @@ test('packRenderPlan honors custom writeInstance, reuses target buffers, and rej
   assert.equal(empty.instanceCount, 0);
   assert.equal(empty.buffer.length, 0);
   assert.equal(empty.byteLength, 0);
+});
+
+test('buildRenderPlan hides visibility:hidden text and only records runs that emitted visible glyphs', () => {
+  const makeScene = () => {
+    const textNode = { nodeType: 3, nodeId: 30, textContent: 'Hi' };
+    const hidden = { nodeId: 2, tagName: 'DIV', childNodes: [textNode] };
+    const root = { nodeId: 1, tagName: 'DIV', childNodes: [hidden] };
+    const rects = new Map([
+      [root, { x: 0, y: 0, width: 100, height: 100 }],
+      [hidden, { x: 0, y: 0, width: 100, height: 50 }],
+      [textNode, { x: 2, y: 2, width: 20, height: 16 }],
+    ]);
+    const provider = () => ({
+      runs: [{
+        text: 'Hi',
+        rect: [2, 2, 20, 16],
+        glyphs: [{ rect: [2, 2, 10, 16], uvs: [0, 0, 0.5, 1], textureRef: 1 }],
+      }],
+    });
+    const build = (hiddenStyle, textStyle) => buildRenderPlan({
+      root,
+      styleOf: (n) => {
+        if (n === root) return { bgColor: [0, 0, 0, 1] };
+        if (n === hidden) return hiddenStyle;
+        if (n === textNode) return textStyle === undefined ? null : textStyle;
+        return null;
+      },
+      layoutOf: (n) => rects.get(n) || null,
+      textRunsProvider: provider,
+      viewport: { width: 100, height: 100 },
+    });
+    return { textNode, build };
+  };
+
+  const scene = makeScene();
+  const inheritedHidden = scene.build({ visibility: 'hidden' }, undefined);
+  assert.deepEqual(inheritedHidden.items.map((i) => i.nodeId), [1], 'hidden ancestor suppresses text with no own style');
+  assert.equal(inheritedHidden.textRuns.length, 0, 'no text run is recorded when the text is hidden');
+
+  const ownHidden = scene.build({}, { visibility: 'hidden' });
+  assert.deepEqual(ownHidden.items.map((i) => i.nodeId), [1], 'hidden text emits no glyph even when provider returns glyphs');
+  assert.equal(ownHidden.textRuns.length, 0);
+  assert.equal(ownHidden.items.some((i) => i.kind === RENDER_KIND.GLYPH), false);
+
+  const ownVisible = scene.build({ visibility: 'hidden' }, { visibility: 'visible', color: [1, 0, 0, 1] });
+  const glyphs = ownVisible.items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(glyphs.length, 1, 'explicit visibility:visible text under a hidden ancestor reappears');
+  assert.deepEqual(glyphs[0].color, [1, 0, 0, 1]);
+  assert.equal(ownVisible.textRuns.length, 1);
+  assert.equal(ownVisible.textRuns[0].instanceIndex, ownVisible.items.indexOf(glyphs[0]));
+
+  const hiddenRecord = createStyleRecord();
+  writeStyleU32(hiddenRecord, STYLE_U32.VISIBILITY, 1);
+  const recordHidden = scene.build(hiddenRecord, undefined);
+  assert.deepEqual(recordHidden.items.map((i) => i.nodeId), [1], 'computed StyleRecord hidden suppresses inherited text too');
+  assert.equal(recordHidden.textRuns.length, 0);
+
+  const txt = { nodeType: 3, nodeId: 31, textContent: 'ab' };
+  const box = { nodeId: 1, tagName: 'DIV', childNodes: [txt] };
+  const culled = buildRenderPlan({
+    root: box,
+    styleOf: (n) => (n === box ? { overflowX: 'hidden', overflowY: 'hidden' } : {}),
+    layoutOf: (n) => (n === box ? { x: 0, y: 0, width: 100, height: 100 } : { x: 0, y: 0, width: 100, height: 16 }),
+    textRunsProvider: () => ({
+      runs: [{
+        text: 'ab',
+        rect: [0, 0, 100, 16],
+        glyphs: [{ rect: [500, 500, 8, 8], uvs: [0, 0, 1, 1], textureRef: 1 }],
+      }],
+    }),
+    viewport: { width: 100, height: 100 },
+  });
+  assert.equal(culled.items.some((i) => i.kind === RENDER_KIND.GLYPH), false);
+  assert.equal(culled.textRuns.length, 0, 'a run whose glyphs are all culled is not recorded with instanceIndex -1');
+});
+
+test('buildRenderPlan normalizes gradient stops with null/omitted positions by CSS even distribution', () => {
+  const node = { nodeId: 7, tagName: 'DIV', childNodes: [] };
+  const layoutOf = () => ({ x: 0, y: 0, width: 100, height: 50 });
+  const red = { r: 1, g: 0, b: 0, a: 1 };
+  const blue = { r: 0, g: 0, b: 1, a: 1 };
+  const green = { r: 0, g: 1, b: 0, a: 1 };
+  const makePlan = (grad) => buildRenderPlan({
+    root: node,
+    styleOf: () => ({ gradRef: 0 }),
+    layoutOf,
+    sideTables: { gradients: [grad] },
+    viewport: { width: 100, height: 100 },
+  });
+
+  const twoNull = makePlan({
+    type: 'linear',
+    angle: 90,
+    stops: [{ color: red, position: null }, { color: blue, position: null }],
+  });
+  assert.equal(twoNull.items.length, 1);
+  assert.equal(twoNull.items[0].kind, RENDER_KIND.LINEAR_GRAD);
+  assert.deepEqual(twoNull.items[0].gradient.stops.map((s) => s.offset), [0, 1], 'linear-gradient(90deg, red, blue) -> [0, 1]');
+  closeArray(twoNull.items[0].gradient.stops[0].color, [1, 0, 0, 1]);
+  closeArray(twoNull.items[0].gradient.stops[1].color, [0, 0, 1, 1]);
+
+  const mixed = makePlan({
+    type: 'linear',
+    angle: 90,
+    stops: [
+      { color: red, position: null },
+      { color: green, position: 0.25 },
+      { color: blue, position: null },
+      { color: red, position: null },
+      { color: blue, position: 0.75 },
+      { color: green, position: null },
+    ],
+  });
+  const offsets = mixed.items[0].gradient.stops.map((s) => s.offset);
+  close(offsets[0], 0);
+  close(offsets[1], 0.25);
+  close(offsets[2], 0.25 + 0.5 / 3);
+  close(offsets[3], 0.25 + 1.0 / 3);
+  close(offsets[4], 0.75);
+  close(offsets[5], 1);
+
+  const clamped = makePlan({
+    type: 'linear',
+    stops: [
+      { color: red, position: 0.5 },
+      { color: green, position: 0.2 },
+      { color: blue, position: 0.8 },
+      { color: red, offset: null },
+    ],
+  });
+  assert.deepEqual(clamped.items[0].gradient.stops.map((s) => s.offset), [0.5, 0.5, 0.8, 1], 'positions clamp non-decreasing');
+
+  const single = makePlan({ type: 'linear', stops: [{ color: red, position: null }] });
+  assert.deepEqual(single.items[0].gradient.stops.map((s) => s.offset), [0]);
+
+  const undefinedPos = makePlan({ kind: 'radial', radius: 8, stops: [{ color: red }, { color: blue }] });
+  assert.deepEqual(undefinedPos.items[0].gradient.stops.map((s) => s.offset), [0, 1]);
+  assert.equal(undefinedPos.items[0].kind, RENDER_KIND.RADIAL_GRAD);
+});
+
+test('buildRenderPlan unwraps grouped shadow side-table entries and emits every shadow layer', () => {
+  const node = { nodeId: 7, tagName: 'DIV', childNodes: [] };
+  const layoutOf = () => ({ x: 0, y: 0, width: 100, height: 50 });
+  const sideTables = {
+    shadows: [{
+      boxShadow: [
+        { offsetX: 2, offsetY: 3, blur: 4, spread: 1, color: { r: 0, g: 0, b: 0, a: 0.5 }, inset: false },
+        { offsetX: -1, offsetY: -2, blur: 6, spread: 0, color: { r: 1, g: 0, b: 0, a: 0.25 }, inset: false },
+      ],
+      textShadow: [],
+    }],
+  };
+  const plan = buildRenderPlan({
+    root: node,
+    styleOf: () => ({ shadowRef: 0 }),
+    layoutOf,
+    sideTables,
+    viewport: { width: 200, height: 200 },
+  });
+  const shadows = plan.items.filter((i) => i.role === 'shadow');
+  assert.equal(shadows.length, 2, 'multi-layer box-shadow emits one shadow box per layer');
+  assert.deepEqual(shadows[0].rect, [1, 2, 102, 52], 'uses offsetX/offsetY/blur/spread from boxShadow[0]');
+  assert.deepEqual(shadows[0].color, [0, 0, 0, 0.5]);
+  assert.deepEqual(shadows[0].shadow, { x: 2, y: 3, blur: 4, spread: 1, color: [0, 0, 0, 0.5] });
+  assert.deepEqual(shadows[0].extra, [0, 1, 4, 1]);
+  assert.deepEqual(shadows[1].rect, [-1, -2, 100, 50]);
+  assert.deepEqual(shadows[1].shadow, { x: -1, y: -2, blur: 6, spread: 0, color: [1, 0, 0, 0.25] });
+
+  const textOnly = buildRenderPlan({
+    root: node,
+    styleOf: () => ({ shadowRef: 0 }),
+    layoutOf,
+    sideTables: {
+      shadows: [{
+        boxShadow: [],
+        textShadow: [{ offsetX: 1, offsetY: 2, blur: 0, spread: 0, color: [0, 0, 1, 0.75], inset: false }],
+      }],
+    },
+    viewport: { width: 200, height: 200 },
+  });
+  assert.equal(textOnly.items.length, 1, 'textShadow group is unwrapped when boxShadow list is empty');
+  assert.deepEqual(textOnly.items[0].shadow, { x: 1, y: 2, blur: 0, spread: 0, color: [0, 0, 1, 0.75] });
+});
+
+test('buildRenderPlan culls IMG texture quads outside an overflow-hidden clip and resolves side-table bg images', () => {
+  const img = { nodeId: 5, tagName: 'IMG', attributes: new Map([['src', 'far.png']]), childNodes: [] };
+  const inside = { nodeId: 2, tagName: 'DIV', childNodes: [img] };
+  const root = { nodeId: 1, tagName: 'DIV', childNodes: [inside] };
+  const rects = new Map([
+    [root, { x: 0, y: 0, width: 50, height: 50 }],
+    [inside, { x: 0, y: 0, width: 50, height: 50 }],
+    [img, { x: 500, y: 500, width: 20, height: 20 }],
+  ]);
+  const styles = new Map([
+    [root, { overflowX: 'hidden' }],
+    [inside, {}],
+    [img, {}],
+  ]);
+  const clipped = buildRenderPlan({
+    root,
+    styleOf: (n) => styles.get(n) || null,
+    layoutOf: (n) => rects.get(n) || null,
+    resourceMap: { 'far.png': { page: 1, uv: [0, 0, 1, 1] } },
+    viewport: { width: 50, height: 50 },
+  });
+  assert.equal(clipped.items.length, 0, 'IMG fully outside an overflow-hidden ancestor clip emits nothing');
+  assert.equal(clipped.images.length, 0);
+
+  const bgNode = { nodeId: 8, tagName: 'DIV', childNodes: [] };
+  const bgPlan = buildRenderPlan({
+    root: bgNode,
+    styleOf: () => ({ bgImageResId: 0 }),
+    layoutOf: () => ({ x: 0, y: 0, width: 40, height: 20 }),
+    sideTables: { images: ['hero.png'] },
+    resourceMap: { 'hero.png': { page: 5, uv: [0, 0, 0.5, 1] } },
+    viewport: { width: 100, height: 100 },
+  });
+  assert.equal(bgPlan.items.length, 1);
+  assert.equal(bgPlan.items[0].kind, RENDER_KIND.TEXTURE_QUAD);
+  assert.equal(bgPlan.items[0].role, 'background-image');
+  assert.equal(bgPlan.items[0].texOrAtlasPage, 5);
+  assert.equal(bgPlan.items[0].src, 'hero.png');
+  assert.deepEqual(bgPlan.items[0].uvRect, [0, 0, 0.5, 1]);
+  assert.equal(bgPlan.images.length, 1);
+  assert.equal(bgPlan.images[0].resourceId, 'hero.png');
 });
 
 test('buildRenderPlan normalizers and input guards behave deterministically', () => {

@@ -2,10 +2,14 @@
  * AIR runtime orchestrator (dependency-injected; zero ambient host globals).
  *
  * `createAirRuntime(deps)` wires:
- *   - `deps.styleResolver`: `{ styleOf(node) }` (or `deps.styleOf`) plus optional incremental
- *     `resolveTree(root, ctx)` (full pass) and `resolveDirty(dirtyNodes, ctx)` (incremental pass);
+ *   - `deps.styleResolver`: `{ styleOf(node) }` / `{ getStyle(node) }` / `{ resolveNode(node, opts) }`
+ *     (or `deps.styleOf`) plus optional `resolveTree(root, ctx)` (full pass) and
+ *     `resolveDirty(dirtyNodes, ctx)` (incremental pass). Returned `{ styles, sideTables }` results are
+ *     adopted: `styles` feeds `styleOf` and `sideTables` is kept live across frames for `buildRenderPlan`;
  *   - `deps.layoutEngine`: `{ layoutTree(root, ctx) }` returning layout boxes or exposing `layoutOf(node)`
- *     (`deps.layoutOf` / `layoutEngine.layoutOf` / result `layoutOf` / result `boxes` Map or nodeId object);
+ *     (`deps.layoutOf` / `layoutEngine.layoutOf` / result `layoutOf` / result `nodes` or `boxes` Map or
+ *     nodeId object). `layoutTree` receives `styleOf` + `getStyleRecord` (same lookup) and `measureText` +
+ *     `measureTextRun` (adapting `{ text, style, record }` to `{ width, height, lines? }`);
  *   - `deps.fontEngine` (optional): `{ layoutTree?, layoutText? | textRunsOf? | glyphsOf?, measureText? }`;
  *     `deps.textRunsProvider`, `deps.textLayout`, `deps.measureText` are also accepted;
  *   - `deps.renderer` (optional): `{ beginFrame?(info), drawPlan?(plan, packed, ctx), endFrame?(info) }`;
@@ -94,10 +98,11 @@ function layoutOfFromResult(result) {
   if (typeof result.layoutOf === 'function') return (node) => result.layoutOf(node);
   let map = null;
   if (result.boxes instanceof Map) map = result.boxes;
+  else if (result.nodes instanceof Map) map = result.nodes;
   else if (result.layout instanceof Map) map = result.layout;
   else if (result.layouts instanceof Map) map = result.layouts;
   if (map) return (node) => map.get(node) ?? null;
-  const plain = result.boxes || result.layout || result.layouts || null;
+  const plain = result.boxes || result.nodes || result.layout || result.layouts || null;
   if (plain && typeof plain === 'object') {
     return (node) => {
       if (!node || typeof node !== 'object') return null;
@@ -107,6 +112,12 @@ function layoutOfFromResult(result) {
     };
   }
   return null;
+}
+
+function looksLikeTextNode(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.nodeType === 3) return true;
+  return node.tagName === '#TEXT' || node.tagName === '#TEXT_NODE';
 }
 
 function measureTextProvider(measureText) {
@@ -144,12 +155,48 @@ export function createAirRuntime(deps) {
   if (!styleResolver || (typeof styleResolver !== 'object' && typeof styleResolver !== 'function')) {
     throw new TypeError('createAirRuntime: deps.styleResolver is required');
   }
-  let styleOfFn = null;
-  if (typeof deps.styleOf === 'function') styleOfFn = deps.styleOf;
-  else if (typeof styleResolver.styleOf === 'function') styleOfFn = (node) => styleResolver.styleOf(node);
-  else if (typeof styleResolver.getStyle === 'function') styleOfFn = (node) => styleResolver.getStyle(node);
-  if (!styleOfFn) {
-    throw new TypeError('createAirRuntime: deps.styleOf or styleResolver.styleOf is required');
+  let directStyleOf = null;
+  if (typeof deps.styleOf === 'function') directStyleOf = deps.styleOf;
+  else if (typeof styleResolver.styleOf === 'function') directStyleOf = (node) => styleResolver.styleOf(node);
+  else if (typeof styleResolver.getStyle === 'function') directStyleOf = (node) => styleResolver.getStyle(node);
+  let frameResolveOptions = {};
+  const resolveNodeFn = typeof styleResolver.resolveNode === 'function'
+    ? (node) => styleResolver.resolveNode(node, frameResolveOptions)
+    : (typeof deps.resolveNode === 'function' ? (node) => deps.resolveNode(node, frameResolveOptions) : null);
+  if (!directStyleOf && !resolveNodeFn) {
+    throw new TypeError('createAirRuntime: deps.styleOf, styleResolver.styleOf, or styleResolver.resolveNode is required');
+  }
+  let resolvedStyles = null;
+  let resolvedSideTables = null;
+
+  function adoptStyleResult(result) {
+    if (!result || typeof result !== 'object') return;
+    if (result.styles && typeof result.styles.get === 'function') resolvedStyles = result.styles;
+    if (result.sideTables && typeof result.sideTables === 'object') resolvedSideTables = result.sideTables;
+  }
+
+  function styleOf(node) {
+    if (node && typeof node === 'object') {
+      if (resolvedStyles && typeof resolvedStyles.get === 'function') {
+        const record = resolvedStyles.get(node);
+        if (record !== undefined && record !== null) return record;
+      }
+      if (directStyleOf) return directStyleOf(node);
+      if (resolveNodeFn && !looksLikeTextNode(node)) return resolveNodeFn(node);
+      return null;
+    }
+    return directStyleOf ? directStyleOf(node) : null;
+  }
+
+  function currentSideTables() {
+    const base = deps.sideTables;
+    if (!resolvedSideTables) return base;
+    if (!base || typeof base !== 'object') return resolvedSideTables;
+    const merged = { ...base };
+    for (const key of Object.keys(resolvedSideTables)) {
+      if (resolvedSideTables[key] !== undefined && resolvedSideTables[key] !== null) merged[key] = resolvedSideTables[key];
+    }
+    return merged;
   }
   const layoutEngine = deps.layoutEngine;
   let layoutTreeFn = null;
@@ -181,6 +228,47 @@ export function createAirRuntime(deps) {
     return Math.max(0, end - start);
   }
 
+  let measureTextRaw = null;
+  if (fontEngine && typeof fontEngine.measureText === 'function') {
+    measureTextRaw = (text, style, extra) => fontEngine.measureText(text, style, extra);
+  } else if (typeof deps.measureText === 'function') {
+    measureTextRaw = (text, style, extra) => deps.measureText(text, style, extra);
+  }
+
+  // Adapts the layout engine's `measureTextRun({ text, style, record })` hook to the injected text measure.
+  function measureTextRunAdapted(input) {
+    const inp = input && typeof input === 'object' ? input : {};
+    const text = typeof inp.text === 'string' ? inp.text : '';
+    const style = inp.style && typeof inp.style === 'object' ? inp.style : null;
+    let measured = null;
+    if (measureTextRaw) {
+      try {
+        measured = measureTextRaw(text, style, inp);
+      } catch (_measureError) {
+        measured = null;
+      }
+    }
+    const source = measured && typeof measured === 'object' ? measured : {};
+    const fallbackHeight = style && typeof style.fontSize === 'number' && Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
+    const width = Math.max(0, finiteOr(source.width !== undefined ? source.width : source.w, 0));
+    const height = Math.max(0, finiteOr(source.height !== undefined ? source.height : source.h, fallbackHeight));
+    const out = { width, height };
+    if (Array.isArray(source.lines) && source.lines.length > 0) {
+      const lines = [];
+      for (const line of source.lines) {
+        if (!line || typeof line !== 'object') continue;
+        lines.push({
+          x: finiteOr(line.x, 0),
+          y: finiteOr(line.y, 0),
+          w: Math.max(0, finiteOr(line.w !== undefined ? line.w : line.width, 0)),
+          h: Math.max(0, finiteOr(line.h !== undefined ? line.h : line.height, 0)),
+        });
+      }
+      if (lines.length > 0) out.lines = lines;
+    }
+    return out;
+  }
+
   let textRunsProvider = null;
   if (typeof deps.textRunsProvider === 'function') {
     textRunsProvider = deps.textRunsProvider;
@@ -192,12 +280,9 @@ export function createAirRuntime(deps) {
         break;
       }
     }
-    if (!textRunsProvider && typeof fontEngine.measureText === 'function') {
-      textRunsProvider = measureTextProvider((text, style, ctx) => fontEngine.measureText(text, style, ctx));
-    }
   }
-  if (!textRunsProvider && typeof deps.measureText === 'function') {
-    textRunsProvider = measureTextProvider(deps.measureText);
+  if (!textRunsProvider && measureTextRaw) {
+    textRunsProvider = measureTextProvider(measureTextRaw);
   }
 
   const diagnostics = createDiagnosticsCollector({
@@ -210,7 +295,8 @@ export function createAirRuntime(deps) {
   let fullResolve = false;
   let styleDirty = false;
   let layoutDirty = false;
-  let dirtyNodes = new Set();
+  // node -> merged DIRTY mask (or null when the node was queued as a bare VNode).
+  const dirtyNodes = new Map();
   let layoutOfFn = typeof deps.layoutOf === 'function' ? deps.layoutOf : null;
   let initStartTime = null;
   let hasRenderedOnce = false;
@@ -285,7 +371,7 @@ export function createAirRuntime(deps) {
     fullResolve = true;
     styleDirty = true;
     layoutDirty = true;
-    dirtyNodes.add(root);
+    dirtyNodes.set(root, null);
     const bootPrewarmMs = optionalMs(deps.bootPrewarmMs);
     const mountMs = start === null ? null : elapsed(start);
     initStartTime = start !== null ? start : readNow();
@@ -301,17 +387,23 @@ export function createAirRuntime(deps) {
     let accepted = 0;
     for (const record of records) {
       if (!record || typeof record !== 'object') continue;
-      let node = record.node !== undefined ? record.node : null;
-      if (!node && (record.tagName !== undefined || record.nodeType !== undefined || record.childNodes !== undefined)) {
+      let node = record.node !== undefined && record.node !== null ? record.node : null;
+      let mask = null;
+      if (node) {
+        mask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? (record.mask | 0) : null;
+      } else if (record.tagName !== undefined || record.nodeType !== undefined || record.childNodes !== undefined) {
         node = record;
       }
       if (node && typeof node === 'object') {
-        dirtyNodes.add(node);
+        const prev = dirtyNodes.get(node);
+        if (prev === undefined || prev === null) dirtyNodes.set(node, mask);
+        else if (mask !== null) dirtyNodes.set(node, prev | mask);
+        else dirtyNodes.set(node, prev);
         accepted += 1;
       }
     }
     if (accepted === 0) {
-      dirtyNodes.add(root);
+      dirtyNodes.set(root, null);
       accepted = records.length;
     }
     styleDirty = true;
@@ -334,38 +426,56 @@ export function createAirRuntime(deps) {
       fullResolve,
       styleDirty,
       layoutDirty,
-      dirtyNodes: new Set(dirtyNodes),
+      dirtyRecords: new Map(dirtyNodes),
     };
     diagnostics.beginFrame();
     let phase = 'viewport';
     try {
       const viewport = readViewport();
       lastViewport = viewport;
-      const frameDirty = [...frameState.dirtyNodes];
+      const frameDirtyNodes = [];
+      const frameDirtyRecords = [];
+      for (const [node, mask] of frameState.dirtyRecords) {
+        frameDirtyNodes.push(node);
+        frameDirtyRecords.push(mask !== null && mask !== undefined ? { node, mask } : node);
+      }
+      frameResolveOptions = { viewport, timestamp };
       const layoutT0 = readNow();
 
       phase = 'style';
       if (frameState.fullResolve) {
         if (typeof styleResolver.resolveTree === 'function') {
-          styleResolver.resolveTree(root, { viewport, dirtyNodes: frameDirty, timestamp });
+          adoptStyleResult(styleResolver.resolveTree(root, { viewport, dirtyNodes: frameDirtyNodes, timestamp }));
+        } else if (frameDirtyRecords.length > 0 && typeof styleResolver.resolveDirty === 'function') {
+          adoptStyleResult(styleResolver.resolveDirty(frameDirtyRecords, { viewport, timestamp }));
         }
-      } else if (frameDirty.length > 0 && typeof styleResolver.resolveDirty === 'function') {
-        styleResolver.resolveDirty(frameDirty, { viewport, timestamp });
+      } else if (frameDirtyRecords.length > 0) {
+        if (typeof styleResolver.resolveDirty === 'function') {
+          adoptStyleResult(styleResolver.resolveDirty(frameDirtyRecords, { viewport, timestamp }));
+        } else {
+          // A full-tree style map would be stale after a dirty batch; fall back to per-node lookup.
+          resolvedStyles = null;
+        }
       }
 
       phase = 'layout';
       if (frameState.fullResolve || frameState.layoutDirty || !layoutOfFn) {
-        const layoutResult = layoutTreeFn(root, {
+        const layoutOptions = {
           viewport,
-          styleOf: styleOfFn,
-          dirtyNodes: frameDirty,
+          styleOf,
+          getStyleRecord: styleOf,
+          dirtyNodes: frameDirtyNodes,
           measureText: (text, style) => {
-            if (fontEngine && typeof fontEngine.measureText === 'function') return fontEngine.measureText(text, style);
-            if (typeof deps.measureText === 'function') return deps.measureText(text, style);
+            if (measureTextRaw) {
+              const measured = measureTextRaw(text, style);
+              if (measured && typeof measured === 'object') return measured;
+            }
             return { width: 0, height: style && Number.isFinite(style.fontSize) ? style.fontSize : 16 };
           },
           timestamp,
-        });
+        };
+        if (measureTextRaw) layoutOptions.measureTextRun = measureTextRunAdapted;
+        const layoutResult = layoutTreeFn(root, layoutOptions);
         if (typeof deps.layoutOf !== 'function') {
           const fromResult = layoutOfFromResult(layoutResult);
           if (fromResult) layoutOfFn = fromResult;
@@ -375,9 +485,9 @@ export function createAirRuntime(deps) {
 
       phase = 'textLayout';
       if (typeof deps.textLayout === 'function') {
-        deps.textLayout(root, { viewport, styleOf: styleOfFn, layoutOf: layoutOfFn, timestamp });
+        deps.textLayout(root, { viewport, styleOf, layoutOf: layoutOfFn, timestamp });
       } else if (fontEngine && typeof fontEngine.layoutTree === 'function') {
-        fontEngine.layoutTree(root, { viewport, styleOf: styleOfFn, layoutOf: layoutOfFn, timestamp });
+        fontEngine.layoutTree(root, { viewport, styleOf, layoutOf: layoutOfFn, timestamp });
       }
 
       const layoutMs = frameState.fullResolve || frameState.layoutDirty || !hasRenderedOnce ? elapsed(layoutT0) : null;
@@ -386,11 +496,11 @@ export function createAirRuntime(deps) {
       const buildT0 = readNow();
       const plan = buildRenderPlan({
         root,
-        styleOf: styleOfFn,
+        styleOf,
         layoutOf: (node) => (layoutOfFn ? layoutOfFn(node) : null),
         textRunsProvider: textRunsProvider || undefined,
         resourceMap: deps.resourceMap,
-        sideTables: deps.sideTables,
+        sideTables: currentSideTables(),
         viewport,
       });
       const packed = packRenderPlan(plan, deps.packOptions || {});
@@ -509,7 +619,12 @@ export function createAirRuntime(deps) {
       fullResolve = fullResolve || frameState.fullResolve;
       styleDirty = true;
       layoutDirty = true;
-      for (const node of frameState.dirtyNodes) dirtyNodes.add(node);
+      for (const [node, mask] of frameState.dirtyRecords) {
+        const prev = dirtyNodes.get(node);
+        if (prev === undefined || prev === null) dirtyNodes.set(node, mask === undefined ? null : mask);
+        else if (mask !== null && mask !== undefined) dirtyNodes.set(node, prev | mask);
+        else dirtyNodes.set(node, prev);
+      }
       const message = error && typeof error.message === 'string' ? error.message : String(error);
       failedFrames += 1;
       lastError = message;

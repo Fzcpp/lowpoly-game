@@ -9,6 +9,12 @@ import {
   writeInstance,
   INSTANCE_ATTRIBS,
   INSTANCE_STRIDE_FLOATS,
+  createStyleRecord,
+  writeStyleF32,
+  writeStyleU32,
+  STYLE_U32,
+  BORDER_STYLE,
+  VISIBILITY,
 } from '../../src/air-contracts/index.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import * as airRuntime from '../../src/air-runtime/index.mjs';
@@ -40,7 +46,7 @@ function makeDeps(overrides = {}) {
       return true;
     },
     resolveDirty(nodes, ctx) {
-      log.resolveDirty.push(nodes.map((n) => n.nodeId));
+      log.resolveDirty.push(Array.isArray(nodes) ? nodes.slice() : nodes);
       log.lastResolveDirtyCtx = ctx;
       return true;
     },
@@ -274,7 +280,15 @@ test('runtime dirty coalescing: multiple handleDirty calls before a tick issue o
   assert.equal(h.deps.log.published.length, 2);
   assert.equal(h.deps.log.resolveTree, 1, 'resolveTree only runs on the mount frame');
   assert.equal(h.deps.log.resolveDirty.length, 1);
-  assert.deepEqual(h.deps.log.resolveDirty[0].slice().sort((a, b) => a - b), [11, 12, 20]);
+  const dirtyEntries = h.deps.log.resolveDirty[0];
+  assert.deepEqual(
+    dirtyEntries.map((entry) => (entry && entry.node ? entry.node.nodeId : entry.nodeId)).slice().sort((a, b) => a - b),
+    [11, 12, 20],
+  );
+  const maskByNode = new Map(dirtyEntries.map((entry) => [entry && entry.node ? entry.node : entry, entry && entry.mask]));
+  assert.equal(maskByNode.get(h.deps.childNode), DIRTY.STYLE | DIRTY.CLASS, 'masks are OR-merged per node');
+  assert.equal(maskByNode.get(h.deps.textNode), DIRTY.TEXT);
+  assert.equal(maskByNode.get(h.deps.imgNode), DIRTY.ATTR);
   assert.equal(h.deps.log.layoutTree, 2);
   const snap = h.deps.log.published[1];
   assert.equal(validateDiagnosticsSnapshot(snap).ok, true);
@@ -465,7 +479,7 @@ test('runtime supports injected measureText/textLayout fallback, platform hooks,
   assert.ok(calls.some((c) => c[0] === 'measure' && c[1] === 'Score 10'));
   const snap = runtime.getDiagnostics();
   assert.equal(validateDiagnosticsSnapshot(snap).ok, true);
-  assert.equal(snap.drawnTextRuns, 1);
+  assert.equal(snap.drawnTextRuns, 0, 'measure-only fallback emits no glyph instances, so no visible text run is counted');
   assert.equal(snap.drawnGlyphs, 0, 'measure-only fallback emits no glyph items');
   assert.equal(typeof snap.timing.mountMs, 'number');
 });
@@ -477,9 +491,13 @@ test('runtime handleDirty tolerates malformed batches, node records, and root fa
   const r1 = h.runtime.handleDirty([{ node: h.deps.childNode, mask: DIRTY.CLASS }]);
   assert.deepEqual(r1, { accepted: 1, dirtyNodes: 1 });
   h.host.flush(2);
+  assert.equal(h.deps.log.resolveDirty[0][0].mask, DIRTY.CLASS);
+  assert.equal(h.deps.log.resolveDirty[0][0].node, h.deps.childNode);
   const r2 = h.runtime.handleDirty([h.deps.imgNode]);
   assert.deepEqual(r2, { accepted: 1, dirtyNodes: 1 });
   h.host.flush(3);
+  assert.equal(h.deps.log.resolveDirty[1].length, 1);
+  assert.equal(h.deps.log.resolveDirty[1][0], h.deps.imgNode, 'bare VNode dirty entries stay bare for resolveDirty');
   const r3 = h.runtime.handleDirty([{ mask: DIRTY.STYLE }]);
   assert.deepEqual(r3, { accepted: 1, dirtyNodes: 1 });
   const r4 = h.runtime.handleDirty([]);
@@ -487,6 +505,255 @@ test('runtime handleDirty tolerates malformed batches, node records, and root fa
   h.host.flush(4);
   assert.equal(h.runtime.getDiagnostics().frameCount, 4);
   assert.equal(validateDiagnosticsSnapshot(h.runtime.getDiagnostics()).ok, true);
+});
+
+// Shapes mirror M513 air-style (StyleResolver returning { styles: Map, sideTables }) and M515 air-layout
+// (layoutTree reading getStyleRecord / measureTextRun and returning { nodes: Map, source, stats }).
+function createSiblingShapedHarness() {
+  const log = { calls: [], resolveTree: 0, resolveDirty: [], resolveNode: 0, measureText: [] };
+  const textNode = { nodeType: 3, nodeId: 30, textContent: 'Hello' };
+  const hiddenText = { nodeType: 3, nodeId: 31, textContent: 'secret' };
+  const hiddenBox = { nodeType: 1, nodeId: 3, tagName: 'DIV', childNodes: [hiddenText] };
+  const card = { nodeType: 1, nodeId: 2, tagName: 'DIV', childNodes: [textNode] };
+  const root = { nodeType: 1, nodeId: 1, tagName: 'DIV', childNodes: [card, hiddenBox] };
+  textNode.parentNode = card;
+  card.parentNode = root;
+  hiddenText.parentNode = hiddenBox;
+  hiddenBox.parentNode = root;
+
+  const rootRec = createStyleRecord();
+  writeStyleF32(rootRec, STYLE_U32.BG_COLOR_R, 0.1);
+  writeStyleF32(rootRec, STYLE_U32.BG_COLOR_G, 0.1);
+  writeStyleF32(rootRec, STYLE_U32.BG_COLOR_B, 0.2);
+  writeStyleF32(rootRec, STYLE_U32.BG_COLOR_A, 1);
+  writeStyleU32(rootRec, STYLE_U32.BORDER_STYLE, BORDER_STYLE.SOLID);
+  writeStyleF32(rootRec, STYLE_U32.BT, 1);
+  writeStyleF32(rootRec, STYLE_U32.BORDER_COLOR_A, 1);
+  writeStyleF32(rootRec, STYLE_U32.BORDER_COLOR_R, 1);
+  writeStyleF32(rootRec, STYLE_U32.BORDER_COLOR_G, 1);
+  writeStyleF32(rootRec, STYLE_U32.BORDER_COLOR_B, 1);
+  writeStyleU32(rootRec, STYLE_U32.GRAD_REF, 0);
+
+  const cardRec = createStyleRecord();
+  writeStyleF32(cardRec, STYLE_U32.BG_COLOR_R, 0.8);
+  writeStyleF32(cardRec, STYLE_U32.BG_COLOR_G, 0.2);
+  writeStyleF32(cardRec, STYLE_U32.BG_COLOR_B, 0.2);
+  writeStyleF32(cardRec, STYLE_U32.BG_COLOR_A, 1);
+  writeStyleU32(cardRec, STYLE_U32.BORDER_STYLE, BORDER_STYLE.SOLID);
+  writeStyleF32(cardRec, STYLE_U32.BT, 2);
+  writeStyleF32(cardRec, STYLE_U32.COLOR_R, 1);
+  writeStyleF32(cardRec, STYLE_U32.COLOR_G, 1);
+  writeStyleF32(cardRec, STYLE_U32.COLOR_B, 1);
+  writeStyleU32(cardRec, STYLE_U32.AUX_SHADOW_REF, 0);
+
+  const hiddenRec = createStyleRecord();
+  writeStyleU32(hiddenRec, STYLE_U32.VISIBILITY, VISIBILITY.HIDDEN);
+
+  const tables = {
+    shadows: [{
+      boxShadow: [{ offsetX: 2, offsetY: 3, blur: 4, spread: 0, color: { r: 0, g: 0, b: 0, a: 0.5 }, inset: false }],
+      textShadow: [],
+    }],
+    transforms: [],
+    gradients: [{
+      type: 'linear',
+      angle: 90,
+      stops: [{ color: { r: 1, g: 0, b: 0, a: 1 }, position: null }, { color: { r: 0, g: 0, b: 1, a: 1 }, position: null }],
+    }],
+    images: [],
+    fontFamilies: [],
+  };
+  const styles = new Map([[root, rootRec], [card, cardRec], [hiddenBox, hiddenRec]]);
+  const sideTablesView = () => ({
+    shadows: tables.shadows,
+    transforms: tables.transforms,
+    gradients: tables.gradients,
+    images: tables.images,
+    fontFamilies: tables.fontFamilies,
+  });
+
+  const initialBoxes = new Map([
+    [root, { x: 0, y: 0, w: 200, h: 150 }],
+    [card, { x: 10, y: 10, w: 120, h: 40 }],
+    [textNode, { x: 14, y: 16, w: 100, h: 16 }],
+    [hiddenBox, { x: 10, y: 60, w: 80, h: 20 }],
+    [hiddenText, { x: 12, y: 62, w: 60, h: 16 }],
+  ]);
+
+  const styleResolver = {
+    resolveTree(rootNode, opts) {
+      log.resolveTree += 1;
+      log.lastResolveTree = { rootNode, opts };
+      return { styles, sideTables: sideTablesView(), recomputedCount: 3, cacheHitCount: 0, recomputedNodes: [root, card, hiddenBox] };
+    },
+    resolveDirty(dirty, opts) {
+      log.resolveDirty.push(dirty);
+      log.lastResolveDirtyOpts = opts;
+      return { styles, sideTables: sideTablesView(), recomputedCount: 1, cacheHitCount: 0, recomputedNodes: [] };
+    },
+    resolveNode(node, opts) {
+      log.resolveNode += 1;
+      log.lastResolveNodeOpts = opts;
+      return styles.get(node) || null;
+    },
+  };
+
+  const layoutEngine = {
+    layoutTree(rootNode, opts) {
+      log.calls.push({ rootNode, opts });
+      if (typeof opts.getStyleRecord !== 'function') throw new TypeError('air-layout requires opts.getStyleRecord');
+      if (typeof opts.measureTextRun !== 'function') throw new TypeError('air-layout requires opts.measureTextRun');
+      if (!opts.getStyleRecord(rootNode)) throw new Error('air-layout: root style record missing');
+      const nodes = new Map();
+      for (const [node, box] of initialBoxes) {
+        nodes.set(node, { ...box, contentX: box.x, contentY: box.y, contentW: box.w, contentH: box.h, lines: [], clipRect: null });
+      }
+      const textNodes = [textNode, hiddenText];
+      for (const tn of textNodes) {
+        const record = opts.getStyleRecord(tn);
+        const measured = opts.measureTextRun({ text: tn.textContent, style: { fontSize: 16, lineHeight: 19.2 }, record });
+        if (!measured || typeof measured.width !== 'number' || typeof measured.height !== 'number') {
+          throw new Error('measureTextRun must return { width, height }');
+        }
+        nodes.get(tn).w = measured.width;
+      }
+      return { nodes, source: 'js', stats: { nodeCount: nodes.size, measuredTextNodes: textNodes.length, layoutPasses: 1 } };
+    },
+  };
+
+  const glyphRuns = (node, ctx) => {
+    if (node.nodeType !== 3) return null;
+    const rect = ctx.rect || { x: 0, y: 0, w: 0, h: 0 };
+    const glyphs = [];
+    const step = rect.w / Math.max(1, node.textContent.length);
+    for (let i = 0; i < node.textContent.length; i++) {
+      glyphs.push({ rect: [rect.x + i * step, rect.y, step, rect.h], uvs: [0, 0, 1, 1], textureRef: 2 });
+    }
+    return { runs: [{ text: node.textContent, rect: [rect.x, rect.y, rect.w, rect.h], glyphs }] };
+  };
+
+  return { log, root, card, textNode, hiddenBox, hiddenText, rootRec, cardRec, hiddenRec, styles, tables, sideTablesView, styleResolver, layoutEngine, glyphRuns };
+}
+
+test('runtime integrates with M513-shaped style resolver ({styles, sideTables}) and M515-shaped layout ({nodes})', () => {
+  const s = createSiblingShapedHarness();
+  const frames = [];
+  const published = [];
+  const runtime = createAirRuntime({
+    styleResolver: s.styleResolver,
+    layoutEngine: s.layoutEngine,
+    fontEngine: {
+      measureText: (text, style) => {
+        s.log.measureText.push({ text, fontSize: style && style.fontSize });
+        return { width: text.length * 10, height: 16 };
+      },
+    },
+    textRunsProvider: s.glyphRuns,
+    renderer: {
+      drawPlan(plan, packed) {
+        frames.push({ plan, packed });
+        return { drawCalls: 1, textureUploads: 0 };
+      },
+    },
+    viewport: { width: 200, height: 150, dpr: 1 },
+    publishDiagnostics: (snap) => published.push(snap),
+  });
+  const init = runtime.init({ root: s.root });
+  assert.equal(init.mounted, true);
+  const first = runtime.renderFrame(16);
+  assert.equal(first.rendered, true, first.error || 'frame failed');
+  assert.ok(first.instanceCount > 0, `expected non-zero instanceCount, got ${first.instanceCount}`);
+  assert.ok(first.drawnBoxes >= 2, `expected root border box + card box, got ${first.drawnBoxes}`);
+  assert.ok(first.drawnTextRuns >= 1, 'visible text run must be drawn');
+  assert.ok(first.drawnGlyphs > 0, 'visible glyph instances must be drawn');
+
+  const plan = frames[0].plan;
+  const shadowItems = plan.items.filter((i) => i.role === 'shadow');
+  assert.equal(shadowItems.length, 1, 'boxShadow group yields one shadow item');
+  assert.deepEqual(shadowItems[0].rect, [12, 13, 120, 40]);
+  assert.deepEqual(shadowItems[0].shadow, { x: 2, y: 3, blur: 4, spread: 0, color: [0, 0, 0, 0.5] });
+  const gradItems = plan.items.filter((i) => i.kind === RENDER_KIND.LINEAR_GRAD);
+  assert.equal(gradItems.length, 1);
+  assert.equal(gradItems[0].auxHandle, 0);
+  assert.deepEqual(gradItems[0].gradient.stops.map((st) => st.offset), [0, 1], 'null gradient stop positions distribute to [0, 1]');
+  const glyphItems = plan.items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(glyphItems.length, 'Hello'.length, 'only visible text emits glyph instances');
+  assert.equal(glyphItems.every((i) => i.nodeId === 30), true);
+  assert.equal(plan.textRuns.length, 1);
+  assert.equal(plan.textRuns[0].text, 'Hello');
+  assert.equal(plan.items.some((i) => i.nodeId === 3 || i.nodeId === 31), false, 'visibility:hidden subtree emits nothing');
+
+  const layoutCall = s.log.calls[0].opts;
+  assert.equal(layoutCall.getStyleRecord(s.root), s.styles.get(s.root));
+  assert.equal(layoutCall.getStyleRecord(s.card), s.styles.get(s.card));
+  assert.equal(layoutCall.styleOf(s.card), s.styles.get(s.card));
+  assert.equal(layoutCall.getStyleRecord(s.textNode), null, 'text nodes are not resolved as elements');
+  assert.equal(layoutCall.measureTextRun({ text: 'Hi', style: { fontSize: 16 }, record: null }).width, 20);
+  assert.ok(s.log.measureText.some((c) => c.text === 'Hello' && c.fontSize === 16));
+  assert.equal(s.log.resolveTree, 1);
+  assert.equal(s.log.resolveNode, 0, 'resolveTree styles map satisfies lookups without per-node resolveNode');
+  assert.equal(validateDiagnosticsSnapshot(published[0]).ok, true);
+
+  s.tables.gradients.push({
+    type: 'linear',
+    angle: 45,
+    stops: [{ color: { r: 0, g: 1, b: 0, a: 1 }, position: null }, { color: { r: 0, g: 0, b: 0, a: 1 }, position: null }],
+  });
+  writeStyleU32(s.cardRec, STYLE_U32.GRAD_REF, 1);
+  runtime.handleDirty([{ node: s.card, mask: DIRTY.STYLE }]);
+  const second = runtime.renderFrame(32);
+  assert.equal(second.rendered, true, second.error || 'dirty frame failed');
+  assert.equal(s.log.resolveTree, 1, 'dirty frame uses incremental resolveDirty');
+  assert.equal(s.log.resolveDirty.length, 1);
+  assert.equal(s.log.resolveDirty[0].length, 1);
+  assert.equal(s.log.resolveDirty[0][0].node, s.card);
+  assert.equal(s.log.resolveDirty[0][0].mask, DIRTY.STYLE, 'dirty mask is preserved for resolveDirty');
+  assert.equal(s.log.calls[1].opts.dirtyNodes.length, 1);
+  assert.equal(s.log.calls[1].opts.dirtyNodes[0], s.card, 'layout receives bare dirty nodes');
+  const secondGrad = frames[1].plan.items.filter((i) => i.kind === RENDER_KIND.LINEAR_GRAD);
+  assert.equal(secondGrad.length, 2, 'newly interned gradient handle appears on the dirty frame');
+  assert.equal(secondGrad[1].auxHandle, 1);
+  assert.equal(secondGrad[1].gradient.angle, 45);
+  assert.deepEqual(secondGrad[1].gradient.stops.map((st) => st.offset), [0, 1]);
+  assert.equal(validateDiagnosticsSnapshot(runtime.getDiagnostics()).ok, true);
+});
+
+test('runtime accepts a resolveNode-only style resolver as the per-node lookup', () => {
+  const s = createSiblingShapedHarness();
+  const calls = [];
+  const frames = [];
+  const styleResolver = {
+    resolveNode(node, opts) {
+      calls.push({ node, opts });
+      return s.styles.get(node) || null;
+    },
+  };
+  const runtime = createAirRuntime({
+    styleResolver,
+    layoutEngine: s.layoutEngine,
+    fontEngine: { measureText: (text) => ({ width: text.length * 10, height: 16 }) },
+    textRunsProvider: s.glyphRuns,
+    renderer: {
+      drawPlan(plan, packed) {
+        frames.push({ plan, packed });
+        return { drawCalls: 1, textureUploads: 0 };
+      },
+    },
+    viewport: { width: 200, height: 150, dpr: 1 },
+  });
+  runtime.init({ root: s.root });
+  const res = runtime.renderFrame(8);
+  assert.equal(res.rendered, true, res.error || 'frame failed');
+  assert.ok(res.instanceCount > 0, `expected non-zero instanceCount, got ${res.instanceCount}`);
+  assert.ok(res.drawnBoxes >= 2);
+  assert.ok(res.drawnTextRuns >= 1);
+  assert.ok(res.drawnGlyphs > 0);
+  assert.ok(calls.length > 0, 'resolveNode is used for per-node style lookup');
+  assert.equal(calls[0].opts.viewport.width, 200, 'resolveNode receives frame viewport options');
+  assert.equal(calls.some((c) => c.node.nodeType === 3), false, 'text nodes inherit parent style instead of resolveNode');
+  assert.equal(frames[0].plan.items.some((i) => i.nodeId === 3 || i.nodeId === 31), false);
+  assert.equal(frames[0].plan.textRuns.length, 1);
+  assert.equal(validateDiagnosticsSnapshot(runtime.getDiagnostics()).ok, true);
 });
 
 test('runtime validates required dependencies and index re-exports the full module surface', () => {

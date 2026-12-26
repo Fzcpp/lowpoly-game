@@ -273,6 +273,7 @@ function defaultNormalizedStyle() {
     zIndex: 0,
     display: DISPLAY.BLOCK,
     visibility: VISIBILITY.VISIBLE,
+    visibilityExplicit: false,
     overflowX: OVERFLOW.VISIBLE,
     overflowY: OVERFLOW.VISIBLE,
     transform: null,
@@ -315,6 +316,7 @@ function normalizeStyleRecord(record) {
     zIndex: i32(STYLE_U32.Z_INDEX),
     display: u(STYLE_U32.DISPLAY),
     visibility: u(STYLE_U32.VISIBILITY),
+    visibilityExplicit: true,
     overflowX: u(STYLE_U32.OVERFLOW_X),
     overflowY: u(STYLE_U32.OVERFLOW_Y),
     transform: normalizeMatrix(refValue(u(STYLE_U32.TRANSFORM_REF))),
@@ -373,6 +375,7 @@ export function normalizeStyle(raw) {
     zIndex: exactInt(s.zIndex, 0),
     display: enumFrom(s.display, DISPLAY_BY_NAME, DISPLAY.BLOCK),
     visibility: enumFrom(s.visibility, VISIBILITY_BY_NAME, VISIBILITY.VISIBLE),
+    visibilityExplicit: s.visibility !== undefined && s.visibility !== null,
     overflowX: enumFrom(s.overflowX !== undefined ? s.overflowX : s.overflow, OVERFLOW_BY_NAME, OVERFLOW.VISIBLE),
     overflowY: enumFrom(s.overflowY !== undefined ? s.overflowY : s.overflow, OVERFLOW_BY_NAME, OVERFLOW.VISIBLE),
     transform,
@@ -405,7 +408,11 @@ function resolveSideRef(sideTables, kind, ref) {
   if (typeof ref === 'object') return ref;
   if (typeof ref !== 'number' || !Number.isFinite(ref) || ref < 0 || ref === AUX_NONE) return null;
   if (!sideTables) return null;
-  const keys = kind === 'gradient' ? ['gradient', 'gradients', 'grad'] : (kind === 'shadow' ? ['shadow', 'shadows'] : ['transform', 'transforms']);
+  const keys = kind === 'gradient'
+    ? ['gradient', 'gradients', 'grad']
+    : (kind === 'shadow'
+      ? ['shadow', 'shadows']
+      : (kind === 'image' ? ['image', 'images', 'bgImage', 'bgImages'] : ['transform', 'transforms']));
   for (const key of keys) {
     const table = sideTables[key];
     if (table === undefined || table === null) continue;
@@ -436,24 +443,138 @@ function numericHandle(ref) {
   return typeof ref === 'number' && Number.isInteger(ref) && ref >= 0 && ref !== AUX_NONE ? ref : -1;
 }
 
-function normalizeShadow(raw) {
+function normalizeShadowLayer(raw) {
   if (!raw || typeof raw !== 'object') return null;
   if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-    return {
+    const out = {
       x: finiteOr(Number(raw[0]), 0),
       y: finiteOr(Number(raw[1]), 0),
       blur: Math.max(0, finiteOr(Number(raw[2]), 0)),
       spread: finiteOr(Number(raw[3]), 0),
       color: normalizeColor4(raw[4], [0, 0, 0, 0.5]),
     };
+    if (raw.inset === true) out.inset = true;
+    return out;
   }
-  return {
+  const out = {
     x: finiteOr(raw.x !== undefined ? raw.x : raw.offsetX, 0),
     y: finiteOr(raw.y !== undefined ? raw.y : raw.offsetY, 0),
     blur: Math.max(0, finiteOr(raw.blur !== undefined ? raw.blur : raw.blurRadius, 0)),
     spread: finiteOr(raw.spread, 0),
     color: normalizeColor4(raw.color, [0, 0, 0, 0.5]),
   };
+  if (raw.inset === true) out.inset = true;
+  return out;
+}
+
+function normalizeShadowLayers(list) {
+  const out = [];
+  if (!Array.isArray(list)) return out;
+  for (const layer of list) {
+    const shadow = normalizeShadowLayer(layer);
+    if (shadow) out.push(shadow);
+  }
+  return out;
+}
+
+/**
+ * Normalize a shadow side-table entry into a list of layers. Accepts:
+ *   - a flat numeric tuple `[x, y, blur, spread, color]`;
+ *   - an array of layer objects;
+ *   - a flat layer object `{ x, y, blur, spread, color }` / `{ offsetX, offsetY, ... }`;
+ *   - a grouped entry `{ boxShadow: [layer...], textShadow: [layer...] }`.
+ */
+function normalizeShadows(raw) {
+  if (!raw || typeof raw !== 'object') return [];
+  if (ArrayBuffer.isView(raw)) {
+    const single = normalizeShadowLayer(raw);
+    return single ? [single] : [];
+  }
+  if (Array.isArray(raw)) {
+    if (raw.length > 0 && raw[0] && typeof raw[0] === 'object' && !Array.isArray(raw[0])) {
+      return normalizeShadowLayers(raw);
+    }
+    const single = normalizeShadowLayer(raw);
+    return single ? [single] : [];
+  }
+  if (Array.isArray(raw.boxShadow)) {
+    const box = normalizeShadowLayers(raw.boxShadow);
+    if (box.length > 0) return box;
+  }
+  if (Array.isArray(raw.textShadow)) {
+    const text = normalizeShadowLayers(raw.textShadow);
+    if (text.length > 0) return text;
+  }
+  if (raw.x === undefined && raw.y === undefined && raw.offsetX === undefined && raw.offsetY === undefined
+    && raw.blur === undefined && raw.blurRadius === undefined && raw.spread === undefined && raw.color === undefined) {
+    return [];
+  }
+  const single = normalizeShadowLayer(raw);
+  return single ? [single] : [];
+}
+
+function readStopOffset(stop) {
+  const raw = stop.offset !== undefined && stop.offset !== null
+    ? stop.offset
+    : (stop.position !== undefined && stop.position !== null
+      ? stop.position
+      : (stop.pos !== undefined && stop.pos !== null ? stop.pos : null));
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    const pct = /^([+-]?(?:\d+\.?\d*|\.\d+))%$/.exec(trimmed);
+    if (pct) {
+      const v = Number(pct[1]) / 100;
+      return Number.isFinite(v) ? v : null;
+    }
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+// CSS Images 3 §3.4.1: fill omitted stop positions by even distribution between the nearest
+// specified neighbors (first -> 0, last -> 1), then clamp non-decreasing into [0, 1].
+function resolveGradientStopOffsets(entries) {
+  const n = entries.length;
+  if (n === 0) return [];
+  const pos = entries.map((e) => e.offset);
+  if (n >= 2) {
+    if (pos[0] === null || pos[0] === undefined) pos[0] = 0;
+    if (pos[n - 1] === null || pos[n - 1] === undefined) pos[n - 1] = 1;
+  } else if (pos[0] === null || pos[0] === undefined) {
+    pos[0] = 0;
+  }
+  let last = null;
+  for (let i = 0; i < n; i++) {
+    if (pos[i] === null || pos[i] === undefined) continue;
+    if (last !== null && pos[i] < last) pos[i] = last;
+    last = pos[i];
+  }
+  let i = 0;
+  while (i < n) {
+    if (pos[i] !== null && pos[i] !== undefined) {
+      i += 1;
+      continue;
+    }
+    const start = i - 1;
+    let end = i;
+    while (end < n && (pos[end] === null || pos[end] === undefined)) end += 1;
+    if (end >= n || start < 0) break;
+    const p0 = pos[start];
+    const p1 = pos[end];
+    const span = end - start;
+    for (let k = i; k < end; k++) pos[k] = p0 + ((p1 - p0) * (k - start)) / span;
+    i = end;
+  }
+  let prev = 0;
+  return entries.map((entry, index) => {
+    let offset = clamp01(finiteOr(pos[index], 0));
+    if (offset < prev) offset = prev;
+    prev = offset;
+    return { offset, color: entry.color };
+  });
 }
 
 function normalizeGradient(raw) {
@@ -461,21 +582,44 @@ function normalizeGradient(raw) {
   const kindRaw = raw.kind !== undefined ? raw.kind : raw.type;
   const kind = kindRaw === 'radial' ? 'radial' : 'linear';
   const stopsRaw = Array.isArray(raw.stops) ? raw.stops : [];
-  const stops = [];
+  const entries = [];
   for (const stop of stopsRaw) {
     if (Array.isArray(stop) && stop.length >= 2) {
-      stops.push({ offset: clamp01(finiteOr(Number(stop[0]), 0)), color: normalizeColor4(stop[1], [0, 0, 0, 1]) });
+      const rawOffset = stop[0] === null || stop[0] === undefined ? null : Number(stop[0]);
+      entries.push({ offset: Number.isFinite(rawOffset) ? rawOffset : null, color: normalizeColor4(stop[1], [0, 0, 0, 1]) });
     } else if (stop && typeof stop === 'object') {
-      const offset = stop.offset !== undefined ? stop.offset : (stop.position !== undefined ? stop.position : stop.pos);
-      stops.push({ offset: clamp01(finiteOr(offset, 0)), color: normalizeColor4(stop.color, [0, 0, 0, 1]) });
+      entries.push({ offset: readStopOffset(stop), color: normalizeColor4(stop.color, [0, 0, 0, 1]) });
     }
   }
+  const stops = resolveGradientStopOffsets(entries);
   return {
     kind,
     stops,
     angle: finiteOr(raw.angle, 0),
     radius: finiteOr(raw.radius, 0),
   };
+}
+
+function resolveBackgroundImage(ref, resourceMap, sideTables) {
+  if (ref === null || ref === undefined) return null;
+  const direct = resolveResource(resourceMap, ref);
+  if (direct) return direct;
+  if (typeof ref === 'object') return normalizeResource(ref, ref.resourceId !== undefined ? ref.resourceId : (ref.id !== undefined ? ref.id : null));
+  const fromTable = resolveSideRef(sideTables, 'image', ref);
+  if (fromTable === null || fromTable === undefined) return null;
+  if (typeof fromTable === 'string') {
+    const mapped = resolveResource(resourceMap, fromTable);
+    if (mapped) return mapped;
+    return { resourceId: fromTable, textureRef: 0, page: 0, uvRect: null, src: fromTable };
+  }
+  if (typeof fromTable === 'number' && Number.isFinite(fromTable)) {
+    return { resourceId: ref, textureRef: Math.trunc(fromTable), page: Math.trunc(fromTable), uvRect: null, src: null };
+  }
+  if (typeof fromTable === 'object') {
+    const resourceId = fromTable.src !== undefined ? fromTable.src : (fromTable.href !== undefined ? fromTable.href : (fromTable.url !== undefined ? fromTable.url : ref));
+    return normalizeResource(fromTable, resourceId);
+  }
+  return null;
 }
 
 function attributeOf(node, name) {
@@ -813,9 +957,13 @@ export function buildRenderPlan(input = {}) {
   }
 
   function visitTextNode(node, ctx) {
-    if (!provider) return;
     const ownStyle = getStyleOptional(node);
     const effectiveStyle = ownStyle || ctx.parentStyle || defaultNormalizedStyle();
+    const visible = ownStyle
+      ? (ownStyle.visibilityExplicit ? ownStyle.visibility === VISIBILITY.VISIBLE : ctx.visible !== false)
+      : ctx.visible !== false;
+    if (!visible) return;
+    if (!provider) return;
     const layoutRect = getLayoutRect(node) || ctx.parentLayoutRect || null;
     const providerCtx = { node, style: effectiveStyle, rect: layoutRect, viewport: { width: viewport.width, height: viewport.height } };
     const raw = provider(node, providerCtx);
@@ -854,13 +1002,15 @@ export function buildRenderPlan(input = {}) {
         });
         if (firstGlyphIndex < 0) firstGlyphIndex = index;
       }
-      textRuns.push({
-        text: run.text,
-        rect: runRectScreen,
-        glyphCount: run.glyphCount,
-        source: 'air',
-        instanceIndex: firstGlyphIndex,
-      });
+      if (firstGlyphIndex >= 0) {
+        textRuns.push({
+          text: run.text,
+          rect: runRectScreen,
+          glyphCount: run.glyphCount,
+          source: 'air',
+          instanceIndex: firstGlyphIndex,
+        });
+      }
     }
   }
 
@@ -874,7 +1024,7 @@ export function buildRenderPlan(input = {}) {
     const style = getStyle(node);
     if (style.display === DISPLAY.NONE) return;
     const rect = getLayoutRect(node);
-    const visible = style.visibility === VISIBILITY.VISIBLE;
+    const visible = style.visibilityExplicit ? style.visibility === VISIBILITY.VISIBLE : ctx.visible !== false;
     const opacity = clamp01(ctx.opacity * style.opacity);
     const nodeId = nodeIdOf(node);
     const localMatrix = style.transform || normalizeMatrix(resolveSideRef(sideTables, 'transform', style.transformRef)) || IDENTITY_MATRIX;
@@ -886,8 +1036,8 @@ export function buildRenderPlan(input = {}) {
 
       if (inClip) {
         const shadowRaw = resolveSideRef(sideTables, 'shadow', style.shadowRef);
-        const shadow = shadowRaw ? normalizeShadow(shadowRaw) : null;
-        if (shadow) {
+        const shadows = shadowRaw ? normalizeShadows(shadowRaw) : [];
+        for (const shadow of shadows) {
           const shadowRect = {
             x: rect.x + shadow.x - shadow.spread,
             y: rect.y + shadow.y - shadow.spread,
@@ -895,28 +1045,27 @@ export function buildRenderPlan(input = {}) {
             h: rect.h + shadow.spread * 2,
           };
           const shadowScreen = toScreenRect(shadowRect, viewport);
-          if (rectIntersectsClip(shadowScreen, clipScreen)) {
-            const shadowColor = shadow.color.slice();
-            shadowColor[3] = clamp01(shadowColor[3] * opacity);
-            emitItem({
-              kind: RENDER_KIND.BOX,
-              role: 'shadow',
-              nodeId,
-              rect: shadowScreen,
-              radius: style.radius,
-              color: shadowColor,
-              borderColor: TRANSPARENT,
-              borderWidth: 0,
-              matrix: localMatrix,
-              clipRect: clipScreen,
-              textureRef: null,
-              auxHandle: numericHandle(style.shadowRef),
-              flags: 0,
-              opacity,
-              extra: [0, opacity, shadow.blur, shadow.spread],
-              shadow,
-            });
-          }
+          if (!rectIntersectsClip(shadowScreen, clipScreen)) continue;
+          const shadowColor = shadow.color.slice();
+          shadowColor[3] = clamp01(shadowColor[3] * opacity);
+          emitItem({
+            kind: RENDER_KIND.BOX,
+            role: 'shadow',
+            nodeId,
+            rect: shadowScreen,
+            radius: style.radius,
+            color: shadowColor,
+            borderColor: TRANSPARENT,
+            borderWidth: 0,
+            matrix: localMatrix,
+            clipRect: clipScreen,
+            textureRef: null,
+            auxHandle: numericHandle(style.shadowRef),
+            flags: 0,
+            opacity,
+            extra: [0, opacity, shadow.blur, shadow.spread],
+            shadow,
+          });
         }
       }
 
@@ -926,7 +1075,7 @@ export function buildRenderPlan(input = {}) {
 
       const gradientRaw = resolveSideRef(sideTables, 'gradient', style.gradRef);
       const gradient = gradientRaw ? normalizeGradient(gradientRaw) : null;
-      const imageResource = style.bgImageResId !== null && style.bgImageResId !== undefined ? resolveResource(resourceMap, style.bgImageResId) : null;
+      const imageResource = resolveBackgroundImage(style.bgImageResId, resourceMap, sideTables);
 
       let backgroundEmitted = false;
       if (inClip && gradient) {
@@ -954,6 +1103,7 @@ export function buildRenderPlan(input = {}) {
         backgroundEmitted = true;
       } else if (inClip && imageResource) {
         const uv = imageResource.uvRect || DEFAULT_UV;
+        const bgResourceId = imageResource.resourceId !== undefined && imageResource.resourceId !== null ? imageResource.resourceId : style.bgImageResId;
         const index = emitItem({
           kind: RENDER_KIND.TEXTURE_QUAD,
           role: 'background-image',
@@ -972,7 +1122,7 @@ export function buildRenderPlan(input = {}) {
           flags: 0,
           opacity,
           extra: [opacity, 0, 0, 0],
-          resourceId: style.bgImageResId,
+          resourceId: bgResourceId,
           src: imageResource.src,
         });
         backgroundEmitted = true;
@@ -980,7 +1130,7 @@ export function buildRenderPlan(input = {}) {
           nodeId,
           itemIndex: index,
           rect: screen.slice(),
-          resourceId: style.bgImageResId,
+          resourceId: bgResourceId,
           textureRef: imageResource.textureRef,
           src: imageResource.src,
           uvRect: uv.slice(),
@@ -1054,7 +1204,7 @@ export function buildRenderPlan(input = {}) {
       }
 
       const isImageNode = node.tagName === 'IMG' || (Number.isInteger(node.flags) && (node.flags & NODE_FLAGS.IS_IMAGE) !== 0);
-      if (isImageNode) {
+      if (inClip && isImageNode) {
         const src = attributeOf(node, 'src');
         const imageRes = src !== null ? resolveResource(resourceMap, src) : null;
         if (imageRes) {
@@ -1095,7 +1245,7 @@ export function buildRenderPlan(input = {}) {
 
     let childClip = ctx.clip;
     let childClipScreen = ctx.clipScreen;
-    if (visible && rect) {
+    if (rect) {
       const ownClip = contentClipRect(rect, style, ctx.clip);
       if (ownClip !== ctx.clip) {
         childClip = ownClip;
@@ -1109,6 +1259,7 @@ export function buildRenderPlan(input = {}) {
       clip: childClip,
       clipScreen: childClipScreen,
       opacity,
+      visible,
       parentStyle: style,
       parentLayoutRect: rect,
       depth: ctx.depth + 1,
@@ -1120,6 +1271,7 @@ export function buildRenderPlan(input = {}) {
     clip: null,
     clipScreen: null,
     opacity: 1,
+    visible: true,
     parentStyle: null,
     parentLayoutRect: null,
     depth: 0,
