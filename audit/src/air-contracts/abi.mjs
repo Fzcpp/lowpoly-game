@@ -284,6 +284,11 @@ export function decodeAirDirectory(bytes) {
   if (!check.ok) {
     throw new AirFormatError(`invalid section directory: ${check.errors.join('; ')}`);
   }
+  for (const s of sections) {
+    if (s.offset < dirEnd) {
+      throw new AirFormatError(`section kind ${s.kind} offset ${s.offset} overlaps header/directory [0, ${dirEnd})`);
+    }
+  }
 
   return { version, flags, sectionCount, sections };
 }
