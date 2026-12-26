@@ -386,7 +386,9 @@ export class WebGL2InstancedRenderer {
       this._stats.textureUploadBytes += res.uploadBytes;
       this._stats.uploadBytes += res.uploadBytes;
     }
-    return res.texture || this._defaultGradTexture;
+    const tex = res.texture || this._defaultGradTexture;
+    if (res.texture) this._frameGradTexture = res.texture;
+    return tex;
   }
 
   _bindGradTexture(texture) {
@@ -604,8 +606,8 @@ export class WebGL2InstancedRenderer {
       this._useProgramTracked(program);
 
       let texHandle;
-      if (b.texture !== undefined) texHandle = unwrapTextureEntry(b.texture);
-      else if (b.texturePage !== undefined) texHandle = lookupTexture(textures, b.texturePage);
+      if (b.texture !== undefined && b.texture !== null) texHandle = unwrapTextureEntry(b.texture);
+      else if (b.texturePage !== undefined && b.texturePage >= 0) texHandle = lookupTexture(textures, b.texturePage);
       else {
         const texPage = instances[first * INSTANCE_STRIDE_FLOATS + paramsOffset + 1];
         texHandle = lookupTexture(textures, texPage);

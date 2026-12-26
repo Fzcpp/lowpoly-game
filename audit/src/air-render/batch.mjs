@@ -653,12 +653,14 @@ export function groupInstances(instances, count, options = {}) {
       : new Float32Array(instances.buffer, instances.byteOffset, instances.length);
   } else {
     data = new Float32Array(n * INSTANCE_STRIDE_FLOATS);
+    if (!meta) {
+      meta = new Array(n);
+      options = { ...options, meta };
+    }
     for (let i = 0; i < n; i += 1) {
       writeRenderInstance(data, i, instances[i]);
-      if (!meta && instances[i] && typeof instances[i] === 'object') {
-        if (!options._autoMeta) options = { ...options, meta: [] };
-        meta = options.meta;
-        if (meta) meta[i] = instances[i];
+      if (meta[i] === undefined && instances[i] && typeof instances[i] === 'object') {
+        meta[i] = instances[i];
       }
     }
   }
