@@ -194,8 +194,8 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 
 1. **fixture 必须用真实 wrapper 形状**（M344）：`cleanOuterMeta` 曾写 `preLockProbeRequired:false` + `probes.preLock:null`，与 `tools/bench-baseline/wrapper.mjs` 恒置 `preLockProbeRequired=true` 且 `probes.preLock` 为探针对象的真实输出不一致，结果「只校验 own-property 存在」的校验放行了 `foreignAccountingConsistent/probesPass/allLoadsOk:null`、`postSlotsBeforeRelease:null` 并判 `windowValid=true`。牙口：布尔字段逐个断言 `=== true/false`，计数断言非负整数；补 `null`/`undefined`/字符串负例；fixture 名与真实形状逐字段对得上。
 2. **自报与复核取 AND，复核不得把自报 false 翻成 true**（M344）：自报 `windowValid:false`/`exclusiveWindow:false` 或非布尔值必须判冲突并置 false（与 M339 `formal-gate-evaluator` 的 `evaluateWindowContext`、M360 `verifyWindowOuterMeta` 同口径）。只判「自报 true 且复核 false」是 fail-open。
-3. **own-property 必须到底、快照必须有界、字段读取必须不抛错**：嵌套 `peak.frameMs` 曾漏走 ownProp 采信原型继承值（M344 P2-3）；`snapshotPlain` 无深度上限时深层 `outerMeta` 抛 `RangeError`（M344 P2-4）；`clonePlain` 裸读数组 `length` 使 Proxy 抛错穿透 producer（M346 P2-1）。同口径：M339 的 `snapshotValue` 是单一范本——深度上限（64)、getter/Proxy 失败记 `unreadable-field` 结构化错误、循环/原型污染键 fail-closed。评审时对每个新快照/校验函数各补一条原型继承、一条深嵌套、一条抛错 getter 负例。
-4. **新校验分支必须有牙的负例，变异存活即视为未覆盖**：`evaluator-verdict-mismatch` 交叉复核被删除时 13/13 仍全绿（M370 P2-2）；M350 的 selector 落点测试漏检 3 个变异；M358 靠 7 个单点变异（容差放宽、关掉逐位置校验、`page-errors-zero`/`travel-measured`/`dom-readback` 强制 true、`backing` 策略放宽）全转红才算有牙。牙口：提交前至少做一个「删掉/改宽本分支断言 → 测试转红」的变异自检并在交卷注明。
+3. **own-property 必须到底、快照必须有界、字段读取必须不抛错**：嵌套 `peak.frameMs` 曾漏走 ownProp 采信原型继承值（M344 P2-3）；`snapshotPlain` 无深度上限时深层 `outerMeta` 抛 `RangeError`（M344 P2-4）；`clonePlain` 裸读数组 `length` 使 Proxy 抛错穿透 producer（M346 P2-1）。同口径：M339 的 `snapshotValue` 是单一范本——深度上限（64）、getter/Proxy 失败记 `unreadable-field` 结构化错误、循环/原型污染键 fail-closed。评审时对每个新快照/校验函数各补一条原型继承、一条深嵌套、一条抛错 getter 负例。
+4. **新校验分支必须有牙的负例，变异存活即视为未覆盖**：`evaluator-verdict-mismatch` 交叉复核被删除时 13/13 仍全绿（M370 P2-2）；M350 的 selector 落点测试漏检 3 个变异；M358 靠 7 个单点变异（容差放宽、native-rounded 表被精确表替换、关掉逐位置校验、`page-errors-zero`/`travel-measured`/`dom-readback` 强制 true、`backing` 策略放宽）全转红才算有牙。牙口：提交前至少做一个「删掉/改宽本分支断言 → 测试转红」的变异自检并在交卷注明。
 5. **缺失通道绝不伪造 0**（M361 P2-1）：无 `measured` 的快照曾被当作五通道全 measured 而放行；缺 context/`evaluate` 通道必须 `unmeasured`。凡输入契约含「缺失即未测」语义时，`measured` 缺失/非布尔/非 plain object 一律 fail-closed，绝不默认补 0。
 6. **同根因要横扫同类分支**：M344 的字段校验、M349 对 M343 原始轨迹（`opt-in-again` 臂 + `m2-optin-dual-run-raw/1` 信封）与 favicon 排除过宽、M350 未被断言引用的步骤零见证、M348 未批处理 class 写入多发 MO 记录、M362 文档把 `toggle` 无操作与 `value=` 误归 update steps——都是「修了主路径、同类旁路漏检」。牙口：修一处时 grep 同函数的其余分支与同名口径调用点，成对语义（如 `toggle`/`value=`、flat/canonical 两种输入形态）逐对补测。
 
@@ -209,7 +209,7 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 1. **三点 diff 是唯一口径，分支父提交必须核**（M333）：Tower 分配的分支 tip 的 parent 可能带主检出未提交残留的 snapshot payload（M333 parent 含 7 文件含 M320 测试回退），两点 diff 误报 18 文件而 scope 实际只有 6；残余须用 `git rebase --onto <当前 tower-base> <snapshot-parent> <tip>` 把业务提交摘到干净基线上（或仅 cherry-pick 业务提交）、复核三点 diff 面恰为 scope、tree 不变后再交卷。两点 diff/`tower-base..tip` 不得用来宣称越界或干净。
 2. **detached HEAD 上 rebase 不动分支 ref**（M222）：worktree 内对 detached HEAD 跑 `rebase --onto` 只挪 HEAD、不挪分支名；交卷前必须 `git rev-parse <branch>` 核 tip 已推进，并 `git for-each-ref --contains <新 tip>` 非空。评审以 `reviewed_tip` 全 SHA 为准（`tower.review` 同步绑定）。
 3. **rebase 后旧测试数字作废**（M344/M350/M357）：交卷数字若测于 rebase 前快照（基线文件增减后不再复现），评审按 tip 重跑为准、旧数只能标注「pre-rebase 时点」。凡基线前进过，第 8 节开 PR 前清单要求在新 tip 上重跑定向测试再填数字，不得沿用旧日志。
-4. **merge tree 等价对账是双轨同步的终检**（M366）：Chief 同步到内层仓/`Fzcpp/audit` 后，逐 PR 核「内层 merge commit 的 tree == Tower 分支尖 `:audit` 子树 tree」（如 M366 复算 #118–#134 共 15 组全相同、#127 head tree 与 merge tree 的差异如实登记）；树不等价不得声称同步完成，先对账再推送（推送 SOP 见 `docs/10` §1.2）。
+4. **merge tree 等价对账是双轨同步的终检**（M366）：Chief 同步到内层仓/`Fzcpp/audit` 后，逐 PR 核「内层 merge commit 的 tree == Tower 分支尖 `:audit` 子树 tree」（如 M366 复算 #118–#132 共 15 组全相同、另 #133/#134 复核等价、#127 head tree 与 merge tree 的差异如实登记）；树不等价不得声称同步完成，先对账再推送（推送 SOP 见 `docs/10` §1.2）。
 
 ### 9.4 wasm 重建与 pin 同步（改 Rust 一个提交四件套）
 
@@ -221,7 +221,7 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 
 - **本地确定性门占 1 槽、不持 `chrome.lock`**：启动前确认主根 `.team/chrome.lock` 不存在、活跃槽 ≤2 且同执行者只占 1；`wx` 原子创建 + `finally` 中 `renameSync` 改名释放（严禁 `Remove-Item`/`unlinkSync`，`AGENTS.md` §5.4）。正式计时窗才独占 `chrome.lock` 且须 `windowValid` 全条件（`docs/10` §3.3）。
 - **远程只走 `audit-tencent` + `audit-with-browser-lock`**：整程在远端锁（flock `/tmp/audit-remote-browser.lock`）内串行、一次只开 1 个 Chromium，产物经 relay 回 gitignored `out/`；远端不碰本机 `.team/chrome.lock`/slots（`AGENTS.md` §5A.3、`docs/10` §4.4）。同一任务两轨都要跑时分别记账，严禁在本机造远程的假锁或反之。
-- **远程重跑刷新入库报告的形态**（M365）：`node tools/dom-p0-verify/run-dom-p0.mjs --out-dir reports/dom-p0` 经 ssh 远程重跑后只入库该报告目录与对应工具/测试文件，commit 父提交须干净（§9.3 三点 diff 核对），报告中 `windowValid=false` 等诚实旗标不得改写。纯文档/纯 Node 任务禁止以「顺带远程跑一下」为由启动远程浏览器（`AGENTS.md` §5.1）。
+- **远程重跑刷新入库报告的形态**（M365）：`node tools/dom-p0-verify/run-dom-p0.mjs --out-dir reports/dom-p0` 经 ssh 远程重跑后只入库该报告目录与对应工具/测试文件，commit 父提交须干净（§9.3 三点 diff 核对），报告中 `coverageBoundary.formalTimingWindow=false`/`formalTimingStatement` 等诚实旗标不得改写。纯文档/纯 Node 任务禁止以「顺带远程跑一下」为由启动远程浏览器（`AGENTS.md` §5.1）。
 
 ### 9.6 本地 Chrome smoke 的 seed / DOM readback 证据口径
 
