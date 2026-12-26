@@ -158,6 +158,118 @@ export function removeListener(target, type, listener, options) {
   }
   map.set(key, list.filter((r) => !r.removed));
 }
+/**
+ * 元素/文档事件处理器 IDL 属性（onclick/onload/onerror/oninput/...）的类型表。
+ * 属性值存入目标节点的监听器表（与 addEventListener 同表按注册顺序交错），
+ * 不走 HTML 属性反射；inline `onclick="..."` 属性字符串不在此编译（无动态代码生成）。
+ */
+export const EVENT_HANDLER_TYPES = Object.freeze([
+  'abort', 'animationcancel', 'animationend', 'animationiteration', 'animationstart',
+  'auxclick', 'beforeinput', 'beforematch', 'beforetoggle', 'beforeunload',
+  'blur', 'cancel', 'canplay', 'canplaythrough', 'change', 'click', 'close',
+  'compositionend', 'compositionstart', 'compositionupdate', 'contentvisibilityautostatechange',
+  'contextmenu', 'copy', 'cuechange', 'cut', 'dblclick', 'drag', 'dragend',
+  'dragenter', 'dragleave', 'dragover', 'dragstart', 'drop', 'durationchange',
+  'emptied', 'encrypted', 'ended', 'error', 'focus', 'focusin', 'focusout',
+  'formdata', 'fullscreenchange', 'fullscreenerror', 'gotpointercapture',
+  'hashchange', 'input', 'invalid', 'keydown', 'keypress', 'keyup', 'languagechange',
+  'load', 'loadeddata', 'loadedmetadata', 'loadstart', 'lostpointercapture',
+  'message', 'messageerror', 'mousedown', 'mouseenter', 'mouseleave', 'mousemove',
+  'mouseout', 'mouseover', 'mouseup', 'mousewheel', 'offline', 'online',
+  'pagehide', 'pageshow', 'paste', 'pause', 'play', 'playing', 'pointercancel',
+  'pointerdown', 'pointerenter', 'pointerleave', 'pointerlockchange', 'pointerlockerror',
+  'pointermove', 'pointerout', 'pointerover', 'pointerup', 'popstate', 'progress',
+  'ratechange', 'readystatechange', 'rejectionhandled', 'reset', 'resize', 'scroll',
+  'scrollend', 'scrollsnapchange', 'scrollsnapchanging', 'search',
+  'securitypolicyviolation', 'seeked', 'seeking', 'select', 'selectionchange',
+  'selectstart', 'slotchange', 'stalled', 'storage', 'submit', 'suspend',
+  'timeupdate', 'toggle', 'touchcancel', 'touchend', 'touchmove', 'touchstart',
+  'transitioncancel', 'transitionend', 'transitionrun', 'transitionstart',
+  'unhandledrejection', 'unload', 'visibilitychange', 'volumechange', 'waiting', 'waitingforkey', 'wheel',
+]);
+
+function isEventHandlerValue(value) {
+  if (typeof value === 'function') return true;
+  return value !== null && typeof value === 'object' && typeof value.handleEvent === 'function';
+}
+
+/** 读取目标上指定类型的属性事件处理器（未设置为 null）。 */
+export function getEventHandler(target, type) {
+  const map = getListenerMap(target, false);
+  if (!map) return null;
+  const list = map.get(String(type));
+  if (!list) return null;
+  for (const rec of list) {
+    if (!rec.removed && rec.eventHandler === true) return rec.handlerValue ?? null;
+  }
+  return null;
+}
+
+/**
+ * 设置/替换/清除属性事件处理器。首次设置非空值时在监听器表末尾追加一条
+ * 非捕获槽位；替换只改 handlerValue 不改注册位置；置 null/非可调用值移除槽位。
+ * 触发时 this=注册元素、event 与 dispatchEvent 同对象；处理器返回 false 且事件
+ * cancelable 时调用 preventDefault()（与 HTML 事件处理器语义一致）。
+ */
+export function setEventHandler(target, type, value) {
+  const key = String(type);
+  const handler = isEventHandlerValue(value) ? value : null;
+  const existingMap = getListenerMap(target, false);
+  const existingList = existingMap ? existingMap.get(key) : null;
+  let rec = null;
+  if (existingList) {
+    for (const r of existingList) {
+      if (!r.removed && r.eventHandler === true) { rec = r; break; }
+    }
+  }
+  if (!handler) {
+    if (rec) {
+      rec.removed = true;
+      rec.handlerValue = null;
+      existingMap.set(key, existingList.filter((r) => !r.removed));
+    }
+    return;
+  }
+  if (rec) {
+    rec.handlerValue = handler;
+    return;
+  }
+  let record = null;
+  const wrapper = function invokeEventHandler(event) {
+    const h = record ? record.handlerValue : null;
+    if (h == null) return;
+    let result;
+    if (typeof h === 'function') result = h.call(this, event);
+    else if (typeof h.handleEvent === 'function') result = h.handleEvent(event);
+    if (result === false && event && event.cancelable === true && typeof event.preventDefault === 'function') {
+      event.preventDefault();
+    }
+  };
+  record = makeListenerRecord(wrapper, null);
+  record.eventHandler = true;
+  record.handlerType = key;
+  record.handlerValue = handler;
+  const map = getListenerMap(target, true);
+  let list = map.get(key);
+  if (!list) { list = []; map.set(key, list); }
+  list.push(record);
+}
+
+/** 给原型安装 EVENT_HANDLER_TYPES 对应的 on* 访问器（enumerable=false，可配置）。 */
+export function installEventHandlerProperties(proto) {
+  if (!proto || (typeof proto !== 'object' && typeof proto !== 'function')) return;
+  for (const type of EVENT_HANDLER_TYPES) {
+    const prop = 'on' + type;
+    if (Object.prototype.hasOwnProperty.call(proto, prop)) continue;
+    Object.defineProperty(proto, prop, {
+      configurable: true,
+      enumerable: false,
+      get() { return getEventHandler(this, type); },
+      set(value) { setEventHandler(this, type, value); },
+    });
+  }
+}
+
 function runListeners(target, event, phase, onError) {
   const map = getListenerMap(target, false);
   const list = map ? map.get(event.type) : null;
