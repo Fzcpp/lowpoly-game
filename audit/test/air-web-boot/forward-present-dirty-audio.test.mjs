@@ -6,6 +6,7 @@ import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createAudioShim } from '../../src/air-audio/index.mjs';
+import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
 import {
   createFakeEnv,
@@ -826,6 +827,49 @@ test('real assembly layout feedback reports runtime box queries including post-i
     assert.equal(addedRuntimeBox.h, 20);
     const statsAfterAdded = boot.layout.getStats();
     assert.ok(statsAfterAdded.runtimeHits > statsAfterFirst.runtimeHits, 'dynamic node lookup hit the runtime box query');
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('real assembly runtime layout hits preserve ancestor clipRect so clipped children stay unhittable outside the overflow box', async () => {
+  const html = [
+    '<html><body>',
+    '<div id="clip" style="overflow:hidden;width:100px;height:50px;position:relative">',
+    '<div id="visible" style="position:absolute;top:0px;left:30px;width:20px;height:20px"></div>',
+    '<div id="inner" style="position:absolute;top:200px;left:0px;width:80px;height:40px"></div>',
+    '</div>',
+    '</body></html>',
+  ].join('');
+  const gl = createMockGL2({});
+  const envBundle = createFakeEnv({ gl });
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: BASE,
+    fetchText: () => Promise.resolve(html),
+    shaperWasmBytes: WASM,
+  });
+  try {
+    await boot.init();
+    assert.equal(boot.layout.getStats().runtimeQuery, true, 'real M547 runtime layout query active');
+    boot.render(16);
+    const inner = boot.doc.getElementById('inner');
+    const visible = boot.doc.getElementById('visible');
+    assert.ok(inner && visible, 'overflow fixture nodes present');
+    const innerRect = boot.layout.getRect(inner);
+    assert.ok(innerRect, 'inner rect returned through the live layout provider');
+    assert.ok(innerRect.clipRect, 'runtime hit preserves clipRect from the captured layout snapshot');
+    assert.ok(innerRect.clipRect.width > 0 && innerRect.clipRect.width <= 100);
+    assert.ok(innerRect.clipRect.height > 0 && innerRect.clipRect.height <= 50);
+    const clippedHit = hitTestDocument({ doc: boot.doc, x: 10, y: 210 });
+    assert.equal(
+      clippedHit && clippedHit.target && clippedHit.target.id,
+      null,
+      'child positioned outside the overflow:hidden box is not hittable',
+    );
+    const visibleHit = hitTestDocument({ doc: boot.doc, x: 40, y: 10 });
+    assert.ok(visibleHit && visibleHit.target, 'visible sibling inside the clip box is hittable');
+    assert.equal(visibleHit.target.id, 'visible');
   } finally {
     boot.dispose();
   }

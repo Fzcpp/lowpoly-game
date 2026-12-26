@@ -291,6 +291,7 @@ export function createLayoutFeedback(options = {}) {
     } else if (pairs.has(node)) {
       target = pairs.get(node);
     }
+    const captured = boxes.get(target);
     if (runtimeBinding) {
       const queried = queryRuntimeBox(target);
       if (queried.available) {
@@ -298,11 +299,14 @@ export function createLayoutFeedback(options = {}) {
         if (queried.rect) {
           stats.hits += 1;
           stats.runtimeHits += 1;
-          return copyRect(queried.rect);
+          const rect = copyRect(queried.rect);
+          if (!rect.clipRect && captured && captured.clipRect) {
+            rect.clipRect = { ...captured.clipRect };
+          }
+          return rect;
         }
       }
     }
-    const captured = boxes.get(target);
     if (captured) {
       stats.hits += 1;
       return copyRect(captured);
