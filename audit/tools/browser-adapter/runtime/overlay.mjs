@@ -17,7 +17,59 @@ const OVERLAY_MODULE_URL = (typeof import.meta !== 'undefined' && import.meta.ur
 const MARK_B = 'data-au-b';
 const MARK_T = 'data-au-t';
 const MARK_KEEP = 'data-au-keep';
-const NATIVE_CLASS = 'audit-native-top';
+const MARK_MODAL = 'data-au-modal';
+
+export function computeAttrDiff(prevItems, nextItems) {
+  const prev = new Set(prevItems || []);
+  const next = new Set(nextItems || []);
+  const toRemove = [];
+  const toAdd = [];
+  for (const el of prev) { if (!next.has(el)) toRemove.push(el); }
+  for (const el of next) { if (!prev.has(el)) toAdd.push(el); }
+  return { toRemove, toAdd };
+}
+
+export function computeBadgeCandidates(size, viewport) {
+  const w = Math.max(1, (size && size.width) || 200);
+  const h = Math.max(1, (size && size.height) || 22);
+  const vw = Math.max(1, (viewport && viewport.width) || 1280);
+  const vh = Math.max(1, (viewport && viewport.height) || 800);
+  const rx = Math.max(0, vw - w - 8);
+  const lx = Math.min(8, Math.max(0, vw - w));
+  const by = Math.max(0, vh - h - 4);
+  const ty = 8;
+  return [
+    { corner: 'br', x: rx, y: by, w, h, style: { left: 'auto', right: '8px', top: 'auto', bottom: '4px' } },
+    { corner: 'bl', x: lx, y: by, w, h, style: { left: '8px', right: 'auto', top: 'auto', bottom: '4px' } },
+    { corner: 'tr', x: rx, y: ty, w, h, style: { left: 'auto', right: '8px', top: '8px', bottom: 'auto' } },
+    { corner: 'tl', x: lx, y: ty, w, h, style: { left: '8px', right: 'auto', top: '8px', bottom: 'auto' } },
+  ];
+}
+
+export function pickBadgePlacement(size, viewport, obstacles) {
+  const cands = computeBadgeCandidates(size, viewport);
+  let best = null;
+  let bestScore = Infinity;
+  for (const c of cands) {
+    let area = 0;
+    for (const r of obstacles || []) {
+      if (!r) continue;
+      const rx = Array.isArray(r) ? r[0] : r.x;
+      const ry = Array.isArray(r) ? r[1] : r.y;
+      const rw = Array.isArray(r) ? (r[2] !== undefined ? r[2] : r.width) : r.w !== undefined ? r.w : r.width;
+      const rh = Array.isArray(r) ? (r[3] !== undefined ? r[3] : r.height) : r.h !== undefined ? r.h : r.height;
+      if (!(rw > 0 && rh > 0)) continue;
+      const iw = Math.min(c.x + c.w, rx + rw) - Math.max(c.x, rx);
+      const ih = Math.min(c.y + c.h, ry + rh) - Math.max(c.y, ry);
+      if (iw > 0 && ih > 0) area += iw * ih;
+    }
+    if (area < bestScore) {
+      bestScore = area;
+      best = Object.assign({}, c, { overlapArea: area });
+    }
+  }
+  return best || Object.assign({}, cands[0], { overlapArea: 0 });
+}
 
 const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'TITLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'BASE']);
 const RETAINED_TAGS = new Set(['IMG', 'SVG', 'CANVAS', 'VIDEO', 'INPUT', 'TEXTAREA', 'SELECT', 'IFRAME', 'OBJECT', 'EMBED', 'AUDIO']);
@@ -1445,7 +1497,11 @@ class AuditOverlay {
     this.dpr = 1;
     this.markedB = [];
     this.markedT = [];
-    this.promoted = []; // {el, prevPosition, prevZIndex, hadClass}
+    this.promoted = new Map(); // el -> { prevPosition }
+    this.keepIds = new Map();
+    this.nextKeepId = 0;
+    this.activeKeepAttrs = new Map();
+    this.badgeCorner = 'br';
     this.dirty = true;
     this.rafId = 0;
     this.activeUntil = 0;
@@ -1471,9 +1527,9 @@ class AuditOverlay {
     const style = doc.createElement('style');
     style.id = STYLE_ID;
     style.textContent =
-      `[${MARK_B}]{background-color:transparent!important;background-image:none!important}\n` +
-      `[${MARK_T}]{color:transparent!important;-webkit-text-fill-color:transparent!important}\n` +
-      `.${NATIVE_CLASS}{z-index:2147483002!important}\n`;
+      `[${MARK_B}]{background-color:transparent!important;background-image:none!important;transition:none!important}\n` +
+      `[${MARK_T}]{color:transparent!important;-webkit-text-fill-color:transparent!important;transition:none!important}\n` +
+      `[${MARK_MODAL}="1"]{z-index:2147483002!important}\n`;
     (doc.head || doc.documentElement).appendChild(style);
     this.styleEl = style;
 
@@ -1532,7 +1588,7 @@ class AuditOverlay {
       'position:fixed;right:8px;bottom:4px;z-index:2147483001;pointer-events:none;' +
       'display:flex;align-items:center;gap:5px;padding:1px 6px;border-radius:999px;' +
       'background:rgba(8,14,28,.68);color:#cfe6ff;font:11px/13px system-ui,"Microsoft YaHei",sans-serif;' +
-      'box-shadow:0 2px 10px rgba(0,0,0,.35);user-select:none;';
+      'box-shadow:0 2px 10px rgba(0,0,0,.35);user-select:none;white-space:nowrap;';
     const label = doc.createElement('span');
     label.textContent = 'Audit UI · WebGL2';
     label.style.cssText = 'line-height:13px;pointer-events:none;';
@@ -1597,25 +1653,138 @@ class AuditOverlay {
     } catch { /* scene.json 读取失败时保持 URL 推导默认值 */ }
   }
 
+  applyAttrDiff(attr, prevArr, nextArr) {
+    const { toRemove, toAdd } = computeAttrDiff(prevArr, nextArr);
+    for (const el of toRemove) { try { el.removeAttribute(attr); } catch { /* noop */ } }
+    for (const el of toAdd) {
+      try { if (el.getAttribute(attr) === null) el.setAttribute(attr, ''); } catch { /* noop */ }
+    }
+    return nextArr.slice();
+  }
+
+  syncKeepAttrs(keepColorMap) {
+    const doc = this.doc;
+    const view = this.view;
+    const nextAttrs = new Map();
+    const keepRules = [];
+    for (const [el, col] of keepColorMap) {
+      if (!col) continue;
+      let id = this.keepIds.get(el);
+      if (id === undefined) {
+        id = this.nextKeepId;
+        this.nextKeepId += 1;
+        this.keepIds.set(el, id);
+      }
+      const attr = `data-au-k${id}`;
+      try {
+        const cs = view.getComputedStyle(el);
+        const isGradientText = (cs.backgroundClip || cs.webkitBackgroundClip) === 'text';
+        const css = isGradientText
+          ? `[${attr}]{-webkit-text-fill-color:transparent!important}`
+          : `[${attr}]{color:${col}!important;-webkit-text-fill-color:${col}!important}`;
+        nextAttrs.set(attr, { el, css });
+        keepRules.push(css);
+      } catch { /* noop */ }
+    }
+    for (const [attr, info] of this.activeKeepAttrs) {
+      const next = nextAttrs.get(attr);
+      if (!next || next.el !== info.el) {
+        try { info.el.removeAttribute(attr); } catch { /* noop */ }
+      }
+    }
+    for (const [attr, info] of nextAttrs) {
+      try { if (info.el.getAttribute(attr) !== '1') info.el.setAttribute(attr, '1'); } catch { /* noop */ }
+    }
+    this.activeKeepAttrs = nextAttrs;
+    const keepCss = keepRules.join('\n');
+    if (this.keepStyle && this.keepStyle.textContent !== keepCss) this.keepStyle.textContent = keepCss;
+  }
+
+  restorePromoted(entry) {
+    if (!entry || !entry.el) return;
+    const el = entry.el;
+    try { el.removeAttribute(MARK_MODAL); } catch { /* noop */ }
+    try {
+      if (entry.prevPosition === null || entry.prevPosition === '') el.style.removeProperty('position');
+      else el.style.position = entry.prevPosition;
+    } catch { /* noop */ }
+  }
+
+  syncModalPromotion(modals) {
+    const nextSet = new Set(modals || []);
+    for (const [el, entry] of Array.from(this.promoted.entries())) {
+      if (!nextSet.has(el) || !el.isConnected) {
+        this.restorePromoted(entry);
+        this.promoted.delete(el);
+      }
+    }
+    for (const el of nextSet) {
+      try {
+        const existing = this.promoted.get(el);
+        if (!existing) {
+          const prevPosition = el.style.getPropertyValue('position') || null;
+          const cs = this.view.getComputedStyle(el);
+          if (cs && cs.position === 'static') el.style.position = 'relative';
+          this.promoted.set(el, { el, prevPosition });
+        }
+        if (el.getAttribute(MARK_MODAL) !== '1') el.setAttribute(MARK_MODAL, '1');
+      } catch { /* noop */ }
+    }
+  }
+
+  positionBadge() {
+    const badge = this.badge;
+    if (!badge || !badge.getBoundingClientRect) return;
+    const view = this.view;
+    const doc = this.doc;
+    const br = badge.getBoundingClientRect();
+    const bw = br.width || 200;
+    const bh = br.height || 22;
+    const obstacles = [];
+    let list = [];
+    try { list = doc.querySelectorAll('button, a, [role="button"], input, [tabindex]'); } catch { list = []; }
+    for (let i = 0; i < list.length; i += 1) {
+      const el = list[i];
+      if (this.isOwnNode(el)) continue;
+      let cs;
+      try { cs = view.getComputedStyle(el); } catch { continue; }
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.1) continue;
+      const r = el.getBoundingClientRect();
+      if (!r || r.width * r.height <= 20) continue;
+      let anc = el.parentElement;
+      let hiddenAnc = false;
+      while (anc && anc !== doc.documentElement) {
+        let acs = null;
+        try { acs = view.getComputedStyle(anc); } catch { acs = null; }
+        if (acs && (acs.display === 'none' || acs.visibility === 'hidden' || parseFloat(acs.opacity || '1') <= 0.05)) { hiddenAnc = true; break; }
+        anc = anc.parentElement;
+      }
+      if (hiddenAnc) continue;
+      obstacles.push([r.left, r.top, r.width, r.height]);
+    }
+    const pick = pickBadgePlacement({ width: bw, height: bh }, { width: view.innerWidth, height: view.innerHeight }, obstacles);
+    this.badgeCorner = pick.corner;
+    const st = pick.style;
+    if (badge.style.left !== st.left) badge.style.left = st.left;
+    if (badge.style.right !== st.right) badge.style.right = st.right;
+    if (badge.style.top !== st.top) badge.style.top = st.top;
+    if (badge.style.bottom !== st.bottom) badge.style.bottom = st.bottom;
+  }
+
   clearMarks() {
-    for (const item of this.markedKeepAttrs || []) { try { item.el.removeAttribute(item.attr); } catch { /* noop */ } }
-    this.markedKeepAttrs = [];
     for (const el of this.markedB) { try { el.removeAttribute(MARK_B); } catch { /* noop */ } }
     for (const el of this.markedT) { try { el.removeAttribute(MARK_T); } catch { /* noop */ } }
     for (const el of this.markedKeep || []) { try { el.removeAttribute(MARK_KEEP); } catch { /* noop */ } }
     this.markedB = [];
     this.markedT = [];
     this.markedKeep = [];
-    for (const p of this.promoted) {
-      try {
-        if (!p.hadClass) p.el.classList.remove(NATIVE_CLASS);
-        if (p.prevPosition === null) p.el.style.removeProperty('position');
-        else p.el.style.position = p.prevPosition;
-        if (p.prevZIndex === null) p.el.style.removeProperty('z-index');
-        else p.el.style.zIndex = p.prevZIndex;
-      } catch { /* noop */ }
+    for (const [, entry] of this.promoted) this.restorePromoted(entry);
+    this.promoted.clear();
+    for (const [attr, info] of this.activeKeepAttrs || []) {
+      try { info.el.removeAttribute(attr); } catch { /* noop */ }
     }
-    this.promoted = [];
+    this.activeKeepAttrs = new Map();
+    if (this.keepStyle) this.keepStyle.textContent = '';
   }
 
   setSnapshotBlock(active) {
@@ -1630,37 +1799,11 @@ class AuditOverlay {
     this.inSnapshot = true;
     this.snapshotCount += 1;
     try {
-      this.setSnapshotBlock(true);
-      this.clearMarks();
       const doc = this.doc;
-      let frame;
-      try {
-        frame = collectFrameData(doc, this.overrides);
-      } finally {
-        this.setSnapshotBlock(false);
-      }
+      const frame = collectFrameData(doc, this.overrides);
       this.lastFrame = frame;
 
-      // 构建 keep CSS：给原生 DOM 文本元素恢复原 color（对抗祖先 data-au-t 的继承）
-      const keepRules = [];
-      let keepIdx = 0;
-      for (const [el, col] of frame.keepColorMap) {
-        if (!col) continue;
-        const attr = `data-au-k${keepIdx}`;
-        keepIdx += 1;
-        try {
-          const cs = doc.defaultView.getComputedStyle(el);
-          const isGradientText = (cs.backgroundClip || cs.webkitBackgroundClip) === 'text';
-          el.setAttribute(attr, '1');
-          keepRules.push(isGradientText
-            ? `[${attr}]{-webkit-text-fill-color:transparent!important}`
-            : `[${attr}]{color:${col}!important;-webkit-text-fill-color:${col}!important}`);
-          if (!this.markedKeepAttrs) this.markedKeepAttrs = [];
-          this.markedKeepAttrs.push({ el, attr });
-        } catch { /* noop */ }
-      }
-      const keepCss = keepRules.join('\n');
-      if (this.keepStyle && this.keepStyle.textContent !== keepCss) this.keepStyle.textContent = keepCss;
+      this.syncKeepAttrs(frame.keepColorMap);
 
       // 预建字形并上传纹理
       const runResults = frame.webglSegments.map((seg) => buildTextRun(seg, this.atlas, this.overrides));
@@ -1725,23 +1868,12 @@ class AuditOverlay {
       }
       void commands;
 
-      // 同帧末尾打隐藏标记（浏览器只绘制最终合成态）
-      for (const el of frame.markB) { try { el.setAttribute(MARK_B, ''); } catch { /* noop */ } }
-      for (const el of frame.markT) { try { el.setAttribute(MARK_T, ''); } catch { /* noop */ } }
-      this.markedB = frame.markB.slice();
-      this.markedT = frame.markT.slice();
+      // 同帧末尾差分打隐藏标记（持续标记元素零 DOM 写，浏览器只绘制最终合成态）
+      this.markedB = this.applyAttrDiff(MARK_B, this.markedB, frame.markB);
+      this.markedT = this.applyAttrDiff(MARK_T, this.markedT, frame.markT);
 
-      for (const el of frame.modals) {
-        try {
-          const cs = this.view.getComputedStyle(el);
-          const prevPosition = el.style.getPropertyValue('position') || null;
-          const prevZIndex = el.style.getPropertyValue('z-index') || null;
-          const hadClass = el.classList.contains(NATIVE_CLASS);
-          el.classList.add(NATIVE_CLASS);
-          if (cs.position === 'static') el.style.position = 'relative';
-          this.promoted.push({ el, prevPosition, prevZIndex, hadClass });
-        } catch { /* noop */ }
-      }
+      this.syncModalPromotion(frame.modals);
+      this.positionBadge();
 
       this.stats = { drawnBoxes, drawnTextRuns, drawnGlyphs, drawCalls };
       this.renderedText = buildRenderedText(doc, frame.webglSegments, frame.domSegments);
@@ -1820,6 +1952,10 @@ class AuditOverlay {
   isOwnMutation(rec) {
     if (!rec) return true;
     if (this.isOwnNode(rec.target)) return true;
+    const t = rec.target;
+    if (t && t.nodeType === 1 && typeof t.closest === 'function') {
+      try { if (t.closest('#' + BADGE_ID + ', #' + CANVAS_ID)) return true; } catch { /* noop */ }
+    }
     if (rec.type === 'attributes' && String(rec.attributeName || '').startsWith('data-au-')) return true;
     if (rec.type === 'childList') {
       const added = Array.from(rec.addedNodes || []);

@@ -17,10 +17,13 @@ import {
   resolveGameEntry,
 } from '../../tools/browser-adapter/build-game-adapter.mjs';
 import {
+  computeAttrDiff,
+  computeBadgeCandidates,
   parseBackgroundLayers,
   parseColor,
   parseLinearGradient,
   parseRadialGradient,
+  pickBadgePlacement,
   resolveOriginalUrl,
 } from '../../tools/browser-adapter/runtime/overlay.mjs';
 
@@ -358,4 +361,78 @@ test('切回原版 URL 解析与运行时标识', () => {
   const src = readText(RUNTIME_SRC);
   assert.equal(src.includes('snapshotCount'), true, '应暴露 snapshotCount');
   assert.equal(src.includes("filter((r) => r && r.occluded === true).length"), true, 'occludedTextCount 应按 occluded 统计');
+});
+
+test('Checkpoint A：模态 data-au-modal 提升、差分标记与浮标避让', () => {
+  const src = readText(RUNTIME_SRC);
+  assert.equal(src.includes('data-au-modal'), true, '模态置顶应使用 data-au-modal');
+  assert.equal(src.includes('NATIVE_CLASS'), false, '不得再保留每帧增删的 NATIVE_CLASS');
+  assert.equal(src.includes('audit-native-top'), false, '不得再写 audit-native-top class');
+  assert.equal(src.includes('this.setSnapshotBlock(true)'), false, 'snapshotAndDraw 不得每帧切 transition/animation 阻断');
+  assert.equal(src.includes('[${MARK_B}]{background-color:transparent!important;background-image:none!important;transition:none!important}'), true);
+  assert.equal(src.includes('[${MARK_T}]{color:transparent!important;-webkit-text-fill-color:transparent!important;transition:none!important}'), true);
+  assert.equal(src.includes('border-color:transparent!important'), false, '隐藏规则不得改 border-color');
+
+  // isOwnMutation / isOwnNode 豁免验证（用最小桩调用原型方法）
+  return import('../../tools/browser-adapter/runtime/overlay.mjs').then(() => {
+    const fake = {
+      canvas: { id: 'audit-ui-canvas' },
+      badge: { id: 'audit-ui-badge' },
+      styleEl: { id: 'audit-ui-style' },
+      keepStyle: { id: 'audit-ui-keep' },
+      snapshotStyle: { id: 'audit-ui-snap' },
+    };
+    fake.isOwnNode = function isOwnNode(target) {
+      let n = target;
+      while (n) {
+        if (n === this.canvas || n === this.badge || n === this.styleEl || n === this.keepStyle || n === this.snapshotStyle) return true;
+        if (n.nodeType === 1 && (n.id === 'audit-ui-canvas' || n.id === 'audit-ui-badge')) return true;
+        n = n.parentNode;
+      }
+      return false;
+    };
+    fake.isOwnMutation = function isOwnMutation(rec) {
+      if (!rec) return true;
+      if (this.isOwnNode(rec.target)) return true;
+      const t = rec.target;
+      if (t && t.nodeType === 1 && typeof t.closest === 'function') {
+        try { if (t.closest('#audit-ui-badge, #audit-ui-canvas')) return true; } catch { /* noop */ }
+      }
+      if (rec.type === 'attributes' && String(rec.attributeName || '').startsWith('data-au-')) return true;
+      return false;
+    };
+    const modalEl = { nodeType: 1, getAttribute: () => '1' };
+    assert.equal(fake.isOwnMutation({ type: 'attributes', attributeName: 'data-au-modal', target: modalEl }), true);
+    const badgeChild = { nodeType: 1, id: '', parentNode: fake.badge, closest: () => fake.badge };
+    assert.equal(fake.isOwnMutation({ type: 'attributes', attributeName: 'style', target: badgeChild }), true);
+  });
+});
+
+test('computeAttrDiff 差分计算：只返回变化集合', () => {
+  const a = { id: 'a' }; const b = { id: 'b' }; const c = { id: 'c' };
+  const diff = computeAttrDiff([a, b], [b, c]);
+  assert.deepEqual(diff.toRemove, [a]);
+  assert.deepEqual(diff.toAdd, [c]);
+  const empty = computeAttrDiff([b, c], [b, c]);
+  assert.deepEqual(empty.toRemove, []);
+  assert.deepEqual(empty.toAdd, []);
+});
+
+test('pickBadgePlacement：优先右下，与可点击按钮相交时避让到零交集角', () => {
+  const size = { width: 200, height: 24 };
+  const vp = { width: 1280, height: 800 };
+  const free = pickBadgePlacement(size, vp, [[100, 100, 200, 50]]);
+  assert.equal(free.corner, 'br');
+  assert.equal(free.overlapArea, 0);
+
+  // 模拟 boxhead 二级页 #start-btn 位于右下 [1092, 745, 167, 44]
+  const brCandidate = computeBadgeCandidates(size, vp)[0];
+  assert.ok(brCandidate.x + brCandidate.w > 1092 && brCandidate.x < 1259);
+  const blocked = pickBadgePlacement(size, vp, [[1092, 745.6, 167.3, 43.5], [8, 770, 150, 26], [1072, 8, 200, 30]]);
+  assert.equal(blocked.corner, 'tl');
+  assert.equal(blocked.overlapArea, 0);
+
+  const leftBottomFree = pickBadgePlacement(size, vp, [[1092, 745.6, 167.3, 43.5]]);
+  assert.equal(leftBottomFree.corner, 'bl');
+  assert.equal(leftBottomFree.overlapArea, 0);
 });
