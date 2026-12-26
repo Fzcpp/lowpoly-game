@@ -145,13 +145,14 @@ test('M500 ③ 未遮区域颜色不同：paintRatio 真实 > 0，超阈值时 f
   const auditImg = solidImage(width, height, [30, 30, 30]);
   // 未被遮区域改 20%（2000px）→ paintRatio = 0.2 > 0.08，blobMax = 2000 <= 2500（单由 paintRatio 拦截）
   paintRect(auditImg, 10, 10, 50, 40, [230, 30, 30]);
+  assert.deepEqual(buildUiPixelMaskRects({ x: 90, y: 90, w: 20, h: 20 }, width, height, 0), [{ x: 90, y: 90, w: 10, h: 10 }], 'pad=0 徽标掩码裁剪到视口内');
   const badgeMask = buildUiPixelMaskRects({ x: 90, y: 90, w: 20, h: 20 }, width, height);
-  assert.deepEqual(badgeMask, [{ x: 90, y: 90, w: 10, h: 10 }], '徽标掩码裁剪到视口内');
+  assert.deepEqual(badgeMask, [{ x: 66, y: 66, w: 34, h: 34 }], '默认 24px 阴影外扩并裁剪到视口内');
   const paint = computeMaskedPaintDiff(original, auditImg, badgeMask);
   assert.ok(paint.paintRatio > 0, '未遮区域差异必须反映到 paintRatio');
   assert.ok(paint.paintRatio > DEFAULT_GATE_THRESHOLDS.paintRatioMax);
   assert.equal(paint.paintDiffPixels, 2000);
-  assert.equal(paint.comparableRatio, 0.99);
+  assert.equal(paint.comparableRatio, (10000 - 34 * 34) / 10000);
 
   const gate = evaluateCaseGate({
     ...goodTextMetrics(),
