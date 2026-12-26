@@ -77,6 +77,14 @@ function codePointKey(cp) {
   return null;
 }
 
+function makeContractObject(enumerableFields, extraFields) {
+  const obj = { ...enumerableFields };
+  for (const [k, v] of Object.entries(extraFields)) {
+    Object.defineProperty(obj, k, { value: v, enumerable: false, writable: true, configurable: true });
+  }
+  return obj;
+}
+
 function createBlankShelfState(pad) {
   return {
     cursorX: pad,
@@ -172,7 +180,15 @@ export function createGlyphAtlas(options = {}) {
       : (typeof key === 'number' && Number.isInteger(key) ? key : (typeof key === 'string' && Array.from(key).length === 1 ? key.codePointAt(0) : undefined));
     const record = {
       key,
-      ...loc,
+      pageIndex: loc.pageIndex,
+      x: loc.x,
+      y: loc.y,
+      u0: loc.u0,
+      v0: loc.v0,
+      u1: loc.u1,
+      v1: loc.v1,
+      width: loc.width,
+      height: loc.height,
       bearingX: Number(entry.bearingX) || 0,
       baselineY: Number(entry.baselineY) || 0,
       advancePx: entry.advancePx !== undefined ? Number(entry.advancePx) : width,
@@ -220,24 +236,28 @@ export function createGlyphAtlas(options = {}) {
 
   function publicGlyphInfo(rec) {
     if (!rec) return null;
-    return {
-      key: rec.key,
-      pageIndex: rec.pageIndex,
-      x: rec.x,
-      y: rec.y,
-      u0: rec.u0,
-      v0: rec.v0,
-      u1: rec.u1,
-      v1: rec.v1,
-      width: rec.width,
-      height: rec.height,
-      bearingX: rec.bearingX,
-      baselineY: rec.baselineY,
-      advancePx: rec.advancePx,
-      codePoint: rec.codePoint,
-      char: rec.char,
-      preset: rec.preset,
-    };
+    return makeContractObject(
+      {
+        pageIndex: rec.pageIndex,
+        x: rec.x,
+        y: rec.y,
+        u0: rec.u0,
+        v0: rec.v0,
+        u1: rec.u1,
+        v1: rec.v1,
+        width: rec.width,
+        height: rec.height,
+      },
+      {
+        key: rec.key,
+        bearingX: rec.bearingX,
+        baselineY: rec.baselineY,
+        advancePx: rec.advancePx,
+        codePoint: rec.codePoint,
+        char: rec.char,
+        preset: rec.preset,
+      },
+    );
   }
 
   function tryPlaceOnPage(page, width, height) {
@@ -630,8 +650,6 @@ export function emitGlyphQuads(options = {}) {
         key = g.key;
       } else if (typeof keyResolver === 'function') {
         key = keyResolver(g, line, font);
-      } else if (g.key !== undefined && atlas.getGlyph(g.key)) {
-        key = g.key;
       } else {
         key = findKeyForGlyph(atlas, g, cp, font);
       }
@@ -663,21 +681,25 @@ export function emitGlyphQuads(options = {}) {
 
       const quadLeft = penScreenX + (Number(info.bearingX) || 0);
       const quadTop = baselineScreenY - (Number(info.baselineY) || 0);
-      quads.push({
-        x: quadLeft,
-        y: quadTop,
-        w: info.width,
-        h: info.height,
-        u0: info.u0,
-        v0: info.v0,
-        u1: info.u1,
-        v1: info.v1,
-        color: Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor,
-        clipRect: clipRect ? (Array.isArray(clipRect) ? clipRect.slice() : { ...clipRect }) : clipRect,
-        pageIndex: info.pageIndex,
-        key: info.key,
-        codePoint: cp,
-      });
+      quads.push(makeContractObject(
+        {
+          x: quadLeft,
+          y: quadTop,
+          w: info.width,
+          h: info.height,
+          u0: info.u0,
+          v0: info.v0,
+          u1: info.u1,
+          v1: info.v1,
+          color: Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor,
+          clipRect: clipRect ? (Array.isArray(clipRect) ? clipRect.slice() : { ...clipRect }) : clipRect,
+        },
+        {
+          pageIndex: info.pageIndex,
+          key: info.key,
+          codePoint: cp,
+        },
+      ));
     }
   }
   return quads;

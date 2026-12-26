@@ -375,3 +375,24 @@ test('loadPresetPage supports UV-only glyph entries and emitGlyphQuads preserves
   assert.equal(q[0].x, 5 + 99 + 1); // block-relative glyph.x
   assert.equal(q[0].y, 7 + 30 - 10); // originY + baselineY - atlas baselineY
 });
+
+test('addGlyph and emitGlyphQuads expose exact contract enumerable field sets', () => {
+  const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  const info = atlas.addGlyph({ key: 'A', width: 10, height: 12, bearingX: 1, baselineY: 10, advancePx: 11 });
+  assert.deepEqual(Object.keys(info).sort(), ['height', 'pageIndex', 'u0', 'u1', 'v0', 'v1', 'width', 'x', 'y'].sort());
+  assert.equal(info.bearingX, 1);
+  assert.equal(info.baselineY, 10);
+  assert.equal(info.advancePx, 11);
+
+  const quads = emitGlyphQuads({
+    lines: [{ baselineY: 20, glyphs: [{ codePoint: 65, key: 'A', advancePx: 11, x: 3 }] }],
+    atlas,
+    originX: 10,
+    originY: 5,
+    color: [1, 0, 0, 1],
+    clipRect: [0, 0, 100, 100],
+  });
+  assert.equal(quads.length, 1);
+  assert.deepEqual(Object.keys(quads[0]).sort(), ['clipRect', 'color', 'h', 'u0', 'u1', 'v0', 'v1', 'w', 'x', 'y'].sort());
+  assert.equal(quads[0].pageIndex, info.pageIndex);
+});
