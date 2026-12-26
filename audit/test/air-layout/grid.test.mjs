@@ -494,8 +494,10 @@ test('grid: gridColumnStart/End with span define an explicit spanned area', () =
     [a, { gridColumnStart: 3, gridColumnEnd: 'span 2' }],
   ]);
   assert.deepEqual(box(res, a), [200, 0, 10, 10]);
-  assert.deepEqual(box(res, b), [0, 0, 10, 10]);
-  assert.deepEqual(box(res, c), [100, 0, 10, 10]);
+  // §8.5 step 4: a definite-column item leaves the sparse cursor at column 3 on row 1, so the
+  // following auto items advance past the occupied cols 3-4 and wrap to row 2.
+  assert.deepEqual(box(res, b), [0, 10, 10, 10]);
+  assert.deepEqual(box(res, c), [100, 10, 10, 10]);
 });
 
 test('grid: gridAutoColumns sizes implicit columns beyond the explicit template', () => {
@@ -507,7 +509,8 @@ test('grid: gridAutoColumns sizes implicit columns beyond the explicit template'
     [a, { gridColumn: 2 }],
   ]);
   assert.deepEqual(box(res, a), [100, 0, 10, 10]);
-  assert.deepEqual(box(res, b), [0, 0, 10, 10]);
+  // After the definite column-2 item the sparse cursor wraps past the implicit columns to row 2.
+  assert.deepEqual(box(res, b), [0, 10, 10, 10]);
 });
 
 test('grid: gridAutoRows sizes implicit rows beyond the explicit template', () => {
@@ -710,8 +713,9 @@ test('grid: kebab-case keys and grid-template shorthand are accepted', () => {
     [a, { 'grid-column-start': 2, 'grid-column-end': 4 }],
   ]);
   assert.deepEqual(box(res, a), [100, 0, 200, 10]);
-  assert.deepEqual(box(res, b), [0, 0, 100, 10]);
-  assert.equal(res.nodes.get(root).h, 80);
+  // Sparse auto-placement continues after the definite item's column, wrapping to row 2 (80px).
+  assert.deepEqual(box(res, b), [0, 80, 100, 10]);
+  assert.equal(res.nodes.get(root).h, 90);
 });
 
 test('grid: StyleRecord gapX/gapY are used when getGridStyle omits gaps', () => {
@@ -827,4 +831,583 @@ test('grid: repeated layout passes are deterministic and do not mutate styles', 
   assert.deepEqual(box(r1, tree.b), [124, 0, 112, 30]);
   assert.deepEqual(box(r1, tree.c), [320, 38, 40, 10]);
   assert.equal(r1.nodes.get(tree.root).h, 48);
+});
+
+// ---------------------------------------------------------------------------
+// M540 review r1 regressions: §8.5 sparse auto-placement cursor
+// ---------------------------------------------------------------------------
+
+test('grid: sparse row cursor keeps a definite-column item column for following auto items', () => {
+  const kids = [0, 1, 2].map(() => el({ height: 10 }));
+  const root = el({ display: 'grid', width: 400 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: 'repeat(4, 100px)' }],
+    [kids[1], { gridColumn: '3' }],
+  ]);
+  assert.deepEqual(box(res, kids[0]), [0, 0, 100, 10]);
+  assert.deepEqual(box(res, kids[1]), [200, 0, 100, 10]);
+  assert.deepEqual(box(res, kids[2]), [300, 0, 100, 10]);
+  assert.equal(res.nodes.get(root).h, 10);
+});
+
+test('grid: sparse row cursor advances past auto spans before definite and auto items', () => {
+  const kids = [0, 1, 2, 3].map(() => el({ height: 10 }));
+  const root = el({ display: 'grid', width: 400 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: 'repeat(4, 100px)' }],
+    [kids[0], { gridColumn: '2' }],
+    [kids[1], { gridColumn: 'span 2' }],
+    [kids[2], { gridColumn: '3' }],
+  ]);
+  assert.deepEqual(kids.map((k) => box(res, k)), [
+    [100, 0, 100, 10],
+    [200, 0, 200, 10],
+    [200, 10, 100, 10],
+    [300, 10, 100, 10],
+  ]);
+  assert.equal(res.nodes.get(root).h, 20);
+});
+
+test('grid: WPT grid-auto-flow-sparse row sparse group with explicit fixed tracks', () => {
+  const kids = [0, 1, 2, 3, 4, 5, 6, 7].map(() => el({}));
+  const root = el({ display: 'grid', width: 700 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: '50px 100px 150px 200px', gridTemplateRows: '50px 100px 150px 200px' }],
+    [kids[0], { gridColumn: '2' }],
+    [kids[1], { gridColumn: 'span 2' }],
+    [kids[2], { gridColumn: '1' }],
+    [kids[3], { gridColumn: '3' }],
+    [kids[6], { gridColumn: 'span 3', gridRow: 'span 2' }],
+  ]);
+  assert.deepEqual(kids.map((k) => box(res, k)), [
+    [50, 0, 100, 50],
+    [150, 0, 350, 50],
+    [0, 50, 50, 100],
+    [150, 50, 150, 100],
+    [300, 50, 200, 100],
+    [0, 150, 50, 150],
+    [50, 150, 450, 350],
+    [0, 300, 50, 200],
+  ]);
+});
+
+test('grid: WPT sparse row flow with locked rows and moving columns', () => {
+  const kids = [0, 1, 2, 3, 4].map(() => el({}));
+  const root = el({ display: 'grid', width: 600 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: '50px 100px 150px 200px', gridTemplateRows: '50px 100px 150px 200px' }],
+    [kids[0], { gridRow: '1' }],
+    [kids[1], { gridRow: '2' }],
+    [kids[2], { gridColumn: '2' }],
+    [kids[3], { gridColumn: '1' }],
+  ]);
+  assert.deepEqual(kids.map((k) => box(res, k)), [
+    [0, 0, 50, 50],
+    [0, 50, 50, 100],
+    [50, 0, 100, 50],
+    [0, 150, 50, 150],
+    [50, 150, 100, 150],
+  ]);
+});
+
+test('grid: WPT sparse row flow wraps auto items after a definite-column item', () => {
+  const kids = [0, 1, 2, 3, 4].map(() => el({}));
+  const root = el({ display: 'grid', width: 600 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: '50px 100px 150px 200px', gridTemplateRows: '50px 100px 150px 200px' }],
+    [kids[0], { gridColumn: '1' }],
+    [kids[1], { gridRow: '1', gridColumn: '2' }],
+    [kids[2], { gridRow: '2' }],
+    [kids[3], { gridRow: '1' }],
+  ]);
+  assert.deepEqual(kids.map((k) => box(res, k)), [
+    [0, 150, 50, 150],
+    [50, 0, 100, 50],
+    [0, 50, 50, 100],
+    [0, 0, 50, 50],
+    [50, 150, 100, 150],
+  ]);
+});
+
+test('grid: WPT fixed-row-column row sparse locks rows and advances locked-row cursor', () => {
+  const g1 = [0, 1, 2, 3].map(() => el({}));
+  const root1 = el({ display: 'grid', width: 400 }, g1);
+  const res1 = gridLayout(root1, [
+    [root1, { gridAutoColumns: '50px', gridAutoRows: '50px' }],
+    [g1[0], { gridColumn: '2', gridRow: '1' }],
+    [g1[1], { gridColumn: 'span 2', gridRow: '1' }],
+    [g1[2], { gridRow: '1' }],
+  ]);
+  assert.deepEqual(g1.map((k) => box(res1, k)), [
+    [50, 0, 50, 50],
+    [100, 0, 100, 50],
+    [200, 0, 50, 50],
+    [0, 0, 50, 50],
+  ]);
+
+  const g2 = [0, 1, 2, 3, 4, 5].map(() => el({}));
+  const root2 = el({ display: 'grid', width: 400 }, g2);
+  const res2 = gridLayout(root2, [
+    [root2, { gridAutoColumns: '50px', gridAutoRows: '50px' }],
+    [g2[0], { gridColumn: '2', gridRow: '1' }],
+    [g2[1], { gridColumn: '4', gridRow: '1' }],
+    [g2[2], { gridColumn: 'span 2', gridRow: '1' }],
+    [g2[3], { gridRow: '1' }],
+    [g2[4], { gridRow: '1' }],
+  ]);
+  assert.deepEqual(g2.map((k) => box(res2, k)), [
+    [50, 0, 50, 50],
+    [150, 0, 50, 50],
+    [200, 0, 100, 50],
+    [300, 0, 50, 50],
+    [350, 0, 50, 50],
+    [0, 0, 50, 50],
+  ]);
+});
+
+test('grid: WPT fixed-row-column row dense backfills holes from locked rows', () => {
+  const kids = [0, 1, 2, 3].map(() => el({}));
+  const root = el({ display: 'grid', width: 400 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridAutoColumns: '50px', gridAutoRows: '50px', gridAutoFlow: 'row dense' }],
+    [kids[0], { gridColumn: '2', gridRow: '1' }],
+    [kids[1], { gridColumn: 'span 2', gridRow: '1' }],
+    [kids[2], { gridRow: '1' }],
+  ]);
+  assert.deepEqual(kids.map((k) => box(res, k)), [
+    [50, 0, 50, 50],
+    [100, 0, 100, 50],
+    [0, 0, 50, 50],
+    [0, 50, 50, 50],
+  ]);
+});
+
+test('grid: WPT fixed-row-column column sparse and dense locked columns', () => {
+  const sparse = [0, 1, 2, 3].map(() => el({}));
+  const rootS = el({ display: 'grid', width: 400 }, sparse);
+  const resS = gridLayout(rootS, [
+    [rootS, { gridAutoColumns: '50px', gridAutoRows: '50px', gridAutoFlow: 'column' }],
+    [sparse[0], { gridColumn: '1', gridRow: '2' }],
+    [sparse[1], { gridColumn: '1', gridRow: 'span 2' }],
+    [sparse[2], { gridColumn: '1' }],
+  ]);
+  assert.deepEqual(sparse.map((k) => box(resS, k)), [
+    [0, 50, 50, 50],
+    [0, 100, 50, 100],
+    [0, 200, 50, 50],
+    [0, 0, 50, 50],
+  ]);
+
+  const dense = [0, 1, 2, 3].map(() => el({}));
+  const rootD = el({ display: 'grid', width: 400 }, dense);
+  const resD = gridLayout(rootD, [
+    [rootD, { gridAutoColumns: '50px', gridAutoRows: '50px', gridAutoFlow: 'column dense' }],
+    [dense[0], { gridColumn: '1', gridRow: '2' }],
+    [dense[1], { gridColumn: '1', gridRow: 'span 2' }],
+    [dense[2], { gridColumn: '1' }],
+  ]);
+  assert.deepEqual(dense.map((k) => box(resD, k)), [
+    [0, 50, 50, 50],
+    [0, 100, 50, 100],
+    [0, 0, 50, 50],
+    [50, 0, 50, 50],
+  ]);
+});
+
+test('grid: column sparse spanning item and cursor across columns', () => {
+  const kids = [0, 1, 2, 3, 4, 5].map(() => el({}));
+  const root = el({ display: 'grid', width: 500 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridAutoColumns: '50px', gridAutoRows: '50px', gridAutoFlow: 'column sparse' }],
+    [kids[0], { gridColumn: '1', gridRow: '2' }],
+    [kids[1], { gridColumn: '2', gridRow: '1' }],
+    [kids[2], { gridColumn: '1 / span 2', gridRow: 'auto' }],
+    [kids[3], { gridColumn: '1' }],
+    [kids[4], { gridColumn: '2' }],
+  ]);
+  assert.deepEqual(kids.map((k) => box(res, k)), [
+    [0, 50, 50, 50],
+    [50, 0, 50, 50],
+    [0, 100, 100, 50],
+    [0, 150, 50, 50],
+    [50, 50, 50, 50],
+    [0, 0, 50, 50],
+  ]);
+});
+
+// ---------------------------------------------------------------------------
+// M540 review r1 regressions: percentage width intrinsic contributions
+// ---------------------------------------------------------------------------
+
+test('grid: percentage width item does not inflate fr intrinsic contributions', () => {
+  const t = text('a'.repeat(4));
+  const a = el({ width: '100%' }, [t]);
+  const b = el({ height: 20 });
+  const root = el({ display: 'grid', width: 300 }, [a, b]);
+  const res = gridLayout(root, [[root, { gridTemplateColumns: '1fr 3fr', justifyContent: 'start' }]], { measureTextRun: charMeasurer(10, 20) });
+  assert.deepEqual(box(res, a), [0, 0, 75, 20]);
+  assert.deepEqual(box(res, b), [75, 0, 225, 20]);
+});
+
+test('grid: percentage width item min-content contribution ignores percentage width', () => {
+  const t = text('a'.repeat(8));
+  const a = el({ width: '50%' }, [t]);
+  const b = el({ height: 20 });
+  const root = el({ display: 'grid', width: 300 }, [a, b]);
+  const res = gridLayout(root, [[root, { gridTemplateColumns: 'min-content 1fr', justifyContent: 'start' }]], { measureTextRun: charMeasurer(10, 20) });
+  assert.deepEqual(box(res, a), [0, 0, 40, 20]);
+  assert.deepEqual(box(res, b), [80, 0, 220, 20]);
+});
+
+test('grid: percentage width item auto track contribution uses content width', () => {
+  const t = text('a'.repeat(4));
+  const a = el({ width: '100%' }, [t]);
+  const b = el({ height: 20 });
+  const root = el({ display: 'grid', width: 300 }, [a, b]);
+  const res = gridLayout(root, [[root, { gridTemplateColumns: 'auto 100px', justifyContent: 'start' }]], { measureTextRun: charMeasurer(10, 20) });
+  assert.deepEqual(box(res, a), [0, 0, 40, 20]);
+  assert.deepEqual(box(res, b), [40, 0, 100, 20]);
+});
+
+test('grid: percentage width item still honors px min-width in intrinsic contribution', () => {
+  const t = text('a'.repeat(8));
+  const a = el({ width: '100%', minWidth: 120 }, [t]);
+  const b = el({ height: 20 });
+  const root = el({ display: 'grid', width: 300 }, [a, b]);
+  const res = gridLayout(root, [[root, { gridTemplateColumns: 'auto 100px', justifyContent: 'start' }]], { measureTextRun: charMeasurer(10, 20) });
+  assert.deepEqual(box(res, a), [0, 0, 120, 20]);
+  assert.deepEqual(box(res, b), [120, 0, 100, 20]);
+});
+
+test('grid: percentage width nested grid keeps content-based intrinsic contribution', () => {
+  const l1 = el({ height: 10 });
+  const l2 = el({ height: 10 });
+  const inner = el({ display: 'grid', width: '50%' }, [l1, l2]);
+  const b = el({ height: 10 });
+  const root = el({ display: 'grid', width: 300 }, [inner, b]);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: 'auto 100px', justifyContent: 'start' }],
+    [inner, { gridTemplateColumns: '80px 40px' }],
+  ]);
+  assert.deepEqual(box(res, inner), [0, 0, 60, 10]);
+  assert.deepEqual(box(res, b), [120, 0, 100, 10]);
+});
+
+// ---------------------------------------------------------------------------
+// M540 review r1 regressions: implicit track cycling (grid-auto-*)
+// ---------------------------------------------------------------------------
+
+test('grid: gridAutoColumns cycles trailing implicit track sizes', () => {
+  const kids = [0, 1, 2].map(() => el({ height: 10 }));
+  const root = el({ display: 'grid', width: 300 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: '50px', gridAutoColumns: '30px 10px' }],
+    [kids[0], { gridColumn: '1 / 2' }],
+    [kids[1], { gridColumn: '2 / 3' }],
+    [kids[2], { gridColumn: '3 / 4' }],
+  ]);
+  assert.deepEqual(box(res, kids[0]), [0, 0, 50, 10]);
+  assert.deepEqual(box(res, kids[1]), [50, 0, 30, 10]);
+  assert.deepEqual(box(res, kids[2]), [80, 0, 10, 10]);
+});
+
+test('grid: gridAutoRows cycles trailing implicit row sizes', () => {
+  const kids = [0, 1, 2].map(() => el({ height: 10 }));
+  const root = el({ display: 'grid', width: 100 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: '1fr', gridTemplateRows: '50px', gridAutoRows: '20px 40px' }],
+    [kids[0], { gridRow: '2' }],
+    [kids[1], { gridRow: '3' }],
+    [kids[2], { gridRow: '4' }],
+  ]);
+  assert.equal(res.nodes.get(kids[0]).y, 50);
+  assert.equal(res.nodes.get(kids[1]).y, 70);
+  assert.equal(res.nodes.get(kids[2]).y, 110);
+  assert.equal(res.nodes.get(root).h, 130);
+});
+
+test('grid: gridAutoColumns cycles leading implicit tracks backwards from explicit grid', () => {
+  const kids = [0, 1, 2].map(() => el({}));
+  const root = el({ display: 'grid', width: 300 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: '50px', gridTemplateRows: '40px', gridAutoColumns: '30px 10px', gridAutoRows: '20px' }],
+    [kids[0], { gridColumn: '-4 / -3', gridRow: '1 / 2' }],
+    [kids[1], { gridColumn: '-3 / -2', gridRow: '1 / 2' }],
+    [kids[2], { gridColumn: '1 / 2', gridRow: '1 / 2' }],
+  ]);
+  assert.deepEqual(box(res, kids[0]), [0, 0, 30, 40]);
+  assert.deepEqual(box(res, kids[1]), [30, 0, 10, 40]);
+  assert.deepEqual(box(res, kids[2]), [40, 0, 50, 40]);
+});
+
+test('grid: gridAutoRows cycles leading implicit tracks backwards from explicit grid', () => {
+  const kids = [0, 1, 2].map(() => el({}));
+  const root = el({ display: 'grid', width: 300 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: '50px', gridTemplateRows: '50px', gridAutoRows: '20px 40px' }],
+    [kids[0], { gridRow: '-4 / -3', gridColumn: '1 / 2' }],
+    [kids[1], { gridRow: '-3 / -2', gridColumn: '1 / 2' }],
+    [kids[2], { gridRow: '1 / 2', gridColumn: '1 / 2' }],
+  ]);
+  assert.deepEqual(box(res, kids[0]), [0, 0, 50, 20]);
+  assert.deepEqual(box(res, kids[1]), [0, 20, 50, 40]);
+  assert.deepEqual(box(res, kids[2]), [0, 60, 50, 50]);
+  assert.equal(res.nodes.get(root).h, 110);
+});
+
+// ---------------------------------------------------------------------------
+// M540 review r1 regressions: leading implicit tracks and §8.3.1 conflicts
+// ---------------------------------------------------------------------------
+
+test('grid: negative line before explicit start creates leading implicit column with gap', () => {
+  const kids = [0, 1, 2].map(() => el({}));
+  const root = el({ display: 'grid', width: 400 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: '50px 50px', gridTemplateRows: '40px', gridAutoColumns: '30px', columnGap: '10px' }],
+    [kids[0], { gridColumn: '-4 / -3', gridRow: '1 / 2' }],
+    [kids[1], { gridColumn: '1 / 2', gridRow: '1 / 2' }],
+    [kids[2], { gridColumn: '2 / 3', gridRow: '1 / 2' }],
+  ]);
+  assert.deepEqual(box(res, kids[0]), [0, 0, 30, 40]);
+  assert.deepEqual(box(res, kids[1]), [40, 0, 50, 40]);
+  assert.deepEqual(box(res, kids[2]), [100, 0, 50, 40]);
+});
+
+test('grid: negative lines inside explicit grid and mixed signs resolve against explicit count', () => {
+  const kids = [0, 1, 2, 3, 4].map(() => el({}));
+  const root = el({ display: 'grid', width: 500 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: '50px 50px 50px', gridTemplateRows: '40px 40px' }],
+    [kids[0], { gridColumn: '-4 / -3', gridRow: '-3 / -2' }],
+    [kids[1], { gridColumn: '-3 / -2', gridRow: '-3 / -2' }],
+    [kids[2], { gridColumn: '-2 / -1', gridRow: '-2 / -1' }],
+    [kids[3], { gridColumn: '3 / -1', gridRow: '1 / -2' }],
+    [kids[4], { gridColumn: '-4 / 2', gridRow: '-3 / 2' }],
+  ]);
+  assert.deepEqual(kids.map((k) => box(res, k)), [
+    [0, 0, 50, 40],
+    [50, 0, 50, 40],
+    [100, 40, 50, 40],
+    [100, 0, 50, 40],
+    [0, 0, 50, 40],
+  ]);
+});
+
+test('grid: leading implicit row generated by a negative row line', () => {
+  const kids = [0, 1].map(() => el({}));
+  const root = el({ display: 'grid', width: 400 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: '50px 50px 50px', gridTemplateRows: '40px', gridAutoRows: '20px' }],
+    [kids[0], { gridRow: '-3 / -2', gridColumn: '1 / 2' }],
+    [kids[1], { gridRow: '1 / 2', gridColumn: '1 / 2' }],
+  ]);
+  assert.deepEqual(box(res, kids[0]), [0, 0, 50, 20]);
+  assert.deepEqual(box(res, kids[1]), [0, 20, 50, 40]);
+  assert.equal(res.nodes.get(root).h, 60);
+});
+
+test('grid: auto start with negative definite end creates leading implicit columns', () => {
+  const a = el({ height: 10 });
+  const root = el({ display: 'grid', width: 1000 }, [a]);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: 'repeat(4, 50px)', gridAutoColumns: '170px', justifyContent: 'start' }],
+    [a, { gridColumn: 'auto / -8' }],
+  ]);
+  assert.deepEqual(box(res, a), [0, 0, 170, 10]);
+  assert.equal(res.nodes.get(root).w, 1000);
+});
+
+test('grid: auto / -10 and auto / -8 generate leading implicit rows and columns', () => {
+  for (const flow of ['row', 'column']) {
+    const a = el({ width: 50, height: 30 });
+    const b = el({ width: 170, height: 100 });
+    const root = el({ display: 'grid', width: 1000 }, [a, b]);
+    const res = gridLayout(root, [
+      [root, { gridTemplateColumns: '50px 100px 150px 200px', gridTemplateRows: '50px 100px 150px 200px', gridAutoFlow: flow, justifyContent: 'start' }],
+      [a, { gridRow: 'auto / -10', gridColumn: '1' }],
+      [b, { gridRow: '2', gridColumn: 'auto / -8' }],
+    ]);
+    assert.deepEqual(box(res, a), [170, 0, 50, 30], `flow=${flow} a`);
+    assert.deepEqual(box(res, b), [0, 80, 170, 100], `flow=${flow} b`);
+    assert.equal(res.nodes.get(root).h, 530, `flow=${flow} height`);
+  }
+});
+
+test('grid: auto / 10 and auto / 8 place past the explicit grid in both flows', () => {
+  for (const flow of ['row', 'column']) {
+    const a = el({ width: 50, height: 30 });
+    const b = el({ width: 170, height: 100 });
+    const root = el({ display: 'grid', width: 1000 }, [a, b]);
+    const res = gridLayout(root, [
+      [root, { gridTemplateColumns: '50px 100px 150px 200px', gridTemplateRows: '50px 100px 150px 200px', gridAutoFlow: flow, justifyContent: 'start' }],
+      [a, { gridRow: 'auto / 10', gridColumn: '1' }],
+      [b, { gridRow: '2', gridColumn: 'auto / 8' }],
+    ]);
+    assert.deepEqual(box(res, a), [0, 500, 50, 30], `flow=${flow} a`);
+    assert.deepEqual(box(res, b), [500, 50, 170, 100], `flow=${flow} b`);
+  }
+});
+
+test('grid: start line after end line swaps lines per §8.3.1', () => {
+  const a = el({ height: 10 });
+  const root = el({ display: 'grid', width: 400 }, [a]);
+  const res = gridLayout(root, [[root, { gridTemplateColumns: 'repeat(4, 100px)' }], [a, { gridColumn: '4 / 2' }]]);
+  assert.deepEqual(box(res, a), [100, 0, 200, 10]);
+
+  const b = el({ height: 10 });
+  const root2 = el({ display: 'grid', width: 300 }, [b]);
+  const res2 = gridLayout(root2, [[root2, { gridTemplateColumns: 'repeat(3, 50px)' }], [b, { gridColumn: '-1 / -2' }]]);
+  assert.deepEqual(box(res2, b), [100, 0, 50, 10]);
+});
+
+test('grid: equal start and end lines drop the end line per §8.3.1', () => {
+  const a = el({ height: 10 });
+  const root = el({ display: 'grid', width: 800 }, [a]);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: 'repeat(4, 100px)', gridAutoColumns: '50px', justifyContent: 'start' }],
+    [a, { gridColumn: '8 / 8' }],
+  ]);
+  assert.deepEqual(box(res, a), [550, 0, 50, 10]);
+});
+
+test('grid: auto start with positive definite end resolves to end - 1', () => {
+  const a = el({ height: 10 });
+  const root = el({ display: 'grid', width: 400 }, [a]);
+  const res = gridLayout(root, [[root, { gridTemplateColumns: 'repeat(4, 100px)' }], [a, { gridColumn: 'auto / 5' }]]);
+  assert.deepEqual(box(res, a), [300, 0, 100, 10]);
+});
+
+test('grid: both-span placement drops the end span and span/line resolves start', () => {
+  const a = el({ height: 10 });
+  const root = el({ display: 'grid', width: 400 }, [a]);
+  const res = gridLayout(root, [[root, { gridTemplateColumns: 'repeat(4, 100px)' }], [a, { gridColumn: 'span 2 / span 3' }]]);
+  assert.deepEqual(box(res, a), [0, 0, 200, 10]);
+
+  const b = el({ height: 10 });
+  const root2 = el({ display: 'grid', width: 400 }, [b]);
+  const res2 = gridLayout(root2, [[root2, { gridTemplateColumns: 'repeat(4, 100px)' }], [b, { gridColumn: 'span 2 / 4' }]]);
+  assert.deepEqual(box(res2, b), [100, 0, 200, 10]);
+});
+
+// ---------------------------------------------------------------------------
+// M540 review r1 regressions: bounded line indices / spans / repeats
+// ---------------------------------------------------------------------------
+
+test('grid: huge positive line index is capped to a bounded implicit grid', () => {
+  const a = el({ height: 10 });
+  const root = el({ display: 'grid', width: 300 }, [a]);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: '100px', gridAutoColumns: '30px', justifyContent: 'start' }],
+    [a, { gridColumn: '1000000' }],
+  ]);
+  assert.deepEqual(box(res, a), [30040, 0, 30, 10]);
+  assert.equal(res.nodes.get(root).h, 10);
+});
+
+test('grid: huge negative line index is capped to a bounded leading implicit grid', () => {
+  const a = el({ height: 10 });
+  const root = el({ display: 'grid', width: 300 }, [a]);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: '100px', gridAutoColumns: '30px', justifyContent: 'start' }],
+    [a, { gridColumn: '-5000000000' }],
+  ]);
+  assert.deepEqual(box(res, a), [0, 0, 30, 10]);
+  assert.equal(res.nodes.get(root).h, 10);
+});
+
+test('grid: extreme line and span values never throw or produce non-finite boxes', () => {
+  const values = ['5000000000', '999999999999999999999999999999999999', '-5000000000', '-999999999999999999999999999999999999', 'span 5000', 'span 999999999999999999999999'];
+  for (const gridColumn of values) {
+    const a = el({ height: 10 });
+    const root = el({ display: 'grid', width: 400 }, [a]);
+    const res = gridLayout(root, [
+      [root, { gridTemplateColumns: '100px', gridAutoColumns: '30px', justifyContent: 'start' }],
+      [a, { gridColumn }],
+    ]);
+    const b = res.nodes.get(a);
+    assert.ok([b.x, b.y, b.w, b.h].every(Number.isFinite), `gridColumn=${gridColumn}`);
+    assert.ok(b.x >= 0 && b.y >= 0 && b.w >= 0 && b.h >= 0, `gridColumn=${gridColumn}`);
+    assert.ok(res.nodes.get(root).h <= 1000000, `gridColumn=${gridColumn}`);
+  }
+});
+
+test('grid: auto neighbors of a huge line index stay bounded and wrap', () => {
+  const kids = [0, 1, 2].map(() => el({ height: 10 }));
+  const root = el({ display: 'grid', width: 400 }, kids);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: '100px', gridAutoColumns: '30px', justifyContent: 'start' }],
+    [kids[1], { gridColumn: '1000000' }],
+  ]);
+  assert.deepEqual(box(res, kids[0]), [0, 0, 100, 10]);
+  assert.deepEqual(box(res, kids[1]), [30040, 0, 30, 10]);
+  assert.deepEqual(box(res, kids[2]), [0, 10, 100, 10]);
+  assert.equal(res.nodes.get(root).h, 20);
+});
+
+test('grid: span beyond the track cap clamps to 1000 tracks', () => {
+  const a = el({ height: 10 });
+  const root = el({ display: 'grid', width: 300 }, [a]);
+  const res = gridLayout(root, [
+    [root, { gridTemplateColumns: 'repeat(4, 10px)', gridAutoColumns: '1px', justifyContent: 'start' }],
+    [a, { gridColumn: 'span 5000' }],
+  ]);
+  assert.deepEqual(box(res, a), [0, 0, 4 * 10 + 996, 10]);
+  assert.equal(res.nodes.get(root).h, 10);
+});
+
+test('grid: nested and huge repeat counts cap total tracks at 1000', () => {
+  const a = el({ height: 10 });
+  const root = el({ display: 'grid', width: 300 }, [a]);
+  const res = gridLayout(root, [[root, { gridTemplateColumns: 'repeat(1000, repeat(1000, 1px))' }]]);
+  assert.deepEqual(box(res, a), [0, 0, 1, 10]);
+
+  const b = el({ height: 10 });
+  const root2 = el({ display: 'grid', width: 300 }, [b]);
+  const res2 = gridLayout(root2, [[root2, { gridTemplateColumns: 'repeat(1000000000, 1px)' }]]);
+  assert.deepEqual(box(res2, b), [0, 0, 1, 10]);
+});
+
+// ---------------------------------------------------------------------------
+// M540 review r1 regressions: nested grid memoization
+// ---------------------------------------------------------------------------
+
+test('grid: nested grid intrinsic evaluation is memoized instead of exponential', () => {
+  const styles = new Map();
+  const build = (d) => {
+    if (d === 0) return el({ height: 20 });
+    const node = el({ display: 'grid' });
+    node.children = [build(d - 1), build(d - 1)];
+    styles.set(node, { gridTemplateColumns: '1fr 1fr' });
+    return node;
+  };
+  const root = build(8);
+  root.record = el({ display: 'grid', width: 256 }).record;
+  let leaf = root;
+  while (leaf.children && leaf.children.length) leaf = leaf.children[0];
+  let calls = 0;
+  const res = layout(root, {
+    viewport: { width: 800, height: 600 },
+    getGridStyle: (n) => {
+      calls += 1;
+      return styles.get(n) ?? null;
+    },
+  });
+  assert.deepEqual(box(res, root), [0, 0, 256, 20]);
+  assert.deepEqual(box(res, leaf), [0, 0, 1, 20]);
+  assert.ok(calls > 0 && calls < 30000, `expected memoized call count, got ${calls}`);
+});
+
+test('grid: memoization caches reset between layout passes', () => {
+  const a = el({ height: 10 });
+  const b = el({ height: 10 });
+  const root = el({ display: 'grid', width: 300 }, [a, b]);
+  const styles = new Map([[root, { gridTemplateColumns: '1fr 1fr' }]]);
+  const opts = { getGridStyle: (n) => styles.get(n) ?? null };
+  const r1 = layout(root, opts);
+  assert.deepEqual(box(r1, a), [0, 0, 150, 10]);
+  assert.deepEqual(box(r1, b), [150, 0, 150, 10]);
+  styles.set(root, { gridTemplateColumns: '1fr 3fr' });
+  const r2 = layout(root, opts);
+  assert.deepEqual(box(r2, a), [0, 0, 75, 10]);
+  assert.deepEqual(box(r2, b), [75, 0, 225, 10]);
 });

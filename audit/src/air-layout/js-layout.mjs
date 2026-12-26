@@ -33,29 +33,42 @@
  *   在 `options.getGridStyle(node)` 返回声明对象时走下方 CSS Grid 近似实现；未提供回调或回调返回
  *   null/非对象时，GRID 按块流、INLINE_GRID 按行内块降级（与旧行为一致）。
  *   display:none 整棵子树不产生 LayoutBox（不在 nodes Map 中）。
- * - grid（`options.getGridStyle(node)` 返回原始 CSS 声明对象，camelCase 与 kebab-case 键均可）：
+ * - grid（`options.getGridStyle(node)` 返回原始 CSS 声明对象，camelCase 与 kebab-case 键均可；
+ *   注意与 air-style `StyleResolver#getGridStyle` 的结构化侧表 schema 不同，接线需适配器）：
  *   容器键：gridTemplateColumns / gridTemplateRows / gridTemplate 简写（`rows / columns`）/
  *   gridAutoColumns / gridAutoRows / gridAutoFlow（row、row dense、column、column dense，别名 autoFlow）/
  *   gap / rowGap / columnGap / alignItems / justifyItems / alignContent / justifyContent；
- *   子项键：gridColumn / gridRow（`2`、`1 / 3`、`span 2`、`2 / span 3`、`span 2 / 4`、负行号按显式轨道数
- *   换算）、gridColumnStart/End / gridRowStart/End、alignSelf / justifySelf。
+ *   子项键：gridColumn / gridRow（`2`、`1 / 3`、`span 2`、`2 / span 3`、`span 2 / 4`、`auto / 3`、
+ *   负行号按显式轨道数换算；start/end 冲突按 CSS Grid §8.3.1 交换或去掉 end）、gridColumnStart/End /
+ *   gridRowStart/End、alignSelf / justifySelf。
  *   轨道：px / % / fr / auto / min-content / max-content / minmax(min, max) / repeat(n, track-list) /
  *   em / rem / vw / vh；repeat(auto-fill|auto-fit, ...) 近似为 1 次重复；fit-content(x) 近似为
  *   minmax(auto, x)；命名线、具名区域、grid-template-areas、subgrid 忽略其名字部分（按 auto 处理）。
  *   轨道定尺：列相对容器 content 宽定尺；行在容器高度确定时相对 content 高定尺，否则按内容自动。
- *   定宽/百分比轨道为固定值；auto 轨道取网格项 max-content 近似（文本实测宽或 preferredBorderW 递归值），
+ *   定宽/百分比轨道为固定值；auto 轨道取网格项 max-content 近似（文本实测宽或 preferredBorderW 递归值，
+ *   项的百分比 width 在 intrinsic contribution 中按 auto 处理，避免把容器宽当确定百分比基准），
  *   多轨道跨度的贡献先扣除跨内已有尺寸与 gap 再均分给可增长的轨道；minmax(a, b) 以 a 为 base、b 为
  *   growth limit。fr 轨道以 min-content 贡献为底限，按剩余空间与 fr 权重迭代分配，低于底限的轨道冻结后
  *   再分配；容器高度不确定时 fr 行轨道按内容尺寸。justify-content / align-content 为 normal 或 stretch
  *   （缺省）时，剩余空间均分给 max 为 auto 的轨道（不做整组偏移或 space-* 分布）。
- *   自动放置：按 grid-column / grid-row 的确定线、span 与 grid-auto-flow（row / row dense / column /
- *   column dense）逐项占位；dense 每次从头回填空洞，非 dense 从游标向前扫描；超出显式轨道的行列用
- *   grid-auto-columns / grid-auto-rows（缺省 auto）生成隐式轨道。空容器只保留显式模板轨道。
+ *   自动放置：按 CSS Grid §8.5 步骤 1–4：先放双轴确定项，再放「锁定流轴、叉轴 auto」项（沿叉轴
+ *   顺序扫描；sparse 记住同一流轴行/列上本步已放项的叉轴游标，dense 每次从最前开始），再按
+ *   grid-auto-flow（row / row dense / column / column dense）放剩余项；sparse 游标停留在已放项
+ *   (flow-start, cross-start)，定叉轴项把游标叉轴设为该项起点、若小于原游标则流轴 +1；全自动项从
+ *   游标向右推进到隐式网格叉轴末端，溢出则流轴 +1 并回到最前。负线越过显式网格起点时在显式网格前
+ *   生成前导隐式轨道（尺寸按 grid-auto-columns/rows 从显式网格向前倒数循环取值，尾随隐式轨道正向
+ *   循环取值）；单轴总轨道数（显式 + 隐式）硬上限 1000，超限线号/跨度钳制到最后可用轨道，避免
+ *   异常 CSS 触发巨额分配或 OOM。空容器只保留显式模板轨道。
  *   对齐：justify-items/justify-self、align-items/align-self 支持 start / center / end / stretch
  *   （normal→stretch、auto 继承容器、baseline→start、left/right/flex-* 归一）；stretch 且对应尺寸为
  *   auto 时网格项撑满区域（扣除 margin），否则服从显式尺寸或 fit-content（min(preferred, 区域可用)）；
  *   height 百分比按网格区域高度解析。匿名文本项按容器对齐摆放实测文本框。绝对/固定定位子项按原有
- *   出流规则相对网格容器 padding box 或更近包含块布局，不参与网格放置。嵌套网格递归求值。
+ *   出流规则相对网格容器 padding box 或更近包含块布局，不参与网格放置。嵌套网格递归求值，本轮
+ *   布局内按 (node, cbW) 缓存 preferred/min-content 内宽、按 (node, usedW, areaW) 缓存 naturalH，
+ *   避免嵌套网格重复评估呈指数爆炸。
+ *   已知近似：不支持命名线/具名区域/grid-template-areas/subgrid；repeat(auto-fill|auto-fit) 只算 1 次；
+ *   fit-content(x) 按 minmax(auto, x)；justify-content/align-content 仅控制 auto 轨道是否拉伸；
+ *   文本换行 min-content 等于实测宽；百分比轨道在 intrinsic sizing 中按 auto。
  * - position：static / relative（left/top/right/bottom 偏移，不影响兄弟流）/ absolute（相对最近非 static
  *   祖先的 padding box，无则相对视口）/ fixed（相对视口）。absolute/fixed 的 width/height 支持
  *   left+right / top+bottom 拉伸。
@@ -454,6 +467,19 @@ function collectInFlowChildren(env, node) {
 }
 
 function preferredBorderW(env, node, cbW, ignoreWidth = false) {
+  let byNode = env.prefWCache.get(node);
+  if (!byNode) {
+    byNode = new Map();
+    env.prefWCache.set(node, byNode);
+  }
+  const key = (ignoreWidth ? 'i' : '') + (cbW == null ? 'n' : String(cbW));
+  if (byNode.has(key)) return byNode.get(key);
+  const out = preferredBorderWCore(env, node, cbW, ignoreWidth);
+  byNode.set(key, out);
+  return out;
+}
+
+function preferredBorderWCore(env, node, cbW, ignoreWidth) {
   if (isTextNode(node)) return measureText(env, node).width;
   const record = env.getStyle(node);
   const S = getSnapshot(env, record == null ? null : record);
@@ -1088,6 +1114,8 @@ const AUTO_TRACK = Object.freeze({
   min: Object.freeze({ type: 'auto' }),
   max: Object.freeze({ type: 'auto' }),
 });
+// 单轴（列或行）显式 + 隐式轨道总数硬上限：限制异常线号/跨度触发巨额数组分配或 OOM。
+const GRID_MAX_TRACKS = 1000;
 
 function isGridDisplay(d) {
   return d === DISPLAY.GRID || d === DISPLAY.INLINE_GRID;
@@ -1187,13 +1215,15 @@ function parseTrackToken(token) {
     } else {
       count = Math.trunc(Number(countText));
       if (!Number.isFinite(count) || count <= 0) return [];
-      count = Math.min(count, 1000);
+      count = Math.min(count, GRID_MAX_TRACKS);
     }
     const inner = parseTrackList(parts.slice(1).join(',').trim());
     if (!inner.length) return [];
+    const reps = Math.min(count, Math.max(1, Math.floor(GRID_MAX_TRACKS / inner.length)));
     const out = [];
-    for (let r = 0; r < count; r++) {
+    for (let r = 0; r < reps; r++) {
       for (let i = 0; i < inner.length; i++) out.push(inner[i]);
+      if (out.length >= GRID_MAX_TRACKS) break;
     }
     return out;
   }
@@ -1225,9 +1255,10 @@ function parseTrackList(value) {
   const out = [];
   if (value == null) return out;
   if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
+    const len = Math.min(value.length, GRID_MAX_TRACKS);
+    for (let i = 0; i < len && out.length < GRID_MAX_TRACKS; i++) {
       const part = parseTrackList(value[i]);
-      for (let j = 0; j < part.length; j++) out.push(part[j]);
+      for (let j = 0; j < part.length && out.length < GRID_MAX_TRACKS; j++) out.push(part[j]);
     }
     return out;
   }
@@ -1238,9 +1269,9 @@ function parseTrackList(value) {
   const text = String(value).trim();
   if (!text || text.toLowerCase() === 'none') return out;
   const tokens = splitTopLevelTokens(text);
-  for (let i = 0; i < tokens.length; i++) {
+  for (let i = 0; i < tokens.length && out.length < GRID_MAX_TRACKS; i++) {
     const parsed = parseTrackToken(tokens[i]);
-    for (let j = 0; j < parsed.length; j++) out.push(parsed[j]);
+    for (let j = 0; j < parsed.length && out.length < GRID_MAX_TRACKS; j++) out.push(parsed[j]);
   }
   return out;
 }
@@ -1366,62 +1397,71 @@ function parseAutoFlow(value) {
   return { mode, dense };
 }
 
+function parseGridLinePart(p) {
+  if (p == null) return { kind: 'auto' };
+  if (typeof p === 'number') {
+    const v = Math.trunc(p);
+    if (!Number.isFinite(v) || v === 0) return { kind: 'auto' };
+    return { kind: 'line', raw: v };
+  }
+  if (typeof p === 'object') {
+    if (p.span != null) {
+      const s = Math.trunc(Number(p.span));
+      return { kind: 'span', n: Number.isFinite(s) && s > 0 ? Math.min(s, GRID_MAX_TRACKS) : 1 };
+    }
+    const raw = p.line != null ? p.line : (p.start != null ? p.start : p.value);
+    const v = Math.trunc(Number(raw));
+    if (!Number.isFinite(v) || v === 0) return { kind: 'auto' };
+    return { kind: 'line', raw: v };
+  }
+  const t = String(p).trim().toLowerCase();
+  if (!t || t === 'auto' || t === 'initial') return { kind: 'auto' };
+  const sm = /^span(?:\s+(\d+))?$/.exec(t);
+  if (sm) {
+    const n = sm[1] === undefined ? 1 : parseInt(sm[1], 10);
+    return { kind: 'span', n: Number.isFinite(n) && n > 0 ? Math.min(n, GRID_MAX_TRACKS) : 1 };
+  }
+  if (/^-?\d+$/.test(t)) {
+    const v = Math.trunc(Number(t));
+    if (!Number.isFinite(v) || v === 0) return { kind: 'auto' };
+    return { kind: 'line', raw: v };
+  }
+  return { kind: 'auto' };
+}
+
 function parseGridAxisPlacement(raw, explicitCount) {
-  const resolveLine = (n) => {
-    let v = Math.trunc(Number(n));
-    if (!Number.isFinite(v) || v === 0) return null;
-    if (v < 0) v = explicitCount + 2 + v;
-    return v >= 1 ? v : null;
-  };
-  const parsePart = (p) => {
-    if (p == null) return { kind: 'auto' };
-    if (typeof p === 'number') {
-      const line = resolveLine(p);
-      return line == null ? { kind: 'auto' } : { kind: 'line', line };
-    }
-    if (typeof p === 'object') {
-      if (p.span != null) {
-        const s = Math.trunc(Number(p.span));
-        return { kind: 'span', n: Number.isFinite(s) && s > 0 ? Math.min(s, 1000) : 1 };
-      }
-      const line = resolveLine(p.line != null ? p.line : p.start);
-      return line == null ? { kind: 'auto' } : { kind: 'line', line };
-    }
-    const t = String(p).trim().toLowerCase();
-    if (!t || t === 'auto') return { kind: 'auto' };
-    const sm = /^span(?:\s+(\d+))?$/.exec(t);
-    if (sm) {
-      const n = sm[1] === undefined ? 1 : parseInt(sm[1], 10);
-      return { kind: 'span', n: n > 0 ? Math.min(n, 1000) : 1 };
-    }
-    if (/^-?\d+$/.test(t)) {
-      const line = resolveLine(t);
-      return line == null ? { kind: 'auto' } : { kind: 'line', line };
-    }
-    return { kind: 'auto' };
-  };
+  const toLine = (part) => (part.raw < 0 ? explicitCount + 2 + part.raw : part.raw);
   let parts;
   if (Array.isArray(raw)) parts = raw.slice(0, 2);
   else if (typeof raw === 'string') parts = raw.split('/').slice(0, 2);
   else parts = [raw];
   if (!parts.length) return { start: null, span: 1 };
+  const a = parseGridLinePart(parts[0]);
   if (parts.length === 1) {
-    const a = parsePart(parts[0]);
+    if (a.kind === 'line') return { start: toLine(a), span: 1 };
     if (a.kind === 'span') return { start: null, span: a.n };
-    if (a.kind === 'line') return { start: a.line, span: 1 };
     return { start: null, span: 1 };
   }
-  const a = parsePart(parts[0]);
-  const b = parsePart(parts[1]);
+  const b = parseGridLinePart(parts[1]);
+  // CSS Grid §8.3.1 grid placement conflict handling.
   if (a.kind === 'line' && b.kind === 'line') {
-    const span = b.line - a.line;
-    return { start: a.line, span: span >= 1 ? Math.min(span, 1000) : 1 };
+    let l1 = toLine(a);
+    let l2 = toLine(b);
+    if (l1 > l2) {
+      const t = l1;
+      l1 = l2;
+      l2 = t;
+    }
+    if (l1 === l2) return { start: l1, span: 1 };
+    return { start: l1, span: Math.min(l2 - l1, GRID_MAX_TRACKS) };
   }
-  if (a.kind === 'line' && b.kind === 'span') return { start: a.line, span: b.n };
-  if (a.kind === 'line') return { start: a.line, span: 1 };
-  if (a.kind === 'span' && b.kind === 'line') return { start: Math.max(1, b.line - a.n), span: a.n };
+  if (a.kind === 'line' && b.kind === 'span') return { start: toLine(a), span: b.n };
+  if (a.kind === 'line') return { start: toLine(a), span: 1 };
+  if (a.kind === 'span' && b.kind === 'line') {
+    return { start: toLine(b) - a.n, span: a.n };
+  }
   if (a.kind === 'span') return { start: null, span: a.n };
-  if (b.kind === 'line') return { start: Math.max(1, b.line - 1), span: 1 };
+  if (b.kind === 'line') return { start: toLine(b) - 1, span: 1 };
   if (b.kind === 'span') return { start: null, span: b.n };
   return { start: null, span: 1 };
 }
@@ -1444,186 +1484,213 @@ function readAxisPlacement(igs, axis, explicitCount) {
 }
 
 function computeGridPlacement(inputs, explicitCols, explicitRows, flowMode, dense) {
-  let colCount = Math.max(0, explicitCols);
-  let rowCount = Math.max(0, explicitRows);
   const n = inputs.length;
+  const isRowFlow = flowMode !== 'column';
+
+  // CSS Grid §8.5 step 3 (bounds part): explicit tracks + leading/trailing implicit tracks from
+  // definite lines, capped so explicit + implicit never exceeds GRID_MAX_TRACKS per axis.
+  const axisBounds = (getStart, getSpan, explicitCount) => {
+    let minLine = 1;
+    let maxLine = explicitCount + 1;
+    for (let i = 0; i < n; i++) {
+      const s = getStart(inputs[i]);
+      if (s == null) continue;
+      const sp = Math.max(1, Math.min(getSpan(inputs[i]), GRID_MAX_TRACKS));
+      if (s < minLine) minLine = s;
+      if (s + sp > maxLine) maxLine = s + sp;
+    }
+    const budget = Math.max(0, GRID_MAX_TRACKS - explicitCount);
+    const desiredLead = Math.max(0, 1 - minLine);
+    const desiredTrail = Math.max(0, maxLine - (explicitCount + 1));
+    const lead = Math.min(desiredLead, budget);
+    const trail = Math.min(desiredTrail, budget - lead);
+    const base = 1 - lead;
+    const defMax = explicitCount + 1 + trail;
+    return { base, defMax, limit: base + GRID_MAX_TRACKS, lead };
+  };
+  const colBounds = axisBounds((it) => it.colStart, (it) => it.colSpan, explicitCols);
+  const rowBounds = axisBounds((it) => it.rowStart, (it) => it.rowSpan, explicitRows);
+
+  const clampAxis = (start, span, bounds) => {
+    const spIn = Math.max(1, Math.min(Math.trunc(span), GRID_MAX_TRACKS));
+    if (start == null) return { start: null, span: spIn };
+    let s = start;
+    if (s < bounds.base) s = bounds.base;
+    if (s > bounds.defMax - 1) s = bounds.defMax - 1;
+    if (s < bounds.base) s = bounds.base;
+    let sp = spIn;
+    const maxSpan = bounds.limit - s;
+    if (sp > maxSpan) sp = Math.max(1, maxSpan);
+    return { start: s, span: sp };
+  };
+
+  // Map to generic flow axes: F = flow axis (row for row flow, column for column flow),
+  // X = cross axis. Everything below follows §8.5 with rows/columns swapped for column flow.
+  const items = new Array(n);
   for (let i = 0; i < n; i++) {
     const it = inputs[i];
-    if (it.colStart != null) colCount = Math.max(colCount, it.colStart + it.colSpan - 1);
-    if (it.rowStart != null) rowCount = Math.max(rowCount, it.rowStart + it.rowSpan - 1);
+    const col = clampAxis(it.colStart, it.colSpan, colBounds);
+    const row = clampAxis(it.rowStart, it.rowSpan, rowBounds);
+    items[i] = isRowFlow
+      ? { fStart: row.start, fSpan: row.span, xStart: col.start, xSpan: col.span }
+      : { fStart: col.start, fSpan: col.span, xStart: row.start, xSpan: row.span };
   }
-  if (n > 0) {
-    if (flowMode === 'row') {
-      colCount = Math.max(colCount, 1);
-      for (let i = 0; i < n; i++) if (inputs[i].colStart == null) colCount = Math.max(colCount, inputs[i].colSpan);
-    } else {
-      rowCount = Math.max(rowCount, 1);
-      for (let i = 0; i < n; i++) if (inputs[i].rowStart == null) rowCount = Math.max(rowCount, inputs[i].rowSpan);
-    }
-  }
-  const cells = new Array(n);
+
+  const fBounds = isRowFlow ? rowBounds : colBounds;
+  const xBounds = isRowFlow ? colBounds : rowBounds;
+  const fMin = fBounds.base;
+  const xMin = xBounds.base;
+  let fMax = fBounds.defMax;
+  let xMax = xBounds.defMax;
+  const fLimit = fMin + GRID_MAX_TRACKS;
+  const xLimit = xMin + GRID_MAX_TRACKS;
+
+  // Bounded occupancy bitmap indexed by (flow track, cross track) offsets from grid base lines.
   const occupied = new Map();
-  const freeArea = (r, c, rs, cs) => {
-    for (let rr = r; rr < r + rs; rr++) {
-      const set = occupied.get(rr);
-      if (!set) continue;
-      for (let cc = c; cc < c + cs; cc++) if (set.has(cc)) return false;
+  const freeArea = (fLine, xLine, fSpan, xSpan) => {
+    const fi0 = fLine - fMin;
+    const xi0 = xLine - xMin;
+    if (fi0 < 0 || xi0 < 0 || fi0 + fSpan > GRID_MAX_TRACKS || xi0 + xSpan > GRID_MAX_TRACKS) return false;
+    for (let fi = fi0; fi < fi0 + fSpan; fi++) {
+      const arr = occupied.get(fi);
+      if (!arr) continue;
+      for (let xi = xi0; xi < xi0 + xSpan; xi++) if (arr[xi]) return false;
     }
     return true;
   };
-  const occupy = (r, c, rs, cs) => {
-    for (let rr = r; rr < r + rs; rr++) {
-      let set = occupied.get(rr);
-      if (!set) { set = new Set(); occupied.set(rr, set); }
-      for (let cc = c; cc < c + cs; cc++) set.add(cc);
+  const occupy = (fLine, xLine, fSpan, xSpan) => {
+    const fi0 = fLine - fMin;
+    const xi0 = xLine - xMin;
+    for (let fi = fi0; fi < fi0 + fSpan; fi++) {
+      if (fi < 0 || fi >= GRID_MAX_TRACKS) continue;
+      let arr = occupied.get(fi);
+      if (!arr) {
+        arr = new Uint8Array(GRID_MAX_TRACKS);
+        occupied.set(fi, arr);
+      }
+      for (let xi = xi0; xi < xi0 + xSpan; xi++) if (xi >= 0 && xi < GRID_MAX_TRACKS) arr[xi] = 1;
     }
   };
-  const commit = (i, r, c, rs, cs) => {
-    cells[i] = { row: r, col: c, rowSpan: rs, colSpan: cs };
-    occupy(r, c, rs, cs);
+
+  const placedF = new Array(n).fill(fMin);
+  const placedX = new Array(n).fill(xMin);
+  const place = (i, fLine, xLine) => {
+    const it = items[i];
+    placedF[i] = fLine;
+    placedX[i] = xLine;
+    occupy(fLine, xLine, it.fSpan, it.xSpan);
+    if (fLine + it.fSpan > fMax) fMax = fLine + it.fSpan;
+    if (xLine + it.xSpan > xMax) xMax = xLine + it.xSpan;
   };
 
+  // Step 1: items with definite positions in both axes.
   for (let i = 0; i < n; i++) {
-    const it = inputs[i];
-    if (it.rowStart != null && it.colStart != null) commit(i, it.rowStart, it.colStart, it.rowSpan, it.colSpan);
+    const it = items[i];
+    if (it.fStart != null && it.xStart != null) place(i, it.fStart, it.xStart);
   }
 
-  if (flowMode === 'row') {
-    for (let i = 0; i < n; i++) {
-      const it = inputs[i];
-      if (it.rowStart == null || it.colStart != null) continue;
-      const r = it.rowStart;
-      const rs = it.rowSpan;
-      const cs = it.colSpan;
-      let placeC = null;
-      for (let guard = 0; guard < 10000; guard++) {
-        for (let c = 1; c + cs - 1 <= colCount; c++) {
-          if (freeArea(r, c, rs, cs)) { placeC = c; break; }
-        }
-        if (placeC != null) break;
-        colCount += 1;
-      }
-      if (placeC == null) placeC = 1;
-      commit(i, r, placeC, rs, cs);
+  // Step 2: items locked to a flow-axis line (definite F, auto X), scanning along X.
+  const crossCursor = new Map();
+  for (let i = 0; i < n; i++) {
+    const it = items[i];
+    if (it.fStart == null || it.xStart != null) continue;
+    const f = it.fStart;
+    let startX = xMin;
+    if (!dense) {
+      const prev = crossCursor.get(f);
+      if (prev != null && prev > startX) startX = prev;
     }
-    let cursorR = 1;
-    let cursorC = 1;
-    for (let i = 0; i < n; i++) {
-      const it = inputs[i];
-      if (it.rowStart != null) continue;
-      const cs = it.colSpan;
-      const rs = it.rowSpan;
-      if (it.colStart != null) {
-        const c = it.colStart;
-        let r = dense ? 1 : Math.max(1, cursorR);
-        const limit = 10000 + rowCount;
-        for (; r < limit; r++) {
-          if (freeArea(r, c, rs, cs)) break;
-        }
-        commit(i, r, c, rs, cs);
-        if (!dense && r > cursorR) {
-          cursorR = r;
-          cursorC = 1;
-        }
-        continue;
+    let foundX = null;
+    const maxStartX = xLimit - it.xSpan;
+    if (maxStartX >= startX) {
+      for (let x = startX; x <= maxStartX; x++) {
+        if (freeArea(f, x, it.fSpan, it.xSpan)) { foundX = x; break; }
       }
-      const startR = dense ? 1 : Math.max(1, cursorR);
-      const startC = dense ? 1 : Math.max(1, cursorC);
-      let found = null;
-      const rowLimit = 10000 + rowCount;
-      for (let r = startR; r < rowLimit && !found; r++) {
-        const cFrom = r === startR ? startC : 1;
-        for (let c = cFrom; c + cs - 1 <= colCount; c++) {
-          if (freeArea(r, c, rs, cs)) { found = { r, c }; break; }
-        }
-      }
-      if (!found) found = { r: startR, c: 1 };
-      commit(i, found.r, found.c, rs, cs);
+    }
+    if (foundX == null) foundX = Math.max(xMin, maxStartX);
+    place(i, f, foundX);
+    if (!dense) crossCursor.set(f, foundX + it.xSpan);
+  }
+
+  // Step 3: expand the cross axis for the largest auto-positioned span.
+  let maxAutoXSpan = 0;
+  for (let i = 0; i < n; i++) {
+    if (items[i].xStart == null && items[i].xSpan > maxAutoXSpan) maxAutoXSpan = items[i].xSpan;
+  }
+  if (maxAutoXSpan > 0 && xMin + maxAutoXSpan > xMax) {
+    xMax = Math.min(xLimit, xMin + maxAutoXSpan);
+  }
+
+  // Step 4: remaining items in source order with the auto-placement cursor.
+  let cursorF = fMin;
+  let cursorX = xMin;
+  for (let i = 0; i < n; i++) {
+    const it = items[i];
+    if (it.fStart != null) continue;
+    if (it.xStart != null) {
+      const x = it.xStart;
       if (!dense) {
-        if (found.c + cs <= colCount) {
-          cursorR = found.r;
-          cursorC = found.c + cs;
-        } else {
-          cursorR = found.r + 1;
-          cursorC = 1;
+        const prevX = cursorX;
+        cursorX = x;
+        if (cursorX < prevX) cursorF += 1;
+      }
+      const startF = dense ? fMin : Math.max(fMin, cursorF);
+      let foundF = null;
+      const maxStartF = fLimit - it.fSpan;
+      if (maxStartF >= startF) {
+        for (let f = startF; f <= maxStartF; f++) {
+          if (freeArea(f, x, it.fSpan, it.xSpan)) { foundF = f; break; }
         }
       }
-    }
-  } else {
-    for (let i = 0; i < n; i++) {
-      const it = inputs[i];
-      if (it.colStart == null || it.rowStart != null) continue;
-      const c = it.colStart;
-      const cs = it.colSpan;
-      const rs = it.rowSpan;
-      let placeR = null;
-      for (let guard = 0; guard < 10000; guard++) {
-        for (let r = 1; r + rs - 1 <= rowCount; r++) {
-          if (freeArea(r, c, rs, cs)) { placeR = r; break; }
-        }
-        if (placeR != null) break;
-        rowCount += 1;
-      }
-      if (placeR == null) placeR = 1;
-      commit(i, placeR, c, rs, cs);
-    }
-    let cursorC = 1;
-    let cursorR = 1;
-    for (let i = 0; i < n; i++) {
-      const it = inputs[i];
-      if (it.colStart != null) continue;
-      const cs = it.colSpan;
-      const rs = it.rowSpan;
-      if (it.rowStart != null) {
-        const r = it.rowStart;
-        let c = dense ? 1 : Math.max(1, cursorC);
-        const limit = 10000 + colCount;
-        for (; c < limit; c++) {
-          if (freeArea(r, c, rs, cs)) break;
-        }
-        commit(i, r, c, rs, cs);
-        if (!dense && c > cursorC) {
-          cursorC = c;
-          cursorR = 1;
-        }
-        continue;
-      }
-      const startC = dense ? 1 : Math.max(1, cursorC);
-      const startR = dense ? 1 : Math.max(1, cursorR);
+      if (foundF == null) foundF = Math.max(fMin, maxStartF);
+      place(i, foundF, x);
+      if (!dense) cursorF = foundF;
+    } else {
+      const maxStartF = fLimit - it.fSpan;
+      const maxStartX = xMax - it.xSpan;
+      const startF = dense ? fMin : Math.max(fMin, cursorF);
+      const startX = dense ? xMin : Math.max(xMin, cursorX);
       let found = null;
-      const colLimit = 10000 + colCount;
-      for (let c = startC; c < colLimit && !found; c++) {
-        const rFrom = c === startC ? startR : 1;
-        for (let r = rFrom; r + rs - 1 <= rowCount; r++) {
-          if (freeArea(r, c, rs, cs)) { found = { r, c }; break; }
+      if (startF <= maxStartF && maxStartX >= xMin) {
+        for (let f = startF; f <= maxStartF && !found; f++) {
+          const fromX = f === startF ? Math.max(xMin, startX) : xMin;
+          for (let x = fromX; x <= maxStartX; x++) {
+            if (freeArea(f, x, it.fSpan, it.xSpan)) { found = { f, x }; break; }
+          }
         }
       }
-      if (!found) found = { r: 1, c: startC };
-      commit(i, found.r, found.c, rs, cs);
+      if (!found) {
+        found = { f: Math.max(fMin, maxStartF), x: Math.max(xMin, maxStartX) };
+      }
+      place(i, found.f, found.x);
       if (!dense) {
-        if (found.r + rs <= rowCount) {
-          cursorC = found.c;
-          cursorR = found.r + rs;
-        } else {
-          cursorC = found.c + 1;
-          cursorR = 1;
-        }
+        cursorF = found.f;
+        cursorX = found.x;
       }
     }
   }
 
-  let outCols = colCount;
-  let outRows = rowCount;
+  const colBase = colBounds.base;
+  const rowBase = rowBounds.base;
+  const cells = new Array(n);
   for (let i = 0; i < n; i++) {
-    const cell = cells[i];
-    outCols = Math.max(outCols, cell.col + cell.colSpan - 1);
-    outRows = Math.max(outRows, cell.row + cell.rowSpan - 1);
+    const it = items[i];
+    const f = placedF[i];
+    const x = placedX[i];
+    if (isRowFlow) {
+      cells[i] = { row: f - rowBase + 1, col: x - colBase + 1, rowSpan: it.fSpan, colSpan: it.xSpan };
+    } else {
+      cells[i] = { row: x - rowBase + 1, col: f - colBase + 1, rowSpan: it.xSpan, colSpan: it.fSpan };
+    }
   }
+  const colMaxLine = isRowFlow ? xMax : fMax;
+  const rowMaxLine = isRowFlow ? fMax : xMax;
+  const colCount = Math.max(0, colMaxLine - colBase);
+  const rowCount = Math.max(0, rowMaxLine - rowBase);
   if (n === 0) {
-    outCols = explicitCols;
-    outRows = explicitRows;
+    return { colCount: explicitCols, rowCount: explicitRows, leadCols: colBounds.lead, leadRows: rowBounds.lead, cells };
   }
-  return { colCount: outCols, rowCount: outRows, cells };
+  return { colCount, rowCount, leadCols: colBounds.lead, leadRows: rowBounds.lead, cells };
 }
 
 function buildGridPlan(env, node, S, gs, frame) {
@@ -1651,8 +1718,6 @@ function buildGridPlan(env, node, S, gs, frame) {
   const explicitRows = rowTemplate.length;
   const autoColList = parseTrackList(pickGs(gs, ['gridAutoColumns', 'grid-auto-columns']));
   const autoRowList = parseTrackList(pickGs(gs, ['gridAutoRows', 'grid-auto-rows']));
-  const implicitCol = autoColList.length ? autoColList[0] : AUTO_TRACK;
-  const implicitRow = autoRowList.length ? autoRowList[0] : AUTO_TRACK;
   const placementInputs = new Array(items.length);
   for (let i = 0; i < items.length; i++) {
     const igs = items[i].igs;
@@ -1666,10 +1731,8 @@ function buildGridPlan(env, node, S, gs, frame) {
   }
   const flow = parseAutoFlow(pickGs(gs, ['gridAutoFlow', 'grid-auto-flow', 'autoFlow']));
   const placement = computeGridPlacement(placementInputs, explicitCols, explicitRows, flow.mode, flow.dense);
-  const colTracks = new Array(placement.colCount);
-  for (let c = 0; c < placement.colCount; c++) colTracks[c] = c < explicitCols ? colTemplate[c] : implicitCol;
-  const rowTracks = new Array(placement.rowCount);
-  for (let r = 0; r < placement.rowCount; r++) rowTracks[r] = r < explicitRows ? rowTemplate[r] : implicitRow;
+  const colTracks = buildGridTracks(placement.colCount, explicitCols, placement.leadCols, colTemplate, autoColList);
+  const rowTracks = buildGridTracks(placement.rowCount, explicitRows, placement.leadRows, rowTemplate, autoRowList);
   return {
     items,
     cells: placement.cells,
@@ -1678,6 +1741,25 @@ function buildGridPlan(env, node, S, gs, frame) {
     colTracks,
     rowTracks,
   };
+}
+
+// 隐式轨道循环取值：尾随轨道从显式网格向后正向循环；前导轨道从显式网格向前倒数循环
+// （最近显式网格的前导轨道取列表最后一项）。
+function buildGridTracks(count, explicitCount, leadCount, template, autoList) {
+  const tracks = new Array(count);
+  const n = autoList.length;
+  for (let i = 0; i < count; i++) {
+    if (i < leadCount) {
+      const dist = leadCount - i;
+      tracks[i] = n ? autoList[(n - (dist % n)) % n] : AUTO_TRACK;
+    } else if (i < leadCount + explicitCount) {
+      tracks[i] = template[i - leadCount];
+    } else {
+      const t = i - leadCount - explicitCount;
+      tracks[i] = n ? autoList[t % n] : AUTO_TRACK;
+    }
+  }
+  return tracks;
 }
 
 function sizeTracks(tracks, available, contribs, gap, allowStretch, env, S) {
@@ -1902,6 +1984,19 @@ function sizeTracks(tracks, available, contribs, gap, allowStretch, env, S) {
 }
 
 function gridIntrinsicContentW(env, node, S, gs, cbW, mode) {
+  let byNode = env.gridIntrinsicCache.get(node);
+  if (!byNode) {
+    byNode = new Map();
+    env.gridIntrinsicCache.set(node, byNode);
+  }
+  const key = (cbW == null ? 'n' : String(cbW)) + '|' + mode;
+  if (byNode.has(key)) return byNode.get(key);
+  const out = gridIntrinsicContentWCore(env, node, S, gs, cbW, mode);
+  byNode.set(key, out);
+  return out;
+}
+
+function gridIntrinsicContentWCore(env, node, S, gs, cbW, mode) {
   const plan = buildGridPlan(env, node, S, gs, null);
   const colCount = plan.colCount;
   if (colCount <= 0) return 0;
@@ -1919,8 +2014,10 @@ function gridIntrinsicContentW(env, node, S, gs, cbW, mode) {
       maxC = w;
     } else {
       const kE = edgesOf(it.S);
-      maxC = Math.max(0, preferredBorderW(env, it.node, cbW)) + kE.marL + kE.marR;
-      minC = Math.max(0, minContentBorderW(env, it.node, cbW)) + kE.marL + kE.marR;
+      // CSS Grid §12.4.1: item percentage widths behave as auto for intrinsic contributions.
+      const itemCbW = it.S.width && it.S.width.u === UNIT.PCT ? null : cbW;
+      maxC = Math.max(0, preferredBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
+      minC = Math.max(0, minContentBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
     }
     contribs.push({ start: cell.col - 1, span: cell.colSpan, minC, maxC });
   }
@@ -1974,6 +2071,19 @@ function gridIntrinsicContentW(env, node, S, gs, cbW, mode) {
 }
 
 function minContentBorderW(env, node, cbW) {
+  let byNode = env.minWCache.get(node);
+  if (!byNode) {
+    byNode = new Map();
+    env.minWCache.set(node, byNode);
+  }
+  const key = cbW == null ? 'n' : String(cbW);
+  if (byNode.has(key)) return byNode.get(key);
+  const out = minContentBorderWCore(env, node, cbW);
+  byNode.set(key, out);
+  return out;
+}
+
+function minContentBorderWCore(env, node, cbW) {
   if (isTextNode(node)) return measureText(env, node).width;
   const record = env.getStyle(node);
   const S = getSnapshot(env, record == null ? null : record);
@@ -2053,6 +2163,28 @@ function minContentBorderW(env, node, cbW) {
   return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp, remBase));
 }
 
+function measureGridItemNaturalH(env, node, kS, usedW, areaW) {
+  let byNode = env.naturalHCache.get(node);
+  if (!byNode) {
+    byNode = new Map();
+    env.naturalHCache.set(node, byNode);
+  }
+  const key = String(usedW) + '|' + String(areaW);
+  if (byNode.has(key)) return byNode.get(key);
+  const spec = speculativeLayout(env, () => layoutElement(env, node, kS, {
+    mode: 'placed',
+    cbX: 0,
+    cbY: 0,
+    cbW: areaW,
+    cbH: null,
+    forcedBorderW: usedW,
+    clipOwner: null,
+  }));
+  const h = Math.max(0, spec.h);
+  byNode.set(key, h);
+  return h;
+}
+
 function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, definiteContentH) {
   const vp = env.viewport;
   const remBase = env.rootFontSize;
@@ -2093,8 +2225,10 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
     it.padV = kE.padV + kE.borV;
     it.justify = normalizeAlign(pickGs(it.igs, ['justifySelf', 'justify-self']), containerJustifyItems);
     it.align = normalizeAlign(pickGs(it.igs, ['alignSelf', 'align-self']), containerAlignItems);
-    const maxC = Math.max(0, preferredBorderW(env, it.node, contentW)) + kE.marL + kE.marR;
-    const minC = Math.max(0, minContentBorderW(env, it.node, contentW)) + kE.marL + kE.marR;
+    // CSS Grid §12.4.1: percentage widths on items act as auto for intrinsic contributions.
+    const itemCbW = kS.width && kS.width.u === UNIT.PCT ? null : contentW;
+    const maxC = Math.max(0, preferredBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
+    const minC = Math.max(0, minContentBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
     colContribs.push({ start: colStart, span: spanC, minC, maxC });
   }
 
@@ -2134,16 +2268,7 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
     }
     usedW = Math.max(0, clampWidthConstraint(kS, kE, usedW, it.isBB, areaW, vp, remBase));
     it.usedW = usedW;
-    const spec = speculativeLayout(env, () => layoutElement(env, it.node, kS, {
-      mode: 'placed',
-      cbX: 0,
-      cbY: 0,
-      cbW: areaW,
-      cbH: null,
-      forcedBorderW: usedW,
-      clipOwner: null,
-    }));
-    it.naturalH = Math.max(0, spec.h);
+    it.naturalH = measureGridItemNaturalH(env, it.node, kS, usedW, areaW);
     const outerH = it.naturalH + kE.marT + kE.marB;
     rowContribs.push({ start: cell.row - 1, span: cell.rowSpan, minC: outerH, maxC: outerH });
   }
@@ -2510,6 +2635,10 @@ function performLayout(env, rootNode, options) {
   env.viewportAbs = [];
   env.snapshots = new Map();
   env.measureCache = new Map();
+  env.prefWCache = new Map();
+  env.minWCache = new Map();
+  env.gridIntrinsicCache = new Map();
+  env.naturalHCache = new Map();
   env.measuredTextNodes = new Set();
   env.speculativeDepth = 0;
   env.defaultSnapshot = null;
