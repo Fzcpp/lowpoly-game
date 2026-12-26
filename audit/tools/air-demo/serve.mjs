@@ -75,13 +75,23 @@ export function listAvailableFonts(fontDirs = DEFAULT_FONT_DIRS) {
 }
 
 export function isPathInside(baseDir, candidatePath, platform = process.platform) {
-  const base = path.resolve(baseDir);
-  const cand = path.resolve(candidatePath);
-  const fold = (s) => (platform === 'win32' ? s.toLowerCase() : s);
-  const b = fold(base);
-  const c = fold(cand);
+  // Resolve with the requested platform's semantics, never the host's, so
+  // win32 paths behave the same on POSIX hosts and posix paths on Windows.
+  const plat = platform === 'win32' ? path.win32 : path.posix;
+  const fold = platform === 'win32' ? (s) => s.toLowerCase() : (s) => s;
+  const resolveForPlatform = (value) => {
+    const s = String(value ?? '');
+    if (platform === 'win32') {
+      const { root } = plat.parse(s);
+      if (/^[A-Za-z]:/.test(root) || root.startsWith('\\\\')) return plat.resolve(s);
+      return plat.resolve(plat.sep, s);
+    }
+    return plat.isAbsolute(s) ? plat.resolve(s) : plat.resolve(plat.sep, s);
+  };
+  const b = fold(resolveForPlatform(baseDir));
+  const c = fold(resolveForPlatform(candidatePath));
   if (b === c) return true;
-  const prefix = b.endsWith(path.sep) ? b : b + path.sep;
+  const prefix = b.endsWith(plat.sep) ? b : b + plat.sep;
   return c.startsWith(prefix);
 }
 

@@ -36,6 +36,43 @@ test('serve: isPathInside handles child, exact root, sibling prefix trap, and ca
   assert.equal(isPathInside('C:\\Audit\\Src', 'c:\\AUDIT\\SECRET\\x.mjs', 'win32'), false);
 });
 
+test('serve: isPathInside resolves with explicit platform semantics, independent of host OS (M549)', () => {
+  // win32: forward/backslash separators both split, case-insensitive fold.
+  assert.equal(isPathInside('C:\\Audit\\Src', 'c:/audit/src/air-style/values.mjs', 'win32'), true);
+  assert.equal(isPathInside('C:\\Audit\\Src', 'C:\\AUDIT\\SRC', 'win32'), true);
+  assert.equal(isPathInside('C:\\Audit\\Src', 'C:\\Audit\\Src2\\x.mjs', 'win32'), false);
+  assert.equal(isPathInside('C:\\Audit\\Src', 'C:\\Audit\\Src\\..\\Secret\\x.mjs', 'win32'), false);
+  assert.equal(isPathInside('C:\\Audit\\Src', 'C:\\Audit\\Src\\sub\\..\\file.mjs', 'win32'), true);
+  assert.equal(isPathInside('C:\\', 'C:\\a\\b.mjs', 'win32'), true);
+  assert.equal(isPathInside('D:\\Audit\\Src', 'C:\\Audit\\Src\\x.mjs', 'win32'), false);
+  // win32 UNC roots fold case-insensitively too.
+  assert.equal(isPathInside('\\\\Server\\Share\\Audit', '\\\\SERVER\\share\\audit\\x.mjs', 'win32'), true);
+  assert.equal(isPathInside('\\\\Server\\Share\\Audit', '\\\\Server\\Share\\Audit2\\x.mjs', 'win32'), false);
+  // win32 relative pairs anchor consistently on any host.
+  assert.equal(isPathInside('Audit\\Src', 'audit\\src\\x.mjs', 'win32'), true);
+  assert.equal(isPathInside('Audit\\Src', 'Audit\\Src\\..\\Secret', 'win32'), false);
+
+  // posix (linux/darwin/unknown): case-sensitive, slash separator only.
+  assert.equal(isPathInside('/a/b', '/a/b/c.mjs', 'darwin'), true);
+  assert.equal(isPathInside('/a/b', '/A/b/c.mjs', 'linux'), false);
+  assert.equal(isPathInside('/A/B', '/a/b/c.mjs', 'darwin'), false);
+  assert.equal(isPathInside('/a/b', '/a/b/sub/../c.mjs', 'linux'), true);
+  assert.equal(isPathInside('/', '/a/b/c.mjs', 'linux'), true);
+  assert.equal(isPathInside('a/b', 'a/b/c.mjs', 'linux'), true);
+  assert.equal(isPathInside('a/b', 'a/b/../secret', 'linux'), false);
+  assert.equal(isPathInside('/a/b', '/a/b/c.mjs', 'freebsd'), true);
+
+  // Default platform (host) keeps working for native host paths.
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'air-pathinside-'));
+  try {
+    assert.equal(isPathInside(tmpRoot, path.join(tmpRoot, 'child.mjs')), true);
+    assert.equal(isPathInside(tmpRoot, tmpRoot), true);
+    assert.equal(isPathInside(tmpRoot, path.resolve(tmpRoot, '..', 'outside.mjs')), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 test('serve: resolveRequestPath maps root, demo, src and crates to correct roots', () => {
   const rootRes = resolveRequestPath('/');
   assert.equal(rootRes.ok, true);
