@@ -241,18 +241,23 @@ test('fetchBytes returns Uint8Array from response arrayBuffer and validates fail
   await assert.rejects(() => createBrowserHost(createFakeEnv()).fetchBytes(''), TypeError);
 });
 
-test('onInput attaches canvas pointer/wheel listeners and window key listeners, normalizes events', () => {
+test('onInput attaches canvas pointer/touch/wheel listeners and window key listeners, normalizes events', () => {
   const env = createFakeEnv();
   const host = createBrowserHost(env);
   const events = [];
   const off = host.onInput((ev) => events.push(ev));
   const canvas = host.getScreenCanvas();
 
-  assert.equal(CANVAS_INPUT_EVENTS.length, 5);
+  assert.equal(CANVAS_INPUT_EVENTS.length, 9);
+  assert.ok(CANVAS_INPUT_EVENTS.includes('touchstart'));
+  assert.ok(CANVAS_INPUT_EVENTS.includes('touchend'));
   assert.equal(WINDOW_KEY_EVENTS.length, 2);
-  assert.deepEqual(canvas.listenerTypes(), ['pointercancel', 'pointerdown', 'pointermove', 'pointerup', 'wheel']);
+  assert.deepEqual(canvas.listenerTypes(), [
+    'pointercancel', 'pointerdown', 'pointermove', 'pointerup',
+    'touchcancel', 'touchend', 'touchmove', 'touchstart', 'wheel',
+  ]);
   assert.deepEqual(env.window.listenerTypes(), ['keydown', 'keyup']);
-  assert.equal(canvas.listenerCount(), 5);
+  assert.equal(canvas.listenerCount(), 9);
   assert.equal(env.window.listenerCount(), 2);
 
   canvas.dispatch('pointerdown', {
@@ -262,9 +267,11 @@ test('onInput attaches canvas pointer/wheel listeners and window key listeners, 
     button: 0,
     buttons: 1,
     pointerId: 2,
+    pointerType: 'touch',
+    metaKey: true,
     timeStamp: 11,
   });
-  canvas.dispatch('wheel', { type: 'wheel', clientX: 30, clientY: 40, deltaY: -120, timeStamp: 12 });
+  canvas.dispatch('wheel', { type: 'wheel', clientX: 30, clientY: 40, deltaX: 4, deltaY: -120, deltaMode: 0, timeStamp: 12 });
   env.window.dispatch('keydown', { type: 'keydown', key: 'a', code: 'KeyA', timeStamp: 13 });
   env.window.dispatch('keyup', { type: 'keyup', key: 'a', code: 'KeyA', timeStamp: 14 });
 
@@ -278,17 +285,102 @@ test('onInput attaches canvas pointer/wheel listeners and window key listeners, 
     ctrlKey: false,
     shiftKey: false,
     altKey: false,
+    metaKey: true,
+    pointerType: 'touch',
     pointerId: 2,
     timeStamp: 11,
   });
   assert.equal(events[1].type, 'wheel');
   assert.equal(events[1].deltaY, -120);
+  assert.equal(events[1].deltaX, 4);
+  assert.equal(events[1].deltaMode, 0);
   assert.equal(events[1].x, 20);
   assert.equal(events[1].y, 20);
   assert.equal(events[2].type, 'keydown');
   assert.equal(events[2].key, 'a');
   assert.equal(events[2].x, 0);
   assert.equal(events[3].type, 'keyup');
+  off();
+});
+
+test('BrowserHost forwards touch tap with pointerType touch and touch identifiers (no compat mouse)', () => {
+  const env = createFakeEnv();
+  const host = createBrowserHost(env);
+  const events = [];
+  const off = host.onInput((ev) => events.push(ev));
+  const canvas = host.getScreenCanvas();
+
+  canvas.dispatch('touchstart', {
+    type: 'touchstart',
+    touches: [{ clientX: 40, clientY: 60, identifier: 41 }],
+    changedTouches: [{ clientX: 40, clientY: 60, identifier: 41 }],
+    timeStamp: 21,
+  });
+  canvas.dispatch('touchmove', {
+    type: 'touchmove',
+    touches: [{ clientX: 44, clientY: 64, identifier: 41 }],
+    changedTouches: [{ clientX: 44, clientY: 64, identifier: 41 }],
+    timeStamp: 22,
+  });
+  canvas.dispatch('touchend', {
+    type: 'touchend',
+    touches: [],
+    changedTouches: [{ clientX: 44, clientY: 64, identifier: 41 }],
+    timeStamp: 23,
+  });
+  canvas.dispatch('touchcancel', {
+    type: 'touchcancel',
+    touches: [],
+    changedTouches: [{ clientX: 44, clientY: 64, identifier: 41 }],
+    timeStamp: 24,
+  });
+
+  assert.equal(events.length, 4);
+  assert.equal(events[0].type, 'touchstart');
+  assert.equal(events[0].pointerType, 'touch');
+  assert.equal(events[0].pointerId, 41);
+  assert.equal(events[0].x, 30);
+  assert.equal(events[0].y, 40);
+  assert.equal(events[0].buttons, 1);
+  assert.equal(events[1].pointerType, 'touch');
+  assert.equal(events[1].x, 34);
+  assert.equal(events[1].y, 44);
+  assert.equal(events[2].type, 'touchend');
+  assert.equal(events[2].pointerType, 'touch');
+  assert.equal(events[2].buttons, 0);
+  assert.equal(events[2].pointerId, 41);
+  assert.deepEqual(events[2].changedTouches, [{ clientX: 44, clientY: 64, x: 34, y: 44, identifier: 41 }]);
+  assert.equal(events[3].type, 'touchcancel');
+  assert.equal(events[3].pointerType, 'touch');
+
+  // Integration-style probe: feed the host callback stream into a minimal
+  // logical air-input consumer contract (pointerType drives tap policy).
+  // A touch tap must never surface as a compat mouse event, and the terminal
+  // touchend must clear pressed/hover state.
+  const hover = new Set();
+  const compatMouse = [];
+  for (const ev of events) {
+    if (ev.pointerType === 'mouse' && (ev.type === 'pointerdown' || ev.type === 'mousedown')) {
+      compatMouse.push(ev);
+    }
+    if (ev.pointerType !== 'mouse') {
+      if (ev.type === 'touchstart' || ev.type === 'pointerdown') hover.add(ev.pointerId);
+      if (ev.type === 'touchend' || ev.type === 'touchcancel' || ev.type === 'pointerup' || ev.type === 'pointercancel') {
+        hover.delete(ev.pointerId);
+      }
+    }
+  }
+  assert.equal(compatMouse.length, 0);
+  assert.equal(hover.size, 0);
+
+  off();
+  assert.equal(canvas.listenerCount(), 0);
+  canvas.dispatch('touchstart', {
+    type: 'touchstart',
+    changedTouches: [{ clientX: 1, clientY: 1, identifier: 99 }],
+    timeStamp: 25,
+  });
+  assert.equal(events.length, 4);
 });
 
 test('onInput unsubscribe removes every listener, is idempotent and stops delivery', () => {

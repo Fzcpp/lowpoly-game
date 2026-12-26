@@ -28,11 +28,22 @@ export const WEBGL2_CONTEXT_ATTRIBUTES = Object.freeze({
   powerPreference: 'high-performance',
 });
 
+/**
+ * onInput 在画布上订阅的原生事件集合：Pointer Events、Touch Events 与 wheel。
+ * 触摸事件必须转发（changedTouches/touches 标识符、坐标），否则真实触摸的 tap
+ * 永远到不了下游输入桥，只有兼容鼠标事件能到达（会误判为 mouse 并残留 hover）。
+ * 键盘事件单独挂在 window 上（见 WINDOW_KEY_EVENTS）；返回的 unsubscribe
+ * 会移除以下全部监听器。
+ */
 export const CANVAS_INPUT_EVENTS = Object.freeze([
   'pointerdown',
   'pointermove',
   'pointerup',
   'pointercancel',
+  'touchstart',
+  'touchmove',
+  'touchend',
+  'touchcancel',
   'wheel',
 ]);
 

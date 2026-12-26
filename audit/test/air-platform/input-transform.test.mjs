@@ -33,6 +33,8 @@ test('pointerdown: coordinates are CSS px (client minus rect) and never multipli
     ctrlKey: true,
     shiftKey: false,
     altKey: true,
+    metaKey: false,
+    pointerType: 'mouse',
     pointerId: 7,
     timeStamp: 123.5,
   });
@@ -149,10 +151,13 @@ test('wheel preserves deltaY and converts coordinates', () => {
     y: 100,
     button: 0,
     buttons: 0,
+    deltaX: 0,
     deltaY: -53.5,
+    deltaMode: 0,
     ctrlKey: false,
     shiftKey: true,
     altKey: false,
+    metaKey: false,
     timeStamp: 77,
   });
 });
@@ -216,9 +221,83 @@ test('timestamp prefers event timeStamp, falls back to injected now (number or f
   assert.equal(none.y, 0);
 });
 
+test('pointerType is forwarded verbatim for pointer events and defaults to mouse', () => {
+  const touch = normalizePointerLike(
+    { type: 'pointerdown', clientX: 20, clientY: 30, pointerType: 'touch', pointerId: 21, metaKey: true, timeStamp: 1 },
+    { canvasRect: RECT },
+  );
+  assert.equal(touch.pointerType, 'touch');
+  assert.equal(touch.pointerId, 21);
+  assert.equal(touch.metaKey, true);
+
+  const pen = normalizePointerLike(
+    { type: 'pointermove', clientX: 20, clientY: 30, pointerType: 'pen', pointerId: 22, isPrimary: false, timeStamp: 2 },
+    { canvasRect: RECT },
+  );
+  assert.equal(pen.pointerType, 'pen');
+  assert.equal(pen.isPrimary, false);
+
+  const mouse = normalizePointerLike(
+    { type: 'pointerup', clientX: 20, clientY: 30, pointerType: 'mouse', pointerId: 23, timeStamp: 3 },
+    { canvasRect: RECT },
+  );
+  assert.equal(mouse.pointerType, 'mouse');
+
+  const missing = normalizePointerLike(
+    { type: 'pointerdown', clientX: 20, clientY: 30, pointerId: 24, timeStamp: 4 },
+    { canvasRect: RECT },
+  );
+  assert.equal(missing.pointerType, 'mouse');
+
+  const mouseEv = normalizePointerLike(
+    { type: 'mousedown', clientX: 20, clientY: 30, button: 0, timeStamp: 5 },
+    { canvasRect: RECT },
+  );
+  assert.equal(mouseEv.pointerType, 'mouse');
+});
+
+test('touch events normalize to pointerType touch with identifiers and converted touch lists', () => {
+  const start = normalizePointerLike(
+    {
+      type: 'touchstart',
+      touches: [{ clientX: 30, clientY: 45, identifier: 31 }],
+      changedTouches: [{ clientX: 30, clientY: 45, identifier: 31 }],
+      metaKey: true,
+      timeStamp: 6,
+    },
+    { canvasRect: RECT },
+  );
+  assert.equal(start.pointerType, 'touch');
+  assert.equal(start.pointerId, 31);
+  assert.equal(start.metaKey, true);
+  assert.deepEqual(start.touches, [{ clientX: 30, clientY: 45, x: 20, y: 25, identifier: 31 }]);
+  assert.deepEqual(start.changedTouches, [{ clientX: 30, clientY: 45, x: 20, y: 25, identifier: 31 }]);
+
+  const cancel = normalizePointerLike(
+    { type: 'touchcancel', changedTouches: [{ clientX: 15, clientY: 25, identifier: 32 }], timeStamp: 7 },
+    { canvasRect: RECT },
+  );
+  assert.equal(cancel.type, 'touchcancel');
+  assert.equal(cancel.pointerType, 'touch');
+  assert.equal(cancel.pointerId, 32);
+  assert.equal(cancel.buttons, 0);
+});
+
+test('wheel forwards deltaX deltaY deltaMode and metaKey', () => {
+  const out = normalizePointerLike(
+    { type: 'wheel', clientX: 20, clientY: 30, deltaX: 12.5, deltaY: -40, deltaMode: 1, metaKey: true, timeStamp: 8 },
+    { canvasRect: RECT },
+  );
+  assert.equal(out.deltaX, 12.5);
+  assert.equal(out.deltaY, -40);
+  assert.equal(out.deltaMode, 1);
+  assert.equal(out.metaKey, true);
+  assert.equal('pointerType' in out, false);
+});
+
 test('SUPPORTED_INPUT_TYPES is frozen and every listed type normalizes', () => {
   assert.equal(Object.isFrozen(SUPPORTED_INPUT_TYPES), true);
-  assert.equal(SUPPORTED_INPUT_TYPES.length, 13);
+  assert.equal(SUPPORTED_INPUT_TYPES.length, 14);
   for (const type of SUPPORTED_INPUT_TYPES) {
     const out = normalizePointerLike({ type, clientX: 12, clientY: 34, timeStamp: 1 }, { canvasRect: RECT });
     assert.ok(out, `type ${type} should normalize`);
