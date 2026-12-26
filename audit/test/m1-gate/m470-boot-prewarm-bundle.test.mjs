@@ -28,9 +28,15 @@ import {
   M1_FORMAL_BOOT_PREWARM_SCHEMA_VERSION,
   M1_FORMAL_BOOT_PREWARM_TIMING_KEYS,
   M1_FORMAL_BOOT_PREWARM_TOOL,
+  M1_LEGACY_MOUNTIR_BOOT_PREWARM_ALLOWED_IDS,
+  M1_LEGACY_MOUNTIR_BOOT_PREWARM_FORBIDDEN_IDS,
   summarizeM1BootPrewarmDisclosure,
   validateM1BootPrewarmDisclosure,
 } from '../../tools/m1/boot-prewarm-disclosure.mjs';
+import {
+  ENGINE_BOOT_PREWARM_ALLOWED_IDS,
+  ENGINE_BOOT_PREWARM_FORBIDDEN_IDS,
+} from '../../tools/mountir/boot-prewarm-manifest.mjs';
 import {
   M1_BOOT_PREWARM_BOUNDARY,
   M1_BOOT_PREWARM_ITEMS,
@@ -89,6 +95,7 @@ import {
 
 const AUDIT_DIR = fileURLToPath(new URL('../..', import.meta.url));
 const TOOL_PATH = path.join(AUDIT_DIR, 'tools', 'm1', 'boot-prewarm-disclosure.mjs');
+const MANIFEST_PATH = path.join(AUDIT_DIR, 'tools', 'mountir', 'boot-prewarm-manifest.mjs');
 const TOKEN = 'm470-boot-token-0123456789abcdef01234567';
 
 function makeBootPrewarmInput(overrides = {}) {
@@ -158,9 +165,9 @@ function makeLegacyMountirBootPrewarm({ measured = true } = {}) {
     coldMountFrameMsRule: 'conservative max(raw rAF frameMs samples, reported per-DPR peak, cold syncMs max over DPR1/DPR2)',
     coldMountFrameMsStillConservativeMax: true,
     boundary: 'Engine-level boot prewarm is allowed and disclosed separately; it is NOT counted toward the M1 cold-mount <=20ms gate.',
-    allowed: ['module-load', 'wasm-layout'],
-    forbidden: ['mount-tree-target-template'],
-    performed: measured ? ['module-load', 'wasm-layout'] : [],
+    allowed: [...ENGINE_BOOT_PREWARM_ALLOWED_IDS],
+    forbidden: [...ENGINE_BOOT_PREWARM_FORBIDDEN_IDS],
+    performed: measured ? ['module-load', 'wasm-compile'] : [],
     forbiddenPerformed: [],
     bootPrewarmMs: measured ? 412.5 : null,
     bootPrewarmMsPerDpr: measured ? { 1: 412.5, 2: 368.25 } : { 1: null, 2: null },
@@ -179,7 +186,7 @@ function makeLegacyMountirBootPrewarm({ measured = true } = {}) {
         2: {
           bootPrewarmMs: 368.25,
           stageTimingsMs: { moduleLoad: 0.9 },
-          performed: ['wasm-layout'],
+          performed: ['wasm-compile'],
           skipped: [],
           kernelMode: 'own-rust',
           evidenceComplete: true,
@@ -335,6 +342,20 @@ test('m470 constants/source hygiene: browser-safe module parity with M443 schema
   assert.equal(/\bplaywright\b|\bpuppeteer\b|child_process|writeFileSync|mkdirSync/.test(src), false, '纯校验模块不得启动浏览器/写盘');
   assert.ok(src.includes('validateM1BootPrewarmDisclosure'));
   assert.ok(src.includes('summarizeM1BootPrewarmDisclosure'));
+  assert.ok(
+    src.includes("from '../mountir/boot-prewarm-manifest.mjs'"),
+    'legacy M252 清单校验必须直接绑定 tools/mountir/boot-prewarm-manifest.mjs 单一事实源',
+  );
+  const manifestSrc = fs.readFileSync(MANIFEST_PATH, 'utf8');
+  assert.equal(/\bimport\s/.test(manifestSrc), false, 'M252 manifest 必须保持零 import（browser-safe 共享清单）');
+  assert.equal(/\brequire\s*\(/.test(manifestSrc), false);
+  assert.deepEqual([...M1_LEGACY_MOUNTIR_BOOT_PREWARM_ALLOWED_IDS], [...ENGINE_BOOT_PREWARM_ALLOWED_IDS]);
+  assert.deepEqual([...M1_LEGACY_MOUNTIR_BOOT_PREWARM_FORBIDDEN_IDS], [...ENGINE_BOOT_PREWARM_FORBIDDEN_IDS]);
+  assert.equal(M1_LEGACY_MOUNTIR_BOOT_PREWARM_ALLOWED_IDS.some((id) => M1_LEGACY_MOUNTIR_BOOT_PREWARM_FORBIDDEN_IDS.includes(id)), false, 'M252 允许/禁止清单必须互斥');
+  assert.ok(M1_LEGACY_MOUNTIR_BOOT_PREWARM_ALLOWED_IDS.length > 0);
+  assert.ok(M1_LEGACY_MOUNTIR_BOOT_PREWARM_FORBIDDEN_IDS.includes('glyph-atlas-rasterize'));
+  assert.equal(M1_FORMAL_BOOT_PREWARM.legacyAllowedIds, M1_LEGACY_MOUNTIR_BOOT_PREWARM_ALLOWED_IDS);
+  assert.equal(M1_FORMAL_BOOT_PREWARM.legacyForbiddenIds, M1_LEGACY_MOUNTIR_BOOT_PREWARM_FORBIDDEN_IDS);
 
   assert.equal(M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH, 'disclosure.bootPrewarm');
   assert.equal(M1_FORMAL_BOOT_PREWARM_SCHEMA_VERSION, 'audit-m1-boot-prewarm-disclosure/1');
@@ -557,6 +578,101 @@ test('m470 legacy M252 mountir disclosure compatibility: accepted with gate boun
     assert.ok(
       res.errors.some((e) => e.code === expectedCode && e.path === `disclosure.bootPrewarm.${expectedSuffix}`),
       `${label}: expected ${expectedCode}@disclosure.bootPrewarm.${expectedSuffix}, got ${JSON.stringify(res.errors.map((e) => `${e.code}@${e.path}`))}`,
+    );
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3c. legacy M252 tampered allow/forbid manifests fail closed at every layer
+// ---------------------------------------------------------------------------
+
+test('m470 legacy M252 tampered allow/forbid manifests fail closed: omitted/self-declared lists, forbidden or non-canonical performed, measured=false performed', () => {
+  const suffix = (pathTail) => `disclosure.bootPrewarm.${pathTail}`;
+  const tamperCases = [
+    ['allowed omitted with forbidden performed', (d) => { delete d.allowed; d.performed = ['mount-tree-target-template']; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, 'allowed'],
+    ['forbidden omitted', (d) => { delete d.forbidden; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, 'forbidden'],
+    ['forbidden emptied', (d) => { d.forbidden = []; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, 'forbidden'],
+    ['allowed self-declared forbidden-only list (reviewer proof)', (d) => { d.allowed = ['glyph-atlas-rasterize', 'mount-tree-target-template']; d.forbidden = []; d.performed = ['glyph-atlas-rasterize', 'mount-tree-target-template']; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, 'allowed'],
+    ['allowed incomplete (missing canonical allowed ids)', (d) => { d.allowed = ['module-load', 'wasm-compile']; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, 'allowed'],
+    ['allowed widened with forbidden id and performed uses it', (d) => { d.allowed = [...ENGINE_BOOT_PREWARM_ALLOWED_IDS, 'mount-tree-target-template']; d.performed = ['mount-tree-target-template']; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'performed'],
+    ['performed forbidden id with canonical manifests', (d) => { d.performed = ['mount-tree-target-template']; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'performed'],
+    ['performed non-canonical id wasm-layout', (d) => { d.performed = ['wasm-layout']; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'performed'],
+    ['performed omitted', (d) => { delete d.performed; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, 'performed'],
+    ['perDpr.1.performed forbidden id', (d) => { d.perDpr['1'].performed = ['mount-tree-target-template']; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'perDpr.1.performed'],
+    ['perDpr.2.performed non-canonical id', (d) => { d.perDpr['2'].performed = ['wasm-layout']; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'perDpr.2.performed'],
+    ['perDpr.2.performed omitted', (d) => { delete d.perDpr['2'].performed; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, 'perDpr.2.performed'],
+    ['measured=false with performed non-empty', (d) => { d.measured = false; d.bootPrewarmMs = null; d.bootPrewarmMsPerDpr = { 1: null, 2: null }; d.perDpr = { 1: null, 2: null }; d.performed = ['module-load']; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.INCONSISTENT, 'performed'],
+    ['measured=false with perDpr.1.performed non-empty', (d) => { d.measured = false; d.bootPrewarmMs = null; d.bootPrewarmMsPerDpr = { 1: null, 2: null }; d.performed = []; d.perDpr = { 1: { bootPrewarmMs: null, performed: ['module-load'], boundaryViolations: [] }, 2: null }; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.INCONSISTENT, 'perDpr.1.performed'],
+    ['allowed non-array', (d) => { d.allowed = 'module-load'; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, 'allowed'],
+    ['forbidden non-array', (d) => { d.forbidden = 'mount-tree-target-template'; }, M1_FORMAL_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, 'forbidden'],
+  ];
+
+  for (const [label, mutate, expectedCode, expectedTail] of tamperCases) {
+    const disclosure = cloneJson(makeLegacyMountirBootPrewarm({ measured: true }));
+    mutate(disclosure);
+    const res = validateM1BootPrewarmDisclosure(disclosure);
+    assert.equal(res.ok, false, `${label}: legacy tamper must fail closed at validator`);
+    assert.equal(res.value, null, `${label}: failure must not emit a disclosure value`);
+    assert.ok(
+      hasError(res.errors, expectedCode, suffix(expectedTail)),
+      `${label}: validator expected ${expectedCode}@${suffix(expectedTail)}, got ${JSON.stringify(res.errors.map((e) => `${e.code}@${e.path}`))}`,
+    );
+
+    const report = structuredClone(makeGoodReport());
+    const reportDisclosure = cloneJson(makeLegacyMountirBootPrewarm({ measured: true }));
+    mutate(reportDisclosure);
+    report.disclosure.bootPrewarm = reportDisclosure;
+
+    const schema = validateM1ReportSchema(report);
+    assert.equal(schema.ok, false, `${label}: schema must reject tampered legacy disclosure`);
+    assert.ok(
+      hasError(schema.errors, expectedCode, suffix(expectedTail)),
+      `${label}: schema expected ${expectedCode}@${suffix(expectedTail)}, got ${JSON.stringify(schema.errors.map((e) => `${e.code}@${e.path}`))}`,
+    );
+
+    const badVerdict = evaluateM1FormalGateReport(report);
+    assert.equal(badVerdict.summary.overallPass, true, `${label}: 硬门引擎本身不应被 bootPrewarm 披露校验改动`);
+    assert.equal(badVerdict.schema.ok, false, `${label}: evaluator schema must reject`);
+    assert.equal(badVerdict.formalPass, false, `${label}: tampered legacy disclosure must not formally pass`);
+    assert.equal(badVerdict.accepted, false, label);
+    const codes = badVerdict.rejectedReasons.map((reason) => reason.code);
+    assert.ok(codes.includes('schema-invalid'), `${label}: ${codes.join(',')}`);
+    assert.ok(codes.includes('boot-prewarm-invalid'), `${label}: ${codes.join(',')}`);
+    assert.ok(
+      badVerdict.schema.errors.some((e) => e.code === expectedCode && e.path === suffix(expectedTail)),
+      `${label}: evaluator schema code ${expectedCode}@${suffix(expectedTail)}`,
+    );
+    assert.equal(badVerdict.summary.bootPrewarmMeasured, false, `${label}: 不得伪造成已测`);
+    assert.equal(badVerdict.summary.bootPrewarmMs, null, `${label}: 不得伪造 bootPrewarmMs`);
+    assert.equal(badVerdict.summary.templateLevelWarmupPoints, null, `${label}: 不得伪造负向核验 0`);
+    assert.equal(badVerdict.summary.wasmInstantiateCallsDuringMountIR, null, `${label}: 不得伪造负向核验 0`);
+    assert.equal(badVerdict.summary.bootPrewarm, null, `${label}: 非法 legacy 披露不得进入摘要`);
+    assert.ok(badVerdict.summaryMarkdown.includes('REJECT'), `${label}: markdown must reject`);
+    assert.ok(badVerdict.summaryMarkdown.includes('boot-prewarm-invalid'), `${label}: markdown must surface boot-prewarm-invalid`);
+
+    const assembled = assembleM1FormalMeasurementBundle(makeM347Input((inp) => {
+      const legacy = cloneJson(makeLegacyMountirBootPrewarm({ measured: true }));
+      mutate(legacy);
+      inp.disclosure.bootPrewarm = legacy;
+    }));
+    assert.equal(assembled.ok, false, `${label}: bundle assembly must reject tampered legacy disclosure`);
+    assert.equal(assembled.bundle, null, `${label}: bundle must be null`);
+    assert.ok(
+      hasError(assembled.errors, expectedCode, suffix(expectedTail)),
+      `${label}: assembly expected ${expectedCode}@${suffix(expectedTail)}, got ${JSON.stringify(assembled.errors.map((e) => `${e.code}@${e.path}`))}`,
+    );
+
+    const produced = produceWith(cloneBundle((b) => {
+      const legacy = cloneJson(makeLegacyMountirBootPrewarm({ measured: true }));
+      mutate(legacy);
+      b.disclosure.bootPrewarm = legacy;
+    }));
+    assert.equal(produced.ok, false, `${label}: producer must reject tampered legacy disclosure`);
+    assert.equal(produced.report, null, `${label}: report must be null`);
+    assert.equal(produced.verdict, null, `${label}: verdict must be null`);
+    assert.ok(
+      hasError(produced.errors, expectedCode, suffix(expectedTail)),
+      `${label}: producer expected ${expectedCode}@${suffix(expectedTail)}, got ${JSON.stringify(produced.errors.map((e) => `${e.code}@${e.path}`))}`,
     );
   }
 });

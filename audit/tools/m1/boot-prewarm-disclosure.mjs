@@ -17,6 +17,11 @@
 //     unchanged); flat/M430-shaped measured inputs normalize to the same
 //     canonical audit-m1-boot-prewarm-disclosure/1 shape M443 builds.
 
+import {
+  ENGINE_BOOT_PREWARM_ALLOWED_IDS,
+  ENGINE_BOOT_PREWARM_FORBIDDEN_IDS,
+} from '../mountir/boot-prewarm-manifest.mjs';
+
 export const M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH = 'disclosure.bootPrewarm';
 export const M1_FORMAL_BOOT_PREWARM_SCHEMA_VERSION = 'audit-m1-boot-prewarm-disclosure/1';
 export const M1_FORMAL_BOOT_PREWARM_KIND = 'audit-m1-boot-prewarm-disclosure';
@@ -25,9 +30,15 @@ export const M1_FORMAL_BOOT_PREWARM_TOOL = 'audit-m1-boot-prewarm';
 // tools/mountir/boot-prewarm-manifest.mjs). Existing reports/tests carry this
 // shape under disclosure.bootPrewarm; it stays accepted with gate-boundary
 // checks preserved (none of its missing M443 timing/negative fields are
-// fabricated as 0).
+// fabricated as 0). The legacy branch is bound to the fixed M252 engine
+// allow/forbid ID sets: allowed/forbidden manifests are required and complete,
+// performed/perDpr.*.performed must be a subset of the canonical allowed IDs
+// and disjoint from the canonical forbidden IDs (self-declared allowed lists
+// never widen it), and measured=false must not claim performed items.
 export const M1_LEGACY_MOUNTIR_BOOT_PREWARM_DISCLOSURE_SCHEMA = 'mountir-boot-prewarm-disclosure/1';
 export const M1_LEGACY_MOUNTIR_BOOT_PREWARM_STAGE = 'engine-level-boot-prewarm';
+export const M1_LEGACY_MOUNTIR_BOOT_PREWARM_ALLOWED_IDS = ENGINE_BOOT_PREWARM_ALLOWED_IDS;
+export const M1_LEGACY_MOUNTIR_BOOT_PREWARM_FORBIDDEN_IDS = ENGINE_BOOT_PREWARM_FORBIDDEN_IDS;
 
 export const M1_FORMAL_BOOT_PREWARM_ITEMS = Object.freeze([
   Object.freeze({
@@ -204,6 +215,31 @@ function readStringArrayField(obj, key, push, prefix = '') {
   return field.value;
 }
 
+function readLegacyManifestList(input, key, canonicalIds, label, push) {
+  const field = ownOn(input, key);
+  if (!field.present) {
+    push(M1_FORMAL_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, key, `旧 mountir bootPrewarm 披露缺少 ${key} 清单（必须完整携带 M252 固定${label}清单）`);
+    return null;
+  }
+  const list = readStringArrayField(input, key, push);
+  if (list === null) return null;
+  const missing = canonicalIds.filter((id) => !list.includes(id));
+  if (missing.length > 0) {
+    push(M1_FORMAL_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, key, `${key} 清单必须覆盖 M252 固定${label}清单，缺少 ${missing.join(', ')}`);
+  }
+  return list;
+}
+
+function checkLegacyPerformedIds(list, path, push) {
+  for (const id of list) {
+    if (ENGINE_BOOT_PREWARM_FORBIDDEN_IDS.includes(id)) {
+      push(M1_FORMAL_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, path, `${path} 含禁止的模板/组件级预热项 ${id}（模板/组件级预热一律禁止，忽略自声明 allowed 清单）`);
+    } else if (!ENGINE_BOOT_PREWARM_ALLOWED_IDS.includes(id)) {
+      push(M1_FORMAL_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, path, `${path} 含非引擎级预热项 ${id}（不在 M252 ENGINE_BOOT_PREWARM_ALLOWED_IDS 固定清单内）`);
+    }
+  }
+}
+
 function validateLegacyMountirBootPrewarmDisclosure(input, push, errors) {
   const schemaField = ownOn(input, 'schema');
   if (!schemaField.present) {
@@ -261,13 +297,18 @@ function validateLegacyMountirBootPrewarmDisclosure(input, push, errors) {
     push(M1_FORMAL_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, 'bootPrewarmMs', `measured=false 时 bootPrewarmMs 必须为 null（不得伪造数值，收到 ${describe(bootField.unreadable ? '[unreadable]' : bootField.value)}）`);
   }
 
-  const allowedList = readStringArrayField(input, 'allowed', push);
-  const performedList = readStringArrayField(input, 'performed', push);
-  if (performedList !== null && allowedList !== null) {
-    for (const id of performedList) {
-      if (!allowedList.includes(id)) {
-        push(M1_FORMAL_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'performed', `performed 含未列入允许清单的预热项 ${id}（模板/组件级预热一律禁止）`);
-      }
+  readLegacyManifestList(input, 'allowed', ENGINE_BOOT_PREWARM_ALLOWED_IDS, '允许', push);
+  readLegacyManifestList(input, 'forbidden', ENGINE_BOOT_PREWARM_FORBIDDEN_IDS, '禁止', push);
+  let performedList = null;
+  if (!ownOn(input, 'performed').present) {
+    push(M1_FORMAL_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, 'performed', '旧 mountir bootPrewarm 披露缺少 performed 清单');
+  } else {
+    performedList = readStringArrayField(input, 'performed', push);
+  }
+  if (performedList !== null) {
+    checkLegacyPerformedIds(performedList, 'performed', push);
+    if (!measured && performedList.length > 0) {
+      push(M1_FORMAL_BOOT_PREWARM_ERROR_CODES.INCONSISTENT, 'performed', 'measured=false 但 performed 非空（拒绝矛盾披露：未测不得声称执行预热项）');
     }
   }
   const forbiddenPerformedList = readStringArrayField(input, 'forbiddenPerformed', push);
@@ -316,12 +357,16 @@ function validateLegacyMountirBootPrewarmDisclosure(input, push, errors) {
           push(M1_FORMAL_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, `perDpr.${dpr}.boundaryViolations`, `perDpr.${dpr}.boundaryViolations 必须为空（记录到 boot 预热边界违规）`);
         }
       }
-      const recPerformed = readStringArrayField(record, 'performed', push, `perDpr.${dpr}`);
-      if (recPerformed !== null && allowedList !== null) {
-        for (const id of recPerformed) {
-          if (!allowedList.includes(id)) {
-            push(M1_FORMAL_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, `perDpr.${dpr}.performed`, `perDpr.${dpr}.performed 含未列入允许清单的预热项 ${id}（模板/组件级预热一律禁止）`);
-          }
+      let recPerformed = null;
+      if (!ownOn(record, 'performed').present) {
+        push(M1_FORMAL_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, `perDpr.${dpr}.performed`, `旧 mountir bootPrewarm 披露缺少 perDpr.${dpr}.performed`);
+      } else {
+        recPerformed = readStringArrayField(record, 'performed', push, `perDpr.${dpr}`);
+      }
+      if (recPerformed !== null) {
+        checkLegacyPerformedIds(recPerformed, `perDpr.${dpr}.performed`, push);
+        if (!measured && recPerformed.length > 0) {
+          push(M1_FORMAL_BOOT_PREWARM_ERROR_CODES.INCONSISTENT, `perDpr.${dpr}.performed`, `measured=false 但 perDpr.${dpr}.performed 非空（拒绝矛盾披露：未测不得声称执行预热项）`);
         }
       }
       const evCompleteField = ownOn(record, 'evidenceComplete');
@@ -849,5 +894,7 @@ export const M1_FORMAL_BOOT_PREWARM = Object.freeze({
   negativeKeys: M1_FORMAL_BOOT_PREWARM_NEGATIVE_KEYS,
   boundary: M1_FORMAL_BOOT_PREWARM_BOUNDARY,
   legacyMountirSchema: M1_LEGACY_MOUNTIR_BOOT_PREWARM_DISCLOSURE_SCHEMA,
+  legacyAllowedIds: M1_LEGACY_MOUNTIR_BOOT_PREWARM_ALLOWED_IDS,
+  legacyForbiddenIds: M1_LEGACY_MOUNTIR_BOOT_PREWARM_FORBIDDEN_IDS,
   errorCodes: M1_FORMAL_BOOT_PREWARM_ERROR_CODES,
 });
