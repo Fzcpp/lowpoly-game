@@ -70,17 +70,34 @@ function validSnapshot(overrides = {}) {
 
 function validProbe(overrides = {}) {
   const diagnostics = overrides.diagnostics !== undefined ? overrides.diagnostics : validSnapshot();
+  const canvasInfo = {
+    id: 'air-canvas',
+    width: 800,
+    height: 600,
+    clientWidth: 800,
+    clientHeight: 600,
+    rectWidth: 800,
+    rectHeight: 600,
+    visible: true,
+    ...(overrides.canvas && typeof overrides.canvas === 'object' ? overrides.canvas : {}),
+  };
   return {
     canvasCount: 1,
     visibleCanvasCount: 1,
     canvasId: 'air-canvas',
-    canvas: { id: 'air-canvas', width: 800, height: 600, visible: true },
+    canvas: canvasInfo,
+    canvases: [canvasInfo],
     canvasWidth: 800,
     canvasHeight: 600,
+    canvasClientWidth: 800,
+    canvasClientHeight: 600,
+    canvasRectWidth: 800,
+    canvasRectHeight: 600,
     canvasVisible: true,
     visibleNonCanvas: [],
     visibleNonCanvasCount: 0,
-    queryLog: ['canvas.getContext("webgl2")', 'gl.drawArrays(gl.TRIANGLES, 0, 6)'],
+    queryLog: [],
+    queryLogSource: 'globalThis.__domQueryLog',
     diagnosticsPresent: diagnostics !== null && diagnostics !== undefined,
     diagnosticsSerializable: true,
     diagnostics,
@@ -208,9 +225,9 @@ test('browser-gate: explicit requireZeroConsoleErrors=true fails closed when con
 
   const allowedExplicitFalse = await runBrowserGate({
     driver: bareDriver,
-    config: { requireZeroConsoleErrors: false },
+    config: { requireZeroConsoleErrors: false, maxConsoleErrors: 0 },
   });
-  assert.equal(allowedExplicitFalse.ok, true);
+  assert.equal(allowedExplicitFalse.ok, true, JSON.stringify(gateById(allowedExplicitFalse, 'console')));
 });
 
 // ---- zero-DOM mutations ----
@@ -271,6 +288,89 @@ test('browser-gate: screen canvas with wrong id or hidden canvas fails zero-dom 
   });
   assert.equal(hiddenCanvas.ok, false);
   assert.equal(gateById(hiddenCanvas, 'zero-dom').pass, false);
+
+  const hiddenFlagOnly = await runBrowserGate({
+    driver: createFakeDriver({ probe: validProbe({ canvasVisible: false, visibleCanvasCount: 1 }) }).driver,
+    config: fullConfig(),
+  });
+  assert.equal(hiddenFlagOnly.ok, false);
+  assert.equal(gateById(hiddenFlagOnly, 'zero-dom').pass, false);
+});
+
+test('browser-gate: missing queryLog fails zero-dom closed while explicit [] passes', async () => {
+  const missing = validProbe();
+  delete missing.queryLog;
+  const report = await runBrowserGate({ driver: createFakeDriver({ probe: missing }).driver, config: fullConfig() });
+  assert.equal(report.ok, false);
+  assert.equal(gateById(report, 'zero-dom').pass, false);
+  assert.ok(gateById(report, 'zero-dom').reasons.some((r) => r.includes('queryLog')));
+
+  const explicitEmpty = await runBrowserGate({
+    driver: createFakeDriver({ probe: validProbe({ queryLog: [] }) }).driver,
+    config: fullConfig(),
+  });
+  assert.equal(gateById(explicitEmpty, 'zero-dom').pass, true, gateById(explicitEmpty, 'zero-dom').reasons.join('; '));
+  assert.equal(explicitEmpty.ok, true);
+
+  const nestedWithLog = validProbe();
+  nestedWithLog.zeroDom = { canvasCount: 1, visibleNonCanvas: [], queryLog: [] };
+  const nestedReport = await runBrowserGate({ driver: createFakeDriver({ probe: nestedWithLog }).driver, config: fullConfig() });
+  assert.equal(gateById(nestedReport, 'zero-dom').pass, true, gateById(nestedReport, 'zero-dom').reasons.join('; '));
+
+  const nestedNullLog = validProbe();
+  nestedNullLog.zeroDom = { queryLog: null };
+  const nestedFail = await runBrowserGate({ driver: createFakeDriver({ probe: nestedNullLog }).driver, config: fullConfig() });
+  assert.equal(gateById(nestedFail, 'zero-dom').pass, false);
+  assert.equal(nestedFail.ok, false);
+});
+
+test('browser-gate: missing or non-positive canvas visibility and size fields fail zero-dom closed', async () => {
+  const topLevelMissing = [
+    'canvasVisible',
+    'visibleCanvasCount',
+    'canvas',
+    'canvases',
+    'canvasWidth',
+    'canvasHeight',
+    'canvasClientWidth',
+    'canvasClientHeight',
+  ];
+  for (const field of topLevelMissing) {
+    const p = validProbe();
+    delete p[field];
+    const report = await runBrowserGate({ driver: createFakeDriver({ probe: p }).driver, config: fullConfig() });
+    assert.equal(report.ok, false, `deleting ${field} must fail report`);
+    assert.equal(gateById(report, 'zero-dom').pass, false, `deleting ${field} must fail zero-dom`);
+    assert.equal(exitCodeForReport(report), 1);
+  }
+
+  for (const field of ['clientWidth', 'clientHeight', 'width', 'height']) {
+    for (const bad of [undefined, 0, -1, NaN, '800']) {
+      const p = validProbe();
+      const canvasInfo = { id: 'air-canvas', width: 800, height: 600, clientWidth: 800, clientHeight: 600, visible: true };
+      if (bad !== undefined) canvasInfo[field] = bad;
+      p.canvas = canvasInfo;
+      p.canvases = [canvasInfo];
+      if (field === 'width') p.canvasWidth = bad;
+      if (field === 'height') p.canvasHeight = bad;
+      if (field === 'clientWidth') p.canvasClientWidth = bad;
+      if (field === 'clientHeight') p.canvasClientHeight = bad;
+      const report = await runBrowserGate({ driver: createFakeDriver({ probe: p }).driver, config: fullConfig() });
+      assert.equal(gateById(report, 'zero-dom').pass, false, `canvas.${field}=${String(bad)} must fail zero-dom`);
+      assert.equal(report.ok, false);
+    }
+  }
+
+  for (const visOverride of [{ canvasVisible: undefined }, { visibleCanvasCount: 0 }, { visibleCanvasCount: '1' }]) {
+    const report = await runBrowserGate({ driver: createFakeDriver({ probe: validProbe(visOverride) }).driver, config: fullConfig() });
+    assert.equal(gateById(report, 'zero-dom').pass, false);
+  }
+
+  const nestedVisibleFalse = validProbe({
+    canvas: { id: 'air-canvas', width: 800, height: 600, clientWidth: 800, clientHeight: 600, visible: false },
+  });
+  const nestedVisReport = await runBrowserGate({ driver: createFakeDriver({ probe: nestedVisibleFalse }).driver, config: fullConfig() });
+  assert.equal(gateById(nestedVisReport, 'zero-dom').pass, false);
 });
 
 // ---- diagnostics & render-runs mutations ----
@@ -609,9 +709,85 @@ test('browser-gate: non-error console messages (log/warn) pass console gate', as
 
 test('browser-gate: driver.errors() page errors fail closed, even with requireZeroConsoleErrors=false', async () => {
   const { driver } = createFakeDriver({ errors: ['Uncaught TypeError: boom'] });
-  const report = await runBrowserGate({ driver, config: fullConfig({ requireZeroConsoleErrors: false }) });
+  const report = await runBrowserGate({ driver, config: fullConfig({ requireZeroConsoleErrors: false, maxConsoleErrors: 10 }) });
   assert.equal(report.ok, false);
   assert.equal(gateById(report, 'console').pass, false);
+});
+
+test('browser-gate: requireZeroConsoleErrors=false requires valid maxConsoleErrors (integer >= 0)', async () => {
+  for (const extra of [
+    {},
+    { maxConsoleErrors: 'bad' },
+    { maxConsoleErrors: -1 },
+    { maxConsoleErrors: 1.5 },
+    { maxConsoleErrors: NaN },
+    { maxConsoleErrors: Infinity },
+    { maxConsoleErrors: null },
+  ]) {
+    const { driver } = createFakeDriver({
+      consoleMessages: Array.from({ length: 50 }, () => ({ type: 'error', text: 'err' })),
+      probe: validProbe({ consoleErrorCount: 50 }),
+    });
+    const report = await runBrowserGate({
+      driver,
+      config: fullConfig({ requireZeroConsoleErrors: false, ...extra }),
+    });
+    assert.equal(report.ok, false, `expected fail for maxConsoleErrors=${String(extra.maxConsoleErrors)}`);
+    assert.equal(gateById(report, 'console').pass, false);
+    assert.equal(exitCodeForReport(report), 1);
+  }
+
+  const withinLimit = await runBrowserGate({
+    driver: createFakeDriver({ consoleMessages: [{ type: 'error', text: 'one' }], probe: validProbe({ consoleErrorCount: 0 }) }).driver,
+    config: fullConfig({ requireZeroConsoleErrors: false, maxConsoleErrors: 1 }),
+  });
+  assert.equal(gateById(withinLimit, 'console').pass, true, gateById(withinLimit, 'console').reasons.join('; '));
+  assert.equal(withinLimit.ok, true);
+
+  const overLimit = await runBrowserGate({
+    driver: createFakeDriver({ consoleMessages: [{ type: 'error', text: 'one' }, { type: 'error', text: 'two' }], probe: validProbe({ consoleErrorCount: 0 }) }).driver,
+    config: fullConfig({ requireZeroConsoleErrors: false, maxConsoleErrors: 1 }),
+  });
+  assert.equal(gateById(overLimit, 'console').pass, false);
+});
+
+test('browser-gate: createDriverFromAdapter consoleErrors non-array return fails console gate closed', async () => {
+  for (const broken of ['CHANNEL BROKE', null, undefined, { oops: true }, new Error('channel broke'), 42]) {
+    const adapter = {
+      evaluate: async () => validProbe(),
+      consoleErrors: () => broken,
+    };
+    const driver = createDriverFromAdapter(adapter);
+    const report = await runBrowserGate({ driver, config: fullConfig({ requireZeroConsoleErrors: true }) });
+    assert.equal(report.ok, false, `consoleErrors -> ${String(broken)} must fail report`);
+    assert.equal(gateById(report, 'console').pass, false);
+    assert.equal(gateById(report, 'console').reasons.some((r) => r.includes('must return an array')), true);
+    assert.equal(exitCodeForReport(report), 1);
+  }
+
+  const defaultPolicyBroken = await runBrowserGate({
+    driver: createDriverFromAdapter({ evaluate: async () => validProbe(), consoleErrors: () => 'BROKEN' }),
+    config: fullConfig({ requireZeroConsoleErrors: undefined }),
+  });
+  assert.equal(gateById(defaultPolicyBroken, 'console').pass, false);
+
+  const validAdapterDriver = createDriverFromAdapter({
+    evaluate: async () => validProbe(),
+    consoleErrors: () => ['Error: boom'],
+  });
+  const validArrayReport = await runBrowserGate({ driver: validAdapterDriver, config: fullConfig({ requireZeroConsoleErrors: true }) });
+  assert.equal(gateById(validArrayReport, 'console').pass, false);
+  assert.equal(validArrayReport.metrics.consoleErrors, 1);
+
+  const cleanAdapterDriver = createDriverFromAdapter({
+    evaluate: async () => validProbe(),
+    screenshot: () => GOLDEN_PNG,
+    consoleErrors: async () => [],
+    errors: () => [],
+  });
+  const cleanReport = await runBrowserGate({ driver: cleanAdapterDriver, config: fullConfig({ requireZeroConsoleErrors: true }) });
+  assert.equal(gateById(cleanReport, 'console').pass, true, gateById(cleanReport, 'console').reasons.join('; '));
+  assert.equal(cleanReport.ok, true);
 });
 
 test('browser-gate: malformed return from consoleMessages()/errors() fails closed', async () => {
@@ -696,6 +872,117 @@ test('browser-gate: __proto__ or constructor keys in probe/diagnostics never pol
   assert.doesNotThrow(() => JSON.stringify(report));
 });
 
+test('browser-gate: frameBudget unknown keys and empty object fail closed', async () => {
+  for (const badBudget of [{}, { maxP99: 1 }, { maxP99Ms: 20, typoKey: 5 }, { minSamples: 1, extra: true }, { maxP99Ms: undefined }]) {
+    const report = await runBrowserGate({
+      driver: createFakeDriver({ probe: validProbe({ frameSamples: [500, 600, 700] }) }).driver,
+      config: fullConfig({ frameBudget: badBudget }),
+    });
+    assert.equal(report.ok, false, `frameBudget ${JSON.stringify(badBudget)} must fail report`);
+    assert.equal(gateById(report, 'frame-budget').pass, false);
+    assert.equal(gateById(report, 'frame-budget').status, 'evaluated');
+  }
+
+  for (const badValue of [{ maxP99Ms: '20' }, { maxP99Ms: -1 }, { minSamples: -1 }, { minSamples: 1.5 }]) {
+    const report = await runBrowserGate({
+      driver: createFakeDriver().driver,
+      config: fullConfig({ frameBudget: badValue }),
+    });
+    assert.equal(gateById(report, 'frame-budget').pass, false);
+  }
+
+  const minOnly = await runBrowserGate({
+    driver: createFakeDriver().driver,
+    config: fullConfig({ frameBudget: { minSamples: 4 } }),
+  });
+  assert.equal(gateById(minOnly, 'frame-budget').pass, true, gateById(minOnly, 'frame-budget').reasons.join('; '));
+  assert.equal(minOnly.ok, true);
+});
+
+// ---- stateful getters / Proxies never-reject regressions ----
+
+test('browser-gate: stateful getter on probe.zeroDom (2nd read throws) never rejects and fails closed', async () => {
+  let reads = 0;
+  const probe = validProbe();
+  Object.defineProperty(probe, 'zeroDom', {
+    enumerable: true,
+    get() {
+      reads += 1;
+      if (reads === 1) return { canvasCount: 1, canvasWidth: 800 };
+      throw new Error('getter trap exploded on 2nd read');
+    },
+  });
+  const report = await runBrowserGate({ driver: createFakeDriver({ probe }).driver, config: fullConfig() });
+  assert.ok(report && typeof report === 'object');
+  assert.equal(report.ok, false);
+  assert.equal(gateById(report, 'probe').pass, false);
+  assert.equal(gateById(report, 'zero-dom').pass, false);
+  assert.equal(gateById(report, 'diagnostics').pass, false);
+  assert.equal(exitCodeForReport(report), 1);
+  assert.doesNotThrow(() => JSON.stringify(report));
+
+  let probeNestedReads = 0;
+  const nested = { canvasCount: 1, visibleNonCanvas: [], queryLog: [] };
+  Object.defineProperty(nested, 'canvasWidth', {
+    enumerable: true,
+    get() {
+      probeNestedReads += 1;
+      if (probeNestedReads <= 2) return 800;
+      throw new Error('nested getter exploded after snapshot');
+    },
+  });
+  const p2 = validProbe();
+  p2.zeroDom = nested;
+  const report2 = await runBrowserGate({ driver: createFakeDriver({ probe: p2 }).driver, config: fullConfig() });
+  assert.equal(report2.ok, true);
+  assert.equal(exitCodeForReport(report2), 0);
+  assert.ok(probeNestedReads <= 2, `nested getter must only be read during guarded snapshot (reads=${probeNestedReads})`);
+});
+
+test('browser-gate: stateful array element getter on probe.frameSamples[0] never rejects and fails closed', async () => {
+  let reads = 0;
+  const samples = [16, 15, 14];
+  Object.defineProperty(samples, 0, {
+    enumerable: true,
+    configurable: true,
+    get() {
+      reads += 1;
+      if (reads === 1) return 16;
+      throw new Error('frameSamples[0] getter exploded');
+    },
+  });
+  const probe = validProbe({ frameSamples: samples });
+  const report = await runBrowserGate({
+    driver: createFakeDriver({ probe }).driver,
+    config: fullConfig({ frameBudget: { maxP99Ms: 20 } }),
+  });
+  assert.ok(report && Array.isArray(report.gates));
+  assert.equal(report.ok, false);
+  assert.equal(gateById(report, 'probe').pass, false);
+  assert.equal(exitCodeForReport(report), 1);
+  assert.doesNotThrow(() => JSON.stringify(report));
+});
+
+test('browser-gate: Proxy on probe throwing on 2nd canvasWidth read never rejects and fails closed', async () => {
+  const target = validProbe();
+  let cwReads = 0;
+  const proxied = new Proxy(target, {
+    get(obj, prop, receiver) {
+      if (prop === 'canvasWidth') {
+        cwReads += 1;
+        if (cwReads >= 2) throw new Error('Proxy canvasWidth trap threw on 2nd read');
+      }
+      return Reflect.get(obj, prop, receiver);
+    },
+  });
+  const report = await runBrowserGate({ driver: createFakeDriver({ probe: proxied }).driver, config: fullConfig() });
+  assert.ok(report && Array.isArray(report.gates));
+  assert.equal(report.ok, false);
+  assert.equal(gateById(report, 'probe').pass, false);
+  assert.equal(exitCodeForReport(report), 1);
+  assert.doesNotThrow(() => JSON.stringify(report));
+});
+
 // ---- report determinism & exit helpers ----
 
 test('browser-gate: two runs produce deep-equal, byte-identical JSON reports with no timestamps', async () => {
@@ -774,23 +1061,25 @@ test('browser-gate: deterministic virtual clock drive invokes in-page step hook 
 
 // ---- real in-page probe script execution (node:vm simulated page, no Chrome) ----
 
-function makeFakeDomPage({ withAudit = true, extraVisibleDiv = false } = {}) {
+function makeFakeDomPage({ withAudit = true, extraVisibleDiv = false, canvasProps = {} } = {}) {
   const elements = [];
   function makeEl(tagName, props = {}) {
+    const cssW = props.cssWidth ?? props.clientWidth ?? props.width ?? 100;
+    const cssH = props.cssHeight ?? props.clientHeight ?? props.height ?? 20;
     const el = {
       tagName: tagName.toUpperCase(),
       id: props.id || '',
       className: props.className || '',
       width: props.width ?? 0,
       height: props.height ?? 0,
-      clientWidth: props.clientWidth ?? props.width ?? 0,
-      clientHeight: props.clientHeight ?? props.height ?? 0,
-      offsetWidth: props.offsetWidth ?? props.width ?? 0,
-      offsetHeight: props.offsetHeight ?? props.height ?? 0,
+      clientWidth: props.clientWidth ?? cssW,
+      clientHeight: props.clientHeight ?? cssH,
+      offsetWidth: props.offsetWidth ?? cssW,
+      offsetHeight: props.offsetHeight ?? cssH,
       style: { display: props.display || 'block', visibility: 'visible', opacity: '1' },
       getAttribute: (name) => (name === 'hidden' && props.hidden ? '' : null),
-      getClientRects: () => (props.visible === false ? [] : [{ width: props.width || 100, height: props.height || 20 }]),
-      getBoundingClientRect: () => ({ width: props.width || 100, height: props.height || 20, x: 0, y: 0 }),
+      getClientRects: () => (props.visible === false ? [] : [{ width: cssW, height: cssH }]),
+      getBoundingClientRect: () => ({ width: cssW, height: cssH, x: 0, y: 0 }),
     };
     elements.push(el);
     return el;
@@ -798,7 +1087,7 @@ function makeFakeDomPage({ withAudit = true, extraVisibleDiv = false } = {}) {
 
   makeEl('html', { width: 800, height: 600 });
   makeEl('body', { width: 800, height: 600 });
-  const canvas = makeEl('canvas', { id: SCREEN_CANVAS_ID, width: 800, height: 600 });
+  const canvas = makeEl('canvas', { id: SCREEN_CANVAS_ID, width: 800, height: 600, ...canvasProps });
   makeEl('script');
   if (extraVisibleDiv) {
     makeEl('div', { id: 'hud-overlay', className: 'panel open', width: 200, height: 40 });
@@ -871,6 +1160,41 @@ test('browser-gate: collectAirBrowserEvidenceInPage runs directly against inject
     page.sandbox,
   );
   assert.equal(probe.visibleNonCanvasCount, 1);
+});
+
+test('browser-gate: CSS-zero-size canvas (clientWidth/Height 0, non-zero backing size, 1 client rect) fails zero-dom', async () => {
+  const page = makeFakeDomPage({
+    canvasProps: { width: 800, height: 600, clientWidth: 0, clientHeight: 0, cssWidth: 0, cssHeight: 0, offsetWidth: 0, offsetHeight: 0 },
+  });
+  const probe = vm.runInNewContext(buildBrowserProbeScript(), page.sandbox);
+  assert.equal(probe.canvasCount, 1);
+  assert.equal(probe.canvasWidth, 800);
+  assert.equal(probe.canvasHeight, 600);
+  assert.equal(probe.canvasVisible, false);
+  assert.equal(probe.visibleCanvasCount, 0);
+  assert.equal(probe.canvasClientWidth, 0);
+  assert.equal(probe.canvasClientHeight, 0);
+
+  const report = await runBrowserGate({
+    driver: createFakeDriver({ probe }).driver,
+    config: fullConfig(),
+  });
+  assert.equal(report.ok, false);
+  assert.equal(gateById(report, 'zero-dom').pass, false);
+  assert.equal(exitCodeForReport(report), 1);
+
+  const zeroRectOnly = await runBrowserGate({
+    driver: createFakeDriver({
+      probe: validProbe({
+        canvasVisible: true,
+        canvasRectWidth: 0,
+        canvasRectHeight: 0,
+        canvas: { id: 'air-canvas', width: 800, height: 600, clientWidth: 800, clientHeight: 600, rectWidth: 0, rectHeight: 0, visible: true },
+      }),
+    }).driver,
+    config: fullConfig(),
+  });
+  assert.equal(gateById(zeroRectOnly, 'zero-dom').pass, false);
 });
 
 test('browser-gate: in-page probe output from missing-__audit page fails full browser gate closed', async () => {

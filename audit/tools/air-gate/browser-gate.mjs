@@ -17,10 +17,12 @@
  * Gate policy & config fields (all optional unless noted):
  * - canvasId (default 'air-canvas'); canvas id is checked when the probe reports
  *   canvasId or config.requireCanvasId === true (or explicitly false to skip).
+ *   Zero-DOM always requires queryLog array, canvasCount=1, visibleCanvasCount=1,
+ *   canvasVisible=true, canvas/canvases objects and positive backing + CSS client sizes.
  * - requireReady (default true), requireRenderedRuns (default true), minFrameCount
  * - requireZeroConsoleErrors (default: fail when any console error channel is
  *   present and non-zero; explicit true also fails if no channel is available),
- *   maxConsoleErrors (used when requireZeroConsoleErrors === false)
+ *   maxConsoleErrors (required finite integer >= 0 when requireZeroConsoleErrors === false)
  * - goldenPng / golden: golden PNG bytes (Uint8Array/ArrayBuffer) for pixel gate.
  *   Only when omitted is the pixel gate marked skipped (pass:true, status:'skipped').
  * - pixelThresholds (or thresholds / pixel.thresholds): partial overrides of
@@ -29,9 +31,10 @@
  *   (or recallThresholds/thresholds.recall) overrides strict default threshold=1.
  *   Without expectedRuns the recall gate is explicitly marked skipped (unless
  *   requireRecall === true, which fails closed).
- * - frameBudget: { maxP99Ms?, maxP95Ms?, maxMeanMs?, maxFrameMs?, minSamples? }.
- *   Without frameBudget the frame-budget gate is explicitly marked skipped while
- *   frame sample stats are still reported in metrics.frames.
+ * - frameBudget: { maxP99Ms?, maxP95Ms?, maxMeanMs?, maxFrameMs?, minSamples? } with
+ *   at least one of those keys set and no unknown keys. Without frameBudget the
+ *   frame-budget gate is explicitly marked skipped while frame sample stats are
+ *   still reported in metrics.frames.
  * - drive: optional { frameCount, deltaMs, startTimeMs } to advance a deterministic
  *   virtual clock in page via driver.evaluate before sampling.
  */
@@ -287,6 +290,57 @@ function toStableJson(value, depth = 0) {
 }
 
 /**
+ * Guarded deep copy of an already-inspected value into fresh plain objects and
+ * arrays with data properties only (no getters/Proxies). Every read is inside the
+ * outer try/catch so a stateful getter or Proxy trap fails closed instead of
+ * leaking into later gate evaluation.
+ */
+function snapshotPlainJson(value, rootLabel = '$') {
+  const ancestors = new WeakSet();
+  function cloneNode(v, path, depth) {
+    if (v === null) return null;
+    const t = typeof v;
+    if (t === 'string' || t === 'boolean') return v;
+    if (t === 'number') {
+      if (!Number.isFinite(v)) throw new TypeError(`${path}: non-finite number`);
+      return v;
+    }
+    if (t !== 'object') throw new TypeError(`${path}: ${t} is not plain JSON data`);
+    if (depth > MAX_SERIALIZABLE_DEPTH) throw new TypeError(`${path}: max depth ${MAX_SERIALIZABLE_DEPTH} exceeded`);
+    if (ancestors.has(v)) throw new TypeError(`${path}: circular reference`);
+    ancestors.add(v);
+    try {
+      if (Array.isArray(v)) {
+        const len = v.length;
+        if (!Number.isInteger(len) || len < 0 || len > MAX_SERIALIZABLE_NODES) {
+          throw new TypeError(`${path}: invalid array length`);
+        }
+        const out = new Array(len);
+        for (let i = 0; i < len; i++) {
+          out[i] = cloneNode(v[i], `${path}[${i}]`, depth + 1);
+        }
+        return out;
+      }
+      if (!isPlainObjectLike(v)) throw new TypeError(`${path}: non-plain object`);
+      const keys = Object.keys(v);
+      const out = {};
+      for (const key of keys) {
+        const child = cloneNode(v[key], `${path}.${String(key)}`, depth + 1);
+        Object.defineProperty(out, key, { value: child, enumerable: true, writable: true, configurable: true });
+      }
+      return out;
+    } finally {
+      ancestors.delete(v);
+    }
+  }
+  try {
+    return { ok: true, value: cloneNode(value, rootLabel, 0), errors: [] };
+  } catch (err) {
+    return { ok: false, value: null, errors: [`${rootLabel} snapshot failed: ${errorMessage(err)}`] };
+  }
+}
+
+/**
  * Self-contained in-page probe. Runs inside the target page (no Node imports,
  * no outer closures). Reads window.__audit (params.globalName), canvas layout,
  * visible non-canvas elements, optional query log / frame samples / console
@@ -328,19 +382,48 @@ export function collectAirBrowserEvidenceInPage(rawParams) {
     if (opacity !== undefined && opacity !== null && opacity !== '' && Number(opacity) === 0) {
       return { visible: false, rectOk: false };
     }
-    let rectOk = false;
+    let rectW = 0;
+    let rectH = 0;
+    let hasRect = false;
+    if (typeof el.getBoundingClientRect === 'function') {
+      const r = safeCall(() => el.getBoundingClientRect(), null);
+      if (r && typeof r === 'object') {
+        rectW = Number(r.width) || 0;
+        rectH = Number(r.height) || 0;
+        hasRect = true;
+      }
+    }
+    const cw = Number(el.clientWidth);
+    const ch = Number(el.clientHeight);
+    const ow = Number(el.offsetWidth);
+    const oh = Number(el.offsetHeight);
+    const clientOk = Number.isFinite(cw) && cw > 0 && Number.isFinite(ch) && ch > 0;
+    const rectOkSize = hasRect && rectW > 0 && rectH > 0;
+    const offsetOk = Number.isFinite(ow) && ow > 0 && Number.isFinite(oh) && oh > 0;
+    let hasClientRects = false;
     if (typeof el.getClientRects === 'function') {
       const rects = safeCall(() => el.getClientRects(), null);
-      if (rects && typeof rects.length === 'number' && rects.length > 0) rectOk = true;
+      if (rects && typeof rects.length === 'number' && rects.length > 0) hasClientRects = true;
     }
-    if (!rectOk && (el.offsetWidth > 0 || el.offsetHeight > 0)) rectOk = true;
-    if (!rectOk && typeof el.getBoundingClientRect === 'function') {
-      const r = safeCall(() => el.getBoundingClientRect(), null);
-      if (r && (r.width > 0 || r.height > 0)) rectOk = true;
-    }
+    let sizeOk = clientOk || rectOkSize || (offsetOk && hasClientRects);
     const attrHidden = safeCall(() => (typeof el.getAttribute === 'function' ? el.getAttribute('hidden') : null), null);
-    if (attrHidden !== null && attrHidden !== undefined) rectOk = false;
-    return { visible: rectOk, rectOk };
+    if (attrHidden !== null && attrHidden !== undefined) sizeOk = false;
+    return { visible: sizeOk, rectOk: hasClientRects || rectOkSize, clientWidth: Number.isFinite(cw) ? cw : 0, clientHeight: Number.isFinite(ch) ? ch : 0, rectWidth: rectW, rectHeight: rectH };
+  }
+
+  function describeCanvasBox(el, visInfo) {
+    const cw = Number(el && el.clientWidth);
+    const ch = Number(el && el.clientHeight);
+    return {
+      id: el && typeof el.id === 'string' ? el.id : '',
+      width: Number(el && el.width) || 0,
+      height: Number(el && el.height) || 0,
+      clientWidth: Number.isFinite(cw) ? cw : 0,
+      clientHeight: Number.isFinite(ch) ? ch : 0,
+      rectWidth: visInfo.rectWidth,
+      rectHeight: visInfo.rectHeight,
+      visible: visInfo.visible === true,
+    };
   }
 
   function describeElement(el) {
@@ -373,19 +456,10 @@ export function collectAirBrowserEvidenceInPage(rawParams) {
   let visibleCanvasCount = 0;
   for (let i = 0; i < canvasEls.length; i++) {
     const el = canvasEls[i];
-    const vis = computedVisibility(el).visible;
-    if (vis) visibleCanvasCount += 1;
+    const visInfo = computedVisibility(el);
+    if (visInfo.visible) visibleCanvasCount += 1;
     if (canvases.length < maxCanvases) {
-      canvases.push({
-        index: i,
-        id: typeof el.id === 'string' ? el.id : '',
-        tagName: 'CANVAS',
-        width: Number(el.width) || 0,
-        height: Number(el.height) || 0,
-        clientWidth: Number(el.clientWidth) || 0,
-        clientHeight: Number(el.clientHeight) || 0,
-        visible: vis,
-      });
+      canvases.push({ index: i, tagName: 'CANVAS', ...describeCanvasBox(el, visInfo) });
     }
   }
 
@@ -480,22 +554,21 @@ export function collectAirBrowserEvidenceInPage(rawParams) {
   }
 
   const singleCanvas = canvases.length === 1 ? canvases[0] : null;
-  const canvasVisible = primaryCanvas ? computedVisibility(primaryCanvas).visible : false;
+  const primaryVisInfo = primaryCanvas ? computedVisibility(primaryCanvas) : null;
+  const canvasVisible = primaryVisInfo ? primaryVisInfo.visible : false;
+  const primaryBox = primaryCanvas ? describeCanvasBox(primaryCanvas, primaryVisInfo) : null;
 
   return {
     canvasCount: canvasEls.length,
     visibleCanvasCount,
     canvasId: primaryCanvas && typeof primaryCanvas.id === 'string' ? primaryCanvas.id : '',
-    canvas: singleCanvas || (primaryCanvas
-      ? {
-          id: primaryCanvas.id || '',
-          width: Number(primaryCanvas.width) || 0,
-          height: Number(primaryCanvas.height) || 0,
-          visible: canvasVisible,
-        }
-      : null),
-    canvasWidth: primaryCanvas ? Number(primaryCanvas.width) || 0 : 0,
-    canvasHeight: primaryCanvas ? Number(primaryCanvas.height) || 0 : 0,
+    canvas: singleCanvas || primaryBox,
+    canvasWidth: primaryBox ? primaryBox.width : 0,
+    canvasHeight: primaryBox ? primaryBox.height : 0,
+    canvasClientWidth: primaryBox ? primaryBox.clientWidth : 0,
+    canvasClientHeight: primaryBox ? primaryBox.clientHeight : 0,
+    canvasRectWidth: primaryBox ? primaryBox.rectWidth : 0,
+    canvasRectHeight: primaryBox ? primaryBox.rectHeight : 0,
     canvasVisible,
     canvases,
     visibleNonCanvasCount,
@@ -694,12 +767,30 @@ function evaluateFrameBudgetGate(frameBudget, frameSummary, samplesValid) {
     ['maxMeanMs', 'mean', 'mean frameMs'],
     ['maxFrameMs', 'max', 'max frameMs'],
   ];
+  const allowedKeys = new Set([...numericChecks.map(([k]) => k), 'minSamples']);
+  let presentKnownKeys = 0;
+  let keys = [];
+  try {
+    keys = Object.keys(frameBudget);
+  } catch (err) {
+    return { pass: false, status: 'evaluated', reasons: [`frameBudget keys could not be read: ${errorMessage(err)}`] };
+  }
+  for (const key of keys) {
+    if (!allowedKeys.has(key)) reasons.push(`unknown frameBudget key: ${key}`);
+  }
+  for (const [cfgKey] of numericChecks) {
+    if (own(frameBudget, cfgKey) && frameBudget[cfgKey] !== undefined) presentKnownKeys += 1;
+  }
+  if (own(frameBudget, 'minSamples') && frameBudget.minSamples !== undefined) presentKnownKeys += 1;
+  if (presentKnownKeys === 0) {
+    reasons.push('frameBudget must specify at least one threshold or minSamples (empty frameBudget is not allowed)');
+  }
   if (!samplesValid || !frameSummary.ok || frameSummary.count === 0) {
     reasons.push('frame-budget gate requires non-empty finite frame samples (frameMs >= 0)');
   }
   for (const [cfgKey, statKey, label] of numericChecks) {
+    if (!own(frameBudget, cfgKey)) continue;
     const limit = frameBudget[cfgKey];
-    if (limit === undefined) continue;
     if (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 0) {
       reasons.push(`frameBudget.${cfgKey} must be a finite number >= 0`);
       continue;
@@ -708,7 +799,7 @@ function evaluateFrameBudgetGate(frameBudget, frameSummary, samplesValid) {
       reasons.push(`${label} ${frameSummary[statKey]} exceeds frameBudget.${cfgKey} ${limit}`);
     }
   }
-  if (frameBudget.minSamples !== undefined) {
+  if (own(frameBudget, 'minSamples')) {
     if (!Number.isInteger(frameBudget.minSamples) || frameBudget.minSamples < 0) {
       reasons.push('frameBudget.minSamples must be an integer >= 0');
     } else if (frameSummary.count < frameBudget.minSamples) {
@@ -735,6 +826,31 @@ function makeGate(id, pass, reasons, status) {
  * @returns {Promise<{ schema: string, ok: boolean, gates: Array<{ id: string, pass: boolean, status: string, reasons: string[] }>, metrics: object, evidence: object }>}
  */
 export async function runBrowserGate(args = {}, maybeConfig) {
+  try {
+    return await runBrowserGateInner(args, maybeConfig);
+  } catch (err) {
+    return failClosedReport(err);
+  }
+}
+
+function failClosedReport(err) {
+  const detail = errorMessage(err);
+  const gates = BROWSER_GATE_IDS.map((id, index) => makeGate(
+    id,
+    false,
+    [index === 0 ? `browser gate evaluation threw (fail-closed): ${detail}` : `gate not passed due to fail-closed evaluation error: ${detail}`],
+    'evaluated',
+  ));
+  return {
+    schema: BROWSER_GATE_SCHEMA,
+    ok: false,
+    gates,
+    metrics: {},
+    evidence: { zeroDom: null, diagnostics: null, screenshot: { ok: false, byteLength: null, width: null, height: null, error: `browser gate evaluation threw: ${detail}` } },
+  };
+}
+
+async function runBrowserGateInner(args = {}, maybeConfig) {
   const argsIsObj = args !== null && typeof args === 'object' && !Array.isArray(args);
   const input = argsIsObj ? args : {};
   let driverSource = safeGetProp(input, 'driver');
@@ -804,8 +920,13 @@ export async function runBrowserGate(args = {}, maybeConfig) {
     } else if (!isPlainObjectLike(parsedProbe)) {
       probeReasons.push(`probe result must be a plain object, got ${Array.isArray(parsedProbe) ? 'array' : describeValue(parsedProbe)}`);
     } else {
-      probe = parsedProbe;
-      probeSerializable = true;
+      const snap = snapshotPlainJson(parsedProbe, 'probe');
+      if (!snap.ok) {
+        probeReasons.push(...snap.errors.map((e) => `probe not JSON-serializable: ${e}`));
+      } else {
+        probe = snap.value;
+        probeSerializable = true;
+      }
     }
   } else if (probeReasons.length === 0) {
     probeReasons.push('driver.evaluate returned null/undefined instead of a probe object');
@@ -880,8 +1001,9 @@ export async function runBrowserGate(args = {}, maybeConfig) {
   const zeroDomSource = zeroDomNested
     ? {
         ...probe,
+        ...zeroDomNested,
         canvasCount: own(zeroDomNested, 'canvasCount') ? zeroDomNested.canvasCount : probe.canvasCount,
-        visibleNonCanvas: own(zeroDomNested, 'visibleNonCanvas') ? zeroDomNested.visibleNonCanvas : probe.visibleNonCanvas,
+        visibleNonCanvas: own(zeroDomNested, 'visibleNonCanvas') ? zeroDomNested.visibleNonCanvas : (own(probe, 'visibleNonCanvas') ? probe.visibleNonCanvas : probe.visibleNonCanvasElements),
         queryLog: own(zeroDomNested, 'queryLog') ? zeroDomNested.queryLog : probe.queryLog,
       }
     : probe;
@@ -891,11 +1013,7 @@ export async function runBrowserGate(args = {}, maybeConfig) {
   const rawVisibleNonCanvas = zeroDomSource
     ? (own(zeroDomSource, 'visibleNonCanvas') ? zeroDomSource.visibleNonCanvas : zeroDomSource.visibleNonCanvasElements)
     : undefined;
-  let rawQueryLog;
-  if (zeroDomSource) {
-    if (own(zeroDomSource, 'queryLog') && zeroDomSource.queryLog !== undefined) rawQueryLog = zeroDomSource.queryLog;
-    else rawQueryLog = [];
-  }
+  const rawQueryLog = zeroDomSource && own(zeroDomSource, 'queryLog') ? zeroDomSource.queryLog : undefined;
 
   let zeroDomVerdict = { pass: false, failures: ['zero-DOM evidence unavailable: probe failed'] };
   if (probeSerializable && zeroDomSource) {
@@ -904,6 +1022,9 @@ export async function runBrowserGate(args = {}, maybeConfig) {
       visibleNonCanvas: rawVisibleNonCanvas,
       queryLog: rawQueryLog,
     });
+    if (rawQueryLog === undefined) {
+      zeroDomReasons.push('missing queryLog evidence (fail-closed)');
+    }
     if (!Number.isInteger(rawCanvasCount)) {
       zeroDomReasons.push(`canvasCount must be an integer (got ${describeValue(rawCanvasCount)})`);
     }
@@ -923,39 +1044,64 @@ export async function runBrowserGate(args = {}, maybeConfig) {
     }
 
     const probeCanvasObj = isPlainObjectLike(zeroDomSource.canvas) ? zeroDomSource.canvas : null;
-    const firstCanvasObj = Array.isArray(zeroDomSource.canvases) && isPlainObjectLike(zeroDomSource.canvases[0])
-      ? zeroDomSource.canvases[0]
+    const canvasesArr = Array.isArray(zeroDomSource.canvases) ? zeroDomSource.canvases : null;
+    const firstCanvasObj = canvasesArr && canvasesArr.length === 1 && isPlainObjectLike(canvasesArr[0])
+      ? canvasesArr[0]
       : null;
+    if (!probeCanvasObj) {
+      zeroDomReasons.push('canvas object evidence is required (missing or malformed probe.canvas)');
+    }
+    if (canvasesArr) {
+      if (canvasesArr.length !== rawCanvasCount) {
+        zeroDomReasons.push(`canvases list length ${canvasesArr.length} conflicts with canvasCount ${rawCanvasCount}`);
+      }
+    } else {
+      zeroDomReasons.push('canvases array evidence is required (missing probe.canvases)');
+    }
+
     const resolvedCanvasId = typeof zeroDomSource.canvasId === 'string'
       ? zeroDomSource.canvasId
       : (probeCanvasObj && typeof probeCanvasObj.id === 'string'
           ? probeCanvasObj.id
           : (firstCanvasObj && typeof firstCanvasObj.id === 'string' ? firstCanvasObj.id : null));
-    const strictCanvasId = config.requireCanvasId === true || (typeof zeroDomSource.canvasId === 'string' && config.requireCanvasId !== false);
+    const strictCanvasId = config.requireCanvasId === true || (typeof resolvedCanvasId === 'string' && resolvedCanvasId !== '' && config.requireCanvasId !== false);
     if (strictCanvasId && resolvedCanvasId !== canvasId) {
       zeroDomReasons.push(`screen canvas id must be ${JSON.stringify(canvasId)}, got ${describeValue(resolvedCanvasId)}`);
     }
-    const canvasVisFlags = [];
-    if (own(zeroDomSource, 'canvasVisible') && zeroDomSource.canvasVisible !== undefined) canvasVisFlags.push(zeroDomSource.canvasVisible);
+
+    const canvasVisFlags = [zeroDomSource.canvasVisible];
     if (probeCanvasObj && own(probeCanvasObj, 'visible')) canvasVisFlags.push(probeCanvasObj.visible);
     if (firstCanvasObj && own(firstCanvasObj, 'visible')) canvasVisFlags.push(firstCanvasObj.visible);
-    if (canvasVisFlags.some((v) => v !== true && v !== undefined)) {
-      zeroDomReasons.push(`screen canvas must be visible (canvasVisible=${canvasVisFlags.map(String).join(', ')})`);
+    if (!own(zeroDomSource, 'canvasVisible') || canvasVisFlags.some((v) => v !== true)) {
+      zeroDomReasons.push(`screen canvas must be visible with canvasVisible=true (got ${canvasVisFlags.map(String).join(', ')})`);
     }
-    if (rawCanvasCount === 1 && typeof zeroDomSource.visibleCanvasCount === 'number' && zeroDomSource.visibleCanvasCount !== 1) {
-      zeroDomReasons.push(`the single screen canvas must be visible (visibleCanvasCount=${zeroDomSource.visibleCanvasCount})`);
+    if (zeroDomSource.visibleCanvasCount !== 1) {
+      zeroDomReasons.push(`visibleCanvasCount must be 1 (got ${describeValue(zeroDomSource.visibleCanvasCount)})`);
     }
-    const sizes = [];
-    if (typeof zeroDomSource.canvasWidth === 'number') sizes.push(zeroDomSource.canvasWidth);
-    if (probeCanvasObj && typeof probeCanvasObj.width === 'number') sizes.push(probeCanvasObj.width);
-    if (sizes.length > 0 && sizes.some((w) => !Number.isFinite(w) || w <= 0)) {
-      zeroDomReasons.push(`screen canvas width must be a positive finite number, got ${sizes.join(', ')}`);
+
+    const isPosNum = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0;
+    if (!isPosNum(zeroDomSource.canvasWidth) || (probeCanvasObj && own(probeCanvasObj, 'width') && (!isPosNum(probeCanvasObj.width) || probeCanvasObj.width !== zeroDomSource.canvasWidth))) {
+      zeroDomReasons.push(`screen canvas backing canvasWidth must be present and a positive finite number (consistent with canvas.width), got ${describeValue(zeroDomSource.canvasWidth)}`);
     }
-    const heights = [];
-    if (typeof zeroDomSource.canvasHeight === 'number') heights.push(zeroDomSource.canvasHeight);
-    if (probeCanvasObj && typeof probeCanvasObj.height === 'number') heights.push(probeCanvasObj.height);
-    if (heights.length > 0 && heights.some((h) => !Number.isFinite(h) || h <= 0)) {
-      zeroDomReasons.push(`screen canvas height must be a positive finite number, got ${heights.join(', ')}`);
+    if (!isPosNum(zeroDomSource.canvasHeight) || (probeCanvasObj && own(probeCanvasObj, 'height') && (!isPosNum(probeCanvasObj.height) || probeCanvasObj.height !== zeroDomSource.canvasHeight))) {
+      zeroDomReasons.push(`screen canvas backing canvasHeight must be present and a positive finite number (consistent with canvas.height), got ${describeValue(zeroDomSource.canvasHeight)}`);
+    }
+    if (!isPosNum(zeroDomSource.canvasClientWidth) || (probeCanvasObj && own(probeCanvasObj, 'clientWidth') && (!isPosNum(probeCanvasObj.clientWidth) || probeCanvasObj.clientWidth !== zeroDomSource.canvasClientWidth))) {
+      zeroDomReasons.push(`screen canvas CSS layout canvasClientWidth must be present and > 0 (consistent with canvas.clientWidth), got ${describeValue(zeroDomSource.canvasClientWidth)}`);
+    }
+    if (!isPosNum(zeroDomSource.canvasClientHeight) || (probeCanvasObj && own(probeCanvasObj, 'clientHeight') && (!isPosNum(probeCanvasObj.clientHeight) || probeCanvasObj.clientHeight !== zeroDomSource.canvasClientHeight))) {
+      zeroDomReasons.push(`screen canvas CSS layout canvasClientHeight must be present and > 0 (consistent with canvas.clientHeight), got ${describeValue(zeroDomSource.canvasClientHeight)}`);
+    }
+
+    const hasRectEvidence = own(zeroDomSource, 'canvasRectWidth') || own(zeroDomSource, 'canvasRectHeight')
+      || (probeCanvasObj && (own(probeCanvasObj, 'rectWidth') || own(probeCanvasObj, 'rectHeight')));
+    if (hasRectEvidence) {
+      const rectWidths = [zeroDomSource.canvasRectWidth, probeCanvasObj && probeCanvasObj.rectWidth].filter((v) => v !== undefined);
+      const rectHeights = [zeroDomSource.canvasRectHeight, probeCanvasObj && probeCanvasObj.rectHeight].filter((v) => v !== undefined);
+      if (rectWidths.some((w) => typeof w !== 'number' || !Number.isFinite(w) || w <= 0)
+        || rectHeights.some((h) => typeof h !== 'number' || !Number.isFinite(h) || h <= 0)) {
+        zeroDomReasons.push(`screen canvas getBoundingClientRect size must be positive, got ${rectWidths.map(describeValue).join(',')} x ${rectHeights.map(describeValue).join(',')}`);
+      }
     }
   } else {
     zeroDomReasons.push('zero-DOM evidence failed serializability or shape check (fail-closed)');
@@ -1146,6 +1292,10 @@ export async function runBrowserGate(args = {}, maybeConfig) {
   const consoleReasons = [];
   const requireZeroConsoleErrorsExplicit = config.requireZeroConsoleErrors === true;
   const enforceZeroConsole = config.requireZeroConsoleErrors !== false;
+  const maxConsoleErrorsValid = Number.isInteger(config.maxConsoleErrors) && config.maxConsoleErrors >= 0;
+  if (!enforceZeroConsole && !maxConsoleErrorsValid) {
+    consoleReasons.push(`maxConsoleErrors must be a finite integer >= 0 when requireZeroConsoleErrors is false (got ${describeValue(config.maxConsoleErrors)})`);
+  }
   const consoleErrorCountFromDriver = consoleErrorsCounted;
   if (consoleChannelError) consoleReasons.push(consoleChannelError);
   if (pageErrorChannelFailure) consoleReasons.push(pageErrorChannelFailure);
@@ -1168,7 +1318,7 @@ export async function runBrowserGate(args = {}, maybeConfig) {
   }
   if (enforceZeroConsole && hasConsoleMeasurement) {
     if (totalConsoleErrors > 0) consoleReasons.push(`console error count must be 0, got ${totalConsoleErrors}`);
-  } else if (!enforceZeroConsole && hasConsoleMeasurement && typeof config.maxConsoleErrors === 'number' && Number.isFinite(config.maxConsoleErrors) && config.maxConsoleErrors >= 0) {
+  } else if (!enforceZeroConsole && hasConsoleMeasurement && maxConsoleErrorsValid) {
     if (totalConsoleErrors > config.maxConsoleErrors) {
       consoleReasons.push(`console error count ${totalConsoleErrors} exceeds maxConsoleErrors ${config.maxConsoleErrors}`);
     }
@@ -1224,7 +1374,7 @@ export async function runBrowserGate(args = {}, maybeConfig) {
     const zeroDomEvidenceRaw = {
       canvasCount: rawCanvasCount === undefined ? null : rawCanvasCount,
       visibleNonCanvas: rawVisibleNonCanvas === undefined ? null : rawVisibleNonCanvas,
-      queryLog: rawQueryLog === undefined ? [] : rawQueryLog,
+      queryLog: rawQueryLog === undefined ? null : rawQueryLog,
       visibleNonCanvasCount: probe.visibleNonCanvasCount === undefined ? null : probe.visibleNonCanvasCount,
       canvas: probe.canvas === undefined ? null : probe.canvas,
       canvases: Array.isArray(probe.canvases) ? probe.canvases : [],
@@ -1279,7 +1429,8 @@ function adaptConsoleReader(adapter) {
   if (typeof adapter.consoleErrors === 'function') {
     return async () => {
       const errs = await adapter.consoleErrors.call(adapter);
-      return Array.isArray(errs) ? errs.map((e) => ({ type: 'error', text: String(e && e.text ? e.text : e) })) : [];
+      if (!Array.isArray(errs)) return errs;
+      return errs.map((e) => ({ type: 'error', text: String(e && e.text ? e.text : e) }));
     };
   }
   return undefined;
