@@ -32,8 +32,9 @@ import { gzipSync } from 'node:zlib';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const GAMES_DIR = join(ROOT, 'games');
 const HUB_DIR = join(ROOT, 'hub');
-// typora 引擎：自带兼容层、Rust 布局内核与 WebGL2 渲染；产物写到 site/typora/。
-const TYPORA_DIR = join(ROOT, 'typora');
+// audit 适配引擎：own-rust 布局内核 + WebGL2 mountIR 渲染；wasm 已在 audit 仓提交，无需 Rust 构建。
+// 支持 AUDIT_ENGINE_DIR / AUDIT_ROOT 环境变量覆盖，便于测试和本地指定 audit 检出。
+const AUDIT_ENGINE_DIR = resolve(process.env.AUDIT_ENGINE_DIR || process.env.AUDIT_ROOT || join(ROOT, 'audit'));
 const SITE_DIR = join(ROOT, 'site');
 
 const argv = process.argv.slice(2);
@@ -51,8 +52,9 @@ const ID_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const STATUSES = new Set(['playable', 'wip', 'coming-soon']);
 const COVER_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.svg', '.avif']);
 // 32MB 是建站初期（c1d1101）的自设门禁，并非 GitHub Pages 硬限制；Sprint A 新增 metro-dash（3.19MB）
-// 与 clash-royale（5.10MB）两款 Typora 适配版后 site/ 达 34.55MB，上调到 64MB 放宽（仍作体积回归提醒）。
+// 与 clash-royale（5.10MB）两款适配版后 site/ 达 34.55MB，上调到 64MB 放宽（仍作体积回归提醒）。
 // audit-lab 渲染比对栏目新增 switch-lab 199 例三图（~6MB）与像素比对 PNG（~2MB）后，自设建站预算上调到 80 MiB（仍作体积回归提醒）。
+// 去掉 typora 适配版、只保留原版与 audit 适配版后总体积会大幅缩小。
 const MAX_SITE_BYTES = 80 * 1024 * 1024;
 
 // GitHub Pages 的 CDN 只对文本资源做 gzip；图片/字体/模型等二进制资源按原始字节计。
@@ -155,8 +157,10 @@ function loadManifest(dirName) {
     repo: raw.repo == null ? '' : requireString(raw.repo, `games/${dirName}: repo`, { max: 300 }),
     output: raw.output == null ? null : safeRelative(raw.output, `games/${dirName}: output`),
     build: raw.build,
-    // typora 适配版（Rust 内核 + WebGL2），由子仓库的 lowpoly.json 决定。
-    typora: raw.typora === true,
+    // audit 适配版（own-rust 布局内核 + WebGL2 mountIR），由子仓库的 lowpoly.json 决定。
+    // 优先读新字段 "audit": true，兼容旧清单里已有的 "typora": true 作为 opt-in；
+    // 总站不再生成 typora 适配版。
+    audit: raw.audit === true || raw.typora === true,
     gameDir,
   };
 
@@ -308,53 +312,47 @@ function copyHub() {
 }
 
 /**
- * 给勾选了 "typora": true 的游戏生成适配版，输出到 site/typora/<id>/。
+ * 给勾选了 "audit": true（或兼容旧 "typora": true）的游戏生成 audit 适配版，
+ * 输出到 site/audit/<id>/；只产原版与 audit 适配版（site/ 每轮 rmSync 重建，
+ * 不残留任何 typora 目录）。
  *
- * 编译器、兼容层、判定语料都在 typora 子仓库里；内核是预先编译好的 wasm
- * （typora/layout-kernel/dist/），CI 不需要 Rust 工具链。
+ * 适配构建器在 audit 引擎仓 tools/browser-adapter/build-game-adapter.mjs；
+ * 双 wasm 已在 audit 仓提交，CI 不需要 Rust 工具链。
  */
-function stageTyporaBuilds(games) {
-  const wanted = games.filter((game) => game.typora === true);
+function stageAuditBuilds(games) {
+  const wanted = games.filter((game) => game.audit === true);
   if (!wanted.length) return;
-  if (!existsSync(join(TYPORA_DIR, 'tools', 'build-game.mjs'))) {
-    warn('typora/ 子模块没有初始化：跳过 typora 适配版（git submodule update --init）');
-    return;
-  }
-  if (!existsSync(join(TYPORA_DIR, 'node_modules'))) {
-    warn('typora/ 依赖未安装：跳过 typora 适配版（cd typora && npm ci）');
-    return;
-  }
-  const wasm = join(TYPORA_DIR, 'layout-kernel', 'dist', 'layout_kernel.wasm');
-  if (!existsSync(wasm)) {
-    warn('typora 内核 wasm 缺失：跳过 typora 适配版（layout-kernel/dist/layout_kernel.wasm）');
+
+  const builderPath = join(AUDIT_ENGINE_DIR, 'tools', 'browser-adapter', 'build-game-adapter.mjs');
+  if (!existsSync(builderPath)) {
+    warn('audit/ 子模块未初始化或缺少适配构建器：跳过 audit 适配版（git submodule update --init audit）');
     return;
   }
 
-  // 页面运行时：typora 的 src + 自带兼容层（DOM shim / 级联 / 事件）。
-  cpSync(join(TYPORA_DIR, 'src'), join(SITE_DIR, 'typora', 'src'), { recursive: true });
-  cpSync(join(TYPORA_DIR, 'compat', 'src'), join(SITE_DIR, 'typora', 'compat', 'src'), { recursive: true });
-  // 运行时长度的解析表（请求侧要用它把 vh/vw 解成 px）。
-  cpSync(join(TYPORA_DIR, 'runtime'), join(SITE_DIR, 'typora', 'runtime'), { recursive: true });
-  copyFileSync(wasm, join(SITE_DIR, 'typora', 'layout_kernel.wasm'));
+  const missingWasm = [
+    join(AUDIT_ENGINE_DIR, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm'),
+    join(AUDIT_ENGINE_DIR, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm'),
+  ].filter((wasm) => !existsSync(wasm));
+  if (missingWasm.length) {
+    warn(`audit 内核 wasm 缺失：跳过 audit 适配版（${missingWasm.map((wasm) => relative(AUDIT_ENGINE_DIR, wasm)).join('、')}）`);
+    return;
+  }
 
+  const outAuditDir = join(SITE_DIR, 'audit');
   for (const game of wanted) {
-    log(`\n${cyan('▶')} typora 适配 · ${game.id}`);
-    const target = join(SITE_DIR, 'typora', game.id);
+    log(`\n${cyan('▶')} audit 适配 · ${game.id}`);
     const result = spawnSync(process.execPath, [
-      join(TYPORA_DIR, 'tools', 'build-game.mjs'),
-      game.id,
-      '--src', join(GAMES_DIR, game.id, 'site'),
-      '--out', target,
-      // 页面在 site/typora/<id>/，运行时与兼容层分别在 site/typora/src 与 site/typora/compat/src。
-      '--runtime-prefix', '../src',
-      '--compat-prefix', '../compat/src',
-      '--wasm', '../layout_kernel.wasm'
-    ], { cwd: TYPORA_DIR, stdio: 'inherit', env: process.env });
-    if (result.status !== 0) {
-      warn(`typora 适配构建失败：${game.id}（该游戏不显示 Typora 开关）`);
-      continue;
+      builderPath,
+      '--game', game.id,
+      '--games-root', GAMES_DIR,
+      '--engine-root', AUDIT_ENGINE_DIR,
+      '--out-root', outAuditDir,
+    ], { cwd: AUDIT_ENGINE_DIR, stdio: 'inherit', env: process.env });
+    if (result.status === 0 && existsSync(join(outAuditDir, game.id, 'index.html'))) {
+      game.auditUrl = `audit/${game.id}/index.html`;
+    } else {
+      warn(`audit 适配构建失败：${game.id}（该游戏不启用 Audit 开关）`);
     }
-    game.typoraUrl = `typora/${game.id}/index.html`;
   }
 }
 
@@ -440,7 +438,7 @@ function main() {
   }
 
   if (!checkOnly) {
-    stageTyporaBuilds(staged.map((entry) => entry.game));
+    stageAuditBuilds(staged.map((entry) => entry.game));
 
     const games = staged
       .map(({ game, bytes, gzipBytes, cover }) => ({
@@ -452,8 +450,8 @@ function main() {
         status: game.status,
         entry: game.entry,
         url: game.status === 'coming-soon' ? null : `games/${game.id}/${game.entry}`,
-        // typora 适配版地址；没有适配版时为 null，播放器据此禁用 Typora 开关。
-        typoraUrl: game.typoraUrl || null,
+        // Audit 适配版地址；没有适配版时为 null，播放器据此禁用 Audit 开关。
+        auditUrl: game.auditUrl || null,
         cover,
         accent: game.accent,
         featured: game.featured,

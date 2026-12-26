@@ -75,7 +75,8 @@ lowpoly-game/
 | `repo` | string | 可选，游戏仓库链接 |
 | `output` | string | 可选，构建产物目录，默认 `site`，必须位于游戏仓库内 |
 | `build` | object / false | 可选，覆盖默认构建命令；`false` 表示纯静态、无需构建 |
-| `typora` | boolean | 可选，生成适配版（`site/typora/<id>/`，自带兼容层 + Rust 内核 + WebGL2），写进 `typoraUrl`；总站工具栏的 **Typora** 按钮据此切换 |
+| `audit` | boolean | 可选，生成 audit 适配版（`site/audit/<id>/`，own-rust 布局内核 + WebGL2 mountIR），写进 `auditUrl`；总站工具栏的 **Audit** 按钮在 原版 / Audit 适配版 间切换并重新加载 iframe |
+| `typora` | boolean | 已废弃兼容别名：构建期作为 `audit` opt-in 兼容读取，不再生成 typora 适配版，不写 `typoraUrl`；新清单请用 `audit` |
 
 ### 构建字段
 
