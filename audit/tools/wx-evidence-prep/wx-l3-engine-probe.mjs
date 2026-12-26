@@ -11,11 +11,13 @@
 //   （长路径形态；--wechatide > WECHATIDE_CLI / WECHATIDE_PATH > 默认长路径），
 //   每步原始 stdout/stderr 原样落盘到 out 目录（<id>.out / <id>.err），再解析写
 //   summary.json。
-// - fail-closed：缺 wechatide CLI、工程目录不存在、登录过期/状态未知、命令非零退出、
-//   spawn 错误、JSON 解析失败、结果 success!==true、console error 行非空，均令
-//   ok=false 且以非零退出码结束；绝不把 skipped/失败输出伪造成探针成功信号。
-// - 仅写调用方指定的 out 目录；拒绝 out 落在 audit/reports 下（大小写不敏感），
-//   不写 reports JSON、不改任何跟踪文件、不触碰 project 目录。
+// - fail-closed：缺 wechatide CLI、工程目录不存在、登录过期/状态未知/版本失配、命令非零退出、
+//   spawn 错误、JSON 解析失败、结果 success!==true、console error 行非空、截图未落盘/为空/越界、
+//   负向探针信号（probe wasm unavailable/error/instantiate failed、probe loadFont
+//   unavailable/error/family=null、mount failed）出现，均令 ok=false 且以非零退出码结束；
+//   正向 flag 只认正向证据（instantiate ok + 非空 family），绝不把 skipped/失败/不可用输出伪造成成功信号。
+// - 仅写调用方指定的 out 目录；拒绝 out 落在 audit/reports 下（大小写不敏感）、拒绝 out 等于或
+//   位于 project 目录内；不写 reports JSON、不改任何跟踪文件、不触碰 project 目录。
 //
 // 用法见 formatUsage()。
 
@@ -96,6 +98,15 @@ function defaultIsDirectory(candidate) {
   }
 }
 
+function defaultFileSize(candidate) {
+  try {
+    const stat = fs.statSync(candidate);
+    return stat.isFile() ? stat.size : -1;
+  } catch {
+    return -1;
+  }
+}
+
 /** 大小写不敏感（Windows 路径守卫口径）判断 target 是否等于或位于 parent 内。 */
 export function isPathInsideOrEqual(target, parent) {
   if (typeof target !== 'string' || typeof parent !== 'string' || !target || !parent) return false;
@@ -104,13 +115,21 @@ export function isPathInsideOrEqual(target, parent) {
   if (targetLc === parentLc) return true;
   const rel = path.relative(parentLc, targetLc);
   if (rel === '') return true;
-  return !rel.startsWith('..') && !path.isAbsolute(rel);
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  return true;
 }
 
 /** 拒写 audit/reports：out 目录不得等于或位于 audit/reports 之下（含大小写变体）。 */
 export function assertOutDirNotReports(outDir) {
   if (isPathInsideOrEqual(outDir, REPORTS_DIR)) {
     throw new Error(`refuse-reports-write: --out 不得位于 audit/reports 下（${outDir}）`);
+  }
+}
+
+/** 拒写 project 目录：out 目录不得等于或位于 project 目录内（避免污染探针工程）。 */
+export function assertOutDirNotInsideProject(outDir, projectDir) {
+  if (isPathInsideOrEqual(outDir, projectDir)) {
+    throw new Error(`refuse-out-inside-project: --out 不得等于或位于 --project 内（out=${outDir} project=${projectDir}）`);
   }
 }
 
@@ -132,7 +151,7 @@ export function formatUsage() {
     '',
     '必填：',
     '  --project <dir>          已构建好的微信小游戏工程目录（必须为绝对路径）',
-    '  --out <dir>              原始输出与 summary.json 的输出目录（拒绝落在 audit/reports 下）',
+    '  --out <dir>              原始输出与 summary.json 的输出目录（拒绝落在 audit/reports 下；不得等于或位于 --project 内）',
     '',
     '选项：',
     '  --filter <pattern>       控制台关键行过滤（按字面量处理，可重复；默认 audit-wx-build、audit-wx-engine）',
@@ -151,7 +170,7 @@ export function formatUsage() {
     `默认 wechatide 长路径：${DEFAULT_WECHATIDE_CLI}`,
     '固定参数：-c dsh（client 名固定；不提供覆盖开关）。',
     `证据层级：${EVIDENCE_TAG}（${LAYER_TAG}）；模拟器数字不作性能门，不声称真机结论。`,
-    '退出码：0=采集完成且 console error 为空；1=命令失败/结果异常/console error（fail-closed）；2=参数或环境错误。',
+    '退出码：0=采集完成、console error 为空且无负向探针信号；1=命令失败/结果异常/console error/负向探针信号/截图落盘失败（fail-closed）；2=参数或环境错误。',
   ].join('\n');
 }
 
@@ -253,12 +272,14 @@ export function parseProbeArgs(argv) {
   if (!raw.out) throw new Error('缺少必填参数 --out <输出目录>');
   if (CONTROL_CHARS_RE.test(raw.out)) throw new Error('--out 含非法字符');
   const outDir = path.resolve(raw.out);
+  const projectDir = path.resolve(raw.project);
   assertOutDirNotReports(outDir);
+  assertOutDirNotInsideProject(outDir, projectDir);
   const filters = raw.filters.length > 0 ? raw.filters : [...DEFAULT_FILTERS];
 
   return {
     help: false,
-    projectDir: path.resolve(raw.project),
+    projectDir,
     outDir,
     filters,
     errorPattern: raw.errorPattern,
@@ -399,7 +420,7 @@ export function buildErrorCommand(errorPattern) {
   return `grep -iE ${quoteShellSingle(pattern)}`;
 }
 
-/** 由解析后的 console 行推导关键行、覆盖 flag 与探针证据；skipped/失败行不算成功信号。 */
+/** 由解析后的 console 行推导关键行、覆盖 flag 与探针证据；正向 flag 只认正向证据，skipped/负向行不算成功信号。 */
 export function deriveProbeSignals(lines, errorLines = []) {
   const list = (Array.isArray(lines) ? lines : []).filter((entry) => entry && typeof entry.message === 'string');
   const messages = list.map((entry) => entry.message);
@@ -409,6 +430,7 @@ export function deriveProbeSignals(lines, errorLines = []) {
   const loadFontFamilies = [];
   const mountLines = [];
   let bootPrewarmMs = null;
+  const negativeWordRe = /\b(?:fail|failed|failure|error|unavailable|skipped)\b/i;
 
   for (const entry of list) {
     const message = entry.message;
@@ -424,25 +446,50 @@ export function deriveProbeSignals(lines, errorLines = []) {
         exports: exportNames,
       });
     }
-    const font = /probe loadFont family=(.+)$/i.exec(message);
-    if (font) loadFontFamilies.push(font[1].trim());
-    if (bootPrewarmMs === null) {
+    const font = /probe loadFont family=(.*)$/i.exec(message);
+    if (font) {
+      const family = font[1].trim();
+      if (family && !/^null$/i.test(family)) loadFontFamilies.push(family);
+    }
+    if (bootPrewarmMs === null && !negativeWordRe.test(message)) {
       const prewarm = /bootPrewarmMs\s*=\s*([0-9]+(?:\.[0-9]+)?)/i.exec(message);
       if (prewarm) bootPrewarmMs = Number(prewarm[1]);
     }
-    if (/\[audit-wx-engine\]/.test(message) && /\bmount\b/i.test(message)) mountLines.push(entry);
+    if (/\[audit-wx-engine\]/.test(message) && /\bmount\s+game=\S+/i.test(message) && !/\bmount failed\b/i.test(message)) {
+      mountLines.push(entry);
+    }
   }
 
-  const hasProbeWasm = messages.some((message) => /probe wasm(?!\s+(?:skipped|invalid|failed))\b/i.test(message));
+  const hasWasmInstantiate = wasmInstantiations.length > 0 || messages.some((message) => /probe wasm instantiate ok\b/i.test(message));
+  const hasProbeWasm = messages.some((message) => /probe wasm instantiate ok:\s*\S+\s+exports=/i.test(message));
   const hasWasmSkipped = messages.some((message) => /probe wasm skipped\b/i.test(message));
-  const hasWasmInstantiate = wasmInstantiations.length > 0 || messages.some((message) => /wasm instantiate ok\b/i.test(message));
-  const hasProbeLoadFont = messages.some((message) => /probe loadFont(?!\s+(?:skipped|invalid|failed))\b/i.test(message));
+  const hasWasmInvalid = messages.some((message) => /probe wasm invalid\b/i.test(message));
+  const hasWasmUnavailable = messages.some((message) => /probe wasm unavailable\b/i.test(message));
+  const hasWasmError = messages.some((message) => /probe wasm error\b/i.test(message));
+  const hasWasmInstantiateFailed = messages.some((message) => /probe wasm instantiate failed\b/i.test(message));
+  const hasProbeLoadFont = loadFontFamilies.length > 0;
   const hasLoadFontSkipped = messages.some((message) => /probe loadFont skipped\b/i.test(message));
+  const hasLoadFontInvalid = messages.some((message) => /probe loadFont invalid\b/i.test(message));
+  const hasLoadFontUnavailable = messages.some((message) => /probe loadFont unavailable\b/i.test(message));
+  const hasLoadFontError = messages.some((message) => /probe loadFont error\b/i.test(message));
+  const hasLoadFontNull = messages.some((message) => /probe loadFont family=null\b/i.test(message));
   const hasBootPrewarm = messages.some((message) => (
     /boot prewarm ok\b/i.test(message)
-    || (/bootPrewarmMs\s*=\s*[0-9]/i.test(message) && !/\b(?:fail|failed|error)\b/i.test(message))
+    || (/bootPrewarmMs\s*=\s*[0-9]/i.test(message) && !negativeWordRe.test(message))
   ));
   const hasMountLine = mountLines.length > 0;
+  const hasMountFailed = messages.some((message) => /\[audit-wx-engine\]\s*mount failed\b/i.test(message));
+  const negativeSignals = [
+    ['hasWasmUnavailable', hasWasmUnavailable],
+    ['hasWasmInstantiateFailed', hasWasmInstantiateFailed],
+    ['hasWasmError', hasWasmError],
+    ['hasWasmInvalid', hasWasmInvalid],
+    ['hasLoadFontUnavailable', hasLoadFontUnavailable],
+    ['hasLoadFontError', hasLoadFontError],
+    ['hasLoadFontNull', hasLoadFontNull],
+    ['hasLoadFontInvalid', hasLoadFontInvalid],
+    ['hasMountFailed', hasMountFailed],
+  ].filter(([, value]) => value).map(([name]) => name);
 
   return {
     keyLines: { auditWxBuild, auditWxEngine },
@@ -454,8 +501,18 @@ export function deriveProbeSignals(lines, errorLines = []) {
       hasProbeLoadFont,
       hasLoadFontSkipped,
       hasWasmSkipped,
+      hasWasmInvalid,
+      hasLoadFontInvalid,
+      hasWasmUnavailable,
+      hasWasmInstantiateFailed,
+      hasWasmError,
+      hasLoadFontUnavailable,
+      hasLoadFontError,
+      hasLoadFontNull,
       hasBootPrewarm,
       hasMountLine,
+      hasMountFailed,
+      hasNegativeProbeSignal: negativeSignals.length > 0,
       hasConsoleError: (Array.isArray(errorLines) ? errorLines : []).length > 0,
     },
     probeEvidence: {
@@ -463,6 +520,7 @@ export function deriveProbeSignals(lines, errorLines = []) {
       loadFontFamilies,
       bootPrewarmMs,
       mountLines,
+      negativeSignals,
     },
   };
 }
@@ -603,6 +661,12 @@ export function validateStepResult(step, runResult, parsed) {
     if (result.loginExpired === true) return 'wechatide-login-expired';
     if (result.loginExpired !== false) return 'status-login-state-unknown';
     if (result.success === false) return 'wechatide-result-unsuccessful';
+    if (typeof result.versionRelation !== 'string' || result.versionRelation.length === 0) {
+      return 'wechatide-version-relation-missing';
+    }
+    if (result.versionRelation !== 'equal') {
+      return `wechatide-version-relation-not-equal: ${result.versionRelation}`;
+    }
     return null;
   }
   if (step.tool === 'project_list') {
@@ -664,6 +728,7 @@ export async function runWxL3EngineProbe(options = {}) {
     runner = createDefaultRunner({ timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS }),
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     fileExists = defaultFileExists,
+    fileSize = defaultFileSize,
     isDirectory = defaultIsDirectory,
     now = () => new Date().toISOString(),
     env = process.env,
@@ -676,6 +741,7 @@ export async function runWxL3EngineProbe(options = {}) {
   const projectDir = path.resolve(options.projectDir);
   const outDir = path.resolve(options.outDir);
   assertOutDirNotReports(outDir);
+  assertOutDirNotInsideProject(outDir, projectDir);
 
   const filters = Array.isArray(options.filters) && options.filters.length > 0 ? options.filters.slice() : [...DEFAULT_FILTERS];
   for (const filter of filters) {
@@ -722,6 +788,10 @@ export async function runWxL3EngineProbe(options = {}) {
     loginExpiredAfter: null,
     loginSuccessBefore: null,
     loginSuccessAfter: null,
+    skillVersionReported: null,
+    versionRelation: null,
+    skillVersionAfter: null,
+    versionRelationAfter: null,
     winId: null,
     openType: null,
     refreshSuccess: null,
@@ -735,6 +805,9 @@ export async function runWxL3EngineProbe(options = {}) {
     path: null,
     imageWidth: null,
     imageHeight: null,
+    pathInsideOutDir: null,
+    fileExists: null,
+    fileBytes: null,
   };
 
   const buildSummary = (preflightOk) => {
@@ -748,11 +821,15 @@ export async function runWxL3EngineProbe(options = {}) {
     const levelErrorLines = unionLines.filter((line) => line.level === 'error' || /^\[error\]/i.test(line.raw || ''));
     const errorLines = mergeLineLists(consoleLines.error, levelErrorLines);
     const signals = deriveProbeSignals(unionLines, errorLines);
+    const negativeSignals = signals.probeEvidence.negativeSignals;
     const wechatLibLine = unionLines.find((line) => /^Wechat Lib:/i.test(line.message));
     const wechatLib = wechatLibLine ? wechatLibLine.message.replace(/^Wechat Lib:\s*/i, '').trim() : null;
     const finalFailures = failures.slice();
     if (errorLines.length > 0 && !finalFailures.some((item) => item.startsWith('console-error-lines:'))) {
       finalFailures.push(`console-error-lines: ${errorLines.length}`);
+    }
+    if (negativeSignals.length > 0 && !finalFailures.some((item) => item.startsWith('probe-negative-signals:'))) {
+      finalFailures.push(`probe-negative-signals: ${negativeSignals.join(', ')}`);
     }
     const executionOk = preflightOk && aborted.reason === null && steps.length > 0 && steps.every((step) => step.ok) && finalFailures.length === 0;
     const ok = executionOk && errorLines.length === 0;
@@ -858,23 +935,9 @@ export async function runWxL3EngineProbe(options = {}) {
       writeTextFile(path.join(outDir, errFile), runResult.stderr);
 
       const parsed = parseWechatideJson(runResult.stdout);
-      const failure = validateStepResult(step, runResult, parsed);
-      const stepSummary = {
-        id: step.id,
-        tool: step.tool,
-        args: step.args,
-        exitCode: runResult.exitCode,
-        ok: failure === null,
-        outFile,
-        errFile,
-        stdoutBytes: Buffer.byteLength(runResult.stdout, 'utf8'),
-        stderrBytes: Buffer.byteLength(runResult.stderr, 'utf8'),
-        failure,
-      };
-      steps.push(stepSummary);
-
       const envelope = parsed.parseOk && parsed.value && typeof parsed.value === 'object' ? parsed.value : null;
       const result = envelope ? envelope.result : undefined;
+      let failure = validateStepResult(step, runResult, parsed);
 
       if (step.consoleKey && typeof result === 'string') {
         const parsedLines = parseConsoleLines(result);
@@ -890,6 +953,8 @@ export async function runWxL3EngineProbe(options = {}) {
         const info = extractStatusEnvelope(result);
         lifecycle.loginExpiredBefore = info.loginExpired;
         lifecycle.loginSuccessBefore = info.success;
+        lifecycle.skillVersionReported = info.skillVersion;
+        lifecycle.versionRelation = info.versionRelation;
       } else if (step.id === '02-projects-before') {
         lifecycle.projectsBeforeCount = extractProjectCount(result);
       } else if (step.id === '03-open') {
@@ -908,6 +973,19 @@ export async function runWxL3EngineProbe(options = {}) {
           screenshot.path = typeof info.path === 'string' ? info.path : null;
           screenshot.imageWidth = typeof info.imageWidth === 'number' ? info.imageWidth : null;
           screenshot.imageHeight = typeof info.imageHeight === 'number' ? info.imageHeight : null;
+          screenshot.pathInsideOutDir = screenshot.path ? isPathInsideOrEqual(screenshot.path, outDir) : null;
+        }
+        if (failure === null) {
+          if (screenshot.path && screenshot.pathInsideOutDir === false) {
+            failure = 'screenshot-path-outside-out-dir';
+          } else {
+            const bytes = fileSize(screenshotPath);
+            const exists = Boolean(fileExists(screenshotPath)) && bytes >= 0;
+            screenshot.fileExists = exists;
+            screenshot.fileBytes = bytes >= 0 ? bytes : null;
+            if (!exists) failure = 'screenshot-file-missing';
+            else if (bytes <= 0) failure = 'screenshot-file-empty';
+          }
         }
       } else if (step.id === '11-close') {
         const info = extractSuccessObject(result);
@@ -918,7 +996,23 @@ export async function runWxL3EngineProbe(options = {}) {
         const info = extractStatusEnvelope(result);
         lifecycle.loginExpiredAfter = info.loginExpired;
         lifecycle.loginSuccessAfter = info.success;
+        lifecycle.skillVersionAfter = info.skillVersion;
+        lifecycle.versionRelationAfter = info.versionRelation;
       }
+
+      const stepSummary = {
+        id: step.id,
+        tool: step.tool,
+        args: step.args,
+        exitCode: runResult.exitCode,
+        ok: failure === null,
+        outFile,
+        errFile,
+        stdoutBytes: Buffer.byteLength(runResult.stdout, 'utf8'),
+        stderrBytes: Buffer.byteLength(runResult.stderr, 'utf8'),
+        failure,
+      };
+      steps.push(stepSummary);
 
       if (failure !== null) {
         failures.push(`step-failed: ${step.id}: ${failure}`);

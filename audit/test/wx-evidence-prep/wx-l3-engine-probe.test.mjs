@@ -131,6 +131,9 @@ function makeFakeRunner(overrides = {}) {
       case 'simulator_screenshot': {
         const pathIndex = call.args.indexOf('--path');
         const requested = pathIndex >= 0 ? call.args[pathIndex + 1] : '';
+        if (requested && fs.existsSync(path.dirname(requested))) {
+          fs.writeFileSync(requested, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+        }
         return {
           exitCode: 0,
           stdout: jsonEnvelope('simulator_screenshot', {
@@ -244,11 +247,43 @@ test('parseProbeArgs：必填/默认值/重复 filter/绝对 project/文件名�
     () => parseProbeArgs(['--project', projectDir, '--out', path.join(AUDIT_ROOT, 'RePoRtS', 'x')]),
     /refuse-reports-write/,
   );
+  // reports/..hidden：path.relative 返回 "..hidden"（以 .. 开头但不在 reports 内），必须仍判为位于 reports 下
+  assert.throws(
+    () => parseProbeArgs(['--project', projectDir, '--out', path.join(AUDIT_ROOT, 'reports', '..hidden')]),
+    /refuse-reports-write/,
+  );
+  assert.throws(
+    () => parseProbeArgs(['--project', projectDir, '--out', path.join(AUDIT_ROOT, 'reports', '..deep', 'x')]),
+    /refuse-reports-write/,
+  );
+  assert.equal(isPathInsideOrEqual(path.join(AUDIT_ROOT, 'reports', '..hidden'), path.join(AUDIT_ROOT, 'reports')), true);
+  assert.equal(isPathInsideOrEqual(path.join(AUDIT_ROOT, 'reports', '..'), path.join(AUDIT_ROOT, 'reports')), false);
+  assert.equal(isPathInsideOrEqual(path.join(AUDIT_ROOT, 'reports', '..', 'reports'), path.join(AUDIT_ROOT, 'reports')), true);
+
+  // out 不得等于或位于 project 内
+  assert.throws(
+    () => parseProbeArgs(['--project', projectDir, '--out', projectDir]),
+    /refuse-out-inside-project/,
+  );
+  assert.throws(
+    () => parseProbeArgs(['--project', projectDir, '--out', path.join(projectDir, 'out')]),
+    /refuse-out-inside-project/,
+  );
+  assert.throws(
+    () => parseProbeArgs(['--project', projectDir, '--out', path.join(projectDir, '..hidden')]),
+    /refuse-out-inside-project/,
+  );
+  assert.throws(
+    () => parseProbeArgs(['--project', projectDir, '--out', path.join(projectDir, 'PROJECT-OUT')]),
+    /refuse-out-inside-project/,
+  );
 
   assert.equal(isPathInsideOrEqual(path.join(AUDIT_ROOT, 'reports'), path.join(AUDIT_ROOT, 'REPORTS')), true);
   assert.equal(isPathInsideOrEqual(path.join(AUDIT_ROOT, 'reports', 'x', 'y'), path.join(AUDIT_ROOT, 'reports')), true);
   assert.equal(isPathInsideOrEqual(path.join(AUDIT_ROOT, 'reporting', 'x'), path.join(AUDIT_ROOT, 'reports')), false);
   assert.equal(isPathInsideOrEqual(outDir, REPORTS_DIR), false);
+  assert.equal(isPathInsideOrEqual(projectDir, projectDir), true);
+  assert.equal(isPathInsideOrEqual(outDir, projectDir), false);
 });
 
 test('resolveWechatideCli：显式 > WECHATIDE_CLI > WECHATIDE_PATH > 默认长路径', () => {
@@ -448,18 +483,88 @@ test('deriveProbeSignals：关键行/实例化/loadFont/boot prewarm 解析，sk
 
   const empty = deriveProbeSignals([], []);
   assert.equal(Object.values(empty.flags).every((value) => value === false), true);
+  assert.deepEqual(empty.probeEvidence.negativeSignals, []);
   assert.equal(deriveProbeSignals(lines, [{ message: 'err' }]).flags.hasConsoleError, true);
+});
+
+test('deriveProbeSignals：build-wx.mjs/M431 真实负向措辞不算正向证据，负向 flag 与 negativeSignals 显式记录', () => {
+  const negative = deriveProbeSignals(parseConsoleLines([
+    '3:["[log]","[audit-wx-build] probe wasm unavailable: no instantiate host"]',
+    '4:["[log]","[audit-wx-build] probe wasm instantiate failed: audit_font_shaper.wasm CompileError: boom"]',
+    '5:["[log]","[audit-wx-build] probe wasm error: TypeError: instantiate boom"]',
+    '6:["[log]","[audit-wx-build] probe loadFont unavailable"]',
+    '7:["[log]","[audit-wx-build] probe loadFont family=null"]',
+    '8:["[log]","[audit-wx-build] probe loadFont error: loadFont is not a function"]',
+    '9:["[log]","[audit-wx-engine] mount failed game=null code=MOUNT_FAILED stage=kernelMount message=\\"boom\\""]',
+  ].join('\n')), []);
+
+  assert.equal(negative.flags.hasProbeWasm, false);
+  assert.equal(negative.flags.hasWasmInstantiate, false);
+  assert.equal(negative.flags.hasProbeLoadFont, false);
+  assert.equal(negative.flags.hasBootPrewarm, false);
+  assert.equal(negative.flags.hasMountLine, false);
+  assert.equal(negative.flags.hasWasmUnavailable, true);
+  assert.equal(negative.flags.hasWasmInstantiateFailed, true);
+  assert.equal(negative.flags.hasWasmError, true);
+  assert.equal(negative.flags.hasLoadFontUnavailable, true);
+  assert.equal(negative.flags.hasLoadFontNull, true);
+  assert.equal(negative.flags.hasLoadFontError, true);
+  assert.equal(negative.flags.hasMountFailed, true);
+  assert.equal(negative.flags.hasNegativeProbeSignal, true);
+  assert.deepEqual(negative.probeEvidence.wasmInstantiations, []);
+  assert.deepEqual(negative.probeEvidence.loadFontFamilies, []);
+  assert.deepEqual(negative.probeEvidence.mountLines, []);
+  assert.equal(negative.probeEvidence.bootPrewarmMs, null);
+  assert.deepEqual(negative.probeEvidence.negativeSignals, [
+    'hasWasmUnavailable',
+    'hasWasmInstantiateFailed',
+    'hasWasmError',
+    'hasLoadFontUnavailable',
+    'hasLoadFontError',
+    'hasLoadFontNull',
+    'hasMountFailed',
+  ]);
+  // 关键行仍被收集供人工阅读，但不构成正向探针证据。
+  assert.equal(negative.keyLines.auditWxBuild.length, 6);
+  assert.equal(negative.keyLines.auditWxEngine.length, 1);
+
+  // 单条错配：family=null 绝不进入 loadFontFamilies / hasProbeLoadFont。
+  const nullOnly = deriveProbeSignals(parseConsoleLines('7:["[log]","[audit-wx-build] probe loadFont family=null"]'), []);
+  assert.equal(nullOnly.flags.hasProbeLoadFont, false);
+  assert.equal(nullOnly.flags.hasLoadFontNull, true);
+  assert.deepEqual(nullOnly.probeEvidence.loadFontFamilies, []);
+
+  // mount failed 不计入 mountLines，成功形状 mount game=... 才计入。
+  const mountMixed = deriveProbeSignals(parseConsoleLines([
+    '9:["[log]","[audit-wx-engine] mount failed game=boxhead code=MOUNT_FAILED stage=kernelMount message=\\"boom\\""]',
+    '10:["[log]","[audit-wx-engine] mount game=boxhead syncMs=4.2"]',
+  ].join('\n')), []);
+  assert.equal(mountMixed.flags.hasMountFailed, true);
+  assert.equal(mountMixed.flags.hasMountLine, true);
+  assert.equal(mountMixed.probeEvidence.mountLines.length, 1);
+  assert.equal(mountMixed.probeEvidence.mountLines[0].message, '[audit-wx-engine] mount game=boxhead syncMs=4.2');
+
+  const mountFailedOnly = deriveProbeSignals(parseConsoleLines(
+    '9:["[log]","[audit-wx-engine] mount failed game=null code=MOUNT_FAILED stage=null message=\\"boom\\""]',
+  ), []);
+  assert.equal(mountFailedOnly.flags.hasMountFailed, true);
+  assert.equal(mountFailedOnly.flags.hasMountLine, false);
+  assert.deepEqual(mountFailedOnly.probeEvidence.mountLines, []);
 });
 
 test('validateStepResult：逐工具 fail-closed 条件', () => {
   const okParsed = (result) => ({ parseOk: true, value: { ok: true, tool: 'x', result }, error: null });
   const statusStep = { tool: 'check_wechatide_status' };
-  assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, okParsed({ success: true, loginExpired: false })), null);
-  assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, okParsed({ success: true, loginExpired: true })), 'wechatide-login-expired');
-  assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, okParsed({ success: true })), 'status-login-state-unknown');
-  assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, okParsed({ success: false, loginExpired: false })), 'wechatide-result-unsuccessful');
+  assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, okParsed({ success: true, loginExpired: false, versionRelation: 'equal' })), null);
+  assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, okParsed({ success: true, loginExpired: true, versionRelation: 'equal' })), 'wechatide-login-expired');
+  assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, okParsed({ success: true, versionRelation: 'equal' })), 'status-login-state-unknown');
+  assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, okParsed({ success: false, loginExpired: false, versionRelation: 'equal' })), 'wechatide-result-unsuccessful');
+  assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, okParsed({ success: true, loginExpired: false })), 'wechatide-version-relation-missing');
+  assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, okParsed({ success: true, loginExpired: false, versionRelation: '' })), 'wechatide-version-relation-missing');
+  assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, okParsed({ success: true, loginExpired: false, versionRelation: 'newer' })), 'wechatide-version-relation-not-equal: newer');
+  assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, okParsed({ success: true, loginExpired: false, versionRelation: 'older' })), 'wechatide-version-relation-not-equal: older');
   assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, okParsed('not-an-object')), 'status-result-not-object');
-  assert.equal(validateStepResult(statusStep, { exitCode: 1, error: null }, okParsed({ success: true, loginExpired: false })), 'exit-code-1');
+  assert.equal(validateStepResult(statusStep, { exitCode: 1, error: null }, okParsed({ success: true, loginExpired: false, versionRelation: 'equal' })), 'exit-code-1');
   assert.equal(validateStepResult(statusStep, { exitCode: null, error: 'spawn EINVAL' }, { parseOk: false, error: 'empty-output' }), 'runner-error: spawn EINVAL');
   assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, { parseOk: false, error: 'empty-output' }), 'json-parse-failed: empty-output');
   assert.equal(validateStepResult(statusStep, { exitCode: 0, error: null }, { parseOk: true, value: { ok: false, result: {} }, error: null }), 'envelope-ok-false');
@@ -522,11 +627,12 @@ test('runWxL3EngineProbe：fake runner 成功路径固定顺序、原始输出�
   assert.equal(statusRaw, jsonEnvelope('check_wechatide_status', { ...STATUS_OK_RESULT }));
   assert.equal(fs.readFileSync(path.join(outDir, '01-status.err'), 'utf8'), '');
   const files = fs.readdirSync(outDir).sort();
-  assert.equal(files.length, STEP_IDS.length * 2 + 1);
+  assert.equal(files.length, STEP_IDS.length * 2 + 2);
   for (const id of STEP_IDS) {
     assert.ok(files.includes(`${id}.out`), `缺少 ${id}.out`);
     assert.ok(files.includes(`${id}.err`), `缺少 ${id}.err`);
   }
+  assert.ok(files.includes('simulator.png'));
   assert.ok(files.includes('summary.json'));
   assert.deepEqual(fs.readdirSync(projectDir), []);
 
@@ -566,7 +672,16 @@ test('runWxL3EngineProbe：fake runner 成功路径固定顺序、原始输出�
   assert.equal(summary.flags.hasMountLine, true);
   assert.equal(summary.flags.hasLoadFontSkipped, false);
   assert.equal(summary.flags.hasWasmSkipped, false);
+  assert.equal(summary.flags.hasWasmUnavailable, false);
+  assert.equal(summary.flags.hasWasmError, false);
+  assert.equal(summary.flags.hasWasmInstantiateFailed, false);
+  assert.equal(summary.flags.hasLoadFontUnavailable, false);
+  assert.equal(summary.flags.hasLoadFontError, false);
+  assert.equal(summary.flags.hasLoadFontNull, false);
+  assert.equal(summary.flags.hasMountFailed, false);
+  assert.equal(summary.flags.hasNegativeProbeSignal, false);
   assert.equal(summary.flags.hasConsoleError, false);
+  assert.deepEqual(summary.probeEvidence.negativeSignals, []);
   assert.equal(summary.probeEvidence.wasmInstantiations[0].file, 'audit_font_shaper.wasm');
   assert.equal(summary.probeEvidence.wasmInstantiations[0].exportCount, 17);
   assert.equal(summary.probeEvidence.bootPrewarmMs, 12.5);
@@ -576,8 +691,15 @@ test('runWxL3EngineProbe：fake runner 成功路径固定顺序、原始输出�
   assert.equal(summary.screenshot.imageHeight, 769);
   assert.equal(summary.screenshot.requestedPath, path.join(outDir, 'simulator.png'));
   assert.equal(summary.screenshot.path, path.join(outDir, 'simulator.png'));
+  assert.equal(summary.screenshot.pathInsideOutDir, true);
+  assert.equal(summary.screenshot.fileExists, true);
+  assert.equal(summary.screenshot.fileBytes, 8);
   assert.equal(summary.lifecycle.loginExpiredBefore, false);
   assert.equal(summary.lifecycle.loginExpiredAfter, false);
+  assert.equal(summary.lifecycle.skillVersionReported, '0.4.2');
+  assert.equal(summary.lifecycle.versionRelation, 'equal');
+  assert.equal(summary.lifecycle.skillVersionAfter, '0.4.2');
+  assert.equal(summary.lifecycle.versionRelationAfter, 'equal');
   assert.equal(summary.lifecycle.winId, 's0');
   assert.equal(summary.lifecycle.openType, 'newopen');
   assert.equal(summary.lifecycle.refreshSuccess, true);
@@ -764,6 +886,93 @@ test('runWxL3EngineProbe：console error 行解析并 fail-closed；console-all 
   }
 });
 
+test('runWxL3EngineProbe：build-wx.mjs/M431 真实负向探针日志不伪造 ok/正向 flag，且 fail-closed', async (t) => {
+  const { root, projectDir, outDir } = setupFixture(t);
+  const cliPath = makeFakeCli(t, root);
+  const base = makeFakeRunner();
+  const negativeMessages = [
+    '[audit-wx-build] probe wasm unavailable: no instantiate host',
+    '[audit-wx-build] probe wasm instantiate failed: audit_font_shaper.wasm CompileError: boom',
+    '[audit-wx-build] probe wasm error: TypeError: instantiate boom',
+    '[audit-wx-build] probe loadFont unavailable',
+    '[audit-wx-build] probe loadFont family=null',
+    '[audit-wx-build] probe loadFont error: loadFont is not a function',
+    '[audit-wx-engine] mount failed game=null code=MOUNT_FAILED stage=kernelMount message="boom"',
+  ];
+  const negativeLines = negativeMessages.map((message, index) => `${index + 3}:${JSON.stringify(['[log]', message])}`);
+  const runner = async (call) => {
+    if (call.id === '05-console-all' || call.id === '06-console-audit') {
+      return { exitCode: 0, stdout: jsonEnvelope('get_simulator_console', consolePayload(negativeLines)), stderr: '' };
+    }
+    if (call.id === '07-console-error') {
+      return { exitCode: 0, stdout: jsonEnvelope('get_simulator_console', ''), stderr: '' };
+    }
+    if (call.id === '08-console-wasm') {
+      return { exitCode: 0, stdout: jsonEnvelope('get_simulator_console', negativeLines.slice(0, 3).join('\n')), stderr: '' };
+    }
+    if (call.id === '09-console-loadfont') {
+      return { exitCode: 0, stdout: jsonEnvelope('get_simulator_console', negativeLines.slice(3, 6).join('\n')), stderr: '' };
+    }
+    return base.runner(call);
+  };
+  const result = await runWxL3EngineProbe({
+    projectDir,
+    outDir,
+    wechatideCli: cliPath,
+    runner,
+    openWaitMs: 0,
+    refreshWaitMs: 0,
+    closeWaitMs: 0,
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.exitCode, EXIT_FAIL_CLOSED);
+  assert.equal(result.status, 'fail-closed');
+  assert.equal(result.summary.steps.length, STEP_IDS.length);
+  assert.equal(result.summary.steps.every((step) => step.ok === true && step.exitCode === 0), true);
+  assert.equal(result.summary.errorLines.length, 0);
+  assert.equal(result.summary.console.error.lines.length, 0);
+
+  const { flags, probeEvidence } = result.summary;
+  assert.equal(flags.hasProbeWasm, false);
+  assert.equal(flags.hasWasmInstantiate, false);
+  assert.equal(flags.hasProbeLoadFont, false);
+  assert.equal(flags.hasBootPrewarm, false);
+  assert.equal(flags.hasMountLine, false);
+  assert.equal(flags.hasWasmUnavailable, true);
+  assert.equal(flags.hasWasmInstantiateFailed, true);
+  assert.equal(flags.hasWasmError, true);
+  assert.equal(flags.hasLoadFontUnavailable, true);
+  assert.equal(flags.hasLoadFontNull, true);
+  assert.equal(flags.hasLoadFontError, true);
+  assert.equal(flags.hasMountFailed, true);
+  assert.equal(flags.hasNegativeProbeSignal, true);
+  assert.equal(flags.hasConsoleError, false);
+  assert.deepEqual(probeEvidence.wasmInstantiations, []);
+  assert.deepEqual(probeEvidence.loadFontFamilies, []);
+  assert.deepEqual(probeEvidence.mountLines, []);
+  assert.equal(probeEvidence.bootPrewarmMs, null);
+  assert.deepEqual(probeEvidence.negativeSignals, [
+    'hasWasmUnavailable',
+    'hasWasmInstantiateFailed',
+    'hasWasmError',
+    'hasLoadFontUnavailable',
+    'hasLoadFontError',
+    'hasLoadFontNull',
+    'hasMountFailed',
+  ]);
+  assert.equal(
+    result.summary.failures.includes(
+      'probe-negative-signals: hasWasmUnavailable, hasWasmInstantiateFailed, hasWasmError, hasLoadFontUnavailable, hasLoadFontError, hasLoadFontNull, hasMountFailed',
+    ),
+    true,
+  );
+  assert.equal(result.summary.evidenceTag, EVIDENCE_TAG);
+  assert.equal(result.summary.realDeviceVerified, false);
+  assert.equal(result.summary.keyLines.auditWxBuild.length, 6);
+  assert.equal(result.summary.keyLines.auditWxEngine.length, 1);
+});
+
 test('runWxL3EngineProbe：登录过期/状态未知/坏 JSON 在打开窗口前 fail-closed 中止', async (t) => {
   {
     const { root, projectDir, outDir } = setupFixture(t);
@@ -813,6 +1022,87 @@ test('runWxL3EngineProbe：登录过期/状态未知/坏 JSON 在打开窗口前
     assert.equal(result.exitCode, EXIT_FAIL_CLOSED);
     assert.deepEqual(calls.map((call) => call.id), ['01-status']);
     assert.equal(result.summary.steps[0].failure, 'status-login-state-unknown');
+  }
+  {
+    // versionRelation !== equal：预检 fail-closed，并在 lifecycle 记录上报版本与关系
+    const { root, projectDir, outDir } = setupFixture(t);
+    const cliPath = makeFakeCli(t, root);
+    const calls = [];
+    const runner = async (call) => {
+      calls.push(call);
+      return {
+        exitCode: 0,
+        stdout: jsonEnvelope('check_wechatide_status', {
+          success: true,
+          loginExpired: false,
+          skillVersion: '0.4.3',
+          versionRelation: 'newer',
+        }),
+        stderr: '',
+      };
+    };
+    const result = await runWxL3EngineProbe({ projectDir, outDir, wechatideCli: cliPath, runner, openWaitMs: 0, refreshWaitMs: 0, closeWaitMs: 0 });
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, EXIT_FAIL_CLOSED);
+    assert.deepEqual(calls.map((call) => call.id), ['01-status']);
+    assert.equal(result.summary.aborted, 'status-preflight-failed');
+    assert.equal(result.summary.steps[0].failure, 'wechatide-version-relation-not-equal: newer');
+    assert.equal(result.summary.lifecycle.versionRelation, 'newer');
+    assert.equal(result.summary.lifecycle.skillVersionReported, '0.4.3');
+    assert.equal(result.summary.failures.some((failure) => failure.includes('wechatide-version-relation-not-equal: newer')), true);
+    assert.equal(fs.existsSync(path.join(outDir, '03-open.out')), false);
+  }
+  {
+    // versionRelation 缺失：同样 fail-closed
+    const { root, projectDir, outDir } = setupFixture(t);
+    const cliPath = makeFakeCli(t, root);
+    const calls = [];
+    const runner = async (call) => {
+      calls.push(call);
+      return {
+        exitCode: 0,
+        stdout: jsonEnvelope('check_wechatide_status', { success: true, loginExpired: false, skillVersion: '0.4.2' }),
+        stderr: '',
+      };
+    };
+    const result = await runWxL3EngineProbe({ projectDir, outDir, wechatideCli: cliPath, runner, openWaitMs: 0, refreshWaitMs: 0, closeWaitMs: 0 });
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, EXIT_FAIL_CLOSED);
+    assert.deepEqual(calls.map((call) => call.id), ['01-status']);
+    assert.equal(result.summary.steps[0].failure, 'wechatide-version-relation-missing');
+    assert.equal(result.summary.lifecycle.versionRelation, null);
+    assert.equal(result.summary.lifecycle.skillVersionReported, '0.4.2');
+  }
+  {
+    // 收尾 status（13-status-after）版本关系失配：整轮 fail-closed 并披露上报值
+    const { root, projectDir, outDir } = setupFixture(t);
+    const cliPath = makeFakeCli(t, root);
+    const base = makeFakeRunner();
+    const runner = async (call) => {
+      if (call.id === '13-status-after') {
+        return {
+          exitCode: 0,
+          stdout: jsonEnvelope('check_wechatide_status', {
+            success: true,
+            loginExpired: false,
+            skillVersion: '0.4.1',
+            versionRelation: 'older',
+          }),
+          stderr: '',
+        };
+      }
+      return base.runner(call);
+    };
+    const result = await runWxL3EngineProbe({ projectDir, outDir, wechatideCli: cliPath, runner, openWaitMs: 0, refreshWaitMs: 0, closeWaitMs: 0 });
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, EXIT_FAIL_CLOSED);
+    assert.equal(result.summary.steps.length, STEP_IDS.length);
+    const after = result.summary.steps.find((step) => step.id === '13-status-after');
+    assert.equal(after.ok, false);
+    assert.equal(after.failure, 'wechatide-version-relation-not-equal: older');
+    assert.equal(result.summary.lifecycle.versionRelation, 'equal');
+    assert.equal(result.summary.lifecycle.versionRelationAfter, 'older');
+    assert.equal(result.summary.lifecycle.skillVersionAfter, '0.4.1');
   }
 });
 
@@ -876,7 +1166,7 @@ test('runWxL3EngineProbe：缺 wechatide CLI / 项目目录不存在 → fail-cl
   }
 });
 
-test('runWxL3EngineProbe：直接调用同样拒绝 out 落在 audit/reports（含大小写变体）', async (t) => {
+test('runWxL3EngineProbe：直接调用同样拒绝 out 落在 audit/reports（含大小写变体与 ..hidden 绕过）', async (t) => {
   const { projectDir } = setupFixture(t);
   const reportsOut = path.join(AUDIT_ROOT, 'RePoRtS', 'm436-should-not-exist');
   await assert.rejects(
@@ -885,6 +1175,42 @@ test('runWxL3EngineProbe：直接调用同样拒绝 out 落在 audit/reports（�
   );
   assert.equal(fs.existsSync(path.join(AUDIT_ROOT, 'reports', 'm436-should-not-exist')), false);
   assert.equal(fs.existsSync(path.join(AUDIT_ROOT, 'RePoRtS', 'm436-should-not-exist')), false);
+
+  // reports/..hidden：path.relative 为 "..hidden"，曾被 startsWith('..') 误判为越界
+  const hiddenOut = path.join(AUDIT_ROOT, 'reports', '..hidden-m436');
+  await assert.rejects(
+    () => runWxL3EngineProbe({ projectDir, outDir: hiddenOut, runner: async () => ({ exitCode: 0, stdout: '', stderr: '' }) }),
+    /refuse-reports-write/,
+  );
+  assert.equal(fs.existsSync(hiddenOut), false);
+});
+
+test('runWxL3EngineProbe：拒绝 out 等于或位于 project 内（不污染工程目录）', async (t) => {
+  for (const makeOut of [
+    (projectDir) => projectDir,
+    (projectDir) => path.join(projectDir, 'out'),
+    (projectDir) => path.join(projectDir, '..hidden-out'),
+    (projectDir) => path.join(projectDir, 'a', 'b'),
+  ]) {
+    const { root, projectDir } = setupFixture(t);
+    const cliPath = makeFakeCli(t, root);
+    const outDir = makeOut(projectDir);
+    let runnerCalls = 0;
+    await assert.rejects(
+      () => runWxL3EngineProbe({
+        projectDir,
+        outDir,
+        wechatideCli: cliPath,
+        runner: async () => {
+          runnerCalls += 1;
+          return { exitCode: 0, stdout: '', stderr: '' };
+        },
+      }),
+      /refuse-out-inside-project/,
+    );
+    assert.equal(runnerCalls, 0);
+    assert.deepEqual(fs.readdirSync(projectDir), []);
+  }
 });
 
 test('runWxL3EngineProbe：默认等待 8000/12000/2000ms 经可注入 sleep，不真实阻塞', async (t) => {
@@ -936,6 +1262,96 @@ test('runWxL3EngineProbe：自定义 screenshot/summary 文件名仅落 out 目�
   const pathIndex = shotCall.args.indexOf('--path');
   assert.equal(shotCall.args[pathIndex + 1], path.join(outDir, 'shot-m436.png'));
   assert.equal(result.summary.screenshot.requestedPath, path.join(outDir, 'shot-m436.png'));
+  assert.equal(result.summary.screenshot.fileExists, true);
+  assert.equal(result.summary.screenshot.fileBytes, 8);
+  assert.equal(fs.existsSync(path.join(outDir, 'shot-m436.png')), true);
+});
+
+test('runWxL3EngineProbe：截图落盘校验（缺失/空文件/返回路径越界）fail-closed', async (t) => {
+  {
+    // 返回 success:true 但 outDir 下没有截图文件 → screenshot-file-missing
+    const { root, projectDir, outDir } = setupFixture(t);
+    const cliPath = makeFakeCli(t, root);
+    const base = makeFakeRunner();
+    const runner = async (call) => {
+      if (call.id === '10-screenshot') {
+        const requested = call.args[call.args.indexOf('--path') + 1];
+        return {
+          exitCode: 0,
+          stdout: jsonEnvelope('simulator_screenshot', { success: true, path: requested, imageWidth: 355, imageHeight: 769 }),
+          stderr: '',
+        };
+      }
+      return base.runner(call);
+    };
+    const result = await runWxL3EngineProbe({ projectDir, outDir, wechatideCli: cliPath, runner, openWaitMs: 0, refreshWaitMs: 0, closeWaitMs: 0 });
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, EXIT_FAIL_CLOSED);
+    assert.equal(result.status, 'fail-closed');
+    assert.equal(result.summary.steps.length, STEP_IDS.length);
+    const shot = result.summary.steps.find((step) => step.id === '10-screenshot');
+    assert.equal(shot.ok, false);
+    assert.equal(shot.failure, 'screenshot-file-missing');
+    assert.equal(result.summary.screenshot.success, true);
+    assert.equal(result.summary.screenshot.pathInsideOutDir, true);
+    assert.equal(result.summary.screenshot.fileExists, false);
+    assert.equal(result.summary.screenshot.fileBytes, null);
+    assert.equal(result.summary.failures.includes('step-failed: 10-screenshot: screenshot-file-missing'), true);
+    assert.equal(result.summary.steps.find((step) => step.id === '11-close').ok, true);
+    assert.equal(fs.existsSync(path.join(outDir, 'simulator.png')), false);
+  }
+  {
+    // 落盘 0 字节 → screenshot-file-empty
+    const { root, projectDir, outDir } = setupFixture(t);
+    const cliPath = makeFakeCli(t, root);
+    const base = makeFakeRunner();
+    const runner = async (call) => {
+      if (call.id === '10-screenshot') {
+        const requested = call.args[call.args.indexOf('--path') + 1];
+        fs.writeFileSync(requested, Buffer.alloc(0));
+        return {
+          exitCode: 0,
+          stdout: jsonEnvelope('simulator_screenshot', { success: true, path: requested, imageWidth: 355, imageHeight: 769 }),
+          stderr: '',
+        };
+      }
+      return base.runner(call);
+    };
+    const result = await runWxL3EngineProbe({ projectDir, outDir, wechatideCli: cliPath, runner, openWaitMs: 0, refreshWaitMs: 0, closeWaitMs: 0 });
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, EXIT_FAIL_CLOSED);
+    const shot = result.summary.steps.find((step) => step.id === '10-screenshot');
+    assert.equal(shot.failure, 'screenshot-file-empty');
+    assert.equal(result.summary.screenshot.fileExists, true);
+    assert.equal(result.summary.screenshot.fileBytes, 0);
+    assert.equal(result.summary.failures.includes('step-failed: 10-screenshot: screenshot-file-empty'), true);
+  }
+  {
+    // 返回路径位于 outDir 之外 → screenshot-path-outside-out-dir
+    const { root, projectDir, outDir } = setupFixture(t);
+    const cliPath = makeFakeCli(t, root);
+    const base = makeFakeRunner();
+    const outsidePath = path.join(root, 'outside.png');
+    const runner = async (call) => {
+      if (call.id === '10-screenshot') {
+        const baseResult = await base.runner(call);
+        const parsedOut = JSON.parse(baseResult.stdout.replace(/^\ufeff/, ''));
+        parsedOut.result.path = outsidePath;
+        return { exitCode: 0, stdout: `\ufeff${JSON.stringify(parsedOut)}`, stderr: '' };
+      }
+      return base.runner(call);
+    };
+    const result = await runWxL3EngineProbe({ projectDir, outDir, wechatideCli: cliPath, runner, openWaitMs: 0, refreshWaitMs: 0, closeWaitMs: 0 });
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, EXIT_FAIL_CLOSED);
+    const shot = result.summary.steps.find((step) => step.id === '10-screenshot');
+    assert.equal(shot.failure, 'screenshot-path-outside-out-dir');
+    assert.equal(result.summary.screenshot.path, outsidePath);
+    assert.equal(result.summary.screenshot.pathInsideOutDir, false);
+    assert.equal(result.summary.failures.includes('step-failed: 10-screenshot: screenshot-path-outside-out-dir'), true);
+    assert.equal(fs.existsSync(outsidePath), false);
+    assert.equal(result.summary.steps.find((step) => step.id === '11-close').ok, true);
+  }
 });
 
 test('createDefaultRunner：Windows .cmd 经 ComSpec（中文/空格路径）、.exe 直调、错误归一', () => {
@@ -1007,7 +1423,8 @@ test('main / CLI：--help 退出 0；参数错误不写盘；缺 CLI 真实进�
     assert.match(out, /\[证据层级: L3-模拟器\]/);
     assert.match(out, /\[L3-模拟器\]/);
     assert.equal(err, '');
-    assert.equal(formatUsage().includes('退出码：0=采集完成且 console error 为空'), true);
+    assert.equal(formatUsage().includes('退出码：0=采集完成、console error 为空且无负向探针信号'), true);
+    assert.match(formatUsage(), /--out <dir>.*不得等于或位于 --project 内/);
   }
   {
     const root = makeTempDir(t, 'wx-l3-main-');
