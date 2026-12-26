@@ -3,9 +3,11 @@
  * 主界面视觉与交互自动回归门 CLI（M494）。
  *
  * 对每款游戏 × 每个视口：原版主界面 vs Audit 适配页双采截图 + 文本快照，
- * 然后跑五项硬检查（文字完整性 recall / 编造占位文本 / 文字重叠 /
- * UI 掩码像素比对 paintRatio+blobMax / boot+点击交互），产出 report.json、
- * 每 case 的 original.png / audit.png / diff-mask.png 与并排对比拼图。
+ * 然后跑硬检查（文字完整性 recall / 编造占位文本 / 文字重叠 / 可比面积 >=0.5 /
+ * UI 像素比对 paintRatio+blobMax / boot+点击交互），产出 report.json、
+ * 每 case 的 original.png / audit.png（带 3D 背景全图）、original-ui.png / audit-ui.png
+ * （两边同法临时隐藏原游戏 canvas 与 #floaters/.floater 后截图并恢复，用于像素比对）、
+ * diff-mask.png 与左原版/右 Audit 并排对比拼图。
  *
  * 用法:
  *   node tools/visual-regression/main-screen-gate.mjs --site-root <已构建总站 site 目录> [选项]
@@ -71,10 +73,11 @@ import {
   buildGateSummary,
 } from './checks.mjs';
 import { FLOW_CASES, FLOW_GAME_IDS, expectInBrowser } from './flow-cases.mjs';
+import { MIN_COMPARABLE_AREA_RATIO } from './checks.mjs';
 
 export const TOOL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 export const AUDIT_DIR = path.resolve(TOOL_DIR, '..', '..');
-export { DEFAULT_GATE_THRESHOLDS };
+export { DEFAULT_GATE_THRESHOLDS, MIN_COMPARABLE_AREA_RATIO };
 
 export const DEFAULT_GAMES = Object.freeze([
   'boxhead', 'metro-dash', 'fruit-ninja', 'brick-breaker', 'crossy-road',
@@ -88,13 +91,14 @@ export const AUDIT_BADGE_SIZE = Object.freeze({ width: 220, height: 36 });
 export const SLOT_OWNER = 'audit-visual-regression-m494';
 
 const ORIGINAL_WAIT_MS = 3500;
-const AUDIT_SETTLE_MS = 1500;
+const SCREENSHOT_TIMELINE_MS = 3600;
 const NAV_TIMEOUT_MS = 30000;
 export const FLOW_VIEWPORT = Object.freeze({ width: 1280, height: 800, label: '1280x800' });
 export const RANDOM_SEED = 20261226;
 export const RANDOM_SEED_NOTE = '测试固定 Math.random 种子（20261226）以消除开局随机数差异';
 export const FLOATER_EXCLUDE_SELECTOR = '#floaters, .floater';
 export const FLOATER_EXCLUDE_NOTE = '与 3D canvas 背景一致，采样排除 #floaters/.floater 瞬时动画飘字';
+export const PIXEL_SOURCE_NOTE = 'original-ui.png vs audit-ui.png (原游戏 canvas 与飘字临时 visibility:hidden 后恢复, 仅遮浮标)';
 
 export function isFloaterAncestor(parent) {
   return Boolean(parent && typeof parent.closest === 'function' && parent.closest('#floaters, .floater'));
@@ -823,6 +827,18 @@ function sleepMs(ms) {
 
 // ---------------------------------------------------------------------------
 // 掩码与 diff 图（pngjs，纯 Node 侧）
+export function buildUiPixelMaskRects(badgeRect, width, height) {
+  if (badgeRect && Number.isFinite(badgeRect.x) && Number.isFinite(badgeRect.y)
+    && Number(badgeRect.w) > 0 && Number(badgeRect.h) > 0) {
+    const x0 = Math.max(0, badgeRect.x);
+    const y0 = Math.max(0, badgeRect.y);
+    const x1 = Math.min(width, badgeRect.x + badgeRect.w);
+    const y1 = Math.min(height, badgeRect.y + badgeRect.h);
+    if (x1 > x0 && y1 > y0) return [{ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }];
+  }
+  return [];
+}
+
 export function buildMaskRects(canvasMaskRects, width, height) {
   const rects = [];
   for (const c of Array.isArray(canvasMaskRects) ? canvasMaskRects : []) {
@@ -890,12 +906,16 @@ export function buildCompareSheet(PNG, pairs) {
   const list = (pairs || []).filter((p) => p && p.left && p.right);
   if (list.length === 0) return null;
   const first = list[0].left;
-  const cellW = first.width;
-  const cellH = first.height;
+  const halfW = Math.max(1, Math.round(first.width / 2));
+  const halfH = Math.max(1, Math.round(first.height / 2));
+  const cols = Math.min(3, list.length);
+  const rows = Math.ceil(list.length / cols);
   const gap = 8;
   const labelH = 24;
-  const sheetW = gap + list.length * (cellW + gap);
-  const sheetH = gap + labelH + gap + cellH + gap;
+  const pairW = halfW * 2 + 8;
+  const pairH = labelH + halfH;
+  const sheetW = gap + cols * (pairW + gap);
+  const sheetH = gap + rows * (pairH + gap);
   const png = new PNG({ width: sheetW, height: sheetH });
   const data = png.data;
   const fillRect = (x0, y0, w, h, r, g, b) => {
@@ -910,28 +930,91 @@ export function buildCompareSheet(PNG, pairs) {
   };
   fillRect(0, 0, sheetW, sheetH, 24, 24, 28);
   list.forEach((pair, idx) => {
-    const ox = gap + idx * (cellW + gap);
-    const oy = gap + labelH + gap;
-    fillRect(ox, gap, cellW, labelH, 44, 44, 52);
-    const blit = (src, dx) => {
-      for (let y = 0; y < Math.min(cellH, src.height); y += 1) {
-        for (let x = 0; x < Math.min(cellW, src.width); x += 1) {
-          const so = (y * src.width + x) * 4;
-          const do2 = ((oy + y) * sheetW + (dx + x)) * 4;
+    const col = idx % cols;
+    const row = Math.floor(idx / cols);
+    const ox = gap + col * (pairW + gap);
+    const oy = gap + row * (pairH + gap);
+    fillRect(ox, oy, halfW, labelH, 60, 60, 68);
+    fillRect(ox + halfW + 8, oy, halfW, labelH, 30, 130, 160);
+    const blitScaled = (src, dx, dy, dstW, dstH) => {
+      if (!src || !src.data || !(src.width > 0) || !(src.height > 0)) return;
+      for (let y = 0; y < dstH; y += 1) {
+        const sy = Math.min(src.height - 1, Math.floor((y * src.height) / dstH));
+        for (let x = 0; x < dstW; x += 1) {
+          const sx = Math.min(src.width - 1, Math.floor((x * src.width) / dstW));
+          const so = (sy * src.width + sx) * 4;
+          const do2 = ((dy + y) * sheetW + (dx + x)) * 4;
           data[do2] = src.data[so]; data[do2 + 1] = src.data[so + 1];
           data[do2 + 2] = src.data[so + 2]; data[do2 + 3] = 255;
         }
       }
     };
-    blit(pair.left, ox);
-    fillRect(ox + cellW - 4, oy, 4, cellH, 240, 200, 60);
-    fillRect(ox, oy + cellH - 4, cellW, 4, 240, 200, 60);
+    blitScaled(pair.left, ox, oy + labelH, halfW, halfH);
+    blitScaled(pair.right, ox + halfW + 8, oy + labelH, halfW, halfH);
+    fillRect(ox + halfW + 2, oy + labelH, 4, halfH, 240, 200, 60);
   });
   return PNG.sync.write(png);
 }
 
 // ---------------------------------------------------------------------------
 // 单 case 采集编排
+export async function hideOriginalCanvasesForUiShotInPage() {
+  const saved = [];
+  const seen = new Set();
+  const hideOne = (el) => {
+    if (!el || seen.has(el)) return;
+    seen.add(el);
+    saved.push({
+      el,
+      value: el.style.getPropertyValue('visibility'),
+      priority: el.style.getPropertyPriority('visibility'),
+    });
+    el.style.setProperty('visibility', 'hidden', 'important');
+  };
+  for (const c of Array.from(document.querySelectorAll('canvas'))) {
+    const z = Number(window.getComputedStyle(c).zIndex);
+    if ((Number.isFinite(z) && z >= 2147483000) || c.id === 'audit-ui-canvas') continue;
+    hideOne(c);
+  }
+  for (const f of Array.from(document.querySelectorAll('#floaters, .floater'))) {
+    hideOne(f);
+  }
+  window.__vrSavedVis = saved;
+  return saved.length;
+}
+
+export async function restoreOriginalCanvasesAfterUiShotInPage() {
+  const saved = Array.isArray(window.__vrSavedVis) ? window.__vrSavedVis : [];
+  for (const item of saved) {
+    if (!item || !item.el) continue;
+    if (item.value) item.el.style.setProperty('visibility', item.value, item.priority || '');
+    else item.el.style.removeProperty('visibility');
+  }
+  try { delete window.__vrSavedVis; } catch { window.__vrSavedVis = undefined; }
+  return saved.length;
+}
+
+export async function collectAuditBadgeRectInPage() {
+  const badge = document.getElementById('audit-ui-badge');
+  if (!badge) return null;
+  const r = badge.getBoundingClientRect();
+  if (!(r.width > 0) || !(r.height > 0)) return null;
+  return { x: r.left, y: r.top, w: r.width, h: r.height };
+}
+
+async function waitForScreenshotTimeline(page) {
+  await page.waitForFunction((ms) => performance.now() >= ms, SCREENSHOT_TIMELINE_MS, { timeout: 15000 }).catch(() => {});
+}
+
+async function captureUiScreenshot(page) {
+  await page.evaluate(hideOriginalCanvasesForUiShotInPage);
+  try {
+    return await page.screenshot({ type: 'png' });
+  } finally {
+    await page.evaluate(restoreOriginalCanvasesAfterUiShotInPage);
+  }
+}
+
 function attachPageErrorCollector(page) {
   const errors = [];
   const onError = (err) => { errors.push(String(err && err.message ? err.message : err)); };
@@ -953,15 +1036,18 @@ async function collectOriginal(browser, cfg, viewport, caseDir) {
     collected = attachPageErrorCollector(page);
     detach = collected.detach;
     await page.goto(cfg.originalUrl, { waitUntil: 'load', timeout: NAV_TIMEOUT_MS });
-    await page.waitForTimeout(ORIGINAL_WAIT_MS);
+    await waitForScreenshotTimeline(page);
     const snapshot = await page.evaluate(collectVisibleTextsInPage);
     const shot = await page.screenshot({ type: 'png' });
+    const uiShot = await captureUiScreenshot(page);
     fs.mkdirSync(caseDir, { recursive: true });
     fs.writeFileSync(path.join(caseDir, 'original.png'), shot);
+    fs.writeFileSync(path.join(caseDir, 'original-ui.png'), uiShot);
     detach();
     return {
       snapshot,
       screenshot: shot,
+      uiScreenshot: uiShot,
       pageErrors: collected.errors.slice(),
     };
   } finally {
@@ -993,15 +1079,20 @@ async function collectAudit(browser, cfg, viewport, caseDir) {
     } catch {
       bootError = `等待 window.__auditAdapter.ready 超时 ${cfg.bootTimeoutMs}ms（页面未暴露 ready 或 ready 恒非 true）`;
     }
-    await page.waitForTimeout(AUDIT_SETTLE_MS);
+    await waitForScreenshotTimeline(page);
     const snapshot = await page.evaluate(collectAuditSnapshotInPage);
     const shot = await page.screenshot({ type: 'png' });
+    const uiShot = await captureUiScreenshot(page);
+    const badgeRect = await page.evaluate(collectAuditBadgeRectInPage).catch(() => null);
     fs.mkdirSync(caseDir, { recursive: true });
     fs.writeFileSync(path.join(caseDir, 'audit.png'), shot);
+    fs.writeFileSync(path.join(caseDir, 'audit-ui.png'), uiShot);
     detach();
     return {
       snapshot,
       screenshot: shot,
+      uiScreenshot: uiShot,
+      badgeRect,
       bootError,
       pageErrors: collected.errors.slice(),
     };
@@ -1354,7 +1445,7 @@ export async function runGate(options) {
   const thresholds = thresholdsPack.thresholds;
   const limitations = [
     '像素与文本指标来自本机 Chrome 采集窗口（windowValid=false），非正式干净窗；阈值为初版，实测基线收敛后再收紧。',
-    'canvas 3D 区域与右下角 220x36 Audit 浮标在像素比对中掩码跳过；掩码后剩余可比对面积不足 15% 时该 case 仅 warn 并如实报告，不伪造。',
+    `像素比对改用 ${PIXEL_SOURCE_NOTE}：两边均在 performance.now()>=${SCREENSHOT_TIMELINE_MS}ms 对齐时间轴截完整带 3D 背景的 original.png/audit.png（供人审与 compare-sheet）后，再同法临时 visibility:hidden 原游戏 canvas（跳过 zIndex>=2147483000 或 id=audit-ui-canvas 的覆盖层 canvas）与 #floaters/.floater 截 original-ui.png/audit-ui.png 并立即恢复原 visibility；布局不动，像素差只遮 Audit 右下角 #audit-ui-badge 实际 rect（不存在则不遮）。canvasMaskRects 仅留档参考，不再作为像素掩码。可比像素面积占比 comparableRatio < ${MIN_COMPARABLE_AREA_RATIO} 为硬失败（非 warn），杜绝全屏掩码空门假绿。`,
     '未暴露 window.__auditAdapter.renderedText 时回退 DOM 可见文字/drawnTexts，标 degradedSnapshot=true 且三项文本硬检查 unverified（除非显式 --allow-degraded-snapshot）。',
     RANDOM_SEED_NOTE + '（原版、Audit 与 flow 页面 context 在 goto 前注入同一 mulberry32 序列）。',
     FLOATER_EXCLUDE_NOTE + '（#floaters 容器或 .floater 元素内由 rAF 推进、存活约 780ms 的瞬时伤害数字不参与 sourceTexts 与降级 DOM 文本采样；recallMin 等阈值不变）。',
@@ -1482,6 +1573,8 @@ export async function runGate(options) {
           sourceTexts: [],
           renderedTexts: [],
           canvasMaskRects: [],
+          pixelSource: PIXEL_SOURCE_NOTE,
+          pixelMaskRects: [],
           cta: null,
           flow: viewport.label === FLOW_VIEWPORT.label
             ? {
@@ -1516,25 +1609,28 @@ export async function runGate(options) {
           baseCase.renderedTexts = merged.renderedTexts;
           baseCase.snapshotLevel = merged.level;
 
-          const maskRects = buildMaskRects(baseCase.canvasMaskRects, viewport.width, viewport.height);
+          const maskRects = buildUiPixelMaskRects(audit.badgeRect, viewport.width, viewport.height);
+          baseCase.pixelMaskRects = maskRects;
           const canvasArea = (baseCase.canvasMaskRects || []).reduce((sum, r) => sum + Math.max(0, r.w) * Math.max(0, r.h), 0);
           const canvasAreaRatio = (viewport.width * viewport.height) > 0 ? canvasArea / (viewport.width * viewport.height) : 0;
 
           let paint = null;
           let paintError = null;
           try {
-            const origPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'original.png')));
-            const auditPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'audit.png')));
+            const origUiPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'original-ui.png')));
+            const auditUiPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'audit-ui.png')));
             paint = computeMaskedPaintDiff(
-              { width: origPng.width, height: origPng.height, data: origPng.data },
-              { width: auditPng.width, height: auditPng.height, data: auditPng.data },
+              { width: origUiPng.width, height: origUiPng.height, data: origUiPng.data },
+              { width: auditUiPng.width, height: auditUiPng.height, data: auditUiPng.data },
               maskRects,
               { pixelThreshold: thresholds.pixelAbsDiffThreshold },
             );
-            const diffPng = buildDiffMaskPng(PNG, origPng, auditPng, paint);
+            const diffPng = buildDiffMaskPng(PNG, origUiPng, auditUiPng, paint);
             fs.writeFileSync(path.join(caseDir, 'diff-mask.png'), diffPng);
+            const origFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'original.png')));
+            const auditFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'audit.png')));
             if (!compareSheets.has(viewport.label)) compareSheets.set(viewport.label, []);
-            compareSheets.get(viewport.label).push({ left: origPng, right: auditPng, game: gameId });
+            compareSheets.get(viewport.label).push({ left: origFullPng, right: auditFullPng, game: gameId });
           } catch (err) {
             paintError = String(err && err.message ? err.message : err);
           }
@@ -1554,9 +1650,14 @@ export async function runGate(options) {
             textOverlapCount: overlaps.textOverlapCount,
             totalOverlapPairs: overlaps.totalOverlapPairs,
             textOverlaps: overlaps.textOverlaps,
+            pixelSource: PIXEL_SOURCE_NOTE,
+            totalPixels: paint ? paint.totalPixels : null,
+            maskedPixels: paint ? paint.maskedPixels : null,
+            comparablePixels: paint ? paint.comparablePixels : null,
             paintDiffPixels: paint ? paint.paintDiffPixels : null,
             paintRatio: paint ? paint.paintRatio : null,
             blobMax: paint ? paint.blobMax : null,
+            comparableRatio: paint ? paint.comparableRatio : null,
             comparableAreaRatio: paint ? paint.comparableAreaRatio : null,
             comparableAreaMinRatio: thresholds.comparableAreaMinRatio,
             canvasMaskAreaRatio: canvasAreaRatio,
@@ -1570,8 +1671,8 @@ export async function runGate(options) {
             pageErrorsAfterClick: flowClickErrors,
             paintError: paintError || undefined,
           };
-          if (paint && paint.comparableAreaRatio < thresholds.comparableAreaMinRatio) {
-            metrics.warnings = [`掩码后剩余可比对面积仅 ${(paint.comparableAreaRatio * 100).toFixed(1)}% < ${(thresholds.comparableAreaMinRatio * 100).toFixed(0)}%，像素比对可信度低`];
+          if (paint && paint.comparableRatio < 0.9) {
+            metrics.warnings = [`掩码后剩余可比对面积为 ${(paint.comparableRatio * 100).toFixed(1)}%（硬门下限 ${(MIN_COMPARABLE_AREA_RATIO * 100).toFixed(0)}%）`];
           }
           if (paintError) metrics.bootError = metrics.bootError || `像素比对失败（fail-closed）: ${paintError}`;
 
