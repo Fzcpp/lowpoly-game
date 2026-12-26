@@ -159,21 +159,17 @@ export async function acquirePerfWindow(options = {}) {
     const lockExists = fsImpl.existsSync(paths.lockPath);
     let competingSlots = null;
     try {
-      competingSlots = countActiveSlots(paths.slotsDir);
+      if (typeof opts.listSlotsFn === 'function') {
+        const listed = opts.listSlotsFn(paths.slotsDir);
+        competingSlots = Array.isArray(listed) ? listed.length : null;
+      } else {
+        competingSlots = countActiveSlots(paths.slotsDir);
+      }
     } catch {
       competingSlots = null;
     }
     lastCompetingSlots = competingSlots;
     lastLockState = lockExists ? 'chrome.lock-present' : (competingSlots === 0 ? 'clear' : 'slots-present');
-
-    const markerState = readMarker(paths.markerPath);
-    if (markerState.exists) {
-      throw new PerfWindowLockError(
-        `air-perf-active marker already exists at ${paths.markerPath}; refusing to disturb an active or unverified performance window`,
-        'AIR_PERF_MARKER_EXISTS',
-        { markerPath: paths.markerPath, lockPath: paths.lockPath },
-      );
-    }
 
     if (!lockExists && competingSlots === 0) {
       const lockCreatedAt = nowFn();
@@ -191,7 +187,11 @@ export async function acquirePerfWindow(options = {}) {
 
       if (create.ok) {
         let postLockSlots = null;
-        try { postLockSlots = countActiveSlots(paths.slotsDir); } catch { postLockSlots = null; }
+        try {
+          postLockSlots = typeof opts.listSlotsFn === 'function'
+            ? (Array.isArray(opts.listSlotsFn(paths.slotsDir)) ? opts.listSlotsFn(paths.slotsDir).length : null)
+            : countActiveSlots(paths.slotsDir);
+        } catch { postLockSlots = null; }
 
         if (postLockSlots !== 0) {
           releaseExclusiveLock({ lockPath: paths.lockPath, pid, token, now: nowFn });
