@@ -14,6 +14,8 @@
  *   falls back to pairing `bootDoc` -> `assemblyDoc` structurally (`pairDocuments`).
  * - Every capture replaces the previous box snapshot so nodes omitted from a later layout
  *   pass (for example `display: none` subtrees) never keep stale geometry.
+ * - `invalidateBoxes()` clears the snapshot (boot calls it on host resize before the
+ *   synchronous layout refresh, so no stale pre-resize rectangles survive).
  * - Until a layout snapshot exists (or for script-created nodes outside the serialized
  *   assembly HTML), the provider falls back to an injected `fallback(node)` layout function
  *   and finally to a viewport-sized rect for the root elements (documentElement/body).
@@ -337,6 +339,7 @@ export function createLayoutFeedback(options = {}) {
     provider,
     getRect,
     captureLayoutResult,
+    invalidateBoxes,
     attach,
     attachAssembly,
     detach,

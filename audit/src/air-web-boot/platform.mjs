@@ -4,8 +4,9 @@
  * - `createFrameQueue()`: pending frame callback map used as the requestFrame/cancelFrame sink
  *   for the virtual webhost platform. Boot drains it once per tick before upload + assembly
  *   render, so game requestAnimationFrame callbacks and webhost timer pumps run first.
- * - `createBootPlatform(host, queue)`: delegates the 13-method AirHostPlatform contract to the
- *   injected host while routing requestFrame/cancelFrame into the boot queue.
+ * - `createBootPlatform(hostOrAccessor, queue)`: delegates the 13-method AirHostPlatform contract
+ *   to the injected host (or a `() => host` accessor so a recreated owned host is picked up
+ *   live) while routing requestFrame/cancelFrame into the boot queue.
  * - `normalizeViewportInput`, `resolveInitialViewport`, `readPlatformViewport`: viewport parsing.
  * - `createFrameLoop(host, deps, onTick)`: raw host rAF loop used by boot.start(); the host's
  *   own requestFrame is used for the loop so draining the boot queue never recurses into it.
@@ -166,24 +167,43 @@ export function createFrameQueue() {
 }
 
 /**
- * Boot platform wrapper over the injected host. Request frame callbacks are queued into the
- * supplied frame queue so the boot render pass controls their ordering.
+ * Boot platform wrapper over the injected host (or a host accessor function, so an
+ * owned host recreated for WebGL2 context attributes is picked up live). Request frame
+ * callbacks are queued into the supplied frame queue so the boot render pass controls
+ * their ordering.
  */
-export function createBootPlatform(host, queue) {
+export function createBootPlatform(hostOrAccessor, queue) {
+  const getHost = typeof hostOrAccessor === 'function' ? hostOrAccessor : () => hostOrAccessor;
   const platform = {};
   for (const name of PLATFORM_METHOD_NAMES) {
     if (name === 'requestFrame' || name === 'cancelFrame') continue;
-    if (host && typeof host[name] === 'function') {
-      platform[name] = (...args) => host[name](...args);
+    const probe = getHost();
+    if (probe && typeof probe[name] === 'function') {
+      platform[name] = (...args) => {
+        const activeHost = getHost();
+        if (!activeHost || typeof activeHost[name] !== 'function') {
+          throw new Error(`air-web-boot: host platform missing ${name}()`);
+        }
+        return activeHost[name](...args);
+      };
     }
   }
   platform.requestFrame = (cb) => queue.add(cb);
   platform.cancelFrame = (id) => queue.cancel(id);
-  if (host && typeof host.publishDiagnostics === 'function') {
-    platform.publishDiagnostics = (snapshot) => host.publishDiagnostics(snapshot);
+  const hostProbe = getHost();
+  if (hostProbe && typeof hostProbe.publishDiagnostics === 'function') {
+    platform.publishDiagnostics = (snapshot) => {
+      const activeHost = getHost();
+      return activeHost && typeof activeHost.publishDiagnostics === 'function'
+        ? activeHost.publishDiagnostics(snapshot) : snapshot;
+    };
   }
-  if (host && typeof host.readDiagnostics === 'function') {
-    platform.readDiagnostics = () => host.readDiagnostics();
+  if (hostProbe && typeof hostProbe.readDiagnostics === 'function') {
+    platform.readDiagnostics = () => {
+      const activeHost = getHost();
+      return activeHost && typeof activeHost.readDiagnostics === 'function'
+        ? activeHost.readDiagnostics() : null;
+    };
   }
   return platform;
 }
