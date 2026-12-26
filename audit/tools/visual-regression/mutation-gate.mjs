@@ -568,25 +568,46 @@ function pageMutationMain(mutId) {
 
   if (mutId === 'flat-box-over-text') {
     var coverRect = null;
+    var coverBg = 'rgb(30,36,30)';
     var ensureFlatCover = function () {
       if (!coverRect) {
         var ad = window.__auditAdapter;
         var list = ad && Array.isArray(ad.renderedText) ? ad.renderedText : [];
-        var cands = [];
+        var want = [];
         for (var i = 0; i < list.length; i += 1) {
           var it = list[i];
           if (!it || it.occluded === true) continue;
           var r = it.rect;
-          if (!Array.isArray(r) || r.length < 4) continue;
-          if (!(r[2] >= 40 && r[3] >= 16) || r[2] * r[3] > 40000 || r[3] > 120) continue;
-          var t = String(it.text || '').replace(/\s+/g, '').trim();
+          if (!Array.isArray(r) || !(r[2] >= 40 && r[3] >= 16)) continue;
+          var t = String(it.text || '').replace(/\s+/g, '');
           if (t.length < 2) continue;
-          cands.push(r.slice(0, 4));
+          want.push({ text: t, top: r[1], w: r[2] });
         }
-        cands.sort(function (a, b) { return (a[1] - b[1]) || (b[2] - a[2]); });
-        if (!cands.length) return;
-        coverRect = cands[0];
+        want.sort(function (a, b) { return (a.top - b.top) || (b.w - a.w); });
+        if (!want.length || !document.body) return;
+        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+        var best = null;
+        var node;
+        while ((node = walker.nextNode())) {
+          var norm = String(node.nodeValue || '').replace(/\s+/g, '');
+          if (!norm) continue;
+          for (var j = 0; j < want.length; j += 1) {
+            if (norm === want[j].text) {
+              var cand = { node: node, rank: j };
+              if (!best || cand.rank < best.rank) best = cand;
+              break;
+            }
+          }
+        }
+        if (!best) return;
+        var p = best.node.parentElement;
+        var rg = document.createRange();
+        rg.selectNodeContents(best.node);
+        var rr = rg.getBoundingClientRect();
+        if (!(rr.width >= 8 && rr.height >= 8 && rr.width * rr.height <= 40000)) return;
+        coverRect = [rr.left, rr.top, rr.width, rr.height];
         window.__mutFlatCoverRect = coverRect.slice();
+        window.__mutFlatCoverBg = coverBg;
       }
       if (!document.body) return;
       var div = document.getElementById('__mut_flat_cover');
@@ -594,7 +615,7 @@ function pageMutationMain(mutId) {
         div = document.createElement('div');
         div.id = '__mut_flat_cover';
         div.style.cssText = 'position:fixed;left:' + coverRect[0] + 'px;top:' + coverRect[1] + 'px;width:' + coverRect[2] + 'px;height:' + coverRect[3]
-          + 'px;background:rgb(30,36,30);z-index:2147483640;pointer-events:none;';
+          + 'px;background:' + coverBg + ';z-index:2147483640;pointer-events:none;';
         document.body.appendChild(div);
       }
       window.__mutationApplied = true;
