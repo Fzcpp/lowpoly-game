@@ -440,14 +440,43 @@ export function createLayerCompositor(options = {}) {
     return { x: Math.floor(x), y: Math.floor(y), width: Math.ceil(w), height: Math.ceil(h), clipped: false };
   }
 
+  // Axis-aligned bounding box of `rect` after applying the 2D affine `matrix`
+  // ([a, b, c, d, tx, ty]: x' = a*x + c*y + tx, y' = b*x + d*y + ty). Identity returns rect verbatim.
+  function transformRectBounds(rect, matrix) {
+    if (matrix[0] === 1 && matrix[1] === 0 && matrix[2] === 0 && matrix[3] === 1 && matrix[4] === 0 && matrix[5] === 0) {
+      return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+      const px = rect.x + u * rect.width;
+      const py = rect.y + v * rect.height;
+      const qx = matrix[0] * px + matrix[2] * py + matrix[4];
+      const qy = matrix[1] * px + matrix[3] * py + matrix[5];
+      if (qx < minX) minX = qx;
+      if (qx > maxX) maxX = qx;
+      if (qy < minY) minY = qy;
+      if (qy > maxY) maxY = qy;
+    }
+    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+  }
+
   function drawCompositeQuad(entry) {
     const rect = entry.rect;
     const uvRect = [0, 0, rect.width / entry.fboHandle.width, rect.height / entry.fboHandle.height];
+    // Composite placement honors opts.matrix: each group's layer is rasterized in page
+    // coordinates, then this composite applies the group's own local matrix (parent matrices are
+    // applied by the ancestors' composites, matching world = parent * local). Translate/scale
+    // transform the rect; the direct GL viewport uses the transformed rect AABB in the parent's
+    // window space and u_matrix carries the same affine transform for custom shaders.
+    const placement = transformRectBounds(rect, entry.localMatrix);
     const drawViewport = [
-      rect.x + entry.parentOffX,
-      entry.parentOffY - (rect.y + rect.height),
-      rect.width,
-      rect.height,
+      placement.x + entry.parentOffX,
+      entry.parentOffY - (placement.y + placement.height),
+      placement.width,
+      placement.height,
     ];
     const params = {
       groupId: entry.groupId,
@@ -466,6 +495,7 @@ export function createLayerCompositor(options = {}) {
       cssBlendMode: entry.cssBlendMode,
       premultiplied: entry.premultiplied,
       rect: [rect.x, rect.y, rect.width, rect.height],
+      placementRect: [placement.x, placement.y, placement.width, placement.height],
       viewport: entry.parentViewport.slice(),
       drawViewport,
       layerViewport: entry.layerViewport.slice(),
@@ -530,8 +560,10 @@ export function createLayerCompositor(options = {}) {
     }
     const matLoc = uniformLocation(program, 'u_matrix');
     if (matLoc !== null && matLoc !== undefined && typeof gl.uniformMatrix3fv === 'function') {
-      // Quad placement is performed by the GL viewport; u_matrix stays identity for custom shaders.
-      gl.uniformMatrix3fv(matLoc, false, new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]));
+      // Column-major 3x3 [a, b, 0, c, d, 0, tx, ty, 1] of the composite's local matrix (the same
+      // transform applied to the rect for the draw viewport; ancestors apply their own matrices).
+      const m = entry.localMatrix;
+      gl.uniformMatrix3fv(matLoc, false, new Float32Array([m[0], m[1], 0, m[2], m[3], 0, m[4], m[5], 1]));
     }
 
     callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);

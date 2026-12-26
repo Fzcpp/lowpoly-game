@@ -151,10 +151,15 @@ test('group-layer: nested groups composite back into parent layer viewport with 
   assert.deepEqual(env.state.blendFunc, [GL.ONE, GL.ONE_MINUS_SRC_ALPHA, GL.ONE, GL.ONE_MINUS_SRC_ALPHA], 'parent layer returns to premult-over interior blend');
   const innerDraw = env.state.drawHistory[env.state.drawHistory.length - 1];
   assert.equal(innerDraw.framebuffer, outer.framebuffer);
-  assert.deepEqual(innerDraw.viewport, [50, 170, 120, 90], 'inner rect composited at parent-layer-local position');
+  // Inner local matrix [2,0,0,2,5,6]: rect [50,40,120,90] -> AABB [105,86,240,180] in page
+  // coords, placed into the outer layer (parentOffX=0, parentOffY=300) at viewport [105,34,240,180].
+  assert.deepEqual(innerDraw.viewport, [105, 34, 240, 180], 'inner rect placed by its local matrix in the parent layer');
   approxArray(innerDraw.uniforms.u_uvRect, [0, 0, 120 / inner.width, 90 / inner.height], 1e-12);
 
   comp.endGroup(outer);
+  const outerDraw = env.state.drawHistory[env.state.drawHistory.length - 1];
+  // Outer local translate (20,10): rect [0,0,400,300] -> [20,10,400,300] in base page space.
+  assert.deepEqual(outerDraw.viewport, [20, 800 - 10 - 300, 400, 300], 'outer rect placed by its local translate');
   assert.equal(comp.getStackDepth(), 0);
   assert.equal(pool.getStats().inUse, 0);
   assert.equal(env.state.framebuffers.draw, null);
@@ -373,6 +378,64 @@ test('group-layer: caller-supplied options.program receives u_uvRect, u_opacity,
   assert.deepEqual(env.errors, []);
 });
 
+test('group-layer: direct GL composite honors opts.matrix via transformed viewport/AABB and actual u_matrix upload', () => {
+  const env = createMockGL();
+  const gl = env.gl;
+  const pool = createFboPool({ gl, maxWidth: 2048, maxHeight: 2048, bucketSize: 32 });
+  const customProgram = gl.createProgram();
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  gl.shaderSource(vs, '#version 300 es\nvoid main(){}\n');
+  gl.compileShader(vs);
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  gl.shaderSource(fs, '#version 300 es\nprecision highp float;\nin vec2 v_uv;\nuniform sampler2D u_texture;\nuniform float u_opacity;\nuniform vec4 u_uvRect;\nuniform mat3 u_matrix;\nout vec4 o;\nvoid main(){o=texture(u_texture, u_uvRect.xy + v_uv * (u_uvRect.zw - u_uvRect.xy)) * u_opacity;}\n');
+  gl.compileShader(fs);
+  gl.attachShader(customProgram, vs);
+  gl.attachShader(customProgram, fs);
+  gl.linkProgram(customProgram);
+  const comp = createLayerCompositor({ gl, fboPool: pool, program: customProgram });
+
+  // Translate (1,0,0,1,20,10): bounds [10,20,100,60] -> placement [30,30,100,60].
+  const h = comp.beginGroup({ opacity: 0.75, bounds: [10, 20, 100, 60], matrix: [1, 0, 0, 1, 20, 10] });
+  assert.equal(h.opacity, 0.75);
+  env.state.drawHistory.length = 0;
+  const params = comp.endGroup(h);
+  const translateDraw = env.state.drawHistory[0];
+  assert.equal(translateDraw.program, customProgram);
+  assert.deepEqual(translateDraw.viewport, [30, 800 - 30 - 60, 100, 60], 'translated rect viewport');
+  assert.deepEqual(params.drawViewport, [30, 710, 100, 60]);
+  assert.deepEqual(params.placementRect, [30, 30, 100, 60]);
+  assert.deepEqual(params.rect, [10, 20, 100, 60], 'source rect metadata unchanged');
+  approxArray(translateDraw.uniforms.u_matrix, [1, 0, 0, 0, 1, 0, 20, 10, 1], 1e-12, 'u_matrix is the actual translate matrix');
+  approxArray(translateDraw.uniforms.u_uvRect, [0, 0, 100 / h.width, 60 / h.height], 1e-12);
+  approxArray(params.matrix, [1, 0, 0, 1, 20, 10], 1e-12);
+
+  // Scale (2,0,0,2,4,6): bounds [10,20,100,60] -> corners (10,20)->(24,46), (110,80)->(224,166).
+  const h2 = comp.beginGroup({ opacity: 1, bounds: [10, 20, 100, 60], matrix: [2, 0, 0, 2, 4, 6] });
+  assert.deepEqual(h2.layerViewport, [-10, -720, 1280, 800], 'layer capture viewport still maps page rect into layer');
+  env.state.drawHistory.length = 0;
+  const params2 = comp.endGroup(h2);
+  const scaleDraw = env.state.drawHistory[0];
+  assert.deepEqual(scaleDraw.viewport, [24, 800 - 46 - 120, 200, 120], 'scaled rect AABB viewport');
+  assert.deepEqual(params2.drawViewport, [24, 634, 200, 120]);
+  assert.deepEqual(params2.placementRect, [24, 46, 200, 120]);
+  assert.deepEqual(params2.matrix, [2, 0, 0, 2, 4, 6]);
+  approxArray(scaleDraw.uniforms.u_matrix, [2, 0, 0, 0, 2, 0, 4, 6, 1], 1e-12, 'u_matrix is the actual scale+translate matrix');
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+
+  // Default GROUP_LAYER program (no u_matrix uniform) still draws in the transformed viewport.
+  const { env: env2, pool: pool2, comp: comp2 } = setup();
+  env2.state.drawHistory.length = 0;
+  const h3 = comp2.beginGroup({ opacity: 0.5, bounds: [10, 20, 100, 60], matrix: [2, 0, 0, 2, 4, 6] });
+  const params3 = comp2.endGroup(h3);
+  const defaultDraw = env2.state.drawHistory[0];
+  assert.deepEqual(defaultDraw.viewport, [24, 634, 200, 120], 'default program draws in transformed rect viewport');
+  assert.deepEqual(params3.drawViewport, [24, 634, 200, 120]);
+  assert.deepEqual(params3.placementRect, [24, 46, 200, 120]);
+  assert.equal(pool2.getStats().inUse, 0);
+  assert.deepEqual(env2.errors, []);
+});
+
 test('group-layer: renderer.compositeLayer hook is invoked with composed parameters including uvRect and shifted viewports', () => {
   const received = [];
   const renderer = {
@@ -389,7 +452,8 @@ test('group-layer: renderer.compositeLayer hook is invoked with composed paramet
   assert.equal(received[0].opacity, 0.33);
   assert.deepEqual(received[0].matrix, [1, 0, 0, 1, 4, 5]);
   assert.deepEqual(received[0].uvRect, [0, 0, 64 / h.width, 32 / h.height]);
-  assert.deepEqual(received[0].drawViewport, [10, 800 - 10 - 32, 64, 32]);
+  assert.deepEqual(received[0].placementRect, [14, 15, 64, 32], 'placement rect reflects matrix translate(4,5)');
+  assert.deepEqual(received[0].drawViewport, [14, 800 - 15 - 32, 64, 32], 'draw viewport is the transformed rect');
   assert.deepEqual(received[0].layerViewport, [-10, 10 + 32 - 800, 1280, 800]);
   assert.equal(received[0].premultiplied, true);
   assert.equal(received[0].targetFramebuffer, null);

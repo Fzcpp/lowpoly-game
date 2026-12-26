@@ -259,6 +259,38 @@ function clamp01(v) {
 }
 
 /**
+ * JS reference for BACKDROP_COMPOSITE_FRAGMENT's premultiplied over composite.
+ * `bg` is premultiplied RGBA sampled from the screen/offscreen target; `tintColor` is
+ * NON-premultiplied RGBA. Matches the GLSL:
+ *   t = clamp01(tintColor.a)
+ *   srcPremultRgb = tintColor.rgb * t + bg.rgb * (1 - t)
+ *   srcA = t + bg.a * (1 - t)
+ *   k = clamp01(coverage) * opacity
+ *   result = [srcPremultRgb * k, srcA * k]
+ * The fragment is then blended with (ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA).
+ */
+export function computeBackdropComposite({
+  bg = [0, 0, 0, 0],
+  tintColor = [0, 0, 0, 0],
+  coverage = 1,
+  opacity = 1,
+} = {}) {
+  const t = clamp01(Number(tintColor[3]) || 0);
+  const k = clamp01(Number(coverage) || 0) * (Number(opacity) || 0);
+  const inv = 1 - t;
+  const bgR = Number(bg[0]) || 0;
+  const bgG = Number(bg[1]) || 0;
+  const bgB = Number(bg[2]) || 0;
+  const bgA = Number(bg[3]) || 0;
+  return [
+    ((Number(tintColor[0]) || 0) * t + bgR * inv) * k,
+    ((Number(tintColor[1]) || 0) * t + bgG * inv) * k,
+    ((Number(tintColor[2]) || 0) * t + bgB * inv) * k,
+    (t + bgA * inv) * k,
+  ];
+}
+
+/**
  * Backdrop pass plan. All rects are page pixels with top-left origin.
  * `uvClamp` / `kClamp` are page-normalized top-left UV of the element border box.
  * `sourceUvRect` is the blur window mapped into page-texture UV with GL orientation (v = 0 at bottom).
@@ -518,15 +550,17 @@ vec2 mapWindowUv(vec2 windowUv) {
   return u_uvRect.xy + clamped * (u_uvRect.zw - u_uvRect.xy);
 }
 void main() {
+  // Symmetric 12-weight 8-tap kernel (sum = 12, centroid = (0, 0)):
+  // (-2,0):1, (-1,-1):2, (0,-2):1, (1,-1):2, (2,0):1, (1,1):2, (0,2):1, (-1,1):2.
   vec2 stepUv = u_texelSize * (u_offset + 0.5);
-  vec4 sum = texture(u_texture, mapWindowUv(v_uv - vec2(2.0 * stepUv.x, 0.0)));
-  sum += texture(u_texture, mapWindowUv(v_uv - stepUv)) * 2.0;
+  vec4 sum = texture(u_texture, mapWindowUv(v_uv + vec2(-2.0 * stepUv.x, 0.0)));
+  sum += texture(u_texture, mapWindowUv(v_uv + vec2(-stepUv.x, -stepUv.y))) * 2.0;
   sum += texture(u_texture, mapWindowUv(v_uv + vec2(0.0, -2.0 * stepUv.y)));
-  sum += texture(u_texture, mapWindowUv(v_uv + vec2(-stepUv.x, 0.0))) * 2.0;
-  sum += texture(u_texture, mapWindowUv(v_uv + vec2(0.0, stepUv.y))) * 2.0;
+  sum += texture(u_texture, mapWindowUv(v_uv + vec2(stepUv.x, -stepUv.y))) * 2.0;
   sum += texture(u_texture, mapWindowUv(v_uv + vec2(2.0 * stepUv.x, 0.0)));
-  sum += texture(u_texture, mapWindowUv(v_uv + stepUv)) * 2.0;
-  sum += texture(u_texture, mapWindowUv(v_uv + vec2(stepUv.x, -stepUv.y)));
+  sum += texture(u_texture, mapWindowUv(v_uv + vec2(stepUv.x, stepUv.y))) * 2.0;
+  sum += texture(u_texture, mapWindowUv(v_uv + vec2(0.0, 2.0 * stepUv.y)));
+  sum += texture(u_texture, mapWindowUv(v_uv + vec2(-stepUv.x, stepUv.y))) * 2.0;
   outColor = sum / 12.0;
 }
 `;
@@ -563,14 +597,16 @@ void main() {
   if (localPos.x < 0.0 || localPos.y < 0.0 || localPos.x > u_rect.z || localPos.y > u_rect.w) discard;
   float r = cornerRadiusFor(localPos, u_rect.zw);
   float d = roundedBoxSdf(localPos - u_rect.zw * 0.5, u_rect.zw * 0.5, r);
-  float coverage = clamp(0.5 - d, 0.0, 1.0) * u_opacity;
-  if (coverage <= 0.0) discard;
+  float coverage = clamp(0.5 - d, 0.0, 1.0);
+  float k = coverage * u_opacity;
+  if (k <= 0.0) discard;
   vec2 windowUv = vec2((frag.x - u_window.x) / u_window.z, 1.0 - (frag.y - u_window.y) / u_window.w);
   vec2 uv = u_uvRect.xy + clamp(windowUv, 0.0, 1.0) * (u_uvRect.zw - u_uvRect.xy);
   vec4 bg = texture(u_texture, uv);
-  vec4 src = mix(bg, u_tintColor, u_tintColor.a);
-  float a = clamp(src.a * coverage, 0.0, 1.0);
-  outColor = vec4(src.rgb * a, a);
+  float t = u_tintColor.a;
+  vec3 srcPremultRgb = u_tintColor.rgb * t + bg.rgb * (1.0 - t);
+  float srcA = t + bg.a * (1.0 - t);
+  outColor = vec4(srcPremultRgb * k, srcA * k);
 }
 `;
 
@@ -824,6 +860,25 @@ function drawQuad(gl, state, count = 4) {
   state.drawCalls += 1;
 }
 
+/**
+ * Runs the backdrop snapshot -> blur chain -> rounded composite for a page-space region.
+ *
+ * Coordinate contract:
+ * - `region`, `rect`, `windowRect`, `radii` are page pixels (top-left origin) in the viewport
+ *   frame, which may be a negative-offset layer viewport (docs/03 6.2): page (x, y) maps to
+ *   framebuffer window coordinates x = viewport.x + x, y = viewport.y + viewport.height - y.
+ * - When no `sourceTexture` is given, the snapshot is copied from the caller's saved DRAW
+ *   framebuffer mapped through the saved viewport. The copy is clipped to the source attachment
+ *   bounds: `sourceBounds: [x0, y0, x1, y1]` (window pixels), else `sourceWidth`/`sourceHeight`
+ *   (attachment size, bounds `[0, 0, w, h]`), else the saved viewport's window extent
+ *   `[vx, vy, vx + vw, vy + vh]`. Callers snapshotting a shifted layer FBO whose attachment is
+ *   smaller than the viewport must pass `sourceWidth`/`sourceHeight` or `sourceBounds`; window
+ *   pixels outside the bounds stay transparent in the snapshot (`result.snapshot.clipped`).
+ * - `targetFramebuffer` composites into the clipped rect sub-viewport (page coordinates mapped
+ *   via `targetViewport` / saved viewport, with optional `targetOriginX`/`targetOriginY`).
+ *   The default framebuffer composites over the full saved viewport with page-coordinate
+ *   `u_quadRect = [0, 0, viewport.width, viewport.height]`.
+ */
 export function runBackdropPass(options = {}) {
   const {
     gl,
@@ -892,6 +947,7 @@ export function runBackdropPass(options = {}) {
   );
 
   const saved = snapshotGLState(gl);
+  const savedViewport = saved.viewport || [0, 0, plan.viewportWidth, plan.viewportHeight];
   const acquiredHandles = [];
   const state = { drawCalls: 0 };
 
@@ -954,38 +1010,94 @@ export function runBackdropPass(options = {}) {
       };
     } else {
       const snapHandle = acquireTracked(ww, wh);
-      const srcX = Math.max(0, Math.min(Math.max(0, plan.viewportWidth - ww), wx));
-      const srcY = Math.max(0, Math.min(Math.max(0, plan.viewportHeight - wh), plan.viewportHeight - (wy + wh)));
-      // Copy from the caller's DRAW framebuffer (explicit null for the default framebuffer).
-      // READ_FRAMEBUFFER must never be the snapshot FBO: its color attachment is the copy target
-      // texture, which would form a WebGL2 feedback loop (INVALID_OPERATION).
-      if (typeof gl.copyTexSubImage2D === 'function') {
-        callIf(gl, 'bindFramebuffer', readTarget, saved.drawFb || null);
-        callIf(gl, 'activeTexture', texture0);
-        callIf(gl, 'bindTexture', textureTarget, snapHandle.texture);
-        gl.copyTexSubImage2D(textureTarget, 0, 0, 0, srcX, srcY, ww, wh);
-        callIf(gl, 'bindTexture', textureTarget, null);
-      } else if (typeof gl.blitFramebuffer === 'function') {
-        callIf(gl, 'bindFramebuffer', readTarget, saved.drawFb || null);
-        callIf(gl, 'bindFramebuffer', drawTarget, snapHandle.framebuffer);
-        gl.blitFramebuffer(
-          srcX,
-          srcY,
-          srcX + ww,
-          srcY + wh,
-          0,
-          0,
-          ww,
-          wh,
-          enumOf(gl, 'COLOR_BUFFER_BIT'),
-          enumOf(gl, 'NEAREST'),
-        );
-      } else {
+      // Page -> saved framebuffer window coordinates (GL bottom-left origin):
+      // windowX = vx + pageX, windowY = vy + vh - pageY. For a full-screen viewport this is
+      // [wx, vh - (wy + wh)]; for a negative-offset layer viewport it is [vx + wx, vy + vh - (wy + wh)].
+      const srcX0 = savedViewport[0] + wx;
+      const srcY0 = savedViewport[1] + savedViewport[3] - (wy + wh);
+      let boundsX0 = savedViewport[0];
+      let boundsY0 = savedViewport[1];
+      let boundsX1 = savedViewport[0] + savedViewport[2];
+      let boundsY1 = savedViewport[1] + savedViewport[3];
+      if (Array.isArray(options.sourceBounds) && options.sourceBounds.length >= 4) {
+        boundsX0 = Number(options.sourceBounds[0]);
+        boundsY0 = Number(options.sourceBounds[1]);
+        boundsX1 = Number(options.sourceBounds[2]);
+        boundsY1 = Number(options.sourceBounds[3]);
+      } else if (options.sourceWidth !== undefined || options.sourceHeight !== undefined) {
+        boundsX0 = 0;
+        boundsY0 = 0;
+        boundsX1 = options.sourceWidth !== undefined ? Number(options.sourceWidth) : savedViewport[2];
+        boundsY1 = options.sourceHeight !== undefined ? Number(options.sourceHeight) : savedViewport[3];
+      }
+      if (![boundsX0, boundsY0, boundsX1, boundsY1].every(Number.isFinite)) {
+        throw new RangeError('runBackdropPass: sourceBounds/sourceWidth/sourceHeight must be finite numbers');
+      }
+      const copyX0 = Math.max(srcX0, boundsX0);
+      const copyY0 = Math.max(srcY0, boundsY0);
+      const copyX1 = Math.min(srcX0 + ww, boundsX1);
+      const copyY1 = Math.min(srcY0 + wh, boundsY1);
+      const copyW = Math.max(0, copyX1 - copyX0);
+      const copyH = Math.max(0, copyY1 - copyY0);
+      const dstX = copyX0 - srcX0;
+      const dstY = copyY0 - srcY0;
+      result.snapshot = {
+        framebuffer: snapHandle.framebuffer,
+        texture: snapHandle.texture,
+        width: ww,
+        height: wh,
+        textureWidth: snapHandle.width,
+        textureHeight: snapHandle.height,
+        sourceX: srcX0,
+        sourceY: srcY0,
+        sourceBounds: [boundsX0, boundsY0, boundsX1, boundsY1],
+        copyX: copyX0,
+        copyY: copyY0,
+        copyWidth: copyW,
+        copyHeight: copyH,
+        dstX,
+        dstY,
+        clipped: copyW !== ww || copyH !== wh,
+      };
+      const canCopy = typeof gl.copyTexSubImage2D === 'function';
+      const canBlit = typeof gl.blitFramebuffer === 'function';
+      if (!canCopy && !canBlit) {
         throw new Error('runBackdropPass: gl.copyTexSubImage2D or gl.blitFramebuffer is required for framebuffer snapshots');
+      }
+      if (copyW > 0 && copyH > 0) {
+        // Copy from the caller's DRAW framebuffer (explicit null for the default framebuffer).
+        // READ_FRAMEBUFFER must never be the snapshot FBO: its color attachment is the copy target
+        // texture, which would form a WebGL2 feedback loop (INVALID_OPERATION).
+        if (canCopy) {
+          callIf(gl, 'bindFramebuffer', readTarget, saved.drawFb || null);
+          callIf(gl, 'activeTexture', texture0);
+          callIf(gl, 'bindTexture', textureTarget, snapHandle.texture);
+          gl.copyTexSubImage2D(textureTarget, 0, dstX, dstY, copyX0, copyY0, copyW, copyH);
+          callIf(gl, 'bindTexture', textureTarget, null);
+        } else {
+          callIf(gl, 'bindFramebuffer', readTarget, saved.drawFb || null);
+          callIf(gl, 'bindFramebuffer', drawTarget, snapHandle.framebuffer);
+          // SCISSOR_TEST applies to blit destination window coordinates; a caller scissor box
+          // (e.g. leftover element clip) would discard the snapshot. Disabled for the blit and
+          // restored by restoreGLState in the outer finally.
+          callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+          gl.blitFramebuffer(
+            copyX0,
+            copyY0,
+            copyX0 + copyW,
+            copyY0 + copyH,
+            dstX,
+            dstY,
+            dstX + copyW,
+            dstY + copyH,
+            enumOf(gl, 'COLOR_BUFFER_BIT'),
+            enumOf(gl, 'NEAREST'),
+          );
+        }
       }
       working = {
         texture: snapHandle.texture,
-        uvRect: [0, 0, ww / snapHandle.width, wh / snapHandle.height],
+        uvRect: [dstX / snapHandle.width, dstY / snapHandle.height, (dstX + ww) / snapHandle.width, (dstY + wh) / snapHandle.height],
         logicalW: ww,
         logicalH: wh,
       };
@@ -1053,10 +1165,11 @@ export function runBackdropPass(options = {}) {
       compQuadRect = [crx, cry, crw, crh];
       callIf(gl, 'bindFramebuffer', drawTarget, targetFramebuffer);
     } else {
-      const sv = saved.viewport || [0, 0, plan.viewportWidth, plan.viewportHeight];
-      const pageTop = plan.viewportHeight - (sv[1] + sv[3]);
-      compViewport = [sv[0], sv[1], sv[2], sv[3]];
-      compQuadRect = [sv[0], pageTop, sv[2], sv[3]];
+      // Default framebuffer: draw over the whole saved viewport. The quad spans page coordinates
+      // [0, 0, viewport.width, viewport.height] (page origin is the viewport's top-left, not the
+      // window origin; a non-zero viewport origin only shifts where the viewport rasterizes).
+      compViewport = [savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]];
+      compQuadRect = [0, 0, savedViewport[2], savedViewport[3]];
       callIf(gl, 'bindFramebuffer', drawTarget, null);
     }
     callIf(gl, 'viewport', compViewport[0], compViewport[1], compViewport[2], compViewport[3]);

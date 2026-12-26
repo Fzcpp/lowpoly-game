@@ -755,7 +755,39 @@ export function createMockGL(options = {}) {
         error('INVALID_OPERATION', 'blitFramebuffer', 'source and destination framebuffer are the same');
         return;
       }
-      const entry = { readFramebuffer: readFb, drawFramebuffer: drawFb, src: [sx0, sy0, sx1, sy1], dst: [dx0, dy0, dx1, dy1], mask, filter };
+      const ndx0 = Math.min(dx0, dx1);
+      const ndy0 = Math.min(dy0, dy1);
+      const ndx1 = Math.max(dx0, dx1);
+      const ndy1 = Math.max(dy0, dy1);
+      // OpenGL ES 3.0: when SCISSOR_TEST is enabled the scissor box clips the blit in
+      // destination window coordinates; otherwise the whole destination rect is written.
+      const scissorTest = state.enabled.has(gl.SCISSOR_TEST);
+      const scissorBox = state.scissorBox.slice();
+      let w0 = ndx0;
+      let h0 = ndy0;
+      let w1 = ndx1;
+      let h1 = ndy1;
+      if (scissorTest) {
+        w0 = Math.max(w0, scissorBox[0]);
+        h0 = Math.max(h0, scissorBox[1]);
+        w1 = Math.min(w1, scissorBox[0] + scissorBox[2]);
+        h1 = Math.min(h1, scissorBox[1] + scissorBox[3]);
+      }
+      const writtenWidth = Math.max(0, w1 - w0);
+      const writtenHeight = Math.max(0, h1 - h0);
+      const entry = {
+        readFramebuffer: readFb,
+        drawFramebuffer: drawFb,
+        src: [sx0, sy0, sx1, sy1],
+        dst: [dx0, dy0, dx1, dy1],
+        mask,
+        filter,
+        scissorTest,
+        scissorBox,
+        writtenWidth,
+        writtenHeight,
+        writtenPixels: writtenWidth * writtenHeight,
+      };
       state.blitHistory.push(entry);
     },
     bindBuffer() {},

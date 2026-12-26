@@ -101,26 +101,73 @@ test('filters: parseCssFilter records unsupported functions and rejects invalid 
   }
 });
 
-test('filters: FILTER_MAX_OPS counts color/opacity ops and reports chain>8 without being inflated by blur', () => {
+test('filters: FILTER_MAX_OPS counts only color matrix steps; opacity() always folds into alpha and never reports chain>8', () => {
   assert.equal(FILTER_MAX_OPS, 8);
-  const eight = 'opacity(0.9)'.repeat(8);
-  const ok8 = parseCssFilter(eight);
-  assert.equal(ok8.supported, true);
-  assert.deepEqual(ok8.unsupported, []);
 
-  const nine = parseCssFilter('opacity(0.9)'.repeat(9));
-  assert.equal(nine.supported, false);
-  assert.ok(nine.unsupported.includes('chain>8'), 'unsupported uses baseline chain>8 label');
-  assert.ok(nine.warnings.includes('chain>8'));
+  // opacity() consumes no matrix slot (baseline parseCssFilterChain folds it into alpha first).
+  const nineOpacity = parseCssFilter('opacity(0.9)'.repeat(9));
+  assert.equal(nineOpacity.supported, true, '9 opacity() calls are within the 8 matrix-step budget');
+  assert.deepEqual(nineOpacity.unsupported, []);
+  approxEqual(nineOpacity.opacity, 0.9 ** 9, 1e-12);
 
-  const withBlur = parseCssFilter('blur(2px) brightness(1) contrast(1) saturate(1) grayscale(0) sepia(0) invert(0) hue-rotate(0deg) opacity(1)');
-  assert.equal(withBlur.supported, true, 'blur does not count toward the 8 color-op limit');
+  const nineMatrix = parseCssFilter('brightness(1.1)'.repeat(9));
+  assert.equal(nineMatrix.supported, false);
+  assert.ok(nineMatrix.unsupported.includes('chain>8'), 'unsupported uses baseline chain>8 label');
+  assert.ok(nineMatrix.warnings.includes('chain>8'));
 
-  const state = buildFilterState('brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1)');
+  const withOpacity = parseCssFilter('blur(2px) brightness(1) contrast(1) saturate(1) grayscale(0) sepia(0) invert(0) hue-rotate(0deg) opacity(1)');
+  assert.equal(withOpacity.supported, true, 'blur and trailing opacity do not count toward the 8-step matrix limit');
+
+  const state = buildFilterState('brightness(1.1)'.repeat(10));
   assert.equal(state.supported, false);
   assert.ok(state.unsupported.includes('chain>8'));
   assert.equal(state.steps.length, 8, 'steps truncated to FILTER_MAX_OPS for shader loop bounds');
   assert.equal(state.truncated, true);
+
+  // 7 matrix steps + 2 opacity(): legal chain; every matrix step (incl. trailing hue-rotate) is kept.
+  const mixed = buildFilterState('opacity(0.5) opacity(0.5) brightness(1.1) contrast(1.1) saturate(1.1) grayscale(0.1) sepia(0.1) invert(0.1) hue-rotate(30deg)');
+  assert.equal(mixed.supported, true);
+  assert.deepEqual(mixed.unsupported, []);
+  assert.equal(mixed.truncated, false);
+  assert.equal(mixed.stepCount, 7);
+  assert.deepEqual(
+    mixed.steps.map((s) => s.name),
+    ['brightness', 'contrast', 'saturate', 'grayscale', 'sepia', 'invert', 'hue-rotate'],
+    'opacity() is folded before the matrix budget; hue-rotate is not dropped',
+  );
+  approxEqual(mixed.alpha, 0.25, 1e-12);
+  const mixedOut = applyFilterMatrix(mixed, [0.2, 0.4, 0.6]);
+  approxArray(mixedOut, [0.09898006805763519, 0.10302494956082611, 0.16533856735561292, 0.25], 1e-9, '7-step clamped chain + alpha 0.25');
+  let ref = [0.2, 0.4, 0.6];
+  for (const [name, value] of [
+    ['brightness', 1.1], ['contrast', 1.1], ['saturate', 1.1], ['grayscale', 0.1],
+    ['sepia', 0.1], ['invert', 0.1], ['hue-rotate', 30],
+  ]) {
+    ref = applyFilterMatrix(filterMatrixFor(name, value), ref).slice(0, 3);
+  }
+  approxArray(mixedOut.slice(0, 3), ref.map((v) => v * 0.25), 1e-12, 'all 7 matrix steps incl. hue-rotate retained');
+
+  // 9 opacity() + 1 matrix step: legal, all opacity factors folded into alpha.
+  const ninePlusOne = buildFilterState('opacity(0.5)'.repeat(9) + 'brightness(2)');
+  assert.equal(ninePlusOne.supported, true);
+  assert.deepEqual(ninePlusOne.unsupported, []);
+  assert.equal(ninePlusOne.truncated, false);
+  assert.equal(ninePlusOne.steps.length, 1);
+  assert.equal(ninePlusOne.steps[0].name, 'brightness');
+  approxEqual(ninePlusOne.alpha, 0.5 ** 9, 1e-15);
+  approxArray(
+    applyFilterMatrix(ninePlusOne, [0.3, 0.3, 0.3]),
+    [0.6 * 0.5 ** 9, 0.6 * 0.5 ** 9, 0.6 * 0.5 ** 9, 0.5 ** 9],
+    1e-12,
+  );
+
+  // Opacity placed after the 8th matrix step still folds into alpha for an over-budget chain.
+  const overflow = buildFilterState('brightness(1)'.repeat(9) + 'opacity(0.5)');
+  assert.equal(overflow.supported, false);
+  assert.ok(overflow.unsupported.includes('chain>8'));
+  assert.equal(overflow.steps.length, 8);
+  assert.equal(overflow.truncated, true);
+  approxEqual(overflow.alpha, 0.5, 1e-12, 'opacity beyond the matrix cap still folds into alpha');
 });
 
 test('filters: blur() sums multiple radii and keeps functions in order while numeric fields summarize', () => {
@@ -289,6 +336,58 @@ test('filters: applyFilterMatrix reads offset/alpha metadata on Array-form matri
   // non-premultiplied input with its own alpha: alpha out = aIn * filterAlpha, RGB premultiplied once
   const withInputAlpha = applyFilterMatrix(buildFilterMatrix('opacity(0.5)'), [1, 0.5, 0.25, 0.8]);
   approxArray(withInputAlpha, [0.4, 0.2, 0.1, 0.4], 1e-12);
+});
+
+test('filters: buildFilterMatrix accepts matrix objects, filterMatrixFor output, array matrices and none/empty CSS defaults', () => {
+  // { matrix, offset, alpha } object (e.g. filterMatrixFor output) must not silently become identity.
+  const contrast = filterMatrixFor('contrast', 0.5);
+  const fromMatrixObj = buildFilterMatrix(contrast);
+  assert.equal(fromMatrixObj.kind, 'filter-steps');
+  assert.equal(fromMatrixObj.steps.length, 1);
+  approxArray(fromMatrixObj.steps[0].matrix, contrast.matrix, 1e-15);
+  approxArray(fromMatrixObj.steps[0].offset, [0.25, 0.25, 0.25], 1e-15);
+  assert.equal(fromMatrixObj.alpha, 1);
+  approxArray(applyFilterMatrix(fromMatrixObj, [0, 0, 0]), [0.25, 0.25, 0.25], 1e-12, 'filterMatrixFor(contrast, 0.5) result applies');
+
+  const explicit = buildFilterMatrix({
+    matrix: filterMatrixFor('brightness', 0.5).matrix,
+    offset: [0.1, 0.2, 0.3],
+    alpha: 0.5,
+  });
+  assert.equal(explicit.steps.length, 1);
+  assert.equal(explicit.alpha, 0.5);
+  approxArray(applyFilterMatrix(explicit, [1, 1, 1]), [0.3, 0.35, 0.4, 0.5], 1e-12, 'matrix + offset + alpha applied and premultiplied');
+
+  // Array-form matrix with own offset/alpha metadata (legacy attachMatrixMeta shape).
+  const metaArray = contrast.matrix.slice();
+  Object.defineProperties(metaArray, {
+    offset: { value: [0.25, 0.25, 0.25], enumerable: false },
+    alpha: { value: 1, enumerable: false },
+  });
+  approxArray(applyFilterMatrix(buildFilterMatrix(metaArray), [0, 0, 0]), [0.25, 0.25, 0.25], 1e-12, 'array-form matrix metadata honored');
+
+  // CSS default filter values return an empty step descriptor instead of throwing.
+  for (const emptyInput of ['none', 'NONE', '', '   ', undefined, null]) {
+    const d = buildFilterMatrix(emptyInput);
+    assert.equal(d.kind, 'filter-steps');
+    assert.deepEqual(d.steps, []);
+    assert.equal(d.alpha, 1);
+    assert.equal(d.stepCount, 0);
+    assert.equal(d.supported, true);
+    assert.equal(d.truncated, false);
+    assert.equal(d.hasColorOps, false);
+    approxArray(applyFilterMatrix(d, [0.2, 0.3, 0.4]), [0.2, 0.3, 0.4], 1e-12);
+  }
+
+  // Invalid matrix shapes still raise structured errors; unknown filter functions report unsupported.
+  assert.throws(() => buildFilterMatrix({ matrix: [1, 0, 0] }), TypeError);
+  assert.throws(() => buildFilterMatrix({ matrix: [1, 0, 0, 0, 1, 0, 0, 0, Number.NaN] }), RangeError);
+  assert.throws(() => buildFilterMatrix([1, 2, 3]), TypeError);
+  assert.throws(() => buildFilterMatrix('nonexistent', 1), RangeError);
+  const unknown = buildFilterMatrix('nonexistent(1)');
+  assert.equal(unknown.supported, false);
+  assert.ok(unknown.unsupported.includes('nonexistent'));
+  assert.deepEqual(unknown.steps, []);
 });
 
 test('filters: composeFilterMatrices multiplies affine steps in order (M2*M1, o2 + M2*o1) and preserves alpha', () => {

@@ -10,6 +10,7 @@ const {
   backdropFilterPassPlan,
   runBackdropPass,
   shaderSources,
+  computeBackdropComposite,
   MAX_GAUSSIAN_KERNEL_TAPS,
 } = blurMod;
 
@@ -42,6 +43,52 @@ function makeTarget(env, width, height) {
   env.gl.framebufferTexture2D(env.gl.DRAW_FRAMEBUFFER, env.gl.COLOR_ATTACHMENT0, env.gl.TEXTURE_2D, tex, 0);
   env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, null);
   return { tex, fb };
+}
+
+function makePixelTarget(env, width, height, rgba) {
+  const target = makeTarget(env, width, height);
+  const data = new Uint8Array(width * height * 4);
+  for (let i = 0; i < width * height; i += 1) {
+    data[i * 4] = rgba[0];
+    data[i * 4 + 1] = rgba[1];
+    data[i * 4 + 2] = rgba[2];
+    data[i * 4 + 3] = rgba[3];
+  }
+  target.tex.pixels = { width, height, data };
+  return target;
+}
+
+// Test-local pixel backing: mirrors copyTexSubImage2D texel transfers into snapshot textures so
+// tests can assert which source pixels the snapshot captured (the helpers mock only validates GL).
+function installPixelCopy(env) {
+  const gl = env.gl;
+  const origCopy = gl.copyTexSubImage2D;
+  gl.copyTexSubImage2D = function pixelCopy(target, level, xoffset, yoffset, x, y, width, height) {
+    const readFb = env.state.framebuffers.read;
+    const srcTex = readFb ? readFb.attachments.get(GL.COLOR_ATTACHMENT0) : null;
+    const dstTex = env.state.texturesByUnit.get(env.state.activeTexture);
+    origCopy.call(this, target, level, xoffset, yoffset, x, y, width, height);
+    if (!srcTex || !srcTex.pixels || !dstTex || !dstTex.storage) return;
+    if (!dstTex.pixels) {
+      dstTex.pixels = {
+        width: dstTex.storage.width,
+        height: dstTex.storage.height,
+        data: new Uint8Array(dstTex.storage.width * dstTex.storage.height * 4),
+      };
+    }
+    const src = srcTex.pixels;
+    const dst = dstTex.pixels;
+    for (let row = 0; row < height; row += 1) {
+      for (let col = 0; col < width; col += 1) {
+        const si = ((y + row) * src.width + (x + col)) * 4;
+        const di = ((yoffset + row) * dst.width + (xoffset + col)) * 4;
+        dst.data[di] = src.data[si];
+        dst.data[di + 1] = src.data[si + 1];
+        dst.data[di + 2] = src.data[si + 2];
+        dst.data[di + 3] = src.data[si + 3];
+      }
+    }
+  };
 }
 
 function evalCompositeSample(draw, pageX, pageY) {
@@ -655,4 +702,209 @@ test('blur: separable kernel two-pass Gaussian approximates known Gaussian impul
   approxEqual(sum(Array.from(h)), 1, 1e-12);
   approxArray([h[30], h[32], h[34]].map((v) => Math.round(v * 1e4)), [Math.round(h[34] * 1e4), Math.round(h[32] * 1e4), Math.round(h[30] * 1e4)], 0);
   void pass;
+});
+
+test('blur: BACKDROP_COMPOSITE_FRAGMENT uses premultiplied over with straight tint; reference function mirrors GLSL', () => {
+  const compact = shaderSources.backdropCompositeFragment.replace(/\s+/g, ' ');
+  for (const line of [
+    'float coverage = clamp(0.5 - d, 0.0, 1.0);',
+    'float k = coverage * u_opacity;',
+    'vec4 bg = texture(u_texture, uv);',
+    'float t = u_tintColor.a;',
+    'vec3 srcPremultRgb = u_tintColor.rgb * t + bg.rgb * (1.0 - t);',
+    'float srcA = t + bg.a * (1.0 - t);',
+    'outColor = vec4(srcPremultRgb * k, srcA * k);',
+  ]) {
+    assert.ok(compact.includes(line), `composite shader must contain: ${line}`);
+  }
+  assert.ok(!compact.includes('mix(bg'), 'non-premultiplied tint must not be mixed straight into premultiplied bg');
+  assert.ok(!compact.includes('src.rgb * a'), 'premultiplied rgb must not be multiplied by alpha a second time');
+
+  const blendOver = (src, dst) => [0, 1, 2, 3].map((i) => src[i] + dst[i] * (1 - src[3]));
+
+  // 1. Transparent bg + 50% red tint -> premultiplied [0.5, 0, 0, 0.5], over transparent dst same.
+  const c1 = computeBackdropComposite({ bg: [0, 0, 0, 0], tintColor: [1, 0, 0, 0.5], coverage: 1, opacity: 1 });
+  approxArray(c1, [0.5, 0, 0, 0.5], 1e-12, 'transparent bg + 50% red tint');
+  approxArray(blendOver(c1, [0, 0, 0, 0]), [0.5, 0, 0, 0.5], 1e-12, 'blended over transparent dst');
+
+  // 2. Premultiplied translucent bg without tint keeps rgb 0.6 (previous bug halved it to 0.3).
+  const c2 = computeBackdropComposite({ bg: [0.6, 0, 0, 0.5], tintColor: [0, 0, 0, 0] });
+  approxArray(c2, [0.6, 0, 0, 0.5], 1e-12, 'premultiplied bg rgb is not multiplied by its alpha twice');
+  approxArray(blendOver(c2, [0, 0, 1, 1]), [0.6, 0, 0.5, 1], 1e-12, 'blended over distinct opaque dst');
+
+  // 3. Opaque 0.8 grey + 25% white tint -> 0.8*0.75 + 0.25 = 0.85 (previous bug 0.8406).
+  const c3 = computeBackdropComposite({ bg: [0.8, 0.8, 0.8, 1], tintColor: [1, 1, 1, 0.25] });
+  approxArray(c3, [0.85, 0.85, 0.85, 1], 1e-12, '0.8 grey + 25% white tint');
+
+  // 4. Coverage and opacity scale premultiplied rgb and alpha together.
+  const c4 = computeBackdropComposite({ bg: [0.8, 0.8, 0.8, 1], tintColor: [0, 0, 0, 0], coverage: 0.5, opacity: 0.5 });
+  approxArray(c4, [0.2, 0.2, 0.2, 0.25], 1e-12, 'k = coverage * opacity');
+  const c5 = computeBackdropComposite({ bg: [0, 0, 0, 0], tintColor: [0.2, 0.4, 0.6, 1] });
+  approxArray(c5, [0.2, 0.4, 0.6, 1], 1e-12, 'opaque tint fully covers transparent bg');
+});
+
+test('blur: DUAL_KAWASE_UP_FRAGMENT taps form a symmetric 12-weight kernel with zero centroid', () => {
+  const src = shaderSources.dualKawaseUpFragment;
+  const tapRe = /texture\(u_texture,\s*mapWindowUv\(v_uv\s*\+\s*vec2\(([^,]+),\s*([^)]+)\)\)\)(?:\s*\*\s*([0-9.]+))?/g;
+  const parseAxis = (expr, axis) => {
+    const compact = expr.replace(/\s+/g, '');
+    if (compact === '0.0' || compact === '0' || compact === '-0.0') return 0;
+    const m = /^([+-])?(?:(\d+(?:\.\d+)?)\*?)?stepUv\.([xy])$/.exec(compact);
+    assert.ok(m, `unexpected kawase up tap expression '${expr}'`);
+    if (m[3] !== axis) return 0;
+    const sign = m[1] === '-' ? -1 : 1;
+    return sign * (m[2] !== undefined ? Number(m[2]) : 1);
+  };
+  const taps = [];
+  let m;
+  while ((m = tapRe.exec(src)) !== null) {
+    taps.push({ dx: parseAxis(m[1], 'x'), dy: parseAxis(m[2], 'y'), w: m[3] !== undefined ? Number(m[3]) : 1 });
+  }
+  assert.equal(taps.length, 8, 'kawase up samples 8 taps');
+  const total = taps.reduce((a, t) => a + t.w, 0);
+  assert.equal(total, 12, 'weights sum to 12 (then divided by 12)');
+  const cx = taps.reduce((a, t) => a + t.w * t.dx, 0) / total;
+  const cy = taps.reduce((a, t) => a + t.w * t.dy, 0) / total;
+  approxEqual(cx, 0, 1e-12, 'x centroid must be 0 (symmetric kernel)');
+  approxEqual(cy, 0, 1e-12, 'y centroid must be 0 (symmetric kernel)');
+  // Linear ramp f(x, y) = 3x - 2y: a symmetric kernel reproduces the center value.
+  const ramp = (dx, dy) => 3 * dx - 2 * dy;
+  const evaluated = taps.reduce((a, t) => a + t.w * ramp(t.dx, t.dy), 0) / total;
+  approxEqual(evaluated, ramp(0, 0), 1e-12, 'linear ramp preserved');
+  const seen = new Set(taps.map((t) => `${t.dx},${t.dy}`));
+  assert.equal(seen.size, 8, 'no duplicate taps');
+  assert.ok(!seen.has('0,0'), 'kawase up has no center tap');
+  assert.ok(seen.has('-2,0') && seen.has('2,0') && seen.has('0,-2') && seen.has('0,2'), 'outer axis taps are symmetric');
+  assert.ok(seen.has('-1,-1') && seen.has('1,-1') && seen.has('1,1') && seen.has('-1,1'), 'diagonal taps cover all four quadrants');
+});
+
+test('blur: blitFramebuffer snapshot fallback disables SCISSOR_TEST so caller scissor does not discard the snapshot', () => {
+  const env = createMockGL({ defaultViewportWidth: 640, defaultViewportHeight: 480 });
+  env.gl.viewport(0, 0, 640, 480);
+  env.gl.enable(env.gl.SCISSOR_TEST);
+  env.gl.scissor(300, 300, 100, 100);
+  delete env.gl.copyTexSubImage2D;
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const res = runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 30, 160, 90], blurPx: 6 });
+  assert.deepEqual(env.errors, []);
+  assert.equal(res.skipped, false);
+  const blit = env.state.blitHistory[0];
+  assert.equal(blit.scissorTest, false, 'snapshot blit must run with SCISSOR_TEST disabled');
+  assert.deepEqual(blit.dst, [0, 0, 182, 112]);
+  assert.equal(blit.writtenPixels, 182 * 112, 'all snapshot texels written despite caller scissor box');
+  assert.equal(env.gl.isEnabled(env.gl.SCISSOR_TEST), true, 'caller SCISSOR_TEST restored');
+  assert.deepEqual(env.state.scissorBox, [300, 300, 100, 100]);
+  assert.equal(env.state.framebuffers.draw, null);
+  assert.equal(env.state.framebuffers.read, null);
+  assert.equal(pool.getStats().inUse, 0);
+
+  // Sanity check the mock's scissor semantics: with SCISSOR_TEST still enabled the same blit writes 0 texels.
+  const probe = createMockGL({ defaultViewportWidth: 640, defaultViewportHeight: 480 });
+  probe.gl.enable(probe.gl.SCISSOR_TEST);
+  probe.gl.scissor(300, 300, 100, 100);
+  probe.gl.blitFramebuffer(0, 0, 182, 112, 0, 0, 182, 112, GL.COLOR_BUFFER_BIT, GL.NEAREST);
+  assert.equal(probe.state.blitHistory[0].writtenPixels, 0, 'scissor outside destination discards a blit');
+});
+
+test('blur: non-zero viewport origin maps snapshot source and default-fb composite through the viewport origin', () => {
+  const env = createMockGL({ defaultViewportWidth: 800, defaultViewportHeight: 600 });
+  const host = makePixelTarget(env, 800, 600, [7, 8, 9, 255]);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.bindFramebuffer(env.gl.READ_FRAMEBUFFER, host.fb);
+  env.gl.viewport(50, 50, 600, 500);
+  installPixelCopy(env);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const res = runBackdropPass({
+    gl: env.gl,
+    fboPool: pool,
+    region: [20, 30, 160, 90],
+    blurPx: 6,
+    targetFramebuffer: null,
+  });
+  assert.deepEqual(env.errors, []);
+  const plan = res.plan;
+  assert.deepEqual(plan.windowRect, [9, 19, 182, 112]);
+  // Page -> window: x = vx + pageX = 50 + 9 = 59; y = vy + vh - (pageY + h) = 50 + 500 - 131 = 419.
+  assert.deepEqual(
+    [res.snapshot.sourceX, res.snapshot.sourceY, res.snapshot.copyWidth, res.snapshot.copyHeight, res.snapshot.dstX, res.snapshot.dstY],
+    [59, 419, 182, 112, 0, 0],
+  );
+  assert.equal(res.snapshot.clipped, false);
+  const copy = env.state.copyHistory[0];
+  assert.deepEqual([copy.srcX, copy.srcY, copy.width, copy.height], [59, 419, 182, 112]);
+  assert.deepEqual([copy.dstX, copy.dstY], [0, 0]);
+
+  // Element center page (100, 75) -> window (150, 475) -> snapshot texel (150-59, 475-419) = (91, 56).
+  const snap = res.snapshot.texture.pixels;
+  assert.ok(snap, 'snapshot texture received pixels');
+  const idx = (56 * res.snapshot.textureWidth + 91) * 4;
+  assert.deepEqual(Array.from(snap.data.slice(idx, idx + 4)), [7, 8, 9, 255], 'snapshot center captured host background, not zeros');
+
+  // Default framebuffer composite: full saved viewport with page-space u_quadRect [0, 0, 600, 500].
+  const composite = env.state.drawHistory[env.state.drawHistory.length - 1];
+  assert.equal(composite.framebuffer, null);
+  assert.deepEqual(composite.viewport, [50, 50, 600, 500]);
+  approxArray(composite.uniforms.u_quadRect, [0, 0, 600, 500], 1e-12, 'u_quadRect spans page coords, not viewport origin');
+  approxArray(composite.uniforms.u_rect, [20, 30, 160, 90], 1e-12);
+  approxArray(composite.uniforms.u_window, [9, 19, 182, 112], 1e-12);
+  const center = evalCompositeSample(composite, 100, 75);
+  approxArray(center.wuv, [0.5, 0.5], 1e-12, 'element center samples window center');
+  approxArray(center.local, [80, 45], 1e-12);
+
+  assert.equal(env.state.framebuffers.draw, host.fb);
+  assert.equal(env.state.framebuffers.read, host.fb);
+  assert.deepEqual(env.state.viewport, [50, 50, 600, 500]);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('blur: layer-shift FBO snapshot clips to the attachment and captures group background pixels', () => {
+  // Mirrors group-layer bounds [200, 50, 120, 80] in a 1280x800 frame:
+  // layerViewport = [-200, -470, 800, 600], attachment = 128x96 (bucket padded from 120x80).
+  const env = createMockGL({ defaultViewportWidth: 1280, defaultViewportHeight: 800 });
+  const layer = makePixelTarget(env, 128, 96, [0, 100, 200, 255]);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, layer.fb);
+  env.gl.bindFramebuffer(env.gl.READ_FRAMEBUFFER, layer.fb);
+  env.gl.viewport(-200, -470, 800, 600);
+  installPixelCopy(env);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const res = runBackdropPass({
+    gl: env.gl,
+    fboPool: pool,
+    region: [200, 50, 120, 80],
+    blurPx: 0,
+    sourceWidth: 128,
+    sourceHeight: 96,
+  });
+  assert.deepEqual(env.errors, []);
+  // Window [198, 48, 124, 84] maps to layer window [-2, -2, 124, 84], clipped to [0, 0, 122, 82]
+  // and written at snapshot offset (2, 2).
+  assert.equal(res.snapshot.sourceX, -2);
+  assert.equal(res.snapshot.sourceY, -2);
+  assert.deepEqual([res.snapshot.copyX, res.snapshot.copyY, res.snapshot.copyWidth, res.snapshot.copyHeight], [0, 0, 122, 82]);
+  assert.deepEqual([res.snapshot.dstX, res.snapshot.dstY], [2, 2]);
+  assert.equal(res.snapshot.clipped, true);
+  assert.deepEqual([res.snapshot.textureWidth, res.snapshot.textureHeight], [128, 96]);
+  const copy = env.state.copyHistory[0];
+  assert.deepEqual([copy.srcX, copy.srcY, copy.width, copy.height], [0, 0, 122, 82], 'copy source stays inside the 128x96 attachment');
+  assert.deepEqual([copy.dstX, copy.dstY], [2, 2]);
+
+  const snap = res.snapshot.texture.pixels;
+  assert.ok(snap, 'snapshot texture received pixels');
+  const readTexel = (x, y) => Array.from(snap.data.slice((y * res.snapshot.textureWidth + x) * 4, (y * res.snapshot.textureWidth + x) * 4 + 4));
+  // Element center page (260, 90) -> layer window (60, 40) -> snapshot texel (2 + 60, 2 + 40).
+  assert.deepEqual(readTexel(62, 42), [0, 100, 200, 255], 'element center carries group background, not zeros');
+  assert.deepEqual(readTexel(0, 0), [0, 0, 0, 0], 'texel outside the attachment remains transparent');
+
+  // Composite writes back into the layer FBO at layer-local rect viewport; uvRect maps the
+  // snapshot window including its (2, 2) offset.
+  const composite = env.state.drawHistory[env.state.drawHistory.length - 1];
+  assert.equal(composite.framebuffer, layer.fb);
+  assert.deepEqual(composite.viewport, [0, 0, 120, 80]);
+  approxArray(composite.uniforms.u_quadRect, [200, 50, 120, 80], 1e-12);
+  approxArray(composite.uniforms.u_uvRect, [2 / 128, 2 / 96, 126 / 128, 86 / 96], 1e-12);
+  approxArray(composite.uniforms.u_window, [198, 48, 124, 84], 1e-12);
+  assert.equal(env.state.framebuffers.draw, layer.fb);
+  assert.equal(env.state.framebuffers.read, layer.fb);
+  assert.deepEqual(env.state.viewport, [-200, -470, 800, 600]);
+  assert.equal(pool.getStats().inUse, 0);
 });

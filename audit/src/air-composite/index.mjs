@@ -16,6 +16,7 @@ export {
   normalizeRect,
   normalizeRadii,
   normalizeTintColor,
+  computeBackdropComposite,
   MAX_GAUSSIAN_KERNEL_RADIUS,
   MAX_GAUSSIAN_KERNEL_TAPS,
 } from './blur.mjs';
