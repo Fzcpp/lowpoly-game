@@ -599,6 +599,66 @@ pub fn build_minimal_ttf_with_cmap_format(format: u16) -> Vec<u8> {
     build_sfnt_with_tables(tables, 0)
 }
 
+fn build_glyf_and_loca(num_glyphs: u16, boxes: &[(u16, [i16; 4])]) -> (Vec<u8>, Vec<u8>) {
+    let mut glyf = Vec::new();
+    let mut loca = Vec::new();
+    for gid in 0..num_glyphs {
+        push_u16(&mut loca, (glyf.len() / 2) as u16);
+        let Some((_, [x_min, y_min, x_max, y_max])) = boxes.iter().find(|(g, _)| *g == gid) else {
+            continue;
+        };
+        let start = glyf.len();
+        push_i16(&mut glyf, 1); // numberOfContours: one rectangle contour
+        push_i16(&mut glyf, *x_min);
+        push_i16(&mut glyf, *y_min);
+        push_i16(&mut glyf, *x_max);
+        push_i16(&mut glyf, *y_max);
+        push_u16(&mut glyf, 3); // endPtsOfContours[0] = 3 (four points)
+        push_u16(&mut glyf, 0); // instructionLength
+        for _ in 0..4 {
+            glyf.push(0x01); // on-curve point, 16-bit signed coordinate deltas
+        }
+        let dx = x_max.wrapping_sub(*x_min);
+        for delta in [*x_min, dx, 0, x_min.wrapping_sub(*x_max)] {
+            push_i16(&mut glyf, delta);
+        }
+        let dy = y_max.wrapping_sub(*y_min);
+        for delta in [*y_min, 0, dy, 0] {
+            push_i16(&mut glyf, delta);
+        }
+        assert_eq!(glyf.len() - start, 34);
+    }
+    push_u16(&mut loca, (glyf.len() / 2) as u16);
+    (glyf, loca)
+}
+
+/// Minimal TTF whose `glyf`/`loca` tables carry a rectangular outline per listed
+/// `(glyph_id, [x_min, y_min, x_max, y_max])` entry; unlisted glyphs stay empty.
+pub fn build_minimal_ttf_with_glyph_boxes(boxes: &[(u16, [i16; 4])]) -> Vec<u8> {
+    let (glyf, loca) = build_glyf_and_loca(4, boxes);
+    let tables = vec![
+        (*b"cmap", build_cmap_format4()),
+        (*b"glyf", glyf),
+        (*b"head", build_head(1000)),
+        (*b"hhea", build_hhea(800, -200, 0, 4)),
+        (*b"hmtx", build_hmtx()),
+        (*b"loca", loca),
+        (*b"maxp", build_maxp(4)),
+        (*b"kern", build_kern_format0()),
+    ];
+    build_sfnt_with_tables(tables, 0)
+}
+
+/// Outlined fixture: glyph 1 ('A') spans negative and positive x/y, glyph 2 ('V') sits in the
+/// positive quadrant, glyph 3 (CJK) carries a full-em box with a negative descender.
+pub fn build_minimal_ttf_with_outlines() -> Vec<u8> {
+    build_minimal_ttf_with_glyph_boxes(&[
+        (1, [-20, -10, 580, 720]),
+        (2, [10, 0, 600, 700]),
+        (3, [0, -120, 1000, 880]),
+    ])
+}
+
 fn build_minimal_ttc_from_faces(face0: &[u8], face1: &[u8]) -> Vec<u8> {
     let header_size = 12 + 4 * 2;
     let face0_base = header_size as u32;
