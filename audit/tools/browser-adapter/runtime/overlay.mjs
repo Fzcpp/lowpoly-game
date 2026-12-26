@@ -1335,25 +1335,25 @@ class AuditOverlay {
     badge.id = BADGE_ID;
     badge.setAttribute('aria-hidden', 'false');
     badge.style.cssText =
-      'position:fixed;right:10px;bottom:8px;z-index:2147483001;pointer-events:none;' +
-      'display:flex;align-items:center;gap:8px;padding:3px 8px;border-radius:999px;' +
-      'background:rgba(8,14,28,.72);color:#cfe6ff;font:12px system-ui,"Microsoft YaHei",sans-serif;' +
+      'position:fixed;right:10px;bottom:4px;z-index:2147483001;pointer-events:auto;' +
+      'display:flex;align-items:center;gap:6px;padding:1px 7px;border-radius:999px;' +
+      'background:rgba(8,14,28,.72);color:#cfe6ff;font:12px/14px system-ui,"Microsoft YaHei",sans-serif;' +
       'box-shadow:0 2px 10px rgba(0,0,0,.35);user-select:none;';
     const label = doc.createElement('span');
     label.textContent = 'Audit UI · WebGL2';
-    label.style.cssText = 'pointer-events:none;';
+    label.style.cssText = 'line-height:14px;';
     const original = computeOriginalHref(this.view);
     const back = doc.createElement('a');
     back.textContent = '切回原版';
     back.href = original;
     back.title = '切回原版：' + original;
-    back.style.cssText = 'color:#35e0ff;text-decoration:none;cursor:pointer;pointer-events:auto;';
+    back.style.cssText = 'color:#35e0ff;text-decoration:none;cursor:pointer;line-height:14px;';
     const hall = doc.createElement('button');
     hall.type = 'button';
     hall.textContent = '大厅';
     hall.style.cssText =
       'color:#35e0ff;background:transparent;border:1px solid rgba(53,224,255,.6);border-radius:999px;' +
-      'padding:1px 8px;cursor:pointer;font:inherit;pointer-events:auto;';
+      'padding:0 6px;line-height:12px;cursor:pointer;font:inherit;';
     hall.addEventListener('click', () => {
       try {
         window.parent.postMessage({ type: 'lowpoly:exit' }, window.location.origin);
