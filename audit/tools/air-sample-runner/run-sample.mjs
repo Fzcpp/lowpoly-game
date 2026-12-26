@@ -9,15 +9,19 @@
  * client in `ws-client.mjs` over `node:net`/`node:crypto` so Node 20 works without
  * `--experimental-websocket`; no Playwright, no third-party dependencies), navigates to the
  * generated runner page, evaluates until `window.__airSample.ready` is set, then collects:
- *   - `window.__airSample` (ready / error / diagnostics / zeroDom / frameCount / mode)
+ *   - `window.__airSample` (ready / error / diagnostics / zeroDom / frameCount / mode /
+ *     runtimeErrors / runtimeErrorCount / webhostErrorCount)
  *   - live page DOM probe (`window.__airSampleProbe()`)
  *   - CDP `Runtime.consoleAPICalled` errors + `Runtime.exceptionThrown` page errors
  *   - `Page.captureScreenshot` PNG bytes
  * The runner viewport `--width/--height/--dpr` is applied to Chrome itself
  * (`--force-device-scale-factor=<dpr>` + `Emulation.setDeviceMetricsOverride`) as well as to the
  * page config. Evidence fails closed: missing / failed game scripts (`diagnostics.scripts.failed`
- * > 0), boot diagnostics errors (`diagnostics.errors` non-empty, `errorCount > 0`), or a
- * `sample.error` while `ready === true` all fail the report.
+ * > 0), boot diagnostics errors (`diagnostics.errors` non-empty, `errorCount > 0`), a
+ * `sample.error` while `ready === true`, accumulated post-boot runtime errors
+ * (`sample.runtimeErrors` / `runtimeErrorCount` / `webhostErrorCount`), and CDP console /
+ * exceptionThrown errors (including events emitted after the sample became ready, captured via
+ * a late sample poll and the live CDP listeners) all fail the report.
  * Pure helpers (Chrome resolution, CDP client, slot guard, child termination, profile cleanup)
  * are reused by import from `tools/air-demo/run-headless.mjs`; that module is never edited.
  *
@@ -323,6 +327,42 @@ function normalizePageError(params) {
 }
 
 /**
+ * Parse the JSON string produced by the in-page `window.__airSample` poll. Returns the
+ * normalized sample record or `null` when the page has not published `__airSample` yet.
+ * Runtime error entries (`runtimeErrors` / `runtimeErrorCount` / `webhostErrorCount`) are
+ * preserved so post-boot failures fail the report closed.
+ */
+export function parseSamplePollValue(rawVal) {
+  if (typeof rawVal !== 'string' || rawVal.length === 0) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(rawVal);
+  } catch {
+    return null;
+  }
+  if (!isObjectLike(parsed) || parsed.present !== true) return null;
+  const runtimeErrors = Array.isArray(parsed.runtimeErrors)
+    ? parsed.runtimeErrors.filter((e) => isObjectLike(e)).slice(0, 32).map((e) => ({
+      source: typeof e.source === 'string' ? e.source : null,
+      phase: typeof e.phase === 'string' ? e.phase : null,
+      message: e.message !== undefined ? String(e.message).slice(0, 400) : null,
+    }))
+    : [];
+  return {
+    ready: parsed.ready === true,
+    error: parsed.error || null,
+    diagnostics: parsed.diagnostics || null,
+    zeroDom: parsed.zeroDom || null,
+    frameCount: typeof parsed.frameCount === 'number' ? parsed.frameCount : null,
+    mode: typeof parsed.mode === 'string' ? parsed.mode : null,
+    baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl : null,
+    runtimeErrors,
+    runtimeErrorCount: typeof parsed.runtimeErrorCount === 'number' ? parsed.runtimeErrorCount : runtimeErrors.length,
+    webhostErrorCount: typeof parsed.webhostErrorCount === 'number' ? parsed.webhostErrorCount : null,
+  };
+}
+
+/**
  * Reduce raw CDP console/pageerror events into the report's console evidence block.
  * Only `error`-typed console messages count as failures; page errors always count.
  */
@@ -387,6 +427,7 @@ export function shapeDiagnosticsSummary(sample) {
   const diag = isObjectLike(s.diagnostics) ? s.diagnostics : null;
   const frames = diag && isObjectLike(diag.frames) ? diag.frames : null;
   const scripts = diag && isObjectLike(diag.scripts) ? diag.scripts : null;
+  const runtimeErrors = Array.isArray(s.runtimeErrors) ? s.runtimeErrors : [];
   const frameCount = typeof s.frameCount === 'number' && Number.isFinite(s.frameCount)
     ? s.frameCount
     : (frames && typeof frames.renderedFrames === 'number' ? frames.renderedFrames : null);
@@ -396,6 +437,12 @@ export function shapeDiagnosticsSummary(sample) {
     state: diag && typeof diag.state === 'string' ? diag.state : null,
     mode: typeof s.mode === 'string' ? s.mode : (diag && typeof diag.mode === 'string' ? diag.mode : null),
     frameCount,
+    runtimeErrorCount: typeof s.runtimeErrorCount === 'number' && Number.isFinite(s.runtimeErrorCount)
+      ? Math.max(s.runtimeErrorCount, runtimeErrors.length)
+      : runtimeErrors.length,
+    webhostErrorCount: typeof s.webhostErrorCount === 'number' && Number.isFinite(s.webhostErrorCount)
+      ? s.webhostErrorCount
+      : null,
     renderedFrames: frames && typeof frames.renderedFrames === 'number' ? frames.renderedFrames : null,
     renderCalls: frames && typeof frames.renderCalls === 'number' ? frames.renderCalls : null,
     uploadedFrames: frames && typeof frames.uploadedFrames === 'number' ? frames.uploadedFrames : null,
@@ -425,8 +472,9 @@ export function shapeDiagnosticsSummary(sample) {
  * screenshotBytes, chromePath, chromeVersion, timedOut, runnerError }`.
  *
  * Fail-closed: failed game scripts (`diagnostics.scripts.failed > 0`), boot diagnostics errors
- * (`diagnostics.errors` non-empty), a `sample.error` while `ready === true`, or missing
- * diagnostics all fail the report even if frames rendered.
+ * (`diagnostics.errors` non-empty), a `sample.error` while `ready === true`, accumulated
+ * post-boot runtime errors (`sample.runtimeErrors` / `runtimeErrorCount` / `webhostErrorCount`),
+ * CDP console/page errors, or missing diagnostics all fail the report even if frames rendered.
  */
 export function buildSampleReport(captured = {}, options = {}) {
   const cap = isObjectLike(captured) ? captured : {};
@@ -483,6 +531,25 @@ export function buildSampleReport(captured = {}, options = {}) {
     reasons.push(`boot diagnostics errors: ${diagnostics.errorCount}${samples ? ` (${samples.slice(0, 300)})` : ''}`);
     failures.push('diagnostics-errors');
   }
+  const runtimeErrorList = sample && Array.isArray(sample.runtimeErrors) ? sample.runtimeErrors : [];
+  const runtimeErrorCount = sample && typeof sample.runtimeErrorCount === 'number' && Number.isFinite(sample.runtimeErrorCount)
+    ? Math.max(sample.runtimeErrorCount, runtimeErrorList.length)
+    : runtimeErrorList.length;
+  const webhostErrorCount = sample && typeof sample.webhostErrorCount === 'number' && Number.isFinite(sample.webhostErrorCount)
+    ? sample.webhostErrorCount
+    : 0;
+  if (runtimeErrorCount > 0 || webhostErrorCount > 0) {
+    const total = Math.max(runtimeErrorCount, webhostErrorCount);
+    const first = runtimeErrorList[0];
+    const firstText = isObjectLike(first)
+      ? `${typeof first.phase === 'string' && first.phase ? `${first.phase}: ` : ''}${first.message !== undefined ? String(first.message) : ''}`
+      : (first !== undefined && first !== null ? String(first) : '');
+    const detail = firstText
+      ? ` (${firstText.slice(0, 300)})`
+      : (webhostErrorCount > 0 ? ` (webhost reported ${webhostErrorCount} error(s))` : '');
+    reasons.push(`post-boot runtime errors: ${total}${detail}`);
+    failures.push('runtime-errors');
+  }
   if (sample && sample.ready === true && diagnostics.present !== true) {
     reasons.push('boot diagnostics missing for ready sample (fail-closed)');
     failures.push('diagnostics');
@@ -535,6 +602,20 @@ export function buildSampleReport(captured = {}, options = {}) {
     chromePath: typeof cap.chromePath === 'string' ? cap.chromePath : null,
     chromeVersion: typeof cap.chromeVersion === 'string' ? cap.chromeVersion : null,
     diagnostics,
+    runtimeErrors: {
+      count: runtimeErrorCount,
+      webhostErrorCount,
+      errors: runtimeErrorList.slice(0, 10).map((e) => {
+        if (isObjectLike(e)) {
+          return {
+            source: typeof e.source === 'string' ? e.source : null,
+            phase: typeof e.phase === 'string' ? e.phase : null,
+            message: e.message !== undefined ? String(e.message).slice(0, 400) : null,
+          };
+        }
+        return { source: null, phase: null, message: String(e).slice(0, 400) };
+      }),
+    },
     sampleError: sample && isObjectLike(sample.error)
       ? { name: sample.error.name ?? null, code: sample.error.code ?? null, message: sample.error.message ?? null }
       : null,
@@ -738,6 +819,8 @@ export async function captureSampleInChrome(options, deps = {}) {
       'JSON.stringify((() => {',
       '  const s = window.__airSample || null;',
       '  if (!s) return { present: false };',
+      '  if (typeof s.refreshDiagnostics === "function") { try { s.refreshDiagnostics(); } catch (e) {} }',
+      '  const errors = Array.isArray(s.runtimeErrors) ? s.runtimeErrors.slice(0, 32) : [];',
       '  return {',
       '    present: true,',
       '    ready: s.ready === true,',
@@ -746,33 +829,22 @@ export async function captureSampleInChrome(options, deps = {}) {
       '    zeroDom: s.zeroDom || null,',
       '    frameCount: typeof s.frameCount === "number" ? s.frameCount : null,',
       '    mode: typeof s.mode === "string" ? s.mode : null,',
-      '    baseUrl: typeof s.baseUrl === "string" ? s.baseUrl : null',
+      '    baseUrl: typeof s.baseUrl === "string" ? s.baseUrl : null,',
+      '    runtimeErrors: errors,',
+      '    runtimeErrorCount: typeof s.runtimeErrorCount === "number" ? s.runtimeErrorCount : null,',
+      '    webhostErrorCount: typeof s.webhostErrorCount === "number" ? s.webhostErrorCount : null',
       '  };',
       '})())',
     ].join('\n');
     while (Date.now() < bootDeadline) {
       const evalRes = await cdp.send('Runtime.evaluate', { expression: pollExpression, returnByValue: true }, sessionId);
       const rawVal = evalRes && evalRes.result ? evalRes.result.value : null;
-      if (typeof rawVal === 'string' && rawVal.length > 0) {
-        try {
-          const parsed = JSON.parse(rawVal);
-          if (parsed && parsed.present === true) {
-            sample = {
-              ready: parsed.ready === true,
-              error: parsed.error || null,
-              diagnostics: parsed.diagnostics || null,
-              zeroDom: parsed.zeroDom || null,
-              frameCount: typeof parsed.frameCount === 'number' ? parsed.frameCount : null,
-              mode: typeof parsed.mode === 'string' ? parsed.mode : null,
-              baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl : null,
-            };
-            partial.sample = sample;
-            if (sample.ready) break;
-            if (sample.error) break;
-          }
-        } catch {
-          // Retry next poll.
-        }
+      const parsed = parseSamplePollValue(rawVal);
+      if (parsed) {
+        sample = parsed;
+        partial.sample = sample;
+        if (sample.ready) break;
+        if (sample.error) break;
       }
       await sleep(100);
     }
@@ -811,6 +883,25 @@ export async function captureSampleInChrome(options, deps = {}) {
       screenshotBytes = null;
     }
     partial.screenshotBytes = screenshotBytes;
+
+    // Re-poll the live sample after the screenshot wait so post-ready runtime failures
+    // (e.g. a game loop that throws on a later frame) are collected before the report.
+    try {
+      const lateRes = await cdp.send('Runtime.evaluate', { expression: pollExpression, returnByValue: true }, sessionId);
+      const late = parseSamplePollValue(lateRes && lateRes.result ? lateRes.result.value : null);
+      if (late && sample) {
+        if (!sample.error && late.error) sample.error = late.error;
+        if (late.diagnostics) sample.diagnostics = late.diagnostics;
+        if (typeof late.frameCount === 'number') sample.frameCount = late.frameCount;
+        if (typeof late.mode === 'string' && late.mode) sample.mode = late.mode;
+        if (late.runtimeErrors.length >= (sample.runtimeErrors || []).length) sample.runtimeErrors = late.runtimeErrors;
+        if (typeof late.runtimeErrorCount === 'number') sample.runtimeErrorCount = Math.max(late.runtimeErrorCount, sample.runtimeErrorCount || 0);
+        if (typeof late.webhostErrorCount === 'number') sample.webhostErrorCount = Math.max(late.webhostErrorCount, sample.webhostErrorCount || 0);
+        partial.sample = sample;
+      }
+    } catch {
+      // Keep the pre-screenshot sample snapshot.
+    }
 
     return {
       chromePath: options.chromePath,

@@ -6,7 +6,9 @@
  *   `/game/<id>/...`            -> the sample game site directory: the server's mounted `gameId`
  *                                  maps to its configured `gameDir`; any other valid `<id>`
  *                                  maps to `<gamesRoot>/<id>/site` (so `?game=<id>` on the
- *                                  runner page works without restarting the server)
+ *                                  runner page works without restarting the server). Directory
+ *                                  requests (`/game/<id>/`) resolve `index.html`, else the
+ *                                  `lowpoly.json` `entry` (when declared), else `game.html`.
  *   `/src/...`                  -> `audit/src/...` (browser ESM for the boot + webhost stack)
  *   `/crates/...`               -> `audit/crates/...` (e.g. audit_font_shaper.wasm)
  *   `/tools/air-sample-runner/...` -> `audit/tools/air-sample-runner/...` (browser-boot.mjs)
@@ -17,6 +19,8 @@
  * rejection, parent-segment rejection on the raw (pre-normalization) pathname, case-insensitive
  * containment on Windows, and a realpath symlink-escape check. Only GET/HEAD are served;
  * everything is `cache-control: no-store` so the runner page can bust caches with a `?v=` query.
+ * Request handling is exception-isolated: invalid `?game=` queries and synchronous renderer
+ * throws return 400/500 responses instead of killing the server process.
  *
  * Pure Node built-ins only; no third-party dependencies.
  *
@@ -249,6 +253,7 @@ export function resolveSamplePath(rawUrl, options = {}) {
       scopedRoot = gamesRoot;
     }
     rel = segments.slice(2).join('/') || 'index.html';
+    const directoryRequest = segments.length <= 2 || pathname.endsWith('/');
     const filePath = path.resolve(mountDir, rel);
     if (!isPathInside(mountDir, filePath)) {
       return { ok: false, status: 403, reason: 'resolved path escapes mount root' };
@@ -261,6 +266,7 @@ export function resolveSamplePath(rawUrl, options = {}) {
       mount,
       requestedGameId,
       scopedRoot,
+      directoryRequest,
       cacheBust,
       query,
     };
@@ -285,12 +291,78 @@ export function resolveSamplePath(rawUrl, options = {}) {
   return { ok: true, filePath, rootDir: mountDir, relativePath: rel, mount, cacheBust, query };
 }
 
+/**
+ * Resolve the directory entry HTML for a `/game/<id>/` directory request. `resolveSamplePath`
+ * defaults directory requests to `index.html`, but several sample sites declare
+ * `"entry": "game.html"` in `lowpoly.json` and ship only `game.html` (e.g. crossy-road,
+ * flippy-knife, random-dice, sheep-sheep). For directory requests (`/game/<id>/` or the
+ * trailing-slash form) prefer `index.html`, then the declared `lowpoly.json` entry, then
+ * `game.html`; explicit file requests are returned unchanged. Returns a copy with the chosen
+ * `filePath`/`relativePath` plus `entryFallback` when a fallback was selected.
+ *
+ * Options: `{ statSync, existsSync, readLowpolyEntry }` (defaults to real fs; tests may inject).
+ */
+export function resolveGameEntryPath(resolved, options = {}) {
+  if (!resolved || resolved.ok !== true || resolved.mount !== 'game') return resolved;
+  if (resolved.directoryRequest !== true || resolved.relativePath !== 'index.html') return resolved;
+  const rootDir = typeof resolved.rootDir === 'string' ? resolved.rootDir : '';
+  if (!rootDir) return resolved;
+  const statSync = options.statSync || fs.statSync;
+  const existsSync = options.existsSync || fs.existsSync;
+  const isFile = (p) => {
+    try {
+      return statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
+
+  const names = ['index.html'];
+  let declared = typeof options.readLowpolyEntry === 'function'
+    ? options.readLowpolyEntry()
+    : (typeof options.lowpolyEntry === 'string' ? options.lowpolyEntry : null);
+  if (declared === null) {
+    try {
+      const lowpolyPath = path.resolve(rootDir, '..', 'lowpoly.json');
+      if (existsSync(lowpolyPath)) {
+        const parsed = JSON.parse(fs.readFileSync(lowpolyPath, 'utf8'));
+        if (parsed && typeof parsed.entry === 'string') declared = parsed.entry;
+      }
+    } catch {
+      declared = null;
+    }
+  }
+  if (typeof declared === 'string') names.push(declared);
+  names.push('game.html');
+
+  for (const name of names) {
+    if (typeof name !== 'string' || !/^[A-Za-z0-9._-]+$/.test(name) || name === '.' || name === '..') continue;
+    const candidate = path.resolve(rootDir, name);
+    if (!isPathInside(rootDir, candidate)) continue;
+    if (!isFile(candidate)) continue;
+    if (name === resolved.relativePath) return resolved;
+    return {
+      ...resolved,
+      filePath: candidate,
+      relativePath: name,
+      entryFallback: name,
+    };
+  }
+  return resolved;
+}
+
 function sendText(res, status, text, extraHeaders = {}) {
-  res.writeHead(status, {
-    'content-type': 'text/plain; charset=utf-8',
-    'cache-control': 'no-store',
-    ...extraHeaders,
-  });
+  if (res.writableEnded) return;
+  try {
+    res.writeHead(status, {
+      'content-type': 'text/plain; charset=utf-8',
+      'cache-control': 'no-store',
+      ...extraHeaders,
+    });
+  } catch {
+    try { res.destroy(); } catch { /* ignore */ }
+    return;
+  }
   res.end(text);
 }
 
@@ -313,6 +385,19 @@ export function createSampleRequestHandler(options = {}) {
     : null;
 
   return function sampleRequestHandler(req, res) {
+    try {
+      handleSampleRequest(req, res);
+    } catch (err) {
+      // Never let a request-handling exception crash the static server process.
+      if (!res.writableEnded && !res.headersSent) {
+        sendText(res, 500, `request failed: ${err && err.message ? err.message : String(err)}\n`);
+      } else if (!res.writableEnded) {
+        try { res.destroy(); } catch { /* ignore */ }
+      }
+    }
+  };
+
+  function handleSampleRequest(req, res) {
     const method = String(req.method || 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') {
       sendText(res, 405, 'method not allowed\n', { allow: 'GET, HEAD' });
@@ -326,10 +411,13 @@ export function createSampleRequestHandler(options = {}) {
       return;
     }
 
-    const resolved = resolveSamplePath(req.url || '/', resolveOpts);
+    let resolved = resolveSamplePath(req.url || '/', resolveOpts);
     if (!resolved.ok) {
       sendText(res, resolved.status || 400, `${resolved.reason || 'bad request'}\n`);
       return;
+    }
+    if (!resolved.virtualRunner) {
+      resolved = resolveGameEntryPath(resolved);
     }
 
     if (resolved.virtualRunner) {
@@ -337,24 +425,37 @@ export function createSampleRequestHandler(options = {}) {
         sendText(res, 404, 'runner page renderer not configured\n');
         return;
       }
-      const baseUrl = `http://${req.headers.host || '127.0.0.1'}`;
-      Promise.resolve(renderRunnerPage({
-        gameId,
-        gameDir: resolveGameSiteDir(gameId, resolveOpts),
-        baseUrl,
-        query: resolved.query || {},
-        pathname: reqPathOnly,
-      })).then((html) => {
+      const baseUrl = `http://${(req.headers && req.headers.host) || '127.0.0.1'}`;
+      let rendered;
+      try {
+        // renderRunnerPage may throw synchronously for invalid query config (e.g. bad ?game=).
+        rendered = renderRunnerPage({
+          gameId,
+          gameDir: resolveGameSiteDir(gameId, resolveOpts),
+          baseUrl,
+          query: resolved.query || {},
+          pathname: reqPathOnly,
+        });
+      } catch (err) {
+        const status = err instanceof TypeError ? 400 : 500;
+        sendText(res, status, `runner page render failed: ${err && err.message ? err.message : String(err)}\n`);
+        return;
+      }
+      Promise.resolve(rendered).then((html) => {
         if (res.writableEnded) return;
         const body = Buffer.from(String(html), 'utf8');
-        res.writeHead(200, {
-          'content-type': 'text/html; charset=utf-8',
-          'content-length': String(body.byteLength),
-          'cache-control': 'no-store',
-          'access-control-allow-origin': '*',
-        });
-        if (method === 'HEAD') res.end();
-        else res.end(body);
+        try {
+          res.writeHead(200, {
+            'content-type': 'text/html; charset=utf-8',
+            'content-length': String(body.byteLength),
+            'cache-control': 'no-store',
+            'access-control-allow-origin': '*',
+          });
+          if (method === 'HEAD') res.end();
+          else res.end(body);
+        } catch {
+          try { res.destroy(); } catch { /* ignore */ }
+        }
       }).catch((err) => {
         if (res.writableEnded) return;
         sendText(res, 500, `runner page render failed: ${err && err.message ? err.message : String(err)}\n`);
@@ -398,7 +499,7 @@ export function createSampleRequestHandler(options = {}) {
     });
     if (method === 'HEAD') res.end();
     else res.end(body);
-  };
+  }
 }
 
 /**

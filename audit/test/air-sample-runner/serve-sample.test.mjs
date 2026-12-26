@@ -13,6 +13,7 @@ import {
   validateGameId,
   resolveGameSiteDir,
   resolveSamplePath,
+  resolveGameEntryPath,
   startSampleServer,
 } from '../../tools/air-sample-runner/serve-sample.mjs';
 import { renderRunnerPage } from '../../tools/air-sample-runner/runner-page.mjs';
@@ -361,4 +362,163 @@ test('serve-sample: startSampleServer honors a configured port and custom runner
       await srv.close();
     }
   });
+});
+
+test('serve-sample: invalid ?game= query returns 400 without crashing the server', async () => {
+  await withTempGameDir(async (gameDir) => {
+    const srv = await startSampleServer({
+      gameDir,
+      gameId: 'brick-breaker',
+      gamesRoot: path.join(gameDir, '..', 'no-games'),
+      port: 0,
+      host: '127.0.0.1',
+    });
+    try {
+      for (const rawPath of ['/runner?game=bad!id', '/runner?game=..%2f..', '/runner?game=a%2Fb']) {
+        const bad = await fetch(`${srv.url}${rawPath}`);
+        assert.equal(bad.status, 400, rawPath);
+        const text = await bad.text();
+        assert.match(text, /runner page render failed|game id/);
+      }
+      // The same server process keeps serving subsequent requests.
+      const runner = await fetch(`${srv.url}/runner?game=brick-breaker`);
+      assert.equal(runner.status, 200);
+      assert.ok((await runner.text()).includes('/game/brick-breaker/'));
+      const js = await fetch(`${srv.url}/game/brick-breaker/game.js`);
+      assert.equal(js.status, 200);
+      assert.ok((await js.text()).includes('__gameBooted'));
+      const head = await fetch(`${srv.url}/runner`);
+      assert.equal(head.status, 200);
+      await head.text();
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
+test('serve-sample: synchronous runner renderer throws become 4xx/5xx responses, not process crashes', async () => {
+  await withTempGameDir(async (gameDir) => {
+    const srv = await startSampleServer({
+      gameDir,
+      gameId: 'brick-breaker',
+      port: 0,
+      host: '127.0.0.1',
+      renderRunnerPage: (ctx) => {
+        if (ctx.query && ctx.query.fail === 'type') throw new TypeError('bad runner query');
+        if (ctx.query && ctx.query.fail === 'boom') throw new Error('renderer exploded');
+        return '<!doctype html><html><body>ok</body></html>';
+      },
+    });
+    try {
+      const typeFail = await fetch(`${srv.url}/runner?fail=type`);
+      assert.equal(typeFail.status, 400);
+      assert.match(await typeFail.text(), /bad runner query/);
+      const boom = await fetch(`${srv.url}/runner?fail=boom`);
+      assert.equal(boom.status, 500);
+      assert.match(await boom.text(), /renderer exploded/);
+      const ok = await fetch(`${srv.url}/runner`);
+      assert.equal(ok.status, 200);
+      assert.match(await ok.text(), /<body>ok<\/body>/);
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
+test('serve-sample: resolveGameEntryPath falls back from index.html to game.html / lowpoly entry for directory requests', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'air-sample-entry-'));
+  try {
+    const site = path.join(root, 'site');
+    fs.mkdirSync(site, { recursive: true });
+    fs.writeFileSync(path.join(site, 'game.html'), '<html><body>game entry</body></html>', 'utf8');
+    fs.writeFileSync(path.join(root, 'lowpoly.json'), JSON.stringify({ entry: 'game.html' }), 'utf8');
+    const baseResolved = {
+      ok: true,
+      mount: 'game',
+      rootDir: site,
+      filePath: path.join(site, 'index.html'),
+      relativePath: 'index.html',
+      directoryRequest: true,
+    };
+    const fallback = resolveGameEntryPath(baseResolved);
+    assert.equal(fallback.filePath, path.join(site, 'game.html'));
+    assert.equal(fallback.relativePath, 'game.html');
+    assert.equal(fallback.entryFallback, 'game.html');
+
+    // Explicit file requests are never rewritten.
+    const explicit = resolveGameEntryPath({ ...baseResolved, directoryRequest: false });
+    assert.equal(explicit.filePath, path.join(site, 'index.html'));
+
+    // Declared lowpoly entry wins over game.html when index.html is absent.
+    fs.writeFileSync(path.join(site, 'alt.html'), '<html><body>alt</body></html>', 'utf8');
+    fs.writeFileSync(path.join(root, 'lowpoly.json'), JSON.stringify({ entry: 'alt.html' }), 'utf8');
+    const declared = resolveGameEntryPath(baseResolved);
+    assert.equal(declared.filePath, path.join(site, 'alt.html'));
+
+    // Traversal-shaped lowpoly entry values are ignored.
+    fs.writeFileSync(path.join(root, 'lowpoly.json'), JSON.stringify({ entry: '../escape.html' }), 'utf8');
+    const ignored = resolveGameEntryPath(baseResolved);
+    assert.equal(ignored.filePath, path.join(site, 'game.html'));
+
+    // index.html present always wins.
+    fs.writeFileSync(path.join(site, 'index.html'), '<html><body>index</body></html>', 'utf8');
+    const index = resolveGameEntryPath(baseResolved);
+    assert.equal(index.filePath, path.join(site, 'index.html'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('serve-sample: HTTP serves game.html-only games at the /game/<id>/ baseUrl used by the runner', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'air-sample-htmlfallback-'));
+  const gamesRoot = path.join(root, 'games');
+  writeGameSite(path.join(gamesRoot, 'brick-breaker', 'site'), makeGameDirFiles());
+  writeGameSite(path.join(gamesRoot, 'crossy-road', 'site'), {
+    'game.html': '<!doctype html><html><body><canvas id="crossy"></canvas><script src="game.js"></script></body></html>',
+    'game.js': 'globalThis.__whichGame = "crossy-road";',
+  });
+  fs.writeFileSync(path.join(gamesRoot, 'crossy-road', 'lowpoly.json'), JSON.stringify({ entry: 'game.html' }), 'utf8');
+  writeGameSite(path.join(gamesRoot, 'sheep-sheep', 'site'), {
+    'alt.html': '<!doctype html><html><body>ALT_ENTRY</body></html>',
+    'game.html': '<!doctype html><html><body>GAME_FALLBACK</body></html>',
+  });
+  fs.writeFileSync(path.join(gamesRoot, 'sheep-sheep', 'lowpoly.json'), JSON.stringify({ entry: 'alt.html' }), 'utf8');
+  const srv = await startSampleServer({
+    gameId: 'brick-breaker',
+    gameDir: path.join(gamesRoot, 'brick-breaker', 'site'),
+    gamesRoot,
+    port: 0,
+    host: '127.0.0.1',
+  });
+  try {
+    const runner = await fetch(`${srv.url}/runner?game=crossy-road`);
+    assert.equal(runner.status, 200);
+    const html = await runner.text();
+    assert.ok(html.includes('/game/crossy-road/'));
+    const baseMatch = /http:\/\/127\.0\.0\.1:\d+\/game\/crossy-road\//.exec(html);
+    assert.ok(baseMatch, 'runner page must carry the crossy-road baseUrl');
+
+    // This is the exact URL createAirGameBoot fetches for the game HTML.
+    const baseRes = await fetch(baseMatch[0]);
+    assert.equal(baseRes.status, 200);
+    assert.match(await baseRes.text(), /id="crossy"/);
+    assert.match(baseRes.headers.get('content-type') || '', /text\/html/);
+
+    const bare = await fetch(`${srv.url}/game/crossy-road`);
+    assert.equal(bare.status, 200);
+    assert.match(await bare.text(), /crossy/);
+    const head = await fetch(`${srv.url}/game/crossy-road/`, { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal((await head.arrayBuffer()).byteLength, 0);
+    const explicitMissing = await fetch(`${srv.url}/game/crossy-road/index.html`);
+    assert.equal(explicitMissing.status, 404);
+
+    // Declared lowpoly entry takes precedence over the generic game.html fallback.
+    const sheep = await fetch(`${srv.url}/game/sheep-sheep/`);
+    assert.equal(sheep.status, 200);
+    assert.match(await sheep.text(), /ALT_ENTRY/);
+  } finally {
+    await srv.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

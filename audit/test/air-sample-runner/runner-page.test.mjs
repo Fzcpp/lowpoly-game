@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import {
   renderRunnerPage,
@@ -17,7 +20,124 @@ import {
   resolveShaperWasmUrl,
   sampleFailureFromDiagnostics,
 } from '../../tools/air-sample-runner/browser-boot.mjs';
-import { createFakeBootFactory, createFakePageGlobals, makePassingProbe } from './fixtures.mjs';
+import { buildSampleReport, runSample } from '../../tools/air-sample-runner/run-sample.mjs';
+import { createAirWebHost } from '../../src/air-webhost/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import {
+  createFakeBootFactory,
+  createFakePageGlobals,
+  createFakeSampleServer,
+  createFakeSlot,
+  createFakeWebhostScheduler,
+  makePassingProbe,
+  makePassingSample,
+  makePassingScreenshotBytes,
+} from './fixtures.mjs';
+
+/**
+ * Minimal boot wiring a real air-webhost (real VirtualDocument + real virtual timer/event
+ * system) around the runner's injected evaluator, with only the AIR assembly mocked away.
+ * `getDiagnostics` reports rendered frames lazily so the runner's frame wait can be pumped.
+ */
+function createRealWebhostBootFactory(html, scheduler) {
+  return function createBoot(input) {
+    const doc = buildDocumentFromHtml(html);
+    const host = createAirWebHost({
+      doc,
+      env: input.env,
+      viewport: input.viewport,
+      baseUrl: input.baseUrl,
+      scheduler,
+    });
+    let polls = 0;
+    return {
+      webhost: host,
+      window: host.window,
+      async init() {
+        await host.runScripts({ stopOnError: false, evaluator: input.options.evaluator });
+      },
+      async start() {
+        this.started = true;
+      },
+      getDiagnostics() {
+        const rendered = Math.min(polls, 10);
+        polls += 1;
+        return {
+          version: 'air-web-boot/1',
+          state: 'ready',
+          mode: 'canvas2d',
+          baseUrl: input.baseUrl,
+          viewport: { ...input.viewport },
+          frames: { renderedFrames: rendered, renderCalls: rendered, uploadedFrames: rendered, presentedFrames: rendered },
+          scripts: { executed: 1, failed: 0, skipped: 0, stopped: false, entries: [] },
+          errors: [],
+        };
+      },
+      dispose() {
+        host.dispose();
+        return { disposed: true };
+      },
+    };
+  };
+}
+
+async function driveBootToSettlement(promise, { drainRaf, onIteration }) {
+  let settled = false;
+  let value = null;
+  let failure = null;
+  promise.then((v) => { settled = true; value = v; }, (e) => { settled = true; failure = e; });
+  for (let i = 0; i < 80 && !settled; i += 1) {
+    if (onIteration) onIteration(i);
+    await new Promise((r) => setTimeout(r, 0));
+    drainRaf(1000 + i);
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  if (failure) throw failure;
+  if (!settled) throw new Error('boot did not settle within pump budget');
+  return value;
+}
+
+async function runSampleWithCapturedSample(sample) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'air-sample-runtime-'));
+  try {
+    const reportPath = path.join(tmpDir, 'out', 'report.json');
+    return await runSample({
+      gameId: 'brick-breaker',
+      reportPath,
+      ignoreBrowserLocks: true,
+      existsSync: () => true,
+      statSync: () => ({ isFile: () => true }),
+      env: {},
+    }, {
+      startServerFn: async () => createFakeSampleServer({}),
+      acquireBrowserSlot: async () => createFakeSlot(),
+      captureFn: async () => ({
+        chromePath: 'C:/fake/chrome.exe',
+        chromeVersion: 'Chrome/159.0',
+        sample,
+        probe: makePassingProbe(),
+        screenshotBytes: makePassingScreenshotBytes(),
+        consoleMessages: [],
+        pageErrors: [],
+        timedOut: false,
+      }),
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function reportForSample(sample) {
+  return buildSampleReport({
+    gameId: 'brick-breaker',
+    baseUrl: sample.baseUrl,
+    sample,
+    probe: makePassingProbe(),
+    screenshotBytes: makePassingScreenshotBytes(),
+    consoleMessages: [],
+    pageErrors: [],
+  }, { minFrames: 3 });
+}
 
 test('runner-page: renderRunnerPage emits boot module import, game base URL, and config JSON', () => {
   const html = renderRunnerPage({
@@ -467,4 +587,240 @@ test('browser-boot: module source is browser-safe (no node: imports, no package 
   assert.ok(imports.some((s) => s.includes('src/air-web-boot/index.mjs')));
   // Fixture probe sanity: the shared passing probe matches the zero-DOM evaluator expectations.
   assert.equal(makePassingProbe().visibleNonCanvasCount, 0);
+});
+
+test('browser-boot: throwing requestAnimationFrame callback fails closed before ready', async () => {
+  const scheduler = createFakeWebhostScheduler();
+  const { globals, drainRaf } = createFakePageGlobals();
+  const html = '<!doctype html><html><body><canvas id="c"></canvas><script>'
+    + 'requestAnimationFrame(function () { throw new Error("RAF_BOOM"); });'
+    + '</script></body></html>';
+  let caught = null;
+  try {
+    await driveBootToSettlement(bootSampleInPage({
+      globals,
+      baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
+      createBoot: createRealWebhostBootFactory(html, scheduler),
+      shaperWasmBytes: new Uint8Array([1]),
+      minFrames: 3,
+      timeoutMs: 5000,
+    }), { drainRaf, onIteration: () => scheduler.runFrames() });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, 'expected boot to reject on a throwing rAF callback');
+  assert.equal(caught.code, 'SAMPLE_SCRIPT_FAILED');
+  assert.match(caught.message, /RAF_BOOM/);
+
+  const sample = globals.window.__airSample;
+  assert.equal(sample.ready, false);
+  assert.equal(sample.error.code, 'SAMPLE_SCRIPT_FAILED');
+  assert.ok(sample.runtimeErrorCount >= 1);
+  assert.ok(sample.webhostErrorCount >= 1);
+  const rAFError = sample.runtimeErrors.find((e) => /RAF_BOOM/.test(e.message || ''));
+  assert.ok(rAFError, JSON.stringify(sample.runtimeErrors));
+  assert.equal(rAFError.source, 'webhost');
+  assert.equal(rAFError.phase, 'animation-frame');
+
+  const report = reportForSample(sample);
+  assert.equal(report.pass, false);
+  assert.ok(report.failedChecks.includes('runtime-errors'));
+  assert.match(report.reasons.join('\n'), /post-boot runtime errors/);
+  assert.equal(report.runtimeErrors.count >= 1, true);
+
+  const result = await runSampleWithCapturedSample(sample);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.report.pass, false);
+  assert.ok(result.report.failedChecks.includes('runtime-errors'));
+});
+
+test('browser-boot: throwing setTimeout callback fails closed before ready', async () => {
+  const scheduler = createFakeWebhostScheduler();
+  const { globals, drainRaf } = createFakePageGlobals();
+  const html = '<!doctype html><html><body><canvas id="c"></canvas><script>'
+    + 'setTimeout(function () { throw new Error("TIMER_BOOM"); }, 20);'
+    + '</script></body></html>';
+  let caught = null;
+  try {
+    await driveBootToSettlement(bootSampleInPage({
+      globals,
+      baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
+      createBoot: createRealWebhostBootFactory(html, scheduler),
+      shaperWasmBytes: new Uint8Array([1]),
+      minFrames: 3,
+      timeoutMs: 5000,
+    }), {
+      drainRaf,
+      onIteration: (i) => {
+        scheduler.runFrames();
+        if (i >= 1) scheduler.advance(25);
+      },
+    });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, 'expected boot to reject on a throwing timer callback');
+  assert.equal(caught.code, 'SAMPLE_SCRIPT_FAILED');
+  assert.match(caught.message, /TIMER_BOOM/);
+
+  const sample = globals.window.__airSample;
+  assert.equal(sample.ready, false);
+  const timerError = sample.runtimeErrors.find((e) => /TIMER_BOOM/.test(e.message || ''));
+  assert.ok(timerError, JSON.stringify(sample.runtimeErrors));
+  assert.equal(timerError.source, 'webhost');
+  assert.equal(timerError.phase, 'timeout');
+
+  const report = reportForSample(sample);
+  assert.equal(report.pass, false);
+  assert.ok(report.failedChecks.includes('runtime-errors'));
+  const result = await runSampleWithCapturedSample(sample);
+  assert.equal(result.exitCode, 1);
+});
+
+test('browser-boot: throwing DOMContentLoaded listener is captured and fails closed', async () => {
+  const scheduler = createFakeWebhostScheduler();
+  const { globals, drainRaf } = createFakePageGlobals();
+  const html = '<!doctype html><html><body><canvas id="c"></canvas><script>'
+    + 'document.addEventListener("DOMContentLoaded", function () { throw new Error("DCL_BOOM"); });'
+    + '</script></body></html>';
+  let caught = null;
+  try {
+    await driveBootToSettlement(bootSampleInPage({
+      globals,
+      baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
+      createBoot: createRealWebhostBootFactory(html, scheduler),
+      shaperWasmBytes: new Uint8Array([1]),
+      minFrames: 3,
+      timeoutMs: 5000,
+    }), { drainRaf, onIteration: () => scheduler.runFrames() });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, 'expected boot to reject on a throwing DOMContentLoaded listener');
+  assert.equal(caught.code, 'SAMPLE_SCRIPT_FAILED');
+  assert.match(caught.message, /DCL_BOOM/);
+
+  const sample = globals.window.__airSample;
+  assert.equal(sample.ready, false);
+  assert.equal(sample.webhostErrorCount, 0);
+  const listenerError = sample.runtimeErrors.find((e) => /DCL_BOOM/.test(e.message || ''));
+  assert.ok(listenerError, JSON.stringify(sample.runtimeErrors));
+  assert.equal(listenerError.source, 'virtual-document');
+  assert.equal(listenerError.phase, 'DOMContentLoaded');
+
+  const report = reportForSample(sample);
+  assert.equal(report.pass, false);
+  assert.ok(report.failedChecks.includes('runtime-errors'));
+  const result = await runSampleWithCapturedSample(sample);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.report.pass, false);
+});
+
+test('browser-boot: virtual console.error and window error listeners fail closed', async () => {
+  const scheduler = createFakeWebhostScheduler();
+  for (const [name, script, expectedSource] of [
+    ['console.error', 'console.error("CONSOLE_BOOM");', 'virtual-console'],
+    ['window error listener', 'window.addEventListener("load", function () { throw new Error("WINDOW_LISTENER_BOOM"); });', 'virtual-window'],
+  ]) {
+    const { globals, drainRaf } = createFakePageGlobals();
+    const html = `<!doctype html><html><body><canvas id="c"></canvas><script>${script}</script></body></html>`;
+    let caught = null;
+    try {
+      await driveBootToSettlement(bootSampleInPage({
+        globals,
+        baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
+        createBoot: createRealWebhostBootFactory(html, scheduler),
+        shaperWasmBytes: new Uint8Array([1]),
+        minFrames: 3,
+        timeoutMs: 5000,
+      }), { drainRaf, onIteration: () => scheduler.runFrames() });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, `expected failure for ${name}`);
+    const sample = globals.window.__airSample;
+    assert.equal(sample.ready, false);
+    assert.ok(sample.runtimeErrors.some((e) => e.source === expectedSource), `${name}: ${JSON.stringify(sample.runtimeErrors)}`);
+    assert.equal(reportForSample(sample).pass, false);
+  }
+});
+
+test('browser-boot: real page window error and unhandledrejection fail closed and listeners clean up on dispose', async () => {
+  for (const [eventType, event, expectedSource, pattern] of [
+    ['error', { message: 'PAGE_BOOM' }, 'window', /PAGE_BOOM/],
+    ['unhandledrejection', { reason: new Error('REJECTION_BOOM') }, 'unhandledrejection', /REJECTION_BOOM/],
+  ]) {
+    const { globals, windowObj, drainRaf, emitWindowEvent } = createFakePageGlobals();
+    const baseCreate = createFakeBootFactory({ frames: 5 });
+    const createBoot = (input) => {
+      const boot = baseCreate(input);
+      const init = boot.init.bind(boot);
+      boot.init = async () => {
+        await init();
+        emitWindowEvent(eventType, event);
+      };
+      return boot;
+    };
+    let caught = null;
+    try {
+      await driveBootToSettlement(bootSampleInPage({
+        globals,
+        baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
+        createBoot,
+        shaperWasmBytes: new Uint8Array([1]),
+        minFrames: 3,
+        timeoutMs: 5000,
+      }), { drainRaf });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, `expected failure for page ${eventType}`);
+    assert.equal(caught.code, 'SAMPLE_SCRIPT_FAILED');
+    const sample = windowObj.__airSample;
+    assert.equal(sample.ready, false);
+    const recorded = sample.runtimeErrors.find((e) => e.source === expectedSource);
+    assert.ok(recorded, JSON.stringify(sample.runtimeErrors));
+    assert.match(recorded.message, pattern);
+    const report = reportForSample(sample);
+    assert.equal(report.pass, false);
+    assert.ok(report.failedChecks.includes('runtime-errors'));
+    const result = await runSampleWithCapturedSample(sample);
+    assert.equal(result.exitCode, 1);
+  }
+
+  // Listeners are removed on dispose so later page events do not mutate the sample.
+  const { globals, windowObj, drainRaf, emitWindowEvent } = createFakePageGlobals();
+  const okPromise = bootSampleInPage({
+    globals,
+    baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
+    createBoot: createFakeBootFactory({ frames: 5 }),
+    shaperWasmBytes: new Uint8Array([1]),
+    minFrames: 3,
+    timeoutMs: 5000,
+  });
+  const { sample } = await driveBootToSettlement(okPromise, { drainRaf });
+  assert.equal(sample.ready, true);
+  assert.equal(sample.runtimeErrorCount, 0);
+  sample.dispose();
+  emitWindowEvent('error', { message: 'AFTER_DISPOSE' });
+  emitWindowEvent('unhandledrejection', { reason: 'AFTER_DISPOSE_REJ' });
+  assert.equal(sample.runtimeErrorCount, 0);
+  assert.equal(windowObj.__airSample.runtimeErrors.length, 0);
+});
+
+test('browser-boot: sampleFailureFromDiagnostics rejects runtime error records and sample objects', () => {
+  assert.equal(sampleFailureFromDiagnostics({ scripts: { failed: 0 }, errors: [] }, []), null);
+  const withRuntime = sampleFailureFromDiagnostics(
+    { scripts: { failed: 0 }, errors: [] },
+    [{ source: 'webhost', phase: 'animation-frame', message: 'RAF_BOOM' }],
+  );
+  assert.match(withRuntime, /1 runtime error\(s\): animation-frame: RAF_BOOM/);
+  const fromSample = sampleFailureFromDiagnostics(
+    { scripts: { failed: 0 }, errors: [] },
+    { runtimeErrors: [{ phase: 'timeout', message: 'TIMER_BOOM' }] },
+  );
+  assert.match(fromSample, /TIMER_BOOM/);
+
+  const passSample = makePassingSample();
+  assert.equal(reportForSample(passSample).pass, true);
 });

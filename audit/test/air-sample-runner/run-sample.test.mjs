@@ -12,6 +12,7 @@ import {
   canonicalizePathForGuard,
   formatSampleHelp,
   parseSampleArgs,
+  parseSamplePollValue,
   protectedSampleInputDirs,
   resolveSampleOutputPaths,
   runSample,
@@ -734,4 +735,207 @@ test('run-sample: captureSampleInChrome applies dpr to emulation + Chrome args a
     sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))),
   });
   assert.equal(cdpFactory2.created[0].factoryOptions.WebSocket, CustomWebSocket);
+});
+
+test('run-sample: parseSamplePollValue keeps runtime error evidence and rejects non-present values', () => {
+  assert.equal(parseSamplePollValue(null), null);
+  assert.equal(parseSamplePollValue('not-json'), null);
+  assert.equal(parseSamplePollValue(JSON.stringify({ present: false })), null);
+  const parsed = parseSamplePollValue(JSON.stringify({
+    present: true,
+    ready: false,
+    error: { code: 'SAMPLE_SCRIPT_FAILED', message: 'boom' },
+    frameCount: 2,
+    runtimeErrors: [{ source: 'webhost', phase: 'animation-frame', message: 'RAF_BOOM', extra: 'dropped' }],
+    runtimeErrorCount: 3,
+    webhostErrorCount: 2,
+  }));
+  assert.equal(parsed.ready, false);
+  assert.equal(parsed.frameCount, 2);
+  assert.equal(parsed.runtimeErrorCount, 3);
+  assert.equal(parsed.webhostErrorCount, 2);
+  assert.deepEqual(parsed.runtimeErrors, [{ source: 'webhost', phase: 'animation-frame', message: 'RAF_BOOM' }]);
+  const defaulted = parseSamplePollValue(JSON.stringify({
+    present: true,
+    ready: true,
+    runtimeErrors: [{ phase: 'timeout', message: 'TIMER_BOOM' }],
+  }));
+  assert.equal(defaulted.runtimeErrorCount, 1);
+  assert.equal(defaulted.webhostErrorCount, null);
+});
+
+test('run-sample: buildSampleReport fails closed on accumulated runtime errors and webhost errors', () => {
+  const base = {
+    gameId: 'brick-breaker',
+    baseUrl: 'http://127.0.0.1:0',
+    probe: makePassingProbe(),
+    screenshotBytes: makePassingScreenshotBytes(),
+    consoleMessages: [],
+    pageErrors: [],
+  };
+  const withRuntime = {
+    ...makePassingSample(),
+    runtimeErrors: [{ source: 'webhost', phase: 'animation-frame', message: 'RAF_BOOM' }],
+    runtimeErrorCount: 1,
+    webhostErrorCount: 1,
+  };
+  let report = buildSampleReport({ ...base, sample: withRuntime }, { minFrames: 3 });
+  assert.equal(report.pass, false);
+  assert.ok(report.failedChecks.includes('runtime-errors'));
+  assert.match(report.reasons.join('\n'), /post-boot runtime errors: 1 \(animation-frame: RAF_BOOM\)/);
+  assert.equal(report.runtimeErrors.count, 1);
+  assert.equal(report.runtimeErrors.webhostErrorCount, 1);
+  assert.equal(report.diagnostics.runtimeErrorCount, 1);
+  assert.equal(report.diagnostics.webhostErrorCount, 1);
+
+  // Even a sample carrying only the webhost error counter (no error message list) fails closed.
+  const webhostOnly = { ...makePassingSample(), webhostErrorCount: 2 };
+  report = buildSampleReport({ ...base, sample: webhostOnly }, { minFrames: 3 });
+  assert.equal(report.pass, false);
+  assert.ok(report.failedChecks.includes('runtime-errors'));
+  assert.match(report.reasons.join('\n'), /webhost reported 2 error\(s\)/);
+
+  // Passing sample with zero runtime errors stays green.
+  report = buildSampleReport({ ...base, sample: makePassingSample() }, { minFrames: 3 });
+  assert.equal(report.pass, true);
+});
+
+test('run-sample: captureSampleInChrome records post-ready CDP exceptionThrown/console errors during capture', async () => {
+  const child = createFakeChromeChild();
+  const cdpFactory = createFakeCdpFactory({
+    sample: makePassingSample(),
+    onSend: (client, method) => {
+      if (method === 'Page.captureScreenshot') {
+        client.emit('Runtime.exceptionThrown', {
+          exceptionDetails: { text: 'Uncaught', exception: { description: 'Error: POST_READY_BOOM' } },
+        });
+        client.emit('Runtime.consoleAPICalled', { type: 'error', args: [{ value: 'post-ready console error' }] });
+      }
+    },
+  });
+  const result = await captureSampleInChrome({
+    chromePath: 'C:/fake/chrome.exe',
+    url: 'http://127.0.0.1:0/runner',
+    timeoutMs: 5000,
+  }, {
+    spawn: () => child,
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({ Browser: 'Chrome/159.0' }) }),
+    cdpFactory,
+    sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))),
+  });
+  assert.equal(result.sample.ready, true);
+  assert.equal(result.pageErrors.length, 1);
+  assert.match(result.pageErrors[0].text, /POST_READY_BOOM/);
+  assert.deepEqual(result.consoleMessages.map((m) => m.text), ['post-ready console error']);
+
+  const report = buildSampleReport({
+    gameId: 'brick-breaker',
+    baseUrl: 'http://127.0.0.1:0',
+    sample: result.sample,
+    probe: result.probe,
+    screenshotBytes: result.screenshotBytes,
+    consoleMessages: result.consoleMessages,
+    pageErrors: result.pageErrors,
+  }, { minFrames: 3 });
+  assert.equal(report.pass, false);
+  assert.ok(report.failedChecks.includes('console'));
+  assert.match(report.reasons.join('\n'), /uncaught page errors reported: 1/);
+  assert.match(report.reasons.join('\n'), /console errors reported: 1/);
+});
+
+test('run-sample: captureSampleInChrome late poll merges post-ready runtime errors from the sample', async () => {
+  const child = createFakeChromeChild();
+  let samplePolls = 0;
+  const cdpFactory = () => {
+    const client = createFakeCdpFactory({ sample: makePassingSample() })('ws://fake', {});
+    const originalSend = client.send.bind(client);
+    client.send = async (method, params, sessionId) => {
+      const expr = String((params && params.expression) || '');
+      if (method === 'Runtime.evaluate' && expr.includes('__airSample')) {
+        samplePolls += 1;
+        const payload = samplePolls === 1
+          ? { present: true, ready: true, diagnostics: makePassingSample().diagnostics, frameCount: 5, runtimeErrors: [], runtimeErrorCount: 0, webhostErrorCount: 0 }
+          : {
+            present: true,
+            ready: true,
+            diagnostics: makePassingSample().diagnostics,
+            frameCount: 6,
+            runtimeErrors: [{ source: 'webhost', phase: 'animation-frame', message: 'LATE_FRAME_BOOM' }],
+            runtimeErrorCount: 1,
+            webhostErrorCount: 1,
+          };
+        return { result: { value: JSON.stringify(payload) } };
+      }
+      return originalSend(method, params, sessionId);
+    };
+    return client;
+  };
+  const result = await captureSampleInChrome({
+    chromePath: 'C:/fake/chrome.exe',
+    url: 'http://127.0.0.1:0/runner',
+    timeoutMs: 5000,
+  }, {
+    spawn: () => child,
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({ Browser: 'Chrome/159.0' }) }),
+    cdpFactory,
+    sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))),
+  });
+  assert.equal(samplePolls >= 2, true, 'expected at least one late poll after screenshot');
+  assert.equal(result.sample.runtimeErrorCount, 1);
+  assert.equal(result.sample.webhostErrorCount, 1);
+  assert.equal(result.sample.runtimeErrors[0].message, 'LATE_FRAME_BOOM');
+
+  const report = buildSampleReport({
+    gameId: 'brick-breaker',
+    baseUrl: 'http://127.0.0.1:0',
+    sample: result.sample,
+    probe: result.probe,
+    screenshotBytes: result.screenshotBytes,
+    consoleMessages: [],
+    pageErrors: [],
+  }, { minFrames: 3 });
+  assert.equal(report.pass, false);
+  assert.ok(report.failedChecks.includes('runtime-errors'));
+  assert.match(report.reasons.join('\n'), /LATE_FRAME_BOOM/);
+});
+
+test('run-sample: runSample exits 1 when captured sample has runtime errors after ready', async () => {
+  await withTempDir('air-sample-run-', async (tmpDir) => {
+    const reportPath = path.join(tmpDir, 'out', 'report.json');
+    const server = createFakeSampleServer({});
+    const slot = createFakeSlot();
+    const sample = {
+      ...makePassingSample(),
+      runtimeErrors: [{ source: 'webhost', phase: 'animation-frame', message: 'RAF_BOOM' }],
+      runtimeErrorCount: 1,
+      webhostErrorCount: 1,
+    };
+    const result = await runSample({
+      gameId: 'brick-breaker',
+      reportPath,
+      ignoreBrowserLocks: true,
+      existsSync: () => true,
+      statSync: () => ({ isFile: () => true }),
+      env: {},
+    }, {
+      startServerFn: async () => server,
+      acquireBrowserSlot: async () => slot,
+      captureFn: async () => ({
+        chromePath: 'C:/fake/chrome.exe',
+        chromeVersion: 'Chrome/159.0',
+        sample,
+        probe: makePassingProbe(),
+        screenshotBytes: makePassingScreenshotBytes(),
+        consoleMessages: [],
+        pageErrors: [],
+        timedOut: false,
+      }),
+    });
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.report.pass, false);
+    assert.ok(result.report.failedChecks.includes('runtime-errors'));
+    const written = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    assert.equal(written.pass, false);
+    assert.equal(written.runtimeErrors.count, 1);
+  });
 });

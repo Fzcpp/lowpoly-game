@@ -10,7 +10,9 @@
  *
  * Query parameters (all optional):
  *   ?game=<id>            sample game id served under `/game/<id>/` (default from the server);
- *                         any valid id is served from the configured games root (`games/<id>/site`)
+ *                         any valid id is served from the configured games root
+ *                         (`games/<id>/site`; directory requests resolve index.html, the
+ *                         lowpoly.json entry, or game.html)
  *   ?v=<cache-bust>       forwarded cache-bust stamp (cosmetic; server serves no-store anyway)
  *   ?width=&height=&dpr=  runner viewport (default 1000x900 dpr 1)
  *   ?min-frames=<n>       rendered frames required for `window.__airSample.ready`

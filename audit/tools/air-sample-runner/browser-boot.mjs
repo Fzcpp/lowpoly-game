@@ -11,11 +11,13 @@
  * while the real page document only ever hosts the single AIR screen canvas.
  *
  * Evidence surface: `window.__airSample` is the live sample record
- * `{ ready, error, diagnostics, zeroDom, frameCount, mode, baseUrl }` carrying two methods
- * (`refreshDiagnostics()` re-reads boot diagnostics + DOM probe, `dispose()` disposes the boot);
- * the JSON fields are refreshed as the boot settles and `JSON.stringify(window.__airSample)`
- * serializes only the data fields. `window.__airSampleProbe()` returns the live page DOM probe
- * (canvas count, visible non-canvas elements) consumed by the Node CDP runner.
+ * `{ ready, error, diagnostics, zeroDom, frameCount, mode, baseUrl, runtimeErrors,
+ * runtimeErrorCount, webhostErrorCount }` carrying two methods (`refreshDiagnostics()` re-reads
+ * boot diagnostics, runtime error sources and DOM probe, `dispose()` disposes the boot and
+ * removes the real-window error listeners); the JSON fields are refreshed as the boot settles
+ * and `JSON.stringify(window.__airSample)` serializes only the data fields.
+ * `window.__airSampleProbe()` returns the live page DOM probe (canvas count, visible non-canvas
+ * elements) consumed by the Node CDP runner.
  *
  * Script evaluation: `createAirGameBoot` requires an injected evaluator. `evaluateGameScript`
  * compiles each game script with `new Function` (never ambient `eval` on the page global scope)
@@ -29,9 +31,17 @@
  * function scope (top-level `var`/`let` do not leak between script elements the way a classic
  * browser would share them); bundled single-file games are unaffected.
  *
- * Script failures fail closed: `scriptErrors` defaults to `'throw'` (the upstream boot default)
- * and even with `'record'` the boot fails when diagnostics report failed scripts or boot errors,
- * so `window.__airSample.ready` is never `true` for a game whose scripts failed.
+ * Script/runtime failures fail closed: `scriptErrors` defaults to `'throw'` (the upstream boot
+ * default) and even with `'record'` the boot fails when diagnostics report failed scripts or
+ * boot errors, so `window.__airSample.ready` is never `true` for a game whose scripts failed.
+ * Post-boot runtime failures fail closed too: `boot.webhost.errors` (rAF / timer / interval /
+ * lifecycle callbacks), virtual console error entries, listener exceptions routed through the
+ * virtual event targets (document / window / element listeners, including `DOMContentLoaded`),
+ * and real page window `error` / `unhandledrejection` events are accumulated into
+ * `sample.runtimeErrors` (`runtimeErrorCount` / `webhostErrorCount`) and checked before
+ * `sample.ready` is set. Each entry is `{ source, phase, message }`; `source` is one of
+ * `webhost`, `virtual-console`, `virtual-event`, `virtual-document`, `virtual-window`,
+ * `window`, `unhandledrejection`.
  *
  * Browser module: zero `node:` imports, no third-party dependencies. All host capabilities are
  * reached through the injected `globals` object (defaults to `globalThis`) so pure Node tests
@@ -45,6 +55,7 @@ export const SHAPER_WASM_PATH = '/crates/audit-font-shaper/dist/audit_font_shape
 export const DEFAULT_SAMPLE_VIEWPORT = Object.freeze({ width: 1000, height: 900, dpr: 1 });
 export const DEFAULT_MIN_FRAMES = 3;
 export const DEFAULT_BOOT_TIMEOUT_MS = 15000;
+export const MAX_RUNTIME_ERRORS = 32;
 
 const SAMPLE_ERROR_CODES = Object.freeze({
   BASE_URL_REQUIRED: 'SAMPLE_BASE_URL_REQUIRED',
@@ -451,27 +462,40 @@ function zeroDomFromProbe(probe) {
 }
 
 /**
- * Inspect boot diagnostics for script/initialization failures that must fail the sample closed.
- * Returns a human-readable reason string, or `null` when no failure is recorded.
+ * Inspect boot diagnostics and collected runtime errors for script/initialization/runtime
+ * failures that must fail the sample closed. `extraErrors` accepts an array of runtime error
+ * records (or a sample object carrying `runtimeErrors`). Returns a human-readable reason
+ * string, or `null` when no failure is recorded.
  */
-export function sampleFailureFromDiagnostics(diagnostics) {
-  if (!isObjectLike(diagnostics)) return null;
+export function sampleFailureFromDiagnostics(diagnostics, extraErrors) {
   const issues = [];
-  const scripts = isObjectLike(diagnostics.scripts) ? diagnostics.scripts : null;
-  if (scripts && typeof scripts.failed === 'number' && scripts.failed > 0) {
-    const entries = Array.isArray(scripts.entries) ? scripts.entries : [];
-    const failedEntry = entries.find((entry) => entry && entry.status === 'failed');
-    const src = failedEntry && typeof failedEntry.src === 'string' && failedEntry.src.length > 0
-      ? ` (${failedEntry.src})`
-      : '';
-    issues.push(`${scripts.failed} game script(s) failed${src}`);
+  if (isObjectLike(diagnostics)) {
+    const scripts = isObjectLike(diagnostics.scripts) ? diagnostics.scripts : null;
+    if (scripts && typeof scripts.failed === 'number' && scripts.failed > 0) {
+      const entries = Array.isArray(scripts.entries) ? scripts.entries : [];
+      const failedEntry = entries.find((entry) => entry && entry.status === 'failed');
+      const src = failedEntry && typeof failedEntry.src === 'string' && failedEntry.src.length > 0
+        ? ` (${failedEntry.src})`
+        : '';
+      issues.push(`${scripts.failed} game script(s) failed${src}`);
+    }
+    if (Array.isArray(diagnostics.errors) && diagnostics.errors.length > 0) {
+      const first = diagnostics.errors[0];
+      const firstMessage = isObjectLike(first) && typeof first.message === 'string'
+        ? first.message
+        : String(first);
+      issues.push(`${diagnostics.errors.length} boot error(s): ${firstMessage}`);
+    }
   }
-  if (Array.isArray(diagnostics.errors) && diagnostics.errors.length > 0) {
-    const first = diagnostics.errors[0];
-    const firstMessage = isObjectLike(first) && typeof first.message === 'string'
-      ? first.message
+  const runtimeList = Array.isArray(extraErrors)
+    ? extraErrors
+    : (isObjectLike(extraErrors) && Array.isArray(extraErrors.runtimeErrors) ? extraErrors.runtimeErrors : []);
+  if (runtimeList.length > 0) {
+    const first = runtimeList[0];
+    const firstMessage = isObjectLike(first)
+      ? `${typeof first.phase === 'string' && first.phase ? `${first.phase}: ` : ''}${first.message !== undefined ? String(first.message) : ''}`
       : String(first);
-    issues.push(`${diagnostics.errors.length} boot error(s): ${firstMessage}`);
+    issues.push(`${runtimeList.length} runtime error(s): ${firstMessage}`);
   }
   return issues.length > 0 ? issues.join('; ') : null;
 }
@@ -513,6 +537,8 @@ export async function bootSampleInPage(options = {}) {
   const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_BOOT_TIMEOUT_MS;
 
   let boot = null;
+  const runtimeErrors = [];
+  let runtimeErrorTotal = 0;
   const sample = {
     ready: false,
     error: null,
@@ -521,7 +547,183 @@ export async function bootSampleInPage(options = {}) {
     frameCount: 0,
     mode,
     baseUrl,
+    runtimeErrors: [],
+    runtimeErrorCount: 0,
+    webhostErrorCount: 0,
   };
+
+  function recordRuntimeError(source, phase, message) {
+    runtimeErrorTotal += 1;
+    if (runtimeErrors.length >= MAX_RUNTIME_ERRORS) return;
+    let text;
+    if (message && typeof message === 'object') {
+      text = typeof message.message === 'string' ? message.message : errorMessageOf(message);
+    } else if (message === undefined || message === null) {
+      text = '';
+    } else {
+      text = String(message);
+    }
+    runtimeErrors.push({
+      source: String(source || 'runtime'),
+      phase: String(phase || 'error'),
+      message: text.slice(0, 400),
+    });
+  }
+
+  // Real page window errors / unhandled rejections never enter the virtual host error list;
+  // listen on the actual page window (and the globals object when distinct) so they fail the
+  // sample closed too.
+  const realWin = isObjectLike(globals.window) ? globals.window : globals;
+  const pageListenerTargets = [];
+  for (const target of [realWin, globals]) {
+    if (isObjectLike(target) && typeof target.addEventListener === 'function' && !pageListenerTargets.includes(target)) {
+      pageListenerTargets.push(target);
+    }
+  }
+  const onPageError = (event) => {
+    const e = isObjectLike(event) ? event : {};
+    const err = isObjectLike(e.error) ? e.error : null;
+    const message = typeof e.message === 'string' && e.message.length > 0
+      ? e.message
+      : (err && typeof err.message === 'string' ? err.message : String(e.error === undefined ? 'window error' : e.error));
+    recordRuntimeError('window', 'error', message);
+  };
+  const onPageRejection = (event) => {
+    const e = isObjectLike(event) ? event : {};
+    const reason = 'reason' in e ? e.reason : e;
+    const message = isObjectLike(reason) && typeof reason.message === 'string' ? reason.message : String(reason);
+    recordRuntimeError('unhandledrejection', 'unhandledrejection', message);
+  };
+  for (const target of pageListenerTargets) {
+    try {
+      target.addEventListener('error', onPageError);
+      target.addEventListener('unhandledrejection', onPageRejection);
+    } catch {
+      // Ignore targets that reject listeners.
+    }
+  }
+  function removePageListeners() {
+    for (const target of pageListenerTargets) {
+      try {
+        if (typeof target.removeEventListener === 'function') {
+          target.removeEventListener('error', onPageError);
+          target.removeEventListener('unhandledrejection', onPageRejection);
+        }
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+
+  // Instrument the virtual window/document listener entry points and air-vnode's event error
+  // handler (element listeners) so post-evaluation listener throws (e.g. DOMContentLoaded)
+  // are recorded instead of being swallowed by the virtual event dispatch. Installed from the
+  // default evaluator before each script runs and idempotent per target.
+  const wrappedListenerTargets = new WeakSet();
+  const hookedVirtualDocs = new WeakSet();
+  const captureOf = (opts) => (typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture));
+  function wrapVirtualListenerTarget(target, label) {
+    if (!isObjectLike(target) || wrappedListenerTargets.has(target)) return;
+    if (typeof target.addEventListener !== 'function') return;
+    wrappedListenerTargets.add(target);
+    const cache = new Map();
+    const keyOf = (type, opts) => `${String(type)}:${captureOf(opts) ? '1' : '0'}`;
+    const originalAdd = target.addEventListener;
+    const originalRemove = typeof target.removeEventListener === 'function' ? target.removeEventListener : null;
+    try {
+      target.addEventListener = function airSampleWrappedAdd(type, listener, opts) {
+        if (typeof listener !== 'function') return originalAdd.call(this, type, listener, opts);
+        const key = keyOf(type, opts);
+        let bucket = cache.get(key);
+        if (!bucket) {
+          bucket = new Map();
+          cache.set(key, bucket);
+        }
+        let wrapped = bucket.get(listener);
+        if (!wrapped) {
+          wrapped = function airSampleWrappedListener(event) {
+            try {
+              return listener.call(this, event);
+            } catch (err) {
+              recordRuntimeError(label, String(type), err);
+              throw err;
+            }
+          };
+          bucket.set(listener, wrapped);
+        }
+        return originalAdd.call(this, type, wrapped, opts);
+      };
+      if (originalRemove) {
+        target.removeEventListener = function airSampleWrappedRemove(type, listener, opts) {
+          const bucket = cache.get(keyOf(type, opts));
+          const wrapped = bucket ? bucket.get(listener) : null;
+          return originalRemove.call(this, type, wrapped || listener, opts);
+        };
+      }
+    } catch {
+      // Non-writable target: skip instrumentation.
+    }
+  }
+  function installVirtualErrorHooks(winRef) {
+    if (!isObjectLike(winRef)) return;
+    const doc = isObjectLike(winRef.document) ? winRef.document : null;
+    if (doc && !hookedVirtualDocs.has(doc)) {
+      hookedVirtualDocs.add(doc);
+      const previous = typeof doc._eventErrorHandler === 'function' ? doc._eventErrorHandler : null;
+      const hook = (err, event, target) => {
+        if (target !== winRef && target !== doc) {
+          recordRuntimeError('virtual-event', isObjectLike(event) && typeof event.type === 'string' ? event.type : 'event', err);
+        }
+        if (previous) {
+          try { return previous(err, event, target); } catch { /* ignore */ }
+        }
+        return undefined;
+      };
+      try {
+        doc._eventErrorHandler = hook;
+      } catch {
+        // Non-writable handler: listener wrappers still cover document/window listeners.
+      }
+    }
+    wrapVirtualListenerTarget(winRef, 'virtual-window');
+    if (doc) wrapVirtualListenerTarget(doc, 'virtual-document');
+  }
+
+  let webhostErrorCursor = 0;
+  let consoleEntryCursor = 0;
+  function snapshotRuntimeSources() {
+    const wh = boot && isObjectLike(boot.webhost) ? boot.webhost : null;
+    if (!wh) return;
+    if (Array.isArray(wh.errors)) {
+      for (let i = webhostErrorCursor; i < wh.errors.length; i += 1) {
+        const rec = isObjectLike(wh.errors[i]) ? wh.errors[i] : {};
+        const message = rec.message !== undefined && rec.message !== null
+          ? rec.message
+          : (rec.error !== undefined ? rec.error : String(wh.errors[i]));
+        recordRuntimeError('webhost', typeof rec.phase === 'string' && rec.phase ? rec.phase : 'error', message);
+      }
+      webhostErrorCursor = Math.max(webhostErrorCursor, wh.errors.length);
+      sample.webhostErrorCount = wh.errors.length;
+    }
+    const whConsole = isObjectLike(wh.console) ? wh.console : null;
+    const entries = whConsole && Array.isArray(whConsole.entries) ? whConsole.entries : null;
+    if (entries) {
+      for (let i = consoleEntryCursor; i < entries.length; i += 1) {
+        const entry = entries[i];
+        if (!isObjectLike(entry) || entry.level !== 'error') continue;
+        const args = Array.isArray(entry.args) ? entry.args : [];
+        // Window listener errors are already recorded verbatim by the wrapper above.
+        if (typeof args[0] === 'string' && args[0].startsWith('window event listener threw:')) continue;
+        const text = args.map((arg) => {
+          if (typeof arg === 'string') return arg;
+          if (arg && typeof arg.message === 'string') return arg.message;
+          try { return JSON.stringify(arg); } catch { return String(arg); }
+        }).join(' ');
+        recordRuntimeError('virtual-console', 'console-error', text || 'console.error');
+      }
+      consoleEntryCursor = Math.max(consoleEntryCursor, entries.length);
+    }
+  }
 
   function refresh() {
     if (boot && typeof boot.getDiagnostics === 'function') {
@@ -536,6 +738,13 @@ export async function bootSampleInPage(options = {}) {
         // Keep the previous diagnostics snapshot.
       }
     }
+    try {
+      snapshotRuntimeSources();
+    } catch {
+      // Keep previously collected runtime errors.
+    }
+    sample.runtimeErrors = runtimeErrors.slice();
+    sample.runtimeErrorCount = runtimeErrorTotal;
     if (doc) {
       try {
         sample.zeroDom = zeroDomFromProbe(collectPageDomEvidence(doc));
@@ -548,6 +757,7 @@ export async function bootSampleInPage(options = {}) {
 
   sample.refreshDiagnostics = () => refresh().diagnostics;
   sample.dispose = () => {
+    removePageListeners();
     try {
       return boot && typeof boot.dispose === 'function' ? boot.dispose() : { disposed: false };
     } catch {
@@ -567,9 +777,12 @@ export async function bootSampleInPage(options = {}) {
       : await fetchShaperWasmBytes(env, baseUrl, options.shaperUrl);
 
     const createBoot = typeof options.createBoot === 'function' ? options.createBoot : createAirGameBoot;
-    const evaluator = typeof options.evaluator === 'function'
-      ? options.evaluator
-      : (code, winRef, meta) => evaluateGameScript(code, winRef, meta, { ambient: globals, baseUrl });
+    const customEvaluator = typeof options.evaluator === 'function' ? options.evaluator : null;
+    const evaluator = (code, winRef, meta) => {
+      installVirtualErrorHooks(winRef);
+      if (customEvaluator) return customEvaluator(code, winRef, meta);
+      return evaluateGameScript(code, winRef, meta, { ambient: globals, baseUrl });
+    };
     const scriptErrors = options.scriptErrors === 'record' ? 'record' : 'throw';
     const bootOptions = {
       ...(options.bootOptions && typeof options.bootOptions === 'object' ? options.bootOptions : {}),
@@ -600,7 +813,7 @@ export async function bootSampleInPage(options = {}) {
     const deadline = nowMsFrom(globals) + timeoutMs;
     for (;;) {
       refresh();
-      const diagnosticFailure = sampleFailureFromDiagnostics(sample.diagnostics);
+      const diagnosticFailure = sampleFailureFromDiagnostics(sample.diagnostics, runtimeErrors);
       if (diagnosticFailure) {
         throw sampleError(SAMPLE_ERROR_CODES.SCRIPT_FAILED, `sample boot reported failures: ${diagnosticFailure}`);
       }
@@ -614,6 +827,11 @@ export async function bootSampleInPage(options = {}) {
       await new Promise((resolve) => { requestFrame(() => resolve()); });
     }
 
+    refresh();
+    const finalFailure = sampleFailureFromDiagnostics(sample.diagnostics, runtimeErrors);
+    if (finalFailure) {
+      throw sampleError(SAMPLE_ERROR_CODES.SCRIPT_FAILED, `sample boot reported failures: ${finalFailure}`);
+    }
     sample.ready = true;
     refresh();
     win.__airSample = sample;
@@ -626,6 +844,7 @@ export async function bootSampleInPage(options = {}) {
       message: errorMessageOf(err),
     };
     try { refresh(); } catch { /* keep partial evidence */ }
+    removePageListeners();
     win.__airSample = sample;
     if (err && typeof err === 'object') err.sample = sample;
     throw err;

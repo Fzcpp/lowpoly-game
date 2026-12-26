@@ -45,6 +45,9 @@ export function makePassingSample() {
     frameCount: 5,
     mode: 'canvas2d',
     baseUrl: 'http://127.0.0.1:0/game/brick-breaker/',
+    runtimeErrors: [],
+    runtimeErrorCount: 0,
+    webhostErrorCount: 0,
   };
 }
 
@@ -160,6 +163,7 @@ export function createFakeCdpClient(options = {}) {
             if (sample === null || sample === undefined) {
               return { result: { value: JSON.stringify({ present: false }) } };
             }
+            const runtimeErrors = Array.isArray(sample.runtimeErrors) ? sample.runtimeErrors : [];
             return {
               result: {
                 value: JSON.stringify({
@@ -171,6 +175,9 @@ export function createFakeCdpClient(options = {}) {
                   frameCount: typeof sample.frameCount === 'number' ? sample.frameCount : null,
                   mode: typeof sample.mode === 'string' ? sample.mode : null,
                   baseUrl: typeof sample.baseUrl === 'string' ? sample.baseUrl : null,
+                  runtimeErrors,
+                  runtimeErrorCount: typeof sample.runtimeErrorCount === 'number' ? sample.runtimeErrorCount : runtimeErrors.length,
+                  webhostErrorCount: typeof sample.webhostErrorCount === 'number' ? sample.webhostErrorCount : null,
                 }),
               },
             };
@@ -311,7 +318,73 @@ export function createFakePageGlobals(options = {}) {
     return entries.length;
   }
 
-  return { globals, windowObj, documentObj, screenCanvas, body, pendingRaf, cancelled, drainRaf };
+  function emitWindowEvent(type, event = {}) {
+    const list = listeners.get(type) || [];
+    for (const fn of [...list]) fn(event);
+  }
+
+  return { globals, windowObj, documentObj, screenCanvas, body, pendingRaf, cancelled, drainRaf, emitWindowEvent };
+}
+
+/**
+ * Small fake scheduler for driving a real air-webhost timer service in pure Node tests.
+ * Implements the `createAirWebHost({ scheduler })` subset (`now`, `setTimeout`, `clearTimeout`,
+ * `requestFrame`, `cancelFrame`) plus `advance(ms)` / `runFrames()` pumps.
+ */
+export function createFakeWebhostScheduler(initialNow = 0) {
+  let now = initialNow;
+  let nextTimerId = 1;
+  let nextFrameId = 1;
+  let seq = 0;
+  const timers = new Map();
+  const frames = new Map();
+  return {
+    now: () => now,
+    setTimeout(cb, delay = 0) {
+      const id = nextTimerId;
+      nextTimerId += 1;
+      const d = Number.isFinite(Number(delay)) && Number(delay) > 0 ? Number(delay) : 0;
+      timers.set(id, { cb, due: now + d, seq });
+      seq += 1;
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    requestFrame(cb) {
+      const id = nextFrameId;
+      nextFrameId += 1;
+      frames.set(id, cb);
+      return id;
+    },
+    cancelFrame(id) { frames.delete(id); },
+    advance(ms = 0) {
+      const target = now + (Number.isFinite(Number(ms)) ? Number(ms) : 0);
+      let guard = 0;
+      for (;;) {
+        let hit = null;
+        for (const [id, rec] of timers) {
+          if (rec.due > target) continue;
+          if (hit === null || rec.due < hit.rec.due || (rec.due === hit.rec.due && rec.seq < hit.rec.seq)) {
+            hit = { id, rec };
+          }
+        }
+        if (!hit) break;
+        timers.delete(hit.id);
+        now = hit.rec.due;
+        hit.rec.cb();
+        guard += 1;
+        if (guard > 10000) throw new Error('fake scheduler advance guard exceeded');
+      }
+      now = target;
+      return now;
+    },
+    runFrames(timestamp) {
+      const entries = [...frames.entries()];
+      frames.clear();
+      const t = typeof timestamp === 'number' ? timestamp : now;
+      for (const [, cb] of entries) cb(t);
+      return entries.length;
+    },
+  };
 }
 
 /** Fake `createAirGameBoot` factory recording its input and simulating frame accrual. */
