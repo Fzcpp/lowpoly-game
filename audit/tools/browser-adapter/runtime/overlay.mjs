@@ -431,6 +431,57 @@ const BOX_FS_SRC = [
   '}',
 ].join('\n');
 
+const RADIAL_FS_SRC = [
+  'precision mediump float;',
+  'varying vec2 vLocal;',
+  'varying vec4 vColor;',
+  'varying vec3 vBox;',
+  'uniform vec2 uCenter;',
+  'uniform vec2 uRadii;',
+  'uniform int uStopCount;',
+  'uniform float uStopPos[8];',
+  'uniform float uStopPx[8];',
+  'uniform vec4 uStopCol[8];',
+  'void main(){',
+  '  vec2 halfSize = vBox.xy * 0.5;',
+  '  float r = clamp(vBox.z, 0.0, min(halfSize.x, halfSize.y));',
+  '  vec2 q = abs(vLocal - halfSize) - (halfSize - vec2(r));',
+  '  float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;',
+  '  float cov = clamp(0.5 - d, 0.0, 1.0);',
+  '  vec2 delta = vLocal - uCenter;',
+  '  vec2 nd = delta / max(uRadii, vec2(0.5));',
+  '  float t = length(nd);',
+  '  float rayLen = t > 0.00001 ? (length(delta) / t) : max(uRadii.x, uRadii.y);',
+  '  vec4 col = uStopCol[0];',
+  '  if (uStopCount > 1) {',
+  '    float p0 = uStopPx[0] >= 0.0 ? (uStopPx[0] / rayLen) : uStopPos[0];',
+  '    if (t <= p0) { col = uStopCol[0]; }',
+  '    else {',
+  '      bool done = false;',
+  '      for (int i = 1; i < 8; i++) {',
+  '        if (i >= uStopCount || done) continue;',
+  '        float prev = uStopPx[i-1] >= 0.0 ? (uStopPx[i-1] / rayLen) : uStopPos[i-1];',
+  '        float cur = uStopPx[i] >= 0.0 ? (uStopPx[i] / rayLen) : uStopPos[i];',
+  '        if (t <= cur || i == uStopCount - 1) {',
+  '          float f = clamp((t - prev) / max(0.000001, cur - prev), 0.0, 1.0);',
+  '          vec4 a = uStopCol[i-1];',
+  '          vec4 b = uStopCol[i];',
+  '          float al = a.a + (b.a - a.a) * f;',
+  '          if (al < 0.0001) { col = vec4(0.0); }',
+  '          else {',
+  '            vec3 rgb = (a.rgb * a.a + (b.rgb * b.a - a.rgb * a.a) * f) / al;',
+  '            col = vec4(rgb, al);',
+  '          }',
+  '          done = true;',
+  '        }',
+  '      }',
+  '    }',
+  '  }',
+  '  float a = col.a * cov;',
+  '  gl_FragColor = vec4(col.rgb * a, a);',
+  '}',
+].join('\n');
+
 const TEX_FS_SRC = [
   'precision mediump float;',
   'uniform sampler2D uTex;',
@@ -1650,59 +1701,76 @@ function mergeBatch(dst, src) {
   dst.box.push(...src.box);
 }
 
-function buildRadialRingQuads(grad, x, y, w, h, radius, op) {
-  const arr = emptyBatch();
-  const cx = grad.cxPx !== null && grad.cxPx !== undefined ? grad.cxPx : grad.cx * w;
-  const cy = grad.cyPx !== null && grad.cyPx !== undefined ? grad.cyPx : grad.cy * h;
-  let rx; let ry;
-  const resolveSize = (spec, base) => {
-    if (!spec || !spec.v) return null;
-    const v = String(spec.v);
-    if (v.endsWith('%')) return (parseFloat(v) / 100) * base;
-    const n = parseFloat(v);
-    return Number.isFinite(n) && n > 0 ? n : null;
-  };
-  if (grad.shape === 'circle') {
-    const r = resolveSize(grad.rx, Math.max(w, h));
-    rx = r || Math.hypot(Math.max(cx, w - cx), Math.max(cy, h - cy));
-    ry = rx;
+function resolveRadialSizeSpec(spec, base) {
+  if (!spec || !spec.v) return null;
+  const v = String(spec.v).trim();
+  if (v.endsWith('%')) {
+    const p = parseFloat(v);
+    return Number.isFinite(p) && p > 0 ? (p / 100) * base : null;
+  }
+  const n = parseFloat(v);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function computeRadialRadii(grad, w, h) {
+  const g = grad || {};
+  const width = Math.max(1, Number(w) || 1);
+  const height = Math.max(1, Number(h) || 1);
+  const cx = g.cxPx !== null && g.cxPx !== undefined ? g.cxPx : (Number(g.cx) || 0) * width;
+  const cy = g.cyPx !== null && g.cyPx !== undefined ? g.cyPx : (Number(g.cy) || 0) * height;
+  const dx = Math.max(0.5, Math.max(cx, width - cx));
+  const dy = Math.max(0.5, Math.max(cy, height - cy));
+  if (g.shape === 'circle') {
+    const r = resolveRadialSizeSpec(g.rx, Math.max(width, height)) || Math.hypot(dx, dy);
+    return { cx, cy, rx: r, ry: r };
+  }
+  let rx = resolveRadialSizeSpec(g.rx, width);
+  let ry = resolveRadialSizeSpec(g.ry, height);
+  if (!rx && !ry) {
+    rx = dx * Math.SQRT2;
+    ry = dy * Math.SQRT2;
   } else {
-    rx = resolveSize(grad.rx, w);
-    ry = resolveSize(grad.ry, h);
-    if (!rx || !ry) {
-      const fr = Math.hypot(Math.max(cx, w - cx), Math.max(cy, h - cy)) || Math.max(w, h);
-      rx = rx || fr;
-      ry = ry || fr;
+    if (!rx) rx = ry * (width / height);
+    if (!ry) ry = rx * (height / width);
+  }
+  return { cx, cy, rx, ry };
+}
+
+export function radialColorAtPoint(grad, localX, localY, geom) {
+  const gm = geom || computeRadialRadii(grad, 100, 100);
+  const dx = localX - gm.cx;
+  const dy = localY - gm.cy;
+  const dPx = Math.hypot(dx, dy);
+  const t = Math.hypot(dx / Math.max(0.5, gm.rx), dy / Math.max(0.5, gm.ry));
+  const rayLen = t > 1e-6 ? dPx / t : Math.max(gm.rx, gm.ry);
+  return gradientColorAt(grad, t, rayLen);
+}
+
+function prepareRadialUniformData(grad, pw, ph, op) {
+  const gm = computeRadialRadii(grad, pw, ph);
+  const pos = resolvedStopPositions(grad, Math.max(gm.rx, gm.ry));
+  const allStops = grad.stops.map((st, i) => ({
+    pos: pos[i] !== undefined && pos[i] !== null ? pos[i] : 0,
+    posPx: st.posPx !== null && st.posPx !== undefined ? st.posPx : -1,
+    color: [st.color[0], st.color[1], st.color[2], st.color[3] * op],
+  }));
+  let stops = allStops;
+  if (stops.length > 8) {
+    stops = [];
+    for (let i = 0; i < 8; i += 1) {
+      const t = i / 7;
+      const col = gradientColorAt(grad, t, Math.max(gm.rx, gm.ry));
+      stops.push({ pos: t, posPx: -1, color: [col[0], col[1], col[2], col[3] * op] });
     }
   }
-  const rings = 8;
-  const segs = 36;
-  const colAt = (px, py) => {
-    const dx = (px - cx) / Math.max(1, rx);
-    const dy = (py - cy) / Math.max(1, ry);
-    const t = clamp01(Math.hypot(dx, dy));
-    const col = gradientColorAt(grad, t, Math.max(rx, ry));
-    return [col[0], col[1], col[2], col[3] * op];
+  return {
+    center: [gm.cx, gm.cy],
+    radii: [Math.max(0.5, gm.rx), Math.max(0.5, gm.ry)],
+    stopCount: stops.length,
+    stopPos: stops.map((s) => s.pos),
+    stopPx: stops.map((s) => s.posPx),
+    stopCol: stops.map((s) => s.color),
   };
-  const pt = (rr, a) => {
-    const px = cx + Math.cos(a) * rx * rr;
-    const py = cy + Math.sin(a) * ry * rr;
-    return [x + px, y + py, px, py];
-  };
-  const dims = [w, h, radius];
-  for (let k = 0; k < rings; k += 1) {
-    const r0 = k / rings; const r1 = (k + 1) / rings;
-    for (let s = 0; s < segs; s += 1) {
-      const a0 = (s / segs) * Math.PI * 2;
-      const a1 = ((s + 1) / segs) * Math.PI * 2;
-      const p00 = pt(r0, a0); const p10 = pt(r1, a0); const p11 = pt(r1, a1); const p01 = pt(r0, a1);
-      const c00 = colAt(p00[2], p00[3]); const c10 = colAt(p10[2], p10[3]); const c11 = colAt(p11[2], p11[3]); const c01 = colAt(p01[2], p01[3]);
-      const quad = [[p00[0], p00[1]], [p10[0], p10[1]], [p11[0], p11[1]], [p01[0], p01[1]]];
-      const locs = [[p00[2], p00[3]], [p10[2], p10[3]], [p11[2], p11[3]], [p01[2], p01[3]]];
-      pushQuad(arr, quad, locs, [c00, c10, c11, c01], [dims, dims, dims, dims]);
-    }
-  }
-  return arr.pos.length ? [arr] : [];
 }
 
 function buildBoxQuads(item) {
@@ -1737,8 +1805,12 @@ function buildBoxQuads(item) {
       pushQuad(arr, quads, locals, colors, locals.map(() => [pw, ph, pradius]));
       out.push(arr);
     } else if (f.kind === 'radial') {
-      const q = buildRadialRingQuads(f.grad, px, py, pw, ph, pradius, op);
-      for (const itemQ of q) out.push(itemQ);
+      const arr = emptyBatch();
+      const locals = [[0, 0], [pw, 0], [pw, ph], [0, ph]];
+      const quads = [[px, py], [px + pw, py], [px + pw, py + ph], [px, py + ph]];
+      const white = [1, 1, 1, 1];
+      pushQuad(arr, quads, locals, [white, white, white, white], locals.map(() => [pw, ph, pradius]));
+      out.push({ radial: true, batch: arr, params: prepareRadialUniformData(f.grad, pw, ph, op) });
     }
   }
   return out;
@@ -1956,8 +2028,16 @@ class AuditOverlay {
     this.gl = gl;
     this.boxProg = compileProgram(gl, BOX_FS_SRC);
     this.texProg = compileProgram(gl, TEX_FS_SRC);
+    this.radialProg = compileProgram(gl, RADIAL_FS_SRC);
     this.boxLocs = getLocs(gl, this.boxProg);
     this.texLocs = getLocs(gl, this.texProg);
+    this.radialLocs = getLocs(gl, this.radialProg);
+    this.radialLocs.center = gl.getUniformLocation(this.radialProg, 'uCenter');
+    this.radialLocs.radii = gl.getUniformLocation(this.radialProg, 'uRadii');
+    this.radialLocs.stopCount = gl.getUniformLocation(this.radialProg, 'uStopCount');
+    this.radialLocs.stopPos = gl.getUniformLocation(this.radialProg, 'uStopPos[0]') || gl.getUniformLocation(this.radialProg, 'uStopPos');
+    this.radialLocs.stopPx = gl.getUniformLocation(this.radialProg, 'uStopPx[0]') || gl.getUniformLocation(this.radialProg, 'uStopPx');
+    this.radialLocs.stopCol = gl.getUniformLocation(this.radialProg, 'uStopCol[0]') || gl.getUniformLocation(this.radialProg, 'uStopCol');
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.disable(gl.DEPTH_TEST);
@@ -2248,16 +2328,49 @@ class AuditOverlay {
       // 先画盒子（按面积从大到小，保证大背景板先画、小卡片后画），再画文字。
       // 原游戏 UI 结构是「面板背景在下、文字在上」，盒子间按包含关系排序即可还原层叠。
       const sortedBoxes = frame.boxes.slice().sort((a, b) => (b.rect[2] * b.rect[3]) - (a.rect[2] * a.rect[3]));
-      const boxBatch = emptyBatch();
+      let boxBatch = emptyBatch();
+      const drawRadialItem = (rItem) => {
+        const rl = this.radialLocs;
+        const p = rItem.params;
+        gl.useProgram(this.radialProg);
+        gl.uniform2f(rl.viewport, this.canvas.width, this.canvas.height);
+        gl.uniform2f(rl.center, p.center[0], p.center[1]);
+        gl.uniform2f(rl.radii, p.radii[0], p.radii[1]);
+        gl.uniform1i(rl.stopCount, p.stopCount);
+        const pos8 = new Float32Array(8); const px8 = new Float32Array(8); const col32 = new Float32Array(32);
+        for (let si = 0; si < 8; si += 1) {
+          const s = p.stopPos[si] !== undefined ? si : p.stopCount - 1;
+          pos8[si] = p.stopPos[s];
+          px8[si] = p.stopPx[s];
+          const cc = p.stopCol[s];
+          col32[si * 4] = cc[0]; col32[si * 4 + 1] = cc[1]; col32[si * 4 + 2] = cc[2]; col32[si * 4 + 3] = cc[3];
+        }
+        gl.uniform1fv(rl.stopPos, pos8);
+        gl.uniform1fv(rl.stopPx, px8);
+        gl.uniform4fv(rl.stopCol, col32);
+        drawCalls += uploadAndDraw(gl, rItem.batch, rl, this.dpr, this.vbo);
+      };
+      const flushBoxBatch = () => {
+        if (!boxBatch.pos.length) return;
+        gl.useProgram(this.boxProg);
+        gl.uniform2f(this.boxLocs.viewport, this.canvas.width, this.canvas.height);
+        drawCalls += uploadAndDraw(gl, boxBatch, this.boxLocs, this.dpr, this.vbo);
+        boxBatch = emptyBatch();
+      };
       for (const item of sortedBoxes) {
         const quads = buildBoxQuads(item);
         if (!quads.length) continue;
-        for (const q of quads) mergeBatch(boxBatch, q);
+        for (const q of quads) {
+          if (q && q.radial) {
+            flushBoxBatch();
+            drawRadialItem(q);
+          } else {
+            mergeBatch(boxBatch, q);
+          }
+        }
         drawnBoxes += 1;
       }
-      gl.useProgram(this.boxProg);
-      gl.uniform2f(this.boxLocs.viewport, this.canvas.width, this.canvas.height);
-      drawCalls += uploadAndDraw(gl, boxBatch, this.boxLocs, this.dpr, this.vbo);
+      flushBoxBatch();
 
       // 文字按纹理页分批绘制（同一页内合并，换页切换纹理）
       gl.useProgram(this.texProg);

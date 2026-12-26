@@ -20,6 +20,7 @@ import {
   applyTextTransform,
   computeAttrDiff,
   computeBadgeCandidates,
+  computeRadialRadii,
   hasBlurredTextShadow,
   hasVisibleBoxShadow,
   isOpaqueOccluderStyle,
@@ -33,6 +34,7 @@ import {
   parseRadialGradient,
   pickBadgePlacement,
   pickOccluder,
+  radialColorAtPoint,
   resolveOriginalUrl,
   shouldUseNativeTextLayout,
 } from '../../tools/browser-adapter/runtime/overlay.mjs';
@@ -532,4 +534,30 @@ test('Checkpoint C：text-transform、模糊光晕、transform 矩阵与原生�
   assert.equal(src.includes('computePrefixAdvances(mctx, dispText, fontStr)'), true, '文字步进应使用整串前缀 measureText 保留 kerning');
   assert.equal(src.includes('if (seg.occluded === true) return { batches: new Map(), glyphs: 0 }'), true, 'occluded 段不得画 WebGL 像素');
   assert.equal(src.includes('Math.round(fontPxCss * dpr)'), false, '字号不得取整');
+});
+
+test('Checkpoint D：computeRadialRadii 默认 farthest-corner 椭圆与 px/% 色标换算', () => {
+  const g = parseRadialGradient('radial-gradient(ellipse at center, rgb(255,0,0), rgb(0,0,255))');
+  assert.ok(g);
+  const r = computeRadialRadii(g, 400, 100);
+  assert.ok(Math.abs(r.cx - 200) < 1e-9 && Math.abs(r.cy - 50) < 1e-9);
+  assert.ok(Math.abs(r.rx - 200 * Math.SQRT2) < 1e-9, `默认椭圆 rx=${r.rx}`);
+  assert.ok(Math.abs(r.ry - 50 * Math.SQRT2) < 1e-9, `默认椭圆 ry=${r.ry}`);
+
+  // 椭圆边缘点 (cx+rx, cy) 与 (cx, cy+ry) 满足 (dx/rx)^2 + (dy/ry)^2 = 1
+  const pEdge = radialColorAtPoint(g, r.cx, r.cy + r.ry, r);
+  assert.ok(pEdge[2] > 0.99 && pEdge[0] < 0.01, `椭圆纵向远端应为蓝色，实得 ${JSON.stringify(pEdge)}`);
+
+  // 顶部内 5px：y=5 -> dy=-45，t = 45/(50√2) = 0.636，红蓝插值 B > R
+  const pTop = radialColorAtPoint(g, 200, 5, r);
+  assert.ok(pTop[2] > pTop[0], `顶部内 5px 应偏蓝而非偏红，实得 ${JSON.stringify(pTop)}`);
+
+  const mix = parseRadialGradient('radial-gradient(circle at center, red 0%, blue 50px)');
+  const gm = computeRadialRadii(mix, 200, 200);
+  assert.ok(Math.abs(gm.rx - Math.hypot(100, 100)) < 1e-9, `默认 circle farthest-corner 半径应等于对角半长`);
+  // px 色标 blue 50px 在距离圆心恰好 50px 处应达到纯蓝（与椭圆射线半径无关，rayLen 换算保证 px 一致性）
+  const at50 = radialColorAtPoint(mix, 100 + 50, 100, gm);
+  assert.ok(at50[2] > 0.99 && at50[0] < 0.01, `px 色标 50px 在径向距离 50px 处应达蓝，实得 ${JSON.stringify(at50)}`);
+  const at25 = radialColorAtPoint(mix, 100 + 25, 100, gm);
+  assert.ok(Math.abs(at25[0] - 0.5) < 0.03 && Math.abs(at25[2] - 0.5) < 0.03, `径向 25px 处应红蓝各半，实得 ${JSON.stringify(at25)}`);
 });
