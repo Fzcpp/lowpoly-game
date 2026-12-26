@@ -46,7 +46,9 @@
  *     `uvRect` = `[0, 0, 1, 1]`, plus `backdrop` (`{ blur, radius }`) metadata mirroring the same fields.
  *     `plan.backdropBlurs` mirrors `{ nodeId, itemIndex, bounds, rect, radius, blur, opacity }` per item.
  *     `packRenderPlan` maps the item like any texture kind (`aParams = [BACKDROP_BLUR, page, -1, flags]`,
- *     `aExtra = [blurPx, 0, 0, 0]`); the shader samples the backdrop texture over its UV rect.
+ *     `aExtra = [blurPx, 0, 0, 0]`) when packed directly; renderer draw input must use `createDrawRenderPlan`
+ *     (runtime does) so `air-render` never draws a `BACKDROP_BLUR` instance. The M548 composite pass consumes
+ *     the full `plan.items` / `plan.backdropBlurs` and samples/refines the backdrop on the framebuffer.
  *
  * Coordinates: `layoutOf(node)` and text providers report in layout logical pixels; every emitted rect is
  * converted to screen logical pixels with `viewport.scrollX/scrollY` subtracted. Rect arrays are [x, y, w, h].
@@ -57,9 +59,11 @@
  * overflowX/overflowY, transform/transformRef, shadow/shadowRef, gradient/gradRef, bgImage/bgImageResId, ... }`.
  *
  * Font-family lists: `parseFontFamilyName` stays the single-name helper (first family). `parseFontFamilyList`
- * / `resolveFontFamilyList` / `resolveFontFamilyCss` preserve the complete CSS family chain, and normalized
- * styles carry `fontFamily` (first name), `fontFamilyList` (`string[] | null`) and `fontFamilyCss` (canonical
- * complete CSS list or null) so runtime layout/font descriptors can forward multi-family chains.
+ * reuses the air-font-stack CSS parser (quoted names, CSS escapes) with a lenient fallback for malformed
+ * input; `parseFontFamilyList` / `resolveFontFamilyList` / `resolveFontFamilyCss` preserve the complete CSS
+ * family chain, and normalized styles carry `fontFamily` (first name), `fontFamilyList` (`string[] | null`)
+ * and `fontFamilyCss` (canonical complete CSS list or null) so runtime layout/font descriptors can forward
+ * multi-family chains.
  *
  * Side tables: `sideTables = { shadow | shadows, transform | transforms, gradient | gradients }`; each table may be
  * an array, a Map (or `{ get(handle) }`), a plain object keyed by handle, or a resolver function.
@@ -71,20 +75,34 @@
  * `getBoxExtras`) provider, called at most once per node per plan. The record feeds
  * `normalizeStyle(raw, sideTables, extras)`:
  *   - `objectFit` / `objectPosition`: extras supply normalized style fields when the raw style has no valid
- *     explicit `objectFit`; IMG TEXTURE_QUAD sizing then follows the M544 object-fit geometry (resolver extras
- *     default `objectFit: 'fill'`, so an IMG with any box-extras record gets explicit fit geometry clipped to
- *     the content box).
+ *     explicit `objectFit` AND the extras record carries a non-default fit declaration (`objectFit !== 'fill'`
+ *     or `objectPosition !== '50% 50%'`). `getBoxExtras` returns a non-null record for any of the eight
+ *     longhands (including inherited `font-variant-numeric`, `clip-path: none`, etc.) with the resolver
+ *     default `objectFit: 'fill'`; that default-only form is never adopted, so unrelated extras leave legacy
+ *     IMG sizing/clipping untouched. Non-default fit values (for example `object-fit: contain`) drive the M544
+ *     object-fit geometry and content-box clipping as before.
  *   - `backdropFilter`: parsed `blur(...)` entries derive `style.backdropBlur` as the root sum of squares of the
  *     blur radii (`blur(8px)` = 8, `blur(3px) blur(4px)` = 5; non-blur chains or `[]` derive 0); a positive
  *     `backdropBlur` emits the M544 BACKDROP_BLUR item and `plan.backdropBlurs` mirror when no explicit raw
  *     `backdropBlur`/slot overrides an empty filter chain.
  *   - `clipPath` (structured object or null), `filter` / `backdropFilter` (cloned parsed function chains),
  *     `fontVariantNumeric` (keyword array or null), `animation` / `transition` (verbatim strings or null) are
- *     carried on every normalized style. Emitted element items expose the meaningful ones as metadata:
+ *     carried on every normalized style. Default-only metadata is dropped: an extras/raw `fontVariantNumeric`
+ *     of exactly `['normal']` normalizes to null. Emitted element items expose the meaningful ones as metadata:
  *     `clipPath`, `filter`, `backdropFilter`, `fontVariantNumeric`. `clipPath` is the CSS clip-path value,
- *     distinct from the `clipRect` scissor rectangle. Absent/empty extras add no item fields.
+ *     distinct from the `clipRect` scissor rectangle. Absent/empty/default-only extras add no item fields.
  *
  * `normalizeStyle(raw, sideTables, extras)` accepts an optional pre-fetched extras record directly.
+ * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
+ * the list field is absent/empty) supplies the chain, `fontFamily` only supplies the list when both are
+ * absent and its parsed first name otherwise derives from the preserved list, so normalizing an
+ * already-normalized style keeps the complete chain.
+ *
+ * Renderer draw views: `RENDER_KIND.BACKDROP_BLUR` items are composite-pass inputs (`plan.items` /
+ * `plan.backdropBlurs`), not textured draws. `createDrawRenderPlan(plan)` returns `plan` unchanged when no
+ * backdrop-blur item exists and otherwise returns a draw view whose `items`, `boxes`, `textRuns`, `images`,
+ * `itemCount` and `texturePages` exclude them (indices remapped) while keeping the full `backdropBlurs`
+ * mirror; `air-runtime` packs and hands this view to the renderer while composite receives the full plan.
  *
  * Instance packing: `packRenderPlan(plan, { writeInstance? })` produces one 40-float instance per item, aligned to
  * `air-contracts/instance-layout.mjs` and the WebGL2 shader slot contract (ADR-026):
@@ -126,6 +144,7 @@ import {
   RENDER_KIND,
   writeInstance,
 } from '../air-contracts/instance-layout.mjs';
+import { parseFontFamilyList as parseCssFontFamilyList } from '../air-font-stack/index.mjs';
 
 const IDENTITY_MATRIX = Object.freeze([1, 0, 0, 1, 0, 0]);
 const DEFAULT_UV = Object.freeze([0, 0, 1, 1]);
@@ -572,46 +591,11 @@ function normalizeStyleRecord(record, sideTables, extras) {
  * Single-name helper kept compatible; use `parseFontFamilyList` for the complete chain.
  */
 export function parseFontFamilyName(value) {
-  if (typeof value !== 'string') return null;
-  const text = value.trim();
-  if (!text) return null;
-  let out = '';
-  let quote = null;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (quote !== null) {
-      if (ch === '\\' && i + 1 < text.length) {
-        out += text[i + 1];
-        i += 1;
-        continue;
-      }
-      if (ch === quote) {
-        quote = null;
-        continue;
-      }
-      out += ch;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (ch === ',') break;
-    out += ch;
-  }
-  const family = out.trim();
-  return family.length > 0 ? family : null;
+  const names = parseFontFamilyList(value);
+  return names && names.length > 0 ? names[0] : null;
 }
 
-/**
- * Pure: parse a CSS `font-family` list into ordered family names, handling quoted names (commas and
- * escapes inside quotes are preserved) and collapsing unquoted whitespace. Returns null for non-strings
- * or lists without any family name.
- */
-export function parseFontFamilyList(value) {
-  if (typeof value !== 'string') return null;
-  const text = value.trim();
-  if (!text) return null;
+function parseFontFamilyListLenient(text) {
   const names = [];
   let out = '';
   let quote = null;
@@ -650,6 +634,25 @@ export function parseFontFamilyList(value) {
   }
   push();
   return names.length > 0 ? names : null;
+}
+
+/**
+ * Pure: parse a CSS `font-family` list into ordered family names, handling quoted names (commas and
+ * escapes inside quotes are preserved) and collapsing unquoted whitespace. Delegates to the air-font-stack
+ * CSS parser (CSS escapes such as `\26` decode) and falls back to the lenient scanner for malformed
+ * values so previously accepted inputs keep parsing. Returns null for non-strings or empty lists.
+ */
+export function parseFontFamilyList(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!text) return null;
+  try {
+    const parsed = parseCssFontFamilyList(text);
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed.slice();
+  } catch (_parseError) {
+    // Fall through to the lenient scanner for malformed CSS values.
+  }
+  return parseFontFamilyListLenient(text);
 }
 
 function formatFontFamilyToken(name) {
@@ -1061,10 +1064,37 @@ export function normalizeBoxExtras(raw) {
   };
 }
 
+const DEFAULT_OBJECT_FIT = 'fill';
+const DEFAULT_OBJECT_POSITION = '50% 50%';
+
+// `getBoxExtras` returns a record whenever any of the eight box-extras longhands applies and always reports
+// the resolver default `objectFit: 'fill'` / `objectPosition: '50% 50%'`. Adopt extras object-fit geometry
+// only when the record carries a non-default fit declaration so inherited font-variant-numeric, clip-path:
+// none or other unrelated extras never flip an undeclared IMG out of its legacy border-box quad.
+function extrasDeclaresObjectFit(box) {
+  if (!box) return false;
+  if (box.objectFit !== null && box.objectFit !== DEFAULT_OBJECT_FIT) return true;
+  return box.objectPosition !== null && box.objectPosition !== DEFAULT_OBJECT_POSITION;
+}
+
+// Default-only `font-variant-numeric: normal` is the resolver default, not a meaningful declaration.
+function meaningfulFontVariantNumeric(value) {
+  if (!Array.isArray(value)) return null;
+  const keywords = [];
+  for (const keyword of value) {
+    if (typeof keyword !== 'string') continue;
+    const trimmed = keyword.trim();
+    if (trimmed !== '') keywords.push(trimmed);
+  }
+  if (keywords.length === 0) return null;
+  if (keywords.length === 1 && keywords[0] === 'normal') return null;
+  return keywords;
+}
+
 function mergeBoxExtrasFields(explicit, extras) {
   const box = normalizeBoxExtras(extras);
   let objectFit = explicit.objectFit !== undefined ? explicit.objectFit : null;
-  if (objectFit === null && box && box.objectFit !== null) objectFit = box.objectFit;
+  if (objectFit === null && box && box.objectFit !== null && extrasDeclaresObjectFit(box)) objectFit = box.objectFit;
   let positionRaw = explicit.objectPositionRaw;
   if ((positionRaw === undefined || positionRaw === null) && box && box.objectPosition !== null) positionRaw = box.objectPosition;
   const objectPosition = objectFit !== null && positionRaw !== undefined && positionRaw !== null
@@ -1093,7 +1123,7 @@ function mergeBoxExtrasFields(explicit, extras) {
     clipPath,
     filter: Array.isArray(filter) ? filter : [],
     backdropFilter: Array.isArray(backdropFilter) ? backdropFilter : [],
-    fontVariantNumeric: Array.isArray(fontVariantNumeric) ? fontVariantNumeric : null,
+    fontVariantNumeric: meaningfulFontVariantNumeric(fontVariantNumeric),
     animation,
     transition,
   };
@@ -1165,19 +1195,27 @@ export function normalizeStyle(raw, sideTables, extras) {
   let plainName = null;
   let plainList = null;
   let plainCss = null;
+  // Prefer complete family-list fields over the single-name `fontFamily` compat field: pre-normalized
+  // styles carry `fontFamily` (first name) together with `fontFamilyList` / `fontFamilyCss`, and a second
+  // normalization pass must not truncate the list back to the first family.
   if (Array.isArray(s.fontFamilyList)) {
-    plainList = s.fontFamilyList.filter((name) => typeof name === 'string' && name.trim() !== '').map((name) => name.trim());
-    plainCss = formatFontFamilyList(plainList);
-    plainName = plainList.length > 0 ? plainList[0] : null;
-  } else if (typeof s.fontFamilyCss === 'string') {
-    plainList = parseFontFamilyList(s.fontFamilyCss);
-    plainCss = plainList ? formatFontFamilyList(plainList) : null;
-    plainName = parseFontFamilyName(s.fontFamilyCss);
+    const names = s.fontFamilyList.filter((name) => typeof name === 'string' && name.trim() !== '').map((name) => name.trim());
+    if (names.length > 0) plainList = names;
+  }
+  if (plainList === null && typeof s.fontFamilyCss === 'string') {
+    const names = parseFontFamilyList(s.fontFamilyCss);
+    if (names && names.length > 0) plainList = names;
   }
   if (typeof s.fontFamily === 'string') {
-    plainName = parseFontFamilyName(s.fontFamily);
-    plainList = parseFontFamilyList(s.fontFamily);
-    plainCss = plainList ? formatFontFamilyList(plainList) : null;
+    if (plainList === null) {
+      const names = parseFontFamilyList(s.fontFamily);
+      if (names && names.length > 0) plainList = names;
+    }
+    if (plainList === null) plainName = parseFontFamilyName(s.fontFamily);
+  }
+  if (plainList !== null) {
+    plainCss = formatFontFamilyList(plainList);
+    plainName = plainList[0];
   }
   return {
     bgColor: normalizeColor4(s.bgColor !== undefined ? s.bgColor : (s.backgroundColor !== undefined ? s.backgroundColor : s.background), [0, 0, 0, 0]),
@@ -2234,14 +2272,14 @@ export function buildRenderPlan(input = {}) {
     return index;
   }
 
-  // Metadata fields derived from parsed box extras; absent/empty extras contribute nothing so
-  // legacy item shapes stay byte-compatible when no box extras are present.
+  // Metadata fields derived from parsed box extras; absent/empty/default-only extras contribute nothing so
+  // legacy item shapes stay byte-compatible when no meaningful box extras are present.
   function extrasItemFields(style) {
     if (!style || typeof style !== 'object') return null;
     const clipPath = style.clipPath !== undefined && style.clipPath !== null ? style.clipPath : null;
     const filter = Array.isArray(style.filter) && style.filter.length > 0 ? style.filter : null;
     const backdropFilter = Array.isArray(style.backdropFilter) && style.backdropFilter.length > 0 ? style.backdropFilter : null;
-    const fontVariantNumeric = Array.isArray(style.fontVariantNumeric) ? style.fontVariantNumeric : null;
+    const fontVariantNumeric = meaningfulFontVariantNumeric(style.fontVariantNumeric);
     if (clipPath === null && filter === null && backdropFilter === null && fontVariantNumeric === null) return null;
     const out = {};
     if (clipPath !== null) out.clipPath = clipPath;
@@ -2757,6 +2795,61 @@ export function renderPlanItemToInstanceFields(item) {
   };
 }
 
+function isBackdropBlurRenderItem(item) {
+  if (!item || typeof item !== 'object') return false;
+  const kind = item.kind;
+  if (kind === RENDER_KIND.BACKDROP_BLUR || kind === 'BACKDROP_BLUR' || kind === 'backdrop-blur') return true;
+  return (kind === undefined || kind === null) && (item.role === 'backdrop-blur' || item.blur !== undefined || item.backdropBlur !== undefined);
+}
+
+/**
+ * Pure: derive the renderer draw view of a RenderPlan. `RENDER_KIND.BACKDROP_BLUR` items are consumed by
+ * the composite pass (`plan.items` / `plan.backdropBlurs`), never drawn as textured quads by `air-render`:
+ * they are removed from the draw items and instance pack, and `boxes` / `textRuns` / `images` indices are
+ * remapped to the remaining draw items. Plans without backdrop-blur items are returned unchanged (same
+ * reference), keeping legacy draw inputs byte-compatible.
+ */
+export function createDrawRenderPlan(plan) {
+  if (!plan || typeof plan !== 'object') return plan;
+  const items = Array.isArray(plan.items) ? plan.items : [];
+  let excludedCount = 0;
+  for (let i = 0; i < items.length; i++) {
+    if (isBackdropBlurRenderItem(items[i])) excludedCount += 1;
+  }
+  if (excludedCount === 0) return plan;
+  const indexMap = new Int32Array(items.length).fill(-1);
+  const drawItems = [];
+  const pageSet = new Set();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (isBackdropBlurRenderItem(item)) continue;
+    indexMap[i] = drawItems.length;
+    drawItems.push(item);
+    pageSet.add(item && Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
+  }
+  const remap = (index) => (Number.isInteger(index) && index >= 0 && index < indexMap.length && indexMap[index] >= 0
+    ? indexMap[index]
+    : index);
+  const boxes = Array.isArray(plan.boxes)
+    ? plan.boxes.map((box) => (box && Number.isInteger(box.itemIndex) ? { ...box, itemIndex: remap(box.itemIndex) } : box))
+    : plan.boxes;
+  const textRuns = Array.isArray(plan.textRuns)
+    ? plan.textRuns.map((run) => (run && Number.isInteger(run.instanceIndex) ? { ...run, instanceIndex: remap(run.instanceIndex) } : run))
+    : plan.textRuns;
+  const images = Array.isArray(plan.images)
+    ? plan.images.map((image) => (image && Number.isInteger(image.itemIndex) ? { ...image, itemIndex: remap(image.itemIndex) } : image))
+    : plan.images;
+  return {
+    ...plan,
+    items: drawItems,
+    boxes,
+    textRuns,
+    images,
+    itemCount: drawItems.length,
+    texturePages: [...pageSet].sort((a, b) => a - b),
+  };
+}
+
 /**
  * Pure: pack a RenderPlan into a contiguous Float32Array instance buffer (40 floats per item) using contract
  * field names/offsets. Returns `{ buffer, instanceCount, strideFloats, byteLength, floatLength }`.
@@ -2789,6 +2882,8 @@ export function packRenderPlan(plan, options = {}) {
 export const RENDER_PLAN_EXPORTS = Object.freeze({
   buildRenderPlan,
   createGradientTableBuilder,
+  createDrawRenderPlan,
+  isBackdropBlurRenderItem,
   packRenderPlan,
   renderPlanItemToInstanceFields,
   resolveObjectFitGeometry,

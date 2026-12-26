@@ -46,10 +46,44 @@ export function toBytes(value) {
   return null;
 }
 
+function parseCssFirstFamilyName(trimmed) {
+  try {
+    const parsed = parseFontFamilyList(trimmed);
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed[0];
+  } catch (_parseError) {
+    // Caller falls back to its own lenient handling.
+  }
+  return null;
+}
+
+// Array entries are literal family names (a comma inside an entry is part of the name, e.g. a quoted
+// CSS family produced by render-plan); strip one matching quote pair through the CSS parser when present.
+function literalFamilyName(entry) {
+  if (typeof entry !== 'string') return '';
+  const trimmed = entry.trim();
+  if (trimmed.length === 0) return '';
+  const quote = trimmed[0];
+  if ((quote === '"' || quote === "'") && trimmed.length >= 2 && trimmed[trimmed.length - 1] === quote) {
+    const parsed = parseCssFirstFamilyName(trimmed);
+    if (parsed !== null) return parsed;
+  }
+  return trimmed;
+}
+
 export function firstFontFamilyName(value) {
-  if (Array.isArray(value)) return value.length > 0 ? firstFontFamilyName(value[0]) : '';
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const name = literalFamilyName(entry);
+      if (name) return name;
+    }
+    return '';
+  }
   if (typeof value !== 'string') return '';
-  const first = value.split(',')[0].trim();
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  const parsed = parseCssFirstFamilyName(trimmed);
+  if (parsed !== null) return parsed;
+  const first = trimmed.split(',')[0].trim();
   return first.replace(/^['"]|['"]$/g, '').trim();
 }
 
@@ -70,8 +104,8 @@ export function parseFamilyListInput(value) {
   if (Array.isArray(value)) {
     const names = [];
     for (const item of value) {
-      const parsed = parseFamilyListInput(item);
-      if (parsed) for (const name of parsed.names) names.push(name);
+      const name = literalFamilyName(item);
+      if (name) names.push(name);
     }
     if (names.length === 0) return null;
     return { names, css: names.map(quoteFamilyForCss).join(', ') };
@@ -415,12 +449,18 @@ export function createAssemblyFontEngine(options = {}) {
   // so an unknown CSS family is rasterized from the same registered face that produced its metrics
   // (rasterizing under an unloaded CSS family name would silently substitute the fallback font).
   // In multi-face mode the code point selects the first chain face covering it (CJK fallback).
+  // Without an opened face (size-based fallback metrics) the host rasterizer still receives a single
+  // first family name rather than a quoted full CSS list, which canvas font strings would treat as one
+  // non-existent family name.
   function resolveRasterFont(font, codePoint) {
     const input = font && typeof font === 'object' ? font : {};
-    if (!faceOpened) return input;
     const spec = fontDescriptorFromStyle(input, defaultFamily, defaultSizePx);
     const rawFamily = familyListInputOf(input);
     const requested = firstFontFamilyName(rawFamily !== undefined ? rawFamily : '');
+    if (!faceOpened) {
+      if (!requested || input.family === requested) return input;
+      return { ...input, family: requested };
+    }
     if (multiResolver) {
       const chain = multiResolver.chainFor(rawFamily !== undefined ? rawFamily : spec.family, spec.weight, spec.style);
       if (chain.length === 0) {

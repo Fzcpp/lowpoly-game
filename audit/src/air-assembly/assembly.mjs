@@ -31,18 +31,25 @@
  *     (`parseFontFamilyList` / `fontFamilyList` / `fontFamilyCss`) into the layoutText /
  *     measureText descriptors (plus the `resolveFontFamilyList` hook for raw `fontFamilyStrId`
  *     descriptors), so `font-family: Latin, CJK` resolves per code point without duplicating the
- *     list in `options.fontFamilies`. Multi-face `handle.ready` additionally carries `faces` /
- *     `families` (legacy `ready` keeps `{ ok, loaded, family, face, error }`). Host `loadFont` has
- *     no weight/style parameters and shaping is not GSUB-complete (limits in font-faces.mjs).
+ *     list in `options.fontFamilies`. Array family-list inputs treat each entry as a literal family
+ *     name (commas inside a quoted family name stay part of that name) and CSS strings decode escapes
+ *     through air-font-stack's parser. Every host glyph rasterization call resolves through
+ *     `fontEngine.resolveRasterFont`, so canvas rasterizers receive one valid family name (resolved
+ *     face, or the first family of the CSS chain when no face is opened) rather than a quoted list.
+ *     Multi-face `handle.ready` additionally carries `faces` / `families` (legacy `ready` keeps
+ *     `{ ok, loaded, family, face, error }`). Host `loadFont` has no weight/style parameters and
+ *     shaping is not GSUB-complete (limits in font-faces.mjs).
  *
  * Box extras (M539 `StyleResolver#getBoxExtras`):
  *   - the runtime receives `boxExtrasOf(node) -> resolver.getBoxExtras(node)` plus a live read-only
  *     view of the resolver side tables (`getSideTables`) alongside the `resolveTree` /
  *     `resolveDirty` side tables adopted per frame. air-runtime caches `getBoxExtras` per node per
- *     frame and feeds `objectFit` / `objectPosition` (M544 IMG sizing), `backdropFilter` blur
- *     chains (backdropBlur / BACKDROP_BLUR items) and the parsed `clipPath` / `filter` /
- *     `fontVariantNumeric` metadata into normalized styles and emitted items. Nodes without
- *     box-extras declarations keep the pre-bridge behavior (`getBoxExtras` returns null).
+ *     frame and feeds non-default `objectFit` / `objectPosition` (M544 IMG sizing; the resolver
+ *     default `fill` carried by unrelated extras is ignored), `backdropFilter` blur chains
+ *     (`backdropBlur` / `BACKDROP_BLUR` items for the composite pass, which air-render skips) and the
+ *     parsed `clipPath` / `filter` / non-default `fontVariantNumeric` metadata into normalized
+ *     styles and emitted items. Nodes without meaningful box-extras declarations keep the pre-bridge
+ *     behavior (`getBoxExtras` returns null, or a default-only record adds no item fields).
  *   - runtime frames are held while registration (or image decoding) is pending, so glyphs are
  *     never rasterized from an unloaded family; `handle.ready` (alias `handle.fontReady`,
  *     `handle.loadFonts()`) resolves once registration settles:
@@ -396,19 +403,22 @@ export function createAir1RuntimeAssembly(options = {}) {
     if (options.viewport !== undefined) {
       platformOverrides.getViewport = () => resolveViewportOption(platform, options.viewport);
     }
-    if (options.rasterizeMissingGlyphs === false) {
-      platformOverrides.rasterizeGlyph = () => null;
-    }
     if (typeof options.loadFont === 'function') {
       platformOverrides.loadFont = (family, bytes) => options.loadFont(family, bytes);
     }
     if (typeof options.decodeImage === 'function') {
       platformOverrides.decodeImage = (input) => options.decodeImage(input);
     }
+    // Rasterization paths run through runtime's resolveRasterFont step so the host glyph rasterizer
+    // receives the resolved single-face family; the assembly keeps platform overrides opt-in so the
+    // original platform identity is preserved when no override is requested.
+    if (options.rasterizeMissingGlyphs === false) {
+      platformOverrides.rasterizeGlyph = () => null;
+    }
     if (typeof options.rasterizeGlyph === 'function') {
       platformOverrides.rasterizeGlyph = (codePoint, font) => options.rasterizeGlyph(
         codePoint,
-        fontEngine.faceOpened ? fontEngine.resolveRasterFont(font, codePoint) : font,
+        fontEngine.resolveRasterFont(font, codePoint),
       );
     } else if (fontEngine.faceOpened && options.rasterizeMissingGlyphs !== false) {
       platformOverrides.rasterizeGlyph = (codePoint, font) => platform.rasterizeGlyph(

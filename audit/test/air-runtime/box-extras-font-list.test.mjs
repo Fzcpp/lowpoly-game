@@ -250,7 +250,7 @@ test('real resolver IMG cover + right-bottom position crops and remaps the M544 
   assert.deepEqual(item.uvRect, [0.75, 0, 1, 1]);
 });
 
-test('real resolver IMG with clip-path only gets default fill extras plus structured clipPath metadata', () => {
+test('real resolver IMG with clip-path only keeps legacy geometry and structured clipPath metadata', () => {
   const resolver = new StyleResolver();
   resolver.setRules([{
     selector: '.clipped',
@@ -258,6 +258,8 @@ test('real resolver IMG with clip-path only gets default fill extras plus struct
   }]);
   const img = makeEl('img', { nodeId: 9, className: 'clipped', attributes: { src: IMG_SRC } });
   const resolved = resolveWith(resolver, [img]);
+  const extras = resolved.extrasOf(img);
+  assert.equal(extras.objectFit, 'fill', 'resolver record carries the default object-fit fill');
   const plan = buildRenderPlan({
     root: img,
     styleOf: resolved.styleOf,
@@ -267,15 +269,17 @@ test('real resolver IMG with clip-path only gets default fill extras plus struct
     viewport: VP,
   });
   const item = plan.items.find((entry) => entry.role === 'image');
-  assert.equal(item.objectFit, 'fill', 'resolver extras default object-fit fill applies explicit M544 geometry');
-  assert.deepEqual(item.rect, [4, 6, 80, 80]);
-  assert.deepEqual(item.contentRect, [4, 6, 80, 80]);
-  assert.deepEqual(item.clipRect, [4, 6, 80, 80]);
+  assert.equal('objectFit' in item, false, 'default-only extras object-fit fill must not activate M544 geometry');
+  assert.equal(item.objectFit, undefined);
+  assert.deepEqual(item.rect, [4, 6, 80, 80], 'legacy full border-box quad preserved');
+  assert.equal('contentRect' in item, false);
+  assert.equal('objectPosition' in item, false);
+  assert.equal(item.clipRect, null, 'legacy IMG clip stays ancestor-only');
   assert.equal(item.clipPath.type, 'polygon');
   assert.equal(item.clipPath.points.length, 4);
   assert.equal(item.clipPath.fillRule, 'nonzero');
   const normalized = normalizeStyle(resolved.styleOf(img), resolved.sideTables, resolved.extrasOf(img));
-  assert.equal(normalized.objectFit, 'fill');
+  assert.equal(normalized.objectFit, null, 'default fill is not adopted into normalized style');
   assert.equal(normalized.clipPath.type, 'polygon');
 });
 
@@ -418,7 +422,19 @@ test('boxExtrasOf is consulted at most once per node per plan and throwing provi
   assert.equal(calls.get(childB), 1);
   const firstItem = plan.items.find((entry) => entry.nodeId === 21);
   assert.equal('objectFit' in firstItem, false, 'non-IMG elements do not carry object-fit item fields');
-  assert.equal(plan.items.some((entry) => entry.nodeId === 22 && Array.isArray(entry.fontVariantNumeric)), true);
+  assert.equal(
+    plan.items.some((entry) => entry.nodeId === 22 && Object.prototype.hasOwnProperty.call(entry, 'fontVariantNumeric')),
+    false,
+    'default-only fontVariantNumeric [normal] is omitted from emitted items',
+  );
+  for (const entry of plan.items) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(entry, 'fontVariantNumeric'),
+      false,
+      `default [normal] must not be attached to item ${entry.kind}/${entry.role}`,
+    );
+  }
+  assert.equal(normalizeStyle({}, null, extras).fontVariantNumeric, null, 'default [normal] normalizes to null');
 
   const fallback = buildRenderPlan({
     root: childA,

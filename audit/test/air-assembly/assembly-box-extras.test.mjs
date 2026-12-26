@@ -5,6 +5,7 @@ import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { createBackdropBlurPass } from '../../src/air-composite/backdrop-blur-pass.mjs';
 import {
   firstFontFamilyName,
   fontDescriptorFromStyle,
@@ -15,6 +16,7 @@ import { parseFontFamilyList, parseFontFamilyName } from '../../src/air-runtime/
 import {
   assertClose,
   buildTestTtf,
+  createBackdropCapableGL2,
   createFakePlatform,
   createMockGL2,
   decodeDrawInstances,
@@ -31,17 +33,25 @@ function closeArray(actual, expected, eps = 1e-6) {
   for (let i = 0; i < actual.length; i++) assertClose(assert, actual[i], expected[i], eps, `index ${i}`);
 }
 
+function createBackdropPassSpy(gl) {
+  const pass = createBackdropBlurPass({ gl });
+  const compositeCtxs = [];
+  const originalComposite = pass.composite;
+  pass.composite = function spyComposite(ctx) {
+    compositeCtxs.push(ctx);
+    return originalComposite.call(pass, ctx);
+  };
+  return { pass, compositeCtxs };
+}
+
 function build(options = {}) {
-  const gl = options.gl || createMockGL2({});
+  const gl = options.gl || (options.backdropFbo === true ? createBackdropCapableGL2() : createMockGL2({}));
   const platform = createFakePlatform({
     gl,
     viewport: options.viewport || { width: 800, height: 600, dpr: 1 },
     decodeImage: options.decodeImage,
   });
   const assemblyOptions = { ...(options.assembly || {}) };
-  if (options.backdropTexture === true && assemblyOptions.externalTextures === undefined) {
-    assemblyOptions.externalTextures = { 0: gl.createTexture() };
-  }
   const handle = createAir1RuntimeAssembly({
     platform,
     shaperWasmBytes: WASM,
@@ -71,36 +81,55 @@ function closeHandle(handle) {
 }
 
 test('assembly bridges clip-path, filter chain, font-variant-numeric and backdrop-filter blur through real resolver', async () => {
-  const { gl, handle } = build({
-    backdropTexture: true,
-    html: '<div class="glass" style="background:#102030;clip-path:polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);filter:blur(2px) brightness(1.1);font-variant-numeric:tabular-nums;backdrop-filter:blur(3px) blur(4px);width:60px;height:40px"></div>',
-  });
+  const { gl, compositeCtxs, handle } = (() => {
+    const gl = createBackdropCapableGL2();
+    const { pass, compositeCtxs: ctxs } = createBackdropPassSpy(gl);
+    const built = build({
+      gl,
+      html: '<div class="glass" style="width:60px;height:40px;background:#102030;clip-path:polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);filter:blur(2px) brightness(1.1);font-variant-numeric:tabular-nums;backdrop-filter:blur(3px) blur(4px)"></div>',
+      assembly: { composite: pass },
+    });
+    return { gl, compositeCtxs: ctxs, pass, handle: built.handle };
+  })();
   try {
     assert.equal((await handle.ready).ok, true);
-    const plans = capturePlans(handle);
+    const renderPlans = capturePlans(handle);
     const result = handle.renderFrame(10);
     assert.equal(result.rendered, true, result.error || 'frame failed');
-    const plan = plans[0];
-    assert.ok(plan, 'drawPlan received the render plan');
-    const background = plan.items.find((item) => item.kind === RENDER_KIND.BOX && item.role === 'background');
+    const drawPlan = renderPlans[0];
+    assert.ok(drawPlan, 'drawPlan received the renderer draw view');
+    const background = drawPlan.items.find((item) => item.kind === RENDER_KIND.BOX && item.role === 'background');
     assert.ok(background, 'background box item emitted');
     assert.equal(background.clipPath.type, 'polygon');
     assert.equal(background.clipPath.points.length, 4);
     assert.deepEqual(background.filter, [{ type: 'blur', value: 2 }, { type: 'brightness', value: 1.1 }]);
     assert.deepEqual(background.fontVariantNumeric, ['tabular-nums']);
     assert.deepEqual(background.backdropFilter, [{ type: 'blur', value: 3 }, { type: 'blur', value: 4 }]);
+    assert.equal(
+      drawPlan.items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR),
+      false,
+      'renderer draw view excludes BACKDROP_BLUR items',
+    );
 
-    const blurItem = plan.items.find((item) => item.kind === RENDER_KIND.BACKDROP_BLUR);
-    assert.ok(blurItem, 'BACKDROP_BLUR item emitted from resolver extras');
+    const compositePlan = compositeCtxs[0].plan;
+    assert.ok(compositePlan, 'composite hook received the full plan');
+    const blurItem = compositePlan.items.find((item) => item.kind === RENDER_KIND.BACKDROP_BLUR);
+    assert.ok(blurItem, 'BACKDROP_BLUR item emitted from resolver extras for the composite pass');
     assert.equal(blurItem.blur, 5);
     assert.equal(blurItem.backdropBlur, 5);
     assert.deepEqual(blurItem.extra, [5, 0, 0, 0]);
     assert.deepEqual(blurItem.backdropFilter, [{ type: 'blur', value: 3 }, { type: 'blur', value: 4 }]);
-    assert.equal(plan.backdropBlurs.length, 1);
-    assert.equal(plan.backdropBlurs[0].blur, 5);
-    const backdropInstance = decodeDrawInstances(gl).find((instance) => instance.params[0] === RENDER_KIND.BACKDROP_BLUR);
-    assert.ok(backdropInstance, 'packed BACKDROP_BLUR instance drawn');
-    assertClose(assert, backdropInstance.extra[0], 5, 1e-6, 'aExtra carries the composed blur radius');
+    assert.equal(compositePlan.backdropBlurs.length, 1);
+    assert.equal(compositePlan.backdropBlurs[0].blur, 5);
+    assert.equal(
+      decodeDrawInstances(gl).some((instance) => instance.params[0] === RENDER_KIND.BACKDROP_BLUR),
+      false,
+      'air-render never draws a BACKDROP_BLUR textured quad',
+    );
+    const boxInstances = decodeDrawInstances(gl).filter((instance) => instance.params[0] === RENDER_KIND.BOX);
+    assert.equal(boxInstances.length >= 1, true, 'element background still drawn by air-render');
+    const backdropInstance = compositeCtxs[0].packed;
+    assert.equal(backdropInstance.instanceCount, compositePlan.items.length, 'composite still receives the full packed plan');
 
     const el = handle.doc.querySelector('.glass');
     const extras = handle.styleResolver.getBoxExtras(el);
@@ -169,7 +198,7 @@ test('assembly IMG cover + right-bottom position from resolver extras crops the 
   }
 });
 
-test('assembly IMG with only clip-path gets resolver default fill geometry plus structured clipPath metadata', async () => {
+test('assembly IMG with only clip-path keeps legacy geometry and gets structured clipPath metadata', async () => {
   const { handle } = build({
     html: '<img class="clipped" src="hero.png" style="display:block;width:100px;height:100px">',
     cssTexts: ['.clipped { clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%); }'],
@@ -182,13 +211,14 @@ test('assembly IMG with only clip-path gets resolver default fill geometry plus 
     const result = handle.renderFrame(10);
     assert.equal(result.rendered, true, result.error || 'frame failed');
     const imageItem = plans[0].items.find((item) => item.role === 'image');
-    assert.equal(imageItem.objectFit, 'fill', 'resolver extras default object-fit fill applies explicit M544 geometry');
+    assert.equal('objectFit' in imageItem, false, 'default-only extras fill does not activate M544 geometry');
     assertClose(assert, imageItem.rect[2], 100);
     assertClose(assert, imageItem.rect[3], 100);
-    assert.deepEqual(imageItem.contentRect, imageItem.rect, 'fill concrete size equals the content box');
+    assert.equal('contentRect' in imageItem, false);
+    assert.equal(imageItem.clipRect, null, 'legacy ancestor-only clip preserved');
     assert.equal(imageItem.clipPath.type, 'polygon');
     assert.equal(imageItem.clipPath.points.length, 4);
-    assert.equal(plans[0].images[0].objectFit, 'fill');
+    assert.equal('objectFit' in plans[0].images[0], false);
   } finally {
     closeHandle(handle);
   }
@@ -235,9 +265,10 @@ test('assembly nodes without box-extras declarations keep legacy item shapes and
 });
 
 test('assembly consults resolver getBoxExtras once per node per frame and refreshes the cache next frame', async () => {
+  const compositePlans = [];
   const { handle } = build({
-    backdropTexture: true,
     html: '<div class="glass" style="background:#102030;backdrop-filter:blur(4px);width:40px;height:20px"></div><div class="plain" style="width:20px;height:20px;background:#00ff00"></div>',
+    assembly: { composite: { composite(ctx) { compositePlans.push(ctx.plan); } } },
   });
   try {
     assert.equal((await handle.ready).ok, true);
@@ -253,7 +284,9 @@ test('assembly consults resolver getBoxExtras once per node per frame and refres
     assert.equal(first.rendered, true, first.error || 'first frame failed');
     assert.ok(counts.size > 0, 'resolver getBoxExtras was consulted');
     assert.equal([...counts.values()].every((count) => count === 1), true, 'each visited node consults getBoxExtras once per frame');
-    assert.equal(plans[0].items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR), true);
+    assert.equal(compositePlans[0].items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR), true);
+    assert.equal(plans[0].items.some((item) => item.kind === RENDER_KIND.BACKDROP_BLUR), false, 'renderer draw view skips backdrop items');
+    assert.equal(plans[0].items.some((item) => item.kind === RENDER_KIND.BOX && item.role === 'background'), true);
 
     const clean = handle.renderFrame(20);
     assert.equal(clean.rendered, false);
@@ -393,24 +426,27 @@ test('font-engine full-list helpers preserve single-name compatibility and canon
 });
 
 test('assembly combines resolver side tables (gradient) with box extras in one frame', async () => {
+  const compositePlans = [];
   const { gl, handle } = build({
-    backdropTexture: true,
     html: '<div class="panel" style="width:80px;height:60px;background:linear-gradient(90deg, #ff0000, #0000ff);backdrop-filter:blur(2px);object-fit:cover"></div>',
+    assembly: { composite: { composite(ctx) { compositePlans.push(ctx.plan); } } },
   });
   try {
     assert.equal((await handle.ready).ok, true);
     const plans = capturePlans(handle);
     const result = handle.renderFrame(10);
     assert.equal(result.rendered, true, result.error || 'frame failed');
-    const plan = plans[0];
-    assert.ok(plan.items.some((item) => item.kind === RENDER_KIND.LINEAR_GRAD), 'resolver gradient side table still drives gradient emission');
-    const blurItem = plan.items.find((item) => item.kind === RENDER_KIND.BACKDROP_BLUR);
+    const drawPlan = plans[0];
+    assert.ok(drawPlan.items.some((item) => item.kind === RENDER_KIND.LINEAR_GRAD), 'resolver gradient side table still drives gradient emission');
+    const compositePlan = compositePlans[0];
+    const blurItem = compositePlan.items.find((item) => item.kind === RENDER_KIND.BACKDROP_BLUR);
     assert.ok(blurItem, 'box extras backdrop blur drives BACKDROP_BLUR alongside the gradient');
     assert.equal(blurItem.blur, 2);
     assert.equal(blurItem.backdropFilter.length, 1);
-    const gradientItem = plan.items.find((item) => item.kind === RENDER_KIND.LINEAR_GRAD);
+    const gradientItem = compositePlan.items.find((item) => item.kind === RENDER_KIND.LINEAR_GRAD);
     assert.equal(gradientItem.backdropFilter.length, 1, 'element metadata is mirrored on element paint items');
     assert.equal(decodeDrawInstances(gl).some((instance) => instance.params[0] === RENDER_KIND.LINEAR_GRAD), true);
+    assert.equal(decodeDrawInstances(gl).some((instance) => instance.params[0] === RENDER_KIND.BACKDROP_BLUR), false);
   } finally {
     closeHandle(handle);
   }

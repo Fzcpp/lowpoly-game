@@ -20,16 +20,19 @@
  *     the emitted quads (`u0,v0,u1,v1,pageIndex,color`) feed GLYPH items with real atlas UVs/pages;
  *     `deps.textRunsProvider`, `deps.textLayout`, `deps.measureText` are also accepted;
  *   - `deps.renderer` (optional): `{ beginFrame?(info), drawPlan?(drawInput, packed, ctx), endFrame?(info) }`.
- *     The first `drawPlan` argument carries the logical plan fields plus the shader draw contract:
- *     `instances` (packed Float32Array), `count` / `instanceCount`, `textures` (page -> texture bindings),
- *     `gradTable` (gradient stop table, or null when the frame has no gradients) — matching the WebGL2
- *     renderer `drawPlan({ instances, count })` shape. `packed` and `{ viewport, timestamp }` remain available
- *     as 2nd/3rd arguments. The `gradTable` builder is reused across frames (stable storage + version only on
- *     stop data change);
+ *     The first `drawPlan` argument carries the renderer draw view (`createDrawRenderPlan`: logical plan
+ *     fields with `RENDER_KIND.BACKDROP_BLUR` items excluded from `items` and the packed instance buffer,
+ *     indices remapped) plus the shader draw contract: `instances` (packed Float32Array), `count` /
+ *     `instanceCount`, `textures` (page -> texture bindings), `gradTable` (gradient stop table, or null
+ *     when the frame has no gradients) — matching the WebGL2 renderer `drawPlan({ instances, count })`
+ *     shape. `packed` and `{ viewport, timestamp }` remain available as 2nd/3rd arguments. The `gradTable`
+ *     builder is reused across frames (stable storage + version only on stop data change);
  *   - `deps.textureManager` (optional): `{ sync?(plan, ctx) | upload?(plan, ctx) }` -> `{ textureUploads?, uploadMs? }`;
  *     `deps.textureBindings` / `deps.textures` (array, Map, function, or object page -> texture) provide the
  *     page bindings passed to `drawPlan`;
- *   - `deps.composite` (optional): `{ composite?(ctx) | present?(ctx) }`;
+ *   - `deps.composite` (optional): `{ composite?(ctx) | present?(ctx) }`; receives the full logical plan
+ *     (`items` including `RENDER_KIND.BACKDROP_BLUR`, `backdropBlurs`, and the full-plan `packed`) so
+ *     composite passes such as M548's backdrop blur can consume backdrop items that the renderer skips;
  *   - `deps.platform` (optional): `{ getViewport?, now?, requestFrame?, cancelFrame? }`;
  *   - `deps.boxExtrasOf(node)` / `deps.getBoxExtras(node)` or `deps.styleResolver.getBoxExtras(node)`
  *     (optional): box-extras side record (`objectFit`, `objectPosition`, structured `clipPath`, `filter` /
@@ -68,7 +71,8 @@
  * return fresh copies, never throw on a failing `layoutOf`, and stay unchanged across render-only frames.
  *
  * Frame flow: viewport -> style resolve (full/incremental) -> layoutTree -> text layout -> buildRenderPlan ->
- * packRenderPlan -> texture upload -> renderer beginFrame/drawPlan/endFrame -> composite -> diagnostics.
+ * createDrawRenderPlan/packRenderPlan -> texture upload -> renderer beginFrame/drawPlan/endFrame -> composite
+ * -> diagnostics.
  * Timing is only recorded when a `now()` function is injected; without it timing fields stay explicit null.
  * Every frame runs inside a fail-closed guard: a throwing dependency is recorded on `diagnostics.error` /
  * `errorCount`, the previous frame plan remains intact, dirty state is preserved for retry, and renderFrame
@@ -79,6 +83,7 @@ import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
 import {
   buildRenderPlan,
+  createDrawRenderPlan,
   createGradientTableBuilder,
   createGlyphsUnavailableError,
   formatFontFamilyList,
@@ -874,9 +879,21 @@ export function createAirRuntime(deps) {
   }
 
   function resolveRasterizerFn() {
-    if (platform && typeof platform.rasterizeGlyph === 'function') return (codePoint, font) => platform.rasterizeGlyph(codePoint, font);
-    if (typeof deps.rasterizeGlyph === 'function') return (codePoint, font) => deps.rasterizeGlyph(codePoint, font);
-    if (fontEngine && typeof fontEngine.rasterizeGlyph === 'function') return (codePoint, font) => fontEngine.rasterizeGlyph(codePoint, font);
+    // Font engines that expose resolveRasterFont (air-assembly) map the descriptor to the single
+    // family whose metrics/lookup keys were used (multi-face pick, registered face, or the first
+    // family of a CSS chain) before any host rasterizer sees it; plain engines stay untouched.
+    const resolveFont = fontEngine && typeof fontEngine.resolveRasterFont === 'function'
+      ? (font, codePoint) => fontEngine.resolveRasterFont(font, codePoint)
+      : null;
+    if (platform && typeof platform.rasterizeGlyph === 'function') {
+      return (codePoint, font) => platform.rasterizeGlyph(codePoint, resolveFont ? resolveFont(font, codePoint) : font);
+    }
+    if (typeof deps.rasterizeGlyph === 'function') {
+      return (codePoint, font) => deps.rasterizeGlyph(codePoint, resolveFont ? resolveFont(font, codePoint) : font);
+    }
+    if (fontEngine && typeof fontEngine.rasterizeGlyph === 'function') {
+      return (codePoint, font) => fontEngine.rasterizeGlyph(codePoint, resolveFont ? resolveFont(font, codePoint) : font);
+    }
     return null;
   }
 
@@ -1137,19 +1154,20 @@ export function createAirRuntime(deps) {
     return EMPTY_TEXTURE_BINDINGS;
   }
 
-  // First `drawPlan` argument: logical plan fields plus the shader draw contract read by WebGL2 renderers
-  // (`instances`, `count`, `instanceCount`, `textures`, `gradTable`). Always supplies `textures` so a renderer
-  // never falls back to the logical `texturePages` index list as a binding table.
-  function buildDrawInput(plan, packed, uploadStats) {
+  // First `drawPlan` argument: renderer draw view (logical plan fields with BACKDROP_BLUR draw items
+  // excluded) plus the shader draw contract read by WebGL2 renderers (`instances`, `count`,
+  // `instanceCount`, `textures`, `gradTable`). Always supplies `textures` so a renderer never falls back
+  // to the logical `texturePages` index list as a binding table.
+  function buildDrawInput(drawPlan, packed, uploadStats) {
     return {
-      ...plan,
+      ...drawPlan,
       instances: packed.buffer,
       count: packed.instanceCount,
       instanceCount: packed.instanceCount,
       strideFloats: packed.strideFloats,
       packed,
       textures: resolveTextureBindings(uploadStats),
-      gradTable: plan.gradTable || packed.gradTable || null,
+      gradTable: drawPlan.gradTable || packed.gradTable || null,
     };
   }
 
@@ -1349,7 +1367,12 @@ export function createAirRuntime(deps) {
         viewport,
         gradTableBuilder: gradientTableBuilder,
       });
+      // `air-render` must not draw BACKDROP_BLUR items as textured quads: they are composite-pass
+      // inputs. Pack the renderer draw view (unchanged when the plan has no backdrop-blur item) and
+      // keep the full plan for the composite hook.
+      const drawPlan = createDrawRenderPlan(plan);
       const packed = packRenderPlan(plan, deps.packOptions || {});
+      const drawPacked = drawPlan === plan ? packed : packRenderPlan(drawPlan, deps.packOptions || {});
       const buildMs = elapsed(buildT0);
 
       phase = 'upload';
@@ -1378,20 +1401,20 @@ export function createAirRuntime(deps) {
       let drawStats = null;
       if (renderer) {
         if (typeof renderer.beginFrame === 'function') {
-          renderer.beginFrame({ plan, packed, viewport, timestamp });
+          renderer.beginFrame({ plan: drawPlan, packed: drawPacked, viewport, timestamp });
         }
         if (typeof renderer.drawPlan === 'function') {
-          const drawInput = buildDrawInput(plan, packed, uploadStats);
-          drawStats = renderer.drawPlan(drawInput, packed, { viewport, timestamp });
-          assertDrawResult(drawStats, packed);
+          const drawInput = buildDrawInput(drawPlan, drawPacked, uploadStats);
+          drawStats = renderer.drawPlan(drawInput, drawPacked, { viewport, timestamp });
+          assertDrawResult(drawStats, drawPacked);
         }
         if (typeof renderer.endFrame === 'function') {
-          renderer.endFrame({ plan, packed, viewport, timestamp, stats: drawStats || null });
+          renderer.endFrame({ plan: drawPlan, packed: drawPacked, viewport, timestamp, stats: drawStats || null });
         }
       }
       const frameInstanceCount = drawStats && Number.isInteger(drawStats.instanceCount) && drawStats.instanceCount >= 0
         ? drawStats.instanceCount
-        : packed.instanceCount;
+        : drawPacked.instanceCount;
       let drawMs = null;
       if (drawStats && typeof drawStats.drawMs === 'number' && Number.isFinite(drawStats.drawMs) && drawStats.drawMs >= 0) {
         drawMs = drawStats.drawMs;
@@ -1447,7 +1470,7 @@ export function createAirRuntime(deps) {
       renderedFrames += 1;
       if (renderOnlyFrame) renderOnlyFrames += 1;
       lastPlan = plan;
-      lastPacked = packed;
+      lastPacked = drawPacked;
       fullResolve = false;
       styleDirty = false;
       layoutDirty = false;
