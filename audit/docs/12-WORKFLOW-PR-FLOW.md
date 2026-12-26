@@ -172,7 +172,7 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 - [ ] official golden 链路：`goldenKind`/`goldenSource`/`goldenCorpusHash` 三字段强制非空，缺一 fail-closed（§9.7.1）
 - [ ] 时间旋钮只收紧：`drain`/`postChrome`/`health` 选项 clamp 回 `CLEAN_WINDOW_DEFAULTS`，不得放宽硬门（§9.7.2）
 - [ ] sweep 默认轨迹用 sweep-safe 版（boxhead 四档任一、crossy-road 不点 `#pause-exit`），共享 `GAME_STEPS` 不动（§9.7.3）
-- [ ] 缺陷目录按臂分文案：pure-js 命中才标回归探测，仅 dom-adapter 命中标既有残余（§9.7.4）
+- [ ] 缺陷目录按臂分文案：M348 相关规则 pure-js 命中标回归探测、D-HTML-05 等 pure-js 命中单独定性；仅 dom-adapter 命中标既有残余（§9.7.4）
 - [ ] runner 默认 dry-run + 预检；执行须显式锁目标（`teamDir` 或 `lockPath`+`slotsDir`），绝不默认真实 `.team/`；输出默认拒写 `reports/`（§9.7.5）
 - [ ] 跨工具改动配一致性测试：两条 CLI 消费同一 bundle 须逐字段同判（§9.7.6）
 
@@ -254,12 +254,12 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 
 #### 9.7.4 arm-aware 缺陷目录文案（命中臂决定归因）
 
-- **标题/根因/修复建议必须按命中臂分流**（M386，`tools/dom-p0-verify/findings.mjs` 的 `D-ATTR-01`/`D-CL-01`/`D-HTML-05`）：纯 JS 臂（`pure-js-bridge-core`）命中才标「M348/M348 后回归探测」；仅 DOM 适配臂（`bridge-over-dom-adapter`）命中须标「原生 DOM 存储适配层既有残余、不宣称 pure-js 回归」并指向 `dom-storage-adapter.mjs`/`bridge-backends.mjs`；双臂命中合并两路。无条件标题「（M348 修复后回归）」会把既有残余误报为回归（M365 口径：pure-js 146/146、dom-adapter 139/146，7 残差为 dom-only）。只改文案分类、不改匹配谓词/用例清单/严重度/数字；判别准则：改一臂文案后另一臂期望不得变，翻转文案分支须有变异转红。
+- **标题/根因/修复建议必须按命中臂分流**（M386，`tools/dom-p0-verify/findings.mjs` 的 `D-ATTR-01`/`D-CL-01`/`D-HTML-05`）：纯 JS 臂（`pure-js-bridge-core`）命中时，仅 `D-ATTR-01`/`D-CL-01` 标「M348/M348 后回归探测」且双臂命中合并两路；`D-HTML-05` 的 pure-js 命中须以本条逐条真实 diff 单独定性（先排除纯 JS 序列化/属性快照写回问题）、不得套用回归探测标签，双臂命中拆开处理；仅 DOM 适配臂（`bridge-over-dom-adapter`）命中须标「原生 DOM 存储适配层既有残余、不宣称 pure-js 回归」并指向 `dom-storage-adapter.mjs`/`bridge-backends.mjs`。无条件标题「（M348 修复后回归）」会把既有残余误报为回归（M365 口径：pure-js 146/146、dom-adapter 139/146，7 残差为 dom-only）。只改文案分类、不改匹配谓词/用例清单/严重度/数字；判别准则：改一臂文案后另一臂期望不得变，翻转文案分支须有变异转红。
 
 #### 9.7.5 runner 预检与显式锁目标（默认 dry-run、绝不默认真实 .team）
 
-- **runner 默认 dry-run、执行前预检**（M387/M388 编排器 `formal-window-orchestrator.mjs`，与 §9.5 dry-run 口径一致）：无 `dryRun:false` 只出计划（阶段/驱动绑定/锁协议预检），不调驱动、不建锁、不启浏览器、不写文件，`formalPass` 恒 false。执行模式预检须覆盖：选项/驱动完整性、锁目标、输出路径拒写 `reports/`（未显式 `--allow-reports-write` 一律拒，exit 2 零落盘）；预检失败 fail-closed，不半执行。
-- **锁目标必须显式、绝不默认真实 `.team/`**（M387/M388）：执行须显式给 `teamDir` 或 `lockPath`+`slotsDir`（二者互斥，矛盾组合判 `lock-target-conflict`；只给其一判不完整）；缺失时 dry-run 计划如实报缺项、执行直接拒绝，绝不回落解析主工作树真实 `.team/`（那会误占/误释放他人锁槽，见 `AGENTS.md` §5.2）。测试一律注入临时 team 目录与虚拟时钟，不碰真实 `.team`。注：M387/M388 runner 文件截至本条落笔仍在各自短命分支未合入主干，引用执行能力前先以 `git log`/`ls` 实测在树状态，不得写成主干已交付。
+- **runner 默认 dry-run、执行前预检**（M387/M388 runner `tools/m2/formal-window-run.mjs` / `tools/m1/formal-window-run.mjs`，委托 M360/M369 `formal-window-orchestrator.mjs`，口径见各 runner 的 dry-run 说明）：无 `dryRun:false` 只出计划（阶段/驱动绑定/锁协议预检），不调驱动、不建锁、不启浏览器、不写文件，`formalPass` 恒 false。执行模式预检须覆盖：选项/驱动完整性、锁目标、输出路径拒写 `reports/`（未显式 `--allow-reports-write` 一律拒，exit 2 零落盘）；预检失败 fail-closed，不半执行。
+- **锁目标必须显式、绝不默认真实 `.team/`**（M387/M388）：执行须显式给 `teamDir` 或 `lockPath`+`slotsDir`（仅 M387 m2 runner 实现二者互斥、矛盾组合判 `lock-target-conflict`；M388 m1 runner 目前只校验显式锁目标缺项 `lock-paths`、未实现 `lock-target-conflict`；只给其一判不完整）；缺失时 dry-run 计划如实报缺项、执行直接拒绝，绝不回落解析主工作树真实 `.team/`（那会误占/误释放他人锁槽，见 `AGENTS.md` §5.2）。测试一律注入临时 team 目录与虚拟时钟，不碰真实 `.team`。注：M387/M388 runner 文件截至本条落笔仍在各自短命分支未合入主干，引用执行能力前先以 `git log`/`ls` 实测在树状态，不得写成主干已交付。
 
 #### 9.7.6 跨工具一致性测试（同一 bundle 双路同判）
 
