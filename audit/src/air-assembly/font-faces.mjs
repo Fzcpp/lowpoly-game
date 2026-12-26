@@ -18,7 +18,16 @@
  *         face descriptor (family = first name in its list).
  *     The flattened family names form the configured fallback chain appended after any requested
  *     CSS family list. The first name is also the default family when `options.fontFamily` is
- *     absent.
+ *     absent. When `options.fontFamilies` is absent and `options.fontFaces` supplies several
+ *     distinct family names, those face families are appended to the default chain after the
+ *     default family (in face declaration order) so per-code-point coverage fallback visits every
+ *     configured face without requiring a duplicated `fontFamilies` list.
+ *
+ * Full CSS family lists: the air-runtime font-family parser keeps only the first family name per
+ * parse pass. `encodeFontFamilySideTableValue` re-encodes multi-family values of the
+ * `StyleResolver` font-family intern table so the runtime's own resolution path carries the full
+ * declaration list into the descriptors built for layoutText/measureText/rasterization; single
+ * family names are returned unchanged and the resolver's own side table is never mutated.
  *
  * Limits (honest):
  *   - Faces are passed to the shaper synchronously (bytes must already be in memory); lazy network
@@ -53,6 +62,40 @@ function binaryBytes(value) {
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
   if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
   return null;
+}
+
+function quoteCssText(text) {
+  return `"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+function quoteFamilyToken(name) {
+  if (name.includes(',') || name.includes('"') || name.includes('\\')) return quoteCssText(name);
+  return name;
+}
+
+/**
+ * Re-encode a `StyleResolver` font-family intern table value for air-runtime's family parser:
+ * multi-family CSS declarations become a double-quoted wrapper that survives the runtime's two
+ * parse passes as the full comma-separated family list; single-family values (and non-strings)
+ * are returned unchanged.
+ *
+ * @param {*} rawCss
+ * @returns {*}
+ */
+export function encodeFontFamilySideTableValue(rawCss) {
+  if (typeof rawCss !== 'string') return rawCss;
+  const trimmed = rawCss.trim();
+  if (trimmed === '') return rawCss;
+  let names;
+  try {
+    names = parseFontFamilyList(trimmed);
+  } catch (_parseError) {
+    return rawCss;
+  }
+  if (!Array.isArray(names) || names.length <= 1) return rawCss;
+  const inner = names.map((name) => quoteFamilyToken(String(name).trim())).filter(Boolean).join(', ');
+  if (!inner) return rawCss;
+  return quoteCssText(quoteCssText(inner));
 }
 
 function invalid(message, details) {
@@ -313,7 +356,8 @@ export function normalizeFontFaceOptions(options = {}) {
   const defaultFamily = explicitFamily || (fallbackFamilies.length > 0 ? fallbackFamilies[0] : faces[0].family);
   const defaultChain = [];
   const seenChain = new Set();
-  for (const name of [defaultFamily, ...fallbackFamilies]) {
+  const chainFamilies = hasFontFamilies ? fallbackFamilies : faces.map((face) => face.family);
+  for (const name of [defaultFamily, ...chainFamilies]) {
     const key = name.toLowerCase();
     if (seenChain.has(key)) continue;
     seenChain.add(key);

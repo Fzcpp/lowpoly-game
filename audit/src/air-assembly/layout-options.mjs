@@ -15,7 +15,9 @@
  *     `undefined` and air-layout keeps falling back to the width slot (same as before).
  *
  * Explicit caller hooks always win: hooks supplied in `options.layoutOptions` or in a per-call
- * `layoutTree(root, ctx)` context are never overridden by the resolver adapters.
+ * `layoutTree(root, ctx)` context are never overridden by the resolver adapters. An explicit
+ * numeric `rootFontSize` in either `layoutOptions` or the per-call context also suppresses the
+ * resolver-derived `getRootFontSize` hook so the caller-supplied value stays authoritative.
  *
  * Conversion limits (documented, fail-safe):
  *   - Named grid lines (`[name]`), custom line identifiers and `span N name` forms are preserved
@@ -284,8 +286,9 @@ export function createResolverLayoutHooks(resolver, options = {}) {
 
 /**
  * Merge resolver-backed hooks into a `layoutTree(root, callOptions)` call context. Hooks already
- * present on the call context or in the user's `layoutOptions` win; explicit `rootFontSize` in
- * `layoutOptions` also wins over the resolver-derived root font size.
+ * present on the call context or in the user's `layoutOptions` win; explicit `rootFontSize`
+ * (non-null) in `layoutOptions` or in the per-call context also suppresses the
+ * resolver-derived root font size hook.
  *
  * @param {object} callOptions per-call layoutTree options (not mutated)
  * @param {object} hooks result of createResolverLayoutHooks
@@ -304,10 +307,13 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
   if (typeof call.getFlexBasis !== 'function' && typeof user.getFlexBasis !== 'function') {
     call.getFlexBasis = (node) => hooks.getFlexBasis(node, viewport);
   }
+  const callHasRootFontSize = call.rootFontSize !== undefined && call.rootFontSize !== null;
+  const userHasRootFontSize = user.rootFontSize !== undefined && user.rootFontSize !== null;
   if (
     typeof call.getRootFontSize !== 'function'
     && typeof user.getRootFontSize !== 'function'
-    && user.rootFontSize === undefined
+    && !userHasRootFontSize
+    && !callHasRootFontSize
   ) {
     call.getRootFontSize = (node) => hooks.getRootFontSize(node, viewport);
   }

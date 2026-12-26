@@ -8,6 +8,7 @@ import {
   IMAGE_PAGE_BASE,
   createImageResourceLoader,
   normalizeImageDescriptors,
+  resolveImageSource,
 } from '../../src/air-assembly/image-resources.mjs';
 import {
   createFakePlatform,
@@ -759,6 +760,253 @@ test('createImageTexture validates page collisions and dimensions, and is idempo
     assert.equal(second, first, 'same page returns existing image texture entry');
     assert.equal(first.page, page);
     assert.equal(handle.textureManager.getStats().imageTextures, 2);
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('normalizeImageDescriptors keeps keyed string values as sourceInput while the key stays src', () => {
+  const fromMap = normalizeImageDescriptors(new Map([
+    ['hero.png', 'https://cdn.example/hero.png'],
+    ['local.png', 'assets/local.png'],
+  ]));
+  assert.equal(fromMap.length, 2);
+  assert.equal(fromMap[0].src, 'hero.png');
+  assert.equal(fromMap[0].sourceInput, 'https://cdn.example/hero.png');
+  assert.deepEqual(fromMap[0].aliases, ['https://cdn.example/hero.png']);
+  assert.equal(fromMap[1].src, 'local.png');
+  assert.equal(fromMap[1].sourceInput, 'assets/local.png');
+  assert.deepEqual(fromMap[1].aliases, ['assets/local.png']);
+
+  const fromObject = normalizeImageDescriptors({ 'obj.png': 'assets/obj.png' });
+  assert.equal(fromObject[0].src, 'obj.png');
+  assert.equal(fromObject[0].sourceInput, 'assets/obj.png');
+
+  const array = normalizeImageDescriptors(['solo.png', { src: 'desc.png' }, { src: 'raw.png', bytes: new Uint8Array([1, 2]) }]);
+  assert.equal(array[0].src, 'solo.png');
+  assert.equal(array[0].sourceInput, 'solo.png');
+  assert.equal(array[1].sourceInput, null);
+  assert.equal(array[2].sourceInput, null);
+  assert.equal(array[2].bytes.byteLength, 2);
+});
+
+test('resolveImageSource resolves relative sources against an absolute base and keeps absolute/data links', () => {
+  const base = 'https://example.test/games/demo/';
+  assert.equal(resolveImageSource('assets/hero.png', base), 'https://example.test/games/demo/assets/hero.png');
+  assert.equal(resolveImageSource('/root.png', base), 'https://example.test/root.png');
+  assert.equal(resolveImageSource('https://cdn.test/abs.png', base), 'https://cdn.test/abs.png');
+  assert.equal(resolveImageSource('data:image/png;base64,AAAA', base), 'data:image/png;base64,AAAA');
+  assert.equal(resolveImageSource('//cdn.test/proto.png', base), 'https://cdn.test/proto.png');
+  assert.equal(resolveImageSource('  hero.png  ', base), 'https://example.test/games/demo/hero.png');
+  assert.equal(resolveImageSource('hero.png', ''), 'hero.png');
+  assert.equal(resolveImageSource('hero.png', null), 'hero.png');
+  assert.equal(resolveImageSource('hero.png', 'relative/base/'), 'hero.png');
+  assert.equal(resolveImageSource(123, base), 123);
+});
+
+test('createImageResourceLoader falls back to env.decodeImage when platform decode is missing or rejects', async () => {
+  const calls = [];
+  const env = {
+    decodeImage(input) {
+      calls.push(input);
+      return Promise.resolve({ image: { fromEnv: input }, width: 7, height: 3 });
+    },
+  };
+  const missingPlatform = createImageResourceLoader({
+    platform: {},
+    texturePipeline: makeFakeTexturePipeline(),
+    descriptors: normalizeImageDescriptors(['env-only.png']),
+    env,
+  });
+  const missingResult = await missingPlatform.load();
+  assert.equal(missingResult.ok, true);
+  assert.deepEqual(calls, ['env-only.png']);
+  assert.deepEqual(missingPlatform.getStats(), { requested: 1, loaded: 1, pages: [IMAGE_PAGE_BASE] });
+
+  const rejectedCalls = [];
+  const rejectingPlatform = createImageResourceLoader({
+    platform: { decodeImage: () => Promise.reject(new Error('platform decode refused')) },
+    texturePipeline: makeFakeTexturePipeline(),
+    descriptors: normalizeImageDescriptors(['fallback.png']),
+    env: {
+      decodeImage(input) {
+        rejectedCalls.push(input);
+        return Promise.resolve({ image: { fallback: input }, width: 5, height: 4 });
+      },
+    },
+  });
+  const fallbackResult = await rejectingPlatform.load();
+  assert.equal(fallbackResult.ok, true);
+  assert.deepEqual(rejectedCalls, ['fallback.png']);
+
+  const bothFailed = createImageResourceLoader({
+    platform: { decodeImage: () => Promise.reject(new Error('platform failure')) },
+    texturePipeline: makeFakeTexturePipeline(),
+    descriptors: normalizeImageDescriptors(['both.png']),
+    env: { decodeImage: () => Promise.reject(new Error('env failure')) },
+  });
+  const failedResult = await bothFailed.load();
+  assert.equal(failedResult.ok, false);
+  assert.match(failedResult.message, /platform failure/);
+  assert.match(failedResult.message, /env\.decodeImage fallback failed: env failure/);
+  assert.match(failedResult.cause.message, /env failure/);
+
+  let envNotCalled = 0;
+  const overrideFailed = createImageResourceLoader({
+    platform: { decodeImage: () => Promise.resolve({ image: {}, width: 1, height: 1 }) },
+    texturePipeline: makeFakeTexturePipeline(),
+    descriptors: normalizeImageDescriptors(['override.png']),
+    decodeImage: () => Promise.reject(new Error('override rejected')),
+    env: { decodeImage: () => { envNotCalled += 1; return Promise.resolve({ image: {}, width: 1, height: 1 }); } },
+  });
+  const overrideResult = await overrideFailed.load();
+  assert.equal(overrideResult.ok, false);
+  assert.match(overrideResult.message, /override rejected/);
+  assert.equal(envNotCalled, 0, 'explicit decodeImage overrides are not masked by env fallback');
+});
+
+test('assembly decodes via env.decodeImage fallback when platform.decodeImage rejects', async () => {
+  const gl = createMockGL2({});
+  let envCalls = 0;
+  const envInputs = [];
+  const platform = createFakePlatform({
+    gl,
+    viewport: { width: 400, height: 300, dpr: 1 },
+    decodeImage: () => Promise.reject(new Error('platform decode refused')),
+  });
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    shaperWasmBytes: WASM,
+    env: {
+      decodeImage(input) {
+        envCalls += 1;
+        envInputs.push(input);
+        return Promise.resolve({ image: { fromEnv: input }, width: 12, height: 8 });
+      },
+    },
+    images: ['env.png'],
+    html: '<img src="env.png" style="display:block;width:12px;height:8px">',
+  });
+  try {
+    const ready = await handle.ready;
+    assert.equal(ready.ok, true);
+    assert.equal(envCalls, 1);
+    assert.deepEqual(envInputs, ['env.png']);
+    assert.equal(platform.__state.decodeImageCalls.length, 1, 'platform decoder was tried first');
+    assert.equal(handle.resourceMap['env.png'].width, 12);
+    assert.equal(handle.imageState, 'ready');
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true);
+    const quads = decodeDrawInstances(gl).filter((instance) => instance.params[0] === RENDER_KIND.TEXTURE_QUAD);
+    assert.equal(quads.length, 1);
+    assert.equal(quads[0].params[1], IMAGE_PAGE_BASE);
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('assembly prefers a working platform.decodeImage over env.decodeImage', async () => {
+  const gl = createMockGL2({});
+  let envCalls = 0;
+  const platform = createFakePlatform({
+    gl,
+    viewport: { width: 400, height: 300, dpr: 1 },
+    decodeImage: (src) => Promise.resolve({ image: { src }, width: 9, height: 6 }),
+  });
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    shaperWasmBytes: WASM,
+    env: { decodeImage: () => { envCalls += 1; return Promise.resolve({ image: {}, width: 1, height: 1 }); } },
+    images: ['primary.png'],
+    html: '<div></div>',
+  });
+  try {
+    const ready = await handle.ready;
+    assert.equal(ready.ok, true);
+    assert.equal(envCalls, 0);
+    assert.equal(platform.__state.decodeImageCalls.length, 1);
+    assert.equal(handle.resourceMap['primary.png'].width, 9);
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('assembly resolves relative image sources against options.baseUrl while keeping declared keys', async () => {
+  const gl = createMockGL2({});
+  const platform = createFakePlatform({
+    gl,
+    viewport: { width: 400, height: 300, dpr: 1 },
+    decodeImage: (src) => Promise.resolve({ image: { src }, width: 10, height: 6 }),
+  });
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    shaperWasmBytes: WASM,
+    baseUrl: 'https://example.test/games/demo/',
+    images: [
+      'assets/hero.png',
+      { src: 'img/icon.png' },
+      'https://cdn.test/abs.png',
+      '/root.png',
+    ],
+    html: '<img src="assets/hero.png" style="display:block;width:10px;height:6px">',
+  });
+  try {
+    const ready = await handle.ready;
+    assert.equal(ready.ok, true);
+    assert.deepEqual(platform.__state.decodeImageCalls, [
+      'https://example.test/games/demo/assets/hero.png',
+      'https://example.test/games/demo/img/icon.png',
+      'https://cdn.test/abs.png',
+      'https://example.test/root.png',
+    ]);
+    assert.equal(handle.resourceMap['assets/hero.png'].page, IMAGE_PAGE_BASE);
+    assert.equal(handle.resourceMap['img/icon.png'].page, IMAGE_PAGE_BASE + 1);
+    assert.equal(handle.resourceMap['https://cdn.test/abs.png'].page, IMAGE_PAGE_BASE + 2);
+    assert.equal(handle.resourceMap['/root.png'].page, IMAGE_PAGE_BASE + 3);
+    assert.equal(handle.resourceMap['assets/hero.png'].naturalWidth, 10);
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true);
+    const quads = decodeDrawInstances(gl).filter((instance) => instance.params[0] === RENDER_KIND.TEXTURE_QUAD);
+    assert.equal(quads.length, 1);
+    assert.equal(quads[0].params[1], IMAGE_PAGE_BASE);
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('assembly decodes Map string values from the value source, not the key', async () => {
+  const gl = createMockGL2({});
+  const platform = createFakePlatform({
+    gl,
+    viewport: { width: 400, height: 300, dpr: 1 },
+    decodeImage: (src) => Promise.resolve({ image: { src }, width: 14, height: 9 }),
+  });
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    shaperWasmBytes: WASM,
+    images: new Map([
+      ['hero.png', 'https://cdn.example/hero.png'],
+      ['local.png', 'assets/local.png'],
+    ]),
+    baseUrl: 'https://example.test/game/',
+    html: '<img src="hero.png" style="display:block;width:14px;height:9px">',
+  });
+  try {
+    const ready = await handle.ready;
+    assert.equal(ready.ok, true);
+    assert.deepEqual(platform.__state.decodeImageCalls, [
+      'https://cdn.example/hero.png',
+      'https://example.test/game/assets/local.png',
+    ]);
+    assert.equal(handle.resourceMap['hero.png'].page, IMAGE_PAGE_BASE);
+    assert.equal(handle.resourceMap['hero.png'].width, 14);
+    assert.equal(handle.resourceMap['https://cdn.example/hero.png'], handle.resourceMap['hero.png'], 'string value stays an alias');
+    assert.equal(handle.resourceMap['local.png'].page, IMAGE_PAGE_BASE + 1);
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true);
+    const quads = decodeDrawInstances(gl).filter((instance) => instance.params[0] === RENDER_KIND.TEXTURE_QUAD);
+    assert.equal(quads.length, 1);
+    assert.equal(quads[0].params[1], IMAGE_PAGE_BASE);
   } finally {
     closeHandle(handle);
   }

@@ -2,20 +2,28 @@
  * Image resource integration for the AIR1 runtime assembly.
  *
  * `options.images` descriptors are decoded through `platform.decodeImage` (or an injected
- * `options.decodeImage` / descriptor `decodeImage` hook), uploaded as RGBA8 textures through
- * the assembly texture pipeline (`createImageTexture`), and registered in a merged resource map
- * that air-runtime's render plan uses for `<img src>` and side-table image lookups.
+ * `options.decodeImage` / descriptor `decodeImage` hook; `options.env.decodeImage` is the fallback
+ * decoder when the platform decoder is unavailable, rejects, or returns an invalid decoded image —
+ * explicit descriptor / `options.decodeImage` overrides are not masked by that fallback),
+ * uploaded as RGBA8 textures through the assembly texture pipeline (`createImageTexture`), and
+ * registered in a merged resource map that air-runtime's render plan uses for `<img src>` and
+ * side-table image lookups.
  *
  * Descriptor shapes accepted by `options.images`:
  *   - array of entries; an entry may be a URL string, binary bytes considered encoded image data,
  *     or an object descriptor:
  *       { src, bytes? | image?+width?+height?, aliases?: string[],
  *         filter?: 'linear'|'nearest', wrap?: 'clamp'|'repeat', decodeImage?: function }
- *   - Map / plain object: keys are `src` values, values are descriptor objects, strings or binary
- *     encoded bytes (the key supplies `src` when the value has none).
+ *   - Map / plain object: keys are `src` values, values are descriptor objects, strings (the string
+ *     value is the decode source input — URL / resolved against `options.baseUrl` — while the key
+ *     stays the published `src` and an alias when different) or binary encoded bytes (the key
+ *     supplies `src` when the value has none).
  *   - a single URL string is treated as a one-entry list.
  * Pre-decoded descriptors (`image` + explicit positive width/height) skip decoding and go straight
- * to texture creation.
+ * to texture creation. Relative string sources (`src` or keyed string values without a scheme) are
+ * resolved against an absolute `options.baseUrl` before being handed to the decoder (sources are
+ * otherwise passed trimmed); the declared `src` and alias keys stay verbatim for render-plan
+ * lookups.
  *
  * Page id space: decoded image textures are bound under reserved page ids
  * `IMAGE_PAGE_BASE + index` (65536+), clear of the glyph atlas page ids allocated by air-font
@@ -34,9 +42,33 @@
  */
 
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
+import { parseUrl, resolveUrl } from '../air-webhost/url.mjs';
 
 /** Reserved page-id base for decoded image textures (glyph atlas pages start at 0). */
 export const IMAGE_PAGE_BASE = 0x10000;
+
+/**
+ * Resolve a string image source against `baseUrl`. Absolute URLs (any scheme, including
+ * `data:`) are returned trimmed as-is; relative sources resolve only when `baseUrl` is an
+ * absolute URL, otherwise the trimmed source is used verbatim. Non-strings pass through.
+ *
+ * @param {*} src
+ * @param {string|null|undefined} baseUrl
+ * @returns {*}
+ */
+export function resolveImageSource(src, baseUrl) {
+  if (typeof src !== 'string') return src;
+  const trimmed = src.trim();
+  if (trimmed === '') return src;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed)) return trimmed;
+  const base = typeof baseUrl === 'string' ? baseUrl.trim() : '';
+  if (base === '' || parseUrl(base) === null) return trimmed;
+  try {
+    return resolveUrl(trimmed, base);
+  } catch (_resolveError) {
+    return trimmed;
+  }
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -81,9 +113,11 @@ function normalizeImageEntry(raw, index, keySrc = null) {
   if (typeof raw === 'string') {
     const src = raw.trim();
     if (!src) throw invalid(`${label} must be a non-empty src string`);
+    const published = keySrc !== null ? keySrc : src;
     return Object.freeze({
       index,
-      src: keySrc !== null ? keySrc : src,
+      src: published,
+      sourceInput: src,
       bytes: null,
       image: null,
       width: null,
@@ -103,6 +137,7 @@ function normalizeImageEntry(raw, index, keySrc = null) {
     return Object.freeze({
       index,
       src: keySrc,
+      sourceInput: null,
       bytes: rawBytesDirect,
       image: null,
       width: null,
@@ -150,6 +185,7 @@ function normalizeImageEntry(raw, index, keySrc = null) {
   return Object.freeze({
     index,
     src,
+    sourceInput: null,
     bytes: predecoded ? null : bytes,
     image: predecoded ? raw.image : null,
     width,
@@ -234,7 +270,10 @@ function containerHasKey(container, isMap, key) {
  * @param {object} options.texturePipeline assembly texture pipeline adapter
  * @param {Array<object>} options.descriptors normalized descriptors (from normalizeImageDescriptors)
  * @param {*} [options.resourceMap] user resourceMap to merge with
- * @param {function} [options.decodeImage] assembly-level decode override (input) => Promise<{image,width,height}>
+ * @param {function} [options.decodeImage] assembly-level decode override (input, descriptor?) => Promise<{image,width,height}>
+ * @param {string} [options.baseUrl] base URL for resolving relative string image sources
+ * @param {object} [options.env] injected host env; `env.decodeImage(input)` is the fallback decoder
+ * @param {function} [options.envDecodeImage] direct fallback decoder alias for `env.decodeImage`
  * @returns {object} loader facade
  */
 export function createImageResourceLoader(options = {}) {
@@ -243,6 +282,11 @@ export function createImageResourceLoader(options = {}) {
   const platform = opts.platform || null;
   const texturePipeline = opts.texturePipeline || null;
   const decodeOverride = typeof opts.decodeImage === 'function' ? opts.decodeImage : null;
+  const baseUrl = typeof opts.baseUrl === 'string' && opts.baseUrl.trim() !== '' ? opts.baseUrl.trim() : null;
+  const envOption = opts.env && typeof opts.env === 'object' ? opts.env : null;
+  const envDecode = envOption && typeof envOption.decodeImage === 'function'
+    ? (input) => envOption.decodeImage(input)
+    : (typeof opts.envDecodeImage === 'function' ? (input) => opts.envDecodeImage(input) : null);
 
   if (descriptors.length === 0) {
     return {
@@ -272,21 +316,28 @@ export function createImageResourceLoader(options = {}) {
     }
   }
 
-  function resolveDecodeFunction(descriptor) {
-    if (descriptor.decodeImage) return (input) => descriptor.decodeImage(input, descriptor);
-    if (decodeOverride) return (input) => decodeOverride(input, descriptor);
-    if (platform && typeof platform.decodeImage === 'function') return (input) => platform.decodeImage(input);
+  function primaryDecoderFor(descriptor) {
+    if (descriptor.decodeImage) {
+      return { decode: (input) => descriptor.decodeImage(input, descriptor), source: 'descriptor' };
+    }
+    if (decodeOverride) {
+      return { decode: (input) => decodeOverride(input, descriptor), source: 'options' };
+    }
+    if (platform && typeof platform.decodeImage === 'function') {
+      return { decode: (input) => platform.decodeImage(input), source: 'platform' };
+    }
     return null;
   }
 
-  async function decodeDescriptor(descriptor) {
-    if (descriptor.image !== null) {
-      return { image: descriptor.image, data: null, width: descriptor.width, height: descriptor.height };
+  function decodeInputOf(descriptor) {
+    if (descriptor.bytes !== null) return descriptor.bytes;
+    if (typeof descriptor.sourceInput === 'string' && descriptor.sourceInput.trim() !== '') {
+      return resolveImageSource(descriptor.sourceInput, baseUrl);
     }
-    const decoder = resolveDecodeFunction(descriptor);
-    if (!decoder) throw new Error('platform.decodeImage is not available');
-    const input = descriptor.bytes !== null ? descriptor.bytes : descriptor.src;
-    const decoded = await decoder(input);
+    return resolveImageSource(descriptor.src, baseUrl);
+  }
+
+  function normalizeDecoded(decoded, descriptor) {
     if (!decoded || typeof decoded !== 'object') {
       throw new Error('decodeImage returned no decoded image object');
     }
@@ -303,6 +354,40 @@ export function createImageResourceLoader(options = {}) {
       throw new Error(`decoded image has invalid dimensions ${String(widthRaw)}x${String(heightRaw)}`);
     }
     return { image, data, width: Math.trunc(width), height: Math.trunc(height) };
+  }
+
+  async function decodeDescriptor(descriptor) {
+    if (descriptor.image !== null) {
+      return { image: descriptor.image, data: null, width: descriptor.width, height: descriptor.height };
+    }
+    const primary = primaryDecoderFor(descriptor);
+    const envFallbackAllowed = !primary || primary.source === 'platform';
+    const fallback = envDecode && envFallbackAllowed ? envDecode : null;
+    if (!primary && !fallback) throw new Error('platform.decodeImage is not available');
+    const input = decodeInputOf(descriptor);
+    let decoded = null;
+    let primaryError = null;
+    if (primary) {
+      try {
+        decoded = normalizeDecoded(await primary.decode(input), descriptor);
+      } catch (err) {
+        primaryError = err;
+      }
+    }
+    if (decoded === null && fallback) {
+      try {
+        decoded = normalizeDecoded(await fallback(input), descriptor);
+      } catch (fallbackError) {
+        if (primaryError) {
+          const combined = new Error(`${errorMessage(primaryError)}; env.decodeImage fallback failed: ${errorMessage(fallbackError)}`);
+          combined.cause = fallbackError;
+          throw combined;
+        }
+        throw fallbackError;
+      }
+    }
+    if (decoded === null) throw primaryError || new Error('platform.decodeImage is not available');
+    return decoded;
   }
 
   async function run() {

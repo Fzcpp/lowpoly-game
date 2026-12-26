@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
 import { AIR_ASSEMBLY_ERROR, createAir1RuntimeAssembly, createAssemblyFontEngine } from '../../src/air-assembly/index.mjs';
 import {
   createMultiFaceResolver,
+  encodeFontFamilySideTableValue,
   normalizeFontFaceOptions,
 } from '../../src/air-assembly/font-faces.mjs';
+import { parseFontFamilyName } from '../../src/air-runtime/render-plan.mjs';
 import {
   createFakePlatform,
   createMockGL2,
@@ -700,4 +703,206 @@ test('disposing a multi-face engine makes later text calls fail closed', () => {
     /disposed/,
   );
   assert.equal(engine.getStats().disposed, true);
+});
+
+const CJK_CHAR = String.fromCodePoint(0x4e00);
+const MIXED_TEXT = `A${CJK_CHAR}`;
+
+test('normalizeFontFaceOptions builds the default chain from face families when fontFamilies is absent', () => {
+  const config = normalizeFontFaceOptions({
+    fontFaces: [
+      { family: 'LatinFace', bytes: LATIN },
+      { family: 'CjkFace', bytes: CJK },
+    ],
+  });
+  assert.equal(config.defaultFamily, 'LatinFace');
+  assert.deepEqual(config.fallbackFamilies, []);
+  assert.deepEqual(config.defaultChain, ['LatinFace', 'CjkFace']);
+  const resolver = createMultiFaceResolver(config);
+  assert.deepEqual(resolver.defaultChainNames, ['LatinFace', 'CjkFace']);
+  assert.deepEqual(resolver.chainFor('LatinFace', 400, 'normal').map((face) => face.family), ['LatinFace', 'CjkFace']);
+  assert.equal(resolver.faceForCodePoint('LatinFace', { weight: 400, style: 'normal' }, 0x4e00).family, 'CjkFace');
+  assert.equal(resolver.faceForCodePoint('LatinFace', { weight: 400, style: 'normal' }, 65).family, 'LatinFace');
+
+  const explicit = normalizeFontFaceOptions({
+    fontFaces: [
+      { family: 'LatinFace', bytes: LATIN },
+      { family: 'CjkFace', bytes: CJK },
+    ],
+    fontFamilies: ['LatinFace'],
+  });
+  assert.deepEqual(explicit.defaultChain, ['LatinFace'], 'explicit fontFamilies keeps its authoritative chain');
+});
+
+test('encodeFontFamilySideTableValue round-trips multi-family CSS lists through both runtime parse passes', () => {
+  const encoded = encodeFontFamilySideTableValue('LatinFace, CjkFace');
+  assert.notEqual(encoded, 'LatinFace, CjkFace');
+  assert.equal(parseFontFamilyName(parseFontFamilyName(encoded)), 'LatinFace, CjkFace');
+  assert.equal(parseFontFamilyName(encoded), '"LatinFace, CjkFace"');
+
+  const quoted = encodeFontFamilySideTableValue('"Latin Face", "Cjk Face"');
+  assert.equal(parseFontFamilyName(parseFontFamilyName(quoted)), 'Latin Face, Cjk Face');
+
+  assert.equal(encodeFontFamilySideTableValue('LatinFace'), 'LatinFace');
+  assert.equal(encodeFontFamilySideTableValue('"Foo, Bar"'), '"Foo, Bar"', 'single quoted family stays untouched');
+  assert.equal(encodeFontFamilySideTableValue(''), '');
+  assert.equal(encodeFontFamilySideTableValue(null), null);
+  assert.equal(encodeFontFamilySideTableValue(42), 42);
+});
+
+test('multi-face engine without fontFamilies falls back per code point over all configured faces', () => {
+  const engine = createAssemblyFontEngine({
+    shaperWasmBytes: WASM,
+    fontFaces: [
+      { family: 'LatinFace', bytes: LATIN },
+      { family: 'CjkFace', bytes: CJK },
+    ],
+  });
+  try {
+    assert.equal(engine.metricsProvider.getAdvance({ family: 'LatinFace', sizePx: 20 }, 0x4e00), 20);
+    assert.equal(engine.metricsProvider.getAdvance({ family: 'LatinFace', sizePx: 20 }, 65), 12);
+    const mixed = engine.layoutText({
+      text: MIXED_TEXT,
+      font: { family: 'LatinFace', weight: 400, style: 'normal', sizePx: 20 },
+    });
+    assertClose(assert, mixed.lines[0].width, 32, 1e-6);
+    assert.equal(
+      engine.resolveRasterFont({ family: 'LatinFace', weight: 400, style: 'normal', sizePx: 20 }, 0x4e00).family,
+      'CjkFace',
+    );
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('assembly with only fontFaces applies per-code-point CJK fallback to a single CSS family', async () => {
+  const gl = createMockGL2({});
+  const platform = createFakePlatform({ gl, viewport: { width: 400, height: 300, dpr: 1 } });
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    shaperWasmBytes: WASM,
+    fontFaces: [
+      { family: 'LatinFace', bytes: LATIN },
+      { family: 'CjkFace', bytes: CJK },
+    ],
+    html: `<div style="font-family: LatinFace; font-size: 20px; color: #fff; width: 200px; height: 40px">${MIXED_TEXT}</div>`,
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true);
+    assert.equal(result.drawnGlyphs, 2);
+    assert.deepEqual(
+      platform.__state.rasterizeCalls.map((call) => [call.codePoint, call.font.family]),
+      [[65, 'LatinFace'], [0x4e00, 'CjkFace']],
+    );
+    assert.ok(handle.atlas.getGlyph('LatinFace|400|normal|20|65'));
+    assert.ok(handle.atlas.getGlyph('CjkFace|400|normal|20|19968'));
+    assert.ok(handle.atlas.getGlyph('LatinFace|400|normal|20|19968'));
+    assert.equal(handle.diagnostics().renderedRuns[0].rect[2], 32, 'text run measured with both faces');
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('assembly preserves a CSS font-family list without fontFamilies for measure, raster and layout width', async () => {
+  const gl = createMockGL2({});
+  const platform = createFakePlatform({ gl, viewport: { width: 400, height: 300, dpr: 1 } });
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    shaperWasmBytes: WASM,
+    fontFaces: [
+      { family: 'LatinFace', bytes: LATIN },
+      { family: 'CjkFace', bytes: CJK },
+    ],
+    html: `<div style="font-family: LatinFace, CjkFace; font-size: 20px; color: #fff; width: 200px; height: 40px">${MIXED_TEXT}</div>`,
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true);
+    assert.equal(result.drawnGlyphs, 2);
+    assert.deepEqual(
+      platform.__state.rasterizeCalls.map((call) => [call.codePoint, call.font.family]),
+      [[65, 'LatinFace'], [0x4e00, 'CjkFace']],
+    );
+    assert.equal(handle.diagnostics().renderedRuns[0].rect[2], 32);
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('assembly keeps the complete CSS family list even when fontFamilies omits listed faces', async () => {
+  const gl = createMockGL2({});
+  const platform = createFakePlatform({ gl, viewport: { width: 400, height: 300, dpr: 1 } });
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    shaperWasmBytes: WASM,
+    fontFaces: [
+      { family: 'LatinFace', bytes: LATIN },
+      { family: 'CjkFace', bytes: CJK },
+    ],
+    fontFamilies: ['LatinFace'],
+    html: `<div style="font-family: LatinFace, CjkFace; font-size: 20px; color: #fff; width: 200px; height: 40px">${MIXED_TEXT}</div>`,
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const viewport = { width: 400, height: 300 };
+    const el = handle.doc.querySelector('div');
+    const record = handle.styleResolver.resolveNode(el, { viewport });
+    const strId = record.u32[STYLE_U32.FONT_FAMILY_STR_ID];
+    assert.ok(Number.isInteger(strId) && strId >= 0);
+    assert.equal(
+      handle.fontEngine.measureText(MIXED_TEXT, { fontFamily: 'LatinFace', fontSize: 20 }).width,
+      22,
+      'truncated single family without the interned list stays on the configured chain',
+    );
+    assert.equal(
+      handle.fontEngine.measureText(MIXED_TEXT, { fontFamily: 'LatinFace', fontFamilyStrId: strId, fontSize: 20 }).width,
+      32,
+      'fontFamilyStrId resolves the complete CSS family list for metrics',
+    );
+
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true);
+    assert.equal(result.drawnGlyphs, 2);
+    assert.deepEqual(
+      platform.__state.rasterizeCalls.map((call) => [call.codePoint, call.font.family]),
+      [[65, 'LatinFace'], [0x4e00, 'CjkFace']],
+      'rasterization follows the CSS family list from the runtime layout options',
+    );
+    assert.equal(handle.diagnostics().renderedRuns[0].rect[2], 32, 'runtime layout measured with the full CSS list');
+
+    const resolved = handle.styleResolver.resolveTree(handle.root, { viewport });
+    assert.equal(resolved.sideTables.fontFamilies[strId], 'LatinFace, CjkFace', 'raw resolver side table stays untouched');
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('CSS family list fallback also works for a font chain not listed in fontFamilies', async () => {
+  const gl = createMockGL2({});
+  const platform = createFakePlatform({ gl, viewport: { width: 400, height: 300, dpr: 1 } });
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    shaperWasmBytes: WASM,
+    fontFaces: [
+      { family: 'LatinFace', bytes: LATIN },
+      { family: 'CjkFace', bytes: CJK },
+    ],
+    fontFamilies: ['LatinFace'],
+    html: `<div style="font-family: CjkFace, LatinFace; font-size: 20px; color: #fff; width: 200px; height: 40px">${MIXED_TEXT}</div>`,
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true);
+    assert.equal(result.drawnGlyphs, 2);
+    assert.deepEqual(
+      platform.__state.rasterizeCalls.map((call) => [call.codePoint, call.font.family]),
+      [[65, 'LatinFace'], [0x4e00, 'CjkFace']],
+    );
+  } finally {
+    closeHandle(handle);
+  }
 });

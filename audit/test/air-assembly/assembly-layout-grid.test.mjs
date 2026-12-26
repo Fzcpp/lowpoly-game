@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import {
   adaptGridStyleRecord,
   buildLayoutCallContext,
@@ -22,6 +23,7 @@ import {
   createFakePlatform,
   createMockGL2,
   readFontShaperWasm,
+  buildTestTtf,
   decodeDrawInstances,
   decodeNewInstances,
   emitResize,
@@ -533,5 +535,203 @@ test('grid side records on non-grid children do not disturb block flow', () => {
     assertClose(assert, item.posSize[2], 60);
   } finally {
     closeHandle(handle);
+  }
+});
+
+function expectAssemblyError(fn, code, pattern) {
+  let caught = null;
+  try {
+    fn();
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, `expected AirAssemblyError ${code}`);
+  assert.equal(caught.name, 'AirAssemblyError');
+  assert.equal(caught.code, code);
+  if (pattern) assert.match(caught.message, pattern);
+  return caught;
+}
+
+function directLayoutContext(handle, viewport = { width: 400, height: 300 }) {
+  return {
+    viewport,
+    getStyleRecord: (node) => handle.styleResolver.resolveNode(node, { viewport }),
+  };
+}
+
+test('buildLayoutCallContext respects per-call rootFontSize over the resolver hook', () => {
+  const hooks = {
+    getGridStyle: () => null,
+    getFlexBasis: () => undefined,
+    getRootFontSize: () => 99,
+  };
+  const ctx = buildLayoutCallContext({ viewport: { width: 100, height: 100 }, rootFontSize: 30 }, hooks, {});
+  assert.equal(ctx.getRootFontSize, undefined, 'per-call rootFontSize suppresses the resolver hook');
+  const nullCtx = buildLayoutCallContext({ viewport: { width: 100, height: 100 }, rootFontSize: null }, hooks, {});
+  assert.equal(typeof nullCtx.getRootFontSize, 'function', 'null rootFontSize counts as unset');
+
+  const child = el({ width: { unit: 'rem', value: 1 }, height: 10 });
+  const root = el({ width: 300, height: 100 }, [child]);
+  const engine = createLayoutEngine({});
+  const callContext = buildLayoutCallContext(
+    { viewport: { width: 300, height: 200 }, getStyleRecord, rootFontSize: 30 },
+    hooks,
+    {},
+  );
+  const result = engine.layoutTree(root, callContext);
+  assertClose(assert, result.nodes.get(child).w, 30, 1e-4, 'caller rootFontSize 30 wins over resolver hook 99');
+});
+
+test('handle.layoutEngine.layoutTree applies the resolver grid adapter directly and is shared with the runtime', () => {
+  const { handle } = build({
+    html: '<div class="g"><div class="a"></div><div class="b"></div></div>',
+    cssTexts: [
+      '.g { display: grid; width: 300px; grid-template-columns: 100px 1fr; }',
+      '.a { height: 20px; }',
+      '.b { height: 20px; }',
+    ],
+  });
+  try {
+    const viewport = { width: 800, height: 600 };
+    const direct = handle.layoutEngine.layoutTree(handle.root, {
+      viewport,
+      getStyleRecord: (node) => handle.styleResolver.resolveNode(node, { viewport }),
+    });
+    const a = handle.doc.querySelector('.a');
+    const b = handle.doc.querySelector('.b');
+    const aBox = direct.nodes.get(a);
+    const bBox = direct.nodes.get(b);
+    assert.ok(aBox && bBox);
+    assertClose(assert, aBox.x, 0);
+    assertClose(assert, aBox.w, 100);
+    assertClose(assert, bBox.x, 100, 1e-4, 'grid adapter applies to direct layoutEngine.layoutTree');
+    assertClose(assert, bBox.w, 200);
+    assertClose(assert, bBox.y, 0);
+
+    const wrapped = handle.layoutEngine.layoutTree;
+    let runtimeCalls = 0;
+    handle.layoutEngine.layoutTree = function layoutSpy(rootNode, ctx) {
+      runtimeCalls += 1;
+      return wrapped.call(this, rootNode, ctx);
+    };
+    try {
+      assert.equal(handle.renderFrame(10).rendered, true);
+      assert.ok(runtimeCalls >= 1, 'runtime lays out through the same layoutEngine object');
+    } finally {
+      handle.layoutEngine.layoutTree = wrapped;
+    }
+  } finally {
+    closeHandle(handle);
+  }
+
+  const second = build({ html: '<div style="width:20px;height:10px"></div>' });
+  const wrappedBeforeDispose = second.handle.layoutEngine.layoutTree;
+  second.handle.dispose();
+  assert.notEqual(second.handle.layoutEngine.layoutTree, wrappedBeforeDispose, 'dispose restores the original layoutTree');
+  assert.equal(typeof second.handle.layoutEngine.layoutTree, 'function');
+  const restored = second.handle.layoutEngine.layoutTree(second.handle.root, {
+    viewport: { width: 400, height: 300 },
+    getStyleRecord: (node) => second.handle.styleResolver.resolveNode(node, { viewport: { width: 400, height: 300 } }),
+  });
+  assert.ok(restored.nodes.size >= 1, 'restored original layoutTree still lays out');
+});
+
+test('direct handle.layoutEngine.layoutTree fails closed while fonts or images are pending or failed', async () => {
+  const TTF = buildTestTtf();
+
+  const pendingGl = createMockGL2({});
+  const pendingFontPlatform = createFakePlatform({ gl: pendingGl, viewport: { width: 400, height: 300, dpr: 1 } });
+  const pendingFont = createAir1RuntimeAssembly({
+    platform: pendingFontPlatform,
+    shaperWasmBytes: WASM,
+    fontBytes: TTF,
+    html: '<div style="width:20px;height:10px"></div>',
+  });
+  try {
+    assert.equal(pendingFont.fontState, 'pending');
+    expectAssemblyError(
+      () => pendingFont.layoutEngine.layoutTree(pendingFont.root, directLayoutContext(pendingFont)),
+      AIR_ASSEMBLY_ERROR.FONT_NOT_READY,
+      /pending/,
+    );
+    assert.equal((await pendingFont.ready).ok, true);
+    const laidOut = pendingFont.layoutEngine.layoutTree(pendingFont.root, directLayoutContext(pendingFont));
+    assert.ok(laidOut.nodes.size >= 1, 'direct layout succeeds once fonts are loaded');
+  } finally {
+    closeHandle(pendingFont);
+  }
+
+  const failedGl = createMockGL2({});
+  const failedFontPlatform = createFakePlatform({
+    gl: failedGl,
+    viewport: { width: 400, height: 300, dpr: 1 },
+    loadFont: () => Promise.reject(new Error('font unavailable')),
+  });
+  const failedFont = createAir1RuntimeAssembly({
+    platform: failedFontPlatform,
+    shaperWasmBytes: WASM,
+    fontBytes: TTF,
+    html: '<div style="width:20px;height:10px"></div>',
+  });
+  try {
+    assert.equal((await failedFont.ready).ok, false);
+    expectAssemblyError(
+      () => failedFont.layoutEngine.layoutTree(failedFont.root, directLayoutContext(failedFont)),
+      AIR_ASSEMBLY_ERROR.FONT_LOAD_FAILED,
+      /font unavailable/,
+    );
+  } finally {
+    closeHandle(failedFont);
+  }
+
+  let resolveDecode;
+  const pendingImageGl = createMockGL2({});
+  const pendingImagePlatform = createFakePlatform({
+    gl: pendingImageGl,
+    viewport: { width: 400, height: 300, dpr: 1 },
+    decodeImage: () => new Promise((resolve) => { resolveDecode = resolve; }),
+  });
+  const pendingImage = createAir1RuntimeAssembly({
+    platform: pendingImagePlatform,
+    shaperWasmBytes: WASM,
+    images: ['pending.png'],
+    html: '<img src="pending.png" style="width:10px;height:10px">',
+  });
+  try {
+    assert.equal(pendingImage.imageState, 'pending');
+    expectAssemblyError(
+      () => pendingImage.layoutEngine.layoutTree(pendingImage.root, directLayoutContext(pendingImage)),
+      AIR_ASSEMBLY_ERROR.IMAGE_NOT_READY,
+      /pending/,
+    );
+    resolveDecode({ image: { id: 'pending' }, width: 10, height: 10 });
+    assert.equal((await pendingImage.ready).ok, true);
+    const laidOut = pendingImage.layoutEngine.layoutTree(pendingImage.root, directLayoutContext(pendingImage));
+    assert.ok(laidOut.nodes.size >= 1, 'direct layout succeeds once images are decoded');
+  } finally {
+    closeHandle(pendingImage);
+  }
+
+  const failedImageGl = createMockGL2({});
+  const failedImagePlatform = createFakePlatform({
+    gl: failedImageGl,
+    viewport: { width: 400, height: 300, dpr: 1 },
+    decodeImage: () => Promise.reject(new Error('bad png')),
+  });
+  const failedImage = createAir1RuntimeAssembly({
+    platform: failedImagePlatform,
+    shaperWasmBytes: WASM,
+    images: ['bad.png'],
+    html: '<img src="bad.png" style="width:10px;height:10px">',
+  });
+  try {
+    assert.equal((await failedImage.ready).ok, false);
+    expectAssemblyError(
+      () => failedImage.layoutEngine.layoutTree(failedImage.root, directLayoutContext(failedImage)),
+      AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
+      /bad png/,
+    );
+  } finally {
+    closeHandle(failedImage);
   }
 });
