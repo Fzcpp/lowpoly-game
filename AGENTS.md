@@ -18,8 +18,8 @@
 - `games/switch-lab` → [Fzcpp/switch-lab](https://github.com/Fzcpp/switch-lab)（机制判定实验室 · 判定集看板，工具页而非游戏）。它仍作为 game 子模块挂在总站；仅微信小游戏合集默认排除（`typora/tools/build-collection.mjs` 的 `COLLECTION_EXCLUDE`），不要为此从总站摘除它。
 - `games/audit-lab` → [Fzcpp/audit-lab](https://github.com/Fzcpp/audit-lab)（Audit 实验看板 · `audit` 引擎模板覆盖/分歧/门禁实测与渲染比对看板，工具页而非游戏）。它作为 `games/<id>` 子模块挂在总站 main 分支（用户明确拍板接入）；微信小游戏合集尚未在 `COLLECTION_EXCLUDE` 内置它，跑微信合集时用 `--games` 显式指定正式游戏列表，不要默认把 `audit-lab` 打进小游戏包。
   - **及时更新纪律（用户明确要求，不要等用户催）**：当 `audit/reports` 出现新实验/门禁报告更新，或 `Fzcpp/switch-lab` 判定集刷新时，负责 `audit` 或总站维护的会话应**主动**刷新并发布看板，不等用户提醒：在 `audit-lab` 独立仓运行 `node tools/refresh.mjs --audit-root <audit 路径> --switch-lab-root <switch-lab 路径>` → `npm run build` → `npm test` 与浏览器渲染比对页复核 → push `Fzcpp/audit-lab` `main` → bump 总站 `games/audit-lab` gitlink 走 PR 到 `main` → 确认 `Build check` 与 `Deploy game hub` 成功并核查线上页面（注意 `refresh` 后 `git add -f` 处理可能被忽略规则拦下的原始 PNG 目录，确保干净检出构建通过）。
-- `typora/` → [Fzcpp/typora](https://github.com/Fzcpp/typora)（适配引擎：自带兼容层 + Rust 布局内核 + WebGL2；已接入羊了个羊、打砖块、水果忍者）
-- `audit` 新一代渲染引擎是独立公开开源仓 [Fzcpp/audit](https://github.com/Fzcpp/audit)（PolyForm Noncommercial 1.0.0，与主仓许可证一致），不挂在总站 `games/*` 或 `typora/` 下；总站只挂载它的看板子模块 `games/audit-lab`。
+- `audit/` → [Fzcpp/audit](https://github.com/Fzcpp/audit)（新一代渲染引擎：自有 Rust 布局内核 own-rust + WebGL2 + 组件 IR，PolyForm Noncommercial 1.0.0，挂在根目录 submodule `audit/`；`audit/tools/browser-adapter/build-game-adapter.mjs` 为 9 款游戏构建 Audit 适配预览，其 `dist/*.wasm` 已提交，CI 无需 Rust 工具链）。它同时另有实验看板子模块 `games/audit-lab`。
+- `typora/` → [Fzcpp/typora](https://github.com/Fzcpp/typora)（历史/基线适配与判定集参考引擎，自带兼容层 + Rust 布局内核 + WebGL2；**总站播放器已不再使用 Typora 开关，也不再构建 `site/typora/` 游戏适配版**，仅保留作判定集与基线对照参考）。
 - 每个游戏自身的规则、构建和开发约束以该游戏目录的 `AGENTS.md` 为准；改某个游戏前先读那一份。
 
 ## 硬约束
@@ -51,29 +51,30 @@ scripts/build-site.mjs  发现 games/*、执行构建、组装 site/
 docs/GAME_SPEC.md       子游戏接入规范
 docs/lowpoly.schema.json
 games/<id>/             独立游戏仓库的 git submodule
-typora/                 适配引擎的 git submodule（compat/ 兼容层、conformance/ 判定集、Rust 内核、WebGL2 渲染、门）
-site/                   生成产物，不提交（site/typora/<id>/ 是适配版）
+typora/                 历史/基线适配与判定集参考引擎的 git submodule（总站不再为其生成游戏适配版）
+audit/                  新一代渲染引擎 audit 的 git submodule（own-rust 内核 + WebGL2 + 组件 IR；提供 Audit 适配预览构建器）
+site/                   生成产物，不提交（site/audit/<id>/ 是 Audit 适配预览版，site/audit/engine/ 是共享运行时；不再生成 site/typora/）
 .gitmodules             子仓库地址
 ```
 
 ## typora 兼容层与判定集
 
 - 位置：兼容层源码在 `typora/compat/src`，编译器在 `typora/compat/tools`，判定语料在 `typora/conformance`。语料所指的原版站点是同级的 `games/<id>/site`，路径由 `typora/compat/tools/paths.mjs` 解析，代码里不要写死绝对路径；独立检出时用 `TYPORA_GAMES_ROOT` 覆盖。
-- 只跑它自己的检查：`cd typora; npm ci; npm test`，门见下节。本站构建会为声明了 `"typora": true` 的游戏生成适配版（`site/typora/<id>/` + `site/typora/src/` + `site/typora/compat/src/`），并写进 `games.json` 的 `typoraUrl`。
-- 播放器工具栏的 **Typora** 按钮读 `typoraUrl`：有适配版才能点，切换后重新载入页面，按原版 / 适配版渲染；选择记在 `localStorage` 的 `lowpoly:switch`（键名沿用旧值，改名会丢玩家偏好）。
+- 只跑它自己的检查（仅本地参考，不纳入总站构建）：`cd typora; npm ci; npm test`，门见下节。本站构建**不再**生成 `site/typora/<id>/`，`games.json` 里**不再有** `typoraUrl`。
+- 播放器工具栏的 **Audit** 按钮读 `games.json` 的 `auditUrl`：有 Audit 适配预览才能点（无 `auditUrl` 时按钮禁用），点击后立即重新加载游戏 iframe（开→`auditUrl`，关→原版 `url`）；选择记在 `localStorage` 的 `lowpoly:audit-switch`（新键名，不再沿用 `lowpoly:switch`，避免旧的 typora 开启偏好误开 Audit）。
 - 判定集看板：`games/switch-lab`（总站里的「机制判定实验室」，仓库名保留）。它只呈现结论：在 `typora/` 跑完判定集后，到该仓库 `npm run refresh`（或 `--collect-only` 只收集）把结论、截图与用例源码收进 `data/`，再 `npm run build` 出 `site/`。刷新过的 `data/` 要一起提交，否则总站构建会因缺少 `data/report.json` 失败。
 - `typora/out/`、`typora/verify-output/`、`typora/node_modules/`、`typora/layout-kernel/target/` 是本地产物/依赖，不要提交。
 - 不改游戏源码：兼容能力放共享层；确实要在游戏侧改的，先记一条阻断项。
 - 改 typora 只动 `typora/` 和登记它所需的总站文件，不碰其他游戏。
 - 发布顺序（仅发布节点）：typora 子仓库 commit + push → 总站 `git add typora` bump gitlink → 提交 `main` → 等 CI。
 - **迭代期不部署**：日常改 typora 只提交子仓库，不 bump 总站、不推总站、不等 CI；线上看板允许滞后，本地用 `npm run build` + 本地静态服务看效果。发布节点由用户点名或里程碑达门（T0/T1…）决定，一次发布可以攒多个子仓库提交。需要备份时可单独 push typora——它不触发总站部署；但总站 gitlink 在迭代期会显示 `M typora`，这是预期，不要提交，提交前必须确认 typora 已推送。
-- 适配版只在游戏子仓库的 `lowpoly.json` 里声明 `"typora": true` 时才生成；目前三款：羊了个羊、打砖块、水果忍者。
+- Audit 适配预览：构建脚本对声明 `"audit": true`（或兼容旧 `"typora": true` 作为 opt-in 别名）的游戏调用 `audit/tools/browser-adapter/build-game-adapter.mjs` 生成 `site/audit/<id>/`（共享运行时在 `site/audit/engine/`），并写进 `games.json` 的 `auditUrl`；构建失败的游戏该字段为 `null`（按钮禁用）。注意：Audit 适配页是基于该游戏真实组件模板的 own-rust + WebGL2 渲染预览（页面内如实标注「组件模板渲染预览（玩法交互未接入）」；无 HTML 模板字符串的游戏走页面内标明的基础场景），不等同于完整可玩玩法的原版替代。`audit` 子模块未初始化或 wasm 缺失时跳过适配构建并 warn。
 
 ## typora 引擎
 
 - 位置：`typora/`（submodule）。**Rust 布局内核 + WebGL2 渲染**，兼容层（DOM shim / 级联 / 事件 / 构建期编译）在 `typora/compat/`，不依赖任何旧仓库。
 - 布局内核在 `typora/layout-kernel/`（Rust → `wasm32-unknown-unknown`）。**改内核必须重建 wasm**：`cargo build --release --target wasm32-unknown-unknown --manifest-path typora/layout-kernel/Cargo.toml`，再把 `target/wasm32-unknown-unknown/release/layout_kernel.wasm` 拷到 `typora/layout-kernel/dist/layout_kernel.wasm`；两者要一起提交。
-- 接入：游戏仓库 `lowpoly.json` 加 `"typora": true`。总站构建为它生成 `site/typora/<id>/` + `site/typora/src/` + `site/typora/compat/src/` + `site/typora/layout_kernel.wasm`，并写进 `games.json` 的 `typoraUrl`；播放器工具栏的 **Typora** 按钮据此切换。
+- 接入（仅历史参考，当前已停用）：游戏仓库 `lowpoly.json` 的 `"typora": true` 在现行总站只作 `audit` 的兼容 opt-in 别名读取；`site/typora/` 与 `typoraUrl` 均已从总站构建移除。
 - 视口取实时 `window.innerWidth/Height`，窗口变化会重排重绘；不要再用构建时烘焙的 `compiled.viewport` 当默认值（那会让内嵌页面永远按构建尺寸排）。
 - 只跑它自己的门（在 `typora/` 下，`$env:CHROME` 指向本机 Chrome）：
   - `node tools/conformance-typora.mjs` —— 判定集结论（当前 **136/136**，新增用例从 `next = 141` 取号；`flex-column-text-ink` 作为 LCD 次像素 AA 的观察留在 `conformance/pending/`）

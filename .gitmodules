@@ -34,3 +34,7 @@
 [submodule "games/audit-lab"]
 	path = games/audit-lab
 	url = https://github.com/Fzcpp/audit-lab.git
+
+[submodule "audit"]
+	path = audit
+	url = https://github.com/Fzcpp/audit.git

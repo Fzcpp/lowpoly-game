@@ -8,8 +8,8 @@
 
 - 线上地址：<https://fzcpp.github.io/lowpoly-game/>
 - 仓库地址：<https://github.com/Fzcpp/lowpoly-game>
-- 适配引擎：<https://github.com/Fzcpp/typora>（挂在 `typora/`，自带兼容层 + Rust 布局内核 + WebGL2；总站工具栏的 **Typora** 按钮切它）
-- 新一代渲染引擎 audit（开源，PolyForm Noncommercial 1.0.0）：<https://github.com/Fzcpp/audit>（其实验看板见下方「Audit 实验看板」）
+- 新一代渲染引擎 audit（开源，PolyForm Noncommercial 1.0.0）：<https://github.com/Fzcpp/audit>（挂在根目录 submodule `audit/`，为总站游戏提供 **Audit** 适配预览；其实验看板见下方「Audit 实验看板」）
+- 基线适配引擎 typora：<https://github.com/Fzcpp/typora>（挂在 `typora/`，仅保留作判定集/基线参考；总站不再生成 Typora 游戏适配版）
 
 ## 现有游戏
 
@@ -29,7 +29,18 @@
 | 机制判定实验室 | [Fzcpp/switch-lab](https://github.com/Fzcpp/switch-lab) | 工具页 | 判定集看板，展示 typora 与原版逐例像素/盒差异 |
 | Audit 实验看板 | [Fzcpp/audit-lab](https://github.com/Fzcpp/audit-lab) | 工具页 | audit 引擎的模板覆盖、基线分歧与门禁实测数据看板 |
 
-## 适配引擎 typora
+## 播放器 Audit 开关
+
+播放器工具栏的开关已从 **Typora** 改为 **Audit**：只保留「原版」和「Audit 适配版」两份，不再构建或保留 `site/typora/`、`typoraUrl`。
+
+- 打开游戏默认是原版（`game.url`）；点击 **Audit** 开关立即重新加载 iframe 到 Audit 适配版（`game.auditUrl`，即 `audit/<id>/index.html`），再点一次切回原版。偏好记在 `localStorage` 的 `lowpoly:audit-switch`。
+- Audit 适配页由 `audit/tools/browser-adapter/build-game-adapter.mjs` 在构建期离线生成：从该游戏的真实组件模板提取 `mountir-bundle/1` 场景（水果忍者、随机骰子这类纯代码构建 UI 而没有 HTML 模板字符串的游戏会走基础场景，并在页面与数据里如实标注），浏览器里加载 `audit` 自有 Rust 布局内核（own-rust wasm，已随子模块提交，无需 CI 编 Rust）与 WebGL2 画布渲染，支持窗口 resize。
+- **能力边界**：这是组件模板的渲染预览，不是完整游戏玩法的替代品；页面顶部信息条会明确写出「组件模板渲染预览（玩法交互未接入）」，并提供「切回原版」和「返回游戏厅」入口。
+- 本地构建：`audit/` 是根目录 git submodule，拉取或构建前先 `git submodule update --init --recursive`（`node scripts/build-site.mjs` 会直接用它，无需 `npm ci --prefix typora`）。
+
+## 适配引擎 typora（历史基线参考，不再接入播放器开关）
+
+> 本节保留作基线数据与判定集工具参考：当前总站播放器开关与构建已切到上面的 **Audit** 适配预览，不再产出 `site/typora/` 适配版。
 
 `typora/` 是本仓库的子模块：把 `games/<id>/site` 里的原版 HTML/CSS/JS 直接跑在兼容层上，不改游戏源码。布局换成 Rust 内核（`layout-kernel/`，编译成 wasm）、绘制换成 WebGL2；兼容层（DOM shim / 级联 / 事件 / 构建期编译）与判定集都在这个仓库里（`compat/`、`conformance/`），不依赖其它仓库。
 
@@ -113,7 +124,8 @@ lowpoly-game/
 │  ├─ sheep-sheep/             → Fzcpp/sheep-sheep
 │  ├─ random-dice/             → Fzcpp/random-dice
 │  └─ switch-lab/              → Fzcpp/switch-lab（判定集看板）
-├─ typora/                     → Fzcpp/typora（兼容层 + Rust 布局 + WebGL2）
+├─ typora/                     → Fzcpp/typora（基线/判定集参考，不再用于生成游戏适配版）
+├─ audit/                      → Fzcpp/audit（own-rust 内核 + WebGL2，提供 Audit 适配预览构建器）
 ├─ scripts/
 │  └─ build-site.mjs           发现游戏、构建、组装 site/
 ├─ docs/
