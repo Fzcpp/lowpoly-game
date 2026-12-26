@@ -76,13 +76,13 @@ test('parseGridTrackList expands repeat, minmax, fit-content and line names', ()
       }],
     },
   ]);
-  assert.deepEqual(parseGridTrackList('repeat(auto-fit, 100px minmax(min-content, 2fr))'), [
+  assert.deepEqual(parseGridTrackList('repeat(auto-fit, 100px minmax(min-content, 120px))'), [
     {
       type: 'repeat',
       count: 'auto-fit',
       tracks: [
         px(100),
-        { type: 'minmax', min: { type: 'min-content' }, max: { type: 'fr', value: 2 } },
+        { type: 'minmax', min: { type: 'min-content' }, max: px(120) },
       ],
     },
   ]);

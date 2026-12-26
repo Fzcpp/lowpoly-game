@@ -143,6 +143,9 @@ test('parseClipPath rejects none, malformed and unsupported values', () => {
     'circle(50% at)',
     'circle(50% at top bottom)',
     'circle(50% at 1px 2px 3px)',
+    'ellipse(50%)',
+    'ellipse(closest-side)',
+    'ellipse(10px)',
     'ellipse(50% 20% 10%)',
   ];
   for (const value of invalid) {

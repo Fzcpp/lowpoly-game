@@ -18,6 +18,8 @@
  * viewport and computed font-size context (px result stored in UNIT.PX slots);
  * percentages inside math use the property's viewport axis as base. Invalid
  * math expressions are ignored (fail-safe fallback to inherited/default).
+ * Side-table `filter` / `backdrop-filter` / `row-gap` / `column-gap` lengths
+ * resolve `em` against the element's own computed font-size.
  *
  * Pseudo-elements: selectors such as `::before`, `::after`, legacy `:before`
  * and `::placeholder` are accepted by the selector parser. Rules containing
@@ -634,6 +636,39 @@ function cascadeRaw(decls) {
   return winners;
 }
 
+function buildLonghandMap(sortedWinners, lookup) {
+  const longhands = new Map();
+  const resetLonghands = new Set();
+  for (const d of sortedWinners) {
+    let value = resolveVars(d.value, lookup);
+    if (value === null) continue;
+    value = value.trim();
+    if (!value) continue;
+    let lower = value.toLowerCase();
+    if (lower === 'unset') lower = INHERITED_SET.has(d.prop) ? 'inherit' : 'initial';
+    if (lower === 'initial') {
+      for (const lp of shorthandLonghands(d.prop)) {
+        resetLonghands.add(lp);
+        if (INHERITED_SET.has(lp)) longhands.set(lp, { value: 'initial', decl: d });
+        else longhands.delete(lp);
+      }
+      continue;
+    }
+    if (lower === 'inherit') {
+      for (const lp of shorthandLonghands(d.prop)) longhands.set(lp, { value: 'inherit', decl: d });
+      continue;
+    }
+    if (isShorthand(d.prop)) {
+      const expanded = expandShorthand(d.prop, value);
+      if (!expanded) continue;
+      for (const lp of Object.keys(expanded)) longhands.set(lp, { value: expanded[lp], decl: d });
+    } else {
+      longhands.set(d.prop, { value, decl: d });
+    }
+  }
+  return { longhands, resetLonghands };
+}
+
 function resolvePxValue(raw, parentFontSize, rootFontSize, viewport, percentBase) {
   const len = parseLength(raw);
   if (!len) return null;
@@ -1059,16 +1094,16 @@ function readGridTracks(effective, prop, fallbackFactory) {
   return parsed === null ? fallbackFactory() : parsed;
 }
 
-function readGridGapPx(effective, prop, percentBase, parentFontSize, rootFontSize, viewport) {
+function readGridGapPx(effective, prop, percentBase, fontSize, rootFontSize, viewport) {
   const raw = effective.get(prop);
   if (raw === undefined) return 0;
   if (raw.trim().toLowerCase() === 'normal') return 0;
-  const px = resolvePxValue(raw, parentFontSize, rootFontSize, viewport, percentBase);
+  const px = resolvePxValue(raw, fontSize, rootFontSize, viewport, percentBase);
   if (px === null || !Number.isFinite(px) || px < 0) return 0;
   return px;
 }
 
-function buildGridStyle(effective, declared, displayEnum, parentFontSize, rootFontSize, viewport) {
+function buildGridStyle(effective, declared, displayEnum, fontSize, rootFontSize, viewport) {
   let relevant = displayEnum === DISPLAY.GRID || displayEnum === DISPLAY.INLINE_GRID;
   if (!relevant) {
     for (const prop of declared) {
@@ -1099,8 +1134,8 @@ function buildGridStyle(effective, declared, displayEnum, parentFontSize, rootFo
     autoRows: readGridTracks(effective, 'grid-auto-rows', () => [{ type: 'auto' }]),
     autoColumns: readGridTracks(effective, 'grid-auto-columns', () => [{ type: 'auto' }]),
     autoFlow,
-    columnGap: readGridGapPx(effective, 'column-gap', viewport.width, parentFontSize, rootFontSize, viewport),
-    rowGap: readGridGapPx(effective, 'row-gap', viewport.height, parentFontSize, rootFontSize, viewport),
+    columnGap: readGridGapPx(effective, 'column-gap', viewport.width, fontSize, rootFontSize, viewport),
+    rowGap: readGridGapPx(effective, 'row-gap', viewport.height, fontSize, rootFontSize, viewport),
     justifyItems: readAlign('justify-items', 'normal'),
     alignItems: readAlign('align-items', 'normal'),
     alignSelf: readAlign('align-self', 'auto'),
@@ -1112,7 +1147,7 @@ function buildGridStyle(effective, declared, displayEnum, parentFontSize, rootFo
   };
 }
 
-function buildBoxExtras(effective, declared, parentFontSize, rootFontSize, viewport, color) {
+function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color) {
   let relevant = false;
   for (const prop of BOX_EXTRAS_PROPS) {
     if (declared.has(prop) || effective.has(prop)) {
@@ -1141,7 +1176,7 @@ function buildBoxExtras(effective, declared, parentFontSize, rootFontSize, viewp
   }
   const filterOpts = {
     currentColor: color,
-    lengthCtx: { parentFontSize, rootFontSize, viewport, percentBase: viewport.width },
+    lengthCtx: { parentFontSize: fontSize, rootFontSize, viewport, percentBase: viewport.width },
   };
   const filterRaw = effective.get('filter');
   let filter = [];
@@ -1251,13 +1286,14 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   }
   const lookup = (name) => (rawCustom.has(name) ? rawCustom.get(name) : undefined);
 
-  const parentFontSizeForSide = parentEntry ? parentEntry.fontSize : resolver._defaultFontSize;
-  const rootFontSizeForSide = parentEntry ? parentEntry.rootFontSizeForChildren : resolver._defaultFontSize;
+  const parentFontSize = parentEntry ? parentEntry.fontSize : resolver._defaultFontSize;
+  const rootFontSize = parentEntry ? parentEntry.rootFontSizeForChildren : resolver._defaultFontSize;
+  const parentColor = parentEntry ? parentEntry.color : { r: 0, g: 0, b: 0, a: 1 };
   const sideFilterOpts = {
-    currentColor: parentEntry ? parentEntry.color : { r: 0, g: 0, b: 0, a: 1 },
+    currentColor: parentColor,
     lengthCtx: {
-      parentFontSize: parentFontSizeForSide,
-      rootFontSize: rootFontSizeForSide,
+      parentFontSize,
+      rootFontSize,
       viewport,
       percentBase: viewport.width,
     },
@@ -1309,7 +1345,35 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     }
     return accepted;
   };
-  const filteredWinners = filterSideTableDecls(decls);
+  const normalDecls = [];
+  const sideDecls = [];
+  for (const d of decls) {
+    if (!d.prop.startsWith('--') && isSideTableCascadeProp(d.prop)) sideDecls.push(d);
+    else normalDecls.push(d);
+  }
+  const filteredWinners = filterSideTableDecls(normalDecls);
+  const normalSorted = [];
+  for (const d of filteredWinners.values()) {
+    if (!d.prop.startsWith('--')) normalSorted.push(d);
+  }
+  normalSorted.sort(compareDeclPriority);
+  const normalLonghands = buildLonghandMap(normalSorted, lookup).longhands;
+  let fontSize = parentFontSize;
+  const ownFontSize = normalLonghands.get('font-size');
+  if (ownFontSize) {
+    const lv = ownFontSize.value.toLowerCase();
+    if (lv === 'initial') fontSize = resolver._defaultFontSize;
+    else if (lv !== 'inherit') {
+      const v = resolveFontSize(ownFontSize.value, parentFontSize, rootFontSize, viewport);
+      if (v !== null) fontSize = v;
+    }
+  }
+  const rootFontSizeForChildren = parentEntry ? parentEntry.rootFontSizeForChildren : fontSize;
+  const remBase = rootFontSizeForChildren;
+  sideFilterOpts.lengthCtx.parentFontSize = fontSize;
+  sideFilterOpts.lengthCtx.rootFontSize = remBase;
+  const acceptedSide = filterSideTableDecls(sideDecls);
+  for (const [prop, d] of acceptedSide) filteredWinners.set(prop, d);
   const declaredSideProps = new Set();
   for (const prop of filteredWinners.keys()) {
     if (prop.startsWith('--')) continue;
@@ -1329,35 +1393,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   }
   sortedWinners.sort(compareDeclPriority);
 
-  const longhands = new Map();
-  const resetLonghands = new Set();
-  for (const d of sortedWinners) {
-    let value = resolveVars(d.value, lookup);
-    if (value === null) continue;
-    value = value.trim();
-    if (!value) continue;
-    let lower = value.toLowerCase();
-    if (lower === 'unset') lower = INHERITED_SET.has(d.prop) ? 'inherit' : 'initial';
-    if (lower === 'initial') {
-      for (const lp of shorthandLonghands(d.prop)) {
-        resetLonghands.add(lp);
-        if (INHERITED_SET.has(lp)) longhands.set(lp, { value: 'initial', decl: d });
-        else longhands.delete(lp);
-      }
-      continue;
-    }
-    if (lower === 'inherit') {
-      for (const lp of shorthandLonghands(d.prop)) longhands.set(lp, { value: 'inherit', decl: d });
-      continue;
-    }
-    if (isShorthand(d.prop)) {
-      const expanded = expandShorthand(d.prop, value);
-      if (!expanded) continue;
-      for (const lp of Object.keys(expanded)) longhands.set(lp, { value: expanded[lp], decl: d });
-    } else {
-      longhands.set(d.prop, { value, decl: d });
-    }
-  }
+  const { longhands, resetLonghands } = buildLonghandMap(sortedWinners, lookup);
 
   const effective = new Map();
   const initialSet = new Set();
@@ -1387,23 +1423,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     if (effective.has(p)) inheritedEffective.set(p, effective.get(p));
   }
 
-  const parentFontSize = parentEntry ? parentEntry.fontSize : resolver._defaultFontSize;
-  const rootFontSize = parentEntry ? parentEntry.rootFontSizeForChildren : resolver._defaultFontSize;
-  const parentColor = parentEntry ? parentEntry.color : { r: 0, g: 0, b: 0, a: 1 };
-
-  let fontSize = parentFontSize;
-  const ownFontSize = longhands.get('font-size');
-  if (ownFontSize) {
-    const lv = ownFontSize.value.toLowerCase();
-    if (lv === 'initial') fontSize = resolver._defaultFontSize;
-    else if (lv !== 'inherit') {
-      const v = resolveFontSize(ownFontSize.value, parentFontSize, rootFontSize, viewport);
-      if (v !== null) fontSize = v;
-    }
-  }
   writeStyleF32(rec, STYLE_U32.FONT_SIZE, fontSize);
-  const rootFontSizeForChildren = parentEntry ? parentEntry.rootFontSizeForChildren : fontSize;
-  const remBase = rootFontSizeForChildren;
 
   let color = initialSet.has('color') ? { r: 0, g: 0, b: 0, a: 1 } : { r: parentColor.r, g: parentColor.g, b: parentColor.b, a: parentColor.a };
   const colorRaw = effective.get('color');
@@ -1619,12 +1639,12 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
 
   const rowGapRaw = effective.get('row-gap');
   if (rowGapRaw !== undefined && rowGapRaw.trim().toLowerCase() !== 'normal') {
-    const px = resolvePxValue(rowGapRaw, parentFontSize, remBase, viewport, viewport.height);
+    const px = resolvePxValue(rowGapRaw, fontSize, remBase, viewport, viewport.height);
     if (px !== null) writeStyleF32(rec, STYLE_U32.GAP_Y, px);
   }
   const colGapRaw = effective.get('column-gap');
   if (colGapRaw !== undefined && colGapRaw.trim().toLowerCase() !== 'normal') {
-    const px = resolvePxValue(colGapRaw, parentFontSize, remBase, viewport, viewport.width);
+    const px = resolvePxValue(colGapRaw, fontSize, remBase, viewport, viewport.width);
     if (px !== null) writeStyleF32(rec, STYLE_U32.GAP_X, px);
   }
 
@@ -1691,11 +1711,11 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     effective,
     hasLonghandDeclaration,
     readStyleU32(rec, STYLE_U32.DISPLAY),
-    parentFontSize,
+    fontSize,
     remBase,
     viewport,
   );
-  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, parentFontSize, remBase, viewport, color);
+  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color);
 
   return {
     node,

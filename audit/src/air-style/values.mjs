@@ -478,25 +478,256 @@ export function resolveCalcLength(text, ctx = {}) {
 }
 
 /**
- * Syntax-check a math expression token and classify its value under the
- * default context (16px font bases, 0x0 viewport, 0 percent base). Returns
- * `{ valid, value }` where `valid` is false for malformed or unit-incompatible
- * expressions and `value` is the numeric px result in the default context.
- * Callers that must reject provably negative lengths still keep the symbolic
- * expression in their result so a later context can resolve it.
+ * Test whether a parsed math expression is provably negative for every
+ * non-negative evaluation base (font sizes, viewport axes and percentage
+ * base). The expression must already be validated by `evaluateCalc`; bounds
+ * are conservative interval estimates and return false whenever the sign
+ * cannot be proven from the expression alone.
  *
  * @param {string} expression
- * @returns {{valid:boolean, value:number|null}}
+ * @returns {boolean}
+ */
+function isProvablyNegativeMathExpression(expression) {
+  const source = expression.trim();
+  if (!source) return false;
+  let pos = 0;
+  const n = source.length;
+  const exact = (v) => ({ lo: v, hi: v });
+  const zero = exact(0);
+  const whole = () => ({ lo: -Infinity, hi: Infinity });
+  const tidy = (lo, hi) => (Number.isNaN(lo) || Number.isNaN(hi) ? whole() : { lo, hi });
+  const baseInterval = (coefficient) => {
+    if (coefficient === 0) return zero;
+    return coefficient > 0 ? { lo: 0, hi: Infinity } : { lo: -Infinity, hi: 0 };
+  };
+  const addI = (a, b) => tidy(a.lo + b.lo, a.hi + b.hi);
+  const subI = (a, b) => tidy(a.lo - b.hi, a.hi - b.lo);
+  const isZeroI = (a) => a.lo === 0 && a.hi === 0;
+  const scaleI = (a, factor) => {
+    if (factor === 0 || isZeroI(a)) return zero;
+    return factor > 0
+      ? tidy(a.lo * factor, a.hi * factor)
+      : tidy(a.hi * factor, a.lo * factor);
+  };
+  const mulI = (a, b) => {
+    if (isZeroI(a) || isZeroI(b)) return zero;
+    const products = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi];
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const p of products) {
+      if (Number.isNaN(p)) return whole();
+      if (p < lo) lo = p;
+      if (p > hi) hi = p;
+    }
+    return { lo, hi };
+  };
+  const divI = (a, b) => {
+    if (b.lo === 0 && b.hi === 0) return null;
+    if (isZeroI(a)) return zero;
+    if (b.lo === b.hi) return scaleI(a, 1 / b.hi);
+    return whole();
+  };
+  const minI = (a, b) => ({ lo: Math.min(a.lo, b.lo), hi: Math.min(a.hi, b.hi) });
+  const maxI = (a, b) => ({ lo: Math.max(a.lo, b.lo), hi: Math.max(a.hi, b.hi) });
+
+  const skipWs = () => {
+    while (pos < n && /\s/.test(source[pos])) pos += 1;
+  };
+
+  const parseNumber = () => {
+    const start = pos;
+    let sawDigit = false;
+    while (pos < n && isDigitChar(source[pos])) {
+      pos += 1;
+      sawDigit = true;
+    }
+    if (source[pos] === '.') {
+      pos += 1;
+      while (pos < n && isDigitChar(source[pos])) {
+        pos += 1;
+        sawDigit = true;
+      }
+    }
+    if (!sawDigit) {
+      pos = start;
+      return null;
+    }
+    if (source[pos] === 'e' || source[pos] === 'E') {
+      const expStart = pos;
+      pos += 1;
+      if (source[pos] === '+' || source[pos] === '-') pos += 1;
+      if (pos < n && isDigitChar(source[pos])) {
+        while (pos < n && isDigitChar(source[pos])) pos += 1;
+      } else {
+        pos = expStart;
+      }
+    }
+    const value = Number(source.slice(start, pos));
+    return Number.isFinite(value) ? value : null;
+  };
+
+  const parseNumberWithUnit = (sign) => {
+    if (pos >= n) return null;
+    const num = parseNumber();
+    if (num === null) return null;
+    const signed = sign * num;
+    let unit = '';
+    if (source[pos] === '%') {
+      unit = '%';
+      pos += 1;
+    } else {
+      const uStart = pos;
+      while (pos < n && isAlphaChar(source[pos])) pos += 1;
+      unit = source.slice(uStart, pos).toLowerCase();
+    }
+    switch (unit) {
+      case '': return { kind: 'num', value: exact(signed) };
+      case 'px': return { kind: 'len', value: exact(signed) };
+      case 'em':
+      case 'rem':
+      case 'vw':
+      case 'vh':
+      case '%': return { kind: 'len', value: baseInterval(signed) };
+      default: return null;
+    }
+  };
+
+  let parseProduct;
+
+  const parseSum = () => {
+    let left = parseProduct();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const ch = source[pos];
+      if (ch !== '+' && ch !== '-') break;
+      pos += 1;
+      const right = parseProduct();
+      if (!right) return null;
+      if (left.kind !== right.kind) return null;
+      left = { kind: left.kind, value: ch === '+' ? addI(left.value, right.value) : subI(left.value, right.value) };
+    }
+    return left;
+  };
+
+  const parseFunction = () => {
+    const nameStart = pos;
+    while (pos < n && (isAlphaChar(source[pos]) || isDigitChar(source[pos]) || source[pos] === '_' || source[pos] === '-')) pos += 1;
+    const name = source.slice(nameStart, pos).toLowerCase();
+    if (!name || source[pos] !== '(') return null;
+    if (name !== 'calc' && name !== 'clamp' && name !== 'min' && name !== 'max') return null;
+    pos += 1;
+    skipWs();
+    if (pos >= n || source[pos] === ')') return null;
+    const args = [];
+    while (true) {
+      const arg = parseSum();
+      if (!arg) return null;
+      args.push(arg);
+      skipWs();
+      if (source[pos] === ',') {
+        pos += 1;
+        skipWs();
+        continue;
+      }
+      if (source[pos] === ')') {
+        pos += 1;
+        break;
+      }
+      return null;
+    }
+    if (name === 'calc') return args.length === 1 ? args[0] : null;
+    const kind = args[0].kind;
+    for (let i = 1; i < args.length; i += 1) {
+      if (args[i].kind !== kind) return null;
+    }
+    if (name === 'clamp') {
+      if (args.length !== 3) return null;
+      return { kind, value: maxI(args[0].value, minI(args[1].value, args[2].value)) };
+    }
+    let value = args[0].value;
+    for (let i = 1; i < args.length; i += 1) {
+      value = name === 'min' ? minI(value, args[i].value) : maxI(value, args[i].value);
+    }
+    return { kind, value };
+  };
+
+  const parseValue = () => {
+    skipWs();
+    if (pos >= n) return null;
+    const ch = source[pos];
+    if (ch === '(') {
+      pos += 1;
+      const inner = parseSum();
+      if (!inner) return null;
+      skipWs();
+      if (source[pos] !== ')') return null;
+      pos += 1;
+      return inner;
+    }
+    if (ch === '+' || ch === '-') {
+      pos += 1;
+      return parseNumberWithUnit(ch === '-' ? -1 : 1);
+    }
+    if (isDigitChar(ch) || ch === '.') return parseNumberWithUnit(1);
+    if (isAlphaChar(ch) || ch === '_' || ch === '-') return parseFunction();
+    return null;
+  };
+
+  parseProduct = () => {
+    let left = parseValue();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const ch = source[pos];
+      if (ch !== '*' && ch !== '/') break;
+      pos += 1;
+      const right = parseValue();
+      if (!right) return null;
+      if (ch === '*') {
+        if (left.kind === 'len' && right.kind === 'len') return null;
+        const kind = left.kind === 'len' || right.kind === 'len' ? 'len' : 'num';
+        left = { kind, value: mulI(left.value, right.value) };
+      } else {
+        if (right.kind !== 'num') return null;
+        const value = divI(left.value, right.value);
+        if (!value) return null;
+        left = { kind: left.kind, value };
+      }
+    }
+    return left;
+  };
+
+  const result = parseSum();
+  if (!result) return false;
+  skipWs();
+  if (pos !== n) return false;
+  if (result.kind !== 'len') return false;
+  return result.value.hi < 0;
+}
+
+/**
+ * Syntax-check a math expression token and classify whether it is provably
+ * negative in every valid evaluation context. Expressions are validated at
+ * zero bases so percentage-bearing lengths such as `calc(100% - 1200px)` are
+ * accepted regardless of the eventual viewport or reference-box size; only
+ * expressions whose interval upper bound stays below zero for all non-negative
+ * bases are flagged `provablyNegative`. Returns `{ valid, provablyNegative }`.
+ *
+ * @param {string} expression
+ * @returns {{valid:boolean, provablyNegative:boolean}}
  */
 function checkMathExpression(expression) {
   const res = evaluateCalc(expression, {
-    parentFontSize: 16,
-    rootFontSize: 16,
-    viewport: { width: 1000, height: 800 },
-    percentBase: 1000,
+    parentFontSize: 0,
+    rootFontSize: 0,
+    viewport: { width: 0, height: 0 },
+    percentBase: 0,
   });
-  if (!res || res.unit !== 'px' || !Number.isFinite(res.value)) return { valid: false, value: null };
-  return { valid: true, value: res.value };
+  if (!res || res.unit !== 'px' || !Number.isFinite(res.value)) {
+    return { valid: false, provablyNegative: false };
+  }
+  return { valid: true, provablyNegative: isProvablyNegativeMathExpression(expression) };
 }
 
 /**
@@ -1241,6 +1472,12 @@ function parseDirectionDegrees(text) {
 const GRID_MATH_FUNCTIONS = new Set(['calc', 'clamp', 'min', 'max']);
 const GRID_IDENT_RE = /^-?[A-Za-z_][A-Za-z0-9_-]*$/;
 const GRID_RESERVED_IDENTS = new Set(['none', 'inherit', 'initial', 'unset', 'revert', 'revert-layer', 'default']);
+
+function isValidGridLineName(name) {
+  if (typeof name !== 'string' || !GRID_IDENT_RE.test(name)) return false;
+  const low = name.toLowerCase();
+  return low !== 'auto' && low !== 'span' && !GRID_RESERVED_IDENTS.has(low);
+}
 const ALIGN_ITEMS_KEYWORDS = new Set([
   'normal', 'stretch', 'center', 'start', 'end', 'flex-start', 'flex-end',
   'self-start', 'self-end', 'baseline', 'first baseline', 'last baseline',
@@ -1327,10 +1564,13 @@ function tokenizeGridTemplate(text) {
       const end = text.indexOf(']', pos + 1);
       if (end < 0) return null;
       const inner = text.slice(pos + 1, end).trim();
-      if (!inner) return null;
-      const names = inner.split(/\s+/);
-      for (const name of names) if (!GRID_IDENT_RE.test(name)) return null;
-      tokens.push(`[${names.join(' ')}]`);
+      if (inner) {
+        const names = inner.split(/\s+/);
+        for (const name of names) if (!isValidGridLineName(name)) return null;
+        tokens.push(`[${names.join(' ')}]`);
+      } else {
+        tokens.push('[]');
+      }
       pos = end + 1;
       continue;
     }
@@ -1376,14 +1616,40 @@ function tokenizeGridTemplate(text) {
   return tokens;
 }
 
+function isFixedBreadthTrack(track) {
+  return !!track && typeof track === 'object' && track.type === 'length';
+}
+
+function isInflexibleBreadthTrack(track) {
+  if (!track || typeof track !== 'object') return false;
+  return track.type === 'length' || track.type === 'auto' || track.type === 'min-content' || track.type === 'max-content';
+}
+
+function isTrackBreadthTrack(track) {
+  return isInflexibleBreadthTrack(track) || (!!track && typeof track === 'object' && track.type === 'fr');
+}
+
 function isFixedSizeTrack(track) {
   if (!track || typeof track !== 'object') return false;
-  if (track.type === 'length') return true;
+  if (isFixedBreadthTrack(track)) return true;
   if (track.type === 'minmax') {
-    return track.min.type !== 'fr'
-      && (track.min.type === 'length' || track.max.type === 'length' || track.max.type === 'fr');
+    return (isFixedBreadthTrack(track.min) && isTrackBreadthTrack(track.max))
+      || (isInflexibleBreadthTrack(track.min) && isFixedBreadthTrack(track.max));
   }
   return false;
+}
+
+function isFixedRepeatTrack(track) {
+  if (!track || typeof track !== 'object' || track.type !== 'repeat') return false;
+  if (track.count === 'auto-fill' || track.count === 'auto-fit') return false;
+  if (!Number.isInteger(track.count) || track.count < 1) return false;
+  let fixedTracks = 0;
+  for (const t of track.tracks) {
+    if (t.type === 'line-names') continue;
+    fixedTracks += 1;
+    if (!isFixedSizeTrack(t)) return false;
+  }
+  return fixedTracks > 0;
 }
 
 function parseSingleTrack(token, allowRepeat) {
@@ -1397,7 +1663,7 @@ function parseSingleTrack(token, allowRepeat) {
       if (!len || len.unit === 'auto' || len.unit === 'none') return null;
       if (len.unit === 'calc') {
         const check = checkMathExpression(len.expression);
-        if (!check.valid || check.value < 0) return null;
+        if (!check.valid || check.provablyNegative) return null;
         return { type: 'length', unit: 'calc', value: 0, expression: len.expression };
       }
       if (!(len.value >= 0)) return null;
@@ -1423,7 +1689,7 @@ function parseSingleTrack(token, allowRepeat) {
       if (!len || len.unit === 'auto' || len.unit === 'none') return null;
       if (len.unit === 'calc') {
         const check = checkMathExpression(len.expression);
-        if (!check.valid || check.value < 0) return null;
+        if (!check.valid || check.provablyNegative) return null;
         return { type: 'fit-content', value: { type: 'length', unit: 'calc', value: 0, expression: len.expression } };
       }
       if (!(len.value >= 0)) return null;
@@ -1468,7 +1734,7 @@ function parseSingleTrack(token, allowRepeat) {
   if (!len || len.unit === 'auto' || len.unit === 'none') return null;
   if (len.unit === 'calc') {
     const check = checkMathExpression(len.expression);
-    if (!check.valid || check.value < 0) return null;
+    if (!check.valid || check.provablyNegative) return null;
     return { type: 'length', unit: 'calc', value: 0, expression: len.expression };
   }
   if (!(len.value >= 0)) return null;
@@ -1480,15 +1746,19 @@ function parseGridTrackTokens(tokens, allowRepeat) {
   const tracks = [];
   let trackCount = 0;
   let autoRepeatIndex = -1;
+  let prevBracket = false;
   for (const tok of tokens) {
     if (tok.startsWith('[') && tok.endsWith(']')) {
+      if (prevBracket) return null;
+      prevBracket = true;
       const inner = tok.slice(1, -1).trim();
-      if (!inner) return null;
+      if (!inner) continue;
       const names = inner.split(/\s+/);
-      for (const name of names) if (!GRID_IDENT_RE.test(name)) return null;
+      for (const name of names) if (!isValidGridLineName(name)) return null;
       tracks.push({ type: 'line-names', names });
       continue;
     }
+    prevBracket = false;
     const parsed = parseSingleTrack(tok, allowRepeat);
     if (!parsed) return null;
     if (parsed.type === 'repeat' && (parsed.count === 'auto-fill' || parsed.count === 'auto-fit')) {
@@ -1504,7 +1774,11 @@ function parseGridTrackTokens(tokens, allowRepeat) {
       if (i === autoRepeatIndex) continue;
       const t = tracks[i];
       if (t.type === 'line-names') continue;
-      if (!isFixedSizeTrack(t)) return null;
+      if (t.type === 'repeat') {
+        if (!isFixedRepeatTrack(t)) return null;
+      } else if (!isFixedSizeTrack(t)) {
+        return null;
+      }
     }
   }
   return tracks;
@@ -1528,13 +1802,15 @@ function parseGridTrackTokens(tokens, allowRepeat) {
  * `none` yields `[]` for template lists (`options.kind === 'template'`, the
  * default). With `options.kind === 'auto'` (for `grid-auto-rows` /
  * `grid-auto-columns`, whose grammar is `<track-size>+`) `none`, `repeat()`
- * and `[line-names]` are rejected. Template auto-repeats obey
- * `<auto-track-list>`: at most one `auto-fill`/`auto-fit` repeat, its body
- * must be `<fixed-size>+` (a bare `fr` or intrinsic-only track is invalid),
- * and surrounding tracks must also be `<fixed-size>`. Unsupported constructs
- * (`subgrid`, `masonry`, negative track sizes, malformed functions,
- * unbalanced brackets/parentheses) yield `null` so callers can fail safe to
- * defaults.
+ * and `[line-names]` are rejected. Empty line-name brackets `[]` are accepted
+ * and contribute no track. Template auto-repeats obey `<auto-track-list>`: at
+ * most one `auto-fill`/`auto-fit` repeat, its body must be `<fixed-size>+`
+ * (`<fixed-breadth>`, or `minmax()` with a fixed breadth on either side), and
+ * surrounding tracks must each be `<fixed-size>` or `<fixed-repeat>` (an
+ * integer `repeat()` whose non-line-name tracks are all `<fixed-size>`).
+ * Unsupported constructs (`subgrid`, `masonry`, negative track sizes,
+ * malformed functions, unbalanced brackets/parentheses) yield `null` so
+ * callers can fail safe to defaults.
  *
  * @param {string} text
  * @param {{kind?: 'template'|'auto'}} [options]
@@ -1769,7 +2045,7 @@ function parseClipLengthToken(token, nonNegative) {
   if (len.unit === 'calc') {
     const check = checkMathExpression(len.expression);
     if (!check.valid) return null;
-    if (nonNegative && check.value < 0) return null;
+    if (nonNegative && check.provablyNegative) return null;
     return { type: 'length', value: 0, unit: 'calc', expression: len.expression };
   }
   if (nonNegative && len.value < 0) return null;
@@ -1840,13 +2116,16 @@ function parseClipPosition(tokens) {
  *     (top-left, top-right, bottom-right, bottom-left)
  *   `{ type: 'circle', radius: ClipRadius, position: { x: ClipValue, y: ClipValue } }`
  *   `{ type: 'ellipse', radiusX: ClipRadius, radiusY: ClipRadius, position: { x, y } }`
+ * `circle()` accepts at most one radius; `ellipse()` accepts either no radius
+ * (both default `closest-side`) or exactly two radii.
  * ClipRadius/ClipValue are `{ type: 'length', value, unit, expression? }` or
  * `{ type: 'keyword', value }` (`closest-side`/`farthest-side`/`closest-corner`/
  * `farthest-corner` for radii; `left`/`right`/`top`/`bottom`/`center` for
  * positions). `calc()` lengths are syntax-checked (malformed math yields
  * null) and returned as `{ type: 'length', unit: 'calc', value: 0, expression }`;
  * `inset()` offsets may be negative, circle/ellipse radii and `round` radii
- * may not (including calc expressions that are negative in the default ctx).
+ * may not (calc expressions are rejected only when provably negative for every
+ * non-negative base, so percentage-bearing expressions stay symbolic).
  *
  * Returns null for `none`, unsupported shapes (`url()`, `path()`, boxes),
  * fewer than three polygon points, negative radii, or malformed input.
@@ -1950,14 +2229,10 @@ export function parseClipPath(text) {
       }
       return { type: 'circle', radius, position };
     }
-    if (radiusTokens.length > 2) return null;
+    if (radiusTokens.length !== 0 && radiusTokens.length !== 2) return null;
     let radiusX = defaultRadius();
     let radiusY = defaultRadius();
-    if (radiusTokens.length === 1) {
-      radiusX = parseClipRadius(radiusTokens[0]);
-      radiusY = radiusX;
-      if (!radiusX || !radiusY) return null;
-    } else if (radiusTokens.length === 2) {
+    if (radiusTokens.length === 2) {
       radiusX = parseClipRadius(radiusTokens[0]);
       radiusY = parseClipRadius(radiusTokens[1]);
       if (!radiusX || !radiusY) return null;
@@ -2123,7 +2398,7 @@ export function parseFilterList(text, opts = {}) {
       let value = 0;
       if (args.length === 1) {
         let deg = parseAngleDegrees(args[0]);
-        if (deg === null && NUMBER_RE.test(args[0].trim())) {
+        if (deg === null && FILTER_NUMBER_RE.test(args[0].trim())) {
           const n = Number(args[0].trim());
           if (n === 0) deg = 0;
         }
@@ -2189,7 +2464,8 @@ export function parseFontVariantNumeric(text) {
  * Normalize `object-position` (1-2 keyword/length-percentage values) into a
  * canonical `"x y"` string (horizontal component first; keywords lowercased).
  * Missing components default to `center`. Returns null for invalid tokens,
- * more than two components, or two values on the same axis.
+ * malformed `calc()/min()/max()/clamp()` math, more than two components, or
+ * two values on the same axis.
  *
  * @param {string} text
  * @returns {string|null}
@@ -2208,6 +2484,7 @@ export function parseObjectPosition(text) {
     }
     const len = parseLength(tok);
     if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+    if (len.unit === 'calc' && !checkMathExpression(len.expression).valid) return null;
     items.push({ kind: 'length', axis: 'both', text: tok.trim() });
   }
   const center = { kind: 'keyword', value: 'center', axis: 'both', text: 'center' };

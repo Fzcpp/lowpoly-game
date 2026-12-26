@@ -7,6 +7,7 @@ import {
   parseClipPath,
   parseFilterList,
   parseGridTrackList,
+  parseObjectPosition,
 } from '../../src/air-style/values.mjs';
 import { doc, el } from './helpers.mjs';
 
@@ -73,6 +74,7 @@ test('P2-3 parseClipPath allows negative inset offsets and validates calc math',
   assert.deepEqual(parseClipPath('inset(calc(-10px))').top, calcLength('calc(-10px)'));
   assert.deepEqual(parseClipPath('inset(-10px round 4px)').top, L(-10, 'px'));
   assert.deepEqual(parseClipPath('circle(calc(50% - 4px))').radius, calcLength('calc(50% - 4px)'));
+  assert.deepEqual(parseClipPath('circle(calc(50% - 2000px))').radius, calcLength('calc(50% - 2000px)'));
 
   const invalid = [
     'inset(calc(bogus))',
@@ -81,7 +83,6 @@ test('P2-3 parseClipPath allows negative inset offsets and validates calc math',
     'polygon(calc(1px +) 0, 0 0, 1px 1px)',
     'polygon(calc(bogus) 0, 0 0, 1px 1px)',
     'circle(calc(-10px))',
-    'circle(calc(50% - 2000px))',
     'ellipse(calc(-1px) 10px)',
     'ellipse(10px calc(-1px))',
     'inset(1px round calc(-2px))',
@@ -104,18 +105,15 @@ test('P2-4 parseClipPath accepts closest-corner and farthest-corner radii', () =
     radiusY: L(20, '%'),
     position: CENTER_POS(),
   });
-  assert.deepEqual(parseClipPath('ellipse(farthest-corner at center top)'), {
+  assert.deepEqual(parseClipPath('ellipse(farthest-corner farthest-corner at center top)'), {
     type: 'ellipse',
     radiusX: K('farthest-corner'),
     radiusY: K('farthest-corner'),
     position: { x: K('center'), y: K('top') },
   });
-  assert.deepEqual(parseClipPath('ellipse(closest-side at center)'), {
-    type: 'ellipse',
-    radiusX: K('closest-side'),
-    radiusY: K('closest-side'),
-    position: CENTER_POS(),
-  });
+  for (const bad of ['ellipse(closest-side at center)', 'ellipse(50%)', 'ellipse(closest-corner)', 'ellipse(10px)']) {
+    assert.equal(parseClipPath(bad), null, `expected null for ${bad}`);
+  }
 });
 
 test('P2-5 parseFilterList accepts unitless zero hue and CSS exponent numbers only', () => {
@@ -337,4 +335,169 @@ test('P2-1 invalid higher-specificity box-extras values are ignored', () => {
   assert.equal(r.getBoxExtras(n).objectFit, 'cover');
   assert.deepEqual(r.getBoxExtras(n).filter, [{ type: 'blur', value: 3 }]);
   assert.deepEqual(r.getBoxExtras(n).fontVariantNumeric, ['ordinal']);
+});
+
+test('R2 P2-1 ellipse requires zero or two radii and cascade keeps a valid clip-path', () => {
+  for (const bad of [
+    'ellipse(50%)',
+    'ellipse(closest-side)',
+    'ellipse(10px)',
+    'ellipse(closest-side at center)',
+    'ellipse(farthest-side at 100% 0%)',
+    'ellipse(50% 20% 10%)',
+  ]) {
+    assert.equal(parseClipPath(bad), null, `expected null for ${bad}`);
+  }
+  assert.deepEqual(parseClipPath('ellipse(closest-side farthest-side)'), {
+    type: 'ellipse',
+    radiusX: K('closest-side'),
+    radiusY: K('farthest-side'),
+    position: CENTER_POS(),
+  });
+  assert.deepEqual(parseClipPath('ellipse(10px 20px)').radiusX, px(10));
+
+  const r = new StyleResolver();
+  const polygon = 'polygon(0 0, 50% 0, 0 50%)';
+  r.setRules([{ selector: '.x', declarations: { clipPath: polygon } }]);
+  const bad = el('div', { className: 'x', style: { clipPath: 'ellipse(10px)' } });
+  const good = el('div', { className: 'x', style: { clipPath: 'ellipse(10px 20px)' } });
+  r.resolveTree(doc([bad, good]), { viewport: VP });
+  assert.deepEqual(r.getBoxExtras(bad).clipPath, parseClipPath(polygon));
+  assert.deepEqual(r.getBoxExtras(good).clipPath, parseClipPath('ellipse(10px 20px)'));
+});
+
+test('R2 P2-2 auto-repeat accepts fixed-repeat neighbors and fixed-breadth minmax', () => {
+  assert.deepEqual(parseGridTrackList('repeat(2, 100px) repeat(auto-fill, 50px)'), [
+    { type: 'repeat', count: 2, tracks: [px(100)] },
+    { type: 'repeat', count: 'auto-fill', tracks: [px(50)] },
+  ]);
+  const wpt = '[one] repeat(2, minmax(10px, auto)) [two] 30px [three] repeat(auto-fill, 10px) 40px [four five] repeat(2, minmax(10px, auto)) [six]';
+  const parsed = parseGridTrackList(wpt);
+  assert.ok(parsed);
+  assert.equal(parsed.length, 10);
+  assert.deepEqual(parsed[1], {
+    type: 'repeat',
+    count: 2,
+    tracks: [{ type: 'minmax', min: px(10), max: { type: 'auto' } }],
+  });
+  assert.deepEqual(parsed[5], { type: 'repeat', count: 'auto-fill', tracks: [px(10)] });
+  assert.deepEqual(parsed[8], {
+    type: 'repeat',
+    count: 2,
+    tracks: [{ type: 'minmax', min: px(10), max: { type: 'auto' } }],
+  });
+  assert.deepEqual(parseGridTrackList('repeat(auto-fill, minmax(100px, auto))'), [
+    {
+      type: 'repeat',
+      count: 'auto-fill',
+      tracks: [{ type: 'minmax', min: px(100), max: { type: 'auto' } }],
+    },
+  ]);
+  assert.deepEqual(parseGridTrackList('repeat(auto-fit, [three] minmax(max-content, 6em) [four])'), [
+    {
+      type: 'repeat',
+      count: 'auto-fit',
+      tracks: [
+        { type: 'line-names', names: ['three'] },
+        { type: 'minmax', min: { type: 'max-content' }, max: { type: 'length', unit: 'em', value: 6 } },
+        { type: 'line-names', names: ['four'] },
+      ],
+    },
+  ]);
+  assert.deepEqual(parseGridTrackList('[] 150px [] 1fr []'), [px(150), { type: 'fr', value: 1 }]);
+  assert.deepEqual(parseGridTrackList('repeat(1, [] 10px [])'), [
+    { type: 'repeat', count: 1, tracks: [px(10)] },
+  ]);
+  for (const bad of [
+    'repeat(auto-fill, minmax(min-content, 1fr))',
+    'min-content repeat(auto-fill, minmax(min-content, 1fr)) min-content',
+    'repeat(auto-fit, 100px minmax(min-content, 2fr))',
+    'repeat(2, 1fr) repeat(auto-fill, 50px)',
+    'repeat(2, 100px) repeat(auto-fill, 50px) 1fr',
+    'auto repeat(auto-fill, auto) auto',
+    'repeat(auto-fill, fit-content(100px))',
+    '[one] 10px [two] [three]',
+    '[auto] 1px',
+  ]) {
+    assert.equal(parseGridTrackList(bad), null, `expected null for ${bad}`);
+  }
+});
+
+test('R2 P2-3 percentage-bearing calc tracks and radii stay valid unless provably negative', () => {
+  assert.deepEqual(parseGridTrackList('calc(100% - 1200px) 1fr'), [
+    calcLength('calc(100% - 1200px)'),
+    { type: 'fr', value: 1 },
+  ]);
+  assert.deepEqual(parseClipPath('circle(calc(50% - 2000px))'), {
+    type: 'circle',
+    radius: calcLength('calc(50% - 2000px)'),
+    position: CENTER_POS(),
+  });
+  assert.deepEqual(parseClipPath('ellipse(calc(50% - 2000px) calc(10% + 2px))'), {
+    type: 'ellipse',
+    radiusX: calcLength('calc(50% - 2000px)'),
+    radiusY: calcLength('calc(10% + 2px)'),
+    position: CENTER_POS(),
+  });
+  for (const bad of ['calc(bogus) 1fr', 'calc(1px +) 1fr', 'calc(2 * 3) 1fr', 'calc(1px + 2) 1fr']) {
+    assert.equal(parseGridTrackList(bad), null, `expected null for ${bad}`);
+  }
+  for (const bad of [
+    'circle(calc(bogus))',
+    'circle(calc(-10px))',
+    'circle(calc(0px - 1px))',
+    'circle(calc(-0.5em - 10px))',
+    'ellipse(calc(-1px) calc(50% - 2000px))',
+  ]) {
+    assert.equal(parseClipPath(bad), null, `expected null for ${bad}`);
+  }
+  assert.ok(parseClipPath('circle(calc(-0.5em + 10px))'));
+
+  const r = new StyleResolver();
+  r.setRules([{ selector: '.px', declarations: { display: 'grid', gridTemplateColumns: '10px 10px' } }]);
+  const n = el('div', { className: 'px', style: { gridTemplateColumns: 'calc(100% - 1200px) 1fr' } });
+  r.resolveTree(n, { viewport: { width: 1440, height: 900 } });
+  assert.deepEqual(r.getGridStyle(n).templateColumns, [
+    calcLength('calc(100% - 1200px)'),
+    { type: 'fr', value: 1 },
+  ]);
+});
+
+test('R2 P2-4 filter and gap validation resolve em against the element own computed font-size', () => {
+  const r = new StyleResolver();
+  r.setRules([
+    { selector: '.p', declarations: { fontSize: '10px' } },
+    { selector: '.own', declarations: { filter: 'blur(9px)', backdropFilter: 'blur(9px)' } },
+    { selector: '.gap', declarations: { display: 'grid', gap: 'calc(1em - 5px)' } },
+  ]);
+  const own = el('div', {
+    className: 'own',
+    style: { fontSize: '40px', filter: 'blur(1em)', backdropFilter: 'blur(calc(0.5em - 15px))' },
+  });
+  const gap = el('div', { className: 'gap', style: { fontSize: '40px' } });
+  const parent = el('div', { className: 'p', children: [own, gap] });
+  r.resolveTree(parent, { viewport: VP });
+
+  assert.deepEqual(r.getBoxExtras(own).filter, [{ type: 'blur', value: 40 }]);
+  assert.deepEqual(r.getBoxExtras(own).backdropFilter, [{ type: 'blur', value: 5 }]);
+  assert.deepEqual([r.getGridStyle(gap).rowGap, r.getGridStyle(gap).columnGap], [35, 35]);
+});
+
+test('R2 P2-5 malformed object-position calc does not override valid lower-priority values', () => {
+  for (const bad of ['calc(bogus)', 'calc(bogus) 20px', 'calc(1px +) 20px', 'min(bogus)', 'calc(2 * 3) center']) {
+    assert.equal(parseObjectPosition(bad), null, `expected null for ${bad}`);
+  }
+  assert.equal(parseObjectPosition('calc(50% - 20px) center'), 'calc(50% - 20px) center');
+  assert.equal(parseObjectPosition('20px calc(100% - 4px)'), '20px calc(100% - 4px)');
+  assert.deepEqual(parseFilterList('hue-rotate(0e0)'), [{ type: 'hue-rotate', value: 0 }]);
+
+  const r = new StyleResolver();
+  r.setRules([{ selector: '.x', declarations: { objectPosition: 'left top' } }]);
+  const bad = el('div', { className: 'x', style: { objectPosition: 'calc(bogus) 20px' } });
+  const bad2 = el('div', { className: 'x', style: { objectPosition: 'min(bogus)' } });
+  const good = el('div', { className: 'x', style: { objectPosition: 'calc(50% - 20px) center' } });
+  r.resolveTree(doc([bad, bad2, good]), { viewport: VP });
+  assert.equal(r.getBoxExtras(bad).objectPosition, 'left top');
+  assert.equal(r.getBoxExtras(bad2).objectPosition, 'left top');
+  assert.equal(r.getBoxExtras(good).objectPosition, 'calc(50% - 20px) center');
 });
