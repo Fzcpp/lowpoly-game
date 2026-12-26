@@ -39,9 +39,9 @@
 
   const RECENT_KEY = 'lowpoly:recent';
   const RECENT_TAG = '__recent';
-  // 玩家选择用哪一份渲染：原版（false）还是适配版（true）。localStorage 键沿用旧名，
-  // 改名会丢掉玩家已有偏好；它现在只控制 typora 适配版。
-  const SWITCH_KEY = 'lowpoly:switch';
+  // 玩家选择用哪一份渲染：原版（false）还是 Audit 适配版（true）。新键名刻意不用旧的
+  // "lowpoly:switch"，避免里面存的上一版适配开启偏好把 Audit 预览默认打开。
+  const SWITCH_KEY = 'lowpoly:audit-switch';
 
   const state = {
     games: [],
@@ -75,14 +75,14 @@
   }
 
   /**
-   * 适配版地址：typora（Rust 内核 + WebGL2）。关掉开关就是原版页面。
+   * Audit 适配版（own-rust 内核 + WebGL2 组件 IR 渲染预览）。关掉开关就是原版页面。
    */
   function adapterUrl(game) {
     if (!game) return null;
-    return game.typoraUrl || null;
+    return game.auditUrl || null;
   }
 
-  /** 当前游戏实际要加载的地址：开了 Typora 且这款有适配版才走适配版。 */
+  /** 当前游戏实际要加载的地址：开了 Audit 开关且这款有适配版才走 Audit 适配版。 */
   function gameUrl(game) {
     if (!game) return '';
     return state.switchOn && adapterUrl(game) ? adapterUrl(game) : game.url;
@@ -155,10 +155,10 @@
     playerSwitch.disabled = !available;
     playerSwitch.setAttribute('aria-pressed', String(active));
     const text = !available
-      ? '这款游戏还没有 Typora 适配版'
+      ? '这款游戏还没有 Audit 适配版'
       : active
-        ? '正在使用 Typora 适配版 · 点击切回原版'
-        : '使用 Typora 适配版 · 点击切换';
+        ? '正在使用 Audit 适配版 · 点击切回原版'
+        : '使用 Audit 适配版 · 点击切换';
     playerSwitch.title = text;
     playerSwitch.setAttribute('aria-label', text);
     playerSwitch.classList.toggle('is-on', active);
@@ -167,14 +167,17 @@
   function toggleSwitchAdapter() {
     if (!state.current) return;
     if (!adapterUrl(state.current)) {
-      showToast('这款游戏还没有 Typora 适配版');
+      showToast('这款游戏还没有 Audit 适配版');
       return;
     }
     state.switchOn = !state.switchOn;
     saveSwitchPref(state.switchOn);
     updateSwitchButton();
-    // 换渲染器要从干净状态开始；hash 里还是同一个游戏，重载后会自动重新打开。
-    location.reload();
+    // 打开开关立即加载 Audit 版本、切回原版立即重载回原版；只重载游戏 iframe，
+    // 不整页 reload。force:true 跳过同游戏早退并重新生成带缓存参数的入口地址。
+    playerOpen.href = gameUrl(state.current);
+    playerErrorOpen.href = gameUrl(state.current);
+    openGame(state.current.id, { force: true });
   }
 
   async function toggleFullscreen() {
@@ -668,6 +671,7 @@
 
   window.__lowpolyHub = {
     get games() { return state.games; },
+    get auditSwitchOn() { return state.switchOn; },
     open: (id) => openGame(id, { push: true }),
     close: requestClose,
   };
