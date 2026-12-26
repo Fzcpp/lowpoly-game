@@ -18,6 +18,7 @@ import {
 } from '../../src/air-contracts/index.mjs';
 import {
   INSTANCE_FLAGS,
+  AIR_RUNTIME_GLYPHS_UNAVAILABLE,
   buildRenderPlan,
   createGradientTableBuilder,
   packRenderPlan,
@@ -26,6 +27,8 @@ import {
   normalizeRect,
   normalizeColor4,
   normalizeViewport,
+  parseFontFamilyName,
+  resolveFontFamilyName,
 } from '../../src/air-runtime/render-plan.mjs';
 
 function close(actual, expected, eps = 1e-6, msg) {
@@ -1083,43 +1086,83 @@ test('buildRenderPlan normalizes M514 emitGlyphQuads u0/v0/u1/v1, non-enumerable
   closeArray(fallbackGlyphs[0].color, [0, 0, 1, 0.25], 1e-6, 'run color alpha scales once by opacity 0.5');
 });
 
-test('buildRenderPlan converts M514 { lines } layout results into positioned glyphs at the layout box origin', () => {
+test('buildRenderPlan { lines } fallback emits only glyphs with explicit atlas UVs + page and fails closed otherwise', () => {
   const textNode = { nodeType: 3, nodeId: 41, textContent: 'AB' };
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [textNode] };
   const sharedStyle = { color: [1, 1, 1, 1] };
+  const baseLayout = (n) => (n === root ? { x: 0, y: 0, width: 100, height: 40 } : { x: 10, y: 12, width: 20, height: 18 });
+  const makeLines = (glyphs) => ({
+    text: 'AB',
+    visualText: 'AB',
+    lines: [{ text: 'AB', width: 20, height: 18, baselineY: 14, x: 0, y: 0, lineIndex: 0, glyphs }],
+    rect: { width: 20, height: 18 },
+    width: 20,
+    height: 18,
+    glyphCount: glyphs.length,
+  });
+
+  // Bare M514 layoutText lines carry no atlas UVs/pages: default [0,0,1,1] page-0 glyphs would paint nothing.
+  assert.throws(
+    () => buildRenderPlan({
+      root,
+      styleOf: () => sharedStyle,
+      layoutOf: baseLayout,
+      textRunsProvider: () => makeLines([
+        { codePoint: 65, char: 'A', advancePx: 10, x: 0, lineIndex: 0 },
+        { codePoint: 66, char: 'B', advancePx: 10, x: 10, lineIndex: 0 },
+      ]),
+      viewport: { width: 100, height: 40 },
+    }),
+    (error) => error && error.code === AIR_RUNTIME_GLYPHS_UNAVAILABLE && /explicit atlas UVs/.test(error.message),
+  );
+
+  // Explicit UVs without a texture page still fail closed.
+  assert.throws(
+    () => buildRenderPlan({
+      root,
+      styleOf: () => sharedStyle,
+      layoutOf: baseLayout,
+      textRunsProvider: () => makeLines([
+        { codePoint: 65, char: 'A', advancePx: 10, x: 0, lineIndex: 0, uvs: [0, 0, 0.5, 1] },
+      ]),
+      viewport: { width: 100, height: 40 },
+    }),
+    (error) => error && error.code === AIR_RUNTIME_GLYPHS_UNAVAILABLE,
+  );
+
   const plan = buildRenderPlan({
     root,
     styleOf: () => sharedStyle,
-    layoutOf: (n) => (n === root ? { x: 0, y: 0, width: 100, height: 40 } : { x: 10, y: 12, width: 20, height: 18 }),
-    textRunsProvider: () => ({
-      text: 'AB',
-      visualText: 'AB',
-      lines: [{
-        text: 'AB',
-        width: 20,
-        height: 18,
-        baselineY: 14,
-        x: 0,
-        y: 0,
-        lineIndex: 0,
-        glyphs: [
-          { codePoint: 65, char: 'A', advancePx: 10, x: 0, lineIndex: 0 },
-          { codePoint: 66, char: 'B', advancePx: 10, x: 10, lineIndex: 0 },
-        ],
-      }],
-      rect: { width: 20, height: 18 },
-      width: 20,
-      height: 18,
-      glyphCount: 2,
-    }),
+    layoutOf: baseLayout,
+    textRunsProvider: () => makeLines([
+      { codePoint: 65, char: 'A', advancePx: 10, x: 0, lineIndex: 0, uvs: [0.1, 0.2, 0.4, 0.6], pageIndex: 2 },
+      { codePoint: 32, char: ' ', advancePx: 10, x: 10, lineIndex: 0 },
+      { codePoint: 66, char: 'B', advancePx: 10, x: 20, lineIndex: 0, u0: 0.5, v0: 0.1, u1: 0.75, v1: 0.3, textureRef: 3 },
+    ]),
     viewport: { width: 100, height: 40 },
   });
   const glyphs = plan.items.filter((i) => i.kind === RENDER_KIND.GLYPH);
-  assert.equal(glyphs.length, 2);
-  assert.deepEqual(glyphs.map((g) => g.rect), [[10, 12, 10, 18], [20, 12, 10, 18]]);
-  assert.deepEqual(glyphs.map((g) => g.color), [[1, 1, 1, 1], [1, 1, 1, 1]]);
+  assert.equal(glyphs.length, 2, 'paintable glyphs convert; an unpainted whitespace glyph is skipped');
+  assert.deepEqual(glyphs.map((g) => g.glyphUvs), [[0.1, 0.2, 0.4, 0.6], [0.5, 0.1, 0.75, 0.3]]);
+  assert.deepEqual(glyphs.map((g) => g.texOrAtlasPage), [2, 3]);
+  assert.deepEqual(glyphs.map((g) => g.rect), [[10, 12, 10, 18], [30, 12, 10, 18]]);
   assert.equal(plan.textRuns.length, 1);
   assert.deepEqual(plan.textRuns[0].rect, [10, 12, 20, 18]);
+
+  // Whitespace-only lines stay legitimately blank without throwing.
+  const blank = buildRenderPlan({
+    root,
+    styleOf: () => sharedStyle,
+    layoutOf: baseLayout,
+    textRunsProvider: () => ({
+      ...makeLines([{ codePoint: 32, char: ' ', advancePx: 10, x: 0, lineIndex: 0 }]),
+      text: ' ',
+      visualText: ' ',
+    }),
+    viewport: { width: 100, height: 40 },
+  });
+  assert.equal(blank.items.filter((i) => i.kind === RENDER_KIND.GLYPH).length, 0);
+  assert.equal(blank.textRuns.length, 0);
 });
 
 test('buildRenderPlan scales gradTable stop alpha by accumulated element/ancestor opacity and dedupes scaled stops', () => {
@@ -1281,4 +1324,79 @@ test('buildRenderPlan reuses gradTable storage/version across frames and returns
   });
   assert.notEqual(fresh.gradTable, first.gradTable, 'plans without a builder get independent tables');
   assert.notEqual(fresh.gradTable.data, data);
+});
+
+
+test('normalizeStyle/font-family helpers resolve M513 FONT_FAMILY_STR_ID side tables and CSS family stacks', () => {
+  assert.equal(parseFontFamilyName('Arial'), 'Arial');
+  assert.equal(parseFontFamilyName('  "Times New Roman", serif '), 'Times New Roman');
+  assert.equal(parseFontFamilyName("'Segoe UI', sans-serif"), 'Segoe UI');
+  assert.equal(parseFontFamilyName(''), null);
+  assert.equal(parseFontFamilyName(null), null);
+
+  const sideTables = { fontFamilies: ['"Arial", sans-serif'] };
+  assert.equal(resolveFontFamilyName(sideTables, 0), 'Arial');
+  assert.equal(resolveFontFamilyName({ fontFamilies: new Map([[2, 'Multi'], [3, 'Other']]) }, 2), 'Multi');
+  assert.equal(resolveFontFamilyName({ fontFamilies: (idx) => (idx === 1 ? 'FnFamily' : null) }, 1), 'FnFamily');
+  assert.equal(resolveFontFamilyName(sideTables, 9), null);
+
+  const record = createStyleRecord();
+  writeStyleF32(record, STYLE_U32.FONT_SIZE, 20);
+  writeStyleU32(record, STYLE_U32.FONT_FAMILY_STR_ID, 0);
+  const resolved = normalizeStyle(record, sideTables);
+  assert.equal(resolved.fontFamily, 'Arial');
+  assert.equal(resolved.fontFamilyStrId, 0);
+  assert.equal(resolved.fontSize, 20);
+  assert.equal(normalizeStyle(record).fontFamily, null, 'without side tables the handle stays unresolved');
+
+  const untouched = createStyleRecord();
+  assert.equal(normalizeStyle(untouched, sideTables).fontFamily, null, 'AUX_NONE font handle never indexes the string table');
+
+  const plain = normalizeStyle({ fontFamily: '"Segoe UI", sans-serif', fontSize: 18 });
+  assert.equal(plain.fontFamily, 'Segoe UI');
+  assert.equal(plain.fontSize, 18);
+  assert.equal(normalizeStyle({ fontFamilyStrId: 0 }, sideTables).fontFamily, 'Arial');
+});
+
+test('createGradientTableBuilder keeps version stable for non-binary float32 stop alphas and bumps once on growth', () => {
+  const builder = createGradientTableBuilder();
+  const stops = [
+    { offset: 0, color: [1, 0, 0, 0.8] },
+    { offset: 1, color: [0, 0, 1, 0.8] },
+  ];
+  builder.begin();
+  builder.addStops(stops);
+  const first = builder.build();
+  assert.ok(first);
+  assert.equal(first.version, 1);
+  assert.equal(first.data[3], Math.fround(0.8));
+  assert.equal(first.data[11], Math.fround(0.8));
+  assert.notEqual(first.data[3], 0.8, 'float32 storage rounds 0.8 so a raw float64 compare would always report a change');
+  for (let i = 0; i < 10; i++) {
+    builder.begin();
+    builder.addStops(stops);
+    const next = builder.build();
+    assert.equal(next, first, 'descriptor identity is stable');
+    assert.equal(next.version, 1, `identical frame ${i + 1} keeps version 1`);
+  }
+
+  // Capacity growth (18 stops -> 36 texels -> 64) bumps version exactly once even though growth also marks changed.
+  const many = Array.from({ length: 18 }, (_, i) => ({ offset: i / 17, color: [i / 18, 0.2, 0.8, 0.8] }));
+  builder.begin();
+  builder.addStops(many);
+  const grown = builder.build();
+  assert.equal(grown, first);
+  assert.equal(grown.version, 2);
+  assert.equal(grown.width, 64);
+  assert.equal(grown.stopCount, 18);
+  assert.equal(grown.data[3], Math.fround(0.8));
+  builder.begin();
+  builder.addStops(many);
+  assert.equal(builder.build().version, 2, 'identical grown frame stays at version 2');
+
+  builder.begin();
+  builder.addStops([...many, ...many]);
+  const regrown = builder.build();
+  assert.equal(regrown.version, 3, 'one capacity bump per changed frame');
+  assert.equal(regrown.stopCount, 36);
 });

@@ -73,6 +73,14 @@ const ZERO4 = Object.freeze([0, 0, 0, 0]);
 const NO_CLIP = Object.freeze([0, 0, -1, 0]);
 const MAX_DEPTH = 512;
 
+export const AIR_RUNTIME_GLYPHS_UNAVAILABLE = 'AIR_RUNTIME_GLYPHS_UNAVAILABLE';
+
+export function createGlyphsUnavailableError(detail) {
+  const error = new Error(`${AIR_RUNTIME_GLYPHS_UNAVAILABLE}: ${detail}`);
+  error.code = AIR_RUNTIME_GLYPHS_UNAVAILABLE;
+  return error;
+}
+
 export const INSTANCE_FLAGS = Object.freeze({
   NONE: 0,
   OUTER_SHADOW: 1,
@@ -388,7 +396,7 @@ function defaultNormalizedStyle() {
   };
 }
 
-function normalizeStyleRecord(record) {
+function normalizeStyleRecord(record, sideTables) {
   const f = (i) => readStyleF32(record, i);
   const u = (i) => readStyleU32(record, i);
   const i32 = (i) => readStyleI32(record, i);
@@ -398,6 +406,7 @@ function normalizeStyleRecord(record) {
     Math.max(0, finiteOr(f(STYLE_U32.BB), 0)),
     Math.max(0, finiteOr(f(STYLE_U32.BL), 0)),
   ];
+  const fontFamilyStrId = refValue(u(STYLE_U32.FONT_FAMILY_STR_ID));
   return {
     bgColor: [clamp01(f(STYLE_U32.BG_COLOR_R)), clamp01(f(STYLE_U32.BG_COLOR_G)), clamp01(f(STYLE_U32.BG_COLOR_B)), clamp01(f(STYLE_U32.BG_COLOR_A))],
     color: [clamp01(f(STYLE_U32.COLOR_R)), clamp01(f(STYLE_U32.COLOR_G)), clamp01(f(STYLE_U32.COLOR_B)), clamp01(f(STYLE_U32.COLOR_A))],
@@ -427,11 +436,11 @@ function normalizeStyleRecord(record) {
     flags: u(STYLE_U32.FLAGS),
     fontSize: Math.max(0, finiteOr(f(STYLE_U32.FONT_SIZE), 16)),
     letterSpacing: finiteOr(f(STYLE_U32.LETTER_SPACING), 0),
-    fontFamilyStrId: refValue(u(STYLE_U32.FONT_FAMILY_STR_ID)),
+    fontFamilyStrId,
     lineHeight: Math.max(0, finiteOr(f(STYLE_U32.LINE_HEIGHT), 0)),
     fontWeight: normalizeFontWeight(f(STYLE_U32.FONT_WEIGHT)),
     fontStyle: 'normal',
-    fontFamily: null,
+    fontFamily: resolveFontFamilyName(sideTables, fontFamilyStrId),
     whiteSpace: enumKeyName(u(STYLE_U32.WHITE_SPACE), WHITE_SPACE, 'normal'),
     textAlign: enumKeyName(u(STYLE_U32.TEXT_ALIGN), TEXT_ALIGN, 'left'),
     textTransform: enumKeyName(u(STYLE_U32.TEXT_TRANSFORM), TEXT_TRANSFORM, 'none'),
@@ -441,9 +450,61 @@ function normalizeStyleRecord(record) {
 /**
  * Pure: normalize a plain resolved style object or a style contract record into a uniform descriptor.
  */
-export function normalizeStyle(raw) {
+// Extracts the first family from a CSS `font-family` value (`"Times New Roman", serif` -> `Times New Roman`).
+export function parseFontFamilyName(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!text) return null;
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote !== null) {
+      if (ch === '\\' && i + 1 < text.length) {
+        out += text[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ',') break;
+    out += ch;
+  }
+  const family = out.trim();
+  return family.length > 0 ? family : null;
+}
+
+// Resolves an M513 `FONT_FAMILY_STR_ID` handle through `sideTables.fontFamilies` (array/Map/get/function/object).
+export function resolveFontFamilyName(sideTables, ref) {
+  if (ref === undefined || ref === null) return null;
+  if (typeof ref === 'string') return parseFontFamilyName(ref);
+  if (typeof ref !== 'number' || !Number.isFinite(ref) || ref < 0 || ref === AUX_NONE) return null;
+  if (!sideTables || typeof sideTables !== 'object') return null;
+  for (const key of ['fontFamilies', 'fontFamily', 'families']) {
+    const table = sideTables[key];
+    if (table === undefined || table === null) continue;
+    let value;
+    if (typeof table === 'function') value = table(ref);
+    else if (Array.isArray(table) || ArrayBuffer.isView(table)) value = table[ref];
+    else if (typeof table.get === 'function') value = table.get(ref);
+    else if (typeof table === 'object') value = table[ref];
+    if (value !== undefined && value !== null) return parseFontFamilyName(value);
+  }
+  return null;
+}
+
+export function normalizeStyle(raw, sideTables) {
   if (!raw || typeof raw !== 'object') return defaultNormalizedStyle();
-  if (isStyleRecord(raw)) return normalizeStyleRecord(raw);
+  if (isStyleRecord(raw)) return normalizeStyleRecord(raw, sideTables);
   const s = raw;
   const borderWidths = normalizeSides4(
     s.borderWidths !== undefined ? s.borderWidths : (s.borderWidth !== undefined ? s.borderWidth : [s.borderWidthTop, s.borderWidthRight, s.borderWidthBottom, s.borderWidthLeft]),
@@ -470,6 +531,10 @@ export function normalizeStyle(raw) {
     ? refValue(s.bgImageResId)
     : (s.backgroundImage !== undefined ? refValue(s.backgroundImage) : refValue(s.bgImage));
   const fontSize = Math.max(0, finiteOr(s.fontSize, 16));
+  const fontFamilyStrId = refValue(s.fontFamilyStrId);
+  const fontFamily = s.fontFamily === undefined || s.fontFamily === null
+    ? null
+    : parseFontFamilyName(s.fontFamily);
   return {
     bgColor: normalizeColor4(s.bgColor !== undefined ? s.bgColor : (s.backgroundColor !== undefined ? s.backgroundColor : s.background), [0, 0, 0, 0]),
     color: normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR),
@@ -494,11 +559,11 @@ export function normalizeStyle(raw) {
     flags: exactInt(s.flags, 0),
     fontSize,
     letterSpacing: finiteOr(s.letterSpacing, 0),
-    fontFamilyStrId: refValue(s.fontFamilyStrId),
+    fontFamilyStrId,
     lineHeight: parseLineHeightValue(s.lineHeight, fontSize),
     fontWeight: normalizeFontWeight(s.fontWeight),
     fontStyle: typeof s.fontStyle === 'string' && s.fontStyle.length > 0 ? s.fontStyle : 'normal',
-    fontFamily: typeof s.fontFamily === 'string' && s.fontFamily.length > 0 ? s.fontFamily : null,
+    fontFamily: resolveFontFamilyName(sideTables, fontFamilyStrId) || fontFamily,
     whiteSpace: enumKeyName(s.whiteSpace, WHITE_SPACE, 'normal'),
     textAlign: enumKeyName(s.textAlign, TEXT_ALIGN, 'left'),
     textTransform: enumKeyName(s.textTransform, TEXT_TRANSFORM, 'none'),
@@ -976,8 +1041,11 @@ export function createGradientTableBuilder() {
       const color = list[j].color;
       const values = [color[0], color[1], color[2], color[3], list[j].offset, 0, 0, 0];
       for (let k = 0; k < values.length; k++) {
-        if (data[base + k] !== values[k]) frameChanged = true;
-        data[base + k] = values[k];
+        // Float32Array stores single-precision values; compare against the float32-rounded input so
+        // non-binary stop alphas (e.g. 0.8) do not look changed on every identical frame.
+        const stored = Math.fround(values[k]);
+        if (data[base + k] !== stored) frameChanged = true;
+        data[base + k] = stored;
       }
     }
     stopCount += list.length;
@@ -1204,7 +1272,18 @@ function looksLikeGlyphEntry(value) {
 }
 
 // Converts an M514 `layoutText(options)` result (`{ lines: [{ y, height, glyphs: [{ x, advancePx }] }], rect }`)
-// into normalized runs positioned relative to the layout box origin, for providers that emit lines without quads.
+// into normalized runs positioned relative to the layout box origin. Only glyphs carrying explicit atlas UVs
+// plus a texture page become paintable GLYPH items; visible glyphs without them fail closed.
+function glyphCodePointOf(g) {
+  if (g.codePoint !== undefined && g.codePoint !== null) return g.codePoint;
+  if (typeof g.char === 'string' && g.char.length > 0) return g.char.codePointAt(0);
+  return undefined;
+}
+
+function isWhitespaceCodePoint(cp) {
+  return cp === 9 || cp === 10 || cp === 13 || cp === 32 || cp === 0xa0;
+}
+
 function textRunsFromLayoutLines(node, raw, fallbackRect) {
   const lines = raw.lines;
   const originX = fallbackRect ? fallbackRect.x : 0;
@@ -1214,27 +1293,44 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
   const rawHeight = finiteOr(raw.height, rawRect ? finiteOr(rawRect.height, 0) : 0);
   const boxWidth = fallbackRect && fallbackRect.w > 0 ? fallbackRect.w : rawWidth;
   const boxHeight = fallbackRect && fallbackRect.h > 0 ? fallbackRect.h : rawHeight;
+  const rawPageRef = firstDefinedValue([raw.textureRef, raw.page, raw.atlasPage, raw.texPage, raw.pageIndex]);
   const glyphs = [];
+  let unpaintable = 0;
   for (const line of lines) {
     if (!line || typeof line !== 'object' || !Array.isArray(line.glyphs)) continue;
     const lineY = finiteOr(line.y, finiteOr(line.lineTop, 0));
     const lineHeight = Math.max(0, finiteOr(line.height, boxHeight));
+    const linePageRef = firstDefinedValue([line.textureRef, line.page, line.atlasPage, line.texPage, line.pageIndex, rawPageRef]);
     for (const g of line.glyphs) {
       if (!g || typeof g !== 'object') continue;
       if (g.hidden === true || g.collapsed === true) continue;
-      if (g.codePoint === 10 || g.codePoint === 13) continue;
+      const cp = glyphCodePointOf(g);
+      if (cp === 10 || cp === 13) continue;
       const gx = finiteOr(g.x !== undefined ? g.x : g.penX, 0);
       const advance = g.advancePx !== undefined ? g.advancePx : (g.advance !== undefined ? g.advance : g.w);
       const w = finiteOr(advance, 0);
       if (!(w > 0) || !(lineHeight > 0)) continue;
+      const explicitUvs = firstDefinedValue([g.uvs, g.glyphUvs, g.uvRect, g.uv])
+        ?? (g.u0 !== undefined ? [g.u0, g.v0, g.u1, g.v1] : undefined);
+      const pageRef = firstDefinedValue([g.textureRef, g.page, g.atlasPage, g.texPage, g.pageIndex, linePageRef]);
       const normalized = normalizeGlyph({
         rect: [originX + gx, originY + lineY, w, lineHeight],
-        uvs: g.uvs !== undefined ? g.uvs : (g.u0 !== undefined ? [g.u0, g.v0, g.u1, g.v1] : undefined),
-        textureRef: firstDefinedValue([g.pageIndex, g.textureRef]),
+        uvs: explicitUvs,
+        textureRef: pageRef,
         color: g.color,
       });
-      if (normalized) glyphs.push(normalized);
+      if (!normalized) continue;
+      const hasUvs = Array.isArray(normalized.uvs) && normalized.uvs.length === 4;
+      const hasPage = typeof normalized.textureRef === 'number' && Number.isFinite(normalized.textureRef) && normalized.textureRef >= 0;
+      if (hasUvs && hasPage) {
+        glyphs.push(normalized);
+      } else if (cp === undefined || !isWhitespaceCodePoint(cp)) {
+        unpaintable += 1;
+      }
     }
+  }
+  if (unpaintable > 0) {
+    throw createGlyphsUnavailableError(`${unpaintable} visible text glyph(s) have no explicit atlas UVs/texture page; supply emitGlyphQuads with a glyph atlas or explicit UV/page glyphs`);
   }
   if (glyphs.length === 0) return [];
   const text = typeof raw.visualText === 'string'
@@ -1249,7 +1345,7 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
     glyphs,
     glyphCount: glyphs.length,
     color: normalizeColor4(raw.color, null),
-    textureRef: firstDefinedValue([raw.textureRef, raw.page, raw.atlasPage, raw.texPage, raw.pageIndex]),
+    textureRef: rawPageRef,
   }];
 }
 
@@ -1382,12 +1478,12 @@ export function buildRenderPlan(input = {}) {
     if (node && typeof node === 'object') {
       if (styleCache.has(node)) return styleCache.get(node);
       const raw = getRawStyle(node);
-      const normalized = raw && typeof raw === 'object' ? normalizeStyle(raw) : null;
+      const normalized = raw && typeof raw === 'object' ? normalizeStyle(raw, sideTables) : null;
       styleCache.set(node, normalized);
       return normalized;
     }
     const raw = getRawStyle(node);
-    return raw && typeof raw === 'object' ? normalizeStyle(raw) : null;
+    return raw && typeof raw === 'object' ? normalizeStyle(raw, sideTables) : null;
   }
 
   function getStyle(node) {
@@ -1900,5 +1996,8 @@ export const RENDER_PLAN_EXPORTS = Object.freeze({
   normalizeRect,
   normalizeColor4,
   normalizeViewport,
+  parseFontFamilyName,
+  resolveFontFamilyName,
+  AIR_RUNTIME_GLYPHS_UNAVAILABLE,
   INSTANCE_FLAGS,
 });

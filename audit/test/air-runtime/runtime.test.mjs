@@ -1372,8 +1372,8 @@ test('runtime bridges M514 layoutText(options) + emitGlyphQuads quads with atlas
   assert.equal(opts.whiteSpace, 'normal');
   assert.equal(opts.textAlign, 'left');
   assert.equal(opts.textTransform, 'none');
-  assert.equal(opts.maxWidth, 120);
-  assert.equal(opts.width, 120);
+  assert.equal(opts.maxWidth, 180, 'maxWidth comes from the containing card content width (180), not the text node box');
+  assert.equal(opts.width, 180);
   assert.equal(typeof opts.metricsProvider.getAdvance, 'function');
   assert.equal(typeof opts.metricsProvider.getMetrics, 'function');
   assert.equal(opts.metricsProvider.getAdvance(opts.font, 65), 15, 'fallback metrics provider uses fontSize * 0.5 without measureText');
@@ -1404,7 +1404,7 @@ test('runtime bridges M514 layoutText(options) + emitGlyphQuads quads with atlas
   assert.equal(validateDiagnosticsSnapshot(runtime.getDiagnostics()).ok, true);
 });
 
-test('runtime bridges options-only M514 layoutText lines and still supports legacy fontEngine.layoutText(node, ctx)', () => {
+test('runtime options-only M514 layoutText lines fail closed without atlas UVs and legacy fontEngine.layoutText(node, ctx) still works', () => {
   const makeScene = () => {
     const textNode = { nodeType: 3, nodeId: 51, textContent: 'AB' };
     const card = { nodeType: 1, nodeId: 2, tagName: 'DIV', childNodes: [textNode] };
@@ -1448,7 +1448,7 @@ test('runtime bridges options-only M514 layoutText lines and still supports lega
     });
     runtime.init({ root: scene.root });
     const res = runtime.renderFrame(8);
-    return { res, frames };
+    return { res, frames, runtime };
   };
 
   const optionsCalls = [];
@@ -1481,17 +1481,18 @@ test('runtime bridges options-only M514 layoutText lines and still supports lega
       };
     },
   });
-  assert.equal(optionsOnly.res.rendered, true, optionsOnly.res.error || 'options-only frame failed');
+  assert.equal(optionsOnly.res.rendered, false, 'bare { lines } without atlas UVs/page must not report a blank ready frame');
+  assert.equal(optionsOnly.res.phase, 'build');
+  assert.equal(optionsOnly.res.code, 'AIR_RUNTIME_GLYPHS_UNAVAILABLE');
+  assert.match(optionsOnly.res.error, /AIR_RUNTIME_GLYPHS_UNAVAILABLE/);
+  assert.equal(optionsOnly.runtime.getDiagnostics().ready, false);
+  assert.equal(optionsOnly.frames.length, 0, 'no unpaintable default-UV glyph instances are emitted');
   assert.equal(optionsCalls.length, 1);
   assert.equal(optionsCalls[0].text, 'AB');
   assert.equal(optionsCalls[0].font.sizePx, 20);
   assert.equal(optionsCalls[0].lineHeightPx, 24);
-  assert.equal(optionsCalls[0].maxWidth, 60);
-  const optionsGlyphs = optionsOnly.frames[0].items.filter((i) => i.kind === RENDER_KIND.GLYPH);
-  assert.equal(optionsGlyphs.length, 2, 'lines convert to positioned glyph runs without emitGlyphQuads');
-  assert.deepEqual(optionsGlyphs.map((i) => i.rect), [[5, 6, 10, 24], [15, 6, 10, 24]]);
-  assert.deepEqual(optionsGlyphs.map((i) => i.texOrAtlasPage), [0, 0]);
-  assert.deepEqual(optionsOnly.frames[0].textRuns[0].rect, [5, 6, 60, 24]);
+  assert.equal(optionsCalls[0].maxWidth, 100, 'maxWidth comes from the containing card content width');
+  assert.equal(optionsCalls[0].width, 100);
 
   const legacyCalls = [];
   const legacy = runRuntime({
@@ -1593,4 +1594,628 @@ test('runtime reuses gradTable storage across frames, scales stop alpha by opaci
   assert.ok(table5.version > version2, 'changed stops increment version');
   assert.deepEqual(Array.from(table5.data.slice(0, 16)), [0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0]);
   assert.equal(validateDiagnosticsSnapshot(runtime.getDiagnostics()).ok, true);
+});
+
+
+function createMc514LikeAtlas(initial = {}) {
+  const glyphs = new Map();
+  const lookups = [];
+  function lookupCodePoint(key) {
+    if (typeof key === 'number') return Number.isInteger(key) && key >= 0 && key <= 0x10ffff ? key : null;
+    if (typeof key === 'string' && key.length > 0) {
+      const cps = Array.from(key);
+      if (cps.length === 1) return cps[0].codePointAt(0);
+    }
+    return null;
+  }
+  function normalizeFont(font) {
+    const f = font && typeof font === 'object' ? font : {};
+    const rawFamily = f.family !== undefined && f.family !== null && f.family !== '' ? f.family
+      : (f.fontFamily !== undefined && f.fontFamily !== null && f.fontFamily !== '' ? f.fontFamily : 'font');
+    const weightNum = Number(f.weight);
+    const weight = Number.isFinite(weightNum) && weightNum > 0 ? weightNum : 400;
+    const faceStyle = typeof f.style === 'string' && f.style.length > 0 ? f.style : 'normal';
+    const sizeNum = f.sizePx !== undefined ? Number(f.sizePx) : (f.fontSizePx !== undefined ? Number(f.fontSizePx) : 16);
+    const sizePx = Number.isFinite(sizeNum) && sizeNum > 0 ? sizeNum : 16;
+    return { family: String(rawFamily), weight, style: faceStyle, sizePx };
+  }
+  function canonicalKey(font, cp) {
+    if (font && font.keyPrefix !== undefined) return `${font.keyPrefix}|${cp}`;
+    if (font && font.cacheKey !== undefined) return `${font.cacheKey}|${cp}`;
+    const spec = normalizeFont(font);
+    return `${spec.family}|${spec.weight}|${spec.style}|${spec.sizePx}|${cp}`;
+  }
+  for (const [key, value] of Object.entries(initial)) {
+    const suffix = /\|(\d+)$/.exec(key) || /:(\d+)$/.exec(key);
+    const cp = value.codePoint !== undefined ? value.codePoint : (suffix ? Number(suffix[1]) : undefined);
+    glyphs.set(key, {
+      key,
+      pageIndex: 0,
+      x: 0, y: 0,
+      width: 10, height: 16,
+      u0: 0, v0: 0, u1: 0.1, v1: 0.1,
+      penOffsetX: 0, baselineY: 14, advancePx: 10,
+      codePoint: cp,
+      char: cp !== undefined ? String.fromCodePoint(cp) : undefined,
+      ...value,
+    });
+  }
+  const atlas = {
+    lookups,
+    glyphs,
+    getGlyph(key) {
+      lookups.push(key);
+      if (key === undefined || key === null) return null;
+      let rec = glyphs.get(key);
+      if (!rec) {
+        const cp = lookupCodePoint(key);
+        if (cp !== null) {
+          for (const candidate of glyphs.values()) {
+            if (candidate.codePoint === cp) { rec = candidate; break; }
+          }
+        }
+      }
+      if (!rec) return null;
+      return {
+        key: rec.key,
+        pageIndex: rec.pageIndex,
+        x: rec.x, y: rec.y, width: rec.width, height: rec.height,
+        u0: rec.u0, v0: rec.v0, u1: rec.u1, v1: rec.v1,
+        penOffsetX: rec.penOffsetX, baselineY: rec.baselineY,
+        codePoint: rec.codePoint, char: rec.char, advancePx: rec.advancePx,
+      };
+    },
+    addGlyphFromPlatform(rasterizer, codePoint, font, extra = {}) {
+      const cp = typeof codePoint === 'string' ? codePoint.codePointAt(0) : codePoint;
+      const provisionalKey = extra.key !== undefined ? extra.key : canonicalKey(font, cp);
+      const existing = atlas.getGlyph(provisionalKey);
+      if (existing) return existing;
+      const raster = rasterizer(cp, font);
+      if (!raster) return null;
+      const key = typeof raster.key === 'string' ? raster.key : provisionalKey;
+      const rec = {
+        key,
+        pageIndex: 0,
+        x: 0, y: 0,
+        width: raster.width !== undefined ? raster.width : 10,
+        height: raster.height !== undefined ? raster.height : 16,
+        u0: 0.25, v0: 0.25, u1: 0.35, v1: 0.45,
+        penOffsetX: -(raster.bearingX !== undefined ? raster.bearingX : 0),
+        baselineY: raster.baselineY !== undefined ? raster.baselineY : 14,
+        advancePx: raster.advancePx !== undefined ? raster.advancePx : null,
+        codePoint: cp,
+        char: String.fromCodePoint(cp),
+      };
+      glyphs.set(key, rec);
+      return rec;
+    },
+  };
+  return atlas;
+}
+
+function createMc514LikeLayoutText(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) || !options.font || !options.metricsProvider) {
+    throw new TypeError('M514 layoutText requires options { text, font, metricsProvider }');
+  }
+  const metrics = options.metricsProvider;
+  const font = options.font;
+  metrics.getMetrics(font);
+  const lineHeightPx = options.lineHeightPx !== undefined && Number.isFinite(options.lineHeightPx) && options.lineHeightPx > 0
+    ? options.lineHeightPx
+    : font.sizePx * 1.2;
+  const advanceFor = (cp) => {
+    const raw = metrics.getAdvance.length >= 2 ? metrics.getAdvance(font, cp) : metrics.getAdvance(cp);
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : font.sizePx * 0.5;
+  };
+  const text = String(options.text === undefined || options.text === null ? '' : options.text);
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  const maxWidth = options.maxWidth !== undefined && Number.isFinite(options.maxWidth) ? options.maxWidth : Infinity;
+  const words = normalized.length === 0 ? [''] : normalized.split(' ');
+  const widthOf = (s) => {
+    let w = 0;
+    for (const ch of s) w += advanceFor(ch.codePointAt(0));
+    return w;
+  };
+  const linesText = [];
+  let current = '';
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (current && widthOf(candidate) > maxWidth + 1e-6) {
+      linesText.push(current);
+      current = word;
+    } else {
+      current = candidate;
+    }
+  }
+  linesText.push(current);
+  const contentWidth = Math.max(0, ...linesText.map(widthOf));
+  const alignWidth = options.width !== undefined && Number.isFinite(options.width)
+    ? options.width
+    : (maxWidth !== Infinity ? maxWidth : contentWidth);
+  const lines = linesText.map((lineText, lineIndex) => {
+    const width = widthOf(lineText);
+    let xOffset = 0;
+    if (options.textAlign === 'right' || options.textAlign === 'end') xOffset = alignWidth - width;
+    else if (options.textAlign === 'center') xOffset = (alignWidth - width) / 2;
+    let pen = xOffset;
+    const glyphs = [];
+    for (const ch of lineText) {
+      const cp = ch.codePointAt(0);
+      const advancePx = advanceFor(cp);
+      glyphs.push({ codePoint: cp, char: ch, advancePx, x: pen, lineIndex });
+      pen += advancePx;
+    }
+    return {
+      text: lineText,
+      width,
+      height: lineHeightPx,
+      baselineY: lineIndex * lineHeightPx + lineHeightPx - 4,
+      x: xOffset,
+      y: lineIndex * lineHeightPx,
+      lineIndex,
+      glyphs,
+    };
+  });
+  return {
+    text,
+    visualText: text,
+    lines,
+    rect: { width: Math.max(contentWidth, alignWidth), height: lines.length * lineHeightPx },
+    width: Math.max(contentWidth, alignWidth),
+    height: lines.length * lineHeightPx,
+    glyphCount: lines.reduce((n, l) => n + l.glyphs.length, 0),
+  };
+}
+
+function createMc514LikeFontEngine({ atlas = null } = {}) {
+  const log = { layoutCalls: [], emitCalls: [] };
+  const fontEngine = {
+    layoutText(options) {
+      log.layoutCalls.push(options);
+      return createMc514LikeLayoutText(options);
+    },
+    emitGlyphQuads(call) {
+      log.emitCalls.push(call);
+      const { lines = [], atlas: callAtlas, originX = 0, originY = 0, color = [1, 1, 1, 1], font, keyResolver, skipMissing = true } = call || {};
+      const quads = [];
+      if (!callAtlas || typeof callAtlas.getGlyph !== 'function') return quads;
+      for (const line of lines) {
+        if (!line || !Array.isArray(line.glyphs)) continue;
+        for (const glyph of line.glyphs) {
+          const cp = glyph.codePoint;
+          let info = null;
+          let resolvedKey;
+          if (glyph.key !== undefined && glyph.key !== null) {
+            resolvedKey = glyph.key;
+            info = callAtlas.getGlyph(resolvedKey);
+          } else if (typeof keyResolver === 'function') {
+            resolvedKey = keyResolver(glyph, line, font);
+            info = resolvedKey !== undefined && resolvedKey !== null ? callAtlas.getGlyph(resolvedKey) : null;
+          }
+          if (!info) {
+            if (skipMissing) continue;
+            quads.push({
+              x: 0, y: 0, w: 0, h: 0, u0: 0, v0: 0, u1: 0, v1: 0,
+              color: Array.isArray(color) ? color.slice() : color,
+              clipRect: null, pageIndex: -1, key: resolvedKey !== undefined ? resolvedKey : cp, codePoint: cp, missing: true,
+            });
+            continue;
+          }
+          const quad = {
+            x: originX + (glyph.x !== undefined ? glyph.x : 0) + info.penOffsetX,
+            y: originY + (line.baselineY || 0) - (info.baselineY || 0),
+            w: info.width,
+            h: info.height,
+            u0: info.u0,
+            v0: info.v0,
+            u1: info.u1,
+            v1: info.v1,
+            color: Array.isArray(color) ? color.slice() : color,
+            clipRect: null,
+          };
+          Object.defineProperty(quad, 'pageIndex', { value: info.pageIndex, enumerable: false, writable: true, configurable: true });
+          quads.push(quad);
+        }
+      }
+      return quads;
+    },
+  };
+  if (atlas) fontEngine.atlas = atlas;
+  return { fontEngine, log };
+}
+
+test('runtime resolves M513 StyleRecord font-family via sideTables.fontFamilies for layoutText and metricsProvider', () => {
+  const textNode = { nodeType: 3, nodeId: 71, textContent: 'Hello Arial' };
+  const label = { nodeType: 1, nodeId: 70, tagName: 'DIV', className: 'label', childNodes: [textNode] };
+  const root = { nodeType: 1, nodeId: 69, tagName: 'DIV', childNodes: [label] };
+  textNode.parentNode = label;
+  label.parentNode = root;
+  const rootRec = createStyleRecord();
+  const labelRec = createStyleRecord();
+  writeStyleF32(labelRec, STYLE_U32.FONT_SIZE, 20);
+  writeStyleF32(labelRec, STYLE_U32.LINE_HEIGHT, 24);
+  writeStyleF32(labelRec, STYLE_U32.FONT_WEIGHT, 400);
+  writeStyleF32(labelRec, STYLE_U32.COLOR_R, 1);
+  writeStyleF32(labelRec, STYLE_U32.COLOR_G, 1);
+  writeStyleF32(labelRec, STYLE_U32.COLOR_B, 1);
+  writeStyleF32(labelRec, STYLE_U32.COLOR_A, 1);
+  writeStyleU32(labelRec, STYLE_U32.FONT_FAMILY_STR_ID, 0);
+  const styles = new Map([[root, rootRec], [label, labelRec]]);
+  const sideTables = { fontFamilies: ['"Arial", sans-serif'], gradients: [], shadows: [], transforms: [], images: [] };
+  const boxes = new Map([
+    [root, { x: 0, y: 0, w: 400, h: 100, contentX: 0, contentY: 0, contentW: 400, contentH: 100 }],
+    [label, { x: 0, y: 0, w: 300, h: 40, contentX: 0, contentY: 0, contentW: 300, contentH: 40 }],
+    [textNode, { x: 0, y: 0, w: 160, h: 24, contentX: 0, contentY: 0, contentW: 160, contentH: 24 }],
+  ]);
+  const metricsCalls = [];
+  const faceNotFound = (family) => {
+    const err = new Error(`no face registered for family "${String(family)}"; call openFace(fontBytes, { family }) first`);
+    err.code = 'FACE_NOT_FOUND';
+    return err;
+  };
+  const strictMetrics = {
+    getAdvance(face, cp) {
+      const family = face && (face.family !== undefined ? face.family : face.fontFamily);
+      metricsCalls.push({ kind: 'advance', family, sizePx: face && face.sizePx, cp });
+      if (family !== 'Arial') throw faceNotFound(family);
+      return (face && Number(face.sizePx) > 0 ? Number(face.sizePx) : 20) * 0.5;
+    },
+    getMetrics(face) {
+      const family = face && (face.family !== undefined ? face.family : face.fontFamily);
+      metricsCalls.push({ kind: 'metrics', family, sizePx: face && face.sizePx });
+      if (family !== 'Arial') throw faceNotFound(family);
+      return { ascentPx: 16, descentPx: 4, lineHeightPx: 24 };
+    },
+  };
+  const unique = [...new Set([...'Hello Arial'].map((ch) => ch.codePointAt(0)))];
+  const atlasGlyphs = {};
+  unique.forEach((cp, i) => {
+    atlasGlyphs[`Arial|400|normal|20|${cp}`] = {
+      u0: 0.01 * (i + 1), v0: 0.02, u1: 0.01 * (i + 1) + 0.008, v1: 0.05,
+      width: 10, height: 16, penOffsetX: 0, baselineY: 14, pageIndex: 0,
+    };
+  });
+  const atlas = createMc514LikeAtlas(atlasGlyphs);
+  const engine = createMc514LikeFontEngine({ atlas });
+  const frames = [];
+  const runtime = createAirRuntime({
+    styleResolver: {
+      resolveTree: () => ({ styles, sideTables }),
+      resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),
+    },
+    layoutEngine: { layoutTree: () => ({ nodes: boxes }) },
+    metricsProvider: strictMetrics,
+    fontEngine: engine.fontEngine,
+    renderer: {
+      drawPlan(input) {
+        frames.push(input);
+        return { instanceCount: input.count, drawCalls: 1, textureUploads: 1 };
+      },
+    },
+    viewport: { width: 400, height: 100, dpr: 1 },
+  });
+  runtime.init({ root });
+  const res = runtime.renderFrame(16);
+  assert.equal(res.rendered, true, res.error || 'frame failed');
+  assert.equal(engine.log.layoutCalls.length, 1);
+  const opts = engine.log.layoutCalls[0];
+  assert.equal(opts.font.family, 'Arial', 'font-family handle resolves through sideTables.fontFamilies and strips quotes/first stack family');
+  assert.equal(opts.font.sizePx, 20);
+  assert.equal(opts.font.weight, 400);
+  assert.equal(opts.metricsProvider, strictMetrics);
+  assert.ok(metricsCalls.length > 0);
+  assert.equal(metricsCalls.every((c) => c.family === 'Arial'), true, 'metricsProvider receives the resolved family Arial, never "font"');
+  const glyphs = frames[0].items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(glyphs.length, 11);
+  assert.equal(glyphs.every((g) => g.texOrAtlasPage === 0), true);
+  assert.equal(glyphs.some((g) => g.glyphUvs.join(',') === '0,0,1,1'), false);
+  assert.equal(runtime.getDiagnostics().ready, true);
+  assert.equal(validateDiagnosticsSnapshot(runtime.getDiagnostics()).ok, true);
+});
+
+test('runtime rejects cross-font/cross-size glyph substitution under M514 strict font-key lookup', () => {
+  const makeScene = (style, atlasGlyphs) => {
+    const textNode = { nodeType: 3, nodeId: 81, textContent: 'A' };
+    const card = { nodeType: 1, nodeId: 80, tagName: 'DIV', childNodes: [textNode] };
+    const root = { nodeType: 1, nodeId: 79, tagName: 'DIV', childNodes: [card] };
+    textNode.parentNode = card;
+    card.parentNode = root;
+    const boxes = new Map([
+      [root, { x: 0, y: 0, w: 200, h: 80, contentX: 0, contentY: 0, contentW: 200, contentH: 80 }],
+      [card, { x: 0, y: 0, w: 200, h: 80, contentX: 0, contentY: 0, contentW: 200, contentH: 80 }],
+      [textNode, { x: 0, y: 0, w: 20, h: 24, contentX: 0, contentY: 0, contentW: 20, contentH: 24 }],
+    ]);
+    const styles = new Map([[root, {}], [card, style]]);
+    const atlas = createMc514LikeAtlas(atlasGlyphs);
+    const engine = createMc514LikeFontEngine({ atlas });
+    const frames = [];
+    const runtime = createAirRuntime({
+      styleResolver: {
+        resolveTree: () => ({ styles, sideTables: {} }),
+        resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),
+      },
+      layoutEngine: { layoutTree: () => ({ nodes: boxes }) },
+      fontEngine: engine.fontEngine,
+      renderer: {
+        drawPlan(input) {
+          frames.push(input);
+          return { instanceCount: input.count, drawCalls: 1, textureUploads: 0 };
+        },
+      },
+      viewport: { width: 200, height: 80, dpr: 1 },
+    });
+    runtime.init({ root });
+    return { runtime, engine, atlas, frames };
+  };
+
+  const wantedStyle = { color: [1, 1, 1, 1], fontFamily: 'WantedFont', fontSize: 20, fontWeight: 700, lineHeight: 24 };
+  const otherGlyph = { u0: 0.015625, v0: 0, u1: 0.03125, v1: 0.05, width: 8, height: 12, codePoint: 65, char: 'A' };
+  // Atlas holds ONLY a different font/size glyph for codePoint 65 ('A'); the old bare-char fallback substituted it.
+  const decoy = makeScene(wantedStyle, { 'OtherFont|400|normal|16|65': otherGlyph });
+  const failed = decoy.runtime.renderFrame(1);
+  assert.equal(failed.rendered, false, 'missing wanted font/size glyph must fail closed');
+  assert.equal(failed.phase, 'build');
+  assert.equal(failed.code, 'AIR_RUNTIME_GLYPHS_UNAVAILABLE');
+  assert.match(failed.error, /AIR_RUNTIME_GLYPHS_UNAVAILABLE/);
+  assert.equal(decoy.runtime.getDiagnostics().ready, false);
+  assert.equal(decoy.runtime.getDiagnostics().drawnGlyphs, 0);
+  assert.equal(decoy.frames.length, 0, 'no GLYPH instance samples the OtherFont 16px regular glyph');
+  const lookups = decoy.atlas.lookups;
+  assert.ok(lookups.length > 0);
+  assert.equal(lookups.some((key) => key === 'A' || key === 65 || key === 'cp:65'), false, 'strict lookup never falls back to bare char/codePoint keys');
+  assert.equal(lookups.some((key) => typeof key === 'string' && key.startsWith('WantedFont|700|normal|20|')), true);
+
+  // Positive control: the exact WantedFont|700|normal|20|65 glyph renders with its atlas UVs and page.
+  const wanted = makeScene(wantedStyle, {
+    'OtherFont|400|normal|16|65': otherGlyph,
+    'WantedFont|700|normal|20|65': { u0: 0.4, v0: 0.2, u1: 0.45, v1: 0.35, width: 12, height: 18, codePoint: 65, char: 'A', pageIndex: 2 },
+  });
+  const ok = wanted.runtime.renderFrame(1);
+  assert.equal(ok.rendered, true, ok.error || 'wanted glyph frame failed');
+  const wantedGlyphs = wanted.frames[0].items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(wantedGlyphs.length, 1);
+  assert.deepEqual(wantedGlyphs[0].glyphUvs, [0.4, 0.2, 0.45, 0.35]);
+  assert.equal(wantedGlyphs[0].texOrAtlasPage, 2);
+});
+
+test('runtime fails closed when emitGlyphQuads lacks an atlas and rasters missing glyphs via platform.rasterizeGlyph', () => {
+  const makeScene = (text, { atlas = null, platform = null } = {}) => {
+    const textNode = { nodeType: 3, nodeId: 91, textContent: text };
+    const card = { nodeType: 1, nodeId: 90, tagName: 'DIV', childNodes: [textNode] };
+    const root = { nodeType: 1, nodeId: 89, tagName: 'DIV', childNodes: [card] };
+    textNode.parentNode = card;
+    card.parentNode = root;
+    const boxes = new Map([
+      [root, { x: 0, y: 0, w: 300, h: 80, contentX: 0, contentY: 0, contentW: 300, contentH: 80 }],
+      [card, { x: 0, y: 0, w: 300, h: 80, contentX: 0, contentY: 0, contentW: 300, contentH: 80 }],
+      [textNode, { x: 4, y: 6, w: 120, h: 20, contentX: 4, contentY: 6, contentW: 120, contentH: 20 }],
+    ]);
+    const styles = new Map([
+      [root, {}],
+      [card, { color: [1, 1, 1, 1], fontSize: 16, lineHeight: 20 }],
+    ]);
+    const engine = createMc514LikeFontEngine({ atlas });
+    const frames = [];
+    const deps = {
+      styleResolver: {
+        resolveTree: () => ({ styles, sideTables: {} }),
+        resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),
+      },
+      layoutEngine: { layoutTree: () => ({ nodes: boxes }) },
+      fontEngine: engine.fontEngine,
+      renderer: {
+        drawPlan(input) {
+          frames.push(input);
+          return { instanceCount: input.count, drawCalls: 1, textureUploads: 0 };
+        },
+      },
+      viewport: { width: 300, height: 80, dpr: 1 },
+    };
+    if (platform) deps.platform = platform;
+    const runtime = createAirRuntime(deps);
+    runtime.init({ root });
+    return { runtime, engine, frames };
+  };
+
+  // emitGlyphQuads present but no atlas: must not call emit with a null atlas nor report a blank ready:true frame.
+  const noAtlas = makeScene('HELLO', { atlas: null });
+  const failed = noAtlas.runtime.renderFrame(1);
+  assert.equal(failed.rendered, false);
+  assert.equal(failed.phase, 'build');
+  assert.equal(failed.code, 'AIR_RUNTIME_GLYPHS_UNAVAILABLE');
+  assert.equal(noAtlas.runtime.getDiagnostics().ready, false);
+  assert.equal(noAtlas.engine.log.emitCalls.length, 0, 'emitGlyphQuads is not called without a usable atlas');
+  assert.equal(noAtlas.frames.length, 0);
+
+  // Empty atlas + platform.rasterizeGlyph: glyphs populate through atlas.addGlyphFromPlatform then emit.
+  const atlas = createMc514LikeAtlas({});
+  const rasterizeCalls = [];
+  const platform = {
+    rasterizeGlyph(codePoint, font) {
+      rasterizeCalls.push({ codePoint, family: font && font.family, sizePx: font && font.sizePx, weight: font && font.weight, style: font && font.style });
+      return { width: 9, height: 14, bearingX: 1, baselineY: 12, advancePx: 10 };
+    },
+  };
+  const raster = makeScene('HELLO', { atlas, platform });
+  const rendered = raster.runtime.renderFrame(1);
+  assert.equal(rendered.rendered, true, rendered.error || 'rasterized frame failed');
+  assert.deepEqual(rasterizeCalls.map((c) => c.codePoint), [72, 69, 76, 79], 'unique non-whitespace code points rasterize once each');
+  assert.equal(rasterizeCalls.every((c) => c.family === 'font' && c.sizePx === 16 && c.weight === 400 && c.style === 'normal'), true);
+  const glyphItems = raster.frames[0].items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(glyphItems.length, 5);
+  assert.equal(glyphItems.every((g) => g.texOrAtlasPage === 0), true);
+  assert.equal(glyphItems.every((g) => g.glyphUvs.join(',') !== '0,0,1,1'), true);
+  assert.equal(raster.runtime.getDiagnostics().ready, true);
+  assert.equal(validateDiagnosticsSnapshot(raster.runtime.getDiagnostics()).ok, true);
+
+  // Whitespace-only text stays legitimately blank: no rasterization, no glyphs, ready:true.
+  const blankAtlas = createMc514LikeAtlas({});
+  const blankPlatform = { rasterizeGlyph() { throw new Error('should not rasterize whitespace'); } };
+  const blank = makeScene('   ', { atlas: blankAtlas, platform: blankPlatform });
+  const blankRes = blank.runtime.renderFrame(1);
+  assert.equal(blankRes.rendered, true, blankRes.error || 'whitespace frame failed');
+  assert.equal(blank.frames[0].items.filter((i) => i.kind === RENDER_KIND.GLYPH).length, 0);
+  assert.equal(blank.runtime.getDiagnostics().ready, true);
+});
+
+test('runtime takes layoutText maxWidth/width from the containing block content box and wraps/right-aligns inside it', () => {
+  const makeScene = ({ containerBox, containStyle, textBox }) => {
+    const textNode = { nodeType: 3, nodeId: 101, textContent: 'aaaa bbbb cccc' };
+    const container = { nodeType: 1, nodeId: 100, tagName: 'DIV', childNodes: [textNode] };
+    const root = { nodeType: 1, nodeId: 99, tagName: 'DIV', childNodes: [container] };
+    textNode.parentNode = container;
+    container.parentNode = root;
+    const boxes = new Map([
+      [root, { x: 0, y: 0, w: 400, h: 300, contentX: 0, contentY: 0, contentW: 400, contentH: 300 }],
+      [container, containerBox],
+      [textNode, textBox],
+    ]);
+    const styles = new Map([[root, {}], [container, containStyle]]);
+    const unique = [...new Set([...'aaaa bbbb cccc'].map((ch) => ch.codePointAt(0)))];
+    const atlasGlyphs = {};
+    unique.forEach((cp, i) => {
+      atlasGlyphs[`Arial|400|normal|20|${cp}`] = {
+        u0: 0.02 * (i + 1), v0: 0.1, u1: 0.02 * (i + 1) + 0.01, v1: 0.2,
+        width: 15, height: 24, penOffsetX: 0, baselineY: 18,
+      };
+    });
+    const atlas = createMc514LikeAtlas(atlasGlyphs);
+    const engine = createMc514LikeFontEngine({ atlas });
+    const frames = [];
+    const runtime = createAirRuntime({
+      styleResolver: {
+        resolveTree: () => ({ styles, sideTables: { fontFamilies: ['Arial'] } }),
+        resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),
+      },
+      layoutEngine: { layoutTree: () => ({ nodes: boxes }) },
+      fontEngine: engine.fontEngine,
+      measureText: (text) => ({ width: text.length * 15, height: 24 }),
+      renderer: {
+        drawPlan(input) {
+          frames.push(input);
+          return { instanceCount: input.count, drawCalls: 1, textureUploads: 0 };
+        },
+      },
+      viewport: { width: 400, height: 300, dpr: 1 },
+    });
+    runtime.init({ root });
+    return { runtime, engine, frames };
+  };
+
+  const plainStyle = { color: [1, 1, 1, 1], fontFamily: 'Arial', fontSize: 20, lineHeight: 24, textAlign: 'right' };
+  const textBoxDefault = { x: 0, y: 0, w: 210, h: 72, contentX: 0, contentY: 0, contentW: 210, contentH: 72 };
+  const scene = makeScene({
+    containerBox: { x: 0, y: 0, w: 120, h: 200, contentX: 0, contentY: 0, contentW: 120, contentH: 200 },
+    containStyle: plainStyle,
+    textBox: textBoxDefault,
+  });
+  const res = scene.runtime.renderFrame(1);
+  assert.equal(res.rendered, true, res.error || 'wrapped frame failed');
+  const opts = scene.engine.log.layoutCalls[0];
+  assert.equal(opts.textAlign, 'right');
+  assert.equal(opts.maxWidth, 120, 'maxWidth is the container content width 120, not the text node max-content box 210');
+  assert.equal(opts.width, 120, 'alignment box is the container content width');
+  const glyphs = scene.frames[0].items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(glyphs.length, 12, '3 wrapped words of 4 letters each');
+  assert.equal(glyphs.every((g) => g.rect[0] >= 60 - 1e-6 && g.rect[0] + g.rect[2] <= 120 + 1e-6), true, 'right-aligned lines sit within [60,120] of the 120px container');
+  assert.equal(new Set(glyphs.map((g) => Math.round(g.rect[1]))).size, 3, 'text wraps into 3 lines inside the 120px container');
+
+  // Container without contentW: subtract parent padding + border from its border box via styleOf(parent) StyleRecord.
+  const paddedRec = createStyleRecord();
+  writeStyleF32(paddedRec, STYLE_U32.PL, 8);
+  writeStyleF32(paddedRec, STYLE_U32.PR, 8);
+  writeStyleF32(paddedRec, STYLE_U32.BL, 2);
+  writeStyleF32(paddedRec, STYLE_U32.BR, 2);
+  writeStyleF32(paddedRec, STYLE_U32.FONT_SIZE, 20);
+  writeStyleF32(paddedRec, STYLE_U32.LINE_HEIGHT, 24);
+  writeStyleF32(paddedRec, STYLE_U32.COLOR_R, 1);
+  writeStyleF32(paddedRec, STYLE_U32.COLOR_G, 1);
+  writeStyleF32(paddedRec, STYLE_U32.COLOR_B, 1);
+  writeStyleF32(paddedRec, STYLE_U32.COLOR_A, 1);
+  writeStyleU32(paddedRec, STYLE_U32.FONT_FAMILY_STR_ID, 0);
+  writeStyleU32(paddedRec, STYLE_U32.TEXT_ALIGN, 2);
+  const padded = makeScene({
+    containerBox: { x: 0, y: 0, w: 140, h: 200 },
+    containStyle: paddedRec,
+    textBox: textBoxDefault,
+  });
+  const paddedRes = padded.runtime.renderFrame(1);
+  assert.equal(paddedRes.rendered, true, paddedRes.error || 'padded frame failed');
+  assert.equal(padded.engine.log.layoutCalls[0].maxWidth, 120, '140 border-box minus 16 padding minus 4 border = 120 content');
+  assert.equal(padded.engine.log.layoutCalls[0].width, 120);
+  const paddedGlyphs = padded.frames[0].items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(paddedGlyphs.every((g) => g.rect[0] >= 60 - 1e-6 && g.rect[0] + g.rect[2] <= 120 + 1e-6), true);
+
+  // No containing-block box: fall back to the text node's own layout box width (single-line legacy behavior).
+  const noContainer = makeScene({
+    containerBox: null,
+    containStyle: plainStyle,
+    textBox: { x: 0, y: 0, w: 210, h: 24, contentX: 0, contentY: 0, contentW: 210, contentH: 24 },
+  });
+  const fallbackRes = noContainer.runtime.renderFrame(1);
+  assert.equal(fallbackRes.rendered, true, fallbackRes.error || 'no-container fallback frame failed');
+  assert.equal(noContainer.engine.log.layoutCalls[0].maxWidth, 210);
+  assert.equal(noContainer.engine.log.layoutCalls[0].width, 210);
+  const fallbackGlyphs = noContainer.frames[0].items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(new Set(fallbackGlyphs.map((g) => Math.round(g.rect[1]))).size, 1, '14 chars at 15px fit the 210px node box on one line');
+});
+
+test('runtime keeps gradTable version and GPU upload count stable across identical dirty frames with alpha 0.8', () => {
+  const root = { nodeId: 201, tagName: 'DIV', childNodes: [] };
+  const styles = new Map([[root, { opacity: 1, gradRef: 0 }]]);
+  const sideTables = {
+    gradients: [{
+      type: 'linear',
+      angle: 90,
+      stops: [
+        { color: { r: 1, g: 0, b: 0, a: 0.8 }, position: 0 },
+        { color: { r: 0, g: 0, b: 1, a: 0.8 }, position: 1 },
+      ],
+    }],
+    shadows: [], transforms: [], images: [], fontFamilies: [],
+  };
+  const boxes = new Map([[root, { x: 0, y: 0, w: 120, h: 60 }]]);
+  const frames = [];
+  let gradUploads = 0;
+  let lastVersion = null;
+  const runtime = createAirRuntime({
+    styleResolver: {
+      resolveTree: () => ({ styles, sideTables }),
+      resolveNode: (node) => styles.get(node) || null,
+    },
+    layoutEngine: { layoutTree: () => ({ nodes: boxes }) },
+    renderer: {
+      drawPlan(input) {
+        frames.push(input);
+        if (input.gradTable && input.gradTable.version !== lastVersion) {
+          lastVersion = input.gradTable.version;
+          gradUploads += 1;
+        }
+        return { instanceCount: input.count, drawCalls: 1, textureUploads: 0 };
+      },
+    },
+    viewport: { width: 120, height: 60, dpr: 1 },
+  });
+  runtime.init({ root });
+  for (let i = 0; i < 10; i++) {
+    if (i > 0) runtime.handleDirty([{ node: root, mask: DIRTY.STYLE }]);
+    const res = runtime.renderFrame(16 * (i + 1));
+    assert.equal(res.rendered, true, res.error || `frame ${i + 1} failed`);
+  }
+  const table = frames[0].gradTable;
+  assert.ok(table);
+  assert.equal(table.version, 1, 'non-binary stop alpha 0.8 keeps gradTable version constant across 10 identical frames');
+  assert.equal(table.data[3], Math.fround(0.8));
+  assert.equal(frames.every((f) => f.gradTable === table), true, 'descriptor identity stays stable');
+  assert.equal(frames.every((f) => f.gradTable.data === table.data), true, 'backing Float32Array stays stable');
+  assert.equal(gradUploads, 1, 'grad table uploads once instead of once per identical frame');
+
+  styles.set(root, { opacity: 0.5, gradRef: 0 });
+  runtime.handleDirty([{ node: root, mask: DIRTY.STYLE }]);
+  const changed = runtime.renderFrame(500);
+  assert.equal(changed.rendered, true, changed.error || 'changed frame failed');
+  assert.equal(table.version, 2, 'opacity change bumps version once');
+  assert.equal(table.data[3], Math.fround(0.4));
+  assert.equal(gradUploads, 2);
 });

@@ -42,8 +42,17 @@
  * returns `{ rendered: false, error, phase }` instead of throwing.
  */
 import { RENDER_KIND } from '../air-contracts/instance-layout.mjs';
+import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
-import { buildRenderPlan, createGradientTableBuilder, packRenderPlan } from './render-plan.mjs';
+import {
+  buildRenderPlan,
+  createGradientTableBuilder,
+  createGlyphsUnavailableError,
+  normalizeStyle,
+  packRenderPlan,
+  parseFontFamilyName,
+  resolveFontFamilyName,
+} from './render-plan.mjs';
 import { createFrameScheduler } from './scheduler.mjs';
 
 // Host shim option key (`doc` + `ument`) assembled from parts so source scans for ambient DOM globals stay clean.
@@ -77,6 +86,73 @@ function mergeDirtyMask(prev, mask) {
 }
 
 const EMPTY_TEXTURE_BINDINGS = Object.freeze({});
+const WHITESPACE_CODE_POINTS = new Set([9, 10, 13, 32, 0xa0]);
+
+function glyphCodePointOf(glyph) {
+  if (!glyph || typeof glyph !== 'object') return undefined;
+  if (glyph.codePoint !== undefined && glyph.codePoint !== null) return glyph.codePoint;
+  if (typeof glyph.char === 'string' && glyph.char.length > 0) return glyph.char.codePointAt(0);
+  return undefined;
+}
+
+// Whether `{ lines }` contain any visible non-whitespace glyph (empty/whitespace-only lines stay legitimately blank).
+function linesNeedVisibleGlyphs(lines) {
+  if (!Array.isArray(lines)) return false;
+  for (const line of lines) {
+    if (!line || typeof line !== 'object') continue;
+    let sawWhitespaceGlyph = false;
+    if (Array.isArray(line.glyphs)) {
+      for (const glyph of line.glyphs) {
+        if (!glyph || typeof glyph !== 'object') continue;
+        if (glyph.hidden === true || glyph.collapsed === true) continue;
+        const cp = glyphCodePointOf(glyph);
+        if (cp === 10 || cp === 13) continue;
+        if (cp !== undefined) {
+          if (!WHITESPACE_CODE_POINTS.has(Number(cp))) return true;
+          sawWhitespaceGlyph = true;
+          continue;
+        }
+        if (glyph.key !== undefined && glyph.key !== null) return true;
+        if (typeof glyph.char === 'string' && glyph.char.trim().length > 0) return true;
+      }
+    }
+    if (!sawWhitespaceGlyph && typeof line.text === 'string' && line.text.trim().length > 0) return true;
+  }
+  return false;
+}
+
+// Mirrors M514 glyph-atlas font normalization (`family`, `weight`, `style`, `sizePx` fallbacks).
+function normalizeFontDescriptor(font) {
+  if (!font || typeof font !== 'object') return null;
+  const rawFamily = font.family !== undefined && font.family !== null && font.family !== ''
+    ? font.family
+    : (font.fontFamily !== undefined && font.fontFamily !== null && font.fontFamily !== '' ? font.fontFamily : 'font');
+  const family = String(rawFamily);
+  const weightNum = Number(font.weight);
+  const weight = Number.isFinite(weightNum) && weightNum > 0 ? weightNum : 400;
+  const faceStyle = typeof font.style === 'string' && font.style.length > 0 ? font.style : 'normal';
+  const sizeNum = font.sizePx !== undefined ? Number(font.sizePx) : (font.fontSizePx !== undefined ? Number(font.fontSizePx) : 16);
+  const sizePx = Number.isFinite(sizeNum) && sizeNum > 0 ? sizeNum : 16;
+  return { family, weight, style: faceStyle, sizePx };
+}
+
+// Strict font-key candidates matching M514's `fontKeyCandidates` (keyPrefix/cacheKey aliases + canonical pipe/colon keys).
+function fontKeyCandidatesFor(font, cp) {
+  const spec = normalizeFontDescriptor(font);
+  if (!spec) return [];
+  const candidates = [];
+  if (font.keyPrefix !== undefined) {
+    candidates.push(`${font.keyPrefix}|${cp}`);
+    candidates.push(`${font.keyPrefix}:${cp}`);
+  }
+  if (font.cacheKey !== undefined) {
+    candidates.push(`${font.cacheKey}|${cp}`);
+    candidates.push(`${font.cacheKey}:${cp}`);
+  }
+  candidates.push(`${spec.family}|${spec.weight}|${spec.style}|${spec.sizePx}|${cp}`);
+  candidates.push(`${spec.family}:${spec.weight}:${spec.style}:${spec.sizePx}:${cp}`);
+  return candidates;
+}
 
 function normalizeBindingTable(value) {
   if (value === undefined || value === null) return null;
@@ -249,6 +325,147 @@ export function createAirRuntime(deps) {
     }
     return merged;
   }
+
+  // Resolves the font family from computed/normalized style, raw M513 StyleRecord handles
+  // (`fontFamilyStrId` + `sideTables.fontFamilies`), explicit font sources, then fallback 'font'.
+  function resolveLayoutFontFamily(style, rawStyle, fontBase) {
+    const tables = currentSideTables();
+    const candidates = [
+      style && typeof style === 'object' ? style.fontFamily : null,
+      style && typeof style === 'object' && style.fontFamilyStrId !== undefined && style.fontFamilyStrId !== null
+        ? resolveFontFamilyName(tables, style.fontFamilyStrId) : null,
+      rawStyle && typeof rawStyle === 'object' ? rawStyle.fontFamily : null,
+      rawStyle && typeof rawStyle === 'object' && rawStyle.fontFamilyStrId !== undefined && rawStyle.fontFamilyStrId !== null
+        ? resolveFontFamilyName(tables, rawStyle.fontFamilyStrId) : null,
+      fontBase && (fontBase.family || fontBase.fontFamily),
+      fontEngine && typeof fontEngine.fontFamily === 'string' ? fontEngine.fontFamily : null,
+    ];
+    for (const candidate of candidates) {
+      const parsed = parseFontFamilyName(candidate);
+      if (parsed) return parsed;
+    }
+    return 'font';
+  }
+
+  function withResolvedFontFamily(style) {
+    if (!style || typeof style !== 'object') return style;
+    const existing = typeof style.fontFamily === 'string' ? parseFontFamilyName(style.fontFamily) : null;
+    if (existing) return style.fontFamily === existing ? style : { ...style, fontFamily: existing };
+    const resolved = style.fontFamilyStrId !== undefined && style.fontFamilyStrId !== null
+      ? resolveFontFamilyName(currentSideTables(), style.fontFamilyStrId)
+      : null;
+    if (!resolved) return style;
+    return { ...style, fontFamily: resolved };
+  }
+
+  function readLayoutBoxOf(node) {
+    if (!node || typeof node !== 'object' || typeof layoutOfFn !== 'function') return null;
+    let raw;
+    try {
+      raw = layoutOfFn(node);
+    } catch (_layoutError) {
+      return null;
+    }
+    if (!raw || typeof raw !== 'object') return null;
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length < 4) return null;
+      const x = Number(raw[0]);
+      const y = Number(raw[1]);
+      const w = Number(raw[2]);
+      const h = Number(raw[3]);
+      if (![x, y, w, h].every(Number.isFinite)) return null;
+      return { x, y, w, h, contentW: null };
+    }
+    const x = finiteOr(Number(raw.x !== undefined ? raw.x : raw.left), 0);
+    const y = finiteOr(Number(raw.y !== undefined ? raw.y : raw.top), 0);
+    const wRaw = raw.w !== undefined ? raw.w : raw.width;
+    const hRaw = raw.h !== undefined ? raw.h : raw.height;
+    const w = Number(wRaw);
+    const h = Number(hRaw);
+    if (!Number.isFinite(w) || !Number.isFinite(h)) return null;
+    const contentW = raw.contentW !== undefined ? Number(raw.contentW) : NaN;
+    return {
+      x,
+      y,
+      w,
+      h,
+      contentW: Number.isFinite(contentW) && contentW >= 0 ? contentW : null,
+    };
+  }
+
+  function parseBoxPx(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string') {
+      const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+))px\s*$/i.exec(value);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n)) return n;
+      }
+    }
+    return 0;
+  }
+
+  function plainPaddingSides(raw) {
+    let left = 0;
+    let right = 0;
+    const p = raw.padding;
+    if (typeof p === 'number' || typeof p === 'string') {
+      const v = Math.max(0, parseBoxPx(p));
+      left = v;
+      right = v;
+    } else if (Array.isArray(p) && p.length >= 1) {
+      const vals = p.map((v) => Math.max(0, parseBoxPx(v)));
+      if (vals.length >= 4) { right = vals[1]; left = vals[3]; }
+      else if (vals.length === 2) { right = vals[1]; left = vals[1]; }
+      else { left = vals[0]; right = vals[0]; }
+    }
+    if (raw.paddingLeft !== undefined) left = Math.max(0, parseBoxPx(raw.paddingLeft));
+    if (raw.paddingRight !== undefined) right = Math.max(0, parseBoxPx(raw.paddingRight));
+    return { left, right };
+  }
+
+  function isStyleRecordLike(raw) {
+    if (!raw || typeof raw !== 'object') return false;
+    if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) return true;
+    return Boolean(raw.f32 && raw.u32 && typeof raw.f32.length === 'number');
+  }
+
+  function horizontalInsetsOf(rawStyle) {
+    if (!rawStyle || typeof rawStyle !== 'object') return { left: 0, right: 0 };
+    if (isStyleRecordLike(rawStyle)) {
+      return {
+        left: Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.PL), 0)) + Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BL), 0)),
+        right: Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.PR), 0)) + Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BR), 0)),
+      };
+    }
+    const normalized = normalizeStyle(rawStyle);
+    const padding = plainPaddingSides(rawStyle);
+    return {
+      left: padding.left + Math.max(0, finiteOr(normalized.borderWidths[3], 0)),
+      right: padding.right + Math.max(0, finiteOr(normalized.borderWidths[1], 0)),
+    };
+  }
+
+  // Containing block content width: M515 parent layout content box (`contentW`), else the parent border box
+  // minus parent padding/border from `styleOf(parent)`. Returns 0 when no containing-block box is available.
+  function containingContentWidth(node) {
+    let parent = node && typeof node === 'object' ? node.parentNode : null;
+    while (parent && typeof parent === 'object' && looksLikeTextNode(parent)) parent = parent.parentNode;
+    if (!parent || typeof parent !== 'object') return 0;
+    const box = readLayoutBoxOf(parent);
+    if (!box) return 0;
+    if (box.contentW !== null && box.contentW > 0) return box.contentW;
+    if (!(box.w > 0)) return 0;
+    let insets = { left: 0, right: 0 };
+    try {
+      insets = horizontalInsetsOf(styleOf(parent));
+    } catch (_styleError) {
+      insets = { left: 0, right: 0 };
+    }
+    const content = box.w - insets.left - insets.right;
+    return content > 0 ? content : 0;
+  }
+
   const layoutEngine = deps.layoutEngine;
   const gradientTableBuilder = createGradientTableBuilder();
   let layoutTreeFn = null;
@@ -295,7 +512,7 @@ export function createAirRuntime(deps) {
     let measured = null;
     if (measureTextRaw) {
       try {
-        measured = measureTextRaw(text, style, inp);
+        measured = measureTextRaw(text, withResolvedFontFamily(style), inp);
       } catch (_measureError) {
         measured = null;
       }
@@ -415,11 +632,7 @@ export function createAirRuntime(deps) {
     const fontBase = fontEngine && fontEngine.font && typeof fontEngine.font === 'object' ? fontEngine.font : null;
     const rawFontSize = finiteOr(style.fontSize, 16);
     const fontSize = rawFontSize > 0 ? rawFontSize : 16;
-    const family = (typeof style.fontFamily === 'string' && style.fontFamily)
-      || (rawStyle && typeof rawStyle.fontFamily === 'string' && rawStyle.fontFamily)
-      || (fontBase && (fontBase.family || fontBase.fontFamily))
-      || (fontEngine && typeof fontEngine.fontFamily === 'string' ? fontEngine.fontFamily : null)
-      || 'font';
+    const family = resolveLayoutFontFamily(style, rawStyle, fontBase);
     const styleWeight = finiteOr(Number(style.fontWeight), 400);
     const weight = styleWeight !== 400
       ? styleWeight
@@ -440,55 +653,42 @@ export function createAirRuntime(deps) {
       textTransform: typeof style.textTransform === 'string' ? style.textTransform : 'none',
       metricsProvider: resolveMetricsProvider(),
     };
-    if (rect) {
-      const width = finiteOr(rect.w, finiteOr(rect.width, 0));
-      if (width > 0) {
-        options.maxWidth = width;
-        options.width = width;
-      }
+    const nodeWidth = rect ? finiteOr(rect.w, finiteOr(rect.width, 0)) : 0;
+    const containerWidth = containingContentWidth(node);
+    const layoutWidth = containerWidth > 0 ? containerWidth : nodeWidth;
+    if (layoutWidth > 0) {
+      options.maxWidth = layoutWidth;
+      options.width = layoutWidth;
     }
     return options;
   }
 
-  // Resolves a glyph key by trying the font-key contract first (`family|weight|style|sizePx|cp`),
-  // then any explicit glyph key and simple char/codePoint atlas keys, so both M519-style atlases and
-  // hand-built M514 test atlases resolve without picking another size/font by accident.
+  // Resolves glyph keys under M514's strict contract: when a font descriptor is present only exact
+  // font-key candidates (keyPrefix/cacheKey aliases + `family|weight|style|sizePx|cp`) are accepted, so a
+  // missing glyph can never be substituted by another font/size sharing the codePoint. Bare char/codePoint
+  // keys are only used when no font descriptor exists at all.
   function makeGlyphKeyResolver(atlas, font) {
     if (!atlas || typeof atlas.getGlyph !== 'function') return undefined;
     return function resolveGlyphKey(glyph, line, fontArg) {
+      if (glyph && glyph.key !== undefined && glyph.key !== null) return glyph.key;
       const f = fontArg && typeof fontArg === 'object' ? fontArg : font;
-      const cp = glyph && glyph.codePoint !== undefined
-        ? glyph.codePoint
-        : (glyph && glyph.char ? String(glyph.char).codePointAt(0) : undefined);
+      const cp = glyphCodePointOf(glyph);
       const candidates = [];
-      if (f && typeof f === 'object' && cp !== undefined) {
-        const family = f.family !== undefined ? f.family : f.fontFamily;
-        const weight = f.weight !== undefined ? f.weight : 400;
-        const faceStyle = f.style !== undefined ? f.style : 'normal';
-        const sizePx = f.sizePx !== undefined ? f.sizePx : 16;
-        if (f.keyPrefix !== undefined) {
-          candidates.push(`${f.keyPrefix}|${cp}`);
-          candidates.push(`${f.keyPrefix}:${cp}`);
+      if (normalizeFontDescriptor(f)) {
+        if (cp !== undefined) {
+          for (const key of fontKeyCandidatesFor(f, cp)) candidates.push(key);
         }
-        if (f.cacheKey !== undefined) {
-          candidates.push(`${f.cacheKey}|${cp}`);
-          candidates.push(`${f.cacheKey}:${cp}`);
+      } else if (glyph) {
+        if (glyph.char !== undefined && glyph.char !== null) candidates.push(glyph.char);
+        if (cp !== undefined) {
+          try {
+            candidates.push(String.fromCodePoint(cp));
+          } catch (_codePointError) {
+            // Ignore out-of-range code points.
+          }
+          candidates.push(cp);
+          candidates.push(`cp:${cp}`);
         }
-        if (family !== undefined && family !== null) {
-          candidates.push(`${family}|${weight}|${faceStyle}|${sizePx}|${cp}`);
-          candidates.push(`${family}:${weight}:${faceStyle}:${sizePx}:${cp}`);
-        }
-      }
-      if (glyph && glyph.key !== undefined && glyph.key !== null) candidates.push(glyph.key);
-      if (glyph && glyph.char !== undefined && glyph.char !== null) candidates.push(glyph.char);
-      if (cp !== undefined) {
-        try {
-          candidates.push(String.fromCodePoint(cp));
-        } catch (_codePointError) {
-          // Ignore out-of-range code points.
-        }
-        candidates.push(cp);
-        candidates.push(`cp:${cp}`);
       }
       for (const candidate of candidates) {
         if (candidate === undefined || candidate === null) continue;
@@ -496,6 +696,53 @@ export function createAirRuntime(deps) {
       }
       return candidates.length > 0 ? candidates[0] : undefined;
     };
+  }
+
+  function resolveRasterizerFn() {
+    if (platform && typeof platform.rasterizeGlyph === 'function') return (codePoint, font) => platform.rasterizeGlyph(codePoint, font);
+    if (typeof deps.rasterizeGlyph === 'function') return (codePoint, font) => deps.rasterizeGlyph(codePoint, font);
+    if (fontEngine && typeof fontEngine.rasterizeGlyph === 'function') return (codePoint, font) => fontEngine.rasterizeGlyph(codePoint, font);
+    return null;
+  }
+
+  function atlasHasFontGlyph(atlas, font, cp) {
+    for (const key of fontKeyCandidatesFor(font, cp)) {
+      if (atlas.getGlyph(key)) return true;
+    }
+    return false;
+  }
+
+  // Populates missing glyphs through `atlas.addGlyphFromPlatform(rasterizeGlyph, cp, font, { metricsProvider })`.
+  function populateMissingGlyphs(atlas, lines, options) {
+    if (typeof atlas.addGlyphFromPlatform !== 'function') return false;
+    const rasterizer = resolveRasterizerFn();
+    if (!rasterizer) return false;
+    const font = options && options.font && typeof options.font === 'object' ? options.font : null;
+    if (!font) return false;
+    const metricsProvider = options && options.metricsProvider && typeof options.metricsProvider === 'object'
+      ? options.metricsProvider : undefined;
+    const attempted = new Set();
+    let added = 0;
+    if (!Array.isArray(lines)) return false;
+    for (const line of lines) {
+      if (!line || !Array.isArray(line.glyphs)) continue;
+      for (const glyph of line.glyphs) {
+        if (!glyph || glyph.hidden === true || glyph.collapsed === true) continue;
+        const cp = glyphCodePointOf(glyph);
+        if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) continue;
+        if (WHITESPACE_CODE_POINTS.has(cp)) continue;
+        if (attempted.has(cp)) continue;
+        attempted.add(cp);
+        if (atlasHasFontGlyph(atlas, font, cp)) continue;
+        try {
+          const addedGlyph = atlas.addGlyphFromPlatform(rasterizer, cp, font, metricsProvider ? { metricsProvider } : {});
+          if (addedGlyph) added += 1;
+        } catch (_rasterError) {
+          // Best-effort rasterization; remaining missing glyphs still fail closed after emit.
+        }
+      }
+    }
+    return added > 0;
   }
 
   function emitGlyphQuadsForLines(node, ctx, lines, options) {
@@ -507,37 +754,41 @@ export function createAirRuntime(deps) {
       || deps.glyphAtlas
       || deps.atlas
       || null;
+    if (!atlas || typeof atlas.getGlyph !== 'function') return null;
+    populateMissingGlyphs(atlas, lines, options);
     const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
     const color = ctx && ctx.style && Array.isArray(ctx.style.color) ? ctx.style.color.slice() : [1, 1, 1, 1];
     const explicitResolver = (fontEngine && typeof fontEngine.keyResolver === 'function' ? fontEngine.keyResolver : null)
       || (typeof deps.glyphKeyResolver === 'function' ? deps.glyphKeyResolver : null);
     const keyResolver = explicitResolver || makeGlyphKeyResolver(atlas, options.font);
-    let quads;
-    try {
-      quads = emit({
-        lines,
-        atlas,
-        originX: rect ? finiteOr(rect.x, 0) : 0,
-        originY: rect ? finiteOr(rect.y, 0) : 0,
-        color,
-        clipRect: null,
-        font: options.font,
-        keyResolver,
-        skipMissing: true,
-      });
-    } catch (_emitError) {
-      return null;
-    }
+    const quads = emit({
+      lines,
+      atlas,
+      originX: rect ? finiteOr(rect.x, 0) : 0,
+      originY: rect ? finiteOr(rect.y, 0) : 0,
+      color,
+      clipRect: null,
+      font: options.font,
+      keyResolver,
+      skipMissing: true,
+    });
     if (!Array.isArray(quads)) return null;
-    if (quads.length === 0 && atlas && typeof atlas.getGlyph === 'function') return [];
     return quads;
   }
 
   function adaptLayoutResult(node, ctx, result) {
+    const lines = Array.isArray(result.lines) ? result.lines : [];
     const options = layoutOptionsFor(node, ctx);
-    const quads = emitGlyphQuadsForLines(node, ctx, result.lines, options);
+    const quads = emitGlyphQuadsForLines(node, ctx, lines, options);
     if (quads !== null) {
-      if (quads.length === 0) return { runs: [] };
+      if (quads.length === 0) {
+        if (linesNeedVisibleGlyphs(lines)) {
+          throw createGlyphsUnavailableError(
+            `layoutText produced visible glyphs but emitGlyphQuads returned no quads (font family "${options.font.family}", size ${options.font.sizePx}px)`,
+          );
+        }
+        return { runs: [] };
+      }
       const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
       const originX = rect ? finiteOr(rect.x, 0) : 0;
       const originY = rect ? finiteOr(rect.y, 0) : 0;
@@ -553,7 +804,8 @@ export function createAirRuntime(deps) {
         : (typeof result.text === 'string' ? result.text : (typeof node.textContent === 'string' ? node.textContent : ''));
       return { runs: [{ text, rect: [originX, originY, width > 0 ? width : 1, height > 0 ? height : 1], glyphs: quads }] };
     }
-    // No emitGlyphQuads/atlas: buildRenderPlan converts `{ lines }` into positioned runs at the layout box origin.
+    // No emitGlyphQuads/valid atlas: buildRenderPlan converts `{ lines }` into positioned runs only when
+    // glyphs carry explicit atlas UVs + texture page; otherwise it fails closed with AIR_RUNTIME_GLYPHS_UNAVAILABLE.
     return result;
   }
 
@@ -1015,7 +1267,9 @@ export function createAirRuntime(deps) {
       } catch (_publishError) {
         // A failing diagnostics publisher must not break the frame guard.
       }
-      return { rendered: false, error: message, phase };
+      const failure = { rendered: false, error: message, phase };
+      if (error && typeof error.code === 'string' && error.code.length > 0) failure.code = error.code;
+      return failure;
     }
   }
 
