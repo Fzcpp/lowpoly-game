@@ -43,8 +43,47 @@
 //
 // Readiness and resize atomicity:
 // - getTextureHandle() returns a live WebGLTexture only when the resolved entry is ready.
-// - draw() requires a ready entry (or explicit opts.handle) and throws TEXTURE_NOT_READY otherwise;
-//   exceptions from drawFn / drawTextureQuad / compositeLayer are wrapped in DRAW_FAILED.
+// - draw() requires a ready entry (or explicit opts.handle, or a resolvable backing auto-uploaded
+//   for the built-in GL path) and throws TEXTURE_NOT_READY otherwise; exceptions from
+//   drawFn / drawTextureQuad / compositeLayer are wrapped in DRAW_FAILED.
+//
+// Built-in WebGL2 textured quad draw (no host GL code required):
+// - Entry points (all equivalent, pure JS over injected WebGL2 context only):
+//     presenter.draw(presentCtx)         // e.g. options.present = (ctx) => ctx.presenter.draw(ctx)
+//     presenter.draw() / presenter.draw({ gl, viewport })   // { builtIn: true } also forces this path
+//     presenter.drawBuiltIn(opts) / presenter.drawQuad(opts) / presenter.present(presentCtx)
+//     drawGameTexture(handle, info, opts) => opts.drawBuiltIn({ viewport, rect, uvRect, opacity })
+// - Dispatch order in draw(opts): explicit opts.builtIn === true first; then opts.drawFn; then
+//   opts.renderer.drawTextureQuad / compositeLayer; then built-in when opts carries a present-context
+//   shape (own `presenter` property, own `gl` property, or own `viewport` property). A bare
+//   presenter.draw({}) with none of those still throws DRAW_TARGET_UNSUPPORTED as before.
+// - `presentCtx` shape accepted from air-web-boot `options.present(ctx)`: `{ presenter, gl, renderer,
+//   backend, viewport: { width, height, dpr }, frameIndex, ... }`. Note `presentCtx.handle` is the
+//   assembly handle, never used as a texture; built-in draw binds getTextureInfo().handle (override
+//   with opts.textureHandle). On a boot present hook use `options.present: (ctx) => ctx.presenter.draw(ctx)`.
+// - Backing upload: draw uploads only when the texture is not ready (or opts.upload === true) AND a
+//   backing source is supplied (opts.canvasEl / opts.element / opts.mainCanvas / opts.source /
+//   opts.backing / host-canvas opts.canvas, or opts.backend). It calls the same runUpload path, so
+//   dirty-version/frameId/markDirty semantics are unchanged; already-ready textures draw without
+//   re-uploading unless opts.upload === true.
+// - Program & geometry: lazily compiled once per presenter (reused across draws, deleted on dispose()):
+//   a GLSL ES 3.00 program (aPosition loc 0, aUv loc 1) + 4-vertex TRIANGLE_STRIP quad in a VAO (when
+//   createVertexArray/bindVertexArray exist) and ARRAY_BUFFER. Vertex UVs are bottom-left origin
+//   (v=1 at clip y=+1 top); default uUvRect is getUvTransform().uvRect ([0,1,1,0] for flipY:false,
+//   [0,0,1,1] for flipY:true), mapping screen top to canvas top. For format 'r8', uAlphaFromRed=1
+//   expands R to coverage alpha. Pass opts.uvRect ([u0,v0,u1,v1]) to override.
+// - Viewport & alpha: opts.viewport array [x,y,w,h] is raw GL pixels; object {x,y,width,height,dpr?}
+//   uses round(width*dpr) x round(height*dpr) (dpr defaults to 1). Fallback when viewport is absent:
+//   opts.rect [x,y,w,h] in top-left coordinates (converted to GL bottom-left viewport within surface),
+//   then current GL viewport / drawingBufferWidth/Height. Output is premultiplied alpha blended with
+//   blendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA) (or blendFunc); opts.blend:false
+//   disables blending for the draw; opts.opacity (default 1) scales output alpha.
+// - GL state isolation: program, VAO, ARRAY_BUFFER, ACTIVE_TEXTURE, TEXTURE_2D binding on the draw unit,
+//   VIEWPORT, BLEND/DEPTH_TEST/CULL_FACE/SCISSOR_TEST enabled state, blend func/equation and SCISSOR_BOX
+//   are snapshotted via getParameter/isEnabled when available and restored in finally (success or throw).
+// - Errors: missing gl / missing required WebGL2 quad methods throw GL_REQUIRED; shader compile, link,
+//   upload or drawArray failures throw DRAW_FAILED (target: 'builtInQuadProgram' or 'builtInQuad') with
+//   cause preserved; not-ready texture throws TEXTURE_NOT_READY; disposed presenter throws DISPOSED.
 // - Zero-size uploads release any previously allocated GPU texture and mark the entry not ready.
 // - Resize allocates and uploads a NEW texture before releasing the old one: if texStorage2D or
 //   texSubImage2D fails, the previous texture, handle, dimensions and ready state stay intact.
@@ -72,7 +111,82 @@ const FALLBACK_GL = Object.freeze({
   UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
   UNPACK_SKIP_PIXELS: 0x0cf4,
   UNPACK_SKIP_ROWS: 0x0cf6,
+  VERTEX_SHADER: 0x8b31,
+  FRAGMENT_SHADER: 0x8b30,
+  COMPILE_STATUS: 0x8b81,
+  LINK_STATUS: 0x8b82,
+  ARRAY_BUFFER: 0x8892,
+  STATIC_DRAW: 0x88e4,
+  FLOAT: 0x1406,
+  TRIANGLE_STRIP: 0x0005,
+  CURRENT_PROGRAM: 0x8b8d,
+  VERTEX_ARRAY_BINDING: 0x85b5,
+  ARRAY_BUFFER_BINDING: 0x8894,
+  VIEWPORT: 0x0ba2,
+  BLEND: 0x0be2,
+  DEPTH_TEST: 0x0b71,
+  CULL_FACE: 0x0b44,
+  SCISSOR_TEST: 0x0c11,
+  ONE: 0x0001,
+  SRC_ALPHA: 0x0302,
+  ONE_MINUS_SRC_ALPHA: 0x0303,
+  FUNC_ADD: 0x8006,
+  BLEND_SRC_RGB: 0x80c9,
+  BLEND_DST_RGB: 0x80c8,
+  BLEND_SRC_ALPHA: 0x80cb,
+  BLEND_DST_ALPHA: 0x80ca,
+  BLEND_EQUATION_RGB: 0x8009,
+  BLEND_EQUATION_ALPHA: 0x883d,
+  SCISSOR_BOX: 0x0c10,
 });
+
+export const PRESENTER_QUAD_VERTEX_SHADER = [
+  '#version 300 es',
+  'precision highp float;',
+  'layout(location = 0) in vec2 aPosition;',
+  'layout(location = 1) in vec2 aUv;',
+  'out vec2 vUv;',
+  'void main() {',
+  '  vUv = aUv;',
+  '  gl_Position = vec4(aPosition, 0.0, 1.0);',
+  '}',
+].join('\n');
+
+export const PRESENTER_QUAD_FRAGMENT_SHADER = [
+  '#version 300 es',
+  'precision highp float;',
+  'in vec2 vUv;',
+  'uniform sampler2D uTexture;',
+  'uniform vec4 uUvRect;',
+  'uniform float uOpacity;',
+  'uniform float uAlphaFromRed;',
+  'uniform float uPremultiply;',
+  'out vec4 outColor;',
+  'void main() {',
+  '  vec2 uv = uUvRect.xy + vUv * (uUvRect.zw - uUvRect.xy);',
+  '  vec4 texel = texture(uTexture, uv);',
+  '  if (uAlphaFromRed > 0.5) {',
+  '    texel = vec4(1.0, 1.0, 1.0, texel.r);',
+  '  }',
+  '  float alpha = clamp(texel.a * uOpacity, 0.0, 1.0);',
+  '  vec3 premulRgb = mix(texel.rgb, texel.rgb * texel.a, uPremultiply);',
+  '  outColor = vec4(premulRgb * uOpacity, alpha);',
+  '}',
+].join('\n');
+
+const QUAD_VERTEX_FLOATS = 4;
+const QUAD_VERTICES = new Float32Array([
+  -1, -1, 0, 0,
+  1, -1, 1, 0,
+  -1, 1, 0, 1,
+  1, 1, 1, 1,
+]);
+
+const QUAD_REQUIRED_METHODS = Object.freeze([
+  'useProgram', 'createShader', 'shaderSource', 'compileShader', 'createProgram', 'linkProgram',
+  'getUniformLocation', 'drawArrays', 'createBuffer', 'bindBuffer', 'bufferData',
+  'vertexAttribPointer', 'enableVertexAttribArray', 'activeTexture', 'bindTexture', 'viewport',
+]);
 
 export const PRESENTER_ORIENTATION = Object.freeze({
   unpackFlipY: false,
@@ -133,8 +247,8 @@ export function createCanvasTexturePresenter(options = {}) {
     }
   }
 
-  function enumOf(name) {
-    return gl[name] !== undefined && gl[name] !== null ? gl[name] : FALLBACK_GL[name];
+  function enumOf(name, targetGl = gl) {
+    return targetGl[name] !== undefined && targetGl[name] !== null ? targetGl[name] : FALLBACK_GL[name];
   }
 
   const TEXTURE_2D = enumOf('TEXTURE_2D');
@@ -195,6 +309,9 @@ export function createCanvasTexturePresenter(options = {}) {
   let storageAllocations = 0;
   let resizeReallocations = 0;
   let bytesUploaded = 0;
+  let builtInDrawCalls = 0;
+  let builtInProgramCreations = 0;
+  const builtInPrograms = new Map();
   let lastError = null;
   const errors = [];
 
@@ -1178,9 +1295,479 @@ export function createCanvasTexturePresenter(options = {}) {
     return writeInstance(target, 0, fields);
   }
 
-  function draw(optionsOrTarget = {}) {
+  function resolveBuiltInTargetGl(opts) {
+    if (hasOwn(opts, 'gl') && opts.gl !== undefined) return opts.gl;
+    return gl;
+  }
+
+  function validateBuiltInGl(targetGl) {
+    if (!isObjectLike(targetGl)) {
+      throw createCanvasHostError(TypeError, CODES.GL_REQUIRED, 'createCanvasTexturePresenter.draw: WebGL2 context is required for built-in quad draw (pass options.gl or opts.gl)', { field: 'gl' });
+    }
+    const missing = [];
+    for (const method of QUAD_REQUIRED_METHODS) {
+      if (typeof targetGl[method] !== 'function') missing.push(method);
+    }
+    if (typeof targetGl.blendFunc !== 'function' && typeof targetGl.blendFuncSeparate !== 'function') {
+      missing.push('blendFuncSeparate');
+    }
+    if (missing.length > 0) {
+      throw createCanvasHostError(
+        TypeError,
+        CODES.GL_REQUIRED,
+        `createCanvasTexturePresenter.draw: WebGL2 context missing built-in quad method(s): ${missing.join(', ')}`,
+        { missing },
+      );
+    }
+  }
+
+  function compileBuiltInShader(targetGl, type, source, label) {
+    const shader = targetGl.createShader(type);
+    if (!shader) {
+      throw new Error(`built-in ${label} shader creation returned null`);
+    }
+    try {
+      targetGl.shaderSource(shader, source);
+      targetGl.compileShader(shader);
+      if (typeof targetGl.getShaderParameter === 'function') {
+        const status = targetGl.getShaderParameter(shader, enumOf('COMPILE_STATUS', targetGl) || targetGl.COMPILE_STATUS || FALLBACK_GL.COMPILE_STATUS);
+        if (status === false) {
+          const log = typeof targetGl.getShaderInfoLog === 'function' ? targetGl.getShaderInfoLog(shader) : '';
+          throw new Error(`built-in ${label} shader compile failed: ${String(log || 'unknown error')}`);
+        }
+      }
+      return shader;
+    } catch (err) {
+      if (typeof targetGl.deleteShader === 'function') {
+        try { targetGl.deleteShader(shader); } catch { /* best effort */ }
+      }
+      throw err;
+    }
+  }
+
+  function destroyBuiltInProgramResources(res) {
+    const targetGl = res.gl;
+    try {
+      if (res.vao && typeof targetGl.deleteVertexArray === 'function') targetGl.deleteVertexArray(res.vao);
+    } catch { /* best effort */ }
+    try {
+      if (res.buffer && typeof targetGl.deleteBuffer === 'function') targetGl.deleteBuffer(res.buffer);
+    } catch { /* best effort */ }
+    try {
+      if (res.program && typeof targetGl.deleteProgram === 'function') targetGl.deleteProgram(res.program);
+    } catch { /* best effort */ }
+    res.vao = null;
+    res.buffer = null;
+    res.program = null;
+  }
+
+  function ensureBuiltInProgramResources(targetGl) {
+    const cached = builtInPrograms.get(targetGl);
+    if (cached) return cached;
+
+    const e = (name) => {
+      const v = targetGl[name];
+      return v !== undefined && v !== null ? v : FALLBACK_GL[name];
+    };
+    let program = null;
+    let buffer = null;
+    let vao = null;
+    let vs = null;
+    let fs = null;
+    try {
+      vs = compileBuiltInShader(targetGl, e('VERTEX_SHADER'), PRESENTER_QUAD_VERTEX_SHADER, 'vertex');
+      fs = compileBuiltInShader(targetGl, e('FRAGMENT_SHADER'), PRESENTER_QUAD_FRAGMENT_SHADER, 'fragment');
+      program = targetGl.createProgram();
+      if (!program) throw new Error('built-in quad createProgram returned null');
+      if (typeof targetGl.attachShader === 'function') {
+        targetGl.attachShader(program, vs);
+        targetGl.attachShader(program, fs);
+      }
+      if (typeof targetGl.bindAttribLocation === 'function') {
+        targetGl.bindAttribLocation(program, 0, 'aPosition');
+        targetGl.bindAttribLocation(program, 1, 'aUv');
+      }
+      targetGl.linkProgram(program);
+      if (typeof targetGl.getProgramParameter === 'function' && targetGl.getProgramParameter(program, e('LINK_STATUS')) === false) {
+        const log = typeof targetGl.getProgramInfoLog === 'function' ? targetGl.getProgramInfoLog(program) : '';
+        throw new Error(`built-in quad program link failed: ${String(log || 'unknown error')}`);
+      }
+      if (typeof targetGl.detachShader === 'function') {
+        try {
+          targetGl.detachShader(program, vs);
+          targetGl.detachShader(program, fs);
+        } catch { /* best effort */ }
+      }
+      if (typeof targetGl.deleteShader === 'function') {
+        targetGl.deleteShader(vs);
+        targetGl.deleteShader(fs);
+        vs = null;
+        fs = null;
+      }
+
+      if (typeof targetGl.createVertexArray === 'function' && typeof targetGl.bindVertexArray === 'function') {
+        vao = targetGl.createVertexArray();
+        if (!vao) throw new Error('built-in quad createVertexArray returned null');
+      }
+      if (typeof targetGl.bindVertexArray === 'function') targetGl.bindVertexArray(vao);
+      buffer = targetGl.createBuffer();
+      if (!buffer) throw new Error('built-in quad createBuffer returned null');
+      targetGl.bindBuffer(e('ARRAY_BUFFER'), buffer);
+      targetGl.bufferData(e('ARRAY_BUFFER'), QUAD_VERTICES, e('STATIC_DRAW'));
+      const stride = QUAD_VERTEX_FLOATS * 4;
+      targetGl.enableVertexAttribArray(0);
+      targetGl.vertexAttribPointer(0, 2, e('FLOAT'), false, stride, 0);
+      targetGl.enableVertexAttribArray(1);
+      targetGl.vertexAttribPointer(1, 2, e('FLOAT'), false, stride, 2 * 4);
+
+      const res = {
+        gl: targetGl,
+        program,
+        buffer,
+        vao,
+        uTexture: typeof targetGl.getUniformLocation === 'function' ? targetGl.getUniformLocation(program, 'uTexture') : null,
+        uUvRect: typeof targetGl.getUniformLocation === 'function' ? targetGl.getUniformLocation(program, 'uUvRect') : null,
+        uOpacity: typeof targetGl.getUniformLocation === 'function' ? targetGl.getUniformLocation(program, 'uOpacity') : null,
+        uAlphaFromRed: typeof targetGl.getUniformLocation === 'function' ? targetGl.getUniformLocation(program, 'uAlphaFromRed') : null,
+        uPremultiply: typeof targetGl.getUniformLocation === 'function' ? targetGl.getUniformLocation(program, 'uPremultiply') : null,
+      };
+      builtInPrograms.set(targetGl, res);
+      builtInProgramCreations += 1;
+      return res;
+    } catch (err) {
+      if (vs && typeof targetGl.deleteShader === 'function') {
+        try { targetGl.deleteShader(vs); } catch { /* best effort */ }
+      }
+      if (fs && typeof targetGl.deleteShader === 'function') {
+        try { targetGl.deleteShader(fs); } catch { /* best effort */ }
+      }
+      destroyBuiltInProgramResources({ gl: targetGl, program, buffer, vao });
+      throw err;
+    }
+  }
+
+  function safeParam(targetGl, pname) {
+    if (pname === undefined || pname === null || typeof targetGl.getParameter !== 'function') return undefined;
+    try {
+      const v = targetGl.getParameter(pname);
+      return v === undefined ? undefined : v;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function safeCapEnabled(targetGl, cap) {
+    if (cap === undefined || cap === null) return undefined;
+    try {
+      if (typeof targetGl.isEnabled === 'function') return Boolean(targetGl.isEnabled(cap));
+      const v = safeParam(targetGl, cap);
+      return typeof v === 'boolean' ? v : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function captureBuiltInDrawState(targetGl, drawUnitEnum) {
+    const e = (name) => enumOf(name, targetGl);
+    const activeParam = safeParam(targetGl, e('ACTIVE_TEXTURE'));
+    const prevActive = typeof activeParam === 'number' && activeParam >= e('TEXTURE0') ? activeParam : drawUnitEnum;
+    const state = {
+      activeTexture: prevActive,
+      drawUnitEnum,
+      drawUnitBound: undefined,
+      currentProgram: safeParam(targetGl, e('CURRENT_PROGRAM')),
+      vao: safeParam(targetGl, e('VERTEX_ARRAY_BINDING')),
+      arrayBuffer: safeParam(targetGl, e('ARRAY_BUFFER_BINDING')),
+      viewport: safeParam(targetGl, e('VIEWPORT')),
+      scissorBox: safeParam(targetGl, e('SCISSOR_BOX')),
+      blend: safeCapEnabled(targetGl, e('BLEND')),
+      depthTest: safeCapEnabled(targetGl, e('DEPTH_TEST')),
+      cullFace: safeCapEnabled(targetGl, e('CULL_FACE')),
+      scissorTest: safeCapEnabled(targetGl, e('SCISSOR_TEST')),
+      blendSrcRgb: safeParam(targetGl, e('BLEND_SRC_RGB')),
+      blendDstRgb: safeParam(targetGl, e('BLEND_DST_RGB')),
+      blendSrcAlpha: safeParam(targetGl, e('BLEND_SRC_ALPHA')),
+      blendDstAlpha: safeParam(targetGl, e('BLEND_DST_ALPHA')),
+      blendEqRgb: safeParam(targetGl, e('BLEND_EQUATION_RGB')),
+      blendEqAlpha: safeParam(targetGl, e('BLEND_EQUATION_ALPHA')),
+    };
+    if (typeof targetGl.getParameter === 'function') {
+      try {
+        targetGl.activeTexture(drawUnitEnum);
+        state.drawUnitBound = targetGl.getParameter(e('TEXTURE_BINDING_2D'));
+      } catch {
+        state.drawUnitBound = undefined;
+      }
+    }
+    return state;
+  }
+
+  function restoreBuiltInDrawState(targetGl, state) {
+    if (!state) return;
+    const e = (name) => enumOf(name, targetGl);
+    try {
+      targetGl.useProgram(state.currentProgram !== undefined ? state.currentProgram : null);
+    } catch { /* best effort restore */ }
+    try {
+      if (state.vao !== undefined && typeof targetGl.bindVertexArray === 'function') {
+        targetGl.bindVertexArray(state.vao || null);
+      }
+    } catch { /* best effort restore */ }
+    try {
+      if (state.arrayBuffer !== undefined) {
+        targetGl.bindBuffer(e('ARRAY_BUFFER'), state.arrayBuffer || null);
+      }
+    } catch { /* best effort restore */ }
+    try {
+      targetGl.activeTexture(state.drawUnitEnum);
+      if (state.drawUnitBound !== undefined) {
+        targetGl.bindTexture(e('TEXTURE_2D'), state.drawUnitBound || null);
+      }
+      targetGl.activeTexture(state.activeTexture);
+    } catch { /* best effort restore */ }
+    try {
+      const vp = state.viewport;
+      if (vp && typeof vp.length === 'number' && vp.length >= 4) {
+        targetGl.viewport(Number(vp[0]), Number(vp[1]), Number(vp[2]), Number(vp[3]));
+      }
+    } catch { /* best effort restore */ }
+    const restoreCap = (capName, enabled) => {
+      if (enabled === undefined) return;
+      const cap = e(capName);
+      try {
+        if (enabled) targetGl.enable(cap);
+        else targetGl.disable(cap);
+      } catch { /* best effort restore */ }
+    };
+    restoreCap('BLEND', state.blend);
+    restoreCap('DEPTH_TEST', state.depthTest);
+    restoreCap('CULL_FACE', state.cullFace);
+    restoreCap('SCISSOR_TEST', state.scissorTest);
+    try {
+      const vals = [state.blendSrcRgb, state.blendDstRgb, state.blendSrcAlpha, state.blendDstAlpha];
+      if (vals.every((v) => typeof v === 'number')) {
+        if (typeof targetGl.blendFuncSeparate === 'function') targetGl.blendFuncSeparate(vals[0], vals[1], vals[2], vals[3]);
+        else if (typeof targetGl.blendFunc === 'function') targetGl.blendFunc(vals[0], vals[1]);
+      }
+    } catch { /* best effort restore */ }
+    try {
+      if (typeof state.blendEqRgb === 'number' || typeof state.blendEqAlpha === 'number') {
+        const rgb = typeof state.blendEqRgb === 'number' ? state.blendEqRgb : e('FUNC_ADD');
+        const alpha = typeof state.blendEqAlpha === 'number' ? state.blendEqAlpha : rgb;
+        if (typeof targetGl.blendEquationSeparate === 'function') targetGl.blendEquationSeparate(rgb, alpha);
+        else if (typeof targetGl.blendEquation === 'function') targetGl.blendEquation(rgb);
+      }
+    } catch { /* best effort restore */ }
+    try {
+      const sb = state.scissorBox;
+      if (sb && typeof sb.length === 'number' && sb.length >= 4 && typeof targetGl.scissor === 'function') {
+        targetGl.scissor(Number(sb[0]), Number(sb[1]), Number(sb[2]), Number(sb[3]));
+      }
+    } catch { /* best effort restore */ }
+  }
+
+  function resolveBuiltInViewport(opts, targetGl, info) {
+    const vp = opts.viewport;
+    if (Array.isArray(vp) || ArrayBuffer.isView(vp)) {
+      if (vp.length >= 4) {
+        return [Number(vp[0]) || 0, Number(vp[1]) || 0, Math.max(0, Number(vp[2]) || 0), Math.max(0, Number(vp[3]) || 0)];
+      }
+    } else if (isObjectLike(vp) && Number.isFinite(Number(vp.width)) && Number.isFinite(Number(vp.height))) {
+      const dpr = Number.isFinite(Number(vp.dpr)) && Number(vp.dpr) > 0 ? Number(vp.dpr) : 1;
+      const x = Number.isFinite(Number(vp.x)) ? Number(vp.x) : 0;
+      const y = Number.isFinite(Number(vp.y)) ? Number(vp.y) : 0;
+      return [Math.round(x * dpr), Math.round(y * dpr), Math.max(0, Math.round(Number(vp.width) * dpr)), Math.max(0, Math.round(Number(vp.height) * dpr))];
+    }
+    const curVp = safeParam(targetGl, enumOf('VIEWPORT', targetGl));
+    if (opts.rect && (Array.isArray(opts.rect) || ArrayBuffer.isView(opts.rect)) && opts.rect.length >= 4) {
+      const curH = curVp && curVp.length >= 4 && Number(curVp[3]) > 0 ? Number(curVp[3]) : (Number(targetGl.drawingBufferHeight) || 0);
+      const dpr = vp && typeof vp === 'object' && Number.isFinite(Number(vp.dpr)) && Number(vp.dpr) > 0 ? Number(vp.dpr) : 1;
+      const rx = Number(opts.rect[0]) || 0;
+      const ry = Number(opts.rect[1]) || 0;
+      const rw = Math.max(0, Number(opts.rect[2]) || 0);
+      const rh = Math.max(0, Number(opts.rect[3]) || 0);
+      const surfaceH = Number(opts.surfaceHeight) > 0 ? Number(opts.surfaceHeight) : curH;
+      return [Math.round(rx * dpr), Math.round(surfaceH - (ry + rh) * dpr), Math.round(rw * dpr), Math.round(rh * dpr)];
+    }
+    if (curVp && typeof curVp.length === 'number' && curVp.length >= 4 && Number(curVp[2]) > 0 && Number(curVp[3]) > 0) {
+      return [Number(curVp[0]) || 0, Number(curVp[1]) || 0, Number(curVp[2]), Number(curVp[3])];
+    }
+    const bw = Number(targetGl.drawingBufferWidth) || Number(info && info.width) || 0;
+    const bh = Number(targetGl.drawingBufferHeight) || Number(info && info.height) || 0;
+    return [0, 0, Math.max(0, Math.floor(bw)), Math.max(0, Math.floor(bh))];
+  }
+
+  function resolveBuiltInUvRect(opts) {
+    const uv = opts.uvRect;
+    if ((Array.isArray(uv) || ArrayBuffer.isView(uv)) && uv.length >= 4) {
+      return [Number(uv[0]) || 0, Number(uv[1]) || 0, Number(uv[2]) || 0, Number(uv[3]) || 0];
+    }
+    return flipY ? [0, 0, 1, 1] : [0, 1, 1, 0];
+  }
+
+  function resolveBuiltInBackingForUpload(opts) {
+    const element = opts.canvasEl || opts.element || opts.elementOrCanvas || opts.mainCanvas || opts.canvasElement || null;
+    const explicitCanvas = opts.source || opts.hostCanvas || opts.backing
+      || (looksLikeHostCanvas(opts.canvas) ? opts.canvas : null);
+    if (!element && !explicitCanvas && !isBackendLike(opts.backend)) return null;
+    const uploadOpts = {};
+    if (opts.backend !== undefined) uploadOpts.backend = opts.backend;
+    for (const key of ['frameId', 'version', 'dirty', 'key']) {
+      if (hasOwn(opts, key)) uploadOpts[key] = opts[key];
+    }
+    if (element) return { target: element, opts: uploadOpts };
+    if (explicitCanvas) return { target: explicitCanvas, opts: uploadOpts };
+    return { target: opts.backend, opts: uploadOpts };
+  }
+
+  function runBuiltInDraw(optionsOrCtx = {}) {
     assertNotDisposed('draw');
+    const opts = isObjectLike(optionsOrCtx) ? optionsOrCtx : {};
+    const targetGl = resolveBuiltInTargetGl(opts);
+    try {
+      validateBuiltInGl(targetGl);
+    } catch (err) {
+      recordError(err);
+      throw err;
+    }
+
+    const explicitTexture = opts.textureHandle || opts.glTexture || (opts.builtIn === true ? opts.handle : null) || null;
+    if (!explicitTexture && opts.upload !== false) {
+      const backing = resolveBuiltInBackingForUpload(opts);
+      if (backing) {
+        runUpload(backing.target, backing.opts, false);
+      }
+    }
+
+    const info = getTextureInfo();
+    const handle = explicitTexture || (info.ready ? info.handle : null);
+    if (!handle) {
+      const err = createCanvasHostError(
+        Error,
+        CODES.TEXTURE_NOT_READY,
+        'createCanvasTexturePresenter.draw: texture is not ready; call upload() with a non-empty backing first (or pass canvasEl/source/backend to built-in draw to auto-upload)',
+        { ready: false },
+      );
+      recordError(err);
+      throw err;
+    }
+
+    const drawUnit = opts.unit !== undefined ? opts.unit : defaultUnit;
+    if (!Number.isInteger(drawUnit) || drawUnit < 0) {
+      const err = createCanvasHostError(RangeError, CODES.INVALID_OPTIONS, `createCanvasTexturePresenter.draw: unit must be a non-negative integer, got ${String(opts.unit)}`);
+      recordError(err);
+      throw err;
+    }
+
+    const unitEnum = enumOf('TEXTURE0', targetGl) + drawUnit;
+    const snapshot = captureBuiltInDrawState(targetGl, unitEnum);
+    let stage = 'builtInQuadProgram';
+    try {
+      const res = ensureBuiltInProgramResources(targetGl);
+      stage = 'builtInQuad';
+      targetGl.useProgram(res.program);
+      if (typeof targetGl.bindVertexArray === 'function') targetGl.bindVertexArray(res.vao);
+      targetGl.bindBuffer(enumOf('ARRAY_BUFFER', targetGl), res.buffer);
+
+      targetGl.activeTexture(unitEnum);
+      targetGl.bindTexture(enumOf('TEXTURE_2D', targetGl), handle);
+      const u = (loc) => loc !== null && loc !== undefined;
+      if (u(res.uTexture) && typeof targetGl.uniform1i === 'function') targetGl.uniform1i(res.uTexture, drawUnit);
+
+      const uvRect = resolveBuiltInUvRect(opts);
+      if (u(res.uUvRect) && typeof targetGl.uniform4f === 'function') {
+        targetGl.uniform4f(res.uUvRect, uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
+      }
+      const opacity = typeof opts.opacity === 'number' && Number.isFinite(opts.opacity) ? opts.opacity : 1;
+      if (u(res.uOpacity) && typeof targetGl.uniform1f === 'function') targetGl.uniform1f(res.uOpacity, opacity);
+      if (u(res.uAlphaFromRed) && typeof targetGl.uniform1f === 'function') {
+        targetGl.uniform1f(res.uAlphaFromRed, formatName === 'r8' ? 1 : 0);
+      }
+      if (u(res.uPremultiply) && typeof targetGl.uniform1f === 'function') {
+        targetGl.uniform1f(res.uPremultiply, premultiplyAlpha || formatName === 'r8' ? 0 : 1);
+      }
+
+      const vp = resolveBuiltInViewport(opts, targetGl, info);
+      targetGl.viewport(vp[0], vp[1], vp[2], vp[3]);
+
+      const e = (name) => enumOf(name, targetGl);
+      if (opts.blend !== false) {
+        targetGl.enable(e('BLEND'));
+        if (typeof targetGl.blendFuncSeparate === 'function') {
+          targetGl.blendFuncSeparate(e('ONE'), e('ONE_MINUS_SRC_ALPHA'), e('ONE'), e('ONE_MINUS_SRC_ALPHA'));
+        } else {
+          targetGl.blendFunc(e('ONE'), e('ONE_MINUS_SRC_ALPHA'));
+        }
+        if (typeof targetGl.blendEquation === 'function') targetGl.blendEquation(e('FUNC_ADD'));
+      } else {
+        targetGl.disable(e('BLEND'));
+      }
+      for (const cap of ['DEPTH_TEST', 'CULL_FACE', 'SCISSOR_TEST']) {
+        try { targetGl.disable(e(cap)); } catch { /* optional capability */ }
+      }
+
+      targetGl.drawArrays(e('TRIANGLE_STRIP'), 0, QUAD_VERTICES.length / QUAD_VERTEX_FLOATS);
+      builtInDrawCalls += 1;
+      return {
+        ok: true,
+        mode: 'builtInQuad',
+        via: 'builtInQuad',
+        handle,
+        texture: handle,
+        width: info.width,
+        height: info.height,
+        viewport: vp,
+        uvRect,
+        opacity,
+        flipY,
+        blend: opts.blend !== false,
+        unit: drawUnit,
+      };
+    } catch (err) {
+      if (err && err.name === 'AirCanvasHostError' && typeof err.code === 'string') {
+        recordError(err);
+        throw err;
+      }
+      const wrapped = createCanvasHostError(
+        Error,
+        CODES.DRAW_FAILED,
+        `createCanvasTexturePresenter.draw: built-in WebGL2 quad draw failed (${stage}): ${err && err.message ? err.message : String(err)}`,
+        { target: stage },
+        err,
+      );
+      recordError(wrapped);
+      throw wrapped;
+    } finally {
+      try {
+        restoreBuiltInDrawState(targetGl, snapshot);
+      } catch (restoreErr) {
+        recordError(restoreErr);
+      }
+      if (externalTextureManager) invalidateManagerBindCache(externalTextureManager);
+    }
+  }
+
+  function looksLikePresentContext(opts) {
+    return hasOwn(opts, 'presenter') || hasOwn(opts, 'gl') || hasOwn(opts, 'viewport') || hasOwn(opts, 'builtIn')
+      || hasOwn(opts, 'canvasEl') || hasOwn(opts, 'source') || hasOwn(opts, 'textureHandle');
+  }
+
+  function draw(optionsOrTarget) {
+    assertNotDisposed('draw');
+    if (optionsOrTarget === undefined) {
+      return runBuiltInDraw({});
+    }
     const opts = isObjectLike(optionsOrTarget) ? optionsOrTarget : {};
+    if (opts.builtIn === true) {
+      return runBuiltInDraw(opts);
+    }
+
+    const hasExplicitDrawTarget = typeof opts.drawFn === 'function'
+      || Boolean(opts.renderer && (typeof opts.renderer.drawTextureQuad === 'function' || typeof opts.renderer.compositeLayer === 'function'));
+    if (!hasExplicitDrawTarget && looksLikePresentContext(opts)) {
+      return runBuiltInDraw(opts);
+    }
+
     const info = getTextureInfo();
     const handle = opts.handle || (info.ready ? info.handle : null);
     if (!handle) {
@@ -1196,7 +1783,14 @@ export function createCanvasTexturePresenter(options = {}) {
 
     try {
       if (typeof opts.drawFn === 'function') {
-        return opts.drawFn(handle, info, opts);
+        const drawOpts = {
+          ...opts,
+          drawBuiltIn: (overrides) => runBuiltInDraw({
+            ...(overrides && typeof overrides === 'object' ? overrides : {}),
+            rect: overrides && overrides.rect !== undefined ? overrides.rect : opts.rect,
+          }),
+        };
+        return opts.drawFn(handle, info, drawOpts);
       }
       if (opts.renderer && typeof opts.renderer.drawTextureQuad === 'function') {
         return opts.renderer.drawTextureQuad(handle, opts.rect || null, opts);
@@ -1234,10 +1828,14 @@ export function createCanvasTexturePresenter(options = {}) {
       throw wrapped;
     }
 
+    if (looksLikePresentContext(opts)) {
+      return runBuiltInDraw(opts);
+    }
+
     throw createCanvasHostError(
       Error,
       CODES.DRAW_TARGET_UNSUPPORTED,
-      'createCanvasTexturePresenter.draw: no draw target available; pass { drawFn }, { renderer } (drawTextureQuad/compositeLayer), or use buildQuadInstance() with your renderer',
+      'createCanvasTexturePresenter.draw: no draw target available; pass { drawFn }, { renderer } (drawTextureQuad/compositeLayer), or a present context ({ gl, viewport }) for the built-in WebGL2 quad draw',
       {},
     );
   }
@@ -1256,6 +1854,9 @@ export function createCanvasTexturePresenter(options = {}) {
       storageAllocations,
       resizeReallocations,
       bytesUploaded,
+      builtInDrawCalls,
+      builtInProgramCreations,
+      builtInProgramsActive: builtInPrograms.size,
       format: formatName,
       flipY,
       premultiplyAlpha,
@@ -1314,6 +1915,10 @@ export function createCanvasTexturePresenter(options = {}) {
     }
     entries.clear();
     primaryEntry = null;
+    for (const res of builtInPrograms.values()) {
+      destroyBuiltInProgramResources(res);
+    }
+    builtInPrograms.clear();
     disposed = true;
     return true;
   }
@@ -1351,6 +1956,9 @@ export function createCanvasTexturePresenter(options = {}) {
     buildQuadInstance,
     getQuadInstance: buildQuadInstance,
     draw,
+    drawBuiltIn: draw,
+    drawQuad: draw,
+    present: draw,
     markDirty,
     getStats,
     getErrors: () => errors.slice(),
