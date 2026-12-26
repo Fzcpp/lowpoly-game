@@ -129,6 +129,13 @@
     return new URL(url, location.href).href;
   }
 
+  // GitHub Pages 的 HTML 带 Cache-Control: max-age=600：iframe src 固定不变会读到本地旧 HTML。
+  // 每次打开/重载给入口加一次性参数强制拉新 HTML，内部静态资源仍靠内容哈希 ?v= 缓存。
+  function frameSrcUrl(url) {
+    const sep = url.indexOf('?') >= 0 ? '&' : '?';
+    return `${url}${sep}_=${Date.now()}`;
+  }
+
   function findGame(id) {
     return state.games.find((game) => game.id === id) || null;
   }
@@ -270,8 +277,9 @@
       }
       if (token !== state.loadToken || !state.current || state.current.id !== id) return;
 
-      state.expectingUrl = absoluteUrl(url);
-      frame.src = url;
+      const frameSrc = frameSrcUrl(url);
+      state.expectingUrl = absoluteUrl(frameSrc);
+      frame.src = frameSrc;
       state.loadTimer = window.setTimeout(() => {
         if (token !== state.loadToken) return;
         showError('加载超时。请检查网络，或在新标签页打开看看。');
