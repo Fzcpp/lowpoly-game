@@ -30,3 +30,131 @@ jobs:
 
       - name: Build all games and the hub
         run: node scripts/build-site.mjs
+
+      - name: Upload built site artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hub-site-dist
+          path: site/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 1
+
+  audit-visual-gate:
+    name: audit-visual-gate
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install playwright-core and pngjs (no browser download)
+        run: npm install --no-save --package-lock=false playwright-core pngjs
+
+      - name: Download built site artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hub-site-dist
+          path: site
+
+      - name: Verify gate prerequisites (fail closed)
+        run: |
+          set -euo pipefail
+          GATE_SCRIPT="audit/tools/visual-regression/main-screen-gate.mjs"
+          if [ ! -f "$GATE_SCRIPT" ]; then
+            echo "::error::audit 子模块缺少 main-screen-gate.mjs（$GATE_SCRIPT），拒绝跳过视觉门" >&2
+            exit 1
+          fi
+          if [ ! -f "site/index.html" ]; then
+            echo "::error::site 产物缺少 index.html，拒绝跳过视觉门" >&2
+            exit 1
+          fi
+          node <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const requiredGames = [
+            'boxhead', 'metro-dash', 'fruit-ninja', 'brick-breaker', 'crossy-road',
+            'clash-royale', 'flippy-knife', 'sheep-sheep', 'random-dice',
+          ];
+          const siteRoot = path.resolve('site');
+          const gamesJsonPath = path.join(siteRoot, 'games.json');
+          let data;
+          try {
+            data = JSON.parse(fs.readFileSync(gamesJsonPath, 'utf8'));
+          } catch (err) {
+            console.error(`::error::site/games.json 不可解析：${err.message}`);
+            process.exit(1);
+          }
+          const list = Array.isArray(data) ? data : (data && Array.isArray(data.games) ? data.games : null);
+          if (!Array.isArray(list)) {
+            console.error('::error::site/games.json 缺少 games 数组');
+            process.exit(1);
+          }
+          const byId = new Map(list.filter((g) => g && typeof g.id === 'string').map((g) => [g.id, g]));
+          const problems = [];
+          for (const id of requiredGames) {
+            const entry = byId.get(id);
+            if (!entry) {
+              problems.push(`${id}: 不在 site/games.json 中`);
+              continue;
+            }
+            const auditUrl = entry.auditUrl;
+            if (typeof auditUrl !== 'string' || auditUrl.trim() === '') {
+              problems.push(`${id}: auditUrl 为空（${JSON.stringify(auditUrl === undefined ? null : auditUrl)}）`);
+              continue;
+            }
+            const cleanRel = auditUrl.split(/[?#]/)[0].replace(/^\/+/, '');
+            const abs = path.resolve(siteRoot, cleanRel);
+            if (!abs.startsWith(siteRoot + path.sep)) {
+              problems.push(`${id}: auditUrl 越出 site 目录（${auditUrl}）`);
+              continue;
+            }
+            if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+              problems.push(`${id}: auditUrl 对应文件不存在（${abs}）`);
+            }
+          }
+          if (problems.length > 0) {
+            console.error('::error::Audit 适配产物不完整，拒绝跳过视觉门：\n' + problems.join('\n'));
+            process.exit(1);
+          }
+          console.log(`9 款目标游戏 auditUrl 校验通过（共 ${requiredGames.length} 款）`);
+          EOF
+          CHROME_BIN=""
+          for candidate in /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser; do
+            if [ -x "$candidate" ]; then
+              CHROME_BIN="$candidate"
+              break
+            fi
+          done
+          if [ -z "$CHROME_BIN" ]; then
+            echo "::error::未找到可执行 Chrome/Chromium（/usr/bin/google-chrome 等），拒绝跳过视觉门" >&2
+            exit 1
+          fi
+          echo "CHROME=$CHROME_BIN" >> "$GITHUB_ENV"
+          echo "使用 Chrome: $CHROME_BIN"
+
+      - name: Run Audit main-screen visual regression gate
+        run: |
+          node audit/tools/visual-regression/main-screen-gate.mjs \
+            --site-root site \
+            --ci \
+            --out out/visual-gate \
+            --playwright-from "$PWD/node_modules" \
+            --chrome "$CHROME"
+
+      - name: Upload visual gate report and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-visual-gate-report
+          path: out/visual-gate/
+          if-no-files-found: warn
+          retention-days: 7
