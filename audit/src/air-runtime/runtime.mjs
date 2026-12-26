@@ -5,15 +5,23 @@
  *   - `deps.styleResolver`: `{ styleOf(node) }` / `{ getStyle(node) }` / `{ resolveNode(node, opts) }`
  *     (or `deps.styleOf`) plus optional `resolveTree(root, ctx)` (full pass) and
  *     `resolveDirty(dirtyNodes, ctx)` (incremental pass). Returned `{ styles, sideTables }` results are
- *     adopted: `styles` feeds `styleOf` and `sideTables` is kept live across frames for `buildRenderPlan`;
+ *     adopted: `styles` feeds `styleOf` and `sideTables` is kept live across frames for `buildRenderPlan`.
+ *     Text nodes resolve through `resolveNode` (which returns the inherited computed style record) with a
+ *     nearest-ancestor element fallback, so layout and glyph painting agree on inherited font metrics;
  *   - `deps.layoutEngine`: `{ layoutTree(root, ctx) }` returning layout boxes or exposing `layoutOf(node)`
  *     (`deps.layoutOf` / `layoutEngine.layoutOf` / result `layoutOf` / result `nodes` or `boxes` Map or
  *     nodeId object). `layoutTree` receives `styleOf` + `getStyleRecord` (same lookup) and `measureText` +
  *     `measureTextRun` (adapting `{ text, style, record }` to `{ width, height, lines? }`);
  *   - `deps.fontEngine` (optional): `{ layoutTree?, layoutText? | textRunsOf? | glyphsOf?, measureText? }`;
  *     `deps.textRunsProvider`, `deps.textLayout`, `deps.measureText` are also accepted;
- *   - `deps.renderer` (optional): `{ beginFrame?(info), drawPlan?(plan, packed, ctx), endFrame?(info) }`;
+ *   - `deps.renderer` (optional): `{ beginFrame?(info), drawPlan?(drawInput, packed, ctx), endFrame?(info) }`.
+ *     The first `drawPlan` argument carries the logical plan fields plus the shader draw contract:
+ *     `instances` (packed Float32Array), `count` / `instanceCount`, `textures` (page -> texture bindings),
+ *     `gradTable` (gradient stop table) — matching the WebGL2 renderer `drawPlan({ instances, count })` shape.
+ *     `packed` and `{ viewport, timestamp }` remain available as 2nd/3rd arguments;
  *   - `deps.textureManager` (optional): `{ sync?(plan, ctx) | upload?(plan, ctx) }` -> `{ textureUploads?, uploadMs? }`;
+ *     `deps.textureBindings` / `deps.textures` (array, Map, function, or object page -> texture) provide the
+ *     page bindings passed to `drawPlan`;
  *   - `deps.composite` (optional): `{ composite?(ctx) | present?(ctx) }`;
  *   - `deps.platform` (optional): `{ getViewport?, now?, requestFrame?, cancelFrame? }`;
  *   - `deps.publishDiagnostics(snapshot)` (optional), `deps.resourceMap`, `deps.sideTables`, `deps.viewport`,
@@ -51,6 +59,24 @@ function normalizeViewportInput(raw) {
 
 function optionalMs(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+// Dirty-mask merge: `undefined` means "not queued yet"; `null` is the absorbing full-invalidation sentinel,
+// so a bare VNode (or unmasked record) can never be narrowed back to a partial DIRTY mask by later records.
+function mergeDirtyMask(prev, mask) {
+  if (prev === undefined) return mask;
+  if (prev === null || mask === null) return null;
+  return prev | mask;
+}
+
+const EMPTY_TEXTURE_BINDINGS = Object.freeze({});
+
+function normalizeBindingTable(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'function' || value instanceof Map) return value;
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) return value;
+  if (typeof value === 'object') return value;
+  return null;
 }
 
 function normalizeSchedulerStats(scheduler) {
@@ -176,16 +202,34 @@ export function createAirRuntime(deps) {
   }
 
   function styleOf(node) {
-    if (node && typeof node === 'object') {
-      if (resolvedStyles && typeof resolvedStyles.get === 'function') {
-        const record = resolvedStyles.get(node);
-        if (record !== undefined && record !== null) return record;
-      }
-      if (directStyleOf) return directStyleOf(node);
-      if (resolveNodeFn && !looksLikeTextNode(node)) return resolveNodeFn(node);
-      return null;
+    if (!node || typeof node !== 'object') return directStyleOf ? directStyleOf(node) : null;
+    if (resolvedStyles && typeof resolvedStyles.get === 'function') {
+      const record = resolvedStyles.get(node);
+      if (record !== undefined && record !== null) return record;
     }
-    return directStyleOf ? directStyleOf(node) : null;
+    if (directStyleOf) return directStyleOf(node);
+    if (resolveNodeFn) {
+      const own = resolveNodeFn(node);
+      if (own !== undefined && own !== null) return own;
+      if (looksLikeTextNode(node)) {
+        // Text nodes are not elements and may be absent from a resolved styles map; walk up to the
+        // nearest ancestor element for the inherited computed style record.
+        let parent = node.parentNode && typeof node.parentNode === 'object' ? node.parentNode : null;
+        while (parent) {
+          if (!looksLikeTextNode(parent)) {
+            if (resolvedStyles && typeof resolvedStyles.get === 'function') {
+              const record = resolvedStyles.get(parent);
+              if (record !== undefined && record !== null) return record;
+            }
+            const inherited = resolveNodeFn(parent);
+            if (inherited !== undefined && inherited !== null) return inherited;
+            break;
+          }
+          parent = parent.parentNode && typeof parent.parentNode === 'object' ? parent.parentNode : null;
+        }
+      }
+    }
+    return null;
   }
 
   function currentSideTables() {
@@ -295,7 +339,7 @@ export function createAirRuntime(deps) {
   let fullResolve = false;
   let styleDirty = false;
   let layoutDirty = false;
-  // node -> merged DIRTY mask (or null when the node was queued as a bare VNode).
+  // node -> merged DIRTY mask; null is the absorbing full-invalidation sentinel (bare VNode / unmasked record).
   const dirtyNodes = new Map();
   let layoutOfFn = typeof deps.layoutOf === 'function' ? deps.layoutOf : null;
   let initStartTime = null;
@@ -348,6 +392,54 @@ export function createAirRuntime(deps) {
     return normalizeViewportInput(raw);
   }
 
+  function resolveTextureBindings(uploadStats) {
+    const direct = normalizeBindingTable(deps.textureBindings);
+    if (direct) return direct;
+    const alt = normalizeBindingTable(deps.textures);
+    if (alt) return alt;
+    if (uploadStats && typeof uploadStats === 'object') {
+      for (const key of ['textures', 'textureBindings', 'bindings']) {
+        const table = normalizeBindingTable(uploadStats[key]);
+        if (table) return table;
+      }
+    }
+    if (textureManager) {
+      for (const key of ['textures', 'textureBindings', 'bindings']) {
+        const table = normalizeBindingTable(textureManager[key]);
+        if (table) return table;
+      }
+      if (typeof textureManager.getTexture === 'function') return (page) => textureManager.getTexture(page);
+      if (typeof textureManager.lookup === 'function') return (page) => textureManager.lookup(page);
+    }
+    return EMPTY_TEXTURE_BINDINGS;
+  }
+
+  // First `drawPlan` argument: logical plan fields plus the shader draw contract read by WebGL2 renderers
+  // (`instances`, `count`, `instanceCount`, `textures`, `gradTable`). Always supplies `textures` so a renderer
+  // never falls back to the logical `texturePages` index list as a binding table.
+  function buildDrawInput(plan, packed, uploadStats) {
+    return {
+      ...plan,
+      instances: packed.buffer,
+      count: packed.instanceCount,
+      instanceCount: packed.instanceCount,
+      strideFloats: packed.strideFloats,
+      packed,
+      textures: resolveTextureBindings(uploadStats),
+      gradTable: plan.gradTable || packed.gradTable || null,
+    };
+  }
+
+  function assertDrawResult(drawStats, packed) {
+    if (!drawStats || typeof drawStats !== 'object') return;
+    if (!packed || !(packed.instanceCount > 0)) return;
+    const reportedInstances = Number.isInteger(drawStats.instanceCount) && drawStats.instanceCount >= 0 ? drawStats.instanceCount : null;
+    const reportedDraws = Number.isInteger(drawStats.drawCalls) && drawStats.drawCalls >= 0 ? drawStats.drawCalls : null;
+    if (reportedInstances === 0 || (reportedInstances === null && reportedDraws === 0)) {
+      throw new Error(`air-runtime: renderer drew 0 instances for ${packed.instanceCount} packed instances`);
+    }
+  }
+
   function init(initOptions = {}) {
     if (!initOptions || typeof initOptions !== 'object' || !initOptions.root || typeof initOptions.root !== 'object') {
       throw new TypeError('air-runtime init requires { root }');
@@ -395,10 +487,7 @@ export function createAirRuntime(deps) {
         node = record;
       }
       if (node && typeof node === 'object') {
-        const prev = dirtyNodes.get(node);
-        if (prev === undefined || prev === null) dirtyNodes.set(node, mask);
-        else if (mask !== null) dirtyNodes.set(node, prev | mask);
-        else dirtyNodes.set(node, prev);
+        dirtyNodes.set(node, mergeDirtyMask(dirtyNodes.get(node), mask));
         accepted += 1;
       }
     }
@@ -535,12 +624,17 @@ export function createAirRuntime(deps) {
           renderer.beginFrame({ plan, packed, viewport, timestamp });
         }
         if (typeof renderer.drawPlan === 'function') {
-          drawStats = renderer.drawPlan(plan, packed, { viewport, timestamp });
+          const drawInput = buildDrawInput(plan, packed, uploadStats);
+          drawStats = renderer.drawPlan(drawInput, packed, { viewport, timestamp });
+          assertDrawResult(drawStats, packed);
         }
         if (typeof renderer.endFrame === 'function') {
           renderer.endFrame({ plan, packed, viewport, timestamp, stats: drawStats || null });
         }
       }
+      const frameInstanceCount = drawStats && Number.isInteger(drawStats.instanceCount) && drawStats.instanceCount >= 0
+        ? drawStats.instanceCount
+        : packed.instanceCount;
       let drawMs = null;
       if (drawStats && typeof drawStats.drawMs === 'number' && Number.isFinite(drawStats.drawMs) && drawStats.drawMs >= 0) {
         drawMs = drawStats.drawMs;
@@ -582,7 +676,7 @@ export function createAirRuntime(deps) {
         buildMs,
         uploadMs,
         drawMs,
-        instanceCount: packed.instanceCount,
+        instanceCount: frameInstanceCount,
         drawCalls,
         textureUploads,
         layoutRan: Boolean(frameState.fullResolve || frameState.layoutDirty || !hasRenderedOnce),
@@ -604,7 +698,7 @@ export function createAirRuntime(deps) {
       diagnostics.publish();
       return {
         rendered: true,
-        instanceCount: packed.instanceCount,
+        instanceCount: frameInstanceCount,
         drawCalls,
         drawnBoxes: plan.boxes.length,
         drawnTextRuns: plan.textRuns.length,
@@ -620,10 +714,8 @@ export function createAirRuntime(deps) {
       styleDirty = true;
       layoutDirty = true;
       for (const [node, mask] of frameState.dirtyRecords) {
-        const prev = dirtyNodes.get(node);
-        if (prev === undefined || prev === null) dirtyNodes.set(node, mask === undefined ? null : mask);
-        else if (mask !== null && mask !== undefined) dirtyNodes.set(node, prev | mask);
-        else dirtyNodes.set(node, prev);
+        const restoreMask = mask === undefined ? null : mask;
+        dirtyNodes.set(node, mergeDirtyMask(dirtyNodes.get(node), restoreMask));
       }
       const message = error && typeof error.message === 'string' ? error.message : String(error);
       failedFrames += 1;

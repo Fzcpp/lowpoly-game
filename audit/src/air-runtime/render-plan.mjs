@@ -23,13 +23,18 @@
  * handle index, or -1 when none / inline.
  *
  * Instance packing: `packRenderPlan(plan, { writeInstance? })` produces one 40-float instance per item, aligned to
- * `air-contracts/instance-layout.mjs`:
+ * `air-contracts/instance-layout.mjs` and the WebGL2 shader slot contract (ADR-026):
  *   aPosSize=[x,y,w,h] | aMatLoc1=[a,b,c,d] aMatLoc2=[tx,ty,0,0] | aRadius=[tl,tr,br,bl]
  *   aColor=non-premultiplied RGBA 0..1 | aParams=[kind, texOrAtlasPage, auxHandle, flags]
- *   aExtra=[aux0, opacity, aux2, aux3] (box: [borderWidth, opacity, shadowBlur, shadowSpread];
- *     gradient: [stopCount, opacity, angle, radius]; texture: [opacity, 0, 0, 0];
- *     glyph: [fontSize, opacity, letterSpacing, 0])
+ *   aExtra=[slot0, slot1, slot2, slot3]:
+ *     BOX / border: [borderWidth, 0, 0, 0];
+ *     BOX + OUTER_SHADOW / INSET_SHADOW flag: [blur, spread, offsetX, offsetY] on the unexpanded element rect;
+ *     LINEAR_GRAD: [angleDeg, stopBase, stopCount, borderWidth];
+ *     RADIAL_GRAD: [rx, ry, centerX, centerY] with aUVRect=[stopBase, stopCount, 0, 0];
+ *     texture kinds (TEXTURE_QUAD / GLYPH / ...): unused, zeros.
  *   aBorderColor=RGBA 0..1 | aClipRect=[x,y,w,h] or [0,0,-1,0] when unclipped | aUVRect=[u0,v0,u1,v1].
+ * Gradient stops are laid out in `plan.gradTable` (packed into `packed.gradTable`): 2 texels (8 floats) per stop,
+ * `[r,g,b,a]` unpremultiplied followed by `[pos,0,0,0]`, matching the shader `uGradTable` contract.
  */
 import {
   AUX_NONE,
@@ -57,6 +62,19 @@ const DEFAULT_COLOR = Object.freeze([0, 0, 0, 1]);
 const ZERO4 = Object.freeze([0, 0, 0, 0]);
 const NO_CLIP = Object.freeze([0, 0, -1, 0]);
 const MAX_DEPTH = 512;
+
+export const INSTANCE_FLAGS = Object.freeze({
+  NONE: 0,
+  OUTER_SHADOW: 1,
+  INSET_SHADOW: 2,
+  ALPHA_FROM_R: 4,
+  GRADIENT_REPEAT: 8,
+  UV_FLIP_Y: 16,
+});
+
+const GRADIENT_TABLE_TEXELS_PER_STOP = 2;
+const GRADIENT_TABLE_FLOATS_PER_STOP = 8;
+const GRADIENT_TABLE_MAX_STOPS = 64;
 
 const OVERFLOW_BY_NAME = Object.freeze({
   visible: OVERFLOW.VISIBLE,
@@ -577,6 +595,10 @@ function resolveGradientStopOffsets(entries) {
   });
 }
 
+function optionalNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 function normalizeGradient(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const kindRaw = raw.kind !== undefined ? raw.kind : raw.type;
@@ -592,12 +614,197 @@ function normalizeGradient(raw) {
     }
   }
   const stops = resolveGradientStopOffsets(entries);
+  if (stops.length === 0) return null;
+  const explicitRadius = typeof raw.radius === 'number' && Number.isFinite(raw.radius) && raw.radius > 0 ? raw.radius : null;
   return {
     kind,
     stops,
-    angle: finiteOr(raw.angle, 0),
-    radius: finiteOr(raw.radius, 0),
+    angle: finiteOr(raw.angle !== null ? raw.angle : raw.angleDeg, finiteOr(raw.angleDeg, 180)),
+    descriptor: typeof raw.descriptor === 'string' ? raw.descriptor : null,
+    radius: explicitRadius,
+    rx: optionalNumber(raw.rx),
+    ry: optionalNumber(raw.ry),
+    centerX: optionalNumber(raw.centerX !== undefined ? raw.centerX : raw.cx),
+    centerY: optionalNumber(raw.centerY !== undefined ? raw.centerY : raw.cy),
+    repeating: raw.repeating === true,
   };
+}
+
+function parseOffsetComponent(token, size) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'center') return 0;
+  if (t === 'left' || t === 'top') return -size / 2;
+  if (t === 'right' || t === 'bottom') return size / 2;
+  const pct = /^([+-]?(?:\d+\.?\d*|\.\d+))%$/.exec(t);
+  if (pct) {
+    const v = Number(pct[1]);
+    return Number.isFinite(v) ? (v / 100 - 0.5) * size : null;
+  }
+  const px = /^([+-]?(?:\d+\.?\d*|\.\d+))(?:px)?$/.exec(t);
+  if (px) {
+    const v = Number(px[1]);
+    return Number.isFinite(v) ? v - size / 2 : null;
+  }
+  return null;
+}
+
+// CSS Images 3 radial ending-shape geometry. Returns center offset from box center and ellipse radii (CSS px).
+function radialGeometryOf(gradient, rect) {
+  const w = Math.max(0, finiteOr(rect && rect.w, 0));
+  const h = Math.max(0, finiteOr(rect && rect.h, 0));
+  let centerX = gradient.centerX;
+  let centerY = gradient.centerY;
+  let shape = 'ellipse';
+  let extent = 'farthest-corner';
+  const descriptor = typeof gradient.descriptor === 'string' ? gradient.descriptor.trim().toLowerCase() : '';
+  if (descriptor) {
+    const atIndex = descriptor.search(/\bat\b/);
+    const shapePart = atIndex >= 0 ? descriptor.slice(0, atIndex).trim() : descriptor;
+    const positionPart = atIndex >= 0 ? descriptor.slice(atIndex + 2).trim() : '';
+    for (const tok of shapePart.split(/\s+/).filter(Boolean)) {
+      if (tok === 'circle' || tok === 'ellipse') shape = tok;
+      else if (tok === 'closest-side' || tok === 'farthest-side' || tok === 'closest-corner' || tok === 'farthest-corner') extent = tok;
+    }
+    if (positionPart) {
+      const parts = positionPart.split(/\s+/).filter(Boolean);
+      if (parts.length === 1) {
+        if (parts[0] === 'top' || parts[0] === 'bottom') {
+          centerX = 0;
+          centerY = parseOffsetComponent(parts[0], h);
+        } else {
+          centerX = parseOffsetComponent(parts[0], w);
+          centerY = 0;
+        }
+      } else if (parts.length >= 2) {
+        centerX = parseOffsetComponent(parts[0], w);
+        centerY = parseOffsetComponent(parts[1], h);
+      }
+    }
+  }
+  const cx = centerX !== null && centerX !== undefined ? centerX : 0;
+  const cy = centerY !== null && centerY !== undefined ? centerY : 0;
+  const dxLeft = Math.max(0, w / 2 + cx);
+  const dxRight = Math.max(0, w / 2 - cx);
+  const dyTop = Math.max(0, h / 2 + cy);
+  const dyBottom = Math.max(0, h / 2 - cy);
+  let rx = gradient.rx;
+  let ry = gradient.ry;
+  if (rx === null && ry === null && gradient.radius !== null) {
+    rx = gradient.radius;
+    ry = gradient.radius;
+  }
+  if (rx === null || ry === null) {
+    let computedX;
+    let computedY;
+    if (shape === 'circle') {
+      let r;
+      if (extent === 'closest-side') {
+        r = Math.min(dxLeft, dxRight, dyTop, dyBottom);
+      } else if (extent === 'farthest-side') {
+        r = Math.max(dxLeft, dxRight, dyTop, dyBottom);
+      } else {
+        const corners = [Math.hypot(dxLeft, dyTop), Math.hypot(dxLeft, dyBottom), Math.hypot(dxRight, dyTop), Math.hypot(dxRight, dyBottom)];
+        r = extent === 'closest-corner' ? Math.min.apply(null, corners) : Math.max.apply(null, corners);
+      }
+      computedX = r;
+      computedY = r;
+    } else if (extent === 'closest-side') {
+      computedX = Math.min(dxLeft, dxRight);
+      computedY = Math.min(dyTop, dyBottom);
+    } else if (extent === 'farthest-side') {
+      computedX = Math.max(dxLeft, dxRight);
+      computedY = Math.max(dyTop, dyBottom);
+    } else {
+      const baseRx = extent === 'closest-corner' ? Math.min(dxLeft, dxRight) : Math.max(dxLeft, dxRight);
+      const baseRy = extent === 'closest-corner' ? Math.min(dyTop, dyBottom) : Math.max(dyTop, dyBottom);
+      const sRx = baseRx > 0 ? baseRx : 1;
+      const sRy = baseRy > 0 ? baseRy : 1;
+      const scales = [[dxLeft, dyTop], [dxLeft, dyBottom], [dxRight, dyTop], [dxRight, dyBottom]]
+        .map((pair) => Math.hypot(pair[0] / sRx, pair[1] / sRy));
+      const k = extent === 'closest-corner' ? Math.min.apply(null, scales) : Math.max.apply(null, scales);
+      computedX = baseRx * k;
+      computedY = baseRy * k;
+    }
+    if (rx === null) rx = computedX;
+    if (ry === null) ry = computedY;
+  }
+  return {
+    rx: Math.max(finiteOr(rx, 0), 0.0001),
+    ry: Math.max(finiteOr(ry, 0), 0.0001),
+    cx,
+    cy,
+  };
+}
+
+function gradientStopsKey(stops) {
+  const parts = new Array(stops.length);
+  for (let i = 0; i < stops.length; i++) {
+    const s = stops[i];
+    parts[i] = `${s.offset}:${s.color[0]},${s.color[1]},${s.color[2]},${s.color[3]}`;
+  }
+  return parts.join('|');
+}
+
+function nextPowerOfTwo(value) {
+  let p = 1;
+  const n = Math.max(1, Math.ceil(Number(value) || 1));
+  while (p < n && p < 0x40000000) p *= 2;
+  return p;
+}
+
+// Builds the shader `uGradTable` data texture descriptor: 2 texels (8 floats) per stop, colors unpremultiplied.
+function createGradientTableBuilder() {
+  let data = new Float32Array(nextPowerOfTwo(16) * 4);
+  let stopCount = 0;
+  const seen = new Map();
+
+  function addStops(stops) {
+    const list = Array.isArray(stops) ? stops.slice(0, GRADIENT_TABLE_MAX_STOPS) : [];
+    if (list.length === 0) return { stopBase: 0, stopCount: 0 };
+    const key = gradientStopsKey(list);
+    const cached = seen.get(key);
+    if (cached !== undefined) return { stopBase: cached, stopCount: list.length };
+    const capacityTexels = data.length / 4;
+    const neededTexels = (stopCount + list.length) * GRADIENT_TABLE_TEXELS_PER_STOP;
+    if (neededTexels > capacityTexels) {
+      const grown = new Float32Array(nextPowerOfTwo(Math.max(neededTexels, capacityTexels * 2)) * 4);
+      grown.set(data);
+      data = grown;
+    }
+    const stopBase = stopCount;
+    for (let j = 0; j < list.length; j++) {
+      const base = (stopBase + j) * GRADIENT_TABLE_FLOATS_PER_STOP;
+      const color = list[j].color;
+      data[base] = color[0];
+      data[base + 1] = color[1];
+      data[base + 2] = color[2];
+      data[base + 3] = color[3];
+      data[base + 4] = list[j].offset;
+      data[base + 5] = 0;
+      data[base + 6] = 0;
+      data[base + 7] = 0;
+    }
+    stopCount += list.length;
+    seen.set(key, stopBase);
+    return { stopBase, stopCount: list.length };
+  }
+
+  function build() {
+    const usedTexels = stopCount * GRADIENT_TABLE_TEXELS_PER_STOP;
+    return {
+      data,
+      width: data.length / 4,
+      height: 1,
+      usedTexels,
+      texelCount: usedTexels,
+      stopCount,
+      version: 1,
+      texelsPerStop: GRADIENT_TABLE_TEXELS_PER_STOP,
+      floatsPerStop: GRADIENT_TABLE_FLOATS_PER_STOP,
+    };
+  }
+
+  return { addStops, build };
 }
 
 function resolveBackgroundImage(ref, resourceMap, sideTables) {
@@ -892,18 +1099,32 @@ export function buildRenderPlan(input = {}) {
   const boxes = [];
   const textRuns = [];
   const images = [];
+  const gradientTable = createGradientTableBuilder();
   const styleCache = new Map();
+  const rawStyleCache = new Map();
   const layoutCache = new Map();
+
+  function getRawStyle(node) {
+    if (node && typeof node === 'object') {
+      if (rawStyleCache.has(node)) return rawStyleCache.get(node);
+      const raw = styleOf(node);
+      const value = raw === undefined ? null : raw;
+      rawStyleCache.set(node, value);
+      return value;
+    }
+    const raw = styleOf(node);
+    return raw === undefined ? null : raw;
+  }
 
   function getStyleOptional(node) {
     if (node && typeof node === 'object') {
       if (styleCache.has(node)) return styleCache.get(node);
-      const raw = styleOf(node);
+      const raw = getRawStyle(node);
       const normalized = raw && typeof raw === 'object' ? normalizeStyle(raw) : null;
       styleCache.set(node, normalized);
       return normalized;
     }
-    const raw = styleOf(node);
+    const raw = getRawStyle(node);
     return raw && typeof raw === 'object' ? normalizeStyle(raw) : null;
   }
 
@@ -947,6 +1168,8 @@ export function buildRenderPlan(input = {}) {
       extra: (fields.extra || ZERO4).slice(),
     };
     if (fields.text !== undefined) item.text = fields.text;
+    if (fields.fontSize !== undefined) item.fontSize = fields.fontSize;
+    if (fields.letterSpacing !== undefined) item.letterSpacing = fields.letterSpacing;
     if (fields.shadow) item.shadow = fields.shadow;
     if (fields.gradient) item.gradient = fields.gradient;
     if (fields.resourceId !== undefined) item.resourceId = fields.resourceId;
@@ -957,9 +1180,13 @@ export function buildRenderPlan(input = {}) {
   }
 
   function visitTextNode(node, ctx) {
+    const rawOwn = getRawStyle(node);
     const ownStyle = getStyleOptional(node);
+    // A style resolver may hand text nodes their ancestor's computed record; that record's opacity and
+    // visibility are already applied by the element walk, so do not apply them a second time.
+    const distinctOwn = ownStyle !== null && rawOwn !== ctx.parentRawStyle;
     const effectiveStyle = ownStyle || ctx.parentStyle || defaultNormalizedStyle();
-    const visible = ownStyle
+    const visible = distinctOwn
       ? (ownStyle.visibilityExplicit ? ownStyle.visibility === VISIBILITY.VISIBLE : ctx.visible !== false)
       : ctx.visible !== false;
     if (!visible) return;
@@ -968,7 +1195,7 @@ export function buildRenderPlan(input = {}) {
     const providerCtx = { node, style: effectiveStyle, rect: layoutRect, viewport: { width: viewport.width, height: viewport.height } };
     const raw = provider(node, providerCtx);
     const runs = normalizeTextRuns(node, raw, layoutRect);
-    const opacity = clamp01(ctx.opacity * (ownStyle ? ownStyle.opacity : 1));
+    const opacity = clamp01(ctx.opacity * (distinctOwn ? ownStyle.opacity : 1));
     for (const run of runs) {
       const runRectScreen = toScreenRect(run.rect, viewport);
       if (!rectIntersectsClip(runRectScreen, ctx.clipScreen)) continue;
@@ -997,7 +1224,9 @@ export function buildRenderPlan(input = {}) {
           auxHandle: -1,
           flags: 0,
           opacity,
-          extra: [effectiveStyle.fontSize, opacity, effectiveStyle.letterSpacing, 0],
+          extra: ZERO4,
+          fontSize: effectiveStyle.fontSize,
+          letterSpacing: effectiveStyle.letterSpacing,
           text: run.text,
         });
         if (firstGlyphIndex < 0) firstGlyphIndex = index;
@@ -1021,6 +1250,7 @@ export function buildRenderPlan(input = {}) {
       visitTextNode(node, ctx);
       return;
     }
+    const rawStyle = getRawStyle(node);
     const style = getStyle(node);
     if (style.display === DISPLAY.NONE) return;
     const rect = getLayoutRect(node);
@@ -1038,21 +1268,23 @@ export function buildRenderPlan(input = {}) {
         const shadowRaw = resolveSideRef(sideTables, 'shadow', style.shadowRef);
         const shadows = shadowRaw ? normalizeShadows(shadowRaw) : [];
         for (const shadow of shadows) {
-          const shadowRect = {
-            x: rect.x + shadow.x - shadow.spread,
-            y: rect.y + shadow.y - shadow.spread,
-            w: rect.w + shadow.spread * 2,
-            h: rect.h + shadow.spread * 2,
+          // Shader contract: shadow draws on the unexpanded element rect; flags select outer/inset mode and
+          // aExtra carries [blur, spread, offsetX, offsetY].
+          const reach = Math.max(shadow.blur, 0) + Math.abs(shadow.spread) + Math.hypot(shadow.x, shadow.y) + 1;
+          const cullRect = {
+            x: rect.x + shadow.x - shadow.spread - reach,
+            y: rect.y + shadow.y - shadow.spread - reach,
+            w: rect.w + shadow.spread * 2 + reach * 2,
+            h: rect.h + shadow.spread * 2 + reach * 2,
           };
-          const shadowScreen = toScreenRect(shadowRect, viewport);
-          if (!rectIntersectsClip(shadowScreen, clipScreen)) continue;
+          if (!rectIntersectsClip(toScreenRect(cullRect, viewport), clipScreen)) continue;
           const shadowColor = shadow.color.slice();
           shadowColor[3] = clamp01(shadowColor[3] * opacity);
           emitItem({
             kind: RENDER_KIND.BOX,
             role: 'shadow',
             nodeId,
-            rect: shadowScreen,
+            rect: screen,
             radius: style.radius,
             color: shadowColor,
             borderColor: TRANSPARENT,
@@ -1061,9 +1293,9 @@ export function buildRenderPlan(input = {}) {
             clipRect: clipScreen,
             textureRef: null,
             auxHandle: numericHandle(style.shadowRef),
-            flags: 0,
+            flags: shadow.inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW,
             opacity,
-            extra: [0, opacity, shadow.blur, shadow.spread],
+            extra: [shadow.blur, shadow.spread, shadow.x, shadow.y],
             shadow,
           });
         }
@@ -1082,6 +1314,19 @@ export function buildRenderPlan(input = {}) {
         const firstColor = gradient.stops.length > 0 ? gradient.stops[0].color.slice() : [0, 0, 0, 0];
         firstColor[3] = clamp01(firstColor[3] * opacity);
         const kind = gradient.kind === 'radial' ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD;
+        const placed = gradientTable.addStops(gradient.stops);
+        let extra;
+        let uvRect = null;
+        if (kind === RENDER_KIND.RADIAL_GRAD) {
+          const geom = radialGeometryOf(gradient, rect);
+          extra = [geom.rx, geom.ry, geom.cx, geom.cy];
+          uvRect = [placed.stopBase, placed.stopCount, 0, 0];
+        } else {
+          extra = [gradient.angle, placed.stopBase, placed.stopCount, 0];
+        }
+        const gradientItem = gradient;
+        gradientItem.stopBase = placed.stopBase;
+        gradientItem.stopCount = placed.stopCount;
         emitItem({
           kind,
           role: 'gradient',
@@ -1095,9 +1340,10 @@ export function buildRenderPlan(input = {}) {
           clipRect: clipScreen,
           textureRef: null,
           auxHandle: numericHandle(style.gradRef),
-          flags: 0,
+          flags: gradient.repeating ? INSTANCE_FLAGS.GRADIENT_REPEAT : 0,
           opacity,
-          extra: [gradient.stops.length, opacity, gradient.angle, gradient.radius],
+          uvRect,
+          extra,
           gradient,
         });
         backgroundEmitted = true;
@@ -1121,7 +1367,7 @@ export function buildRenderPlan(input = {}) {
           auxHandle: -1,
           flags: 0,
           opacity,
-          extra: [opacity, 0, 0, 0],
+          extra: ZERO4,
           resourceId: bgResourceId,
           src: imageResource.src,
         });
@@ -1159,7 +1405,7 @@ export function buildRenderPlan(input = {}) {
           auxHandle: -1,
           flags: 0,
           opacity,
-          extra: [borderWidth, opacity, 0, 0],
+          extra: [borderWidth, 0, 0, 0],
         });
         boxes.push({
           nodeId,
@@ -1189,7 +1435,7 @@ export function buildRenderPlan(input = {}) {
           auxHandle: -1,
           flags: 0,
           opacity,
-          extra: [style.borderWidth, opacity, 0, 0],
+          extra: [style.borderWidth, 0, 0, 0],
         });
         boxes.push({
           nodeId,
@@ -1226,7 +1472,7 @@ export function buildRenderPlan(input = {}) {
             auxHandle: -1,
             flags: 0,
             opacity,
-            extra: [opacity, 0, 0, 0],
+            extra: ZERO4,
             resourceId: src,
             src: imageRes.src,
           });
@@ -1261,6 +1507,7 @@ export function buildRenderPlan(input = {}) {
       opacity,
       visible,
       parentStyle: style,
+      parentRawStyle: rawStyle,
       parentLayoutRect: rect,
       depth: ctx.depth + 1,
     };
@@ -1273,6 +1520,7 @@ export function buildRenderPlan(input = {}) {
     opacity: 1,
     visible: true,
     parentStyle: null,
+    parentRawStyle: null,
     parentLayoutRect: null,
     depth: 0,
   });
@@ -1288,12 +1536,14 @@ export function buildRenderPlan(input = {}) {
     images,
     itemCount: items.length,
     texturePages,
+    gradTable: gradientTable.build(),
     viewport,
   };
 }
 
 /**
  * Pure: map one RenderPlan item into named contract instance fields (`aPosSize` ... `aUVRect`).
+ * `item.extra` / `item.flags` / `item.uvRect` already carry the shader slot values (see module header).
  */
 export function renderPlanItemToInstanceFields(item) {
   if (!item || typeof item !== 'object') throw new TypeError('renderPlanItemToInstanceFields: item is required');
@@ -1368,6 +1618,7 @@ export function packRenderPlan(plan, options = {}) {
     strideFloats: INSTANCE_STRIDE_FLOATS,
     byteLength: floatLength * 4,
     floatLength,
+    gradTable: plan && plan.gradTable ? plan.gradTable : null,
   };
 }
 
@@ -1379,4 +1630,5 @@ export const RENDER_PLAN_EXPORTS = Object.freeze({
   normalizeRect,
   normalizeColor4,
   normalizeViewport,
+  INSTANCE_FLAGS,
 });

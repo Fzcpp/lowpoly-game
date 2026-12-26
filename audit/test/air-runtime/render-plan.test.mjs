@@ -17,6 +17,7 @@ import {
   NODE_FLAGS,
 } from '../../src/air-contracts/index.mjs';
 import {
+  INSTANCE_FLAGS,
   buildRenderPlan,
   packRenderPlan,
   renderPlanItemToInstanceFields,
@@ -102,7 +103,7 @@ test('buildRenderPlan emits items in DOM paint order: own background/border, chi
   assert.equal(rootBox.textureRef, null);
   assert.equal(rootBox.glyphUvs, null);
   assert.equal(rootBox.auxHandle, -1);
-  assert.deepEqual(rootBox.extra.slice(0, 2), [2, 1]);
+  assert.deepEqual(rootBox.extra, [2, 0, 0, 0], 'BOX aExtra slot is [borderWidth, 0, 0, 0]');
 
   assert.equal(plan.boxes.length, 3);
   assert.deepEqual(plan.boxes.map((b) => [b.nodeId, b.itemIndex, b.role]), [[1, 0, 'background'], [2, 1, 'background'], [3, 4, 'background']]);
@@ -115,7 +116,9 @@ test('buildRenderPlan emits items in DOM paint order: own background/border, chi
   assert.equal(glyph0.textureRef, 3);
   assert.equal(glyph0.texOrAtlasPage, 3);
   assert.equal(glyph0.role, 'glyph');
-  assert.deepEqual(glyph0.extra.slice(0, 2), [16, 1]);
+  assert.deepEqual(glyph0.extra, [0, 0, 0, 0], 'texture-kind aExtra slots stay unused zeros');
+  assert.equal(glyph0.fontSize, 16, 'glyph font size is carried as logical metadata');
+  assert.equal(glyph0.letterSpacing, 0);
   assert.equal(plan.items[3].textureRef, 3);
 
   assert.equal(plan.textRuns.length, 1);
@@ -166,11 +169,12 @@ test('buildRenderPlan resolves shadow/transform/gradient side-table handles (arr
     [RENDER_KIND.RADIAL_GRAD, 'gradient'],
   ]);
   const shadow = plan.items[0];
-  assert.deepEqual(shadow.rect, [-2, -1, 106, 56]);
+  assert.deepEqual(shadow.rect, [0, 0, 100, 50], 'shadow keeps the unexpanded element rect');
   assert.deepEqual(shadow.color, [0, 0, 0, 0.5]);
   assert.equal(shadow.auxHandle, 0);
+  assert.equal(shadow.flags, INSTANCE_FLAGS.OUTER_SHADOW, 'outer shadow is flagged for the shader shadow branch');
   assert.deepEqual(shadow.shadow, { x: 1, y: 2, blur: 4, spread: 3, color: [0, 0, 0, 0.5] });
-  assert.deepEqual(shadow.extra, [0, 1, 4, 3]);
+  assert.deepEqual(shadow.extra, [4, 3, 1, 2], 'shadow aExtra = [blur, spread, offsetX, offsetY]');
   assert.deepEqual(shadow.matrix, [1, 0, 0, 1, 5, 6]);
   assert.equal(plan.boxes.length, 0, 'shadow boxes are not element boxes');
 
@@ -179,8 +183,11 @@ test('buildRenderPlan resolves shadow/transform/gradient side-table handles (arr
   assert.deepEqual(grad.color, [1, 0, 0, 1]);
   assert.equal(grad.gradient.kind, 'radial');
   assert.equal(grad.gradient.stops.length, 2);
-  assert.deepEqual(grad.extra, [2, 1, 0, 12]);
+  assert.deepEqual(grad.extra, [12, 12, 0, 0], 'explicit radius 12 yields radial aExtra = [rx, ry, centerX, centerY]');
+  assert.deepEqual(grad.uvRect, [0, 2, 0, 0], 'radial aUVRect carries [stopBase, stopCount, 0, 0]');
   assert.deepEqual(grad.matrix, [1, 0, 0, 1, 5, 6]);
+  assert.equal(plan.gradTable.stopCount, 2);
+  assert.deepEqual(Array.from(plan.gradTable.data.slice(0, 16)), [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0]);
 
   const mapTables = {
     gradient: new Map([[4, { kind: 'linear', stops: [[0, [0, 1, 0, 1]]], angle: 90 }]]),
@@ -198,7 +205,7 @@ test('buildRenderPlan resolves shadow/transform/gradient side-table handles (arr
   assert.equal(plan2.items[0].auxHandle, 3);
   assert.equal(plan2.items[1].auxHandle, 4);
   assert.deepEqual(plan2.items[1].matrix, [2, 0, 0, 2, 1, 2]);
-  assert.deepEqual(plan2.items[1].extra, [1, 1, 90, 0]);
+  assert.deepEqual(plan2.items[1].extra, [90, 0, 1, 0], 'linear gradient aExtra = [angleDeg, stopBase, stopCount, borderWidth]');
 
   const inlinePlan = buildRenderPlan({
     root: node,
@@ -213,6 +220,7 @@ test('buildRenderPlan resolves shadow/transform/gradient side-table handles (arr
   assert.deepEqual(inlinePlan.items.map((i) => i.kind), [RENDER_KIND.BOX, RENDER_KIND.LINEAR_GRAD]);
   assert.equal(inlinePlan.items[0].auxHandle, -1);
   assert.equal(inlinePlan.items[1].auxHandle, -1);
+  assert.deepEqual(inlinePlan.items[1].extra, [180, 0, 2, 0], 'linear gradient without angle defaults to CSS 180deg');
   assert.deepEqual(inlinePlan.items[1].matrix, [1, 0, 0.5, 1, 0, 0]);
 
   const noTablePlan = buildRenderPlan({
@@ -474,7 +482,7 @@ test('packRenderPlan aligns every item to 40-float instances at contract attribu
   assert.deepEqual(Array.from(buf.slice(base0 + fieldOffset('aRadius'), base0 + fieldOffset('aRadius') + 4)), [4, 3, 2, 1]);
   assert.deepEqual(Array.from(buf.slice(base0 + fieldOffset('aColor'), base0 + fieldOffset('aColor') + 4)), [1, 0, 0, 1]);
   assert.deepEqual(Array.from(buf.slice(base0 + fieldOffset('aParams'), base0 + fieldOffset('aParams') + 4)), [RENDER_KIND.BOX, 0, -1, 0]);
-  assert.deepEqual(Array.from(buf.slice(base0 + fieldOffset('aExtra'), base0 + fieldOffset('aExtra') + 4)), [2, 1, 0, 0]);
+  assert.deepEqual(Array.from(buf.slice(base0 + fieldOffset('aExtra'), base0 + fieldOffset('aExtra') + 4)), [2, 0, 0, 0]);
   assert.deepEqual(Array.from(buf.slice(base0 + fieldOffset('aBorderColor'), base0 + fieldOffset('aBorderColor') + 4)), [0, 1, 0, 1]);
   assert.deepEqual(Array.from(buf.slice(base0 + fieldOffset('aClipRect'), base0 + fieldOffset('aClipRect') + 4)), [0, 0, -1, 0]);
   assert.deepEqual(Array.from(buf.slice(base0 + fieldOffset('aUVRect'), base0 + fieldOffset('aUVRect') + 4)), [0, 0, 1, 1]);
@@ -485,7 +493,7 @@ test('packRenderPlan aligns every item to 40-float instances at contract attribu
   assert.deepEqual(Array.from(buf.slice(gBase + fieldOffset('aColor'), gBase + fieldOffset('aColor') + 4)), [1, 1, 0, 1]);
   assert.deepEqual(Array.from(buf.slice(gBase + fieldOffset('aParams'), gBase + fieldOffset('aParams') + 4)), [RENDER_KIND.GLYPH, 3, -1, 0]);
   assert.deepEqual(Array.from(buf.slice(gBase + fieldOffset('aUVRect'), gBase + fieldOffset('aUVRect') + 4)), [0, 0, 0.5, 1]);
-  assert.deepEqual(Array.from(buf.slice(gBase + fieldOffset('aExtra'), gBase + fieldOffset('aExtra') + 4)), [16, 1, 0, 0]);
+  assert.deepEqual(Array.from(buf.slice(gBase + fieldOffset('aExtra'), gBase + fieldOffset('aExtra') + 4)), [0, 0, 0, 0]);
 
   for (let i = 0; i < plan.items.length; i++) {
     const ref = new Float32Array(INSTANCE_STRIDE_FLOATS);
@@ -630,6 +638,9 @@ test('buildRenderPlan normalizes gradient stops with null/omitted positions by C
   assert.deepEqual(twoNull.items[0].gradient.stops.map((s) => s.offset), [0, 1], 'linear-gradient(90deg, red, blue) -> [0, 1]');
   closeArray(twoNull.items[0].gradient.stops[0].color, [1, 0, 0, 1]);
   closeArray(twoNull.items[0].gradient.stops[1].color, [0, 0, 1, 1]);
+  assert.deepEqual(twoNull.items[0].extra, [90, 0, 2, 0], 'M513 linear gradient encodes [angleDeg, stopBase, stopCount, borderWidth]');
+  assert.equal(twoNull.gradTable.stopCount, 2);
+  assert.deepEqual(Array.from(twoNull.gradTable.data.slice(0, 16)), [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0]);
 
   const mixed = makePlan({
     type: 'linear',
@@ -691,12 +702,15 @@ test('buildRenderPlan unwraps grouped shadow side-table entries and emits every 
   });
   const shadows = plan.items.filter((i) => i.role === 'shadow');
   assert.equal(shadows.length, 2, 'multi-layer box-shadow emits one shadow box per layer');
-  assert.deepEqual(shadows[0].rect, [1, 2, 102, 52], 'uses offsetX/offsetY/blur/spread from boxShadow[0]');
+  assert.deepEqual(shadows[0].rect, [0, 0, 100, 50], 'shadow items use the unexpanded element rect');
   assert.deepEqual(shadows[0].color, [0, 0, 0, 0.5]);
   assert.deepEqual(shadows[0].shadow, { x: 2, y: 3, blur: 4, spread: 1, color: [0, 0, 0, 0.5] });
-  assert.deepEqual(shadows[0].extra, [0, 1, 4, 1]);
-  assert.deepEqual(shadows[1].rect, [-1, -2, 100, 50]);
+  assert.deepEqual(shadows[0].extra, [4, 1, 2, 3], 'uses offsetX/offsetY/blur/spread from boxShadow[0]');
+  assert.equal(shadows[0].flags, INSTANCE_FLAGS.OUTER_SHADOW);
+  assert.deepEqual(shadows[1].rect, [0, 0, 100, 50]);
   assert.deepEqual(shadows[1].shadow, { x: -1, y: -2, blur: 6, spread: 0, color: [1, 0, 0, 0.25] });
+  assert.deepEqual(shadows[1].extra, [6, 0, -1, -2]);
+  assert.equal(shadows[1].flags, INSTANCE_FLAGS.OUTER_SHADOW);
 
   const textOnly = buildRenderPlan({
     root: node,
@@ -755,6 +769,199 @@ test('buildRenderPlan culls IMG texture quads outside an overflow-hidden clip an
   assert.deepEqual(bgPlan.items[0].uvRect, [0, 0, 0.5, 1]);
   assert.equal(bgPlan.images.length, 1);
   assert.equal(bgPlan.images[0].resourceId, 'hero.png');
+});
+
+test('packRenderPlan writes M516 shadow and gradient shader slots with a gradTable', () => {
+  const a = { nodeId: 2, tagName: 'DIV', childNodes: [] };
+  const b = { nodeId: 3, tagName: 'DIV', childNodes: [] };
+  const root = { nodeId: 1, tagName: 'DIV', childNodes: [a, b] };
+  const rects = new Map([
+    [root, { x: 0, y: 0, width: 200, height: 200 }],
+    [a, { x: 10, y: 10, width: 100, height: 40 }],
+    [b, { x: 10, y: 60, width: 100, height: 40 }],
+  ]);
+  const styles = new Map([
+    [root, {}],
+    [a, { shadowRef: 0, gradRef: 0, radius: 6 }],
+    [b, { gradRef: 1 }],
+  ]);
+  const sideTables = {
+    shadows: [{
+      boxShadow: [
+        { offsetX: 2, offsetY: 3, blur: 4, spread: 1, color: { r: 0, g: 0, b: 0, a: 0.5 }, inset: false },
+        { offsetX: -1, offsetY: -2, blur: 6, spread: 0, color: { r: 0, g: 0, b: 0, a: 0.25 }, inset: true },
+      ],
+      textShadow: [],
+    }],
+    gradients: [
+      {
+        type: 'linear',
+        angle: 90,
+        stops: [
+          { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 },
+          { color: { r: 0, g: 1, b: 0, a: 1 }, position: 0.5 },
+          { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 },
+        ],
+      },
+      {
+        type: 'radial',
+        descriptor: 'circle at 25% 75%',
+        stops: [
+          { color: { r: 1, g: 1, b: 0, a: 1 }, position: 0 },
+          { color: { r: 1, g: 0, b: 1, a: 1 }, position: 1 },
+        ],
+      },
+    ],
+  };
+  const plan = buildRenderPlan({
+    root,
+    styleOf: (n) => styles.get(n) || null,
+    layoutOf: (n) => rects.get(n) || null,
+    sideTables,
+    viewport: { width: 200, height: 200 },
+  });
+  assert.deepEqual(plan.items.map((i) => [i.kind, i.role]), [
+    [RENDER_KIND.BOX, 'shadow'],
+    [RENDER_KIND.BOX, 'shadow'],
+    [RENDER_KIND.LINEAR_GRAD, 'gradient'],
+    [RENDER_KIND.RADIAL_GRAD, 'gradient'],
+  ]);
+
+  const packed = packRenderPlan(plan);
+  assert.equal(packed.gradTable, plan.gradTable, 'packed buffer carries the built gradient table');
+  const table = packed.gradTable;
+  assert.equal(table.height, 1);
+  assert.equal(table.texelsPerStop, 2);
+  assert.equal(table.floatsPerStop, 8);
+  assert.equal(table.stopCount, 5);
+  assert.equal(table.width, 16);
+  assert.deepEqual(Array.from(table.data.slice(0, 40)), [
+    1, 0, 0, 1, 0, 0, 0, 0,
+    0, 1, 0, 1, 0.5, 0, 0, 0,
+    0, 0, 1, 1, 1, 0, 0, 0,
+    1, 1, 0, 1, 0, 0, 0, 0,
+    1, 0, 1, 1, 1, 0, 0, 0,
+  ], 'each stop is [r,g,b,a] then [pos,0,0,0] unpremultiplied texels');
+
+  const buf = packed.buffer;
+  const slot = (index, name) => {
+    const base = index * INSTANCE_STRIDE_FLOATS + fieldOffset(name);
+    return Array.from(buf.slice(base, base + 4));
+  };
+
+  assert.deepEqual(slot(0, 'aParams'), [RENDER_KIND.BOX, 0, 0, INSTANCE_FLAGS.OUTER_SHADOW]);
+  assert.deepEqual(slot(0, 'aPosSize'), [10, 10, 100, 40]);
+  assert.deepEqual(slot(0, 'aExtra'), [4, 1, 2, 3], 'outer shadow aExtra = [blur, spread, offsetX, offsetY]');
+  assert.deepEqual(slot(0, 'aColor'), [0, 0, 0, 0.5]);
+  assert.deepEqual(slot(0, 'aRadius'), [6, 6, 6, 6]);
+
+  assert.deepEqual(slot(1, 'aParams'), [RENDER_KIND.BOX, 0, 0, INSTANCE_FLAGS.INSET_SHADOW]);
+  assert.deepEqual(slot(1, 'aPosSize'), [10, 10, 100, 40]);
+  assert.deepEqual(slot(1, 'aExtra'), [6, 0, -1, -2]);
+  assert.deepEqual(slot(1, 'aColor'), [0, 0, 0, 0.25]);
+
+  assert.deepEqual(slot(2, 'aParams'), [RENDER_KIND.LINEAR_GRAD, 0, 0, 0]);
+  assert.deepEqual(slot(2, 'aExtra'), [90, 0, 3, 0], 'linear gradient aExtra = [angleDeg, stopBase, stopCount, borderWidth]');
+  assert.deepEqual(slot(2, 'aUVRect'), [0, 0, 1, 1]);
+
+  const expectedRadius = Math.hypot(75, 30);
+  assert.deepEqual(slot(3, 'aParams'), [RENDER_KIND.RADIAL_GRAD, 0, 1, 0]);
+  closeArray(slot(3, 'aExtra'), [expectedRadius, expectedRadius, -25, 10], 1e-3, 'radial aExtra = [rx, ry, centerX, centerY]');
+  assert.deepEqual(slot(3, 'aUVRect'), [3, 2, 0, 0], 'radial aUVRect = [stopBase, stopCount, 0, 0]');
+});
+
+test('buildRenderPlan resolves radial gradient geometry from descriptors and dedupes/grows the gradient table', () => {
+  const node = { nodeId: 7, tagName: 'DIV', childNodes: [] };
+  const layoutOf = () => ({ x: 0, y: 0, width: 100, height: 40 });
+  const red = { r: 1, g: 0, b: 0, a: 1 };
+  const blue = { r: 0, g: 0, b: 1, a: 1 };
+  const makePlan = (grad) => buildRenderPlan({
+    root: node,
+    styleOf: () => ({ gradRef: 0 }),
+    layoutOf,
+    sideTables: { gradients: [grad] },
+    viewport: { width: 100, height: 100 },
+  });
+
+  const defaultRadial = makePlan({ kind: 'radial', stops: [{ color: red, position: 0 }, { color: blue, position: 1 }] });
+  closeArray(defaultRadial.items[0].extra, [50 * Math.SQRT2, 20 * Math.SQRT2, 0, 0], 1e-4, 'default ellipse farthest-corner at center');
+  assert.deepEqual(defaultRadial.items[0].extra.slice(2), [0, 0]);
+
+  const closestSide = makePlan({ type: 'radial', descriptor: 'circle closest-side at center', stops: [{ color: red, position: 0 }, { color: blue, position: 1 }] });
+  assert.deepEqual(closestSide.items[0].extra, [20, 20, 0, 0], 'circle closest-side uses the nearest side distance (20)');
+
+  const corner = makePlan({ type: 'radial', descriptor: 'ellipse farthest-corner at left top', stops: [{ color: red, position: 0 }, { color: blue, position: 1 }] });
+  assert.deepEqual(corner.items[0].extra.slice(2), [-50, -20], 'at left top places the center at the box top-left');
+  closeArray(corner.items[0].extra.slice(0, 2), [100 * Math.SQRT2, 40 * Math.SQRT2], 1e-4, 'farthest-corner ellipse keeps farthest-side aspect ratio');
+
+  const explicit = makePlan({ kind: 'radial', rx: 30, ry: 10, centerX: 5, centerY: -5, stops: [{ color: red, position: 0 }, { color: blue, position: 1 }] });
+  assert.deepEqual(explicit.items[0].extra, [30, 10, 5, -5]);
+
+  const repeating = makePlan({ kind: 'linear', angle: 45, repeating: true, stops: [{ color: red, position: 0 }, { color: blue, position: 1 }] });
+  assert.equal(repeating.items[0].flags, INSTANCE_FLAGS.GRADIENT_REPEAT);
+  assert.deepEqual(repeating.items[0].extra, [45, 0, 2, 0]);
+
+  const stopsList = [
+    { r: 1, g: 0, b: 0, a: 1 },
+    { r: 0, g: 1, b: 0, a: 1 },
+    { r: 0, g: 0, b: 1, a: 1 },
+  ];
+  const children = [];
+  for (let i = 0; i < 6; i++) children.push({ nodeId: 20 + i, tagName: 'DIV', childNodes: [] });
+  const multiRoot = { nodeId: 1, tagName: 'DIV', childNodes: children };
+  const multiRects = new Map([[multiRoot, { x: 0, y: 0, width: 200, height: 200 }]]);
+  children.forEach((child, i) => multiRects.set(child, { x: 0, y: i * 20, width: 50, height: 20 }));
+  const sharedGradient = {
+    type: 'linear',
+    angle: 90,
+    stops: stopsList.map((color, k) => ({ color, position: k / 2 })),
+  };
+  const multi = buildRenderPlan({
+    root: multiRoot,
+    styleOf: (n) => (n === multiRoot ? {} : { gradRef: 0 }),
+    layoutOf: (n) => multiRects.get(n) || null,
+    sideTables: { gradients: [sharedGradient] },
+    viewport: { width: 200, height: 200 },
+  });
+  assert.equal(multi.items.length, 6);
+  // Every child references the same gradient, so stops dedupe to one 3-stop group.
+  assert.deepEqual(multi.items.map((i) => i.extra.slice(1, 3)), [
+    [0, 3], [0, 3], [0, 3], [0, 3], [0, 3], [0, 3],
+  ]);
+  assert.equal(multi.gradTable.stopCount, 3);
+
+  // A single plan with six distinct gradients exercises table growth past the initial 16-texel capacity.
+  const nodesByIndex = children.slice(0, 5).concat([{ nodeId: 60, tagName: 'DIV', childNodes: [] }]);
+  const handleByNode = new Map(nodesByIndex.map((child, index) => [child, index]));
+  const growRoot = { nodeId: 90, tagName: 'DIV', childNodes: nodesByIndex };
+  const growRects = new Map([[growRoot, { x: 0, y: 0, width: 200, height: 200 }]]);
+  nodesByIndex.forEach((child, i) => growRects.set(child, { x: 0, y: i * 20, width: 50, height: 20 }));
+  const growGradients = [];
+  for (let i = 0; i < 6; i++) {
+    growGradients.push({
+      type: 'linear',
+      angle: 90 + i,
+      stops: [0, 1, 2].map((k) => ({ color: { r: 0.125 + i * 0.125, g: k / 2, b: 0.5, a: 1 }, position: k / 2 })),
+    });
+  }
+  const grown = buildRenderPlan({
+    root: growRoot,
+    styleOf: (n) => (n === growRoot ? {} : { gradRef: handleByNode.get(n) }),
+    layoutOf: (n) => growRects.get(n) || null,
+    sideTables: { gradients: growGradients },
+    viewport: { width: 200, height: 200 },
+  });
+  assert.equal(grown.items.length, 6);
+  assert.deepEqual(grown.items.map((i) => i.extra.slice(0, 3)), [
+    [90, 0, 3], [91, 3, 3], [92, 6, 3], [93, 9, 3], [94, 12, 3], [95, 15, 3],
+  ]);
+  assert.equal(grown.gradTable.stopCount, 18);
+  assert.equal(grown.gradTable.usedTexels, 36);
+  assert.equal(grown.gradTable.width, 64, '18 stops (36 texels) grow the table from 16 to 64 texels');
+  assert.equal(grown.gradTable.data.length, 256);
+  // Values from early stops survive the capacity growth copy.
+  assert.deepEqual(Array.from(grown.gradTable.data.slice(0, 8)), [0.125, 0, 0.5, 1, 0, 0, 0, 0]);
+  assert.deepEqual(Array.from(grown.gradTable.data.slice(136, 144)), [0.75, 1, 0.5, 1, 1, 0, 0, 0]);
 });
 
 test('buildRenderPlan normalizers and input guards behave deterministically', () => {
