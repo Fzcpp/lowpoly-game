@@ -958,8 +958,12 @@ function expandTrbl(p, value) {
  *   - `{ unit: 'calc', value: 0, expression }` for a `calc()/clamp()/min()/max()`
  *     expression (kept symbolic; resolve with `evaluateCalc` / `resolveLength`).
  * Negative lengths, `none`, malformed math and multi-token values yield null
- * so the cascade can ignore the declaration. `var()` is not resolved here;
- * callers run `resolveVars` first.
+ * so the cascade can ignore the declaration. Math expressions that are
+ * provably negative in every context are rejected here; expressions whose
+ * sign depends on the resolve context (`calc(50% - 2000px)`) are kept
+ * symbolic for the caller to evaluate and reject before use (the resolver
+ * ignores declarations that evaluate negative in the element's own context).
+ * `var()` is not resolved here; callers run `resolveVars` first.
  *
  * @param {string} text
  * @returns {string|object|null}

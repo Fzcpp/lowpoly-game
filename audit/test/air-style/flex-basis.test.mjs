@@ -6,6 +6,11 @@ import {
   expandShorthand,
   parseFlexBasis,
 } from '../../src/air-style/values.mjs';
+import {
+  buildLayoutCallContext,
+  createResolverLayoutHooks,
+} from '../../src/air-assembly/layout-options.mjs';
+import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { STYLE_STRIDE_U32, STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { append, doc, el, removeChild, textNode } from './helpers.mjs';
@@ -415,4 +420,124 @@ test('getFlexBasis values are directly consumable as air-layout basis specs', ()
   assert.equal(asLength(r.getFlexBasis(px)), 120);
   assert.equal(asLength(r.getFlexBasis(pc)), 50);
   assert.equal(asLength(r.getFlexBasis(au)), null);
+});
+
+test('getFlexBasis accepts a resolve options object as the second argument', () => {
+  const r = new StyleResolver();
+  r.setRules([
+    { selector: '.a', declarations: { flexBasis: '25%', flex: '1 1 50%' } },
+    { selector: '.calc', declarations: { flexBasis: 'calc(50% - 200px)' } },
+  ]);
+  const a = el('div', { className: 'a' });
+  const calc = el('div', { className: 'calc' });
+  assert.deepEqual(r.getFlexBasis(a, { viewport: VP }), { unit: '%', value: 50 });
+  assert.deepEqual(r.getFlexBasis(a), { unit: '%', value: 50 });
+  assert.deepEqual(r.getFlexBasis(calc, { viewport: VP }), { unit: 'px', value: 300 });
+  assert.deepEqual(r.getFlexBasis(calc, { viewport: { width: 800, height: 800 } }), { unit: 'px', value: 200 });
+  assert.deepEqual(r.getFlexBasis(calc, { viewport: VP }), { unit: 'px', value: 300 });
+  assert.equal(r.getFlexBasis(textNode('x'), { viewport: VP }), null);
+  assert.equal(r.getFlexBasis(null, { viewport: VP }), null);
+  const hooks = createResolverLayoutHooks(r, { viewport: VP });
+  assert.deepEqual(hooks.getFlexBasis(a, VP), { unit: '%', value: 50 });
+  assert.deepEqual(hooks.getFlexBasis(calc, VP), { unit: 'px', value: 300 });
+});
+
+test('createResolverLayoutHooks feeds resolved flex-basis into the air-layout flex algorithm', () => {
+  const r = new StyleResolver();
+  r.setRules([
+    { selector: '.row', declarations: { display: 'flex', width: '400px', height: '100px' } },
+    { selector: '.item', declarations: { flex: '0 0 50%', width: '10px', height: '20px' } },
+    { selector: '.item2', declarations: { flex: '0 0 25%', width: '10px', height: '20px' } },
+  ]);
+  const item = el('div', { className: 'item' });
+  const item2 = el('div', { className: 'item2' });
+  const row = el('div', { className: 'row', children: [item, item2] });
+  const root = doc([row]);
+  const VP400 = { width: 400, height: 200 };
+  const resolved = r.resolveTree(root, { viewport: VP400 });
+  assert.deepEqual(r.getFlexBasis(item, { viewport: VP400 }), { unit: '%', value: 50 });
+  const hooks = createResolverLayoutHooks(r, { viewport: VP400 });
+  assert.deepEqual(hooks.getFlexBasis(item, VP400), { unit: '%', value: 50 });
+  assert.deepEqual(hooks.getFlexBasis(item2, VP400), { unit: '%', value: 25 });
+  const callContext = buildLayoutCallContext(
+    { viewport: VP400, getStyleRecord: (node) => resolved.styles.get(node) },
+    hooks,
+    {},
+  );
+  const result = createLayoutEngine({}).layoutTree(root, callContext);
+  assert.equal(result.nodes.get(item).w, 200, 'flex-basis 50% of the 400px row');
+  assert.equal(result.nodes.get(item).x, 0);
+  assert.equal(result.nodes.get(item2).w, 100, 'flex-basis 25% of the 400px row');
+  assert.equal(result.nodes.get(item2).x, 200);
+});
+
+test('negative calc flex-basis is ignored consistently with constant negative calc', () => {
+  const r = new StyleResolver();
+  r.setRules([
+    { selector: '.base', declarations: { flexBasis: '100px' } },
+    { selector: '.negconst', declarations: { flexBasis: 'calc(10px - 30px)' } },
+    { selector: '.negpct', declarations: { flexBasis: 'calc(50% - 2000px)' } },
+    { selector: '.negem', declarations: { fontSize: '16px', flexBasis: 'calc(1em - 20px)' } },
+    { selector: '.posem', declarations: { fontSize: '30px', flexBasis: 'calc(1em - 20px)' } },
+    { selector: '.baseflex', declarations: { flex: '2 0 30px' } },
+    { selector: '.negshort', declarations: { flex: '1 1 calc(50% - 2000px)' } },
+    { selector: '.onlynegconst', declarations: { flexBasis: 'calc(10px - 30px)' } },
+    { selector: '.onlynegpct', declarations: { flexBasis: 'calc(50% - 2000px)' } },
+    { selector: '.onlynegshort', declarations: { flex: '1 1 calc(50% - 2000px)' } },
+  ]);
+  const mk = (cls) => el('div', { className: cls });
+  const overConst = mk('base negconst');
+  const overPct = mk('base negpct');
+  const overEm = mk('base negem');
+  const overShort = mk('baseflex negshort');
+  const posEm = mk('posem');
+  const onlyConst = mk('onlynegconst');
+  const onlyPct = mk('onlynegpct');
+  const onlyShort = mk('onlynegshort');
+  const res = r.resolveTree(doc([overConst, overPct, overEm, overShort, posEm, onlyConst, onlyPct, onlyShort]), { viewport: VP });
+  assert.deepEqual(r.getFlexBasis(overConst), { unit: 'px', value: 100 });
+  assert.deepEqual(r.getFlexBasis(overPct), { unit: 'px', value: 100 });
+  assert.deepEqual(r.getFlexBasis(overEm), { unit: 'px', value: 100 });
+  assert.deepEqual(r.getFlexBasis(overShort), { unit: 'px', value: 30 });
+  const shortRecord = res.styles.get(overShort);
+  assert.equal(shortRecord.f32[STYLE_U32.FLEX_GROW], 2, 'rejected shorthand does not write grow');
+  assert.equal(shortRecord.f32[STYLE_U32.FLEX_SHRINK], 0, 'rejected shorthand does not write shrink');
+  assert.deepEqual(r.getFlexBasis(posEm), { unit: 'px', value: 10 });
+  assert.equal(r.getFlexBasis(onlyConst), null);
+  assert.equal(r.getFlexBasis(onlyPct), null);
+  assert.equal(r.getFlexBasis(onlyShort), null);
+
+  const pctNode = mk('onlynegpct');
+  r.resolveTree(pctNode, { viewport: { width: 5000, height: 800 } });
+  assert.deepEqual(r.getFlexBasis(pctNode), { unit: 'px', value: 500 }, 'same calc is valid in a wider viewport');
+});
+
+test('explicit flex-basis inherit refreshes after a DIRTY.STYLE-only parent change', () => {
+  const r = new StyleResolver();
+  const grandchild = el('span', { style: { flexBasis: 'inherit' } });
+  const child = el('span', { style: { flexBasis: 'inherit' }, children: [grandchild] });
+  const plain = el('span', {});
+  const p = el('div', { style: { flexBasis: '10px' }, children: [child, plain] });
+  r.resolveTree(p, { viewport: VP });
+  assert.deepEqual(r.getFlexBasis(child), { unit: 'px', value: 10 });
+  assert.deepEqual(r.getFlexBasis(grandchild), { unit: 'px', value: 10 });
+  assert.equal(r.getFlexBasis(plain), null);
+
+  p.style = { flexBasis: '40px' };
+  const updated = r.resolveDirty([{ node: p, mask: DIRTY.STYLE }], { viewport: VP });
+  assert.deepEqual(r.getFlexBasis(child), { unit: 'px', value: 40 });
+  assert.deepEqual(r.getFlexBasis(grandchild), { unit: 'px', value: 40 });
+  assert.ok(updated.recomputedNodes.includes(child), 'inherit child recomputed');
+  assert.ok(updated.recomputedNodes.includes(grandchild), 'inherit grandchild recomputed');
+
+  p.style = { flexBasis: '40px', backgroundColor: '#123456' };
+  const unchanged = r.resolveDirty([{ node: p, mask: DIRTY.STYLE }], { viewport: VP });
+  assert.equal(unchanged.recomputedCount, 1, 'unchanged flex-basis keeps descendants cached');
+  assert.equal(unchanged.recomputedNodes.includes(child), false);
+  assert.deepEqual(r.getFlexBasis(child), { unit: 'px', value: 40 });
+
+  p.style = { flex: '0 0 80px' };
+  r.resolveDirty([{ node: p, mask: DIRTY.STYLE }], { viewport: VP });
+  assert.deepEqual(r.getFlexBasis(child), { unit: 'px', value: 80 });
+  assert.deepEqual(r.getFlexBasis(grandchild), { unit: 'px', value: 80 });
 });
