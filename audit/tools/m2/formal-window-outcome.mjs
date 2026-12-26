@@ -32,8 +32,11 @@
 // `toM2FormalRunnerOutcomeOptions()` splits a validated windowOutcome into the
 // exact option subset M387 accepts (windowTelemetry / sampleCounts); the other
 // validated fields (exitCode / pageErrorsTotal / functionalPass /
-// browserRootPid / fatalError) are kept for the launch envelope diagnostics
-// and are NOT injected into the runner (M387 computes them in-window).
+// browserRootPid / fatalError) are dropped by that splitter, are NOT injected
+// into the runner (M387 computes them in-window), and their values are never
+// surfaced in the launcher envelope — only their names appear in
+// summary.windowOutcome.fields; the values themselves are returned only by
+// aggregateM2FormalWindowOutcome()/buildM2FormalWindowOutcome().
 //
 // Pure JS: no node:* imports, no file writes, no browser, no lock handling.
 //

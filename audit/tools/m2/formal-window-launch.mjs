@@ -27,8 +27,10 @@
 //       sampleCounts options; missing fields stay absent (fail-closed null /
 //       false / missing blocks) and never become fabricated zeros;
 //     - then calls the M387 runner (runM2FormalWindowEndToEnd by default) with
-//       dryRun=false or dryRun=true (default dry-run, zero probe/fs/clock/
-//       driver invocation).
+//       dryRun=false or dryRun=true (default dry-run: no runner/callback/
+//       probe/driver/clock invocation and no writes; the only possible fs
+//       work is the read-only frozen-baseline resolution inside the default
+//       lock callbacks).
 //
 // What this module is / is not
 // ----------------------------
@@ -211,12 +213,15 @@ function isAbortSignalLike(value) {
 }
 
 // ---------------------------------------------------------------------------
-// Plan assembly (no runner call, no callback invocation, no fs access)
+// Plan assembly (no runner call, no callback invocation; the only fs work
+// is the read-only frozen-baseline resolution inside the default callbacks)
 // ---------------------------------------------------------------------------
 
 /**
  * Assemble flat M387 runner options for the in-process M2 formal window launch.
- * Pure planning: never calls the runner, probes, drivers, fs or clock.
+ * Pure planning: never calls the runner, probes, drivers or clock; with
+ * default callbacks it resolves the frozen probeBaseline read-only (asset
+ * path resolution + baseline JSON read) — no file writes, locks or browser.
  *
  * @param {object} [options]
  * @returns {Promise<object>} { ok, errors, warnings, notes, runnerOptions, runnerFn, summary }
@@ -290,7 +295,7 @@ export async function buildM2FormalWindowLaunchPlan(options = {}) {
     }
   }
 
-  // ---- dryRun (default true: plan only, zero side effects) ----
+  // ---- dryRun (default true: plan only, no invocation / no writes) ----
   let dryRun = M2_FORMAL_WINDOW_LAUNCH_DEFAULTS.dryRun;
   const dryField = readOwn(raw, 'dryRun');
   if (dryField.present && dryField.value !== undefined) {
@@ -811,7 +816,7 @@ export async function buildM2FormalWindowLaunchPlan(options = {}) {
   };
 
   notes.push('in-process launcher：锁、探针、六驱动与 outerMeta 裁决全部由 M387/M378/M360 执行；不嵌套 wrapper，不写文件，不启动浏览器');
-  if (dryRun) notes.push('dry-run：仅组装计划；未调用任何回调/驱动/探针/fs/时钟');
+  if (dryRun) notes.push('dry-run：仅组装计划；未调用任何回调/驱动/探针/时钟且未写文件（唯一可能的 fs 访问是默认锁回调内只读冻结基线 JSON 解析）');
 
   return {
     ok: true,
