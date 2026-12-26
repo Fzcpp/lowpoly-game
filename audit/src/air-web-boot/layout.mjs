@@ -9,9 +9,11 @@
  *   `attachAssembly(assembly)` wraps `assembly.layoutEngine.layoutTree` (the runtime holds
  *   the same engine object through its prototype chain) and captures the returned
  *   `{ nodes: Map<node, box> }` snapshot into a WeakMap keyed by node.
- * - `pairDocuments(bootDoc, assemblyDoc)` maps boot document nodes to the structurally
- *   corresponding assembly nodes (same tag/index order) so layout boxes captured for the
- *   assembly tree resolve for the live game document nodes used by webhost and air-input.
+ * - `options.resolveNode(liveNode)` (optionally supplied by boot's document synchronizer)
+ *   maps boot document nodes to their live assembly counterparts; when absent, the module
+ *   falls back to pairing `bootDoc` -> `assemblyDoc` structurally (`pairDocuments`).
+ * - Every capture replaces the previous box snapshot so nodes omitted from a later layout
+ *   pass (for example `display: none` subtrees) never keep stale geometry.
  * - Until a layout snapshot exists (or for script-created nodes outside the serialized
  *   assembly HTML), the provider falls back to an injected `fallback(node)` layout function
  *   and finally to a viewport-sized rect for the root elements (documentElement/body).
@@ -183,8 +185,10 @@ export function createLayoutFeedback(options = {}) {
     ? options.getViewport
     : () => ({ width: 800, height: 600, dpr: 1 });
   const fallback = options.fallback !== undefined && options.fallback !== null ? options.fallback : null;
+  const resolveNode = typeof options.resolveNode === 'function' ? options.resolveNode : null;
+  const getPairedCount = typeof options.getPairedCount === 'function' ? options.getPairedCount : null;
 
-  const boxes = new WeakMap();
+  let boxes = new WeakMap();
   const pairs = new WeakMap();
   const previousProvider = doc ? doc._layoutProvider : null;
   let attached = false;
@@ -193,6 +197,7 @@ export function createLayoutFeedback(options = {}) {
   const stats = { captures: 0, boxes: 0, providerCalls: 0, hits: 0, fallbackHits: 0, rootFallback: 0, misses: 0 };
 
   function captureLayoutResult(result) {
+    const nextBoxes = new WeakMap();
     let map = iterableLayoutMap(result);
     let count = 0;
     if (map) {
@@ -200,7 +205,7 @@ export function createLayoutFeedback(options = {}) {
         if (!node || typeof node !== 'object') continue;
         const rect = normalizeRectOutput(raw);
         if (!rect) continue;
-        boxes.set(node, rect);
+        nextBoxes.set(node, rect);
         count += 1;
       }
     } else if (Array.isArray(result)) {
@@ -211,13 +216,19 @@ export function createLayoutFeedback(options = {}) {
         if (!node || typeof node !== 'object') continue;
         const rect = normalizeRectOutput(raw);
         if (!rect) continue;
-        boxes.set(node, rect);
+        nextBoxes.set(node, rect);
         count += 1;
       }
     }
+    boxes = nextBoxes;
     stats.captures += 1;
     stats.boxes += count;
     return count;
+  }
+
+  function invalidateBoxes() {
+    boxes = new WeakMap();
+    return true;
   }
 
   function rootFallback(node) {
@@ -237,7 +248,18 @@ export function createLayoutFeedback(options = {}) {
   function getRect(node) {
     stats.providerCalls += 1;
     if (!node || typeof node !== 'object') return null;
-    const target = pairs.has(node) ? pairs.get(node) : node;
+    let target = node;
+    if (resolveNode) {
+      let resolved = null;
+      try {
+        resolved = resolveNode(node);
+      } catch {
+        resolved = null;
+      }
+      if (resolved && typeof resolved === 'object') target = resolved;
+    } else if (pairs.has(node)) {
+      target = pairs.get(node);
+    }
     const captured = boxes.get(target);
     if (captured) {
       stats.hits += 1;
@@ -267,7 +289,7 @@ export function createLayoutFeedback(options = {}) {
 
   function attachAssembly(assembly) {
     if (!assembly || typeof assembly !== 'object') return 0;
-    if (assembly.doc && doc && assembly.doc !== doc) {
+    if (!resolveNode && assembly.doc && doc && assembly.doc !== doc) {
       pairedCount = pairDocuments(doc, assembly.doc, pairs);
     }
     const engine = assembly.layoutEngine;
@@ -320,7 +342,16 @@ export function createLayoutFeedback(options = {}) {
     detach,
     isAttached: () => attached,
     getStats() {
-      return { ...stats, attached, pairedNodes: pairedCount };
+      let effectivePaired = pairedCount;
+      if (getPairedCount) {
+        try {
+          const reported = getPairedCount();
+          if (typeof reported === 'number' && Number.isFinite(reported)) effectivePaired = reported;
+        } catch {
+          // Keep the structural pairing fallback count.
+        }
+      }
+      return { ...stats, attached, pairedNodes: effectivePaired };
     },
   };
 }
