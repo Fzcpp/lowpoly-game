@@ -254,3 +254,186 @@ test('timer argument validation and delay clamping', () => {
   assert.deepEqual(calls, ['neg', 'nan']);
   host.dispose();
 });
+
+function createWallClockPlatform(initialWall) {
+  let wall = initialWall;
+  let nextId = 1;
+  const frames = new Map();
+  return {
+    now: () => wall,
+    requestFrame(cb) {
+      const id = nextId;
+      nextId += 1;
+      frames.set(id, cb);
+      return id;
+    },
+    cancelFrame(id) { frames.delete(id); },
+    setWall(value) { wall = value; },
+    advanceWall(ms) { wall += ms; },
+    runFrames(timestamp) {
+      const entries = [...frames.entries()];
+      frames.clear();
+      for (const [, cb] of entries) cb(timestamp);
+      return entries.length;
+    },
+    pendingFrames() { return frames.size; },
+  };
+}
+
+test('default queue compares deadlines with now(), not rAF timestamps (wall clock + small timestamps)', () => {
+  const platform = createWallClockPlatform(1767200000000);
+  const host = createAirWebHost({ doc: blankDoc(), platform, viewport: VIEWPORT });
+  const calls = [];
+  host.setTimeout(() => calls.push(['timeout', host.performance.now()]), 10);
+  assert.equal(host.pendingTimers(), 1);
+  assert.equal(platform.pendingFrames(), 1);
+
+  platform.runFrames(250);
+  assert.deepEqual(calls, []);
+  assert.equal(host.pendingTimers(), 1);
+
+  platform.advanceWall(5);
+  platform.runFrames(260);
+  assert.deepEqual(calls, []);
+
+  platform.advanceWall(5);
+  platform.runFrames(0);
+  assert.deepEqual(calls, [['timeout', 1767200000010]]);
+  assert.equal(host.pendingTimers(), 0);
+  assert.equal(platform.pendingFrames(), 0);
+  host.dispose();
+});
+
+test('delayed frames re-arm intervals from now() without a catch-up storm', () => {
+  const platform = createWallClockPlatform(0);
+  const host = createAirWebHost({ doc: blankDoc(), platform, viewport: VIEWPORT });
+  const ticks = [];
+  host.setInterval(() => ticks.push(platform.now()), 10);
+
+  platform.setWall(100);
+  platform.runFrames(250);
+  assert.deepEqual(ticks, [100]);
+  assert.equal(host.pendingTimers(), 1);
+
+  platform.runFrames(300);
+  platform.runFrames(400);
+  assert.deepEqual(ticks, [100]);
+
+  platform.setWall(109);
+  platform.runFrames(500);
+  assert.deepEqual(ticks, [100]);
+
+  platform.setWall(110);
+  platform.runFrames(0);
+  assert.deepEqual(ticks, [100, 110]);
+
+  platform.setWall(500);
+  platform.runFrames(0);
+  assert.deepEqual(ticks, [100, 110, 500]);
+  host.dispose();
+});
+
+test('platform without requestFrame falls back to env timers for timeout, interval and rAF', () => {
+  const scheduler = createFakeScheduler(0);
+  const platform = {
+    now: () => scheduler.now(),
+    getViewport: () => ({ width: 800, height: 600, dpr: 1 }),
+  };
+  const env = {
+    setTimeout: (cb, ms) => scheduler.setTimeout(cb, ms),
+    clearTimeout: (id) => scheduler.clearTimeout(id),
+  };
+  const host = createAirWebHost({ doc: blankDoc(), platform, env, viewport: VIEWPORT });
+  const calls = [];
+  host.setTimeout((value) => calls.push([value, scheduler.now()]), 10, 't');
+  assert.equal(host.pendingTimers(), 1);
+  assert.equal(scheduler.pendingTimers(), 1);
+  scheduler.advance(9);
+  assert.deepEqual(calls, []);
+  scheduler.advance(1);
+  assert.deepEqual(calls, [['t', 10]]);
+  assert.equal(host.pendingTimers(), 0);
+  assert.equal(scheduler.pendingTimers(), 0);
+
+  const ticks = [];
+  const intervalId = host.setInterval(() => ticks.push(scheduler.now()), 30);
+  assert.equal(host.pendingTimers(), 1);
+  scheduler.advance(30);
+  scheduler.advance(30);
+  scheduler.advance(30);
+  assert.deepEqual(ticks, [40, 70, 100]);
+  host.clearInterval(intervalId);
+  assert.equal(host.pendingTimers(), 0);
+  assert.equal(scheduler.pendingTimers(), 0);
+  scheduler.advance(120);
+  assert.deepEqual(ticks, [40, 70, 100]);
+
+  const frames = [];
+  host.requestAnimationFrame((time) => frames.push(time));
+  assert.equal(host.pendingTimers(), 1);
+  scheduler.advance(15);
+  assert.deepEqual(frames, []);
+  scheduler.advance(1);
+  assert.deepEqual(frames, [236]);
+  assert.equal(host.pendingTimers(), 0);
+  assert.equal(scheduler.pendingTimers(), 0);
+
+  const cancelled = [];
+  const cancelId = host.requestAnimationFrame(() => cancelled.push('never'));
+  assert.equal(scheduler.pendingTimers(), 1);
+  host.cancelAnimationFrame(cancelId);
+  assert.equal(host.pendingTimers(), 0);
+  assert.equal(scheduler.pendingTimers(), 0);
+  scheduler.advance(50);
+  assert.deepEqual(cancelled, []);
+
+  const timeoutCalls = [];
+  const timeoutId = host.setTimeout(() => timeoutCalls.push('never'), 25);
+  assert.equal(scheduler.pendingTimers(), 1);
+  host.clearTimeout(timeoutId);
+  assert.equal(host.pendingTimers(), 0);
+  assert.equal(scheduler.pendingTimers(), 0);
+  scheduler.advance(100);
+  assert.deepEqual(timeoutCalls, []);
+
+  host.dispose();
+  assert.equal(scheduler.pendingTimers(), 0);
+});
+
+test('platform without requestFrame falls back to platform.setTimeout timers', () => {
+  const scheduler = createFakeScheduler(50);
+  const platform = {
+    now: () => scheduler.now(),
+    setTimeout: (cb, ms) => scheduler.setTimeout(cb, ms),
+    clearTimeout: (id) => scheduler.clearTimeout(id),
+  };
+  const host = createAirWebHost({ doc: blankDoc(), platform, viewport: VIEWPORT });
+  const calls = [];
+  host.setTimeout(() => calls.push(scheduler.now()), 15);
+  scheduler.advance(15);
+  assert.deepEqual(calls, [65]);
+  host.dispose();
+});
+
+test('host timer source can be injected via options.timers without a platform clock', () => {
+  const scheduler = createFakeScheduler(0);
+  const host = createAirWebHost({
+    doc: blankDoc(),
+    viewport: VIEWPORT,
+    timers: {
+      setTimeout: (cb, ms) => scheduler.setTimeout(cb, ms),
+      clearTimeout: (id) => scheduler.clearTimeout(id),
+    },
+  });
+  const calls = [];
+  host.setTimeout(() => calls.push('a'), 5);
+  host.setInterval(() => calls.push('i'), 20);
+  scheduler.advance(5);
+  assert.deepEqual(calls, ['a']);
+  scheduler.advance(20);
+  assert.deepEqual(calls, ['a', 'i']);
+  scheduler.advance(20);
+  assert.deepEqual(calls, ['a', 'i', 'i']);
+  host.dispose();
+  assert.equal(scheduler.pendingTimers(), 0);
+});

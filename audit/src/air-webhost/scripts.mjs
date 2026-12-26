@@ -1,16 +1,20 @@
 /**
  * Script collection and execution for the virtual document.
  *
- * - Collects <script> elements in document order (pre-order walk of the VNode tree).
+ * - Collects <script> elements in document order (pre-order walk from the document
+ *   root so scripts directly under the document are included).
  * - Classic scripts execute in document order: inline code synchronously via the
- *   injected evaluator, external scripts through the injected loader (UTF-8 bytes
- *   decoded in pure JS, relative URLs resolved against the virtual location).
+ *   injected evaluator, external scripts through the injected loader (loadBytes,
+ *   loadScript, fetchBytes, or an injected fetch; UTF-8 bytes decoded in pure JS,
+ *   Response-like results supported with non-ok failures rejected, relative URLs
+ *   resolved against the document <base href> / virtual location).
  * - Module scripts (type="module") defer until after every classic script and then
  *   run in document order. Static import/export and dynamic import syntax are not
  *   supported: the script fails with a structured MODULE_IMPORT_EXPORT_UNSUPPORTED
  *   error instead of reaching the evaluator.
- * - After scripts finish, DOMContentLoaded dispatches on the document (bubbling to
- *   window listeners), then load dispatches on the window (and window.onload).
+ * - After scripts finish, DOMContentLoaded dispatches on the document (window
+ *   capture runs before document listeners, window bubble after them), then load
+ *   dispatches on the window (and window.onload).
  * - Script load/evaluation errors are reported through the injected reportError
  *   callback (window error event + host error list) and subsequent scripts continue
  *   unless stopOnError is set.
@@ -24,25 +28,68 @@
 import { VEvent } from '../air-vnode/events.mjs';
 import { resolveUrl } from './url.mjs';
 
+function tagLowerOf(node) {
+  return typeof node._tagLower === 'string'
+    ? node._tagLower
+    : String(node.tagName || node.nodeName || '').toLowerCase();
+}
+
+function walkDocumentOrder(doc, visit) {
+  if (!doc) return;
+  if (Array.isArray(doc.childNodes) && doc.childNodes.length > 0) {
+    const walk = (node) => {
+      if (!node || visit(node) === false) return;
+      const kids = node.childNodes;
+      if (kids && kids.length) {
+        for (let i = 0; i < kids.length; i += 1) walk(kids[i]);
+      }
+    };
+    walk(doc);
+    return;
+  }
+  if (doc.documentElement) {
+    const walk = (node) => {
+      if (!node || visit(node) === false) return;
+      const kids = node.childNodes;
+      if (kids && kids.length) {
+        for (let i = 0; i < kids.length; i += 1) walk(kids[i]);
+      }
+    };
+    walk(doc.documentElement);
+  }
+}
+
 export function collectScriptElements(doc) {
   const out = [];
   if (!doc) return out;
-  const root = doc.documentElement || doc;
-  const walk = (node) => {
-    if (!node) return;
-    if (node.nodeType === 1) {
-      const lower = typeof node._tagLower === 'string'
-        ? node._tagLower
-        : String(node.tagName || node.nodeName || '').toLowerCase();
-      if (lower === 'script') out.push(node);
-    }
-    const kids = node.childNodes;
-    if (kids && kids.length) {
-      for (let i = 0; i < kids.length; i += 1) walk(kids[i]);
-    }
-  };
-  walk(root);
+  walkDocumentOrder(doc, (node) => {
+    if (node.nodeType === 1 && tagLowerOf(node) === 'script') out.push(node);
+    return true;
+  });
   return out;
+}
+
+function findFirstBaseHref(doc) {
+  if (!doc) return null;
+  let found = null;
+  walkDocumentOrder(doc, (node) => {
+    if (found !== null) return false;
+    if (node.nodeType === 1 && tagLowerOf(node) === 'base') {
+      const href = attrOf(node, 'href');
+      if (href !== null && href.trim() !== '') {
+        found = href;
+        return false;
+      }
+    }
+    return true;
+  });
+  return found;
+}
+
+function resolveDocumentBase(doc, pageHref) {
+  const baseHref = findFirstBaseHref(doc);
+  if (baseHref === null) return pageHref;
+  return resolveUrl(baseHref, pageHref);
 }
 
 const JS_MIME_TYPES = new Set([
@@ -233,6 +280,22 @@ export function decodeUtf8Bytes(input) {
   return out;
 }
 
+function isResponseLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  return typeof value.arrayBuffer === 'function' || typeof value.text === 'function';
+}
+
+function responseLoadError(response, url) {
+  const status = response && response.status !== undefined ? response.status : null;
+  const detail = status !== null && status !== undefined && status !== ''
+    ? `fetch failed (${status}) for ${url}`
+    : `fetch failed for ${url}`;
+  const err = new Error(detail);
+  err.code = 'SCRIPT_LOAD_ERROR';
+  err.status = status;
+  return err;
+}
+
 function isThenable(value) {
   return !!value && (typeof value === 'object' || typeof value === 'function') && typeof value.then === 'function';
 }
@@ -246,6 +309,7 @@ function isThenable(value) {
  * @param {() => string} context.getHref current virtual location href
  * @param {(event: object) => boolean} context.dispatchWindowEvent
  * @param {(event: object) => boolean} context.dispatchWindowBubbled
+ * @param {(event: object) => boolean} [context.dispatchDocumentEvent]
  * @param {(input: object) => object} context.reportError host error reporter (returns error record)
  * @param {Function} [context.defaultEvaluator]
  * @param {Function} [context.defaultLoadBytes]
@@ -257,6 +321,7 @@ export function createScriptRunner(context) {
   const getHref = typeof ctx.getHref === 'function' ? ctx.getHref : () => 'about:blank';
   const dispatchWindowEvent = typeof ctx.dispatchWindowEvent === 'function' ? ctx.dispatchWindowEvent : () => true;
   const dispatchWindowBubbled = typeof ctx.dispatchWindowBubbled === 'function' ? ctx.dispatchWindowBubbled : () => true;
+  const dispatchDocumentEvent = typeof ctx.dispatchDocumentEvent === 'function' ? ctx.dispatchDocumentEvent : null;
   const reportError = typeof ctx.reportError === 'function' ? ctx.reportError : () => null;
   const defaultEvaluator = typeof ctx.defaultEvaluator === 'function' ? ctx.defaultEvaluator : null;
   const defaultLoadBytes = typeof ctx.defaultLoadBytes === 'function' ? ctx.defaultLoadBytes : null;
@@ -264,6 +329,9 @@ export function createScriptRunner(context) {
   function resolveLoader(runOptions) {
     for (const candidate of [runOptions.loadBytes, runOptions.loadScript, runOptions.fetchBytes]) {
       if (typeof candidate === 'function') return candidate;
+    }
+    if (typeof runOptions.fetch === 'function') {
+      return (url) => runOptions.fetch(url);
     }
     return defaultLoadBytes;
   }
@@ -355,9 +423,10 @@ export function createScriptRunner(context) {
     function executePlan(plan, done) {
       const entry = plan.entry;
       const pageHref = getHref();
+      const documentBase = resolveDocumentBase(doc, pageHref);
       let url = pageHref;
       if (plan.external) {
-        url = resolveUrl(plan.rawSrc, pageHref);
+        url = resolveUrl(plan.rawSrc, documentBase);
         entry.src = url;
       }
       const meta = {
@@ -408,13 +477,43 @@ export function createScriptRunner(context) {
         markExecuted();
       }
 
-      function afterLoaded(loaded) {
-        const decoded = decodeUtf8Bytes(loaded);
+      function afterData(data) {
+        const decoded = decodeUtf8Bytes(data);
         if (decoded === null) {
           done(fail(plan, 'load', unsupportedLoadedError(url), url, { code: 'SCRIPT_LOAD_ERROR', src: url }));
           return;
         }
         afterCode(decoded);
+      }
+
+      function afterResponse(response) {
+        const rejected = response.ok === false
+          || (response.ok === undefined && Number.isFinite(response.status) && response.status >= 400);
+        if (rejected) {
+          const err = responseLoadError(response, url);
+          done(fail(plan, 'load', err, url, { code: err.code, src: url }));
+          return;
+        }
+        let read;
+        try {
+          read = typeof response.arrayBuffer === 'function' ? response.arrayBuffer() : response.text();
+        } catch (err) {
+          done(failLoad(plan, url, err));
+          return;
+        }
+        if (isThenable(read)) {
+          Promise.resolve(read).then(afterData, (err) => { done(failLoad(plan, url, err)); });
+          return;
+        }
+        afterData(read);
+      }
+
+      function afterLoaded(loaded) {
+        if (isResponseLike(loaded)) {
+          afterResponse(loaded);
+          return;
+        }
+        afterData(loaded);
       }
 
       if (plan.external) {
@@ -462,8 +561,12 @@ export function createScriptRunner(context) {
       }
       if (doc && typeof doc === 'object') doc.readyState = 'interactive';
       const domContentLoaded = new VEvent('DOMContentLoaded', { bubbles: true, cancelable: false });
-      try { doc.dispatchEvent(domContentLoaded); } catch { /* document listener failures are isolated */ }
-      dispatchWindowBubbled(domContentLoaded);
+      if (dispatchDocumentEvent) {
+        try { dispatchDocumentEvent(domContentLoaded); } catch { /* document listener failures are isolated */ }
+      } else {
+        try { doc.dispatchEvent(domContentLoaded); } catch { /* document listener failures are isolated */ }
+        dispatchWindowBubbled(domContentLoaded);
+      }
 
       if (doc && typeof doc === 'object') doc.readyState = 'complete';
       const loadEvent = new VEvent('load', { bubbles: false, cancelable: false });

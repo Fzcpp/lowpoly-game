@@ -35,18 +35,24 @@ test('createAirWebHost validates options and requires a VirtualDocument', () => 
   host.dispose();
 });
 
-test('window/self/top/parent cycle and document wiring', () => {
+test('window/self cycle, embedded parent/top proxy and document wiring', () => {
   const doc = blankDoc();
   const host = createAirWebHost({ doc, viewport: DEFAULT_VIEWPORT });
   const win = host.window;
   assert.equal(win.window, win);
   assert.equal(win.self, win);
-  assert.equal(win.top, win);
-  assert.equal(win.parent, win);
   assert.equal(win.globalThis, win);
   assert.equal(win.document, doc);
   assert.equal(host.document, doc);
   assert.equal(doc.defaultView, win);
+  assert.equal(typeof win.nodeType, 'number');
+  assert.notEqual(win.parent, win);
+  assert.notEqual(win.top, win);
+  assert.equal(win.top, win.parent);
+  assert.equal(win.parent, host.parentWindow);
+  assert.equal(typeof win.parent.postMessage, 'function');
+  assert.equal(win.parent.parent, win.parent);
+  assert.equal(win.parent.top, win.parent);
   assert.equal(win.innerWidth, 800);
   assert.equal(win.innerHeight, 600);
   assert.equal(win.devicePixelRatio, 1);
@@ -362,25 +368,50 @@ test('performance.now follows injected clock, platform.now, scheduler.now or env
   fallback.dispose();
 });
 
-test('navigator provides minimal defaults and accepts env overrides', () => {
+test('navigator provides defaults including maxTouchPoints and forwards injected keys', () => {
   const host = createAirWebHost({ doc: blankDoc(), viewport: DEFAULT_VIEWPORT });
   assert.equal(host.window.navigator, host.navigator);
   assert.deepEqual({ ...host.navigator }, {
     userAgent: 'AirWebHost/1.0',
     platform: 'air',
     language: 'zh-CN',
+    maxTouchPoints: 0,
   });
   host.dispose();
 
   const custom = createAirWebHost({
     doc: blankDoc(),
     viewport: DEFAULT_VIEWPORT,
-    env: { navigator: { userAgent: 'GameShell/2', platform: '' } },
+    env: {
+      navigator: {
+        userAgent: 'GameShell/2',
+        platform: '',
+        maxTouchPoints: 5,
+        hardwareConcurrency: 8,
+        vendor: 'ACME',
+        onLine: false,
+      },
+    },
+    navigator: { language: 'en-US', vendor: 'Override' },
   });
   assert.equal(custom.navigator.userAgent, 'GameShell/2');
   assert.equal(custom.navigator.platform, 'air');
-  assert.equal(custom.navigator.language, 'zh-CN');
+  assert.equal(custom.navigator.language, 'en-US');
+  assert.equal(custom.navigator.maxTouchPoints, 5);
+  assert.equal(custom.navigator.hardwareConcurrency, 8);
+  assert.equal(custom.navigator.vendor, 'Override');
+  assert.equal(custom.navigator.onLine, false);
+  assert.equal(custom.window.navigator.maxTouchPoints, 5);
   custom.dispose();
+
+  const optionNavigator = createAirWebHost({
+    doc: blankDoc(),
+    viewport: DEFAULT_VIEWPORT,
+    navigator: { maxTouchPoints: 2, language: '' },
+  });
+  assert.equal(optionNavigator.navigator.maxTouchPoints, 2);
+  assert.equal(optionNavigator.navigator.language, 'zh-CN');
+  optionNavigator.dispose();
 });
 
 test('Event, CustomEvent and ErrorEvent constructors default to air-vnode events and accept injections', () => {
@@ -521,4 +552,413 @@ test('dispose restores defaultView, cancels cleanly and rejects new work', () =>
   assert.equal(host.disposed, true);
   assert.throws(() => host.setTimeout(() => {}, 1), /disposed/);
   assert.throws(() => host.runScripts(), /disposed/);
+});
+
+test('window capture listeners run before VNode target and bubble listeners after it', () => {
+  const doc = buildDocumentFromHtml('<html><body><div id="wrap"><button id="go">Go</button></div></body></html>');
+  const host = createAirWebHost({ doc, viewport: DEFAULT_VIEWPORT });
+  const win = host.window;
+  const button = doc.getElementById('go');
+  const wrap = doc.getElementById('wrap');
+  const log = [];
+  win.addEventListener('keydown', function onCapture(event) {
+    log.push(['win-capture', event.eventPhase, event.target === button, event.currentTarget === win, this === win]);
+  }, true);
+  win.addEventListener('keydown', (event) => {
+    log.push(['win-bubble', event.eventPhase, event.target === button, event.currentTarget === win]);
+  });
+  wrap.addEventListener('keydown', (event) => log.push(['wrap-bubble', event.eventPhase]));
+  button.addEventListener('keydown', (event) => log.push(['target', event.eventPhase, event.target === button]));
+  button.dispatchEvent(new VEvent('keydown', { bubbles: true }));
+  assert.deepEqual(log, [
+    ['win-capture', EVENT_PHASE.CAPTURING_PHASE, true, true, true],
+    ['target', EVENT_PHASE.AT_TARGET, true],
+    ['wrap-bubble', EVENT_PHASE.BUBBLING_PHASE],
+    ['win-bubble', EVENT_PHASE.BUBBLING_PHASE, true, true],
+  ]);
+  host.dispose();
+});
+
+test('window capture still fires when a descendant stops propagation; non-bubbling events skip window bubble', () => {
+  const doc = buildDocumentFromHtml('<html><body><div id="wrap"><button id="go">Go</button></div></body></html>');
+  const host = createAirWebHost({ doc, viewport: DEFAULT_VIEWPORT });
+  const win = host.window;
+  const button = doc.getElementById('go');
+  const log = [];
+  win.addEventListener('click', (event) => log.push(['win-capture', event.eventPhase]), true);
+  win.addEventListener('click', (event) => log.push(['win-bubble', event.eventPhase]));
+  button.addEventListener('click', (event) => {
+    log.push(['target', event.eventPhase]);
+    event.stopPropagation();
+  });
+  button.dispatchEvent(new VEvent('click', { bubbles: true }));
+  assert.deepEqual(log, [
+    ['win-capture', EVENT_PHASE.CAPTURING_PHASE],
+    ['target', EVENT_PHASE.AT_TARGET],
+  ]);
+
+  const blurLog = [];
+  win.addEventListener('blur', (event) => blurLog.push(['win-capture', event.eventPhase, event.bubbles]), true);
+  win.addEventListener('blur', (event) => blurLog.push(['win-bubble', event.eventPhase]));
+  button.addEventListener('blur', (event) => blurLog.push(['target', event.eventPhase, event.bubbles]));
+  button.dispatchEvent(new VEvent('blur', { bubbles: false }));
+  assert.deepEqual(blurLog, [
+    ['win-capture', EVENT_PHASE.CAPTURING_PHASE, false],
+    ['target', EVENT_PHASE.AT_TARGET, false],
+  ]);
+  host.dispose();
+});
+
+test('window listener stopPropagation and stopImmediatePropagation semantics on descendants', () => {
+  const doc = buildDocumentFromHtml('<html><body><button id="go">Go</button></body></html>');
+  const host = createAirWebHost({ doc, viewport: DEFAULT_VIEWPORT });
+  const win = host.window;
+  const button = doc.getElementById('go');
+
+  const captureStop = [];
+  win.addEventListener('keydown', (event) => {
+    captureStop.push('win-capture-stop');
+    event.stopPropagation();
+  }, true);
+  win.addEventListener('keydown', () => captureStop.push('win-capture-2'), true);
+  win.addEventListener('keydown', () => captureStop.push('win-bubble'));
+  button.addEventListener('keydown', () => captureStop.push('target'));
+  button.dispatchEvent(new VEvent('keydown', { bubbles: true }));
+  assert.deepEqual(captureStop, ['win-capture-stop', 'win-capture-2']);
+
+  const sameTarget = [];
+  win.addEventListener('bubble', (event) => {
+    sameTarget.push('b1');
+    event.stopPropagation();
+  });
+  win.addEventListener('bubble', () => sameTarget.push('b2'));
+  button.addEventListener('bubble', () => sameTarget.push('target'));
+  button.dispatchEvent(new VEvent('bubble', { bubbles: true }));
+  assert.deepEqual(sameTarget, ['target', 'b1', 'b2']);
+
+  const immediate = [];
+  win.addEventListener('imm', (event) => {
+    immediate.push('b1');
+    event.stopImmediatePropagation();
+  });
+  win.addEventListener('imm', () => immediate.push('b2'));
+  button.addEventListener('imm', () => immediate.push('target'));
+  button.dispatchEvent(new VEvent('imm', { bubbles: true }));
+  assert.deepEqual(immediate, ['target', 'b1']);
+  host.dispose();
+});
+
+test('window listener errors during VNode bubbling are reported and do not stop dispatch', () => {
+  const doc = buildDocumentFromHtml('<html><body><button id="go">Go</button></body></html>');
+  const host = createAirWebHost({ doc, viewport: DEFAULT_VIEWPORT });
+  const win = host.window;
+  const button = doc.getElementById('go');
+  let after = 0;
+  win.addEventListener('click', () => { throw new Error('capture listener boom'); }, true);
+  win.addEventListener('click', () => { after += 1; });
+  button.addEventListener('click', () => { after += 10; });
+  button.dispatchEvent(new VEvent('click', { bubbles: true }));
+  assert.equal(after, 11);
+  assert.equal(host.console.errors(), 1);
+  assert.match(String(host.console.entries[0].args[0]), /window event listener threw/);
+  host.dispose();
+});
+
+test('document-targeted events propagate through window capture and bubble phases', () => {
+  const doc = blankDoc();
+  const host = createAirWebHost({ doc, viewport: DEFAULT_VIEWPORT });
+  const win = host.window;
+  const log = [];
+  win.addEventListener('custom', (event) => log.push(['win-capture', event.eventPhase, event.target === doc, event.currentTarget === win]), true);
+  doc.addEventListener('custom', (event) => log.push(['doc', event.eventPhase, event.target === doc, event.currentTarget === doc]));
+  win.addEventListener('custom', (event) => log.push(['win-bubble', event.eventPhase, event.target === doc, event.currentTarget === win]));
+  doc.dispatchEvent(new VEvent('custom', { bubbles: true }));
+  assert.deepEqual(log, [
+    ['win-capture', EVENT_PHASE.CAPTURING_PHASE, true, true],
+    ['doc', EVENT_PHASE.AT_TARGET, true, true],
+    ['win-bubble', EVENT_PHASE.BUBBLING_PHASE, true, true],
+  ]);
+
+  const blurLog = [];
+  win.addEventListener('blur', (event) => blurLog.push(['win-capture', event.eventPhase]), true);
+  win.addEventListener('blur', (event) => blurLog.push(['win-bubble', event.eventPhase]));
+  doc.addEventListener('blur', (event) => blurLog.push(['doc', event.eventPhase]));
+  doc.dispatchEvent(new VEvent('blur', { bubbles: false }));
+  assert.deepEqual(blurLog, [
+    ['win-capture', EVENT_PHASE.CAPTURING_PHASE],
+    ['doc', EVENT_PHASE.AT_TARGET],
+  ]);
+
+  const stopLog = [];
+  win.addEventListener('stopme', (event) => {
+    stopLog.push('win-capture');
+    event.stopPropagation();
+  }, true);
+  doc.addEventListener('stopme', () => stopLog.push('doc'));
+  win.addEventListener('stopme', () => stopLog.push('win-bubble'));
+  doc.dispatchEvent(new VEvent('stopme', { bubbles: true }));
+  assert.deepEqual(stopLog, ['win-capture']);
+
+  const stopAtDoc = [];
+  win.addEventListener('docstop', () => stopAtDoc.push('win-capture'), true);
+  doc.addEventListener('docstop', (event) => {
+    stopAtDoc.push('doc');
+    event.stopPropagation();
+  });
+  win.addEventListener('docstop', () => stopAtDoc.push('win-bubble'));
+  doc.dispatchEvent(new VEvent('docstop', { bubbles: true }));
+  assert.deepEqual(stopAtDoc, ['win-capture', 'doc']);
+  host.dispose();
+});
+
+test('direct window dispatch runs capture and bubble listeners at AT_TARGET in registration order', () => {
+  const host = createAirWebHost({ doc: blankDoc(), viewport: DEFAULT_VIEWPORT });
+  const win = host.window;
+  const log = [];
+  win.addEventListener('direct', (event) => log.push(['first', event.eventPhase, event.target === win, event.currentTarget === win]));
+  win.addEventListener('direct', (event) => log.push(['second', event.eventPhase]), true);
+  win.dispatchEvent(new VEvent('direct', { bubbles: true }));
+  assert.deepEqual(log, [
+    ['first', EVENT_PHASE.AT_TARGET, true, true],
+    ['second', EVENT_PHASE.AT_TARGET],
+  ]);
+  host.dispose();
+});
+
+test('embedded parent proxy captures postMessage, close is callable and embedded detection works', () => {
+  const posted = [];
+  const closeCalls = [];
+  const host = createAirWebHost({
+    doc: blankDoc(),
+    viewport: DEFAULT_VIEWPORT,
+    onPostMessage: (message, targetOrigin) => posted.push([message, targetOrigin]),
+    onClose: () => closeCalls.push('closed'),
+  });
+  const win = host.window;
+  const embedded = win.parent !== win;
+  assert.equal(embedded, true);
+  assert.equal(win.top !== win, true);
+
+  if (embedded) win.parent.postMessage({ type: 'lowpoly:ready', score: 3 }, '*');
+  assert.deepEqual(posted, [[{ type: 'lowpoly:ready', score: 3 }, '*']]);
+  assert.equal(host.postedMessages.length, 1);
+  assert.deepEqual(host.postedMessages[0].message, { type: 'lowpoly:ready', score: 3 });
+  assert.equal(host.postedMessages[0].targetOrigin, '*');
+  assert.equal(typeof host.postedMessages[0].at, 'number');
+
+  win.top.postMessage({ type: 'lowpoly:exit' }, 'https://hub.example');
+  win.parent.postMessage('default-origin');
+  assert.equal(host.postedMessages.length, 3);
+  assert.equal(host.postedMessages[1].message.type, 'lowpoly:exit');
+  assert.equal(host.postedMessages[1].targetOrigin, 'https://hub.example');
+  assert.equal(host.postedMessages[2].targetOrigin, '*');
+  assert.deepEqual(posted.slice(1), [
+    [{ type: 'lowpoly:exit' }, 'https://hub.example'],
+    ['default-origin', '*'],
+  ]);
+
+  assert.equal(win.closed, false);
+  assert.equal(host.closed, false);
+  win.close();
+  assert.equal(win.closed, true);
+  assert.equal(host.closed, true);
+  win.close();
+  host.close();
+  assert.deepEqual(closeCalls, ['closed']);
+  host.dispose();
+
+  const envPosted = [];
+  const viaEnv = createAirWebHost({
+    doc: blankDoc(),
+    viewport: DEFAULT_VIEWPORT,
+    env: { postMessage: (message, origin) => envPosted.push([message, origin]) },
+  });
+  viaEnv.window.parent.postMessage({ type: 'lowpoly:exit' }, '*');
+  assert.deepEqual(envPosted, [[{ type: 'lowpoly:exit' }, '*']]);
+  viaEnv.dispose();
+});
+
+test('window.postMessage delivers a message event asynchronously to listeners and onmessage', () => {
+  const platform = createFakePlatform({ start: 0 });
+  const host = createAirWebHost({ doc: blankDoc(), platform, viewport: DEFAULT_VIEWPORT });
+  const win = host.window;
+  const seen = [];
+  win.addEventListener('message', (event) => seen.push(['listener', event.data, event.origin, event.source === win]));
+  win.onmessage = (event) => seen.push(['onmessage', event.data, event.origin]);
+  win.postMessage({ hello: 1 }, '*');
+  assert.deepEqual(seen, []);
+  assert.equal(host.selfMessages.length, 1);
+  assert.equal(host.selfMessages[0].targetOrigin, '*');
+  const delivered = platform.runFrames();
+  assert.equal(delivered, 1);
+  assert.deepEqual(seen, [
+    ['listener', { hello: 1 }, '*', true],
+    ['onmessage', { hello: 1 }, '*'],
+  ]);
+  host.dispose();
+});
+
+test('window exposes URLSearchParams over location.search and sessionStorage', () => {
+  const host = createAirWebHost({
+    doc: blankDoc(),
+    viewport: DEFAULT_VIEWPORT,
+    baseUrl: 'https://example.com/game/index.html?mode=coop&name=%E4%B8%AD%E6%96%87&tag=a+b',
+  });
+  const win = host.window;
+  assert.equal(win.URLSearchParams, host.URLSearchParams);
+  const params = new win.URLSearchParams(win.location.search);
+  assert.equal(params.has('mode'), true);
+  assert.equal(params.get('mode'), 'coop');
+  assert.equal(params.get('name'), '中文');
+  assert.equal(params.get('tag'), 'a b');
+  assert.equal(params.size, 3);
+
+  const session = win.sessionStorage;
+  assert.equal(host.sessionStorage, session);
+  assert.notEqual(session, host.localStorage);
+  assert.equal(session.length, 0);
+  session.setItem('level', 4);
+  assert.equal(session.getItem('level'), '4');
+  assert.equal(host.localStorage.getItem('level'), null);
+  session.removeItem('level');
+  assert.equal(session.length, 0);
+  host.dispose();
+
+  class FakeSearchParams {}
+  const injected = createAirWebHost({
+    doc: blankDoc(),
+    viewport: DEFAULT_VIEWPORT,
+    env: { URLSearchParams: FakeSearchParams, sessionStorage: { seed: 'yes' } },
+  });
+  assert.equal(injected.window.URLSearchParams, FakeSearchParams);
+  assert.equal(injected.sessionStorage.getItem('seed'), 'yes');
+  injected.dispose();
+});
+
+test('injected Event and ErrorEvent constructors are used for resize, popstate and error dispatch', async () => {
+  class BaseEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.bubbles = Boolean(init.bubbles);
+      this.cancelable = Boolean(init.cancelable);
+      this.defaultPrevented = false;
+    }
+    preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+    stopPropagation() { this._stop = true; }
+    stopImmediatePropagation() { this._stop = true; this._stopImmediate = true; }
+  }
+  class MyErrorEvent extends BaseEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.message = init.message;
+      this.filename = init.filename;
+      this.lineno = init.lineno;
+      this.colno = init.colno;
+      this.error = init.error;
+    }
+  }
+  const doc = buildDocumentFromHtml('<html><body><script>THROW</script></body></html>');
+  const host = createAirWebHost({
+    doc,
+    viewport: DEFAULT_VIEWPORT,
+    baseUrl: 'https://example.com/game/index.html',
+    Event: BaseEvent,
+    ErrorEvent: MyErrorEvent,
+    evaluator: () => { throw new Error('custom ctor boom'); },
+  });
+  const win = host.window;
+  assert.equal(win.Event, BaseEvent);
+  assert.equal(win.ErrorEvent, MyErrorEvent);
+
+  const resizeEvents = [];
+  win.addEventListener('resize', (event) => resizeEvents.push([event instanceof BaseEvent, event.type]));
+  host.resize({ width: 640, height: 480, dpr: 1 });
+  assert.deepEqual(resizeEvents, [[true, 'resize']]);
+
+  const popStates = [];
+  win.addEventListener('popstate', (event) => popStates.push([event instanceof BaseEvent, event.state]));
+  host.history.pushState({ step: 1 }, '', 'step1.html');
+  host.history.back();
+  assert.deepEqual(popStates, [[true, null]]);
+
+  const errorEvents = [];
+  win.addEventListener('error', (event) => errorEvents.push([
+    event instanceof MyErrorEvent,
+    event.message,
+    event.filename,
+    event.error && event.error.message,
+  ]));
+  const summary = await host.runScripts();
+  assert.equal(summary.failed, 1);
+  assert.equal(errorEvents.length, 1);
+  assert.deepEqual(errorEvents[0], [
+    true,
+    'custom ctor boom',
+    'https://example.com/game/index.html',
+    'custom ctor boom',
+  ]);
+  host.dispose();
+});
+
+test('location assign/replace/href navigation stays consistent with the history stack', () => {
+  const host = createAirWebHost({
+    doc: blankDoc(),
+    viewport: DEFAULT_VIEWPORT,
+    baseUrl: 'https://example.com/app/start.html',
+  });
+  const loc = host.location;
+  const hist = host.history;
+  assert.equal(hist.length, 1);
+  hist.pushState({ step: 1 }, '', 'pushed.html?x=1');
+  assert.equal(hist.length, 2);
+  assert.equal(loc.href, 'https://example.com/app/pushed.html?x=1');
+
+  loc.assign('assigned.html');
+  assert.equal(loc.href, 'https://example.com/app/assigned.html');
+  assert.equal(hist.length, 3);
+  assert.equal(hist.state, null);
+
+  loc.replace('replaced.html?r=1');
+  assert.equal(loc.href, 'https://example.com/app/replaced.html?r=1');
+  assert.equal(hist.length, 3);
+  assert.equal(hist.state, null);
+
+  hist.back();
+  assert.equal(loc.href, 'https://example.com/app/pushed.html?x=1');
+  assert.deepEqual(hist.state, { step: 1 });
+  hist.back();
+  assert.equal(loc.href, 'https://example.com/app/start.html');
+  assert.equal(hist.state, null);
+
+  loc.href = 'via-href.html';
+  assert.equal(loc.href, 'https://example.com/app/via-href.html');
+  assert.equal(hist.length, 2);
+  assert.equal(hist.state, null);
+  hist.back();
+  assert.equal(loc.href, 'https://example.com/app/start.html');
+
+  loc.assign('branch.html');
+  loc.assign('branch2.html');
+  assert.equal(hist.length, 3);
+  hist.back();
+  assert.equal(loc.href, 'https://example.com/app/branch.html');
+  hist.forward();
+  assert.equal(loc.href, 'https://example.com/app/branch2.html');
+  host.dispose();
+});
+
+test('dispose clears tracked media queries and restores document hooks', () => {
+  const doc = blankDoc();
+  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 } });
+  assert.equal(Object.prototype.hasOwnProperty.call(doc, 'dispatchEvent'), true);
+  const mql = host.matchMedia('(min-width: 700px)');
+  const changes = [];
+  mql.addEventListener('change', (event) => changes.push(event.matches));
+  assert.equal(mql.matches, true);
+  host.dispose();
+  assert.equal(Object.prototype.hasOwnProperty.call(doc, 'dispatchEvent'), false);
+  assert.equal(typeof doc.dispatchEvent, 'function');
+  host.resize({ width: 400, height: 600, dpr: 1 });
+  assert.equal(mql.matches, true);
+  assert.deepEqual(changes, []);
 });

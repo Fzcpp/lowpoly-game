@@ -52,6 +52,16 @@ function isStorageLike(value) {
     && typeof value.removeItem === 'function';
 }
 
+function resolveStorage(options, env, name) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (isStorageLike(opts[name])) return opts[name];
+  if (env && isStorageLike(env[name])) return env[name];
+  let seed;
+  if (opts[name] !== undefined && !isStorageLike(opts[name])) seed = opts[name];
+  else if (env && env[name] !== undefined && !isStorageLike(env[name])) seed = env[name];
+  return createMemoryStorage(seed);
+}
+
 /**
  * Resolve localStorage: explicit injected implementation -> env.localStorage ->
  * in-memory fallback. Plain object initial content is accepted as a seed.
@@ -59,11 +69,15 @@ function isStorageLike(value) {
  * @param {object} env
  */
 export function resolveLocalStorage(options, env) {
-  const opts = options && typeof options === 'object' ? options : {};
-  if (isStorageLike(opts.localStorage)) return opts.localStorage;
-  if (env && isStorageLike(env.localStorage)) return env.localStorage;
-  const seed = isStorageLike(opts.localStorage)
-    ? null
-    : (opts.localStorage !== undefined ? opts.localStorage : (env && env.localStorage !== undefined && !isStorageLike(env.localStorage) ? env.localStorage : undefined));
-  return createMemoryStorage(seed);
+  return resolveStorage(options, env, 'localStorage');
+}
+
+/**
+ * Resolve sessionStorage with the same injection/seed rules as localStorage,
+ * backed by its own memory store so the two areas stay isolated.
+ * @param {object} options
+ * @param {object} env
+ */
+export function resolveSessionStorage(options, env) {
+  return resolveStorage(options, env, 'sessionStorage');
 }

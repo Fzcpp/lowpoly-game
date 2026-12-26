@@ -4,10 +4,12 @@
  * - Injected scheduler: delegates setTimeout/clearTimeout to the scheduler
  *   (plus requestFrame/cancelFrame when present) so tests and hosts control
  *   time deterministically; setInterval re-arms a fresh timeout after each tick.
- * - Default: a queue driven by platform.now() / platform.requestFrame()
- *   (timers become due on frame ticks, intervals reschedule with their delay);
- *   when the platform offers no frame hook a 16ms frame timer in the same queue
- *   is used for requestAnimationFrame.
+ * - Default: a queue driven by the virtual clock. Deadlines are always computed
+ *   and compared with now() (never a rAF frame timestamp). When the platform
+ *   offers requestFrame, frames pump due timers. When requestFrame is absent,
+ *   an injected host timer (env.setTimeout fallback) pumps the queue instead.
+ * - Timers are bounded: an interval re-arms from the current time so a delayed
+ *   frame cannot leave it permanently behind or cause a catch-up storm.
  *
  * Callbacks are wrapped so throws are routed to onCallbackError instead of
  * escaping into the scheduler. dispose() cancels every pending task.
@@ -18,19 +20,32 @@ function normalizeDelay(delay) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+function pickFunction(...candidates) {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'function') return candidate;
+  }
+  return null;
+}
+
 /**
  * Platform-driven timer queue: setTimeout / setInterval / requestFrame over
- * injected platform.now and platform.requestFrame.
+ * injected platform.now + platform.requestFrame, or over injected host timer
+ * functions when the platform has no frame hook.
  */
 export function createPlatformTimerQueue(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const platform = opts.platform && typeof opts.platform === 'object' ? opts.platform : null;
-  const now = typeof opts.now === 'function' ? opts.now : () => 0;
+  const now = typeof opts.now === 'function'
+    ? opts.now
+    : (platform && typeof platform.now === 'function' ? () => platform.now() : () => 0);
   const onError = typeof opts.onError === 'function' ? opts.onError : null;
   const hasPlatformFrame = !!(platform && typeof platform.requestFrame === 'function');
   const platformCancel = platform && typeof platform.cancelFrame === 'function'
     ? (handle) => platform.cancelFrame(handle)
     : null;
+  const fallbackSetTimeout = pickFunction(opts.fallbackSetTimeout, opts.hostSetTimeout, opts.setTimeout);
+  const fallbackClearTimeout = pickFunction(opts.fallbackClearTimeout, opts.hostClearTimeout, opts.clearTimeout);
+  const usePump = !hasPlatformFrame && typeof fallbackSetTimeout === 'function';
 
   const records = new Map();
   let nextId = 1;
@@ -39,6 +54,24 @@ export function createPlatformTimerQueue(options = {}) {
   let frameHandle = null;
   let requestingFrame = false;
   let disposed = false;
+  let running = false;
+  let pumpHandle = null;
+  let pumpScheduled = false;
+  let pumpDue = 0;
+  let pumpGeneration = 0;
+  let pumpFloor = -Infinity;
+
+  function currentNow() {
+    const raw = now();
+    if (!usePump) return raw;
+    return raw < pumpFloor ? pumpFloor : raw;
+  }
+
+  function requestTick() {
+    if (disposed || running) return;
+    if (hasPlatformFrame) scheduleFrame();
+    else if (usePump) ensurePump();
+  }
 
   function addRecord(kind, cb, delay, args) {
     if (disposed) throw new Error('AirWebHost timer queue is disposed');
@@ -51,19 +84,22 @@ export function createPlatformTimerQueue(options = {}) {
       cb,
       args,
       delay: d,
-      due: now() + d,
+      due: currentNow() + d,
       seq: sequence,
     };
     sequence += 1;
     records.set(id, rec);
-    if (hasPlatformFrame) scheduleFrame();
+    requestTick();
     return id;
   }
 
-  function invokeRecord(rec, timestamp) {
+  function invokeRecord(rec, time, frameTimestamp) {
     try {
-      if (rec.kind === 'frame') rec.cb(timestamp);
-      else rec.cb(...rec.args);
+      if (rec.kind === 'frame') {
+        rec.cb(typeof frameTimestamp === 'number' && Number.isFinite(frameTimestamp) ? frameTimestamp : time);
+      } else {
+        rec.cb(...rec.args);
+      }
     } catch (err) {
       if (onError) {
         try { onError(err, rec.kind); } catch { /* ignore */ }
@@ -71,20 +107,20 @@ export function createPlatformTimerQueue(options = {}) {
     }
   }
 
-  function runDue(nowMs) {
+  function runDue(time, frameTimestamp) {
     const due = [];
     for (const rec of records.values()) {
-      if (rec.due <= nowMs) due.push(rec);
+      if (rec.due <= time) due.push(rec);
     }
     due.sort((a, b) => (a.due - b.due) || (a.seq - b.seq));
     for (const rec of due) {
       if (!records.has(rec.id)) continue;
       if (rec.kind === 'interval') {
-        invokeRecord(rec, nowMs);
-        if (records.has(rec.id)) rec.due = rec.due + rec.delay;
+        invokeRecord(rec, time, frameTimestamp);
+        if (records.has(rec.id)) rec.due = time + rec.delay;
       } else {
         records.delete(rec.id);
-        invokeRecord(rec, nowMs);
+        invokeRecord(rec, time, frameTimestamp);
       }
     }
   }
@@ -92,9 +128,84 @@ export function createPlatformTimerQueue(options = {}) {
   function onFrame(timestamp) {
     framePending = false;
     frameHandle = null;
-    const time = typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : now();
-    runDue(time);
+    if (disposed) return;
+    const time = now();
+    running = true;
+    try {
+      runDue(time, typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : null);
+    } finally {
+      running = false;
+    }
     if (!disposed && records.size > 0 && !requestingFrame) scheduleFrame();
+  }
+
+  function cancelPump() {
+    if (!pumpScheduled) return;
+    pumpGeneration += 1;
+    const handle = pumpHandle;
+    pumpScheduled = false;
+    pumpHandle = null;
+    pumpDue = 0;
+    if (fallbackClearTimeout && handle !== null && handle !== undefined) {
+      try { fallbackClearTimeout(handle); } catch { /* ignore */ }
+    }
+  }
+
+  function onPump() {
+    pumpScheduled = false;
+    pumpHandle = null;
+    pumpGeneration += 1;
+    const targetDue = pumpDue;
+    pumpDue = 0;
+    if (disposed) return;
+    const rawNow = now();
+    const time = rawNow >= targetDue ? rawNow : targetDue;
+    if (time > pumpFloor) pumpFloor = time;
+    running = true;
+    try {
+      runDue(time, null);
+    } finally {
+      running = false;
+    }
+    ensurePump();
+  }
+
+  function ensurePump() {
+    if (disposed || !usePump || running) return;
+    if (records.size === 0) {
+      cancelPump();
+      return;
+    }
+    let earliest = Infinity;
+    for (const rec of records.values()) {
+      if (rec.due < earliest) earliest = rec.due;
+    }
+    const current = currentNow();
+    const delay = earliest > current ? earliest - current : 0;
+    const targetDue = current + delay;
+    if (pumpScheduled && targetDue >= pumpDue) return;
+    if (pumpScheduled) cancelPump();
+    pumpGeneration += 1;
+    const generation = pumpGeneration;
+    pumpScheduled = true;
+    pumpDue = targetDue;
+    let handle;
+    try {
+      handle = fallbackSetTimeout(onPump, delay);
+    } catch (err) {
+      if (generation === pumpGeneration) {
+        pumpScheduled = false;
+        pumpHandle = null;
+        pumpDue = 0;
+      }
+      if (onError) {
+        try { onError(err, 'timeout'); } catch { /* ignore */ }
+      }
+      return;
+    }
+    if (pumpScheduled && generation === pumpGeneration) {
+      pumpHandle = handle === undefined ? null : handle;
+    }
   }
 
   function scheduleFrame() {
@@ -126,7 +237,9 @@ export function createPlatformTimerQueue(options = {}) {
   }
 
   function clearTimer(id) {
-    records.delete(id);
+    if (!records.delete(id)) return;
+    if (running) return;
+    if (usePump) ensurePump();
   }
 
   function requestFrame(cb) {
@@ -153,6 +266,7 @@ export function createPlatformTimerQueue(options = {}) {
     if (disposed) return;
     disposed = true;
     records.clear();
+    cancelPump();
     if (framePending && frameHandle !== null && platformCancel) {
       try { platformCancel(frameHandle); } catch { /* ignore */ }
     }
@@ -187,7 +301,13 @@ export function createTimerService(options = {}) {
   const schedulerHasTimeout = !!(scheduler && typeof scheduler.setTimeout === 'function');
   const ownedQueue = schedulerHasTimeout
     ? null
-    : createPlatformTimerQueue({ platform, now, onError: onCallbackError });
+    : createPlatformTimerQueue({
+      platform,
+      now,
+      onError: onCallbackError,
+      hostSetTimeout: opts.hostSetTimeout,
+      hostClearTimeout: opts.hostClearTimeout,
+    });
 
   const rawSetTimeout = schedulerHasTimeout
     ? (cb, delay, args) => scheduler.setTimeout(cb, delay, ...args)

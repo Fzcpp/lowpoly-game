@@ -1,23 +1,67 @@
 /**
  * createAirWebHost: virtual browser-global host for a VirtualDocument.
  *
- * Wires a plain virtual window object (window/self/top/parent cycle) whose
- * events are backed by the air-vnode event system, plus pure JS location and
- * history, memory/injected localStorage, timers (injected scheduler or a
- * platform.now/requestFrame driven queue), matchMedia over the air-style media
- * matcher, performance.now, navigator, viewport fields, console proxy and the
- * script runner. No host DOM globals, no dynamic code generation and no node:
- * imports are used in this module.
+ * Wires a plain virtual window object (window/self/globalThis identity plus an
+ * embedded parent/top proxy with postMessage and a callable close) whose events
+ * are backed by the air-vnode event system (window capture before target,
+ * bubble after target), plus pure JS location/history with navigation hooks,
+ * memory/injected localStorage + sessionStorage, timers (injected scheduler,
+ * platform requestFrame loop, or host timer fallback), matchMedia over the
+ * air-style media matcher, performance.now, navigator, viewport fields,
+ * URLSearchParams, console proxy and the script runner. No host DOM globals,
+ * no dynamic code generation and no node: imports are used in this module.
  */
 import { VEvent } from '../air-vnode/events.mjs';
 import { VCustomEvent, VErrorEvent, bindWindowEventTarget } from './events.mjs';
 import { createLocation } from './location.mjs';
 import { createHistory } from './history.mjs';
-import { resolveLocalStorage } from './storage.mjs';
+import { resolveLocalStorage, resolveSessionStorage } from './storage.mjs';
 import { createMediaTracker } from './media.mjs';
 import { createTimerService } from './timers.mjs';
 import { createHostConsole } from './console.mjs';
 import { createScriptRunner } from './scripts.mjs';
+import { VURLSearchParams } from './url.mjs';
+
+const NAVIGATOR_DEFAULTS = Object.freeze({
+  userAgent: 'AirWebHost/1.0',
+  platform: 'air',
+  language: 'zh-CN',
+  maxTouchPoints: 0,
+});
+
+const NAVIGATOR_KNOWN_KEYS = Object.freeze([
+  'userAgent', 'platform', 'language', 'languages', 'maxTouchPoints',
+  'hardwareConcurrency', 'onLine', 'vendor', 'cookieEnabled', 'webdriver', 'deviceMemory',
+]);
+
+function collectNavigatorSource(env, options) {
+  const merged = {};
+  for (const source of [env && env.navigator, options.navigator]) {
+    if (!source || typeof source !== 'object') continue;
+    const keys = new Set(Object.keys(source));
+    for (const known of NAVIGATOR_KNOWN_KEYS) {
+      if (known in source) keys.add(known);
+    }
+    for (const key of keys) {
+      let value;
+      try { value = source[key]; } catch { continue; }
+      if (value !== undefined) merged[key] = value;
+    }
+  }
+  const out = { ...NAVIGATOR_DEFAULTS };
+  for (const key of Object.keys(merged)) {
+    if (key === 'userAgent' || key === 'platform' || key === 'language') {
+      const value = merged[key];
+      out[key] = typeof value === 'string' && value.length > 0 ? value : NAVIGATOR_DEFAULTS[key];
+    } else if (key === 'maxTouchPoints') {
+      const n = Number(merged[key]);
+      out.maxTouchPoints = Number.isFinite(n) && n >= 0 ? n : 0;
+    } else {
+      out[key] = merged[key];
+    }
+  }
+  return out;
+}
 
 function normalizeViewport(input, fallback) {
   const base = fallback || { width: 0, height: 0, dpr: 1 };
@@ -79,6 +123,15 @@ export function createAirWebHost(options = {}) {
     return virtualNow;
   }
 
+  function trySet(target, key, value) {
+    if (!target || typeof target !== 'object') return;
+    try {
+      target[key] = value;
+    } catch {
+      // Injected event objects may expose read-only fields.
+    }
+  }
+
   const hostConsole = createHostConsole({
     forward: env.console && typeof env.console === 'object' ? env.console : null,
     now: resolveNow,
@@ -87,11 +140,44 @@ export function createAirWebHost(options = {}) {
   const errors = [];
   const previousDefaultView = doc.defaultView === undefined ? null : doc.defaultView;
   const win = {};
+  // Numeric nodeType marks the virtual window as a VNode-like propagation root
+  // endpoint for air-vnode dispatchTo (window capture before target, bubble after).
+  Object.defineProperty(win, 'nodeType', { value: 9, enumerable: false, configurable: true });
+
   const windowEvents = bindWindowEventTarget(win, {
     onListenerError: (err) => {
       hostConsole.error('window event listener threw:', err);
     },
   });
+
+  const previousEventErrorHandler = doc._eventErrorHandler;
+  const docEventErrorHandler = (err, event, target) => {
+    if (target === win) {
+      hostConsole.error('window event listener threw:', err);
+      return;
+    }
+    if (typeof previousEventErrorHandler === 'function') {
+      try { previousEventErrorHandler(err, event, target); } catch { /* ignore */ }
+    }
+  };
+  doc._eventErrorHandler = docEventErrorHandler;
+
+  // Route document-targeted events through the window endpoint too (window
+  // capture -> document target -> window bubble), like a browser DOM path.
+  const previousDocDispatch = doc.dispatchEvent;
+  const hadOwnDocDispatch = Object.prototype.hasOwnProperty.call(doc, 'dispatchEvent');
+  function dispatchDocumentWithWindow(event) {
+    if (!event || typeof event !== 'object' || typeof event.type !== 'string' || event.type === '') {
+      if (typeof previousDocDispatch === 'function') return previousDocDispatch.call(doc, event);
+      throw new TypeError('dispatchEvent requires an event with a non-empty type');
+    }
+    if (event._inDispatch) throw new TypeError('event is already being dispatched');
+    return windowEvents.dispatchDocumentEvent(doc, event, (targetEvent) => {
+      if (typeof previousDocDispatch === 'function') return previousDocDispatch.call(doc, targetEvent);
+      return undefined;
+    });
+  }
+  if (typeof doc.dispatchEvent === 'function') doc.dispatchEvent = dispatchDocumentWithWindow;
 
   let platformViewport = { width: 0, height: 0, dpr: 1 };
   if (platform && typeof platform.getViewport === 'function') {
@@ -102,16 +188,135 @@ export function createAirWebHost(options = {}) {
     return { width: currentViewport.width, height: currentViewport.height, dpr: currentViewport.dpr };
   }
 
-  const loc = createLocation(options.baseUrl);
+  const EventCtor = typeof options.Event === 'function'
+    ? options.Event
+    : (env.Event && typeof env.Event === 'function' ? env.Event : VEvent);
+  const CustomEventCtor = typeof options.CustomEvent === 'function'
+    ? options.CustomEvent
+    : (env.CustomEvent && typeof env.CustomEvent === 'function' ? env.CustomEvent : VCustomEvent);
+  const ErrorEventCtor = typeof options.ErrorEvent === 'function'
+    ? options.ErrorEvent
+    : (env.ErrorEvent && typeof env.ErrorEvent === 'function' ? env.ErrorEvent : VErrorEvent);
+  const URLSearchParamsCtor = typeof options.URLSearchParams === 'function'
+    ? options.URLSearchParams
+    : (env.URLSearchParams && typeof env.URLSearchParams === 'function' ? env.URLSearchParams : VURLSearchParams);
+
+  function makeEvent(type, init) {
+    const eventOptions = init && typeof init === 'object' ? init : {};
+    let event = null;
+    if (typeof EventCtor === 'function') {
+      try { event = new EventCtor(type, eventOptions); } catch { event = null; }
+    }
+    if (!event || typeof event !== 'object') {
+      try { event = new VEvent(type, eventOptions); } catch { event = { type: String(type) }; }
+    }
+    if (typeof event.type !== 'string' || event.type === '') trySet(event, 'type', String(type));
+    if (typeof event.bubbles !== 'boolean') trySet(event, 'bubbles', Boolean(eventOptions.bubbles));
+    if (typeof event.cancelable !== 'boolean') trySet(event, 'cancelable', Boolean(eventOptions.cancelable));
+    if (typeof event.defaultPrevented !== 'boolean') trySet(event, 'defaultPrevented', false);
+    if (typeof event.preventDefault !== 'function') {
+      trySet(event, 'preventDefault', function preventDefault() {
+        if (this.cancelable) this.defaultPrevented = true;
+      });
+    }
+    if (typeof event.stopPropagation !== 'function') {
+      trySet(event, 'stopPropagation', function stopPropagation() {
+        this._stop = true;
+      });
+    }
+    if (typeof event.stopImmediatePropagation !== 'function') {
+      trySet(event, 'stopImmediatePropagation', function stopImmediatePropagation() {
+        this._stop = true;
+        this._stopImmediate = true;
+      });
+    }
+    return event;
+  }
+
+  function makeErrorEvent(init) {
+    const eventOptions = init && typeof init === 'object' ? init : {};
+    let event = null;
+    if (typeof ErrorEventCtor === 'function') {
+      try { event = new ErrorEventCtor('error', eventOptions); } catch { event = null; }
+    }
+    if (!event || typeof event !== 'object') {
+      try { event = new VErrorEvent('error', eventOptions); } catch { event = new VEvent('error', eventOptions); }
+    }
+    if (typeof event.type !== 'string' || event.type === '') trySet(event, 'type', 'error');
+    if (typeof event.cancelable !== 'boolean') trySet(event, 'cancelable', Boolean(eventOptions.cancelable));
+    if (typeof event.defaultPrevented !== 'boolean') trySet(event, 'defaultPrevented', false);
+    if (typeof event.preventDefault !== 'function') {
+      trySet(event, 'preventDefault', function preventDefault() {
+        if (this.cancelable) this.defaultPrevented = true;
+      });
+    }
+    if (event.message === undefined) trySet(event, 'message', eventOptions.message);
+    if (event.filename === undefined) trySet(event, 'filename', eventOptions.filename);
+    if (event.lineno === undefined) trySet(event, 'lineno', eventOptions.lineno);
+    if (event.colno === undefined) trySet(event, 'colno', eventOptions.colno);
+    if (event.error === undefined) trySet(event, 'error', eventOptions.error);
+    return event;
+  }
+
   const storage = resolveLocalStorage(options, env);
+  const sessionStorage = resolveSessionStorage(options, env);
+
+  function resolveHostTimers() {
+    if (options.timers && typeof options.timers === 'object' && typeof options.timers.setTimeout === 'function') {
+      const source = options.timers;
+      return {
+        setTimeout: (cb, delay) => source.setTimeout(cb, delay),
+        clearTimeout: typeof source.clearTimeout === 'function' ? (handle) => source.clearTimeout(handle) : null,
+      };
+    }
+    if (typeof options.hostSetTimeout === 'function') {
+      return {
+        setTimeout: (cb, delay) => options.hostSetTimeout(cb, delay),
+        clearTimeout: typeof options.hostClearTimeout === 'function' ? (handle) => options.hostClearTimeout(handle) : null,
+      };
+    }
+    if (typeof options.setTimeout === 'function') {
+      return {
+        setTimeout: (cb, delay) => options.setTimeout(cb, delay),
+        clearTimeout: typeof options.clearTimeout === 'function' ? (handle) => options.clearTimeout(handle) : null,
+      };
+    }
+    if (typeof env.setTimeout === 'function') {
+      return {
+        setTimeout: (cb, delay) => env.setTimeout(cb, delay),
+        clearTimeout: typeof env.clearTimeout === 'function' ? (handle) => env.clearTimeout(handle) : null,
+      };
+    }
+    if (platform && typeof platform.setTimeout === 'function') {
+      return {
+        setTimeout: (cb, delay) => platform.setTimeout(cb, delay),
+        clearTimeout: typeof platform.clearTimeout === 'function' ? (handle) => platform.clearTimeout(handle) : null,
+      };
+    }
+    return null;
+  }
+  const hostTimers = resolveHostTimers();
+  const hasTimerSource = Boolean(
+    hostTimers
+    || (scheduler && (typeof scheduler.setTimeout === 'function'
+      || typeof scheduler.requestFrame === 'function'
+      || typeof scheduler.requestAnimationFrame === 'function'))
+    || (platform && typeof platform.requestFrame === 'function'),
+  );
+
   let disposed = false;
+  let hist = null;
+  const loc = createLocation(options.baseUrl, {
+    onAssign: (href) => { if (hist) hist._recordPush(href); },
+    onReplace: (href) => { if (hist) hist._recordReplace(href); },
+  });
 
   const mediaTracker = createMediaTracker({
     getViewport: getViewportCopy,
     createChangeEvent: (mql) => {
-      const event = new VEvent('change');
-      event.matches = mql.matches;
-      event.media = mql.media;
+      const event = makeEvent('change', { bubbles: false, cancelable: false });
+      trySet(event, 'matches', mql.matches);
+      trySet(event, 'media', mql.media);
       return event;
     },
     onHandlerError: (err) => {
@@ -144,7 +349,7 @@ export function createAirWebHost(options = {}) {
       error: rawError,
     };
     errors.push(record);
-    const event = new VErrorEvent('error', {
+    const event = makeErrorEvent({
       cancelable: true,
       message: record.message,
       filename: record.filename,
@@ -167,6 +372,8 @@ export function createAirWebHost(options = {}) {
     platform,
     scheduler,
     now: resolveNow,
+    hostSetTimeout: hostTimers ? hostTimers.setTimeout : null,
+    hostClearTimeout: hostTimers ? hostTimers.clearTimeout : null,
     onCallbackError: (err, kind) => {
       const phase = kind === 'interval' ? 'interval' : (kind === 'timeout' ? 'timeout' : 'animation-frame');
       reportError({
@@ -179,45 +386,85 @@ export function createAirWebHost(options = {}) {
   });
 
   function dispatchPopState(state) {
-    const event = new VEvent('popstate');
-    event.state = state;
+    const event = makeEvent('popstate', { bubbles: false, cancelable: false });
+    trySet(event, 'state', state);
     windowEvents.dispatchEvent(event);
     if (typeof win.onpopstate === 'function') {
       try { win.onpopstate.call(win, event); } catch (err) { hostConsole.error('window.onpopstate threw:', err); }
     }
   }
 
-  const hist = createHistory({ location: loc, dispatchPopState });
+  hist = createHistory({ location: loc, dispatchPopState });
 
-  const navSource = options.navigator && typeof options.navigator === 'object'
-    ? options.navigator
-    : (env.navigator && typeof env.navigator === 'object' ? env.navigator : {});
-  function navString(key, fallback) {
-    const value = navSource[key];
-    return typeof value === 'string' && value.length > 0 ? value : fallback;
+  const navigatorObj = collectNavigatorSource(env, options);
+  const performanceObj = { now: () => resolveNow() };
+
+  const postedMessages = [];
+  const selfMessages = [];
+  let closed = false;
+  const postMessageHook = typeof options.onPostMessage === 'function'
+    ? options.onPostMessage
+    : (env.onPostMessage && typeof env.onPostMessage === 'function'
+      ? env.onPostMessage
+      : (typeof env.postMessage === 'function' ? (message, targetOrigin) => env.postMessage(message, targetOrigin) : null));
+  const closeHook = typeof options.onClose === 'function'
+    ? options.onClose
+    : (env.onClose && typeof env.onClose === 'function' ? env.onClose : null);
+
+  function parentPostMessage(message, targetOrigin) {
+    const origin = targetOrigin === undefined || targetOrigin === null ? '*' : String(targetOrigin);
+    postedMessages.push({ message, targetOrigin: origin, at: resolveNow() });
+    if (postMessageHook) {
+      try { postMessageHook(message, origin); } catch (err) { hostConsole.error('onPostMessage threw:', err); }
+    }
   }
-  const navigatorObj = {
-    userAgent: navString('userAgent', 'AirWebHost/1.0'),
-    platform: navString('platform', 'air'),
-    language: navString('language', 'zh-CN'),
-  };
 
-  const performanceObj = {
-    now: () => resolveNow(),
-  };
+  const parentWindow = { postMessage: parentPostMessage };
+  parentWindow.window = parentWindow;
+  parentWindow.self = parentWindow;
+  parentWindow.parent = parentWindow;
+  parentWindow.top = parentWindow;
 
-  const EventCtor = typeof options.Event === 'function'
-    ? options.Event
-    : (env.Event && typeof env.Event === 'function' ? env.Event : VEvent);
-  const CustomEventCtor = typeof options.CustomEvent === 'function'
-    ? options.CustomEvent
-    : (env.CustomEvent && typeof env.CustomEvent === 'function' ? env.CustomEvent : VCustomEvent);
-  const ErrorEventCtor = typeof options.ErrorEvent === 'function' ? options.ErrorEvent : VErrorEvent;
+  function deliverSelfMessage(message, origin) {
+    if (disposed) return;
+    const event = makeEvent('message', { bubbles: false, cancelable: false });
+    trySet(event, 'data', message);
+    trySet(event, 'origin', origin);
+    trySet(event, 'source', win);
+    trySet(event, 'lastEventId', '');
+    try { windowEvents.dispatchEvent(event); } catch { /* isolated message listener failure */ }
+    if (typeof win.onmessage === 'function') {
+      try { win.onmessage.call(win, event); } catch (err) { hostConsole.error('window.onmessage threw:', err); }
+    }
+  }
+
+  function selfPostMessage(message, targetOrigin) {
+    const origin = targetOrigin === undefined || targetOrigin === null ? '*' : String(targetOrigin);
+    selfMessages.push({ message, targetOrigin: origin, at: resolveNow() });
+    if (disposed) return;
+    if (!hasTimerSource) {
+      deliverSelfMessage(message, origin);
+      return;
+    }
+    try {
+      timerService.setTimeout(() => deliverSelfMessage(message, origin), 0);
+    } catch (err) {
+      hostConsole.error('window.postMessage failed:', err);
+    }
+  }
+
+  function closeWindow() {
+    if (closed) return;
+    closed = true;
+    if (closeHook) {
+      try { closeHook(); } catch (err) { hostConsole.error('onClose threw:', err); }
+    }
+  }
 
   win.window = win;
   win.self = win;
-  win.top = win;
-  win.parent = win;
+  win.top = parentWindow;
+  win.parent = parentWindow;
   win.globalThis = win;
   win.document = doc;
   Object.defineProperty(win, 'location', {
@@ -230,6 +477,8 @@ export function createAirWebHost(options = {}) {
   });
   win.history = hist;
   win.localStorage = storage;
+  win.sessionStorage = sessionStorage;
+  win.URLSearchParams = URLSearchParamsCtor;
   win.matchMedia = matchMediaFn;
   win.setTimeout = timerService.setTimeout;
   win.clearTimeout = timerService.clearTimeout;
@@ -243,10 +492,18 @@ export function createAirWebHost(options = {}) {
   win.Event = EventCtor;
   win.CustomEvent = CustomEventCtor;
   win.ErrorEvent = ErrorEventCtor;
+  win.postMessage = selfPostMessage;
+  win.close = closeWindow;
+  Object.defineProperty(win, 'closed', {
+    enumerable: true,
+    configurable: true,
+    get() { return closed; },
+  });
   win.onerror = null;
   win.onload = null;
   win.onresize = null;
   win.onpopstate = null;
+  win.onmessage = null;
 
   Object.defineProperty(win, 'innerWidth', {
     enumerable: true,
@@ -274,7 +531,7 @@ export function createAirWebHost(options = {}) {
     if (!changed) return getViewportCopy();
     currentViewport = next;
     mediaTracker.update();
-    const event = new VEvent('resize');
+    const event = makeEvent('resize', { bubbles: false, cancelable: false });
     windowEvents.dispatchEvent(event);
     if (typeof win.onresize === 'function') {
       try { win.onresize.call(win, event); } catch (err) { hostConsole.error('window.onresize threw:', err); }
@@ -286,7 +543,10 @@ export function createAirWebHost(options = {}) {
     if (typeof options.loadBytes === 'function') return options.loadBytes;
     if (typeof options.loadScript === 'function') return options.loadScript;
     if (typeof options.fetchBytes === 'function') return options.fetchBytes;
+    if (typeof options.fetch === 'function') return (url) => options.fetch(url);
+    if (typeof env.fetch === 'function') return (url) => env.fetch(url);
     if (platform && typeof platform.fetchBytes === 'function') return (url, meta) => platform.fetchBytes(url, meta);
+    if (platform && typeof platform.fetch === 'function') return (url) => platform.fetch(url);
     return null;
   }
 
@@ -300,6 +560,7 @@ export function createAirWebHost(options = {}) {
     getHref: () => loc.href,
     dispatchWindowEvent: (event) => windowEvents.dispatchEvent(event),
     dispatchWindowBubbled: (event) => windowEvents.dispatchBubbled(event),
+    dispatchDocumentEvent: (event) => dispatchDocumentWithWindow(event),
     reportError,
     defaultEvaluator,
     defaultLoadBytes: resolveHostLoader(),
@@ -315,6 +576,13 @@ export function createAirWebHost(options = {}) {
     disposed = true;
     try { timerService.dispose(); } catch { /* ignore */ }
     try { mediaTracker.clear(); } catch { /* ignore */ }
+    if (doc._eventErrorHandler === docEventErrorHandler) {
+      doc._eventErrorHandler = previousEventErrorHandler === undefined ? null : previousEventErrorHandler;
+    }
+    if (doc.dispatchEvent === dispatchDocumentWithWindow) {
+      if (hadOwnDocDispatch) doc.dispatchEvent = previousDocDispatch;
+      else delete doc.dispatchEvent;
+    }
     if (doc.defaultView === win) doc.defaultView = previousDefaultView;
   }
 
@@ -324,6 +592,8 @@ export function createAirWebHost(options = {}) {
     location: loc,
     history: hist,
     localStorage: storage,
+    sessionStorage,
+    URLSearchParams: URLSearchParamsCtor,
     matchMedia: matchMediaFn,
     setTimeout: timerService.setTimeout,
     clearTimeout: timerService.clearTimeout,
@@ -334,6 +604,12 @@ export function createAirWebHost(options = {}) {
     performance: performanceObj,
     navigator: navigatorObj,
     console: hostConsole,
+    parentWindow,
+    postedMessages,
+    selfMessages,
+    postMessage: selfPostMessage,
+    close: closeWindow,
+    get closed() { return closed; },
     errors,
     get innerWidth() { return currentViewport.width; },
     get innerHeight() { return currentViewport.height; },

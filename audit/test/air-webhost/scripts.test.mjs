@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   createAirWebHost,
+  collectScriptElements,
   decodeUtf8Bytes,
   detectModuleImportsExports,
 } from '../../src/air-webhost/index.mjs';
@@ -725,5 +726,277 @@ test('platform fetchBytes loader and fake platform coexist for timer-free script
   assert.equal(summary.executed, 1);
   assert.equal(recorder.calls[0].code, 'platformRun()');
   assert.equal(recorder.calls[0].meta.src, 'https://example.com/app/assets/app.js');
+  host.dispose();
+});
+
+test('injected options.fetch loads external scripts and supports Response-like arrayBuffer results', async () => {
+  const doc = docFrom('<html><body><script src="app.js"></script><script>after()</script></body></html>');
+  const recorder = createRecordingEvaluator();
+  const fetched = [];
+  const host = createAirWebHost({
+    doc,
+    viewport: VIEWPORT,
+    baseUrl: BASE_URL,
+    evaluator: recorder.evaluate,
+    fetch: async (url) => {
+      fetched.push(url);
+      return { ok: true, status: 200, arrayBuffer: async () => toArrayBuffer('fetched()') };
+    },
+  });
+  const summary = await host.runScripts();
+  assert.deepEqual(fetched, ['https://example.com/app/app.js']);
+  assert.equal(summary.executed, 2);
+  assert.equal(summary.failed, 0);
+  assert.deepEqual(recorder.calls.map((c) => c.code), ['fetched()', 'after()']);
+  assert.equal(recorder.calls[0].meta.type, 'external');
+  assert.equal(recorder.calls[0].meta.src, 'https://example.com/app/app.js');
+  assert.deepEqual(summary.entries.map((e) => [e.kind, e.src, e.status]), [
+    ['external', 'https://example.com/app/app.js', 'executed'],
+    ['inline', null, 'executed'],
+  ]);
+  host.dispose();
+});
+
+test('env.fetch with text() responses and platform.fetch are accepted as injected loaders', async () => {
+  const doc1 = docFrom('<html><body><script src="text.js"></script></body></html>');
+  const rec1 = createRecordingEvaluator();
+  const envCalls = [];
+  const host1 = createAirWebHost({
+    doc: doc1,
+    viewport: VIEWPORT,
+    baseUrl: BASE_URL,
+    evaluator: rec1.evaluate,
+    env: {
+      fetch: async (url) => {
+        envCalls.push(url);
+        return { ok: true, status: 200, text: async () => 'fromText()' };
+      },
+    },
+  });
+  const s1 = await host1.runScripts();
+  assert.equal(s1.executed, 1);
+  assert.deepEqual(envCalls, ['https://example.com/app/text.js']);
+  assert.deepEqual(rec1.calls.map((c) => c.code), ['fromText()']);
+  host1.dispose();
+
+  const doc2 = docFrom('<html><body><script src="plat.js"></script></body></html>');
+  const rec2 = createRecordingEvaluator();
+  const platformCalls = [];
+  const host2 = createAirWebHost({
+    doc: doc2,
+    viewport: VIEWPORT,
+    baseUrl: BASE_URL,
+    evaluator: rec2.evaluate,
+    platform: {
+      fetch: async (url) => {
+        platformCalls.push(url);
+        return { ok: true, status: 200, text: () => 'fromPlatformFetch()' };
+      },
+    },
+  });
+  const s2 = await host2.runScripts();
+  assert.equal(s2.executed, 1);
+  assert.deepEqual(platformCalls, ['https://example.com/app/plat.js']);
+  assert.deepEqual(rec2.calls.map((c) => c.code), ['fromPlatformFetch()']);
+  host2.dispose();
+});
+
+test('runScripts fetch option overrides loaders and loadBytes may be a fetch returning Response objects', async () => {
+  const doc = docFrom('<html><body><script src="lib.js"></script></body></html>');
+  let hostLoaderCalls = 0;
+  const record = [];
+  const host = createAirWebHost({
+    doc,
+    viewport: VIEWPORT,
+    baseUrl: BASE_URL,
+    evaluator: (code) => { record.push(code); },
+    loadBytes: async () => { hostLoaderCalls += 1; return utf8Bytes('host()'); },
+  });
+  const runFetchCalls = [];
+  const summary = await host.runScripts({
+    fetch: async (url) => {
+      runFetchCalls.push(url);
+      return { ok: true, status: 200, arrayBuffer: () => Promise.resolve(toArrayBuffer('runFetch()')) };
+    },
+  });
+  assert.equal(hostLoaderCalls, 0);
+  assert.deepEqual(runFetchCalls, ['https://example.com/app/lib.js']);
+  assert.deepEqual(record, ['runFetch()']);
+  assert.equal(summary.executed, 1);
+  host.dispose();
+
+  const doc2 = docFrom('<html><body><script src="direct.js"></script><script src="missing.js"></script><script>tail()</script></body></html>');
+  const rec2 = createRecordingEvaluator();
+  const directCalls = [];
+  const fetchLike = async (url) => {
+    directCalls.push(url);
+    if (url.endsWith('direct.js')) {
+      return { ok: true, status: 200, arrayBuffer: async () => toArrayBuffer('directFetch()') };
+    }
+    return { ok: false, status: 404, statusText: 'Not Found', arrayBuffer: async () => toArrayBuffer('nope') };
+  };
+  const host2 = createAirWebHost({
+    doc: doc2,
+    viewport: VIEWPORT,
+    baseUrl: BASE_URL,
+    evaluator: rec2.evaluate,
+    loadBytes: fetchLike,
+  });
+  const errorEvents = [];
+  host2.window.addEventListener('error', (event) => errorEvents.push(event.message));
+  const s2 = await host2.runScripts();
+  assert.deepEqual(directCalls, ['https://example.com/app/direct.js', 'https://example.com/app/missing.js']);
+  assert.equal(s2.executed, 2);
+  assert.equal(s2.failed, 1);
+  assert.equal(s2.errors.length, 1);
+  assert.equal(s2.errors[0].phase, 'load');
+  assert.equal(s2.errors[0].code, 'SCRIPT_LOAD_ERROR');
+  assert.equal(s2.errors[0].src, 'https://example.com/app/missing.js');
+  assert.match(s2.errors[0].message, /fetch failed \(404\) for https:\/\/example\.com\/app\/missing\.js/);
+  assert.equal(errorEvents.length, 1);
+  assert.deepEqual(rec2.calls.map((c) => c.code), ['directFetch()', 'tail()']);
+  host2.dispose();
+});
+
+test('injected fetch rejection records SCRIPT_LOAD_ERROR and later scripts continue', async () => {
+  const doc = docFrom('<html><body><script src="fail.js"></script><script>after()</script></body></html>');
+  const recorder = createRecordingEvaluator();
+  const host = createAirWebHost({
+    doc,
+    viewport: VIEWPORT,
+    baseUrl: BASE_URL,
+    evaluator: recorder.evaluate,
+    fetch: async () => { throw new Error('network down'); },
+  });
+  const summary = await host.runScripts();
+  assert.equal(summary.executed, 1);
+  assert.equal(summary.failed, 1);
+  assert.equal(summary.errors.length, 1);
+  assert.equal(summary.errors[0].code, 'SCRIPT_LOAD_ERROR');
+  assert.equal(summary.errors[0].phase, 'load');
+  assert.match(summary.errors[0].message, /Script load failed for https:\/\/example\.com\/app\/fail\.js: network down/);
+  assert.deepEqual(recorder.calls.map((c) => c.code), ['after()']);
+  host.dispose();
+});
+
+test('base href element controls external script URL resolution', async () => {
+  const doc = docFrom('<html><head><base target="_blank"><base href="/assets/sub/"></head><body><script src="lib.js"></script><script src="https://cdn.example.com/abs.js"></script><script>inline()</script></body></html>');
+  const recorder = createRecordingEvaluator();
+  const loaded = [];
+  const host = createAirWebHost({
+    doc,
+    viewport: VIEWPORT,
+    baseUrl: BASE_URL,
+    evaluator: recorder.evaluate,
+    loadBytes: async (url) => {
+      loaded.push(url);
+      return utf8Bytes(url.endsWith('lib.js') ? 'baseRelative()' : 'baseAbsolute()');
+    },
+  });
+  const summary = await host.runScripts();
+  assert.deepEqual(loaded, ['https://example.com/assets/sub/lib.js', 'https://cdn.example.com/abs.js']);
+  assert.deepEqual(recorder.calls.map((c) => c.code), ['baseRelative()', 'baseAbsolute()', 'inline()']);
+  assert.equal(recorder.calls[0].meta.src, 'https://example.com/assets/sub/lib.js');
+  assert.deepEqual(summary.entries.map((e) => [e.kind, e.src]), [
+    ['external', 'https://example.com/assets/sub/lib.js'],
+    ['external', 'https://cdn.example.com/abs.js'],
+    ['inline', null],
+  ]);
+  host.dispose();
+
+  const absoluteDoc = docFrom('<html><head><base href="https://static.example.com/game/"></head><body><script src="js/app.js"></script></body></html>');
+  const rec2 = createRecordingEvaluator();
+  const loaded2 = [];
+  const host2 = createAirWebHost({
+    doc: absoluteDoc,
+    viewport: VIEWPORT,
+    baseUrl: BASE_URL,
+    evaluator: rec2.evaluate,
+    loadBytes: async (url) => {
+      loaded2.push(url);
+      return utf8Bytes('absoluteBase()');
+    },
+  });
+  const s2 = await host2.runScripts();
+  assert.deepEqual(loaded2, ['https://static.example.com/game/js/app.js']);
+  assert.deepEqual(rec2.calls.map((c) => c.code), ['absoluteBase()']);
+  assert.equal(s2.executed, 1);
+  host2.dispose();
+});
+
+test('collectScriptElements walks from the document root and includes scripts directly under the document', () => {
+  const doc = docFrom('<html><head><script>head()</script></head><body><script>body()</script></body></html>');
+  const direct = doc.createElement('script');
+  direct.textContent = 'direct()';
+  doc.appendChild(direct);
+  const elements = collectScriptElements(doc);
+  assert.equal(elements.length, 3);
+  assert.deepEqual(elements.map((el) => el.textContent), ['head()', 'body()', 'direct()']);
+  assert.equal(elements[2], direct);
+});
+
+test('scripts directly under the document execute in document order', async () => {
+  const doc = docFrom('<html><body><script>first()</script></body></html>');
+  const direct = doc.createElement('script');
+  direct.textContent = 'last()';
+  doc.appendChild(direct);
+  const recorder = createRecordingEvaluator();
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, evaluator: recorder.evaluate });
+  const summary = await host.runScripts();
+  assert.deepEqual(recorder.calls.map((c) => c.code), ['first()', 'last()']);
+  assert.equal(summary.executed, 2);
+  host.dispose();
+});
+
+test('DOMContentLoaded runs window capture before document listeners and window bubble after', async () => {
+  const doc = docFrom('<html><body><script>boot()</script></body></html>');
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, baseUrl: BASE_URL, evaluator: () => {} });
+  const win = host.window;
+  const log = [];
+  win.addEventListener('DOMContentLoaded', (event) => {
+    log.push(['win-capture', event.eventPhase, event.target === doc, event.currentTarget === win, doc.readyState]);
+  }, true);
+  doc.addEventListener('DOMContentLoaded', (event) => {
+    log.push(['doc', event.eventPhase, event.target === doc, event.currentTarget === doc, doc.readyState]);
+  });
+  win.addEventListener('DOMContentLoaded', (event) => {
+    log.push(['win-bubble', event.eventPhase, event.target === doc, event.currentTarget === win, doc.readyState]);
+  });
+  await host.runScripts();
+  assert.deepEqual(log, [
+    ['win-capture', EVENT_PHASE.CAPTURING_PHASE, true, true, 'interactive'],
+    ['doc', EVENT_PHASE.AT_TARGET, true, true, 'interactive'],
+    ['win-bubble', EVENT_PHASE.BUBBLING_PHASE, true, true, 'interactive'],
+  ]);
+  host.dispose();
+});
+
+test('DOMContentLoaded stopPropagation at document leaves window capture delivered but skips window bubble', async () => {
+  const doc = docFrom('<html><body><script>noop()</script></body></html>');
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, evaluator: () => {} });
+  const seen = [];
+  host.window.addEventListener('DOMContentLoaded', () => seen.push('win-capture'), true);
+  doc.addEventListener('DOMContentLoaded', (event) => {
+    seen.push('doc');
+    event.stopPropagation();
+  });
+  host.window.addEventListener('DOMContentLoaded', () => seen.push('win-bubble'));
+  await host.runScripts();
+  assert.deepEqual(seen, ['win-capture', 'doc']);
+  host.dispose();
+});
+
+test('DOMContentLoaded window capture stopPropagation prevents document listeners', async () => {
+  const doc = docFrom('<html><body><script>noop()</script></body></html>');
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, evaluator: () => {} });
+  const seen = [];
+  host.window.addEventListener('DOMContentLoaded', (event) => {
+    seen.push('win-capture');
+    event.stopPropagation();
+  }, true);
+  doc.addEventListener('DOMContentLoaded', () => seen.push('doc'));
+  host.window.addEventListener('DOMContentLoaded', () => seen.push('win-bubble'));
+  await host.runScripts();
+  assert.deepEqual(seen, ['win-capture']);
   host.dispose();
 });

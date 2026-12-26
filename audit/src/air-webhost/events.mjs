@@ -3,6 +3,12 @@
  * The host never touches a real DOM Event/Target global; all listeners live in
  * air-vnode listener maps (Map keyed by event type, capture/once/passive/signal
  * semantics inherited from air-vnode/events.mjs).
+ *
+ * The virtual window is given a numeric nodeType so air-vnode's dispatchTo
+ * treats doc.defaultView as a VNode-like propagation endpoint: window capture
+ * listeners run before the target (phase 1) and window bubble listeners run
+ * after the target (phase 3), honoring stopPropagation and event.bubbles.
+ * This module also filters its own listener delivery by capture phase.
  */
 import {
   VEvent,
@@ -73,11 +79,15 @@ export function bindWindowEventTarget(target, options = {}) {
     try {
       for (const rec of snapshot) {
         if (rec.removed) continue;
+        if (phase === EVENT_PHASE.CAPTURING_PHASE && !rec.capture) continue;
+        if (phase === EVENT_PHASE.BUBBLING_PHASE && rec.capture) continue;
         if (rec.once) {
           rec.removed = true;
           if (rec.abortHandler && rec.signal && typeof rec.signal.removeEventListener === 'function') {
             try { rec.signal.removeEventListener('abort', rec.abortHandler); } catch { /* ignore */ }
           }
+          rec.signal = null;
+          rec.abortHandler = null;
         }
         safeSet(event, '_inPassive', rec.passive);
         try {
@@ -99,14 +109,11 @@ export function bindWindowEventTarget(target, options = {}) {
   }
 
   function dispatchEvent(event) {
-    if (!event || typeof event.type !== 'string' || event.type === '') {
+    if (!event || typeof event !== 'object' || typeof event.type !== 'string' || event.type === '') {
       throw new TypeError('dispatchEvent requires an event with a non-empty type');
     }
     if (event._inDispatch) {
-      // Re-entered from air-vnode bubbling (a view event proxy is already in dispatch):
-      // deliver to window listeners without overwriting target or dispatch state.
-      runListeners(event, EVENT_PHASE.BUBBLING_PHASE);
-      return !event.defaultPrevented;
+      throw new TypeError('event is already being dispatched');
     }
     safeSet(event, '_inDispatch', true);
     safeSet(event, 'target', target);
@@ -121,17 +128,62 @@ export function bindWindowEventTarget(target, options = {}) {
   }
 
   /**
-   * Deliver an already-dispatched document event to window listeners in bubble
-   * phase while preserving event.target (document), matching DOM lifecycle order.
+   * Deliver an event to window listeners in the capture phase while keeping
+   * event.target untouched (used before document-target dispatch).
+   */
+  function dispatchCaptured(event) {
+    if (!event || typeof event !== 'object' || event._stop) {
+      return !(event && event.defaultPrevented);
+    }
+    runListeners(event, EVENT_PHASE.CAPTURING_PHASE);
+    return !event.defaultPrevented;
+  }
+
+  /**
+   * Deliver an already-dispatched document event to window listeners in the
+   * bubble phase while preserving event.target (document). Non-bubbling events
+   * and events stopped during capture/target are not delivered.
    */
   function dispatchBubbled(event) {
-    if (!event || event._stop) return !(event && event.defaultPrevented);
+    if (!event || typeof event !== 'object' || !event.bubbles || event._stop) {
+      return !(event && event.defaultPrevented);
+    }
     runListeners(event, EVENT_PHASE.BUBBLING_PHASE);
+    return !event.defaultPrevented;
+  }
+
+  /**
+   * Full document-target propagation with window as the outer endpoint:
+   * window capture (phase 1) -> document target -> window bubble (phase 3,
+   * bubbling events only), honoring stopPropagation at every step.
+   */
+  function dispatchDocumentEvent(documentTarget, event, dispatchTarget) {
+    if (!event || typeof event !== 'object' || typeof event.type !== 'string') {
+      throw new TypeError('dispatchDocumentEvent requires an event with a type');
+    }
+    safeSet(event, 'target', documentTarget);
+    if (!event._stop) runListeners(event, EVENT_PHASE.CAPTURING_PHASE);
+    if (!event._stop) {
+      try {
+        if (typeof dispatchTarget === 'function') dispatchTarget(event);
+        else if (documentTarget && typeof documentTarget.dispatchEvent === 'function') documentTarget.dispatchEvent(event);
+      } catch {
+        // Document listener failures are isolated from the host.
+      }
+    }
+    if (event.bubbles && !event._stop) runListeners(event, EVENT_PHASE.BUBBLING_PHASE);
     return !event.defaultPrevented;
   }
 
   target.addEventListener = addEventListener;
   target.removeEventListener = removeEventListener;
   target.dispatchEvent = dispatchEvent;
-  return { addEventListener, removeEventListener, dispatchEvent, dispatchBubbled };
+  return {
+    addEventListener,
+    removeEventListener,
+    dispatchEvent,
+    dispatchCaptured,
+    dispatchBubbled,
+    dispatchDocumentEvent,
+  };
 }
