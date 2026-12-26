@@ -1,0 +1,1346 @@
+/**
+ * air-web-boot: original game page bootstrap on VirtualDocument + air-webhost.
+ *
+ * `createAirGameBoot({ env, host?, baseUrl, fetchBytes?, fetchText?, shaperWasmBytes?, viewport?, options? })`
+ * returns a boot handle with async `init()` / `start()`, synchronous idempotent `dispose()`,
+ * and frame orchestration `render(timestamp)` / `frame(timestamp)`.
+ *
+ * Boot sequence (`init()`):
+ *   1. Resolve the host platform (`options.host` or air-platform BrowserHost over `env`).
+ *   2. Fetch the game HTML from `baseUrl` (or use `options.html`) and build the live
+ *      VirtualDocument with air-vnode `buildDocumentFromHtml`.
+ *   3. Attach the air-canvas-host 2D/WebGL2 canvas backend to the document (`doc.setCanvasBackend`)
+ *      so game scripts calling `canvas.getContext('2d')` receive host-canvas backed contexts and
+ *      `canvas.getContext('webgl2')` receives the shared WebGL2 context (passthrough).
+ *   4. Attach the layout feedback provider (`doc._layoutProvider`) backed by AIR1 runtime layout
+ *      boxes once the assembly lays out (viewport root fallback before that).
+ *   5. Create air-webhost `createAirWebHost({ doc, env, platform, viewport, baseUrl })` so the
+ *      game sees virtual window/document globals, timers, location/history and DOM events.
+ *   6. Collect `<style>` texts and `<link rel="stylesheet">` sheets in document order, fetch the
+ *      external CSS with the injected loader and feed the combined list to the assembly.
+ *   7. Run scripts through webhost `runScripts`: classic inline/external scripts in document
+ *      order, then deferred module scripts, then DOMContentLoaded on the document and load on
+ *      the window. External scripts are fetched relative to the document base with the injected
+ *      loader. Script failures are recorded; by default (`scriptErrors: 'throw'`) init fails
+ *      closed with SCRIPT_LOAD_FAILED / SCRIPT_ERROR (`allowScriptErrors: true` / `'record'`
+ *      keeps the boot alive with errors recorded).
+ *   8. Resolve the pipeline mode: explicit `options.mode` (`dom-ui`, `canvas2d`, `webgl2-3d`)
+ *      or `'auto'` detection from the canvas backend (webgl2 passthrough -> webgl2-3d, any
+ *      canvas / 2D context -> canvas2d, otherwise dom-ui).
+ *   9. Create the air-input bridge over `doc` connected to `platform.onInput` (hit testing via
+ *      the layout feedback provider).
+ *  10. Create the AIR1 runtime assembly (`createAir1RuntimeAssembly`) for the page DOM UI using
+ *      the live document's serialized HTML (script mutations included, `<style>` elements
+ *      removed because their texts are passed in order via `cssTexts`), plus fonts/shaper and a
+ *      composite hook. For `canvas2d` also create the air-canvas-host texture presenter.
+ *
+ * Pipeline modes (frame ordering in `render(timestamp)`):
+ *   - dom-ui: drain queued game rAF/timers -> `assembly.renderFrame(timestamp)`. The AIR1
+ *     assembly is the UI renderer for the original DOM page (renderer clears to background).
+ *   - canvas2d: drain queued game rAF/timers -> presenter upload of the main game canvas
+ *     (dirty-version driven) -> `assembly.renderFrame(timestamp)`. Inside the assembly frame,
+ *     the renderer beginFrame is wrapped: the original beginFrame clears the buffer, then the
+ *     upload/present hook draws the game canvas texture underneath, then the AIR1 renderer
+ *     draws the remaining DOM UI overlays on top. The draw hook is `options.present(ctx)` or
+ *     `options.drawGameTexture` via `presenter.draw(...)`; without a hook the uploaded texture
+ *     is kept ready and the present step is reported as skipped in frame diagnostics.
+ *   - webgl2-3d: game and AIR1 share the host WebGL2 context (`getSharedWebGLContext()` /
+ *     `canvasBackend` passthrough). `start()`/`render()` drive the assembly overlay with
+ *     `clear: false` injected into `renderer.beginFrame` (unless `options.clearOnWebGL2: true`),
+ *     so the game's 3D frame is preserved under the DOM UI overlay.
+ *
+ * VirtualDocument vs assembly document: the running game scripts mutate the webhost `doc`;
+ * the assembly renders a snapshot of that document serialized at init (script-created UI and
+ * canvas elements included). Layout boxes produced by the assembly are paired back to the live
+ * document nodes by tree position/tag so air-input hit testing and clientWidth/clientHeight stay
+ * in sync with AIR1 layout.
+ *
+ * Pure JS: zero Node imports, no ambient host globals (window/document/fetch/globalThis are
+ * reached only through the injected env/options/deps), no eval / Function constructor.
+ */
+
+import { validatePlatform } from '../air-contracts/platform-contract.mjs';
+import { buildDocumentFromHtml } from '../air-vnode/html-builder.mjs';
+import { createAirWebHost } from '../air-webhost/index.mjs';
+import { defaultBaseHref } from '../air-webhost/url.mjs';
+import { createBrowserHost } from '../air-platform/browser-host.mjs';
+import { createCanvasBackend } from '../air-canvas-host/canvas-backend.mjs';
+import { createCanvasTexturePresenter } from '../air-canvas-host/texture-presenter.mjs';
+import { createAirInputBridge } from '../air-input/bridge.mjs';
+import { createAir1RuntimeAssembly } from '../air-assembly/assembly.mjs';
+import {
+  AIR_WEB_BOOT_VERSION,
+  AIR_WEB_BOOT_ERROR as CODES,
+  airWebBootError,
+  errorMessage,
+  isAirWebBootError,
+} from './errors.mjs';
+import {
+  createResourceLoader,
+  collectCssSources,
+  collectScriptEntries,
+  buildAssemblyHtml,
+  detectCanvasMode,
+  findMainCanvas,
+  isNodeConnected,
+  isObjectLike,
+} from './resources.mjs';
+import { createLayoutFeedback } from './layout.mjs';
+import {
+  createFrameQueue,
+  createBootPlatform,
+  createFrameLoop,
+  normalizeViewportInput,
+  readPlatformViewport,
+  resolveInitialViewport,
+  DEFAULT_BOOT_VIEWPORT,
+} from './platform.mjs';
+
+export const AIR_WEB_BOOT_MODES = Object.freeze(['auto', 'dom-ui', 'canvas2d', 'webgl2-3d']);
+
+const QUIET_REQUEST_FRAME = () => 0;
+const QUIET_CANCEL_FRAME = () => {};
+const MAX_RECORDED_ERRORS = 100;
+
+function normalizeClearColorValue(value) {
+  if (!value || typeof value !== 'object') return null;
+  let channels = null;
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    if (value.length < 3) return null;
+    channels = [Number(value[0]), Number(value[1]), Number(value[2]), value[3] === undefined ? 1 : Number(value[3])];
+  } else {
+    channels = [Number(value.r), Number(value.g), Number(value.b), value.a === undefined ? 1 : Number(value.a)];
+  }
+  for (const channel of channels) {
+    if (!Number.isFinite(channel)) return null;
+  }
+  return channels;
+}
+
+function validateFactoryInput(input) {
+  if (!isObjectLike(input) || Array.isArray(input)) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options object is required');
+  }
+  const env = input.env;
+  if (!isObjectLike(env) || Array.isArray(env)) {
+    throw airWebBootError(
+      CODES.ENV_REQUIRED,
+      'createAirGameBoot: env (injected host environment object) is required',
+      { received: env === null ? 'null' : typeof env },
+    );
+  }
+  const opts = input.options;
+  if (opts !== undefined && opts !== null && (!isObjectLike(opts) || Array.isArray(opts))) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.options must be an object');
+  }
+  const options = opts && typeof opts === 'object' ? opts : {};
+  const deps = isObjectLike(options.deps) && !Array.isArray(options.deps) ? options.deps : {};
+
+  let host = null;
+  if (input.host !== undefined && input.host !== null) {
+    const check = (() => {
+      try {
+        return validatePlatform(input.host);
+      } catch (err) {
+        return { ok: false, missing: [], error: err };
+      }
+    })();
+    if (!check.ok) {
+      throw airWebBootError(
+        CODES.HOST_INVALID,
+        `createAirGameBoot: injected host platform is invalid${check.missing && check.missing.length ? ` (missing: ${check.missing.join(', ')})` : ''}`,
+        { missing: check.missing || [] },
+      );
+    }
+    host = input.host;
+  }
+
+  const validateFn = (name, value) => {
+    if (value === undefined || value === null) return;
+    if (typeof value !== 'function') {
+      throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: ${name} must be a function`);
+    }
+  };
+  validateFn('fetchBytes', input.fetchBytes);
+  validateFn('fetchText', input.fetchText);
+  validateFn('fetchBytes', options.fetchBytes);
+  validateFn('fetchText', options.fetchText);
+  validateFn('evaluator', options.evaluator);
+  validateFn('evaluator', deps.evaluate);
+  validateFn('present', options.present);
+  validateFn('drawGameTexture', options.drawGameTexture);
+  validateFn('findMainCanvas', options.findMainCanvas);
+  if (options.getLayoutOf !== undefined && options.getLayoutOf !== null) {
+    if (typeof options.getLayoutOf !== 'function' && typeof options.getLayoutOf !== 'object') {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.getLayoutOf must be a function or layout provider object');
+    }
+  }
+
+  const rawMode = options.mode !== undefined ? options.mode : (input.mode !== undefined ? input.mode : 'auto');
+  if (typeof rawMode !== 'string' || !AIR_WEB_BOOT_MODES.includes(rawMode)) {
+    throw airWebBootError(
+      CODES.MODE_INVALID,
+      `createAirGameBoot: unsupported mode "${String(rawMode)}" (expected one of ${AIR_WEB_BOOT_MODES.join(', ')})`,
+      { mode: rawMode },
+    );
+  }
+
+  const baseUrl = input.baseUrl !== undefined ? input.baseUrl : options.baseUrl;
+  if (baseUrl !== undefined && baseUrl !== null && typeof baseUrl !== 'string') {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: baseUrl must be a string');
+  }
+
+  const html = options.html !== undefined ? options.html : input.html;
+  if (html !== undefined && html !== null && typeof html !== 'string') {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.html must be a string');
+  }
+
+  const viewportOption = input.viewport !== undefined ? input.viewport : options.viewport;
+  if (viewportOption !== undefined && viewportOption !== null && typeof viewportOption !== 'function') {
+    if (!normalizeViewportInput(viewportOption)) {
+      throw airWebBootError(CODES.VIEWPORT_INVALID, 'createAirGameBoot: viewport must have positive finite width/height and dpr');
+    }
+  }
+
+  const cssTexts = options.cssTexts;
+  if (cssTexts !== undefined && cssTexts !== null) {
+    if (!Array.isArray(cssTexts)) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.cssTexts must be an array of CSS strings');
+    }
+    for (let i = 0; i < cssTexts.length; i += 1) {
+      if (typeof cssTexts[i] !== 'string') {
+        throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: options.cssTexts[${i}] must be a string`);
+      }
+    }
+  }
+
+  const composite = options.composite;
+  if (composite !== undefined && composite !== null) {
+    if (!isObjectLike(composite) || (typeof composite.composite !== 'function' && typeof composite.present !== 'function')) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.composite must expose composite(ctx) or present(ctx)');
+    }
+  }
+
+  const scriptErrors = options.scriptErrors;
+  if (scriptErrors !== undefined && scriptErrors !== null && !['throw', 'fail', 'record'].includes(scriptErrors)) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.scriptErrors must be "throw" or "record"');
+  }
+
+  const shaperWasmBytes = input.shaperWasmBytes !== undefined ? input.shaperWasmBytes : options.shaperWasmBytes;
+  if (shaperWasmBytes !== undefined && shaperWasmBytes !== null) {
+    const bytesLike = shaperWasmBytes instanceof ArrayBuffer
+      || ArrayBuffer.isView(shaperWasmBytes)
+      || Array.isArray(shaperWasmBytes);
+    if (!bytesLike) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: shaperWasmBytes must be Uint8Array/ArrayBuffer bytes');
+    }
+  }
+
+  for (const key of ['clickThresholdPx', 'clickIntervalMs']) {
+    if (options[key] !== undefined && options[key] !== null) {
+      if (typeof options[key] !== 'number' || !Number.isFinite(options[key]) || options[key] < 0) {
+        throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: options.${key} must be a non-negative finite number`);
+      }
+    }
+  }
+  if (options.clearColor !== undefined && options.clearColor !== null) {
+    if (!normalizeClearColorValue(options.clearColor)) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.clearColor must be [r,g,b,a] (0..1 numbers) or {r,g,b,a}');
+    }
+  }
+
+  return {
+    env,
+    host,
+    options,
+    deps,
+    mode: rawMode,
+    baseUrl: typeof baseUrl === 'string' ? baseUrl : null,
+    html: typeof html === 'string' ? html : null,
+    viewportOption: viewportOption === undefined ? null : viewportOption,
+    viewportExplicit: viewportOption !== undefined && viewportOption !== null,
+    fetchBytes: input.fetchBytes || options.fetchBytes || deps.fetchBytes || null,
+    fetchText: input.fetchText || options.fetchText || deps.fetchText || null,
+    shaperWasmBytes: shaperWasmBytes !== undefined ? shaperWasmBytes : null,
+    composite: composite || null,
+    cssTexts: Array.isArray(cssTexts) ? cssTexts.slice() : [],
+    scriptErrorsMode: scriptErrors === 'record' || options.allowScriptErrors === true ? 'record' : 'throw',
+  };
+}
+
+export function createAirGameBoot(input = {}) {
+  const cfg = validateFactoryInput(input);
+  const { env, options, deps } = cfg;
+
+  // ---- boot state ----
+  let state = 'created';
+  let initPromise = null;
+  let started = false;
+  let disposed = false;
+
+  let host = cfg.host;
+  let ownsHost = false;
+  let loader = null;
+  let doc = null;
+  let webhost = null;
+  let backend = null;
+  let presenter = null;
+  let inputBridge = null;
+  let handle = null;
+  let layoutFeedback = null;
+  let bootPlatform = null;
+  let gameFrameQueue = null;
+  let loop = null;
+  let resizeUnsubscribe = null;
+  let mainCanvas = null;
+  let rendererHookRecord = null;
+  let presentError = null;
+  let sharedGlState = { attempted: false, gl: null, error: null };
+  let viewport = { ...DEFAULT_BOOT_VIEWPORT };
+  let resolvedMode = cfg.mode === 'auto' ? null : cfg.mode;
+  let detectedMode = null;
+  let baseUrlResolved = null;
+  let cssSources = [];
+  let cssTexts = [];
+  let scriptSummary = null;
+  let layoutStatsSnapshot = null;
+  let teardownErrors = [];
+  let resourcesCleaned = false;
+
+  let renderCalls = 0;
+  let renderedFrames = 0;
+  const stats = {
+    uploadCalls: 0,
+    uploadedFrames: 0,
+    presentCalls: 0,
+    presentedFrames: 0,
+    presentSkipped: 0,
+    presentErrors: 0,
+    compositeCalls: 0,
+    loopTicks: 0,
+  };
+
+  const boot = {
+    version: AIR_WEB_BOOT_VERSION,
+    platform: null,
+    ownsHost: false,
+    doc: null,
+    window: null,
+    webhost: null,
+    inputBridge: null,
+    canvasBackend: null,
+    presenter: null,
+    runtimeHandle: null,
+    layout: null,
+    frameQueue: null,
+    html: null,
+    baseUrl: null,
+    mode: resolvedMode,
+    detectedMode: null,
+    noClearMode: false,
+    clearColor: null,
+    viewport: { ...viewport },
+    started: false,
+    disposed: false,
+    state: 'created',
+    errors: [],
+    teardownErrors: [],
+    scriptSummary: null,
+    scriptElements: [],
+    cssSources: [],
+    cssTexts: [],
+    assemblyHtmlInfo: null,
+    lastFrame: null,
+    lastComposite: null,
+    initError: null,
+    gl: null,
+  };
+
+  function pushError(entry) {
+    const record = { phase: entry && entry.phase ? entry.phase : 'boot', message: entry && entry.message ? String(entry.message) : String(entry), code: entry && entry.code ? entry.code : null, timestamp: entry && entry.timestamp !== undefined ? entry.timestamp : null };
+    boot.errors.push(record);
+    if (boot.errors.length > MAX_RECORDED_ERRORS) boot.errors.shift();
+    return record;
+  }
+
+  function nowMs() {
+    if (typeof deps.now === 'function') {
+      try {
+        const v = deps.now();
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+      } catch {
+        // fall through
+      }
+    }
+    if (host && typeof host.now === 'function') {
+      try {
+        const v = host.now();
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+      } catch {
+        // fall through
+      }
+    }
+    if (env && env.performance && typeof env.performance.now === 'function') {
+      try {
+        const v = env.performance.now();
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+      } catch {
+        // fall through
+      }
+    }
+    return 0;
+  }
+
+  function checkDisposed(stage) {
+    if (disposed) {
+      throw airWebBootError(CODES.DISPOSED, `air-web-boot: ${stage} aborted because the boot instance was disposed`);
+    }
+  }
+
+  function readLiveViewport() {
+    const live = readPlatformViewport(host, viewport);
+    if (live) viewport = { width: live.width, height: live.height, dpr: live.dpr };
+    return { ...viewport };
+  }
+
+  function getSharedGL() {
+    if (sharedGlState.attempted) {
+      if (sharedGlState.error) throw sharedGlState.error;
+      return sharedGlState.gl;
+    }
+    sharedGlState.attempted = true;
+    try {
+      let gl = null;
+      if (typeof deps.getSharedWebGL2 === 'function') gl = deps.getSharedWebGL2(host);
+      else if (typeof options.getSharedWebGL2 === 'function') gl = options.getSharedWebGL2(host);
+      else if (host && typeof host.getWebGL2Context === 'function') gl = host.getWebGL2Context();
+      if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) {
+        throw new Error('WebGL2 context is unavailable from the host platform');
+      }
+      sharedGlState.gl = gl;
+      return gl;
+    } catch (err) {
+      sharedGlState.error = err;
+      throw err;
+    }
+  }
+
+  function resolveEvaluator() {
+    const candidate = typeof options.evaluator === 'function'
+      ? options.evaluator
+      : (typeof deps.evaluate === 'function'
+        ? deps.evaluate
+        : (typeof env.evaluateScript === 'function' ? (code, win, meta) => env.evaluateScript(code, win, meta) : null));
+    return candidate;
+  }
+
+  function restoreRendererHooks() {
+    if (!rendererHookRecord) return;
+    const record = rendererHookRecord;
+    rendererHookRecord = null;
+    try {
+      if (record.wrappedBegin && record.renderer && record.renderer.beginFrame === record.wrappedBegin) {
+        record.renderer.beginFrame = record.originalBegin;
+      }
+    } catch {
+      // Best-effort restore.
+    }
+  }
+
+  function installRendererHooks() {
+    const clearColor = normalizeClearColorValue(options.clearColor);
+    boot.clearColor = clearColor;
+    const renderer = handle && handle.renderer;
+    if (!renderer || typeof renderer.beginFrame !== 'function') return;
+    const noClear = resolvedMode === 'webgl2-3d' && options.clearOnWebGL2 !== true;
+    const needsPresent = resolvedMode === 'canvas2d';
+    if (!clearColor && !noClear && !needsPresent) return;
+    rendererHookRecord = { renderer, originalBegin: renderer.beginFrame, wrappedBegin: null };
+    const original = renderer.beginFrame;
+    const wrapped = function beginFrameWithBootPipeline(frameOptions) {
+      const frameInput = frameOptions && typeof frameOptions === 'object' ? frameOptions : {};
+      const merged = { ...frameInput };
+      if (noClear) merged.clear = false;
+      if (clearColor) merged.color = clearColor;
+      const out = original.call(this, merged);
+      if (needsPresent) {
+        try {
+          presentInsideFrame(frameInput.timestamp);
+        } catch (err) {
+          presentError = err;
+          stats.presentErrors += 1;
+        }
+      }
+      return out;
+    };
+    renderer.beginFrame = wrapped;
+    rendererHookRecord.wrappedBegin = wrapped;
+    if (noClear) boot.noClearMode = true;
+  }
+
+  function resolveMainCanvas() {
+    if (mainCanvas && isNodeConnected(mainCanvas, doc)) return mainCanvas;
+    mainCanvas = doc ? findMainCanvas(doc, options) : null;
+    return mainCanvas;
+  }
+
+  function summarizeUpload(result) {
+    if (!result || typeof result !== 'object') return null;
+    let texId = null;
+    if (typeof result.texId === 'string' || typeof result.texId === 'number') texId = result.texId;
+    let error = null;
+    if (result.error) {
+      error = typeof result.error === 'string'
+        ? result.error
+        : (typeof result.error.message === 'string' ? result.error.message : String(result.error));
+    }
+    return {
+      ok: result.ok !== false,
+      uploaded: result.uploaded === true,
+      skipped: result.skipped === true,
+      reason: result.reason !== undefined ? result.reason : null,
+      width: typeof result.width === 'number' ? result.width : null,
+      height: typeof result.height === 'number' ? result.height : null,
+      texId,
+      error,
+    };
+  }
+
+  function uploadMainCanvas() {
+    if (disposed) return { uploaded: false, reason: 'disposed' };
+    if (resolvedMode !== 'canvas2d' || !presenter) return { uploaded: false, reason: 'mode' };
+    const canvas = resolveMainCanvas();
+    if (!canvas) return { uploaded: false, reason: 'no-canvas' };
+    stats.uploadCalls += 1;
+    const result = presenter.upload(canvas, { backend });
+    if (result && result.uploaded === true) stats.uploadedFrames += 1;
+    return result || { uploaded: false };
+  }
+
+  function presentInsideFrame(timestamp) {
+    if (disposed) return { presented: false, reason: 'disposed' };
+    if (resolvedMode !== 'canvas2d' || !presenter) return { presented: false, reason: 'mode' };
+    const hook = typeof options.present === 'function'
+      ? options.present
+      : (typeof deps.present === 'function' ? deps.present : null);
+    let info = null;
+    try {
+      info = typeof presenter.getTextureInfo === 'function' ? presenter.getTextureInfo() : null;
+    } catch {
+      info = null;
+    }
+    if (hook) {
+      const ctx = {
+        presenter,
+        handle,
+        renderer: handle ? handle.renderer : null,
+        gl: sharedGlState.gl,
+        backend,
+        doc,
+        mode: resolvedMode,
+        timestamp: typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : null,
+        viewport: { ...viewport },
+        info,
+        frameIndex: renderCalls,
+      };
+      const result = hook(ctx);
+      stats.presentCalls += 1;
+      stats.presentedFrames += 1;
+      return { presented: true, via: 'hook', result };
+    }
+    const ready = info ? info.ready === true : Boolean(typeof presenter.drawReady === 'function' && presenter.drawReady());
+    const drawFn = typeof options.drawGameTexture === 'function'
+      ? options.drawGameTexture
+      : (typeof deps.drawGameTexture === 'function' ? deps.drawGameTexture : null);
+    if (drawFn && ready) {
+      const result = presenter.draw({
+        drawFn,
+        renderer: handle ? handle.renderer : null,
+        rect: options.presentRect,
+        uvRect: options.presentUvRect,
+        timestamp,
+      });
+      stats.presentCalls += 1;
+      stats.presentedFrames += 1;
+      return { presented: true, via: 'drawFn', result };
+    }
+    const renderer = handle ? handle.renderer : null;
+    if (ready && renderer && (typeof renderer.drawTextureQuad === 'function' || typeof renderer.compositeLayer === 'function')) {
+      const result = presenter.draw({
+        renderer,
+        rect: options.presentRect,
+        uvRect: options.presentUvRect,
+      });
+      stats.presentCalls += 1;
+      stats.presentedFrames += 1;
+      return { presented: true, via: 'renderer', result };
+    }
+    stats.presentSkipped += 1;
+    return { presented: false, reason: ready ? 'no-present-hook' : 'not-ready' };
+  }
+
+  function presentGameCanvas(drawOptions) {
+    if (disposed) throw airWebBootError(CODES.DISPOSED, 'air-web-boot: presentGameCanvas called after dispose');
+    if (resolvedMode !== 'canvas2d' || !presenter) {
+      return { presented: false, reason: 'mode' };
+    }
+    const extra = drawOptions && typeof drawOptions === 'object' ? drawOptions : {};
+    const info = typeof presenter.getTextureInfo === 'function' ? presenter.getTextureInfo() : null;
+    const ready = info ? info.ready === true : Boolean(typeof presenter.drawReady === 'function' && presenter.drawReady());
+    if (!ready) return { presented: false, reason: 'not-ready' };
+    const drawFn = typeof extra.drawFn === 'function'
+      ? extra.drawFn
+      : (typeof options.drawGameTexture === 'function' ? options.drawGameTexture : null);
+    const renderer = handle ? handle.renderer : null;
+    if (drawFn) {
+      const result = presenter.draw({ drawFn, renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect, timestamp: extra.timestamp });
+      stats.presentCalls += 1;
+      stats.presentedFrames += 1;
+      return { presented: true, via: 'drawFn', result };
+    }
+    if (renderer && (typeof renderer.drawTextureQuad === 'function' || typeof renderer.compositeLayer === 'function')) {
+      const result = presenter.draw({ renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect });
+      stats.presentCalls += 1;
+      stats.presentedFrames += 1;
+      return { presented: true, via: 'renderer', result };
+    }
+    return { presented: false, reason: 'no-present-hook' };
+  }
+
+  function render(timestamp) {
+    if (disposed) {
+      throw airWebBootError(CODES.DISPOSED, 'air-web-boot: render() called after dispose');
+    }
+    if (state !== 'ready') {
+      throw airWebBootError(CODES.NOT_INITIALIZED, `air-web-boot: render() requires a successful init() first (state=${state})`);
+    }
+    const ts = typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : nowMs();
+    renderCalls += 1;
+    const frameIndex = renderCalls;
+    const drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
+    let uploadResult = null;
+    try {
+      if (resolvedMode === 'canvas2d') uploadResult = uploadMainCanvas();
+      if (resolvedMode === 'canvas2d' && uploadResult && uploadResult.uploaded === true
+        && handle && handle.runtime && typeof handle.runtime.handleDirty === 'function' && handle.root) {
+        // A newly uploaded game canvas frame must be presented even when the DOM UI is
+        // unchanged; marking the assembly root dirty bypasses the runtime clean-frame shortcut.
+        try {
+          handle.runtime.handleDirty([{ node: handle.root, mask: null }]);
+        } catch (err) {
+          pushError({ phase: 'dirty-mark', message: errorMessage(err) });
+        }
+      }
+      presentError = null;
+      let assemblyResult;
+      try {
+        assemblyResult = handle.renderFrame(ts);
+      } catch (err) {
+        throw airWebBootError(CODES.FRAME_FAILED, `air-web-boot: assembly renderFrame threw: ${errorMessage(err)}`, { cause: err });
+      }
+      if (presentError) {
+        const err = presentError;
+        presentError = null;
+        throw err;
+      }
+      const rendered = !!(assemblyResult && assemblyResult.rendered === true);
+      if (rendered) renderedFrames += 1;
+      else if (assemblyResult && assemblyResult.error) {
+        pushError({ phase: 'assembly-frame', message: String(assemblyResult.error), code: assemblyResult.code || null, timestamp: ts });
+      }
+      const result = {
+        rendered,
+        frameIndex,
+        timestamp: ts,
+        mode: resolvedMode,
+        drainedCallbacks: drain.invoked,
+        uploaded: !!(uploadResult && uploadResult.uploaded === true),
+        upload: summarizeUpload(uploadResult),
+        assembly: assemblyResult,
+      };
+      boot.lastFrame = result;
+      return result;
+    } catch (err) {
+      const wrapped = isAirWebBootError(err)
+        ? err
+        : airWebBootError(CODES.FRAME_FAILED, `air-web-boot: frame failed: ${errorMessage(err)}`, { cause: err });
+      pushError({ phase: 'frame', message: wrapped.message, code: wrapped.code, timestamp: ts });
+      const failure = {
+        rendered: false,
+        frameIndex,
+        timestamp: ts,
+        mode: resolvedMode,
+        drainedCallbacks: drain.invoked,
+        uploaded: !!(uploadResult && uploadResult.uploaded === true),
+        upload: summarizeUpload(uploadResult),
+        error: wrapped.message,
+        code: wrapped.code,
+      };
+      boot.lastFrame = failure;
+      if (options.throwOnFrameError === true) throw wrapped;
+      return failure;
+    }
+  }
+
+  function frame(timestamp) {
+    return render(timestamp);
+  }
+
+  function cleanupResources() {
+    if (resourcesCleaned) return [];
+    resourcesCleaned = true;
+    const errors = [];
+    const attempt = (label, fn) => {
+      if (typeof fn !== 'function') return;
+      try {
+        fn();
+      } catch (err) {
+        errors.push({ label, message: errorMessage(err) });
+      }
+    };
+    if (loop) attempt('loop', () => loop.stop());
+    if (typeof resizeUnsubscribe === 'function') {
+      const off = resizeUnsubscribe;
+      resizeUnsubscribe = null;
+      attempt('resize', off);
+    }
+    if (inputBridge) {
+      const bridge = inputBridge;
+      inputBridge = null;
+      attempt('inputBridge', () => { if (typeof bridge.dispose === 'function') bridge.dispose(); });
+    }
+    if (webhost) {
+      const wh = webhost;
+      webhost = null;
+      attempt('webhost', () => { if (typeof wh.dispose === 'function') wh.dispose(); });
+    }
+    if (layoutFeedback) {
+      const layout = layoutFeedback;
+      try {
+        layoutStatsSnapshot = layout.getStats();
+      } catch {
+        layoutStatsSnapshot = null;
+      }
+      attempt('layout', () => layout.detach());
+      layoutFeedback = null;
+    }
+    attempt('rendererHooks', restoreRendererHooks);
+    if (presenter) {
+      const pr = presenter;
+      presenter = null;
+      attempt('presenter', () => { if (typeof pr.dispose === 'function') pr.dispose(); });
+    }
+    if (handle) {
+      const h = handle;
+      handle = null;
+      attempt('assembly', () => { if (typeof h.dispose === 'function') h.dispose(); });
+    }
+    if (backend) {
+      const b = backend;
+      backend = null;
+      attempt('canvasBackend', () => { if (typeof b.dispose === 'function') b.dispose(); });
+    }
+    if (bootPlatform) bootPlatform = null;
+    if (gameFrameQueue) {
+      const q = gameFrameQueue;
+      attempt('frameQueue', () => q.clear());
+    }
+    if (ownsHost && host) {
+      const owned = host;
+      attempt('host', () => {
+        if (typeof owned.dispose === 'function') owned.dispose();
+        else if (typeof owned.close === 'function') owned.close();
+      });
+    }
+    return errors;
+  }
+
+  async function runInit() {
+    // 1. Host platform
+    if (cfg.host) {
+      host = cfg.host;
+      ownsHost = false;
+    } else {
+      try {
+        host = typeof deps.createBrowserHost === 'function' ? deps.createBrowserHost(env) : createBrowserHost(env);
+      } catch (err) {
+        throw airWebBootError(CODES.HOST_FAILED, `air-web-boot: browser host creation failed: ${errorMessage(err)}`, { cause: err });
+      }
+      ownsHost = true;
+    }
+    const hostCheck = validatePlatform(host);
+    if (!hostCheck.ok) {
+      throw airWebBootError(CODES.HOST_INVALID, `air-web-boot: host platform missing required method(s): ${(hostCheck.missing || []).join(', ')}`, { missing: hostCheck.missing || [] });
+    }
+    boot.platform = host;
+    boot.ownsHost = ownsHost;
+
+    // 2. Viewport
+    const vpResolved = resolveInitialViewport(cfg.viewportExplicit ? cfg.viewportOption : null, host);
+    if (!vpResolved.ok) {
+      throw airWebBootError(CODES.VIEWPORT_INVALID, `air-web-boot: ${vpResolved.reason}`);
+    }
+    viewport = { ...vpResolved.viewport };
+    boot.viewport = { ...viewport };
+
+    // 3. Resource loader + HTML
+    loader = createResourceLoader({
+      env,
+      fetchText: cfg.fetchText,
+      fetchBytes: cfg.fetchBytes,
+      loadScriptBytes: deps.loadScriptBytes,
+    });
+    const rawBase = typeof cfg.baseUrl === 'string' && cfg.baseUrl.trim() !== '' ? cfg.baseUrl : null;
+    if (cfg.html === null && !rawBase) {
+      throw airWebBootError(CODES.HTML_MISSING, 'air-web-boot: baseUrl or options.html is required to obtain the game HTML', { baseUrl: null });
+    }
+    const envHref = env && env.location && typeof env.location.href === 'string' && env.location.href.length > 0 ? env.location.href : null;
+    baseUrlResolved = rawBase || envHref || defaultBaseHref();
+    let htmlText;
+    if (cfg.html !== null) {
+      htmlText = cfg.html;
+    } else {
+      try {
+        htmlText = await loader.fetchText(rawBase);
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        throw airWebBootError(CODES.HTML_FETCH_FAILED, `air-web-boot: failed to fetch game HTML from ${rawBase}: ${errorMessage(err)}`, { url: rawBase, cause: err });
+      }
+      checkDisposed('html');
+    }
+    if (typeof htmlText !== 'string' || htmlText.trim() === '') {
+      throw airWebBootError(CODES.HTML_MISSING, `air-web-boot: game HTML is empty${rawBase ? ` (${rawBase})` : ''}`, { url: rawBase });
+    }
+    boot.html = htmlText;
+    boot.baseUrl = baseUrlResolved;
+
+    // 4. VirtualDocument + canvas backend
+    doc = buildDocumentFromHtml(htmlText);
+    boot.doc = doc;
+
+    const backendOptions = { env };
+    const createHostCanvasFn = typeof options.createHostCanvas === 'function'
+      ? options.createHostCanvas
+      : (typeof deps.createHostCanvas === 'function' ? deps.createHostCanvas : null);
+    if (createHostCanvasFn) backendOptions.createHostCanvas = createHostCanvasFn;
+    backendOptions.getWebGL2 = (element, attrs) => {
+      if (typeof deps.getCanvasWebGL2 === 'function') return deps.getCanvasWebGL2(element, attrs, host);
+      if (typeof options.getCanvasWebGL2 === 'function') return options.getCanvasWebGL2(element, attrs);
+      try {
+        return getSharedGL();
+      } catch {
+        return null;
+      }
+    };
+    if (options.strictCanvasErrors === true) backendOptions.strictErrors = true;
+    const createBackendFn = typeof deps.createCanvasBackend === 'function' ? deps.createCanvasBackend : createCanvasBackend;
+    try {
+      backend = createBackendFn(backendOptions);
+    } catch (err) {
+      throw airWebBootError(CODES.CANVAS_BACKEND_FAILED, `air-web-boot: canvas backend creation failed: ${errorMessage(err)}`, { cause: err });
+    }
+    if (!backend || typeof backend.getContext !== 'function') {
+      throw airWebBootError(CODES.CANVAS_BACKEND_FAILED, 'air-web-boot: canvas backend is missing getContext()');
+    }
+    doc.setCanvasBackend(backend);
+    boot.canvasBackend = backend;
+
+    // 5. Layout feedback provider
+    layoutFeedback = createLayoutFeedback({
+      doc,
+      getViewport: () => readLiveViewport(),
+      fallback: options.getLayoutOf || deps.getLayoutOf || options.layoutProvider || null,
+    });
+    layoutFeedback.attach();
+    boot.layout = layoutFeedback;
+
+    // 6. Boot platform wrapper + frame queue
+    gameFrameQueue = createFrameQueue();
+    bootPlatform = createBootPlatform(host, gameFrameQueue);
+    boot.frameQueue = gameFrameQueue;
+
+    // 7. Virtual webhost
+    const evaluator = resolveEvaluator();
+    const webhostOptions = {
+      doc,
+      env,
+      platform: bootPlatform,
+      viewport: { ...viewport },
+      baseUrl: baseUrlResolved,
+      loadBytes: (url, meta) => loader.loadScriptBytes(url, meta),
+    };
+    if (evaluator) {
+      webhostOptions.evaluator = function bootScriptEvaluator(code, win, meta) {
+        return evaluator.apply(this, arguments);
+      };
+    }
+    if (typeof options.onPostMessage === 'function') webhostOptions.onPostMessage = options.onPostMessage;
+    else if (typeof deps.onPostMessage === 'function') webhostOptions.onPostMessage = deps.onPostMessage;
+    if (typeof options.onClose === 'function') webhostOptions.onClose = options.onClose;
+    const createWebHostFn = typeof deps.createWebHost === 'function' ? deps.createWebHost : createAirWebHost;
+    try {
+      webhost = createWebHostFn(webhostOptions);
+    } catch (err) {
+      throw airWebBootError(CODES.WEBHOST_FAILED, `air-web-boot: virtual webhost creation failed: ${errorMessage(err)}`, { cause: err });
+    }
+    if (!webhost || typeof webhost.runScripts !== 'function') {
+      throw airWebBootError(CODES.WEBHOST_FAILED, 'air-web-boot: virtual webhost is missing runScripts()');
+    }
+    boot.webhost = webhost;
+    boot.window = webhost.window;
+
+    // 8. Script execution (classic inline/external then deferred module, then lifecycle events)
+    const scriptErrorsMode = cfg.scriptErrorsMode;
+    try {
+      scriptSummary = await webhost.runScripts({
+        stopOnError: scriptErrorsMode !== 'record',
+        loadBytes: (url, meta) => loader.loadScriptBytes(url, meta),
+      });
+    } catch (err) {
+      if (err && err.code === 'AIR_WEB_BOOT_DISPOSED') throw err;
+      if (err && err.code === 'MODULE_IMPORT_EXPORT_UNSUPPORTED') {
+        throw airWebBootError(CODES.SCRIPT_ERROR, `air-web-boot: ${errorMessage(err)}`, { cause: err, scriptCode: err.code });
+      }
+      if (err && typeof err.message === 'string' && err.message.includes('requires an injected evaluator')) {
+        throw airWebBootError(CODES.EVALUATOR_REQUIRED, 'air-web-boot: game scripts require an injected evaluator (options.evaluator / env.evaluateScript)', { cause: err });
+      }
+      throw airWebBootError(CODES.SCRIPT_ERROR, `air-web-boot: script execution failed: ${errorMessage(err)}`, { cause: err });
+    }
+    checkDisposed('scripts');
+    boot.scriptSummary = scriptSummary;
+    for (const rec of (webhost.errors || [])) {
+      pushError({
+        phase: typeof rec.phase === 'string' ? rec.phase : 'script',
+        message: rec.message !== undefined ? rec.message : String(rec.error || ''),
+        code: rec.code !== undefined ? rec.code : null,
+      });
+    }
+    if (scriptSummary && scriptSummary.failed > 0 && scriptErrorsMode !== 'record') {
+      const failed = (scriptSummary.entries || []).filter((entry) => entry.status === 'failed');
+      const first = failed[0] || null;
+      const firstError = first && first.error ? first.error : null;
+      const loadFailure = firstError && (firstError.phase === 'load' || firstError.code === 'SCRIPT_LOAD_ERROR');
+      const code = loadFailure ? CODES.SCRIPT_LOAD_FAILED : CODES.SCRIPT_ERROR;
+      throw airWebBootError(
+        code,
+        `air-web-boot: ${scriptSummary.failed} script(s) failed${firstError && firstError.message ? `: ${firstError.message}` : ''}`,
+        {
+          failed: scriptSummary.failed,
+          entries: failed.map((entry) => ({
+            index: entry.index,
+            kind: entry.kind,
+            type: entry.type,
+            status: entry.status,
+            src: entry.src,
+            error: entry.error ? {
+              phase: entry.error.phase || 'evaluate',
+              message: entry.error.message || '',
+              code: entry.error.code || null,
+            } : null,
+          })),
+        },
+      );
+    }
+
+    // 9. CSS sources (inline styles + external stylesheet links, in document order, after
+    //    scripts so script-added style/link elements participate in the cascade)
+    const rawCssSources = collectCssSources(doc, baseUrlResolved);
+    cssSources = [];
+    cssTexts = [];
+    for (const source of rawCssSources) {
+      if (source.kind === 'inline') {
+        cssSources.push({ kind: 'inline', index: source.index, media: source.media, length: source.text.length });
+        if (source.text.trim() !== '') cssTexts.push(source.text);
+        continue;
+      }
+      let text;
+      try {
+        text = await loader.fetchText(source.url);
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        throw airWebBootError(CODES.CSS_LOAD_FAILED, `air-web-boot: failed to load stylesheet ${source.url}: ${errorMessage(err)}`, { url: source.url, href: source.href, cause: err });
+      }
+      checkDisposed('css');
+      cssSources.push({ kind: 'external', index: source.index, href: source.href, url: source.url, media: source.media, length: text.length });
+      if (text.trim() !== '') cssTexts.push(text);
+    }
+    for (const extra of cfg.cssTexts) {
+      if (extra.trim() !== '') cssTexts.push(extra);
+    }
+    boot.cssSources = cssSources.map((s) => ({ ...s }));
+    boot.cssTexts = cssTexts.slice();
+    boot.scriptElements = collectScriptEntries(doc);
+
+    // 10. Mode resolution
+    detectedMode = detectCanvasMode(doc, backend);
+    resolvedMode = cfg.mode === 'auto' ? detectedMode : cfg.mode;
+    boot.detectedMode = detectedMode;
+    boot.mode = resolvedMode;
+
+    // 11. Input bridge
+    const ibExtra = isObjectLike(options.inputBridge) && !Array.isArray(options.inputBridge) ? options.inputBridge : {};
+    const inputBridgeOptions = {
+      doc,
+      platform: bootPlatform,
+      getViewport: () => readLiveViewport(),
+      getLayoutOf: (node) => layoutFeedback.getRect(node),
+      now: () => nowMs(),
+    };
+    for (const key of ['clickThresholdPx', 'clickIntervalMs', 'compatMouse', 'viewportToDocument']) {
+      if (ibExtra[key] !== undefined) inputBridgeOptions[key] = ibExtra[key];
+      if (options[key] !== undefined) inputBridgeOptions[key] = options[key];
+    }
+    const createBridgeFn = typeof deps.createInputBridge === 'function' ? deps.createInputBridge : createAirInputBridge;
+    try {
+      inputBridge = createBridgeFn(inputBridgeOptions);
+    } catch (err) {
+      throw airWebBootError(CODES.INPUT_BRIDGE_FAILED, `air-web-boot: input bridge creation failed: ${errorMessage(err)}`, { cause: err });
+    }
+    if (!inputBridge || typeof inputBridge.handleInput !== 'function') {
+      throw airWebBootError(CODES.INPUT_BRIDGE_FAILED, 'air-web-boot: input bridge is missing handleInput()');
+    }
+    boot.inputBridge = inputBridge;
+    if (options.connectInput !== false && typeof inputBridge.connect === 'function') {
+      try {
+        inputBridge.connect();
+      } catch (err) {
+        throw airWebBootError(CODES.INPUT_BRIDGE_FAILED, `air-web-boot: input bridge connect() failed: ${errorMessage(err)}`, { cause: err });
+      }
+    }
+
+    // 12. AIR1 runtime assembly
+    const createAssemblyFn = typeof deps.createAssembly === 'function' ? deps.createAssembly : createAir1RuntimeAssembly;
+    const usingRealAssembly = createAssemblyFn === createAir1RuntimeAssembly;
+    if (usingRealAssembly && !cfg.shaperWasmBytes && !options.shaper) {
+      throw airWebBootError(CODES.SHAPER_REQUIRED, 'air-web-boot: shaperWasmBytes (audit_font_shaper.wasm) or options.shaper is required for the AIR1 runtime assembly', {});
+    }
+    const assemblyHtmlInfo = buildAssemblyHtml(doc, htmlText);
+    boot.assemblyHtmlInfo = {
+      strippedStyles: assemblyHtmlInfo.strippedStyles,
+      fallback: assemblyHtmlInfo.fallback,
+      length: assemblyHtmlInfo.html.length,
+    };
+    const userComposite = cfg.composite;
+    const compositeHook = {
+      composite(ctx) {
+        stats.compositeCalls += 1;
+        boot.lastComposite = ctx || null;
+        if (userComposite) {
+          if (typeof userComposite.composite === 'function') return userComposite.composite(ctx);
+          if (typeof userComposite.present === 'function') return userComposite.present(ctx);
+        }
+        return undefined;
+      },
+    };
+    const assemblyOptions = {
+      platform: bootPlatform,
+      html: assemblyHtmlInfo.html,
+      cssTexts: cssTexts.slice(),
+      baseUrl: baseUrlResolved,
+      composite: compositeHook,
+      env,
+      requestFrame: QUIET_REQUEST_FRAME,
+      cancelFrame: QUIET_CANCEL_FRAME,
+    };
+    if (cfg.viewportExplicit) assemblyOptions.viewport = cfg.viewportOption;
+    if (cfg.shaperWasmBytes) assemblyOptions.shaperWasmBytes = cfg.shaperWasmBytes;
+    for (const key of [
+      'shaper', 'fontBytes', 'fontFamily', 'loadFont', 'rasterizeGlyph', 'rasterizeMissingGlyphs',
+      'resourceMap', 'externalTextures', 'layoutOptions', 'resolverOptions', 'rendererOptions',
+      'atlasOptions', 'metricsProvider', 'passThroughUnknownFamily', 'defaultFontSizePx',
+      'defaultFontWeight', 'defaultFontStyle', 'faceIndex', 'bootPrewarmMs', 'packOptions',
+      'maxTextureBytes', 'publishDiagnostics',
+    ]) {
+      if (options[key] !== undefined) assemblyOptions[key] = options[key];
+    }
+    if (typeof options.now === 'function') assemblyOptions.now = options.now;
+    let created;
+    try {
+      created = await createAssemblyFn(assemblyOptions);
+    } catch (err) {
+      if (isAirWebBootError(err)) throw err;
+      const code = err && err.code === 'AIR_ASSEMBLY_SHAPER_REQUIRED' ? CODES.SHAPER_REQUIRED : CODES.ASSEMBLY_FAILED;
+      throw airWebBootError(code, `air-web-boot: AIR1 runtime assembly creation failed: ${errorMessage(err)}`, { cause: err, assemblyCode: err && err.code ? err.code : null });
+    }
+    checkDisposed('assembly');
+    if (!created || typeof created.renderFrame !== 'function') {
+      throw airWebBootError(CODES.ASSEMBLY_FAILED, 'air-web-boot: AIR1 runtime assembly handle is missing renderFrame()');
+    }
+    handle = created;
+    boot.runtimeHandle = handle;
+    try {
+      layoutFeedback.attachAssembly(handle);
+    } catch (err) {
+      pushError({ phase: 'layout-attach', message: errorMessage(err) });
+    }
+    if (handle.ready && typeof handle.ready.then === 'function') {
+      let readyResult;
+      try {
+        readyResult = await handle.ready;
+      } catch (err) {
+        throw airWebBootError(CODES.ASSEMBLY_FAILED, `air-web-boot: assembly ready rejected: ${errorMessage(err)}`, { cause: err });
+      }
+      checkDisposed('assembly-ready');
+      if (readyResult && readyResult.ok === false && !readyResult.disposed) {
+        const reason = readyResult.error && readyResult.error.message ? readyResult.error.message : 'font registration failed';
+        throw airWebBootError(CODES.ASSEMBLY_FAILED, `air-web-boot: assembly failed to become ready: ${reason}`, { cause: readyResult.error || null });
+      }
+    }
+
+    // 13. Presenter (canvas2d) and shared context exposure
+    if (resolvedMode === 'canvas2d') {
+      let gl;
+      try {
+        gl = getSharedGL();
+      } catch (err) {
+        throw airWebBootError(CODES.WEBGL2_UNAVAILABLE, `air-web-boot: shared WebGL2 context unavailable for canvas2d presenter: ${errorMessage(err)}`, { cause: err });
+      }
+      const createPresenterFn = typeof deps.createPresenter === 'function' ? deps.createPresenter : createCanvasTexturePresenter;
+      try {
+        presenter = createPresenterFn({ gl, backend, format: options.presenterFormat || 'rgba8' });
+      } catch (err) {
+        throw airWebBootError(CODES.PRESENTER_FAILED, `air-web-boot: canvas texture presenter creation failed: ${errorMessage(err)}`, { cause: err });
+      }
+      if (!presenter || typeof presenter.upload !== 'function') {
+        throw airWebBootError(CODES.PRESENTER_FAILED, 'air-web-boot: canvas texture presenter is missing upload()');
+      }
+      boot.presenter = presenter;
+      boot.gl = gl;
+    } else {
+      try {
+        boot.gl = getSharedGL();
+      } catch {
+        boot.gl = null;
+      }
+    }
+
+    // 14. Renderer hooks (presentation inside the cleared frame for canvas2d, no-clear for webgl2)
+    installRendererHooks();
+
+    // 15. Host resize feedback -> virtual window resize event + cached viewport
+    if (typeof host.onResize === 'function') {
+      try {
+        const off = host.onResize((pushedViewport) => {
+          if (disposed) return;
+          const next = normalizeViewportInput(pushedViewport) || readPlatformViewport(host, viewport);
+          viewport = { width: next.width, height: next.height, dpr: next.dpr };
+          boot.viewport = { ...viewport };
+          if (webhost && typeof webhost.resize === 'function') {
+            try {
+              webhost.resize(viewport);
+            } catch (err) {
+              pushError({ phase: 'resize', message: errorMessage(err) });
+            }
+          }
+        });
+        if (typeof off === 'function') resizeUnsubscribe = off;
+      } catch (err) {
+        pushError({ phase: 'resize-subscribe', message: errorMessage(err) });
+      }
+    }
+
+    state = 'ready';
+    boot.state = state;
+    return boot;
+  }
+
+  function init() {
+    if (disposed) {
+      return Promise.reject(airWebBootError(CODES.DISPOSED, 'air-web-boot: init() called after dispose()'));
+    }
+    if (initPromise) return initPromise;
+    state = 'initializing';
+    boot.state = state;
+    initPromise = (async () => {
+      try {
+        const result = await runInit();
+        state = 'ready';
+        boot.state = state;
+        return result;
+      } catch (err) {
+        const wrapped = isAirWebBootError(err)
+          ? err
+          : airWebBootError(CODES.BOOT_FAILED, `air-web-boot: init failed: ${errorMessage(err)}`, { cause: err });
+        boot.initError = wrapped;
+        pushError({ phase: 'init', message: wrapped.message, code: wrapped.code });
+        const errors = cleanupResources();
+        for (const e of errors) teardownErrors.push(e);
+        if (teardownErrors.length > 0) boot.teardownErrors = teardownErrors.slice();
+        state = disposed ? 'disposed' : 'failed';
+        boot.state = state;
+        throw wrapped;
+      }
+    })();
+    return initPromise;
+  }
+
+  async function start() {
+    if (disposed) throw airWebBootError(CODES.DISPOSED, 'air-web-boot: start() called after dispose()');
+    await init();
+    if (disposed) throw airWebBootError(CODES.DISPOSED, 'air-web-boot: start() aborted after dispose()');
+    if (started) return boot;
+    if (!gameFrameQueue) gameFrameQueue = boot.frameQueue || createFrameQueue();
+    loop = createFrameLoop(host, deps, (timestamp) => {
+      if (disposed) return;
+      stats.loopTicks += 1;
+      if (loop) stats.loopTicks = loop.getStats().ticks;
+      render(typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : nowMs());
+    }, (err) => {
+      if (isAirWebBootError(err) && err.code === CODES.DISPOSED) return;
+      pushError({ phase: 'loop', message: errorMessage(err) });
+    });
+    try {
+      loop.start();
+    } catch (err) {
+      loop = null;
+      throw airWebBootError(CODES.FRAME_FAILED, `air-web-boot: failed to attach frame loop: ${errorMessage(err)}`, { cause: err });
+    }
+    started = true;
+    boot.started = true;
+    return boot;
+  }
+
+  function stop() {
+    if (!started) return false;
+    started = false;
+    boot.started = false;
+    if (loop) {
+      try {
+        loop.stop();
+      } catch {
+        // ignore
+      }
+    }
+    return true;
+  }
+
+  function dispose() {
+    if (disposed) {
+      return { disposed: true, alreadyDisposed: true, errors: teardownErrors.slice(), teardownErrors: teardownErrors.slice() };
+    }
+    disposed = true;
+    boot.disposed = true;
+    started = false;
+    boot.started = false;
+    if (loop) {
+      try {
+        loop.stop();
+      } catch {
+        // ignore stop failures
+      }
+    }
+    const errors = cleanupResources();
+    for (const e of errors) teardownErrors.push(e);
+    boot.teardownErrors = teardownErrors.slice();
+    state = 'disposed';
+    boot.state = state;
+    return { disposed: true, alreadyDisposed: false, errors: [], teardownErrors: teardownErrors.slice() };
+  }
+
+  function safeCall(fn, fallback) {
+    try {
+      return fn();
+    } catch {
+      return fallback;
+    }
+  }
+
+  function getDiagnostics() {
+    const activeHandle = boot.runtimeHandle;
+    const activeBackend = boot.canvasBackend;
+    const activePresenter = boot.presenter;
+    const activeBridge = boot.inputBridge;
+    const activeLayout = boot.layout;
+    const activeQueue = boot.frameQueue;
+    return {
+      version: AIR_WEB_BOOT_VERSION,
+      state,
+      started,
+      disposed,
+      mode: boot.mode || null,
+      detectedMode,
+      noClearMode: boot.noClearMode === true,
+      clearColor: boot.clearColor ? boot.clearColor.slice() : null,
+      ownsHost,
+      baseUrl: boot.baseUrl || null,
+      viewport: { ...viewport },
+      html: { loaded: typeof boot.html === 'string', length: typeof boot.html === 'string' ? boot.html.length : 0 },
+      css: { sources: cssSources.map((s) => ({ ...s })), textCount: cssTexts.length },
+      scripts: scriptSummary ? {
+        executed: scriptSummary.executed,
+        failed: scriptSummary.failed,
+        skipped: scriptSummary.skipped,
+        stopped: scriptSummary.stopped,
+        entries: (scriptSummary.entries || []).map((entry) => ({
+          index: entry.index,
+          kind: entry.kind,
+          type: entry.type,
+          scriptType: entry.scriptType,
+          status: entry.status,
+          src: entry.src,
+        })),
+      } : null,
+      frames: {
+        renderCalls,
+        renderedFrames,
+        uploadCalls: stats.uploadCalls,
+        uploadedFrames: stats.uploadedFrames,
+        presentCalls: stats.presentCalls,
+        presentedFrames: stats.presentedFrames,
+        presentSkipped: stats.presentSkipped,
+        presentErrors: stats.presentErrors,
+        compositeCalls: stats.compositeCalls,
+        loopTicks: loop ? safeCall(() => loop.getStats().ticks, stats.loopTicks) : stats.loopTicks,
+      },
+      frameQueue: activeQueue ? safeCall(() => activeQueue.getStats(), null) : null,
+      layout: activeLayout ? safeCall(() => activeLayout.getStats(), layoutStatsSnapshot) : layoutStatsSnapshot,
+      canvas: activeBackend ? safeCall(() => activeBackend.getStats(), null) : (boot.canvasBackend ? safeCall(() => boot.canvasBackend.getStats(), null) : null),
+      presenter: activePresenter && typeof activePresenter.getStats === 'function'
+        ? safeCall(() => activePresenter.getStats(), null)
+        : (boot.presenter && typeof boot.presenter.getStats === 'function' ? safeCall(() => boot.presenter.getStats(), null) : null),
+      input: activeBridge && typeof activeBridge.getState === 'function'
+        ? safeCall(() => {
+          const stateSnap = activeBridge.getState();
+          return { connected: stateSnap.connected, disposed: stateSnap.disposed, stats: stateSnap.stats };
+        }, null)
+        : (boot.inputBridge && typeof boot.inputBridge.getState === 'function'
+          ? safeCall(() => {
+            const stateSnap = boot.inputBridge.getState();
+            return { connected: stateSnap.connected, disposed: stateSnap.disposed, stats: stateSnap.stats };
+          }, null)
+          : null),
+      assembly: activeHandle ? {
+        version: activeHandle.version !== undefined ? activeHandle.version : null,
+        fontState: activeHandle.fontState !== undefined ? activeHandle.fontState : null,
+        stats: typeof activeHandle.getStats === 'function' ? safeCall(() => activeHandle.getStats(), null) : null,
+        diagnostics: typeof activeHandle.diagnostics === 'function' ? safeCall(() => activeHandle.diagnostics(), null) : null,
+      } : (boot.runtimeHandle ? {
+        version: boot.runtimeHandle.version !== undefined ? boot.runtimeHandle.version : null,
+        fontState: boot.runtimeHandle.fontState !== undefined ? boot.runtimeHandle.fontState : null,
+        stats: typeof boot.runtimeHandle.getStats === 'function' ? safeCall(() => boot.runtimeHandle.getStats(), null) : null,
+        diagnostics: typeof boot.runtimeHandle.diagnostics === 'function' ? safeCall(() => boot.runtimeHandle.diagnostics(), null) : null,
+      } : null),
+      errors: boot.errors.slice(),
+      teardownErrors: teardownErrors.slice(),
+      lastFrame: boot.lastFrame ? { ...boot.lastFrame } : null,
+    };
+  }
+
+  boot.init = init;
+  boot.start = start;
+  boot.stop = stop;
+  boot.dispose = dispose;
+  boot.render = render;
+  boot.frame = frame;
+  boot.getDiagnostics = getDiagnostics;
+  boot.uploadMainCanvas = uploadMainCanvas;
+  boot.presentGameCanvas = presentGameCanvas;
+  boot.getMainCanvas = resolveMainCanvas;
+  boot.getSharedWebGLContext = () => getSharedGL();
+  boot.getViewport = () => readLiveViewport();
+  boot.getErrors = () => boot.errors.slice();
+
+  return boot;
+}
+
+export default createAirGameBoot;
