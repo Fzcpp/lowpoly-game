@@ -11,7 +11,11 @@ const GL_FALLBACK = Object.freeze({
   RGBA: 0x1908,
   UNSIGNED_BYTE: 0x1401,
   FRAMEBUFFER: 0x8d40,
+  DRAW_FRAMEBUFFER: 0x8ca9,
+  READ_FRAMEBUFFER: 0x8ca8,
   FRAMEBUFFER_BINDING: 0x8ca6,
+  DRAW_FRAMEBUFFER_BINDING: 0x8ca6,
+  READ_FRAMEBUFFER_BINDING: 0x8ca8,
   COLOR_ATTACHMENT0: 0x8ce0,
   FRAMEBUFFER_COMPLETE: 0x8cd5,
   RENDERBUFFER: 0x8d41,
@@ -78,16 +82,48 @@ export function createFboPool(options = {}) {
   let allocationCount = 0;
   let reuseCount = 0;
   let totalBytes = 0;
-  let trackedFramebuffer = null;
+  let trackedDrawFramebuffer = null;
+  let trackedReadFramebuffer = null;
+  let trackedRenderbuffer = null;
+  let trackedTexture = null;
   let trackedViewport = null;
+  let disposed = false;
 
-  function getBoundFramebuffer() {
-    const value = safeParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
-    if (value !== undefined) {
-      trackedFramebuffer = value === undefined ? null : value;
-      return trackedFramebuffer;
+  function getBoundDrawFramebuffer() {
+    const value = safeParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
+    const merged = value === undefined ? safeParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING')) : value;
+    if (merged !== undefined) {
+      trackedDrawFramebuffer = merged === undefined ? null : merged;
+      return trackedDrawFramebuffer;
     }
-    return trackedFramebuffer;
+    return trackedDrawFramebuffer;
+  }
+
+  function getBoundReadFramebuffer() {
+    const value = safeParameter(gl, enumOf(gl, 'READ_FRAMEBUFFER_BINDING'));
+    if (value !== undefined) {
+      trackedReadFramebuffer = value;
+      return trackedReadFramebuffer;
+    }
+    return trackedReadFramebuffer;
+  }
+
+  function getBoundRenderbuffer() {
+    const value = safeParameter(gl, enumOf(gl, 'RENDERBUFFER_BINDING'));
+    if (value !== undefined) {
+      trackedRenderbuffer = value;
+      return trackedRenderbuffer;
+    }
+    return trackedRenderbuffer;
+  }
+
+  function getBoundTexture() {
+    const value = safeParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+    if (value !== undefined) {
+      trackedTexture = value;
+      return trackedTexture;
+    }
+    return trackedTexture;
   }
 
   function getViewport() {
@@ -97,6 +133,29 @@ export function createFboPool(options = {}) {
       return trackedViewport;
     }
     return trackedViewport ? trackedViewport.slice() : null;
+  }
+
+  function restoreFramebuffers(prevDraw, prevRead) {
+    const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
+    const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
+    callIf(gl, 'bindFramebuffer', drawTarget, prevDraw === undefined ? null : prevDraw);
+    trackedDrawFramebuffer = prevDraw === undefined ? null : prevDraw;
+    if (prevRead !== undefined) {
+      callIf(gl, 'bindFramebuffer', readTarget, prevRead);
+      trackedReadFramebuffer = prevRead;
+    }
+  }
+
+  function restoreRenderbuffer(prevRb) {
+    const target = enumOf(gl, 'RENDERBUFFER');
+    callIf(gl, 'bindRenderbuffer', target, prevRb === undefined ? null : prevRb);
+    trackedRenderbuffer = prevRb === undefined ? null : prevRb;
+  }
+
+  function restoreTexture(prevTex) {
+    const target = enumOf(gl, 'TEXTURE_2D');
+    callIf(gl, 'bindTexture', target, prevTex === undefined ? null : prevTex);
+    trackedTexture = prevTex === undefined ? null : prevTex;
   }
 
   function bucketKey(bw, bh, withDepthStencil) {
@@ -115,11 +174,14 @@ export function createFboPool(options = {}) {
   }
 
   function createSlot(bw, bh, withDepthStencil, reqW, reqH) {
-    const prevFbo = getBoundFramebuffer();
+    const prevDraw = getBoundDrawFramebuffer();
+    const prevRead = getBoundReadFramebuffer();
+    const prevRb = getBoundRenderbuffer();
+    const prevTex = getBoundTexture();
     const prevViewport = getViewport();
-    const prevTex = safeParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
     const textureTarget = enumOf(gl, 'TEXTURE_2D');
-    const framebufferTarget = enumOf(gl, 'FRAMEBUFFER');
+    const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
+    const renderbufferTarget = enumOf(gl, 'RENDERBUFFER');
 
     const framebuffer = gl.createFramebuffer();
     const texture = gl.createTexture();
@@ -127,6 +189,7 @@ export function createFboPool(options = {}) {
 
     try {
       callIf(gl, 'bindTexture', textureTarget, texture);
+      trackedTexture = texture;
       callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_MIN_FILTER'), enumOf(gl, 'LINEAR'));
       callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_MAG_FILTER'), enumOf(gl, 'LINEAR'));
       callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_WRAP_S'), enumOf(gl, 'CLAMP_TO_EDGE'));
@@ -137,9 +200,10 @@ export function createFboPool(options = {}) {
         gl.texImage2D(textureTarget, 0, enumOf(gl, 'RGBA8'), bw, bh, 0, enumOf(gl, 'RGBA'), enumOf(gl, 'UNSIGNED_BYTE'), null);
       }
 
-      gl.bindFramebuffer(framebufferTarget, framebuffer);
-      trackedFramebuffer = framebuffer;
-      gl.framebufferTexture2D(framebufferTarget, enumOf(gl, 'COLOR_ATTACHMENT0'), textureTarget, texture, 0);
+      // Bind only the DRAW framebuffer so any caller READ_FRAMEBUFFER binding is never clobbered.
+      gl.bindFramebuffer(drawTarget, framebuffer);
+      trackedDrawFramebuffer = framebuffer;
+      gl.framebufferTexture2D(drawTarget, enumOf(gl, 'COLOR_ATTACHMENT0'), textureTarget, texture, 0);
       if (typeof gl.drawBuffers === 'function') {
         callIf(gl, 'drawBuffers', [enumOf(gl, 'COLOR_ATTACHMENT0')]);
       }
@@ -147,39 +211,42 @@ export function createFboPool(options = {}) {
       if (withDepthStencil) {
         renderbuffer = callIf(gl, 'createRenderbuffer') || null;
         if (renderbuffer && typeof gl.renderbufferStorage === 'function') {
-          callIf(gl, 'bindRenderbuffer', enumOf(gl, 'RENDERBUFFER'), renderbuffer);
-          gl.renderbufferStorage(enumOf(gl, 'RENDERBUFFER'), enumOf(gl, 'DEPTH24_STENCIL8'), bw, bh);
+          callIf(gl, 'bindRenderbuffer', renderbufferTarget, renderbuffer);
+          trackedRenderbuffer = renderbuffer;
+          gl.renderbufferStorage(renderbufferTarget, enumOf(gl, 'DEPTH24_STENCIL8'), bw, bh);
           callIf(
             gl,
             'framebufferRenderbuffer',
-            framebufferTarget,
+            drawTarget,
             enumOf(gl, 'DEPTH_STENCIL_ATTACHMENT'),
-            enumOf(gl, 'RENDERBUFFER'),
+            renderbufferTarget,
             renderbuffer,
           );
-          callIf(gl, 'bindRenderbuffer', enumOf(gl, 'RENDERBUFFER'), null);
         }
       }
 
       if (typeof gl.checkFramebufferStatus === 'function') {
-        const status = gl.checkFramebufferStatus(framebufferTarget);
+        const status = gl.checkFramebufferStatus(drawTarget);
         if (status !== undefined && status !== enumOf(gl, 'FRAMEBUFFER_COMPLETE')) {
           throw new Error(`createFboPool: framebuffer incomplete (status=0x${Number(status).toString(16)})`);
         }
       }
     } catch (err) {
-      callIf(gl, 'bindFramebuffer', framebufferTarget, prevFbo || null);
-      trackedFramebuffer = prevFbo || null;
-      callIf(gl, 'bindTexture', textureTarget, prevTex || null);
+      restoreTexture(prevTex);
+      restoreRenderbuffer(prevRb);
+      restoreFramebuffers(prevDraw, prevRead);
+      if (prevViewport) {
+        callIf(gl, 'viewport', prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+      }
       callIf(gl, 'deleteFramebuffer', framebuffer);
       callIf(gl, 'deleteTexture', texture);
       if (renderbuffer) callIf(gl, 'deleteRenderbuffer', renderbuffer);
       throw err;
     }
 
-    callIf(gl, 'bindTexture', textureTarget, prevTex || null);
-    callIf(gl, 'bindFramebuffer', framebufferTarget, prevFbo || null);
-    trackedFramebuffer = prevFbo || null;
+    restoreTexture(prevTex);
+    restoreRenderbuffer(prevRb);
+    restoreFramebuffers(prevDraw, prevRead);
     if (prevViewport) {
       callIf(gl, 'viewport', prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
     }
@@ -227,7 +294,12 @@ export function createFboPool(options = {}) {
     handleSlots.delete(slot.handle);
   }
 
+  function assertNotDisposed(action) {
+    if (disposed) throw new Error(`fboPool.${action}: pool has been disposed`);
+  }
+
   function acquire({ width, height, needDepth = false } = {}) {
+    assertNotDisposed('acquire');
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
       throw new RangeError(`fboPool.acquire: width and height must be positive finite numbers, got ${String(width)}x${String(height)}`);
     }
@@ -292,8 +364,10 @@ export function createFboPool(options = {}) {
     if (!slot) throw new Error('fboPool.withTarget: unknown or foreign FBO handle');
     if (!slot.inUse) throw new Error('fboPool.withTarget: handle is not currently acquired');
 
-    const framebufferTarget = enumOf(gl, 'FRAMEBUFFER');
-    const prevFbo = getBoundFramebuffer();
+    const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
+    const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
+    const prevDraw = getBoundDrawFramebuffer();
+    const prevRead = getBoundReadFramebuffer();
     const prevViewport = getViewport();
 
     let vx = 0;
@@ -309,16 +383,20 @@ export function createFboPool(options = {}) {
       vh = viewport.height !== undefined ? viewport.height : vh;
     }
 
-    gl.bindFramebuffer(framebufferTarget, handle.framebuffer);
-    trackedFramebuffer = handle.framebuffer;
+    gl.bindFramebuffer(drawTarget, handle.framebuffer);
+    trackedDrawFramebuffer = handle.framebuffer;
     callIf(gl, 'viewport', vx, vy, vw, vh);
     trackedViewport = [vx, vy, vw, vh];
 
     try {
       return fn(handle);
     } finally {
-      callIf(gl, 'bindFramebuffer', framebufferTarget, prevFbo || null);
-      trackedFramebuffer = prevFbo || null;
+      callIf(gl, 'bindFramebuffer', drawTarget, prevDraw === undefined ? null : prevDraw);
+      trackedDrawFramebuffer = prevDraw === undefined ? null : prevDraw;
+      if (prevRead !== undefined) {
+        callIf(gl, 'bindFramebuffer', readTarget, prevRead);
+        trackedReadFramebuffer = prevRead;
+      }
       if (prevViewport) {
         callIf(gl, 'viewport', prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
         trackedViewport = prevViewport;
@@ -327,6 +405,7 @@ export function createFboPool(options = {}) {
   }
 
   function resize(nextMaxWidth, nextMaxHeight) {
+    assertNotDisposed('resize');
     if (nextMaxWidth && typeof nextMaxWidth === 'object') {
       nextMaxHeight = nextMaxWidth.maxHeight;
       nextMaxWidth = nextMaxWidth.maxWidth;
@@ -372,6 +451,7 @@ export function createFboPool(options = {}) {
       }
     }
     buckets.clear();
+    disposed = true;
   }
 
   function getStats() {
@@ -385,6 +465,7 @@ export function createFboPool(options = {}) {
       peakInUse,
       maxWidth,
       maxHeight,
+      disposed,
     };
   }
 
@@ -397,6 +478,9 @@ export function createFboPool(options = {}) {
     clearIdle,
     dispose,
     computeBucket: (width, height) => computeBucket(Math.ceil(width), Math.ceil(height)),
+    get disposed() {
+      return disposed;
+    },
     get maxWidth() {
       return maxWidth;
     },

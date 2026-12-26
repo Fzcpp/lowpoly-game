@@ -11,6 +11,7 @@ const {
   applyFilterMatrix,
   multiplyColorMatrices,
   FILTER_LUMA_WEIGHTS,
+  FILTER_MAX_OPS,
 } = await import(srcModuleUrl('filters.mjs'));
 
 test('filters: parseCssFilter parses chained brightness/grayscale/blur/contrast/saturate', () => {
@@ -50,6 +51,21 @@ test('filters: parseCssFilter handles none, empty, whitespace, defaults and perc
   assert.equal(defaults.brightness, 1);
   assert.equal(defaults.blurPx, 0);
   assert.equal(defaults.supported, true);
+
+  const blurEmpty = parseCssFilter('blur()');
+  assert.equal(blurEmpty.supported, true, 'blur() with no argument is valid per W3C');
+  assert.equal(blurEmpty.blurPx, 0, 'W3C Filter Effects 6.1: blur() omitted argument defaults to 0px');
+  assert.equal(blurEmpty.functions[0].value, 0);
+});
+
+test('filters: hue-rotate angles are not normalized modulo 360 (animations beyond 360deg stay observable)', () => {
+  assert.equal(parseCssFilter('hue-rotate(750deg)').hueRotateDeg, 750);
+  assert.equal(parseCssFilter('hue-rotate(750deg)').hueRotate, 750);
+  assert.equal(parseCssFilter('hue-rotate(400deg) hue-rotate(-50deg)').hueRotateDeg, 350);
+  const raw = parseCssFilter('hue-rotate(750deg)');
+  const wrapped = filterMatrixFor('hue-rotate', raw.hueRotateDeg);
+  const periodic = filterMatrixFor('hue-rotate', 30);
+  approxArray(wrapped.matrix, periodic.matrix, 1e-12, 'matrix is periodic while stored angle is not normalized');
 });
 
 test('filters: parseCssFilter records unsupported functions and rejects invalid or nested arguments', () => {
@@ -83,6 +99,28 @@ test('filters: parseCssFilter records unsupported functions and rejects invalid 
     assert.equal(r.supported, false, `expected unsupported for ${bad}`);
     assert.ok(r.unsupported.length > 0, `unsupported list populated for ${bad}`);
   }
+});
+
+test('filters: FILTER_MAX_OPS counts color/opacity ops and reports chain>8 without being inflated by blur', () => {
+  assert.equal(FILTER_MAX_OPS, 8);
+  const eight = 'opacity(0.9)'.repeat(8);
+  const ok8 = parseCssFilter(eight);
+  assert.equal(ok8.supported, true);
+  assert.deepEqual(ok8.unsupported, []);
+
+  const nine = parseCssFilter('opacity(0.9)'.repeat(9));
+  assert.equal(nine.supported, false);
+  assert.ok(nine.unsupported.includes('chain>8'), 'unsupported uses baseline chain>8 label');
+  assert.ok(nine.warnings.includes('chain>8'));
+
+  const withBlur = parseCssFilter('blur(2px) brightness(1) contrast(1) saturate(1) grayscale(0) sepia(0) invert(0) hue-rotate(0deg) opacity(1)');
+  assert.equal(withBlur.supported, true, 'blur does not count toward the 8 color-op limit');
+
+  const state = buildFilterState('brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1) brightness(1.1)');
+  assert.equal(state.supported, false);
+  assert.ok(state.unsupported.includes('chain>8'));
+  assert.equal(state.steps.length, 8, 'steps truncated to FILTER_MAX_OPS for shader loop bounds');
+  assert.equal(state.truncated, true);
 });
 
 test('filters: blur() sums multiple radii and keeps functions in order while numeric fields summarize', () => {
@@ -151,18 +189,52 @@ test('filters: brightness/contrast/saturate/invert/opacity formulas match CSS fi
   }
 });
 
-test('filters: buildFilterMatrix returns 9-element array with matrix/offset/alpha meta for functions or chains', () => {
+test('filters: buildFilterMatrix returns a stepwise descriptor (kind filter-steps) with per-step matrices and alpha', () => {
   const m = buildFilterMatrix('grayscale', 1);
-  assert.equal(m.length, 9);
-  assert.ok(Array.isArray(m.matrix));
-  approxEqual(m[1], 0.7152, 1e-12);
+  assert.equal(m.kind, 'filter-steps');
+  assert.equal(m.steps.length, 1);
+  assert.equal(m.steps[0].name, 'grayscale');
+  approxEqual(m.steps[0].matrix[1], 0.7152, 1e-12);
+  assert.equal(m.steps[0].offset.length, 3);
+  assert.equal(m.clampEachStep, true);
+  assert.equal(m.alpha, 1);
 
   const chain = buildFilterMatrix('brightness(2) grayscale(1)');
-  assert.equal(chain.length, 9);
-  approxEqual(chain[0] + chain[1] + chain[2], 2, 1e-12, 'grayscale(1) then brightness(2) gives 2*luma');
+  assert.equal(chain.kind, 'filter-steps');
+  assert.equal(chain.steps.length, 2);
+  assert.equal(chain.steps[0].name, 'brightness');
+  assert.equal(chain.steps[1].name, 'grayscale');
+  assert.equal(chain.stepCount, 2);
 
   const state = buildFilterMatrix('opacity(0.5) contrast(2)');
   assert.equal(state.alpha, 0.5);
+  assert.equal(state.steps.length, 1);
+  assert.equal(state.steps[0].name, 'contrast');
+
+  const fromObject = buildFilterMatrix({ filter: 'brightness(2) contrast(0.5)' });
+  assert.equal(fromObject.steps.length, 2);
+  const fromSingle = buildFilterMatrix('contrast', 0.5);
+  assert.equal(fromSingle.steps.length, 1);
+  approxArray(fromSingle.steps[0].offset, [0.25, 0.25, 0.25]);
+});
+
+test('filters: stepwise clamp matches Chrome (brightness(2) contrast(0.5) on 0.8 gives 0.75), composed single matrix gives 1.0', () => {
+  const descriptor = buildFilterMatrix('brightness(2) contrast(0.5)');
+  assert.equal(descriptor.steps.length, 2);
+  const stepwise = applyFilterMatrix(descriptor, [0.8, 0.8, 0.8]);
+  approxArray(stepwise, [0.75, 0.75, 0.75], 1e-12, 'stepwise clamp: 1.6 -> clamp 1.0 -> 0.5*1 + 0.25');
+
+  // Explicit offline single-matrix composition is NOT equivalent (the negative case docs/03 9.3 calls out).
+  const composed = composeFilterMatrices(descriptor.steps);
+  const single = applyFilterMatrix(composed.matrix, [0.8, 0.8, 0.8], composed.offset);
+  approxArray(single, [1, 1, 1], 1e-12, 'single composed matrix clamps only at the end');
+  assert.notDeepEqual(stepwise, single);
+
+  const chain = applyFilterMatrix(buildFilterMatrix('brightness(2) grayscale(1)'), [1, 0, 0]);
+  approxArray(chain, [0.2126, 0.2126, 0.2126], 1e-12, 'brightness clamps [2,0,0] to [1,0,0] before grayscale');
+  const state2 = buildFilterMatrix('brightness(2) grayscale(1)');
+  const composed2 = composeFilterMatrices(state2.steps);
+  approxEqual(applyFilterMatrix(composed2.matrix, [1, 0, 0], composed2.offset)[0], 0.4252, 1e-12, 'single matrix would double the luma');
 });
 
 test('filters: buildFilterState tracks per-step matrices (preserving clamp semantics), combined matrix and alpha', () => {
@@ -172,10 +244,51 @@ test('filters: buildFilterState tracks per-step matrices (preserving clamp seman
   assert.equal(st.blurPx, 3);
   assert.equal(st.opacity, 0.6);
   approxEqual(st.alpha, 0.6);
+  assert.equal(st.clampEachStep, true);
+  assert.equal(st.stepCount, 2);
+  assert.equal(st.truncated, false);
   assert.equal(st.needsOffscreenPass, true);
-  assert.equal(st.steps.filter((s) => s.name !== 'opacity').length, 2, 'opacity is tracked via filterAlpha rather than rgb matrix');
+  assert.equal(st.steps.length, 2, 'opacity is folded into filterAlpha rather than stored as a matrix step');
+  assert.deepEqual(st.steps.map((s) => s.name), ['brightness', 'contrast']);
+  for (const step of st.steps) {
+    assert.equal(step.matrix.length, 9);
+    assert.equal(step.offset.length, 3);
+  }
   assert.equal(st.matrix.length, 9);
   assert.equal(st.offset.length, 3);
+});
+
+test('filters: applyFilterMatrix reads offset/alpha metadata on Array-form matrices and documents premultiplied RGB output', () => {
+  const contrast = filterMatrixFor('contrast', 0.5);
+  const contrastArray = contrast.matrix.slice();
+  Object.defineProperties(contrastArray, {
+    offset: { value: contrast.offset.slice(), enumerable: false },
+  });
+  assert.deepEqual(applyFilterMatrix(contrastArray, [0, 0, 0]), [0.25, 0.25, 0.25], 'array metadata offset is honored');
+
+  const identityAlpha = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  Object.defineProperty(identityAlpha, 'alpha', { value: 0.5, enumerable: false });
+  const outAlpha = applyFilterMatrix(identityAlpha, [1, 1, 1]);
+  assert.equal(outAlpha.length, 4, 'alpha appended when filter alpha != 1');
+  assert.equal(outAlpha[3], 0.5, 'array metadata alpha is honored');
+  approxArray(outAlpha, [0.5, 0.5, 0.5, 0.5], 1e-12, 'returned RGB channels are premultiplied by the returned alpha');
+
+  // buildFilterMatrix descriptor forms
+  const fromContrast = applyFilterMatrix(buildFilterMatrix('contrast(0.5)'), [0, 0, 0]);
+  approxArray(fromContrast, [0.25, 0.25, 0.25], 1e-12, 'contrast(0.5) on black gives 0.25');
+  const fromOpacity = applyFilterMatrix(buildFilterMatrix('opacity(0.5)'), [1, 1, 1]);
+  assert.equal(fromOpacity.length, 4);
+  assert.equal(fromOpacity[3], 0.5, 'opacity(0.5) returns alpha 0.5');
+  approxArray(fromOpacity, [0.5, 0.5, 0.5, 0.5], 1e-12);
+
+  // positional overrides win over metadata
+  assert.deepEqual(applyFilterMatrix(contrastArray, [0, 0, 0], [0, 0, 0]), [0, 0, 0]);
+  const overridden = applyFilterMatrix(identityAlpha, [1, 1, 1], undefined, 1);
+  assert.deepEqual(overridden, [1, 1, 1]);
+
+  // non-premultiplied input with its own alpha: alpha out = aIn * filterAlpha, RGB premultiplied once
+  const withInputAlpha = applyFilterMatrix(buildFilterMatrix('opacity(0.5)'), [1, 0.5, 0.25, 0.8]);
+  approxArray(withInputAlpha, [0.4, 0.2, 0.1, 0.4], 1e-12);
 });
 
 test('filters: composeFilterMatrices multiplies affine steps in order (M2*M1, o2 + M2*o1) and preserves alpha', () => {
@@ -183,18 +296,27 @@ test('filters: composeFilterMatrices multiplies affine steps in order (M2*M1, o2
   const b = filterMatrixFor('contrast', 1.5);
   const c = composeFilterMatrices([a, b]);
   const v = [0.3, 0.4, 0.5];
-  const seq = applyFilterMatrix(b.matrix, applyFilterMatrix(a.matrix, v, a.offset).slice(0, 3), b.offset).slice(0, 3);
+  const raw = applyFilterMatrix(b.matrix, [0.3 * 2, 0.4 * 2, 0.5 * 2], b.offset).slice(0, 3);
+  // stepwise (first step's unclamped output since 2*0.3 <= 1): chained application
+  const seq = applyFilterMatrix(b.matrix, [0.6, 0.8, 1], b.offset).slice(0, 3);
   const combined = applyFilterMatrix(c.matrix, v, c.offset).slice(0, 3);
   approxArray(combined, seq, 1e-12);
+  approxArray(raw, seq, 1e-12);
+
+  const withOpacity = composeFilterMatrices([a, b, filterMatrixFor('opacity', 0.5)]);
+  approxEqual(withOpacity.alpha, 0.5);
 
   const ab = multiplyColorMatrices([1, 2, 0, 0, 1, 0, 0, 0, 1], [1, 0, 3, 0, 1, 0, 0, 0, 1]);
   approxArray(ab, [1, 2, 3, 0, 1, 0, 0, 0, 1]);
 });
 
-test('filters: invalid filterMatrixFor arguments throw RangeError; out-of-range amounts clamp per CSS rules', () => {
+test('filters: invalid filterMatrixFor/applyFilterMatrix arguments throw; out-of-range amounts clamp per CSS rules', () => {
   assert.throws(() => filterMatrixFor('brightness', -1), RangeError);
   assert.throws(() => filterMatrixFor('contrast', Number.NaN), RangeError);
   assert.throws(() => filterMatrixFor('nonexistent', 1), RangeError);
+  assert.throws(() => applyFilterMatrix(null, [0, 0, 0]), TypeError);
+  assert.throws(() => applyFilterMatrix([1, 2, 3], [0, 0, 0]), TypeError);
+  assert.throws(() => applyFilterMatrix([1, 0, 0, 0, 1, 0, 0, 0, 1], [0, 0]), TypeError);
   const g = filterMatrixFor('grayscale', 2);
   assert.deepEqual(g.matrix, filterMatrixFor('grayscale', 1).matrix);
   const inv = filterMatrixFor('invert', -0.5);

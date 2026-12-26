@@ -14,6 +14,7 @@ test('hygiene: index.mjs re-exports all public composite API and has zero side e
     'shaderSources',
     'runBackdropPass',
     'createLayerCompositor',
+    'classifyLayerBlendMode',
     'parseCssFilter',
     'buildFilterMatrix',
     'buildFilterState',

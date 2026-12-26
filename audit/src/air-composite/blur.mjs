@@ -5,10 +5,14 @@ const GL_FALLBACK = Object.freeze({
   TEXTURE0: 0x84c0,
   TEXTURE_BINDING_2D: 0x8069,
   FRAMEBUFFER: 0x8d40,
-  FRAMEBUFFER_BINDING: 0x8ca6,
   DRAW_FRAMEBUFFER: 0x8ca9,
+  READ_FRAMEBUFFER: 0x8ca8,
+  FRAMEBUFFER_BINDING: 0x8ca6,
+  DRAW_FRAMEBUFFER_BINDING: 0x8ca6,
+  READ_FRAMEBUFFER_BINDING: 0x8ca8,
   VIEWPORT: 0x0ba2,
   COLOR_BUFFER_BIT: 0x4000,
+  NEAREST: 0x2600,
   TRIANGLE_STRIP: 0x0005,
   BLEND: 0x0be2,
   STENCIL_TEST: 0x0b90,
@@ -254,6 +258,15 @@ function clamp01(v) {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
+/**
+ * Backdrop pass plan. All rects are page pixels with top-left origin.
+ * `uvClamp` / `kClamp` are page-normalized top-left UV of the element border box.
+ * `sourceUvRect` is the blur window mapped into page-texture UV with GL orientation (v = 0 at bottom).
+ * `windowUvClamp` is the kClamp border box in canonical window UV (0,0 = window bottom-left,
+ * 1,1 = window top-right) used by every internal blur pass.
+ * `passes` mirrors exactly the pass chain runBackdropPass executes (before the final composite):
+ * one half-resolution downsample copy followed by the blur chain when blurPx > 0, empty when blurPx = 0.
+ */
 export function backdropFilterPassPlan({
   rect,
   radius = 0,
@@ -261,6 +274,7 @@ export function backdropFilterPassPlan({
   viewportWidth,
   viewportHeight,
   levels = 2,
+  algorithm = 'kawase',
 } = {}) {
   if (!rect) throw new TypeError('backdropFilterPassPlan: rect is required');
   const [rx, ry, rw, rh] = normalizeRect(rect, 'rect');
@@ -276,6 +290,7 @@ export function backdropFilterPassPlan({
   if (!Number.isFinite(b) || b < 0) {
     throw new RangeError(`backdropFilterPassPlan: blurPx must be >= 0, got ${String(blurPx)}`);
   }
+  const algo = algorithm === 'gaussian' ? 'gaussian' : 'kawase';
 
   const clampedRect = [
     Math.max(0, Math.min(vw, rx)),
@@ -305,27 +320,84 @@ export function backdropFilterPassPlan({
     (clampedRect[0] + clampedRect[2]) / vw,
     (clampedRect[1] + clampedRect[3]) / vh,
   ];
-  const sourceUvRect = empty ? [0, 0, 0, 0] : [
-    winX0 / vw,
-    winY0 / vh,
-    (winX0 + winW) / vw,
-    (winY0 + winH) / vh,
-  ];
+  const glUv = (px, py) => [px / vw, 1 - py / vh];
+  const sourceUvRect = empty
+    ? [0, 0, 0, 0]
+    : [
+      glUv(winX0, winY1)[0],
+      glUv(winX0, winY1)[1],
+      glUv(winX1, winY0)[0],
+      glUv(winX1, winY0)[1],
+    ];
+  const windowUvClamp = empty
+    ? [0, 0, 0, 0]
+    : [
+      (clampedRect[0] - winX0) / winW,
+      1 - (clampedRect[1] + clampedRect[3] - winY0) / winH,
+      (clampedRect[0] + clampedRect[2] - winX0) / winW,
+      1 - (clampedRect[1] - winY0) / winH,
+    ];
 
-  const chain = empty ? [] : buildDualKawasePasses(b, levels, { width: winW, height: winH });
-  const passes = chain.map((p) => ({
-    index: p.index,
-    type: p.type,
-    kind: p.kind,
-    direction: p.direction,
-    level: p.level,
-    scale: p.scale,
-    width: Math.max(1, Math.ceil(winW * p.scale)),
-    height: Math.max(1, Math.ceil(winH * p.scale)),
-    targetSize: [Math.max(1, Math.ceil(winW * p.scale)), Math.max(1, Math.ceil(winH * p.scale))],
-    offset: p.offset,
-  }));
+  const halfW = Math.max(1, Math.ceil(winW / 2));
+  const halfH = Math.max(1, Math.ceil(winH / 2));
 
+  const passes = [];
+  if (!empty && b > 0) {
+    passes.push({
+      index: passes.length,
+      kind: 'copy',
+      type: 'snapshot-downsample',
+      passType: 'snapshot-downsample',
+      direction: 'down',
+      level: 0,
+      scale: 1,
+      width: halfW,
+      height: halfH,
+      offset: 0,
+    });
+    if (algo === 'kawase') {
+      const chain = buildDualKawasePasses(b, levels, { width: halfW, height: halfH });
+      for (const p of chain) {
+        passes.push({
+          index: passes.length,
+          kind: p.kind,
+          type: p.type,
+          passType: p.type,
+          direction: p.direction,
+          level: p.level,
+          scale: p.scale,
+          width: p.width,
+          height: p.height,
+          offset: p.offset,
+        });
+      }
+    } else {
+      passes.push({
+        index: passes.length,
+        kind: 'gaussianH',
+        type: 'gaussian-horizontal',
+        passType: 'gaussian-horizontal',
+        direction: 'horizontal',
+        level: 0,
+        scale: 1,
+        width: halfW,
+        height: halfH,
+        offset: 0,
+      });
+      passes.push({
+        index: passes.length,
+        kind: 'gaussianV',
+        type: 'gaussian-vertical',
+        passType: 'gaussian-vertical',
+        direction: 'vertical',
+        level: 0,
+        scale: 1,
+        width: halfW,
+        height: halfH,
+        offset: 0,
+      });
+    }
+  }
   const downPasses = passes.filter((p) => p.kind === 'down');
   const upPasses = passes.filter((p) => p.kind === 'up');
 
@@ -336,17 +408,19 @@ export function backdropFilterPassPlan({
     region: windowRect,
     width: winW,
     height: winH,
-    halfWidth: Math.max(1, Math.ceil(winW / 2)),
-    halfHeight: Math.max(1, Math.ceil(winH / 2)),
+    halfWidth: halfW,
+    halfHeight: halfH,
     radius: radii[0],
     radii,
     blurPx: b,
     reach,
-    levels: b > 0 ? levels : 0,
+    levels: b > 0 && algo === 'kawase' ? levels : 0,
+    algorithm: algo,
     viewportWidth: vw,
     viewportHeight: vh,
     uvClamp,
     kClamp: uvClamp,
+    windowUvClamp,
     sourceUvRect,
     compositeUvRect: sourceUvRect,
     passes,
@@ -371,59 +445,36 @@ const COPY_FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_texture;
-uniform vec4 u_uvClamp;
+uniform vec4 u_uvRect;
 out vec4 outColor;
 void main() {
-  vec2 uv = clamp(v_uv, u_uvClamp.xy, u_uvClamp.zw);
+  vec2 uv = u_uvRect.xy + v_uv * (u_uvRect.zw - u_uvRect.xy);
   outColor = texture(u_texture, uv);
 }
 `;
 
-const GAUSSIAN_HORIZONTAL_FRAGMENT = `#version 300 es
+const GAUSSIAN_FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_texture;
+uniform vec4 u_uvRect;
+uniform vec4 u_uvClamp;
 uniform vec2 u_texelSize;
 uniform vec2 u_step;
 uniform float u_weights[129];
 uniform int u_radius;
-uniform vec4 u_uvClamp;
 out vec4 outColor;
-void main() {
-  vec2 uv = clamp(v_uv, u_uvClamp.xy, u_uvClamp.zw);
-  vec4 sum = texture(u_texture, uv) * u_weights[u_radius];
-  for (int i = 1; i <= 64; i++) {
-    if (i > u_radius) break;
-    float w = u_weights[u_radius - i] + u_weights[u_radius + i];
-    vec2 offset = u_step * u_texelSize * float(i);
-    vec2 lo = clamp(uv - offset, u_uvClamp.xy, u_uvClamp.zw);
-    vec2 hi = clamp(uv + offset, u_uvClamp.xy, u_uvClamp.zw);
-    sum += (texture(u_texture, lo) + texture(u_texture, hi)) * (w * 0.5);
-  }
-  outColor = sum;
+vec2 mapWindowUv(vec2 windowUv) {
+  vec2 clamped = clamp(windowUv, u_uvClamp.xy, u_uvClamp.zw);
+  return u_uvRect.xy + clamped * (u_uvRect.zw - u_uvRect.xy);
 }
-`;
-
-const GAUSSIAN_VERTICAL_FRAGMENT = `#version 300 es
-precision highp float;
-in vec2 v_uv;
-uniform sampler2D u_texture;
-uniform vec2 u_texelSize;
-uniform vec2 u_step;
-uniform float u_weights[129];
-uniform int u_radius;
-uniform vec4 u_uvClamp;
-out vec4 outColor;
 void main() {
-  vec2 uv = clamp(v_uv, u_uvClamp.xy, u_uvClamp.zw);
-  vec4 sum = texture(u_texture, uv) * u_weights[u_radius];
+  vec4 sum = texture(u_texture, mapWindowUv(v_uv)) * u_weights[u_radius];
   for (int i = 1; i <= 64; i++) {
     if (i > u_radius) break;
-    float w = u_weights[u_radius - i] + u_weights[u_radius + i];
-    vec2 offset = u_step.yx * u_texelSize * float(i);
-    vec2 lo = clamp(uv - offset, u_uvClamp.xy, u_uvClamp.zw);
-    vec2 hi = clamp(uv + offset, u_uvClamp.xy, u_uvClamp.zw);
-    sum += (texture(u_texture, lo) + texture(u_texture, hi)) * (w * 0.5);
+    vec2 offset = u_step * u_texelSize * float(i);
+    sum += texture(u_texture, mapWindowUv(v_uv - offset)) * u_weights[u_radius - i];
+    sum += texture(u_texture, mapWindowUv(v_uv + offset)) * u_weights[u_radius + i];
   }
   outColor = sum;
 }
@@ -433,18 +484,22 @@ const DUAL_KAWASE_DOWN_FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_texture;
+uniform vec4 u_uvRect;
+uniform vec4 u_uvClamp;
 uniform vec2 u_texelSize;
 uniform float u_offset;
-uniform vec4 u_uvClamp;
 out vec4 outColor;
+vec2 mapWindowUv(vec2 windowUv) {
+  vec2 clamped = clamp(windowUv, u_uvClamp.xy, u_uvClamp.zw);
+  return u_uvRect.xy + clamped * (u_uvRect.zw - u_uvRect.xy);
+}
 void main() {
   vec2 halfStep = u_texelSize * (u_offset + 0.5);
-  vec2 uv = clamp(v_uv, u_uvClamp.xy, u_uvClamp.zw);
-  vec4 sum = texture(u_texture, uv) * 4.0;
-  sum += texture(u_texture, clamp(uv - halfStep, u_uvClamp.xy, u_uvClamp.zw));
-  sum += texture(u_texture, clamp(uv + vec2(halfStep.x, -halfStep.y), u_uvClamp.xy, u_uvClamp.zw));
-  sum += texture(u_texture, clamp(uv + vec2(-halfStep.x, halfStep.y), u_uvClamp.xy, u_uvClamp.zw));
-  sum += texture(u_texture, clamp(uv + halfStep, u_uvClamp.xy, u_uvClamp.zw));
+  vec4 sum = texture(u_texture, mapWindowUv(v_uv)) * 4.0;
+  sum += texture(u_texture, mapWindowUv(v_uv - halfStep));
+  sum += texture(u_texture, mapWindowUv(v_uv + vec2(halfStep.x, -halfStep.y)));
+  sum += texture(u_texture, mapWindowUv(v_uv + vec2(-halfStep.x, halfStep.y)));
+  sum += texture(u_texture, mapWindowUv(v_uv + halfStep));
   outColor = sum / 8.0;
 }
 `;
@@ -453,21 +508,25 @@ const DUAL_KAWASE_UP_FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_texture;
+uniform vec4 u_uvRect;
+uniform vec4 u_uvClamp;
 uniform vec2 u_texelSize;
 uniform float u_offset;
-uniform vec4 u_uvClamp;
 out vec4 outColor;
+vec2 mapWindowUv(vec2 windowUv) {
+  vec2 clamped = clamp(windowUv, u_uvClamp.xy, u_uvClamp.zw);
+  return u_uvRect.xy + clamped * (u_uvRect.zw - u_uvRect.xy);
+}
 void main() {
   vec2 stepUv = u_texelSize * (u_offset + 0.5);
-  vec2 uv = clamp(v_uv, u_uvClamp.xy, u_uvClamp.zw);
-  vec4 sum = texture(u_texture, clamp(uv - vec2(2.0 * stepUv.x, 0.0), u_uvClamp.xy, u_uvClamp.zw));
-  sum += texture(u_texture, clamp(uv - stepUv, u_uvClamp.xy, u_uvClamp.zw)) * 2.0;
-  sum += texture(u_texture, clamp(uv + vec2(0.0, -2.0 * stepUv.y), u_uvClamp.xy, u_uvClamp.zw));
-  sum += texture(u_texture, clamp(uv + vec2(-stepUv.x, 0.0), u_uvClamp.xy, u_uvClamp.zw)) * 2.0;
-  sum += texture(u_texture, clamp(uv + vec2(0.0, stepUv.y), u_uvClamp.xy, u_uvClamp.zw)) * 2.0;
-  sum += texture(u_texture, clamp(uv + vec2(2.0 * stepUv.x, 0.0), u_uvClamp.xy, u_uvClamp.zw));
-  sum += texture(u_texture, clamp(uv + stepUv, u_uvClamp.xy, u_uvClamp.zw)) * 2.0;
-  sum += texture(u_texture, clamp(uv + vec2(stepUv.x, -stepUv.y), u_uvClamp.xy, u_uvClamp.zw));
+  vec4 sum = texture(u_texture, mapWindowUv(v_uv - vec2(2.0 * stepUv.x, 0.0)));
+  sum += texture(u_texture, mapWindowUv(v_uv - stepUv)) * 2.0;
+  sum += texture(u_texture, mapWindowUv(v_uv + vec2(0.0, -2.0 * stepUv.y)));
+  sum += texture(u_texture, mapWindowUv(v_uv + vec2(-stepUv.x, 0.0))) * 2.0;
+  sum += texture(u_texture, mapWindowUv(v_uv + vec2(0.0, stepUv.y))) * 2.0;
+  sum += texture(u_texture, mapWindowUv(v_uv + vec2(2.0 * stepUv.x, 0.0)));
+  sum += texture(u_texture, mapWindowUv(v_uv + stepUv)) * 2.0;
+  sum += texture(u_texture, mapWindowUv(v_uv + vec2(stepUv.x, -stepUv.y)));
   outColor = sum / 12.0;
 }
 `;
@@ -475,15 +534,14 @@ void main() {
 const BACKDROP_COMPOSITE_FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 v_uv;
-uniform sampler2D u_backdrop;
 uniform sampler2D u_texture;
 uniform vec4 u_uvRect;
+uniform vec4 u_quadRect;
 uniform vec4 u_rect;
+uniform vec4 u_window;
 uniform vec4 u_radius;
-uniform vec2 u_viewport;
 uniform vec4 u_tintColor;
 uniform float u_opacity;
-uniform float u_screenUv;
 out vec4 outColor;
 
 float roundedBoxSdf(vec2 p, vec2 halfSize, float r) {
@@ -500,16 +558,15 @@ float cornerRadiusFor(vec2 localPos, vec2 size) {
 }
 
 void main() {
-  vec2 frag = vec2(v_uv.x * u_viewport.x, (1.0 - v_uv.y) * u_viewport.y);
+  vec2 frag = vec2(u_quadRect.x + v_uv.x * u_quadRect.z, u_quadRect.y + (1.0 - v_uv.y) * u_quadRect.w);
   vec2 localPos = frag - u_rect.xy;
-  if (u_screenUv < 0.5) {
-    localPos = v_uv * u_rect.zw;
-  }
+  if (localPos.x < 0.0 || localPos.y < 0.0 || localPos.x > u_rect.z || localPos.y > u_rect.w) discard;
   float r = cornerRadiusFor(localPos, u_rect.zw);
   float d = roundedBoxSdf(localPos - u_rect.zw * 0.5, u_rect.zw * 0.5, r);
   float coverage = clamp(0.5 - d, 0.0, 1.0) * u_opacity;
   if (coverage <= 0.0) discard;
-  vec2 uv = u_uvRect.xy + (u_screenUv < 0.5 ? v_uv : vec2(frag.x / u_viewport.x, 1.0 - frag.y / u_viewport.y)) * (u_uvRect.zw - u_uvRect.xy);
+  vec2 windowUv = vec2((frag.x - u_window.x) / u_window.z, 1.0 - (frag.y - u_window.y) / u_window.w);
+  vec2 uv = u_uvRect.xy + clamp(windowUv, 0.0, 1.0) * (u_uvRect.zw - u_uvRect.xy);
   vec4 bg = texture(u_texture, uv);
   vec4 src = mix(bg, u_tintColor, u_tintColor.a);
   float a = clamp(src.a * coverage, 0.0, 1.0);
@@ -528,9 +585,7 @@ void main() {
   vec2 uv = u_uvRect.xy + v_uv * (u_uvRect.zw - u_uvRect.xy);
   vec4 src = texture(u_texture, uv);
   float a = clamp(src.a, 0.0, 1.0);
-  vec3 straight = a > 0.0001 ? src.rgb / a : vec3(0.0);
-  vec4 premul = vec4(straight * a, a) * u_opacity;
-  outColor = premul;
+  outColor = vec4(clamp(src.rgb, 0.0, 1.0), a) * u_opacity;
 }
 `;
 
@@ -539,10 +594,10 @@ export const shaderSources = Object.freeze({
   vertex: FULLSCREEN_VERTEX,
   quadVertex: FULLSCREEN_VERTEX,
   copyFragment: COPY_FRAGMENT,
-  gaussianHorizontalFragment: GAUSSIAN_HORIZONTAL_FRAGMENT,
-  gaussianVerticalFragment: GAUSSIAN_VERTICAL_FRAGMENT,
-  separableBlurHorizontalFragment: GAUSSIAN_HORIZONTAL_FRAGMENT,
-  separableBlurVerticalFragment: GAUSSIAN_VERTICAL_FRAGMENT,
+  gaussianHorizontalFragment: GAUSSIAN_FRAGMENT,
+  gaussianVerticalFragment: GAUSSIAN_FRAGMENT,
+  separableBlurHorizontalFragment: GAUSSIAN_FRAGMENT,
+  separableBlurVerticalFragment: GAUSSIAN_FRAGMENT,
   dualKawaseDownFragment: DUAL_KAWASE_DOWN_FRAGMENT,
   dualKawaseUpFragment: DUAL_KAWASE_UP_FRAGMENT,
   backdropCompositeFragment: BACKDROP_COMPOSITE_FRAGMENT,
@@ -554,12 +609,22 @@ export const shaders = shaderSources;
 
 const PROGRAM_CACHE = new WeakMap();
 const INTERNAL_POOLS = new WeakMap();
+const INTERNAL_POOL_BUCKET = 32;
 
-function getInternalPool(gl, maxWidth, maxHeight) {
+function getInternalPool(gl, needWidth, needHeight) {
+  const needW = Math.ceil(Math.max(needWidth, 64) / INTERNAL_POOL_BUCKET) * INTERNAL_POOL_BUCKET;
+  const needH = Math.ceil(Math.max(needHeight, 64) / INTERNAL_POOL_BUCKET) * INTERNAL_POOL_BUCKET;
   let pool = INTERNAL_POOLS.get(gl);
   if (!pool) {
-    pool = createFboPool({ gl, maxWidth, maxHeight });
+    pool = createFboPool({
+      gl,
+      maxWidth: Math.max(4096, needW),
+      maxHeight: Math.max(4096, needH),
+      bucketSize: INTERNAL_POOL_BUCKET,
+    });
     INTERNAL_POOLS.set(gl, pool);
+  } else if (needW > pool.maxWidth || needH > pool.maxHeight) {
+    pool.resize(Math.max(needW, pool.maxWidth), Math.max(needH, pool.maxHeight));
   }
   return pool;
 }
@@ -605,33 +670,33 @@ export function createCompositePrograms(gl) {
   if (!gl || typeof gl.createProgram !== 'function' || typeof gl.createShader !== 'function') {
     return null;
   }
-  let cached = PROGRAM_CACHE.get(gl);
+  const cached = PROGRAM_CACHE.get(gl);
   if (cached) return cached;
-  const canLink = typeof gl.getProgramParameter === 'function' || typeof gl.attachShader === 'function';
-  if (!canLink || typeof gl.attachShader !== 'function' || typeof gl.shaderSource !== 'function') {
+  if (typeof gl.attachShader !== 'function' || typeof gl.shaderSource !== 'function') {
     return null;
   }
-  cached = {
+  const programs = {
     copy: createProgram(gl, COPY_FRAGMENT),
-    gaussianH: createProgram(gl, GAUSSIAN_HORIZONTAL_FRAGMENT),
-    gaussianV: createProgram(gl, GAUSSIAN_VERTICAL_FRAGMENT),
+    gaussianH: createProgram(gl, GAUSSIAN_FRAGMENT),
+    gaussianV: createProgram(gl, GAUSSIAN_FRAGMENT),
     down: createProgram(gl, DUAL_KAWASE_DOWN_FRAGMENT),
     up: createProgram(gl, DUAL_KAWASE_UP_FRAGMENT),
     composite: createProgram(gl, BACKDROP_COMPOSITE_FRAGMENT),
+    groupLayer: createProgram(gl, GROUP_LAYER_FRAGMENT),
     locations: new Map(),
   };
-  PROGRAM_CACHE.set(gl, cached);
-  return cached;
+  PROGRAM_CACHE.set(gl, programs);
+  return programs;
 }
 
-function uniformLoc(gl, programObj, key, name) {
-  let map = programObj.locations.get(key);
+function uniformLoc(gl, programs, key, name) {
+  let map = programs.locations.get(key);
   if (!map) {
     map = new Map();
-    programObj.locations.set(key, map);
+    programs.locations.set(key, map);
   }
   if (map.has(name)) return map.get(name);
-  const loc = typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(programObj[key], name) : null;
+  const loc = typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(programs[key], name) : null;
   map.set(name, loc);
   return loc;
 }
@@ -667,47 +732,91 @@ function setUniform1fv(gl, programs, key, name, v) {
 }
 
 function snapshotGLState(gl) {
-  const fb = safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING')) || null;
+  const drawRaw = safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
+  const mergedRaw = drawRaw !== undefined ? drawRaw : safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
+  const drawFb = mergedRaw === undefined ? null : mergedRaw;
+  const readRaw = safeGetParameter(gl, enumOf(gl, 'READ_FRAMEBUFFER_BINDING'));
+  const readFb = readRaw === undefined ? drawFb : readRaw;
   const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
   const viewport = vpRaw && vpRaw.length >= 4 ? [vpRaw[0], vpRaw[1], vpRaw[2], vpRaw[3]] : null;
-  const activeTex = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
-  const texBinding = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D')) || null;
-  const prog = safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM')) || null;
-  const vao = safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING')) || null;
-  const blend = typeof gl.isEnabled === 'function' ? Boolean(callIf(gl, 'isEnabled', enumOf(gl, 'BLEND'))) : undefined;
-  const blendParams = [
+  const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
+  const texture0 = enumOf(gl, 'TEXTURE0');
+  const activeTex = activeRaw === undefined ? texture0 : activeRaw;
+
+  // Read TEXTURE0 binding explicitly so the caller's active unit cannot alias it.
+  callIf(gl, 'activeTexture', texture0);
+  const unit0Raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+  let activeRawTex;
+  if (activeTex !== texture0) {
+    callIf(gl, 'activeTexture', activeTex);
+    activeRawTex = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+  }
+  callIf(gl, 'activeTexture', activeTex);
+
+  const progRaw = safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM'));
+  const vaoRaw = safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING'));
+  const caps = {};
+  const canQueryCaps = typeof gl.isEnabled === 'function';
+  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+    caps[key] = canQueryCaps ? Boolean(callIf(gl, 'isEnabled', enumOf(gl, key))) : undefined;
+  }
+  const blend = [
     safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_RGB')),
     safeGetParameter(gl, enumOf(gl, 'BLEND_DST_RGB')),
     safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_ALPHA')),
     safeGetParameter(gl, enumOf(gl, 'BLEND_DST_ALPHA')),
+    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_RGB')),
+    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_ALPHA')),
   ];
-  return { fb, viewport, activeTex, texBinding, prog, vao, blend, blendParams };
+  return {
+    drawFb,
+    readFb,
+    viewport,
+    activeTex,
+    unit0Binding: unit0Raw === undefined ? null : unit0Raw,
+    activeBinding: activeRawTex === undefined ? null : activeRawTex,
+    prog: progRaw === undefined ? null : progRaw,
+    vao: vaoRaw === undefined ? null : vaoRaw,
+    caps,
+    blend,
+  };
 }
 
 function restoreGLState(gl, saved) {
-  const fbTarget = enumOf(gl, 'FRAMEBUFFER');
-  callIf(gl, 'bindFramebuffer', fbTarget, saved.fb);
+  const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
+  const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
+  const textureTarget = enumOf(gl, 'TEXTURE_2D');
+  const texture0 = enumOf(gl, 'TEXTURE0');
+  callIf(gl, 'bindFramebuffer', drawTarget, saved.drawFb || null);
+  if (saved.readFb !== undefined) {
+    callIf(gl, 'bindFramebuffer', readTarget, saved.readFb);
+  }
   if (saved.viewport) {
     callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
   }
-  if (saved.activeTex !== undefined) {
-    callIf(gl, 'activeTexture', saved.activeTex);
-  }
-  callIf(gl, 'bindTexture', enumOf(gl, 'TEXTURE_2D'), saved.texBinding);
-  if (saved.prog !== undefined || typeof gl.useProgram === 'function') {
-    callIf(gl, 'useProgram', saved.prog || null);
-  }
-  if (saved.vao !== undefined || typeof gl.bindVertexArray === 'function') {
+  callIf(gl, 'useProgram', saved.prog || null);
+  if (saved.vao !== null && typeof gl.bindVertexArray === 'function') {
     callIf(gl, 'bindVertexArray', saved.vao || null);
   }
-  if (saved.blend !== undefined) {
-    if (saved.blend) callIf(gl, 'enable', enumOf(gl, 'BLEND'));
-    else callIf(gl, 'disable', enumOf(gl, 'BLEND'));
+  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+    if (saved.caps[key] === undefined) continue;
+    if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
+    else callIf(gl, 'disable', enumOf(gl, key));
   }
-  if (saved.blendParams[0] !== undefined && saved.blendParams[0] !== null && typeof gl.blendFuncSeparate === 'function') {
-    const [sRGB, dRGB, sA, dA] = saved.blendParams.map((v, i) => (v === undefined || v === null ? (i % 2 === 0 ? enumOf(gl, 'ONE') : enumOf(gl, 'ONE_MINUS_SRC_ALPHA')) : v));
-    callIf(gl, 'blendFuncSeparate', sRGB, dRGB, sA, dA);
+  const b = saved.blend;
+  if (b[0] !== undefined && b[0] !== null && b[1] !== undefined && b[1] !== null && typeof gl.blendFuncSeparate === 'function') {
+    callIf(gl, 'blendFuncSeparate', b[0], b[1], b[2] === undefined || b[2] === null ? b[0] : b[2], b[3] === undefined || b[3] === null ? b[1] : b[3]);
   }
+  if (b[4] !== undefined && b[4] !== null && typeof gl.blendEquationSeparate === 'function') {
+    callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
+  }
+  callIf(gl, 'activeTexture', texture0);
+  callIf(gl, 'bindTexture', textureTarget, saved.unit0Binding);
+  if (saved.activeTex !== undefined && saved.activeTex !== texture0) {
+    callIf(gl, 'activeTexture', saved.activeTex);
+    callIf(gl, 'bindTexture', textureTarget, saved.activeBinding);
+  }
+  if (saved.activeTex !== undefined) callIf(gl, 'activeTexture', saved.activeTex);
 }
 
 function drawQuad(gl, state, count = 4) {
@@ -727,6 +836,7 @@ export function runBackdropPass(options = {}) {
   } = options;
   if (!gl || typeof gl !== 'object') throw new TypeError('runBackdropPass: gl is required');
   const fboPool = options.fboPool || null;
+  const algorithm = options.algorithm === 'gaussian' ? 'gaussian' : 'kawase';
 
   const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
   const viewportWidth = options.viewportWidth !== undefined
@@ -747,8 +857,10 @@ export function runBackdropPass(options = {}) {
     viewportWidth,
     viewportHeight,
     levels,
+    algorithm,
   });
   plan.needsCopy = !sourceTexture;
+  const [wx, wy, ww, wh] = plan.windowRect;
 
   const result = {
     passCount: 0,
@@ -759,6 +871,7 @@ export function runBackdropPass(options = {}) {
     windowRect: plan.windowRect,
     clampedRect: plan.clampedRect,
     uvClamp: plan.uvClamp,
+    windowUvClamp: plan.windowUvClamp,
     sourceUvRect: plan.sourceUvRect,
     passes: [],
     acquired: 0,
@@ -772,9 +885,11 @@ export function runBackdropPass(options = {}) {
     return result;
   }
 
-  const maxW = Math.max(plan.viewportWidth, plan.windowRect[2] || 1);
-  const maxH = Math.max(plan.viewportHeight, plan.windowRect[3] || 1);
-  const pool = fboPool || getInternalPool(gl, Math.max(maxW, 64), Math.max(maxH, 64));
+  const pool = fboPool || getInternalPool(
+    gl,
+    Math.max(plan.viewportWidth, ww, plan.halfWidth),
+    Math.max(plan.viewportHeight, wh, plan.halfHeight),
+  );
 
   const saved = snapshotGLState(gl);
   const acquiredHandles = [];
@@ -788,31 +903,19 @@ export function runBackdropPass(options = {}) {
   };
 
   try {
-    const [wx, wy, ww, wh] = plan.windowRect;
-    const halfW = plan.halfWidth;
-    const halfH = plan.halfHeight;
-    const uvWindow = plan.sourceUvRect;
-    const noClamp = [0, 0, 1, 1];
-    const windowClamp = [0, 0, 1, 1];
     const tint = result.tintColor;
-
     const programs = options.programs || createCompositePrograms(gl);
-    const framebufferTarget = enumOf(gl, 'FRAMEBUFFER');
-    const drawFramebufferTarget = enumOf(gl, 'DRAW_FRAMEBUFFER') || framebufferTarget;
+    if (!programs) throw new Error('runBackdropPass: composite programs are unavailable');
+    const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
+    const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
     const textureTarget = enumOf(gl, 'TEXTURE_2D');
     const texture0 = enumOf(gl, 'TEXTURE0');
 
-    const bindDrawTarget = (handle, width, height) => {
-      gl.bindFramebuffer(framebufferTarget, handle ? handle.framebuffer : null);
-      if (handle && handle.framebuffer && framebufferTarget !== drawFramebufferTarget && typeof gl.bindFramebuffer === 'function') {
-        gl.bindFramebuffer(drawFramebufferTarget, handle.framebuffer);
-      }
-      callIf(gl, 'viewport', 0, 0, width, height);
-      if (typeof gl.disable === 'function') {
-        callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
-        callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
-        callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
-      }
+    const disablePassCaps = () => {
+      callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+      callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
+      callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
+      callIf(gl, 'disable', enumOf(gl, 'BLEND'));
     };
 
     const bindInput = (unit, tex) => {
@@ -820,180 +923,176 @@ export function runBackdropPass(options = {}) {
       callIf(gl, 'bindTexture', textureTarget, tex);
     };
 
-    const drawPassTo = (kind, dstHandle, dstW, dstH, srcTex, extraUniforms) => {
-      bindDrawTarget(dstHandle, dstW, dstH);
-      callIf(gl, 'useProgram', programs ? programs[kind] : null);
-      if (typeof gl.disable === 'function') callIf(gl, 'disable', enumOf(gl, 'BLEND'));
+    const drawPassTo = (programKey, dstHandle, dstW, dstH, srcTex, uniforms) => {
+      callIf(gl, 'bindFramebuffer', drawTarget, dstHandle.framebuffer);
+      callIf(gl, 'viewport', 0, 0, dstW, dstH);
+      disablePassCaps();
+      callIf(gl, 'useProgram', programs[programKey]);
       bindInput(0, srcTex);
-      setUniform1i(gl, programs, kind, 'u_texture', 0);
-      setUniform2f(gl, programs, kind, 'u_texelSize', 1 / Math.max(1, extraUniforms.srcW || dstW), 1 / Math.max(1, extraUniforms.srcH || dstH));
-      setUniform4f(gl, programs, kind, 'u_uvClamp', extraUniforms.uvClamp || windowClamp);
-      setUniform1f(gl, programs, kind, 'u_offset', extraUniforms.offset || 0.5);
-      if (extraUniforms.weights) {
-        setUniform1fv(gl, programs, kind, 'u_weights', extraUniforms.weights);
-        if (typeof gl.uniform1i === 'function' && programs) {
-          const loc = uniformLoc(gl, programs, kind, 'u_radius');
-          if (loc !== null && loc !== undefined) gl.uniform1i(loc, extraUniforms.kernelRadius);
-        }
-        setUniform2f(gl, programs, kind, 'u_step', extraUniforms.stepX || 0, extraUniforms.stepY || 0);
+      setUniform1i(gl, programs, programKey, 'u_texture', 0);
+      setUniform4f(gl, programs, programKey, 'u_uvRect', uniforms.uvRect);
+      if (uniforms.uvClamp) setUniform4f(gl, programs, programKey, 'u_uvClamp', uniforms.uvClamp);
+      if (uniforms.texelSize) {
+        setUniform2f(gl, programs, programKey, 'u_texelSize', uniforms.texelSize[0], uniforms.texelSize[1]);
+      }
+      if (uniforms.offset !== undefined) setUniform1f(gl, programs, programKey, 'u_offset', uniforms.offset);
+      if (uniforms.weights) {
+        setUniform1fv(gl, programs, programKey, 'u_weights', uniforms.weights);
+        setUniform1i(gl, programs, programKey, 'u_radius', uniforms.radius);
+        setUniform2f(gl, programs, programKey, 'u_step', uniforms.step[0], uniforms.step[1]);
       }
       drawQuad(gl, state);
-      result.passCount += 1;
-      result.passes.push({
-        kind,
-        passType: extraUniforms.passType || kind,
-        width: dstW,
-        height: dstH,
-        target: dstHandle || 'screen',
-      });
     };
 
-    let currentSourceTex = sourceTexture;
-    let currentW = ww;
-    let currentH = wh;
-
+    let working;
     if (sourceTexture) {
-      const h0 = acquireTracked(halfW, halfH);
-      drawPassTo('copy', h0, halfW, halfH, sourceTexture, {
-        srcW: plan.viewportWidth,
-        srcH: plan.viewportHeight,
-        uvClamp: uvWindow,
-        passType: 'snapshot-downsample',
-      });
-      currentSourceTex = h0.texture;
-      currentW = halfW;
-      currentH = halfH;
+      working = {
+        texture: sourceTexture,
+        uvRect: plan.sourceUvRect.slice(),
+        logicalW: plan.viewportWidth,
+        logicalH: plan.viewportHeight,
+      };
     } else {
-      const snap = acquireTracked(ww, wh);
-      gl.bindFramebuffer(framebufferTarget, snap.framebuffer);
-      callIf(gl, 'viewport', 0, 0, ww, wh);
-      const srcRegionX = wx;
-      const srcRegionY = Math.max(0, plan.viewportHeight - (wy + wh));
+      const snapHandle = acquireTracked(ww, wh);
+      const srcX = Math.max(0, Math.min(Math.max(0, plan.viewportWidth - ww), wx));
+      const srcY = Math.max(0, Math.min(Math.max(0, plan.viewportHeight - wh), plan.viewportHeight - (wy + wh)));
+      // Copy from the caller's DRAW framebuffer (explicit null for the default framebuffer).
+      // READ_FRAMEBUFFER must never be the snapshot FBO: its color attachment is the copy target
+      // texture, which would form a WebGL2 feedback loop (INVALID_OPERATION).
       if (typeof gl.copyTexSubImage2D === 'function') {
-        callIf(gl, 'bindTexture', textureTarget, snap.texture);
-        gl.copyTexSubImage2D(textureTarget, 0, 0, 0, srcRegionX, srcRegionY, ww, wh);
+        callIf(gl, 'bindFramebuffer', readTarget, saved.drawFb || null);
+        callIf(gl, 'activeTexture', texture0);
+        callIf(gl, 'bindTexture', textureTarget, snapHandle.texture);
+        gl.copyTexSubImage2D(textureTarget, 0, 0, 0, srcX, srcY, ww, wh);
+        callIf(gl, 'bindTexture', textureTarget, null);
       } else if (typeof gl.blitFramebuffer === 'function') {
-        gl.bindFramebuffer(framebufferTarget, null);
-        gl.bindFramebuffer(drawFramebufferTarget, snap.framebuffer);
-        gl.blitFramebuffer(srcRegionX, plan.viewportHeight - wy - wh, srcRegionX + ww, plan.viewportHeight - wy, 0, 0, ww, wh, enumOf(gl, 'COLOR_BUFFER_BIT'), enumOf(gl, 'NEAREST') || 0x2600);
-      }
-      const h0 = acquireTracked(halfW, halfH);
-      drawPassTo('copy', h0, halfW, halfH, snap.texture, {
-        srcW: ww,
-        srcH: wh,
-        uvClamp: noClamp,
-        passType: 'window-snapshot',
-      });
-      currentSourceTex = h0.texture;
-      currentW = halfW;
-      currentH = halfH;
-    }
-
-    if (plan.blurPx > 0) {
-      const useDualKawase = options.algorithm !== 'gaussian';
-      if (useDualKawase) {
-        const chain = buildDualKawasePasses(plan.blurPx, plan.levels, { width: currentW, height: currentH });
-        let srcTex = currentSourceTex;
-        let srcW = currentW;
-        let srcH = currentH;
-        let prevHandle = null;
-        for (let i = 0; i < chain.length; i += 1) {
-          const step = chain[i];
-          const targetW = step.width || Math.max(1, Math.round(currentW * step.scale));
-          const targetH = step.height || Math.max(1, Math.round(currentH * step.scale));
-          const dst = acquireTracked(targetW, targetH);
-          drawPassTo(step.direction === 'down' ? 'down' : 'up', dst, targetW, targetH, srcTex, {
-            srcW,
-            srcH,
-            offset: step.offset,
-            uvClamp: windowClamp,
-            passType: step.type,
-          });
-          srcTex = dst.texture;
-          srcW = targetW;
-          srcH = targetH;
-          prevHandle = dst;
-          void prevHandle;
-        }
-        currentSourceTex = srcTex;
-        currentW = srcW;
-        currentH = srcH;
+        callIf(gl, 'bindFramebuffer', readTarget, saved.drawFb || null);
+        callIf(gl, 'bindFramebuffer', drawTarget, snapHandle.framebuffer);
+        gl.blitFramebuffer(
+          srcX,
+          srcY,
+          srcX + ww,
+          srcY + wh,
+          0,
+          0,
+          ww,
+          wh,
+          enumOf(gl, 'COLOR_BUFFER_BIT'),
+          enumOf(gl, 'NEAREST'),
+        );
       } else {
-        const kernel = buildSeparableKernel(plan.blurPx / 2);
-        const r = (kernel.length - 1) >> 1;
-        const pingA = acquireTracked(currentW, currentH);
-        const pingB = acquireTracked(currentW, currentH);
-        drawPassTo('gaussianH', pingA, currentW, currentH, currentSourceTex, {
-          srcW: currentW,
-          srcH: currentH,
-          weights: new Float32Array(kernel),
-          kernelRadius: r,
-          stepX: 1,
-          stepY: 0,
-          uvClamp: windowClamp,
-          passType: 'gaussian-horizontal',
-        });
-        drawPassTo('gaussianV', pingB, currentW, currentH, pingA.texture, {
-          srcW: currentW,
-          srcH: currentH,
-          weights: new Float32Array(kernel),
-          kernelRadius: r,
-          stepX: 0,
-          stepY: 1,
-          uvClamp: windowClamp,
-          passType: 'gaussian-vertical',
-        });
-        currentSourceTex = pingB.texture;
+        throw new Error('runBackdropPass: gl.copyTexSubImage2D or gl.blitFramebuffer is required for framebuffer snapshots');
       }
+      working = {
+        texture: snapHandle.texture,
+        uvRect: [0, 0, ww / snapHandle.width, wh / snapHandle.height],
+        logicalW: ww,
+        logicalH: wh,
+      };
     }
 
-    const targetFramebuffer = options.targetFramebuffer !== undefined ? options.targetFramebuffer : saved.fb || null;
-    callIf(gl, 'activeTexture', texture0);
-    gl.bindFramebuffer(framebufferTarget, targetFramebuffer);
-    const dstVx = targetFramebuffer ? (options.targetViewport ? options.targetViewport[0] : 0) : saved.viewport ? saved.viewport[0] : 0;
-    const dstVy = targetFramebuffer ? (options.targetViewport ? options.targetViewport[1] : 0) : saved.viewport ? saved.viewport[1] : 0;
-    const dstVw = targetFramebuffer
-      ? (options.targetViewport ? options.targetViewport[2] : ww)
-      : saved.viewport ? saved.viewport[2] : plan.viewportWidth;
-    const dstVh = targetFramebuffer
-      ? (options.targetViewport ? options.targetViewport[3] : wh)
-      : saved.viewport ? saved.viewport[3] : plan.viewportHeight;
+    for (const step of plan.passes) {
+      const dst = acquireTracked(step.width, step.height);
+      let programKey;
+      const uniforms = { uvRect: working.uvRect.slice() };
+      if (step.kind === 'copy') {
+        programKey = 'copy';
+      } else if (step.kind === 'gaussianH' || step.kind === 'gaussianV') {
+        const sigma = plan.blurPx / 2;
+        const radiusCap = Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.ceil(sigma * 3));
+        const kernel = buildSeparableKernel(sigma, radiusCap);
+        const kernelRadius = Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.max(1, (kernel.length - 1) >> 1));
+        programKey = step.kind;
+        uniforms.uvClamp = plan.windowUvClamp;
+        uniforms.texelSize = [1 / Math.max(1, working.logicalW), 1 / Math.max(1, working.logicalH)];
+        uniforms.weights = new Float32Array(kernel);
+        uniforms.radius = kernelRadius;
+        uniforms.step = step.kind === 'gaussianH' ? [1, 0] : [0, 1];
+      } else {
+        programKey = step.kind === 'down' ? 'down' : 'up';
+        uniforms.uvClamp = plan.windowUvClamp;
+        uniforms.texelSize = [1 / Math.max(1, working.logicalW), 1 / Math.max(1, working.logicalH)];
+        uniforms.offset = step.offset;
+      }
+      drawPassTo(programKey, dst, step.width, step.height, working.texture, uniforms);
+      result.passCount += 1;
+      result.passes.push({
+        kind: step.kind,
+        passType: step.kind === 'copy' ? (sourceTexture ? 'snapshot-downsample' : 'window-snapshot') : step.passType,
+        width: step.width,
+        height: step.height,
+        target: dst,
+      });
+      working = {
+        texture: dst.texture,
+        uvRect: [0, 0, step.width / dst.width, step.height / dst.height],
+        logicalW: step.width,
+        logicalH: step.height,
+      };
+    }
 
+    const targetFramebuffer = options.targetFramebuffer !== undefined
+      ? options.targetFramebuffer
+      : (saved.drawFb || null);
+    const [crx, cry, crw, crh] = plan.clampedRect;
+    let compViewport;
+    let compQuadRect;
     if (targetFramebuffer) {
-      const localVp = [0, 0, Math.max(1, dstVw), Math.max(1, dstVh)];
-      callIf(gl, 'viewport', localVp[0], localVp[1], localVp[2], localVp[3]);
+      let tv;
+      if (options.targetViewport && options.targetViewport.length >= 4) tv = Array.from(options.targetViewport.slice(0, 4));
+      else if (saved.drawFb === targetFramebuffer && saved.viewport) tv = saved.viewport.slice();
+      else tv = [0, 0, plan.viewportWidth, plan.viewportHeight];
+      const originX = options.targetOriginX !== undefined ? Number(options.targetOriginX) : 0;
+      const originY = options.targetOriginY !== undefined ? Number(options.targetOriginY) : 0;
+      compViewport = [
+        tv[0] + crx - originX,
+        tv[1] + tv[3] - (cry - originY) - crh,
+        crw,
+        crh,
+      ];
+      compQuadRect = [crx, cry, crw, crh];
+      callIf(gl, 'bindFramebuffer', drawTarget, targetFramebuffer);
     } else {
-      callIf(gl, 'viewport', dstVx, dstVy, dstVw, dstVh);
+      const sv = saved.viewport || [0, 0, plan.viewportWidth, plan.viewportHeight];
+      const pageTop = plan.viewportHeight - (sv[1] + sv[3]);
+      compViewport = [sv[0], sv[1], sv[2], sv[3]];
+      compQuadRect = [sv[0], pageTop, sv[2], sv[3]];
+      callIf(gl, 'bindFramebuffer', drawTarget, null);
     }
-
-    if (typeof gl.enable === 'function' && typeof gl.blendFuncSeparate === 'function') {
-      callIf(gl, 'enable', enumOf(gl, 'BLEND'));
-      gl.blendFuncSeparate(enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'));
+    callIf(gl, 'viewport', compViewport[0], compViewport[1], compViewport[2], compViewport[3]);
+    disablePassCaps();
+    callIf(gl, 'enable', enumOf(gl, 'BLEND'));
+    if (typeof gl.blendFuncSeparate === 'function') {
+      gl.blendFuncSeparate(
+        enumOf(gl, 'ONE'),
+        enumOf(gl, 'ONE_MINUS_SRC_ALPHA'),
+        enumOf(gl, 'ONE'),
+        enumOf(gl, 'ONE_MINUS_SRC_ALPHA'),
+      );
     }
-
-    callIf(gl, 'useProgram', programs ? programs.composite : null);
-    bindInput(0, currentSourceTex);
+    callIf(gl, 'useProgram', programs.composite);
+    bindInput(0, working.texture);
     setUniform1i(gl, programs, 'composite', 'u_texture', 0);
-    setUniform1i(gl, programs, 'composite', 'u_backdrop', 0);
-    setUniform4f(gl, programs, 'composite', 'u_uvRect', [0, 0, 1, 1]);
+    setUniform4f(gl, programs, 'composite', 'u_uvRect', working.uvRect);
+    setUniform4f(gl, programs, 'composite', 'u_quadRect', compQuadRect);
     setUniform4f(gl, programs, 'composite', 'u_rect', plan.clampedRect);
+    setUniform4f(gl, programs, 'composite', 'u_window', plan.windowRect);
     setUniform4f(gl, programs, 'composite', 'u_radius', plan.radii);
-    setUniform2f(gl, programs, 'composite', 'u_viewport', dstVw, dstVh);
     setUniform4f(gl, programs, 'composite', 'u_tintColor', tint);
     setUniform1f(gl, programs, 'composite', 'u_opacity', options.opacity !== undefined ? Number(options.opacity) : 1);
-    setUniform1f(gl, programs, 'composite', 'u_screenUv', targetFramebuffer ? 0 : 1);
     drawQuad(gl, state);
     result.passCount += 1;
     result.passes.push({
       kind: 'composite',
       passType: 'rounded-backdrop-composite',
-      width: plan.clampedRect[2],
-      height: plan.clampedRect[3],
+      width: crw,
+      height: crh,
       target: targetFramebuffer || 'default-framebuffer',
     });
-
     result.drawCalls = state.drawCalls;
-    result.texture = currentSourceTex;
+    result.compositeViewport = compViewport;
+    result.compositeQuadRect = compQuadRect;
+    result.targetFramebuffer = targetFramebuffer;
     return result;
   } finally {
     for (let i = acquiredHandles.length - 1; i >= 0; i -= 1) {

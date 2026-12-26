@@ -46,6 +46,11 @@ export function multiplyColorMatrices(a, b) {
   return out;
 }
 
+/**
+ * Explicit offline single-matrix composition of an ordered step list. This is NOT equivalent to
+ * the stepwise clamp pipeline required by W3C Filter Effects / docs/03 9.2 when intermediate values
+ * can leave [0,1]; use the `steps` list returned by buildFilterState / buildFilterMatrix for rendering.
+ */
 export function composeFilterMatrices(steps) {
   const matrix = identityMatrix();
   const offset = [0, 0, 0];
@@ -130,6 +135,8 @@ export function filterMatrixFor(name, value) {
       return { matrix: [a, 0, 0, 0, a, 0, 0, 0, a], offset: [o, o, o], alpha: 1 };
     }
     case 'hue-rotate': {
+      // The angle is intentionally not normalized (W3C Filter Effects 6.1: implementations must
+      // not normalize hue-rotate angles so animations beyond 360deg stay observable).
       const deg = parseAngleDegrees(value, 'hue-rotate');
       const rad = (deg * Math.PI) / 180;
       const cos = Math.cos(rad);
@@ -159,87 +166,243 @@ export function filterMatrixFor(name, value) {
   }
 }
 
+/**
+ * Builds the stepwise filter state. `steps` is the ordered list of per-step color matrices and
+ * offsets (opacity folded into `alpha`); shaders must loop over `steps` in order and clamp to
+ * [0,1] after every step (docs/03 9.2), then multiply alpha by `filterAlpha`.
+ * `matrix`/`offset` (aliases colorMatrix/colorOffset) are the explicit offline composition kept
+ * for diagnostics and must not be used as a stepwise-equivalent render path.
+ */
 export function buildFilterState(filter, options = {}) {
   const parsed = typeof filter === 'string' ? parseCssFilter(filter, options) : normalizeParsedFilter(filter);
-  const steps = parsed.functions
-    .filter((fn) => COLOR_FUNCTIONS.has(fn.name))
-    .map((fn) => ({ name: fn.name, value: fn.value, ...filterMatrixFor(fn.name, fn.value) }));
-  const colorMatrix = steps
-    .filter((s) => s.name !== 'opacity')
-    .reduce((acc, step) => {
-      const next = multiplyColorMatrices(step.matrix, acc.matrix);
-      const off = [0, 1, 2].map(
-        (r) => step.matrix[r * 3] * acc.offset[0] + step.matrix[r * 3 + 1] * acc.offset[1] + step.matrix[r * 3 + 2] * acc.offset[2] + step.offset[r],
-      );
-      return { matrix: next, offset: off };
-    }, { matrix: identityMatrix(), offset: [0, 0, 0] });
-
-  const opacity = steps.reduce((acc, step) => acc * (step.name === 'opacity' ? step.alpha : 1), 1) * (options.opacity !== undefined ? clamp01(options.opacity) : 1);
+  const colorFunctions = parsed.functions.filter((fn) => COLOR_FUNCTIONS.has(fn.name));
+  const truncated = colorFunctions.length > FILTER_MAX_OPS;
+  const limited = truncated ? colorFunctions.slice(0, FILTER_MAX_OPS) : colorFunctions;
+  const steps = [];
+  let filterAlpha = options.opacity !== undefined ? clamp01(Number(options.opacity) || 0) : 1;
+  for (const fn of limited) {
+    const computed = filterMatrixFor(fn.name, fn.value);
+    if (fn.name === 'opacity') {
+      filterAlpha *= computed.alpha;
+      continue;
+    }
+    steps.push({
+      name: fn.name,
+      value: fn.value,
+      matrix: computed.matrix,
+      offset: computed.offset,
+      alpha: 1,
+    });
+  }
+  const composed = steps.length > 0
+    ? composeFilterMatrices(steps)
+    : { matrix: identityMatrix(), offset: [0, 0, 0], alpha: 1 };
 
   return {
     ...parsed,
     steps,
-    matrix: colorMatrix.matrix,
-    offset: colorMatrix.offset,
-    colorMatrix: colorMatrix.matrix,
-    colorOffset: colorMatrix.offset,
-    alpha: opacity,
-    filterAlpha: opacity,
+    clampEachStep: true,
+    stepCount: steps.length,
+    truncated,
+    opacity: parsed.opacity,
+    alpha: filterAlpha,
+    filterAlpha,
     hasColorOps: steps.length > 0,
     needsOffscreenPass: parsed.blurPx > 0 || parsed.functions.some((fn) => fn.name === 'blur' || fn.name === 'drop-shadow'),
+    colorMatrix: composed.matrix,
+    colorOffset: composed.offset,
+    matrix: composed.matrix,
+    offset: composed.offset,
   };
 }
 
+function descriptorFromState(state) {
+  return {
+    kind: 'filter-steps',
+    steps: state.steps.map((step) => ({
+      name: step.name,
+      value: step.value,
+      matrix: step.matrix.slice(),
+      offset: step.offset.slice(),
+      alpha: 1,
+    })),
+    clampEachStep: true,
+    stepCount: state.steps.length,
+    alpha: state.alpha,
+    filterAlpha: state.alpha,
+    opacity: state.opacity,
+    blurPx: state.blurPx,
+    supported: state.supported,
+    unsupported: state.unsupported.slice(),
+    warnings: state.warnings.slice(),
+    functions: state.functions,
+    truncated: state.truncated,
+    hasColorOps: state.steps.length > 0,
+    needsOffscreenPass: state.needsOffscreenPass,
+    composed: {
+      matrix: state.matrix.slice(),
+      offset: state.offset.slice(),
+      alpha: state.alpha,
+    },
+  };
+}
+
+/**
+ * Main filter builder: returns a stepwise descriptor ({ kind: 'filter-steps', steps, alpha, ... })
+ * so callers apply each step with a clamp in between (W3C stepwise clamp, docs/03 9.2).
+ * Use composeFilterMatrices(steps) when an explicit single-matrix composition is wanted.
+ */
 export function buildFilterMatrix(input, value) {
-  if (input && typeof input === 'object') {
-    if (Array.isArray(input.matrix) && value === undefined) {
-      return attachMatrixMeta(input.matrix, input.offset || [0, 0, 0], input.alpha !== undefined ? input.alpha : 1);
+  if (input && typeof input === 'object' && value === undefined) {
+    if (Array.isArray(input.steps)) {
+      const steps = input.steps.map((step) => {
+        if (!step || !Array.isArray(step.matrix) || step.matrix.length !== 9) {
+          throw new TypeError('buildFilterMatrix: each step needs a 9-element matrix');
+        }
+        return {
+          name: step.name || 'step',
+          value: step.value,
+          matrix: step.matrix.slice(),
+          offset: Array.isArray(step.offset) ? step.offset.slice() : [0, 0, 0],
+          alpha: 1,
+        };
+      });
+      const alpha = input.alpha !== undefined ? Number(input.alpha) : 1;
+      const composed = composeFilterMatrices(steps);
+      return {
+        kind: 'filter-steps',
+        steps,
+        clampEachStep: true,
+        stepCount: steps.length,
+        alpha,
+        filterAlpha: alpha,
+        opacity: alpha,
+        blurPx: input.blurPx || 0,
+        supported: input.supported !== false,
+        unsupported: Array.isArray(input.unsupported) ? input.unsupported.slice() : [],
+        warnings: Array.isArray(input.warnings) ? input.warnings.slice() : [],
+        functions: Array.isArray(input.functions) ? input.functions : [],
+        truncated: Boolean(input.truncated),
+        hasColorOps: steps.length > 0,
+        needsOffscreenPass: Boolean(input.needsOffscreenPass),
+        composed: {
+          matrix: composed.matrix,
+          offset: composed.offset,
+          alpha,
+        },
+      };
     }
     const spec = input.filter !== undefined ? input.filter : input.value;
-    const state = buildFilterState(spec, input);
-    return attachMatrixMeta(state.matrix, state.offset, state.alpha);
+    return descriptorFromState(buildFilterState(spec, input));
   }
   if (value === undefined && typeof input === 'string' && /\(/.test(input)) {
-    const state = buildFilterState(input);
-    return attachMatrixMeta(state.matrix, state.offset, state.alpha);
+    return descriptorFromState(buildFilterState(input));
   }
   const result = filterMatrixFor(input, value);
-  return attachMatrixMeta(result.matrix, result.offset, result.alpha);
+  const name = String(input).trim().toLowerCase();
+  const isOpacity = name === 'opacity';
+  const steps = isOpacity
+    ? []
+    : [{ name, value, matrix: result.matrix.slice(), offset: result.offset.slice(), alpha: 1 }];
+  const alpha = isOpacity ? result.alpha : 1;
+  return {
+    kind: 'filter-steps',
+    steps,
+    clampEachStep: true,
+    stepCount: steps.length,
+    alpha,
+    filterAlpha: alpha,
+    opacity: alpha,
+    blurPx: 0,
+    supported: true,
+    unsupported: [],
+    warnings: [],
+    functions: [{ name, value, raw: `${name}(${String(value)})` }],
+    truncated: false,
+    hasColorOps: !isOpacity,
+    needsOffscreenPass: false,
+    composed: {
+      matrix: result.matrix.slice(),
+      offset: result.offset.slice(),
+      alpha,
+    },
+  };
 }
 
-function attachMatrixMeta(matrix, offset, alpha) {
-  const out = matrix.slice();
-  Object.defineProperties(out, {
-    matrix: { value: matrix.slice(), enumerable: false },
-    offset: { value: Array.from(offset), enumerable: false },
-    offsets: { value: Array.from(offset), enumerable: false },
-    alpha: { value: alpha, enumerable: false },
-  });
-  return out;
+function readMetaOffset(source, explicitOffset) {
+  if (explicitOffset) return explicitOffset;
+  if (!source) return [0, 0, 0];
+  if (source.offset) return source.offset;
+  if (source.offsets) return source.offsets;
+  return [0, 0, 0];
 }
 
-export function applyFilterMatrix(matrixOrState, rgb, offset, alpha) {
-  const m = Array.isArray(matrixOrState)
-    ? matrixOrState
-    : matrixOrState && Array.isArray(matrixOrState.matrix)
-      ? matrixOrState.matrix
-      : null;
-  if (!m || m.length !== 9) throw new TypeError('applyFilterMatrix: matrix must be a 9-element array');
-  const off = offset || (matrixOrState && !Array.isArray(matrixOrState) && (matrixOrState.offset || matrixOrState.offsets)) || [0, 0, 0];
-  const a = alpha !== undefined
-    ? alpha
-    : matrixOrState && !Array.isArray(matrixOrState) && matrixOrState.alpha !== undefined
-      ? matrixOrState.alpha
-      : 1;
+function readMetaAlpha(source, explicitAlpha) {
+  if (explicitAlpha !== undefined) return explicitAlpha;
+  if (source && source.alpha !== undefined && source.alpha !== null) return source.alpha;
+  return 1;
+}
+
+function applyMatrixStep(matrix, offset, rgb) {
   const r = Number(rgb[0]);
   const g = Number(rgb[1]);
   const b = Number(rgb[2]);
-  const out = [
-    clamp01(m[0] * r + m[1] * g + m[2] * b + off[0]) * a,
-    clamp01(m[3] * r + m[4] * g + m[5] * b + off[1]) * a,
-    clamp01(m[6] * r + m[7] * g + m[8] * b + off[2]) * a,
+  return [
+    clamp01(matrix[0] * r + matrix[1] * g + matrix[2] * b + offset[0]),
+    clamp01(matrix[3] * r + matrix[4] * g + matrix[5] * b + offset[1]),
+    clamp01(matrix[6] * r + matrix[7] * g + matrix[8] * b + offset[2]),
   ];
-  if (rgb.length >= 4 || a !== 1) out.push(a);
+}
+
+/**
+ * Applies a filter to a NON-premultiplied input rgb [r, g, b] or [r, g, b, a].
+ *
+ * Accepted targets:
+ * - stepwise descriptor from buildFilterMatrix / buildFilterState ({ steps, alpha });
+ * - single step object { matrix: [9], offset: [3], alpha };
+ * - 9-element matrix array (own offset/offsets/alpha metadata on the array is honored).
+ *
+ * Each step is evaluated in order with clamp01 after every step (stepwise clamp). The filter
+ * alpha (explicit argument, else descriptor alpha, default 1) multiplies the input alpha and is
+ * applied once after all color steps. Returned RGB channels are PREMULTIPLIED by the returned
+ * alpha (shader-ready premultiplied form): [r*a, g*a, b*a], with the alpha appended when the input
+ * carried an alpha channel or a !== 1.
+ */
+export function applyFilterMatrix(matrixOrState, rgb, offset, alpha) {
+  if (!rgb || typeof rgb.length !== 'number' || rgb.length < 3) {
+    throw new TypeError('applyFilterMatrix: rgb must be [r, g, b] or [r, g, b, a]');
+  }
+  if (!matrixOrState || typeof matrixOrState !== 'object') {
+    throw new TypeError('applyFilterMatrix: matrixOrState must be a filter descriptor, step object or 9-element array');
+  }
+  let color;
+  let filterAlpha;
+  if (Array.isArray(matrixOrState.steps)) {
+    let current = [Number(rgb[0]), Number(rgb[1]), Number(rgb[2])];
+    for (const step of matrixOrState.steps) {
+      if (!step || !Array.isArray(step.matrix) || step.matrix.length !== 9) {
+        throw new TypeError('applyFilterMatrix: each step needs a 9-element matrix');
+      }
+      const stepOffset = step.offset || step.offsets || [0, 0, 0];
+      current = applyMatrixStep(step.matrix, stepOffset, current);
+    }
+    color = current;
+    filterAlpha = Number(readMetaAlpha(matrixOrState, alpha));
+  } else if (Array.isArray(matrixOrState)) {
+    if (matrixOrState.length !== 9) throw new TypeError('applyFilterMatrix: matrix must be a 9-element array');
+    color = applyMatrixStep(matrixOrState, readMetaOffset(matrixOrState, offset), rgb);
+    filterAlpha = Number(readMetaAlpha(matrixOrState, alpha));
+  } else if (Array.isArray(matrixOrState.matrix) && matrixOrState.matrix.length === 9) {
+    color = applyMatrixStep(matrixOrState.matrix, readMetaOffset(matrixOrState, offset), rgb);
+    filterAlpha = Number(readMetaAlpha(matrixOrState, alpha));
+  } else {
+    throw new TypeError('applyFilterMatrix: matrix must be a 9-element array');
+  }
+  if (!Number.isFinite(filterAlpha)) throw new RangeError('applyFilterMatrix: alpha must be finite');
+  const inputAlpha = rgb.length >= 4 ? clamp01(Number(rgb[3])) : 1;
+  const aOut = clamp01(inputAlpha * filterAlpha);
+  const out = [color[0] * aOut, color[1] * aOut, color[2] * aOut];
+  if (rgb.length >= 4 || aOut !== 1) out.push(aOut);
   return out;
 }
 
@@ -337,18 +500,19 @@ export function parseCssFilter(input, options = {}) {
     }
   }
 
-  result.hueRotateDeg = ((result.hueRotateDeg % 360) + 360) % 360;
   result.hueRotate = result.hueRotateDeg;
-  if (result.functions.length > FILTER_MAX_OPS) {
-    result.warnings.push(`chain>${FILTER_MAX_OPS}`);
+  const colorOpCount = result.functions.filter((fn) => COLOR_FUNCTIONS.has(fn.name)).length;
+  if (colorOpCount > FILTER_MAX_OPS) {
+    const label = `chain>${FILTER_MAX_OPS}`;
+    result.warnings.push(label);
     if (options.enforceMaxOps !== false) {
-      pushUnsupported(result, 'chain', `chain>${FILTER_MAX_OPS}`);
+      pushUnsupported(result, label, label);
     }
   }
   return result;
 }
 
-export function parseCssFilterChain(input, options) {
+export function parseCssFilterChain(input, options = {}) {
   return parseCssFilter(input, options);
 }
 
@@ -365,6 +529,7 @@ function pushUnsupported(result, name, raw) {
   const entry = String(name);
   if (!result.unsupported.includes(entry)) result.unsupported.push(entry);
   result.supported = false;
+  void raw;
 }
 
 function tokenizeFunctions(source) {
@@ -434,7 +599,9 @@ function parseFunctionArgument(name, rawArgs) {
     throw new RangeError(`${name}() expects at most one argument, got '${rawArgs}'`);
   }
   if (tokens.length === 0) {
+    // W3C Filter Effects 6.1: blur() default when omitted is 0px; hue-rotate() defaults to 0deg.
     if (name === 'hue-rotate') return 0;
+    if (name === 'blur') return 0;
     return 1;
   }
   const token = tokens[0];

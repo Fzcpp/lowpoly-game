@@ -1,10 +1,17 @@
-import { shaderSources } from './blur.mjs';
+import { createCompositePrograms, shaderSources } from './blur.mjs';
 
 const GL_FALLBACK = Object.freeze({
   FRAMEBUFFER: 0x8d40,
+  DRAW_FRAMEBUFFER: 0x8ca9,
+  READ_FRAMEBUFFER: 0x8ca8,
   FRAMEBUFFER_BINDING: 0x8ca6,
+  DRAW_FRAMEBUFFER_BINDING: 0x8ca6,
+  READ_FRAMEBUFFER_BINDING: 0x8ca8,
   VIEWPORT: 0x0ba2,
   COLOR_BUFFER_BIT: 0x4000,
+  DEPTH_BUFFER_BIT: 0x0100,
+  STENCIL_BUFFER_BIT: 0x0400,
+  COLOR_CLEAR_VALUE: 0x0c22,
   TRIANGLE_STRIP: 0x0005,
   BLEND: 0x0be2,
   STENCIL_TEST: 0x0b90,
@@ -17,8 +24,16 @@ const GL_FALLBACK = Object.freeze({
   FUNC_ADD: 0x8006,
   TEXTURE_2D: 0x0de1,
   TEXTURE0: 0x84c0,
+  TEXTURE_BINDING_2D: 0x8069,
   CURRENT_PROGRAM: 0x8b8d,
+  VERTEX_ARRAY_BINDING: 0x85b5,
   ACTIVE_TEXTURE: 0x84e0,
+  BLEND_SRC_RGB: 0x80c9,
+  BLEND_DST_RGB: 0x80c8,
+  BLEND_SRC_ALPHA: 0x80cb,
+  BLEND_DST_ALPHA: 0x80ca,
+  BLEND_EQUATION_RGB: 0x8009,
+  BLEND_EQUATION_ALPHA: 0x883d,
 });
 
 function enumOf(gl, key) {
@@ -86,58 +101,120 @@ export function multiplyAffine2D(m, n) {
   ];
 }
 
-export function normalizeLayerBlendMode(blendMode) {
-  if (blendMode === undefined || blendMode === null) return 'premult-over';
+const SUPPORTED_BLEND_ALIASES = Object.freeze({
+  'premult-over': 'premult-over',
+  premultiplied: 'premult-over',
+  premult: 'premult-over',
+  over: 'premult-over',
+  normal: 'premult-over',
+  'premult-accumulate': 'premult-over',
+  accumulate: 'premult-over',
+  'straight-alpha': 'straight-alpha',
+  straight: 'straight-alpha',
+  'src-alpha': 'straight-alpha',
+  'plus-lighter': 'plus-lighter',
+  pluslighter: 'plus-lighter',
+  none: 'none',
+  disabled: 'none',
+  off: 'none',
+});
+
+const UNSUPPORTED_CSS_BLEND_MODES = new Set([
+  'multiply',
+  'screen',
+  'overlay',
+  'darken',
+  'lighten',
+  'color-dodge',
+  'color-burn',
+  'hard-light',
+  'soft-light',
+  'difference',
+  'exclusion',
+  'hue',
+  'saturation',
+  'color',
+  'luminosity',
+]);
+
+/**
+ * Classifies a layer blend mode. WebGL2 fixed-function blending cannot express CSS separable /
+ * non-separable blend modes (multiply, screen, overlay, ...); those are reported as
+ * `supported: false` with `mode: 'unsupported'` instead of silently degrading to premult-over.
+ * Supported modes: premult-over (default), straight-alpha, plus-lighter, none.
+ */
+export function classifyLayerBlendMode(blendMode) {
+  if (blendMode === undefined || blendMode === null) {
+    return { mode: 'premult-over', requested: 'premult-over', cssBlendMode: 'normal', supported: true, reason: null };
+  }
   if (typeof blendMode === 'number') {
     switch (blendMode) {
-      case 0: return 'straight-alpha';
-      case 1: return 'premult-accumulate';
-      case 2: return 'premult-over';
-      case 3: return 'none';
-      default: return 'premult-over';
+      case 0:
+        return { mode: 'straight-alpha', requested: '0', cssBlendMode: 'normal', supported: true, reason: null };
+      case 1:
+      case 2:
+        return { mode: 'premult-over', requested: String(blendMode), cssBlendMode: 'normal', supported: true, reason: null };
+      case 3:
+        return { mode: 'none', requested: '3', cssBlendMode: 'normal', supported: true, reason: null };
+      default:
+        return {
+          mode: 'unsupported',
+          requested: String(blendMode),
+          cssBlendMode: 'normal',
+          supported: false,
+          reason: `unknown numeric blend mode ${String(blendMode)}`,
+        };
     }
   }
   const key = String(blendMode).trim().toLowerCase();
-  const aliases = {
-    'straight-alpha': 'straight-alpha',
-    straight: 'straight-alpha',
-    'src-alpha': 'straight-alpha',
-    'premult-accumulate': 'premult-accumulate',
-    accumulate: 'premult-accumulate',
-    premult: 'premult-accumulate',
-    'premult-over': 'premult-over',
-    premultiplied: 'premult-over',
-    over: 'premult-over',
-    normal: 'premult-over',
-    none: 'none',
-    disabled: 'none',
-    off: 'none',
-    multiply: 'premult-over',
-    screen: 'premult-over',
-    overlay: 'premult-over',
-    darken: 'darken',
-    lighten: 'lighten',
-    'color-dodge': 'color-dodge',
-    'color-burn': 'color-burn',
-    'hard-light': 'hard-light',
-    'soft-light': 'soft-light',
-    difference: 'difference',
-    exclusion: 'exclusion',
-    'plus-lighter': 'plus-lighter',
+  const alias = SUPPORTED_BLEND_ALIASES[key];
+  if (alias) {
+    return {
+      mode: alias,
+      requested: key,
+      cssBlendMode: key === 'normal' || key === 'over' || key === 'premult-over' || key === 'premultiplied' || key === 'premult' ? 'normal' : key,
+      supported: true,
+      reason: null,
+    };
+  }
+  if (UNSUPPORTED_CSS_BLEND_MODES.has(key)) {
+    return {
+      mode: 'unsupported',
+      requested: key,
+      cssBlendMode: key,
+      supported: false,
+      reason: `CSS blend mode '${key}' requires programmable blending and is not supported by WebGL2 fixed-function blending`,
+    };
+  }
+  return {
+    mode: 'unsupported',
+    requested: key,
+    cssBlendMode: key,
+    supported: false,
+    reason: `unknown blend mode '${key}'`,
   };
-  return aliases[key] || 'premult-over';
 }
 
-function blendFactorsForMode(gl, mode) {
+export function normalizeLayerBlendMode(blendMode) {
+  return classifyLayerBlendMode(blendMode).mode;
+}
+
+function interiorBlendFactors(gl, premultiplied) {
+  if (premultiplied) {
+    return [enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
+  }
+  return [enumOf(gl, 'SRC_ALPHA'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
+}
+
+function compositeBlendFactors(gl, mode) {
   switch (mode) {
     case 'straight-alpha':
-      return [enumOf(gl, 'SRC_ALPHA'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'SRC_ALPHA'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
-    case 'premult-accumulate':
       return [enumOf(gl, 'SRC_ALPHA'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
-    case 'none':
-      return [enumOf(gl, 'ONE'), enumOf(gl, 'ZERO'), enumOf(gl, 'ONE'), enumOf(gl, 'ZERO')];
     case 'plus-lighter':
       return [enumOf(gl, 'ONE'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE')];
+    case 'none':
+      return [enumOf(gl, 'ONE'), enumOf(gl, 'ZERO'), enumOf(gl, 'ONE'), enumOf(gl, 'ZERO')];
+    case 'premult-over':
     default:
       return [enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
   }
@@ -147,6 +224,104 @@ export const groupLayerShaderSources = Object.freeze({
   vertex: shaderSources.quadVertex,
   fragment: shaderSources.groupLayerFragment,
 });
+
+function snapshotState(gl) {
+  const drawRaw = safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
+  const merged = drawRaw !== undefined ? drawRaw : safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
+  const drawFb = merged === undefined ? null : merged;
+  const readRaw = safeGetParameter(gl, enumOf(gl, 'READ_FRAMEBUFFER_BINDING'));
+  const readFb = readRaw === undefined ? drawFb : readRaw;
+  const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
+  const viewport = vpRaw && vpRaw.length >= 4 ? [Number(vpRaw[0]), Number(vpRaw[1]), Number(vpRaw[2]), Number(vpRaw[3])] : null;
+  const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
+  const texture0 = enumOf(gl, 'TEXTURE0');
+  const activeTex = activeRaw === undefined ? texture0 : activeRaw;
+
+  callIf(gl, 'activeTexture', texture0);
+  const unit0Raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+  let activeBindingRaw;
+  if (activeTex !== texture0) {
+    callIf(gl, 'activeTexture', activeTex);
+    activeBindingRaw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+  }
+  callIf(gl, 'activeTexture', activeTex);
+
+  const progRaw = safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM'));
+  const vaoRaw = safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING'));
+  const clearRaw = safeGetParameter(gl, enumOf(gl, 'COLOR_CLEAR_VALUE'));
+  const clearColor = clearRaw && clearRaw.length >= 4
+    ? [Number(clearRaw[0]), Number(clearRaw[1]), Number(clearRaw[2]), Number(clearRaw[3])]
+    : null;
+  const caps = {};
+  const canQueryCaps = typeof gl.isEnabled === 'function';
+  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+    caps[key] = canQueryCaps ? Boolean(callIf(gl, 'isEnabled', enumOf(gl, key))) : undefined;
+  }
+  const blend = [
+    safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_RGB')),
+    safeGetParameter(gl, enumOf(gl, 'BLEND_DST_RGB')),
+    safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_ALPHA')),
+    safeGetParameter(gl, enumOf(gl, 'BLEND_DST_ALPHA')),
+    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_RGB')),
+    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_ALPHA')),
+  ];
+  return {
+    drawFb,
+    readFb,
+    viewport,
+    activeTex,
+    unit0Binding: unit0Raw === undefined ? null : unit0Raw,
+    activeBinding: activeBindingRaw === undefined ? null : activeBindingRaw,
+    prog: progRaw === undefined ? null : progRaw,
+    vao: vaoRaw === undefined ? null : vaoRaw,
+    clearColor,
+    caps,
+    blend,
+  };
+}
+
+function restoreState(gl, saved) {
+  if (!saved) return;
+  const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
+  const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
+  const textureTarget = enumOf(gl, 'TEXTURE_2D');
+  const texture0 = enumOf(gl, 'TEXTURE0');
+  callIf(gl, 'bindFramebuffer', drawTarget, saved.drawFb || null);
+  if (saved.readFb !== undefined) callIf(gl, 'bindFramebuffer', readTarget, saved.readFb);
+  if (saved.viewport) {
+    callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
+  }
+  callIf(gl, 'useProgram', saved.prog || null);
+  if (typeof gl.bindVertexArray === 'function' && saved.vao !== undefined) {
+    callIf(gl, 'bindVertexArray', saved.vao || null);
+  }
+  if (saved.clearColor) {
+    if (typeof gl.clearColor === 'function') {
+      gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
+    }
+  }
+  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+    if (saved.caps[key] === undefined) continue;
+    if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
+    else callIf(gl, 'disable', enumOf(gl, key));
+  }
+  const b = saved.blend;
+  if (b[0] !== undefined && b[0] !== null && b[1] !== undefined && b[1] !== null && typeof gl.blendFuncSeparate === 'function') {
+    callIf(gl, 'blendFuncSeparate', b[0], b[1], b[2] === undefined || b[2] === null ? b[0] : b[2], b[3] === undefined || b[3] === null ? b[1] : b[3]);
+  }
+  if (b[4] !== undefined && b[4] !== null && typeof gl.blendEquationSeparate === 'function') {
+    callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
+  }
+  callIf(gl, 'activeTexture', texture0);
+  callIf(gl, 'bindTexture', textureTarget, saved.unit0Binding);
+  if (saved.activeTex !== undefined && saved.activeTex !== texture0) {
+    callIf(gl, 'activeTexture', saved.activeTex);
+    callIf(gl, 'bindTexture', textureTarget, saved.activeBinding);
+  }
+  if (saved.activeTex !== undefined) callIf(gl, 'activeTexture', saved.activeTex);
+}
+
+const UNIFORM_LOCATIONS = new WeakMap();
 
 export function createLayerCompositor(options = {}) {
   const { gl, fboPool, renderer = null } = options;
@@ -173,6 +348,44 @@ export function createLayerCompositor(options = {}) {
   let releaseCount = 0;
   const blendModesUsed = new Set();
 
+  let resolvedDefaultProgram = null;
+  let defaultProgramResolved = false;
+  let defaultVao = null;
+  let defaultVaoResolved = false;
+
+  function resolveProgram() {
+    if (options.program) return options.program;
+    if (!defaultProgramResolved) {
+      defaultProgramResolved = true;
+      const programs = options.programs || createCompositePrograms(gl);
+      resolvedDefaultProgram = programs && programs.groupLayer ? programs.groupLayer : null;
+    }
+    if (!resolvedDefaultProgram) {
+      throw new Error('createLayerCompositor: default group layer program could not be created; pass options.program');
+    }
+    return resolvedDefaultProgram;
+  }
+
+  function resolveDefaultVao() {
+    if (!defaultVaoResolved) {
+      defaultVaoResolved = true;
+      defaultVao = typeof gl.createVertexArray === 'function' ? callIf(gl, 'createVertexArray') : null;
+    }
+    return defaultVao;
+  }
+
+  function uniformLocation(program, name) {
+    let map = UNIFORM_LOCATIONS.get(program);
+    if (!map) {
+      map = new Map();
+      UNIFORM_LOCATIONS.set(program, map);
+    }
+    if (map.has(name)) return map.get(name);
+    const loc = typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, name) : null;
+    map.set(name, loc);
+    return loc;
+  }
+
   function currentViewport() {
     const raw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
     if (raw && typeof raw.length === 'number' && raw.length >= 4) {
@@ -184,13 +397,12 @@ export function createLayerCompositor(options = {}) {
   }
 
   function currentFramebuffer() {
-    const v = safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
-    return v === undefined ? undefined : v;
+    const v = safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
+    const merged = v !== undefined ? v : safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
+    return merged === undefined ? undefined : merged;
   }
 
-  function computeTargetRect(bounds, vp) {
-    const vw = vp[2];
-    const vh = vp[3];
+  function computeTargetRect(bounds, frameW, frameH) {
     let x;
     let y;
     let w;
@@ -198,8 +410,8 @@ export function createLayerCompositor(options = {}) {
     if (bounds === undefined || bounds === null) {
       x = 0;
       y = 0;
-      w = vw;
-      h = vh;
+      w = frameW;
+      h = frameH;
     } else if (Array.isArray(bounds) || ArrayBuffer.isView(bounds)) {
       x = Number(bounds[0]);
       y = Number(bounds[1]);
@@ -217,36 +429,46 @@ export function createLayerCompositor(options = {}) {
     if (w <= 0 || h <= 0) {
       throw new RangeError(`beginGroup: bounds width/height must be > 0, got ${w}x${h}`);
     }
-    if (clampToViewport && vw > 0 && vh > 0) {
-      const x0 = Math.max(0, Math.min(vw, Math.floor(x)));
-      const y0 = Math.max(0, Math.min(vh, Math.floor(y)));
-      const x1 = Math.max(x0, Math.min(vw, Math.ceil(x + w)));
-      const y1 = Math.max(y0, Math.min(vh, Math.ceil(y + h)));
-      return { x: x0, y: y0, width: Math.max(1, x1 - x0), height: Math.max(1, y1 - y0), clipped: x0 !== Math.floor(x) || y0 !== Math.floor(y) || x1 - x0 !== w || y1 - y0 !== h };
+    if (clampToViewport && frameW > 0 && frameH > 0) {
+      const x0 = Math.max(0, Math.min(frameW, Math.floor(x)));
+      const y0 = Math.max(0, Math.min(frameH, Math.floor(y)));
+      const x1 = Math.max(x0, Math.min(frameW, Math.ceil(x + w)));
+      const y1 = Math.max(y0, Math.min(frameH, Math.ceil(y + h)));
+      const clipped = x0 !== Math.floor(x) || y0 !== Math.floor(y) || x1 - x0 !== w || y1 - y0 !== h;
+      return { x: x0, y: y0, width: Math.max(1, x1 - x0), height: Math.max(1, y1 - y0), clipped };
     }
-    const x0 = Math.floor(x);
-    const y0 = Math.floor(y);
-    return { x: x0, y: y0, width: Math.ceil(w), height: Math.ceil(h), clipped: false };
+    return { x: Math.floor(x), y: Math.floor(y), width: Math.ceil(w), height: Math.ceil(h), clipped: false };
   }
 
-  function drawCompositeQuad(entry, targetWidth, targetHeight) {
+  function drawCompositeQuad(entry) {
+    const rect = entry.rect;
+    const uvRect = [0, 0, rect.width / entry.fboHandle.width, rect.height / entry.fboHandle.height];
+    const drawViewport = [
+      rect.x + entry.parentOffX,
+      entry.parentOffY - (rect.y + rect.height),
+      rect.width,
+      rect.height,
+    ];
     const params = {
       groupId: entry.groupId,
       texture: entry.fboHandle.texture,
       framebuffer: entry.fboHandle.framebuffer,
       layerWidth: entry.fboHandle.width,
       layerHeight: entry.fboHandle.height,
-      contentWidth: entry.rect.width,
-      contentHeight: entry.rect.height,
-      uvRect: [0, 0, entry.rect.width / entry.fboHandle.width, entry.rect.height / entry.fboHandle.height],
+      contentWidth: rect.width,
+      contentHeight: rect.height,
+      uvRect,
       opacity: entry.opacity,
       alpha: entry.opacity,
       matrix: entry.matrix.slice(),
       localMatrix: entry.localMatrix.slice(),
       blendMode: entry.blendMode,
       cssBlendMode: entry.cssBlendMode,
-      rect: [entry.rect.x, entry.rect.y, entry.rect.width, entry.rect.height],
-      viewport: [0, 0, targetWidth, targetHeight],
+      premultiplied: entry.premultiplied,
+      rect: [rect.x, rect.y, rect.width, rect.height],
+      viewport: entry.parentViewport.slice(),
+      drawViewport,
+      layerViewport: entry.layerViewport.slice(),
       filter: entry.filter || null,
       radii: entry.radii || [0, 0, 0, 0],
       targetFramebuffer: entry.parentFramebuffer,
@@ -270,21 +492,46 @@ export function createLayerCompositor(options = {}) {
       return params;
     }
 
-    callIf(gl, 'useProgram', options.program || null);
+    const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
+    callIf(gl, 'bindFramebuffer', drawTarget, entry.parentFramebuffer === undefined ? null : entry.parentFramebuffer);
+    callIf(gl, 'viewport', drawViewport[0], drawViewport[1], drawViewport[2], drawViewport[3]);
+    callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+    callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
+    callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
+    if (entry.blendMode === 'none') {
+      callIf(gl, 'disable', enumOf(gl, 'BLEND'));
+    } else {
+      callIf(gl, 'enable', enumOf(gl, 'BLEND'));
+    }
+    if (typeof gl.blendFuncSeparate === 'function') {
+      const [sRGB, dRGB, sA, dA] = compositeBlendFactors(gl, entry.blendMode);
+      gl.blendFuncSeparate(sRGB, dRGB, sA, dA);
+    }
+    if (typeof gl.blendEquationSeparate === 'function') {
+      gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
+    }
+
+    const program = resolveProgram();
+    callIf(gl, 'useProgram', program);
+    if (!options.program && typeof gl.bindVertexArray === 'function') {
+      const vao = resolveDefaultVao();
+      callIf(gl, 'bindVertexArray', vao || null);
+    }
     callIf(gl, 'activeTexture', enumOf(gl, 'TEXTURE0'));
     callIf(gl, 'bindTexture', enumOf(gl, 'TEXTURE_2D'), entry.fboHandle.texture);
 
-    if (typeof gl.uniformMatrix3fv === 'function') {
-      const loc = typeof gl.getUniformLocation === 'function' && options.program ? gl.getUniformLocation(options.program, 'u_matrix') : null;
-      if (loc !== null && loc !== undefined) {
-        const [a, b, c, d, tx, ty] = entry.localMatrix;
-        const m3 = new Float32Array([a, b, 0, c, d, 0, tx, ty, 1]);
-        gl.uniformMatrix3fv(loc, false, m3);
-      }
+    const texLoc = uniformLocation(program, 'u_texture');
+    if (texLoc !== null && texLoc !== undefined && typeof gl.uniform1i === 'function') gl.uniform1i(texLoc, 0);
+    const opLoc = uniformLocation(program, 'u_opacity');
+    if (opLoc !== null && opLoc !== undefined && typeof gl.uniform1f === 'function') gl.uniform1f(opLoc, entry.opacity);
+    const uvLoc = uniformLocation(program, 'u_uvRect');
+    if (uvLoc !== null && uvLoc !== undefined && typeof gl.uniform4f === 'function') {
+      gl.uniform4f(uvLoc, uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
     }
-    if (typeof gl.uniform1f === 'function' && options.program && typeof gl.getUniformLocation === 'function') {
-      const loc = gl.getUniformLocation(options.program, 'u_opacity');
-      if (loc !== null && loc !== undefined) gl.uniform1f(loc, entry.opacity);
+    const matLoc = uniformLocation(program, 'u_matrix');
+    if (matLoc !== null && matLoc !== undefined && typeof gl.uniformMatrix3fv === 'function') {
+      // Quad placement is performed by the GL viewport; u_matrix stays identity for custom shaders.
+      gl.uniformMatrix3fv(matLoc, false, new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]));
     }
 
     callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
@@ -300,97 +547,146 @@ export function createLayerCompositor(options = {}) {
     }
     opacity = opacity < 0 ? 0 : opacity > 1 ? 1 : opacity;
 
+    const blendInfo = classifyLayerBlendMode(opts.blendMode);
+    if (!blendInfo.supported) {
+      const err = new Error(`beginGroup: unsupported blendMode '${blendInfo.requested}': ${blendInfo.reason}`);
+      err.code = 'ERR_UNSUPPORTED_BLEND_MODE';
+      err.blendMode = blendInfo.requested;
+      err.unsupported = true;
+      throw err;
+    }
+
     const parentEntry = stack.length > 0 ? stack[stack.length - 1] : null;
-    const parentViewport = parentEntry
-      ? [0, 0, parentEntry.rect.width, parentEntry.rect.height]
-      : currentViewport();
+    const baseViewport = parentEntry ? parentEntry.baseViewport.slice() : currentViewport();
+    const frameW = baseViewport[2];
+    const frameH = baseViewport[3];
+    const parentViewport = parentEntry ? parentEntry.layerViewport.slice() : baseViewport.slice();
+    const currentFb = currentFramebuffer();
     const parentFramebuffer = parentEntry
       ? parentEntry.fboHandle.framebuffer
-      : currentFramebuffer() ?? (opts.parentFramebuffer !== undefined ? opts.parentFramebuffer : null);
-    const baseViewport = stack.length === 0 ? currentViewport() : parentEntry.baseViewport.slice();
+      : (opts.parentFramebuffer !== undefined ? opts.parentFramebuffer : (currentFb === undefined ? null : currentFb));
+    const parentOffX = parentEntry ? parentEntry.coordOffX : baseViewport[0];
+    const parentOffY = parentEntry ? parentEntry.coordOffY : baseViewport[1] + frameH;
 
-    const boundsVp = parentEntry
-      ? [0, 0, parentEntry.rect.width, parentEntry.rect.height]
-      : parentViewport;
-    const rect = computeTargetRect(opts.bounds, boundsVp);
-    const blendMode = normalizeLayerBlendMode(opts.blendMode);
-    const cssBlendMode = opts.blendMode !== undefined ? String(opts.blendMode).toLowerCase() : 'normal';
+    const rect = computeTargetRect(opts.bounds, frameW, frameH);
+    const premultiplied = opts.premultiplied !== undefined ? Boolean(opts.premultiplied) : true;
     const localMatrix = normalizeMatrix2D(opts.matrix);
     const parentMatrix = parentEntry ? parentEntry.matrix : IDENTITY_MATRIX_2D;
     const worldMatrix = multiplyAffine2D(parentMatrix, localMatrix);
 
-    const fboHandle = fboPool.acquire({
-      width: rect.width,
-      height: rect.height,
-      needDepth: opts.needDepth !== undefined ? Boolean(opts.needDepth) : true,
-    });
-    acquireCount += 1;
+    // Page coordinates map into the layer FBO through a negative-offset viewport (docs/03 6.2):
+    // layer-local x = pageX - rect.x, layer-local y (GL, bottom-up) = rect.y + rect.height - pageY.
+    const coordOffX = rect.x === 0 ? 0 : -rect.x;
+    const coordOffY = rect.y + rect.height;
+    const layerViewport = [coordOffX, coordOffY - frameH, frameW, frameH];
 
-    const groupId = nextGroupId++;
-    const entry = {
-      groupId,
-      kind: opts.kind || 'opacity',
-      opacity,
-      blendMode,
-      cssBlendMode,
-      matrix: worldMatrix,
-      localMatrix,
-      bounds: opts.bounds !== undefined ? opts.bounds : null,
-      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-      layerViewport: [0, 0, rect.width, rect.height],
-      fboHandle,
-      framebuffer: fboHandle.framebuffer,
-      texture: fboHandle.texture,
-      width: fboHandle.width,
-      height: fboHandle.height,
-      slotId: fboHandle.slotId,
-      parentFramebuffer,
-      parentViewport,
-      baseViewport,
-      parentGroupId: parentEntry ? parentEntry.groupId : null,
-      depth: stack.length + 1,
-      filter: opts.filter !== undefined ? opts.filter : null,
-      radii: opts.radii || [0, 0, 0, 0],
-      closed: false,
-      cleared: false,
-      userData: opts.userData,
-    };
+    const savedState = snapshotState(gl);
+    let fboHandle = null;
+    let entry = null;
+    let pushed = false;
+    try {
+      fboHandle = fboPool.acquire({
+        width: rect.width,
+        height: rect.height,
+        needDepth: opts.needDepth !== undefined ? Boolean(opts.needDepth) : true,
+      });
+      acquireCount += 1;
 
-    handleEntries.set(fboHandle, entry);
-    handleEntries.set(entry, entry);
+      const groupId = nextGroupId++;
+      entry = {
+        groupId,
+        kind: opts.kind || 'opacity',
+        opacity,
+        blendMode: blendInfo.mode,
+        cssBlendMode: blendInfo.cssBlendMode,
+        requestedBlendMode: blendInfo.requested,
+        premultiplied,
+        interiorBlend: interiorBlendFactors(gl, premultiplied),
+        matrix: worldMatrix,
+        localMatrix,
+        bounds: opts.bounds !== undefined ? opts.bounds : null,
+        rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+        layerViewport,
+        coordOffX,
+        coordOffY,
+        parentOffX,
+        parentOffY,
+        fboHandle,
+        framebuffer: fboHandle.framebuffer,
+        texture: fboHandle.texture,
+        width: fboHandle.width,
+        height: fboHandle.height,
+        slotId: fboHandle.slotId,
+        parentFramebuffer,
+        parentViewport,
+        baseViewport,
+        parentGroupId: parentEntry ? parentEntry.groupId : null,
+        depth: stack.length + 1,
+        filter: opts.filter !== undefined ? opts.filter : null,
+        radii: opts.radii || [0, 0, 0, 0],
+        closed: false,
+        cleared: false,
+        savedState,
+        userData: opts.userData,
+      };
+      handleEntries.set(fboHandle, entry);
+      handleEntries.set(entry, entry);
 
-    const framebufferTarget = enumOf(gl, 'FRAMEBUFFER');
-    callIf(gl, 'bindFramebuffer', framebufferTarget, fboHandle.framebuffer);
-    callIf(gl, 'viewport', 0, 0, rect.width, rect.height);
+      callIf(gl, 'bindFramebuffer', enumOf(gl, 'DRAW_FRAMEBUFFER'), fboHandle.framebuffer);
+      callIf(gl, 'viewport', layerViewport[0], layerViewport[1], layerViewport[2], layerViewport[3]);
 
-    if (opts.clear !== false) {
-      if (typeof gl.disable === 'function') {
+      if (opts.clear !== false) {
         callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+        callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
+        const clearColor = opts.clearColor || [0, 0, 0, 0];
+        if (typeof gl.clearColor === 'function') {
+          gl.clearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
+        }
+        callIf(
+          gl,
+          'clear',
+          enumOf(gl, 'COLOR_BUFFER_BIT') | (fboHandle.depthStencil ? enumOf(gl, 'DEPTH_BUFFER_BIT') | enumOf(gl, 'STENCIL_BUFFER_BIT') : 0),
+        );
+        entry.cleared = true;
       }
-      const clearColor = opts.clearColor || [0, 0, 0, 0];
-      if (typeof gl.clearColor === 'function') {
-        gl.clearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
-      }
-      callIf(gl, 'clear', enumOf(gl, 'COLOR_BUFFER_BIT') | (fboHandle.depthStencil ? 0x0100 | 0x0400 : 0));
-      entry.cleared = true;
-    }
 
-    if (typeof gl.enable === 'function') {
       callIf(gl, 'enable', enumOf(gl, 'BLEND'));
-    }
-    if (typeof gl.blendFuncSeparate === 'function') {
-      const [sRGB, dRGB, sA, dA] = blendFactorsForMode(gl, 'premult-accumulate');
-      gl.blendFuncSeparate(sRGB, dRGB, sA, dA);
-    }
+      if (typeof gl.blendFuncSeparate === 'function') {
+        const factors = interiorBlendFactors(gl, premultiplied);
+        gl.blendFuncSeparate(factors[0], factors[1], factors[2], factors[3]);
+      }
+      if (typeof gl.blendEquationSeparate === 'function') {
+        gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
+      }
 
-    blendModesUsed.add(cssBlendMode);
-    stack.push(entry);
-    openedCount += 1;
-
-    if (renderer && typeof renderer.onBeginGroup === 'function') {
-      renderer.onBeginGroup(entry);
+      blendModesUsed.add(blendInfo.cssBlendMode);
+      stack.push(entry);
+      pushed = true;
+      if (renderer && typeof renderer.onBeginGroup === 'function') {
+        renderer.onBeginGroup(entry);
+      }
+      openedCount += 1;
+      return entry;
+    } catch (err) {
+      if (pushed && entry) {
+        const idx = stack.indexOf(entry);
+        if (idx !== -1) stack.splice(idx, 1);
+      }
+      if (entry) {
+        handleEntries.delete(entry);
+        handleEntries.delete(fboHandle);
+      }
+      if (fboHandle) {
+        try {
+          fboPool.release(fboHandle);
+          releaseCount += 1;
+        } catch {
+          // ignore release failure during rollback
+        }
+      }
+      restoreState(gl, savedState);
+      throw err;
     }
-    return entry;
   }
 
   function endGroup(handle) {
@@ -409,89 +705,77 @@ export function createLayerCompositor(options = {}) {
 
     stack.pop();
     top.closed = true;
+    const savedState = top.savedState;
 
-    const framebufferTarget = enumOf(gl, 'FRAMEBUFFER');
-    const parentFb = top.parentGroupId !== null && stack.length > 0
-      ? stack[stack.length - 1].fboHandle.framebuffer
-      : top.parentFramebuffer || null;
-    callIf(gl, 'bindFramebuffer', framebufferTarget, parentFb);
-    const vp = top.parentViewport;
-    callIf(gl, 'viewport', vp[0], vp[1], vp[2], vp[3]);
-
-    if (top.opacity > 0) {
-      if (typeof gl.enable === 'function' && top.blendMode !== 'none') {
-        callIf(gl, 'enable', enumOf(gl, 'BLEND'));
-      }
-      if (typeof gl.blendFuncSeparate === 'function') {
-        const [sRGB, dRGB, sA, dA] = blendFactorsForMode(gl, top.blendMode);
-        gl.blendFuncSeparate(sRGB, dRGB, sA, dA);
-      }
-      if (top.blendMode === 'none' && typeof gl.disable === 'function') {
-        callIf(gl, 'disable', enumOf(gl, 'BLEND'));
-      }
-      drawCompositeQuad(top, vp[2], vp[3]);
-    } else {
-      top.compositeParams = {
-        groupId: top.groupId,
-        texture: top.fboHandle.texture,
-        opacity: 0,
-        alpha: 0,
-        matrix: top.matrix.slice(),
-        blendMode: top.blendMode,
-        skipped: true,
-        targetFramebuffer: parentFb,
-        targetViewport: vp.slice(),
-      };
-      skippedDraws += 1;
-    }
-
+    let failure = null;
     try {
+      if (top.opacity > 0) {
+        drawCompositeQuad(top);
+      } else {
+        top.compositeParams = {
+          groupId: top.groupId,
+          texture: top.fboHandle.texture,
+          opacity: 0,
+          alpha: 0,
+          matrix: top.matrix.slice(),
+          blendMode: top.blendMode,
+          premultiplied: top.premultiplied,
+          skipped: true,
+          targetFramebuffer: top.parentFramebuffer,
+          targetViewport: top.parentViewport.slice(),
+        };
+        skippedDraws += 1;
+      }
       if (renderer && typeof renderer.onEndGroup === 'function') {
         renderer.onEndGroup(top);
       }
-    } finally {
+    } catch (err) {
+      failure = err;
+    }
+
+    let releaseError = null;
+    try {
       fboPool.release(top.fboHandle);
       releaseCount += 1;
-      closedCount += 1;
-      handleEntries.delete(top.fboHandle);
-      handleEntries.delete(top);
-
-      if (stack.length > 0) {
-        const parent = stack[stack.length - 1];
-        callIf(gl, 'bindFramebuffer', framebufferTarget, parent.fboHandle.framebuffer);
-        callIf(gl, 'viewport', 0, 0, parent.rect.width, parent.rect.height);
-      } else {
-        callIf(gl, 'bindFramebuffer', framebufferTarget, parentFb);
-        callIf(gl, 'viewport', vp[0], vp[1], vp[2], vp[3]);
-      }
-      if (typeof gl.enable === 'function') {
-        callIf(gl, 'enable', enumOf(gl, 'BLEND'));
-      }
-      if (typeof gl.blendFuncSeparate === 'function') {
-        const [sRGB, dRGB, sA, dA] = blendFactorsForMode(gl, stack.length > 0 ? 'premult-accumulate' : 'straight-alpha');
-        gl.blendFuncSeparate(sRGB, dRGB, sA, dA);
-      }
+    } catch (err) {
+      releaseError = err;
     }
+    handleEntries.delete(top.fboHandle);
+    handleEntries.delete(top);
+    closedCount += 1;
+    top.savedState = null;
+    restoreState(gl, savedState);
+
+    if (failure) throw failure;
+    if (releaseError) throw releaseError;
     return top.compositeParams;
   }
 
   function unwind(reason = 'unwind') {
     const results = [];
+    let finalState = null;
     while (stack.length > 0) {
       const top = stack[stack.length - 1];
       stack.pop();
       top.closed = true;
       top.unwindReason = reason;
+      handleEntries.delete(top.fboHandle);
+      handleEntries.delete(top);
+      closedCount += 1;
+      finalState = top.savedState;
+      top.savedState = null;
+      results.push(top.groupId);
       try {
         fboPool.release(top.fboHandle);
         releaseCount += 1;
-      } finally {
-        handleEntries.delete(top.fboHandle);
-        handleEntries.delete(top);
-        closedCount += 1;
+      } catch {
+        // keep unwinding remaining groups; restore state before returning
+        restoreState(gl, finalState);
+        finalState = null;
+        throw new Error(`unwind: failed to release group ${String(top.groupId)} FBO`);
       }
-      results.push(top.groupId);
     }
+    if (finalState) restoreState(gl, finalState);
     return results;
   }
 

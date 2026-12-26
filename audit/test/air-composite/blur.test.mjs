@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createMockGL, approxEqual, approxArray, srcModuleUrl } from './helpers.mjs';
+import { createMockGL, GL_CONSTANTS as GL, approxEqual, approxArray, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 
 const blurMod = await import(srcModuleUrl('blur.mjs'));
@@ -15,6 +15,46 @@ const {
 
 function sum(arr) {
   return arr.reduce((acc, v) => acc + v, 0);
+}
+
+function makeProgram(env) {
+  const gl = env.gl;
+  const program = gl.createProgram();
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  gl.shaderSource(vs, '#version 300 es\nvoid main(){}\n');
+  gl.compileShader(vs);
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  gl.shaderSource(fs, '#version 300 es\nprecision highp float;\nout vec4 o;\nvoid main(){o=vec4(1.0);}\n');
+  gl.compileShader(fs);
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+  return program;
+}
+
+function makeTarget(env, width, height) {
+  const tex = env.createTexture();
+  env.gl.bindTexture(env.gl.TEXTURE_2D, tex);
+  env.gl.texStorage2D(env.gl.TEXTURE_2D, 1, env.gl.RGBA8, width, height);
+  env.gl.bindTexture(env.gl.TEXTURE_2D, null);
+  const fb = env.createFramebuffer();
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, fb);
+  env.gl.framebufferTexture2D(env.gl.DRAW_FRAMEBUFFER, env.gl.COLOR_ATTACHMENT0, env.gl.TEXTURE_2D, tex, 0);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, null);
+  return { tex, fb };
+}
+
+function evalCompositeSample(draw, pageX, pageY) {
+  const uvRect = draw.uniforms.u_uvRect;
+  const win = draw.uniforms.u_window;
+  const rect = draw.uniforms.u_rect;
+  const wuv = [(pageX - win[0]) / win[2], 1 - (pageY - win[1]) / win[3]];
+  const clamped = [Math.min(1, Math.max(0, wuv[0])), Math.min(1, Math.max(0, wuv[1]))];
+  return {
+    local: [pageX - rect[0], pageY - rect[1]],
+    wuv,
+    uv: [uvRect[0] + clamped[0] * (uvRect[2] - uvRect[0]), uvRect[1] + clamped[1] * (uvRect[3] - uvRect[1])],
+  };
 }
 
 test('blur: buildSeparableKernel returns normalized symmetric weights summing to 1', () => {
@@ -76,7 +116,7 @@ test('blur: buildDualKawasePasses plans levels down then levels up with integer-
   assert.throws(() => buildDualKawasePasses(4, 1.5), RangeError);
 });
 
-test('blur: backdropFilterPassPlan computes local expanded window, kClamp and pass target sizes', () => {
+test('blur: backdropFilterPassPlan computes half-res chain matching runBackdropPass, kClamp window UV and GL-oriented source UV', () => {
   const plan = backdropFilterPassPlan({
     rect: { x: 100, y: 120, width: 200, height: 80 },
     radius: 12,
@@ -89,21 +129,49 @@ test('blur: backdropFilterPassPlan computes local expanded window, kClamp and pa
   assert.equal(plan.clampedRect[1], 120);
   assert.equal(plan.clampedRect[2], 200);
   assert.equal(plan.clampedRect[3], 80);
-  assert.ok(plan.windowRect[0] < 100 && plan.windowRect[1] < 120, 'window expands outside rect for blur kernel');
-  assert.ok(plan.windowRect[0] + plan.windowRect[2] > 300, 'window right edge expanded');
+  assert.deepEqual(plan.windowRect, [86, 106, 228, 108], 'window expands by reach=ceil(8*1.5)+2=14');
   assert.deepEqual(plan.radii, [12, 12, 12, 12]);
   approxEqual(plan.uvClamp[0], 100 / 800);
   approxEqual(plan.uvClamp[1], 120 / 600);
   approxEqual(plan.uvClamp[2], 300 / 800);
   approxEqual(plan.uvClamp[3], 200 / 600);
-  assert.equal(plan.passes.length, 4);
+  assert.equal(plan.halfWidth, 114);
+  assert.equal(plan.halfHeight, 54);
+
+  // sourceUvRect is GL-oriented (v=0 at the window bottom) so it can be fed to COPY_FRAGMENT directly.
+  approxArray(plan.sourceUvRect, [86 / 800, 1 - 214 / 600, 314 / 800, 1 - 106 / 600], 1e-12);
+  // windowUvClamp is the border-box kClamp expressed in canonical window UV (v up).
+  approxArray(plan.windowUvClamp, [14 / 228, 1 - 94 / 108, 214 / 228, 1 - 14 / 108], 1e-12);
+
+  assert.equal(plan.passes.length, 5, 'copy downsample + levels down + levels up');
+  assert.deepEqual(plan.passes.map((p) => p.kind), ['copy', 'down', 'down', 'up', 'up']);
+  assert.deepEqual(plan.passes.map((p) => [p.width, p.height]), [
+    [114, 54], [57, 27], [29, 14], [57, 27], [114, 54],
+  ]);
+  assert.equal(plan.downPasses.length, 2);
+  assert.equal(plan.upPasses.length, 2);
   for (const p of plan.passes) {
     assert.ok(Number.isInteger(p.width) && p.width >= 1);
     assert.ok(Number.isInteger(p.height) && p.height >= 1);
-    assert.deepEqual(p.targetSize, [p.width, p.height]);
   }
-  assert.equal(plan.downPasses.length, 2);
-  assert.equal(plan.upPasses.length, 2);
+
+  const gaussian = backdropFilterPassPlan({
+    rect: [100, 120, 200, 80],
+    blurPx: 8,
+    viewportWidth: 800,
+    viewportHeight: 600,
+    algorithm: 'gaussian',
+  });
+  assert.deepEqual(gaussian.passes.map((p) => p.kind), ['copy', 'gaussianH', 'gaussianV']);
+  assert.equal(gaussian.levels, 0);
+
+  const noBlur = backdropFilterPassPlan({
+    rect: [100, 120, 200, 80],
+    blurPx: 0,
+    viewportWidth: 800,
+    viewportHeight: 600,
+  });
+  assert.deepEqual(noBlur.passes, []);
 
   const offscreen = backdropFilterPassPlan({
     rect: [2000, 2000, 50, 50],
@@ -134,12 +202,7 @@ test('blur: backdropFilterPassPlan computes local expanded window, kClamp and pa
   assert.deepEqual(cornerRadii.radii, [10, 8, 6, 4], 'corner radii clamp to half of smaller border-box side');
 });
 
-function assertStateRestored(env, beforeFb, beforeViewport) {
-  assert.equal(env.state.framebuffers.draw, beforeFb, 'framebuffer binding restored');
-  assert.deepEqual(env.state.viewport, beforeViewport, 'viewport restored');
-}
-
-test('blur: shaderSources export GLSL ES 3.00 shaders for all required stages', () => {
+test('blur: shaderSources export GLSL ES 3.00 shaders; copy uses uvRect mixing and gaussian uses u_step, not u_step.yx', () => {
   const requiredKeys = [
     'quadVertex',
     'copyFragment',
@@ -165,53 +228,115 @@ test('blur: shaderSources export GLSL ES 3.00 shaders for all required stages', 
       assert.ok(src.includes('texture('), `${key} samples texture`);
     }
   }
+  // COPY_FRAGMENT maps window UV through u_uvRect with a linear mix, not a clamp.
+  assert.ok(shaderSources.copyFragment.includes('u_uvRect'));
+  assert.ok(!shaderSources.copyFragment.includes('clamp('), 'copy must not clamp the window rect mapping');
+  assert.ok(!shaderSources.gaussianHorizontalFragment.includes('u_step.yx'));
+  assert.ok(!shaderSources.gaussianVerticalFragment.includes('u_step.yx'), 'vertical gaussian must not transpose u_step');
+  assert.ok(shaderSources.gaussianVerticalFragment.includes('u_step * u_texelSize'));
+  assert.ok(shaderSources.gaussianHorizontalFragment.includes('u_step * u_texelSize'));
+  assert.ok(!shaderSources.gaussianVerticalFragment.includes('* 0.5'));
+  for (const key of ['gaussianHorizontalFragment', 'gaussianVerticalFragment', 'dualKawaseDownFragment', 'dualKawaseUpFragment']) {
+    assert.ok(shaderSources[key].includes('u_uvClamp'), `${key} clamps taps to kClamp`);
+    assert.ok(shaderSources[key].includes('u_uvRect'), `${key} maps window UV into the written texture region`);
+  }
   assert.ok(shaderSources.backdropCompositeFragment.includes('u_tintColor'));
   assert.ok(shaderSources.backdropCompositeFragment.includes('u_radius'));
-  assert.ok(shaderSources.backdropCompositeFragment.includes('u_uvRect') || shaderSources.backdropCompositeFragment.includes('u_uvClamp'));
+  assert.ok(shaderSources.backdropCompositeFragment.includes('u_uvRect'));
+  assert.ok(shaderSources.backdropCompositeFragment.includes('u_window'));
 });
 
-test('blur: runBackdropPass with sourceTexture executes downsample + dual-kawase + composite and restores state, releasing all FBOs', () => {
-  const env = createMockGL();
-  env.gl.bindFramebuffer(env.gl.FRAMEBUFFER, { id: 777 });
-  env.gl.viewport(5, 6, 800, 600);
-  const beforeFb = env.state.framebuffers.draw;
-  const beforeVp = env.state.viewport.slice();
-
+test('blur: runBackdropPass sourceTexture chain uses window uvRect, kClamp on every blur pass, correct composite UV and restores state', () => {
+  const env = createMockGL({ defaultViewportWidth: 800, defaultViewportHeight: 600 });
+  env.gl.viewport(0, 0, 800, 600);
+  const sourceTexture = env.createTexture();
+  env.gl.activeTexture(env.gl.TEXTURE0);
+  env.gl.bindTexture(env.gl.TEXTURE_2D, sourceTexture);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
-  const sourceTexture = { id: 'bg-tex' };
-  env.clearCalls();
 
   const res = runBackdropPass({
     gl: env.gl,
     fboPool: pool,
     sourceTexture,
-    region: [100, 100, 200, 100],
-    radius: 10,
-    blurPx: 12,
+    region: [100, 120, 200, 80],
+    radius: 12,
+    blurPx: 8,
+    levels: 2,
     tintColor: [1, 1, 1, 0.25],
   });
-
-  assert.ok(res.passCount >= 5, `expected multi-pass chain, got ${res.passCount}`);
-  assert.equal(res.drawCalls, res.passCount);
+  const plan = res.plan;
+  assert.equal(res.skipped, false);
+  assert.equal(res.passCount, 6, 'copy + 2 down + 2 up + composite');
+  assert.equal(res.drawCalls, 6);
   assert.equal(res.acquired, res.released, 'every acquired FBO handle released');
   assert.equal(pool.getStats().inUse, 0, 'pool has zero leaked in-use handles');
+  assert.deepEqual(res.passes.map((p) => p.kind), ['copy', 'down', 'down', 'up', 'up', 'composite']);
+  assert.deepEqual(res.passes.slice(0, 5).map((p) => [p.width, p.height]), plan.passes.map((p) => [p.width, p.height]), 'run chain matches plan.passes');
+  assert.deepEqual(env.errors, []);
 
-  const kinds = res.passes.map((p) => p.kind);
-  assert.equal(kinds[0], 'copy', 'starts with snapshot downsample copy');
-  assert.ok(kinds.includes('down'));
-  assert.ok(kinds.includes('up'));
-  assert.equal(kinds[kinds.length - 1], 'composite');
+  const draws = env.state.drawHistory;
+  assert.equal(draws.length, 6);
 
-  const fbCalls = env.callsTo('bindFramebuffer').map((c) => c.args[1]);
-  assert.equal(fbCalls[fbCalls.length - 1], beforeFb, 'last bindFramebuffer restores caller framebuffer');
-  assert.equal(env.callsTo('drawArrays').length, res.drawCalls);
-  assertStateRestored(env, beforeFb, beforeVp);
+  // COPY_FRAGMENT maps the window UV through u_uvRect = page-texture window rect (GL orientation).
+  approxArray(draws[0].uniforms.u_uvRect, plan.sourceUvRect, 1e-12, 'copy pass u_uvRect is the window rect, not a clamp interval');
+  assert.equal(draws[0].textures.u_texture, sourceTexture);
+  assert.ok(draws[0].uniforms.u_uvRect[0] > 0.1 && draws[0].uniforms.u_uvRect[2] < 0.4, 'copy rect spans only the window, linearly mapped');
+
+  // Every blur pass: samples the previous pass target, maps with its written uvRect, clamps taps to kClamp.
+  for (let i = 1; i < 5; i += 1) {
+    const srcDraw = draws[i - 1];
+    const dstDraw = draws[i];
+    const srcTex = srcDraw.framebuffer.attachments.get(GL.COLOR_ATTACHMENT0);
+    assert.equal(dstDraw.textures.u_texture, srcTex, `pass ${i} samples previous pass target`);
+    const logical = res.passes[i - 1];
+    approxArray(
+      dstDraw.uniforms.u_uvRect,
+      [0, 0, logical.width / srcTex.storage.width, logical.height / srcTex.storage.height],
+      1e-12,
+      `pass ${i} uvRect targets written region only`,
+    );
+    approxArray(dstDraw.uniforms.u_uvClamp, plan.windowUvClamp, 1e-12, `pass ${i} kClamp is border-box clamp, not window clamp`);
+  }
+
+  // Final composite: samples the last blur target at its written region, window-relative UV math.
+  const composite = draws[5];
+  const lastPass = res.passes[4];
+  const lastTex = draws[4].framebuffer.attachments.get(GL.COLOR_ATTACHMENT0);
+  assert.equal(composite.textures.u_texture, lastTex);
+  approxArray(composite.uniforms.u_uvRect, [0, 0, lastPass.width / lastTex.storage.width, lastPass.height / lastTex.storage.height], 1e-12);
+  assert.ok(composite.uniforms.u_uvRect[2] < 1 && composite.uniforms.u_uvRect[3] < 1, 'composite never samples unwritten bucket region');
+  approxArray(composite.uniforms.u_rect, [100, 120, 200, 80], 1e-12);
+  approxArray(composite.uniforms.u_window, [86, 106, 228, 108], 1e-12);
+  approxArray(composite.uniforms.u_quadRect, [0, 0, 800, 600], 1e-12);
+  approxArray(composite.uniforms.u_tintColor, [1, 1, 1, 0.25], 1e-12);
+  assert.equal(composite.uniforms.u_opacity, 1);
+  approxArray(composite.blendFunc, [GL.ONE, GL.ONE_MINUS_SRC_ALPHA, GL.ONE, GL.ONE_MINUS_SRC_ALPHA]);
+
+  // Element center must sample the window center, not the screen-space UV of the old bug.
+  const center = evalCompositeSample(composite, 200, 160);
+  approxArray(center.wuv, [0.5, 0.5], 1e-12);
+  approxArray(center.uv, [0.5 * (lastPass.width / lastTex.storage.width), 0.5 * (lastPass.height / lastTex.storage.height)], 1e-12);
+  const corner = evalCompositeSample(composite, 100, 120);
+  approxArray(corner.wuv, [14 / 228, 1 - 14 / 108], 1e-12);
+  assert.ok(corner.uv[0] >= 0 && corner.uv[0] <= composite.uniforms.u_uvRect[2]);
+  assert.ok(corner.uv[1] >= 0 && corner.uv[1] <= composite.uniforms.u_uvRect[3]);
+
+  assert.equal(env.state.framebuffers.draw, null);
+  assert.equal(env.state.framebuffers.read, null);
+  assert.deepEqual(env.state.viewport, [0, 0, 800, 600]);
+  assert.equal(env.state.texturesByUnit.get(env.gl.TEXTURE0), sourceTexture, 'caller unit0 binding restored, no released pool texture left bound');
+  assert.equal(env.state.currentProgram, null, 'caller program restored');
 });
 
-test('blur: runBackdropPass without sourceTexture copies screen window via copyTexSubImage2D and restores viewport', () => {
-  const env = createMockGL();
+test('blur: runBackdropPass framebuffer snapshot copies from caller DRAW framebuffer without feedback loop and restores separate READ/DRAW bindings', () => {
+  const env = createMockGL({ defaultViewportWidth: 640, defaultViewportHeight: 480 });
   env.gl.viewport(0, 0, 640, 480);
+  const host = makeTarget(env, 640, 480);
+  const readSentinel = env.createFramebuffer();
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.bindFramebuffer(env.gl.READ_FRAMEBUFFER, readSentinel);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+
   const res = runBackdropPass({
     gl: env.gl,
     fboPool: pool,
@@ -219,45 +344,122 @@ test('blur: runBackdropPass without sourceTexture copies screen window via copyT
     blurPx: 6,
     tintColor: [0.2, 0.4, 0.8, 0.5],
   });
-  assert.ok(env.callsTo('copyTexSubImage2D').length >= 1, 'window snapshot copied from default framebuffer');
-  assert.equal(res.passCount, res.drawCalls);
+  assert.deepEqual(env.errors, [], 'no copyTexSubImage2D feedback loop / GL errors');
+  assert.equal(res.skipped, false);
+  assert.equal(env.state.copyHistory.length, 1, 'window snapshot copied once');
+  const copy = env.state.copyHistory[0];
+  const plan = res.plan;
+  assert.equal(copy.readFramebuffer, host.fb, 'snapshot reads caller DRAW framebuffer, never the snapshot FBO');
+  assert.equal(copy.activeUnit, env.gl.TEXTURE0, 'snapshot texture is bound to TEXTURE0 before copy');
+  assert.equal(copy.srcX, 9);
+  assert.equal(copy.srcY, 480 - (19 + 112), 'source region flipped into GL bottom-up coords');
+  assert.equal(copy.width, 182);
+  assert.equal(copy.height, 112);
+  assert.ok(copy.texture.storage.width >= 182 && copy.texture.storage.height >= 112);
+
+  const firstDraw = env.state.drawHistory[0];
+  assert.equal(firstDraw.textures.u_texture, copy.texture, 'copy pass samples the snapshot texture');
+  approxArray(firstDraw.uniforms.u_uvRect, [0, 0, 182 / copy.texture.storage.width, 112 / copy.texture.storage.height], 1e-12);
+  approxArray(firstDraw.uniforms.u_uvRect, [0, 0, plan.width / copy.texture.storage.width, plan.height / copy.texture.storage.height], 1e-12);
+
+  assert.equal(env.state.framebuffers.draw, host.fb, 'caller DRAW framebuffer restored');
+  assert.equal(env.state.framebuffers.read, readSentinel, 'caller READ framebuffer restored separately');
+  assert.deepEqual(env.state.viewport, [0, 0, 640, 480]);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.equal(env.state.texturesByUnit.get(env.gl.TEXTURE0), null);
+});
+
+test('blur: runBackdropPass framebuffer snapshot falls back to blitFramebuffer with explicit READ source and DRAW snapshot target', () => {
+  const env = createMockGL({ defaultViewportWidth: 640, defaultViewportHeight: 480 });
+  env.gl.viewport(0, 0, 640, 480);
+  delete env.gl.copyTexSubImage2D;
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const res = runBackdropPass({
+    gl: env.gl,
+    fboPool: pool,
+    region: [20, 30, 160, 90],
+    blurPx: 6,
+  });
+  assert.deepEqual(env.errors, []);
+  assert.equal(env.state.blitHistory.length, 1);
+  const blit = env.state.blitHistory[0];
+  assert.equal(blit.readFramebuffer, null, 'default framebuffer is bound explicitly as READ source');
+  assert.ok(blit.drawFramebuffer, 'snapshot FBO bound as DRAW target');
+  const snapTex = blit.drawFramebuffer.attachments.get(GL.COLOR_ATTACHMENT0);
+  assert.equal(env.state.drawHistory[0].textures.u_texture, snapTex);
+  assert.equal(res.skipped, false);
   assert.equal(pool.getStats().inUse, 0);
   assert.deepEqual(env.state.viewport, [0, 0, 640, 480]);
   assert.equal(env.state.framebuffers.draw, null);
+  assert.equal(env.state.framebuffers.read, null);
 });
 
-test('blur: runBackdropPass supports separable gaussian algorithm and zero blur composite-only path', () => {
-  const env = createMockGL();
+test('blur: runBackdropPass separable gaussian uses u_step (1,0)/(0,1), kClamp and zero-blur composite path', () => {
+  const env = createMockGL({ defaultViewportWidth: 800, defaultViewportHeight: 600 });
+  env.gl.viewport(0, 0, 800, 600);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const source = env.createTexture();
   const gRes = runBackdropPass({
     gl: env.gl,
     fboPool: pool,
-    sourceTexture: { id: 1 },
+    sourceTexture: source,
     region: [50, 50, 100, 100],
     blurPx: 4,
     algorithm: 'gaussian',
   });
-  const gKinds = gRes.passes.map((p) => p.kind);
-  assert.ok(gKinds.includes('gaussianH'));
-  assert.ok(gKinds.includes('gaussianV'));
-  assert.equal(gRes.passes[gRes.passes.length - 1].kind, 'composite');
+  assert.deepEqual(env.errors, []);
+  assert.deepEqual(gRes.passes.map((p) => p.kind), ['copy', 'gaussianH', 'gaussianV', 'composite']);
+  const gDraws = env.state.drawHistory;
+  assert.deepEqual(gDraws[1].uniforms.u_step, [1, 0], 'horizontal gaussian steps along X');
+  assert.deepEqual(gDraws[2].uniforms.u_step, [0, 1], 'vertical gaussian steps along Y (not u_step.yx)');
+  approxArray(gDraws[1].uniforms.u_uvClamp, gRes.plan.windowUvClamp, 1e-12);
+  approxArray(gDraws[2].uniforms.u_uvClamp, gRes.plan.windowUvClamp, 1e-12);
+  assert.ok(gDraws[1].uniforms.u_radius >= 1);
+  approxEqual(sum(gDraws[1].uniforms.u_weights), 1, 1e-6);
+  approxEqual(sum(gDraws[2].uniforms.u_weights), 1, 1e-6);
   assert.equal(pool.getStats().inUse, 0);
 
   const zero = runBackdropPass({
     gl: env.gl,
     fboPool: pool,
-    sourceTexture: { id: 2 },
+    sourceTexture: source,
     region: [50, 50, 100, 100],
     blurPx: 0,
   });
-  assert.equal(zero.passes[zero.passes.length - 1].kind, 'composite');
-  assert.ok(!zero.passes.some((p) => p.kind === 'down' || p.kind === 'up'));
+  assert.deepEqual(env.errors, []);
+  assert.deepEqual(zero.passes.map((p) => p.kind), ['composite']);
+  const zeroDraw = env.state.drawHistory[env.state.drawHistory.length - 1];
+  approxArray(zeroDraw.uniforms.u_uvRect, zero.plan.sourceUvRect, 1e-12, 'zero-blur composite samples page window directly');
+  assert.equal(zeroDraw.textures.u_texture, source);
+  assert.equal(zero.plan.passes.length, 0);
   assert.equal(pool.getStats().inUse, 0);
+
+  const zeroSnap = createMockGL({ defaultViewportWidth: 640, defaultViewportHeight: 480 });
+  zeroSnap.gl.viewport(0, 0, 640, 480);
+  const snapRes = runBackdropPass({
+    gl: zeroSnap.gl,
+    fboPool: createFboPool({ gl: zeroSnap.gl, maxWidth: 1024, maxHeight: 1024 }),
+    region: [20, 30, 160, 90],
+    blurPx: 0,
+  });
+  assert.deepEqual(zeroSnap.errors, []);
+  assert.deepEqual(snapRes.passes.map((p) => p.kind), ['composite']);
+  const snapCopy = zeroSnap.state.copyHistory[0];
+  const snapDraw = zeroSnap.state.drawHistory[0];
+  assert.equal(snapCopy.width, 164, 'zero-blur window still expands by reach=2 around the rect');
+  assert.equal(snapCopy.height, 94);
+  assert.equal(snapDraw.textures.u_texture, snapCopy.texture);
+  approxArray(
+    snapDraw.uniforms.u_uvRect,
+    [0, 0, snapRes.plan.width / snapCopy.texture.storage.width, snapRes.plan.height / snapCopy.texture.storage.height],
+    1e-12,
+  );
+  assert.ok(snapDraw.uniforms.u_uvRect[2] < 1, 'composite never samples unwritten snapshot bucket region');
 
   const empty = runBackdropPass({
     gl: env.gl,
     fboPool: pool,
-    sourceTexture: { id: 3 },
+    sourceTexture: source,
     region: [-500, -500, 10, 10],
     blurPx: 4,
   });
@@ -266,13 +468,151 @@ test('blur: runBackdropPass supports separable gaussian algorithm and zero blur 
   assert.equal(pool.getStats().inUse, 0);
 });
 
+test('blur: runBackdropPass targetFramebuffer composites into the rect sub-viewport with local page coordinates', () => {
+  const env = createMockGL({ defaultViewportWidth: 800, defaultViewportHeight: 600 });
+  env.gl.viewport(0, 0, 800, 600);
+  const target = makeTarget(env, 800, 600);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const source = env.createTexture();
+
+  const res = runBackdropPass({
+    gl: env.gl,
+    fboPool: pool,
+    sourceTexture: source,
+    region: [100, 120, 200, 80],
+    radius: 8,
+    blurPx: 8,
+    targetFramebuffer: target.fb,
+    targetViewport: [0, 0, 800, 600],
+  });
+  assert.deepEqual(env.errors, []);
+  const composite = env.state.drawHistory[env.state.drawHistory.length - 1];
+  assert.equal(composite.framebuffer, target.fb);
+  assert.deepEqual(composite.viewport, [100, 400, 200, 80], 'composite clipped to target rect region, not stretched over whole target');
+  approxArray(composite.uniforms.u_quadRect, [100, 120, 200, 80], 1e-12);
+  approxArray(composite.uniforms.u_rect, [100, 120, 200, 80], 1e-12);
+  approxArray(composite.uniforms.u_window, [86, 106, 228, 108], 1e-12);
+  assert.notEqual(composite.textures.u_texture, target.tex);
+  const center = evalCompositeSample(composite, 200, 160);
+  approxArray(center.local, [100, 40], 1e-12);
+  approxArray(center.wuv, [0.5, 0.5], 1e-12);
+  assert.deepEqual(res.compositeViewport, [100, 400, 200, 80]);
+  assert.equal(env.state.framebuffers.draw, null);
+  assert.equal(env.state.framebuffers.read, null);
+  assert.deepEqual(env.state.viewport, [0, 0, 800, 600]);
+  assert.equal(pool.getStats().inUse, 0);
+
+  // Offset target viewport is honored as well.
+  const res2 = runBackdropPass({
+    gl: env.gl,
+    fboPool: pool,
+    sourceTexture: source,
+    region: [100, 120, 200, 80],
+    blurPx: 8,
+    targetFramebuffer: target.fb,
+    targetViewport: [40, 20, 800, 600],
+  });
+  const composite2 = env.state.drawHistory[env.state.drawHistory.length - 1];
+  assert.deepEqual(composite2.viewport, [140, 420, 200, 80]);
+  assert.deepEqual(res2.compositeViewport, [140, 420, 200, 80]);
+  assert.deepEqual(env.errors, []);
+});
+
+test('blur: runBackdropPass preserves all touched GL state (texture units, caps, blend, program, VAO, framebuffers)', () => {
+  const env = createMockGL({ defaultViewportWidth: 800, defaultViewportHeight: 600 });
+  const gl = env.gl;
+  const callerProgram = makeProgram(env);
+  const callerVao = gl.createVertexArray();
+  const callerTex0 = env.createTexture();
+  const callerTex5 = env.createTexture();
+  const callerDraw = makeTarget(env, 800, 600).fb;
+  const callerRead = makeTarget(env, 800, 600).fb;
+  gl.viewport(7, 8, 800, 600);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, callerDraw);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, callerRead);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, callerTex0);
+  gl.activeTexture(gl.TEXTURE5);
+  gl.bindTexture(gl.TEXTURE_2D, callerTex5);
+  gl.useProgram(callerProgram);
+  gl.bindVertexArray(callerVao);
+  gl.enable(gl.BLEND);
+  gl.enable(gl.SCISSOR_TEST);
+  gl.enable(gl.STENCIL_TEST);
+  gl.enable(gl.DEPTH_TEST);
+  gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.blendEquationSeparate(gl.FUNC_SUBTRACT, gl.FUNC_SUBTRACT);
+
+  const pool = createFboPool({ gl, maxWidth: 1024, maxHeight: 1024 });
+  const res = runBackdropPass({
+    gl,
+    fboPool: pool,
+    region: [40, 40, 120, 120],
+    blurPx: 8,
+  });
+  assert.deepEqual(env.errors, []);
+  assert.equal(res.skipped, false);
+  assert.equal(pool.getStats().inUse, 0);
+
+  assert.equal(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), callerDraw, 'DRAW framebuffer restored');
+  assert.equal(gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), callerRead, 'READ framebuffer restored');
+  assert.deepEqual(env.state.viewport, [7, 8, 800, 600]);
+  assert.equal(gl.getParameter(gl.ACTIVE_TEXTURE), gl.TEXTURE5, 'active texture unit restored');
+  assert.equal(env.state.texturesByUnit.get(gl.TEXTURE0), callerTex0, 'unit0 binding restored to caller texture, not a released pool texture');
+  assert.equal(env.state.texturesByUnit.get(gl.TEXTURE5), callerTex5, 'caller active unit binding preserved');
+  assert.equal(gl.isEnabled(gl.BLEND), true);
+  assert.equal(gl.isEnabled(gl.SCISSOR_TEST), true, 'SCISSOR_TEST restored');
+  assert.equal(gl.isEnabled(gl.STENCIL_TEST), true, 'STENCIL_TEST restored');
+  assert.equal(gl.isEnabled(gl.DEPTH_TEST), true, 'DEPTH_TEST restored');
+  assert.deepEqual(env.state.blendFunc, [gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA]);
+  assert.deepEqual(env.state.blendEquation, [gl.FUNC_SUBTRACT, gl.FUNC_SUBTRACT]);
+  assert.equal(gl.getParameter(gl.CURRENT_PROGRAM), callerProgram);
+  assert.equal(gl.getParameter(gl.VERTEX_ARRAY_BINDING), callerVao);
+});
+
+test('blur: runBackdropPass default internal pool grows for larger later viewports instead of failing with pool max error', () => {
+  const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+  env.gl.viewport(0, 0, 400, 300);
+  const first = runBackdropPass({
+    gl: env.gl,
+    region: [20, 20, 360, 260],
+    blurPx: 8,
+  });
+  assert.equal(first.skipped, false);
+  assert.equal(first.acquired, first.released);
+  assert.deepEqual(env.errors, []);
+
+  env.gl.viewport(0, 0, 1200, 900);
+  const second = runBackdropPass({
+    gl: env.gl,
+    region: [100, 100, 1000, 700],
+    blurPx: 8,
+  });
+  assert.equal(second.skipped, false);
+  assert.equal(second.acquired, second.released);
+  assert.deepEqual(env.errors, []);
+
+  env.gl.viewport(0, 0, 4200, 320);
+  const third = runBackdropPass({
+    gl: env.gl,
+    region: [100, 60, 1000, 200],
+    blurPx: 8,
+  });
+  assert.equal(third.skipped, false);
+  assert.deepEqual(env.errors, []);
+  assert.equal(env.state.framebuffers.draw, null);
+  assert.deepEqual(env.state.viewport, [0, 0, 4200, 320]);
+});
+
 test('blur: runBackdropPass restores GL state and returns FBOs to pool when drawArrays throws mid-chain', () => {
-  const env = createMockGL();
+  const env = createMockGL({ defaultViewportWidth: 640, defaultViewportHeight: 480 });
   env.gl.viewport(11, 12, 640, 480);
+  const callerTex = env.createTexture();
+  env.gl.bindTexture(env.gl.TEXTURE_2D, callerTex);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
   const origDraw = env.gl.drawArrays;
   let count = 0;
-  env.gl.drawArrays = function (...args) {
+  env.gl.drawArrays = function patched(...args) {
     count += 1;
     if (count === 3) throw new Error('gpu fault');
     return origDraw.apply(this, args);
@@ -280,13 +620,17 @@ test('blur: runBackdropPass restores GL state and returns FBOs to pool when draw
   assert.throws(() => runBackdropPass({
     gl: env.gl,
     fboPool: pool,
-    sourceTexture: { id: 9 },
+    sourceTexture: env.createTexture(),
     region: [40, 40, 120, 120],
     blurPx: 10,
   }), /gpu fault/);
+  env.gl.drawArrays = origDraw;
   assert.equal(pool.getStats().inUse, 0);
   assert.deepEqual(env.state.viewport, [11, 12, 640, 480]);
   assert.equal(env.state.framebuffers.draw, null);
+  assert.equal(env.state.texturesByUnit.get(env.gl.TEXTURE0), callerTex, 'unit0 restored after throw');
+  assert.equal(env.state.currentProgram, null);
+  assert.deepEqual(env.errors, []);
 });
 
 test('blur: separable kernel two-pass Gaussian approximates known Gaussian impulse response', () => {
@@ -310,4 +654,5 @@ test('blur: separable kernel two-pass Gaussian approximates known Gaussian impul
   approxEqual(h[32], 0.1326, 0.002, 'central peak close to discrete Gaussian(3)');
   approxEqual(sum(Array.from(h)), 1, 1e-12);
   approxArray([h[30], h[32], h[34]].map((v) => Math.round(v * 1e4)), [Math.round(h[34] * 1e4), Math.round(h[32] * 1e4), Math.round(h[30] * 1e4)], 0);
+  void pass;
 });

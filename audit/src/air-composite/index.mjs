@@ -24,6 +24,7 @@ export {
   createLayerCompositor,
   groupLayerShaderSources,
   normalizeLayerBlendMode,
+  classifyLayerBlendMode,
   normalizeMatrix2D,
   multiplyAffine2D,
   IDENTITY_MATRIX_2D,
