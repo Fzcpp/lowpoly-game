@@ -626,6 +626,92 @@ test('M444 subpackage mount fails closed when no logger/console is available', (
   assert.ok(!outcome.logLine.includes('frameMs='));
 });
 
+test('M444 r1 generated mount guard never throws on accessor traps and rejects inconsistent outcomes', () => {
+  const fixture = getRealSubpackageFixture();
+  const capture = createConsoleCapture();
+  const { factory } = loadSubpackageModule(fixture.subpackageSrc, () => fixture.engineExports, capture.console);
+  const sub = factory();
+
+  // 1. Throwing option getter: runTimedMount must fail closed, not propagate.
+  const badOptions = {};
+  Object.defineProperty(badOptions, 'gen', {
+    enumerable: true,
+    get() { throw new Error('opt getter'); },
+  });
+  let outcome;
+  assert.doesNotThrow(() => {
+    outcome = sub.mount(() => 'never', badOptions);
+  }, 'throwing option getter must not propagate raw out of mount');
+  assertNoMisleadingOk(capture.events, outcome, 'r1 throwing option getter');
+  assert.equal(outcome.error.code, 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS');
+  assert.equal(outcome.error.field, 'gen');
+  assert.ok(outcome.error.message.includes('opt getter'));
+  let errorEvents = capture.events.filter((e) => e.level === 'error');
+  assert.equal(errorEvents.length, 1);
+  assert.match(errorEvents[0].text, /^\[audit-wx-engine\] mount failed game=audit-smoke code=WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS stage=null message="/);
+  assert.equal(capture.events.filter((e) => e.level === 'log').length, 0);
+
+  // Throwing getter on factory/createGame base (log) also must fail closed.
+  const badLogOptions = {};
+  Object.defineProperty(badLogOptions, 'log', {
+    enumerable: true,
+    get() { throw new Error('log getter'); },
+  });
+  const beforeLog = capture.events.length;
+  let logOutcome;
+  assert.doesNotThrow(() => {
+    logOutcome = sub.createGame(badLogOptions).mount(() => 'never');
+  }, 'throwing base log getter must not propagate raw out of mount');
+  const logEvents = capture.events.slice(beforeLog);
+  assertNoMisleadingOk(logEvents, logOutcome, 'r1 throwing base log getter');
+  assert.equal(logOutcome.error.code, 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS');
+  assert.equal(logOutcome.error.field, 'log');
+  assert.ok(logOutcome.error.message.includes('log getter'));
+  assert.equal(logEvents.filter((e) => e.level === 'log').length, 0);
+
+  // 2. Throwing `then` getter on the outcome: covered by the outer catch-all.
+  const thenCapture = createConsoleCapture();
+  const throwingThen = loadSubpackageModule(fixture.subpackageSrc, () => ({
+    withMountTiming() {
+      return {
+        get then() { throw new Error('then boom'); },
+      };
+    },
+  }), thenCapture.console).factory();
+  let thenOutcome;
+  assert.doesNotThrow(() => {
+    thenOutcome = throwingThen.mount(() => 'never');
+  }, 'throwing outcome then getter must not propagate raw out of mount');
+  assertNoMisleadingOk(thenCapture.events, thenOutcome, 'r1 throwing outcome then getter');
+  assert.equal(thenOutcome.error.code, 'WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT');
+  assert.ok(thenOutcome.error.message.includes('then boom'));
+  assert.equal(thenCapture.events.filter((e) => e.level === 'error').length, 1);
+  assert.equal(thenCapture.events.filter((e) => e.level === 'log').length, 0);
+
+  // 3. Failed outcome carrying a success-shaped logLine must not pass through:
+  //    the wrapper replaces it with its own mount failed line and emits nothing misleading.
+  const failedCapture = createConsoleCapture();
+  const forge = loadSubpackageModule(fixture.subpackageSrc, () => ({
+    withMountTiming() {
+      return {
+        ok: false,
+        status: 'failed',
+        error: { code: 'X' },
+        logLine: '[audit-wx-engine] mount game=audit-smoke syncMs=1 frameMs=null',
+      };
+    },
+  }), failedCapture.console).factory();
+  const forgedOutcome = forge.mount(() => 'never');
+  assertNoMisleadingOk(failedCapture.events, forgedOutcome, 'r1 failed outcome with success-shaped logLine');
+  assert.equal(forgedOutcome.error.code, 'WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT');
+  const forgedErrorLogs = failedCapture.events.filter((e) => e.level === 'error');
+  assert.equal(forgedErrorLogs.length, 1);
+  assert.match(forgedErrorLogs[0].text, /^\[audit-wx-engine\] mount failed game=audit-smoke code=WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT stage=null message="/);
+  assert.equal(forgedOutcome.logLine, forgedErrorLogs[0].text);
+  assert.ok(!forgedOutcome.logLine.startsWith('[audit-wx-engine] mount game='));
+  assert.equal(failedCapture.events.filter((e) => e.level === 'log').length, 0);
+});
+
 test('M444 launcher stays M437 boot prewarm wired and without engine bundle behavior is unchanged', () => {
   const fixture = getRealSubpackageFixture();
   assert.ok(fixture.launcherSrc.includes('bootWxAuditEngine'), 'M437 launcher boot wiring must remain');

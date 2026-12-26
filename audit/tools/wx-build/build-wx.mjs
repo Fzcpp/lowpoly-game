@@ -714,7 +714,9 @@ function subpackageGameJs(gameId, hasEngineBundle) {
 // synchronous mount callback with the subpackage gameId and emits the
 // [audit-wx-engine] mount game=<id> ... syncMs/stage log line to console.
 // frameMs stays null (no renderer wired); missing/abnormal timing APIs fail closed
-// with ok:false and a "mount failed" line, never a misleading ok line.
+// with ok:false and a "mount failed" line, never a misleading ok line. Throwing
+// accessors on the caller's options or on the timing outcome also fail closed:
+// the guard never throws a raw exception out of mount.
 module.exports = function startAuditWxSubpackage(factoryOptions) {
   var engine = require('../../shared/audit-engine.js');
   var GAME_ID = ${JSON.stringify(gameId)};
@@ -777,9 +779,20 @@ module.exports = function startAuditWxSubpackage(factoryOptions) {
     }
     return false;
   }
+  function safeReadLog(value) {
+    try {
+      if (!isPlainOptions(value)) return undefined;
+      var logValue = value.log;
+      return typeof logValue === 'function' ? logValue : undefined;
+    } catch (error) {
+      return undefined;
+    }
+  }
   function pickFailureLogger(baseOptions, overrides) {
-    if (isPlainOptions(overrides) && typeof overrides.log === 'function') return overrides.log;
-    if (isPlainOptions(baseOptions) && typeof baseOptions.log === 'function') return baseOptions.log;
+    var picked = safeReadLog(overrides);
+    if (picked !== undefined) return picked;
+    picked = safeReadLog(baseOptions);
+    if (picked !== undefined) return picked;
     return undefined;
   }
   function failureOutcome(code, message, field, logOption) {
@@ -819,7 +832,16 @@ module.exports = function startAuditWxSubpackage(factoryOptions) {
           field: labels[i]
         };
       }
-      var keys = Object.keys(source);
+      var keys;
+      try {
+        keys = Object.keys(source);
+      } catch (error) {
+        return {
+          errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
+          errorMessage: 'failed to read timing ' + labels[i] + ' keys: ' + errorMessage(error),
+          field: labels[i]
+        };
+      }
       for (var k = 0; k < keys.length; k += 1) {
         var key = keys[k];
         if (ALLOWED_OPTION_KEYS.indexOf(key) < 0) {
@@ -829,7 +851,15 @@ module.exports = function startAuditWxSubpackage(factoryOptions) {
             field: key
           };
         }
-        merged[key] = source[key];
+        try {
+          merged[key] = source[key];
+        } catch (error) {
+          return {
+            errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
+            errorMessage: 'failed to read timing option "' + key + '": ' + errorMessage(error),
+            field: key
+          };
+        }
       }
     }
     return { errorCode: null, errorMessage: null, field: null, options: merged };
@@ -845,55 +875,76 @@ module.exports = function startAuditWxSubpackage(factoryOptions) {
     }
   }
   function runTimedMount(baseOptions, mountFn, overrides) {
-    var mergedResult = mergeTimingOptions(baseOptions, overrides);
-    if (mergedResult.errorCode !== null) {
-      return failureOutcome(mergedResult.errorCode, mergedResult.errorMessage, mergedResult.field, pickFailureLogger(baseOptions, overrides));
-    }
-    var merged = mergedResult.options;
-    var logOption = merged.log;
-    var resolution = resolveTimingFunction(engine);
-    if (resolution.error !== null) {
-      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_UNAVAILABLE', 'reading engine.withMountTiming threw: ' + resolution.error, 'engine', logOption);
-    }
-    if (resolution.fn === null) {
-      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_UNAVAILABLE', 'engine bundle does not export a callable withMountTiming (M431); timed mount entry fails closed', 'engine', logOption);
-    }
-    var timingOptions = { gameId: GAME_ID, mount: mountFn };
-    if (Object.prototype.hasOwnProperty.call(merged, 'gen')) timingOptions.gen = merged.gen;
-    if (Object.prototype.hasOwnProperty.call(merged, 'clock')) timingOptions.clock = merged.clock;
-    if (Object.prototype.hasOwnProperty.call(merged, 'compileTrace')) timingOptions.compileTrace = merged.compileTrace;
-    timingOptions.log = typeof logOption === 'function' ? logOption : (logOption === undefined ? defaultMountLog : logOption);
-    var outcome;
+    var fallbackLog;
     try {
-      outcome = resolution.fn.call(engine, timingOptions);
+      fallbackLog = pickFailureLogger(baseOptions, overrides);
     } catch (error) {
-      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_FAILED', 'withMountTiming threw: ' + errorMessage(error), 'mount', logOption);
+      fallbackLog = undefined;
     }
-    if (outcome !== null && (typeof outcome === 'object' || typeof outcome === 'function') && typeof outcome.then === 'function') {
+    try {
+      var mergedResult = mergeTimingOptions(baseOptions, overrides);
+      if (mergedResult.errorCode !== null) {
+        return failureOutcome(mergedResult.errorCode, mergedResult.errorMessage, mergedResult.field, fallbackLog);
+      }
+      var merged = mergedResult.options;
+      var logOption = merged.log;
+      var resolution = resolveTimingFunction(engine);
+      if (resolution.error !== null) {
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_UNAVAILABLE', 'reading engine.withMountTiming threw: ' + resolution.error, 'engine', logOption);
+      }
+      if (resolution.fn === null) {
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_UNAVAILABLE', 'engine bundle does not export a callable withMountTiming (M431); timed mount entry fails closed', 'engine', logOption);
+      }
+      var timingOptions = { gameId: GAME_ID, mount: mountFn };
+      if (Object.prototype.hasOwnProperty.call(merged, 'gen')) timingOptions.gen = merged.gen;
+      if (Object.prototype.hasOwnProperty.call(merged, 'clock')) timingOptions.clock = merged.clock;
+      if (Object.prototype.hasOwnProperty.call(merged, 'compileTrace')) timingOptions.compileTrace = merged.compileTrace;
+      timingOptions.log = typeof logOption === 'function' ? logOption : (logOption === undefined ? defaultMountLog : logOption);
+      var outcome;
       try {
-        outcome.then(function () {}, function () {});
-      } catch (error) { /* ignore */ }
-      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a thenable; wx mount timing is synchronous', 'mount', logOption);
-    }
-    if (outcome === null || typeof outcome !== 'object') {
-      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a non-object outcome', 'mount', logOption);
-    }
-    if (outcome.ok === true) {
-      var record = outcome.record;
-      if (record === null || typeof record !== 'object' || Array.isArray(record) || typeof outcome.logLine !== 'string') {
-        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a success outcome without a record/logLine', 'mount', logOption);
+        outcome = resolution.fn.call(engine, timingOptions);
+      } catch (error) {
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_FAILED', 'withMountTiming threw: ' + errorMessage(error), 'mount', logOption);
       }
-      if (record.ok !== true || record.status !== 'ok' || record.gameId !== GAME_ID || record.frameMs !== null
-        || typeof record.syncMs !== 'number' || !isFinite(record.syncMs) || record.syncMs < 0
-        || outcome.logLine.indexOf(MOUNT_LOG_SUCCESS_PREFIX + GAME_ID + ' ') !== 0) {
-        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned an inconsistent success outcome', 'mount', logOption);
+      if (outcome !== null && (typeof outcome === 'object' || typeof outcome === 'function')) {
+        var thenValue = outcome.then;
+        if (typeof thenValue === 'function') {
+          try {
+            thenValue.call(outcome, function () {}, function () {});
+          } catch (error) { /* ignore */ }
+          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a thenable; wx mount timing is synchronous', 'mount', logOption);
+        }
       }
-      return outcome;
+      if (outcome === null || typeof outcome !== 'object') {
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a non-object outcome', 'mount', logOption);
+      }
+      var outcomeOk = outcome.ok;
+      var outcomeStatus = outcome.status;
+      var outcomeLogLine = outcome.logLine;
+      if (outcomeOk === true) {
+        var record = outcome.record;
+        if (record === null || typeof record !== 'object' || Array.isArray(record) || typeof outcomeLogLine !== 'string') {
+          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a success outcome without a record/logLine', 'mount', logOption);
+        }
+        if (outcomeStatus !== 'ok' || record.ok !== true || record.status !== 'ok' || record.gameId !== GAME_ID || record.frameMs !== null
+          || typeof record.syncMs !== 'number' || !isFinite(record.syncMs) || record.syncMs < 0
+          || outcomeLogLine.indexOf(MOUNT_LOG_SUCCESS_PREFIX + GAME_ID + ' ') !== 0) {
+          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned an inconsistent success outcome', 'mount', logOption);
+        }
+        return outcome;
+      }
+      if (outcomeOk === false && outcomeStatus === 'failed') {
+        var outcomeError = outcome.error;
+        if (outcomeError && typeof outcomeError === 'object' && !Array.isArray(outcomeError)
+          && typeof outcomeError.code === 'string'
+          && typeof outcomeLogLine === 'string' && outcomeLogLine.indexOf(MOUNT_LOG_SUCCESS_PREFIX) !== 0) {
+          return outcome;
+        }
+      }
+      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned an unrecognized outcome', 'mount', logOption);
+    } catch (error) {
+      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'reading timing options or outcome threw: ' + errorMessage(error), 'mount', fallbackLog);
     }
-    if (outcome.ok === false && outcome.status === 'failed' && outcome.error && typeof outcome.error === 'object' && !Array.isArray(outcome.error) && typeof outcome.logLine === 'string') {
-      return outcome;
-    }
-    return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned an unrecognized outcome', 'mount', logOption);
   }
   return {
     gameId: GAME_ID,
