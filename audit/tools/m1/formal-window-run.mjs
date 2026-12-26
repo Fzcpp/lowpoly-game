@@ -872,7 +872,11 @@ function bootWarmupFailure(code, stage, message, extra = {}) {
  * Engine-level zero-template kernel compile warmup (docs/06 §2.4.3 / ADR-025).
  * Creates a kernel session and runs ONE empty-descriptor mountTree(
  * '__boot_prewarm__', { viewport }) -> status 0 / boxCount 0 / needsFull false /
- * internedStyleCount 1 -> dispose true -> disposeAll; measures kernelEmptyStepMs.
+ * internedStyleCount 1 -> dispose true -> disposeAll; measures kernelEmptyStepMs
+ * (session creation + empty mount + teardown only: on the layoutBytes path the
+ * wasm compile/instantiate happens BEFORE the timing start, mirroring M430
+ * kernelEmptyStepMs = afterKernel - afterFont, and is reported separately as
+ * wasmInstantiateMs; it never enters the kernel bucket).
  * Never touches template/IR/measured data: descriptor is constructed internally
  * with viewport only (any template option/descriptor key is rejected before a
  * session is created), and any template-touch counter increase fails closed.
@@ -955,12 +959,13 @@ export async function runM1KernelCompileWarmup(options = {}) {
     return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', '需要 layoutExports / layoutInstance / layoutBytes（真实内核 session）或注入 createKernelSession');
   }
 
-  const startReading = readWarmupClockValue(clock);
-  if (!startReading.ok) {
-    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.CLOCK_INVALID, 'clock', startReading.message, { clock: clock.source });
-  }
-  const startMs = startReading.value;
-
+  // kernelEmptyStepMs 计时起点必须在 layout wasm compile/instantiate 之后读取
+  // （与 M430 wx-engine-boot 对齐：kernelEmptyStepMs = afterKernel - afterFont，
+  // instantiate 时长单列 wasmInstantiateMs，绝不混入 kernel 桶；否则 provider
+  // 同时上报 wasmLayoutMs 时 instantiate 费用会被双算）。layoutBytes 路径先
+  // 记录 instantiate 前的钟读、单列该分项；最终 startMs 在 instantiate 后才读。
+  let instantiateMs = null;
+  let instantiateEndMs = null;
   let layoutExports;
   if (sources[0] === 'layoutBytes') {
     const bytes = ownOn(options, 'layoutBytes').value;
@@ -969,6 +974,10 @@ export async function runM1KernelCompileWarmup(options = {}) {
       || ArrayBuffer.isView(bytes);
     if (!isByteSource) {
       return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', `layoutBytes 必须为 ArrayBuffer 或 ArrayBufferView（收到 ${describe(bytes)}）`, { path: 'layoutBytes', clock: clock.source });
+    }
+    const instantiateStartReading = readWarmupClockValue(clock);
+    if (!instantiateStartReading.ok) {
+      return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.CLOCK_INVALID, 'clock', instantiateStartReading.message, { clock: clock.source });
     }
     try {
       const instantiated = await WebAssembly.instantiate(bytes, imports);
@@ -979,6 +988,18 @@ export async function runM1KernelCompileWarmup(options = {}) {
         clock: clock.source,
       });
     }
+    const instantiateEndReading = readWarmupClockValue(clock);
+    if (!instantiateEndReading.ok) {
+      return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.CLOCK_INVALID, 'clock', instantiateEndReading.message, { clock: clock.source });
+    }
+    const instantiateElapsed = instantiateEndReading.value - instantiateStartReading.value;
+    if (typeof instantiateElapsed !== 'number' || !Number.isFinite(instantiateElapsed) || instantiateElapsed < 0) {
+      return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.CLOCK_INVALID, 'clock', `wasmInstantiateMs 必须为有限非负数值（clock 非单调；收到 ${describe(instantiateElapsed)}）`, { clock: clock.source });
+    }
+    instantiateMs = roundBootMs(instantiateElapsed);
+    // instantiate-end 读数即 kernelEmptyStepMs 计时起点（与 M430 afterFont
+    // 同位）：startReading 之后直接复用，不再多读一次钟。
+    instantiateEndMs = instantiateEndReading.value;
   } else if (sources[0] === 'layoutInstance') {
     const rawInstance = ownOn(options, 'layoutInstance').value;
     const inst = rawInstance && rawInstance.instance ? rawInstance.instance : rawInstance;
@@ -988,6 +1009,17 @@ export async function runM1KernelCompileWarmup(options = {}) {
     }
   } else if (sources[0] === 'layoutExports') {
     layoutExports = ownOn(options, 'layoutExports').value;
+  }
+
+  let startMs;
+  if (instantiateEndMs !== null) {
+    startMs = instantiateEndMs;
+  } else {
+    const startReading = readWarmupClockValue(clock);
+    if (!startReading.ok) {
+      return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.CLOCK_INVALID, 'clock', startReading.message, { clock: clock.source });
+    }
+    startMs = startReading.value;
   }
 
   let session = null;
@@ -1176,6 +1208,7 @@ export async function runM1KernelCompileWarmup(options = {}) {
     sessionFreeCount: 1,
     kernelEmptyStepMs,
     timingMs: kernelEmptyStepMs,
+    wasmInstantiateMs: instantiateMs,
     clock: clock.source,
     templateTouches: 0,
     templateTouchCounters: { before: countersBefore, after: countersAfter },

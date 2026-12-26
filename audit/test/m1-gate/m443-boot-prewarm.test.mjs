@@ -419,7 +419,10 @@ test('m443 kernel warmup hook: real kernel session (committed layout wasm) empty
   assert.ok(fs.existsSync(LAYOUT_WASM_PATH), 'committed audit_layout_kernel.wasm must exist');
   const bytes = fs.readFileSync(LAYOUT_WASM_PATH);
 
-  const ticks = [1000, 1003.75];
+  // layoutBytes path 读三次钟：instantiate 前、instantiate 后(=kernelEmptyStepMs
+  // 计时起点)、teardown 后。instantiate 区间 [1000,1010] 单列 wasmInstantiateMs，
+  // 不得进入 kernelEmptyStepMs 桶（P2-1）。
+  const ticks = [1000, 1010, 1013.75];
   const clockCalls = [];
   const res = await runM1KernelCompileWarmup({
     layoutBytes: new Uint8Array(bytes),
@@ -447,6 +450,7 @@ test('m443 kernel warmup hook: real kernel session (committed layout wasm) empty
   assert.equal(res.sessionFreeCount, 1);
   assert.equal(res.kernelEmptyStepMs, 3.75);
   assert.equal(res.timingMs, 3.75);
+  assert.equal(res.wasmInstantiateMs, 10, 'layout wasm instantiate duration must be reported separately, never folded into the kernel bucket');
   assert.equal(res.clock, 'injected');
   assert.equal(res.templateTouches, 0);
   assert.deepEqual(res.templateTouchCounters, { before: {}, after: {} });
@@ -463,7 +467,7 @@ test('m443 kernel warmup hook: real kernel session (committed layout wasm) empty
   assert.equal(res.boundary.countedInColdMountSyncMs, false);
   assert.equal(res.boundary.completedBeforeFirstMount, true);
   assert.deepEqual(res.errors, []);
-  assert.deepEqual(clockCalls, [1000, 1003.75]);
+  assert.deepEqual(clockCalls, [1000, 1010, 1013.75]);
 
   // layoutExports path + default clock: real session, finite non-negative timing
   const instantiated = await WebAssembly.instantiate(bytes, {});
@@ -474,6 +478,65 @@ test('m443 kernel warmup hook: real kernel session (committed layout wasm) empty
   assert.equal(withExports.boxCount, 0);
   assert.ok(['performance', 'date'].includes(withExports.clock));
   assert.ok(typeof withExports.kernelEmptyStepMs === 'number' && Number.isFinite(withExports.kernelEmptyStepMs) && withExports.kernelEmptyStepMs >= 0);
+});
+
+test('m443 P2-1 kernelEmptyStepMs excludes layout wasm instantiate time on the layoutBytes path (advancing clock across instantiate)', async () => {
+  assert.ok(fs.existsSync(LAYOUT_WASM_PATH), 'committed audit_layout_kernel.wasm must exist');
+  const bytes = fs.readFileSync(LAYOUT_WASM_PATH);
+  const origInstantiate = WebAssembly.instantiate;
+  let clockNow = 1000;
+  const clockReads = [];
+  const instantiateCalls = [];
+  // Advancing clock across instantiate: the wrapped instantiate consumes
+  // 100ms of clock time, which must land ONLY in wasmInstantiateMs and never
+  // in kernelEmptyStepMs (docs/06 §2.4.3 buckets must not be mixed; M430
+  // kernelEmptyStepMs = afterKernel - afterFont).
+  WebAssembly.instantiate = async (source, importsArg) => {
+    instantiateCalls.push({ sourceBytes: source.byteLength, imports: importsArg });
+    clockNow += 100;
+    return origInstantiate(source, importsArg);
+  };
+  try {
+    const res = await runM1KernelCompileWarmup({
+      layoutBytes: new Uint8Array(bytes),
+      clock: () => {
+        clockReads.push(clockNow);
+        return clockNow;
+      },
+    });
+    assert.equal(res.ok, true, JSON.stringify(res.error || res.errors));
+    assert.equal(instantiateCalls.length, 1, 'exactly one layout wasm instantiate must happen');
+    assert.equal(instantiateCalls[0].sourceBytes, bytes.byteLength);
+    assert.equal(res.wasmInstantiateMs, 100, 'instantiate duration must be reported separately');
+    assert.equal(res.kernelEmptyStepMs, 0, 'instantiate time must not enter the kernel bucket');
+    assert.equal(res.timingMs, 0);
+    assert.ok(res.kernelEmptyStepMs < res.wasmInstantiateMs, 'instantiate time must not leak into the kernel bucket');
+    // Three reads: instantiate start, instantiate end (= kernel start,
+    // mirroring M430 afterFont), end. The 100ms advance happens between
+    // reads 1 and 2 and must land only in wasmInstantiateMs.
+    assert.deepEqual(clockReads, [1000, 1100, 1100]);
+    assert.equal(res.fullCount, 1);
+    assert.equal(res.boxCount, 0);
+    assert.equal(res.treeKey, '__boot_prewarm__');
+  } finally {
+    WebAssembly.instantiate = origInstantiate;
+  }
+
+  // layoutExports path: no instantiate happens at all, so wasmInstantiateMs
+  // stays null (never fabricated) and the clock is read exactly twice.
+  const instantiated = await origInstantiate(bytes, {});
+  let exportsClockReads = 0;
+  const withExports = await runM1KernelCompileWarmup({
+    layoutExports: instantiated.instance.exports,
+    clock: () => {
+      exportsClockReads += 1;
+      return 2000;
+    },
+  });
+  assert.equal(withExports.ok, true, JSON.stringify(withExports.error || withExports.errors));
+  assert.equal(withExports.wasmInstantiateMs, null);
+  assert.equal(withExports.kernelEmptyStepMs, 0);
+  assert.equal(exportsClockReads, 2, 'exports path reads the clock exactly twice (kernel start + end)');
 });
 
 test('m443 kernel warmup hook negatives: template options/descriptors rejected, template-touch counters & empty-step invariants fail closed', async () => {
@@ -572,12 +635,24 @@ test('m443 kernel warmup hook negatives: template options/descriptors rejected, 
   assert.equal(throwingClock.ok, false);
   assert.equal(throwingClock.error.code, M1_BOOT_PREWARM_ERROR_CODES.CLOCK_INVALID);
 
+  // layoutBytes path: non-monotonic clock across the instantiate interval fails closed
+  // instead of reporting a negative wasmInstantiateMs.
+  const instantiateBackwardsTicks = [500, 499];
+  const instantiateBackwards = await runM1KernelCompileWarmup({
+    layoutBytes: new Uint8Array(fs.readFileSync(LAYOUT_WASM_PATH)),
+    clock: () => instantiateBackwardsTicks.shift(),
+  });
+  assert.equal(instantiateBackwards.ok, false);
+  assert.equal(instantiateBackwards.error.code, M1_BOOT_PREWARM_ERROR_CODES.CLOCK_INVALID);
+  assert.equal(instantiateBackwards.kernelEmptyStepMs, null);
+
   // good fake session (no wasm source): descriptor passed is exactly { viewport }
   const fake = makeFakeKernelSession();
   const ticks = [10, 12.5];
   const okFake = await runM1KernelCompileWarmup({ createKernelSession: () => fake.session, clock: () => ticks.shift() });
   assert.equal(okFake.ok, true, JSON.stringify(okFake.error || okFake.errors));
   assert.equal(okFake.kernelEmptyStepMs, 2.5);
+  assert.equal(okFake.wasmInstantiateMs, null, 'no bytes were instantiated on the custom-factory path; wasmInstantiateMs must be null, never fabricated');
   assert.equal(fake.state.mountCalls.length, 1);
   assert.equal(fake.state.mountCalls[0].treeKey, '__boot_prewarm__');
   assert.deepEqual(cloneJson(fake.state.mountCalls[0].descriptor), { viewport: { width: 390, height: 844, dpr: 2 } });
