@@ -666,10 +666,16 @@ export function shorthandLonghands(prop) {
     return out;
   }
   if (p === 'flex') return ['flex-grow', 'flex-shrink', 'flex-basis'];
-  if (p === 'gap') return ['row-gap', 'column-gap'];
+  if (p === 'gap' || p === 'grid-gap') return ['row-gap', 'column-gap'];
   if (p === 'overflow') return ['overflow-x', 'overflow-y'];
   if (p === 'font') return ['font-style', 'font-weight', 'font-size', 'line-height', 'font-family'];
   if (p === 'background') return ['background-color', 'background-image'];
+  if (p === 'place-items') return ['align-items', 'justify-items'];
+  if (p === 'place-self') return ['align-self', 'justify-self'];
+  if (p === 'grid-column') return ['grid-column-start', 'grid-column-end'];
+  if (p === 'grid-row') return ['grid-row-start', 'grid-row-end'];
+  if (p === 'grid-area') return ['grid-row-start', 'grid-column-start', 'grid-row-end', 'grid-column-end'];
+  if (p === 'grid-template') return ['grid-template-rows', 'grid-template-columns'];
   return [p];
 }
 
@@ -860,11 +866,7 @@ export function expandShorthand(prop, value) {
   if (/var\(/i.test(v)) return null;
   if (TRBL_SHORTHANDS[p]) return expandTrbl(p, v);
   if (p === 'flex') return expandFlex(v);
-  if (p === 'gap') {
-    const tokens = splitValueTokens(v);
-    if (tokens.length < 1 || tokens.length > 2) return null;
-    return { 'row-gap': tokens[0], 'column-gap': tokens.length === 2 ? tokens[1] : tokens[0] };
-  }
+  if (p === 'gap' || p === 'grid-gap') return expandGap(v);
   if (p === 'overflow') {
     const tokens = splitValueTokens(v);
     if (tokens.length < 1 || tokens.length > 2) return null;
@@ -875,6 +877,10 @@ export function expandShorthand(prop, value) {
   }
   if (p === 'font') return expandFont(v);
   if (p === 'background') return expandBackground(v);
+  if (p === 'place-items' || p === 'place-self') return expandPlace(p, v);
+  if (p === 'grid-column' || p === 'grid-row') return expandGridLineShorthand(p, v);
+  if (p === 'grid-area') return expandGridArea(v);
+  if (p === 'grid-template') return expandGridTemplate(v);
   return null;
 }
 
@@ -892,8 +898,15 @@ export const SHORTHAND_PROPS = Object.freeze([
   'flex',
   'font',
   'gap',
+  'grid-gap',
   'background',
   'overflow',
+  'place-items',
+  'place-self',
+  'grid-column',
+  'grid-row',
+  'grid-area',
+  'grid-template',
 ]);
 
 /**
@@ -1200,4 +1213,909 @@ function parseDirectionDegrees(text) {
     case 'to left top': return 315;
     default: return null;
   }
+}
+
+const GRID_MATH_FUNCTIONS = new Set(['calc', 'clamp', 'min', 'max']);
+const GRID_IDENT_RE = /^-?[A-Za-z_][A-Za-z0-9_-]*$/;
+const GRID_RESERVED_IDENTS = new Set(['none', 'inherit', 'initial', 'unset', 'revert', 'revert-layer', 'default']);
+const ALIGN_ITEMS_KEYWORDS = new Set([
+  'normal', 'stretch', 'center', 'start', 'end', 'flex-start', 'flex-end',
+  'self-start', 'self-end', 'baseline', 'first baseline', 'last baseline',
+]);
+const JUSTIFY_ITEMS_KEYWORDS = new Set([...ALIGN_ITEMS_KEYWORDS, 'left', 'right']);
+const ALIGN_SELF_KEYWORDS = new Set(['auto', ...ALIGN_ITEMS_KEYWORDS]);
+const JUSTIFY_SELF_KEYWORDS = new Set(['auto', ...JUSTIFY_ITEMS_KEYWORDS]);
+const ALIGNMENT_KEYWORDS = Object.freeze({
+  'align-items': ALIGN_ITEMS_KEYWORDS,
+  'justify-items': JUSTIFY_ITEMS_KEYWORDS,
+  'align-self': ALIGN_SELF_KEYWORDS,
+  'justify-self': JUSTIFY_SELF_KEYWORDS,
+});
+const FONT_VARIANT_NUMERIC_KEYWORDS = new Set([
+  'normal', 'lining-nums', 'oldstyle-nums', 'proportional-nums', 'tabular-nums',
+  'diagonal-fractions', 'stacked-fractions', 'ordinal', 'slashed-zero',
+]);
+const FONT_VARIANT_NUMERIC_CONFLICTS = Object.freeze([
+  ['lining-nums', 'oldstyle-nums'],
+  ['proportional-nums', 'tabular-nums'],
+  ['diagonal-fractions', 'stacked-fractions'],
+]);
+const FILTER_ADJUST_FUNCTIONS = new Set([
+  'brightness', 'contrast', 'grayscale', 'invert', 'opacity', 'saturate', 'sepia',
+]);
+const FILTER_CLAMPED_FUNCTIONS = new Set(['grayscale', 'invert', 'opacity', 'sepia']);
+
+/**
+ * Parse a single CSS function token (`name(inner)`), verifying that the
+ * opening parenthesis matches a closing parenthesis at the very end.
+ *
+ * @param {string} token
+ * @returns {{name:string, inner:string}|null}
+ */
+function splitFunctionToken(token) {
+  if (typeof token !== 'string') return null;
+  const open = token.indexOf('(');
+  if (open <= 0 || token[token.length - 1] !== ')') return null;
+  const name = token.slice(0, open);
+  if (!/^[a-zA-Z][a-zA-Z0-9-]*$/.test(name)) return null;
+  let depth = 0;
+  let quote = null;
+  for (let i = open; i < token.length; i += 1) {
+    const ch = token[i];
+    if (quote) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth < 0) return null;
+      if (depth === 0 && i !== token.length - 1) return null;
+    }
+  }
+  if (depth !== 0 || quote !== null) return null;
+  return { name, inner: token.slice(open + 1, -1) };
+}
+
+function expandFour(values) {
+  if (values.length === 1) return [values[0], values[0], values[0], values[0]];
+  if (values.length === 2) return [values[0], values[1], values[0], values[1]];
+  if (values.length === 3) return [values[0], values[1], values[2], values[1]];
+  return [values[0], values[1], values[2], values[3]];
+}
+
+function tokenizeGridTemplate(text) {
+  const tokens = [];
+  let pos = 0;
+  const n = text.length;
+  while (pos < n) {
+    while (pos < n && /\s/.test(text[pos])) pos += 1;
+    if (pos >= n) break;
+    const ch = text[pos];
+    if (ch === '[') {
+      const end = text.indexOf(']', pos + 1);
+      if (end < 0) return null;
+      const inner = text.slice(pos + 1, end).trim();
+      if (!inner) return null;
+      const names = inner.split(/\s+/);
+      for (const name of names) if (!GRID_IDENT_RE.test(name)) return null;
+      tokens.push(`[${names.join(' ')}]`);
+      pos = end + 1;
+      continue;
+    }
+    if (ch === ']' || ch === ',' || ch === '/') return null;
+    let start = pos;
+    let paren = 0;
+    let quote = null;
+    while (pos < n) {
+      const c = text[pos];
+      if (quote) {
+        if (c === '\\') {
+          pos += 2;
+          continue;
+        }
+        if (c === quote) quote = null;
+        pos += 1;
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        quote = c;
+        pos += 1;
+        continue;
+      }
+      if (c === '(') {
+        paren += 1;
+        pos += 1;
+        continue;
+      }
+      if (c === ')') {
+        if (paren === 0) return null;
+        paren -= 1;
+        pos += 1;
+        continue;
+      }
+      if (paren === 0 && (/\s/.test(c) || c === '[' || c === ']' || c === '/')) break;
+      pos += 1;
+    }
+    if (paren !== 0 || quote !== null) return null;
+    const tok = text.slice(start, pos);
+    if (!tok) return null;
+    tokens.push(tok);
+  }
+  return tokens;
+}
+
+function parseSingleTrack(token, allowRepeat) {
+  const low = token.toLowerCase();
+  if (low === 'auto' || low === 'min-content' || low === 'max-content') return { type: low };
+  const fn = splitFunctionToken(token);
+  if (fn) {
+    const name = fn.name.toLowerCase();
+    if (GRID_MATH_FUNCTIONS.has(name)) {
+      const len = parseLength(token);
+      if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+      if (len.unit === 'calc') return { type: 'length', unit: 'calc', value: 0, expression: len.expression };
+      if (!(len.value >= 0)) return null;
+      return { type: 'length', unit: len.unit, value: len.value };
+    }
+    if (name === 'minmax') {
+      const args = splitTopLevel(fn.inner, ',');
+      if (args.length !== 2) return null;
+      const minTok = args[0].trim();
+      const maxTok = args[1].trim();
+      if (!minTok || !maxTok) return null;
+      const min = parseSingleTrack(minTok, false);
+      const max = parseSingleTrack(maxTok, false);
+      if (!min || !max) return null;
+      if (min.type === 'minmax' || max.type === 'minmax' || min.type === 'fit-content' || max.type === 'fit-content') return null;
+      if (min.type === 'fr') return null;
+      return { type: 'minmax', min, max };
+    }
+    if (name === 'fit-content') {
+      const inner = fn.inner.trim();
+      if (!inner || inner.includes(',')) return null;
+      const len = parseLength(inner);
+      if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+      if (len.unit === 'calc') {
+        return { type: 'fit-content', value: { type: 'length', unit: 'calc', value: 0, expression: len.expression } };
+      }
+      if (!(len.value >= 0)) return null;
+      return { type: 'fit-content', value: { type: 'length', unit: len.unit, value: len.value } };
+    }
+    if (name === 'repeat') {
+      if (!allowRepeat) return null;
+      const args = splitTopLevel(fn.inner, ',');
+      if (args.length !== 2) return null;
+      const countRaw = args[0].trim().toLowerCase();
+      let count;
+      if (countRaw === 'auto-fill' || countRaw === 'auto-fit') count = countRaw;
+      else if (/^\+?\d+$/.test(countRaw) && Number(countRaw) >= 1) count = Number(countRaw);
+      else return null;
+      const bodyText = args[1].trim();
+      if (!bodyText) return null;
+      const bodyTokens = tokenizeGridTemplate(bodyText);
+      if (!bodyTokens || bodyTokens.length === 0) return null;
+      const tracks = parseGridTrackTokens(bodyTokens, false);
+      if (!tracks) return null;
+      return { type: 'repeat', count, tracks };
+    }
+    return null;
+  }
+  const fr = /^([+]?(?:\d+\.?\d*|\.\d+))fr$/i.exec(token);
+  if (fr) {
+    const value = Number(fr[1]);
+    if (!Number.isFinite(value) || value < 0) return null;
+    return { type: 'fr', value };
+  }
+  const len = parseLength(token);
+  if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+  if (len.unit === 'calc') return { type: 'length', unit: 'calc', value: 0, expression: len.expression };
+  if (!(len.value >= 0)) return null;
+  return { type: 'length', unit: len.unit, value: len.value };
+}
+
+function parseGridTrackTokens(tokens, allowRepeat) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return null;
+  const tracks = [];
+  let trackCount = 0;
+  for (const tok of tokens) {
+    if (tok.startsWith('[') && tok.endsWith(']')) {
+      const inner = tok.slice(1, -1).trim();
+      if (!inner) return null;
+      const names = inner.split(/\s+/);
+      for (const name of names) if (!GRID_IDENT_RE.test(name)) return null;
+      tracks.push({ type: 'line-names', names });
+      continue;
+    }
+    const parsed = parseSingleTrack(tok, allowRepeat);
+    if (!parsed) return null;
+    tracks.push(parsed);
+    trackCount += 1;
+  }
+  if (trackCount === 0) return null;
+  return tracks;
+}
+
+/**
+ * Parse a CSS grid track list (`grid-template-columns`, `grid-template-rows`,
+ * `grid-auto-columns`, `grid-auto-rows`) into a structured track array.
+ *
+ * Track shapes:
+ *   `{ type: 'length', unit: 'px'|'%'|'em'|'rem'|'vw'|'vh', value }`
+ *   `{ type: 'length', unit: 'calc', value: 0, expression }`
+ *   `{ type: 'fr', value }` (non-negative flex factor)
+ *   `{ type: 'auto' | 'min-content' | 'max-content' }`
+ *   `{ type: 'minmax', min: track, max: track }` (min is not a flex factor)
+ *   `{ type: 'fit-content', value: { type: 'length', ... } }`
+ *   `{ type: 'repeat', count: number | 'auto-fill' | 'auto-fit', tracks: track[] }`
+ *     (nested `repeat()` is rejected; `count` is an integer >= 1)
+ *   `{ type: 'line-names', names: string[] }` for `[name ...]` line names
+ *
+ * `none` yields `[]`. Unsupported constructs (`subgrid`, `masonry`, negative
+ * track sizes, malformed functions, unbalanced brackets/parentheses) yield
+ * `null` so callers can fail safe to defaults.
+ *
+ * @param {string} text
+ * @returns {Array<object>|null}
+ */
+export function parseGridTrackList(text) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase() === 'none') return [];
+  const tokens = tokenizeGridTemplate(trimmed);
+  if (!tokens) return null;
+  return parseGridTrackTokens(tokens, true);
+}
+
+/**
+ * Parse a box alignment keyword for `align-items`, `justify-items`,
+ * `align-self` or `justify-self` into a normalized lowercase keyword string,
+ * or `null` when the keyword is not valid for that property.
+ *
+ * Allowed values: `normal`, `stretch`, `center`, `start`, `end`, `flex-start`,
+ * `flex-end`, `self-start`, `self-end`, `baseline`, `first baseline`,
+ * `last baseline`; `justify-items`/`justify-self` additionally accept `left`
+ * and `right`; `align-self`/`justify-self` additionally accept `auto`.
+ * Keywords are whitespace-collapsed and case-insensitive.
+ *
+ * @param {string} prop
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function parseAlignmentKeyword(prop, text) {
+  if (typeof prop !== 'string' || typeof text !== 'string') return null;
+  const set = ALIGNMENT_KEYWORDS[prop.trim().toLowerCase()];
+  if (!set) return null;
+  const norm = text.trim().toLowerCase().replace(/\s+/g, ' ');
+  return set.has(norm) ? norm : null;
+}
+
+/**
+ * Parse a CSS grid line value (`auto`, integer, `span N`, or custom-ident
+ * with optional integer) into a normalized string. Returns `null` for zero
+ * integers, invalid `span` forms or unknown tokens.
+ *
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function normalizeGridLine(text) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim().replace(/\s+/g, ' ');
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase() === 'auto') return 'auto';
+  if (/^[+-]?\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return n === 0 ? null : String(n);
+  }
+  const tokens = trimmed.split(' ');
+  if (tokens.length > 3) return null;
+  let span = false;
+  let intVal = null;
+  let ident = null;
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    if (low === 'span') {
+      if (span) return null;
+      span = true;
+      continue;
+    }
+    if (/^[+-]?\d+$/.test(low)) {
+      if (intVal !== null) return null;
+      const n = Number(low);
+      if (n === 0) return null;
+      intVal = n;
+      continue;
+    }
+    if (low === 'auto') return null;
+    if (GRID_RESERVED_IDENTS.has(low)) return null;
+    if (GRID_IDENT_RE.test(tok)) {
+      if (ident !== null) return null;
+      ident = tok;
+      continue;
+    }
+    return null;
+  }
+  if (span) {
+    if (intVal === null && ident === null) return null;
+    if (intVal !== null && intVal < 1) return null;
+    const parts = ['span'];
+    if (intVal !== null) parts.push(String(intVal));
+    if (ident !== null) parts.push(ident);
+    return parts.join(' ');
+  }
+  if (intVal !== null) {
+    if (ident !== null) return `${ident} ${intVal}`;
+    return String(intVal);
+  }
+  return ident;
+}
+
+function isGridCustomIdent(normalized) {
+  if (typeof normalized !== 'string') return false;
+  const low = normalized.toLowerCase();
+  if (low === 'auto' || low === 'span' || GRID_RESERVED_IDENTS.has(low)) return false;
+  return GRID_IDENT_RE.test(normalized);
+}
+
+function expandGap(value) {
+  const tokens = splitValueTokens(value);
+  if (tokens.length < 1 || tokens.length > 2) return null;
+  return { 'row-gap': tokens[0], 'column-gap': tokens.length === 2 ? tokens[1] : tokens[0] };
+}
+
+function expandPlace(prop, value) {
+  const tokens = splitValueTokens(value);
+  if (tokens.length < 1 || tokens.length > 2) return null;
+  let values = tokens;
+  if (tokens.length === 2 && /^(first|last)$/i.test(tokens[0]) && tokens[1].toLowerCase() === 'baseline') {
+    values = [`${tokens[0].toLowerCase()} ${tokens[1].toLowerCase()}`];
+  }
+  const alignProp = prop === 'place-items' ? 'align-items' : 'align-self';
+  const justifyProp = prop === 'place-items' ? 'justify-items' : 'justify-self';
+  if (values.length === 1) {
+    const kw = parseAlignmentKeyword(alignProp, values[0]);
+    if (kw === null) return null;
+    return { [alignProp]: kw, [justifyProp]: kw };
+  }
+  const align = parseAlignmentKeyword(alignProp, values[0]);
+  const justify = parseAlignmentKeyword(justifyProp, values[1]);
+  if (align === null || justify === null) return null;
+  return { [alignProp]: align, [justifyProp]: justify };
+}
+
+function expandGridLineShorthand(prop, value) {
+  const parts = splitTopLevel(value, '/').map((p) => p.trim());
+  if (parts.length < 1 || parts.length > 2 || parts.some((p) => !p)) return null;
+  const start = normalizeGridLine(parts[0]);
+  if (start === null) return null;
+  let end;
+  if (parts.length === 2) {
+    end = normalizeGridLine(parts[1]);
+    if (end === null) return null;
+  } else {
+    end = isGridCustomIdent(start) ? start : 'auto';
+  }
+  if (prop === 'grid-column') return { 'grid-column-start': start, 'grid-column-end': end };
+  return { 'grid-row-start': start, 'grid-row-end': end };
+}
+
+function expandGridArea(value) {
+  const parts = splitTopLevel(value, '/').map((p) => p.trim());
+  if (parts.length < 1 || parts.length > 4 || parts.some((p) => !p)) return null;
+  const lines = parts.map(normalizeGridLine);
+  if (lines.some((l) => l === null)) return null;
+  const rowStart = lines[0];
+  const columnStart = lines.length >= 2 ? lines[1] : (isGridCustomIdent(rowStart) ? rowStart : 'auto');
+  const rowEnd = lines.length >= 3 ? lines[2] : (isGridCustomIdent(rowStart) ? rowStart : 'auto');
+  const columnEnd = lines.length >= 4 ? lines[3] : (isGridCustomIdent(columnStart) ? columnStart : 'auto');
+  return {
+    'grid-row-start': rowStart,
+    'grid-column-start': columnStart,
+    'grid-row-end': rowEnd,
+    'grid-column-end': columnEnd,
+  };
+}
+
+function expandGridTemplate(value) {
+  const s = value.trim();
+  if (s.toLowerCase() === 'none') return { 'grid-template-rows': 'none', 'grid-template-columns': 'none' };
+  if (/["']/.test(s)) return null;
+  const parts = splitTopLevel(s, '/').map((p) => p.trim());
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  if (parseGridTrackList(parts[0]) === null || parseGridTrackList(parts[1]) === null) return null;
+  return { 'grid-template-rows': parts[0], 'grid-template-columns': parts[1] };
+}
+
+/**
+ * Parse `grid-auto-flow` keywords (`row`, `column`, optional `dense`) into a
+ * normalized string: `'row'`, `'column'`, `'row dense'` or `'column dense'`.
+ * An omitted axis defaults to `row`; duplicates and unknown keywords yield null.
+ *
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function parseGridAutoFlow(text) {
+  if (typeof text !== 'string') return null;
+  const tokens = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 2) return null;
+  let axis = null;
+  let dense = false;
+  for (const tok of tokens) {
+    if (tok === 'row' || tok === 'column') {
+      if (axis !== null) return null;
+      axis = tok;
+      continue;
+    }
+    if (tok === 'dense') {
+      if (dense) return null;
+      dense = true;
+      continue;
+    }
+    return null;
+  }
+  const out = axis || 'row';
+  return dense ? `${out} dense` : out;
+}
+
+function parseClipLengthToken(token, nonNegative) {
+  if (typeof token !== 'string') return null;
+  const len = parseLength(token.trim());
+  if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+  if (len.unit === 'calc') return { type: 'length', value: 0, unit: 'calc', expression: len.expression };
+  if (nonNegative && len.value < 0) return null;
+  return { type: 'length', value: len.value, unit: len.unit };
+}
+
+function parseClipRadius(token) {
+  if (typeof token !== 'string') return null;
+  const low = token.trim().toLowerCase();
+  if (low === 'closest-side' || low === 'farthest-side') return { type: 'keyword', value: low };
+  return parseClipLengthToken(token, true);
+}
+
+function isClipVerticalKeyword(item) {
+  return item.type === 'keyword' && (item.value === 'top' || item.value === 'bottom');
+}
+
+function isClipHorizontalKeyword(item) {
+  return item.type === 'keyword' && (item.value === 'left' || item.value === 'right');
+}
+
+function isClipCenterKeyword(item) {
+  return item.type === 'keyword' && item.value === 'center';
+}
+
+function parseClipPosition(tokens) {
+  if (!Array.isArray(tokens) || tokens.length < 1 || tokens.length > 2) return null;
+  const items = [];
+  for (const tok of tokens) {
+    const low = tok.trim().toLowerCase();
+    if (low === 'left' || low === 'right' || low === 'top' || low === 'bottom' || low === 'center') {
+      items.push({ type: 'keyword', value: low });
+      continue;
+    }
+    const len = parseClipLengthToken(tok, false);
+    if (!len) return null;
+    items.push(len);
+  }
+  const center = () => ({ type: 'keyword', value: 'center' });
+  if (items.length === 1) {
+    const it = items[0];
+    if (isClipVerticalKeyword(it)) return { x: center(), y: it };
+    if (isClipHorizontalKeyword(it) || isClipCenterKeyword(it) || it.type === 'length') return { x: it, y: center() };
+    return null;
+  }
+  let [a, b] = items;
+  if (isClipVerticalKeyword(a) && (isClipHorizontalKeyword(b) || isClipCenterKeyword(b))) [a, b] = [b, a];
+  else if (isClipCenterKeyword(a) && isClipHorizontalKeyword(b)) [a, b] = [b, a];
+  if (isClipVerticalKeyword(a)) return null;
+  if (isClipHorizontalKeyword(b)) return null;
+  return { x: a, y: b };
+}
+
+/**
+ * Parse a CSS `clip-path` basic shape into a structured object.
+ *
+ * Supported shapes:
+ *   `{ type: 'polygon', fillRule: 'nonzero'|'evenodd', points: [{ x, y }, ...] }`
+ *     (at least 3 points; each coordinate is `{ type: 'length', value, unit }`)
+ *   `{ type: 'inset', top, right, bottom, left, round }` where each offset is a
+ *     clip length and `round` is `null` or
+ *     `{ horizontal: Length[4], vertical: Length[4]|null }` in CSS corner order
+ *     (top-left, top-right, bottom-right, bottom-left)
+ *   `{ type: 'circle', radius: ClipRadius, position: { x: ClipValue, y: ClipValue } }`
+ *   `{ type: 'ellipse', radiusX: ClipRadius, radiusY: ClipRadius, position: { x, y } }`
+ * ClipRadius/ClipValue are `{ type: 'length', value, unit, expression? }` or
+ * `{ type: 'keyword', value }` (`closest-side`/`farthest-side` for radii;
+ * `left`/`right`/`top`/`bottom`/`center` for positions). `calc()` lengths are
+ * returned as `{ type: 'length', unit: 'calc', value: 0, expression }`.
+ *
+ * Returns null for `none`, unsupported shapes (`url()`, `path()`, boxes),
+ * fewer than three polygon points, negative radii, or malformed input.
+ *
+ * @param {string} text
+ * @returns {object|null}
+ */
+export function parseClipPath(text) {
+  if (typeof text !== 'string') return null;
+  const s = text.trim();
+  if (!s) return null;
+  const fn = splitFunctionToken(s);
+  if (!fn) return null;
+  const name = fn.name.toLowerCase();
+  const inner = fn.inner.trim();
+  if (name === 'polygon') {
+    if (!inner) return null;
+    const parts = splitTopLevel(inner, ',').map((p) => p.trim());
+    if (parts.some((p) => !p)) return null;
+    let fillRule = 'nonzero';
+    let start = 0;
+    const firstLow = parts[0].toLowerCase();
+    if (firstLow === 'nonzero' || firstLow === 'evenodd') {
+      fillRule = firstLow;
+      start = 1;
+    }
+    const pointParts = parts.slice(start);
+    if (pointParts.length < 3) return null;
+    const points = [];
+    for (const part of pointParts) {
+      const toks = splitValueTokens(part);
+      if (toks.length !== 2) return null;
+      const x = parseClipLengthToken(toks[0], false);
+      const y = parseClipLengthToken(toks[1], false);
+      if (!x || !y) return null;
+      points.push({ x, y });
+    }
+    return { type: 'polygon', fillRule, points };
+  }
+  if (name === 'inset') {
+    if (!inner) return null;
+    const tokens = splitValueTokens(inner);
+    const lowerTokens = tokens.map((t) => t.toLowerCase());
+    const roundIdx = lowerTokens.indexOf('round');
+    if (roundIdx !== -1 && lowerTokens.indexOf('round', roundIdx + 1) !== -1) return null;
+    const offsetTokens = roundIdx === -1 ? tokens : tokens.slice(0, roundIdx);
+    if (offsetTokens.length < 1 || offsetTokens.length > 4) return null;
+    const offsets = offsetTokens.map((t) => parseClipLengthToken(t, true));
+    if (offsets.some((o) => !o)) return null;
+    const [top, right, bottom, left] = expandFour(offsets);
+    let round = null;
+    if (roundIdx !== -1) {
+      const roundText = tokens.slice(roundIdx + 1).join(' ');
+      if (!roundText) return null;
+      const groups = splitTopLevel(roundText, '/').map((g) => g.trim());
+      if (groups.length < 1 || groups.length > 2 || groups.some((g) => !g)) return null;
+      const expandRadii = (group) => {
+        const toks = splitValueTokens(group);
+        if (toks.length < 1 || toks.length > 4) return null;
+        const vals = toks.map((t) => parseClipLengthToken(t, true));
+        if (vals.some((v) => !v)) return null;
+        return expandFour(vals);
+      };
+      const horizontal = expandRadii(groups[0]);
+      if (!horizontal) return null;
+      let vertical = null;
+      if (groups.length === 2) {
+        vertical = expandRadii(groups[1]);
+        if (!vertical) return null;
+      }
+      round = { horizontal, vertical };
+    }
+    return { type: 'inset', top, right, bottom, left, round };
+  }
+  if (name === 'circle' || name === 'ellipse') {
+    const tokens = inner ? splitValueTokens(inner) : [];
+    const lowerTokens = tokens.map((t) => t.toLowerCase());
+    const atIndexes = [];
+    for (let i = 0; i < lowerTokens.length; i += 1) if (lowerTokens[i] === 'at') atIndexes.push(i);
+    if (atIndexes.length > 1) return null;
+    const atIdx = atIndexes.length === 1 ? atIndexes[0] : tokens.length;
+    const radiusTokens = tokens.slice(0, atIdx);
+    let position = {
+      x: { type: 'keyword', value: 'center' },
+      y: { type: 'keyword', value: 'center' },
+    };
+    if (atIdx !== tokens.length) {
+      const posTokens = tokens.slice(atIdx + 1);
+      if (posTokens.length === 0) return null;
+      const parsedPosition = parseClipPosition(posTokens);
+      if (!parsedPosition) return null;
+      position = parsedPosition;
+    }
+    const defaultRadius = () => ({ type: 'keyword', value: 'closest-side' });
+    if (name === 'circle') {
+      if (radiusTokens.length > 1) return null;
+      let radius = defaultRadius();
+      if (radiusTokens.length === 1) {
+        radius = parseClipRadius(radiusTokens[0]);
+        if (!radius) return null;
+      }
+      return { type: 'circle', radius, position };
+    }
+    if (radiusTokens.length !== 0 && radiusTokens.length !== 2) return null;
+    let radiusX = defaultRadius();
+    let radiusY = defaultRadius();
+    if (radiusTokens.length === 2) {
+      radiusX = parseClipRadius(radiusTokens[0]);
+      radiusY = parseClipRadius(radiusTokens[1]);
+      if (!radiusX || !radiusY) return null;
+    }
+    return { type: 'ellipse', radiusX, radiusY, position };
+  }
+  return null;
+}
+
+function splitFilterFunctionTokens(text) {
+  const tokens = [];
+  let pos = 0;
+  const n = text.length;
+  while (pos < n) {
+    while (pos < n && /\s/.test(text[pos])) pos += 1;
+    if (pos >= n) break;
+    const start = pos;
+    while (pos < n && /[A-Za-z0-9-]/.test(text[pos])) pos += 1;
+    if (pos === start || text[pos] !== '(') return null;
+    let depth = 0;
+    let quote = null;
+    while (pos < n) {
+      const ch = text[pos];
+      if (quote) {
+        if (ch === '\\') {
+          pos += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        pos += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        pos += 1;
+        continue;
+      }
+      if (ch === '(') depth += 1;
+      else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) {
+          pos += 1;
+          break;
+        }
+      }
+      pos += 1;
+    }
+    if (depth !== 0 || quote !== null) return null;
+    tokens.push(text.slice(start, pos));
+  }
+  return tokens;
+}
+
+/**
+ * Parse a `filter` / `backdrop-filter` function chain into a structured array.
+ * `none` yields `[]`. Supported chain entries:
+ *   `{ type: 'blur', value }`                         (px)
+ *   `{ type: 'brightness'|'contrast'|'grayscale'|'invert'|'opacity'|'saturate'|'sepia', value }`
+ *     (`%` arguments divide by 100; grayscale/invert/opacity/sepia clamp to <= 1)
+ *   `{ type: 'hue-rotate', value }`                   (degrees; rad/grad/turn accepted)
+ *   `{ type: 'drop-shadow', offsetX, offsetY, blur, color: {r,g,b,a} }` (px)
+ *   `{ type: 'url', url }`
+ * Omitted arguments use the CSS defaults (1 for the adjustment functions,
+ * 0 for blur/hue-rotate). Length units other than px require `opts.lengthCtx`
+ * (same shape as `resolveLength`). Non-px `drop-shadow`/`blur` lengths are
+ * resolved to px through `resolveLength`. Negative values, percentages for
+ * lengths, malformed functions and unknown functions yield null.
+ *
+ * @param {string} text
+ * @param {{currentColor?:{r:number,g:number,b:number,a:number}, lengthCtx?:object}} [opts]
+ * @returns {Array<object>|null}
+ */
+export function parseFilterList(text, opts = {}) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase() === 'none') return [];
+  const tokens = splitFilterFunctionTokens(trimmed);
+  if (!tokens || tokens.length === 0) return null;
+  const options = opts && typeof opts === 'object' ? opts : {};
+  const lengthCtx = options.lengthCtx || null;
+  const fallbackColor = options.currentColor || { r: 0, g: 0, b: 0, a: 1 };
+  const resolveFilterLength = (len, allowNegative) => {
+    let px;
+    if (len.unit === 'px') px = len.value;
+    else {
+      if (!lengthCtx) return null;
+      px = resolveLength(len, lengthCtx);
+    }
+    if (px === null || !Number.isFinite(px)) return null;
+    if (!allowNegative && px < 0) return null;
+    return px;
+  };
+  const out = [];
+  for (const token of tokens) {
+    const fn = splitFunctionToken(token);
+    if (!fn) return null;
+    const name = fn.name.toLowerCase();
+    const inner = fn.inner.trim();
+    if (name === 'url') {
+      if (!inner) return null;
+      const args = splitValueTokens(inner);
+      if (args.length !== 1) return null;
+      let url = args[0];
+      if ((url.startsWith('"') && url.endsWith('"')) || (url.startsWith("'") && url.endsWith("'"))) {
+        url = url.slice(1, -1);
+      }
+      if (!url) return null;
+      out.push({ type: 'url', url });
+      continue;
+    }
+    if (name === 'drop-shadow') {
+      const args = inner ? splitValueTokens(inner) : [];
+      if (args.length < 2 || args.length > 4) return null;
+      const lengths = [];
+      let color = null;
+      for (const tok of args) {
+        const low = tok.toLowerCase();
+        if (low === 'inset') return null;
+        if (low === 'currentcolor') {
+          if (color !== null) return null;
+          color = { r: fallbackColor.r, g: fallbackColor.g, b: fallbackColor.b, a: fallbackColor.a };
+          continue;
+        }
+        const c = parseColor(tok, fallbackColor);
+        if (c) {
+          if (color !== null) return null;
+          color = c;
+          continue;
+        }
+        const len = parseLength(tok);
+        if (!len || len.unit === '%' || len.unit === 'auto' || len.unit === 'none') return null;
+        const px = resolveFilterLength(len, lengths.length < 2);
+        if (px === null) return null;
+        lengths.push(px);
+      }
+      if (lengths.length < 2 || lengths.length > 3) return null;
+      out.push({
+        type: 'drop-shadow',
+        offsetX: lengths[0],
+        offsetY: lengths[1],
+        blur: lengths.length === 3 ? lengths[2] : 0,
+        color: color || { r: fallbackColor.r, g: fallbackColor.g, b: fallbackColor.b, a: fallbackColor.a },
+      });
+      continue;
+    }
+    if (name === 'blur') {
+      const args = inner ? splitValueTokens(inner) : [];
+      if (args.length > 1) return null;
+      let radius = 0;
+      if (args.length === 1) {
+        const len = parseLength(args[0]);
+        if (!len || len.unit === '%' || len.unit === 'auto' || len.unit === 'none') return null;
+        radius = resolveFilterLength(len, false);
+        if (radius === null || radius < 0) return null;
+      }
+      out.push({ type: 'blur', value: radius });
+      continue;
+    }
+    if (name === 'hue-rotate') {
+      const args = inner ? splitValueTokens(inner) : [];
+      if (args.length > 1) return null;
+      let value = 0;
+      if (args.length === 1) {
+        const deg = parseAngleDegrees(args[0]);
+        if (deg === null) return null;
+        value = deg;
+      }
+      out.push({ type: 'hue-rotate', value });
+      continue;
+    }
+    if (FILTER_ADJUST_FUNCTIONS.has(name)) {
+      const args = inner ? splitValueTokens(inner) : [];
+      if (args.length > 1) return null;
+      let value = 1;
+      if (args.length === 1) {
+        const tok = args[0];
+        let parsed;
+        if (tok.endsWith('%')) {
+          const n = Number(tok.slice(0, -1));
+          parsed = Number.isFinite(n) ? n / 100 : null;
+        } else if (NUMBER_RE.test(tok)) {
+          parsed = Number(tok);
+        } else {
+          parsed = null;
+        }
+        if (parsed === null || !Number.isFinite(parsed) || parsed < 0) return null;
+        if (FILTER_CLAMPED_FUNCTIONS.has(name)) parsed = Math.min(1, parsed);
+        value = parsed;
+      }
+      out.push({ type: name, value });
+      continue;
+    }
+    return null;
+  }
+  return out;
+}
+
+/**
+ * Parse `font-variant-numeric` keywords into a normalized token array.
+ * `normal` is returned as `['normal']` and cannot be combined with other
+ * keywords; duplicates, conflicting pairs (lining/oldstyle, proportional/
+ * tabular, diagonal/stacked fractions) and unknown keywords yield null.
+ *
+ * @param {string} text
+ * @returns {string[]|null}
+ */
+export function parseFontVariantNumeric(text) {
+  if (typeof text !== 'string') return null;
+  const tokens = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return null;
+  if (tokens.includes('normal')) return tokens.length === 1 ? ['normal'] : null;
+  const seen = new Set();
+  for (const tok of tokens) {
+    if (!FONT_VARIANT_NUMERIC_KEYWORDS.has(tok) || seen.has(tok)) return null;
+    seen.add(tok);
+  }
+  for (const [a, b] of FONT_VARIANT_NUMERIC_CONFLICTS) {
+    if (seen.has(a) && seen.has(b)) return null;
+  }
+  return tokens;
+}
+
+/**
+ * Normalize `object-position` (1-2 keyword/length-percentage values) into a
+ * canonical `"x y"` string (horizontal component first; keywords lowercased).
+ * Missing components default to `center`. Returns null for invalid tokens,
+ * more than two components, or two values on the same axis.
+ *
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function parseObjectPosition(text) {
+  if (typeof text !== 'string') return null;
+  const tokens = splitValueTokens(text.trim());
+  if (tokens.length < 1 || tokens.length > 2) return null;
+  const items = [];
+  for (const tok of tokens) {
+    const low = tok.trim().toLowerCase();
+    if (low === 'left' || low === 'right' || low === 'top' || low === 'bottom' || low === 'center') {
+      const axis = low === 'left' || low === 'right' ? 'h' : (low === 'top' || low === 'bottom' ? 'v' : 'both');
+      items.push({ kind: 'keyword', value: low, axis, text: low });
+      continue;
+    }
+    const len = parseLength(tok);
+    if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+    items.push({ kind: 'length', axis: 'both', text: tok.trim() });
+  }
+  const center = { kind: 'keyword', value: 'center', axis: 'both', text: 'center' };
+  let x;
+  let y;
+  if (items.length === 1) {
+    const it = items[0];
+    if (it.axis === 'v') {
+      x = center;
+      y = it;
+    } else {
+      x = it;
+      y = center;
+    }
+  } else {
+    let [a, b] = items;
+    if (a.axis === 'v' && (b.axis === 'h' || (b.kind === 'keyword' && b.value === 'center'))) [a, b] = [b, a];
+    else if (a.kind === 'keyword' && a.value === 'center' && b.axis === 'h') [a, b] = [b, a];
+    if (a.axis === 'h' && b.axis === 'h') return null;
+    if (a.axis === 'v' && b.axis === 'v') return null;
+    if (a.axis === 'v') return null;
+    if (b.axis === 'h') return null;
+    x = a;
+    y = b;
+  }
+  if ((x.kind === 'keyword' && x.axis === 'v') || (y.kind === 'keyword' && y.axis === 'h')) return null;
+  return `${x.text} ${y.text}`;
 }

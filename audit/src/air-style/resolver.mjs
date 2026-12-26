@@ -1,7 +1,8 @@
 /**
  * Runtime style resolver: rule cascade, inheritance, shorthand expansion,
  * value computation into the frozen StyleRecord (STYLE_STRIDE_U32 = 80) plus
- * side tables for shadows / transforms / gradients.
+ * side tables for shadows / transforms / gradients / images / font families
+ * and two node-keyed side tables for grid layout and box extras.
  *
  * Pure JS (browser / Node compatible): no host builtin module imports, no host global
  * access. Viewport, pseudo states and inline style are passed in via arguments.
@@ -9,7 +10,7 @@
  * Cascade priority (low -> high): order -> specificity -> inline style ->
  * !important. Inherited properties: color, font-size, font-weight, font-family,
  * line-height, letter-spacing, text-align, white-space, text-transform,
- * visibility, pointer-events, text-shadow.
+ * visibility, pointer-events, text-shadow, font-variant-numeric.
  *
  * Unit ruling: `em` resolves against the parent font size, `rem` against the
  * root element font size (16px when unset); `%` / `vw` / `vh` stay as UNIT
@@ -24,6 +25,59 @@
  * `resolvePseudo(node, '::before', { viewport })` computes a StyleRecord for
  * the originating element's pseudo-element (null when no rule matches) and
  * `getPseudoRules()` lists the captured pseudo rules.
+ *
+ * Node-keyed side tables (StyleRecord stays 80 words; none of these add slots):
+ *
+ *   resolver.getGridStyle(node, pseudoElement?) -> GridStyle | null
+ *     Returns the grid side record for a resolved node (optionally a resolved
+ *     pseudo-element of that node), or null when the node is unresolved /
+ *     not an element, or has neither display grid/inline-grid nor any grid-*
+ *     longhand / `justify-items` / `align-items` / `align-self` / `justify-self`
+ *     declaration set on it (explicit initial/inherit resets count). Shape
+ *     (every field always present):
+ *       {
+ *         templateColumns: Track[],   // grid-template-columns; [] for none/unset
+ *         templateRows: Track[],      // grid-template-rows; [] for none/unset
+ *         autoRows: Track[],          // grid-auto-rows; defaults to [{type:'auto'}]
+ *         autoColumns: Track[],       // grid-auto-columns; defaults to [{type:'auto'}]
+ *         autoFlow: string,           // 'row' | 'column' | 'row dense' | 'column dense' (default 'row')
+ *         columnGap: number,          // px (viewport width base for %), default 0 for normal/unset
+ *         rowGap: number,             // px (viewport height base for %), default 0 for normal/unset
+ *         justifyItems: string,       // alignment keyword, default 'normal'
+ *         alignItems: string,         // alignment keyword, default 'normal'
+ *         alignSelf: string,          // alignment/auto keyword, default 'auto'
+ *         justifySelf: string,        // alignment/auto keyword, default 'auto'
+ *         columnStart: string,        // grid line, default 'auto'
+ *         columnEnd: string,
+ *         rowStart: string,
+ *         rowEnd: string,
+ *       }
+ *     Track shapes are described on `parseGridTrackList` in values.mjs
+ *     (length/fr/auto/min-content/max-content/minmax/fit-content/repeat/line-names).
+ *
+ *   resolver.getBoxExtras(node, pseudoElement?) -> BoxExtras | null
+ *     Returns the box-extras side record for a resolved node (optionally a
+ *     resolved pseudo-element), or null when unresolved / not an element / no
+ *     relevant declaration was set on it (explicit initial/inherit resets
+ *     count). Shape (every field always present):
+ *       {
+ *         objectFit: string,          // fill|contain|cover|none|scale-down, default 'fill'
+ *         objectPosition: string,     // normalized 'x y', default '50% 50%'
+ *         clipPath: object|null,      // structured polygon/inset/circle/ellipse; null for none/invalid/unset
+ *         filter: FilterFunction[],   // parsed function chain; [] for none/invalid/unset
+ *         backdropFilter: FilterFunction[], // parsed function chain; [] for none/invalid/unset
+ *         fontVariantNumeric: string[], // validated keywords; ['normal'] default, inherited
+ *         animation: string|null,     // winning `animation` declaration verbatim; null when unset
+ *         transition: string|null,    // winning `transition` declaration verbatim; null when unset
+ *       }
+ *     Clip-path and filter shapes are described on `parseClipPath` and
+ *     `parseFilterList` in values.mjs.
+ *
+ * Side records are computed with each cached entry from the post-cascade
+ * longhand map, so specificity/order/!important/inline priority, var()
+ * resolution, explicit `inherit`/`initial`/`unset` keywords, pseudo-element
+ * rules and cache revalidation all apply to them exactly as to StyleRecord
+ * values. Absent or invalid values fall back to the described defaults.
  */
 
 import {
@@ -66,9 +120,17 @@ import {
   evaluateCalc,
   expandShorthand,
   isShorthand,
+  normalizeGridLine,
+  parseAlignmentKeyword,
+  parseClipPath,
   parseColor,
+  parseFilterList,
+  parseFontVariantNumeric,
   parseGradient,
+  parseGridAutoFlow,
+  parseGridTrackList,
   parseLength,
+  parseObjectPosition,
   parseShadowList,
   resolveLength,
   resolveVars,
@@ -92,6 +154,7 @@ const INHERITED_PROPS = Object.freeze([
   'visibility',
   'pointer-events',
   'text-shadow',
+  'font-variant-numeric',
 ]);
 const INHERITED_SET = new Set(INHERITED_PROPS);
 
@@ -886,6 +949,146 @@ function sideTablesView(table) {
   };
 }
 
+const GRID_EXTRA_LONGHANDS = new Set(['justify-items', 'align-items', 'align-self', 'justify-self']);
+const BOX_EXTRAS_PROPS = Object.freeze([
+  'object-fit',
+  'object-position',
+  'clip-path',
+  'filter',
+  'backdrop-filter',
+  'font-variant-numeric',
+  'animation',
+  'transition',
+]);
+const OBJECT_FIT_KEYWORDS = new Set(['fill', 'contain', 'cover', 'none', 'scale-down']);
+
+function isGridRelatedProp(prop) {
+  return prop.startsWith('grid-') || GRID_EXTRA_LONGHANDS.has(prop);
+}
+
+function readGridTracks(effective, prop, fallbackFactory) {
+  const raw = effective.get(prop);
+  if (raw === undefined) return fallbackFactory();
+  const parsed = parseGridTrackList(raw);
+  return parsed === null ? fallbackFactory() : parsed;
+}
+
+function readGridGapPx(effective, prop, percentBase, parentFontSize, rootFontSize, viewport) {
+  const raw = effective.get(prop);
+  if (raw === undefined) return 0;
+  if (raw.trim().toLowerCase() === 'normal') return 0;
+  const px = resolvePxValue(raw, parentFontSize, rootFontSize, viewport, percentBase);
+  if (px === null || !Number.isFinite(px) || px < 0) return 0;
+  return px;
+}
+
+function buildGridStyle(effective, declared, displayEnum, parentFontSize, rootFontSize, viewport) {
+  let relevant = displayEnum === DISPLAY.GRID || displayEnum === DISPLAY.INLINE_GRID;
+  if (!relevant) {
+    for (const prop of declared) {
+      if (isGridRelatedProp(prop)) {
+        relevant = true;
+        break;
+      }
+    }
+  }
+  if (!relevant) return null;
+  const readAlign = (prop, fallback) => {
+    const raw = effective.get(prop);
+    if (raw === undefined) return fallback;
+    const parsed = parseAlignmentKeyword(prop, raw);
+    return parsed === null ? fallback : parsed;
+  };
+  const readLine = (prop) => {
+    const raw = effective.get(prop);
+    if (raw === undefined) return 'auto';
+    const parsed = normalizeGridLine(raw);
+    return parsed === null ? 'auto' : parsed;
+  };
+  const autoFlowRaw = effective.get('grid-auto-flow');
+  const autoFlow = autoFlowRaw === undefined ? 'row' : (parseGridAutoFlow(autoFlowRaw) || 'row');
+  return {
+    templateColumns: readGridTracks(effective, 'grid-template-columns', () => []),
+    templateRows: readGridTracks(effective, 'grid-template-rows', () => []),
+    autoRows: readGridTracks(effective, 'grid-auto-rows', () => [{ type: 'auto' }]),
+    autoColumns: readGridTracks(effective, 'grid-auto-columns', () => [{ type: 'auto' }]),
+    autoFlow,
+    columnGap: readGridGapPx(effective, 'column-gap', viewport.width, parentFontSize, rootFontSize, viewport),
+    rowGap: readGridGapPx(effective, 'row-gap', viewport.height, parentFontSize, rootFontSize, viewport),
+    justifyItems: readAlign('justify-items', 'normal'),
+    alignItems: readAlign('align-items', 'normal'),
+    alignSelf: readAlign('align-self', 'auto'),
+    justifySelf: readAlign('justify-self', 'auto'),
+    columnStart: readLine('grid-column-start'),
+    columnEnd: readLine('grid-column-end'),
+    rowStart: readLine('grid-row-start'),
+    rowEnd: readLine('grid-row-end'),
+  };
+}
+
+function buildBoxExtras(effective, declared, parentFontSize, rootFontSize, viewport, color) {
+  let relevant = false;
+  for (const prop of BOX_EXTRAS_PROPS) {
+    if (declared.has(prop) || effective.has(prop)) {
+      relevant = true;
+      break;
+    }
+  }
+  if (!relevant) return null;
+  const fitRaw = effective.get('object-fit');
+  let objectFit = 'fill';
+  if (fitRaw !== undefined) {
+    const low = fitRaw.trim().toLowerCase();
+    if (OBJECT_FIT_KEYWORDS.has(low)) objectFit = low;
+  }
+  const positionRaw = effective.get('object-position');
+  let objectPosition = '50% 50%';
+  if (positionRaw !== undefined) {
+    const parsed = parseObjectPosition(positionRaw);
+    if (parsed !== null) objectPosition = parsed;
+  }
+  const clipRaw = effective.get('clip-path');
+  let clipPath = null;
+  if (clipRaw !== undefined && clipRaw.trim().toLowerCase() !== 'none') {
+    const parsed = parseClipPath(clipRaw);
+    if (parsed !== null) clipPath = parsed;
+  }
+  const filterOpts = {
+    currentColor: color,
+    lengthCtx: { parentFontSize, rootFontSize, viewport, percentBase: viewport.width },
+  };
+  const filterRaw = effective.get('filter');
+  let filter = [];
+  if (filterRaw !== undefined) {
+    const parsed = parseFilterList(filterRaw, filterOpts);
+    if (parsed !== null) filter = parsed;
+  }
+  const backdropRaw = effective.get('backdrop-filter');
+  let backdropFilter = [];
+  if (backdropRaw !== undefined) {
+    const parsed = parseFilterList(backdropRaw, filterOpts);
+    if (parsed !== null) backdropFilter = parsed;
+  }
+  const fvnRaw = effective.get('font-variant-numeric');
+  let fontVariantNumeric = ['normal'];
+  if (fvnRaw !== undefined) {
+    const parsed = parseFontVariantNumeric(fvnRaw);
+    if (parsed !== null) fontVariantNumeric = parsed;
+  }
+  const animationRaw = effective.get('animation');
+  const transitionRaw = effective.get('transition');
+  return {
+    objectFit,
+    objectPosition,
+    clipPath,
+    filter,
+    backdropFilter,
+    fontVariantNumeric,
+    animation: animationRaw === undefined ? null : animationRaw,
+    transition: transitionRaw === undefined ? null : transitionRaw,
+  };
+}
+
 function writeColor(rec, baseSlot, color) {
   writeStyleF32(rec, baseSlot, color.r);
   writeStyleF32(rec, baseSlot + 1, color.g);
@@ -969,6 +1172,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   sortedWinners.sort(compareDeclPriority);
 
   const longhands = new Map();
+  const resetLonghands = new Set();
   for (const d of sortedWinners) {
     let value = resolveVars(d.value, lookup);
     if (value === null) continue;
@@ -978,6 +1182,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     if (lower === 'unset') lower = INHERITED_SET.has(d.prop) ? 'inherit' : 'initial';
     if (lower === 'initial') {
       for (const lp of shorthandLonghands(d.prop)) {
+        resetLonghands.add(lp);
         if (INHERITED_SET.has(lp)) longhands.set(lp, { value: 'initial', decl: d });
         else longhands.delete(lp);
       }
@@ -1320,6 +1525,18 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     inh: inheritedEntries,
   });
 
+  const hasLonghandDeclaration = new Set(longhands.keys());
+  for (const lp of resetLonghands) hasLonghandDeclaration.add(lp);
+  const gridStyle = buildGridStyle(
+    effective,
+    hasLonghandDeclaration,
+    readStyleU32(rec, STYLE_U32.DISPLAY),
+    parentFontSize,
+    remBase,
+    viewport,
+  );
+  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, parentFontSize, remBase, viewport, color);
+
   return {
     node,
     record: rec,
@@ -1339,6 +1556,8 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     inheritedFingerprint,
     textShadow,
     enumComputed,
+    gridStyle,
+    boxExtras,
   };
 }
 
@@ -1463,6 +1682,54 @@ export class StyleResolver {
       });
     }
     return out;
+  }
+
+  _lookupSideEntry(node, pseudoElement) {
+    if (!isElementNode(node)) return null;
+    if (pseudoElement !== undefined && pseudoElement !== null) {
+      const wanted = normalizePseudoElement(pseudoElement);
+      if (wanted === null) return null;
+      const byPseudo = this._pseudoCache.get(node);
+      return byPseudo ? (byPseudo.get(wanted) || null) : null;
+    }
+    return this._cache.get(node) || null;
+  }
+
+  /**
+   * Read the grid side record of a resolved node (or of its resolved
+   * pseudo-element when `pseudoElement` is given, e.g. `'::before'`).
+   * Returns null when the node is not resolved, is not an element, was
+   * dropped from the cache, or has no effective grid-related declaration
+   * (display grid/inline-grid, any `grid-*` longhand or the alignment
+   * keywords used by grid layout). The returned object is the cached side
+   * record; its shape and defaults are described in the module header.
+   *
+   * @param {object} node
+   * @param {string} [pseudoElement]
+   * @returns {object|null}
+   */
+  getGridStyle(node, pseudoElement) {
+    const entry = this._lookupSideEntry(node, pseudoElement);
+    return entry ? entry.gridStyle : null;
+  }
+
+  /**
+   * Read the box-extras side record of a resolved node (or of its resolved
+   * pseudo-element when `pseudoElement` is given). Covers `object-fit`,
+   * `object-position`, structured `clip-path`, parsed `filter` /
+   * `backdrop-filter` function chains, `font-variant-numeric` keywords and
+   * the verbatim `animation` / `transition` declarations. Returns null when
+   * the node is not resolved, is not an element, was dropped from the cache,
+   * or none of those properties is effective on it. Shape and defaults are
+   * described in the module header.
+   *
+   * @param {object} node
+   * @param {string} [pseudoElement]
+   * @returns {object|null}
+   */
+  getBoxExtras(node, pseudoElement) {
+    const entry = this._lookupSideEntry(node, pseudoElement);
+    return entry ? entry.boxExtras : null;
   }
 
   /** Clear cached entries (side tables stay valid and deduplicated). */
