@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createGlyphAtlas } from '../../src/air-font/glyph-atlas.mjs';
-import { invalidateAtlasContent } from '../../src/air-assembly/atlas-tracker.mjs';
+import { invalidateAtlasContent, trackAtlasMutations } from '../../src/air-assembly/atlas-tracker.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import { createAssemblyTexturePipeline } from '../../src/air-assembly/texture-pipeline.mjs';
@@ -391,4 +391,67 @@ test('assembly glyph texture upload is observable in GL calls after text mutatio
   } finally {
     closeHandle(handle);
   }
+});
+
+test('tracker on custom atlas without getPages preserves return values and exceptions', () => {
+  const fakeAtlas = {
+    addGlyph(x) {
+      return { ok: true, x };
+    },
+    clear() {
+      throw new Error('boom');
+    },
+  };
+  const tracker = trackAtlasMutations(fakeAtlas);
+  assert.ok(tracker, 'tracker installed on custom atlas');
+  assert.equal(tracker.tracksPages, false, 'no getPages support detected');
+  assert.deepEqual(fakeAtlas.addGlyph(42), { ok: true, x: 42 }, 'addGlyph return value preserved without getPages');
+  assert.throws(() => fakeAtlas.clear(), /boom/, 'clear() exception propagates instead of being swallowed');
+  const generationBefore = tracker.generation;
+  const invalidationBefore = tracker.invalidation;
+  fakeAtlas.addGlyph(7);
+  assert.ok(tracker.invalidation > invalidationBefore, 'untracked mutations conservatively invalidate all pages');
+  assert.ok(tracker.generation > generationBefore, 'untracked mutations advance generation');
+});
+
+test('tracker preserves addGlyph return value when getPages throws transiently', () => {
+  const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64, padding: 2, maxPages: 2 });
+  const tracker = trackAtlasMutations(atlas);
+  assert.equal(tracker.tracksPages, true, 'real atlas tracks pages');
+  const originalGetPages = atlas.getPages;
+  let throwNow = false;
+  atlas.getPages = function stubbedGetPages() {
+    if (throwNow) throw new Error('transient getPages failure');
+    return originalGetPages.call(atlas);
+  };
+  try {
+    throwNow = true;
+    const result = atlas.addGlyph(makeAtlasGlyph('transientA', 65, 16, 16, 90));
+    assert.ok(result, 'addGlyph return value preserved despite getPages throwing');
+    assert.equal(result.width, 16, 'addGlyph succeeded while getPages threw');
+    assert.equal(atlas.getGlyph('transientA').x, result.x, 'glyph recorded in atlas');
+    const generationBefore = tracker.generation;
+    atlas.addGlyph(makeAtlasGlyph('transientB', 66, 16, 16, 95));
+    assert.ok(tracker.generation > generationBefore, 'generation advances on untracked mutation');
+  } finally {
+    atlas.getPages = originalGetPages;
+    throwNow = false;
+  }
+  const after = atlas.addGlyph(makeAtlasGlyph('transientC', 67, 16, 16, 100));
+  assert.ok(after, 'tracked addGlyph still returns a value after getPages restored');
+  assert.equal(after.width, 16, 'tracked addGlyph result intact');
+});
+
+test('duplicate addGlyph on tracked atlas preserves return value without advancing generation', () => {
+  const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64, padding: 2, maxPages: 2 });
+  const tracker = trackAtlasMutations(atlas);
+  const first = atlas.addGlyph(makeAtlasGlyph('dup', 65, 16, 16, 50));
+  assert.ok(first, 'first addGlyph returns a value');
+  assert.equal(first.width, 16, 'first addGlyph result intact');
+  const generationAfterFirst = tracker.generation;
+  assert.ok(generationAfterFirst > 0, 'first mutation advances generation');
+  const duplicate = atlas.addGlyph(makeAtlasGlyph('dup', 65, 16, 16, 50));
+  assert.ok(duplicate, 'duplicate addGlyph returns cached glyph info');
+  assert.equal(duplicate.width, 16, 'duplicate addGlyph result intact');
+  assert.equal(tracker.generation, generationAfterFirst, 'duplicate addGlyph leaves generation unchanged');
 });

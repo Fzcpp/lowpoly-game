@@ -142,25 +142,25 @@ export function trackAtlasMutations(atlas) {
           // No page snapshot support: conservatively invalidate every page on any mutation.
           invalidation += 1;
           generation += 1;
-          return;
-        }
-        const after = snapshotPages(atlas);
-        if (!after) {
-          invalidation += 1;
-          generation += 1;
-          return;
-        }
-        const beforeByPage = new Map();
-        for (const state of before) beforeByPage.set(state.page, state);
-        let changed = after.length !== before.length;
-        for (const state of after) {
-          const previous = beforeByPage.get(state.page);
-          if (!previous || !samePageState(previous, state)) {
-            markPage(state.page);
-            changed = true;
+        } else {
+          const after = snapshotPages(atlas);
+          if (!after) {
+            invalidation += 1;
+            generation += 1;
+          } else {
+            const beforeByPage = new Map();
+            for (const state of before) beforeByPage.set(state.page, state);
+            let changed = after.length !== before.length;
+            for (const state of after) {
+              const previous = beforeByPage.get(state.page);
+              if (!previous || !samePageState(previous, state)) {
+                markPage(state.page);
+                changed = true;
+              }
+            }
+            if (changed) generation += 1;
           }
         }
-        if (changed) generation += 1;
       }
     };
   }
