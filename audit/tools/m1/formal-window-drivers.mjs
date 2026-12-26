@@ -1128,16 +1128,16 @@ function validateVsChromeArmValue(raw, anchor, errors) {
     shapeErr(errors, 'golden-kind-invalid', 'vsChrome.goldenKind', `goldenKind 必须等于 ${JSON.stringify(M1_GOLDEN_KIND)}（拒绝 dom-mirror 等合成参考证据，收到 ${describeValue(kind.value)}）`);
   }
   const sourceField = ownFieldSafe(raw, 'goldenSource');
-  if (sourceField.present && !isNonEmptyString(sourceField.value)) {
-    shapeErr(errors, 'invalid-type', 'vsChrome.goldenSource', `vsChrome.goldenSource 若提供必须为非空字符串（收到 ${describeValue(sourceField.value)}）`);
+  if (!sourceField.present) {
+    shapeErr(errors, 'invalid-type', 'vsChrome.goldenSource', 'vsChrome.goldenSource 缺失（正式 official golden 必须携带来源声明；M335 builder 要求 goldenSource 为非空字符串）');
+  } else if (!isNonEmptyString(sourceField.value)) {
+    shapeErr(errors, 'invalid-type', 'vsChrome.goldenSource', `vsChrome.goldenSource 必须为非空字符串（收到 ${describeValue(sourceField.value)}）`);
   }
   const hashField = ownFieldSafe(raw, 'goldenCorpusHash');
-  if (hashField.present) {
-    if (hashField.value === null || hashField.value === '') {
-      shapeErr(errors, 'golden-corpus-hash-missing', 'vsChrome.goldenCorpusHash', 'vsChrome.goldenCorpusHash 为空/null（正式 official golden 必须携带非空 corpusHash；M335 builder 在 corpus manifest 缺 corpusHash 时输出 null）');
-    } else if (!isNonEmptyString(hashField.value)) {
-      shapeErr(errors, 'invalid-type', 'vsChrome.goldenCorpusHash', `vsChrome.goldenCorpusHash 必须为非空字符串（收到 ${describeValue(hashField.value)}）`);
-    }
+  if (!hashField.present || hashField.value === null || hashField.value === '') {
+    shapeErr(errors, 'golden-corpus-hash-missing', 'vsChrome.goldenCorpusHash', 'vsChrome.goldenCorpusHash 缺失/为空/null（正式 official golden 必须携带非空 corpusHash；M335 builder 在 corpus manifest 缺 corpusHash 时输出 null）');
+  } else if (!isNonEmptyString(hashField.value)) {
+    shapeErr(errors, 'invalid-type', 'vsChrome.goldenCorpusHash', `vsChrome.goldenCorpusHash 必须为非空字符串（收到 ${describeValue(hashField.value)}）`);
   }
   const envField = ownFieldSafe(raw, 'goldenEnvironment');
   if (!envField.present) {

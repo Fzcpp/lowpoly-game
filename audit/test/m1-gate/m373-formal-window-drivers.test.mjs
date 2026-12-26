@@ -1157,6 +1157,8 @@ test('m373: runVsChromeArm raw arm mutations fail closed (golden provenance/kind
     ['goldenKind 缺失', (a) => { delete a.goldenKind; }, 'golden-kind-missing'],
     ['goldenKind 非字符串', (a) => { a.goldenKind = true; }, 'golden-kind-invalid'],
     ['goldenCorpusHash null', (a) => { a.goldenCorpusHash = null; }, 'golden-corpus-hash-missing'],
+    ['goldenCorpusHash 缺失', (a) => { delete a.goldenCorpusHash; }, 'golden-corpus-hash-missing'],
+    ['goldenSource 缺失', (a) => { delete a.goldenSource; }, 'invalid-output'],
     ['goldenSource 非字符串', (a) => { a.goldenSource = 42; }, 'invalid-output'],
     ['goldenEnvironment 缺失', (a) => { delete a.goldenEnvironment; }, 'environment-invalid'],
     ['goldenEnvironment linux', (a) => { a.goldenEnvironment.os = { platform: 'linux', arch: 'x64' }; }, 'environment-invalid'],
@@ -1187,6 +1189,35 @@ test('m373: runVsChromeArm raw arm mutations fail closed (golden provenance/kind
   await expectDriverError(
     () => createM1FormalWindowDrivers({ prepare: { manifest }, vsChrome: { runner: async () => { throw new Error('vs runner boom'); } } }).runVsChromeArm({}),
     'vs-chrome-runner-threw',
+    'runVsChromeArm',
+  );
+  // runner(ctx) 路径同样强制 goldenCorpusHash/goldenSource 存在且非空（P2-1）
+  await expectDriverError(
+    () => createM1FormalWindowDrivers({
+      prepare: { manifest },
+      vsChrome: {
+        runner: async () => {
+          const a = makeVsChromeArm(manifest);
+          delete a.goldenCorpusHash;
+          return a;
+        },
+      },
+    }).runVsChromeArm({}),
+    'golden-corpus-hash-missing',
+    'runVsChromeArm',
+  );
+  await expectDriverError(
+    () => createM1FormalWindowDrivers({
+      prepare: { manifest },
+      vsChrome: {
+        runner: async () => {
+          const a = makeVsChromeArm(manifest);
+          delete a.goldenSource;
+          return a;
+        },
+      },
+    }).runVsChromeArm({}),
+    'invalid-output',
     'runVsChromeArm',
   );
 });
