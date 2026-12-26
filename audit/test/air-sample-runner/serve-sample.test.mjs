@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -17,6 +17,41 @@ import {
 } from '../../tools/air-sample-runner/serve-sample.mjs';
 import { renderRunnerPage } from '../../tools/air-sample-runner/runner-page.mjs';
 import { makeGameDirFiles } from './fixtures.mjs';
+
+function rawHttpGetStatus(port, rawPath) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: '127.0.0.1', port }, () => {
+      socket.write(`GET ${rawPath} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`);
+    });
+    let data = '';
+    socket.on('data', (chunk) => { data += chunk.toString('latin1'); });
+    socket.on('error', reject);
+    socket.on('end', () => {
+      const m = /^HTTP\/1\.[01]\s+(\d{3})/.exec(data);
+      if (!m) reject(new Error(`malformed HTTP response: ${data.slice(0, 80)}`));
+      else resolve(Number(m[1]));
+    });
+  });
+}
+
+function tryCreateDirLink(target, linkPath) {
+  for (const type of ['junction', 'dir']) {
+    try {
+      fs.symlinkSync(target, linkPath, type);
+      return true;
+    } catch {
+      // Try the next link type; some filesystems forbid symlinks.
+    }
+  }
+  return false;
+}
+
+function writeGameSite(dir, files) {
+  fs.mkdirSync(dir, { recursive: true });
+  for (const [name, content] of Object.entries(files)) {
+    fs.writeFileSync(path.join(dir, name), content, 'utf8');
+  }
+}
 
 const GAME_DIR_OPT = { gameId: 'brick-breaker', gameDir: 'C:/fake/games/brick-breaker/site' };
 
@@ -108,7 +143,20 @@ test('serve-sample: resolveSamplePath maps runner, game, src, crates, tools moun
   assert.equal(tools.ok, true);
   assert.equal(tools.mount, 'tools');
 
-  assert.equal(resolveSamplePath('/game/other/index.html', GAME_DIR_OPT).status, 404);
+  // Any valid game id maps to <gamesRoot>/<id>/site; invalid ids and unknown mounts are refused.
+  const otherGame = resolveSamplePath('/game/fruit-ninja/index.html', {
+    ...GAME_DIR_OPT,
+    gamesRoot: 'C:/fake/games',
+  });
+  assert.equal(otherGame.ok, true);
+  assert.equal(otherGame.mount, 'game');
+  assert.equal(otherGame.requestedGameId, 'fruit-ninja');
+  assert.equal(path.resolve(otherGame.filePath), path.resolve('C:/fake/games/fruit-ninja/site/index.html'));
+  const mountedGame = resolveSamplePath('/game/brick-breaker/index.html', { ...GAME_DIR_OPT, gamesRoot: 'C:/fake/games' });
+  assert.equal(mountedGame.requestedGameId, 'brick-breaker');
+  assert.equal(path.resolve(mountedGame.filePath), path.resolve('C:/fake/games/brick-breaker/site/index.html'));
+  assert.equal(resolveSamplePath('/game/bad!id/index.html', GAME_DIR_OPT).status, 403);
+  assert.equal(resolveSamplePath('/game/', GAME_DIR_OPT).status, 404);
   assert.equal(resolveSamplePath('/unknown/path', GAME_DIR_OPT).status, 404);
 });
 
@@ -170,20 +218,21 @@ test('serve-sample: HTTP serves runner page, game files, src/crates/tools with n
   });
 });
 
-test('serve-sample: HTTP refuses traversal attempts and unknown mounts over the wire', async () => {
+test('serve-sample: HTTP refuses raw traversal with 403 and unknown mounts over the wire', async () => {
   await withTempGameDir(async (gameDir) => {
-    const srv = await startSampleServer({ gameDir, gameId: 'brick-breaker', port: 0, host: '127.0.0.1' });
+    const srv = await startSampleServer({
+      gameDir,
+      gameId: 'brick-breaker',
+      gamesRoot: path.join(gameDir, '..', 'no-games'),
+      port: 0,
+      host: '127.0.0.1',
+    });
     try {
-      // Raw HTTP requests preserve the un-normalized path (fetch() would collapse .. itself;
-      // the server-side 403 for raw attacks is pinned by the resolver tests above).
-      const rawStatus = await new Promise((resolve, reject) => {
-        const req = http.get(`${srv.url}/game/brick-breaker/../secret.txt`, (res) => {
-          res.resume();
-          res.on('end', () => resolve(res.statusCode));
-        });
-        req.on('error', reject);
-      }).catch(() => null);
-      assert.ok(rawStatus === 403 || rawStatus === 404, `expected refusal, got ${rawStatus}`);
+      // Raw sockets preserve the un-normalized path (fetch/http.get collapse `..` client-side).
+      assert.equal(await rawHttpGetStatus(srv.port, '/game/brick-breaker/../secret.txt'), 403);
+      assert.equal(await rawHttpGetStatus(srv.port, '/game/brick-breaker/%2e%2e/secret.txt'), 403);
+      assert.equal(await rawHttpGetStatus(srv.port, '/src/../tools/air-sample-runner/browser-boot.mjs'), 403);
+      assert.equal(await rawHttpGetStatus(srv.port, '/game/brick-breaker/%zz.txt'), 400);
 
       const otherGame = await fetch(`${srv.url}/game/other/index.html`);
       assert.equal(otherGame.status, 404);
@@ -195,6 +244,102 @@ test('serve-sample: HTTP refuses traversal attempts and unknown mounts over the 
       await srv.close();
     }
   });
+});
+
+test('serve-sample: HTTP serves any valid ?game=<id> from the configured games root', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'air-sample-multi-'));
+  const gamesRoot = path.join(root, 'games');
+  writeGameSite(path.join(gamesRoot, 'brick-breaker', 'site'), {
+    ...makeGameDirFiles(),
+    'game.js': 'globalThis.__whichGame = "brick-breaker";',
+  });
+  writeGameSite(path.join(gamesRoot, 'fruit-ninja', 'site'), {
+    'index.html': '<!doctype html><html><body><canvas id="fruit"></canvas></body></html>',
+    'game.js': 'globalThis.__whichGame = "fruit-ninja";',
+  });
+  const srv = await startSampleServer({
+    gameId: 'brick-breaker',
+    gameDir: path.join(gamesRoot, 'brick-breaker', 'site'),
+    gamesRoot,
+    port: 0,
+    host: '127.0.0.1',
+  });
+  try {
+    const runnerRes = await fetch(`${srv.url}/runner?game=fruit-ninja`);
+    assert.equal(runnerRes.status, 200);
+    const html = await runnerRes.text();
+    assert.ok(html.includes('/game/fruit-ninja/'));
+
+    const fruitJs = await fetch(`${srv.url}/game/fruit-ninja/game.js?v=30`);
+    assert.equal(fruitJs.status, 200);
+    assert.ok((await fruitJs.text()).includes('fruit-ninja'));
+
+    const brickJs = await fetch(`${srv.url}/game/brick-breaker/game.js`);
+    assert.equal(brickJs.status, 200);
+    assert.ok((await brickJs.text()).includes('brick-breaker'));
+
+    const ghost = await fetch(`${srv.url}/game/ghost/game.js`);
+    assert.equal(ghost.status, 404);
+    assert.equal(await rawHttpGetStatus(srv.port, '/game/bad!id/index.html'), 403);
+  } finally {
+    await srv.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('serve-sample: HTTP allows GET/HEAD only and HEAD carries headers without a body', async () => {
+  await withTempGameDir(async (gameDir) => {
+    const srv = await startSampleServer({
+      gameDir,
+      gamesRoot: path.join(gameDir, '..', 'no-games'),
+      gameId: 'brick-breaker',
+      port: 0,
+      host: '127.0.0.1',
+    });
+    try {
+      const post = await fetch(`${srv.url}/game/brick-breaker/game.js`, { method: 'POST' });
+      assert.equal(post.status, 405);
+      assert.equal(post.headers.get('allow'), 'GET, HEAD');
+
+      const head = await fetch(`${srv.url}/game/brick-breaker/game.js`, { method: 'HEAD' });
+      assert.equal(head.status, 200);
+      assert.equal(head.headers.get('cache-control'), 'no-store');
+      assert.ok(Number(head.headers.get('content-length')) > 0);
+      assert.equal((await head.arrayBuffer()).byteLength, 0);
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
+test('serve-sample: HTTP refuses symlink/junction escapes through realpath guard', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'air-sample-link-'));
+  try {
+    const gameDir = path.join(root, 'site');
+    const outside = path.join(root, 'outside');
+    writeGameSite(gameDir, makeGameDirFiles());
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret', 'utf8');
+    if (!tryCreateDirLink(outside, path.join(gameDir, 'escape'))) {
+      t.skip('directory symlinks/junctions are unavailable on this filesystem');
+      return;
+    }
+    const srv = await startSampleServer({
+      gameDir,
+      gamesRoot: path.join(root, 'no-games'),
+      gameId: 'brick-breaker',
+      port: 0,
+      host: '127.0.0.1',
+    });
+    try {
+      const res = await fetch(`${srv.url}/game/brick-breaker/escape/secret.txt`);
+      assert.equal(res.status, 403);
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('serve-sample: startSampleServer honors a configured port and custom runner renderer', async () => {

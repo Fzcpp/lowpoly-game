@@ -3,7 +3,10 @@
  *
  * Serves, over one loopback HTTP origin:
  *   `/runner` (or `/`)          -> generated runner page (`runner-page.mjs`)
- *   `/game/<id>/...`            -> the sample game site directory
+ *   `/game/<id>/...`            -> the sample game site directory: the server's mounted `gameId`
+ *                                  maps to its configured `gameDir`; any other valid `<id>`
+ *                                  maps to `<gamesRoot>/<id>/site` (so `?game=<id>` on the
+ *                                  runner page works without restarting the server)
  *   `/src/...`                  -> `audit/src/...` (browser ESM for the boot + webhost stack)
  *   `/crates/...`               -> `audit/crates/...` (e.g. audit_font_shaper.wasm)
  *   `/tools/air-sample-runner/...` -> `audit/tools/air-sample-runner/...` (browser-boot.mjs)
@@ -164,14 +167,17 @@ export function resolveGameSiteDir(gameId, options = {}) {
 
 /**
  * Pure request-path resolver. `options`:
- *   { gameDir }          — served at `/game/<gameId>/...`; defaults resolved from gameId
- *   { gameId }           — URL id (default `brick-breaker`)
- *   { gamesRoot }        — games root for the default `gameDir` (default `../games`)
+ *   { gameDir }          — mounted game site served at `/game/<gameId>/...`; defaults resolved
+ *                          from gameId/gamesRoot
+ *   { gameId }           — mounted URL id (default `brick-breaker`)
+ *   { gamesRoot }        — games root for both the default `gameDir` and any other valid
+ *                          `/game/<id>/...` request (`<gamesRoot>/<id>/site`; default `../games`)
  *   { auditRoot }        — audit tree root (default this repo's audit root)
  *   { toolsRoot }        — air-sample-runner tools dir (default this module's directory)
- * Returns `{ ok: true, filePath, rootDir, relativePath, mount }` or
- * `{ ok: false, status, reason }`. The generated runner page resolves as
- * `{ ok: true, virtualRunner: true, mount: 'runner', relativePath }` (no filePath).
+ * Returns `{ ok: true, filePath, rootDir, relativePath, mount }` (game mount results also carry
+ * `requestedGameId` and `scopedRoot` for non-mounted ids) or `{ ok: false, status, reason }`.
+ * The generated runner page resolves as `{ ok: true, virtualRunner: true, mount: 'runner',
+ * relativePath }` (no filePath).
  *
  * Query strings are stripped for resolution (cache-busting `?v=` never changes the file),
  * but `?v=` is still surfaced via `cacheBust` for diagnostics.
@@ -223,12 +229,41 @@ export function resolveSamplePath(rawUrl, options = {}) {
   let rel = '';
 
   if (segments[0] === 'game') {
-    if (segments.length < 2 || segments[1] !== gameId) {
+    if (segments.length < 2) {
       return { ok: false, status: 404, reason: 'unknown sample game' };
     }
+    const requestedGameId = segments[1];
+    if (!GAME_ID_PATTERN.test(requestedGameId)) {
+      return { ok: false, status: 403, reason: 'invalid sample game id' };
+    }
     mount = 'game';
-    mountDir = gameDir;
+    let scopedRoot = null;
+    if (requestedGameId === gameId) {
+      mountDir = gameDir;
+    } else {
+      const gamesRoot = path.resolve(options.gamesRoot || path.resolve(AUDIT_ROOT, '..', 'games'));
+      mountDir = path.resolve(gamesRoot, requestedGameId, 'site');
+      if (!isPathInside(gamesRoot, mountDir)) {
+        return { ok: false, status: 403, reason: 'resolved game site escapes games root' };
+      }
+      scopedRoot = gamesRoot;
+    }
     rel = segments.slice(2).join('/') || 'index.html';
+    const filePath = path.resolve(mountDir, rel);
+    if (!isPathInside(mountDir, filePath)) {
+      return { ok: false, status: 403, reason: 'resolved path escapes mount root' };
+    }
+    return {
+      ok: true,
+      filePath,
+      rootDir: mountDir,
+      relativePath: rel,
+      mount,
+      requestedGameId,
+      scopedRoot,
+      cacheBust,
+      query,
+    };
   } else if (segments[0] === 'src' || segments[0] === 'crates') {
     mount = segments[0];
     mountDir = auditRoot;
@@ -339,6 +374,13 @@ export function createSampleRequestHandler(options = {}) {
       if (!isPathInside(realRoot, realFile)) {
         sendText(res, 403, 'forbidden: symlink escapes root\n');
         return;
+      }
+      if (resolved.scopedRoot) {
+        const realScopedRoot = fs.realpathSync(resolved.scopedRoot);
+        if (!isPathInside(realScopedRoot, realRoot)) {
+          sendText(res, 403, 'forbidden: game site escapes games root\n');
+          return;
+        }
       }
     } catch (err) {
       const code = err && err.code === 'ENOENT' ? 404 : 403;

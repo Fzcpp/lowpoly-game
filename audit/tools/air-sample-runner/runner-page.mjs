@@ -9,11 +9,14 @@
  * (`#air-canvas`), which is the zero-DOM evidence baseline the Node runner checks.
  *
  * Query parameters (all optional):
- *   ?game=<id>            sample game id served under `/game/<id>/` (default from the server)
+ *   ?game=<id>            sample game id served under `/game/<id>/` (default from the server);
+ *                         any valid id is served from the configured games root (`games/<id>/site`)
  *   ?v=<cache-bust>       forwarded cache-bust stamp (cosmetic; server serves no-store anyway)
  *   ?width=&height=&dpr=  runner viewport (default 1000x900 dpr 1)
  *   ?min-frames=<n>       rendered frames required for `window.__airSample.ready`
  *   ?timeout-ms=<ms>      boot frame wait budget
+ *   ?script-errors=<mode> `throw` (default, fail-closed) or `record` (still fails closed on
+ *                         failed-script/boot-error diagnostics)
  *   ?shaper=<url>         FontShaper wasm URL override
  *
  * Pure Node (no browser access): `node:test` unit tests assert the page contract without a
@@ -21,7 +24,6 @@
  * escaped before interpolation.
  */
 
-export const RUNNER_PAGE_TEMPLATE_PATH = '/__air-sample-runner/page';
 export const DEFAULT_RUNNER_VIEWPORT = Object.freeze({ width: 1000, height: 900, dpr: 1 });
 export const DEFAULT_RUNNER_GAME_ID = 'brick-breaker';
 export const RUNNER_BOOT_MODULE_PATH = '/tools/air-sample-runner/browser-boot.mjs';
@@ -73,6 +75,8 @@ export function resolveRunnerConfig(options = {}) {
     height: positiveInt(query.height, DEFAULT_RUNNER_VIEWPORT.height),
     dpr: positiveNumber(query.dpr, DEFAULT_RUNNER_VIEWPORT.dpr),
   };
+  const rawScriptErrors = typeof query['script-errors'] === 'string' ? query['script-errors'] : '';
+  const scriptErrors = rawScriptErrors === 'record' || rawScriptErrors === 'throw' ? rawScriptErrors : 'throw';
   return {
     gameId,
     gameBaseUrl,
@@ -80,6 +84,7 @@ export function resolveRunnerConfig(options = {}) {
     viewport,
     minFrames: positiveInt(query['min-frames'], 3),
     timeoutMs: positiveInt(query['timeout-ms'], 15000),
+    scriptErrors,
     shaperUrl: typeof query.shaper === 'string' && query.shaper.length > 0 ? query.shaper : null,
     cacheBust: typeof query.v === 'string' && query.v.length > 0 ? query.v : null,
     gameDir: typeof options.gameDir === 'string' && options.gameDir.length > 0 ? options.gameDir : null,
@@ -97,6 +102,7 @@ export function renderRunnerPage(options = {}) {
     viewport: cfg.viewport,
     minFrames: cfg.minFrames,
     timeoutMs: cfg.timeoutMs,
+    scriptErrors: cfg.scriptErrors,
     ...(cfg.shaperUrl ? { shaperUrl: cfg.shaperUrl } : {}),
   });
   const lines = [

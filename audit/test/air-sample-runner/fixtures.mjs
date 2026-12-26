@@ -131,6 +131,7 @@ export function createFakeCdpClient(options = {}) {
     },
     async send(method, params = {}, sessionId) {
       calls.push({ method, params, sessionId });
+      if (typeof options.onSend === 'function') options.onSend(client, method, params, sessionId);
       switch (method) {
         case 'Target.getTargets':
           return { targetInfos: [{ targetId: 'fake-page-1', type: 'page' }] };
@@ -314,6 +315,10 @@ export function createFakePageGlobals(options = {}) {
 }
 
 /** Fake `createAirGameBoot` factory recording its input and simulating frame accrual. */
+function framesOf(options) {
+  return options.frames !== undefined ? options.frames : 5;
+}
+
 export function createFakeBootFactory(options = {}) {
   const calls = [];
   const instances = [];
@@ -337,16 +342,17 @@ export function createFakeBootFactory(options = {}) {
         return { rendered: true };
       },
       getDiagnostics() {
-        const frames = options.frames !== undefined ? options.frames : 5;
+        if (typeof options.diagnostics === 'function') return options.diagnostics(input, framesOf(options));
+        const frames = framesOf(options);
         return {
           version: 'air-web-boot/1',
-          state: 'ready',
+          state: options.state || 'ready',
           mode: options.mode || 'canvas2d',
           baseUrl: input.baseUrl,
           viewport: { width: 1000, height: 900, dpr: 1 },
           frames: { renderCalls: frames, renderedFrames: frames, uploadedFrames: frames, presentedFrames: frames },
-          scripts: { executed: 1, failed: 0, skipped: 0, stopped: false, entries: [] },
-          errors: [],
+          scripts: options.scripts || { executed: 1, failed: 0, skipped: 0, stopped: false, entries: [] },
+          errors: options.errors || [],
         };
       },
       dispose() {

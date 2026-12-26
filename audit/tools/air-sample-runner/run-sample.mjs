@@ -4,29 +4,37 @@
  * Serves a sample game site (default `games/brick-breaker/site` via `--game` /
  * `--game-dir`) plus the audit `src/` + `crates/` ESM trees with `serve-sample.mjs`, launches
  * local Chrome headless with an isolated temporary `--user-data-dir` under OS Temp, attaches
- * over Chrome DevTools Protocol using Node built-ins only (global `WebSocket` + `fetch`, no
- * Playwright, no third-party dependencies), navigates to the generated runner page, evaluates
- * until `window.__airSample.ready` is set, then collects:
+ * over Chrome DevTools Protocol using Node built-ins only (`fetch` + a WebSocket implementation:
+ * injected `deps.WebSocket`, the host global `WebSocket` on Node >= 22, or the built-in RFC 6455
+ * client in `ws-client.mjs` over `node:net`/`node:crypto` so Node 20 works without
+ * `--experimental-websocket`; no Playwright, no third-party dependencies), navigates to the
+ * generated runner page, evaluates until `window.__airSample.ready` is set, then collects:
  *   - `window.__airSample` (ready / error / diagnostics / zeroDom / frameCount / mode)
  *   - live page DOM probe (`window.__airSampleProbe()`)
  *   - CDP `Runtime.consoleAPICalled` errors + `Runtime.exceptionThrown` page errors
  *   - `Page.captureScreenshot` PNG bytes
+ * The runner viewport `--width/--height/--dpr` is applied to Chrome itself
+ * (`--force-device-scale-factor=<dpr>` + `Emulation.setDeviceMetricsOverride`) as well as to the
+ * page config. Evidence fails closed: missing / failed game scripts (`diagnostics.scripts.failed`
+ * > 0), boot diagnostics errors (`diagnostics.errors` non-empty, `errorCount > 0`), or a
+ * `sample.error` while `ready === true` all fail the report.
  * Pure helpers (Chrome resolution, CDP client, slot guard, child termination, profile cleanup)
  * are reused by import from `tools/air-demo/run-headless.mjs`; that module is never edited.
  *
- * The report is written only under `out/` (default `<repo>/out/air-sample-runner/<game>/report.json`,
- * or `--out <path>`); `reports/` is refused fail-closed (case-insensitive, including alias
- * parameters). Exit codes: 0 = sample ready with zero-DOM evidence clean, 1 = any failure.
- * Exit code 2 = usage/config refusal (unknown arguments, refused output path).
- *
- * This task ships pure-Node tests with fake CDP/server/page doubles only; launching Chrome is
- * exercised by later M-R1 runs, not here.
+ * The report is written only under an `out/` directory (default
+ * `<repo>/out/air-sample-runner/<game>/report.json`, or `--out <path>` inside `out/`); `reports/`
+ * is refused fail-closed (case-insensitive, including alias parameters), paths outside an `out/`
+ * directory are refused, and input-protected inputs (resolved game site, games root, audit
+ * `src`/`crates`/`tools`/`test`/`reports`/`docs`) are never overwritten; existing ancestor
+ * symlinks/junctions are canonicalized (`realpath`) before the checks. Exit codes: 0 = sample
+ * ready with zero-DOM evidence clean, 1 = any failure, 2 = usage/config refusal (unknown
+ * arguments, refused output path).
  *
  * Usage:
  *   node tools/air-sample-runner/run-sample.mjs [--game <id>] [--game-dir <dir>]
- *     [--chrome <path>] [--out <report.json>] [--screenshot <shot.png>]
+ *     [--games-root <dir>] [--chrome <path>] [--out <report.json>] [--screenshot <shot.png>]
  *     [--timeout-ms <ms>] [--width W --height H] [--dpr N] [--min-frames N]
- *     [--keep-profile] [--ignore-browser-locks]
+ *     [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
  *
  * Environment:
  *   CHROME   path to Chrome executable (fallback when --chrome omitted)
@@ -36,7 +44,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startSampleServer, validateGameId, AUDIT_ROOT } from './serve-sample.mjs';
+import { startSampleServer, validateGameId, resolveGameSiteDir, AUDIT_ROOT } from './serve-sample.mjs';
+import { resolveCdpWebSocketCtor } from './ws-client.mjs';
 import {
   resolveChromePath,
   buildChromeArgs,
@@ -86,51 +95,91 @@ function positiveNumber(raw, fallback) {
 }
 
 /**
- * Default `out/` root for sample reports: `<audit>/out/air-sample-runner`. Anchored at this
- * module's audit root (not cwd) so relative `--game brick-breaker` invocations from any
- * directory still write beside the audit tree and never under `reports/`.
+ * Default `out/` root for sample reports: `<audit>/out/air-sample-runner` (or `options.outRoot`).
+ * Anchored at this module's audit root (not cwd) so relative `--game brick-breaker` invocations
+ * from any directory still write beside the audit tree and never under `reports/`.
  */
-export function defaultOutDirForGame(gameDir, options = {}) {
-  const root = options.outRoot
+export function defaultOutDirForGame(options = {}) {
+  const root = options && options.outRoot
     ? path.resolve(String(options.outRoot))
     : path.resolve(AUDIT_ROOT, 'out', 'air-sample-runner');
   return root;
 }
 
 /**
- * Guard: reports must never be written under any `reports/` tree, and must never overwrite the
- * game site / audit source inputs. Windows case-insensitive comparison; `reports` is matched
- * as a whole path segment (also `report`, `report.json` basenames are refused). All alias
- * parameters (`--out`, `--screenshot`, positional) flow through this single check.
+ * Canonicalize a path against existing filesystem ancestors: resolves the deepest existing
+ * ancestor through `realpathSync` and re-appends the not-yet-existing tail. Used by the output
+ * guard so symlinks/junctions into `reports/` or protected inputs cannot bypass the checks.
+ */
+export function canonicalizePathForGuard(targetPath) {
+  const resolved = path.resolve(targetPath);
+  let current = resolved;
+  const tail = [];
+  for (;;) {
+    try {
+      const real = fs.realpathSync(current);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function directorySegmentsLower(resolvedPath) {
+  const segments = path.resolve(resolvedPath).split(/[\\/]+/).filter(Boolean);
+  return segments.slice(0, -1).map((s) => s.toLowerCase());
+}
+
+function assertNoReportsSegment(resolvedPath) {
+  const lowered = path.resolve(resolvedPath).split(/[\\/]+/).filter(Boolean).map((s) => s.toLowerCase());
+  const dirSegments = lowered.slice(0, -1);
+  for (const segment of dirSegments) {
+    if (segment === 'reports') {
+      throw new Error(`refusing to write sample report under reports/: ${resolvedPath}`);
+    }
+  }
+  if ((lowered[lowered.length - 1] || '') === 'reports') {
+    throw new Error(`refusing to write sample report under reports/: ${resolvedPath}`);
+  }
+}
+
+/**
+ * Guard: sample outputs must live inside an `out/` directory, must never be written under any
+ * `reports/` tree, and must never overwrite the game site / audit source inputs. Windows
+ * case-insensitive comparison; `reports` is matched as a whole path segment (also a `reports`
+ * basename). Lexical and realpath-canonicalized paths are both checked so symlinks/junctions
+ * into `reports/`, protected inputs, or outside `out/` are refused. All alias parameters
+ * (`--out`, `--screenshot`, positional) flow through this single check.
  */
 export function assertReportPathAllowed(reportPath, options = {}) {
   if (typeof reportPath !== 'string' || reportPath.trim() === '') {
     throw new TypeError('report path is required');
   }
   const resolved = path.resolve(reportPath);
-  const segments = resolved.split(/[\\/]+/).filter(Boolean);
-  const lowered = segments.map((s) => s.toLowerCase());
-  // Only directory segments count: a file literally named report.json under out/ is the
-  // default output shape and must not trip the reports/ guard.
-  const dirSegments = lowered.slice(0, -1);
-  for (const segment of dirSegments) {
-    if (segment === 'reports') {
-      throw new Error(`refusing to write sample report under reports/: ${resolved}`);
+  const canonical = canonicalizePathForGuard(resolved);
+  const candidates = canonical.toLowerCase() === resolved.toLowerCase() ? [resolved] : [resolved, canonical];
+
+  for (const candidate of candidates) {
+    assertNoReportsSegment(candidate);
+    if (!directorySegmentsLower(candidate).includes('out')) {
+      throw new Error(`refusing to write sample output outside an out/ directory: ${candidate}`);
     }
   }
-  const basename = lowered[lowered.length - 1] || '';
-  if (basename === 'reports') {
-    throw new Error(`refusing to write sample report under reports/: ${resolved}`);
-  }
+
   const protectedDirs = Array.isArray(options.protectedDirs) ? options.protectedDirs : [];
   for (const dir of protectedDirs) {
     if (typeof dir !== 'string' || dir.trim() === '') continue;
     const protectedResolved = path.resolve(dir);
-    if (isPathInsideCaseInsensitive(protectedResolved, resolved)) {
-      throw new Error(`refusing to overwrite input-protected path: ${resolved} (under ${protectedResolved})`);
-    }
-    if (path.resolve(resolved) === protectedResolved) {
-      throw new Error(`refusing to overwrite input-protected path: ${resolved}`);
+    const protectedCanonical = canonicalizePathForGuard(protectedResolved);
+    for (const protectedPath of [protectedResolved, protectedCanonical]) {
+      for (const candidate of candidates) {
+        if (isPathInsideCaseInsensitive(protectedPath, candidate) || candidate.toLowerCase() === protectedPath.toLowerCase()) {
+          throw new Error(`refusing to overwrite input-protected path: ${candidate} (under ${protectedPath})`);
+        }
+      }
     }
   }
   return resolved;
@@ -142,6 +191,27 @@ function isPathInsideCaseInsensitive(baseDir, candidatePath) {
   if (candidate === base) return false;
   const prefix = base.endsWith(path.sep) ? base : base + path.sep;
   return candidate.startsWith(prefix);
+}
+
+/**
+ * Compute the input directories the sample runner must never write into: the resolved sample
+ * game site (explicit `--game-dir` or default `<gamesRoot>/<id>/site`), the games root, and the
+ * audit source/report trees.
+ */
+export function protectedSampleInputDirs(options = {}, gameId = 'brick-breaker') {
+  const dirs = [];
+  const resolvedGameDir = options.gameDir
+    ? path.resolve(String(options.gameDir))
+    : resolveGameSiteDir(gameId, options);
+  dirs.push(resolvedGameDir);
+  const gamesRoot = options.gamesRoot
+    ? path.resolve(String(options.gamesRoot))
+    : path.resolve(AUDIT_ROOT, '..', 'games');
+  dirs.push(gamesRoot);
+  for (const sub of ['src', 'crates', 'tools', 'test', 'reports', 'docs']) {
+    dirs.push(path.resolve(AUDIT_ROOT, sub));
+  }
+  return [...new Set(dirs.map((d) => path.resolve(d)))];
 }
 
 export function parseSampleArgs(argv = process.argv.slice(2)) {
@@ -166,6 +236,14 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
       case '--height': options.height = Number(next()); break;
       case '--dpr': options.dpr = Number(next()); break;
       case '--min-frames': options.minFrames = Number(next()); break;
+      case '--script-errors': {
+        const value = next();
+        if (value !== 'throw' && value !== 'record') {
+          throw new Error(`--script-errors must be "throw" or "record", got ${JSON.stringify(value)}`);
+        }
+        options.scriptErrors = value;
+        break;
+      }
       case '--keep-profile': options.keepProfile = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
       case '--help':
@@ -187,13 +265,14 @@ export function formatSampleHelp() {
     '  --game-dir <dir>         Explicit sample game site directory (overrides --game resolution)',
     '  --games-root <dir>       Games root for --game resolution (default: <audit>/../games)',
     '  --chrome <path>          Chrome executable (default: $CHROME or platform default)',
-    '  --out <file.json>        Report JSON path (default: out/air-sample-runner/<game>/report.json; reports/ refused)',
-    '  --screenshot <file.png>  Screenshot PNG path (default: alongside report as screenshot.png)',
+    '  --out <file.json>        Report JSON path inside an out/ directory (default: out/air-sample-runner/<game>/report.json; reports/ and non-out paths refused)',
+    '  --screenshot <file.png>  Screenshot PNG path inside an out/ directory (default: alongside report as screenshot.png)',
     '  --timeout-ms <ms>        Overall boot/ready wait budget (default: 30000)',
     '  --width <px>             Runner viewport width (default: 1000)',
     '  --height <px>            Runner viewport height (default: 900)',
-    '  --dpr <n>                Runner device pixel ratio (default: 1)',
+    '  --dpr <n>                Runner device pixel ratio applied to Chrome emulation and page config (default: 1)',
     '  --min-frames <n>         Rendered frames required for ready (default: 3)',
+    '  --script-errors <mode>   throw (default, fail-closed) or record (still fails closed on script/boot diagnostics errors)',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',
     'Exit codes: 0 = sample ready, 1 = FAIL (fail-closed), 2 = usage/config refusal.',
@@ -207,7 +286,7 @@ export function formatSampleHelp() {
 export function resolveSampleOutputPaths(options = {}, deps = {}) {
   const gameId = options.gameId || 'brick-breaker';
   validateGameId(gameId);
-  const defaultOutDir = options.outDir || path.join(defaultOutDirForGame(options.gameDir || gameId, options), gameId);
+  const defaultOutDir = options.outDir || path.join(defaultOutDirForGame(options), gameId);
   const aliasOut = Array.isArray(options.positional) && options.positional.length > 0 && !options.reportPath
     ? options.positional[0]
     : null;
@@ -329,6 +408,12 @@ export function shapeDiagnosticsSummary(sample) {
       }
       : null,
     errorCount: diag && Array.isArray(diag.errors) ? diag.errors.length : null,
+    errors: diag && Array.isArray(diag.errors)
+      ? diag.errors.slice(0, 5).map((e) => {
+        if (e && typeof e === 'object' && typeof e.message === 'string') return e.message;
+        return String(e);
+      })
+      : null,
     baseUrl: diag && typeof diag.baseUrl === 'string' ? diag.baseUrl : (typeof s.baseUrl === 'string' ? s.baseUrl : null),
     viewport: diag && isObjectLike(diag.viewport) ? diag.viewport : null,
   };
@@ -338,6 +423,10 @@ export function shapeDiagnosticsSummary(sample) {
  * Build the deterministic sample report from captured evidence. Pure: no timestamps, no random
  * values. `captured`: `{ gameId, baseUrl, sample, probe, consoleMessages, pageErrors,
  * screenshotBytes, chromePath, chromeVersion, timedOut, runnerError }`.
+ *
+ * Fail-closed: failed game scripts (`diagnostics.scripts.failed > 0`), boot diagnostics errors
+ * (`diagnostics.errors` non-empty), a `sample.error` while `ready === true`, or missing
+ * diagnostics all fail the report even if frames rendered.
  */
 export function buildSampleReport(captured = {}, options = {}) {
   const cap = isObjectLike(captured) ? captured : {};
@@ -358,6 +447,10 @@ export function buildSampleReport(captured = {}, options = {}) {
     const errText = sample.error && sample.error.message ? sample.error.message : 'not ready';
     reasons.push(`sample not ready: ${errText}`);
     failures.push('sample-ready');
+  } else if (isObjectLike(sample.error)) {
+    const errText = sample.error.message ? sample.error.message : JSON.stringify(sample.error);
+    reasons.push(`sample.error present despite ready=true: ${String(errText).slice(0, 240)}`);
+    failures.push('sample-error');
   }
   if (cap.timedOut === true) {
     reasons.push('runner timed out waiting for window.__airSample.ready (fail-closed)');
@@ -379,6 +472,20 @@ export function buildSampleReport(captured = {}, options = {}) {
       reasons.push(`frameCount ${frameCount} below minimum ${minFrames}`);
       failures.push('frame-count');
     }
+  }
+  if (diagnostics.scripts && typeof diagnostics.scripts.failed === 'number' && diagnostics.scripts.failed > 0) {
+    const executed = typeof diagnostics.scripts.executed === 'number' ? diagnostics.scripts.executed : 'unknown';
+    reasons.push(`game script failures: ${diagnostics.scripts.failed} of ${executed} script(s) failed`);
+    failures.push('script-errors');
+  }
+  if (typeof diagnostics.errorCount === 'number' && diagnostics.errorCount > 0) {
+    const samples = Array.isArray(diagnostics.errors) ? diagnostics.errors.slice(0, 3).join(' | ') : '';
+    reasons.push(`boot diagnostics errors: ${diagnostics.errorCount}${samples ? ` (${samples.slice(0, 300)})` : ''}`);
+    failures.push('diagnostics-errors');
+  }
+  if (sample && sample.ready === true && diagnostics.present !== true) {
+    reasons.push('boot diagnostics missing for ready sample (fail-closed)');
+    failures.push('diagnostics');
   }
 
   const zeroDom = shapeZeroDomEvidence(cap.probe, sample ? sample.zeroDom : null);
@@ -408,6 +515,7 @@ export function buildSampleReport(captured = {}, options = {}) {
   }
 
   const pass = reasons.length === 0 && failures.length === 0;
+  const opts = isObjectLike(options) ? options : {};
   return {
     schema: SAMPLE_REPORT_SCHEMA,
     pass,
@@ -417,6 +525,13 @@ export function buildSampleReport(captured = {}, options = {}) {
     windowValid: false,
     perfClaim: false,
     evidenceLayers: ['L1-local-headless-chrome-functional', 'non-perf-window', 'windowValid=false'],
+    runnerConfig: {
+      width: positiveInt(opts.width, DEFAULT_RUNNER_VIEWPORT.width),
+      height: positiveInt(opts.height, DEFAULT_RUNNER_VIEWPORT.height),
+      dpr: positiveNumber(opts.dpr, DEFAULT_RUNNER_VIEWPORT.dpr),
+      minFrames,
+      scriptErrors: opts.scriptErrors === 'record' ? 'record' : 'throw',
+    },
     chromePath: typeof cap.chromePath === 'string' ? cap.chromePath : null,
     chromeVersion: typeof cap.chromeVersion === 'string' ? cap.chromeVersion : null,
     diagnostics,
@@ -449,10 +564,36 @@ async function fetchJson(fetchFn, url, timeoutMs = 5000) {
 }
 
 /**
+ * Apply the runner device pixel ratio to Chrome CLI args: replaces any existing
+ * `--force-device-scale-factor=` from `buildChromeArgs` (which hardcodes 1) with the requested
+ * factor so the page `window.devicePixelRatio` and emulated viewport agree.
+ */
+export function applyDprToChromeArgs(args, dpr) {
+  const factor = positiveNumber(dpr, 1);
+  const out = [];
+  for (const arg of Array.isArray(args) ? args : []) {
+    if (typeof arg === 'string' && arg.startsWith('--force-device-scale-factor=')) continue;
+    out.push(arg);
+  }
+  const flag = `--force-device-scale-factor=${factor}`;
+  const windowIdx = out.findIndex((a) => typeof a === 'string' && a.startsWith('--window-size='));
+  if (windowIdx !== -1) {
+    out.splice(windowIdx + 1, 0, flag);
+  } else {
+    const positionalIdx = out.findIndex((a) => typeof a === 'string' && !a.startsWith('--'));
+    if (positionalIdx !== -1) out.splice(positionalIdx, 0, flag);
+    else out.push(flag);
+  }
+  return out;
+}
+
+/**
  * Capture evidence from a real Chrome via CDP. All child handles (CDP socket, Chrome process,
  * temp profile) are cleaned up in `finally`; failures throw with an attached `partial` snapshot
  * so the caller still writes a fail-closed report from whatever evidence exists.
- * `deps` supports injected `spawn`, `fetch`, `cdpFactory`, `sleep` for pure tests.
+ * `deps` supports injected `spawn`, `fetch`, `cdpFactory`, `WebSocket`, `sleep` for pure tests;
+ * the default WebSocket resolves to host global WebSocket or the built-in Node 20 RFC 6455
+ * client (`ws-client.mjs`).
  */
 export async function captureSampleInChrome(options, deps = {}) {
   const spawnFn = deps.spawn || spawn;
@@ -465,14 +606,15 @@ export async function captureSampleInChrome(options, deps = {}) {
   const timeoutMs = positiveInt(options.timeoutMs, DEFAULT_RUNNER_TIMEOUT_MS);
   const width = positiveInt(options.width, DEFAULT_RUNNER_VIEWPORT.width);
   const height = positiveInt(options.height, DEFAULT_RUNNER_VIEWPORT.height);
+  const dpr = positiveNumber(options.dpr, DEFAULT_RUNNER_VIEWPORT.dpr);
 
-  const chromeArgs = buildChromeArgs({
+  const chromeArgs = applyDprToChromeArgs(buildChromeArgs({
     userDataDir,
     width,
     height,
     url: 'about:blank',
     extraArgs: options.extraChromeArgs,
-  });
+  }), dpr);
 
   let child = null;
   let stderrText = '';
@@ -556,7 +698,8 @@ export async function captureSampleInChrome(options, deps = {}) {
       // Version metadata optional; the WebSocket URL is enough.
     }
 
-    cdp = cdpFactory(wsUrl, { callTimeoutMs: DEFAULT_CDP_CALL_TIMEOUT_MS, WebSocket: deps.WebSocket });
+    const WebSocketCtor = resolveCdpWebSocketCtor(deps);
+    cdp = cdpFactory(wsUrl, { callTimeoutMs: DEFAULT_CDP_CALL_TIMEOUT_MS, WebSocket: WebSocketCtor });
     await cdp.connect();
 
     const targets = await cdp.send('Target.getTargets');
@@ -583,7 +726,7 @@ export async function captureSampleInChrome(options, deps = {}) {
     await cdp.send('Page.enable', {}, sessionId);
     await cdp.send('Runtime.enable', {}, sessionId);
     await cdp.send('Log.enable', {}, sessionId);
-    await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false }, sessionId);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false }, sessionId);
 
     await cdp.send('Page.navigate', { url: options.url }, sessionId);
 
@@ -672,6 +815,8 @@ export async function captureSampleInChrome(options, deps = {}) {
     return {
       chromePath: options.chromePath,
       chromeVersion,
+      chromeArgs,
+      dpr,
       sample,
       probe,
       screenshotBytes,
@@ -717,6 +862,7 @@ function buildRunnerUrl(serverUrl, options) {
   params.set('dpr', String(positiveNumber(options.dpr, DEFAULT_RUNNER_VIEWPORT.dpr)));
   params.set('min-frames', String(positiveInt(options.minFrames, DEFAULT_MIN_FRAMES)));
   params.set('timeout-ms', String(positiveInt(options.timeoutMs, DEFAULT_RUNNER_TIMEOUT_MS)));
+  params.set('script-errors', options.scriptErrors === 'record' ? 'record' : 'throw');
   return `${serverUrl.replace(/\/+$/, '')}/runner?${params.toString()}`;
 }
 
@@ -729,7 +875,7 @@ function buildRunnerUrl(serverUrl, options) {
 export async function runSample(options = {}, deps = {}) {
   const gameId = validateGameId(options.gameId || 'brick-breaker');
   const outPaths = resolveSampleOutputPaths({ ...options, gameId });
-  const protectedDirs = [options.gameDir, options.gamesRoot].filter((d) => typeof d === 'string' && d.length > 0);
+  const protectedDirs = protectedSampleInputDirs(options, gameId);
   assertReportPathAllowed(outPaths.reportPath, { protectedDirs });
   assertReportPathAllowed(outPaths.screenshotPath, { protectedDirs });
 

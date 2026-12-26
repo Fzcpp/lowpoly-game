@@ -10,18 +10,28 @@
  * same origin; its scripts execute inside the virtual document (VirtualDocument + webhost),
  * while the real page document only ever hosts the single AIR screen canvas.
  *
- * Evidence surface: `window.__airSample` is a plain, JSON-serializable object
- * `{ ready, error, diagnostics, zeroDom, frameCount, mode, baseUrl, refreshDiagnostics(), dispose() }`
- * refreshed as the boot settles. `window.__airSampleProbe()` returns the live page DOM probe
+ * Evidence surface: `window.__airSample` is the live sample record
+ * `{ ready, error, diagnostics, zeroDom, frameCount, mode, baseUrl }` carrying two methods
+ * (`refreshDiagnostics()` re-reads boot diagnostics + DOM probe, `dispose()` disposes the boot);
+ * the JSON fields are refreshed as the boot settles and `JSON.stringify(window.__airSample)`
+ * serializes only the data fields. `window.__airSampleProbe()` returns the live page DOM probe
  * (canvas count, visible non-canvas elements) consumed by the Node CDP runner.
  *
  * Script evaluation: `createAirGameBoot` requires an injected evaluator. `evaluateGameScript`
  * compiles each game script with `new Function` (never ambient `eval` on the page global scope)
  * and shadows the standard browser globals as parameters bound to the *virtual* window, so bare
- * `document` / `window` / `location` / timer / fetch references inside game code resolve to the
- * virtual host instead of leaking into the real runner page. Each script element gets its own
+ * `document` / `window` / `location` / timer references inside game code resolve to the virtual
+ * host instead of leaking into the real runner page. Standard Web APIs the virtual window does
+ * not provide (`fetch`, `URL`, `URLSearchParams`, `Blob`, `Image`, `getComputedStyle`,
+ * `queueMicrotask`, `atob`/`btoa`, event constructors, ...) fall back to the injected ambient
+ * page globals (with `fetch` re-anchored at the game base URL) instead of being shadowed to
+ * `undefined`; timers and DOM remain exclusively virtual. Each script element gets its own
  * function scope (top-level `var`/`let` do not leak between script elements the way a classic
  * browser would share them); bundled single-file games are unaffected.
+ *
+ * Script failures fail closed: `scriptErrors` defaults to `'throw'` (the upstream boot default)
+ * and even with `'record'` the boot fails when diagnostics report failed scripts or boot errors,
+ * so `window.__airSample.ready` is never `true` for a game whose scripts failed.
  *
  * Browser module: zero `node:` imports, no third-party dependencies. All host capabilities are
  * reached through the injected `globals` object (defaults to `globalThis`) so pure Node tests
@@ -42,6 +52,7 @@ const SAMPLE_ERROR_CODES = Object.freeze({
   FETCH_UNAVAILABLE: 'SAMPLE_FETCH_UNAVAILABLE',
   SHAPER_FETCH_FAILED: 'SAMPLE_SHAPER_FETCH_FAILED',
   FRAME_TIMEOUT: 'SAMPLE_BOOT_TIMEOUT',
+  SCRIPT_FAILED: 'SAMPLE_SCRIPT_FAILED',
 });
 
 function sampleError(code, message, cause) {
@@ -164,6 +175,9 @@ export function createBrowserEnvFromPage(globals, baseUrl) {
   if (typeof g.createImageBitmap === 'function') {
     env.createImageBitmap = (blob, options) => g.createImageBitmap(blob, options);
   }
+  // Forward virtual console calls to the real page console so game `console.error` reaches CDP
+  // `Runtime.consoleAPICalled` evidence instead of only the virtual host entry list.
+  if (isObjectLike(g.console)) env.console = g.console;
   return env;
 }
 
@@ -203,9 +217,10 @@ export async function fetchShaperWasmBytes(env, baseUrl, shaperUrl) {
 }
 
 /**
- * Standard browser globals shadowed as parameters when evaluating game scripts, each bound to
- * the corresponding property of the virtual window (undefined when the virtual window does not
- * provide it, so `typeof X` feature checks inside game code stay honest).
+ * Standard browser globals shadowed as parameters when evaluating game scripts. Each is bound to
+ * the corresponding property of the virtual window first; when the virtual window does not
+ * supply it, standard Web APIs fall back to the ambient page globals (see `evaluateGameScript`)
+ * while DOM/timer globals stay virtual-only so game code cannot reach the real page's timers.
  */
 export const EVALUATOR_SHADOW_GLOBALS = Object.freeze([
   'window', 'document', 'self', 'globalThis', 'location', 'navigator',
@@ -223,29 +238,80 @@ export const EVALUATOR_SHADOW_GLOBALS = Object.freeze([
   'CanvasRenderingContext2D', 'WebGLRenderingContext', 'WebGL2RenderingContext', 'OffscreenCanvas',
 ]);
 
+const FORCE_SELF_GLOBALS = Object.freeze(['window', 'self', 'globalThis']);
+
+// Globals that must resolve only to the virtual window: resolving them to the real runner page
+// would let game code reach the real document, real timers, or the real console/metadata.
+export const EVALUATOR_VIRTUAL_ONLY_GLOBALS = Object.freeze([
+  'window', 'document', 'self', 'globalThis', 'location', 'navigator',
+  'localStorage', 'sessionStorage',
+  'requestAnimationFrame', 'cancelAnimationFrame', 'requestIdleCallback', 'cancelIdleCallback',
+  'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
+  'performance', 'console',
+  'innerWidth', 'innerHeight', 'devicePixelRatio', 'addEventListener', 'removeEventListener',
+  'dispatchEvent', 'matchMedia',
+]);
+
+const VIRTUAL_ONLY_SET = new Set(EVALUATOR_VIRTUAL_ONLY_GLOBALS);
+
+// Ambient functions that brand-check their receiver (Window methods) are bound to the ambient
+// page globals so strict-mode game scripts can call them bare without "Illegal invocation".
+const AMBIENT_BOUND_METHODS = new Set([
+  'getComputedStyle', 'queueMicrotask', 'atob', 'btoa', 'alert', 'confirm', 'prompt',
+]);
+
 /**
  * Evaluator injected into `createAirGameBoot`: compiles the game script text with
- * `new Function` and invokes it with `this === win` plus one parameter per shadow global,
- * each bound to `win[name]` (the virtual window). `meta.src` (when present) is appended as a
+ * `new Function` and invokes it with `this === win` plus one parameter per shadow global.
+ * `window`/`self`/`globalThis` always bind to the virtual window; other names bind to
+ * `win[name]` when the virtual host provides a defined value, standard Web APIs the virtual
+ * host lacks (`fetch` base-resolved against `options.baseUrl`, `URL`, `URLSearchParams`,
+ * `Blob`, `Image`, `getComputedStyle`, `queueMicrotask`, `atob`/`btoa`, event constructors, ...)
+ * fall back to `options.ambient` (the page globals), and DOM/timer names stay virtual-only
+ * (`undefined` when the virtual window lacks them). `meta.src` (when present) is appended as a
  * `sourceURL` comment so Chrome stacks point at the served game file.
  */
-export function evaluateGameScript(code, win, meta) {
+export function evaluateGameScript(code, win, meta, options = {}) {
   if (!isObjectLike(win)) {
     throw new TypeError('evaluateGameScript requires the virtual window object');
   }
-  const args = EVALUATOR_SHADOW_GLOBALS.map((name) => {
+  const opts = isObjectLike(options) ? options : {};
+  const ambient = isObjectLike(opts.ambient) ? opts.ambient : (typeof globalThis !== 'undefined' ? globalThis : {});
+  const baseUrl = typeof opts.baseUrl === 'string' && opts.baseUrl.length > 0
+    ? opts.baseUrl
+    : (meta && typeof meta.baseUrl === 'string' ? meta.baseUrl : null);
+  let ambientFetch = null;
+  const resolveGlobal = (name) => {
+    if (FORCE_SELF_GLOBALS.includes(name)) return win;
+    let present = false;
+    let value;
     try {
-      return name in win ? win[name] : undefined;
+      if (name in win && win[name] !== undefined) {
+        value = win[name];
+        present = true;
+      }
+    } catch {
+      present = false;
+    }
+    if (present) return value;
+    if (VIRTUAL_ONLY_SET.has(name)) return undefined;
+    if (name === 'fetch') {
+      if (typeof ambient.fetch !== 'function') return undefined;
+      if (!ambientFetch) {
+        ambientFetch = createBaseResolvingFetch((url, init) => ambient.fetch(url, init), baseUrl);
+      }
+      return ambientFetch;
+    }
+    try {
+      if (!(name in ambient)) return undefined;
+      const value = ambient[name];
+      if (typeof value === 'function' && AMBIENT_BOUND_METHODS.has(name)) return value.bind(ambient);
+      return value;
     } catch {
       return undefined;
     }
-  });
-  // The four self-referential globals always denote the virtual window itself.
-  const forceSelf = { window: win, self: win, globalThis: win };
-  for (let i = 0; i < EVALUATOR_SHADOW_GLOBALS.length; i += 1) {
-    const name = EVALUATOR_SHADOW_GLOBALS[i];
-    if (Object.prototype.hasOwnProperty.call(forceSelf, name)) args[i] = forceSelf[name];
-  }
+  };
+  const args = EVALUATOR_SHADOW_GLOBALS.map(resolveGlobal);
   let body = String(code);
   const src = meta && typeof meta.src === 'string' ? meta.src : null;
   if (src) body += `\n//# sourceURL=${src.replace(/[\s]/g, '')}`;
@@ -385,6 +451,32 @@ function zeroDomFromProbe(probe) {
 }
 
 /**
+ * Inspect boot diagnostics for script/initialization failures that must fail the sample closed.
+ * Returns a human-readable reason string, or `null` when no failure is recorded.
+ */
+export function sampleFailureFromDiagnostics(diagnostics) {
+  if (!isObjectLike(diagnostics)) return null;
+  const issues = [];
+  const scripts = isObjectLike(diagnostics.scripts) ? diagnostics.scripts : null;
+  if (scripts && typeof scripts.failed === 'number' && scripts.failed > 0) {
+    const entries = Array.isArray(scripts.entries) ? scripts.entries : [];
+    const failedEntry = entries.find((entry) => entry && entry.status === 'failed');
+    const src = failedEntry && typeof failedEntry.src === 'string' && failedEntry.src.length > 0
+      ? ` (${failedEntry.src})`
+      : '';
+    issues.push(`${scripts.failed} game script(s) failed${src}`);
+  }
+  if (Array.isArray(diagnostics.errors) && diagnostics.errors.length > 0) {
+    const first = diagnostics.errors[0];
+    const firstMessage = isObjectLike(first) && typeof first.message === 'string'
+      ? first.message
+      : String(first);
+    issues.push(`${diagnostics.errors.length} boot error(s): ${firstMessage}`);
+  }
+  return issues.length > 0 ? issues.join('; ') : null;
+}
+
+/**
  * Boot one sample game in the current page and publish `window.__airSample`.
  *
  * Options:
@@ -393,11 +485,13 @@ function zeroDomFromProbe(probe) {
  *   env            prebuilt env (default `createBrowserEnvFromPage(globals, baseUrl)`)
  *   shaperWasmBytes / shaperUrl   wasm bytes or URL (default fetched from `/crates/...`)
  *   fetchText/fetchBytes          injected loaders (default env.fetch)
- *   evaluator      script evaluator (default `evaluateGameScript`)
+ *   evaluator      script evaluator `(code, win, meta)` (default `evaluateGameScript` with
+ *                  ambient page globals + `baseUrl`)
  *   createBoot     `createAirGameBoot` factory override (tests)
  *   viewport       `{width,height,dpr}` (default 1000x900 dpr 1)
  *   mode           boot mode (default `auto`)
- *   scriptErrors   `record` (default) or `throw`
+ *   scriptErrors   `throw` (default, fail-closed) or `record` (record and continue; the sample
+ *                  still fails closed when diagnostics report failed scripts/boot errors)
  *   minFrames      rendered frames required for `ready` (default 3)
  *   timeoutMs      frame wait budget (default 15000)
  *   bootOptions    extra `options` forwarded to `createAirGameBoot`
@@ -473,15 +567,16 @@ export async function bootSampleInPage(options = {}) {
       : await fetchShaperWasmBytes(env, baseUrl, options.shaperUrl);
 
     const createBoot = typeof options.createBoot === 'function' ? options.createBoot : createAirGameBoot;
+    const evaluator = typeof options.evaluator === 'function'
+      ? options.evaluator
+      : (code, winRef, meta) => evaluateGameScript(code, winRef, meta, { ambient: globals, baseUrl });
+    const scriptErrors = options.scriptErrors === 'record' ? 'record' : 'throw';
     const bootOptions = {
-      evaluator: typeof options.evaluator === 'function' ? options.evaluator : evaluateGameScript,
-      mode,
-      scriptErrors: options.scriptErrors === 'throw' ? 'throw' : 'record',
       ...(options.bootOptions && typeof options.bootOptions === 'object' ? options.bootOptions : {}),
-      // Re-assert the runner-owned keys after spreading caller extras.
-      evaluator: typeof options.evaluator === 'function' ? options.evaluator : evaluateGameScript,
+      // Runner-owned keys always win over caller extras.
+      evaluator,
       mode,
-      scriptErrors: options.scriptErrors === 'throw' ? 'throw' : 'record',
+      scriptErrors,
     };
     const bootInput = {
       env,
@@ -505,6 +600,10 @@ export async function bootSampleInPage(options = {}) {
     const deadline = nowMsFrom(globals) + timeoutMs;
     for (;;) {
       refresh();
+      const diagnosticFailure = sampleFailureFromDiagnostics(sample.diagnostics);
+      if (diagnosticFailure) {
+        throw sampleError(SAMPLE_ERROR_CODES.SCRIPT_FAILED, `sample boot reported failures: ${diagnosticFailure}`);
+      }
       if (sample.frameCount >= minFrames) break;
       if (nowMsFrom(globals) >= deadline) {
         throw sampleError(
