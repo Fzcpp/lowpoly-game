@@ -13148,7 +13148,11 @@
         "data/raw/experiments/m1/batch-prototype/dpr2/fixture-updated.png?v=03922328ff",
         "data/raw/experiments/m1/batch-prototype/dpr2/fixture.png?v=9fa8ea4052",
         "data/raw/experiments/m1/batch-prototype/dpr2/prototype-updated.png?v=0784452694",
-        "data/raw/experiments/m1/batch-prototype/dpr2/prototype.png?v=852a205f4d"
+        "data/raw/experiments/m1/batch-prototype/dpr2/prototype.png?v=852a205f4d",
+        "data/raw/experiments/m1/official-golden/battle/dpr1/golden.png?v=cf2d696a93",
+        "data/raw/experiments/m1/official-golden/battle/dpr2/golden.png?v=69b662c8bd",
+        "data/raw/experiments/m1/official-golden/deck/dpr1/golden.png?v=08cc904dab",
+        "data/raw/experiments/m1/official-golden/deck/dpr2/golden.png?v=e6f99281ae"
       ],
       "caveats": [
         "update loop timing excludes GPU raster/composition and includes instrumentation overhead",
@@ -13229,6 +13233,26 @@
           "sourceRel": "../audit/reports/m1/batch-prototype/dpr2/prototype.png",
           "sha256": "852a205f4d69bc60b06526497d073298ed93dc7d8df7eaa68d311c0f971ef1a7",
           "raw": "data/raw/experiments/m1/batch-prototype/dpr2/prototype.png?v=852a205f4d"
+        },
+        {
+          "sourceRel": "../audit/reports/m1/official-golden/battle/dpr1/golden.png",
+          "sha256": "cf2d696a937f57f340c9cb2b9305f271419da4c43e9acbbb764ad4020efa1632",
+          "raw": "data/raw/experiments/m1/official-golden/battle/dpr1/golden.png?v=cf2d696a93"
+        },
+        {
+          "sourceRel": "../audit/reports/m1/official-golden/battle/dpr2/golden.png",
+          "sha256": "69b662c8bd95ea7a3f1f15e08548bb11b75e2e09177719715d523d858a7fa3fe",
+          "raw": "data/raw/experiments/m1/official-golden/battle/dpr2/golden.png?v=69b662c8bd"
+        },
+        {
+          "sourceRel": "../audit/reports/m1/official-golden/deck/dpr1/golden.png",
+          "sha256": "08cc904dabdbe44721baa5c5d015032c536fa38696f8abd3d5e76ca77a4fa436",
+          "raw": "data/raw/experiments/m1/official-golden/deck/dpr1/golden.png?v=08cc904dab"
+        },
+        {
+          "sourceRel": "../audit/reports/m1/official-golden/deck/dpr2/golden.png",
+          "sha256": "e6f99281ae4149b93bee54210846a75437c166aff96ea0f862c3f06837697f09",
+          "raw": "data/raw/experiments/m1/official-golden/deck/dpr2/golden.png?v=e6f99281ae"
         }
       ],
       "images": {
@@ -13243,7 +13267,11 @@
         "reports/m1/batch-prototype/dpr2/fixture-updated.png": "data/raw/experiments/m1/batch-prototype/dpr2/fixture-updated.png?v=03922328ff",
         "reports/m1/batch-prototype/dpr2/fixture.png": "data/raw/experiments/m1/batch-prototype/dpr2/fixture.png?v=9fa8ea4052",
         "reports/m1/batch-prototype/dpr2/prototype-updated.png": "data/raw/experiments/m1/batch-prototype/dpr2/prototype-updated.png?v=0784452694",
-        "reports/m1/batch-prototype/dpr2/prototype.png": "data/raw/experiments/m1/batch-prototype/dpr2/prototype.png?v=852a205f4d"
+        "reports/m1/batch-prototype/dpr2/prototype.png": "data/raw/experiments/m1/batch-prototype/dpr2/prototype.png?v=852a205f4d",
+        "reports/m1/official-golden/battle/dpr1/golden.png": "data/raw/experiments/m1/official-golden/battle/dpr1/golden.png?v=cf2d696a93",
+        "reports/m1/official-golden/battle/dpr2/golden.png": "data/raw/experiments/m1/official-golden/battle/dpr2/golden.png?v=69b662c8bd",
+        "reports/m1/official-golden/deck/dpr1/golden.png": "data/raw/experiments/m1/official-golden/deck/dpr1/golden.png?v=08cc904dab",
+        "reports/m1/official-golden/deck/dpr2/golden.png": "data/raw/experiments/m1/official-golden/deck/dpr2/golden.png?v=e6f99281ae"
       }
     },
     {
@@ -14285,9 +14313,9 @@
       "id": "dom-p0-bridge-diff",
       "name": "DOM 桥 P0 差分对拍（M102 基线轮）",
       "status": "prototype-measured",
-      "summary": "DOM 桥 P0 差分基线轮（M102，Oracle=腾讯云原生 Chromium 140 真实 DOM，非 typora shim）：共 146 个独立用例（8 个覆盖组）；pure-js-bridge-core 通过 117/146（80.14%），bridge-over-dom-adapter 通过 121/146（82.88%）——两臂均未 100% 通过；mismatch 记录共 54 条（按臂：pure-js-bridge-core=29、bridge-over-dom-adapter=25），归为 13 个根因/分组条目；自检 gatesPassed=true：Chrome 原生两臂重跑确定性=true、纯 JS 确定性=true、DOM 适配臂确定性=true、负对照检出 3/3；这是 M102 基线轮报告；后续 M106/M107 修复在途，落盘数字为基线实测，不代表当前工作树最新通过率。",
+      "summary": "DOM 桥 P0 差分基线轮（M116，Oracle=腾讯云原生 Chromium 140 真实 DOM，非 typora shim）：共 146 个独立用例（8 个覆盖组）；pure-js-bridge-core 通过 146/146（100%），bridge-over-dom-adapter 通过 139/146（95.21%）——两臂均未 100% 通过；mismatch 记录共 7 条（按臂：bridge-over-dom-adapter=7），归为 3 个根因/分组条目；自检 gatesPassed=true：Chrome 原生两臂重跑确定性=true、纯 JS 确定性=true、DOM 适配臂确定性=true、负对照检出 3/3；落盘数字为该轮基线实测，不代表当前工作树最新通过率。",
       "metrics": {
-        "mission": "M102",
+        "mission": "M116",
         "schemaVersion": "dom-p0-results/1",
         "oracle": "Tencent Cloud native Chromium 140 real DOM (armMode=\"chrome-native\"); never typora shim",
         "totalCases": 146,
@@ -14336,70 +14364,21 @@
         ],
         "compareMoTrueCount": 92,
         "compareMoFalseCount": 54,
-        "pureJsPass": 117,
-        "pureJsFail": 29,
-        "pureJsPassRate": 0.8014,
-        "pureJsPassPercent": 80.14,
-        "domAdapterPass": 121,
-        "domAdapterFail": 25,
-        "domAdapterPassRate": 0.8288,
-        "domAdapterPassPercent": 82.88,
+        "pureJsPass": 146,
+        "pureJsFail": 0,
+        "pureJsPassRate": 1,
+        "pureJsPassPercent": 100,
+        "domAdapterPass": 139,
+        "domAdapterFail": 7,
+        "domAdapterPassRate": 0.9521,
+        "domAdapterPassPercent": 95.21,
         "arms": {
           "pure-js-bridge-core": {
-            "pass": 117,
-            "fail": 29,
-            "passRate": 0.8014,
-            "passPercent": 80.14,
-            "mismatchCount": 29,
-            "byCategory": {
-              "activation": {
-                "total": 16,
-                "pass": 15,
-                "fail": 1
-              },
-              "attributes": {
-                "total": 18,
-                "pass": 13,
-                "fail": 5
-              },
-              "classlist": {
-                "total": 18,
-                "pass": 8,
-                "fail": 10
-              },
-              "coalesce": {
-                "total": 8,
-                "pass": 8,
-                "fail": 0
-              },
-              "dataset": {
-                "total": 16,
-                "pass": 14,
-                "fail": 2
-              },
-              "events": {
-                "total": 32,
-                "pass": 28,
-                "fail": 4
-              },
-              "geometry": {
-                "total": 8,
-                "pass": 7,
-                "fail": 1
-              },
-              "innerhtml": {
-                "total": 30,
-                "pass": 24,
-                "fail": 6
-              }
-            }
-          },
-          "bridge-over-dom-adapter": {
-            "pass": 121,
-            "fail": 25,
-            "passRate": 0.8288,
-            "passPercent": 82.88,
-            "mismatchCount": 25,
+            "pass": 146,
+            "fail": 0,
+            "passRate": 1,
+            "passPercent": 100,
+            "mismatchCount": 0,
             "byCategory": {
               "activation": {
                 "total": 16,
@@ -14408,13 +14387,13 @@
               },
               "attributes": {
                 "total": 18,
-                "pass": 14,
-                "fail": 4
+                "pass": 18,
+                "fail": 0
               },
               "classlist": {
                 "total": 18,
-                "pass": 9,
-                "fail": 9
+                "pass": 18,
+                "fail": 0
               },
               "coalesce": {
                 "total": 8,
@@ -14423,23 +14402,72 @@
               },
               "dataset": {
                 "total": 16,
-                "pass": 14,
-                "fail": 2
+                "pass": 16,
+                "fail": 0
               },
               "events": {
                 "total": 32,
-                "pass": 28,
-                "fail": 4
+                "pass": 32,
+                "fail": 0
               },
               "geometry": {
                 "total": 8,
-                "pass": 7,
-                "fail": 1
+                "pass": 8,
+                "fail": 0
               },
               "innerhtml": {
                 "total": 30,
-                "pass": 25,
-                "fail": 5
+                "pass": 30,
+                "fail": 0
+              }
+            }
+          },
+          "bridge-over-dom-adapter": {
+            "pass": 139,
+            "fail": 7,
+            "passRate": 0.9521,
+            "passPercent": 95.21,
+            "mismatchCount": 7,
+            "byCategory": {
+              "activation": {
+                "total": 16,
+                "pass": 16,
+                "fail": 0
+              },
+              "attributes": {
+                "total": 18,
+                "pass": 18,
+                "fail": 0
+              },
+              "classlist": {
+                "total": 18,
+                "pass": 12,
+                "fail": 6
+              },
+              "coalesce": {
+                "total": 8,
+                "pass": 8,
+                "fail": 0
+              },
+              "dataset": {
+                "total": 16,
+                "pass": 16,
+                "fail": 0
+              },
+              "events": {
+                "total": 32,
+                "pass": 32,
+                "fail": 0
+              },
+              "geometry": {
+                "total": 8,
+                "pass": 8,
+                "fail": 0
+              },
+              "innerhtml": {
+                "total": 30,
+                "pass": 29,
+                "fail": 1
               }
             }
           }
@@ -14447,18 +14475,18 @@
         "byCategory": {
           "activation": {
             "total": 16,
-            "pure-js-bridge-corePass": 15,
+            "pure-js-bridge-corePass": 16,
             "bridge-over-dom-adapterPass": 16
           },
           "attributes": {
             "total": 18,
-            "pure-js-bridge-corePass": 13,
-            "bridge-over-dom-adapterPass": 14
+            "pure-js-bridge-corePass": 18,
+            "bridge-over-dom-adapterPass": 18
           },
           "classlist": {
             "total": 18,
-            "pure-js-bridge-corePass": 8,
-            "bridge-over-dom-adapterPass": 9
+            "pure-js-bridge-corePass": 18,
+            "bridge-over-dom-adapterPass": 12
           },
           "coalesce": {
             "total": 8,
@@ -14467,23 +14495,23 @@
           },
           "dataset": {
             "total": 16,
-            "pure-js-bridge-corePass": 14,
-            "bridge-over-dom-adapterPass": 14
+            "pure-js-bridge-corePass": 16,
+            "bridge-over-dom-adapterPass": 16
           },
           "events": {
             "total": 32,
-            "pure-js-bridge-corePass": 28,
-            "bridge-over-dom-adapterPass": 28
+            "pure-js-bridge-corePass": 32,
+            "bridge-over-dom-adapterPass": 32
           },
           "geometry": {
             "total": 8,
-            "pure-js-bridge-corePass": 7,
-            "bridge-over-dom-adapterPass": 7
+            "pure-js-bridge-corePass": 8,
+            "bridge-over-dom-adapterPass": 8
           },
           "innerhtml": {
             "total": 30,
-            "pure-js-bridge-corePass": 24,
-            "bridge-over-dom-adapterPass": 25
+            "pure-js-bridge-corePass": 30,
+            "bridge-over-dom-adapterPass": 29
           }
         },
         "selfCheck": {
@@ -14497,114 +14525,33 @@
           "negativeControlsDetected": 3
         },
         "selfCheckGatesPassed": true,
-        "mismatchTotal": 54,
+        "mismatchTotal": 7,
         "mismatchByCategory": {
-          "dataset": 4,
-          "classlist": 19,
-          "attributes": 9,
-          "innerhtml": 11,
-          "events": 8,
-          "activation": 1,
-          "geometry": 2
+          "classlist": 6,
+          "innerhtml": 1
         },
         "mismatchByArm": {
-          "pure-js-bridge-core": 29,
-          "bridge-over-dom-adapter": 25
+          "bridge-over-dom-adapter": 7
         },
-        "findingCount": 13,
+        "findingCount": 3,
         "findingsBySeverity": {
-          "P0": 2,
-          "P1": 5,
-          "P2（设计取舍，需 M2 门口径裁决）": 1,
-          "P2（宿主类模型设计差异）": 1,
           "P2": 2,
-          "P2（宿主 UINode 已知性能优化，与 Chrome DOM 不同）": 1,
           "P2（DOM 存储适配层交互差异）": 1
         },
         "findings": [
           {
-            "id": "D-EVENT-01",
-            "severity": "P0",
-            "title": "AT_TARGET 阶段监听器顺序与 Chromium 140 不一致（capture 组先于 bubble 组）",
-            "mismatchCount": 2,
-            "affectedCaseCount": 1
-          },
-          {
-            "id": "D-EVENT-02",
-            "severity": "P0",
-            "title": "AT_TARGET capture 监听器调用 stopPropagation() 未阻止同节点 bubble 监听器",
-            "mismatchCount": 2,
-            "affectedCaseCount": 1
-          },
-          {
-            "id": "D-EVENT-03",
-            "severity": "P1",
-            "title": "dispatchEventW3C 一次性快照所有节点监听列表，漏触发「派发途中向尚未到达的祖先/目标新注册的监听器」",
-            "mismatchCount": 4,
-            "affectedCaseCount": 2
-          },
-          {
-            "id": "D-DS-01",
-            "severity": "P1",
-            "title": "dataset Proxy 未校验属性名合法性：非法键名（含连字符 / data- 前缀）静默写入而 Chrome 抛 SyntaxError",
-            "mismatchCount": 2,
-            "affectedCaseCount": 1
-          },
-          {
-            "id": "D-CL-02",
-            "severity": "P1",
-            "title": "createGuardedClassList 对非法 token（空串 / 含空格）不抛 DOMException、不保证原子性且 toggle 返回值语义不符",
-            "mismatchCount": 6,
-            "affectedCaseCount": 3
-          },
-          {
             "id": "D-ATTR-01",
-            "severity": "P2（设计取舍，需 M2 门口径裁决）",
-            "title": "同值短路跳过 W3C MutationObserver 属性记录（与 Chrome MO 批次计数不一致）",
-            "mismatchCount": 18,
-            "affectedCaseCount": 10
-          },
-          {
-            "id": "D-ATTR-02",
-            "severity": "P1",
-            "title": "布尔属性 `disabled` 写入值被硬编码覆写为 \"disabled\"，与 Chrome 保留原字符串不符",
+            "severity": "P2",
+            "title": "同值写入 / classList update steps 未到达宿主存储或未投递 MutationObserver 属性记录（M348 修复后回归）",
             "mismatchCount": 3,
-            "affectedCaseCount": 2
+            "affectedCaseCount": 3
           },
           {
             "id": "D-CL-01",
-            "severity": "P2（宿主类模型设计差异）",
-            "title": "setAttribute(\"class\", ...) 与 className setter 把 class 压平为去重 token 序列，丢失原始字符串空白/重复项/顺序语义",
-            "mismatchCount": 6,
+            "severity": "P2",
+            "title": "class 属性原文与 classList token 模型不对齐（M348 修复后回归：getAttribute/outerHTML 丢原文或 classList 误去重/误保留重复）",
+            "mismatchCount": 3,
             "affectedCaseCount": 3
-          },
-          {
-            "id": "D-HTML-01",
-            "severity": "P1",
-            "title": "innerHTML 进入 parseTemplate/tokenizeHtml 路径时未做 HTML 输入流换行归一化（\\r\\n 与 \\r 原样保留）",
-            "mismatchCount": 2,
-            "affectedCaseCount": 1
-          },
-          {
-            "id": "D-HTML-02",
-            "severity": "P2",
-            "title": "parseTemplate/buildPlanTree 丢弃 HTML 注释节点导致 innerHTML reconcile 结果丢失 <!--...--> 且残留双空白拼接",
-            "mismatchCount": 4,
-            "affectedCaseCount": 2
-          },
-          {
-            "id": "D-HTML-04",
-            "severity": "P2",
-            "title": "innerHTML reconcile 树构建（parseTemplate/buildPlanTree）缺失 HTML5「in body」游离闭合标签恢复规则（游离 </p> 未生成末尾空 <p></p>）",
-            "mismatchCount": 2,
-            "affectedCaseCount": 1
-          },
-          {
-            "id": "D-HTML-03",
-            "severity": "P2（宿主 UINode 已知性能优化，与 Chrome DOM 不同）",
-            "title": "textContent 同值赋值后 Text 节点身份保留（UINode 同值短路设计）与 Chrome DOM 替换文本节点行为不同",
-            "mismatchCount": 2,
-            "affectedCaseCount": 2
           },
           {
             "id": "D-HTML-05",
@@ -14617,11 +14564,11 @@
         "formalTimingWindow": false
       },
       "artifacts": [
-        "data/raw/experiments/dom-p0/DOM-P0-DIFF-REPORT.md?v=2a77314094",
-        "data/raw/experiments/dom-p0/dom-p0-results.json?v=bfa45206f5"
+        "data/raw/experiments/dom-p0/DOM-P0-DIFF-REPORT.md?v=28f476ef5b",
+        "data/raw/experiments/dom-p0/dom-p0-results.json?v=ff31b0299f"
       ],
       "caveats": [
-        "这是 M102 基线轮报告；后续 M106/M107 修复在途，落盘数字为基线实测。卡片展示的是源 JSON 落盘时的通过率与 mismatch 清单，不能用后续代码修复去推断或覆盖这些数字。",
+        "卡片展示的是源 JSON 落盘时的通过率与 mismatch 清单，不能用后续代码修复去推断或覆盖这些数字。",
         "本报告为非正式计时窗的正确性差分测量（formalTimingWindow=false），不测量帧预算/延迟，不作为 M1/M2 性能达标或 windowValid=true 基线证据；Oracle 为原生 Chrome DOM，不以 typora shim 当真值。",
         "MO 比对口径：innerHTML / activation / coalesce 类用例 compareMo=false（不比对中间态 MO 批次条数，DOM 终态/属性/dataset/事件仍严格比对）；同值短路跳过 MO 记录等差异仍计入 mismatch。",
         "bridge-over-dom-adapter 臂底层存储为原生 DOM 适配器，只能证明桥守卫/事件/innerHTML 拦截在原生存储上未破坏语义，不证明自研 HTML 解析器或序列化器独立等价。",
@@ -14631,13 +14578,13 @@
       "artifactSources": [
         {
           "sourceRel": "../audit/reports/dom-p0/DOM-P0-DIFF-REPORT.md",
-          "sha256": "2a77314094016f3843abcc5d3e26bf6722a1ad118eeeb77416e0d861e8554ed1",
-          "raw": "data/raw/experiments/dom-p0/DOM-P0-DIFF-REPORT.md?v=2a77314094"
+          "sha256": "28f476ef5b2639cbbc0e248cd27c22ec6b921c5728e4d2b9c57dc7e06b0c19f7",
+          "raw": "data/raw/experiments/dom-p0/DOM-P0-DIFF-REPORT.md?v=28f476ef5b"
         },
         {
           "sourceRel": "../audit/reports/dom-p0/dom-p0-results.json",
-          "sha256": "bfa45206f52b5802447825fc4d72f1b5d5392525da2373fe879fb91c6f10ad4b",
-          "raw": "data/raw/experiments/dom-p0/dom-p0-results.json?v=bfa45206f5"
+          "sha256": "ff31b0299fe4468e044b9ca7ac96ca7871bbfe12fa4b31172f913170ed6a3eeb",
+          "raw": "data/raw/experiments/dom-p0/dom-p0-results.json?v=ff31b0299f"
         }
       ]
     },
@@ -15948,5 +15895,2357 @@
         }
       ]
     }
-  ]
+  ],
+  "renderingComparison": {
+    "title": "渲染比对",
+    "summary": {
+      "total": 26,
+      "pass": 20,
+      "fail": 2,
+      "unmarked": 4,
+      "groupCount": 5
+    },
+    "groups": [
+      {
+        "key": "text-pixel-gate",
+        "label": "文字像素门（Text Pixel Gate）",
+        "sourceRel": "../audit/reports/text-pixel-gate/text-pixel-gate-results.json",
+        "caseCount": 10,
+        "passCount": 10,
+        "failCount": 0,
+        "unmarkedCount": 0,
+        "note": "逐 DPR 逐文字样例：Chrome 基准 vs Audit L1 文字更新后停稳图，指标取源 JSON thresholds 与四件套 pass 标志；负对照 shift2px 有 diff 图时单列。"
+      },
+      {
+        "key": "pixel-gates",
+        "label": "像素门 · base 状态（M47）",
+        "sourceRel": "../audit/reports/pixel-gates/pixel-gates-results.json",
+        "caseCount": 6,
+        "passCount": 5,
+        "failCount": 1,
+        "unmarkedCount": 0,
+        "note": "M47 主报告输入状态（base）：逐 DPR 三臂（IR 原模板 / IR 对齐模板 / 旧管线）对同机 Chrome 夹具，官方 vsChrome 门与内部 irVsOld 门合取判定。"
+      },
+      {
+        "key": "pixel-gates-updated",
+        "label": "像素门 · updated 状态（M47 补充复跑）",
+        "sourceRel": "../audit/reports/pixel-gates/updated/pixel-gates-results.json",
+        "caseCount": 6,
+        "passCount": 5,
+        "failCount": 1,
+        "unmarkedCount": 0,
+        "note": "updated 为 M47 补充复跑状态（selectedCard=2、progress=0.78），与 base 分组不混同；对照口径同 base。"
+      },
+      {
+        "key": "batch-prototype-initial",
+        "label": "M1 批原型 · 初始状态",
+        "sourceRel": "../audit/reports/m1/batch-prototype.json",
+        "caseCount": 2,
+        "passCount": 0,
+        "failCount": 0,
+        "unmarkedCount": 2,
+        "note": "WebGL2 实例合批原型对同机 Chrome 渲染 fixture 参照页的像素差（原型采样）；源 JSON 未设像素差硬门布尔，pass=null、tone=neutral。"
+      },
+      {
+        "key": "batch-prototype-updated",
+        "label": "M1 批原型 · 更新后状态",
+        "sourceRel": "../audit/reports/m1/batch-prototype.json",
+        "caseCount": 2,
+        "passCount": 0,
+        "failCount": 0,
+        "unmarkedCount": 2,
+        "note": "单帧更新（选中卡与进度变化）停稳后对同机 Chrome 渲染 fixture 参照页的像素差（原型采样）；源 JSON 未设像素差硬门布尔，pass=null、tone=neutral。"
+      }
+    ],
+    "cases": [
+      {
+        "id": "text-pixel-gate/dpr1/continuous-multichar",
+        "group": "text-pixel-gate",
+        "title": "多字符连续文本（EPIC 传奇卡牌 12） · DPR1",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/experiments/text-pixel-gate/dpr1-continuous-multichar-chrome-target.png?v=c456c9d790"
+          },
+          {
+            "key": "candidate",
+            "label": "Audit L1 文字",
+            "src": "data/raw/experiments/text-pixel-gate/dpr1-continuous-multichar-l1-updated.png?v=60da23b9e7"
+          },
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/text-pixel-gate/dpr1-continuous-multichar-diff.png?v=a0ae651df4"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "ink（墨迹位移）",
+            "display": "0.2197（上限 0.5）",
+            "tone": "good"
+          },
+          {
+            "label": "inkMass（墨重比）",
+            "display": "0.0054（上限 0.15）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 px",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          }
+        ],
+        "caveats": [
+          "含文字 L1 TextSlot 像素门原型采样（受控同源字体与预烘字形图集、远端固定像素参考环境），原型采样不等于 M1 整体像素硬门通过。",
+          "视图为 L1 更新后停稳图 vs Chrome 更新后截图（l1UpdatedVsChromeUpdated）；paint/blob 经官方 textRects 涂白，文字残差主要看 ink 与 inkMass。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/text-pixel-gate-results.json",
+            "sha256": "46ea38041eb1469a864e91860afe182f0a62d8fafe89b6d34bb8e8b5829a7eea",
+            "raw": "data/raw/experiments/text-pixel-gate/text-pixel-gate-results.json?v=46ea38041e"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md",
+            "sha256": "42ebbc412f9302bf91e68b0324fee0900c928152ab4af2071c9cf95827d581d1",
+            "raw": "data/raw/experiments/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md?v=42ebbc412f"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr1-continuous-multichar-chrome-target.png",
+            "sha256": "c456c9d7904c7313c7151c935e149d7e4dca6fb6ba8b3b30fb6e27a414f88a66",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr1-continuous-multichar-chrome-target.png?v=c456c9d790"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr1-continuous-multichar-l1-updated.png",
+            "sha256": "60da23b9e7d237e177e9ca64123545eb1a8b2a7e46365d4458dda34a57c8ced5",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr1-continuous-multichar-l1-updated.png?v=60da23b9e7"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr1-continuous-multichar-diff.png",
+            "sha256": "a0ae651df4a8244a6552becdd128bbf90a6b367231b2d12014cd53d95bc0a273",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr1-continuous-multichar-diff.png?v=a0ae651df4"
+          }
+        ]
+      },
+      {
+        "id": "text-pixel-gate/dpr1/hud-large-digits",
+        "group": "text-pixel-gate",
+        "title": "数字 HUD 大字号（3:00 / 圣水 8/10） · DPR1",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/experiments/text-pixel-gate/dpr1-hud-large-digits-chrome-target.png?v=ca0c9290da"
+          },
+          {
+            "key": "candidate",
+            "label": "Audit L1 文字",
+            "src": "data/raw/experiments/text-pixel-gate/dpr1-hud-large-digits-l1-updated.png?v=fa9cc0439b"
+          },
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/text-pixel-gate/dpr1-hud-large-digits-diff.png?v=8086a40903"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "ink（墨迹位移）",
+            "display": "0.2652（上限 0.5）",
+            "tone": "good"
+          },
+          {
+            "label": "inkMass（墨重比）",
+            "display": "0.02159（上限 0.15）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 px",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          }
+        ],
+        "caveats": [
+          "含文字 L1 TextSlot 像素门原型采样（受控同源字体与预烘字形图集、远端固定像素参考环境），原型采样不等于 M1 整体像素硬门通过。",
+          "视图为 L1 更新后停稳图 vs Chrome 更新后截图（l1UpdatedVsChromeUpdated）；paint/blob 经官方 textRects 涂白，文字残差主要看 ink 与 inkMass。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/text-pixel-gate-results.json",
+            "sha256": "46ea38041eb1469a864e91860afe182f0a62d8fafe89b6d34bb8e8b5829a7eea",
+            "raw": "data/raw/experiments/text-pixel-gate/text-pixel-gate-results.json?v=46ea38041e"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md",
+            "sha256": "42ebbc412f9302bf91e68b0324fee0900c928152ab4af2071c9cf95827d581d1",
+            "raw": "data/raw/experiments/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md?v=42ebbc412f"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr1-hud-large-digits-chrome-target.png",
+            "sha256": "ca0c9290dac0223df80e6ebaf21ac10269d52bbb848d127974dd2026248a614d",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr1-hud-large-digits-chrome-target.png?v=ca0c9290da"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr1-hud-large-digits-l1-updated.png",
+            "sha256": "fa9cc0439b99394b54a37870861a6df0c5b86cc834c3de36d2b13939f6232a21",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr1-hud-large-digits-l1-updated.png?v=fa9cc0439b"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr1-hud-large-digits-diff.png",
+            "sha256": "8086a40903598704575b83009da22f610e4c589d9f8da003977064e8d52bd8a8",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr1-hud-large-digits-diff.png?v=8086a40903"
+          }
+        ]
+      },
+      {
+        "id": "text-pixel-gate/dpr1/mixed-cn-en-label",
+        "group": "text-pixel-gate",
+        "title": "中英文混排标签（经典卡组 圣水消耗 → 经典卡组 Elixir 圣水回复） · DPR1",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/experiments/text-pixel-gate/dpr1-mixed-cn-en-label-chrome-target.png?v=c3824d8c21"
+          },
+          {
+            "key": "candidate",
+            "label": "Audit L1 文字",
+            "src": "data/raw/experiments/text-pixel-gate/dpr1-mixed-cn-en-label-l1-updated.png?v=a9218bf122"
+          },
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/text-pixel-gate/dpr1-mixed-cn-en-label-diff.png?v=d5e0dfdb71"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "ink（墨迹位移）",
+            "display": "0.1767（上限 0.5）",
+            "tone": "good"
+          },
+          {
+            "label": "inkMass（墨重比）",
+            "display": "0.00993（上限 0.15）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 px",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          }
+        ],
+        "caveats": [
+          "含文字 L1 TextSlot 像素门原型采样（受控同源字体与预烘字形图集、远端固定像素参考环境），原型采样不等于 M1 整体像素硬门通过。",
+          "视图为 L1 更新后停稳图 vs Chrome 更新后截图（l1UpdatedVsChromeUpdated）；paint/blob 经官方 textRects 涂白，文字残差主要看 ink 与 inkMass。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/text-pixel-gate-results.json",
+            "sha256": "46ea38041eb1469a864e91860afe182f0a62d8fafe89b6d34bb8e8b5829a7eea",
+            "raw": "data/raw/experiments/text-pixel-gate/text-pixel-gate-results.json?v=46ea38041e"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md",
+            "sha256": "42ebbc412f9302bf91e68b0324fee0900c928152ab4af2071c9cf95827d581d1",
+            "raw": "data/raw/experiments/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md?v=42ebbc412f"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr1-mixed-cn-en-label-chrome-target.png",
+            "sha256": "c3824d8c21da61362a06a481e510d4c568681c894bbadd33bef9a9b5000588d0",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr1-mixed-cn-en-label-chrome-target.png?v=c3824d8c21"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr1-mixed-cn-en-label-l1-updated.png",
+            "sha256": "a9218bf1229a8392d91a72f5c87f7bc77241bd8ad1ee8d88b4e28294840a11a5",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr1-mixed-cn-en-label-l1-updated.png?v=a9218bf122"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr1-mixed-cn-en-label-diff.png",
+            "sha256": "d5e0dfdb7108ffd961cfec6501554c3c136ea9f9a4d28f0ee890f3beedfb842b",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr1-mixed-cn-en-label-diff.png?v=d5e0dfdb71"
+          }
+        ]
+      },
+      {
+        "id": "text-pixel-gate/dpr1/negative-shift2px",
+        "group": "text-pixel-gate",
+        "title": "负对照 · 平移 2px 注入 · DPR1",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/text-pixel-gate/dpr1-negative-shift2px-diff.png?v=7ee0ca3cde"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0.000002（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "1 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "ink（墨迹位移）",
+            "display": "2.0164（上限 0.5）",
+            "tone": "bad"
+          },
+          {
+            "label": "inkMass（墨重比）",
+            "display": "0.01768（上限 0.15）",
+            "tone": "good"
+          }
+        ],
+        "caveats": [
+          "负对照目的是验证门有牙：注入错误后被拒绝即为预期通过，不代表正常渲染通过或失败。",
+          "含文字 L1 TextSlot 像素门原型采样（受控同源字体与预烘字形图集、远端固定像素参考环境），原型采样不等于 M1 整体像素硬门通过。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/text-pixel-gate-results.json",
+            "sha256": "46ea38041eb1469a864e91860afe182f0a62d8fafe89b6d34bb8e8b5829a7eea",
+            "raw": "data/raw/experiments/text-pixel-gate/text-pixel-gate-results.json?v=46ea38041e"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md",
+            "sha256": "42ebbc412f9302bf91e68b0324fee0900c928152ab4af2071c9cf95827d581d1",
+            "raw": "data/raw/experiments/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md?v=42ebbc412f"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr1-negative-shift2px-diff.png",
+            "sha256": "7ee0ca3cde2af5de2b10e59914e6cede8eb1a9586dfeaef1c8b629474ddc9745",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr1-negative-shift2px-diff.png?v=7ee0ca3cde"
+          }
+        ]
+      },
+      {
+        "id": "text-pixel-gate/dpr1/timer-l1-step",
+        "group": "text-pixel-gate",
+        "title": "固定槽位计时器 L1 更新（2:59 → 2:58） · DPR1",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/experiments/text-pixel-gate/dpr1-timer-l1-step-chrome-target.png?v=fc8c73382d"
+          },
+          {
+            "key": "candidate",
+            "label": "Audit L1 文字",
+            "src": "data/raw/experiments/text-pixel-gate/dpr1-timer-l1-step-l1-updated.png?v=16fab436e1"
+          },
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/text-pixel-gate/dpr1-timer-l1-step-diff.png?v=60b891439d"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "ink（墨迹位移）",
+            "display": "0.3845（上限 0.5）",
+            "tone": "good"
+          },
+          {
+            "label": "inkMass（墨重比）",
+            "display": "0.01768（上限 0.15）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 px",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          }
+        ],
+        "caveats": [
+          "含文字 L1 TextSlot 像素门原型采样（受控同源字体与预烘字形图集、远端固定像素参考环境），原型采样不等于 M1 整体像素硬门通过。",
+          "视图为 L1 更新后停稳图 vs Chrome 更新后截图（l1UpdatedVsChromeUpdated）；paint/blob 经官方 textRects 涂白，文字残差主要看 ink 与 inkMass。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/text-pixel-gate-results.json",
+            "sha256": "46ea38041eb1469a864e91860afe182f0a62d8fafe89b6d34bb8e8b5829a7eea",
+            "raw": "data/raw/experiments/text-pixel-gate/text-pixel-gate-results.json?v=46ea38041e"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md",
+            "sha256": "42ebbc412f9302bf91e68b0324fee0900c928152ab4af2071c9cf95827d581d1",
+            "raw": "data/raw/experiments/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md?v=42ebbc412f"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr1-timer-l1-step-chrome-target.png",
+            "sha256": "fc8c73382d6a7b8f7164d27e3b6d8acd77c35cffda08e02670abfbeac7da86af",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr1-timer-l1-step-chrome-target.png?v=fc8c73382d"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr1-timer-l1-step-l1-updated.png",
+            "sha256": "16fab436e17c72d8a79556da0a6592e38e66466772a53b4a2d75465fa714b60f",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr1-timer-l1-step-l1-updated.png?v=16fab436e1"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr1-timer-l1-step-diff.png",
+            "sha256": "60b891439d9a5f6db632730de150ea0d96c6b33f09a3edce6e425432d4e4e5ee",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr1-timer-l1-step-diff.png?v=60b891439d"
+          }
+        ]
+      },
+      {
+        "id": "text-pixel-gate/dpr2/continuous-multichar",
+        "group": "text-pixel-gate",
+        "title": "多字符连续文本（EPIC 传奇卡牌 12） · DPR2",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/experiments/text-pixel-gate/dpr2-continuous-multichar-chrome-target.png?v=93149142a3"
+          },
+          {
+            "key": "candidate",
+            "label": "Audit L1 文字",
+            "src": "data/raw/experiments/text-pixel-gate/dpr2-continuous-multichar-l1-updated.png?v=8f19dac15a"
+          },
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/text-pixel-gate/dpr2-continuous-multichar-diff.png?v=535c89f15d"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "ink（墨迹位移）",
+            "display": "0.122（上限 0.5）",
+            "tone": "good"
+          },
+          {
+            "label": "inkMass（墨重比）",
+            "display": "0.01224（上限 0.15）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 px",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          }
+        ],
+        "caveats": [
+          "含文字 L1 TextSlot 像素门原型采样（受控同源字体与预烘字形图集、远端固定像素参考环境），原型采样不等于 M1 整体像素硬门通过。",
+          "视图为 L1 更新后停稳图 vs Chrome 更新后截图（l1UpdatedVsChromeUpdated）；paint/blob 经官方 textRects 涂白，文字残差主要看 ink 与 inkMass。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/text-pixel-gate-results.json",
+            "sha256": "46ea38041eb1469a864e91860afe182f0a62d8fafe89b6d34bb8e8b5829a7eea",
+            "raw": "data/raw/experiments/text-pixel-gate/text-pixel-gate-results.json?v=46ea38041e"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md",
+            "sha256": "42ebbc412f9302bf91e68b0324fee0900c928152ab4af2071c9cf95827d581d1",
+            "raw": "data/raw/experiments/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md?v=42ebbc412f"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr2-continuous-multichar-chrome-target.png",
+            "sha256": "93149142a355866979626d16f7c3d517f2f36d10c13209b5c28592e77c501dab",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr2-continuous-multichar-chrome-target.png?v=93149142a3"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr2-continuous-multichar-l1-updated.png",
+            "sha256": "8f19dac15a13da9fd79b52e4de74f2a482c6102fb899a0f658dc1dc2878bfa28",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr2-continuous-multichar-l1-updated.png?v=8f19dac15a"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr2-continuous-multichar-diff.png",
+            "sha256": "535c89f15dd59f69b0622b6ba732c83b88d413abd0ef26045ba3fb3fde02b1bf",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr2-continuous-multichar-diff.png?v=535c89f15d"
+          }
+        ]
+      },
+      {
+        "id": "text-pixel-gate/dpr2/hud-large-digits",
+        "group": "text-pixel-gate",
+        "title": "数字 HUD 大字号（3:00 / 圣水 8/10） · DPR2",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/experiments/text-pixel-gate/dpr2-hud-large-digits-chrome-target.png?v=71abc3feec"
+          },
+          {
+            "key": "candidate",
+            "label": "Audit L1 文字",
+            "src": "data/raw/experiments/text-pixel-gate/dpr2-hud-large-digits-l1-updated.png?v=9f8869a14d"
+          },
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/text-pixel-gate/dpr2-hud-large-digits-diff.png?v=dfdfe58c8b"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "ink（墨迹位移）",
+            "display": "0.2871（上限 0.5）",
+            "tone": "good"
+          },
+          {
+            "label": "inkMass（墨重比）",
+            "display": "0.00454（上限 0.15）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 px",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          }
+        ],
+        "caveats": [
+          "含文字 L1 TextSlot 像素门原型采样（受控同源字体与预烘字形图集、远端固定像素参考环境），原型采样不等于 M1 整体像素硬门通过。",
+          "视图为 L1 更新后停稳图 vs Chrome 更新后截图（l1UpdatedVsChromeUpdated）；paint/blob 经官方 textRects 涂白，文字残差主要看 ink 与 inkMass。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/text-pixel-gate-results.json",
+            "sha256": "46ea38041eb1469a864e91860afe182f0a62d8fafe89b6d34bb8e8b5829a7eea",
+            "raw": "data/raw/experiments/text-pixel-gate/text-pixel-gate-results.json?v=46ea38041e"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md",
+            "sha256": "42ebbc412f9302bf91e68b0324fee0900c928152ab4af2071c9cf95827d581d1",
+            "raw": "data/raw/experiments/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md?v=42ebbc412f"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr2-hud-large-digits-chrome-target.png",
+            "sha256": "71abc3feec85b55249fbc1e6171eb8f0a69a3556af869ead4daa30dbb6ed0a0e",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr2-hud-large-digits-chrome-target.png?v=71abc3feec"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr2-hud-large-digits-l1-updated.png",
+            "sha256": "9f8869a14d717e90892d96b73914bbfd11e21afcf7d60bcfffe38217ca489db3",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr2-hud-large-digits-l1-updated.png?v=9f8869a14d"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr2-hud-large-digits-diff.png",
+            "sha256": "dfdfe58c8b3914024bcf570fdd7fa8a5876f26c2d28ef3a1485eabdc2bcd3a6c",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr2-hud-large-digits-diff.png?v=dfdfe58c8b"
+          }
+        ]
+      },
+      {
+        "id": "text-pixel-gate/dpr2/mixed-cn-en-label",
+        "group": "text-pixel-gate",
+        "title": "中英文混排标签（经典卡组 圣水消耗 → 经典卡组 Elixir 圣水回复） · DPR2",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/experiments/text-pixel-gate/dpr2-mixed-cn-en-label-chrome-target.png?v=66c8ac9ab3"
+          },
+          {
+            "key": "candidate",
+            "label": "Audit L1 文字",
+            "src": "data/raw/experiments/text-pixel-gate/dpr2-mixed-cn-en-label-l1-updated.png?v=ba7ba4bb31"
+          },
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/text-pixel-gate/dpr2-mixed-cn-en-label-diff.png?v=0a3eb71396"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "ink（墨迹位移）",
+            "display": "0.0583（上限 0.5）",
+            "tone": "good"
+          },
+          {
+            "label": "inkMass（墨重比）",
+            "display": "0.00354（上限 0.15）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 px",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          }
+        ],
+        "caveats": [
+          "含文字 L1 TextSlot 像素门原型采样（受控同源字体与预烘字形图集、远端固定像素参考环境），原型采样不等于 M1 整体像素硬门通过。",
+          "视图为 L1 更新后停稳图 vs Chrome 更新后截图（l1UpdatedVsChromeUpdated）；paint/blob 经官方 textRects 涂白，文字残差主要看 ink 与 inkMass。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/text-pixel-gate-results.json",
+            "sha256": "46ea38041eb1469a864e91860afe182f0a62d8fafe89b6d34bb8e8b5829a7eea",
+            "raw": "data/raw/experiments/text-pixel-gate/text-pixel-gate-results.json?v=46ea38041e"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md",
+            "sha256": "42ebbc412f9302bf91e68b0324fee0900c928152ab4af2071c9cf95827d581d1",
+            "raw": "data/raw/experiments/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md?v=42ebbc412f"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr2-mixed-cn-en-label-chrome-target.png",
+            "sha256": "66c8ac9ab3f8112db59aa527bbc81da912fbe4a8f14031342f208715c5e53a8c",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr2-mixed-cn-en-label-chrome-target.png?v=66c8ac9ab3"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr2-mixed-cn-en-label-l1-updated.png",
+            "sha256": "ba7ba4bb3101ab0a801c1be5620a4eaae3764e72b3e69541e0e2708875f2d30f",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr2-mixed-cn-en-label-l1-updated.png?v=ba7ba4bb31"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr2-mixed-cn-en-label-diff.png",
+            "sha256": "0a3eb71396530e348e382d94f4c86f4c48496daca342e530ba9cf110c264ce31",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr2-mixed-cn-en-label-diff.png?v=0a3eb71396"
+          }
+        ]
+      },
+      {
+        "id": "text-pixel-gate/dpr2/negative-shift2px",
+        "group": "text-pixel-gate",
+        "title": "负对照 · 平移 2px 注入 · DPR2",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/text-pixel-gate/dpr2-negative-shift2px-diff.png?v=0e460b5b96"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0.000001（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "8 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "ink（墨迹位移）",
+            "display": "4.0374（上限 0.5）",
+            "tone": "bad"
+          },
+          {
+            "label": "inkMass（墨重比）",
+            "display": "0.00363（上限 0.15）",
+            "tone": "good"
+          }
+        ],
+        "caveats": [
+          "负对照目的是验证门有牙：注入错误后被拒绝即为预期通过，不代表正常渲染通过或失败。",
+          "含文字 L1 TextSlot 像素门原型采样（受控同源字体与预烘字形图集、远端固定像素参考环境），原型采样不等于 M1 整体像素硬门通过。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/text-pixel-gate-results.json",
+            "sha256": "46ea38041eb1469a864e91860afe182f0a62d8fafe89b6d34bb8e8b5829a7eea",
+            "raw": "data/raw/experiments/text-pixel-gate/text-pixel-gate-results.json?v=46ea38041e"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md",
+            "sha256": "42ebbc412f9302bf91e68b0324fee0900c928152ab4af2071c9cf95827d581d1",
+            "raw": "data/raw/experiments/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md?v=42ebbc412f"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr2-negative-shift2px-diff.png",
+            "sha256": "0e460b5b96a5f71751959cd4c283209a7d30eb7c58554cc361182b32266bffdb",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr2-negative-shift2px-diff.png?v=0e460b5b96"
+          }
+        ]
+      },
+      {
+        "id": "text-pixel-gate/dpr2/timer-l1-step",
+        "group": "text-pixel-gate",
+        "title": "固定槽位计时器 L1 更新（2:59 → 2:58） · DPR2",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/experiments/text-pixel-gate/dpr2-timer-l1-step-chrome-target.png?v=690e56d14e"
+          },
+          {
+            "key": "candidate",
+            "label": "Audit L1 文字",
+            "src": "data/raw/experiments/text-pixel-gate/dpr2-timer-l1-step-l1-updated.png?v=e0a73bbdb4"
+          },
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/text-pixel-gate/dpr2-timer-l1-step-diff.png?v=89982dadc3"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "ink（墨迹位移）",
+            "display": "0.3721（上限 0.5）",
+            "tone": "good"
+          },
+          {
+            "label": "inkMass（墨重比）",
+            "display": "0.00445（上限 0.15）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 px",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          }
+        ],
+        "caveats": [
+          "含文字 L1 TextSlot 像素门原型采样（受控同源字体与预烘字形图集、远端固定像素参考环境），原型采样不等于 M1 整体像素硬门通过。",
+          "视图为 L1 更新后停稳图 vs Chrome 更新后截图（l1UpdatedVsChromeUpdated）；paint/blob 经官方 textRects 涂白，文字残差主要看 ink 与 inkMass。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/text-pixel-gate-results.json",
+            "sha256": "46ea38041eb1469a864e91860afe182f0a62d8fafe89b6d34bb8e8b5829a7eea",
+            "raw": "data/raw/experiments/text-pixel-gate/text-pixel-gate-results.json?v=46ea38041e"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md",
+            "sha256": "42ebbc412f9302bf91e68b0324fee0900c928152ab4af2071c9cf95827d581d1",
+            "raw": "data/raw/experiments/text-pixel-gate/TEXT-PIXEL-GATE-REPORT.md?v=42ebbc412f"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr2-timer-l1-step-chrome-target.png",
+            "sha256": "690e56d14ea23d9934f1e45aad8cbb47c48bff70bf43d1ed0df5c7c56052ea6f",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr2-timer-l1-step-chrome-target.png?v=690e56d14e"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr2-timer-l1-step-l1-updated.png",
+            "sha256": "e0a73bbdb41da2ae288baf3ea574b39de9b182768e2ebdb7d1b17a826aa311c5",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr2-timer-l1-step-l1-updated.png?v=e0a73bbdb4"
+          },
+          {
+            "sourceRel": "../audit/reports/text-pixel-gate/dpr2-timer-l1-step-diff.png",
+            "sha256": "89982dadc3514406e890833fad066651a41ba316ef23a4dcd069f5953d7ea955",
+            "raw": "data/raw/experiments/text-pixel-gate/dpr2-timer-l1-step-diff.png?v=89982dadc3"
+          }
+        ]
+      },
+      {
+        "id": "pixel-gates/dpr1/irAlignedTemplate",
+        "group": "pixel-gates",
+        "title": "DPR1 · IR 对齐模板",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/render-compare/pixel-gates/dpr1/chrome-fixture.png?v=23a3a54a7e"
+          },
+          {
+            "key": "candidate",
+            "label": "IR 对齐模板",
+            "src": "data/raw/render-compare/pixel-gates/dpr1/irAlignedTemplate.png?v=66dbafd41e"
+          },
+          {
+            "key": "diff",
+            "label": "差异图（vs Chrome）",
+            "src": "data/raw/render-compare/pixel-gates/dpr1/irAlignedTemplate-vsChrome-diff.png?v=a6755c029a"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 vs Chrome（px）",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          },
+          {
+            "label": "非边缘最大通道差（nonEdgeMaxDelta）",
+            "display": "2",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始最大通道差（未涂白，仅披露）",
+            "display": "215",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始 >4 差像素数（未涂白，仅披露）",
+            "display": "1063 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "内部停稳 >4 差像素数（irVsOld）",
+            "display": "0 px（上限 0 px）",
+            "tone": "good"
+          },
+          {
+            "label": "内部停稳最大通道差（irVsOld maxDelta）",
+            "display": "0（上限 2）",
+            "tone": "good"
+          },
+          {
+            "label": "总 draw 调用（drawCallsTotal）",
+            "display": "6",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "官方 vsChrome 门与内部 irVsOld 门是两套口径；本 case 的 pass 为两门合取（旧管线无 irVsOld 时只看官方门，IR 两臂须两门同过）。",
+          "Chrome 基准为同机原生 Chrome 渲染的纯矢量夹具（chrome-fixture）；差异图只采用 -vsChrome-diff，-vsOld-diff 未冒充 Chrome 差异图。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/pixel-gates/pixel-gates-results.json",
+            "sha256": "cfe182bbef6ec7f62295a861e6a4e2eaf730e6b346bdd5a48b8e68c161699b18",
+            "raw": "data/raw/render-compare/pixel-gates/pixel-gates-results.json?v=cfe182bbef"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/PIXEL-GATES-REPORT.md",
+            "sha256": "ce16bede718119a1266ea635125a91e440a67dde374fdad6a82463b45f034d08",
+            "raw": "data/raw/render-compare/pixel-gates/PIXEL-GATES-REPORT.md?v=ce16bede71"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr1/chrome-fixture.png",
+            "sha256": "23a3a54a7e542df7524df250d3687a49ad05ad5b1ab4cbaf935ca8624002bee8",
+            "raw": "data/raw/render-compare/pixel-gates/dpr1/chrome-fixture.png?v=23a3a54a7e"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr1/irAlignedTemplate.png",
+            "sha256": "66dbafd41e702be18babbf51848ae36da1ec4aae39764c6ac9cfa6de472625e4",
+            "raw": "data/raw/render-compare/pixel-gates/dpr1/irAlignedTemplate.png?v=66dbafd41e"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr1/irAlignedTemplate-vsChrome-diff.png",
+            "sha256": "a6755c029a6ecf7b18a5a3e228afeb2186a793a5dc3d56f52a5c33fc93a02a70",
+            "raw": "data/raw/render-compare/pixel-gates/dpr1/irAlignedTemplate-vsChrome-diff.png?v=a6755c029a"
+          }
+        ]
+      },
+      {
+        "id": "pixel-gates/dpr1/irOriginal",
+        "group": "pixel-gates",
+        "title": "DPR1 · IR 原模板",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/render-compare/pixel-gates/dpr1/chrome-fixture.png?v=23a3a54a7e"
+          },
+          {
+            "key": "candidate",
+            "label": "IR 原模板",
+            "src": "data/raw/render-compare/pixel-gates/dpr1/irOriginal.png?v=be1188588f"
+          },
+          {
+            "key": "diff",
+            "label": "差异图（vs Chrome）",
+            "src": "data/raw/render-compare/pixel-gates/dpr1/irOriginal-vsChrome-diff.png?v=a6755c029a"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 vs Chrome（px）",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          },
+          {
+            "label": "非边缘最大通道差（nonEdgeMaxDelta）",
+            "display": "2",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始最大通道差（未涂白，仅披露）",
+            "display": "215",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始 >4 差像素数（未涂白，仅披露）",
+            "display": "1067 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "内部停稳 >4 差像素数（irVsOld）",
+            "display": "0 px（上限 0 px）",
+            "tone": "good"
+          },
+          {
+            "label": "内部停稳最大通道差（irVsOld maxDelta）",
+            "display": "1（上限 2）",
+            "tone": "good"
+          },
+          {
+            "label": "总 draw 调用（drawCallsTotal）",
+            "display": "6",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "官方 vsChrome 门与内部 irVsOld 门是两套口径；本 case 的 pass 为两门合取（旧管线无 irVsOld 时只看官方门，IR 两臂须两门同过）。",
+          "Chrome 基准为同机原生 Chrome 渲染的纯矢量夹具（chrome-fixture）；差异图只采用 -vsChrome-diff，-vsOld-diff 未冒充 Chrome 差异图。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/pixel-gates/pixel-gates-results.json",
+            "sha256": "cfe182bbef6ec7f62295a861e6a4e2eaf730e6b346bdd5a48b8e68c161699b18",
+            "raw": "data/raw/render-compare/pixel-gates/pixel-gates-results.json?v=cfe182bbef"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/PIXEL-GATES-REPORT.md",
+            "sha256": "ce16bede718119a1266ea635125a91e440a67dde374fdad6a82463b45f034d08",
+            "raw": "data/raw/render-compare/pixel-gates/PIXEL-GATES-REPORT.md?v=ce16bede71"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr1/chrome-fixture.png",
+            "sha256": "23a3a54a7e542df7524df250d3687a49ad05ad5b1ab4cbaf935ca8624002bee8",
+            "raw": "data/raw/render-compare/pixel-gates/dpr1/chrome-fixture.png?v=23a3a54a7e"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr1/irOriginal.png",
+            "sha256": "be1188588f91f1d8066278596dff10b3c189b8f996345542e18bcbee6b2f8041",
+            "raw": "data/raw/render-compare/pixel-gates/dpr1/irOriginal.png?v=be1188588f"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr1/irOriginal-vsChrome-diff.png",
+            "sha256": "a6755c029a6ecf7b18a5a3e228afeb2186a793a5dc3d56f52a5c33fc93a02a70",
+            "raw": "data/raw/render-compare/pixel-gates/dpr1/irOriginal-vsChrome-diff.png?v=a6755c029a"
+          }
+        ]
+      },
+      {
+        "id": "pixel-gates/dpr1/oldPipeline",
+        "group": "pixel-gates",
+        "title": "DPR1 · 旧管线",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/render-compare/pixel-gates/dpr1/chrome-fixture.png?v=23a3a54a7e"
+          },
+          {
+            "key": "candidate",
+            "label": "旧管线",
+            "src": "data/raw/render-compare/pixel-gates/dpr1/oldPipeline.png?v=66dbafd41e"
+          },
+          {
+            "key": "diff",
+            "label": "差异图（vs Chrome）",
+            "src": "data/raw/render-compare/pixel-gates/dpr1/oldPipeline-vsChrome-diff.png?v=a6755c029a"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 vs Chrome（px）",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          },
+          {
+            "label": "非边缘最大通道差（nonEdgeMaxDelta）",
+            "display": "2",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始最大通道差（未涂白，仅披露）",
+            "display": "215",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始 >4 差像素数（未涂白，仅披露）",
+            "display": "1063 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "总 draw 调用（drawCallsTotal）",
+            "display": "38",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "官方 vsChrome 门与内部 irVsOld 门是两套口径；本 case 的 pass 为两门合取（旧管线无 irVsOld 时只看官方门，IR 两臂须两门同过）。",
+          "Chrome 基准为同机原生 Chrome 渲染的纯矢量夹具（chrome-fixture）；差异图只采用 -vsChrome-diff，-vsOld-diff 未冒充 Chrome 差异图。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/pixel-gates/pixel-gates-results.json",
+            "sha256": "cfe182bbef6ec7f62295a861e6a4e2eaf730e6b346bdd5a48b8e68c161699b18",
+            "raw": "data/raw/render-compare/pixel-gates/pixel-gates-results.json?v=cfe182bbef"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/PIXEL-GATES-REPORT.md",
+            "sha256": "ce16bede718119a1266ea635125a91e440a67dde374fdad6a82463b45f034d08",
+            "raw": "data/raw/render-compare/pixel-gates/PIXEL-GATES-REPORT.md?v=ce16bede71"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr1/chrome-fixture.png",
+            "sha256": "23a3a54a7e542df7524df250d3687a49ad05ad5b1ab4cbaf935ca8624002bee8",
+            "raw": "data/raw/render-compare/pixel-gates/dpr1/chrome-fixture.png?v=23a3a54a7e"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr1/oldPipeline.png",
+            "sha256": "66dbafd41e702be18babbf51848ae36da1ec4aae39764c6ac9cfa6de472625e4",
+            "raw": "data/raw/render-compare/pixel-gates/dpr1/oldPipeline.png?v=66dbafd41e"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr1/oldPipeline-vsChrome-diff.png",
+            "sha256": "a6755c029a6ecf7b18a5a3e228afeb2186a793a5dc3d56f52a5c33fc93a02a70",
+            "raw": "data/raw/render-compare/pixel-gates/dpr1/oldPipeline-vsChrome-diff.png?v=a6755c029a"
+          }
+        ]
+      },
+      {
+        "id": "pixel-gates/dpr2/irAlignedTemplate",
+        "group": "pixel-gates",
+        "title": "DPR2 · IR 对齐模板",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/render-compare/pixel-gates/dpr2/chrome-fixture.png?v=1f7cfdda6a"
+          },
+          {
+            "key": "candidate",
+            "label": "IR 对齐模板",
+            "src": "data/raw/render-compare/pixel-gates/dpr2/irAlignedTemplate.png?v=507d236be6"
+          },
+          {
+            "key": "diff",
+            "label": "差异图（vs Chrome）",
+            "src": "data/raw/render-compare/pixel-gates/dpr2/irAlignedTemplate-vsChrome-diff.png?v=0899274b05"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 vs Chrome（px）",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          },
+          {
+            "label": "非边缘最大通道差（nonEdgeMaxDelta）",
+            "display": "3",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始最大通道差（未涂白，仅披露）",
+            "display": "215",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始 >4 差像素数（未涂白，仅披露）",
+            "display": "24374 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "内部停稳 >4 差像素数（irVsOld）",
+            "display": "0 px（上限 0 px）",
+            "tone": "good"
+          },
+          {
+            "label": "内部停稳最大通道差（irVsOld maxDelta）",
+            "display": "0（上限 2）",
+            "tone": "good"
+          },
+          {
+            "label": "总 draw 调用（drawCallsTotal）",
+            "display": "6",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "官方 vsChrome 门与内部 irVsOld 门是两套口径；本 case 的 pass 为两门合取（旧管线无 irVsOld 时只看官方门，IR 两臂须两门同过）。",
+          "Chrome 基准为同机原生 Chrome 渲染的纯矢量夹具（chrome-fixture）；差异图只采用 -vsChrome-diff，-vsOld-diff 未冒充 Chrome 差异图。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/pixel-gates/pixel-gates-results.json",
+            "sha256": "cfe182bbef6ec7f62295a861e6a4e2eaf730e6b346bdd5a48b8e68c161699b18",
+            "raw": "data/raw/render-compare/pixel-gates/pixel-gates-results.json?v=cfe182bbef"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/PIXEL-GATES-REPORT.md",
+            "sha256": "ce16bede718119a1266ea635125a91e440a67dde374fdad6a82463b45f034d08",
+            "raw": "data/raw/render-compare/pixel-gates/PIXEL-GATES-REPORT.md?v=ce16bede71"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr2/chrome-fixture.png",
+            "sha256": "1f7cfdda6aa783440f94fa10f935309920733b3357b38e9d9eb3c3b7e51f1122",
+            "raw": "data/raw/render-compare/pixel-gates/dpr2/chrome-fixture.png?v=1f7cfdda6a"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr2/irAlignedTemplate.png",
+            "sha256": "507d236be66f55608c78ae2fab967f8de6abccd746f9a23421653ce1d8fe1611",
+            "raw": "data/raw/render-compare/pixel-gates/dpr2/irAlignedTemplate.png?v=507d236be6"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr2/irAlignedTemplate-vsChrome-diff.png",
+            "sha256": "0899274b05294ea59cbfe81c9b60cd1925cd76d911d741583c33c0439d312f8b",
+            "raw": "data/raw/render-compare/pixel-gates/dpr2/irAlignedTemplate-vsChrome-diff.png?v=0899274b05"
+          }
+        ]
+      },
+      {
+        "id": "pixel-gates/dpr2/irOriginal",
+        "group": "pixel-gates",
+        "title": "DPR2 · IR 原模板",
+        "pass": false,
+        "reason": "内部 irVsOld 门未通过（delta>4=24331 px，maxDelta=215）",
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/render-compare/pixel-gates/dpr2/chrome-fixture.png?v=1f7cfdda6a"
+          },
+          {
+            "key": "candidate",
+            "label": "IR 原模板",
+            "src": "data/raw/render-compare/pixel-gates/dpr2/irOriginal.png?v=dfdc7ea591"
+          },
+          {
+            "key": "diff",
+            "label": "差异图（vs Chrome）",
+            "src": "data/raw/render-compare/pixel-gates/dpr2/irOriginal-vsChrome-diff.png?v=229fd5fe10"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 vs Chrome（px）",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          },
+          {
+            "label": "非边缘最大通道差（nonEdgeMaxDelta）",
+            "display": "4",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始最大通道差（未涂白，仅披露）",
+            "display": "207",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始 >4 差像素数（未涂白，仅披露）",
+            "display": "2445 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "内部停稳 >4 差像素数（irVsOld）",
+            "display": "24331 px（上限 0 px）",
+            "tone": "bad"
+          },
+          {
+            "label": "内部停稳最大通道差（irVsOld maxDelta）",
+            "display": "215（上限 2）",
+            "tone": "bad"
+          },
+          {
+            "label": "总 draw 调用（drawCallsTotal）",
+            "display": "6",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "官方 vsChrome 门与内部 irVsOld 门是两套口径；本 case 的 pass 为两门合取（旧管线无 irVsOld 时只看官方门，IR 两臂须两门同过）。",
+          "Chrome 基准为同机原生 Chrome 渲染的纯矢量夹具（chrome-fixture）；差异图只采用 -vsChrome-diff，-vsOld-diff 未冒充 Chrome 差异图。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/pixel-gates/pixel-gates-results.json",
+            "sha256": "cfe182bbef6ec7f62295a861e6a4e2eaf730e6b346bdd5a48b8e68c161699b18",
+            "raw": "data/raw/render-compare/pixel-gates/pixel-gates-results.json?v=cfe182bbef"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/PIXEL-GATES-REPORT.md",
+            "sha256": "ce16bede718119a1266ea635125a91e440a67dde374fdad6a82463b45f034d08",
+            "raw": "data/raw/render-compare/pixel-gates/PIXEL-GATES-REPORT.md?v=ce16bede71"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr2/chrome-fixture.png",
+            "sha256": "1f7cfdda6aa783440f94fa10f935309920733b3357b38e9d9eb3c3b7e51f1122",
+            "raw": "data/raw/render-compare/pixel-gates/dpr2/chrome-fixture.png?v=1f7cfdda6a"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr2/irOriginal.png",
+            "sha256": "dfdc7ea5911f55fa90b488afe09db57e5ec510ed5e10f52af61ed4e4bdc76a41",
+            "raw": "data/raw/render-compare/pixel-gates/dpr2/irOriginal.png?v=dfdc7ea591"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr2/irOriginal-vsChrome-diff.png",
+            "sha256": "229fd5fe101757b9cafdeebc6071ce5f4f5cdf128e56d1014e069735e71cd505",
+            "raw": "data/raw/render-compare/pixel-gates/dpr2/irOriginal-vsChrome-diff.png?v=229fd5fe10"
+          }
+        ]
+      },
+      {
+        "id": "pixel-gates/dpr2/oldPipeline",
+        "group": "pixel-gates",
+        "title": "DPR2 · 旧管线",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/render-compare/pixel-gates/dpr2/chrome-fixture.png?v=1f7cfdda6a"
+          },
+          {
+            "key": "candidate",
+            "label": "旧管线",
+            "src": "data/raw/render-compare/pixel-gates/dpr2/oldPipeline.png?v=507d236be6"
+          },
+          {
+            "key": "diff",
+            "label": "差异图（vs Chrome）",
+            "src": "data/raw/render-compare/pixel-gates/dpr2/oldPipeline-vsChrome-diff.png?v=0899274b05"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 vs Chrome（px）",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          },
+          {
+            "label": "非边缘最大通道差（nonEdgeMaxDelta）",
+            "display": "3",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始最大通道差（未涂白，仅披露）",
+            "display": "215",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始 >4 差像素数（未涂白，仅披露）",
+            "display": "24374 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "总 draw 调用（drawCallsTotal）",
+            "display": "38",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "官方 vsChrome 门与内部 irVsOld 门是两套口径；本 case 的 pass 为两门合取（旧管线无 irVsOld 时只看官方门，IR 两臂须两门同过）。",
+          "Chrome 基准为同机原生 Chrome 渲染的纯矢量夹具（chrome-fixture）；差异图只采用 -vsChrome-diff，-vsOld-diff 未冒充 Chrome 差异图。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/pixel-gates/pixel-gates-results.json",
+            "sha256": "cfe182bbef6ec7f62295a861e6a4e2eaf730e6b346bdd5a48b8e68c161699b18",
+            "raw": "data/raw/render-compare/pixel-gates/pixel-gates-results.json?v=cfe182bbef"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/PIXEL-GATES-REPORT.md",
+            "sha256": "ce16bede718119a1266ea635125a91e440a67dde374fdad6a82463b45f034d08",
+            "raw": "data/raw/render-compare/pixel-gates/PIXEL-GATES-REPORT.md?v=ce16bede71"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr2/chrome-fixture.png",
+            "sha256": "1f7cfdda6aa783440f94fa10f935309920733b3357b38e9d9eb3c3b7e51f1122",
+            "raw": "data/raw/render-compare/pixel-gates/dpr2/chrome-fixture.png?v=1f7cfdda6a"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr2/oldPipeline.png",
+            "sha256": "507d236be66f55608c78ae2fab967f8de6abccd746f9a23421653ce1d8fe1611",
+            "raw": "data/raw/render-compare/pixel-gates/dpr2/oldPipeline.png?v=507d236be6"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/dpr2/oldPipeline-vsChrome-diff.png",
+            "sha256": "0899274b05294ea59cbfe81c9b60cd1925cd76d911d741583c33c0439d312f8b",
+            "raw": "data/raw/render-compare/pixel-gates/dpr2/oldPipeline-vsChrome-diff.png?v=0899274b05"
+          }
+        ]
+      },
+      {
+        "id": "pixel-gates-updated/dpr1/irAlignedTemplate",
+        "group": "pixel-gates-updated",
+        "title": "DPR1 · IR 对齐模板",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr1/chrome-fixture.png?v=93be02890b"
+          },
+          {
+            "key": "candidate",
+            "label": "IR 对齐模板",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr1/irAlignedTemplate.png?v=b3af73dba4"
+          },
+          {
+            "key": "diff",
+            "label": "差异图（vs Chrome）",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr1/irAlignedTemplate-vsChrome-diff.png?v=5cec64f275"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 vs Chrome（px）",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          },
+          {
+            "label": "非边缘最大通道差（nonEdgeMaxDelta）",
+            "display": "2",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始最大通道差（未涂白，仅披露）",
+            "display": "215",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始 >4 差像素数（未涂白，仅披露）",
+            "display": "1072 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "内部停稳 >4 差像素数（irVsOld）",
+            "display": "0 px（上限 0 px）",
+            "tone": "good"
+          },
+          {
+            "label": "内部停稳最大通道差（irVsOld maxDelta）",
+            "display": "0（上限 2）",
+            "tone": "good"
+          },
+          {
+            "label": "总 draw 调用（drawCallsTotal）",
+            "display": "6",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "官方 vsChrome 门与内部 irVsOld 门是两套口径；本 case 的 pass 为两门合取（旧管线无 irVsOld 时只看官方门，IR 两臂须两门同过）。",
+          "Chrome 基准为同机原生 Chrome 渲染的纯矢量夹具（chrome-fixture）；差异图只采用 -vsChrome-diff，-vsOld-diff 未冒充 Chrome 差异图。",
+          "updated 为 M47 补充复跑状态，与 base 分组不混同。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/pixel-gates-results.json",
+            "sha256": "c5e3d71b1ec73f38766a3201a53ed0f2977940cb56a508786aafe42fa4ab4eb6",
+            "raw": "data/raw/render-compare/pixel-gates/updated/pixel-gates-results.json?v=c5e3d71b1e"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/PIXEL-GATES-REPORT.md",
+            "sha256": "ce16bede718119a1266ea635125a91e440a67dde374fdad6a82463b45f034d08",
+            "raw": "data/raw/render-compare/pixel-gates/PIXEL-GATES-REPORT.md?v=ce16bede71"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr1/chrome-fixture.png",
+            "sha256": "93be02890bc21c7a0b2f5859ca772077e2101715a238c9483b5c4ed5d1cc1c54",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr1/chrome-fixture.png?v=93be02890b"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr1/irAlignedTemplate.png",
+            "sha256": "b3af73dba45f7cf7501ee2bc694b1f4c68a301c3aad698a02f9b209c4d9e34d7",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr1/irAlignedTemplate.png?v=b3af73dba4"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr1/irAlignedTemplate-vsChrome-diff.png",
+            "sha256": "5cec64f275749fbb42fd65118ab2d890c9d7fecfd9746c027a7f696086a311a0",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr1/irAlignedTemplate-vsChrome-diff.png?v=5cec64f275"
+          }
+        ]
+      },
+      {
+        "id": "pixel-gates-updated/dpr1/irOriginal",
+        "group": "pixel-gates-updated",
+        "title": "DPR1 · IR 原模板",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr1/chrome-fixture.png?v=93be02890b"
+          },
+          {
+            "key": "candidate",
+            "label": "IR 原模板",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr1/irOriginal.png?v=8ca03a5326"
+          },
+          {
+            "key": "diff",
+            "label": "差异图（vs Chrome）",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr1/irOriginal-vsChrome-diff.png?v=5cec64f275"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 vs Chrome（px）",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          },
+          {
+            "label": "非边缘最大通道差（nonEdgeMaxDelta）",
+            "display": "2",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始最大通道差（未涂白，仅披露）",
+            "display": "215",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始 >4 差像素数（未涂白，仅披露）",
+            "display": "1076 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "内部停稳 >4 差像素数（irVsOld）",
+            "display": "0 px（上限 0 px）",
+            "tone": "good"
+          },
+          {
+            "label": "内部停稳最大通道差（irVsOld maxDelta）",
+            "display": "1（上限 2）",
+            "tone": "good"
+          },
+          {
+            "label": "总 draw 调用（drawCallsTotal）",
+            "display": "6",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "官方 vsChrome 门与内部 irVsOld 门是两套口径；本 case 的 pass 为两门合取（旧管线无 irVsOld 时只看官方门，IR 两臂须两门同过）。",
+          "Chrome 基准为同机原生 Chrome 渲染的纯矢量夹具（chrome-fixture）；差异图只采用 -vsChrome-diff，-vsOld-diff 未冒充 Chrome 差异图。",
+          "updated 为 M47 补充复跑状态，与 base 分组不混同。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/pixel-gates-results.json",
+            "sha256": "c5e3d71b1ec73f38766a3201a53ed0f2977940cb56a508786aafe42fa4ab4eb6",
+            "raw": "data/raw/render-compare/pixel-gates/updated/pixel-gates-results.json?v=c5e3d71b1e"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/PIXEL-GATES-REPORT.md",
+            "sha256": "ce16bede718119a1266ea635125a91e440a67dde374fdad6a82463b45f034d08",
+            "raw": "data/raw/render-compare/pixel-gates/PIXEL-GATES-REPORT.md?v=ce16bede71"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr1/chrome-fixture.png",
+            "sha256": "93be02890bc21c7a0b2f5859ca772077e2101715a238c9483b5c4ed5d1cc1c54",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr1/chrome-fixture.png?v=93be02890b"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr1/irOriginal.png",
+            "sha256": "8ca03a53261275b45c773898fd6000321f92af468e6d905c4704df5872a76399",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr1/irOriginal.png?v=8ca03a5326"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr1/irOriginal-vsChrome-diff.png",
+            "sha256": "5cec64f275749fbb42fd65118ab2d890c9d7fecfd9746c027a7f696086a311a0",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr1/irOriginal-vsChrome-diff.png?v=5cec64f275"
+          }
+        ]
+      },
+      {
+        "id": "pixel-gates-updated/dpr1/oldPipeline",
+        "group": "pixel-gates-updated",
+        "title": "DPR1 · 旧管线",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr1/chrome-fixture.png?v=93be02890b"
+          },
+          {
+            "key": "candidate",
+            "label": "旧管线",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr1/oldPipeline.png?v=b3af73dba4"
+          },
+          {
+            "key": "diff",
+            "label": "差异图（vs Chrome）",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr1/oldPipeline-vsChrome-diff.png?v=5cec64f275"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 vs Chrome（px）",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          },
+          {
+            "label": "非边缘最大通道差（nonEdgeMaxDelta）",
+            "display": "2",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始最大通道差（未涂白，仅披露）",
+            "display": "215",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始 >4 差像素数（未涂白，仅披露）",
+            "display": "1072 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "总 draw 调用（drawCallsTotal）",
+            "display": "38",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "官方 vsChrome 门与内部 irVsOld 门是两套口径；本 case 的 pass 为两门合取（旧管线无 irVsOld 时只看官方门，IR 两臂须两门同过）。",
+          "Chrome 基准为同机原生 Chrome 渲染的纯矢量夹具（chrome-fixture）；差异图只采用 -vsChrome-diff，-vsOld-diff 未冒充 Chrome 差异图。",
+          "updated 为 M47 补充复跑状态，与 base 分组不混同。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/pixel-gates-results.json",
+            "sha256": "c5e3d71b1ec73f38766a3201a53ed0f2977940cb56a508786aafe42fa4ab4eb6",
+            "raw": "data/raw/render-compare/pixel-gates/updated/pixel-gates-results.json?v=c5e3d71b1e"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/PIXEL-GATES-REPORT.md",
+            "sha256": "ce16bede718119a1266ea635125a91e440a67dde374fdad6a82463b45f034d08",
+            "raw": "data/raw/render-compare/pixel-gates/PIXEL-GATES-REPORT.md?v=ce16bede71"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr1/chrome-fixture.png",
+            "sha256": "93be02890bc21c7a0b2f5859ca772077e2101715a238c9483b5c4ed5d1cc1c54",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr1/chrome-fixture.png?v=93be02890b"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr1/oldPipeline.png",
+            "sha256": "b3af73dba45f7cf7501ee2bc694b1f4c68a301c3aad698a02f9b209c4d9e34d7",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr1/oldPipeline.png?v=b3af73dba4"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr1/oldPipeline-vsChrome-diff.png",
+            "sha256": "5cec64f275749fbb42fd65118ab2d890c9d7fecfd9746c027a7f696086a311a0",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr1/oldPipeline-vsChrome-diff.png?v=5cec64f275"
+          }
+        ]
+      },
+      {
+        "id": "pixel-gates-updated/dpr2/irAlignedTemplate",
+        "group": "pixel-gates-updated",
+        "title": "DPR2 · IR 对齐模板",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr2/chrome-fixture.png?v=1a51278aa6"
+          },
+          {
+            "key": "candidate",
+            "label": "IR 对齐模板",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr2/irAlignedTemplate.png?v=03f48cb2bc"
+          },
+          {
+            "key": "diff",
+            "label": "差异图（vs Chrome）",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr2/irAlignedTemplate-vsChrome-diff.png?v=6b8af3b584"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 vs Chrome（px）",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          },
+          {
+            "label": "非边缘最大通道差（nonEdgeMaxDelta）",
+            "display": "3",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始最大通道差（未涂白，仅披露）",
+            "display": "215",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始 >4 差像素数（未涂白，仅披露）",
+            "display": "24168 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "内部停稳 >4 差像素数（irVsOld）",
+            "display": "0 px（上限 0 px）",
+            "tone": "good"
+          },
+          {
+            "label": "内部停稳最大通道差（irVsOld maxDelta）",
+            "display": "0（上限 2）",
+            "tone": "good"
+          },
+          {
+            "label": "总 draw 调用（drawCallsTotal）",
+            "display": "6",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "官方 vsChrome 门与内部 irVsOld 门是两套口径；本 case 的 pass 为两门合取（旧管线无 irVsOld 时只看官方门，IR 两臂须两门同过）。",
+          "Chrome 基准为同机原生 Chrome 渲染的纯矢量夹具（chrome-fixture）；差异图只采用 -vsChrome-diff，-vsOld-diff 未冒充 Chrome 差异图。",
+          "updated 为 M47 补充复跑状态，与 base 分组不混同。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/pixel-gates-results.json",
+            "sha256": "c5e3d71b1ec73f38766a3201a53ed0f2977940cb56a508786aafe42fa4ab4eb6",
+            "raw": "data/raw/render-compare/pixel-gates/updated/pixel-gates-results.json?v=c5e3d71b1e"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/PIXEL-GATES-REPORT.md",
+            "sha256": "ce16bede718119a1266ea635125a91e440a67dde374fdad6a82463b45f034d08",
+            "raw": "data/raw/render-compare/pixel-gates/PIXEL-GATES-REPORT.md?v=ce16bede71"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr2/chrome-fixture.png",
+            "sha256": "1a51278aa67774658d0a8ef090d945a931701aebbb424127864283c74ffde918",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr2/chrome-fixture.png?v=1a51278aa6"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr2/irAlignedTemplate.png",
+            "sha256": "03f48cb2bc971a2b63f9799af03de599200af3270ca7f9f7424907e3a8351135",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr2/irAlignedTemplate.png?v=03f48cb2bc"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr2/irAlignedTemplate-vsChrome-diff.png",
+            "sha256": "6b8af3b584439c41bfa5ee78c17a9720cad73b29a670233f7209b0f68fdc6cba",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr2/irAlignedTemplate-vsChrome-diff.png?v=6b8af3b584"
+          }
+        ]
+      },
+      {
+        "id": "pixel-gates-updated/dpr2/irOriginal",
+        "group": "pixel-gates-updated",
+        "title": "DPR2 · IR 原模板",
+        "pass": false,
+        "reason": "内部 irVsOld 门未通过（delta>4=24119 px，maxDelta=215）",
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr2/chrome-fixture.png?v=1a51278aa6"
+          },
+          {
+            "key": "candidate",
+            "label": "IR 原模板",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr2/irOriginal.png?v=22aef46b8f"
+          },
+          {
+            "key": "diff",
+            "label": "差异图（vs Chrome）",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr2/irOriginal-vsChrome-diff.png?v=2763c443aa"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 vs Chrome（px）",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          },
+          {
+            "label": "非边缘最大通道差（nonEdgeMaxDelta）",
+            "display": "4",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始最大通道差（未涂白，仅披露）",
+            "display": "207",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始 >4 差像素数（未涂白，仅披露）",
+            "display": "2470 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "内部停稳 >4 差像素数（irVsOld）",
+            "display": "24119 px（上限 0 px）",
+            "tone": "bad"
+          },
+          {
+            "label": "内部停稳最大通道差（irVsOld maxDelta）",
+            "display": "215（上限 2）",
+            "tone": "bad"
+          },
+          {
+            "label": "总 draw 调用（drawCallsTotal）",
+            "display": "6",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "官方 vsChrome 门与内部 irVsOld 门是两套口径；本 case 的 pass 为两门合取（旧管线无 irVsOld 时只看官方门，IR 两臂须两门同过）。",
+          "Chrome 基准为同机原生 Chrome 渲染的纯矢量夹具（chrome-fixture）；差异图只采用 -vsChrome-diff，-vsOld-diff 未冒充 Chrome 差异图。",
+          "updated 为 M47 补充复跑状态，与 base 分组不混同。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/pixel-gates-results.json",
+            "sha256": "c5e3d71b1ec73f38766a3201a53ed0f2977940cb56a508786aafe42fa4ab4eb6",
+            "raw": "data/raw/render-compare/pixel-gates/updated/pixel-gates-results.json?v=c5e3d71b1e"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/PIXEL-GATES-REPORT.md",
+            "sha256": "ce16bede718119a1266ea635125a91e440a67dde374fdad6a82463b45f034d08",
+            "raw": "data/raw/render-compare/pixel-gates/PIXEL-GATES-REPORT.md?v=ce16bede71"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr2/chrome-fixture.png",
+            "sha256": "1a51278aa67774658d0a8ef090d945a931701aebbb424127864283c74ffde918",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr2/chrome-fixture.png?v=1a51278aa6"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr2/irOriginal.png",
+            "sha256": "22aef46b8f54440af36f25e57055f170eb327fd1d42fc02123e9bd2b149bce6c",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr2/irOriginal.png?v=22aef46b8f"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr2/irOriginal-vsChrome-diff.png",
+            "sha256": "2763c443aaa70fca9f1a9171ad40f08aeaa6815ff5cd284f3006dc7967ad6257",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr2/irOriginal-vsChrome-diff.png?v=2763c443aa"
+          }
+        ]
+      },
+      {
+        "id": "pixel-gates-updated/dpr2/oldPipeline",
+        "group": "pixel-gates-updated",
+        "title": "DPR2 · 旧管线",
+        "pass": true,
+        "reason": null,
+        "views": [
+          {
+            "key": "reference",
+            "label": "Chrome 基准",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr2/chrome-fixture.png?v=1a51278aa6"
+          },
+          {
+            "key": "candidate",
+            "label": "旧管线",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr2/oldPipeline.png?v=03f48cb2bc"
+          },
+          {
+            "key": "diff",
+            "label": "差异图（vs Chrome）",
+            "src": "data/raw/render-compare/pixel-gates/updated/dpr2/oldPipeline-vsChrome-diff.png?v=6b8af3b584"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paint（变更像素占比）",
+            "display": "0（上限 0.005）",
+            "tone": "good"
+          },
+          {
+            "label": "连通块 px（blob）",
+            "display": "0 px（上限 16 px）",
+            "tone": "good"
+          },
+          {
+            "label": "最大盒偏差 vs Chrome（px）",
+            "display": "0 px（上限 0.5 px）",
+            "tone": "good"
+          },
+          {
+            "label": "非边缘最大通道差（nonEdgeMaxDelta）",
+            "display": "3",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始最大通道差（未涂白，仅披露）",
+            "display": "215",
+            "tone": "neutral"
+          },
+          {
+            "label": "原始 >4 差像素数（未涂白，仅披露）",
+            "display": "24168 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "总 draw 调用（drawCallsTotal）",
+            "display": "38",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "官方 vsChrome 门与内部 irVsOld 门是两套口径；本 case 的 pass 为两门合取（旧管线无 irVsOld 时只看官方门，IR 两臂须两门同过）。",
+          "Chrome 基准为同机原生 Chrome 渲染的纯矢量夹具（chrome-fixture）；差异图只采用 -vsChrome-diff，-vsOld-diff 未冒充 Chrome 差异图。",
+          "updated 为 M47 补充复跑状态，与 base 分组不混同。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/pixel-gates-results.json",
+            "sha256": "c5e3d71b1ec73f38766a3201a53ed0f2977940cb56a508786aafe42fa4ab4eb6",
+            "raw": "data/raw/render-compare/pixel-gates/updated/pixel-gates-results.json?v=c5e3d71b1e"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/PIXEL-GATES-REPORT.md",
+            "sha256": "ce16bede718119a1266ea635125a91e440a67dde374fdad6a82463b45f034d08",
+            "raw": "data/raw/render-compare/pixel-gates/PIXEL-GATES-REPORT.md?v=ce16bede71"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr2/chrome-fixture.png",
+            "sha256": "1a51278aa67774658d0a8ef090d945a931701aebbb424127864283c74ffde918",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr2/chrome-fixture.png?v=1a51278aa6"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr2/oldPipeline.png",
+            "sha256": "03f48cb2bc971a2b63f9799af03de599200af3270ca7f9f7424907e3a8351135",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr2/oldPipeline.png?v=03f48cb2bc"
+          },
+          {
+            "sourceRel": "../audit/reports/pixel-gates/updated/dpr2/oldPipeline-vsChrome-diff.png",
+            "sha256": "6b8af3b584439c41bfa5ee78c17a9720cad73b29a670233f7209b0f68fdc6cba",
+            "raw": "data/raw/render-compare/pixel-gates/updated/dpr2/oldPipeline-vsChrome-diff.png?v=6b8af3b584"
+          }
+        ]
+      },
+      {
+        "id": "batch-prototype-initial/dpr1",
+        "group": "batch-prototype-initial",
+        "title": "DPR1 · 初始状态",
+        "pass": null,
+        "reason": "源报告未对夹具像素差设硬门布尔（原型采样），pass 不判定",
+        "views": [
+          {
+            "key": "reference",
+            "label": "fixture 基准（Chrome 参照页）",
+            "src": "data/raw/experiments/m1/batch-prototype/dpr1/fixture.png?v=1661c69933"
+          },
+          {
+            "key": "candidate",
+            "label": "WebGL2 批原型",
+            "src": "data/raw/experiments/m1/batch-prototype/dpr1/prototype.png?v=5cbe6bdf9c"
+          },
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/m1/batch-prototype/dpr1/diff.png?v=63004c0ac0"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paintDiffRatio（>4 差像素占比）",
+            "display": "0.0185%",
+            "tone": "neutral"
+          },
+          {
+            "label": ">4 差像素数",
+            "display": "61 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "最大通道差 maxDelta（未涂白）",
+            "display": "186",
+            "tone": "neutral"
+          },
+          {
+            "label": "连通块数 / 最大块",
+            "display": "21 个 / 17 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "pixelmatch 计数",
+            "display": "26",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "fixture 为同机 Chrome 渲染的 DOM/CSS 参照页（非原版游戏 golden）；原型采样不等于 M1 硬门通过。",
+          "源 JSON 未给出像素差硬门阈值，本条指标 tone 一律 neutral，不自造硬门结论。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype.json",
+            "sha256": "3fe13852ce3750d03ecc099c36c4a4df7b5d85ada1cd1e663ca51baffe9184f4",
+            "raw": "data/raw/experiments/m1/batch-prototype.json?v=3fe13852ce"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/BATCH-PROTOTYPE-REPORT.md",
+            "sha256": "d438902e74ac43cb84decf1d33777e3eb8501bf428f262ed540d11b1ad86233a",
+            "raw": "data/raw/experiments/m1/BATCH-PROTOTYPE-REPORT.md?v=d438902e74"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype/dpr1/fixture.png",
+            "sha256": "1661c69933fcf471e29af97fddde3659e878d105d495182168fac66195b33b30",
+            "raw": "data/raw/experiments/m1/batch-prototype/dpr1/fixture.png?v=1661c69933"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype/dpr1/prototype.png",
+            "sha256": "5cbe6bdf9c1179cd3a6dbf0b95dce8521baf5eeaf8607befa51871c84b1d48c9",
+            "raw": "data/raw/experiments/m1/batch-prototype/dpr1/prototype.png?v=5cbe6bdf9c"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype/dpr1/diff.png",
+            "sha256": "63004c0ac0e7cb09725c25e4efba328c6e621e45b3571df949342dd42d6e7baf",
+            "raw": "data/raw/experiments/m1/batch-prototype/dpr1/diff.png?v=63004c0ac0"
+          }
+        ]
+      },
+      {
+        "id": "batch-prototype-initial/dpr2",
+        "group": "batch-prototype-initial",
+        "title": "DPR2 · 初始状态",
+        "pass": null,
+        "reason": "源报告未对夹具像素差设硬门布尔（原型采样），pass 不判定",
+        "views": [
+          {
+            "key": "reference",
+            "label": "fixture 基准（Chrome 参照页）",
+            "src": "data/raw/experiments/m1/batch-prototype/dpr2/fixture.png?v=9fa8ea4052"
+          },
+          {
+            "key": "candidate",
+            "label": "WebGL2 批原型",
+            "src": "data/raw/experiments/m1/batch-prototype/dpr2/prototype.png?v=852a205f4d"
+          },
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/m1/batch-prototype/dpr2/diff.png?v=6813715ff5"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paintDiffRatio（>4 差像素占比）",
+            "display": "0.0066%",
+            "tone": "neutral"
+          },
+          {
+            "label": ">4 差像素数",
+            "display": "87 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "最大通道差 maxDelta（未涂白）",
+            "display": "166",
+            "tone": "neutral"
+          },
+          {
+            "label": "连通块数 / 最大块",
+            "display": "5 个 / 35 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "pixelmatch 计数",
+            "display": "53",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "fixture 为同机 Chrome 渲染的 DOM/CSS 参照页（非原版游戏 golden）；原型采样不等于 M1 硬门通过。",
+          "源 JSON 未给出像素差硬门阈值，本条指标 tone 一律 neutral，不自造硬门结论。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype.json",
+            "sha256": "3fe13852ce3750d03ecc099c36c4a4df7b5d85ada1cd1e663ca51baffe9184f4",
+            "raw": "data/raw/experiments/m1/batch-prototype.json?v=3fe13852ce"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/BATCH-PROTOTYPE-REPORT.md",
+            "sha256": "d438902e74ac43cb84decf1d33777e3eb8501bf428f262ed540d11b1ad86233a",
+            "raw": "data/raw/experiments/m1/BATCH-PROTOTYPE-REPORT.md?v=d438902e74"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype/dpr2/fixture.png",
+            "sha256": "9fa8ea40526a59478745c28c41cad004525c5b2c16bf85edaf5a3242546ad1ab",
+            "raw": "data/raw/experiments/m1/batch-prototype/dpr2/fixture.png?v=9fa8ea4052"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype/dpr2/prototype.png",
+            "sha256": "852a205f4d69bc60b06526497d073298ed93dc7d8df7eaa68d311c0f971ef1a7",
+            "raw": "data/raw/experiments/m1/batch-prototype/dpr2/prototype.png?v=852a205f4d"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype/dpr2/diff.png",
+            "sha256": "6813715ff5ce29822369ea89c779509baa57356fc8e9f8c4b12ef22f1749ce00",
+            "raw": "data/raw/experiments/m1/batch-prototype/dpr2/diff.png?v=6813715ff5"
+          }
+        ]
+      },
+      {
+        "id": "batch-prototype-updated/dpr1",
+        "group": "batch-prototype-updated",
+        "title": "DPR1 · 更新后状态",
+        "pass": null,
+        "reason": "源报告未对夹具像素差设硬门布尔（原型采样），pass 不判定",
+        "views": [
+          {
+            "key": "reference",
+            "label": "fixture 基准（Chrome 参照页）",
+            "src": "data/raw/experiments/m1/batch-prototype/dpr1/fixture-updated.png?v=d09c15aa96"
+          },
+          {
+            "key": "candidate",
+            "label": "WebGL2 批原型",
+            "src": "data/raw/experiments/m1/batch-prototype/dpr1/prototype-updated.png?v=ff8371f63e"
+          },
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/m1/batch-prototype/dpr1/diff-updated.png?v=5d04533a44"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paintDiffRatio（>4 差像素占比）",
+            "display": "0.0185%",
+            "tone": "neutral"
+          },
+          {
+            "label": ">4 差像素数",
+            "display": "61 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "最大通道差 maxDelta（未涂白）",
+            "display": "186",
+            "tone": "neutral"
+          },
+          {
+            "label": "连通块数 / 最大块",
+            "display": "21 个 / 17 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "pixelmatch 计数",
+            "display": "26",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "fixture 为同机 Chrome 渲染的 DOM/CSS 参照页（非原版游戏 golden）；原型采样不等于 M1 硬门通过。",
+          "源 JSON 未给出像素差硬门阈值，本条指标 tone 一律 neutral，不自造硬门结论。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype.json",
+            "sha256": "3fe13852ce3750d03ecc099c36c4a4df7b5d85ada1cd1e663ca51baffe9184f4",
+            "raw": "data/raw/experiments/m1/batch-prototype.json?v=3fe13852ce"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/BATCH-PROTOTYPE-REPORT.md",
+            "sha256": "d438902e74ac43cb84decf1d33777e3eb8501bf428f262ed540d11b1ad86233a",
+            "raw": "data/raw/experiments/m1/BATCH-PROTOTYPE-REPORT.md?v=d438902e74"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype/dpr1/fixture-updated.png",
+            "sha256": "d09c15aa96a28878b5a157ca227c09f66fecb0da776de50d72a17551ae075828",
+            "raw": "data/raw/experiments/m1/batch-prototype/dpr1/fixture-updated.png?v=d09c15aa96"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype/dpr1/prototype-updated.png",
+            "sha256": "ff8371f63ed715389be0abf7ac8839279b354946a5c1f9d40109ab9e2ebbbf8f",
+            "raw": "data/raw/experiments/m1/batch-prototype/dpr1/prototype-updated.png?v=ff8371f63e"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype/dpr1/diff-updated.png",
+            "sha256": "5d04533a44c0b076bffd020df8e30d80d9e5941d414f416e648e535e4de282f4",
+            "raw": "data/raw/experiments/m1/batch-prototype/dpr1/diff-updated.png?v=5d04533a44"
+          }
+        ]
+      },
+      {
+        "id": "batch-prototype-updated/dpr2",
+        "group": "batch-prototype-updated",
+        "title": "DPR2 · 更新后状态",
+        "pass": null,
+        "reason": "源报告未对夹具像素差设硬门布尔（原型采样），pass 不判定",
+        "views": [
+          {
+            "key": "reference",
+            "label": "fixture 基准（Chrome 参照页）",
+            "src": "data/raw/experiments/m1/batch-prototype/dpr2/fixture-updated.png?v=03922328ff"
+          },
+          {
+            "key": "candidate",
+            "label": "WebGL2 批原型",
+            "src": "data/raw/experiments/m1/batch-prototype/dpr2/prototype-updated.png?v=0784452694"
+          },
+          {
+            "key": "diff",
+            "label": "差异图",
+            "src": "data/raw/experiments/m1/batch-prototype/dpr2/diff-updated.png?v=37326c7761"
+          }
+        ],
+        "metrics": [
+          {
+            "label": "paintDiffRatio（>4 差像素占比）",
+            "display": "0.0066%",
+            "tone": "neutral"
+          },
+          {
+            "label": ">4 差像素数",
+            "display": "87 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "最大通道差 maxDelta（未涂白）",
+            "display": "166",
+            "tone": "neutral"
+          },
+          {
+            "label": "连通块数 / 最大块",
+            "display": "5 个 / 35 px",
+            "tone": "neutral"
+          },
+          {
+            "label": "pixelmatch 计数",
+            "display": "53",
+            "tone": "neutral"
+          }
+        ],
+        "caveats": [
+          "fixture 为同机 Chrome 渲染的 DOM/CSS 参照页（非原版游戏 golden）；原型采样不等于 M1 硬门通过。",
+          "源 JSON 未给出像素差硬门阈值，本条指标 tone 一律 neutral，不自造硬门结论。"
+        ],
+        "sources": [
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype.json",
+            "sha256": "3fe13852ce3750d03ecc099c36c4a4df7b5d85ada1cd1e663ca51baffe9184f4",
+            "raw": "data/raw/experiments/m1/batch-prototype.json?v=3fe13852ce"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/BATCH-PROTOTYPE-REPORT.md",
+            "sha256": "d438902e74ac43cb84decf1d33777e3eb8501bf428f262ed540d11b1ad86233a",
+            "raw": "data/raw/experiments/m1/BATCH-PROTOTYPE-REPORT.md?v=d438902e74"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype/dpr2/fixture-updated.png",
+            "sha256": "03922328ff586374feb32e21e6a95a90b53362fb214bd6a546db7d553cdb10c4",
+            "raw": "data/raw/experiments/m1/batch-prototype/dpr2/fixture-updated.png?v=03922328ff"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype/dpr2/prototype-updated.png",
+            "sha256": "0784452694caad82aae1749f7d4998389a4d1ff7cf0946b2e5b158c30b3a4485",
+            "raw": "data/raw/experiments/m1/batch-prototype/dpr2/prototype-updated.png?v=0784452694"
+          },
+          {
+            "sourceRel": "../audit/reports/m1/batch-prototype/dpr2/diff-updated.png",
+            "sha256": "37326c776163eab761100c3c1900287cd811c2d12b9b48537b71015e2e8fb63c",
+            "raw": "data/raw/experiments/m1/batch-prototype/dpr2/diff-updated.png?v=37326c7761"
+          }
+        ]
+      }
+    ]
+  }
 }

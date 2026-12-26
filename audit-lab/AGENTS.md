@@ -30,7 +30,7 @@ npm test          # node --test
 ```
 
 - `refresh.mjs` 的 audit 根解析优先级：`--audit-root` CLI > `AUDIT_ROOT` 环境变量 > `path.resolve(root, "..", "audit")`。
-- `build.mjs` 要求 `data/report.json` 存在，否则失败并提示先运行 `npm run refresh`；对 `index.html` 中 `app.css` / `app.js` / `cover.js` 的 `?v=` 按内容 sha256 前 10 位重写，并校验 `m0a.raw` 相对指针在 `site/` 下可用。
+- `build.mjs` 要求 `data/report.json` 存在，否则失败并提示先运行 `npm run refresh`；对 `index.html` 中 `app.css` / `app.js` / `cover.js` 的 `?v=` 按内容 sha256 前 10 位重写，并校验 `m0a.raw`、`renderingComparison` 等全部 `data/` 相对指针在 `site/` 下可用。
 
 ## 提交与收尾
 
@@ -42,4 +42,4 @@ npm test          # node --test
 ## 阶段说明
 
 - M18/M19/M30/M46 已完成工程骨架与看板 UI（`index.html` / `app.css` / `app.js`），阶段硬门状态与实验数据证据严格分离（M0b / M1 `phases[].status` 在统一硬门验收前保持 `pending`）。
-- `experiments` 当前在完整 `../audit` 下共 13 条（原 8 条 + 新增 5 条独立可选实验）：`m0b-runtime-sampling`、`m1-batch-prototype`、`m1-mountir-prototype`、`divergences-live-results`、`m0b-four-blocks-baseline`、`text-pixel-l1-gate`、`remote-linux-chromium-verify`、`ms1-six-gate-summary`、`dom-p0-bridge-diff`、`gl-counter-gate-verify`、`lk2-prebake-sections`、`state-patches-bake`、`font-bake-metrics`。后 5 条（以及 `divergences-live-results`、`m0b-four-blocks-baseline` 等）沿用「源 JSON 存在才追加、缺失跳过」规则，仅有空目录或孤立二进制不触发追加，不破坏纯 M0a 时 `experiments: []` 的向后兼容字节一致。后 5 条均不写 `phase` 字段，以免改变 M0b / M1 现有 `experimentIds` 与 `evidenceStatus: "measured"`。后 5 条在 `data/raw` 只收指定 JSON/MD（LF 规范化），绝不复制 `bin/*.air1`、`air1/` 二进制或 `.fbm1` 二进制；非法 JSON 源必须抛明确中文错误并非零退出。后续实验（M0b / M1 / M2 / M3）按 `DATA-CONTRACT.md` 的扩展约定写入 `phases` / `experiments` 与 `data/raw/`，不破坏现有字段，并同步更新测试与 `DATA-CONTRACT.md` / `README.md`。
+- `experiments` 当前在完整 `../audit` 下共 13 条（原 8 条 + 新增 5 条独立可选实验）；顶层可选字段 `renderingComparison`（渲染比对：`text-pixel-gate` / `pixel-gates` / `pixel-gates-updated` / `batch-prototype-initial` / `batch-prototype-updated` 五组共 26 条，文字门与批原型复用 `experiments/` 已收 raw、像素门新增 `data/raw/render-compare/pixel-gates/` 31 份文件；缺源分组跳过、全缺不出现该键、不破坏纯 M0a 字节一致，字段契约见 `DATA-CONTRACT.md` §6.4，原型采样不等于硬门通过）：`m0b-runtime-sampling`、`m1-batch-prototype`、`m1-mountir-prototype`、`divergences-live-results`、`m0b-four-blocks-baseline`、`text-pixel-l1-gate`、`remote-linux-chromium-verify`、`ms1-six-gate-summary`、`dom-p0-bridge-diff`、`gl-counter-gate-verify`、`lk2-prebake-sections`、`state-patches-bake`、`font-bake-metrics`。后 5 条（以及 `divergences-live-results`、`m0b-four-blocks-baseline` 等）沿用「源 JSON 存在才追加、缺失跳过」规则，仅有空目录或孤立二进制不触发追加，不破坏纯 M0a 时 `experiments: []` 的向后兼容字节一致。后 5 条均不写 `phase` 字段，以免改变 M0b / M1 现有 `experimentIds` 与 `evidenceStatus: "measured"`。后 5 条在 `data/raw` 只收指定 JSON/MD（LF 规范化），绝不复制 `bin/*.air1`、`air1/` 二进制或 `.fbm1` 二进制；非法 JSON 源必须抛明确中文错误并非零退出。后续实验（M0b / M1 / M2 / M3）按 `DATA-CONTRACT.md` 的扩展约定写入 `phases` / `experiments` 与 `data/raw/`，不破坏现有字段，并同步更新测试与 `DATA-CONTRACT.md` / `README.md`。

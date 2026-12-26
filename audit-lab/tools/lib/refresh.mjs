@@ -31,13 +31,20 @@ export const HELP_TEXT = [
   "  reports/lk2-prebake/lk2-prebake-results.json、LK2-PREBAKE-REPORT.md、manifest.json（不含 bin/*.air1）",
   "  reports/state-patches/state-patches-results.json、STATE-PATCHES-REPORT.md（不含 air1/ 二进制）",
   "  reports/font-bake/font-bake-results.json、FONT-BAKE-REPORT.md、font-bake-manifest.json（不含 *.fbm1）",
+  "  reports/pixel-gates/pixel-gates-results.json、PIXEL-GATES-REPORT.md 及 dpr 与 updated 下 PNG（渲染比对）",
+  "  reports/m1/batch-prototype.json 中 screenshots 引用的 fixture/prototype/diff PNG（渲染比对）",
+  "",
+  "渲染比对 renderingComparison（可选顶层字段，schemaVersion 仍 audit-lab-1）：",
+  "  汇总文字像素门、像素门 base/updated 与 M1 批原型初始/更新状态的逐项对拍图与真实指标；",
+  "  缺源分组优雅跳过，全部渲染源缺失时不出现该字段（纯 M0a 字节兼容不变）",
   "",
   "产物：",
   "  data/report.json               规范化看板数据（schemaVersion = audit-lab-1）",
   "  data/raw/m0a-results.json      源审计结果原样副本",
   "  data/raw/M0A-REPORT.md         源审计报告原样副本",
   "  data/raw/m0b/...               M0b 源报告原样副本（存在时）",
-  "  data/raw/experiments/...       各额外实验源原始文件与图片（存在时；新增 5 条源只复制指定 JSON/MD，不含二进制）"
+  "  data/raw/experiments/...       各额外实验源原始文件与图片（存在时；新增 5 条源只复制指定 JSON/MD，不含二进制）",
+  "  data/raw/render-compare/...    渲染比对新增 PNG（像素门 base/updated；文字门与批原型复用 experiments 下已有副本）"
 ].join("\n");
 
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
