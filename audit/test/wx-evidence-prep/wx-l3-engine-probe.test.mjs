@@ -44,6 +44,7 @@ import {
   main,
   mergeLineLists,
   parseConsoleLines,
+  parseConsoleResult,
   parseErrorTerms,
   parseProbeArgs,
   parseWechatideJson,
@@ -147,7 +148,8 @@ function jsonEnvelope(tool, result, { bom = true, prefix = '' } = {}) {
 // fake runner：模拟真实 wechatide 0.4.2 的 get_simulator_console --command 语义
 // - 字面量 substring 匹配（不是正则：`.` 只匹配字面点，`|` 不是交替）
 // - 只支持独立 -n / -i；-E / -iE / -in / 管道 / 多 -e / 组合 flag 返回空并记入 invalidCommands
-// - -i 不带 -n 时输出不带 `N:` 前缀（与 M446 diag 实测一致）
+// - 实测（M446 diag2）：-n 命中返回 `N:["[level]","message"]` 字符串；-i 命中返回 JSON 数组
+//   `["[level]","message"]`（多命中扁平展开为 `["[level]","message",...]`）；无命中返回 ""
 // ---------------------------------------------------------------------------
 
 function tokenizeGrepCommand(command) {
@@ -253,9 +255,12 @@ function makeFakeRunner(options = {}) {
         ? body.toLowerCase().includes(parsed.pattern.toLowerCase())
         : body.includes(parsed.pattern);
     });
-    return matched
-      .map((entry) => (parsed.lineNumbers ? `${entry.line}:${consoleBody(entry)}` : consoleBody(entry)))
-      .join('\n');
+    if (matched.length === 0) return '';
+    if (parsed.lineNumbers) {
+      return matched.map((entry) => `${entry.line}:${consoleBody(entry)}`).join('\n');
+    }
+    // 真实 CLI 实测：grep -i 命中返回无行号 JSON 数组（档位 + 消息），多命中按对扁平展开
+    return matched.flatMap((entry) => [`[${entry.level}]`, entry.message]);
   };
 
   const runner = async (call) => {
@@ -556,6 +561,42 @@ test('parseConsoleLines：M404 行格式/分隔符/非 JSON 行/CRLF/grep -i 无
   assert.deepEqual(parseConsoleLines('   \n--\n…\n'), []);
 });
 
+test('parseConsoleResult：字符串与真实 grep -i 数组形态（单命中/多命中扁平）统一归一化为 console 行', () => {
+  const fromString = parseConsoleResult('1:["[info]","Wechat Lib:3.18.3"]');
+  assert.equal(fromString.length, 1);
+  assert.equal(fromString[0].line, 1);
+  assert.equal(fromString[0].level, 'info');
+  assert.equal(fromString[0].message, 'Wechat Lib:3.18.3');
+
+  // 真实 wechatide 0.4.2 grep -i 命中：["[level]","message"] 数组（无行号）
+  const fromArray = parseConsoleResult(['[log]', '[audit-wx-engine] boot prewarm ok bootPrewarmMs=1']);
+  assert.equal(fromArray.length, 1);
+  assert.deepEqual(
+    { line: fromArray[0].line, level: fromArray[0].level, message: fromArray[0].message, jsonParsed: fromArray[0].jsonParsed },
+    { line: null, level: 'log', message: '[audit-wx-engine] boot prewarm ok bootPrewarmMs=1', jsonParsed: true },
+  );
+  assert.equal(fromArray[0].raw, '["[log]","[audit-wx-engine] boot prewarm ok bootPrewarmMs=1"]');
+
+  const multiArray = parseConsoleResult(['[error]', 'ReferenceError: foo', '[log]', 'TypeError: bar']);
+  assert.equal(multiArray.length, 2);
+  assert.deepEqual(multiArray.map((line) => [line.line, line.level, line.message]), [
+    [null, 'error', 'ReferenceError: foo'],
+    [null, 'log', 'TypeError: bar'],
+  ]);
+
+  // 不成对元素按普通 console 行解析（容忍 N: 前缀/JSON/纯文本）；非法形态返回 []
+  const mixedArray = parseConsoleResult(['[log]', 'plain message', '4:["[warn]","numbered"]', 'bare line']);
+  assert.deepEqual(mixedArray.map((line) => [line.line, line.level, line.message]), [
+    [null, 'log', 'plain message'],
+    [4, 'warn', 'numbered'],
+    [null, null, 'bare line'],
+  ]);
+  assert.deepEqual(parseConsoleResult(['[log]', 42]), []);
+  assert.deepEqual(parseConsoleResult([['[log]', 'nested']]), []);
+  assert.deepEqual(parseConsoleResult({ result: 'x' }), []);
+  assert.deepEqual(parseConsoleResult(null), []);
+});
+
 test('mergeLineLists：多 call 合并去重，grep -i 无行号行被带行号同消息行原位替换', () => {
   const numbered = parseConsoleLines('9:["[error]","ReferenceError: foo is not defined"]');
   const unnumbered = parseConsoleLines('["[error]","ReferenceError: foo is not defined"]');
@@ -582,6 +623,13 @@ test('mergeLineLists：多 call 合并去重，grep -i 无行号行被带行号�
     parseConsoleLines('3:["[log]","repeat"]'),
   );
   assert.deepEqual(multi.map((line) => line.line), [3, 4]);
+
+  // grep -i 数组归一化出的无行号行同样被带行号同消息行原位替换
+  const arrayUnnumbered = parseConsoleResult(['[error]', 'ReferenceError: foo is not defined']);
+  const mergedD = mergeLineLists(arrayUnnumbered, numbered);
+  assert.equal(mergedD.length, 1);
+  assert.equal(mergedD[0].line, 9);
+  assert.equal(mergedD[0].raw, numbered[0].raw);
 });
 
 test('字面量 grep 命令：只用独立 -n / -i + 字面量 substring，禁止 -E/-iE/-in/|/多 -e', () => {
@@ -874,7 +922,12 @@ test('validateStepResult：逐工具 fail-closed 条件', () => {
 
   const consoleStep = { tool: 'get_simulator_console' };
   assert.equal(validateStepResult(consoleStep, { exitCode: 0, error: null }, okParsed('')), null);
+  assert.equal(validateStepResult(consoleStep, { exitCode: 0, error: null }, okParsed(['[log]', 'msg'])), null);
+  assert.equal(validateStepResult(consoleStep, { exitCode: 0, error: null }, okParsed([])), null);
   assert.equal(validateStepResult(consoleStep, { exitCode: 0, error: null }, okParsed({ not: 'string' })), 'console-result-not-string');
+  assert.equal(validateStepResult(consoleStep, { exitCode: 0, error: null }, okParsed(null)), 'console-result-not-string');
+  assert.equal(validateStepResult(consoleStep, { exitCode: 0, error: null }, okParsed(['[log]', 42])), 'console-result-array-non-string');
+  assert.equal(validateStepResult(consoleStep, { exitCode: 0, error: null }, okParsed([['[log]', 'msg']])), 'console-result-array-non-string');
 
   for (const tool of ['open_project_window', 'simulator_refresh', 'simulator_screenshot', 'close_project_window']) {
     const step = { tool };
@@ -887,7 +940,7 @@ test('validateStepResult：逐工具 fail-closed 条件', () => {
   assert.equal(validateStepResult({ tool: 'project_list' }, { exitCode: 0, error: null }, okParsed({ success: false })), 'wechatide-result-unsuccessful');
 });
 
-test('fake runner 真实 grep 语义：-E/-iE/-in/管道/多 -e 返回空并记账；合法字面量命中且 -i 去行号', async () => {
+test('fake runner 真实 grep 语义：-E/-iE/-in/管道/多 -e 返回空并记账；合法字面量命中，grep -i 命中返回真实 JSON 数组', async () => {
   const fake = makeFakeRunner();
   const consoleCall = (command) => fake.runner({
     id: 'diag',
@@ -926,13 +979,24 @@ test('fake runner 真实 grep 语义：-E/-iE/-in/管道/多 -e 返回空并记�
   const dotLines = parseConsoleLines(await resultOf('grep -n .'));
   assert.deepEqual(dotLines.map((line) => line.line), [1, 2, 3, 7, 8, 9]);
 
-  // grep -i 命中但不带行号；真无 error 子串时为空
+  // grep -i 命中返回真实 CLI 形态：无行号 JSON 数组 ["[level]","message"]（非字符串）；真无匹配时为空字符串
   const bootRaw = await resultOf('grep -i boot');
-  assert.equal(bootRaw.startsWith('3:'), false);
-  const bootLines = parseConsoleLines(bootRaw);
+  assert.equal(typeof bootRaw === 'string', false);
+  assert.deepEqual(bootRaw, ['[log]', FULL_CONSOLE_ENTRIES[2].message]);
+  const bootLines = parseConsoleResult(bootRaw);
   assert.equal(bootLines.length, 1);
   assert.equal(bootLines[0].line, null);
+  assert.equal(bootLines[0].level, 'log');
   assert.match(bootLines[0].message, /boot prewarm ok/);
+  // 多命中：扁平成对数组，逐对归一化后仍无行号
+  const buildICase = await resultOf('grep -i audit-wx-build');
+  assert.equal(Array.isArray(buildICase), true);
+  assert.equal(buildICase.length, 12);
+  assert.equal(buildICase[0], '[log]');
+  const buildICaseLines = parseConsoleResult(buildICase);
+  assert.equal(buildICaseLines.length, 6);
+  assert.equal(buildICaseLines.every((line) => line.line === null && line.level === 'log'), true);
+  assert.deepEqual(buildICaseLines.map((line) => line.message), FULL_CONSOLE_ENTRIES.slice(3).map((entry) => entry.message));
   assert.equal(await resultOf('grep -i error'), '');
   assert.equal(await resultOf('grep -n [error]'), '');
   assert.equal(fake.invalidCommands.length, 8);
@@ -1286,7 +1350,7 @@ test('runWxL3EngineProbe：命令非零退出/success=false/runner 抛出均 fai
   }
 });
 
-test('runWxL3EngineProbe：console error 行解析并 fail-closed；error substring（grep -i 无行号）合并去重', async (t) => {
+test('runWxL3EngineProbe：console error 行解析并 fail-closed；error substring（grep -i 真实数组形态）合并去重', async (t) => {
   {
     const { root, projectDir, outDir } = setupFixture(t);
     const cliPath = makeFakeCli(t, root);
@@ -1320,12 +1384,23 @@ test('runWxL3EngineProbe：console error 行解析并 fail-closed；error substr
       const parsed = parseRealConsoleGrep(command);
       return parsed.valid && !command.includes('|');
     }), true);
-    assert.equal(result.summary.console.error.perCommand.find((item) => item.command === 'grep -i error').rawLineCount, 2);
-    assert.equal(result.summary.console.error.perCommand.find((item) => item.command === 'grep -i error').lineCount, 2);
-    assert.equal(result.summary.console.error.perCommand.find((item) => item.command === 'grep -n [error]').lineCount, 1);
+    const errorTermRecord = result.summary.console.error.perCommand.find((item) => item.command === 'grep -i error');
+    assert.equal(errorTermRecord.rawLineCount, 2);
+    assert.equal(errorTermRecord.lineCount, 2);
+    assert.equal(errorTermRecord.resultKind, 'array');
+    assert.deepEqual(errorTermRecord.rawArray, [
+      '[error]', 'ReferenceError: foo is not defined',
+      '[log]', 'TypeError: plain error line',
+    ]);
+    const errorLevelRecord = result.summary.console.error.perCommand.find((item) => item.command === 'grep -n [error]');
+    assert.equal(errorLevelRecord.lineCount, 1);
+    assert.equal(errorLevelRecord.resultKind, 'string');
+    assert.equal('rawArray' in errorLevelRecord, false);
+    assert.equal(result.summary.steps.find((step) => step.id === '07-console-error').ok, true);
+    assert.equal(result.summary.failures.some((item) => item.includes('console-result')), false);
   }
   {
-    // error 词（非 error 字样）字面量命中：RET_NOT_EXISTS 子串同样 fail-closed
+    // 回归 P2：log 级错误词仅由 grep -i 命中（真实 CLI 返回 JSON 数组，非字符串）→ fail-closed 且保留 error 行证据
     const { root, projectDir, outDir } = setupFixture(t);
     const cliPath = makeFakeCli(t, root);
     const entries = [...FULL_CONSOLE_ENTRIES, { line: 10, level: 'log', message: 'open failed: RET_NOT_EXISTS path' }];
@@ -1333,13 +1408,39 @@ test('runWxL3EngineProbe：console error 行解析并 fail-closed；error substr
     const result = await runWxL3EngineProbe({ projectDir, outDir, wechatideCli: cliPath, runner: fake.runner, openWaitMs: 0, refreshWaitMs: 0, closeWaitMs: 0 });
     assert.equal(result.ok, false);
     assert.equal(result.exitCode, EXIT_FAIL_CLOSED);
+    assert.equal(result.status, 'fail-closed');
+    assert.equal(fake.invalidCommands.length, 0);
     assert.equal(result.summary.errorLines.length, 1);
     assert.equal(result.summary.errorLines[0].line, null);
+    assert.equal(result.summary.errorLines[0].level, 'log');
     assert.equal(result.summary.errorLines[0].message, 'open failed: RET_NOT_EXISTS path');
+    assert.equal(result.summary.console.error.lines.length, 1);
+    assert.equal(result.summary.console.error.lineCount, 1);
+    assert.equal(result.summary.console.error.rawLineCount, 1);
     assert.equal(result.summary.failures.includes('console-error-lines: 1'), true);
+    assert.equal(result.summary.failures.some((item) => item.includes('console-result-not-string') || item.includes('console-result-array-non-string')), false);
+    assert.equal(result.summary.failures.some((item) => item.startsWith('step-failed: 07-console-error')), false);
     assert.equal(result.summary.flags.hasConsoleError, true);
     assert.equal(result.summary.flags.hasRequiredPositiveEvidence, true);
-    assert.equal(result.summary.console.error.perCommand.find((item) => item.command === 'grep -i RET_NOT_EXISTS').lineCount, 1);
+    assert.equal(result.summary.steps.every((step) => step.ok === true && step.failure === null && step.exitCode === 0), true);
+    const errorTermSpecs = buildErrorCommands(DEFAULT_ERROR_PATTERN);
+    const retIndex = errorTermSpecs.indexOf('grep -i RET_NOT_EXISTS');
+    assert.equal(retIndex >= 0, true);
+    const errorStep = result.summary.steps.find((step) => step.id === '07-console-error');
+    assert.equal(errorStep.commands[retIndex].command, 'grep -i RET_NOT_EXISTS');
+    assert.equal(errorStep.commands[retIndex].ok, true);
+    assert.equal(errorStep.commands[retIndex].failure, null);
+    assert.equal(errorStep.commands[retIndex].rawLineCount, 1);
+    assert.equal(errorStep.commands[retIndex].lineCount, 1);
+    const retRecord = result.summary.console.error.perCommand.find((item) => item.command === 'grep -i RET_NOT_EXISTS');
+    assert.equal(retRecord.resultKind, 'array');
+    assert.deepEqual(retRecord.rawArray, ['[log]', 'open failed: RET_NOT_EXISTS path']);
+    assert.equal(retRecord.rawLineCount, 1);
+    assert.equal(retRecord.lineCount, 1);
+    // 原始输出落盘保留真实数组 JSON 形态
+    const rawOut = parseWechatideJson(fs.readFileSync(path.join(outDir, `07-console-error-${retIndex + 1}.out`), 'utf8'));
+    assert.equal(rawOut.parseOk, true);
+    assert.deepEqual(rawOut.value.result, ['[log]', 'open failed: RET_NOT_EXISTS path']);
   }
   {
     // console-all 的 [error] level 行同样计入（即使 error 词命令返回空）
@@ -1391,8 +1492,14 @@ test('runWxL3EngineProbe：console error 行解析并 fail-closed；error substr
     assert.deepEqual(result.summary.console.error.commands, ['grep -i boom', 'grep -i kaboom', 'grep -n [error]']);
     assert.equal(result.summary.errorLines.length, 1);
     assert.equal(result.summary.errorLines[0].message, 'engine KABOOM happened');
+    assert.equal(result.summary.errorLines[0].level, 'log');
     assert.equal(result.summary.console.error.rawLineCount, 2);
     assert.equal(result.summary.console.error.lineCount, 1);
+    assert.equal(result.summary.console.error.perCommand.find((item) => item.command === 'grep -i kaboom').resultKind, 'array');
+    assert.deepEqual(
+      result.summary.console.error.perCommand.find((item) => item.command === 'grep -i kaboom').rawArray,
+      ['[log]', 'engine KABOOM happened'],
+    );
     assert.equal(result.summary.failures.includes('console-error-lines: 1'), true);
     assert.equal(result.summary.failures.some((item) => item.startsWith('probe-negative-signals')), false);
   }
@@ -1896,6 +2003,49 @@ test('runWxL3EngineProbe：等待重试直到正向行（open/refresh 有界退�
     const openReadyCalls = fake.calls.filter((call) => call.id === '03-open-ready');
     assert.equal(openReadyCalls.length, 6);
   }
+});
+
+test('runWxL3EngineProbe：就绪轮询捕获的 console 行并入 console.audit（正式采集缓冲旋转为空仍保留正向证据）', async (t) => {
+  const { root, projectDir, outDir } = setupFixture(t);
+  const cliPath = makeFakeCli(t, root);
+  const base = makeFakeRunner();
+  const emptyConsole = () => ({
+    exitCode: 0,
+    stdout: jsonEnvelope('get_simulator_console', ''),
+    stderr: '',
+  });
+  const runner = async (call) => {
+    if (['05-console-all', '06-console-audit', '07-console-error', '08-console-wasm', '09-console-loadfont'].includes(call.id)) {
+      return emptyConsole();
+    }
+    return base.runner(call);
+  };
+  const result = await runWxL3EngineProbe({
+    projectDir,
+    outDir,
+    wechatideCli: cliPath,
+    runner,
+    openWaitMs: 1000,
+    refreshWaitMs: 0,
+    pollIntervalMs: 200,
+    closeWaitMs: 0,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.exitCode, EXIT_OK);
+  assert.equal(result.status, 'ok');
+  assert.equal(result.summary.readiness.open.ready, true);
+  assert.equal(result.summary.readiness.open.attempts, 1);
+  assert.equal(result.summary.readiness.open.capturedLineCount, 7);
+  assert.equal(result.summary.console.audit.rawLineCount, 0);
+  assert.equal(result.summary.console.audit.lineCount, 7);
+  assert.equal(result.summary.console.audit.lines.length, 7);
+  assert.equal(result.summary.keyLines.auditWxBuild.length, 6);
+  assert.equal(result.summary.keyLines.auditWxEngine.length, 1);
+  assert.equal(result.summary.flags.hasRequiredPositiveEvidence, true);
+  assert.equal(result.summary.probeEvidence.wasmInstantiations.length, 2);
+  assert.deepEqual(result.summary.probeEvidence.loadFontFamilies, ['Arial']);
+  assert.equal(result.summary.errorLines.length, 0);
+  assert.deepEqual(result.summary.failures, []);
 });
 
 test('runWxL3EngineProbe：直接调用同样拒绝 out 落在 audit/reports（含大小写变体与 ..hidden 绕过）', async (t) => {

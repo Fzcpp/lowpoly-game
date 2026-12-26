@@ -16,6 +16,9 @@
 //   substring 匹配器，只支持独立 -n / -i，不支持 -E / 组合 flag / | 交替 / 多 -e。
 //   因此所有 console 命令只用字面量 substring（可带单个 -n 或 -i），多个过滤词与错误词
 //   拆成多条独立调用并在客户端合并结果（不生成任何 -E/-iE/-in/|/多 -e 命令）。
+//   实测 grep -n 命中返回 `N:["[level]","message"]` 字符串，grep -i 命中返回 JSON 数组
+//   `["[level]","message"]`（无行号、非字符串），无命中返回 ""；parseConsoleResult 将两种
+//   形态统一归一化为 console 行。
 // - M448 就绪重试：open / refresh 成功后轮询 console 过滤命令，直到捕捉到期待的正向
 //   证据行或超时（有界重试 + 指数退避，记录尝试次数、每轮缺失项与耗时），不再一次性固定 sleep。
 // - M448 正向证据门控（fail-closed）：ok 必须同时要求 audit-wx-build / audit-wx-engine
@@ -497,6 +500,57 @@ export function parseConsoleLines(raw) {
   return lines;
 }
 
+const CONSOLE_LEVEL_TAG_RE = /^\[[^\[\]]+\]$/;
+
+function consoleLineFromLevelPair(levelText, messageText) {
+  const rawLevel = String(levelText).trim();
+  const level = rawLevel.replace(/^\[|\]$/g, '') || null;
+  const message = String(messageText);
+  return {
+    line: null,
+    level,
+    message,
+    raw: JSON.stringify([rawLevel, message]),
+    jsonParsed: true,
+  };
+}
+
+function parseConsoleArrayResult(items) {
+  const lines = [];
+  let index = 0;
+  while (index < items.length) {
+    const item = items[index];
+    if (CONSOLE_LEVEL_TAG_RE.test(item.trim()) && index + 1 < items.length) {
+      lines.push(consoleLineFromLevelPair(item, items[index + 1]));
+      index += 2;
+      continue;
+    }
+    lines.push(...parseConsoleLines(item));
+    index += 1;
+  }
+  return lines;
+}
+
+/**
+ * 解析 get_simulator_console 的 result：
+ * - 字符串（grep -n 等）：`N:["[level]","message"]` 逐行解析；
+ * - 字符串数组（真实 wechatide 0.4.2 grep -i 命中形态）：`["[level]","message"]` 成对归一化为
+ *   无行号行；多命中扁平数组 `["[level]","msg",...]` 同样逐对解析；不成对字符串按普通 console 行解析。
+ * - 其他形态返回 []（由 validateStepResult fail-closed）。
+ */
+export function parseConsoleResult(result) {
+  if (typeof result === 'string') return parseConsoleLines(result);
+  if (Array.isArray(result) && result.every((item) => typeof item === 'string')) {
+    return parseConsoleArrayResult(result);
+  }
+  return [];
+}
+
+function isConsoleResultShape(result) {
+  return typeof result === 'string'
+    || (Array.isArray(result) && result.every((item) => typeof item === 'string'));
+}
+
 /**
  * 合并多个 console call / 多条命令行结果：
  * - 同一 (line, message) 去重；
@@ -876,7 +930,11 @@ export function validateStepResult(step, runResult, parsed) {
   const result = envelope.result;
 
   if (step.tool === 'get_simulator_console') {
-    return typeof result === 'string' ? null : 'console-result-not-string';
+    if (typeof result === 'string') return null;
+    if (Array.isArray(result)) {
+      return result.every((item) => typeof item === 'string') ? null : 'console-result-array-non-string';
+    }
+    return 'console-result-not-string';
   }
   if (step.tool === 'check_wechatide_status') {
     if (!result || typeof result !== 'object' || Array.isArray(result)) return 'status-result-not-object';
@@ -1209,6 +1267,7 @@ export async function runWxL3EngineProbe(options = {}) {
       ready: false,
       timedOut: false,
       skipped: budgetMs <= 0,
+      capturedLineCount: 0,
       rounds: [],
     };
     if (phase === 'open' || phase === 'refresh') readiness[phase] = entry;
@@ -1247,8 +1306,8 @@ export async function runWxL3EngineProbe(options = {}) {
         const result = envelope ? envelope.result : undefined;
         let matched = [];
         let rawLineCount = 0;
-        if (typeof result === 'string') {
-          const parsedLines = parseConsoleLines(result);
+        if (isConsoleResultShape(result)) {
+          const parsedLines = parseConsoleResult(result);
           rawLineCount = parsedLines.length;
           matched = filterConsoleLines({ kind: 'audit', match: spec.filter }, parsedLines);
           roundLines.push(...matched);
@@ -1265,9 +1324,12 @@ export async function runWxL3EngineProbe(options = {}) {
         });
       }
       polledLines = mergeLineLists(polledLines, roundLines);
+      // 轮询捕获的 console 行并入 console.audit，避免轮询与正式采集之间缓冲旋转导致正向证据丢失。
+      if (roundLines.length > 0) consoleLines.audit = mergeLineLists(consoleLines.audit, roundLines);
       const pollSignals = deriveProbeSignals(polledLines, []);
       const evidence = pollSignals.positiveEvidence;
       round.lineCount = polledLines.length;
+      entry.capturedLineCount = polledLines.length;
       round.ready = evidence.ok;
       round.missing = evidence.missing.slice();
       const realElapsedMs = Math.max(0, nowMs() - startedAt);
@@ -1327,19 +1389,23 @@ export async function runWxL3EngineProbe(options = {}) {
         let rawLineCount = null;
         let lineCount = null;
 
-        if (isConsoleStep && step.consoleKey && typeof result === 'string') {
-          const parsedLines = parseConsoleLines(result);
+        if (isConsoleStep && step.consoleKey && isConsoleResultShape(result)) {
+          const parsedLines = parseConsoleResult(result);
           rawLineCount = parsedLines.length;
           const matched = filterConsoleLines(spec, parsedLines);
           lineCount = matched.length;
           consoleRawCounts[step.consoleKey] += parsedLines.length;
-          consoleCommandRecords[step.consoleKey].push({
+          const commandRecord = {
             command: spec.command,
             kind: spec.kind,
             match: spec.match,
+            resultKind: Array.isArray(result) ? 'array' : 'string',
             rawLineCount: parsedLines.length,
             lineCount: matched.length,
-          });
+          };
+          // grep -i 命中返回 JSON 数组；per-command 记录保留原始数组供人工核对。
+          if (Array.isArray(result)) commandRecord.rawArray = result.slice();
+          consoleCommandRecords[step.consoleKey].push(commandRecord);
           consoleLines[step.consoleKey] = mergeLineLists(consoleLines[step.consoleKey], matched);
         }
 
