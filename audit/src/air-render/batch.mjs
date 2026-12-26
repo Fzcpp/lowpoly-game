@@ -158,6 +158,10 @@ function parseStopEntry(raw, index) {
     if (raw.length >= 5 && typeof raw[0] === 'number') {
       colorValue = raw;
       posRaw = raw[4];
+    } else if (raw.length === 2 && typeof raw[0] === 'number'
+      && (Array.isArray(raw[1]) || ArrayBuffer.isView(raw[1]) || typeof raw[1] === 'string' || (raw[1] && typeof raw[1] === 'object'))) {
+      colorValue = raw[1];
+      posRaw = raw[0];
     } else if (raw.length === 2 && (Array.isArray(raw[0]) || ArrayBuffer.isView(raw[0]) || typeof raw[0] === 'string' || (raw[0] && typeof raw[0] === 'object'))) {
       colorValue = raw[0];
       posRaw = raw[1];
@@ -170,7 +174,7 @@ function parseStopEntry(raw, index) {
   } else if (raw && typeof raw === 'object') {
     if (hasOwn(raw, 'color')) colorValue = raw.color;
     else colorValue = raw;
-    posRaw = raw.pos !== undefined ? raw.pos : (raw.offset !== undefined ? raw.offset : raw.position);
+    posRaw = raw.pos ?? raw.offset ?? raw.position;
   } else {
     throw new TypeError(`gradient stop[${index}]: unsupported stop entry`);
   }
@@ -740,10 +744,17 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     if (rxRaw === undefined && gradientSpec && gradientSpec.rx !== undefined) rxRaw = gradientSpec.rx;
     let ryRaw = pick('ry');
     if (ryRaw === undefined && gradientSpec && gradientSpec.ry !== undefined) ryRaw = gradientSpec.ry;
-    const radiusRaw = pick('radius') !== undefined
-      ? pick('radius')
-      : (gradientSpec && gradientSpec.radius !== undefined ? gradientSpec.radius : legacyRadius);
-    const radius = finiteOr(radiusRaw, NaN);
+    const specRadius = pick('radius');
+    let radius;
+    if (gradientSpec && Number.isFinite(finiteOr(gradientSpec.radius, NaN))) {
+      radius = finiteOr(gradientSpec.radius, NaN);
+    } else if (typeof specRadius === 'number' && Number.isFinite(specRadius)) {
+      radius = specRadius;
+    } else if (legacyRadius !== undefined && Number.isFinite(finiteOr(legacyRadius, NaN))) {
+      radius = finiteOr(legacyRadius, NaN);
+    } else {
+      radius = NaN;
+    }
     if (Number.isFinite(radius) && radius > 0) {
       if (rxRaw === undefined || rxRaw === null) rxRaw = radius;
       if (ryRaw === undefined || ryRaw === null) ryRaw = radius;

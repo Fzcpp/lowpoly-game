@@ -15,7 +15,8 @@
  *   texturePages ID 列表当作句柄）；句柄必须是非 null 对象/函数（WebGLTexture 或 { handle } 包装），
  *   缺失时默认抛结构化 Error（code=ERR_AIR_RENDER_TEXTURE_MISSING），可选 missingTexturePolicy:'skip'。
  * - 共享上下文：beginFrame 快照、endFrame 还原 VAO/ARRAY_BUFFER/activeTexture/纹理单元 0,1/程序/viewport/
- *   colorMask/混合方程与因子/caps；scissor 采用 GL 左下原点（top-left CSS y 转换为 pixelHeight-(y+h)*dpr）。
+ *   colorMask/混合方程（RGB+Alpha）与因子（RGB+Alpha，blendFuncSeparate 还原）/caps/scissor 矩形；
+ *   scissor 采用 GL 左下原点（top-left CSS y 转换为 pixelHeight-(y+h)*dpr）。
  * - 帧统计对象与 _lastClip 在构造函数分配并复用，lastFrame 双缓冲快照，稳态不新建统计对象。
  */
 
@@ -68,7 +69,11 @@ const GL = Object.freeze({
   COLOR_WRITEMASK: 0x0c23,
   BLEND_SRC_RGB: 0x80c9,
   BLEND_DST_RGB: 0x80c8,
+  BLEND_SRC_ALPHA: 0x80cb,
+  BLEND_DST_ALPHA: 0x80ca,
   BLEND_EQUATION_RGB: 0x8009,
+  BLEND_EQUATION_ALPHA: 0x883d,
+  SCISSOR_BOX: 0x0c10,
   DEPTH_TEST: 0x0b71,
   CULL_FACE: 0x0b44,
   SCISSOR_TEST: 0x0c11,
@@ -497,6 +502,7 @@ export class WebGL2InstancedRenderer {
       }
       const viewportRaw = gl.getParameter(GL.VIEWPORT);
       const colorMaskRaw = gl.getParameter(GL.COLOR_WRITEMASK);
+      const scissorBoxRaw = gl.getParameter(GL.SCISSOR_BOX);
       return {
         valid: true,
         vao: gl.getParameter(GL.VERTEX_ARRAY_BINDING),
@@ -506,9 +512,13 @@ export class WebGL2InstancedRenderer {
         program: gl.getParameter(GL.CURRENT_PROGRAM),
         viewport: viewportRaw && typeof viewportRaw.length === 'number' ? Array.from(viewportRaw) : null,
         colorMask: colorMaskRaw && typeof colorMaskRaw.length === 'number' ? Array.from(colorMaskRaw) : null,
+        scissorBox: scissorBoxRaw && typeof scissorBoxRaw.length === 'number' ? Array.from(scissorBoxRaw) : null,
         blendSrc: gl.getParameter(GL.BLEND_SRC_RGB),
         blendDst: gl.getParameter(GL.BLEND_DST_RGB),
+        blendSrcAlpha: gl.getParameter(GL.BLEND_SRC_ALPHA),
+        blendDstAlpha: gl.getParameter(GL.BLEND_DST_ALPHA),
         blendEquation: gl.getParameter(GL.BLEND_EQUATION_RGB),
+        blendEquationAlpha: gl.getParameter(GL.BLEND_EQUATION_ALPHA),
         caps,
       };
     } catch (err) {
@@ -548,14 +558,27 @@ export class WebGL2InstancedRenderer {
     }
     if (saved.viewport && typeof gl.viewport === 'function') gl.viewport(saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
     if (saved.colorMask && typeof gl.colorMask === 'function') gl.colorMask(saved.colorMask[0], saved.colorMask[1], saved.colorMask[2], saved.colorMask[3]);
-    if (typeof gl.blendFunc === 'function') {
-      const src = saved.blendSrc !== undefined && saved.blendSrc !== null ? saved.blendSrc : (gl.ONE !== undefined ? gl.ONE : GL.ONE);
-      const dst = saved.blendDst !== undefined && saved.blendDst !== null ? saved.blendDst : (gl.ZERO !== undefined ? gl.ZERO : GL.ZERO);
-      gl.blendFunc(src, dst);
+    const blendOne = gl.ONE !== undefined ? gl.ONE : GL.ONE;
+    const blendZero = gl.ZERO !== undefined ? gl.ZERO : GL.ZERO;
+    const srcRGB = saved.blendSrc !== undefined && saved.blendSrc !== null ? saved.blendSrc : blendOne;
+    const dstRGB = saved.blendDst !== undefined && saved.blendDst !== null ? saved.blendDst : blendZero;
+    const srcAlpha = saved.blendSrcAlpha !== undefined && saved.blendSrcAlpha !== null ? saved.blendSrcAlpha : srcRGB;
+    const dstAlpha = saved.blendDstAlpha !== undefined && saved.blendDstAlpha !== null ? saved.blendDstAlpha : dstRGB;
+    if (typeof gl.blendFuncSeparate === 'function') {
+      gl.blendFuncSeparate(srcRGB, dstRGB, srcAlpha, dstAlpha);
+    } else if (typeof gl.blendFunc === 'function') {
+      gl.blendFunc(srcRGB, dstRGB);
     }
-    if (typeof gl.blendEquation === 'function') {
-      const eq = saved.blendEquation !== undefined && saved.blendEquation !== null ? saved.blendEquation : (gl.FUNC_ADD !== undefined ? gl.FUNC_ADD : GL.FUNC_ADD);
-      gl.blendEquation(eq);
+    const funcAdd = gl.FUNC_ADD !== undefined ? gl.FUNC_ADD : GL.FUNC_ADD;
+    const eqRGB = saved.blendEquation !== undefined && saved.blendEquation !== null ? saved.blendEquation : funcAdd;
+    const eqAlpha = saved.blendEquationAlpha !== undefined && saved.blendEquationAlpha !== null ? saved.blendEquationAlpha : eqRGB;
+    if (typeof gl.blendEquationSeparate === 'function') {
+      gl.blendEquationSeparate(eqRGB, eqAlpha);
+    } else if (typeof gl.blendEquation === 'function') {
+      gl.blendEquation(eqRGB);
+    }
+    if (saved.scissorBox && typeof gl.scissor === 'function') {
+      gl.scissor(saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
     }
     if (saved.caps && typeof gl.enable === 'function' && typeof gl.disable === 'function') {
       const capMap = {

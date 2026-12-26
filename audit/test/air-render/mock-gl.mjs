@@ -55,7 +55,11 @@ export function createMockGL2(overrides = {}) {
     COLOR_WRITEMASK: 0x0c23,
     BLEND_SRC_RGB: 0x80c9,
     BLEND_DST_RGB: 0x80c8,
+    BLEND_SRC_ALPHA: 0x80cb,
+    BLEND_DST_ALPHA: 0x80ca,
     BLEND_EQUATION_RGB: 0x8009,
+    BLEND_EQUATION_ALPHA: 0x883d,
+    SCISSOR_BOX: 0x0c10,
   };
 
   const calls = [];
@@ -69,6 +73,7 @@ export function createMockGL2(overrides = {}) {
     enabledCaps: new Set(),
     blendFunc: null,
     blendEquation: constants.FUNC_ADD,
+    blendEquationAlpha: constants.FUNC_ADD,
     colorMask: [true, true, true, true],
     clearColor: null,
     viewport: [0, 0, 300, 150],
@@ -318,13 +323,18 @@ export function createMockGL2(overrides = {}) {
     },
     isEnabled: (cap) => state.enabledCaps.has(cap),
     blendFunc: (sf, df) => {
-      state.blendFunc = [sf, df];
+      state.blendFunc = [sf, df, sf, df];
     },
     blendFuncSeparate: (sr, dr, sa, da) => {
       state.blendFunc = [sr, dr, sa, da];
     },
     blendEquation: (mode) => {
       state.blendEquation = mode;
+      state.blendEquationAlpha = mode;
+    },
+    blendEquationSeparate: (modeRGB, modeAlpha) => {
+      state.blendEquation = modeRGB;
+      state.blendEquationAlpha = modeAlpha;
     },
     colorMask: (r, g, b, a) => {
       state.colorMask = [Boolean(r), Boolean(g), Boolean(b), Boolean(a)];
@@ -392,7 +402,11 @@ export function createMockGL2(overrides = {}) {
         case constants.COLOR_WRITEMASK: return state.colorMask.slice();
         case constants.BLEND_SRC_RGB: return state.blendFunc ? state.blendFunc[0] : constants.ONE;
         case constants.BLEND_DST_RGB: return state.blendFunc ? state.blendFunc[1] : constants.ZERO;
+        case constants.BLEND_SRC_ALPHA: return state.blendFunc ? state.blendFunc[2] : constants.ONE;
+        case constants.BLEND_DST_ALPHA: return state.blendFunc ? state.blendFunc[3] : constants.ZERO;
         case constants.BLEND_EQUATION_RGB: return state.blendEquation;
+        case constants.BLEND_EQUATION_ALPHA: return state.blendEquationAlpha;
+        case constants.SCISSOR_BOX: return state.scissor ? state.scissor.slice() : [0, 0, 300, 150];
         default: return undefined;
       }
     },
