@@ -144,6 +144,62 @@ test('object-position accepts array and object literal forms', () => {
   assert.deepEqual(partial.rect, [10, 47.5, 100, 25], 'missing axis falls back to centered');
 });
 
+test('object-position center pairs with an explicit axis keyword in either order', () => {
+  const none = (objectPosition) => makeImgPlan({
+    style: { objectFit: 'none', objectPosition },
+    resource: { page: 2, naturalWidth: 400, naturalHeight: 200 },
+  }).item;
+  closeArray(none('center left').uvRect, [0, 0.25, 0.25, 0.75]);
+  closeArray(none('left center').uvRect, [0, 0.25, 0.25, 0.75], 1e-6, 'center left and left center are the same CSS value');
+  closeArray(none('center right').uvRect, [0.75, 0.25, 1, 0.75]);
+  closeArray(none('right center').uvRect, [0.75, 0.25, 1, 0.75]);
+  closeArray(none('center bottom').uvRect, [0.375, 0.5, 0.625, 1]);
+  closeArray(none('bottom center').uvRect, [0.375, 0.5, 0.625, 1]);
+  closeArray(none('center top').uvRect, [0.375, 0, 0.625, 0.5]);
+  closeArray(none(['center', 'left']).uvRect, [0, 0.25, 0.25, 0.75], 1e-6, 'array form follows the same two-value grammar');
+});
+
+test('object-position length pairs with the opposite-axis keyword', () => {
+  const contain = (objectPosition) => makeImgPlan({ style: { objectFit: 'contain', objectPosition } }).item;
+  const topLength = contain('top 20px');
+  assert.deepEqual(topLength.rect, [30, 10, 80, 25]);
+  closeArray(topLength.uvRect, [0, 0, 0.8, 1]);
+  assert.deepEqual(contain('20px top').rect, topLength.rect, '20px top is the same value as top 20px');
+  assert.deepEqual(contain('left 15px').rect, [10, 25, 100, 25]);
+  assert.deepEqual(contain('15px left').rect, [10, 25, 100, 25], '15px left is the same value as left 15px');
+  assert.deepEqual(contain('bottom 10px').rect, [20, 85, 90, 25], 'bottom 10px leaves a 10px gap at the bottom edge and centered X');
+  const rightGap = contain('right 10px');
+  assert.deepEqual(rightGap.rect, [10, 20, 100, 25], 'right 10px aligns the right edge and offsets Y by 10px');
+  closeArray(rightGap.uvRect, [0, 0, 1, 1]);
+});
+
+test('object-position three and four value keyword offset groups', () => {
+  const none = (objectPosition) => makeImgPlan({
+    style: { objectFit: 'none', objectPosition },
+    resource: { page: 2, naturalWidth: 400, naturalHeight: 200 },
+  }).item;
+  const offsets = none('left 10px top 20px');
+  assert.deepEqual(offsets.rect, [20, 30, 90, 80]);
+  closeArray(offsets.uvRect, [0, 0, 0.225, 0.4]);
+  closeArray(none('right 10px bottom 20px').uvRect, [0.775, 0.6, 1, 1]);
+  closeArray(none('right 10px top').uvRect, [0.775, 0, 1, 0.5], 1e-6, 'three-value form leaves the bare keyword at its edge');
+  closeArray(none('left top 20px').uvRect, [0, 0, 0.25, 0.4]);
+  closeArray(none('right 10% bottom 5%').uvRect, [0.675, 0.475, 0.925, 0.975], 1e-6, 'percentage offsets resolve against the free space');
+});
+
+test('object-position duplicated or wrong-axis tokens fall back to centered', () => {
+  const none = (objectPosition) => makeImgPlan({
+    style: { objectFit: 'none', objectPosition },
+    resource: { page: 2, naturalWidth: 400, naturalHeight: 200 },
+  }).item;
+  const centered = [0.375, 0.25, 0.625, 0.75];
+  closeArray(none('left right').uvRect, centered, 1e-6, 'two X keywords invalidate the value');
+  closeArray(none('top bottom').uvRect, centered, 1e-6, 'two Y keywords invalidate the value');
+  closeArray(none(['left', 'right']).uvRect, centered, 1e-6, 'array form with two X keywords invalidates the value');
+  closeArray(none({ x: 'top', y: 'left' }).uvRect, centered, 1e-6, 'object form tokens must name their own axis');
+  closeArray(none({ x: 'left', y: 'left' }).uvRect, centered, 1e-6, 'one wrong-axis token invalidates the whole object form');
+});
+
 test('object-fit respects border widths: the content box is the reference rectangle', () => {
   const { item } = makeImgPlan({
     style: { objectFit: 'fill', borderWidth: [10, 10, 10, 10], borderColor: [0, 0, 0, 0] },
@@ -261,12 +317,15 @@ test('backdropBlur emits a BACKDROP_BLUR item after the element background and b
   assert.deepEqual(item.extra, [8, 0, 0, 0]);
   assert.deepEqual(item.uvRect, [0, 0, 1, 1]);
   assert.equal(item.backdropBlur, 8);
+  assert.equal(item.blur, 8);
+  assert.deepEqual(item.bounds, [0, 0, 100, 100]);
   assert.deepEqual(item.backdrop, { blur: 8, radius: [6, 6, 6, 6] });
   assert.equal(item.textureRef, null);
   assert.equal(plan.backdropBlurs.length, 1);
   assert.deepEqual(plan.backdropBlurs[0], {
     nodeId: 1,
     itemIndex: 1,
+    bounds: [0, 0, 100, 100],
     rect: [0, 0, 100, 100],
     radius: [6, 6, 6, 6],
     blur: 8,

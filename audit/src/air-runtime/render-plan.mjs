@@ -22,14 +22,24 @@
  *     known, or no `objectFit` is declared, emission is byte-identical to the legacy full-image quad on the
  *     element rect with the resource UV. Explicit fit geometry is additionally clipped to the content box
  *     (the emitted `clipRect` becomes the intersection with the parent clip) and the item records
- *     `objectFit`, `objectPosition` and `contentRect`; `plan.images` mirrors the emitted rect/UV;
+ *     `objectFit`, `objectPosition` and `contentRect`; `plan.images` mirrors the emitted rect/UV.
+ *     `objectPosition` follows the CSS `<position>` grammar: one value names one axis (a
+ *     `top`/`bottom` keyword names Y, everything else names X) and the other axis centers; in the
+ *     two-value form `left`/`right` claim X and `top`/`bottom` claim Y wherever they appear, so
+ *     `center left` means x=left, y=center just like `left center`, and `center`/length/percentage
+ *     values fill the remaining axis in order (`top 20px` is y=top, x=20px); the three/four-value
+ *     forms are `<keyword> [<offset>]` groups (`left 10px top 20px`, `right 10% bottom 5%`) where the
+ *     offset moves inward from its keyword edge. A duplicated explicit axis invalidates the whole
+ *     value and falls back to centered 50%/50%; array forms take the same token grammar and the
+ *     `{ x, y }` form must name its own axis or the whole value also falls back to centered;
  *   - `backdrop-filter: blur(...)` (`style.backdropBlur` > 0, plain styles and style records alike): one
  *     `RENDER_KIND.BACKDROP_BLUR` item (role `'backdrop-blur'`) per element, emitted after that element's
  *     shadow, background/border and IMG image items and before its descendants, in the same paint order.
- *     Item contract: `rect` = element screen rect, `radius`/`matrix` = element radius/transform,
+ *     Item contract: `bounds`/`rect` = element screen rect `[x, y, w, h]` (`bounds` is the same array
+ *     value as `rect`), `blur`/`backdropBlur` = blur px, `radius`/`matrix` = element radius/transform,
  *     `color` = `[1, 1, 1, accumulatedOpacity]`, `opacity` = accumulated opacity, `extra` = `[blurPx, 0, 0, 0]`,
- *     `uvRect` = `[0, 0, 1, 1]`, plus `backdropBlur` (blur px) and `backdrop` (`{ blur, radius }`) metadata.
- *     `plan.backdropBlurs` mirrors `{ nodeId, itemIndex, rect, radius, blur, opacity }` per item.
+ *     `uvRect` = `[0, 0, 1, 1]`, plus `backdrop` (`{ blur, radius }`) metadata mirroring the same fields.
+ *     `plan.backdropBlurs` mirrors `{ nodeId, itemIndex, bounds, rect, radius, blur, opacity }` per item.
  *     `packRenderPlan` maps the item like any texture kind (`aParams = [BACKDROP_BLUR, page, -1, flags]`,
  *     `aExtra = [blurPx, 0, 0, 0]`); the shader samples the backdrop texture over its UV rect.
  *
@@ -590,47 +600,142 @@ function parseObjectPositionToken(token, axis) {
   return match[2] === '%' || match[2] === undefined ? { percent: value / 100 } : { px: value };
 }
 
+function classifyObjectPositionToken(token) {
+  if (token === 'left' || token === 'right') return 'x';
+  if (token === 'top' || token === 'bottom') return 'y';
+  if (token === 'center' || token === 'start' || token === 'end') return 'flex';
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|%)?$/.test(token)) return 'len';
+  return 'unknown';
+}
+
+function specToOffset(spec, free) {
+  const percent = spec && spec.percent !== undefined && spec.percent !== null ? spec.percent : 0;
+  const px = spec && spec.px !== undefined && spec.px !== null ? spec.px : 0;
+  return percent * free + px;
+}
+
+function offsetsFromPositionSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH) {
+  return {
+    x: xSpec ? specToOffset(xSpec, contentW - concreteW) : (contentW - concreteW) / 2,
+    y: ySpec ? specToOffset(ySpec, contentH - concreteH) : (contentH - concreteH) / 2,
+  };
+}
+
+// `<keyword> <offset>` group of the 3/4-value forms: the offset moves inward from the keyword edge,
+// so `right 10px` leaves a 10px gap at the right edge and `right 10%` sits 10% of the free space from it.
+function keywordOffsetSpec(keyword, axis, offsetToken) {
+  const offset = parseObjectPositionToken(offsetToken, axis);
+  if (!offset) return null;
+  const base = parseObjectPositionToken(keyword, axis);
+  const fromEnd = base !== null && base.percent === 1;
+  if (offset.percent !== undefined) return { percent: fromEnd ? 1 - offset.percent : offset.percent };
+  return fromEnd ? { percent: 1, px: -offset.px } : { px: offset.px };
+}
+
+function positionKeywordGroupSpecs(tokens) {
+  const groups = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const keyword = tokens[i];
+    const cls = classifyObjectPositionToken(keyword);
+    if (cls !== 'x' && cls !== 'y' && cls !== 'flex') return null;
+    let offsetToken = null;
+    if (keyword !== 'center' && i + 1 < tokens.length && classifyObjectPositionToken(tokens[i + 1]) === 'len') {
+      offsetToken = tokens[i + 1];
+      i += 2;
+    } else {
+      i += 1;
+    }
+    groups.push({ keyword, cls, offsetToken });
+    if (groups.length > 2) return null;
+  }
+  if (groups.length !== 2) return null;
+  const explicitX = groups.some((group) => group.cls === 'x');
+  let xSpec = null;
+  let ySpec = null;
+  for (const group of groups) {
+    const axis = group.cls === 'x' ? 'x' : group.cls === 'y' ? 'y' : (explicitX ? 'y' : 'x');
+    if (axis === 'x' && xSpec !== null) return null;
+    if (axis === 'y' && ySpec !== null) return null;
+    const spec = group.offsetToken !== null
+      ? keywordOffsetSpec(group.keyword, axis, group.offsetToken)
+      : parseObjectPositionToken(group.keyword, axis);
+    if (spec === null) return null;
+    if (axis === 'x') xSpec = spec;
+    else ySpec = spec;
+  }
+  if (xSpec === null || ySpec === null) return null;
+  return { xSpec, ySpec };
+}
+
+// CSS `<position>` token grammar. One value names a single axis (lengths and `center` name X, a
+// `top`/`bottom` keyword names Y) and the other axis centers. Two values: `left`/`right` claim X and
+// `top`/`bottom` claim Y wherever they appear, so `center left` means x=left, y=center exactly like
+// `left center`; `center` and length/percentage values then fill the remaining axis in order (X first),
+// which keeps `10px 20px`, `top 20px` and `20px top` on their spec axes. Three/four values are
+// `<keyword> [<offset>]` groups parsed by positionKeywordGroupSpecs. A duplicated explicit axis or an
+// unparseable group invalidates the whole value (null specs -> centered fallback, the CSS initial value).
+function positionTokenSequenceSpecs(tokens) {
+  const known = tokens.filter((token) => classifyObjectPositionToken(token) !== 'unknown');
+  if (known.length === 0) return null;
+  if (known.length === 1) {
+    const token = known[0];
+    if (classifyObjectPositionToken(token) === 'y') return { xSpec: null, ySpec: parseObjectPositionToken(token, 'y') };
+    return { xSpec: parseObjectPositionToken(token, 'x'), ySpec: null };
+  }
+  if (known.length === 2) {
+    let xSpec = null;
+    let ySpec = null;
+    for (const token of known) {
+      const cls = classifyObjectPositionToken(token);
+      if (cls === 'x') {
+        if (xSpec !== null) return null;
+        xSpec = parseObjectPositionToken(token, 'x');
+      } else if (cls === 'y') {
+        if (ySpec !== null) return null;
+        ySpec = parseObjectPositionToken(token, 'y');
+      }
+    }
+    for (const token of known) {
+      const cls = classifyObjectPositionToken(token);
+      if (cls !== 'flex' && cls !== 'len') continue;
+      if (xSpec === null) xSpec = parseObjectPositionToken(token, 'x');
+      else if (ySpec === null) ySpec = parseObjectPositionToken(token, 'y');
+      else return null;
+    }
+    return { xSpec, ySpec };
+  }
+  return positionKeywordGroupSpecs(known);
+}
+
 function objectPositionOffsets(raw, contentW, contentH, concreteW, concreteH) {
   const fallback = { x: (contentW - concreteW) / 2, y: (contentH - concreteH) / 2 };
   if (raw === undefined || raw === null) return fallback;
   if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-    const xSpec = raw.length >= 1 ? parseObjectPositionToken(String(raw[0]), 'x') : null;
-    const ySpec = raw.length >= 2 ? parseObjectPositionToken(String(raw[1]), 'y') : null;
-    if (!xSpec && !ySpec) return fallback;
-    return {
-      x: xSpec ? (xSpec.percent !== undefined ? xSpec.percent * (contentW - concreteW) : xSpec.px) : fallback.x,
-      y: ySpec ? (ySpec.percent !== undefined ? ySpec.percent * (contentH - concreteH) : ySpec.px) : fallback.y,
-    };
+    const tokens = Array.from(raw, (value) => (value === undefined || value === null ? '' : String(value).trim().toLowerCase()));
+    const specs = positionTokenSequenceSpecs(tokens);
+    return specs ? offsetsFromPositionSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH) : fallback;
   }
   if (typeof raw === 'object') {
     const xRaw = raw.x !== undefined ? raw.x : raw[0];
     const yRaw = raw.y !== undefined ? raw.y : raw[1];
-    const xSpec = xRaw !== undefined && xRaw !== null ? parseObjectPositionToken(String(xRaw), 'x') : null;
-    const ySpec = yRaw !== undefined && yRaw !== null ? parseObjectPositionToken(String(yRaw), 'y') : null;
-    if (!xSpec && !ySpec) return fallback;
-    return {
-      x: xSpec ? (xSpec.percent !== undefined ? xSpec.percent * (contentW - concreteW) : xSpec.px) : fallback.x,
-      y: ySpec ? (ySpec.percent !== undefined ? ySpec.percent * (contentH - concreteH) : ySpec.px) : fallback.y,
-    };
+    let xSpec = null;
+    let ySpec = null;
+    if (xRaw !== undefined && xRaw !== null) {
+      xSpec = parseObjectPositionToken(String(xRaw), 'x');
+      if (xSpec === null) return fallback;
+    }
+    if (yRaw !== undefined && yRaw !== null) {
+      ySpec = parseObjectPositionToken(String(yRaw), 'y');
+      if (ySpec === null) return fallback;
+    }
+    return offsetsFromPositionSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH);
   }
   if (typeof raw !== 'string') return fallback;
   const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return fallback;
-  let xSpec = null;
-  let ySpec = null;
-  for (const token of tokens) {
-    const isXKeyword = token === 'left' || token === 'right';
-    const isYKeyword = token === 'top' || token === 'bottom';
-    if (isXKeyword && xSpec === null) xSpec = parseObjectPositionToken(token, 'x');
-    else if (isYKeyword && ySpec === null) ySpec = parseObjectPositionToken(token, 'y');
-    else if (xSpec === null && !isYKeyword) xSpec = parseObjectPositionToken(token, 'x');
-    else if (ySpec === null && !isXKeyword) ySpec = parseObjectPositionToken(token, 'y');
-  }
-  if (xSpec === null && ySpec === null) return fallback;
-  return {
-    x: xSpec ? (xSpec.percent !== undefined ? xSpec.percent * (contentW - concreteW) : xSpec.px) : fallback.x,
-    y: ySpec ? (ySpec.percent !== undefined ? ySpec.percent * (contentH - concreteH) : ySpec.px) : fallback.y,
-  };
+  const specs = positionTokenSequenceSpecs(tokens);
+  return specs ? offsetsFromPositionSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH) : fallback;
 }
 
 /**
@@ -1639,7 +1744,9 @@ function defaultTextRunProvider() {
 
 /**
  * Pure: build the ordered RenderPlan from the virtual tree. `backdropBlurs` mirrors every
- * `RENDER_KIND.BACKDROP_BLUR` item (`{ nodeId, itemIndex, rect, radius, blur, opacity }`).
+ * `RENDER_KIND.BACKDROP_BLUR` item as `{ nodeId, itemIndex, bounds, rect, radius, blur, opacity }`,
+ * where `bounds` is the element screen rect `[x, y, w, h]` (the same value as the item's `rect`/`bounds`)
+ * and `blur` is the blur radius in px (the same value as the item's `blur`/`backdropBlur`).
  * @returns {{ items: object[], boxes: object[], textRuns: object[], images: object[], backdropBlurs: object[], itemCount: number, texturePages: number[], viewport: object }}
  */
 export function buildRenderPlan(input = {}) {
@@ -1744,6 +1851,8 @@ export function buildRenderPlan(input = {}) {
     if (fields.objectFit !== undefined) item.objectFit = fields.objectFit;
     if (fields.objectPosition !== undefined) item.objectPosition = fields.objectPosition;
     if (fields.contentRect !== undefined) item.contentRect = fields.contentRect;
+    if (fields.bounds !== undefined) item.bounds = fields.bounds.slice();
+    if (fields.blur !== undefined) item.blur = fields.blur;
     if (fields.backdropBlur !== undefined) item.backdropBlur = fields.backdropBlur;
     if (fields.backdrop !== undefined) item.backdrop = fields.backdrop;
     const index = items.length;
@@ -2122,12 +2231,15 @@ export function buildRenderPlan(input = {}) {
           flags: 0,
           opacity,
           extra: [blurPx, 0, 0, 0],
+          bounds: screen,
+          blur: blurPx,
           backdropBlur: blurPx,
           backdrop: { blur: blurPx, radius: style.radius.slice() },
         });
         backdropBlurs.push({
           nodeId,
           itemIndex: backdropIndex,
+          bounds: screen.slice(),
           rect: screen.slice(),
           radius: style.radius.slice(),
           blur: blurPx,
