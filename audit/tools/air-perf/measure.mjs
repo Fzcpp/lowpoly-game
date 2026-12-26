@@ -44,11 +44,15 @@ function numOrNull(v) {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
 }
 
-async function safeEvaluate(page, fn, arg) {
-  if (!page || typeof page.evaluate !== 'function') return undefined;
+async function safeEvaluate(page, fn, arg, onError) {
+  if (!page || typeof page.evaluate !== 'function') {
+    if (typeof onError === 'function') onError(new Error('page.evaluate is unavailable'));
+    return undefined;
+  }
   try {
     return await page.evaluate(fn, arg);
-  } catch {
+  } catch (err) {
+    if (typeof onError === 'function') onError(err);
     return undefined;
   }
 }
@@ -484,14 +488,15 @@ export async function measureScenario({ browser, context: inputContext, page: in
 
       if (options.skipIdle !== true) {
         const idleMs = options.idleDurationMs === undefined ? 2000 : options.idleDurationMs;
-        const rawIdle = await safeEvaluate(page, readIdleWindowInPage, idleMs);
+        const idleErrors = [];
+        const rawIdle = await safeEvaluate(page, readIdleWindowInPage, idleMs, (e) => idleErrors.push(e && e.message ? e.message : String(e)));
         if (rawIdle && typeof rawIdle === 'object') {
           idleResult = rawIdle;
           if (Array.isArray(rawIdle.missingCounters) && rawIdle.missingCounters.length > 0) {
             unverifiedReasons.push(`idle counters missing on window.__audit: ${rawIdle.missingCounters.join(', ')} (returned as null, never 0)`);
           }
         } else {
-          unverifiedReasons.push('idle measurement evaluate failed or returned non-object');
+          unverifiedReasons.push(`idle measurement evaluate failed or returned non-object${idleErrors.length ? ': ' + idleErrors.join('; ') : ''}`);
         }
       } else {
         unverifiedReasons.push('idle measurement skipped by options.skipIdle');

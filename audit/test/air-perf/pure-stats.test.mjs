@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 
 import {
   percentile,
@@ -11,7 +12,8 @@ import {
 } from '../../tools/air-perf/pure-stats.mjs';
 import { isHardwareGpuRenderer, SOFTWARE_RENDERER_PATTERN } from '../../tools/air-perf/gpu-check.mjs';
 import { measureNodeCpuMs, pageCpuCalibrationExpression } from '../../tools/air-perf/cpu-calib.mjs';
-import { installPerfProbeInit, runPageCalibration, readTimingMarksInPage } from '../../tools/air-perf/page-probes.mjs';
+import * as pageProbes from '../../tools/air-perf/page-probes.mjs';
+import { isHardwareGpuRenderer as gcIsHw, readWebglRendererInPage } from '../../tools/air-perf/gpu-check.mjs';
 
 function greenInput(overrides = {}) {
   return {
@@ -241,11 +243,82 @@ test('measureNodeCpuMs and pageCpuCalibrationExpression produce positive finite 
 });
 
 test('page-probe exported functions are self-contained and contain no eval or node imports', () => {
-  for (const fn of [installPerfProbeInit, runPageCalibration, readTimingMarksInPage]) {
+  for (const fn of [pageProbes.installPerfProbeInit, pageProbes.runPageCalibration, pageProbes.readTimingMarksInPage]) {
     const src = fn.toString();
     assert.ok(src.length > 50);
     assert.ok(!src.includes('ev' + 'al('));
     assert.ok(!src.includes('new ' + 'Func' + 'tion('));
     assert.ok(!src.includes('node:'));
+  }
+});
+
+test('every browser-injected probe runs standalone inside an isolated node:vm sandbox (no external closure helpers)', async () => {
+  const timers = new Set();
+  const trackedSetTimeout = (cb, ms) => {
+    const id = setTimeout(() => { timers.delete(id); cb(); }, ms);
+    timers.add(id);
+    return id;
+  };
+  const clearTracked = (id) => { timers.delete(id); clearTimeout(id); };
+  try {
+    for (const [name, fn] of Object.entries(pageProbes)) {
+      if (typeof fn !== 'function') continue;
+      const sandbox = {
+        Math, Promise, JSON, Object, Array, Number, String, Boolean, Error, TypeError,
+        isFinite, isNaN, parseInt, parseFloat, setTimeout: trackedSetTimeout, clearTimeout: clearTracked, console,
+        performance: {
+          now: (() => { let t = 100; return () => { t += 16; return t; }; })(),
+          getEntriesByName: () => [],
+        },
+        document: {
+          readyState: 'complete',
+          querySelector: () => null,
+          createElement: () => ({ getContext: () => null }),
+        },
+        requestAnimationFrame: (cb) => trackedSetTimeout(() => cb(132), 1),
+      };
+      sandbox.window = {
+        addEventListener() {},
+        requestAnimationFrame: sandbox.requestAnimationFrame,
+        PerformanceObserver: undefined,
+      };
+      vm.createContext(sandbox);
+      vm.runInContext(`globalThis.__fn = ${fn.toString()};`, sandbox, { filename: `${name}.js` });
+      const fnInSandbox = sandbox.__fn;
+      assert.equal(typeof fnInSandbox, 'function', `${name} must compile to a function in vm`);
+      if (name === 'installPerfProbeInit') {
+        assert.doesNotThrow(() => fnInSandbox());
+        assert.equal(typeof sandbox.window.__airPerf.beginSamples, 'function');
+        sandbox.window.__airPerf.beginSamples();
+        assert.equal(sandbox.window.__airPerf.sampling, true);
+        sandbox.window.__airPerf.endSamples();
+        assert.equal(sandbox.window.__airPerf.sampling, false);
+      } else if (name === 'runPageCalibration') {
+        const ms = fnInSandbox(20000);
+        assert.ok(typeof ms === 'number' && Number.isFinite(ms) && ms > 0, `${name} returns positive ms`);
+      } else if (name === 'readIdleWindowInPage') {
+        sandbox.window.__audit = { layoutCount: 3, drawCalls: 5, frameCount: 10 };
+        sandbox.window.__airPerf = { longTasks: [], rafTimestamps: [100, 116, 132, 148], inputSeq: 0, inputs: [], lastInputAt: null };
+        const idle = await fnInSandbox(30);
+        assert.equal(idle.layoutCountDelta, 0);
+        assert.equal(idle.drawCallsDelta, 0);
+        assert.equal(idle.frameCountDelta, 0);
+        assert.equal(idle.cpuBusyMsIn2s, 0);
+      } else {
+        const arg = name === 'measureClickToPaintInPage' ? ['#none', 1] : (name === 'readClickToPaintSampleInPage' ? [0] : []);
+        sandbox.window.__airPerf = { longTasks: [], frames: [], events: [], rafTimestamps: [100, 116, 132], inputs: [], lastInputAt: 101, inputSeq: 1 };
+        const out = fnInSandbox.apply(undefined, arg);
+        if (out && typeof out.then === 'function') await out;
+      }
+    }
+    const glSandbox = { document: { createElement: () => ({ getContext: () => null }) } };
+    vm.createContext(glSandbox);
+    vm.runInContext(`globalThis.__fn = (${readWebglRendererInPage.toString()});`, glSandbox);
+    const res = glSandbox.__fn();
+    assert.equal(res.isHardwareGpu, false);
+    assert.equal(typeof gcIsHw, 'function');
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    timers.clear();
   }
 });

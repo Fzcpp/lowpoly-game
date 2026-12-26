@@ -1,6 +1,7 @@
 /**
  * Browser-injected probe functions. Every exported function here MUST be self-contained
  * (no outer closure / module-scope references) so Playwright can serialize it into the page.
+ * Verified by unit tests that execute each function inside an isolated node:vm context.
  */
 
 export function installPerfProbeInit() {
@@ -30,7 +31,6 @@ export function installPerfProbeInit() {
     inputSeq: 0,
     inputs: [],
     rafTimestamps: [],
-    navStartPerfNow: 0,
   };
   window.__airPerf = state;
 
@@ -136,16 +136,8 @@ export function runPageCalibration(iterations) {
     acc = Math.imul(acc, 0x27d4eb2d) | 0;
   }
   var end = performance.now();
-  if (!window.__airPerf) window.__airPerf = {};
-  window.__airPerf.calibChecksum = acc;
+  window.__airPerfCalibChecksum = acc;
   return end - start;
-}
-
-export function isPageReadyInPage(readyExpr) {
-  if (readyExpr) return false;
-  var audit = window.__audit;
-  if (audit && typeof audit === 'object') return audit.ready === true || audit.ready === undefined;
-  return document.readyState === 'complete' || document.readyState === 'interactive';
 }
 
 export function readTimingMarksInPage(markConfig) {
@@ -202,7 +194,12 @@ export function readTimingMarksInPage(markConfig) {
 
 export function readPerfProbeSnapshotInPage() {
   var p = window.__airPerf || {};
-  var frames = Array.isArray(p.frames) ? p.frames.filter(function (v) { return typeof v === 'number' && isFinite(v) && v >= 0; }) : [];
+  var rawFrames = Array.isArray(p.frames) ? p.frames : [];
+  var frames = [];
+  for (var f = 0; f < rawFrames.length; f += 1) {
+    var fv = rawFrames[f];
+    if (typeof fv === 'number' && isFinite(fv) && fv >= 0) frames.push(fv);
+  }
   var events = Array.isArray(p.events) ? p.events : [];
   var eventDurations = [];
   for (var i = 0; i < events.length; i += 1) {
@@ -293,7 +290,7 @@ export function readClickToPaintSampleInPage(prevSeq) {
   }
 
   return new Promise(function (resolve) {
-    var framesLeft = 4;
+    var framesLeft = 8;
     function step() {
       framesLeft -= 1;
       var list = (window.__airPerf && window.__airPerf.rafTimestamps) ? window.__airPerf.rafTimestamps : [];
@@ -315,6 +312,47 @@ export function readClickToPaintSampleInPage(prevSeq) {
 }
 
 export function measureClickToPaintInPage(selector, rounds) {
+  function readSample(prevSeq) {
+    var p = window.__airPerf || {};
+    var inputs = Array.isArray(p.inputs) ? p.inputs : [];
+    var chosen = null;
+    for (var i = 0; i < inputs.length; i += 1) {
+      if (inputs[i].seq > prevSeq) { chosen = inputs[i]; break; }
+    }
+    if (!chosen && p.lastInputAt !== null && p.lastInputAt !== undefined) {
+      chosen = { seq: p.inputSeq || (prevSeq + 1), inputAt: p.lastInputAt };
+    }
+    if (!chosen) return Promise.resolve({ measured: false, sampleMs: null });
+    var inputAt = chosen.inputAt;
+    function computeFrom(rafList) {
+      var firstAfter = null;
+      var secondAfter = null;
+      for (var j = 0; j < rafList.length; j += 1) {
+        var t = rafList[j];
+        if (t >= inputAt) {
+          if (firstAfter === null) firstAfter = t;
+          else if (t > firstAfter) { secondAfter = t; break; }
+        }
+      }
+      if (secondAfter === null) return null;
+      return secondAfter - inputAt;
+    }
+    return new Promise(function (resolve) {
+      var left = 8;
+      function step() {
+        left -= 1;
+        var list = (window.__airPerf && window.__airPerf.rafTimestamps) ? window.__airPerf.rafTimestamps : [];
+        var val = computeFrom(list);
+        if (val !== null && isFinite(val) && val >= 0) { resolve({ measured: true, sampleMs: val }); return; }
+        if (left <= 0) { resolve({ measured: false, sampleMs: null }); return; }
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(step);
+        else setTimeout(step, 16);
+      }
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(step);
+      else setTimeout(step, 16);
+    });
+  }
+
   var n = typeof rounds === 'number' && isFinite(rounds) && rounds > 0 ? Math.floor(rounds) : 5;
   var samples = [];
   var idx = 0;
@@ -325,7 +363,7 @@ export function measureClickToPaintInPage(selector, rounds) {
     if (!el) return Promise.resolve(samples);
     var before = (window.__airPerf && window.__airPerf.inputSeq) || 0;
     if (typeof el.click === 'function') el.click();
-    return readClickToPaintSampleInPage(before).then(function (s) {
+    return readSample(before).then(function (s) {
       if (s && s.measured && typeof s.sampleMs === 'number') samples.push(s.sampleMs);
       idx += 1;
       return next();
@@ -334,22 +372,22 @@ export function measureClickToPaintInPage(selector, rounds) {
   return next();
 }
 
-function readAuditCounter(audit, keys, lastFrameKeys) {
-  if (!audit || typeof audit !== 'object') return null;
-  for (var i = 0; i < keys.length; i += 1) {
-    var v = audit[keys[i]];
-    if (typeof v === 'number' && isFinite(v)) return v;
-  }
-  if (lastFrameKeys && audit.lastFrame && typeof audit.lastFrame === 'object') {
-    for (var j = 0; j < lastFrameKeys.length; j += 1) {
-      var lv = audit.lastFrame[lastFrameKeys[j]];
-      if (typeof lv === 'number' && isFinite(lv)) return lv;
-    }
-  }
-  return null;
-}
-
 export function readIdleWindowInPage(durationMs) {
+  function readAuditCounter(audit, keys, lastFrameKeys) {
+    if (!audit || typeof audit !== 'object') return null;
+    for (var i = 0; i < keys.length; i += 1) {
+      var v = audit[keys[i]];
+      if (typeof v === 'number' && isFinite(v)) return v;
+    }
+    if (lastFrameKeys && audit.lastFrame && typeof audit.lastFrame === 'object') {
+      for (var j = 0; j < lastFrameKeys.length; j += 1) {
+        var lv = audit.lastFrame[lastFrameKeys[j]];
+        if (typeof lv === 'number' && isFinite(lv)) return lv;
+      }
+    }
+    return null;
+  }
+
   var totalMs = typeof durationMs === 'number' && isFinite(durationMs) && durationMs > 0 ? durationMs : 2000;
   var oneSecMs = Math.min(1000, totalMs);
   var auditStart = window.__audit || null;

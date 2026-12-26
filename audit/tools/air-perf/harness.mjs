@@ -187,11 +187,49 @@ function countForeignChromeSafe(ownRootPid) {
     const rows = listSystemProcessesDefault().filter((p) => /chrome/i.test(String(p.name || '')));
     const total = countChromeProcesses(rows);
     if (total === 0) return 0;
-    const own = ownRootPid ? computeOwnChromeProcessClosure(rows, ownRootPid).count : 0;
+    if (!ownRootPid) return null;
+    const closure = computeOwnChromeProcessClosure(rows, ownRootPid);
+    const own = closure.count;
     const foreign = computeForeignChromeCount({ totalChrome: total, ownChrome: Math.min(own, total) });
-    return foreign === null ? total : foreign;
+    return foreign === null ? null : foreign;
   } catch {
     return null;
+  }
+}
+
+async function probeForeignChromeForBrowser(browser, context) {
+  if (!browser) return null;
+  let session = null;
+  let ownSession = false;
+  let ownContext = false;
+  let page = null;
+  let ctx = context || null;
+  try {
+    if (typeof browser.newBrowserCDPSession === 'function') {
+      session = await browser.newBrowserCDPSession();
+      ownSession = true;
+    } else {
+      if (!ctx) {
+        ctx = await browser.newContext({ viewport: { width: 200, height: 200 } });
+        ownContext = true;
+      }
+      page = await ctx.newPage();
+      session = await ctx.newCDPSession(page);
+      ownSession = true;
+    }
+    const info = await session.send('SystemInfo.getProcessInfo');
+    const procs = info && Array.isArray(info.processInfo) ? info.processInfo : [];
+    const browserProc = procs.find((p) => p && p.type === 'browser' && typeof p.id === 'number');
+    if (browserProc) return countForeignChromeSafe(browserProc.id);
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (ownSession && session) {
+      try { await session.detach(); } catch { /* ignore */ }
+    }
+    if (page && ownSession && ownContext) await page.close().catch(() => {});
+    if (ownContext && ctx) await ctx.close().catch(() => {});
   }
 }
 
@@ -321,7 +359,8 @@ export async function runPerfHarness(options = {}) {
   let competingSlotsAfter = null;
   let chromeBeforeLock = null;
   let chromeAfterClose = null;
-  let foreignChromeMax = 0;
+  let foreignChromeMax = null;
+  let foreignChromeObservedCount = 0;
   let lockHeldThroughout = false;
   let lockMissingDuringRunCount = 0;
   let lockRel = null;
@@ -438,8 +477,11 @@ export async function runPerfHarness(options = {}) {
             }
 
             checkLockHealth();
-            const foreignNow = countForeignChromeSafe(null);
-            if (typeof foreignNow === 'number') foreignChromeMax = Math.max(foreignChromeMax, foreignNow);
+            const foreignNow = await probeForeignChromeForBrowser(browser, ctx);
+            if (typeof foreignNow === 'number') {
+              foreignChromeObservedCount += 1;
+              foreignChromeMax = foreignChromeMax === null ? foreignNow : Math.max(foreignChromeMax, foreignNow);
+            }
 
             if (Array.isArray(res.pageErrors) && res.pageErrors.length > 0) {
               pageErrors.push(...res.pageErrors.map((e) => `[round ${r}] ${e}`));
@@ -631,8 +673,8 @@ export async function runPerfHarness(options = {}) {
       lockHeldThroughout: lockHeldThroughout && lockMissingDuringRunCount === 0,
       lockMissingDuringRunCount,
       lockReleased: releaseChecked && Boolean(lockRel && (lockRel.released === true || lockRel.lockExistsAfterRelease === false)),
-      lockExistsAfterRelease: handle ? !requireFsExists(paths.lockPath) : null,
-      markerExistsAfterRelease: handle ? !requireFsExists(paths.markerPath) : null,
+      lockExistsAfterRelease: handle ? requireFsExists(paths.lockPath) : null,
+      markerExistsAfterRelease: handle ? requireFsExists(paths.markerPath) : null,
       releasedPath: lockRel ? lockRel.releasedPath || null : null,
       releaseCode: lockRel ? lockRel.lockCode || null : null,
       markerReleaseCode: lockRel ? lockRel.markerCode || null : null,
@@ -642,7 +684,8 @@ export async function runPerfHarness(options = {}) {
       preSlotsBeforeLock: competingSlotsBefore,
       chromeBeforeLock,
       chromeAfterClose,
-      foreignChromeMaxObservedAfterRound: foreignChromeMax,
+      foreignChromeMax: foreignChromeMax,
+      foreignChromeObservedCount,
       drain: drainResult,
     },
     errors: {
