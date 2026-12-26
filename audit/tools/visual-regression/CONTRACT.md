@@ -37,6 +37,7 @@ window.__auditAdapter.renderedText = [
 | `text` | 该段文字的原文（不含浏览器拼出的空白） | 与原版 DOM 文本节点口径一致即可；视觉门内部会折叠空白再比较 |
 | `rect` | `[x, y, w, h]` | 视口 CSS 像素坐标（与 `getBoundingClientRect` 同一坐标系），DPR=1 口径（门以 deviceScaleFactor=1 采集，运行时按实际布局坐标上报即可，门不会再缩放） |
 | `source` | 谁画的 | `'webgl'` = 适配层自己在 WebGL 画布上画的文字；`'dom'` = 留给浏览器原生 DOM 画的文字。两者都必须上报——门要区分「WebGL 自画文本是否编造」与「DOM 留画文本是否完整」 |
+| `occluded` | 中心是否被无关不透明元素遮挡（可选） | `true` 表示该文字外接矩形虽与上方模态卡文字几何相交，但中心被覆盖层压住、屏幕像素并不重叠。门在 `countTextOverlaps` 中豁免 `occluded:true` 项参与的重叠对（任一项为 `true` 即跳过该对），**但 recall 仍照常要求其出现**（不许靠删掉文字躲重叠），recallMin=0.98 等阈值不放宽 |
 
 上报时机：每次快照完成（布局+绘制落定）后覆盖写整个数组，不增量追加。粒度：一段连续文本一个条目即可（按视觉行/逻辑块均可）；同一文字被两个通道各画一遍时允许重复条目，门的重叠检查对「同文且 rect 几乎全等」去重。
 
@@ -59,8 +60,11 @@ M492 接入第 2 节契约之前，门会自动回退，口径在报告 `limitat
 
 - `sourceTexts`：原版应覆盖文本（已按长度/中文口径筛出 required 子集供 recall 用，全量也留档）；
 - `renderedTexts`：Audit 侧实际采集到的最终呈现文本（ whatever 级别拿到的都原样留档，`snapshotLevel` 字段注明来源级别）；
-- `metrics`：`recall`、`missingTexts`、`fabricatedTexts`、`textOverlapCount`/`textOverlaps`、`paintDiffPixels`/`paintRatio`/`blobMax`/`comparableAreaRatio`、`degradedSnapshot`、`bootError`、`clickChanged` 与点击前后指纹；
-- `checks`：五项硬检查逐项 pass/fail 与 `unverified` 列表。
+- `metrics`：`recall`、`missingTexts`、`fabricatedTexts`、`textOverlapCount`/`textOverlaps`、`paintDiffPixels`/`paintRatio`/`blobMax`/`comparableAreaRatio`、`degradedSnapshot`、`bootError`、`flow` 与 `pageErrorsAfterClick`；
+- `checks`：五项硬检查逐项 pass/fail 与 `unverified` 列表；
+- `flow`：1280x800 case 上的逐款点击流程结果 `{ flowPass, stepsRun, reason, failed }`（390x844 为 `null`）；`summary` 增加 `flowsTotal`/`flowsPassed` 并要求 `flowsPassed === flowsTotal` 才满足 `summary.pass`（`--games` 子集时 `flowsTotal` 为子集长度）；
+- `summary.randomSeed` 口径：测试固定 `Math.random` 种子（20261226）以消除开局随机数差异——原版、Audit 与 flow 页面 context 均在 `goto` 前通过 `addInitScript` 注入同一个 mulberry32 PRNG（种子常量见 `main-screen-gate.mjs` 的 `RANDOM_SEED`）。
+- `--flow-only-original`：只对每款原版入口跑 `flow-cases.mjs` 的 `FLOW_CASES` 点击流程断言（跳过像素比对/截图），报告顶层写 `flowOnlyOriginal` 数组与 `summary.flowsTotal`/`flowsPassed`/`pass`，`flowsPassed === flowsTotal` 时退出码 0 否则 1（用于先在原版证明 flow 断言本身 9/9 成立）。
 
 阈值集中在 `main-screen-gate.mjs` 顶部的 `DEFAULT_GATE_THRESHOLDS`（初版：recall ≥ 0.98、paintRatio ≤ 0.08、blobMax ≤ 2500、重叠 = 0、编造文本 = 0），只准收紧，`--strict` 不放宽，收紧方向由单测钉住。
 

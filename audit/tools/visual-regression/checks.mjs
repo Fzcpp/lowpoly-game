@@ -14,6 +14,7 @@
  *     后长度>=2 且非纯数字、并且在原版可见文本与原版全文 innerText 中都不出现
  *     的字符串——直接拦截（label/value/cost 这类英文占位符不放过）；
  *  3. textOverlaps：不同文本框两两相交，交叠比 > 0.25 且中心距 > 较小框高*0.35；
+ *     任一矩形项带 occluded:true（中心被无关不透明覆盖层遮挡，像素不在屏重叠）跳过该对；
  *  4. 掩码像素差：canvas 区域与浮标区置为跳过，其余逐像素 abs RGB 差 > 16 计 diff，
  *     paintRatio = diff / 非掩码总数，再算最大 4 邻域连通块 blobMax。
  *
@@ -266,6 +267,7 @@ export function countTextOverlaps(renderedTexts, options = {}) {
     const a = items[i];
     for (let j = i + 1; j < items.length; j += 1) {
       const b = items[j];
+      if (a.item.occluded === true || b.item.occluded === true) continue;
       const inter = rectIntersection(a.rect, b.rect);
       if (inter <= 0) continue;
       const areaA = a.rect.w * a.rect.h;
