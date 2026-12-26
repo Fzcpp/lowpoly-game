@@ -1116,6 +1116,8 @@ const AUTO_TRACK = Object.freeze({
 });
 // 单轴（列或行）显式 + 隐式轨道总数硬上限：限制异常线号/跨度触发巨额数组分配或 OOM。
 const GRID_MAX_TRACKS = 1000;
+// 轨道解析嵌套深度上限：超深嵌套 repeat() 或嵌套数组直接截断，避免栈溢出与逐层子串扫描的 O(depth²) 放大。
+const GRID_MAX_TRACK_PARSE_DEPTH = 32;
 
 function isGridDisplay(d) {
   return d === DISPLAY.GRID || d === DISPLAY.INLINE_GRID;
@@ -1198,7 +1200,8 @@ function parseSingleTrackSpec(raw, isMin) {
   return { type: 'auto' };
 }
 
-function parseTrackToken(token) {
+function parseTrackToken(token, depth = 0) {
+  if (depth > GRID_MAX_TRACK_PARSE_DEPTH) return [AUTO_TRACK];
   const text = String(token == null ? '' : token).trim();
   const lower = text.toLowerCase();
   if (!text) return [];
@@ -1217,7 +1220,7 @@ function parseTrackToken(token) {
       if (!Number.isFinite(count) || count <= 0) return [];
       count = Math.min(count, GRID_MAX_TRACKS);
     }
-    const inner = parseTrackList(parts.slice(1).join(',').trim());
+    const inner = parseTrackList(parts.slice(1).join(',').trim(), depth + 1);
     if (!inner.length) return [];
     const reps = Math.min(count, Math.max(1, Math.floor(GRID_MAX_TRACKS / inner.length)));
     const out = [];
@@ -1251,13 +1254,14 @@ function parseTrackToken(token) {
   return [{ min: spec, max: spec }];
 }
 
-function parseTrackList(value) {
+function parseTrackList(value, depth = 0) {
+  if (depth > GRID_MAX_TRACK_PARSE_DEPTH) return [];
   const out = [];
   if (value == null) return out;
   if (Array.isArray(value)) {
     const len = Math.min(value.length, GRID_MAX_TRACKS);
     for (let i = 0; i < len && out.length < GRID_MAX_TRACKS; i++) {
-      const part = parseTrackList(value[i]);
+      const part = parseTrackList(value[i], depth + 1);
       for (let j = 0; j < part.length && out.length < GRID_MAX_TRACKS; j++) out.push(part[j]);
     }
     return out;
@@ -1270,7 +1274,7 @@ function parseTrackList(value) {
   if (!text || text.toLowerCase() === 'none') return out;
   const tokens = splitTopLevelTokens(text);
   for (let i = 0; i < tokens.length && out.length < GRID_MAX_TRACKS; i++) {
-    const parsed = parseTrackToken(tokens[i]);
+    const parsed = parseTrackToken(tokens[i], depth);
     for (let j = 0; j < parsed.length && out.length < GRID_MAX_TRACKS; j++) out.push(parsed[j]);
   }
   return out;

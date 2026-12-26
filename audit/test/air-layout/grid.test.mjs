@@ -1411,3 +1411,97 @@ test('grid: memoization caches reset between layout passes', () => {
   assert.deepEqual(box(r2, a), [0, 0, 75, 10]);
   assert.deepEqual(box(r2, b), [75, 0, 225, 10]);
 });
+
+// ---------------------------------------------------------------------------
+// M540 review r2 regression: track parsing depth cap (P2-new-1)
+// ---------------------------------------------------------------------------
+
+function assertFiniteBox(res, node) {
+  const b = res.nodes.get(node);
+  assert.ok(b, 'expected a layout box for the node');
+  assert.ok([b.x, b.y, b.w, b.h].every(Number.isFinite), `non-finite box ${JSON.stringify({ x: b.x, y: b.y, w: b.w, h: b.h })}`);
+  assert.ok(b.x >= 0 && b.y >= 0 && b.w >= 0 && b.h >= 0, `negative box ${JSON.stringify({ x: b.x, y: b.y, w: b.w, h: b.h })}`);
+}
+
+test('grid: deeply nested repeat() template string completes without throwing', () => {
+  const depth = 2000;
+  const deep = 'repeat(2, '.repeat(depth) + '1px' + ')'.repeat(depth);
+  const a = el({ height: 10 });
+  const b = el({ height: 10 });
+  const root = el({ display: 'grid', width: 200 }, [a, b]);
+  let res;
+  assert.doesNotThrow(() => {
+    res = gridLayout(root, [[root, { gridTemplateColumns: deep }]]);
+  });
+  for (const node of [a, b, root]) assertFiniteBox(res, node);
+});
+
+test('grid: very deeply nested repeat() template string completes without throwing', () => {
+  const depth = 5000;
+  const deep = 'repeat(2, '.repeat(depth) + '1px' + ')'.repeat(depth);
+  const a = el({ height: 10 });
+  const root = el({ display: 'grid', width: 200 }, [a]);
+  let res;
+  assert.doesNotThrow(() => {
+    res = gridLayout(root, [[root, { gridTemplateColumns: deep }]]);
+  });
+  assertFiniteBox(res, a);
+  assertFiniteBox(res, root);
+});
+
+test('grid: deep nested track array completes without throwing', () => {
+  let deep = '1px';
+  for (let i = 0; i < 20000; i++) deep = [deep];
+  const a = el({ height: 10 });
+  const b = el({ height: 10 });
+  const root = el({ display: 'grid', width: 200 }, [a, b]);
+  let res;
+  assert.doesNotThrow(() => {
+    res = gridLayout(root, [[root, { gridTemplateColumns: deep }]]);
+  });
+  for (const node of [a, b, root]) assertFiniteBox(res, node);
+});
+
+test('grid: deep nested rows template completes without throwing', () => {
+  const depth = 2000;
+  const deep = 'repeat(2, '.repeat(depth) + '1px' + ')'.repeat(depth);
+  const a = el({ height: 10 });
+  const root = el({ display: 'grid', width: 200 }, [a]);
+  let res;
+  assert.doesNotThrow(() => {
+    res = gridLayout(root, [[root, { gridTemplateRows: deep }]]);
+  });
+  assertFiniteBox(res, a);
+  assertFiniteBox(res, root);
+});
+
+test('grid: shallow nested repeat template still parses exactly', () => {
+  const a = el({ height: 10 });
+  const b = el({ height: 10 });
+  const c = el({ height: 10 });
+  const root = el({ display: 'grid', width: 300 }, [a, b, c]);
+  const res = gridLayout(root, [[root, { gridTemplateColumns: 'repeat(3, 1fr)' }]]);
+  assert.deepEqual(box(res, a), [0, 0, 100, 10]);
+  assert.deepEqual(box(res, b), [100, 0, 100, 10]);
+  assert.deepEqual(box(res, c), [200, 0, 100, 10]);
+});
+
+test('grid: moderately nested repeat template still parses exactly', () => {
+  const depth = 20;
+  const deep = 'repeat(2, '.repeat(depth) + '1px' + ')'.repeat(depth);
+  const a = el({ height: 10 });
+  const b = el({ height: 10 });
+  const root = el({ display: 'grid', width: 200 }, [a, b]);
+  const res = gridLayout(root, [[root, { gridTemplateColumns: deep, justifyContent: 'start' }]]);
+  assertFiniteBox(res, a);
+  assertFiniteBox(res, b);
+});
+
+test('grid: shallow nested track array still parses exactly', () => {
+  const a = el({ height: 10 });
+  const b = el({ height: 10 });
+  const root = el({ display: 'grid', width: 300 }, [a, b]);
+  const res = gridLayout(root, [[root, { gridTemplateColumns: [['100px'], '200px'] }]]);
+  assert.deepEqual(box(res, a), [0, 0, 100, 10]);
+  assert.deepEqual(box(res, b), [100, 0, 200, 10]);
+});
