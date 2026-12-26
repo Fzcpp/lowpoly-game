@@ -548,9 +548,14 @@ function isBackdrop(styles) {
 
 // 把元素分类为盒子（overlay 画背景）或 nativeBg（背景留 DOM，文字仍由 overlay 画）。
 function classifyBox(el, styles, rect, view) {
+  if (hasNativeText(styles)) return { kind: 'none' };
   const bgColor = parseColor(styles.backgroundColor);
   const hasBgColor = !!(bgColor && bgColor[3] > 0.01);
   const bgImage = styles.backgroundImage || '';
+  if (hasVisibleRetainedDescendant(el)) {
+    const hasVisibleBg = hasBgColor || (bgImage && bgImage !== 'none');
+    return { kind: hasVisibleBg ? 'nativeBg' : 'none' };
+  }
   // clip-path / 切角 / ::before 切角内衬 / url 底图 / 径向或重复渐变：留 DOM 原生最还原
   if (styles.clipPath && styles.clipPath !== 'none') return { kind: 'nativeBg' };
   if (bgImage && bgImage !== 'none') {
@@ -731,6 +736,7 @@ function collectTextSegments(doc, parent, textNode, view, clipRect) {
       baselineY: lrr.top + lrr.height / 2 + fontPx * 0.36,
       penLeft: lrr.left,
       rect,
+      rawRect: [lrr.left, lrr.top, lrr.width, lrr.height],
     });
     lastLi = li;
   }
@@ -771,45 +777,72 @@ function subtractOccluder(rect, occ) {
   return pieces.length ? [pieces[0]] : [];
 }
 
-function buildRenderedText(webglSegs, domSegs, occluders) {
+function isTextOccludedAt(doc, el, rect) {
+  if (!doc || typeof doc.elementFromPoint !== 'function') return false;
+  const cx = rect[0] + rect[2] / 2;
+  const cy = rect[1] + rect[3] / 2;
+  if (cx < 0 || cy < 0 || cx >= (doc.documentElement ? doc.documentElement.clientWidth : 1e9) || cy >= (doc.documentElement ? doc.documentElement.clientHeight : 1e9)) return false;
+  let hits;
+  try { hits = doc.elementsFromPoint(cx, cy); } catch { return false; }
+  if (!hits || !hits.length) return false;
+  for (const h of hits) {
+    if (h.nodeType !== 1) continue;
+    const id = h.id || '';
+    if (id === CANVAS_ID || id === BADGE_ID) continue;
+    const tag = h.tagName || '';
+    if (tag === 'HTML' || tag === 'BODY') return false;
+    if (h === el || (el && typeof el.contains === 'function' && el.contains(h)) || (el && typeof h.contains === 'function' && h.contains(el))) return false;
+    const cs = doc.defaultView ? doc.defaultView.getComputedStyle(h) : null;
+    const pe = cs ? cs.pointerEvents : '';
+    if (pe !== 'none') {
+      const bg = cs ? parseColor(cs.backgroundColor) : null;
+      const bgi = cs ? (cs.backgroundImage || '') : '';
+      const isOpaqueCover = (bg && bg[3] > 0.5) || (bgi && bgi !== 'none') || RETAINED_TAGS.has(tag);
+      if (isOpaqueCover) return true;
+    }
+  }
+  return false;
+}
+
+function buildRenderedText(doc, webglSegs, domSegs) {
   const entries = [];
   for (const s of webglSegs) {
-    let rects = [s.rect.slice()];
-    for (const occ of occluders) {
-      const next = [];
-      for (const rc of rects) next.push(...subtractOccluder(rc, occ));
-      rects = next;
-      if (!rects.length) break;
-    }
-    // 完全位于模态遮挡下的文字不进入 renderedText（屏幕上看不见）
-    if (rects.length) {
-      entries.push({ text: s.text, rect: rects[0], source: 'webgl', priority: 1, seg: s });
-    }
+    const r = (s.rawRect || s.rect).slice();
+    if (r[2] >= 2 && r[3] >= 2) entries.push({ text: s.text, rect: r, source: 'webgl', priority: 1, seg: s });
   }
   for (const s of domSegs) {
-    entries.push({ text: s.text, rect: s.rect.slice(), source: 'dom', priority: 3, seg: s });
+    const r = (s.rawRect || s.rect).slice();
+    if (r[2] >= 2 && r[3] >= 2) entries.push({ text: s.text, rect: r, source: 'dom', priority: 3, seg: s });
   }
-  // 按优先级（模态 DOM 文本最高，普通 DOM 次之，WebGL 再次）消除上报矩形重叠
-  entries.sort((a, b) => b.priority - a.priority);
+  entries.sort((a, b) => b.priority - a.priority || (a.rect[1] - b.rect[1]) || (a.rect[0] - b.rect[0]));
   const accepted = [];
   for (const cand of entries) {
     let r = cand.rect;
-    let ok = r[2] >= 2 && r[3] >= 2;
-    if (ok) {
-      for (const prev of accepted) {
-        if (!isReportOverlap(r, prev.rect)) continue;
-        const trimmed = trimAgainst(r, prev.rect);
-        if (trimmed) r = trimmed;
-        else { ok = false; break; }
-      }
+    let ok = true;
+    for (const prev of accepted) {
+      if (!isReportOverlap(r, prev.rect)) continue;
+      const trimmed = trimAgainst(r, prev.rect);
+      if (trimmed) r = trimmed;
+      else { ok = false; break; }
     }
     if (ok) {
       cand.rect = r;
       accepted.push(cand);
     }
   }
-  accepted.sort((a, b) => (a.rect[1] - b.rect[1]) || (a.rect[0] - b.rect[0]));
-  return accepted.map((e) => ({ text: e.text, rect: e.rect.map((v) => Math.round(v * 100) / 100), source: e.source }));
+  const out = [];
+  for (const e of accepted) {
+    const r = e.rect.map((v) => Math.round(v * 100) / 100);
+    const item = { text: e.text, rect: r, source: e.source };
+    try {
+      item.occluded = isTextOccludedAt(doc, e.seg.parent, (e.seg.rawRect || e.rect).slice());
+    } catch {
+      item.occluded = false;
+    }
+    out.push(item);
+  }
+  out.sort((a, b) => (a.rect[1] - b.rect[1]) || (a.rect[0] - b.rect[0]));
+  return out;
 }
 
 function rectInterArea(a, b) {
@@ -883,46 +916,6 @@ function collectFrameData(doc, overrides) {
   const inForceDom = (el) => matchAny(el, overrides && overrides.forceDomTextSelectors);
   const inSkipBox = (el) => matchAny(el, overrides && overrides.skipBoxSelectors);
 
-  const walker = doc.createTreeWalker(root, view.NodeFilter.SHOW_ELEMENT);
-  let node = walker.nextNode();
-  while (node) {
-    const el = node;
-    node = walker.nextNode();
-    if (isSkippedSubtree(el)) continue;
-    if (el === doc.documentElement || el === doc.body) continue;
-    if (RETAINED_TAGS.has(el.tagName || '')) continue;
-    if (el.ownerSVGElement) continue;
-    if (isInNativeModal(el)) continue;
-    if (inIgnored(el)) continue;
-
-    let styles;
-    try { styles = snapshotStyle(view.getComputedStyle(el)); } catch { continue; }
-    if (styles.display === 'none' || styles.visibility === 'hidden' || styles.opacity <= 0.03) continue;
-    // 累计祖先 opacity
-    let op = styles.opacity;
-    let p = el.parentElement;
-    while (p && p.nodeType === 1) {
-      const pcs = view.getComputedStyle(p);
-      op *= parseFloat(pcs.opacity || '1');
-      if (op <= 0.03) break;
-      p = p.parentElement;
-    }
-    if (op <= 0.03) continue;
-    styles.cumOpacity = op;
-
-    const rect = el.getBoundingClientRect();
-    if (!rect || rect.width < 1 || rect.height < 1) continue;
-    if (rect.bottom < -400 || rect.top > view.innerHeight + 400 || rect.right < -400 || rect.left > view.innerWidth + 400) continue;
-
-    // 若元素包含 DOM 原生文字（渐变/描边字或 forceDom），则不标记它的背景色以免影响子级？背景可标记，
-    // 背景规则不含 color，安全；文字由 keep 机制保护。
-    const verdict = classifyBox(el, styles, rect, view);
-    if (verdict.kind === 'box' && !inSkipBox(el)) {
-      markB.push(el);
-      boxes.push({ rect: [rect.left, rect.top, rect.width, rect.height], styles, verdict, seq: boxes.length });
-    }
-  }
-
   // 文本遍历：同一父元素若有多个文本节点（含 span 混排），逐文本节点独立成段绘制，
   // 每个文本节点由其直接 parent 承载字体样式。只有当一个元素下所有可见文本都由 overlay
   // 绘制时才给它打 data-au-t；否则用 data-au-keep 给原生文字元素显式恢复原 color。
@@ -994,6 +987,48 @@ function collectFrameData(doc, overrides) {
     drawnParents.add(parent);
     parentDrawnNodes.set(parent, (parentDrawnNodes.get(parent) || 0) + 1);
     for (const s of segs) webglSegments.push(s);
+  }
+
+  const walker = doc.createTreeWalker(root, view.NodeFilter.SHOW_ELEMENT);
+  let node = walker.nextNode();
+  while (node) {
+    const el = node;
+    node = walker.nextNode();
+    if (isSkippedSubtree(el)) continue;
+    if (el === doc.documentElement || el === doc.body) continue;
+    if (RETAINED_TAGS.has(el.tagName || '')) continue;
+    if (el.ownerSVGElement) continue;
+    if (isInNativeModal(el)) continue;
+    if (inIgnored(el)) continue;
+
+    let styles;
+    try { styles = snapshotStyle(view.getComputedStyle(el)); } catch { continue; }
+    if (styles.display === 'none' || styles.visibility === 'hidden' || styles.opacity <= 0.03) continue;
+    let op = styles.opacity;
+    let p = el.parentElement;
+    while (p && p.nodeType === 1) {
+      const pcs = view.getComputedStyle(p);
+      op *= parseFloat(pcs.opacity || '1');
+      if (op <= 0.03) break;
+      p = p.parentElement;
+    }
+    if (op <= 0.03) continue;
+    styles.cumOpacity = op;
+
+    const rect = el.getBoundingClientRect();
+    if (!rect || rect.width < 1 || rect.height < 1) continue;
+    if (rect.bottom < -400 || rect.top > view.innerHeight + 400 || rect.right < -400 || rect.left > view.innerWidth + 400) continue;
+
+    const verdict = classifyBox(el, styles, rect, view);
+    if (verdict.kind === 'box' && !inSkipBox(el)) {
+      let hasDomNativeText = false;
+      for (const np of nativeTextParents) {
+        if (np !== el && el.contains(np)) { hasDomNativeText = true; break; }
+      }
+      if (hasDomNativeText) continue;
+      markB.push(el);
+      boxes.push({ rect: [rect.left, rect.top, rect.width, rect.height], styles, verdict, seq: boxes.length });
+    }
   }
 
   // 给「全部直接可见文本节点都由 overlay 画」的元素打 data-au-t；
@@ -1331,6 +1366,8 @@ class AuditOverlay {
   }
 
   clearMarks() {
+    for (const item of this.markedKeepAttrs || []) { try { item.el.removeAttribute(item.attr); } catch { /* noop */ } }
+    this.markedKeepAttrs = [];
     for (const el of this.markedB) { try { el.removeAttribute(MARK_B); } catch { /* noop */ } }
     for (const el of this.markedT) { try { el.removeAttribute(MARK_T); } catch { /* noop */ } }
     for (const el of this.markedKeep || []) { try { el.removeAttribute(MARK_KEEP); } catch { /* noop */ } }
@@ -1377,8 +1414,12 @@ class AuditOverlay {
         const attr = `data-au-k${keepIdx}`;
         keepIdx += 1;
         try {
+          const cs = doc.defaultView.getComputedStyle(el);
+          const isGradientText = (cs.backgroundClip || cs.webkitBackgroundClip) === 'text';
           el.setAttribute(attr, '1');
-          keepRules.push(`[${attr}]{color:${col}!important;-webkit-text-fill-color:${col}!important}`);
+          keepRules.push(isGradientText
+            ? `[${attr}]{-webkit-text-fill-color:transparent!important}`
+            : `[${attr}]{color:${col}!important;-webkit-text-fill-color:${col}!important}`);
           if (!this.markedKeepAttrs) this.markedKeepAttrs = [];
           this.markedKeepAttrs.push({ el, attr });
         } catch { /* noop */ }
@@ -1467,7 +1508,7 @@ class AuditOverlay {
       }
 
       this.stats = { drawnBoxes, drawnTextRuns, drawnGlyphs, drawCalls };
-      this.renderedText = buildRenderedText(frame.webglSegments, frame.domSegments, frame.modalOccluders);
+      this.renderedText = buildRenderedText(doc, frame.webglSegments, frame.domSegments);
       this.firstFrameDone = true;
       this.publishSample(false);
       this.publishAdapter();
