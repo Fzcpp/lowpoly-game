@@ -1363,6 +1363,17 @@ class AuditOverlay {
     badge.appendChild(hall);
     (doc.body || doc.documentElement).appendChild(badge);
     this.badge = badge;
+    try {
+      const view = this.view;
+      if (view.fetch) {
+        view.fetch('./scene.json').then((r) => (r && r.ok ? r.json() : null)).then((s) => {
+          if (s && typeof s.entry === 'string' && s.entry.trim() && !this.badgeRemoved) {
+            back.href = computeOriginalHref(view, s.entry.trim());
+            back.title = '切回原版：' + back.href;
+          }
+        }).catch(() => {});
+      }
+    } catch { /* 忽略元数据读取失败 */ }
   }
 
   clearMarks() {
@@ -1603,14 +1614,19 @@ class AuditOverlay {
   }
 }
 
-function computeOriginalHref(view) {
+function resolveGameId(view) {
   try {
-    const entry = String(view.__auditEntry || 'index.html').replace(/^\/+/, '');
-    let id = String(view.__auditGameId || '');
-    if (!id) {
-      const m = String((view.location && view.location.pathname) || '').match(/\/audit\/([^/]+)\//);
-      if (m) id = m[1];
-    }
+    if (view.__auditGameId) return String(view.__auditGameId);
+    const m = String((view.location && view.location.pathname) || '').match(/\/audit\/([^/]+)\//);
+    if (m) return m[1];
+  } catch { /* fallback */ }
+  return '';
+}
+
+function computeOriginalHref(view, entryOverride) {
+  try {
+    const entry = String(entryOverride || view.__auditEntry || 'index.html').replace(/^\/+/, '');
+    const id = resolveGameId(view);
     if (id) return '../../games/' + id + '/' + entry;
   } catch { /* fallback */ }
   return '../../games/';

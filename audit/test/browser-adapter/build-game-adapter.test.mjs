@@ -99,8 +99,9 @@ test('构建两款假游戏：自包含复制、注入、scene 元数据与确�
 
     const indexText = readText(path.join(gameOut, 'index.html'));
     assert.equal(indexText.includes('<script type="module" src="./__audit/overlay.mjs"></script>'), true, `${id} index.html 应注入 overlay`);
-    assert.equal(indexText.includes('window.__auditGameId'), true, `${id} 应写入 __auditGameId`);
-    assert.equal(indexText.includes(`window.__auditEntry="${entry}"`), true, `${id} 应写入 __auditEntry=${entry}`);
+    const origIndexHtml = readText(path.join(gamesRoot, id, 'site', entry));
+    const expectedIndex = injectOverlayScript(origIndexHtml);
+    assert.equal(indexText, expectedIndex, `${id} index.html 除约定标签外应与原 entry 一字不差`);
     assert.equal(/<base[\s>]/i.test(indexText), false, `${id} 不得写 base 标签`);
 
     const sceneText = readText(path.join(gameOut, 'scene.json'));
@@ -176,7 +177,7 @@ test('注入函数：插在 </body> 前，无 </body> 时追加末尾', () => {
   assert.equal(withBody.includes('<p>hi</p>'), true, '原 HTML 应保留');
   const noBody = injectOverlayScript('<html><p>hi</p>', { gameId: 'g1', entry: 'index.html' });
   assert.ok(noBody.endsWith('</script>\n'), '无 </body> 时应在末尾追加');
-  assert.equal(noBody.includes('window.__auditEntry="index.html"'), true);
+  assert.equal(noBody, '<html><p>hi</p>\n<script type="module" src="./__audit/overlay.mjs"></script>\n');
 });
 
 test('缺少原站目录时构建失败（非零退出面）', (t) => {

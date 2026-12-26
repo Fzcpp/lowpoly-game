@@ -115,11 +115,8 @@ export function loadGameOverrides(gameId) {
 
 // 在原 HTML 的 </body> 前插入约定脚本；原 HTML 其余部分一字不动。
 // 无 </body> 时在末尾追加。
-export function injectOverlayScript(htmlText, { gameId, entry, overrides }) {
-  const overridesJson = JSON.stringify(overrides || {}).replace(/</g, '\\u003c');
-  const prefix =
-    `<script>window.__auditGameId=${JSON.stringify(gameId)};window.__auditEntry=${JSON.stringify(entry)};window.__AUDIT_UI_OVERRIDES__=${overridesJson};</script>\n`;
-  const tag = `${prefix}${INJECT_TAG}`;
+export function injectOverlayScript(htmlText) {
+  const tag = INJECT_TAG;
   const idx = htmlText.toLowerCase().lastIndexOf('</body>');
   if (idx === -1) return `${htmlText}\n${tag}\n`;
   return `${htmlText.slice(0, idx)}${tag}\n${htmlText.slice(idx)}`;
@@ -155,7 +152,6 @@ export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entry
   if (!entryAbs || !fs.existsSync(entryAbs) || !fs.statSync(entryAbs).isFile()) {
     fail(`游戏 ${gameId} 的入口文件不存在：${toPosix(path.relative(gameDir, entryAbs || path.join(siteDir, entry)))}（期望 ${toPosix(path.join(siteDir, entry))}）`);
   }
-  const overrides = loadGameOverrides(gameId);
   const runtimeAbs = path.join(TOOL_DIR, ...RUNTIME_REL.split(path.sep));
   if (!fs.existsSync(runtimeAbs)) {
     fail(`覆盖层运行时缺失：${toPosix(runtimeAbs)}`);
@@ -184,10 +180,10 @@ export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entry
   const indexOut = path.join(gameOut, 'index.html');
   if (entryBase === 'index.html' && entry.split('/').length === 1) {
     const text = fs.readFileSync(indexOut, 'utf8');
-    fs.writeFileSync(indexOut, injectOverlayScript(text, { gameId, entry, overrides }), 'utf8');
+    fs.writeFileSync(indexOut, injectOverlayScript(text), 'utf8');
   } else {
     const sourceText = fs.readFileSync(entryAbs, 'utf8');
-    fs.writeFileSync(indexOut, injectOverlayScript(sourceText, { gameId, entry, overrides }), 'utf8');
+    fs.writeFileSync(indexOut, injectOverlayScript(sourceText), 'utf8');
   }
   if (!copied.includes('index.html')) copied.push('index.html');
   copied.sort(codeUnitCompare);
@@ -207,7 +203,6 @@ export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entry
   const overlayOut = path.join(gameOut, '__audit', 'overlay.mjs');
   fs.mkdirSync(path.dirname(overlayOut), { recursive: true });
   fs.copyFileSync(runtimeAbs, overlayOut);
-  fs.writeFileSync(path.join(gameOut, '__audit', 'overrides.json'), `${JSON.stringify(overrides, null, 2)}\n`, 'utf8');
 
   return {
     game: gameId,
