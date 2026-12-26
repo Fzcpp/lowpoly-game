@@ -10,6 +10,7 @@ export const GL = Object.freeze({
   LINEAR: 0x2601,
   CLAMP_TO_EDGE: 0x812f,
   REPEAT: 0x2900,
+  ACTIVE_TEXTURE: 0x84e0,
   UNPACK_ALIGNMENT: 0x0cf5,
   UNPACK_FLIP_Y_WEBGL: 0x9240,
   UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
@@ -46,13 +47,25 @@ export function createMockGL() {
     [GL.UNPACK_ALIGNMENT, 4],
     [GL.UNPACK_SKIP_PIXELS, 0],
     [GL.UNPACK_SKIP_ROWS, 0],
+    [GL.UNPACK_FLIP_Y_WEBGL, false],
+    [GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false],
   ]);
   let activeUnit = 0;
   let nextHandleId = 1;
   let nonzeroSkipEverSet = false;
 
   function record(method, args) {
-    calls.push({ method, args: Array.from(args) });
+    calls.push({ method, args: Array.from(args), activeUnit });
+  }
+
+  function snapshotUnpackState() {
+    return {
+      alignment: pixelStore.get(GL.UNPACK_ALIGNMENT),
+      skipPixels: pixelStore.get(GL.UNPACK_SKIP_PIXELS),
+      skipRows: pixelStore.get(GL.UNPACK_SKIP_ROWS),
+      flipY: pixelStore.get(GL.UNPACK_FLIP_Y_WEBGL),
+      premultiplyAlpha: pixelStore.get(GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL),
+    };
   }
 
   function currentBound() {
@@ -95,6 +108,11 @@ export function createMockGL() {
       record('deleteTexture', arguments);
       if (handle) handle.deleted = true;
     },
+    getParameter(pname) {
+      record('getParameter', arguments);
+      if (pname === GL.ACTIVE_TEXTURE) return GL.TEXTURE0 + activeUnit;
+      return null;
+    },
     activeTexture(unit) {
       record('activeTexture', arguments);
       activeUnit = unit - GL.TEXTURE0;
@@ -126,11 +144,14 @@ export function createMockGL() {
       record('texSubImage2D', [target, level, ...rest]);
       const bound = currentBound();
       if (!bound || !bound.storage) throw new Error('mock gl: texSubImage2D before texStorage2D');
+      const unpack = snapshotUnpackState();
       if (rest.length === 5) {
         const [x, y, format, type, source] = rest;
         const width = source.width;
         const height = source.height;
-        bound.subUploads.push({ mode: 'source', x, y, width, height, format, type, source });
+        bound.subUploads.push({
+          mode: 'source', x, y, width, height, format, type, source, unpack, activeUnit,
+        });
         bound.uploadedBytes = (bound.uploadedBytes || 0)
           + width * height * formatInfo(format).channels * formatInfo(format).bytesPerElement;
         return;
@@ -138,7 +159,25 @@ export function createMockGL() {
       if (rest.length !== 7) {
         throw new Error(`mock gl: unexpected texSubImage2D arg count ${rest.length}`);
       }
-      const [x, y, width, height, format, type, pixels] = rest;
+      const [x, y, width, height, format, type, last] = rest;
+      if (!ArrayBuffer.isView(last)) {
+        bound.subUploads.push({
+          mode: 'source', x, y, width, height, format, type, source: last, unpack, activeUnit,
+        });
+        bound.uploadedBytes = (bound.uploadedBytes || 0)
+          + width * height * formatInfo(format).channels * formatInfo(format).bytesPerElement;
+        return;
+      }
+      const pixels = last;
+      if (type === GL.FLOAT) {
+        if (!(pixels instanceof Float32Array)) {
+          throw new Error('mock gl: INVALID_OPERATION texSubImage2D type FLOAT requires Float32Array');
+        }
+      } else if (type === GL.UNSIGNED_BYTE) {
+        if (!(pixels instanceof Uint8Array) && !(pixels instanceof Uint8ClampedArray)) {
+          throw new Error('mock gl: INVALID_OPERATION texSubImage2D type UNSIGNED_BYTE requires Uint8Array or Uint8ClampedArray');
+        }
+      }
       const f = formatInfo(format);
       const bytesPerPixel = f.channels * f.bytesPerElement;
       const rawBytes = new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength);
@@ -166,7 +205,9 @@ export function createMockGL() {
         }
       }
 
-      bound.subUploads.push({ mode: 'pixels', x, y, width, height, format, type, pixels });
+      bound.subUploads.push({
+        mode: 'pixels', x, y, width, height, format, type, pixels, unpack, activeUnit,
+      });
       bound.uploadedBytes = (bound.uploadedBytes || 0) + width * height * texBpp;
     },
   };

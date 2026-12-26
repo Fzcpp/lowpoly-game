@@ -177,19 +177,31 @@ test('updateSubTexture uploads exact region bytes to (x, y) and accumulates stat
   assert.equal(tm.getStats().uploads, 2);
 });
 
-test('partial update never sets UNPACK_SKIP_PIXELS or UNPACK_SKIP_ROWS (wx real-device safety)', () => {
+test('partial update pins UNPACK_SKIP_PIXELS/ROWS, FLIP_Y, PREMULTIPLY_ALPHA and ALIGNMENT before texSubImage2D (wx real-device safety)', () => {
   const gl = createMockGL();
   const tm = createTextureManager({ gl });
   const texId = tm.createTexture({ width: 32, height: 32, data: new Uint8Array(32 * 32 * 4).fill(1) });
   tm.resetFrameCounters();
+  gl.resetCalls();
 
   tm.updateSubTexture(texId, { x: 5, y: 7, width: 4, height: 3, data: new Uint8Array(4 * 3 * 4).fill(9) });
 
   assert.equal(gl.nonzeroSkipEverSet, false);
-  assert.equal(gl.callsTo('pixelStorei').filter((c) => c.args[0] === GL.UNPACK_SKIP_PIXELS || c.args[0] === GL.UNPACK_SKIP_ROWS).length, 0);
+  const skipCalls = gl.callsTo('pixelStorei')
+    .filter((c) => c.args[0] === GL.UNPACK_SKIP_PIXELS || c.args[0] === GL.UNPACK_SKIP_ROWS);
+  assert.equal(skipCalls.length, 2, 'both skip parameters explicitly pinned');
+  assert.ok(skipCalls.every((c) => c.args[1] === 0), 'skip values pinned to 0');
   const last = gl.callsTo('texSubImage2D').at(-1).args;
   assert.equal(last.length, 9);
   assert.deepEqual(last.slice(2, 6), [5, 7, 4, 3]);
+  const upload = tm.getTextureHandle(texId).subUploads.at(-1);
+  assert.deepEqual(upload.unpack, {
+    alignment: 1,
+    skipPixels: 0,
+    skipRows: 0,
+    flipY: false,
+    premultiplyAlpha: false,
+  });
 });
 
 test('updateSubTexture validates bounds, positive size, missing data, and unknown texId', () => {

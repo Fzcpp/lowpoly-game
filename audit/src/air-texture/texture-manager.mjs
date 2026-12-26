@@ -11,7 +11,12 @@ const FALLBACK_GL = Object.freeze({
   LINEAR: 0x2601,
   CLAMP_TO_EDGE: 0x812f,
   REPEAT: 0x2900,
+  ACTIVE_TEXTURE: 0x84e0,
   UNPACK_ALIGNMENT: 0x0cf5,
+  UNPACK_SKIP_PIXELS: 0x0cf4,
+  UNPACK_SKIP_ROWS: 0x0cf6,
+  UNPACK_FLIP_Y_WEBGL: 0x9240,
+  UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
   TEXTURE0: 0x84c0,
   RGBA: 0x1908,
   RGBA8: 0x8058,
@@ -30,6 +35,13 @@ const FORMAT_SPECS = Object.freeze({
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+function structuredError(Ctor, code, message, details) {
+  const err = new Ctor(message);
+  err.code = code;
+  if (details) Object.assign(err, details);
+  return err;
 }
 
 function requirePositiveInt(value, label) {
@@ -53,17 +65,62 @@ function unwrapSource(source) {
   return source;
 }
 
-function asByteView(data, formatName, label) {
-  if (data instanceof ArrayBuffer) {
-    return formatName === 'rgba32f' ? new Float32Array(data) : new Uint8Array(data);
-  }
+function describeDataType(data) {
+  if (Array.isArray(data)) return 'Array';
   if (ArrayBuffer.isView(data)) {
-    return data;
+    if (data.constructor && typeof data.constructor.name === 'string' && data.constructor.name) {
+      return data.constructor.name;
+    }
+    return 'ArrayBufferView';
   }
-  if (Array.isArray(data)) {
-    return formatName === 'rgba32f' ? new Float32Array(data) : new Uint8Array(data);
+  if (data instanceof ArrayBuffer) return 'ArrayBuffer';
+  return data === null ? 'null' : typeof data;
+}
+
+function asPixelView(data, formatName, label) {
+  const wantsFloat = formatName === 'rgba32f';
+  const expected = wantsFloat ? 'Float32Array' : 'Uint8Array or Uint8ClampedArray';
+  const actual = describeDataType(data);
+
+  if (data instanceof ArrayBuffer) {
+    if (wantsFloat) {
+      if (data.byteLength % 4 !== 0) {
+        throw structuredError(
+          RangeError,
+          'ERR_AIR_TEXTURE_DATA_LENGTH',
+          `createTextureManager: ${label} ArrayBuffer byteLength ${data.byteLength} is not a multiple of 4 for format rgba32f`,
+          { format: formatName, expected },
+        );
+      }
+      return new Float32Array(data);
+    }
+    return new Uint8Array(data);
   }
-  throw new TypeError(`createTextureManager: ${label} must be an ArrayBuffer or typed array`);
+
+  if (ArrayBuffer.isView(data)) {
+    const compatible = wantsFloat
+      ? data instanceof Float32Array
+      : (data instanceof Uint8Array || data instanceof Uint8ClampedArray);
+    if (compatible) {
+      return data;
+    }
+  }
+
+  throw structuredError(
+    TypeError,
+    'ERR_AIR_TEXTURE_DATA_TYPE',
+    `createTextureManager: ${label} for format ${formatName} must be ${expected}, got ${actual}`,
+    { format: formatName, expected, actual },
+  );
+}
+
+function keyMismatchError(key, field, requested, existing) {
+  return structuredError(
+    Error,
+    'ERR_AIR_TEXTURE_KEY_MISMATCH',
+    `createTexture: key "${String(key)}" already exists with ${field}=${String(existing)}; requested ${field}=${String(requested)}`,
+    { key, field, requested, existing },
+  );
 }
 
 export function createTextureManager(options = {}) {
@@ -85,7 +142,8 @@ export function createTextureManager(options = {}) {
   }
 
   function constOf(name) {
-    return gl[name] !== undefined ? gl[name] : FALLBACK_GL[name];
+    const value = gl[name];
+    return value !== undefined && value !== null ? value : FALLBACK_GL[name];
   }
 
   const TEXTURE_2D = constOf('TEXTURE_2D');
@@ -98,7 +156,12 @@ export function createTextureManager(options = {}) {
   const LINEAR = constOf('LINEAR');
   const CLAMP_TO_EDGE = constOf('CLAMP_TO_EDGE');
   const REPEAT = constOf('REPEAT');
+  const ACTIVE_TEXTURE = constOf('ACTIVE_TEXTURE');
   const UNPACK_ALIGNMENT = constOf('UNPACK_ALIGNMENT');
+  const UNPACK_SKIP_PIXELS = constOf('UNPACK_SKIP_PIXELS');
+  const UNPACK_SKIP_ROWS = constOf('UNPACK_SKIP_ROWS');
+  const UNPACK_FLIP_Y_WEBGL = constOf('UNPACK_FLIP_Y_WEBGL');
+  const UNPACK_PREMULTIPLY_ALPHA_WEBGL = constOf('UNPACK_PREMULTIPLY_ALPHA_WEBGL');
 
   const byId = new Map();
   const byKey = new Map();
@@ -115,36 +178,120 @@ export function createTextureManager(options = {}) {
   let suppressedBindsFrame = 0;
   let suppressedBindsTotal = 0;
 
-  let activeUnit = 0;
+  // Bind caches are keyed by texture unit; a missing key means the GL binding for
+  // that unit is unknown (external code may have bound anything), so the next bind
+  // must be issued explicitly.
   const boundHandleByUnit = new Map();
   const boundTexIdByUnit = new Map();
-  boundHandleByUnit.set(0, null);
-  boundTexIdByUnit.set(0, null);
   let primaryBoundTexId = null;
+  let lastKnownActiveEnum = null;
+
+  function readActiveTextureEnum() {
+    if (typeof gl.getParameter !== 'function') return null;
+    if (ACTIVE_TEXTURE === undefined || ACTIVE_TEXTURE === null) return null;
+    let value;
+    try {
+      value = gl.getParameter(ACTIVE_TEXTURE);
+    } catch (err) {
+      return null;
+    }
+    if (typeof value === 'number' && Number.isFinite(value) && value >= TEXTURE0) {
+      return value;
+    }
+    return null;
+  }
+
+  // Explicitly selects TEXTURE0 + targetUnit, runs fn while that unit is active,
+  // and restores the actual previously active unit on success and on exception.
+  function withActiveUnit(targetUnit, fn) {
+    if (typeof gl.activeTexture !== 'function') {
+      if (targetUnit !== 0) {
+        throw structuredError(
+          Error,
+          'ERR_AIR_TEXTURE_NO_ACTIVE_TEXTURE',
+          'createTextureManager: gl.activeTexture is required to bind textures on non-zero units',
+          { unit: targetUnit },
+        );
+      }
+      return fn();
+    }
+    const queried = readActiveTextureEnum();
+    const restoreEnum = queried !== null ? queried : lastKnownActiveEnum;
+    const targetEnum = TEXTURE0 + targetUnit;
+    gl.activeTexture(targetEnum);
+    lastKnownActiveEnum = targetEnum;
+    try {
+      return fn();
+    } finally {
+      if (restoreEnum !== null && restoreEnum !== targetEnum) {
+        gl.activeTexture(restoreEnum);
+        lastKnownActiveEnum = restoreEnum;
+      }
+    }
+  }
+
+  function isCachedBound(unit, handle) {
+    return boundHandleByUnit.has(unit) && Object.is(boundHandleByUnit.get(unit), handle);
+  }
+
+  function suppressBind() {
+    suppressedBindsFrame += 1;
+    suppressedBindsTotal += 1;
+  }
+
+  function recordBind(unit, texIdOrNull, handle) {
+    boundHandleByUnit.set(unit, handle);
+    boundTexIdByUnit.set(unit, texIdOrNull);
+    if (unit === 0) {
+      primaryBoundTexId = texIdOrNull;
+    }
+    lastBindChanges += 1;
+    totalBindChanges += 1;
+  }
+
+  // Requires `unit` to already be the active texture unit (see withActiveUnit).
+  function bindOnActiveUnit(texIdOrNull, handle, unit) {
+    if (isCachedBound(unit, handle)) {
+      suppressBind();
+      return false;
+    }
+    gl.bindTexture(TEXTURE_2D, handle);
+    recordBind(unit, texIdOrNull, handle);
+    return true;
+  }
 
   function bindHandleOnUnit(texIdOrNull, handle, unit) {
     const targetUnit = unit === undefined ? 0 : unit;
-    if (!boundHandleByUnit.has(targetUnit) || !Object.is(boundHandleByUnit.get(targetUnit), handle)) {
-      const needSwitch = targetUnit !== activeUnit && typeof gl.activeTexture === 'function';
-      if (needSwitch) {
-        gl.activeTexture(TEXTURE0 + targetUnit);
-      }
-      gl.bindTexture(TEXTURE_2D, handle);
-      if (needSwitch) {
-        gl.activeTexture(TEXTURE0 + activeUnit);
-      }
-      boundHandleByUnit.set(targetUnit, handle);
-      boundTexIdByUnit.set(targetUnit, texIdOrNull);
-      if (targetUnit === 0) {
-        primaryBoundTexId = texIdOrNull;
-      }
-      lastBindChanges += 1;
-      totalBindChanges += 1;
-      return true;
+    if (isCachedBound(targetUnit, handle)) {
+      suppressBind();
+      return false;
     }
-    suppressedBindsFrame += 1;
-    suppressedBindsTotal += 1;
-    return false;
+    let bound = false;
+    withActiveUnit(targetUnit, () => {
+      bound = bindOnActiveUnit(texIdOrNull, handle, targetUnit);
+    });
+    return bound;
+  }
+
+  // Pins the unpack state so uploads never inherit external skip/flip/premultiply
+  // state (docs/07 §6.1): skip origin 0, no vertical flip, no premultiply, 1-byte alignment.
+  function normalizeUnpackState() {
+    if (typeof gl.pixelStorei !== 'function') return;
+    if (UNPACK_SKIP_PIXELS !== undefined && UNPACK_SKIP_PIXELS !== null) {
+      gl.pixelStorei(UNPACK_SKIP_PIXELS, 0);
+    }
+    if (UNPACK_SKIP_ROWS !== undefined && UNPACK_SKIP_ROWS !== null) {
+      gl.pixelStorei(UNPACK_SKIP_ROWS, 0);
+    }
+    if (UNPACK_FLIP_Y_WEBGL !== undefined && UNPACK_FLIP_Y_WEBGL !== null) {
+      gl.pixelStorei(UNPACK_FLIP_Y_WEBGL, false);
+    }
+    if (UNPACK_PREMULTIPLY_ALPHA_WEBGL !== undefined && UNPACK_PREMULTIPLY_ALPHA_WEBGL !== null) {
+      gl.pixelStorei(UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    }
+    if (UNPACK_ALIGNMENT !== undefined && UNPACK_ALIGNMENT !== null) {
+      gl.pixelStorei(UNPACK_ALIGNMENT, 1);
+    }
   }
 
   function resolveRecord(texIdOrKey) {
@@ -195,10 +342,13 @@ export function createTextureManager(options = {}) {
       gl.deleteTexture(rec.handle);
     }
     totalTextureBytes -= rec.byteLength;
-    for (const [unit, handle] of boundHandleByUnit) {
-      if (Object.is(handle, rec.handle)) {
-        boundHandleByUnit.set(unit, null);
-        boundTexIdByUnit.set(unit, null);
+    for (const [unit, boundHandle] of Array.from(boundHandleByUnit.entries())) {
+      if (Object.is(boundHandle, rec.handle)) {
+        boundHandleByUnit.delete(unit);
+        boundTexIdByUnit.delete(unit);
+        if (unit === 0) {
+          primaryBoundTexId = null;
+        }
       }
     }
     if (primaryBoundTexId === rec.texId) {
@@ -213,12 +363,6 @@ export function createTextureManager(options = {}) {
         throw new TypeError('createTexture: options must be an object');
       }
       const key = createOptions.key !== undefined && createOptions.key !== null ? createOptions.key : undefined;
-      if (key !== undefined && byKey.has(key)) {
-        const existing = byId.get(byKey.get(key));
-        existing.refCount += 1;
-        return existing.texId;
-      }
-
       const width = requirePositiveInt(createOptions.width, 'width');
       const height = requirePositiveInt(createOptions.height, 'height');
       const formatName = createOptions.format === undefined || createOptions.format === null
@@ -242,6 +386,30 @@ export function createTextureManager(options = {}) {
         throw new RangeError(`createTexture: unsupported wrap "${String(createOptions.wrap)}" (expected clamp or repeat)`);
       }
 
+      if (key !== undefined && byKey.has(key)) {
+        const existing = byId.get(byKey.get(key));
+        if (existing) {
+          if (existing.width !== width) {
+            throw keyMismatchError(key, 'width', width, existing.width);
+          }
+          if (existing.height !== height) {
+            throw keyMismatchError(key, 'height', height, existing.height);
+          }
+          if (existing.format !== formatName) {
+            throw keyMismatchError(key, 'format', formatName, existing.format);
+          }
+          if (existing.filter !== filterName) {
+            throw keyMismatchError(key, 'filter', filterName, existing.filter);
+          }
+          if (existing.wrap !== wrapName) {
+            throw keyMismatchError(key, 'wrap', wrapName, existing.wrap);
+          }
+          existing.refCount += 1;
+          return existing.texId;
+        }
+        byKey.delete(key);
+      }
+
       const byteLength = width * height * enums.bytesPerPixel;
       if (totalTextureBytes + byteLength > maxTextureBytes) {
         throw new RangeError(
@@ -254,7 +422,7 @@ export function createTextureManager(options = {}) {
       let pixels = null;
       let nativeSource = null;
       if (hasData) {
-        pixels = asByteView(createOptions.data, formatName, 'data');
+        pixels = asPixelView(createOptions.data, formatName, 'data');
         if (pixels.byteLength < byteLength) {
           throw new RangeError(`createTexture: data byteLength ${pixels.byteLength} is smaller than required ${byteLength}`);
         }
@@ -272,40 +440,38 @@ export function createTextureManager(options = {}) {
       const wrapMode = wrapName === 'repeat' ? REPEAT : CLAMP_TO_EDGE;
 
       try {
-        if (formatName === 'r8' && typeof gl.pixelStorei === 'function') {
-          gl.pixelStorei(UNPACK_ALIGNMENT, 1);
-        }
-        bindHandleOnUnit(null, handle, 0);
-        gl.texStorage2D(TEXTURE_2D, 1, enums.internalFormat, width, height);
-        gl.texParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, minFilter);
-        gl.texParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, magFilter);
-        gl.texParameteri(TEXTURE_2D, TEXTURE_WRAP_S, wrapMode);
-        gl.texParameteri(TEXTURE_2D, TEXTURE_WRAP_T, wrapMode);
+        withActiveUnit(0, () => {
+          bindOnActiveUnit(null, handle, 0);
+          gl.texStorage2D(TEXTURE_2D, 1, enums.internalFormat, width, height);
+          gl.texParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, minFilter);
+          gl.texParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, magFilter);
+          gl.texParameteri(TEXTURE_2D, TEXTURE_WRAP_S, wrapMode);
+          gl.texParameteri(TEXTURE_2D, TEXTURE_WRAP_T, wrapMode);
 
-        if (hasData) {
-          if (formatName === 'r8' && typeof gl.pixelStorei === 'function') {
-            gl.pixelStorei(UNPACK_ALIGNMENT, 1);
+          if (hasData) {
+            normalizeUnpackState();
+            gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, width, height, enums.format, enums.type, pixels);
+            uploadBytesFrame += byteLength;
+            uploadBytesTotal += byteLength;
+            uploadsFrame += 1;
+            uploadsTotal += 1;
+          } else if (hasSource) {
+            normalizeUnpackState();
+            gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, enums.format, enums.type, nativeSource);
+            uploadBytesFrame += byteLength;
+            uploadBytesTotal += byteLength;
+            uploadsFrame += 1;
+            uploadsTotal += 1;
           }
-          gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, width, height, enums.format, enums.type, pixels);
-          uploadBytesFrame += byteLength;
-          uploadBytesTotal += byteLength;
-          uploadsFrame += 1;
-          uploadsTotal += 1;
-        } else if (hasSource) {
-          if (formatName === 'r8' && typeof gl.pixelStorei === 'function') {
-            gl.pixelStorei(UNPACK_ALIGNMENT, 1);
-          }
-          gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, enums.format, enums.type, nativeSource);
-          uploadBytesFrame += byteLength;
-          uploadBytesTotal += byteLength;
-          uploadsFrame += 1;
-          uploadsTotal += 1;
-        }
+        });
       } catch (err) {
-        for (const [unit, boundHandle] of boundHandleByUnit) {
+        for (const [unit, boundHandle] of Array.from(boundHandleByUnit.entries())) {
           if (Object.is(boundHandle, handle)) {
             boundHandleByUnit.delete(unit);
             boundTexIdByUnit.delete(unit);
+            if (unit === 0) {
+              primaryBoundTexId = null;
+            }
           }
         }
         if (typeof gl.deleteTexture === 'function') {
@@ -335,11 +501,9 @@ export function createTextureManager(options = {}) {
       byId.set(texId, rec);
       byHandle.set(handle, texId);
       if (key !== undefined) byKey.set(key, texId);
-      for (const [unit, boundHandle] of boundHandleByUnit) {
-        if (Object.is(boundHandle, handle)) {
-          boundTexIdByUnit.set(unit, texId);
-          if (unit === 0) primaryBoundTexId = texId;
-        }
+      if (isCachedBound(0, handle)) {
+        boundTexIdByUnit.set(0, texId);
+        primaryBoundTexId = texId;
       }
       totalTextureBytes += byteLength;
       return texId;
@@ -393,11 +557,11 @@ export function createTextureManager(options = {}) {
     },
 
     bindTexture(texIdOrNull, unit) {
+      const targetUnit = unit === undefined ? 0 : requireNonNegInt(unit, 'unit');
       if (texIdOrNull === null || texIdOrNull === undefined) {
-        return bindHandleOnUnit(null, null, unit === undefined ? 0 : requireNonNegInt(unit, 'unit'));
+        return bindHandleOnUnit(null, null, targetUnit);
       }
       const rec = requireRecord(texIdOrNull, 'bindTexture');
-      const targetUnit = unit === undefined ? 0 : requireNonNegInt(unit, 'unit');
       return bindHandleOnUnit(rec.texId, rec.handle, targetUnit);
     },
 
@@ -426,7 +590,7 @@ export function createTextureManager(options = {}) {
       let pixels = null;
       let nativeSource = null;
       if (hasPixels) {
-        pixels = asByteView(update.data, rec.format, 'data');
+        pixels = asPixelView(update.data, rec.format, 'data');
         if (pixels.byteLength < byteLength) {
           throw new RangeError(`updateSubTexture: data byteLength ${pixels.byteLength} is smaller than required ${byteLength}`);
         }
@@ -434,28 +598,27 @@ export function createTextureManager(options = {}) {
         nativeSource = unwrapSource(update.source);
       }
 
-      bindHandleOnUnit(rec.texId, rec.handle, 0);
-      if (rec.format === 'r8' && typeof gl.pixelStorei === 'function') {
-        gl.pixelStorei(UNPACK_ALIGNMENT, 1);
-      }
-      if (hasPixels) {
-        gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, pixels);
-      } else {
-        gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, nativeSource);
-      }
-      uploadBytesFrame += byteLength;
-      uploadBytesTotal += byteLength;
-      uploadsFrame += 1;
-      uploadsTotal += 1;
+      withActiveUnit(0, () => {
+        bindOnActiveUnit(rec.texId, rec.handle, 0);
+        normalizeUnpackState();
+        if (hasPixels) {
+          gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, pixels);
+        } else {
+          gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, nativeSource);
+        }
+        uploadBytesFrame += byteLength;
+        uploadBytesTotal += byteLength;
+        uploadsFrame += 1;
+        uploadsTotal += 1;
+      });
       return byteLength;
     },
 
     invalidateBindCache() {
       boundHandleByUnit.clear();
       boundTexIdByUnit.clear();
-      boundHandleByUnit.set(0, null);
-      boundTexIdByUnit.set(0, null);
-      activeUnit = 0;
+      primaryBoundTexId = null;
+      lastKnownActiveEnum = null;
     },
 
     resetFrameCounters() {
@@ -493,10 +656,8 @@ export function createTextureManager(options = {}) {
       }
       boundHandleByUnit.clear();
       boundTexIdByUnit.clear();
-      boundHandleByUnit.set(0, null);
-      boundTexIdByUnit.set(0, null);
-      activeUnit = 0;
       primaryBoundTexId = null;
+      lastKnownActiveEnum = null;
     },
   };
 
