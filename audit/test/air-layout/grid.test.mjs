@@ -1505,3 +1505,58 @@ test('grid: shallow nested track array still parses exactly', () => {
   assert.deepEqual(box(res, a), [0, 0, 100, 10]);
   assert.deepEqual(box(res, b), [100, 0, 200, 10]);
 });
+
+// ---------------------------------------------------------------------------
+// M540 review r3 regression: shared child-visit budget for branching arrays (P2-r3-1)
+// ---------------------------------------------------------------------------
+
+function branchingTrackArray(fanout, depth) {
+  let arr = '1px';
+  for (let i = 0; i < depth; i++) arr = new Array(fanout).fill(arr);
+  return arr;
+}
+
+test('grid: branching nested track array past depth cap completes quickly (fanout 2, depth 34)', () => {
+  const deep = branchingTrackArray(2, 34);
+  const a = el({ height: 10 });
+  const b = el({ height: 10 });
+  const root = el({ display: 'grid', width: 200 }, [a, b]);
+  const started = performance.now();
+  let res;
+  assert.doesNotThrow(() => {
+    res = gridLayout(root, [[root, { gridTemplateColumns: deep }]]);
+  });
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 1000, `expected bounded parse time, got ${elapsed.toFixed(1)}ms`);
+  for (const node of [a, b, root]) assertFiniteBox(res, node);
+});
+
+test('grid: wide branching nested track array completes quickly (fanout 10, depth 40)', () => {
+  const deep = branchingTrackArray(10, 40);
+  const a = el({ height: 10 });
+  const b = el({ height: 10 });
+  const root = el({ display: 'grid', width: 200 }, [a, b]);
+  const started = performance.now();
+  let res;
+  assert.doesNotThrow(() => {
+    res = gridLayout(root, [[root, { gridTemplateColumns: deep }]]);
+  });
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 1000, `expected bounded parse time, got ${elapsed.toFixed(1)}ms`);
+  for (const node of [a, b, root]) assertFiniteBox(res, node);
+});
+
+test('grid: deeply branching track array completes quickly (fanout 2, depth 100)', () => {
+  const deep = branchingTrackArray(2, 100);
+  const a = el({ height: 10 });
+  const b = el({ height: 10 });
+  const root = el({ display: 'grid', width: 200 }, [a, b]);
+  const started = performance.now();
+  let res;
+  assert.doesNotThrow(() => {
+    res = gridLayout(root, [[root, { gridTemplateColumns: deep }]]);
+  });
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 1000, `expected bounded parse time, got ${elapsed.toFixed(1)}ms`);
+  for (const node of [a, b, root]) assertFiniteBox(res, node);
+});
