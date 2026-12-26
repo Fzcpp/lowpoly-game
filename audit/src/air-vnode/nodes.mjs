@@ -154,8 +154,8 @@ function normalizeLayoutRect(r) {
   const rawBottom = toFinite(r.bottom);
   const rawX = toFinite(r.x);
   const rawY = toFinite(r.y);
-  const rawW = toFinite(r.width);
-  const rawH = toFinite(r.height);
+  const rawW = toFinite(r.width) ?? toFinite(r.w);
+  const rawH = toFinite(r.height) ?? toFinite(r.h);
   const width = rawW !== null ? rawW : (rawLeft !== null && rawRight !== null ? rawRight - rawLeft : 0);
   const height = rawH !== null ? rawH : (rawTop !== null && rawBottom !== null ? rawBottom - rawTop : 0);
   const left = rawLeft !== null ? rawLeft : (rawX !== null ? rawX : (rawRight !== null ? rawRight - width : 0));
@@ -179,8 +179,8 @@ function readProviderRectList(provider, element) {
   for (const name of PROVIDER_RECT_LIST_METHODS) {
     if (typeof provider[name] !== 'function') continue;
     const hit = provider[name](element);
-    if (hit === null || hit === undefined) return null;
-    if (typeof hit !== 'object' && typeof hit !== 'function') return null;
+    if (hit === null || hit === undefined) return [];
+    if (typeof hit !== 'object' && typeof hit !== 'function') return [];
     if (typeof hit.length === 'number') {
       const out = [];
       for (let i = 0; i < hit.length; i++) {
@@ -1082,7 +1082,8 @@ export class VElement extends VNode {
     else this._pseudo.delete(key);
     this._enqueueDirty(DIRTY.PSEUDO_CLASS);
   }
-  // 几何（经由 document._layoutProvider，未挂时零矩形/单零矩形列表不抛错）
+  // 几何（经由 document._layoutProvider；无 provider 时 getClientRects 回退单个零矩形，
+  // provider 已挂但该节点无盒/返回空时 getClientRects 为空列表，getBoundingClientRect 仍为零矩形）
   _layoutRect() {
     const doc = this.ownerDocument;
     const provider = doc ? doc._layoutProvider : null;
@@ -1123,10 +1124,10 @@ export class VElement extends VNode {
         }
         return out;
       }
-      return hit && typeof hit === 'object' ? [normalizeLayoutRect(hit)] : null;
+      return hit && typeof hit === 'object' ? [normalizeLayoutRect(hit)] : [];
     }
     const rect = this._layoutRect();
-    return rect ? [normalizeLayoutRect(rect)] : null;
+    return rect ? [normalizeLayoutRect(rect)] : [];
   }
   getBoundingClientRect() {
     const r = this._layoutRect();

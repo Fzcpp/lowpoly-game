@@ -106,14 +106,17 @@ function detachAbortSignal(rec) {
   rec.signal = null;
   rec.abortHandler = null;
 }
+function compactListenerList(list) {
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].removed) list.splice(i, 1);
+  }
+  return list;
+}
 function markRemovedInMap(target, key, rec) {
   const list = getListenerMap(target, false)?.get(key);
   if (!list) return;
   list.forEach((r) => { if (r === rec) r.removed = true; });
-  if (rec.removed) {
-    const m = getListenerMap(target, false);
-    if (m) m.set(key, list.filter((r) => !r.removed));
-  }
+  if (rec.removed) compactListenerList(list);
 }
 export function addListener(target, type, listener, options) {
   if (listener == null) return;
@@ -156,7 +159,7 @@ export function removeListener(target, type, listener, options) {
       detachAbortSignal(r);
     }
   }
-  map.set(key, list.filter((r) => !r.removed));
+  compactListenerList(list);
 }
 /**
  * 元素/文档事件处理器 IDL 属性（onclick/onload/onerror/oninput/...）的类型表。
@@ -226,7 +229,7 @@ export function setEventHandler(target, type, value) {
     if (rec) {
       rec.removed = true;
       rec.handlerValue = null;
-      existingMap.set(key, existingList.filter((r) => !r.removed));
+      compactListenerList(existingList);
     }
     return;
   }
@@ -300,8 +303,10 @@ function runListeners(target, event, phase, onError) {
     }
     if (event._stopImmediate) break;
   }
-  // 清理 once / 已移除
-  map.set(event.type, list.filter((r) => !r.removed));
+  // 清理 once / 已移除：原地压缩当前 map 列表，派发期间新增的记录不丢
+  const currentMap = getListenerMap(target, false);
+  const currentList = currentMap ? currentMap.get(event.type) : null;
+  if (currentList) compactListenerList(currentList);
 }
 /** 以包装事件投递给宿主 defaultView：保持原事件 target 不被改写。 */
 function makeViewEvent(event, view) {

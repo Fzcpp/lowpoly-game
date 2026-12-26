@@ -546,6 +546,118 @@ test('document options.canvasBackend wires hook and setCanvasBackend clears inva
   assert.deepEqual(canvas.getContext('2d'), { ok: true });
 });
 
+test('P1 getClientRects is empty when function provider returns null for a hidden node', () => {
+  const d = createVirtualDocument();
+  const vis = d.createElement('div');
+  const hid = d.createElement('div');
+  d.body.appendChild(vis);
+  d.body.appendChild(hid);
+  d._layoutProvider = (node) => (node === vis ? { x: 0, y: 0, width: 120, height: 40 } : null);
+  assert.equal(vis.getClientRects().length, 1);
+  assert.equal(vis.getClientRects()[0].width, 120);
+  const hiddenRects = hid.getClientRects();
+  assert.equal(hiddenRects.length, 0);
+  assert.equal(hiddenRects.item(0), null);
+  assert.deepEqual(hid.getBoundingClientRect(), { x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 });
+  const focusables = [vis, hid].filter((el) => el.getClientRects().length > 0);
+  assert.deepEqual(focusables, [vis]);
+});
+
+test('P1 getClientRects is empty when rect-list provider returns null or undefined', () => {
+  const d = createVirtualDocument();
+  const el = d.createElement('div');
+  d.body.appendChild(el);
+  for (const ret of [null, undefined]) {
+    d._layoutProvider = { getClientRects: () => ret };
+    assert.equal(el.getClientRects().length, 0);
+    assert.equal(el.getClientRects().item(0), null);
+    assert.equal(el.getBoundingClientRect().width, 0);
+    assert.equal(el.clientWidth, 0);
+  }
+  d._layoutProvider = { getRect: () => null };
+  assert.equal(el.getClientRects().length, 0);
+  d._layoutProvider = { getClientRects: () => [] };
+  assert.equal(el.getClientRects().length, 0);
+});
+
+test('P2-1 normalizeLayoutRect accepts air-layout native w/h boxes via rect-list provider', () => {
+  const d = createVirtualDocument();
+  const el = d.createElement('canvas');
+  d.body.appendChild(el);
+  d._layoutProvider = {
+    getClientRects: (node) => (node === el ? [{ x: 10, y: 20, w: 120, h: 40, contentW: 100, contentH: 30 }] : []),
+  };
+  const list = el.getClientRects();
+  assert.equal(list.length, 1);
+  assert.deepEqual(list[0], { x: 10, y: 20, width: 120, height: 40, left: 10, top: 20, right: 130, bottom: 60 });
+  assert.equal(el.getBoundingClientRect().width, 120);
+  assert.equal(el.clientWidth, 120);
+  assert.equal(el.clientHeight, 40);
+  assert.equal(el.offsetWidth, 120);
+  assert.equal(el.offsetHeight, 40);
+});
+
+test('P2-1 normalizeLayoutRect accepts native w/h via array-returning function provider and width wins', () => {
+  const d = createVirtualDocument();
+  const el = d.createElement('canvas');
+  d.body.appendChild(el);
+  d._layoutProvider = (node) => (node === el ? [{ x: 1, y: 2, w: 120, h: 40 }] : null);
+  assert.equal(el.getClientRects().length, 1);
+  assert.equal(el.getClientRects()[0].width, 120);
+  assert.equal(el.getBoundingClientRect().height, 40);
+  assert.equal(el.clientWidth, 120);
+  d._layoutProvider = (node) => (node === el ? [{ x: 0, y: 0, width: 55, w: 120, height: 22, h: 40 }] : null);
+  assert.equal(el.getClientRects()[0].width, 55);
+  assert.equal(el.getClientRects()[0].height, 22);
+  d._layoutProvider = (node) => (node === el ? { x: 3, y: 4, w: 90, h: 30 } : null);
+  assert.equal(el.getBoundingClientRect().width, 90);
+  assert.equal(el.getClientRects()[0].height, 30);
+});
+
+test('P2-2 clearing and re-setting onclick inside a listener is not lost', () => {
+  const d = createVirtualDocument();
+  const el = d.createElement('button');
+  d.body.appendChild(el);
+  const calls = [];
+  const fn1 = function fn1() { calls.push('fn1'); };
+  const fn2 = function fn2() { calls.push('fn2'); };
+  el.onclick = fn1;
+  let swapped = false;
+  el.addEventListener('click', () => {
+    if (swapped) return;
+    swapped = true;
+    el.onclick = null;
+    el.onclick = fn2;
+  });
+  el.click();
+  assert.deepEqual(calls, ['fn1']);
+  assert.equal(el.onclick, fn2);
+  calls.length = 0;
+  el.click();
+  assert.deepEqual(calls, ['fn2']);
+  assert.equal(el.onclick, fn2);
+});
+
+test('P2-2 addEventListener and removeEventListener during dispatch are preserved', () => {
+  const d = createVirtualDocument();
+  const el = d.createElement('button');
+  d.body.appendChild(el);
+  const calls = [];
+  const added = () => calls.push('added');
+  const victim = () => calls.push('victim');
+  el.addEventListener('click', () => {
+    el.removeEventListener('click', victim);
+    el.addEventListener('click', added);
+  });
+  el.addEventListener('click', victim);
+  el.click();
+  assert.deepEqual(calls, []);
+  el.click();
+  assert.deepEqual(calls, ['added']);
+  el.click();
+  assert.deepEqual(calls, ['added', 'added']);
+});
+
 test('cloned img and canvas keep reflection surfaces and canvas backend hookup', () => {
   const d = createVirtualDocument();
   d.setCanvasBackend({ getContext(el, kind) { return { el, kind }; } });
