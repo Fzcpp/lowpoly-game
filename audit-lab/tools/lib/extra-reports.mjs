@@ -572,7 +572,9 @@ function collectM1ImageSources(auditRoot, jsonData, mdText) {
     else abs = path.resolve(m1Dir, normalized);
     if (!abs.startsWith(m1DirResolved)) return;
     if (existsSync(abs) && statSync(abs).isFile()) {
-      relSet.add(toPosix(path.relative(m1Dir, abs)));
+      const relUnderM1 = toPosix(path.relative(m1Dir, abs));
+      if (relUnderM1 === "official-golden" || relUnderM1.startsWith("official-golden/")) return;
+      relSet.add(relUnderM1);
     }
   };
 
@@ -589,7 +591,9 @@ function collectM1ImageSources(auditRoot, jsonData, mdText) {
   }
 
   for (const abs of walkFiles(m1Dir, isImageName)) {
-    relSet.add(toPosix(path.relative(m1Dir, abs)));
+    const relUnderM1 = toPosix(path.relative(m1Dir, abs));
+    if (relUnderM1 === "official-golden" || relUnderM1.startsWith("official-golden/")) continue;
+    relSet.add(relUnderM1);
   }
 
   return [...relSet].sort().map((rel) => path.join(m1Dir, ...rel.split("/")));
@@ -2350,7 +2354,149 @@ function collectBatchPrototypeRenderGroups({ auditRoot, rawFiles, sanitize, batc
   return groups;
 }
 
-export function buildRenderingComparison({ auditRoot, rawFiles, sanitize, textGateImages, batchImages }) {
+export const SWITCH_LAB_SOURCE_REL = "Fzcpp/switch-lab data/report.json";
+
+function normalizeLfText(value) {
+  return typeof value === "string" ? value.replace(/\r\n?/g, "\n") : value;
+}
+
+function sanitizeWorstList(value, sanitize) {
+  if (!Array.isArray(value)) return undefined;
+  const out = [];
+  for (const entry of value.slice(0, 6)) {
+    if (!isObject(entry)) continue;
+    out.push({
+      delta: pickNumber(entry.delta),
+      cls: pickString(entry.cls) ? sanitize(entry.cls, 80) : null,
+      id: pickString(entry.id) ? sanitize(entry.id, 120) : null,
+      path: pickString(entry.path) ? sanitize(entry.path, 1000) : null
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function collectSwitchLabRenderGroup({ switchLabRoot, rawFiles, sanitize }) {
+  if (!isNonEmptyString(switchLabRoot)) return null;
+  const reportAbs = path.join(switchLabRoot, "data", "report.json");
+  if (!existsSync(reportAbs) || !statSync(reportAbs).isFile()) return null;
+  const jsonBytes = Buffer.from(normalizeTextToLf(readFileSync(reportAbs)), "utf8");
+  let data;
+  try {
+    data = JSON.parse(jsonBytes.toString("utf8"));
+  } catch (error) {
+    throw new Error("switch-lab report.json 不是合法 JSON：" + SWITCH_LAB_SOURCE_REL + "（" + error.message + "）");
+  }
+  if (!isObject(data) || !Array.isArray(data.cases)) return null;
+  const gate = isObject(data.gate) ? data.gate : {};
+  const paintMax = pickNumber(gate.paintMax);
+  const blobMax = pickNumber(gate.blobMax);
+  const inkMax = pickNumber(gate.inkMax);
+  const tolerance = pickNumber(gate.tolerance);
+  const jsonRawRel = "render-compare/switch-lab/report.json";
+  rawFiles.set(jsonRawRel, jsonBytes);
+  const jsonRecord = {
+    sourceRel: SWITCH_LAB_SOURCE_REL,
+    sha256: sha256Hex(jsonBytes),
+    raw: rawPointerFor(jsonRawRel, jsonBytes)
+  };
+  const items = data.cases.filter(isObject);
+  const sorted = items.slice().sort((a, b) => {
+    const na = pickNumber(a.number);
+    const nb = pickNumber(b.number);
+    if (na !== null && nb !== null && na !== nb) return na - nb;
+    const ia = pickString(a.id) || "";
+    const ib = pickString(b.id) || "";
+    return ia < ib ? -1 : ia > ib ? 1 : 0;
+  });
+  const cases = [];
+  for (const item of sorted) {
+    const itemId = pickString(item.id);
+    if (!itemId) continue;
+    const number = pickNumber(item.number);
+    const images = isObject(item.images) ? item.images : {};
+    const views = [];
+    const viewSources = [];
+    const missingLabels = [];
+    const addView = (key, label, fileName, imageKey) => {
+      const relPath = "data/" + itemId + "/" + fileName;
+      const absPath = path.join(switchLabRoot, "data", itemId, fileName);
+      if (!existsSync(absPath) || !statSync(absPath).isFile()) {
+        missingLabels.push(label);
+        return;
+      }
+      const bytes = readFileSync(absPath);
+      const rawRel = "render-compare/switch-lab/" + itemId + "/" + fileName;
+      rawFiles.set(rawRel, bytes);
+      const pointer = rawPointerFor(rawRel, bytes);
+      views.push({ key, label, src: pointer });
+      viewSources.push({ sourceRel: "switch-lab/" + relPath, sha256: sha256Hex(bytes), raw: pointer });
+      void imageKey;
+    };
+    addView("reference", "原版 Chrome", "reference.png", "reference");
+    addView("candidate", "typora 适配版", "typora.png", "typora");
+    addView("diff", "差异图", "typora-diff.png", "typoraDiff");
+    if (views.length === 0) continue;
+    const pass = item.pass === true;
+    const reasonText = pickString(item.reason);
+    const metrics = [];
+    if (isFiniteNumber(item.paint)) {
+      const paintLimit = isFiniteNumber(paintMax) ? "（上限 " + (paintMax * 100).toFixed(4) + "%）" : "";
+      pushMetric(metrics, "paint", (item.paint * 100).toFixed(4) + "%" + paintLimit, metricTone(null, item.paint, paintMax));
+    }
+    if (isFiniteNumber(item.blob)) {
+      pushMetric(metrics, "连通块", fmtMetricNumber(item.blob, 2) + " px" + (isFiniteNumber(blobMax) ? "（上限 " + fmtMetricNumber(blobMax, 2) + " px）" : ""), metricTone(null, item.blob, blobMax));
+    }
+    if (isFiniteNumber(item.ink)) {
+      pushMetric(metrics, "墨迹", fmtMetricNumber(item.ink, 4) + limitSuffix(inkMax), metricTone(null, item.ink, inkMax));
+    }
+    if (isFiniteNumber(item.rects) && isFiniteNumber(item.compared)) {
+      const rects = item.rects;
+      pushMetric(metrics, "矩形", fmtMetricNumber(rects, 2) + "/" + fmtMetricNumber(item.compared, 2), rects > 0 ? "warn" : "good");
+    }
+    if (isFiniteNumber(item.maxDelta)) {
+      pushMetric(metrics, "最大偏差", item.maxDelta.toFixed(1) + "px", isFiniteNumber(tolerance) ? (item.maxDelta > tolerance ? "warn" : "good") : "neutral");
+    }
+    const caveats = [];
+    if (missingLabels.length > 0) {
+      caveats.push("缺失视图（源未提供，未造图）：" + missingLabels.join("、") + "。");
+    }
+    if (isFiniteNumber(item.text) || isFiniteNumber(item.onlyReference) || isFiniteNumber(item.onlyAdapted)) {
+      caveats.push("文本错位 text=" + String(item.text ?? "—") + "，仅原版有=" + String(item.onlyReference ?? "—") + "，仅适配版有=" + String(item.onlyAdapted ?? "—") + "（源字段原值）。");
+    }
+    const rendered = {
+      id: "switch-lab:" + itemId,
+      group: "switch-lab",
+      title: (number !== null ? "#" + number + " " : "") + itemId,
+      pass,
+      reason: pass ? (reasonText ? sanitize(reasonText, 300) : null) : (reasonText ? sanitize(reasonText, 300) : "源判定未通过"),
+      views,
+      metrics,
+      caveats,
+      sources: [jsonRecord, ...viewSources]
+    };
+    if (number !== null) rendered.number = number;
+    if (isObject(item.source)) {
+      rendered.source = {
+        html: normalizeLfText(String(item.source.html ?? "")),
+        css: normalizeLfText(String(item.source.css ?? "")),
+        js: normalizeLfText(String(item.source.js ?? ""))
+      };
+    }
+    const worst = sanitizeWorstList(item.worst, sanitize);
+    if (worst !== undefined) rendered.worst = worst;
+    cases.push(rendered);
+  }
+  if (cases.length === 0) return null;
+  return {
+    key: "switch-lab",
+    label: "switch-lab 判定集（typora 对拍）",
+    sourceRel: SWITCH_LAB_SOURCE_REL,
+    note: sanitize("来源为 switch-lab 最新 data/report.json（引擎 typora 对拍原版 Chrome，不是 audit 引擎结果）；逐 case 复制原版 Chrome / typora 适配版 / 差异图三图与真实指标，计数按 cases 实算。", 400),
+    cases
+  };
+}
+
+export function buildRenderingComparison({ auditRoot, rawFiles, sanitize, textGateImages, batchImages, switchLabRoot = null }) {
   const groupDefs = [];
   const textGroup = collectTextPixelGateRenderGroup({ auditRoot, rawFiles, sanitize, textGateImages: textGateImages || {} });
   if (textGroup) groupDefs.push(textGroup);
@@ -2385,6 +2531,8 @@ export function buildRenderingComparison({ auditRoot, rawFiles, sanitize, textGa
   for (const g of collectBatchPrototypeRenderGroups({ auditRoot, rawFiles, sanitize, batchImages: batchImages || {} })) {
     groupDefs.push(g);
   }
+  const switchGroup = collectSwitchLabRenderGroup({ switchLabRoot, rawFiles, sanitize });
+  if (switchGroup) groupDefs.push(switchGroup);
   if (groupDefs.length === 0) return null;
   const groups = [];
   const cases = [];
@@ -2392,7 +2540,9 @@ export function buildRenderingComparison({ auditRoot, rawFiles, sanitize, textGa
   let totalFail = 0;
   let totalUnmarked = 0;
   for (const def of groupDefs) {
-    const sortedCases = def.cases.slice().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const sortedCases = def.key === "switch-lab"
+      ? def.cases.slice()
+      : def.cases.slice().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     let passCount = 0;
     let failCount = 0;
     let unmarkedCount = 0;
@@ -2456,7 +2606,8 @@ export function hasExtraReports(auditRoot) {
   return probes.some((rel) => existsSync(path.join(auditRoot, ...rel.split("/"))));
 }
 
-export function collectExtraReports(auditRoot) {
+export function collectExtraReports(auditRoot, options = {}) {
+  const switchLabRoot = isNonEmptyString(options.switchLabRoot) ? options.switchLabRoot : null;
   const rawFiles = new Map();
   const sanitize = createSanitizer(auditRoot);
   const experiments = [];
@@ -2487,7 +2638,8 @@ export function collectExtraReports(auditRoot) {
   const appendOnlyProbe = APPEND_ONLY_JSON_RELS.some((rel) => existsSync(path.join(auditRoot, ...rel.split("/"))));
   const pixelGatesProbe = existsSync(path.join(auditRoot, ...PIXEL_GATES_JSON_REL.split("/")))
     || existsSync(path.join(auditRoot, ...PIXEL_GATES_UPDATED_JSON_REL.split("/")));
-  const anyExtraPresent = m0bGroupPresent || m1BatchProbe || mountirProbe || divergencesProbe || fourBlocksProbe || textPixelGateProbe || remoteVerifyProbe || ms1AuditProbe || appendOnlyProbe || pixelGatesProbe;
+  const switchLabProbe = Boolean(switchLabRoot) && existsSync(path.join(switchLabRoot, "data", "report.json"));
+  const anyExtraPresent = m0bGroupPresent || m1BatchProbe || mountirProbe || divergencesProbe || fourBlocksProbe || textPixelGateProbe || remoteVerifyProbe || ms1AuditProbe || appendOnlyProbe || pixelGatesProbe || switchLabProbe;
 
   if (!anyExtraPresent) {
     return { present: false, m0b: null, experiments: [], phaseUpdates: {}, rawFiles, sanitize };
@@ -2873,7 +3025,7 @@ export function collectExtraReports(auditRoot) {
   }
   const batchPrototypeExp = experiments.find((e) => e.id === "m1-batch-prototype");
   const batchImages = batchPrototypeExp && isObject(batchPrototypeExp.images) ? batchPrototypeExp.images : {};
-  const renderingComparison = buildRenderingComparison({ auditRoot, rawFiles, sanitize, textGateImages, batchImages });
+  const renderingComparison = buildRenderingComparison({ auditRoot, rawFiles, sanitize, textGateImages, batchImages, switchLabRoot });
 
   return {
     present: true,

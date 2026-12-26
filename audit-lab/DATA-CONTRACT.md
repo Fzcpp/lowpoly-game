@@ -38,11 +38,13 @@ data/
          ├─ font-bake-results.json
          ├─ font-bake-manifest.json（若源 manifest 存在则一并收录）
          └─ FONT-BAKE-REPORT.md
-   └─ render-compare/          可选：仅当像素门源 JSON 存在时写入（渲染比对新增图片；文字门/批原型复用 experiments 副本）
+   └─ render-compare/          可选：仅当像素门 / switch-lab 渲染源存在时写入（渲染比对新增图片；文字门/批原型复用 experiments 副本）
       ├─ PIXEL-GATES-REPORT.md（若源 MD 存在）
       ├─ pixel-gates-results.json
       ├─ dpr1/、dpr2/          chrome-fixture.png、<pipeline>.png、<pipeline>-vsChrome-diff.png（原始字节）
       └─ updated/              updated 状态同套文件（pixel-gates-results.json + dpr1/、dpr2/）
+      ├─ switch-lab/report.json（若 switch-lab 源存在：LF 规范化副本）
+      └─ switch-lab/<case-id>/reference.png、typora.png、typora-diff.png（逐例三图，原始字节）
 ```
 
 - `data/` 由 `npm run refresh` 全量重建（先清空再写入）；**不要手改**，改收集器后重跑。
@@ -80,12 +82,12 @@ data/
 | `m0a` | object | M0a 静态组件模板审计数据，详见 §5 |
 | `m0b` | object（可选） | M0b 运行时采样汇总节点，**仅当 `reports/` 下发现任意受支持的额外报告源时出现**，详见 §6.2 |
 | `experiments` | array | 实验记录数组：无任何额外报告源时为 `[]`；有额外报告源时固定列出统一清单中的条目（`m0b-runtime-sampling`、`m1-batch-prototype`、`m1-mountir-prototype`、`text-pixel-l1-gate`、`remote-linux-chromium-verify`、`ms1-six-gate-summary`），并按存在性追加可选条目 `divergences-live-results`、`m0b-four-blocks-baseline` 与新增 5 条可选条目 `dom-p0-bridge-diff`、`gl-counter-gate-verify`、`lk2-prebake-sections`、`state-patches-bake`、`font-bake-metrics`（源 JSON 存在才追加、缺失跳过），完整 `../audit` 下共 13 条，详见 §6.1 |
-| `renderingComparison` | object（可选） | 渲染比对结构化数据（供「渲染比对」栏目）：仅当文字像素门 / 像素门（base 或 updated）/ M1 批原型任一源 JSON 存在时出现，缺源分组优雅跳过；纯 M0a 输出无此键，见 §6.4 |
+| `renderingComparison` | object（可选） | 渲染比对结构化数据（供「渲染比对」栏目）：仅当文字像素门 / 像素门（base 或 updated）/ M1 批原型 / switch-lab 判定集任一源存在时出现，缺源分组优雅跳过；纯 M0a 输出无此键，见 §6.4 |
 
 **向后兼容铁律（字节一致）**：当 audit 根下**不存在**下列任一文件/目录时（`reports/m0b/runtime-clash-royale.json`、`runtime-boxhead.json`、`M0B-RUNTIME-REPORT.md`，`reports/m1/BATCH-PROTOTYPE-REPORT.md`、`batch-prototype.json`，`reports/mountir/` 或 `reports/mountir/mountir-results.json`，`reports/divergences/results.json`，`reports/baseline/c8b2f04-four-blocks.json`，`reports/text-pixel-gate/text-pixel-gate-results.json` 或 `TEXT-PIXEL-GATE-REPORT.md`，`reports/remote-verify/linux-chromium-results.json` 或 `REMOTE-VERIFY-REPORT.md`，`reports/ms1/ms1-audit-results.json` 或 `MS1-AUDIT-REPORT.md`，以及新增 5 个可选实验各自的源 JSON：`reports/dom-p0/dom-p0-results.json`、`reports/gl-gate/gl-gate-verify.json`、`reports/lk2-prebake/lk2-prebake-results.json`、`reports/state-patches/state-patches-results.json`、`reports/font-bake/font-bake-results.json`），`report.json` 输出与改造前 M0a-only 版本**逐字节完全一致**：不出现 `m0b` 键，`experiments` 为 `[]`，`phases` 不附加 `evidenceStatus` / `evidenceSummary` / `experimentIds`，`status` 保持 `["done","pending","pending","pending","pending"]`。
 
 - 新增 5 条可选实验**只由各自源 JSON 文件触发**（与 `divergences-live-results` 一致）：仅有对应目录（空目录）、仅有 `.md`、或仅有 `.fbm1` / `.air1` 二进制时**不会**触发追加，也不会打破上述 M0a-only 字节一致。
-- `renderingComparison` **只由渲染源 JSON 触发**（`reports/text-pixel-gate/text-pixel-gate-results.json`、`reports/pixel-gates/pixel-gates-results.json`、`reports/pixel-gates/updated/pixel-gates-results.json`、`reports/m1/batch-prototype.json` 任一存在）：仅有 PNG 目录或 `.md` 不触发；全部渲染源缺失时不出现该键（纯 M0a 与「有 experiments 但无渲染源」两种情形均保持既有字节布局，仅追加可选键）。
+- `renderingComparison` **只由渲染源触发**（`reports/text-pixel-gate/text-pixel-gate-results.json`、`reports/pixel-gates/pixel-gates-results.json`、`reports/pixel-gates/updated/pixel-gates-results.json`、`reports/m1/batch-prototype.json` 或 switch-lab `data/report.json` 任一存在）：仅有 PNG 目录或 `.md` 不触发（switch-lab 只认其 `data/report.json`）；全部渲染源缺失时不出现该键（纯 M0a 与「有 experiments 但无渲染源」两种情形均保持既有字节布局，仅追加可选键）。
 - 新增 5 条均为**独立可选追加项**：源 JSON 存在才追加、缺失直接跳过（不生成 `pending` 占位项）；已有其他报告源存在但缺失这 5 个源 JSON 时，`experiments` 保持原有条目不变。若这 5 个源 JSON 已存在但内容不是合法 JSON 或顶层不是对象，`refresh` 按 §6.3 抛明确中文错误并非零退出。
 
 ## 3. `source`（来源块）
@@ -209,7 +211,7 @@ M0a 当前为 `done`（4 游戏 / 47 赋值点 / 45 模板组 / 统一门 `conti
    - raw 存放与图片发现：
      - 文本写入 `data/raw/experiments/m1/BATCH-PROTOTYPE-REPORT.md` 与 `data/raw/experiments/m1/batch-prototype.json`。
      - 图片收集范围 = `reports/m1/batch-prototype.json` 字符串中引用的 PNG/JPG ∪ Markdown 中引用的图片路径 ∪ `reports/m1/` 目录下递归存在的全部 PNG/JPG（限制在 `reports/m1/` 内、拒绝 `..` 越界与绝对路径；按相对 `reports/m1/` 的路径字典序排序去重）。
-     - 每张图片写到 `data/raw/experiments/m1/<相对 reports/m1/ 的路径>`（如 `data/raw/experiments/m1/batch-prototype/dpr1/fixture.png`），原始字节复制，URL 带 `?v=<图片 sha256 前 10 位>`，同时出现在 `artifacts` 与 `images` 中。
+     - 每张图片写到 `data/raw/experiments/m1/<相对 reports/m1/ 的路径>`（如 `data/raw/experiments/m1/batch-prototype/dpr1/fixture.png`），原始字节复制，URL 带 `?v=<图片 sha256 前 10 位>`，同时出现在 `artifacts` 与 `images` 中。**排除 `reports/m1/official-golden/`**：该目录是纯参考 golden 图（非批原型候选截图），在宽松目录扫描与 JSON/MD 引用候选两条路径上均过滤，不进 `artifacts` / `images`，`data/raw` 也不落盘该子目录。
 3. **`m1-mountir-prototype`**（`phase: "M1"`）：
    - 源：`reports/mountir/mountir-results.json`（同时把 `reports/mountir/` 下所有 `.md`/`.json` 文本与 `.png`/`.jpg` 图片递归原样收进 `data/raw/experiments/mountir/<相对路径>`）。
    - `status`：`mountir-results.json` 存在且合法时为 `"prototype-measured"`；目录存在但 JSON 不存在、或任何其他额外报告存在导致统一输出实验清单时，该项为 `"pending"`，summary 写明「未运行/待实测（缺少 reports/mountir/mountir-results.json）」。
@@ -325,7 +327,7 @@ M0a 当前为 `done`（4 游戏 / 47 赋值点 / 45 模板组 / 统一门 `conti
 ```json
 {
   "title": "渲染比对",
-  "summary": { "total": 26, "pass": 20, "fail": 2, "unmarked": 4, "groupCount": 5 },
+  "summary": { "total": 225, "pass": 219, "fail": 2, "unmarked": 4, "groupCount": 6 },
   "groups": [{ "key": "text-pixel-gate", "label": "文字像素门（Text Pixel Gate）", "sourceRel": "../audit/reports/text-pixel-gate/text-pixel-gate-results.json", "caseCount": 10, "passCount": 10, "failCount": 0, "unmarkedCount": 0, "note": "…" }],
   "cases": [{
     "id": "text-pixel-gate/dpr1/timer-l1-step",
@@ -342,7 +344,7 @@ M0a 当前为 `done`（4 游戏 / 47 赋值点 / 45 模板组 / 统一门 `conti
 ```
 
 - `summary.pass` / `fail` / `unmarked` 按 `case.pass === true` / `false` / `null` 统计，三者之和恒等于 `total`；`groups[]` 的 `passCount` / `failCount` / `unmarkedCount` 与成员 case 同口径，`groupCount` 为分组数。各分组 `caseCount` 必须与成员数一致。
-- `cases[]` 按固定分组顺序排列且每组内按 `id` 固定升序、`groups[]` 按固定分组顺序（`text-pixel-gate` → `pixel-gates` → `pixel-gates-updated` → `batch-prototype-initial` → `batch-prototype-updated`），不依赖文件系统遍历顺序；图片/文件列表先排序再处理。
+- `cases[]` 按固定分组顺序排列且每组内按 `id` 固定升序、`groups[]` 按固定分组顺序（`text-pixel-gate` → `pixel-gates` → `pixel-gates-updated` → `batch-prototype-initial` → `batch-prototype-updated` → `switch-lab`（组内按 `number` 升序，无 number 时按 id）），不依赖文件系统遍历顺序；图片/文件列表先排序再处理。
 - `views[]` 每项 `src` 为 `data/raw/…?v=<内容 sha256 前 10 位>` 相对指针（沿用现有 raw url 生成方式），`label` 为中文视图名。每 case 最多一个 `reference`、一个 `candidate`、可选一个 `diff`；若某源有多个候选，数据侧拆为多个 case（像素门逐 pipeline 拆分即是此规则）。
 - `metrics[]` 只放源 JSON 已有指标的真实值：`display` 为带单位/上限说明的字符串（如 `0.0185%`、`61 px`、`0（上限 0.005）`），不伪造空值或占位符；`tone` 仅按源阈值或源 pass 布尔判定（`good`/`bad`），源未给阈值时一律 `neutral`，不自造硬门阈值。
 - `sources[]` 列对应源 JSON/MD/PNG 的相对标签（`../audit/reports/…`）+ 完整 sha256 + raw 指针；`src` / `metrics` / `caveats` / `sources` 等结构化展示字段禁止盘符路径与 POSIX 机器绝对路径（`/usr/`、`/home/`、`/tmp/` 等）。`data/raw/` 中的原样副本可保留源文件原字节（含源内机器路径），结构化字段必须已脱敏。
@@ -353,6 +355,8 @@ M0a 当前为 `done`（4 游戏 / 47 赋值点 / 45 模板组 / 统一门 `conti
 1. **`text-pixel-gate`**：源 `reports/text-pixel-gate/text-pixel-gate-results.json`（+ `TEXT-PIXEL-GATE-REPORT.md`）。每 `(DPR, 场景)` 一条，共 2×4=8 条；`views` 按源 `perDpr.<dpr>.scenarioImageFiles.<id>` 取 `chromeTarget`（label「Chrome 基准」）/ `l1Updated`（label「Audit L1 文字」）/ `diff`（label「差异图」，存在才放）。`pass` 取 `comparisons.l1UpdatedVsChromeUpdated.summary.pass`；`metrics` 取同 summary 的 `paint`/`blob`/`ink`/`inkMass`/`maxBoxDeltaPx` 与源 `thresholds`（`paintMax`/`blobMax`/`inkMax`/`inkMassMax`/`boxTolerancePx`）、各子项 `*Pass` 布尔定 tone。另：`negativeControls.<dpr>.shift2px` 若对应 `dpr<N>-negative-shift2px-diff.png` 存在，单列一条负对照 case（仅 diff 视图，`pass` 取 `rejected`，语义为「注入错误被拒绝」），共 2 条。PNG/JSON 复用现有已登记的 `data/raw/experiments/text-pixel-gate/` 副本，不重复复制。
 2. **`pixel-gates`（base）/ `pixel-gates-updated`（updated）**：源分别为 `reports/pixel-gates/pixel-gates-results.json` 与 `reports/pixel-gates/updated/pixel-gates-results.json`，与 §6 无 experiments 条目（像素门此前未单列实验卡）。每 `(DPR, pipeline)` 一条，`pipeline ∈ irOriginal / irAlignedTemplate / oldPipeline`（label 依次「IR 原模板」/「IR 对齐模板」/「旧管线」）；`views` 为 `reference`（同状态同 DPR 的 `chrome-fixture.png`，label「Chrome 基准」）、`candidate`（源 `files.image`）、`diff`（源 `files.vsChromeDiff`，label「差异图（vs Chrome）」；绝不用 `-vsOld-diff`）。`pass` 为官方 `vsChrome.pass` 与内部 `irVsOld.pass` 两门合取（旧管线无 `irVsOld` 时只看官方门；任一门为 `false` 即 `false` 并写 `reason`，全部缺失才 `null`）。`metrics` 取官方门（`paint`/`blob`/`maxBoxDeltaVsChrome`，上限取 `config.officialThresholds`）、内部停稳门（`irVsOld.deltaGt4Pixels`/`maxDelta`，上限取 `config.irVsOldThresholds`）与仅披露项（`nonEdgeMaxDelta`、未涂白 `maxDeltaReference`/`rawDiffGt4Pixels`、`drawCallsTotal`，tone `neutral`）。非文本夹具的 `ink`/`inkMass=notApplicable` 不进 metrics（避免伪造空值），图注由 caveats 说明。`group.note` 与 caveats 标注数据版本（base 主报告状态 vs updated 补充复跑状态），两组不混同。新复制到 `data/raw/render-compare/pixel-gates/`（不放 `screenshots/` 目录，外层根 `.gitignore` 忽略 `screenshots/`）并登记 `pixel-gates-results.json` 与 `PIXEL-GATES-REPORT.md`（存在时）raw 副本；未被选用的 `-vsOld-diff.png` 不复制。
 3. **`batch-prototype-initial` / `batch-prototype-updated`**：源 `reports/m1/batch-prototype.json`（+ `BATCH-PROTOTYPE-REPORT.md`），复用现有 `data/raw/experiments/m1/` 已收的 `batch-prototype/dpr1|dpr2/{fixture,prototype,diff}{,-updated}.png`，不重复复制。每 DPR 一条 × 两状态共 4 条；`views` 按源 `dpr.<n>.screenshots` 取 `fixture*`（label「fixture 基准（Chrome 参照页）」）/ `prototype*`（label「WebGL2 批原型」）/ `diff*`（label「差异图」）。源报告以同机 Chrome 渲染的 `fixture.html` 为参照（不是原版游戏 golden），故 label 不误称裸「Chrome 基准」以外的含义。源 `summary.pixelDiff`（回退 `dpr.<n>.diff`）未设像素差硬门布尔，故 `pass: null` + 固定 `reason` 说明未判定，`metrics`（`paintDiffRatio` 百分比、`diffGt4Pixels`、`maxDelta`、连通块数/最大块、`pixelmatchCount`）tone 一律 `neutral`。
+
+4. **`switch-lab`**：源为 switch-lab 仓 `data/report.json`（经 `--switch-lab-root` / `SWITCH_LAB_ROOT` 指定，默认探测 `../games/switch-lab`、`../switch-lab` 首个含 `data/report.json` 者；都缺失则整组跳过）。逐 case 一条（当前 199 例），`id` 为 `"switch-lab:" + item.id`，`title` 为 `"#" + item.number + " " + item.id`，`pass` 为 `Boolean(item.pass)`，`reason` 取源 `reason`（通过且源原值为空时为 `null`）。`views` 为原版 Chrome（`reference.png`）/ typora 适配版（`typora.png`）/ 差异图（`typora-diff.png`），标签依次「原版 Chrome」/「typora 适配版」/「差异图」，文件缺失只放存在的并在 caveats 注明「缺失视图（源未提供，未造图）」，绝不造图。`metrics` 取源真实字段：`paint`（百分比，源值×100 保留 4 位小数，上限取 `gate.paintMax` 换算百分比）、`连通块`（`blob` px，上限 `gate.blobMax`）、`墨迹`（`ink`，上限 `gate.inkMax`）、`矩形`（`rects/compared`，`rects>0` 时 tone=`warn` 否则 `good`）、`最大偏差`（`maxDelta` 保留 1 位小数 px，超 `gate.tolerance` 时 `warn` 否则 `good`）；`gate` 从源 `report.gate` 读取，不硬编码阈值。额外可选字段（组内 case 专有）：`number`（源 `item.number`）、`source`（源 `item.source.{html,css,js}` 原样字符串，仅 CRLF→LF 规范化、不截断、不脱敏改写，UI 必须以 textContent 方式渲染）、`worst`（源 `item.worst` 前 6 项，仅留 `{delta,cls,id,path}`，字符经脱敏，`path` 为 DOM 选择器路径原样保留）。PNG 复制到 `data/raw/render-compare/switch-lab/<case-id>/{reference,typora,typora-diff}.png`（原始字节），源 `data/report.json` 按 LF 规范化复制到 `data/raw/render-compare/switch-lab/report.json`；每 case `sources` 至少含该源文件记录（`sourceRel` 固定为 `"Fzcpp/switch-lab data/report.json"`）与三图来源记录。**注意**：`case.source` 是用例源码文本而非机器路径字段，不得用盘符正则误伤 CSS `background:` 后的 `linear-gradient(...)` 等正常文本，本契约的「禁止机器绝对路径」约束适用于 views/metrics/caveats/sources/分组与 worst 等结构化展示字段。分组 `label` 为「switch-lab 判定集（typora 对拍）」，`note` 写明引擎是 typora 对拍原版 Chrome、不是 audit 引擎结果，计数按 cases 实算。
 
 向后兼容：全部渲染源缺失时无 `renderingComparison` 键（如纯 M0a、或只有其他 experiments 源时 `experiments` 布局不变、仅不追加该键）；任一渲染源缺失时对应分组整组跳过（不产空组、不报错），已有分组照常产出。`npm run build` 把 `renderingComparison`（`cases[].views[].src`、`sources[].raw` 等 `data/` 前缀字符串）纳入 raw 指针存在性校验，缺失或越界即报错。
 
