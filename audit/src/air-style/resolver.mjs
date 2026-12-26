@@ -1049,7 +1049,12 @@ function isValidSideTableValue(prop, value, filterOpts) {
     const len = parseLength(text);
     if (!len || len.unit === 'auto' || len.unit === 'none') return false;
     if (len.unit === 'calc') {
-      const res = evaluateCalc(len.expression, filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : {});
+      const baseCtx = filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : {};
+      const viewport = baseCtx.viewport && typeof baseCtx.viewport === 'object' ? baseCtx.viewport : {};
+      const percentBase = prop === 'row-gap'
+        ? (Number.isFinite(Number(viewport.height)) ? Number(viewport.height) : baseCtx.percentBase)
+        : (Number.isFinite(Number(viewport.width)) ? Number(viewport.width) : baseCtx.percentBase);
+      const res = evaluateCalc(len.expression, { ...baseCtx, percentBase });
       return !!(res && res.unit === 'px' && Number.isFinite(res.value) && res.value >= 0);
     }
     return len.value >= 0;
@@ -1069,15 +1074,15 @@ function isValidSideTableValue(prop, value, filterOpts) {
   return true;
 }
 
-function isValidSideTableShorthand(prop, value) {
+function isValidSideTableShorthand(prop, value, filterOpts) {
   if (prop === 'place-items' || prop === 'place-self') return expandShorthand(prop, value) !== null;
   if (prop === 'grid-column' || prop === 'grid-row' || prop === 'grid-area') return expandShorthand(prop, value) !== null;
   if (prop === 'grid-template') return expandShorthand(prop, value) !== null;
   if (prop === 'gap' || prop === 'grid-gap') {
     const expanded = expandShorthand(prop, value);
     if (!expanded) return false;
-    return isValidSideTableValue('row-gap', expanded['row-gap'])
-      && isValidSideTableValue('column-gap', expanded['column-gap']);
+    return isValidSideTableValue('row-gap', expanded['row-gap'], filterOpts)
+      && isValidSideTableValue('column-gap', expanded['column-gap'], filterOpts);
   }
   return true;
 }
@@ -1338,7 +1343,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
         continue;
       }
       if (isShorthand(prop)) {
-        if (isValidSideTableShorthand(prop, value)) accepted.set(prop, d);
+        if (isValidSideTableShorthand(prop, value, sideFilterOpts)) accepted.set(prop, d);
         continue;
       }
       if (isValidSideTableValue(prop, value, sideFilterOpts)) accepted.set(prop, d);
@@ -1640,12 +1645,12 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   const rowGapRaw = effective.get('row-gap');
   if (rowGapRaw !== undefined && rowGapRaw.trim().toLowerCase() !== 'normal') {
     const px = resolvePxValue(rowGapRaw, fontSize, remBase, viewport, viewport.height);
-    if (px !== null) writeStyleF32(rec, STYLE_U32.GAP_Y, px);
+    if (px !== null && Number.isFinite(px) && px >= 0) writeStyleF32(rec, STYLE_U32.GAP_Y, px);
   }
   const colGapRaw = effective.get('column-gap');
   if (colGapRaw !== undefined && colGapRaw.trim().toLowerCase() !== 'normal') {
     const px = resolvePxValue(colGapRaw, fontSize, remBase, viewport, viewport.width);
-    if (px !== null) writeStyleF32(rec, STYLE_U32.GAP_X, px);
+    if (px !== null && Number.isFinite(px) && px >= 0) writeStyleF32(rec, STYLE_U32.GAP_X, px);
   }
 
   const opacityRaw = effective.get('opacity');

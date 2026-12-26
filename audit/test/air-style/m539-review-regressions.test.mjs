@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { STYLE_U32, readStyleF32 } from '../../src/air-contracts/style-contract.mjs';
 import {
   expandShorthand,
   parseClipPath,
@@ -500,4 +501,50 @@ test('R2 P2-5 malformed object-position calc does not override valid lower-prior
   assert.equal(r.getBoxExtras(bad).objectPosition, 'left top');
   assert.equal(r.getBoxExtras(bad2).objectPosition, 'left top');
   assert.equal(r.getBoxExtras(good).objectPosition, 'calc(50% - 20px) center');
+});
+
+test('R3 P2-1 gap shorthand calc resolves em against own font-size and vw against viewport', () => {
+  const r = new StyleResolver();
+  r.setRules([
+    { selector: '.p', declarations: { fontSize: '10px' } },
+    { selector: '.g', declarations: { display: 'grid', gap: '8px' } },
+  ]);
+  const emGap = el('div', { className: 'g', style: { fontSize: '40px', gap: 'calc(1em - 20px)' } });
+  const emGridGap = el('div', { className: 'g', style: { fontSize: '40px', gridGap: 'calc(1em - 20px)' } });
+  const vwGap = el('div', { className: 'g', style: { gap: 'calc(10vw - 20px)' } });
+  const parent = el('div', { className: 'p', children: [emGap, emGridGap, vwGap] });
+  const res = r.resolveTree(parent, { viewport: { width: 1440, height: 900 } });
+
+  assert.deepEqual([r.getGridStyle(emGap).rowGap, r.getGridStyle(emGap).columnGap], [20, 20]);
+  assert.deepEqual([r.getGridStyle(emGridGap).rowGap, r.getGridStyle(emGridGap).columnGap], [20, 20]);
+  assert.deepEqual([r.getGridStyle(vwGap).rowGap, r.getGridStyle(vwGap).columnGap], [124, 124]);
+  assert.equal(readStyleF32(res.styles.get(emGap), STYLE_U32.GAP_Y), 20);
+  assert.equal(readStyleF32(res.styles.get(emGap), STYLE_U32.GAP_X), 20);
+  assert.equal(readStyleF32(res.styles.get(vwGap), STYLE_U32.GAP_Y), 124);
+});
+
+test('R3 P2-1 negative gap and axis-mismatched row-gap calc do not override or write negative slots', () => {
+  const r = new StyleResolver();
+  r.setRules([
+    { selector: '.p', declarations: { fontSize: '10px' } },
+    { selector: '.g', declarations: { display: 'grid', gap: '8px' } },
+    { selector: '.row', declarations: { display: 'grid', gap: '8px 9px' } },
+  ]);
+  const negGap = el('div', { className: 'g', style: { fontSize: '10px', gap: 'calc(1em - 15px)' } });
+  const negRow = el('div', { className: 'g', style: { rowGap: 'calc(50% - 500px)' } });
+  const posRow = el('div', { className: 'g', style: { rowGap: 'calc(60% - 500px)' } });
+  const negCol = el('div', { className: 'row', style: { columnGap: 'calc(60% - 900px)' } });
+  const parent = el('div', { className: 'p', children: [negGap, negRow, posRow, negCol] });
+  const res = r.resolveTree(parent, { viewport: { width: 1440, height: 900 } });
+
+  assert.deepEqual([r.getGridStyle(negGap).rowGap, r.getGridStyle(negGap).columnGap], [8, 8]);
+  assert.deepEqual([r.getGridStyle(negRow).rowGap, r.getGridStyle(negRow).columnGap], [8, 8]);
+  assert.equal(r.getGridStyle(posRow).rowGap, 40);
+  assert.equal(r.getGridStyle(posRow).columnGap, 8);
+  assert.deepEqual([r.getGridStyle(negCol).rowGap, r.getGridStyle(negCol).columnGap], [8, 9]);
+  assert.equal(readStyleF32(res.styles.get(negGap), STYLE_U32.GAP_Y), 8);
+  assert.equal(readStyleF32(res.styles.get(negGap), STYLE_U32.GAP_X), 8);
+  assert.equal(readStyleF32(res.styles.get(negRow), STYLE_U32.GAP_Y), 8);
+  assert.equal(readStyleF32(res.styles.get(posRow), STYLE_U32.GAP_Y), 40);
+  assert.equal(readStyleF32(res.styles.get(negCol), STYLE_U32.GAP_X), 9);
 });
