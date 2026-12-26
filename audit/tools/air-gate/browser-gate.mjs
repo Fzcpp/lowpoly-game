@@ -15,13 +15,19 @@
  * - close() -> optional cleanup, called only when config.closeDriver === true.
  *
  * Gate policy & config fields (all optional unless noted):
- * - canvasId (default 'air-canvas'); canvas id is checked when the probe reports
- *   canvasId or config.requireCanvasId === true (or explicitly false to skip).
- *   Zero-DOM always requires queryLog array, canvasCount=1, visibleCanvasCount=1,
- *   canvasVisible=true, canvas/canvases objects and positive backing + CSS client sizes.
+ * - canvasId (default 'air-canvas'): the single visible screen canvas must have
+ *   this exact non-empty id, consistent across canvasId, canvas.id and every
+ *   canvases[i].id. Nested probe.zeroDom fields, when present, must be plain data
+ *   that agree with the top-level probe fields (never masking missing top-level
+ *   channels or overriding them). Zero-DOM always requires queryLog array,
+ *   visibleNonCanvas array, canvasCount=1, visibleCanvasCount=1, canvasVisible=true,
+ *   probe.canvas and canvases[i] plain objects with id/visible/width/height/
+ *   clientWidth/clientHeight (all positive and matching top-level sizes).
  * - requireReady (default true), requireRenderedRuns (default true), minFrameCount
  * - requireZeroConsoleErrors (default: fail when any console error channel is
- *   present and non-zero; explicit true also fails if no channel is available),
+ *   present and non-zero; explicit true also fails if no channel is available).
+ *   When probe.consoleErrorCount (or probe.zeroDom.consoleErrorCount) is reported
+ *   non-null it must be an integer >= 0; negative or non-integer counts fail closed,
  *   maxConsoleErrors (required finite integer >= 0 when requireZeroConsoleErrors === false)
  * - goldenPng / golden: golden PNG bytes (Uint8Array/ArrayBuffer) for pixel gate.
  *   Only when omitted is the pixel gate marked skipped (pass:true, status:'skipped').
@@ -289,6 +295,15 @@ function toStableJson(value, depth = 0) {
   return out;
 }
 
+function jsonValuesEqual(a, b) {
+  if (a === undefined || b === undefined) return a === b;
+  try {
+    return JSON.stringify(toStableJson(a)) === JSON.stringify(toStableJson(b));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Guarded deep copy of an already-inspected value into fresh plain objects and
  * arrays with data properties only (no getters/Proxies). Every read is inside the
@@ -549,11 +564,10 @@ export function collectAirBrowserEvidenceInPage(rawParams) {
 
   let consoleErrorCount = null;
   const consoleCounter = safeCall(() => root.__airConsoleErrorCount, undefined);
-  if (typeof consoleCounter === 'number' && Number.isFinite(consoleCounter) && consoleCounter >= 0) {
+  if (Number.isInteger(consoleCounter) && consoleCounter >= 0) {
     consoleErrorCount = consoleCounter;
   }
 
-  const singleCanvas = canvases.length === 1 ? canvases[0] : null;
   const primaryVisInfo = primaryCanvas ? computedVisibility(primaryCanvas) : null;
   const canvasVisible = primaryVisInfo ? primaryVisInfo.visible : false;
   const primaryBox = primaryCanvas ? describeCanvasBox(primaryCanvas, primaryVisInfo) : null;
@@ -562,7 +576,7 @@ export function collectAirBrowserEvidenceInPage(rawParams) {
     canvasCount: canvasEls.length,
     visibleCanvasCount,
     canvasId: primaryCanvas && typeof primaryCanvas.id === 'string' ? primaryCanvas.id : '',
-    canvas: singleCanvas || primaryBox,
+    canvas: primaryBox,
     canvasWidth: primaryBox ? primaryBox.width : 0,
     canvasHeight: primaryBox ? primaryBox.height : 0,
     canvasClientWidth: primaryBox ? primaryBox.clientWidth : 0,
@@ -997,26 +1011,13 @@ async function runBrowserGateInner(args = {}, maybeConfig) {
   }
 
   // ---- 2. zero-DOM UI gate ----
-  const zeroDomNested = probe && isPlainObjectLike(probe.zeroDom) ? probe.zeroDom : null;
-  const zeroDomSource = zeroDomNested
-    ? {
-        ...probe,
-        ...zeroDomNested,
-        canvasCount: own(zeroDomNested, 'canvasCount') ? zeroDomNested.canvasCount : probe.canvasCount,
-        visibleNonCanvas: own(zeroDomNested, 'visibleNonCanvas') ? zeroDomNested.visibleNonCanvas : (own(probe, 'visibleNonCanvas') ? probe.visibleNonCanvas : probe.visibleNonCanvasElements),
-        queryLog: own(zeroDomNested, 'queryLog') ? zeroDomNested.queryLog : probe.queryLog,
-      }
-    : probe;
-
   const zeroDomReasons = [];
-  const rawCanvasCount = zeroDomSource ? zeroDomSource.canvasCount : undefined;
-  const rawVisibleNonCanvas = zeroDomSource
-    ? (own(zeroDomSource, 'visibleNonCanvas') ? zeroDomSource.visibleNonCanvas : zeroDomSource.visibleNonCanvasElements)
-    : undefined;
-  const rawQueryLog = zeroDomSource && own(zeroDomSource, 'queryLog') ? zeroDomSource.queryLog : undefined;
+  const rawCanvasCount = probe ? probe.canvasCount : undefined;
+  const rawVisibleNonCanvas = probe ? probe.visibleNonCanvas : undefined;
+  const rawQueryLog = probe ? probe.queryLog : undefined;
 
   let zeroDomVerdict = { pass: false, failures: ['zero-DOM evidence unavailable: probe failed'] };
-  if (probeSerializable && zeroDomSource) {
+  if (probeSerializable && probe) {
     zeroDomVerdict = assertNoDomUiEvidence({
       canvasCount: rawCanvasCount,
       visibleNonCanvas: rawVisibleNonCanvas,
@@ -1028,8 +1029,53 @@ async function runBrowserGateInner(args = {}, maybeConfig) {
     if (!Number.isInteger(rawCanvasCount)) {
       zeroDomReasons.push(`canvasCount must be an integer (got ${describeValue(rawCanvasCount)})`);
     }
-    const vnCount = zeroDomSource.visibleNonCanvasCount;
-    if (own(zeroDomSource, 'visibleNonCanvasCount') && vnCount !== undefined) {
+
+    const REQUIRED_ZERODOM_TOP_KEYS = [
+      'canvasCount',
+      'visibleNonCanvas',
+      'queryLog',
+      'canvasId',
+      'canvasVisible',
+      'visibleCanvasCount',
+      'canvas',
+      'canvases',
+      'canvasWidth',
+      'canvasHeight',
+      'canvasClientWidth',
+      'canvasClientHeight',
+    ];
+    for (const key of REQUIRED_ZERODOM_TOP_KEYS) {
+      if (!own(probe, key) || probe[key] === undefined) {
+        zeroDomReasons.push(`missing required zero-DOM field probe.${key} (fail-closed)`);
+      }
+    }
+
+    const ZERODOM_MIRROR_KEYS = new Set([
+      ...REQUIRED_ZERODOM_TOP_KEYS,
+      'visibleNonCanvasCount',
+      'visibleNonCanvasTruncated',
+      'queryLogSource',
+      'canvasRectWidth',
+      'canvasRectHeight',
+      'consoleErrorCount',
+    ]);
+    const zeroDomHasOwn = own(probe, 'zeroDom');
+    const zeroDomNested = zeroDomHasOwn && isPlainObjectLike(probe.zeroDom) ? probe.zeroDom : null;
+    if (zeroDomHasOwn && !zeroDomNested) {
+      zeroDomReasons.push('probe.zeroDom must be a plain object when present (fail-closed)');
+    } else if (zeroDomNested) {
+      for (const key of Object.keys(zeroDomNested)) {
+        if (!ZERODOM_MIRROR_KEYS.has(key)) continue;
+        if (!own(probe, key) || probe[key] === undefined) {
+          zeroDomReasons.push(`probe.zeroDom.${key} is present while top-level probe.${key} is missing (nested evidence cannot mask missing top-level evidence)`);
+        } else if (!jsonValuesEqual(zeroDomNested[key], probe[key])) {
+          zeroDomReasons.push(`probe.zeroDom.${key} conflicts with top-level probe.${key} (fail-closed)`);
+        }
+      }
+    }
+
+    const vnCount = probe.visibleNonCanvasCount;
+    if (own(probe, 'visibleNonCanvasCount')) {
       if (!Number.isInteger(vnCount) || vnCount < 0) {
         zeroDomReasons.push(`visibleNonCanvasCount must be an integer >= 0 (got ${describeValue(vnCount)})`);
       } else if (vnCount > 0) {
@@ -1039,68 +1085,84 @@ async function runBrowserGateInner(args = {}, maybeConfig) {
         zeroDomReasons.push('visibleNonCanvasCount conflicts with empty visibleNonCanvas list (fail-closed)');
       }
     }
-    if (zeroDomSource.visibleNonCanvasTruncated === true) {
+    if (probe.visibleNonCanvasTruncated === true) {
       zeroDomReasons.push('visible non-canvas descriptor list was truncated (non-zero visible non-canvas elements)');
     }
 
-    const probeCanvasObj = isPlainObjectLike(zeroDomSource.canvas) ? zeroDomSource.canvas : null;
-    const canvasesArr = Array.isArray(zeroDomSource.canvases) ? zeroDomSource.canvases : null;
-    const firstCanvasObj = canvasesArr && canvasesArr.length === 1 && isPlainObjectLike(canvasesArr[0])
-      ? canvasesArr[0]
-      : null;
+    const isPosNum = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0;
+    const expectedCanvasId = canvasId;
+    const dimPairs = [
+      ['width', 'canvasWidth'],
+      ['height', 'canvasHeight'],
+      ['clientWidth', 'canvasClientWidth'],
+      ['clientHeight', 'canvasClientHeight'],
+    ];
+
+    if (!own(probe, 'canvasId') || probe.canvasId !== expectedCanvasId) {
+      zeroDomReasons.push(`screen canvas id must be ${JSON.stringify(expectedCanvasId)}, got ${own(probe, 'canvasId') ? describeValue(probe.canvasId) : 'missing'}`);
+    }
+    if (!own(probe, 'canvasVisible') || probe.canvasVisible !== true) {
+      zeroDomReasons.push(`screen canvas must be visible with canvasVisible=true (got ${describeValue(probe.canvasVisible)})`);
+    }
+    if (probe.visibleCanvasCount !== 1) {
+      zeroDomReasons.push(`visibleCanvasCount must be 1 (got ${describeValue(probe.visibleCanvasCount)})`);
+    }
+    for (const [, topKey] of dimPairs) {
+      if (!own(probe, topKey) || !isPosNum(probe[topKey])) {
+        zeroDomReasons.push(`screen canvas ${topKey} must be present and a positive finite number, got ${describeValue(probe[topKey])}`);
+      }
+    }
+
+    const probeCanvasObj = isPlainObjectLike(probe.canvas) ? probe.canvas : null;
+    const canvasesArr = Array.isArray(probe.canvases) ? probe.canvases : null;
     if (!probeCanvasObj) {
-      zeroDomReasons.push('canvas object evidence is required (missing or malformed probe.canvas)');
+      zeroDomReasons.push('canvas object evidence is required (missing or non-object probe.canvas)');
     }
     if (canvasesArr) {
       if (canvasesArr.length !== rawCanvasCount) {
-        zeroDomReasons.push(`canvases list length ${canvasesArr.length} conflicts with canvasCount ${rawCanvasCount}`);
+        zeroDomReasons.push(`canvases list length ${canvasesArr.length} conflicts with canvasCount ${describeValue(rawCanvasCount)}`);
       }
     } else {
-      zeroDomReasons.push('canvases array evidence is required (missing probe.canvases)');
+      zeroDomReasons.push('canvases array evidence is required (missing or non-array probe.canvases)');
     }
 
-    const resolvedCanvasId = typeof zeroDomSource.canvasId === 'string'
-      ? zeroDomSource.canvasId
-      : (probeCanvasObj && typeof probeCanvasObj.id === 'string'
-          ? probeCanvasObj.id
-          : (firstCanvasObj && typeof firstCanvasObj.id === 'string' ? firstCanvasObj.id : null));
-    const strictCanvasId = config.requireCanvasId === true || (typeof resolvedCanvasId === 'string' && resolvedCanvasId !== '' && config.requireCanvasId !== false);
-    if (strictCanvasId && resolvedCanvasId !== canvasId) {
-      zeroDomReasons.push(`screen canvas id must be ${JSON.stringify(canvasId)}, got ${describeValue(resolvedCanvasId)}`);
+    const checkCanvasDescriptor = (desc, label) => {
+      if (!isPlainObjectLike(desc)) {
+        zeroDomReasons.push(`${label} must be a plain canvas descriptor object (got ${describeValue(desc)})`);
+        return;
+      }
+      if (!own(desc, 'id') || desc.id !== expectedCanvasId) {
+        zeroDomReasons.push(`${label}.id must be ${JSON.stringify(expectedCanvasId)}, got ${own(desc, 'id') ? describeValue(desc.id) : 'missing'}`);
+      }
+      if (!own(desc, 'visible') || desc.visible !== true) {
+        zeroDomReasons.push(`${label}.visible must be present and true, got ${own(desc, 'visible') ? describeValue(desc.visible) : 'missing'}`);
+      }
+      for (const [descKey, topKey] of dimPairs) {
+        const value = own(desc, descKey) ? desc[descKey] : undefined;
+        if (!isPosNum(value) || value !== probe[topKey]) {
+          zeroDomReasons.push(`${label}.${descKey} must be present, positive and equal to probe.${topKey} (got ${describeValue(value)} vs ${describeValue(probe[topKey])})`);
+        }
+      }
+      if (own(desc, 'rectWidth') || own(desc, 'rectHeight')) {
+        if (!isPosNum(desc.rectWidth) || !isPosNum(desc.rectHeight)) {
+          zeroDomReasons.push(`${label} getBoundingClientRect size must be positive (got ${describeValue(desc.rectWidth)} x ${describeValue(desc.rectHeight)})`);
+        }
+      }
+    };
+
+    if (own(probe, 'canvas')) checkCanvasDescriptor(probe.canvas, 'probe.canvas');
+    if (canvasesArr) {
+      for (let i = 0; i < canvasesArr.length; i++) {
+        checkCanvasDescriptor(canvasesArr[i], `probe.canvases[${i}]`);
+      }
     }
 
-    const canvasVisFlags = [zeroDomSource.canvasVisible];
-    if (probeCanvasObj && own(probeCanvasObj, 'visible')) canvasVisFlags.push(probeCanvasObj.visible);
-    if (firstCanvasObj && own(firstCanvasObj, 'visible')) canvasVisFlags.push(firstCanvasObj.visible);
-    if (!own(zeroDomSource, 'canvasVisible') || canvasVisFlags.some((v) => v !== true)) {
-      zeroDomReasons.push(`screen canvas must be visible with canvasVisible=true (got ${canvasVisFlags.map(String).join(', ')})`);
-    }
-    if (zeroDomSource.visibleCanvasCount !== 1) {
-      zeroDomReasons.push(`visibleCanvasCount must be 1 (got ${describeValue(zeroDomSource.visibleCanvasCount)})`);
-    }
-
-    const isPosNum = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0;
-    if (!isPosNum(zeroDomSource.canvasWidth) || (probeCanvasObj && own(probeCanvasObj, 'width') && (!isPosNum(probeCanvasObj.width) || probeCanvasObj.width !== zeroDomSource.canvasWidth))) {
-      zeroDomReasons.push(`screen canvas backing canvasWidth must be present and a positive finite number (consistent with canvas.width), got ${describeValue(zeroDomSource.canvasWidth)}`);
-    }
-    if (!isPosNum(zeroDomSource.canvasHeight) || (probeCanvasObj && own(probeCanvasObj, 'height') && (!isPosNum(probeCanvasObj.height) || probeCanvasObj.height !== zeroDomSource.canvasHeight))) {
-      zeroDomReasons.push(`screen canvas backing canvasHeight must be present and a positive finite number (consistent with canvas.height), got ${describeValue(zeroDomSource.canvasHeight)}`);
-    }
-    if (!isPosNum(zeroDomSource.canvasClientWidth) || (probeCanvasObj && own(probeCanvasObj, 'clientWidth') && (!isPosNum(probeCanvasObj.clientWidth) || probeCanvasObj.clientWidth !== zeroDomSource.canvasClientWidth))) {
-      zeroDomReasons.push(`screen canvas CSS layout canvasClientWidth must be present and > 0 (consistent with canvas.clientWidth), got ${describeValue(zeroDomSource.canvasClientWidth)}`);
-    }
-    if (!isPosNum(zeroDomSource.canvasClientHeight) || (probeCanvasObj && own(probeCanvasObj, 'clientHeight') && (!isPosNum(probeCanvasObj.clientHeight) || probeCanvasObj.clientHeight !== zeroDomSource.canvasClientHeight))) {
-      zeroDomReasons.push(`screen canvas CSS layout canvasClientHeight must be present and > 0 (consistent with canvas.clientHeight), got ${describeValue(zeroDomSource.canvasClientHeight)}`);
-    }
-
-    const hasRectEvidence = own(zeroDomSource, 'canvasRectWidth') || own(zeroDomSource, 'canvasRectHeight')
-      || (probeCanvasObj && (own(probeCanvasObj, 'rectWidth') || own(probeCanvasObj, 'rectHeight')));
-    if (hasRectEvidence) {
-      const rectWidths = [zeroDomSource.canvasRectWidth, probeCanvasObj && probeCanvasObj.rectWidth].filter((v) => v !== undefined);
-      const rectHeights = [zeroDomSource.canvasRectHeight, probeCanvasObj && probeCanvasObj.rectHeight].filter((v) => v !== undefined);
-      if (rectWidths.some((w) => typeof w !== 'number' || !Number.isFinite(w) || w <= 0)
-        || rectHeights.some((h) => typeof h !== 'number' || !Number.isFinite(h) || h <= 0)) {
-        zeroDomReasons.push(`screen canvas getBoundingClientRect size must be positive, got ${rectWidths.map(describeValue).join(',')} x ${rectHeights.map(describeValue).join(',')}`);
+    if (own(probe, 'canvasRectWidth') || own(probe, 'canvasRectHeight')) {
+      if (!isPosNum(probe.canvasRectWidth) || !isPosNum(probe.canvasRectHeight)) {
+        zeroDomReasons.push(`screen canvas getBoundingClientRect size must be positive, got ${describeValue(probe.canvasRectWidth)} x ${describeValue(probe.canvasRectHeight)}`);
+      } else if (probeCanvasObj && (own(probeCanvasObj, 'rectWidth') || own(probeCanvasObj, 'rectHeight'))
+        && (probeCanvasObj.rectWidth !== probe.canvasRectWidth || probeCanvasObj.rectHeight !== probe.canvasRectHeight)) {
+        zeroDomReasons.push('probe.canvas rect size conflicts with top-level canvasRectWidth/canvasRectHeight');
       }
     }
   } else {
@@ -1299,12 +1361,23 @@ async function runBrowserGateInner(args = {}, maybeConfig) {
   const consoleErrorCountFromDriver = consoleErrorsCounted;
   if (consoleChannelError) consoleReasons.push(consoleChannelError);
   if (pageErrorChannelFailure) consoleReasons.push(pageErrorChannelFailure);
+  if (!probeSerializable || !probe) {
+    consoleReasons.push('probe evidence missing or not JSON-serializable; cannot verify probe.consoleErrorCount (fail-closed)');
+  }
 
-  const inPageConsoleCount = probe && typeof probe.consoleErrorCount === 'number' && Number.isFinite(probe.consoleErrorCount)
-    ? probe.consoleErrorCount
-    : null;
-  if (probe && probe.consoleErrorCount !== undefined && probe.consoleErrorCount !== null && inPageConsoleCount === null) {
-    consoleReasons.push(`probe consoleErrorCount must be a finite non-negative number, got ${describeValue(probe.consoleErrorCount)}`);
+  const consoleCountSources = [];
+  if (probe && own(probe, 'consoleErrorCount')) consoleCountSources.push(['probe.consoleErrorCount', probe.consoleErrorCount]);
+  if (probe && isPlainObjectLike(probe.zeroDom) && own(probe.zeroDom, 'consoleErrorCount')) {
+    consoleCountSources.push(['probe.zeroDom.consoleErrorCount', probe.zeroDom.consoleErrorCount]);
+  }
+  let inPageConsoleCount = null;
+  for (const [label, value] of consoleCountSources) {
+    if (value === null) continue;
+    if (Number.isInteger(value) && value >= 0) {
+      inPageConsoleCount = inPageConsoleCount === null ? value : Math.max(inPageConsoleCount, value);
+    } else {
+      consoleReasons.push(`${label} must be a finite integer >= 0, got ${describeValue(value)}`);
+    }
   }
 
   const driverErrorsCount = pageErrorsCount;
