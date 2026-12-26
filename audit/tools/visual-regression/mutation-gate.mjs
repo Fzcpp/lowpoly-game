@@ -308,7 +308,7 @@ function pageMutationMain(mutId) {
     }
   }
 
-  function startAdapterSettledGuard(onApply, markAppliedAt) {
+  function startIntervalGuard(onApply, markAppliedAt) {
     var appliedOnce = false;
     var threshold = typeof markAppliedAt === 'number' ? markAppliedAt : 3200;
     var timer = setInterval(function () {
@@ -387,36 +387,71 @@ function pageMutationMain(mutId) {
     return;
   }
 
+  function wrapAdapterPublication(transformFn, onReadyFlag) {
+    var current = window.__auditAdapter;
+    var applyTo = function (val) {
+      try {
+        return transformFn(val);
+      } catch (err) {
+        window.__mutationLastError = String(err && err.message ? err.message : err);
+        return val;
+      }
+    };
+    try {
+      var desc = Object.getOwnPropertyDescriptor(window, '__auditAdapter');
+      if (!desc || desc.configurable !== false) {
+        current = applyTo(current);
+        Object.defineProperty(window, '__auditAdapter', {
+          configurable: true,
+          enumerable: true,
+          get: function () { return current; },
+          set: function (next) { current = applyTo(next); },
+        });
+      }
+    } catch (err) {
+      window.__mutationWrapError = String(err && err.message ? err.message : err);
+    }
+    current = applyTo(current);
+    setInterval(function () {
+      current = applyTo(current);
+      try {
+        if (window.__auditAdapter !== current) window.__auditAdapter = current;
+      } catch (e) { /* ignore */ }
+      if (onReadyFlag && !window.__mutationApplied && onReadyFlag()) {
+        window.__mutationApplied = true;
+      }
+    }, 50);
+    if (!onReadyFlag || onReadyFlag()) window.__mutationApplied = true;
+  }
+
   if (mutId === 'missing-texts') {
     var toRemove = [];
-    startAdapterSettledGuard(function (adapter) {
-      if (!Array.isArray(adapter.renderedText)) return;
+    var drop = null;
+    wrapAdapterPublication(function (adapter) {
+      if (!adapter || typeof adapter !== 'object') return adapter;
+      if (!Array.isArray(adapter.renderedText)) return adapter;
       if (toRemove.length === 0) {
         var eligible = [];
         for (var i = 0; i < adapter.renderedText.length; i += 1) {
           var it = adapter.renderedText[i];
-          var t = it && typeof it.text === 'string' ? it.text.trim() : '';
-          if (t.length >= 2) eligible.push(t);
+          var t = it && typeof it.text === 'string' ? it.text.replace(/\s+/g, ' ').trim() : '';
+          if (t.length >= 2 && eligible.indexOf(t) === -1) eligible.push(t);
         }
+        if (eligible.length === 0) return adapter;
         var pickedIdx = [];
         for (var k = 0; k < eligible.length; k += 2) pickedIdx.push(k);
         var minPick = Math.min(2, eligible.length);
         for (var m = 0; m < eligible.length && pickedIdx.length < minPick; m += 1) {
           if (pickedIdx.indexOf(m) === -1) pickedIdx.push(m);
         }
-        var seen = {};
-        for (var j = 0; j < pickedIdx.length; j += 1) {
-          var txt = eligible[pickedIdx[j]];
-          if (!seen[txt]) { seen[txt] = true; toRemove.push(txt); }
-        }
+        for (var j = 0; j < pickedIdx.length; j += 1) toRemove.push(eligible[pickedIdx[j]]);
+        drop = {};
+        for (var d = 0; d < toRemove.length; d += 1) drop[toRemove[d]] = true;
         window.__mutRemovedTexts = toRemove.slice();
       }
-      if (toRemove.length === 0) return;
-      var drop = {};
-      for (var d = 0; d < toRemove.length; d += 1) drop[toRemove[d]] = true;
-      adapter.renderedText = adapter.renderedText.filter(function (it) {
-        if (!it || typeof it.text !== 'string') return true;
-        return !drop[it.text.replace(/\s+/g, ' ').trim()];
+      adapter.renderedText = adapter.renderedText.filter(function (item) {
+        if (!item || typeof item.text !== 'string') return true;
+        return !drop[item.text.replace(/\s+/g, ' ').trim()];
       });
       var parents = findDomParentsForTexts(toRemove);
       for (var p = 0; p < parents.length; p += 1) {
@@ -426,7 +461,10 @@ function pageMutationMain(mutId) {
         }
       }
       window.__mutRemovedCount = toRemove.length;
-    }, 3200);
+      return adapter;
+    }, function () {
+      return toRemove.length > 0;
+    });
     return;
   }
 
@@ -436,32 +474,34 @@ function pageMutationMain(mutId) {
       { text: '夔鼍赑屃魍魉', rect: [30, 60, 160, 24], source: 'webgl', occluded: false },
     ];
     for (var f = 0; f < fabItems.length; f += 1) fabItems[f].__mutTag = 'fabricated-label';
-    startAdapterSettledGuard(function (adapter) {
-      if (!Array.isArray(adapter.renderedText)) return;
+    wrapAdapterPublication(function (adapter) {
+      if (!adapter || typeof adapter !== 'object' || !Array.isArray(adapter.renderedText)) return adapter;
       stripTagged(adapter.renderedText, 'fabricated-label');
       for (var i = 0; i < fabItems.length; i += 1) {
         adapter.renderedText.push(Object.assign({}, fabItems[i]));
       }
-    }, 3200);
+      return adapter;
+    }, null);
     return;
   }
 
   if (mutId === 'overlap-pair') {
-    startAdapterSettledGuard(function (adapter) {
+    wrapAdapterPublication(function (adapter) {
+      if (!adapter || typeof adapter !== 'object' || !Array.isArray(adapter.renderedText)) return adapter;
       var rt = adapter.renderedText;
-      if (!Array.isArray(rt)) return;
       stripTagged(rt, 'overlap-pair');
       var pair = [];
       for (var i = 0; i < rt.length; i += 1) {
         var it = rt[i];
-        var r = it && it.rect;
+        if (!it || it.__mutTag) continue;
+        var r = it.rect;
         var valid = Array.isArray(r) && r.length >= 4
           && r.slice(0, 4).every(function (v) { return typeof v === 'number' && isFinite(v); })
           && r[2] > 2 && r[3] > 2;
-        if (it && it.occluded !== true && valid && it.text) pair.push(it);
+        if (it.occluded !== true && valid && it.text) pair.push(it);
         if (pair.length >= 2) break;
       }
-      var a = pair[0];
+      var a = pair[0] || null;
       var b = pair[1] || null;
       var rectA = a ? [a.rect[0], a.rect[1], a.rect[2], a.rect[3]] : [100, 100, 120, 24];
       var rectB = [
@@ -475,12 +515,13 @@ function pageMutationMain(mutId) {
       var t2 = b && String(b.text) !== t1 ? String(b.text) : (t1 + '叠');
       rt.push({ text: t1, rect: rectA, source: src, occluded: false, __mutTag: 'overlap-pair' });
       rt.push({ text: t2, rect: rectB, source: src, occluded: false, __mutTag: 'overlap-pair' });
-    }, 3200);
+      return adapter;
+    }, null);
     return;
   }
 
   if (mutId === 'area-mask-gaming') {
-    startAdapterSettledGuard(function () {
+    startIntervalGuard(function () {
       var badge = document.getElementById('audit-ui-badge');
       if (badge) {
         badge.style.position = 'fixed';
@@ -510,17 +551,9 @@ function pageMutationMain(mutId) {
       textRuns: null,
       drawnTexts: null,
     };
-    var installDegraded = function () {
-      if (window.__auditAdapter !== degradedObj) window.__auditAdapter = degradedObj;
-    };
-    installDegraded();
-    var timer = setInterval(function () {
-      installDegraded();
-      if (performance.now() >= 3200 && !window.__mutationApplied) {
-        window.__mutationApplied = true;
-      }
-    }, 100);
-    setTimeout(function () { clearInterval(timer); installDegraded(); }, 30000);
+    wrapAdapterPublication(function () {
+      return degradedObj;
+    }, null);
     window.__mutDegradedInstalled = true;
     return;
   }
