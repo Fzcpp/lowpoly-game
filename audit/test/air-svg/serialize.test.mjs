@@ -941,3 +941,106 @@ test('R3-P1-2: generic presentation attributes reject external resource function
   assert.match(safeOut, /marker-start="url\(#arrow\)" marker-mid="url\(#dot\)" marker-end="url\(#arrow2\)"/);
   assert.match(safeOut, /filter="url\(#blur\)" mask="url\(#mask\)" data-kind="icon" aria-label="ok"/);
 });
+
+test('R4-P1-1: XML-invalid characters are stripped before CSS scanning so split url()/@import/image-set() tokens cannot form', () => {
+  const doc = makeDoc();
+  const ff = String.fromCharCode(0x0c);
+  const fffe = String.fromCharCode(0xfffe);
+  const ffff = String.fromCharCode(0xffff);
+  const del = String.fromCharCode(0x7f);
+  const fdd0 = String.fromCharCode(0xfdd0);
+  const astral = String.fromCodePoint(0x1fffe);
+
+  const stylePayloads = [
+    '.a { fill: u' + fffe + 'rl(https://evil.example/style.svg#g); }',
+    '.a { fill: u' + ffff + 'rl(https://evil.example/style2.svg#g); }',
+    '.a { fill: u' + ff + 'rl(https://evil.example/style3.svg#g); }',
+    '.a { fill: u' + del + 'rl(https://evil.example/style4.svg#g); }',
+    '.a { fill: u' + fdd0 + 'rl(https://evil.example/style5.svg#g); }',
+    '.a { fill: u' + astral + 'rl(https://evil.example/style6.svg#g); }',
+    '@im' + ff + 'port "https://evil.example/sheet.css";',
+    '.a { background-image: image-' + ff + 'set("https://evil.example/a.png" 1x); }',
+    '.a { fill: url("https://evil.example/' + fffe + 'x.svg#g"); }',
+  ];
+  for (const css of stylePayloads) {
+    const svg = parseSvg(
+      doc,
+      `<svg viewBox="0 0 24 24"><style>${css}</style><path d="M0 0"/></svg>`,
+    );
+    const out = serializeSvgNode(svg);
+    assert.doesNotMatch(out, /<style|evil\.example|@import/i, css);
+    assert.match(out, /<path d="M0 0"\/>/, css);
+  }
+  const safeStyle = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><style>.a { fill: red; } /* keep */</style><path d="M0 0"/></svg>',
+  );
+  assert.match(
+    serializeSvgNode(safeStyle),
+    /<style>\.a \{ fill: red; \} \/\* keep \*\/<\/style>/,
+  );
+
+  const attrSvg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24">'
+    + '<path d="M0 0" fill="u' + fffe + 'rl(https://evil.example/paint.svg#g)"/>'
+    + '<path d="M0 0" fill="u' + ff + 'rl(https://evil.example/paint2.svg#g)"/>'
+    + '<path d="M0 0" style="fill: u' + fffe + 'rl(https://evil.example/inline.svg#g)"/>'
+    + '<path d="M0 0" style="stroke: image-' + ff + 'set(&quot;https://evil.example/inline.png&quot; 1x)"/>'
+    + '<rect width="3" cursor="u' + ff + 'rl(https://evil.example/cursor.png), auto"/>'
+    + '<rect width="3" cursor="image-' + ff + 'set(&quot;https://evil.example/c.png&quot; 1x), auto"/>'
+    + '<rect width="3" cursor="u' + fffe + 'rl(https://evil.example/cursor2.png), auto"/>'
+    + '</svg>',
+  );
+  const attrOut = serializeSvgNode(attrSvg);
+  assert.doesNotMatch(attrOut, /evil\.example|image-set|@import/i);
+  assert.equal((attrOut.match(/<path d="M0 0"\/>/g) || []).length, 4);
+  assert.equal((attrOut.match(/<rect width="3"\/>/g) || []).length, 3);
+
+  const safeAttrs = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24">'
+    + '<path d="M0 0" fill="url(#grad)" style="stroke: url(#line)"/>'
+    + '<rect width="3" cursor="url(#frag), auto"/>'
+    + '<rect width="3" cursor="image-set(\'#grad\' 1x), auto"/>'
+    + '</svg>',
+  );
+  const safeAttrOut = serializeSvgNode(safeAttrs);
+  assert.match(
+    safeAttrOut,
+    /<path d="M0 0" fill="url\(#grad\)" style="stroke: url\(#line\)"\/>/,
+  );
+  assert.match(safeAttrOut, /cursor="url\(#frag\), auto"/);
+  assert.match(safeAttrOut, /cursor="image-set\('#grad' 1x\), auto"/);
+});
+
+test('R4-P1-1: opts.color and resolveStyle reject or drop XML-invalid split payloads', () => {
+  const doc = makeDoc();
+  const ff = String.fromCharCode(0x0c);
+  const fffe = String.fromCharCode(0xfffe);
+  const ffff = String.fromCharCode(0xffff);
+  const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path d="M0 0" fill="red"/></svg>');
+  for (const color of [
+    'u' + fffe + 'rl(https://evil.example/color)',
+    'u' + ffff + 'rl(https://evil.example/color2)',
+    'u' + ff + 'rl(https://evil.example/color3)',
+  ]) {
+    assert.throws(() => serializeSvgNode(svg, { color }), /safe CSS color/);
+  }
+  const out = serializeSvgNode(svg, {
+    color: '#123456',
+    resolveStyle: () => ({
+      fill: 'u' + fffe + 'rl(https://evil.example/rs.svg#g)',
+      stroke: 'u' + ff + 'rl(https://evil.example/rs2.svg#g)',
+      color: 'u' + fffe + 'rl(https://evil.example/rs3)',
+    }),
+  });
+  assert.doesNotMatch(out, /evil\.example/);
+  assert.match(out, /<path d="M0 0" fill="red"\/>/);
+  assert.match(out, /color="#123456"/);
+
+  const safe = serializeSvgNode(svg, {
+    resolveStyle: () => ({ fill: 'url(#grad)', stroke: 'rgb(1, 2, 3)', color: '#00ff00' }),
+  });
+  assert.match(safe, /fill="url\(#grad\)" stroke="rgb\(1, 2, 3\)" color="#00ff00"/);
+});

@@ -160,6 +160,39 @@ function hasUnpairedSurrogate(s) {
   return false;
 }
 
+function isXmlNoncharacter(cp) {
+  return (cp >= 0xfdd0 && cp <= 0xfdef)
+    || (cp <= 0x10ffff && (cp & 0xffff) >= 0xfffe);
+}
+
+function isXmlSafeBmpCode(code) {
+  return code === 0x9 || code === 0xa || code === 0xd
+    || (code >= 0x20 && code <= 0x7e)
+    || (code >= 0x80 && code <= 0xd7ff)
+    || (code >= 0xe000 && code <= 0xfffd
+      && !(code >= 0xfdd0 && code <= 0xfdef));
+}
+
+function hasXmlInvalidChar(value) {
+  const raw = String(value ?? '');
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        const cp = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        if (isXmlNoncharacter(cp)) return true;
+        i += 1;
+        continue;
+      }
+      return true;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) return true;
+    if (!isXmlSafeBmpCode(code)) return true;
+  }
+  return false;
+}
+
 function xmlSafeText(value) {
   const raw = String(value ?? '');
   if (hasUnpairedSurrogate(raw)) {
@@ -168,16 +201,13 @@ function xmlSafeText(value) {
   let out = '';
   for (let i = 0; i < raw.length; i += 1) {
     const code = raw.charCodeAt(i);
-    if (code === 0x9 || code === 0xa || code === 0xd
-      || (code >= 0x20 && code <= 0xd7ff)
-      || (code >= 0xe000 && code <= 0xfffd)) {
-      out += raw[i];
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const cp = 0x10000 + ((code - 0xd800) << 10) + (raw.charCodeAt(i + 1) - 0xdc00);
+      if (!isXmlNoncharacter(cp)) out += raw[i] + raw[i + 1];
+      i += 1;
       continue;
     }
-    if (code >= 0xd800 && code <= 0xdbff) {
-      out += raw[i] + raw[i + 1];
-      i += 1;
-    }
+    if (isXmlSafeBmpCode(code)) out += raw[i];
   }
   return out;
 }
@@ -403,7 +433,9 @@ function attrEntries(node) {
 
 function nodeAttrValue(node, lowerName) {
   for (const [k, v] of attrEntries(node)) {
-    if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
+    if (String(k).toLowerCase() === lowerName) {
+      return xmlSafeText(v == null ? '' : v);
+    }
   }
   return null;
 }
@@ -975,6 +1007,7 @@ function sanitizeCssPaintValue(raw) {
     if (!Number.isFinite(raw)) return null;
     s = String(raw);
   } else if (typeof raw === 'string') {
+    if (hasXmlInvalidChar(raw)) return null;
     s = raw.trim();
   } else {
     return null;
@@ -988,7 +1021,7 @@ function sanitizeCssPaintValue(raw) {
 }
 
 function sanitizeCssDeclarationValue(raw) {
-  const s = String(raw ?? '').trim();
+  const s = xmlSafeText(raw).trim();
   if (!s) return null;
   if (/[;{}]/.test(s)) return null;
   if (s.includes('/*') || s.includes('*/')) return null;
@@ -1011,7 +1044,7 @@ function sanitizeCssDeclarationValue(raw) {
 }
 
 function isSafeAttrValue(nameLower, rawValue) {
-  const value = rawValue == null ? '' : String(rawValue);
+  const value = xmlSafeText(rawValue == null ? '' : rawValue);
   if (nameLower === 'xml:base') return false;
   if (URL_ATTRS.has(nameLower)) return isSafeUrlAttrValue(value);
   if (CSS_PRESENTATION_ATTRS.has(nameLower)) {
@@ -1055,7 +1088,7 @@ function buildAttrMap(node, ctx) {
         continue;
       }
     }
-    const value = rawValue == null ? '' : String(rawValue);
+    const value = xmlSafeText(rawValue == null ? '' : rawValue);
     if (!isSafeAttrValue(lower, value)) continue;
     if (map.has(lower)) continue;
     if (lower === 'xlink:href') ctx.usesXlink = true;
@@ -1091,7 +1124,7 @@ function indexOfTopColon(s) {
 function parseStyleDecls(text) {
   const out = [];
   if (typeof text !== 'string' || !text) return out;
-  const clean = stripCssComments(text);
+  const clean = stripCssComments(xmlSafeText(text));
   let depth = 0;
   let quote = null;
   let cur = '';
@@ -1494,10 +1527,11 @@ function normalizeColorCandidate(v) {
 }
 
 function serializeStyleElement(node, ctx, tag) {
-  let text = '';
+  let rawText = '';
   for (const child of childrenOf(node)) {
-    if (child && child.nodeType === 3) text += textDataOf(child);
+    if (child && child.nodeType === 3) rawText += textDataOf(child);
   }
+  const text = xmlSafeText(rawText);
   const decoded = decodeCssForScan(text);
   if (/@import\b/i.test(decoded)
     || /expression\s*\(/i.test(decoded)

@@ -516,3 +516,36 @@ test('R3-P1-1: rasterize never forwards a comment-inside-url style payload to de
   assert.match(markup, /<rect width="10" height="10"\/>/);
   assert.equal(typeof res.image, 'string');
 });
+
+test('R4-P1-1: rasterize strips XML-invalid characters before sanitizing so split tokens never reach decodeImage', async () => {
+  const doc = makeDoc();
+  const ff = String.fromCharCode(0x0c);
+  const fffe = String.fromCharCode(0xfffe);
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24">'
+    + '<style>.a { cursor: u' + fffe + 'rl(https://evil.example/c.png); }</style>'
+    + '<path d="M0 0" fill="u' + fffe + 'rl(https://evil.example/raster.svg#g)"/>'
+    + '<rect width="3" cursor="image-' + ff + 'set(&quot;https://evil.example/c.png&quot; 1x), auto"/>'
+    + '</svg>',
+  );
+  const { decodeImage, calls } = fakeDecoder();
+  const cache = createSvgRasterCache({ decodeImage });
+  const res = await cache.rasterize(svg, { width: 24, height: 24, dpr: 1 });
+  assert.equal(calls.length, 1);
+  const markup = decodeURIComponent(calls[0].slice('data:image/svg+xml;charset=utf-8,'.length));
+  assert.doesNotMatch(markup, /evil\.example|<style|url\(https|image-set/i);
+  assert.match(markup, /<path d="M0 0"\/>/);
+  assert.match(markup, /<rect width="3"\/>/);
+  assert.equal(res.width, 24);
+  assert.equal(res.height, 24);
+
+  const colorSvg = parseSvg(doc, '<svg viewBox="0 0 24 24"><rect width="3"/></svg>');
+  await assert.rejects(
+    cache.rasterize(colorSvg, { color: 'u' + fffe + 'rl(https://evil.example/color)' }),
+    (err) => err instanceof SvgRasterError
+      && err.code === 'SERIALIZE_FAILED'
+      && err.cause instanceof TypeError,
+  );
+  assert.equal(calls.length, 1);
+});
