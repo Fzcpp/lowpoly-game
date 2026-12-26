@@ -223,7 +223,16 @@ export function createSvgRasterCache(options = {}) {
 
     entry.promise = (async () => {
       try {
-        const src = svgToDataUrl(markup);
+        let src;
+        try {
+          src = svgToDataUrl(markup);
+        } catch (err) {
+          throw new SvgRasterError(
+            'SERIALIZE_FAILED',
+            `createSvgRasterCache.rasterize: failed to encode SVG data URL (${err && err.message ? err.message : String(err)})`,
+            { key, cause: err },
+          );
+        }
         let decoded;
         try {
           decoded = await decodeImage(src, { width, height, dpr });

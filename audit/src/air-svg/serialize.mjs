@@ -22,7 +22,14 @@
  *
  * When resolveStyle supplies fill/stroke/color/opacity for an element, those
  * declarations are removed from the emitted inline style and emitted as
- * presentation attributes instead, so the baked value always wins.
+ * presentation attributes instead, so the baked value always wins. For real
+ * StyleResolver instances, winning `initial`/`unset`/`inherit` (or unresolved
+ * var()) declarations that reset SVG presentation properties are baked to the
+ * property's CSS initial value, and explicit `!important` rules override stale
+ * inline/attribute opacity. A bare StyleRecord carries no cascade provenance,
+ * so its default opacity of 1 does not overwrite an authored opacity; pass the
+ * resolver object (or a plain object with an explicit opacity entry) when an
+ * explicit `opacity: 1` must override authored opacity.
  *
  * Sanitization is fail-closed: invalid tag/attribute names are dropped;
  * script, SMIL animation, foreignObject and embedding elements are dropped
@@ -30,9 +37,13 @@
  * other than validated xlink:href are removed; href/src/xlink:href attributes
  * only survive as #fragment or data:image/* references; CSS url(...) tokens
  * (including unclosed or CSS-escaped forms) must be well-formed local
- * fragments; CSS escapes/comments are decoded before @import/expression/URL
- * checks; a <style> element whose CSS carries imports, external references or
- * script schemes is dropped entirely.
+ * fragments, and image-set()/-webkit-image-set()/image()/src() arguments may
+ * only carry local fragments or safe data:image strings; CSS comments are
+ * recognized only on unescaped `/*` outside strings before escapes are
+ * decoded and @import/expression/URL checks run; a <style> element whose CSS
+ * carries imports, external references or script schemes is dropped entirely.
+ * Text and attribute serialization strips XML 1.0-invalid control characters
+ * and rejects unpaired UTF-16 surrogates.
  *
  * Pure JS: no host builtin imports, no host globals. Duck-typed nodes
  * ({nodeType, tagName/_tagLower, childNodes, _attrs Map, attributes Map,
@@ -40,6 +51,8 @@
  */
 
 import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
+import { matchSelector } from '../air-style/selector.mjs';
+import { matchesMedia } from '../air-style/resolver.mjs';
 import {
   SVG_NS,
   canonicalAttrName,
@@ -114,16 +127,67 @@ const BAKE_PROPS = new Set([
 
 const RECORD_NORMALIZED = Symbol('airSvgRecordNormalized');
 const RECORD_OPACITY_CASCADE = Symbol('airSvgRecordOpacityCascade');
+const RESOLVED_RESETS = Symbol('airSvgResolvedResets');
+const DEFAULT_RESOLVER_VIEWPORT = Object.freeze({ width: 0, height: 0 });
+const RESET_CAPABLE_PROPS = Object.freeze([
+  'fill', 'stroke', 'opacity', 'fill-opacity', 'stroke-opacity', 'stroke-width',
+]);
+const CSS_INITIAL_VALUES = Object.freeze({
+  fill: '#000000',
+  stroke: 'none',
+  opacity: '1',
+  'fill-opacity': '1',
+  'stroke-opacity': '1',
+  'stroke-width': '1px',
+});
+
+function hasUnpairedSurrogate(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      return true;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) return true;
+  }
+  return false;
+}
+
+function xmlSafeText(value) {
+  const raw = String(value ?? '');
+  if (hasUnpairedSurrogate(raw)) {
+    throw new TypeError('serializeSvgNode: text or attribute contains an unpaired UTF-16 surrogate');
+  }
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code === 0x9 || code === 0xa || code === 0xd
+      || (code >= 0x20 && code <= 0xd7ff)
+      || (code >= 0xe000 && code <= 0xfffd)) {
+      out += raw[i];
+      continue;
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      out += raw[i] + raw[i + 1];
+      i += 1;
+    }
+  }
+  return out;
+}
 
 function escapeText(s) {
-  return String(s ?? '')
+  return xmlSafeText(s)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
 }
 
 function escapeAttr(s) {
-  return String(s ?? '')
+  return xmlSafeText(s)
     .replace(/&/g, '&amp;')
     .replace(/"/g, '&quot;')
     .replace(/</g, '&lt;');
@@ -347,6 +411,19 @@ function stripCssComments(text) {
   let i = 0;
   while (i < s.length) {
     const ch = s[i];
+    if (ch === '\\') {
+      // A CSS escape keeps the backslash and the escaped code point together:
+      // `\/` is an escaped slash, not the start of a comment, so `\/*` must
+      // survive comment stripping and be decoded for the safety checks.
+      out += ch;
+      if (i + 1 < s.length) {
+        out += s[i + 1];
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       const q = ch;
       out += ch;
@@ -509,6 +586,210 @@ function scanCssUrls(decoded) {
   return { urls, malformed };
 }
 
+const RESOURCE_FN_NAMES = new Set(['image-set', 'image', 'src']);
+
+function normalizeResourceFunctionName(ident) {
+  let name = String(ident ?? '').toLowerCase();
+  if (/^-(?:webkit|moz|ms|o)-/.test(name)) {
+    name = name.replace(/^-(?:webkit|moz|ms|o)-/, '');
+  }
+  return RESOURCE_FN_NAMES.has(name) ? name : null;
+}
+
+function resourceArgIsUnsafe(value, allowDataImage) {
+  const probe = normalizeUrlProbe(value);
+  if (isSafeFragmentUrl(probe)) return false;
+  if (allowDataImage && isSafeDataImageUrl(probe)) return false;
+  return true;
+}
+
+function isAllowedResourceBareToken(token) {
+  const t = String(token ?? '');
+  if (!t) return false;
+  if (t.startsWith('#')) return isSafeFragmentUrl(t);
+  if (/^\d+(?:\.\d+)?(?:x|dppx|dpi|dpcm)?$/i.test(t)) return true;
+  return /^[A-Za-z][A-Za-z0-9-]*$/.test(t);
+}
+
+function validateResourceFunctionArgs(inner, allowDataImage, depth = 0) {
+  if (depth > 16) return false;
+  const s = String(inner ?? '');
+  const len = s.length;
+  let i = 0;
+  while (i < len) {
+    const ch = s[i];
+    if (/\s/.test(ch) || ch === ',') {
+      i += 1;
+      continue;
+    }
+    if (ch === ')') return false;
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      let j = i + 1;
+      let val = '';
+      let closed = false;
+      while (j < len) {
+        const c = s[j];
+        if (c === '\\' && j + 1 < len) {
+          val += c + s[j + 1];
+          j += 2;
+          continue;
+        }
+        if (c === q) {
+          closed = true;
+          j += 1;
+          break;
+        }
+        val += c;
+        j += 1;
+      }
+      if (!closed) return false;
+      if (resourceArgIsUnsafe(val, allowDataImage)) return false;
+      i = j;
+      continue;
+    }
+    if (ch === '(') {
+      const close = findMatchingParen(s, i);
+      if (close < 0) return false;
+      if (!validateResourceFunctionArgs(s.slice(i + 1, close), allowDataImage, depth + 1)) {
+        return false;
+      }
+      i = close + 1;
+      continue;
+    }
+    let j = i;
+    while (j < len && !/[\s(),"']/.test(s[j])) j += 1;
+    const token = s.slice(i, j);
+    if (j < len && s[j] === '(') {
+      const close = findMatchingParen(s, j);
+      if (close < 0) return false;
+      const nestedName = token.toLowerCase().replace(/^-(?:webkit|moz|ms|o)-/, '');
+      const nested = s.slice(j + 1, close);
+      if (nestedName === 'type') {
+        // image-set() type() hints carry a MIME type string, never a URL.
+      } else if (nestedName === 'url') {
+        let target = nested.trim();
+        if (target && (target[0] === '"' || target[0] === "'")
+          && target[target.length - 1] === target[0]) {
+          target = target.slice(1, -1);
+        }
+        if (resourceArgIsUnsafe(target, allowDataImage)) return false;
+      } else if (!validateResourceFunctionArgs(nested, allowDataImage, depth + 1)) {
+        return false;
+      }
+      i = close + 1;
+      continue;
+    }
+    if (!isAllowedResourceBareToken(token)) return false;
+    i = j;
+  }
+  return true;
+}
+
+function cssResourceFunctionsAreSafe(decoded) {
+  const s = String(decoded ?? '');
+  const len = s.length;
+  let i = 0;
+  while (i < len) {
+    if (!isCssIdentChar(s[i])) {
+      i += 1;
+      continue;
+    }
+    if (i > 0 && isCssIdentChar(s[i - 1])) {
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j < len && isCssIdentChar(s[j])) j += 1;
+    const name = normalizeResourceFunctionName(s.slice(i, j));
+    i = j;
+    if (!name) continue;
+    let k = j;
+    while (k < len && /\s/.test(s[k])) k += 1;
+    if (s[k] !== '(') continue;
+    const close = findMatchingParen(s, k);
+    if (close < 0) return false;
+    if (!validateResourceFunctionArgs(s.slice(k + 1, close), true, 0)) return false;
+  }
+  return true;
+}
+
+function hasOddTrailingBackslash(value) {
+  const s = String(value ?? '');
+  let count = 0;
+  for (let i = s.length - 1; i >= 0 && s[i] === '\\'; i -= 1) count += 1;
+  return (count % 2) === 1;
+}
+
+function isStructuralCssEscapeCode(code) {
+  return code === 0x28 || code === 0x29 || code === 0x22 || code === 0x27
+    || code === 0x3b || code === 0x7b || code === 0x7d || code === 0x5c
+    || code === 0x0a || code === 0x0d || code === 0x0c;
+}
+
+function hasStructuralCssEscape(value) {
+  const s = String(value ?? '');
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] !== '\\') continue;
+    if (i + 1 >= s.length) return true;
+    const next = s[i + 1];
+    if (next === '\n' || next === '\f') {
+      i += 1;
+      continue;
+    }
+    if (next === '\r') {
+      i += s[i + 2] === '\n' ? 2 : 1;
+      continue;
+    }
+    if (/[0-9a-fA-F]/.test(next)) {
+      let j = i + 1;
+      let hex = '';
+      while (j < s.length && hex.length < 6 && /[0-9a-fA-F]/.test(s[j])) {
+        hex += s[j];
+        j += 1;
+      }
+      if (j < s.length) {
+        if (s[j] === '\r' && s[j + 1] === '\n') j += 2;
+        else if (' \t\n\r\f'.includes(s[j])) j += 1;
+      }
+      let cp = parseInt(hex, 16);
+      if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+        cp = 0xfffd;
+      }
+      if (isStructuralCssEscapeCode(cp)) return true;
+      i = j - 1;
+      continue;
+    }
+    if (next === '\\') {
+      i += 1;
+      continue;
+    }
+    if (isStructuralCssEscapeCode(next.charCodeAt(0))) return true;
+    i += 1;
+  }
+  return false;
+}
+
+function hasUnclosedCssString(raw) {
+  const s = String(raw ?? '');
+  let quote = null;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote !== null) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      else if (ch === '\n' || ch === '\r' || ch === '\f') return true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '\\') i += 1;
+  }
+  return quote !== null;
+}
+
 function quotesOnlyInsideUrls(text, urls) {
   const s = String(text ?? '');
   if (!/["']/.test(s)) return true;
@@ -564,6 +845,7 @@ function analyzeCssTokens(value, { allowDataImage = false, rejectStrayQuotes = f
     if (allowDataImage && isSafeDataImageUrl(u.target)) continue;
     return { ok: false, value: null };
   }
+  if (!cssResourceFunctionsAreSafe(decoded)) return { ok: false, value: null };
   return { ok: true, value: raw };
 }
 
@@ -596,6 +878,9 @@ function sanitizeCssDeclarationValue(raw) {
   if (/[;{}]/.test(s)) return null;
   if (s.includes('/*') || s.includes('*/')) return null;
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(s)) return null;
+  if (hasOddTrailingBackslash(s)) return null;
+  if (hasStructuralCssEscape(s)) return null;
+  if (hasUnclosedCssString(s)) return null;
   const decoded = decodeCssForScan(s);
   if (/[;{}]/.test(decoded)) return null;
   if (/expression\s*\(/i.test(decoded)) return null;
@@ -606,6 +891,7 @@ function sanitizeCssDeclarationValue(raw) {
   for (const u of scan.urls) {
     if (!isSafeFragmentUrl(u.target)) return null;
   }
+  if (!cssResourceFunctionsAreSafe(decoded)) return null;
   return s;
 }
 
@@ -881,8 +1167,152 @@ function readResolverEntry(resolver, node) {
   return entry && typeof entry === 'object' ? entry : null;
 }
 
-function readResolverCascaded(resolver, node) {
-  const entry = readResolverEntry(resolver, node);
+function normalizeCascadePropName(prop) {
+  let p = String(prop ?? '').trim();
+  if (!p) return '';
+  if (p.startsWith('--')) return p;
+  p = p.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`).toLowerCase();
+  if (/^-(?:webkit|moz|ms)-/.test(p)) p = p.replace(/^-(webkit|moz|ms)-/, '');
+  return p;
+}
+
+function compareCascadeDecl(a, b) {
+  if (a.important !== b.important) return a.important ? 1 : -1;
+  if (a.inline !== b.inline) return a.inline ? 1 : -1;
+  for (let i = 0; i < 3; i += 1) {
+    const av = a.specificity[i] || 0;
+    const bv = b.specificity[i] || 0;
+    if (av !== bv) return av - bv;
+  }
+  if (a.order !== b.order) return a.order - b.order;
+  return a.index - b.index;
+}
+
+function collectResolverCandidates(resolver, node) {
+  const candidates = [];
+  let rules = null;
+  try { rules = resolver._rules; } catch { rules = null; }
+  if (Array.isArray(rules)) {
+    for (const rule of rules) {
+      if (!rule || typeof rule !== 'object' || !rule.ast) continue;
+      let mediaOk = true;
+      try { mediaOk = matchesMedia(rule.media, DEFAULT_RESOLVER_VIEWPORT); } catch { mediaOk = false; }
+      if (!mediaOk) continue;
+      let match = null;
+      try { match = matchSelector(rule.ast, node, null); } catch { match = null; }
+      if (!match || !match.matched) continue;
+      const specificity = Array.isArray(match.specificity) ? match.specificity : [0, 0, 0];
+      const decls = Array.isArray(rule.declarations) ? rule.declarations : [];
+      for (let j = 0; j < decls.length; j += 1) {
+        const d = decls[j];
+        if (!d || typeof d.prop !== 'string') continue;
+        const prop = normalizeCascadePropName(d.prop);
+        if (!prop) continue;
+        candidates.push({
+          prop,
+          value: d.value,
+          important: d.important === true,
+          inline: false,
+          specificity,
+          order: typeof rule.order === 'number' ? rule.order : 0,
+          index: j,
+        });
+      }
+    }
+  }
+  const inlineDecls = collectInlineDecls(node);
+  for (let i = 0; i < inlineDecls.length; i += 1) {
+    const d = inlineDecls[i];
+    if (!d || typeof d.prop !== 'string') continue;
+    const prop = normalizeCascadePropName(d.prop);
+    if (!prop) continue;
+    candidates.push({
+      prop,
+      value: d.value,
+      important: d.important === true,
+      inline: true,
+      specificity: [0, 0, 0],
+      order: 0,
+      index: i,
+    });
+  }
+  return candidates;
+}
+
+function resolveInheritedResetValue(resolver, node, prop) {
+  const seen = new Set();
+  let cur = node && node.parentNode ? node.parentNode : null;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    if (cur.nodeType === 1) {
+      const entry = readResolverEntry(resolver, cur);
+      if (entry && entry.effective instanceof Map && entry.effective.has(prop)) {
+        const raw = entry.effective.get(prop);
+        if (raw !== null && raw !== undefined && String(raw).trim()) {
+          const safe = sanitizeCssPaintValue(raw);
+          if (safe !== null) return safe;
+        }
+      }
+      const inlineWinner = winningInlineDecl(sanitizeStyleDecls(collectInlineDecls(cur)), prop);
+      if (inlineWinner) {
+        if (prop === 'opacity' || prop === 'fill-opacity' || prop === 'stroke-opacity') {
+          const n = parseOpacityValue(inlineWinner.value);
+          if (n !== null) return fmtNum(n);
+        } else {
+          const safe = sanitizeCssPaintValue(inlineWinner.value);
+          if (safe !== null) return safe;
+        }
+      }
+      const attrValue = nodeAttrValue(cur, prop);
+      if (attrValue !== null && attrValue.trim()) {
+        if (prop === 'opacity' || prop === 'fill-opacity' || prop === 'stroke-opacity') {
+          const n = parseOpacityValue(attrValue);
+          if (n !== null) return fmtNum(n);
+        } else {
+          const safe = sanitizeCssPaintValue(attrValue);
+          if (safe !== null) return safe;
+        }
+      }
+    }
+    if (prop === 'opacity') break;
+    cur = cur.parentNode;
+  }
+  return CSS_INITIAL_VALUES[prop];
+}
+
+function readResolverResets(resolver, node, entry) {
+  if (!entry || !(entry.effective instanceof Map)) return null;
+  const effective = entry.effective;
+  const pending = RESET_CAPABLE_PROPS.filter((prop) => !effective.has(prop));
+  if (pending.length === 0) return null;
+  const wanted = new Set(pending);
+  let candidates;
+  try {
+    candidates = collectResolverCandidates(resolver, node);
+  } catch {
+    return null;
+  }
+  const winners = new Map();
+  for (const candidate of candidates) {
+    if (!wanted.has(candidate.prop)) continue;
+    const current = winners.get(candidate.prop);
+    if (!current || compareCascadeDecl(candidate, current) >= 0) {
+      winners.set(candidate.prop, candidate);
+    }
+  }
+  const resets = {};
+  for (const [prop, winner] of winners) {
+    const raw = String(winner.value ?? '').trim().toLowerCase();
+    if (raw === 'inherit') {
+      resets[prop] = resolveInheritedResetValue(resolver, node, prop);
+    } else if (raw === 'initial' || raw === 'unset' || raw.startsWith('var(')) {
+      resets[prop] = CSS_INITIAL_VALUES[prop];
+    }
+  }
+  return Object.keys(resets).length > 0 ? resets : null;
+}
+
+function readResolverCascaded(entry) {
   if (!entry || !(entry.effective instanceof Map)) return null;
   const out = {};
   for (const prop of PRESENTATION_PROPS) {
@@ -908,16 +1338,24 @@ function resolveStyleFor(node, resolveStyle) {
   if (typeof resolveStyle.resolveNode === 'function') {
     const raw = resolveStyle.resolveNode(node);
     const base = normalizeResolved(raw);
+    const entry = readResolverEntry(resolveStyle, node);
+    const resets = readResolverResets(resolveStyle, node, entry);
     if (base && base[RECORD_NORMALIZED]) {
-      const entry = readResolverEntry(resolveStyle, node);
       base[RECORD_OPACITY_CASCADE] = Boolean(
-        entry && entry.effective instanceof Map && entry.effective.has('opacity'),
+        (entry && entry.effective instanceof Map && entry.effective.has('opacity'))
+        || (resets !== null && Object.prototype.hasOwnProperty.call(resets, 'opacity')),
       );
     }
-    const cascaded = readResolverCascaded(resolveStyle, node);
-    if (!cascaded) return base;
-    if (!base) return cascaded;
-    return Object.assign({}, cascaded, base);
+    const cascaded = readResolverCascaded(entry);
+    let merged = null;
+    if (cascaded && base) merged = Object.assign({}, cascaded, base);
+    else if (cascaded) merged = { ...cascaded };
+    else if (base) merged = base;
+    if (resets) {
+      if (!merged) merged = {};
+      merged[RESOLVED_RESETS] = resets;
+    }
+    return merged;
   }
   if (typeof resolveStyle.get === 'function') {
     let v;
@@ -946,7 +1384,7 @@ function serializeStyleElement(node, ctx, tag) {
   if (/@import\b/i.test(decoded)
     || /expression\s*\(/i.test(decoded)
     || /(?:javascript|vbscript|livescript)\s*:/i.test(decoded)
-    || /(?:^|[;{\s])(?:behavior|-moz-binding|binding)\s*:/i.test(decoded)) {
+    || /(?:^|[;{}\s])(?:behavior|-moz-binding|binding)\s*:/i.test(decoded)) {
     return '';
   }
   const scan = scanCssUrls(decoded);
@@ -954,6 +1392,7 @@ function serializeStyleElement(node, ctx, tag) {
   for (const u of scan.urls) {
     if (!isSafeFragmentUrl(u.target)) return '';
   }
+  if (!cssResourceFunctionsAreSafe(decoded)) return '';
   const attrs = buildAttrMap(node, ctx);
   const decls = sanitizeStyleDecls(collectInlineDecls(node));
   let attrStr = '';
@@ -1060,10 +1499,16 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     }
   }
 
+  const resets = resolved && resolved[RESOLVED_RESETS] ? resolved[RESOLVED_RESETS] : null;
   const overrides = new Map();
   if (resolved) {
     for (const prop of PRESENTATION_PROPS) {
       let v = resolved[prop];
+      if (resets
+        && Object.prototype.hasOwnProperty.call(resets, prop)
+        && (v === null || v === undefined || resolved[RECORD_NORMALIZED])) {
+        v = resets[prop];
+      }
       if (v === null || v === undefined) continue;
       if (prop === 'opacity' || prop === 'fill-opacity' || prop === 'stroke-opacity') {
         const n = parseOpacityValue(v);
@@ -1071,7 +1516,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
         if (prop === 'opacity'
           && resolved[RECORD_NORMALIZED]
           && n >= 0.9995) {
-          if (resolved[RECORD_OPACITY_CASCADE] === false) continue;
+          if (resolved[RECORD_OPACITY_CASCADE] !== true) continue;
           if (!authoredOpacityOverrideNeeded(inlineDecls, attrs, n)) continue;
         }
         v = fmtNum(n);
@@ -1249,6 +1694,9 @@ export function serializeSvgNode(svgNode, options = {}) {
 export function svgToDataUrl(markup) {
   if (typeof markup !== 'string') {
     throw new TypeError('svgToDataUrl: markup must be a string');
+  }
+  if (hasUnpairedSurrogate(markup)) {
+    throw new TypeError('svgToDataUrl: markup contains an unpaired UTF-16 surrogate');
   }
   return 'data:image/svg+xml;charset=utf-8,'
     + encodeURIComponent(markup).replace(/'/g, '%27');

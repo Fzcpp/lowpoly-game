@@ -451,3 +451,51 @@ test('rasterize forwards real StyleResolver class fill/stroke rules into markup 
   assert.match(markup, /<path class="icon" d="M0 0" fill="#00ff00" stroke="#0000ff"/);
   assert.doesNotMatch(markup, /fill="red"/);
 });
+
+test('P2-2: rasterize wraps unpaired surrogates in SERIALIZE_FAILED SvgRasterError', async () => {
+  const doc = makeDoc();
+  const lone = String.fromCharCode(0xd800);
+  const svgText = parseSvg(doc, '<svg viewBox="0 0 24 24"><text>' + lone + '</text></svg>');
+  const { decodeImage, calls } = fakeDecoder();
+  const cache = createSvgRasterCache({ decodeImage });
+  await assert.rejects(cache.rasterize(svgText), (err) => {
+    assert.ok(err instanceof SvgRasterError);
+    assert.equal(err.code, 'SERIALIZE_FAILED');
+    assert.ok(err.cause instanceof TypeError);
+    assert.match(err.message, /surrogate/);
+    return true;
+  });
+  assert.equal(calls.length, 0);
+  assert.equal(cache.size(), 0);
+  assert.equal(cache.has(svgText), false);
+
+  const svgAttr = parseSvg(doc, '<svg viewBox="0 0 24 24"><path d="M0 0"/></svg>');
+  svgAttr.firstChild.setAttribute('data-x', lone);
+  await assert.rejects(cache.rasterize(svgAttr), (err) => {
+    assert.ok(err instanceof SvgRasterError);
+    assert.equal(err.code, 'SERIALIZE_FAILED');
+    assert.ok(err.cause instanceof TypeError);
+    return true;
+  });
+  assert.equal(calls.length, 0);
+  assert.equal(cache.size(), 0);
+  assert.equal(cache.has(svgAttr), false);
+});
+
+test('P2-2: rasterize strips XML-invalid control characters from the encoded markup', async () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path d="M0 0"/></svg>');
+  svg.firstChild.setAttribute(
+    'data-x',
+    'a' + String.fromCharCode(0) + 'b' + String.fromCharCode(0x1f) + 'c',
+  );
+  const { decodeImage, calls } = fakeDecoder();
+  const cache = createSvgRasterCache({ decodeImage });
+  const res = await cache.rasterize(svg);
+  assert.equal(calls.length, 1);
+  const markup = decodeURIComponent(calls[0].slice('data:image/svg+xml;charset=utf-8,'.length));
+  assert.match(markup, /data-x="abc"/);
+  assert.equal(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(markup), false);
+  assert.equal(res.width, 24);
+  assert.equal(res.height, 24);
+});

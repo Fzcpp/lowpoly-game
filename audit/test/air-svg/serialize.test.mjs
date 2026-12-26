@@ -600,3 +600,273 @@ test('bakes a currentColor fallback inside var() without changing the custom pro
   assert.match(out, /fill="var\(--currentColorFill, #224466\)"/);
   assert.match(out, /stroke="var\(--strokeColor, url\(#currentColorGrad\)\)"/);
 });
+
+function hasOnlyXml10Chars(text) {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      return false;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) return false;
+    if (code === 0x9 || code === 0xa || code === 0xd) continue;
+    if (code >= 0x20 && code <= 0xd7ff) continue;
+    if (code >= 0xe000 && code <= 0xfffd) continue;
+    return false;
+  }
+  return true;
+}
+
+function parseEmittedStyle(cssText) {
+  const out = [];
+  if (typeof cssText !== 'string') return out;
+  let cur = '';
+  let quote = null;
+  let depth = 0;
+  const flush = () => {
+    const chunk = cur;
+    cur = '';
+    const idx = chunk.indexOf(':');
+    if (idx <= 0) return;
+    out.push({ prop: chunk.slice(0, idx).trim(), value: chunk.slice(idx + 1).trim() });
+  };
+  for (let i = 0; i < cssText.length; i += 1) {
+    const ch = cssText[i];
+    if (quote !== null) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < cssText.length) {
+        cur += cssText[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < cssText.length) {
+      cur += ch + cssText[i + 1];
+      i += 1;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    if (ch === ';' && depth === 0) {
+      flush();
+      continue;
+    }
+    cur += ch;
+  }
+  flush();
+  return out;
+}
+
+function emittedStyleText(markup) {
+  const m = /\sstyle="([^"]*)"/.exec(markup);
+  if (!m) return null;
+  return m[1].replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&amp;/g, '&');
+}
+
+test('P1-1: escaped slash before a comment opener cannot hide live @import, url() or behavior in <style>', () => {
+  const doc = makeDoc();
+  const bs = String.fromCharCode(92);
+  const payloads = [
+    '@layer a, ' + bs + '/*; @im' + 'port "https://evil.example/x.css"; */',
+    '.a { --x: ' + bs + '/*; } .b { fill: url(https://evil.example/p.svg#g); } */',
+    '.a { --x: ' + bs + '/*; } .b { fill: url(javascript:alert(1)); } */',
+    '.a { --x: ' + bs + '/*; } .b { behavior: url(#ok); } */',
+    '@layer a, ' + bs + '2f *; @im' + 'port "https://evil.example/x.css"; */',
+    '.a { --x: ' + bs + '2f *; } .b { fill: url(https://evil.example/p.svg#g); } */',
+  ];
+  for (const css of payloads) {
+    const svg = parseSvg(
+      doc,
+      `<svg viewBox="0 0 24 24"><style>${css}</style><path d="M0 0"/></svg>`,
+    );
+    const out = serializeSvgNode(svg);
+    assert.doesNotMatch(out, /<style|evil\.example|@import|javascript:|behavior/i, css);
+    assert.match(out, /<path d="M0 0"\/>/);
+  }
+  const commentOnly = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><style>.a { fill: red; } /* url(https://evil.example/x) */</style><path d="M0 0"/></svg>',
+  );
+  assert.match(serializeSvgNode(commentOnly), /<style>\.a \{ fill: red; \}/);
+});
+
+test('P1-2: image-set/-webkit-image-set/image/src bare-string URLs in <style> drop the style element', () => {
+  const doc = makeDoc();
+  const bs = String.fromCharCode(92);
+  const payloads = [
+    '.a { background-image: image-set("https://evil.example/a.png" 1x); }',
+    ".a { background-image: -webkit-image-set('https://evil.example/a.png' 1x); }",
+    '.a { fill: image("https://evil.example/a.png"); }',
+    '.a { fill: src("https://evil.example/x.svg#f"); }',
+    '.a { fill: src(https://evil.example/x.svg#f); }',
+    '.a { background-image: image-set("//evil.example/a.png" 2x); }',
+    '.a { background-image: image-set("icons/a.svg" 1x); }',
+    '.a { background-image: im' + bs + '61 ge-set("https://evil.example/a.png" 1x); }',
+    '.a { background-image: image-set("https' + bs + '3a //evil.example/a.png" 1x); }',
+    '.a { background-image: image-set("https://evil.example/a.png" 1x; }',
+    '.a { background-image: image-set(type("image/png") "https://evil.example/a.png" 1x); }',
+  ];
+  for (const css of payloads) {
+    const svg = parseSvg(
+      doc,
+      `<svg viewBox="0 0 24 24"><style>${css}</style><path d="M0 0"/></svg>`,
+    );
+    const out = serializeSvgNode(svg);
+    assert.doesNotMatch(out, /<style|evil\.example|icons\/a\.svg/i, css);
+  }
+  const safe = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><style>.a { background-image: image-set("#grad" 1x); }'
+    + '.b { fill: src("data:image/png;base64,iVBORw0KGgo="); }</style><path d="M0 0"/></svg>',
+  );
+  const safeOut = serializeSvgNode(safe);
+  assert.match(safeOut, /image-set\("#grad" 1x\)/);
+  assert.match(safeOut, /src\("data:image\/png;base64,iVBORw0KGgo="\)/);
+});
+
+test('P1-2: inline style and presentation paint values reject external image-set/image/src URLs', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24">'
+    + '<rect width="3" style="background-image: -webkit-image-set(\'https://evil.example/a.png\' 1x)"/>'
+    + '<rect width="3" style="background-image: image-set(\'https://evil.example/c.png\' 2x)"/>'
+    + '<rect width="3" style="fill: image(\'https://evil.example/i.png\')"/>'
+    + '<rect width="3" style="fill: src(\'https://evil.example/x.svg#f\')"/>'
+    + '<rect width="3" style="background-image: image-set(\'#grad\' 1x); color: red"/></svg>',
+  );
+  const out = serializeSvgNode(svg);
+  assert.doesNotMatch(out, /evil\.example/i);
+  assert.equal((out.match(/<rect width="3"\/>/g) || []).length, 4);
+  assert.match(out, /<rect width="3" style="background-image: image-set\('#grad' 1x\); color: red"\/>/);
+
+  const attrSvg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><rect width="3" fill="image(\'https://evil.example/i.png\')"/></svg>',
+  );
+  const attrOut = serializeSvgNode(attrSvg);
+  assert.doesNotMatch(attrOut, /evil\.example|fill=/);
+  const resolved = serializeSvgNode(svg, {
+    resolveStyle: () => ({ fill: 'image-set("https://evil.example/a.png" 1x)' }),
+  });
+  assert.doesNotMatch(resolved, /evil\.example/);
+});
+
+test('P2-2: XML 1.0-invalid control characters are stripped from text and attributes', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><text x="1"></text><path d="M0 0"/></svg>',
+  );
+  const textEl = svg.childNodes[0];
+  textEl.appendChild(doc.createTextNode(
+    'x' + String.fromCharCode(0) + 'y' + String.fromCharCode(0x0b) + 'z' + String.fromCharCode(0xfffe),
+  ));
+  const pathEl = svg.childNodes[1];
+  pathEl.setAttribute(
+    'data-x',
+    'a' + String.fromCharCode(0) + 'b' + String.fromCharCode(0x1f) + 'c' + String.fromCharCode(0xfffe) + 'd',
+  );
+  const out = serializeSvgNode(svg);
+  assert.match(out, /<text x="1">xyz<\/text>/);
+  assert.match(out, /<path d="M0 0" data-x="abcd"\/>/);
+  assert.equal(hasOnlyXml10Chars(out), true);
+});
+
+test('P2-2: unpaired surrogates in text or attributes are rejected and svgToDataUrl never throws raw URIError', () => {
+  const doc = makeDoc();
+  const lone = String.fromCharCode(0xd800);
+  const svgText = parseSvg(doc, '<svg viewBox="0 0 24 24"><text>' + lone + '</text></svg>');
+  assert.throws(
+    () => serializeSvgNode(svgText),
+    (err) => err instanceof TypeError && /surrogate/.test(err.message),
+  );
+  const svgAttr = parseSvg(doc, '<svg viewBox="0 0 24 24"><path d="M0 0"/></svg>');
+  svgAttr.firstChild.setAttribute('data-x', 'a' + lone + 'b');
+  assert.throws(
+    () => serializeSvgNode(svgAttr),
+    (err) => err instanceof TypeError && /surrogate/.test(err.message),
+  );
+  assert.throws(
+    () => svgToDataUrl('<svg>' + lone + '</svg>'),
+    (err) => err instanceof TypeError && /surrogate/.test(err.message),
+  );
+  const pair = String.fromCharCode(0xd83d, 0xde00);
+  const svgPair = parseSvg(doc, '<svg viewBox="0 0 24 24"><text>' + pair + '</text></svg>');
+  const pairOut = serializeSvgNode(svgPair);
+  assert.equal(pairOut.includes(pair), true);
+  assert.equal(hasOnlyXml10Chars(pairOut), true);
+  assert.equal(svgToDataUrl(pairOut).startsWith('data:image/svg+xml;charset=utf-8,'), true);
+});
+
+test('P2-3: trailing backslashes in inline style values cannot swallow following declarations', () => {
+  const bs = String.fromCharCode(92);
+  const doc = makeDoc();
+  const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><rect width="3"/></svg>');
+  const rect = svg.firstChild;
+  rect.style.setProperty('--trail', 'x' + bs);
+  rect.style.setProperty('color', 'red');
+  const out = serializeSvgNode(svg);
+  assert.equal(out.includes('--trail'), false);
+  assert.match(out, /style="color: red"/);
+  assert.deepEqual(parseEmittedStyle(emittedStyleText(out)), [{ prop: 'color', value: 'red' }]);
+
+  const duck = {
+    nodeType: 1,
+    tagName: 'svg',
+    childNodes: [{
+      nodeType: 1,
+      tagName: 'rect',
+      childNodes: [],
+      _attrs: new Map([['width', '3']]),
+      style: { '--a': 'x' + bs, color: 'red' },
+    }],
+    _attrs: new Map([['viewBox', '0 0 8 8']]),
+    style: {},
+  };
+  const duckOut = serializeSvgNode(duck);
+  assert.match(duckOut, /style="color: red"/);
+  assert.deepEqual(parseEmittedStyle(emittedStyleText(duckOut)), [{ prop: 'color', value: 'red' }]);
+
+  const even = parseSvg(doc, '<svg viewBox="0 0 24 24"><rect width="3"/></svg>');
+  even.firstChild.style.setProperty('--path', 'C:' + bs + bs);
+  even.firstChild.style.setProperty('color', 'red');
+  const evenDecls = parseEmittedStyle(emittedStyleText(serializeSvgNode(even)));
+  assert.deepEqual(evenDecls.map((d) => d.prop), ['--path', 'color']);
+  assert.equal(evenDecls[1].value, 'red');
+
+  const unclosedQuote = {
+    nodeType: 1,
+    tagName: 'svg',
+    childNodes: [{
+      nodeType: 1,
+      tagName: 'rect',
+      childNodes: [],
+      _attrs: new Map([['width', '3']]),
+      style: { content: '"abc' + bs + '"', color: 'red' },
+    }],
+    _attrs: new Map([['viewBox', '0 0 8 8']]),
+    style: {},
+  };
+  const quoteOut = serializeSvgNode(unclosedQuote);
+  assert.equal(quoteOut.includes('content'), false);
+  assert.deepEqual(parseEmittedStyle(emittedStyleText(quoteOut)), [{ prop: 'color', value: 'red' }]);
+
+  const escapedCloser = parseSvg(doc, '<svg viewBox="0 0 24 24"><rect width="3"/></svg>');
+  escapedCloser.firstChild.style.setProperty('fill', 'url(#a' + bs + ')');
+  escapedCloser.firstChild.style.setProperty('color', 'red');
+  const closerOut = serializeSvgNode(escapedCloser);
+  assert.equal(closerOut.includes('url('), false);
+  assert.deepEqual(parseEmittedStyle(emittedStyleText(closerOut)), [{ prop: 'color', value: 'red' }]);
+});
