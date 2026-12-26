@@ -186,6 +186,21 @@ export function decodePng(input) {
   return { width, height, data: out, colorType, bitDepth };
 }
 
+function validatePixelData(data, width, height, label) {
+  const expected = width * height * 4;
+  if (!data || typeof data !== 'object' || typeof data.length !== 'number' || data.length !== expected) {
+    throw new TypeError(`${label}: data length must be width*height*4 (${expected}), got ${data ? data.length : 'none'}`);
+  }
+  if (data instanceof Uint8Array || data instanceof Uint8ClampedArray) return data;
+  for (let i = 0; i < expected; i++) {
+    const v = data[i];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 255) {
+      throw new TypeError(`${label}: data[${i}] must be a finite number in [0, 255], got ${String(v)}`);
+    }
+  }
+  return data;
+}
+
 function normalizeImage(image, label) {
   if (image instanceof Uint8Array || image instanceof ArrayBuffer || ArrayBuffer.isView(image)) {
     return decodePng(image);
@@ -197,9 +212,7 @@ function normalizeImage(image, label) {
   if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
     throw new TypeError(`${label}: width/height must be positive integers`);
   }
-  if (!data || typeof data.length !== 'number' || data.length !== width * height * 4) {
-    throw new TypeError(`${label}: data length must be width*height*4 (${width * height * 4}), got ${data ? data.length : 'none'}`);
-  }
+  validatePixelData(data, width, height, label);
   return image;
 }
 
@@ -259,7 +272,17 @@ export function computeDiffStats(actualInput, expectedInput, options = {}) {
       const at = (y * width + x) * 4;
       let pixelMax = 0;
       for (let c = 0; c < 4; c++) {
-        const d = Math.abs(actual.data[at + c] - expected.data[at + c]);
+        const a = actual.data[at + c];
+        const b = expected.data[at + c];
+        // Defensive NaN-proofing: normalizeImage already validated finite
+        // [0, 255] values, but a corrupted buffer must never collapse to 0 diff.
+        if (!Number.isFinite(a) || !Number.isFinite(b)) {
+          throw new TypeError(`non-finite pixel value at pixel (${x}, ${y}) channel ${c}: ${String(a)} vs ${String(b)}`);
+        }
+        const d = Math.abs(a - b);
+        if (!Number.isFinite(d)) {
+          throw new TypeError(`non-finite pixel diff at pixel (${x}, ${y}) channel ${c}`);
+        }
         sumAbsDiff += d;
         if (d > pixelMax) pixelMax = d;
       }
@@ -337,13 +360,42 @@ export function perRegionStats(actual, expected, options = {}) {
 
 export function evaluatePixelGate(stats, thresholds = {}) {
   const reasons = [];
-  if (!stats || typeof stats !== 'object') {
+  if (!stats || typeof stats !== 'object' || Array.isArray(stats)) {
     return { pass: false, reasons: ['missing diff stats'] };
   }
-  const numericKeys = ['diffPixels', 'diffRatio', 'maxChannelDiff', 'inkMass', 'totalPixels'];
+  const numericKeys = ['diffPixels', 'diffRatio', 'maxChannelDiff', 'inkMass', 'meanAbsDiff', 'totalPixels'];
   for (const key of numericKeys) {
     if (typeof stats[key] !== 'number' || !Number.isFinite(stats[key]) || stats[key] < 0) {
       reasons.push(`stats.${key} must be a finite number >= 0`);
+    }
+  }
+  if (reasons.length > 0) return { pass: false, reasons };
+
+  if (!Number.isInteger(stats.totalPixels) || stats.totalPixels <= 0) {
+    reasons.push(`stats.totalPixels must be a positive integer, got ${stats.totalPixels}`);
+  }
+  if (!Number.isInteger(stats.diffPixels)) {
+    reasons.push(`stats.diffPixels must be an integer, got ${stats.diffPixels}`);
+  }
+  if (stats.diffRatio > 1) {
+    reasons.push(`stats.diffRatio must be in [0, 1], got ${stats.diffRatio}`);
+  }
+  if (stats.maxChannelDiff > 255) {
+    reasons.push(`stats.maxChannelDiff must be in [0, 255], got ${stats.maxChannelDiff}`);
+  }
+  if (stats.inkMass > 1) {
+    reasons.push(`stats.inkMass must be in [0, 1], got ${stats.inkMass}`);
+  }
+  if (stats.meanAbsDiff > 255) {
+    reasons.push(`stats.meanAbsDiff must be in [0, 255], got ${stats.meanAbsDiff}`);
+  }
+  if (Number.isInteger(stats.totalPixels) && stats.totalPixels > 0 && Number.isInteger(stats.diffPixels)) {
+    if (stats.diffPixels > stats.totalPixels) {
+      reasons.push(`stats.diffPixels ${stats.diffPixels} exceeds totalPixels ${stats.totalPixels}`);
+    }
+    const expectedRatio = stats.diffPixels / stats.totalPixels;
+    if (Math.abs(stats.diffRatio - expectedRatio) > 1e-9) {
+      reasons.push(`stats.diffRatio ${stats.diffRatio} is inconsistent with diffPixels/totalPixels (${expectedRatio})`);
     }
   }
   if (reasons.length > 0) return { pass: false, reasons };
@@ -402,9 +454,7 @@ export function encodePng(imageOrWidth, maybeHeight, maybeData) {
   if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
     throw new TypeError('encodePng: width/height must be positive integers');
   }
-  if (!data || data.length !== width * height * 4) {
-    throw new TypeError(`encodePng: data length must be width*height*4 (${width * height * 4})`);
-  }
+  validatePixelData(data, width, height, 'encodePng');
   const raw = new Uint8Array(height * (1 + width * 4));
   for (let y = 0; y < height; y++) {
     const rowStart = y * (1 + width * 4);

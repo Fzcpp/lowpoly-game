@@ -3,7 +3,19 @@
  * without real timers. Frame timestamps are monotonic; callbacks run in
  * request order; a callback that re-requests a frame is scheduled for
  * the next tick, never re-entered synchronously.
+ *
+ * Cancellation matches browser rAF semantics within a tick: a callback
+ * stays in the pending map until its turn, so a sibling callback in the
+ * same batch can cancel it (cancelFrame returns true and it never runs).
  */
+const DEFAULT_FRAME_DELTA_MS = 16.666666666666668;
+
+function assertDelta(deltaMs, label) {
+  if (typeof deltaMs !== 'number' || !Number.isFinite(deltaMs) || deltaMs < 0) {
+    throw new RangeError(`${label} deltaMs must be a finite number >= 0, got ${deltaMs}`);
+  }
+}
+
 export function createVirtualClock(options = {}) {
   const startTimeMs = options.startTimeMs !== undefined ? options.startTimeMs : 0;
   if (typeof startTimeMs !== 'number' || !Number.isFinite(startTimeMs) || startTimeMs < 0) {
@@ -34,22 +46,27 @@ export function createVirtualClock(options = {}) {
     return pending.size;
   }
 
-  function tick(deltaMs = 16.666666666666668) {
-    if (typeof deltaMs !== 'number' || !Number.isFinite(deltaMs) || deltaMs < 0) {
-      throw new RangeError(`tick deltaMs must be a finite number >= 0, got ${deltaMs}`);
-    }
+  function tick(deltaMs = DEFAULT_FRAME_DELTA_MS) {
+    assertDelta(deltaMs, 'tick');
     nowMs += deltaMs;
-    const batch = [...pending.entries()];
-    for (const [id] of batch) pending.delete(id);
     const timestamp = nowMs;
+    // Snapshot the ids for this frame; callbacks requested during the batch
+    // (including by an executing callback) land in pending and run next tick.
+    // Entries stay in pending until their turn so siblings can cancel them.
+    const batchIds = [...pending.keys()];
     const results = [];
-    for (const [, callback] of batch) {
+    let executed = 0;
+    for (const id of batchIds) {
+      if (!pending.has(id)) continue; // cancelled earlier in this same batch
+      const callback = pending.get(id);
+      pending.delete(id);
+      executed += 1;
       results.push(callback(timestamp));
     }
-    return { timestamp, executed: batch.length, results };
+    return { timestamp, executed, results };
   }
 
-  function runFrames(count, deltaMs = 16.666666666666668) {
+  function runFrames(count, deltaMs = DEFAULT_FRAME_DELTA_MS) {
     if (!Number.isInteger(count) || count < 0) {
       throw new RangeError(`runFrames count must be an integer >= 0, got ${count}`);
     }
@@ -57,9 +74,6 @@ export function createVirtualClock(options = {}) {
     for (let i = 0; i < count; i++) {
       const step = tick(deltaMs);
       timestamps.push(step.timestamp);
-      if (pending.size === 0 && i < count - 1) {
-        // Advance empty frames silently; still monotonic. No callbacks needed.
-      }
     }
     return timestamps;
   }
@@ -87,32 +101,42 @@ export function createVirtualClock(options = {}) {
   };
 }
 
+/**
+ * Creates a driver that advances a virtual clock for exactly frameCount
+ * ticks of deltaMs each. Each tick advances virtual time by deltaMs and
+ * runs whatever runtime rAF callbacks are pending for that frame in request
+ * order at the new timestamp; onFrame is then invoked once per tick with the
+ * same timestamp (after that tick's runtime callbacks).
+ *
+ * Timestamps are deterministic: [start + delta, start + 2*delta, ...,
+ * start + frameCount*delta], and total elapsed virtual time is always
+ * frameCount * delta regardless of how many callbacks the runtime queues per
+ * frame or whether it keeps re-requesting frames in a perpetual loop. Any
+ * callbacks still pending after the last tick remain queued in the clock.
+ */
 export function createFrameDriver(clock) {
-  if (!clock || typeof clock.requestFrame !== 'function') {
+  if (
+    !clock ||
+    typeof clock.requestFrame !== 'function' ||
+    typeof clock.tick !== 'function' ||
+    typeof clock.now !== 'function'
+  ) {
     throw new TypeError('createFrameDriver expects a virtual clock (see createVirtualClock)');
   }
   return function driveFrames(frameCount, deltaMs, onFrame) {
-    const timestamps = [];
-    let remaining = frameCount;
     if (!Number.isInteger(frameCount) || frameCount < 0) {
       throw new RangeError(`frameCount must be an integer >= 0, got ${frameCount}`);
     }
-    const step = () => {
-      if (remaining <= 0) return;
-      remaining -= 1;
-      clock.requestFrame((ts) => {
-        timestamps.push(ts);
-        if (typeof onFrame === 'function') onFrame(ts);
-        if (remaining > 0) clock.requestFrame(step);
-      });
-    };
-    if (frameCount > 0) {
-      clock.requestFrame(step);
-      let guard = 0;
-      while (clock.pendingCount() > 0 && guard < frameCount + 5) {
-        clock.tick(deltaMs);
-        guard += 1;
-      }
+    const stepDelta = deltaMs === undefined ? DEFAULT_FRAME_DELTA_MS : deltaMs;
+    assertDelta(stepDelta, 'driveFrames');
+    if (onFrame !== undefined && typeof onFrame !== 'function') {
+      throw new TypeError('onFrame must be a function when provided');
+    }
+    const timestamps = [];
+    for (let i = 0; i < frameCount; i++) {
+      const step = clock.tick(stepDelta);
+      timestamps.push(step.timestamp);
+      if (typeof onFrame === 'function') onFrame(step.timestamp, step);
     }
     return timestamps;
   };

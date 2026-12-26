@@ -673,3 +673,295 @@ test('recall: evaluateRecallGate combines accounting and verdict', () => {
   assert.equal(bad.pass, false);
   assert.deepEqual(bad.missing, ['There']);
 });
+
+// ---- round 1 review regressions: fail-closed gates ----
+
+test('regression P1-1 recall: omitted thresholds apply strict default threshold 1', () => {
+  const bad = evaluateRecallGate(['Hello'], [], undefined);
+  assert.equal(bad.pass, false);
+  assert.ok(bad.reasons.some((r) => r.includes('threshold')));
+  const perfect = evaluateRecallGate(['Hello'], textRuns(['Hello']));
+  assert.equal(perfect.pass, true);
+  assert.equal(strictRecallPass({ recall: 0, missing: [], missingCount: 0 }, {}).pass, false);
+  assert.equal(strictRecallPass({ recall: 1, missing: [], missingCount: 0 }, {}).pass, true);
+});
+
+test('regression P1-1 recall: strictRecallPass rejects NaN/incomplete/inconsistent metrics', () => {
+  assert.equal(strictRecallPass({ recall: NaN, missingCount: 0 }, { threshold: 0.9 }).pass, false);
+  assert.equal(strictRecallPass({ recall: Infinity, missing: [], missingCount: 0 }, {}).pass, false);
+  assert.equal(strictRecallPass({ recall: 1.5, missing: [], missingCount: 0 }, {}).pass, false);
+  assert.equal(strictRecallPass({ recall: -0.1, missing: [], missingCount: 0 }, {}).pass, false);
+  assert.equal(strictRecallPass({ recall: 1 }, {}).pass, false);
+  assert.equal(strictRecallPass({ recall: 1, missing: ['A'], missingCount: 0 }, {}).pass, false);
+  assert.equal(strictRecallPass({ recall: 1, missingCount: -1 }, {}).pass, false);
+  assert.equal(strictRecallPass({ recall: 1, missingCount: 1.5 }, {}).pass, false);
+});
+
+test('regression P1-1 recall: requireNoMissing respects missing array when missingCount omitted', () => {
+  const result = strictRecallPass({ recall: 0.5, missing: ['A'] }, { requireNoMissing: true });
+  assert.equal(result.pass, false);
+  assert.ok(result.reasons.some((r) => r.includes('zero missing')));
+  const clean = strictRecallPass({ recall: 1, missing: [] }, { requireNoMissing: true });
+  assert.equal(clean.pass, true);
+});
+
+test('regression P1-1 recall: evaluateRecallGate rejects malformed expected/rendered inputs', () => {
+  const runs = [{ kind: 'text', text: 'A', rect: [0, 0, 1, 1] }];
+  assert.equal(evaluateRecallGate(null, runs, { threshold: 1 }).pass, false);
+  assert.equal(evaluateRecallGate('Hello', runs, { threshold: 1 }).pass, false);
+  assert.equal(evaluateRecallGate({ text: 'A' }, runs, { threshold: 1 }).pass, false);
+  assert.equal(evaluateRecallGate([123], runs, { threshold: 1 }).pass, false);
+  assert.equal(evaluateRecallGate(['A'], 'bad', { threshold: 1 }).pass, false);
+  assert.equal(evaluateRecallGate(['A'], null, { threshold: 1 }).pass, false);
+  assert.throws(() => computeRecall(null, runs), TypeError);
+  assert.throws(() => computeRecall(['A'], 'bad'), TypeError);
+});
+
+test('regression P1-1 recall: empty expected fails closed unless explicitly opted in', () => {
+  assert.equal(evaluateRecallGate([], textRuns([]), { threshold: 1 }).pass, false);
+  const optedIn = evaluateRecallGate([], textRuns([]), { threshold: 1, allowEmptyExpected: true });
+  assert.equal(optedIn.pass, true);
+  assert.equal(optedIn.recall, 1);
+});
+
+test('regression P1-1 render: evaluateRenderRunGate rejects empty/missing/non-array evidence', () => {
+  assert.equal(evaluateRenderRunGate({}).pass, false);
+  assert.equal(evaluateRenderRunGate({ renderedRuns: 'bad' }, { requireRenderedRuns: true }).pass, false);
+  assert.equal(evaluateRenderRunGate({ renderedRuns: 'bad' }).pass, false);
+  assert.equal(evaluateRenderRunGate({ instances: null }).pass, false);
+  assert.equal(evaluateRenderRunGate({ instanceCount: 7 }).pass, false);
+  const buffer = instanceBuffer([{ params: [RENDER_KIND.BOX, 0, -1, 0] }]);
+  assert.equal(evaluateRenderRunGate({ instances: buffer }, { requireRenderedRuns: true }).pass, false);
+  assert.equal(
+    evaluateRenderRunGate({ instances: buffer, renderedRuns: [] }, { requireRenderedRuns: true }).pass,
+    false,
+  );
+  assert.equal(evaluateRenderRunGate({ instances: buffer }).pass, true);
+});
+
+test('regression P1-1 render: renderedRuns require instanceIndex per diagnostics contract', () => {
+  const missing = [{ kind: 'text', rect: [0, 0, 10, 10], text: 'hi' }];
+  const runCheck = validateRenderedRuns(missing);
+  assert.equal(runCheck.ok, false);
+  assert.ok(runCheck.errors.some((e) => e.includes('instanceIndex')));
+  const gate = evaluateRenderRunGate({
+    engine: 'air-native',
+    renderedRuns: missing,
+    lastFrame: { frameMs: undefined },
+  });
+  assert.equal(gate.pass, false);
+  assert.ok(gate.reasons.some((r) => r.includes('instanceIndex')));
+  const ok = evaluateRenderRunGate({
+    engine: 'air-native',
+    renderedRuns: [{ kind: 'text', rect: [0, 0, 10, 10], text: 'hi', instanceIndex: 0 }],
+    lastFrame: { frameMs: null },
+  });
+  assert.equal(ok.pass, true);
+});
+
+test('regression P1-1 render: validateRenderPlan requires buffer and checks expectedInstanceCount against packed count', () => {
+  assert.equal(validateRenderPlan({}).ok, false);
+  assert.equal(validateRenderPlan({ instanceCount: 7 }).ok, false);
+  assert.equal(validateRenderPlan({ instances: null }).ok, false);
+  const two = instanceBuffer([
+    { params: [RENDER_KIND.BOX, 0, -1, 0] },
+    { params: [RENDER_KIND.BOX, 0, -1, 0] },
+  ]);
+  const mismatch = validateRenderPlan({ instances: two, instanceCount: undefined }, { expectedInstanceCount: 1 });
+  assert.equal(mismatch.ok, false);
+  assert.ok(mismatch.errors.some((e) => e.includes('packed instance count 2')));
+  const match = validateRenderPlan({ instances: two }, { expectedInstanceCount: 2 });
+  assert.equal(match.ok, true);
+  assert.equal(match.instanceCount, 2);
+  assert.equal(validateRenderPlan({ instances: two }, { expectedInstanceCount: 1.5 }).ok, false);
+});
+
+test('regression P1-1 render: run instanceIndex must be within packed instanceCount', () => {
+  const one = instanceBuffer([{ params: [RENDER_KIND.BOX, 0, -1, 0] }]);
+  const outOfRange = evaluateRenderRunGate({
+    instances: one,
+    instanceCount: 1,
+    renderedRuns: [{ kind: 'box', rect: [0, 0, 10, 10], instanceIndex: 1 }],
+  });
+  assert.equal(outOfRange.pass, false);
+  assert.ok(outOfRange.reasons.some((r) => r.includes('out of range')));
+  const plan = validateRenderPlan({
+    instances: one,
+    renderedRuns: [{ kind: 'box', rect: [0, 0, 10, 10], instanceIndex: 3 }],
+  });
+  assert.equal(plan.ok, false);
+  assert.ok(plan.errors.some((e) => e.includes('out of range')));
+});
+
+test('regression P1-2 png: NaN/Infinity/non-numeric pixel buffers are rejected', () => {
+  const clean = { width: 2, height: 2, data: new Uint8Array(16).fill(0) };
+  const nan = { width: 2, height: 2, data: new Float32Array(16).fill(NaN) };
+  assert.throws(() => computeDiffStats(nan, clean), TypeError);
+  assert.throws(() => diffPixels(nan, clean), TypeError);
+  const inf = { width: 2, height: 2, data: new Float32Array(16).fill(Infinity) };
+  assert.throws(() => computeDiffStats(clean, inf), TypeError);
+  const withUndefined = { width: 2, height: 2, data: new Array(16).fill(undefined) };
+  assert.throws(() => computeDiffStats(clean, withUndefined), TypeError);
+  const withString = { width: 2, height: 2, data: new Array(16).fill('0') };
+  assert.throws(() => computeDiffStats(clean, withString), TypeError);
+  const outOfRange = { width: 2, height: 2, data: new Float32Array(16).fill(256) };
+  assert.throws(() => computeDiffStats(clean, outOfRange), TypeError);
+  const negative = { width: 2, height: 2, data: new Float32Array(16).fill(-1) };
+  assert.throws(() => computeDiffStats(clean, negative), TypeError);
+  const validFloat = { width: 2, height: 2, data: new Float32Array(16).fill(10) };
+  assert.equal(computeDiffStats(validFloat, clean).diffPixels, 4);
+});
+
+test('regression P1-2 png: evaluatePixelGate rejects forged/inconsistent stats', () => {
+  const thresholds = { maxDiffPixels: 0, maxDiffRatio: 0, maxChannelDiff: 0, maxInkMass: 0 };
+  const forged = { diffPixels: 0, diffRatio: 0, maxChannelDiff: 0, inkMass: 0, meanAbsDiff: NaN, totalPixels: 4 };
+  const nanVerdict = evaluatePixelGate(forged, thresholds);
+  assert.equal(nanVerdict.pass, false);
+  assert.ok(nanVerdict.reasons.some((r) => r.includes('meanAbsDiff')));
+  const base = { diffPixels: 0, diffRatio: 0, maxChannelDiff: 0, inkMass: 0, meanAbsDiff: 0, totalPixels: 1000 };
+  const loose = { maxDiffPixels: 1000, maxDiffRatio: 1, maxChannelDiff: 255, maxInkMass: 1 };
+  assert.equal(evaluatePixelGate({ ...base, diffRatio: 0.5 }, loose).pass, false);
+  assert.equal(evaluatePixelGate({ ...base, inkMass: 1.5 }, loose).pass, false);
+  assert.equal(evaluatePixelGate({ ...base, maxChannelDiff: 300 }, loose).pass, false);
+  assert.equal(evaluatePixelGate({ ...base, diffPixels: 1001, diffRatio: 1 }, loose).pass, false);
+  assert.equal(evaluatePixelGate({ ...base, diffPixels: 1, diffRatio: 0.001 }, loose).pass, true);
+  assert.equal(evaluatePixelGate({ ...base, diffPixels: 2, diffRatio: 0.002, meanAbsDiff: -1 }, loose).pass, false);
+  assert.equal(evaluatePixelGate({ ...base, totalPixels: 0 }, loose).pass, false);
+});
+
+test('regression P1-3 clock: sibling cancelFrame within same tick returns true and prevents run', () => {
+  const clock = createVirtualClock();
+  let idB;
+  const order = [];
+  let cancelRet;
+  clock.requestFrame(() => {
+    order.push('A');
+    cancelRet = clock.cancelFrame(idB);
+  });
+  idB = clock.requestFrame(() => order.push('B'));
+  const step = clock.tick(10);
+  assert.equal(cancelRet, true);
+  assert.deepEqual(order, ['A']);
+  assert.equal(step.executed, 1);
+  assert.equal(step.results.length, 1);
+  assert.equal(clock.pendingCount(), 0);
+});
+
+test('regression P1-3 clock: cancel from sibling leaves later callbacks intact', () => {
+  const clock = createVirtualClock();
+  const order = [];
+  let idB;
+  clock.requestFrame(() => {
+    order.push('A');
+    clock.cancelFrame(idB);
+  });
+  idB = clock.requestFrame(() => order.push('B'));
+  clock.requestFrame(() => order.push('C'));
+  const step = clock.tick(5);
+  assert.deepEqual(order, ['A', 'C']);
+  assert.equal(step.executed, 2);
+  assert.equal(clock.pendingCount(), 0);
+});
+
+test('regression P1-3 driver: timestamps start at start+delta and elapsed equals frameCount*delta', () => {
+  const clock = createVirtualClock({ startTimeMs: 100 });
+  const drive = createFrameDriver(clock);
+  const seen = [];
+  const stamps = drive(3, 10, (ts) => seen.push(ts));
+  assert.deepEqual(stamps, [110, 120, 130]);
+  assert.deepEqual(seen, [110, 120, 130]);
+  assert.equal(clock.now(), 130);
+  assert.equal(clock.now() - 100, 30);
+  const zero = drive(0, 10);
+  assert.deepEqual(zero, []);
+  assert.equal(clock.now(), 130);
+  assert.throws(() => drive(-1, 10), RangeError);
+  assert.throws(() => drive(1, -1), RangeError);
+  assert.throws(() => drive(1, 10, 'nope'), TypeError);
+});
+
+test('regression P1-3 driver: perpetual runtime rAF loop does not extend tick count', () => {
+  const clock = createVirtualClock({ startTimeMs: 0 });
+  const runtimeHits = [];
+  const loop = (ts) => {
+    runtimeHits.push(ts);
+    clock.requestFrame(loop);
+  };
+  clock.requestFrame(loop);
+  const drive = createFrameDriver(clock);
+  const stamps = drive(3, 10);
+  assert.deepEqual(stamps, [10, 20, 30]);
+  assert.deepEqual(runtimeHits, [10, 20, 30]);
+  assert.equal(clock.now(), 30);
+  assert.equal(clock.pendingCount(), 1);
+});
+
+test('regression P1-3 driver: multiple runtime callbacks per frame keep deterministic ticks', () => {
+  const clock = createVirtualClock({ startTimeMs: 0 });
+  const hitsA = [];
+  const hitsB = [];
+  const chain = (hits) => () => {
+    hits.push(clock.now());
+    clock.requestFrame(chain(hits));
+  };
+  clock.requestFrame(chain(hitsA));
+  clock.requestFrame(chain(hitsB));
+  let oneShotRan = null;
+  clock.requestFrame(() => {
+    oneShotRan = clock.now();
+  });
+  const drive = createFrameDriver(clock);
+  const stamps = drive(3, 10);
+  assert.deepEqual(stamps, [10, 20, 30]);
+  assert.deepEqual(hitsA, [10, 20, 30]);
+  assert.deepEqual(hitsB, [10, 20, 30]);
+  assert.equal(oneShotRan, 10);
+  assert.equal(clock.now(), 30);
+  assert.equal(clock.pendingCount(), 2);
+});
+
+test('regression P2-1 dom: circular evidence fails closed without throwing', () => {
+  const circular = {};
+  circular.self = circular;
+  let verdict;
+  assert.doesNotThrow(() => {
+    verdict = assertNoDomUiEvidence({ canvasCount: 1, visibleNonCanvas: [circular], queryLog: [] });
+  });
+  assert.equal(verdict.pass, false);
+  assert.ok(verdict.failures.some((f) => f.includes('non-canvas')));
+  let queryVerdict;
+  assert.doesNotThrow(() => {
+    queryVerdict = assertNoDomUiEvidence({ canvasCount: 1, visibleNonCanvas: [], queryLog: [circular] });
+  });
+  assert.equal(queryVerdict.pass, false);
+  assert.ok(queryVerdict.failures.some((f) => f.includes('unserializable')));
+});
+
+test('regression P2-1 dom: broadened queryLog patterns cover common DOM calls', () => {
+  const forbidden = [
+    'document.getElementsByTagName("div")',
+    'el.getBoundingClientRect()',
+    'document.getElementsByClassName("hud")',
+    'document.getElementsByName("x")',
+    'document.body.appendChild(node)',
+    'node.innerHTML = "<b>x</b>"',
+    'el.setAttribute("id", "hud")',
+  ];
+  for (const entry of forbidden) {
+    const verdict = assertNoDomUiEvidence({ canvasCount: 1, visibleNonCanvas: [], queryLog: [entry] });
+    assert.equal(verdict.pass, false, `expected forbidden: ${entry}`);
+  }
+  const clean = assertNoDomUiEvidence({
+    canvasCount: 1,
+    visibleNonCanvas: [],
+    queryLog: ['canvas.getContext("webgl2")', 'gl.drawArrays(gl.TRIANGLES, 0, 3)', 'ctx.fillRect(0, 0, 1, 1)'],
+  });
+  assert.equal(clean.pass, true);
+  const circularKind = {};
+  circularKind.self = circularKind;
+  let runCheck;
+  assert.doesNotThrow(() => {
+    runCheck = validateRenderedRuns([{ kind: circularKind, rect: [0, 0, 1, 1], instanceIndex: 0 }]);
+  });
+  assert.equal(runCheck.ok, false);
+});
