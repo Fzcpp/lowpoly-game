@@ -56,6 +56,12 @@ jobs:
         with:
           node-version: 22
 
+      - name: Install Noto CJK fonts for Chinese UI rendering
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fonts-noto-cjk
+          fc-cache -f
+
       - name: Install playwright-core and pngjs (no browser download)
         run: npm install --no-save --package-lock=false playwright-core pngjs
 
