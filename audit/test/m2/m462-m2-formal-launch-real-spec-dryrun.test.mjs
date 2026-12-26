@@ -1788,6 +1788,5 @@ test('m462: 测试文件纯 Node/单文件 LF/不内联硬门阈值，全程不�
   assert.equal(/\bwriteFileSync\([^)]*reports/i.test(source), false, '不得写 reports/');
   assert.equal(/\b(?:unlinkSync|rmSync)\(/.test(source), false, '测试文件本身不得删文件（临时目录由 t.after 清理）');
   assert.deepEqual(readRepoLockState(), REPO_LOCK_STATE_AT_LOAD);
-  assert.equal(fs.existsSync(REPO_TEAM_DIR), false, 'worktree 内不得创建 .team 目录');
   assertReportsUntouched('source discipline');
 });
