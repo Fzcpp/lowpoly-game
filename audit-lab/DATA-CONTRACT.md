@@ -48,7 +48,7 @@ data/
 ```
 
 - `data/` 由 `npm run refresh` 全量重建（先清空再写入）；**不要手改**，改收集器后重跑。
-- `data/`（含 `data/raw/`）必须提交入库；`site/data/` 由 `npm run build` 从 `data/` **递归复制**（含任意深度子目录与 PNG/JPG 二进制），URL 去掉 `?v=` 后相对 `site/` 根可达。
+- `data/`（含 `data/raw/`）必须提交入库；`site/data/` 由 `npm run build` 从 `data/` **递归复制**（含任意深度子目录与 PNG/JPG 二进制），URL 去掉 `?v=` 后相对 `site/` 根可达。其中 mountIR 的 6 张截图位于 `data/raw/experiments/mountir/screenshots/`：外层根 `.gitignore` 有 `screenshots/` 忽略规则，在外层嵌套跟踪时必须 `git add -f` 强制入库（跟踪后忽略规则不再影响），否则干净检出时这 6 个指针悬空、`npm run build` 失败；在独立仓 `Fzcpp/audit-lab` 内无此忽略，`refresh` 会重新生成。
 - 后续阶段的原始报告同样以「原样副本」存放在 `data/raw/`：文本（`.json` / `.md`）按 LF 规范化后写入；二进制图片（`.png` / `.jpg` / `.jpeg`）**不做文本转换、按原始字节原样复制**（见 §3 规范字节说明）。
 - 仓库内 `audit-lab/.gitattributes` 声明 `* text=auto eol=lf`（二进制 `*.png binary`），确保 Windows 与 Linux 检出后的工作区与 blob 字节一致：文本为 LF，PNG 保持原始二进制字节，与 `data/raw/` 写入字节一致。
 

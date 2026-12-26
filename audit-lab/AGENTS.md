@@ -35,7 +35,7 @@ npm test          # node --test
 ## 提交与收尾
 
 - 提交用显式 pathspec（例：`git add audit-lab/package.json audit-lab/tools audit-lab/test audit-lab/data ...`），禁止 `git add -A` / `git commit -a`。
-- `data/`（含 `report.json`、`data/raw/`）与 `tools/` 必须入库；`site/`、`node_modules/`、`*.log` 不入库。
+- `data/`（含 `report.json`、`data/raw/`）与 `tools/` 必须入库；`site/`、`node_modules/`、`*.log` 不入库。其中 `data/raw/experiments/mountir/screenshots/` 6 张 PNG 命中外层根 `.gitignore` 的 `screenshots/` 规则，外层嵌套跟踪时须 `git add -f` 强制入库，否则干净检出 `npm run build` 会因指针悬空失败。
 - 收尾前：`npm test` 全绿；需要时 `npm run refresh` 并提交更新后的 `data/`；检查 `git status` 只剩本任务 scope 内改动；不经授权不改根仓 `.gitmodules`、不 bump gitlink、不 push。
 - 本仓已公开开源（PolyForm Noncommercial 1.0.0）并经用户明确授权接入总站（作为 `games/audit-lab` submodule，见 `README.md`「开源与总站接入」）；后续更新总站 gitlink 须走单独发布流程。
 
