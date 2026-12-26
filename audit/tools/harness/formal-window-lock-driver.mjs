@@ -857,17 +857,38 @@ function normalizeOptions(options) {
     ),
     driftThreshold: clampUpperThreshold(options.prePostDriftThreshold, CLEAN_WINDOW_DEFAULTS.prePostDriftThreshold),
     loadMaxPct: clampUpperThreshold(options.loadMaxPct, CLEAN_WINDOW_DEFAULTS.loadMaxPct),
-    drainPollMs: positiveOrFallback(options.drainPollMs ?? options.pollIntervalMs, CLEAN_WINDOW_DEFAULTS.drainPollMs),
-    drainMaxMs: nonNegativeOrFallback(options.drainMaxMs ?? options.maxWaitMs, CLEAN_WINDOW_DEFAULTS.drainMaxMs),
+    drainPollMs: Math.min(
+      positiveOrFallback(options.drainPollMs ?? options.pollIntervalMs, CLEAN_WINDOW_DEFAULTS.drainPollMs),
+      CLEAN_WINDOW_DEFAULTS.drainPollMs,
+    ),
+    drainMaxMs: Math.min(
+      nonNegativeOrFallback(options.drainMaxMs ?? options.maxWaitMs, CLEAN_WINDOW_DEFAULTS.drainMaxMs),
+      CLEAN_WINDOW_DEFAULTS.drainMaxMs,
+    ),
     drainConsecutiveClean: (() => {
       const raw = options.drainConsecutiveClean;
-      return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 ? raw : CLEAN_WINDOW_DEFAULTS.drainConsecutiveClean;
+      const valid = typeof raw === 'number' && Number.isInteger(raw) && raw >= 1
+        ? raw
+        : CLEAN_WINDOW_DEFAULTS.drainConsecutiveClean;
+      return Math.max(CLEAN_WINDOW_DEFAULTS.drainConsecutiveClean, valid);
     })(),
-    drainMinCleanIntervalMs: nonNegativeOrFallback(options.drainMinCleanIntervalMs, CLEAN_WINDOW_DEFAULTS.drainMinCleanIntervalMs),
+    drainMinCleanIntervalMs: Math.max(
+      nonNegativeOrFallback(options.drainMinCleanIntervalMs, CLEAN_WINDOW_DEFAULTS.drainMinCleanIntervalMs),
+      CLEAN_WINDOW_DEFAULTS.drainMinCleanIntervalMs,
+    ),
     drainMaxRounds: nonNegativeIntOrFallback(options.drainMaxRounds, 100000),
-    healthPollMs: nonNegativeOrFallback(options.healthPollMs, CLEAN_WINDOW_DEFAULTS.healthPollMs),
-    postChromeWaitMs: nonNegativeOrFallback(options.postChromeWaitMs, CLEAN_WINDOW_DEFAULTS.postChromeWaitMs),
-    postChromePollMs: positiveOrFallback(options.postChromePollMs, CLEAN_WINDOW_DEFAULTS.postChromePollMs),
+    healthPollMs: Math.min(
+      nonNegativeOrFallback(options.healthPollMs, CLEAN_WINDOW_DEFAULTS.healthPollMs),
+      CLEAN_WINDOW_DEFAULTS.healthPollMs,
+    ),
+    postChromeWaitMs: Math.min(
+      nonNegativeOrFallback(options.postChromeWaitMs, CLEAN_WINDOW_DEFAULTS.postChromeWaitMs),
+      CLEAN_WINDOW_DEFAULTS.postChromeWaitMs,
+    ),
+    postChromePollMs: Math.min(
+      positiveOrFallback(options.postChromePollMs, CLEAN_WINDOW_DEFAULTS.postChromePollMs),
+      CLEAN_WINDOW_DEFAULTS.postChromePollMs,
+    ),
   };
 }
 

@@ -533,6 +533,81 @@ test('m378: dirty drain (foreign chrome or active slot) times out and refuses to
   }
 });
 
+test('m378: looser-than-default drain/postChrome time options are clamped back to the clean-window hard gates', async (t) => {
+  // Review r1 P2-1 reproduction, part 1: drain knobs that would otherwise
+  // accept a single clean sample (requiredClean=1 / min interval 0) must be
+  // clamped back to 2 consecutive clean rounds at least 5000ms apart. With a
+  // 1000ms poll (a legal tightening, kept as-is) the clamped drain needs
+  // samples at 0/1000/.../5000ms (6 rounds, elapsed 5000ms); without the
+  // clamp this same fixture drained in 1 round with zero sleeps, and with
+  // only the interval clamp missing it would drain at 1000ms (2 rounds).
+  {
+    const { options, dirs, clock } = makeOptions(t, {
+      drainConsecutiveClean: 1,
+      drainMinCleanIntervalMs: 0,
+      drainPollMs: 1000,
+      drainMaxMs: 999999999,
+    });
+    const result = await runFormalWindowLockDriver(options);
+    assert.equal(result.ok, true, JSON.stringify(result.outerMeta.windowValidFailedChecks));
+    assert.equal(result.outerMeta.drainRounds, 6);
+    assert.equal(result.outerMeta.drainElapsedMs, CLEAN_WINDOW_DEFAULTS.drainMinCleanIntervalMs);
+    assert.deepEqual(clock.sleeps, [1000, 1000, 1000, 1000, 1000]);
+    assert.equal(fs.existsSync(dirs.lockPath), false);
+  }
+  // Part 1b: a drain poll larger than the 15000ms default cap is clamped
+  // back down (unclamped it would sleep 20000ms between samples).
+  {
+    const { options, clock } = makeOptions(t, {
+      drainPollMs: 20000,
+      drainMaxMs: 999999999,
+    });
+    const result = await runFormalWindowLockDriver(options);
+    assert.equal(result.ok, true, JSON.stringify(result.outerMeta.windowValidFailedChecks));
+    assert.equal(result.outerMeta.drainRounds, 2);
+    assert.equal(result.outerMeta.drainElapsedMs, CLEAN_WINDOW_DEFAULTS.drainPollMs);
+    assert.deepEqual(clock.sleeps, [CLEAN_WINDOW_DEFAULTS.drainPollMs]);
+  }
+  // Part 2: a postChromeWaitMs larger than the 15000ms docs/06 §4.3 tail-wait
+  // cap must not flip a window whose chrome only reaches zero at 20000ms to
+  // windowValid=true. Clamped to 15000ms, the wait times out and the window
+  // fails closed (without the clamp it waited ~20000ms and passed).
+  {
+    const clock = makeVirtualClock();
+    const { options, dirs, calls } = makeOptions(t, {
+      now: clock.now,
+      sleep: clock.sleep,
+      postChromeWaitMs: 60000,
+      postChromePollMs: 20000,
+    });
+    const tailStartAt = { value: null };
+    options.probeChrome = async (ctx) => {
+      const label = ctx && (ctx.healthLabel || ctx.phase);
+      if (label === 'post-child' || label === 'post-window') {
+        tailStartAt.value = clock.now();
+        return 1;
+      }
+      if (label === 'post-chrome-wait') {
+        return tailStartAt.value !== null && clock.now() - tailStartAt.value >= 20000 ? 0 : 1;
+      }
+      return 0;
+    };
+    const result = await runFormalWindowLockDriver(options);
+    assert.equal(result.ok, false);
+    assert.equal(result.windowValid, false);
+    assert.equal(result.outerMeta.postChromeCount, 1);
+    assert.equal(result.outerMeta.postChromeWaitTimedOut, true);
+    assert.equal(result.outerMeta.postChromeWaitMs, CLEAN_WINDOW_DEFAULTS.postChromeWaitMs);
+    // 15000ms cap at the clamped 250ms poll = 61 attempts; the unclamped
+    // 60000/20000ms knobs would have waited ~20000ms and reported success.
+    assert.equal(result.outerMeta.postChromeWaitAttempts, 61);
+    assert.ok(result.outerMeta.windowValidFailedChecks.includes('postChromeCount'));
+    assert.equal(result.outerMeta.lockReleased, true);
+    assert.equal(calls.unlinkSync, 0);
+    assert.equal(fs.existsSync(dirs.lockPath), false);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 4. Lock already exists (atomic wx race) + post-lock recheck aborts
 // ---------------------------------------------------------------------------
