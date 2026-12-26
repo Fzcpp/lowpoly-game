@@ -31,7 +31,7 @@
  *     [--timeout-ms <ms>]          (default 20000 overall boot/frame wait; per-CDP-call timeout 10000)
  *     [--keep-profile]             (keep temp Chrome profile for debugging; cleaned by default)
  *     [--no-font]                  (disable optional font loading -> boxes-only sample)
- *     [--dump-dom]                 (also run a second --dump-dom Chrome pass to cross-check hidden evidence)
+ *     [--dump-dom]                 (strict evidence cross-check: CDP outerHTML + native --dump-dom)
  *     [--ignore-browser-locks]     (skip .team lock/slot guard; for tests only)
  *
  * Environment:
@@ -58,10 +58,43 @@ export const DEFAULT_TIMEOUT_MS = 20000;
 export const DEFAULT_CDP_CALL_TIMEOUT_MS = 10000;
 
 /**
- * Locate main checkout root from `git rev-parse --path-format=absolute --git-common-dir` so
- * `.team/` lives in the main root, not the Tower worktree. Pure fs/git fallback safe.
+ * Locate main checkout root that actually contains `.team/`.
+ *
+ * Search order (deliberately `.team`-first):
+ *   1. Walk upward from `startDir` (explicit `options.cwd` / `process.cwd()`).
+ *   2. Walk upward from this module's own directory (`import.meta.url`).
+ *   3. `git rev-parse --git-common-dir` parent (legacy fallback).
+ *   4. Walk looking for `.git`, then `startDir` itself.
+ *
+ * Steps 1-2 must precede the git fallback: `audit/` is its own nested git
+ * checkout in the main checkout (`audit/.git` exists), so git-common-dir
+ * from inside `audit/` resolves to the inner repo and would silently miss
+ * the outer `.team/chrome.lock` / `air-perf-active` guards (P2-3). The
+ * module-location walk also covers non-git cwd invocations
+ * (`node /path/to/run-headless.mjs` from a temp dir), where step 1 finds
+ * nothing but step 2 still locates the checkout's `.team`.
  */
+function findAncestorWithTeam(startDir) {
+  let cur = path.resolve(startDir);
+  for (let i = 0; i < 32; i += 1) {
+    try {
+      const teamPath = path.join(cur, '.team');
+      if (fs.existsSync(teamPath) && fs.statSync(teamPath).isDirectory()) return cur;
+    } catch {
+      // Unreadable ancestor: keep walking.
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
 export function findMainRepoRoot(startDir = process.cwd()) {
+  const fromCwd = findAncestorWithTeam(startDir);
+  if (fromCwd) return fromCwd;
+  const fromModule = findAncestorWithTeam(path.dirname(MODULE_PATH));
+  if (fromModule) return fromModule;
   try {
     const commonDir = execFileSync(
       'git',
@@ -70,11 +103,11 @@ export function findMainRepoRoot(startDir = process.cwd()) {
     ).trim();
     if (commonDir) return path.dirname(path.resolve(commonDir));
   } catch {
-    // Fallback: walk up looking for .git or .team.
+    // Fallback: walk up looking for .git.
   }
   let cur = path.resolve(startDir);
-  for (let i = 0; i < 10; i += 1) {
-    if (fs.existsSync(path.join(cur, '.team')) || fs.existsSync(path.join(cur, '.git'))) return cur;
+  for (let i = 0; i < 32; i += 1) {
+    if (fs.existsSync(path.join(cur, '.git'))) return cur;
     const parent = path.dirname(cur);
     if (parent === cur) break;
     cur = parent;
@@ -183,15 +216,80 @@ export function formatRunnerHelp() {
     '  --timeout-ms <ms>        Wait budget for frames/readiness (default: 20000)',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --no-font                Disable optional text label rendering',
-    '  --dump-dom               Also run --dump-dom pass to verify hidden data-air-demo-evidence',
+    '  --dump-dom               Strict cross-check of hidden evidence (CDP outerHTML + native --dump-dom)',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',
     'Exit codes: 0 = smoke gate PASS, 1 = FAIL (fail-closed).',
   ].join('\n');
 }
 
 /**
+ * Whether a `.team/slots/` entry name counts as an active slot.
+ *
+ * Mirrors `tools/harness/clean-window.mjs` `listActiveSlots`: every file-like
+ * entry counts except dotfiles, `released*` names, and README/cleanup
+ * markers. Sibling workers create `.slot` and extensionless names
+ * (`w-m492-debug-17020.slot`, `1.slot`), so filtering to `.lock` would
+ * undercount and over-subscribe beyond the cap (P2-2).
+ */
+export function isActiveSlotName(name) {
+  if (typeof name !== 'string' || name.length === 0) return false;
+  if (name.startsWith('.')) return false;
+  const lower = name.toLowerCase();
+  if (lower.includes('released')) return false;
+  if (lower.startsWith('readme') || lower.includes('v5-cleanup') || lower.includes('cleanup-marker') || lower === 'cleanup') return false;
+  return true;
+}
+
+export function listActiveSlotNames(slotsDir, options = {}) {
+  const io = options.io || fs;
+  let entries;
+  try {
+    entries = io.readdirSync(slotsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const active = [];
+  for (const ent of entries || []) {
+    let name;
+    let isFileLike = true;
+    if (typeof ent === 'string') {
+      name = ent;
+    } else if (ent && typeof ent === 'object') {
+      name = ent.name;
+      if (typeof ent.isFile === 'function' && typeof ent.isSymbolicLink === 'function') {
+        try {
+          isFileLike = ent.isFile() === true || ent.isSymbolicLink() === true;
+        } catch {
+          isFileLike = false;
+        }
+      } else if (typeof ent.isFile === 'function') {
+        try { isFileLike = ent.isFile() === true; } catch { isFileLike = false; }
+      }
+    } else {
+      continue;
+    }
+    if (!isActiveSlotName(name)) continue;
+    // String-only directory listings (older fake-io shapes) cannot prove
+    // file-ness from the entry; fall back to statSync when available.
+    if (typeof ent === 'string' && typeof io.statSync === 'function') {
+      try { isFileLike = io.statSync(path.join(slotsDir, name)).isFile(); } catch { isFileLike = false; }
+    }
+    if (!isFileLike) continue;
+    active.push(name);
+  }
+  active.sort();
+  return active;
+}
+
+export function countActiveBrowserSlots(slotsDir, options = {}) {
+  return listActiveSlotNames(slotsDir, options).length;
+}
+
+/**
  * Atomic slot acquisition + rename-release guard (audit AGENTS.md §5.3/§5.4).
  * Never touches `chrome.lock`; refuses if `chrome.lock` or `air-perf-active` exists.
+ * Post-create recount rolls back when the active count exceeds `maxSlots`
+ * (check-then-create race), and release verifies slot ownership before rename.
  */
 export async function acquireBrowserSlot(options = {}) {
   if (options.ignoreBrowserLocks) {
@@ -222,19 +320,17 @@ export async function acquireBrowserSlot(options = {}) {
   const maxSlots = Number.isInteger(options.maxSlots) ? options.maxSlots : 2;
   const deadline = Date.now() + (options.slotWaitMs ?? 0);
   const owner = options.owner || 'air-demo-m535';
-  const slotName = `slot-${owner}-${process.pid}-${Date.now()}.lock`;
+  const pid = Number.isInteger(options.pid) ? options.pid : process.pid;
+  const token = options.token || `token=${owner}; pid=${pid}; start=${new Date().toISOString()}`;
+  const slotContent = `${token}\nexport owner=${owner}; pid=${pid}; task=M535-air1-static-demo; start=${new Date().toISOString()}\n`;
+  const slotName = `slot-${owner}-${pid}-${Date.now()}.lock`;
   const slotPath = path.join(slotsDir, slotName);
 
-  const countActiveSlots = () => {
-    const names = io.readdirSync(slotsDir);
-    return names.filter((n) => {
-      if (!n.endsWith('.lock') || n.includes('released')) return false;
-      try {
-        return io.statSync(path.join(slotsDir, n)).isFile();
-      } catch {
-        return false;
-      }
-    }).length;
+  const countActiveSlots = () => countActiveBrowserSlots(slotsDir, { io });
+
+  const rollbackSlot = () => {
+    try { io.renameSync(slotPath, path.join(slotsDir, `released-${path.basename(slotPath)}-${Date.now()}`)); }
+    catch { /* best effort */ }
   };
 
   for (;;) {
@@ -242,11 +338,33 @@ export async function acquireBrowserSlot(options = {}) {
     if (!lc.ok) return { ok: false, reason: lc.reason, release: async () => {} };
     if (countActiveSlots() < maxSlots) {
       try {
-        io.writeFileSync(slotPath, `owner=${owner}; task=M535-air1-static-demo; start=${new Date().toISOString()}\n`, { flag: 'wx' });
-        break;
+        io.writeFileSync(slotPath, slotContent, { flag: 'wx' });
       } catch (err) {
-        if (err && err.code !== 'EEXIST') return { ok: false, reason: `slot create failed: ${err.message}`, release: async () => {} };
+        if (err && err.code === 'EEXIST') {
+          if (Date.now() >= deadline) {
+            return { ok: false, reason: `active browser slots full (max ${maxSlots}) at ${slotsDir}`, release: async () => {} };
+          }
+          await new Promise((r) => setTimeout(r, 500));
+          continue;
+        }
+        return { ok: false, reason: `slot create failed: ${err.message}`, release: async () => {} };
       }
+      // Post-create recount: a concurrent worker may have taken the last
+      // slot between the count and our wx create. Roll back if over cap.
+      const afterCheck = checkLocks();
+      if (!afterCheck.ok) {
+        rollbackSlot();
+        return { ok: false, reason: afterCheck.reason, release: async () => {} };
+      }
+      if (countActiveSlots() > maxSlots) {
+        rollbackSlot();
+        if (Date.now() >= deadline) {
+          return { ok: false, reason: `active browser slots full (max ${maxSlots}) at ${slotsDir}`, release: async () => {} };
+        }
+        await new Promise((r) => setTimeout(r, 500));
+        continue;
+      }
+      break;
     }
     if (Date.now() >= deadline) {
       return { ok: false, reason: `active browser slots full (max ${maxSlots}) at ${slotsDir}`, release: async () => {} };
@@ -260,6 +378,17 @@ export async function acquireBrowserSlot(options = {}) {
     slotPath,
     release: async () => {
       if (released) return { released: false, alreadyReleased: true };
+      // Verify ownership before rename: refuse to rename a slot file whose
+      // content no longer carries our pid/token (AGENTS.md §5.4).
+      let content = '';
+      try {
+        content = String(io.readFileSync(slotPath, 'utf8'));
+      } catch (err) {
+        return { released: false, error: `slot ownership read failed: ${err && err.message ? err.message : String(err)}`, reason: 'ownership-unverifiable' };
+      }
+      if (!content.includes(token) || !content.includes(`pid=${pid}`)) {
+        return { released: false, reason: 'ownership-mismatch', error: 'slot ownership mismatch; refusing rename' };
+      }
       released = true;
       try {
         const target = path.join(slotsDir, `released-${path.basename(slotPath)}-${Date.now()}`);
@@ -396,7 +525,73 @@ export function extractDevToolsWsUrl(stderrText) {
 }
 
 /**
+ * Cross-check hidden evidence parsed out of serialized DOM (`outerHTML`)
+ * against the direct in-page readbacks. Pure so unit tests can pin the
+ * mismatch branches (P2-4). `context` names the channel in messages:
+ * `cdp-dom` for the `documentElement.outerHTML` read, `dump-dom` for the
+ * native `--dump-dom` subprocess output.
+ *
+ * Full agreement required: evidence is present, `ready === true`,
+ * `status === 'ready'`, `framesRendered` matches the live demo state, and
+ * `diagnostics.frameCount` matches the probe diagnostics frame count.
+ * Returns a list of mismatch strings (empty when consistent).
+ */
+export function crossCheckHiddenEvidence(extracted, refs = {}) {
+  const mismatches = [];
+  const context = refs.context || 'dump-dom';
+  const ev = extracted && extracted.evidence ? extracted.evidence : null;
+  if (!extracted || !extracted.ok || !ev) {
+    mismatches.push(`${context} hidden evidence extraction failed: ${extracted ? extracted.reason : 'missing'}`);
+    return mismatches;
+  }
+  if (ev.ready !== true) mismatches.push(`${context} hidden evidence ready must be true, got ${JSON.stringify(ev.ready)}`);
+  if (ev.status !== 'ready') mismatches.push(`${context} hidden evidence status must be ready, got ${JSON.stringify(ev.status)}`);
+  const demoState = refs.demoState || null;
+  if (demoState && Number.isFinite(demoState.framesRendered) && ev.framesRendered !== demoState.framesRendered) {
+    mismatches.push(`${context} hidden evidence framesRendered=${ev.framesRendered} disagrees with demoState.framesRendered=${demoState.framesRendered}`);
+  }
+  const probeDiag = refs.probe && refs.probe.diagnostics ? refs.probe.diagnostics : null;
+  const evDiag = ev.diagnostics && typeof ev.diagnostics === 'object' ? ev.diagnostics : null;
+  if (probeDiag && evDiag) {
+    if (evDiag.frameCount !== probeDiag.frameCount) {
+      mismatches.push(`${context} hidden evidence diagnostics.frameCount=${evDiag.frameCount} disagrees with probe frameCount=${probeDiag.frameCount}`);
+    }
+    if (evDiag.ready !== probeDiag.ready) {
+      mismatches.push(`${context} hidden evidence diagnostics.ready=${evDiag.ready} disagrees with probe ready=${probeDiag.ready}`);
+    }
+  } else if (probeDiag && !demoState) {
+    // No live frame reference at all: frame consistency cannot be proven.
+    mismatches.push(`${context} hidden evidence lacks diagnostics to cross-check against probe`);
+  }
+  if (refs.hiddenEvidence && ev.status !== refs.hiddenEvidence.status) {
+    mismatches.push(`${context} hidden evidence status=${ev.status} disagrees with direct attribute status=${refs.hiddenEvidence.status}`);
+  }
+  return mismatches;
+}
+
+function attachPartialEvidence(err, partial, extra = {}) {
+  if (err && typeof err === 'object') {
+    err.partial = {
+      demoState: partial.demoState ?? null,
+      probe: partial.probe ?? null,
+      screenshotBytes: partial.screenshotBytes ?? null,
+      consoleMessages: [...(partial.consoleMessages || [])],
+      pageErrors: [...(partial.pageErrors || [])],
+      hiddenEvidence: partial.hiddenEvidence ?? null,
+      chromeVersion: partial.chromeVersion ?? null,
+      timedOut: partial.timedOut === true,
+      stderrTail: extra.stderrTail || '',
+    };
+  }
+  return err;
+}
+
+/**
  * Spawn Chrome and capture CDP evidence. All child handles cleaned up in `finally`.
+ * On failure the thrown error carries a `partial` snapshot of evidence
+ * collected before the failure (probe, demoState, console/page errors,
+ * screenshot bytes when present) so `runHeadlessDemo` can still build a
+ * fail-closed report from it instead of discarding everything (P2-1).
  * `deps` supports injected `spawnFn`, `fetchFn`, `cdpFactory`, `sleepFn` for mocked tests.
  */
 export async function captureInChrome(options, deps = {}) {
@@ -417,31 +612,65 @@ export async function captureInChrome(options, deps = {}) {
     extraArgs: options.extraChromeArgs,
   });
 
-  const child = spawnFn(options.chromePath, chromeArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  let child = null;
   let stderrText = '';
   let stdoutText = '';
   let exited = false;
   let exitCode = null;
-  const exitPromise = new Promise((resolve) => {
-    child.once('exit', (code, signal) => {
-      exited = true;
-      exitCode = code;
-      resolve({ code, signal });
-    });
-  });
-  if (child.stderr && typeof child.stderr.on === 'function') {
-    child.stderr.on('data', (d) => { stderrText = (stderrText + d.toString()).slice(-131072); });
-  }
-  if (child.stdout && typeof child.stdout.on === 'function') {
-    child.stdout.on('data', (d) => { stdoutText = (stdoutText + d.toString()).slice(-32768); });
-  }
-
+  let spawnError = null;
+  let exitPromise = new Promise(() => {});
   let cdp = null;
+  // Evidence collected so far; preserved into the structured error when a
+  // later CDP step fails so `runHeadlessDemo` keeps probe/console/state.
+  const partial = {
+    demoState: null,
+    probe: null,
+    screenshotBytes: null,
+    consoleMessages: [],
+    pageErrors: [],
+    hiddenEvidence: null,
+    chromeVersion: null,
+  };
+
   try {
+    // `spawnFn` inside the try: synchronous throws (EINVAL/UNKNOWN on
+    // Windows wrappers) must still hit the finally cleanup below instead
+    // of leaking the temp profile (P2-1).
+    child = spawnFn(options.chromePath, chromeArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    exitPromise = new Promise((resolve) => {
+      const settle = (code, signal) => {
+        if (exited) return;
+        exited = true;
+        exitCode = code !== undefined && code !== null ? code : (spawnError ? -1 : null);
+        resolve({ code: exitCode, signal: signal || null });
+      };
+      // On Windows a failed exec emits 'error' then 'close', never 'exit'.
+      // Without an 'error' listener Node crashes the whole process with
+      // "Unhandled 'error' event" before any finally can run.
+      child.once('error', (err) => {
+        if (!spawnError) spawnError = err;
+        settle(typeof child.exitCode === 'number' ? child.exitCode : null, null);
+      });
+      child.once('exit', (code, signal) => settle(code, signal));
+      child.once('close', (code, signal) => settle(code, signal));
+    });
+    if (child.stderr && typeof child.stderr.on === 'function') {
+      child.stderr.on('data', (d) => { stderrText = (stderrText + d.toString()).slice(-131072); });
+    }
+    if (child.stdout && typeof child.stdout.on === 'function') {
+      child.stdout.on('data', (d) => { stdoutText = (stdoutText + d.toString()).slice(-32768); });
+    }
+
     // Wait for DevTools WebSocket URL banner.
     const wsDeadline = Date.now() + Math.min(timeoutMs, 15000);
     let wsUrl = null;
     while (!wsUrl && Date.now() < wsDeadline) {
+      if (spawnError) {
+        const spawnErr = new Error(`Chrome spawn failed: ${spawnError.message || String(spawnError)}`);
+        spawnErr.code = spawnError.code || 'CHROME_SPAWN_ERROR';
+        spawnErr.partial = { ...partial, chromeArgs, stderrTail: stderrText.slice(-400) };
+        throw spawnErr;
+      }
       wsUrl = extractDevToolsWsUrl(stderrText);
       if (wsUrl) break;
       const portFile = path.join(userDataDir, 'DevToolsActivePort');
@@ -455,9 +684,21 @@ export async function captureInChrome(options, deps = {}) {
         // File not written yet.
       }
       if (exited) {
+        if (spawnError) {
+          const spawnErr = new Error(`Chrome spawn failed: ${spawnError.message || String(spawnError)}`);
+          spawnErr.code = spawnError.code || 'CHROME_SPAWN_ERROR';
+          spawnErr.partial = { ...partial, chromeArgs, stderrTail: stderrText.slice(-400) };
+          throw spawnErr;
+        }
         throw new Error(`Chrome exited prematurely with code ${exitCode}; stderr: ${stderrText.slice(-600)}`);
       }
       await sleep(50);
+    }
+    if (spawnError) {
+      const spawnErr = new Error(`Chrome spawn failed: ${spawnError.message || String(spawnError)}`);
+      spawnErr.code = spawnError.code || 'CHROME_SPAWN_ERROR';
+      spawnErr.partial = { ...partial, chromeArgs, stderrTail: stderrText.slice(-400) };
+      throw spawnErr;
     }
     if (!wsUrl) throw new Error(`Timed out waiting for Chrome DevTools endpoint; stderr: ${stderrText.slice(-600)}`);
 
@@ -466,6 +707,7 @@ export async function captureInChrome(options, deps = {}) {
     try {
       const verInfo = await fetchJson(fetchFn, versionUrl, 5000);
       chromeVersion = verInfo && verInfo.Browser ? String(verInfo.Browser) : null;
+      partial.chromeVersion = chromeVersion;
     } catch {
       // Version metadata optional; WS URL is enough.
     }
@@ -478,8 +720,8 @@ export async function captureInChrome(options, deps = {}) {
     if (!pageTarget) throw new Error('No page target found in Chrome');
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: pageTarget.targetId, flatten: true });
 
-    const consoleMessages = [];
-    const pageErrors = [];
+    const consoleMessages = partial.consoleMessages;
+    const pageErrors = partial.pageErrors;
     cdp.on('Runtime.consoleAPICalled', (p) => {
       if (p.type === 'error') {
         const text = (p.args || []).map((a) => a.value !== undefined ? String(a.value) : (a.description || '')).join(' ');
@@ -518,7 +760,10 @@ export async function captureInChrome(options, deps = {}) {
       if (typeof rawVal === 'string') {
         try {
           const parsed = JSON.parse(rawVal);
-          if (parsed.state) demoState = parsed.state;
+          if (parsed.state) {
+            demoState = parsed.state;
+            partial.demoState = demoState;
+          }
           if (parsed.readyFlag && parsed.state && parsed.state.status === 'ready') break;
           if (parsed.state && parsed.state.status === 'error') break;
         } catch {
@@ -530,12 +775,14 @@ export async function captureInChrome(options, deps = {}) {
 
     if (!demoState || demoState.status !== 'ready' || demoState.ready !== true) {
       timedOut = demoState === null || demoState.status !== 'error';
+      partial.timedOut = timedOut;
     }
 
     // Capture probe via official browser-gate in-page collector script.
     const probeExpr = buildBrowserProbeScript({ canvasId: 'air-canvas' });
     const probeRes = await cdp.send('Runtime.evaluate', { expression: probeExpr, returnByValue: true }, sessionId);
     const probe = probeRes && probeRes.result ? probeRes.result.value : null;
+    partial.probe = probe;
 
     // Ensure screenshot is taken after a compositor-presented frame.
     await cdp.send('Runtime.evaluate', {
@@ -546,6 +793,7 @@ export async function captureInChrome(options, deps = {}) {
 
     const shotRes = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true }, sessionId);
     const screenshotBytes = shotRes && shotRes.data ? new Uint8Array(Buffer.from(shotRes.data, 'base64')) : null;
+    partial.screenshotBytes = screenshotBytes;
 
     // Also read DOM attribute directly through CDP (non-query DOM channel: documentElement attribute get).
     let hiddenEvidence = null;
@@ -561,15 +809,23 @@ export async function captureInChrome(options, deps = {}) {
     } catch {
       hiddenEvidence = null;
     }
+    partial.hiddenEvidence = hiddenEvidence;
 
+    // `--dump-dom` inside the live CDP session: serialize the post-ready
+    // DOM via CDP and cross-check its embedded evidence against the direct
+    // attribute/state/probe readbacks. The native `--dump-dom` subprocess
+    // pass runs later in `runHeadlessDemo`; see `runDumpDomPass`.
     if (options.dumpDom) {
       const domRes = await cdp.send('Runtime.evaluate', { expression: 'document.documentElement.outerHTML', returnByValue: true }, sessionId);
       const html = domRes && domRes.result ? domRes.result.value : '';
       const extracted = extractHiddenEvidenceFromDom(typeof html === 'string' ? html : '');
-      if (!extracted.ok) {
-        pageErrors.push(`dump-dom hidden evidence extraction failed: ${extracted.reason}`);
-      } else if (hiddenEvidence && extracted.evidence && extracted.evidence.status !== hiddenEvidence.status) {
-        pageErrors.push('dump-dom hidden evidence status disagrees with direct attribute readback');
+      for (const mismatch of crossCheckHiddenEvidence(extracted, {
+        context: 'cdp-dom',
+        demoState,
+        probe,
+        hiddenEvidence,
+      })) {
+        pageErrors.push(mismatch);
       }
     }
 
@@ -586,31 +842,76 @@ export async function captureInChrome(options, deps = {}) {
       hiddenEvidence,
       stderrTail: stderrText.slice(-400),
     };
+  } catch (err) {
+    // Preserve whatever evidence was already collected (probe, state,
+    // console/page errors, screenshot) on the structured error so the
+    // caller builds its fail-closed report from real partial evidence
+    // instead of discarding it when a late CDP step rejects.
+    if (err && typeof err === 'object' && !err.partial) {
+      attachPartialEvidence(err, partial, { stderrTail: stderrText.slice(-400) });
+    } else if (err && typeof err === 'object' && err.partial) {
+      err.partial = {
+        demoState: partial.demoState ?? err.partial.demoState ?? null,
+        probe: partial.probe ?? err.partial.probe ?? null,
+        screenshotBytes: partial.screenshotBytes ?? err.partial.screenshotBytes ?? null,
+        consoleMessages: partial.consoleMessages.length ? [...partial.consoleMessages] : (err.partial.consoleMessages || []),
+        pageErrors: partial.pageErrors.length ? [...partial.pageErrors] : (err.partial.pageErrors || []),
+        hiddenEvidence: partial.hiddenEvidence ?? err.partial.hiddenEvidence ?? null,
+        chromeVersion: partial.chromeVersion ?? err.partial.chromeVersion ?? null,
+        timedOut: partial.timedOut === true || err.partial.timedOut === true,
+        stderrTail: err.partial.stderrTail || stderrText.slice(-400),
+      };
+    }
+    throw err;
   } finally {
-    if (cdp) cdp.close();
-    await terminateChromeChild(child, exitPromise, options.killTimeoutMs ?? 3000);
+    try { if (cdp) cdp.close(); } catch { /* ignore */ }
+    try {
+      await terminateChromeChild(child, exitPromise, options.killTimeoutMs ?? 3000, { spawnError, exited });
+    } catch { /* ignore */ }
     if (ownsUserDataDir && !options.keepProfile) {
       removeDirWithRetry(userDataDir);
     }
   }
 }
 
-export async function terminateChromeChild(child, exitPromise, timeoutMs = 3000) {
+export async function terminateChromeChild(child, exitPromise, timeoutMs = 3000, options = {}) {
   if (!child) return { terminated: false, reason: 'no-child' };
   let done = false;
+  let settledExit = null;
   if (exitPromise) {
-    exitPromise.then(() => { done = true; });
+    exitPromise.then((info) => { done = true; settledExit = info; }).catch(() => { done = true; });
   }
+  // Failed-spawn children settle via 'error'/'close' with `exitCode` still
+  // null; the exitPromise + spawnError flags tell us not to wait/kill.
+  if (options.exited || options.spawnError) done = true;
   if (child.exitCode !== null && child.exitCode !== undefined) done = true;
   if (!done) {
     try { child.kill('SIGTERM'); } catch { /* already dead */ }
-    await Promise.race([exitPromise, new Promise((r) => setTimeout(r, timeoutMs))]);
+    const winner = await Promise.race([
+      exitPromise.then((info) => ({ settled: true, info })).catch(() => ({ settled: true })),
+      new Promise((r) => setTimeout(() => r({ settled: false }), timeoutMs)),
+    ]);
+    if (winner && winner.settled) {
+      done = true;
+      settledExit = winner.info || settledExit;
+    }
   }
-  if (child.exitCode === null || child.exitCode === undefined) {
+  if (!done && child.exitCode === null) {
     try { child.kill('SIGKILL'); } catch { /* ignore */ }
-    if (exitPromise) await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 1500))]);
+    if (exitPromise) {
+      const winner = await Promise.race([
+        exitPromise.then((info) => ({ settled: true, info })).catch(() => ({ settled: true })),
+        new Promise((r) => setTimeout(() => r({ settled: false }), 1500)),
+      ]);
+      if (winner && winner.settled) settledExit = winner.info || settledExit;
+    }
   }
-  return { terminated: true, exitCode: child.exitCode };
+  const exitCode = (child.exitCode !== null && child.exitCode !== undefined)
+    ? child.exitCode
+    : (settledExit && settledExit.code !== undefined && settledExit.code !== null
+      ? settledExit.code
+      : (options.spawnError ? -1 : null));
+  return { terminated: true, exitCode };
 }
 
 export function removeDirWithRetry(dirPath) {
@@ -627,16 +928,20 @@ export function removeDirWithRetry(dirPath) {
 }
 
 /**
- * Optional native `--dump-dom` subprocess helper.
+ * Optional native `--dump-dom` subprocess helper for `--dump-dom` mode.
  *
  * Empirical finding (Chrome 159 headless on Windows, 2026-12-27): neither `--virtual-time-budget=8000`
  * nor `--timeout=5000` with `--dump-dom` waits for async `fetch` + rAF work — Chrome dumps on `load`
- * (`status: "booting"`, `framesRendered: 0`) and exits 0 within ~0.9s. Therefore `--dump-dom` mode:
- *   1. Cross-checks the post-ready DOM (`document.documentElement.outerHTML`) inside the live CDP
- *      session after `window.__airDemoReady === true` — this verifies hidden evidence reaches `ready`.
- *   2. Optionally runs a native `--dump-dom` subprocess to confirm the native dumped DOM also carries
- *      a well-formed `data-air-demo-evidence` attribute (status `booting` or `ready` accepted here;
- *      `ready` is strictly required in the primary CDP session).
+ * (`status: "booting"`, `framesRendered: 0`) and exits 0 within ~0.9s. Therefore `--dump-dom` mode does:
+ *   1. Inside the live CDP session, serializes the post-ready DOM
+ *      (`document.documentElement.outerHTML`) and strictly cross-checks its
+ *      embedded evidence against the direct readbacks (`ready === true`,
+ *      `status === 'ready'`, frames/frameCount agree) — see
+ *      `crossCheckHiddenEvidence` with context `cdp-dom`.
+ *   2. Runs this native `--dump-dom` subprocess pass and applies the same
+ *      strict cross-check to its output (context `dump-dom`). A native dump
+ *      that fires on load before boot finishes therefore fails the gate
+ *      fail-closed instead of passing on mere presence of the attribute.
  */
 export async function runDumpDomPass(options = {}, deps = {}) {
   const spawnFn = deps.spawn || spawn;
@@ -679,6 +984,12 @@ export async function runDumpDomPass(options = {}, deps = {}) {
         settled = true;
         clearTimeout(timer);
         resolve({ ok: code === 0 && stdout.length > 0, stdout, exitCode: code, reason: code === 0 ? null : `dump-dom exited ${code}` });
+      });
+      child.once('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: code === 0 && stdout.length > 0, stdout, exitCode: code === undefined ? null : code, reason: code === 0 ? null : `dump-dom exited ${code}` });
       });
     });
   } finally {
@@ -780,31 +1091,48 @@ export async function runHeadlessDemo(options = {}, deps = {}) {
 
     if (captured && captured.screenshotBytes) screenshotBytesOut = captured.screenshotBytes;
 
-    // Cross-check hidden evidence from --dump-dom if requested.
+    // Native `--dump-dom` second pass (see runDumpDomPass notes): strict
+    // cross-check of its embedded evidence against the captured state.
     if (options.dumpDom && !deps.captureFn) {
       const dump = await runDumpDomPass({ chromePath: chromeResolution.path, url }, deps);
       if (!dump.ok) {
         captured.pageErrors = [...(captured.pageErrors || []), `dump-dom pass failed: ${dump.reason}`];
       } else {
         const extracted = extractHiddenEvidenceFromDom(dump.stdout);
-        if (!extracted.ok || !extracted.evidence || (extracted.evidence.status !== 'booting' && extracted.evidence.status !== 'ready')) {
-          captured.pageErrors = [...(captured.pageErrors || []), `dump-dom hidden evidence invalid: ${extracted.reason || extracted.evidence?.status}`];
+        for (const mismatch of crossCheckHiddenEvidence(extracted, {
+          context: 'dump-dom',
+          demoState: captured.demoState || null,
+          probe: captured.probe || null,
+          hiddenEvidence: captured.hiddenEvidence || null,
+        })) {
+          captured.pageErrors = [...(captured.pageErrors || []), mismatch];
         }
       }
     }
 
     report = await buildDemoReport(captured, { probes: buildExpectedPixelProbes() });
   } catch (err) {
+    // Preserve partial evidence attached by captureInChrome (probe/state/
+    // console) instead of discarding it; the report still fails closed via
+    // the runner-exception page error below.
+    const partial = err && typeof err === 'object' && err.partial && typeof err.partial === 'object' ? err.partial : {};
+    const partialPageErrors = Array.isArray(partial.pageErrors) ? partial.pageErrors : [];
+    const partialConsole = Array.isArray(partial.consoleMessages) ? partial.consoleMessages : [];
+    if (partial.screenshotBytes) screenshotBytesOut = partial.screenshotBytes;
     report = await buildDemoReport({
       chromePath: chromeResolution.path,
-      demoState: null,
-      probe: null,
-      screenshotBytes: null,
-      consoleMessages: [],
-      pageErrors: [`runner exception: ${err && err.message ? err.message : String(err)}`],
-      timedOut: false,
+      chromeVersion: typeof partial.chromeVersion === 'string' ? partial.chromeVersion : null,
+      demoState: partial.demoState || null,
+      probe: partial.probe || null,
+      screenshotBytes: partial.screenshotBytes || null,
+      consoleMessages: partialConsole,
+      pageErrors: [...partialPageErrors, `runner exception: ${err && err.message ? err.message : String(err)}`],
+      timedOut: partial.timedOut === true,
+      hiddenEvidence: partial.hiddenEvidence || null,
+      stderrTail: partial.stderrTail || '',
     }, { probes: buildExpectedPixelProbes() });
     report.exception = err && err.stack ? String(err.stack).split('\n').slice(0, 5).join(' | ') : String(err);
+    if (err && err.code) report.captureErrorCode = String(err.code);
   } finally {
     if (server) {
       try { await server.close(); } catch { /* ignore */ }

@@ -107,8 +107,10 @@ export function buildExpectedPixelProbes() {
     { name: 'bordered-box-left-border', x: 44, y: 260, expected: c.borderCream, tolerance: 8, kind: 'solid' },
     { name: 'clip-container-bg', x: 280, y: 300, expected: c.clipBoxBg, tolerance: 8, kind: 'solid' },
     { name: 'clip-child-visible-inside', x: 350, y: 260, expected: c.clipChildPurple, tolerance: 8, kind: 'solid' },
-    // Outside clip container (x = 435 > 440? use x=425 which is right of 440? 260+180=440, so x=435 is inside;
-    // child overflows left to x=220..440 and right to x=480 -> outside clip container on left: x=235).
+    // Clip container spans x in [260, 440); the purple child starts at left:-40px
+    // so it overflows to x=220. Probe x=235 sits in that overflow strip: left of
+    // the container, inside the unclipped child, so only background shows when
+    // clipping works.
     { name: 'clip-child-overflow-culled-left', x: 235, y: 260, expected: c.background, tolerance: 8, kind: 'solid' },
     {
       name: 'overlap-cyan-alpha-blended',
