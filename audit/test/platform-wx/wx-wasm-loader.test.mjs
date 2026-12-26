@@ -1,5 +1,5 @@
 // M424: wx wasm loader 单测（L1-static-host-shim 口径）。
-// 覆盖：26/17 导出名列表与 committed dist 对拍、包路径守卫负例矩阵、
+// 覆盖：26/18 导出名列表与 committed dist 对拍、包路径守卫负例矩阵、
 // 假 WXWebAssembly 的 {instance}/直接 instance 两种返回形态（同步与 Promise）、
 // arrayBuffer + instantiate 字节兜底（非标准 wx fetch 只认 arrayBuffer()）、
 // 导出缺失/类型不符 fail-closed、明确错误码与 default host 适配。
@@ -61,18 +61,18 @@ function makeHost(impl) {
 
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code === code && e.errCode === code;
 
-test('export profiles are non-empty (26 layout / 17 font) and match committed dist wasm export names', () => {
+test('export profiles are non-empty (26 layout / 18 font) and match committed dist wasm export names', () => {
   assert.equal(WX_WASM_LOADER_SCHEMA_VERSION, 'audit-wx-wasm-loader/1');
   assert.equal(WX_WASM_LOADER_EVIDENCE_LAYER, 'L1-static-host-shim');
 
   assert.ok(Array.isArray(AUDIT_LAYOUT_KERNEL_EXPORTS));
   assert.ok(Array.isArray(AUDIT_FONT_SHAPER_EXPORTS));
   assert.equal(AUDIT_LAYOUT_KERNEL_EXPORTS.length, 26, 'layout kernel dist exports 26 names');
-  assert.equal(AUDIT_FONT_SHAPER_EXPORTS.length, 17, 'font shaper dist exports 17 names');
+  assert.equal(AUDIT_FONT_SHAPER_EXPORTS.length, 18, 'font shaper dist exports 18 names');
   assert.ok(AUDIT_LAYOUT_KERNEL_EXPORTS.length > 0);
   assert.ok(AUDIT_FONT_SHAPER_EXPORTS.length > 0);
   assert.equal(new Set(AUDIT_LAYOUT_KERNEL_EXPORTS).size, 26);
-  assert.equal(new Set(AUDIT_FONT_SHAPER_EXPORTS).size, 17);
+  assert.equal(new Set(AUDIT_FONT_SHAPER_EXPORTS).size, 18);
 
   assert.ok(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.length > 0);
   assert.ok(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS.length > 0);
@@ -97,7 +97,7 @@ test('export profiles are non-empty (26 layout / 17 font) and match committed di
   assert.equal(layoutProfile.expectedExportCount, 26);
   assert.equal(fontProfile.exportNames, AUDIT_FONT_SHAPER_EXPORTS);
   assert.equal(fontProfile.requiredExports, AUDIT_FONT_SHAPER_REQUIRED_EXPORTS);
-  assert.equal(fontProfile.expectedExportCount, 17);
+  assert.equal(fontProfile.expectedExportCount, 18);
 
   for (const [label, wasmPath, expectedNames] of [
     ['layout', LAYOUT_WASM_PATH, AUDIT_LAYOUT_KERNEL_EXPORTS],
@@ -399,7 +399,7 @@ test('byte fallback: path failure falls back to arrayBuffer+instantiate via fetc
   assert.equal(res3.usedByteFallback, true);
   assert.equal(res3.hostSource, 'WebAssembly');
   assert.equal(res3.hostKind, 'webassembly');
-  assert.equal(res3.exportCount, 17);
+  assert.equal(res3.exportCount, 18);
   assert.equal(typeof res3.exports.fs_parse_face, 'function');
   assert.equal(res3.validatedExports, true);
 
