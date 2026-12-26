@@ -19,6 +19,19 @@ const MARK_B = 'data-au-b';
 const MARK_T = 'data-au-t';
 const MARK_KEEP = 'data-au-keep';
 const MARK_MODAL = 'data-au-modal';
+const MARK_TOP = 'data-au-top';
+
+export function isFloaterMutationTarget(nodeLike) {
+  if (!nodeLike || typeof nodeLike !== 'object') return false;
+  const el = nodeLike.nodeType === 1 ? nodeLike : nodeLike.parentElement;
+  if (!el || typeof el !== 'object') return false;
+  if (el.id === 'floaters') return true;
+  if (el.classList && typeof el.classList.contains === 'function' && el.classList.contains('floater')) return true;
+  if (typeof el.closest === 'function') {
+    try { if (el.closest('.floater')) return true; } catch { /* noop */ }
+  }
+  return false;
+}
 
 export function computeAttrDiff(prevItems, nextItems) {
   const prev = new Set(prevItems || []);
@@ -1372,7 +1385,7 @@ function buildRenderedText(doc, webglSegs, domSegs, modals) {
   for (const e of accepted) {
     const r = e.rect.map((v) => Math.round(v * 100) / 100);
     const item = { text: e.text, rect: r, source: e.source };
-    if (isUnderNativeModalScrim(e.seg, modals)) item.occluded = true;
+    if (e.seg.scrimOccluded === true || isUnderNativeModalScrim(e.seg, modals)) item.occluded = true;
     else if (typeof e.seg.occluded === 'boolean') item.occluded = e.seg.occluded;
     else {
       try { item.occluded = isTextOccludedAt(doc, e.seg.parent, (e.seg.rawRect || e.rect).slice(), modals); } catch { item.occluded = false; }
@@ -1459,7 +1472,9 @@ function collectFrameData(doc, overrides) {
       modalCovers.push({ m, rect: [r.left, r.top, r.width, r.height], hasBlur });
     }
   }
-  const isUnderModalCover = (el) => {
+  const isUnderModalCover = () => false;
+  void isUnderModalCover;
+  const isBehindModalScrim = (el) => {
     if (!modalCovers.length || !el || isInNativeModal(el)) return false;
     const r = el.getBoundingClientRect();
     if (!r || r.width <= 0 || r.height <= 0) return false;
@@ -1533,7 +1548,7 @@ function collectFrameData(doc, overrides) {
     if (inRetained) continue;
     if (inIgnored(parent)) continue;
 
-    if (isInNativeModal(parent) || isUnderModalCover(parent)) {
+    if (isInNativeModal(parent)) {
       let st = null;
       try { st = snapshotStyle(view.getComputedStyle(parent)); } catch { continue; }
       pushNativeText(parent, st, cur, undefined, { forceLinePartition: rangeRectInfo(cur) });
@@ -1583,6 +1598,15 @@ function collectFrameData(doc, overrides) {
 
     const segs = collectTextSegments(doc, parent, cur, view, null, op, { forceLinePartition: false });
     if (!segs.length) continue;
+    if (isBehindModalScrim(parent)) {
+      for (const s of segs) {
+        s.nativeKept = true;
+        s.occluded = true;
+        s.scrimOccluded = true;
+        domSegments.push(s);
+      }
+      continue;
+    }
     drawnParents.add(parent);
     for (const s of segs) webglSegments.push(s);
   }
@@ -1617,41 +1641,29 @@ function collectFrameData(doc, overrides) {
     if (!rect || rect.width < 1 || rect.height < 1) continue;
     if (rect.bottom < -400 || rect.top > view.innerHeight + 400 || rect.right < -400 || rect.left > view.innerWidth + 400) continue;
 
-    const verdict = isUnderModalCover(el) ? { kind: 'nativeBg' } : classifyBox(el, styles, rect, view, pseudoCache);
+    const verdict = classifyBox(el, styles, rect, view, pseudoCache);
     candidateElements.push({ el, rect, styles, verdict });
   }
 
-  // 受保护的 DOM 原生视觉元素：nativeBg 盒子、img/svg/video、所有保留原生 DOM 的文字父元素。
-  const nativeVisuals = [];
+  // 原生 DOM 视觉元素通过 data-au-top（z-index 2147483001）整体抬到 WebGL canvas（2147483000）之上，
+  // 位于 data-au-modal（2147483002）之下；因此父背景盒无需因子文字/nativeBg 矩形相交而退回 DOM。
+  const topSet = new Set();
   for (const c of candidateElements) {
-    if (c.verdict.kind === 'nativeBg') nativeVisuals.push({ el: c.el, rect: [c.rect.left, c.rect.top, c.rect.width, c.rect.height] });
+    if (c.verdict.kind === 'nativeBg') topSet.add(c.el);
   }
   for (const np of nativeTextParents) {
     if (!np.getBoundingClientRect || isInNativeModal(np)) continue;
     const r = np.getBoundingClientRect();
-    if (r.width >= 1 && r.height >= 1) nativeVisuals.push({ el: np, rect: [r.left, r.top, r.width, r.height], isText: true });
+    if (r.width >= 1 && r.height >= 1) topSet.add(np);
   }
-  for (const m of root.querySelectorAll('img, svg, video')) {
-    if (isSkippedSubtree(m) || isInNativeModal(m) || isInFloaters(m)) continue;
-    const r = m.getBoundingClientRect();
-    if (r.width >= 1 && r.height >= 1) nativeVisuals.push({ el: m, rect: [r.left, r.top, r.width, r.height] });
-  }
+  for (const m of modals) topSet.delete(m);
+  const markTop = Array.from(topSet);
 
   for (const c of candidateElements) {
     const { el, rect, styles, verdict } = c;
     if (verdict.kind !== 'box' || inSkipBox(el)) continue;
     if (!verdict.paintable || !(styles.cumOpacity > 0.01)) continue;
     const bRect = [rect.left, rect.top, rect.width, rect.height];
-    let hitsProtectedNative = false;
-    for (let i = 0; i < nativeVisuals.length; i += 1) {
-      const nv = nativeVisuals[i];
-      if (nv.el === el || isInNativeModal(nv.el)) continue;
-      if (!intersectsRect(bRect, nv.rect)) continue;
-      const iw = Math.min(bRect[0] + bRect[2], nv.rect[0] + nv.rect[2]) - Math.max(bRect[0], nv.rect[0]);
-      const ih = Math.min(bRect[1] + bRect[3], nv.rect[1] + nv.rect[3]) - Math.max(bRect[1], nv.rect[1]);
-      if (iw > 1 && ih > 1) { hitsProtectedNative = true; break; }
-    }
-    if (hitsProtectedNative) continue;
     markB.push(el);
     boxes.push({ rect: bRect, styles, verdict, seq: boxes.length });
   }
@@ -1676,7 +1688,7 @@ function collectFrameData(doc, overrides) {
     }
   }
 
-  return { boxes, webglSegments, domSegments, markB, markT, modals, modalOccluders, keepColorMap };
+  return { boxes, webglSegments, domSegments, markB, markT, markTop, topSet, modals, modalOccluders, keepColorMap };
 }
 
 // ---------------------------------------------------------------------------
@@ -1974,7 +1986,7 @@ function uploadAndDraw(gl, arr, locs, scale, vbo) {
 // 覆盖层主对象
 // ---------------------------------------------------------------------------
 
-class AuditOverlay {
+export class AuditOverlay {
   constructor(doc) {
     this.doc = doc;
     this.view = doc.defaultView || window;
@@ -1987,6 +1999,7 @@ class AuditOverlay {
     this.markedB = [];
     this.markedT = [];
     this.promoted = new Map(); // el -> { prevPosition }
+    this.promotedTop = new Map(); // el -> { prevPosition }
     this.keepIds = new Map();
     this.nextKeepId = 0;
     this.activeKeepAttrs = new Map();
@@ -2017,6 +2030,7 @@ class AuditOverlay {
     style.id = STYLE_ID;
     style.textContent =
       `[${MARK_B}],[${MARK_T}]{transition:none!important}\n` +
+      `[${MARK_TOP}="1"]{z-index:2147483001!important}\n` +
       `[${MARK_MODAL}="1"]{z-index:2147483002!important}\n`;
     (doc.head || doc.documentElement).appendChild(style);
     this.styleEl = style;
@@ -2236,6 +2250,42 @@ class AuditOverlay {
     }
   }
 
+  restorePromotedTop(entry) {
+    if (!entry || !entry.el) return;
+    const el = entry.el;
+    try { el.removeAttribute(MARK_TOP); } catch { /* noop */ }
+    try {
+      if (entry.prevPosition === null || entry.prevPosition === '') el.style.removeProperty('position');
+      else el.style.position = entry.prevPosition;
+    } catch { /* noop */ }
+  }
+
+  syncTopPromotion(topItems, modalItems) {
+    const modalSet = modalItems instanceof Set ? modalItems : new Set(modalItems || []);
+    const nextSet = new Set();
+    for (const el of topItems || []) {
+      if (el && el.isConnected !== false && !modalSet.has(el)) nextSet.add(el);
+    }
+    for (const [el, entry] of Array.from(this.promotedTop.entries())) {
+      if (!nextSet.has(el) || el.isConnected === false) {
+        this.restorePromotedTop(entry);
+        this.promotedTop.delete(el);
+      }
+    }
+    for (const el of nextSet) {
+      try {
+        const existing = this.promotedTop.get(el);
+        if (!existing) {
+          const prevPosition = el.style.getPropertyValue('position') || null;
+          const cs = this.view.getComputedStyle(el);
+          if (cs && cs.position === 'static') el.style.position = 'relative';
+          this.promotedTop.set(el, { el, prevPosition });
+        }
+        if (el.getAttribute(MARK_TOP) !== '1') el.setAttribute(MARK_TOP, '1');
+      } catch { /* noop */ }
+    }
+  }
+
   positionBadge() {
     const badge = this.badge;
     if (!badge || !badge.getBoundingClientRect) return;
@@ -2284,6 +2334,8 @@ class AuditOverlay {
     this.markedKeep = [];
     for (const [, entry] of this.promoted) this.restorePromoted(entry);
     this.promoted.clear();
+    for (const [, entry] of this.promotedTop) this.restorePromotedTop(entry);
+    this.promotedTop.clear();
     for (const [attr, info] of this.activeKeepAttrs || []) {
       try { info.el.removeAttribute(attr); } catch { /* noop */ }
     }
@@ -2316,6 +2368,7 @@ class AuditOverlay {
         frame = collectFrameData(doc, this.overrides);
         this.lastFrame = frame;
         this.syncModalPromotion(frame.modals);
+        this.syncTopPromotion(frame.topSet, frame.modals);
         renderedText = buildRenderedText(doc, frame.webglSegments, frame.domSegments, frame.modals);
       } finally {
         this.setHideRulesEnabled(true);
@@ -2424,6 +2477,7 @@ class AuditOverlay {
       this.markedT = this.applyAttrDiff(MARK_T, this.markedT, frame.markT);
 
       this.syncModalPromotion(frame.modals);
+      this.syncTopPromotion(frame.topSet, frame.modals);
       this.positionBadge();
 
       this.stats = { drawnBoxes, drawnTextRuns, drawnGlyphs, drawCalls };
@@ -2592,6 +2646,7 @@ export function bootOverlay(doc) {
     let relevant = false;
     for (const rec of records) {
       if (overlay.isOwnMutation(rec)) continue;
+      if (isFloaterMutationTarget(rec.target)) continue;
       relevant = true;
       break;
     }
