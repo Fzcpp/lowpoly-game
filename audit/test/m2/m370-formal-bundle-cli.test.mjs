@@ -17,6 +17,8 @@ import {
   ARM_INPUT_KEYS,
   parseArgs,
   assembleFormalBundle,
+  verdictFingerprint,
+  verdictFingerprintsMatch,
   runCli,
 } from '../../tools/m2/assemble-formal-bundle.mjs';
 import { assembleM2FormalMeasurementBundle } from '../../tools/m2/formal-bundle-assembly.mjs';
@@ -430,6 +432,8 @@ test('m370: 模块纯 Node（仅 fs/path/url，无浏览器/chrome.lock/子进�
   ]);
   assert.equal(typeof parseArgs, 'function');
   assert.equal(typeof assembleFormalBundle, 'function');
+  assert.equal(typeof verdictFingerprint, 'function');
+  assert.equal(typeof verdictFingerprintsMatch, 'function');
   assert.equal(typeof runCli, 'function');
 });
 
@@ -514,6 +518,31 @@ test('m370: parseArgs 解析单文件与分离臂参数及默认值；未知/缺
       '--circuit-drill', 'd', '--environment', 'x', '--env', 'y', '--evidence-layers', 'ev', '--disclosure', 'di',
     ]),
     /不能同时提供/,
+  );
+  const dupEnvPrefix = [
+    '--outer-meta', 'o', '--cold-deck', 'c', '--p0', 'p', '--page-errors', 'e',
+    '--circuit-drill', 'd',
+  ];
+  const dupEnvSuffix = ['--evidence-layers', 'ev', '--disclosure', 'di'];
+  assert.throws(
+    () => parseArgs([...dupEnvPrefix, '--env', 'env1', '--environment', 'env2', ...dupEnvSuffix]),
+    /不能同时提供/,
+    '--env env1 --environment env2 两个顺序都必须拒绝',
+  );
+  assert.throws(
+    () => parseArgs([...dupEnvPrefix, '--environment', 'env1', '--env', 'env2', ...dupEnvSuffix]),
+    /不能同时提供/,
+    '--environment env1 --env env2 两个顺序都必须拒绝',
+  );
+  assert.throws(
+    () => parseArgs([...dupEnvPrefix, '--env', 'env1', '--env', 'env2', ...dupEnvSuffix]),
+    /不能同时提供/,
+    '重复 --env 同样拒绝',
+  );
+  assert.throws(
+    () => parseArgs([...dupEnvPrefix, '--environment', 'env1', '--environment', 'env2', ...dupEnvSuffix]),
+    /不能同时提供/,
+    '重复 --environment 同样拒绝',
   );
   assert.equal(parseArgs(['--help']).help, true);
   assert.equal(parseArgs(['-h']).help, true);
@@ -695,6 +724,18 @@ test('m370: 纯函数输入校验与冲突拒绝（内嵌 outerMeta/generatedAt�
   expectFail({ outerMeta, bundleInput: null }, { code: 'invalid-type', path: 'bundleInput' }, {}, 'null bundleInput');
   expectFail({ outerMeta, bundleInput }, undefined, { nope: true }, 'unknown option');
   expectFail({ outerMeta, bundleInput }, undefined, { report: 'yes' }, 'non-boolean report option');
+  expectFail(
+    { outerMeta, bundleInput },
+    { code: 'invalid-option', path: 'options.evaluator' },
+    { report: true, evaluator: 'not-a-function' },
+    'non-function evaluator option',
+  );
+  expectFail(
+    { outerMeta, bundleInput },
+    { code: 'invalid-option', path: 'options.evaluator' },
+    { report: false, evaluator: () => ({}) },
+    'evaluator without report',
+  );
 
   const throwing = { outerMeta, bundleInput };
   Object.defineProperty(throwing, 'generatedAt', {
@@ -804,6 +845,127 @@ test('m370: 纯函数 fail-closed——缺段/坏 outerMeta/M343 局部投影装
   assert.ok(hasError(producerReject, 'outer-meta-window-invalid', 'outerMeta'), rejectionSummary(producerReject));
   assert.ok(producerReject.warnings.some((w) => /windowValid=false/.test(w)), JSON.stringify(producerReject.warnings));
   assertDeepFrozen(producerReject);
+});
+
+// ---------------------------------------------------------------------------
+// 4B. Pure function: evaluator verdict cross-check (fingerprint + injection)
+// ---------------------------------------------------------------------------
+
+test('m370: verdict 交叉复核——fingerprint 识别 gate 状态/拒绝码/窗口字段不一致；注入 evaluator 不一致返回 evaluator-verdict-mismatch，抛错返回 evaluator-threw', () => {
+  const outerMeta = makeValidOuterMeta();
+  const sources = { outerMeta, bundleInput: makeBundleInput(), generatedAt: FIXED_GENERATED_AT };
+  const base = assembleFormalBundle(sources, { report: true });
+  assert.equal(base.ok, true, rejectionSummary(base));
+  const producedVerdict = base.verdict;
+  assert.equal(producedVerdict.formalPass, true);
+  assert.equal(producedVerdict.gates[0].status, 'pass');
+  assert.equal(producedVerdict.window.windowValid, true);
+  assert.equal(typeof producedVerdict.interval.frameMs.median, 'number');
+  assert.equal(verdictFingerprint(null), 'invalid');
+  assert.equal(verdictFingerprint([]), 'invalid');
+  assert.equal(
+    verdictFingerprint({ formalPass: true }),
+    verdictFingerprint({ formalPass: true, unknownFieldIgnored: 'yes' }),
+    'fingerprint 只覆盖裁决语义字段',
+  );
+
+  const clone = cloneJson(producedVerdict);
+  assert.equal(verdictFingerprintsMatch(producedVerdict, clone), true);
+  assert.equal(verdictFingerprint(producedVerdict), verdictFingerprint(clone));
+
+  const mutations = [
+    ['formalPass', (v) => { v.formalPass = !v.formalPass; }],
+    ['accepted', (v) => { v.accepted = !v.accepted; }],
+    ['summary.passedCount', (v) => { v.summary.passedCount -= 1; }],
+    ['gate status', (v) => { v.gates[0].status = 'fail'; }],
+    ['gate reason', (v) => { v.gates[0].reason = 'synthetic-reason'; }],
+    ['gateId', (v) => { v.gates[0].gateId = `${v.gates[0].gateId}-synthetic`; }],
+    ['rejectedReasons code', (v) => { v.rejectedReasons.push({ code: 'synthetic-extra-reason', message: 'x' }); }],
+    ['window.windowValid', (v) => { v.window.windowValid = false; }],
+    ['window.exclusiveWindow', (v) => { v.window.exclusiveWindow = !v.window.exclusiveWindow; }],
+    ['window.source', (v) => { v.window.source = `${v.window.source}-synthetic`; }],
+    ['window.failedChecks', (v) => { v.window.failedChecks = [...v.window.failedChecks, 'synthetic-check']; }],
+    ['window.conflict', (v) => { v.window.conflict = !v.window.conflict; }],
+    ['window.outerMetaPresent', (v) => { v.window.outerMetaPresent = !v.window.outerMetaPresent; }],
+    ['interval.frameMs.median', (v) => { v.interval.frameMs.median += 1; }],
+    ['interval.wallToSettled.median', (v) => { v.interval.wallToSettled.median += 1; }],
+    ['interval.upperEdgeUsed', (v) => { v.interval.upperEdgeUsed = !v.interval.upperEdgeUsed; }],
+    ['interval.noGo', (v) => { v.interval.noGo = !v.interval.noGo; }],
+  ];
+  for (const [label, mutate] of mutations) {
+    const mutated = cloneJson(producedVerdict);
+    mutate(mutated);
+    assert.equal(verdictFingerprintsMatch(producedVerdict, mutated), false, `${label}: 必须判 mismatch`);
+    assert.equal(verdictFingerprintsMatch(mutated, producedVerdict), false, `${label}: 反向同样 mismatch`);
+    assert.notEqual(verdictFingerprint(mutated), verdictFingerprint(producedVerdict), label);
+  }
+
+  const mismatchEval = (report) => {
+    const v = cloneJson(evaluateM2FormalGateReport(report));
+    v.gates[0].status = 'fail';
+    return v;
+  };
+  const mismatch = assembleFormalBundle(sources, { report: true, evaluator: mismatchEval });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.stage, 'evaluate');
+  assert.ok(hasError(mismatch, 'evaluator-verdict-mismatch', 'verdict'), rejectionSummary(mismatch));
+  assert.notEqual(mismatch.bundle, null, '装配成功的 bundle 仍可诊断');
+  assert.notEqual(mismatch.outerMeta, null);
+  assert.equal(mismatch.report, null);
+  assert.equal(mismatch.verdict, null);
+  assert.equal(mismatch.formalPass, null);
+  assert.equal(mismatch.crossCheck, null);
+  assertDeepFrozen(mismatch);
+
+  const windowMismatch = assembleFormalBundle(sources, {
+    report: true,
+    evaluator: (report) => {
+      const v = cloneJson(evaluateM2FormalGateReport(report));
+      v.window.windowValid = !v.window.windowValid;
+      return v;
+    },
+  });
+  assert.equal(windowMismatch.ok, false);
+  assert.equal(windowMismatch.stage, 'evaluate');
+  assert.ok(hasError(windowMismatch, 'evaluator-verdict-mismatch', 'verdict'), rejectionSummary(windowMismatch));
+
+  const reasonMismatch = assembleFormalBundle(sources, {
+    report: true,
+    evaluator: (report) => {
+      const v = cloneJson(evaluateM2FormalGateReport(report));
+      v.rejectedReasons.push({ code: 'synthetic-extra-reason', message: 'x' });
+      return v;
+    },
+  });
+  assert.equal(reasonMismatch.ok, false);
+  assert.equal(reasonMismatch.stage, 'evaluate');
+  assert.ok(hasError(reasonMismatch, 'evaluator-verdict-mismatch', 'verdict'), rejectionSummary(reasonMismatch));
+
+  const throwing = assembleFormalBundle(sources, {
+    report: true,
+    evaluator: () => { throw new Error('synthetic-evaluator-boom'); },
+  });
+  assert.equal(throwing.ok, false);
+  assert.equal(throwing.stage, 'evaluate');
+  assert.ok(hasError(throwing, 'evaluator-threw', '$'), rejectionSummary(throwing));
+  assert.ok(throwing.errors.some((e) => e.message.includes('synthetic-evaluator-boom')), rejectionSummary(throwing));
+  assert.equal(throwing.report, null);
+  assert.equal(throwing.verdict, null);
+  assertDeepFrozen(throwing);
+
+  const nonObject = assembleFormalBundle(sources, { report: true, evaluator: () => null });
+  assert.equal(nonObject.ok, false);
+  assert.equal(nonObject.stage, 'evaluate');
+  assert.ok(hasError(nonObject, 'evaluator-verdict-mismatch', 'verdict'), rejectionSummary(nonObject));
+
+  const matched = assembleFormalBundle(sources, {
+    report: true,
+    evaluator: (report) => evaluateM2FormalGateReport(report),
+  });
+  assert.equal(matched.ok, true, rejectionSummary(matched));
+  assert.deepEqual(matched.report, base.report);
+  assert.deepEqual(matched.verdict, base.verdict);
+  assert.deepEqual(matched.crossCheck, base.crossCheck);
 });
 
 // ---------------------------------------------------------------------------
@@ -967,6 +1129,28 @@ test('m370: CLI 分离臂（真实 M344/M349/M340 产物）+ --report 产出报�
     ], { cwd: dir });
     assert.equal(aliasRes.status, 0, `stdout=${aliasRes.stdout}\nstderr=${aliasRes.stderr}`);
     assert.deepEqual(JSON.parse(aliasRes.stdout), bundle);
+
+    const envOrderBase = [
+      '--outer-meta', outerPath,
+      '--cold-deck', coldPath,
+      '--p0', p0Path,
+      '--page-errors', pePath,
+      '--circuit-drill', circuitPath,
+    ];
+    const envOrderTail = [
+      '--evidence-layers', layersPath,
+      '--disclosure', disclosurePath,
+      '--generated-at', FIXED_GENERATED_AT,
+    ];
+    for (const [label, envPair] of [
+      ['--env then --environment', ['--env', envPath, '--environment', envPath]],
+      ['--environment then --env', ['--environment', envPath, '--env', envPath]],
+    ]) {
+      const dupEnv = runAssemble([...envOrderBase, ...envPair, ...envOrderTail], { cwd: dir });
+      assert.equal(dupEnv.status, 2, `${label}: stdout=${dupEnv.stdout}\nstderr=${dupEnv.stderr}`);
+      assert.equal(dupEnv.stdout, '', label);
+      assert.ok(dupEnv.stderr.includes('不能同时提供'), `${label}: ${dupEnv.stderr}`);
+    }
 
     // Markdown verdict to stdout (report written to file).
     const bundleInputPath = writeJson(dir, 'bundle-input.json', makeBundleInput());
@@ -1374,6 +1558,98 @@ test('m370: 默认拒绝写 reports/（相对/绝对/verdict-out/bundle-out/audi
 });
 
 // ---------------------------------------------------------------------------
+// 10B. CLI: Windows case-insensitive path guards (win32-only; skipped elsewhere)
+// ---------------------------------------------------------------------------
+
+test('m370: Windows 大小写不敏感路径不得绕过同目标/输入覆盖保护（win32-only）', { skip: process.platform !== 'win32' ? 'win32 case-insensitive filesystem test' : false }, (t) => {
+  withTempDir(t, (dir) => {
+    const outerPath = writeJson(dir, 'outerMeta.json', makeValidOuterMeta());
+    const bundlePath = writeJson(dir, 'bundle-input.json', makeBundleInput());
+    const beforeTree = listTree(dir);
+
+    const sameCaseOut = path.join(dir, 'out', 'Case.json');
+    const sameCaseBundleOut = path.join(dir, 'out', 'case.json');
+    const sameRes = runAssemble([
+      '--outer-meta', outerPath,
+      '--bundle', bundlePath,
+      '--report',
+      '--out', sameCaseOut,
+      '--bundle-out', sameCaseBundleOut,
+      '--generated-at', FIXED_GENERATED_AT,
+    ], { cwd: dir });
+    assert.equal(sameRes.status, 2, `stdout=${sameRes.stdout}\nstderr=${sameRes.stderr}`);
+    assert.equal(sameRes.stdout, '');
+    assert.ok(sameRes.stderr.includes('同一文件'), sameRes.stderr);
+    assert.equal(fs.existsSync(path.join(dir, 'out')), false, '同目标（大小写变体）拒绝不得落盘/建目录');
+
+    const verdictCaseOut = path.join(dir, 'out', 'Verdict.json');
+    const verdictCaseVerdict = path.join(dir, 'out', 'verdict.JSON');
+    const verdictSame = runAssemble([
+      '--outer-meta', outerPath,
+      '--bundle', bundlePath,
+      '--report',
+      '--out', verdictCaseOut,
+      '--verdict-out', verdictCaseVerdict,
+      '--generated-at', FIXED_GENERATED_AT,
+    ], { cwd: dir });
+    assert.equal(verdictSame.status, 2, `stdout=${verdictSame.stdout}\nstderr=${verdictSame.stderr}`);
+    assert.equal(verdictSame.stdout, '');
+    assert.ok(verdictSame.stderr.includes('同一文件'), verdictSame.stderr);
+    assert.equal(fs.existsSync(path.join(dir, 'out')), false);
+
+    const lowerInput = writeJson(dir, 'bundle-lower.json', makeBundleInput());
+    const lowerInputOriginal = fs.readFileSync(lowerInput, 'utf8');
+    const upperInput = path.join(dir, 'BUNDLE-LOWER.JSON');
+    assert.equal(fs.existsSync(upperInput), true, '夹具：Windows 文件系统大小写不敏感');
+    const overwriteBundle = runAssemble([
+      '--outer-meta', outerPath,
+      '--bundle', upperInput,
+      '--out', lowerInput,
+      '--generated-at', FIXED_GENERATED_AT,
+    ], { cwd: dir });
+    assert.equal(overwriteBundle.status, 2, `stdout=${overwriteBundle.stdout}\nstderr=${overwriteBundle.stderr}`);
+    assert.equal(overwriteBundle.stdout, '');
+    assert.ok(overwriteBundle.stderr.includes('overwrite input'), overwriteBundle.stderr);
+    assert.equal(fs.readFileSync(lowerInput, 'utf8'), lowerInputOriginal, '输入文件不得被大小写变体 --out 覆盖');
+    assert.equal(JSON.parse(fs.readFileSync(lowerInput, 'utf8')).environment.os.platform, 'win32');
+
+    const upperOuter = path.join(dir, 'OUTERMETA.JSON');
+    assert.equal(fs.existsSync(upperOuter), true, '夹具：Windows 文件系统大小写不敏感');
+    const overwriteOuter = runAssemble([
+      '--outer-meta', upperOuter,
+      '--bundle', bundlePath,
+      '--out', outerPath,
+      '--generated-at', FIXED_GENERATED_AT,
+    ], { cwd: dir });
+    assert.equal(overwriteOuter.status, 2, `stdout=${overwriteOuter.stdout}\nstderr=${overwriteOuter.stderr}`);
+    assert.equal(overwriteOuter.stdout, '');
+    assert.ok(overwriteOuter.stderr.includes('overwrite input'), overwriteOuter.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(outerPath, 'utf8')), makeValidOuterMeta(), 'outerMeta 输入不得被覆盖');
+
+    const reportOut = path.join(dir, 'out', 'report.json');
+    const bundleOutHitInput = runAssemble([
+      '--outer-meta', outerPath,
+      '--bundle', upperInput,
+      '--report',
+      '--out', reportOut,
+      '--bundle-out', lowerInput,
+      '--generated-at', FIXED_GENERATED_AT,
+    ], { cwd: dir });
+    assert.equal(bundleOutHitInput.status, 2, `stdout=${bundleOutHitInput.stdout}\nstderr=${bundleOutHitInput.stderr}`);
+    assert.equal(bundleOutHitInput.stdout, '');
+    assert.ok(bundleOutHitInput.stderr.includes('overwrite input'), bundleOutHitInput.stderr);
+    assert.equal(fs.existsSync(path.join(dir, 'out')), false, '输入覆盖拒绝先于任何落盘');
+    assert.equal(fs.readFileSync(lowerInput, 'utf8'), lowerInputOriginal);
+
+    assert.deepEqual(
+      listTree(dir).filter((p) => p !== 'bundle-lower.json'),
+      beforeTree,
+      '除夹具外不得产生任何文件',
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 11. runCli exported function (in-process, real return codes)
 // ---------------------------------------------------------------------------
 
@@ -1421,6 +1697,59 @@ test('m370: 导出函数 runCli 直接调用返回真实退出码并写 stdout/s
     const ioHelp = makeIo();
     assert.equal(runCli(['--help'], ioHelp), 0);
     assert.ok(ioHelp.out.includes('usage: node tools/m2/assemble-formal-bundle.mjs'));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 11B. CLI: injected evaluator mismatch -> exit 2 zero writes
+// ---------------------------------------------------------------------------
+
+test('m370: runCli 注入 evaluator 不一致 → exit 2 零落盘（evaluator-verdict-mismatch）；注入一致 evaluator → exit 0', (t) => {
+  withTempDir(t, (dir) => {
+    const outerPath = writeJson(dir, 'outerMeta.json', makeValidOuterMeta());
+    const bundlePath = writeJson(dir, 'bundle-input.json', makeBundleInput());
+    const makeIo = (extra = {}) => {
+      const io = { out: '', err: '', cwd: dir, ...extra };
+      io.stdout = { write(chunk) { io.out += chunk; } };
+      io.stderr = { write(chunk) { io.err += chunk; } };
+      return io;
+    };
+    const reportOut = path.join(dir, 'out', 'report.json');
+    const verdictOut = path.join(dir, 'out', 'verdict.json');
+    const bundleOut = path.join(dir, 'out', 'bundle.json');
+    const args = [
+      '--outer-meta', outerPath,
+      '--bundle', bundlePath,
+      '--report',
+      '--out', reportOut,
+      '--verdict-out', verdictOut,
+      '--bundle-out', bundleOut,
+      '--generated-at', FIXED_GENERATED_AT,
+    ];
+
+    const mismatchIo = makeIo({
+      evaluator: (report) => {
+        const v = cloneJson(evaluateM2FormalGateReport(report));
+        v.gates[0].status = 'fail';
+        return v;
+      },
+    });
+    const mismatchCode = runCli(args, mismatchIo);
+    assert.equal(mismatchCode, 2, mismatchIo.err);
+    assert.equal(mismatchIo.out, '');
+    assert.ok(mismatchIo.err.includes('M2 evaluator cross-check rejected report'), mismatchIo.err);
+    assert.ok(mismatchIo.err.includes('evaluator-verdict-mismatch'), mismatchIo.err);
+    assert.ok(mismatchIo.err.includes('"stage": "evaluate"'), mismatchIo.err);
+    assert.equal(fs.existsSync(path.join(dir, 'out')), false, '交叉复核不一致不得创建输出目录/半成品');
+    assert.deepEqual(JSON.parse(fs.readFileSync(bundlePath, 'utf8')), makeBundleInput(), '输入文件只读');
+
+    const okIo = makeIo({ evaluator: (report) => evaluateM2FormalGateReport(report) });
+    const okCode = runCli(args, okIo);
+    assert.equal(okCode, 0, okIo.err);
+    assert.ok(okIo.err.includes('verdict: formalPass=true gates=15/15 rejected=none'), okIo.err);
+    assert.equal(JSON.parse(fs.readFileSync(reportOut, 'utf8')).schemaVersion, 'audit-m2-formal-gate-report/1');
+    assert.equal(JSON.parse(fs.readFileSync(verdictOut, 'utf8')).formalPass, true);
+    assert.equal(JSON.parse(fs.readFileSync(bundleOut, 'utf8')).schemaVersion, 'audit-m2-measurement-bundle/1');
   });
 });
 

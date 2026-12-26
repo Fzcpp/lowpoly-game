@@ -237,7 +237,7 @@ function canonicalStrictString(value) {
   }
 }
 
-function verdictFingerprint(verdict) {
+export function verdictFingerprint(verdict) {
   if (!isPlainObject(verdict)) return 'invalid';
   const safe = {
     formalPass: verdict.formalPass === true,
@@ -279,11 +279,17 @@ function verdictFingerprint(verdict) {
   }
 }
 
+export function verdictFingerprintsMatch(producedVerdict, evaluatorVerdict) {
+  return verdictFingerprint(producedVerdict) === verdictFingerprint(evaluatorVerdict);
+}
+
 /**
  * Pure: assemble the M354 bundle from parsed JSON sources and, when
  * `options.report === true`, run the M346 producer plus an independent M339
  * evaluator cross-check. Never touches the filesystem, never mutates inputs,
  * never throws for malformed data; the returned object is deep-frozen.
+ * `options.evaluator` is a test-only seam overriding the M339 evaluator used
+ * for the cross-check (defaults to evaluateM2FormalGateReport).
  *
  * @param {{
  *   outerMeta: unknown,
@@ -292,7 +298,7 @@ function verdictFingerprint(verdict) {
  *   environment?: unknown, evidenceLayers?: unknown, disclosure?: unknown,
  *   tierCounts?: unknown, intervalRuling?: unknown, generatedAt?: string,
  * }} sources
- * @param {{ report?: boolean }} [options]
+ * @param {{ report?: boolean, evaluator?: (report: object) => object }} [options]
  * @returns {{ ok: boolean, stage: string, reportRequested: boolean,
  *   bundle: object | null, outerMeta: object | null,
  *   report: object | null, schema: object | null, verdict: object | null,
@@ -304,6 +310,7 @@ export function assembleFormalBundle(sources, options = {}) {
   const errors = [];
   const warnings = [];
   let reportRequested = false;
+  let evaluatorOverride = null;
 
   const fail = (stage, extra = {}) => deepFreeze({
     ok: false,
@@ -342,9 +349,21 @@ export function assembleFormalBundle(sources, options = {}) {
           reportRequested = field.value;
         }
       }
+    } else if (key === 'evaluator') {
+      const field = readOwnOnce(opts, 'evaluator', errors);
+      if (field.readable && field.present) {
+        if (typeof field.value !== 'function') {
+          pushError(errors, 'invalid-option', 'options.evaluator', `options.evaluator 必须为函数（收到 ${describe(field.value)}）`);
+        } else {
+          evaluatorOverride = field.value;
+        }
+      }
     } else {
-      pushError(errors, 'unexpected-option', `options.${key}`, `未知 options 字段 ${key}（只接受 report）`);
+      pushError(errors, 'unexpected-option', `options.${key}`, `未知 options 字段 ${key}（只接受 report 或 evaluator）`);
     }
+  }
+  if (evaluatorOverride !== null && !reportRequested) {
+    pushError(errors, 'invalid-option', 'options.evaluator', 'options.evaluator 仅在 report=true 时可用');
   }
 
   if (!isPlainObject(sources)) {
@@ -562,12 +581,14 @@ export function assembleFormalBundle(sources, options = {}) {
 
   let directVerdict = null;
   try {
-    directVerdict = evaluateM2FormalGateReport(produced.report);
+    directVerdict = evaluatorOverride !== null
+      ? evaluatorOverride(produced.report)
+      : evaluateM2FormalGateReport(produced.report);
   } catch (error) {
-    pushError(errors, 'evaluator-threw', '$', `evaluateM2FormalGateReport 抛错：${safeErrorMessage(error)}`);
+    pushError(errors, 'evaluator-threw', '$', `evaluator 抛错：${safeErrorMessage(error)}`);
     return fail('evaluate', { bundle, outerMeta: verifiedOuterMeta });
   }
-  if (verdictFingerprint(directVerdict) !== verdictFingerprint(produced.verdict)) {
+  if (!verdictFingerprintsMatch(produced.verdict, directVerdict)) {
     pushError(
       errors,
       'evaluator-verdict-mismatch',
@@ -633,7 +654,6 @@ export function parseArgs(argv) {
     '--p0': 'p0Path',
     '--page-errors': 'pageErrorsPath',
     '--circuit-drill': 'circuitDrillPath',
-    '--environment': 'environmentPath',
     '--evidence-layers': 'evidenceLayersPath',
     '--disclosure': 'disclosurePath',
     '--tier-counts': 'tierCountsPath',
@@ -648,8 +668,8 @@ export function parseArgs(argv) {
     if (hasOwn(valueFlags, token)) {
       args[valueFlags[token]] = takeValue(token, argv[i + 1]);
       i += 1;
-    } else if (token === '--env') {
-      if (args.environmentPath !== null) throw new Error('--env 与 --environment 不能同时提供');
+    } else if (token === '--env' || token === '--environment') {
+      if (args.environmentPath !== null) throw new Error('--env 与 --environment 不能同时提供（同一环境参数不得重复）');
       args.environmentPath = takeValue(token, argv[i + 1]);
       i += 1;
     } else if (token === '--verdict-format') {
@@ -744,6 +764,12 @@ function sourceKeyForLabel(label) {
   }
 }
 
+const CASE_INSENSITIVE_PATHS = process.platform === 'win32';
+
+function pathComparisonKey(resolvedPath) {
+  return CASE_INSENSITIVE_PATHS ? resolvedPath.toLowerCase() : resolvedPath;
+}
+
 function writeOutputFiles(files) {
   if (files.length === 0) return;
   const staged = [];
@@ -834,7 +860,9 @@ export function runCli(argv, io = {}) {
   }
   if (args.generatedAt !== null) sources.generatedAt = args.generatedAt;
 
-  const result = assembleFormalBundle(sources, { report: args.report });
+  const assembleOptions = { report: args.report };
+  if (hasOwn(io, 'evaluator')) assembleOptions.evaluator = io.evaluator;
+  const result = assembleFormalBundle(sources, assembleOptions);
   if (!result.ok) {
     const headline = result.stage === 'producer'
       ? 'M2 formal report producer rejected input'
@@ -870,11 +898,18 @@ export function runCli(argv, io = {}) {
       stderr.write(`error: ${guard.message}\n`);
       return false;
     }
-    if (seenTargets.has(guard.resolved)) {
-      stderr.write(`error: ${label} 与 ${seenTargets.get(guard.resolved)} 指向同一文件（${guard.resolved}）\n`);
+    const resolvedKey = pathComparisonKey(guard.resolved);
+    const overwrittenInput = inputPaths.find((inputPath) => inputPath && inputPath !== '-'
+      && pathComparisonKey(path.resolve(cwd, inputPath)) === resolvedKey);
+    if (overwrittenInput !== undefined) {
+      stderr.write(`error: refusing to overwrite input file with ${label} (${guard.resolved})\n`);
       return false;
     }
-    seenTargets.set(guard.resolved, label);
+    if (seenTargets.has(resolvedKey)) {
+      stderr.write(`error: ${label} 与 ${seenTargets.get(resolvedKey)} 指向同一文件（${guard.resolved}）\n`);
+      return false;
+    }
+    seenTargets.set(resolvedKey, label);
     fileOutputs.push({ label, resolvedPath: guard.resolved, content });
     return true;
   };
