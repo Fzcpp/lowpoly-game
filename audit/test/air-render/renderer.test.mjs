@@ -174,12 +174,13 @@ test('drawPlan without batchesInfo computes contiguous texture-batching from ins
 
   r.beginFrame();
   const s = r.drawPlan({ instances: data, count: 5, textures: [texA, texB] });
+  assert.equal(gl.state.textureUnits.get(gl.TEXTURE0)[gl.TEXTURE_2D], texA, 'last batch texture bound on unit 0 during frame');
   r.endFrame();
 
   assert.equal(s.drawCalls, 3);
   assert.equal(s.instanceCount, 5);
   assert.equal(s.textureBinds, 3);
-  assert.equal(gl.state.textureUnits.get(gl.TEXTURE0)[gl.TEXTURE_2D], texA);
+  assert.equal(gl.state.textureUnits.get(gl.TEXTURE0)[gl.TEXTURE_2D], null, 'endFrame restores previous unit 0 binding');
 });
 
 test('drawPlan accepts RenderBatcher result object directly and tracks frameIndex monotonically', () => {

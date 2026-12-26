@@ -37,6 +37,18 @@
  * Uniforms：uViewport (vec2，逻辑 CSS px 视口宽高)、uDpr (float，设备像素比)、
  * uTexture (sampler2D)、uGradTable (sampler2D)。全部片元分支统一输出预乘 alpha，配合
  * blendFunc(ONE, ONE_MINUS_SRC_ALPHA) 使用。
+ *
+ * aParams.w 标志位（INSTANCE_FLAGS，仅使用低 6 位 0..5，高位保留给扩展）：
+ *   bit0 (1)  OUTER_SHADOW   外阴影：aExtra=[blur, spread, offsetX, offsetY]，矩形为未外扩元素盒。
+ *   bit1 (2)  INSET_SHADOW   内阴影：aExtra 同上，矩形为未外扩元素盒。
+ *   bit2 (4)  ALPHA_FROM_R   任意纹理类按 R8 覆盖度采样：texel 取 vec4(1,1,1,texel.r)。
+ *   bit3 (8)  GRADIENT_REPEAT 渐变 t 使用 fract 重复而非 clamp。
+ *   bit4 (16) UV_FLIP_Y      纹理 UV 垂直翻转。
+ *   bit5 (32) GLYPH_RGBA     GLYPH 使用 RGBA 纹理；未设置时 GLYPH 默认按 R8 取 .r 作为覆盖度
+ *                            （M514 air-font R8 图集约定）。TEXTURE_QUAD 仍走普通 RGBA 采样。
+ * 注意：style-contract 的 STYLE_U32.FLAGS 是通用 u32 位掩码，消费者不得把原始 style flags 直接写进
+ * aParams.w（位 0/1 会与阴影标志冲突）；请使用 createInstanceFields({ shadow, flags })、
+ * resolveShadowEncoding 或 sanitizeInstanceFlags 生成标志。
  */
 
 import {
@@ -55,7 +67,10 @@ export const INSTANCE_FLAGS = Object.freeze({
   ALPHA_FROM_R: 4,
   GRADIENT_REPEAT: 8,
   UV_FLIP_Y: 16,
+  GLYPH_RGBA: 32,
 });
+
+export const INSTANCE_FLAGS_KNOWN_MASK = 0x3f;
 
 export const GRADIENT_TABLE_LAYOUT = Object.freeze({
   TEXELS_PER_STOP: 2,
@@ -119,7 +134,7 @@ export const MAIN_VERTEX_SHADER = [
   '  vec2 origin = aMatLoc2.zw;',
   '  float expand = 0.0;',
   `  if ((flags & ${INSTANCE_FLAGS.OUTER_SHADOW}) != 0) {`,
-  '    expand = max(aExtra.x, 0.0) + abs(aExtra.y) + length(aExtra.zw) + 1.0;',
+  '    expand = max(aExtra.x, 0.0) * 1.5 + abs(aExtra.y) + length(aExtra.zw) + 1.0;',
   '  }',
   '  vec2 localPoint = (aQuadPos - 0.5) * (size + vec2(2.0 * expand)) + halfSize;',
   '  vec2 rel = localPoint - origin;',
@@ -180,6 +195,7 @@ export const MAIN_FRAGMENT_SHADER = [
   `const int FLAG_ALPHA_FROM_R = ${INSTANCE_FLAGS.ALPHA_FROM_R};`,
   `const int FLAG_GRADIENT_REPEAT = ${INSTANCE_FLAGS.GRADIENT_REPEAT};`,
   `const int FLAG_UV_FLIP_Y = ${INSTANCE_FLAGS.UV_FLIP_Y};`,
+  `const int FLAG_GLYPH_RGBA = ${INSTANCE_FLAGS.GLYPH_RGBA};`,
   `const int MAX_GRADIENT_STOPS = ${GRADIENT_TABLE_LAYOUT.MAX_STOPS};`,
   'float cornerRadiusAt(vec2 p, vec4 r) {',
   '  if (p.x < 0.0) {',
@@ -192,6 +208,24 @@ export const MAIN_FRAGMENT_SHADER = [
   '  float r = min(max(cornerRadiusAt(p, radii), 0.0), min(hb.x, hb.y));',
   '  vec2 q = abs(p) - hb + vec2(r);',
   '  return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;',
+  '}',
+  'float boxCoverage(vec2 p, vec2 halfSize, vec4 radii) {',
+  '  return clamp(0.5 - sdRoundedBox(p, halfSize, radii), 0.0, 1.0);',
+  '}',
+  '// erfc approximation (Abramowitz & Stegun 7.1.26, |err| < 1.5e-7).',
+  'float erfcApprox(float x) {',
+  '  float ax = abs(x);',
+  '  float t = 1.0 / (1.0 + 0.3275911 * ax);',
+  '  float poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));',
+  '  float y = poly * exp(-ax * ax);',
+  '  return x >= 0.0 ? y : 2.0 - y;',
+  '}',
+  '// Gaussian tail 1 - CDF(d / sigma); sigma = blur / 2 (supports up to +-3 sigma).',
+  'float gaussianTail(float d, float sigma) {',
+  '  if (sigma <= 0.05) {',
+  '    return clamp(0.5 - d, 0.0, 1.0);',
+  '  }',
+  '  return 0.5 * erfcApprox(d / (sigma * 1.41421356237));',
   '}',
   'vec4 toPremul(vec4 c) {',
   '  return vec4(c.rgb * c.a, c.a);',
@@ -256,9 +290,10 @@ export const MAIN_FRAGMENT_SHADER = [
   '    vec2 offsetPx = vExtra.zw * uDpr;',
   '    vec2 b = max(vHalfSizePx + vec2(spreadPx), vec2(0.0));',
   '    float d = sdRoundedBox(vLocalPx - offsetPx, b, max(radiiPx + vec4(spreadPx), vec4(0.0)));',
-  '    float edge0 = -blurPx * 0.5;',
-  '    float edge1 = max(blurPx * 0.5, edge0 + 0.75);',
-  '    float shadowMask = 1.0 - smoothstep(edge0, edge1, d);',
+  '    float sigma = blurPx * 0.5;',
+  '    float shadowMask = gaussianTail(d, sigma);',
+  '    float interior = boxCoverage(vLocalPx, vHalfSizePx, radiiPx);',
+  '    shadowMask *= (1.0 - interior);',
   '    float a = vColor.a * shadowMask;',
   '    if (a <= 0.0) {',
   '      discard;',
@@ -272,9 +307,9 @@ export const MAIN_FRAGMENT_SHADER = [
   '    vec2 offsetPx = vExtra.zw * uDpr;',
   '    vec2 b = max(vHalfSizePx - vec2(spreadPx), vec2(0.0));',
   '    float dHollow = sdRoundedBox(vLocalPx - offsetPx, b, max(radiiPx - vec4(spreadPx), vec4(0.0)));',
-  '    float dBox = sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx);',
-  '    float insideCov = clamp(0.5 - dBox, 0.0, 1.0);',
-  '    float shadowMask = smoothstep(0.0, max(blurPx, 0.75), dHollow) * insideCov;',
+  '    float insideCov = boxCoverage(vLocalPx, vHalfSizePx, radiiPx);',
+  '    float sigma = blurPx * 0.5;',
+  '    float shadowMask = (1.0 - gaussianTail(dHollow, sigma)) * insideCov;',
   '    float a = vColor.a * shadowMask;',
   '    if (a <= 0.0) {',
   '      discard;',
@@ -349,7 +384,8 @@ export const MAIN_FRAGMENT_SHADER = [
   '    vec2 uvCoord = ((flags & FLAG_UV_FLIP_Y) != 0) ? vec2(vQuadUv.x, 1.0 - vQuadUv.y) : vQuadUv;',
   '    vec2 uv = mix(vUVRect.xy, vUVRect.zw, uvCoord);',
   '    vec4 texel = texture(uTexture, uv);',
-  '    if ((flags & FLAG_ALPHA_FROM_R) != 0) {',
+  '    bool coverageFromR = (flags & FLAG_ALPHA_FROM_R) != 0 || (kind == KIND_GLYPH && (flags & FLAG_GLYPH_RGBA) == 0);',
+  '    if (coverageFromR) {',
   '      texel = vec4(1.0, 1.0, 1.0, texel.r);',
   '    }',
   '    vec4 combined = texel * vColor;',

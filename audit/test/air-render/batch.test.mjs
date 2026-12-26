@@ -300,14 +300,17 @@ test('writeRenderInstance wraps contract writeInstance and applies safe defaults
   assert.deepEqual(createInstanceFields({ color: 'rgba(255, 0, 0, 0.5)' }).aColor, [1, 0, 0, 0.5]);
 });
 
-test('parseColor and normalizeStops handle hex, rgb/rgba strings and sort stops by position', () => {
+test('parseColor and normalizeStops handle hex, rgb/rgba strings and CSS non-decreasing stop positions', () => {
   assert.deepEqual(parseColor('#ff0000'), [1, 0, 0, 1]);
   assert.deepEqual(parseColor('#00ff0080')[3].toFixed(3), (128 / 255).toFixed(3));
   assert.deepEqual(parseColor('rgb(0, 128, 255)'), [0, 128 / 255, 1, 1]);
   assert.deepEqual(parseColor('transparent'), [0, 0, 0, 0]);
-  const sorted = normalizeStops([{ color: '#fff', pos: 1 }, { color: '#000', pos: 0 }]);
-  assert.equal(sorted[0].pos, 0);
-  assert.equal(sorted[1].pos, 1);
+  // CSS Images 3.4.1: explicit out-of-order stops clamp non-decreasing, never reorder colors.
+  const clamped = normalizeStops([{ color: '#fff', pos: 1 }, { color: '#000', pos: 0 }]);
+  assert.equal(clamped[0].pos, 1);
+  assert.equal(clamped[1].pos, 1);
+  assert.deepEqual(clamped[0].color, [1, 1, 1, 1], 'first color keeps its position/color pairing');
+  assert.deepEqual(clamped[1].color, [0, 0, 0, 1]);
 });
 
 test('batch() accepts contract writeInstance style field objects and single instance objects', () => {

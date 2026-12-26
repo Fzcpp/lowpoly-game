@@ -121,7 +121,12 @@ test('shader SDF, border ring, gradTable texelFetch, shadows and clipRect featur
   assert.ok(MAIN_FRAGMENT_SHADER.includes('texelFetch(uGradTable'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes(`const int FLAG_OUTER_SHADOW = ${INSTANCE_FLAGS.OUTER_SHADOW};`));
   assert.ok(MAIN_FRAGMENT_SHADER.includes(`const int FLAG_INSET_SHADOW = ${INSTANCE_FLAGS.INSET_SHADOW};`));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('smoothstep'), 'blur/spread falloff');
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('gaussianTail'), 'Gaussian blur falloff for shadows');
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('erfcApprox'), 'normal tail approximation');
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('shadowMask *= (1.0 - interior)'), 'outer shadow cut out inside border box');
+  assert.ok(MAIN_FRAGMENT_SHADER.includes(`const int FLAG_GLYPH_RGBA = ${INSTANCE_FLAGS.GLYPH_RGBA};`));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('kind == KIND_GLYPH && (flags & FLAG_GLYPH_RGBA) == 0'), 'GLYPH defaults to R8 coverage sampling');
+  assert.ok(MAIN_VERTEX_SHADER.includes('max(aExtra.x, 0.0) * 1.5'), 'outer shadow quad expands to +-3 sigma');
   assert.ok(MAIN_FRAGMENT_SHADER.includes('vClipRect'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes('vClipRect.z >= 0.0'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes('texture(uTexture, uv)'));

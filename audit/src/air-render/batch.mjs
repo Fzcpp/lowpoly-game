@@ -1,6 +1,26 @@
 /**
  * air-render 实例合批、CPU 实例缓冲（2 的幂扩容 + 帧间复用）与渐变 stops 1D 表构建。
  * 纯 JS：仅依赖 air-contracts 与本地 shaders 常量，可在浏览器 / 宿主 JSVM / Node 中直接运行。
+ *
+ * 实例字段构造约定（createInstanceFields / writeRenderInstance）：
+ * - 接受扁平的规范 spec（rect/x,y,w,h + color/kind/stops/shadow/...），也接受 M520 air-runtime
+ *   `buildRenderPlan` 的 plan item 形状（含 `role`、`rect`、`extra`、`gradient`、`shadow` 等字段）。
+ * - `aExtra` 槽位布局与 shaders.mjs 顶部注释一致：
+ *     BOX：`[borderWidth, 0, 0, 0]`
+ *     OUTER_SHADOW / INSET_SHADOW：`[blur, spread, offsetX, offsetY]`（作用于**未外扩**元素盒）
+ *     LINEAR_GRAD：`[angleDeg, stopBase, stopCount, borderWidth]`
+ *     RADIAL_GRAD：`[rx, ry, centerX, centerY]`，stopBase/stopCount 写入 `aUVRect[0..1]`
+ *     纹理/字形类：`[0, 0, 0, 0]`（未用）
+ * - 显式 `aExtra` 是唯一原样写入的四元组；`extra` 只在能识别为 M520 plan item（`role` + `extra` + `rect`）
+ *   时按 M520 的两种历史布局（旧 `[aux0, opacity, aux2, aux3]`、新规范槽位）解释，其余情况按上述规范槽位解释。
+ *   `gradient` / `shadow` / `stops` 总是映射进规范槽位。
+ * - M520 plan item 的 color 已乘过 opacity（`opacity` 另存于 item.opacity），plan item 形状下不再重复乘 opacity。
+ * - 渐变 stops 满足 CSS Images §3.4.1：缺失位置在最近已指定邻居间均匀分布，位置单调不减钳制（不排序、不交换颜色）。
+ * - 带 stops 且未给 stopBase 时，若有 GradientTableBuilder（RenderBatcher / groupInstances 内部自动提供）
+ *   则 intern 进该表并把 stopBase 写入实例槽；`groupInstances` 返回 `gradTable`。
+ * - 阴影对象 `{ blur, spread, offsetX/offsetY 或 x/y, inset }` 通过 `resolveShadowEncoding` 映射到
+ *   INSTANCE_FLAGS 与 aExtra；`aParams.w` 只允许低 6 位 INSTANCE_FLAGS，禁止把 style-contract
+ *   `STYLE_U32.FLAGS` 原样拷入（见 shaders.mjs 说明与 sanitizeInstanceFlags）。
  */
 
 import {
@@ -12,6 +32,7 @@ import {
 } from '../air-contracts/instance-layout.mjs';
 import {
   INSTANCE_FLAGS,
+  INSTANCE_FLAGS_KNOWN_MASK,
   GRADIENT_TABLE_LAYOUT,
   TEXTURE_UNIT_GRAD,
 } from './shaders.mjs';
@@ -22,13 +43,10 @@ function attribOffset(name) {
   return found.offsetFloats;
 }
 
-const OFF_POS_SIZE = attribOffset('aPosSize');
 const OFF_PARAMS = attribOffset('aParams');
-const OFF_EXTRA = attribOffset('aExtra');
-const OFF_UVR = attribOffset('aUVRect');
-const FLOAT_BYTES = Float32Array.BYTES_PER_ELEMENT;
-
 const DEFAULT_GRAD_KEY = Object.freeze({ defaultGradTable: true });
+const FLOAT_BYTES = Float32Array.BYTES_PER_ELEMENT;
+const hasOwn = (obj, key) => obj !== null && obj !== undefined && Object.prototype.hasOwnProperty.call(obj, key);
 
 export function nextPowerOfTwo(value) {
   const n = Number(value);
@@ -41,8 +59,14 @@ export function nextPowerOfTwo(value) {
 }
 
 function finiteOr(value, fallback) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : fallback;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
+  if (typeof value === 'string') {
+    const t = value.trim();
+    if (t === '') return fallback;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
 }
 
 function clamp01(v) {
@@ -109,39 +133,93 @@ export function parseColor(input) {
   throw new TypeError('parseColor: unsupported color value');
 }
 
+function readStopPosition(raw) {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : undefined;
+  if (typeof raw === 'string') {
+    const t = raw.trim();
+    if (t === '') return undefined;
+    if (t.endsWith('%')) {
+      const v = Number(t.slice(0, -1));
+      return Number.isFinite(v) ? v / 100 : undefined;
+    }
+    const v = Number(t);
+    return Number.isFinite(v) ? v : undefined;
+  }
+  return undefined;
+}
+
+function parseStopEntry(raw, index) {
+  let colorValue;
+  let posRaw;
+  if (typeof raw === 'string') {
+    colorValue = raw;
+  } else if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    if (raw.length >= 5 && typeof raw[0] === 'number') {
+      colorValue = raw;
+      posRaw = raw[4];
+    } else if (raw.length === 2 && (Array.isArray(raw[0]) || ArrayBuffer.isView(raw[0]) || typeof raw[0] === 'string' || (raw[0] && typeof raw[0] === 'object'))) {
+      colorValue = raw[0];
+      posRaw = raw[1];
+    } else if (raw.length >= 3) {
+      colorValue = raw;
+      posRaw = undefined;
+    } else {
+      throw new TypeError(`gradient stop[${index}]: unsupported stop entry`);
+    }
+  } else if (raw && typeof raw === 'object') {
+    if (hasOwn(raw, 'color')) colorValue = raw.color;
+    else colorValue = raw;
+    posRaw = raw.pos !== undefined ? raw.pos : (raw.offset !== undefined ? raw.offset : raw.position);
+  } else {
+    throw new TypeError(`gradient stop[${index}]: unsupported stop entry`);
+  }
+  return { color: parseColor(colorValue), pos: readStopPosition(posRaw) };
+}
+
+/**
+ * CSS Images §3.4.1 color stop fixup:
+ * - first/last omitted positions default to 0 / 1;
+ * - omitted interior positions are evenly distributed between nearest specified neighbors;
+ * - positions are clamped non-decreasing into [0, 1] (never sorted/reordered; colors keep their order).
+ * Accepts stop entries: string color, `{ color, pos|offset|position }`, `{ r, g, b, a, pos }`,
+ * `[r, g, b, a, pos]`, `[color, pos]`, `[r, g, b, a]`.
+ */
 export function normalizeStops(stops) {
   if (!stops || typeof stops.length !== 'number' || stops.length < 1) {
     throw new RangeError('gradient stops: expected a non-empty array');
   }
   const n = stops.length;
   const out = new Array(n);
-  for (let i = 0; i < n; i += 1) {
-    const raw = stops[i];
-    const defaultPos = n > 1 ? i / (n - 1) : 0;
-    let color;
-    let pos;
-    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-      if (raw.length >= 5 && typeof raw[0] === 'number') {
-        color = raw;
-        pos = raw[4];
-      } else if (raw.length === 2 && (Array.isArray(raw[0]) || ArrayBuffer.isView(raw[0]))) {
-        color = raw[0];
-        pos = raw[1];
-      } else {
-        color = raw;
-        pos = defaultPos;
-      }
-    } else if (raw && typeof raw === 'object') {
-      color = raw.color !== undefined ? raw.color : raw;
-      pos = raw.pos !== undefined ? raw.pos : (raw.offset !== undefined ? raw.offset : defaultPos);
-    } else {
-      throw new TypeError(`gradient stop[${i}]: unsupported stop entry`);
+  for (let i = 0; i < n; i += 1) out[i] = parseStopEntry(stops[i], i);
+
+  if (out[0].pos === undefined) out[0].pos = 0;
+  if (n > 1 && out[n - 1].pos === undefined) out[n - 1].pos = 1;
+
+  let i = 0;
+  while (i < n) {
+    if (out[i].pos !== undefined) {
+      i += 1;
+      continue;
     }
-    const rgba = parseColor(color);
-    const p = clamp01(finiteOr(pos, defaultPos));
-    out[i] = { pos: p === 0 ? 0 : p, color: rgba.map((c) => (c === 0 ? 0 : c)) };
+    const prev = i - 1;
+    let next = i;
+    while (next < n && out[next].pos === undefined) next += 1;
+    if (prev < 0 || next >= n) break;
+    const p0 = out[prev].pos;
+    const p1 = out[next].pos;
+    const span = next - prev;
+    for (let k = i; k < next; k += 1) out[k].pos = p0 + ((p1 - p0) * (k - prev)) / span;
+    i = next;
   }
-  out.sort((a, b) => a.pos - b.pos);
+
+  let prevPos = 0;
+  for (let k = 0; k < n; k += 1) {
+    let p = clamp01(finiteOr(out[k].pos, 0));
+    if (p < prevPos) p = prevPos;
+    out[k].pos = p === 0 ? 0 : p;
+    prevPos = p;
+  }
   return out;
 }
 
@@ -244,7 +322,10 @@ export class GradientTableBuilder {
   }
 
   addGradient(specOrStops) {
-    const stops = Array.isArray(specOrStops) ? specOrStops : specOrStops && specOrStops.stops;
+    let stops = null;
+    if (Array.isArray(specOrStops) || ArrayBuffer.isView(specOrStops)) stops = specOrStops;
+    else if (specOrStops && Array.isArray(specOrStops.stops)) stops = specOrStops.stops;
+    else if (specOrStops && specOrStops.gradient && Array.isArray(specOrStops.gradient.stops)) stops = specOrStops.gradient.stops;
     return this.addStops(stops);
   }
 
@@ -257,7 +338,7 @@ export class GradientTableBuilder {
 export function buildGradientTable(stopsList, options) {
   const builder = new GradientTableBuilder(options);
   if (Array.isArray(stopsList)) {
-    for (const item of stopsList) builder.addStops(item && item.stops ? item.stops : item);
+    for (const item of stopsList) builder.addGradient(item);
   }
   return builder.build();
 }
@@ -305,7 +386,7 @@ function normalizeRadii(raw) {
   return [0, 0, 0, 0];
 }
 
-function isTextureKind(kind) {
+export function isTexturedRenderKind(kind) {
   return kind === RENDER_KIND.TEXTURE_QUAD
     || kind === RENDER_KIND.GLYPH
     || kind === RENDER_KIND.ART_TEXT_QUAD
@@ -314,15 +395,120 @@ function isTextureKind(kind) {
     || kind === RENDER_KIND.BACKDROP_BLUR;
 }
 
+const TEXTURE_WRAPPER_KEYS = ['texture', 'glTexture', 'handle'];
+
+export function unwrapTextureHandle(entry) {
+  let current = entry;
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (current === null || current === undefined || typeof current !== 'object') return current;
+    let isWrapper = false;
+    let next;
+    for (const key of TEXTURE_WRAPPER_KEYS) {
+      if (hasOwn(current, key)) {
+        isWrapper = true;
+        const value = current[key];
+        if (value !== undefined && value !== null) {
+          next = value;
+          break;
+        }
+      }
+    }
+    if (!isWrapper) return current;
+    if (next === undefined) return null;
+    current = next;
+  }
+  return current;
+}
+
+export function isTextureHandleLike(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+export function sanitizeInstanceFlags(raw) {
+  if (raw === null || raw === undefined) return 0;
+  if (typeof raw === 'object' || typeof raw === 'function') {
+    throw new TypeError('air-render: aParams.w flags must be an INSTANCE_FLAGS number; style-contract STYLE_U32.FLAGS objects/raw style flags must not be copied into aParams.w');
+  }
+  const n = finiteOr(raw, 0);
+  return Math.max(0, Math.round(n)) & INSTANCE_FLAGS_KNOWN_MASK;
+}
+
+export function instanceFlagsFromShadow(shadow) {
+  return shadow && typeof shadow === 'object' && shadow.inset === true
+    ? INSTANCE_FLAGS.INSET_SHADOW
+    : INSTANCE_FLAGS.OUTER_SHADOW;
+}
+
+/**
+ * Canonical mapping `{ blur, spread, offsetX|offsetY|x|y, inset }` -> INSTANCE_FLAGS + aExtra slots.
+ * `aExtra = [blur, spread, offsetX, offsetY]` applies to the unexpanded element rect.
+ */
+export function resolveShadowEncoding(shadow = {}) {
+  const s = shadow && typeof shadow === 'object' ? shadow : {};
+  const blurRaw = s.blur !== undefined ? s.blur : (s.blurRadius !== undefined ? s.blurRadius : s.shadowBlur);
+  const spreadRaw = s.spread !== undefined ? s.spread : s.shadowSpread;
+  const blur = Math.max(0, finiteOr(blurRaw, 0));
+  const spread = finiteOr(spreadRaw, 0);
+  let offsetX;
+  let offsetY;
+  if (Array.isArray(s.offset) && s.offset.length >= 2) {
+    offsetX = finiteOr(s.offset[0], 0);
+    offsetY = finiteOr(s.offset[1], 0);
+  } else {
+    const ox = s.offsetX !== undefined ? s.offsetX : (s.x !== undefined ? s.x : s.shadowOffsetX);
+    const oy = s.offsetY !== undefined ? s.offsetY : (s.y !== undefined ? s.y : s.shadowOffsetY);
+    offsetX = finiteOr(ox, 0);
+    offsetY = finiteOr(oy, 0);
+  }
+  const inset = s.inset === true;
+  return {
+    flags: inset ? INSTANCE_FLAGS.INSET_SHADOW : INSTANCE_FLAGS.OUTER_SHADOW,
+    aExtra: [blur, spread, offsetX, offsetY],
+    inset,
+    blur,
+    spread,
+    offsetX,
+    offsetY,
+  };
+}
+
+function extractStops(pick, gradientSpec, inlineStops) {
+  let stops = pick('stops');
+  if (stops && typeof stops === 'object' && !Array.isArray(stops) && !ArrayBuffer.isView(stops) && Array.isArray(stops.stops)) {
+    stops = stops.stops;
+  }
+  if (stops === undefined && gradientSpec && Array.isArray(gradientSpec.stops)) stops = gradientSpec.stops;
+  if (stops === undefined && inlineStops) stops = inlineStops;
+  if (stops !== null && stops !== undefined && !Array.isArray(stops) && !ArrayBuffer.isView(stops)) return undefined;
+  return stops || undefined;
+}
+
 export function createInstanceFields(specInput = {}, gradientTableBuilder) {
-  const inner = specInput.fields && typeof specInput.fields === 'object' ? specInput.fields : null;
+  const spec = specInput && typeof specInput === 'object' ? specInput : {};
+  const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
   const pick = (key) => {
-    if (specInput[key] !== undefined) return specInput[key];
-    if (inner && inner[key] !== undefined) return inner[key];
+    if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+    if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
     return undefined;
   };
 
   const fields = {};
+  const rawExtra = pick('extra');
+  const planShape = hasOwn(spec, 'role') && hasOwn(spec, 'extra') && Array.isArray(spec.rect);
+  const planExtra = planShape && Array.isArray(rawExtra) ? rawExtra : null;
+  const shadowRaw = pick('shadow');
+  const shadowSpec = shadowRaw && typeof shadowRaw === 'object' && !Array.isArray(shadowRaw) ? shadowRaw : null;
+  let gradientRaw = pick('gradient');
+  let gradientSpec = null;
+  let inlineGradientStops;
+  if (Array.isArray(gradientRaw) || ArrayBuffer.isView(gradientRaw)) {
+    inlineGradientStops = gradientRaw;
+    gradientRaw = undefined;
+  } else if (gradientRaw && typeof gradientRaw === 'object') {
+    gradientSpec = gradientRaw;
+  }
+
+  // aPosSize = [x, y, w, h]
   const rect = pick('rect');
   const posSizeRaw = pick('aPosSize');
   let posSize;
@@ -345,14 +531,21 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       finiteOr(pick('h') !== undefined ? pick('h') : pick('height'), 0),
     ];
   }
-  fields.aPosSize = posSize;
+
+  const paramsRaw = pick('aParams');
+  const kindFromParams = paramsRaw ? finiteOr(paramsRaw[0], RENDER_KIND.BOX) : undefined;
+  const kindExplicit = pick('kind');
+  let kind;
+  if (kindExplicit !== undefined) kind = Math.round(finiteOr(kindExplicit, RENDER_KIND.BOX));
+  else if (kindFromParams !== undefined) kind = Math.round(kindFromParams);
+  else if (gradientSpec) kind = (gradientSpec.kind === 'radial' || gradientSpec.type === 'radial') ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD;
+  else kind = RENDER_KIND.BOX;
 
   const mat1Raw = pick('aMatLoc1');
   const matrix = pick('matrix');
   const aMatLoc1 = mat1Raw
     ? readVec4(mat1Raw, [1, 0, 0, 1])
     : (matrix && matrix.length >= 4 ? [finiteOr(matrix[0], 1), finiteOr(matrix[1], 0), finiteOr(matrix[2], 0), finiteOr(matrix[3], 1)] : [1, 0, 0, 1]);
-  fields.aMatLoc1 = aMatLoc1;
 
   const mat2Raw = pick('aMatLoc2');
   const origin = pick('origin') || pick('transformOrigin');
@@ -363,99 +556,274 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   const aMatLoc2 = mat2Raw
     ? readVec4(mat2Raw, [0, 0, 0, 0])
     : [finiteOr(pick('tx'), txDefault), finiteOr(pick('ty'), tyDefault), ox, oy];
-  fields.aMatLoc2 = aMatLoc2;
 
   fields.aRadius = pick('aRadius') ? readVec4(pick('aRadius'), [0, 0, 0, 0]) : normalizeRadii(pick('radius') !== undefined ? pick('radius') : pick('radii'));
 
-  const kindFromParams = pick('aParams') ? finiteOr(pick('aParams')[0], RENDER_KIND.BOX) : undefined;
-  const kind = Math.round(finiteOr(pick('kind'), kindFromParams !== undefined ? kindFromParams : RENDER_KIND.BOX));
-
-  const colorRaw = pick('aColor') !== undefined ? pick('aColor') : pick('color');
-  let aColor = colorRaw !== undefined ? parseColor(colorRaw) : [1, 1, 1, 1];
-  const opacity = pick('opacity');
-  if (opacity !== undefined) {
-    const op = clamp01(finiteOr(opacity, 1));
-    aColor = [aColor[0], aColor[1], aColor[2], aColor[3] * op];
+  if (pick('fromStyleFlags') === true) {
+    throw new TypeError('air-render: raw style-contract FLAGS must not be copied into aParams.w; use resolveShadowEncoding / instanceFlagsFromShadow');
   }
-  fields.aColor = aColor;
+  let flags = sanitizeInstanceFlags(pick('flags') !== undefined ? pick('flags') : (paramsRaw ? finiteOr(paramsRaw[3], 0) : 0));
 
-  const paramsRaw = pick('aParams');
-  const texPage = finiteOr(
-    pick('texOrAtlasPage') !== undefined ? pick('texOrAtlasPage')
-      : (pick('texturePage') !== undefined ? pick('texturePage') : pick('page')),
-    paramsRaw ? finiteOr(paramsRaw[1], 0) : 0,
-  );
-  const auxHandle = finiteOr(pick('auxHandle'), paramsRaw ? finiteOr(paramsRaw[2], -1) : -1);
-  let flags = Math.max(0, Math.round(finiteOr(pick('flags'), paramsRaw ? finiteOr(paramsRaw[3], 0) : 0)));
+  const hadShadowFlag = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
+  let shadowEncoding = null;
+  let legacyPlanShadow = false;
+  if (shadowSpec) {
+    shadowEncoding = resolveShadowEncoding(shadowSpec);
+    flags |= shadowEncoding.flags;
+    // Legacy M520 (f28560b6) shadow items: role='shadow', flags=0, extra=[0, opacity, blur, spread] and the
+    // rect was already offset/expanded by (x, y, spread). Reconstruct the unexpanded element rect so the shader
+    // applies blur/spread/offset itself (new M520 items carry flags + unexpanded rect already).
+    const opacityForLegacy = pick('opacity');
+    const looksLegacyExtra = planExtra && planExtra.length >= 4
+      && finiteOr(planExtra[0], -1) === 0
+      && opacityForLegacy !== undefined
+      && planExtra[1] === opacityForLegacy
+      && finiteOr(planExtra[2], NaN) === shadowEncoding.blur
+      && finiteOr(planExtra[3], NaN) === shadowEncoding.spread;
+    if (!hadShadowFlag && planShape && pick('role') === 'shadow' && looksLegacyExtra) {
+      legacyPlanShadow = true;
+      posSize = [
+        posSize[0] - shadowEncoding.offsetX + shadowEncoding.spread,
+        posSize[1] - shadowEncoding.offsetY + shadowEncoding.spread,
+        Math.max(0, posSize[2] - shadowEncoding.spread * 2),
+        Math.max(0, posSize[3] - shadowEncoding.spread * 2),
+      ];
+    }
+  }
   if (pick('outerShadow') === true) flags |= INSTANCE_FLAGS.OUTER_SHADOW;
   if (pick('insetShadow') === true) flags |= INSTANCE_FLAGS.INSET_SHADOW;
-  fields.aParams = [kind, texPage, auxHandle, flags];
 
-  const explicitExtra = pick('aExtra') !== undefined ? pick('aExtra') : pick('extra');
+  let colorRaw = pick('aColor') !== undefined ? pick('aColor') : pick('color');
+  if (colorRaw === undefined && shadowSpec && shadowSpec.color !== undefined) colorRaw = shadowSpec.color;
+  if (colorRaw === undefined && shadowEncoding) colorRaw = [0, 0, 0, 0.5];
+  let aColor = colorRaw !== undefined ? parseColor(colorRaw) : [1, 1, 1, 1];
+  const opacityRaw = pick('opacity');
+  if (opacityRaw !== undefined && !planShape) {
+    const op = clamp01(finiteOr(opacityRaw, 1));
+    aColor = [aColor[0], aColor[1], aColor[2], aColor[3] * op];
+  }
+
   const borderWidthRaw = pick('borderWidth');
   const borderWidth = borderWidthRaw !== undefined
     ? Math.max(0, finiteOr(borderWidthRaw, 0))
     : (Array.isArray(pick('border')) ? Math.max(0, finiteOr(pick('border')[0], 0)) : Math.max(0, finiteOr(pick('border'), 0)));
 
-  if (explicitExtra) {
-    fields.aExtra = readVec4(explicitExtra, [0, 0, 0, 0]);
-  } else if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) {
-    const blur = Math.max(0, finiteOr(pick('blur') !== undefined ? pick('blur') : pick('shadowBlur'), 0));
-    const spread = finiteOr(pick('spread') !== undefined ? pick('spread') : pick('shadowSpread'), 0);
-    const offset = pick('offset') || pick('shadowOffset');
-    const offX = offset && offset.length >= 2 ? finiteOr(offset[0], 0) : finiteOr(pick('offsetX'), 0);
-    const offY = offset && offset.length >= 2 ? finiteOr(offset[1], 0) : finiteOr(pick('offsetY'), 0);
-    fields.aExtra = [blur, spread, offX, offY];
-  } else if (kind === RENDER_KIND.LINEAR_GRAD) {
-    const angle = finiteOr(pick('angle') !== undefined ? pick('angle') : pick('angleDeg'), 180);
-    let stopBase = finiteOr(pick('stopBase'), 0);
-    const stops = pick('stops');
-    const stopCount = Math.max(0, Math.round(finiteOr(pick('stopCount'), stops && typeof stops.length === 'number' ? stops.length : 0)));
-    if (stops && gradientTableBuilder && pick('stopBase') === undefined) {
-      stopBase = gradientTableBuilder.addStops(stops);
+  const stops = extractStops(pick, gradientSpec, inlineGradientStops);
+  const gradAngleRaw = pick('angle') !== undefined
+    ? pick('angle')
+    : (pick('angleDeg') !== undefined
+      ? pick('angleDeg')
+      : (gradientSpec ? (gradientSpec.angle !== undefined ? gradientSpec.angle : gradientSpec.angleDeg) : undefined));
+  const gradStopBaseExplicit = pick('stopBase') !== undefined
+    ? pick('stopBase')
+    : (gradientSpec && gradientSpec.stopBase !== undefined ? gradientSpec.stopBase : undefined);
+  const gradStopCountExplicit = pick('stopCount') !== undefined
+    ? pick('stopCount')
+    : (gradientSpec && gradientSpec.stopCount !== undefined ? gradientSpec.stopCount : undefined);
+
+  const isGradientKind = kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD;
+  const legacyPlanGradient = Boolean(
+    isGradientKind
+    && planShape
+    && gradientSpec
+    && gradStopBaseExplicit === undefined
+    && planExtra
+    && planExtra.length >= 4
+    && pick('opacity') !== undefined
+    && planExtra[1] === pick('opacity')
+    && stops
+    && planExtra[0] === stops.length,
+  );
+
+  let internedStopBase;
+  let internedStopCount;
+  const internStops = () => {
+    if (internedStopBase !== undefined) return;
+    internedStopBase = gradientTableBuilder.addStops(stops);
+    internedStopCount = stops.length;
+  };
+  const resolveGradientStops = (slotBase, slotCount) => {
+    let stopBase;
+    let stopCount;
+    if (stops && gradientTableBuilder && gradStopBaseExplicit === undefined) {
+      internStops();
+      stopBase = internedStopBase;
+      stopCount = gradStopCountExplicit !== undefined ? gradStopCountExplicit : internedStopCount;
+    } else {
+      stopBase = gradStopBaseExplicit !== undefined
+        ? gradStopBaseExplicit
+        : (slotBase !== undefined ? slotBase : 0);
+      stopCount = gradStopCountExplicit !== undefined
+        ? gradStopCountExplicit
+        : (stops && typeof stops.length === 'number' ? stops.length : (slotCount !== undefined ? slotCount : 0));
     }
-    fields.aExtra = [angle, stopBase, stopCount, borderWidth];
+    return {
+      stopBase: Math.max(0, Math.round(finiteOr(stopBase, 0))),
+      stopCount: Math.max(0, Math.round(finiteOr(stopCount, 0))),
+    };
+  };
+
+  const explicitAExtra = pick('aExtra');
+  const genericExtra = Array.isArray(rawExtra) && !legacyPlanShadow && !legacyPlanGradient ? rawExtra : null;
+  let aExtra;
+  let radialUV = null;
+
+  if (explicitAExtra) {
+    aExtra = readVec4(explicitAExtra, [0, 0, 0, 0]);
+  } else if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) {
+    if (shadowEncoding) {
+      aExtra = shadowEncoding.aExtra.slice();
+    } else if (planShape && planExtra && !legacyPlanShadow) {
+      aExtra = readVec4(planExtra, [0, 0, 0, 0]);
+    } else {
+      const enc = resolveShadowEncoding({
+        blur: pick('blur') !== undefined ? pick('blur') : pick('shadowBlur'),
+        spread: pick('spread') !== undefined ? pick('spread') : pick('shadowSpread'),
+        offset: pick('offset') || pick('shadowOffset'),
+        offsetX: pick('offsetX'),
+        offsetY: pick('offsetY'),
+        inset: (flags & INSTANCE_FLAGS.INSET_SHADOW) !== 0,
+      });
+      aExtra = enc.aExtra;
+    }
+  } else if (kind === RENDER_KIND.LINEAR_GRAD) {
+    let angleRaw = gradAngleRaw;
+    let slotBase;
+    let slotCount;
+    let slotBorder;
+    if (legacyPlanGradient) {
+      angleRaw = angleRaw !== undefined ? angleRaw : planExtra[2];
+      slotBase = 0;
+      slotCount = planExtra[0];
+      slotBorder = 0;
+    } else if (planShape && planExtra) {
+      if (angleRaw === undefined) angleRaw = planExtra[0];
+      slotBase = planExtra[1];
+      slotCount = planExtra[2];
+      slotBorder = planExtra[3];
+    } else if (genericExtra) {
+      if (angleRaw === undefined) angleRaw = genericExtra[0];
+      slotBase = genericExtra[1];
+      slotCount = genericExtra[2];
+      slotBorder = genericExtra[3];
+    }
+    const angleDeg = finiteOr(angleRaw, 180);
+    const sc = resolveGradientStops(slotBase, slotCount);
+    const bw = borderWidthRaw !== undefined ? borderWidth : Math.max(0, finiteOr(slotBorder, borderWidth));
+    if ((gradientSpec && gradientSpec.repeating === true) || pick('repeating') === true) {
+      flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
+    }
+    aExtra = [angleDeg, sc.stopBase, sc.stopCount, bw];
   } else if (kind === RENDER_KIND.RADIAL_GRAD) {
-    const rx = finiteOr(pick('rx'), posSize[2] * 0.5);
-    const ry = finiteOr(pick('ry'), posSize[3] * 0.5);
-    const center = pick('center');
-    const cx = center && center.length >= 2 ? finiteOr(center[0], 0) : finiteOr(pick('centerX') !== undefined ? pick('centerX') : pick('cx'), 0);
-    const cy = center && center.length >= 2 ? finiteOr(center[1], 0) : finiteOr(pick('centerY') !== undefined ? pick('centerY') : pick('cy'), 0);
-    fields.aExtra = [rx, ry, cx, cy];
+    let slotRx;
+    let slotRy;
+    let slotCx;
+    let slotCy;
+    let legacyRadius;
+    if (legacyPlanGradient) {
+      legacyRadius = planExtra[3];
+    } else if (planShape && planExtra) {
+      slotRx = planExtra[0];
+      slotRy = planExtra[1];
+      slotCx = planExtra[2];
+      slotCy = planExtra[3];
+    } else if (genericExtra) {
+      slotRx = genericExtra[0];
+      slotRy = genericExtra[1];
+      slotCx = genericExtra[2];
+      slotCy = genericExtra[3];
+    }
+    if ((gradientSpec && gradientSpec.repeating === true) || pick('repeating') === true) {
+      flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
+    }
+    let rxRaw = pick('rx');
+    if (rxRaw === undefined && gradientSpec && gradientSpec.rx !== undefined) rxRaw = gradientSpec.rx;
+    let ryRaw = pick('ry');
+    if (ryRaw === undefined && gradientSpec && gradientSpec.ry !== undefined) ryRaw = gradientSpec.ry;
+    const radiusRaw = pick('radius') !== undefined
+      ? pick('radius')
+      : (gradientSpec && gradientSpec.radius !== undefined ? gradientSpec.radius : legacyRadius);
+    const radius = finiteOr(radiusRaw, NaN);
+    if (Number.isFinite(radius) && radius > 0) {
+      if (rxRaw === undefined || rxRaw === null) rxRaw = radius;
+      if (ryRaw === undefined || ryRaw === null) ryRaw = radius;
+    }
+    const rx = Math.max(0.0001, finiteOr(rxRaw, finiteOr(slotRx, posSize[2] * 0.5)));
+    const ry = Math.max(0.0001, finiteOr(ryRaw, finiteOr(slotRy, posSize[3] * 0.5)));
+    const centerRaw = pick('center');
+    let cxRaw;
+    let cyRaw;
+    if (centerRaw && centerRaw.length >= 2) {
+      cxRaw = centerRaw[0];
+      cyRaw = centerRaw[1];
+    } else {
+      cxRaw = pick('centerX') !== undefined ? pick('centerX') : pick('cx');
+      if (cxRaw === undefined && gradientSpec) cxRaw = gradientSpec.centerX !== undefined ? gradientSpec.centerX : gradientSpec.cx;
+      if (cxRaw === undefined) cxRaw = slotCx;
+      cyRaw = pick('centerY') !== undefined ? pick('centerY') : pick('cy');
+      if (cyRaw === undefined && gradientSpec) cyRaw = gradientSpec.centerY !== undefined ? gradientSpec.centerY : gradientSpec.cy;
+      if (cyRaw === undefined) cyRaw = slotCy;
+    }
+    const cx = finiteOr(cxRaw, 0);
+    const cy = finiteOr(cyRaw, 0);
+    aExtra = [rx, ry, cx, cy];
+
+    const uvrRaw = pick('aUVRect') !== undefined ? pick('aUVRect') : (pick('uvRect') !== undefined ? pick('uvRect') : null);
+    const slotBase = uvrRaw ? finiteOr(uvrRaw[0], 0) : 0;
+    const slotCountRaw = uvrRaw ? finiteOr(uvrRaw[1], 0) : 0;
+    const sc = resolveGradientStops(slotBase, slotCountRaw > 0 ? slotCountRaw : undefined);
+    radialUV = [sc.stopBase, sc.stopCount, uvrRaw ? finiteOr(uvrRaw[2], 0) : 0, uvrRaw ? finiteOr(uvrRaw[3], 0) : 0];
+  } else if (kind === RENDER_KIND.BOX) {
+    let bw = borderWidth;
+    if (borderWidthRaw === undefined && genericExtra) {
+      bw = Math.max(0, finiteOr(genericExtra[0], bw));
+    }
+    aExtra = [bw, 0, 0, 0];
   } else {
-    fields.aExtra = [borderWidth, 0, 0, 0];
+    aExtra = [0, 0, 0, 0];
   }
 
   const borderColorRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
-  fields.aBorderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : [0, 0, 0, 0];
+  const aBorderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : [0, 0, 0, 0];
 
   const clipRaw = pick('aClipRect') !== undefined ? pick('aClipRect') : pick('clipRect');
+  let aClipRect;
   if (clipRaw && typeof clipRaw.length !== 'number' && typeof clipRaw === 'object') {
-    fields.aClipRect = [
+    aClipRect = [
       finiteOr(clipRaw.x, 0),
       finiteOr(clipRaw.y, 0),
       finiteOr(clipRaw.w !== undefined ? clipRaw.w : clipRaw.width, -1),
       finiteOr(clipRaw.h !== undefined ? clipRaw.h : clipRaw.height, 0),
     ];
   } else {
-    fields.aClipRect = clipRaw ? readVec4(clipRaw, [0, 0, -1, 0]) : [0, 0, -1, 0];
+    aClipRect = clipRaw ? readVec4(clipRaw, [0, 0, -1, 0]) : [0, 0, -1, 0];
   }
 
-  if (kind === RENDER_KIND.RADIAL_GRAD) {
-    const uvrRaw = pick('aUVRect');
-    const stops = pick('stops');
-    const defaultCount = stops && typeof stops.length === 'number' ? stops.length : 0;
-    let stopBase = finiteOr(pick('stopBase'), uvrRaw ? finiteOr(uvrRaw[0], 0) : 0);
-    const stopCount = Math.max(0, Math.round(finiteOr(pick('stopCount'), uvrRaw && uvrRaw[1] > 0 ? uvrRaw[1] : defaultCount)));
-    if (stops && gradientTableBuilder && pick('stopBase') === undefined) {
-      stopBase = gradientTableBuilder.addStops(stops);
-    }
-    fields.aUVRect = [stopBase, stopCount, uvrRaw ? finiteOr(uvrRaw[2], 0) : 0, uvrRaw ? finiteOr(uvrRaw[3], 0) : 0];
+  let aUVRect;
+  if (radialUV) {
+    aUVRect = radialUV;
   } else {
-    const uvRaw = pick('aUVRect') !== undefined ? pick('aUVRect') : pick('uvRect');
-    fields.aUVRect = uvRaw ? readVec4(uvRaw, [0, 0, 1, 1]) : [0, 0, 1, 1];
+    let uvRaw = pick('aUVRect') !== undefined ? pick('aUVRect') : pick('uvRect');
+    if ((uvRaw === undefined || uvRaw === null) && pick('glyphUvs') !== undefined) uvRaw = pick('glyphUvs');
+    aUVRect = uvRaw ? readVec4(uvRaw, [0, 0, 1, 1]) : [0, 0, 1, 1];
   }
 
+  const texPage = Math.max(0, Math.round(finiteOr(
+    pick('texOrAtlasPage') !== undefined ? pick('texOrAtlasPage')
+      : (pick('texturePage') !== undefined ? pick('texturePage') : pick('page')),
+    paramsRaw ? finiteOr(paramsRaw[1], 0) : 0,
+  )));
+  const auxHandle = Math.round(finiteOr(pick('auxHandle'), paramsRaw ? finiteOr(paramsRaw[2], -1) : -1));
+
+  fields.aPosSize = posSize;
+  fields.aMatLoc1 = aMatLoc1;
+  fields.aMatLoc2 = aMatLoc2;
+  fields.aColor = aColor;
+  fields.aParams = [kind, texPage, auxHandle, flags];
+  fields.aExtra = aExtra;
+  fields.aBorderColor = aBorderColor;
+  fields.aClipRect = aClipRect;
+  fields.aUVRect = aUVRect;
   return fields;
 }
 
@@ -477,17 +845,11 @@ function lookupTable(table, key) {
   if (Array.isArray(table) || ArrayBuffer.isView(table)) {
     return Number.isInteger(key) && key >= 0 ? table[key] : undefined;
   }
-  return table[key];
-}
-
-function unwrapTexture(entry) {
-  if (entry === undefined || entry === null) return entry;
-  if (typeof entry === 'object') {
-    if (Object.prototype.hasOwnProperty.call(entry, 'texture')) return entry.texture;
-    if (Object.prototype.hasOwnProperty.call(entry, 'glTexture')) return entry.glTexture;
-    if (Object.prototype.hasOwnProperty.call(entry, 'handle')) return entry.handle;
+  if (typeof table === 'object') {
+    if (typeof table.get === 'function') return table.get(key);
+    return hasOwn(table, key) ? table[key] : undefined;
   }
-  return entry;
+  return undefined;
 }
 
 function sameScissor(a, b) {
@@ -534,7 +896,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
       : undefined;
 
     let programRef;
-    if (m && Object.prototype.hasOwnProperty.call(m, 'program')) {
+    if (m && hasOwn(m, 'program')) {
       programRef = m.program;
     } else if (typeof options.resolveProgram === 'function') {
       programRef = options.resolveProgram(kind, i, data, base);
@@ -547,29 +909,39 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     if (programRef === undefined) programRef = null;
     const programKey = m && m.programKey !== undefined ? m.programKey : programRef;
 
-    let texHandle;
+    // Texture resolution priority: explicit non-null meta.texture handle > options.textures table by page.
+    // Explicit `texture: null` falls through to the page table so instances from different pages never merge.
+    let texHandle = null;
     let textureKey;
-    if (m && Object.prototype.hasOwnProperty.call(m, 'texture')) {
-      texHandle = m.texture;
-      textureKey = m.textureKey !== undefined ? m.textureKey : texHandle;
+    let explicitKey;
+    if (m && hasOwn(m, 'textureKey') && m.textureKey !== undefined && m.textureKey !== null) {
+      explicitKey = unwrapTextureHandle(m.textureKey);
+    }
+    let directTexture;
+    if (m && hasOwn(m, 'texture') && m.texture !== null && m.texture !== undefined) {
+      const unwrapped = unwrapTextureHandle(m.texture);
+      if (unwrapped !== null && unwrapped !== undefined) directTexture = unwrapped;
+    }
+    if (directTexture !== undefined) {
+      texHandle = directTexture;
+      textureKey = explicitKey !== undefined ? explicitKey : directTexture;
     } else if (options.textures != null) {
       const raw = lookupTable(options.textures, texPage);
-      const unwrapped = unwrapTexture(raw);
-      if (unwrapped !== undefined) {
+      const unwrapped = unwrapTextureHandle(raw);
+      if (unwrapped !== undefined && unwrapped !== null) {
         texHandle = unwrapped;
-        textureKey = unwrapped;
+        textureKey = explicitKey !== undefined ? explicitKey : unwrapped;
       } else {
         texHandle = null;
-        textureKey = texPage;
+        textureKey = explicitKey !== undefined ? explicitKey : texPage;
       }
-      if (m && m.textureKey !== undefined) textureKey = m.textureKey;
     } else {
       texHandle = null;
-      textureKey = texPage;
+      textureKey = explicitKey !== undefined ? explicitKey : texPage;
     }
 
     let gradTableRef;
-    if (m && Object.prototype.hasOwnProperty.call(m, 'gradTable')) {
+    if (m && hasOwn(m, 'gradTable')) {
       gradTableRef = m.gradTable;
     } else if (typeof options.gradTableFor === 'function') {
       gradTableRef = options.gradTableFor({ index: i, kind, texturePage: texPage, auxHandle, base });
@@ -584,6 +956,8 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     const scissor = m && m.scissor !== undefined ? m.scissor : (options.scissor !== undefined ? options.scissor : null);
     const isGradient = kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD;
 
+    // Merge compatibility: same program, same texture handle/page key, same gradTable, same scissor.
+    // textureKey already encodes texPage whenever no shared handle is proven, so pages never cross-merge.
     if (open
       && Object.is(open.programKey, programKey)
       && Object.is(open.textureKey, textureKey)
@@ -645,28 +1019,44 @@ export function groupInstances(instances, count, options = {}) {
   if (!Number.isInteger(n) || n < 0 || n > maxCount) {
     throw new RangeError(`groupInstances: invalid instance count ${String(n)} (max ${maxCount})`);
   }
+  let localOptions = options || {};
   let data;
-  let meta = options.meta;
+  let meta = localOptions.meta;
+  let gradBuilder = localOptions.gradientTableBuilder instanceof GradientTableBuilder
+    ? localOptions.gradientTableBuilder
+    : (localOptions.gradientTable instanceof GradientTableBuilder ? localOptions.gradientTable : null);
   if (isTyped) {
     data = instances instanceof Float32Array
       ? instances
       : new Float32Array(instances.buffer, instances.byteOffset, instances.length);
   } else {
     data = new Float32Array(n * INSTANCE_STRIDE_FLOATS);
+    if (!gradBuilder) gradBuilder = new GradientTableBuilder();
     if (!meta) {
       meta = new Array(n);
-      options = { ...options, meta };
+      localOptions = { ...localOptions, meta };
     }
     for (let i = 0; i < n; i += 1) {
-      writeRenderInstance(data, i, instances[i]);
+      writeRenderInstance(data, i, instances[i], gradBuilder);
       if (meta[i] === undefined && instances[i] && typeof instances[i] === 'object') {
         meta[i] = instances[i];
       }
     }
   }
-  const batches = [];
-  computeBatchesInto(data, n, options, batches, null);
-  return { batches, drawCalls: batches.length, instanceCount: n };
+  const batches = Array.isArray(localOptions.batches) ? localOptions.batches : [];
+  const pool = Array.isArray(localOptions.batchPool) ? localOptions.batchPool : null;
+  computeBatchesInto(data, n, localOptions, batches, pool);
+  const gradTable = localOptions.gradTable !== undefined
+    ? localOptions.gradTable
+    : (gradBuilder ? gradBuilder.build() : null);
+  const result = localOptions.result && typeof localOptions.result === 'object' ? localOptions.result : {};
+  result.batches = batches;
+  result.drawCalls = batches.length;
+  result.instanceCount = n;
+  result.count = n;
+  result.instances = data;
+  result.gradTable = gradTable;
+  return result;
 }
 
 export function normalizeGradientTableInput(table) {
@@ -889,7 +1279,7 @@ export class RenderBatcher {
       this._ensureCapacity(n);
       const srcStart = offsetInstances * INSTANCE_STRIDE_FLOATS;
       const totalFloats = n * INSTANCE_STRIDE_FLOATS;
-      for (let k = 0; k < totalFloats; k += 1) this._data[k] = floats[srcStart + k];
+      this._data.set(floats.subarray(srcStart, srcStart + totalFloats), 0);
       this._instanceCount = n;
       return this._finishBatch(options);
     }
