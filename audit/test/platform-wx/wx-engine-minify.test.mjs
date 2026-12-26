@@ -1,7 +1,8 @@
 // M475：wx 共享引擎 bundle 确定性空白/注释压缩器（engine-bundle.mjs 内嵌，默认开启）。
 // 纯 Node（L1 静态字节/语法 + vm 导出对拍）：token 流逐项相同、位置无关 AST 指纹
 // 相同、ES2018 复解析与 wx 源码扫描 0 违规、48 个词法/ASI/模板/正则对抗用例、
-// 固定样本确定性 sha（含跨进程）、vm 顶层导出/descriptor/值等价、fail-closed
+// review 回归（闭合反引号后换行与末尾带点数字字面量分隔符，双 profile + 真实
+// bundle 牙）、固定样本确定性 sha（含跨进程）、vm 顶层导出/descriptor/值等价、fail-closed
 // （hashbang/坏输入/不可解析/保留注释守卫/bundleEngine 与 buildWxPackage 集成）
 // 以及 minifyWhitespace:false 时输出与 M464 前逐字节一致（pin 旧 sha/字节）。
 // 不证明微信模拟器（L3）或真机（L4）结论。
@@ -79,6 +80,20 @@ function tokenSnapshot(code) {
     });
   }
   return tokens;
+}
+
+function tokenGaps(code) {
+  const tokens = [];
+  const tok = tokenizer(code, { ecmaVersion: 2018, sourceType: 'script' });
+  for (;;) {
+    const token = tok.getToken();
+    if (!token || token.type === tokTypes.eof) break;
+    tokens.push({ type: token.type, start: token.start, end: token.end });
+  }
+  return tokens.map((token, i) => ({
+    type: token.type,
+    gapAfter: code.slice(token.end, i + 1 < tokens.length ? tokens[i + 1].start : code.length),
+  }));
 }
 
 function assertSameTokenStream(codeA, codeB, label) {
@@ -390,6 +405,90 @@ test('M475 adversarial: 48 ASI/template/regex/lexical cases keep identical token
   assert.ok(postfix.includes('a\n++'), `postfix ++ newline must be kept, got ${JSON.stringify(postfix)}`);
   const template = minifyWhitespace('const t = `  ${"x"}  `;\n').code;
   assert.ok(template.includes('`  ${"x"}  `'), `template raw whitespace must stay verbatim, got ${JSON.stringify(template)}`);
+});
+
+test('M475 review regressions: closing template backquote gaps and trailing-dot numeric literals keep line breaks/separators in both profiles', () => {
+  // P2-1：闭合反引号是 backQuote token，其后换行必须落入常规换行/分隔符分支。
+  const templateSource = 'const a = `x`\nconst b = 1;\nconst c = 2;\n';
+  const templateConservative = minifyWhitespace(templateSource);
+  assert.equal(templateConservative.code, 'const a=`x`\nconst b=1;const c=2;');
+  assert.equal(templateConservative.stats.lineBreaksKept, 1);
+  assert.equal(templateConservative.stats.lineBreaksDropped, 1);
+  const templateAll = minifyWhitespace(templateSource, { keepLineBreaks: 'all' });
+  assert.equal(
+    templateAll.code,
+    'const a=`x`\nconst b=1;\nconst c=2;',
+    'all must keep every original inter-token line break, including after a closing backquote',
+  );
+  assert.equal(templateAll.stats.lineBreaksKept, 2);
+  assert.equal(templateAll.stats.lineBreaksDropped, 0);
+
+  const taggedSource = 'let y=2; const t = tag`x`\n++y;';
+  for (const profile of ['conservative', 'all']) {
+    const out = minifyWhitespace(taggedSource, { keepLineBreaks: profile });
+    assert.equal(
+      out.code,
+      'let y=2;const t=tag`x`\n++y;',
+      `${profile}: newline between tagged template closing backquote and ++ must be kept`,
+    );
+    assert.equal(out.stats.lineBreaksKept, 1);
+  }
+
+  // P2-2：末尾带点的数字字面量后接标识符起始 token 必须补分隔符。
+  const numericCases = [
+    ['numeric-trailing-dot-in', 'const x = 1. in {};', 'const x=1. in{};', '1. in'],
+    ['numeric-trailing-dot-comment-in', 'const x = 1. /*c*/ in {};', 'const x=1. in{};', '1. in'],
+    ['numeric-trailing-dot-instanceof', 'const x = 1. instanceof Object;', 'const x=1. instanceof Object;', '1. instanceof'],
+  ];
+  for (const [name, source, expected, needle] of numericCases) {
+    for (const profile of ['conservative', 'all']) {
+      const out = minifyWhitespace(source, { keepLineBreaks: profile });
+      assert.equal(out.code, expected, `${name}/${profile}: expected separator after trailing-dot numeric literal`);
+      assert.ok(out.code.includes(needle), `${name}/${profile}: missing ${JSON.stringify(needle)} in ${JSON.stringify(out.code)}`);
+      assertSameTokenStream(source, out.code, `${name}/${profile}`);
+      assert.equal(astFingerprint(out.code), astFingerprint(source), `${name}/${profile}: AST fingerprint must match`);
+      assertEs2018Clean(out.code, `${name}/${profile}`);
+    }
+  }
+
+  const regressionCases = [
+    ['template-close-newline', templateSource],
+    ['template-close-newline-tagged-postfix', taggedSource],
+    ...numericCases.map(([name, source]) => [name, source]),
+  ];
+  for (const [name, source] of regressionCases) {
+    for (const profile of ['conservative', 'all']) {
+      const first = minifyWhitespace(source, { keepLineBreaks: profile });
+      const second = minifyWhitespace(source, { keepLineBreaks: profile });
+      assert.equal(first.code, second.code, `${name}/${profile}: deterministic output`);
+      assert.ok(first.code.length <= source.length, `${name}/${profile}: minified output must not grow`);
+      assertSameTokenStream(source, first.code, `${name}/${profile}`);
+      assert.equal(astFingerprint(first.code), astFingerprint(source), `${name}/${profile}: AST fingerprint must match`);
+      assertEs2018Clean(first.code, `${name}/${profile}`);
+    }
+  }
+
+  // 真实 bundle 牙：raw bundle 中闭合反引号后带换行的 gap，压缩后必须保留换行边界
+  // （修复前这 16 处被无条件丢弃）。
+  const { raw, mini } = getRealBundles();
+  const rawGaps = tokenGaps(raw.code);
+  const miniGaps = tokenGaps(mini.code);
+  assert.equal(miniGaps.length, rawGaps.length, 'real bundle token counts must match');
+  let closingBackquoteNewlines = 0;
+  for (let i = 0; i < rawGaps.length; i += 1) {
+    if (rawGaps[i].type === tokTypes.backQuote && /[\n\r\u2028\u2029]/.test(rawGaps[i].gapAfter)) {
+      closingBackquoteNewlines += 1;
+      assert.match(
+        miniGaps[i].gapAfter,
+        /[\n\r\u2028\u2029]/,
+        `real bundle token #${i}: newline after closing backquote must be preserved`,
+      );
+    }
+  }
+  assert.ok(
+    closingBackquoteNewlines >= 16,
+    `expected >=16 closing-backquote line-break gaps in raw bundle, got ${closingBackquoteNewlines}`,
+  );
 });
 
 test('M475 profiles/determinism: pinned sample sha, conservative vs all line-break policy, empty input and cross-process sha', () => {

@@ -56,7 +56,8 @@ function sha256Hex(text) {
 
 // ---- M475：确定性纯 JS 空白/注释压缩器（零第三方依赖，纯构建期，不进运行包）----
 // 逐 token 原文切片复制，只改写 token 间空白/注释；保守 profile 仅在前一 token
-// 不可能触发 ASI/受限产生式时折叠换行，其余保留一个 LF；'all' 保留所有原换行。
+// 不可能触发 ASI/受限产生式时折叠换行，其余保留一个 LF；'all' 保留所有 token
+// 间原换行（首尾 gap 与注释按设计丢弃）。
 export const WHITESPACE_MINIFY_SCHEMA_VERSION = 'audit-wx-engine-whitespace-minify/1';
 
 export class WhitespaceMinifyError extends Error {
@@ -141,11 +142,13 @@ function tokenizeEs2018Script(source) {
   return tokens;
 }
 
-function isTemplateBoundaryToken(token) {
-  return token.type === tokTypes.template || token.type === tokTypes.backQuote;
+function isTemplateQuasiToken(token) {
+  return token.type === tokTypes.template;
 }
 
-function needsSeparator(prevText, nextText) {
+function needsSeparator(prev, next) {
+  const prevText = prev.text;
+  const nextText = next.text;
   if (!prevText || !nextText) return false;
   const lastCode = prevText.charCodeAt(prevText.length - 1);
   const firstCode = nextText.charCodeAt(0);
@@ -155,6 +158,9 @@ function needsSeparator(prevText, nextText) {
   // `1 .toString()` / `1 .5`: a digit followed by `.` must keep a separator.
   if (lastCode >= 48 && lastCode <= 57 && firstCode === 46) return true;
   if (lastCode === 46 && firstCode >= 48 && firstCode <= 57) return true;
+  // `1. in {}`: a numeric literal ending in `.` followed directly by an identifier
+  // start would lex as `1.in` ("Identifier directly after number").
+  if (prev.type === tokTypes.num && lastCode === 46 && firstId) return true;
   const pair = prevText[prevText.length - 1] + nextText[0];
   if (MERGED2.has(pair)) return true;
   if (prevText.endsWith('<') && nextText.startsWith('!--')) return true;
@@ -163,7 +169,6 @@ function needsSeparator(prevText, nextText) {
 }
 
 function canDropLineBreakAfter(prev) {
-  if (isTemplateBoundaryToken(prev)) return true;
   if (prev.keyword !== null) {
     if (prev.keyword === 'let') return false;
     return SAFE_BREAK_AFTER_KEYWORD.has(prev.keyword);
@@ -209,13 +214,15 @@ export function minifyWhitespace(source, options = {}) {
     if (token.text.length > 0) {
       if (prev === null) {
         sep = '';
-      } else if (isTemplateBoundaryToken(prev)) {
-        // Template quasi chunks and `${`/backtick boundaries are syntactic, never lexical.
+      } else if (isTemplateQuasiToken(prev)) {
+        // Template quasi raw text is copied verbatim; the gap to the following `${`
+        // or closing backtick is syntactic and always empty. Closing backticks are
+        // ordinary backQuote tokens and must follow the normal gap rules below.
         sep = '';
       } else if (LINE_BREAK_RE.test(gap)) {
         if (profile !== 'all' && canDropLineBreakAfter(prev)) {
           lineBreaksDropped += 1;
-          if (needsSeparator(prev.text, token.text)) {
+          if (needsSeparator(prev, token)) {
             sep = ' ';
             spacesInserted += 1;
           }
@@ -223,7 +230,7 @@ export function minifyWhitespace(source, options = {}) {
           lineBreaksKept += 1;
           sep = '\n';
         }
-      } else if (needsSeparator(prev.text, token.text)) {
+      } else if (needsSeparator(prev, token)) {
         sep = ' ';
         spacesInserted += 1;
       }
