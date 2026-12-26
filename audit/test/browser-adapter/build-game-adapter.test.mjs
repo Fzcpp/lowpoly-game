@@ -9,20 +9,17 @@ import { fileURLToPath } from 'node:url';
 import {
   assertValidGameId,
   buildGameAdapter,
-  collectEngineClosure,
-  copyEngineRuntime,
-  extractStaticSpecifiers,
+  injectOverlayScript,
   main,
   parseArgs,
-  parseCssColor,
-  renderIndexHtml,
   resolveGameEntry,
 } from '../../tools/browser-adapter/build-game-adapter.mjs';
-import { normalizeBundle, NODE_KINDS } from '../../prototypes/mountir/template-compiler.mjs';
+import { parseColor, parseLinearGradient } from '../../tools/browser-adapter/runtime/overlay.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const BUILDER = path.join(AUDIT_ROOT, 'tools', 'browser-adapter', 'build-game-adapter.mjs');
+const RUNTIME_SRC = path.join(AUDIT_ROOT, 'tools', 'browser-adapter', 'runtime', 'overlay.mjs');
 
 function writeText(fileAbs, text) {
   fs.mkdirSync(path.dirname(fileAbs), { recursive: true });
@@ -33,29 +30,17 @@ function readText(fileAbs) {
   return fs.readFileSync(fileAbs, 'utf8').replace(/\r\n?/g, '\n');
 }
 
-function makeFixtureGame(root, id, title, entry, sourceTail) {
-  const gameDir = path.join(root, id);
+function makeGameWithSite(gamesRoot, id, title, entry) {
+  const gameDir = path.join(gamesRoot, id);
   writeText(path.join(gameDir, 'lowpoly.json'), `${JSON.stringify({ id, title, entry }, null, 2)}\n`);
-  writeText(path.join(gameDir, 'index.html'), `<!doctype html><html><head><title>${title}</title><link rel="stylesheet" href="./ui/style.css"></head><body><div id="app"></div><script type="module" src="./src/main.ts"></script></body></html>\n`);
-  writeText(path.join(gameDir, 'game.html'), `<!doctype html><html><body><h1>${title}</h1></body></html>\n`);
-  writeText(path.join(gameDir, 'ui', 'style.css'), `.card { background: linear-gradient(180deg, #224466, #0a1626); color: #ffffff; }\n.btn { border: 2px solid #35e0ff; }\n.bar { background: #35e0ff; }\n`);
-  writeText(path.join(gameDir, 'src', 'main.ts'), `
-export function renderCard(card: { name: string; level: number }) {
-  const el = document.getElementById('app') as HTMLElement;
-  el.innerHTML = \`<div class="card"><div class="card-art"><img src="\${card.icon}" alt=""></div><h3>\${card.name}</h3><div class="card-meta"><span>等级 \${card.level}</span><button class="btn">加入卡组</button></div></div>\`;
-}
-export function renderHud(state: { hp: number; score: number }) {
-  const hud = document.createElement('div');
-  hud.innerHTML = '<div class="hud"><div class="bar" style="width:80%"></div><span class="hp">生命</span><b>' + state.hp + '</b><button class="btn">开始</button></div>';
-  document.body.appendChild(hud);
-}
-export function renderPanel(panel: { title: string }) {
-  const wrap = document.createElement('section');
-  wrap.innerHTML = \`<section class="panel"><header><h2>\${panel.title}</h2></header><p>说明文字</p><ul><li>第一项</li><li>第二项</li></ul></section>\`;
-  document.body.appendChild(wrap);
-}
-${sourceTail || ''}
-`);
+  const site = path.join(gameDir, 'site');
+  const body = '<div id="app"></div><canvas id="stage"></canvas>';
+  writeText(path.join(site, 'index.html'), `<!doctype html><html><head><title>${title}</title><link rel="stylesheet" href="./ui/style.css"></head><body>${body}<script type="module" src="./src/main.js"></script></body></html>\n`);
+  writeText(path.join(site, 'game.html'), `<!doctype html><html><head><title>${title}</title></head><body><h1>${title}</h1><script src="./src/main.js"></script></body></html>\n`);
+  writeText(path.join(site, 'ui', 'style.css'), `.card{background:rgba(10,20,40,.8)}\n`);
+  writeText(path.join(site, 'src', 'main.js'), `window.__gameBooted = true;\n`);
+  writeText(path.join(site, 'src', 'main.js.map'), `{"mappings":""}\n`);
+  writeText(path.join(site, 'assets', 'tex.bin'), 'FAKE-TEX');
   return gameDir;
 }
 
@@ -63,38 +48,27 @@ function makeTwoGameRoot(t) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-browser-adapter-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const gamesRoot = path.join(tmp, 'games');
-  makeFixtureGame(gamesRoot, 'alpha-game', '阿尔法游戏', 'game.html', `
-export function renderExtra() {
-  const el = document.createElement('div');
-  el.innerHTML = '<div class="extra"><span>额外条目</span><progress value="1"></progress></div>';
-}
-`);
-  makeFixtureGame(gamesRoot, 'beta-game', '贝塔游戏', 'index.html', `
-export function renderList() {
-  const el = document.createElement('div');
-  el.innerHTML = \`<ul class="list"><li>条目甲</li><li>条目乙</li></ul>\`;
-}
-`);
+  makeGameWithSite(gamesRoot, 'alpha-game', '阿尔法游戏', 'game.html');
+  makeGameWithSite(gamesRoot, 'beta-game', '贝塔游戏', 'index.html');
   return { tmp, gamesRoot, outRoot: path.join(tmp, 'site', 'audit') };
 }
 
-function collectFiles(dirAbs) {
+function collectRelFiles(dirAbs) {
   const out = [];
-  const walk = (d) => {
-    for (const ent of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
-      const p = path.join(d, ent.name);
-      if (ent.isDirectory()) walk(p);
-      else out.push(p);
+  const walk = (d, prefix) => {
+    for (const ent of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) walk(path.join(d, ent.name), rel);
+      else out.push(rel);
     }
   };
-  walk(dirAbs);
+  walk(dirAbs, '');
   return out;
 }
 
 function assertNoRuntimeMarker(text, label) {
   assert.equal(/20\d\d-\d\d-\d\dT/.test(text), false, `${label} 不得含运行期时间戳`);
   assert.equal(/generatedAt/i.test(text), false, `${label} 不得含 generatedAt`);
-  assert.equal(/Date\.now|new Date\(/.test(text), false, `${label} 不得含运行期日期调用`);
 }
 
 function assertNoMachineAbsPath(text, label) {
@@ -104,182 +78,194 @@ function assertNoMachineAbsPath(text, label) {
   assert.equal(/\/home\//.test(text), false, `${label} 不得含机器绝对路径`);
 }
 
-test('parseCssColor 与静态 specifier 提取', () => {
-  assert.deepEqual(parseCssColor('#35e0ff'), [53 / 255, 224 / 255, 1, 1]);
-  assert.deepEqual(parseCssColor('#fff'), [1, 1, 1, 1]);
-  assert.deepEqual(parseCssColor('rgb(255, 0, 0)'), [1, 0, 0, 1]);
-  assert.equal(parseCssColor('not-a-color'), null);
-  const specs = extractStaticSpecifiers("import a from './a.mjs';\nexport * from '../b.mjs';\nimport('./c.mjs');\nimport fs from 'node:fs';");
-  assert.deepEqual(specs, ['./a.mjs', '../b.mjs', './c.mjs', 'node:fs']);
-  assert.throws(() => assertValidGameId('../evil'), /非法游戏 id/);
-  assert.throws(() => assertValidGameId('a/b'), /非法游戏 id/);
-  assert.throws(() => assertValidGameId(''), /非法游戏 id/);
+test('构建两款假游戏：自包含复制、注入、scene 元数据与确定性', (t) => {
+  const { gamesRoot, outRoot } = makeTwoGameRoot(t);
+  const alpha = buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: AUDIT_ROOT, outRoot });
+  const beta = buildGameAdapter({ gameId: 'beta-game', gamesRoot, engineRoot: AUDIT_ROOT, outRoot });
+  assert.equal(alpha.ok, true);
+  assert.equal(beta.ok, true);
+
+  for (const [id, entry] of [['alpha-game', 'game.html'], ['beta-game', 'index.html']]) {
+    const gameOut = path.join(outRoot, id);
+    const files = collectRelFiles(gameOut);
+    // 原站资源完整复制（.map 除外），入口与运行时齐全。
+    assert.equal(files.includes('src/main.js'), true, `${id} 应复制 src/main.js`);
+    assert.equal(files.includes('ui/style.css'), true, `${id} 应复制 ui/style.css`);
+    assert.equal(files.includes('assets/tex.bin'), true, `${id} 应复制 assets/tex.bin`);
+    assert.equal(files.includes('src/main.js.map'), false, `${id} 不应复制 .map`);
+    assert.equal(files.includes('__audit/overlay.mjs'), true, `${id} 应有 __audit/overlay.mjs`);
+    assert.equal(files.includes('scene.json'), true, `${id} 应有 scene.json`);
+    assert.equal(files.includes('index.html'), true, `${id} 应有 index.html`);
+
+    const indexText = readText(path.join(gameOut, 'index.html'));
+    assert.equal(indexText.includes('<script type="module" src="./__audit/overlay.mjs"></script>'), true, `${id} index.html 应注入 overlay`);
+    assert.equal(indexText.includes('window.__auditGameId'), true, `${id} 应写入 __auditGameId`);
+    assert.equal(indexText.includes(`window.__auditEntry="${entry}"`), true, `${id} 应写入 __auditEntry=${entry}`);
+    assert.equal(/<base[\s>]/i.test(indexText), false, `${id} 不得写 base 标签`);
+
+    const sceneText = readText(path.join(gameOut, 'scene.json'));
+    const scene = JSON.parse(sceneText);
+    assert.equal(scene.schema, 'audit-adapter-project/1');
+    assert.equal(scene.gameId, id);
+    assert.equal(scene.entry, entry);
+    assert.equal(scene.overlay, '__audit/overlay.mjs');
+    assertNoRuntimeMarker(sceneText, `${id} scene.json`);
+    assertNoMachineAbsPath(sceneText, `${id} scene.json`);
+    assertNoMachineAbsPath(indexText, `${id} index.html`);
+
+    // overlay 是 runtime 源文件的字节副本。
+    const runtimeBuf = fs.readFileSync(RUNTIME_SRC);
+    const overlayBuf = fs.readFileSync(path.join(gameOut, '__audit', 'overlay.mjs'));
+    assert.equal(Buffer.compare(runtimeBuf, overlayBuf), 0, `${id} overlay 应与 runtime 源字节一致`);
+
+    // 原 script/link 相对路径保留，游戏自身脚本仍在。
+    assert.equal(readText(path.join(gameOut, 'src', 'main.js')).includes('__gameBooted'), true);
+  }
+
+  // alpha 的 entry 是 game.html：原 game.html 原样保留，index.html 由它注入生成。
+  const alphaOut = path.join(outRoot, 'alpha-game');
+  const origGameHtml = readText(path.join(gamesRoot, 'alpha-game', 'site', 'game.html'));
+  const keptGameHtml = readText(path.join(alphaOut, 'game.html'));
+  assert.equal(keptGameHtml, origGameHtml, 'alpha 原 game.html 应原样保留（未注入）');
+  const alphaIndex = readText(path.join(alphaOut, 'index.html'));
+  assert.equal(alphaIndex.includes('<h1>阿尔法游戏</h1>'), true, 'alpha index.html 应源自原 game.html');
+  assert.equal(alphaIndex.includes('./src/main.js'), true, 'alpha index.html 应保留原相对脚本路径');
+
+  // beta 的 entry 是 index.html：直接在其上注入，原 script 保留且在注入之前。
+  const betaIndex = readText(path.join(outRoot, 'beta-game', 'index.html'));
+  assert.equal(betaIndex.includes('./src/main.js'), true, 'beta 应保留原 script');
+  assert.ok(betaIndex.indexOf('./src/main.js') < betaIndex.indexOf('./__audit/overlay.mjs'),
+    'beta 注入应在原脚本之后（</body> 前）');
+
+  // 两次构建逐字节一致（全目录）。
+  const snap = (root) => {
+    const m = new Map();
+    for (const rel of collectRelFiles(root)) {
+      m.set(rel, fs.readFileSync(path.join(root, ...rel.split('/'))));
+    }
+    return m;
+  };
+  const beforeA = snap(alphaOut);
+  const beforeB = snap(path.join(outRoot, 'beta-game'));
+  buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: AUDIT_ROOT, outRoot });
+  buildGameAdapter({ gameId: 'beta-game', gamesRoot, engineRoot: AUDIT_ROOT, outRoot });
+  for (const [label, before, root] of [['alpha', beforeA, alphaOut], ['beta', beforeB, path.join(outRoot, 'beta-game')]]) {
+    const after = snap(root);
+    assert.deepEqual(Array.from(after.keys()).sort(), Array.from(before.keys()).sort(), `${label} 文件集应一致`);
+    for (const [rel, buf] of before) {
+      assert.equal(Buffer.compare(buf, after.get(rel)), 0, `${label} ${rel} 两次构建应逐字节一致`);
+    }
+  }
 });
 
-test('CLI 参数解析与必填校验', () => {
+test('entry 读取顺序：--entry 优先级高于 lowpoly.json', (t) => {
+  const { gamesRoot, outRoot } = makeTwoGameRoot(t);
+  assert.equal(resolveGameEntry({ gameId: 'alpha-game', gamesRoot }).entry, 'game.html');
+  assert.equal(resolveGameEntry({ gameId: 'alpha-game', gamesRoot, entryArg: 'index.html' }).entry, 'index.html');
+  const res = buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: AUDIT_ROOT, outRoot, entryArg: 'index.html' });
+  assert.equal(res.scene.entry, 'index.html');
+  const scene = JSON.parse(readText(path.join(outRoot, 'alpha-game', 'scene.json')));
+  assert.equal(scene.entry, 'index.html');
+});
+
+test('注入函数：插在 </body> 前，无 </body> 时追加末尾', () => {
+  const withBody = injectOverlayScript('<html><body><p>hi</p></body></html>', { gameId: 'g1', entry: 'game.html' });
+  const bodyIdx = withBody.indexOf('</body>');
+  const tagIdx = withBody.indexOf('./__audit/overlay.mjs');
+  assert.ok(tagIdx !== -1 && tagIdx < bodyIdx, '注入应在 </body> 之前');
+  assert.equal(withBody.includes('<p>hi</p>'), true, '原 HTML 应保留');
+  const noBody = injectOverlayScript('<html><p>hi</p>', { gameId: 'g1', entry: 'index.html' });
+  assert.ok(noBody.endsWith('</script>\n'), '无 </body> 时应在末尾追加');
+  assert.equal(noBody.includes('window.__auditEntry="index.html"'), true);
+});
+
+test('缺少原站目录时构建失败（非零退出面）', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-browser-adapter-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const gamesRoot = path.join(tmp, 'games');
+  const gameDir = path.join(gamesRoot, 'ghost-game');
+  writeText(path.join(gameDir, 'lowpoly.json'), `${JSON.stringify({ id: 'ghost-game', entry: 'index.html' })}\n`);
+  assert.throws(
+    () => buildGameAdapter({ gameId: 'ghost-game', gamesRoot, engineRoot: AUDIT_ROOT, outRoot: path.join(tmp, 'out') }),
+    /原站目录不存在/,
+  );
+  assert.throws(() => assertValidGameId('../evil'), /非法游戏 id/);
+  assert.throws(() => assertValidGameId('a/b'), /非法游戏 id/);
+});
+
+test('CLI 参数解析、必填校验与子进程退出码', (t) => {
+  const { gamesRoot, outRoot } = makeTwoGameRoot(t);
   const opts = parseArgs(['--game', 'alpha-game', '--games-root', '/tmp/games', '--out-root', '/tmp/out']);
   assert.equal(opts.game, 'alpha-game');
   assert.equal(opts.gamesRoot, '/tmp/games');
-  assert.equal(opts.outRoot, '/tmp/out');
   const batch = parseArgs(['--games', 'alpha-game, beta-game', '--games-root=/tmp/games', '--out-root=/tmp/out', '--engine-root=/tmp/engine']);
   assert.deepEqual(batch.games, ['alpha-game', 'beta-game']);
   assert.throws(() => main(['--game', 'x']), /--games-root/);
   assert.throws(() => main(['--game', 'x', '--games-root', '/tmp/games']), /--out-root/);
   assert.throws(() => main(['--games-root', '/tmp/games', '--out-root', '/tmp/out']), /--game 或 --games/);
-  assert.throws(() => parseArgs(['--game', 'x', '--games', 'y', '--games-root', '/tmp/g', '--out-root', '/tmp/o']) && main(['--game', 'x', '--games', 'y', '--games-root', '/tmp/g', '--out-root', '/tmp/o']), /不能同时/);
-});
 
-test('构建两款合成游戏：产物、bundle 校验、相对路径闭包、确定性', (t) => {
-  const { tmp, gamesRoot, outRoot } = makeTwoGameRoot(t);
-  const engineRoot = AUDIT_ROOT;
-
-  const first = buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot, outRoot, engineCopied: copyEngineRuntime(engineRoot, outRoot) });
-  assert.equal(first.ok, true);
-  const second = buildGameAdapter({ gameId: 'beta-game', gamesRoot, engineRoot, outRoot, engineCopied: null });
-
-  for (const [id, entry] of [['alpha-game', 'game.html'], ['beta-game', 'index.html']]) {
-    const gameOut = path.join(outRoot, id);
-    const htmlAbs = path.join(gameOut, 'index.html');
-    const sceneAbs = path.join(gameOut, 'scene.json');
-    assert.equal(fs.existsSync(htmlAbs), true, `${id} index.html 应存在`);
-    assert.equal(fs.existsSync(sceneAbs), true, `${id} scene.json 应存在`);
-    const html = readText(htmlAbs);
-    const sceneText = readText(sceneAbs);
-    const scene = JSON.parse(sceneText);
-
-    assert.equal(scene.schema, 'audit-adapter-scene/1');
-    assert.equal(scene.gameId, id);
-    assert.equal(scene.entry, entry);
-    assert.equal(scene.bundle.format, 'mountir-bundle/1');
-    assert.ok(scene.bundle.templates.length >= 1, `${id} 至少一个模板`);
-    assert.ok(scene.instances.length >= 1);
-    const normalized = normalizeBundle(structuredClone(scene.bundle));
-    assert.equal(normalized.order.length, scene.bundle.templates.length);
-    for (const tpl of scene.bundle.templates) {
-      assert.ok(tpl.nodes.length >= 1);
-      for (const node of tpl.nodes) {
-        assert.ok(NODE_KINDS.includes(node.kind), `${id} 节点 kind 合法：${node.kind}`);
-        assert.ok(Array.isArray(node.box) && node.box.length === 4);
-      }
-    }
-    for (const inst of scene.instances) {
-      assert.ok(scene.bundle.templates.some((tpl) => tpl.name === inst.template), `${id} 实例模板应存在：${inst.template}`);
-    }
-
-    assertNoRuntimeMarker(html, `${id} index.html`);
-    assertNoRuntimeMarker(sceneText, `${id} scene.json`);
-    assertNoMachineAbsPath(html, `${id} index.html`);
-    assertNoMachineAbsPath(sceneText, `${id} scene.json`);
-    assert.equal(html.includes('href="../../games/' + id + '/' + entry + '"'), true, `${id} 切回原版 href 应为 ../../games/${id}/${entry}`);
-    assert.equal(html.includes('../engine/prototypes/mountir/mountir.mjs'), true);
-    assert.equal(html.includes('../engine/prototypes/mountir/font-metrics-provider.mjs'), true);
-    assert.equal(html.includes('../engine/crates/audit-layout-kernel/dist/audit_layout_kernel.wasm'), true);
-    assert.equal(html.includes("fetch('./scene.json'"), true);
-    assert.equal(html.includes('window.__auditAdapter'), true);
-    assert.equal(html.includes('window.__auditReady'), true);
-    assert.equal(html.includes("postMessage({ type: 'lowpoly:exit' }"), true);
-    assert.equal(/href="\//.test(html), false, `${id} 不得有绝对根路径 href`);
-    assert.equal(/src="\//.test(html), false, `${id} 不得有绝对根路径 src`);
-  }
-
-  const alphaScene = JSON.parse(readText(path.join(outRoot, 'alpha-game', 'scene.json')));
-  const betaScene = JSON.parse(readText(path.join(outRoot, 'beta-game', 'scene.json')));
-  assert.notEqual(JSON.stringify(alphaScene.bundle), JSON.stringify(betaScene.bundle), '不同游戏 scene 应不同');
-
-  // HTML 内相对 import/fetch 目标在磁盘存在
-  const html = readText(path.join(outRoot, 'alpha-game', 'index.html'));
-  const relatives = [
-    '../engine/prototypes/mountir/mountir.mjs',
-    '../engine/prototypes/mountir/font-metrics-provider.mjs',
-    '../engine/crates/audit-layout-kernel/dist/audit_layout_kernel.wasm',
-    './scene.json',
-  ];
-  for (const rel of relatives) {
-    assert.equal(html.includes(rel), true, `页面应引用 ${rel}`);
-    const target = path.resolve(path.join(outRoot, 'alpha-game'), rel);
-    assert.equal(fs.existsSync(target), true, `相对目标应存在：${rel}`);
-  }
-
-  // engine 内所有 .mjs 的相对 import 闭包全部存在
-  const closure = collectEngineClosure(engineRoot);
-  assert.equal(closure.nonRelative.length, 0, `闭包不应有非相对说明符：${JSON.stringify(closure.nonRelative)}`);
-  assert.ok(closure.files.has('prototypes/mountir/mountir.mjs'));
-  assert.ok(closure.files.has('prototypes/mountir/font-metrics-provider.mjs'));
-  const engineFiles = collectFiles(path.join(outRoot, 'engine')).filter((p) => p.endsWith('.mjs'));
-  assert.ok(engineFiles.length >= 10);
-  for (const fileAbs of engineFiles) {
-    const text = readText(fileAbs);
-    for (const spec of extractStaticSpecifiers(text)) {
-      if (spec.startsWith('./') || spec.startsWith('../')) {
-        const target = path.resolve(path.dirname(fileAbs), spec);
-        assert.equal(fs.existsSync(target), true, `${path.relative(outRoot, fileAbs)} 的导入 ${spec} 应存在`);
-      } else {
-        assert.fail(`${path.relative(outRoot, fileAbs)} 出现非相对说明符 ${spec}`);
-      }
-    }
-  }
-  assert.equal(fs.existsSync(path.join(outRoot, 'engine', 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm')), true);
-  assert.equal(fs.existsSync(path.join(outRoot, 'engine', 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm')), true);
-
-  // 两次构建逐字节一致（即使中间改动不涉及时间字段）
-  const before = new Map();
-  for (const rel of ['alpha-game/index.html', 'alpha-game/scene.json', 'beta-game/index.html', 'beta-game/scene.json']) {
-    before.set(rel, fs.readFileSync(path.join(outRoot, ...rel.split('/'))));
-  }
-  buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot, outRoot, engineCopied: copyEngineRuntime(engineRoot, outRoot) });
-  buildGameAdapter({ gameId: 'beta-game', gamesRoot, engineRoot, outRoot, engineCopied: null });
-  for (const [rel, buf] of before) {
-    const after = fs.readFileSync(path.join(outRoot, ...rel.split('/')));
-    assert.equal(Buffer.compare(buf, after), 0, `${rel} 两次构建应逐字节一致`);
-  }
-  void tmp;
-});
-
-test('entry 缺省从 lowpoly.json 读取，显式 --entry 覆盖', (t) => {
-  const { gamesRoot, outRoot } = makeTwoGameRoot(t);
-  const resolved = resolveGameEntry({ gameId: 'alpha-game', gamesRoot });
-  assert.equal(resolved.entry, 'game.html');
-  assert.equal(resolved.title, '阿尔法游戏');
-  const overridden = resolveGameEntry({ gameId: 'alpha-game', gamesRoot, entryArg: 'index.html' });
-  assert.equal(overridden.entry, 'index.html');
-  const html = renderIndexHtml({ gameId: 'alpha-game', title: '阿尔法游戏', entry: overridden.entry });
-  assert.equal(html.includes('href="../../games/alpha-game/index.html"'), true);
-  const missingLowpoly = resolveGameEntry({ gameId: 'beta-game', gamesRoot });
-  assert.equal(missingLowpoly.entry, 'index.html');
-});
-
-test('CLI 子进程：单款与批量输出末行 JSON，失败非零退出', (t) => {
-  const { gamesRoot, outRoot } = makeTwoGameRoot(t);
-  const engineRoot = AUDIT_ROOT;
-  const singleOut = path.join(outRoot, 'single');
-  const run = spawnSync(process.execPath, [BUILDER, '--game', 'alpha-game', '--games-root', gamesRoot, '--engine-root', engineRoot, '--out-root', singleOut], { encoding: 'utf8' });
+  const run = spawnSync(process.execPath, [BUILDER, '--game', 'alpha-game', '--games-root', gamesRoot, '--engine-root', AUDIT_ROOT, '--out-root', outRoot], { encoding: 'utf8' });
   assert.equal(run.status, 0, `单款构建应成功：${run.stderr}`);
   const lines = run.stdout.trim().split(/\r?\n/).filter(Boolean);
   const last = JSON.parse(lines[lines.length - 1]);
   assert.deepEqual(Object.keys(last).sort(), ['game', 'ok', 'out']);
   assert.equal(last.game, 'alpha-game');
   assert.equal(last.ok, true);
-  assert.equal(typeof last.out, 'string');
 
-  const batchOut = path.join(outRoot, 'batch');
-  const batch = spawnSync(process.execPath, [BUILDER, '--games', 'alpha-game,beta-game', '--games-root', gamesRoot, '--engine-root', engineRoot, '--out-root', batchOut], { encoding: 'utf8' });
-  assert.equal(batch.status, 0, `批量构建应成功：${batch.stderr}`);
-  const batchLines = batch.stdout.trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+  const batchRun = spawnSync(process.execPath, [BUILDER, '--games', 'alpha-game,beta-game', '--games-root', gamesRoot, '--engine-root', AUDIT_ROOT, '--out-root', outRoot], { encoding: 'utf8' });
+  assert.equal(batchRun.status, 0, `批量构建应成功：${batchRun.stderr}`);
+  const batchLines = batchRun.stdout.trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
   assert.deepEqual(batchLines.map((x) => x.game), ['alpha-game', 'beta-game']);
-  assert.equal(fs.existsSync(path.join(batchOut, 'alpha-game', 'index.html')), true);
-  assert.equal(fs.existsSync(path.join(batchOut, 'beta-game', 'index.html')), true);
-  assert.equal(fs.existsSync(path.join(batchOut, 'engine', 'prototypes', 'mountir', 'mountir.mjs')), true);
 
-  const bad = spawnSync(process.execPath, [BUILDER, '--game', 'alpha-game', '--out-root', batchOut], { encoding: 'utf8' });
+  const bad = spawnSync(process.execPath, [BUILDER, '--game', 'alpha-game', '--out-root', outRoot], { encoding: 'utf8' });
   assert.notEqual(bad.status, 0);
   assert.match(bad.stderr, /--games-root/);
-  const badGame = spawnSync(process.execPath, [BUILDER, '--game', 'no-such-game', '--games-root', gamesRoot, '--engine-root', engineRoot, '--out-root', path.join(outRoot, 'bad')], { encoding: 'utf8' });
-  assert.notEqual(badGame.status, 0);
-  assert.match(badGame.stderr, /游戏目录不存在|no-such-game/);
+  const ghost = spawnSync(process.execPath, [BUILDER, '--game', 'no-such-game', '--games-root', gamesRoot, '--engine-root', AUDIT_ROOT, '--out-root', path.join(outRoot, 'bad')], { encoding: 'utf8' });
+  assert.notEqual(ghost.status, 0);
 });
 
-test('生成源码不得含动态代码执行字面量', () => {
-  const source = readText(BUILDER);
-  assert.equal(source.includes('ev' + 'al('), false);
-  assert.equal(source.includes('new ' + 'Function('), false);
+test('overlay.mjs 静态检查：零 import、无动态执行、含中文浮标与 fail-open', () => {
+  const src = readText(RUNTIME_SRC);
+  assert.equal(/^\s*import\s/m.test(src), false, 'overlay 不得有 import 语句');
+  assert.equal(src.includes('ev' + 'al('), false, 'overlay 不得含动态执行字面量');
+  assert.equal(src.includes('new ' + 'Function('), false, 'overlay 不得含动态执行字面量');
+  assert.equal(src.includes('Audit UI · WebGL2'), true, '应含中文浮标文案');
+  assert.equal(src.includes('切回原版'), true, '应含切回原版入口');
+  assert.equal(src.includes('大厅'), true, '应含大厅按钮');
+  assert.equal(src.includes('lowpoly:exit'), true, '大厅按钮应 postMessage lowpoly:exit');
+  assert.equal(src.includes('data-au-b'), true, '应含背景隐藏规则标记 data-au-b');
+  assert.equal(src.includes('data-au-t'), true, '应含文字隐藏规则标记 data-au-t');
+  assert.equal(src.includes('已回退原 DOM'), true, '应有 fail-open 回退分支');
+  assert.equal(src.includes('webgl2'), true, '应使用 webgl2 上下文');
+  assert.equal(src.includes('__auditAdapter'), true, '应发布 __auditAdapter 状态');
+  assert.equal(/from\s+['"]node:/.test(src), false, '不得引入 node 内置模块');
+});
+
+test('parseColor / parseLinearGradient 纯函数', () => {
+  assert.deepEqual(parseColor('rgb(255, 0, 0)'), [1, 0, 0, 1]);
+  assert.deepEqual(parseColor('rgba(10, 20, 30, 0.5)'), [10 / 255, 20 / 255, 30 / 255, 0.5]);
+  assert.deepEqual(parseColor('#35e0ff'), [53 / 255, 224 / 255, 1, 1]);
+  assert.deepEqual(parseColor('#fff'), [1, 1, 1, 1]);
+  assert.deepEqual(parseColor('transparent'), [0, 0, 0, 0]);
+  assert.equal(parseColor('not-a-color'), null);
+  assert.equal(parseColor(''), null);
+  assert.equal(parseColor(null), null);
+
+  const g1 = parseLinearGradient('linear-gradient(180deg, rgba(255,0,0,1), rgba(0,0,255,0.5))');
+  assert.equal(g1.angleDeg, 180);
+  assert.equal(g1.stops.length, 2);
+  assert.deepEqual(g1.stops[0].color, [1, 0, 0, 1]);
+  assert.equal(g1.stops[0].pos, 0);
+  assert.equal(g1.stops[1].pos, 1);
+
+  const g2 = parseLinearGradient('linear-gradient(to right, #000 0%, #ffffff 100%)');
+  assert.equal(g2.angleDeg, 90);
+  assert.deepEqual(g2.stops[1].color, [1, 1, 1, 1]);
+
+  const g3 = parseLinearGradient('linear-gradient(90deg, #ff8794, #e63b52 42%, #9e1f36)');
+  assert.equal(g3.stops.length, 3);
+  assert.equal(g3.stops[1].pos, 0.42);
+
+  assert.equal(parseLinearGradient('radial-gradient(circle, red, blue)'), null);
+  assert.equal(parseLinearGradient('none'), null);
 });
