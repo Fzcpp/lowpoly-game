@@ -18,7 +18,8 @@
 //   output            optional { sink } real-host sink with optional
 //                     onConnect/onDisconnect/onOscillatorStart/
 //                     onOscillatorStop/onBufferSourceStart/
-//                     onBufferSourceStop/onStateChange hooks.
+//                     onBufferSourceStop/onParam/onParamEvent/
+//                     onStateChange hooks (all fail-safe).
 //   decodeAudioData   injected decoder (data, context) => AudioBuffer|Promise.
 //                     Falls back to env.decodeAudioData / env.audioDecode,
 //                     then to a silent length estimate (see audio.mjs).
@@ -76,17 +77,63 @@ export function createAudioShim(options = {}) {
     throw createAirAudioError(TypeError, CODES.INVALID_ENV,
       'createAudioShim env must be an object when provided');
   }
-  const output = options.output && typeof options.output === 'object' ? options.output : null;
-  const sink = output && output.sink && typeof output.sink === 'object' ? output.sink : null;
-  const decodeHook = typeof options.decodeAudioData === 'function'
-    ? options.decodeAudioData
-    : (typeof env.decodeAudioData === 'function' ? env.decodeAudioData
-      : (typeof env.audioDecode === 'function' ? env.audioDecode : null));
+  if (options.output !== undefined && options.output !== null
+    && !isObjectLike(options.output)) {
+    throw createAirAudioError(TypeError, CODES.INVALID_OPTIONS,
+      'createAudioShim output must be an object when provided');
+  }
+  if (options.output && options.output.sink !== undefined && options.output.sink !== null
+    && !isObjectLike(options.output.sink)) {
+    throw createAirAudioError(TypeError, CODES.INVALID_OPTIONS,
+      'createAudioShim output.sink must be an object when provided');
+  }
+  if (options.decodeAudioData !== undefined && options.decodeAudioData !== null
+    && typeof options.decodeAudioData !== 'function') {
+    throw createAirAudioError(TypeError, CODES.INVALID_OPTIONS,
+      'createAudioShim decodeAudioData must be a function when provided');
+  }
+  if (options.sampleRate !== undefined
+    && (!finiteNumber(options.sampleRate) || options.sampleRate <= 0)) {
+    throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+      'createAudioShim sampleRate must be positive and finite',
+      { sampleRate: options.sampleRate });
+  }
+  if (options.env && options.env.sampleRate !== undefined
+    && options.sampleRate === undefined
+    && (!finiteNumber(options.env.sampleRate) || options.env.sampleRate <= 0)) {
+    throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+      'createAudioShim env.sampleRate must be positive and finite when provided',
+      { sampleRate: options.env.sampleRate });
+  }
+  if (options.now !== undefined && options.now !== null
+    && typeof options.now !== 'function') {
+    throw createAirAudioError(TypeError, CODES.INVALID_OPTIONS,
+      'createAudioShim now must be a function when provided');
+  }
+  if (options.clock !== undefined && options.clock !== null
+    && (!isObjectLike(options.clock) || typeof options.clock.now !== 'function')) {
+    throw createAirAudioError(TypeError, CODES.INVALID_OPTIONS,
+      'createAudioShim clock must be an object with now() when provided');
+  }
+  const output = options.output && isObjectLike(options.output) ? options.output : null;
+  const sink = output && output.sink && isObjectLike(output.sink) ? output.sink : null;
+  let decodeHook = null;
+  let decodeOwner = null;
+  if (typeof options.decodeAudioData === 'function') {
+    decodeHook = options.decodeAudioData;
+    decodeOwner = options;
+  } else if (typeof env.decodeAudioData === 'function') {
+    decodeHook = env.decodeAudioData;
+    decodeOwner = env;
+  } else if (typeof env.audioDecode === 'function') {
+    decodeHook = env.audioDecode;
+    decodeOwner = env;
+  }
   const sampleRate = finiteNumber(options.sampleRate) && options.sampleRate > 0
     ? options.sampleRate
     : (finiteNumber(env.sampleRate) && env.sampleRate > 0 ? env.sampleRate : 48000);
   const nowFn = typeof options.now === 'function' ? options.now : null;
-  const clock = options.clock && typeof options.clock === 'object' && typeof options.clock.now === 'function'
+  const clock = options.clock && isObjectLike(options.clock) && typeof options.clock.now === 'function'
     ? options.clock : null;
 
   const contexts = new Set();
@@ -113,14 +160,28 @@ export function createAudioShim(options = {}) {
         throw createAirAudioError(Error, CODES.DISPOSED,
           'audio shim is disposed; cannot create a new AudioContext');
       }
-      void contextOptions;
+      let ctxSampleRate = sampleRate;
+      if (contextOptions !== undefined && contextOptions !== null) {
+        if (!isObjectLike(contextOptions)) {
+          throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+            'AudioContext options must be an object when provided');
+        }
+        if (contextOptions.sampleRate !== undefined) {
+          if (!finiteNumber(contextOptions.sampleRate) || contextOptions.sampleRate <= 0) {
+            throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+              'AudioContext sampleRate must be positive and finite',
+              { sampleRate: contextOptions.sampleRate });
+          }
+          ctxSampleRate = contextOptions.sampleRate;
+        }
+      }
       super({
         env,
         now: nowFn,
         clock,
-        sampleRate,
+        sampleRate: ctxSampleRate,
         sink,
-        decodeAudioData: decodeHook,
+        decodeAudioData: decodeHook ? decodeHook.bind(decodeOwner) : null,
         onParam: (event) => recordParam(event, undefined),
         onConnect: null,
         onDisconnect: null,
@@ -175,6 +236,48 @@ export function createAudioShim(options = {}) {
     };
   }
 
+  function wireGlobal(win, name) {
+    let descriptor = null;
+    try { descriptor = Object.getOwnPropertyDescriptor(win, name); } catch { descriptor = null; }
+    try { win[name] = ShimAudioContext; } catch { /* fall through to defineProperty/verify */ }
+    if (win[name] === ShimAudioContext) return true;
+    try {
+      Object.defineProperty(win, name, {
+        value: ShimAudioContext, writable: true, configurable: true, enumerable: true,
+      });
+    } catch { /* sealed/frozen windows still fail verification below */ }
+    if (win[name] === ShimAudioContext) return true;
+    // A non-configurable accessor (e.g. native getter-only) may expose our
+    // constructor through a getter; accept only an exact match, else fail.
+    void descriptor;
+    return win[name] === ShimAudioContext;
+  }
+
+  function unwireGlobal(win, name, had, previous) {
+    try {
+      if (win[name] !== ShimAudioContext) return;
+      if (had) {
+        try { win[name] = previous; } catch { /* try defineProperty below */ }
+        if (win[name] === ShimAudioContext) {
+          try {
+            Object.defineProperty(win, name, {
+              value: previous, writable: true, configurable: true, enumerable: true,
+            });
+          } catch { /* ignore read-only */ }
+        }
+      } else {
+        try { delete win[name]; } catch { /* ignore */ }
+        if (win[name] === ShimAudioContext) {
+          try {
+            Object.defineProperty(win, name, {
+              value: undefined, writable: true, configurable: true, enumerable: true,
+            });
+          } catch { /* ignore read-only */ }
+        }
+      }
+    } catch { /* ignore read-only */ }
+  }
+
   function installOn(win) {
     if (disposed) {
       throw createAirAudioError(Error, CODES.DISPOSED, 'audio shim is disposed');
@@ -187,13 +290,28 @@ export function createAudioShim(options = {}) {
       return { uninstall, window: win, AudioContext: ShimAudioContext };
     }
     if (installedWin && installedWin !== win) uninstall();
+    const hadAC = 'AudioContext' in win;
+    const hadWebkit = 'webkitAudioContext' in win;
+    const prevAC = win.AudioContext;
+    const prevWebkit = win.webkitAudioContext;
+    const wiredAC = wireGlobal(win, 'AudioContext');
+    if (!wiredAC) {
+      throw createAirAudioError(TypeError, CODES.INVALID_WINDOW,
+        'installOn could not wire window AudioContext (non-writable or sealed window)',
+        { property: 'AudioContext' });
+    }
+    const wiredWebkit = wireGlobal(win, 'webkitAudioContext');
+    if (!wiredWebkit) {
+      unwireGlobal(win, 'AudioContext', hadAC, prevAC);
+      throw createAirAudioError(TypeError, CODES.INVALID_WINDOW,
+        'installOn could not wire window webkitAudioContext (non-writable or sealed window)',
+        { property: 'webkitAudioContext' });
+    }
     installedWin = win;
-    hadAudioContext = 'AudioContext' in win;
-    hadWebkitAudioContext = 'webkitAudioContext' in win;
-    previousAudioContext = win.AudioContext;
-    previousWebkitAudioContext = win.webkitAudioContext;
-    try { win.AudioContext = ShimAudioContext; } catch { /* read-only window: keep handle */ }
-    try { win.webkitAudioContext = ShimAudioContext; } catch { /* ignore */ }
+    hadAudioContext = hadAC;
+    hadWebkitAudioContext = hadWebkit;
+    previousAudioContext = prevAC;
+    previousWebkitAudioContext = prevWebkit;
     return { uninstall, window: win, AudioContext: ShimAudioContext };
   }
 
@@ -201,20 +319,8 @@ export function createAudioShim(options = {}) {
     if (!installedWin) return;
     const win = installedWin;
     installedWin = null;
-    try {
-      if (hadAudioContext) {
-        if (win.AudioContext === ShimAudioContext) win.AudioContext = previousAudioContext;
-      } else if (win.AudioContext === ShimAudioContext) {
-        delete win.AudioContext;
-      }
-    } catch { /* ignore read-only */ }
-    try {
-      if (hadWebkitAudioContext) {
-        if (win.webkitAudioContext === ShimAudioContext) win.webkitAudioContext = previousWebkitAudioContext;
-      } else if (win.webkitAudioContext === ShimAudioContext) {
-        delete win.webkitAudioContext;
-      }
-    } catch { /* ignore */ }
+    unwireGlobal(win, 'AudioContext', hadAudioContext, previousAudioContext);
+    unwireGlobal(win, 'webkitAudioContext', hadWebkitAudioContext, previousWebkitAudioContext);
     hadAudioContext = false;
     hadWebkitAudioContext = false;
     previousAudioContext = undefined;

@@ -7,8 +7,12 @@
 // graph connections, AudioParam automation events, oscillator / buffer-source
 // start/stop lifecycles and decoded buffers live in shim diagnostics with zero
 // audible output. With output.sink (a plain object carrying optional
-// onOscillator / onBufferSource / onDestinationConnect / onStateChange hooks)
-// the same calls are additionally mirrored to the real host sink.
+// onConnect / onDisconnect / onOscillatorStart / onOscillatorStop /
+// onBufferSourceStart / onBufferSourceStop / onParam / onParamEvent /
+// onStateChange hooks, all invoked fail-safely) the same calls are
+// additionally mirrored to the real host sink. Param events forwarded to the
+// sink carry { node, nodeKind, param, type, value, time, ... } so a host sink
+// can mirror gain/frequency automation ramps.
 //
 // Context clock: currentTime is derived from the injected now() (seconds)
 // or env clock / performance.now, frozen while suspended/closed.
@@ -17,6 +21,11 @@
 // records a decode-diagnostic. Invalid arguments fail closed with structured
 // AirAudioError codes (see errors.mjs); nothing touches bare host globals and
 // no Node builtins are imported, so the module runs in browsers and Node.
+//
+// Lifecycle note: stop(when) schedules node end on the next microtask
+// regardless of the requested time (the silent graph has no playback
+// timeline); onended therefore fires while currentTime may still be earlier
+// than `when`. Callers must not rely on timeline-accurate end timing.
 
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
@@ -51,20 +60,88 @@ function clampParamValue(value, min, max, fallback) {
   return n;
 }
 
+function assertContextOpen(context, method, kind) {
+  if (context && context._state === 'closed') {
+    throw createAirAudioError(Error, CODES.CLOSED,
+      method + ' called on a closed context', { method, kind });
+  }
+}
+
+function assertSameContext(owner, destination, method) {
+  const ownerCtx = owner && owner._context;
+  const destCtx = destination && destination._context;
+  if (ownerCtx && destCtx && ownerCtx !== destCtx) {
+    throw createAirAudioError(TypeError, CODES.INVALID_NODE,
+      method + ' cannot connect nodes from different contexts',
+      { kind: owner._kind, method });
+  }
+}
+
+function detachEdge(source, destination) {
+  source._connections.delete(destination);
+  if (destination && Array.isArray(destination._inputs)) {
+    destination._inputs = destination._inputs.filter((n) => n !== source);
+  }
+}
+
+function notifyDisconnect(source, destination) {
+  if (typeof source._onDisconnect === 'function') {
+    try { source._onDisconnect(source, destination || null); } catch { /* fail-safe teardown */ }
+  }
+}
+
+function teardownConnections(context) {
+  if (!context || !(context._nodes instanceof Set)) return;
+  const nodes = Array.from(context._nodes);
+  for (const node of nodes) {
+    for (const dest of Array.from(node._connections)) {
+      detachEdge(node, dest);
+      notifyDisconnect(node, dest);
+    }
+    node._connections.clear();
+  }
+  for (const node of nodes) {
+    if (Array.isArray(node._inputs)) node._inputs.length = 0;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // AudioBuffer
 // ---------------------------------------------------------------------------
 
 export class AudioBufferShim {
   constructor(init) {
-    const count = init && Number.isInteger(init.numberOfChannels) && init.numberOfChannels > 0
-      ? init.numberOfChannels : 1;
+    // Explicitly provided init fields fail closed; omitted fields default.
+    let count = 1;
+    let rate = DEFAULT_SAMPLE_RATE;
+    if (init && init.numberOfChannels !== undefined) {
+      if (!Number.isInteger(init.numberOfChannels) || init.numberOfChannels < 1 || init.numberOfChannels > 32) {
+        throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+          'AudioBuffer numberOfChannels must be an integer in 1..32',
+          { numberOfChannels: init.numberOfChannels });
+      }
+      count = init.numberOfChannels;
+    }
+    if (init && init.sampleRate !== undefined) {
+      if (!finiteNumber(init.sampleRate) || init.sampleRate <= 0) {
+        throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+          'AudioBuffer sampleRate must be positive and finite',
+          { sampleRate: init.sampleRate });
+      }
+      rate = init.sampleRate;
+    }
     this._numberOfChannels = count;
-    this._sampleRate = init && finiteNumber(init.sampleRate) && init.sampleRate > 0
-      ? init.sampleRate : DEFAULT_SAMPLE_RATE;
-    this._channelData = init && init.channelData
-      ? init.channelData
-      : Array.from({ length: count }, () => new Float32Array(0));
+    this._sampleRate = rate;
+    if (init && init.channelData !== undefined) {
+      if (!Array.isArray(init.channelData)
+        || init.channelData.some((ch) => !ch || typeof ch.length !== 'number')) {
+        throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+          'AudioBuffer channelData must be an array of typed arrays');
+      }
+      this._channelData = init.channelData;
+    } else {
+      this._channelData = Array.from({ length: count }, () => new Float32Array(0));
+    }
     this._length = this._channelData.length > 0 ? this._channelData[0].length : 0;
   }
 
@@ -139,6 +216,8 @@ export class AudioParamShim {
     const rec = ownerKind === undefined
       ? { param: this._name, ...event }
       : { nodeKind: ownerKind, param: this._name, ...event };
+    rec.node = this._owner || null;
+    rec.paramObject = this;
     this._events.push(rec);
     if (this._onEvent) {
       try { this._onEvent(rec); } catch { /* diagnostics sink must not break automation */ }
@@ -146,11 +225,19 @@ export class AudioParamShim {
     return this;
   }
 
+  _clamp(value) {
+    return clampParamValue(value, this._minValue, this._maxValue, value);
+  }
+
   _requireTime(method, time) {
     const t = coerceFinite(time);
     if (t === null) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
         method + ' requires a finite time', { param: this._name });
+    }
+    if (t < 0) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        method + ' time must be non-negative', { param: this._name, time: t });
     }
     return t;
   }
@@ -162,7 +249,8 @@ export class AudioParamShim {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
         'setValueAtTime value must be a finite number', { param: this._name });
     }
-    return this._record({ type: 'setValueAtTime', value: clampParamValue(v, this._minValue, this._maxValue, v), time: t });
+    this._value = this._clamp(v);
+    return this._record({ type: 'setValueAtTime', value: this._value, time: t });
   }
 
   linearRampToValueAtTime(value, time) {
@@ -172,21 +260,23 @@ export class AudioParamShim {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
         'linearRampToValueAtTime value must be a finite number', { param: this._name });
     }
-    return this._record({ type: 'linearRampToValueAtTime', value: clampParamValue(v, this._minValue, this._maxValue, v), time: t });
+    this._value = this._clamp(v);
+    return this._record({ type: 'linearRampToValueAtTime', value: this._value, time: t });
   }
 
   exponentialRampToValueAtTime(value, time) {
     const v = coerceFinite(value);
     const t = this._requireTime('exponentialRampToValueAtTime', time);
-    if (v === null || v === 0) {
+    if (v === null || v <= 0) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'exponentialRampToValueAtTime requires a non-zero finite value', { param: this._name });
+        'exponentialRampToValueAtTime requires a positive finite value', { param: this._name, value: value });
     }
     if (this._value <= 0) {
       throw createAirAudioError(Error, CODES.INVALID_STATE,
         'exponentialRampToValueAtTime requires a positive starting value', { param: this._name });
     }
-    return this._record({ type: 'exponentialRampToValueAtTime', value: clampParamValue(v, this._minValue, this._maxValue, v), time: t });
+    this._value = this._clamp(v);
+    return this._record({ type: 'exponentialRampToValueAtTime', value: this._value, time: t });
   }
 
   setTargetAtTime(target, startTime, timeConstant) {
@@ -197,11 +287,16 @@ export class AudioParamShim {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
         'setTargetAtTime requires finite target/startTime and a non-negative timeConstant', { param: this._name });
     }
-    return this._record({ type: 'setTargetAtTime', value: clampParamValue(v, this._minValue, this._maxValue, v), time: t, timeConstant: tc });
+    this._value = this._clamp(v);
+    return this._record({ type: 'setTargetAtTime', value: this._value, time: t, timeConstant: tc });
   }
 
   cancelScheduledValues(time) {
-    const t = time === undefined ? 0 : this._requireTime('cancelScheduledValues', time);
+    if (time === undefined) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'cancelScheduledValues requires a finite non-negative time', { param: this._name });
+    }
+    const t = this._requireTime('cancelScheduledValues', time);
     this._events = this._events.filter((e) => !(typeof e.time === 'number' && e.time >= t));
     return this._record({ type: 'cancelScheduledValues', time: t });
   }
@@ -219,7 +314,12 @@ export class AudioParamShim {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
         'setValueCurveAtTime requires curve values, startTime and duration', { param: this._name });
     }
-    return this._record({ type: 'setValueCurveAtTime', values: Array.from(values), time: t, duration: d });
+    const curve = Array.from(values);
+    if (curve.length > 0) {
+      const last = coerceFinite(curve[curve.length - 1]);
+      if (last !== null) this._value = this._clamp(last);
+    }
+    return this._record({ type: 'setValueCurveAtTime', values: curve, time: t, duration: d });
   }
 
   // Snapshot of recorded automation events (for tests / diagnostics).
@@ -275,10 +375,9 @@ export class AudioNodeShim {
       throw createAirAudioError(TypeError, CODES.INVALID_NODE,
         'connect requires an audio node destination', { kind: this._kind });
     }
-    if (this._context && this._context._state === 'closed') {
-      throw createAirAudioError(Error, CODES.CLOSED,
-        'cannot connect on a closed context', { kind: this._kind });
-    }
+    assertContextOpen(this._context, 'connect', this._kind);
+    assertContextOpen(destination._context, 'connect', this._kind);
+    assertSameContext(this, destination, 'connect');
     this._connections.add(destination);
     if (!destination._inputs.includes(this)) destination._inputs.push(this);
     if (this._onConnect) {
@@ -289,6 +388,7 @@ export class AudioNodeShim {
 
   disconnect(destination, output, input) {
     void output; void input;
+    assertContextOpen(this._context, 'disconnect', this._kind);
     if (destination !== undefined && destination !== null) {
       if (!isObjectLike(destination) || destination.__airAudio !== true) {
         throw createAirAudioError(TypeError, CODES.INVALID_NODE,
@@ -298,16 +398,14 @@ export class AudioNodeShim {
         throw createAirAudioError(Error, CODES.NOT_CONNECTED,
           'node is not connected to the given destination', { kind: this._kind });
       }
-      this._connections.delete(destination);
-      destination._inputs = destination._inputs.filter((n) => n !== this);
+      detachEdge(this, destination);
+      notifyDisconnect(this, destination);
     } else {
-      for (const dest of this._connections) {
-        dest._inputs = dest._inputs.filter((n) => n !== this);
+      for (const dest of Array.from(this._connections)) {
+        detachEdge(this, dest);
+        notifyDisconnect(this, dest);
       }
       this._connections.clear();
-    }
-    if (this._onDisconnect) {
-      try { this._onDisconnect(this, destination || null); } catch { /* fail-safe */ }
     }
     return this;
   }
@@ -360,6 +458,7 @@ export class OscillatorNodeShim extends AudioNodeShim {
   }
 
   start(when) {
+    assertContextOpen(this._context, 'oscillator.start', this.kind);
     if (this._started) {
       throw createAirAudioError(Error, CODES.INVALID_LIFECYCLE,
         'oscillator start() called more than once', { kind: this.kind });
@@ -379,6 +478,7 @@ export class OscillatorNodeShim extends AudioNodeShim {
   }
 
   stop(when) {
+    assertContextOpen(this._context, 'oscillator.stop', this.kind);
     if (!this._started) {
       throw createAirAudioError(Error, CODES.INVALID_LIFECYCLE,
         'oscillator stop() called before start()', { kind: this.kind });
@@ -445,6 +545,7 @@ export class BufferSourceNodeShim extends AudioNodeShim {
   }
 
   start(when, offset, duration) {
+    assertContextOpen(this._context, 'bufferSource.start', this.kind);
     if (this._started) {
       throw createAirAudioError(Error, CODES.INVALID_LIFECYCLE,
         'buffer source start() called more than once (one-shot node)', { kind: this.kind });
@@ -472,6 +573,7 @@ export class BufferSourceNodeShim extends AudioNodeShim {
   }
 
   stop(when) {
+    assertContextOpen(this._context, 'bufferSource.stop', this.kind);
     if (!this._started) {
       throw createAirAudioError(Error, CODES.INVALID_LIFECYCLE,
         'buffer source stop() called before start()', { kind: this.kind });
@@ -586,9 +688,23 @@ export class DestinationNodeShim extends AudioNodeShim {
 export class AudioContextShim {
   constructor(deps) {
     const d = deps && typeof deps === 'object' ? deps : {};
+    if (d.sampleRate !== undefined
+      && (!finiteNumber(d.sampleRate) || d.sampleRate <= 0)) {
+      throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+        'AudioContext sampleRate must be positive and finite',
+        { sampleRate: d.sampleRate });
+    }
+    if (d.decodeAudioData !== undefined && d.decodeAudioData !== null
+      && typeof d.decodeAudioData !== 'function') {
+      throw createAirAudioError(TypeError, CODES.INVALID_OPTIONS,
+        'AudioContext decodeAudioData must be a function when provided');
+    }
+    if (d.sink !== undefined && d.sink !== null && !isObjectLike(d.sink)) {
+      throw createAirAudioError(TypeError, CODES.INVALID_OPTIONS,
+        'AudioContext sink must be an object when provided');
+    }
     this._deps = d;
-    this._sampleRate = finiteNumber(d.sampleRate) && d.sampleRate > 0
-      ? d.sampleRate : DEFAULT_SAMPLE_RATE;
+    this._sampleRate = finiteNumber(d.sampleRate) ? d.sampleRate : DEFAULT_SAMPLE_RATE;
     this._state = 'running';
     this._closed = false;
     this._baseTime = 0;
@@ -597,10 +713,22 @@ export class AudioContextShim {
     this._buffers = [];
     this._decodes = [];
     this._onStateChange = typeof d.onStateChange === 'function' ? d.onStateChange : null;
-    this._onParam = typeof d.onParam === 'function' ? d.onParam : null;
+    this._onParam = typeof d.onParam === 'function' ? d.onParam : undefined;
     this._onConnect = typeof d.onConnect === 'function' ? d.onConnect : null;
     this._onDisconnect = typeof d.onDisconnect === 'function' ? d.onDisconnect : null;
-    this._sink = d.sink && typeof d.sink === 'object' ? d.sink : null;
+    this._sink = d.sink && isObjectLike(d.sink) ? d.sink : null;
+    this._paramHook = (event) => {
+      if (this._onParam) { try { this._onParam(event); } catch { /* fail-safe */ } }
+      const sink = this._sink;
+      if (sink) {
+        if (typeof sink.onParam === 'function') {
+          try { sink.onParam(event); } catch { /* sink fail-safe */ }
+        }
+        if (typeof sink.onParamEvent === 'function') {
+          try { sink.onParamEvent(event); } catch { /* sink fail-safe */ }
+        }
+      }
+    };
     this.destination = new DestinationNodeShim(this, {
       onConnect: (src, dest) => this._noteConnect(src, dest),
       onDisconnect: (src, dest) => this._noteDisconnect(src, dest),
@@ -608,10 +736,9 @@ export class AudioContextShim {
     this._track(this.destination);
     this._listener = null;
     this.onstatechange = null;
+    this._onParam = typeof d.onParam === 'function' ? d.onParam : null;
     this._hooks = {
-      onParam: (event) => {
-        if (this._onParam) { try { this._onParam(event); } catch { /* fail-safe */ } }
-      },
+      onParam: (event) => this._paramHook(event),
       onConnect: (src, dest) => this._noteConnect(src, dest),
       onDisconnect: (src, dest) => this._noteDisconnect(src, dest),
       onOscillatorStart: (node, when) => {
@@ -747,10 +874,7 @@ export class AudioContextShim {
     if (this._state === 'closed') return Promise.resolve();
     this._setState('closed');
     this._closed = true;
-    for (const node of this._nodes) {
-      try { node._connections.clear(); } catch { /* ignore */ }
-      try { node._inputs.length = 0; } catch { /* ignore */ }
-    }
+    teardownConnections(this);
     return Promise.resolve();
   }
 
@@ -793,9 +917,17 @@ export class AudioContextShim {
 
   createDelay(maxDelayTime) {
     this._assertOpen('createDelay');
+    if (maxDelayTime !== undefined) {
+      const cap = coerceFinite(maxDelayTime);
+      if (cap === null || cap <= 0) {
+        throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+          'createDelay maxDelayTime must be positive and finite',
+          { maxDelayTime });
+      }
+    }
     const node = new GainNodeShim(this, this._hooks);
     node._kind = 'delay';
-    const cap = coerceFinite(maxDelayTime);
+    const cap = maxDelayTime === undefined ? 1 : coerceFinite(maxDelayTime);
     node.delayTime = new AudioParamShim(node, 'delayTime', 0, {
       minValue: 0,
       maxValue: cap !== null && cap > 0 ? cap : 1,
@@ -806,17 +938,35 @@ export class AudioContextShim {
 
   createChannelMerger(numberOfInputs) {
     this._assertOpen('createChannelMerger');
-    const n = Number(numberOfInputs);
     const node = new AudioNodeShim(this, 'channel-merger', this._hooks);
-    node._numberOfInputs = Number.isInteger(n) && n > 0 ? n : 1;
+    if (numberOfInputs === undefined) {
+      node._numberOfInputs = 1;
+    } else {
+      const n = Number(numberOfInputs);
+      if (!Number.isInteger(n) || n < 1 || n > 32) {
+        throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+          'createChannelMerger numberOfInputs must be an integer in 1..32',
+          { numberOfInputs });
+      }
+      node._numberOfInputs = n;
+    }
     return this._track(node);
   }
 
   createChannelSplitter(numberOfOutputs) {
     this._assertOpen('createChannelSplitter');
-    const n = Number(numberOfOutputs);
     const node = new AudioNodeShim(this, 'channel-splitter', this._hooks);
-    node._numberOfOutputs = Number.isInteger(n) && n > 0 ? n : 1;
+    if (numberOfOutputs === undefined) {
+      node._numberOfOutputs = 1;
+    } else {
+      const n = Number(numberOfOutputs);
+      if (!Number.isInteger(n) || n < 1 || n > 32) {
+        throw createAirAudioError(RangeError, CODES.INVALID_ARGUMENT,
+          'createChannelSplitter numberOfOutputs must be an integer in 1..32',
+          { numberOfOutputs });
+      }
+      node._numberOfOutputs = n;
+    }
     return this._track(node);
   }
 
@@ -858,7 +1008,7 @@ export class AudioContextShim {
     }
     const channelData = Array.from({ length: channels }, () => new Float32Array(len));
     const buffer = new AudioBufferShim({ numberOfChannels: channels, sampleRate: rate, channelData });
-    this._buffers.push(buffer);
+    if (!this._buffers.includes(buffer)) this._buffers.push(buffer);
     return buffer;
   }
 
@@ -872,15 +1022,23 @@ export class AudioContextShim {
       }
       throw err;
     }
-    const decoder = this._deps.decodeAudioData
-      || (this._deps.env && typeof this._deps.env.decodeAudioData === 'function'
-        ? this._deps.env.decodeAudioData : null)
-      || (this._deps.env && this._deps.env.audioDecode === 'function'
-        ? this._deps.env.audioDecode : null);
+    const env = this._deps.env && isObjectLike(this._deps.env) ? this._deps.env : null;
+    let decoder = null;
+    let decoderOwner = null;
+    if (typeof this._deps.decodeAudioData === 'function') {
+      decoder = this._deps.decodeAudioData;
+      decoderOwner = this._deps;
+    } else if (env && typeof env.decodeAudioData === 'function') {
+      decoder = env.decodeAudioData;
+      decoderOwner = env;
+    } else if (env && typeof env.audioDecode === 'function') {
+      decoder = env.audioDecode;
+      decoderOwner = env;
+    }
     let buffer;
     if (typeof decoder === 'function') {
       try {
-        buffer = await decoder(data, this);
+        buffer = await decoder.call(decoderOwner, data, this);
       } catch (cause) {
         const err = createAirAudioError(Error, CODES.DECODE_FAILED,
           'injected decodeAudioData failed: ' + (cause && cause.message ? cause.message : String(cause)), {}, cause);
@@ -925,7 +1083,7 @@ export class AudioContextShim {
     if (typeof decoder === 'function') {
       this._decodes.push({ byteLength: Number(data.byteLength) || 0, duration: buffer.duration, via: 'injected' });
     }
-    this._buffers.push(buffer);
+    if (!this._buffers.includes(buffer)) this._buffers.push(buffer);
     if (typeof successCallback === 'function') {
       try { successCallback(buffer); } catch { /* isolated */ }
     }
@@ -953,11 +1111,11 @@ export class AudioContextShim {
     return this._decodes.map((d) => ({ ...d }));
   }
 
-  // Internal teardown helper used by shim.dispose().
+  // Internal teardown helper used by shim.dispose(). Bypasses the public
+  // disconnect() closed-context guard so close/dispose always notify sinks
+  // and clean peer graph state even after close() already ran.
   _dispose() {
-    for (const node of this._nodes) {
-      try { node.disconnect(); } catch { /* ignore */ }
-    }
+    teardownConnections(this);
     this._nodes.clear();
     this._buffers.length = 0;
   }
