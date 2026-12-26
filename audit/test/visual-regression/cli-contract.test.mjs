@@ -69,7 +69,8 @@ test('M494 K2b resolveOutDir：显式相对 --out 以 cwd 为基；默认落 aud
   const cwd = path.resolve(os.tmpdir(), 'audit-vr-cwd');
   assert.equal(resolveOutDir('rel-out', cwd), path.resolve(cwd, 'rel-out'));
   const def = resolveOutDir(null, cwd);
-  assert.ok(def.replace(/\\/g, '/').endsWith('audit/out/visual-regression'), `默认 out 应在 audit/out/visual-regression，实得 ${def}`);
+  const expectedDefault = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(?=[A-Za-z]:)/, '')), '..', '..', 'out', 'visual-regression');
+  assert.equal(def, expectedDefault, `默认 out 应为仓库根/out/visual-regression，实得 ${def}`);
   assert.equal(isAuditReportsPath(def), false);
 });
 
