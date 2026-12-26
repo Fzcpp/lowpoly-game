@@ -226,15 +226,17 @@ test("真实完整 ../audit：renderingComparison 分组/计数/图片/指标自
     assert.ok(existsSync(path.join(realAuditRoot, ...rel.split("/"))), "真实源应存在：" + rel);
   }
 
+  const switchLabRoot = findSwitchLabRoot();
+  const switchLabArgs = switchLabRoot ? ["--switch-lab-root", switchLabRoot] : [];
   const layout = makeLayout();
   try {
-    const first = runRefreshCli(layout.project, realAuditRoot);
+    const first = runRefreshCli(layout.project, realAuditRoot, switchLabArgs);
     assert.equal(first.status, 0, first.stderr);
     const reportPath = path.join(layout.project, "data", "report.json");
     const bytes1 = readFileSync(reportPath);
     const snap1 = snapshotDataDir(layout.project);
 
-    const second = runRefreshCli(layout.project, realAuditRoot);
+    const second = runRefreshCli(layout.project, realAuditRoot, switchLabArgs);
     assert.equal(second.status, 0, second.stderr);
     const bytes2 = readFileSync(reportPath);
     const snap2 = snapshotDataDir(layout.project);
@@ -247,7 +249,6 @@ test("真实完整 ../audit：renderingComparison 分组/计数/图片/指标自
     const rc = report.renderingComparison;
     const counted = assertRenderingComparisonShape(rc, layout.project);
 
-    const switchLabRoot = findSwitchLabRoot();
     const expectedKeys = ["text-pixel-gate", "pixel-gates", "pixel-gates-updated", "batch-prototype-initial", "batch-prototype-updated"];
     const expectedCounts = {
       "text-pixel-gate": [10, 10, 0, 0],
