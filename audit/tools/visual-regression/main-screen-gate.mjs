@@ -827,13 +827,14 @@ function sleepMs(ms) {
 
 // ---------------------------------------------------------------------------
 // 掩码与 diff 图（pngjs，纯 Node 侧）
-export function buildUiPixelMaskRects(badgeRect, width, height) {
+export function buildUiPixelMaskRects(badgeRect, width, height, padPx = 24) {
+  const pad = Number.isFinite(padPx) && padPx >= 0 ? padPx : 0;
   if (badgeRect && Number.isFinite(badgeRect.x) && Number.isFinite(badgeRect.y)
     && Number(badgeRect.w) > 0 && Number(badgeRect.h) > 0) {
-    const x0 = Math.max(0, badgeRect.x);
-    const y0 = Math.max(0, badgeRect.y);
-    const x1 = Math.min(width, badgeRect.x + badgeRect.w);
-    const y1 = Math.min(height, badgeRect.y + badgeRect.h);
+    const x0 = Math.max(0, badgeRect.x - pad);
+    const y0 = Math.max(0, badgeRect.y - pad);
+    const x1 = Math.min(width, badgeRect.x + badgeRect.w + pad);
+    const y1 = Math.min(height, badgeRect.y + badgeRect.h + pad);
     if (x1 > x0 && y1 > y0) return [{ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }];
   }
   return [];
