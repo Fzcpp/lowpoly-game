@@ -1,0 +1,525 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  layoutText,
+  applyTextTransform,
+  isCjkCodePoint,
+  isProhibitLineStart,
+  isProhibitLineEnd,
+} from '../../src/air-font/text-layout.mjs';
+import {
+  WHITE_SPACE,
+  TEXT_ALIGN,
+  TEXT_TRANSFORM,
+} from '../../src/air-contracts/style-contract.mjs';
+
+// 假 FontMetricsProvider：拉丁 10px、CJK 16px、空格 4px、标点 8px；ascent=12, descent=4, lineGap=0
+function makeFakeProvider(overrides = {}) {
+  const calls = [];
+  return {
+    calls,
+    getAdvance(face, cp) {
+      calls.push(['adv', face, cp]);
+      if (overrides.advanceTable && overrides.advanceTable[cp] !== undefined) return overrides.advanceTable[cp];
+      if (cp === 32) return 4;
+      if (cp > 0x2e80) return 16;
+      return 10;
+    },
+    getKern(face, a, b) {
+      calls.push(['kern', face, a, b]);
+      if (overrides.kern) return overrides.kern(a, b);
+      return 0;
+    },
+    getMetrics(face) {
+      calls.push(['metrics', face]);
+      return overrides.metrics || { ascent: 12, descent: 4, lineGap: 0 };
+    },
+  };
+}
+
+function approx(actual, expected, eps = 1e-6, msg = '') {
+  assert.ok(Math.abs(actual - expected) <= eps, `${msg} expected ${expected}, got ${actual}`);
+}
+
+test('layoutText returns required top-level and line/glyph contract fields', () => {
+  const r = layoutText({
+    text: 'ab',
+    font: { family: 'F', sizePx: 16, weight: 400, style: 'normal' },
+    lineHeightPx: 20,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(r.text, 'ab');
+  assert.equal(r.originalText, 'ab');
+  assert.deepEqual(r.rect, { width: 20, height: 20 });
+  assert.equal(r.glyphCount, 2);
+  assert.equal(r.lines.length, 1);
+  const line = r.lines[0];
+  assert.equal(line.text, 'ab');
+  assert.equal(line.width, 20);
+  assert.equal(line.height, 20);
+  assert.equal(line.baselineY, 14); // (20 - (12+4))/2 + 12 = 2 + 12 = 14
+  assert.deepEqual(line.glyphs.map((g) => ({ codePoint: g.codePoint, advancePx: g.advancePx, x: g.x, lineIndex: g.lineIndex })), [
+    { codePoint: 97, advancePx: 10, x: 0, lineIndex: 0 },
+    { codePoint: 98, advancePx: 10, x: 10, lineIndex: 0 },
+  ]);
+});
+
+test('baselineY follows strict half-leading formula across multiple lines', () => {
+  const r = layoutText({
+    text: 'a b c',
+    maxWidth: 10,
+    font: { sizePx: 16 },
+    lineHeightPx: 26,
+    metricsProvider: makeFakeProvider({ metrics: { ascent: 12, descent: 4, lineGap: 0 } }),
+  });
+  assert.equal(r.lines.length, 3);
+  // half-leading = (26 - (12 + 4)) / 2 = 5 → baseline = lineTop + 5 + 12
+  assert.equal(r.lines[0].baselineY, 17);
+  assert.equal(r.lines[1].baselineY, 43);
+  assert.equal(r.lines[2].baselineY, 69);
+  assert.deepEqual(r.rect, { width: 10, height: 78 });
+});
+
+test('negative descender magnitude from provider is normalized to positive descent in formula', () => {
+  const r = layoutText({
+    text: 'a',
+    font: { sizePx: 16 },
+    lineHeightPx: 24,
+    metricsProvider: makeFakeProvider({ metrics: { ascent: 12.8, descent: -3.2 } }),
+  });
+  // (24 - 16)/2 + 12.8 = 4 + 12.8 = 16.8
+  approx(r.lines[0].baselineY, 16.8, 1e-9);
+});
+
+test('lineHeightPx defaults to natural font height when omitted or normal', () => {
+  const provider = makeFakeProvider({ metrics: { ascent: 12, descent: 4, lineGap: 2, lineHeightPx: 18 } });
+  const r = layoutText({ text: 'a', font: { sizePx: 16 }, metricsProvider: provider });
+  assert.equal(r.lines[0].height, 18);
+  // (18 - 16)/2 + 12 = 13
+  approx(r.lines[0].baselineY, 13, 1e-9);
+});
+
+test('line breaks at spaces without leaving leading space on the next line', () => {
+  const r = layoutText({
+    text: 'hello world',
+    font: { sizePx: 16 },
+    maxWidth: 55,
+    lineHeightPx: 20,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.deepEqual(r.lines.map((l) => l.text), ['hello', 'world']);
+  assert.deepEqual(r.lines.map((l) => l.width), [50, 50]);
+  assert.equal(r.glyphCount, 10);
+});
+
+test('nowrap keeps soft break candidates on a single line and collapses newline like CSS normal', () => {
+  const r = layoutText({
+    text: 'hello world\nnext',
+    font: { sizePx: 16 },
+    maxWidth: 40,
+    lineHeightPx: 18,
+    whiteSpace: 'nowrap',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.deepEqual(r.lines.map((l) => l.text), ['hello world next']);
+  assert.equal(r.lines[0].width, 148);
+  // CSS pre-wrap 保留空格但按 maxWidth 折行（hard break \n 也可经 pre-wrap 测试）
+  const nowrapHard = layoutText({
+    text: 'hello\u2028world',
+    font: { sizePx: 16 },
+    maxWidth: 40,
+    whiteSpace: 'nowrap',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(nowrapHard.lines.length, 2);
+});
+
+test('normal collapses consecutive whitespace and newlines while pre preserves them', () => {
+  const normal = layoutText({
+    text: '  a   \t\n b  ',
+    font: { sizePx: 16 },
+    whiteSpace: 'normal',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(normal.lines.length, 1);
+  assert.equal(normal.lines[0].text, 'a b');
+
+  const pre = layoutText({
+    text: '  a   \n b',
+    font: { sizePx: 16 },
+    whiteSpace: 'pre',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.deepEqual(pre.lines.map((l) => l.text), ['  a   ', ' b']);
+  assert.equal(pre.lines[0].width, 5 * 4 + 10); // 2 spaces + 'a' + 3 spaces = 5 spaces * 4 + 10 = 30
+});
+
+test('pre line breaks on newline even when maxWidth is small and does not wrap on width', () => {
+  const r = layoutText({
+    text: 'abcdef\nx',
+    font: { sizePx: 16 },
+    whiteSpace: 'pre',
+    maxWidth: 15,
+    lineHeightPx: 20,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.deepEqual(r.lines.map((l) => l.text), ['abcdef', 'x']);
+  assert.deepEqual(r.rect, { width: 60, height: 40 });
+});
+
+test('pre-wrap preserves spaces but wraps long lines at break opportunities', () => {
+  const r = layoutText({
+    text: 'aa bb cc',
+    font: { sizePx: 16 },
+    whiteSpace: 'pre-wrap',
+    maxWidth: 35,
+    lineHeightPx: 20,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(r.lines.length >= 2, true);
+  assert.equal(r.lines.map((l) => l.text).join('').replace(/\s+/g, ''), 'aabbcc');
+});
+
+test('pre-line preserves newline breaks, folds spaces, and still wraps when lines exceed maxWidth (CSS semantics)', () => {
+  const r = layoutText({
+    text: 'a   b\nc   d',
+    font: { sizePx: 16 },
+    whiteSpace: 'pre-line',
+    maxWidth: 20,
+    lineHeightPx: 20,
+    metricsProvider: makeFakeProvider(),
+  });
+  // maxWidth=20 容不下 'a b'(24)，折成 a / b / c / d
+  assert.deepEqual(r.lines.map((l) => l.text), ['a', 'b', 'c', 'd']);
+  const r2 = layoutText({
+    text: 'a   b\nc   d',
+    font: { sizePx: 16 },
+    whiteSpace: 'pre-line',
+    maxWidth: 60,
+    lineHeightPx: 20,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.deepEqual(r2.lines.map((l) => l.text), ['a b', 'c d']);
+  assert.deepEqual(r2.lines.map((l) => l.width), [24, 24]);
+});
+
+test('whiteSpace accepts numeric WHITE_SPACE enum values from air-contracts', () => {
+  const r = layoutText({
+    text: 'aaaa bbbb',
+    font: { sizePx: 16 },
+    whiteSpace: WHITE_SPACE.NOWRAP,
+    textAlign: TEXT_ALIGN.LEFT,
+    textTransform: TEXT_TRANSFORM.NONE,
+    maxWidth: 20,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(r.lines.length, 1);
+  assert.equal(r.lines[0].text, 'aaaa bbbb');
+});
+
+test('CJK characters can break between any two ideographs within maxWidth', () => {
+  const r = layoutText({
+    text: '一二三四五六',
+    font: { sizePx: 16 },
+    maxWidth: 50,
+    lineHeightPx: 20,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.deepEqual(r.lines.map((l) => l.text), ['一二三', '四五六']);
+  assert.deepEqual(r.lines.map((l) => l.width), [48, 48]);
+});
+
+test('kinsoku forbids prohibited line-start punctuation (，。、；：！？）】』」》)', () => {
+  const banned = ['，', '。', '、', '；', '：', '！', '？', '）', '】', '』', '」', '》'];
+  for (const p of banned) {
+    assert.equal(isProhibitLineStart(p.codePointAt(0)), true, `${p} must be line-start prohibited`);
+    const r = layoutText({
+      text: `你好${p}世界`,
+      font: { sizePx: 16 },
+      maxWidth: 32,
+      lineHeightPx: 20,
+      metricsProvider: makeFakeProvider(),
+    });
+    for (const l of r.lines) {
+      assert.notEqual(l.text[0], p, `line must not start with ${p} for text 你好${p}世界: ${JSON.stringify(r.lines.map((x) => x.text))}`);
+    }
+    // 中文逗号紧跟在“好”后面，不能出现第一行只有“你好”而第二行以“，”开头的情况
+    assert.notEqual(r.lines[0].text, '你好', `line1 should pull prohibited punctuation with it: ${JSON.stringify(r.lines.map((x) => x.text))}`);
+  }
+});
+
+test('kinsoku forbids prohibited line-end opening brackets (（【「『《)', () => {
+  const banned = ['（', '【', '「', '『', '《'];
+  for (const b of banned) {
+    assert.equal(isProhibitLineEnd(b.codePointAt(0)), true, `${b} must be line-end prohibited`);
+    const r = layoutText({
+      text: `字${b}字尾`,
+      font: { sizePx: 16 },
+      maxWidth: 32,
+      lineHeightPx: 20,
+      metricsProvider: makeFakeProvider(),
+    });
+    assert.notEqual(r.lines[0].text, `字${b}`, `line must not end with ${b}: ${JSON.stringify(r.lines.map((x) => x.text))}`);
+  }
+});
+
+test('mixed CJK and Latin text can break at CJK boundaries and spaces', () => {
+  const r = layoutText({
+    text: '你好abc世界',
+    font: { sizePx: 16 },
+    maxWidth: 45,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.ok(r.lines.length >= 2);
+  const joined = r.lines.map((l) => l.text).join('');
+  assert.equal(joined.replace(/\s+/g, ''), '你好abc世界');
+});
+
+test('long unbreakable Latin word overflows width as a whole instead of splitting mid-word in normal mode', () => {
+  const r = layoutText({
+    text: 'hello',
+    font: { sizePx: 16 },
+    maxWidth: 25,
+    whiteSpace: 'normal',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(r.lines.length, 1);
+  assert.equal(r.lines[0].text, 'hello');
+  assert.equal(r.lines[0].width, 50);
+});
+
+test('letterSpacing adds to per-character step advance and line width', () => {
+  const r = layoutText({
+    text: 'abc',
+    font: { sizePx: 16 },
+    letterSpacing: 2.5,
+    metricsProvider: makeFakeProvider(),
+  });
+  // 每个字符步进 = advance + letterSpacing（仓内 L1 约定）
+  assert.deepEqual(r.lines[0].glyphs.map((g) => g.advancePx), [12.5, 12.5, 12.5]);
+  assert.deepEqual(r.lines[0].glyphs.map((g) => g.x), [0, 12.5, 25]);
+  assert.equal(r.lines[0].width, 37.5);
+  assert.equal(r.rect.width, 37.5);
+});
+
+test('negative letterSpacing reduces per-character step', () => {
+  const r = layoutText({
+    text: 'abcd',
+    font: { sizePx: 16 },
+    letterSpacing: -2,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(r.lines[0].width, 32); // 4*(10-2) = 32
+  assert.deepEqual(r.lines[0].glyphs.map((g) => g.x), [0, 8, 16, 24]);
+});
+
+test('getKern is applied between adjacent characters in the same line and resets across line breaks', () => {
+  const provider = makeFakeProvider({
+    kern: (a, b) => (a === 65 && b === 86 ? -2 : 0),
+  });
+  const r = layoutText({
+    text: 'AV AV',
+    font: { sizePx: 16 },
+    maxWidth: 22,
+    metricsProvider: provider,
+  });
+  assert.equal(r.lines.length, 2);
+  assert.equal(r.lines[0].text, 'AV');
+  assert.equal(r.lines[0].width, 18); // 10 + (10 - 2) = 18
+  // 换行后下一行首字不应有跨行 kern
+  assert.equal(r.lines[1].glyphs[0].advancePx, 10);
+});
+
+test('textAlign center and right offset line glyphs and line.x consistently', () => {
+  const c = layoutText({
+    text: 'a\nbbbb',
+    font: { sizePx: 16 },
+    textAlign: 'center',
+    whiteSpace: 'pre',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(c.lines[0].x, 15);
+  assert.equal(c.lines[0].glyphs[0].x, 15);
+  assert.equal(c.lines[1].x, 0);
+  assert.equal(c.rect.width, 40);
+
+  const rr = layoutText({
+    text: 'a\nbbbb',
+    font: { sizePx: 16 },
+    textAlign: 'right',
+    whiteSpace: 'pre',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(rr.lines[0].x, 30);
+  assert.equal(rr.lines[0].glyphs[0].x, 30);
+  assert.equal(rr.rect.width, 40);
+});
+
+test('textAlign center/right with finite maxWidth aligns within the maxWidth constraint box', () => {
+  const c = layoutText({
+    text: 'ab',
+    maxWidth: 100,
+    font: { sizePx: 16 },
+    textAlign: 'center',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(c.lines[0].glyphs[0].x, 40);
+  assert.equal(c.rect.width, 100);
+
+  const r = layoutText({
+    text: 'ab',
+    maxWidth: 100,
+    font: { sizePx: 16 },
+    textAlign: 'right',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(r.lines[0].glyphs[0].x, 80);
+  assert.equal(r.rect.width, 100);
+});
+
+test('textAlign center/right with explicit options.width aligns relative to container width', () => {
+  const r = layoutText({
+    text: 'ab\ncd',
+    width: 100,
+    font: { sizePx: 16 },
+    whiteSpace: 'pre',
+    textAlign: 'center',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(r.rect.width, 100);
+  assert.equal(r.lines[0].glyphs[0].x, 40);
+
+  const r2 = layoutText({
+    text: 'ab',
+    width: 100,
+    font: { sizePx: 16 },
+    textAlign: 'right',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(r2.lines[0].glyphs[0].x, 80);
+});
+
+test('textAlign numeric enum values from TEXT_ALIGN are honoured', () => {
+  const r = layoutText({
+    text: 'a',
+    width: 40,
+    font: { sizePx: 16 },
+    textAlign: TEXT_ALIGN.RIGHT,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(r.lines[0].glyphs[0].x, 30);
+});
+
+test('textTransform uppercase/lowercase/capitalize render visualText and line.text but preserve result.text', () => {
+  const orig = 'hello World abc';
+  const up = layoutText({
+    text: orig,
+    font: { sizePx: 16 },
+    textTransform: 'uppercase',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(up.text, orig);
+  assert.equal(up.originalText, orig);
+  assert.equal(up.visualText, 'HELLO WORLD ABC');
+  assert.equal(up.lines[0].text, 'HELLO WORLD ABC');
+  assert.equal(up.lines[0].glyphs[0].codePoint, 'H'.codePointAt(0));
+
+  const lo = layoutText({
+    text: 'HeLLo',
+    font: { sizePx: 16 },
+    textTransform: 'lowercase',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(lo.text, 'HeLLo');
+  assert.equal(lo.lines[0].text, 'hello');
+
+  const cap = applyTextTransform('hello world-foo', 'capitalize');
+  assert.equal(cap, 'Hello World-Foo');
+  assert.equal(applyTextTransform('abc', TEXT_TRANSFORM.NONE), 'abc');
+});
+
+test('astral plane code points (emoji / CJK Ext-B) are handled as whole code points not split surrogates', () => {
+  const r = layoutText({
+    text: '😀😃',
+    font: { sizePx: 16 },
+    maxWidth: 12,
+    lineHeightPx: 20,
+    metricsProvider: {
+      getAdvance: (face, cp) => (cp > 0xffff ? 20 : 10),
+      getMetrics: () => ({ ascent: 12, descent: 4 }),
+    },
+  });
+  assert.equal(r.lines.length, 2);
+  assert.equal(r.lines[0].glyphs.length, 1);
+  assert.equal(r.lines[0].glyphs[0].codePoint, 0x1f600);
+  assert.equal(r.lines[1].glyphs[0].codePoint, 0x1f603);
+  assert.equal(r.glyphCount, 2);
+});
+
+test('combining marks are never separated onto a new line away from their base character', () => {
+  const r = layoutText({
+    text: 'a\u0301中',
+    font: { sizePx: 16 },
+    maxWidth: 20,
+    metricsProvider: {
+      getAdvance: (face, cp) => (cp === 0x0301 ? 0 : (cp > 0x2e80 ? 16 : 10)),
+      getMetrics: () => ({ ascent: 12, descent: 4 }),
+    },
+  });
+  assert.equal(r.lines[0].text, 'a\u0301');
+  assert.equal(r.lines[1].text, '中');
+});
+
+test('empty and whitespace-only text produce valid non-crashing line structures', () => {
+  const empty = layoutText({ text: '', font: { sizePx: 16 }, lineHeightPx: 24, metricsProvider: makeFakeProvider() });
+  assert.equal(empty.lines.length, 1);
+  assert.equal(empty.lines[0].text, '');
+  assert.equal(empty.lines[0].glyphs.length, 0);
+  assert.equal(empty.glyphCount, 0);
+  assert.equal(empty.lines[0].baselineY, 12 + (24 - 16) / 2);
+  assert.equal(empty.rect.height, 24);
+
+  const spaces = layoutText({ text: '   ', font: { sizePx: 16 }, whiteSpace: 'normal', metricsProvider: makeFakeProvider() });
+  assert.equal(spaces.lines.length, 1);
+  assert.equal(spaces.lines[0].text, '');
+});
+
+test('trailing newline in pre produces trailing empty line', () => {
+  const r = layoutText({ text: 'a\n', font: { sizePx: 16 }, whiteSpace: 'pre', metricsProvider: makeFakeProvider() });
+  assert.equal(r.lines.length, 2);
+  assert.equal(r.lines[0].text, 'a');
+  assert.equal(r.lines[1].text, '');
+});
+
+test('metricsProvider getAdvance(face, cp) receives font descriptor face with family/sizePx/weight/style', () => {
+  const seenFaces = [];
+  const provider = {
+    getAdvance(face, cp) {
+      seenFaces.push(face);
+      return face.sizePx * 0.5 + (cp === 32 ? 0 : 1);
+    },
+    getMetrics(face) {
+      return { ascent: face.sizePx * 0.8, descent: face.sizePx * 0.2 };
+    },
+  };
+  layoutText({
+    text: 'ab',
+    font: { family: 'MyFont', sizePx: 20, weight: 700, style: 'italic' },
+    metricsProvider: provider,
+  });
+  assert.equal(seenFaces[0].family, 'MyFont');
+  assert.equal(seenFaces[0].sizePx, 20);
+  assert.equal(seenFaces[0].weight, 700);
+  assert.equal(seenFaces[0].style, 'italic');
+});
+
+test('layoutText throws TypeError if metricsProvider is missing (never falls back to canvas measureText)', () => {
+  assert.throws(() => layoutText({ text: 'abc', font: { sizePx: 16 } }), /metricsProvider/);
+});
+
+test('isCjkCodePoint covers CJK ideographs and kana and excludes ASCII', () => {
+  assert.equal(isCjkCodePoint('中'.codePointAt(0)), true);
+  assert.equal(isCjkCodePoint('あ'.codePointAt(0)), true);
+  assert.equal(isCjkCodePoint('한'.codePointAt(0)), true);
+  assert.equal(isCjkCodePoint('A'.codePointAt(0)), false);
+});

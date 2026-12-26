@@ -167,14 +167,17 @@ export function createGlyphAtlas(options = {}) {
       if (prevIdx >= 0) placements.splice(prevIdx, 1);
     }
     clock += 1;
+    const inferredCp = entry.codePoint !== undefined
+      ? entry.codePoint
+      : (typeof key === 'number' && Number.isInteger(key) ? key : (typeof key === 'string' && Array.from(key).length === 1 ? key.codePointAt(0) : undefined));
     const record = {
       key,
       ...loc,
       bearingX: Number(entry.bearingX) || 0,
       baselineY: Number(entry.baselineY) || 0,
       advancePx: entry.advancePx !== undefined ? Number(entry.advancePx) : width,
-      codePoint: entry.codePoint !== undefined ? entry.codePoint : (typeof key === 'number' ? key : undefined),
-      char: entry.char !== undefined ? entry.char : (entry.codePoint !== undefined ? String.fromCodePoint(entry.codePoint) : undefined),
+      codePoint: inferredCp,
+      char: entry.char !== undefined ? entry.char : (inferredCp !== undefined ? String.fromCodePoint(inferredCp) : undefined),
       lastUsed: clock,
       preset: Boolean(isPreset),
     };
@@ -191,7 +194,7 @@ export function createGlyphAtlas(options = {}) {
     placements.push(placement);
     page.glyphCount += 1;
 
-    // 若调用方给了 R8 alpha 字节数组，拷入页缓冲；其它源（canvas/ImageData）保留在 source 由上传层处理。
+    // 若调用方给了 R8 alpha 字节数组，拷入页缓冲；其它宿主位图源保留在 source 由上传层处理。
     if (!isPreset && entry.data != null) {
       let src = entry.data;
       if (src instanceof ArrayBuffer) src = new Uint8Array(src);
@@ -207,7 +210,7 @@ export function createGlyphAtlas(options = {}) {
     if (w <= 0 || h <= 0) return;
     const bpp = bytesPerPixel(page.format);
     const expected = w * h * bpp;
-    if (src.length < expected) return; // 非裸像素源（例如宿主 canvas 位图）由上传层直接处理
+    if (src.length < expected) return; // 非裸像素源由上传层直接处理
     for (let row = 0; row < h; row += 1) {
       const dstStart = ((y + row) * page.width + x) * bpp;
       const srcStart = row * w * bpp;
@@ -240,42 +243,34 @@ export function createGlyphAtlas(options = {}) {
   function tryPlaceOnPage(page, width, height) {
     const pad = padding;
     const s = page.shelf;
-    // 尝试当前行
-    if (s.cursorX + width <= page.width - pad) {
+    if (s.cursorX + width <= page.width - pad && s.cursorY + height <= page.height - pad) {
       const x = s.cursorX;
       const y = s.cursorY;
       const prevCursorX = s.cursorX;
       const prevShelfHeight = s.shelfHeight;
       s.cursorX += width + pad;
       s.shelfHeight = Math.max(s.shelfHeight, height);
-      return { x, y, rollback: () => { s.cursorX = prevCursorX; s.shelfHeight = prevShelfHeight; } };
+      return { x, y };
     }
-    // 尝试新行
     const nextY = s.cursorY + s.shelfHeight + pad;
     if (pad + width <= page.width - pad && nextY + height <= page.height - pad) {
-      const prev = { cursorX: s.cursorX, cursorY: s.cursorY, shelfHeight: s.shelfHeight };
       s.cursorX = pad + width + pad;
       s.cursorY = nextY;
       s.shelfHeight = height;
-      return {
-        x: pad,
-        y: nextY,
-        rollback: () => { s.cursorX = prev.cursorX; s.cursorY = prev.cursorY; s.shelfHeight = prev.shelfHeight; },
-      };
+      return { x: pad, y: nextY };
     }
     return null;
   }
 
   function ensureSpaceFor(width, height) {
-    // 从最后一个非 preset 页开始找位置；若该页放不下且还有未用的新页名额则新开页
+    // preset 页坐标由外部离线烘焙固定，动态字形只放在非 preset 页上（避免覆盖预烘焙字形）。
     for (let i = pages.length - 1; i >= 0; i -= 1) {
       const p = pages[i];
-      if (p.preset) break;
+      if (p.preset) continue;
       const spot = tryPlaceOnPage(p, width, height);
       if (spot) return { page: p, spot };
     }
 
-    // 需要新开页
     if (pages.length < maxPages) {
       if (padding + width > maxWidth - padding || padding + height > maxHeight - padding) return null;
       const page = makePage({});
@@ -456,10 +451,21 @@ export function createGlyphAtlas(options = {}) {
     const out = [];
     for (const g of entries) {
       if (!g || typeof g !== 'object' || g.key === undefined) continue;
-      const x = toNonNegInt(g.x !== undefined ? g.x : g.sx, 0);
-      const y = toNonNegInt(g.y !== undefined ? g.y : g.sy, 0);
-      const gw = toNonNegInt(g.width !== undefined ? g.width : (g.w !== undefined ? g.w : g.bitmapWidth), 0);
-      const gh = toNonNegInt(g.height !== undefined ? g.height : (g.h !== undefined ? g.h : g.bitmapHeight), 0);
+      let x;
+      let y;
+      let gw;
+      let gh;
+      if (g.x === undefined && g.u0 !== undefined) {
+        x = Math.round(Number(g.u0) * page.width);
+        y = Math.round(Number(g.v0) * page.height);
+        gw = Math.round((Number(g.u1) - Number(g.u0)) * page.width);
+        gh = Math.round((Number(g.v1) - Number(g.v0)) * page.height);
+      } else {
+        x = toNonNegInt(g.x !== undefined ? g.x : g.sx, 0);
+        y = toNonNegInt(g.y !== undefined ? g.y : g.sy, 0);
+        gw = toNonNegInt(g.width !== undefined ? g.width : (g.w !== undefined ? g.w : g.bitmapWidth), 0);
+        gh = toNonNegInt(g.height !== undefined ? g.height : (g.h !== undefined ? g.h : g.bitmapHeight), 0);
+      }
       const rec = recordGlyph({ ...g, width: gw, height: gh }, page, x, y, true);
       out.push(rec);
     }
@@ -538,12 +544,8 @@ export function createGlyphAtlas(options = {}) {
         char: String.fromCodePoint(cp),
       };
       const info = addGlyph(entry);
-      if (!info && pages[0]) {
-        // 若位图是外部 canvas/ImageBitmap 源（无裸 data），挂到页上供上传层读取
-        return info;
-      }
       const stored = glyphs.get(key);
-      if (stored) stored.source = raster.source || raster.canvas || raster.bitmap || null;
+      if (stored) stored.source = raster.source || raster.bitmap || raster.image || null;
       return info;
     },
     getSource: (key) => {
@@ -692,7 +694,9 @@ function findKeyForGlyph(atlas, g, cp, font) {
     cands.push(`${fam}:${weight}:${style}:${size}:${cp}`);
   }
   if (g.key !== undefined) cands.push(g.key);
+  if (g.char !== undefined) cands.push(g.char);
   if (cp !== undefined) {
+    cands.push(String.fromCodePoint(cp));
     cands.push(cp);
     cands.push(`cp:${cp}`);
     if (typeof atlas.keyForCodePoint === 'function') cands.push(atlas.keyForCodePoint(cp));

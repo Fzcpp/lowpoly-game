@@ -191,22 +191,31 @@ export function createFontShaper(options = {}) {
         WebAssemblyModule: undefined,
       });
     } else if (typeof WAM === 'function') {
-      if (wasmBytes === undefined) {
-        throw new FontShaperError('WebAssemblyModule constructor given without wasmBytes', FONT_SHAPER_ERROR.INVALID_WASM_SOURCE);
+      if (wasmBytes === undefined || wasmBytes === null) {
+        throw new FontShaperError('WebAssemblyModule factory/constructor given without wasmBytes', FONT_SHAPER_ERROR.INVALID_WASM_SOURCE);
       }
+      const bytes = toUint8Array(wasmBytes, 'wasmBytes');
+      let produced;
       try {
-        wasmModule = new WAM(toUint8Array(wasmBytes, 'wasmBytes'));
-      } catch (err) {
-        throw new FontShaperError(`failed to compile wasm via injected WebAssemblyModule: ${err && err.message ? err.message : String(err)}`, FONT_SHAPER_ERROR.WASM_COMPILE_FAILED, { cause: err });
+        produced = new WAM(bytes);
+      } catch (ctorErr) {
+        try {
+          produced = WAM(bytes);
+        } catch (callErr) {
+          throw new FontShaperError(`failed to compile wasm via injected WebAssemblyModule: ${callErr && callErr.message ? callErr.message : String(callErr)}`, FONT_SHAPER_ERROR.WASM_COMPILE_FAILED, { cause: callErr });
+        }
       }
+      if (isThenable(produced)) {
+        throw new FontShaperError('injected WebAssemblyModule returned a Promise; use await createFontShaperAsync(...)', FONT_SHAPER_ERROR.ASYNC_INSTANTIATE_REQUIRED);
+      }
+      const directExports = resolveExportsFromResult(produced);
+      if (directExports) return new AirFontShaper(directExports);
+      wasmModule = produced;
     }
   }
 
   if (typeof options.instantiate === 'function') {
-    const input = wasmModule || (wasmBytes !== undefined ? toUint8Array(wasmBytes, 'wasmBytes') : undefined);
-    if (!input) {
-      throw new FontShaperError('instantiate function requires wasmBytes or a WebAssembly.Module', FONT_SHAPER_ERROR.INVALID_WASM_SOURCE);
-    }
+    const input = wasmModule || (wasmBytes !== undefined && wasmBytes !== null ? toUint8Array(wasmBytes, 'wasmBytes') : undefined);
     let result;
     try {
       result = options.instantiate(input, options.imports || {});
@@ -271,9 +280,6 @@ export async function createFontShaperAsync(options = {}) {
   if (isThenable(source)) source = await source;
 
   if (typeof options.instantiate === 'function') {
-    if (!source) {
-      throw new FontShaperError('instantiate function requires wasmBytes or WebAssemblyModule', FONT_SHAPER_ERROR.INVALID_WASM_SOURCE);
-    }
     try {
       const result = await options.instantiate(source, options.imports || {});
       const exportsObj = resolveExportsFromResult(result);
@@ -419,6 +425,8 @@ export class AirFontShaper {
       ascentPx: ascent,
       descentPx: descent,
       lineGapPx: lineGap,
+      ascenderPx: ascent,
+      descenderPx: descent,
       lineHeightPx,
       lineHeight: lineHeightPx,
       descenderPxSigned: descSignedPx,
@@ -465,12 +473,13 @@ export class AirFontShaper {
       throw new FontShaperError(`fontSizePx must be a positive finite number, got ${String(sizePx)}`, FONT_SHAPER_ERROR.INVALID_FONT_SIZE);
     }
 
+    const resolvedFamily = opts.family !== undefined ? opts.family : (opts.fontFamily !== undefined ? opts.fontFamily : `face-${this._faces.length + 1}`);
     const rec = {
       id: this._nextFaceId++,
       bytes,
       faceIndex,
-      family: opts.family !== undefined ? opts.family : (opts.fontFamily !== undefined ? opts.fontFamily : `face-${this._faces.length + 1}`),
-      familyKey: normalizeFontFamilyKey(opts.family !== undefined ? opts.family : opts.fontFamily),
+      family: resolvedFamily,
+      familyKey: normalizeFontFamilyKey(resolvedFamily),
       weight: normalizeWeight(opts.weight),
       style: normalizeStyle(opts.style),
       sizePx,
@@ -492,10 +501,13 @@ export class AirFontShaper {
       ascent: metrics.ascent,
       descent: metrics.descent,
       lineGap: metrics.lineGap,
+      ascenderPx: metrics.ascentPx,
+      descenderPx: metrics.descentPx,
       ascentPx: metrics.ascentPx,
       descentPx: metrics.descentPx,
       lineGapPx: metrics.lineGapPx,
       lineHeightPx: metrics.lineHeightPx,
+      lineHeight: metrics.lineHeightPx,
     };
     Object.defineProperty(handle, FACE_REC, { value: rec, enumerable: false });
     rec.handle = handle;
@@ -571,8 +583,11 @@ export class AirFontShaper {
     return { faceRec: rec, sizePx: effectiveSize };
   }
 
-  fontMetrics(faceOrSpec) {
-    const m = this.getMetrics(faceOrSpec);
+  fontMetrics(faceOrBytes, maybeOptions) {
+    const faceTarget = isByteSource(faceOrBytes)
+      ? this.openFace(faceOrBytes, maybeOptions || {})
+      : faceOrBytes;
+    const m = this.getMetrics(faceTarget);
     return {
       unitsPerEm: m.unitsPerEm,
       ascent: m.ascent,
@@ -597,9 +612,23 @@ export class AirFontShaper {
 
   getAdvance(faceOrCodePoint, maybeCodePoint) {
     this._assertAlive();
-    const hasFaceArg = arguments.length >= 2;
-    const faceTarget = hasFaceArg ? faceOrCodePoint : undefined;
-    const cpInput = hasFaceArg ? maybeCodePoint : faceOrCodePoint;
+    let faceTarget;
+    let cpInput;
+    if (arguments.length >= 2) {
+      // 支持 (face, codePoint) 与 (codePoint, font) 两种参数顺序
+      const firstIsCp = typeof faceOrCodePoint === 'number'
+        || (typeof faceOrCodePoint === 'string' && faceOrCodePoint.length > 0 && Array.from(faceOrCodePoint).length === 1);
+      const secondIsFaceLike = maybeCodePoint && typeof maybeCodePoint === 'object';
+      if (firstIsCp && secondIsFaceLike && !(maybeCodePoint[FACE_REC])) {
+        cpInput = faceOrCodePoint;
+        faceTarget = maybeCodePoint;
+      } else {
+        faceTarget = faceOrCodePoint;
+        cpInput = maybeCodePoint;
+      }
+    } else {
+      cpInput = faceOrCodePoint;
+    }
     const cp = normalizeCodePoint(cpInput);
     if (cp < 0) {
       throw new FontShaperError(`invalid codePoint ${String(cpInput)}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
@@ -696,6 +725,11 @@ export class AirFontShaper {
   }
 
   kern(faceOrLeft, aOrRight, maybeRight) {
+    if (arguments.length >= 3) return this.getKern(faceOrLeft, aOrRight, maybeRight);
+    return this.getKern(faceOrLeft, aOrRight);
+  }
+
+  getKerning(faceOrLeft, aOrRight, maybeRight) {
     if (arguments.length >= 3) return this.getKern(faceOrLeft, aOrRight, maybeRight);
     return this.getKern(faceOrLeft, aOrRight);
   }
