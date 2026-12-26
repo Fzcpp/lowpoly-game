@@ -22,7 +22,9 @@
 //     - windowOutcome aggregation via M421 formal-window-outcome.mjs (or a
 //       direct windowOutcome object/function pass-through);
 //     - then calls runM1FormalWindowRunner(runnerOptions) with dryRun=false or
-//       dryRun=true (default dry-run, zero probe/fs/clock/driver invocation).
+//       dryRun=true (default dry-run: runner/probe/driver invocation stays
+//       zero; the frozen probeBaseline credential is resolved read-only —
+//       no file writes, locks, browser or clock — when not injected).
 //
 // What this module is / is not
 // ----------------------------
@@ -179,12 +181,15 @@ function isPositiveFinite(value) {
 }
 
 // ---------------------------------------------------------------------------
-// Plan assembly (no runner call, no callback invocation, no fs access)
+// Plan assembly (no runner call, no callback invocation; the only fs work
+// is the read-only frozen-baseline resolution inside the default callbacks)
 // ---------------------------------------------------------------------------
 
 /**
  * Assemble M388 runner options for the in-process M1 formal window launch.
- * Pure planning: never calls the runner, probes, drivers, fs or clock.
+ * Pure planning: never calls the runner, probes, drivers or clock; with
+ * default callbacks it resolves the frozen probeBaseline read-only (asset
+ * path resolution + baseline JSON read) — no file writes, locks or browser.
  *
  * @param {object} [options]
  * @returns {Promise<object>} { ok, errors, warnings, runnerOptions, runnerFn, summary }
@@ -643,7 +648,7 @@ export async function buildM1FormalWindowLaunchPlan(options = {}) {
   }
 
   notes.push('in-process launcher：锁、探针、七臂驱动与 outerMeta 裁决全部由 M388/M378/M369 执行；不嵌套 wrapper.mjs，不写文件，不启动浏览器');
-  if (dryRun) notes.push('dry-run：仅组装计划；未调用任何回调/驱动/探针/fs/时钟');
+  if (dryRun) notes.push('dry-run：仅组装计划；未调用 runner/回调/驱动/探针/时钟（默认回调仅只读解析冻结 probeBaseline，无写盘/取锁/浏览器）');
 
   return {
     ok: true,

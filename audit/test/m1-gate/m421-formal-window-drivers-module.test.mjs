@@ -222,6 +222,84 @@ test('m421 drivers-module: missing arm sources and threshold/outerMeta smuggling
   assert.ok(thresholdRes.errors.some((e) => e.code === 'threshold-override-rejected'));
 });
 
+test('m421 drivers-module: per-section conflicting sources fail closed pre-lock (P2-1), M379 not called on officialGoldenRun conflict', () => {
+  const base = () => makeRunnerDeps();
+  const sectionConflicts = [
+    ['coldMount', (d) => { d.coldMount.runner = async () => cloneJson(d.coldMount.section); }],
+    ['hudL1', (d) => { d.hudL1.runner = async () => cloneJson(d.hudL1.section); }],
+    ['glDraw', (d) => { d.glDraw.runner = async () => cloneJson(d.glDraw.section); }],
+    ['scroll', (d) => { d.scroll.runner = async () => cloneJson(d.scroll.section); }],
+    ['box', (d) => { d.box.runner = async () => cloneJson(d.box.arm); }],
+    ['irVsOld', (d) => { d.irVsOld.runner = async () => cloneJson(d.irVsOld.arm); }],
+    ['mountir', (d) => { d.mountir = { results: { browserVersion: '159.0.8154.113' }, runner: async () => ({}) }; }],
+  ];
+  for (const [section, mutate] of sectionConflicts) {
+    const input = base();
+    mutate(input);
+    const res = buildM1FormalWindowDriverDeps(input);
+    assert.equal(res.ok, false, section);
+    assert.equal(res.deps, null, section);
+    assert.ok(
+      res.errors.some((e) => e.code === 'conflicting-sources' && e.path === section),
+      `${section}: ${JSON.stringify(res.errors)}`,
+    );
+    // runnerInput path must fail pre-lock too (before any M388 plan/lock).
+    const viaInput = buildM1FormalWindowRunnerInput(input);
+    assert.equal(viaInput.ok, false, section);
+    assert.equal(viaInput.runnerInput, null, section);
+  }
+
+  // vsChrome non-officialGoldenRun pairs must conflict pre-lock (M373 would
+  // otherwise reject only after the lock, inside runVsChromeArm).
+  const corpus = {
+    manifest: { schemaVersion: 'audit-m1-official-golden-corpus/1' },
+    environment: cloneJson(base().prepare.manifest),
+    entries: [{ evidence: {}, goldenImage: 'g.png', candidateImage: 'c.png' }],
+    pixelmatch: () => 0,
+  };
+  const vsPairs = [
+    ['arm+officialGolden', (d) => { d.vsChrome.arm = cloneJson(d.vsChrome.officialGolden); }],
+    ['arm+officialGoldenCorpus', (d) => { d.vsChrome.arm = {}; d.vsChrome.officialGoldenCorpus = cloneJson(corpus); }],
+    ['officialGolden+officialGoldenCorpus', (d) => { d.vsChrome.officialGoldenCorpus = cloneJson(corpus); }],
+    ['runner+officialGolden', (d) => { d.vsChrome.runner = async () => cloneJson(d.vsChrome.officialGolden); }],
+    ['runner+officialGoldenCorpus', (d) => { d.vsChrome = { runner: async () => ({}), officialGoldenCorpus: cloneJson(corpus) }; }],
+  ];
+  for (const [label, mutate] of vsPairs) {
+    const input = base();
+    mutate(input);
+    const res = buildM1FormalWindowDriverDeps(input);
+    assert.equal(res.ok, false, label);
+    assert.equal(res.deps, null, label);
+    assert.ok(
+      res.errors.some((e) => e.code === 'conflicting-sources' && e.path === 'vsChrome'),
+      `${label}: ${JSON.stringify(res.errors)}`,
+    );
+  }
+
+  // officialGoldenRun conflicting with another vsChrome source must reject
+  // WITHOUT invoking the injected M379 runner.
+  const goldenRun = {
+    corpusDir: 'C:/fake/official-golden-corpus',
+    candidates: [{ scene: 'battle', dpr: 1, path: 'C:/fake/b1.png' }],
+    pixelmatch: () => 0,
+  };
+  for (const other of ['arm', 'officialGoldenCorpus']) {
+    let metricsCalls = 0;
+    const input = base();
+    input.vsChrome = { officialGoldenRun: cloneJson(goldenRun) };
+    // cloneJson drops functions; re-inject the pixelmatch function.
+    input.vsChrome.officialGoldenRun.pixelmatch = () => 0;
+    if (other === 'arm') input.vsChrome.arm = cloneJson(base().vsChrome.officialGolden);
+    else input.vsChrome.officialGoldenCorpus = cloneJson(corpus);
+    const res = buildM1FormalWindowDriverDeps(input, {
+      runOfficialGoldenMetrics: () => { metricsCalls += 1; return { arm: {} }; },
+    });
+    assert.equal(res.ok, false, other);
+    assert.equal(metricsCalls, 0, `officialGoldenRun+${other} 不得调用 M379 runner`);
+    assert.ok(res.errors.some((e) => e.code === 'conflicting-sources'), JSON.stringify(res.errors));
+  }
+});
+
 test('m421 drivers-module: vsChrome.officialGoldenRun delegates to M379 runOfficialGoldenMetrics (includeArm=true) and propagates failures', () => {
   const base = makeRunnerDeps();
   const fakeArm = { goldenKind: 'official-golden', goldenProvenance: 'official-chrome', marker: 'delegated-arm' };

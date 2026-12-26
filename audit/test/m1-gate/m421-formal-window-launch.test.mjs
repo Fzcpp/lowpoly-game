@@ -403,7 +403,7 @@ test('m421 launcher: executed run aborts pre-lock when probe deviates (no chrome
       ...makeFakeCallbacks(),
       runProbes: async () => { probeCalls += 1; return 200; },
     },
-    outcomeFacts: makeOutcomeFacts(),
+    windowOutcome: async () => { outcomeCalled += 1; return makeOutcomeFacts(); },
     lock: runtime.lock,
   });
   assertDeepFrozen(res);

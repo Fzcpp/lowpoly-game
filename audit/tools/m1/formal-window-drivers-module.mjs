@@ -346,6 +346,13 @@ function buildSectionArm(input, key, errors) {
     errors.push({ path: key, code: 'missing-arm-source', message: `${key} 至少需要 ${keys.join(' 或 ')} 之一` });
     return null;
   }
+  if (presentKeys.length > 1) {
+    // M373 rejects >1 source only at arm-execution time (inside the lock);
+    // mirror that exclusivity here so a misconfigured config fails closed
+    // in preflight instead of burning a formal-window cycle.
+    errors.push({ path: key, code: 'conflicting-sources', message: `${key} 只能提供 ${keys.join(' 或 ')} 之一（收到 ${presentKeys.join(', ')}，互斥）` });
+    return null;
+  }
   const out = {};
   for (const k of presentKeys) {
     const field = readOwn(section, k);
@@ -369,6 +376,10 @@ function buildVsChrome(input, errors, options, summary) {
   const presentKeys = M1_FORMAL_WINDOW_VSCHROME_KEYS.filter((k) => readOwn(section, k).present && readOwn(section, k).value !== undefined);
   if (presentKeys.length === 0) {
     errors.push({ path: 'vsChrome', code: 'missing-arm-source', message: 'vsChrome 至少需要 arm / runner / officialGolden / officialGoldenCorpus / officialGoldenRun 之一' });
+    return null;
+  }
+  if (presentKeys.length > 1 && !presentKeys.includes('officialGoldenRun')) {
+    errors.push({ path: 'vsChrome', code: 'conflicting-sources', message: `vsChrome 只能提供 arm / runner / officialGolden / officialGoldenCorpus / officialGoldenRun 之一（收到 ${presentKeys.join(', ')}，互斥）` });
     return null;
   }
   const runField = readOwn(section, 'officialGoldenRun');
