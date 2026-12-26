@@ -26,6 +26,8 @@
  *                           默认降级标 unverified 且不计 pass
  *   --reports-allow         显式允许把报告写进 audit 仓的 reports/ 目录（默认拒绝）；
  *                           报告目录由 --out 决定，命中 reports（大小写不敏感）且无此开关则退出 2
+ *   --flow-only-original    只对每款原版入口跑逐款已核实点击流程断言（M499），跳过像素比对/截图，
+ *                           报告写 flowOnlyOriginal 数组，flowsPassed===flowsTotal 时 exit 0 否则 exit 1
  *   --help                  打印本用法
  *
  * 退出码：0 = 全部 case 通过；1 = 门指标未通过；2 = 参数/环境错误（缺 site-root、
@@ -68,6 +70,7 @@ import {
   evaluateCaseGate,
   buildGateSummary,
 } from './checks.mjs';
+import { FLOW_CASES, FLOW_GAME_IDS, expectInBrowser } from './flow-cases.mjs';
 
 export const TOOL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 export const AUDIT_DIR = path.resolve(TOOL_DIR, '..', '..');
@@ -86,8 +89,34 @@ export const SLOT_OWNER = 'audit-visual-regression-m494';
 
 const ORIGINAL_WAIT_MS = 3500;
 const AUDIT_SETTLE_MS = 1500;
-const CLICK_WAIT_MS = 1500;
 const NAV_TIMEOUT_MS = 30000;
+export const FLOW_VIEWPORT = Object.freeze({ width: 1280, height: 800, label: '1280x800' });
+export const RANDOM_SEED = 20261226;
+export const RANDOM_SEED_NOTE = '测试固定 Math.random 种子（20261226）以消除开局随机数差异';
+export const FLOATER_EXCLUDE_SELECTOR = '#floaters, .floater';
+export const FLOATER_EXCLUDE_NOTE = '与 3D canvas 背景一致，采样排除 #floaters/.floater 瞬时动画飘字';
+
+export function isFloaterAncestor(parent) {
+  return Boolean(parent && typeof parent.closest === 'function' && parent.closest('#floaters, .floater'));
+}
+
+export function deterministicRandomInitScript(seed = RANDOM_SEED) {
+  const initSeed = Number(seed) >>> 0;
+  return `(function () {
+  var a = ${initSeed} >>> 0;
+  Math.random = function () {
+    a = (a + 0x6D2B79F5) >>> 0;
+    var t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+})();`;
+}
+
+export async function installDeterministicRandom(context, seed = RANDOM_SEED) {
+  await context.addInitScript({ content: deterministicRandomInitScript(seed) });
+}
 
 export class GateCliError extends Error {
   constructor(message) {
@@ -112,6 +141,7 @@ export const USAGE = [
   '  --strict                阈值只收紧不放宽',
   '  --allow-degraded-snapshot 允许降级快照通过文本硬检查（默认不允许）',
   '  --reports-allow         允许写入 audit/reports/（默认拒绝，大小写不敏感）',
+  '  --flow-only-original    只对原版入口跑 9 款逐款点击流程断言（跳过像素比对），flowsPassed/flowsTotal 决定退出码',
   '  --help                  本帮助',
   '',
   '退出码：0 全过 / 1 门未通过 / 2 参数或环境错误。',
@@ -150,6 +180,7 @@ export function parseArgs(argv) {
     strict: false,
     allowDegradedSnapshot: false,
     reportsAllow: false,
+    flowOnlyOriginal: false,
     help: false,
   };
   const args = Array.isArray(argv) ? argv : [];
@@ -186,6 +217,10 @@ export function parseArgs(argv) {
       case '--strict': out.strict = true; break;
       case '--allow-degraded-snapshot': out.allowDegradedSnapshot = true; break;
       case '--reports-allow': out.reportsAllow = true; break;
+      case '--flow-only-original':
+        if (inlineVal !== undefined) throw new GateCliError(`未知参数: ${arg}（布尔开关不接受 =值）`);
+        out.flowOnlyOriginal = true;
+        break;
       case '--help':
       case '-h': out.help = true; break;
       default: throw new GateCliError(`未知参数: ${arg}`);
@@ -584,11 +619,16 @@ function normalizeRectValue(rect) {
 
 function normalizeRenderedItem(item, defaultSource) {
   if (typeof item === 'string') {
-    return { text: normalizeText(item), rect: null, source: defaultSource };
+    return { text: normalizeText(item), rect: null, source: defaultSource, occluded: false };
   }
-  if (!item || typeof item !== 'object') return { text: null, rect: null, source: defaultSource };
+  if (!item || typeof item !== 'object') return { text: null, rect: null, source: defaultSource, occluded: false };
   const source = item.source === 'webgl' || item.source === 'dom' ? item.source : defaultSource;
-  return { text: normalizeText(item.text), rect: normalizeRectValue(item.rect), source };
+  return {
+    text: normalizeText(item.text),
+    rect: normalizeRectValue(item.rect),
+    source,
+    occluded: item.occluded === true,
+  };
 }
 
 /**
@@ -663,6 +703,7 @@ export async function collectVisibleTextsInPage() {
       }
       const text = TEXT_NORM(node.nodeValue);
       if (text.length === 0) return NodeFilter.FILTER_REJECT;
+      if (parent.closest && parent.closest('#floaters, .floater')) return NodeFilter.FILTER_REJECT;
       if (!isVisible(parent)) return NodeFilter.FILTER_REJECT;
       return NodeFilter.FILTER_ACCEPT;
     },
@@ -736,6 +777,7 @@ export async function collectAuditSnapshotInPage() {
           anc = anc.parentElement;
         }
         if (TEXT_NORM(node.nodeValue).length === 0) return NodeFilter.FILTER_REJECT;
+        if (parent.closest && parent.closest('#floaters, .floater')) return NodeFilter.FILTER_REJECT;
         if (!isVisible(parent)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       },
@@ -902,6 +944,7 @@ async function collectOriginal(browser, cfg, viewport, caseDir) {
     viewport: { width: viewport.width, height: viewport.height },
     deviceScaleFactor: 1,
   });
+  await installDeterministicRandom(context);
   let page = null;
   let detach = () => {};
   let collected = { errors: [], detach: () => {} };
@@ -932,6 +975,7 @@ async function collectAudit(browser, cfg, viewport, caseDir) {
     viewport: { width: viewport.width, height: viewport.height },
     deviceScaleFactor: 1,
   });
+  await installDeterministicRandom(context);
   let page = null;
   let detach = () => {};
   try {
@@ -967,71 +1011,255 @@ async function collectAudit(browser, cfg, viewport, caseDir) {
   }
 }
 
-async function runClickSmoke(browser, cfg, viewport, cta) {
-  const result = {
-    ctaText: cta && cta.text ? cta.text : null,
-    ctaCenter: cta && cta.center ? cta.center : null,
-    clicked: false,
-    clickChanged: false,
-    domFingerprintBefore: null,
-    domFingerprintAfter: null,
-    innerTextLengthBefore: null,
-    innerTextLengthAfter: null,
-    adapterReadyAfter: null,
-    pageErrorsAfterClick: 0,
-    error: null,
+export function buildClickCandidatePoints(rect, insetRatio = 0.12) {
+  if (!rect || !(Number(rect.width) > 0) || !(Number(rect.height) > 0)) return [];
+  const left = Number(rect.x);
+  const top = Number(rect.y);
+  const width = Number(rect.width);
+  const height = Number(rect.height);
+  const points = [{ x: left + width / 2, y: top + height / 2 }];
+  const insetX = width * insetRatio;
+  const insetY = height * insetRatio;
+  for (const fx of [0, 0.5, 1]) {
+    for (const fy of [0, 0.5, 1]) {
+      const x = left + insetX + (width - 2 * insetX) * fx;
+      const y = top + insetY + (height - 2 * insetY) * fy;
+      if (!points.some((p) => Math.abs(p.x - x) < 1e-6 && Math.abs(p.y - y) < 1e-6)) {
+        points.push({ x, y });
+      }
+    }
+  }
+  return points;
+}
+
+export function filterClickablePoints(points, hitFn) {
+  const list = Array.isArray(points) ? points : [];
+  const isHit = typeof hitFn === 'function' ? hitFn : () => false;
+  for (const pt of list) {
+    if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+    if (isHit(pt) === true) return pt;
+  }
+  return null;
+}
+
+function clickablePointInPage(sel) {
+  const describe = (node) => {
+    if (!node) return 'null';
+    const tag = String(node.tagName || node.nodeName || 'unknown').toLowerCase();
+    const id = node.id ? `#${node.id}` : '';
+    const rawClass = typeof node.className === 'string'
+      ? node.className
+      : (node.classList ? Array.from(node.classList).join(' ') : '');
+    const cls = rawClass ? `.${rawClass.trim().split(/\s+/).slice(0, 3).join('.')}` : '';
+    return `${tag}${id}${cls}`.slice(0, 120);
   };
-  if (!cta || !Array.isArray(cta.center)) {
-    result.error = '原版页未找到主 CTA，跳过点击（clickChanged 按未变为报告）';
+  let el = null;
+  try {
+    el = document.querySelector(sel);
+  } catch {
+    return { found: false, blockedBy: null, reason: 'selector-invalid' };
+  }
+  if (!el) return { found: false, blockedBy: null, reason: 'element-missing' };
+  if (el.disabled) return { found: false, blockedBy: describe(el), reason: 'element-disabled' };
+  if (typeof el.closest === 'function' && el.closest('[inert]')) {
+    return { found: false, blockedBy: describe(el.closest('[inert]')), reason: 'inert-ancestor' };
+  }
+  const cs = window.getComputedStyle(el);
+  if (el.hidden || !cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0.01) {
+    return { found: false, blockedBy: null, reason: 'element-not-visible' };
+  }
+  let cur = el.parentElement;
+  let guard = 0;
+  while (cur && guard < 200) {
+    guard += 1;
+    if (cur.hidden) return { found: false, blockedBy: describe(cur), reason: 'ancestor-hidden' };
+    const acs = window.getComputedStyle(cur);
+    if (acs && (acs.display === 'none' || acs.visibility === 'hidden')) {
+      return { found: false, blockedBy: describe(cur), reason: 'ancestor-hidden' };
+    }
+    if (cur === document.body || cur === document.documentElement) break;
+    cur = cur.parentElement;
+  }
+  const r = el.getBoundingClientRect();
+  if (!(r.width > 0 && r.height > 0)) return { found: false, blockedBy: null, reason: 'empty-rect' };
+
+  const points = [{ x: r.x + r.width / 2, y: r.y + r.height / 2 }];
+  const insetX = r.width * 0.12;
+  const insetY = r.height * 0.12;
+  for (const fx of [0, 0.5, 1]) {
+    for (const fy of [0, 0.5, 1]) {
+      const x = r.x + insetX + (r.width - 2 * insetX) * fx;
+      const y = r.y + insetY + (r.height - 2 * insetY) * fy;
+      if (!points.some((p) => Math.abs(p.x - x) < 1e-6 && Math.abs(p.y - y) < 1e-6)) {
+        points.push({ x, y });
+      }
+    }
+  }
+  const isTargetHit = (hit) => Boolean(hit && (hit === el || (typeof el.contains === 'function' && el.contains(hit))));
+  let firstBlocker = null;
+  for (const pt of points) {
+    const hit = document.elementFromPoint(pt.x, pt.y);
+    if (isTargetHit(hit)) return { found: true, x: pt.x, y: pt.y, blockedBy: null };
+    if (!firstBlocker && hit) firstBlocker = describe(hit);
+  }
+  return { found: false, blockedBy: firstBlocker, reason: 'all-candidates-occluded' };
+}
+
+function elementCenterInPage(sel) {
+  const hit = clickablePointInPage(sel);
+  return hit && hit.found ? { x: hit.x, y: hit.y } : null;
+}
+
+function elementEnabledInPage(sel) {
+  try {
+    const el = document.querySelector(sel);
+    return Boolean(el) && !el.disabled && !(typeof el.closest === 'function' && el.closest('[inert]'));
+  } catch {
+    return false;
+  }
+}
+
+export async function runGameFlow(browser, cfg, flowCase, gameId) {
+  const targetUrl = cfg.url || cfg.auditUrl || cfg.originalUrl || null;
+  const result = {
+    flowPass: false,
+    stepsRun: 0,
+    stepsTotal: flowCase && Array.isArray(flowCase.steps) ? flowCase.steps.length : 0,
+    reason: null,
+    failed: [],
+    pageErrorsAfterClick: 0,
+  };
+  if (!flowCase || !Array.isArray(flowCase.steps) || !flowCase.expect) {
+    result.reason = `游戏 ${gameId} 缺少 FLOW_CASES 用例定义（fail-closed）`;
+    result.failed.push('flow-case-missing');
     return result;
   }
-  const [cx, cy] = cta.center;
-  if (cx < 0 || cy < 0 || cx > viewport.width || cy > viewport.height) {
-    result.error = `CTA 中心 (${cx}, ${cy}) 不在视口 ${viewport.label} 内，跳过点击`;
+  if (!targetUrl) {
+    result.reason = `游戏 ${gameId} flow 目标 URL 为空`;
+    result.failed.push('target-url-missing');
     return result;
   }
   const context = await browser.newContext({
-    viewport: { width: viewport.width, height: viewport.height },
+    viewport: { width: FLOW_VIEWPORT.width, height: FLOW_VIEWPORT.height },
     deviceScaleFactor: 1,
   });
+  await installDeterministicRandom(context);
   let page = null;
   let detach = () => {};
+  let collected = { errors: [], detach: () => {} };
+  let errorsBefore = 0;
   try {
     page = await context.newPage();
-    const collected = attachPageErrorCollector(page);
+    collected = attachPageErrorCollector(page);
     detach = collected.detach;
-    await page.goto(cfg.auditUrl, { waitUntil: 'load', timeout: NAV_TIMEOUT_MS });
-    try {
+    await page.goto(targetUrl, { waitUntil: 'load', timeout: NAV_TIMEOUT_MS });
+    if (cfg.waitAdapterReady !== false) {
       await page.waitForFunction(
         () => Boolean(window.__auditAdapter) && window.__auditAdapter.ready === true,
         null,
-        { timeout: cfg.bootTimeoutMs },
+        { timeout: cfg.bootTimeoutMs || 25000 },
       );
-    } catch { /* boot 未就绪仍记录点击前后指纹，adapterReadyAfter 会如实为 false */ }
-    await page.waitForTimeout(AUDIT_SETTLE_MS);
-    const beforeText = await page.evaluate(() => (document.body ? document.body.innerText || '' : ''));
-    result.domFingerprintBefore = fingerprintText(beforeText);
-    result.innerTextLengthBefore = beforeText.length;
-    const errorsBefore = collected.errors.length;
-    await page.mouse.click(cx, cy);
-    result.clicked = true;
-    await page.waitForTimeout(CLICK_WAIT_MS);
-    const afterText = await page.evaluate(() => (document.body ? document.body.innerText || '' : ''));
-    result.domFingerprintAfter = fingerprintText(afterText);
-    result.innerTextLengthAfter = afterText.length;
-    result.adapterReadyAfter = await page.evaluate(() => Boolean(window.__auditAdapter && window.__auditAdapter.ready === true));
+    } else {
+      await page.waitForTimeout(ORIGINAL_WAIT_MS);
+    }
+    await page.waitForTimeout(500);
+    errorsBefore = collected.errors.length;
+
+    for (let index = 0; index < flowCase.steps.length; index += 1) {
+      const step = flowCase.steps[index];
+      const timeout = step.optional ? 3000 : 15000;
+      if (step.waitSelector) {
+        const handle = await page.waitForSelector(step.waitSelector, { state: 'visible', timeout }).catch(() => null);
+        if (!handle && step.optional) continue;
+        if (!handle) {
+          throw new Error(`第 ${index + 1} 步前置 waitSelector ${step.waitSelector} 在 ${timeout}ms 内不可见`);
+        }
+      }
+      if (step.enabled === true) {
+        const enabledOk = await page.waitForFunction(elementEnabledInPage, step.selector, { timeout }).catch(() => null);
+        if (!enabledOk && step.optional) continue;
+        if (!enabledOk) {
+          throw new Error(`第 ${index + 1} 步 ${step.selector} 在 ${timeout}ms 内未启用（disabled）`);
+        }
+      }
+      const hit = await page.evaluate(clickablePointInPage, step.selector);
+      if (!hit || hit.found !== true || !Number.isFinite(hit.x) || !Number.isFinite(hit.y)) {
+        if (step.optional) continue;
+        const detail = hit && hit.blockedBy
+          ? `被 ${hit.blockedBy} 遮挡/拦截（${hit.reason || 'unclickable'}）`
+          : `不可点击（${(hit && hit.reason) || '元素不存在或不可见'}）`;
+        throw new Error(`第 ${index + 1} 步 ${step.selector} ${detail}，未执行鼠标点击`);
+      }
+      await page.mouse.click(hit.x, hit.y);
+      result.stepsRun += 1;
+      await page.waitForTimeout(350);
+    }
+
     result.pageErrorsAfterClick = collected.errors.length - errorsBefore;
-    result.clickChanged = result.domFingerprintBefore.fnv1a32 !== result.domFingerprintAfter.fnv1a32
-      || result.innerTextLengthBefore !== result.innerTextLengthAfter;
+    try {
+      await page.waitForFunction(
+        expectInBrowser,
+        { condition: flowCase, expect: flowCase.expect, forWait: true },
+        { timeout: 15000 },
+      );
+    } catch (waitErr) {
+      result.reason = String(waitErr && waitErr.message ? waitErr.message : waitErr).split('\n')[0];
+    }
+    const expectResult = await page.evaluate(expectInBrowser, { condition: flowCase, expect: flowCase.expect });
+    result.failed = Array.isArray(expectResult.failed) ? Array.from(expectResult.failed) : [];
+    result.pageErrorsAfterClick = collected.errors.length - errorsBefore;
+    result.flowPass = expectResult.ok === true && result.pageErrorsAfterClick === 0;
+    if (!result.flowPass) {
+      const parts = [];
+      if (expectResult.ok !== true) parts.push(`flow 断言未满足: ${result.failed.join(', ') || result.reason || '未知'}`);
+      else if (result.reason) parts.push(result.reason);
+      if (result.pageErrorsAfterClick > 0) parts.push(`点击后新增 pageerror ${result.pageErrorsAfterClick} 个: ${collected.errors.slice(errorsBefore, errorsBefore + 3).join(' | ')}`);
+      result.reason = parts.join('；') || 'flow 未通过';
+    } else {
+      result.reason = null;
+    }
     detach();
     return result;
   } catch (err) {
-    result.error = String(err && err.message ? err.message : err);
+    result.flowPass = false;
+    const msg = String(err && err.message ? err.message : err);
+    result.reason = result.reason ? `${result.reason}；${msg}` : msg;
+    result.pageErrorsAfterClick = Math.max(0, collected.errors.length - errorsBefore);
+    if (page) {
+      try {
+        const state = await page.evaluate(expectInBrowser, { condition: flowCase, expect: flowCase.expect });
+        if (state && Array.isArray(state.failed)) result.failed = Array.from(state.failed);
+      } catch { /* 页面已崩溃或关闭时保留已记录 failed */ }
+      if (result.pageErrorsAfterClick > 0) {
+        result.reason += `；点击后新增 pageerror ${result.pageErrorsAfterClick} 个: ${collected.errors.slice(errorsBefore, errorsBefore + 3).join(' | ')}`;
+      }
+    }
     return result;
   } finally {
     detach();
     await context.close().catch(() => {});
   }
+}
+
+export function buildFlowSummary(flowResults, expectedGameIds) {
+  const ids = Array.isArray(expectedGameIds) ? expectedGameIds : [];
+  const list = Array.isArray(flowResults) ? flowResults : [];
+  const flowsTotal = ids.length;
+  const flowsPassed = ids.filter((id) => list.some((r) => r && r.game === id && r.flowPass === true)).length;
+  return {
+    flowsTotal,
+    flowsPassed,
+    pass: flowsTotal > 0 && flowsPassed === flowsTotal,
+  };
+}
+
+export function resolveFlowOriginalUrl(serverUrl, siteRoot, gameId, gamesJsonMap) {
+  const rel = resolveOriginalEntryRel(siteRoot, gameId);
+  if (rel) return `${serverUrl}/${rel}`;
+  const info = gamesJsonMap && gamesJsonMap.get ? gamesJsonMap.get(gameId) : null;
+  const fallback = info && typeof info.entry === 'string' && info.entry.trim() ? info.entry.trim().replace(/^\/+/, '') : null;
+  if (fallback) return `${serverUrl}/games/${gameId}/${fallback}`;
+  return null;
 }
 
 async function runHubSwitchSmoke(browser, cfg, siteRoot) {
@@ -1128,7 +1356,10 @@ export async function runGate(options) {
     '像素与文本指标来自本机 Chrome 采集窗口（windowValid=false），非正式干净窗；阈值为初版，实测基线收敛后再收紧。',
     'canvas 3D 区域与右下角 220x36 Audit 浮标在像素比对中掩码跳过；掩码后剩余可比对面积不足 15% 时该 case 仅 warn 并如实报告，不伪造。',
     '未暴露 window.__auditAdapter.renderedText 时回退 DOM 可见文字/drawnTexts，标 degradedSnapshot=true 且三项文本硬检查 unverified（除非显式 --allow-degraded-snapshot）。',
-    '点击 smoke 的 clickChanged 只是记录项：硬门要求点击后无新增 pageerror 且页面/适配层未崩溃；无变化如实记 clickChanged:false。',
+    RANDOM_SEED_NOTE + '（原版、Audit 与 flow 页面 context 在 goto 前注入同一 mulberry32 序列）。',
+    FLOATER_EXCLUDE_NOTE + '（#floaters 容器或 .floater 元素内由 rAF 推进、存活约 780ms 的瞬时伤害数字不参与 sourceTexts 与降级 DOM 文本采样；recallMin 等阈值不变）。',
+    '交互门已替换为 FLOW_CASES 逐款已核实点击流程（M496 实测选择器 + 状态断言，fail-closed）：每款在 1280x800 独立 context 跑一次 Audit flow，点击前用 elementFromPoint 在几何中心与内缩 12% 的 3x3 网格候选点中选首个命中目标/子孙的未遮挡点（全遮挡不点击并写明遮挡元素），可见性沿祖先链检查 hidden/display/visibility，summary.pass 额外要求 flowsPassed === flowsTotal。',
+    'renderedText 项带 occluded:true 表示中心被无关不透明覆盖层遮挡，仅豁免文字重叠几何假阳性（recall 仍照常要求其出现，阈值不放宽）。',
     ...thresholdsPack.notes,
   ];
 
@@ -1149,9 +1380,9 @@ export async function runGate(options) {
   let browser = null;
   let slotHandle = null;
   const cases = [];
+  const flowResults = [];
   const compareSheets = new Map(); // viewport label -> pairs
   const viewportList = args.viewports;
-  const firstViewport = viewportList[0];
   const startedAt = new Date().toISOString();
   try {
     if (!args.ci) {
@@ -1167,11 +1398,71 @@ export async function runGate(options) {
       args: ['--no-sandbox', '--disable-dev-shm-usage'],
     });
 
+    if (args.flowOnlyOriginal) {
+      const flowOnlyOriginal = [];
+      for (const gameId of args.games) {
+        const originalUrl = resolveFlowOriginalUrl(server.url, siteRoot, gameId, gamesJson);
+        const flowCase = FLOW_CASES[gameId] || null;
+        const flow = await runGameFlow(
+          browser,
+          { url: originalUrl, waitAdapterReady: false },
+          flowCase,
+          gameId,
+        );
+        const item = {
+          game: gameId,
+          label: flowCase ? flowCase.label : null,
+          url: originalUrl,
+          flowPass: flow.flowPass,
+          stepsRun: flow.stepsRun,
+          stepsTotal: flow.stepsTotal,
+          reason: flow.reason,
+          failed: flow.failed,
+          pageErrorsAfterClick: flow.pageErrorsAfterClick,
+        };
+        flowOnlyOriginal.push(item);
+        flowResults.push(item);
+      }
+      const flowSummary = buildFlowSummary(flowOnlyOriginal, args.games);
+      const report = {
+        schema: GATE_SCHEMA,
+        gateType: 'flow-only-original',
+        ciMode: Boolean(args.ci),
+        chromeLockHeld: false,
+        randomSeed: RANDOM_SEED,
+        siteRoot,
+        outDir,
+        games: args.games,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        chrome: { path: chromeHit.path, source: chromeHit.source },
+        summary: {
+          flowsTotal: flowSummary.flowsTotal,
+          flowsPassed: flowSummary.flowsPassed,
+          flowOnlyOriginal: true,
+          pass: flowSummary.pass,
+        },
+        flowOnlyOriginal,
+        cases: [],
+        limitations: [RANDOM_SEED_NOTE, '--flow-only-original 模式仅验证原版逐款点击流程断言，跳过像素比对与 Audit 页面。'],
+      };
+      fs.mkdirSync(outDir, { recursive: true });
+      writeJsonLf(path.join(outDir, 'report.json'), report);
+      return { report, outDir, summary: report.summary };
+    }
+
     for (const gameId of args.games) {
       const originalRel = resolveOriginalEntryRel(siteRoot, gameId);
       const auditRel = resolveAuditEntryRel(gameId);
       const gameInfo = gamesJson.get(gameId) || {};
       const auditConfigured = Boolean(gameInfo.auditUrl) || isFile(path.join(siteRoot, auditRel));
+      const flow = await runGameFlow(
+        browser,
+        { auditUrl: `${server.url}/${auditRel}`, waitAdapterReady: true, bootTimeoutMs: 25000 },
+        FLOW_CASES[gameId] || null,
+        gameId,
+      );
+      flowResults.push({ game: gameId, ...flow });
       for (const viewport of viewportList) {
         const caseId = `${gameId}@${viewport.label}`;
         const caseDir = path.join(outDir, gameId, viewport.label);
@@ -1192,6 +1483,14 @@ export async function runGate(options) {
           renderedTexts: [],
           canvasMaskRects: [],
           cta: null,
+          flow: viewport.label === FLOW_VIEWPORT.label
+            ? {
+              flowPass: flow.flowPass,
+              stepsRun: flow.stepsRun,
+              reason: flow.reason,
+              failed: flow.failed,
+            }
+            : null,
           artifactDir: null,
         };
         try {
@@ -1244,10 +1543,7 @@ export async function runGate(options) {
           const fabricated = findFabricatedTexts(merged.webglTexts, sourceTexts, pageInnerText);
           const overlaps = countTextOverlaps(merged.renderedTexts, { overlapRatioMin: thresholds.overlapRatioMin });
 
-          let click = null;
-          if (viewport.label === firstViewport.label) {
-            click = await runClickSmoke(browser, { auditUrl: baseCase.auditUrl, bootTimeoutMs: thresholds.bootTimeoutMs }, viewport, baseCase.cta);
-          }
+          const flowClickErrors = viewport.label === FLOW_VIEWPORT.label ? flow.pageErrorsAfterClick : 0;
 
           const metrics = {
             recall: recallResult.recall,
@@ -1270,9 +1566,8 @@ export async function runGate(options) {
             bootError: audit.bootError || null,
             originalPageErrors: original.pageErrors || [],
             auditPageErrors: audit.pageErrors || [],
-            click: click || undefined,
-            pageErrorsAfterClick: click ? (click.pageErrorsAfterClick || 0) : 0,
-            clickChanged: click ? click.clickChanged : undefined,
+            flow: viewport.label === FLOW_VIEWPORT.label ? baseCase.flow : undefined,
+            pageErrorsAfterClick: flowClickErrors,
             paintError: paintError || undefined,
           };
           if (paint && paint.comparableAreaRatio < thresholds.comparableAreaMinRatio) {
@@ -1309,7 +1604,7 @@ export async function runGate(options) {
     }
 
     const summary = buildGateSummary(cases, { allowDegradedSnapshot: args.allowDegradedSnapshot });
-    // hub smoke 失败不改 summary.pass 口径，但如实标注并降级整体结论（与任务 G 一致：记录展示）
+    const flowSummary = buildFlowSummary(flowResults, args.games);
     const hubOk = hubSmoke.switchFound && hubSmoke.switchTextHasAudit && hubSmoke.switchedToAudit && hubSmoke.auditLoaded && hubSmoke.switchedBackToOriginal;
     const report = {
       schema: GATE_SCHEMA,
@@ -1320,6 +1615,7 @@ export async function runGate(options) {
       chromeLockHeld: false,
       strict: Boolean(args.strict),
       allowDegradedSnapshot: Boolean(args.allowDegradedSnapshot),
+      randomSeed: RANDOM_SEED,
       thresholds,
       thresholdNotes: thresholdsPack.notes,
       siteRoot,
@@ -1329,8 +1625,15 @@ export async function runGate(options) {
       startedAt,
       finishedAt: new Date().toISOString(),
       chrome: { path: chromeHit.path, source: chromeHit.source },
-      summary: { ...summary, hubSwitchOk: hubOk, pass: summary.pass && hubOk },
+      summary: {
+        ...summary,
+        flowsTotal: flowSummary.flowsTotal,
+        flowsPassed: flowSummary.flowsPassed,
+        hubSwitchOk: hubOk,
+        pass: summary.pass && flowSummary.pass && hubOk,
+      },
       cases,
+      flows: flowResults,
       hubSwitchSmoke: hubSmoke,
       limitations,
     };
@@ -1382,7 +1685,21 @@ export async function main(argv = process.argv.slice(2)) {
   try {
     const { report } = await runGate({ args, cwd });
     const s = report.summary;
-    console.log(`[visual-gate] cases ${s.passedCases}/${s.totalCases} pass (failed=${s.failedCases}, degraded=${s.degradedCases}) hubSwitchOk=${s.hubSwitchOk} -> ${path.join(outDir, 'report.json')}`);
+    if (args.flowOnlyOriginal) {
+      console.log(`[visual-gate] flow-only-original flows ${s.flowsPassed}/${s.flowsTotal} pass -> ${path.join(outDir, 'report.json')}`);
+      for (const item of report.flowOnlyOriginal || []) {
+        if (!item.flowPass) {
+          console.error(`  FLOW FAIL ${item.game}: ${item.reason || (item.failed || []).join(', ')}`);
+        }
+      }
+      const code = s.pass ? 0 : 1;
+      process.exitCode = code;
+      return code;
+    }
+    console.log(`[visual-gate] cases ${s.passedCases}/${s.totalCases} pass (failed=${s.failedCases}, degraded=${s.degradedCases}) flows ${s.flowsPassed}/${s.flowsTotal} hubSwitchOk=${s.hubSwitchOk} -> ${path.join(outDir, 'report.json')}`);
+    for (const f of report.flows || []) {
+      if (!f.flowPass) console.error(`  FLOW FAIL ${f.game}: ${f.reason || (f.failed || []).join(', ')}`);
+    }
     if (!s.pass) {
       const failed = report.cases.filter((c) => !c.pass).slice(0, 5);
       for (const c of failed) {
