@@ -1782,6 +1782,7 @@ function buildBoxQuads(item) {
   const px = pr[0]; const py = pr[1]; const pw = pr[2]; const ph = pr[3];
   if (pw < 0.5 || ph < 0.5) return [];
   const pradius = Math.max(0, radius - Math.max(styles.bLeft || 0, styles.bTop || 0, styles.bRight || 0, styles.bBottom || 0));
+  const out = [];
   for (const f of fills) {
     if (f.kind === 'color') {
       const base = f.color;
