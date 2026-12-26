@@ -17,10 +17,13 @@ import {
   resolveGameEntry,
 } from '../../tools/browser-adapter/build-game-adapter.mjs';
 import {
+  applyTextTransform,
   computeAttrDiff,
   computeBadgeCandidates,
+  hasBlurredTextShadow,
   hasVisibleBoxShadow,
   isOpaqueOccluderStyle,
+  isPureTranslationMatrix,
   isTextPseudoContent,
   isVisiblePseudoStyle,
   paddingBoxRect,
@@ -31,6 +34,7 @@ import {
   pickBadgePlacement,
   pickOccluder,
   resolveOriginalUrl,
+  shouldUseNativeTextLayout,
 } from '../../tools/browser-adapter/runtime/overlay.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -497,4 +501,35 @@ test('Checkpoint B：读取样式期间关闭隐藏规则表（hideStyle.disable
   assert.equal(src.includes('this.setHideRulesEnabled(true)'), true, '读取后须恢复隐藏规则表');
   assert.equal(src.includes('isBackdrop(styles)'), true, 'backdrop-filter 元素须保留 DOM 原生');
   assert.equal(src.includes("closest('#floaters, .floater')"), true, '#floaters 子树须跳过');
+});
+
+test('Checkpoint C：text-transform、模糊光晕、transform 矩阵与原生文字布局策略', () => {
+  assert.equal(applyTextTransform('Title abc', 'uppercase'), 'TITLE ABC');
+  assert.equal(applyTextTransform('Title ABC', 'lowercase'), 'title abc');
+  assert.equal(applyTextTransform('原文 Keep', 'none'), '原文 Keep');
+  assert.equal(applyTextTransform('Keep', undefined), 'Keep');
+
+  assert.equal(hasBlurredTextShadow('none'), false);
+  assert.equal(hasBlurredTextShadow('0 2px 0 rgba(22, 60, 10, .28)'), false, '零模糊硬投影不算模糊光晕');
+  assert.equal(hasBlurredTextShadow('0 12px 42px rgba(0, 0, 0, .52)'), true);
+  assert.equal(hasBlurredTextShadow('0 0 34px rgba(255, 178, 56, .28)'), true);
+  assert.equal(hasBlurredTextShadow('0 0 20px rgba(0, 0, 0, 0)'), false, '全透明阴影不算可见光晕');
+
+  assert.equal(isPureTranslationMatrix('none'), false);
+  assert.equal(isPureTranslationMatrix('matrix(1, 0, 0, 1, 0, 12.5)'), true);
+  assert.equal(isPureTranslationMatrix('matrix(1,0,0,1,-50,0)'), true);
+  assert.equal(isPureTranslationMatrix('matrix(0.98, 0, 0, 0.98, 0, 0)'), false);
+  assert.equal(isPureTranslationMatrix('matrix(0.707, -0.707, 0.707, 0.707, 0, 0)'), false);
+
+  assert.equal(shouldUseNativeTextLayout({ hasTransform: false, blurredShadow: false, multiLine: false, letterSpacingPx: 0, textChildCount: 1 }), false);
+  assert.equal(shouldUseNativeTextLayout({ blurredShadow: true }), true);
+  assert.equal(shouldUseNativeTextLayout({ hasTransform: true }), true);
+  assert.equal(shouldUseNativeTextLayout({ multiLine: true, hasChildElements: true }), true);
+  assert.equal(shouldUseNativeTextLayout({ letterSpacingPx: 5.04, textChildCount: 2, hasElementChildren: true }), true);
+  assert.equal(shouldUseNativeTextLayout({ letterSpacingPx: 5.04, textChildCount: 1, hasElementChildren: false }), false);
+
+  const src = readText(RUNTIME_SRC);
+  assert.equal(src.includes('computePrefixAdvances(mctx, dispText, fontStr)'), true, '文字步进应使用整串前缀 measureText 保留 kerning');
+  assert.equal(src.includes('if (seg.occluded === true) return { batches: new Map(), glyphs: 0 }'), true, 'occluded 段不得画 WebGL 像素');
+  assert.equal(src.includes('Math.round(fontPxCss * dpr)'), false, '字号不得取整');
 });

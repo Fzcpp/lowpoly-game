@@ -535,14 +535,16 @@ class GlyphAtlas {
     if (hit) return hit;
 
     const dpr = this.dpr;
-    const fontPx = Math.max(6, Math.round(fontPxCss * dpr));
+    const fontPx = Math.max(6, fontPxCss * dpr);
     this.measureCtx.font = fontCss(fontPx);
     this.measureCtx.textAlign = 'left';
     const metrics = this.measureCtx.measureText(ch);
     const advanceCss = metrics.width / dpr;
-    const cellW = Math.ceil(metrics.width + fontPx * 0.2) + GLYPH_PAD * 2;
-    const cellH = Math.ceil(fontPx * 1.45);
-    const baselineInCell = Math.ceil(fontPx * 1.1);
+    const overhang = Math.max(0, Number(metrics.actualBoundingBoxRight) || 0) - metrics.width;
+    const leftOver = Math.max(0, -(Number(metrics.actualBoundingBoxLeft) || 0));
+    const cellW = Math.ceil(Math.max(1, metrics.width) + Math.max(fontPx * 0.2, overhang) + leftOver) + GLYPH_PAD * 2;
+    const cellH = Math.ceil(fontPx * 1.5);
+    const baselineInCell = Math.round(fontPx * 1.15);
     if (cellW > ATLAS_W) return null;
 
     let page = this.pages[this.pages.length - 1];
@@ -576,7 +578,7 @@ class GlyphAtlas {
       cellWcss: cellW / dpr,
       cellHcss: cellH / dpr,
       baselineCss: baselineInCell / dpr,
-      padCss: GLYPH_PAD / dpr,
+      padCss: GLYPH_PAD / dpr + leftOver / dpr,
       advanceCss,
     };
     this.cache.set(key, glyph);
@@ -596,9 +598,9 @@ class GlyphAtlas {
   }
 
   measure(fontCss, fontPxCss, text) {
-    this.measureCtx.font = fontCss(Math.max(6, Math.round(fontPxCss * this.dpr)));
+    this.measureCtx.font = fontCss(Math.max(1, fontPxCss));
     this.measureCtx.textAlign = 'left';
-    return this.measureCtx.measureText(text).width / this.dpr;
+    return this.measureCtx.measureText(text).width;
   }
 }
 
@@ -624,6 +626,7 @@ function snapshotStyle(cs) {
     fontSize: cs.fontSize || '16px',
     fontFamily: cs.fontFamily || 'sans-serif',
     letterSpacing: cs.letterSpacing || '0px',
+    textTransform: cs.textTransform || 'none',
     textShadow: cs.textShadow || 'none',
     textAlign: cs.textAlign || 'left',
     lineHeight: cs.lineHeight || 'normal',
@@ -631,6 +634,7 @@ function snapshotStyle(cs) {
     position: cs.position || 'static',
     zIndex: cs.zIndex || 'auto',
     transform: cs.transform || 'none',
+    rotate: cs.rotate || 'none',
     clipPath: cs.clipPath || 'none',
     backdropFilter: cs.backdropFilter || cs.webkitBackdropFilter || 'none',
     boxShadow: cs.boxShadow || 'none',
@@ -695,6 +699,69 @@ function gradientDirection(angleDeg, w, h) {
 function hasNativeText(styles) {
   if (styles.backgroundClip === 'text' || styles.webkitBackgroundClip === 'text') return true;
   return parsePx(styles.webkitTextStrokeWidth, 0) > 0;
+}
+
+export function applyTextTransform(text, tt) {
+  const s = typeof text === 'string' ? text : '';
+  const mode = String(tt || 'none').toLowerCase();
+  if (mode === 'uppercase') return s.toUpperCase();
+  if (mode === 'lowercase') return s.toLowerCase();
+  return s;
+}
+
+export function hasBlurredTextShadow(textShadowStr) {
+  if (typeof textShadowStr !== 'string' || !textShadowStr.trim() || textShadowStr.trim().toLowerCase() === 'none') return false;
+  for (const raw of splitTopLevel(textShadowStr, ',')) {
+    const layer = raw.trim();
+    if (!layer || layer === 'none') continue;
+    const colorMatch = layer.match(/rgba?\([^)]*\)|hsla?\([^)]*\)|color\([^)]*\)|#[0-9a-f]{3,8}\b/i);
+    const color = colorMatch ? parseColor(colorMatch[0]) : null;
+    if (color && color[3] <= 0.02) continue;
+    const rest = layer.replace(/rgba?\([^)]*\)|hsla?\([^)]*\)|color\([^)]*\)|#[0-9a-f]{3,8}\b/gi, ' ');
+    const lens = rest.trim().split(/\s+/).map((s) => parseFloat(s)).filter((v) => Number.isFinite(v));
+    const blur = lens.length > 2 ? lens[2] : 0;
+    if (blur > 0.5) return true;
+  }
+  return false;
+}
+
+export function isPureTranslationMatrix(tf) {
+  if (typeof tf !== 'string' || !tf || tf === 'none') return false;
+  if (/^matrix\(\s*1\s*,\s*0\s*,\s*0\s*,\s*1\s*,\s*-?[\d.e]+(?:e[+-]?\d+)?\s*,\s*-?[\d.e]+(?:e[+-]?\d+)?\s*\)$/i.test(tf)) return true;
+  return /^matrix3d\(\s*1\s*,\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*,\s*1\s*,\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*,\s*1\s*,\s*0\s*,\s*-?[\d.e]+\s*,\s*-?[\d.e]+\s*,\s*-?[\d.e]+\s*,\s*1\s*\)$/i.test(tf);
+}
+
+export function shouldUseNativeTextLayout(info) {
+  const d = info || {};
+  if (d.hasTransform) return true;
+  if (d.blurredShadow) return true;
+  if (d.multiLine && d.hasChildElements) return true;
+  if (d.multiLine) return true;
+  if ((d.letterSpacingPx || 0) >= 2 && (d.textChildCount >= 2 || d.hasElementChildren)) return true;
+  return false;
+}
+
+function effectiveNonTranslationTransform(el, view, styles, cache) {
+  if (cache.has(el)) return cache.get(el);
+  let cur = el;
+  let result = false;
+  while (cur && cur.nodeType === 1) {
+    let cs = null;
+    if (cur === el && styles) cs = styles;
+    else {
+      try { cs = snapshotStyle(view.getComputedStyle(cur)); } catch { cs = null; }
+    }
+    if (cs) {
+      const tf = cs.transform || 'none';
+      const rot = cs.rotate || 'none';
+      if (rot && rot !== 'none') { result = true; break; }
+      if (tf !== 'none') { result = !isPureTranslationMatrix(tf); break; }
+    }
+    if (cur === el || cur === el.ownerDocument?.documentElement) break;
+    cur = cur.parentElement;
+  }
+  if (cache) cache.set(el, result);
+  return result;
 }
 
 function isBackdrop(styles) {
@@ -917,28 +984,96 @@ function partitionLines(doc, node, lineRects) {
   return groups;
 }
 
-function collectTextSegments(doc, parent, textNode, view, clipRect) {
+const fontMeasureCtxCache = new Map();
+function getMeasureCtx(doc, view, styles, fontPxCss) {
+  let mctx = fontMeasureCtxCache.get(doc);
+  if (!mctx) {
+    mctx = doc.createElement('canvas').getContext('2d');
+    fontMeasureCtxCache.set(doc, mctx);
+  }
+  const fontStr = `${styles.fontStyle || 'normal'} ${styles.fontWeight || 'normal'} ${fontPxCss}px ${styles.fontFamily || 'sans-serif'}`;
+  if (mctx.font !== fontStr) mctx.font = fontStr;
+  mctx.textAlign = 'left';
+  mctx.textBaseline = 'alphabetic';
+  void view;
+  return mctx;
+}
+
+function baselineForLine(doc, view, styles, fontPx, lineTop, lineHeightPx) {
+  let ascent = fontPx * 0.8;
+  let descent = fontPx * 0.2;
+  try {
+    const mctx = getMeasureCtx(doc, view, styles, fontPx);
+    const m = mctx.measureText('Mg国');
+    if (m && Number.isFinite(m.fontBoundingBoxAscent) && m.fontBoundingBoxAscent > 0) {
+      ascent = m.fontBoundingBoxAscent;
+      descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : fontPx * 0.2;
+    }
+  } catch { /* fallback */ }
+  const lh = Number.isFinite(lineHeightPx) && lineHeightPx > 0 ? lineHeightPx : fontPx * 1.2;
+  return lineTop + (lh - (ascent + descent)) / 2 + ascent;
+}
+
+function collectTextSegments(doc, parent, textNode, view, clipRect, cumOpacity, preInfo) {
   const raw = textNode.nodeValue || '';
   let s = 0;
   let e = raw.length;
   while (s < e && /\s/.test(raw[s])) s += 1;
   while (e > s && /\s/.test(raw[e - 1])) e -= 1;
   if (s >= e) return [];
-  const fullText = raw.slice(s, e).replace(/\s+/g, ' ').trim();
-  if (!fullText) return [];
   const styles = snapshotStyle(view.getComputedStyle(parent));
+  if (cumOpacity !== undefined && Number.isFinite(cumOpacity)) styles.cumOpacity = cumOpacity;
+  else {
+    let op = styles.opacity;
+    let q = parent.parentElement;
+    while (q && q.nodeType === 1) {
+      try { op *= parseFloat(view.getComputedStyle(q).opacity || '1'); } catch { break; }
+      q = q.parentElement;
+    }
+    styles.cumOpacity = op;
+  }
   const fontPx = parsePx(styles.fontSize, 16);
+  const lineH = parsePx(styles.lineHeight, fontPx * 1.2);
   const range = doc.createRange();
   range.setStart(textNode, s);
   range.setEnd(textNode, e);
   const rr = range.getBoundingClientRect();
-  if (!rr || rr.width < 1 || rr.height < 1) return [];
+  if (!rr || rr.width < 0.5 || rr.height < 0.5) return [];
   let lineRects = Array.from(range.getClientRects()).filter((r) => r.width > 0.5 && r.height > 0.5);
   if (!lineRects.length) lineRects = [rr];
   lineRects.sort((a, b) => (a.top - b.top) || (a.left - b.left));
+
+  if (lineRects.length <= 1 || !preInfo || !preInfo.forceLinePartition) {
+    const trimmedRaw = raw.slice(s, e).replace(/\s+/g, ' ').trim();
+    if (!trimmedRaw) return [];
+    const lhUse = styles.lineHeight === 'normal' ? rr.height : (lineH || rr.height);
+    const baselineY = baselineForLine(doc, view, styles, fontPx, rr.top, lhUse);
+    const h = Math.min(rr.height, fontPx * 1.3);
+    const top = baselineY - fontPx * 0.84;
+    let rect = [rr.left, top, rr.width, Math.max(h, fontPx)];
+    if (clipRect) {
+      rect = clipRectToRect(rect, clipRect);
+      if (!rect) return [];
+    }
+    return [{
+      text: trimmedRaw,
+      fullText: trimmedRaw,
+      lineIndex: 0,
+      textNode,
+      start: s,
+      end: e,
+      parent,
+      styles,
+      fontPx,
+      baselineY,
+      penLeft: rr.left,
+      rect,
+      rawRect: [rr.left, rr.top, rr.width, rr.height],
+    }];
+  }
+
   const groups = partitionLines(doc, textNode, lineRects);
   const segs = [];
-  let lastLi = -1;
   for (let li = 0; li < groups.length; li += 1) {
     const idxs = groups[li];
     if (!idxs.length) continue;
@@ -952,35 +1087,32 @@ function collectTextSegments(doc, parent, textNode, view, clipRect) {
     const lineText = raw.slice(i0, i1).replace(/\s+/g, ' ').trim();
     if (!lineText) continue;
     const lineBox = lineRects[Math.min(li, lineRects.length - 1)];
-    const baselineY = lineBox.top + lineBox.height / 2 + fontPx * 0.36;
-    const top = baselineY - fontPx * 0.82;
-    const h = Math.min(lrr.height, fontPx * 1.16);
-    let rect = [lrr.left, top + (h - fontPx * 1.16) * 0.5, lrr.width, h];
+    const baselineY = baselineForLine(doc, view, styles, fontPx, lrrTopOf(lineBox), lineH);
+    let rect = [lrr.left, baselineY - fontPx * 0.84, lrr.width, Math.max(fontPx * 1.16, fontPx)];
     if (clipRect) {
       rect = clipRectToRect(rect, clipRect);
       if (!rect) continue;
     }
-    // 多行拆分时 text 用该行文字；单行用完整 trim 文本
-    const outText = segs.length === 0 && groups.filter((g) => g.length).length === 1 ? fullText : lineText;
     segs.push({
-      text: outText,
-      fullText,
-      lineIndex: lastLi + 1,
+      text: lineText,
+      fullText: raw.slice(s, e).replace(/\s+/g, ' ').trim(),
+      lineIndex: li,
       textNode,
       start: i0,
       end: i1,
       parent,
       styles,
       fontPx,
-      baselineY: lrr.top + lrr.height / 2 + fontPx * 0.36,
+      baselineY,
       penLeft: lrr.left,
       rect,
       rawRect: [lrr.left, lrr.top, lrr.width, lrr.height],
     });
-    lastLi = li;
   }
   return segs;
 }
+
+function lrrTopOf(r) { return r.top; }
 
 function clipRectToRect(rect, clip) {
   const x0 = Math.max(rect[0], clip[0]);
@@ -1288,11 +1420,25 @@ function collectFrameData(doc, overrides) {
   const drawnParents = new Set();
   const nativeTextParents = new Set();
 
-  const pushNativeText = (parent, styles, cur) => {
+  const pushNativeText = (parent, styles, cur, cumOpacity, preInfo) => {
     nativeTextParents.add(parent);
     keepElements.set(parent, styles.color || 'inherit');
-    const segs = collectTextSegments(doc, parent, cur, view, null);
+    const segs = collectTextSegments(doc, parent, cur, view, null, cumOpacity, preInfo);
     for (const s of segs) { s.nativeKept = true; domSegments.push(s); }
+  };
+  const tfCache = new Map();
+  const rangeRectInfo = (node) => {
+    try {
+      const r = doc.createRange();
+      r.setStart(node, 0);
+      r.setEnd(node, (node.nodeValue || '').length);
+      const rects = Array.from(r.getClientRects()).filter((x) => x.width > 0.5 && x.height > 0.5);
+      let multi = false;
+      for (let i = 1; i < rects.length; i += 1) {
+        if (Math.abs(rects[i].top - rects[0].top) > rects[0].height * 0.5) { multi = true; break; }
+      }
+      return multi;
+    } catch { return false; }
   };
 
   for (const cur of textNodes) {
@@ -1315,7 +1461,7 @@ function collectFrameData(doc, overrides) {
     if (isInNativeModal(parent) || isUnderModalCover(parent)) {
       let st = null;
       try { st = snapshotStyle(view.getComputedStyle(parent)); } catch { continue; }
-      pushNativeText(parent, st, cur);
+      pushNativeText(parent, st, cur, undefined, { forceLinePartition: rangeRectInfo(cur) });
       continue;
     }
 
@@ -1334,14 +1480,33 @@ function collectFrameData(doc, overrides) {
 
     const forceDom = inForceDom(parent);
     const pseudoText = getPseudoStyles(parent, view, pseudoCache).textContent;
-    const nativeT = hasNativeText(styles) || forceDom || pseudoText;
+    const multiLine = rangeRectInfo(cur);
+    let textChildCount = 0;
+    let hasPrevElementSibling = false;
+    for (const ch of parent.childNodes) {
+      if (ch.nodeType === 3 && (ch.nodeValue || '').trim()) textChildCount += 1;
+    }
+    for (let sib = parent.previousElementSibling; sib; sib = sib.previousElementSibling) {
+      hasPrevElementSibling = true;
+      break;
+    }
+    const layoutInfo = {
+      hasTransform: effectiveNonTranslationTransform(parent, view, styles, tfCache),
+      blurredShadow: hasBlurredTextShadow(styles.textShadow),
+      multiLine,
+      hasChildElements: parent.children && parent.children.length > 0,
+      letterSpacingPx: parsePx(styles.letterSpacing, 0),
+      textChildCount: textChildCount + (hasPrevElementSibling ? 1 : 0),
+      hasElementChildren: (parent.children && parent.children.length > 0) || hasPrevElementSibling,
+    };
+    const nativeT = hasNativeText(styles) || forceDom || pseudoText || shouldUseNativeTextLayout(layoutInfo);
 
     if (nativeT) {
-      pushNativeText(parent, styles, cur);
+      pushNativeText(parent, styles, cur, op, { forceLinePartition: multiLine });
       continue;
     }
 
-    const segs = collectTextSegments(doc, parent, cur, view, null);
+    const segs = collectTextSegments(doc, parent, cur, view, null, op, { forceLinePartition: false });
     if (!segs.length) continue;
     drawnParents.add(parent);
     for (const s of segs) webglSegments.push(s);
@@ -1598,24 +1763,46 @@ function tokenize(text) {
   return tokens;
 }
 
+const advancePrefixCache = new Map();
+function computePrefixAdvances(mctx, text, fontStr) {
+  const key = fontStr + '|' + text;
+  const hit = advancePrefixCache.get(key);
+  if (hit) return hit;
+  const arr = new Array(text.length + 1);
+  arr[0] = 0;
+  for (let i = 1; i <= text.length; i += 1) {
+    arr[i] = mctx.measureText(text.slice(0, i)).width;
+  }
+  if (advancePrefixCache.size > 4000) advancePrefixCache.clear();
+  advancePrefixCache.set(key, arr);
+  return arr;
+}
+
 function buildTextRun(seg, atlas, overrides) {
   const styles = seg.styles;
+  if (seg.occluded === true) return { batches: new Map(), glyphs: 0 };
   const scale = overrides && Number.isFinite(overrides.textScale) && overrides.textScale > 0 ? overrides.textScale : 1;
   const fontPx = seg.fontPx * scale;
   const color = parseColor(styles.color) || [1, 1, 1, 1];
-  const op = styles.cumOpacity !== undefined ? styles.cumOpacity : styles.opacity;
+  const op = Number.isFinite(styles.cumOpacity) ? Math.min(1, Math.max(0, styles.cumOpacity)) : (Number.isFinite(styles.opacity) ? styles.opacity : 1);
   const alpha = color[3] * op;
   if (alpha <= 0.01) return { batches: new Map(), glyphs: 0 };
   const fillCol = [color[0], color[1], color[2], alpha];
   const fontCss = fontCssFor(styles);
-  const fontKey = `${styles.fontStyle}|${styles.fontWeight}|${Math.round(fontPx * atlas.dpr)}|${styles.fontFamily}`;
-  const ls = parsePx(styles.letterSpacing, 0) || 0;
+  const fontKey = `${styles.fontStyle}|${styles.fontWeight}|${fontPx}|${styles.fontFamily}`;
+  const ls = (parsePx(styles.letterSpacing, 0) || 0) * scale;
   const shadows = parseTextShadows(styles.textShadow || '');
 
-  // 用字形步进直接从文本节点 slice 排版（penLeft 是该子串真实屏幕左缘，无需猜测对齐）
-  const text = (seg.textNode.nodeValue || '').slice(seg.start, seg.end).replace(/\s+/g, ' ');
-  const trimmed = text.trim();
-  if (!trimmed) return { batches: new Map(), glyphs: 0 };
+  const rawSlice = (seg.textNode.nodeValue || '').slice(seg.start, seg.end).replace(/\s+/g, ' ').trim();
+  const dispText = applyTextTransform(rawSlice, styles.textTransform);
+  if (!dispText.trim()) return { batches: new Map(), glyphs: 0 };
+
+  const fontPxCss = Math.max(1, fontPx);
+  const fontStr = `${styles.fontStyle || 'normal'} ${styles.fontWeight || 'normal'} ${fontPxCss}px ${styles.fontFamily || 'sans-serif'}`;
+  const mctx = atlas.measureCtx;
+  mctx.font = fontStr;
+  mctx.textAlign = 'left';
+  const advances = computePrefixAdvances(mctx, dispText, fontStr);
 
   const batches = new Map();
   const batchFor = (page) => {
@@ -1634,31 +1821,21 @@ function buildTextRun(seg, atlas, overrides) {
     pushQuad(batch, quad, uv, [col, col, col, col], [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]);
   };
 
-  let penX = seg.penLeft;
   const baselineY = seg.baselineY + (overrides && Number.isFinite(overrides.textOffsetYPx) ? overrides.textOffsetYPx : 0);
-  if (seg.occluded === true) return { batches: new Map(), glyphs: 0 };
   let glyphs = 0;
-  const tokens = tokenize(trimmed);
-  for (let ti = 0; ti < tokens.length; ti += 1) {
-    const tk = tokens[ti];
-    if (tk.space) {
-      const sp = atlas.glyph(fontKey, ' ', fontCss, fontPx);
-      penX += (sp ? sp.advanceCss : fontPx * 0.3) + ls;
-      continue;
+  for (let i = 0; i < dispText.length; i += 1) {
+    const ch = dispText[i];
+    if (/\s/.test(ch)) continue;
+    const glyph = atlas.glyph(fontKey, ch, fontCss, fontPx);
+    if (!glyph) continue;
+    const gx = seg.penLeft + advances[i] + i * ls - glyph.padCss;
+    const gy = baselineY - glyph.baselineCss;
+    for (let si = shadows.length - 1; si >= 0; si -= 1) {
+      const sh = shadows[si];
+      drawGlyph(glyph, gx + sh.dx, gy + sh.dy, [sh.color[0], sh.color[1], sh.color[2], sh.color[3] * alpha]);
     }
-    for (const ch of tk.text) {
-      const glyph = atlas.glyph(fontKey, ch, fontCss, fontPx);
-      if (!glyph) continue;
-      const gx = penX - glyph.padCss;
-      const gy = baselineY - glyph.baselineCss;
-      for (let si = shadows.length - 1; si >= 0; si -= 1) {
-        const sh = shadows[si];
-        drawGlyph(glyph, gx + sh.dx, gy + sh.dy, [sh.color[0], sh.color[1], sh.color[2], sh.color[3] * alpha]);
-      }
-      drawGlyph(glyph, gx, gy, fillCol);
-      penX += glyph.advanceCss + ls;
-      glyphs += 1;
-    }
+    drawGlyph(glyph, gx, gy, fillCol);
+    glyphs += 1;
   }
   return { batches, glyphs };
 }
