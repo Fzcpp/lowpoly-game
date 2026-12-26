@@ -57,7 +57,7 @@ export const SECTION_KIND = Object.freeze({
   META: 12,
 });
 
-export const STRINGS_HEADER_U32 = 1;
+export const STRINGS_HEADER_U32 = 1; // 该常量仅计 count 字段占 1 个 u32，完整前缀含 (count+1) 个偏移共 (count+2) 个 u32
 
 export const NODE_RECORD_BYTES = 40;
 export const NODE_U32 = Object.freeze({
@@ -164,7 +164,7 @@ export function encodeDirEntry(entry) {
   return out;
 }
 
-export function validateSectionDirectory(sections, fileByteLength) {
+export function validateSectionDirectory(sections, fileByteLength, dirEnd) {
   const errors = [];
   if (!Array.isArray(sections)) {
     return { ok: false, errors: ['sections must be an array'] };
@@ -173,6 +173,10 @@ export function validateSectionDirectory(sections, fileByteLength) {
   if (hasFileLen && (!Number.isInteger(fileByteLength) || fileByteLength < 0)) {
     return { ok: false, errors: [`invalid fileByteLength: ${String(fileByteLength)}`] };
   }
+  const derivedDirEnd = AIR_HEADER_BYTES + sections.length * AIR_DIR_ENTRY_BYTES;
+  const effectiveDirEnd = Number.isFinite(dirEnd)
+    ? Math.max(AIR_HEADER_BYTES, derivedDirEnd, dirEnd)
+    : derivedDirEnd;
 
   const knownKinds = new Set(Object.values(SECTION_KIND));
   const ranges = [];
@@ -198,8 +202,8 @@ export function validateSectionDirectory(sections, fileByteLength) {
     }
     if (!Number.isInteger(offset) || !Number.isInteger(byteLength)) continue;
 
-    if (offset < AIR_HEADER_BYTES) {
-      errors.push(`sections[${i}].offset ${offset} < AIR_HEADER_BYTES (${AIR_HEADER_BYTES})`);
+    if (offset < effectiveDirEnd) {
+      errors.push(`sections[${i}].offset ${offset} overlaps header/directory [0, ${effectiveDirEnd})`);
     }
     if (offset % AIR_SECTION_ALIGN !== 0) {
       errors.push(`sections[${i}].offset ${offset} not aligned to ${AIR_SECTION_ALIGN}`);
@@ -280,7 +284,7 @@ export function decodeAirDirectory(bytes) {
     sections.push({ kind, offset, byteLength, itemCount, aux });
   }
 
-  const check = validateSectionDirectory(sections, u8.byteLength);
+  const check = validateSectionDirectory(sections, u8.byteLength, dirEnd);
   if (!check.ok) {
     throw new AirFormatError(`invalid section directory: ${check.errors.join('; ')}`);
   }

@@ -155,6 +155,7 @@ export const STYLE_U32 = Object.freeze({
  *   'float' -> f32 浮点位（margin/padding/borderWidth 23..34 存 float px；`_V` 存 float 值）
  *   'int32' -> i32 有符号整数（Z_INDEX）
  *   'ref'   -> u32 侧表句柄 / 资源或字符串 id（AUX_NONE / AIR_NIL_INDEX 表示无）
+ *   'u32'   -> 通用 u32（FLAGS 位掩码，非侧表句柄，默认值 0，不适用 AUX_NONE）
  */
 export const STYLE_U32_KIND = Object.freeze({
   DISPLAY: 'enum',
@@ -236,7 +237,7 @@ export const STYLE_U32_KIND = Object.freeze({
   TRANSFORM_REF: 'ref',
   BACKDROP_BLUR: 'float',
   FONT_FAMILY_STR_ID: 'ref',
-  FLAGS: 'ref',
+  FLAGS: 'u32',
 });
 
 export const STYLE_FIELD_ENUM = Object.freeze({
@@ -350,11 +351,11 @@ export function writeStyleDefaults(record) {
     'WIDTH_U', 'HEIGHT_U', 'MIN_W_U', 'MAX_W_U', 'MIN_H_U', 'MAX_H_U',
   ];
   for (const key of unitKeys) {
-    u32[STYLE_U32[key]] = UNIT.AUTO;
+    u32[STYLE_U32[key]] = key === 'MAX_W_U' || key === 'MAX_H_U' ? UNIT.NONE : UNIT.AUTO;
     f32[STYLE_U32[key] + 1] = 0;
   }
 
-  f32[STYLE_U32.BG_COLOR_A] = 1;
+  f32[STYLE_U32.BG_COLOR_A] = 0;
   f32[STYLE_U32.COLOR_A] = 1;
   f32[STYLE_U32.BORDER_COLOR_A] = 1;
   f32[STYLE_U32.OPACITY] = 1;

@@ -283,7 +283,13 @@ test('out-of-bounds section ranges are rejected (offset+byteLength > fileByteLen
 
   const inHeader = validateSectionDirectory([{ kind: 2, offset: 8, byteLength: 16, itemCount: 1 }], 128);
   assert.equal(inHeader.ok, false);
-  assert.match(inHeader.errors.join(' '), /< AIR_HEADER_BYTES/);
+  assert.match(inHeader.errors.join(' '), /overlaps header\/directory/);
+});
+
+test('validateSectionDirectory alone rejects a section overlapping the directory', () => {
+  const v = validateSectionDirectory([{ kind: 2, offset: 16, byteLength: 40, itemCount: 1, aux: 0, reserved: 0 }], 128);
+  assert.equal(v.ok, false);
+  assert.match(v.errors.join(' '), /overlaps header\/directory/);
 });
 
 test('overlapping sections and section overlapping directory are rejected', () => {
@@ -422,7 +428,11 @@ test('createStyleRecord and writeStyleDefaults produce documented defaults on sh
   assert.equal(rec.u32[STYLE_U32.POSITION], POSITION.STATIC);
   assert.equal(readStyleF32(rec, STYLE_U32.OPACITY), 1);
   assert.equal(readStyleF32(rec, STYLE_U32.COLOR_A), 1);
-  assert.equal(readStyleF32(rec, STYLE_U32.BG_COLOR_A), 1);
+  assert.equal(readStyleF32(rec, STYLE_U32.BG_COLOR_A), 0);
+  assert.deepEqual(
+    [STYLE_U32.BG_COLOR_R, STYLE_U32.BG_COLOR_G, STYLE_U32.BG_COLOR_B, STYLE_U32.BG_COLOR_A].map((idx) => readStyleF32(rec, idx)),
+    [0, 0, 0, 0],
+  );
   assert.equal(readStyleF32(rec, STYLE_U32.BORDER_COLOR_A), 1);
   assert.equal(readStyleF32(rec, STYLE_U32.FONT_SIZE), 16);
   assert.ok(Math.abs(readStyleF32(rec, STYLE_U32.LINE_HEIGHT) - 19.2) < 1e-5);
@@ -435,6 +445,13 @@ test('createStyleRecord and writeStyleDefaults produce documented defaults on sh
   assert.equal(readStyleU32(rec, STYLE_U32.TRANSFORM_REF), AUX_NONE);
   assert.equal(readStyleU32(rec, STYLE_U32.AUX_SHADOW_REF), AUX_NONE);
   assert.equal(UNIT.AUTO, readStyleU32(rec, STYLE_U32.WIDTH_U));
+  assert.equal(UNIT.NONE, readStyleU32(rec, STYLE_U32.MAX_W_U));
+  assert.equal(UNIT.NONE, readStyleU32(rec, STYLE_U32.MAX_H_U));
+  for (const key of ['LEFT_U', 'TOP_U', 'RIGHT_U', 'BOTTOM_U', 'HEIGHT_U', 'MIN_W_U', 'MIN_H_U']) {
+    assert.equal(UNIT.AUTO, readStyleU32(rec, STYLE_U32[key]), `${key} default must be UNIT.AUTO`);
+  }
+  assert.equal(STYLE_U32_KIND.FLAGS, 'u32');
+  assert.equal(readStyleU32(rec, STYLE_U32.FLAGS), 0);
 });
 
 test('StyleRecord helpers share float bits across u32/f32 views and int32 handles negative Z_INDEX', () => {
@@ -688,6 +705,8 @@ test('DECISIONS.md appends ADR-026 with all 2026-12-26 ironclad rulings and pres
     '腾讯云',
     '纯计算',
     '不做任何微信模拟器/真机校准',
+    'Muse Ember 1.1',
+    'DeepSeek V4.1 Flash',
     'Unsee K3.2 Flash',
     '里程碑汇报不停机',
     '40 分钟定时巡检',

@@ -110,7 +110,7 @@ export function validateAllContracts() {
     }
     seenIdx.add(idx);
     const kind = STYLE_U32_KIND[name];
-    if (!['enum', 'unit', 'float', 'int32', 'ref'].includes(kind)) {
+    if (!['enum', 'unit', 'float', 'int32', 'ref', 'u32'].includes(kind)) {
       errors.push(`STYLE_U32_KIND.${name} missing or invalid (${String(kind)})`);
     }
     if (kind === 'enum' || kind === 'unit') {
