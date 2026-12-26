@@ -48,6 +48,7 @@ export const WASM_MIGRATION_GAPS = Object.freeze([
   'text-measure-callback: 文本 run 宽度/行框需支持宿主注入的 measureTextRun 结果（每 run 的 width/height/lines[{x,y,w,h}] 输入数组），Rust 侧只做行内流排布与断行，不内置字体度量/TextBundle 编码。',
   'output-rich-boxes: 输出需要逐节点 border-box(x,y,w,h) + content-box(contentX/Y/W/H) + 行框列表 + scrollWidth + 祖先 overflow clipRect 交集 + 每盒 source 标记，现有 stride=12 SoA 列不含 lines/clipRect/scrollWidth。',
   'flex-basis-and-align-self: StyleRecord 无 flex-basis / align-self / align-content 槽位；内核若继续吃 80-word 记录，需要契约先加槽位或由宿主经侧表传入（当前 JS 通过 options.getFlexBasis 注入）。',
+  'grid-style-side-table: StyleRecord 无 grid-template-columns/rows、grid-auto-flow、grid-auto-columns/rows、grid-column/row 线与 span、align-self/justify-self 槽位；当前由宿主经 options.getGridStyle(node) 传入原始 CSS 声明对象，由 JS 网格算法消费，Rust 内核需契约补槽位或侧表。',
   'overlap-paint-order: 需要输出确定性绘制/命中序（含 position:fixed 逃逸 overflow 裁剪、absolute 按包含块 padding-box 定位且 clipRect 只沿包含块链交集），现有输出无裁剪/层叠语义字段。',
 ]);
 
@@ -134,7 +135,7 @@ export function probeWasmLayoutSupport(wasmBytes, options = {}) {
 
 /**
  * wasm 适配器接口（保留）。始终返回可用的 JS 引擎；wasm 探测结果写入 capabilities。
- * @param {{ wasmBytes?: any, WebAssemblyModule?: object, measureTextRun?: Function, getFlexBasis?: Function, getRootFontSize?: Function, rootFontSize?: number }} [options]
+ * @param {{ wasmBytes?: any, WebAssemblyModule?: object, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number }} [options]
  */
 export function createWasmLayoutAdapter(options = {}) {
   return createLayoutEngine(options);
@@ -142,7 +143,7 @@ export function createWasmLayoutAdapter(options = {}) {
 
 /**
  * 创建布局引擎。返回对象：
- *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis?, getRootFontSize?, rootFontSize? })`
+ *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis?, getGridStyle?, getRootFontSize?, rootFontSize? })`
  *     → `{ nodes: Map<node, LayoutBox>, source: 'js'|'wasm', stats }`
  *   - `getStats()` → `{ nodeCount, measuredTextNodes, layoutPasses }`
  *   - `resetStats()`
@@ -154,6 +155,7 @@ export function createLayoutEngine(options = {}) {
   const js = createJsLayout({
     measureTextRun: opts.measureTextRun,
     getFlexBasis: opts.getFlexBasis,
+    getGridStyle: opts.getGridStyle,
     getRootFontSize: opts.getRootFontSize,
     rootFontSize: opts.rootFontSize,
   });
