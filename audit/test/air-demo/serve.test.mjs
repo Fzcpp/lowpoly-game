@@ -73,6 +73,42 @@ test('serve: isPathInside resolves with explicit platform semantics, independent
   }
 });
 
+test('serve: isPathInside keeps relative dir working with absolute candidates (M549 r1)', async (t) => {
+  const prevCwd = process.cwd();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'air-relcwd-'));
+  t.after(() => {
+    process.chdir(prevCwd);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(tmp, 'assets'));
+  fs.writeFileSync(path.join(tmp, 'assets', 'hello.txt'), 'hello');
+  fs.mkdirSync(path.join(tmp, 'myfonts'));
+  fs.writeFileSync(path.join(tmp, 'myfonts', 'arial.ttf'), 'fake');
+  process.chdir(tmp);
+
+  // Relative baseDir + absolute candidate from host path.resolve must contain.
+  assert.equal(isPathInside('assets', path.resolve('assets', 'hello.txt')), true);
+  assert.equal(isPathInside('assets', path.resolve('assets', '..', 'outside.txt')), false);
+
+  const mounted = resolveRequestPath('/m/hello.txt', { mounts: [{ prefix: '/m', dir: 'assets' }] });
+  assert.equal(mounted.ok, true);
+  assert.equal(mounted.filePath, path.resolve(tmp, 'assets', 'hello.txt'));
+
+  const fonts = listAvailableFonts(['myfonts']);
+  assert.equal(fonts.length, 1);
+  assert.equal(fonts[0].name, 'arial.ttf');
+
+  // Win32 root-relative inputs anchor deterministically at C:\, never cwd drive.
+  assert.equal(isPathInside('\\foo', 'C:\\foo\\bar', 'win32'), true);
+  assert.equal(isPathInside('/foo', 'C:\\foo\\bar\\x.mjs', 'win32'), true);
+  assert.equal(isPathInside('\\foo', 'D:\\foo\\bar', 'win32'), false);
+  process.chdir(os.tmpdir());
+  assert.equal(isPathInside('\\foo', 'C:\\foo\\bar', 'win32'), true);
+  assert.equal(isPathInside('\\foo', 'D:\\foo\\bar', 'win32'), false);
+
+  process.chdir(prevCwd);
+});
+
 test('serve: resolveRequestPath maps root, demo, src and crates to correct roots', () => {
   const rootRes = resolveRequestPath('/');
   assert.equal(rootRes.ok, true);
