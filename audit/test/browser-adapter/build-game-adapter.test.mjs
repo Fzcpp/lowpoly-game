@@ -7,14 +7,22 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  DEFAULT_OVERRIDES_DIR,
   assertValidGameId,
   buildGameAdapter,
   injectOverlayScript,
+  loadGameOverrides,
   main,
   parseArgs,
   resolveGameEntry,
 } from '../../tools/browser-adapter/build-game-adapter.mjs';
-import { parseColor, parseLinearGradient } from '../../tools/browser-adapter/runtime/overlay.mjs';
+import {
+  parseBackgroundLayers,
+  parseColor,
+  parseLinearGradient,
+  parseRadialGradient,
+  resolveOriginalUrl,
+} from '../../tools/browser-adapter/runtime/overlay.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -269,4 +277,85 @@ test('parseColor / parseLinearGradient 纯函数', () => {
 
   assert.equal(parseLinearGradient('radial-gradient(circle, red, blue)'), null);
   assert.equal(parseLinearGradient('none'), null);
+});
+
+test('parseColor 支持 color(srgb ...) 浮点与百分比 alpha', () => {
+  const c = parseColor('color(srgb 0.498039 0.658824 0.788235 / 0.26)');
+  assert.ok(c, '应解析 color(srgb ...)');
+  assert.ok(Math.abs(c[0] * 255 - 127) < 0.5, `R≈127 实得 ${c[0] * 255}`);
+  assert.ok(Math.abs(c[1] * 255 - 168) < 0.5, `G≈168 实得 ${c[1] * 255}`);
+  assert.ok(Math.abs(c[2] * 255 - 201) < 0.5, `B≈201 实得 ${c[2] * 255}`);
+  assert.ok(Math.abs(c[3] - 0.26) < 1e-6, `alpha≈0.26 实得 ${c[3]}`);
+  const noAlpha = parseColor('color(srgb 1 0.5 0)');
+  assert.deepEqual(noAlpha, [1, 0.5, 0, 1]);
+  const pctAlpha = parseColor('color(srgb 0.2 0.4 0.6 / 26%)');
+  assert.ok(pctAlpha && Math.abs(pctAlpha[3] - 0.26) < 1e-6);
+  assert.deepEqual(parseColor('transparent'), [0, 0, 0, 0]);
+});
+
+test('无角度 linear-gradient 默认 180deg，不误把首个色标当角度', () => {
+  const g = parseLinearGradient('linear-gradient(rgba(255, 239, 177, 0.98), rgba(244, 196, 77, 0.98) 45%, rgba(205, 142, 32, 0.98))');
+  assert.ok(g, '应解析成功');
+  assert.equal(g.angleDeg, 180);
+  assert.equal(g.stops.length, 3);
+  assert.deepEqual(g.stops[0].color.slice(0, 3).map((v) => Math.round(v * 255)), [255, 239, 177]);
+  assert.equal(g.stops[0].pos, 0);
+  assert.ok(Math.abs(g.stops[1].pos - 0.45) < 1e-9);
+  assert.equal(g.stops[2].pos, 1);
+});
+
+test('多层 backgroundImage：radial + linear 合成保留底层 linear，不支持的层不丢', () => {
+  const bg = 'radial-gradient(circle at 50% 38%, color(srgb 0.498039 0.658824 0.788235 / 0.26), rgba(0,0,0,0) 68%), linear-gradient(160deg, rgb(28, 43, 63), rgb(10, 17, 26))';
+  const parsed = parseBackgroundLayers(bg);
+  assert.equal(parsed.allSupported, true);
+  assert.equal(parsed.layers.length, 2);
+  assert.deepEqual(parsed.layers.map((l) => l.kind), ['radial', 'linear']);
+  assert.ok(parsed.linear.length === 1);
+  assert.deepEqual(parsed.linear[0].stops[0].color.slice(0, 3).map((v) => Math.round(v * 255)), [28, 43, 63]);
+  assert.ok(parsed.linear[0].angleDeg === 160);
+
+  const r = parseRadialGradient('radial-gradient(circle at 50% 38%, rgba(255,255,255,0.5), rgba(0,0,0,0) 68%)');
+  assert.ok(r && Math.abs(r.cx - 0.5) < 1e-9 && Math.abs(r.cy - 0.38) < 1e-9);
+  assert.equal(r.shape, 'circle');
+
+  const bad = parseBackgroundLayers('url("card.png"), linear-gradient(rgb(1,2,3), rgb(4,5,6))');
+  assert.equal(bad.allSupported, false, '含 url() 层时不得宣称全支持');
+  assert.equal(bad.unsupported.length, 1);
+  assert.equal(bad.linear.length, 1, '底层 linear 仍保留');
+});
+
+test('overrides 接通：__audit/overrides.json 生成且修改输入配置会改变产物字节', (t) => {
+  const { gamesRoot, outRoot, tmp } = makeTwoGameRoot(t);
+  const ovDir = path.join(tmp, 'ov-input');
+  fs.mkdirSync(ovDir, { recursive: true });
+  assert.deepEqual(loadGameOverrides('boxhead'), {});
+
+  buildGameAdapter({ gameId: 'beta-game', gamesRoot, engineRoot: AUDIT_ROOT, outRoot, overridesDir: ovDir });
+  const ovFile = path.join(outRoot, 'beta-game', '__audit', 'overrides.json');
+  const before = fs.readFileSync(ovFile);
+  assert.deepEqual(JSON.parse(before.toString('utf8')), {});
+
+  writeText(path.join(ovDir, 'beta-game.json'), JSON.stringify({ textScale: 1.1, forceDomTextSelectors: ['.bad</script><script>alert(1)</script>'] }));
+  buildGameAdapter({ gameId: 'beta-game', gamesRoot, engineRoot: AUDIT_ROOT, outRoot, overridesDir: ovDir });
+  const after = fs.readFileSync(ovFile);
+  assert.notEqual(Buffer.compare(before, after), 0, '修改 overrides 输入必须改变产物字节');
+  assert.deepEqual(JSON.parse(after.toString('utf8')).textScale, 1.1);
+  const indexText = readText(path.join(outRoot, 'beta-game', 'index.html'));
+  assert.equal(indexText.includes('</script><script>alert(1)'), false, 'overrides 绝不内联进 HTML，index.html 保持严格单标签注入');
+  assert.equal((indexText.match(/<script\b/gi) || []).length, (readText(path.join(gamesRoot, 'beta-game', 'site', 'index.html')).match(/<script\b/gi) || []).length + 1);
+
+  // 默认未提供 overridesDir 时 9 款默认配置均解析为对象，默认产物也写 overrides.json。
+  assert.deepEqual(loadGameOverrides('alpha-game'), {});
+  buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: AUDIT_ROOT, outRoot });
+  assert.deepEqual(JSON.parse(readText(path.join(outRoot, 'alpha-game', '__audit', 'overrides.json'))), {});
+});
+
+test('切回原版 URL 解析与运行时标识', () => {
+  const u1 = resolveOriginalUrl('http://127.0.0.1:8080/site/audit/boxhead/__audit/overlay.mjs', 'boxhead', 'game.html');
+  assert.equal(new URL(u1).pathname, '/site/games/boxhead/game.html');
+  const u2 = resolveOriginalUrl('http://127.0.0.1:8080/custom/audit/clash-royale/__audit/overlay.mjs', 'clash-royale', 'game.html');
+  assert.equal(new URL(u2).pathname, '/custom/games/clash-royale/game.html');
+  const src = readText(RUNTIME_SRC);
+  assert.equal(src.includes('snapshotCount'), true, '应暴露 snapshotCount');
+  assert.equal(src.includes("filter((r) => r && r.occluded === true).length"), true, 'occludedTextCount 应按 occluded 统计');
 });

@@ -22,6 +22,7 @@
 //     index.html（内容 = 原 entry 原文 + 注入），原 game.html 等文件原样保留
 //   - scene.json（audit-adapter-project/1：gameId/entry/说明，无时间戳、无绝对路径）
 //   - __audit/overlay.mjs（自包含运行时，逐字节副本）
+//   - __audit/overrides.json（来自 tools/browser-adapter/overrides/<id>.json 的覆盖配置，缺省 {}）
 // stdout 成功时每款打印一行单行 JSON：{"game":"<id>","ok":true,"out":"<路径>"}
 // 失败非零退出，stderr 输出中文原因。产物不含构建时间，逐字节可复现。
 
@@ -98,8 +99,13 @@ export function resolveGameEntry({ gameId, gamesRoot, entryArg }) {
   return { gameDir, entry, title, lowpoly };
 }
 
-export function loadGameOverrides(gameId) {
-  const fileAbs = path.join(TOOL_DIR, 'overrides', gameId + '.json');
+export const DEFAULT_OVERRIDES_DIR = path.join(TOOL_DIR, 'overrides');
+export const OVERRIDES_REL = '__audit/overrides.json';
+
+export function loadGameOverrides(gameId, overridesDir) {
+  assertValidGameId(gameId);
+  const dir = overridesDir ? path.resolve(overridesDir) : DEFAULT_OVERRIDES_DIR;
+  const fileAbs = path.join(dir, gameId + '.json');
   if (!fs.existsSync(fileAbs)) return {};
   let parsed;
   try {
@@ -111,6 +117,16 @@ export function loadGameOverrides(gameId) {
     fail(`游戏 ${gameId} 的 overrides 配置必须是 JSON 对象：${toPosix(fileAbs)}`);
   }
   return parsed;
+}
+
+function sortJsonValue(value) {
+  if (Array.isArray(value)) return value.map(sortJsonValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const k of Object.keys(value).sort(codeUnitCompare)) out[k] = sortJsonValue(value[k]);
+    return out;
+  }
+  return value;
 }
 
 // 在原 HTML 的 </body> 前插入约定脚本；原 HTML 其余部分一字不动。
@@ -136,7 +152,7 @@ function listFilesSorted(dirAbs) {
   return out;
 }
 
-export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entryArg }) {
+export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entryArg, overridesDir }) {
   assertValidGameId(gameId);
   const outRootAbs = path.resolve(outRoot);
   const engineRootAbs = engineRoot ? path.resolve(engineRoot) : DEFAULT_ENGINE_ROOT;
@@ -156,6 +172,7 @@ export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entry
   if (!fs.existsSync(runtimeAbs)) {
     fail(`覆盖层运行时缺失：${toPosix(runtimeAbs)}`);
   }
+  const overrides = loadGameOverrides(gameId, overridesDir);
   void engineRootAbs;
 
   const gameOut = path.join(outRootAbs, gameId);
@@ -168,7 +185,7 @@ export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entry
   for (const abs of listFilesSorted(siteDir)) {
     const rel = path.relative(siteDir, abs);
     if (rel.toLowerCase().endsWith('.map')) continue;
-    if (rel === '__audit' + path.sep + 'overlay.mjs') continue;
+    if (rel === '__audit' || rel.startsWith('__audit' + path.sep)) continue;
     const dst = path.join(gameOut, rel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(abs, dst);
@@ -197,12 +214,15 @@ export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entry
     mode: 'audit-webgl2-ui-overlay-project',
     description: '自包含 Audit 适配项目：原游戏主界面（3D canvas 背景与 DOM 布局不变）由 Audit WebGL2 UI 覆盖层绘制面板与文字；图片/3D/SVG 元素保留原 DOM。',
     overlay: OVERLAY_REL,
+    overrides: OVERRIDES_REL,
     copiedFiles: copied,
   };
   fs.writeFileSync(path.join(gameOut, 'scene.json'), `${JSON.stringify(scene, null, 2)}\n`, 'utf8');
   const overlayOut = path.join(gameOut, '__audit', 'overlay.mjs');
   fs.mkdirSync(path.dirname(overlayOut), { recursive: true });
   fs.copyFileSync(runtimeAbs, overlayOut);
+  const overridesOut = path.join(gameOut, OVERRIDES_REL);
+  fs.writeFileSync(overridesOut, `${JSON.stringify(sortJsonValue(overrides), null, 2)}\n`, 'utf8');
 
   return {
     game: gameId,

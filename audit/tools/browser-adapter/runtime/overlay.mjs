@@ -11,6 +11,9 @@ const CANVAS_ID = 'audit-ui-canvas';
 const BADGE_ID = 'audit-ui-badge';
 const STYLE_ID = 'audit-ui-style';
 const KEEP_STYLE_ID = 'audit-ui-keep';
+const SNAP_STYLE_ID = 'audit-ui-snap';
+const SNAP_BLOCK_CSS = '*{transition:none!important;animation-play-state:paused!important}';
+const OVERLAY_MODULE_URL = (typeof import.meta !== 'undefined' && import.meta.url) ? import.meta.url : '';
 const MARK_B = 'data-au-b';
 const MARK_T = 'data-au-t';
 const MARK_KEEP = 'data-au-keep';
@@ -71,7 +74,7 @@ export function parseColor(value) {
     const a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
     return [r / 255, g / 255, b / 255, a];
   }
-  const cs = s.match(/^color\(\s*srgb\s+([^)]+)\)$/);
+  const cs = s.match(/^color\(\s*srgb\s+([^)]+)\)$/i);
   if (cs) {
     const parts = cs[1].replace('/', ' ').trim().split(/\s+/);
     if (parts.length >= 3) {
@@ -194,6 +197,101 @@ export function parseLinearGradient(value) {
   }
   stops.forEach((s, i) => { if (s.posPx === null || s.posPx === undefined) s.pos = pos[i]; });
   return { angleDeg: ((angleDeg % 360) + 360) % 360, stops };
+}
+
+export function parseRadialGradient(value) {
+  if (typeof value !== 'string') return null;
+  const m = value.trim().match(/^radial-gradient\(([\s\S]*)\)$/i);
+  if (!m) return null;
+  const parts = splitTopLevel(m[1], ',').map((x) => x.trim()).filter(Boolean);
+  if (!parts.length) return null;
+  let cx = 0.5; let cy = 0.5; let cxPx = null; let cyPx = null;
+  let rx = null; let ry = null; let shape = 'ellipse';
+  let startIdx = 0;
+  const first = parts[0];
+  const firstColor = parseStopColorToken(first).color;
+  if (!firstColor) {
+    startIdx = 1;
+    const atMatch = first.match(/\bat\b/i);
+    let shapePart = first;
+    let posPart = '';
+    if (atMatch) {
+      shapePart = first.slice(0, atMatch.index).trim();
+      posPart = first.slice(atMatch.index + atMatch[0].length).trim();
+    }
+    if (/circle/i.test(shapePart)) shape = 'circle';
+    if (posPart) {
+      const toks = posPart.split(/\s+/);
+      const parsePos = (t) => {
+        if (t.endsWith('%')) return { frac: parseFloat(t) / 100, px: null };
+        const v = parseFloat(t);
+        return Number.isFinite(v) ? { frac: null, px: v } : null;
+      };
+      const px = parsePos(toks[0]); const py = parsePos(toks[1] || toks[0]);
+      if (px && px.frac !== null) cx = px.frac; else if (px) cxPx = px.px;
+      if (py && py.frac !== null) cy = py.frac; else if (py) cyPx = py.px;
+    }
+    const sizeToks = shapePart.replace(/\b(circle|ellipse|closest-side|closest-corner|farthest-side|farthest-corner)\b/gi, ' ').trim().split(/\s+/).filter(Boolean);
+    if (sizeToks.length >= 2) {
+      rx = { kind: 'size', v: sizeToks[0] };
+      ry = { kind: 'size', v: sizeToks[1] };
+    } else if (sizeToks.length === 1) {
+      rx = { kind: 'size', v: sizeToks[0] };
+      ry = { kind: 'size', v: sizeToks[0] };
+    }
+  }
+  const stops = [];
+  for (let i = startIdx; i < parts.length; i += 1) {
+    const parsed = parseStopColorToken(parts[i]);
+    if (!parsed.color) return null;
+    const posMatch = parsed.rest.trim().match(/^(-?[\d.]+)(%|px)?/);
+    if (!posMatch) stops.push({ color: parsed.color, pos: null, posPx: null });
+    else if (posMatch[2] === 'px') stops.push({ color: parsed.color, pos: null, posPx: parseFloat(posMatch[1]) });
+    else if (posMatch[2] === '%') stops.push({ color: parsed.color, pos: parseFloat(posMatch[1]) / 100, posPx: null });
+    else { const pv = parseFloat(posMatch[1]); stops.push({ color: parsed.color, pos: pv <= 1 ? pv : pv / 100, posPx: null }); }
+  }
+  if (!stops.length) return null;
+  const pos = stops.map((st) => (st.posPx === null || st.posPx === undefined ? st.pos : null));
+  if (pos[0] === null) pos[0] = 0;
+  if (pos[pos.length - 1] === null) pos[pos.length - 1] = 1;
+  for (let i = 1; i < pos.length; i += 1) {
+    if (pos[i] !== null) continue;
+    let j = i;
+    while (j < pos.length && pos[j] === null) j += 1;
+    const p0 = pos[i - 1]; const p1 = pos[j] !== null ? pos[j] : 1;
+    for (let k = i; k < j; k += 1) pos[k] = p0 + ((p1 - p0) * (k - i + 1)) / (j - i + 1);
+    i = j;
+  }
+  stops.forEach((st, i) => { if (st.posPx === null || st.posPx === undefined) st.pos = pos[i]; });
+  return { cx, cy, cxPx, cyPx, rx, ry, shape, stops };
+}
+
+// 解析多层 backgroundImage（按顶层逗号切分，layers[0] 为 CSS 最上层）。
+export function parseBackgroundLayers(value) {
+  if (typeof value !== 'string' || !value.trim() || value.trim().toLowerCase() === 'none') {
+    return { layers: [], linear: [], radial: [], unsupported: [], allSupported: false };
+  }
+  const rawLayers = splitTopLevel(value, ',').map((x) => x.trim()).filter(Boolean);
+  const layers = [];
+  const linear = [];
+  const radial = [];
+  const unsupported = [];
+  for (const raw of rawLayers) {
+    const low = raw.toLowerCase();
+    if (low === 'none') continue;
+    if (low.startsWith('linear-gradient(')) {
+      const g = parseLinearGradient(raw);
+      if (g) { const l = { kind: 'linear', grad: g }; layers.push(l); linear.push(g); }
+      else unsupported.push(raw);
+    } else if (low.startsWith('radial-gradient(')) {
+      const g = parseRadialGradient(raw);
+      if (g) { const l = { kind: 'radial', grad: g }; layers.push(l); radial.push(g); }
+      else unsupported.push(raw);
+    } else {
+      unsupported.push(raw);
+    }
+  }
+  return { layers, linear, radial, unsupported, allSupported: unsupported.length === 0 && layers.length > 0 };
 }
 
 function resolvedStopPositions(grad, lenPx) {
@@ -495,7 +593,7 @@ function isSkippedSubtree(el, doc) {
   if (!el || el.nodeType !== 1) return true;
   const tag = el.tagName || '';
   if (SKIP_TAGS.has(tag)) return true;
-  if (el.id === CANVAS_ID || el.id === BADGE_ID || el.id === STYLE_ID || el.id === KEEP_STYLE_ID) return true;
+  if (el.id === CANVAS_ID || el.id === BADGE_ID || el.id === STYLE_ID || el.id === KEEP_STYLE_ID || el.id === SNAP_STYLE_ID) return true;
   if (el.closest && (el.closest('#' + BADGE_ID))) return true;
   void doc;
   return false;
@@ -556,39 +654,29 @@ function classifyBox(el, styles, rect, view) {
   const bgColor = parseColor(styles.backgroundColor);
   const hasBgColor = !!(bgColor && bgColor[3] > 0.01);
   const bgImage = styles.backgroundImage || '';
+  void view;
   if (hasVisibleRetainedDescendant(el)) {
     const hasVisibleBg = hasBgColor || (bgImage && bgImage !== 'none');
     return { kind: hasVisibleBg ? 'nativeBg' : 'none' };
   }
-  // clip-path / 切角 / ::before 切角内衬 / url 底图 / 径向或重复渐变：留 DOM 原生最还原
   if (styles.clipPath && styles.clipPath !== 'none') return { kind: 'nativeBg' };
+  const fills = [];
+  if (hasBgColor) fills.push({ kind: 'color', color: bgColor });
   if (bgImage && bgImage !== 'none') {
-    const layers = splitTopLevel(bgImage, ',');
-    for (const layer of layers) {
-      const l = layer.trim().toLowerCase();
-      if (!l.startsWith('linear-gradient(')) return { kind: 'nativeBg' };
+    const parsed = parseBackgroundLayers(bgImage);
+    if (!parsed.allSupported) {
+      return { kind: 'nativeBg' };
     }
-    const grads = [];
-    for (const layer of layers) {
-      const g = parseLinearGradient(layer.trim());
-      if (!g) return { kind: 'nativeBg' };
-      grads.push(g);
+    for (let i = parsed.layers.length - 1; i >= 0; i -= 1) {
+      const l = parsed.layers[i];
+      if (l.grad.stops.some((st) => st.color[3] > 0.01)) {
+        fills.push({ kind: l.kind, grad: l.grad });
+      }
     }
-    // 只有 linear-gradient 的层：若大面积遮罩且带 background-attachment 特殊值则留 DOM
-    if (hasVisibleRetainedDescendant(el) && rect.width * rect.height > view.innerWidth * view.innerHeight * 0.9) {
-      // 全屏 scrim 渐变在 overlay 上画（透明混合）与 DOM 等价，且不会盖住 canvas
-      return { kind: 'box', bgColor: null, grads: grads.reverse() };
-    }
-    const visibleGrads = grads.filter((g) => g.stops.some((s) => s.color[3] > 0.01));
-    if (visibleGrads.length) return { kind: 'box', bgColor: hasBgColor ? bgColor : null, grads: visibleGrads };
-    if (hasBgColor) return { kind: 'box', bgColor, grads: null };
-    return { kind: 'none' };
   }
-  if (hasBgColor) {
-    if (hasVisibleRetainedDescendant(el)) return { kind: 'nativeBg' };
-    return { kind: 'box', bgColor, grads: null };
-  }
-  return { kind: 'none' };
+  const paintable = fills.some((f) => (f.kind === 'color' ? f.color[3] > 0.01 : f.grad.stops.some((st) => st.color[3] > 0.01)));
+  if (!paintable) return { kind: 'none' };
+  return { kind: 'box', bgColor: hasBgColor ? bgColor : null, fills, paintable: true };
 }
 
 function matchAny(el, sels) {
@@ -910,6 +998,7 @@ function collectFrameData(doc, overrides) {
   const isInNativeModal = (el) => !!(el && el.closest && modals.some((m) => m === el || m.contains(el)));
 
   const boxes = [];
+  const candidateElements = [];
   const markB = [];
   const markT = [];
   const webglSegments = [];
@@ -1024,15 +1113,42 @@ function collectFrameData(doc, overrides) {
     if (rect.bottom < -400 || rect.top > view.innerHeight + 400 || rect.right < -400 || rect.left > view.innerWidth + 400) continue;
 
     const verdict = classifyBox(el, styles, rect, view);
-    if (verdict.kind === 'box' && !inSkipBox(el)) {
-      let hasDomNativeText = false;
-      for (const np of nativeTextParents) {
-        if (np !== el && el.contains(np)) { hasDomNativeText = true; break; }
-      }
-      if (hasDomNativeText) continue;
-      markB.push(el);
-      boxes.push({ rect: [rect.left, rect.top, rect.width, rect.height], styles, verdict, seq: boxes.length });
+    candidateElements.push({ el, rect, styles, verdict });
+  }
+
+  const nativeVisuals = [];
+  for (const c of candidateElements) {
+    if (c.verdict.kind === 'nativeBg') nativeVisuals.push({ el: c.el, rect: [c.rect.left, c.rect.top, c.rect.width, c.rect.height] });
+  }
+  for (const m of root.querySelectorAll('img, svg, video')) {
+    if (isSkippedSubtree(m) || isInNativeModal(m)) continue;
+    const r = m.getBoundingClientRect();
+    if (r.width >= 1 && r.height >= 1) nativeVisuals.push({ el: m, rect: [r.left, r.top, r.width, r.height] });
+  }
+
+  for (const c of candidateElements) {
+    const { el, rect, styles, verdict } = c;
+    if (verdict.kind !== 'box' || inSkipBox(el)) continue;
+    if (!verdict.paintable || !(styles.cumOpacity > 0.01)) continue;
+    const bRect = [rect.left, rect.top, rect.width, rect.height];
+    let occludedByNativeDom = false;
+    for (let i = 0; i < nativeVisuals.length; i += 1) {
+      const nv = nativeVisuals[i];
+      if (nv.el === el || isInNativeModal(nv.el)) continue;
+      if (nv.el.contains(el)) continue;
+      if (!intersectsRect(bRect, nv.rect)) continue;
+      const isDescendant = el.contains(nv.el);
+      const follows = isDescendant ? true : !!(el.compareDocumentPosition(nv.el) & 4);
+      if (follows) { occludedByNativeDom = true; break; }
     }
+    if (occludedByNativeDom) continue;
+    let hasDomNativeText = false;
+    for (const np of nativeTextParents) {
+      if (np !== el && el.contains(np)) { hasDomNativeText = true; break; }
+    }
+    if (hasDomNativeText) continue;
+    markB.push(el);
+    boxes.push({ rect: bRect, styles, verdict, seq: boxes.length });
   }
 
   // 给「全部直接可见文本节点都由 overlay 画」的元素打 data-au-t；
@@ -1104,6 +1220,61 @@ function mergeBatch(dst, src) {
   dst.box.push(...src.box);
 }
 
+function buildRadialRingQuads(grad, x, y, w, h, radius, op) {
+  const arr = emptyBatch();
+  const cx = grad.cxPx !== null && grad.cxPx !== undefined ? grad.cxPx : grad.cx * w;
+  const cy = grad.cyPx !== null && grad.cyPx !== undefined ? grad.cyPx : grad.cy * h;
+  let rx; let ry;
+  const resolveSize = (spec, base) => {
+    if (!spec || !spec.v) return null;
+    const v = String(spec.v);
+    if (v.endsWith('%')) return (parseFloat(v) / 100) * base;
+    const n = parseFloat(v);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  if (grad.shape === 'circle') {
+    const r = resolveSize(grad.rx, Math.max(w, h));
+    rx = r || Math.hypot(Math.max(cx, w - cx), Math.max(cy, h - cy));
+    ry = rx;
+  } else {
+    rx = resolveSize(grad.rx, w);
+    ry = resolveSize(grad.ry, h);
+    if (!rx || !ry) {
+      const fr = Math.hypot(Math.max(cx, w - cx), Math.max(cy, h - cy)) || Math.max(w, h);
+      rx = rx || fr;
+      ry = ry || fr;
+    }
+  }
+  const rings = 8;
+  const segs = 36;
+  const colAt = (px, py) => {
+    const dx = (px - cx) / Math.max(1, rx);
+    const dy = (py - cy) / Math.max(1, ry);
+    const t = clamp01(Math.hypot(dx, dy));
+    const col = gradientColorAt(grad, t, Math.max(rx, ry));
+    return [col[0], col[1], col[2], col[3] * op];
+  };
+  const pt = (rr, a) => {
+    const px = cx + Math.cos(a) * rx * rr;
+    const py = cy + Math.sin(a) * ry * rr;
+    return [x + px, y + py, px, py];
+  };
+  const dims = [w, h, radius];
+  for (let k = 0; k < rings; k += 1) {
+    const r0 = k / rings; const r1 = (k + 1) / rings;
+    for (let s = 0; s < segs; s += 1) {
+      const a0 = (s / segs) * Math.PI * 2;
+      const a1 = ((s + 1) / segs) * Math.PI * 2;
+      const p00 = pt(r0, a0); const p10 = pt(r1, a0); const p11 = pt(r1, a1); const p01 = pt(r0, a1);
+      const c00 = colAt(p00[2], p00[3]); const c10 = colAt(p10[2], p10[3]); const c11 = colAt(p11[2], p11[3]); const c01 = colAt(p01[2], p01[3]);
+      const quad = [[p00[0], p00[1]], [p10[0], p10[1]], [p11[0], p11[1]], [p01[0], p01[1]]];
+      const locs = [[p00[2], p00[3]], [p10[2], p10[3]], [p11[2], p11[3]], [p01[2], p01[3]]];
+      pushQuad(arr, quad, locs, [c00, c10, c11, c01], [dims, dims, dims, dims]);
+    }
+  }
+  return arr.pos.length ? [arr] : [];
+}
+
 function buildBoxQuads(item) {
   const { rect, styles, verdict } = item;
   const [x, y, w, h] = rect;
@@ -1111,8 +1282,18 @@ function buildBoxQuads(item) {
   const radius = cornerRadius(styles, { width: w, height: h });
   const op = styles.cumOpacity !== undefined ? styles.cumOpacity : styles.opacity;
   const out = [];
-  if (verdict.grads && verdict.grads.length) {
-    for (const grad of verdict.grads) {
+  const fills = verdict.fills || [];
+  for (const f of fills) {
+    if (f.kind === 'color') {
+      const base = f.color;
+      if (base[3] * op <= 0.001) continue;
+      const c = [base[0], base[1], base[2], base[3] * op];
+      const arr = emptyBatch();
+      const locals = [[0, 0], [w, 0], [w, h], [0, h]];
+      pushQuad(arr, [[x, y], [x + w, y], [x + w, y + h], [x, y + h]], locals, [c, c, c, c], locals.map(() => [w, h, radius]));
+      out.push(arr);
+    } else if (f.kind === 'linear') {
+      const grad = f.grad;
       const dir = gradientDirection(grad.angleDeg, w, h);
       const locals = [[0, 0], [w, 0], [w, h], [0, h]];
       const colors = locals.map(([lx, ly]) => {
@@ -1124,14 +1305,10 @@ function buildBoxQuads(item) {
       const quads = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
       pushQuad(arr, quads, locals, colors, locals.map(() => [w, h, radius]));
       out.push(arr);
+    } else if (f.kind === 'radial') {
+      const q = buildRadialRingQuads(f.grad, x, y, w, h, radius, op);
+      for (const itemQ of q) out.push(itemQ);
     }
-  } else if (verdict.bgColor) {
-    const base = verdict.bgColor;
-    const c = [base[0], base[1], base[2], base[3] * op];
-    const arr = emptyBatch();
-    const locals = [[0, 0], [w, 0], [w, h], [0, h]];
-    pushQuad(arr, [[x, y], [x + w, y], [x + w, y + h], [x, y + h]], locals, [c, c, c, c], locals.map(() => [w, h, radius]));
-    out.push(arr);
   }
   return out;
 }
@@ -1278,6 +1455,13 @@ class AuditOverlay {
     this.sampleCache = null;
     this.sampleAt = 0;
     this.inSnapshot = false;
+    this.snapshotCount = 0;
+    this.snapshotStyle = null;
+    this.backLink = null;
+    this.moduleUrl = OVERLAY_MODULE_URL;
+    this.baseUrl = (() => { try { return new URL('./', this.moduleUrl); } catch { return null; } })();
+    this.gameId = resolveGameId(this.view, this.moduleUrl);
+    this.entry = 'index.html';
     this.transformStrategy = 'dom-native-transform;backdrop-blur-dom-preserved;modal-subtree-dom-native';
   }
 
@@ -1298,6 +1482,12 @@ class AuditOverlay {
     keepStyle.textContent = '';
     (doc.head || doc.documentElement).appendChild(keepStyle);
     this.keepStyle = keepStyle;
+
+    const snapStyle = doc.createElement('style');
+    snapStyle.id = SNAP_STYLE_ID;
+    snapStyle.textContent = '';
+    (doc.head || doc.documentElement).appendChild(snapStyle);
+    this.snapshotStyle = snapStyle;
 
     const canvas = doc.createElement('canvas');
     canvas.id = CANVAS_ID;
@@ -1346,12 +1536,19 @@ class AuditOverlay {
     const label = doc.createElement('span');
     label.textContent = 'Audit UI · WebGL2';
     label.style.cssText = 'line-height:13px;pointer-events:none;';
-    const original = computeOriginalHref(this.view);
+    const original = computeOriginalHref(this.view, this.entry, this.gameId, this.moduleUrl);
     const back = doc.createElement('a');
     back.textContent = '切回原版';
     back.href = original;
     back.title = '切回原版：' + original;
     back.style.cssText = 'color:#35e0ff;text-decoration:none;cursor:pointer;line-height:13px;pointer-events:auto;';
+    this.backLink = back;
+    this.updateOriginalLink = () => {
+      if (!this.backLink) return;
+      const href = computeOriginalHref(this.view, this.entry, this.gameId, this.moduleUrl);
+      this.backLink.href = href;
+      this.backLink.title = '切回原版：' + href;
+    };
     const hall = doc.createElement('button');
     hall.type = 'button';
     hall.textContent = '大厅';
@@ -1368,17 +1565,36 @@ class AuditOverlay {
     badge.appendChild(hall);
     (doc.body || doc.documentElement).appendChild(badge);
     this.badge = badge;
+    this.loadMetadata();
+  }
+
+  async loadMetadata() {
+    const view = this.view;
+    const base = this.baseUrl;
+    if (!base || !view.fetch) return;
     try {
-      const view = this.view;
-      if (view.fetch) {
-        view.fetch('./scene.json').then((r) => (r && r.ok ? r.json() : null)).then((s) => {
-          if (s && typeof s.entry === 'string' && s.entry.trim() && !this.badgeRemoved) {
-            back.href = computeOriginalHref(view, s.entry.trim());
-            back.title = '切回原版：' + back.href;
-          }
-        }).catch(() => {});
+      const r = await view.fetch(new URL('overrides.json', base).href);
+      if (r && r.ok) {
+        const ov = await r.json();
+        if (ov && typeof ov === 'object' && !Array.isArray(ov)) {
+          const next = Object.assign({}, ov, (view.__AUDIT_UI_OVERRIDES__ && typeof view.__AUDIT_UI_OVERRIDES__ === 'object') ? view.__AUDIT_UI_OVERRIDES__ : {});
+          this.overrides = next;
+          this.markDirty();
+        }
       }
-    } catch { /* 忽略元数据读取失败 */ }
+    } catch { /* overrides.json 读取失败时保持默认 */ }
+    try {
+      const r = await view.fetch(new URL('../scene.json', base).href);
+      if (r && r.ok) {
+        const s = await r.json();
+        if (s && typeof s === 'object') {
+          const id = (typeof s.gameId === 'string' && s.gameId.trim()) ? s.gameId.trim() : ((typeof s.id === 'string' && s.id.trim()) ? s.id.trim() : '');
+          if (id) this.gameId = id;
+          if (typeof s.entry === 'string' && s.entry.trim()) this.entry = s.entry.trim().replace(/^\/+/, '');
+          if (typeof this.updateOriginalLink === 'function') this.updateOriginalLink();
+        }
+      }
+    } catch { /* scene.json 读取失败时保持 URL 推导默认值 */ }
   }
 
   clearMarks() {
@@ -1400,25 +1616,28 @@ class AuditOverlay {
       } catch { /* noop */ }
     }
     this.promoted = [];
-    if (this.keepStyle) this.keepStyle.textContent = '';
+  }
+
+  setSnapshotBlock(active) {
+    const st = this.snapshotStyle;
+    if (!st) return;
+    const next = active ? SNAP_BLOCK_CSS : '';
+    if (st.textContent !== next) st.textContent = next;
   }
 
   snapshotAndDraw() {
     if (this.inSnapshot) return;
     this.inSnapshot = true;
+    this.snapshotCount += 1;
     try {
+      this.setSnapshotBlock(true);
       this.clearMarks();
-      // 读取期临时禁过渡，保证拿到目标背景/文字色（同同步任务恢复，无可见闪烁）
       const doc = this.doc;
-      const blocker = doc.createElement('style');
-      blocker.textContent = '*{transition:none!important;animation-play-state:paused!important}';
-      (doc.head || doc.documentElement).appendChild(blocker);
-
       let frame;
       try {
         frame = collectFrameData(doc, this.overrides);
       } finally {
-        blocker.remove();
+        this.setSnapshotBlock(false);
       }
       this.lastFrame = frame;
 
@@ -1440,7 +1659,8 @@ class AuditOverlay {
           this.markedKeepAttrs.push({ el, attr });
         } catch { /* noop */ }
       }
-      this.keepStyle.textContent = keepRules.join('\n');
+      const keepCss = keepRules.join('\n');
+      if (this.keepStyle && this.keepStyle.textContent !== keepCss) this.keepStyle.textContent = keepCss;
 
       // 预建字形并上传纹理
       const runResults = frame.webglSegments.map((seg) => buildTextRun(seg, this.atlas, this.overrides));
@@ -1545,7 +1765,8 @@ class AuditOverlay {
       nonBlankSample: this.sampleCache,
       transformStrategy: this.transformStrategy,
       renderedText: this.renderedText,
-      occludedTextCount: this.lastFrame ? Math.max(0, this.lastFrame.webglSegments.length - this.renderedText.filter((r) => r.source === 'webgl').length) : 0,
+      occludedTextCount: this.renderedText.filter((r) => r && r.occluded === true).length,
+      snapshotCount: this.snapshotCount,
       getRenderedText: () => this.renderedText.slice(),
       refresh: () => { this.snapshotAndDraw(); },
     };
@@ -1589,9 +1810,23 @@ class AuditOverlay {
   isOwnNode(target) {
     let n = target;
     while (n) {
-      if (n === this.canvas || n === this.badge || n === this.styleEl || n === this.keepStyle) return true;
-      if (n.nodeType === 1 && (n.id === CANVAS_ID || n.id === BADGE_ID || n.id === STYLE_ID || n.id === KEEP_STYLE_ID)) return true;
+      if (n === this.canvas || n === this.badge || n === this.styleEl || n === this.keepStyle || n === this.snapshotStyle) return true;
+      if (n.nodeType === 1 && (n.id === CANVAS_ID || n.id === BADGE_ID || n.id === STYLE_ID || n.id === KEEP_STYLE_ID || n.id === SNAP_STYLE_ID)) return true;
       n = n.parentNode;
+    }
+    return false;
+  }
+
+  isOwnMutation(rec) {
+    if (!rec) return true;
+    if (this.isOwnNode(rec.target)) return true;
+    if (rec.type === 'attributes' && String(rec.attributeName || '').startsWith('data-au-')) return true;
+    if (rec.type === 'childList') {
+      const added = Array.from(rec.addedNodes || []);
+      const removed = Array.from(rec.removedNodes || []);
+      if (added.length || removed.length) {
+        return added.every((n) => this.isOwnNode(n)) && removed.every((n) => this.isOwnNode(n));
+      }
     }
     return false;
   }
@@ -1619,20 +1854,28 @@ class AuditOverlay {
   }
 }
 
-function resolveGameId(view) {
+export function resolveOriginalUrl(moduleUrl, gameId, entry) {
+  const e = String(entry || 'index.html').replace(/^\/+/, '') || 'index.html';
+  return new URL('../../../games/' + String(gameId || '') + '/' + e, String(moduleUrl || '')).href;
+}
+
+function resolveGameId(view, moduleUrl) {
   try {
-    if (view.__auditGameId) return String(view.__auditGameId);
-    const m = String((view.location && view.location.pathname) || '').match(/\/audit\/([^/]+)\//);
+    if (view && view.__auditGameId) return String(view.__auditGameId);
+    const m = String(moduleUrl || OVERLAY_MODULE_URL || '').match(/\/audit\/([^/]+)\/__audit\//);
     if (m) return m[1];
+    const m2 = String((view && view.location && view.location.pathname) || '').match(/\/audit\/([^/]+)\//);
+    if (m2) return m2[1];
   } catch { /* fallback */ }
   return '';
 }
 
-function computeOriginalHref(view, entryOverride) {
+function computeOriginalHref(view, entryOverride, gameId, moduleUrl) {
   try {
-    const entry = String(entryOverride || view.__auditEntry || 'index.html').replace(/^\/+/, '');
-    const id = resolveGameId(view);
-    if (id) return '../../games/' + id + '/' + entry;
+    const entry = String(entryOverride || (view && view.__auditEntry) || 'index.html').replace(/^\/+/, '');
+    const id = gameId || resolveGameId(view, moduleUrl);
+    const mod = moduleUrl || OVERLAY_MODULE_URL;
+    if (id && mod) return resolveOriginalUrl(mod, id, entry);
   } catch { /* fallback */ }
   return '../../games/';
 }
@@ -1660,8 +1903,7 @@ export function bootOverlay(doc) {
   const observer = new view.MutationObserver((records) => {
     let relevant = false;
     for (const rec of records) {
-      if (overlay.isOwnNode(rec.target)) continue;
-      if (rec.type === 'attributes' && String(rec.attributeName || '').startsWith('data-au-')) continue;
+      if (overlay.isOwnMutation(rec)) continue;
       relevant = true;
       break;
     }
@@ -1688,7 +1930,7 @@ export function bootOverlay(doc) {
     overlay.dirty = false;
     overlay.snapshotAndDraw();
     // 首屏入场 CSS 动画窗口内持续跟帧（2.5s），之后静默，靠事件/MutationObserver 唤醒
-    overlay.activeUntil = Date.now() + 2500;
+    overlay.activeUntil = Date.now() + 2000;
     overlay.scheduleFrame();
   } catch (err) {
     console.warn('[audit-overlay] 首帧绘制失败：', err);
