@@ -70,12 +70,17 @@
 // - Backing upload: explicit backing options (opts.canvasEl / opts.element / opts.mainCanvas /
 //   opts.source / opts.backing / host-canvas opts.canvas) delegate to the same runUpload path when
 //   opts.upload !== false, so dirty-version/frameId/markDirty skip semantics are unchanged; the entry
-//   returned by runUpload is the one bound for the draw (not the global primary entry). opts.backend
-//   alone (e.g. presentCtx.backend) is never an implicit upload request — it uploads only when
-//   opts.upload === true. Already-ready textures draw without re-uploading when no explicit backing
-//   is supplied; opts.upload === false disables upload entirely. Repeated explicit raw-host source
-//   draws reuse the ready entry until opts.upload === true, markDirty, a size change, or a
-//   frameId/version/dirty signal requests a check.
+//   returned by runUpload is the one bound for the draw (not the global primary entry). When an
+//   explicit backing is supplied without an explicit textureHandle/glTexture override, only that
+//   backing's entry may be bound: if it is missing or not ready (e.g. opts.upload === false before
+//   any upload, or a zero-size upload released its GPU storage) the draw throws TEXTURE_NOT_READY —
+//   it never falls back to the global primary texture (getTextureInfo()). Only calls with no backing
+//   option at all (presenter.draw(), { gl, viewport }, presentCtx whose boot already uploaded the
+//   main canvas) resolve through getTextureInfo(). opts.backend alone (e.g. presentCtx.backend) is
+//   never an implicit upload request — it uploads only when opts.upload === true. Already-ready
+//   textures draw without re-uploading when no explicit backing is supplied; opts.upload === false
+//   disables upload entirely. Repeated explicit raw-host source draws reuse the ready entry until
+//   opts.upload === true, markDirty, a size change, or a frameId/version/dirty signal requests a check.
 // - Program & geometry: lazily compiled once per presenter (reused across draws, deleted on dispose()):
 //   a GLSL ES 3.00 program (aPosition loc 0, aUv loc 1) + 4-vertex TRIANGLE_STRIP quad in a VAO (when
 //   createVertexArray/bindVertexArray exist) and ARRAY_BUFFER. Vertex UVs are bottom-left origin
@@ -1665,6 +1670,10 @@ export function createCanvasTexturePresenter(options = {}) {
     if (element) {
       const byElement = lookupEntryByElement(element);
       if (byElement && !byElement.disposed) return byElement;
+      // A raw host canvas passed via canvasEl/element resolves by canvas identity, not element
+      // identity (upload(elB, { backend }) stores entry.element = elB, entry.canvas = hostB).
+      const byElementCanvas = lookupEntryByCanvas(element.__raw || element) || lookupEntryByCanvas(element);
+      if (byElementCanvas && !byElementCanvas.disposed) return byElementCanvas;
     }
     const explicitCanvas = explicitBackingCanvas(opts);
     if (explicitCanvas) {
@@ -1673,6 +1682,17 @@ export function createCanvasTexturePresenter(options = {}) {
       if (byCanvas && !byCanvas.disposed) return byCanvas;
     }
     return null;
+  }
+
+  // An explicit backing was requested when a backing lookup key is present: an element/canvas
+  // option, or a backend paired with opts.upload === true (whose runUpload target entry is known).
+  // backend alone (presentCtx) or upload:false with backend only never count as explicit backing.
+  function hasExplicitBacking(opts) {
+    return Boolean(
+      explicitBackingElement(opts)
+      || explicitBackingCanvas(opts)
+      || (opts.upload === true && isBackendLike(opts.backend))
+    );
   }
 
   function canReuseReadyBackingEntry(opts, backing) {
@@ -1704,6 +1724,7 @@ export function createCanvasTexturePresenter(options = {}) {
     }
 
     const explicitTexture = opts.textureHandle || opts.glTexture || null;
+    const explicitBackingRequested = hasExplicitBacking(opts);
     let resolvedEntry = null;
     let resolvedHandle = null;
     if (!explicitTexture && opts.upload !== false) {
@@ -1732,22 +1753,28 @@ export function createCanvasTexturePresenter(options = {}) {
     }
     if (!explicitTexture && !resolvedHandle && !resolvedEntry) {
       const existingEntry = findUploadedEntryForBacking(opts);
-      if (existingEntry && existingEntry.ready) {
-        const existingHandle = getHandleForEntry(existingEntry, true);
-        if (existingHandle) {
-          resolvedEntry = existingEntry;
-          resolvedHandle = existingHandle;
+      if (existingEntry) {
+        // Keep the backing's own entry for info/diagnostics even when it is not ready, so an
+        // explicit-backing call never falls through to the global primary texture below.
+        resolvedEntry = existingEntry;
+        if (existingEntry.ready) {
+          const existingHandle = getHandleForEntry(existingEntry, true);
+          if (existingHandle) resolvedHandle = existingHandle;
         }
       }
     }
 
-    const info = resolvedEntry ? buildTextureInfoForEntry(resolvedEntry) : getTextureInfo();
+    const info = resolvedEntry
+      ? buildTextureInfoForEntry(resolvedEntry)
+      : (explicitBackingRequested ? buildTextureInfoForEntry(null) : getTextureInfo());
     const handle = explicitTexture || resolvedHandle || (info.ready ? info.handle : null);
     if (!handle) {
       const err = createCanvasHostError(
         Error,
         CODES.TEXTURE_NOT_READY,
-        'createCanvasTexturePresenter.draw: texture is not ready; call upload() with a non-empty backing first (or pass canvasEl/source to built-in draw to auto-upload, or backend with upload:true)',
+        explicitBackingRequested && !explicitTexture
+          ? 'createCanvasTexturePresenter.draw: explicit backing texture is not ready; call upload() with a non-empty backing first, or omit upload:false to auto-upload the requested backing — never substitutes another canvas texture'
+          : 'createCanvasTexturePresenter.draw: texture is not ready; call upload() with a non-empty backing first (or pass canvasEl/source to built-in draw to auto-upload, or backend with upload:true)',
         { ready: false },
       );
       recordError(err);

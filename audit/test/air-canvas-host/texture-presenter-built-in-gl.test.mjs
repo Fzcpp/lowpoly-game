@@ -1148,6 +1148,112 @@ test('M546-R1 P1-2 upload:false disables implicit upload and resolves existing e
   assert.equal(gl.callsTo('texSubImage2D').length, beforeSub);
 });
 
+test('M546-R2 explicit source/canvasEl/element with upload:false and not-ready target throws TEXTURE_NOT_READY, never binds primary A', () => {
+  const gl = createQuadGl();
+  const backend = createCanvasBackend({ createHostCanvas: createFakeHostCanvasFactory() });
+  const elA = createVirtualCanvasElement({ width: 32, height: 32 });
+  const elB = createVirtualCanvasElement({ width: 96, height: 48 });
+  backend.getContext(elA, '2d').fillRect(0, 0, 32, 32);
+  const ctxB = backend.getContext(elB, '2d');
+  ctxB.fillRect(0, 0, 96, 48);
+  const hostB = ctxB.canvas;
+  const presenter = createCanvasTexturePresenter({ gl, backend });
+  const rA = presenter.upload(elA, { backend, frameId: 1 });
+  assert.equal(rA.uploaded, true);
+  assert.equal(presenter.getTextureHandle(), rA.handle, 'A is the ready primary entry');
+  const drawsBefore = gl.draws.length;
+  const bindsABefore = gl.callsTo('bindTexture').filter((c) => c.args[1] === rA.handle).length;
+  const statsBefore = presenter.getStats();
+  const attempts = [
+    () => presenter.draw({ builtIn: true, source: hostB, upload: false }),
+    () => presenter.draw({ builtIn: true, canvasEl: hostB, upload: false }),
+    () => presenter.draw({ builtIn: true, source: elB, upload: false }),
+    () => presenter.draw({ builtIn: true, canvasEl: elB, upload: false }),
+    () => presenter.draw({ builtIn: true, element: elB, upload: false }),
+  ];
+  for (const attempt of attempts) {
+    assert.throws(attempt, (err) => err.code === CODES.TEXTURE_NOT_READY);
+  }
+  assert.equal(gl.draws.length, drawsBefore, 'no draw issued for a not-ready explicit backing');
+  assert.equal(
+    gl.callsTo('bindTexture').filter((c) => c.args[1] === rA.handle).length,
+    bindsABefore,
+    'primary A texture never bound for backing B by the rejected draws',
+  );
+  assert.equal(presenter.getStats().builtInDrawCalls, statsBefore.builtInDrawCalls);
+  assert.equal(presenter.getStats().uploadCalls, statsBefore.uploadCalls, 'upload:false never uploaded');
+  const out = presenter.draw({ builtIn: true });
+  assert.equal(out.ok, true);
+  assert.equal(out.handle, rA.handle, 'no-backing draw still resolves the primary texture');
+  assert.equal(out.width, 32);
+});
+
+test('M546-R2 previously uploaded backing made not-ready (zero-size) with upload:false throws TEXTURE_NOT_READY, never binds primary A', () => {
+  const gl = createQuadGl();
+  const presenter = createCanvasTexturePresenter({ gl });
+  const canvasA = createFakeHostCanvas(32, 32);
+  const canvasB = createFakeHostCanvas(96, 48);
+  const rA = presenter.upload(canvasA, { frameId: 1 });
+  const rB = presenter.upload(canvasB, { frameId: 1 });
+  assert.equal(rB.uploaded, true);
+  assert.notEqual(rB.handle, rA.handle);
+  canvasB.width = 0;
+  canvasB.height = 0;
+  const zero = presenter.upload(canvasB, { frameId: 2 });
+  assert.equal(zero.uploaded, false);
+  assert.equal(zero.reason, 'zero-size');
+  assert.equal(zero.handle, null);
+  const drawsBefore = gl.draws.length;
+  assert.throws(
+    () => presenter.draw({ builtIn: true, source: canvasB, upload: false }),
+    (err) => err.code === CODES.TEXTURE_NOT_READY,
+  );
+  assert.throws(
+    () => presenter.draw({ builtIn: true, canvasEl: canvasB, upload: false }),
+    (err) => err.code === CODES.TEXTURE_NOT_READY,
+  );
+  assert.equal(gl.draws.length, drawsBefore, 'not-ready explicit backing B draws nothing');
+  const rawBinds = gl.callsTo('bindTexture').filter((c) => c.args[1] === rA.handle);
+  assert.equal(rawBinds.length, 1, 'primary A handle only bound by its own upload path, never by the rejected draws');
+  const out = presenter.draw({ builtIn: true });
+  assert.equal(out.ok, true);
+  assert.equal(out.handle, rA.handle, 'no-backing draw still resolves the primary texture');
+});
+
+test('M546-R2 upload:false resolves ready explicit backing B consistently across source/canvasEl/element forms', () => {
+  const gl = createQuadGl();
+  const backend = createCanvasBackend({ createHostCanvas: createFakeHostCanvasFactory() });
+  const elA = createVirtualCanvasElement({ width: 32, height: 32 });
+  const elB = createVirtualCanvasElement({ width: 96, height: 48 });
+  backend.getContext(elA, '2d').fillRect(0, 0, 32, 32);
+  const ctxB = backend.getContext(elB, '2d');
+  ctxB.fillRect(0, 0, 96, 48);
+  const hostB = ctxB.canvas;
+  const presenter = createCanvasTexturePresenter({ gl, backend });
+  const rA = presenter.upload(elA, { backend, frameId: 1 });
+  const rB = presenter.upload(elB, { backend, frameId: 1 });
+  assert.equal(rB.uploaded, true);
+  assert.notEqual(rB.handle, rA.handle);
+  const subsBefore = gl.callsTo('texSubImage2D').length;
+  const forms = [
+    { builtIn: true, source: hostB, upload: false },
+    { builtIn: true, canvasEl: hostB, upload: false },
+    { builtIn: true, source: elB, upload: false },
+    { builtIn: true, canvasEl: elB, upload: false },
+    { builtIn: true, element: elB, upload: false },
+  ];
+  for (const form of forms) {
+    const out = presenter.draw(form);
+    assert.equal(out.ok, true);
+    assert.equal(out.handle, rB.handle);
+    assert.equal(out.width, 96);
+    assert.equal(out.height, 48);
+  }
+  assert.equal(gl.callsTo('texSubImage2D').length, subsBefore, 'upload:false never re-uploads a ready backing');
+  assert.equal(gl.draws.length, forms.length);
+  assert.ok(gl.draws.every((d) => d.texture === rB.handle), 'every form binds B, never primary A');
+});
+
 test('M546-R1 P2-1 drawBuiltIn/drawQuad/present aliases and draw() accept documented built-in options', () => {
   const gl = createQuadGl({ viewport: [0, 0, 200, 100] });
   const { presenter } = uploadOne(gl);
