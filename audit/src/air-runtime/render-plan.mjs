@@ -1,0 +1,1230 @@
+/**
+ * AIR runtime RenderPlan builder (pure functions; browser and host agnostic).
+ *
+ * `buildRenderPlan({ root, styleOf, layoutOf, fontGlyphsOf?, textRunsProvider?, resourceMap, sideTables, viewport })`
+ * walks the virtual node tree in paint order and emits an ordered item list plus summary tables:
+ *   - each element emits (1) optional shadow box, (2) background (gradient / texture / box) and border box,
+ *     then (3) its descendants;
+ *   - text nodes emit GLYPH items in the position of the text node;
+ *   - child paint order: negative zIndex children (ascending, stable), then zIndex 0 in tree order,
+ *     then positive zIndex children (ascending, stable).
+ *
+ * Coordinates: `layoutOf(node)` and text providers report in layout logical pixels; every emitted rect is
+ * converted to screen logical pixels with `viewport.scrollX/scrollY` subtracted. Rect arrays are [x, y, w, h].
+ *
+ * Style input: `styleOf(node)` may return either a frozen style contract record
+ * (`{ f32, u32 }` shared view, an ArrayBuffer or a typed view of STYLE_STRIDE_U32 words) or a plain resolved
+ * style object `{ bgColor, color, borderColor, borderWidth(s), radius, opacity, zIndex, display, visibility,
+ * overflowX/overflowY, transform/transformRef, shadow/shadowRef, gradient/gradRef, bgImage/bgImageResId, ... }`.
+ *
+ * Side tables: `sideTables = { shadow | shadows, transform | transforms, gradient | gradients }`; each table may be
+ * an array, a Map (or `{ get(handle) }`), a plain object keyed by handle, or a resolver function.
+ * Handle refs that are already inline objects are used directly. `auxHandle` in packed instances is the numeric
+ * handle index, or -1 when none / inline.
+ *
+ * Instance packing: `packRenderPlan(plan, { writeInstance? })` produces one 40-float instance per item, aligned to
+ * `air-contracts/instance-layout.mjs`:
+ *   aPosSize=[x,y,w,h] | aMatLoc1=[a,b,c,d] aMatLoc2=[tx,ty,0,0] | aRadius=[tl,tr,br,bl]
+ *   aColor=non-premultiplied RGBA 0..1 | aParams=[kind, texOrAtlasPage, auxHandle, flags]
+ *   aExtra=[aux0, opacity, aux2, aux3] (box: [borderWidth, opacity, shadowBlur, shadowSpread];
+ *     gradient: [stopCount, opacity, angle, radius]; texture: [opacity, 0, 0, 0];
+ *     glyph: [fontSize, opacity, letterSpacing, 0])
+ *   aBorderColor=RGBA 0..1 | aClipRect=[x,y,w,h] or [0,0,-1,0] when unclipped | aUVRect=[u0,v0,u1,v1].
+ */
+import {
+  AUX_NONE,
+  BORDER_STYLE,
+  DISPLAY,
+  OVERFLOW,
+  STYLE_STRIDE_U32,
+  STYLE_U32,
+  VISIBILITY,
+  readStyleF32,
+  readStyleI32,
+  readStyleU32,
+} from '../air-contracts/style-contract.mjs';
+import { NODE_FLAGS } from '../air-contracts/abi.mjs';
+import {
+  INSTANCE_STRIDE_FLOATS,
+  RENDER_KIND,
+  writeInstance,
+} from '../air-contracts/instance-layout.mjs';
+
+const IDENTITY_MATRIX = Object.freeze([1, 0, 0, 1, 0, 0]);
+const DEFAULT_UV = Object.freeze([0, 0, 1, 1]);
+const TRANSPARENT = Object.freeze([0, 0, 0, 0]);
+const DEFAULT_COLOR = Object.freeze([0, 0, 0, 1]);
+const ZERO4 = Object.freeze([0, 0, 0, 0]);
+const NO_CLIP = Object.freeze([0, 0, -1, 0]);
+const MAX_DEPTH = 512;
+
+const OVERFLOW_BY_NAME = Object.freeze({
+  visible: OVERFLOW.VISIBLE,
+  hidden: OVERFLOW.HIDDEN,
+  scroll: OVERFLOW.SCROLL,
+  auto: OVERFLOW.AUTO,
+  clip: OVERFLOW.CLIP,
+});
+
+const DISPLAY_BY_NAME = Object.freeze({
+  none: DISPLAY.NONE,
+  block: DISPLAY.BLOCK,
+  inline: DISPLAY.INLINE,
+  'inline-block': DISPLAY.INLINE_BLOCK,
+  flex: DISPLAY.FLEX,
+  'inline-flex': DISPLAY.INLINE_FLEX,
+  grid: DISPLAY.GRID,
+  'inline-grid': DISPLAY.INLINE_GRID,
+  contents: DISPLAY.CONTENTS,
+});
+
+const VISIBILITY_BY_NAME = Object.freeze({
+  visible: VISIBILITY.VISIBLE,
+  hidden: VISIBILITY.HIDDEN,
+  collapse: VISIBILITY.COLLAPSE,
+});
+
+const BORDER_STYLE_BY_NAME = Object.freeze({
+  none: BORDER_STYLE.NONE,
+  solid: BORDER_STYLE.SOLID,
+  dashed: BORDER_STYLE.DASHED,
+  dotted: BORDER_STYLE.DOTTED,
+});
+
+function finiteOr(value, fallback) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function clamp01(value) {
+  if (!(typeof value === 'number') || Number.isNaN(value)) return 0;
+  if (value < 0) return 0;
+  if (value > 1) return 1;
+  return value;
+}
+
+function enumFrom(value, map, fallback) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string') {
+    const key = value.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(map, key)) return map[key];
+  }
+  return fallback;
+}
+
+function exactInt(value, fallback) {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value);
+  return fallback;
+}
+
+/**
+ * Pure: normalize [x, y, w, h] from an array, typed view, or `{x,y,width,height}` / `{left,top,w,h}` object.
+ * Returns `{ x, y, w, h }` or null when any component is not finite.
+ */
+export function normalizeRect(raw) {
+  if (!raw) return null;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    if (raw.length < 4) return null;
+    const x = Number(raw[0]);
+    const y = Number(raw[1]);
+    const w = Number(raw[2]);
+    const h = Number(raw[3]);
+    if (![x, y, w, h].every(Number.isFinite)) return null;
+    return { x, y, w, h };
+  }
+  if (typeof raw === 'object') {
+    const x = raw.x !== undefined ? raw.x : (raw.left !== undefined ? raw.left : raw[0]);
+    const y = raw.y !== undefined ? raw.y : (raw.top !== undefined ? raw.top : raw[1]);
+    const w = raw.width !== undefined ? raw.width : (raw.w !== undefined ? raw.w : raw[2]);
+    const h = raw.height !== undefined ? raw.height : (raw.h !== undefined ? raw.h : raw[3]);
+    if (![x, y, w, h].every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
+    return { x, y, w, h };
+  }
+  return null;
+}
+
+/** Pure: normalize an RGBA color (arrays/typed views of 3-4 numbers or `{r,g,b,a}`) into clamped [r,g,b,a]. */
+export function normalizeColor4(raw, fallback = null) {
+  if (raw === null || raw === undefined) return fallback ? fallback.slice() : null;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    if (raw.length < 3) return fallback ? fallback.slice() : null;
+    const r = Number(raw[0]);
+    const g = Number(raw[1]);
+    const b = Number(raw[2]);
+    const a = raw.length >= 4 ? Number(raw[3]) : 1;
+    if (![r, g, b, a].every(Number.isFinite)) return fallback ? fallback.slice() : null;
+    return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
+  }
+  if (typeof raw === 'object') {
+    const r = raw.r !== undefined ? raw.r : raw.R;
+    const g = raw.g !== undefined ? raw.g : raw.G;
+    const b = raw.b !== undefined ? raw.b : raw.B;
+    const a = raw.a !== undefined ? raw.a : (raw.A !== undefined ? raw.A : (raw.alpha !== undefined ? raw.alpha : 1));
+    if (![r, g, b, a].every((n) => typeof n === 'number' && Number.isFinite(n))) {
+      return fallback ? fallback.slice() : null;
+    }
+    return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
+  }
+  return fallback ? fallback.slice() : null;
+}
+
+function normalizeUv(raw) {
+  if (!raw) return null;
+  if (!(Array.isArray(raw) || ArrayBuffer.isView(raw)) || raw.length < 4) return null;
+  const out = [];
+  for (let i = 0; i < 4; i++) {
+    const v = Number(raw[i]);
+    if (!Number.isFinite(v)) return null;
+    out.push(v);
+  }
+  return out;
+}
+
+function normalizeSides4(value, fallback) {
+  if (value === undefined || value === null) return fallback.slice();
+  if (typeof value === 'number') {
+    const v = finiteOr(value, fallback[0]);
+    return [v, v, v, v];
+  }
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    if (value.length >= 4) {
+      return [finiteOr(Number(value[0]), fallback[0]), finiteOr(Number(value[1]), fallback[1]), finiteOr(Number(value[2]), fallback[2]), finiteOr(Number(value[3]), fallback[3])];
+    }
+    if (value.length === 2) {
+      const a = finiteOr(Number(value[0]), fallback[0]);
+      const b = finiteOr(Number(value[1]), fallback[1]);
+      return [a, b, a, b];
+    }
+    if (value.length === 1) {
+      const a = finiteOr(Number(value[0]), fallback[0]);
+      return [a, a, a, a];
+    }
+  }
+  return fallback.slice();
+}
+
+function normalizeRadius(value) {
+  if (value === undefined || value === null) return ZERO4.slice();
+  if (typeof value === 'number') {
+    const v = Math.max(0, finiteOr(value, 0));
+    return [v, v, v, v];
+  }
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    if (value.length >= 4) {
+      return [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(value[i]), 0)));
+    }
+    if (value.length === 2) {
+      const a = Math.max(0, finiteOr(Number(value[0]), 0));
+      const b = Math.max(0, finiteOr(Number(value[1]), 0));
+      return [a, b, a, b];
+    }
+    if (value.length === 1) {
+      const a = Math.max(0, finiteOr(Number(value[0]), 0));
+      return [a, a, a, a];
+    }
+  }
+  return ZERO4.slice();
+}
+
+function normalizeMatrix(raw) {
+  if (!raw) return null;
+  let vals = null;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    vals = raw;
+  } else if (typeof raw === 'string') {
+    const match = /^matrix\(([^)]*)\)$/.exec(raw.trim());
+    if (match) vals = match[1].split(',').map((s) => Number(s.trim()));
+  } else if (typeof raw === 'object') {
+    if (raw.matrix !== undefined) return normalizeMatrix(raw.matrix);
+    vals = [raw.a !== undefined ? raw.a : raw[0], raw.b !== undefined ? raw.b : raw[1], raw.c !== undefined ? raw.c : raw[2], raw.d !== undefined ? raw.d : raw[3], raw.tx !== undefined ? raw.tx : (raw.e !== undefined ? raw.e : raw[4]), raw.ty !== undefined ? raw.ty : (raw.f !== undefined ? raw.f : raw[5])];
+  }
+  if (!vals || vals.length !== 6) return null;
+  const out = [];
+  for (let i = 0; i < 6; i++) {
+    const v = Number(vals[i]);
+    if (!Number.isFinite(v)) return null;
+    out.push(v);
+  }
+  return out;
+}
+
+function isStyleRecord(raw) {
+  if (!raw || typeof raw !== 'object') return false;
+  if (raw instanceof ArrayBuffer) return raw.byteLength >= STYLE_STRIDE_U32 * 4;
+  if (ArrayBuffer.isView(raw)) return raw.byteLength >= STYLE_STRIDE_U32 * 4;
+  return Boolean(raw.f32 && raw.u32 && typeof raw.f32.length === 'number');
+}
+
+function refValue(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'number' && (!Number.isFinite(value) || value < 0 || value === AUX_NONE)) return null;
+  return value;
+}
+
+function defaultNormalizedStyle() {
+  return {
+    bgColor: [0, 0, 0, 0],
+    color: [0, 0, 0, 1],
+    borderColor: [0, 0, 0, 1],
+    borderWidths: [0, 0, 0, 0],
+    borderWidth: 0,
+    borderStyle: BORDER_STYLE.NONE,
+    radius: [0, 0, 0, 0],
+    opacity: 1,
+    zIndex: 0,
+    display: DISPLAY.BLOCK,
+    visibility: VISIBILITY.VISIBLE,
+    overflowX: OVERFLOW.VISIBLE,
+    overflowY: OVERFLOW.VISIBLE,
+    transform: null,
+    transformRef: null,
+    shadowRef: null,
+    gradRef: null,
+    bgImageResId: null,
+    backdropBlur: 0,
+    flags: 0,
+    fontSize: 16,
+    letterSpacing: 0,
+    fontFamilyStrId: null,
+  };
+}
+
+function normalizeStyleRecord(record) {
+  const f = (i) => readStyleF32(record, i);
+  const u = (i) => readStyleU32(record, i);
+  const i32 = (i) => readStyleI32(record, i);
+  const borderWidths = [
+    Math.max(0, finiteOr(f(STYLE_U32.BT), 0)),
+    Math.max(0, finiteOr(f(STYLE_U32.BR), 0)),
+    Math.max(0, finiteOr(f(STYLE_U32.BB), 0)),
+    Math.max(0, finiteOr(f(STYLE_U32.BL), 0)),
+  ];
+  return {
+    bgColor: [clamp01(f(STYLE_U32.BG_COLOR_R)), clamp01(f(STYLE_U32.BG_COLOR_G)), clamp01(f(STYLE_U32.BG_COLOR_B)), clamp01(f(STYLE_U32.BG_COLOR_A))],
+    color: [clamp01(f(STYLE_U32.COLOR_R)), clamp01(f(STYLE_U32.COLOR_G)), clamp01(f(STYLE_U32.COLOR_B)), clamp01(f(STYLE_U32.COLOR_A))],
+    borderColor: [clamp01(f(STYLE_U32.BORDER_COLOR_R)), clamp01(f(STYLE_U32.BORDER_COLOR_G)), clamp01(f(STYLE_U32.BORDER_COLOR_B)), clamp01(f(STYLE_U32.BORDER_COLOR_A))],
+    borderWidths,
+    borderWidth: Math.max(borderWidths[0], borderWidths[1], borderWidths[2], borderWidths[3]),
+    borderStyle: u(STYLE_U32.BORDER_STYLE),
+    radius: [
+      Math.max(0, finiteOr(f(STYLE_U32.RADIUS_TL), 0)),
+      Math.max(0, finiteOr(f(STYLE_U32.RADIUS_TR), 0)),
+      Math.max(0, finiteOr(f(STYLE_U32.RADIUS_BR), 0)),
+      Math.max(0, finiteOr(f(STYLE_U32.RADIUS_BL), 0)),
+    ],
+    opacity: clamp01(f(STYLE_U32.OPACITY)),
+    zIndex: i32(STYLE_U32.Z_INDEX),
+    display: u(STYLE_U32.DISPLAY),
+    visibility: u(STYLE_U32.VISIBILITY),
+    overflowX: u(STYLE_U32.OVERFLOW_X),
+    overflowY: u(STYLE_U32.OVERFLOW_Y),
+    transform: normalizeMatrix(refValue(u(STYLE_U32.TRANSFORM_REF))),
+    transformRef: refValue(u(STYLE_U32.TRANSFORM_REF)),
+    shadowRef: refValue(u(STYLE_U32.AUX_SHADOW_REF)),
+    gradRef: refValue(u(STYLE_U32.GRAD_REF)),
+    bgImageResId: refValue(u(STYLE_U32.BG_IMAGE_RES_ID)),
+    backdropBlur: Math.max(0, finiteOr(f(STYLE_U32.BACKDROP_BLUR), 0)),
+    flags: u(STYLE_U32.FLAGS),
+    fontSize: Math.max(0, finiteOr(f(STYLE_U32.FONT_SIZE), 16)),
+    letterSpacing: finiteOr(f(STYLE_U32.LETTER_SPACING), 0),
+    fontFamilyStrId: refValue(u(STYLE_U32.FONT_FAMILY_STR_ID)),
+  };
+}
+
+/**
+ * Pure: normalize a plain resolved style object or a style contract record into a uniform descriptor.
+ */
+export function normalizeStyle(raw) {
+  if (!raw || typeof raw !== 'object') return defaultNormalizedStyle();
+  if (isStyleRecord(raw)) return normalizeStyleRecord(raw);
+  const s = raw;
+  const borderWidths = normalizeSides4(
+    s.borderWidths !== undefined ? s.borderWidths : (s.borderWidth !== undefined ? s.borderWidth : [s.borderWidthTop, s.borderWidthRight, s.borderWidthBottom, s.borderWidthLeft]),
+    ZERO4,
+  ).map((v) => Math.max(0, v));
+  const borderWidth = Math.max(borderWidths[0], borderWidths[1], borderWidths[2], borderWidths[3]);
+  const borderStyle = s.borderStyle !== undefined
+    ? enumFrom(s.borderStyle, BORDER_STYLE_BY_NAME, BORDER_STYLE.NONE)
+    : (borderWidth > 0 ? BORDER_STYLE.SOLID : BORDER_STYLE.NONE);
+  let transform = null;
+  let transformRef = null;
+  if (s.transform !== undefined && s.transform !== null) {
+    transform = normalizeMatrix(s.transform);
+    if (!transform && typeof s.transform === 'number') transformRef = refValue(s.transform);
+  }
+  if (s.transformRef !== undefined && s.transformRef !== null) {
+    transformRef = refValue(s.transformRef);
+  }
+  const shadowRef = s.shadowRef !== undefined ? refValue(s.shadowRef) : refValue(s.shadow);
+  const gradRef = s.gradRef !== undefined
+    ? refValue(s.gradRef)
+    : (s.gradientRef !== undefined ? refValue(s.gradientRef) : (s.gradient !== undefined ? refValue(s.gradient) : refValue(s.backgroundGradient)));
+  const bgImageResId = s.bgImageResId !== undefined
+    ? refValue(s.bgImageResId)
+    : (s.backgroundImage !== undefined ? refValue(s.backgroundImage) : refValue(s.bgImage));
+  return {
+    bgColor: normalizeColor4(s.bgColor !== undefined ? s.bgColor : (s.backgroundColor !== undefined ? s.backgroundColor : s.background), [0, 0, 0, 0]),
+    color: normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR),
+    borderColor: normalizeColor4(s.borderColor, [0, 0, 0, 1]),
+    borderWidths,
+    borderWidth,
+    borderStyle,
+    radius: normalizeRadius(s.radius !== undefined ? s.radius : s.borderRadius),
+    opacity: clamp01(finiteOr(s.opacity, 1)),
+    zIndex: exactInt(s.zIndex, 0),
+    display: enumFrom(s.display, DISPLAY_BY_NAME, DISPLAY.BLOCK),
+    visibility: enumFrom(s.visibility, VISIBILITY_BY_NAME, VISIBILITY.VISIBLE),
+    overflowX: enumFrom(s.overflowX !== undefined ? s.overflowX : s.overflow, OVERFLOW_BY_NAME, OVERFLOW.VISIBLE),
+    overflowY: enumFrom(s.overflowY !== undefined ? s.overflowY : s.overflow, OVERFLOW_BY_NAME, OVERFLOW.VISIBLE),
+    transform,
+    transformRef,
+    shadowRef,
+    gradRef,
+    bgImageResId,
+    backdropBlur: Math.max(0, finiteOr(s.backdropBlur, 0)),
+    flags: exactInt(s.flags, 0),
+    fontSize: Math.max(0, finiteOr(s.fontSize, 16)),
+    letterSpacing: finiteOr(s.letterSpacing, 0),
+    fontFamilyStrId: refValue(s.fontFamilyStrId),
+  };
+}
+
+/** Pure: normalize a viewport descriptor; scroll offsets default to 0 and are subtracted from layout coords. */
+export function normalizeViewport(raw) {
+  const v = raw && typeof raw === 'object' ? raw : {};
+  return {
+    width: Math.max(0, finiteOr(v.width, 0)),
+    height: Math.max(0, finiteOr(v.height, 0)),
+    scrollX: finiteOr(v.scrollX, 0),
+    scrollY: finiteOr(v.scrollY, 0),
+    dpr: finiteOr(v.dpr, 1),
+  };
+}
+
+function resolveSideRef(sideTables, kind, ref) {
+  if (ref === undefined || ref === null) return null;
+  if (typeof ref === 'object') return ref;
+  if (typeof ref !== 'number' || !Number.isFinite(ref) || ref < 0 || ref === AUX_NONE) return null;
+  if (!sideTables) return null;
+  const keys = kind === 'gradient' ? ['gradient', 'gradients', 'grad'] : (kind === 'shadow' ? ['shadow', 'shadows'] : ['transform', 'transforms']);
+  for (const key of keys) {
+    const table = sideTables[key];
+    if (table === undefined || table === null) continue;
+    if (typeof table === 'function') {
+      const value = table(ref);
+      if (value !== undefined && value !== null) return value;
+      continue;
+    }
+    if (Array.isArray(table) || ArrayBuffer.isView(table)) {
+      const value = table[ref];
+      if (value !== undefined && value !== null) return value;
+      continue;
+    }
+    if (typeof table.get === 'function') {
+      const value = table.get(ref);
+      if (value !== undefined && value !== null) return value;
+      continue;
+    }
+    if (typeof table === 'object' && Object.prototype.hasOwnProperty.call(table, ref)) {
+      const value = table[ref];
+      if (value !== undefined && value !== null) return value;
+    }
+  }
+  return null;
+}
+
+function numericHandle(ref) {
+  return typeof ref === 'number' && Number.isInteger(ref) && ref >= 0 && ref !== AUX_NONE ? ref : -1;
+}
+
+function normalizeShadow(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    return {
+      x: finiteOr(Number(raw[0]), 0),
+      y: finiteOr(Number(raw[1]), 0),
+      blur: Math.max(0, finiteOr(Number(raw[2]), 0)),
+      spread: finiteOr(Number(raw[3]), 0),
+      color: normalizeColor4(raw[4], [0, 0, 0, 0.5]),
+    };
+  }
+  return {
+    x: finiteOr(raw.x !== undefined ? raw.x : raw.offsetX, 0),
+    y: finiteOr(raw.y !== undefined ? raw.y : raw.offsetY, 0),
+    blur: Math.max(0, finiteOr(raw.blur !== undefined ? raw.blur : raw.blurRadius, 0)),
+    spread: finiteOr(raw.spread, 0),
+    color: normalizeColor4(raw.color, [0, 0, 0, 0.5]),
+  };
+}
+
+function normalizeGradient(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const kindRaw = raw.kind !== undefined ? raw.kind : raw.type;
+  const kind = kindRaw === 'radial' ? 'radial' : 'linear';
+  const stopsRaw = Array.isArray(raw.stops) ? raw.stops : [];
+  const stops = [];
+  for (const stop of stopsRaw) {
+    if (Array.isArray(stop) && stop.length >= 2) {
+      stops.push({ offset: clamp01(finiteOr(Number(stop[0]), 0)), color: normalizeColor4(stop[1], [0, 0, 0, 1]) });
+    } else if (stop && typeof stop === 'object') {
+      const offset = stop.offset !== undefined ? stop.offset : (stop.position !== undefined ? stop.position : stop.pos);
+      stops.push({ offset: clamp01(finiteOr(offset, 0)), color: normalizeColor4(stop.color, [0, 0, 0, 1]) });
+    }
+  }
+  return {
+    kind,
+    stops,
+    angle: finiteOr(raw.angle, 0),
+    radius: finiteOr(raw.radius, 0),
+  };
+}
+
+function attributeOf(node, name) {
+  const attrs = node.attributes;
+  if (!attrs) return null;
+  if (typeof attrs.get === 'function') {
+    const direct = attrs.get(name);
+    if (direct !== undefined && direct !== null) return direct;
+    const upper = attrs.get(name.toUpperCase());
+    if (upper !== undefined && upper !== null) return upper;
+    return null;
+  }
+  if (typeof attrs === 'object') {
+    if (attrs[name] !== undefined && attrs[name] !== null) return attrs[name];
+    if (attrs[name.toUpperCase()] !== undefined && attrs[name.toUpperCase()] !== null) return attrs[name.toUpperCase()];
+  }
+  return null;
+}
+
+function normalizeResource(raw, key) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const page = Math.trunc(raw);
+    return { resourceId: key, textureRef: page, page, uvRect: null, src: typeof key === 'string' ? key : null };
+  }
+  if (typeof raw === 'string') {
+    return { resourceId: key, textureRef: 0, page: 0, uvRect: null, src: raw };
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  const textureRef = raw.textureRef !== undefined ? raw.textureRef : (raw.page !== undefined ? raw.page : (raw.atlasPage !== undefined ? raw.atlasPage : (raw.texPage !== undefined ? raw.texPage : (raw.texture !== undefined ? raw.texture : null))));
+  const src = raw.src !== undefined ? raw.src : (raw.href !== undefined ? raw.href : (typeof key === 'string' ? key : null));
+  if (textureRef === null && src === null) return null;
+  const page = raw.page !== undefined ? exactInt(raw.page, 0) : (typeof textureRef === 'number' ? exactInt(textureRef, 0) : 0);
+  return {
+    resourceId: key,
+    textureRef: textureRef === null ? 0 : textureRef,
+    page,
+    uvRect: normalizeUv(raw.uvRect !== undefined ? raw.uvRect : (raw.uvs !== undefined ? raw.uvs : raw.uv)),
+    src,
+    width: finiteOr(raw.width, null),
+    height: finiteOr(raw.height, null),
+  };
+}
+
+function resolveResource(resourceMap, key) {
+  if (!resourceMap || key === null || key === undefined) return null;
+  if (key && typeof key === 'object') {
+    const inner = key.resourceId !== undefined ? key.resourceId : (key.id !== undefined ? key.id : key.res);
+    if (inner !== undefined) return resolveResource(resourceMap, inner);
+    return normalizeResource(key, inner === undefined ? null : inner);
+  }
+  let raw;
+  if (resourceMap instanceof Map) {
+    if (resourceMap.has(key)) raw = resourceMap.get(key);
+  } else if (Array.isArray(resourceMap) || ArrayBuffer.isView(resourceMap)) {
+    if (typeof key === 'number' && Number.isInteger(key) && key >= 0) raw = resourceMap[key];
+    else if (typeof key === 'string' && /^\d+$/.test(key)) raw = resourceMap[Number(key)];
+  } else if (typeof resourceMap === 'object') {
+    if (Object.prototype.hasOwnProperty.call(resourceMap, key)) raw = resourceMap[key];
+    else if (typeof resourceMap.get === 'function') raw = resourceMap.get(key);
+    else if (typeof key === 'string' && resourceMap.bySrc && Object.prototype.hasOwnProperty.call(resourceMap.bySrc, key)) raw = resourceMap.bySrc[key];
+  }
+  if (raw === undefined || raw === null) return null;
+  return normalizeResource(raw, key);
+}
+
+function intersectRect(a, b) {
+  const x = Math.max(a.x, b.x);
+  const y = Math.max(a.y, b.y);
+  const right = Math.min(a.x + a.w, b.x + b.w);
+  const bottom = Math.min(a.y + a.h, b.y + b.h);
+  return { x, y, w: Math.max(0, right - x), h: Math.max(0, bottom - y) };
+}
+
+function rectIntersectsClip(screenRect, clip) {
+  if (!clip) return true;
+  if (screenRect[2] <= 0 || screenRect[3] <= 0) return false;
+  if (clip[2] <= 0 || clip[3] <= 0) return false;
+  return screenRect[0] < clip[0] + clip[2] && screenRect[0] + screenRect[2] > clip[0]
+    && screenRect[1] < clip[1] + clip[3] && screenRect[1] + screenRect[3] > clip[1];
+}
+
+function toScreenRect(rect, viewport) {
+  return [rect.x - viewport.scrollX, rect.y - viewport.scrollY, rect.w, rect.h];
+}
+
+function contentClipRect(rect, style, parentClip) {
+  const clips = style.overflowX !== OVERFLOW.VISIBLE || style.overflowY !== OVERFLOW.VISIBLE;
+  if (!clips) return parentClip;
+  const [top, right, bottom, left] = style.borderWidths;
+  const own = {
+    x: rect.x + left,
+    y: rect.y + top,
+    w: Math.max(0, rect.w - left - right),
+    h: Math.max(0, rect.h - top - bottom),
+  };
+  return parentClip ? intersectRect(own, parentClip) : own;
+}
+
+function isTextNode(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.nodeType === 3) return true;
+  return node.tagName === '#TEXT' || node.tagName === '#TEXT_NODE';
+}
+
+function nodeIdOf(node) {
+  if (!node || typeof node !== 'object') return -1;
+  if (Number.isInteger(node.nodeId) && node.nodeId >= 0) return node.nodeId;
+  if (Number.isInteger(node.id) && node.id >= 0) return node.id;
+  return -1;
+}
+
+function childrenOf(node) {
+  if (!node || typeof node !== 'object') return [];
+  if (Array.isArray(node.childNodes)) return node.childNodes;
+  if (Array.isArray(node.children)) return node.children;
+  return [];
+}
+
+function codePointLength(text) {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+    }
+    count++;
+  }
+  return count;
+}
+
+function normalizeGlyph(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  let rect = normalizeRect(raw.rect);
+  if (!rect) {
+    const x = raw.x !== undefined ? raw.x : raw.left;
+    const y = raw.y !== undefined ? raw.y : raw.top;
+    const w = raw.width !== undefined ? raw.width : raw.w;
+    const h = raw.height !== undefined ? raw.height : raw.h;
+    rect = normalizeRect([x, y, w, h]);
+  }
+  if (!rect || rect.w <= 0 || rect.h <= 0) return null;
+  const textureRef = raw.textureRef !== undefined
+    ? raw.textureRef
+    : (raw.page !== undefined ? raw.page : (raw.atlasPage !== undefined ? raw.atlasPage : (raw.texPage !== undefined ? raw.texPage : null)));
+  return {
+    rect,
+    uvs: normalizeUv(raw.uvs !== undefined ? raw.uvs : (raw.glyphUvs !== undefined ? raw.glyphUvs : raw.uvRect)),
+    textureRef,
+  };
+}
+
+function boundsOfGlyphs(glyphs) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const g of glyphs) {
+    minX = Math.min(minX, g.rect.x);
+    minY = Math.min(minY, g.rect.y);
+    maxX = Math.max(maxX, g.rect.x + g.rect.w);
+    maxY = Math.max(maxY, g.rect.y + g.rect.h);
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY) || maxX <= minX || maxY <= minY) return null;
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+}
+
+function looksLikeGlyphEntry(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (value.text !== undefined || value.glyphs !== undefined || value.runs !== undefined) return false;
+  if (value.textContent !== undefined) return false;
+  return value.rect !== undefined || value.x !== undefined || value.uvs !== undefined || value.glyphUvs !== undefined || value.page !== undefined;
+}
+
+function normalizeTextRuns(node, raw, fallbackRect) {
+  if (raw === null || raw === undefined) return [];
+  let container;
+  if (Array.isArray(raw)) {
+    if (raw.length > 0 && raw.every((entry) => looksLikeGlyphEntry(entry))) {
+      container = { runs: [{ glyphs: raw }] };
+    } else {
+      container = { runs: raw };
+    }
+  } else if (typeof raw === 'string') {
+    container = { runs: [{ text: raw }] };
+  } else if (typeof raw === 'object') {
+    if (Array.isArray(raw.runs)) container = raw;
+    else if (Array.isArray(raw.glyphs)) container = { runs: [raw] };
+    else container = { runs: [raw] };
+  } else {
+    return [];
+  }
+  const runs = [];
+  for (const rawRun of container.runs) {
+    let run = rawRun;
+    if (typeof rawRun === 'string') run = { text: rawRun };
+    if (!run || typeof run !== 'object') continue;
+    const glyphs = [];
+    if (Array.isArray(run.glyphs)) {
+      for (const rawGlyph of run.glyphs) {
+        const g = normalizeGlyph(rawGlyph);
+        if (g) glyphs.push(g);
+      }
+    }
+    const text = typeof run.text === 'string' ? run.text : (typeof node.textContent === 'string' ? node.textContent : '');
+    const rect = normalizeRect(run.rect) || boundsOfGlyphs(glyphs) || fallbackRect;
+    if (!rect) continue;
+    if (rect.w <= 0 || rect.h <= 0) continue;
+    if (!text && glyphs.length === 0) continue;
+    let glyphCount;
+    if (Number.isInteger(run.glyphCount) && run.glyphCount >= 0) glyphCount = run.glyphCount;
+    else if (glyphs.length > 0) glyphCount = glyphs.length;
+    else glyphCount = codePointLength(text);
+    const textureRef = run.textureRef !== undefined ? run.textureRef : (run.page !== undefined ? run.page : null);
+    runs.push({
+      text,
+      rect,
+      glyphs,
+      glyphCount,
+      color: normalizeColor4(run.color, null),
+      textureRef,
+    });
+  }
+  return runs;
+}
+
+function classifyChildren(children, getStyle) {
+  const negative = [];
+  const zero = [];
+  const positive = [];
+  for (let order = 0; order < children.length; order++) {
+    const child = children[order];
+    const style = child && typeof child === 'object' ? getStyle(child) : null;
+    const z = style && Number.isFinite(style.zIndex) ? style.zIndex : 0;
+    const entry = { child, order, z };
+    if (z < 0) negative.push(entry);
+    else if (z > 0) positive.push(entry);
+    else zero.push(entry);
+  }
+  negative.sort((a, b) => a.z - b.z || a.order - b.order);
+  positive.sort((a, b) => a.z - b.z || a.order - b.order);
+  const ordered = [];
+  for (const e of negative) ordered.push(e.child);
+  for (const e of zero) ordered.push(e.child);
+  for (const e of positive) ordered.push(e.child);
+  return ordered;
+}
+
+function defaultTextRunProvider() {
+  return null;
+}
+
+/**
+ * Pure: build the ordered RenderPlan from the virtual tree.
+ * @returns {{ items: object[], boxes: object[], textRuns: object[], images: object[], itemCount: number, texturePages: number[], viewport: object }}
+ */
+export function buildRenderPlan(input = {}) {
+  const { root, styleOf } = input || {};
+  if (!root || typeof root !== 'object') throw new TypeError('buildRenderPlan: root is required');
+  if (typeof styleOf !== 'function') throw new TypeError('buildRenderPlan: styleOf(node) is required');
+  const layoutOf = typeof input.layoutOf === 'function' ? input.layoutOf : () => null;
+  const fontGlyphsOf = typeof input.fontGlyphsOf === 'function' ? input.fontGlyphsOf : null;
+  const textRunsProvider = typeof input.textRunsProvider === 'function' ? input.textRunsProvider : null;
+  const provider = textRunsProvider || fontGlyphsOf || defaultTextRunProvider();
+  const sideTables = input.sideTables || null;
+  const resourceMap = input.resourceMap || null;
+  const viewport = normalizeViewport(input.viewport);
+
+  const items = [];
+  const boxes = [];
+  const textRuns = [];
+  const images = [];
+  const styleCache = new Map();
+  const layoutCache = new Map();
+
+  function getStyleOptional(node) {
+    if (node && typeof node === 'object') {
+      if (styleCache.has(node)) return styleCache.get(node);
+      const raw = styleOf(node);
+      const normalized = raw && typeof raw === 'object' ? normalizeStyle(raw) : null;
+      styleCache.set(node, normalized);
+      return normalized;
+    }
+    const raw = styleOf(node);
+    return raw && typeof raw === 'object' ? normalizeStyle(raw) : null;
+  }
+
+  function getStyle(node) {
+    return getStyleOptional(node) || defaultNormalizedStyle();
+  }
+
+  function getLayoutRect(node) {
+    if (node && typeof node === 'object') {
+      if (layoutCache.has(node)) return layoutCache.get(node);
+      const normalized = normalizeRect(layoutOf(node));
+      layoutCache.set(node, normalized);
+      return normalized;
+    }
+    return normalizeRect(layoutOf(node));
+  }
+
+  function emitItem(fields) {
+    const rawTexture = fields.textureRef !== undefined ? fields.textureRef : null;
+    const pageSource = fields.texOrAtlasPage !== undefined
+      ? fields.texOrAtlasPage
+      : (typeof rawTexture === 'number' ? rawTexture : 0);
+    const item = {
+      kind: fields.kind,
+      role: fields.role || 'box',
+      nodeId: fields.nodeId !== undefined ? fields.nodeId : -1,
+      rect: fields.rect.slice(),
+      radius: (fields.radius || ZERO4).slice(),
+      color: (fields.color || TRANSPARENT).slice(),
+      borderColor: (fields.borderColor || TRANSPARENT).slice(),
+      borderWidth: Math.max(0, finiteOr(fields.borderWidth, 0)),
+      matrix: (fields.matrix || IDENTITY_MATRIX).slice(),
+      clipRect: fields.clipRect ? fields.clipRect.slice() : null,
+      textureRef: rawTexture,
+      texOrAtlasPage: Math.max(0, exactInt(pageSource, 0)),
+      glyphUvs: fields.glyphUvs ? fields.glyphUvs.slice() : null,
+      uvRect: fields.uvRect ? fields.uvRect.slice() : null,
+      auxHandle: exactInt(fields.auxHandle !== undefined ? fields.auxHandle : -1, -1),
+      flags: exactInt(fields.flags, 0),
+      opacity: clamp01(finiteOr(fields.opacity, 1)),
+      extra: (fields.extra || ZERO4).slice(),
+    };
+    if (fields.text !== undefined) item.text = fields.text;
+    if (fields.shadow) item.shadow = fields.shadow;
+    if (fields.gradient) item.gradient = fields.gradient;
+    if (fields.resourceId !== undefined) item.resourceId = fields.resourceId;
+    if (fields.src !== undefined) item.src = fields.src;
+    const index = items.length;
+    items.push(item);
+    return index;
+  }
+
+  function visitTextNode(node, ctx) {
+    if (!provider) return;
+    const ownStyle = getStyleOptional(node);
+    const effectiveStyle = ownStyle || ctx.parentStyle || defaultNormalizedStyle();
+    const layoutRect = getLayoutRect(node) || ctx.parentLayoutRect || null;
+    const providerCtx = { node, style: effectiveStyle, rect: layoutRect, viewport: { width: viewport.width, height: viewport.height } };
+    const raw = provider(node, providerCtx);
+    const runs = normalizeTextRuns(node, raw, layoutRect);
+    const opacity = clamp01(ctx.opacity * (ownStyle ? ownStyle.opacity : 1));
+    for (const run of runs) {
+      const runRectScreen = toScreenRect(run.rect, viewport);
+      if (!rectIntersectsClip(runRectScreen, ctx.clipScreen)) continue;
+      const baseColor = run.color ? run.color.slice() : effectiveStyle.color.slice();
+      let firstGlyphIndex = -1;
+      for (const glyph of run.glyphs) {
+        const glyphScreen = toScreenRect(glyph.rect, viewport);
+        if (!rectIntersectsClip(glyphScreen, ctx.clipScreen)) continue;
+        const color = baseColor.slice();
+        color[3] = clamp01(color[3] * opacity);
+        const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined ? glyph.textureRef : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
+        const index = emitItem({
+          kind: RENDER_KIND.GLYPH,
+          role: 'glyph',
+          nodeId: nodeIdOf(node),
+          rect: glyphScreen,
+          radius: ZERO4,
+          color,
+          borderColor: TRANSPARENT,
+          borderWidth: 0,
+          matrix: IDENTITY_MATRIX,
+          clipRect: ctx.clipScreen,
+          textureRef,
+          texOrAtlasPage: textureRef,
+          glyphUvs: glyph.uvs || DEFAULT_UV,
+          auxHandle: -1,
+          flags: 0,
+          opacity,
+          extra: [effectiveStyle.fontSize, opacity, effectiveStyle.letterSpacing, 0],
+          text: run.text,
+        });
+        if (firstGlyphIndex < 0) firstGlyphIndex = index;
+      }
+      textRuns.push({
+        text: run.text,
+        rect: runRectScreen,
+        glyphCount: run.glyphCount,
+        source: 'air',
+        instanceIndex: firstGlyphIndex,
+      });
+    }
+  }
+
+  function visit(node, ctx) {
+    if (!node || typeof node !== 'object') return;
+    if (ctx.depth > MAX_DEPTH) return;
+    if (isTextNode(node)) {
+      visitTextNode(node, ctx);
+      return;
+    }
+    const style = getStyle(node);
+    if (style.display === DISPLAY.NONE) return;
+    const rect = getLayoutRect(node);
+    const visible = style.visibility === VISIBILITY.VISIBLE;
+    const opacity = clamp01(ctx.opacity * style.opacity);
+    const nodeId = nodeIdOf(node);
+    const localMatrix = style.transform || normalizeMatrix(resolveSideRef(sideTables, 'transform', style.transformRef)) || IDENTITY_MATRIX;
+
+    if (visible && rect && rect.w > 0 && rect.h > 0) {
+      const screen = toScreenRect(rect, viewport);
+      const clipScreen = ctx.clipScreen;
+      const inClip = rectIntersectsClip(screen, clipScreen);
+
+      if (inClip) {
+        const shadowRaw = resolveSideRef(sideTables, 'shadow', style.shadowRef);
+        const shadow = shadowRaw ? normalizeShadow(shadowRaw) : null;
+        if (shadow) {
+          const shadowRect = {
+            x: rect.x + shadow.x - shadow.spread,
+            y: rect.y + shadow.y - shadow.spread,
+            w: rect.w + shadow.spread * 2,
+            h: rect.h + shadow.spread * 2,
+          };
+          const shadowScreen = toScreenRect(shadowRect, viewport);
+          if (rectIntersectsClip(shadowScreen, clipScreen)) {
+            const shadowColor = shadow.color.slice();
+            shadowColor[3] = clamp01(shadowColor[3] * opacity);
+            emitItem({
+              kind: RENDER_KIND.BOX,
+              role: 'shadow',
+              nodeId,
+              rect: shadowScreen,
+              radius: style.radius,
+              color: shadowColor,
+              borderColor: TRANSPARENT,
+              borderWidth: 0,
+              matrix: localMatrix,
+              clipRect: clipScreen,
+              textureRef: null,
+              auxHandle: numericHandle(style.shadowRef),
+              flags: 0,
+              opacity,
+              extra: [0, opacity, shadow.blur, shadow.spread],
+              shadow,
+            });
+          }
+        }
+      }
+
+      const borderVisible = style.borderWidth > 0 && style.borderStyle !== BORDER_STYLE.NONE && style.borderColor[3] > 0;
+      const bgColor = style.bgColor;
+      const bgVisible = bgColor[3] > 0;
+
+      const gradientRaw = resolveSideRef(sideTables, 'gradient', style.gradRef);
+      const gradient = gradientRaw ? normalizeGradient(gradientRaw) : null;
+      const imageResource = style.bgImageResId !== null && style.bgImageResId !== undefined ? resolveResource(resourceMap, style.bgImageResId) : null;
+
+      let backgroundEmitted = false;
+      if (inClip && gradient) {
+        const firstColor = gradient.stops.length > 0 ? gradient.stops[0].color.slice() : [0, 0, 0, 0];
+        firstColor[3] = clamp01(firstColor[3] * opacity);
+        const kind = gradient.kind === 'radial' ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD;
+        emitItem({
+          kind,
+          role: 'gradient',
+          nodeId,
+          rect: screen,
+          radius: style.radius,
+          color: firstColor,
+          borderColor: TRANSPARENT,
+          borderWidth: 0,
+          matrix: localMatrix,
+          clipRect: clipScreen,
+          textureRef: null,
+          auxHandle: numericHandle(style.gradRef),
+          flags: 0,
+          opacity,
+          extra: [gradient.stops.length, opacity, gradient.angle, gradient.radius],
+          gradient,
+        });
+        backgroundEmitted = true;
+      } else if (inClip && imageResource) {
+        const uv = imageResource.uvRect || DEFAULT_UV;
+        const index = emitItem({
+          kind: RENDER_KIND.TEXTURE_QUAD,
+          role: 'background-image',
+          nodeId,
+          rect: screen,
+          radius: style.radius,
+          color: [1, 1, 1, opacity],
+          borderColor: TRANSPARENT,
+          borderWidth: 0,
+          matrix: localMatrix,
+          clipRect: clipScreen,
+          textureRef: imageResource.textureRef,
+          texOrAtlasPage: imageResource.page,
+          uvRect: uv,
+          auxHandle: -1,
+          flags: 0,
+          opacity,
+          extra: [opacity, 0, 0, 0],
+          resourceId: style.bgImageResId,
+          src: imageResource.src,
+        });
+        backgroundEmitted = true;
+        images.push({
+          nodeId,
+          itemIndex: index,
+          rect: screen.slice(),
+          resourceId: style.bgImageResId,
+          textureRef: imageResource.textureRef,
+          src: imageResource.src,
+          uvRect: uv.slice(),
+        });
+      }
+
+      if (inClip && !backgroundEmitted && (bgVisible || borderVisible)) {
+        const fill = bgVisible ? bgColor.slice() : TRANSPARENT.slice();
+        fill[3] = clamp01(fill[3] * opacity);
+        const borderColor = borderVisible ? style.borderColor.slice() : TRANSPARENT.slice();
+        borderColor[3] = clamp01(borderColor[3] * opacity);
+        const borderWidth = borderVisible ? style.borderWidth : 0;
+        const role = bgVisible ? 'background' : 'border';
+        const index = emitItem({
+          kind: RENDER_KIND.BOX,
+          role,
+          nodeId,
+          rect: screen,
+          radius: style.radius,
+          color: fill,
+          borderColor,
+          borderWidth,
+          matrix: localMatrix,
+          clipRect: clipScreen,
+          textureRef: null,
+          auxHandle: -1,
+          flags: 0,
+          opacity,
+          extra: [borderWidth, opacity, 0, 0],
+        });
+        boxes.push({
+          nodeId,
+          itemIndex: index,
+          role,
+          rect: screen.slice(),
+          radius: style.radius.slice(),
+          color: fill.slice(),
+          borderColor: borderColor.slice(),
+          borderWidth,
+        });
+      } else if (inClip && backgroundEmitted && borderVisible) {
+        const borderColor = style.borderColor.slice();
+        borderColor[3] = clamp01(borderColor[3] * opacity);
+        const index = emitItem({
+          kind: RENDER_KIND.BOX,
+          role: 'border',
+          nodeId,
+          rect: screen,
+          radius: style.radius,
+          color: TRANSPARENT,
+          borderColor,
+          borderWidth: style.borderWidth,
+          matrix: localMatrix,
+          clipRect: clipScreen,
+          textureRef: null,
+          auxHandle: -1,
+          flags: 0,
+          opacity,
+          extra: [style.borderWidth, opacity, 0, 0],
+        });
+        boxes.push({
+          nodeId,
+          itemIndex: index,
+          role: 'border',
+          rect: screen.slice(),
+          radius: style.radius.slice(),
+          color: TRANSPARENT.slice(),
+          borderColor: borderColor.slice(),
+          borderWidth: style.borderWidth,
+        });
+      }
+
+      const isImageNode = node.tagName === 'IMG' || (Number.isInteger(node.flags) && (node.flags & NODE_FLAGS.IS_IMAGE) !== 0);
+      if (isImageNode) {
+        const src = attributeOf(node, 'src');
+        const imageRes = src !== null ? resolveResource(resourceMap, src) : null;
+        if (imageRes) {
+          const uv = imageRes.uvRect || DEFAULT_UV;
+          const index = emitItem({
+            kind: RENDER_KIND.TEXTURE_QUAD,
+            role: 'image',
+            nodeId,
+            rect: screen,
+            radius: style.radius,
+            color: [1, 1, 1, opacity],
+            borderColor: TRANSPARENT,
+            borderWidth: 0,
+            matrix: localMatrix,
+            clipRect: clipScreen,
+            textureRef: imageRes.textureRef,
+            texOrAtlasPage: imageRes.page,
+            uvRect: uv,
+            auxHandle: -1,
+            flags: 0,
+            opacity,
+            extra: [opacity, 0, 0, 0],
+            resourceId: src,
+            src: imageRes.src,
+          });
+          images.push({
+            nodeId,
+            itemIndex: index,
+            rect: screen.slice(),
+            resourceId: src,
+            textureRef: imageRes.textureRef,
+            src: imageRes.src,
+            uvRect: uv.slice(),
+          });
+        }
+      }
+    }
+
+    let childClip = ctx.clip;
+    let childClipScreen = ctx.clipScreen;
+    if (visible && rect) {
+      const ownClip = contentClipRect(rect, style, ctx.clip);
+      if (ownClip !== ctx.clip) {
+        childClip = ownClip;
+        childClipScreen = [ownClip.x - viewport.scrollX, ownClip.y - viewport.scrollY, ownClip.w, ownClip.h];
+      }
+    }
+    const children = childrenOf(node);
+    if (children.length === 0) return;
+    const ordered = classifyChildren(children, getStyle);
+    const childCtx = {
+      clip: childClip,
+      clipScreen: childClipScreen,
+      opacity,
+      parentStyle: style,
+      parentLayoutRect: rect,
+      depth: ctx.depth + 1,
+    };
+    for (const child of ordered) visit(child, childCtx);
+  }
+
+  visit(root, {
+    clip: null,
+    clipScreen: null,
+    opacity: 1,
+    parentStyle: null,
+    parentLayoutRect: null,
+    depth: 0,
+  });
+
+  const pageSet = new Set();
+  for (const item of items) pageSet.add(item.texOrAtlasPage);
+  const texturePages = [...pageSet].sort((a, b) => a - b);
+
+  return {
+    items,
+    boxes,
+    textRuns,
+    images,
+    itemCount: items.length,
+    texturePages,
+    viewport,
+  };
+}
+
+/**
+ * Pure: map one RenderPlan item into named contract instance fields (`aPosSize` ... `aUVRect`).
+ */
+export function renderPlanItemToInstanceFields(item) {
+  if (!item || typeof item !== 'object') throw new TypeError('renderPlanItemToInstanceFields: item is required');
+  const rect = Array.isArray(item.rect) && item.rect.length >= 4 ? item.rect : [0, 0, 0, 0];
+  const values = [0, 1, 2, 3].map((i) => finiteOr(Number(rect[i]), 0));
+  const matrix = Array.isArray(item.matrix) && item.matrix.length === 6
+    ? item.matrix.map((v) => finiteOr(Number(v), 0))
+    : IDENTITY_MATRIX;
+  if (!Array.isArray(item.matrix) || item.matrix.length !== 6) {
+    matrix[0] = 1;
+    matrix[1] = 0;
+    matrix[2] = 0;
+    matrix[3] = 1;
+    matrix[4] = 0;
+    matrix[5] = 0;
+  }
+  const radius = Array.isArray(item.radius) && item.radius.length >= 4
+    ? [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(item.radius[i]), 0)))
+    : [0, 0, 0, 0];
+  const color = normalizeColor4(item.color, DEFAULT_COLOR);
+  const borderColor = normalizeColor4(item.borderColor, TRANSPARENT);
+  const extra = Array.isArray(item.extra) && item.extra.length >= 4
+    ? [0, 1, 2, 3].map((i) => finiteOr(Number(item.extra[i]), 0))
+    : [0, 0, 0, 0];
+  const clip = Array.isArray(item.clipRect) && item.clipRect.length >= 4
+    ? [0, 1, 2, 3].map((i) => finiteOr(Number(item.clipRect[i]), 0))
+    : NO_CLIP.slice();
+  const uvSource = item.glyphUvs || item.uvRect || DEFAULT_UV;
+  const uv = Array.isArray(uvSource) && uvSource.length >= 4
+    ? [0, 1, 2, 3].map((i) => finiteOr(Number(uvSource[i]), i === 2 || i === 3 ? 1 : 0))
+    : DEFAULT_UV.slice();
+  const kind = finiteOr(Number(item.kind), RENDER_KIND.BOX);
+  const texPage = exactInt(item.texOrAtlasPage !== undefined ? item.texOrAtlasPage : (typeof item.textureRef === 'number' ? item.textureRef : 0), 0);
+  const aux = exactInt(item.auxHandle !== undefined ? item.auxHandle : -1, -1);
+  const flags = exactInt(item.flags, 0);
+  return {
+    aPosSize: values,
+    aMatLoc1: [matrix[0], matrix[1], matrix[2], matrix[3]],
+    aMatLoc2: [matrix[4], matrix[5], 0, 0],
+    aRadius: radius,
+    aColor: color,
+    aParams: [kind, Math.max(0, texPage), aux, flags],
+    aExtra: extra,
+    aBorderColor: borderColor,
+    aClipRect: clip,
+    aUVRect: uv,
+  };
+}
+
+/**
+ * Pure: pack a RenderPlan into a contiguous Float32Array instance buffer (40 floats per item) using contract
+ * field names/offsets. Returns `{ buffer, instanceCount, strideFloats, byteLength, floatLength }`.
+ */
+export function packRenderPlan(plan, options = {}) {
+  const items = plan && Array.isArray(plan.items) ? plan.items : [];
+  const count = items.length;
+  const customWriter = options && typeof options.writeInstance === 'function' ? options.writeInstance : null;
+  const target = options && options.target instanceof Float32Array ? options.target : null;
+  const floatLength = count * INSTANCE_STRIDE_FLOATS;
+  if (target && target.length < floatLength) {
+    throw new RangeError(`packRenderPlan: target Float32Array length ${target.length} < required ${floatLength}`);
+  }
+  const buffer = target || new Float32Array(floatLength);
+  const writer = customWriter || writeInstance;
+  for (let i = 0; i < count; i++) {
+    const fields = renderPlanItemToInstanceFields(items[i]);
+    writer(buffer, i, fields);
+  }
+  return {
+    buffer,
+    instanceCount: count,
+    strideFloats: INSTANCE_STRIDE_FLOATS,
+    byteLength: floatLength * 4,
+    floatLength,
+  };
+}
+
+export const RENDER_PLAN_EXPORTS = Object.freeze({
+  buildRenderPlan,
+  packRenderPlan,
+  renderPlanItemToInstanceFields,
+  normalizeStyle,
+  normalizeRect,
+  normalizeColor4,
+  normalizeViewport,
+});
