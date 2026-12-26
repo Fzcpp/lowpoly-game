@@ -21,10 +21,16 @@ export function deferred() {
 
 export function fakeDecoder(behavior) {
   const calls = [];
-  const decodeImage = async (src) => {
+  const requests = [];
+  const decodeImage = async (src, request) => {
     calls.push(src);
-    if (typeof behavior === 'function') return behavior(src, calls.length);
-    return { image: `img:${src.length}`, width: 24, height: 24 };
+    requests.push(request);
+    if (typeof behavior === 'function') return behavior(src, calls.length, request);
+    return {
+      image: `img:${src.length}`,
+      width: request && request.width ? request.width : 24,
+      height: request && request.height ? request.height : 24,
+    };
   };
-  return { decodeImage, calls };
+  return { decodeImage, calls, requests };
 }

@@ -306,3 +306,297 @@ test('cyclic and overly deep subtrees fail closed instead of recursing forever',
   }
   assert.throws(() => serializeSvgNode(root), /max depth/);
 });
+
+
+test('drops attribute names that would break out of XML markup (P1-1)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><rect width="3"/></svg>');
+  const rect = svg.firstChild;
+  rect.setAttribute('width="1" onload="alert(1)"', 'x');
+  rect.setAttribute('onload', 'boot()');
+  rect.setAttribute('ONCLICK', 'tap()');
+  rect.setAttribute('foo:onload', 'x');
+  rect.setAttribute('bad name', 'x');
+  const out = serializeSvgNode(svg);
+  assert.doesNotMatch(out, /onload|onclick|alert|bad name/i);
+  assert.match(out, /<rect width="3"\/>/);
+});
+
+test('drops elements with invalid or non-allowlisted SVG tag names (P1-1)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><circle r="2"/></svg>');
+  const ns = 'http://www.w3.org/2000/svg';
+  svg.appendChild(doc.createElementNS(ns, 'g><script>globalThis.pwned=1</script>'));
+  svg.appendChild(doc.createElementNS(ns, 'g onclick="alert(1)"'));
+  svg.appendChild(doc.createElementNS(ns, 'SCRIPT'));
+  svg.appendChild(doc.createElementNS(ns, 'unknown-widget'));
+  const out = serializeSvgNode(svg);
+  assert.doesNotMatch(out, /script|pwned|onclick|alert|unknown-widget/i);
+  assert.match(out, /^<svg[^>]*><circle r="2"\/><\/svg>$/);
+});
+
+test('keeps xml namespace attributes and drops unknown namespace prefixes (P1-1)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24" xml:lang="zh" xml:space="preserve" foo:bar="x">'
+    + '<path d="M0 0" aria-label="ok" data-kind="icon"/></svg>',
+  );
+  const out = serializeSvgNode(svg);
+  assert.match(out, /xml:lang="zh" xml:space="preserve"/);
+  assert.doesNotMatch(out, /foo:bar/);
+  assert.match(out, /aria-label="ok" data-kind="icon"/);
+});
+
+test('sanitizes xlink:href with the same fragment/data policy as href (P1-2)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24">'
+    + '<use xlink:href="https://evil.example/a.svg#x"/>'
+    + '<use xlink:href="java&#9;script:alert(1)"/>'
+    + '<use xlink:href="javascript:alert(1)"/>'
+    + '<use xlink:href="#icon"/>'
+    + '<image xlink:href="data:image/png;base64,iVBORw0KGgo="/></svg>',
+  );
+  const out = serializeSvgNode(svg);
+  assert.doesNotMatch(out, /evil\.example|javascript|script:/i);
+  assert.match(out, /<use xlink:href="#icon"\/>/);
+  assert.match(out, /<image xlink:href="data:image\/png;base64,iVBORw0KGgo="\/>/);
+  assert.match(out, /xmlns:xlink="http:\/\/www\.w3\.org\/1999\/xlink"/);
+});
+
+test('drops non-href xlink attributes and xml:base without unbound prefixes (P1-2)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24" xml:base="https://evil.example/">'
+    + '<a xlink:title="tip" xlink:actuate="onLoad"><use href="#ok"/></a></svg>',
+  );
+  const out = serializeSvgNode(svg);
+  assert.doesNotMatch(out, /xlink:title|xlink:actuate|xml:base|evil\.example/);
+  assert.doesNotMatch(out, /xmlns:xlink/);
+  assert.match(out, /<a><use href="#ok"\/><\/a>/);
+});
+
+test('drops unclosed url( tokens in attributes, inline style and style elements (P1-3)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24">'
+    + '<rect width="3" fill="url(https://evil.example/g"/>'
+    + '<rect width="3" style="fill:url(https://evil.example/g"/>'
+    + '<style>.a{fill:url(https://evil.example/g</style><path d="M0 0"/></svg>',
+  );
+  const out = serializeSvgNode(svg);
+  assert.doesNotMatch(out, /evil\.example|url\(|<style/);
+  assert.match(out, /<rect width="3"\/>/);
+});
+
+test('decodes CSS escapes and comments before blocking imports, expression and url() (P1-3)', () => {
+  const doc = makeDoc();
+  const bs = String.fromCharCode(92);
+  const styleContents = [
+    `@${bs}69 mport "https://evil.example/x.css";`,
+    `.a { fill: u${bs}72l(https://evil.example/x.svg); }`,
+    `.a { fill: u${bs}72 l(https://evil.example/x.svg); }`,
+    '.a { fill: u/**/rl(https://evil.example/x.svg); }',
+    `.a { fill: expression${bs}28 alert(1)${bs}29; }`,
+  ];
+  for (const css of styleContents) {
+    const svg = parseSvg(
+      doc,
+      `<svg viewBox="0 0 24 24"><style>${css}</style><path d="M0 0"/></svg>`,
+    );
+    const out = serializeSvgNode(svg);
+    assert.doesNotMatch(out, /<style|evil\.example|@import/i);
+  }
+  const safe = parseSvg(doc, '<svg viewBox="0 0 24 24"><style>.a { fill: url(#ok); }</style><path d="M0 0"/></svg>');
+  assert.match(serializeSvgNode(safe), /<style>\.a \{ fill: url\(#ok\); \}<\/style>/);
+});
+
+test('drops escaped or comment-obfuscated url() in inline style (P1-3)', () => {
+  const doc = makeDoc();
+  const bs = String.fromCharCode(92);
+  const svg = parseSvg(
+    doc,
+    `<svg viewBox="0 0 24 24">`
+    + `<rect width="3" style="fill:u${bs}72l(https://evil.example/x)"/>`
+    + '<rect width="3" style="fill:u/**/rl(https://evil.example/x)"/>'
+    + `<rect width="3" style="fill:expression${bs}28 alert(1)${bs}29"/>`
+    + '<rect width="3" style="fill: url(#ok)"/></svg>',
+  );
+  const out = serializeSvgNode(svg);
+  assert.doesNotMatch(out, /evil\.example|expression|u\/\*\*\/rl/);
+  assert.match(out, /<rect width="3" style="fill: url\(#ok\)"\/>/);
+});
+
+test('rejects unsafe color option payloads and keeps safe CSS colors (P1-3)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><rect width="3" style="fill: currentColor"/></svg>');
+  const bs = String.fromCharCode(92);
+  const payloads = [
+    'red; background-image: url(https://evil.example/x)',
+    'red} body { color: blue',
+    'url(https://evil.example/x)',
+    `u${bs}72l(https://evil.example/x)`,
+    'red; display: block',
+  ];
+  for (const payload of payloads) {
+    assert.throws(() => serializeSvgNode(svg, { color: payload }), /safe CSS color/);
+  }
+  const ok = serializeSvgNode(svg, { color: 'rgb(1, 2, 3)' });
+  assert.match(ok, /style="fill: rgb\(1, 2, 3\)"/);
+  assert.match(ok, /color="rgb\(1, 2, 3\)"/);
+  const safe = serializeSvgNode(svg, { color: 'hsl(10, 20%, 30%)' });
+  assert.match(safe, /style="fill: hsl\(10, 20%, 30%\)"/);
+});
+
+test('drops unsafe resolveStyle paint/color values and keeps local paints (P1-3)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path d="M0 0" fill="red"/></svg>');
+  const out = serializeSvgNode(svg, {
+    color: '#123456',
+    resolveStyle: () => ({
+      fill: 'url(https://evil.example/p.svg#g)',
+      stroke: 'blue; background-image: url(https://evil.example/x)',
+      color: 'red; background-image: url(https://evil.example/x)',
+    }),
+  });
+  assert.doesNotMatch(out, /evil\.example|background-image|url\(https/);
+  assert.match(out, /<path d="M0 0" fill="red"\/>/);
+  assert.match(out, /color="#123456"/);
+  const safe = serializeSvgNode(svg, {
+    resolveStyle: () => ({ fill: 'url(#grad)', stroke: 'var(--ink)' }),
+  });
+  assert.match(safe, /fill="url\(#grad\)" stroke="var\(--ink\)"/);
+});
+
+test('drops unsafe presentation attributes and keeps local paint references (P1-3)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24">'
+    + '<rect width="3" fill="url(https://evil.example/p.svg#g)"/>'
+    + '<rect width="3" fill="url(#grad)" stroke="rgb(1, 2, 3)"/>'
+    + '<rect width="3" fill="red; background-image: url(https://evil.example/x)"/>'
+    + '<rect width="3" opacity="0.5"/></svg>',
+  );
+  const out = serializeSvgNode(svg);
+  assert.doesNotMatch(out, /evil\.example|background-image/);
+  assert.match(out, /<rect width="3" fill="url\(#grad\)" stroke="rgb\(1, 2, 3\)"\/>/);
+  assert.match(out, /<rect width="3" opacity="0\.5"\/>/);
+});
+
+test('bakes currentColor only as a standalone token, preserving fragment ids and var names (P2-2)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24">'
+    + '<defs><linearGradient id="currentColorGrad"><stop offset="0" stop-color="#fff"/></linearGradient></defs>'
+    + '<rect width="3" fill="url(#currentColorGrad)" stroke="var(--currentColorX)" color="currentColor" '
+    + 'style="fill: currentColor; stroke: currentColorX"/></svg>',
+  );
+  const out = serializeSvgNode(svg, { color: '#010203' });
+  assert.match(out, /fill="url\(#currentColorGrad\)" stroke="var\(--currentColorX\)" color="#010203"/);
+  assert.match(out, /style="fill: #010203; stroke: currentColorX"/);
+  assert.doesNotMatch(out, /##010203|var\(--#010203/);
+});
+
+test('never self-closes an empty or attributed style element (P2-3)', () => {
+  const doc = makeDoc();
+  const empty = parseSvg(doc, '<svg viewBox="0 0 24 24"><style></style><path d="M0 0"/></svg>');
+  const emptyOut = serializeSvgNode(empty);
+  assert.match(emptyOut, /<style><\/style>/);
+  assert.doesNotMatch(emptyOut, /<style\/>/);
+  const withAttr = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><style media="screen" onclick="tap()"></style><path d="M0 0"/></svg>',
+  );
+  const attrOut = serializeSvgNode(withAttr);
+  assert.match(attrOut, /<style media="screen"><\/style>/);
+  assert.doesNotMatch(attrOut, /onclick|<style[^>]*\/>/);
+});
+
+test('serializes fragment and document children and rejects cyclic or over-deep fragments (P2-3)', () => {
+  const pathNode = { nodeType: 1, tagName: 'path', childNodes: [], _attrs: new Map([['d', 'M0 0']]), style: {} };
+  const frag = { nodeType: 11, childNodes: [pathNode, { nodeType: 3, data: 'txt' }] };
+  const docNode = { nodeType: 9, childNodes: [{ nodeType: 1, tagName: 'circle', childNodes: [], _attrs: new Map([['r', '2']]), style: {} }] };
+  const svg = {
+    nodeType: 1,
+    tagName: 'svg',
+    childNodes: [frag, docNode],
+    _attrs: new Map([['viewBox', '0 0 8 8']]),
+    style: {},
+  };
+  const out = serializeSvgNode(svg);
+  assert.match(out, /<path d="M0 0"\/>txt<circle r="2"\/>/);
+
+  const cyc = { nodeType: 11, childNodes: [] };
+  cyc.childNodes.push(cyc);
+  const cycRoot = {
+    nodeType: 1,
+    tagName: 'svg',
+    childNodes: [cyc],
+    _attrs: new Map([['viewBox', '0 0 1 1']]),
+    style: {},
+  };
+  assert.throws(() => serializeSvgNode(cycRoot), (err) => err instanceof TypeError && /cyclic/.test(err.message));
+
+  let chain = { nodeType: 11, childNodes: [] };
+  for (let i = 0; i < 600; i += 1) chain = { nodeType: 11, childNodes: [chain] };
+  const deepRoot = {
+    nodeType: 1,
+    tagName: 'svg',
+    childNodes: [chain],
+    _attrs: new Map([['viewBox', '0 0 1 1']]),
+    style: {},
+  };
+  assert.throws(() => serializeSvgNode(deepRoot), (err) => err instanceof RangeError && /max depth/.test(err.message));
+});
+
+
+test('rejects markup-looking paint payloads while allowing quoted local paint urls (P1-3)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><rect width="3" style="fill: currentColor"/><rect width="3" fill="url(\'#grad\')"/></svg>',
+  );
+  assert.throws(() => serializeSvgNode(svg, { color: 'red" onload="alert(1)' }), /safe CSS color/);
+  const out = serializeSvgNode(svg, {
+    resolveStyle: () => ({ fill: "url('#grad')", stroke: 'red" onload="x' }),
+  });
+  assert.doesNotMatch(out, /onload/);
+  assert.match(out, /fill="url\('#grad'\)"/);
+});
+
+
+test('does not let an unclosed comment inside a CSS string hide a later url (P1-3)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><style>.a{content:"/*"} .b{fill:url(https://evil.example/x)}</style>'
+    + '<path d="M0 0"/></svg>',
+  );
+  const out = serializeSvgNode(svg);
+  assert.doesNotMatch(out, /<style|evil\.example/);
+  const inline = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><rect width="3" style="content: &quot;/*&quot;; fill:url(https://evil.example/x)"/></svg>',
+  );
+  const inlineOut = serializeSvgNode(inline);
+  assert.doesNotMatch(inlineOut, /evil\.example|url\(https/);
+});
+
+
+test('bakes a currentColor fallback inside var() without changing the custom property name (P2-2)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><rect width="3" fill="var(--currentColorFill, currentColor)" '
+    + 'stroke="var(--strokeColor, url(#currentColorGrad))"/></svg>',
+  );
+  const out = serializeSvgNode(svg, { color: '#224466' });
+  assert.match(out, /fill="var\(--currentColorFill, #224466\)"/);
+  assert.match(out, /stroke="var\(--strokeColor, url\(#currentColorGrad\)\)"/);
+});

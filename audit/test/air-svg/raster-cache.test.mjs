@@ -5,6 +5,7 @@ import {
   createSvgRasterCache,
   SvgRasterError,
 } from '../../src/air-svg/index.mjs';
+import { StyleResolver } from '../../src/air-style/index.mjs';
 import { parseSvg, makeDoc, deferred, fakeDecoder } from './helpers.mjs';
 
 const SIMPLE = '<svg viewBox="0 0 24 24"><path d="M0 0" fill="red"/></svg>';
@@ -201,7 +202,7 @@ test('malformed decode results fail closed with DECODE_FAILED', async () => {
 test('rasterize rejects undeterminable or invalid dimensions', async () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, '<svg><path d="M0 0"/></svg>');
-  const { decodeImage, calls } = fakeDecoder();
+  const { decodeImage, calls, requests } = fakeDecoder();
   const cache = createSvgRasterCache({ decodeImage });
 
   await assert.rejects(cache.rasterize(svg), (err) => {
@@ -210,7 +211,9 @@ test('rasterize rejects undeterminable or invalid dimensions', async () => {
     return true;
   });
   const ok = await cache.rasterize(svg, { width: 12, height: 9 });
-  assert.equal(ok.width, 24);
+  assert.equal(ok.width, 12);
+  assert.equal(ok.height, 9);
+  assert.deepEqual(requests[0], { width: 12, height: 9, dpr: 1 });
   assert.equal(calls.length, 1);
 
   await assert.rejects(cache.rasterize(svg, { width: 12, height: 9, dpr: 0 }), /dpr/);
@@ -271,5 +274,180 @@ test('rasterize forwards resolveStyle so computed colors reach the decoder', asy
   assert.equal(calls.length, 1);
   const markup = decodeURIComponent(calls[0].slice('data:image/svg+xml;charset=utf-8,'.length));
   assert.match(markup, /fill="#00ff00"/);
+  assert.doesNotMatch(markup, /fill="red"/);
+});
+
+
+test('rasterize honors dpr in markup, decodeImage request and decoded pixel size (P1-5)', async () => {
+  const doc = makeDoc();
+  const svgA = parseSvg(doc, SIMPLE);
+  const svgB = parseSvg(doc, SIMPLE);
+  const { decodeImage, calls, requests } = fakeDecoder();
+  const cache = createSvgRasterCache({ decodeImage });
+
+  const r1 = await cache.rasterize(svgA, { dpr: 1 });
+  const r2 = await cache.rasterize(svgB, { dpr: 2 });
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[0], calls[1]);
+  assert.deepEqual(requests[0], { width: 24, height: 24, dpr: 1 });
+  assert.deepEqual(requests[1], { width: 48, height: 48, dpr: 2 });
+  const prefix = 'data:image/svg+xml;charset=utf-8,';
+  const markup1 = decodeURIComponent(calls[0].slice(prefix.length));
+  const markup2 = decodeURIComponent(calls[1].slice(prefix.length));
+  assert.match(markup1, /viewBox="0 0 24 24" width="24" height="24"/);
+  assert.match(markup2, /viewBox="0 0 24 24" width="48" height="48"/);
+  assert.equal(r1.width, 24);
+  assert.equal(r1.height, 24);
+  assert.equal(r2.width, 48);
+  assert.equal(r2.height, 48);
+});
+
+test('rasterize requests rounded pixel dimensions for explicit size and fractional dpr (P1-5)', async () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, SIMPLE);
+  const { decodeImage, calls, requests } = fakeDecoder();
+  const cache = createSvgRasterCache({ decodeImage });
+
+  const res = await cache.rasterize(svg, { width: 10, height: 6, dpr: 1.5 });
+  assert.deepEqual(requests[0], { width: 15, height: 9, dpr: 1.5 });
+  const markup = decodeURIComponent(calls[0].slice('data:image/svg+xml;charset=utf-8,'.length));
+  assert.match(markup, /width="15" height="9"/);
+  assert.equal(res.width, 15);
+  assert.equal(res.height, 9);
+});
+
+test('decodeImage resolving smaller than requested pixels fails closed (P1-5)', async () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, SIMPLE);
+  const cache = createSvgRasterCache({
+    decodeImage: async () => ({ image: 'small', width: 24, height: 24 }),
+  });
+  await assert.rejects(cache.rasterize(svg, { dpr: 2 }), (err) => {
+    assert.ok(err instanceof SvgRasterError);
+    assert.equal(err.code, 'DECODE_FAILED');
+    assert.match(err.message, /smaller than requested/);
+    return true;
+  });
+  assert.equal(cache.size(), 0);
+  assert.equal(cache.has(svg), false);
+});
+
+test('rasterize reports decoded pixel dimensions when the decoder returns a larger bitmap (P1-5)', async () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, SIMPLE);
+  const cache = createSvgRasterCache({
+    decodeImage: async (src, request) => ({
+      image: 'big',
+      width: request.width * 2,
+      height: request.height * 2,
+    }),
+  });
+  const res = await cache.rasterize(svg, { dpr: 1 });
+  assert.equal(res.width, 48);
+  assert.equal(res.height, 48);
+  assert.equal(res.image, 'big');
+});
+
+test('shared cache entry markDirty clears has() and size() for every linked node (P2-1)', async () => {
+  const doc = makeDoc();
+  const nodeA = parseSvg(doc, SIMPLE);
+  const nodeB = parseSvg(doc, SIMPLE);
+  const { decodeImage, calls } = fakeDecoder();
+  const cache = createSvgRasterCache({ decodeImage });
+
+  await cache.rasterize(nodeA);
+  await cache.rasterize(nodeB);
+  assert.equal(cache.size(), 1);
+  assert.equal(cache.has(nodeA), true);
+  assert.equal(cache.has(nodeB), true);
+  assert.equal(cache.markDirty(nodeA), 1);
+  assert.equal(cache.size(), 0);
+  assert.equal(cache.has(nodeA), false);
+  assert.equal(cache.has(nodeB), false);
+  assert.equal(cache.markDirty(nodeB), 0);
+
+  await cache.rasterize(nodeB);
+  assert.equal(calls.length, 2);
+  assert.equal(cache.size(), 1);
+  assert.equal(cache.has(nodeB), true);
+  assert.equal(cache.has(nodeA), false);
+});
+
+test('shared cache entry decode failure cleans every linked node (P2-1)', async () => {
+  const doc = makeDoc();
+  const nodeA = parseSvg(doc, SIMPLE);
+  const nodeB = parseSvg(doc, SIMPLE);
+  let decodes = 0;
+  const cache = createSvgRasterCache({
+    decodeImage: async () => {
+      decodes += 1;
+      throw new Error('shared boom');
+    },
+  });
+
+  const [rA, rB] = await Promise.allSettled([
+    cache.rasterize(nodeA),
+    cache.rasterize(nodeB),
+  ]);
+  assert.equal(decodes, 1);
+  assert.equal(rA.status, 'rejected');
+  assert.equal(rB.status, 'rejected');
+  assert.equal(rA.reason.code, 'DECODE_FAILED');
+  assert.equal(rB.reason.code, 'DECODE_FAILED');
+  assert.equal(cache.size(), 0);
+  assert.equal(cache.has(nodeA), false);
+  assert.equal(cache.has(nodeB), false);
+  assert.equal(cache.markDirty(nodeA), 0);
+  assert.equal(cache.markDirty(nodeB), 0);
+});
+
+test('stale shared in-flight decode does not drop a newer entry for the same key (P2-1)', async () => {
+  const doc = makeDoc();
+  const nodeA = parseSvg(doc, SIMPLE);
+  const nodeB = parseSvg(doc, SIMPLE);
+  const gates = [deferred(), deferred()];
+  let decodes = 0;
+  const cache = createSvgRasterCache({
+    decodeImage: async (src, request) => {
+      const index = decodes;
+      decodes += 1;
+      await gates[index].promise;
+      return { image: `img${index}`, width: request.width, height: request.height };
+    },
+  });
+
+  const pendingA = cache.rasterize(nodeA);
+  const pendingB = cache.rasterize(nodeB);
+  assert.equal(decodes, 1);
+  assert.equal(cache.markDirty(nodeA), 1);
+  assert.equal(cache.has(nodeA), false);
+  assert.equal(cache.has(nodeB), false);
+
+  const freshB = cache.rasterize(nodeB);
+  assert.equal(decodes, 2);
+  gates[0].resolve();
+  await assert.rejects(pendingA, (err) => err.code === 'STALE');
+  await assert.rejects(pendingB, (err) => err.code === 'STALE');
+  gates[1].resolve();
+  const fresh = await freshB;
+  assert.equal(fresh.image, 'img1');
+  assert.equal(cache.size(), 1);
+  assert.equal(cache.has(nodeB), true);
+  assert.equal(cache.has(nodeA), false);
+});
+
+
+test('rasterize forwards real StyleResolver class fill/stroke rules into markup (P1-4)', async () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path class="icon" d="M0 0" fill="red"/></svg>');
+  const resolver = new StyleResolver();
+  resolver.setRules([{ selector: '.icon', declarations: { fill: '#00ff00', stroke: '#0000ff' } }]);
+  const { decodeImage, calls } = fakeDecoder();
+  const cache = createSvgRasterCache({ decodeImage });
+
+  await cache.rasterize(svg, { resolveStyle: resolver });
+  assert.equal(calls.length, 1);
+  const markup = decodeURIComponent(calls[0].slice('data:image/svg+xml;charset=utf-8,'.length));
+  assert.match(markup, /<path class="icon" d="M0 0" fill="#00ff00" stroke="#0000ff"/);
   assert.doesNotMatch(markup, /fill="red"/);
 });
