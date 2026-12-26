@@ -549,6 +549,10 @@ function isBackdrop(styles) {
 // 把元素分类为盒子（overlay 画背景）或 nativeBg（背景留 DOM，文字仍由 overlay 画）。
 function classifyBox(el, styles, rect, view) {
   if (hasNativeText(styles)) return { kind: 'none' };
+  if (styles.transform && styles.transform !== 'none' && styles.transform !== 'matrix(1, 0, 0, 1, 0, 0)') {
+    const tf = styles.transform;
+    if (!/^matrix\(1, 0, 0, 1, [\d.-]+, [\d.-]+\)$/.test(tf)) return { kind: 'nativeBg' };
+  }
   const bgColor = parseColor(styles.backgroundColor);
   const hasBgColor = !!(bgColor && bgColor[3] > 0.01);
   const bgImage = styles.backgroundImage || '';
@@ -1335,25 +1339,25 @@ class AuditOverlay {
     badge.id = BADGE_ID;
     badge.setAttribute('aria-hidden', 'false');
     badge.style.cssText =
-      'position:fixed;right:10px;bottom:4px;z-index:2147483001;pointer-events:auto;' +
-      'display:flex;align-items:center;gap:6px;padding:1px 7px;border-radius:999px;' +
-      'background:rgba(8,14,28,.72);color:#cfe6ff;font:12px/14px system-ui,"Microsoft YaHei",sans-serif;' +
+      'position:fixed;right:8px;bottom:4px;z-index:2147483001;pointer-events:none;' +
+      'display:flex;align-items:center;gap:5px;padding:1px 6px;border-radius:999px;' +
+      'background:rgba(8,14,28,.68);color:#cfe6ff;font:11px/13px system-ui,"Microsoft YaHei",sans-serif;' +
       'box-shadow:0 2px 10px rgba(0,0,0,.35);user-select:none;';
     const label = doc.createElement('span');
     label.textContent = 'Audit UI · WebGL2';
-    label.style.cssText = 'line-height:14px;';
+    label.style.cssText = 'line-height:13px;pointer-events:none;';
     const original = computeOriginalHref(this.view);
     const back = doc.createElement('a');
     back.textContent = '切回原版';
     back.href = original;
     back.title = '切回原版：' + original;
-    back.style.cssText = 'color:#35e0ff;text-decoration:none;cursor:pointer;line-height:14px;';
+    back.style.cssText = 'color:#35e0ff;text-decoration:none;cursor:pointer;line-height:13px;pointer-events:auto;';
     const hall = doc.createElement('button');
     hall.type = 'button';
     hall.textContent = '大厅';
     hall.style.cssText =
       'color:#35e0ff;background:transparent;border:1px solid rgba(53,224,255,.6);border-radius:999px;' +
-      'padding:0 6px;line-height:12px;cursor:pointer;font:inherit;';
+      'padding:0 5px;line-height:11px;cursor:pointer;font:inherit;pointer-events:auto;';
     hall.addEventListener('click', () => {
       try {
         window.parent.postMessage({ type: 'lowpoly:exit' }, window.location.origin);
