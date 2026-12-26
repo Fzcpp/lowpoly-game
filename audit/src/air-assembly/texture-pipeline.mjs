@@ -4,7 +4,13 @@
  * Wraps `createTextureManager` (immutable storage + upload accounting) behind the `sync(plan, ctx)`
  * contract expected by `air-runtime`:
  *   - every glyph atlas page (air-font atlas pages carry `{ pageIndex, width, height, format, data }`)
- *     gets a GL texture lazily and is re-uploaded only when its placement list grows;
+ *     gets a GL texture lazily and is re-uploaded whenever its real content changes;
+ *   - content dirtiness is tracked from the page itself: page object identity, glyphCount, shelf
+ *     placement cursor identity/state AND a full two-accumulator hash of the page pixel buffer. The
+ *     atlas does not append to `page.placements`, and clearing/eviction/repacking refills the same
+ *     pixel buffer in place, so structural counters alone would miss new glyphs, `atlas.clear()`
+ *     repacks and `overflowPolicy: 'evict-lru'` page evictions;
+ *   - unchanged pages (and unchanged frames) are never re-uploaded;
  *   - `sync` returns `{ textureUploads, textures }` where `textures(page)` resolves a texture handle
  *     for the WebGL2 renderer's page bindings (glyph pages first, then injected external textures);
  *   - `plan` is inspected only for accounting; GL textures for gradients are owned by air-render.
@@ -42,16 +48,55 @@ function lookupExternal(external, page) {
   return raw === undefined || raw === null ? null : raw;
 }
 
-function pagePlacementCount(page) {
-  if (Array.isArray(page.placements)) return page.placements.length;
-  const n = Number(page.glyphCount);
-  return Number.isFinite(n) ? n : 0;
+function makeIdentityTracker() {
+  const ids = new WeakMap();
+  let nextId = 1;
+  return function identityOf(value) {
+    if (!value || (typeof value !== 'object' && typeof value !== 'function')) return 0;
+    let id = ids.get(value);
+    if (id === undefined) {
+      id = nextId;
+      nextId += 1;
+      ids.set(value, id);
+    }
+    return id;
+  };
 }
 
-function pageSignature(page) {
-  const data = page.data;
-  const bytes = data && typeof data.byteLength === 'number' ? data.byteLength : 0;
-  return `${page.width}x${page.height}:${mapAtlasFormat(page.format)}:${pagePlacementCount(page)}:${bytes}`;
+function asByteView(data) {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return null;
+}
+
+// Complete content hash of a page pixel buffer (two independent 32-bit accumulators over 32-bit
+// words when aligned, falling back to bytes). ~0.7ms for a 1024x2048 r8 page; only runs on rendered
+// frames so clean frames never scan or upload.
+export function hashPagePixels(data) {
+  const bytes = asByteView(data);
+  if (!bytes) return 'nodata';
+  const len = bytes.byteLength;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  let offset = 0;
+  if ((bytes.byteOffset & 3) === 0 && len >= 4) {
+    const words = len >>> 2;
+    const view = new Uint32Array(bytes.buffer, bytes.byteOffset, words);
+    for (let i = 0; i < words; i += 1) {
+      const word = view[i];
+      h1 = Math.imul(h1 ^ word, 0x01000193) >>> 0;
+      h2 = Math.imul((h2 + word) | 0, 0x85ebca6b) >>> 0;
+      h2 = ((h2 << 13) | (h2 >>> 19)) >>> 0;
+    }
+    offset = words * 4;
+  }
+  for (let i = offset; i < len; i += 1) {
+    const byte = bytes[i];
+    h1 = Math.imul(h1 ^ byte, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (byte + 0x9e37), 0x85ebca6b) >>> 0;
+  }
+  return `${len}:${h1.toString(16)}:${h2.toString(16)}`;
 }
 
 /**
@@ -72,6 +117,7 @@ export function createAssemblyTexturePipeline(options = {}) {
   }
   const atlas = options.atlas && typeof options.atlas === 'object' ? options.atlas : null;
   const externalTextures = normalizeExternalTextures(options.externalTextures);
+  const identityOf = makeIdentityTracker();
   let manager;
   if (options.manager && typeof options.manager === 'object' && typeof options.manager.createTexture === 'function') {
     manager = options.manager;
@@ -104,25 +150,86 @@ export function createAssemblyTexturePipeline(options = {}) {
     }
   }
 
+  function pageSignature(page) {
+    const bytes = asByteView(page.data);
+    const byteLength = bytes ? bytes.byteLength : 0;
+    const shelf = page.shelf && typeof page.shelf === 'object' ? page.shelf : null;
+    const shelfId = shelf ? identityOf(shelf) : 0;
+    const shelfCursor = shelf ? `${shelf.cursorX},${shelf.cursorY},${shelf.shelfHeight}` : '-';
+    const glyphCount = Number.isInteger(page.glyphCount) ? page.glyphCount : 0;
+    return [
+      `${page.width}x${page.height}`,
+      mapAtlasFormat(page.format),
+      byteLength,
+      identityOf(page),
+      glyphCount,
+      shelfId,
+      shelfCursor,
+      hashPagePixels(bytes),
+    ].join(':');
+  }
+
+  function pushFullPageUpload(entry, page, signature, reason) {
+    const bytes = asByteView(page.data);
+    if (!bytes) {
+      entry.signature = signature;
+      entry.pageRef = page;
+      entry.dataRef = page.data;
+      return false;
+    }
+    try {
+      manager.updateSubTexture(entry.texId, {
+        x: 0,
+        y: 0,
+        width: page.width,
+        height: page.height,
+        data: bytes,
+      });
+    } catch (err) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.TEXTURE_MANAGER_FAILED,
+        `createAssemblyTexturePipeline: updateSubTexture failed for page ${page.pageIndex} (${reason}): ${errorMessage(err)}`,
+        { cause: err },
+      );
+    }
+    frameUploads += 1;
+    totalUploads += 1;
+    entry.signature = signature;
+    entry.pageRef = page;
+    entry.dataRef = page.data;
+    return true;
+  }
+
   function ensurePageTexture(page) {
     const pageIndex = page.pageIndex;
     const format = mapAtlasFormat(page.format);
-    const signature = pageSignature(page);
     let entry = entries.get(pageIndex);
     if (entry && (entry.width !== page.width || entry.height !== page.height || entry.format !== format)) {
       releaseEntry(entry);
       entries.delete(pageIndex);
       entry = null;
     }
+    const bytes = asByteView(page.data);
+    if (!bytes) return null;
+    const signature = pageSignature(page);
     if (!entry) {
-      const texId = manager.createTexture({
-        width: page.width,
-        height: page.height,
-        format,
-        filter: 'linear',
-        wrap: 'clamp',
-        data: page.data,
-      });
+      let texId;
+      try {
+        texId = manager.createTexture({
+          width: page.width,
+          height: page.height,
+          format,
+          filter: 'linear',
+          wrap: 'clamp',
+          data: bytes,
+        });
+      } catch (err) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.TEXTURE_MANAGER_FAILED,
+          `createAssemblyTexturePipeline: createTexture failed for page ${pageIndex} (${page.width}x${page.height} ${format}): ${errorMessage(err)}`,
+          { cause: err },
+        );
+      }
       entry = {
         texId,
         width: page.width,
@@ -130,26 +237,20 @@ export function createAssemblyTexturePipeline(options = {}) {
         format,
         signature,
         pageRef: page,
+        dataRef: page.data,
       };
       entries.set(pageIndex, entry);
       frameUploads += 1;
       totalUploads += 1;
       return entry;
     }
-    if (entry.signature !== signature || entry.pageRef !== page) {
+    if (entry.signature !== signature || entry.pageRef !== page || entry.dataRef !== page.data) {
       if (entry.signature !== signature) {
-        manager.updateSubTexture(entry.texId, {
-          x: 0,
-          y: 0,
-          width: page.width,
-          height: page.height,
-          data: page.data,
-        });
-        frameUploads += 1;
-        totalUploads += 1;
+        pushFullPageUpload(entry, page, signature, 'content-changed');
+      } else {
+        entry.pageRef = page;
+        entry.dataRef = page.data;
       }
-      entry.signature = signature;
-      entry.pageRef = page;
     }
     return entry;
   }

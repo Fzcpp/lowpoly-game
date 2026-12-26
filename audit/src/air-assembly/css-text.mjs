@@ -6,9 +6,11 @@
  *   { selector, declarations: [{ prop, value, important }], media, order }
  *
  * Supported: comments, qualified rules, declaration lists, `!important`, `@media <query>` blocks
- * (combined with any enclosing media query). Other at-rules (`@font-face`, `@keyframes`,
- * `@supports`, `@layer`, `@import`, ...) are skipped and counted in stats. Invalid selectors are
- * dropped individually (browser-like recovery) instead of failing the whole stylesheet.
+ * (combined with any enclosing media query by distributing comma-separated query groups into the
+ * cross-product of AND-combined groups). Other at-rules (`@font-face`, `@keyframes`, `@supports`,
+ * `@layer`, `@import`, ...) are skipped and counted in stats. Invalid complex selectors are dropped
+ * individually (browser-like recovery); a rule whose selector list has no valid complex selector
+ * left is skipped entirely.
  */
 
 import { parseSelectorList } from '../air-style/selector.mjs';
@@ -192,6 +194,26 @@ export function parseCssDeclarations(blockText) {
 }
 
 /**
+ * Combine an enclosing @media query with a nested one. Comma-separated queries are OR groups in
+ * CSS, so nesting distributes them into a cross-product of AND-combined groups:
+ *   parent "screen, print" + child "(min-width: 500px)"
+ *     -> "screen and (min-width: 500px), print and (min-width: 500px)"
+ */
+export function combineMediaQueries(parentMedia, query) {
+  const child = String(query === undefined || query === null ? '' : query).trim();
+  if (!parentMedia || !String(parentMedia).trim()) return child;
+  const parents = splitTopLevelCss(parentMedia, ',').map((part) => part.trim()).filter(Boolean);
+  const children = splitTopLevelCss(child, ',').map((part) => part.trim()).filter(Boolean);
+  if (parents.length === 0) return children.join(', ');
+  if (children.length === 0) return parents.join(', ');
+  const groups = [];
+  for (const parent of parents) {
+    for (const nested of children) groups.push(`${parent} and ${nested}`);
+  }
+  return groups.join(', ');
+}
+
+/**
  * Parse a CSS text into resolver rule objects.
  * @param {string} cssText
  * @param {{ startOrder?: number, parentMedia?: string|null }} [options]
@@ -316,7 +338,7 @@ function parseBlock(text, parentMedia, state) {
           state.parseErrors.push('@media without query skipped');
           continue;
         }
-        const combined = parentMedia ? `${parentMedia} and ${query}` : query;
+        const combined = combineMediaQueries(parentMedia, query);
         if (blockEnd < 0) {
           state.skippedRules += 1;
           state.parseErrors.push('@media block missing closing brace');
@@ -368,7 +390,9 @@ export function collectStyleTexts(doc, cssTexts = []) {
 }
 
 /**
- * Compile CSS source texts into resolver rules, dropping invalid selectors one by one.
+ * Compile CSS source texts into resolver rules. Each top-level complex selector in a selector list
+ * is validated on its own and invalid ones are dropped individually (browser-like recovery); a rule
+ * with no valid complex selector left is skipped and counted in skippedRules.
  * @param {string[]} cssTexts
  * @returns {{ rules: Array<object>, stats: object }}
  */
@@ -395,16 +419,36 @@ export function compileCssTextsToRules(cssTexts = []) {
     sourceIndex += 1;
   }
   const validRules = [];
+  const recordInvalidSelector = (selectorText, err) => {
+    state.skippedSelectors.push({
+      selector: selectorText.slice(0, 120),
+      message: err && typeof err.message === 'string' ? err.message : String(err),
+    });
+  };
   for (const rule of state.rules) {
-    try {
-      parseSelectorList(rule.selector);
-      validRules.push(rule);
-    } catch (err) {
+    const compact = String(rule.selector).trim();
+    const parts = splitTopLevelCss(compact, ',').map((part) => part.trim());
+    const kept = [];
+    for (const part of parts) {
+      if (!part) {
+        recordInvalidSelector('', new Error('empty selector in selector list'));
+        continue;
+      }
+      try {
+        parseSelectorList(part);
+        kept.push(part);
+      } catch (err) {
+        recordInvalidSelector(part, err);
+      }
+    }
+    if (kept.length === 0) {
       state.skippedRules += 1;
-      state.skippedSelectors.push({
-        selector: rule.selector.slice(0, 120),
-        message: err && typeof err.message === 'string' ? err.message : String(err),
-      });
+      continue;
+    }
+    if (kept.length === parts.length) {
+      validRules.push(rule);
+    } else {
+      validRules.push({ ...rule, selector: kept.join(', ') });
     }
   }
   return {

@@ -184,6 +184,7 @@ export function createFakePlatform(options = {}) {
     },
     loadFont(family, bytes) {
       state.loadFontCalls.push({ family, bytes });
+      if (typeof options.loadFont === 'function') return options.loadFont(family, bytes);
       return Promise.resolve({ family });
     },
     rasterizeGlyph(codePoint, font) {
@@ -244,6 +245,19 @@ export function drainFrames(platform, options = {}) {
   return { steps, results, remaining: state.queue.size };
 }
 
+/** Update the fake platform viewport and notify all onResize subscribers. */
+export function emitResize(platform, viewport) {
+  const state = platform && platform.__state ? platform.__state : null;
+  if (!state) throw new TypeError('emitResize requires a fake platform from createFakePlatform');
+  state.viewport = { ...(viewport || state.viewport) };
+  let notified = 0;
+  for (const cb of [...state.resizeSubscribers]) {
+    notified += 1;
+    cb({ ...state.viewport });
+  }
+  return notified;
+}
+
 export function createFakeBrowserEnv(options = {}) {
   const gl = options.gl || createMockGL2({});
   const state = {
@@ -254,6 +268,10 @@ export function createFakeBrowserEnv(options = {}) {
     width: options.width === undefined ? 640 : options.width,
     height: options.height === undefined ? 480 : options.height,
     dpr: options.dpr === undefined ? 1 : options.dpr,
+    fontFaces: [],
+    fontFacesAdded: [],
+    fillTexts: [],
+    offscreenCanvasCount: 0,
     record: {
       createdTags: [],
       getContextCalls: [],
@@ -261,6 +279,70 @@ export function createFakeBrowserEnv(options = {}) {
       cafCalls: [],
       fetchCalls: [],
       appended: [],
+    },
+  };
+  const make2dContext = (canvas) => {
+    const ctx = {
+      font: '',
+      textBaseline: '',
+      textAlign: '',
+      fillStyle: '',
+      clearRect() {},
+      fillText(text, x, y) {
+        state.fillTexts.push({ text, x, y, font: ctx.font, canvas });
+      },
+      getImageData(sx, sy, w, h) {
+        const data = new Uint8ClampedArray(w * h * 4);
+        for (let py = 0; py < h; py += 1) {
+          for (let px = 0; px < w; px += 1) {
+            const coverage = px > 1 && py > 1 && px < w - 1 && py < h - 1 ? 200 : 0;
+            data[(py * w + px) * 4 + 3] = coverage;
+          }
+        }
+        return { data, width: w, height: h };
+      },
+    };
+    return ctx;
+  };
+  if (typeof options.FontFace === 'function') {
+    state.FontFaceCtor = options.FontFace;
+  } else if (options.FontFace === null) {
+    state.FontFaceCtor = undefined;
+  } else {
+    state.FontFaceCtor = class FakeFontFace {
+      constructor(family, source) {
+        this.family = family;
+        this.source = source;
+        this.status = 'unloaded';
+        state.fontFaces.push(this);
+      }
+      load() {
+        this.status = 'loaded';
+        return Promise.resolve(this);
+      }
+    };
+  }
+  const realDocument = options.realDocument || {
+    fonts: {
+      add(face) {
+        state.fontFacesAdded.push(face);
+        return face;
+      },
+    },
+    createElement(tag) {
+      if (tag !== 'canvas') return { tagName: String(tag).toUpperCase() };
+      state.offscreenCanvasCount += 1;
+      const canvas = {
+        tagName: 'CANVAS',
+        width: 0,
+        height: 0,
+        getContext(type) {
+          if (type !== '2d') return null;
+          if (!canvas._ctx2d) canvas._ctx2d = make2dContext(canvas);
+          return canvas._ctx2d;
+        },
+      };
+      return canvas;
     },
   };
   const env = {
@@ -322,6 +404,7 @@ export function createFakeBrowserEnv(options = {}) {
       state.raf.delete(id);
     },
     globalThis: {},
+    realDocument,
     fetch(url) {
       state.record.fetchCalls.push(url);
       return Promise.resolve({
@@ -332,6 +415,7 @@ export function createFakeBrowserEnv(options = {}) {
       });
     },
   };
+  if (state.FontFaceCtor !== undefined) env.FontFace = state.FontFaceCtor;
   function drainBrowserFrames(maxSteps = 20) {
     const results = [];
     let steps = 0;
@@ -393,6 +477,113 @@ function decodeDrawList(draws) {
     }
   }
   return out;
+}
+
+function bytesOfPixels(pixels) {
+  if (pixels instanceof Uint8Array) return pixels;
+  if (pixels instanceof ArrayBuffer) return new Uint8Array(pixels);
+  if (ArrayBuffer.isView(pixels)) return new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength);
+  return null;
+}
+
+/**
+ * Replay the mock GL call log into simulated GPU texture memory per GL texture handle:
+ * texStorage2D allocates zeroed storage, texSubImage2D writes the uploaded bytes into it.
+ * Returns Map<handle, { handle, width, height, bytesPerPixel, internalFormat, memory, uploads }>.
+ */
+export function replayGpuTextures(gl) {
+  const textures = new Map();
+  const bindings = new Map();
+  let activeUnit = gl.TEXTURE0;
+  for (const call of gl.calls) {
+    const { method, args } = call;
+    if (method === 'activeTexture') {
+      activeUnit = args[0];
+    } else if (method === 'createTexture') {
+      textures.set(call.result, {
+        handle: call.result,
+        width: 0,
+        height: 0,
+        bytesPerPixel: 1,
+        internalFormat: 0,
+        memory: new Uint8Array(0),
+        uploads: 0,
+      });
+    } else if (method === 'bindTexture') {
+      if (args[0] === gl.TEXTURE_2D) {
+        if (args[1]) bindings.set(activeUnit, args[1]);
+        else bindings.delete(activeUnit);
+      }
+    } else if (method === 'deleteTexture') {
+      textures.delete(args[0]);
+    } else if (method === 'texStorage2D') {
+      const rec = textures.get(bindings.get(activeUnit));
+      if (!rec) continue;
+      const internalFormat = args[2];
+      const width = args[3];
+      const height = args[4];
+      const bpp = internalFormat === gl.RGBA8 ? 4 : (internalFormat === gl.RGBA32F ? 16 : 1);
+      rec.internalFormat = internalFormat;
+      rec.width = width;
+      rec.height = height;
+      rec.bytesPerPixel = bpp;
+      rec.memory = new Uint8Array(width * height * bpp);
+    } else if (method === 'texSubImage2D') {
+      const rec = textures.get(bindings.get(activeUnit));
+      if (!rec) continue;
+      const x = args[2];
+      const y = args[3];
+      const w = args[4];
+      const h = args[5];
+      const pixels = bytesOfPixels(args[8]);
+      if (!pixels || rec.width === 0 || rec.height === 0) continue;
+      const bpp = rec.bytesPerPixel;
+      const rowBytes = w * bpp;
+      for (let row = 0; row < h; row += 1) {
+        const srcStart = row * rowBytes;
+        const dstStart = ((y + row) * rec.width + x) * bpp;
+        if (srcStart + rowBytes > pixels.length || dstStart + rowBytes > rec.memory.length) break;
+        rec.memory.set(pixels.subarray(srcStart, srcStart + rowBytes), dstStart);
+      }
+      rec.uploads += 1;
+    }
+  }
+  return textures;
+}
+
+/** Read a tightly packed w*h (1 byte per pixel, r8) rect out of a simulated GPU texture memory. */
+export function readGpuR8Region(textureRecord, x, y, w, h) {
+  const out = new Uint8Array(w * h);
+  if (!textureRecord || textureRecord.bytesPerPixel !== 1) return out;
+  for (let row = 0; row < h; row += 1) {
+    const srcStart = (y + row) * textureRecord.width + x;
+    if (srcStart + w > textureRecord.memory.length) break;
+    out.set(textureRecord.memory.subarray(srcStart, srcStart + w), row * w);
+  }
+  return out;
+}
+
+/** Read a w*h (1 byte per pixel, r8) rect out of an atlas page CPU buffer. */
+export function readCpuR8Region(data, pageWidth, x, y, w, h) {
+  const out = new Uint8Array(w * h);
+  for (let row = 0; row < h; row += 1) {
+    const srcStart = (y + row) * pageWidth + x;
+    out.set(data.subarray(srcStart, srcStart + w), row * w);
+  }
+  return out;
+}
+
+export function countNonZeroBytes(bytes) {
+  let count = 0;
+  for (let i = 0; i < bytes.length; i += 1) if (bytes[i] !== 0) count += 1;
+  return count;
+}
+
+export function countRegionMismatches(a, b) {
+  let mismatches = 0;
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i += 1) if (a[i] !== b[i]) mismatches += 1;
+  return mismatches + Math.abs(a.length - b.length);
 }
 
 export function approx(actual, expected, eps = 1e-5) {

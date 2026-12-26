@@ -79,6 +79,8 @@ export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSi
  * @param {object} [options.metricsProvider] explicit override { getAdvance, getMetrics, getKern? }
  * @param {object} [options.atlas] prebuilt glyph atlas
  * @param {object} [options.atlasOptions]
+ * @param {function} [options.fontGate] fail-closed guard evaluated before any text layout/emit work
+ *   (the assembly uses it to block frames while host font registration is pending or failed)
  */
 export function createAssemblyFontEngine(options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
@@ -93,6 +95,10 @@ export function createAssemblyFontEngine(options = {}) {
   const defaultStyle = typeof options.defaultFontStyle === 'string' && options.defaultFontStyle
     ? options.defaultFontStyle
     : 'normal';
+  const fontGate = typeof options.fontGate === 'function' ? options.fontGate : null;
+  // Families opened through this adapter (authoritative when an injected shaper has no hasFamily()).
+  const openedFamilies = new Set();
+  const passThroughUnknownFamily = options.passThroughUnknownFamily === true;
 
   let shaper = options.shaper && typeof options.shaper === 'object'
     && typeof options.shaper.getAdvance === 'function'
@@ -145,6 +151,7 @@ export function createAssemblyFontEngine(options = {}) {
         style: defaultStyle,
         faceIndex: nonNegInt(options.faceIndex, 0),
       });
+      openedFamilies.add(defaultFamily);
       faceOpened = true;
     } catch (err) {
       if (ownsShaper && typeof shaper.dispose === 'function') shaper.dispose();
@@ -174,12 +181,12 @@ export function createAssemblyFontEngine(options = {}) {
     if (!family) return false;
     if (typeof shaper.hasFamily === 'function') {
       try {
-        return shaper.hasFamily(family) === true;
+        if (shaper.hasFamily(family) === true) return true;
       } catch (_familyError) {
-        return true;
+        // Fall through to the families actually opened through this adapter.
       }
     }
-    return true;
+    return openedFamilies.has(family);
   }
 
   // Maps a requested descriptor to an open face family when possible; CSS families that were
@@ -192,10 +199,28 @@ export function createAssemblyFontEngine(options = {}) {
     if (requested && hasRegisteredFamily(requested)) {
       return { family: requested, weight: spec.weight, style: spec.style, sizePx: spec.sizePx };
     }
-    if (requested && options.passThroughUnknownFamily === true) {
+    if (requested && passThroughUnknownFamily) {
       return { family: requested, weight: spec.weight, style: spec.style, sizePx: spec.sizePx };
     }
     return { family: defaultFamily, weight: spec.weight, style: spec.style, sizePx: spec.sizePx };
+  }
+
+  // Aligns the descriptor handed to host glyph rasterization with the family metrics resolved to,
+  // so an unknown CSS family is rasterized from the same registered face that produced its metrics
+  // (rasterizing under an unloaded CSS family name would silently substitute the fallback font).
+  function resolveRasterFont(font) {
+    const input = font && typeof font === 'object' ? font : {};
+    if (!faceOpened) return input;
+    const spec = fontDescriptorFromStyle(input, defaultFamily, defaultSizePx);
+    const requested = firstFontFamilyName(
+      input.family !== undefined ? input.family : input.fontFamily,
+    );
+    let family;
+    if (requested && hasRegisteredFamily(requested)) family = requested;
+    else if (requested && passThroughUnknownFamily) family = requested;
+    else family = defaultFamily;
+    if (input.family === family) return input;
+    return { ...input, family, sizePx: input.sizePx !== undefined ? input.sizePx : spec.sizePx };
   }
 
   let metricsProvider;
@@ -259,6 +284,10 @@ export function createAssemblyFontEngine(options = {}) {
     }
   }
 
+  function assertFontReady() {
+    if (fontGate) fontGate();
+  }
+
   const fontEngine = {
     family: defaultFamily,
     fontFamily: defaultFamily,
@@ -269,11 +298,15 @@ export function createAssemblyFontEngine(options = {}) {
     get faceOpened() {
       return faceOpened;
     },
+    hasRegisteredFamily,
+    resolveFaceSpec,
+    resolveRasterFont,
     /**
      * Runtime-facing layoutText(options) (M514 options shape). Returns `{ lines, rect, ... }`.
      */
     layoutText(options = {}) {
       assertAlive();
+      assertFontReady();
       const opts = options && typeof options === 'object' ? options : {};
       const font = fontDescriptorFromStyle(opts.font, defaultFamily, defaultSizePx);
       const metrics = opts.metricsProvider && typeof opts.metricsProvider === 'object'
@@ -286,6 +319,7 @@ export function createAssemblyFontEngine(options = {}) {
      */
     measureText(text, style, extra) {
       assertAlive();
+      assertFontReady();
       const raw = text === null || text === undefined ? '' : String(text);
       const s = style && typeof style === 'object' ? style : {};
       const font = fontDescriptorFromStyle(s, defaultFamily, defaultSizePx);
@@ -325,6 +359,7 @@ export function createAssemblyFontEngine(options = {}) {
      */
     emitGlyphQuads(options = {}) {
       assertAlive();
+      assertFontReady();
       const opts = options && typeof options === 'object' ? { ...options } : {};
       if (!opts.atlas) opts.atlas = atlas;
       if (!opts.font) opts.font = fontDescriptorFromStyle(null, defaultFamily, defaultSizePx);
@@ -335,6 +370,7 @@ export function createAssemblyFontEngine(options = {}) {
       return {
         family: defaultFamily,
         faceOpened,
+        openedFamilies: [...openedFamilies],
         disposed,
         glyphCount: atlasStats ? atlasStats.glyphCount : 0,
         atlas: atlasStats,

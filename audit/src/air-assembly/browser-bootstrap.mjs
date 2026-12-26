@@ -5,21 +5,29 @@
  * ready-to-run assembly handle without this module ever touching ambient host globals: the host
  * environment (`env`) and/or a prebuilt host are injected.
  *
+ * When `fontBytes` is supplied the face is opened in the shaper for metrics and registered with the
+ * browser host through `platform.loadFont(family, bytes)` (which creates a `FontFace` and adds it to
+ * `env.realDocument.fonts`). Registration is async: `browserBootstrapAir1` returns the handle
+ * synchronously, so await `handle.ready` before driving frames when text is involved:
+ *
  * @example
- * // injectedEnv supplies the browser host shell inputs (host doc, host view, clock, rAF, fetch, ...)
- * const host = createBrowserHost(injectedEnv);            // optional: pass { host } to reuse one
  * const handle = browserBootstrapAir1({
  *   env: injectedEnv,                                     // or host: prebuiltBrowserHost
  *   html: '<div style="width:120px;height:40px;background:#f00"></div>',
  *   cssTexts: ['.card { width: 200px; height: 80px; background: #08f; }'],
  *   viewport: { width: 1000, height: 900, dpr: 2 },      // optional: pins platform.getViewport()
  *   shaperWasmBytes,                                      // Uint8Array of audit_font_shaper.wasm
- *   fontBytes,                                            // optional: face bytes opened in the shaper
+ *   fontBytes, fontFamily: 'TestSans',                    // optional: face opened + loaded via host loadFont
  *   fetchBytes: async (url) => injectedBytes(url),        // optional: replaces host fetchBytes
  *   composite: undefined,                                 // optional composite hook object
  * });
+ * await handle.ready;                                     // font registered (or handle.fontError set)
  * // The browser host frame callback drives rendering; diagnostics are published through the
  * // host's publishDiagnostics hook (read back with host.readDiagnostics()).
+ *
+ * If `platform.loadFont` rejects, `handle.fontState === 'failed'`, `handle.fontError` carries the
+ * structured AirAssemblyError(FONT_LOAD_FAILED), and frames fail closed instead of rasterizing
+ * glyphs from an unloaded family.
  *
  * `browserBootstrapAir1` accepts every `createAir1RuntimeAssembly` option plus:
  *   - `env`: injected host environment object handed to createBrowserHost(env)

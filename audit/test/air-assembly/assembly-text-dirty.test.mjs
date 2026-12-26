@@ -48,13 +48,18 @@ function closeHandle(handle) {
   }
 }
 
-test('text node with opened font face renders GLYPH instances and rasterizes each glyph', () => {
+test('text node with opened font face renders GLYPH instances and rasterizes each glyph', async () => {
   const { gl, platform, handle } = build({
     html: '<div style="font-family: TestSans; font-size: 20px; color: #ffffff; width: 200px; height: 40px">AV</div>',
     fontFamily: 'TestSans',
     fontBytes: TTF,
   });
   try {
+    const ready = await handle.ready;
+    assert.equal(ready.ok, true);
+    assert.equal(ready.loaded, true);
+    assert.equal(handle.fontState, 'loaded');
+    assert.deepEqual(platform.__state.loadFontCalls.map((c) => c.family), ['TestSans']);
     const result = handle.renderFrame(10);
     assert.equal(result.rendered, true);
     assert.equal(result.drawnGlyphs, 2);
@@ -92,9 +97,10 @@ test('text renders through fallback metrics without fontBytes using platform gly
   }
 });
 
-test('shaper-backed measureText uses real TTF metrics and kerning', () => {
+test('shaper-backed measureText uses real TTF metrics and kerning', async () => {
   const { handle } = build({ html: '<div></div>', fontFamily: 'TestSans', fontBytes: TTF });
   try {
+    await handle.ready;
     const measured = handle.fontEngine.measureText('AV', { fontSize: 20, fontFamily: 'TestSans' });
     assertClose(assert, measured.width, 23.4, 1e-3, 'A 12px + V (12.4 - 1 kern) = 23.4px');
     assertClose(assert, measured.height, 24, 1e-3, 'lineHeight = 20 * 1.2');
@@ -124,17 +130,20 @@ test('whitespace-only text produces no glyph instances and still renders', () =>
   }
 });
 
-test('unknown CSS font-family still renders via registered face metrics and CSS family atlas keys', () => {
-  const { handle } = build({
+test('unknown CSS font-family still renders via registered face metrics and CSS family atlas keys', async () => {
+  const { platform, handle } = build({
     html: '<div style="font-family: DisplaySerif; font-size: 20px; color: #fff; width: 200px; height: 40px">AV</div>',
     fontFamily: 'TestSans',
     fontBytes: TTF,
   });
   try {
+    await handle.ready;
     const result = handle.renderFrame(10);
     assert.equal(result.rendered, true);
     assert.equal(result.drawnGlyphs, 2);
-    assert.ok(handle.atlas.getGlyph('DisplaySerif|400|normal|20|65'), 'glyph key follows CSS family');
+    assert.ok(handle.atlas.getGlyph('DisplaySerif|400|normal|20|65'), 'CSS family key resolves through alias');
+    assert.ok(handle.atlas.getGlyph('TestSans|400|normal|20|65'), 'canonical glyph key uses resolved registered face');
+    assert.ok(platform.__state.rasterizeCalls.every((c) => c.font.family === 'TestSans'), 'glyphs rasterize under the registered face family');
     assert.ok(handle.fontEngine.metricsProvider.getAdvance({ family: 'DisplaySerif', sizePx: 20 }, 65) > 0);
   } finally {
     closeHandle(handle);
@@ -327,7 +336,8 @@ test('dispose is idempotent, stops rendering and releases renderer/atlas/shaper 
   assert.equal(handle.atlas.getStats().glyphCount, 0, 'atlas cleared');
   assert.throws(() => shaper.getAdvance(65), (err) => err && err.code === 'DISPOSED');
   assert.equal(attributeBuffers.size, 0, 'renderer deleted VAOs');
-  assert.equal(platform.__state.cancelledFrames.length >= 0, true);
+  assert.ok(platform.__state.cancelledFrames.includes(1), 'mount frame handle cancelled when imperative render took over');
+  assert.equal(platform.__state.queue.size, 0, 'no pending platform frames after dispose');
   const drawsBefore = gl.state.draws.length;
   const label = handle.doc.querySelector('div');
   if (label) label.style.background = '#ff0000';

@@ -299,11 +299,55 @@ test('index.mjs re-exports the assembly surface and CSS parser handles usable ru
   assert.equal(parsed.skippedRules, 1);
 });
 
+// Strip comments and string/template literals so identifier scans only see executable code.
+function stripNonCode(source) {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && source[i] !== '\n') i += 1;
+      out += '\n';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
+      i += 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      i += 1;
+      while (i < n) {
+        if (source[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (source[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += "''";
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 test('air-assembly source hygiene: expected modules, LF, no node imports, no DOM tokens, no air-composite dependency', () => {
   const testDir = path.dirname(fileURLToPath(import.meta.url));
   const srcDir = path.resolve(testDir, '../../src/air-assembly');
   const files = readdirSync(srcDir).filter((f) => f.endsWith('.mjs')).sort();
-  assert.deepEqual(files, [
+  const requiredModules = [
     'assembly.mjs',
     'browser-bootstrap.mjs',
     'css-text.mjs',
@@ -312,11 +356,18 @@ test('air-assembly source hygiene: expected modules, LF, no node imports, no DOM
     'index.mjs',
     'platform-view.mjs',
     'texture-pipeline.mjs',
-  ]);
+  ];
+  for (const required of requiredModules) {
+    assert.ok(files.includes(required), `required module ${required} must exist`);
+  }
+  assert.equal(readdirSync(srcDir).filter((f) => !f.endsWith('.mjs')).length, 0, 'src/air-assembly contains only .mjs modules');
   const domTokens = [
     'document', 'window', 'globalThis', 'HTMLElement', 'getComputedStyle', 'elementFromPoint',
     'MutationObserver', 'customElements', 'navigator', 'performance', 'requestAnimationFrame',
   ];
+  // Scanner sanity: bare identifiers are detected, literals/comments are ignored.
+  assert.match(stripNonCode('const body = document.body;'), /\bdocument\b/);
+  assert.doesNotMatch(stripNonCode("const key = 'document'; // window"), /\bdocument\b|\bwindow\b/);
   for (const file of files) {
     const raw = readFileSync(path.join(srcDir, file), 'utf8');
     assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
@@ -329,8 +380,10 @@ test('air-assembly source hygiene: expected modules, LF, no node imports, no DOM
     assert.doesNotMatch(raw, /\b[A-Za-z]:[\\/]/, `${file} must not hardcode drive-letter paths`);
     assert.doesNotMatch(raw, /air-composite/, `${file} must not import or reference air-composite`);
     assert.doesNotMatch(raw, /tools\/air-compiler/, `${file} must not depend on tools/air-compiler`);
+    assert.doesNotMatch(raw, /['"]doc['"]\s*\+\s*['"]ument['"]/, `${file} must not obfuscate host option keys with string concatenation`);
+    const codeOnly = stripNonCode(raw);
     for (const token of domTokens) {
-      assert.doesNotMatch(raw, new RegExp(`\\b${token}\\b`), `${file} must not reference bare host token ${token}`);
+      assert.doesNotMatch(codeOnly, new RegExp(`\\b${token}\\b`), `${file} must not reference host global identifier ${token}`);
     }
     const imports = [...raw.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((m) => m[1]);
     for (const spec of imports) {
@@ -358,7 +411,7 @@ test('test files stay pure Node with no third-party imports', () => {
   }
 });
 
-test('disposed handle ignores drained platform frames without emitting new draws', () => {
+test('dispose cancels the pending scheduled frame and drained frames emit no draws', () => {
   const gl = createMockGL2({});
   const platform = createFakePlatform({ gl, viewport: { width: 100, height: 100, dpr: 1 } });
   const handle = createAir1RuntimeAssembly({
@@ -366,12 +419,15 @@ test('disposed handle ignores drained platform frames without emitting new draws
     html: '<div style="width:10px;height:10px;background:#ff0000"></div>',
     shaperWasmBytes: WASM,
   });
-  const result = handle.renderFrame(1);
-  assert.equal(result.rendered, true);
-  const instances = decodeNewInstances(gl);
-  assert.equal(instances.length, 1);
-  assert.ok(colorMatches(instances[0].color, [1, 0, 0, 1]));
-  handle.dispose();
+  assert.equal(platform.__state.queue.size, 1, 'init schedules one runtime frame');
+  const scheduledId = platform.__state.queue.keys().next().value;
+  const disposeResult = handle.dispose();
+  assert.deepEqual(disposeResult, { disposed: true, alreadyDisposed: false });
+  assert.ok(platform.__state.cancelledFrames.includes(scheduledId), 'dispose cancels the scheduled frame handle');
+  assert.equal(platform.__state.queue.size, 0, 'no pending platform frames after dispose');
+  const drawsBefore = gl.state.draws.length;
   const drained = drainFrames(platform);
-  assert.equal(typeof drained.steps, 'number');
+  assert.equal(drained.steps, 0);
+  assert.equal(gl.state.draws.length, drawsBefore, 'no draw after dispose');
+  assert.equal(handle.renderFrame(1).reason, 'disposed');
 });

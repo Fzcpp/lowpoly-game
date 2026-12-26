@@ -17,13 +17,37 @@
  * `options.platform` may also expose `publishDiagnostics(snapshot)` (used by default when no
  * explicit `publishDiagnostics` option is given).
  *
+ * Font registration (when `options.fontBytes` is provided):
+ *   - the face bytes are opened in the wasm shaper synchronously for metrics, AND registered with
+ *     the host glyph rasterizer through `platform.loadFont(family, fontBytes)` (async);
+ *   - runtime frames are held while registration is pending, so glyphs are never rasterized from
+ *     an unloaded family; `handle.ready` (alias `handle.fontReady`, `handle.loadFonts()`) resolves
+ *     to `{ ok, loaded, family, error }` once registration settles:
+ *       `const handle = createAir1RuntimeAssembly({...}); await handle.ready; handle.renderFrame();`
+ *   - `handle.renderFrame()` returns `{ rendered: false, reason: 'font-pending', pending: true }`
+ *     while registration is pending;
+ *   - when `platform.loadFont` rejects, `handle.fontState === 'failed'`, `handle.fontError` carries
+ *     an `AirAssemblyError(FONT_LOAD_FAILED)`, and frames fail closed with diagnostics recording the
+ *     error instead of drawing substituted glyphs with the metrics of the custom face.
+ *   - unknown CSS font families are measured with the registered face and rasterized under that
+ *     same family so metrics and glyph shapes cannot diverge.
+ *
+ * Viewport / frame loop:
+ *   - `platform.onResize` is subscribed (unsubscribed on `dispose()`) and the live viewport is also
+ *     compared on frame entry; a change invalidates styles and marks the runtime dirty so layout and
+ *     renderer size track the new viewport;
+ *   - `handle.renderFrame(timestamp?)` first flushes pending document dirty batches (so imperative
+ *     rendering after DOM/style/text mutations renders the new state) and then delegates to the
+ *     runtime frame.
+ *
  * Optional `options.composite` is passed straight to air-runtime (`{ composite(ctx) | present(ctx) }`);
  * no composite module is imported here.
  *
  * Returned handle:
  *   { doc, root, runtime, styleResolver, layoutEngine, fontEngine, shaper, atlas, renderer,
- *     textureManager, platform, env, viewport, init,
- *     renderFrame(timestamp?), flushDirty(), diagnostics(), getStats(), getViewport(), dispose() }
+ *     textureManager, platform, env, viewport, init, ready, fontReady, loadFonts, fontState,
+ *     fontError, renderFrame(timestamp?), flushDirty(), diagnostics(), getStats(), getViewport(),
+ *     dispose() }
  *
  * Fail-closed: invalid options/platform, missing or invalid shaper wasm, missing WebGL2 context,
  * or renderer/texture construction failures throw an AirAssemblyError with a stable `code`.
@@ -36,18 +60,22 @@ import { createLayoutEngine } from '../air-layout/engine.mjs';
 import { createWebGL2Renderer } from '../air-render/renderer.mjs';
 import { createAirRuntime } from '../air-runtime/runtime.mjs';
 import { AIR_ASSEMBLY_ERROR, AirAssemblyError, airAssemblyError, errorMessage } from './errors.mjs';
-import { createPlatformView, resolveViewportOption } from './platform-view.mjs';
+import { createPlatformView, normalizeViewportLoose, resolveViewportOption } from './platform-view.mjs';
 import { BASE_HIDE_RULES, collectStyleTexts, compileCssTextsToRules } from './css-text.mjs';
-import { createAssemblyFontEngine } from './font-engine.mjs';
+import { createAssemblyFontEngine, toBytes } from './font-engine.mjs';
 import { createAssemblyTexturePipeline } from './texture-pipeline.mjs';
 
 export const AIR1_ASSEMBLY_VERSION = 'air-assembly/1';
 
-// Built from parts so the source stays free of ambient host-global identifiers.
-const HOST_DOC_OPTION_KEY = 'doc' + 'ument';
-
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sameViewport(a, b) {
+  return Boolean(a && b)
+    && a.width === b.width
+    && a.height === b.height
+    && a.dpr === b.dpr;
 }
 
 function normalizeHtml(value) {
@@ -112,8 +140,10 @@ function cloneRule(rule) {
  * @param {object} options.platform AirHostPlatform implementation
  * @param {Uint8Array|ArrayBuffer} [options.shaperWasmBytes] audit_font_shaper.wasm bytes
  * @param {object} [options.shaper] prebuilt font shaper instead of wasm bytes
- * @param {Uint8Array|ArrayBuffer} [options.fontBytes] optional face bytes opened in the shaper
+ * @param {Uint8Array|ArrayBuffer} [options.fontBytes] optional face bytes opened in the shaper and
+ *   registered through `platform.loadFont(family, bytes)` (await `handle.ready`)
  * @param {string} [options.fontFamily] default family (default 'font')
+ * @param {function} [options.loadFont] override for `platform.loadFont(family, bytes)`
  * @param {boolean} [options.rasterizeMissingGlyphs] default true
  * @param {object} [options.composite] optional composite hook object
  * @param {object} [options.resourceMap] image resource table passed to render plan
@@ -152,6 +182,8 @@ export function createAir1RuntimeAssembly(options = {}) {
   const cssTexts = normalizeCssTexts(options.cssTexts);
   const composite = normalizeComposite(options.composite);
   const baseUrl = typeof options.baseUrl === 'string' ? options.baseUrl : null;
+  const hasFontBytes = options.fontBytes !== undefined && options.fontBytes !== null;
+  const viewportPinned = options.viewport !== undefined && options.viewport !== null;
 
   // Validate/resolve viewport once, and route live reads through the same option when provided.
   const initialViewport = resolveViewportOption(platform, options.viewport);
@@ -167,6 +199,21 @@ export function createAir1RuntimeAssembly(options = {}) {
   let cssStats = null;
   let effectivePlatform = platform;
   let initResult = null;
+
+  // Host font registration state. `pending` holds runtime frames; `failed` fails frames closed.
+  let fontState = hasFontBytes ? 'pending' : 'none';
+  let fontError = null;
+  function assertFontReadyForFrame() {
+    if (fontState === 'failed') {
+      throw fontError || airAssemblyError(AIR_ASSEMBLY_ERROR.FONT_LOAD_FAILED, 'host font registration failed');
+    }
+    if (fontState === 'pending') {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.FONT_NOT_READY,
+        'createAir1RuntimeAssembly: host font registration is still pending',
+      );
+    }
+  }
 
   try {
     doc = buildDocumentFromHtml(html);
@@ -216,7 +263,9 @@ export function createAir1RuntimeAssembly(options = {}) {
       atlasOptions: options.atlasOptions,
       atlas: options.atlas,
       passThroughUnknownFamily: options.passThroughUnknownFamily === true,
+      fontGate: assertFontReadyForFrame,
     });
+    const fontBytesView = hasFontBytes ? toBytes(options.fontBytes) : null;
 
     const platformOverrides = {};
     if (options.viewport !== undefined) {
@@ -225,8 +274,19 @@ export function createAir1RuntimeAssembly(options = {}) {
     if (options.rasterizeMissingGlyphs === false) {
       platformOverrides.rasterizeGlyph = () => null;
     }
+    if (typeof options.loadFont === 'function') {
+      platformOverrides.loadFont = (family, bytes) => options.loadFont(family, bytes);
+    }
     if (typeof options.rasterizeGlyph === 'function') {
-      platformOverrides.rasterizeGlyph = (codePoint, font) => options.rasterizeGlyph(codePoint, font);
+      platformOverrides.rasterizeGlyph = (codePoint, font) => options.rasterizeGlyph(
+        codePoint,
+        fontEngine.faceOpened ? fontEngine.resolveRasterFont(font) : font,
+      );
+    } else if (fontEngine.faceOpened && options.rasterizeMissingGlyphs !== false) {
+      platformOverrides.rasterizeGlyph = (codePoint, font) => platform.rasterizeGlyph(
+        codePoint,
+        fontEngine.resolveRasterFont(font),
+      );
     }
     if (typeof options.fetchBytes === 'function') {
       platformOverrides.fetchBytes = (url) => options.fetchBytes(url);
@@ -281,9 +341,75 @@ export function createAir1RuntimeAssembly(options = {}) {
       publishDiagnostics = (snapshot) => effectivePlatform.publishDiagnostics(snapshot);
     }
 
+    // Font registration gate: while the host font is pending, runtime frame requests are held so
+    // no frame can rasterize glyphs from an unloaded family. Once registration settles the held
+    // requests are released onto the host frame loop.
+    const baseRequestFrame = typeof options.requestFrame === 'function'
+      ? options.requestFrame
+      : (cb) => effectivePlatform.requestFrame(cb);
+    const baseCancelFrame = typeof options.cancelFrame === 'function'
+      ? options.cancelFrame
+      : (handle) => effectivePlatform.cancelFrame(handle);
+    let frameGateHeld = fontState === 'pending';
+    let gateSeq = 1;
+    const heldFrames = new Map();
+    const releasedFrames = new Map();
+
+    function gateRequestFrame(cb) {
+      if (frameGateHeld) {
+        const id = `air-font-hold-${gateSeq}`;
+        gateSeq += 1;
+        heldFrames.set(id, cb);
+        return id;
+      }
+      return baseRequestFrame(cb);
+    }
+
+    function gateCancelFrame(id) {
+      if (heldFrames.delete(id)) return;
+      if (releasedFrames.has(id)) {
+        const real = releasedFrames.get(id);
+        releasedFrames.delete(id);
+        try {
+          baseCancelFrame(real);
+        } catch (_cancelError) {
+          // Best-effort cancel; the host may already have fired the callback.
+        }
+        return;
+      }
+      return baseCancelFrame(id);
+    }
+
+    function releaseFrameGate() {
+      if (!frameGateHeld) return;
+      frameGateHeld = false;
+      const pendingFrames = Array.from(heldFrames.entries());
+      heldFrames.clear();
+      for (const [id, cb] of pendingFrames) {
+        let fired = false;
+        try {
+          const real = baseRequestFrame((ts) => {
+            fired = true;
+            releasedFrames.delete(id);
+            cb(ts);
+          });
+          if (!fired) releasedFrames.set(id, real);
+        } catch (_requestError) {
+          // Host frame request failed; imperative handle.renderFrame still works.
+        }
+      }
+    }
+
+    // Runtime-facing layout engine wrapper: fails frames closed when host font registration failed.
+    const runtimeLayoutEngine = Object.create(layoutEngine);
+    runtimeLayoutEngine.layoutTree = (rootNode, ctx) => {
+      assertFontReadyForFrame();
+      return layoutEngine.layoutTree(rootNode, ctx);
+    };
+
     const deps = {
       styleResolver,
-      layoutEngine,
+      layoutEngine: runtimeLayoutEngine,
       fontEngine,
       renderer,
       textureManager: texturePipeline,
@@ -297,8 +423,13 @@ export function createAir1RuntimeAssembly(options = {}) {
     if (composite) deps.composite = composite;
     if (options.resourceMap !== undefined) deps.resourceMap = options.resourceMap;
     if (typeof options.now === 'function') deps.now = options.now;
-    if (typeof options.requestFrame === 'function') deps.requestFrame = options.requestFrame;
-    if (typeof options.cancelFrame === 'function') deps.cancelFrame = options.cancelFrame;
+    if (hasFontBytes) {
+      deps.requestFrame = gateRequestFrame;
+      deps.cancelFrame = gateCancelFrame;
+    } else {
+      if (typeof options.requestFrame === 'function') deps.requestFrame = options.requestFrame;
+      if (typeof options.cancelFrame === 'function') deps.cancelFrame = options.cancelFrame;
+    }
     if (isPlainObject(options.scheduler)) deps.scheduler = options.scheduler;
 
     try {
@@ -313,7 +444,7 @@ export function createAir1RuntimeAssembly(options = {}) {
 
     if (typeof doc.setPlatform === 'function') doc.setPlatform(effectivePlatform);
     try {
-      initResult = runtime.init({ root, [HOST_DOC_OPTION_KEY]: doc });
+      initResult = runtime.init({ root, doc });
     } catch (err) {
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
@@ -330,8 +461,102 @@ export function createAir1RuntimeAssembly(options = {}) {
       }
     };
 
+    let lastKnownViewport = { ...initialViewport };
+    function applyViewportChange(pushed) {
+      if (disposed) return false;
+      let next;
+      try {
+        next = viewportNow();
+      } catch (_viewportError) {
+        return false;
+      }
+      if (!viewportPinned && pushed && typeof pushed === 'object') {
+        const candidate = normalizeViewportLoose(pushed, next);
+        if (!sameViewport(candidate, next) && sameViewport(next, lastKnownViewport)) next = candidate;
+      }
+      if (sameViewport(next, lastKnownViewport)) return false;
+      lastKnownViewport = next;
+      try {
+        styleResolver.invalidateAll();
+      } catch (_invalidateError) {
+        // Best-effort style invalidation; layout dirty below still re-runs layout.
+      }
+      try {
+        runtime.handleDirty([{ node: root, mask: null }]);
+      } catch (_dirtyError) {
+        // Best-effort dirty marking; the viewport comparison repeats on frame entry.
+      }
+      return true;
+    }
+
+    let unsubscribeResize = null;
+    if (typeof effectivePlatform.onResize === 'function') {
+      try {
+        const off = effectivePlatform.onResize((pushedViewport) => {
+          if (disposed) return;
+          applyViewportChange(pushedViewport);
+        });
+        if (typeof off === 'function') unsubscribeResize = off;
+      } catch (_resizeSubscribeError) {
+        unsubscribeResize = null;
+      }
+    }
+
+    let readyPromise;
+    if (hasFontBytes && fontBytesView) {
+      const familyToLoad = fontEngine.family;
+      readyPromise = (async () => {
+        try {
+          const loaded = await effectivePlatform.loadFont(familyToLoad, fontBytesView);
+          if (disposed) {
+            return { ok: false, loaded: false, family: familyToLoad, error: null, disposed: true };
+          }
+          fontState = 'loaded';
+          releaseFrameGate();
+          try {
+            styleResolver.invalidateAll();
+          } catch (_invalidateError) {
+            // Best-effort style invalidation.
+          }
+          try {
+            runtime.handleDirty([{ node: root, mask: null }]);
+          } catch (_dirtyError) {
+            // Runtime is already dirty from init (no frame rendered while pending).
+          }
+          return {
+            ok: true,
+            loaded: true,
+            family: familyToLoad,
+            face: loaded && typeof loaded === 'object' && loaded.family !== undefined ? loaded.family : familyToLoad,
+            error: null,
+          };
+        } catch (err) {
+          if (disposed) {
+            return { ok: false, loaded: false, family: familyToLoad, error: null, disposed: true };
+          }
+          fontState = 'failed';
+          fontError = airAssemblyError(
+            AIR_ASSEMBLY_ERROR.FONT_LOAD_FAILED,
+            `createAir1RuntimeAssembly: platform.loadFont("${familyToLoad}") failed: ${errorMessage(err)}`,
+            { cause: err },
+          );
+          releaseFrameGate();
+          return { ok: false, loaded: false, family: familyToLoad, error: fontError };
+        }
+      })();
+    } else {
+      readyPromise = Promise.resolve({ ok: true, loaded: false, family: fontEngine.family, error: null });
+    }
+
     function renderFrame(timestamp) {
       if (disposed) return { rendered: false, reason: 'disposed' };
+      if (typeof doc.flushDirtyBatch === 'function' && doc.dirtyPendingCount > 0) {
+        doc.flushDirtyBatch();
+      }
+      applyViewportChange(null);
+      if (fontState === 'pending') {
+        return { rendered: false, reason: 'font-pending', pending: true };
+      }
       return runtime.renderFrame(timestamp);
     }
 
@@ -352,13 +577,18 @@ export function createAir1RuntimeAssembly(options = {}) {
       } catch (_rendererStatsError) {
         rendererStats = null;
       }
+      const fontStats = fontEngine.getStats();
       return {
         ...runtimeStats,
         assembler: AIR1_ASSEMBLY_VERSION,
         disposed,
         viewport: viewportNow(),
         css: cssStats ? { ...cssStats } : null,
-        font: fontEngine.getStats(),
+        font: {
+          ...fontStats,
+          state: fontState,
+          loadError: fontError ? { code: fontError.code, message: fontError.message } : null,
+        },
         textures: texturePipeline.getStats(),
         renderer: rendererStats,
       };
@@ -367,11 +597,28 @@ export function createAir1RuntimeAssembly(options = {}) {
     function dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };
       disposed = true;
+      if (typeof unsubscribeResize === 'function') {
+        try {
+          unsubscribeResize();
+        } catch (_unsubscribeError) {
+          // Best-effort teardown.
+        }
+        unsubscribeResize = null;
+      }
       try {
         if (runtime && typeof runtime.stop === 'function') runtime.stop();
       } catch (_stopError) {
         // Best-effort teardown.
       }
+      heldFrames.clear();
+      for (const real of Array.from(releasedFrames.values())) {
+        try {
+          baseCancelFrame(real);
+        } catch (_cancelError) {
+          // Best-effort teardown.
+        }
+      }
+      releasedFrames.clear();
       try {
         if (doc && typeof doc.setPlatform === 'function') doc.setPlatform(null);
       } catch (_platformError) {
@@ -412,6 +659,15 @@ export function createAir1RuntimeAssembly(options = {}) {
       baseUrl,
       viewport: { ...initialViewport },
       init: initResult,
+      ready: readyPromise,
+      fontReady: readyPromise,
+      loadFonts: () => readyPromise,
+      get fontState() {
+        return fontState;
+      },
+      get fontError() {
+        return fontError;
+      },
       renderFrame,
       flushDirty,
       diagnostics,
