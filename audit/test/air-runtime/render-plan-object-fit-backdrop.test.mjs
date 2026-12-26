@@ -1,0 +1,408 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  RENDER_KIND,
+  INSTANCE_STRIDE_FLOATS,
+  INSTANCE_ATTRIBS,
+  createStyleRecord,
+  writeStyleF32,
+  STYLE_U32,
+} from '../../src/air-contracts/index.mjs';
+import {
+  OBJECT_FIT,
+  buildRenderPlan,
+  packRenderPlan,
+  normalizeStyle,
+  resolveObjectFitGeometry,
+} from '../../src/air-runtime/render-plan.mjs';
+
+function close(actual, expected, eps = 1e-6, msg) {
+  assert.ok(Math.abs(actual - expected) <= eps, msg || `expected ${actual} ~= ${expected}`);
+}
+
+function closeArray(actual, expected, eps = 1e-6) {
+  assert.equal(actual.length, expected.length);
+  for (let i = 0; i < expected.length; i++) close(actual[i], expected[i], eps, `index ${i}: ${actual[i]} ~= ${expected[i]}`);
+}
+
+function fieldOffset(name) {
+  const attrib = INSTANCE_ATTRIBS.find((a) => a.name === name);
+  assert.ok(attrib, `missing attrib ${name}`);
+  return attrib.offsetFloats;
+}
+
+function slotOf(buffer, index, name) {
+  const base = index * INSTANCE_STRIDE_FLOATS + fieldOffset(name);
+  return Array.from(buffer.slice(base, base + 4));
+}
+
+const IMG_SRC = 'pic.png';
+
+function makeImgPlan({ style = {}, resource = { page: 2, naturalWidth: 400, naturalHeight: 100 }, rect = { x: 10, y: 10, width: 100, height: 100 }, nodeExtra = {}, viewport = { width: 400, height: 400 } } = {}) {
+  const img = { nodeId: 5, tagName: 'IMG', attributes: new Map([['src', IMG_SRC]]), childNodes: [], ...nodeExtra };
+  const plan = buildRenderPlan({
+    root: img,
+    styleOf: () => style,
+    layoutOf: () => rect,
+    resourceMap: resource === null ? null : { [IMG_SRC]: resource },
+    viewport,
+  });
+  return { img, plan, item: plan.items.find((i) => i.role === 'image') };
+}
+
+test('object-fit fill stretches the full image over the content box', () => {
+  const { plan, item } = makeImgPlan({ style: { objectFit: 'fill' } });
+  assert.ok(item);
+  assert.deepEqual(item.rect, [10, 10, 100, 100]);
+  assert.deepEqual(item.uvRect, [0, 0, 1, 1]);
+  assert.equal(item.objectFit, 'fill');
+  assert.deepEqual(item.contentRect, [10, 10, 100, 100]);
+  assert.equal(plan.images.length, 1);
+  assert.deepEqual(plan.images[0].rect, [10, 10, 100, 100]);
+  assert.equal(plan.images[0].objectFit, 'fill');
+});
+
+test('object-fit contain letterboxes the whole image without cropping', () => {
+  const { item } = makeImgPlan({ style: { objectFit: 'contain' } });
+  assert.deepEqual(item.rect, [10, 47.5, 100, 25]);
+  assert.deepEqual(item.uvRect, [0, 0, 1, 1]);
+});
+
+test('object-fit cover crops the overflow and narrows the UV window', () => {
+  const { item } = makeImgPlan({ style: { objectFit: 'cover' } });
+  assert.deepEqual(item.rect, [10, 10, 100, 100]);
+  closeArray(item.uvRect, [0.375, 0, 0.625, 1]);
+});
+
+test('object-fit none keeps the natural size and crops symmetrically at 50%', () => {
+  const { item } = makeImgPlan({ style: { objectFit: 'none' } });
+  assert.deepEqual(item.rect, [10, 10, 100, 100]);
+  closeArray(item.uvRect, [0.375, 0, 0.625, 1]);
+});
+
+test('object-fit none in a larger box centers at natural size with full UV', () => {
+  const { item } = makeImgPlan({
+    style: { objectFit: 'none' },
+    rect: { x: 0, y: 0, width: 800, height: 400 },
+  });
+  assert.deepEqual(item.rect, [200, 150, 400, 100]);
+  assert.deepEqual(item.uvRect, [0, 0, 1, 1]);
+});
+
+test('object-fit scale-down shrinks like contain but never upscales past natural size', () => {
+  const small = makeImgPlan({ style: { objectFit: 'scale-down' } }).item;
+  assert.deepEqual(small.rect, [10, 47.5, 100, 25]);
+  const large = makeImgPlan({
+    style: { objectFit: 'scale-down' },
+    rect: { x: 0, y: 0, width: 800, height: 400 },
+  }).item;
+  assert.deepEqual(large.rect, [200, 150, 400, 100], 'scale-down stays at natural size inside a larger box');
+  assert.deepEqual(large.uvRect, [0, 0, 1, 1]);
+});
+
+test('object-fit names are case-insensitive and normalized into OBJECT_FIT', () => {
+  assert.equal(makeImgPlan({ style: { objectFit: 'COVER' } }).item.objectFit, OBJECT_FIT.COVER);
+  assert.equal(makeImgPlan({ style: { objectFit: ' Scale-Down ' } }).item.objectFit, OBJECT_FIT.SCALE_DOWN);
+  assert.equal(normalizeStyle({ objectFit: 'contain' }).objectFit, 'contain');
+  assert.equal(normalizeStyle({ objectFit: 'bogus' }).objectFit, null);
+  assert.equal(normalizeStyle({}).objectFit, null);
+});
+
+test('object-position keywords select which slice cover shows', () => {
+  const left = makeImgPlan({ style: { objectFit: 'cover', objectPosition: 'left top' } }).item;
+  closeArray(left.uvRect, [0, 0, 0.25, 1]);
+  assert.deepEqual(left.rect, [10, 10, 100, 100]);
+  const right = makeImgPlan({ style: { objectFit: 'cover', objectPosition: 'right bottom' } }).item;
+  closeArray(right.uvRect, [0.75, 0, 1, 1]);
+  const reversed = makeImgPlan({ style: { objectFit: 'cover', objectPosition: 'top left' } }).item;
+  closeArray(reversed.uvRect, [0, 0, 0.25, 1], 1e-6, 'keyword order does not matter');
+});
+
+test('object-position percentages resolve against the free space', () => {
+  const bottom = makeImgPlan({ style: { objectFit: 'contain', objectPosition: '0% 100%' } }).item;
+  assert.deepEqual(bottom.rect, [10, 85, 100, 25]);
+  const quarter = makeImgPlan({ style: { objectFit: 'cover', objectPosition: '25% 50%' } }).item;
+  closeArray(quarter.uvRect, [0.1875, 0, 0.4375, 1]);
+  const center = makeImgPlan({ style: { objectFit: 'cover', objectPosition: 'center' } }).item;
+  closeArray(center.uvRect, [0.375, 0, 0.625, 1]);
+});
+
+test('object-position px lengths offset from the content-box origin', () => {
+  const { item } = makeImgPlan({ style: { objectFit: 'contain', objectPosition: '10px 20px' } });
+  assert.deepEqual(item.rect, [20, 30, 90, 25]);
+  closeArray(item.uvRect, [0, 0, 0.9, 1], 1e-6, 'the part pushed past the content edge is cropped out of the UV');
+  assert.deepEqual(item.clipRect, [10, 10, 100, 100], 'fit geometry is clipped to the content box');
+});
+
+test('object-position accepts array and object literal forms', () => {
+  const arr = makeImgPlan({ style: { objectFit: 'contain', objectPosition: ['0%', '100%'] } }).item;
+  assert.deepEqual(arr.rect, [10, 85, 100, 25]);
+  const obj = makeImgPlan({ style: { objectFit: 'contain', objectPosition: { x: '10px', y: '20px' } } }).item;
+  assert.deepEqual(obj.rect, [20, 30, 90, 25]);
+  const partial = makeImgPlan({ style: { objectFit: 'contain', objectPosition: ['left'] } }).item;
+  assert.deepEqual(partial.rect, [10, 47.5, 100, 25], 'missing axis falls back to centered');
+});
+
+test('object-fit respects border widths: the content box is the reference rectangle', () => {
+  const { item } = makeImgPlan({
+    style: { objectFit: 'fill', borderWidth: [10, 10, 10, 10], borderColor: [0, 0, 0, 0] },
+    rect: { x: 0, y: 0, width: 120, height: 120 },
+  });
+  assert.deepEqual(item.rect, [10, 10, 100, 100]);
+  assert.deepEqual(item.contentRect, [10, 10, 100, 100]);
+});
+
+test('object-fit crops inside an atlas sub-rect and remaps the emitted UV into it', () => {
+  const { item } = makeImgPlan({
+    style: { objectFit: 'cover' },
+    resource: { page: 2, uvRect: [0.25, 0.5, 0.75, 1], width: 400, height: 100 },
+    rect: { x: 0, y: 0, width: 100, height: 100 },
+  });
+  assert.deepEqual(item.rect, [0, 0, 100, 100]);
+  closeArray(item.uvRect, [0.4375, 0.5, 0.5625, 1]);
+});
+
+test('object-fit falls back to the legacy full-image quad when natural dimensions are unknown', () => {
+  const { item, plan } = makeImgPlan({
+    style: { objectFit: 'cover', objectPosition: 'left top' },
+    resource: { page: 2 },
+    rect: { x: 3, y: 4, width: 50, height: 40 },
+  });
+  assert.deepEqual(item.rect, [3, 4, 50, 40]);
+  assert.deepEqual(item.uvRect, [0, 0, 1, 1]);
+  assert.equal('objectFit' in item, false);
+  assert.equal('contentRect' in item, false);
+  assert.equal('objectFit' in plan.images[0], false);
+});
+
+test('object-fit uses width/height and node naturalWidth/naturalHeight when natural* fields are absent', () => {
+  const viaSize = makeImgPlan({
+    style: { objectFit: 'contain' },
+    resource: { page: 2, width: 400, height: 100 },
+  }).item;
+  assert.deepEqual(viaSize.rect, [10, 47.5, 100, 25]);
+  const viaNode = makeImgPlan({
+    style: { objectFit: 'contain' },
+    resource: { page: 2 },
+    nodeExtra: { naturalWidth: 400, naturalHeight: 100 },
+  }).item;
+  assert.deepEqual(viaNode.rect, [10, 47.5, 100, 25], 'IMG host naturalWidth/naturalHeight readback feeds the fit math');
+});
+
+test('no declared objectFit keeps legacy emission byte-identical even with known natural size', () => {
+  const { item, plan } = makeImgPlan({ style: { objectPosition: 'left top' } });
+  assert.deepEqual(item.rect, [10, 10, 100, 100]);
+  assert.deepEqual(item.uvRect, [0, 0, 1, 1]);
+  assert.equal('objectFit' in item, false);
+  assert.equal(item.clipRect, null);
+  assert.equal(plan.images.length, 1);
+  assert.deepEqual(plan.images[0].rect, [10, 10, 100, 100]);
+});
+
+test('resolveObjectFitGeometry is pure, exported, and fail-closed on unknown inputs', () => {
+  const geo = resolveObjectFitGeometry({
+    fit: 'cover',
+    contentRect: { x: 0, y: 0, w: 100, h: 100 },
+    natural: { width: 400, height: 100 },
+  });
+  assert.equal(geo.fit, 'cover');
+  assert.deepEqual(geo.rect, { x: 0, y: 0, w: 100, h: 100 });
+  assert.deepEqual(geo.concreteRect, { x: -150, y: 0, w: 400, h: 100 });
+  closeArray(geo.uvRect, [0.375, 0, 0.625, 1]);
+  assert.equal(resolveObjectFitGeometry({ fit: 'bogus', contentRect: { x: 0, y: 0, w: 100, h: 100 }, natural: { width: 400, height: 100 } }), null);
+  assert.equal(resolveObjectFitGeometry({ fit: 'cover', contentRect: { x: 0, y: 0, w: 100, h: 100 }, natural: { width: 0, height: 100 } }), null);
+  assert.equal(resolveObjectFitGeometry({ fit: 'cover', contentRect: null, natural: { width: 400, height: 100 } }), null);
+  assert.equal(resolveObjectFitGeometry({}), null);
+});
+
+test('object-fit output is deterministic across repeated builds', () => {
+  const a = makeImgPlan({ style: { objectFit: 'cover', objectPosition: '20% 80%' } }).plan;
+  const b = makeImgPlan({ style: { objectFit: 'cover', objectPosition: '20% 80%' } }).plan;
+  assert.deepEqual(a.items, b.items);
+  assert.deepEqual(a.images, b.images);
+});
+
+test('packRenderPlan carries cropped object-fit UVs into aUVRect', () => {
+  const { plan } = makeImgPlan({ style: { objectFit: 'cover' } });
+  const packed = packRenderPlan(plan);
+  closeArray(slotOf(packed.buffer, 0, 'aUVRect'), [0.375, 0, 0.625, 1], 1e-6);
+  assert.deepEqual(slotOf(packed.buffer, 0, 'aPosSize'), [10, 10, 100, 100]);
+  assert.deepEqual(slotOf(packed.buffer, 0, 'aParams'), [RENDER_KIND.TEXTURE_QUAD, 2, -1, 0]);
+});
+
+test('backdropBlur emits a BACKDROP_BLUR item after the element background and before descendants', () => {
+  const child = { nodeId: 2, tagName: 'DIV', childNodes: [] };
+  const root = { nodeId: 1, tagName: 'DIV', childNodes: [child] };
+  const styles = new Map([
+    [root, { bgColor: [1, 0, 0, 1], backdropBlur: 8, radius: 6, opacity: 0.5 }],
+    [child, { bgColor: [0, 0, 1, 1] }],
+  ]);
+  const rects = new Map([
+    [root, { x: 0, y: 0, width: 100, height: 100 }],
+    [child, { x: 10, y: 10, width: 20, height: 20 }],
+  ]);
+  const plan = buildRenderPlan({
+    root,
+    styleOf: (n) => styles.get(n) || null,
+    layoutOf: (n) => rects.get(n) || null,
+    viewport: { width: 200, height: 200 },
+  });
+  assert.deepEqual(plan.items.map((i) => [i.kind, i.role, i.nodeId]), [
+    [RENDER_KIND.BOX, 'background', 1],
+    [RENDER_KIND.BACKDROP_BLUR, 'backdrop-blur', 1],
+    [RENDER_KIND.BOX, 'background', 2],
+  ]);
+  const item = plan.items[1];
+  assert.deepEqual(item.rect, [0, 0, 100, 100]);
+  assert.deepEqual(item.radius, [6, 6, 6, 6]);
+  assert.deepEqual(item.color, [1, 1, 1, 0.5]);
+  assert.equal(item.opacity, 0.5);
+  assert.deepEqual(item.extra, [8, 0, 0, 0]);
+  assert.deepEqual(item.uvRect, [0, 0, 1, 1]);
+  assert.equal(item.backdropBlur, 8);
+  assert.deepEqual(item.backdrop, { blur: 8, radius: [6, 6, 6, 6] });
+  assert.equal(item.textureRef, null);
+  assert.equal(plan.backdropBlurs.length, 1);
+  assert.deepEqual(plan.backdropBlurs[0], {
+    nodeId: 1,
+    itemIndex: 1,
+    rect: [0, 0, 100, 100],
+    radius: [6, 6, 6, 6],
+    blur: 8,
+    opacity: 0.5,
+  });
+});
+
+test('backdropBlur follows the border box when the background is a border-only box', () => {
+  const node = { nodeId: 3, tagName: 'DIV', childNodes: [] };
+  const plan = buildRenderPlan({
+    root: node,
+    styleOf: () => ({ borderWidth: 2, borderColor: [0, 0, 0, 1], backdropBlur: 4 }),
+    layoutOf: () => ({ x: 0, y: 0, width: 40, height: 40 }),
+    viewport: { width: 100, height: 100 },
+  });
+  assert.deepEqual(plan.items.map((i) => [i.kind, i.role]), [
+    [RENDER_KIND.BOX, 'border'],
+    [RENDER_KIND.BACKDROP_BLUR, 'backdrop-blur'],
+  ]);
+  assert.deepEqual(plan.items[1].extra, [4, 0, 0, 0]);
+});
+
+test('backdropBlur zero or absent emits nothing and leaves the mirror empty', () => {
+  const node = { nodeId: 3, tagName: 'DIV', childNodes: [] };
+  const layoutOf = () => ({ x: 0, y: 0, width: 40, height: 40 });
+  const zero = buildRenderPlan({
+    root: node,
+    styleOf: () => ({ bgColor: [1, 0, 0, 1], backdropBlur: 0 }),
+    layoutOf,
+    viewport: { width: 100, height: 100 },
+  });
+  assert.equal(zero.items.some((i) => i.kind === RENDER_KIND.BACKDROP_BLUR), false);
+  assert.deepEqual(zero.backdropBlurs, []);
+  const absent = buildRenderPlan({
+    root: node,
+    styleOf: () => ({ bgColor: [1, 0, 0, 1] }),
+    layoutOf,
+    viewport: { width: 100, height: 100 },
+  });
+  assert.deepEqual(absent.backdropBlurs, []);
+});
+
+test('backdropBlur composes with IMG object-fit: image first, backdrop after', () => {
+  const { plan, item } = makeImgPlan({ style: { objectFit: 'contain', backdropBlur: 12, radius: 3 } });
+  assert.deepEqual(plan.items.map((i) => [i.kind, i.role]), [
+    [RENDER_KIND.TEXTURE_QUAD, 'image'],
+    [RENDER_KIND.BACKDROP_BLUR, 'backdrop-blur'],
+  ]);
+  assert.deepEqual(item.rect, [10, 47.5, 100, 25]);
+  const backdrop = plan.items[1];
+  assert.deepEqual(backdrop.rect, [10, 10, 100, 100], 'backdrop covers the full element rect, not the fitted image rect');
+  assert.deepEqual(backdrop.extra, [12, 0, 0, 0]);
+  assert.equal(plan.backdropBlurs[0].itemIndex, 1);
+});
+
+test('backdropBlur paint order follows zIndex stacking across siblings', () => {
+  const a = { nodeId: 10, tagName: 'DIV', childNodes: [] };
+  const b = { nodeId: 11, tagName: 'DIV', childNodes: [] };
+  const root = { nodeId: 1, tagName: 'DIV', childNodes: [a, b] };
+  const plan = buildRenderPlan({
+    root,
+    styleOf: (n) => {
+      if (n === root) return {};
+      if (n === a) return { bgColor: [1, 0, 0, 1], backdropBlur: 2, zIndex: 5 };
+      return { bgColor: [0, 1, 0, 1], backdropBlur: 3, zIndex: -1 };
+    },
+    layoutOf: () => ({ x: 0, y: 0, width: 30, height: 30 }),
+    viewport: { width: 100, height: 100 },
+  });
+  assert.deepEqual(plan.items.map((i) => [i.kind, i.nodeId]), [
+    [RENDER_KIND.BOX, 11],
+    [RENDER_KIND.BACKDROP_BLUR, 11],
+    [RENDER_KIND.BOX, 10],
+    [RENDER_KIND.BACKDROP_BLUR, 10],
+  ]);
+  assert.deepEqual(plan.backdropBlurs.map((b) => [b.nodeId, b.blur, b.itemIndex]), [[11, 3, 1], [10, 2, 3]]);
+});
+
+test('backdropBlur reads from style contract records and scales with accumulated opacity', () => {
+  const rec = createStyleRecord();
+  writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, 6);
+  writeStyleF32(rec, STYLE_U32.OPACITY, 0.5);
+  const node = { nodeId: 9, tagName: 'DIV', childNodes: [] };
+  const plan = buildRenderPlan({
+    root: node,
+    styleOf: () => rec,
+    layoutOf: () => ({ x: 0, y: 0, width: 50, height: 50 }),
+    viewport: { width: 100, height: 100 },
+  });
+  assert.equal(plan.items.length, 1);
+  assert.equal(plan.items[0].kind, RENDER_KIND.BACKDROP_BLUR);
+  assert.equal(plan.items[0].backdropBlur, 6);
+  assert.equal(plan.items[0].opacity, 0.5);
+  assert.deepEqual(plan.items[0].color, [1, 1, 1, 0.5]);
+  assert.equal(normalizeStyle(rec).backdropBlur, 6);
+  assert.equal(normalizeStyle({ backdropBlur: 7 }).backdropBlur, 7);
+  assert.equal(normalizeStyle({ backdropBlur: -3 }).backdropBlur, 0);
+});
+
+test('packRenderPlan encodes BACKDROP_BLUR params and aExtra blur slot', () => {
+  const node = { nodeId: 3, tagName: 'DIV', childNodes: [] };
+  const plan = buildRenderPlan({
+    root: node,
+    styleOf: () => ({ bgColor: [1, 1, 1, 1], backdropBlur: 9, radius: 2 }),
+    layoutOf: () => ({ x: 1, y: 2, width: 30, height: 20 }),
+    viewport: { width: 100, height: 100 },
+  });
+  const packed = packRenderPlan(plan);
+  assert.equal(packed.instanceCount, 2);
+  assert.deepEqual(slotOf(packed.buffer, 1, 'aParams'), [RENDER_KIND.BACKDROP_BLUR, 0, -1, 0]);
+  assert.deepEqual(slotOf(packed.buffer, 1, 'aExtra'), [9, 0, 0, 0]);
+  assert.deepEqual(slotOf(packed.buffer, 1, 'aPosSize'), [1, 2, 30, 20]);
+  assert.deepEqual(slotOf(packed.buffer, 1, 'aRadius'), [2, 2, 2, 2]);
+  assert.deepEqual(slotOf(packed.buffer, 1, 'aUVRect'), [0, 0, 1, 1]);
+});
+
+test('backdropBlur is culled outside ancestor clips and suppressed under visibility hidden', () => {
+  const child = { nodeId: 2, tagName: 'DIV', childNodes: [] };
+  const root = { nodeId: 1, tagName: 'DIV', childNodes: [child] };
+  const clipped = buildRenderPlan({
+    root,
+    styleOf: (n) => (n === root
+      ? { overflowX: 'hidden', overflowY: 'hidden' }
+      : { bgColor: [1, 0, 0, 1], backdropBlur: 5 }),
+    layoutOf: (n) => (n === root ? { x: 0, y: 0, width: 40, height: 40 } : { x: 500, y: 500, width: 20, height: 20 }),
+    viewport: { width: 40, height: 40 },
+  });
+  assert.equal(clipped.items.length, 0);
+  assert.deepEqual(clipped.backdropBlurs, []);
+
+  const hidden = buildRenderPlan({
+    root: child,
+    styleOf: () => ({ bgColor: [1, 0, 0, 1], backdropBlur: 5, visibility: 'hidden' }),
+    layoutOf: () => ({ x: 0, y: 0, width: 20, height: 20 }),
+    viewport: { width: 100, height: 100 },
+  });
+  assert.equal(hidden.items.length, 0);
+  assert.deepEqual(hidden.backdropBlurs, []);
+});

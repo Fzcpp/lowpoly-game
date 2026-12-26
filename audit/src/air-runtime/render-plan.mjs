@@ -10,7 +10,28 @@
  *     M514 `emitGlyphQuads` quads (`{ x, y, w, h, u0, v0, u1, v1, color, pageIndex }`), or an M514
  *     `layoutText(options)` result (`{ lines, rect }`) which is converted into positioned glyphs;
  *   - child paint order: negative zIndex children (ascending, stable), then zIndex 0 in tree order,
- *     then positive zIndex children (ascending, stable).
+ *     then positive zIndex children (ascending, stable);
+ *   - IMG `object-fit` / `object-position`: when the resolved style declares an `objectFit`, the IMG
+ *     TEXTURE_QUAD is sized and cropped to the concrete object size inside the content box. `fill` stretches
+ *     the full resource UV over the content box; `contain` / `scale-down` fit the whole image inside without
+ *     cropping; `cover` scales to cover and crops the overflow; `none` keeps the natural size centered by
+ *     position. The resource's own `uvRect` anchors the math: full UV means `[0,0,1,1]`, an atlas sub-rect
+ *     crops within that sub-rect and the emitted UV is re-mapped into it, so `packRenderPlan` stays valid.
+ *     Natural dimensions come from the resource entry (`naturalWidth`/`naturalHeight`, then `width`/`height`)
+ *     or the IMG node's `naturalWidth`/`naturalHeight` host readback. When no positive natural dimensions are
+ *     known, or no `objectFit` is declared, emission is byte-identical to the legacy full-image quad on the
+ *     element rect with the resource UV. Explicit fit geometry is additionally clipped to the content box
+ *     (the emitted `clipRect` becomes the intersection with the parent clip) and the item records
+ *     `objectFit`, `objectPosition` and `contentRect`; `plan.images` mirrors the emitted rect/UV;
+ *   - `backdrop-filter: blur(...)` (`style.backdropBlur` > 0, plain styles and style records alike): one
+ *     `RENDER_KIND.BACKDROP_BLUR` item (role `'backdrop-blur'`) per element, emitted after that element's
+ *     shadow, background/border and IMG image items and before its descendants, in the same paint order.
+ *     Item contract: `rect` = element screen rect, `radius`/`matrix` = element radius/transform,
+ *     `color` = `[1, 1, 1, accumulatedOpacity]`, `opacity` = accumulated opacity, `extra` = `[blurPx, 0, 0, 0]`,
+ *     `uvRect` = `[0, 0, 1, 1]`, plus `backdropBlur` (blur px) and `backdrop` (`{ blur, radius }`) metadata.
+ *     `plan.backdropBlurs` mirrors `{ nodeId, itemIndex, rect, radius, blur, opacity }` per item.
+ *     `packRenderPlan` maps the item like any texture kind (`aParams = [BACKDROP_BLUR, page, -1, flags]`,
+ *     `aExtra = [blurPx, 0, 0, 0]`); the shader samples the backdrop texture over its UV rect.
  *
  * Coordinates: `layoutOf(node)` and text providers report in layout logical pixels; every emitted rect is
  * converted to screen logical pixels with `viewport.scrollX/scrollY` subtracted. Rect arrays are [x, y, w, h].
@@ -34,7 +55,8 @@
  *     BOX + OUTER_SHADOW / INSET_SHADOW flag: [blur, spread, offsetX, offsetY] on the unexpanded element rect;
  *     LINEAR_GRAD: [angleDeg, stopBase, stopCount, borderWidth];
  *     RADIAL_GRAD: [rx, ry, centerX, centerY] with aUVRect=[stopBase, stopCount, 0, 0];
- *     texture kinds (TEXTURE_QUAD / GLYPH / ...): unused, zeros.
+ *     BACKDROP_BLUR: [blurPx, 0, 0, 0] (aUVRect carries the backdrop UV, full-image by default);
+ *     other texture kinds (TEXTURE_QUAD / GLYPH / ...): unused, zeros.
  *   aBorderColor=RGBA 0..1 | aClipRect=[x,y,w,h] or [0,0,-1,0] when unclipped | aUVRect=[u0,v0,u1,v1].
  * Gradient stops are laid out in `plan.gradTable` (packed into `packed.gradTable`): 2 texels (8 floats) per stop,
  * `[r,g,b,a]` followed by `[pos,0,0,0]`, matching the shader `uGradTable` contract. Stop alpha is scaled by the
@@ -127,6 +149,29 @@ const BORDER_STYLE_BY_NAME = Object.freeze({
   dashed: BORDER_STYLE.DASHED,
   dotted: BORDER_STYLE.DOTTED,
 });
+
+export const OBJECT_FIT = Object.freeze({
+  FILL: 'fill',
+  CONTAIN: 'contain',
+  COVER: 'cover',
+  NONE: 'none',
+  SCALE_DOWN: 'scale-down',
+});
+
+const OBJECT_FIT_BY_NAME = Object.freeze({
+  fill: OBJECT_FIT.FILL,
+  contain: OBJECT_FIT.CONTAIN,
+  cover: OBJECT_FIT.COVER,
+  none: OBJECT_FIT.NONE,
+  'scale-down': OBJECT_FIT.SCALE_DOWN,
+  scaledown: OBJECT_FIT.SCALE_DOWN,
+});
+
+function normalizeObjectFit(value) {
+  if (typeof value !== 'string') return null;
+  const key = value.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(OBJECT_FIT_BY_NAME, key) ? OBJECT_FIT_BY_NAME[key] : null;
+}
 
 function finiteOr(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
@@ -381,6 +426,8 @@ function defaultNormalizedStyle() {
     shadowRef: null,
     gradRef: null,
     bgImageResId: null,
+    objectFit: null,
+    objectPosition: null,
     backdropBlur: 0,
     flags: 0,
     fontSize: 16,
@@ -432,6 +479,9 @@ function normalizeStyleRecord(record, sideTables) {
     shadowRef: refValue(u(STYLE_U32.AUX_SHADOW_REF)),
     gradRef: refValue(u(STYLE_U32.GRAD_REF)),
     bgImageResId: refValue(u(STYLE_U32.BG_IMAGE_RES_ID)),
+    // Style records carry no object-fit/object-position slots; plain resolved styles only.
+    objectFit: null,
+    objectPosition: null,
     backdropBlur: Math.max(0, finiteOr(f(STYLE_U32.BACKDROP_BLUR), 0)),
     flags: u(STYLE_U32.FLAGS),
     fontSize: Math.max(0, finiteOr(f(STYLE_U32.FONT_SIZE), 16)),
@@ -502,6 +552,154 @@ export function resolveFontFamilyName(sideTables, ref) {
   return null;
 }
 
+function positiveFinite(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+// Natural size for object-fit math: resource entry fields first, then the IMG host readback (`naturalWidth`).
+function naturalSizeOf(resource, node) {
+  const fromResource = resource && typeof resource === 'object'
+    ? [
+      positiveFinite(resource.naturalWidth) || positiveFinite(resource.width),
+      positiveFinite(resource.naturalHeight) || positiveFinite(resource.height),
+    ]
+    : [null, null];
+  const fromNode = node && typeof node === 'object'
+    ? [positiveFinite(node.naturalWidth), positiveFinite(node.naturalHeight)]
+    : [null, null];
+  const width = fromResource[0] !== null ? fromResource[0] : fromNode[0];
+  const height = fromResource[1] !== null ? fromResource[1] : fromNode[1];
+  if (width === null || height === null || !(width > 0) || !(height > 0)) return null;
+  return { width, height };
+}
+
+// One axis of CSS `object-position`: a percentage resolves against (content - concrete) so 50% centers and
+// 100% aligns the far edge; a px length offsets from the content-box start. Keywords map to 0%/50%/100%.
+function parseObjectPositionToken(token, axis) {
+  const t = token.trim().toLowerCase();
+  if (!t) return null;
+  if (axis === 'x' && (t === 'left' || t === 'start')) return { percent: 0 };
+  if (axis === 'x' && (t === 'right' || t === 'end')) return { percent: 1 };
+  if (axis === 'y' && (t === 'top' || t === 'start')) return { percent: 0 };
+  if (axis === 'y' && (t === 'bottom' || t === 'end')) return { percent: 1 };
+  if (t === 'center') return { percent: 0.5 };
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return null;
+  return match[2] === '%' || match[2] === undefined ? { percent: value / 100 } : { px: value };
+}
+
+function objectPositionOffsets(raw, contentW, contentH, concreteW, concreteH) {
+  const fallback = { x: (contentW - concreteW) / 2, y: (contentH - concreteH) / 2 };
+  if (raw === undefined || raw === null) return fallback;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    const xSpec = raw.length >= 1 ? parseObjectPositionToken(String(raw[0]), 'x') : null;
+    const ySpec = raw.length >= 2 ? parseObjectPositionToken(String(raw[1]), 'y') : null;
+    if (!xSpec && !ySpec) return fallback;
+    return {
+      x: xSpec ? (xSpec.percent !== undefined ? xSpec.percent * (contentW - concreteW) : xSpec.px) : fallback.x,
+      y: ySpec ? (ySpec.percent !== undefined ? ySpec.percent * (contentH - concreteH) : ySpec.px) : fallback.y,
+    };
+  }
+  if (typeof raw === 'object') {
+    const xRaw = raw.x !== undefined ? raw.x : raw[0];
+    const yRaw = raw.y !== undefined ? raw.y : raw[1];
+    const xSpec = xRaw !== undefined && xRaw !== null ? parseObjectPositionToken(String(xRaw), 'x') : null;
+    const ySpec = yRaw !== undefined && yRaw !== null ? parseObjectPositionToken(String(yRaw), 'y') : null;
+    if (!xSpec && !ySpec) return fallback;
+    return {
+      x: xSpec ? (xSpec.percent !== undefined ? xSpec.percent * (contentW - concreteW) : xSpec.px) : fallback.x,
+      y: ySpec ? (ySpec.percent !== undefined ? ySpec.percent * (contentH - concreteH) : ySpec.px) : fallback.y,
+    };
+  }
+  if (typeof raw !== 'string') return fallback;
+  const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return fallback;
+  let xSpec = null;
+  let ySpec = null;
+  for (const token of tokens) {
+    const isXKeyword = token === 'left' || token === 'right';
+    const isYKeyword = token === 'top' || token === 'bottom';
+    if (isXKeyword && xSpec === null) xSpec = parseObjectPositionToken(token, 'x');
+    else if (isYKeyword && ySpec === null) ySpec = parseObjectPositionToken(token, 'y');
+    else if (xSpec === null && !isYKeyword) xSpec = parseObjectPositionToken(token, 'x');
+    else if (ySpec === null && !isXKeyword) ySpec = parseObjectPositionToken(token, 'y');
+  }
+  if (xSpec === null && ySpec === null) return fallback;
+  return {
+    x: xSpec ? (xSpec.percent !== undefined ? xSpec.percent * (contentW - concreteW) : xSpec.px) : fallback.x,
+    y: ySpec ? (ySpec.percent !== undefined ? ySpec.percent * (contentH - concreteH) : ySpec.px) : fallback.y,
+  };
+}
+
+/**
+ * Pure: resolve an IMG element's concrete object size, content-box offset and cropped UV for an
+ * `object-fit` mode. `contentRect`/`rect` are layout `{x,y,w,h}` boxes; `resourceUv` anchors the math
+ * (full image `[0,0,1,1]` or an atlas sub-rect). Returns null when dimensions are unknown so callers can
+ * fall back to the legacy full-image quad. The emitted UV is always mapped back into `resourceUv`.
+ */
+export function resolveObjectFitGeometry(input = {}) {
+  const fit = normalizeObjectFit(input.fit !== undefined ? input.fit : input.objectFit);
+  if (fit === null) return null;
+  const content = normalizeRect(input.contentRect);
+  const natural = input.natural && typeof input.natural === 'object'
+    ? { width: positiveFinite(input.natural.width), height: positiveFinite(input.natural.height) }
+    : null;
+  if (!content || !natural || natural.width === null || natural.height === null) return null;
+  if (!(content.w > 0) || !(content.h > 0)) return null;
+  const resourceUv = normalizeUv(input.resourceUv) || DEFAULT_UV.slice();
+  const uSpan = resourceUv[2] - resourceUv[0];
+  const vSpan = resourceUv[3] - resourceUv[1];
+  let concreteW;
+  let concreteH;
+  if (fit === OBJECT_FIT.FILL) {
+    concreteW = content.w;
+    concreteH = content.h;
+  } else if (fit === OBJECT_FIT.NONE) {
+    concreteW = natural.width;
+    concreteH = natural.height;
+  } else if (fit === OBJECT_FIT.CONTAIN) {
+    const scale = Math.min(content.w / natural.width, content.h / natural.height);
+    concreteW = natural.width * scale;
+    concreteH = natural.height * scale;
+  } else if (fit === OBJECT_FIT.SCALE_DOWN) {
+    const scale = Math.min(1, Math.min(content.w / natural.width, content.h / natural.height));
+    concreteW = natural.width * scale;
+    concreteH = natural.height * scale;
+  } else {
+    const scale = Math.max(content.w / natural.width, content.h / natural.height);
+    concreteW = natural.width * scale;
+    concreteH = natural.height * scale;
+  }
+  const offsets = objectPositionOffsets(input.position, content.w, content.h, concreteW, concreteH);
+  const x = content.x + offsets.x;
+  const y = content.y + offsets.y;
+  const cropLeft = Math.max(0, content.x - x);
+  const cropTop = Math.max(0, content.y - y);
+  const cropRight = Math.max(0, x + concreteW - (content.x + content.w));
+  const cropBottom = Math.max(0, y + concreteH - (content.y + content.h));
+  const visibleW = Math.max(0, concreteW - cropLeft - cropRight);
+  const visibleH = Math.max(0, concreteH - cropTop - cropBottom);
+  const fracX0 = concreteW > 0 ? cropLeft / concreteW : 0;
+  const fracY0 = concreteH > 0 ? cropTop / concreteH : 0;
+  const fracX1 = concreteW > 0 ? (cropLeft + visibleW) / concreteW : 1;
+  const fracY1 = concreteH > 0 ? (cropTop + visibleH) / concreteH : 1;
+  return {
+    fit,
+    rect: { x: x + cropLeft, y: y + cropTop, w: visibleW, h: visibleH },
+    concreteRect: { x, y, w: concreteW, h: concreteH },
+    contentRect: { x: content.x, y: content.y, w: content.w, h: content.h },
+    uvRect: [
+      resourceUv[0] + fracX0 * uSpan,
+      resourceUv[1] + fracY0 * vSpan,
+      resourceUv[0] + fracX1 * uSpan,
+      resourceUv[1] + fracY1 * vSpan,
+    ],
+    naturalSize: { width: natural.width, height: natural.height },
+  };
+}
+
 export function normalizeStyle(raw, sideTables) {
   if (!raw || typeof raw !== 'object') return defaultNormalizedStyle();
   if (isStyleRecord(raw)) return normalizeStyleRecord(raw, sideTables);
@@ -530,6 +728,11 @@ export function normalizeStyle(raw, sideTables) {
   const bgImageResId = s.bgImageResId !== undefined
     ? refValue(s.bgImageResId)
     : (s.backgroundImage !== undefined ? refValue(s.backgroundImage) : refValue(s.bgImage));
+  const objectFit = normalizeObjectFit(s.objectFit !== undefined ? s.objectFit : s.object_fit);
+  const objectPositionRaw = s.objectPosition !== undefined ? s.objectPosition : s.object_position;
+  const objectPosition = objectFit !== null && objectPositionRaw !== undefined && objectPositionRaw !== null
+    ? objectPositionRaw
+    : null;
   const fontSize = Math.max(0, finiteOr(s.fontSize, 16));
   const fontFamilyStrId = refValue(s.fontFamilyStrId);
   const fontFamily = s.fontFamily === undefined || s.fontFamily === null
@@ -555,6 +758,8 @@ export function normalizeStyle(raw, sideTables) {
     shadowRef,
     gradRef,
     bgImageResId,
+    objectFit,
+    objectPosition,
     backdropBlur: Math.max(0, finiteOr(s.backdropBlur, 0)),
     flags: exactInt(s.flags, 0),
     fontSize,
@@ -1133,6 +1338,8 @@ function normalizeResource(raw, key) {
     src,
     width: finiteOr(raw.width, null),
     height: finiteOr(raw.height, null),
+    naturalWidth: finiteOr(raw.naturalWidth, null),
+    naturalHeight: finiteOr(raw.naturalHeight, null),
   };
 }
 
@@ -1431,8 +1638,9 @@ function defaultTextRunProvider() {
 }
 
 /**
- * Pure: build the ordered RenderPlan from the virtual tree.
- * @returns {{ items: object[], boxes: object[], textRuns: object[], images: object[], itemCount: number, texturePages: number[], viewport: object }}
+ * Pure: build the ordered RenderPlan from the virtual tree. `backdropBlurs` mirrors every
+ * `RENDER_KIND.BACKDROP_BLUR` item (`{ nodeId, itemIndex, rect, radius, blur, opacity }`).
+ * @returns {{ items: object[], boxes: object[], textRuns: object[], images: object[], backdropBlurs: object[], itemCount: number, texturePages: number[], viewport: object }}
  */
 export function buildRenderPlan(input = {}) {
   const { root, styleOf } = input || {};
@@ -1450,6 +1658,7 @@ export function buildRenderPlan(input = {}) {
   const boxes = [];
   const textRuns = [];
   const images = [];
+  const backdropBlurs = [];
   const providedGradientBuilder = input.gradTableBuilder;
   const gradientTable = providedGradientBuilder
     && typeof providedGradientBuilder.begin === 'function'
@@ -1532,6 +1741,11 @@ export function buildRenderPlan(input = {}) {
     if (fields.gradient) item.gradient = fields.gradient;
     if (fields.resourceId !== undefined) item.resourceId = fields.resourceId;
     if (fields.src !== undefined) item.src = fields.src;
+    if (fields.objectFit !== undefined) item.objectFit = fields.objectFit;
+    if (fields.objectPosition !== undefined) item.objectPosition = fields.objectPosition;
+    if (fields.contentRect !== undefined) item.contentRect = fields.contentRect;
+    if (fields.backdropBlur !== undefined) item.backdropBlur = fields.backdropBlur;
+    if (fields.backdrop !== undefined) item.backdrop = fields.backdrop;
     const index = items.length;
     items.push(item);
     return index;
@@ -1819,18 +2033,47 @@ export function buildRenderPlan(input = {}) {
         const src = attributeOf(node, 'src');
         const imageRes = src !== null ? resolveResource(resourceMap, src) : null;
         if (imageRes) {
-          const uv = imageRes.uvRect || DEFAULT_UV;
+          const resourceUv = imageRes.uvRect || DEFAULT_UV;
+          const [borderTop, borderRight, borderBottom, borderLeft] = style.borderWidths;
+          const contentRect = {
+            x: rect.x + borderLeft,
+            y: rect.y + borderTop,
+            w: Math.max(0, rect.w - borderLeft - borderRight),
+            h: Math.max(0, rect.h - borderTop - borderBottom),
+          };
+          const natural = naturalSizeOf(imageRes, node);
+          const geometry = style.objectFit !== null && natural !== null
+            ? resolveObjectFitGeometry({
+              fit: style.objectFit,
+              position: style.objectPosition,
+              contentRect,
+              natural,
+              resourceUv,
+            })
+            : null;
+          const imageRectScreen = geometry ? toScreenRect(geometry.rect, viewport) : screen;
+          const uv = geometry ? geometry.uvRect : (imageRes.uvRect || DEFAULT_UV);
+          let imageClipScreen = clipScreen;
+          if (geometry) {
+            const contentScreen = toScreenRect(geometry.contentRect, viewport);
+            imageClipScreen = clipScreen
+              ? intersectRect({ x: contentScreen[0], y: contentScreen[1], w: contentScreen[2], h: contentScreen[3] }, { x: clipScreen[0], y: clipScreen[1], w: clipScreen[2], h: clipScreen[3] })
+              : { x: contentScreen[0], y: contentScreen[1], w: contentScreen[2], h: contentScreen[3] };
+          }
+          const imageClipRect = geometry
+            ? [imageClipScreen.x, imageClipScreen.y, imageClipScreen.w, imageClipScreen.h]
+            : clipScreen;
           const index = emitItem({
             kind: RENDER_KIND.TEXTURE_QUAD,
             role: 'image',
             nodeId,
-            rect: screen,
+            rect: imageRectScreen,
             radius: style.radius,
             color: [1, 1, 1, opacity],
             borderColor: TRANSPARENT,
             borderWidth: 0,
             matrix: localMatrix,
-            clipRect: clipScreen,
+            clipRect: imageClipRect,
             textureRef: imageRes.textureRef,
             texOrAtlasPage: imageRes.page,
             uvRect: uv,
@@ -1840,17 +2083,56 @@ export function buildRenderPlan(input = {}) {
             extra: ZERO4,
             resourceId: src,
             src: imageRes.src,
+            ...(geometry ? {
+              objectFit: geometry.fit,
+              objectPosition: style.objectPosition,
+              contentRect: toScreenRect(geometry.contentRect, viewport),
+            } : {}),
           });
           images.push({
             nodeId,
             itemIndex: index,
-            rect: screen.slice(),
+            rect: imageRectScreen.slice(),
             resourceId: src,
             textureRef: imageRes.textureRef,
             src: imageRes.src,
             uvRect: uv.slice(),
+            ...(geometry ? { objectFit: geometry.fit, objectPosition: style.objectPosition } : {}),
           });
         }
+      }
+
+      if (inClip && style.backdropBlur > 0) {
+        const blurPx = style.backdropBlur;
+        const backdropIndex = emitItem({
+          kind: RENDER_KIND.BACKDROP_BLUR,
+          role: 'backdrop-blur',
+          nodeId,
+          rect: screen,
+          radius: style.radius,
+          color: [1, 1, 1, opacity],
+          borderColor: TRANSPARENT,
+          borderWidth: 0,
+          matrix: localMatrix,
+          clipRect: clipScreen,
+          textureRef: null,
+          texOrAtlasPage: 0,
+          uvRect: DEFAULT_UV,
+          auxHandle: -1,
+          flags: 0,
+          opacity,
+          extra: [blurPx, 0, 0, 0],
+          backdropBlur: blurPx,
+          backdrop: { blur: blurPx, radius: style.radius.slice() },
+        });
+        backdropBlurs.push({
+          nodeId,
+          itemIndex: backdropIndex,
+          rect: screen.slice(),
+          radius: style.radius.slice(),
+          blur: blurPx,
+          opacity,
+        });
       }
     }
 
@@ -1899,6 +2181,7 @@ export function buildRenderPlan(input = {}) {
     boxes,
     textRuns,
     images,
+    backdropBlurs,
     itemCount: items.length,
     texturePages,
     gradTable: gradientTable.build(),
@@ -1992,12 +2275,14 @@ export const RENDER_PLAN_EXPORTS = Object.freeze({
   createGradientTableBuilder,
   packRenderPlan,
   renderPlanItemToInstanceFields,
+  resolveObjectFitGeometry,
   normalizeStyle,
   normalizeRect,
   normalizeColor4,
   normalizeViewport,
   parseFontFamilyName,
   resolveFontFamilyName,
+  OBJECT_FIT,
   AIR_RUNTIME_GLYPHS_UNAVAILABLE,
   INSTANCE_FLAGS,
 });
