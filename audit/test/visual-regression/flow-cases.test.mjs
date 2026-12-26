@@ -259,29 +259,66 @@ async function createSyntheticBrowser(domSpec, onClick, options = {}) {
   const vm = await import('node:vm');
   const calls = { clicks: [] };
   const makeEntry = (sel) => domSpec[sel] || null;
+  const nodeCache = new Map();
+  const nodeFor = (sel) => {
+    if (nodeCache.has(sel)) return nodeCache.get(sel);
+    const item = makeEntry(sel);
+    if (!item || item.exists === false) return null;
+    const node = {
+      _sel: sel,
+      tagName: 'DIV',
+      id: sel.startsWith('#') ? sel.slice(1) : '',
+      hidden: item.hidden === true,
+      disabled: item.disabled === true,
+      get parentElement() {
+        return item.parentSelector ? nodeFor(item.parentSelector) : null;
+      },
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === node) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      closest(query) {
+        let cur = node;
+        while (cur) {
+          const spec = makeEntry(cur._sel);
+          if (query === '[inert]' && spec && spec.inert === true) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      getBoundingClientRect() {
+        const b = item.rect || [10, 10, 120, 40];
+        return { x: b[0], y: b[1], width: b[2], height: b[3] };
+      },
+      classList: item.classes || [],
+    };
+    nodeCache.set(sel, node);
+    return node;
+  };
 
   const documentMock = {
-    querySelector(sel) {
-      const item = makeEntry(sel);
-      if (!item || item.exists === false) return null;
-      return {
-        _sel: sel,
-        hidden: item.hidden === true,
-        disabled: item.disabled === true,
-        getBoundingClientRect() {
-          const b = item.rect || [10, 10, 120, 40];
-          return { x: b[0], y: b[1], width: b[2], height: b[3] };
-        },
-        classList: item.classes || [],
-      };
+    querySelector: (sel) => nodeFor(sel),
+    elementFromPoint(x, y) {
+      if (options.hitTest) return options.hitTest(x, y, nodeFor);
+      for (const [sel, item] of Object.entries(domSpec)) {
+        if (sel.startsWith('__') || !item || item.exists === false || item.hitOverlay) continue;
+        if (item.display === 'none' || item.hidden) continue;
+        const b = item.rect || [10, 10, 120, 40];
+        if (x >= b[0] && x <= b[0] + b[2] && y >= b[1] && y <= b[1] + b[3]) return nodeFor(sel);
+      }
+      return null;
     },
-    get body() { return { classList: domSpec.__bodyClasses || [] }; },
-    get documentElement() { return { classList: domSpec.__htmlClasses || [] }; },
+    get body() { return { classList: domSpec.__bodyClasses || [], parentElement: null }; },
+    get documentElement() { return { classList: domSpec.__htmlClasses || [], parentElement: null }; },
   };
   const windowMock = {
     __auditAdapter: options.adapterReady === false ? { ready: false } : { ready: true },
     getComputedStyle(el) {
-      const item = makeEntry(el._sel);
+      const item = makeEntry(el._sel) || {};
       return {
         display: item.display || 'block',
         visibility: item.visibility || 'visible',
@@ -463,4 +500,136 @@ test('M499 F15 #floaters/.floater 瞬时战斗飘字采样排除：常量、纯�
   assert.ok(collectAuditSnapshotInPage.toString().includes("closest('#floaters, .floater')"), '降级 DOM 文本采集器必须跳过飘字容器');
   assert.equal(DEFAULT_GATE_THRESHOLDS.recallMin, 0.98);
   assert.equal(DEFAULT_GATE_THRESHOLDS.paintRatioMax, 0.08);
+});
+
+test('M499 F16 filterClickablePoints：中心被挡选未遮挡内点、中心可用优先中心、全挡返回 null', async () => {
+  const { filterClickablePoints, buildClickCandidatePoints } = await import('../../tools/visual-regression/main-screen-gate.mjs');
+  const rect = { x: 1092.2, y: 745.61, width: 167.33, height: 43.52 };
+  const candidates = buildClickCandidatePoints(rect);
+  assert.equal(candidates.length, 9);
+  assert.deepEqual(candidates[0], { x: 1092.2 + 167.33 / 2, y: 745.61 + 43.52 / 2 });
+
+  const badge = { x: 1150, y: 755, width: 130, height: 40 };
+  const inBadge = (pt) => pt.x >= badge.x && pt.x <= badge.x + badge.width && pt.y >= badge.y && pt.y <= badge.y + badge.height;
+  const chosen = filterClickablePoints(candidates, (pt) => !inBadge(pt));
+  assert.ok(chosen, '中心被徽标挡住时应选到未遮挡内点');
+  assert.equal(inBadge(chosen), false);
+  assert.notDeepEqual(chosen, candidates[0]);
+  assert.ok(chosen.x >= rect.x && chosen.x <= rect.x + rect.width && chosen.y >= rect.y && chosen.y <= rect.y + rect.height);
+
+  assert.deepEqual(filterClickablePoints(candidates, () => true), candidates[0]);
+  assert.equal(filterClickablePoints(candidates, () => false), null);
+  assert.equal(filterClickablePoints([], () => true), null);
+  assert.equal(filterClickablePoints(null, null), null);
+});
+
+test('M499 F17 ancestorHidden：自身可见但祖先 hidden/display:none 时判未显示，expectInBrowser 与纯函数一致', () => {
+  assert.equal(isEntryShown(shownEntry({ ancestorHidden: true })), false);
+  assert.equal(isEntryShown(shownEntry({ ancestorHidden: false })), true);
+  assert.equal(isEntryShown(shownEntry({ ancestorHidden: undefined })), true);
+
+  const wrap = { hidden: false, display: 'none', visibility: 'visible', parentElement: null, tagName: 'DIV' };
+  const leaf = { hidden: false, display: 'block', visibility: 'visible', opacity: '1', parentElement: wrap, tagName: 'DIV' };
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  globalThis.document = {
+    querySelector: (sel) => (sel === '#inner-btn' ? leaf : null),
+    body: { classList: [] },
+    documentElement: { classList: [] },
+  };
+  globalThis.window = {
+    getComputedStyle: (el) => ({ display: el.display, visibility: el.visibility, opacity: el.opacity || '1' }),
+  };
+  try {
+    const snap = browserConditionSnapshot({ expect: { visible: ['#inner-btn'] } });
+    assert.equal(snap['#inner-btn'].display, 'block');
+    assert.equal(snap['#inner-btn'].ancestorHidden, true);
+    const resVisible = expectInBrowser({ expect: { visible: ['#inner-btn'] } });
+    assert.deepEqual(resVisible, matchesExpectation(snap, { visible: ['#inner-btn'] }));
+    assert.equal(resVisible.ok, false);
+    assert.deepEqual(expectInBrowser({ expect: { notVisible: ['#inner-btn'] } }), { ok: true, failed: [] });
+
+    wrap.hidden = true;
+    wrap.display = 'block';
+    assert.equal(expectInBrowser({ expect: { visible: ['#inner-btn'] } }).ok, false);
+  } finally {
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+test('M499 F18 合成浏览器：目标中心被 #audit-ui-badge 覆盖时点击未遮挡内点并通过 flow', async () => {
+  const { runGameFlow } = await import('../../tools/visual-regression/main-screen-gate.mjs');
+  const btnRect = [1092.2, 745.61, 167.33, 43.52];
+  const badgeRect = [1150, 750, 130, 48];
+  const dom = {
+    '#start-btn': { exists: true, display: 'block', rect: btnRect },
+    '#hud': { exists: true, display: 'none', rect: [10, 10, 200, 40] },
+    '#menu': { exists: true, display: 'block', rect: [0, 0, 400, 600] },
+    __htmlClasses: [],
+  };
+  const inRect = (x, y, r) => x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3];
+  const badgeNode = { tagName: 'DIV', id: 'audit-ui-badge', className: '' };
+  const { browser, calls } = await createSyntheticBrowser(dom, (state, x, y) => {
+    assert.equal(inRect(x, y, badgeRect), false, '点击不得落在徽标上');
+    assert.equal(inRect(x, y, btnRect), true, '点击必须落在按钮内');
+    state['#menu'].display = 'none';
+    state['#hud'].display = 'block';
+    state.__htmlClasses = ['in-game'];
+  }, {
+    hitTest: (x, y, nodeFor) => {
+      if (inRect(x, y, badgeRect)) return badgeNode;
+      if (inRect(x, y, btnRect)) return nodeFor('#start-btn');
+      return null;
+    },
+  });
+  const flowCase = {
+    steps: [{ selector: '#start-btn' }],
+    expect: { notVisible: ['#menu'], visible: ['#hud'], htmlClasses: ['in-game'] },
+  };
+  const res = await runGameFlow(browser, { url: 'http://synthetic/audit/boxhead', waitAdapterReady: false }, flowCase, 'boxhead');
+  assert.equal(res.flowPass, true, `局部遮挡应绕开内点通过，实得 ${res.reason}`);
+  assert.equal(res.stepsRun, 1);
+  assert.equal(calls.clicks.length, 1);
+  assert.notDeepEqual(calls.clicks[0], { x: btnRect[0] + btnRect[2] / 2, y: btnRect[1] + btnRect[3] / 2 });
+});
+
+test('M499 F19 合成浏览器：候选点全被外部覆盖层遮挡时 fail-closed，不硬点且 reason 写明遮挡者', async () => {
+  const { runGameFlow } = await import('../../tools/visual-regression/main-screen-gate.mjs');
+  const btnRect = [1092.2, 745.61, 167.33, 43.52];
+  const dom = {
+    '#start-btn': { exists: true, display: 'block', rect: btnRect },
+    __htmlClasses: [],
+  };
+  const badgeNode = { tagName: 'DIV', id: 'audit-ui-badge', className: 'badge-root' };
+  const { browser, calls } = await createSyntheticBrowser(dom, null, {
+    hitTest: () => badgeNode,
+  });
+  const flowCase = { steps: [{ selector: '#start-btn' }], expect: { htmlClasses: ['in-game'] } };
+  const res = await runGameFlow(browser, { url: 'http://synthetic/audit/boxhead', waitAdapterReady: false }, flowCase, 'boxhead');
+  assert.equal(res.flowPass, false);
+  assert.equal(res.stepsRun, 0);
+  assert.equal(calls.clicks.length, 0, '全遮挡时不得执行 mouse.click');
+  assert.ok(res.reason.includes('#audit-ui-badge'), `reason 应点名遮挡元素，实得 ${res.reason}`);
+  assert.ok(res.reason.includes('遮挡'));
+});
+
+test('M499 F20 [inert] 祖先内目标拒绝点击 fail-closed；门脚本无 eval(/new Function(', async () => {
+  const { runGameFlow } = await import('../../tools/visual-regression/main-screen-gate.mjs');
+  const dom = {
+    '#inert-wrap': { exists: true, display: 'block', inert: true, rect: [0, 0, 500, 500] },
+    '#start-btn': { exists: true, display: 'block', parentSelector: '#inert-wrap', rect: [100, 100, 120, 40] },
+    __htmlClasses: [],
+  };
+  const { browser, calls } = await createSyntheticBrowser(dom, null);
+  const res = await runGameFlow(browser, { url: 'http://synthetic/inert', waitAdapterReady: false }, { steps: [{ selector: '#start-btn' }], expect: { htmlClasses: ['in-game'] } }, 'boxhead');
+  assert.equal(res.flowPass, false);
+  assert.equal(calls.clicks.length, 0);
+  assert.ok(res.reason.includes('inert'), `reason 应说明 inert，实得 ${res.reason}`);
+
+  const gateSrc = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../tools/visual-regression/main-screen-gate.mjs'), 'utf8');
+  assert.equal(new RegExp('\\beval\\s*\\(').test(gateSrc), false);
+  assert.equal(new RegExp('\\bnew\\s+Function\\s*\\(').test(gateSrc), false);
 });

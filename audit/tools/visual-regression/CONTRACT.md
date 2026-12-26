@@ -62,7 +62,7 @@ M492 接入第 2 节契约之前，门会自动回退，口径在报告 `limitat
 - `renderedTexts`：Audit 侧实际采集到的最终呈现文本（ whatever 级别拿到的都原样留档，`snapshotLevel` 字段注明来源级别）；
 - `metrics`：`recall`、`missingTexts`、`fabricatedTexts`、`textOverlapCount`/`textOverlaps`、`paintDiffPixels`/`paintRatio`/`blobMax`/`comparableAreaRatio`、`degradedSnapshot`、`bootError`、`flow` 与 `pageErrorsAfterClick`；
 - `checks`：五项硬检查逐项 pass/fail 与 `unverified` 列表；
-- `flow`：1280x800 case 上的逐款点击流程结果 `{ flowPass, stepsRun, reason, failed }`（390x844 为 `null`）；`summary` 增加 `flowsTotal`/`flowsPassed` 并要求 `flowsPassed === flowsTotal` 才满足 `summary.pass`（`--games` 子集时 `flowsTotal` 为子集长度）；
+- `flow`：1280x800 case 上的逐款点击流程结果 `{ flowPass, stepsRun, reason, failed }`（390x844 为 `null`）；`summary` 增加 `flowsTotal`/`flowsPassed` 并要求 `flowsPassed === flowsTotal` 才满足 `summary.pass`（`--games` 子集时 `flowsTotal` 为子集长度）；每步点击前检查目标未 `disabled` 且不在 `[inert]` 内，候选点（几何中心 + 内缩 12% 的 3×3 网格点）经 `document.elementFromPoint` 只接受命中目标或其子孙的点（自动避开 Audit 徽标等局部覆盖层），全部被外部元素遮挡时该步 fail-closed 不点击并在 `reason` 写明 `blockedBy`；可见性断言沿 `parentElement` 祖先链检查 `hidden`/`display:none`/`visibility:hidden`（`ancestorHidden`）；
 - `summary.randomSeed` 口径：测试固定 `Math.random` 种子（20261226）以消除开局随机数差异——原版、Audit 与 flow 页面 context 均在 `goto` 前通过 `addInitScript` 注入同一个 mulberry32 PRNG（种子常量见 `main-screen-gate.mjs` 的 `RANDOM_SEED`）。
 - 瞬时飘字采样排除：与 3D canvas 背景一致，采样排除 `#floaters` 容器或 `.floater` 元素内的文本节点（`#floaters, .floater`，原因是 random-dice 主菜单背景实时 AI 对战飘字由 rAF 帧时间推进、约 780ms 存活期，两次独立采样时刻飘字内容不同属正常动画噪声而非渲染缺失）。此排除同样作用于原版 `sourceTexts` 与降级 DOM 文本采集；`recallMin=0.98`、像素、重叠等所有阈值保持不变。
 - `--flow-only-original`：只对每款原版入口跑 `flow-cases.mjs` 的 `FLOW_CASES` 点击流程断言（跳过像素比对/截图），报告顶层写 `flowOnlyOriginal` 数组与 `summary.flowsTotal`/`flowsPassed`/`pass`，`flowsPassed === flowsTotal` 时退出码 0 否则 1（用于先在原版证明 flow 断言本身 9/9 成立）。

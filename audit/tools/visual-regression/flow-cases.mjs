@@ -8,6 +8,7 @@ export function isEntryShown(entry) {
   return !!(entry
     && entry.exists
     && !entry.hidden
+    && entry.ancestorHidden !== true
     && entry.display !== 'none'
     && entry.visibility !== 'hidden'
     && Number(entry.opacity) > 0.01);
@@ -61,6 +62,19 @@ export function matchesExpectation(stateMap, expect) {
 
 export function browserConditionSnapshot(condition) {
   const map = {};
+  const hasHiddenAncestor = (node) => {
+    let cur = node ? node.parentElement : null;
+    let guard = 0;
+    while (cur && guard < 200) {
+      guard += 1;
+      if (cur.hidden) return true;
+      const cs = window.getComputedStyle(cur);
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return true;
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
   const addSelector = (sel) => {
     if (typeof sel !== 'string' || !sel) return;
     let el = null;
@@ -70,13 +84,14 @@ export function browserConditionSnapshot(condition) {
       el = null;
     }
     if (!el) {
-      map[sel] = { exists: false, hidden: false, display: 'none', visibility: 'hidden', opacity: '0' };
+      map[sel] = { exists: false, hidden: false, ancestorHidden: false, display: 'none', visibility: 'hidden', opacity: '0' };
       return;
     }
     const cs = window.getComputedStyle(el);
     map[sel] = {
       exists: true,
       hidden: Boolean(el.hidden),
+      ancestorHidden: hasHiddenAncestor(el),
       display: cs ? cs.display : '',
       visibility: cs ? cs.visibility : '',
       opacity: cs ? cs.opacity : '1',
@@ -110,9 +125,23 @@ export function expectInBrowser(payload) {
   const isShown = (entry) => !!(entry
     && entry.exists
     && !entry.hidden
+    && entry.ancestorHidden !== true
     && entry.display !== 'none'
     && entry.visibility !== 'hidden'
     && Number(entry.opacity) > 0.01);
+  const hasHiddenAncestor = (node) => {
+    let cur = node ? node.parentElement : null;
+    let guard = 0;
+    while (cur && guard < 200) {
+      guard += 1;
+      if (cur.hidden) return true;
+      const cs = window.getComputedStyle(cur);
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return true;
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
 
   const stateMap = {};
   const addSelector = (sel) => {
@@ -125,13 +154,14 @@ export function expectInBrowser(payload) {
       el = null;
     }
     if (!el) {
-      stateMap[sel] = { exists: false, hidden: false, display: 'none', visibility: 'hidden', opacity: '0' };
+      stateMap[sel] = { exists: false, hidden: false, ancestorHidden: false, display: 'none', visibility: 'hidden', opacity: '0' };
       return;
     }
     const cs = window.getComputedStyle(el);
     stateMap[sel] = {
       exists: true,
       hidden: Boolean(el.hidden),
+      ancestorHidden: hasHiddenAncestor(el),
       display: cs ? cs.display : '',
       visibility: cs ? cs.visibility : '',
       opacity: cs ? cs.opacity : '1',

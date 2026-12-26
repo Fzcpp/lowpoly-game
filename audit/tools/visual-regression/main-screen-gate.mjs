@@ -1011,25 +1011,109 @@ async function collectAudit(browser, cfg, viewport, caseDir) {
   }
 }
 
-function elementCenterInPage(sel) {
+export function buildClickCandidatePoints(rect, insetRatio = 0.12) {
+  if (!rect || !(Number(rect.width) > 0) || !(Number(rect.height) > 0)) return [];
+  const left = Number(rect.x);
+  const top = Number(rect.y);
+  const width = Number(rect.width);
+  const height = Number(rect.height);
+  const points = [{ x: left + width / 2, y: top + height / 2 }];
+  const insetX = width * insetRatio;
+  const insetY = height * insetRatio;
+  for (const fx of [0, 0.5, 1]) {
+    for (const fy of [0, 0.5, 1]) {
+      const x = left + insetX + (width - 2 * insetX) * fx;
+      const y = top + insetY + (height - 2 * insetY) * fy;
+      if (!points.some((p) => Math.abs(p.x - x) < 1e-6 && Math.abs(p.y - y) < 1e-6)) {
+        points.push({ x, y });
+      }
+    }
+  }
+  return points;
+}
+
+export function filterClickablePoints(points, hitFn) {
+  const list = Array.isArray(points) ? points : [];
+  const isHit = typeof hitFn === 'function' ? hitFn : () => false;
+  for (const pt of list) {
+    if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+    if (isHit(pt) === true) return pt;
+  }
+  return null;
+}
+
+function clickablePointInPage(sel) {
+  const describe = (node) => {
+    if (!node) return 'null';
+    const tag = String(node.tagName || node.nodeName || 'unknown').toLowerCase();
+    const id = node.id ? `#${node.id}` : '';
+    const rawClass = typeof node.className === 'string'
+      ? node.className
+      : (node.classList ? Array.from(node.classList).join(' ') : '');
+    const cls = rawClass ? `.${rawClass.trim().split(/\s+/).slice(0, 3).join('.')}` : '';
+    return `${tag}${id}${cls}`.slice(0, 120);
+  };
   let el = null;
   try {
     el = document.querySelector(sel);
   } catch {
-    return null;
+    return { found: false, blockedBy: null, reason: 'selector-invalid' };
   }
-  if (!el) return null;
+  if (!el) return { found: false, blockedBy: null, reason: 'element-missing' };
+  if (el.disabled) return { found: false, blockedBy: describe(el), reason: 'element-disabled' };
+  if (typeof el.closest === 'function' && el.closest('[inert]')) {
+    return { found: false, blockedBy: describe(el.closest('[inert]')), reason: 'inert-ancestor' };
+  }
   const cs = window.getComputedStyle(el);
-  if (el.hidden || !cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0.01) return null;
+  if (el.hidden || !cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0.01) {
+    return { found: false, blockedBy: null, reason: 'element-not-visible' };
+  }
+  let cur = el.parentElement;
+  let guard = 0;
+  while (cur && guard < 200) {
+    guard += 1;
+    if (cur.hidden) return { found: false, blockedBy: describe(cur), reason: 'ancestor-hidden' };
+    const acs = window.getComputedStyle(cur);
+    if (acs && (acs.display === 'none' || acs.visibility === 'hidden')) {
+      return { found: false, blockedBy: describe(cur), reason: 'ancestor-hidden' };
+    }
+    if (cur === document.body || cur === document.documentElement) break;
+    cur = cur.parentElement;
+  }
   const r = el.getBoundingClientRect();
-  if (!(r.width > 0 && r.height > 0)) return null;
-  return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  if (!(r.width > 0 && r.height > 0)) return { found: false, blockedBy: null, reason: 'empty-rect' };
+
+  const points = [{ x: r.x + r.width / 2, y: r.y + r.height / 2 }];
+  const insetX = r.width * 0.12;
+  const insetY = r.height * 0.12;
+  for (const fx of [0, 0.5, 1]) {
+    for (const fy of [0, 0.5, 1]) {
+      const x = r.x + insetX + (r.width - 2 * insetX) * fx;
+      const y = r.y + insetY + (r.height - 2 * insetY) * fy;
+      if (!points.some((p) => Math.abs(p.x - x) < 1e-6 && Math.abs(p.y - y) < 1e-6)) {
+        points.push({ x, y });
+      }
+    }
+  }
+  const isTargetHit = (hit) => Boolean(hit && (hit === el || (typeof el.contains === 'function' && el.contains(hit))));
+  let firstBlocker = null;
+  for (const pt of points) {
+    const hit = document.elementFromPoint(pt.x, pt.y);
+    if (isTargetHit(hit)) return { found: true, x: pt.x, y: pt.y, blockedBy: null };
+    if (!firstBlocker && hit) firstBlocker = describe(hit);
+  }
+  return { found: false, blockedBy: firstBlocker, reason: 'all-candidates-occluded' };
+}
+
+function elementCenterInPage(sel) {
+  const hit = clickablePointInPage(sel);
+  return hit && hit.found ? { x: hit.x, y: hit.y } : null;
 }
 
 function elementEnabledInPage(sel) {
   try {
     const el = document.querySelector(sel);
-    return Boolean(el) && !el.disabled;
+    return Boolean(el) && !el.disabled && !(typeof el.closest === 'function' && el.closest('[inert]'));
   } catch {
     return false;
   }
@@ -1098,12 +1182,15 @@ export async function runGameFlow(browser, cfg, flowCase, gameId) {
           throw new Error(`第 ${index + 1} 步 ${step.selector} 在 ${timeout}ms 内未启用（disabled）`);
         }
       }
-      const center = await page.evaluate(elementCenterInPage, step.selector);
-      if (!center || !Number.isFinite(center.x) || !Number.isFinite(center.y)) {
+      const hit = await page.evaluate(clickablePointInPage, step.selector);
+      if (!hit || hit.found !== true || !Number.isFinite(hit.x) || !Number.isFinite(hit.y)) {
         if (step.optional) continue;
-        throw new Error(`第 ${index + 1} 步 ${step.selector} 元素不存在或不可见，无法点击`);
+        const detail = hit && hit.blockedBy
+          ? `被 ${hit.blockedBy} 遮挡/拦截（${hit.reason || 'unclickable'}）`
+          : `不可点击（${(hit && hit.reason) || '元素不存在或不可见'}）`;
+        throw new Error(`第 ${index + 1} 步 ${step.selector} ${detail}，未执行鼠标点击`);
       }
-      await page.mouse.click(center.x, center.y);
+      await page.mouse.click(hit.x, hit.y);
       result.stepsRun += 1;
       await page.waitForTimeout(350);
     }
@@ -1271,7 +1358,7 @@ export async function runGate(options) {
     '未暴露 window.__auditAdapter.renderedText 时回退 DOM 可见文字/drawnTexts，标 degradedSnapshot=true 且三项文本硬检查 unverified（除非显式 --allow-degraded-snapshot）。',
     RANDOM_SEED_NOTE + '（原版、Audit 与 flow 页面 context 在 goto 前注入同一 mulberry32 序列）。',
     FLOATER_EXCLUDE_NOTE + '（#floaters 容器或 .floater 元素内由 rAF 推进、存活约 780ms 的瞬时伤害数字不参与 sourceTexts 与降级 DOM 文本采样；recallMin 等阈值不变）。',
-    '交互门已替换为 FLOW_CASES 逐款已核实点击流程（M496 实测选择器 + 状态断言，fail-closed）：每款在 1280x800 独立 context 跑一次 Audit flow，summary.pass 额外要求 flowsPassed === flowsTotal。',
+    '交互门已替换为 FLOW_CASES 逐款已核实点击流程（M496 实测选择器 + 状态断言，fail-closed）：每款在 1280x800 独立 context 跑一次 Audit flow，点击前用 elementFromPoint 在几何中心与内缩 12% 的 3x3 网格候选点中选首个命中目标/子孙的未遮挡点（全遮挡不点击并写明遮挡元素），可见性沿祖先链检查 hidden/display/visibility，summary.pass 额外要求 flowsPassed === flowsTotal。',
     'renderedText 项带 occluded:true 表示中心被无关不透明覆盖层遮挡，仅豁免文字重叠几何假阳性（recall 仍照常要求其出现，阈值不放宽）。',
     ...thresholdsPack.notes,
   ];
