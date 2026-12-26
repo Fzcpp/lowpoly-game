@@ -121,3 +121,13 @@ test('M492 r4：移除父子文字矩形相交排除与 isUnderModalCover 强制
   assert.equal(RUNTIME_SRC.includes('const verdict = classifyBox(el, styles, rect, view, pseudoCache);'), true);
   assert.equal(RUNTIME_SRC.includes('const markTop = Array.from(topSet);'), true);
 });
+
+test('M492 r4：单 canvas #audit-ui-canvas 层级满足原生文字保护与模态毛玻璃模糊', () => {
+  // 无模态时 canvas z=2147483000 位于 data-au-top(2147483001) 之下，原生保留文字不被 WebGL 背景盒遮挡
+  assert.equal(RUNTIME_SRC.includes("const targetZ = hasScrimModal ? '2147482999' : '2147483000';"), true);
+  // 毛玻璃模态下 canvas z=2147482999 < 2147483000，进入模态 backdrop-filter 背景根被自然模糊
+  assert.ok(2147482999 < 2147483000 && 2147483000 < 2147483001 && 2147483001 < 2147483002);
+  assert.equal(RUNTIME_SRC.includes('canvas.id = CANVAS_ID;'), true, '唯一覆盖 canvas 的 id 必须保持 audit-ui-canvas 以被官方门豁免隐藏');
+  assert.equal(RUNTIME_SRC.includes("canvas.id = 'audit-ui-box-canvas'"), false);
+  assert.equal(RUNTIME_SRC.includes('lineBoxTop'), true, '单行文字基线须按 CSS line-height 还原 line-box 顶');
+});

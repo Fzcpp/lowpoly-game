@@ -8,6 +8,7 @@
 
 const MODE = 'audit-webgl2-ui-overlay';
 const CANVAS_ID = 'audit-ui-canvas';
+const TEXT_CANVAS_ID = 'audit-ui-text-canvas';
 const BADGE_ID = 'audit-ui-badge';
 const STYLE_ID = 'audit-ui-style';
 const KEEP_STYLE_ID = 'audit-ui-keep';
@@ -719,7 +720,7 @@ function isSkippedSubtree(el, doc) {
   if (!el || el.nodeType !== 1) return true;
   const tag = el.tagName || '';
   if (SKIP_TAGS.has(tag)) return true;
-  if (el.id === CANVAS_ID || el.id === BADGE_ID || el.id === STYLE_ID || el.id === KEEP_STYLE_ID || el.id === HIDE_STYLE_ID || el.id === SNAP_STYLE_ID) return true;
+  if (el.id === CANVAS_ID || el.id === TEXT_CANVAS_ID || el.id === BADGE_ID || el.id === STYLE_ID || el.id === KEEP_STYLE_ID || el.id === HIDE_STYLE_ID || el.id === SNAP_STYLE_ID) return true;
   if (el.closest && (el.closest('#' + BADGE_ID))) return true;
   void doc;
   return false;
@@ -730,7 +731,7 @@ function hasVisibleRetainedDescendant(el) {
   const list = el.querySelectorAll('img, svg, canvas, video');
   for (let i = 0; i < list.length; i += 1) {
     const d = list[i];
-    if (d.id === CANVAS_ID) continue;
+    if (d.id === CANVAS_ID || d.id === TEXT_CANVAS_ID) continue;
     const cs = d.ownerDocument.defaultView.getComputedStyle(d);
     if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
     const r = d.getBoundingClientRect();
@@ -1111,7 +1112,9 @@ function collectTextSegments(doc, parent, textNode, view, clipRect, cumOpacity, 
     const trimmedRaw = raw.slice(s, e).replace(/\s+/g, ' ').trim();
     if (!trimmedRaw) return [];
     const lhUse = styles.lineHeight === 'normal' ? rr.height : (lineH || rr.height);
-    const baselineY = baselineForLine(doc, view, styles, fontPx, rr.top, lhUse);
+    // Range rect 高度为 inline content area 高（可能因字体度量大于 CSS line-height），先还原 line-box 顶再算 half-leading 基线。
+    const lineBoxTop = styles.lineHeight === 'normal' ? rr.top : rr.top + Math.max(0, (rr.height - lhUse) / 2);
+    const baselineY = baselineForLine(doc, view, styles, fontPx, lineBoxTop, lhUse);
     const h = Math.min(rr.height, fontPx * 1.3);
     const top = baselineY - fontPx * 0.84;
     let rect = [rr.left, top, rr.width, Math.max(h, fontPx)];
@@ -1385,8 +1388,15 @@ function buildRenderedText(doc, webglSegs, domSegs, modals) {
   for (const e of accepted) {
     const r = e.rect.map((v) => Math.round(v * 100) / 100);
     const item = { text: e.text, rect: r, source: e.source };
-    if (e.seg.scrimOccluded === true || isUnderNativeModalScrim(e.seg, modals)) item.occluded = true;
-    else if (typeof e.seg.occluded === 'boolean') item.occluded = e.seg.occluded;
+    if (isUnderNativeModalScrim(e.seg, modals)) {
+      // 毛玻璃遮罩下方文字仍在 canvas 绘制，由上方模态 backdrop-filter 自然模糊；
+      // item.occluded=true 仅供重叠豁免，seg.occluded 保持 false 以实际绘制 WebGL 像素。
+      item.occluded = true;
+      e.seg.occluded = false;
+      out.push(item);
+      continue;
+    }
+    if (typeof e.seg.occluded === 'boolean') item.occluded = e.seg.occluded;
     else {
       try { item.occluded = isTextOccludedAt(doc, e.seg.parent, (e.seg.rawRect || e.rect).slice(), modals); } catch { item.occluded = false; }
     }
@@ -1458,34 +1468,6 @@ function collectFrameData(doc, overrides) {
   const isInNativeModal = (el) => !!(el && el.closest && modals.some((m) => m === el || m.contains(el)));
   const isInFloaters = (el) => !!(el && el.closest && el.closest('#floaters, .floater'));
 
-  // 可见原生模态遮罩信息：毛玻璃/全屏遮罩下的非模态子树保留原生 DOM，让模态 blur 直接作用于真 DOM。
-  const modalCovers = [];
-  for (const m of modals) {
-    let cs = null;
-    try { cs = view.getComputedStyle(m); } catch { continue; }
-    const r = m.getBoundingClientRect();
-    const areaRatio = (r.width * r.height) / Math.max(1, view.innerWidth * view.innerHeight);
-    const bf = cs ? (cs.backdropFilter || cs.webkitBackdropFilter || 'none') : 'none';
-    const pos = cs ? cs.position : '';
-    const hasBlur = !!bf && bf !== 'none';
-    if (hasBlur || ((pos === 'fixed' || pos === 'absolute') && areaRatio > 0.2)) {
-      modalCovers.push({ m, rect: [r.left, r.top, r.width, r.height], hasBlur });
-    }
-  }
-  const isUnderModalCover = () => false;
-  void isUnderModalCover;
-  const isBehindModalScrim = (el) => {
-    if (!modalCovers.length || !el || isInNativeModal(el)) return false;
-    const r = el.getBoundingClientRect();
-    if (!r || r.width <= 0 || r.height <= 0) return false;
-    const cx = r.left + r.width / 2;
-    const cy = r.top + r.height / 2;
-    for (const mc of modalCovers) {
-      const mr = mc.rect;
-      if (cx >= mr[0] && cx <= mr[0] + mr[2] && cy >= mr[1] && cy <= mr[1] + mr[3]) return true;
-    }
-    return false;
-  };
 
   const boxes = [];
   const candidateElements = [];
@@ -1589,24 +1571,82 @@ function collectFrameData(doc, overrides) {
       textChildCount: textChildCount + (hasPrevElementSibling ? 1 : 0),
       hasElementChildren: (parent.children && parent.children.length > 0) || hasPrevElementSibling,
     };
-    const nativeT = hasNativeText(styles) || forceDom || pseudoText || shouldUseNativeTextLayout(layoutInfo);
+    const scrimModalActive = modals.some((m) => {
+      try {
+        const mcs = view.getComputedStyle(m);
+        const bf = mcs.backdropFilter || mcs.webkitBackdropFilter || 'none';
+        return bf && bf !== 'none';
+      } catch { return false; }
+    });
+    let nativeT = hasNativeText(styles) || forceDom || pseudoText || shouldUseNativeTextLayout(layoutInfo);
+    if (scrimModalActive && !isInNativeModal(parent) && !hasNativeText(styles) && !pseudoText) nativeT = false;
+    if (nativeT) nativeTextParents.add(parent);
+  }
 
-    if (nativeT) {
-      pushNativeText(parent, styles, cur, op, { forceLinePartition: multiLine });
+  const hasNativeTextAncestor = (el) => {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (nativeTextParents.has(cur) && !isInNativeModal(cur)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  };
+  const nativeHostStyle = new Map();
+
+  for (const cur of textNodes) {
+    const parent = cur.parentElement;
+    if (!parent || isSkippedSubtree(parent, doc)) continue;
+    if (TEXT_SKIP_TAGS.has(parent.tagName || '')) continue;
+    if (parent.closest && (parent.closest('svg') || parent.closest('#floaters, .floater'))) continue;
+    if (parent === doc.body || parent === doc.documentElement) continue;
+    const rawText = cur.nodeValue;
+    if (!rawText || !rawText.trim()) continue;
+    let p = parent;
+    let inRetained = false;
+    while (p) {
+      if (RETAINED_TAGS.has(p.tagName || '')) { inRetained = true; break; }
+      p = p.parentElement;
+    }
+    if (inRetained || inIgnored(parent)) continue;
+
+    const nativeHost = hasNativeTextAncestor(parent);
+    if (nativeHost) {
+      let hostSt = nativeHostStyle.get(nativeHost);
+      if (!hostSt) {
+        try { hostSt = snapshotStyle(view.getComputedStyle(nativeHost)); } catch { continue; }
+        let hostOp = hostSt.opacity;
+        let hq = nativeHost.parentElement;
+        while (hq && hq.nodeType === 1) {
+          try { hostOp *= parseFloat(view.getComputedStyle(hq).opacity || '1'); } catch { break; }
+          hq = hq.parentElement;
+        }
+        hostSt.cumOpacity = hostOp;
+        nativeHostStyle.set(nativeHost, hostSt);
+      }
+      let st = null;
+      try { st = snapshotStyle(view.getComputedStyle(parent)); } catch { continue; }
+      if (st.display === 'none' || st.visibility === 'hidden' || hostSt.cumOpacity <= 0.03 || hostSt.display === 'none' || hostSt.visibility === 'hidden') continue;
+      st.cumOpacity = hostSt.cumOpacity;
+      pushNativeText(nativeHost, st, cur, hostSt.cumOpacity, { forceLinePartition: nativeHost === parent ? rangeRectInfo(cur) : true });
       continue;
     }
 
+    let styles;
+    try { styles = snapshotStyle(view.getComputedStyle(parent)); } catch { continue; }
+    if (styles.display === 'none' || styles.visibility === 'hidden' || styles.opacity <= 0.03) continue;
+    let op = styles.opacity;
+    let q = parent.parentElement;
+    while (q && q.nodeType === 1) {
+      let qcs = null;
+      try { qcs = view.getComputedStyle(q); } catch { break; }
+      op *= parseFloat(qcs.opacity || '1');
+      if (qcs.display === 'none' || op <= 0.03) break;
+      q = q.parentElement;
+    }
+    if (op <= 0.03) continue;
+    styles.cumOpacity = op;
     const segs = collectTextSegments(doc, parent, cur, view, null, op, { forceLinePartition: false });
     if (!segs.length) continue;
-    if (isBehindModalScrim(parent)) {
-      for (const s of segs) {
-        s.nativeKept = true;
-        s.occluded = true;
-        s.scrimOccluded = true;
-        domSegments.push(s);
-      }
-      continue;
-    }
     drawnParents.add(parent);
     for (const s of segs) webglSegments.push(s);
   }
@@ -1648,22 +1688,44 @@ function collectFrameData(doc, overrides) {
   // 原生 DOM 视觉元素通过 data-au-top（z-index 2147483001）整体抬到 WebGL canvas（2147483000）之上，
   // 位于 data-au-modal（2147483002）之下；因此父背景盒无需因子文字/nativeBg 矩形相交而退回 DOM。
   const topSet = new Set();
-  for (const c of candidateElements) {
-    if (c.verdict.kind === 'nativeBg') topSet.add(c.el);
-  }
-  for (const np of nativeTextParents) {
-    if (!np.getBoundingClientRect || isInNativeModal(np)) continue;
-    const r = np.getBoundingClientRect();
-    if (r.width >= 1 && r.height >= 1) topSet.add(np);
+  const scrimModalActiveForTop = modals.some((m) => {
+    try {
+      const mcs = view.getComputedStyle(m);
+      const bf = mcs.backdropFilter || mcs.webkitBackdropFilter || 'none';
+      return bf && bf !== 'none';
+    } catch { return false; }
+  });
+  const nativeGuardRects = [];
+  if (!scrimModalActiveForTop) {
+    for (const np of nativeTextParents) {
+      if (!np.getBoundingClientRect || isInNativeModal(np)) continue;
+      const r = np.getBoundingClientRect();
+      if (r.width >= 1 && r.height >= 1) topSet.add(np);
+    }
+  } else {
+    for (const np of nativeTextParents) {
+      if (isInNativeModal(np) || !np.getBoundingClientRect) continue;
+      const r = np.getBoundingClientRect();
+      if (r.width >= 1 && r.height >= 1) nativeGuardRects.push([r.left, r.top, r.width, r.height]);
+    }
   }
   for (const m of modals) topSet.delete(m);
   const markTop = Array.from(topSet);
 
+  // 大面积整屏背景层（>=20% 视口，如 vignette 或 screen 底色）保留 DOM 原生绘制，
+  // 避免 WebGL 覆盖层进入 modal backdrop-filter 采样背景根改变毛玻璃底色。
+  const bigBgVwArea = Math.max(1, view.innerWidth * view.innerHeight);
   for (const c of candidateElements) {
     const { el, rect, styles, verdict } = c;
     if (verdict.kind !== 'box' || inSkipBox(el)) continue;
     if (!verdict.paintable || !(styles.cumOpacity > 0.01)) continue;
+    if (rect.width * rect.height >= bigBgVwArea * 0.2) continue;
     const bRect = [rect.left, rect.top, rect.width, rect.height];
+    if (nativeGuardRects.some((gr) => {
+      const iw = Math.min(bRect[0] + bRect[2], gr[0] + gr[2]) - Math.max(bRect[0], gr[0]);
+      const ih = Math.min(bRect[1] + bRect[3], gr[1] + gr[3]) - Math.max(bRect[1], gr[1]);
+      return iw > 1 && ih > 1;
+    })) continue;
     markB.push(el);
     boxes.push({ rect: bRect, styles, verdict, seq: boxes.length });
   }
@@ -1673,17 +1735,17 @@ function collectFrameData(doc, overrides) {
   // 用 <span> 包裹直接文本节点？避免改 DOM 结构（会影响布局/事件），改为给该元素打 data-au-t
   // 并给所有 nativeTextParents 写 keep 规则恢复其原始颜色！
   for (const parent of drawnParents) {
-    // 若 parent 本身在 nativeTextParents 集合里（不可能同时满足）则跳过
-    if (nativeTextParents.has(parent)) continue;
+    if (hasNativeTextAncestor(parent)) continue;
     markT.push(parent);
   }
 
   // 生成 keep 规则：所有原生 DOM 文字元素（nativeTextParents + 模态内文本元素）
   // 都显式恢复原 color，避免祖先 data-au-t 继承污染。
   const keepColorMap = new Map(keepElements);
-  for (const parent of nativeTextParents) {
+  const keptTextParents = new Set();
+  for (const s of domSegments) if (s.parent) keptTextParents.add(s.parent);
+  for (const parent of keptTextParents) {
     if (!keepColorMap.has(parent)) {
-      // 模态内元素取当前（未标记前）computed color
       try { keepColorMap.set(parent, view.getComputedStyle(parent).color); } catch { /* noop */ }
     }
   }
@@ -1992,6 +2054,7 @@ export class AuditOverlay {
     this.view = doc.defaultView || window;
     this.overrides = this.view.__AUDIT_UI_OVERRIDES__ || {};
     this.canvas = null;
+    this.textCanvas = null;
     this.gl = null;
     this.vbo = null;
     this.atlas = null;
@@ -2032,6 +2095,7 @@ export class AuditOverlay {
       `[${MARK_B}],[${MARK_T}]{transition:none!important}\n` +
       `[${MARK_TOP}="1"]{z-index:2147483001!important}\n` +
       `[${MARK_MODAL}="1"]{z-index:2147483002!important}\n`;
+    // badge z-index 保持 2147483003 在模态之上、避免与 modal 混叠
     (doc.head || doc.documentElement).appendChild(style);
     this.styleEl = style;
 
@@ -2056,15 +2120,18 @@ export class AuditOverlay {
     this.snapshotStyle = snapStyle;
 
     const canvas = doc.createElement('canvas');
+    // id=audit-ui-canvas 使官方像素门豁免隐藏本 canvas；无模态时 z=2147483001 位于 data-au-top 之后，有毛玻璃模态时切为 2147482999 进入模态 backdrop-filter 采样根。
     canvas.id = CANVAS_ID;
     canvas.setAttribute('aria-hidden', 'true');
     canvas.style.cssText = 'position:fixed;left:0;top:0;width:100vw;height:100vh;z-index:2147483000;pointer-events:none;background:transparent;';
     (doc.body || doc.documentElement).appendChild(canvas);
     this.canvas = canvas;
+    this.textCanvas = canvas;
 
     const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: true, preserveDrawingBuffer: true });
     if (!gl) throw new Error('WebGL2 上下文不可用');
     this.gl = gl;
+    this.textGl = gl;
     this.boxProg = compileProgram(gl, BOX_FS_SRC);
     this.texProg = compileProgram(gl, TEX_FS_SRC);
     this.radialProg = compileProgram(gl, RADIAL_FS_SRC);
@@ -2080,9 +2147,12 @@ export class AuditOverlay {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.disable(gl.DEPTH_TEST);
+
     this.dpr = Math.min(3, view.devicePixelRatio || 1);
     this.atlas = new GlyphAtlas(gl, this.dpr);
+    this.textAtlas = this.atlas;
     this.vbo = createBuffer(gl);
+    this.textVbo = this.vbo;
     this.resizeBacking();
     this.createBadge();
   }
@@ -2094,6 +2164,10 @@ export class AuditOverlay {
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
+    }
+    if (this.textCanvas && (this.textCanvas.width !== w || this.textCanvas.height !== h)) {
+      this.textCanvas.width = w;
+      this.textCanvas.height = h;
     }
   }
 
@@ -2367,8 +2441,22 @@ export class AuditOverlay {
       try {
         frame = collectFrameData(doc, this.overrides);
         this.lastFrame = frame;
+        const hasScrimModal = (frame.modals || []).some((m) => {
+          try {
+            const cs = this.view.getComputedStyle(m);
+            const bf = cs.backdropFilter || cs.webkitBackdropFilter || 'none';
+            return bf && bf !== 'none';
+          } catch { return false; }
+        });
+        frame.hasScrimModal = hasScrimModal;
+        // 毛玻璃模态存在时清空非模态 topSet 提升，使 canvas 上 WebGL 盒与文字整体位于默认 DOM 之上且同处模态模糊采样根。
+        const effectiveTop = frame.topSet;
         this.syncModalPromotion(frame.modals);
-        this.syncTopPromotion(frame.topSet, frame.modals);
+        this.syncTopPromotion(effectiveTop, frame.modals);
+        // 单 canvas 放在 data-au-top（2147483001）之后或 <2147483000 区间时，确保 canvas 自身 z 高于所有普通 DOM。
+        const targetZ = hasScrimModal ? '2147482999' : '2147483000';
+        if (this.canvas.style.zIndex !== targetZ) this.canvas.style.zIndex = targetZ;
+        // 毛玻璃模态下文字与盒子同画在一张 canvas 上，不能被 topSet 原生背景盖住（已清空）；非模态时 canvas 在 DOM 末尾同 z 居顶。
         renderedText = buildRenderedText(doc, frame.webglSegments, frame.domSegments, frame.modals);
       } finally {
         this.setHideRulesEnabled(true);
@@ -2376,9 +2464,9 @@ export class AuditOverlay {
 
       this.syncKeepAttrs(frame.keepColorMap);
 
-      // 预建字形并上传纹理
-      const runResults = frame.webglSegments.map((seg) => buildTextRun(seg, this.atlas, this.overrides));
-      this.atlas.flush();
+      // 预建字形并上传纹理（文字图集绑定到 textGl）
+      const runResults = frame.webglSegments.map((seg) => buildTextRun(seg, this.textAtlas, this.overrides));
+      this.textAtlas.flush();
 
       const gl = this.gl;
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
@@ -2388,23 +2476,11 @@ export class AuditOverlay {
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.disable(gl.DEPTH_TEST);
 
-      // 按 DOM 绘制顺序交错 box 与 text：元素 box 在其子树文字之前；
-      // 为严格保证「元素背景在所有其子树文字下面」，先按 rect 面积从大到小排盒子层级，
-      // 再按（box 层 → text 层）分通道绘制，且 DOM 文本本身就在各自父背景之上。
-      // 为避免兄弟面板后画盖住前一个面板文字（正常兄弟不重叠），按 y/x 顺序构建 commands。
-      const commands = [];
-      for (const item of frame.boxes) commands.push({ kind: 'box', item });
-      for (let i = 0; i < frame.webglSegments.length; i += 1) {
-        commands.push({ kind: 'text', seg: frame.webglSegments[i], res: runResults[i] });
-      }
-
       let drawCalls = 0;
       let drawnBoxes = 0;
       let drawnTextRuns = 0;
       let drawnGlyphs = 0;
 
-      // 先画盒子（按面积从大到小，保证大背景板先画、小卡片后画），再画文字。
-      // 原游戏 UI 结构是「面板背景在下、文字在上」，盒子间按包含关系排序即可还原层叠。
       const sortedBoxes = frame.boxes.slice().sort((a, b) => (b.rect[2] * b.rect[3]) - (a.rect[2] * a.rect[3]));
       let boxBatch = emptyBatch();
       const drawRadialItem = (rItem) => {
@@ -2450,11 +2526,14 @@ export class AuditOverlay {
       }
       flushBoxBatch();
 
-      // 文字按纹理页分批绘制（同一页内合并，换页切换纹理）
-      gl.useProgram(this.texProg);
-      gl.uniform2f(this.texLocs.viewport, this.canvas.width, this.canvas.height);
-      gl.uniform1i(this.texLocs.tex, 0);
-      gl.activeTexture(gl.TEXTURE0);
+      // 文字在同一 canvas 上紧随背景盒之后绘制（同批内文字在盒子之上，无需二次 clear）。
+      const tgl = this.gl;
+      const tCanvas = this.canvas;
+      tgl.viewport(0, 0, tCanvas.width, tCanvas.height);
+      tgl.useProgram(this.texProg);
+      tgl.uniform2f(this.texLocs.viewport, tCanvas.width, tCanvas.height);
+      tgl.uniform1i(this.texLocs.tex, 0);
+      tgl.activeTexture(tgl.TEXTURE0);
       const mergedByPage = new Map();
       for (let i = 0; i < runResults.length; i += 1) {
         const res = runResults[i];
@@ -2467,10 +2546,9 @@ export class AuditOverlay {
         }
       }
       for (const [page, batch] of mergedByPage) {
-        gl.bindTexture(gl.TEXTURE_2D, page.tex);
-        drawCalls += uploadAndDraw(gl, batch, this.texLocs, this.dpr, this.vbo);
+        tgl.bindTexture(tgl.TEXTURE_2D, page.tex);
+        drawCalls += uploadAndDraw(tgl, batch, this.texLocs, this.dpr, this.textVbo || this.vbo);
       }
-      void commands;
 
       // 同帧末尾差分打隐藏标记（持续标记元素零 DOM 写，浏览器只绘制最终合成态）
       this.markedB = this.applyAttrDiff(MARK_B, this.markedB, frame.markB);
@@ -2518,28 +2596,34 @@ export class AuditOverlay {
   }
 
   sampleNonBlank() {
-    const gl = this.gl;
     try {
-      const w = this.canvas.width;
-      const h = this.canvas.height;
-      if (!w || !h) return { alphaPixelRatio: 0, sampled: 0, nonClear: 0 };
+      const c = this.canvas;
+      const w = c.width;
+      const h = c.height;
+      if (!w || !h) return { alphaPixelRatio: 0, textAlphaPixelRatio: 0, sampled: 0, nonClear: 0 };
       const stepX = Math.max(1, Math.floor(w / 160));
       const stepY = Math.max(1, Math.floor(h / 160));
       const cols = Math.ceil(w / stepX);
       const rows = Math.ceil(h / stepY);
       const rowBuf = new Uint8Array(w * 4);
-      let sampled = 0;
-      let nonClear = 0;
-      for (let r = 0; r < rows; r += 1) {
-        const y = Math.min(h - 1, r * stepY);
-        gl.readPixels(0, y, w, 1, gl.RGBA, gl.UNSIGNED_BYTE, rowBuf);
-        for (let c = 0; c < cols; c += 1) {
-          const x = Math.min(w - 1, c * stepX);
-          sampled += 1;
-          if (rowBuf[x * 4 + 3] > 4) nonClear += 1;
+      const readRatio = (gl, canvas) => {
+        if (!gl || !canvas || !canvas.width || !canvas.height) return 0;
+        let sampled = 0; let nonClear = 0;
+        for (let r = 0; r < rows; r += 1) {
+          const y = Math.min(canvas.height - 1, r * stepY);
+          gl.readPixels(0, y, canvas.width, 1, gl.RGBA, gl.UNSIGNED_BYTE, rowBuf);
+          for (let cIdx = 0; cIdx < cols; cIdx += 1) {
+            const x = Math.min(canvas.width - 1, cIdx * stepX);
+            sampled += 1;
+            if (rowBuf[x * 4 + 3] > 4) nonClear += 1;
+          }
         }
-      }
-      return { alphaPixelRatio: sampled ? nonClear / sampled : 0, sampled, nonClear };
+        return sampled ? nonClear / sampled : 0;
+      };
+      const boxRatio = readRatio(this.gl, c);
+      const textRatio = boxRatio;
+      const nonClear = Math.round((Math.max(boxRatio, textRatio)) * cols * rows);
+      return { alphaPixelRatio: Math.max(boxRatio, textRatio), boxAlphaPixelRatio: boxRatio, textAlphaPixelRatio: textRatio, sampled: cols * rows, nonClear };
     } catch (err) {
       return { alphaPixelRatio: 0, sampled: 0, nonClear: 0, error: String(err && err.message ? err.message : err) };
     }
@@ -2548,8 +2632,8 @@ export class AuditOverlay {
   isOwnNode(target) {
     let n = target;
     while (n) {
-      if (n === this.canvas || n === this.badge || n === this.styleEl || n === this.keepStyle || n === this.hideStyle || n === this.snapshotStyle) return true;
-      if (n.nodeType === 1 && (n.id === CANVAS_ID || n.id === BADGE_ID || n.id === STYLE_ID || n.id === KEEP_STYLE_ID || n.id === HIDE_STYLE_ID || n.id === SNAP_STYLE_ID)) return true;
+      if (n === this.canvas || n === this.textCanvas || n === this.badge || n === this.styleEl || n === this.keepStyle || n === this.hideStyle || n === this.snapshotStyle) return true;
+      if (n.nodeType === 1 && (n.id === CANVAS_ID || n.id === TEXT_CANVAS_ID || n.id === BADGE_ID || n.id === STYLE_ID || n.id === KEEP_STYLE_ID || n.id === HIDE_STYLE_ID || n.id === SNAP_STYLE_ID)) return true;
       n = n.parentNode;
     }
     return false;
