@@ -947,6 +947,112 @@ test('location assign/replace/href navigation stays consistent with the history 
   host.dispose();
 });
 
+test('postMessage without a timer source delivers asynchronously via microtask', async () => {
+  const host = createAirWebHost({ doc: blankDoc(), viewport: DEFAULT_VIEWPORT });
+  const win = host.window;
+  assert.equal(hasTimerSourceOf(win), false);
+  const order = [];
+  win.addEventListener('message', (event) => order.push(['listener', event.data]));
+  win.onmessage = (event) => order.push(['onmessage', event.data]);
+  win.postMessage('m1', '*');
+  order.push('after-postMessage');
+  assert.deepEqual(order, ['after-postMessage']);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(order, ['after-postMessage', ['listener', 'm1'], ['onmessage', 'm1']]);
+  assert.equal(host.selfMessages.length, 1);
+  host.dispose();
+});
+
+function hasTimerSourceOf(win) {
+  return typeof win.requestAnimationFrame === 'function';
+}
+
+test('bare host does not advertise requestAnimationFrame and dirty batches stay manual', () => {
+  const doc = blankDoc();
+  const host = createAirWebHost({ doc, viewport: DEFAULT_VIEWPORT });
+  const win = host.window;
+  assert.equal(win.requestAnimationFrame, undefined);
+  assert.equal(win.cancelAnimationFrame, undefined);
+  const batches = [];
+  const unsubscribe = doc.onDirtyBatch((batch) => batches.push(batch));
+  doc.body.setAttribute('data-x', '1');
+  assert.equal(doc._deliveryScheduled, false);
+  assert.deepEqual(batches, []);
+  assert.equal(host.pendingTimers(), 0);
+  const flushed = doc.flushDirtyBatch();
+  assert.equal(batches.length, 1);
+  assert.equal(flushed.length, 1);
+  unsubscribe();
+  host.dispose();
+});
+
+test('window listener re-dispatching the in-flight document event throws instead of recursing', () => {
+  const doc = blankDoc();
+  const host = createAirWebHost({ doc, viewport: DEFAULT_VIEWPORT });
+  const win = host.window;
+  const phases = [];
+  let captureCalls = 0;
+  let bubbleCalls = 0;
+  let reentryErrors = [];
+  win.addEventListener('loop', (event) => {
+    captureCalls += 1;
+    phases.push(['capture', event._inDispatch, event.eventPhase]);
+    try {
+      doc.dispatchEvent(event);
+    } catch (err) {
+      reentryErrors.push(err);
+    }
+  }, true);
+  doc.addEventListener('loop', (event) => {
+    phases.push(['target', event._inDispatch, event.eventPhase]);
+  });
+  win.addEventListener('loop', (event) => {
+    bubbleCalls += 1;
+    phases.push(['bubble', event._inDispatch, event.eventPhase]);
+    try {
+      doc.dispatchEvent(event);
+    } catch (err) {
+      reentryErrors.push(err);
+    }
+  });
+  const event = new VEvent('loop', { bubbles: true });
+  const result = doc.dispatchEvent(event);
+  assert.equal(result, true);
+  assert.equal(captureCalls, 1);
+  assert.equal(bubbleCalls, 1);
+  assert.equal(reentryErrors.length, 2);
+  for (const err of reentryErrors) {
+    assert.ok(err instanceof TypeError);
+    assert.match(err.message, /already being dispatched/);
+  }
+  assert.deepEqual(phases, [
+    ['capture', true, EVENT_PHASE.CAPTURING_PHASE],
+    ['target', true, EVENT_PHASE.AT_TARGET],
+    ['bubble', true, EVENT_PHASE.BUBBLING_PHASE],
+  ]);
+  assert.equal(event._inDispatch, false);
+
+  const freshLog = [];
+  let freshDispatched = false;
+  win.addEventListener('fresh', (e) => freshLog.push(['win', e.detail]));
+  doc.addEventListener('fresh', (e) => {
+    freshLog.push(['doc', e.detail]);
+    if (!freshDispatched) {
+      freshDispatched = true;
+      doc.dispatchEvent(new VCustomEvent('fresh', { bubbles: true, detail: 'inner' }));
+    }
+  });
+  doc.dispatchEvent(new VCustomEvent('fresh', { bubbles: true, detail: 'outer' }));
+  assert.deepEqual(freshLog, [
+    ['doc', 'outer'],
+    ['doc', 'inner'],
+    ['win', 'inner'],
+    ['win', 'outer'],
+  ]);
+  host.dispose();
+});
+
 test('dispose clears tracked media queries and restores document hooks', () => {
   const doc = blankDoc();
   const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 } });

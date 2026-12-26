@@ -438,12 +438,23 @@ export function createAirWebHost(options = {}) {
     }
   }
 
+  // With a timer source delivery is a 0ms timer task; without one it is queued
+  // as a microtask (Promise.resolve().then) so listeners still run after
+  // postMessage returns (fresh event per delivery, errors via host console,
+  // and a delivery queued before dispose() is dropped by the disposed check).
   function selfPostMessage(message, targetOrigin) {
     const origin = targetOrigin === undefined || targetOrigin === null ? '*' : String(targetOrigin);
     selfMessages.push({ message, targetOrigin: origin, at: resolveNow() });
     if (disposed) return;
     if (!hasTimerSource) {
-      deliverSelfMessage(message, origin);
+      Promise.resolve().then(() => {
+        if (disposed) return;
+        try {
+          deliverSelfMessage(message, origin);
+        } catch (err) {
+          hostConsole.error('window.postMessage failed:', err);
+        }
+      });
       return;
     }
     try {
@@ -484,8 +495,16 @@ export function createAirWebHost(options = {}) {
   win.clearTimeout = timerService.clearTimeout;
   win.setInterval = timerService.setInterval;
   win.clearInterval = timerService.clearInterval;
-  win.requestAnimationFrame = timerService.requestAnimationFrame;
-  win.cancelAnimationFrame = timerService.cancelAnimationFrame;
+  // Capability: only advertise a functional rAF when a pump exists (platform
+  // frame loop or a fallback host timer). In the bare-host configuration
+  // (no timer source at all) the queue can never pump, so win.requestAnimationFrame
+  // stays undefined; VirtualDocument then finds no frame scheduler via
+  // defaultView and dirty batches remain manual-flush instead of dead-queueing.
+  // The host handle below still exposes timerService.requestAnimationFrame directly.
+  if (hasTimerSource) {
+    win.requestAnimationFrame = timerService.requestAnimationFrame;
+    win.cancelAnimationFrame = timerService.cancelAnimationFrame;
+  }
   win.performance = performanceObj;
   win.navigator = navigatorObj;
   win.console = hostConsole;

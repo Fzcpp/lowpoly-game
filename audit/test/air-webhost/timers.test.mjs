@@ -400,6 +400,21 @@ test('platform without requestFrame falls back to env timers for timeout, interv
   assert.equal(scheduler.pendingTimers(), 0);
 });
 
+test('bare host with timer source advertises requestAnimationFrame (unchanged)', () => {
+  const scheduler = createFakeScheduler(0);
+  const host = createAirWebHost({ doc: blankDoc(), scheduler, viewport: VIEWPORT });
+  assert.equal(typeof host.window.requestAnimationFrame, 'function');
+  assert.equal(typeof host.window.cancelAnimationFrame, 'function');
+  assert.equal(typeof host.requestAnimationFrame, 'function');
+  const frames = [];
+  host.window.requestAnimationFrame((time) => frames.push(time));
+  scheduler.runFrames(16);
+  assert.deepEqual(frames, [16]);
+  assert.equal(host.pendingTimers(), 0);
+  host.dispose();
+  assert.equal(scheduler.pendingFrames(), 0);
+});
+
 test('platform without requestFrame falls back to platform.setTimeout timers', () => {
   const scheduler = createFakeScheduler(50);
   const platform = {

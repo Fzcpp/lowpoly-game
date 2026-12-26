@@ -156,23 +156,39 @@ export function bindWindowEventTarget(target, options = {}) {
    * Full document-target propagation with window as the outer endpoint:
    * window capture (phase 1) -> document target -> window bubble (phase 3,
    * bubbling events only), honoring stopPropagation at every step.
+   * _inDispatch stays set for the whole dispatch so a window listener that
+   * re-dispatches the same event object throws like element dispatch.
    */
   function dispatchDocumentEvent(documentTarget, event, dispatchTarget) {
     if (!event || typeof event !== 'object' || typeof event.type !== 'string') {
       throw new TypeError('dispatchDocumentEvent requires an event with a type');
     }
-    safeSet(event, 'target', documentTarget);
-    if (!event._stop) runListeners(event, EVENT_PHASE.CAPTURING_PHASE);
-    if (!event._stop) {
-      try {
-        if (typeof dispatchTarget === 'function') dispatchTarget(event);
-        else if (documentTarget && typeof documentTarget.dispatchEvent === 'function') documentTarget.dispatchEvent(event);
-      } catch {
-        // Document listener failures are isolated from the host.
-      }
+    if (event._inDispatch) {
+      throw new TypeError('event is already being dispatched');
     }
-    if (event.bubbles && !event._stop) runListeners(event, EVENT_PHASE.BUBBLING_PHASE);
-    return !event.defaultPrevented;
+    safeSet(event, '_inDispatch', true);
+    safeSet(event, 'target', documentTarget);
+    try {
+      if (!event._stop) runListeners(event, EVENT_PHASE.CAPTURING_PHASE);
+      if (!event._stop) {
+        // The inner target dispatch owns _inDispatch during the target phase
+        // (it sets it on entry and clears it on exit), so clear the outer mark
+        // just for that call and restore it for the window bubble phase. This
+        // keeps _inDispatch true throughout window capture/target/bubble while
+        // letting the target dispatch run normally.
+        safeSet(event, '_inDispatch', false);
+        try {
+          if (typeof dispatchTarget === 'function') dispatchTarget(event);
+          else if (documentTarget && typeof documentTarget.dispatchEvent === 'function') documentTarget.dispatchEvent(event);
+        } finally {
+          safeSet(event, '_inDispatch', true);
+        }
+      }
+      if (event.bubbles && !event._stop) runListeners(event, EVENT_PHASE.BUBBLING_PHASE);
+      return !event.defaultPrevented;
+    } finally {
+      safeSet(event, '_inDispatch', false);
+    }
   }
 
   target.addEventListener = addEventListener;
