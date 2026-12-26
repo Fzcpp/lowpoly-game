@@ -77,7 +77,9 @@
  * longhand map, so specificity/order/!important/inline priority, var()
  * resolution, explicit `inherit`/`initial`/`unset` keywords, pseudo-element
  * rules and cache revalidation all apply to them exactly as to StyleRecord
- * values. Absent or invalid values fall back to the described defaults.
+ * values. Invalid side-table declarations are ignored by the cascade (a
+ * valid lower-priority declaration still wins); absent values fall back to
+ * the described defaults.
  */
 
 import {
@@ -950,6 +952,19 @@ function sideTablesView(table) {
 }
 
 const GRID_EXTRA_LONGHANDS = new Set(['justify-items', 'align-items', 'align-self', 'justify-self']);
+const GRID_TRACK_PROPS = new Set([
+  'grid-template-columns',
+  'grid-template-rows',
+  'grid-auto-rows',
+  'grid-auto-columns',
+]);
+const GRID_LINE_PROPS = new Set([
+  'grid-column-start',
+  'grid-column-end',
+  'grid-row-start',
+  'grid-row-end',
+]);
+const GRID_AUTO_FLOW_PROPS = new Set(['grid-auto-flow']);
 const BOX_EXTRAS_PROPS = Object.freeze([
   'object-fit',
   'object-position',
@@ -962,6 +977,76 @@ const BOX_EXTRAS_PROPS = Object.freeze([
 ]);
 const OBJECT_FIT_KEYWORDS = new Set(['fill', 'contain', 'cover', 'none', 'scale-down']);
 
+const SIDE_TABLE_CASCADE_PROPS = new Set([
+  ...GRID_TRACK_PROPS,
+  ...GRID_LINE_PROPS,
+  ...GRID_AUTO_FLOW_PROPS,
+  'column-gap',
+  'row-gap',
+  'grid-column',
+  'grid-row',
+  'grid-area',
+  'grid-template',
+  'place-items',
+  'place-self',
+  'gap',
+  'grid-gap',
+  ...BOX_EXTRAS_PROPS,
+]);
+
+function isSideTableCascadeProp(prop) {
+  return SIDE_TABLE_CASCADE_PROPS.has(prop) || GRID_EXTRA_LONGHANDS.has(prop);
+}
+
+function isValidSideTableValue(prop, value, filterOpts) {
+  if (value === undefined || value === null) return false;
+  const text = typeof value === 'string' ? value.trim() : String(value);
+  if (!text) return false;
+  const low = text.toLowerCase();
+  if (GRID_TRACK_PROPS.has(prop)) {
+    const kind = prop === 'grid-auto-rows' || prop === 'grid-auto-columns' ? 'auto' : 'template';
+    return parseGridTrackList(text, { kind }) !== null;
+  }
+  if (GRID_LINE_PROPS.has(prop)) return normalizeGridLine(text) !== null;
+  if (prop === 'grid-auto-flow') return parseGridAutoFlow(text) !== null;
+  if (prop === 'column-gap' || prop === 'row-gap') {
+    if (low === 'normal') return true;
+    const len = parseLength(text);
+    if (!len || len.unit === 'auto' || len.unit === 'none') return false;
+    if (len.unit === 'calc') {
+      const res = evaluateCalc(len.expression, filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : {});
+      return !!(res && res.unit === 'px' && Number.isFinite(res.value) && res.value >= 0);
+    }
+    return len.value >= 0;
+  }
+  if (GRID_EXTRA_LONGHANDS.has(prop)) return parseAlignmentKeyword(prop, text) !== null;
+  if (prop === 'object-fit') return OBJECT_FIT_KEYWORDS.has(low);
+  if (prop === 'object-position') return parseObjectPosition(text) !== null;
+  if (prop === 'clip-path') {
+    if (low === 'none') return true;
+    return parseClipPath(text) !== null;
+  }
+  if (prop === 'filter' || prop === 'backdrop-filter') {
+    return parseFilterList(text, filterOpts || {}) !== null;
+  }
+  if (prop === 'font-variant-numeric') return parseFontVariantNumeric(text) !== null;
+  if (prop === 'animation' || prop === 'transition') return true;
+  return true;
+}
+
+function isValidSideTableShorthand(prop, value) {
+  if (prop === 'place-items' || prop === 'place-self') return expandShorthand(prop, value) !== null;
+  if (prop === 'grid-column' || prop === 'grid-row' || prop === 'grid-area') return expandShorthand(prop, value) !== null;
+  if (prop === 'grid-template') return expandShorthand(prop, value) !== null;
+  if (prop === 'gap' || prop === 'grid-gap') {
+    const expanded = expandShorthand(prop, value);
+    if (!expanded) return false;
+    return isValidSideTableValue('row-gap', expanded['row-gap'])
+      && isValidSideTableValue('column-gap', expanded['column-gap']);
+  }
+  return true;
+}
+
 function isGridRelatedProp(prop) {
   return prop.startsWith('grid-') || GRID_EXTRA_LONGHANDS.has(prop);
 }
@@ -969,7 +1054,8 @@ function isGridRelatedProp(prop) {
 function readGridTracks(effective, prop, fallbackFactory) {
   const raw = effective.get(prop);
   if (raw === undefined) return fallbackFactory();
-  const parsed = parseGridTrackList(raw);
+  const kind = prop === 'grid-auto-rows' || prop === 'grid-auto-columns' ? 'auto' : 'template';
+  const parsed = parseGridTrackList(raw, { kind });
   return parsed === null ? fallbackFactory() : parsed;
 }
 
@@ -1165,8 +1251,80 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   }
   const lookup = (name) => (rawCustom.has(name) ? rawCustom.get(name) : undefined);
 
+  const parentFontSizeForSide = parentEntry ? parentEntry.fontSize : resolver._defaultFontSize;
+  const rootFontSizeForSide = parentEntry ? parentEntry.rootFontSizeForChildren : resolver._defaultFontSize;
+  const sideFilterOpts = {
+    currentColor: parentEntry ? parentEntry.color : { r: 0, g: 0, b: 0, a: 1 },
+    lengthCtx: {
+      parentFontSize: parentFontSizeForSide,
+      rootFontSize: rootFontSizeForSide,
+      viewport,
+      percentBase: viewport.width,
+    },
+  };
+  const filterSideTableDecls = (candidates) => {
+    const sorted = candidates.slice().sort(compareDeclPriority);
+    const accepted = new Map();
+    for (const d of sorted) {
+      const prop = d.prop;
+      if (prop.startsWith('--')) {
+        accepted.set(prop, d);
+        continue;
+      }
+      if (prop === 'color') {
+        let value = resolveVars(d.value, lookup);
+        if (value === null) continue;
+        value = value.trim();
+        if (!value) continue;
+        const lowerColor = value.toLowerCase();
+        if (lowerColor === 'inherit' || lowerColor === 'initial' || lowerColor === 'unset') {
+          accepted.set(prop, d);
+          continue;
+        }
+        if (parseColor(value, sideFilterOpts.currentColor) !== null) accepted.set(prop, d);
+        else if (!accepted.has(prop)) {
+          // An invalid sole color declaration must not block the inherited
+          // color used by currentColor filter validation.
+        }
+        continue;
+      }
+      if (!isSideTableCascadeProp(prop)) {
+        accepted.set(prop, d);
+        continue;
+      }
+      let value = resolveVars(d.value, lookup);
+      if (value === null) continue;
+      value = value.trim();
+      if (!value) continue;
+      const lower = value.toLowerCase();
+      if (lower === 'inherit' || lower === 'initial' || lower === 'unset') {
+        accepted.set(prop, d);
+        continue;
+      }
+      if (isShorthand(prop)) {
+        if (isValidSideTableShorthand(prop, value)) accepted.set(prop, d);
+        continue;
+      }
+      if (isValidSideTableValue(prop, value, sideFilterOpts)) accepted.set(prop, d);
+    }
+    return accepted;
+  };
+  const filteredWinners = filterSideTableDecls(decls);
+  const declaredSideProps = new Set();
+  for (const prop of filteredWinners.keys()) {
+    if (prop.startsWith('--')) continue;
+    for (const lp of shorthandLonghands(prop)) declaredSideProps.add(lp);
+    declaredSideProps.add(prop);
+  }
+  const allDeclProps = new Set();
+  for (const d of decls) {
+    if (d.prop.startsWith('--')) continue;
+    allDeclProps.add(d.prop);
+    for (const lp of shorthandLonghands(d.prop)) allDeclProps.add(lp);
+  }
+
   const sortedWinners = [];
-  for (const d of winners.values()) {
+  for (const d of filteredWinners.values()) {
     if (!d.prop.startsWith('--')) sortedWinners.push(d);
   }
   sortedWinners.sort(compareDeclPriority);
@@ -1527,6 +1685,8 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
 
   const hasLonghandDeclaration = new Set(longhands.keys());
   for (const lp of resetLonghands) hasLonghandDeclaration.add(lp);
+  for (const lp of declaredSideProps) hasLonghandDeclaration.add(lp);
+  for (const lp of allDeclProps) hasLonghandDeclaration.add(lp);
   const gridStyle = buildGridStyle(
     effective,
     hasLonghandDeclaration,
