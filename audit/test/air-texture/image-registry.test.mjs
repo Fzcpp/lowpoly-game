@@ -116,6 +116,25 @@ test('failed load can be retried explicitly and succeed afterwards', async () =>
   assert.equal(tm.getStats().uploadBytes, 16);
 });
 
+test('repeated load after failure reuses recorded failure until re-registered', async () => {
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl });
+  let decodeCalls = 0;
+  const registry = createImageRegistry({
+    textureManager: tm,
+    decodeImageBytes: async () => {
+      decodeCalls += 1;
+      throw new Error('decode boom');
+    },
+  });
+
+  registry.registerResource('bad', { mime: 'image/png', bytes: new Uint8Array([1]) });
+  await assert.rejects(registry.load('bad'), /decode boom/);
+  await assert.rejects(registry.load('bad'), /decode boom/);
+  assert.equal(decodeCalls, 1, 'failure is cached like settled load results');
+  assert.ok(registry.getError('bad') instanceof Error);
+});
+
 test('direct source descriptor { source, width, height } skips decodeImageBytes', async () => {
   const gl = createMockGL();
   const tm = createTextureManager({ gl });

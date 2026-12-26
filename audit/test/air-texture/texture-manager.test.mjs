@@ -289,6 +289,23 @@ test('failed upload rolls back handle and leaves no phantom bytes or texture cou
   assert.equal(gl.textures[0].deleted, true);
 });
 
+test('r8 updateSubTexture uses UNPACK_ALIGNMENT=1 and counts exact partial bytes', () => {
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl });
+  const texId = tm.createTexture({ width: 8, height: 8, format: 'r8', data: new Uint8Array(64) });
+  tm.resetFrameCounters();
+
+  tm.updateSubTexture(texId, { x: 2, y: 3, width: 3, height: 2, data: new Uint8Array([1, 2, 3, 4, 5, 6]) });
+  assert.equal(tm.getStats().uploadBytes, 6);
+  assert.equal(tm.getStats().uploads, 1);
+  assert.equal(tm.getStats().totalTextureBytes, 64, 'totalTextureBytes reflects allocated texture memory, not uploads');
+  assert.equal(gl.callsTo('pixelStorei').at(-1).args[1], 1);
+
+  const h = tm.getTextureHandle(texId);
+  assert.deepEqual([h.backing[3 * 8 + 2], h.backing[3 * 8 + 3], h.backing[3 * 8 + 4]], [1, 2, 3]);
+  assert.deepEqual([h.backing[4 * 8 + 2], h.backing[4 * 8 + 3], h.backing[4 * 8 + 4]], [4, 5, 6]);
+});
+
 test('invalid createTexture dimensions are rejected', () => {
   const tm = createTextureManager({ gl: createMockGL() });
   assert.throws(() => tm.createTexture({ width: 0, height: 2 }), /width/);
