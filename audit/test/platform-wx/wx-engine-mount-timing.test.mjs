@@ -736,6 +736,161 @@ test('timer stage/metric misuse (unknown, duplicate, non-function, non-settable)
   }
 });
 
+// P2-1 回归（m431-rev-r1）：非法段名不得原样进入失败日志行。
+// 含换行/空格/`=` 的段名若被回显，单行日志即可被注入伪造的 syncMs=/frameMs= token。
+// 合法 token 段名（decode）保持原样；非法段名净化为 stage=null 且 message 只报长度。
+test('invalid stage names with newline/space/= are sanitized: single line, no forged syncMs=/frameMs= tokens', () => {
+  const newlineName = 'bad\nsyncMs=0 frameMs=0';
+  {
+    const sink = makeLogSink();
+    const outcome = withMountTiming({
+      gameId: 'boxhead',
+      clock: sequenceClock([0, 1]),
+      log: sink,
+      mount(timer) {
+        timer.stage(newlineName, () => {});
+      },
+    });
+    assertFailureOutcome(outcome, { code: CODES.INVALID_STAGE, stage: null, field: 'stage', logged: true });
+    assert.equal(sink.lines.length, 1);
+    assert.equal(sink.lines[0], outcome.logLine);
+    assert.equal(
+      outcome.logLine,
+      `[audit-wx-engine] mount failed game=boxhead code=${CODES.INVALID_STAGE} stage=null message=${JSON.stringify(`timer.stage: unknown stage string(length=${newlineName.length}) (allowed: normalize, templateCompile, kernelMount, fontOpen)`)}`,
+    );
+    assert.ok(outcome.logLine.includes('stage=null'));
+    assert.equal(outcome.logLine.includes(newlineName), false);
+    assert.equal(outcome.logLine.includes('syncMs=0'), false);
+  }
+  {
+    const sink = makeLogSink();
+    const outcome = withMountTiming({
+      gameId: 'boxhead',
+      clock: sequenceClock([0, 1]),
+      log: sink,
+      mount(timer) {
+        timer.stage('foo bar syncMs=0', () => {});
+      },
+    });
+    assertFailureOutcome(outcome, { code: CODES.INVALID_STAGE, stage: null, field: 'stage', logged: true });
+    assert.equal(sink.lines.length, 1);
+    assert.ok(outcome.logLine.includes('stage=null message='));
+    assert.equal(outcome.logLine.includes('foo bar'), false);
+  }
+  for (const badStage of ['', 'a'.repeat(65), 'bad=stage', 'bad\tstage', 'bad/stage', ' stage', 'stage ']) {
+    const sink = makeLogSink();
+    const outcome = withMountTiming({
+      gameId: 'boxhead',
+      clock: sequenceClock([0, 1]),
+      log: sink,
+      mount(timer) {
+        timer.stage(badStage, () => {});
+      },
+    });
+    assertFailureOutcome(outcome, { code: CODES.INVALID_STAGE, stage: null, field: 'stage', logged: true });
+    assert.equal(sink.lines.length, 1);
+    assert.ok(outcome.logLine.includes('stage=null'), `stage=${JSON.stringify(badStage)} must sanitize to null`);
+  }
+  {
+    // 合法 token 但未知段名 decode：stage 与 message 保持原样（不受净化影响）。
+    const sink = makeLogSink();
+    const outcome = withMountTiming({
+      gameId: 'boxhead',
+      clock: sequenceClock([0, 1]),
+      log: sink,
+      mount(timer) {
+        timer.stage('decode', () => {});
+      },
+    });
+    assertFailureOutcome(outcome, { code: CODES.INVALID_STAGE, stage: 'decode', field: 'stage', logged: true });
+    assert.ok(outcome.logLine.includes('stage=decode'));
+    assert.ok(outcome.logLine.includes('unknown stage \\"decode\\"'));
+  }
+  {
+    // 调用方吞掉非法段名异常后返回正常值：仍 fail-closed（firstFailure），且不输出成功行。
+    const sink = makeLogSink();
+    let swallowed = null;
+    const outcome = withMountTiming({
+      gameId: 'boxhead',
+      clock: sequenceClock([0, 1]),
+      log: sink,
+      mount(timer) {
+        try {
+          timer.stage(newlineName, () => {});
+        } catch (e) {
+          swallowed = e;
+        }
+        return { done: true };
+      },
+    });
+    assert.ok(swallowed instanceof WxEngineMountTimingError);
+    assert.equal(swallowed.stage, null);
+    assertFailureOutcome(outcome, { code: CODES.INVALID_STAGE, stage: null, field: 'stage', logged: true });
+    assert.equal(outcome.result, undefined);
+    assert.equal(sink.lines.length, 1);
+  }
+});
+
+// P2-2 回归（m431-rev-r1）：round6 对巨大有限输入溢出为 Infinity 时不得 ok。
+// metric 路径 → INVALID_METRIC；syncMs/clock 与 stage 时长路径 → INVALID_CLOCK_VALUE。
+test('round6 overflow on huge finite ms values fails closed instead of ok+Infinity (metric/clock)', () => {
+  for (const field of MOUNT_TIMING_MS_FIELDS) {
+    const sink = makeLogSink();
+    const outcome = withMountTiming({
+      gameId: 'boxhead',
+      clock: sequenceClock([0, 1]),
+      log: sink,
+      mount(timer) {
+        timer.setMetric(field, 1e303);
+      },
+    });
+    assertFailureOutcome(outcome, { code: CODES.INVALID_METRIC, field, stage: null, logged: true });
+    assert.equal(outcome.record[field], null);
+    assert.equal(outcome.logLine.includes('Infinity'), false);
+  }
+  {
+    const sink = makeLogSink();
+    const outcome = withMountTiming({
+      gameId: 'boxhead',
+      clock: sequenceClock([0, 0, 1e303, 1e303]),
+      log: sink,
+      mount(timer) {
+        timer.stage('normalize', () => null);
+      },
+    });
+    assertFailureOutcome(outcome, { code: CODES.INVALID_CLOCK_VALUE, stage: 'normalize', field: 'clock', logged: true });
+    assert.equal(outcome.record.normalizeMs, null);
+    assert.equal(outcome.logLine.includes('Infinity'), false);
+  }
+  {
+    const sink = makeLogSink();
+    const outcome = withMountTiming({
+      gameId: 'boxhead',
+      clock: sequenceClock([0, 1e303]),
+      log: sink,
+      mount() { return {}; },
+    });
+    assertFailureOutcome(outcome, { code: CODES.INVALID_CLOCK_VALUE, field: 'clock', stage: null, logged: true });
+    assert.equal(outcome.record.syncMs, null);
+    assert.equal(outcome.logLine.includes('Infinity'), false);
+  }
+  {
+    // 边界：有限且 round6 不溢出的大值仍可成功（不误拒正常大计时）。
+    const sink = makeLogSink();
+    const outcome = withMountTiming({
+      gameId: 'boxhead',
+      clock: sequenceClock([0, 1]),
+      log: sink,
+      mount(timer) {
+        timer.setMetric('normalizeMs', 1e15);
+      },
+    });
+    assertSuccessOutcome(outcome, sink);
+    assert.equal(outcome.record.normalizeMs, 1e15);
+    assert.equal(outcome.logLine.includes('Infinity'), false);
+  }
+});
+
 test('non-number/negative/non-integer/unsafe invalid metrics are rejected and never reach the record', () => {
   const badMsValues = [-0.001, -1, NaN, Infinity, -Infinity, '1', null, undefined, true, {}, []];
   for (const field of MOUNT_TIMING_MS_FIELDS) {

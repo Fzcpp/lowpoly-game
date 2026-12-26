@@ -98,6 +98,13 @@ const SETTABLE_METRIC_FIELDS = Object.freeze([
 const ALLOWED_OPTION_KEYS = Object.freeze(['gameId', 'gen', 'clock', 'log', 'mount', 'compileTrace']);
 const GAME_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CACHE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._:#/-]{0,255}$/;
+// stage 名仅当为日志安全 token 时才进入 error/record 与失败日志行；调用方传入的
+// 任意非法段名（含空白/换行/`=`）一律净化为 null，避免单行日志被注入伪造 token。
+const STAGE_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+function sanitizeStageToken(name) {
+  return typeof name === 'string' && STAGE_TOKEN_RE.test(name) ? name : null;
+}
 
 export const WX_MOUNT_TIMING_ERROR_CODES = Object.freeze({
   INVALID_OPTIONS: 'WX_MOUNT_TIMING_INVALID_OPTIONS',
@@ -146,6 +153,15 @@ function isThenable(v) {
   return v !== null && (typeof v === 'object' || typeof v === 'function') && typeof v.then === 'function';
 }
 
+// 非法段名只回显长度/类型，不回显原文：含空白、换行或 `=` 的名字若原样进 message，
+// 会在失败日志行里留下可被误读为字段的 `syncMs=`/`frameMs=` 子串。
+function describeStageName(name) {
+  if (typeof name === 'string') {
+    return STAGE_TOKEN_RE.test(name) ? JSON.stringify(name) : `string(length=${name.length})`;
+  }
+  return describeValue(name);
+}
+
 function describeValue(v) {
   if (v === null) return 'null';
   if (v === undefined) return 'undefined';
@@ -177,7 +193,7 @@ function makeErrorInfo(code, message, extras = {}) {
   return {
     code,
     message,
-    stage: extras.stage === undefined || extras.stage === null ? null : extras.stage,
+    stage: sanitizeStageToken(extras.stage),
     field: extras.field === undefined || extras.field === null ? null : extras.field,
   };
 }
@@ -282,7 +298,15 @@ function normalizeDurationMs(field, value, fail) {
   if (value < 0) {
     fail(WX_MOUNT_TIMING_ERROR_CODES.INVALID_METRIC, `${field} must be non-negative, got ${value}`, { field });
   }
-  return round6(value);
+  const rounded = round6(value);
+  if (!Number.isFinite(rounded)) {
+    fail(
+      WX_MOUNT_TIMING_ERROR_CODES.INVALID_METRIC,
+      `${field} must be a finite non-negative number after rounding, got ${describeValue(value)}`,
+      { field },
+    );
+  }
+  return rounded;
 }
 
 function normalizeCountField(field, value, fail) {
@@ -445,12 +469,13 @@ function formatSuccessLine(record) {
 }
 
 function formatFailureLine(gameId, code, stage, message) {
+  const safeStage = sanitizeStageToken(stage);
   return [
     MOUNT_TIMING_LOG_PREFIX,
     'mount failed',
     `game=${gameId === null ? 'null' : gameId}`,
     `code=${code}`,
-    `stage=${stage === null ? 'null' : stage}`,
+    `stage=${safeStage === null ? 'null' : safeStage}`,
     `message=${JSON.stringify(message)}`,
   ].join(' ');
 }
@@ -639,8 +664,8 @@ export function withMountTiming(options) {
         if (typeof name !== 'string' || !Object.prototype.hasOwnProperty.call(STAGE_FIELD_BY_NAME, name)) {
           fail(
             WX_MOUNT_TIMING_ERROR_CODES.INVALID_STAGE,
-            `timer.stage: unknown stage ${describeValue(name)} (allowed: ${MOUNT_TIMING_STAGES.map((s) => s.stage).join(', ')})`,
-            { stage: typeof name === 'string' ? name : null, field: 'stage' },
+            `timer.stage: unknown stage ${describeStageName(name)} (allowed: ${MOUNT_TIMING_STAGES.map((s) => s.stage).join(', ')})`,
+            { stage: sanitizeStageToken(name), field: 'stage' },
           );
         }
         const field = STAGE_FIELD_BY_NAME[name];
@@ -685,7 +710,15 @@ export function withMountTiming(options) {
           );
         }
         const end = readClock(`stage:${name}:end`);
-        const durationMs = normalizeDurationMs(field, end - start, fail);
+        const rawDurationMs = end - start;
+        if (!Number.isFinite(round6(rawDurationMs))) {
+          fail(
+            WX_MOUNT_TIMING_ERROR_CODES.INVALID_CLOCK_VALUE,
+            `clock delta for stage "${name}" must be a finite non-negative number after rounding, got ${describeValue(rawDurationMs)}`,
+            { stage: name, field: 'clock' },
+          );
+        }
+        const durationMs = normalizeDurationMs(field, rawDurationMs, fail);
         metrics.set(field, durationMs);
         currentStage = null;
         return value;
@@ -738,7 +771,15 @@ export function withMountTiming(options) {
     if (firstFailure) throw firstFailure;
     currentStage = null;
     const t1 = readClock('mount:end');
-    const syncMs = round6(t1 - t0);
+    const syncMsRaw = t1 - t0;
+    const syncMs = round6(syncMsRaw);
+    if (!Number.isFinite(syncMs)) {
+      fail(
+        WX_MOUNT_TIMING_ERROR_CODES.INVALID_CLOCK_VALUE,
+        `clock delta across mount must be a finite non-negative number after rounding, got ${describeValue(syncMsRaw)}`,
+        { field: 'clock' },
+      );
+    }
 
     let trace = null;
     let traceStatus = WASM_COMPILE_TRACE_STATUS.NOT_AVAILABLE;
