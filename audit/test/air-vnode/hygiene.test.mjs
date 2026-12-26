@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import {
+  VOID_TAGS, RAWTEXT_TAGS, RCDATA_TAGS, VOID_ELEMENTS, RAWTEXT_ELEMENTS,
+} from '../../src/air-vnode/index.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = join(here, '..', '..', 'src', 'air-vnode');
@@ -38,6 +41,11 @@ test('runtime sources have no node: imports, no DOM globals, no dynamic codegen'
     /elementFromPoint/,
     /MutationObserver/,
     /customElements/,
+    /(?<![\w$.])requestAnimationFrame\s*\(/,
+    /(?<![\w$.])performance\s*[.[]/,
+    /(?<![\w$.])navigator\s*[.[]/,
+    /(?<![\w$.])AbortController\b/,
+    /(?<![\w$.])AbortSignal\b/,
   ];
   for (const { name, text } of files) {
     // import 语句里指向 air-contracts 的相对路径是允许的；node: 导入一律禁止。
@@ -70,6 +78,8 @@ test('index exports the documented surface', async () => {
     'VEvent', 'Event',
     'parseHtmlFragment', 'buildDocumentFromHtml', 'decodeEntities',
     'serializeNode', 'DIRTY', 'mergeDirtyMask', 'NODE_FLAGS',
+    'VOID_TAGS', 'RAWTEXT_TAGS', 'RCDATA_TAGS', 'VOID_ELEMENTS', 'RAWTEXT_ELEMENTS',
+    'SelectorSyntaxError',
   ]) {
     assert.ok(key in m, `missing export ${key}`);
   }
@@ -79,6 +89,22 @@ test('index exports the documented surface', async () => {
   assert.equal(d.head.tagName, 'HEAD');
   assert.equal(d.body.tagName, 'BODY');
   assert.equal(d.nodeType, 9);
+});
+
+test('index.mjs static named imports resolve without star-export conflicts', () => {
+  assert.ok(VOID_TAGS instanceof Set);
+  assert.ok(VOID_TAGS.has('br'));
+  assert.ok(VOID_TAGS.has('img'));
+  assert.equal(VOID_TAGS.has('div'), false);
+  assert.equal(VOID_ELEMENTS, VOID_TAGS);
+  assert.ok(RAWTEXT_TAGS.has('script'));
+  assert.ok(RAWTEXT_TAGS.has('style'));
+  assert.ok(RAWTEXT_TAGS.has('textarea'));
+  assert.ok(RAWTEXT_TAGS.has('title'));
+  assert.equal(RAWTEXT_ELEMENTS, RAWTEXT_TAGS);
+  assert.ok(RCDATA_TAGS.has('textarea'));
+  assert.ok(RCDATA_TAGS.has('title'));
+  assert.equal(RCDATA_TAGS.has('script'), false);
 });
 
 test('DIRTY masks come from air-contracts (no redefinition drift)', () => {

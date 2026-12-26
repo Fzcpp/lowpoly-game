@@ -1,24 +1,26 @@
 /**
  * 轻量 HTML 解析器（纯 JS，无 DOM 依赖）。
  * 支持：doctype 跳过、注释、引号/无引号属性、自闭合、void 标签、
- * script/style/textarea/title rawtext、实体解码、基础容错
+ * rawtext（script/style，内容不转义不解码）、RCDATA（textarea/title，解码实体但不解析标签）、
+ * SVG 属性大小写白名单（viewBox/preserveAspectRatio 等）、实体解码、基础容错
  * （未闭合标签在 EOF 自动收口、孤立结束标签忽略、错层结束标签回退到最近匹配）。
  * 不做 HTML5 的隐式关闭规则（如 <p> 嵌套自动闭合），属已知简化边界。
+ *
+ * 注意：为避免 nodes.mjs <-> html-parser.mjs 循环依赖下的 TDZ，
+ * 本文件维护标签集合的本地副本，不从本文件导出 VOID_TAGS/RAWTEXT_TAGS
+ * （唯一导出来源是 nodes.mjs / index.mjs）。
  */
 import { VElement, VText, VComment, VFragment } from './nodes.mjs';
 import { decodeEntities } from './serialize.mjs';
+import { canonicalAttrName } from './helpers.mjs';
 
-// 本地常量副本：nodes.mjs 的 VOID_TAGS/RAWTEXT_TAGS 在循环依赖下可能尚未初始化。
-const VOID_TAGS = new Set([
+const PARSER_VOID_TAGS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
   'param', 'source', 'track', 'wbr',
 ]);
-const RAWTEXT_TAGS = new Set(['script', 'style', 'textarea', 'title']);
+const PARSER_RAWTEXT_TAGS = new Set(['script', 'style']);
+const PARSER_RCDATA_TAGS = new Set(['textarea', 'title']);
 export { decodeEntities };
-export { VOID_TAGS };
-export { RAWTEXT_TAGS };
-export const VOID_ELEMENTS = VOID_TAGS;
-export const RAWTEXT_ELEMENTS = RAWTEXT_TAGS;
 
 function makeElement(ownerDocument, tagLower) {
   if (ownerDocument && typeof ownerDocument.createElement === 'function') {
@@ -43,16 +45,19 @@ function makeComment(ownerDocument, data) {
   return c;
 }
 function append(parent, node) {
-  // 解析期直接挂载（绕过 appendChild 的文档登记副作用需保留，故走 appendChild）。
+  // 解析期走 appendChild 以保留文档登记副作用。
   parent.appendChild(node);
 }
 
-function parseStartTag(s, start) {
+const TAG_NAME_CHAR_RE = /[A-Za-z0-9\-_]/;
+
+function parseStartTag(s, start, parentSvg) {
   // s[start] === '<' 且 s[start+1] 为字母
   let i = start + 1;
   const nameStart = i;
-  while (i < s.length && /[A-Za-z0-9\-_]/.test(s[i])) i++;
+  while (i < s.length && TAG_NAME_CHAR_RE.test(s[i])) i++;
   const tag = s.slice(nameStart, i).toLowerCase();
+  const inSvg = Boolean(parentSvg || tag === 'svg');
   const attrs = [];
   let selfClosing = false;
   while (i < s.length) {
@@ -63,7 +68,8 @@ function parseStartTag(s, start) {
     if (s[i] === '/') { i++; continue; }
     const aStart = i;
     while (i < s.length && !/\s/.test(s[i]) && s[i] !== '=' && s[i] !== '>' && s[i] !== '/') i++;
-    const attrName = s.slice(aStart, i).toLowerCase();
+    const rawAttrName = s.slice(aStart, i);
+    const attrName = rawAttrName ? canonicalAttrName(rawAttrName, inSvg) : '';
     while (i < s.length && /\s/.test(s[i])) i++;
     let value = '';
     if (s[i] === '=') {
@@ -89,16 +95,26 @@ function parseStartTag(s, start) {
     }
     if (attrName) attrs.push([attrName, decodeEntities(value)]);
   }
-  return { tag, attrs, selfClosing, end: i };
+  return { tag, attrs, selfClosing, end: i, inSvg };
 }
 
-function findRawtextClose(s, from, tagLower) {
+/**
+ * 查找 rawtext/RCDATA 元素的真实结束标签：`</tag` 后必须紧跟空白、`>`、`/` 或 EOF，
+ * 避免 `</scriptx>`、字符串里的 `</script` 前缀等误截断。
+ */
+function findRawtextClose(s, lower, from, tagLower) {
   const needle = `</${tagLower}`;
-  const lower = s.toLowerCase();
-  const idx = lower.indexOf(needle, from);
-  if (idx < 0) return { contentEnd: s.length, after: s.length };
-  const gt = s.indexOf('>', idx);
-  return { contentEnd: idx, after: gt < 0 ? s.length : gt + 1 };
+  let idx = from;
+  while (true) {
+    const hit = lower.indexOf(needle, idx);
+    if (hit < 0) return { contentEnd: s.length, after: s.length };
+    const next = lower[hit + needle.length];
+    if (next === undefined || next === '>' || next === '/' || /\s/.test(next)) {
+      const gt = s.indexOf('>', hit + needle.length);
+      return { contentEnd: hit, after: gt < 0 ? s.length : gt + 1 };
+    }
+    idx = hit + needle.length;
+  }
 }
 
 /**
@@ -109,11 +125,16 @@ function findRawtextClose(s, from, tagLower) {
  */
 export function parseHtmlFragment(html, options = {}) {
   const s = String(html == null ? '' : html);
+  const lower = s.toLowerCase();
   const ownerDocument = options && options.ownerDocument ? options.ownerDocument : null;
   const fragment = new VFragment();
   if (ownerDocument) fragment.ownerDocument = ownerDocument;
   const stack = [fragment];
   const top = () => stack[stack.length - 1];
+  const currentSvg = () => {
+    const t = top();
+    return t && t.nodeType === 1 ? t._svgNamespace === true : false;
+  };
   let i = 0;
   const n = s.length;
   while (i < n) {
@@ -133,7 +154,7 @@ export function parseHtmlFragment(html, options = {}) {
       let j = i + 2;
       while (j < n && /\s/.test(s[j])) j++;
       const nameStart = j;
-      while (j < n && /[A-Za-z0-9\-_]/.test(s[j])) j++;
+      while (j < n && TAG_NAME_CHAR_RE.test(s[j])) j++;
       const name = s.slice(nameStart, j).toLowerCase();
       const gt = s.indexOf('>', j);
       i = gt < 0 ? n : gt + 1;
@@ -145,21 +166,23 @@ export function parseHtmlFragment(html, options = {}) {
       continue;
     }
     if (s[i] === '<' && /[A-Za-z]/.test(s[i + 1] || '')) {
-      const parsed = parseStartTag(s, i);
+      const parsed = parseStartTag(s, i, currentSvg());
       const el = makeElement(ownerDocument, parsed.tag);
+      // foreignObject 自身属性仍属 SVG 上下文，但其子节点回到 HTML 上下文。
+      el._svgNamespace = parsed.tag === 'foreignobject' ? false : parsed.inSvg;
       for (const [name, value] of parsed.attrs) {
-        // setAttribute 已做实体外写入；值此处已解码，保持一致。
         el.setAttribute(name, value);
       }
       append(top(), el);
       i = parsed.end;
-      if (parsed.selfClosing || VOID_TAGS.has(parsed.tag)) {
+      if (parsed.selfClosing || PARSER_VOID_TAGS.has(parsed.tag)) {
         continue;
       }
-      if (RAWTEXT_TAGS.has(parsed.tag)) {
-        const close = findRawtextClose(s, i, parsed.tag);
+      if (PARSER_RAWTEXT_TAGS.has(parsed.tag) || PARSER_RCDATA_TAGS.has(parsed.tag)) {
+        const isRcdata = PARSER_RCDATA_TAGS.has(parsed.tag);
+        const close = findRawtextClose(s, lower, i, parsed.tag);
         const raw = s.slice(i, close.contentEnd);
-        if (raw) append(el, makeText(ownerDocument, raw));
+        if (raw) append(el, makeText(ownerDocument, isRcdata ? decodeEntities(raw) : raw));
         i = close.after;
         continue;
       }

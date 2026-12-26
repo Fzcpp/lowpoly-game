@@ -66,8 +66,9 @@ test(':not, :first-child, :last-child and :nth-child', () => {
   assert.equal(d.querySelector('li:last-child').textContent, 'three');
   assert.equal(d.querySelector('li:nth-child(2)').textContent, 'two');
   assert.equal(d.querySelectorAll('li:not(li)').length, 0);
-  assert.throws(() => d.querySelector('li:hover'), TypeError);
-  assert.throws(() => d.querySelector('li:nth-child(odd)'), TypeError);
+  assert.equal(d.querySelector('li:hover'), null);
+  assert.equal(d.querySelector('li:nth-child(odd)').textContent, 'one');
+  assert.equal(d.querySelectorAll('li:nth-child(odd)').length, 2);
 });
 
 test('matches() and closest() work on elements', () => {
@@ -104,7 +105,17 @@ test('invalid selectors throw TypeError', () => {
   assert.throws(() => d.querySelector('> div'), TypeError);
   assert.throws(() => d.querySelector('div >'), TypeError);
   assert.throws(() => d.querySelector('[data-n'), TypeError);
-  assert.throws(() => d.querySelector('div:unknown-pseudo'), TypeError);
+  assert.throws(() => d.querySelector('li:nth-child(foo)'), TypeError);
+  assert.throws(() => d.querySelector('div:not()'), TypeError);
+});
+
+test('unsupported-but-valid selectors return null/[] without throwing', () => {
+  const d = buildTree();
+  assert.equal(d.querySelector('div:unknown-pseudo'), null);
+  assert.equal(d.querySelector('li:is(.item)'), null);
+  assert.equal(d.querySelectorAll('li:has(span)').length, 0);
+  assert.equal(d.querySelector('li::before'), null);
+  assert.equal(d.querySelector('li.special').matches('li::after'), false);
 });
 
 test('event capture -> target -> bubble order with phases and currentTarget', () => {
@@ -312,9 +323,9 @@ test('onDirtyBatch subscribers receive merged batches until unsubscribed', () =>
   const d = createVirtualDocument();
   const el = d.createElement('div');
   d.body.appendChild(el);
+  d.flushDirtyBatch();
   const batches = [];
   const off = d.onDirtyBatch((b) => batches.push(b));
-  d.flushDirtyBatch();
   el.classList.add('a');
   el.classList.add('b');
   d.notifyDirtySubscribers();

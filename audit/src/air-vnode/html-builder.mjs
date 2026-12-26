@@ -57,6 +57,6 @@ export function buildDocumentFromHtml(fullHtml, defaultView = null) {
   }
   adoptInto(doc.documentElement, doc);
   doc._rebuildIdIndex();
-  doc._dirtyQueue.length = 0;
+  doc._clearDirty();
   return doc;
 }

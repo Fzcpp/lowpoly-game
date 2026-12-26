@@ -1,6 +1,7 @@
 /**
- * 节点无关小工具：风格属性名互转、class 词法、dataset 键名互转。
- * 这些函数是 nodes.mjs 的内部件，不从 index.mjs 导出。
+ * 节点无关小工具：风格属性名互转、class 词法、dataset 键名互转、
+ * SVG 属性大小写白名单。这些函数是 nodes.mjs/html-parser.mjs 的内部件，
+ * 不从 index.mjs 导出。
  */
 export function camelToKebab(name) {
   return String(name).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
@@ -45,4 +46,84 @@ export function toKebabStyleProp(name) {
   if (s.startsWith('--')) return s;
   if (s === 'cssFloat') return 'float';
   return camelToKebab(s);
+}
+
+/**
+ * SVG 属性大小写白名单（HTML 解析器会把属性名小写化，SVG 属性需还原 camelCase）。
+ * 键为全小写形式，值为规范大小写。
+ */
+export const SVG_ATTR_CASE_MAP = Object.freeze({
+  viewbox: 'viewBox',
+  preserveaspectratio: 'preserveAspectRatio',
+  gradientunits: 'gradientUnits',
+  gradienttransform: 'gradientTransform',
+  clippath: 'clipPath',
+  clippathunits: 'clipPathUnits',
+  basefrequency: 'baseFrequency',
+  stddeviation: 'stdDeviation',
+  stitchtiles: 'stitchTiles',
+  markerwidth: 'markerWidth',
+  markerheight: 'markerHeight',
+  markerunits: 'markerUnits',
+  refx: 'refX',
+  refy: 'refY',
+  patternunits: 'patternUnits',
+  patterncontentunits: 'patternContentUnits',
+  patterntransform: 'patternTransform',
+  textlength: 'textLength',
+  lengthadjust: 'lengthAdjust',
+  startoffset: 'startOffset',
+  spreadmethod: 'spreadMethod',
+  filterunits: 'filterUnits',
+  primitiveunits: 'primitiveUnits',
+  maskunits: 'maskUnits',
+  maskcontentunits: 'maskContentUnits',
+  xchannelselector: 'xChannelSelector',
+  ychannelselector: 'yChannelSelector',
+  viewtarget: 'viewTarget',
+  zoomandpan: 'zoomAndPan',
+  numoctaves: 'numOctaves',
+  diffuseconstant: 'diffuseConstant',
+  specularconstant: 'specularConstant',
+  specularexponent: 'specularExponent',
+  surfacescale: 'surfaceScale',
+  kernelmatrix: 'kernelMatrix',
+  kernelunitlength: 'kernelUnitLength',
+  targetx: 'targetX',
+  targety: 'targetY',
+  edgemode: 'edgeMode',
+  preservealpha: 'preserveAlpha',
+  tablevalues: 'tableValues',
+  pathlength: 'pathLength',
+  attributename: 'attributeName',
+  attributetype: 'attributeType',
+  repeatcount: 'repeatCount',
+  repeatdur: 'repeatDur',
+  calcmode: 'calcMode',
+  keytimes: 'keyTimes',
+  keysplines: 'keySplines',
+  keypoints: 'keyPoints',
+  systemlanguage: 'systemLanguage',
+  requiredfeatures: 'requiredFeatures',
+  requiredextensions: 'requiredExtensions',
+  pointsatx: 'pointsAtX',
+  pointsaty: 'pointsAtY',
+  pointsatz: 'pointsAtZ',
+  limitingconeangle: 'limitingConeAngle',
+  filterres: 'filterRes',
+});
+
+/**
+ * 属性名规范化：HTML 元素一律小写；SVG 上下文按白名单还原 camelCase。
+ * @param {string} name
+ * @param {boolean} isSvg
+ * @returns {string}
+ */
+export function canonicalAttrName(name, isSvg) {
+  const lower = String(name).toLowerCase();
+  if (isSvg) {
+    const mapped = SVG_ATTR_CASE_MAP[lower];
+    if (mapped) return mapped;
+  }
+  return lower;
 }

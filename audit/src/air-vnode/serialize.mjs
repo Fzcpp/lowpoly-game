@@ -1,7 +1,7 @@
 /**
  * 纯 JS HTML 序列化与实体辅助（无 DOM 依赖，可浏览器/wx 复用）。
- * 注意：本文件为实现细节，公开的 parse/serialize 入口在 html-parser.mjs，
- * 不从 index.mjs 再导出，以免污染契约面。
+ * rawtext（script/style）内容原样输出；RCDATA（textarea/title）按文本转义，
+ * 以便再次解析时实体解码回原文。公开的 parse/serialize 入口在 html-parser.mjs。
  */
 export function escapeText(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -19,7 +19,8 @@ const VOID_TAGS_FOR_SERIALIZE = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
   'param', 'source', 'track', 'wbr',
 ]);
-const RAWTEXT_TAGS_FOR_SERIALIZE = new Set(['script', 'style', 'textarea', 'title']);
+const RAWTEXT_TAGS_FOR_SERIALIZE = new Set(['script', 'style']);
+const RCDATA_TAGS_FOR_SERIALIZE = new Set(['textarea', 'title']);
 export function serializeNode(node) {
   if (!node) return '';
   if (node.nodeType === 3) return escapeText(node.data ?? '');
@@ -34,20 +35,12 @@ export function serializeNode(node) {
       const v = typeof node.getAttribute === 'function' ? node.getAttribute(name) : '';
       attrs += ` ${name}="${escapeAttr(v ?? '')}"`;
     }
-    // class/style 若以反射形式存在但不在 _attrs 中（极少数路径）兜底补齐。
-    if (typeof node.getAttribute === 'function') {
-      if (!names.includes('class')) {
-        const c = node.getAttribute('class');
-        if (c) attrs += ` class="${escapeAttr(c)}"`;
-      }
-      if (!names.includes('style') && node.style && node.style.cssText) {
-        attrs += ` style="${escapeAttr(node.style.cssText)}"`;
-      }
-    }
     if (VOID_TAGS_FOR_SERIALIZE.has(tag)) return `<${tag}${attrs}>`;
     const raw = RAWTEXT_TAGS_FOR_SERIALIZE.has(tag);
+    const rcdata = RCDATA_TAGS_FOR_SERIALIZE.has(tag);
     const inner = (node.childNodes || []).map((c) => {
       if (raw && c.nodeType === 3) return String(c.data ?? '');
+      if (rcdata && c.nodeType === 3) return escapeText(c.data ?? '');
       return serializeNode(c);
     }).join('');
     return `<${tag}${attrs}>${inner}</${tag}>`;

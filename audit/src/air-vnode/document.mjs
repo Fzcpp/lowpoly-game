@@ -1,27 +1,43 @@
 /**
  * VirtualDocument：纯 JS 文档根 + 脏队列 + id 索引 + 查询入口。
- * 浏览器/wx 能力（布局、defaultView）全部经注入字段 `_layoutProvider` /
- * `defaultView` 读取，本文件不访问任何宿主全局标识符。
+ * 浏览器/wx 能力（布局、defaultView、帧调度）全部经注入字段 `_layoutProvider` /
+ * `defaultView` / `_frameScheduler` / `_platform` 读取，本文件不访问任何宿主全局标识符。
  *
- * selector 支持范围（与 query.mjs 一致）：tag、#id、.class、[attr]、
- * [attr="v"]（单/双引号或无引号值）、`*`、后代/子/相邻/一般兄弟组合、
- * 逗号列表、`:not(simple)`、`:first-child`、`:last-child`、
- * `:nth-child(正整数)`。其余伪类抛 TypeError。
+ * 脏批次契约（对应 air-contracts/vnode-contract.mjs 的 onDirtyBatch）：
+ * - `_enqueueDirty` 用 Map<node, record> + 保序数组 O(1) 合并（首次出现顺序）；
+ * - `onDirtyBatch(cb)` 订阅合并脏批次，返回取消订阅函数；
+ * - `flushDirtyBatch()` 默认「取走批次并投递订阅者」（可传 `{notify:false}` 只同步拉取），
+ *   `deliverDirtyBatch()` / `notifyDirtySubscribers()` 是同一语义的契约投递入口；
+ * - 重入安全：订阅者回调执行期间再次产生的脏记录只入队，绝不在同一调用栈重入回调；
+ *   回调内再次调用投递入口直接返回 []，变更留给下一批次；
+ * - 帧调度：若注入了帧调度器（`setFrameScheduler` / `_platform.requestFrame` /
+ *   `defaultView.requestAnimationFrame` 兼容对象），有订阅者且产生脏记录时自动按帧投递，
+ *   回调内产生的变更在下一帧合并交付。
+ *
+ * selector 支持范围见 query.mjs（状态伪类、属性运算符、an+b；语法错误抛
+ * SelectorSyntaxError，合法但未实现的伪类不抛错并按不匹配处理）。
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
 import { VNode, VElement, VText, VComment, VFragment, adoptInto } from './nodes.mjs';
 import { VEvent, EVENT_PHASE } from './events.mjs';
-import { queryAll, queryOne, collectElements } from './query.mjs';
+import { queryAll, queryOne, collectElements, makeNodeList } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
 
 export class VirtualDocument extends VNode {
-  constructor(defaultView = null) {
+  constructor(defaultView = null, options = null) {
     super(9, '#document');
     this.nodeName = '#document';
     this._idIndex = new Map();
-    this._dirtyQueue = []; // [{node, mask}] 首次出现顺序
+    this._dirtyRecords = []; // [{node, mask}] 首次出现顺序
+    this._dirtyIndex = new Map(); // node -> record（O(1) 合并）
     this._dirtySubscribers = new Set();
+    this._delivering = false;
+    this._deliveryScheduled = false;
+    this._inScheduleCall = false;
+    this._frameScheduler = null;
+    this._platform = null;
+    this._eventErrorHandler = null;
     this._layoutProvider = null;
     this.defaultView = defaultView;
     this.activeElement = null;
@@ -29,7 +45,11 @@ export class VirtualDocument extends VNode {
     this.head = null;
     this.body = null;
     this.readyState = 'complete';
-    // 骨架：html > head + body（显式登记进 id 索引/脏队列基线之后再建，避免污染首批）。
+    if (options && typeof options === 'object') {
+      if (options.frameScheduler) this._frameScheduler = options.frameScheduler;
+      if (options.platform) this._platform = options.platform;
+    }
+    // 骨架：html > head + body（建完后清空脏队列，初始骨架不计入脏批次）。
     const html = this.createElement('html');
     const head = this.createElement('head');
     const body = this.createElement('body');
@@ -40,8 +60,7 @@ export class VirtualDocument extends VNode {
     this.head = head;
     this.body = body;
     this.activeElement = body;
-    // 初始骨架不计入脏批次。
-    this._dirtyQueue.length = 0;
+    this._clearDirty();
   }
   get nodeTypeName() { return 'DOCUMENT_NODE'; }
   // ---- 工厂 ----
@@ -156,8 +175,8 @@ export class VirtualDocument extends VNode {
       if (this.contains(hit)) return hit;
       this._idIndex.delete(key);
     }
-    // 兜底全树扫描（索引未覆盖的路径，如 documentElement 之外的子）。
-    for (const el of collectElements(this, false)) {
+    // 兜底全树扫描（索引未覆盖的路径）。
+    for (const el of collectElements(this, true)) {
       if (el._attrs.get('id') === key) { this._idIndex.set(key, el); return el; }
     }
     return null;
@@ -167,52 +186,141 @@ export class VirtualDocument extends VNode {
   querySelectorAll(selector) { return queryAll(this.documentElement || this, selector, true); }
   getElementsByTagName(tag) {
     const t = String(tag).toUpperCase();
-    return collectElements(this.documentElement || this, true)
-      .filter((e) => t === '*' || e.tagName === t);
+    return makeNodeList(collectElements(this.documentElement || this, true)
+      .filter((e) => t === '*' || e.tagName === t));
   }
   getElementsByClassName(cls) {
     const tokens = String(cls).trim().split(/\s+/).filter(Boolean);
-    if (!tokens.length) return [];
-    return collectElements(this.documentElement || this, true)
-      .filter((e) => tokens.every((t) => e.classList.contains(t)));
+    if (!tokens.length) return makeNodeList([]);
+    return makeNodeList(collectElements(this.documentElement || this, true)
+      .filter((e) => tokens.every((t) => e.classList.contains(t))));
   }
   getElementsByName(name) {
     const v = String(name);
-    return collectElements(this.documentElement || this, true)
-      .filter((e) => e.getAttribute('name') === v);
+    return makeNodeList(collectElements(this.documentElement || this, true)
+      .filter((e) => e.getAttribute('name') === v));
   }
   // ---- 脏队列 ----
-  _enqueueDirty(node, mask) {
+  /** 双签名：节点调用 `doc._enqueueDirty(node, mask)`；document 自身调用 `doc._enqueueDirty(mask)`。 */
+  _enqueueDirty(nodeOrMask, mask) {
+    if (mask === undefined && typeof nodeOrMask === 'number') {
+      this._recordDirty(this, nodeOrMask);
+      return;
+    }
+    this._recordDirty(nodeOrMask, mask);
+  }
+  _recordDirty(node, mask) {
+    if (!node) return;
     const m = mergeDirtyMask(0, mask | 0);
     if (!m) return;
-    const existing = this._dirtyQueue.find((r) => r.node === node);
-    if (existing) existing.mask = mergeDirtyMask(existing.mask, m);
-    else this._dirtyQueue.push({ node, mask: m });
+    const existing = this._dirtyIndex.get(node);
+    if (existing) {
+      existing.mask = mergeDirtyMask(existing.mask, m);
+    } else {
+      const rec = { node, mask: m };
+      this._dirtyIndex.set(node, rec);
+      this._dirtyRecords.push(rec);
+    }
+    this._maybeScheduleDelivery();
   }
-  markDirty(node, mask) { this._enqueueDirty(node, mask); }
-  flushDirtyBatch() {
-    const batch = this._dirtyQueue.map((r) => ({ node: r.node, mask: r.mask }));
-    this._dirtyQueue = [];
+  markDirty(node, mask) { this._recordDirty(node, mask); }
+  _clearDirty() {
+    this._dirtyRecords = [];
+    this._dirtyIndex.clear();
+  }
+  /** 兼容旧内部字段名（只读视图；不要在外部改 length）。 */
+  get _dirtyQueue() { return this._dirtyRecords; }
+  get dirtyPendingCount() { return this._dirtyRecords.length; }
+  hasPendingDirty() { return this._dirtyRecords.length > 0; }
+  _resolveFrameScheduler() {
+    const candidates = [this._frameScheduler, this._platform, this.defaultView];
+    for (const c of candidates) {
+      if (!c) continue;
+      if (typeof c === 'function') return c;
+      if (typeof c === 'object') {
+        if (typeof c.requestFrame === 'function') return (cb) => c.requestFrame(cb);
+        if (typeof c.requestAnimationFrame === 'function') return (cb) => c.requestAnimationFrame(cb);
+      }
+    }
+    return null;
+  }
+  _maybeScheduleDelivery() {
+    if (!this._dirtySubscribers.size || this._delivering || this._deliveryScheduled || this._inScheduleCall) return;
+    if (!this._dirtyRecords.length) return;
+    if (!this._resolveFrameScheduler()) return;
+    this._scheduleDelivery();
+  }
+  _scheduleDelivery() {
+    if (this._deliveryScheduled || this._delivering || this._inScheduleCall) return;
+    const requestFrame = this._resolveFrameScheduler();
+    if (!requestFrame) return;
+    this._deliveryScheduled = true;
+    this._inScheduleCall = true;
+    try {
+      requestFrame(() => {
+        this._deliveryScheduled = false;
+        if (this._delivering) return;
+        try { this.deliverDirtyBatch(); } catch { /* 订阅者异常不打断宿主帧循环 */ }
+      });
+    } catch (err) {
+      this._deliveryScheduled = false;
+      throw err;
+    } finally {
+      this._inScheduleCall = false;
+    }
+  }
+  /**
+   * 取走合并后的脏批次；默认同时投递给 onDirtyBatch 订阅者（受重入守卫保护）。
+   * 传 { notify: false } 只做同步拉取不触发订阅者。
+   */
+  flushDirtyBatch(options) {
+    const notify = !options || options.notify !== false;
+    if (this._delivering) return [];
+    const batch = this._dirtyRecords.map((r) => ({ node: r.node, mask: r.mask }));
+    this._dirtyRecords = [];
+    this._dirtyIndex.clear();
+    if (notify && batch.length && this._dirtySubscribers.size) {
+      this._delivering = true;
+      let firstError = null;
+      try {
+        for (const cb of [...this._dirtySubscribers]) {
+          if (!this._dirtySubscribers.has(cb)) continue;
+          try { cb(batch); } catch (err) { if (!firstError) firstError = err; }
+        }
+      } finally {
+        this._delivering = false;
+      }
+      if (this._dirtyRecords.length && this._dirtySubscribers.size && !this._inScheduleCall) {
+        try { this._scheduleDelivery(); } catch { /* 调度失败不阻塞本次投递结果 */ }
+      }
+      if (firstError) throw firstError;
+    }
     return batch;
   }
-  get dirtyPendingCount() { return this._dirtyQueue.length; }
-  hasPendingDirty() { return this._dirtyQueue.length > 0; }
+  deliverDirtyBatch() { return this.flushDirtyBatch(); }
+  notifyDirtySubscribers() { return this.flushDirtyBatch(); }
   onDirtyBatch(cb) {
     if (typeof cb !== 'function') throw new TypeError('onDirtyBatch requires a function');
     this._dirtySubscribers.add(cb);
+    this._maybeScheduleDelivery();
     return () => { this._dirtySubscribers.delete(cb); };
   }
-  notifyDirtySubscribers() {
-    if (!this._dirtySubscribers.size) return [];
-    const batch = this.flushDirtyBatch();
-    for (const cb of [...this._dirtySubscribers]) cb(batch);
-    return batch;
+  setFrameScheduler(scheduler) {
+    this._frameScheduler = scheduler || null;
+    this._maybeScheduleDelivery();
+  }
+  setPlatform(platform) {
+    this._platform = platform || null;
+    this._maybeScheduleDelivery();
+  }
+  setEventListenerErrorHandler(fn) {
+    this._eventErrorHandler = typeof fn === 'function' ? fn : null;
   }
   setPseudoState(nodeOrId, name, active) {
     const node = typeof nodeOrId === 'string' ? this.getElementById(nodeOrId) : nodeOrId;
     if (!node) return false;
     if (typeof node.setPseudoState === 'function') node.setPseudoState(name, active);
-    else this._enqueueDirty(node, DIRTY.PSEUDO_CLASS);
+    else this._recordDirty(node, DIRTY.PSEUDO_CLASS);
     return true;
   }
   // ---- 文本聚合 ----
@@ -226,6 +334,8 @@ export class VirtualDocument extends VNode {
   }
   set textContent(v) {
     const s = v == null ? '' : String(v);
+    if (this.childNodes.length === 1 && this.childNodes[0].nodeType === 3 && (this.childNodes[0].data ?? '') === s) return;
+    if (this.childNodes.length === 0 && s === '') return;
     const old = [...this.childNodes];
     for (const c of old) this._detachChild(c);
     if (s) this.appendChild(this.createTextNode(s));
@@ -238,11 +348,11 @@ export class VirtualDocument extends VNode {
   serialize() { return this.toHTML(); }
 }
 
-export function createVirtualDocument(defaultView = null) {
-  return new VirtualDocument(defaultView);
+export function createVirtualDocument(defaultView = null, options = null) {
+  return new VirtualDocument(defaultView, options);
 }
 /** 工厂别名：与任务书中的 VirtualDocument 命名并存，两者等价。 */
-export function createDocument(defaultView = null) {
-  return new VirtualDocument(defaultView);
+export function createDocument(defaultView = null, options = null) {
+  return new VirtualDocument(defaultView, options);
 }
 export { VEvent, EVENT_PHASE, adoptInto };

@@ -1,6 +1,7 @@
 /**
- * 行内样式对象：支持常见驼峰 props、`cssText`、`setProperty`/`getPropertyValue`/
- * `removeProperty`、`item()` 与具名索引。每次变更都通过 onChange 回调写入节点脏位。
+ * 行内样式对象：支持常见驼峰 props（也接受短横线键）、`cssText`、`setProperty`/
+ * `getPropertyValue`/`removeProperty`、`item()` 与具名索引。每次实际变更都通过
+ * onChange 回调写入节点（节点侧同步回属性表与脏位）。同值写入不触发 onChange。
  * 纯 JS，无 DOM 依赖。
  */
 import { toCamelStyleProp, toKebabStyleProp } from './helpers.mjs';
@@ -34,39 +35,41 @@ export class VStyleDeclaration {
     this._onChange = typeof onChange === 'function' ? onChange : null;
     return new Proxy(this, {
       get(target, prop) {
-        if (typeof prop === 'string') {
-          if (prop === 'cssText') return serializeEntries(target._entries);
-          if (prop === 'length') return target._entries.length;
-          if (/^\d+$/.test(prop)) {
-            const e = target._entries[Number(prop)];
-            return e ? toKebabStyleProp(e[0]) : '';
-          }
-          const hit = target._entries.find((e) => e[0] === prop);
-          if (hit) return hit[1];
-          if (prop in target) {
-            const v = Reflect.get(target, prop, target);
-            return typeof v === 'function' ? v.bind(target) : v;
-          }
-          return '';
+        if (typeof prop !== 'string') return Reflect.get(target, prop, target);
+        if (prop === 'cssText') return serializeEntries(target._entries);
+        if (prop === 'length') return target._entries.length;
+        if (/^\d+$/.test(prop)) {
+          const e = target._entries[Number(prop)];
+          return e ? toKebabStyleProp(e[0]) : '';
         }
-        return Reflect.get(target, prop, target);
+        // 驼峰与短横线键（如 style["font-size"]）统一映射到内部 camelCase 存储键。
+        const camel = toCamelStyleProp(prop);
+        const hit = target._entries.find((e) => e[0] === camel);
+        if (hit) return hit[1];
+        if (prop in target) {
+          const v = Reflect.get(target, prop, target);
+          return typeof v === 'function' ? v.bind(target) : v;
+        }
+        return '';
       },
       set(target, prop, value) {
         if (prop === 'cssText') {
-          target._entries = parseCssText(value);
-          if (target._onChange) target._onChange();
+          target._applyCssText(value);
           return true;
         }
-        if (typeof prop === 'string' && !prop.startsWith('_') && prop !== '_entries' && prop !== '_onChange') {
-          target._setProp(prop, String(value == null ? '' : value), '');
+        if (typeof prop === 'string' && !prop.startsWith('_')) {
+          const camel = toCamelStyleProp(prop);
+          if (camel === 'length') return true;
+          target._setProp(camel, String(value == null ? '' : value), '');
           return true;
         }
         return Reflect.set(target, prop, value, target);
       },
       deleteProperty(target, prop) {
         if (typeof prop === 'string') {
+          const camel = toCamelStyleProp(prop);
           const before = target._entries.length;
-          target._entries = target._entries.filter((e) => e[0] !== prop);
+          target._entries = target._entries.filter((e) => e[0] !== camel);
           if (target._entries.length !== before && target._onChange) target._onChange();
           return true;
         }
@@ -78,7 +81,8 @@ export class VStyleDeclaration {
       },
       getOwnPropertyDescriptor(target, prop) {
         if (typeof prop === 'string') {
-          const hit = target._entries.find((e) => e[0] === prop);
+          const camel = toCamelStyleProp(prop);
+          const hit = target._entries.find((e) => e[0] === camel);
           if (hit) return { value: hit[1], writable: true, enumerable: true, configurable: true };
           if (prop === 'cssText') return { value: serializeEntries(target._entries), writable: true, enumerable: true, configurable: true };
         }
@@ -86,14 +90,24 @@ export class VStyleDeclaration {
       },
     });
   }
+  _applyCssText(value) {
+    const next = parseCssText(value);
+    if (serializeEntries(next) === serializeEntries(this._entries)) return;
+    this._entries = next;
+    if (this._onChange) this._onChange();
+  }
   _setProp(camelName, value, priority) {
     const idx = this._entries.findIndex((e) => e[0] === camelName);
+    const prio = normalizePriority(priority);
     if (value === '') {
-      if (idx >= 0) this._entries.splice(idx, 1);
+      if (idx < 0) return;
+      this._entries.splice(idx, 1);
     } else if (idx >= 0) {
-      this._entries[idx] = [camelName, value, priority];
+      const cur = this._entries[idx];
+      if (cur[1] === value && (cur[2] || '') === prio) return;
+      this._entries[idx] = [camelName, value, prio];
     } else {
-      this._entries.push([camelName, value, priority]);
+      this._entries.push([camelName, value, prio]);
     }
     if (this._onChange) this._onChange();
   }
@@ -104,7 +118,7 @@ export class VStyleDeclaration {
     this._entries = entries.map((e) => [e[0], e[1], e[2] || '']);
   }
   get cssText() { return serializeEntries(this._entries); }
-  set cssText(v) { this._entries = parseCssText(v); if (this._onChange) this._onChange(); }
+  set cssText(v) { this._applyCssText(v); }
   setProperty(name, value, priority) {
     const camel = toCamelStyleProp(String(name).trim());
     this._setProp(camel, value == null ? '' : String(value), normalizePriority(priority));

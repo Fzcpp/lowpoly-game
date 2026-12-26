@@ -200,7 +200,9 @@ test('className <-> classList bidirectional sync', () => {
   assert.equal(el.classList.item(0), 'c');
   el.className = '';
   assert.equal(el.classList.length, 0);
-  assert.equal(el.hasAttribute('class'), false);
+  // 浏览器语义：className 赋空串后 class="" 属性仍存在。
+  assert.equal(el.hasAttribute('class'), true);
+  assert.equal(el.getAttribute('class'), '');
 });
 
 test('classList validates tokens (empty/whitespace throw TypeError)', () => {

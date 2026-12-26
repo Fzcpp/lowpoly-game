@@ -6,22 +6,31 @@
  *   本文件只产出掩码并委托，不重复实现队列逻辑；
  * - id 索引由 document 维护，节点侧只在 setAttribute('id') / id setter 时
  *   通知 document 更新索引（见 _notifyIdChange）；
- * - className/classList、dataset、style 都通过统一的 _setAttrRaw/_enqueueDirty 写回，
- *   保证三者与 attributes 表永远一致。
+ * - className/classList、dataset、style 全部以 `_attrs` 为单一事实源：
+ *   style 声明变更会回写 `_attrs['style']`（不反向重解析、不循环），
+ *   `attributes` 暴露 Map<string,string>（与 vnode-contract 一致）；
+ * - 跨文档移动节点时整棵子树 adopt 到新 ownerDocument 并从旧文档注销 id 索引；
+ * - 几何经 document._layoutProvider（函数或 {getRect}/{query} 对象）读取，
+ *   支持 left/top/right/bottom 推导 width/height。
  */
 import { DIRTY } from '../air-contracts/index.mjs';
-import { validateClassToken, parseClassList, datasetKeyToAttrKey, attrKeyToDatasetKey } from './helpers.mjs';
-import { createStyleDeclaration } from './style.mjs';
+import {
+  validateClassToken, parseClassList, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName,
+} from './helpers.mjs';
+import { createStyleDeclaration, parseStyleTextToEntries } from './style.mjs';
 import { addListener, removeListener, dispatchTo, VEvent } from './events.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
-import { queryAll, queryOne, matchesElement, collectElements } from './query.mjs';
+import { queryAll, queryOne, matchesElement, collectElements, makeNodeList } from './query.mjs';
 
 export const VOID_TAGS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
   'param', 'source', 'track', 'wbr',
 ]);
 export const RAWTEXT_TAGS = new Set(['script', 'style', 'textarea', 'title']);
+export const RCDATA_TAGS = new Set(['textarea', 'title']);
+export const VOID_ELEMENTS = VOID_TAGS;
+export const RAWTEXT_ELEMENTS = RAWTEXT_TAGS;
 
 let nextNodeId = 1;
 export function _allocNodeId() { return nextNodeId++; }
@@ -51,6 +60,62 @@ function assertNodeArg(node, label) {
     throw new TypeError(`${label} must be a VNode`);
   }
 }
+function makeTextFor(contextNode, str) {
+  const doc = contextNode ? contextNode.ownerDocument : null;
+  if (doc && typeof doc.createTextNode === 'function') return doc.createTextNode(str);
+  const t = new VText(str);
+  if (doc) t.ownerDocument = doc;
+  return t;
+}
+function normalizeNodeItems(contextNode, items) {
+  const out = [];
+  for (const item of items) {
+    if (item === null || item === undefined) continue;
+    if (typeof item === 'string') out.push(makeTextFor(contextNode, item));
+    else if (typeof item === 'object' && typeof item.nodeType === 'number') out.push(item);
+    else out.push(makeTextFor(contextNode, String(item)));
+  }
+  return out;
+}
+/** 跨文档插入：先让旧文档注销该子树（含 id 索引），再整棵 adopt 到新文档。 */
+function adoptForInsert(node, doc) {
+  if (!doc || node.ownerDocument === doc) return;
+  const oldDoc = node.ownerDocument;
+  if (oldDoc && typeof oldDoc._unregisterSubtree === 'function') oldDoc._unregisterSubtree(node);
+  adoptInto(node, doc);
+}
+
+function toFinite(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+function zeroRect() {
+  return { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0 };
+}
+function normalizeLayoutRect(r) {
+  if (!r || typeof r !== 'object') return zeroRect();
+  const rawLeft = toFinite(r.left);
+  const rawTop = toFinite(r.top);
+  const rawRight = toFinite(r.right);
+  const rawBottom = toFinite(r.bottom);
+  const rawX = toFinite(r.x);
+  const rawY = toFinite(r.y);
+  const rawW = toFinite(r.width);
+  const rawH = toFinite(r.height);
+  const width = rawW !== null ? rawW : (rawLeft !== null && rawRight !== null ? rawRight - rawLeft : 0);
+  const height = rawH !== null ? rawH : (rawTop !== null && rawBottom !== null ? rawBottom - rawTop : 0);
+  const left = rawLeft !== null ? rawLeft : (rawX !== null ? rawX : (rawRight !== null ? rawRight - width : 0));
+  const top = rawTop !== null ? rawTop : (rawY !== null ? rawY : (rawBottom !== null ? rawBottom - height : 0));
+  const x = rawX !== null ? rawX : left;
+  const y = rawY !== null ? rawY : top;
+  return {
+    x, y, width, height,
+    left, top,
+    right: rawRight !== null ? rawRight : left + width,
+    bottom: rawBottom !== null ? rawBottom : top + height,
+  };
+}
 
 export class VNode {
   constructor(nodeType, nodeName) {
@@ -67,6 +132,11 @@ export class VNode {
     const p = this.parentNode;
     return p && p.nodeType === 1 ? p : null;
   }
+  get isConnected() {
+    let cur = this;
+    while (cur.parentNode) cur = cur.parentNode;
+    return cur.nodeType === 9;
+  }
   get firstChild() { return this.childNodes.length ? this.childNodes[0] : null; }
   get lastChild() { return this.childNodes.length ? this.childNodes[this.childNodes.length - 1] : null; }
   get nextSibling() {
@@ -80,6 +150,22 @@ export class VNode {
     const sibs = this.parentNode.childNodes;
     const i = sibs.indexOf(this);
     return i > 0 ? sibs[i - 1] : null;
+  }
+  get nextElementSibling() {
+    if (!this.parentNode) return null;
+    const sibs = this.parentNode.childNodes;
+    const i = sibs.indexOf(this);
+    if (i < 0) return null;
+    for (let k = i + 1; k < sibs.length; k++) if (sibs[k].nodeType === 1) return sibs[k];
+    return null;
+  }
+  get previousElementSibling() {
+    if (!this.parentNode) return null;
+    const sibs = this.parentNode.childNodes;
+    const i = sibs.indexOf(this);
+    if (i < 0) return null;
+    for (let k = i - 1; k >= 0; k--) if (sibs[k].nodeType === 1) return sibs[k];
+    return null;
   }
   get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
   get childElementCount() { return this.childNodes.reduce((n, c) => n + (c.nodeType === 1 ? 1 : 0), 0); }
@@ -103,16 +189,19 @@ export class VNode {
   set textContent(value) {
     const v = value == null ? '' : String(value);
     if (this.nodeType === 3 || this.nodeType === 8) {
+      if ((this.data ?? '') === v) return;
       this.data = v;
-      this._enqueueDirty(DIRTY.TEXT | DIRTY.SUBTREE);
+      this._enqueueDirty(DIRTY.SUBTREE);
       return;
     }
+    // 同值早退：单文本子节点且内容相同 / 空节点写空串时不重建子树、不产脏位。
+    if (this.childNodes.length === 1 && this.childNodes[0].nodeType === 3 && (this.childNodes[0].data ?? '') === v) return;
+    if (this.childNodes.length === 0 && v === '') return;
     // 元素/文档/片段：替换全部子节点为单个文本节点（空串则清空）。
     const old = [...this.childNodes];
     for (const c of old) this._detachChild(c);
     if (v !== '') {
-      const doc = this.ownerDocument;
-      const text = doc ? doc.createTextNode(v) : new VText(v);
+      const text = makeTextFor(this, v);
       linkChild(this, text);
       this._afterChildInsert(text);
     }
@@ -137,6 +226,17 @@ export class VNode {
     let copy;
     if (this.nodeType === 1) {
       copy = new VElement(this._tagLower);
+      copy._attrs = new Map(this._attrs);
+      copy._cls = [...(this._cls || [])];
+      copy._styleDecl._replaceEntries(this._styleDecl._entriesArray());
+      copy._pseudo = new Set(this._pseudo);
+      copy._svgNamespace = this._svgNamespace;
+      copy._value = this._value;
+      copy._checked = this._checked;
+      copy._hidden = this._hidden;
+      copy._disabled = this._disabled;
+      copy._scrollTop = this._scrollTop;
+      copy._scrollLeft = this._scrollLeft;
     } else if (this.nodeType === 3) {
       copy = new VText(this.data ?? '');
     } else if (this.nodeType === 8) {
@@ -146,16 +246,6 @@ export class VNode {
     } else {
       copy = new cls();
     }
-    if (this.nodeType === 1) {
-      copy._attrs = new Map(this._attrs);
-      copy._cls = [...(this._cls || [])];
-      copy._styleDecl._replaceEntries(this._styleDecl._entriesArray());
-      copy._pseudo = new Set(this._pseudo);
-      copy._value = this._value;
-      copy._checked = this._checked;
-      copy._hidden = this._hidden;
-      copy._disabled = this._disabled;
-    }
     if (_deep && this.childNodes.length) {
       for (const c of this.childNodes) {
         const cc = c.cloneNode(true);
@@ -163,7 +253,6 @@ export class VNode {
       }
     }
     if (this.ownerDocument) copy.ownerDocument = this.ownerDocument;
-    else if (this.childNodes.length) copy.ownerDocument = this.ownerDocument;
     return copy;
   }
   // ---- 内部脏通知 ----
@@ -196,8 +285,9 @@ export class VNode {
       return node;
     }
     if (isAncestor(node, this)) throw new TypeError('cannot insert an ancestor into its own descendant');
+    const targetDoc = this.nodeType === 9 ? this : this.ownerDocument;
     if (node.parentNode) node.parentNode._detachChild(node);
-    if (!node.ownerDocument && this.ownerDocument) adoptInto(node, this.ownerDocument);
+    adoptForInsert(node, targetDoc);
     linkChild(this, node);
     this._afterChildInsert(node);
     return node;
@@ -213,9 +303,10 @@ export class VNode {
       return node;
     }
     if (isAncestor(node, this)) throw new TypeError('cannot insert an ancestor into its own descendant');
+    const targetDoc = this.nodeType === 9 ? this : this.ownerDocument;
     const wasChild = node.parentNode === this;
     if (node.parentNode) node.parentNode._detachChild(node);
-    if (!node.ownerDocument && this.ownerDocument) adoptInto(node, this.ownerDocument);
+    adoptForInsert(node, targetDoc);
     let idx = this.childNodes.indexOf(ref);
     if (wasChild) idx = this.childNodes.indexOf(ref);
     linkChild(this, node, idx);
@@ -237,34 +328,41 @@ export class VNode {
     return oldChild;
   }
   append(...items) {
-    for (const item of items) {
-      if (typeof item === 'string') this.appendChild(this._docOrSelf().createTextNode(item));
-      else if (item) this.appendChild(item);
-    }
+    for (const node of normalizeNodeItems(this, items)) this.appendChild(node);
   }
   prepend(...items) {
     const ref = this.firstChild;
-    for (const item of items) {
-      if (typeof item === 'string') this.insertBefore(this._docOrSelf().createTextNode(item), ref);
-      else if (item) this.insertBefore(item, ref);
-    }
+    for (const node of normalizeNodeItems(this, items)) this.insertBefore(node, ref);
   }
   replaceChildren(...items) {
     const old = [...this.childNodes];
     for (const c of old) this._detachChild(c);
-    for (const item of items) {
-      if (typeof item === 'string') this.appendChild(this._docOrSelf().createTextNode(item));
-      else if (item) this.appendChild(item);
+    for (const node of normalizeNodeItems(this, items)) this.appendChild(node);
+  }
+  before(...items) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    for (const node of normalizeNodeItems(this, items)) parent.insertBefore(node, this);
+  }
+  after(...items) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    const ref = this.nextSibling;
+    for (const node of normalizeNodeItems(this, items)) parent.insertBefore(node, ref);
+  }
+  replaceWith(...items) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    const ref = this.nextSibling;
+    const nodes = normalizeNodeItems(this, items);
+    parent._detachChild(this);
+    for (const node of nodes) {
+      if (node === this) continue;
+      parent.insertBefore(node, ref);
     }
   }
   remove() {
     if (this.parentNode) this.parentNode._detachChild(this);
-  }
-  _docOrSelf() {
-    if (this.ownerDocument) return this.ownerDocument;
-    // 无文档的裸节点：用自身当工厂（元素可造文本，文本节点回退到全局构造）。
-    if (this.nodeType === 1) return this;
-    return new VText('');
   }
   normalize() {
     // 合并相邻文本节点（简化版）。
@@ -294,13 +392,20 @@ export function adoptInto(node, doc) {
 export class VText extends VNode {
   constructor(data = '') {
     super(3, '#text');
-    this.data = String(data ?? '');
+    this._data = String(data ?? '');
   }
-  get nodeValue() { return this.data; }
-  set nodeValue(v) { this.data = v == null ? '' : String(v); this._enqueueDirty(DIRTY.TEXT); }
-  get length() { return this.data.length; }
+  get data() { return this._data; }
+  set data(value) {
+    const s = value == null ? '' : String(value);
+    if (s === this._data) return;
+    this._data = s;
+    this._enqueueDirty(DIRTY.TEXT);
+  }
+  get nodeValue() { return this._data; }
+  set nodeValue(v) { this.data = v; }
+  get length() { return this._data.length; }
   cloneNode() {
-    const c = new VText(this.data);
+    const c = new VText(this._data);
     c.ownerDocument = this.ownerDocument;
     return c;
   }
@@ -308,12 +413,19 @@ export class VText extends VNode {
 export class VComment extends VNode {
   constructor(data = '') {
     super(8, '#comment');
-    this.data = String(data ?? '');
+    this._data = String(data ?? '');
   }
-  get nodeValue() { return this.data; }
-  set nodeValue(v) { this.data = v == null ? '' : String(v); this._enqueueDirty(DIRTY.TEXT); }
+  get data() { return this._data; }
+  set data(value) {
+    const s = value == null ? '' : String(value);
+    if (s === this._data) return;
+    this._data = s;
+    this._enqueueDirty(DIRTY.TEXT);
+  }
+  get nodeValue() { return this._data; }
+  set nodeValue(v) { this.data = v; }
   cloneNode() {
-    const c = new VComment(this.data);
+    const c = new VComment(this._data);
     c.ownerDocument = this.ownerDocument;
     return c;
   }
@@ -371,18 +483,22 @@ export class VElement extends VNode {
   constructor(tag) {
     const raw = String(tag == null || tag === '' ? 'div' : tag);
     const lower = raw.toLowerCase();
-    super(1, raw.toUpperCase().startsWith('#') ? raw.toUpperCase() : raw.toUpperCase());
+    super(1, raw.toUpperCase());
     this._tagLower = lower;
     this.tagName = raw.toUpperCase();
     this.nodeName = this.tagName;
     this._attrs = new Map();
     this._cls = [];
     this._pseudo = new Set();
+    this._svgNamespace = lower === 'svg';
     this._value = undefined;
     this._checked = false;
     this._hidden = false;
     this._disabled = false;
-    this._styleDecl = createStyleDeclaration(() => this._enqueueDirty(DIRTY.STYLE));
+    this._scrollTop = 0;
+    this._scrollLeft = 0;
+    this._styleAttrSyncing = false;
+    this._styleDecl = createStyleDeclaration(() => this._onStyleDeclarationChange());
     this.style = this._styleDecl;
     this.dataset = createDataset(this);
     const self = this;
@@ -432,24 +548,49 @@ export class VElement extends VNode {
       toString() { return self._cls.join(' '); },
     };
   }
+  _isSvgContext() {
+    if (this._svgNamespace) return true;
+    for (let p = this.parentNode; p; p = p.parentNode) {
+      if (p.nodeType === 1) {
+        if (p._tagLower === 'svg') return true;
+        if (p._tagLower === 'foreignobject') return false;
+      }
+    }
+    return false;
+  }
+  _attrKey(name) {
+    return canonicalAttrName(String(name), this._isSvgContext());
+  }
+  _onStyleDeclarationChange() {
+    if (this._styleAttrSyncing) return;
+    const css = this._styleDecl.cssText;
+    if (this._attrs.has('style') && this._attrs.get('style') === css) return;
+    this._attrs.set('style', css);
+    this._enqueueDirty(DIRTY.STYLE | DIRTY.ATTR);
+  }
   _syncClassAttr(mask) {
-    const v = this._cls.join(' ');
-    if (v) this._attrs.set('class', v);
-    else this._attrs.delete('class');
+    // 浏览器语义：classList 清空后 class="" 属性仍保留。
+    this._attrs.set('class', this._cls.join(' '));
     this._enqueueDirty(mask | DIRTY.ATTR);
   }
   _setAttrRaw(name, value) {
-    const key = String(name).toLowerCase();
+    const key = this._attrKey(name);
     const val = value == null ? '' : String(value);
     const oldId = key === 'id' ? (this._attrs.get('id') ?? null) : null;
     this._attrs.set(key, val);
-    if (key === 'class') this._cls = parseClassList(val);
+    if (key === 'class') {
+      this._cls = parseClassList(val);
+      this._attrs.set('class', this._cls.join(' '));
+    }
     if (key === 'style') {
-      this._styleDecl._replaceEntries(
-        this._styleDecl._entriesArray().length ? this._styleDecl._entriesArray() : [],
-      );
-      // style 属性写入时同步解析 cssText。
-      this._styleDecl.cssText = val;
+      this._styleAttrSyncing = true;
+      try {
+        this._styleDecl._replaceEntries(parseStyleTextToEntries(val));
+        const normalized = this._styleDecl.cssText;
+        if (normalized !== val) this._attrs.set('style', normalized);
+      } finally {
+        this._styleAttrSyncing = false;
+      }
     }
     if (key === 'value') this._value = val;
     if (key === 'checked') this._checked = true;
@@ -459,16 +600,19 @@ export class VElement extends VNode {
     if (key === 'id') this._notifyIdChange(oldId, val || null);
   }
   _removeAttrRaw(name) {
-    const key = String(name).toLowerCase();
+    const key = this._attrKey(name);
     const oldId = key === 'id' ? (this._attrs.get('id') ?? null) : null;
     const had = this._attrs.delete(key);
     if (key === 'class') this._cls = [];
-    if (key === 'style') this._styleDecl._replaceEntries([]);
+    if (key === 'style') {
+      this._styleAttrSyncing = true;
+      try { this._styleDecl._replaceEntries([]); } finally { this._styleAttrSyncing = false; }
+    }
     if (key === 'checked') this._checked = false;
     if (key === 'disabled') this._disabled = false;
     if (key === 'hidden') this._hidden = false;
     if (key === 'value') this._value = undefined;
-    if (had) this._enqueueDirty(DIRTY.ATTR);
+    if (had) this._enqueueDirty(key === 'style' ? (DIRTY.ATTR | DIRTY.STYLE) : DIRTY.ATTR);
     if (key === 'id') this._notifyIdChange(oldId, null);
     return had;
   }
@@ -482,41 +626,36 @@ export class VElement extends VNode {
   set className(v) {
     const s = v == null ? '' : String(v);
     this._cls = parseClassList(s);
-    if (s) this._attrs.set('class', this._cls.join(' '));
-    else this._attrs.delete('class');
+    this._attrs.set('class', this._cls.join(' '));
     this._enqueueDirty(DIRTY.CLASS | DIRTY.ATTR);
   }
   setAttribute(name, value) {
-    const key = String(name).toLowerCase();
+    const key = this._attrKey(name);
     this._setAttrRaw(key, value == null ? '' : String(value));
-    // class/style/value 等反射已在 _setAttrRaw 内同步；此处补发对应掩码。
     if (key === 'class') this._enqueueDirty(DIRTY.CLASS);
     if (key === 'style') this._enqueueDirty(DIRTY.STYLE);
   }
   getAttribute(name) {
-    const key = String(name).toLowerCase();
-    if (key === 'class') return this._cls.length ? this._cls.join(' ') : (this._attrs.has('class') ? '' : null);
-    if (key === 'style') {
-      const css = this._styleDecl.cssText;
-      return css || (this._attrs.has('style') ? '' : null);
-    }
+    const key = this._attrKey(name);
     return this._attrs.has(key) ? this._attrs.get(key) : null;
   }
-  hasAttribute(name) { return this._attrs.has(String(name).toLowerCase()); }
-  removeAttribute(name) { this._removeAttrRaw(String(name).toLowerCase()); }
+  hasAttribute(name) { return this._attrs.has(this._attrKey(name)); }
+  removeAttribute(name) { this._removeAttrRaw(name); }
   toggleAttribute(name, force) {
-    const key = String(name).toLowerCase();
-    const has = this.hasAttribute(key);
+    const key = this._attrKey(name);
+    const has = this._attrs.has(key);
     const want = force === undefined ? !has : Boolean(force);
     if (want && !has) this.setAttribute(key, '');
     else if (!want && has) this.removeAttribute(key);
     return want;
   }
   getAttributeNames() { return [...this._attrs.keys()]; }
+  /** 调试/兼容辅助：返回 {name, value} 列表；契约属性 `attributes` 是 Map。 */
   attributesList() {
     return [...this._attrs.entries()].map(([name, value]) => ({ name, value }));
   }
-  get attributes() { return this.attributesList(); }
+  /** 契约面：attributes 为 Map<string,string>（单一事实源）。 */
+  get attributes() { return this._attrs; }
   // 属性反射（hidden/disabled/value/checked）
   get hidden() { return this._hidden; }
   set hidden(v) {
@@ -541,8 +680,7 @@ export class VElement extends VNode {
   }
   set value(v) {
     this._value = v == null ? '' : String(v);
-    if (this._value) this._attrs.set('value', this._value);
-    else if (this._attrs.has('value')) this._attrs.set('value', this._value);
+    if (this._attrs.has('value') || this._value !== '') this._attrs.set('value', this._value);
     this._enqueueDirty(DIRTY.ATTR | DIRTY.TEXT);
   }
   get checked() { return this._checked; }
@@ -576,6 +714,29 @@ export class VElement extends VNode {
     parent._detachChild(this);
     for (const c of [...frag.childNodes]) parent.insertBefore(c, ref);
   }
+  insertAdjacentHTML(position, html) {
+    const pos = String(position).toLowerCase();
+    const s = html == null ? '' : String(html);
+    const parsed = parseHtmlFragment(s, { ownerDocument: this.ownerDocument });
+    const kids = [...parsed.childNodes];
+    if (pos === 'beforebegin') {
+      const parent = this.parentNode;
+      if (parent) for (const k of kids) parent.insertBefore(k, this);
+    } else if (pos === 'afterbegin') {
+      const ref = this.firstChild;
+      for (const k of kids) this.insertBefore(k, ref);
+    } else if (pos === 'beforeend') {
+      for (const k of kids) this.appendChild(k);
+    } else if (pos === 'afterend') {
+      const parent = this.parentNode;
+      if (parent) {
+        const ref = this.nextSibling;
+        for (const k of kids) parent.insertBefore(k, ref);
+      }
+    } else {
+      throw new TypeError(`insertAdjacentHTML position "${position}" is not valid`);
+    }
+  }
   get innerText() { return this.textContent; }
   set innerText(v) { this.textContent = v; }
   get text() { return this.textContent; }
@@ -592,28 +753,27 @@ export class VElement extends VNode {
   _layoutRect() {
     const doc = this.ownerDocument;
     const provider = doc ? doc._layoutProvider : null;
-    if (provider && typeof provider === 'object') {
-      const hit = typeof provider.getRect === 'function' ? provider.getRect(this)
-        : typeof provider.query === 'function' ? provider.query(this)
-        : typeof provider === 'function' ? provider(this) : null;
-      if (hit && typeof hit === 'object') return hit;
+    if (!provider) return null;
+    if (typeof provider === 'function') {
+      const hit = provider(this);
+      return hit && typeof hit === 'object' ? hit : null;
+    }
+    if (typeof provider === 'object') {
+      const fn = typeof provider.getRect === 'function' ? provider.getRect
+        : typeof provider.query === 'function' ? provider.query
+          : typeof provider.getBoundingClientRect === 'function' ? provider.getBoundingClientRect
+            : null;
+      if (fn) {
+        const hit = fn.call(provider, this);
+        return hit && typeof hit === 'object' ? hit : null;
+      }
     }
     return null;
   }
   getBoundingClientRect() {
     const r = this._layoutRect();
-    if (!r) return { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0 };
-    const x = Number(r.x ?? r.left ?? 0) || 0;
-    const y = Number(r.y ?? r.top ?? 0) || 0;
-    const w = Number(r.width ?? 0) || 0;
-    const h = Number(r.height ?? 0) || 0;
-    return {
-      x, y, width: w, height: h,
-      top: Number(r.top ?? y) || 0,
-      right: Number(r.right ?? (x + w)) || 0,
-      bottom: Number(r.bottom ?? (y + h)) || 0,
-      left: Number(r.left ?? x) || 0,
-    };
+    if (!r) return zeroRect();
+    return normalizeLayoutRect(r);
   }
   get offsetWidth() { return this.getBoundingClientRect().width; }
   get offsetHeight() { return this.getBoundingClientRect().height; }
@@ -623,10 +783,10 @@ export class VElement extends VNode {
   get offsetTop() { return this.getBoundingClientRect().top; }
   get scrollWidth() { return this.getBoundingClientRect().width; }
   get scrollHeight() { return this.getBoundingClientRect().height; }
-  get scrollLeft() { const d = this.ownerDocument?.defaultView; return d && typeof d.scrollLeft === 'number' ? d.scrollLeft : 0; }
-  get scrollTop() { const d = this.ownerDocument?.defaultView; return d && typeof d.scrollTop === 'number' ? d.scrollTop : 0; }
-  set scrollTop(_v) { /* 无布局提供者时为 no-op */ }
-  set scrollLeft(_v) { /* 无布局提供者时为 no-op */ }
+  get scrollLeft() { return this._scrollLeft; }
+  set scrollLeft(v) { const n = Number(v); this._scrollLeft = Number.isFinite(n) ? n : 0; }
+  get scrollTop() { return this._scrollTop; }
+  set scrollTop(v) { const n = Number(v); this._scrollTop = Number.isFinite(n) ? n : 0; }
   // 焦点/点击
   focus() {
     const doc = this.ownerDocument;
@@ -646,12 +806,12 @@ export class VElement extends VNode {
   querySelectorAll(selector) { return queryAll(this, selector, false); }
   getElementsByTagName(tag) {
     const t = String(tag).toUpperCase();
-    return collectElements(this, false).filter((e) => t === '*' || e.tagName === t);
+    return makeNodeList(collectElements(this, false).filter((e) => t === '*' || e.tagName === t));
   }
   getElementsByClassName(cls) {
     const tokens = String(cls).trim().split(/\s+/).filter(Boolean);
-    if (!tokens.length) return [];
-    return collectElements(this, false).filter((e) => tokens.every((t) => e.classList.contains(t)));
+    if (!tokens.length) return makeNodeList([]);
+    return makeNodeList(collectElements(this, false).filter((e) => tokens.every((t) => e.classList.contains(t))));
   }
   matches(selector) { return matchesElement(this, selector); }
   closest(selector) {
@@ -668,14 +828,15 @@ export class VElement extends VNode {
     copy._cls = [...this._cls];
     copy._styleDecl._replaceEntries(this._styleDecl._entriesArray());
     copy._pseudo = new Set(this._pseudo);
+    copy._svgNamespace = this._svgNamespace;
     copy._value = this._value;
     copy._checked = this._checked;
     copy._hidden = this._hidden;
     copy._disabled = this._disabled;
+    copy._scrollTop = this._scrollTop;
+    copy._scrollLeft = this._scrollLeft;
     copy.ownerDocument = this.ownerDocument;
     if (deep) for (const c of this.childNodes) linkChild(copy, c.cloneNode(true));
     return copy;
   }
 }
-
-
