@@ -11,6 +11,10 @@
  *   touches/changedTouches（已换算为逻辑坐标的纯对象数组）。必填字段为
  *   type/x/y/button/buttons/timeStamp；pointerType 在指针/鼠标/触摸事件上恒定存在，
  *   避免下游把缺失类型默认成 mouse（触摸 tap 会误发兼容鼠标事件并残留 hover）。
+ * - BrowserHost 只把 pointer*（含 pointerType='touch' 的触摸指针）与 wheel/键盘
+ *   转发给 onInput 消费者，不转发原始 touch*（浏览器的规范触摸流是 pointer*）；
+ *   touch* 归一化仍保留给直接调用方，多指 changedTouches 可用
+ *   expandTouchChangedTouches 逐指展开，pointerId 经 TOUCH_POINTER_ID_OFFSET 偏移。
  */
 
 export const SUPPORTED_INPUT_TYPES = Object.freeze([
@@ -51,6 +55,16 @@ export const TOUCH_INPUT_TYPES = Object.freeze([
 ]);
 
 export const KEYBOARD_INPUT_TYPES = Object.freeze(['keydown', 'keyup']);
+
+/**
+ * 直接调用 normalizePointerLike 归一化 touch* 时 pointerId 使用的偏移。
+ * W3C Touch Events 的 identifier 是小整数且会复用（0、1、2…），与 Pointer Events 的
+ * pointerId（鼠标通常为 1）在同一 `p:${pointerId}` 命名空间会冲突并覆盖彼此的按压
+ * 记录；touch 派生 pointerId 统一放到 TOUCH_POINTER_ID_OFFSET + identifier 的独立区间，
+ * touches/changedTouches 聚合项仍保留原始 identifier。pointer* 的 pointerId 由浏览器
+ * 跨指针类型分配、不冲突，原样转发不偏移。
+ */
+export const TOUCH_POINTER_ID_OFFSET = 1000;
 
 const SUPPORTED_SET = new Set(SUPPORTED_INPUT_TYPES);
 const KEYBOARD_SET = new Set(KEYBOARD_INPUT_TYPES);
@@ -181,7 +195,7 @@ export function normalizePointerLike(rawEv, options = {}) {
     }
   } else if (isTouch) {
     if (typeof source.identifier === 'number' && Number.isFinite(source.identifier)) {
-      out.pointerId = source.identifier;
+      out.pointerId = TOUCH_POINTER_ID_OFFSET + source.identifier;
     }
     const touches = touchList(rawEv, 'touches');
     if (touches !== null) {
@@ -217,4 +231,51 @@ export function normalizePointerLike(rawEv, options = {}) {
 
   out.timeStamp = resolveTimestamp(rawEv, opts.now);
   return out;
+}
+
+/**
+ * 直接调用方用的多指展开辅助：一次 touchend/touchcancel 的 changedTouches 可能
+ * 携带多个同时结束的触点（两指同时抬起，或系统打断时 touchcancel 一次取消全部
+ * 活动触点），而 normalizePointerLike 只取一个触点作为顶层事件。本函数按
+ * changedTouches 逐项展开为「一个触点一条」归一化事件（各带独立偏移 pointerId），
+ * 避免其余触点永久停在按下/hover/active。changedTouches 缺失或为空时退回
+ * touches[0] 的单条归一化；非 touch 事件按单条归一化结果返回（未知/非法返回空数组）。
+ * BrowserHost 不订阅也不转发 touch*（规范触摸流是逐指针的 pointer*），无需本函数。
+ * @param {object} rawEv 原生事件对象（鸭子类型）
+ * @param {object} [options] 同 normalizePointerLike
+ * @returns {object[]} 归一化 HostInputEvent 数组
+ */
+export function expandTouchChangedTouches(rawEv, options = {}) {
+  if (!rawEv || typeof rawEv !== 'object') return [];
+  const type = rawEv.type;
+  if (typeof type !== 'string' || !SUPPORTED_SET.has(type)) return [];
+  if (!TOUCH_SET.has(type)) {
+    const out = normalizePointerLike(rawEv, options);
+    return out ? [out] : [];
+  }
+  const changed = rawEv.changedTouches;
+  if (changed && typeof changed === 'object' && typeof changed.length === 'number' && changed.length > 0) {
+    const out = [];
+    for (let i = 0; i < changed.length; i += 1) {
+      const t = changed[i];
+      if (!t || typeof t !== 'object') continue;
+      const single = {
+        type,
+        changedTouches: [t],
+        touches: rawEv.touches,
+        button: rawEv.button,
+        buttons: rawEv.buttons,
+        ctrlKey: rawEv.ctrlKey,
+        shiftKey: rawEv.shiftKey,
+        altKey: rawEv.altKey,
+        metaKey: rawEv.metaKey,
+        timeStamp: rawEv.timeStamp,
+      };
+      const normalized = normalizePointerLike(single, options);
+      if (normalized) out.push(normalized);
+    }
+    return out;
+  }
+  const single = normalizePointerLike(rawEv, options);
+  return single ? [single] : [];
 }
