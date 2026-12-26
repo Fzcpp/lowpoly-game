@@ -5,6 +5,7 @@ export const SELF_TEST_FIXTURE_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<link rel="icon" href="data:,">
 <title>air-perf hardware WebGL2 self-test fixture</title>
 <style>
   html, body { margin: 0; background: #101826; color: #e6edf7; font-family: sans-serif; overflow: hidden; }

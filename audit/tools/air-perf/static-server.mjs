@@ -38,6 +38,11 @@ export async function startStaticServer(serveDir, options = {}) {
     try {
       const reqUrl = new URL(req.url || '/', `http://${host}`);
       let rel = decodeURIComponent(reqUrl.pathname);
+      if (rel === '/favicon.ico') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
       if (rel.endsWith('/')) rel += 'index.html';
       const abs = path.resolve(root, '.' + rel);
       const relToRoot = path.relative(root, abs);
