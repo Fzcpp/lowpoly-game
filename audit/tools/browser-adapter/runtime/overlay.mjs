@@ -180,6 +180,19 @@ export function parseLinearGradient(value) {
     else stops.push({ color: parsed.color, pos: pv <= 1 ? pv : pv / 100, posPx: null });
   }
   if (!stops.length) return null;
+  const pos = stops.map((s) => (s.posPx === null || s.posPx === undefined ? s.pos : null));
+  if (pos[0] === null) pos[0] = 0;
+  if (pos[pos.length - 1] === null) pos[pos.length - 1] = 1;
+  for (let i = 1; i < pos.length; i += 1) {
+    if (pos[i] !== null) continue;
+    let j = i;
+    while (j < pos.length && pos[j] === null) j += 1;
+    const p0 = pos[i - 1];
+    const p1 = pos[j] !== null ? pos[j] : 1;
+    for (let k = i; k < j; k += 1) pos[k] = p0 + ((p1 - p0) * (k - i + 1)) / (j - i + 1);
+    i = j;
+  }
+  stops.forEach((s, i) => { if (s.posPx === null || s.posPx === undefined) s.pos = pos[i]; });
   return { angleDeg: ((angleDeg % 360) + 360) % 360, stops };
 }
 
