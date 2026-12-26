@@ -3,32 +3,41 @@
  *
  * layoutText({
  *   text, font: { family, sizePx, weight, style },
- *   letterSpacing = 0, lineHeightPx, whiteSpace = 'normal', textAlign = 'left', textTransform = 'none',
- *   maxWidth, metricsProvider,
+ *   letterSpacing = 0, lineHeightPx, lineHeight, whiteSpace = 'normal', textAlign = 'left', textTransform = 'none',
+ *   maxWidth, width, metricsProvider,
  * }) -> {
  *   text,            // 输入原文（未做 textTransform，供上报使用）
  *   originalText,    // text 的别名
  *   visualText,      // 应用 textTransform 后的文本（用于绘制）
  *   lines: [{
- *     text,          // 该行视觉文本
+ *     text,          // 该行视觉文本 = glyphs.map(g => g.char).join('')
  *     width,         // 该行宽度 px = sum(glyphs[i].advancePx)
  *     height,        // lineHeightPx
  *     baselineY,     // 相对文本块顶部的基线 y = lineTop + (lineHeightPx - (ascentPx + descentPx))/2 + ascentPx
  *     x,             // 该行对齐偏移
  *     y,             // lineTop（相对文本块顶部）
  *     lineIndex,
- *     glyphs: [{ codePoint, char, advancePx, x, y, baselineY, lineIndex }],
+ *     glyphs: [{ codePoint, char, advancePx, x, lineIndex }], // char === String.fromCodePoint(codePoint)
  *   }],
  *   rect: { width, height },
  *   glyphCount,
  * }
  *
- * 坐标与步进约定：
- * - 每个可见字形的步进 advancePx = advance + kern(prev, cur) + letterSpacing（kern 首字为 0），与仓内 L1 约定一致。
+ * 坐标、步进与空白约定：
+ * - 每个可见字形（含行内空格 / pre 制表符）的步进 advancePx = advance + kern(prev, cur) + letterSpacing，
+ *   首字 kern 为 0，与仓内 L1 advance-cache（step + letterSpacing 统一叠加）约定一致。
  * - 行内 glyph.x 从该行对齐偏移 xOffset 起按 advancePx 累加，因此 glyph.x 已是文本块内相对 x（可直接加 originX 绘制），
  *   且满足 x[i+1] = x[i] + advancePx[i]、line.width = sum(glyphs.advancePx)。
+ * - whiteSpace 取值支持 StyleRecord 的 WHITE_SPACE 枚举（0..4）与字符串：
+ *     normal / nowrap 折叠空白序列（tab 折叠为空格）；pre / pre-wrap 原样保留空格与制表符（char '\t'、codePoint 9）；
+ *     pre-line 保留硬换行、折叠空格，并仍按 maxWidth 软折行。
+ * - 每个硬换行都会结束一行并开启下一行（pre / pre-wrap / pre-line 下 "\n" 产生 1 个空行 + 1 个尾空行 = 2 行，
+ *   "a\n\n" 产生 3 行，" \n " 类仅含可折叠空格的行按 CSS 行尾裁剪但行数不变）。
+ * - 软折行遵循 CSS 贪心 + 行首/行尾禁则：被裁掉的只有行尾可折叠空格（normal / pre-line / nowrap）；
+ *   被拉回上一行的行首禁则标点会同步并入上一行的输出区间 [start, chosenEnd)，绝不跳过任何非空格字符。
  * - textAlign center/right 默认相对文本块内容宽（rect.width = max(line.width)）对齐；
  *   若显式传入 options.width（固定容器宽）则相对 options.width 对齐且 rect.width = options.width。
+ * - lineHeightPx 严格按像素解释（不会把 (0,4) 的小数当倍数）；无单位倍数只作用于 options.lineHeight。
  */
 
 import { WHITE_SPACE, TEXT_ALIGN, TEXT_TRANSFORM } from '../air-contracts/style-contract.mjs';
@@ -73,20 +82,18 @@ function isCombiningOrJoiner(cp) {
     || cp === 0x00a0;
 }
 
-function isCollapsibleSpace(cp) {
-  return cp === 0x20 || cp === 0x09;
-}
-
 function isHardBreak(cp) {
   return cp === 0x0a || cp === 0x0d || cp === 0x2028 || cp === 0x2029;
 }
 
+// 键名必须与 air-contracts/style-contract.mjs 的 WHITE_SPACE 枚举键一一对应（PRE_WRAP / PRE_LINE 含下划线），
+// 否则数值枚举 3 / 4 映射不到名字而静默回退成 normal。
 const WHITE_SPACE_NAMES = {
   NORMAL: 'normal',
   NOWRAP: 'nowrap',
   PRE: 'pre',
-  PREWRAP: 'pre-wrap',
-  PRELINE: 'pre-line',
+  PRE_WRAP: 'pre-wrap',
+  PRE_LINE: 'pre-line',
 };
 
 const TEXT_ALIGN_NAMES = {
@@ -113,10 +120,11 @@ function normalizeEnum(value, enumObj, namesMap, fallback) {
   }
   if (typeof value === 'string') {
     const s = value.trim().toLowerCase();
-    if (s === 'pre-wrap' || s === 'prewrap') return 'pre-wrap';
-    if (s === 'pre-line' || s === 'preline') return 'pre-line';
+    if (s === 'pre-wrap' || s === 'prewrap' || s === 'pre_wrap') return 'pre-wrap';
+    if (s === 'pre-line' || s === 'preline' || s === 'pre_line') return 'pre-line';
     for (const [k, v] of Object.entries(namesMap)) {
-      if (k.toLowerCase() === s || v.toLowerCase() === s) return v;
+      const keyName = k.toLowerCase().replace(/_/g, '-');
+      if (keyName === s || v.toLowerCase() === s) return v;
     }
   }
   return fallback;
@@ -189,7 +197,14 @@ function normalizeWhiteSpaceText(rawText, mode) {
   return unified.replace(/[\t\n\f\r ]+/g, ' ');
 }
 
-function buildItems(normalizedText, reader, letterSpacing, kerning) {
+/**
+ * 把规范化后的文本切成排版 item：
+ * - hard-break：硬换行（\n \r \u2028 \u2029），不占字形；
+ * - space：可折叠空白字符（normal/nowrap/pre-line 下只有空格；pre/pre-wrap 下保留空格，制表符按字符原样保留）；
+ * - char：普通字符（pre/pre-wrap 下制表符也是 char，char '\t'、codePoint 9）。
+ * 所有非 hard-break item 的步进统一为 baseAdvance + kern + letterSpacing（含空格 / 制表符）。
+ */
+function buildItems(normalizedText, reader, letterSpacing, kerning, preserveSpaces) {
   const items = [];
   const str = normalizedText;
   for (let i = 0; i < str.length;) {
@@ -200,9 +215,13 @@ function buildItems(normalizedText, reader, letterSpacing, kerning) {
     i += chLen;
     if (isHardBreak(cp)) {
       items.push({ kind: 'hard-break', cp, char: ch, baseAdvance: 0, kern: 0, advancePx: 0 });
-    } else if (isCollapsibleSpace(cp)) {
-      const baseAdvance = reader.getAdvance(cp);
-      items.push({ kind: 'space', cp, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance });
+    } else if (cp === 0x20) {
+      const baseAdvance = reader.getAdvance(0x20);
+      items.push({ kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + letterSpacing });
+    } else if (cp === 0x09 && !preserveSpaces) {
+      // 非 pre / pre-wrap 时 tab 已在 normalizeWhiteSpaceText 折叠为空格；此分支仅作防御
+      const baseAdvance = reader.getAdvance(0x20);
+      items.push({ kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + letterSpacing });
     } else {
       const baseAdvance = reader.getAdvance(cp);
       items.push({ kind: 'char', cp, char: ch, baseAdvance, kern: 0, advancePx: baseAdvance + letterSpacing });
@@ -210,13 +229,12 @@ function buildItems(normalizedText, reader, letterSpacing, kerning) {
   }
   for (let i = 0; i < items.length; i += 1) {
     const it = items[i];
-    if (it.kind === 'hard-break' || i === 0) continue;
-    const prev = items[i - 1];
-    if (prev.kind === 'hard-break') continue;
-    if (!kerning) continue;
-    const k = reader.getKern(prev.cp, it.cp);
-    it.kern = k;
-    it.advancePx = it.baseAdvance + k + (it.kind === 'space' ? 0 : letterSpacing);
+    if (it.kind === 'hard-break') continue;
+    if (kerning && i > 0 && items[i - 1].kind !== 'hard-break') {
+      const k = Number(reader.getKern(items[i - 1].cp, it.cp));
+      it.kern = Number.isFinite(k) ? k : 0;
+    }
+    it.advancePx = it.baseAdvance + it.kern + letterSpacing;
   }
   return items;
 }
@@ -232,11 +250,12 @@ function canBreakAtBoundary(items, i, preserveSpaces) {
   const right = items[i + 1];
   if (!left || left.kind === 'hard-break') return false;
   if (!right || right.kind === 'hard-break') return false;
-  if (left.kind === 'space') {
+  // 空格与制表符同属可断点（pre/pre-wrap 下制表符是 kind 'char' 但语义同空白）
+  if (left.kind === 'space' || left.cp === 0x09) {
     if (!preserveSpaces) return true; // 空格后允许断行（含折行时裁掉空格）
     return !isProhibitLineStart(right.cp);
   }
-  if (right.kind === 'space') return false; // 空格前的断点不单独需要（空格后断等价且能含空格宽）
+  if (right.kind === 'space' || right.cp === 0x09) return false; // 空格前的断点不单独需要（空格后断等价且能含空格宽）
   if (isProhibitLineStart(right.cp)) return false; // 行首禁则：禁则标点不能成为下一行首字符
   if (isProhibitLineEnd(left.cp)) return false; // 行尾禁则：开括号等不能留在上一行末尾
   if (isCombiningOrJoiner(right.cp)) return false; // 组合记号/变体选择符/ZWJ 不与其基字分离
@@ -342,15 +361,15 @@ export function layoutText(options = {}) {
   const reader = makeMetricReader(opts.metricsProvider, { ...font, sizePx: fontSizePx });
   const ascentPx = reader.ascentPx;
   const descentPx = reader.descentPx;
+  // lineHeightPx 严格按像素（不把 (0,4) 小数当倍数）；无单位倍数只用于 opts.lineHeight。
   const lineHeightPx = opts.lineHeightPx !== undefined
-    ? parsePxNumber(opts.lineHeightPx, fontSizePx, reader.naturalLineHeightPx, true)
+    ? parsePxNumber(opts.lineHeightPx, fontSizePx, reader.naturalLineHeightPx, false)
     : (opts.lineHeight !== undefined
       ? parsePxNumber(opts.lineHeight, fontSizePx, reader.naturalLineHeightPx, true)
       : reader.naturalLineHeightPx);
 
   const visualFullText = applyTextTransform(rawInputText, textTransform);
   const normalized = normalizeWhiteSpaceText(visualFullText, whiteSpace);
-  const items = buildItems(normalized, reader, letterSpacing, includeKerning);
 
   let maxWidth = Infinity;
   if (opts.maxWidth !== undefined && opts.maxWidth !== null && opts.maxWidth !== Infinity) {
@@ -361,8 +380,9 @@ export function layoutText(options = {}) {
   // CSS white-space: normal / pre-wrap / pre-line 允许软换行；nowrap / pre 只允许 hard break
   const canWrap = whiteSpace !== 'nowrap' && whiteSpace !== 'pre';
   const preserveSpaces = whiteSpace === 'pre' || whiteSpace === 'pre-wrap';
-  const trimEdgeSpaces = whiteSpace !== 'pre' && whiteSpace !== 'pre-wrap';
+  const trimEdgeSpaces = !preserveSpaces;
   const wrapLimit = canWrap ? maxWidth : Infinity;
+  const items = buildItems(normalized, reader, letterSpacing, includeKerning, preserveSpaces);
   const n = items.length;
 
   const lineStartPos = (start) => {
@@ -381,43 +401,42 @@ export function layoutText(options = {}) {
     return end;
   };
 
+  // 行内从 start 起逐 item 累加（首字 kern 为 0，不含跨行 kern）；空格 / 制表符同样叠加 letterSpacing。
   const widthOf = (start, contentEnd) => {
     if (contentEnd <= start) return 0;
-    // buildItems 将相邻 kern 加在右侧字形上；若截断位置之后 kern 起始关系跨行，减去内容末字 kern
-    // （line.width 直接按行内逐字累加 kern+advance 计算，避免跨行 kern 残留）
     let w = 0;
     for (let i = start; i < contentEnd; i += 1) {
       if (items[i].kind === 'hard-break') break;
-      w += items[i].baseAdvance + (i > start && items[i - 1].kind !== 'hard-break' ? items[i].kern : 0) + (items[i].kind === 'space' ? 0 : letterSpacing);
+      w += items[i].baseAdvance + (i > start ? items[i].kern : 0) + letterSpacing;
     }
     return w;
   };
 
   const rawLines = [];
-  let pos = 0;
+  const emptyLine = () => ({ text: '', width: 0, glyphs: [] });
 
   if (n === 0) {
-    rawLines.push({ text: '', width: 0, glyphs: [] });
+    rawLines.push(emptyLine());
   } else {
+    let pos = 0;
+    let needTrailingLine = false;
     let guard = 0;
-    let endedWithHardBreak = false;
-    while (pos < n && guard <= n + 1) {
+    while (pos < n && guard <= n + 2) {
       guard += 1;
-      endedWithHardBreak = false;
+      needTrailingLine = false;
       const start = lineStartPos(pos);
       if (start >= n) {
-        endedWithHardBreak = pos > 0 && items[pos - 1] && items[pos - 1].kind === 'hard-break';
+        // 剩余 item 全是被裁掉的可折叠空格：若它们紧跟在已消费的 hard-break 之后，这一行是空行（仍占一行高度）。
+        if (pos > 0 && items[pos - 1].kind === 'hard-break') needTrailingLine = true;
         break;
       }
 
       if (items[start].kind === 'hard-break') {
-        rawLines.push({ text: '', width: 0, glyphs: [] });
+        rawLines.push(emptyLine());
         pos = start + 1;
+        needTrailingLine = true;
         continue;
       }
-
-      let chosenEnd = -1; // exclusive item index（含 hard-break 时指 hard-break 位置）
-      let nextPos = -1;
 
       if (!canWrap || wrapLimit === Infinity) {
         let end = start;
@@ -425,13 +444,15 @@ export function layoutText(options = {}) {
         const hard = end < n && items[end].kind === 'hard-break';
         const contentEnd = lineEndInfo(start, hard ? end + 1 : end, hard);
         rawLines.push(buildRawLine(items, start, contentEnd, letterSpacing));
-        endedWithHardBreak = hard;
         pos = hard ? end + 1 : n;
+        needTrailingLine = hard;
         continue;
       }
 
       // 贪心 CSS 断行：找最后一个满足宽度的断行机会；若连第一个断行机会都超宽，则走到第一个机会再断
       // （单词/词组整体溢出而不乱切拉丁词）；若连第一个机会也切不开（纯长单词）则整段一行。
+      let chosenEnd = -1; // exclusive item index（不含 hard-break）
+      let nextPos = -1;
       let bestOpportunity = -1;
       let firstOpportunity = -1;
       for (let i = start; i < n; i += 1) {
@@ -462,33 +483,40 @@ export function layoutText(options = {}) {
 
         if (target > start) {
           chosenEnd = target;
-          nextPos = chosenEnd;
-          while (nextPos < n && items[nextPos].kind === 'space') nextPos += 1;
-          while (nextPos < n && items[nextPos].kind !== 'hard-break' && isProhibitLineStart(items[nextPos].cp)) {
-            chosenEnd += 1;
-            nextPos += 1;
+          nextPos = target;
+          if (trimEdgeSpaces) {
+            // 行尾可折叠空格被裁掉、不进入下一行（只有空格会被跳过，绝不影响非空格字符）。
+            // 行首禁则：若跳过空格后遇到禁则标点，把它们拉回本行并把 chosenEnd 推进到已并入的末尾；
+            // 若标点之后又隔着可折叠空格还有禁则标点（如 "世 ！ )"），同样继续拉回，避免裁剪空格后下一行以禁则开头。
+            // nextPos 始终只前进到 chosenEnd（跳过空格 + 已并入本行的标点），绝不跳过未输出字符。
+            for (;;) {
+              while (nextPos < n && items[nextPos].kind === 'space') nextPos += 1;
+              if (nextPos < n && items[nextPos].kind !== 'hard-break' && isProhibitLineStart(items[nextPos].cp)) {
+                nextPos += 1;
+                chosenEnd = nextPos;
+                continue;
+              }
+              break;
+            }
           }
-          // 如果下一个字符是 hard-break，留给下一轮自然切出空行或直接由下一轮消费
         } else {
           let end = start;
           while (end < n && items[end].kind !== 'hard-break') end += 1;
           const hard = end < n && items[end].kind === 'hard-break';
-          chosenEnd = lineEndInfo(start, end, hard);
+          chosenEnd = lineEndInfo(start, hard ? end + 1 : end, hard);
           nextPos = hard ? end + 1 : n;
         }
       }
 
       if (nextPos <= pos) nextPos = pos + 1;
       rawLines.push(buildRawLine(items, start, chosenEnd, letterSpacing));
-      endedWithHardBreak = nextPos > 0 && nextPos <= n && items[nextPos - 1] && items[nextPos - 1].kind === 'hard-break';
+      needTrailingLine = nextPos > 0 && nextPos <= n && items[nextPos - 1] && items[nextPos - 1].kind === 'hard-break';
       pos = nextPos;
     }
-    if (endedWithHardBreak && pos >= n) {
-      rawLines.push({ text: '', width: 0, glyphs: [] });
-    }
+    if (needTrailingLine) rawLines.push(emptyLine());
   }
 
-  if (rawLines.length === 0) rawLines.push({ text: '', width: 0, glyphs: [] });
+  if (rawLines.length === 0) rawLines.push(emptyLine());
 
   const contentWidth = rawLines.reduce((m, l) => Math.max(m, l.width), 0);
   const fixedWidth = opts.width !== undefined && opts.width !== null
@@ -560,10 +588,11 @@ function buildRawLine(items, start, contentEnd, letterSpacing) {
   for (let i = start; i < contentEnd; i += 1) {
     const it = items[i];
     if (it.kind === 'hard-break') break;
-    const kern = i > start && items[i - 1].kind !== 'hard-break' ? it.kern : 0;
-    const advancePx = it.baseAdvance + kern + (it.kind === 'space' ? 0 : letterSpacing);
+    const kern = i > start ? it.kern : 0;
+    const advancePx = it.baseAdvance + kern + letterSpacing;
     glyphs.push({
       codePoint: it.cp,
+      char: it.char,
       advancePx,
       relX: pen,
     });

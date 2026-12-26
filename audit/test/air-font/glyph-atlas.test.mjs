@@ -396,3 +396,294 @@ test('addGlyph and emitGlyphQuads expose exact contract enumerable field sets', 
   assert.deepEqual(Object.keys(quads[0]).sort(), ['clipRect', 'color', 'h', 'u0', 'u1', 'v0', 'v1', 'w', 'x', 'y'].sort());
   assert.equal(quads[0].pageIndex, info.pageIndex);
 });
+
+// ---------- P1-2 回归：M519 rasterizeGlyph 锚点语义 / advancePx 来源 / key 对齐 ----------
+
+// 模拟 M519 audit/src/air-platform/browser-glyph-rasterizer.mjs 的返回形状与坐标约定：
+// 位图 = ceil(sizePx) + 2*padding 的正方形 cell；pen 原点在位图内 (bearingX, baselineY) = (padding, height - padding)。
+function makeM519StylePlatform(padding = 2) {
+  const calls = [];
+  const platform = {
+    calls,
+    rasterizeGlyph(codePoint, font) {
+      calls.push([codePoint, font]);
+      const cell = Math.ceil(font.sizePx);
+      const width = cell + padding * 2;
+      const height = cell + padding * 2;
+      const bearingX = padding;
+      const baselineY = height - padding;
+      const key = `${font.family}|${font.weight}|${font.style}|${font.sizePx}|${codePoint}`;
+      return {
+        key,
+        codePoint,
+        family: font.family,
+        weight: font.weight,
+        style: font.style,
+        sizePx: font.sizePx,
+        width,
+        height,
+        bearingX,
+        baselineY,
+        padding,
+        data: new Uint8Array(width * height),
+        source: { canvasLike: key },
+      };
+    },
+  };
+  return platform;
+}
+
+function touchedScreenAnchor(quad, raster) {
+  // 位图内 (raster.bearingX, raster.baselineY) 处即 fillText 的笔位锚点；它在屏幕上的位置：
+  return { x: quad.x + raster.bearingX, y: quad.y + raster.baselineY };
+}
+
+test('P1-2: addGlyphFromPlatform uses M519 anchor-in-bitmap convention so bitmap anchor lands on pen origin', () => {
+  const platform = makeM519StylePlatform(2);
+  const font = { family: 'Sans', weight: 400, style: 'normal', sizePx: 16 };
+  const cp = '中'.codePointAt(0);
+  const raster = platform.rasterizeGlyph(cp, font); // width=20,height=20,bearingX=2,baselineY=18（预热调用，不计入 atlas 缓存）
+  const callsBefore = platform.calls.length;
+
+  const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  const info = atlas.addGlyphFromPlatform(platform, cp, font, { advancePx: 16 });
+  assert.ok(info);
+  assert.equal(platform.calls.length, callsBefore + 1);
+  // 记录锚点并在内部折算为 penOffsetX = -anchorX；baselineY = anchorY
+  assert.equal(info.bearingX, 2);
+  assert.equal(info.anchorX, 2);
+  assert.equal(info.anchorY, 18);
+  assert.equal(info.penOffsetX, -2);
+  assert.equal(info.baselineY, 18);
+  assert.equal(info.advancePx, 16);
+  assert.equal(info.key, `Sans|400|normal|16|${cp}`);
+  assert.equal(atlas.hasGlyph(raster.key), true);
+  assert.equal(atlas.getGlyph(raster.key).x, info.x);
+
+  // 再次调用命中缓存，不再栅格化
+  const again = atlas.addGlyphFromPlatform(platform, cp, font, { advancePx: 16 });
+  assert.equal(again.x, info.x);
+  assert.equal(platform.calls.length, callsBefore + 1);
+
+  // pen 在 (100, 40)：quad.x = penX - anchorX = 98, quad.y = baselineScreenY - anchorY = 22
+  const quads = emitGlyphQuads({
+    lines: [{ baselineY: 40, glyphs: [{ codePoint: cp, x: 100 }] }],
+    atlas,
+    font,
+  });
+  assert.equal(quads.length, 1);
+  assert.equal(quads[0].x, 98);
+  assert.equal(quads[0].y, 22);
+  assert.equal(quads[0].w, 20);
+  assert.equal(quads[0].h, 20);
+  assert.equal(quads[0].x + raster.bearingX, 0 + 100);
+  assert.equal(quads[0].y + raster.baselineY, 0 + 40);
+  const anchor = touchedScreenAnchor(quads[0], raster);
+  assert.equal(anchor.x, 100);
+  assert.equal(anchor.y, 40);
+
+  // 带 origin 偏移时同样成立：quad.x + raster.bearingX === originX + glyph.x
+  const shifted = emitGlyphQuads({
+    lines: [{ baselineY: 40, glyphs: [{ codePoint: cp, x: 100 }] }],
+    atlas,
+    originX: 30,
+    originY: 50,
+    font,
+  });
+  assert.equal(shifted.length, 1);
+  assert.equal(shifted[0].x + raster.bearingX, 30 + 100);
+  assert.equal(shifted[0].y + raster.baselineY, 50 + 40);
+});
+
+test('P1-2: addGlyphFromPlatform resolves advancePx from option/raster/metricsProvider and never falls back to bitmap width', () => {
+  const font = { family: 'Sans', weight: 400, style: 'normal', sizePx: 16 };
+  const platform = {
+    rasterizeGlyph(codePoint, f) {
+      return { width: 20, height: 20, bearingX: 2, baselineY: 18, data: new Uint8Array(400), source: {} };
+    },
+  };
+  // 1) 未提供任何 advance 来源：advancePx 为 null（不是位图 width=20）
+  const atlasA = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  const unresolved = atlasA.addGlyphFromPlatform(platform, 65, font);
+  assert.equal(unresolved.advancePx, null);
+  assert.notEqual(unresolved.advancePx, unresolved.width);
+  assert.equal(unresolved.advanceSource, 'unresolved');
+
+  // 2) extra.metricsProvider（标准 FontMetricsProvider 形状）提供 px advance
+  const atlasB = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  const provider = { getAdvance: (face, cp) => (cp === 65 ? 11.5 : 0) };
+  const fromProvider = atlasB.addGlyphFromPlatform(platform, 65, font, { metricsProvider: provider });
+  assert.equal(fromProvider.advancePx, 11.5);
+  assert.equal(fromProvider.advanceSource, 'metrics-provider');
+
+  // 3) raster 自带 advancePx / advance
+  const atlasC = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  const rasterAdv = { rasterizeGlyph: () => ({ width: 20, height: 20, bearingX: 2, baselineY: 18, advance: 12.25, source: {} }) };
+  const fromRaster = atlasC.addGlyphFromPlatform(rasterAdv, 65, font);
+  assert.equal(fromRaster.advancePx, 12.25);
+  assert.equal(fromRaster.advanceSource, 'raster');
+
+  // 4) 显式 extra.advancePx 优先级最高
+  const atlasD = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  const fromOption = atlasD.addGlyphFromPlatform(platform, 65, font, { metricsProvider: provider, advancePx: 9 });
+  assert.equal(fromOption.advancePx, 9);
+  assert.equal(fromOption.advanceSource, 'option');
+});
+
+test('P1-2: addGlyphFromPlatform aligns key format with M519 pipe keys and aliases provisional keys', () => {
+  const font = { family: 'Sans', weight: 400, style: 'normal', sizePx: 16 };
+  const cp = 20013;
+  // raster 自带自定义 key：以 raster.key 为准，预算竖线键登记为别名
+  const customPlatform = {
+    rasterizeGlyph() {
+      return { key: 'custom:zhong', width: 20, height: 20, bearingX: 2, baselineY: 18, advancePx: 16, source: {} };
+    },
+  };
+  const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  const info = atlas.addGlyphFromPlatform(customPlatform, cp, font);
+  assert.equal(info.key, 'custom:zhong');
+  assert.equal(atlas.hasGlyph('custom:zhong'), true);
+  assert.equal(atlas.hasGlyph(`Sans|400|normal|16|${cp}`), true);
+  assert.equal(atlas.getGlyph(`Sans|400|normal|16|${cp}`).key, 'custom:zhong');
+  // 第二次调用经别名命中缓存
+  let rasterCalls = 0;
+  const countingPlatform = { rasterizeGlyph() { rasterCalls += 1; return { key: 'custom:zhong', width: 20, height: 20, bearingX: 2, baselineY: 18, advancePx: 16 }; } };
+  const info2 = atlas.addGlyphFromPlatform(countingPlatform, cp, font);
+  assert.equal(info2.key, 'custom:zhong');
+  assert.equal(rasterCalls, 0);
+
+  // 标准 M519 平台：预算键即 raster.key，emitGlyphQuads 用 font 走竖线键命中
+  const atlas2 = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  const platform = makeM519StylePlatform(2);
+  atlas2.addGlyphFromPlatform(platform, cp, font, { advancePx: 16 });
+  const quads = emitGlyphQuads({ lines: [{ baselineY: 20, glyphs: [{ codePoint: cp, x: 0 }] }], atlas: atlas2, font });
+  assert.equal(quads.length, 1);
+  assert.equal(quads[0].key, `Sans|400|normal|16|${cp}`);
+
+  // 历史冒号键图集仍可通过 font 兼容命中
+  const atlas3 = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  atlas3.addGlyph({ key: `Sans:400:normal:16:${cp}`, codePoint: cp, width: 10, height: 10, baselineY: 10 });
+  const q3 = emitGlyphQuads({ lines: [{ baselineY: 20, glyphs: [{ codePoint: cp, x: 0 }] }], atlas: atlas3, font });
+  assert.equal(q3.length, 1);
+  assert.equal(q3[0].w, 10);
+});
+
+// ---------- P1-3 回归：getGlyph / emitGlyphQuads 严格命中，绝不张冠李戴 ----------
+
+test('P1-3: getGlyph codePoint fallback only applies to integer code points or single-code-point strings', () => {
+  const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  atlas.addGlyph({ key: 'm', codePoint: 109, width: 10, height: 10 });
+  atlas.addGlyph({ key: '中', width: 16, height: 16 });
+  atlas.addGlyph({ key: '😀', width: 16, height: 16 });
+
+  // 多字符字符串 key 永不回退到首字符 codePoint
+  assert.equal(atlas.getGlyph('missing'), null);
+  assert.equal(atlas.hasGlyph('missing'), false);
+  assert.equal(atlas.getGlyph('mm'), null);
+  assert.equal(atlas.hasGlyph('mm'), false);
+  // 精确 key 与合法 codePoint 回查仍然工作，且 hasGlyph 与 getGlyph 一致
+  assert.equal(atlas.getGlyph('m').key, 'm');
+  assert.equal(atlas.getGlyph(109).key, 'm');
+  assert.equal(atlas.hasGlyph(109), true);
+  assert.equal(atlas.getGlyph('中').key, '中');
+  assert.equal(atlas.getGlyph(0x4e2d).key, '中');
+  assert.equal(atlas.getGlyph('😀').key, '😀');
+  assert.equal(atlas.getGlyph(0x1f600).key, '😀');
+  assert.equal(atlas.getGlyph(''), null);
+  assert.equal(atlas.getGlyph(-1), null);
+  assert.equal(atlas.getGlyph(1.5), null);
+});
+
+test('P1-3: emitGlyphQuads skips mismatched explicit key instead of resolving an unrelated glyph', () => {
+  const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  atlas.addGlyph({ key: 'm', codePoint: 109, width: 10, height: 10 });
+  const quads = emitGlyphQuads({
+    lines: [{ baselineY: 20, glyphs: [{ key: 'missing', codePoint: 120, x: 5 }] }],
+    atlas,
+    skipMissing: true,
+  });
+  assert.equal(quads.length, 0);
+  // skipMissing=false 时给出占位符并标 missing，而不是错画成 'm'
+  const withPlaceholder = emitGlyphQuads({
+    lines: [{ baselineY: 20, glyphs: [{ key: 'missing', codePoint: 120, x: 5 }] }],
+    atlas,
+    skipMissing: false,
+  });
+  assert.equal(withPlaceholder.length, 1);
+  assert.equal(withPlaceholder[0].missing, true);
+  assert.equal(withPlaceholder[0].key, 'missing');
+});
+
+test('P1-3: emitGlyphQuads with font never falls back to another size/family via bare codePoint', () => {
+  const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  atlas.addGlyph({ key: 'small:a', codePoint: 97, width: 8, height: 8 });
+  atlas.addGlyph({ key: 'large:a', codePoint: 97, width: 16, height: 16 });
+  const quads = emitGlyphQuads({
+    lines: [{ baselineY: 10, glyphs: [{ codePoint: 97, x: 0 }] }],
+    atlas,
+    font: { family: 'Other', sizePx: 24 },
+  });
+  assert.equal(quads.length, 0);
+
+  // 同一图集放入匹配 font 的竖线键字形后，命中正确字形
+  atlas.addGlyph({ key: `Other|400|normal|24|97`, codePoint: 97, width: 13, height: 13, baselineY: 11 });
+  const hit = emitGlyphQuads({
+    lines: [{ baselineY: 10, glyphs: [{ codePoint: 97, x: 0 }] }],
+    atlas,
+    font: { family: 'Other', sizePx: 24 },
+  });
+  assert.equal(hit.length, 1);
+  assert.equal(hit[0].w, 13);
+});
+
+test('P1-3: keyResolver and explicit matching keys continue to resolve glyphs with font provided', () => {
+  const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64 });
+  atlas.addGlyph({ key: 'resolved-key', codePoint: 97, width: 9, height: 9 });
+  const viaResolver = emitGlyphQuads({
+    lines: [{ baselineY: 10, glyphs: [{ codePoint: 97, x: 0 }] }],
+    atlas,
+    font: { family: 'Other', sizePx: 24 },
+    keyResolver: () => 'resolved-key',
+  });
+  assert.equal(viaResolver.length, 1);
+  assert.equal(viaResolver[0].key, 'resolved-key');
+
+  const viaKey = emitGlyphQuads({
+    lines: [{ baselineY: 10, glyphs: [{ key: 'resolved-key', codePoint: 97, x: 0 }] }],
+    atlas,
+    font: { family: 'Other', sizePx: 24 },
+  });
+  assert.equal(viaKey.length, 1);
+  assert.equal(viaKey[0].w, 9);
+});
+
+// ---------- P2-1.7 回归：evict-lru 失败插入绝不清空已有字形 ----------
+
+test('P2-1.7: evict-lru oversized insert fails before evicting and preserves existing glyphs', () => {
+  const atlas = createGlyphAtlas({ maxWidth: 20, maxHeight: 20, padding: 1, maxPages: 1, overflowPolicy: 'evict-lru' });
+  const keepData = new Uint8Array(14 * 14).fill(7);
+  const keep = atlas.addGlyph({ key: 'keep', width: 14, height: 14, data: keepData });
+  assert.ok(keep);
+  const pageBefore = atlas.getPages()[0];
+  const snapshot = Uint8Array.from(pageBefore.data);
+
+  const huge = atlas.addGlyph({ key: 'huge', width: 25, height: 25 });
+  assert.equal(huge, null);
+  assert.equal(atlas.lastError.code, ATLAS_ADD_ERROR.GLYPH_TOO_LARGE);
+  // 失败插入没有淘汰任何页，原字形与像素缓冲完好
+  assert.equal(atlas.hasGlyph('keep'), true);
+  assert.ok(atlas.getGlyph('keep'));
+  assert.equal(atlas.hasGlyph('huge'), false);
+  assert.equal(atlas.getPages().length, 1);
+  assert.equal(atlas.getPages()[0], pageBefore);
+  assert.deepEqual(atlas.getPages()[0].data, snapshot);
+
+  // 页容量内但需要淘汰的新字形仍按 evict-lru 工作
+  const fresh = atlas.addGlyph({ key: 'fresh', width: 14, height: 14 });
+  assert.ok(fresh);
+  assert.equal(atlas.getPages().length, 1);
+  assert.equal(atlas.hasGlyph('keep'), false);
+  assert.equal(atlas.hasGlyph('fresh'), true);
+  assert.equal(fresh.x, 1);
+  assert.equal(fresh.y, 1);
+});

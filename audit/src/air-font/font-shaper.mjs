@@ -2,11 +2,16 @@
  * air-font 字体整形桥接层（纯 JS，浏览器 / 微信小游戏 / Node 通用）。
  *
  * 封装 audit-font-shaper Rust wasm ABI（fs_* 导出），同时实现可注入的 FontMetricsProvider 接口：
- *   - getAdvance(face, codePoint) -> px advance（number）
+ *   - getAdvance(face, codePoint) -> px advance（number）；也支持 (codePoint, face) 参数顺序（face 可为句柄或描述）
  *   - getKern(face, leftCodePoint, rightCodePoint) -> px kern 调整量（number，可正可负）
  *   - getMetrics(face) -> { unitsPerEm, ascent, descent, lineGap, ... }（px，ascent/descent 均为正幅值）
  *
  * face 参数可以是 openFace 返回的 face 句柄、{ family, sizePx, weight, style } 字体描述，或省略（用当前默认 face）。
+ * codePoint 参数只接受整数 codePoint 或恰好单个 code point 的字符串；多字符字符串（如 'AV'）抛 INVALID_CODE_POINT。
+ * fontMetrics 支持 fontMetrics(faceOrSpec)、fontMetrics(fontBytes, { fontSizePx, faceIndex })（不注册 face、
+ * 不改默认 face 的临时解析）与 fontMetrics(unitsPerEm, ascent, descent, lineGap)（纯数值归一化）三种形态。
+ * 同一份 wasm exports/Instance 被多个 AirFontShaper 包装共享时，wasm 内部的「当前已解析 face」状态通过
+ * WeakMap 挂在共享 exports 上，任何包装切换字体/字号后，其它包装下一次查询会自动重写字节并重解析，绝不串读度量。
  * wasm 实例化不读文件系统：wasm 字节、WebAssembly 命名空间 / Module / Instance 构造器或 instantiate 函数均由调用方注入。
  */
 
@@ -56,6 +61,56 @@ const FACE_REC = Symbol('airFontFaceRecord');
 const MAX_CODE_POINT = 0x10ffff;
 const MAX_U32 = 0xffffffff;
 
+// 同一份 wasm exports（同一 engine 实例 / 线性内存）可能被多个 AirFontShaper 包装共享：
+// 引擎内部只有一个全局「当前已解析 face」状态，因此加载状态必须挂在 exports 对象上共享，
+// 不能让各包装各自缓存「我已解析」——否则包装 A 会读到包装 B 解析的另一份字体度量。
+const SHARED_WASM_STATE = new WeakMap();
+let nextGlobalFaceId = 1;
+
+function allocateFaceId() {
+  const id = nextGlobalFaceId;
+  nextGlobalFaceId += 1;
+  return id;
+}
+
+function getSharedWasmState(exportsObj) {
+  let state = SHARED_WASM_STATE.get(exportsObj);
+  if (!state) {
+    state = { faceId: null, sizePx: null, inputOwner: null, loaded: false };
+    SHARED_WASM_STATE.set(exportsObj, state);
+  }
+  return state;
+}
+
+function normalizeMetricTuple(unitsPerEm, ascent, descent, lineGap) {
+  const upemNum = Number(unitsPerEm);
+  const ascNum = Number(ascent);
+  const descNum = Number(descent);
+  const gapNum = Number(lineGap);
+  return {
+    unitsPerEm: Number.isFinite(upemNum) && upemNum > 0 ? upemNum : 1000,
+    ascent: Math.abs(Number.isFinite(ascNum) ? ascNum : 0),
+    descent: Math.abs(Number.isFinite(descNum) ? descNum : 0),
+    lineGap: Number.isFinite(gapNum) ? gapNum : 0,
+  };
+}
+
+function resolveFaceOptions(optionsOrSize) {
+  let opts;
+  if (typeof optionsOrSize === 'number') opts = { fontSizePx: optionsOrSize };
+  else if (optionsOrSize && typeof optionsOrSize === 'object') opts = optionsOrSize;
+  else opts = {};
+  const faceIndex = opts.faceIndex !== undefined ? Number(opts.faceIndex) : 0;
+  if (!Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex > MAX_U32) {
+    throw new FontShaperError(`faceIndex must be a uint32 integer, got ${String(opts.faceIndex)}`, FONT_SHAPER_ERROR.FACE_PARSE_FAILED);
+  }
+  const sizePx = opts.fontSizePx !== undefined ? Number(opts.fontSizePx) : (opts.sizePx !== undefined ? Number(opts.sizePx) : 16);
+  if (!Number.isFinite(sizePx) || sizePx <= 0) {
+    throw new FontShaperError(`fontSizePx must be a positive finite number, got ${String(opts.fontSizePx !== undefined ? opts.fontSizePx : opts.sizePx)}`, FONT_SHAPER_ERROR.INVALID_FONT_SIZE);
+  }
+  return { faceIndex, sizePx, opts };
+}
+
 export class FontShaperError extends Error {
   constructor(message, code = FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED, details = undefined) {
     super(message);
@@ -93,7 +148,10 @@ export function validateFontShaperExports(exportsObj) {
 
 function normalizeCodePoint(value) {
   if (typeof value === 'string' && value.length > 0) {
-    const cp = value.codePointAt(0);
+    const cps = Array.from(value);
+    // 只接受恰好单个 code point 的字符串（'A'、'😀'）；多字符字符串如 'AV' 必须被拒绝而不是静默取首字符
+    if (cps.length !== 1) return -1;
+    const cp = cps[0].codePointAt(0);
     return cp !== undefined && cp <= MAX_CODE_POINT ? cp : -1;
   }
   if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_CODE_POINT) {
@@ -353,11 +411,9 @@ export class AirFontShaper {
     this.face = null;
     this.lastErrorCode = 0;
     this._faces = [];
-    this._nextFaceId = 1;
     this._defaultFace = null;
-    this._wasmFaceKey = null;
-    this._inputOwner = null;
     this._disposed = false;
+    this._shared = getSharedWasmState(exportsObj);
   }
 
   _assertAlive() {
@@ -383,21 +439,25 @@ export class AirFontShaper {
     if (!Number.isFinite(sizePx) || sizePx <= 0) {
       throw new FontShaperError(`fontSizePx must be a positive finite number, got ${String(sizePx)}`, FONT_SHAPER_ERROR.INVALID_FONT_SIZE);
     }
-    const wasmKey = `${faceRec.id}:${sizePx}`;
-    if (this._wasmFaceKey === wasmKey) {
+    // 加载状态挂在共享 exports（wasm engine 实例）上：同一 instance 的多个包装互相可见，绝不各自以为「已解析」
+    const state = this._shared;
+    const owner = `font:${faceRec.id}`;
+    if (state.loaded && state.faceId === faceRec.id && state.sizePx === sizePx && state.inputOwner === owner) {
       const cached = faceRec.metricsBySize.get(sizePx);
       if (cached) return cached;
     }
-    const owner = `font:${faceRec.id}`;
-    if (this._inputOwner !== owner) {
+    if (state.inputOwner !== owner) {
       this._writeBytesToInput(faceRec.bytes);
-      this._inputOwner = owner;
+      state.inputOwner = owner;
     }
+    state.loaded = false;
     const rc = this.exports.fs_parse_face(faceRec.faceIndex >>> 0, sizePx);
     this.lastErrorCode = rc;
     if (rc !== 0) {
-      this._wasmFaceKey = null;
-      this._inputOwner = null;
+      state.loaded = false;
+      state.faceId = null;
+      state.sizePx = null;
+      state.inputOwner = null;
       throw new FontShaperError(`fs_parse_face failed with native error code ${rc}`, FONT_SHAPER_ERROR.FACE_PARSE_FAILED, {
         nativeCode: rc,
         parseErrorCode: rc,
@@ -436,8 +496,10 @@ export class AirFontShaper {
       faceIndex: faceRec.faceIndex,
     };
     faceRec.metricsBySize.set(sizePx, metrics);
-    this._wasmFaceKey = wasmKey;
-    this._inputOwner = owner;
+    state.faceId = faceRec.id;
+    state.sizePx = sizePx;
+    state.inputOwner = owner;
+    state.loaded = true;
     return metrics;
   }
 
@@ -450,32 +512,22 @@ export class AirFontShaper {
   openFace(fontBytesOrSpec, optionsOrSize = {}) {
     this._assertAlive();
     let bytesInput = fontBytesOrSpec;
-    let opts = optionsOrSize;
+    let optsInput = optionsOrSize;
     if (fontBytesOrSpec && typeof fontBytesOrSpec === 'object' && !isByteSource(fontBytesOrSpec)) {
-      opts = fontBytesOrSpec;
-      bytesInput = opts.bytes !== undefined ? opts.bytes : (opts.fontBytes !== undefined ? opts.fontBytes : opts.data);
-    } else if (typeof optionsOrSize === 'number') {
-      opts = { fontSizePx: optionsOrSize };
-    } else {
-      opts = optionsOrSize && typeof optionsOrSize === 'object' ? optionsOrSize : {};
+      const spec = fontBytesOrSpec;
+      bytesInput = spec.bytes !== undefined ? spec.bytes : (spec.fontBytes !== undefined ? spec.fontBytes : spec.data);
+      optsInput = spec;
     }
 
     const bytes = toUint8Array(bytesInput, 'fontBytes');
     if (bytes.byteLength === 0) {
       throw new FontShaperError('fontBytes must not be empty', FONT_SHAPER_ERROR.INVALID_FONT_BYTES);
     }
-    const faceIndex = opts.faceIndex !== undefined ? Number(opts.faceIndex) : 0;
-    if (!Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex > MAX_U32) {
-      throw new FontShaperError(`faceIndex must be a uint32 integer, got ${String(opts.faceIndex)}`, FONT_SHAPER_ERROR.FACE_PARSE_FAILED);
-    }
-    const sizePx = opts.fontSizePx !== undefined ? Number(opts.fontSizePx) : (opts.sizePx !== undefined ? Number(opts.sizePx) : 16);
-    if (!Number.isFinite(sizePx) || sizePx <= 0) {
-      throw new FontShaperError(`fontSizePx must be a positive finite number, got ${String(sizePx)}`, FONT_SHAPER_ERROR.INVALID_FONT_SIZE);
-    }
+    const { faceIndex, sizePx, opts } = resolveFaceOptions(optsInput);
 
     const resolvedFamily = opts.family !== undefined ? opts.family : (opts.fontFamily !== undefined ? opts.fontFamily : `face-${this._faces.length + 1}`);
     const rec = {
-      id: this._nextFaceId++,
+      id: allocateFaceId(),
       bytes,
       faceIndex,
       family: resolvedFamily,
@@ -583,11 +635,55 @@ export class AirFontShaper {
     return { faceRec: rec, sizePx: effectiveSize };
   }
 
-  fontMetrics(faceOrBytes, maybeOptions) {
-    const faceTarget = isByteSource(faceOrBytes)
-      ? this.openFace(faceOrBytes, maybeOptions || {})
-      : faceOrBytes;
-    const m = this.getMetrics(faceTarget);
+  /**
+   * 读取字体度量（归一化 { unitsPerEm, ascent, descent, lineGap }）。
+   * 支持三种调用形态：
+   *   fontMetrics(faceOrSpec)                     // openFace 句柄 / { family, sizePx } 描述 / 省略（默认 face）
+   *   fontMetrics(fontBytes, { fontSizePx, faceIndex }) // 临时解析字节：不注册 face、不改默认 face / 已注册表
+   *   fontMetrics(unitsPerEm, ascent, descent, lineGap) // 纯数值归一化（ascent/descent 取绝对值）
+   * 说明：fontMetrics(faceOrSpec) 返回的 ascent/descent/lineGap 是 px 值（按 face 的 sizePx）；
+   * 临时解析字节会覆写 wasm 全局已加载 face，因此解析后立即失效共享缓存，后续查询自动按需重解析真实 face。
+   */
+  fontMetrics(faceOrBytes, maybeOptions, maybeDescent, maybeLineGap) {
+    this._assertAlive();
+    if (arguments.length >= 4
+      && typeof faceOrBytes === 'number'
+      && typeof maybeOptions === 'number'
+      && typeof maybeDescent === 'number'
+      && typeof maybeLineGap === 'number') {
+      return normalizeMetricTuple(faceOrBytes, maybeOptions, maybeDescent, maybeLineGap);
+    }
+    if (isByteSource(faceOrBytes)) {
+      const bytes = toUint8Array(faceOrBytes, 'fontBytes');
+      if (bytes.byteLength === 0) {
+        throw new FontShaperError('fontBytes must not be empty', FONT_SHAPER_ERROR.INVALID_FONT_BYTES);
+      }
+      const { faceIndex, sizePx } = resolveFaceOptions(maybeOptions);
+      const tempRec = {
+        id: allocateFaceId(),
+        bytes,
+        faceIndex,
+        family: 'metrics-temp',
+        familyKey: '',
+        weight: 400,
+        style: 'normal',
+        sizePx,
+        metricsBySize: new Map(),
+      };
+      // 不 push 到 this._faces、不改 this._defaultFace / this.face
+      const m = this._ensureFaceSize(tempRec, sizePx);
+      // 临时解析覆写了 wasm 全局 face 状态：清空共享加载标记，后续对已注册 face 的查询会自动重解析
+      this._shared.loaded = false;
+      this._shared.faceId = null;
+      this._shared.sizePx = null;
+      return {
+        unitsPerEm: m.unitsPerEm,
+        ascent: m.ascent,
+        descent: m.descent,
+        lineGap: m.lineGap,
+      };
+    }
+    const m = this.getMetrics(faceOrBytes);
     return {
       unitsPerEm: m.unitsPerEm,
       ascent: m.ascent,
@@ -617,9 +713,10 @@ export class AirFontShaper {
     if (arguments.length >= 2) {
       // 支持 (face, codePoint) 与 (codePoint, font) 两种参数顺序
       const firstIsCp = typeof faceOrCodePoint === 'number'
-        || (typeof faceOrCodePoint === 'string' && faceOrCodePoint.length > 0 && Array.from(faceOrCodePoint).length === 1);
+        || (typeof faceOrCodePoint === 'string' && Array.from(faceOrCodePoint).length === 1);
       const secondIsFaceLike = maybeCodePoint && typeof maybeCodePoint === 'object';
-      if (firstIsCp && secondIsFaceLike && !(maybeCodePoint[FACE_REC])) {
+      if (firstIsCp && secondIsFaceLike) {
+        // (codePoint, face)：face 可以是 font spec 对象，也可以是 openFace 返回的句柄（含 FACE_REC 内部记录）
         cpInput = faceOrCodePoint;
         faceTarget = maybeCodePoint;
       } else {
@@ -684,7 +781,8 @@ export class AirFontShaper {
       const dv = new DataView(this.memory.buffer, ptr, byteCount);
       for (let i = 0; i < count; i += 1) dv.setUint32(i * 4, cps[i] >>> 0, true);
     }
-    this._inputOwner = 'cps';
+    this._shared.inputOwner = 'cps';
+    this._shared.loaded = false;
 
     const writtenRaw = this.exports.fs_fill_advances(count >>> 0) >>> 0;
     const written = Math.min(writtenRaw, count);
@@ -696,7 +794,6 @@ export class AirFontShaper {
     if (written > 0) {
       result.set(new Float32Array(this.memory.buffer, outPtr, written), 0);
     }
-    this._wasmFaceKey = null; // input buffer now holds cps; force clean re-open on next face query if needed
     return result;
   }
 
@@ -758,9 +855,9 @@ export class AirFontShaper {
       const dv = new DataView(this.memory.buffer, ptr, byteCount);
       for (let i = 0; i < cps.length; i += 1) dv.setUint32(i * 4, cps[i] >>> 0, true);
     }
-    this._inputOwner = 'cps';
+    this._shared.inputOwner = 'cps';
+    this._shared.loaded = false;
     const code = fn.call(this.exports, cps.length >>> 0);
-    this._wasmFaceKey = null;
     return { code, ok: code === SHAPING_OK, reason: shapingReasonForCode(code) };
   }
 
@@ -794,11 +891,15 @@ export class AirFontShaper {
 
   dispose() {
     this._disposed = true;
+    const state = this._shared;
+    if (state.faceId !== null && this._faces.some((rec) => rec.id === state.faceId)) {
+      state.loaded = false;
+      state.faceId = null;
+      state.sizePx = null;
+    }
     this._faces.length = 0;
     this._defaultFace = null;
     this.face = null;
-    this._wasmFaceKey = null;
-    this._inputOwner = null;
   }
 }
 

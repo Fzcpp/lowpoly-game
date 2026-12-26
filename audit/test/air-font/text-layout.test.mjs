@@ -523,3 +523,281 @@ test('isCjkCodePoint covers CJK ideographs and kana and excludes ASCII', () => {
   assert.equal(isCjkCodePoint('한'.codePointAt(0)), true);
   assert.equal(isCjkCodePoint('A'.codePointAt(0)), false);
 });
+
+// ---------- P1-1 回归：软折行禁则不丢字 + glyph.char 恒定义 ----------
+
+function stripWhitespace(s) {
+  let out = '';
+  for (const ch of s) if (!/\s/.test(ch)) out += ch;
+  return out;
+}
+
+function assertGlyphInvariants(result, label = '') {
+  let totalGlyphs = 0;
+  for (let li = 0; li < result.lines.length; li += 1) {
+    const line = result.lines[li];
+    assert.equal(line.lineIndex, li, `${label} lineIndex`);
+    assert.equal(line.text, line.glyphs.map((g) => g.char).join(''), `${label} line.text must equal glyph chars`);
+    let widthSum = 0;
+    for (let gi = 0; gi < line.glyphs.length; gi += 1) {
+      const g = line.glyphs[gi];
+      assert.equal(typeof g.char, 'string', `${label} glyph char must be a string`);
+      assert.equal(g.char, String.fromCodePoint(g.codePoint), `${label} glyph char must match codePoint ${g.codePoint}`);
+      assert.equal(g.lineIndex, li, `${label} glyph lineIndex`);
+      if (gi > 0) {
+        const prev = line.glyphs[gi - 1];
+        assert.ok(Math.abs((g.x - prev.x) - prev.advancePx) < 1e-6, `${label} glyph x progression`);
+      }
+      widthSum += g.advancePx;
+    }
+    assert.ok(Math.abs(line.width - widthSum) < 1e-6, `${label} line.width must equal sum(advancePx)`);
+    totalGlyphs += line.glyphs.length;
+  }
+  assert.equal(result.glyphCount, totalGlyphs, `${label} glyphCount`);
+  assert.equal(result.rect.height, result.lines.length * result.lineHeightPx, `${label} rect.height`);
+}
+
+test('P1-1: soft wrap never deletes punctuation before prohibited line-start after a space', () => {
+  const cases = [
+    { text: '你好 ，世界', maxWidth: 36, mustContain: ['，'], expectedLines: ['你好 ，', '世界'] },
+    { text: 'hello , world', maxWidth: 40, mustContain: [','], expectedLines: ['hello ,', 'world'] },
+    { text: '你好 。世界', maxWidth: 40, mustContain: ['。'], expectedLines: ['你好 。', '世界'] },
+    { text: '你好 ，。世界', maxWidth: 36, mustContain: ['，', '。'], expectedLines: ['你好 ，。', '世界'] },
+  ];
+  for (const c of cases) {
+    const r = layoutText({
+      text: c.text,
+      maxWidth: c.maxWidth,
+      font: { sizePx: 16 },
+      lineHeightPx: 20,
+      metricsProvider: makeFakeProvider(),
+    });
+    assert.deepEqual(r.lines.map((l) => l.text), c.expectedLines, `lines for ${c.text}`);
+    const joinedText = r.lines.map((l) => l.text).join('');
+    const joinedGlyphs = r.lines.flatMap((l) => l.glyphs.map((g) => g.char)).join('');
+    assert.equal(joinedGlyphs, joinedText, 'glyph chars must reconstruct line texts');
+    for (const ch of c.mustContain) {
+      assert.ok(joinedText.includes(ch), `punctuation ${ch} must be preserved for ${c.text}, got ${JSON.stringify(r.lines.map((l) => l.text))}`);
+    }
+    assert.equal(stripWhitespace(joinedText), stripWhitespace(c.text), `non-whitespace characters preserved for ${c.text}`);
+    assertGlyphInvariants(r, c.text);
+  }
+});
+
+test('P1-1: every output glyph has char === String.fromCodePoint(codePoint) including astral code points', () => {
+  const r = layoutText({
+    text: 'A😀中',
+    font: { sizePx: 16 },
+    metricsProvider: makeFakeProvider(),
+  });
+  const glyphs = r.lines[0].glyphs;
+  assert.deepEqual(glyphs.map((g) => g.codePoint), [65, 128512, 20013]);
+  assert.deepEqual(glyphs.map((g) => g.char), ['A', '😀', '中']);
+  for (const g of glyphs) {
+    assert.equal(g.char, String.fromCodePoint(g.codePoint));
+    assert.equal(typeof g.char, 'string');
+  }
+  assertGlyphInvariants(r, 'A😀中');
+});
+
+test('P1-1 fuzz: joining lines and glyphs preserves all non-collapsed characters across whitespace modes', () => {
+  const makeRng = (seed) => {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  const alphabet = ['你', '好', '世', '界', '中', 'a', 'b', 'c', ' ', ' ', '，', '。', '、', '！', '(', ')', '\n', '\t', '😀', 'é', '.'];
+  const modes = ['normal', 'pre-wrap', 'pre-line', 'pre', 'nowrap'];
+  const maxWidths = [8, 20, 36, 50, 100, Infinity];
+  const spacings = [0, 2, -1, 0.5];
+  const aligns = ['left', 'center', 'right'];
+  const provider = makeFakeProvider();
+  const rng = makeRng(514514);
+  for (const mode of modes) {
+    for (let iter = 0; iter < 160; iter += 1) {
+      const len = Math.floor(rng() * 36);
+      let text = '';
+      for (let k = 0; k < len; k += 1) text += alphabet[Math.floor(rng() * alphabet.length)];
+      const maxWidth = maxWidths[Math.floor(rng() * maxWidths.length)];
+      const letterSpacing = spacings[Math.floor(rng() * spacings.length)];
+      const textAlign = aligns[Math.floor(rng() * aligns.length)];
+      const r = layoutText({
+        text,
+        font: { sizePx: 16 },
+        whiteSpace: mode,
+        maxWidth,
+        letterSpacing,
+        textAlign,
+        lineHeightPx: 20,
+        metricsProvider: provider,
+      });
+      const label = `mode=${mode} iter=${iter} text=${JSON.stringify(text)} maxWidth=${maxWidth}`;
+      assertGlyphInvariants(r, label);
+      assert.ok(r.lines.length >= 1, `${label} at least one line`);
+      const normalized = text.replace(/\r\n?/g, '\n');
+      const joined = r.lines.map((l) => l.text).join('');
+      if (mode === 'pre') {
+        assert.equal(r.lines.map((l) => l.text).join('\n'), normalized, `${label} pre preserves all characters and newlines`);
+      } else if (mode === 'pre-wrap') {
+        assert.equal(joined, normalized.replace(/\n/g, ''), `${label} pre-wrap preserves all characters`);
+      } else {
+        assert.equal(stripWhitespace(joined), stripWhitespace(normalized), `${label} preserves all non-whitespace characters`);
+      }
+      if (mode === 'normal') {
+        for (let li = 1; li < r.lines.length; li += 1) {
+          const t = r.lines[li].text;
+          if (t.length > 0) {
+            assert.equal(isProhibitLineStart(t.codePointAt(0)), false, `${label} line ${li} must not start with prohibited punctuation: ${JSON.stringify(t)}`);
+          }
+        }
+      }
+    }
+  }
+});
+
+// ---------- P2-1 回归：WHITE_SPACE 枚举 / tab / 硬换行计数 / letterSpacing / lineHeightPx ----------
+
+test('P2-1.1: all numeric WHITE_SPACE enum values 0..4 map to the correct mode', () => {
+  const expectedModes = {
+    [WHITE_SPACE.NORMAL]: 'normal',
+    [WHITE_SPACE.NOWRAP]: 'nowrap',
+    [WHITE_SPACE.PRE]: 'pre',
+    [WHITE_SPACE.PRE_WRAP]: 'pre-wrap',
+    [WHITE_SPACE.PRE_LINE]: 'pre-line',
+  };
+  assert.deepEqual(Object.keys(expectedModes).map(Number).sort(), [0, 1, 2, 3, 4]);
+  const sample = 'a   b\nc';
+  for (const [numericValue, mode] of Object.entries(expectedModes)) {
+    const r = layoutText({
+      text: sample,
+      font: { sizePx: 16 },
+      whiteSpace: Number(numericValue),
+      maxWidth: 300,
+      lineHeightPx: 20,
+      metricsProvider: makeFakeProvider(),
+    });
+    assert.equal(r.whiteSpace, mode, `WHITE_SPACE ${numericValue} must map to ${mode}`);
+    if (mode === 'normal') {
+      assert.deepEqual(r.lines.map((l) => l.text), ['a b c']);
+    } else if (mode === 'nowrap') {
+      assert.deepEqual(r.lines.map((l) => l.text), ['a b c']);
+      assert.equal(r.lines.length, 1);
+    } else if (mode === 'pre') {
+      assert.deepEqual(r.lines.map((l) => l.text), ['a   b', 'c']);
+    } else if (mode === 'pre-wrap') {
+      assert.deepEqual(r.lines.map((l) => l.text), ['a   b', 'c']);
+      // pre-wrap 仍允许按 maxWidth 软折行
+      const wrapped = layoutText({
+        text: 'aa bb',
+        font: { sizePx: 16 },
+        whiteSpace: WHITE_SPACE.PRE_WRAP,
+        maxWidth: 30,
+        metricsProvider: makeFakeProvider(),
+      });
+      assert.ok(wrapped.lines.length >= 2, 'PRE_WRAP must wrap on width');
+    } else if (mode === 'pre-line') {
+      assert.deepEqual(r.lines.map((l) => l.text), ['a b', 'c']);
+    }
+  }
+});
+
+test('P2-1.2: tabs are preserved verbatim in pre and pre-wrap, not converted to spaces', () => {
+  for (const ws of ['pre', 'pre-wrap']) {
+    const r = layoutText({
+      text: 'a\tb',
+      font: { sizePx: 16 },
+      whiteSpace: ws,
+      lineHeightPx: 20,
+      metricsProvider: makeFakeProvider(),
+    });
+    assert.equal(r.lines.length, 1);
+    assert.equal(r.lines[0].text, 'a\tb', `${ws} line text must keep tab`);
+    assert.deepEqual(r.lines[0].glyphs.map((g) => g.codePoint), [97, 9, 98]);
+    assert.deepEqual(r.lines[0].glyphs.map((g) => g.char), ['a', '\t', 'b']);
+    assert.equal(r.lines[0].glyphs[1].advancePx, 10); // fake provider: cp 9 (not 32) -> 10
+    assertGlyphInvariants(r, ws);
+  }
+  // normal / pre-line 折叠 tab 为空格
+  const normal = layoutText({ text: 'a\tb', font: { sizePx: 16 }, whiteSpace: 'normal', metricsProvider: makeFakeProvider() });
+  assert.equal(normal.lines[0].text, 'a b');
+  assert.deepEqual(normal.lines[0].glyphs.map((g) => g.codePoint), [97, 32, 98]);
+  const preLine = layoutText({ text: 'a\tb', font: { sizePx: 16 }, whiteSpace: 'pre-line', metricsProvider: makeFakeProvider() });
+  assert.equal(preLine.lines[0].text, 'a b');
+  assert.deepEqual(preLine.lines[0].glyphs.map((g) => g.codePoint), [97, 32, 98]);
+});
+
+test('P2-1.3: hard-break terminated lines are counted for pre / pre-wrap / pre-line', () => {
+  for (const ws of ['pre', 'pre-wrap', 'pre-line']) {
+    const nl = layoutText({ text: '\n', font: { sizePx: 16 }, whiteSpace: ws, lineHeightPx: 20, metricsProvider: makeFakeProvider() });
+    assert.deepEqual(nl.lines.map((l) => l.text), ['', ''], `${ws} "\\n" => 2 lines`);
+    assert.equal(nl.rect.height, 40, `${ws} "\\n" rect.height`);
+
+    const aNN = layoutText({ text: 'a\n\n', font: { sizePx: 16 }, whiteSpace: ws, lineHeightPx: 20, metricsProvider: makeFakeProvider() });
+    assert.deepEqual(aNN.lines.map((l) => l.text), ['a', '', ''], `${ws} "a\\n\\n" => 3 lines`);
+    assert.equal(aNN.rect.height, 60, `${ws} "a\\n\\n" rect.height`);
+
+    const NN = layoutText({ text: '\n\n', font: { sizePx: 16 }, whiteSpace: ws, lineHeightPx: 20, metricsProvider: makeFakeProvider() });
+    assert.deepEqual(NN.lines.map((l) => l.text), ['', '', ''], `${ws} "\\n\\n" => 3 lines`);
+    assert.equal(NN.rect.height, 60, `${ws} "\\n\\n" rect.height`);
+
+    const aN = layoutText({ text: 'a\n', font: { sizePx: 16 }, whiteSpace: ws, lineHeightPx: 20, metricsProvider: makeFakeProvider() });
+    assert.deepEqual(aN.lines.map((l) => l.text), ['a', ''], `${ws} "a\\n" => 2 lines`);
+  }
+  // pre-line 尾随仅可折叠空格仍保留被硬换行开启的空行
+  const trailingSpaces = layoutText({ text: 'a\n   ', font: { sizePx: 16 }, whiteSpace: 'pre-line', lineHeightPx: 20, metricsProvider: makeFakeProvider() });
+  assert.deepEqual(trailingSpaces.lines.map((l) => l.text), ['a', '']);
+  const onlySpacesBeforeNl = layoutText({ text: '   \n   ', font: { sizePx: 16 }, whiteSpace: 'pre-line', lineHeightPx: 20, metricsProvider: makeFakeProvider() });
+  assert.deepEqual(onlySpacesBeforeNl.lines.map((l) => l.text), ['', '']);
+});
+
+test('P2-1.4: letterSpacing is applied uniformly to all glyph advances including spaces inside a line', () => {
+  const r = layoutText({
+    text: 'a b',
+    font: { sizePx: 16 },
+    letterSpacing: 5,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(r.lines.length, 1);
+  assert.deepEqual(r.lines[0].glyphs.map((g) => g.advancePx), [15, 9, 15]);
+  assert.deepEqual(r.lines[0].glyphs.map((g) => g.x), [0, 15, 24]);
+  assert.equal(r.lines[0].width, 39);
+  assert.equal(r.rect.width, 39);
+});
+
+test('P2-1.5: lineHeightPx is strictly pixels; unitless multiplier only applies to lineHeight', () => {
+  const px = layoutText({
+    text: 'a',
+    font: { sizePx: 16 },
+    lineHeightPx: 2,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(px.lineHeightPx, 2);
+  assert.equal(px.lines[0].height, 2);
+  assert.equal(px.rect.height, 2);
+  // baseline = 0 + (2 - 16)/2 + 12 = 5
+  assert.equal(px.lines[0].baselineY, 5);
+
+  const mult = layoutText({
+    text: 'a',
+    font: { sizePx: 16 },
+    lineHeight: 2,
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(mult.lineHeightPx, 32);
+  assert.equal(mult.lines[0].height, 32);
+  assert.equal(mult.rect.height, 32);
+
+  // 字符串 px 单位同样不做倍数魔法
+  const pxStr = layoutText({
+    text: 'a',
+    font: { sizePx: 16 },
+    lineHeightPx: '2px',
+    metricsProvider: makeFakeProvider(),
+  });
+  assert.equal(pxStr.lineHeightPx, 2);
+});

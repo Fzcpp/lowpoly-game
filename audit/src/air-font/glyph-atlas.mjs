@@ -10,15 +10,36 @@
  *     'fail'      : 不淘汰已有字形；超出 maxPages 或字形大于页容量时返回 null，并可由 lastError 读取结构化原因
  *                   （code='max-pages' | 'glyph-too-large' | 'invalid-glyph'）。
  *                   注意：超 maxPages 失败返回 null 是与契约一致的「返回失败」形态，不抛未捕获异常。
- *     'evict-lru' : 仅在页数已达 maxPages 且仍有空闲页可复用时（或专用复用开关开启时）按 lastUsed 淘汰最久未用字形；
- *                   默认关闭复用已有页内洞位（shelf 是追加式分配，洞位不回收），因此 'evict-lru' 只会清空最旧的非 preset 页
- *                   并把该页全部字形重新放回货架末尾（保证不会把其它仍被引用的同页字形弄丢坐标）。
+ *     'evict-lru' : 仅在页数已达 maxPages 时按 lastUsed 淘汰最久未用的非 preset 页（整页清空后重建 shelf，
+ *                   保证该页旧 key 一起失效、绝不留下悬空 UV），再把新字形放到清空后的页上。
  *                   preset（离线预烘焙导入）页永不自动淘汰。
+ *                   页容量上限（glyph-too-large）校验在淘汰任何页之前完成：放不进空白页的字形直接失败，
+ *                   绝不因为一次失败的插入而清空已有缓存字形。
  * - 离线预烘焙页：loadPresetPage({ width, height, format, data, glyphs, source }) 原样保留页尺寸与像素缓冲，
  *   glyphs 可以是数组 [{ key, x, y, width, height, bearingX, baselineY, advancePx, ... }] 或 Map/Object。
- * - quad 基线对齐：emitGlyphQuads 中 baselineScreenY = lineTop + line.baselineY（或直接 line.baselineY / baselineScreenY / baseline），
- *   quadTop = baselineScreenY - baselineY（baselineY 为 addGlyph 传入的字形基线到字形位图顶部的距离，向下为正），
- *   quadLeft = penScreenX + bearingX。
+ * - 字形度量有两种等价写法（统一折算成 record.penOffsetX 供 emitGlyphQuads 使用）：
+ *     1. 常规（addGlyph / 离线烘焙）：bearingX 是左缘偏移（LSB，pen 原点到位图左缘），baselineY 是位图顶部到基线的距离；
+ *        quadLeft = penScreenX + bearingX，quadTop = baselineScreenY - baselineY。
+ *        等价写法：anchorX = -bearingX（pen 原点在位图内的 x），anchorY = baselineY。
+ *     2. 平台栅格化器（AirHostPlatform.rasterizeGlyph，见 M519 browser-glyph-rasterizer）：返回的 bearingX / baselineY 是
+ *        pen 原点（基线左端）在位图内的锚点坐标 (padding, height - padding)；
+ *        因此位图左上角必须放在 (penX - bearingX, baselineScreenY - baselineY)：
+ *        addGlyphFromPlatform 记录 anchorX = raster.bearingX、anchorY = raster.baselineY、penOffsetX = -anchorX。
+ *        整合校验：quad.x + raster.bearingX === penScreenX，quad.y + raster.baselineY === baselineScreenY。
+ *     record.advancePx：addGlyph 未给 advancePx 时历史回退为位图 width；addGlyphFromPlatform 绝不回退为 width，
+ *     而是按 extra.advancePx → raster.advancePx/advance → extra.metricsProvider(或 extra.shaper).getAdvance(font, cp)
+ *     依次解析，全部缺失时记为 null（advanceSource='unresolved'），由上层用 FontShaper 度量补全。
+ * - 平台图集 key 约定：与 M519 rasterizer 对齐使用竖线格式 `${family}|${weight}|${style}|${sizePx}|${codePoint}`；
+ *   若 raster 结果自带 key 且未显式传 extra.key，则以 raster.key 为准并把预算 key 记为别名，
+ *   getGlyph/hasGlyph/emitGlyphQuads 同时接受竖线与历史冒号格式。
+ * - 查找语义（P1-3）：
+ *     getGlyph(key) 先精确命中（含别名），仅当 key 是整数 codePoint 或「恰好单个 code point 的字符串」时才按 codePoint 回查；
+ *     多字符任意字符串（如 'missing'）永不回退，未命中返回 null。hasGlyph 与 getGlyph 完全一致。
+ *     emitGlyphQuads 在 glyph.key 显式给出时严格按该 key 查找；显式给出 font 时只接受与该 font 精确匹配的 key，
+ *     未命中即视为 missing（skipMissing 跳过），绝不按裸 codePoint 回退到其它字号/字体或其它字符的字形。
+ * - quad 基线对齐：emitGlyphQuads 中 baselineScreenY = originY + line.baselineY（layoutText 的 baselineY 即相对文本块顶部的基线 y），
+ *   quadTop = baselineScreenY - baselineY（record.baselineY 是位图顶部到基线的距离，向下为正），
+ *   quadLeft = penScreenX + penOffsetX（常规字形 penOffsetX = bearingX；平台栅格化字形 penOffsetX = -anchorX）。
  * - 采样提示（对接 air-render / air-texture）：format='r8' 时 WebGL2 用 gl.R8 + gl.RED 上传，shader 必须采样 .r（红色通道）
  *   作为 alpha/coverage，而不是 .a（R8 采样得到 (r, 0, 0, 1)）；format='rgba8' 时采样 .a 或预乘 alpha。
  * - emitGlyphQuads 除契约字段 { x, y, w, h, u0, v0, u1, v1, color, clipRect } 外，附带非破坏性的 pageIndex、codePoint、key，
@@ -71,10 +92,21 @@ function toNonNegInt(value, fallback) {
   return Math.floor(n);
 }
 
-function codePointKey(cp) {
-  if (typeof cp === 'number' && Number.isInteger(cp)) return `cp:${cp}`;
-  if (typeof cp === 'string' && cp.length > 0) return `cp:${cp.codePointAt(0)}`;
+// codePoint 回查只接受整数 codePoint 或恰好单个 code point 的字符串；多字符字符串返回 null。
+function lookupCodePoint(key) {
+  if (typeof key === 'number') {
+    return Number.isInteger(key) && key >= 0 && key <= 0x10ffff ? key : null;
+  }
+  if (typeof key === 'string' && key.length > 0) {
+    const cps = Array.from(key);
+    if (cps.length === 1) return cps[0].codePointAt(0);
+  }
   return null;
+}
+
+function codePointKey(cp) {
+  const n = lookupCodePoint(cp);
+  return n === null ? null : `cp:${n}`;
 }
 
 function makeContractObject(enumerableFields, extraFields) {
@@ -91,6 +123,57 @@ function createBlankShelfState(pad) {
     cursorY: pad,
     shelfHeight: 0,
   };
+}
+
+// 与 M519 browser-glyph-rasterizer 的 normalizeFontDescriptor 保持同口径：
+// family 必填非空字符串（缺省 'font'）、weight 取正数否则 400、style 非空字符串否则 'normal'、sizePx 缺省 16。
+function fontFields(font) {
+  const f = font && typeof font === 'object' ? font : {};
+  const rawFamily = f.family !== undefined && f.family !== null && f.family !== '' ? f.family
+    : (f.fontFamily !== undefined && f.fontFamily !== null && f.fontFamily !== '' ? f.fontFamily : 'font');
+  const family = String(rawFamily);
+  const weightNum = Number(f.weight);
+  const weight = Number.isFinite(weightNum) && weightNum > 0 ? weightNum : 400;
+  const style = typeof f.style === 'string' && f.style.length > 0 ? f.style : 'normal';
+  const sizeNum = f.sizePx !== undefined ? Number(f.sizePx) : (f.fontSizePx !== undefined ? Number(f.fontSizePx) : 16);
+  const sizePx = Number.isFinite(sizeNum) && sizeNum > 0 ? sizeNum : 16;
+  return { family, weight, style, sizePx };
+}
+
+// 与 M519 browser-glyph-rasterizer 的 key 格式一致（竖线分隔）；冒号格式作为历史兼容候选。
+function platformKeyFor(font, cp) {
+  const { family, weight, style, sizePx } = fontFields(font);
+  if (font && font.keyPrefix !== undefined) return `${font.keyPrefix}|${cp}`;
+  if (font && font.cacheKey !== undefined) return `${font.cacheKey}|${cp}`;
+  return `${family}|${weight}|${style}|${sizePx}|${cp}`;
+}
+
+function fontKeyCandidates(font, cp) {
+  const { family, weight, style, sizePx } = fontFields(font);
+  const cands = [];
+  if (font && font.keyPrefix !== undefined) cands.push(`${font.keyPrefix}|${cp}`, `${font.keyPrefix}:${cp}`);
+  if (font && font.cacheKey !== undefined) cands.push(`${font.cacheKey}|${cp}`, `${font.cacheKey}:${cp}`);
+  cands.push(`${family}|${weight}|${style}|${sizePx}|${cp}`);
+  cands.push(`${family}:${weight}:${style}:${sizePx}:${cp}`);
+  return cands;
+}
+
+function resolvePlatformAdvance(raster, font, cp, extra) {
+  const finite = (v) => v !== undefined && v !== null && Number.isFinite(Number(v));
+  if (finite(extra.advancePx)) return { advancePx: Number(extra.advancePx), advanceSource: 'option' };
+  if (finite(raster.advancePx)) return { advancePx: Number(raster.advancePx), advanceSource: 'raster' };
+  if (finite(raster.advance)) return { advancePx: Number(raster.advance), advanceSource: 'raster' };
+  const provider = extra.metricsProvider || extra.fontMetricsProvider || extra.shaper
+    || (font && typeof font.getAdvance === 'function' ? font : null);
+  if (provider && typeof provider.getAdvance === 'function') {
+    try {
+      const raw = provider.getAdvance.length >= 2 ? provider.getAdvance(font, cp) : provider.getAdvance(cp);
+      if (finite(raw)) return { advancePx: Number(raw), advanceSource: 'metrics-provider' };
+    } catch (err) {
+      // 度量 provider 失败不阻断栅格化；advancePx 记为 unresolved 由上层补全
+    }
+  }
+  return { advancePx: null, advanceSource: 'unresolved' };
 }
 
 export function createGlyphAtlas(options = {}) {
@@ -114,6 +197,7 @@ export function createGlyphAtlas(options = {}) {
 
   const pages = [];
   const glyphs = new Map();
+  const aliases = new Map();
   const placements = [];
   let clock = 0;
   let lastError = null;
@@ -177,7 +261,35 @@ export function createGlyphAtlas(options = {}) {
     clock += 1;
     const inferredCp = entry.codePoint !== undefined
       ? entry.codePoint
-      : (typeof key === 'number' && Number.isInteger(key) ? key : (typeof key === 'string' && Array.from(key).length === 1 ? key.codePointAt(0) : undefined));
+      : lookupCodePoint(key);
+    const rawBearingX = Number(entry.bearingX) || 0;
+    const anchorX = entry.anchorX !== undefined
+      ? (Number(entry.anchorX) || 0)
+      : (entry.penOffsetX !== undefined ? -(Number(entry.penOffsetX) || 0) : -rawBearingX);
+    // penOffsetX：pen 原点到字形位图左缘的偏移（quadLeft = penScreenX + penOffsetX）。
+    // 常规字形 penOffsetX = bearingX（LSB）；平台栅格化字形由 anchorX（位图内笔位）折算为 -anchorX。
+    const penOffsetX = entry.penOffsetX !== undefined
+      ? (Number(entry.penOffsetX) || 0)
+      : (entry.anchorX !== undefined ? -(Number(entry.anchorX) || 0) : rawBearingX);
+    const baselineY = entry.baselineY !== undefined
+      ? (Number(entry.baselineY) || 0)
+      : (entry.anchorY !== undefined ? (Number(entry.anchorY) || 0) : 0);
+    const anchorY = entry.anchorY !== undefined ? (Number(entry.anchorY) || 0) : baselineY;
+
+    let advancePx;
+    let advanceSource = entry.advanceSource;
+    if (entry.advancePx === undefined) {
+      advancePx = width;
+      if (!advanceSource) advanceSource = 'width-fallback';
+    } else if (entry.advancePx === null) {
+      advancePx = null;
+      if (!advanceSource) advanceSource = 'unresolved';
+    } else {
+      const adv = Number(entry.advancePx);
+      advancePx = Number.isFinite(adv) ? adv : null;
+      if (!advanceSource) advanceSource = Number.isFinite(adv) ? 'explicit' : 'unresolved';
+    }
+
     const record = {
       key,
       pageIndex: loc.pageIndex,
@@ -189,11 +301,15 @@ export function createGlyphAtlas(options = {}) {
       v1: loc.v1,
       width: loc.width,
       height: loc.height,
-      bearingX: Number(entry.bearingX) || 0,
-      baselineY: Number(entry.baselineY) || 0,
-      advancePx: entry.advancePx !== undefined ? Number(entry.advancePx) : width,
+      bearingX: rawBearingX,
+      anchorX,
+      anchorY,
+      penOffsetX,
+      baselineY,
+      advancePx,
+      advanceSource,
       codePoint: inferredCp,
-      char: entry.char !== undefined ? entry.char : (inferredCp !== undefined ? String.fromCodePoint(inferredCp) : undefined),
+      char: entry.char !== undefined ? entry.char : (inferredCp !== null && inferredCp !== undefined ? String.fromCodePoint(inferredCp) : undefined),
       lastUsed: clock,
       preset: Boolean(isPreset),
     };
@@ -251,8 +367,12 @@ export function createGlyphAtlas(options = {}) {
       {
         key: rec.key,
         bearingX: rec.bearingX,
+        anchorX: rec.anchorX,
+        anchorY: rec.anchorY,
+        penOffsetX: rec.penOffsetX,
         baselineY: rec.baselineY,
         advancePx: rec.advancePx,
+        advanceSource: rec.advanceSource,
         codePoint: rec.codePoint,
         char: rec.char,
         preset: rec.preset,
@@ -266,8 +386,6 @@ export function createGlyphAtlas(options = {}) {
     if (s.cursorX + width <= page.width - pad && s.cursorY + height <= page.height - pad) {
       const x = s.cursorX;
       const y = s.cursorY;
-      const prevCursorX = s.cursorX;
-      const prevShelfHeight = s.shelfHeight;
       s.cursorX += width + pad;
       s.shelfHeight = Math.max(s.shelfHeight, height);
       return { x, y };
@@ -282,6 +400,11 @@ export function createGlyphAtlas(options = {}) {
     return null;
   }
 
+  // 页容量上限：字形 + 两侧 padding 是否能放进一张空白页（与当前是否满页 / 是否淘汰无关）。
+  function fitsBlankPage(width, height) {
+    return padding + width <= maxWidth - padding && padding + height <= maxHeight - padding;
+  }
+
   function ensureSpaceFor(width, height) {
     // preset 页坐标由外部离线烘焙固定，动态字形只放在非 preset 页上（避免覆盖预烘焙字形）。
     for (let i = pages.length - 1; i >= 0; i -= 1) {
@@ -291,8 +414,10 @@ export function createGlyphAtlas(options = {}) {
       if (spot) return { page: p, spot };
     }
 
+    // 先校验页容量上限，再做任何新建/淘汰：放不进空白页的字形绝不清空已有页。
+    if (!fitsBlankPage(width, height)) return null;
+
     if (pages.length < maxPages) {
-      if (padding + width > maxWidth - padding || padding + height > maxHeight - padding) return null;
       const page = makePage({});
       const spot = tryPlaceOnPage(page, width, height);
       if (spot) return { page, spot };
@@ -301,7 +426,8 @@ export function createGlyphAtlas(options = {}) {
     }
 
     if (overflowPolicy === 'evict-lru') {
-      // 找最旧的一个非 preset 页清空并重建 shelf（保证该页所有旧 key 一起失效，绝不留下悬空 UV）
+      // 找最旧的一个非 preset 页清空并重建 shelf（保证该页所有旧 key 一起失效，绝不留下悬空 UV）；
+      // 上面已确认该字形放得进空白页，因此清空后的 victim 一定能放下，不会出现「淘汰成功但插入失败」。
       let victim = null;
       for (const p of pages) {
         if (p.preset) continue;
@@ -334,6 +460,9 @@ export function createGlyphAtlas(options = {}) {
       glyphs.delete(k);
       const idx = placements.indexOf(rec._placement);
       if (idx >= 0) placements.splice(idx, 1);
+    }
+    for (const [alias, target] of aliases.entries()) {
+      if (staleKeys.includes(target)) aliases.delete(alias);
     }
     page.glyphCount = 0;
     page.shelf = createBlankShelfState(padding);
@@ -373,39 +502,49 @@ export function createGlyphAtlas(options = {}) {
       return recordGlyph(glyph, page, 0, 0, false);
     }
 
+    // 页容量（glyph-too-large）校验前置：失败路径绝不触发任何页淘汰或像素清空。
+    if (!fitsBlankPage(width, height)) {
+      return fail(
+        ATLAS_ADD_ERROR.GLYPH_TOO_LARGE,
+        `glyph ${width}x${height} (+ padding ${padding}) exceeds page size ${maxWidth}x${maxHeight}`,
+        { width, height, key: glyph.key },
+      );
+    }
+
     const placed = ensureSpaceFor(width, height);
     if (!placed) {
-      const code = (padding + width > maxWidth - padding || padding + height > maxHeight - padding)
-        ? ATLAS_ADD_ERROR.GLYPH_TOO_LARGE
-        : ATLAS_ADD_ERROR.MAX_PAGES;
-      return fail(code, code === ATLAS_ADD_ERROR.GLYPH_TOO_LARGE
-        ? `glyph ${width}x${height} (+ padding ${padding}) exceeds page size ${maxWidth}x${maxHeight}`
-        : `maxPages (${maxPages}) reached with overflowPolicy '${overflowPolicy}'`, { width, height, key: glyph.key });
+      return fail(
+        ATLAS_ADD_ERROR.MAX_PAGES,
+        `maxPages (${maxPages}) reached with overflowPolicy '${overflowPolicy}'`,
+        { width, height, key: glyph.key },
+      );
     }
 
     return recordGlyph(glyph, placed.page, placed.spot.x, placed.spot.y, false);
   }
 
-  function getGlyph(key) {
-    const rec = glyphs.get(key);
-    if (rec) {
-      rec.lastUsed = ++clock;
-      return publicGlyphInfo(rec);
-    }
-    const cpKey = codePointKey(key);
-    if (cpKey !== null) {
-      for (const candidate of glyphs.values()) {
-        if (candidate.codePoint === (typeof key === 'string' ? key.codePointAt(0) : key)) {
-          candidate.lastUsed = ++clock;
-          return publicGlyphInfo(candidate);
-        }
-      }
+  function lookupRecord(key) {
+    if (key === undefined || key === null) return null;
+    let rec = glyphs.get(key);
+    if (!rec && typeof key === 'string' && aliases.has(key)) rec = glyphs.get(aliases.get(key));
+    if (rec) return rec;
+    const cp = lookupCodePoint(key);
+    if (cp === null) return null;
+    for (const candidate of glyphs.values()) {
+      if (candidate.codePoint === cp) return candidate;
     }
     return null;
   }
 
+  function getGlyph(key) {
+    const rec = lookupRecord(key);
+    if (!rec) return null;
+    rec.lastUsed = ++clock;
+    return publicGlyphInfo(rec);
+  }
+
   function hasGlyph(key) {
-    return glyphs.has(key);
+    return lookupRecord(key) !== null;
   }
 
   function getPages() {
@@ -422,6 +561,7 @@ export function createGlyphAtlas(options = {}) {
     return {
       pageCount: pages.length,
       glyphCount: glyphs.size,
+      aliasCount: aliases.size,
       maxPages,
       maxWidth,
       maxHeight,
@@ -496,6 +636,7 @@ export function createGlyphAtlas(options = {}) {
   function clear() {
     pages.length = 0;
     glyphs.clear();
+    aliases.clear();
     placements.length = 0;
     lastError = null;
   }
@@ -528,6 +669,17 @@ export function createGlyphAtlas(options = {}) {
     /**
      * 通过 AirHostPlatform.rasterizeGlyph（或显式 rasterizeGlyph 注入函数）为 codePoint 确保字形已入图集。
      * 引擎核心只消费宿主返回的 source/位图字节与度量，绝不调用 DOM canvas API。
+     *
+     * 坐标与度量约定（对齐 M519 browser-glyph-rasterizer 的 rasterizeGlyph）：
+     * - raster.bearingX / raster.baselineY 是 pen 原点（基线左端）在位图内的锚点坐标（默认 (padding, height - padding)）；
+     *   本方法记录 anchorX/anchorY 并折算 penOffsetX = -anchorX、baselineY = anchorY，
+     *   使 emitGlyphQuads 的 quad.x = penX - anchorX、quad.y = baselineScreenY - anchorY，
+     *   从而 quad.x + raster.bearingX === penX、quad.y + raster.baselineY === baselineScreenY。
+     * - advancePx 优先级：extra.advancePx → raster.advancePx/raster.advance → extra.metricsProvider(或 extra.shaper /
+     *   extra.fontMetricsProvider).getAdvance(font, cp)；全部缺失时记为 null（绝不回退为位图 width）。
+     * - key：extra.key 优先；否则预算竖线键 `${family}|${weight}|${style}|${sizePx}|${cp}`（与 M519 raster key 同格式），
+     *   raster 结果自带 key 时以 raster.key 为准并把预算键登记为别名。
+     * - extra.anchorX / extra.anchorY 可显式覆盖栅格结果的锚点。
      */
     addGlyphFromPlatform: (platformOrFn, codePoint, font, extra = {}) => {
       const rasterize = typeof platformOrFn === 'function'
@@ -539,10 +691,9 @@ export function createGlyphAtlas(options = {}) {
         fail(ATLAS_ADD_ERROR.INVALID_GLYPH, `invalid codePoint ${String(codePoint)}`);
         return null;
       }
-      const key = extra.key !== undefined ? extra.key : (font && font.cacheKey !== undefined
-        ? `${font.cacheKey}:${cp}`
-        : `${(font && font.family) || 'font'}:${(font && font.weight) || 400}:${(font && font.style) || 'normal'}:${(font && font.sizePx) || 16}:${cp}`);
-      const hit = getGlyph(key);
+      const extraOpts = extra && typeof extra === 'object' ? extra : {};
+      const provisionalKey = extraOpts.key !== undefined ? extraOpts.key : platformKeyFor(font, cp);
+      const hit = getGlyph(provisionalKey);
       if (hit) return hit;
 
       const raster = rasterize(cp, font);
@@ -552,24 +703,50 @@ export function createGlyphAtlas(options = {}) {
       const width = raster.width !== undefined ? raster.width : (raster.bitmapWidth || 0);
       const height = raster.height !== undefined ? raster.height : (raster.bitmapHeight || 0);
       const data = raster.data !== undefined ? raster.data : (raster.pixels !== undefined ? raster.pixels : undefined);
+
+      // 平台栅格化器语义：bearingX/baselineY 是位图内 pen 锚点 (anchorX, anchorY)。
+      const rawAnchorX = extraOpts.anchorX !== undefined
+        ? Number(extraOpts.anchorX)
+        : (raster.bearingX !== undefined ? Number(raster.bearingX)
+          : (raster.anchorX !== undefined ? Number(raster.anchorX)
+            : (raster.left !== undefined ? -Number(raster.left) : 0)));
+      const anchorX = Number.isFinite(rawAnchorX) ? rawAnchorX : 0;
+      const rawAnchorY = extraOpts.anchorY !== undefined
+        ? Number(extraOpts.anchorY)
+        : (raster.baselineY !== undefined ? Number(raster.baselineY)
+          : (raster.anchorY !== undefined ? Number(raster.anchorY)
+            : (Number(height) + (Number(raster.bearingY) || 0))));
+      const anchorY = Number.isFinite(rawAnchorY) ? rawAnchorY : 0;
+
+      const advance = resolvePlatformAdvance(raster, font, cp, extraOpts);
+      const canonicalKey = extraOpts.key !== undefined
+        ? extraOpts.key
+        : (typeof raster.key === 'string' && raster.key.length > 0 ? raster.key : provisionalKey);
+
       const entry = {
-        key,
+        key: canonicalKey,
         width,
         height,
         data,
-        bearingX: raster.bearingX !== undefined ? raster.bearingX : (raster.left !== undefined ? raster.left : 0),
-        baselineY: raster.baselineY !== undefined ? raster.baselineY : (height + (raster.bearingY || 0)),
-        advancePx: raster.advancePx !== undefined ? raster.advancePx : (raster.advance !== undefined ? raster.advance : extra.advancePx),
+        bearingX: anchorX,
+        anchorX,
+        anchorY,
+        penOffsetX: -anchorX,
+        baselineY: anchorY,
+        advancePx: advance.advancePx,
+        advanceSource: advance.advanceSource,
         codePoint: cp,
         char: String.fromCodePoint(cp),
       };
       const info = addGlyph(entry);
-      const stored = glyphs.get(key);
-      if (stored) stored.source = raster.source || raster.bitmap || raster.image || null;
-      return info;
+      const stored = glyphs.get(canonicalKey);
+      if (!stored) return info;
+      stored.source = raster.source || raster.bitmap || raster.image || null;
+      if (canonicalKey !== provisionalKey) aliases.set(provisionalKey, canonicalKey);
+      return publicGlyphInfo(stored);
     },
     getSource: (key) => {
-      const rec = glyphs.get(key);
+      const rec = lookupRecord(key);
       return rec && rec.source ? rec.source : null;
     },
     /** 将图集页数据按契约暴露给上传层（page 对象引用保持稳定，便于脏矩形跟踪）。 */
@@ -592,6 +769,15 @@ export function createGlyphAtlas(options = {}) {
  * 水平 pen：line.glyphs 里 glyph.x 若为相对 line 左缘的 x，则 penX = originX + (line.xOffset || 0) + glyph.x；
  *   若 glyph 自带 penX（如整段排版输出过屏幕 pen）则优先用 penX。
  *   若 glyph 带有 layoutX 且 line 带 leftX，也优先 layoutX。
+ *
+ * 字形解析规则（严格命中，绝不张冠李戴）：
+ *   - glyph.key 显式给出：只按该 key 查图集，未命中即 missing（不回退到 codePoint）。
+ *   - 给了 keyResolver：用其返回的 key 查图集。
+ *   - 给了 font：只接受与 font 精确匹配的 key（竖线键 `${family}|${weight}|${style}|${sizePx}|${cp}` 优先，
+ *     兼容冒号键及 font.keyPrefix / font.cacheKey 前缀），未命中即 missing，不会拿其它字号/字体的同 codePoint 字形顶替。
+ *   - 无 font：接受 glyph.char、单字符键、数字 codePoint、`cp:<codePoint>` 约定的 codePoint 键。
+ *   - 位图左上角：quadLeft = penScreenX + penOffsetX（常规字形 penOffsetX = bearingX；平台栅格化字形 = -anchorX），
+ *     quadTop = baselineScreenY - baselineY。
  *
  * 返回数组元素（契约字段齐全，另附 pageIndex/key/codePoint 便于纹理页分组）：
  *   { x, y, w, h, u0, v0, u1, v1, color, clipRect, pageIndex, key, codePoint }
@@ -645,16 +831,20 @@ export function emitGlyphQuads(options = {}) {
         : (g.char ? String(g.char).codePointAt(0) : undefined);
       if (cp === 10 || cp === 13) continue;
 
-      let key;
-      if (g.key !== undefined && atlas.getGlyph(g.key)) {
-        key = g.key;
+      let resolvedKey;
+      let info = null;
+      if (g.key !== undefined && g.key !== null) {
+        // 显式 key：严格命中；未命中即 missing，绝不按 codePoint 回退到其它字形
+        resolvedKey = g.key;
+        info = atlas.getGlyph(resolvedKey);
       } else if (typeof keyResolver === 'function') {
-        key = keyResolver(g, line, font);
+        resolvedKey = keyResolver(g, line, font);
+        info = resolvedKey !== undefined && resolvedKey !== null ? atlas.getGlyph(resolvedKey) : null;
       } else {
-        key = findKeyForGlyph(atlas, g, cp, font);
+        info = findGlyphForCodePoint(atlas, g, cp, font);
+        resolvedKey = info ? info.key : undefined;
       }
 
-      const info = key !== undefined && key !== null ? atlas.getGlyph(key) : null;
       if (!info) {
         if (!skipMissing) {
           quads.push({
@@ -663,7 +853,7 @@ export function emitGlyphQuads(options = {}) {
             color: Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor,
             clipRect: clipRect ? (Array.isArray(clipRect) ? clipRect.slice() : { ...clipRect }) : clipRect,
             pageIndex: -1,
-            key: key !== undefined ? key : cp,
+            key: resolvedKey !== undefined ? resolvedKey : cp,
             codePoint: cp,
             missing: true,
           });
@@ -679,7 +869,10 @@ export function emitGlyphQuads(options = {}) {
         ? baseLeft + Number(g.penX)
         : (g.blockRelative === false ? baseLeft + lineLeft + localX : baseLeft + localX);
 
-      const quadLeft = penScreenX + (Number(info.bearingX) || 0);
+      const penOffset = info.penOffsetX !== undefined && Number.isFinite(Number(info.penOffsetX))
+        ? Number(info.penOffsetX)
+        : (Number(info.bearingX) || 0);
+      const quadLeft = penScreenX + penOffset;
       const quadTop = baselineScreenY - (Number(info.baselineY) || 0);
       quads.push(makeContractObject(
         {
@@ -705,34 +898,38 @@ export function emitGlyphQuads(options = {}) {
   return quads;
 }
 
-function findKeyForGlyph(atlas, g, cp, font) {
+function findGlyphForCodePoint(atlas, g, cp, font) {
+  if (font && typeof font === 'object') {
+    if (cp === undefined) return null;
+    for (const k of fontKeyCandidates(font, cp)) {
+      const info = atlas.getGlyph(k);
+      if (info) return info;
+    }
+    // 显式指定 font 但图集里没有该 font/size 的字形：返回 null 交由 skipMissing 处理，
+    // 绝不按裸 codePoint 回退到其它字号或字体的字形。
+    return null;
+  }
+  if (cp === undefined) {
+    if (g.char !== undefined && g.char !== null) return atlas.getGlyph(g.char);
+    return null;
+  }
   const cands = [];
-  if (font && font.keyPrefix !== undefined) cands.push(`${font.keyPrefix}:${cp}`);
-  if (font) {
-    const fam = font.family || font.fontFamily || 'font';
-    const weight = font.weight !== undefined ? font.weight : 400;
-    const style = font.style || 'normal';
-    const size = font.sizePx !== undefined ? font.sizePx : (font.fontSizePx !== undefined ? font.fontSizePx : 16);
-    cands.push(`${fam}:${weight}:${style}:${size}:${cp}`);
-  }
-  if (g.key !== undefined) cands.push(g.key);
-  if (g.char !== undefined) cands.push(g.char);
-  if (cp !== undefined) {
-    cands.push(String.fromCodePoint(cp));
-    cands.push(cp);
-    cands.push(`cp:${cp}`);
-    if (typeof atlas.keyForCodePoint === 'function') cands.push(atlas.keyForCodePoint(cp));
-  }
+  if (g.char !== undefined && g.char !== null) cands.push(g.char);
+  cands.push(String.fromCodePoint(cp));
+  cands.push(cp);
+  cands.push(`cp:${cp}`);
   for (const k of cands) {
     const info = atlas.getGlyph(k);
-    if (info) return info.key;
+    if (info) return info;
   }
-  // 最后按 codePoint 匹配（getGlyph(number) 已支持按 codePoint 回查）
-  if (cp !== undefined) {
-    const byCp = atlas.getGlyph(cp);
-    if (byCp) return byCp.key;
+  if (typeof atlas.keyForCodePoint === 'function') {
+    const cpKey = atlas.keyForCodePoint(cp);
+    if (cpKey !== null && cpKey !== undefined) {
+      const info = atlas.getGlyph(cpKey);
+      if (info) return info;
+    }
   }
-  return undefined;
+  return null;
 }
 
 export default createGlyphAtlas;

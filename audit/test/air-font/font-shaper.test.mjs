@@ -432,3 +432,83 @@ test('AirFontShaper exposes lineHeight and ascenderPx/descenderPx aliases on get
   assert.equal(m.ascent, m.ascentPx);
   assert.equal(m.descent, m.descentPx);
 });
+
+// ---------- P2-1.6 回归：codePoint 归一化 / fontMetrics 非变更式与签名 / 共享 wasm 实例状态 ----------
+
+test('P2-1.6: multi-character strings are rejected as code points instead of silently taking the first char', () => {
+  const shaper = createFontShaper({ wasmBytes: readWasmBytes() });
+  shaper.openFace(buildTestTtf(), { family: 'T', fontSizePx: 20 });
+  assert.throws(() => shaper.getAdvance('AV'), (err) => err instanceof FontShaperError && err.code === FONT_SHAPER_ERROR.INVALID_CODE_POINT);
+  assert.throws(() => shaper.getKern('AV', 86), (err) => err.code === FONT_SHAPER_ERROR.INVALID_CODE_POINT);
+  assert.throws(() => shaper.getKern(65, 'AV'), (err) => err.code === FONT_SHAPER_ERROR.INVALID_CODE_POINT);
+  assert.throws(() => shaper.getAdvances(['AV']), (err) => err.code === FONT_SHAPER_ERROR.INVALID_CODE_POINT);
+  // 单个 code point（含 astral 代理对）仍被接受，且与整数 codePoint 结果一致
+  assert.ok(Math.abs(shaper.getAdvance('A') - 12) < 1e-4);
+  assert.equal(typeof shaper.getAdvance('😀'), 'number');
+  assert.equal(shaper.getAdvance('\u4e00'), shaper.getAdvance(0x4e00));
+  assert.ok(Math.abs(shaper.getAdvance('\u4e00') - 20) < 1e-4);
+});
+
+test('P2-1.6: getAdvance accepts an openFace handle in (codePoint, face) order', () => {
+  const shaper = createFontShaper({ wasmBytes: readWasmBytes() });
+  const face = shaper.openFace(buildTestTtf(), { family: 'T', fontSizePx: 20 });
+  assert.ok(Math.abs(shaper.getAdvance(65, face) - 12) < 1e-4);
+  assert.equal(shaper.getAdvance(65, face), shaper.getAdvance(face, 65));
+  assert.equal(shaper.glyphAdvance(86, face), shaper.getAdvance(face, 86));
+});
+
+test('P2-1.6: fontMetrics(fontBytes) temporarily parses without registering a face or hijacking the default face', () => {
+  const shaper = createFontShaper({ wasmBytes: readWasmBytes() });
+  const faceA = shaper.openFace(buildTestTtf(), { family: 'F1', fontSizePx: 20 });
+  const facesBefore = shaper._faces.length;
+  const defaultBefore = shaper._defaultFace;
+  const publicFaceBefore = shaper.face;
+
+  const mB = shaper.fontMetrics(buildTestTtf({ unitsPerEm: 2000 }), { fontSizePx: 40 });
+  assert.deepEqual(mB, { unitsPerEm: 2000, ascent: 16, descent: 4, lineGap: 0 });
+  // 不追加 _faces、不改 _defaultFace / this.face
+  assert.equal(shaper._faces.length, facesBefore);
+  assert.equal(shaper._defaultFace, defaultBefore);
+  assert.equal(shaper.face, publicFaceBefore);
+  assert.equal(shaper.hasFamily('face-2'), false);
+
+  // 临时解析覆写了 wasm 全局 face 状态；之后对已打开 face 的查询仍返回正确度量
+  assert.ok(Math.abs(shaper.getAdvance(faceA, 65) - 12) < 1e-4);
+  assert.ok(Math.abs(shaper.getAdvance(65) - 12) < 1e-4);
+  assert.equal(shaper.getMetrics(faceA).unitsPerEm, 1000);
+  assert.equal(shaper._faces.length, facesBefore);
+});
+
+test('P2-1.6: fontMetrics supports the (unitsPerEm, ascent, descent, lineGap) tuple form', () => {
+  const shaper = createFontShaper({ wasmBytes: readWasmBytes() });
+  const m = shaper.fontMetrics(1000, 800, -200, 0);
+  assert.deepEqual(m, { unitsPerEm: 1000, ascent: 800, descent: 200, lineGap: 0 });
+  const m2 = shaper.fontMetrics(2048, -1600, 400, 0);
+  assert.deepEqual(m2, { unitsPerEm: 2048, ascent: 1600, descent: 400, lineGap: 0 });
+});
+
+test('P2-1.6: shapers wrapping the same wasm instance do not cross-talk loaded face state', () => {
+  const bytes = readWasmBytes();
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+  const s1 = createFontShaper({ instance });
+  const s2 = createFontShaper({ exports: instance.exports });
+  const fontA = buildTestTtf(); // unitsPerEm 1000 -> at 20px, A=600 units = 12px
+  const fontB = buildTestTtf({ unitsPerEm: 2000 }); // unitsPerEm 2000 -> at 20px, A=600 units = 6px
+  const fa = s1.openFace(fontA, { family: 'SharedA', fontSizePx: 20 });
+  const fb = s2.openFace(fontB, { family: 'SharedB', fontSizePx: 20 });
+
+  // 交替查询：每次都必须得到自己 face 的度量，而不是另一个包装最近解析的字体
+  assert.ok(Math.abs(s1.getAdvance(fa, 65) - 12) < 1e-4);
+  assert.ok(Math.abs(s2.getAdvance(fb, 65) - 6) < 1e-4);
+  assert.ok(Math.abs(s1.getAdvance(fa, 65) - 12) < 1e-4);
+  assert.ok(Math.abs(s2.getAdvance(fb, 65) - 6) < 1e-4);
+  assert.equal(s1.getMetrics(fa).unitsPerEm, 1000);
+  assert.equal(s2.getMetrics(fb).unitsPerEm, 2000);
+  assert.ok(Math.abs(s1.getKern(fa, 65, 86) - (-1)) < 1e-3);
+  assert.ok(Math.abs(s2.getKern(fb, 65, 86) - (-0.5)) < 1e-3);
+
+  // 批量查询覆写输入缓冲后，跨包装的下一回单字查询也能自动恢复
+  s1.getAdvances(fa, [65, 86]);
+  assert.ok(Math.abs(s2.getAdvance(fb, 65) - 6) < 1e-4);
+  assert.ok(Math.abs(s1.getAdvance(fa, 65) - 12) < 1e-4);
+});
