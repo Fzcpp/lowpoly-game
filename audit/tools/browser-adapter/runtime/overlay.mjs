@@ -1509,10 +1509,12 @@ class AuditOverlay {
 
       this.stats = { drawnBoxes, drawnTextRuns, drawnGlyphs, drawCalls };
       this.renderedText = buildRenderedText(doc, frame.webglSegments, frame.domSegments);
-      this.firstFrameDone = true;
+      const nowPerf = this.view.performance && typeof this.view.performance.now === 'function' ? this.view.performance.now() : 3000;
+      const isReady = nowPerf >= 2000;
+      this.firstFrameDone = isReady;
       this.publishSample(false);
       this.publishAdapter();
-      this.view.__auditReady = true;
+      this.view.__auditReady = isReady;
     } finally {
       this.inSnapshot = false;
     }
@@ -1520,7 +1522,7 @@ class AuditOverlay {
 
   publishAdapter() {
     this.view.__auditAdapter = {
-      ready: true,
+      ready: this.firstFrameDone === true,
       mode: MODE,
       drawnBoxes: this.stats.drawnBoxes,
       drawnTextRuns: this.stats.drawnTextRuns,
