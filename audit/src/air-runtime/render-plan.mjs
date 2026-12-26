@@ -1,11 +1,14 @@
 /**
  * AIR runtime RenderPlan builder (pure functions; browser and host agnostic).
  *
- * `buildRenderPlan({ root, styleOf, layoutOf, fontGlyphsOf?, textRunsProvider?, resourceMap, sideTables, viewport })`
+ * `buildRenderPlan({ root, styleOf, layoutOf, fontGlyphsOf?, textRunsProvider?, resourceMap, sideTables, viewport,
+ *   gradTableBuilder? })`
  * walks the virtual node tree in paint order and emits an ordered item list plus summary tables:
  *   - each element emits (1) optional shadow box, (2) background (gradient / texture / box) and border box,
  *     then (3) its descendants;
- *   - text nodes emit GLYPH items in the position of the text node;
+ *   - text nodes emit GLYPH items in the position of the text node. Providers may return runs/glyph arrays,
+ *     M514 `emitGlyphQuads` quads (`{ x, y, w, h, u0, v0, u1, v1, color, pageIndex }`), or an M514
+ *     `layoutText(options)` result (`{ lines, rect }`) which is converted into positioned glyphs;
  *   - child paint order: negative zIndex children (ascending, stable), then zIndex 0 in tree order,
  *     then positive zIndex children (ascending, stable).
  *
@@ -34,7 +37,11 @@
  *     texture kinds (TEXTURE_QUAD / GLYPH / ...): unused, zeros.
  *   aBorderColor=RGBA 0..1 | aClipRect=[x,y,w,h] or [0,0,-1,0] when unclipped | aUVRect=[u0,v0,u1,v1].
  * Gradient stops are laid out in `plan.gradTable` (packed into `packed.gradTable`): 2 texels (8 floats) per stop,
- * `[r,g,b,a]` unpremultiplied followed by `[pos,0,0,0]`, matching the shader `uGradTable` contract.
+ * `[r,g,b,a]` followed by `[pos,0,0,0]`, matching the shader `uGradTable` contract. Stop alpha is scaled by the
+ * element's accumulated opacity (the shader reads gradient color exclusively from `uGradTable`). Passing a
+ * shared `gradTableBuilder` (see `createGradientTableBuilder`) reuses the backing `Float32Array` and descriptor
+ * identity across frames and bumps `version` only when stop data changes; plans without gradients emit
+ * `gradTable: null` so renderers bind their default table instead of allocating/uploads.
  */
 import {
   AUX_NONE,
@@ -43,7 +50,10 @@ import {
   OVERFLOW,
   STYLE_STRIDE_U32,
   STYLE_U32,
+  TEXT_ALIGN,
+  TEXT_TRANSFORM,
   VISIBILITY,
+  WHITE_SPACE,
   readStyleF32,
   readStyleI32,
   readStyleU32,
@@ -75,6 +85,7 @@ export const INSTANCE_FLAGS = Object.freeze({
 const GRADIENT_TABLE_TEXELS_PER_STOP = 2;
 const GRADIENT_TABLE_FLOATS_PER_STOP = 8;
 const GRADIENT_TABLE_MAX_STOPS = 64;
+const GRADIENT_TABLE_INITIAL_TEXELS = 16;
 
 const OVERFLOW_BY_NAME = Object.freeze({
   visible: OVERFLOW.VISIBLE,
@@ -127,6 +138,61 @@ function enumFrom(value, map, fallback) {
     if (Object.prototype.hasOwnProperty.call(map, key)) return map[key];
   }
   return fallback;
+}
+
+// Maps an enum value (number) or CSS keyword string back to its lowercase CSS keyword (`pre-wrap`, `center`, ...).
+function enumKeyName(value, enumTable, fallback) {
+  if (typeof value === 'string') {
+    const t = value.trim().toLowerCase();
+    for (const key of Object.keys(enumTable)) {
+      const name = key.toLowerCase();
+      if (name === t || name.replace(/_/g, '-') === t) return name.replace(/_/g, '-');
+    }
+    return fallback;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const n = Math.trunc(value);
+    for (const key of Object.keys(enumTable)) {
+      if (enumTable[key] === n) return key.toLowerCase().replace(/_/g, '-');
+    }
+  }
+  return fallback;
+}
+
+function normalizeFontWeight(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+  if (typeof value === 'string') {
+    const t = value.trim().toLowerCase();
+    if (t === 'normal') return 400;
+    if (t === 'bold' || t === 'bolder') return 700;
+    if (t === 'lighter') return 300;
+    const n = Number(t);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 400;
+}
+
+function parseLineHeightValue(value, fontSize) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+  if (typeof value === 'string') {
+    const t = value.trim().toLowerCase();
+    if (!t || t === 'normal') return 0;
+    const px = /^([+-]?(?:\d+\.?\d*|\.\d+))px$/.exec(t);
+    if (px) {
+      const v = Number(px[1]);
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    }
+    const n = Number(t);
+    if (Number.isFinite(n) && n > 0) return n <= 4 ? n * fontSize : n;
+  }
+  return 0;
+}
+
+function firstDefinedValue(values) {
+  for (const value of values) {
+    if (value !== undefined && value !== null) return value;
+  }
+  return null;
 }
 
 function exactInt(value, fallback) {
@@ -187,6 +253,14 @@ export function normalizeColor4(raw, fallback = null) {
 
 function normalizeUv(raw) {
   if (!raw) return null;
+  if (typeof raw === 'object' && !Array.isArray(raw) && !ArrayBuffer.isView(raw)) {
+    const u0 = Number(raw.u0);
+    const v0 = Number(raw.v0);
+    const u1 = Number(raw.u1);
+    const v1 = Number(raw.v1);
+    if ([u0, v0, u1, v1].every(Number.isFinite)) return [u0, v0, u1, v1];
+    return null;
+  }
   if (!(Array.isArray(raw) || ArrayBuffer.isView(raw)) || raw.length < 4) return null;
   const out = [];
   for (let i = 0; i < 4; i++) {
@@ -304,6 +378,13 @@ function defaultNormalizedStyle() {
     fontSize: 16,
     letterSpacing: 0,
     fontFamilyStrId: null,
+    lineHeight: 0,
+    fontWeight: 400,
+    fontStyle: 'normal',
+    fontFamily: null,
+    whiteSpace: 'normal',
+    textAlign: 'left',
+    textTransform: 'none',
   };
 }
 
@@ -347,6 +428,13 @@ function normalizeStyleRecord(record) {
     fontSize: Math.max(0, finiteOr(f(STYLE_U32.FONT_SIZE), 16)),
     letterSpacing: finiteOr(f(STYLE_U32.LETTER_SPACING), 0),
     fontFamilyStrId: refValue(u(STYLE_U32.FONT_FAMILY_STR_ID)),
+    lineHeight: Math.max(0, finiteOr(f(STYLE_U32.LINE_HEIGHT), 0)),
+    fontWeight: normalizeFontWeight(f(STYLE_U32.FONT_WEIGHT)),
+    fontStyle: 'normal',
+    fontFamily: null,
+    whiteSpace: enumKeyName(u(STYLE_U32.WHITE_SPACE), WHITE_SPACE, 'normal'),
+    textAlign: enumKeyName(u(STYLE_U32.TEXT_ALIGN), TEXT_ALIGN, 'left'),
+    textTransform: enumKeyName(u(STYLE_U32.TEXT_TRANSFORM), TEXT_TRANSFORM, 'none'),
   };
 }
 
@@ -381,6 +469,7 @@ export function normalizeStyle(raw) {
   const bgImageResId = s.bgImageResId !== undefined
     ? refValue(s.bgImageResId)
     : (s.backgroundImage !== undefined ? refValue(s.backgroundImage) : refValue(s.bgImage));
+  const fontSize = Math.max(0, finiteOr(s.fontSize, 16));
   return {
     bgColor: normalizeColor4(s.bgColor !== undefined ? s.bgColor : (s.backgroundColor !== undefined ? s.backgroundColor : s.background), [0, 0, 0, 0]),
     color: normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR),
@@ -403,9 +492,16 @@ export function normalizeStyle(raw) {
     bgImageResId,
     backdropBlur: Math.max(0, finiteOr(s.backdropBlur, 0)),
     flags: exactInt(s.flags, 0),
-    fontSize: Math.max(0, finiteOr(s.fontSize, 16)),
+    fontSize,
     letterSpacing: finiteOr(s.letterSpacing, 0),
     fontFamilyStrId: refValue(s.fontFamilyStrId),
+    lineHeight: parseLineHeightValue(s.lineHeight, fontSize),
+    fontWeight: normalizeFontWeight(s.fontWeight),
+    fontStyle: typeof s.fontStyle === 'string' && s.fontStyle.length > 0 ? s.fontStyle : 'normal',
+    fontFamily: typeof s.fontFamily === 'string' && s.fontFamily.length > 0 ? s.fontFamily : null,
+    whiteSpace: enumKeyName(s.whiteSpace, WHITE_SPACE, 'normal'),
+    textAlign: enumKeyName(s.textAlign, TEXT_ALIGN, 'left'),
+    textTransform: enumKeyName(s.textTransform, TEXT_TRANSFORM, 'none'),
   };
 }
 
@@ -630,22 +726,78 @@ function normalizeGradient(raw) {
   };
 }
 
-function parseOffsetComponent(token, size) {
-  const t = String(token).trim().toLowerCase();
-  if (t === 'center') return 0;
-  if (t === 'left' || t === 'top') return -size / 2;
-  if (t === 'right' || t === 'bottom') return size / 2;
-  const pct = /^([+-]?(?:\d+\.?\d*|\.\d+))%$/.exec(t);
-  if (pct) {
-    const v = Number(pct[1]);
-    return Number.isFinite(v) ? (v / 100 - 0.5) * size : null;
+// Parses a radial size/position length token (`50px`, `25%`, bare `0`); returns null for keywords/other units.
+function parseRadialLength(token) {
+  if (typeof token !== 'string') return null;
+  const t = token.trim().toLowerCase();
+  if (!t) return null;
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return null;
+  return { value, percent: match[2] === '%' };
+}
+
+function radialAxisOffset(edge, offsetPx, size) {
+  if (edge === 'right' || edge === 'bottom') return size / 2 - offsetPx;
+  return offsetPx - size / 2;
+}
+
+// CSS Images 3 <position> for the `at ...` part: 1-4 tokens combining edge keywords, `center`, lengths and
+// percentages, including the 4-token `<edge> <offset> <edge> <offset>` form (right/bottom measured from the far edge).
+function parseRadialPosition(parts, w, h) {
+  let horizontal = null;
+  let vertical = null;
+  let index = 0;
+  const setHorizontal = (edge, spec) => {
+    if (horizontal === null) horizontal = { edge, value: spec ? spec.value : 0, percent: spec ? spec.percent : false };
+  };
+  const setVertical = (edge, spec) => {
+    if (vertical === null) vertical = { edge, value: spec ? spec.value : 0, percent: spec ? spec.percent : false };
+  };
+  const takeOffset = (edgeIndex) => {
+    if (edgeIndex + 1 >= parts.length) return { spec: null, next: edgeIndex + 1 };
+    const spec = parseRadialLength(parts[edgeIndex + 1]);
+    if (!spec) return { spec: null, next: edgeIndex + 1 };
+    return { spec, next: edgeIndex + 2 };
+  };
+  while (index < parts.length) {
+    const token = parts[index];
+    if (token === 'center') {
+      index += 1;
+      continue;
+    }
+    if (token === 'left' || token === 'right') {
+      const took = takeOffset(index);
+      setHorizontal(token, took.spec);
+      index = took.next;
+      continue;
+    }
+    if (token === 'top' || token === 'bottom') {
+      const took = takeOffset(index);
+      setVertical(token, took.spec);
+      index = took.next;
+      continue;
+    }
+    const spec = parseRadialLength(token);
+    if (spec) {
+      if (vertical === null && (horizontal !== null || index > 0)) setVertical('top', spec);
+      else if (horizontal === null) setHorizontal('left', spec);
+      else if (vertical === null) setVertical('top', spec);
+    }
+    index += 1;
   }
-  const px = /^([+-]?(?:\d+\.?\d*|\.\d+))(?:px)?$/.exec(t);
-  if (px) {
-    const v = Number(px[1]);
-    return Number.isFinite(v) ? v - size / 2 : null;
+  let cx = 0;
+  let cy = 0;
+  if (horizontal) {
+    const offsetPx = horizontal.percent ? (horizontal.value / 100) * w : horizontal.value;
+    cx = radialAxisOffset(horizontal.edge, offsetPx, w);
   }
-  return null;
+  if (vertical) {
+    const offsetPx = vertical.percent ? (vertical.value / 100) * h : vertical.value;
+    cy = radialAxisOffset(vertical.edge, offsetPx, h);
+  }
+  return { cx, cy };
 }
 
 // CSS Images 3 radial ending-shape geometry. Returns center offset from box center and ellipse radii (CSS px).
@@ -656,43 +808,57 @@ function radialGeometryOf(gradient, rect) {
   let centerY = gradient.centerY;
   let shape = 'ellipse';
   let extent = 'farthest-corner';
+  let descriptorRx = null;
+  let descriptorRy = null;
   const descriptor = typeof gradient.descriptor === 'string' ? gradient.descriptor.trim().toLowerCase() : '';
   if (descriptor) {
     const atIndex = descriptor.search(/\bat\b/);
     const shapePart = atIndex >= 0 ? descriptor.slice(0, atIndex).trim() : descriptor;
     const positionPart = atIndex >= 0 ? descriptor.slice(atIndex + 2).trim() : '';
+    const sizes = [];
     for (const tok of shapePart.split(/\s+/).filter(Boolean)) {
       if (tok === 'circle' || tok === 'ellipse') shape = tok;
       else if (tok === 'closest-side' || tok === 'farthest-side' || tok === 'closest-corner' || tok === 'farthest-corner') extent = tok;
-    }
-    if (positionPart) {
-      const parts = positionPart.split(/\s+/).filter(Boolean);
-      if (parts.length === 1) {
-        if (parts[0] === 'top' || parts[0] === 'bottom') {
-          centerX = 0;
-          centerY = parseOffsetComponent(parts[0], h);
-        } else {
-          centerX = parseOffsetComponent(parts[0], w);
-          centerY = 0;
-        }
-      } else if (parts.length >= 2) {
-        centerX = parseOffsetComponent(parts[0], w);
-        centerY = parseOffsetComponent(parts[1], h);
+      else {
+        const spec = parseRadialLength(tok);
+        if (spec) sizes.push(spec);
       }
     }
+    if (sizes.length === 1) {
+      const only = sizes[0];
+      if (only.percent) {
+        descriptorRx = (only.value / 100) * w;
+        descriptorRy = (only.value / 100) * h;
+      } else {
+        descriptorRx = only.value;
+        descriptorRy = only.value;
+      }
+    } else if (sizes.length >= 2) {
+      const rxSpec = sizes[0];
+      const rySpec = sizes[1];
+      descriptorRx = rxSpec.percent ? (rxSpec.value / 100) * w : rxSpec.value;
+      descriptorRy = rySpec.percent ? (rySpec.value / 100) * h : rySpec.value;
+    }
+    if (positionPart) {
+      const position = parseRadialPosition(positionPart.split(/\s+/).filter(Boolean), w, h);
+      if (centerX === null || centerX === undefined) centerX = position.cx;
+      if (centerY === null || centerY === undefined) centerY = position.cy;
+    }
   }
-  const cx = centerX !== null && centerX !== undefined ? centerX : 0;
-  const cy = centerY !== null && centerY !== undefined ? centerY : 0;
+  const cx = centerX !== null && centerX !== undefined ? finiteOr(centerX, 0) : 0;
+  const cy = centerY !== null && centerY !== undefined ? finiteOr(centerY, 0) : 0;
   const dxLeft = Math.max(0, w / 2 + cx);
   const dxRight = Math.max(0, w / 2 - cx);
   const dyTop = Math.max(0, h / 2 + cy);
   const dyBottom = Math.max(0, h / 2 - cy);
   let rx = gradient.rx;
   let ry = gradient.ry;
-  if (rx === null && ry === null && gradient.radius !== null) {
+  if ((rx === null || rx === undefined) && (ry === null || ry === undefined) && gradient.radius !== null && gradient.radius !== undefined) {
     rx = gradient.radius;
     ry = gradient.radius;
   }
+  if (rx === null || rx === undefined) rx = descriptorRx;
+  if (ry === null || ry === undefined) ry = descriptorRy;
   if (rx === null || ry === null) {
     let computedX;
     let computedY;
@@ -753,10 +919,48 @@ function nextPowerOfTwo(value) {
 }
 
 // Builds the shader `uGradTable` data texture descriptor: 2 texels (8 floats) per stop, colors unpremultiplied.
-function createGradientTableBuilder() {
-  let data = new Float32Array(nextPowerOfTwo(16) * 4);
+// The builder is reusable across frames: `begin()` resets the per-frame stop list while the backing
+// Float32Array and returned descriptor object stay stable; `version` increments only when stop data changes.
+// `build()` returns null when the frame has no gradient stops so renderers bind their default table.
+export function createGradientTableBuilder() {
+  let data = null;
   let stopCount = 0;
+  let version = 0;
+  let frameChanged = false;
   const seen = new Map();
+  const descriptor = {
+    data: null,
+    width: 0,
+    height: 1,
+    usedTexels: 0,
+    texelCount: 0,
+    stopCount: 0,
+    version: 0,
+    texelsPerStop: GRADIENT_TABLE_TEXELS_PER_STOP,
+    floatsPerStop: GRADIENT_TABLE_FLOATS_PER_STOP,
+  };
+
+  function begin() {
+    seen.clear();
+    stopCount = 0;
+    frameChanged = false;
+    return builder;
+  }
+
+  function ensureCapacity(neededTexels) {
+    if (data === null) {
+      data = new Float32Array(nextPowerOfTwo(Math.max(GRADIENT_TABLE_INITIAL_TEXELS, neededTexels)) * 4);
+      frameChanged = true;
+      return;
+    }
+    const capacityTexels = data.length / 4;
+    if (neededTexels > capacityTexels) {
+      const grown = new Float32Array(nextPowerOfTwo(Math.max(neededTexels, capacityTexels * 2)) * 4);
+      grown.set(data);
+      data = grown;
+      frameChanged = true;
+    }
+  }
 
   function addStops(stops) {
     const list = Array.isArray(stops) ? stops.slice(0, GRADIENT_TABLE_MAX_STOPS) : [];
@@ -764,25 +968,17 @@ function createGradientTableBuilder() {
     const key = gradientStopsKey(list);
     const cached = seen.get(key);
     if (cached !== undefined) return { stopBase: cached, stopCount: list.length };
-    const capacityTexels = data.length / 4;
     const neededTexels = (stopCount + list.length) * GRADIENT_TABLE_TEXELS_PER_STOP;
-    if (neededTexels > capacityTexels) {
-      const grown = new Float32Array(nextPowerOfTwo(Math.max(neededTexels, capacityTexels * 2)) * 4);
-      grown.set(data);
-      data = grown;
-    }
+    ensureCapacity(neededTexels);
     const stopBase = stopCount;
     for (let j = 0; j < list.length; j++) {
       const base = (stopBase + j) * GRADIENT_TABLE_FLOATS_PER_STOP;
       const color = list[j].color;
-      data[base] = color[0];
-      data[base + 1] = color[1];
-      data[base + 2] = color[2];
-      data[base + 3] = color[3];
-      data[base + 4] = list[j].offset;
-      data[base + 5] = 0;
-      data[base + 6] = 0;
-      data[base + 7] = 0;
+      const values = [color[0], color[1], color[2], color[3], list[j].offset, 0, 0, 0];
+      for (let k = 0; k < values.length; k++) {
+        if (data[base + k] !== values[k]) frameChanged = true;
+        data[base + k] = values[k];
+      }
     }
     stopCount += list.length;
     seen.set(key, stopBase);
@@ -790,21 +986,23 @@ function createGradientTableBuilder() {
   }
 
   function build() {
+    if (stopCount === 0) return null;
+    if (frameChanged || descriptor.version === 0 || descriptor.data !== data || descriptor.stopCount !== stopCount) {
+      version += 1;
+    }
     const usedTexels = stopCount * GRADIENT_TABLE_TEXELS_PER_STOP;
-    return {
-      data,
-      width: data.length / 4,
-      height: 1,
-      usedTexels,
-      texelCount: usedTexels,
-      stopCount,
-      version: 1,
-      texelsPerStop: GRADIENT_TABLE_TEXELS_PER_STOP,
-      floatsPerStop: GRADIENT_TABLE_FLOATS_PER_STOP,
-    };
+    descriptor.data = data;
+    descriptor.width = data.length / 4;
+    descriptor.height = 1;
+    descriptor.usedTexels = usedTexels;
+    descriptor.texelCount = usedTexels;
+    descriptor.stopCount = stopCount;
+    descriptor.version = version;
+    return descriptor;
   }
 
-  return { addStops, build };
+  const builder = { begin, addStops, build };
+  return builder;
 }
 
 function resolveBackgroundImage(ref, resourceMap, sideTables) {
@@ -969,13 +1167,16 @@ function normalizeGlyph(raw) {
     rect = normalizeRect([x, y, w, h]);
   }
   if (!rect || rect.w <= 0 || rect.h <= 0) return null;
-  const textureRef = raw.textureRef !== undefined
-    ? raw.textureRef
-    : (raw.page !== undefined ? raw.page : (raw.atlasPage !== undefined ? raw.atlasPage : (raw.texPage !== undefined ? raw.texPage : null)));
+  // M514 emitGlyphQuads quads expose { u0, v0, u1, v1, pageIndex } (pageIndex non-enumerable) with no `uvs`/`rect`.
+  const uvRaw = firstDefinedValue([raw.uvs, raw.glyphUvs, raw.uvRect, raw.uv]);
+  let uvs = uvRaw !== null ? normalizeUv(uvRaw) : null;
+  if (!uvs && raw.u0 !== undefined) uvs = normalizeUv([raw.u0, raw.v0, raw.u1, raw.v1]);
+  const textureRef = firstDefinedValue([raw.textureRef, raw.page, raw.atlasPage, raw.texPage, raw.pageIndex]);
   return {
     rect,
-    uvs: normalizeUv(raw.uvs !== undefined ? raw.uvs : (raw.glyphUvs !== undefined ? raw.glyphUvs : raw.uvRect)),
+    uvs,
     textureRef,
+    color: normalizeColor4(raw.color, null),
   };
 }
 
@@ -998,11 +1199,65 @@ function looksLikeGlyphEntry(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   if (value.text !== undefined || value.glyphs !== undefined || value.runs !== undefined) return false;
   if (value.textContent !== undefined) return false;
-  return value.rect !== undefined || value.x !== undefined || value.uvs !== undefined || value.glyphUvs !== undefined || value.page !== undefined;
+  return value.rect !== undefined || value.x !== undefined || value.uvs !== undefined || value.glyphUvs !== undefined
+    || value.uv !== undefined || value.u0 !== undefined || value.page !== undefined || value.pageIndex !== undefined;
+}
+
+// Converts an M514 `layoutText(options)` result (`{ lines: [{ y, height, glyphs: [{ x, advancePx }] }], rect }`)
+// into normalized runs positioned relative to the layout box origin, for providers that emit lines without quads.
+function textRunsFromLayoutLines(node, raw, fallbackRect) {
+  const lines = raw.lines;
+  const originX = fallbackRect ? fallbackRect.x : 0;
+  const originY = fallbackRect ? fallbackRect.y : 0;
+  const rawRect = raw.rect && typeof raw.rect === 'object' ? raw.rect : null;
+  const rawWidth = finiteOr(raw.width, rawRect ? finiteOr(rawRect.width, 0) : 0);
+  const rawHeight = finiteOr(raw.height, rawRect ? finiteOr(rawRect.height, 0) : 0);
+  const boxWidth = fallbackRect && fallbackRect.w > 0 ? fallbackRect.w : rawWidth;
+  const boxHeight = fallbackRect && fallbackRect.h > 0 ? fallbackRect.h : rawHeight;
+  const glyphs = [];
+  for (const line of lines) {
+    if (!line || typeof line !== 'object' || !Array.isArray(line.glyphs)) continue;
+    const lineY = finiteOr(line.y, finiteOr(line.lineTop, 0));
+    const lineHeight = Math.max(0, finiteOr(line.height, boxHeight));
+    for (const g of line.glyphs) {
+      if (!g || typeof g !== 'object') continue;
+      if (g.hidden === true || g.collapsed === true) continue;
+      if (g.codePoint === 10 || g.codePoint === 13) continue;
+      const gx = finiteOr(g.x !== undefined ? g.x : g.penX, 0);
+      const advance = g.advancePx !== undefined ? g.advancePx : (g.advance !== undefined ? g.advance : g.w);
+      const w = finiteOr(advance, 0);
+      if (!(w > 0) || !(lineHeight > 0)) continue;
+      const normalized = normalizeGlyph({
+        rect: [originX + gx, originY + lineY, w, lineHeight],
+        uvs: g.uvs !== undefined ? g.uvs : (g.u0 !== undefined ? [g.u0, g.v0, g.u1, g.v1] : undefined),
+        textureRef: firstDefinedValue([g.pageIndex, g.textureRef]),
+        color: g.color,
+      });
+      if (normalized) glyphs.push(normalized);
+    }
+  }
+  if (glyphs.length === 0) return [];
+  const text = typeof raw.visualText === 'string'
+    ? raw.visualText
+    : (typeof raw.text === 'string' ? raw.text : (typeof node.textContent === 'string' ? node.textContent : ''));
+  const bounds = boundsOfGlyphs(glyphs);
+  const width = boxWidth > 0 ? boxWidth : (bounds ? bounds.w : 1);
+  const height = boxHeight > 0 ? boxHeight : (bounds ? bounds.h : 1);
+  return [{
+    text,
+    rect: { x: originX, y: originY, w: width, h: height },
+    glyphs,
+    glyphCount: glyphs.length,
+    color: normalizeColor4(raw.color, null),
+    textureRef: firstDefinedValue([raw.textureRef, raw.page, raw.atlasPage, raw.texPage, raw.pageIndex]),
+  }];
 }
 
 function normalizeTextRuns(node, raw, fallbackRect) {
   if (raw === null || raw === undefined) return [];
+  if (typeof raw === 'object' && !Array.isArray(raw) && Array.isArray(raw.lines)) {
+    return textRunsFromLayoutLines(node, raw, fallbackRect);
+  }
   let container;
   if (Array.isArray(raw)) {
     if (raw.length > 0 && raw.every((entry) => looksLikeGlyphEntry(entry))) {
@@ -1040,7 +1295,7 @@ function normalizeTextRuns(node, raw, fallbackRect) {
     if (Number.isInteger(run.glyphCount) && run.glyphCount >= 0) glyphCount = run.glyphCount;
     else if (glyphs.length > 0) glyphCount = glyphs.length;
     else glyphCount = codePointLength(text);
-    const textureRef = run.textureRef !== undefined ? run.textureRef : (run.page !== undefined ? run.page : null);
+    const textureRef = firstDefinedValue([run.textureRef, run.page, run.atlasPage, run.texPage, run.pageIndex]);
     runs.push({
       text,
       rect,
@@ -1099,7 +1354,14 @@ export function buildRenderPlan(input = {}) {
   const boxes = [];
   const textRuns = [];
   const images = [];
-  const gradientTable = createGradientTableBuilder();
+  const providedGradientBuilder = input.gradTableBuilder;
+  const gradientTable = providedGradientBuilder
+    && typeof providedGradientBuilder.begin === 'function'
+    && typeof providedGradientBuilder.addStops === 'function'
+    && typeof providedGradientBuilder.build === 'function'
+    ? providedGradientBuilder
+    : createGradientTableBuilder();
+  gradientTable.begin();
   const styleCache = new Map();
   const rawStyleCache = new Map();
   const layoutCache = new Map();
@@ -1192,7 +1454,7 @@ export function buildRenderPlan(input = {}) {
     if (!visible) return;
     if (!provider) return;
     const layoutRect = getLayoutRect(node) || ctx.parentLayoutRect || null;
-    const providerCtx = { node, style: effectiveStyle, rect: layoutRect, viewport: { width: viewport.width, height: viewport.height } };
+    const providerCtx = { node, style: effectiveStyle, rawStyle: rawOwn, rect: layoutRect, viewport: { width: viewport.width, height: viewport.height } };
     const raw = provider(node, providerCtx);
     const runs = normalizeTextRuns(node, raw, layoutRect);
     const opacity = clamp01(ctx.opacity * (distinctOwn ? ownStyle.opacity : 1));
@@ -1204,7 +1466,8 @@ export function buildRenderPlan(input = {}) {
       for (const glyph of run.glyphs) {
         const glyphScreen = toScreenRect(glyph.rect, viewport);
         if (!rectIntersectsClip(glyphScreen, ctx.clipScreen)) continue;
-        const color = baseColor.slice();
+        const glyphBase = glyph.color ? glyph.color : baseColor;
+        const color = glyphBase.slice();
         color[3] = clamp01(color[3] * opacity);
         const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined ? glyph.textureRef : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
         const index = emitItem({
@@ -1314,7 +1577,13 @@ export function buildRenderPlan(input = {}) {
         const firstColor = gradient.stops.length > 0 ? gradient.stops[0].color.slice() : [0, 0, 0, 0];
         firstColor[3] = clamp01(firstColor[3] * opacity);
         const kind = gradient.kind === 'radial' ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD;
-        const placed = gradientTable.addStops(gradient.stops);
+        // M516 gradient shaders read color/alpha exclusively from uGradTable (aColor is ignored), so the
+        // element's accumulated opacity must scale every stop alpha before interning into the table.
+        const tableStops = gradient.stops.map((stop) => ({
+          offset: stop.offset,
+          color: [stop.color[0], stop.color[1], stop.color[2], clamp01(stop.color[3] * opacity)],
+        }));
+        const placed = gradientTable.addStops(tableStops);
         let extra;
         let uvRect = null;
         if (kind === RENDER_KIND.RADIAL_GRAD) {
@@ -1624,6 +1893,7 @@ export function packRenderPlan(plan, options = {}) {
 
 export const RENDER_PLAN_EXPORTS = Object.freeze({
   buildRenderPlan,
+  createGradientTableBuilder,
   packRenderPlan,
   renderPlanItemToInstanceFields,
   normalizeStyle,

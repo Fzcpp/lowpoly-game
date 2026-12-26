@@ -928,7 +928,8 @@ test('runtime bridges drawPlan to the WebGL2 renderer contract (instances, count
   assert.equal(Array.isArray(drawInput.items), true, 'logical plan fields remain on the draw input');
   assert.deepEqual(drawInput.textures, bindings, 'texture page bindings are passed as the draw textures table');
   assert.equal(Array.isArray(drawInput.textures), false, 'textures must not fall back to the texturePages index array');
-  assert.ok(drawInput.gradTable && drawInput.gradTable.data instanceof Float32Array);
+  assert.equal(drawInput.gradTable, null, 'non-gradient frames omit gradTable so renderers bind their default 1-stop texture');
+  assert.equal(drawInput.packed.gradTable, null);
   assert.equal(drawInput.gradTable, drawInput.packed.gradTable);
 
   assert.equal(renderer.calls.beginFrame, 1);
@@ -1258,4 +1259,338 @@ test('runtime handleDirty: bare-VNode full invalidation absorbs partial masks in
   assert.equal(h.deps.log.resolveDirty.length, 7);
   assert.equal(h.deps.log.resolveDirty[6][0], h.deps.childNode, 'mid-frame masked dirty cannot narrow the bare VNode');
   assert.equal(validateDiagnosticsSnapshot(h.runtime.getDiagnostics()).ok, true);
+});
+
+function runtimeGlyphSlot(buf, index, name) {
+  const attrib = INSTANCE_ATTRIBS.find((a) => a.name === name);
+  const base = index * INSTANCE_STRIDE_FLOATS + attrib.offsetFloats;
+  return Array.from(buf.slice(base, base + 4));
+}
+
+test('runtime bridges M514 layoutText(options) + emitGlyphQuads quads with atlas UVs, pages and glyph tint', () => {
+  const textNode = { nodeType: 3, nodeId: 41, textContent: 'ABC' };
+  const card = { nodeType: 1, nodeId: 2, tagName: 'DIV', childNodes: [textNode] };
+  const root = { nodeType: 1, nodeId: 1, tagName: 'DIV', childNodes: [card] };
+  textNode.parentNode = card;
+  card.parentNode = root;
+  const rootRec = createStyleRecord();
+  const cardRec = createStyleRecord();
+  writeStyleF32(cardRec, STYLE_U32.FONT_SIZE, 30);
+  writeStyleF32(cardRec, STYLE_U32.LINE_HEIGHT, 36);
+  writeStyleF32(cardRec, STYLE_U32.COLOR_R, 0.25);
+  writeStyleF32(cardRec, STYLE_U32.COLOR_G, 0.5);
+  writeStyleF32(cardRec, STYLE_U32.COLOR_B, 0.75);
+  writeStyleF32(cardRec, STYLE_U32.COLOR_A, 1);
+  const styles = new Map([[root, rootRec], [card, cardRec]]);
+  const sideTables = { gradients: [], shadows: [], transforms: [], images: [] };
+  const boxes = new Map([
+    [root, { x: 0, y: 0, w: 200, h: 100 }],
+    [card, { x: 10, y: 10, w: 180, h: 60 }],
+    [textNode, { x: 14, y: 16, w: 120, h: 36 }],
+  ]);
+  const layoutCalls = [];
+  const layoutEngine = {
+    layoutTree() {
+      return { nodes: boxes };
+    },
+  };
+  const fontEngine = {
+    layoutText(options) {
+      layoutCalls.push(options);
+      if (!options || typeof options !== 'object' || Array.isArray(options) || !options.font || typeof options.metricsProvider !== 'object') {
+        throw new TypeError('layoutText requires options { text, font, metricsProvider }');
+      }
+      const advance = options.font.sizePx * 0.5;
+      const lineHeight = options.lineHeightPx;
+      const glyphs = [...options.text].map((ch, i) => ({
+        codePoint: ch.codePointAt(0), char: ch, advancePx: advance, x: i * advance, lineIndex: 0,
+      }));
+      const width = glyphs.length * advance;
+      return {
+        text: options.text,
+        visualText: options.text,
+        lines: [{ text: options.text, width, height: lineHeight, baselineY: lineHeight - 6, x: 0, y: 0, lineIndex: 0, glyphs }],
+        rect: { width, height: lineHeight },
+        width,
+        height: lineHeight,
+        glyphCount: glyphs.length,
+      };
+    },
+    emitGlyphQuads({ lines, originX, originY, color }) {
+      const quads = [];
+      let i = 0;
+      for (const line of lines) {
+        for (const glyph of line.glyphs) {
+          const quad = {
+            x: originX + glyph.x,
+            y: originY + line.baselineY - 12,
+            w: 12,
+            h: 14,
+            u0: 0.01 * (i + 1),
+            v0: 0.02,
+            u1: 0.01 * (i + 1) + 0.05,
+            v1: 0.22,
+            color: color.slice(),
+            clipRect: null,
+          };
+          Object.defineProperty(quad, 'pageIndex', { value: 1 + (i % 2), enumerable: false, writable: true, configurable: true });
+          quads.push(quad);
+          i += 1;
+        }
+      }
+      return quads;
+    },
+    atlas: { getGlyph: () => null },
+  };
+  const frames = [];
+  const runtime = createAirRuntime({
+    styleResolver: {
+      resolveTree: () => ({ styles, sideTables }),
+      resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),
+    },
+    layoutEngine,
+    fontEngine,
+    renderer: {
+      drawPlan(input) {
+        frames.push(input);
+        return { instanceCount: input.count, drawCalls: 1, textureUploads: 0 };
+      },
+    },
+    viewport: { width: 200, height: 100, dpr: 1 },
+  });
+  runtime.init({ root });
+  const res = runtime.renderFrame(16);
+  assert.equal(res.rendered, true, res.error || 'frame failed');
+  assert.equal(layoutCalls.length, 1);
+  const opts = layoutCalls[0];
+  assert.equal(opts.text, 'ABC');
+  assert.equal(opts.font.sizePx, 30);
+  assert.equal(opts.font.family, 'font');
+  assert.equal(opts.font.weight, 400);
+  assert.equal(opts.lineHeightPx, 36);
+  assert.equal(opts.letterSpacing, 0);
+  assert.equal(opts.whiteSpace, 'normal');
+  assert.equal(opts.textAlign, 'left');
+  assert.equal(opts.textTransform, 'none');
+  assert.equal(opts.maxWidth, 120);
+  assert.equal(opts.width, 120);
+  assert.equal(typeof opts.metricsProvider.getAdvance, 'function');
+  assert.equal(typeof opts.metricsProvider.getMetrics, 'function');
+  assert.equal(opts.metricsProvider.getAdvance(opts.font, 65), 15, 'fallback metrics provider uses fontSize * 0.5 without measureText');
+  const metrics = opts.metricsProvider.getMetrics(opts.font);
+  assert.equal(metrics.ascent + metrics.descent, 36);
+
+  const drawInput = frames[0];
+  assert.equal(drawInput.items.filter((i) => i.kind === RENDER_KIND.BOX).length, 0);
+  const glyphItems = drawInput.items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(glyphItems.length, 3);
+  assert.deepEqual(glyphItems.map((i) => i.texOrAtlasPage), [1, 2, 1], 'non-enumerable pageIndex survives to texOrAtlasPage');
+  const expectedUvs = [
+    [0.01, 0.02, 0.06, 0.22],
+    [0.02, 0.02, 0.07, 0.22],
+    [0.03, 0.02, 0.08, 0.22],
+  ];
+  glyphItems.forEach((item, i) => closeArray(item.glyphUvs, expectedUvs[i], 1e-9));
+  assert.equal(glyphItems.some((i) => i.glyphUvs.join(',') === '0,0,1,1'), false, 'glyph atlas UVs are never the full-page default');
+  assert.deepEqual(glyphItems.map((i) => i.rect), [[14, 34, 12, 14], [29, 34, 12, 14], [44, 34, 12, 14]]);
+  glyphItems.forEach((item) => closeArray(item.color, [0.25, 0.5, 0.75, 1], 1e-6));
+  assert.deepEqual(drawInput.textRuns[0].rect, [14, 16, 120, 36]);
+  assert.equal(drawInput.textRuns[0].text, 'ABC');
+
+  closeArray(runtimeGlyphSlot(drawInput.instances, 0, 'aUVRect'), expectedUvs[0], 1e-6);
+  assert.deepEqual(runtimeGlyphSlot(drawInput.instances, 0, 'aParams'), [RENDER_KIND.GLYPH, 1, -1, 0]);
+  closeArray(runtimeGlyphSlot(drawInput.instances, 1, 'aUVRect'), expectedUvs[1], 1e-6);
+  assert.deepEqual(runtimeGlyphSlot(drawInput.instances, 1, 'aParams'), [RENDER_KIND.GLYPH, 2, -1, 0]);
+  assert.equal(validateDiagnosticsSnapshot(runtime.getDiagnostics()).ok, true);
+});
+
+test('runtime bridges options-only M514 layoutText lines and still supports legacy fontEngine.layoutText(node, ctx)', () => {
+  const makeScene = () => {
+    const textNode = { nodeType: 3, nodeId: 51, textContent: 'AB' };
+    const card = { nodeType: 1, nodeId: 2, tagName: 'DIV', childNodes: [textNode] };
+    const root = { nodeType: 1, nodeId: 1, tagName: 'DIV', childNodes: [card] };
+    textNode.parentNode = card;
+    card.parentNode = root;
+    const rootRec = createStyleRecord();
+    const cardRec = createStyleRecord();
+    writeStyleF32(cardRec, STYLE_U32.FONT_SIZE, 20);
+    writeStyleF32(cardRec, STYLE_U32.LINE_HEIGHT, 24);
+    writeStyleF32(cardRec, STYLE_U32.COLOR_R, 1);
+    writeStyleF32(cardRec, STYLE_U32.COLOR_G, 1);
+    writeStyleF32(cardRec, STYLE_U32.COLOR_B, 1);
+    writeStyleF32(cardRec, STYLE_U32.COLOR_A, 1);
+    const styles = new Map([[root, rootRec], [card, cardRec]]);
+    const sideTables = { gradients: [], shadows: [], transforms: [], images: [] };
+    const boxes = new Map([
+      [root, { x: 0, y: 0, w: 100, h: 60 }],
+      [card, { x: 0, y: 0, w: 100, h: 60 }],
+      [textNode, { x: 5, y: 6, w: 60, h: 24 }],
+    ]);
+    return { root, textNode, styles, sideTables, boxes };
+  };
+  const runRuntime = (fontEngine) => {
+    const scene = makeScene();
+    const frames = [];
+    const runtime = createAirRuntime({
+      styleResolver: {
+        resolveTree: () => ({ styles: scene.styles, sideTables: scene.sideTables }),
+        resolveNode: (node) => (node.nodeType === 3 ? scene.styles.get(node.parentNode) || null : scene.styles.get(node) || null),
+      },
+      layoutEngine: { layoutTree: () => ({ nodes: scene.boxes }) },
+      fontEngine,
+      renderer: {
+        drawPlan(input) {
+          frames.push(input);
+          return { instanceCount: input.count, drawCalls: 1, textureUploads: 0 };
+        },
+      },
+      viewport: { width: 100, height: 60, dpr: 1 },
+    });
+    runtime.init({ root: scene.root });
+    const res = runtime.renderFrame(8);
+    return { res, frames };
+  };
+
+  const optionsCalls = [];
+  const optionsOnly = runRuntime({
+    layoutText(options) {
+      optionsCalls.push(options);
+      if (!options || typeof options !== 'object' || Array.isArray(options) || !options.font) {
+        throw new TypeError('options-only layoutText requires options');
+      }
+      return {
+        text: options.text,
+        visualText: options.text,
+        lines: [{
+          text: options.text,
+          width: 20,
+          height: options.lineHeightPx,
+          baselineY: 18,
+          x: 0,
+          y: 0,
+          lineIndex: 0,
+          glyphs: [
+            { codePoint: 65, char: 'A', advancePx: 10, x: 0, lineIndex: 0 },
+            { codePoint: 66, char: 'B', advancePx: 10, x: 10, lineIndex: 0 },
+          ],
+        }],
+        rect: { width: 20, height: options.lineHeightPx },
+        width: 20,
+        height: options.lineHeightPx,
+        glyphCount: 2,
+      };
+    },
+  });
+  assert.equal(optionsOnly.res.rendered, true, optionsOnly.res.error || 'options-only frame failed');
+  assert.equal(optionsCalls.length, 1);
+  assert.equal(optionsCalls[0].text, 'AB');
+  assert.equal(optionsCalls[0].font.sizePx, 20);
+  assert.equal(optionsCalls[0].lineHeightPx, 24);
+  assert.equal(optionsCalls[0].maxWidth, 60);
+  const optionsGlyphs = optionsOnly.frames[0].items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(optionsGlyphs.length, 2, 'lines convert to positioned glyph runs without emitGlyphQuads');
+  assert.deepEqual(optionsGlyphs.map((i) => i.rect), [[5, 6, 10, 24], [15, 6, 10, 24]]);
+  assert.deepEqual(optionsGlyphs.map((i) => i.texOrAtlasPage), [0, 0]);
+  assert.deepEqual(optionsOnly.frames[0].textRuns[0].rect, [5, 6, 60, 24]);
+
+  const legacyCalls = [];
+  const legacy = runRuntime({
+    layoutText(node, ctx) {
+      legacyCalls.push({ node, ctx });
+      if (!node || node.nodeType !== 3) throw new TypeError('legacy layoutText expects a text node');
+      return {
+        runs: [{
+          text: node.textContent,
+          rect: [5, 6, 30, 24],
+          glyphs: [{ rect: [5, 6, 10, 24], uvs: [0, 0, 0.5, 1], textureRef: 4 }],
+        }],
+      };
+    },
+  });
+  assert.equal(legacy.res.rendered, true, legacy.res.error || 'legacy frame failed');
+  assert.equal(legacyCalls.length, 1);
+  assert.equal(legacyCalls[0].node.nodeType, 3);
+  assert.equal(legacyCalls[0].ctx.rect.w, 60);
+  const legacyGlyphs = legacy.frames[0].items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(legacyGlyphs.length, 1);
+  assert.deepEqual(legacyGlyphs[0].glyphUvs, [0, 0, 0.5, 1]);
+  assert.equal(legacyGlyphs[0].texOrAtlasPage, 4);
+});
+
+test('runtime reuses gradTable storage across frames, scales stop alpha by opacity and omits it without gradients', () => {
+  const s = createSiblingShapedHarness();
+  const inputs = [];
+  const runtime = createAirRuntime({
+    styleResolver: s.styleResolver,
+    layoutEngine: s.layoutEngine,
+    fontEngine: { measureText: (text) => ({ width: text.length * 10, height: 16 }) },
+    textRunsProvider: s.glyphRuns,
+    renderer: {
+      drawPlan(input) {
+        inputs.push(input);
+        return { instanceCount: input.count, drawCalls: 1, textureUploads: 0 };
+      },
+    },
+    viewport: { width: 200, height: 150, dpr: 1 },
+  });
+  runtime.init({ root: s.root });
+
+  const f1 = runtime.renderFrame(16);
+  assert.equal(f1.rendered, true, f1.error || 'frame 1 failed');
+  const table1 = inputs[0].gradTable;
+  assert.ok(table1, 'gradient frame carries gradTable');
+  assert.equal(table1.stopCount, 2);
+  const data1 = table1.data;
+  const version1 = table1.version;
+  assert.deepEqual(Array.from(data1.slice(0, 16)), [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0]);
+
+  writeStyleF32(s.rootRec, STYLE_U32.OPACITY, 0.5);
+  runtime.handleDirty([{ node: s.root, mask: DIRTY.STYLE }]);
+  const f2 = runtime.renderFrame(32);
+  assert.equal(f2.rendered, true, f2.error || 'frame 2 failed');
+  const table2 = inputs[1].gradTable;
+  assert.equal(table2, table1, 'reusable gradTable descriptor object is stable across frames');
+  assert.equal(table2.data, data1, 'backing Float32Array is reused across frames');
+  assert.ok(table2.version > version1, 'opacity change alters stop alpha and increments version');
+  assert.deepEqual(Array.from(table2.data.slice(0, 16)), [1, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 1, 0.5, 1, 0, 0, 0], 'gradTable stops carry opacity-scaled alpha');
+  const grad2 = inputs[1].items.filter((i) => i.kind === RENDER_KIND.LINEAR_GRAD);
+  assert.equal(grad2.length, 1);
+  closeArray(grad2[0].color, [1, 0, 0, 0.5], 1e-6, 'gradient item first color alpha matches the scaled stops');
+  const version2 = table2.version;
+
+  runtime.handleDirty([{ node: s.card, mask: DIRTY.STYLE }]);
+  const f3 = runtime.renderFrame(48);
+  assert.equal(f3.rendered, true, f3.error || 'frame 3 failed');
+  assert.equal(inputs[2].gradTable, table1);
+  assert.equal(inputs[2].gradTable.data, data1);
+  assert.equal(inputs[2].gradTable.version, version2, 'identical stops on a dirty frame keep version stable');
+  assert.deepEqual(Array.from(inputs[2].gradTable.data.slice(0, 16)), [1, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 1, 0.5, 1, 0, 0, 0]);
+
+  writeStyleU32(s.rootRec, STYLE_U32.GRAD_REF, 1);
+  runtime.handleDirty([{ node: s.root, mask: DIRTY.STYLE }]);
+  const f4 = runtime.renderFrame(64);
+  assert.equal(f4.rendered, true, f4.error || 'frame 4 failed');
+  assert.equal(inputs[3].gradTable, null, 'non-gradient frame reports null gradTable instead of allocating a table');
+  assert.equal(inputs[3].packed.gradTable, null);
+
+  writeStyleF32(s.rootRec, STYLE_U32.OPACITY, 1);
+  s.tables.gradients.push({
+    type: 'linear',
+    angle: 45,
+    stops: [
+      { color: { r: 0, g: 1, b: 0, a: 1 }, position: 0 },
+      { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 },
+    ],
+  });
+  writeStyleU32(s.rootRec, STYLE_U32.GRAD_REF, 1);
+  runtime.handleDirty([{ node: s.root, mask: DIRTY.STYLE }]);
+  const f5 = runtime.renderFrame(80);
+  assert.equal(f5.rendered, true, f5.error || 'frame 5 failed');
+  const table5 = inputs[4].gradTable;
+  assert.ok(table5);
+  assert.equal(table5, table1, 'descriptor identity survives non-gradient frames and stop changes');
+  assert.equal(table5.data, data1, 'same backing array when capacity is sufficient');
+  assert.ok(table5.version > version2, 'changed stops increment version');
+  assert.deepEqual(Array.from(table5.data.slice(0, 16)), [0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0]);
+  assert.equal(validateDiagnosticsSnapshot(runtime.getDiagnostics()).ok, true);
 });

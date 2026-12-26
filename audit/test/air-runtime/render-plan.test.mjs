@@ -19,6 +19,7 @@ import {
 import {
   INSTANCE_FLAGS,
   buildRenderPlan,
+  createGradientTableBuilder,
   packRenderPlan,
   renderPlanItemToInstanceFields,
   normalizeStyle,
@@ -40,6 +41,11 @@ function fieldOffset(name) {
   const attrib = INSTANCE_ATTRIBS.find((a) => a.name === name);
   assert.ok(attrib, `missing attrib ${name}`);
   return attrib.offsetFloats;
+}
+
+function slotOf(buffer, index, name) {
+  const base = index * INSTANCE_STRIDE_FLOATS + fieldOffset(name);
+  return Array.from(buffer.slice(base, base + 4));
 }
 
 function makeBasicScene() {
@@ -988,4 +994,291 @@ test('buildRenderPlan normalizers and input guards behave deterministically', ()
   assert.equal(normalizeStyle({ borderWidth: 2 }).borderWidth, 2);
   assert.equal(normalizeStyle({ borderWidth: 2 }).borderStyle, BORDER_STYLE.SOLID);
   assert.equal(normalizeStyle(null).borderStyle, BORDER_STYLE.NONE);
+});
+
+function makeMc514Quad(x, pageIndex, index, overrides = {}) {
+  const quad = {
+    x,
+    y: 12,
+    w: 10,
+    h: 16,
+    u0: 0.01 * (index + 1),
+    v0: 0.02 * (index + 1),
+    u1: 0.01 * (index + 1) + 0.05,
+    v1: 0.02 * (index + 1) + 0.1,
+    color: [1, 0, 0, 1],
+    clipRect: null,
+    ...overrides,
+  };
+  Object.defineProperty(quad, 'pageIndex', { value: pageIndex, enumerable: false, writable: true, configurable: true });
+  return quad;
+}
+
+test('buildRenderPlan normalizes M514 emitGlyphQuads u0/v0/u1/v1, non-enumerable pageIndex and glyph color', () => {
+  const textNode = { nodeType: 3, nodeId: 40, textContent: 'ABC' };
+  const root = { nodeId: 1, tagName: 'DIV', childNodes: [textNode] };
+  const layoutOf = (n) => (n === root ? { x: 0, y: 0, width: 100, height: 40 } : { x: 10, y: 12, width: 60, height: 20 });
+  const sharedStyle = { color: [1, 1, 1, 1], opacity: 0.5 };
+  const styleOf = () => sharedStyle;
+  const quads = [makeMc514Quad(10, 1, 0), makeMc514Quad(20, 2, 1, { color: [0, 1, 0, 0.8] }), makeMc514Quad(30, 1, 2)];
+
+  const direct = buildRenderPlan({
+    root,
+    styleOf,
+    layoutOf,
+    textRunsProvider: () => quads,
+    viewport: { width: 100, height: 40 },
+  });
+  let glyphs = direct.items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(glyphs.length, 3);
+  const expectedUvs = [
+    [0.01, 0.02, 0.06, 0.12],
+    [0.02, 0.04, 0.07, 0.14],
+    [0.03, 0.06, 0.08, 0.16],
+  ];
+  glyphs.forEach((g, i) => closeArray(g.glyphUvs, expectedUvs[i], 1e-9, 'M514 quads keep their atlas UVs (never default [0,0,1,1])'));
+  assert.deepEqual(glyphs.map((g) => g.texOrAtlasPage), [1, 2, 1], 'non-enumerable pageIndex becomes texOrAtlasPage');
+  assert.equal(glyphs.every((g) => g.glyphUvs.join(',') !== '0,0,1,1'), true);
+  assert.deepEqual(glyphs.map((g) => g.rect), [[10, 12, 10, 16], [20, 12, 10, 16], [30, 12, 10, 16]]);
+  closeArray(glyphs[0].color, [1, 0, 0, 0.5], 1e-6, 'per-glyph color alpha is scaled once by element opacity');
+  closeArray(glyphs[1].color, [0, 1, 0, 0.4], 1e-6, 'glyph color overrides run/style color and scales by opacity');
+
+  const packed = packRenderPlan(direct);
+  closeArray(slotOf(packed.buffer, 0, 'aUVRect'), [0.01, 0.02, 0.06, 0.12], 1e-6);
+  assert.deepEqual(slotOf(packed.buffer, 0, 'aParams'), [RENDER_KIND.GLYPH, 1, -1, 0]);
+  closeArray(slotOf(packed.buffer, 1, 'aUVRect'), [0.02, 0.04, 0.07, 0.14], 1e-6);
+  assert.deepEqual(slotOf(packed.buffer, 1, 'aParams'), [RENDER_KIND.GLYPH, 2, -1, 0]);
+
+  const wrapped = buildRenderPlan({
+    root,
+    styleOf,
+    layoutOf,
+    textRunsProvider: () => ({ runs: [{ text: 'ABC', glyphs: quads }] }),
+    viewport: { width: 100, height: 40 },
+  });
+  glyphs = wrapped.items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(glyphs.length, 3);
+  assert.deepEqual(glyphs.map((g) => g.texOrAtlasPage), [1, 2, 1]);
+  closeArray(glyphs[2].glyphUvs, [0.03, 0.06, 0.08, 0.16], 1e-9);
+
+  const fallback = buildRenderPlan({
+    root,
+    styleOf,
+    layoutOf,
+    textRunsProvider: () => ({
+      runs: [{
+        text: 'X',
+        rect: [10, 12, 30, 20],
+        textureRef: 7,
+        color: [0, 0, 1, 0.5],
+        glyphs: [{ rect: [10, 12, 8, 16], uvs: [0.2, 0.3, 0.4, 0.5] }],
+      }],
+    }),
+    viewport: { width: 100, height: 40 },
+  });
+  const fallbackGlyphs = fallback.items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(fallbackGlyphs.length, 1);
+  assert.equal(fallbackGlyphs[0].texOrAtlasPage, 7, 'run.textureRef remains the page fallback');
+  assert.deepEqual(fallbackGlyphs[0].glyphUvs, [0.2, 0.3, 0.4, 0.5]);
+  closeArray(fallbackGlyphs[0].color, [0, 0, 1, 0.25], 1e-6, 'run color alpha scales once by opacity 0.5');
+});
+
+test('buildRenderPlan converts M514 { lines } layout results into positioned glyphs at the layout box origin', () => {
+  const textNode = { nodeType: 3, nodeId: 41, textContent: 'AB' };
+  const root = { nodeId: 1, tagName: 'DIV', childNodes: [textNode] };
+  const sharedStyle = { color: [1, 1, 1, 1] };
+  const plan = buildRenderPlan({
+    root,
+    styleOf: () => sharedStyle,
+    layoutOf: (n) => (n === root ? { x: 0, y: 0, width: 100, height: 40 } : { x: 10, y: 12, width: 20, height: 18 }),
+    textRunsProvider: () => ({
+      text: 'AB',
+      visualText: 'AB',
+      lines: [{
+        text: 'AB',
+        width: 20,
+        height: 18,
+        baselineY: 14,
+        x: 0,
+        y: 0,
+        lineIndex: 0,
+        glyphs: [
+          { codePoint: 65, char: 'A', advancePx: 10, x: 0, lineIndex: 0 },
+          { codePoint: 66, char: 'B', advancePx: 10, x: 10, lineIndex: 0 },
+        ],
+      }],
+      rect: { width: 20, height: 18 },
+      width: 20,
+      height: 18,
+      glyphCount: 2,
+    }),
+    viewport: { width: 100, height: 40 },
+  });
+  const glyphs = plan.items.filter((i) => i.kind === RENDER_KIND.GLYPH);
+  assert.equal(glyphs.length, 2);
+  assert.deepEqual(glyphs.map((g) => g.rect), [[10, 12, 10, 18], [20, 12, 10, 18]]);
+  assert.deepEqual(glyphs.map((g) => g.color), [[1, 1, 1, 1], [1, 1, 1, 1]]);
+  assert.equal(plan.textRuns.length, 1);
+  assert.deepEqual(plan.textRuns[0].rect, [10, 12, 20, 18]);
+});
+
+test('buildRenderPlan scales gradTable stop alpha by accumulated element/ancestor opacity and dedupes scaled stops', () => {
+  const red = { r: 1, g: 0, b: 0, a: 1 };
+  const blue = { r: 0, g: 0, b: 1, a: 1 };
+  const sharedGradient = { type: 'linear', angle: 90, stops: [{ color: red, position: 0 }, { color: blue, position: 1 }] };
+  const a = { nodeId: 2, tagName: 'DIV', childNodes: [] };
+  const b = { nodeId: 3, tagName: 'DIV', childNodes: [] };
+  const c = { nodeId: 4, tagName: 'DIV', childNodes: [] };
+  const root = { nodeId: 1, tagName: 'DIV', childNodes: [a, b, c] };
+  const styles = new Map([
+    [root, { opacity: 0.5 }],
+    [a, { gradRef: 0 }],
+    [b, { gradRef: 0, opacity: 0.5 }],
+    [c, { gradRef: 0, opacity: 0 }],
+  ]);
+  const rects = new Map([
+    [root, { x: 0, y: 0, width: 200, height: 60 }],
+    [a, { x: 0, y: 0, width: 50, height: 20 }],
+    [b, { x: 0, y: 20, width: 50, height: 20 }],
+    [c, { x: 0, y: 40, width: 50, height: 20 }],
+  ]);
+  const plan = buildRenderPlan({
+    root,
+    styleOf: (n) => styles.get(n) || null,
+    layoutOf: (n) => rects.get(n) || null,
+    sideTables: { gradients: [sharedGradient] },
+    viewport: { width: 200, height: 60 },
+  });
+  const gradientItems = plan.items.filter((i) => i.kind === RENDER_KIND.LINEAR_GRAD);
+  assert.equal(gradientItems.length, 3);
+  assert.deepEqual(gradientItems.map((i) => i.extra.slice(1, 3)), [[0, 2], [2, 2], [4, 2]], 'same raw stops under distinct opacities do not collide in dedupe');
+  closeArray(gradientItems[0].color, [1, 0, 0, 0.5], 1e-6);
+  closeArray(gradientItems[1].color, [1, 0, 0, 0.25], 1e-6);
+  closeArray(gradientItems[2].color, [1, 0, 0, 0], 1e-6);
+  assert.equal(plan.gradTable.stopCount, 6);
+  assert.deepEqual(Array.from(plan.gradTable.data.slice(0, 48)), [
+    1, 0, 0, 0.5, 0, 0, 0, 0,
+    0, 0, 1, 0.5, 1, 0, 0, 0,
+    1, 0, 0, 0.25, 0, 0, 0, 0,
+    0, 0, 1, 0.25, 1, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 1, 0, 1, 0, 0, 0,
+  ], 'uGradTable stop texels carry the opacity-scaled alpha (shader ignores aColor for gradients)');
+  closeArray(gradientItems[0].gradient.stops[0].color, [1, 0, 0, 1]);
+  closeArray(gradientItems[1].gradient.stops[0].color, [1, 0, 0, 1]);
+  assert.equal(packRenderPlan(plan).gradTable, plan.gradTable);
+
+  const node = { nodeId: 9, tagName: 'DIV', childNodes: [] };
+  const makeSingle = (opacity) => buildRenderPlan({
+    root: node,
+    styleOf: () => ({ gradRef: 0, opacity }),
+    layoutOf: () => ({ x: 0, y: 0, width: 100, height: 50 }),
+    sideTables: { gradients: [{ kind: 'radial', stops: [{ color: red, position: 0 }, { color: blue, position: 1 }] }] },
+    viewport: { width: 100, height: 50 },
+  });
+  const full = makeSingle(1);
+  assert.equal(full.items[0].kind, RENDER_KIND.RADIAL_GRAD);
+  assert.deepEqual(Array.from(full.gradTable.data.slice(0, 16)), [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0]);
+  const hidden = makeSingle(0);
+  assert.deepEqual(Array.from(hidden.gradTable.data.slice(0, 16)), [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0]);
+});
+
+test('buildRenderPlan parses radial descriptors with explicit sizes and multi-token position forms', () => {
+  const node = { nodeId: 7, tagName: 'DIV', childNodes: [] };
+  const red = { r: 1, g: 0, b: 0, a: 1 };
+  const blue = { r: 0, g: 0, b: 1, a: 1 };
+  const makePlan = (descriptor, width = 200, height = 100) => buildRenderPlan({
+    root: node,
+    styleOf: () => ({ gradRef: 0 }),
+    layoutOf: () => ({ x: 0, y: 0, width, height }),
+    sideTables: { gradients: [{ type: 'radial', descriptor, stops: [{ color: red, position: 0 }, { color: blue, position: 1 }] }] },
+    viewport: { width, height },
+  });
+  const extra = (descriptor, w, h) => makePlan(descriptor, w, h).items[0].extra;
+
+  assert.deepEqual(extra('50px'), [50, 50, 0, 0], 'single <length> is a circle radius');
+  assert.deepEqual(extra('circle 50px at center'), [50, 50, 0, 0]);
+  assert.deepEqual(extra('ellipse 40px 60px at center'), [40, 60, 0, 0]);
+  assert.deepEqual(extra('ellipse 50% 25% at center'), [100, 25, 0, 0], 'percentage sizes resolve against box w/h');
+
+  const circleLeft = extra('circle at center left');
+  closeArray(circleLeft.slice(2), [-100, 0], 1e-6, 'at center left => cx=-w/2, cy=0');
+  closeArray(circleLeft.slice(0, 2), [Math.hypot(200, 50), Math.hypot(200, 50)], 1e-4, 'circle farthest-corner radius from left-center');
+
+  assert.deepEqual(extra('circle 30px at left 10px top 20px'), [30, 30, -90, -30], '4-token <edge> <offset> ... offsets');
+  assert.deepEqual(extra('circle 30px at right 10px bottom 20px'), [30, 30, 90, 30], 'right/bottom offsets measure from far edges');
+  assert.deepEqual(extra('circle 30px at top 30% left 25%'), [30, 30, -50, -20], 'percentage edge offsets');
+  closeArray(extra('at left 10px top 20px').slice(2), [-90, -30], 1e-6);
+  closeArray(extra('at right 10px bottom 20px').slice(2), [90, 30], 1e-6);
+  closeArray(extra('at top 30% left 25%').slice(2), [-50, -20], 1e-6);
+  closeArray(extra('at 25% 75%').slice(2), [-50, 25], 1e-6, 'two-token percentage position');
+  closeArray(extra('at left top').slice(2), [-100, -50], 1e-6);
+  closeArray(extra('circle at top').slice(2), [0, -50], 1e-6);
+});
+
+test('buildRenderPlan reuses gradTable storage/version across frames and returns null without gradients', () => {
+  const node = { nodeId: 7, tagName: 'DIV', childNodes: [] };
+  const red = { r: 1, g: 0, b: 0, a: 1 };
+  const blue = { r: 0, g: 0, b: 1, a: 1 };
+  const grad = { type: 'linear', angle: 90, stops: [{ color: red, position: 0 }, { color: blue, position: 1 }] };
+  const builder = createGradientTableBuilder();
+  const make = (withGradient, opacity = 1, stops = grad.stops) => buildRenderPlan({
+    root: node,
+    styleOf: () => (withGradient ? { gradRef: 0, opacity } : { opacity }),
+    layoutOf: () => ({ x: 0, y: 0, width: 100, height: 50 }),
+    sideTables: { gradients: [withGradient ? { ...grad, stops } : null] },
+    gradTableBuilder: builder,
+    viewport: { width: 100, height: 50 },
+  });
+
+  const noGradient = make(false);
+  assert.equal(noGradient.gradTable, null, 'frames without gradients omit the table');
+  assert.equal(packRenderPlan(noGradient).gradTable, null);
+
+  const first = make(true, 1);
+  assert.ok(first.gradTable);
+  const data = first.gradTable.data;
+  const version = first.gradTable.version;
+  assert.equal(version, 1);
+  assert.equal(first.gradTable.stopCount, 2);
+
+  const repeat = make(true, 1);
+  assert.equal(repeat.gradTable, first.gradTable, 'descriptor identity is stable across frames');
+  assert.equal(repeat.gradTable.data, data, 'backing Float32Array is reused, not reallocated per frame');
+  assert.equal(repeat.gradTable.version, version, 'identical stops keep version stable');
+
+  const changed = make(true, 0.5);
+  assert.equal(changed.gradTable, first.gradTable);
+  assert.equal(changed.gradTable.data, data);
+  assert.ok(changed.gradTable.version > version, 'changed stop alpha increments version');
+  const changedVersion = changed.gradTable.version;
+  assert.deepEqual(Array.from(data.slice(0, 16)), [1, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 1, 0.5, 1, 0, 0, 0]);
+
+  const again = make(true, 0.5);
+  assert.equal(again.gradTable.version, changedVersion, 'identical changed stops stay stable');
+
+  const skipped = make(false);
+  assert.equal(skipped.gradTable, null);
+  const back = make(true, 0.5);
+  assert.equal(back.gradTable, first.gradTable);
+  assert.equal(back.gradTable.data, data);
+  assert.equal(back.gradTable.version, changedVersion, 'non-gradient frame leaves reusable table state intact');
+
+  const manyStops = Array.from({ length: 12 }, (_, i) => ({ color: { r: i / 12, g: 0, b: 0.5, a: 1 }, position: i / 11 }));
+  const grown = make(true, 1, manyStops);
+  assert.equal(grown.gradTable, first.gradTable, 'descriptor identity survives capacity growth');
+  assert.notEqual(grown.gradTable.data, data, 'capacity growth swaps in a larger backing array');
+  assert.equal(grown.gradTable.width, 32, '24 texels rounds up to 32');
+  assert.equal(grown.gradTable.stopCount, 12);
+  assert.ok(grown.gradTable.version > changedVersion);
+
+  const fresh = buildRenderPlan({
+    root: node,
+    styleOf: () => ({ gradRef: 0 }),
+    layoutOf: () => ({ x: 0, y: 0, width: 100, height: 50 }),
+    sideTables: { gradients: [grad] },
+    viewport: { width: 100, height: 50 },
+  });
+  assert.notEqual(fresh.gradTable, first.gradTable, 'plans without a builder get independent tables');
+  assert.notEqual(fresh.gradTable.data, data);
 });

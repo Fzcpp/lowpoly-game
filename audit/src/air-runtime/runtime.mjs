@@ -12,13 +12,20 @@
  *     (`deps.layoutOf` / `layoutEngine.layoutOf` / result `layoutOf` / result `nodes` or `boxes` Map or
  *     nodeId object). `layoutTree` receives `styleOf` + `getStyleRecord` (same lookup) and `measureText` +
  *     `measureTextRun` (adapting `{ text, style, record }` to `{ width, height, lines? }`);
- *   - `deps.fontEngine` (optional): `{ layoutTree?, layoutText? | textRunsOf? | glyphsOf?, measureText? }`;
+ *   - `deps.fontEngine` (optional): `{ layoutTree?, layoutText? | textRunsOf? | glyphsOf?, measureText?,
+ *     emitGlyphQuads?, atlas? }`; both the legacy `layoutText(node, ctx)` hook and the M514
+ *     `layoutText(options) -> { lines, rect }` contract are bridged (options built from the node text and
+ *     computed font/text style, with a metrics provider derived from an injected shaper or `measureText`),
+ *     and `{ lines }` are converted into positioned runs/glyphs. When `emitGlyphQuads` + `atlas` are available
+ *     the emitted quads (`u0,v0,u1,v1,pageIndex,color`) feed GLYPH items with real atlas UVs/pages;
  *     `deps.textRunsProvider`, `deps.textLayout`, `deps.measureText` are also accepted;
  *   - `deps.renderer` (optional): `{ beginFrame?(info), drawPlan?(drawInput, packed, ctx), endFrame?(info) }`.
  *     The first `drawPlan` argument carries the logical plan fields plus the shader draw contract:
  *     `instances` (packed Float32Array), `count` / `instanceCount`, `textures` (page -> texture bindings),
- *     `gradTable` (gradient stop table) — matching the WebGL2 renderer `drawPlan({ instances, count })` shape.
- *     `packed` and `{ viewport, timestamp }` remain available as 2nd/3rd arguments;
+ *     `gradTable` (gradient stop table, or null when the frame has no gradients) — matching the WebGL2
+ *     renderer `drawPlan({ instances, count })` shape. `packed` and `{ viewport, timestamp }` remain available
+ *     as 2nd/3rd arguments. The `gradTable` builder is reused across frames (stable storage + version only on
+ *     stop data change);
  *   - `deps.textureManager` (optional): `{ sync?(plan, ctx) | upload?(plan, ctx) }` -> `{ textureUploads?, uploadMs? }`;
  *     `deps.textureBindings` / `deps.textures` (array, Map, function, or object page -> texture) provide the
  *     page bindings passed to `drawPlan`;
@@ -36,7 +43,7 @@
  */
 import { RENDER_KIND } from '../air-contracts/instance-layout.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
-import { buildRenderPlan, packRenderPlan } from './render-plan.mjs';
+import { buildRenderPlan, createGradientTableBuilder, packRenderPlan } from './render-plan.mjs';
 import { createFrameScheduler } from './scheduler.mjs';
 
 // Host shim option key (`doc` + `ument`) assembled from parts so source scans for ambient DOM globals stay clean.
@@ -243,6 +250,7 @@ export function createAirRuntime(deps) {
     return merged;
   }
   const layoutEngine = deps.layoutEngine;
+  const gradientTableBuilder = createGradientTableBuilder();
   let layoutTreeFn = null;
   if (layoutEngine && typeof layoutEngine.layoutTree === 'function') layoutTreeFn = (root, ctx) => layoutEngine.layoutTree(root, ctx);
   else if (typeof deps.layoutTree === 'function') layoutTreeFn = deps.layoutTree;
@@ -313,14 +321,293 @@ export function createAirRuntime(deps) {
     return out;
   }
 
+  // ---- M514 air-font layout bridge ----------------------------------------------------------------
+  // M514 exposes pure `layoutText({ text, font, lineHeightPx, ..., metricsProvider }) -> { lines, rect }`
+  // and `emitGlyphQuads({ lines, atlas, originX, originY, color, ... }) -> [{ x,y,w,h,u0,v0,u1,v1,color,clipRect }]`
+  // (pageIndex non-enumerable), rather than the legacy `fontEngine.layoutText(node, ctx) -> { runs }` hook.
+  function layoutMetricsCandidates() {
+    return [
+      deps.metricsProvider,
+      deps.fontMetricsProvider,
+      deps.shaper,
+      deps.fontShaper,
+      fontEngine && fontEngine.metricsProvider,
+      fontEngine && fontEngine.fontMetricsProvider,
+      fontEngine && fontEngine.metrics,
+      fontEngine && fontEngine.shaper,
+      fontEngine && fontEngine.fontShaper,
+      fontEngine,
+    ];
+  }
+
+  function createMeasureMetricsProvider() {
+    const measure = typeof measureTextRaw === 'function' ? measureTextRaw : null;
+    function sizeOf(face) {
+      const raw = face && typeof face === 'object'
+        ? (face.sizePx !== undefined ? face.sizePx : (face.fontSizePx !== undefined ? face.fontSizePx : face.fontSize))
+        : undefined;
+      const n = Number(raw);
+      return Number.isFinite(n) && n > 0 ? n : 16;
+    }
+    function measureOnce(ch, style) {
+      if (!measure) return null;
+      try {
+        const measured = measure(ch, style);
+        return measured && typeof measured === 'object' ? measured : null;
+      } catch (_measureError) {
+        return null;
+      }
+    }
+    function totalHeight(face) {
+      const sizePx = sizeOf(face);
+      const measured = measureOnce('Mg', { fontSize: sizePx });
+      if (measured) {
+        const h = measured.height !== undefined ? Number(measured.height) : Number(measured.h);
+        if (Number.isFinite(h) && h > 0) return h;
+      }
+      return sizePx * 1.2;
+    }
+    return {
+      getAdvance(face, codePoint) {
+        const sizePx = sizeOf(face);
+        const cp = Number(codePoint);
+        let glyph = null;
+        if (Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff) {
+          try {
+            glyph = String.fromCodePoint(cp);
+          } catch (_codePointError) {
+            glyph = null;
+          }
+        } else if (typeof codePoint === 'string') {
+          glyph = codePoint;
+        }
+        if (glyph !== null) {
+          const measured = measureOnce(glyph, { fontSize: sizePx });
+          if (measured) {
+            const w = measured.width !== undefined ? Number(measured.width) : Number(measured.w);
+            if (Number.isFinite(w) && w >= 0) return w;
+          }
+        }
+        return sizePx * 0.5;
+      },
+      getMetrics(face) {
+        const total = totalHeight(face);
+        const ascent = total * 0.8;
+        return { ascent, descent: total - ascent };
+      },
+    };
+  }
+
+  function resolveMetricsProvider() {
+    for (const candidate of layoutMetricsCandidates()) {
+      if (candidate && typeof candidate === 'object'
+        && typeof candidate.getAdvance === 'function'
+        && typeof candidate.getMetrics === 'function') {
+        return candidate;
+      }
+    }
+    return createMeasureMetricsProvider();
+  }
+
+  function layoutOptionsFor(node, ctx) {
+    const style = ctx && ctx.style && typeof ctx.style === 'object' ? ctx.style : {};
+    const rawStyle = ctx && ctx.rawStyle && typeof ctx.rawStyle === 'object' ? ctx.rawStyle : null;
+    const fontBase = fontEngine && fontEngine.font && typeof fontEngine.font === 'object' ? fontEngine.font : null;
+    const rawFontSize = finiteOr(style.fontSize, 16);
+    const fontSize = rawFontSize > 0 ? rawFontSize : 16;
+    const family = (typeof style.fontFamily === 'string' && style.fontFamily)
+      || (rawStyle && typeof rawStyle.fontFamily === 'string' && rawStyle.fontFamily)
+      || (fontBase && (fontBase.family || fontBase.fontFamily))
+      || (fontEngine && typeof fontEngine.fontFamily === 'string' ? fontEngine.fontFamily : null)
+      || 'font';
+    const styleWeight = finiteOr(Number(style.fontWeight), 400);
+    const weight = styleWeight !== 400
+      ? styleWeight
+      : (fontBase && fontBase.weight !== undefined ? fontBase.weight : 400);
+    const styleFontStyle = typeof style.fontStyle === 'string' ? style.fontStyle : 'normal';
+    const faceStyle = styleFontStyle !== 'normal'
+      ? styleFontStyle
+      : (fontBase && typeof fontBase.style === 'string' ? fontBase.style : 'normal');
+    const lineHeight = finiteOr(style.lineHeight, 0);
+    const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
+    const options = {
+      text: typeof node.textContent === 'string' ? node.textContent : '',
+      font: { ...(fontBase || {}), family, sizePx: fontSize, weight, style: faceStyle },
+      letterSpacing: finiteOr(style.letterSpacing, 0),
+      lineHeightPx: lineHeight > 0 ? lineHeight : fontSize * 1.2,
+      whiteSpace: typeof style.whiteSpace === 'string' ? style.whiteSpace : 'normal',
+      textAlign: typeof style.textAlign === 'string' ? style.textAlign : 'left',
+      textTransform: typeof style.textTransform === 'string' ? style.textTransform : 'none',
+      metricsProvider: resolveMetricsProvider(),
+    };
+    if (rect) {
+      const width = finiteOr(rect.w, finiteOr(rect.width, 0));
+      if (width > 0) {
+        options.maxWidth = width;
+        options.width = width;
+      }
+    }
+    return options;
+  }
+
+  // Resolves a glyph key by trying the font-key contract first (`family|weight|style|sizePx|cp`),
+  // then any explicit glyph key and simple char/codePoint atlas keys, so both M519-style atlases and
+  // hand-built M514 test atlases resolve without picking another size/font by accident.
+  function makeGlyphKeyResolver(atlas, font) {
+    if (!atlas || typeof atlas.getGlyph !== 'function') return undefined;
+    return function resolveGlyphKey(glyph, line, fontArg) {
+      const f = fontArg && typeof fontArg === 'object' ? fontArg : font;
+      const cp = glyph && glyph.codePoint !== undefined
+        ? glyph.codePoint
+        : (glyph && glyph.char ? String(glyph.char).codePointAt(0) : undefined);
+      const candidates = [];
+      if (f && typeof f === 'object' && cp !== undefined) {
+        const family = f.family !== undefined ? f.family : f.fontFamily;
+        const weight = f.weight !== undefined ? f.weight : 400;
+        const faceStyle = f.style !== undefined ? f.style : 'normal';
+        const sizePx = f.sizePx !== undefined ? f.sizePx : 16;
+        if (f.keyPrefix !== undefined) {
+          candidates.push(`${f.keyPrefix}|${cp}`);
+          candidates.push(`${f.keyPrefix}:${cp}`);
+        }
+        if (f.cacheKey !== undefined) {
+          candidates.push(`${f.cacheKey}|${cp}`);
+          candidates.push(`${f.cacheKey}:${cp}`);
+        }
+        if (family !== undefined && family !== null) {
+          candidates.push(`${family}|${weight}|${faceStyle}|${sizePx}|${cp}`);
+          candidates.push(`${family}:${weight}:${faceStyle}:${sizePx}:${cp}`);
+        }
+      }
+      if (glyph && glyph.key !== undefined && glyph.key !== null) candidates.push(glyph.key);
+      if (glyph && glyph.char !== undefined && glyph.char !== null) candidates.push(glyph.char);
+      if (cp !== undefined) {
+        try {
+          candidates.push(String.fromCodePoint(cp));
+        } catch (_codePointError) {
+          // Ignore out-of-range code points.
+        }
+        candidates.push(cp);
+        candidates.push(`cp:${cp}`);
+      }
+      for (const candidate of candidates) {
+        if (candidate === undefined || candidate === null) continue;
+        if (atlas.getGlyph(candidate)) return candidate;
+      }
+      return candidates.length > 0 ? candidates[0] : undefined;
+    };
+  }
+
+  function emitGlyphQuadsForLines(node, ctx, lines, options) {
+    let emit = null;
+    if (fontEngine && typeof fontEngine.emitGlyphQuads === 'function') emit = (callOptions) => fontEngine.emitGlyphQuads(callOptions);
+    else if (typeof deps.emitGlyphQuads === 'function') emit = (callOptions) => deps.emitGlyphQuads(callOptions);
+    if (!emit) return null;
+    const atlas = (fontEngine && (fontEngine.atlas || fontEngine.glyphAtlas))
+      || deps.glyphAtlas
+      || deps.atlas
+      || null;
+    const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
+    const color = ctx && ctx.style && Array.isArray(ctx.style.color) ? ctx.style.color.slice() : [1, 1, 1, 1];
+    const explicitResolver = (fontEngine && typeof fontEngine.keyResolver === 'function' ? fontEngine.keyResolver : null)
+      || (typeof deps.glyphKeyResolver === 'function' ? deps.glyphKeyResolver : null);
+    const keyResolver = explicitResolver || makeGlyphKeyResolver(atlas, options.font);
+    let quads;
+    try {
+      quads = emit({
+        lines,
+        atlas,
+        originX: rect ? finiteOr(rect.x, 0) : 0,
+        originY: rect ? finiteOr(rect.y, 0) : 0,
+        color,
+        clipRect: null,
+        font: options.font,
+        keyResolver,
+        skipMissing: true,
+      });
+    } catch (_emitError) {
+      return null;
+    }
+    if (!Array.isArray(quads)) return null;
+    if (quads.length === 0 && atlas && typeof atlas.getGlyph === 'function') return [];
+    return quads;
+  }
+
+  function adaptLayoutResult(node, ctx, result) {
+    const options = layoutOptionsFor(node, ctx);
+    const quads = emitGlyphQuadsForLines(node, ctx, result.lines, options);
+    if (quads !== null) {
+      if (quads.length === 0) return { runs: [] };
+      const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
+      const originX = rect ? finiteOr(rect.x, 0) : 0;
+      const originY = rect ? finiteOr(rect.y, 0) : 0;
+      const rawRect = result.rect && typeof result.rect === 'object' ? result.rect : null;
+      const width = rect
+        ? finiteOr(rect.w, finiteOr(rect.width, 0))
+        : finiteOr(result.width, rawRect ? finiteOr(rawRect.width, 0) : 0);
+      const height = rect
+        ? finiteOr(rect.h, finiteOr(rect.height, 0))
+        : finiteOr(result.height, rawRect ? finiteOr(rawRect.height, 0) : 0);
+      const text = typeof result.visualText === 'string'
+        ? result.visualText
+        : (typeof result.text === 'string' ? result.text : (typeof node.textContent === 'string' ? node.textContent : ''));
+      return { runs: [{ text, rect: [originX, originY, width > 0 ? width : 1, height > 0 ? height : 1], glyphs: quads }] };
+    }
+    // No emitGlyphQuads/atlas: buildRenderPlan converts `{ lines }` into positioned runs at the layout box origin.
+    return result;
+  }
+
+  function isLayoutResult(value) {
+    return Boolean(value && typeof value === 'object' && Array.isArray(value.lines));
+  }
+
+  function isRunResult(value) {
+    if (Array.isArray(value) || typeof value === 'string') return true;
+    return Boolean(value && typeof value === 'object' && (Array.isArray(value.runs) || Array.isArray(value.glyphs)));
+  }
+
+  // Bridges both shapes: options-object `layoutText(options)` (M514) and legacy `layoutText(node, ctx)`.
+  // A wrong-shape call (TypeError or null/undefined) falls back to the other form; genuine failures from
+  // both forms propagate so the frame guard fails closed.
+  function createTextProvider(method, thisArg, optionsFirst) {
+    return function provideTextRuns(node, ctx) {
+      if (!node || typeof node !== 'object') return null;
+      if (!looksLikeTextNode(node)) return null;
+      const callOptionsForm = () => method.call(thisArg, layoutOptionsFor(node, ctx));
+      const callLegacyForm = () => method.call(thisArg, node, ctx);
+      const attempts = optionsFirst
+        ? [callOptionsForm, callLegacyForm]
+        : [callLegacyForm, callOptionsForm];
+      let firstError = null;
+      for (const attempt of attempts) {
+        let result;
+        try {
+          result = attempt();
+        } catch (error) {
+          if (firstError === null) firstError = error;
+          continue;
+        }
+        if (result === undefined || result === null) continue;
+        if (isLayoutResult(result)) return adaptLayoutResult(node, ctx, result);
+        if (isRunResult(result)) return result;
+      }
+      if (firstError !== null) throw firstError;
+      return null;
+    };
+  }
+
   let textRunsProvider = null;
   if (typeof deps.textRunsProvider === 'function') {
-    textRunsProvider = deps.textRunsProvider;
+    textRunsProvider = createTextProvider(deps.textRunsProvider, null, false);
   } else if (fontEngine) {
+    const explicitOptionsMode = Boolean(fontEngine.layoutTextShape === 'options'
+      || fontEngine.layoutTextOptions === true
+      || fontEngine.layoutTextMode === 'options');
     for (const name of ['layoutText', 'textRunsOf', 'glyphsOf']) {
       if (typeof fontEngine[name] === 'function') {
-        const method = fontEngine[name].bind(fontEngine);
-        textRunsProvider = (node, ctx) => method(node, ctx);
+        const method = fontEngine[name];
+        const optionsFirst = name === 'layoutText' && (explicitOptionsMode || method.length <= 1);
+        textRunsProvider = createTextProvider(method, fontEngine, optionsFirst);
         break;
       }
     }
@@ -591,6 +878,7 @@ export function createAirRuntime(deps) {
         resourceMap: deps.resourceMap,
         sideTables: currentSideTables(),
         viewport,
+        gradTableBuilder: gradientTableBuilder,
       });
       const packed = packRenderPlan(plan, deps.packOptions || {});
       const buildMs = elapsed(buildT0);
