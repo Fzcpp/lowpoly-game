@@ -31,8 +31,20 @@
  *     page bindings passed to `drawPlan`;
  *   - `deps.composite` (optional): `{ composite?(ctx) | present?(ctx) }`;
  *   - `deps.platform` (optional): `{ getViewport?, now?, requestFrame?, cancelFrame? }`;
- *   - `deps.publishDiagnostics(snapshot)` (optional), `deps.resourceMap`, `deps.sideTables`, `deps.viewport`,
+ *   - `deps.boxExtrasOf(node)` / `deps.getBoxExtras(node)` or `deps.styleResolver.getBoxExtras(node)`
+ *     (optional): box-extras side record (`objectFit`, `objectPosition`, structured `clipPath`, `filter` /
+ *     `backdropFilter` chains, `fontVariantNumeric`, `animation`, `transition`). Results are cached per node
+ *     per frame and handed to `buildRenderPlan` as `boxExtrasOf`, feeding `normalizeStyle` and M544
+ *     object-fit / backdrop-blur emission; absent providers leave existing behavior unchanged.
+ *   - `deps.publishDiagnostics(snapshot)` (optional), `deps.resourceMap`, `deps.sideTables` (object or function
+ *     returning side tables; merged with optional `deps.getSideTables()` and the latest `resolveTree` /
+ *     `resolveDirty` result side tables, cached per frame), `deps.viewport`,
  *     `deps.now`, `deps.requestFrame`, `deps.cancelFrame`, `deps.bootPrewarmMs`, `deps.packOptions`, `deps.scheduler`.
+ *
+ * Font-family lists: layout font descriptors (`layoutOptionsFor`) resolve the complete CSS family list from
+ * normalized `fontFamilyCss` / `fontFamilyList`, `fontFamilyStrId` side tables, raw style and font base (in that
+ * order) and carry it as `font.family` (plus `font.familyList` names) so multi-family chains reach
+ * layoutText / metrics providers; single-family values are unchanged.
  *
  * Lightweight render-only invalidation (M547): `runtime.markRenderOnlyDirty(reason?)` (alias
  * `runtime.invalidateRenderOnly(reason?)`) requests a frame that rebuilds the render plan, re-packs, re-uploads
@@ -69,10 +81,11 @@ import {
   buildRenderPlan,
   createGradientTableBuilder,
   createGlyphsUnavailableError,
+  formatFontFamilyList,
   normalizeStyle,
   packRenderPlan,
-  parseFontFamilyName,
-  resolveFontFamilyName,
+  parseFontFamilyList,
+  resolveFontFamilyCss,
 } from './render-plan.mjs';
 import { createFrameScheduler } from './scheduler.mjs';
 
@@ -301,11 +314,29 @@ export function createAirRuntime(deps) {
   }
   let resolvedStyles = null;
   let resolvedSideTables = null;
+  const directBoxExtrasOf = typeof deps.boxExtrasOf === 'function'
+    ? deps.boxExtrasOf
+    : (typeof deps.getBoxExtras === 'function' ? deps.getBoxExtras : null);
+  let boxExtrasProvider = directBoxExtrasOf;
+  if (!boxExtrasProvider && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getBoxExtras === 'function') {
+    boxExtrasProvider = (node) => styleResolver.getBoxExtras(node);
+  }
+  let frameBoxExtrasCache = null;
+  let frameSideTablesCache = null;
+  let frameSideTablesComputed = false;
+
+  function invalidateFrameSideTables() {
+    frameSideTablesCache = null;
+    frameSideTablesComputed = false;
+  }
 
   function adoptStyleResult(result) {
     if (!result || typeof result !== 'object') return;
     if (result.styles && typeof result.styles.get === 'function') resolvedStyles = result.styles;
-    if (result.sideTables && typeof result.sideTables === 'object') resolvedSideTables = result.sideTables;
+    if (result.sideTables && typeof result.sideTables === 'object') {
+      resolvedSideTables = result.sideTables;
+      invalidateFrameSideTables();
+    }
   }
 
   function styleOf(node) {
@@ -340,46 +371,119 @@ export function createAirRuntime(deps) {
   }
 
   function currentSideTables() {
-    const base = deps.sideTables;
-    if (!resolvedSideTables) return base;
-    if (!base || typeof base !== 'object') return resolvedSideTables;
-    const merged = { ...base };
-    for (const key of Object.keys(resolvedSideTables)) {
-      if (resolvedSideTables[key] !== undefined && resolvedSideTables[key] !== null) merged[key] = resolvedSideTables[key];
+    if (frameSideTablesComputed) return frameSideTablesCache || undefined;
+    frameSideTablesComputed = true;
+    const sources = [];
+    let base = deps.sideTables;
+    if (typeof base === 'function') {
+      try {
+        base = base();
+      } catch (_sideTablesError) {
+        base = null;
+      }
     }
+    if (base && typeof base === 'object') sources.push(base);
+    if (typeof deps.getSideTables === 'function') {
+      try {
+        const extra = deps.getSideTables();
+        if (extra && typeof extra === 'object') sources.push(extra);
+      } catch (_getSideTablesError) {
+        // Best-effort side-table source; resolver result side tables still apply.
+      }
+    }
+    if (resolvedSideTables && typeof resolvedSideTables === 'object') sources.push(resolvedSideTables);
+    if (sources.length === 0) {
+      frameSideTablesCache = null;
+      return undefined;
+    }
+    if (sources.length === 1) {
+      frameSideTablesCache = sources[0];
+      return frameSideTablesCache;
+    }
+    const merged = { ...sources[0] };
+    for (let i = 1; i < sources.length; i++) {
+      for (const key of Object.keys(sources[i])) {
+        if (sources[i][key] !== undefined && sources[i][key] !== null) merged[key] = sources[i][key];
+      }
+    }
+    frameSideTablesCache = merged;
     return merged;
   }
 
-  // Resolves the font family from computed/normalized style, raw M513 StyleRecord handles
+  function readBoxExtras(node) {
+    if (!boxExtrasProvider || !node || typeof node !== 'object') return null;
+    if (frameBoxExtrasCache && frameBoxExtrasCache.has(node)) return frameBoxExtrasCache.get(node);
+    let value = null;
+    try {
+      const raw = boxExtrasProvider(node);
+      value = raw && typeof raw === 'object' ? raw : null;
+    } catch (_boxExtrasError) {
+      value = null;
+    }
+    if (frameBoxExtrasCache) frameBoxExtrasCache.set(node, value);
+    return value;
+  }
+
+  // Canonical complete CSS font-family list from a raw string / name array, or null when empty.
+  function resolveFontFamilyCandidate(candidate) {
+    if (Array.isArray(candidate)) {
+      const names = candidate.filter((name) => typeof name === 'string' && name.trim() !== '').map((name) => name.trim());
+      return names.length > 0 ? formatFontFamilyList(names) : null;
+    }
+    if (typeof candidate !== 'string') return null;
+    const names = parseFontFamilyList(candidate);
+    return names && names.length > 0 ? formatFontFamilyList(names) : null;
+  }
+
+  // Resolves the full CSS font-family list from computed/normalized style, raw M513 StyleRecord handles
   // (`fontFamilyStrId` + `sideTables.fontFamilies`), explicit font sources, then fallback 'font'.
   function resolveLayoutFontFamily(style, rawStyle, fontBase) {
     const tables = currentSideTables();
     const candidates = [
-      style && typeof style === 'object' ? style.fontFamily : null,
+      style && typeof style === 'object' ? style.fontFamilyCss : null,
+      style && typeof style === 'object' ? style.fontFamilyList : null,
       style && typeof style === 'object' && style.fontFamilyStrId !== undefined && style.fontFamilyStrId !== null
-        ? resolveFontFamilyName(tables, style.fontFamilyStrId) : null,
-      rawStyle && typeof rawStyle === 'object' ? rawStyle.fontFamily : null,
+        ? resolveFontFamilyCss(tables, style.fontFamilyStrId) : null,
+      style && typeof style === 'object' ? style.fontFamily : null,
+      rawStyle && typeof rawStyle === 'object' ? rawStyle.fontFamilyCss : null,
+      rawStyle && typeof rawStyle === 'object' ? rawStyle.fontFamilyList : null,
       rawStyle && typeof rawStyle === 'object' && rawStyle.fontFamilyStrId !== undefined && rawStyle.fontFamilyStrId !== null
-        ? resolveFontFamilyName(tables, rawStyle.fontFamilyStrId) : null,
+        ? resolveFontFamilyCss(tables, rawStyle.fontFamilyStrId) : null,
+      rawStyle && typeof rawStyle === 'object' ? rawStyle.fontFamily : null,
       fontBase && (fontBase.family || fontBase.fontFamily),
       fontEngine && typeof fontEngine.fontFamily === 'string' ? fontEngine.fontFamily : null,
     ];
     for (const candidate of candidates) {
-      const parsed = parseFontFamilyName(candidate);
-      if (parsed) return parsed;
+      const resolved = resolveFontFamilyCandidate(candidate);
+      if (resolved) return resolved;
     }
     return 'font';
   }
 
   function withResolvedFontFamily(style) {
     if (!style || typeof style !== 'object') return style;
-    const existing = typeof style.fontFamily === 'string' ? parseFontFamilyName(style.fontFamily) : null;
-    if (existing) return style.fontFamily === existing ? style : { ...style, fontFamily: existing };
-    const resolved = style.fontFamilyStrId !== undefined && style.fontFamilyStrId !== null
-      ? resolveFontFamilyName(currentSideTables(), style.fontFamilyStrId)
-      : null;
+    const tables = currentSideTables();
+    const candidates = [
+      style.fontFamilyCss,
+      style.fontFamilyList,
+      style.fontFamilyStrId !== undefined && style.fontFamilyStrId !== null
+        ? resolveFontFamilyCss(tables, style.fontFamilyStrId)
+        : null,
+      style.fontFamily,
+    ];
+    let resolved = null;
+    for (const candidate of candidates) {
+      resolved = resolveFontFamilyCandidate(candidate);
+      if (resolved) break;
+    }
     if (!resolved) return style;
-    return { ...style, fontFamily: resolved };
+    const names = parseFontFamilyList(resolved);
+    const existingNames = typeof style.fontFamily === 'string' ? parseFontFamilyList(style.fontFamily) : null;
+    if (existingNames && names && formatFontFamilyList(existingNames) === resolved
+      && style.fontFamilyCss === undefined && style.fontFamilyList === undefined) {
+      return style;
+    }
+    return { ...style, fontFamily: resolved, fontFamilyCss: resolved, fontFamilyList: names };
   }
 
   function normalizeLayoutBox(raw) {
@@ -713,9 +817,10 @@ export function createAirRuntime(deps) {
       : (fontBase && typeof fontBase.style === 'string' ? fontBase.style : 'normal');
     const lineHeight = finiteOr(style.lineHeight, 0);
     const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
+    const familyList = parseFontFamilyList(family);
     const options = {
       text: typeof node.textContent === 'string' ? node.textContent : '',
-      font: { ...(fontBase || {}), family, sizePx: fontSize, weight, style: faceStyle },
+      font: { ...(fontBase || {}), family, familyList, sizePx: fontSize, weight, style: faceStyle },
       letterSpacing: finiteOr(style.letterSpacing, 0),
       lineHeightPx: lineHeight > 0 ? lineHeight : fontSize * 1.2,
       whiteSpace: typeof style.whiteSpace === 'string' ? style.whiteSpace : 'normal',
@@ -1151,6 +1256,8 @@ export function createAirRuntime(deps) {
       dirtyRecords: new Map(dirtyNodes),
     };
     diagnostics.beginFrame();
+    frameBoxExtrasCache = new Map();
+    invalidateFrameSideTables();
     let phase = 'viewport';
     try {
       const viewport = readViewport();
@@ -1238,6 +1345,7 @@ export function createAirRuntime(deps) {
         textRunsProvider: textRunsProvider || undefined,
         resourceMap: deps.resourceMap,
         sideTables: currentSideTables(),
+        boxExtrasOf: boxExtrasProvider ? readBoxExtras : undefined,
         viewport,
         gradTableBuilder: gradientTableBuilder,
       });

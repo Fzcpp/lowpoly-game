@@ -27,12 +27,22 @@
  *     chain is appended for per-code-point coverage (CJK fallback), and `resolveRasterFont`
  *     routes glyph rasterization to the covering face family. When `options.fontFamilies` is
  *     absent, all distinct face families join the default chain after the default family. Full
- *     CSS `font-family` lists interned by the StyleResolver are preserved into layoutText /
- *     measureText / raster descriptors (via a runtime-only side-table view and a `fontFamilyStrId`
- *     lookup hook), so `font-family: Latin, CJK` resolves per code point without duplicating the
+ *     CSS `font-family` lists interned by the StyleResolver are preserved natively by air-runtime
+ *     (`parseFontFamilyList` / `fontFamilyList` / `fontFamilyCss`) into the layoutText /
+ *     measureText descriptors (plus the `resolveFontFamilyList` hook for raw `fontFamilyStrId`
+ *     descriptors), so `font-family: Latin, CJK` resolves per code point without duplicating the
  *     list in `options.fontFamilies`. Multi-face `handle.ready` additionally carries `faces` /
  *     `families` (legacy `ready` keeps `{ ok, loaded, family, face, error }`). Host `loadFont` has
  *     no weight/style parameters and shaping is not GSUB-complete (limits in font-faces.mjs).
+ *
+ * Box extras (M539 `StyleResolver#getBoxExtras`):
+ *   - the runtime receives `boxExtrasOf(node) -> resolver.getBoxExtras(node)` plus a live read-only
+ *     view of the resolver side tables (`getSideTables`) alongside the `resolveTree` /
+ *     `resolveDirty` side tables adopted per frame. air-runtime caches `getBoxExtras` per node per
+ *     frame and feeds `objectFit` / `objectPosition` (M544 IMG sizing), `backdropFilter` blur
+ *     chains (backdropBlur / BACKDROP_BLUR items) and the parsed `clipPath` / `filter` /
+ *     `fontVariantNumeric` metadata into normalized styles and emitted items. Nodes without
+ *     box-extras declarations keep the pre-bridge behavior (`getBoxExtras` returns null).
  *   - runtime frames are held while registration (or image decoding) is pending, so glyphs are
  *     never rasterized from an unloaded family; `handle.ready` (alias `handle.fontReady`,
  *     `handle.loadFonts()`) resolves once registration settles:
@@ -102,7 +112,6 @@ import { AIR_ASSEMBLY_ERROR, AirAssemblyError, airAssemblyError, errorMessage } 
 import { createPlatformView, normalizeViewportLoose, resolveViewportOption } from './platform-view.mjs';
 import { BASE_HIDE_RULES, collectStyleTexts, compileCssTextsToRules } from './css-text.mjs';
 import { createAssemblyFontEngine } from './font-engine.mjs';
-import { encodeFontFamilySideTableValue } from './font-faces.mjs';
 import { createAssemblyTexturePipeline } from './texture-pipeline.mjs';
 import { buildLayoutCallContext, createResolverLayoutHooks } from './layout-options.mjs';
 import { createImageResourceLoader, normalizeImageDescriptors } from './image-resources.mjs';
@@ -187,57 +196,20 @@ function resolveInternedFontFamilyList(resolver, ref) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
 }
 
-// Runtime-only StyleResolver view for multi-face mode: `resolveTree` / `resolveDirty` return
-// side-table views whose multi-family `fontFamilies` entries are re-encoded so air-runtime's
-// double family-name parse keeps the full CSS list instead of truncating at the first comma.
-// The underlying resolver (and `handle.styleResolver`) stay untouched; delegation is dynamic so
-// boot-installed resolver wrappers keep working.
-function createRuntimeStyleResolver(resolver) {
-  if (!resolver || typeof resolver !== 'object') return resolver;
-  const encodedCache = new Map();
-  const encodeValue = (value) => {
-    if (typeof value !== 'string') return value;
-    if (encodedCache.has(value)) return encodedCache.get(value);
-    const encoded = encodeFontFamilySideTableValue(value);
-    encodedCache.set(value, encoded);
-    return encoded;
+// Read-only view of the resolver's interned side tables (shadows / transforms / gradients / images /
+// fontFamilies) for air-runtime's per-frame side-table merge. Mirrors the resolver's own sideTablesView
+// shape without mutating or re-encoding it; safely returns null when the resolver exposes no `_tables`.
+function resolverSideTablesView(resolver) {
+  if (!resolver || typeof resolver !== 'object') return null;
+  const tables = resolver._tables;
+  if (!tables || typeof tables !== 'object') return null;
+  return {
+    shadows: tables.shadows,
+    transforms: tables.transforms,
+    gradients: tables.gradients,
+    images: tables.images,
+    fontFamilies: tables.fontFamilies,
   };
-  const encodeTable = (table) => {
-    if (Array.isArray(table)) return table.map(encodeValue);
-    if (typeof table === 'function') return (ref) => encodeValue(table(ref));
-    if (table && typeof table.get === 'function' && typeof table.set === 'function') {
-      const out = new Map();
-      for (const [key, value] of table) out.set(key, encodeValue(value));
-      return out;
-    }
-    if (table && typeof table === 'object') {
-      const out = {};
-      for (const key of Object.keys(table)) out[key] = encodeValue(table[key]);
-      return out;
-    }
-    return table;
-  };
-  const transformResult = (result) => {
-    if (!result || typeof result !== 'object') return result;
-    const sideTables = result.sideTables;
-    if (!sideTables || typeof sideTables !== 'object' || sideTables.fontFamilies === undefined) return result;
-    return { ...result, sideTables: { ...sideTables, fontFamilies: encodeTable(sideTables.fontFamilies) } };
-  };
-  const facade = {};
-  for (const method of ['resolveTree', 'resolveDirty']) {
-    if (typeof resolver[method] === 'function') {
-      facade[method] = (...args) => transformResult(resolver[method](...args));
-    }
-  }
-  for (const method of [
-    'resolveNode', 'resolvePseudo', 'styleOf', 'getStyle', 'setRules', 'invalidate', 'invalidateAll',
-    'getGridStyle', 'getBoxExtras', 'getRootFontSize',
-  ]) {
-    if (typeof resolver[method] === 'function') {
-      facade[method] = (...args) => resolver[method](...args);
-    }
-  }
-  return facade;
 }
 
 /**
@@ -576,15 +548,11 @@ export function createAir1RuntimeAssembly(options = {}) {
       releaseFrameGate();
     }
 
-    // The runtime receives the same wrapped layoutEngine object exposed on `handle.layoutEngine`.
-    // In multi-face mode its style resolver view re-encodes interned multi-family CSS lists so
-    // runtime-built layout descriptors keep the full chain; `handle.styleResolver` stays raw.
-    const runtimeStyleResolver = multiFaceFontMode
-      ? createRuntimeStyleResolver(styleResolver)
-      : styleResolver;
-
+    // The runtime receives the resolver directly: full CSS family lists are preserved by
+    // air-runtime's own list parsing, getBoxExtras feeds the box-extras bridge with per-frame
+    // caching, and the live intern side tables are exposed through getSideTables.
     const deps = {
-      styleResolver: runtimeStyleResolver,
+      styleResolver,
       layoutEngine,
       fontEngine,
       renderer,
@@ -595,6 +563,10 @@ export function createAir1RuntimeAssembly(options = {}) {
       packOptions: options.packOptions,
       metricsProvider: fontEngine.metricsProvider,
     };
+    if (typeof styleResolver.getBoxExtras === 'function') {
+      deps.boxExtrasOf = (node) => styleResolver.getBoxExtras(node);
+    }
+    deps.getSideTables = () => resolverSideTablesView(styleResolver);
     if (publishDiagnostics) deps.publishDiagnostics = publishDiagnostics;
     if (composite) deps.composite = composite;
     if (effectiveResourceMap !== undefined) deps.resourceMap = effectiveResourceMap;
