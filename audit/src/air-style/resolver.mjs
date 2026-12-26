@@ -57,6 +57,24 @@
  *     Track shapes are described on `parseGridTrackList` in values.mjs
  *     (length/fr/auto/min-content/max-content/minmax/fit-content/repeat/line-names).
  *
+ *   resolver.getFlexBasis(node, pseudoElement?) -> FlexBasis | null
+ *     Returns the resolved `flex-basis` of a node (optionally a resolved
+ *     pseudo-element of that node) in the air-layout `options.getFlexBasis`
+ *     contract shape: number (px) | string ('50%' | 'auto' | 'content') |
+ *     `{ unit, value }` | null. It is `{ unit: 'px', value }` when the winning
+ *     declaration is a plain px length or a resolvable calc() evaluated to
+ *     px, the keyword string for `auto` / `content`, or a normalized
+ *     length object (`{ unit: 'px'|'%'|'em'|'rem'|'vw'|'vh', value }`, or
+ *     `{ unit: 'calc', value: 0, expression }` for a calc() that cannot be
+ *     evaluated against the resolve context). Returns null when the node is
+ *     unresolved / not an element, or has no effective `flex-basis` or `flex`
+ *     declaration (explicit initial/inherit resets count; `initial` yields
+ *     `'auto'`). `flex-basis` is not inherited, so `inherit` copies the
+ *     parent's resolved value explicitly. It defaults to null so air-layout
+ *     falls back to the item's main-size property / content size. The `flex`
+ *     shorthand also feeds the FLEX_GROW / FLEX_SHRINK StyleRecord slots
+ *     exactly as before.
+ *
  *   resolver.getBoxExtras(node, pseudoElement?) -> BoxExtras | null
  *     Returns the box-extras side record for a resolved node (optionally a
  *     resolved pseudo-element), or null when unresolved / not an element / no
@@ -129,6 +147,7 @@ import {
   parseClipPath,
   parseColor,
   parseFilterList,
+  parseFlexBasis,
   parseFontVariantNumeric,
   parseGradient,
   parseGridAutoFlow,
@@ -1011,6 +1030,7 @@ const BOX_EXTRAS_PROPS = Object.freeze([
   'transition',
 ]);
 const OBJECT_FIT_KEYWORDS = new Set(['fill', 'contain', 'cover', 'none', 'scale-down']);
+const FLEX_CASCADE_PROPS = Object.freeze(['flex-basis', 'flex']);
 
 const SIDE_TABLE_CASCADE_PROPS = new Set([
   ...GRID_TRACK_PROPS,
@@ -1027,6 +1047,7 @@ const SIDE_TABLE_CASCADE_PROPS = new Set([
   'gap',
   'grid-gap',
   ...BOX_EXTRAS_PROPS,
+  ...FLEX_CASCADE_PROPS,
 ]);
 
 function isSideTableCascadeProp(prop) {
@@ -1071,10 +1092,12 @@ function isValidSideTableValue(prop, value, filterOpts) {
   }
   if (prop === 'font-variant-numeric') return parseFontVariantNumeric(text) !== null;
   if (prop === 'animation' || prop === 'transition') return true;
+  if (prop === 'flex-basis') return parseFlexBasis(text) !== null;
   return true;
 }
 
 function isValidSideTableShorthand(prop, value, filterOpts) {
+  if (prop === 'flex') return expandShorthand(prop, value) !== null;
   if (prop === 'place-items' || prop === 'place-self') return expandShorthand(prop, value) !== null;
   if (prop === 'grid-column' || prop === 'grid-row' || prop === 'grid-area') return expandShorthand(prop, value) !== null;
   if (prop === 'grid-template') return expandShorthand(prop, value) !== null;
@@ -1213,6 +1236,26 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     animation: animationRaw === undefined ? null : animationRaw,
     transition: transitionRaw === undefined ? null : transitionRaw,
   };
+}
+
+function buildFlexBasis(effective, hasDeclaration, fontSize, rootFontSize, viewport) {
+  if (!hasDeclaration) return null;
+  const raw = effective.get('flex-basis');
+  if (raw === undefined) return 'auto';
+  const parsed = parseFlexBasis(raw);
+  if (parsed === null) return 'auto';
+  if (typeof parsed === 'string') return parsed;
+  if (parsed.unit === 'calc') {
+    const px = resolveLength({ value: 0, unit: 'calc', expression: parsed.expression }, {
+      parentFontSize: fontSize,
+      rootFontSize,
+      viewport,
+      percentBase: viewport.width,
+    });
+    if (px === null || !Number.isFinite(px)) return parsed;
+    return { unit: 'px', value: Math.max(0, px) };
+  }
+  return { unit: parsed.unit, value: parsed.value };
 }
 
 function writeColor(rec, baseSlot, color) {
@@ -1721,6 +1764,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     viewport,
   );
   const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color);
+  const flexBasis = buildFlexBasis(effective, declaredSideProps.has('flex-basis') || longhands.has('flex-basis'), fontSize, remBase, viewport);
 
   return {
     node,
@@ -1743,6 +1787,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     enumComputed,
     gridStyle,
     boxExtras,
+    flexBasis,
   };
 }
 
@@ -1878,6 +1923,31 @@ export class StyleResolver {
       return byPseudo ? (byPseudo.get(wanted) || null) : null;
     }
     return this._cache.get(node) || null;
+  }
+
+  /**
+   * Read the resolved `flex-basis` of a node (or of its resolved
+   * pseudo-element when `pseudoElement` is given), in the air-layout
+   * `options.getFlexBasis` contract shape: number (px) | string (`'50%'` |
+   * `'auto'` | `'content'`) | `{ unit, value }` | null. It is
+   * `{ unit: 'px', value }` for plain px lengths and for calc() expressions
+   * evaluated against the resolve context, the keyword string for
+   * `auto` / `content` (and for an explicit `initial` reset), or a normalized
+   * length object (`{ unit: 'px'|'%'|'em'|'rem'|'vw'|'vh', value }`, plus
+   * `{ unit: 'calc', value: 0, expression }` for a calc() that could not be
+   * evaluated). Returns null when the node is not resolved, is not an
+   * element, was dropped from the cache, or has no effective `flex-basis` /
+   * `flex` declaration (`flex-basis` is not inherited; an explicit `inherit`
+   * copies the parent value). Shape details are described in the module
+   * header.
+   *
+   * @param {object} node
+   * @param {string} [pseudoElement]
+   * @returns {object|string|null}
+   */
+  getFlexBasis(node, pseudoElement) {
+    const entry = this._lookupSideEntry(node, pseudoElement);
+    return entry ? entry.flexBasis : null;
   }
 
   /**
