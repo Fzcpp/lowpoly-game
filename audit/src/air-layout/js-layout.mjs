@@ -3350,7 +3350,7 @@ function normalizeFlexAlignContentValue(raw) {
   return null;
 }
 
-function parseFlexOrderValue(raw) {
+function parseFlexOrderValue(raw, depth) {
   if (raw == null) return null;
   if (typeof raw === 'number') return Number.isFinite(raw) ? Math.trunc(raw) : null;
   if (typeof raw === 'string') {
@@ -3360,8 +3360,13 @@ function parseFlexOrderValue(raw) {
     return Number.isFinite(n) ? Math.trunc(n) : null;
   }
   if (typeof raw === 'object') {
+    // Guard against cyclic/hostile wrapper objects (P1-2): the self-reference
+    // check alone missed a->b->a cycles. Bail out after a shallow cap so a
+    // malformed order falls back to 0 instead of overflowing the stack.
+    const d = depth || 0;
+    if (d > 8) return null;
     const inner = raw.order !== undefined ? raw.order : (raw.value !== undefined ? raw.value : raw.v);
-    return inner === raw ? null : parseFlexOrderValue(inner);
+    return inner === raw ? null : parseFlexOrderValue(inner, d + 1);
   }
   return null;
 }
@@ -3835,6 +3840,25 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
   // a single line container behaves as normal/stretch (the line already
   // spans the definite cross size), so align-content is ignored there.
   // Legacy behaviour (no align-content declaration) stays packed.
+  //
+  // P1-1 wrap-reverse (row) / column WR: leads[] are cumulative
+  // extra-before-line in logical (line-sequence) space. The placement
+  // loop (below) builds the physical coordinate of an item as
+  //   totalCross - packedOffset - along - finalCross - crossStartPhys
+  // where `along` (item cross lead, margins swapped by crossReverse)
+  // and finalCross place the item inside its line. For an item
+  // filling its line (along + finalCross = lineSize) the unconverted
+  // result is totalCross - packedOffset - lineSize, i.e. the packed
+  // stack mirrored against totalCross. The wanted physical start
+  // mirrors the distributed stack against the definite cross size:
+  //   definiteCross - (packedOffset + lead(li) + lineSize),
+  // where lead(li) is the cumulative logical lead before this line.
+  // Hence crossStartPhys = cumulativeLeadBefore - freeCross (below).
+  // `stretch` grows totalCross to definiteCross with zero leads, so
+  // no conversion is needed there. For column flex with wrap-reverse,
+  // each line's crossSize equals contentW (the whole cross extent),
+  // so freeCross = 0 and this branch never triggers from the outer
+  // guard — which is why column WR was already correct.
   const containerFlexStyle = flexStyleOf(env, node, env.getStyle(node));
   const definiteCross = isRow ? definiteContentH : contentW;
   const freeCross = definiteCross == null ? 0 : definiteCross - totalCross;
@@ -3869,6 +3893,19 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       }
     }
     // 'start' keeps the packed stack (zero offsets, extra space at the end).
+  }
+  if (crossReverse && lines.length > 1 && freeCross > LAYOUT_EPS
+    && containerFlexStyle.alignContent != null
+    && containerFlexStyle.alignContent !== 'stretch') {
+    // Stored lead(li) is already the cumulative extra before line li,
+    // so logicalStart = packedOffset + lead(li) and the wanted
+    // physical start is definiteCross - (logicalStart + size). The
+    // placement mirror gives totalCross - packedOffset - size before
+    // crossStartPhys, so crossStartPhys = lead(li) - freeCross shifts
+    // each line uniformly (preserving within-line item placement).
+    for (let li = 0; li < lines.length; li++) {
+      lines[li].crossStartPhys = lines[li].crossLeadOffset - freeCross;
+    }
   }
 
   const mainOrigin = isRow ? contentX : contentY;
@@ -3923,7 +3960,8 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       const lineCrossLead = Number.isFinite(line.crossLeadOffset) ? line.crossLeadOffset : 0;
       const crossCoord = !crossReverse
         ? crossOrigin + lineOffset + lineCrossLead + along
-        : crossOrigin + totalCross - (lineOffset + lineCrossLead) - along - finalCross;
+        : crossOrigin + totalCross - lineOffset - along - finalCross
+          - (line.crossStartPhys !== undefined ? line.crossStartPhys : 0);
       const physX = isRow ? mainCoord : crossCoord;
       const physY = isRow ? crossCoord : mainCoord;
       if (it.kind === 'text') {
