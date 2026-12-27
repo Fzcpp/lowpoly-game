@@ -142,7 +142,8 @@
  *     deduplicated per resolved origin + pseudo (object and matching integer nodeId forms count as the
  *     same origin); the first descriptor returned for an origin's `::before` or `::after` wins and later
  *     returns of the same pseudo are ignored, so returning one shared/precomputed
- *     `preparePseudoElements` batch from every call paints each descriptor exactly once.
+ *     `preparePseudoElements` batch from every call paints each descriptor exactly once and is skipped
+ *     by identity on later visits (the pre-pass stays linear in visits; only survivors are normalized).
  * Descriptors for one origin may mix node-object and integer-nodeId `originNode` forms; both forms are
  * merged per origin and sorted by `(order, input position)`.
  * Descriptor record contract:
@@ -2275,6 +2276,7 @@ function pseudoContentOutsideQuotes(s) {
  * any other pseudo-element name or malformed input.
  */
 export function normalizePseudoElementName(value) {
+  if (value === PSEUDO_BEFORE || value === PSEUDO_AFTER) return value;
   if (typeof value !== 'string') return null;
   let s = value.trim().toLowerCase();
   if (s.startsWith('::')) s = s.slice(2);
@@ -2795,12 +2797,122 @@ export function buildRenderPlan(input = {}) {
 
   // Resolver output is collected once per visited element before the paint walk, so descriptors may
   // target descendants as well as already-visited origins (ancestors / earlier siblings) and still
-  // paint at their own origin in its natural paint position. Deduplicated per resolved origin + pseudo:
-  // shared/precomputed batches returned on multiple visits register each descriptor once, and the first
-  // descriptor returned for an origin's ::before / ::after wins over later duplicates (object originNode
-  // and its matching integer nodeId count as the same origin).
+  // paint at their own origin in its natural paint position. Deduplicated per resolved origin + pseudo
+  // on the raw descriptor values before normalization: shared/precomputed batches returned on multiple
+  // visits register each descriptor once, and the first descriptor returned for an origin's ::before /
+  // ::after wins over later duplicates (object originNode and its matching integer nodeId count as the
+  // same origin). Containers whose walk does not depend on the incoming fallback origin are remembered
+  // by identity and skipped in O(1) on later visits, so a shared `() => prepared` batch keeps the
+  // pre-pass linear in visits; only surviving descriptors pay normalizePseudoDescriptor, once per plan.
   function collectResolverPseudoEntries(rootNode) {
-    const seenByOrigin = new Map();
+    // Bitmask per canonical origin: 1 = ::before seen, 2 = ::after seen.
+    const seenById = new Map();
+    const seenByObject = new Map();
+    const skipContainers = new WeakSet();
+    const propertyIsEnumerable = Object.prototype.propertyIsEnumerable;
+    // Most descriptor records carry one of these enumerable own keys; checking them first avoids an
+    // Object.keys allocation on the repeated-batch path while staying identical to the Object.keys scan.
+    const fastDescriptorKeys = ['originNode', 'pseudo', 'style', 'content', 'layoutBox', 'rawStyle', 'text', 'order'];
+
+    function considerDescriptor(raw, visitNode, queriedId, fallbackOrigin, forcedPseudo) {
+      const usesFallback = raw.originNode === undefined && raw.origin === undefined;
+      let origin = usesFallback ? fallbackOrigin : (raw.originNode !== undefined ? raw.originNode : raw.origin);
+      if (!isPseudoOriginKey(origin)) return false;
+      if (origin === visitNode || (typeof origin === 'number' && queriedId >= 0 && origin === queriedId)) origin = visitNode;
+      const pseudoRaw = raw.pseudo !== undefined
+        ? raw.pseudo
+        : (raw.pseudoElement !== undefined ? raw.pseudoElement : forcedPseudo);
+      const pseudo = normalizePseudoElementName(pseudoRaw);
+      if (pseudo === null) return false;
+      const mask = pseudo === PSEUDO_BEFORE ? 1 : 2;
+      let seenMap;
+      let originKey;
+      if (origin !== null && typeof origin === 'object') {
+        const originId = nodeIdOf(origin);
+        if (originId >= 0) {
+          seenMap = seenById;
+          originKey = originId;
+        } else {
+          seenMap = seenByObject;
+          originKey = origin;
+        }
+      } else {
+        seenMap = seenById;
+        originKey = origin;
+      }
+      const seenMask = seenMap.get(originKey) || 0;
+      if (seenMask & mask) return usesFallback;
+      const entry = normalizePseudoDescriptor(raw, fallbackOrigin, forcedPseudo, pseudoSequence);
+      if (!entry) return usesFallback;
+      seenMap.set(originKey, seenMask | mask);
+      pseudoSequence += 1;
+      if (entry.originNode === visitNode
+        || (typeof entry.originNode === 'number' && queriedId >= 0 && entry.originNode === queriedId)) {
+        entry.originNode = visitNode;
+      }
+      registerPseudoEntries([entry]);
+      return usesFallback;
+    }
+
+    // Walks one resolver result and returns true when the outcome depended on the fallback origin passed
+    // in by the caller (visit node, or a Map key for values nested inside that Map). Only containers whose
+    // outcome is fallback-independent are remembered in `skipContainers`, so a shared precomputed batch is
+    // skipped in O(1) on later visits while reused containers reached from another context (e.g. one array
+    // shared under two Map-key origins, or shared bare and inside a Map) are still walked for that context.
+    function walkValue(value, visitNode, queriedId, fallbackOrigin, forcedPseudo) {
+      if (value === null || value === undefined || typeof value !== 'object') return false;
+      if (skipContainers.has(value)) return false;
+      if (Array.isArray(value) || value instanceof Set) {
+        let depends = false;
+        for (const item of value) {
+          if (walkValue(item, visitNode, queriedId, fallbackOrigin, forcedPseudo)) depends = true;
+        }
+        if (!depends) skipContainers.add(value);
+        return depends;
+      }
+      if (value instanceof Map) {
+        let depends = false;
+        for (const [key, inner] of value) {
+          if (isPseudoOriginKey(key)) {
+            // The key is part of this Map, so fallback use inside its value is internal to the Map.
+            walkValue(inner, visitNode, queriedId, key, forcedPseudo);
+          } else if (walkValue(inner, visitNode, queriedId, fallbackOrigin, forcedPseudo)) {
+            depends = true;
+          }
+        }
+        if (!depends) skipContainers.add(value);
+        return depends;
+      }
+      let keys = null;
+      let isDescriptor = false;
+      for (let i = 0; i < fastDescriptorKeys.length; i++) {
+        if (propertyIsEnumerable.call(value, fastDescriptorKeys[i])) {
+          isDescriptor = true;
+          break;
+        }
+      }
+      if (!isDescriptor) {
+        keys = Object.keys(value);
+        for (let i = 0; i < keys.length; i++) {
+          if (PSEUDO_DESCRIPTOR_KEYS.has(keys[i])) {
+            isDescriptor = true;
+            break;
+          }
+        }
+      }
+      if (isDescriptor) return considerDescriptor(value, visitNode, queriedId, fallbackOrigin, forcedPseudo);
+      // Pseudo-keyed record: skip keys that are not ::before / ::after individually; an empty record or
+      // irrelevant dictionary yields no descriptors and is safe to skip by identity.
+      let depends = false;
+      for (let i = 0; i < keys.length; i++) {
+        const pseudo = normalizePseudoElementName(keys[i]);
+        if (pseudo === null) continue;
+        if (walkValue(value[keys[i]], visitNode, queriedId, fallbackOrigin, pseudo)) depends = true;
+      }
+      if (!depends) skipContainers.add(value);
+      return depends;
+    }
+
     const stack = [{ node: rootNode, depth: 0 }];
     while (stack.length > 0) {
       const frame = stack.pop();
@@ -2813,33 +2925,7 @@ export function buildRenderPlan(input = {}) {
       if (style.display === DISPLAY.NONE) continue;
       const produced = pseudoResolver(node);
       if (produced !== null && produced !== undefined) {
-        const fresh = [];
-        appendPseudoValue(produced, node, null, fresh);
-        const queriedId = nodeIdOf(node);
-        for (const entry of fresh) {
-          let origin = entry.originNode;
-          if (origin === node || (typeof origin === 'number' && queriedId >= 0 && origin === queriedId)) {
-            entry.originNode = node;
-            origin = node;
-          }
-          let originKey;
-          if (origin && typeof origin === 'object') {
-            const originId = nodeIdOf(origin);
-            originKey = originId >= 0 ? `id:${originId}` : origin;
-          } else if (typeof origin === 'number' && Number.isInteger(origin) && origin >= 0) {
-            originKey = `id:${origin}`;
-          } else {
-            continue;
-          }
-          let seen = seenByOrigin.get(originKey);
-          if (!seen) {
-            seen = new Set();
-            seenByOrigin.set(originKey, seen);
-          }
-          if (seen.has(entry.pseudo)) continue;
-          seen.add(entry.pseudo);
-          registerPseudoEntries([entry]);
-        }
+        walkValue(produced, node, nodeIdOf(node), node, null);
       }
       const children = childrenOf(node);
       if (children.length === 0) continue;

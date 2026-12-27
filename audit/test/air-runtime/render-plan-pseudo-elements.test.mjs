@@ -1747,3 +1747,143 @@ test('P2-2: resolver descriptors for already-visited origins paint once at that 
   assert.deepEqual(dedupedItems[0].color, [1, 0, 0, 1], 'first registration (ancestor batch) wins deterministically');
   assert.equal(JSON.stringify(dedupeBuild()), JSON.stringify(deduped), 'repeated builds reproduce identical output');
 });
+
+
+function countedPseudoBatch(nodes) {
+  const counts = { originNode: 0, style: 0, content: 0, layoutBox: 0 };
+  const counted = (prop, value) => ({
+    enumerable: true,
+    get() {
+      counts[prop] += 1;
+      return value;
+    },
+  });
+  const prepared = [];
+  for (const origin of nodes) {
+    for (const pseudo of ['::before', '::after']) {
+      const descriptor = { pseudo };
+      Object.defineProperties(descriptor, {
+        originNode: counted('originNode', origin),
+        style: counted('style', { bgColor: [1, 0, 0, 1] }),
+        content: counted('content', '"x"'),
+        layoutBox: counted('layoutBox', { x: 0, y: 0, w: 4, h: 4 }),
+      });
+      prepared.push(descriptor);
+    }
+  }
+  return { counts, prepared };
+}
+
+function bushyTree(nodeCount) {
+  const nodes = [];
+  for (let i = 0; i < nodeCount; i++) nodes.push(el('div', { nodeId: 5000 + i }));
+  for (let i = 1; i < nodeCount; i++) append(nodes[Math.floor((i - 1) / 4)], nodes[i]);
+  const rects = new Map(nodes.map((node, i) => [node, { x: (i % 25) * 8, y: Math.floor(i / 25) * 8, w: 6, h: 6 }]));
+  const styles = new Map(nodes.map((node) => [node, { bgColor: [0.2, 0.2, 0.2, 1] }]));
+  return {
+    nodes,
+    root: nodes[0],
+    base: {
+      root: nodes[0],
+      styleOf: (node) => styles.get(node) || null,
+      layoutOf: (node) => rects.get(node) || null,
+      viewport: { width: 400, height: 400 },
+    },
+  };
+}
+
+function resetCounts(counts) {
+  for (const key of Object.keys(counts)) counts[key] = 0;
+}
+
+test('P2-1: shared and nested shared batches do not re-walk or re-normalize descriptors per visit (deterministic accessor guard)', () => {
+  const NODES = 80;
+  const { nodes, base } = bushyTree(NODES);
+  const { counts, prepared } = countedPseudoBatch(nodes);
+  assert.equal(prepared.length, 2 * NODES);
+
+  const staticPlan = buildRenderPlan({ ...base, pseudoElements: prepared });
+  const staticCounts = { ...counts };
+  assert.equal(staticPlan.items.filter((item) => item.pseudo).length, 2 * prepared.length, 'box + placeholder content per descriptor');
+
+  const arms = [
+    ['shared batch', (onCall) => () => { onCall(); return prepared; }],
+    ['nested shared batch', (onCall) => () => { onCall(); return [prepared]; }],
+  ];
+  for (const [label, makeResolver] of arms) {
+    resetCounts(counts);
+    let calls = 0;
+    const plan = buildRenderPlan({ ...base, pseudoElements: makeResolver(() => { calls += 1; }) });
+    assert.equal(calls, NODES, `${label}: resolver is queried once per visited element`);
+    assert.equal(JSON.stringify(plan), JSON.stringify(staticPlan), `${label}: plan is byte-identical to the static array`);
+    assert.equal(counts.style, staticCounts.style, `${label}: style is normalized once per descriptor, not once per visit`);
+    assert.equal(counts.content, staticCounts.content, `${label}: content is normalized once per descriptor, not once per visit`);
+    assert.equal(counts.layoutBox, staticCounts.layoutBox, `${label}: layoutBox is normalized once per descriptor, not once per visit`);
+    assert.ok(
+      counts.originNode <= 8 * prepared.length,
+      `${label}: later visits must not re-walk the batch (originNode reads ${counts.originNode} > ${8 * prepared.length})`,
+    );
+  }
+});
+
+test('P2-1: sliced and fresh-copy batches only normalize unseen descriptors across visits (deterministic accessor guard)', () => {
+  const NODES = 24;
+  const { nodes, base } = bushyTree(NODES);
+  const { counts, prepared } = countedPseudoBatch(nodes);
+  const staticPlan = buildRenderPlan({ ...base, pseudoElements: prepared });
+  const staticCounts = { ...counts };
+  const freshCopy = (descriptor) => Object.defineProperties({}, Object.getOwnPropertyDescriptors(descriptor));
+  const arms = [
+    ['sliced batch', () => prepared.slice()],
+    ['fresh-copy batch', () => prepared.map(freshCopy)],
+  ];
+  for (const [label, wrap] of arms) {
+    resetCounts(counts);
+    let calls = 0;
+    const plan = buildRenderPlan({
+      ...base,
+      pseudoElements: () => {
+        calls += 1;
+        return wrap();
+      },
+    });
+    assert.equal(calls, NODES, `${label}: resolver is queried once per visited element`);
+    assert.equal(JSON.stringify(plan), JSON.stringify(staticPlan), `${label}: plan is byte-identical to the static array`);
+    assert.equal(counts.style, staticCounts.style, `${label}: duplicate descriptors are not re-normalized`);
+    assert.equal(counts.content, staticCounts.content, `${label}: duplicate descriptors are not re-normalized`);
+    assert.equal(counts.layoutBox, staticCounts.layoutBox, `${label}: duplicate descriptors are not re-normalized`);
+  }
+});
+
+test('P2-1: a shared container reached from different fallback contexts paints at each context origin', () => {
+  const c1 = el('div', { nodeId: 2 });
+  const c2 = el('div', { nodeId: 3 });
+  const card = el('div', { nodeId: 1, children: [c1, c2] });
+  const nodes = [card, c1, c2];
+  const rects = new Map(nodes.map((node, i) => [node, { x: i * 20, y: 0, w: 12, h: 12 }]));
+  const styles = new Map(nodes.map((node) => [node, { bgColor: [0.2, 0.2, 0.2, 1] }]));
+  const base = {
+    root: card,
+    styleOf: (node) => styles.get(node) || null,
+    layoutOf: (node) => rects.get(node) || null,
+    viewport: { width: 200, height: 80 },
+  };
+  const pseudoStyle = { bgColor: [1, 0, 0, 1] };
+  const sharedOriginless = [{ pseudo: '::before', style: pseudoStyle, content: '"a"' }];
+  const expected = (origins) => JSON.stringify(buildRenderPlan({
+    ...base,
+    pseudoElements: origins.map((origin) => ({ originNode: origin, pseudo: '::before', style: pseudoStyle, content: '"a"' })),
+  }));
+
+  const keyedMap = new Map([[card, sharedOriginless], [c1, sharedOriginless]]);
+  const keyedPlan = buildRenderPlan({ ...base, pseudoElements: () => keyedMap });
+  assert.equal(JSON.stringify(keyedPlan), expected([card, c1]), 'shared array under two Map-key origins paints at both');
+  assert.equal(keyedPlan.items.filter((item) => item.pseudo).length, 4, 'two origins x (box + placeholder content)');
+
+  const mixedPlan = buildRenderPlan({
+    ...base,
+    pseudoElements: (node) => (node === card ? keyedMap : sharedOriginless),
+  });
+  assert.equal(JSON.stringify(mixedPlan), expected([card, c1, c2]), 'bare visits fall back to their own element while keyed visits keep the Map origin');
+  assert.equal(mixedPlan.items.filter((item) => item.pseudo).length, 6);
+});
