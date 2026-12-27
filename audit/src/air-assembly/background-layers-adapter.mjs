@@ -115,6 +115,198 @@ function unsupportedMarker(layer) {
   };
 }
 
+// M899: concrete conic stop offsets for one gradient record, computed
+// WITHOUT importing background-geometry (keeps this adapter dependency-free
+// for its hostile-input boundary tests). Mirrors conicStopOffset there:
+// numeric position/offset, '%'/'deg'/'turn' string tokens (incl. a bare
+// var(--name[, fallback]) resolved through `vars`), and {value, unit}
+// percent/angle lengths fold to fractions; px/em length stops stay null.
+function concreteConicStopOffset(stop, vars) {
+  const lookup = (name) => {
+    try {
+      if (vars instanceof Map) return vars.has(name) ? vars.get(name) : undefined;
+      if (typeof vars === 'function') return vars(name);
+      if (vars && typeof vars === 'object') return vars[name];
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  };
+  const substitute = (token) => {
+    if (typeof token !== 'string') return null;
+    let text = token.trim();
+    for (let depth = 0; depth < 8; depth += 1) {
+      const match = /^var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([\s\S]*?))?\s*\)$/i.exec(text);
+      if (!match) return text;
+      const raw = lookup(match[1]);
+      if (raw === undefined || raw === null) {
+        if (match[2] === undefined) return null;
+        text = match[2].trim();
+      } else {
+        text = String(raw).trim();
+      }
+    }
+    return null;
+  };
+  const fromToken = (token) => {
+    const substituted = substitute(token);
+    if (substituted === null || substituted === '') return null;
+    const text = substituted.trim().toLowerCase();
+    if (text.endsWith('%')) {
+      const n = Number(text.slice(0, -1));
+      return Number.isFinite(n) ? n / 100 : null;
+    }
+    const angle = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/.exec(text);
+    if (angle) {
+      const value = Number(angle[1]);
+      if (!Number.isFinite(value)) return null;
+      if (angle[2] === 'deg') return value / 360;
+      if (angle[2] === 'rad') return (value * 180) / Math.PI / 360;
+      if (angle[2] === 'grad') return value * 0.9 / 360;
+      return value;
+    }
+    const bare = Number(text);
+    return text !== '' && Number.isFinite(bare) ? bare : null;
+  };
+  const fromCandidate = (candidate) => {
+    if (typeof candidate === 'number') return Number.isFinite(candidate) ? candidate : null;
+    if (typeof candidate === 'string') return fromToken(candidate);
+    if (candidate && typeof candidate === 'object') {
+      const value = candidate.value;
+      const unit = typeof candidate.unit === 'string' ? candidate.unit.toLowerCase() : null;
+      if (typeof value !== 'number' || !Number.isFinite(value) || unit === null) return null;
+      if (unit === '%') return value / 100;
+      if (unit === 'deg') return value / 360;
+      if (unit === 'rad') return (value * 180) / Math.PI / 360;
+      if (unit === 'grad') return value * 0.9 / 360;
+      if (unit === 'turn') return value;
+      return null;
+    }
+    return null;
+  };
+  for (const field of ['position', 'offset', 'length', 'rawPosition', 'raw']) {
+    const read = safeGet(stop, field);
+    if (!read.ok) continue;
+    const offset = fromCandidate(read.value);
+    if (offset !== null) return offset;
+  }
+  return null;
+}
+
+function conicStopOffsets(gradient, vars) {
+  const stops = safeGet(gradient, 'stops');
+  if (!stops.ok || !Array.isArray(stops.value)) return [];
+  const offsets = [];
+  for (const stop of stops.value) {
+    if (!stop || typeof stop !== 'object') {
+      offsets.push(null);
+      continue;
+    }
+    offsets.push(concreteConicStopOffset(stop, vars));
+  }
+  return offsets;
+}
+
+/**
+ * M899: attach concrete conic stop offsets to unsupported conic markers.
+ * Each marker gains `conicStops: [{offset, color}]` (offset = concrete
+ * fraction or null, color = the stop's resolved `[r,g,b,a]` when present)
+ * plus, when at least one stop resolved, `conicResolved: true`. Stop
+ * positions given as raw `'40%'` / `'144deg'` strings, `{value, unit}`
+ * percent/angle lengths, or a bare `var(--name[, fallback])` token fold to
+ * fractions (`vars` = Map/plain object/lookup, e.g. `--charge`); unresolved
+ * stops keep `offset: null` (the CSS fixup in background-geometry fills
+ * them). Colors normalize like conicProceduralParams (channels clamped to
+ * [0,1], missing alpha = 1, missing color = opaque black). Lists without
+ * conic layers are returned by reference unchanged; input is never mutated.
+ * Never throws.
+ *
+ * @param {Array<object>|*} layers
+ * @param {*} [vars]
+ * @returns {Array<object>|*}
+ */
+export function attachConicParamsToLayers(layers, vars) {
+  if (!safeIsArray(layers)) return layers;
+  let length;
+  try {
+    length = layers.length;
+  } catch {
+    return layers;
+  }
+  let out = null;
+  const ensureOut = (upto) => {
+    if (out !== null) return;
+    out = [];
+    for (let j = 0; j < upto; j += 1) {
+      const prior = safeGet(layers, j);
+      out.push(prior.ok ? prior.value : layers[j]);
+    }
+  };
+  for (let i = 0; i < length; i += 1) {
+    const read = safeGet(layers, i);
+    if (!read.ok) {
+      if (out !== null) out.push(null);
+      continue;
+    }
+    const layer = read.value;
+    if (!layer || typeof layer !== 'object') {
+      if (out !== null) out.push(layer);
+      continue;
+    }
+    const type = safeGet(layer, 'type').value;
+    const gradient = safeGet(layer, 'gradient').value;
+    const isMarker = type === CONIC_PAINT_UNSUPPORTED_TYPE;
+    const isConicGradient = type === 'gradient' && gradient && typeof gradient === 'object'
+      && ['type', 'kind', 'gradientType'].some((field) => {
+        const value = safeGet(gradient, field).value;
+        return typeof value === 'string' && value.trim().toLowerCase() === 'conic';
+      });
+    if (!isMarker && !isConicGradient) {
+      if (out !== null) out.push(layer);
+      continue;
+    }
+    if (!gradient || typeof gradient !== 'object') {
+      if (out !== null) out.push(layer);
+      continue;
+    }
+    const offsets = conicStopOffsets(gradient, vars);
+    const stopsRaw = safeGet(gradient, 'stops');
+    const rawStops = stopsRaw.ok && Array.isArray(stopsRaw.value) ? stopsRaw.value : [];
+    const conicStops = offsets.map((offset, index) => {
+      const stop = rawStops[index];
+      let color = [0, 0, 0, 1];
+      if (stop && typeof stop === 'object') {
+        const raw = safeGet(stop, 'color').value;
+        if (raw && typeof raw === 'object') {
+          const channel = (value, fallback) => {
+            const n = typeof value === 'number' ? value : Number(value);
+            if (!Number.isFinite(n)) return fallback;
+            return Math.min(1, Math.max(0, n));
+          };
+          color = [
+            channel(raw.r, 0),
+            channel(raw.g, 0),
+            channel(raw.b, 0),
+            channel(raw.a, 1),
+          ];
+        }
+      }
+      return { offset, color };
+    });
+    if (conicStops.length === 0) {
+      if (out !== null) out.push(layer);
+      continue;
+    }
+    ensureOut(i);
+    out.push({
+      ...layer,
+      conicStops,
+      ...(offsets.some((offset) => offset !== null) ? { conicResolved: true } : {}),
+    });
+  }
+  return out === null ? layers : out;
+}
+
 /**
  * Convert a resolver background layer list into a paint-safe list for the
  * runtime render plan. Conic gradient layers (and layers that cannot be
@@ -124,7 +316,7 @@ function unsupportedMarker(layer) {
  * @param {Array<object>|null|undefined} layers
  * @returns {Array<object>|null|undefined} new list when a layer was rewritten, otherwise the input
  */
-export function adaptBackgroundLayersForPaint(layers) {
+export function adaptBackgroundLayersForPaint(layers, vars) {
   if (!safeIsArray(layers)) return layers;
   let length;
   try {
@@ -160,7 +352,7 @@ export function adaptBackgroundLayersForPaint(layers) {
     }
     if (out !== null) out.push(layer.value);
   }
-  return out === null ? layers : out;
+  return out === null ? layers : attachConicParamsToLayers(out, vars);
 }
 
 /**
@@ -176,7 +368,7 @@ export function adaptBackgroundLayersForPaint(layers) {
  * @param {*} extras
  * @returns {*}
  */
-export function adaptBoxExtrasForPaint(extras) {
+export function adaptBoxExtrasForPaint(extras, vars) {
   if (!extras || typeof extras !== 'object' || safeIsArray(extras)) return extras;
   const primary = safeGet(extras, 'backgroundLayers');
   if (!primary.ok) return null;
@@ -184,7 +376,7 @@ export function adaptBoxExtrasForPaint(extras) {
   if (!alias.ok) return null;
   const primaryLayers = primary.value !== undefined && primary.value !== null ? primary.value : alias.value;
   if (!safeIsArray(primaryLayers)) return extras;
-  const adapted = adaptBackgroundLayersForPaint(primaryLayers);
+  const adapted = adaptBackgroundLayersForPaint(primaryLayers, vars);
   if (adapted === primaryLayers) return extras;
   try {
     const copy = { ...extras };

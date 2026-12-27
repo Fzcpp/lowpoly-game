@@ -41,7 +41,7 @@
  * no host globals.
  */
 
-import { parseLength, resolveLength, splitTopLevel, splitValueTokens } from '../air-style/values.mjs';
+import { parseBackgroundImageLayers, parseLength, resolveLength, splitTopLevel, splitValueTokens } from '../air-style/values.mjs';
 
 export const MAX_BACKGROUND_TILES = 1024;
 
@@ -676,6 +676,104 @@ function parseConicCenter(descriptor) {
   return { x: first, y: second };
 }
 
+// M899: resolve a raw `var(--name[, fallback])` stop-position token (string
+// form, as produced when a gradient record reaches this module without the
+// resolver's var() substitution) against `vars` (a Map or plain object).
+// Returns the substituted token text, or null when it is not a bare var(),
+// the variable is unset without a fallback, or substitution would recurse.
+// Nested var() fallbacks resolve recursively (depth-capped). Plain values
+// pass through unchanged. Never throws.
+function substituteVarToken(token, vars) {
+  if (typeof token !== 'string') return null;
+  const text = token.trim();
+  if (!/^var\(/i.test(text)) return text;
+  const lookup = (name) => {
+    try {
+      if (vars instanceof Map) return vars.has(name) ? vars.get(name) : undefined;
+      if (vars && typeof vars === 'object') return vars[name];
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  };
+  const parseVar = (value, depth) => {
+    if (depth > 8 || typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    const match = /^var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([\s\S]*?))?\s*\)$/i.exec(trimmed);
+    if (!match) return null;
+    const raw = lookup(match[1]);
+    if (raw === undefined || raw === null) {
+      if (match[2] === undefined) return null;
+      const fallback = match[2].trim();
+      return /^var\(/i.test(fallback) ? parseVar(fallback, depth + 1) : fallback;
+    }
+    const substituted = String(raw).trim();
+    return /^var\(/i.test(substituted) ? parseVar(substituted, depth + 1) : substituted;
+  };
+  return parseVar(text, 0);
+}
+
+// M899: concrete numeric stop offset (fraction of the conic sweep) from one
+// resolver stop. Accepts: numeric `position`/`offset`; a raw string position
+// (`'40%'`, `'144deg'`, `'var(--charge, 0%)'`) resolved through `vars`;
+// a `{value, unit}` length/angle object (percent -> /100, deg/rad/grad/
+// turn -> degrees/360); or a length stop whose unit is '%'/'deg' etc.
+// Returns null when nothing concrete can be derived (the CSS fixup then
+// treats the stop as omitted, exactly like an unpositioned stop).
+function conicStopOffset(stop, vars) {
+  const numeric = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+  const fromLengthObject = (len) => {
+    if (!len || typeof len !== 'object') return null;
+    const value = numeric(len.value);
+    if (value === null || typeof len.unit !== 'string') return null;
+    const unit = len.unit.toLowerCase();
+    if (unit === '%') return value / 100;
+    if (unit === 'deg') return value / 360;
+    if (unit === 'rad') return (value * 180) / Math.PI / 360;
+    if (unit === 'grad') return value * 0.9 / 360;
+    if (unit === 'turn') return value;
+    return null;
+  };
+  const fromToken = (token) => {
+    if (typeof token !== 'string') return null;
+    const substituted = substituteVarToken(token, vars);
+    if (substituted === null || substituted === '') return null;
+    const text = substituted.trim().toLowerCase();
+    if (text.endsWith('%')) {
+      const n = numeric(Number(text.slice(0, -1)));
+      return n === null ? null : n / 100;
+    }
+    const angle = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/.exec(text);
+    if (angle) {
+      const value = Number(angle[1]);
+      if (!Number.isFinite(value)) return null;
+      if (angle[2] === 'deg') return value / 360;
+      if (angle[2] === 'rad') return (value * 180) / Math.PI / 360;
+      if (angle[2] === 'grad') return value * 0.9 / 360;
+      return value;
+    }
+    const bare = numeric(Number(text));
+    return bare !== null && text !== '' ? bare : null;
+  };
+  const positionRes = safeGet(stop, 'position');
+  const candidates = [
+    positionRes.ok ? positionRes.value : undefined,
+    safeGet(stop, 'offset').value,
+    safeGet(stop, 'length').value,
+    safeGet(stop, 'rawPosition').value,
+    safeGet(stop, 'raw').value,
+  ];
+  for (const candidate of candidates) {
+    const asNumber = numeric(candidate);
+    if (asNumber !== null) return asNumber;
+    const asLength = fromLengthObject(candidate);
+    if (asLength !== null) return asLength;
+    const asToken = fromToken(candidate);
+    if (asToken !== null) return asToken;
+  }
+  return null;
+}
+
 function normalizeStopColor(raw) {
   if (!raw || typeof raw !== 'object') return [0, 0, 0, 1];
   const channel = (value) => {
@@ -742,15 +840,47 @@ function fixupConicStops(stops) {
  * `angleDeg` is the same angle normalized to [0, 360) with default 0.
  * Stop colors become `[r,g,b,a]` arrays; offsets get the CSS fixup
  * (length stops keep `offset: null` plus their raw `length`).
- * Returns null for non-object input. Never throws.
+ *
+ * M899: stop positions are emitted as concrete fractions whenever they can
+ * be derived. Besides the resolver's numeric `position`, raw string tokens
+ * (`'40%'`, `'144deg'`) and `{value, unit}` length/angle objects resolve,
+ * and a bare `var(--name[, fallback])` token resolves through the optional
+ * second argument `vars` (a Map or plain object of custom-property values,
+ * e.g. crossy-road's per-frame `--charge`): `%` -> /100, angles -> /360.
+ * The `length` field is kept only for unit-bearing length stops (px/em/…)
+ * whose offset is not a conic fraction; percent/angle length stops fold
+ * into `offset` and drop `length` so consumers never see an unresolved
+ * stop for the charge-orb pattern. Also accepts `fromAngleDeg`/`from`
+ * (string angle token) as the angle carrier. Never throws.
  *
  * @param {*} gradient
+ * @param {Map<string,string>|object} [vars] custom-property values for var() stop tokens
  * @returns {object|null}
  */
-export function conicProceduralParams(gradient) {
+export function conicProceduralParams(gradient, vars) {
   try {
     if (!gradient || typeof gradient !== 'object') return null;
-    const angleRaw = finiteNumber(safeGet(gradient, 'angle').value);
+    let angleRaw = finiteNumber(safeGet(gradient, 'angle').value);
+    if (angleRaw === null) angleRaw = finiteNumber(safeGet(gradient, 'fromAngleDeg').value);
+    if (angleRaw === null) {
+      const fromRaw = safeGet(gradient, 'from').value;
+      if (typeof fromRaw === 'string') {
+        const substituted = substituteVarToken(fromRaw, vars);
+        const match = substituted === null ? null : /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i.exec(substituted.trim());
+        if (match) {
+          const value = Number(match[1]);
+          if (Number.isFinite(value)) {
+            const unit = match[2].toLowerCase();
+            angleRaw = unit === 'deg' ? value
+              : unit === 'rad' ? (value * 180) / Math.PI
+              : unit === 'grad' ? value * 0.9
+              : value * 360;
+          }
+        }
+      } else if (typeof fromRaw === 'number' && Number.isFinite(fromRaw)) {
+        angleRaw = fromRaw;
+      }
+    }
     const angleDeg = angleRaw === null ? 0 : ((angleRaw % 360) + 360) % 360;
     const descriptorRes = safeGet(gradient, 'descriptor');
     const descriptor = descriptorRes.ok && typeof descriptorRes.value === 'string' ? descriptorRes.value : null;
@@ -760,14 +890,16 @@ export function conicProceduralParams(gradient) {
     const stops = [];
     for (const stop of rawStops) {
       if (!stop || typeof stop !== 'object') continue;
-      const offsetRaw = safeGet(stop, 'position').ok ? safeGet(stop, 'position').value : safeGet(stop, 'offset').value;
-      const offset = typeof offsetRaw === 'number' && Number.isFinite(offsetRaw) ? offsetRaw : null;
+      const offset = conicStopOffset(stop, vars);
       const lengthRes = safeGet(stop, 'length');
       let length = null;
       if (lengthRes.ok && lengthRes.value && typeof lengthRes.value === 'object') {
         const lv = finiteNumber(safeGet(lengthRes.value, 'value').value);
         const lu = safeGet(lengthRes.value, 'unit').value;
-        if (lv !== null && typeof lu === 'string') length = { value: lv, unit: lu };
+        // Percent/angle length stops are conic fractions: they already
+        // folded into `offset` above, so keep `length` only for true
+        // length units (px/em/rem/…) that stay symbolic.
+        if (lv !== null && typeof lu === 'string' && offset === null) length = { value: lv, unit: lu };
       }
       stops.push({ offset, ...(length ? { length } : {}), color: normalizeStopColor(safeGet(stop, 'color').value) });
     }
@@ -782,6 +914,124 @@ export function conicProceduralParams(gradient) {
   } catch {
     return null;
   }
+}
+
+/**
+ * M899: build conic procedural params for every conic layer in a resolver
+ * layer list (`[{ type:'gradient', gradient:{type:'conic',…} }]`), resolving
+ * `var()` stop tokens (e.g. `--charge`) through `vars`. Returns a
+ * `Map<layerIndex, procedural>` (empty when no conic layer is present).
+ * Never throws; hostile layers are skipped.
+ *
+ * @param {*} layers
+ * @param {Map<string,string>|object} [vars]
+ * @returns {Map<number, object>}
+ */
+export function conicParamsForLayers(layers, vars) {
+  const out = new Map();
+  try {
+    if (!Array.isArray(layers)) return out;
+    for (let i = 0; i < layers.length; i += 1) {
+      const layer = safeGet(layers, i);
+      if (!layer.ok || !layer.value || typeof layer.value !== 'object') continue;
+      if (safeGet(layer.value, 'type').value !== 'gradient') continue;
+      const gradient = safeGet(layer.value, 'gradient').value;
+      if (!gradient || typeof gradient !== 'object') continue;
+      const kind = safeGet(gradient, 'type').value;
+      const altKind = safeGet(gradient, 'kind').value;
+      const typeKind = safeGet(gradient, 'gradientType').value;
+      const isConic = [kind, altKind, typeKind].some(
+        (value) => typeof value === 'string' && value.trim().toLowerCase() === 'conic',
+      );
+      if (!isConic) continue;
+      const params = conicProceduralParams(gradient, vars);
+      if (params) out.set(i, params);
+    }
+  } catch {
+    return out;
+  }
+  return out;
+}
+
+/**
+ * M899: re-derive concrete conic procedural params for a layer list from the
+ * node's raw `background-image` text plus its custom-property values. This
+ * is the `var(--charge)`-driven path: when the resolver already substituted
+ * vars the re-parse is identical, and when it did not (or substituted a
+ * stale frame value) the text + current `vars` win. `vars` may be a
+ * Map/plain object or a lookup function `(name) => string|undefined`.
+ * Returns `Map<layerIndex, procedural>`; empty when the text carries no
+ * conic layer or cannot be parsed. Never throws.
+ *
+ * @param {*} backgroundImageText raw `background-image` declaration text
+ * @param {Map<string,string>|object|function} [vars]
+ * @param {{currentColor?:object}} [opts]
+ * @returns {Map<number, object>}
+ */
+export function conicParamsFromBackgroundImage(backgroundImageText, vars, opts = {}) {
+  const out = new Map();
+  try {
+    if (typeof backgroundImageText !== 'string' || !backgroundImageText.trim()) return out;
+    const lookup = typeof vars === 'function'
+      ? vars
+      : (name) => {
+        try {
+          if (vars instanceof Map) return vars.has(name) ? vars.get(name) : undefined;
+          if (vars && typeof vars === 'object') return vars[name];
+        } catch {
+          return undefined;
+        }
+        return undefined;
+      };
+    // parseGradient rejects raw var() tokens, so substitute var() first —
+    // including inside stop lists (`color var(--charge, 0%)`). Unresolvable
+    // tokens (no value, no fallback) are left in place, which makes the
+    // re-parse fail closed to an empty map (CSS likewise invalidates the
+    // declaration at computed-value time); conicProceduralParams then
+    // re-resolves any survivor token against the same lookup.
+    let text = backgroundImageText;
+    // Strip a leading `background-image:` declaration wrapper if present.
+    const declMatch = /background-image\s*:\s*([\s\S]+)$/i.exec(text.trim());
+    if (declMatch) text = declMatch[1].trim().replace(/;\s*$/, '');
+    const substituteVars = (input) => {
+      let current = input;
+      for (let pass = 0; pass < 8; pass += 1) {
+        let changed = false;
+        const next = current.replace(/var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([^()]*(?:\([^()]*\))?[^()]*))?\)/gi, (whole, name, fallback) => {
+          const raw = lookup(name);
+          if (raw !== undefined && raw !== null) {
+            changed = true;
+            return String(raw);
+          }
+          if (fallback !== undefined && fallback !== null && fallback.trim() !== '') {
+            changed = true;
+            return fallback.trim();
+          }
+          return whole;
+        });
+        current = next;
+        if (!changed) break;
+      }
+      return current;
+    };
+    let layers = null;
+    try {
+      layers = parseBackgroundImageLayers(substituteVars(text), opts);
+    } catch {
+      layers = null;
+    }
+    if (!layers) return out;
+    for (let i = 0; i < layers.length; i += 1) {
+      const layer = layers[i];
+      if (!layer || layer.type !== 'gradient' || !layer.gradient) continue;
+      if (layer.gradient.type !== 'conic') continue;
+      const params = conicProceduralParams(layer.gradient, lookup);
+      if (params) out.set(i, params);
+    }
+  } catch {
+    return out;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
