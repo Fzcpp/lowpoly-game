@@ -37,6 +37,381 @@ const COLOR_MATRIX_FUNCTIONS = new Set([
 
 const PASS_FUNCTIONS = new Set(['blur', 'drop-shadow']);
 
+// Exact identity matrices — tolerance is strictly 0 (never treat 0.999 as identity).
+const EXACT_IDENTITY_3X3 = Object.freeze([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+const EXACT_IDENTITY_3X4 = Object.freeze([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
+const EXACT_IDENTITY_4X5 = Object.freeze([1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]);
+const EXACT_ZERO_3 = Object.freeze([0, 0, 0]);
+const EXACT_ZERO_5 = Object.freeze([0, 0, 0, 0, 0]);
+const BACKDROP_KIND = 8;
+
+function isArrayOrView(value) {
+  return Array.isArray(value) || ArrayBuffer.isView(value);
+}
+
+function strictExactNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : NaN;
+}
+
+function exactSequenceEquals(values, expected) {
+  if (!isArrayOrView(values) || values.length !== expected.length) return false;
+  for (let i = 0; i < expected.length; i += 1) {
+    if (strictExactNumber(values[i]) !== expected[i]) return false;
+  }
+  return true;
+}
+
+export function isIdentityColorMatrix(matrix, offset) {
+  if (isArrayOrView(matrix)) {
+    if (matrix.length === 9) {
+      if (!exactSequenceEquals(matrix, EXACT_IDENTITY_3X3)) return false;
+      if (offset === undefined || offset === null) return true;
+      return exactSequenceEquals(offset, EXACT_ZERO_3);
+    }
+    if (matrix.length === 20) {
+      return exactSequenceEquals(matrix, EXACT_IDENTITY_4X5)
+        && (offset === undefined || offset === null || exactSequenceEquals(offset, EXACT_ZERO_3));
+    }
+    if (matrix.length === 12) {
+      return exactSequenceEquals(matrix, EXACT_IDENTITY_3X4)
+        && (offset === undefined || offset === null || exactSequenceEquals(offset, EXACT_ZERO_3));
+    }
+    return false;
+  }
+  if (!matrix || typeof matrix !== 'object') return false;
+  if (isArrayOrView(matrix.matrix)) {
+    return isIdentityColorMatrix(matrix.matrix, offset !== undefined ? offset : matrix.offset !== undefined ? matrix.offset : matrix.offsets);
+  }
+  if (isArrayOrView(matrix.values) && matrix.values.length === 20) {
+    return exactSequenceEquals(matrix.values, EXACT_IDENTITY_4X5)
+      && (matrix.intercept === undefined || exactSequenceEquals(matrix.intercept, EXACT_ZERO_5));
+  }
+  if (matrix.m11 !== undefined) {
+    const fourByFour = [
+      matrix.m11, matrix.m12, matrix.m13, matrix.m14,
+      matrix.m21, matrix.m22, matrix.m23, matrix.m24,
+      matrix.m31, matrix.m32, matrix.m33, matrix.m34,
+      matrix.m41, matrix.m42, matrix.m43, matrix.m44,
+    ];
+    return exactSequenceEquals(fourByFour, [
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      0, 0, 0, 1,
+    ]);
+  }
+  return false;
+}
+
+function isIdentityStep(step) {
+  if (!step || typeof step !== 'object') return false;
+  if (!isIdentityColorMatrix(step.matrix, step.offset !== undefined ? step.offset : step.offsets)) return false;
+  if (step.alpha !== undefined && step.alpha !== null) {
+    const a = strictExactNumber(step.alpha);
+    if (!Number.isFinite(a) || a !== 1) return false;
+  }
+  return true;
+}
+
+function isNoopFunctionEntry(fn) {
+  if (!fn || typeof fn !== 'object') return false;
+  const name = typeof fn.name === 'string' ? fn.name.trim().toLowerCase() : '';
+  const rawValue = fn.value !== undefined ? fn.value : (fn.amount !== undefined ? fn.amount : fn.px);
+  if (name === 'blur') {
+    if (rawValue === undefined || rawValue === null) return true;
+    if (typeof rawValue === 'string') {
+      const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px)?$/i.exec(rawValue.trim());
+      if (!m) return false;
+      return Number(m[1]) <= 0;
+    }
+    return typeof rawValue === 'number' && Number.isFinite(rawValue) && rawValue <= 0;
+  }
+  if (!COLOR_MATRIX_FUNCTIONS.has(name) && name !== 'opacity') return false;
+  if (rawValue === undefined || rawValue === null || rawValue === '') {
+    // Omitted argument defaults to 1 for brightness/contrast/saturate/opacity
+    // and 0 for grayscale/sepia/invert/hue-rotate (parseFunctionArgument).
+    return true;
+  }
+  try {
+    if (name === 'opacity') {
+      const p = unitAmount(rawValue, 'opacity');
+      return Number.isFinite(p) && clamp01(p) === 1;
+    }
+    const computed = filterMatrixFor(name, rawValue);
+    return isIdentityColorMatrix(computed.matrix, computed.offset);
+  } catch {
+    return false;
+  }
+}
+
+function hasNonIdentityAlpha(source) {
+  if (!source || typeof source !== 'object') return false;
+  for (const key of ['alpha', 'filterAlpha']) {
+    if (source[key] === undefined || source[key] === null) continue;
+    if (strictExactNumber(source[key]) !== 1) return true;
+  }
+  return false;
+}
+
+function hasBlockingSupportOrTruncation(source) {
+  if (!source || typeof source !== 'object') return false;
+  if (source.supported === false || source.blocked === true || source.unsupportedFilter === true) return true;
+  if (source.truncated === true) return true;
+  if (source.unsupported !== undefined && source.unsupported !== null) {
+    if (!Array.isArray(source.unsupported)) return true;
+    for (const entry of source.unsupported) {
+      if (entry !== 'drop-shadow') return true;
+    }
+  }
+  return false;
+}
+
+function hasNonZeroBlur(source) {
+  if (!source || typeof source !== 'object') return false;
+  for (const key of ['blurPx', 'blur', 'blurCss', 'blurSigma', 'blurSigmaPx', 'sigma']) {
+    if (source[key] === undefined || source[key] === null) continue;
+    const n = strictExactNumber(source[key]);
+    if (!Number.isFinite(n) || n > 0) return true;
+  }
+  if (isArrayOrView(source.extra) && source.extra.length > 0 && source.extra[0] !== undefined && source.extra[0] !== null) {
+    const n = strictExactNumber(source.extra[0]);
+    if (!Number.isFinite(n) || n > 0) return true;
+  }
+  return false;
+}
+
+function hasShadowWork(source) {
+  if (!source || typeof source !== 'object') return false;
+  if (source.shadows !== undefined && source.shadows !== null) {
+    if (!isArrayOrView(source.shadows) || source.shadows.length > 0) return true;
+  }
+  if (source.shadow !== undefined && source.shadow !== null && source.shadow !== false) return true;
+  if (isArrayOrView(source.functions)) {
+    for (const fn of source.functions) {
+      if (fn && typeof fn.name === 'string' && fn.name.trim().toLowerCase() === 'drop-shadow') return true;
+    }
+  }
+  if (isArrayOrView(source.filter)) {
+    for (const entry of source.filter) {
+      if (!entry || typeof entry !== 'object') continue;
+      const t = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : '';
+      if (t === 'drop-shadow' || t === 'drop_shadow' || t === 'dropshadow') return true;
+    }
+  }
+  return false;
+}
+
+function hasBackdropOrIndependentOffscreen(source, allowZeroBlurOffscreenFlag) {
+  if (!source || typeof source !== 'object') return true;
+  if (source.role === 'backdrop-blur' || source.kind === BACKDROP_KIND || source.kind === 'BACKDROP_BLUR' || source.kind === 'backdrop-blur') return true;
+  if (source.isBackdrop === true || source.backdrop === true || source.backdropBlur === true || source.backdropFilter === true) return true;
+  if (source.needsBackdrop === true || source.requiresOffscreen === true || source.forceOffscreen === true) return true;
+  if (source.needsOffscreenPass === true) {
+    if (!allowZeroBlurOffscreenFlag) return true;
+    // `buildFilterState('blur(0) ...')` sets needsOffscreenPass=true purely from
+    // the presence of a `blur` token in functions[]. Permit that derived flag
+    // ONLY when functions[] exists and every entry is a verified zero-blur or
+    // no-op colour/opacity function (no drop-shadow, no non-noop step) — an
+    // explicit needsOffscreenPass on a functions-less descriptor, or one with
+    // non-noop functions, is an independent offscreen reason.
+    const fns = source.functions;
+    if (!isArrayOrView(fns) || fns.length === 0) return true;
+    let hasBlurToken = false;
+    for (const fn of fns) {
+      if (!isNoopFunctionEntry(fn)) return true;
+      if (fn && typeof fn.name === 'string' && fn.name.trim().toLowerCase() === 'blur') hasBlurToken = true;
+    }
+    if (!hasBlurToken) return true;
+  }
+  if (isArrayOrView(source.functions)) {
+    for (const fn of source.functions) {
+      if (!isNoopFunctionEntry(fn)) return true;
+    }
+  }
+  if (isArrayOrView(source.steps)) {
+    for (const step of source.steps) {
+      if (!isIdentityStep(step)) return true;
+    }
+  } else if (source.steps !== undefined) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Pure exact identity predicate for filter descriptors / states (`buildFilterState`,
+ * `buildFilterMatrix`, `normalizeGroupFilter` output, CSS chain string, or matrix
+ * descriptor). Returns true ONLY when:
+ * - supported (never `url()`/unknown/blocked/truncated chains, tolerance 0 on support),
+ * - no shadows (`shadows` empty, no `drop-shadow` in functions/filter chain),
+ * - blur is 0 (`blurPx`/`blur`/`blurSigma` <= 0, finite),
+ * - alpha is exactly 1 (`alpha` and `filterAlpha` when present),
+ * - every color matrix step equals the exact identity matrix + zero offset,
+ * - no backdrop flag and no independent `needsOffscreenPass` requirement (the
+ *   `needsOffscreenPass: true` produced by `buildFilterState('blur(0)')` from a
+ *   bare `blur(0)` function entry is recognized as derived from blur(0), not an
+ *   independent requirement).
+ * Invalid/hostile inputs return false (never throw).
+ */
+export function isIdentityFilterDescriptor(descriptor, options = {}, depth = 0) {
+  if (descriptor === undefined || descriptor === null || descriptor === '') return true;
+  if (descriptor === 'none') return true;
+  if (depth > 3) return false;
+  const opts = options && typeof options === 'object' ? options : {};
+  try {
+    if (typeof descriptor === 'string') {
+      const state = buildFilterState(descriptor);
+      return isIdentityFilterDescriptor(state, opts, depth + 1);
+    }
+    if (!descriptor || typeof descriptor !== 'object') return false;
+    if (isArrayOrView(descriptor)) return false;
+    if (descriptor.filter && typeof descriptor.filter === 'string' && !descriptor.steps && !descriptor.functions) {
+      return isIdentityFilterDescriptor(descriptor.filter, opts, depth + 1);
+    }
+    if (descriptor.state && typeof descriptor.state === 'object' && !isArrayOrView(descriptor.state) && descriptor.state !== descriptor) {
+      if (!isIdentityFilterDescriptor(descriptor.state, opts, depth + 1)) return false;
+    }
+    if (hasBlockingSupportOrTruncation(descriptor)) return false;
+    if (hasNonIdentityAlpha(descriptor)) return false;
+    if (hasNonZeroBlur(descriptor)) return false;
+    if (hasShadowWork(descriptor)) return false;
+    if (hasBackdropOrIndependentOffscreen(descriptor, opts.allowDerivedBlurZeroOffscreenFlag !== false)) return false;
+    if (isArrayOrView(descriptor.matrix) && descriptor.steps === undefined) {
+      if (!isIdentityColorMatrix(descriptor.matrix, descriptor.offset !== undefined ? descriptor.offset : descriptor.offsets)) return false;
+    }
+    if (isArrayOrView(descriptor.colorMatrix) && descriptor.steps === undefined && descriptor.matrix === undefined) {
+      if (!isIdentityColorMatrix(descriptor.colorMatrix, descriptor.colorOffset !== undefined ? descriptor.colorOffset : descriptor.offset)) return false;
+    }
+    if (descriptor.composed && typeof descriptor.composed === 'object' && descriptor.steps === undefined) {
+      if (hasNonIdentityAlpha(descriptor.composed)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pure identity predicate for a filter render item (`plan.items` LAYER_QUAD
+ * role `'filter'`), a bare `plan.filters` mirror, a resolved filter geometry
+ * (`computeElementFilterRegion` / `geo`), or a raw filter descriptor.
+ *
+ * Fail-closed first: items/descriptors that are unsupported (`url()`, unknown
+ * functions, `supported: false` except drop-shadow-only, chain>8), blocked, or
+ * carry shadows, non-zero blur, filter alpha != 1, or non-identity color steps
+ * return false — an identity result must NEVER re-enable pass-through painting
+ * for a skipped/unsupported item. Independent offscreen reasons (`needsOffscreenPass`
+ * with no blur(0)-only explanation, backdrop item/flags, element `opacity` group
+ * needs handled by caller) also return false.
+ *
+ * `item.opacity` (element/group opacity) is intentionally NOT part of filter
+ * identity: callers that must preserve group opacity layers inspect `opacity`
+ * separately (see `hasIndependentGroupLayerReason`).
+ */
+export function isIdentityFilterPlan(input, depth = 0) {
+  if (!input || typeof input !== 'object' || isArrayOrView(input) || depth > 4) return false;
+  try {
+    if (hasBlockingSupportOrTruncation(input)) return false;
+    if (input.unsupportedFilter === true || input.chainTooLong === true || input.skipped === true || input.blocked === true) return false;
+    if (input.identityFilter === false) return false;
+    if (input.supported === false) {
+      const dropShadowOnly = Array.isArray(input.unsupported) && input.unsupported.length > 0
+        && input.unsupported.every((entry) => entry === 'drop-shadow');
+      if (!dropShadowOnly || hasShadowWork(input)) return false;
+    }
+    if (hasNonIdentityAlpha(input) || hasNonZeroBlur(input) || hasShadowWork(input)) return false;
+    if (input.backdropBlur || input.backdropFilter || input.backdrop === true || input.needsBackdrop === true) return false;
+    if (input.role === 'backdrop-blur' || input.kind === BACKDROP_KIND || input.kind === 'BACKDROP_BLUR' || input.kind === 'backdrop-blur') return false;
+    if (input.steps !== undefined) {
+      if (!isArrayOrView(input.steps) || !input.steps.every(isIdentityStep)) return false;
+    }
+    if (input.functions !== undefined) {
+      if (!isArrayOrView(input.functions) || !input.functions.every(isNoopFunctionEntry)) return false;
+    }
+    if (input.reason !== undefined && input.reason !== null) return false;
+
+    // Resolved geometry (`geo` from computeFilterRegion / computeElementFilterRegion).
+    if (input.identityFilter !== undefined || input.groupFilter !== undefined || input.blurCss !== undefined) {
+      if (input.groupFilter !== undefined && input.groupFilter !== null) {
+        if (!isIdentityFilterDescriptor(input.groupFilter, { allowDerivedBlurZeroOffscreenFlag: false })) return false;
+      } else if (input.identityFilter !== true && !Array.isArray(input.steps)) {
+        return false;
+      }
+      return input.needsOffscreenPass !== true;
+    }
+
+    if (input.filterState !== undefined && input.filterState !== null) {
+      if (!isIdentityFilterDescriptor(input.filterState)) return false;
+      if (input.needsOffscreenPass === true && input.filterState.needsOffscreenPass !== true) return false;
+      return true;
+    }
+
+    if (input.filter !== undefined && input.filter !== null && typeof input.filter === 'object' && !isArrayOrView(input.filter)) {
+      if (!isIdentityFilterPlan({ ...input.filter, filter: undefined, steps: undefined, functions: undefined }, depth + 1)) return false;
+      if (!isIdentityFilterDescriptor(input.filter)) return false;
+      if (input.needsOffscreenPass === true && input.filter.needsOffscreenPass !== true) return false;
+      return true;
+    }
+
+    // Bare `plan.filters` mirror: no steps/functions — only alpha/blur fields.
+    if (input.itemIndex !== undefined || input.role === 'filter' || input.kind === 9) {
+      if (input.needsOffscreenPass === true) return false;
+      if (input.supported === false) return false;
+      if (input.supported === undefined && !Array.isArray(input.unsupported) && !Array.isArray(input.functions)) {
+        // Mirror without explicit `supported` still runs through the element
+        // pass degrade path — safe only when it has no unsupported list at all.
+        if (input.unsupported !== undefined) return false;
+      }
+      return true;
+    }
+
+    // Raw descriptor / state fallback (also verifies matrix/colorMatrix fields).
+    return isIdentityFilterDescriptor(input);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a `beginGroup` options object has a NON-FILTER reason to keep its
+ * offscreen group layer even when `filter` itself is identity (or `none`):
+ * `opacity < 1`, non-normal CSS/fixed blend mode or custom blend hook,
+ * `isolated: true` (or `isolation: 'isolate'`), `needDepth`, extended `extent`
+ * window / non-zero `contentOffsetPx`, `stencil`, `mask`, or explicit
+ * `needsOffscreenPass`/`forceOffscreen`.
+ */
+export function hasIndependentGroupLayerReason(groupOptions) {
+  if (!groupOptions || typeof groupOptions !== 'object') return false;
+  const opts = groupOptions;
+  if (opts.opacity !== undefined && opts.opacity !== null) {
+    const op = Number(opts.opacity);
+    if (!Number.isFinite(op) || op < 1) return true;
+  }
+  const blendRaw = opts.blendMode !== undefined && opts.blendMode !== null ? opts.blendMode : opts.mixBlendMode;
+  if (blendRaw !== undefined && blendRaw !== null) {
+    const b = typeof blendRaw === 'string' ? blendRaw.trim().toLowerCase() : blendRaw;
+    const isNormal = b === '' || b === 'normal' || b === 'premult-over' || b === 'premultiplied' || b === 'premult' || b === 'over'
+      || b === 'straight-alpha' || b === 'straight' || b === 'src-alpha' || b === 'none' || b === 'off' || b === 'disabled' || b === '1' || b === '2';
+    if (!isNormal || typeof blendRaw === 'number') {
+      if (!(typeof blendRaw === 'number' && (blendRaw === 1 || blendRaw === 2))) return true;
+    }
+  }
+  if (opts.blend !== undefined && opts.blend !== null) return true;
+  if (opts.isolated === true) return true;
+  if (typeof opts.isolation === 'string' && opts.isolation.trim().toLowerCase() === 'isolate') return true;
+  if (opts.needDepth === true) return true;
+  if (opts.extent !== undefined && opts.extent !== null) return true;
+  if (opts.contentOffsetPx !== undefined && opts.contentOffsetPx !== null) {
+    const off = opts.contentOffsetPx;
+    if (!(isArrayOrView(off) && Number(off[0]) === 0 && Number(off[1]) === 0)) return true;
+  }
+  if (opts.stencil !== undefined && opts.stencil !== null) return true;
+  if (opts.mask !== undefined && opts.mask !== null) return true;
+  if (opts.needsOffscreenPass === true || opts.forceOffscreen === true) return true;
+  if (opts.rendererCapture === true) return true;
+  return false;
+}
+
 export function clamp01(value) {
   return value < 0 ? 0 : value > 1 ? 1 : value;
 }
