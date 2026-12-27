@@ -74,33 +74,37 @@ function safeGetParameter(gl, pname) {
 
 export const IDENTITY_MATRIX_2D = Object.freeze([1, 0, 0, 1, 0, 0]);
 
+function finiteMatrixElement(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new RangeError('normalizeMatrix2D: non-finite matrix element');
+  return n;
+}
+
 export function normalizeMatrix2D(matrix) {
   if (matrix === undefined || matrix === null) return Array.from(IDENTITY_MATRIX_2D);
   if (Array.isArray(matrix) || ArrayBuffer.isView(matrix)) {
     if (matrix.length === 6) {
-      return Array.from(matrix, (v) => {
-        const n = Number(v);
-        if (!Number.isFinite(n)) throw new RangeError('normalizeMatrix2D: non-finite matrix element');
-        return n;
-      });
+      return Array.from(matrix, finiteMatrixElement);
     }
     if (matrix.length === 16) {
       return [
-        Number(matrix[0]), Number(matrix[1]), Number(matrix[4]), Number(matrix[5]),
-        Number(matrix[12]), Number(matrix[13]),
+        finiteMatrixElement(matrix[0]), finiteMatrixElement(matrix[1]),
+        finiteMatrixElement(matrix[4]), finiteMatrixElement(matrix[5]),
+        finiteMatrixElement(matrix[12]), finiteMatrixElement(matrix[13]),
       ];
     }
     if (matrix.length === 9) {
-      return [Number(matrix[0]), Number(matrix[1]), Number(matrix[3]), Number(matrix[4]), Number(matrix[6]), Number(matrix[7])];
+      return [0, 1, 3, 4, 6, 7].map((i) => finiteMatrixElement(matrix[i]));
     }
   }
   if (matrix && typeof matrix === 'object') {
     if (Array.isArray(matrix.values) || ArrayBuffer.isView(matrix.values)) return normalizeMatrix2D(matrix.values);
     if (matrix.a !== undefined) {
       return [
-        Number(matrix.a), Number(matrix.b), Number(matrix.c),
-        Number(matrix.d), Number(matrix.tx !== undefined ? matrix.tx : matrix.e),
-        Number(matrix.ty !== undefined ? matrix.ty : matrix.f),
+        finiteMatrixElement(matrix.a), finiteMatrixElement(matrix.b), finiteMatrixElement(matrix.c),
+        finiteMatrixElement(matrix.d),
+        finiteMatrixElement(matrix.tx !== undefined ? matrix.tx : matrix.e),
+        finiteMatrixElement(matrix.ty !== undefined ? matrix.ty : matrix.f),
       ];
     }
   }
@@ -162,7 +166,7 @@ const UNSUPPORTED_CSS_BLEND_MODES = new Set([
  */
 export function classifyLayerBlendMode(blendMode, options = {}) {
   const hasHook = Boolean(options && options.hasProgrammableHook);
-  if (blendMode === undefined || blendMode === null) {
+  if (blendMode === undefined || blendMode === null || (typeof blendMode === 'string' && blendMode.trim() === '')) {
     return { mode: 'premult-over', requested: 'premult-over', cssBlendMode: 'normal', supported: true, reason: null };
   }
   if (typeof blendMode === 'number') {
@@ -839,6 +843,12 @@ export function createLayerCompositor(options = {}) {
         callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
         callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
         const clearColor = opts.clearColor || [0, 0, 0, 0];
+        if (!Array.isArray(clearColor) && !ArrayBuffer.isView(clearColor)) {
+          throw new TypeError('beginGroup: clearColor must be an [r, g, b, a] array');
+        }
+        if (clearColor.length !== 4 || ![0, 1, 2, 3].every((i) => Number.isFinite(Number(clearColor[i])))) {
+          throw new RangeError('beginGroup: clearColor must have exactly 4 finite components [r, g, b, a]');
+        }
         if (typeof gl.clearColor === 'function') {
           gl.clearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
         }

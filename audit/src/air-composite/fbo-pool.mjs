@@ -183,11 +183,13 @@ export function createFboPool(options = {}) {
     const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
     const renderbufferTarget = enumOf(gl, 'RENDERBUFFER');
 
-    const framebuffer = gl.createFramebuffer();
-    const texture = gl.createTexture();
+    let framebuffer = null;
+    let texture = null;
     let renderbuffer = null;
 
     try {
+      framebuffer = gl.createFramebuffer();
+      texture = gl.createTexture();
       callIf(gl, 'bindTexture', textureTarget, texture);
       trackedTexture = texture;
       callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_MIN_FILTER'), enumOf(gl, 'LINEAR'));
