@@ -558,3 +558,146 @@ test('without any release the page sequence is unchanged (sequential from startP
   assert.equal(uploader.upload('c.png').page, IMAGE_PAGE_BASE + 2);
   assert.deepEqual(uploader.getStats().pages, [IMAGE_PAGE_BASE, IMAGE_PAGE_BASE + 1, IMAGE_PAGE_BASE + 2]);
 });
+
+test('updateImageTexture force re-uploads an in-place mutated pixel buffer passed as override (same entry object)', () => {
+  const manager = makeFakeManager();
+  const entry = pixelsEntry('p.png', 2, 2, 10);
+  const doc = makeFakeDoc({ 'p.png': entry });
+  const uploader = createImageResourceUploader({ textureManager: manager, doc });
+
+  const first = uploader.upload('p.png');
+  const texId = uploader.getEntry('p.png').texId;
+
+  entry.data.fill(200);
+  const second = uploader.updateImageTexture(first.page, entry);
+
+  assert.equal(second.page, first.page);
+  assert.equal(manager.created.length, 1, 'no new texture allocated for matching pixel dims');
+  assert.equal(manager.released.length, 0, 'texture not released');
+  assert.equal(manager.updates.length, 1, 'in-place mutation reached updateSubTexture');
+  assert.equal(manager.updates[0].texId, texId);
+  assert.equal(manager.updates[0].opts.data[0], 200);
+});
+
+test('updateImageTexture applies in-place pixel mutation to the real GL texture without a version bump', () => {
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl });
+  const entry = pixelsEntry('p.png', 2, 2, 10);
+  const doc = makeFakeDoc({ 'p.png': entry });
+  const uploader = createImageResourceUploader({ textureManager: tm, doc });
+
+  const first = uploader.upload('p.png');
+  const handleBefore = uploader.getTextureHandle(first.page);
+  assert.equal(handleBefore.backing[0], 10);
+
+  entry.data.fill(200);
+  const second = uploader.updateImageTexture(first.page);
+
+  assert.equal(second.page, first.page);
+  assert.equal(tm.getStats().textures, 1, 'same single texture, no churn');
+  assert.equal(uploader.getTextureHandle(first.page), handleBefore, 'same GL texture updated in place');
+  assert.equal(handleBefore.deleted, false);
+  assert.equal(handleBefore.backing[0], 200, 'mutated bytes reached the GL texture');
+});
+
+test('updateImageTexture(page) with no override on an explicit upload and no doc keeps/re-uploads the texture', () => {
+  const manager = makeFakeManager();
+  const uploader = createImageResourceUploader({ textureManager: manager });
+  const image = { native: 'explicit' };
+  const entry = { image, width: 2, height: 2, src: 'explicit.png' };
+
+  const first = uploader.upload('explicit.png', entry);
+  assert.equal(uploader.has('explicit.png'), true);
+
+  const second = uploader.updateImageTexture(first.page);
+
+  assert.equal(second.page, first.page);
+  assert.equal(second.image, image, 'the explicit image is re-uploaded, not dropped');
+  assert.equal(uploader.has('explicit.png'), true, 'entry stays published');
+  assert.equal(uploader.resourceMap.get('explicit.png'), second);
+  assert.equal(manager.released.length, 1, 'old texture released by the forced re-upload');
+  assert.equal(manager.created.length, 2);
+  assert.equal(manager.created[1].opts.source, image);
+  assert.equal(uploader.getEntry('explicit.png').texId, manager.created[1].texId);
+  assert.equal(uploader.getError('explicit.png'), undefined);
+});
+
+test('updateImageTexture(page) with no override on an explicit upload with a doc lacking the src keeps the texture', () => {
+  const manager = makeFakeManager();
+  const doc = makeFakeDoc({});
+  const uploader = createImageResourceUploader({ textureManager: manager, doc });
+  const image = { native: 'explicit2' };
+
+  const first = uploader.upload('explicit.png', { image, width: 2, height: 2, src: 'explicit.png' });
+  const second = uploader.updateImageTexture(first.page);
+
+  assert.equal(second.page, first.page);
+  assert.equal(second.image, image);
+  assert.equal(uploader.has('explicit.png'), true, 'no doc cache entry must not unpublish an explicit texture');
+  assert.equal(manager.created.length, 2);
+  assert.equal(manager.created[1].opts.source, image);
+});
+
+test('updateImageTexture(page) with no override on an explicit pixel upload re-uploads mutated bytes in place', () => {
+  const manager = makeFakeManager();
+  const uploader = createImageResourceUploader({ textureManager: manager });
+  const entry = pixelsEntry('face.png', 2, 2, 10);
+
+  const first = uploader.upload('face.png', entry);
+  entry.data.fill(77);
+  const second = uploader.updateImageTexture(first.page);
+
+  assert.equal(second.page, first.page);
+  assert.equal(manager.created.length, 1, 'matching pixel dims keep the texture');
+  assert.equal(manager.released.length, 0);
+  assert.equal(manager.updates.length, 1);
+  assert.equal(manager.updates[0].opts.data[0], 77);
+  assert.equal(uploader.has('face.png'), true);
+});
+
+test('an explicit entry whose src is also in the doc cache is not clobbered by a no-override update', () => {
+  const manager = makeFakeManager();
+  const docImage = { native: 'from-doc' };
+  const doc = makeFakeDoc({ 'a.png': { image: docImage, width: 4, height: 4, src: 'a.png' } });
+  const uploader = createImageResourceUploader({ textureManager: manager, doc });
+  const explicitImage = { native: 'explicit' };
+
+  const first = uploader.upload('a.png', { image: explicitImage, width: 2, height: 2, src: 'a.png' });
+  assert.equal(first.image, explicitImage);
+  assert.equal(first.width, 2);
+
+  const second = uploader.updateImageTexture(first.page);
+
+  assert.equal(second.page, first.page);
+  assert.equal(second.image, explicitImage, 'doc cache entry must not replace the explicit image');
+  assert.equal(second.width, 2, 'explicit dimensions retained');
+  assert.equal(manager.created[1].opts.source, explicitImage);
+  assert.equal(uploader.has('a.png'), true);
+});
+
+test('releasePage after dispose: malformed tokens throw DISPOSED, valid tokens return false', () => {
+  const manager = makeFakeManager();
+  const doc = makeFakeDoc({ 'a.png': decodedEntry('a.png', 1, 1) });
+  const uploader = createImageResourceUploader({ textureManager: manager, doc });
+
+  const resource = uploader.upload('a.png');
+  uploader.dispose();
+
+  assert.equal(uploader.releasePage(resource.page), false, 'valid token after dispose is an idempotent false');
+  assert.throws(
+    () => uploader.releasePage(null),
+    (err) => err.code === 'ERR_AIR_TEXTURE_IMAGE_DISPOSED',
+  );
+  assert.throws(
+    () => uploader.releasePage(1.5),
+    (err) => err.code === 'ERR_AIR_TEXTURE_IMAGE_DISPOSED',
+  );
+  assert.throws(
+    () => uploader.releaseImageTexture(IMAGE_PAGE_BASE - 1),
+    (err) => err.code === 'ERR_AIR_TEXTURE_IMAGE_DISPOSED',
+  );
+  assert.throws(
+    () => uploader.updateImageTexture(null),
+    (err) => err.code === 'ERR_AIR_TEXTURE_IMAGE_DISPOSED',
+  );
+});

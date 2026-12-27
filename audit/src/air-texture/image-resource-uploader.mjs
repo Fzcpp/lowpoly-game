@@ -40,10 +40,20 @@
 // frees the owning entry's texture and returns the page to the pool. A
 // non-integer or below-startPage page fails closed with
 // ERR_AIR_TEXTURE_IMAGE_UNKNOWN_PAGE; a valid but currently unowned page is
-// an idempotent no-op returning false. updateImageTexture(page[, decoded])
-// re-uploads the decoded image for the src owning the page in place (same
-// page; same texture when the manager supports updateSubTexture and the
-// dimensions match) and fails closed with the same code for unknown pages.
+// an idempotent no-op returning false. After dispose(), releasePage keeps
+// the same shape-based contract: a malformed token fails closed with
+// ERR_AIR_TEXTURE_IMAGE_DISPOSED while a valid-shaped token returns false.
+// updateImageTexture(page[, decoded]) re-uploads the decoded image for the
+// src owning the page in place (same page; same texture when the manager
+// supports updateSubTexture and the dimensions match) and fails closed
+// with the same code for unknown pages. An explicit updateImageTexture
+// call always re-uploads: it bypasses the fingerprint short-circuit, so
+// pixel bytes redrawn in place on the same entry object (identical refs,
+// same dimensions, no version bump) still reach the texture. With no
+// decoded override, an explicit entry re-uploads its retained last decoded
+// input and is never replaced by the doc cache nor unpublished; a
+// doc-sourced entry resolves through the doc cache and fails closed with
+// ERR_AIR_TEXTURE_IMAGE_MISSING when the doc no longer resolves it.
 //
 // Entry lifecycle is explicit: the uploader never evicts on its own. Callers
 // release with release(src) / releaseAll() / dispose(), or prune entries
@@ -330,7 +340,7 @@ export function createImageResourceUploader(options = {}) {
     );
   }
 
-  function uploadEntry(src, rawEntry, manager, sourceOrigin) {
+  function uploadEntry(src, rawEntry, manager, sourceOrigin, opts) {
     const normalized = normalizeDecoded(src, rawEntry);
     if (!normalized) {
       failClosed(entries.get(src));
@@ -339,7 +349,11 @@ export function createImageResourceUploader(options = {}) {
     const fingerprint = fingerprintOf(rawEntry, normalized);
     const existing = entries.get(src);
 
-    if (existing && fingerprintEqual(existing.fingerprint, fingerprint)) {
+    // Force re-upload (explicit updateImageTexture) bypasses the fingerprint
+    // short-circuit: pixel bytes redrawn in place on the same entry object
+    // share the fingerprint with the last upload, and only an explicit
+    // refresh request can tell them apart from an unchanged upload.
+    if (existing && !(opts && opts.force) && fingerprintEqual(existing.fingerprint, fingerprint)) {
       existing.pinnedExplicit = sourceOrigin === 'explicit';
       existing.fromDoc = sourceOrigin === 'doc';
       errors.delete(src);
@@ -366,6 +380,7 @@ export function createImageResourceUploader(options = {}) {
       }
       existing.fingerprint = fingerprint;
       existing.image = normalized.image;
+      existing.lastDecoded = rawEntry;
       existing.pinnedExplicit = sourceOrigin === 'explicit';
       existing.fromDoc = sourceOrigin === 'doc';
       errors.delete(src);
@@ -423,6 +438,7 @@ export function createImageResourceUploader(options = {}) {
       height: normalized.height,
       image: normalized.image,
       fingerprint,
+      lastDecoded: rawEntry,
       generation,
       fromDoc: sourceOrigin === 'doc',
       pinnedExplicit: sourceOrigin === 'explicit',
@@ -670,6 +686,11 @@ export function createImageResourceUploader(options = {}) {
     },
 
     releasePage(page) {
+      if (disposed && (!Number.isInteger(page) || page < startPage)) {
+        // Post-dispose shape errors report the disposed state like the other
+        // mutating APIs; a valid-shaped token below is an idempotent false.
+        assertAlive('releasePage');
+      }
       const entry = requireOwnedPage(page, 'releasePage');
       if (!entry) return false;
       dropEntry(entry);
@@ -687,7 +708,17 @@ export function createImageResourceUploader(options = {}) {
       const src = entry.src;
       let decoded = decodedOverride !== undefined && decodedOverride !== null ? decodedOverride : null;
       if (!decoded) {
-        decoded = decodeFromDoc(src);
+        if (entry.fromDoc) {
+          // Doc-sourced entries refresh from the doc cache; a doc that no
+          // longer resolves the src fails closed below, mirroring upload().
+          decoded = decodeFromDoc(src);
+        } else {
+          // Explicit entries retain their last decoded input, so a
+          // no-override refresh re-uploads the owner's own image: the doc
+          // cache never clobbers it and a missing doc entry never unpublishes
+          // a still-valid texture.
+          decoded = entry.lastDecoded !== undefined && entry.lastDecoded !== null ? entry.lastDecoded : null;
+        }
       }
       if (!decoded) {
         // Mirror upload(): a missing decoded image fails closed so no stale
@@ -696,7 +727,10 @@ export function createImageResourceUploader(options = {}) {
         throw recordError(src, missingDecodedError(src));
       }
       const manager = ensureTextureManager();
-      return uploadEntry(src, decoded, manager, entry.fromDoc ? 'doc' : 'explicit');
+      // Force: an explicit update must re-upload even when the fingerprint is
+      // unchanged, so bytes redrawn in place on the same entry object (same
+      // refs and dimensions, no version bump) reach the texture.
+      return uploadEntry(src, decoded, manager, entry.fromDoc ? 'doc' : 'explicit', { force: true });
     },
 
     releaseAll() {
