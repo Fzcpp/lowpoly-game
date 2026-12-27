@@ -176,10 +176,13 @@ function airCollectPageRules(pageArg) {
       var rule = ruleList[i];
       if (!rule || typeof rule !== 'object') continue;
       var type = typeof rule.type === 'number' ? rule.type : -1;
-      // CSSKeyframesRule (8) and CSSPageRule (6) are not element style rules:
-      // keyframe selectors (from/to/50%) and page selectors (:first) must not
-      // leak into the rule table as parse errors or bogus selectors.
-      if (type === 8 || type === 6) continue;
+      // CSSKeyframesRule (7, CSSRule.KEYFRAMES_RULE) and CSSPageRule (6) are
+      // not element style rules. Real CSSOM keyframe children are
+      // CSSKeyframeRule (8) exposing keyText only (no selectorText); skipping
+      // the whole subtree also removes named @page rules (type 6,
+      // selectorText e.g. "chapter1"/":first") that would otherwise emit
+      // bogus element rules.
+      if (type === 7 || type === 8 || type === 6) continue;
       var selectorText = typeof rule.selectorText === 'string' ? rule.selectorText : '';
       var hasStyle = !!(rule.style && typeof rule.style.length === 'number');
       var childRules = rule.cssRules && typeof rule.cssRules.length === 'number' ? rule.cssRules : null;
@@ -388,8 +391,10 @@ export async function extractRulesFromPage(evaluateFn, options = {}) {
   }
   const rules = [];
   const parseErrorDetails = [];
+  const unsupportedMediaDetails = [];
   let selectorCount = 0;
   let parseErrors = 0;
+  let droppedUnsupportedMedia = 0;
   let order = 0;
   for (const rawRule of collected.rules) {
     if (!rawRule || typeof rawRule !== 'object') continue;
@@ -411,6 +416,21 @@ export async function extractRulesFromPage(evaluateFn, options = {}) {
       throw err;
     }
     const media = normalizeMediaQuery(rawRule.mediaText == null ? '' : String(rawRule.mediaText));
+    // Fail closed on partially understood media: the runtime consumer
+    // (src/air-style/resolver.mjs matchesMedia) ignores media.unsupported on
+    // object media, so emitting such a rule would apply it unconditionally
+    // (fail-open). Drop the rule instead of emitting bounds that ride along
+    // with unsupported features; the drop is recorded in stats/details.
+    if (media && Array.isArray(media.unsupported) && media.unsupported.length > 0) {
+      droppedUnsupportedMedia++;
+      unsupportedMediaDetails.push({
+        selectorText: String(rawRule.selectorText == null ? '' : rawRule.selectorText),
+        mediaText: String(rawRule.mediaText == null ? '' : rawRule.mediaText),
+        media,
+        orderInPage: Number.isInteger(rawRule.orderInPage) ? rawRule.orderInPage : null,
+      });
+      continue;
+    }
     const declarations = [];
     const rawDeclarations = Array.isArray(rawRule.declarations) ? rawRule.declarations : [];
     for (const decl of rawDeclarations) {
@@ -445,8 +465,10 @@ export async function extractRulesFromPage(evaluateFn, options = {}) {
       mediaRuleCount: Number.isFinite(collected.mediaRuleCount) ? collected.mediaRuleCount : 0,
       skippedSheets: Number.isFinite(collected.skippedSheets) ? collected.skippedSheets : 0,
       parseErrors,
+      droppedUnsupportedMedia,
     },
     parseErrorDetails,
+    unsupportedMediaDetails,
     skippedSheetDetails: Array.isArray(collected.skippedSheetDetails) ? collected.skippedSheetDetails : [],
   };
 }

@@ -637,6 +637,7 @@ test('extractRulesFromPage flattens style/media/supports/layer/nested rules in o
     mediaRuleCount: 1,
     skippedSheets: 1,
     parseErrors: 2,
+    droppedUnsupportedMedia: 0,
   });
   assert.equal(data.parseErrorDetails.length, 2);
   assert.equal(data.skippedSheetDetails.length, 1);
@@ -713,7 +714,7 @@ test('extractRulesFromPage handles empty sheets and nested media queries', async
   const empty = await extractRulesFromPage(fakeEvaluate({ styleSheets: [] }));
   assert.deepEqual(empty.rules, []);
   assert.deepEqual(empty.stats, {
-    ruleCount: 0, selectorCount: 0, mediaRuleCount: 0, skippedSheets: 0, parseErrors: 0,
+    ruleCount: 0, selectorCount: 0, mediaRuleCount: 0, skippedSheets: 0, parseErrors: 0, droppedUnsupportedMedia: 0,
   });
   assert.deepEqual(empty.parseErrorDetails, []);
   const doc = {

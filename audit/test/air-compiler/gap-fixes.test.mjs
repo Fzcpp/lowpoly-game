@@ -7,6 +7,7 @@ import {
   normalizeDeclaration,
 } from '../../tools/air-compiler/selector-compile.mjs';
 import { extractRulesFromPage } from '../../tools/air-compiler/css-extract.mjs';
+import { matchesMedia } from '../../src/air-style/resolver.mjs';
 
 function makeStyle(entries) {
   const props = entries.map(([prop]) => prop);
@@ -36,6 +37,10 @@ function makeStyleRule(selectorText, entries, extra) {
   }, extra || {});
 }
 
+function makeMediaRule(mediaText, cssRules) {
+  return { type: 4, media: { mediaText }, cssRules };
+}
+
 function fakeEvaluate(doc) {
   return async (fn, arg) => fn(Object.assign({}, arg || {}, { documentOverride: doc }));
 }
@@ -57,6 +62,24 @@ test('m590 normalizeMediaQuery parses height constraints and folds exact width/h
   assert.deepEqual(
     normalizeMediaQuery('(min-height: 300px) and (height: 800px)'),
     { minHeight: 800, maxHeight: 800 },
+  );
+  // Repeated exact width/height intersect as an interval instead of the last
+  // value silently overwriting the first (unsatisfiable pairs keep min > max).
+  assert.deepEqual(
+    normalizeMediaQuery('(width: 800px) and (width: 800px)'),
+    { minWidth: 800, maxWidth: 800 },
+  );
+  assert.deepEqual(
+    normalizeMediaQuery('(width: 800px) and (width: 600px)'),
+    { minWidth: 800, maxWidth: 600 },
+  );
+  assert.deepEqual(
+    normalizeMediaQuery('(height: 800px) and (height: 600px)'),
+    { minHeight: 800, maxHeight: 600 },
+  );
+  assert.deepEqual(
+    normalizeMediaQuery('(width: 800px) and (width: 600px) and (min-width: 500px) and (max-width: 1000px)'),
+    { minWidth: 800, maxWidth: 600 },
   );
   // Repeated height constraints intersect like width constraints do.
   assert.deepEqual(
@@ -185,21 +208,26 @@ test('m590 normalizeDeclaration edge matrix: null, undefined, empty, non-string 
 });
 
 test('m590 extractRulesFromPage skips keyframes and page subtrees without parse errors', async () => {
+  // Real CSSOM shapes: CSSKeyframesRule type 7 (CSSRule.KEYFRAMES_RULE) whose
+  // children are CSSKeyframeRule type 8 exposing keyText only (no
+  // selectorText); CSSPageRule type 6 carrying a selectorText such as
+  // ":first" or a page name that must not leak as an element selector.
   const doc = {
     styleSheets: [
       {
         href: 'kitchen.css',
         cssRules: [
           {
-            type: 8,
+            type: 7,
             name: 'spin',
             cssRules: [
-              { type: 9, keyText: 'from', style: makeStyle([['opacity', '0']]) },
-              { type: 9, keyText: '50%', selectorText: '50%', style: makeStyle([['opacity', '0.5']]) },
-              { type: 9, keyText: 'to', style: makeStyle([['opacity', '1']]) },
+              { type: 8, keyText: 'from', style: makeStyle([['opacity', '0']]) },
+              { type: 8, keyText: '50%', style: makeStyle([['opacity', '0.5']]) },
+              { type: 8, keyText: 'to', style: makeStyle([['opacity', '1']]) },
             ],
           },
           { type: 6, selectorText: ':first', style: makeStyle([['margin', '1cm']]), cssText: '@page :first {}' },
+          { type: 6, selectorText: 'chapter1', style: makeStyle([['margin', '2cm']]), cssText: '@page chapter1 {}' },
           makeStyleRule('.before', [['color', 'hsl(120, 100%, 25%)']]),
           makeStyleRule('.after', [['color', 'red']]),
         ],
@@ -210,7 +238,7 @@ test('m590 extractRulesFromPage skips keyframes and page subtrees without parse 
   assert.deepEqual(data.rules.map((rule) => rule.selectorKey), ['.before', '.after']);
   assert.deepEqual(data.rules.map((rule) => rule.order), [0, 1]);
   assert.deepEqual(data.stats, {
-    ruleCount: 2, selectorCount: 2, mediaRuleCount: 0, skippedSheets: 0, parseErrors: 0,
+    ruleCount: 2, selectorCount: 2, mediaRuleCount: 0, skippedSheets: 0, parseErrors: 0, droppedUnsupportedMedia: 0,
   });
   assert.deepEqual(data.parseErrorDetails, []);
   assert.deepEqual(data.rules[0].declarations[0].normalized, { r: 0, g: 128, b: 0, a: 1 });
@@ -235,6 +263,59 @@ test('m590 extractRulesFromPage preserves duplicate selectors and order', async 
   assert.deepEqual(data.rules.map((rule) => rule.order), [0, 1, 2]);
   assert.deepEqual(data.rules[1].declarations[0].normalized, { r: 0, g: 0, b: 255, a: 1 });
   assert.equal(data.stats.ruleCount, 3);
+});
+
+test('m590 extractRulesFromPage fails closed on unsupported-bearing media (paired with resolver matchesMedia)', async () => {
+  const doc = {
+    styleSheets: [
+      {
+        href: 'media.css',
+        cssRules: [
+          makeMediaRule('(min-height: 400px) and (orientation: landscape)', [
+            makeStyleRule('.mixed', [['color', 'red']]),
+          ]),
+          makeMediaRule('(orientation: landscape)', [
+            makeStyleRule('.unsupported-only', [['color', 'red']]),
+          ]),
+          makeMediaRule('(min-height: 50em)', [
+            makeStyleRule('.non-px', [['color', 'red']]),
+          ]),
+          makeMediaRule('(min-height: 400px)', [
+            makeStyleRule('.height-only', [['color', 'red']]),
+          ]),
+          makeMediaRule('screen and (min-width: 600px)', [
+            makeStyleRule('.width-only', [['color', 'red']]),
+          ]),
+        ],
+      },
+    ],
+  };
+  const data = await extractRulesFromPage(fakeEvaluate(doc));
+  // Unsupported-bearing rules are dropped fail-closed, never emitted: the
+  // runtime matchesMedia ignores media.unsupported on objects, so keeping
+  // them would make them apply unconditionally.
+  assert.deepEqual(data.rules.map((rule) => rule.selectorKey), ['.height-only', '.width-only']);
+  assert.deepEqual(data.rules.map((rule) => rule.order), [0, 1]);
+  assert.deepEqual(data.rules[0].media, { minHeight: 400 });
+  assert.deepEqual(data.rules[1].media, { minWidth: 600 });
+  assert.equal(data.stats.ruleCount, 2);
+  assert.equal(data.stats.droppedUnsupportedMedia, 3);
+  assert.equal(data.unsupportedMediaDetails.length, 3);
+  assert.equal(data.unsupportedMediaDetails[0].selectorText, '.mixed');
+  assert.deepEqual(data.unsupportedMediaDetails[0].media, { minHeight: 400, unsupported: ['(orientation: landscape)'] });
+  // Every emitted rule carries no unsupported payload.
+  for (const rule of data.rules) {
+    assert.equal(rule.media === null || rule.media.unsupported === undefined, true, rule.selectorKey);
+  }
+  // Runtime pairing: the surviving media objects gate correctly through the
+  // real consumer, and the dropped mixed media would have failed OPEN
+  // (matches in portrait at height 500) if it had been emitted.
+  assert.equal(matchesMedia(data.rules[0].media, { width: 800, height: 100 }), false);
+  assert.equal(matchesMedia(data.rules[0].media, { width: 800, height: 500 }), true);
+  assert.equal(matchesMedia(data.rules[1].media, { width: 500, height: 800 }), false);
+  assert.equal(matchesMedia(data.rules[1].media, { width: 800, height: 800 }), true);
+  assert.equal(matchesMedia({ minHeight: 400, unsupported: ['(orientation: landscape)'] }, { width: 800, height: 500 }), true);
+  assert.equal(matchesMedia({ unsupported: ['(min-height: 400px)'] }, { width: 800, height: 100 }), true);
 });
 
 test('m590 bulk guard: 1500 selector and media compiles stay linear and fast', () => {

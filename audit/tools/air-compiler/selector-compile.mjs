@@ -607,6 +607,10 @@ function normalizeSingleMediaQuery(trimmed) {
   let maxHeight;
   let exactWidth;
   let exactHeight;
+  let exactWidthMin;
+  let exactWidthMax;
+  let exactHeightMin;
+  let exactHeightMax;
   let sawConstraint = false;
   if (tokens.length === 0) return { unsupported: [trimmed] };
   for (let i = 0; i < tokens.length; i++) {
@@ -641,8 +645,15 @@ function normalizeSingleMediaQuery(trimmed) {
         else if (feature === 'max-width') maxWidth = maxWidth === undefined ? px : Math.min(maxWidth, px);
         else if (feature === 'min-height') minHeight = minHeight === undefined ? px : Math.max(minHeight, px);
         else if (feature === 'max-height') maxHeight = maxHeight === undefined ? px : Math.min(maxHeight, px);
-        else if (feature === 'width') exactWidth = px;
-        else exactHeight = px;
+        else if (feature === 'width') {
+          exactWidth = exactWidth === undefined ? px : Math.max(exactWidth, px);
+          exactWidthMin = exactWidthMin === undefined ? px : Math.max(exactWidthMin, px);
+          exactWidthMax = exactWidthMax === undefined ? px : Math.min(exactWidthMax, px);
+        } else {
+          exactHeight = exactHeight === undefined ? px : Math.max(exactHeight, px);
+          exactHeightMin = exactHeightMin === undefined ? px : Math.max(exactHeightMin, px);
+          exactHeightMax = exactHeightMax === undefined ? px : Math.min(exactHeightMax, px);
+        }
         sawConstraint = true;
       } else {
         unsupported.push(token);
@@ -659,12 +670,12 @@ function normalizeSingleMediaQuery(trimmed) {
   // Exact width/height are folded into the min/max bounds of the same axis
   // (tightest wins), so consumers that only read min*/max* see the constraint.
   if (exactWidth !== undefined) {
-    result.minWidth = minWidth === undefined ? exactWidth : Math.max(minWidth, exactWidth);
-    result.maxWidth = maxWidth === undefined ? exactWidth : Math.min(maxWidth, exactWidth);
+    result.minWidth = Math.max(minWidth === undefined ? -Infinity : minWidth, exactWidthMin);
+    result.maxWidth = Math.min(maxWidth === undefined ? Infinity : maxWidth, exactWidthMax);
   }
   if (exactHeight !== undefined) {
-    result.minHeight = minHeight === undefined ? exactHeight : Math.max(minHeight, exactHeight);
-    result.maxHeight = maxHeight === undefined ? exactHeight : Math.min(maxHeight, exactHeight);
+    result.minHeight = Math.max(minHeight === undefined ? -Infinity : minHeight, exactHeightMin);
+    result.maxHeight = Math.min(maxHeight === undefined ? Infinity : maxHeight, exactHeightMax);
   }
   if (unsupported.length > 0) result.unsupported = unsupported;
   if (!sawConstraint && unsupported.length === 0) return null;
