@@ -93,7 +93,20 @@
  *   U+00B7 `·`）或禁止句尾字符（`FALLBACK_PROHIBIT_END`）开头的拉丁词禁则左依附
  *   （`attachWordBoundaries`，前随空格一起并入前一词）；以禁止句首字符结尾的词不吸附
  *   下一词（`hello. world` 仍可在空格处合法断行）。`measureTextMinContent`
- *   与回退折行共用同一分词结果。
+ *   与回退折行共用同一分词结果。M1051（CJK kinsoku）：禁止行首/禁止行尾集合补
+ *   齐 CSS Text 3 / UAX #14 中文禁则——`，` `、` `）` `］` `｝` `】` `》`
+ *   `」` `』` `〕` `…` 及 ASCII `,.;:!?)]}:` 禁止行首（小假名/`ー`/迭代符号
+ *   同为禁止行首）；`（` `［` `｛` `【` `《` `「` `『` `〔` ASCII `([{` 及
+ *   `“` `‘` 禁止行尾（开括号不能单独留行尾，开引号紧跟下一字）。为此
+ *   `fallbackTokenizeLine` 在既存的禁止行首左依附与开括号 `attachNext` 之外，
+ *   再把单字单元与紧随的禁止行首单字、或前随的禁止行尾单字合并成不可断
+ *   片（`。` 不单独成行首、开括号不单独成行尾），且空格分隔的开括号词
+ *   （`bar ( foo`）同样左依附至前词；分词结果供 `measureTextMinContent`
+ *   共用。折行时（`wrapFallbackText`）保留空格/`pre-wrap` 路径与硬切分路径
+ *   同样不让禁止行首字单独开行、不让禁止行尾字单独结尾：行尾多出的
+ *   禁止行首字连同行内最后一个字一并移至下一行（行内只剩禁止行首字本身
+ *   时保留原样以免死循环）；行首硬切分若恰在禁止行尾字后切断，连同亲和
+ *   的下一个字一起切分（仅当下一字确能容纳）。
  * - `text-overflow: ellipsis` is declared by the host via
  *   `options.getTextOverflow(node)` / `options.textOverflow` / style snapshot
  *   `textOverflow` / node or style-record fields (`textOverflow` /
@@ -1775,8 +1788,31 @@ function measureRunRaw(env, text, style, record, maxWidth) {
   return { width, height, lines: [{ x: 0, y: 0, w: width, h: height }] };
 }
 
-const FALLBACK_PROHIBIT_START = new Set(Array.from('，。、；：！？）】』」》”’…％,.;:!?)]}%·'));
-const FALLBACK_PROHIBIT_END = new Set(Array.from('（【「『《‘“([{<'));
+const FALLBACK_PROHIBIT_START = new Set(Array.from('，。、；：！？）］｝】』」》〕”’…％,.;:!?)]}%·・ー'));
+const FALLBACK_PROHIBIT_END = new Set(Array.from('（［｛【「『《〔‘“([{'));
+const FALLBACK_PROHIBIT_START_EXTRA = new Set([
+  'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'っ', 'ゃ', 'ゅ', 'ょ', 'ゎ',
+  'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ッ', 'ャ', 'ュ', 'ョ', 'ヮ',
+  'ー', '々', '〻', 'ゝ', 'ゞ', 'ヽ', 'ヾ', '〱', '〲', '〳', '〴', '〵',
+  '·', '・',
+]);
+function isProhibitLineStart(ch) {
+  return FALLBACK_PROHIBIT_START.has(ch) || FALLBACK_PROHIBIT_START_EXTRA.has(ch);
+}
+function isProhibitLineEnd(ch) {
+  return FALLBACK_PROHIBIT_END.has(ch);
+}
+function firstCodePointOf(text) {
+  return text ? String.fromCodePoint(text.codePointAt(0)) : '';
+}
+function lastCodePointOf(text) {
+  if (!text) return '';
+  for (let i = text.length - 1; i >= 0; i--) {
+    const cp = text.codePointAt(i);
+    if (cp !== undefined) return String.fromCodePoint(cp);
+  }
+  return '';
+}
 
 function isCjkFallbackChar(cp) {
   return (cp >= 0x2e80 && cp <= 0x303e)
@@ -1808,7 +1844,7 @@ function attachWordBoundaries(units) {
     const u = units[i];
     if (!u.space && u.text && merged.length) {
       const first = String.fromCodePoint(u.text.codePointAt(0));
-      if (FALLBACK_PROHIBIT_START.has(first) || FALLBACK_PROHIBIT_END.has(first)) {
+      if (isProhibitLineStart(first) || isProhibitLineEnd(first)) {
         const prev = merged[merged.length - 1];
         if (prev.space && merged.length > 1) {
           const beforeSpace = merged[merged.length - 2];
@@ -1834,13 +1870,13 @@ function fallbackTokenizeLine(line) {
   let word = '';
   const pushUnit = (text) => {
     if (!text) return;
-    if (units.length && !units[units.length - 1].space && FALLBACK_PROHIBIT_START.has(String.fromCodePoint(text.codePointAt(0)))) {
+    if (units.length && !units[units.length - 1].space && isProhibitLineStart(firstCodePointOf(text))) {
       const prev = units[units.length - 1];
       prev.text += text;
       return;
     }
     units.push({ text, space: false, attachNext: false });
-    if (FALLBACK_PROHIBIT_END.has(String.fromCodePoint(text.codePointAt(text.length - 1)))) {
+    if (isProhibitLineEnd(lastCodePointOf(text))) {
       units[units.length - 1].attachNext = true;
     }
   };
@@ -1873,13 +1909,46 @@ function fallbackTokenizeLine(line) {
       const prev = merged[merged.length - 1];
       if (prev.attachNext && !u.space) {
         prev.text += u.text;
-        prev.attachNext = FALLBACK_PROHIBIT_END.has(String.fromCodePoint(prev.text.codePointAt(prev.text.length - 1)));
+        prev.attachNext = isProhibitLineEnd(lastCodePointOf(prev.text));
         continue;
       }
     }
     merged.push(u);
   }
-  return attachWordBoundaries(merged);
+  // M1051: single-codepoint CJK units keep kinsoku adjacency even when the
+  // tokenizer produced separate units (e.g. a closing punctuation after an
+  // opening-bracket unit, or an opening bracket before a word unit). Merge
+  // a prohibit-line-start single char LEFT and a prohibit-line-end single
+  // char RIGHT until the chain is unbreakable; ASCII words keep their own
+  // break rules (multi-char words are never split by this sweep).
+  const swept = [];
+  for (let i = 0; i < merged.length; i++) {
+    const u = merged[i];
+    swept.push(u);
+    if (!u.space && Array.from(u.text).length === 1 && isProhibitLineEnd(u.text)) {
+      u.attachNext = true;
+    }
+  }
+  const finalUnits = [];
+  for (let i = 0; i < swept.length; i++) {
+    const u = swept[i];
+    if (finalUnits.length && !u.space) {
+      const prev = finalUnits[finalUnits.length - 1];
+      if (!prev.space && prev.attachNext) {
+        prev.text += u.text;
+        prev.attachNext = isProhibitLineEnd(lastCodePointOf(prev.text));
+        continue;
+      }
+      if (!prev.space && Array.from(u.text).length === 1
+        && isProhibitLineStart(u.text) && Array.from(prev.text).length >= 1) {
+        prev.text += u.text;
+        prev.attachNext = isProhibitLineEnd(lastCodePointOf(prev.text));
+        continue;
+      }
+    }
+    finalUnits.push(u);
+  }
+  return attachWordBoundaries(finalUnits);
 }
 
 function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
@@ -1938,15 +2007,56 @@ function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
     collapseSpaces = !preserveSpaces;
   }
   const lineTexts = [];
+  // M1051 kinsoku carry: a prohibit-line-start glyph must not begin a line.
+  // When the next char would overflow and is prohibit-start, move the last
+  // char of the current chunk together with it to the next line (only when
+  // the chunk holds something besides the glyph itself, so degenerate
+  // widths cannot loop). A prohibit-line-end glyph must not end a line:
+  // when the following char would break after it, pull that char up too
+  // when it fits together with the bracket. ASCII words are unaffected:
+  // the carry only fires at the exact boundary char classes above.
+  const carryToNextLine = (chunk, chunkW, nextCh) => {
+    const cps = Array.from(chunk);
+    if (cps.length < 2) return null;
+    const last = cps[cps.length - 1];
+    if (!isProhibitLineStart(nextCh)) return null;
+    const moved = last + nextCh;
+    const movedW = measurePiece(moved).w;
+    const rest = cps.slice(0, -1).join('');
+    const restW = chunkW - measurePiece(last).w;
+    return { rest, restW, moved, movedW };
+  };
+  const pullDownProhibitEnd = (chunk, movedText) => {
+    const cps = Array.from(chunk);
+    if (cps.length < 2) return null;
+    const last = cps[cps.length - 1];
+    if (!isProhibitLineEnd(last)) return null;
+    const rest = cps.slice(0, -1).join('');
+    return { rest, restW: measurePiece(rest).w, moved: last + movedText, movedW: measurePiece(last + movedText).w };
+  };
   const wrapPreserveSegment = (segment) => {
     let chunk = '';
     let chunkW = 0;
     for (const ch of segment) {
       const cm = measurePiece(ch);
       if (chunk !== '' && chunkW + cm.w > maxWidth + LAYOUT_EPS) {
-        lineTexts.push(chunk);
-        chunk = ch;
-        chunkW = cm.w;
+        const carry = carryToNextLine(chunk, chunkW, ch);
+        if (carry) {
+          lineTexts.push(carry.rest);
+          chunk = carry.moved;
+          chunkW = carry.movedW;
+        } else {
+          const pull = pullDownProhibitEnd(chunk, ch);
+          if (pull) {
+            lineTexts.push(pull.rest);
+            chunk = pull.moved;
+            chunkW = pull.movedW;
+          } else {
+            lineTexts.push(chunk);
+            chunk = ch;
+            chunkW = cm.w;
+          }
+        }
       } else {
         chunk += ch;
         chunkW += cm.w;
@@ -1960,9 +2070,23 @@ function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
     for (const ch of tokenText) {
       const cm = measurePiece(ch);
       if (chunk !== '' && chunkW + cm.w > maxWidth + LAYOUT_EPS) {
-        lineTexts.push(chunk);
-        chunk = ch;
-        chunkW = cm.w;
+        const carry = carryToNextLine(chunk, chunkW, ch);
+        if (carry) {
+          lineTexts.push(carry.rest);
+          chunk = carry.moved;
+          chunkW = carry.movedW;
+        } else {
+          const pull = pullDownProhibitEnd(chunk, ch);
+          if (pull) {
+            lineTexts.push(pull.rest);
+            chunk = pull.moved;
+            chunkW = pull.movedW;
+          } else {
+            lineTexts.push(chunk);
+            chunk = ch;
+            chunkW = cm.w;
+          }
+        }
       } else {
         chunk += ch;
         chunkW += cm.w;
