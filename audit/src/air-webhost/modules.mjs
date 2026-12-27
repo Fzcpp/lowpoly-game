@@ -116,14 +116,16 @@
  * (`with {}`) is accepted and records no attribute type.
  *
  * Top-level await is supported: a top-level `await` expression (or `for await`
- * loop) outside any function/method/class-field scope makes the emitted
- * wrapper an async function (`await` inside nested async/async-generator
- * functions, getters, methods, `await using` or as an ordinary identifier
- * does not). The host awaits the evaluator result, so dependents, later
- * entry scripts and lifecycle only proceed after it settles; a rejection
- * surfaces like any other evaluation throw. `await` in class field
- * initializers (including computed class keys) stays a syntax error at the
- * evaluator, matching native.
+ * loop, including one inside a computed class key) outside any function,
+ * method, static-block or class-field scope makes the emitted wrapper an
+ * async function (`await` inside nested async/async-generator functions,
+ * getters, methods, `await using` or as an ordinary identifier does not).
+ * Detection is a single forward pass over the token stream maintaining the
+ * enclosing-scope stack, so cost is linear in the number of tokens. The host
+ * awaits the evaluator result, so dependents, later entry scripts and
+ * lifecycle only proceed after it settles; a rejection surfaces like any
+ * other evaluation throw. `await` in class field initializers stays a
+ * syntax error at the evaluator, matching native.
  * Dynamic imports are serialized per run in call order and share the static
  * module cache (a failed target is cached and re-rejects for later callers);
  * they are not listed in the static `dependencies` metadata, matching ESM.
@@ -986,8 +988,15 @@ function tokenizeModuleSource(source) {
           if (memberFrame.memberState === 'start') computedKey = true;
           else if (memberFrame.memberState === 'nameSeen'
             && (isMemberModifier(prev) || isPunctToken(prev, '*'))) computedKey = true;
+          else if (memberFrame.memberState === 'afterMember') computedKey = true;
+          else if (memberFrame.memberState === 'value' && token.lineBreakBefore
+            && !(prev && prev.type === 'punct' && CONTINUATION_PRECEDER_PUNCT.has(prev.value))
+            && !(prev && prev.type === 'ident' && CONTINUATION_PRECEDER_KEYWORDS.has(prev.value))) {
+            computedKey = true;
+          }
         }
         if (computedKey && memberFrame) memberFrame.memberState = 'computedKey';
+        token.computedKeyClass = computedKey && !!memberFrame && memberFrame.scopeKind === 'class';
         delimStack.push({ type: 'bracket', computedKey });
       } else if (punct === ']') {
         const bracketFrame = closeDelim('bracket');
@@ -1166,21 +1175,49 @@ function scanModuleSyntax(tokens) {
 }
 
 function hasTopLevelAwait(tokens) {
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i];
-    if (tok.type !== 'ident' || tok.value !== 'await' || isAfterDot(tokens, i)) continue;
-    if (isIdentToken(tokens[i + 1], 'using')) continue;
-    const prev = tokens[i - 1];
-    if (prev && prev.type === 'ident' && prev.value === 'for') continue;
-    let brace = null;
-    for (let j = i - 1; j >= 0; j -= 1) {
-      const back = tokens[j];
-      if (back.templateId !== tok.templateId) continue;
-      if (back.type === 'punct' && back.value === '}') break;
-      if (back.type === 'punct' && back.value === '{') { brace = back; break; }
+  const ordered = tokens.slice().sort((a, b) => a.start - b.start);
+  const stack = [];
+  function topBlocked() {
+    return stack.length > 0 ? stack[stack.length - 1].blocked : false;
+  }
+  function popTo(kind) {
+    for (let j = stack.length - 1; j >= 0; j -= 1) {
+      if (stack[j].kind === kind) {
+        stack.length = j;
+        return;
+      }
     }
-    if (brace && (brace.scopeKind === 'function' || brace.scopeKind === 'class' || brace.scopeKind === 'static')) continue;
-    return true;
+  }
+  for (let i = 0; i < ordered.length; i += 1) {
+    const tok = ordered[i];
+    if (tok.type === 'ident' && tok.value === 'await' && !isAfterDot(ordered, i)) {
+      if (isIdentToken(ordered[i + 1], 'using')) continue;
+      if (!topBlocked()) return true;
+      continue;
+    }
+    if (tok.type !== 'punct') continue;
+    if (tok.value === '{') {
+      const outerBlocked = topBlocked();
+      const scopeKind = tok.scopeKind;
+      const blocked = scopeKind === 'function' || scopeKind === 'static' || scopeKind === 'class'
+        ? true
+        : outerBlocked;
+      stack.push({ kind: 'brace', blocked, outerBlocked });
+    } else if (tok.value === '}') {
+      popTo('brace');
+    } else if (tok.value === '[') {
+      const top = stack.length > 0 ? stack[stack.length - 1] : null;
+      const blocked = tok.computedKeyClass && top && top.kind === 'brace'
+        ? top.outerBlocked
+        : topBlocked();
+      stack.push({ kind: 'bracket', blocked });
+    } else if (tok.value === ']') {
+      popTo('bracket');
+    } else if (tok.value === '(') {
+      stack.push({ kind: 'paren', blocked: topBlocked() });
+    } else if (tok.value === ')') {
+      popTo('paren');
+    }
   }
   return false;
 }

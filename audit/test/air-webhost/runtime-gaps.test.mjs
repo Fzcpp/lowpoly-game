@@ -93,7 +93,7 @@ test('transform does not treat nested, synchronous-function or class-field await
     'export const o = { async m() { return await Promise.resolve(1); } };',
     'function f() { await 1; } export const x = 1;',
     'class C { x = await 1; } export const y = 1;',
-    'export class C { [await Promise.resolve("m")]() {} }',
+    'export async function f() { return class C { [await Promise.resolve("m")]() {} }; }',
   ];
   for (const src of cases) {
     const out = transformModuleSource(src, { url: BASE });
@@ -111,6 +111,80 @@ test('transform does not treat nested, synchronous-function or class-field await
       env.host.dispose();
     }
   })();
+});
+
+test('top-level await in a computed class key is classified top-level and runs natively-valid code', async () => {
+  const shapes = [
+    'export class C { [await Promise.resolve("m")]() { return 1; } }',
+    'const k = await Promise.resolve("m"); class C { [await Promise.resolve("x")]() {} }',
+    'class C { m() {} [await Promise.resolve("x")]() {} y = 1; } export const z = 2;',
+    'class C { m() {}\n[await Promise.resolve("x")]() {} } export const z = 2;',
+    "class C { static [await Promise.resolve('x')]() {} } export const z = 2;",
+    'class C { get [await Promise.resolve("x")]() { return 1; } } export const z = 2;',
+    'class C { #p() {} [await Promise.resolve("x")]() {} } export const z = 2;',
+    'const o = { class: 1 }; class C { [await Promise.resolve("x")]() {} } export const z = 2;',
+  ];
+  for (const src of shapes) {
+    const out = transformModuleSource(src, { url: BASE });
+    assert.equal(out.usesTopLevelAwait, true, src);
+  }
+
+  const env = await runHtml(scriptForModule([
+    'export class C {',
+    '  [await Promise.resolve("m")]() { return 42; }',
+    '  s() { return 7; }',
+    '}',
+    'const c = new C();',
+    'window.__v = c.m();',
+    'window.__s = c.s();',
+  ].join('\n')), { files: {} });
+  assert.equal(env.summary.failed, 0);
+  assert.equal(env.win.__v, 42);
+  assert.equal(env.win.__s, 7);
+  env.host.dispose();
+
+  const afterField = await runHtml(scriptForModule([
+    'class D {',
+    '  y = 1;',
+    '  [await Promise.resolve("n")]() { return 5; }',
+    '}',
+    'window.__w = new D().n();',
+  ].join('\n')), { files: {} });
+  assert.equal(afterField.summary.failed, 0);
+  assert.equal(afterField.win.__w, 5);
+  afterField.host.dispose();
+});
+
+test('top-level await detection stays blocked in nested contexts and linear on brace-free TLA-heavy sources', () => {
+  const blocked = [
+    'function f() { const g = async () => await Promise.resolve(1); return g; } export const x = 1;',
+    'class C { static { await Promise.resolve(1); } } export const x = 1;',
+    'function f() { const o2 = { [await Promise.resolve("k")]: 1 }; return o2; } export const x = 1;',
+    'const o = { async m() { return await Promise.resolve(1); } }; o.m(); export const x = 1;',
+  ];
+  for (const src of blocked) {
+    const out = transformModuleSource(src, { url: BASE });
+    assert.equal(out.usesTopLevelAwait, false, src);
+  }
+
+  const cases = [
+    'for await (const x of []) console.log(x); export const y = 1;',
+    'const o = { [await Promise.resolve("k")]: 1 }; export const x = 1;',
+    'const oo = { [await Promise.resolve("k")]: 1 }; function f() { return oo; } export const x = 1;',
+    'export const v = `${await Promise.resolve(1)}`;',
+    'window.__t = `value ${await Promise.resolve(1)}`; export const x = 1;',
+  ];
+  for (const src of cases) {
+    const out = transformModuleSource(src, { url: BASE });
+    assert.equal(out.usesTopLevelAwait, true, src);
+  }
+
+  const heavy = 'await Promise.resolve(1);\n'.repeat(8000);
+  const started = Date.now();
+  const heavyOut = transformModuleSource(`export const y = 1;\n${heavy}`, { url: BASE });
+  const elapsed = Date.now() - started;
+  assert.equal(heavyOut.usesTopLevelAwait, true);
+  assert.ok(elapsed < 1500, `brace-free TLA-heavy transform took ${elapsed}ms`);
 });
 
 test('top-level await runs in entry and dependency modules in dependency order', async () => {
@@ -273,6 +347,30 @@ test('dynamic import rejects unsupported or malformed options with a TypeError b
   }
 });
 
+test('dynamic import validates options before resolving an unresolvable specifier', async () => {
+  const bare = await runDynamic("import('bare-specifier', { with: { type: 'css' } })", {});
+  assert.equal(bare.win.__ok, undefined);
+  assert.equal(bare.win.__err.name, 'TypeError');
+  assert.equal(bare.win.__err.code, MODULE_ERROR_CODES.SYNTAX);
+  assert.match(bare.win.__err.message, /not of type "css"/);
+  assert.deepEqual(bare.loaded, []);
+  bare.host.dispose();
+
+  const malformed = await runDynamic("import('bare-specifier', { with: { type: 42 } })", {});
+  assert.equal(malformed.win.__ok, undefined);
+  assert.equal(malformed.win.__err.name, 'TypeError');
+  assert.equal(malformed.win.__err.code, MODULE_ERROR_CODES.SYNTAX);
+  assert.match(malformed.win.__err.message, /must be a string/);
+  assert.deepEqual(malformed.loaded, []);
+  malformed.host.dispose();
+
+  const resolution = await runDynamic("import('bare-specifier', { with: { type: 'json' } })", {});
+  assert.equal(resolution.win.__ok, undefined);
+  assert.equal(resolution.win.__err.code, MODULE_ERROR_CODES.RESOLVE);
+  assert.deepEqual(resolution.loaded, []);
+  resolution.host.dispose();
+});
+
 test('JSON modules preserve __proto__ keys as own properties without polluting prototypes', async () => {
   const env = await runHtml(scriptForModule([
     "import d, { a } from './p.json';",
@@ -348,6 +446,31 @@ test('deferred classic and module scripts share one deferred queue in document o
   const asyncCall = asyncEnv.calls.find((c) => c.code.includes('async-a'));
   assert.equal(asyncCall.meta.deferred, false);
   asyncEnv.host.dispose();
+});
+
+test('external async+defer scripts run in the non-deferred queue (async precedence), not the deferred queue', async () => {
+  const env = await runHtml([
+    '<html><body>',
+    '<script async defer src="a.js"></script>',
+    '<script>window.__o = window.__o || []; window.__o.push("inline-1");</script>',
+    '<script defer src="b.js"></script>',
+    '<script type="module">window.__o.push("mod-1");</script>',
+    '<script>window.__o.push("inline-2");</script>',
+    '</body></html>',
+  ].join(''), {
+    files: {
+      'https://example.com/app/a.js': 'window.__o = window.__o || []; window.__o.push("asyncdefer-a");',
+      'https://example.com/app/b.js': 'window.__o.push("defer-b");',
+    },
+  });
+  assert.equal(env.summary.failed, 0);
+  assert.deepEqual(Array.from(env.win.__o), ['asyncdefer-a', 'inline-1', 'inline-2', 'defer-b', 'mod-1']);
+  const asyncCall = env.calls.find((c) => c.code.includes('asyncdefer-a'));
+  assert.equal(asyncCall.meta.deferred, false);
+  assert.equal(asyncCall.meta.kind, 'classic');
+  const deferCall = env.calls.find((c) => c.code.includes('defer-b'));
+  assert.equal(deferCall.meta.deferred, true);
+  env.host.dispose();
 });
 
 test('stopOnError stops deferred scripts after a classic failure', async () => {

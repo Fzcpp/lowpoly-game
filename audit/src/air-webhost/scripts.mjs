@@ -11,8 +11,11 @@
  * - Module scripts (type="module") defer until after every non-deferred classic
  *   script, then run in document order among the deferred queue. External classic
  *   scripts with a `defer` attribute join the same deferred queue in document
- *   order (inline `defer` is a no-op in HTML; `async` is parsed but still runs
- *   in document order like every other classic script). Static import/export
+ *   order (inline `defer` is a no-op in HTML). `async` is parsed and takes
+ *   precedence over `defer` when both are present, per HTML: such a script runs
+ *   in the non-deferred queue in document order (not completion order — the
+ *   serial run loop still fetches in document order; completion-order async is
+ *   an open follow-up). Static import/export
  *   syntax is supported by rewriting the
  *   module source into a strict wrapper evaluated by the injected evaluator (see
  *   modules.mjs):
@@ -62,7 +65,8 @@
  *       dynamic import second argument is validated like native
  *       (`{ with | assert: { type } }`; `with` wins, non-object options and
  *       non-string or unsupported `type` values reject with a TypeError
- *       carrying code MODULE_SYNTAX_ERROR) and a `json` type loads the target
+ *       carrying code MODULE_SYNTAX_ERROR, before the specifier is resolved
+ *       so malformed options win over resolution errors) and a `json` type loads the target
  *       as a JSON module regardless of pathname; `.json` pathname inference
  *       applies only when no explicit type is given. JSON clones preserve
  *       `__proto__` as an own data property. JSON
@@ -446,7 +450,8 @@ export function createScriptRunner(context) {
       };
       if (classified.kind === 'unsupported') skipped += 1;
       const deferred = classified.kind === 'module'
-        || (classified.kind === 'classic' && external && hasBooleanAttribute(el, 'defer'));
+        || (classified.kind === 'classic' && external
+          && hasBooleanAttribute(el, 'defer') && !hasBooleanAttribute(el, 'async'));
       return { el, index, kind: classified.kind, external, rawSrc: external ? rawSrc : null, entry, deferred };
     });
     const queue = plans.filter((plan) => plan.kind !== 'unsupported' && !plan.deferred)
@@ -1142,6 +1147,7 @@ export function createScriptRunner(context) {
       const importer = typeof importerUrl === 'string' && importerUrl.length > 0
         ? importerUrl
         : (importerRecord && importerRecord.url ? importerRecord.url : '(unknown module)');
+      const attributeType = dynamicImportAttributeType(options, importer, rawSpecifier);
       let targetUrl;
       try {
         targetUrl = resolveModuleSpecifier(rawSpecifier, importer);
@@ -1153,7 +1159,6 @@ export function createScriptRunner(context) {
           { specifier: rawSpecifier, importerUrl: importer, moduleUrl: importer, cause: err },
         );
       }
-      const attributeType = dynamicImportAttributeType(options, importer, rawSpecifier);
       const inferredJson = targetUrl.toLowerCase().split(/[?#]/, 1)[0].endsWith('.json');
       const dep = getOrCreateDependencyRecord(targetUrl);
       if (attributeType === 'json' || inferredJson) markJsonDependency(dep, 'json');
