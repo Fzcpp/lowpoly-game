@@ -773,6 +773,7 @@ export class GradientTableBuilder {
     this._data = new Float32Array(capTexels * 4);
     this._map = new Map();
     this._stopCount = 0;
+    this._seededStopCount = 0;
     this.version = 1;
     this._descriptor = {
       data: this._data,
@@ -802,9 +803,97 @@ export class GradientTableBuilder {
   reset() {
     this._map.clear();
     this._stopCount = 0;
+    this._seededStopCount = 0;
     this.version += 1;
     this._sync();
     return this;
+  }
+
+  // M970: seed the builder with an existing table's stops verbatim at
+  // indices [0..N) so a repack that APPENDS newly-interned stops (e.g.
+  // glyph textGradient the plan table does not know) never shifts the
+  // pre-interned stopBase values other items still reference. The seeded
+  // prefix is copied byte-for-byte (positions/colors) and registered in
+  // the dedup map per maximal run is impractical, so runs of stops are
+  // registered as single-stop entries: an appended gradient whose stops
+  // byte-match a seeded stop-run suffix still interns after N (append
+  // only, never a backward alias into the prefix), which keeps every
+  // pre-existing index stable. Returns the seeded stop count N (0 when
+  // the table is absent/unreadable). Deterministic: callers reset()
+  // first, so re-seeding the same pristine table reproduces identical
+  // layout frame after frame.
+  seedFromTable(table) {
+    this._seededStopCount = 0;
+    if (!table || typeof table !== 'object') return 0;
+    let data = null;
+    let stopCount = 0;
+    try {
+      const resolved = typeof table.build === 'function' && !ArrayBuffer.isView(table) && !table.data
+        ? table.build()
+        : table;
+      if (!resolved || typeof resolved !== 'object') return 0;
+      data = resolved.data;
+      if (data && typeof data.length === 'number') {
+        if (typeof resolved.stopCount === 'number' && Number.isFinite(resolved.stopCount) && resolved.stopCount > 0) {
+          stopCount = Math.floor(resolved.stopCount);
+        } else {
+          // No stopCount metadata: the table is a raw texel buffer whose
+          // length is capacity-padded (zero texels past the used region),
+          // so seeding by length would invent phantom stops. Only a
+          // usedTexels/texelCount field can bound the true stop count;
+          // without one, fall back to the trailing-nonzero extent.
+          const usedTexels = typeof resolved.usedTexels === 'number' && Number.isFinite(resolved.usedTexels)
+            ? Math.floor(resolved.usedTexels)
+            : (typeof resolved.texelCount === 'number' && Number.isFinite(resolved.texelCount)
+              ? Math.floor(resolved.texelCount)
+              : NaN);
+          if (Number.isFinite(usedTexels) && usedTexels > 0) {
+            stopCount = Math.floor(usedTexels / GRADIENT_TABLE_LAYOUT.TEXELS_PER_STOP);
+          } else {
+            let lastNonZero = -1;
+            for (let i = data.length - 1; i >= 0; i -= 1) {
+              if (data[i] !== 0) { lastNonZero = i; break; }
+            }
+            stopCount = lastNonZero >= 0
+              ? Math.floor(lastNonZero / GRADIENT_TABLE_LAYOUT.FLOATS_PER_STOP) + 1
+              : 0;
+          }
+        }
+      } else if (ArrayBuffer.isView(resolved)) {
+        data = resolved;
+        let lastNonZero = -1;
+        for (let i = data.length - 1; i >= 0; i -= 1) {
+          if (data[i] !== 0) { lastNonZero = i; break; }
+        }
+        stopCount = lastNonZero >= 0
+          ? Math.floor(lastNonZero / GRADIENT_TABLE_LAYOUT.FLOATS_PER_STOP) + 1
+          : 0;
+      } else {
+        return 0;
+      }
+    } catch (_e) {
+      return 0;
+    }
+    if (!data || typeof data.length !== 'number' || stopCount <= 0) return 0;
+    stopCount = Math.min(stopCount, Math.floor(data.length / GRADIENT_TABLE_LAYOUT.FLOATS_PER_STOP));
+    if (stopCount <= 0) return 0;
+    const neededTexels = stopCount * GRADIENT_TABLE_LAYOUT.TEXELS_PER_STOP;
+    if (neededTexels > this.capacityTexels) {
+      const nextCapTexels = nextPowerOfTwo(Math.max(neededTexels, this.capacityTexels * 2));
+      const nextData = new Float32Array(nextCapTexels * 4);
+      nextData.set(this._data);
+      this._data = nextData;
+    }
+    const floats = stopCount * GRADIENT_TABLE_LAYOUT.FLOATS_PER_STOP;
+    for (let i = 0; i < floats; i += 1) {
+      const v = data[i];
+      this._data[i] = typeof v === 'number' && Number.isFinite(v) ? v : 0;
+    }
+    this._stopCount = stopCount;
+    this._seededStopCount = stopCount;
+    this.version += 1;
+    this._sync();
+    return stopCount;
   }
 
   _sync() {
@@ -838,6 +927,15 @@ export class GradientTableBuilder {
     }
 
     const stopBase = this._stopCount;
+    // M970 seeded-prefix guard: on a builder seeded by seedFromTable()
+    // whose dedup map has no entry for these stops, addStops must still
+    // APPEND after the seeded prefix (the normal path below does exactly
+    // that: stopBase starts at the seeded count). A dedup-map hit can
+    // never alias into the seeded region because seeding registers no
+    // multi-stop entries — single-stop appends of a stop that happens to
+    // match a seeded stop therefore duplicate the texels at the tail
+    // instead of rebasing a pre-interned index, which is the stable
+    // behaviour the repack invariant needs.
     const data = this._data;
     for (let j = 0; j < count; j += 1) {
       const s = normalized[j];

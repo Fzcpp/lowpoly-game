@@ -1597,6 +1597,21 @@ export class WebGL2InstancedRenderer {
     }
     const builder = this._repackBuilder;
     builder.reset();
+    // M970: seed the repack builder with every stop of the plan table at
+    // its original index BEFORE writing any item. Pre-interned gradient
+    // items (menu-card stopBase=2, buttons stopBase=4/6, ...) keep their
+    // stopBase byte-identical and keep sampling the plan stops, while
+    // newly-interned stops (glyph textGradient, un-interned conic/linear
+    // gradients) append after the seeded prefix and are stamped with the
+    // appended base (+N). Returning builder.build() alone previously
+    // dropped all plan stops and aliased those indices onto the appended
+    // textGradient stops (sheep-sheep solid #a6e15c flood). Seeding is
+    // rebuilt from the pristine plan table on every repack, so repeated
+    // frames / repacks never double-append or drift indices; with no
+    // plan table the builder behaves exactly as before.
+    if (builder && typeof builder.seedFromTable === 'function') {
+      builder.seedFromTable(planGradTable);
+    }
     const clipBuilder = this._repackClipBuilder;
     clipBuilder.reset();
     // M788 R2 (rev-m788-r1 P2-1): descendant propagation on the repack
@@ -1622,6 +1637,12 @@ export class WebGL2InstancedRenderer {
     }
     return {
       data: this._repackBuffer,
+      // M970: builder.build() here is the COMBINED table (seeded plan
+      // prefix + appended stops) whenever the builder holds anything;
+      // fall back to the plan table itself only when both are empty so
+      // the GPU upload still comes from the same buffer the packed
+      // stopBase indices reference (see _gradTextureFor /
+      // ensureGradientTableGLTexture keying on data+version).
       gradTable: builder.stopCount > 0 ? builder.build() : planGradTable,
       clipTable: clipBuilder.shapeCount > 0 ? clipBuilder.build() : planClipTable,
       instanceCount: writeIndex,
