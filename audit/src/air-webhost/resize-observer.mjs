@@ -5,15 +5,18 @@
  * `new ResizeObserver(...).observe(app)` at top level (fruit-ninja) crashed
  * with "not a constructor" during production boot. This shim:
  *   - native elements forward to an injected (or env-provided) native
- *     ResizeObserver with entries passing through untouched, and a native
- *     `observe` rejection falls back to a virtual subscription;
+ *     ResizeObserver with the caller's callback (entries pass through
+ *     `_deliver`, so callback errors are routed to `onCallbackError` when
+ *     provided), and a native `observe` rejection falls back to a virtual
+ *     subscription;
  *   - virtual (air-vnode) elements subscribe virtually: one asynchronous
  *     initial entry from the element's current rect, then the host-driven
  *     size check (host resize) reports changes synchronously into the
  *     callback (delivery is immediate, as entries pass through `_deliver`;
  *     a throwing callback is routed to `onCallbackError` when provided,
- *     otherwise rethrown to the host-resize caller, mirroring timer error
- *     reporting);
+ *     otherwise swallowed — matching `timers.mjs`, where callback throws
+ *     are routed to `onError` when given and dropped otherwise, so a game
+ *     bug never kills the embedding host process);
  *   - `unobserve`/`disconnect` are safe no-ops for unknown targets.
  * `options.getDevicePixelRatio(target)` sizes `devicePixelContentBoxSize`
  * (defaults to the native content size when no getter is supplied).
@@ -140,11 +143,11 @@ export function createResizeObserverService(options = {}) {
       try {
         this._callback(entries, this);
       } catch (err) {
+        // No reporter: drop, matching `timers.mjs` — rethrowing would crash
+        // the host from the initial-microtask and native pass-through routes.
         if (reportError) {
           try { reportError(err, this); } catch { /* ignore reporter failures */ }
-          return;
         }
-        throw err;
       }
     }
 

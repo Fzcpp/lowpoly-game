@@ -167,6 +167,118 @@ test('m825: overflow ResizeObserver target subscribes after a slot frees and re-
   service.dispose();
 });
 
+// ---------- ResizeObserver: callback-error contract (round 2) ----------
+// Contract (matching `timers.mjs`): a throwing callback is routed to
+// `onCallbackError` when supplied, otherwise swallowed on every delivery
+// route — never rethrown into the host-resize caller, the native loop, or
+// the initial microtask (which would crash the embedding process).
+
+function virtualTarget(width = 10, height = 10) {
+  const target = {
+    nodeType: 1,
+    width,
+    height,
+    getBoundingClientRect() {
+      return { left: 0, top: 0, width: target.width, height: target.height };
+    },
+  };
+  return target;
+}
+
+test('m825-r2: no-reporter throwing callback is swallowed on the initial-microtask route without crashing the process', async () => {
+  const service = createResizeObserverService({});
+  let calls = 0;
+  const ro = new service.ResizeObserver(() => { calls += 1; throw new Error('initial boom'); });
+  ro.observe(virtualTarget());
+  await flushMicrotasks();
+  assert.equal(calls, 1, 'callback ran once (then threw, swallowed)');
+  service.dispose();
+});
+
+test('m825-r2: no-reporter throwing callback is swallowed on the checkSizes route and does not block other observers', async () => {
+  const service = createResizeObserverService({});
+  const badTarget = virtualTarget(10, 10);
+  const goodTarget = virtualTarget(10, 10);
+  let badCalls = 0;
+  const goodSeen = [];
+  new service.ResizeObserver((entries) => {
+    badCalls += 1;
+    for (const entry of entries) if (entry.target === badTarget) throw new Error('check boom');
+  }).observe(badTarget);
+  new service.ResizeObserver((entries) => goodSeen.push(...entries)).observe(goodTarget);
+  await flushMicrotasks();
+  assert.equal(badCalls, 1, 'initial delivery also swallowed');
+  badTarget.width = 20;
+  goodTarget.width = 20;
+  assert.doesNotThrow(() => service.checkSizes());
+  assert.equal(badCalls, 2, 'size-change delivery ran (then threw, swallowed)');
+  assert.equal(
+    goodSeen.filter((entry) => entry.target === goodTarget && entry.contentBoxSize[0].inlineSize === 20).length,
+    1,
+    'the other observer still received its size change',
+  );
+  service.dispose();
+});
+
+test('m825-r2: no-reporter throwing callback is swallowed on the native pass-through route', async () => {
+  const delivered = [];
+  class SyncNativeResizeObserver {
+    constructor(cb) { this._cb = cb; }
+    observe(target) { this._cb([{ target }]); }
+    unobserve() {}
+    disconnect() {}
+  }
+  const service = createResizeObserverService({ nativeCtor: SyncNativeResizeObserver });
+  let calls = 0;
+  const ro = new service.ResizeObserver(() => { calls += 1; throw new Error('native boom'); });
+  const target = virtualTarget();
+  assert.doesNotThrow(() => ro.observe(target), 'synchronous fake must not re-raise a callback throw into observe()');
+  assert.equal(calls, 1);
+  assert.equal(ro._nativeTargets.has(target), true, 'native subscription registered despite the swallowed throw');
+  assert.deepEqual(delivered, []);
+  service.dispose();
+});
+
+test('m825-r2: reporter arm routes throws from all three routes to onCallbackError (err, observer)', async () => {
+  const reported = [];
+  class SyncNativeResizeObserver {
+    constructor(cb) { this._cb = cb; }
+    observe(target) { this._cb([{ target }]); }
+    unobserve() {}
+    disconnect() {}
+  }
+  const service = createResizeObserverService({
+    nativeCtor: SyncNativeResizeObserver,
+    onCallbackError: (err, observer) => reported.push({ message: err.message, observer }),
+  });
+  const thrower = (message) => () => { throw new Error(message); };
+
+  // Route 3: initial microtask.
+  const roInit = new service.ResizeObserver(thrower('init boom'));
+  roInit.observe(virtualTarget());
+
+  // Route 1: checkSizes after a size change.
+  const roCheck = new service.ResizeObserver(thrower('check boom'));
+  const checkTarget = virtualTarget(10, 10);
+  roCheck.observe(checkTarget);
+  await flushMicrotasks();
+  checkTarget.width = 30;
+  assert.doesNotThrow(() => service.checkSizes());
+
+  // Route 2: native pass-through (synchronous fake).
+  const roNative = new service.ResizeObserver(thrower('native boom'));
+  assert.doesNotThrow(() => roNative.observe(virtualTarget()));
+
+  assert.deepEqual(
+    reported.map((r) => r.message),
+    ['init boom', 'check boom', 'native boom'],
+  );
+  assert.equal(reported[0].observer, roInit);
+  assert.equal(reported[1].observer, roCheck);
+  assert.equal(reported[2].observer, roNative);
+  service.dispose();
+});
+
 // ---------- Plain-promise TLA: documents the bare-host boundary ----------
 
 test('m825: plain-promise top-level await settles on microtasks; a timer awaited in a bare host stays pending until pump (M767 boundary)', async () => {
