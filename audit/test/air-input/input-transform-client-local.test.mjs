@@ -17,7 +17,12 @@ import {
   screenToLocalPoint,
   transformPoint,
 } from '../../src/air-input/index.mjs';
+import { getHitRect, normalizeTransformMatrix, readStyleTransform } from '../../src/air-input/transform.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { parseTransform, resolveTransformPercentMatrix, StyleResolver } from '../../src/air-style/resolver.mjs';
+import { layoutTree } from '../../src/air-layout/js-layout.mjs';
+import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { doc, el } from '../air-style/helpers.mjs';
 
 function assertClose(actual, expected, eps = 1e-9, msg = 'value') {
   assert.ok(
@@ -285,4 +290,227 @@ test('hit-test agrees with screenToLocalPoint for a rotated element (shared inve
   // The unrotated box interior point (105,105) maps to local (5,-5): outside the box.
   assert.equal(hit(105, 105), null);
   assertPointClose(screenToLocalPoint(BOX, { transform: 'rotate(90deg)', origin: '0 0' }, 105, 105), { x: 5, y: -5 });
+});
+
+test('CSS percentage translate resolves against box size before identity check (P1-1)', () => {
+  // BOX = {x:100, y:100, width:50, height:50}: translate(-50%, -50%) shifts by (-25, -25).
+  assert.deepEqual(localToDocumentPoint(BOX, 'translate(-50%, -50%)', 10, 20), { x: 85, y: 95 });
+  assertPointClose(documentToLocalPoint(BOX, 'translate(-50%, -50%)', 85, 95), { x: 10, y: 20 });
+  assertPointClose(screenToLocalPoint(BOX, 'translate(-50%, -50%)', { x: 85, y: 95 }), { x: 10, y: 20 });
+  assert.deepEqual(getHitRect(BOX, 'translate(-50%, -50%)'), { x: 75, y: 75, width: 50, height: 50 });
+
+  // translate(50%, -50%) shifts by (+25, -25) — non-zero % must never short-circuit to identity.
+  assert.deepEqual(localToDocumentPoint(BOX, 'translate(50%, -50%)', 10, 20), { x: 135, y: 95 });
+  assertPointClose(screenToLocalPoint(BOX, 'translate(50%, -50%)', 135, 95), { x: 10, y: 20 });
+  assertPointClose(localToScreenPoint(BOX, 'translate(50%, -50%)', { x: 10, y: 20 }, { scroll: SCROLL }), { x: 130, y: 88 });
+  assert.deepEqual(getHitRect(BOX, 'translate(50%, -50%)'), { x: 125, y: 75, width: 50, height: 50 });
+
+  // translateX(0%) / translate(0%, 0%) genuinely resolve to identity on non-zero box dims.
+  assert.deepEqual(localToDocumentPoint(BOX, 'translate(0%, 0%)', 10, 20), { x: 110, y: 120 });
+  assert.deepEqual(localToDocumentPoint(BOX, 'translateX(0%)', 10, 20), { x: 110, y: 120 });
+  // Zero-area box resolves % against 0 without NaN.
+  const flat = { x: 10, y: 10, width: 0, height: 0 };
+  assert.deepEqual(localToDocumentPoint(flat, 'translate(-50%, -50%)', 0, 0), { x: 10, y: 10 });
+
+  // Compound CSS percentages agree with air-style parseTransform + percent resolution.
+  for (const css of [
+    'translate(50%, -50%)',
+    'translate(-50%, -50%)',
+    'scale(2) translateX(25%)',
+    'translate(10%, 20%) scale(1.5) rotate(30deg)',
+    'translate(10px, -5px) translateY(-25%)',
+  ]) {
+    const fromCss = normalizeTransformMatrix(css, { boxWidth: BOX.width, boxHeight: BOX.height });
+    const fromStyleParser = resolveTransformPercentMatrix(parseTransform(css), BOX.width, BOX.height);
+    assertMatrixClose(fromCss, fromStyleParser, 1e-9, css);
+    const docPt = localToDocumentPoint(BOX, css, 12, 18);
+    assertFinitePoint(docPt);
+    assertPointClose(documentToLocalPoint(BOX, css, docPt), { x: 12, y: 18 }, 1e-9, `${css} round-trip`);
+    assertPointClose(
+      documentToLocalPoint(BOX, fromStyleParser, docPt),
+      documentToLocalPoint(BOX, css, docPt),
+      1e-9,
+      `${css} css vs air-style matrix`,
+    );
+  }
+});
+
+test('M922/M947 {matrix, pctW, pctH} records and descriptors keep percent coefficients (P1-1)', () => {
+  const record = { matrix: [1, 0, 0, 1, 0, 0], pctW: [-50, 0], pctH: [0, -50] };
+  assert.deepEqual(localToDocumentPoint(BOX, record, 10, 20), { x: 85, y: 95 });
+  assertPointClose(documentToLocalPoint(BOX, record, 85, 95), { x: 10, y: 20 });
+  assertPointClose(offsetPointOf(BOX, record, { x: 85, y: 95 }), { x: 10, y: 20 });
+
+  // Real air-style parseTransform record (direct, in descriptor, and via style.transform).
+  const parsed = parseTransform('translate(-50%, -50%)');
+  assert.ok(parsed && !Array.isArray(parsed) && parsed.pctW, 'parseTransform returns {matrix, pctW, pctH} record');
+  assert.deepEqual(localToDocumentPoint(BOX, parsed, 10, 20), { x: 85, y: 95 });
+  assert.deepEqual(localToDocumentPoint(BOX, { transform: parsed }, 10, 20), { x: 85, y: 95 });
+  assertPointClose(screenToLocalPoint(BOX, { transform: parsed }, { x: 85, y: 95 }), { x: 10, y: 20 });
+
+  // Legacy {pctX, pctY}: tx = 5 + 10%*50 = 10, ty = -50%*50 = -25 → local (0,0) maps to doc (110, 75).
+  assert.deepEqual(
+    localToDocumentPoint(BOX, { matrix: [1, 0, 0, 1, 5, 0], pctX: 10, pctY: -50 }, 0, 0),
+    { x: 110, y: 75 },
+  );
+  // base [2,0,0,2,10,0] + pctW [50,0] on W=50 → tx = 10 + 25 = 35; scale about center (125,125).
+  const combinedRecord = { matrix: [2, 0, 0, 2, 10, 0], pctW: [50, 0], pctH: [0, 0] };
+  const combinedExpected = localToDocumentPoint(BOX, [2, 0, 0, 2, 35, 0], 10, 20);
+  assertPointClose(localToDocumentPoint(BOX, combinedRecord, 10, 20), combinedExpected);
+
+  // End-to-end StyleResolver side-table + StyleRecord ref + layout box (pre-transform rect).
+  const child = el('div', {
+    style: {
+      position: 'absolute', left: '100px', top: '100px', width: '50px', height: '50px',
+      transform: 'translate(-50%, -50%)',
+    },
+  });
+  child.nodeType = 1;
+  const root = doc([child]);
+  root.nodeType = 9;
+  root.documentElement = child;
+  root.ownerDocument = root;
+  child.ownerDocument = root;
+  const res = new StyleResolver().resolveTree(root, { viewport: { width: 1000, height: 900 } });
+  const layout = layoutTree(root, {
+    viewport: { width: 1000, height: 900 },
+    getStyleRecord: (n) => res.styles.get(n) || null,
+    sideTables: res.sideTables,
+  });
+  const layoutBox = layout.nodes.get(child);
+  const ref = res.styles.get(child).u32[STYLE_U32.TRANSFORM_REF];
+  const sideRecord = res.sideTables.transforms[ref];
+  assert.ok(sideRecord && sideRecord.pctW, 'side table stores {matrix, pctW, pctH} record');
+  const preBox = {
+    x: layoutBox.x - (layoutBox.resolvedTransform ? layoutBox.resolvedTransform[4] : 0),
+    y: layoutBox.y - (layoutBox.resolvedTransform ? layoutBox.resolvedTransform[5] : 0),
+    width: layoutBox.w,
+    height: layoutBox.h,
+  };
+  const info = readStyleTransform(res.styles.get(child), res.sideTables, { boxWidth: preBox.width, boxHeight: preBox.height });
+  assert.ok(info);
+  const viaSideRecord = localToDocumentPoint(preBox, sideRecord, 10, 20);
+  const viaResolvedInfo = localToDocumentPoint(preBox, { matrix: info.matrix, origin: info.origin }, 10, 20);
+  assertPointClose(viaSideRecord, viaResolvedInfo, 1e-9);
+  assertPointClose(
+    screenToLocalPoint(preBox, sideRecord, viaSideRecord),
+    { x: 10, y: 20 },
+    1e-9,
+  );
+
+  // Hostile getters on matrix/pct fields never throw out of the mapping helpers.
+  const hostile = {};
+  Object.defineProperty(hostile, 'matrix', { get() { throw new Error('boom'); } });
+  assert.doesNotThrow(() => localToDocumentPoint(BOX, hostile, 1, 2));
+  assert.equal(localToDocumentPoint(BOX, hostile, 1, 2), null);
+});
+
+test('percentage-translated boxes agree with hitTestDocument across a point grid (P1-1)', () => {
+  for (const transform of [
+    'translate(50%, 0%)',
+    'translate(-50%, -50%)',
+    parseTransform('translate(-50%, -50%)'),
+    { transform: parseTransform('translate(50%, -50%)') },
+  ]) {
+    const doc = createVirtualDocument();
+    doc.body.innerHTML = '<div id="pct"></div>';
+    const elNode = doc.getElementById('pct');
+    const layout = new Map([[elNode, BOX]]);
+    const styles = new Map([[elNode, {
+      transform: transform && transform.transform !== undefined ? transform.transform : transform,
+    }]]);
+    const hit = (x, y) => hitTestDocument({
+      doc,
+      x,
+      y,
+      getLayoutOf: (n) => layout.get(n) || null,
+      styleOf: (n) => styles.get(n) || null,
+    });
+    let insideCount = 0;
+    let compared = 0;
+    for (let x = 60; x <= 190; x += 1) {
+      for (let y = 60; y <= 190; y += 1) {
+        const local = screenToLocalPoint(BOX, transform, { x, y });
+        assert.ok(local && Number.isFinite(local.x) && Number.isFinite(local.y), `finite local at ${x},${y}`);
+        const inLocal = rectContainsPoint({ x: 0, y: 0, width: BOX.width, height: BOX.height }, local.x, local.y);
+        const hitTarget = hit(x, y)?.target === elNode;
+        assert.equal(inLocal, hitTarget, `hit/local mismatch at (${x},${y}) for ${JSON.stringify(transform)}`);
+        if (inLocal) insideCount += 1;
+        compared += 1;
+      }
+    }
+    assert.equal(compared, 131 * 131);
+    assert.ok(insideCount > 500, `non-vacuous interior sample count, got ${insideCount}`);
+    // Interior classification is a real subregion of the 131x131 grid (not all-in / all-out).
+    assert.ok(insideCount < 131 * 131, `non-vacuous exterior sample count, inside=${insideCount}`);
+  }
+});
+
+test('origin / transformOrigin / scroll options work in all positional overloads (P1-2)', () => {
+  // rotate(90deg) about origin '0 0' (doc point (100,100)): local (10,5) <-> doc (95,110).
+  const expectedLocal = { x: 10, y: 5 };
+  const expectedDoc = { x: 95, y: 110 };
+
+  // offsetPointOf with origin and transformOrigin aliases.
+  assertPointClose(offsetPointOf(BOX, 'rotate(90deg)', { x: 95, y: 110 }, { origin: '0 0' }), expectedLocal);
+  assertPointClose(offsetPointOf(BOX, 'rotate(90deg)', { x: 95, y: 110 }, { transformOrigin: '0 0' }), expectedLocal);
+  assertPointClose(
+    offsetPointOf(BOX, 'rotate(90deg)', { clientX: 90, clientY: 103 }, { origin: '0 0', scroll: SCROLL }),
+    expectedLocal,
+  );
+  assertPointClose(
+    offsetPointOf(BOX, 'rotate(90deg)', { pageX: 95, pageY: 110 }, { origin: '0 0', scroll: SCROLL }),
+    expectedLocal,
+  );
+
+  // screenToLocalPoint: numeric (5th-arg opts), {x,y} object (4th/5th-arg opts), clientX/Y, pageX/Y.
+  assertPointClose(screenToLocalPoint(BOX, 'rotate(90deg)', 95, 110, { origin: '0 0' }), expectedLocal);
+  assertPointClose(screenToLocalPoint(BOX, 'rotate(90deg)', 95, 110, { transformOrigin: '0 0' }), expectedLocal);
+  assertPointClose(screenToLocalPoint(BOX, 'rotate(90deg)', { x: 95, y: 110 }, { origin: '0 0' }), expectedLocal);
+  assertPointClose(screenToLocalPoint(BOX, 'rotate(90deg)', { x: 95, y: 110 }, undefined, { origin: '0 0' }), expectedLocal);
+  assertPointClose(screenToLocalPoint(BOX, 'rotate(90deg)', { clientX: 95, clientY: 110 }, { origin: '0 0' }), expectedLocal);
+  assertPointClose(screenToLocalPoint(BOX, 'rotate(90deg)', { clientX: 90, clientY: 103 }, { origin: '0 0', scroll: SCROLL }), expectedLocal);
+  assertPointClose(screenToLocalPoint(BOX, 'rotate(90deg)', { pageX: 95, pageY: 110 }, { origin: '0 0', scroll: SCROLL }), expectedLocal);
+
+  // localToDocumentPoint / documentToLocalPoint with object point + 4th-arg options (and 5th-arg).
+  assertPointClose(localToDocumentPoint(BOX, 'rotate(90deg)', { x: 10, y: 5 }, { origin: '0 0' }), expectedDoc);
+  assertPointClose(localToDocumentPoint(BOX, 'rotate(90deg)', { x: 10, y: 5 }, undefined, { origin: '0 0' }), expectedDoc);
+  assertPointClose(documentToLocalPoint(BOX, 'rotate(90deg)', { x: 95, y: 110 }, { origin: '0 0' }), expectedLocal);
+  assertPointClose(documentToLocalPoint(BOX, 'rotate(90deg)', { x: 95, y: 110 }, undefined, { origin: '0 0' }), expectedLocal);
+  assertPointClose(localToDocumentPoint(BOX, 'rotate(90deg)', 10, 5, { origin: '0 0' }), expectedDoc);
+
+  // localToScreenPoint must read scroll from the same effective options (incl. 4th-arg scroll).
+  assert.deepEqual(
+    localToScreenPoint(BOX, null, { x: 10, y: 20 }, { scroll: { scrollX: 5, scrollY: 7 } }),
+    { x: 105, y: 113, clientX: 105, clientY: 113 },
+  );
+  assert.deepEqual(
+    localToScreenPoint(BOX, 'rotate(90deg)', { x: 10, y: 5 }, { origin: '0 0', scroll: SCROLL }),
+    { x: 90, y: 103, clientX: 90, clientY: 103 },
+  );
+  assert.deepEqual(
+    localToScreenPoint(BOX, 'rotate(90deg)', { x: 10, y: 5 }, undefined, { origin: '0 0', scroll: SCROLL }),
+    { x: 90, y: 103, clientX: 90, clientY: 103 },
+  );
+  assert.deepEqual(
+    localToScreenPoint(BOX, 'rotate(90deg)', 10, 5, { origin: '0 0', scroll: SCROLL }),
+    { x: 90, y: 103, clientX: 90, clientY: 103 },
+  );
+
+  // Round-trip local -> screen -> local through 4th-arg options on both sides.
+  const screen = localToScreenPoint(BOX, 'rotate(37deg)', { x: 12, y: 34 }, { transformOrigin: '10% 20%', scroll: SCROLL });
+  assertPointClose(
+    screenToLocalPoint(BOX, 'rotate(37deg)', { clientX: screen.clientX, clientY: screen.clientY }, { transformOrigin: '10% 20%', scroll: SCROLL }),
+    { x: 12, y: 34 },
+    1e-9,
+  );
+
+  // Options object in 4th slot is not mistaken for a point's coordinates; invalid point stays null.
+  assert.equal(localToDocumentPoint(BOX, 'rotate(90deg)', { origin: '0 0' }), null);
+  assert.equal(screenToLocalPoint(BOX, 'rotate(90deg)', { clientX: 95 }, { origin: '0 0' }), null);
+  // Descriptor without origin still honors options.origin; descriptor origin wins when present (getHitRect parity).
+  assertPointClose(
+    localToDocumentPoint(BOX, { transform: 'rotate(90deg)' }, { x: 10, y: 5 }, { origin: '0 0' }),
+    expectedDoc,
+  );
 });
