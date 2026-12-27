@@ -4,6 +4,13 @@
  * `_layoutProvider` / `defaultView` / `_frameScheduler` / `_platform` / `_canvasBackend`
  * 读取，本文件不访问任何宿主全局标识符。
  *
+ * currentScript（M768）：document.currentScript 只读 getter，返回当前正在执行的
+ * <script> 元素，无脚本执行时为 null（规范 Document.currentScript）。宿主执行
+ * 脚本时用 withCurrentScript(el, fn) 包裹求值（栈式：嵌套推入/弹出、异常与
+ * 异步在途均在 finally 恢复、非 script 元素归一化为 null、跨文档入栈拒绝），
+ * 或用 enterScript(el)/exitScript(el) 成对手动入栈/出栈（出栈不匹配时抛错）。
+ * _currentScriptStack 为内部栈、_currentScript 为内部当前值（只读面勿直写）。
+ *
  * 文档面安全默认：hidden=false、visibilityState='visible'、fullscreenElement=null、
  * fullscreenEnabled=true、hasFocus()=true、requestFullscreen()/exitFullscreen() 返回
  * resolved Promise（exitFullscreen 同步清空 fullscreenElement）、fonts 为 Set-like 桩
@@ -105,6 +112,8 @@ export class VirtualDocument extends VNode {
     this._imageInflight = new Map();
     this._hidden = false;
     this._visibilityState = 'visible';
+    this._currentScriptStack = [];
+    this._currentScript = null;
     this.fonts = createFontFaceSet();
     this.fullscreenElement = null;
     this.fullscreenEnabled = true;
@@ -134,6 +143,58 @@ export class VirtualDocument extends VNode {
     this._clearDirty();
   }
   get nodeTypeName() { return 'DOCUMENT_NODE'; }
+  // ---- currentScript（M768）：宿主脚本执行栈，见文件头注 ----
+  get currentScript() {
+    if (!this._currentScriptStack) this._currentScriptStack = [];
+    return this._currentScriptStack.length ? this._currentScriptStack[this._currentScriptStack.length - 1] : null;
+  }
+  set currentScript(_value) {}
+  _acceptedCurrentScript(el) {
+    if (!el || typeof el !== 'object' || el.nodeType !== 1 || el._tagLower !== 'script' || el._svgNamespace === true) return null;
+    if (el.ownerDocument !== null && el.ownerDocument !== undefined && el.ownerDocument !== this) {
+      throw new TypeError('currentScript element belongs to a different document');
+    }
+    return el;
+  }
+  _syncCurrentScript() {
+    this._currentScript = this.currentScript;
+    return this._currentScript;
+  }
+  enterScript(el) {
+    if (!this._currentScriptStack) this._currentScriptStack = [];
+    const accepted = this._acceptedCurrentScript(el);
+    this._currentScriptStack.push(accepted);
+    return this._syncCurrentScript();
+  }
+  exitScript(el) {
+    if (!this._currentScriptStack) this._currentScriptStack = [];
+    const accepted = this._acceptedCurrentScript(el);
+    const stack = this._currentScriptStack;
+    if (!stack.length || stack[stack.length - 1] !== accepted) {
+      throw new TypeError('exitScript element does not match the current script on the stack');
+    }
+    stack.pop();
+    return this._syncCurrentScript();
+  }
+  withCurrentScript(el, fn) {
+    if (typeof fn !== 'function') throw new TypeError('withCurrentScript requires a function');
+    const accepted = this._acceptedCurrentScript(el);
+    this.enterScript(accepted);
+    try {
+      const result = fn();
+      if (result && typeof result.then === 'function') {
+        return result.then(
+          (value) => { this.exitScript(accepted); return value; },
+          (err) => { this.exitScript(accepted); throw err; },
+        );
+      }
+      this.exitScript(accepted);
+      return result;
+    } catch (err) {
+      this.exitScript(accepted);
+      throw err;
+    }
+  }
   // ---- 工厂 ----
   createElement(tag) {
     const el = new VElement(tag);
