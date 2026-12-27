@@ -13,10 +13,12 @@
  * rules (`UA_DEFAULT_RULES`) and rank below every author declaration (even `*`);
  * `new StyleResolver({ uaDefaults: false })` disables them. They cover inline
  * vs block display (span/a/b/strong/em/i/kbd/small/code/label/sub/sup/mark and
- * HTML5 blocks; button/input/select/textarea inline-block), bold font-weight
- * (b/strong/h1..h6/th), heading font sizes and margins, monospace font-family
- * (kbd/code/pre/samp), and basic margins (p/headings/ul/ol/pre/blockquote/
- * figure/dl/dd/hr). Inherited properties: color, font-size, font-weight,
+ * HTML5 blocks; button/input/select/textarea inline-block), M709 table display
+ * defaults (table/caption/colgroup/col/thead/tbody/tfoot/tr/td,th -> table-*
+ * DISPLAY values; air-layout degrades them to block flow until layoutTable),
+ * bold font-weight (b/strong/h1..h6/th), heading font sizes and margins,
+ * monospace font-family (kbd/code/pre/samp), and basic margins
+ * (p/headings/ul/ol/pre/blockquote/figure/dl/dd/hr). Inherited properties: color, font-size, font-weight,
  * font-family, font-style, line-height, letter-spacing, text-align, white-space,
  * text-transform, visibility, pointer-events, text-shadow,
  * font-variant-numeric, text-stroke-width, text-stroke-color. There is no
@@ -153,6 +155,11 @@
  *     gradients stay metadata-only because fractional stop slots cannot encode
  *     them. Multi-layer lists never write `GRAD_REF` (metadata only). Single
  *     `url()` keeps `BG_IMAGE_RES_ID`; multi-URL lists stay metadata-only.
+ *     M709: conic gradients (`gradient.type === 'conic'`, repeating included)
+ *     remain complete metadata here and are never written to `GRAD_REF`; the
+ *     frozen gradient record/shader has no conic kind, so paint consumers must
+ *     not treat them as linear (air-assembly adapts them to an unsupported
+ *     metadata-only layer marker in `background-layers-adapter.mjs`).
  *
  *   resolver.getMarginAuto(node, pseudoElement?) -> { top, right, bottom, left }
  *     Returns a frozen boolean map flagging the sides whose computed margin is
@@ -347,6 +354,16 @@ const ENUM_SLOTS = Object.freeze({
     grid: DISPLAY.GRID,
     'inline-grid': DISPLAY.INLINE_GRID,
     contents: DISPLAY.CONTENTS,
+    table: DISPLAY.TABLE,
+    'inline-table': DISPLAY.INLINE_TABLE,
+    'table-row-group': DISPLAY.TABLE_ROW_GROUP,
+    'table-header-group': DISPLAY.TABLE_HEADER_GROUP,
+    'table-footer-group': DISPLAY.TABLE_FOOTER_GROUP,
+    'table-row': DISPLAY.TABLE_ROW,
+    'table-cell': DISPLAY.TABLE_CELL,
+    'table-column-group': DISPLAY.TABLE_COLUMN_GROUP,
+    'table-column': DISPLAY.TABLE_COLUMN,
+    'table-caption': DISPLAY.TABLE_CAPTION,
   }],
   position: [STYLE_U32.POSITION, {
     static: POSITION.STATIC,
@@ -466,6 +483,18 @@ export const UA_DEFAULT_RULES = Object.freeze([
     { display: 'block' },
   ),
   freezeUaRule('button, input, select, textarea', { display: 'inline-block' }),
+  // M709: HTML table elements keep their CSS Display table-* types in the
+  // StyleRecord; air-layout maps every table-* display to block flow until the
+  // layoutTable mission replaces that degradation.
+  freezeUaRule('table', { display: 'table' }),
+  freezeUaRule('caption', { display: 'table-caption' }),
+  freezeUaRule('colgroup', { display: 'table-column-group' }),
+  freezeUaRule('col', { display: 'table-column' }),
+  freezeUaRule('thead', { display: 'table-header-group' }),
+  freezeUaRule('tbody', { display: 'table-row-group' }),
+  freezeUaRule('tfoot', { display: 'table-footer-group' }),
+  freezeUaRule('tr', { display: 'table-row' }),
+  freezeUaRule('td, th', { display: 'table-cell' }),
   freezeUaRule('b, strong, h1, h2, h3, h4, h5, h6, th', { 'font-weight': 'bold' }),
   freezeUaRule('h1', { 'font-size': '2em', margin: '1.34em 0' }),
   freezeUaRule('h2', { 'font-size': '1.5em', margin: '1.245em 0' }),
