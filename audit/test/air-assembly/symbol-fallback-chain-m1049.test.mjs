@@ -20,6 +20,100 @@ const EMOJI_PLANE = 0x1f600; // 😀 (outside any BMP cmap format-4 fixture; cov
 const LATIN_A = 65;
 const CJK_DIAN = 0x70b9; // 点
 
+// Minimal sfnt builder whose cmap is a single format-12 subtable (platform 3, encoding 10),
+// so astral code points (>0xFFFF) are genuinely encodable — unlike the format-4 buildTestTtf
+// fixture, whose u16 segments round-trip astral points as negative glyph ids. Each code point
+// gets its own group mapping to glyph index+1. Other tables mirror buildTestTtf's shapes.
+function buildTestTtfFormat12({ codePoints = [0x1f600], unitsPerEm = 1000 } = {}) {
+  const pushU16 = (arr, v) => { arr.push((v >>> 8) & 0xff, v & 0xff); };
+  const pushI16 = (arr, v) => pushU16(arr, v < 0 ? v + 0x10000 : v);
+  const pushU32 = (arr, v) => {
+    arr.push((v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
+  };
+  const bytesOf = (fn) => { const out = []; fn(out); return Uint8Array.from(out); };
+
+  const glyphs = [...codePoints].sort((a, b) => a - b);
+  const glyphCount = glyphs.length;
+  const subtableLength = 16 + glyphCount * 12;
+  const cmapLength = 12 + subtableLength;
+
+  const cmap = bytesOf((b) => {
+    pushU16(b, 0); pushU16(b, 1);
+    pushU16(b, 3); pushU16(b, 10); pushU32(b, 12);
+    pushU16(b, 12); pushU16(b, 0); pushU32(b, subtableLength); pushU32(b, 0); pushU32(b, glyphCount);
+    glyphs.forEach((cp, i) => { pushU32(b, cp); pushU32(b, cp); pushU32(b, i + 1); });
+  });
+
+  const head = bytesOf((b) => {
+    pushU32(b, 0x00010000); pushU32(b, 0x00010000); pushU32(b, 0); pushU32(b, 0x5f0f3cf5);
+    pushU16(b, 0x0003); pushU16(b, unitsPerEm);
+    pushU32(b, 0); pushU32(b, 0); pushU32(b, 0); pushU32(b, 0);
+    pushI16(b, 0); pushI16(b, -200); pushI16(b, 1000); pushI16(b, 800);
+    pushU16(b, 0); pushU16(b, 8); pushI16(b, 2); pushI16(b, 0); pushI16(b, 0);
+  });
+
+  const hhea = bytesOf((b) => {
+    pushU32(b, 0x00010000);
+    pushI16(b, 800); pushI16(b, -200); pushI16(b, 0);
+    pushU16(b, 1000); pushI16(b, 0); pushI16(b, 0); pushI16(b, 1000);
+    pushI16(b, 1); pushI16(b, 0); pushI16(b, 0);
+    for (let i = 0; i < 4; i += 1) pushI16(b, 0);
+    pushI16(b, 0); pushU16(b, glyphCount + 1);
+  });
+
+  const maxp = bytesOf((b) => {
+    pushU32(b, 0x00010000); pushU16(b, glyphCount + 1);
+    for (let i = 0; i < 13; i += 1) pushU16(b, 0);
+  });
+
+  const hmtx = bytesOf((b) => {
+    pushU16(b, 500); pushI16(b, 0);
+    for (let i = 0; i < glyphCount; i += 1) { pushU16(b, 600); pushI16(b, 0); }
+  });
+
+  const loca = bytesOf((b) => {
+    for (let i = 0; i <= glyphCount + 1; i += 1) pushU16(b, 0);
+  });
+
+  const kern = bytesOf((b) => { pushU16(b, 0); pushU16(b, 0); });
+
+  const tables = [
+    ['cmap', cmap],
+    ['glyf', new Uint8Array(0)],
+    ['head', head],
+    ['hhea', hhea],
+    ['hmtx', hmtx],
+    ['loca', loca],
+    ['maxp', maxp],
+    ['kern', kern],
+  ].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
+  const numTables = tables.length;
+  const headerSize = 12 + numTables * 16;
+  let total = headerSize;
+  const offsets = [];
+  for (const [, data] of tables) {
+    const aligned = (data.byteLength + 3) & ~3;
+    offsets.push(total);
+    total += aligned;
+  }
+  const out = new Uint8Array(total);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, 0x00010000, false);
+  dv.setUint16(4, numTables, false);
+  dv.setUint16(6, 64, false);
+  dv.setUint16(8, 0, false);
+  dv.setUint16(10, 0, false);
+  tables.forEach(([tag, data], i) => {
+    const rec = 12 + i * 16;
+    for (let k = 0; k < 4; k += 1) out[rec + k] = tag.charCodeAt(k);
+    dv.setUint32(rec + 8, offsets[i], false);
+    dv.setUint32(rec + 12, data.byteLength, false);
+    out.set(data, offsets[i]);
+  });
+  return out;
+}
+
 // Primary covers Latin only, NOT CJK and NOT the music/symbol code points, so the CJK chain face
 // genuinely owns the Chinese characters (a primary that also covered CJK would win by chain order,
 // as in the M979 fixture shape). Note the format-4 fixture cmap cannot encode astral code points
