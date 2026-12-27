@@ -639,6 +639,10 @@ class ShimFileSystem {
         throw coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
       }
       if (self._packageFiles.has(oldP)) throw coreErr(`cannot rename package file ${oldP}`, 'WX_SHIM_PACKAGE_READONLY');
+      // M832-r3: 包含包文件的源目录改名同样拒绝——否则种子字节
+      // 随目录迁出只读命名空间后可在新路径被覆盖（与目标侧
+      // isPackageSubtree、removeDirCore 的包子项拒绝镜像）。
+      if ([...self._packageFiles].some((pk) => pk.startsWith(oldP + '/'))) throw coreErr(`cannot rename directory containing package file ${oldP}`, 'WX_SHIM_PACKAGE_READONLY');
       if (self._packageFiles.has(newP)) throw coreErr(`cannot overwrite package file ${newP}`, 'WX_SHIM_PACKAGE_READONLY');
       if (isPackageSubtree(newP)) throw coreErr(`cannot rename into package directory ${newP}`, 'WX_SHIM_PACKAGE_READONLY');
       if (newP.startsWith(oldP + '/')) throw coreErr(`cannot rename ${oldP} into its own subtree ${newP}`, 'WX_SHIM_INVALID_ARGUMENT');

@@ -100,6 +100,59 @@ Verification (round 2, real exit codes from worktree `audit/`):
   above covers the touched module; 【未证实待验】 for the whole-repo
   suite at this tip).
 
+## Round-3 fix (review `rev-m832-r2` p2-1items, residual mirror of r1 P2-2)
+
+`renameEntryCore` guarded the package-subtree DESTINATION but not a
+package-containing SOURCE tree. Both reviewer probes reproduced before the
+fix (all 【代码实证】):
+
+- (a) dual-seeded (`files` + `packageFiles` both carry
+  `games/audit-smoke/game.js`): `renameSync('games/audit-smoke','elsewhere')`
+  succeeded, the seeded bytes moved to `elsewhere/game.js`, and a subsequent
+  `writeFileSync('elsewhere/game.js', ...)` SUCCEEDED — the package asset
+  became writable once moved outside the package namespace.
+- (b) packageOnly: after `mkdirSync('games/manual')`,
+  `renameSync('games','moved')` succeeded and
+  `writeFileSync('moved/audit-smoke/game.js', ...)` succeeded at the new path
+  (package lookup at the new path is lost, `FILE_NOT_FOUND`).
+
+Fix (`wx-env.mjs`, `renameEntryCore`, pre-mutation): reject when any package
+file lies under `oldP/` (`pk.startsWith(oldP + '/')`) with
+`WX_SHIM_PACKAGE_READONLY` ("cannot rename directory containing package
+file ..."), mirroring the destination guard and the existing
+`removeDirCore` package-child refusal. It sits next to the exact-path
+`_packageFiles.has(oldP)` guard, so both async (fail callback) and sync
+(`renameSync:fail ...` throw) faces route through the same core.
+
+Honest bound (not claimed otherwise): this closes the ancestor-rename escape
+only. The shim namespace is flat path-keyed (`writeFileSync` checks exact
+`_packageFiles` membership), so unrelated collisions at paths that merely
+textually coincide are out of scope here; no namespace redesign was attempted.
+
+Tests: `audit/test/platform-wx/wx-env-m832-round3.test.mjs` (new, 2 tests):
+dual-seeded parent-dir rename (async + sync) and higher-ancestor `games`
+rename refused with package bytes/path survival (nothing at `elsewhere/...`
+or `moved/...`, `PKGBYTES` intact, original path still read-only);
+packageOnly `games` -> `moved` and `games/audit-smoke` -> `elsewhere` refused
+(async + sync), package path survives in place and stays read-only.
+
+Verification (round 3, real exit codes from worktree `audit/`):
+
+- Probe `out/m832-platform-wx/probe-r3.mjs` (temporary, not committed):
+  pre-fix both cons succeeded+overwrite; post-fix both renames
+  `WX_SHIM_PACKAGE_READONLY`, `elsewhere/game.js` `FILE_NOT_FOUND`,
+  dual bytes `PKGBYTES` intact, original path still read-only.
+- Directed suite after fix: `node --test test/platform-wx/*.test.mjs` ->
+  **248 pass / 0 fail, exit 0** (246 + 2 new; wx-level counts unchanged
+  44/76, re-verified by the M777/M803/M832 surface pins in the same run).
+- Mutation teeth: disabling the new source-ancestor guard
+  (`false && ...`) turns BOTH round-3 tests red (0 pass / 2 fail, exit 1);
+  file restored byte-identical (`cmp` clean); full directed suite re-run
+  after restore -> 248/248 exit 0.
+- Hygiene: zero `node:` imports kept; LF only; `git diff --check` clean;
+  full `npm test` not run (directed suite covers the touched module;
+  whole-repo suite at this tip remains 【未证实待验】).
+
 ## Follow-ups worth a new mission (not done here)
 
 - F1 (residual, carried): `fontVariantNumeric`/`fontFeatureSettings`
