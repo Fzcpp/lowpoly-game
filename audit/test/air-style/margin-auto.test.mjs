@@ -387,6 +387,98 @@ test('margin auto works with array and object declaration forms plus camelCase s
   assert.deepEqual(r.getMarginAuto(d), { top: false, right: true, bottom: false, left: false });
 });
 
+test('valid non-parseLength length units override auto margins (2ch/12pt/vmin regression)', () => {
+  const units = ['2ch', '12pt', '1in', '5vmin', '3ex', '1cm', '10mm', '2pc', '5vmax', '3svw', '2dvh', '1q', '2lh', '1cap', '1ic', '2vi', '2vb', '2lvh', '3svh', '1rlh'];
+  for (const unitValue of units) {
+    const r = new StyleResolver();
+    r.setRules([
+      { selector: '.a', declarations: { margin: '0 auto' } },
+      { selector: '.b', declarations: { marginLeft: unitValue } },
+    ]);
+    const node = el('div', { className: 'a b' });
+    r.resolveTree(node, { viewport: VP });
+    assert.equal(r.getMarginAuto(node).left, false, `margin-left: ${unitValue} must win over margin: 0 auto`);
+    assert.equal(r.getMarginAuto(node).right, true, `margin-right from margin: 0 auto stays auto with margin-left: ${unitValue}`);
+  }
+  const r2 = new StyleResolver();
+  r2.setRules([{ selector: '.a', declarations: { margin: '1ch 2pt 3vmin 4ex' } }]);
+  const n2 = el('div', { className: 'a' });
+  const res2 = r2.resolveTree(n2, { viewport: VP });
+  assert.deepEqual(r2.getMarginAuto(n2), ALL_FALSE);
+  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(res2.styles.get(n2), STYLE_U32[s])), [0, 0, 0, 0]);
+  const r3 = new StyleResolver();
+  r3.setRules([{ selector: '.a', declarations: { margin: 'calc(2ch + 1px) auto' } }]);
+  const n3 = el('div', { className: 'a' });
+  r3.resolveTree(n3, { viewport: VP });
+  assert.deepEqual(r3.getMarginAuto(n3), { top: false, right: true, bottom: false, left: true });
+});
+
+test('StyleRecord margin float slots keep base winners for non-auto extended units (12pt parity)', () => {
+  const r = new StyleResolver();
+  r.setRules([
+    { selector: '.x', declarations: { margin: '10px' } },
+    { selector: '.x', declarations: { marginLeft: '12pt' } },
+  ]);
+  const x = el('div', { className: 'x' });
+  const res = r.resolveTree(x, { viewport: VP });
+  const rec = res.styles.get(x);
+  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(rec, STYLE_U32[s])), [10, 10, 10, 0]);
+  assert.deepEqual(r.getMarginAuto(x), ALL_FALSE);
+
+  const r2 = new StyleResolver();
+  r2.setRules([
+    { selector: '.y', declarations: { margin: '10px' } },
+    { selector: '.y', declarations: { marginTop: '2ch', marginRight: '5vmin' } },
+  ]);
+  const y = el('div', { className: 'y' });
+  const res2 = r2.resolveTree(y, { viewport: VP });
+  const rec2 = res2.styles.get(y);
+  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(rec2, STYLE_U32[s])), [0, 0, 10, 10]);
+});
+
+test('revert and revert-layer reset auto margins like unset for non-inherited margin', () => {
+  for (const kw of ['revert', 'revert-layer', 'REVERT']) {
+    const r = new StyleResolver();
+    r.setRules([{ selector: '.a', declarations: { margin: '0 auto', marginLeft: kw } }]);
+    const node = el('div', { className: 'a', style: { margin: kw } });
+    r.resolveTree(node, { viewport: VP });
+    assert.deepEqual(r.getMarginAuto(node), ALL_FALSE, `inline margin: ${kw} must reset auto margins`);
+
+    const r2 = new StyleResolver();
+    r2.setRules([
+      { selector: '.a', declarations: { margin: '0 auto' } },
+      { selector: '.a', declarations: { marginLeft: kw } },
+    ]);
+    const n2 = el('div', { className: 'a' });
+    const res2 = r2.resolveTree(n2, { viewport: VP });
+    assert.deepEqual(r2.getMarginAuto(n2), { top: false, right: true, bottom: false, left: false }, `margin-left: ${kw} must reset left auto`);
+    assert.equal(f(res2.styles.get(n2), STYLE_U32.ML), 0);
+    assert.equal(f(res2.styles.get(n2), STYLE_U32.MR), 0);
+  }
+  const r3 = new StyleResolver();
+  r3.setRules([
+    { selector: '.a', declarations: { margin: '0 auto', '--m': 'revert' } },
+    { selector: '.a', declarations: { marginLeft: 'var(--m)' } },
+  ]);
+  const n3 = el('div', { className: 'a' });
+  r3.resolveTree(n3, { viewport: VP });
+  assert.equal(r3.getMarginAuto(n3).left, false);
+  assert.equal(r3.getMarginAuto(n3).right, true);
+});
+
+test('unknown margin units and unitless non-zero stay invalid over auto margins', () => {
+  for (const bad of ['12zz', '10', 'banana']) {
+    const r = new StyleResolver();
+    r.setRules([
+      { selector: '.a', declarations: { margin: '0 auto' } },
+      { selector: '.b', declarations: { marginLeft: bad } },
+    ]);
+    const node = el('div', { className: 'a b' });
+    r.resolveTree(node, { viewport: VP });
+    assert.equal(r.getMarginAuto(node).left, true, `margin-left: ${bad} must be ignored`);
+  }
+});
+
 test('getMarginAuto coexists with other side tables and does not change them', () => {
   const r = new StyleResolver();
   r.setRules([

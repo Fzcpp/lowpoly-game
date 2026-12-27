@@ -409,6 +409,29 @@ test('getPseudoContent returns null for non-matching selectors and removed nodes
   assert.equal(r.getPseudoContent(other, '::before', { viewport: VP }), null);
 });
 
+test('getPseudoContent treats revert and revert-layer as no content like unset', () => {
+  for (const kw of ['revert', 'revert-layer', 'REVERT']) {
+    const r = new StyleResolver();
+    r.setRules([
+      { selector: '.x::before', declarations: { content: '"BASE"' } },
+      { selector: '#y.x::before', declarations: { content: kw } },
+    ]);
+    const x = el('div', { className: 'x', id: 'y' });
+    r.resolveTree(x, { viewport: VP });
+    r.resolvePseudo(x, '::before', { viewport: VP });
+    assert.equal(r.getPseudoContent(x, '::before'), null, `content: ${kw} must revert to no content`);
+  }
+  const r2 = new StyleResolver();
+  r2.setRules([
+    { selector: '.x::before', declarations: { content: '"BASE"' } },
+    { selector: '.x::before', declarations: { content: 'unset' } },
+  ]);
+  const y = el('div', { className: 'x' });
+  r2.resolveTree(y, { viewport: VP });
+  r2.resolvePseudo(y, '::before', { viewport: VP });
+  assert.equal(r2.getPseudoContent(y, '::before'), null);
+});
+
 test('getPseudoContent returns the cached content record until recomputation', () => {
   const r = new StyleResolver();
   r.setRules([{ selector: '.x::before', declarations: { content: '"STABLE"' } }]);

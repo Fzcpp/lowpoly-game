@@ -826,7 +826,9 @@ function buildLonghandMap(sortedWinners, lookup) {
     value = value.trim();
     if (!value) continue;
     let lower = value.toLowerCase();
-    if (lower === 'unset') lower = INHERITED_SET.has(d.prop) ? 'inherit' : 'initial';
+    if (lower === 'unset' || lower === 'revert' || lower === 'revert-layer') {
+      lower = INHERITED_SET.has(d.prop) ? 'inherit' : 'initial';
+    }
     if (lower === 'initial') {
       for (const lp of shorthandLonghands(d.prop)) {
         resetLonghands.add(lp);
@@ -1222,18 +1224,57 @@ function isSideTableCascadeProp(prop) {
   return SIDE_TABLE_CASCADE_PROPS.has(prop) || GRID_EXTRA_LONGHANDS.has(prop);
 }
 
+const MARGIN_LENGTH_UNITS = new Set([
+  'px', 'em', 'rem', '%', 'vw', 'vh',
+  'in', 'cm', 'mm', 'q', 'pt', 'pc',
+  'ch', 'ex', 'cap', 'ic', 'lh', 'rlh',
+  'vi', 'vb', 'vmin', 'vmax',
+  'svw', 'svh', 'lvw', 'lvh', 'dvw', 'dvh',
+]);
+const MARGIN_LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))([a-zA-Z%]*)$/;
+
+function isCssWideKeyword(lower) {
+  return lower === 'inherit' || lower === 'initial' || lower === 'unset'
+    || lower === 'revert' || lower === 'revert-layer';
+}
+
+const EXTENDED_CALC_UNIT_RE = /([+-]?(?:\d+\.?\d*|\.\d+))(?:svw|svh|lvw|lvh|dvw|dvh|vmin|vmax|vi|vb|in|cm|mm|q|pt|pc|ch|ex|cap|ic|lh|rlh)(?![a-zA-Z%])/gi;
+
+function substituteExtendedLengthUnits(expression) {
+  if (typeof expression !== 'string') return null;
+  let changed = false;
+  const result = expression.replace(EXTENDED_CALC_UNIT_RE, (match, num) => {
+    changed = true;
+    return `${num}px`;
+  });
+  return changed ? result : null;
+}
+
 function isValidMarginValue(value, filterOpts) {
   const text = typeof value === 'string' ? value.trim() : String(value);
   if (!text) return false;
   if (text.toLowerCase() === 'auto') return true;
   const len = parseLength(text);
-  if (!len || len.unit === 'none') return false;
+  if (len && len.unit === 'none') return false;
+  if (!len) {
+    const m = MARGIN_LENGTH_RE.exec(text);
+    if (!m) return false;
+    const num = Number(m[1]);
+    if (!Number.isFinite(num)) return false;
+    const unit = m[2].toLowerCase();
+    if (unit === '') return num === 0;
+    return MARGIN_LENGTH_UNITS.has(unit);
+  }
   if (len.unit === 'calc') {
     const baseCtx = filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : {};
     const viewport = baseCtx.viewport && typeof baseCtx.viewport === 'object' ? baseCtx.viewport : {};
     const percentBase = Number.isFinite(Number(viewport.width)) ? Number(viewport.width) : baseCtx.percentBase;
     const res = evaluateCalc(len.expression, { ...baseCtx, percentBase });
-    return !!(res && res.unit === 'px' && Number.isFinite(res.value));
+    if (res && res.unit === 'px' && Number.isFinite(res.value)) return true;
+    const substituted = substituteExtendedLengthUnits(len.expression);
+    if (substituted === null) return false;
+    const retry = evaluateCalc(substituted, { ...baseCtx, percentBase });
+    return !!(retry && retry.unit === 'px' && Number.isFinite(retry.value));
   }
   return Number.isFinite(len.value);
 }
@@ -1643,7 +1684,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
         value = value.trim();
         if (!value) continue;
         const lowerColor = value.toLowerCase();
-        if (lowerColor === 'inherit' || lowerColor === 'initial' || lowerColor === 'unset') {
+        if (isCssWideKeyword(lowerColor)) {
           accepted.set(prop, d);
           continue;
         }
@@ -1663,7 +1704,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       value = value.trim();
       if (!value) continue;
       const lower = value.toLowerCase();
-      if (lower === 'inherit' || lower === 'initial' || lower === 'unset') {
+      if (isCssWideKeyword(lower)) {
         accepted.set(prop, d);
         continue;
       }
