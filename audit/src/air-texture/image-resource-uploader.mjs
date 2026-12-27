@@ -383,23 +383,20 @@ export function createImageResourceUploader(options = {}) {
   }
 
   function decodedForImg(img) {
-    if (!doc || !isObjectLike(img)) return null;
-    // Resolve the doc's own entry for this img's src first: the vnode loader
-    // and cache-hit paths store the cache entry itself on img._decodedImage
-    // (and getDecodedImageFor returns it first), so identity with the doc
-    // entry is what marks an img as doc-sourced. A node-local _decodedImage
-    // that the doc does not resolve for the src is the img's own bytes.
+    if (!isObjectLike(img)) return null;
+    // Resolve the doc's own entry for this img's src first: whenever the doc
+    // resolves an entry for the src, that entry is the upload source, even
+    // if img._decodedImage still holds superseded bytes (real
+    // getDecodedImageFor echoes _decodedImage first, so its result must not
+    // outrank the cache entry for the src). With no doc attached, a
+    // node-local _decodedImage is the only source and counts as explicit.
     const src = srcOfImg(img);
-    if (src) {
+    if (doc && src) {
       const fromDoc = decodeFromDoc(src);
-      if (fromDoc) {
-        return img._decodedImage && img._decodedImage !== fromDoc
-          ? (typeof doc.getDecodedImageFor === 'function' ? doc.getDecodedImageFor(img) || fromDoc : fromDoc)
-          : fromDoc;
-      }
+      if (fromDoc) return fromDoc;
     }
     if (img._decodedImage) return img._decodedImage;
-    if (typeof doc.getDecodedImageFor === 'function') {
+    if (doc && typeof doc.getDecodedImageFor === 'function') {
       const decoded = doc.getDecodedImageFor(img);
       if (decoded) return decoded;
     }
@@ -466,34 +463,19 @@ export function createImageResourceUploader(options = {}) {
       return { src, decoded: decodeFromDoc(src), origin: 'doc' };
     }
     const img = srcOrImg;
-    // Classify by data source, not by the mere presence of _decodedImage:
-    // the vnode loader and cache-hit paths set img._decodedImage to the very
-    // object stored in the doc image cache, so those imgs are doc-sourced.
-    // A node-local _decodedImage the doc does not resolve for the src is
-    // explicit. When the doc resolves an entry for the src, origin is 'doc'
-    // and the resolved entry is the upload source (a distinct node-local
-    // _decodedImage is only preferred when getDecodedImageFor returns it
-    // from a doc that knows the node, and then only if the doc cache has no
-    // entry for the src at all).
+    // Classify by the doc cache, not by node-local bytes: whenever the doc
+    // resolves an entry for the img src, that entry is the upload source
+    // with origin 'doc' (fromDoc true, refreshable by syncFromDoc and
+    // prunable after cache eviction), even if img._decodedImage still holds
+    // superseded bytes. Real getDecodedImageFor echoes _decodedImage first,
+    // so it must never outrank the cache entry for the src. Only when the
+    // doc resolves nothing for the src does a node-local _decodedImage count
+    // as an explicit upload; the getDecodedImageFor fallback below covers
+    // docs that resolve by node rather than by src.
     if (doc) {
       const srcOfNode = srcOfImg(img);
       const docEntry = srcOfNode ? decodeFromDoc(srcOfNode) : null;
       if (docEntry) {
-        const nodeEntry = isObjectLike(img) && img._decodedImage ? img._decodedImage : null;
-        if (nodeEntry && nodeEntry !== docEntry) {
-          const viaDoc = typeof doc.getDecodedImageFor === 'function'
-            ? doc.getDecodedImageFor(img)
-            : null;
-          if (viaDoc && viaDoc === nodeEntry) {
-            return {
-              src: srcOfNode || (isObjectLike(viaDoc) && viaDoc.src != null ? String(viaDoc.src) : ''),
-              decoded: viaDoc,
-              origin: 'explicit',
-            };
-          }
-        } else if (nodeEntry === docEntry) {
-          return { src: srcOfNode, decoded: docEntry, origin: 'doc' };
-        }
         return { src: srcOfNode, decoded: docEntry, origin: 'doc' };
       }
       if (isObjectLike(img) && img._decodedImage) {
