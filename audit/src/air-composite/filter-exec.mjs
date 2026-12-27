@@ -226,6 +226,38 @@ function clamp01(value) {
   return value < 0 ? 0 : value > 1 ? 1 : value;
 }
 
+function safeGetValue(obj, key) {
+  try {
+    return { ok: true, value: obj != null ? obj[key] : undefined };
+  } catch (err) {
+    return { ok: false, error: err };
+  }
+}
+
+function collectionLengthOrThrow(collection, label) {
+  const lenRes = safeGetValue(collection, 'length');
+  if (!lenRes.ok) {
+    throw fail(
+      ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+      `${label}: drop-shadow collection could not be read: ${lenRes.error && lenRes.error.message ? lenRes.error.message : String(lenRes.error)}`,
+      { shadow: collection },
+      lenRes.error,
+      RangeError,
+    );
+  }
+  const lenNum = Number(lenRes.value);
+  if (!Number.isFinite(lenNum) || lenNum < 0) {
+    throw fail(
+      ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+      `${label}: drop-shadow collection length must be finite, got ${String(lenRes.value)}`,
+      { shadow: collection },
+      undefined,
+      RangeError,
+    );
+  }
+  return Math.floor(lenNum);
+}
+
 function isValidFboPool(pool) {
   return isObjectLike(pool)
     && typeof pool.acquire === 'function'
@@ -1021,13 +1053,29 @@ function parseShadowValue(value, label) {
     blur = lengths.length === 3 ? lengths[2] : 0;
     colorRaw = color;
   } else if (value && typeof value === 'object') {
-    dx = strictNum(value.offsetX !== undefined ? value.offsetX : (value.dx !== undefined ? value.dx : value.x));
-    dy = strictNum(value.offsetY !== undefined ? value.offsetY : (value.dy !== undefined ? value.dy : value.y));
-    blur = strictNum(value.blur !== undefined ? value.blur : (value.blurRadius !== undefined ? value.blurRadius : 0));
+    const readShadowField = (keys, fallback) => {
+      for (const key of keys) {
+        const res = safeGetValue(value, key);
+        if (!res.ok) {
+          throw fail(
+            ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+            `${label}: drop-shadow field '${key}' could not be read: ${res.error && res.error.message ? res.error.message : String(res.error)}`,
+            { shadow: value },
+            res.error,
+            RangeError,
+          );
+        }
+        if (res.value !== undefined) return res.value;
+      }
+      return fallback;
+    };
+    dx = strictNum(readShadowField(['offsetX', 'dx', 'x'], undefined));
+    dy = strictNum(readShadowField(['offsetY', 'dy', 'y'], undefined));
+    blur = strictNum(readShadowField(['blur', 'blurRadius'], 0));
     if (Number.isNaN(dx)) dx = 0;
     if (Number.isNaN(dy)) dy = 0;
     if (Number.isNaN(blur)) blur = 0;
-    colorRaw = value.color !== undefined ? value.color : value.shadowColor;
+    colorRaw = readShadowField(['color', 'shadowColor'], undefined);
   } else {
     throw fail(
       ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
@@ -1047,6 +1095,21 @@ function parseShadowValue(value, label) {
     );
   }
   return { dx, dy, blur, color: normalizeShadowColor(colorRaw, label) };
+}
+
+function parseShadowValueForItem(value, label, item) {
+  try {
+    return parseShadowValue(value, label);
+  } catch (err) {
+    if (err && typeof err === 'object' && err.code === ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM) throw err;
+    throw fail(
+      ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+      `${label}: invalid drop-shadow: ${err && err.message ? err.message : String(err)}`,
+      { item },
+      err,
+      RangeError,
+    );
+  }
 }
 
 function transformRectAabb(rect, matrix) {
@@ -1141,21 +1204,80 @@ function resolveItemFilter(item, label) {
   }
   let blurPx = blurPxRaw > 0 ? blurPxRaw : 0;
   for (const fn of functions) {
-    if (fn && fn.name === 'blur' && typeof fn.value === 'number' && fn.value > 0 && blurPx <= 0) {
-      blurPx = fn.value;
+    if (!fn || typeof fn !== 'object') continue;
+    const nameRes = safeGetValue(fn, 'name');
+    if (!nameRes.ok) {
+      throw fail(
+        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+        `${label}: filter function field 'name' could not be read: ${nameRes.error && nameRes.error.message ? nameRes.error.message : String(nameRes.error)}`,
+        { item },
+        nameRes.error,
+        RangeError,
+      );
+    }
+    if (nameRes.value === 'blur' && blurPx <= 0) {
+      const valueRes = safeGetValue(fn, 'value');
+      if (valueRes.ok && typeof valueRes.value === 'number' && valueRes.value > 0) {
+        blurPx = valueRes.value;
+      }
     }
   }
   const shadows = [];
   for (const fn of functions) {
-    if (!fn || fn.name !== 'drop-shadow') continue;
-    shadows.push(parseShadowValue(fn.value, label));
+    if (!fn || typeof fn !== 'object') continue;
+    const nameRes = safeGetValue(fn, 'name');
+    if (!nameRes.ok) {
+      throw fail(
+        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+        `${label}: filter function field 'name' could not be read: ${nameRes.error && nameRes.error.message ? nameRes.error.message : String(nameRes.error)}`,
+        { item },
+        nameRes.error,
+        RangeError,
+      );
+    }
+    if (nameRes.value !== 'drop-shadow') continue;
+    const valueRes = safeGetValue(fn, 'value');
+    if (!valueRes.ok) {
+      throw fail(
+        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+        `${label}: drop-shadow field 'value' could not be read: ${valueRes.error && valueRes.error.message ? valueRes.error.message : String(valueRes.error)}`,
+        { item },
+        valueRes.error,
+        RangeError,
+      );
+    }
+    shadows.push(parseShadowValueForItem(valueRes.value, label, item));
   }
-  if (Array.isArray(item.filter)) {
-    for (const entry of item.filter) {
+  const itemFilterRes = safeGetValue(item, 'filter');
+  if (itemFilterRes.ok && Array.isArray(itemFilterRes.value)) {
+    const chain = itemFilterRes.value;
+    const chainLen = collectionLengthOrThrow(chain, label);
+    for (let i = 0; i < chainLen; i += 1) {
+      const entryRes = safeGetValue(chain, i);
+      if (!entryRes.ok) {
+        throw fail(
+          ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+          `${label}: filter chain entry ${i} could not be read: ${entryRes.error && entryRes.error.message ? entryRes.error.message : String(entryRes.error)}`,
+          { item },
+          entryRes.error,
+          RangeError,
+        );
+      }
+      const entry = entryRes.value;
       if (!entry || typeof entry !== 'object') continue;
-      const type = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : '';
+      const typeRes2 = safeGetValue(entry, 'type');
+      if (!typeRes2.ok) {
+        throw fail(
+          ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+          `${label}: filter chain entry ${i} field 'type' could not be read: ${typeRes2.error && typeRes2.error.message ? typeRes2.error.message : String(typeRes2.error)}`,
+          { item },
+          typeRes2.error,
+          RangeError,
+        );
+      }
+      const type = typeof typeRes2.value === 'string' ? typeRes2.value.trim().toLowerCase() : '';
       if (type === 'drop-shadow' || type === 'drop_shadow' || type === 'dropshadow') {
-        shadows.push(parseShadowValue(entry, label));
+        shadows.push(parseShadowValueForItem(entry, label, item));
       }
     }
   }
@@ -1388,12 +1510,20 @@ function computeFilterRegion(item, context) {
     const y1 = Math.max(extentCss[1] + extentCss[3], extentCss[1] + extentCss[3] + dy1);
     extentCss = [x0, y0, x1 - x0, y1 - y0];
   };
+  const blurReachCss = (blurValue) => {
+    const b = Number.isFinite(blurValue) && blurValue > 0 ? blurValue : 0;
+    if (b <= 0) return 2;
+    const sigma = b / 2;
+    const kernelRadius = Math.min(64, Math.ceil(sigma * 3));
+    const kawaseFootprint = Math.ceil(b * 1.5);
+    return Math.max(kernelRadius, kawaseFootprint) + 2;
+  };
   if (blurCss > 0) {
-    const reach = Math.ceil(blurCss * 1.5) + 2;
+    const reach = blurReachCss(blurCss);
     growBy(-reach, -reach, reach, reach);
   }
   for (const shadow of filter.shadows) {
-    const reach = Math.ceil(shadow.blur * 1.5) + 2;
+    const reach = blurReachCss(shadow.blur);
     const sx0 = contentCss[0] + shadow.dx - reach;
     const sy0 = contentCss[1] + shadow.dy - reach;
     const sx1 = contentCss[0] + contentCss[2] + shadow.dx + reach;
@@ -2573,16 +2703,19 @@ export function createElementFilterPass(options = {}) {
             }
             const dxPx = Math.round(shadow.dx * scales.scale);
             const dyPx = Math.round(shadow.dy * scales.scale);
+            const shadowViewportX = subViewport[0] + dxPx;
+            const shadowViewportY = subViewport[1] - dyPx;
             bindTarget();
+            callIf(gl, 'enable', enumOf(gl, 'BLEND'));
             callIf(gl, 'viewport',
-              subViewport[0] + dxPx, subViewport[1] + dyPx, rw, rh);
+              shadowViewportX, shadowViewportY, rw, rh);
             callIf(gl, 'useProgram', programs.shadow);
             callIf(gl, 'activeTexture', texture0);
             callIf(gl, 'bindTexture', textureTarget, shadowWorking.texture);
             setU.i1(programs.shadow, 'u_texture', 0);
             setU.f4(programs.shadow, 'u_uvRect', shadowWorking.uvRect);
             setU.f4(programs.shadow, 'u_shadowColor', shadow.color);
-            setU.f1(programs.shadow, 'u_shadowAlpha', geo.opacity * shadow.color[3]);
+            setU.f1(programs.shadow, 'u_shadowAlpha', clamp01(geo.opacity) * clamp01(geo.filterAlpha) * clamp01(shadow.color[3]));
             if (typeof gl.bindVertexArray === 'function') {
               const vao = resolveDefaultVao();
               callIf(gl, 'bindVertexArray', vao || null);
@@ -2645,6 +2778,7 @@ export function createElementFilterPass(options = {}) {
 
           const groupProgram = programs.groupLayer;
           bindTarget();
+          callIf(gl, 'enable', enumOf(gl, 'BLEND'));
           callIf(gl, 'useProgram', groupProgram);
           if (typeof gl.bindVertexArray === 'function') {
             const vao = resolveDefaultVao();
