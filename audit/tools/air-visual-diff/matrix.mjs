@@ -1,0 +1,754 @@
+/**
+ * Multi-game / multi-viewport matrix runner for the AIR visual-diff tool (M608).
+ *
+ * Runs the existing single-cell orchestrator `runVisualDiffCompare`
+ * (`compare.mjs`) once per (gameId x viewport) cell, sequentially and in a
+ * deterministic order, and folds the per-cell reports into one deterministic
+ * matrix summary (`air-visual-diff-matrix/1`). Capture/diff failures are
+ * fail-closed per cell: the cell is recorded with `pass: false` and the run
+ * continues; the matrix `pass` is false and the CLI exits 1 if any cell
+ * failed. Usage/config defects (invalid game id, duplicate cell, malformed
+ * viewport, colliding output layout) throw `UsageConfigError` before any
+ * capture starts and write nothing (CLI exit 2 semantics inherited).
+ *
+ *   node tools/air-visual-diff/matrix.mjs --games brick-breaker,fruit-ninja
+ *     --viewports 1000x900@1,800x600@1 [--out-dir <out/...>] [shared flags...]
+ *
+ * Per-cell options (mutually exclusive, both fail closed):
+ *   - Capture mode (default): every cell captures via the injected/default
+ *     Chrome CDP + AIR sample runner. `--no-air` is forwarded.
+ *   - Offline mode: `--pairs` JSON map `{"<gameId>|<W>x<H>@<dpr>": {"original": png, "air": png}}`
+ *     (or a JSON file path via `--pairs-file`) supplies both screenshots per
+ *     cell; cells missing from the map fail closed without launching Chrome.
+ *     `--original/--air` from `compare.mjs` are not accepted here.
+ *
+ * Outputs: each cell writes under `<outDir>/<gameId>/<label>/` via the normal
+ * compare guards (label = `WxH at dpr`, e.g. `1000x900@1`); the matrix report
+ * and HTML summary land at `<outDir>/matrix-report.json` / `matrix-report.html`.
+ * The summary contains no timestamps, no absolute host paths and no random
+ * values: cells are sorted by (gameId, width, height, dpr), keys are sorted
+ * by `stableStringify`, and totals are order-independent aggregates.
+ *
+ * In-process API: `runVisualDiffMatrix(options, deps)` injects `deps.runCompareFn`
+ * (default `runVisualDiffCompare`) so tests never launch Chrome.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  runVisualDiffCompare,
+  resolveCompareOutputPaths,
+  assertComparePathsAllowed,
+  UsageConfigError,
+} from './compare.mjs';
+import { canonicalizePathForGuardNative } from './capture.mjs';
+import { assertVisualDiffPathAllowed } from './capture.mjs';
+import { stableStringify } from './report.mjs';
+import { validateGameId, AUDIT_ROOT } from '../air-sample-runner/serve-sample.mjs';
+
+export const MODULE_PATH = fileURLToPath(import.meta.url);
+export const MATRIX_SCHEMA = 'air-visual-diff-matrix/1';
+export const MATRIX_SCHEMA_VERSION = 1;
+
+const VIEWPORT_PATTERN = /^(\d+)x(\d+)@(\d+(?:\.\d+)?)$/;
+
+function isObjectLike(v) {
+  return v !== null && typeof v === 'object';
+}
+
+function wrapUsage(err) {
+  if (err instanceof UsageConfigError) return err;
+  return new UsageConfigError(err && err.message ? err.message : String(err));
+}
+
+/** Canonical cell label, e.g. `1000x900@1` (dpr rendered without trailing zeros). */
+export function formatViewportLabel(viewport) {
+  const dpr = Number(viewport.dpr);
+  return `${viewport.width}x${viewport.height}@${Number.isInteger(dpr) ? String(dpr) : String(dpr)}`;
+}
+
+/**
+ * Normalize one viewport spec: `{ width, height, dpr }` object, a
+ * `WxH` / `WxH@dpr` string, or a `[width, height, dpr?]` array. Display
+ * dimensions must be positive integers; dpr must be finite > 0.
+ */
+export function normalizeViewportSpec(raw, label = 'viewport') {
+  let width;
+  let height;
+  let dpr;
+  if (typeof raw === 'string') {
+    const text = raw.trim();
+    const m = VIEWPORT_PATTERN.exec(text) || /^(\d+)x(\d+)$/.exec(text);
+    if (!m) {
+      throw new UsageConfigError(`${label} must be "WxH" or "WxH@dpr" with positive integer dimensions, got ${JSON.stringify(raw)}`);
+    }
+    width = Number(m[1]);
+    height = Number(m[2]);
+    dpr = m[3] === undefined ? 1 : Number(m[3]);
+  } else if (Array.isArray(raw)) {
+    if (raw.length < 2 || raw.length > 3) {
+      throw new UsageConfigError(`${label} array must be [width, height] or [width, height, dpr], got ${JSON.stringify(raw)}`);
+    }
+    width = Number(raw[0]);
+    height = Number(raw[1]);
+    dpr = raw.length === 3 ? Number(raw[2]) : 1;
+  } else if (isObjectLike(raw)) {
+    width = raw.width === undefined || raw.width === null ? 1000 : Number(raw.width);
+    height = raw.height === undefined || raw.height === null ? 900 : Number(raw.height);
+    dpr = raw.dpr === undefined || raw.dpr === null ? 1 : Number(raw.dpr);
+  } else {
+    throw new UsageConfigError(`${label} must be an object, "WxH[@dpr]" string, or [width, height, dpr?] array, got ${JSON.stringify(raw)}`);
+  }
+  if (!Number.isInteger(width) || width <= 0) {
+    throw new UsageConfigError(`${label} width must be a positive integer, got ${width}`);
+  }
+  if (!Number.isInteger(height) || height <= 0) {
+    throw new UsageConfigError(`${label} height must be a positive integer, got ${height}`);
+  }
+  if (typeof dpr !== 'number' || !Number.isFinite(dpr) || dpr <= 0) {
+    throw new UsageConfigError(`${label} dpr must be a finite number > 0, got ${dpr}`);
+  }
+  return { width, height, dpr };
+}
+
+/**
+ * Normalize the game list: array of ids or a comma-separated string.
+ * Ids are validated with `validateGameId`; duplicates are a usage refusal.
+ */
+export function normalizeGameList(raw) {
+  let entries;
+  if (raw === undefined || raw === null) {
+    entries = ['brick-breaker'];
+  } else if (typeof raw === 'string') {
+    entries = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  } else if (Array.isArray(raw)) {
+    entries = raw.map((v) => (typeof v === 'string' ? v.trim() : v)).filter((v) => v !== '');
+  } else {
+    throw new UsageConfigError(`games must be a comma-separated string or an array, got ${typeof raw}`);
+  }
+  if (entries.length === 0) {
+    throw new UsageConfigError('games list must not be empty');
+  }
+  const seen = new Set();
+  const out = [];
+  for (const entry of entries) {
+    let gameId;
+    try {
+      gameId = validateGameId(String(entry));
+    } catch (err) {
+      throw wrapUsage(err);
+    }
+    if (seen.has(gameId)) {
+      throw new UsageConfigError(`duplicate game in matrix: ${gameId}`);
+    }
+    seen.add(gameId);
+    out.push(gameId);
+  }
+  return out;
+}
+
+/**
+ * Normalize the viewport list: array of specs/strings or a comma-separated
+ * `WxH@dpr,...` string. Duplicate (width, height, dpr) cells are refused.
+ */
+export function normalizeViewportList(raw) {
+  let entries;
+  if (raw === undefined || raw === null) {
+    entries = [{ width: 1000, height: 900, dpr: 1 }];
+  } else if (typeof raw === 'string') {
+    const text = raw.trim();
+    entries = text === '' ? [] : text.split(',').map((s) => s.trim()).filter(Boolean);
+  } else if (Array.isArray(raw)) {
+    entries = raw;
+  } else {
+    throw new UsageConfigError(`viewports must be a comma-separated string or an array, got ${typeof raw}`);
+  }
+  if (entries.length === 0) {
+    throw new UsageConfigError('viewports list must not be empty');
+  }
+  const seen = new Map();
+  const out = [];
+  for (const entry of entries) {
+    const vp = normalizeViewportSpec(entry);
+    const key = formatViewportLabel(vp);
+    if (seen.has(key)) {
+      throw new UsageConfigError(`duplicate viewport in matrix: ${key}`);
+    }
+    seen.set(key, vp);
+    out.push(vp);
+  }
+  return out;
+}
+
+function compareCells(a, b) {
+  if (a.gameId !== b.gameId) return a.gameId < b.gameId ? -1 : 1;
+  if (a.viewport.width !== b.viewport.width) return a.viewport.width - b.viewport.width;
+  if (a.viewport.height !== b.viewport.height) return a.viewport.height - b.viewport.height;
+  return a.viewport.dpr - b.viewport.dpr;
+}
+
+/**
+ * Build the deterministic cell plan: cartesian product of games x viewports,
+ * sorted by (gameId, width, height, dpr). Each cell carries its `label`.
+ */
+export function buildMatrixPlan(options = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  const games = normalizeGameList(opts.games !== undefined ? opts.games : opts.gameId);
+  const viewports = normalizeViewportList(opts.viewports);
+  const cells = [];
+  for (const gameId of games) {
+    for (const viewport of viewports) {
+      cells.push({ gameId, viewport, label: formatViewportLabel(viewport) });
+    }
+  }
+  cells.sort(compareCells);
+  return cells;
+}
+
+/**
+ * Resolve matrix output paths: per-cell dirs under `<outDir>/<gameId>/<label>`
+ * plus the matrix report/HTML at the outDir root. Defaults to
+ * `<audit>/out/air-visual-diff-matrix`.
+ */
+export function resolveMatrixOutputPaths(options = {}, plan = null) {
+  const opts = isObjectLike(options) ? options : {};
+  const outDir = path.resolve(
+    opts.outDir || path.join(AUDIT_ROOT, 'out', 'air-visual-diff-matrix'),
+  );
+  const cells = plan || buildMatrixPlan(opts);
+  // In capture mode each cell's AIR sample-runner report is redirected into
+  // its own cell directory (`air-sample-report.json`): the runner's default
+  // per-game report path is shared across viewports of the same game and
+  // would otherwise collide (and silently overwrite) between cells.
+  const captureMode = opts.noAir !== true && !opts.pairs && !opts.pairsFile;
+  const cellPaths = cells.map((cell) => {
+    const cellOutDir = path.join(outDir, cell.gameId, cell.label);
+    const paths = resolveCompareOutputPaths({
+      gameId: cell.gameId,
+      outDir: cellOutDir,
+      ...(captureMode ? { airRunnerReportPath: path.join(cellOutDir, 'air-sample-report.json') } : {}),
+    });
+    return { cell, outDir: cellOutDir, paths };
+  });
+  return {
+    outDir,
+    reportPath: path.resolve(opts.matrixReportPath || path.join(outDir, 'matrix-report.json')),
+    htmlPath: path.resolve(opts.matrixHtmlPath || path.join(outDir, 'matrix-report.html')),
+    cells: cellPaths,
+  };
+}
+
+function canonicalGuardKey(targetPath) {
+  return canonicalizePathForGuardNative(targetPath).toLowerCase();
+}
+
+/**
+ * Pre-flight every output path (matrix report/HTML + every per-cell compare
+ * target) before any capture starts. Collisions between distinct matrix
+ * outputs — including a per-cell target aliasing the matrix report — are
+ * usage refusals. Returns the resolved paths.
+ */
+export function assertMatrixPathsAllowed(options = {}, matrixPaths = null) {
+  const opts = isObjectLike(options) ? options : {};
+  const paths = matrixPaths || resolveMatrixOutputPaths(opts);
+  assertVisualDiffPathAllowed(paths.reportPath, guardOptionsFor(opts));
+  assertVisualDiffPathAllowed(paths.htmlPath, guardOptionsFor(opts));
+
+  const seen = new Map();
+  const claim = (name, target) => {
+    const key = canonicalGuardKey(target);
+    if (seen.has(key)) {
+      const prior = seen.get(key);
+      throw new UsageConfigError(`refusing to write colliding matrix output paths: ${name} (${target}) collides with ${prior.name} (${prior.target})`);
+    }
+    seen.set(key, { name, target });
+  };
+  claim('matrix-report', paths.reportPath);
+  claim('matrix-html', paths.htmlPath);
+  for (const { cell, paths: cellPaths } of paths.cells) {
+    const prefix = `${cell.gameId}/${cell.label}`;
+    claim(`${prefix}/report`, cellPaths.reportPath);
+    claim(`${prefix}/html`, cellPaths.htmlPath);
+    claim(`${prefix}/original-out`, cellPaths.originalOutPath);
+    claim(`${prefix}/air-out`, cellPaths.airOutPath);
+    claim(`${prefix}/diff-out`, cellPaths.diffOutPath);
+    // The sample runner's default report path is shared across games with the
+    // same id; only claim it when this matrix actually invokes the runner
+    // (capture modes), matching assertComparePathsAllowed's offline/noAir skip.
+    if (cellPaths.sampleRunnerReportPath && opts.noAir !== true && !offlinePairsActive(opts)) {
+      claim(`${prefix}/air-runner-report`, cellPaths.sampleRunnerReportPath);
+    }
+    assertComparePathsAllowed({ ...opts, gameId: cell.gameId, outDir: cellPaths.outDir }, cellPaths);
+  }
+  return paths;
+}
+
+function guardOptionsFor(opts) {
+  return { gameId: opts.gameId, gameDir: opts.gameDir, gamesRoot: opts.gamesRoot };
+}
+
+function offlinePairsActive(opts) {
+  return Boolean(opts && (opts.pairs || opts.pairsFile));
+}
+
+/**
+ * Parse the offline pairs map. Accepts a JSON string or an already-parsed
+ * object keyed by `"<gameId>|<label>"` (label = `WxH@dpr`) with
+ * `{ original, air }` PNG path values. Keys are normalized through
+ * `normalizeViewportSpec` so `1000x900` and `1000x900@1` address one cell.
+ * Unknown keys are usage refusals (fail closed on typos).
+ */
+export function parseMatrixPairs(raw, plan) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new UsageConfigError(`pairs JSON parse failed: ${err && err.message ? err.message : String(err)}`);
+    }
+  }
+  if (!isObjectLike(parsed) || Array.isArray(parsed)) {
+    throw new UsageConfigError('pairs must be a JSON object keyed by "<gameId>|<WxH@dpr>"');
+  }
+  const planKeys = new Map(plan.map((c) => [`${c.gameId}|${c.label}`, c]));
+  const out = new Map();
+  for (const [rawKey, value] of Object.entries(parsed)) {
+    const sep = rawKey.indexOf('|');
+    if (sep <= 0 || sep === rawKey.length - 1) {
+      throw new UsageConfigError(`pairs key must be "<gameId>|<WxH@dpr>", got ${JSON.stringify(rawKey)}`);
+    }
+    const gameId = rawKey.slice(0, sep);
+    let viewport;
+    try {
+      validateGameId(gameId);
+      viewport = normalizeViewportSpec(rawKey.slice(sep + 1), `pairs key ${JSON.stringify(rawKey)} viewport`);
+    } catch (err) {
+      throw wrapUsage(err);
+    }
+    const key = `${gameId}|${formatViewportLabel(viewport)}`;
+    if (!planKeys.has(key)) {
+      throw new UsageConfigError(`pairs key ${JSON.stringify(rawKey)} does not match any matrix cell`);
+    }
+    if (out.has(key)) {
+      throw new UsageConfigError(`duplicate pairs entry after normalization: ${key}`);
+    }
+    if (!isObjectLike(value) || typeof value.original !== 'string' || value.original.trim() === ''
+      || typeof value.air !== 'string' || value.air.trim() === '') {
+      throw new UsageConfigError(`pairs entry ${key} must carry non-empty "original" and "air" PNG paths`);
+    }
+    out.set(key, { original: value.original, air: value.air });
+  }
+  return out;
+}
+
+function readPairsFile(filePath) {
+  let text;
+  try {
+    text = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    throw new UsageConfigError(`pairs file unreadable: ${err && err.message ? err.message : String(err)}`);
+  }
+  return text;
+}
+
+/**
+ * Fold per-cell results into the deterministic matrix summary. Pure function
+ * of its inputs (no clock, no paths beyond caller-supplied cell reports).
+ * `cells`: `[{ gameId, label, viewport, status, report?, error? }]` where
+ * `status` is `pass` | `fail`. Totals are order-independent aggregates;
+ * `worstCell` is the failing-or-worst cell by (pass asc, diffPixels desc,
+ * gameId, label) and is `null` only for an empty matrix.
+ */
+export function buildMatrixSummary(cells = []) {
+  const list = Array.isArray(cells) ? cells : [];
+  const rows = list.map((cell) => {
+    const report = isObjectLike(cell.report) ? cell.report : null;
+    const summary = report && isObjectLike(report.summary) ? report.summary : null;
+    return {
+      gameId: cell.gameId,
+      label: cell.label,
+      viewport: cell.viewport,
+      status: cell.status,
+      pass: report ? report.pass === true : false,
+      identical: summary ? summary.identical === true : null,
+      diffPixels: summary ? (typeof summary.diffPixels === 'number' ? summary.diffPixels : null) : null,
+      diffRatio: summary ? (typeof summary.diffRatio === 'number' ? summary.diffRatio : null) : null,
+      inkMass: summary ? (typeof summary.inkMass === 'number' ? summary.inkMass : null) : null,
+      maxChannelDiff: summary ? (typeof summary.maxChannelDiff === 'number' ? summary.maxChannelDiff : null) : null,
+      reasons: report && Array.isArray(report.reasons) ? [...report.reasons] : (cell.error ? [String(cell.error)] : []),
+    };
+  });
+  rows.sort(compareCells);
+  const passed = rows.filter((r) => r.pass).length;
+  const identicalCount = rows.filter((r) => r.identical === true).length;
+  let totalDiffPixels = 0;
+  let maxDiffRatio = null;
+  let maxInkMass = null;
+  for (const row of rows) {
+    if (typeof row.diffPixels === 'number') totalDiffPixels += row.diffPixels;
+    if (typeof row.diffRatio === 'number' && (maxDiffRatio === null || row.diffRatio > maxDiffRatio)) maxDiffRatio = row.diffRatio;
+    if (typeof row.inkMass === 'number' && (maxInkMass === null || row.inkMass > maxInkMass)) maxInkMass = row.inkMass;
+  }
+  const cellKey = (r) => `${r.gameId}|${r.label}`;
+  let worstCell = null;
+  if (rows.length > 0) {
+    const ranked = [...rows].sort((a, b) => {
+      const passDelta = (a.pass ? 1 : 0) - (b.pass ? 1 : 0);
+      if (passDelta !== 0) return passDelta;
+      const diffA = a.diffPixels === null ? -1 : a.diffPixels;
+      const diffB = b.diffPixels === null ? -1 : b.diffPixels;
+      if (diffB !== diffA) return diffB - diffA;
+      const ka = cellKey(a);
+      const kb = cellKey(b);
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+    worstCell = cellKey(ranked[0]);
+  }
+  const allPass = rows.length > 0 && rows.every((r) => r.pass);
+  return {
+    schema: MATRIX_SCHEMA,
+    schemaVersion: MATRIX_SCHEMA_VERSION,
+    pass: allPass,
+    ok: allPass,
+    windowValid: false,
+    perfClaim: false,
+    cellCount: rows.length,
+    passedCells: passed,
+    failedCells: rows.length - passed,
+    identicalCells: identicalCount,
+    totalDiffPixels,
+    maxDiffRatio,
+    maxInkMass,
+    worstCell,
+    cells: rows,
+    reasons: allPass ? [] : [`matrix failed: ${rows.length - passed} of ${rows.length} cell(s) failed`],
+  };
+}
+
+function escapeHtml(text) {
+  return String(text)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+/** Deterministic self-contained HTML summary for a matrix summary object. */
+export function buildMatrixHtmlReport(summary) {
+  const s = isObjectLike(summary) ? summary : buildMatrixSummary([]);
+  const rows = (s.cells || []).map((c) => [
+    c.gameId,
+    c.label,
+    c.status,
+    c.pass ? 'yes' : 'no',
+    c.identical === null ? 'n/a' : (c.identical ? 'yes' : 'no'),
+    c.diffPixels === null ? 'n/a' : String(c.diffPixels),
+    c.diffRatio === null ? 'n/a' : Number(c.diffRatio).toFixed(6),
+    c.inkMass === null ? 'n/a' : Number(c.inkMass).toFixed(6),
+  ]);
+  const bodyRows = rows.length > 0
+    ? rows.map((r) => `<tr>${r.map((c) => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`).join('')
+    : '<tr><td colspan="8">no cells</td></tr>';
+  const reasons = (s.reasons || []).map((r) => `<li>${escapeHtml(r)}</li>`).join('');
+  return [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<title>AIR visual diff matrix</title>',
+    '<style>',
+    'body{font-family:system-ui,sans-serif;background:#0f141a;color:#e6edf3;margin:24px}',
+    'table{border-collapse:collapse;font-size:13px} th,td{border:1px solid #33404f;padding:4px 8px;text-align:left}',
+    '</style>',
+    '</head>',
+    '<body>',
+    '<h1>AIR visual diff matrix</h1>',
+    `<p>schema ${escapeHtml(s.schema)} · pass ${escapeHtml(String(s.pass))} · cells ${escapeHtml(String(s.cellCount))} (${escapeHtml(String(s.passedCells))} passed, ${escapeHtml(String(s.failedCells))} failed) · identical ${escapeHtml(String(s.identicalCells))} · totalDiffPixels ${escapeHtml(String(s.totalDiffPixels))} · worstCell ${escapeHtml(s.worstCell || 'n/a')} · windowValid=false · perfClaim=false</p>`,
+    `<table><tr><th>game</th><th>viewport</th><th>status</th><th>pass</th><th>identical</th><th>diffPixels</th><th>diffRatio</th><th>inkMass</th></tr>${bodyRows}</table>`,
+    reasons ? `<h2>Reasons</h2><ul>${reasons}</ul>` : '',
+    '</body>',
+    '</html>',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Run the whole matrix. Returns `{ summary, exitCode, outPaths, cells }`
+ * where `cells` carries the per-cell compare results. Throws only on
+ * usage/config refusal (exit-2 class) before any capture; per-cell
+ * capture/diff failures fail closed into the summary (`pass: false`,
+ * exitCode 1) and the run continues with the remaining cells.
+ *
+ * `deps.runCompareFn` defaults to `runVisualDiffCompare` and is injectable
+ * so tests run hermetically without launching Chrome.
+ */
+export async function runVisualDiffMatrix(options = {}, deps = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  const plan = buildMatrixPlan(opts);
+
+  let pairs = null;
+  const pairsSource = opts.pairs !== undefined && opts.pairs !== null && opts.pairs !== ''
+    ? opts.pairs
+    : (opts.pairsFile ? readPairsFile(opts.pairsFile) : null);
+  if (pairsSource !== null && pairsSource !== undefined) {
+    pairs = parseMatrixPairs(pairsSource, plan);
+  }
+  const offlineMode = pairs !== null;
+  if (!offlineMode && (opts.originalPath || opts.airPath)) {
+    throw new UsageConfigError('--original/--air are single-cell options; use --pairs/--pairs-file for matrix offline mode');
+  }
+
+  let matrixPaths;
+  try {
+    matrixPaths = resolveMatrixOutputPaths(opts, plan);
+    assertMatrixPathsAllowed(opts, matrixPaths);
+  } catch (err) {
+    throw wrapUsage(err);
+  }
+
+  const runCompareFn = (deps && typeof deps.runCompareFn === 'function') ? deps.runCompareFn : runVisualDiffCompare;
+  const passthrough = {};
+  for (const key of [
+    'gameDir', 'gamesRoot', 'chromePath', 'tolerance', 'tileSize', 'topRegions',
+    'timeoutMs', 'settleMs', 'minFrames', 'waitForExpression', 'label', 'notes',
+    'noAir', 'keepProfile', 'ignoreBrowserLocks', 'systemFonts', 'fontsDir',
+    'env', 'existsSync', 'statSync', 'consoleErrorAllowlist', 'scriptErrors',
+  ]) {
+    if (opts[key] !== undefined) passthrough[key] = opts[key];
+  }
+  if (opts.maskRegions !== undefined) passthrough.maskRegions = opts.maskRegions;
+  const cellDeps = deps && isObjectLike(deps) ? deps : {};
+
+  const cellReports = [];
+  const cellResults = [];
+  for (const { cell, outDir } of matrixPaths.cells) {
+    const baseOptions = {
+      ...passthrough,
+      gameId: cell.gameId,
+      width: cell.viewport.width,
+      height: cell.viewport.height,
+      dpr: cell.viewport.dpr,
+      outDir,
+    };
+    let result = null;
+    let cellError = null;
+    try {
+      if (offlineMode) {
+        const pair = pairs.get(`${cell.gameId}|${cell.label}`);
+        if (!pair) {
+          cellReports.push({
+            gameId: cell.gameId,
+            label: cell.label,
+            viewport: cell.viewport,
+            status: 'fail',
+            error: `no offline pair for cell ${cell.gameId}|${cell.label} (fail-closed)`,
+          });
+          cellResults.push(null);
+          continue;
+        }
+        result = await runCompareFn({ ...baseOptions, originalPath: pair.original, airPath: pair.air }, cellDeps);
+      } else {
+        result = await runCompareFn(baseOptions, cellDeps);
+      }
+    } catch (err) {
+      // A UsageConfigError mid-matrix (e.g. a losing pair file) must not be
+      // swallowed into a green summary: rethrow fail-closed. Any other error
+      // is a per-cell failure recorded with evidence.
+      if (err instanceof UsageConfigError) throw err;
+      cellError = err && err.message ? String(err.message) : String(err);
+    }
+    if (result && isObjectLike(result.report)) {
+      cellReports.push({
+        gameId: cell.gameId,
+        label: cell.label,
+        viewport: cell.viewport,
+        status: result.report.pass === true ? 'pass' : 'fail',
+        report: result.report,
+      });
+      cellResults.push(result);
+    } else {
+      cellReports.push({
+        gameId: cell.gameId,
+        label: cell.label,
+        viewport: cell.viewport,
+        status: 'fail',
+        error: cellError || 'compare returned no report (fail-closed)',
+      });
+      cellResults.push(result || null);
+    }
+  }
+
+  const summary = buildMatrixSummary(cellReports);
+  const html = buildMatrixHtmlReport(summary);
+  fs.mkdirSync(matrixPaths.outDir, { recursive: true });
+  fs.writeFileSync(matrixPaths.reportPath, stableStringify(summary) + '\n');
+  fs.writeFileSync(matrixPaths.htmlPath, html);
+
+  return {
+    summary,
+    html,
+    exitCode: summary.pass ? 0 : 1,
+    outPaths: matrixPaths,
+    cells: cellResults.map((result, i) => ({
+      gameId: plan[i].gameId,
+      label: plan[i].label,
+      viewport: plan[i].viewport,
+      result,
+    })),
+  };
+}
+
+/**
+ * Parse matrix CLI args. Supports `--flag value` and `--flag=value`;
+ * `--mask` is repeatable; `--games` / `--viewports` take comma-separated
+ * lists. Unknown `--*` flags throw (exit-2 class). `--original`/`--air`
+ * are refused here (single-cell compare options).
+ */
+export function parseMatrixArgs(argv = process.argv.slice(2)) {
+  const options = { maskRegions: [] };
+  const positional = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const rawArg = String(argv[i]);
+    const eqIndex = rawArg.indexOf('=');
+    const arg = eqIndex === -1 ? rawArg : rawArg.slice(0, eqIndex);
+    const inline = eqIndex === -1 ? undefined : rawArg.slice(eqIndex + 1);
+    const consume = () => {
+      if (inline !== undefined) return inline;
+      i += 1;
+      const v = argv[i];
+      if (v === undefined) throw new Error(`missing value for ${arg}`);
+      return v;
+    };
+    const consumeNumber = () => Number(consume());
+    switch (arg) {
+      case '--game': options.gameId = consume(); break;
+      case '--games': options.games = consume(); break;
+      case '--viewports': options.viewports = consume(); break;
+      case '--viewport': options.viewports = consume(); break;
+      case '--game-dir': options.gameDir = consume(); break;
+      case '--games-root': options.gamesRoot = consume(); break;
+      case '--url': options.url = consume(); break;
+      case '--chrome': options.chromePath = consume(); break;
+      case '--out-dir': options.outDir = consume(); break;
+      case '--report': options.matrixReportPath = consume(); break;
+      case '--html': options.matrixHtmlPath = consume(); break;
+      case '--tolerance': options.tolerance = consumeNumber(); break;
+      case '--tile-size': options.tileSize = consumeNumber(); break;
+      case '--top-regions': options.topRegions = consumeNumber(); break;
+      case '--timeout-ms': options.timeoutMs = consumeNumber(); break;
+      case '--settle-ms': options.settleMs = consumeNumber(); break;
+      case '--min-frames': options.minFrames = consumeNumber(); break;
+      case '--wait-for': options.waitForExpression = consume(); break;
+      case '--label': options.label = consume(); break;
+      case '--notes': options.notes = consume(); break;
+      case '--mask': options.maskRegions.push(consume()); break;
+      case '--pairs': options.pairs = consume(); break;
+      case '--pairs-file': options.pairsFile = consume(); break;
+      case '--no-air': options.noAir = true; break;
+      case '--keep-profile': options.keepProfile = true; break;
+      case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
+      case '--system-fonts': options.systemFonts = true; break;
+      case '--fonts-dir': options.fontsDir = consume(); break;
+      case '--help':
+      case '-h': options.help = true; break;
+      default:
+        if (arg.startsWith('--')) throw new Error(`unknown argument: ${arg}`);
+        positional.push(rawArg);
+        break;
+    }
+  }
+  if (positional.length > 0) options.positional = positional;
+  if (options.maskRegions.length === 0) delete options.maskRegions;
+  if (options.positional && options.positional.length > 0 && !options.outDir) {
+    options.outDir = options.positional[0];
+  }
+  return options;
+}
+
+export function formatMatrixHelp() {
+  return [
+    'Usage: node tools/air-visual-diff/matrix.mjs [options]',
+    '  --games <id,id,...>      Game ids (default: brick-breaker)',
+    '  --game <id>              Single game id (alias for a one-game matrix)',
+    '  --viewports <WxH@dpr,..> Viewports, e.g. 1000x900@1,800x600@1 (default: 1000x900@1)',
+    '  --viewport <spec>        Alias for --viewports',
+    '  --pairs <json>           Offline pairs JSON keyed by "<gameId>|<WxH@dpr>": {"brick-breaker|1000x900@1":{"original":png,"air":png}}',
+    '  --pairs-file <file>      Offline pairs JSON file (same shape as --pairs)',
+    '  --out-dir <dir>          Matrix output directory inside an out/ directory (default: out/air-visual-diff-matrix; reports/ and non-out paths refused)',
+    '  --game-dir <dir>         Explicit game site directory root for --games resolution',
+    '  --games-root <dir>       Games root for --games resolution',
+    '  --chrome <path>          Chrome executable (default: $CHROME or platform default)',
+    '  --tolerance <n>          Per-channel tolerance in [0, 255] (default: 0)',
+    '  --tile-size <px>         Hotspot tile size (default: 128)',
+    '  --top-regions <n>        Number of top diff regions kept (default: 8)',
+    '  --mask <x,y,w,h>         Masked region (repeatable; forwarded to every cell)',
+    '  --no-air                 Capture original only per cell (capture smoke)',
+    '  --timeout-ms <ms>        Capture budget per cell (default: 30000)',
+    '  --settle-ms <ms>         Post-load settle wait for the original capture (default: 1500)',
+    '  --min-frames <n>         AIR sample minimum frames (default: 3)',
+    '  --wait-for <js-expr>     Optional JS boolean expression polled after original load',
+    '  --label <text>           Label forwarded to every cell report',
+    '  --notes <text>           Free-form notes forwarded to every cell report',
+    '  --keep-profile           Keep temporary Chrome user-data-dir',
+    '  --ignore-browser-locks   Skip .team/lock/slot guard (testing only)',
+    '  --system-fonts           Serve local system fonts for the AIR sample',
+    '  --fonts-dir <dir>        System fonts directory for --system-fonts',
+    'Exit codes: 0 = every cell passed, 1 = FAIL (fail-closed, matrix report still written), 2 = usage/config refusal (nothing written).',
+  ].join('\n');
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
+  (async () => {
+    let options;
+    try {
+      options = parseMatrixArgs(process.argv.slice(2));
+    } catch (err) {
+      console.error(err && err.message ? err.message : String(err));
+      console.error(formatMatrixHelp());
+      process.exit(2);
+      return;
+    }
+    if (options.help) {
+      console.log(formatMatrixHelp());
+      process.exit(0);
+      return;
+    }
+    try {
+      const result = await runVisualDiffMatrix(options);
+      console.log(stableStringify({
+        pass: result.summary.pass,
+        ok: result.summary.ok,
+        windowValid: result.summary.windowValid,
+        perfClaim: result.summary.perfClaim,
+        exitCode: result.exitCode,
+        schema: result.summary.schema,
+        cellCount: result.summary.cellCount,
+        passedCells: result.summary.passedCells,
+        failedCells: result.summary.failedCells,
+        identicalCells: result.summary.identicalCells,
+        totalDiffPixels: result.summary.totalDiffPixels,
+        maxDiffRatio: result.summary.maxDiffRatio,
+        maxInkMass: result.summary.maxInkMass,
+        worstCell: result.summary.worstCell,
+        reasons: result.summary.reasons,
+        reportPath: result.outPaths.reportPath,
+        htmlPath: result.outPaths.htmlPath,
+      }));
+      process.exit(result.exitCode);
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      if (err instanceof UsageConfigError
+        || /refusing to write|refusing to overwrite|gameId must|unknown argument|missing value|must be a positive|must be a finite|duplicate|not be empty|must be|no offline pair|pairs/.test(message)) {
+        console.error(message);
+        process.exit(2);
+        return;
+      }
+      console.error(err && err.stack ? err.stack : message);
+      process.exit(1);
+    }
+  })();
+}
