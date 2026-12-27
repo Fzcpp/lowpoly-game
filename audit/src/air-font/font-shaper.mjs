@@ -49,7 +49,12 @@ export const FONT_SHAPER_REQUIRED_EXPORTS = Object.freeze([
 
 // Optional variable-font variation export (M1022): NOT in REQUIRED lists above,
 // so bind to the pinned 14-fs_* wasm stays valid; when a future wasm build
-// exports it, this bridge applies wght coordinates through it.
+// exports it, this bridge applies wght coordinates through it. That build is
+// a tracked Rust follow-up (add fs_set_variation, store coords in FaceMetrics,
+// rebuild+repin wasm) and is out of this JS-only scope: until it lands the
+// pinned wasm genuinely lacks variation support, so wghtApplied stays false
+// and outlines shape at the default instance even though coordinates are
+// canonicalized and cache-keyed.
 export const FONT_SHAPER_VARIATION_FUNCTION = 'fs_set_variation';
 
 export const SHAPING_OK = 0;
@@ -577,7 +582,6 @@ const KERN_QUERY_CACHE_LIMIT = 32768;
 // shared-wasm loaded-state triple include it so a variable font shaped at two
 // wght values never collides (weight-900 must not reuse weight-400 outlines).
 const VARIATION_TAG_RE = /^[ -~]{4}$/;
-const SIZE_CACHE_KEY_RE = /^(\d+(?:\.\d+)?(?:e[+-]?\d+)?)(?:\+(.*))?$/;
 
 function normalizeVariationTag(tag) {
   return typeof tag === 'string' ? tag : '';
@@ -639,7 +643,6 @@ function variationKeyOf(canonical) {
 // win; otherwise synthesize wght from the (normalized) descriptor weight.
 function effectiveVariationsFor(explicit, weight) {
   if (explicit !== undefined) return canonicalVariations(explicit);
-  const canon = canonicalVariations(explicit);
   const w = Number(weight);
   if (Number.isFinite(w) && w !== 400) {
     return Object.freeze([Object.freeze({ tag: 'wght', value: w })]);
@@ -652,14 +655,6 @@ function effectiveVariationsFor(explicit, weight) {
 function metricsCacheKey(sizePx, variationKey) {
   return variationKey ? `${sizePx}+${variationKey}` : sizePx;
 }
-
-function parseMetricsCacheKey(key) {
-  if (typeof key === 'number') return { sizePx: key, variationKey: '' };
-  const m = SIZE_CACHE_KEY_RE.exec(String(key));
-  if (!m) return { sizePx: NaN, variationKey: '' };
-  return { sizePx: Number(m[1]), variationKey: m[2] || '' };
-}
-
 
 function boundedCachePut(map, key, value, limit) {
   if (!map.has(key) && map.size >= limit) {
@@ -714,6 +709,12 @@ export class AirFontShaper {
   // returns false (no throw) when the pinned wasm predates the export, so
   // static callers keep the historical default-outline behavior. Callers
   // that explicitly requested variations gate on this result themselves.
+  // M1022 honesty note (review r1 p2-2): the name `wghtApplied` below records
+  // only this bridge's outcome — true means the optional setter accepted
+  // every coordinate right after fs_parse_face; false covers both "no setter
+  // in the pinned wasm" and "setter rejected" and must never be read as
+  // "wght shaped". With the pinned wasm outlines stay at the default
+  // instance until the tracked Rust follow-up rebuilds+repins the wasm.
   _applyVariationsToWasm(variations) {
     const setter = this.exports[FONT_SHAPER_VARIATION_FUNCTION];
     if (typeof setter !== 'function' || !variations || variations.length === 0) return false;

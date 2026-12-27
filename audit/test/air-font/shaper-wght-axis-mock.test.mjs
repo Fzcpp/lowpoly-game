@@ -20,7 +20,10 @@ import {
 // has NO variation export at all: fs_parse_face(face_index, sizePx) only.
 // Its Rust FaceMetrics::parse never calls ttf-parser's set_variation, so
 // every weight shapes at the font's default (.notdef-era) outlines. The
-// ABI must not change (wasm pin), so the bridge now:
+// ABI must not change (wasm pin). Closing that visual gap needs the tracked
+// Rust follow-up (add fs_set_variation, store coords in FaceMetrics,
+// rebuild+repin wasm), which is out of this JS-only scope; this bridge
+// reports it honestly via wghtApplied=false on the pinned wasm. The bridge now:
 //   - canonicalizes variations (explicit list wins; non-400 weight
 //     synthesizes wght), validates tags/values fail-closed,
 //   - includes the variation key in every metrics/advance/kern cache key
@@ -109,7 +112,7 @@ test('M1022 audit: pinned wasm ABI unchanged; fs_set_variation is optional, not 
   const bytes = new Uint8Array(fs.readFileSync(wasmPath));
   const mod = new WebAssembly.Module(bytes);
   const names = WebAssembly.Module.exports(mod).map((e) => e.name);
-  assert.ok(!names.includes('fs_set_variation'), 'pinned wasm must not export fs_set_variation (ABI unchanged)');
+  assert.ok(!names.includes('fs_set_variation'), 'pinned wasm must not export fs_set_variation (ABI unchanged; Rust follow-up tracked, out of JS scope)');
   assert.ok(names.includes('fs_parse_face'));
 });
 
@@ -364,7 +367,7 @@ test('M1022: real pinned wasm with fixture TTF keeps historical advances at weig
 
   const light = shaper.openFace(ttf, { family: 'RealVar', weight: 400, fontSizePx: 20 });
   const heavy = shaper.openFace(ttf, { family: 'RealVar', weight: 900, fontSizePx: 20 });
-  assert.equal(heavy.wghtApplied, false, 'pinned wasm has no variation setter');
+  assert.equal(heavy.wghtApplied, false, 'pinned wasm has no variation setter (default instance until Rust follow-up rebuilds+repins wasm)');
   assert.deepEqual(heavy.variations, [{ tag: 'wght', value: 900 }]);
   // Static font: both weights meter identically (default outlines), as before M1022.
   assert.ok(Math.abs(shaper.getAdvance(light, 65) - 12) < 1e-4);
