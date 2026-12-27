@@ -45,10 +45,16 @@
  *   advance；face 已声明 proportional-nums 时 tabular 不生效，回退为 chUnitAdvancePx 的结果。
  *   isTabularNumeric / parseFontVariantNumericKeywords / fontNumericFeatureTag /
  *   fontVariantNumericFeatureSettings 只做关键词层归一（OpenType 别名 tnum/lnum/... 与冲突对
- *   口径和 air-style 的 parseFontVariantNumeric 一致，重复关键词去重）；tabular 的实际字形效果
- *   取决于 provider 是否按 face 的 fontVariantNumeric 整形——Rust FontShaper 当前只返回 hmtx
- *   原始 advance（GSUB/fvar 整形需上游协同，见 makeMetricReader 内 M678 注），此时助手如实报告
- *   provider 给出的数字。chLengthToPx(value, chUnitPx) 把 `Nch`/`Npx`/数值解析为 px
+ *   口径和 air-style 的 parseFontVariantNumeric 一致，重复关键词去重）。
+ *   layoutText 本身在有效数值特性要求 tabular 时等宽化数字步进：fontFeatureSettings 中
+ *   `"tnum"` 的最后一次声明（开启/关闭）优先，其后 fontVariantNumeric 的 tabular-nums/tnum，
+ *   其后 font-variant 简写中的 tabular-nums；proportional-nums / normal / 非法组合不触发。
+ *   触发时把 ASCII 数字（U+0030..U+0039）的 baseAdvance 归一为同一解析 face（按 getFontId
+ *   分组、回退 face 各自量取）内 `0`..`9` 的共同（最大）advance，kern 与 letterSpacing /
+ *   wordSpacing 仍按既有公式各叠加一次；provider 已返回等宽数字时保持原 advance（替换而非
+ *   叠加，故不会双倍计算），字形选择不变（只改步进、不替换字形轮廓）。Rust FontShaper 只返回
+ *   hmtx 原始 advance（GSUB/fvar 整形需上游协同，见 makeMetricReader 内 M678 注）时，计时/
+ *   分数文本的数字步进因此仍等宽。chLengthToPx(value, chUnitPx) 把 `Nch`/`Npx`/数值解析为 px
  *   （chUnitPx<=0 或未知单位返回 null）。
  *   软折行断点绝不落在扩展字素簇内部（含组合记号、ZWJ 序列、Hangul LV+T/LVT+T/L+L、Indic 连字簇、RI 对），
  *   并遵循 UAX #14 空白禁折：LB8/7 不在 ZWSP 前断、可在 ZWSP 后断；LB8a ZWJ 后不断；
@@ -410,7 +416,7 @@ function normalizeWhiteSpaceText(rawText, mode) {
  * 保留制表符（pre/pre-wrap 的 \t char item）在 tabStops 启用时不取 provider advance：baseAdvance 置
  * undefined 待行内重排，重排按行内 pen 位置展开到下一个制表位（见 resolveTabAdvances）。
  */
-function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning, preserveSpaces, tabStops, fontSpec = null) {
+function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning, preserveSpaces, tabStops, fontSpec = null, tabularNumeric = false) {
   const items = [];
   const str = normalizedText;
   for (let i = 0; i < str.length;) {
@@ -530,6 +536,33 @@ function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning,
     }
     lastVisibleCp = it.cp;
     prevVisibleItem = it;
+  }
+  // M1001 tabular-nums 步进等宽化：在 kern/letterSpacing(wordSpacing) 叠加前把数字
+  // baseAdvance 归一为同 face 共同 advance（替换而非叠加，provider 已等宽时无变化、
+  // 不会双倍计算；letterSpacing 仍在下面公式里恰叠一次）。分组键复用 kern 的同 face
+  // 口径：reader 无 getFontId 时全篇单组（旧 provider 形态）；face 相同的数字在混排
+  // 回退文本里共用共同宽，不同 face 的数字各自量取（不跨 face 取最大）。共同宽取
+  // 已量取数字 advance 的最大值（与 tabularNumericAdvancePx 的 max 口径一致），
+  // 不额外探针未出现数字（避免 M586/M607 按唯一码点备忘的调用计数契约漂移）。
+  if (tabularNumeric) {
+    const maxima = new Map();
+    for (let i = 0; i < n; i += 1) {
+      const it = items[i];
+      if (it.kind !== 'char' || it.cp < 0x30 || it.cp > 0x39 || it.hidden) continue;
+      if (it.baseAdvance === undefined || !Number.isFinite(it.baseAdvance)) continue;
+      const key = it.fontId === undefined ? '' : it.fontId;
+      const cur = maxima.get(key);
+      if (cur === undefined || it.baseAdvance > cur) maxima.set(key, it.baseAdvance);
+    }
+    if (maxima.size > 0) {
+      for (let i = 0; i < n; i += 1) {
+        const it = items[i];
+        if (it.kind !== 'char' || it.cp < 0x30 || it.cp > 0x39 || it.hidden) continue;
+        if (it.baseAdvance === undefined || !Number.isFinite(it.baseAdvance)) continue;
+        const common = maxima.get(it.fontId === undefined ? '' : it.fontId);
+        if (common !== undefined && Number.isFinite(common)) it.baseAdvance = common;
+      }
+    }
   }
   for (let i = 0; i < n; i += 1) {
     const it = items[i];
@@ -820,6 +853,59 @@ export function parseFontVariantNumericKeywords(value) {
 export function isTabularNumeric(value) {
   const tokens = parseFontVariantNumericKeywords(value);
   return tokens !== null && tokens.includes('tabular-nums');
+}
+
+// font-feature-settings 里 tnum 条目的最后一次声明决定开启/关闭（CSS Fonts 4：
+// 同 tag 重复声明以最后一条为准）；returns true/false，tnum 未声明时返回 null。
+// 只接受字符串形态（带引号 tag + on/off 数值，允许省略数值按 1）；非字符串/无 tnum 条目返回 null。
+function featureSettingsTnumState(value) {
+  if (typeof value !== 'string') return null;
+  // 'normal'（含 wx-env 等宿主默认形态）无 tnum 条目即无意见（null），不掩盖
+  // fontVariantNumeric 的显式 tabular 声明；显式 '"tnum" 0/off' 才是否定。
+  let state = null;
+  const re = /(["'])([A-Za-z0-9]{4})\1\s*(on|off|[+-]?\d+(?:\.\d+)?)?/gi;
+  let m = null;
+  while ((m = re.exec(value)) !== null) {
+    if (m[2].toLowerCase() !== 'tnum') continue;
+    const raw = m[3];
+    if (raw === undefined) { state = true; continue; }
+    const word = raw.toLowerCase();
+    if (word === 'on') { state = true; continue; }
+    if (word === 'off') { state = false; continue; }
+    const num = Number(raw);
+    state = Number.isFinite(num) ? num !== 0 : true;
+  }
+  return state;
+}
+
+// font-variant 简写里 tabular-nums / proportional-nums 关键词的最后一次出现决定二者
+// 互斥对（CSS Fonts 4 中 font-variant 简写内 numeric 子集互斥，重复出现以最后者为准）；
+// 未出现任一返回 null。tnum 别名同样接受。逗号分隔的非法形态返回 null（与关键词解析口径一致）。
+function fontVariantShorthandTabularState(value) {
+  if (typeof value !== 'string') return null;
+  if (value.indexOf(',') >= 0) return null;
+  let state = null;
+  for (const rawToken of value.trim().split(/\s+/).filter(Boolean)) {
+    const token = normalizeFontVariantNumericWord(rawToken);
+    if (token === 'tabular-nums') state = true;
+    else if (token === 'proportional-nums') state = false;
+  }
+  return state;
+}
+
+// layoutText 的有效 tabular 请求判定（M1001）：
+// fontFeatureSettings 的 tnum 最后声明（存在时）> fontVariantNumeric >
+// font-variant 简写；任何一层非法（conflict 组合、unknown keyword、非字符串数组项、
+// 逗号形态等，parseFontVariantNumericKeywords 返回 null）都不触发——保持非 tabular
+// 文本与既有度量逐位不变。resolve 层默认 ['normal']（tabularNumericAdvancePx 的
+// 「强制量测」语义）在此不触发：layoutText 只响应显式 tabular 声明。
+function effectiveTabularNumericRequested(fontSpec) {
+  const spec = fontSpec && typeof fontSpec === 'object' ? fontSpec : {};
+  const fromFeatures = featureSettingsTnumState(safeGet(spec, 'fontFeatureSettings'));
+  if (fromFeatures !== null) return fromFeatures;
+  const declared = safeGet(spec, 'fontVariantNumeric');
+  if (declared !== undefined && declared !== null) return isTabularNumeric(declared);
+  return fontVariantShorthandTabularState(safeGet(spec, 'fontVariant')) === true;
 }
 
 /** OpenType feature tag ('tnum', 'lnum', ...) for a keyword, or null. */
@@ -1324,7 +1410,11 @@ export function layoutText(options = {}) {
     ? (rawTabSize !== undefined ? parsePxNumber(rawTabSize, fontSizePx, defaultTabPx(), false) : defaultTabPx())
     : 0;
   const tabStops = preserveSpaces && tabSizePx > 0;
-  const items = buildItems(normalized, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops, { ...font, sizePx: fontSizePx });
+  // M1001: 有效 tabular-nums 请求（font-feature-settings tnum > fontVariantNumeric >
+  // font-variant 简写）时在 buildItems 内等宽化数字 baseAdvance；未请求/非法声明时
+  // 传入 false，排版与既有 provider 度量逐位不变。fontSpec 透传保留（buildItems
+  // 现行未消费，仅作既有签名兼容）。
+  const items = buildItems(normalized, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops, { ...font, sizePx: fontSizePx }, effectiveTabularNumericRequested(font));
   const sameCluster = items.sameCluster || new Uint8Array(0);
   const n = items.length;
 
