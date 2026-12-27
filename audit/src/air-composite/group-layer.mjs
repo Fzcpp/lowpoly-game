@@ -18,6 +18,7 @@ const GL_FALLBACK = Object.freeze({
   DEPTH_TEST: 0x0b71,
   CULL_FACE: 0x0b44,
   SCISSOR_TEST: 0x0c11,
+  SCISSOR_BOX: 0x0c10,
   SRC_ALPHA: 0x0302,
   ONE_MINUS_SRC_ALPHA: 0x0303,
   ONE: 1,
@@ -234,6 +235,10 @@ function snapshotState(gl) {
   const readFb = readRaw === undefined ? drawFb : readRaw;
   const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
   const viewport = vpRaw && vpRaw.length >= 4 ? [Number(vpRaw[0]), Number(vpRaw[1]), Number(vpRaw[2]), Number(vpRaw[3])] : null;
+  const scissorRaw = safeGetParameter(gl, enumOf(gl, 'SCISSOR_BOX'));
+  const scissorBox = scissorRaw && scissorRaw.length >= 4
+    ? [Number(scissorRaw[0]), Number(scissorRaw[1]), Number(scissorRaw[2]), Number(scissorRaw[3])]
+    : null;
   const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
   const texture0 = enumOf(gl, 'TEXTURE0');
   const activeTex = activeRaw === undefined ? texture0 : activeRaw;
@@ -270,6 +275,7 @@ function snapshotState(gl) {
     drawFb,
     readFb,
     viewport,
+    scissorBox,
     activeTex,
     unit0Binding: unit0Raw === undefined ? null : unit0Raw,
     activeBinding: activeBindingRaw === undefined ? null : activeBindingRaw,
@@ -291,6 +297,9 @@ function restoreState(gl, saved) {
   if (saved.readFb !== undefined) callIf(gl, 'bindFramebuffer', readTarget, saved.readFb);
   if (saved.viewport) {
     callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
+  }
+  if (saved.scissorBox) {
+    callIf(gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
   }
   callIf(gl, 'useProgram', saved.prog || null);
   if (typeof gl.bindVertexArray === 'function' && saved.vao !== undefined) {
