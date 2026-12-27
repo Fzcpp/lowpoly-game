@@ -36,7 +36,12 @@
 // whose src left the doc cache with syncFromDoc(). syncFromDoc only prunes
 // doc-sourced entries (those uploaded from the doc cache/getters); explicit
 // uploads (upload(src, decoded) or an img carrying its own _decodedImage)
-// survive unrelated dirty batches and stay until released. maxEntries only
+// survive unrelated dirty batches and stay until released. An img counts as
+// doc-sourced when the doc resolves an entry for its src (the vnode loader
+// and cache-hit paths store the cache entry itself on img._decodedImage, so
+// those imgs prune like upload(src)); a node-local _decodedImage with no doc
+// entry for the src is explicit. syncFromDoc never overwrites an existing
+// explicit entry for a cached src. maxEntries only
 // caps the number of live entries; an upload that would exceed it fails
 // closed with ERR_AIR_TEXTURE_IMAGE_CAP and leaves existing entries
 // untouched. When the doc exposes onDirtyBatch(cb), the uploader subscribes
@@ -91,7 +96,11 @@ function normalizeDecoded(src, decoded) {
     ? decoded.image
     : (decoded.source !== undefined && decoded.source !== null ? decoded.source : decoded);
   const rawData = decoded.data !== undefined && decoded.data !== null ? decoded.data : null;
-  const data = rawData !== null ? binaryBytes(rawData) : null;
+  // Non-binary pixel data (plain arrays, strings, numbers) is passed through
+  // unchanged so the texture manager rejects it with
+  // ERR_AIR_TEXTURE_DATA_TYPE instead of the value being dropped to null and
+  // the descriptor itself being uploaded as an image source handle.
+  const data = rawData !== null ? (binaryBytes(rawData) ?? rawData) : null;
   return { image, data, rawData, width, height };
 }
 
@@ -278,6 +287,7 @@ export function createImageResourceUploader(options = {}) {
     const existing = entries.get(src);
 
     if (existing && fingerprintEqual(existing.fingerprint, fingerprint)) {
+      existing.pinnedExplicit = sourceOrigin === 'explicit';
       existing.fromDoc = sourceOrigin === 'doc';
       errors.delete(src);
       return existing.resource;
@@ -303,6 +313,7 @@ export function createImageResourceUploader(options = {}) {
       }
       existing.fingerprint = fingerprint;
       existing.image = normalized.image;
+      existing.pinnedExplicit = sourceOrigin === 'explicit';
       existing.fromDoc = sourceOrigin === 'doc';
       errors.delete(src);
       publish(existing);
@@ -344,6 +355,7 @@ export function createImageResourceUploader(options = {}) {
       existing.image = normalized.image;
       existing.fingerprint = fingerprint;
       existing.generation = generation;
+      existing.pinnedExplicit = sourceOrigin === 'explicit';
       existing.fromDoc = sourceOrigin === 'doc';
       errors.delete(src);
       publish(existing);
@@ -360,6 +372,7 @@ export function createImageResourceUploader(options = {}) {
       fingerprint,
       generation,
       fromDoc: sourceOrigin === 'doc',
+      pinnedExplicit: sourceOrigin === 'explicit',
       resource: null,
     };
     nextPageOffset += 1;
@@ -371,19 +384,23 @@ export function createImageResourceUploader(options = {}) {
 
   function decodedForImg(img) {
     if (!doc || !isObjectLike(img)) return null;
-    // img._decodedImage is checked before getDecodedImageFor: a real
-    // VirtualDocument returns img._decodedImage first from inside
-    // getDecodedImageFor, so asking the doc first would mislabel a
-    // node-carried decoded image as doc-cache-sourced (and a later sync
-    // would prune it even though the src never entered the doc cache).
-    if (isObjectLike(img) && img._decodedImage) return img._decodedImage;
-    if (typeof doc.getDecodedImageFor === 'function') {
-      const decoded = doc.getDecodedImageFor(img);
-      if (decoded) return decoded;
-    }
+    // Resolve the doc's own entry for this img's src first: the vnode loader
+    // and cache-hit paths store the cache entry itself on img._decodedImage
+    // (and getDecodedImageFor returns it first), so identity with the doc
+    // entry is what marks an img as doc-sourced. A node-local _decodedImage
+    // that the doc does not resolve for the src is the img's own bytes.
     const src = srcOfImg(img);
     if (src) {
-      const decoded = decodeFromDoc(src);
+      const fromDoc = decodeFromDoc(src);
+      if (fromDoc) {
+        return img._decodedImage && img._decodedImage !== fromDoc
+          ? (typeof doc.getDecodedImageFor === 'function' ? doc.getDecodedImageFor(img) || fromDoc : fromDoc)
+          : fromDoc;
+      }
+    }
+    if (img._decodedImage) return img._decodedImage;
+    if (typeof doc.getDecodedImageFor === 'function') {
+      const decoded = doc.getDecodedImageFor(img);
       if (decoded) return decoded;
     }
     return null;
@@ -449,31 +466,51 @@ export function createImageResourceUploader(options = {}) {
       return { src, decoded: decodeFromDoc(src), origin: 'doc' };
     }
     const img = srcOrImg;
-    // img._decodedImage is tried before getDecodedImageFor: a real
-    // VirtualDocument's getDecodedImageFor returns img._decodedImage first,
-    // so the doc-first order would label a node-local decoded image as
-    // doc-sourced, and syncFromDoc would then release it when the src is
-    // absent from the doc image cache. Origin is doc-sourced only when the
-    // bytes actually came from the doc cache/getters (getDecodedImageFor
-    // by-src lookup or decodeFromDoc).
+    // Classify by data source, not by the mere presence of _decodedImage:
+    // the vnode loader and cache-hit paths set img._decodedImage to the very
+    // object stored in the doc image cache, so those imgs are doc-sourced.
+    // A node-local _decodedImage the doc does not resolve for the src is
+    // explicit. When the doc resolves an entry for the src, origin is 'doc'
+    // and the resolved entry is the upload source (a distinct node-local
+    // _decodedImage is only preferred when getDecodedImageFor returns it
+    // from a doc that knows the node, and then only if the doc cache has no
+    // entry for the src at all).
     if (doc) {
+      const srcOfNode = srcOfImg(img);
+      const docEntry = srcOfNode ? decodeFromDoc(srcOfNode) : null;
+      if (docEntry) {
+        const nodeEntry = isObjectLike(img) && img._decodedImage ? img._decodedImage : null;
+        if (nodeEntry && nodeEntry !== docEntry) {
+          const viaDoc = typeof doc.getDecodedImageFor === 'function'
+            ? doc.getDecodedImageFor(img)
+            : null;
+          if (viaDoc && viaDoc === nodeEntry) {
+            return {
+              src: srcOfNode || (isObjectLike(viaDoc) && viaDoc.src != null ? String(viaDoc.src) : ''),
+              decoded: viaDoc,
+              origin: 'explicit',
+            };
+          }
+        } else if (nodeEntry === docEntry) {
+          return { src: srcOfNode, decoded: docEntry, origin: 'doc' };
+        }
+        return { src: srcOfNode, decoded: docEntry, origin: 'doc' };
+      }
       if (isObjectLike(img) && img._decodedImage) {
         const decoded = img._decodedImage;
-        const src = srcOfImg(img) || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
+        const src = srcOfNode || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
         return { src, decoded, origin: 'explicit' };
       }
       if (typeof doc.getDecodedImageFor === 'function') {
         const decoded = doc.getDecodedImageFor(img);
         if (decoded) {
-          const src = srcOfImg(img) || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
+          const src = srcOfNode || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
           return { src, decoded, origin: 'doc' };
         }
       }
-      const src = srcOfImg(img);
-      const decoded = src ? decodeFromDoc(src) : null;
       return {
-        src: src || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : ''),
-        decoded,
+        src: srcOfNode,
+        decoded: null,
         origin: 'doc',
       };
     }
@@ -562,6 +599,13 @@ export function createImageResourceUploader(options = {}) {
         if (!stillThere) dropEntry(entry);
       }
       for (const src of srcs) {
+        const existingForSrc = entries.get(src);
+        if (existingForSrc && !existingForSrc.fromDoc) {
+          // Explicitly pinned entry for a cached src (upload(src, decoded)
+          // override or a node-local _decodedImage upload): syncFromDoc must
+          // not clobber it with the cache version or flip it to doc-sourced.
+          continue;
+        }
         const decoded = decodeFromDoc(src);
         if (!decoded) {
           // Cached src whose value turned falsy (key still enumerated):
