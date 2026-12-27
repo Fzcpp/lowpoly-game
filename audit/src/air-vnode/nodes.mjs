@@ -900,17 +900,26 @@ function createDataset(el) {
  */
 function createAttributesView(el) {
   const target = el._attrs;
+  // 键名与 getAttribute/setAttribute 同口径规范化（HTML 小写 / SVG 白名单），
+  // 使 view.get('ID') 与 getAttribute('ID') 一致命中同一属性。
+  const keyOf = (key) => (typeof el._attrKey === 'function' ? el._attrKey(String(key)) : String(key));
   const proxy = new Proxy(target, {
     get(t, prop) {
       if (prop === 'set') {
         return (key, value) => {
-          el.setAttribute(String(key), value == null ? '' : String(value));
+          el.setAttribute(keyOf(key), value == null ? '' : String(value));
           return proxy;
         };
       }
+      if (prop === 'get') {
+        return (key) => t.get(keyOf(key));
+      }
+      if (prop === 'has') {
+        return (key) => t.has(keyOf(key));
+      }
       if (prop === 'delete') {
         return (key) => {
-          const k = String(key);
+          const k = keyOf(key);
           const had = el.hasAttribute(k);
           if (had) el.removeAttribute(k);
           return had;
@@ -1363,7 +1372,7 @@ export class VElement extends VNode {
   closest(selector) {
     let cur = this;
     while (cur) {
-      if (cur.nodeType === 1 && matchesElement(cur, selector)) return cur;
+      if (cur.nodeType === 1 && matchesElement(cur, selector, this)) return cur;
       cur = cur.parentNode;
     }
     return null;
@@ -1387,6 +1396,15 @@ export class VElement extends VNode {
     copy._disabled = this._disabled;
     copy._scrollTop = this._scrollTop;
     copy._scrollLeft = this._scrollLeft;
+    if (this._tagLower === 'img') {
+      // img 克隆保留已解码状态：自然尺寸/complete/解码句柄随克隆走（与浏览器 constructed-state 一致）。
+      copy._naturalWidth = this._naturalWidth;
+      copy._naturalHeight = this._naturalHeight;
+      copy._imgComplete = this._imgComplete;
+      copy._imgLoadedOnce = this._imgLoadedOnce;
+      copy._imgLastSrc = this._imgLastSrc;
+      copy._decodedImage = this._decodedImage;
+    }
     copy.ownerDocument = this.ownerDocument;
     if (deep) for (const c of this.childNodes) linkChild(copy, c.cloneNode(true));
     return copy;
