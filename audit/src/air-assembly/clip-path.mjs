@@ -190,6 +190,39 @@ function normalizeBox(box) {
   return { x, y, w, h };
 }
 
+// Scale-normalized containment (P2 contract): raw `dx*dy` cross/dot products
+// overflow to Infinity/NaN on huge-but-finite hand-built geometry, which made
+// far-outside points report inside. Dividing every coordinate by one global
+// max magnitude (points AND the test point) keeps all products in [-4, 4].
+// The boundary tolerance is RELATIVE: a point whose perpendicular distance
+// is within CONTAIN_RTOL of the segment length counts as on it; the old
+// absolute 1e-9 tolerance would swallow a below-base point at the 1e200
+// scale (its normalized offset 1e-200 is far inside 1e-9). For ordinary
+// magnitudes the tolerance is also floored at 1e-9 * segment length so small
+// shapes keep the old behavior bit-for-bit.
+const CONTAIN_RTOL = 1e-9;
+
+function containmentScale(points, px, py) {
+  let scale = Math.max(Math.abs(px), Math.abs(py));
+  for (const pt of points) {
+    const m = Math.max(Math.abs(pt.x), Math.abs(pt.y));
+    if (m > scale) scale = m;
+  }
+  if (!Number.isFinite(scale)) return null;
+  return scale;
+}
+
+function normalizeContainment(points, px, py) {
+  const scale = containmentScale(points, px, py);
+  if (scale === null) return null;
+  if (scale <= 1e150) return null;
+  return {
+    points: points.map((pt) => ({ x: pt.x / scale, y: pt.y / scale })),
+    px: px / scale,
+    py: py / scale,
+  };
+}
+
 // One inset side from a px insets record; missing/invalid sides count as 0
 // (a partially-known inset record degrades to the border box, never throws).
 function insetSide(insets, side) {
@@ -564,6 +597,14 @@ function resolveInset(clipPath, box, ctx) {
     offsets[side] = px;
   }
   const kindRes = safeGet(clipPath, 'type');
+  if (kindRes.ok && kindRes.value === 'xywh') {
+    // xywh w/h are non-negative by construction; a calc() spelling can still
+    // resolve negative (literal negatives already fail at parse). Mirror the
+    // literal spelling: fail closed instead of emitting a negative-size rect.
+    const expectedW = box.w - offsets.left - offsets.right;
+    const expectedH = box.h - offsets.top - offsets.bottom;
+    if (!(expectedW >= 0) || !(expectedH >= 0)) return null;
+  }
   if (kindRes.ok && kindRes.value === 'rect') {
     // rect() right/bottom are distances from the box's left/top edges, so a
     // right edge before the left edge (or bottom before top) clamps to zero
@@ -1154,14 +1195,16 @@ function pointOnSegment(px, py, ax, ay, bx, by) {
   const dx = bx - ax;
   const dy = by - ay;
   const len2 = dx * dx + dy * dy;
+  if (!Number.isFinite(len2)) return false;
   if (!(len2 > 0)) return px === ax && py === ay;
   const cross = (px - ax) * dy - (py - ay) * dx;
-  if (Math.abs(cross) > 1e-9 * Math.sqrt(len2)) return false;
   const dot = (px - ax) * dx + (py - ay) * dy;
+  if (!Number.isFinite(cross) || !Number.isFinite(dot)) return false;
+  if (Math.abs(cross) > CONTAIN_RTOL * len2) return false;
   return dot >= 0 && dot <= len2;
 }
 
-function polygonContains(points, fillRule, px, py) {
+function polygonContainsRaw(points, fillRule, px, py) {
   let inside = false;
   let winding = 0;
   const n = points.length;
@@ -1175,6 +1218,7 @@ function polygonContains(points, fillRule, px, py) {
       if ((yj > py) !== (yi > py) && px < ((xi - xj) * (py - yj)) / (yi - yj) + xj) inside = !inside;
     } else {
       const cross = (px - xj) * (yi - yj) - (py - yj) * (xi - xj);
+      if (!Number.isFinite(cross)) return false;
       if (yj <= py) {
         if (yi > py && cross > 0) winding += 1;
       } else if (yi <= py && cross < 0) {
@@ -1183,6 +1227,23 @@ function polygonContains(points, fillRule, px, py) {
     }
   }
   return fillRule === 'evenodd' ? inside : winding !== 0;
+}
+
+function polygonContains(points, fillRule, px, py) {
+  // A point outside the vertex extremes is outside the polygon — compare on
+  // RAW coordinates first (no products, no division): the below-base point
+  // at the 1e200 scale is simply below minY, however tiny the gap is.
+  let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+  for (const pt of points) {
+    if (pt.x < minX) minX = pt.x;
+    if (pt.y < minY) minY = pt.y;
+    if (pt.x > maxX) maxX = pt.x;
+    if (pt.y > maxY) maxY = pt.y;
+  }
+  if (px < minX || px > maxX || py < minY || py > maxY) return false;
+  const normalized = normalizeContainment(points, px, py);
+  if (normalized === null) return polygonContainsRaw(points, fillRule, px, py);
+  return polygonContainsRaw(normalized.points, fillRule, normalized.px, normalized.py);
 }
 
 function insetContains(shape, px, py) {

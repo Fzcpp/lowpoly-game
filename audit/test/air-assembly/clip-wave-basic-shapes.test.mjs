@@ -528,6 +528,73 @@ test('M915 clipShapeBounds returns exact rects and nulls empty shapes', () => {
   assert.ok(Number.isFinite(finiteHuge.w) && Number.isFinite(finiteHuge.x));
 });
 
+test('M915 polygon containment is overflow-safe at huge scales (review P2-1)', () => {
+  // Hand-built triangle (-s,0),(s,0),(0,s) at finite-but-astronomical scales:
+  // raw cross products overflow to Infinity/NaN, which used to report the
+  // below-base and beyond-hypotenuse points as inside under both fill rules.
+  for (const s of [1e200, 1e307]) {
+    for (const fillRule of ['nonzero', 'evenodd']) {
+      const tri = {
+        type: 'polygon',
+        fillRule,
+        points: [{ x: -s, y: 0 }, { x: s, y: 0 }, { x: 0, y: s }],
+      };
+      const at = (label) => `${fillRule} s=${s} ${label}`;
+      assert.equal(clipShapeContainsPoint(tri, 0, -1), false, at('point below the base'));
+      assert.equal(clipShapeContainsPoint(tri, s, s), false, at('point beyond the hypotenuse'));
+      assert.equal(clipShapeContainsPoint(tri, 0, s / 2), true, at('interior point'));
+      assert.equal(clipShapeContainsPoint(tri, 0, 0), true, at('base boundary'));
+      assert.equal(clipShapeContainsPoint(tri, s / 2, s / 2), true, at('hypotenuse boundary'));
+      assert.equal(
+        clipShapeContainsPoint(tri, s / 2, s / 2 + s * 1e-6),
+        false,
+        at('just outside the hypotenuse (relative tolerance, not absolute)'),
+      );
+    }
+  }
+  // The 1.7e308 edge: coordinates near DBL_MAX still resolve correctly.
+  const s = 1.7e308;
+  const tri = {
+    type: 'polygon',
+    fillRule: 'nonzero',
+    points: [{ x: -s, y: 0 }, { x: s, y: 0 }, { x: 0, y: s }],
+  };
+  assert.equal(clipShapeContainsPoint(tri, 0, -1), false);
+  assert.equal(clipShapeContainsPoint(tri, s, s), false);
+  assert.equal(clipShapeContainsPoint(tri, 0, s / 2), true);
+});
+
+test('M915 xywh() calc-negative sizes fail closed like literal negatives (review P2-2)', () => {
+  const box = { x: 0, y: 0, w: 100, h: 40 };
+  // Literal negatives already fail at parse (non-negative token flag).
+  assert.equal(resolveClipPathString('xywh(0 0 -10px 20px)', box, CTX), null);
+  assert.equal(resolveClipPathString('xywh(0 0 20px -10px)', box, CTX), null);
+  // calc()/clamp() spellings evaluating negative must fail closed too —
+  // the resolved record never carries a negative-size rect.
+  assert.equal(
+    resolveClipPathString('xywh(0 0 calc(0px - 10px) 20px)', box, CTX),
+    null,
+    'calc() negative width',
+  );
+  assert.equal(
+    resolveClipPathString('xywh(0 0 20px calc(0px - 10px))', box, CTX),
+    null,
+    'calc() negative height',
+  );
+  assert.equal(
+    resolveClipPathString('xywh(0 0 clamp(-20px, -5px, 10px) 20px)', box, CTX),
+    null,
+    'clamp() negative width',
+  );
+  // Exactly-zero sizes are valid (empty shape, non-negative).
+  const zero = resolveClipPathString('xywh(0 0 calc(10px - 10px) calc(20px - 20px))', box, CTX);
+  assert.ok(zero);
+  assert.deepEqual(zero.rect, { x: 0, y: 0, w: 0, h: 0 });
+  const positive = resolveClipPathString('xywh(0 0 calc(20px - 10px) 20px)', box, CTX);
+  assert.ok(positive);
+  assert.deepEqual(positive.rect, { x: 0, y: 0, w: 10, h: 20 });
+});
+
 test('M915 clipShapeContainsPoint honors fill rules, corners and boundaries', () => {
   const tri = resolveClipPathForBox(
     parseClipPath('polygon(0 0, 100% 0, 0 100%)'),
