@@ -201,6 +201,86 @@ test('M1037 flush success clears dirty exactly once; bind-for-draw flush also fa
 // (3) UNPACK state save/restore around uploads.
 // ---------------------------------------------------------------------------
 
+test('M1037 unpack (P2-1): caller UNPACK state restored automatically after updateSubTexture, flush and createTexture — no manual restore call', () => {
+  const gl = unpackMockGl();
+  const tm = createTextureManager({ gl });
+  const texId = tm.createTexture({ width: 16, height: 16, format: 'r8', data: new Uint8Array(256) });
+
+  const dirty = () => {
+    gl.pixelStorei(GL.UNPACK_FLIP_Y_WEBGL, true);
+    gl.pixelStorei(GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.pixelStorei(GL.UNPACK_ALIGNMENT, 8);
+    gl.pixelStorei(GL.UNPACK_SKIP_PIXELS, 3);
+    gl.pixelStorei(GL.UNPACK_SKIP_ROWS, 2);
+  };
+  const assertCaller = (label) => {
+    assert.equal(gl.pixelStore.get(GL.UNPACK_FLIP_Y_WEBGL), true, `${label}: FLIP_Y restored`);
+    assert.equal(gl.pixelStore.get(GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL), true, `${label}: PREMULTIPLY restored`);
+    assert.equal(gl.pixelStore.get(GL.UNPACK_ALIGNMENT), 8, `${label}: ALIGNMENT restored`);
+    assert.equal(gl.pixelStore.get(GL.UNPACK_SKIP_PIXELS), 3, `${label}: SKIP_PIXELS restored`);
+    assert.equal(gl.pixelStore.get(GL.UNPACK_SKIP_ROWS), 2, `${label}: SKIP_ROWS restored`);
+  };
+
+  // 1) Immediate updateSubTexture: upload runs pinned, state restored on return.
+  dirty();
+  tm.updateSubTexture(texId, { x: 0, y: 0, width: 2, height: 2, data: new Uint8Array(4).fill(9) });
+  assert.deepEqual(tm.getTextureHandle(texId).subUploads.at(-1).unpack, {
+    alignment: 1, skipPixels: 0, skipRows: 0, flipY: false, premultiplyAlpha: false,
+  }, 'atlas upload itself runs fully pinned');
+  assertCaller('immediate updateSubTexture');
+
+  // 2) Deferred flush path.
+  dirty();
+  tm.updateSubTexture(texId, { x: 4, y: 4, width: 2, height: 2, data: new Uint8Array(4).fill(10), defer: true });
+  assertCaller('deferred queue (no GL upload yet)');
+  dirty();
+  tm.flushAtlasUploads();
+  assertCaller('flushAtlasUploads');
+
+  // 3) createTexture initial upload.
+  dirty();
+  tm.createTexture({ width: 8, height: 8, format: 'r8', data: new Uint8Array(64).fill(3) });
+  assertCaller('createTexture');
+
+  // 4) Throwing upload still restores (finally), failure stays visible.
+  dirty();
+  const origSub = gl.texSubImage2D;
+  gl.texSubImage2D = function () { throw new Error('gpu boom'); };
+  assert.throws(
+    () => tm.updateSubTexture(texId, { x: 6, y: 6, width: 2, height: 2, data: new Uint8Array(4).fill(1) }),
+    /gpu boom/,
+  );
+  gl.texSubImage2D = origSub;
+  assertCaller('throwing immediate updateSubTexture');
+
+  // The explicit escape hatch reports nothing held after auto-restore.
+  assert.equal(tm.restoreUnpackState(), false);
+  tm.destroyAll();
+});
+
+test('M1037 unpack (P2-1): flush with multiple rects pins once (no per-rect restore/repin churn)', () => {
+  const gl = unpackMockGl();
+  const tm = createTextureManager({ gl });
+  const texId = tm.createTexture({ width: 64, height: 64, format: 'r8', data: new Uint8Array(4096) });
+  tm.updateSubTexture(texId, { x: 2, y: 2, width: 4, height: 4, data: new Uint8Array(16).fill(1), defer: true });
+  tm.updateSubTexture(texId, { x: 40, y: 40, width: 4, height: 4, data: new Uint8Array(16).fill(2), defer: true });
+
+  gl.pixelStorei(GL.UNPACK_ALIGNMENT, 8);
+  gl.pixelStorei(GL.UNPACK_FLIP_Y_WEBGL, true);
+  gl.resetCalls();
+  const res = tm.flushAtlasUploads();
+  assert.equal(res.uploaded, 2);
+  // Each transfer is pinned; the caller tuple is rewritten exactly once at
+  // the end (nested sections do not restore between transfers).
+  const pins = gl.callsTo('pixelStorei').filter((c) => c.args[0] === GL.UNPACK_ALIGNMENT && c.args[1] === 1);
+  const restores = gl.callsTo('pixelStorei').filter((c) => c.args[0] === GL.UNPACK_ALIGNMENT && c.args[1] === 8);
+  assert.equal(pins.length >= 2, true, 'every transfer pinned');
+  assert.equal(restores.length, 1, 'exactly one outermost restore for the whole flush');
+  assert.equal(gl.pixelStore.get(GL.UNPACK_ALIGNMENT), 8);
+  assert.equal(gl.pixelStore.get(GL.UNPACK_FLIP_Y_WEBGL), true);
+  tm.destroyAll();
+});
+
 test('M1037 unpack: caller FLIP_Y/PREMULTIPLY/ALIGNMENT snapshotted before first pin and restored before next upload re-pin', () => {
   const gl = unpackMockGl();
   const tm = createTextureManager({ gl });
@@ -221,14 +301,14 @@ test('M1037 unpack: caller FLIP_Y/PREMULTIPLY/ALIGNMENT snapshotted before first
     alignment: 1, skipPixels: 0, skipRows: 0, flipY: false, premultiplyAlpha: false,
   }, 'atlas upload itself runs fully pinned');
 
-  // Explicit restore returns the game's values.
-  assert.equal(tm.restoreUnpackState(), true);
-  assert.equal(gl.pixelStore.get(GL.UNPACK_FLIP_Y_WEBGL), true);
-  assert.equal(gl.pixelStore.get(GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL), true);
-  assert.equal(gl.pixelStore.get(GL.UNPACK_ALIGNMENT), 8);
-  assert.equal(gl.pixelStore.get(GL.UNPACK_SKIP_PIXELS), 3);
-  assert.equal(gl.pixelStore.get(GL.UNPACK_SKIP_ROWS), 2);
-  assert.equal(tm.restoreUnpackState(), false, 'second restore is a no-op (nothing held)');
+  // P2-1: the upload's finally already restored the game's values — the
+  // explicit restore is now an escape hatch reporting nothing held.
+  assert.equal(gl.pixelStore.get(GL.UNPACK_FLIP_Y_WEBGL), true, 'auto-restored FLIP_Y');
+  assert.equal(gl.pixelStore.get(GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL), true, 'auto-restored PREMULTIPLY');
+  assert.equal(gl.pixelStore.get(GL.UNPACK_ALIGNMENT), 8, 'auto-restored ALIGNMENT');
+  assert.equal(gl.pixelStore.get(GL.UNPACK_SKIP_PIXELS), 3, 'auto-restored SKIP_PIXELS');
+  assert.equal(gl.pixelStore.get(GL.UNPACK_SKIP_ROWS), 2, 'auto-restored SKIP_ROWS');
+  assert.equal(tm.restoreUnpackState(), false, 'nothing held after auto-restore');
 
   // Game re-dirties, then next atlas upload: restore-then-repin still lands pinned.
   gl.pixelStorei(GL.UNPACK_FLIP_Y_WEBGL, true);

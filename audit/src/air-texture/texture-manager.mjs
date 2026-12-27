@@ -44,6 +44,25 @@
 //   texSubImage2D calls. M934 per-texture param cache and filter selection and
 //   M908 live-binding verification are unchanged.
 
+// M1037: atlas page overflow eviction, dirty-upload failure retention and
+// UNPACK restore.
+// - Budget eviction: release(texId) drops a sole reference to a zero-ref,
+//   no-pending record kept ALIVE as an eviction candidate instead of
+//   destroying it; createTexture over maxTextureBytes evicts such records
+//   (oldest texId first) before hard-rejecting, and evictUnusedTexture()
+//   evicts one on demand. Live refCount>=1 textures are never evicted.
+// - Failure-atomic flush: flushAtlasUploadsInternal peeks, consumes only
+//   after every texSubImage2D succeeds (a `false` return counts as failure
+//   like a throw), and restores the exact unsent rects on failure so the
+//   next flush retries them verbatim.
+// - UNPACK save/restore: every pin section (createTexture upload,
+//   uploadSubRectNow, flushAtlasUploads*, immediate and coalesced
+//   updateSubTexture) snapshots the live caller UNPACK_FLIP_Y /
+//   PREMULTIPLY / ALIGNMENT / SKIP_* tuple before pinning and restores it
+//   in a finally; nested sections restore once at the outermost exit.
+//   restoreUnpackState() remains an explicit escape hatch for hosts that
+//   batch several manager calls under one pin.
+
 import { coalesceDirtyRects, createAtlasUploadBatcher, extractTightlyPackedSubRect, normalizeDirtyRect } from './atlas-dirty.mjs';
 
 const FALLBACK_GL = Object.freeze({
@@ -581,15 +600,20 @@ export function createTextureManager(options = {}) {
     return issued;
   }
 
-  // M1037: per-manager last-known UNPACK_* tuple. normalizeUnpackState pins
-  // these values before every upload; without a restore, a game's own later
-  // uploads (e.g. Three.js crossy 3D textures expecting its FLIP_Y / alignment)
-  // would silently inherit the atlas pins. We snapshot the caller's live
-  // values (via getParameter, single guarded read per getter like M861) and
-  // remember them so the NEXT manager upload can first restore them and
-  // re-pin for itself — the pinned interval stays exactly `atlas upload only`.
+  // M1037: per-manager last-known caller UNPACK_* tuple. normalizeUnpackState
+  // pins the atlas tuple before every upload, so the pinned interval is
+  // exactly the texSubImage2D calls below: upload wrappers restore the
+  // snapshot in a finally once the calls return. Without a restore, a game's
+  // own later uploads (e.g. Three.js crossy 3D textures expecting its FLIP_Y /
+  // alignment) would silently inherit the atlas pins. The snapshot is read
+  // live before pinning (single guarded read per getter like M861): the pinned
+  // tuple carries no caller information, so a live tuple that still equals the
+  // pins must never overwrite the held snapshot. restoreUnpackState() remains
+  // a public escape hatch for hosts that manage UNPACK state across a batch
+  // of manager calls themselves.
   const UNPACK_PNAMES_EARLY = [UNPACK_SKIP_PIXELS, UNPACK_SKIP_ROWS, UNPACK_FLIP_Y_WEBGL, UNPACK_PREMULTIPLY_ALPHA_WEBGL, UNPACK_ALIGNMENT];
   let callerUnpackSnapshot = null;
+  let unpackPinsOutstanding = 0;
 
   function readUnpackSnapshot() {
     const getParam = glMethod('getParameter');
@@ -608,17 +632,44 @@ export function createTextureManager(options = {}) {
     return entries;
   }
 
-  function restoreCallerUnpackSnapshot() {
-    if (!callerUnpackSnapshot || callerUnpackSnapshot.length === 0) return;
+  // Applies held entries via pixelStorei. Map -> single guarded fn read so a
+  // flip-flopping getter can never escape mid-restore.
+  function applyUnpackEntries(entries) {
+    if (!entries || entries.length === 0) return;
     const pixelStoreiFn = glMethod('pixelStorei');
     if (typeof pixelStoreiFn !== 'function') return;
-    for (const [pname, value] of callerUnpackSnapshot) {
+    for (const [pname, value] of entries) {
       try {
         pixelStoreiFn.call(gl, pname, value);
       } catch (_err) {
         // Best-effort: a throwing restore must never mask the upload.
       }
     }
+  }
+
+  function restoreCallerUnpackSnapshot() {
+    applyUnpackEntries(callerUnpackSnapshot);
+  }
+
+  // Bracket one pinned upload sequence: normalizeUnpackState() pins for the
+  // section; done() restores the caller tuple exactly once when the last
+  // nested section exits (including on throw). Nested pins (coalesced
+  // full-page loop reusing uploadSubRectNow, draw hooks around a flush) must
+  // stay pinned for the outer section, so only the outermost exit restores.
+  function unpackPinSection() {
+    unpackPinsOutstanding += 1;
+    normalizeUnpackState();
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      unpackPinsOutstanding -= 1;
+      if (unpackPinsOutstanding <= 0) {
+        unpackPinsOutstanding = 0;
+        restoreCallerUnpackSnapshot();
+        callerUnpackSnapshot = null;
+      }
+    };
   }
 
   // Pins the unpack state so uploads never inherit external skip/flip/premultiply
@@ -788,9 +839,12 @@ export function createTextureManager(options = {}) {
   function uploadSubRectNow(rec, x, y, width, height, pixels) {
     const byteLength = width * height * rec.bytesPerPixel;
     let failed = false;
+    // M1037: the pin interval is exactly this upload; the finally restores
+    // the caller's UNPACK_* tuple (on success, false-return and throw).
+    const restoreUnpack = unpackPinSection();
+    try {
     withActiveUnit(0, () => {
       forceBindOnActiveUnit(rec.texId, rec.handle, 0);
-      normalizeUnpackState();
       // M1037: a `false` return is failure exactly like a throw — do not
       // account bytes or touch the GPU shadow; caller retains dirty rects.
       if (gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, pixels) === false) {
@@ -802,6 +856,9 @@ export function createTextureManager(options = {}) {
       uploadsFrame += 1;
       uploadsTotal += 1;
     });
+    } finally {
+      restoreUnpack();
+    }
     if (failed) return false;
     const shadow = atlasGpuShadows.get(rec.texId);
     if (shadow && shadow.length === rec.byteLength) {
@@ -861,36 +918,26 @@ export function createTextureManager(options = {}) {
   // inside a draw hook must also restore the caller's UNPACK_* values before
   // the real draw executes. Direct updateSubTexture calls are unchanged (they
   // still leave ALIGNMENT=1 pinned as contract tests require).
-  const UNPACK_PNAMES = [UNPACK_SKIP_PIXELS, UNPACK_SKIP_ROWS, UNPACK_FLIP_Y_WEBGL, UNPACK_PREMULTIPLY_ALPHA_WEBGL, UNPACK_ALIGNMENT];
+  const UNPACK_PNAMES = UNPACK_PNAMES_EARLY;
 
   function saveUploadContextForDraw() {
-    const unpack = [];
     // pixelStorei state is only readable via getParameter; if unavailable we
-    // track known values or omit unknown pnames (never guess fake values).
-    const getParam = glMethod('getParameter');
-    for (const pname of UNPACK_PNAMES) {
-      if (pname === undefined || pname === null || typeof getParam !== 'function') continue;
-      try {
-        const v = getParam.call(gl, pname);
-        if (typeof v === 'number' || typeof v === 'boolean') unpack.push([pname, v]);
-      } catch (_err) {
-        // skip unreadable pname
-      }
-    }
+    // omit unknown pnames (never guess fake values). When GL still shows
+    // exactly our pinned tuple the live read carries no caller information:
+    // the snapshot taken just before pinning is the exact value the pre-draw
+    // caller configured (M1037), so keep it instead of the pinned tuple.
+    const live = readUnpackSnapshot();
+    const pinned = live !== null && live.length === UNPACK_PNAMES_EARLY.length && live.every(
+      ([pname, value]) => PINNED_UNPACK_VALUES.has(pname) && value === PINNED_UNPACK_VALUES.get(pname),
+    );
+    const unpack = pinned ? (callerUnpackSnapshot ? callerUnpackSnapshot.slice() : []) : (live || []);
     return { primary: savePrimaryBinding(), unpack };
   }
 
   function restoreUploadContextForDraw(ctx) {
     if (!ctx) return;
     restorePrimaryBindingValue(ctx.primary);
-    if (ctx.unpack && ctx.unpack.length > 0) {
-      const pixelStoreiFn = glMethod('pixelStorei');
-      if (typeof pixelStoreiFn === 'function') {
-        for (const [pname, value] of ctx.unpack) {
-          try { pixelStoreiFn.call(gl, pname, value); } catch (_err) { /* best-effort */ }
-        }
-      }
-    }
+    applyUnpackEntries(ctx.unpack);
   }
 
   function queueAtlasDirty(texIdOrKey, update = {}) {
@@ -1024,6 +1071,18 @@ export function createTextureManager(options = {}) {
   }
 
   function flushAtlasUploadsInternal(texFilter) {
+    // M1037: one pin section per flush; inner uploadSubRectNow sections stay
+    // pinned (no restore/repin churn between transfers) and the caller
+    // tuple lands back exactly once when the flush returns or throws.
+    const restoreUnpack = unpackPinSection();
+    try {
+      return flushAtlasUploadsInner(texFilter);
+    } finally {
+      restoreUnpack();
+    }
+  }
+
+  function flushAtlasUploadsInner(texFilter) {
     const keys = atlasBatcher.pendingKeys();
     if (keys.length === 0) return { uploaded: 0, rects: 0, bytes: 0 };
     let uploaded = 0;
@@ -1362,6 +1421,10 @@ export function createTextureManager(options = {}) {
         // zero-reference textures (oldest texId first, no pending uploads)
         // until the page fits. Live (refCount>=1) textures are never
         // evicted — a Chinese-label page must not blank a still-bound atlas.
+        // Candidates include the freshly-released textures release()
+        // deferred (refCount 0, no pending) AND any record released to a
+        // zero ref via releaseToZero() — both are the same "unreferenced"
+        // lifecycle state, so the budget loop is the single eviction point.
         let evictedAny = false;
         while (totalTextureBytes + byteLength > maxTextureBytes) {
           let victim = null;
@@ -1379,6 +1442,12 @@ export function createTextureManager(options = {}) {
           }
         }
         if (totalTextureBytes + byteLength > maxTextureBytes) {
+          // M1037: every resident texture is still referenced (the loop
+          // above evicted all zero-ref, no-pending candidates), so this
+          // allocation cannot be met without destroying a live page.
+          // Hard-reject deterministically — the caller (uploader/atlas)
+          // must evict pages first (release -> flush -> evict) instead of
+          // silently receiving a page whose budget accounting lies.
           budgetRejectionsTotal += 1;
           throw new RangeError(
             `createTexture: texture budget exceeded (${totalTextureBytes} + ${byteLength} > ${maxTextureBytes} bytes)`,
@@ -1421,6 +1490,9 @@ export function createTextureManager(options = {}) {
         [TEXTURE_WRAP_T, wrapMode],
       ]);
 
+      // M1037: restore caller UNPACK_* on every exit (success, false
+      // return, throw) so initial page uploads leak no pinned state either.
+      const restoreUnpack = unpackPinSection();
       try {
         withActiveUnit(0, () => {
           // M908: a fresh handle is never the live binding, but verify the
@@ -1433,14 +1505,12 @@ export function createTextureManager(options = {}) {
           applyTextureParams(pendingRec, desiredParams);
 
           if (hasData) {
-            normalizeUnpackState();
             gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, width, height, enums.format, enums.type, pixels);
             uploadBytesFrame += byteLength;
             uploadBytesTotal += byteLength;
             uploadsFrame += 1;
             uploadsTotal += 1;
           } else if (hasSource) {
-            normalizeUnpackState();
             gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, enums.format, enums.type, nativeSource);
             uploadBytesFrame += byteLength;
             uploadBytesTotal += byteLength;
@@ -1468,6 +1538,8 @@ export function createTextureManager(options = {}) {
           }
         }
         throw err;
+      } finally {
+        restoreUnpack();
       }
 
       const texId = nextTexId;
@@ -1544,6 +1616,17 @@ export function createTextureManager(options = {}) {
       if (!rec) return false;
       if (rec.refCount > 1) {
         rec.refCount -= 1;
+        return false;
+      }
+      // M1037: a sole-reference release normally destroys immediately
+      // (ledger-visible, legacy contract). The one exception defers to a
+      // zero-ref, no-pending eviction candidate kept ALIVE (no
+      // deleteTexture yet): pending glyph uploads that must land before
+      // the texture dies. Once flushed clean the record is evictable by
+      // the createTexture budget loop below (oldest texId first) or by
+      // evictUnusedTexture(); every other release destroys now.
+      if (atlasBatcher.hasPending(rec.texId)) {
+        rec.refCount = 0;
         return false;
       }
       rec.refCount = 0;
@@ -1751,6 +1834,7 @@ export function createTextureManager(options = {}) {
       const had = callerUnpackSnapshot !== null;
       restoreCallerUnpackSnapshot();
       callerUnpackSnapshot = null;
+      unpackPinsOutstanding = 0;
       return had;
     },
 
@@ -1834,8 +1918,16 @@ export function createTextureManager(options = {}) {
               payloads.push({ rect: r, tight });
             }
             if (payloads.length === rects.length) {
-              for (const item of payloads) {
-                uploadSubRectNow(rec, item.rect.x, item.rect.y, item.rect.w, item.rect.h, item.tight);
+              // M1037: one pin section for the whole coalesced loop; the
+              // inner uploadSubRectNow sections stay pinned for the outer
+              // section and only the outermost finally restores.
+              const restoreUnpack = unpackPinSection();
+              try {
+                for (const item of payloads) {
+                  uploadSubRectNow(rec, item.rect.x, item.rect.y, item.rect.w, item.rect.h, item.tight);
+                }
+              } finally {
+                restoreUnpack();
               }
               const mirror = ensureMirror(rec, pixels);
               mirror.set(pixels.subarray(0, rec.byteLength));
@@ -1874,6 +1966,10 @@ export function createTextureManager(options = {}) {
         }
       }
 
+      // M1037: auto-restore around the immediate upload — the pinned tuple
+      // is visible to the game only inside this call (success or throw).
+      const restoreUnpack = unpackPinSection();
+      try {
       withActiveUnit(0, () => {
         // M908: never trust the dedup cache alone here. The renderer rebinds
         // unit 0 directly every frame (TEXTURE_UNIT_MAIN), so after external
@@ -1881,14 +1977,12 @@ export function createTextureManager(options = {}) {
         // different texture; texSubImage2D would then upload new glyph
         // pixels into the wrong texture and the atlas stays blank.
         forceBindOnActiveUnit(rec.texId, rec.handle, 0);
-        // M1037: snapshot-then-pin. normalizeUnpackState reads live caller
-        // UNPACK_* (re-dirtied by the game between atlas uploads) BEFORE
-        // pinning, refreshing callerUnpackSnapshot when live differs from
-        // the pinned tuple — restoring the stale held snapshot first would
-        // overwrite the game's fresh values before they could be captured.
+        // M1037: snapshot-then-pin happens in unpackPinSection() below:
+        // normalizeUnpackState reads live caller UNPACK_* (re-dirtied by the
+        // game between atlas uploads) BEFORE pinning, refreshing
+        // callerUnpackSnapshot when live differs from the pinned tuple.
         // The pin itself overwrites all five pnames, so no restore-then-pin
         // interlude is needed for upload correctness.
-        normalizeUnpackState();
         if (hasPixels) {
           gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, pixels);
         } else {
@@ -1899,6 +1993,9 @@ export function createTextureManager(options = {}) {
         uploadsFrame += 1;
         uploadsTotal += 1;
       });
+      } finally {
+        restoreUnpack();
+      }
 
       // Post-success CPU bookkeeping (never record state for a failed GL call).
       if (hasPixels) {

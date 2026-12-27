@@ -12,6 +12,7 @@ import {
   normalizeDirtyRect,
 } from '../../src/air-texture/atlas-dirty.mjs';
 import { createGlyphAtlas } from '../../src/air-font/glyph-atlas.mjs';
+import { createGlyphAtlasUploader } from '../../src/air-texture/atlas-texture-uploader.mjs';
 import { createMockGL, GL } from './helpers.mjs';
 
 function makeGlyph(key, cp, w, h, fill) {
@@ -110,38 +111,133 @@ test('M1037 evict-lru: overflow at maxPages evicts whole LRU page and invalidate
   assert.ok(readded && readded.width > 0 && readded.u1 > readded.u0);
 });
 
-test('M1037 texture-manager budget: zero-ref page evicted to fit new page; live page never evicted; hard reject when nothing evictable', () => {
+test('M1037 texture-manager budget (P2-2): release() with pending uploads defers to zero-ref; flush drains it; next createTexture evicts it', () => {
   const gl = createMockGL();
   // 64x64 r8 = 4096 bytes each; budget holds exactly 2 pages.
   const tm = createTextureManager({ gl, maxTextureBytes: 8192 });
   const p0 = tm.createTexture({ key: 'page0', width: 64, height: 64, format: 'r8', data: new Uint8Array(4096).fill(11) });
   const p1 = tm.createTexture({ key: 'page1', width: 64, height: 64, format: 'r8', data: new Uint8Array(4096).fill(22) });
-  // Mark page0 evictable: releaseToZero drops sole ref without destroying.
-  assert.equal(tm.releaseToZero(p0), true);
-  assert.equal(tm.has(p0), true, 'zero-ref record still live until eviction');
-  // New page needs 4096B: must evict zero-ref page0 (oldest), keep live page1.
+
+  // Queue a pending glyph upload on page0, then release its sole reference
+  // (the production eviction path). The release must DEFER — destroying now
+  // would lose queued glyph pixels before they ever reach the GPU.
+  tm.updateSubTexture(p0, { x: 2, y: 2, width: 4, height: 4, data: new Uint8Array(16).fill(99), defer: true });
+  assert.equal(tm.getAtlasDirtyStats().pendingTextures, 1);
+  assert.equal(tm.release(p0), false, 'pending release destroys nothing yet');
+  assert.equal(tm.has(p0), true, 'record stays alive until its uploads land');
+  assert.equal(tm.getTextureInfo(p0).refCount, 0);
+  assert.equal(gl.callsTo('deleteTexture').some((c) => c.args[0] === tm.getTextureHandle(p0)), false);
+
+  // Flush lands the queued pixels; the zero-ref record is now evictable.
+  const flushed = tm.flushAtlasUploads();
+  assert.equal(flushed.uploaded, 1);
+  assert.equal(tm.getAtlasDirtyStats().pendingTextures, 0);
+  assert.equal(tm.getTextureHandle(p0).backing[2 * 64 + 2], 99, 'queued glyph pixels landed before eviction');
+
+  // New page under budget pressure: zero-ref page0 is evicted, live page1 kept.
   const p2 = tm.createTexture({ key: 'page2', width: 64, height: 64, format: 'r8', data: new Uint8Array(4096).fill(33) });
   assert.ok(p2 > 0);
-  assert.equal(tm.has(p0), false, 'zero-ref page evicted under budget pressure');
+  assert.equal(tm.has(p0), false, 'drained zero-ref page evicted under budget pressure');
   assert.equal(tm.has(p1), true, 'live referenced page never evicted');
-  assert.equal(tm.has(p2), true);
   assert.equal(tm.getAtlasDirtyStats().evictedTextures, 1);
+  assert.equal(tm.getBudgetStats().totalTextureBytes, 8192, 'budget met exactly after eviction');
+  assert.equal(tm.getCumulativeStats().budgetRejections, 0, 'eviction freed room — no hard reject needed');
 
-  // Nothing evictable now (p1, p2 both refCount 1): hard budget reject.
+  // Multi-ref records survive a single release entirely (still live).
+  tm.acquire(p1);
+  assert.equal(tm.release(p1), false);
+  assert.equal(tm.getTextureInfo(p1).refCount, 1);
+  assert.equal(tm.has(p1), true);
+  tm.destroyAll();
+});
+
+test('M1037 texture-manager budget (P2-2): nothing evictable -> hard RangeError reject (legacy contract), live pages untouched', () => {
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl, maxTextureBytes: 8192 });
+  const p0 = tm.createTexture({ width: 64, height: 64, format: 'r8', data: new Uint8Array(4096).fill(11) });
+  const p1 = tm.createTexture({ width: 64, height: 64, format: 'r8', data: new Uint8Array(4096).fill(22) });
+
+  // Both pages live (refCount>=1): eviction is illegal and the budget
+  // cannot be met, so createTexture hard-rejects deterministically. The
+  // caller (uploader/glyph-atlas) must evict a page first — release ->
+  // flush -> evict — instead of receiving a silently over-budget page.
   assert.throws(
-    () => tm.createTexture({ width: 64, height: 64, format: 'r8' }),
+    () => tm.createTexture({ width: 64, height: 64, format: 'r8', data: new Uint8Array(4096).fill(33) }),
     /budget exceeded/,
   );
-  assert.equal(tm.getCumulativeStats().budgetRejections, 1);
-  assert.equal(tm.has(p1), true);
-  assert.equal(tm.has(p2), true);
+  assert.equal(tm.has(p0), true, 'live page0 never evicted');
+  assert.equal(tm.has(p1), true, 'live page1 never evicted');
+  assert.equal(tm.getBudgetStats().totalTextureBytes, 8192, 'no phantom bytes leaked by the reject');
+  assert.equal(tm.getBudgetStats().budgetRejections, 1);
+  assert.equal(tm.getAtlasDirtyStats().evictedTextures, 0, 'nothing was evicted to make room');
+  assert.equal(gl.callsTo('createTexture').length, 2, 'budget checked before gl.createTexture');
 
-  // releaseToZero refuses multi-ref records.
-  tm.acquire(p1);
-  assert.equal(tm.getTextureInfo(p1).refCount, 2);
-  assert.equal(tm.releaseToZero(p1), false, 'multi-ref record cannot be zeroed');
-  assert.equal(tm.getTextureInfo(p1).refCount, 2);
+  // Release page0 (no pending -> immediate destroy, legacy ledger contract),
+  // then the same allocation fits again.
+  assert.equal(tm.release(p0), true, 'clean sole-reference release destroys immediately');
+  assert.equal(tm.has(p0), false);
+  const p2 = tm.createTexture({ width: 64, height: 64, format: 'r8', data: new Uint8Array(4096).fill(33) });
+  assert.ok(p2 > 0);
+  assert.equal(tm.getBudgetStats().totalTextureBytes, 8192);
   tm.destroyAll();
+});
+
+test('M1037 (P2-2) uploader integration: evicted page releases cleanly; next pages fit the budget without escaping RangeError', () => {
+  // End-to-end through the REAL production owner (atlas-texture-uploader,
+  // read-only in this mission): flush() releases vanished pages via
+  // manager.release() — flush-before-release leaves no pending uploads, so
+  // the release destroys immediately and the budget headroom returns for
+  // the next page. Over-budget createTexture therefore never escapes the
+  // uploader flush in this lifecycle; when every page is live it hard-
+  // rejects deterministically instead of blanking a glyph.
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl, maxTextureBytes: 8192 }); // exactly two 64x64 r8 pages
+  const mkPage = (idx, fill) => ({
+    width: 64, height: 64, format: 'r8', pageIndex: idx,
+    data: new Uint8Array(4096).fill(fill), glyphCount: 1,
+  });
+  const page0 = mkPage(0, 11);
+  const page1 = mkPage(1, 22);
+  const page2 = mkPage(2, 33);
+  const page3 = mkPage(3, 44);
+  let pages = [page0];
+  const atlasSim = { getPages: () => pages };
+  const up = createGlyphAtlasUploader({ gl, textureManager: tm, atlas: atlasSim });
+
+  up.flush();
+  const page0TexId = 1;
+  assert.equal(tm.has(page0TexId), true);
+
+  // Page 1 opens: budget exactly full (2 pages), page0 still live.
+  pages = [page0, page1];
+  up.flush();
+  assert.equal(tm.getBudgetStats().totalTextureBytes, 8192);
+  assert.equal(tm.getAtlasDirtyStats().evictedTextures, 0);
+
+  // Page 0 vanishes (glyph-atlas evict-lru): flush releases its texture.
+  // No pending uploads remain (flush-before-release), so the release
+  // destroys immediately and the freed budget is reusable.
+  pages = [page1];
+  up.flush();
+  assert.equal(tm.has(page0TexId), false, 'evicted page texture destroyed on clean release');
+  assert.equal(tm.getAtlasDirtyStats().evictedTextures, 0, 'clean release is accounting, not eviction');
+
+  // Page 2 opens into the freed budget — no RangeError escapes the flush.
+  pages = [page1, page2];
+  assert.doesNotThrow(() => up.flush());
+  assert.ok(up.getTexture(2), 'page2 got a real GL texture (never a blank quad)');
+  assert.equal(tm.getBudgetStats().totalTextureBytes, 8192);
+
+  // All-live overflow: page 3 arrives while pages 1+2 are still live and
+  // nothing is evictable. createTexture hard-rejects deterministically
+  // (legacy contract) — the uploader must surface it rather than silently
+  // mapping page-3 glyphs onto a blank quad.
+  pages = [page1, page2, page3];
+  assert.throws(() => up.flush(), /budget exceeded/);
+  assert.equal(tm.getBudgetStats().budgetRejections, 1);
+  assert.ok(up.getTexture(1) && up.getTexture(2), 'live pages 1 and 2 never evicted');
+  assert.equal(up.getTexture(3), null, 'page3 has no texture until a slot frees — never a fake blank one');
+  up.destroyAll();
 });
 
 test('M1037 evictUnusedTexture: deterministic oldest-first, skips pending-upload textures', () => {
