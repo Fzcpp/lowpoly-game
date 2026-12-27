@@ -27,6 +27,7 @@ import {
 import { INSTANCE_FLAGS } from '../../src/air-render/shaders.mjs';
 
 const OFF_POS = INSTANCE_ATTRIBS.find((a) => a.name === 'aPosSize').offsetFloats;
+const OFF_COLOR = INSTANCE_ATTRIBS.find((a) => a.name === 'aColor').offsetFloats;
 const OFF_EXTRA = INSTANCE_ATTRIBS.find((a) => a.name === 'aExtra').offsetFloats;
 const OFF_PARAMS = INSTANCE_ATTRIBS.find((a) => a.name === 'aParams').offsetFloats;
 const STROKE_BIT = INSTANCE_FLAGS.GLYPH_STROKE;
@@ -174,7 +175,7 @@ test('M923 R2 stroke-before-fill: stroke-only spec splits into explicit [hollow 
   const data = batcher.instances;
   assert.equal(Math.round(data[OFF_PARAMS + 3]) & STROKE_BIT, STROKE_BIT, 'instance 0: stroke copy');
   assert.equal(data[OFF_EXTRA], 2, 'instance 0: stroke width slot');
-  closeArray(Array.from(data.subarray(4, 8)), [0, 0, 0, 0], 0, 'instance 0: hollow fill');
+  closeArray(Array.from(data.subarray(OFF_COLOR, OFF_COLOR + 4)), [0, 0, 0, 0], 0, 'instance 0: hollow fill');
   assert.equal(Math.round(data[INSTANCE_STRIDE_FLOATS + OFF_PARAMS + 3]) & STROKE_BIT, STROKE_BIT, 'instance 1: fill');
   assert.equal(batcher.build().count, 2);
   assert.equal(batcher.build().drawCalls, 1, 'pair merges into one draw in order (same page/program)');
@@ -443,20 +444,35 @@ test('M923 shadow offsets/colors: dx/dy exact, alpha premultiplied by fill alpha
   assert.equal(zero.length, 2, '0 0 0 layer emits one sharp copy + fill');
 });
 
-test('M923 R2 combined box+glyph+stroke expansion ends in exactly one fill (splice regression)', () => {
-  // Grouped resolver specs carry both lists. The box branch used to append
-  // the raw spec after the glyph list; with stroke-only glyph splits the
-  // tail must still be the single fill, never a duplicated [stroke, fill].
+test('M923 R2 GLYPH spec carrying boxShadow + stroke ends in exactly one fill, stroke before fill', () => {
+  // expandBoxShadowSpecs and expandGlyphTextShadowSpecs have disjoint kind
+  // domains (BOX/LINEAR_GRAD/RADIAL_GRAD/CONIC vs GLYPH, M772 contract), so
+  // a GLYPH spec carrying a stray boxShadow field expands on the glyph path
+  // only: [hollow stroke copy, fill] with exactly one fill identity at tail.
+  // A BOX spec carrying stroke fields likewise never splits into glyph copies.
   const spec = glyphSpec({
     boxShadow: [{ x: 1, y: 2, blur: 3, spread: 0, color: [0, 0, 0, 1] }],
     textStroke: { width: 2, color: [0, 1, 0, 1] },
   });
   const out = expandShadowSpecs(spec);
-  assert.equal(out.length, 3, 'box copy + hollow stroke copy + fill');
+  assert.equal(out.length, 2, 'GLYPH path: hollow stroke copy + fill (boxShadow field ignored on GLYPH kind)');
   assert.equal(out[out.length - 1], spec, 'single fill identity at tail');
   assert.equal(out.filter((s) => s === spec).length, 1, 'fill appears exactly once');
-  closeArray(createInstanceFields(out[1]).aColor, [0, 0, 0, 0], 0, 'middle element is the hollow stroke copy');
-  assert.equal(createInstanceFields(out[1]).aParams[3] & STROKE_BIT, STROKE_BIT);
+  closeArray(createInstanceFields(out[0]).aColor, [0, 0, 0, 0], 0, 'first element is the hollow stroke copy');
+  assert.equal(createInstanceFields(out[0]).aParams[3] & STROKE_BIT, STROKE_BIT);
+  assert.equal(createInstanceFields(out[0]).aParams[3] & 1, 0, 'stroke copy carries no box-shadow bit');
+
+  const boxSpec = {
+    kind: RENDER_KIND.BOX,
+    rect: [0, 0, 40, 30],
+    color: [1, 0, 0, 1],
+    textStroke: { width: 2, color: [0, 1, 0, 1] },
+    boxShadow: [{ x: 1, y: 2, blur: 3, spread: 0, color: [0, 0, 0, 1] }],
+  };
+  const boxOut = expandShadowSpecs(boxSpec);
+  assert.equal(boxOut.length, 2, 'BOX path: box-shadow copy + fill, no glyph stroke split');
+  assert.equal(boxOut[boxOut.length - 1], boxSpec, 'BOX fill identity last');
+  assert.equal(createInstanceFields(boxOut[0]).aParams[3] & 1, 1, 'BOX first instance is the outer shadow');
 });
 
 test('M923 R2 P2-1 upstream record: plain grouped side-table threads textShadow, box-extras alone does not (air-runtime owns the fix)', () => {
