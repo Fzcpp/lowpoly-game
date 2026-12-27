@@ -114,6 +114,31 @@ function makePassingInput(overrides = {}) {
 
 const LOOSE = { maxDiffPixels: 10, maxDiffRatio: 0.5, maxChannelDiff: 255, maxInkMass: 1, maxHotspotTiles: 99 };
 
+// 8x8 fixtures with `pixelCount` differing pixels across the 2x2 (tileSize 4)
+// grid; returns a consistent computeVisualDiff result plus the PNG bytes.
+function makeProvidedDiffFixture(pixelCount = 5) {
+  const positions = [[1, 1], [2, 2], [3, 3], [4, 4], [5, 5]];
+  const original = makeImage(8, 8, () => [0, 0, 0, 255]);
+  const air = makeImage(8, 8, (x, y) => (
+    positions.slice(0, pixelCount).some(([px, py]) => px === x && py === y)
+      ? [255, 255, 255, 255]
+      : [0, 0, 0, 255]
+  ));
+  const originalBytes = encodePng(original);
+  const airBytes = encodePng(air);
+  const diff = computeVisualDiff(originalBytes, airBytes, { tileSize: 4, topRegions: 8 });
+  return { originalBytes, airBytes, diff };
+}
+
+// Standalone provided-diff evaluation (no screenshot bytes): the visual check
+// is the subject, other checks fail closed on missing evidence as usual.
+function evalVisualOnly(visualDiff, options = {}) {
+  return evaluateSampleGate(
+    { sampleReport: makePassingSampleReport(), visualDiff },
+    { thresholds: LOOSE, ...options },
+  );
+}
+
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   return Promise.resolve()
@@ -145,7 +170,7 @@ test('sample-gate: passing input with loose thresholds passes all checks', () =>
   assert.deepEqual(Object.keys(report.checks), [...SAMPLE_GATE_CHECK_IDS]);
   for (const id of SAMPLE_GATE_CHECK_IDS) {
     assert.equal(report.checks[id].pass, true, `${id}: ${report.checks[id].reasons.join('; ')}`);
-    assert.equal(report.checks[id].status, id === 'visual' ? 'evaluated' : 'evaluated');
+    assert.equal(report.checks[id].status, 'evaluated');
   }
   assert.equal(report.checks.sample.exitCode, 0);
   assert.equal(report.checks.sample.exitCodeInferred, false);
@@ -449,32 +474,33 @@ test('sample-gate: threshold resolution merges sources, options win, unknown/neg
   assert.ok(badTolerance.checks.visual.reasons.some((r) => r.includes('tolerance')));
 });
 
-test('sample-gate: provided visualDiff is sanitized, capped, and dimension cross-checked', () => {
-  const originalBytes = encodePng(makeOriginalTiny());
-  const airBytes = encodePng(makeAirTiny());
-  const diff = computeVisualDiff(originalBytes, airBytes, { tileSize: 4, topRegions: 8 });
-  const provided = evaluateSampleGate(makePassingInput({ visualDiff: diff }), { thresholds: LOOSE });
+test('sample-gate: standalone provided visualDiff is validated, sanitized and capped', () => {
+  const { diff } = makeProvidedDiffFixture(5);
+  const provided = evaluateSampleGate(
+    { sampleReport: makePassingSampleReport(), visualDiff: diff },
+    { thresholds: LOOSE },
+  );
   assert.equal(provided.checks.visual.source, 'provided');
   assert.equal(provided.checks.visual.pass, true, provided.checks.visual.reasons.join('; '));
+  assert.equal(provided.checks.visual.stats.diffPixels, 5);
+  assert.equal(provided.checks.visual.stats.tolerance, 0);
   assert.ok(provided.checks.visual.hotspot.topRegions.length <= 8);
 
-  const wrongSize = evaluateSampleGate(makePassingInput({
-    visualDiff: { ...diff, width: 999, height: 999 },
-  }), { thresholds: LOOSE });
+  const wrongSize = evalVisualOnly({ ...diff, width: 999, height: 999 });
   assert.equal(wrongSize.checks.visual.pass, false);
-  assert.ok(wrongSize.checks.visual.reasons.some((r) => r.includes('do not match')));
+  assert.ok(wrongSize.checks.visual.reasons.some((r) => r.includes('totalPixels')));
 
-  const tampered = evaluateSampleGate(makePassingInput({
-    visualDiff: { ...diff, diffPixels: 999999 },
-  }), { thresholds: LOOSE });
+  const tampered = evalVisualOnly({ ...diff, diffPixels: 999999 });
   assert.equal(tampered.checks.visual.pass, false);
 
   const many = {
     ...diff,
-    tiles: Array.from({ length: 20 }, (_, i) => ({ index: i, diffPixels: i === 0 ? 0 : 1 })),
-    topRegions: Array.from({ length: 20 }, (_, i) => ({ index: i, diffPixels: 1, evil: 'x' })),
+    grid: { columns: 20, rows: 1, tileSize: 4 },
+    tiles: Array.from({ length: 20 }, (_, i) => ({ index: i, diffPixels: i === 0 ? 5 : 0 })),
+    topRegions: Array.from({ length: 20 }, (_, i) => ({ index: i, diffPixels: 5, evil: 'x' })),
   };
-  const capped = evaluateSampleGate(makePassingInput({ visualDiff: many }), { thresholds: LOOSE });
+  const capped = evalVisualOnly(many);
+  assert.equal(capped.checks.visual.pass, true, capped.checks.visual.reasons.join('; '));
   assert.equal(capped.checks.visual.hotspot.topRegions.length, 8);
   assert.equal(capped.checks.visual.hotspot.topRegions[0].evil, undefined);
 });
@@ -523,20 +549,23 @@ test('sample-gate: readPngDimensions validates signature, IHDR and CRC', () => {
   assert.throws(() => readPngDimensions('nope'), /PNG bytes/);
 });
 
-test('sample-gate: linear hotspot accounting on 1600 tiles (anti-quadratic guard)', () => {
+test('sample-gate: linear hotspot accounting on 2048 tiles (anti-quadratic guard)', () => {
   const width = 512;
-  const height = 512;
+  const height = 1024;
   const original = makeImage(width, height, () => [0, 0, 0, 255]);
-  const air = makeImage(width, height, (x, y) => (x === 3 && y === 3 ? [255, 255, 255, 255] : [0, 0, 0, 255]));
-  const diff = computeVisualDiff(original, air, { tileSize: 16, topRegions: 8 });
-  assert.equal(diff.tiles.length, 1024);
-
-  const wide = { ...diff, tiles: [...diff.tiles, ...diff.tiles], topRegions: diff.topRegions };
-  const start = performance.now();
-  const report = evaluateSampleGate(makePassingInput({ visualDiff: wide, originalBytes: undefined, airBytes: undefined }), {
-    thresholds: { ...LOOSE, maxHotspotTiles: 100000 },
+  const air = makeImage(width, height, (x, y) => {
+    if ((x === 3 && y === 3) || (x === 300 && y === 700)) return [255, 255, 255, 255];
+    return [0, 0, 0, 255];
   });
+  const diff = computeVisualDiff(original, air, { tileSize: 16, topRegions: 8 });
+  assert.equal(diff.tiles.length, 2048);
+  assert.equal(diff.grid.columns * diff.grid.rows, 2048);
+  assert.equal(diff.diffPixels, 2);
+
+  const start = performance.now();
+  const report = evalVisualOnly(diff, { thresholds: { ...LOOSE, maxHotspotTiles: 100000 } });
   const elapsed = performance.now() - start;
+  assert.equal(report.checks.visual.pass, true, report.checks.visual.reasons.join('; '));
   assert.equal(report.checks.visual.hotspot.hotspotTiles, 2);
   assert.ok(elapsed < 250, `evaluation took ${elapsed.toFixed(1)}ms for 2048 tiles`);
 });
@@ -820,5 +849,573 @@ test('sample-gate cli: offline pass exits 0 and usage refusals exit 2 with nothi
       assert.equal(res.status, 2, `args ${JSON.stringify(c.args)} -> ${res.status}, stderr=${res.stderr}`);
       assert.match(res.stderr, c.stderr);
     }
+  });
+});
+
+// ---- review round 1 regressions (P1-1..P1-4, P2-1..P2-6) ----
+
+test('sample-gate: non-string or blank path options are exit-2 refusals and never bypass output guards', async () => {
+  await withTempDir('air-sample-gate-p11-', async (tmpDir) => {
+    const escaped = path.join(tmpDir, 'reports', 'escaped.png');
+    const outDir = path.join(tmpDir, 'out', 'gate');
+    const fakes = makeFakeCaptures();
+    let captureCalled = false;
+    const deps = {
+      captureOriginalFn: async (...args) => { captureCalled = true; return fakes.captureOriginalFn(...args); },
+      captureAirFn: async (...args) => { captureCalled = true; return fakes.captureAirFn(...args); },
+    };
+
+    // P1-1 repro: non-string offline flags with originalOutPath under reports/.
+    await assert.rejects(
+      () => runSampleGate({
+        gameId: 'brick-breaker',
+        originalPath: 123,
+        airPath: 456,
+        sampleReportPath: 789,
+        outDir,
+        originalOutPath: escaped,
+        thresholds: LOOSE,
+      }, deps),
+      (err) => err instanceof UsageConfigError && /non-blank string/.test(err.message),
+    );
+    assert.equal(captureCalled, false);
+    assert.equal(fs.existsSync(escaped), false);
+    assert.equal(fs.existsSync(path.join(outDir, 'report.json')), false);
+
+    for (const bad of [
+      { originalPath: 123 },
+      { airPath: {} },
+      { sampleReportPath: ['x'] },
+      { originalPath: '   ' },
+      { originalPath: true },
+      { originalPath: 'a.png', airPath: 456, sampleReportPath: 'r.json' },
+    ]) {
+      await assert.rejects(
+        () => runSampleGate({ gameId: 'brick-breaker', outDir, ...bad, thresholds: LOOSE }, deps),
+        (err) => err instanceof UsageConfigError,
+      );
+    }
+    assert.equal(captureCalled, false);
+
+    // airRunnerReportPath is validated and guarded consistently.
+    await assert.rejects(
+      () => runSampleGate({ gameId: 'brick-breaker', outDir, airRunnerReportPath: 42, thresholds: LOOSE }, deps),
+      (err) => err instanceof UsageConfigError && /airRunnerReportPath/.test(err.message),
+    );
+    await assert.rejects(
+      () => runSampleGate({ gameId: 'brick-breaker', outDir, airRunnerReportPath: path.join(tmpDir, 'reports', 'runner.json'), thresholds: LOOSE }, deps),
+      (err) => err instanceof UsageConfigError && /reports/.test(err.message),
+    );
+    assert.equal(captureCalled, false);
+
+    // Direct guard API rejects non-string offline options as UsageConfigError.
+    assert.throws(
+      () => assertSampleGatePathsAllowed({ gameId: 'brick-breaker', outDir, originalPath: 123 }),
+      (err) => err instanceof UsageConfigError && /non-blank string/.test(err.message),
+    );
+    // Explicit airRunnerReportPath is guarded even in offline mode.
+    assert.throws(
+      () => assertSampleGatePathsAllowed({
+        gameId: 'brick-breaker',
+        outDir,
+        originalPath: 'a.png',
+        airPath: 'b.png',
+        sampleReportPath: 'c.json',
+        airRunnerReportPath: path.join(tmpDir, 'reports', 'runner.json'),
+      }),
+      (err) => err instanceof UsageConfigError && /reports/.test(err.message),
+    );
+    // Malformed output path options are UsageConfigError too.
+    assert.throws(
+      () => resolveSampleGateOutputPaths({ gameId: 'brick-breaker', outDir: 123 }),
+      (err) => err instanceof UsageConfigError && /outDir/.test(err.message),
+    );
+  });
+});
+
+test('sample-gate: supplied bytes always drive the pixel diff and a conflicting provided visualDiff fails closed', () => {
+  const originalBytes = encodePng(makeImage(8, 8, () => [0, 0, 0, 255]));
+  const airBytes = encodePng(makeImage(8, 8, () => [255, 255, 255, 255]));
+  const zeroDiff = {
+    width: 8,
+    height: 8,
+    totalPixels: 64,
+    countedPixels: 64,
+    maskedPixels: 0,
+    diffPixels: 0,
+    diffRatio: 0,
+    maxChannelDiff: 0,
+    meanAbsDiff: 0,
+    inkMass: 0,
+    tolerance: 0,
+    tileSize: 128,
+    grid: { columns: 1, rows: 1, tileSize: 128 },
+    tiles: [{ index: 0, diffPixels: 0 }],
+    topRegions: [],
+  };
+  const report = evaluateSampleGate(makePassingInput({
+    originalBytes,
+    airBytes,
+    visualDiff: zeroDiff,
+    sampleReport: makePassingSampleReport({ screenshot: { present: true, byteLength: airBytes.byteLength } }),
+  }));
+  assert.equal(report.checks.visual.source, 'computed');
+  assert.equal(report.checks.visual.stats.diffPixels, 64);
+  assert.equal(report.checks.visual.pass, false);
+  assert.ok(report.checks.visual.reasons.some((r) => r.includes('disagrees with computed')));
+  assert.equal(report.failedChecks.includes('visual'), true);
+  assert.equal(exitCodeForSampleGateReport(report), 1);
+
+  // Without provided diff the same bytes fail closed from the computed diff.
+  const plain = evaluateSampleGate(makePassingInput({
+    originalBytes,
+    airBytes,
+    sampleReport: makePassingSampleReport({ screenshot: { present: true, byteLength: airBytes.byteLength } }),
+  }));
+  assert.equal(plain.checks.visual.source, 'computed');
+  assert.equal(plain.checks.visual.stats.diffPixels, 64);
+  assert.equal(plain.checks.visual.pass, false);
+
+  // Matching provided diff is cross-checked and the computed verdict still governs.
+  const { diff, originalBytes: originalFixture, airBytes: airFixture } = makeProvidedDiffFixture(5);
+  const matching = evaluateSampleGate(makePassingInput({
+    originalBytes: originalFixture,
+    airBytes: airFixture,
+    visualDiff: { ...diff },
+    sampleReport: makePassingSampleReport({ screenshot: { present: true, byteLength: airFixture.byteLength } }),
+  }), { thresholds: LOOSE, tileSize: 4 });
+  assert.equal(matching.checks.visual.source, 'computed');
+  assert.equal(matching.checks.visual.pass, true, matching.checks.visual.reasons.join('; '));
+  assert.equal(matching.pass, true, matching.reasons.join('; '));
+  assert.equal(matching.checks.visual.stats.tolerance, 0);
+  assert.equal(matching.checks.visual.hotspot.hotspotTiles, 2);
+
+  // Header-only 33-byte stubs: the computed diff cannot decode them, so a
+  // provided diff can no longer mask them into a pass.
+  const stubOriginal = originalBytes.slice(0, 33);
+  const stubAir = airBytes.slice(0, 33);
+  const stubReport = evaluateSampleGate(makePassingInput({
+    originalBytes: stubOriginal,
+    airBytes: stubAir,
+    visualDiff: zeroDiff,
+    sampleReport: makePassingSampleReport({ screenshot: { present: true, byteLength: stubAir.byteLength } }),
+  }), { thresholds: LOOSE });
+  assert.equal(stubReport.checks.screenshot.pass, true, stubReport.checks.screenshot.reasons.join('; '));
+  assert.equal(stubReport.checks.visual.pass, false);
+  assert.ok(stubReport.checks.visual.reasons.some((r) => r.includes('visual diff computation failed')));
+  assert.equal(exitCodeForSampleGateReport(stubReport), 1);
+});
+
+test('sample-gate: hotspot budget fails closed on missing, non-array or malformed provided tiles', () => {
+  const { diff } = makeProvidedDiffFixture(5);
+  assert.equal(diff.diffPixels, 5);
+  assert.equal(diff.tiles.length, 4);
+  const strictHotspot = { thresholds: { ...LOOSE, maxHotspotTiles: 0 } };
+
+  for (const badTiles of [undefined, 'not-array', []]) {
+    const provided = { ...diff };
+    if (badTiles === undefined) delete provided.tiles;
+    else provided.tiles = badTiles;
+    const report = evalVisualOnly(provided, strictHotspot);
+    assert.equal(report.checks.visual.pass, false, `tiles=${String(badTiles)}`);
+    assert.ok(report.checks.visual.reasons.some((r) => r.includes('tiles')));
+  }
+
+  for (const badValue of ['5', -3, null, Number.NaN, 1.5]) {
+    const tiles = diff.tiles.map((tile) => ({ ...tile }));
+    tiles[0].diffPixels = badValue;
+    const report = evalVisualOnly({ ...diff, tiles }, strictHotspot);
+    assert.equal(report.checks.visual.pass, false, `tile diffPixels=${String(badValue)}`);
+    assert.ok(report.checks.visual.reasons.some((r) => r.includes('tiles[0].diffPixels')));
+  }
+
+  // Tile hotspot count really feeds the budget: 2 hotspots in the fixture.
+  const overBudget = evalVisualOnly(diff, { thresholds: { ...LOOSE, maxHotspotTiles: 1 } });
+  assert.equal(overBudget.checks.visual.pass, false);
+  assert.equal(overBudget.checks.visual.hotspot.hotspotTiles, 2);
+  assert.ok(overBudget.checks.visual.reasons.some((r) => r.includes('hotspot tiles 2 exceeds maxHotspotTiles 1')));
+
+  const atBudget = evalVisualOnly(diff, { thresholds: { ...LOOSE, maxHotspotTiles: 2 } });
+  assert.equal(atBudget.checks.visual.pass, true, atBudget.checks.visual.reasons.join('; '));
+
+  // Tile diff sum must agree with diffPixels.
+  const sumMismatch = evalVisualOnly({
+    ...diff,
+    tiles: diff.tiles.map((tile) => ({ ...tile, diffPixels: 1 })),
+  });
+  assert.equal(sumMismatch.checks.visual.pass, false);
+  assert.ok(sumMismatch.checks.visual.reasons.some((r) => r.includes('disagrees with diffPixels')));
+});
+
+test('sample-gate: offline mode without gameId uses the sample report gameId (fruit-ninja API + CLI)', async () => {
+  await withTempDir('air-sample-gate-fn-', async (tmpDir) => {
+    const fixturesDir = path.join(tmpDir, 'fixtures');
+    fs.mkdirSync(fixturesDir, { recursive: true });
+    const originalPath = path.join(fixturesDir, 'original.png');
+    const airPath = path.join(fixturesDir, 'air.png');
+    const sampleReportPath = path.join(fixturesDir, 'sample.json');
+    const airBytes = encodePng(makeAirTiny());
+    fs.writeFileSync(originalPath, encodePng(makeOriginalTiny()));
+    fs.writeFileSync(airPath, airBytes);
+    fs.writeFileSync(sampleReportPath, JSON.stringify(makePassingSampleReport({
+      gameId: 'fruit-ninja',
+      screenshot: { present: true, byteLength: airBytes.byteLength },
+    }), null, 2));
+
+    const outDir = path.join(tmpDir, 'out', 'gate');
+    const result = await runSampleGate({ originalPath, airPath, sampleReportPath, outDir, thresholds: LOOSE });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.exitCode, exitCodeForSampleGateReport(result.report));
+    assert.equal(result.report.pass, true, result.report.reasons.join('; '));
+    assert.equal(result.report.gameId, 'fruit-ninja');
+    assert.equal(result.report.checks.sample.gameId, 'fruit-ninja');
+    const written = JSON.parse(fs.readFileSync(result.outPaths.reportPath, 'utf8'));
+    assert.equal(written.gameId, 'fruit-ninja');
+
+    // Explicit mismatching gameId still fails closed (exit 1, report written).
+    const mismatchOut = path.join(tmpDir, 'out', 'gate-mismatch');
+    const mismatch = await runSampleGate({
+      gameId: 'brick-breaker', originalPath, airPath, sampleReportPath, outDir: mismatchOut, thresholds: LOOSE,
+    });
+    assert.equal(mismatch.exitCode, 1);
+    assert.equal(mismatch.report.checks.sample.pass, false);
+    assert.ok(mismatch.report.checks.sample.reasons.some((r) => r.includes('gameId mismatch')));
+    assert.equal(fs.existsSync(mismatch.outPaths.reportPath), true);
+
+    // CLI without --game on a non-brick-breaker report exits 0.
+    const cliOut = path.join(tmpDir, 'out', 'gate-cli');
+    const cli = runSampleGateCli([
+      '--original', originalPath, '--air', airPath, '--sample-report', sampleReportPath,
+      '--out-dir', cliOut,
+      '--max-diff-pixels', '10', '--max-diff-ratio', '0.5', '--max-channel-diff', '255',
+      '--max-ink-mass', '1', '--max-hotspot-tiles', '99',
+    ]);
+    assert.equal(cli.status, 0, cli.stderr);
+    const summary = JSON.parse(cli.stdout);
+    assert.equal(summary.pass, true);
+    assert.equal(summary.gameId, 'fruit-ninja');
+    const cliWritten = JSON.parse(fs.readFileSync(path.join(cliOut, 'report.json'), 'utf8'));
+    assert.equal(cliWritten.gameId, 'fruit-ninja');
+    assert.equal(cliWritten.checks.sample.pass, true);
+  });
+});
+
+test('sample-gate: overrides cannot substitute for missing report evidence; report.ok/reasons enforced', () => {
+  const base = evaluateSampleGate(makePassingInput({ zeroDomPass: true }), { thresholds: LOOSE });
+  assert.equal(base.pass, true, base.reasons.join('; '));
+
+  const zeroDomReport = makePassingSampleReport();
+  delete zeroDomReport.zeroDom;
+  const noZeroDom = evaluateSampleGate(makePassingInput({ sampleReport: zeroDomReport, zeroDomPass: true }), { thresholds: LOOSE });
+  assert.equal(noZeroDom.checks['zero-dom'].pass, false);
+  assert.ok(noZeroDom.checks['zero-dom'].reasons.some((r) => r.includes('zeroDom')));
+  assert.equal(exitCodeForSampleGateReport(noZeroDom), 1);
+
+  const consoleReport = makePassingSampleReport();
+  delete consoleReport.console;
+  const noConsole = evaluateSampleGate(makePassingInput({
+    sampleReport: consoleReport, consoleErrorCount: 0, pageErrorCount: 0,
+  }), { thresholds: LOOSE });
+  assert.equal(noConsole.checks.console.pass, false);
+  assert.equal(exitCodeForSampleGateReport(noConsole), 1);
+
+  const runtimeReport = makePassingSampleReport();
+  delete runtimeReport.runtimeErrors;
+  const noRuntime = evaluateSampleGate(makePassingInput({
+    sampleReport: runtimeReport, runtimeErrorCount: 0, webhostErrorCount: 0,
+  }), { thresholds: LOOSE });
+  assert.equal(noRuntime.checks.runtime.pass, false);
+  assert.equal(exitCodeForSampleGateReport(noRuntime), 1);
+
+  const okFalse = evaluateSampleGate(makePassingInput({
+    sampleReport: makePassingSampleReport({ ok: false }),
+  }), { thresholds: LOOSE });
+  assert.equal(okFalse.checks.sample.pass, false);
+  assert.ok(okFalse.checks.sample.reasons.some((r) => r.includes('ok must be true')));
+  assert.equal(exitCodeForSampleGateReport(okFalse), 1);
+
+  const reasons = evaluateSampleGate(makePassingInput({
+    sampleReport: makePassingSampleReport({ reasons: ['something failed'] }),
+  }), { thresholds: LOOSE });
+  assert.equal(reasons.checks.sample.pass, false);
+  assert.ok(reasons.checks.sample.reasons.some((r) => r.includes('reasons non-empty')));
+  assert.equal(exitCodeForSampleGateReport(reasons), 1);
+
+  const missingOk = makePassingSampleReport();
+  delete missingOk.ok;
+  const noOk = evaluateSampleGate(makePassingInput({ sampleReport: missingOk }), { thresholds: LOOSE });
+  assert.equal(noOk.pass, true, noOk.reasons.join('; '));
+});
+
+test('sample-gate: screenshot summaries must agree with bytes and summary-only evidence needs sha256', () => {
+  const originalBytes = encodePng(makeOriginalTiny());
+  const airBytes = encodePng(makeAirTiny());
+  const airSha = sha256Hex(airBytes);
+  const origSha = sha256Hex(originalBytes);
+  const make = (over = {}) => makePassingInput({
+    originalBytes,
+    airBytes,
+    sampleReport: makePassingSampleReport({ screenshot: { present: true, byteLength: airBytes.byteLength } }),
+    ...over,
+  });
+
+  const ok = evaluateSampleGate(make({
+    originalScreenshot: { present: true, byteLength: originalBytes.byteLength, sha256: origSha },
+    airScreenshot: { present: true, byteLength: airBytes.byteLength, sha256: airSha },
+  }), { thresholds: LOOSE });
+  assert.equal(ok.checks.screenshot.pass, true, ok.checks.screenshot.reasons.join('; '));
+  assert.equal(ok.pass, true, ok.reasons.join('; '));
+  assert.equal(ok.checks.screenshot.air.source, 'bytes');
+
+  const absentConflict = evaluateSampleGate(make({
+    airScreenshot: { present: false, byteLength: 0 },
+  }), { thresholds: LOOSE });
+  assert.equal(absentConflict.checks.screenshot.pass, false);
+  assert.ok(absentConflict.checks.screenshot.reasons.some((r) => r.includes('present=false conflicts with supplied bytes')));
+  assert.equal(exitCodeForSampleGateReport(absentConflict), 1);
+
+  const airShaConflict = evaluateSampleGate(make({
+    airScreenshot: { present: true, byteLength: airBytes.byteLength, sha256: 'b'.repeat(64) },
+  }), { thresholds: LOOSE });
+  assert.equal(airShaConflict.checks.screenshot.pass, false);
+  assert.ok(airShaConflict.checks.screenshot.reasons.some((r) => r.includes('conflicts with supplied bytes')));
+
+  const origShaConflict = evaluateSampleGate(make({
+    originalScreenshot: { present: true, byteLength: originalBytes.byteLength, sha256: 'c'.repeat(64) },
+  }), { thresholds: LOOSE });
+  assert.equal(origShaConflict.checks.screenshot.pass, false);
+  assert.ok(origShaConflict.checks.screenshot.reasons.some((r) => r.includes('conflicts with supplied bytes')));
+
+  const origLen = evaluateSampleGate(make({
+    originalScreenshot: { present: true, byteLength: originalBytes.byteLength + 1, sha256: origSha },
+  }), { thresholds: LOOSE });
+  assert.equal(origLen.checks.screenshot.pass, false);
+  assert.ok(origLen.checks.screenshot.reasons.some((r) => r.includes('byteLength')));
+
+  // Summary-only evidence with present=true requires sha256.
+  const noSha = evaluateSampleGate(makePassingInput({
+    originalBytes: undefined,
+    airBytes: undefined,
+    originalScreenshot: { present: true, byteLength: 123 },
+    airScreenshot: { present: true, byteLength: 456 },
+  }), { thresholds: LOOSE });
+  assert.equal(noSha.checks.screenshot.pass, false);
+  assert.ok(noSha.checks.screenshot.reasons.some((r) => r.includes('requires sha256')));
+  assert.equal(exitCodeForSampleGateReport(noSha), 1);
+
+  // Summary-only present=false is never a passing screenshot evidence pair.
+  const absentOnly = evaluateSampleGate(makePassingInput({
+    originalBytes: undefined,
+    airBytes: undefined,
+    originalScreenshot: { present: false, byteLength: 0 },
+    airScreenshot: { present: false, byteLength: 0 },
+  }), { thresholds: LOOSE });
+  assert.equal(absentOnly.checks.screenshot.pass, false);
+  assert.ok(absentOnly.checks.screenshot.reasons.some((r) => r.includes('not present')));
+
+  // Supplied-but-empty bytes never fall through to a trusted standalone visualDiff.
+  const zeroBytes = evaluateSampleGate(makePassingInput({
+    originalBytes: new Uint8Array(0),
+    airBytes: new Uint8Array(0),
+    visualDiff: makeProvidedDiffFixture(5).diff,
+  }), { thresholds: LOOSE });
+  assert.equal(zeroBytes.checks.visual.source, null);
+  assert.equal(zeroBytes.checks.visual.pass, false);
+  assert.ok(zeroBytes.checks.visual.reasons.some((r) => r.includes('empty or invalid')));
+});
+
+test('sample-gate: invalid threshold/grid/boundingBox values stay JSON-serializable', () => {
+  const circular = { self: null };
+  circular.self = circular;
+
+  const bigReport = evaluateSampleGate(makePassingInput(), { thresholds: { maxDiffPixels: 1n } });
+  assert.equal(bigReport.pass, false);
+  assert.equal(bigReport.thresholds.maxDiffPixels, null);
+  assert.doesNotThrow(() => JSON.stringify(bigReport));
+  assert.doesNotThrow(() => stableStringify(bigReport));
+  assert.equal(stableStringify(bigReport), stableStringify(evaluateSampleGate(makePassingInput(), { thresholds: { maxDiffPixels: 1n } })));
+
+  const weird = evaluateSampleGate(makePassingInput(), {
+    thresholds: {
+      maxDiffPixels: Number.NaN,
+      maxDiffRatio: Number.POSITIVE_INFINITY,
+      maxInkMass: circular,
+    },
+    tolerance: Number.NaN,
+  });
+  assert.equal(weird.pass, false);
+  assert.equal(weird.thresholds.maxDiffPixels, null);
+  assert.equal(weird.thresholds.maxDiffRatio, null);
+  assert.equal(weird.thresholds.maxInkMass, null);
+  assert.equal(weird.thresholds.tolerance, null);
+  assert.doesNotThrow(() => JSON.stringify(weird));
+  assert.doesNotThrow(() => stableStringify(weird));
+
+  const { diff } = makeProvidedDiffFixture(5);
+  const weirdDiff = {
+    ...diff,
+    grid: { columns: 1n, rows: 2, tileSize: 4 },
+    diffBoundingBox: { x: 1n, y: Number.NaN, width: 2, height: 2, minX: 0, minY: 0, maxX: 1n, maxY: 1, extra: circular },
+  };
+  const diffReport = evalVisualOnly(weirdDiff);
+  assert.equal(diffReport.checks.visual.pass, false);
+  assert.doesNotThrow(() => JSON.stringify(diffReport));
+  assert.doesNotThrow(() => stableStringify(diffReport));
+  if (diffReport.checks.visual.hotspot && diffReport.checks.visual.hotspot.grid) {
+    assert.equal(diffReport.checks.visual.hotspot.grid.columns, null);
+  }
+});
+
+test('sample-gate: provided pixel accounting, grid/tile counts and topRegions consistency fail closed', () => {
+  const { diff } = makeProvidedDiffFixture(5);
+  const checkFail = (provided) => {
+    const report = evalVisualOnly(provided, { thresholds: { ...LOOSE, maxHotspotTiles: 99 } });
+    assert.equal(report.checks.visual.pass, false, JSON.stringify(report.checks.visual.reasons));
+    return report;
+  };
+
+  checkFail({ ...diff, maskedPixels: -10 });
+  checkFail({ ...diff, maskedPixels: 1, countedPixels: 63 });
+  checkFail({ ...diff, countedPixels: 65, maskedPixels: 0 });
+  checkFail({ ...diff, totalPixels: 63, countedPixels: 63 });
+  checkFail({ ...diff, grid: { columns: 2, rows: 2, tileSize: 4 }, tiles: diff.tiles.slice(0, 3) });
+  checkFail({ ...diff, grid: { columns: 1, rows: 1, tileSize: 4 } });
+  checkFail({ ...diff, tiles: diff.tiles.map((tile) => ({ ...tile, diffPixels: 1 })) });
+
+  const emptyTop = checkFail({ ...diff, topRegions: [] });
+  assert.ok(emptyTop.checks.visual.reasons.some((r) => r.includes('topRegions')));
+  const badTop = checkFail({ ...diff, topRegions: 'nope' });
+  assert.ok(badTop.checks.visual.reasons.some((r) => r.includes('topRegions')));
+  const badTolerance = checkFail({ ...diff, tolerance: 4 });
+  assert.ok(badTolerance.checks.visual.reasons.some((r) => r.includes('tolerance')));
+
+  // Valid masked accounting from computeVisualDiff passes unchanged.
+  const originalBytes = encodePng(makeOriginalTiny());
+  const airBytes = encodePng(makeAirTiny());
+  const masked = computeVisualDiff(originalBytes, airBytes, {
+    tileSize: 4,
+    topRegions: 8,
+    maskRegions: [{ x: 0, y: 0, width: 1, height: 1 }],
+  });
+  assert.equal(masked.maskedPixels, 1);
+  assert.equal(masked.countedPixels, 63);
+  assert.equal(masked.diffPixels, 1);
+  const maskedReport = evalVisualOnly(masked);
+  assert.equal(maskedReport.checks.visual.pass, true, maskedReport.checks.visual.reasons.join('; '));
+  assert.equal(maskedReport.checks.visual.stats.countedPixels, 63);
+});
+
+test('sample-gate: throwing capture drivers fail closed (exit 1, report written); guard errors are exit-2', async () => {
+  await withTempDir('air-sample-gate-throw-', async (tmpDir) => {
+    const fakes = makeFakeCaptures();
+
+    const outDir1 = path.join(tmpDir, 'out', 'gate1');
+    const airThrows = await runSampleGate(
+      { gameId: 'brick-breaker', outDir: outDir1, thresholds: LOOSE },
+      { captureOriginalFn: fakes.captureOriginalFn, captureAirFn: async () => { throw new Error('runner exploded'); } },
+    );
+    assert.equal(airThrows.exitCode, 1);
+    assert.equal(airThrows.exitCode, exitCodeForSampleGateReport(airThrows.report));
+    assert.equal(airThrows.report.pass, false);
+    assert.ok(airThrows.report.reasons.some((r) => r.includes('runner exploded')));
+    assert.equal(fs.existsSync(airThrows.outPaths.reportPath), true);
+    assert.equal(fs.existsSync(airThrows.outPaths.airOutPath), false);
+    const written = JSON.parse(fs.readFileSync(airThrows.outPaths.reportPath, 'utf8'));
+    assert.equal(written.pass, false);
+    assert.equal(exitCodeForSampleGateReport(written), 1);
+
+    const outDir2 = path.join(tmpDir, 'out', 'gate2');
+    const originalThrows = await runSampleGate(
+      { gameId: 'brick-breaker', outDir: outDir2, thresholds: LOOSE },
+      { captureOriginalFn: async () => { throw new Error('original driver died'); }, captureAirFn: fakes.captureAirFn },
+    );
+    assert.equal(originalThrows.exitCode, 1);
+    assert.equal(originalThrows.report.pass, false);
+    assert.ok(originalThrows.report.reasons.some((r) => r.includes('original driver died')));
+    assert.equal(fs.existsSync(originalThrows.outPaths.reportPath), true);
+
+    // Upstream path-guard error thrown from capture setup maps to exit-2 class.
+    const outDir3 = path.join(tmpDir, 'out', 'gate3');
+    await assert.rejects(
+      () => runSampleGate(
+        { gameId: 'brick-breaker', outDir: outDir3, thresholds: LOOSE },
+        {
+          captureOriginalFn: fakes.captureOriginalFn,
+          captureAirFn: async () => { throw new Error('refusing to write sample output outside an out/ directory: C:/x'); },
+        },
+      ),
+      (err) => err instanceof UsageConfigError && /refusing to write/.test(err.message),
+    );
+    assert.equal(fs.existsSync(outDir3), false);
+
+    // Non-object deps is normalized to {}.
+    const fixturesDir = path.join(tmpDir, 'fixtures');
+    fs.mkdirSync(fixturesDir, { recursive: true });
+    const originalPath = path.join(fixturesDir, 'original.png');
+    const airPath = path.join(fixturesDir, 'air.png');
+    const sampleReportPath = path.join(fixturesDir, 'sample.json');
+    const airBytes = encodePng(makeAirTiny());
+    fs.writeFileSync(originalPath, encodePng(makeOriginalTiny()));
+    fs.writeFileSync(airPath, airBytes);
+    fs.writeFileSync(sampleReportPath, JSON.stringify(makePassingSampleReport({
+      screenshot: { present: true, byteLength: airBytes.byteLength },
+    })));
+    const nullDeps = await runSampleGate({
+      gameId: 'brick-breaker',
+      originalPath,
+      airPath,
+      sampleReportPath,
+      outDir: path.join(tmpDir, 'out', 'gate-offline'),
+      thresholds: LOOSE,
+    }, null);
+    assert.equal(nullDeps.exitCode, 0);
+    assert.equal(nullDeps.report.pass, true, nullDeps.report.reasons.join('; '));
+  });
+});
+
+test('sample-gate: output-to-output hardlink collisions are refused before capture', async (t) => {
+  await withTempDir('air-sample-gate-link-', async (tmpDir) => {
+    const outDir = path.join(tmpDir, 'out', 'gate');
+    fs.mkdirSync(outDir, { recursive: true });
+    const reportPath = path.join(outDir, 'report.json');
+    const originalOut = path.join(outDir, 'original.png');
+    fs.writeFileSync(reportPath, 'existing');
+    try {
+      fs.linkSync(reportPath, originalOut);
+    } catch (err) {
+      t.skip(`hardlinks unavailable on this filesystem: ${err.message}`);
+      return;
+    }
+    const fakes = makeFakeCaptures();
+    let captureCalled = false;
+    await assert.rejects(
+      () => runSampleGate(
+        {
+          gameId: 'brick-breaker',
+          outDir,
+          airRunnerReportPath: path.join(tmpDir, 'out', 'runner', 'report.json'),
+          thresholds: LOOSE,
+        },
+        {
+          captureOriginalFn: async (...args) => { captureCalled = true; return fakes.captureOriginalFn(...args); },
+          captureAirFn: async (...args) => { captureCalled = true; return fakes.captureAirFn(...args); },
+        },
+      ),
+      (err) => err instanceof UsageConfigError && /refusing to write colliding output paths/.test(err.message),
+    );
+    assert.equal(captureCalled, false);
+    assert.equal(fs.readFileSync(reportPath, 'utf8'), 'existing');
+
+    // air.png hardlinked to original.png (output-to-output) is refused too.
+    const outDir2 = path.join(tmpDir, 'out', 'gate2');
+    fs.mkdirSync(outDir2, { recursive: true });
+    const origOut2 = path.join(outDir2, 'original.png');
+    const airOut2 = path.join(outDir2, 'air.png');
+    fs.writeFileSync(origOut2, 'png');
+    fs.linkSync(origOut2, airOut2);
+    assert.throws(
+      () => assertSampleGatePathsAllowed({ gameId: 'brick-breaker', outDir: outDir2 }),
+      (err) => err instanceof UsageConfigError && /refusing to write colliding output paths/.test(err.message),
+    );
   });
 });

@@ -23,38 +23,68 @@
  *
  * Gates (canonical order, `SAMPLE_GATE_CHECK_IDS`):
  *   - `sample`      runner report present, schema `air-sample-runner/1`,
- *                   `pass === true`, exit code 0, `failedChecks` empty, and
- *                   gameId consistent between input and report. When the
- *                   caller omits `sampleExitCode`, it is inferred from
- *                   `report.pass` exactly the way the runner derives its own
- *                   exit code (`pass ? 0 : 1`) and flagged via
- *                   `exitCodeInferred: true`; `runSampleGate` always passes
- *                   the real runner exit code.
+ *                   `pass === true`, `ok === true` when present,
+ *                   `failedChecks`/`reasons` empty, exit code 0, and gameId
+ *                   consistent between an explicit input gameId and the
+ *                   report (an omitted input gameId leaves `report.gameId`
+ *                   authoritative). When the caller omits `sampleExitCode`,
+ *                   it is inferred from `report.pass` exactly the way the
+ *                   runner derives its own exit code (`pass ? 0 : 1`) and
+ *                   flagged via `exitCodeInferred: true`; `runSampleGate`
+ *                   always passes the real runner exit code.
  *   - `zero-dom`    `zeroDom.pass === true` (report value, optionally
  *                   overridden by `input.zeroDomPass`; a conflicting override
- *                   fails closed, never masks the report).
+ *                   fails closed, never masks the report, and an override
+ *                   can never substitute for a missing report block/pass).
  *   - `console`     console-error and page-error counts are measured
- *                   integers equal to 0; conflicting scalar overrides fail.
- *   - `runtime`     post-boot runtime-error and webhost-error counts are 0,
- *                   the diagnostics mirror agrees with `runtimeErrors`, and
- *                   the listed error rows never exceed the reported count.
+ *                   integers equal to 0 from the report's `console` block;
+ *                   conflicting scalar overrides fail and overrides never
+ *                   substitute for missing report fields.
+ *   - `runtime`     post-boot runtime-error and webhost-error counts are 0
+ *                   from the report's `runtimeErrors` block, the diagnostics
+ *                   mirror agrees with `runtimeErrors`, and the listed error
+ *                   rows never exceed the reported count; missing blocks fail
+ *                   closed regardless of overrides.
  *   - `diagnostics` boot diagnostics present with `errorCount === 0` and
  *                   `scripts.failed === 0` (missing/`null` fails closed).
  *   - `screenshot`  original and AIR screenshots are present with matching
  *                   byte lengths and SHA-256 digests. Evidence resolves from
  *                   in-memory bytes first, then caller summaries
  *                   (`originalScreenshot` / `airScreenshot`), then the runner
- *                   report's `screenshot` block (AIR side). When AIR bytes
- *                   are supplied they must match the runner report's
- *                   `screenshot.byteLength` (stale/truncated fail-closed).
- *   - `visual`      optional pixel gate. When both screenshots (or a
- *                   precomputed `computeVisualDiff` result as `visualDiff`)
- *                   are available it evaluates `evaluatePixelGate` stats
- *                   from `tools/air-gate/png-diff.mjs` plus a tile-hotspot
- *                   budget; otherwise it is `skipped` (pass) unless
- *                   `requireVisual` is set. Dimensions of a provided
- *                   `visualDiff` are cross-checked against the PNG IHDRs of
- *                   any supplied bytes. Threshold Problems (unknown keys,
+ *                   report's `screenshot` block (AIR side). When bytes are
+ *                   supplied, any summary passed alongside them is verified
+ *                   against the bytes (`present !== false`, `byteLength`
+ *                   when given, `sha256` when given) and a conflict fails
+ *                   closed. Summary-only evidence with `present: true`
+ *                   requires a valid 64-hex `sha256`. When AIR bytes are
+ *                   supplied they must match the runner report's
+ *                   `screenshot.byteLength`/`sha256` (stale/truncated/conflict
+ *                   fail-closed) and `screenshot.present` must be `true`.
+ *   - `visual`      optional pixel gate. Trust boundary: when both
+ *                   `originalBytes` and `airBytes` are supplied the pixel diff
+ *                   is ALWAYS computed from those bytes with
+ *                   `computeVisualDiff` and drives the verdict; a
+ *                   `visualDiff` passed alongside bytes is only cross-checked
+ *                   (width/height/total/counted/masked pixels, diffPixels,
+ *                   diffRatio, maxChannelDiff, meanAbsDiff, inkMass,
+ *                   tolerance and hotspot-tile count) and any mismatch fails
+ *                   closed. Standalone `visualDiff` is trusted as the diff
+ *                   source only when no screenshot bytes were supplied at
+ *                   all (nothing to compare it against); supplied but
+ *                   empty/invalid bytes fail closed instead of falling back
+ *                   to it. Both paths run `evaluatePixelGate`
+ *                   stats plus a tile-hotspot budget; outside thresholds and
+ *                   `requireVisual` the check is `skipped` (pass) without
+ *                   evidence. `visualDiff.tiles` must be an array of plain
+ *                   objects with non-negative integer `diffPixels` whose sum
+ *                   equals `diffPixels`; `grid` (when present) must be
+ *                   positive integers with `tiles.length === columns*rows`;
+ *                   `maskedPixels` must be an integer >= 0 with
+ *                   `countedPixels + maskedPixels === totalPixels` and
+ *                   `width*height === totalPixels`; `diffPixels > 0` requires a
+ *                   non-empty `topRegions` array when `topRegions > 0`; and
+ *                   `tolerance` (when present) must equal the effective
+ *                   threshold tolerance. Threshold Problems (unknown keys,
  *                   negative/NaN values, bad tolerance/tile size) always fail
  *                   this check closed.
  *
@@ -64,7 +94,11 @@
  *   `input.pixelThresholds`, `input.thresholds`, top-level input keys,
  *   then the same slots on `options`, then scalar `tolerance`. `tileSize`
  *   (default 128) and `topRegions` (default 8) are separate options. The
- *   resolved thresholds are echoed in the report.
+ *   resolved thresholds are echoed in the report JSON-sanitized: any value
+ *   that is not a finite number (BigInt, NaN/Infinity, object/circular, ...)
+ *   is echoed as `null` while still failing the check closed, so the report
+ *   always serializes. `grid`, `diffBoundingBox` and `topRegions` copies are
+ *   likewise whitelisted to finite numbers/null.
  *
  * Fail-closed posture: missing, mistyped, conflicting or inconsistent
  * evidence fails the corresponding check; `evaluateSampleGate` never throws
@@ -73,20 +107,39 @@
  * re-sorted — only its first 8 top regions are sanitized into the report —
  * so evaluation stays linear in the evidence size.
  *
+ * Offline mode (`--original` + `--air` + `--sample-report`): when `--game` /
+ * `gameId` is omitted the sample report's own gameId governs evaluation (the
+ * `brick-breaker` default is only used for the default output directory
+ * name), so offline runs on any game work without a redundant `--game`.
+ * Path options (`originalPath`, `airPath`, `sampleReportPath`,
+ * `airRunnerReportPath`, `outDir`, `reportPath`, `originalOutPath`,
+ * `airOutPath`) must be undefined/null or non-blank strings; anything else
+ * is a `UsageConfigError` (exit 2). One validated offline predicate drives
+ * both `runSampleGate` and `assertSampleGatePathsAllowed`.
+ *
  * Outputs (always under an `out/` directory; `reports/`, non-`out/` paths
  * and protected inputs are refused via the visual-diff guard before any
- * capture starts; colliding targets and input aliasing are refused too):
+ * capture starts; colliding targets — canonical path, case variant, or
+ * two existing files sharing one inode via hardlink — and input aliasing are
+ * refused too):
  *   `<outDir>/report.json` (schema `air-sample-gate/1`), plus in capture
  *   mode `<outDir>/original.png` and `<outDir>/air.png`. The sample runner
  *   keeps writing its own report/screenshot under `out/air-sample-runner/`
  *   (or `--air-runner-report` / `--air-out`).
  *
- * Exit codes: 0 = gate passed, 1 = gate FAIL (report still written),
- * 2 = usage/config refusal (unknown args, invalid numerics, refused or
- * colliding output path, incomplete offline trio, unreadable offline
- * inputs; nothing written).
+ * Exit codes: 0 = gate passed, 1 = gate FAIL (report still written; thrown
+ * capture/evaluate errors become fail-closed reasons), 2 = usage/config
+ * refusal (unknown args, invalid numerics/path option types, refused or
+ * colliding/hardlinked output path, incomplete offline trio, unreadable
+ * offline inputs, upstream path-guard refusal during capture setup; nothing
+ * written).
  *
  * Pure Node 20 built-ins only; no third-party dependencies.
+ *
+ * Verification boundary: capture-mode orchestration is exercised here with
+ * injected capture drivers (no Chrome is launched by tests); a real-Chrome
+ * end-to-end capture run remains a separate integration step. Hardlink
+ * collision tests skip themselves on filesystems without hardlink support.
  */
 
 import fs from 'node:fs';
@@ -235,8 +288,12 @@ function pickTopLevelThresholds(obj) {
  * `input.pixelThresholds`, `input.thresholds`, top-level input keys,
  * `options.pixelThresholds`, `options.thresholds`, top-level option keys;
  * scalar `tolerance` on input/options is applied last. Returns the resolved
- * thresholds (echoed verbatim in the report, even when invalid) plus a
- * `problems` list that fails the visual check closed.
+ * thresholds plus a `problems` list that fails the visual check closed.
+ *
+ * The echoed `thresholds` are JSON-sanitized: any value that is not a finite
+ * number (BigInt, NaN/Infinity, object/circular, string, ...) is echoed as
+ * `null` so the report always serializes; invalid values still fail the
+ * visual check closed through `problems`.
  */
 export function resolveSampleGateThresholds(input = {}, options = {}) {
   const src = isPlainObjectLike(input) ? input : {};
@@ -281,32 +338,44 @@ export function resolveSampleGateThresholds(input = {}, options = {}) {
   if (typeof tolerance !== 'number' || !Number.isFinite(tolerance) || tolerance < 0 || tolerance > 255) {
     problems.push(`threshold tolerance must be a finite number in [0, 255], got ${describeValue(tolerance)}`);
   }
-  return { thresholds: merged, problems };
+  const thresholds = {};
+  for (const key of THRESHOLD_KEYS) {
+    const value = merged[key];
+    thresholds[key] = typeof value === 'number' && Number.isFinite(value) ? value : null;
+  }
+  return { thresholds, problems };
 }
 
 /**
- * Resolve a count that must be a measured integer >= 0. An explicit override
- * (not `undefined`) wins but must agree with the report value when both are
- * present — a conflict fails closed instead of masking the report.
+ * Resolve a count that must be a measured integer >= 0 from the sample
+ * report. The report value is required regardless of any caller override; an
+ * override (not `undefined`) must itself be an integer >= 0 and agree with the
+ * report value when present — a conflict fails closed instead of masking the
+ * report, and an override can never substitute for a missing report field.
  */
 function resolveCount(label, reportValue, overrideValue) {
   const problems = [];
-  let value;
-  if (overrideValue !== undefined) {
-    if (reportValue !== undefined && overrideValue !== reportValue) {
-      problems.push(`${label} override ${describeValue(overrideValue)} conflicts with sample report value ${describeValue(reportValue)} (fail-closed)`);
-    }
-    value = overrideValue;
+  let value = null;
+  let reportUsable = false;
+  if (reportValue === undefined || reportValue === null) {
+    problems.push(`${label} missing from sample report (fail-closed)`);
+  } else if (typeof reportValue !== 'number' || !Number.isInteger(reportValue) || reportValue < 0) {
+    problems.push(`${label} in sample report must be an integer >= 0, got ${describeValue(reportValue)}`);
   } else {
+    reportUsable = true;
     value = reportValue;
   }
-  if (value === undefined || value === null) {
-    problems.push(`${label} missing (fail-closed)`);
-    return { value: null, problems };
-  }
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-    problems.push(`${label} must be an integer >= 0, got ${describeValue(value)}`);
-    return { value: null, problems };
+  if (overrideValue !== undefined) {
+    if (typeof overrideValue !== 'number' || !Number.isInteger(overrideValue) || overrideValue < 0) {
+      problems.push(`${label} override must be an integer >= 0, got ${describeValue(overrideValue)}`);
+      value = null;
+    } else if (!reportUsable) {
+      problems.push(`${label} override cannot substitute for a missing sample report value (fail-closed)`);
+      value = null;
+    } else if (overrideValue !== reportValue) {
+      problems.push(`${label} override ${describeValue(overrideValue)} conflicts with sample report value ${describeValue(reportValue)} (fail-closed)`);
+      value = null;
+    }
   }
   return { value, problems };
 }
@@ -315,12 +384,33 @@ function emptyScreenshotEvidence(source) {
   return { present: false, byteLength: 0, sha256: null, source: source ?? null };
 }
 
+function parseSummarySha256(label, raw, problems) {
+  if (raw === undefined || raw === null) return { sha256: null, invalid: false };
+  if (typeof raw === 'string' && SHA256_HEX_RE.test(raw)) return { sha256: raw.toLowerCase(), invalid: false };
+  problems.push(`${label} screenshot sha256 must be 64 hex characters, got ${describeValue(raw)}`);
+  return { sha256: null, invalid: true };
+}
+
 /**
  * Resolve one screenshot's `{ present, byteLength, sha256, source }`
  * evidence from bytes, a caller summary, or a runner-report summary.
  * Appends fail-closed problems for malformed/inconsistent evidence.
+ *
+ * When bytes are supplied, a summary passed alongside them is verified
+ * against the bytes (`present !== false`, `byteLength`, `sha256` when present)
+ * and any conflict fails closed; bytes stay the evidence source. Summary-only
+ * evidence with `present: true` requires a valid 64-hex `sha256` per contract.
  */
 function resolveScreenshotEvidence({ label, bytesInput, summary, problems }) {
+  const summaryGiven = summary !== undefined && summary !== null;
+  let summaryObject = null;
+  if (summaryGiven) {
+    if (isPlainObjectLike(summary)) {
+      summaryObject = summary;
+    } else {
+      problems.push(`${label} screenshot summary must be a plain object, got ${describeValue(summary)}`);
+    }
+  }
   if (bytesInput !== undefined && bytesInput !== null) {
     const bytes = toByteArray(bytesInput);
     if (!bytes) {
@@ -331,32 +421,42 @@ function resolveScreenshotEvidence({ label, bytesInput, summary, problems }) {
       problems.push(`${label} screenshot bytes are empty (fail-closed)`);
       return emptyScreenshotEvidence('bytes');
     }
-    return {
-      present: true,
-      byteLength: bytes.byteLength,
-      sha256: sha256Hex(bytes),
-      source: 'bytes',
-    };
-  }
-  if (summary !== undefined && summary !== null) {
-    if (!isPlainObjectLike(summary)) {
-      problems.push(`${label} screenshot summary must be a plain object, got ${describeValue(summary)}`);
-      return emptyScreenshotEvidence('summary');
-    }
-    let sha256 = null;
-    if (summary.sha256 !== undefined && summary.sha256 !== null) {
-      if (typeof summary.sha256 === 'string' && SHA256_HEX_RE.test(summary.sha256)) {
-        sha256 = summary.sha256.toLowerCase();
-      } else {
-        problems.push(`${label} screenshot sha256 must be 64 hex characters, got ${describeValue(summary.sha256)}`);
+    const byteLength = bytes.byteLength;
+    const digest = sha256Hex(bytes);
+    if (summaryObject) {
+      if (summaryObject.present === false) {
+        problems.push(`${label} screenshot summary present=false conflicts with supplied bytes (fail-closed)`);
+      } else if (summaryObject.present !== undefined && summaryObject.present !== true) {
+        problems.push(`${label} screenshot summary present must be a boolean, got ${describeValue(summaryObject.present)}`);
+      }
+      if (summaryObject.byteLength !== undefined && summaryObject.byteLength !== null
+        && summaryObject.byteLength !== byteLength) {
+        problems.push(`${label} screenshot summary byteLength ${describeValue(summaryObject.byteLength)} conflicts with supplied bytes ${byteLength} (fail-closed)`);
+      }
+      if (summaryObject.sha256 !== undefined && summaryObject.sha256 !== null) {
+        if (typeof summaryObject.sha256 === 'string' && SHA256_HEX_RE.test(summaryObject.sha256)) {
+          if (summaryObject.sha256.toLowerCase() !== digest) {
+            problems.push(`${label} screenshot summary sha256 ${summaryObject.sha256} conflicts with supplied bytes ${digest} (fail-closed)`);
+          }
+        } else {
+          problems.push(`${label} screenshot sha256 must be 64 hex characters, got ${describeValue(summaryObject.sha256)}`);
+        }
       }
     }
-    const present = summary.present;
-    const byteLength = summary.byteLength;
+    return { present: true, byteLength, sha256: digest, source: 'bytes' };
+  }
+  if (summaryObject) {
+    const { sha256, invalid: shaInvalid } = parseSummarySha256(label, summaryObject.sha256, problems);
+    const present = summaryObject.present;
+    const byteLength = summaryObject.byteLength;
     if (present === true) {
       if (!Number.isInteger(byteLength) || byteLength <= 0) {
         problems.push(`${label} screenshot byteLength must be a positive integer when present, got ${describeValue(byteLength)}`);
         return { present: false, byteLength: 0, sha256, source: 'summary' };
+      }
+      if (sha256 === null) {
+        if (!shaInvalid) problems.push(`${label} screenshot summary-only evidence requires sha256 (fail-closed)`);
+        return { present: false, byteLength: 0, sha256: null, source: 'summary' };
       }
       return { present: true, byteLength, sha256, source: 'summary' };
     }
@@ -369,8 +469,8 @@ function resolveScreenshotEvidence({ label, bytesInput, summary, problems }) {
     problems.push(`${label} screenshot summary present must be a boolean, got ${describeValue(present)}`);
     return emptyScreenshotEvidence('summary');
   }
-  problems.push(`${label} screenshot evidence missing (fail-closed)`);
-  return emptyScreenshotEvidence(null);
+  if (!summaryGiven) problems.push(`${label} screenshot evidence missing (fail-closed)`);
+  return emptyScreenshotEvidence(summaryGiven ? 'summary' : null);
 }
 
 function sanitizeTopRegion(tile) {
@@ -389,6 +489,219 @@ function sanitizeTopRegion(tile) {
     maxChannelDiff: num('maxChannelDiff'),
     inkMass: num('inkMass'),
   };
+}
+
+function sanitizeBoundingBox(value) {
+  if (!isPlainObjectLike(value)) return null;
+  return {
+    x: numOrNull(value.x),
+    y: numOrNull(value.y),
+    width: numOrNull(value.width),
+    height: numOrNull(value.height),
+    minX: numOrNull(value.minX),
+    minY: numOrNull(value.minY),
+    maxX: numOrNull(value.maxX),
+    maxY: numOrNull(value.maxY),
+  };
+}
+
+function sanitizeGrid(value) {
+  if (!isPlainObjectLike(value)) return null;
+  return {
+    columns: numOrNull(value.columns),
+    rows: numOrNull(value.rows),
+    tileSize: numOrNull(value.tileSize),
+  };
+}
+
+/**
+ * Validate one visual diff object (computed or standalone provided) and
+ * derive its lens stats, pixel-gate verdict and tile-hotspot summary.
+ * Single linear pass over tiles; never throws.
+ */
+function evaluateVisualDiffObject(diff, ctx) {
+  const { thresholds, tileSizeRaw, topRegionsRaw, configOk, includePixelGate } = ctx;
+  const reasons = [];
+  const width = numOrNull(diff.width);
+  const height = numOrNull(diff.height);
+  const totalPixelsRaw = numOrNull(diff.totalPixels);
+  const maskedPixels = diff.maskedPixels === undefined || diff.maskedPixels === null
+    ? 0
+    : numOrNull(diff.maskedPixels);
+  const countedPixels = numOrNull(diff.countedPixels);
+  const diffPixels = numOrNull(diff.diffPixels);
+  const diffRatio = numOrNull(diff.diffRatio);
+  const maxChannelDiff = numOrNull(diff.maxChannelDiff);
+  const meanAbsDiff = numOrNull(diff.meanAbsDiff);
+  const inkMass = numOrNull(diff.inkMass);
+  const numericFields = [
+    ['width', width], ['height', height], ['totalPixels', totalPixelsRaw],
+    ['maskedPixels', maskedPixels], ['countedPixels', countedPixels],
+    ['diffPixels', diffPixels], ['diffRatio', diffRatio],
+    ['maxChannelDiff', maxChannelDiff], ['meanAbsDiff', meanAbsDiff], ['inkMass', inkMass],
+  ];
+  let statsUsable = true;
+  for (const [key, value] of numericFields) {
+    if (value === null || value < 0) {
+      reasons.push(`visualDiff.${key} must be a finite number >= 0, got ${describeValue(diff[key])}`);
+      statsUsable = false;
+    }
+  }
+  if (statsUsable && (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0
+    || !Number.isInteger(totalPixelsRaw) || totalPixelsRaw <= 0
+    || !Number.isInteger(maskedPixels) || maskedPixels < 0
+    || !Number.isInteger(countedPixels) || countedPixels < 0
+    || !Number.isInteger(diffPixels) || diffPixels < 0)) {
+    reasons.push('visualDiff width/height/totalPixels/counting fields must be integers (fail-closed)');
+    statsUsable = false;
+  }
+  if (statsUsable) {
+    if (width * height !== totalPixelsRaw) {
+      reasons.push(`visualDiff totalPixels ${totalPixelsRaw} does not match width*height ${width * height} (fail-closed)`);
+      statsUsable = false;
+    } else if (countedPixels + maskedPixels !== totalPixelsRaw) {
+      reasons.push(`visualDiff countedPixels ${countedPixels} + maskedPixels ${maskedPixels} does not equal totalPixels ${totalPixelsRaw} (fail-closed)`);
+      statsUsable = false;
+    }
+  }
+  if (diff.tolerance !== undefined && diff.tolerance !== null) {
+    const diffTolerance = numOrNull(diff.tolerance);
+    if (diffTolerance === null) {
+      reasons.push(`visualDiff.tolerance must be a finite number, got ${describeValue(diff.tolerance)}`);
+    } else if (typeof thresholds.tolerance === 'number' && Number.isFinite(thresholds.tolerance)
+      && diffTolerance !== thresholds.tolerance) {
+      reasons.push(`visualDiff.tolerance ${diffTolerance} disagrees with effective threshold tolerance ${thresholds.tolerance} (fail-closed)`);
+    }
+  }
+  const tilesArray = Array.isArray(diff.tiles) ? diff.tiles : null;
+  if (diff.tiles !== undefined && diff.tiles !== null && !tilesArray) {
+    reasons.push(`visualDiff.tiles must be an array, got ${describeValue(diff.tiles)}`);
+  }
+  if (!tilesArray) {
+    reasons.push('visualDiff.tiles missing or not an array (fail-closed)');
+  }
+  const gridInput = diff.grid;
+  if (gridInput !== undefined && gridInput !== null) {
+    if (!isPlainObjectLike(gridInput)) {
+      reasons.push(`visualDiff.grid must be a plain object, got ${describeValue(gridInput)}`);
+    } else {
+      const gCols = numOrNull(gridInput.columns);
+      const gRows = numOrNull(gridInput.rows);
+      const gTile = numOrNull(gridInput.tileSize);
+      if (!Number.isInteger(gCols) || gCols <= 0 || !Number.isInteger(gRows) || gRows <= 0
+        || !Number.isInteger(gTile) || gTile <= 0) {
+        reasons.push('visualDiff.grid columns/rows/tileSize must be positive integers (fail-closed)');
+      } else if (tilesArray && tilesArray.length !== gCols * gRows) {
+        reasons.push(`visualDiff.tiles length ${tilesArray.length} does not match grid ${gCols}x${gRows} (fail-closed)`);
+      }
+    }
+  }
+  let hotspotTiles = 0;
+  let tileDiffSum = 0;
+  let tilesUsable = Boolean(tilesArray);
+  if (tilesArray) {
+    for (let i = 0; i < tilesArray.length; i++) {
+      const tile = tilesArray[i];
+      if (!isPlainObjectLike(tile)) {
+        reasons.push(`visualDiff.tiles[${i}] must be a plain object (fail-closed)`);
+        tilesUsable = false;
+        continue;
+      }
+      const td = tile.diffPixels;
+      if (typeof td !== 'number' || !Number.isInteger(td) || td < 0) {
+        reasons.push(`visualDiff.tiles[${i}].diffPixels must be a non-negative integer, got ${describeValue(td)}`);
+        tilesUsable = false;
+        continue;
+      }
+      tileDiffSum += td;
+      if (td > 0) hotspotTiles += 1;
+    }
+  }
+  if (tilesUsable && statsUsable && tileDiffSum !== diffPixels) {
+    reasons.push(`visualDiff.tiles diffPixels sum ${tileDiffSum} disagrees with diffPixels ${diffPixels} (fail-closed)`);
+  }
+  const topRegionsArray = Array.isArray(diff.topRegions) ? diff.topRegions : null;
+  if (diff.topRegions !== undefined && diff.topRegions !== null && !topRegionsArray) {
+    reasons.push(`visualDiff.topRegions must be an array, got ${describeValue(diff.topRegions)}`);
+  }
+  if (statsUsable && diffPixels > 0 && Number.isInteger(topRegionsRaw) && topRegionsRaw > 0
+    && (!topRegionsArray || topRegionsArray.length === 0)) {
+    reasons.push('visualDiff.topRegions empty or missing while diffPixels > 0 (fail-closed)');
+  }
+  if (!statsUsable) return { reasons, stats: null, hotspot: null, hotspotTiles };
+  if (includePixelGate && configOk) {
+    const gateStats = {
+      width,
+      height,
+      totalPixels: countedPixels,
+      diffPixels,
+      diffRatio,
+      maxChannelDiff,
+      inkMass,
+      meanAbsDiff,
+    };
+    const pixelThresholds = {};
+    for (const key of PIXEL_THRESHOLD_KEYS) pixelThresholds[key] = thresholds[key];
+    let verdict;
+    try {
+      verdict = evaluatePixelGate(gateStats, pixelThresholds);
+    } catch (err) {
+      verdict = { pass: false, reasons: [`pixel gate evaluation failed: ${errorMessage(err)}`] };
+    }
+    for (const reason of verdict.reasons) reasons.push(`pixel gate: ${reason}`);
+  }
+  if (hotspotTiles > thresholds.maxHotspotTiles && Number.isInteger(thresholds.maxHotspotTiles)) {
+    reasons.push(`hotspot tiles ${hotspotTiles} exceeds maxHotspotTiles ${thresholds.maxHotspotTiles}`);
+  }
+  const stats = {
+    width,
+    height,
+    totalPixels: totalPixelsRaw,
+    countedPixels,
+    diffPixels,
+    diffRatio,
+    maxChannelDiff,
+    meanAbsDiff,
+    inkMass,
+    tolerance: typeof thresholds.tolerance === 'number' && Number.isFinite(thresholds.tolerance)
+      ? thresholds.tolerance
+      : null,
+    tileSize: numOrNull(diff.tileSize) ?? (Number.isInteger(tileSizeRaw) && tileSizeRaw > 0 ? tileSizeRaw : DEFAULT_SAMPLE_GATE_TILE_SIZE),
+    boundingBox: sanitizeBoundingBox(diff.diffBoundingBox),
+  };
+  const hotspotObj = {
+    tileSize: stats.tileSize,
+    grid: sanitizeGrid(diff.grid),
+    hotspotTiles,
+    maxHotspotTiles: typeof thresholds.maxHotspotTiles === 'number' && Number.isFinite(thresholds.maxHotspotTiles)
+      ? thresholds.maxHotspotTiles
+      : null,
+    topRegions: topRegionsArray ? topRegionsArray.slice(0, MAX_SANITIZED_TOP_REGIONS).map(sanitizeTopRegion) : [],
+  };
+  return { reasons, stats, hotspot: hotspotObj, hotspotTiles };
+}
+
+/**
+ * Cross-check a caller-provided visualDiff against the diff computed from the
+ * supplied screenshots. Missing or mismatched stats fail closed.
+ */
+function crossCheckProvidedDiff(provided, computed, reasons) {
+  const fields = [
+    'width', 'height', 'totalPixels', 'maskedPixels', 'countedPixels',
+    'diffPixels', 'diffRatio', 'maxChannelDiff', 'meanAbsDiff', 'inkMass', 'tolerance',
+  ];
+  for (const key of fields) {
+    const computedValue = numOrNull(computed[key]);
+    if (computedValue === null) continue;
+    const providedValue = key === 'maskedPixels' && (provided.maskedPixels === undefined || provided.maskedPixels === null)
+      ? 0
+      : numOrNull(provided[key]);
+    if (providedValue === null) {
+      reasons.push(`provided visualDiff.${key} is missing or non-numeric (fail-closed)`);
+    } else if (providedValue !== computedValue) {
+      reasons.push(`provided visualDiff.${key} ${providedValue} disagrees with computed diff ${computedValue} (fail-closed)`);
+    }
+  }
 }
 
 function validateViewportLabel(value) {
@@ -452,7 +765,11 @@ function failClosedSampleGateReport(message) {
  * maxDiffPixels/maxDiffRatio/maxChannelDiff/maxInkMass/maxHotspotTiles,
  * tolerance, tileSize, topRegions, requireVisual }`; `options` accepts the
  * same threshold/tolerance/tileSize/topRegions/requireVisual slots and wins
- * on conflict. Never throws; identical inputs produce identical reports.
+ * on conflict. When `originalBytes` and `airBytes` are both supplied the
+ * visual diff is computed from them and a supplied `visualDiff` is only
+ * cross-checked (mismatch fails closed); a standalone `visualDiff` is used
+ * only when screenshot bytes are absent. Never throws; identical inputs
+ * produce identical reports and every returned report is JSON-serializable.
  */
 export function evaluateSampleGate(input = {}, options = {}) {
   try {
@@ -522,6 +839,16 @@ function evaluateSampleGateInner(input = {}, options = {}) {
         sampleReasons.push(`sample report failedChecks non-empty: ${report.failedChecks.map((f) => String(f)).join(', ')}`);
       }
     }
+    if (own(report, 'ok') && report.ok !== true) {
+      sampleReasons.push(`sample report ok must be true, got ${describeValue(report.ok)}`);
+    }
+    if (own(report, 'reasons')) {
+      if (!Array.isArray(report.reasons)) {
+        sampleReasons.push(`sample report reasons must be an array, got ${describeValue(report.reasons)}`);
+      } else if (report.reasons.length > 0) {
+        sampleReasons.push(`sample report reasons non-empty: ${report.reasons.slice(0, 3).map((r) => String(r)).join('; ')}`);
+      }
+    }
   }
   const reportGameId = report && typeof report.gameId === 'string' && report.gameId ? report.gameId : null;
   if (report && !reportGameId) sampleReasons.push('sample report gameId missing (fail-closed)');
@@ -549,33 +876,37 @@ function evaluateSampleGateInner(input = {}, options = {}) {
   // ---- zero-dom check ----
   const zeroDomReasons = [];
   const reportZeroDom = report && isPlainObjectLike(report.zeroDom) ? report.zeroDom : null;
-  const reportZeroDomPass = reportZeroDom && own(reportZeroDom, 'pass') ? reportZeroDom.pass : undefined;
+  let reportZeroDomPass = null;
+  if (report && !reportZeroDom) {
+    zeroDomReasons.push('sample report zeroDom block missing or malformed (fail-closed)');
+  } else if (reportZeroDom) {
+    if (!own(reportZeroDom, 'pass')) {
+      zeroDomReasons.push('sample report zeroDom.pass missing (fail-closed)');
+    } else if (typeof reportZeroDom.pass !== 'boolean') {
+      zeroDomReasons.push(`zeroDom.pass must be a boolean, got ${describeValue(reportZeroDom.pass)}`);
+    } else {
+      reportZeroDomPass = reportZeroDom.pass;
+    }
+  }
   const zeroDomOverride = src.zeroDomPass !== undefined ? src.zeroDomPass : opts.zeroDomPass;
-  let effectiveZeroDomPass = null;
+  let effectiveZeroDomPass = reportZeroDomPass;
   if (zeroDomOverride !== undefined) {
     if (typeof zeroDomOverride !== 'boolean') {
       zeroDomReasons.push(`zeroDomPass override must be a boolean, got ${describeValue(zeroDomOverride)}`);
-    } else {
-      effectiveZeroDomPass = zeroDomOverride;
-      if (reportZeroDomPass !== undefined && zeroDomOverride !== reportZeroDomPass) {
-        zeroDomReasons.push(`zeroDomPass override ${zeroDomOverride} conflicts with sample report value ${describeValue(reportZeroDomPass)} (fail-closed)`);
-      }
-    }
-  } else if (reportZeroDomPass !== undefined) {
-    effectiveZeroDomPass = reportZeroDomPass === true ? true : (reportZeroDomPass === false ? false : null);
-    if (effectiveZeroDomPass === null) {
-      zeroDomReasons.push(`zeroDom.pass must be a boolean, got ${describeValue(reportZeroDomPass)}`);
+    } else if (reportZeroDomPass === null) {
+      zeroDomReasons.push('zeroDomPass override cannot substitute for a missing sample report zeroDom.pass (fail-closed)');
+    } else if (zeroDomOverride !== reportZeroDomPass) {
+      zeroDomReasons.push(`zeroDomPass override ${zeroDomOverride} conflicts with sample report value ${describeValue(reportZeroDomPass)} (fail-closed)`);
     }
   }
   if (!report) {
     zeroDomReasons.push('sample runner report missing (fail-closed)');
-  } else if (effectiveZeroDomPass === null && zeroDomReasons.length === 0) {
-    zeroDomReasons.push('zeroDom.pass missing (fail-closed)');
-  }
-  if (effectiveZeroDomPass !== true && zeroDomReasons.length === 0) {
+  } else if (reportZeroDomPass !== null && effectiveZeroDomPass !== true) {
     zeroDomReasons.push(`zeroDom.pass must be true, got ${describeValue(effectiveZeroDomPass)}`);
   }
-  if (reportZeroDom && Array.isArray(reportZeroDom.reasons) && reportZeroDom.reasons.length > 0 && reportZeroDomPass === true) {
+  if (reportZeroDom && own(reportZeroDom, 'reasons') && !Array.isArray(reportZeroDom.reasons)) {
+    zeroDomReasons.push(`sample report zeroDom.reasons must be an array, got ${describeValue(reportZeroDom.reasons)}`);
+  } else if (reportZeroDom && Array.isArray(reportZeroDom.reasons) && reportZeroDom.reasons.length > 0 && reportZeroDomPass === true) {
     zeroDomReasons.push(`sample report zeroDom.reasons non-empty despite pass=true: ${reportZeroDom.reasons.map((r) => String(r)).slice(0, 3).join('; ')}`);
   }
   const zeroDomCheck = makeCheck('zero-dom', zeroDomReasons.length === 0, zeroDomReasons, {
@@ -585,6 +916,9 @@ function evaluateSampleGateInner(input = {}, options = {}) {
   // ---- console check ----
   const consoleReasons = [];
   const reportConsole = report && isPlainObjectLike(report.console) ? report.console : null;
+  if (report && !reportConsole) {
+    consoleReasons.push('sample report console block missing or malformed (fail-closed)');
+  }
   const consoleCount = resolveCount(
     'consoleErrorCount',
     reportConsole && own(reportConsole, 'consoleErrorCount') ? reportConsole.consoleErrorCount : undefined,
@@ -613,6 +947,9 @@ function evaluateSampleGateInner(input = {}, options = {}) {
   // ---- runtime check ----
   const runtimeReasons = [];
   const reportRuntime = report && isPlainObjectLike(report.runtimeErrors) ? report.runtimeErrors : null;
+  if (report && !reportRuntime) {
+    runtimeReasons.push('sample report runtimeErrors block missing or malformed (fail-closed)');
+  }
   const runtimeOverrideObj = isPlainObjectLike(src.runtimeErrors) ? src.runtimeErrors
     : (isPlainObjectLike(opts.runtimeErrors) ? opts.runtimeErrors : null);
   const runtimeCount = resolveCount(
@@ -716,8 +1053,24 @@ function evaluateSampleGateInner(input = {}, options = {}) {
     && reportScreenshot.byteLength !== airBytesArr.byteLength) {
     screenshotProblems.push(`air screenshot byteLength ${airBytesArr.byteLength} does not match sample report ${reportScreenshot.byteLength} (stale or truncated, fail-closed)`);
   }
-  if (reportScreenshot && reportScreenshot.present === false) {
-    screenshotProblems.push('sample report screenshot.present === false (fail-closed)');
+  if (reportScreenshot && airBytesArr && airBytesArr.byteLength > 0
+    && reportScreenshot.sha256 !== undefined && reportScreenshot.sha256 !== null) {
+    if (typeof reportScreenshot.sha256 === 'string' && SHA256_HEX_RE.test(reportScreenshot.sha256)) {
+      if (reportScreenshot.sha256.toLowerCase() !== sha256Hex(airBytesArr)) {
+        screenshotProblems.push(`air screenshot sha256 ${reportScreenshot.sha256} conflicts with supplied bytes ${sha256Hex(airBytesArr)} (fail-closed)`);
+      }
+    } else {
+      screenshotProblems.push(`sample report screenshot.sha256 must be 64 hex characters, got ${describeValue(reportScreenshot.sha256)}`);
+    }
+  }
+  if (reportScreenshot && reportScreenshot.present !== true) {
+    screenshotProblems.push('sample report screenshot.present !== true (fail-closed)');
+  }
+  if (originalEvidence.present !== true) {
+    screenshotProblems.push('original screenshot evidence is not present (fail-closed)');
+  }
+  if (airEvidence.present !== true) {
+    screenshotProblems.push('air screenshot evidence is not present (fail-closed)');
   }
   const screenshotCheck = makeCheck('screenshot', screenshotProblems.length === 0, screenshotProblems, {
     original: originalEvidence,
@@ -725,12 +1078,17 @@ function evaluateSampleGateInner(input = {}, options = {}) {
   });
 
   // ---- visual check ----
+  // Trust boundary: when both original and AIR bytes are supplied the pixel
+  // diff is ALWAYS computed from those bytes and drives the verdict. A
+  // caller-provided `visualDiff` alongside bytes is only cross-checked (any
+  // mismatch/conflict fails closed) and never replaces the computed diff;
+  // standalone `visualDiff` (no screenshot bytes) is trusted as the diff
+  // source because there is nothing to compare it against.
   const visualReasons = [...visualConfigProblems];
   let visualStatus = 'skipped';
   let visualSource = null;
   let visualStats = null;
   let hotspot = null;
-  let diff = null;
   const providedDiffInput = src.visualDiff !== undefined ? src.visualDiff : opts.visualDiff;
   const providedDiff = isPlainObjectLike(providedDiffInput) ? providedDiffInput : null;
   if (providedDiffInput !== undefined && providedDiffInput !== null && !providedDiff) {
@@ -740,16 +1098,18 @@ function evaluateSampleGateInner(input = {}, options = {}) {
   const originalBytesArr = toByteArray(src.originalBytes);
   const hasOriginalBytes = Boolean(originalBytesArr && originalBytesArr.byteLength > 0);
   const hasAirBytes = Boolean(airBytesArr && airBytesArr.byteLength > 0);
+  const screenshotBytesSupplied = (src.originalBytes !== undefined && src.originalBytes !== null)
+    || (src.airBytes !== undefined && src.airBytes !== null);
+  const configOk = visualConfigProblems.length === 0;
+  const visualCtx = { thresholds, tileSizeRaw, topRegionsRaw, configOk, includePixelGate: true };
+  let evaluatedVisual = null;
 
-  if (providedDiff) {
-    diff = providedDiff;
-    visualSource = 'provided';
+  if (hasOriginalBytes && hasAirBytes) {
     visualStatus = 'evaluated';
-  } else if (hasOriginalBytes && hasAirBytes) {
-    visualStatus = 'evaluated';
-    if (visualConfigProblems.length === 0) {
+    let computedDiff = null;
+    if (configOk) {
       try {
-        diff = computeVisualDiff(originalBytesArr, airBytesArr, {
+        computedDiff = computeVisualDiff(originalBytesArr, airBytesArr, {
           tolerance: thresholds.tolerance,
           tileSize: tileSizeRaw,
           topRegions: topRegionsRaw,
@@ -759,122 +1119,46 @@ function evaluateSampleGateInner(input = {}, options = {}) {
         visualReasons.push(`visual diff computation failed: ${errorMessage(err)}`);
       }
     }
+    if (computedDiff) {
+      evaluatedVisual = evaluateVisualDiffObject(computedDiff, visualCtx);
+      visualReasons.push(...evaluatedVisual.reasons);
+    }
+    if (providedDiff) {
+      const providedEvaluation = evaluateVisualDiffObject(providedDiff, {
+        thresholds,
+        tileSizeRaw,
+        topRegionsRaw,
+        configOk,
+        includePixelGate: false,
+      });
+      for (const reason of providedEvaluation.reasons) {
+        visualReasons.push(`provided visualDiff: ${reason}`);
+      }
+      if (computedDiff) {
+        crossCheckProvidedDiff(providedDiff, computedDiff, visualReasons);
+        if (providedEvaluation.hotspot && evaluatedVisual && evaluatedVisual.hotspot
+          && providedEvaluation.hotspot.hotspotTiles !== evaluatedVisual.hotspot.hotspotTiles) {
+          visualReasons.push(`provided visualDiff hotspot tiles ${providedEvaluation.hotspot.hotspotTiles} disagree with computed diff ${evaluatedVisual.hotspot.hotspotTiles} (fail-closed)`);
+        }
+      }
+    }
   } else if (hasOriginalBytes !== hasAirBytes) {
     visualReasons.push('partial screenshot bytes: visual diff requires both original and air bytes (fail-closed)');
     visualStatus = 'evaluated';
-  }
-
-  if (diff) {
+  } else if (screenshotBytesSupplied) {
+    // Byte inputs were supplied but neither side is valid non-empty PNG data:
+    // fail closed instead of falling back to a trusted standalone visualDiff.
+    visualReasons.push('supplied screenshot bytes are empty or invalid: visual diff requires both original and air bytes (fail-closed)');
     visualStatus = 'evaluated';
-    const width = numOrNull(diff.width);
-    const height = numOrNull(diff.height);
-    const totalPixelsRaw = numOrNull(diff.totalPixels);
-    const maskedPixels = numOrNull(diff.maskedPixels) ?? 0;
-    const countedPixels = numOrNull(diff.countedPixels) ?? (totalPixelsRaw !== null ? totalPixelsRaw - maskedPixels : null);
-    const diffPixels = numOrNull(diff.diffPixels);
-    const diffRatio = numOrNull(diff.diffRatio);
-    const maxChannelDiff = numOrNull(diff.maxChannelDiff);
-    const meanAbsDiff = numOrNull(diff.meanAbsDiff);
-    const inkMass = numOrNull(diff.inkMass);
-    const numericFields = [
-      ['width', width], ['height', height], ['totalPixels', totalPixelsRaw],
-      ['countedPixels', countedPixels], ['diffPixels', diffPixels], ['diffRatio', diffRatio],
-      ['maxChannelDiff', maxChannelDiff], ['meanAbsDiff', meanAbsDiff], ['inkMass', inkMass],
-    ];
-    let statsUsable = true;
-    for (const [key, value] of numericFields) {
-      if (value === null || value < 0) {
-        visualReasons.push(`visualDiff.${key} must be a finite number >= 0, got ${describeValue(diff[key])}`);
-        statsUsable = false;
-      }
-    }
-    if (statsUsable && (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0
-      || !Number.isInteger(totalPixelsRaw) || totalPixelsRaw <= 0
-      || !Number.isInteger(countedPixels) || countedPixels < 0
-      || !Number.isInteger(diffPixels))) {
-      visualReasons.push('visualDiff width/height/totalPixels/counting fields must be positive/count integers (fail-closed)');
-      statsUsable = false;
-    }
-    // Cross-check provided-diff dimensions against any supplied PNG bytes.
-    if (visualSource === 'provided' && statsUsable) {
-      const bytePairs = [
-        ['original', originalBytesArr, hasOriginalBytes],
-        ['air', airBytesArr, hasAirBytes],
-      ];
-      for (const [label, bytes, present] of bytePairs) {
-        if (!present) continue;
-        try {
-          const dims = readPngDimensions(bytes);
-          if (dims.width !== width || dims.height !== height) {
-            visualReasons.push(`visualDiff dimensions ${width}x${height} do not match ${label} screenshot ${dims.width}x${dims.height} (fail-closed)`);
-          }
-        } catch (err) {
-          visualReasons.push(`${label} screenshot PNG header invalid: ${errorMessage(err)}`);
-        }
-      }
-    }
-    if (statsUsable) {
-      const gateStats = {
-        width,
-        height,
-        totalPixels: countedPixels,
-        diffPixels,
-        diffRatio,
-        maxChannelDiff,
-        inkMass,
-        meanAbsDiff,
-      };
-      if (visualConfigProblems.length === 0) {
-        const pixelThresholds = {};
-        for (const key of PIXEL_THRESHOLD_KEYS) pixelThresholds[key] = thresholds[key];
-        let verdict;
-        try {
-          verdict = evaluatePixelGate(gateStats, pixelThresholds);
-        } catch (err) {
-          verdict = { pass: false, reasons: [`pixel gate evaluation failed: ${errorMessage(err)}`] };
-        }
-        for (const reason of verdict.reasons) visualReasons.push(`pixel gate: ${reason}`);
-      }
-      visualStats = {
-        width,
-        height,
-        totalPixels: totalPixelsRaw,
-        countedPixels,
-        diffPixels,
-        diffRatio,
-        maxChannelDiff,
-        meanAbsDiff,
-        inkMass,
-        tolerance: numOrNull(diff.tolerance) ?? thresholds.tolerance,
-        tileSize: numOrNull(diff.tileSize) ?? (tileSizeValid ? tileSizeRaw : DEFAULT_SAMPLE_GATE_TILE_SIZE),
-        boundingBox: isPlainObjectLike(diff.diffBoundingBox) ? { ...diff.diffBoundingBox } : null,
-      };
-      // Single linear pass over tiles: count hotspots, never re-sort a
-      // provided grid, sanitize at most the first 8 top regions.
-      const tiles = Array.isArray(diff.tiles) ? diff.tiles : null;
-      let hotspotTiles = 0;
-      if (tiles) {
-        for (let i = 0; i < tiles.length; i++) {
-          const tile = tiles[i];
-          if (!isPlainObjectLike(tile)) {
-            visualReasons.push(`visualDiff.tiles[${i}] must be a plain object (fail-closed)`);
-            continue;
-          }
-          if (typeof tile.diffPixels === 'number' && tile.diffPixels > 0) hotspotTiles += 1;
-        }
-      }
-      if (hotspotTiles > thresholds.maxHotspotTiles && Number.isInteger(thresholds.maxHotspotTiles)) {
-        visualReasons.push(`hotspot tiles ${hotspotTiles} exceeds maxHotspotTiles ${thresholds.maxHotspotTiles}`);
-      }
-      const providedTop = Array.isArray(diff.topRegions) ? diff.topRegions : [];
-      hotspot = {
-        tileSize: visualStats.tileSize,
-        grid: isPlainObjectLike(diff.grid) ? { ...diff.grid } : null,
-        hotspotTiles,
-        maxHotspotTiles: thresholds.maxHotspotTiles,
-        topRegions: providedTop.slice(0, MAX_SANITIZED_TOP_REGIONS).map(sanitizeTopRegion),
-      };
-    }
+  } else if (providedDiff) {
+    visualStatus = 'evaluated';
+    visualSource = 'provided';
+    evaluatedVisual = evaluateVisualDiffObject(providedDiff, visualCtx);
+    visualReasons.push(...evaluatedVisual.reasons);
+  }
+  if (evaluatedVisual && evaluatedVisual.stats) {
+    visualStats = evaluatedVisual.stats;
+    hotspot = evaluatedVisual.hotspot;
   }
 
   if (visualConfigProblems.length > 0 && visualStatus === 'skipped') {
@@ -1054,33 +1338,63 @@ export function defaultSampleGateOutDir(options = {}) {
   return path.join(root, gameId);
 }
 
+function optionalPathOption(opts, key, label) {
+  const raw = opts[key];
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new UsageConfigError(`${label} must be a non-blank string, got ${describeValue(raw)}`);
+  }
+  return raw;
+}
+
+/**
+ * Validate the offline-mode trio (`originalPath`, `airPath`,
+ * `sampleReportPath`). Each must be undefined/null or a non-blank string;
+ * anything else throws `UsageConfigError` (exit-2 class). Returns the single
+ * shared offline predicate used by both `runSampleGate` and
+ * `assertSampleGatePathsAllowed`, so a non-string path can never flip one
+ * into offline mode and bypass the output guards in the other.
+ */
+function resolveOfflineInputs(options) {
+  const opts = isPlainObjectLike(options) ? options : {};
+  const originalPath = optionalPathOption(opts, 'originalPath', '--original / originalPath');
+  const airPath = optionalPathOption(opts, 'airPath', '--air / airPath');
+  const sampleReportPath = optionalPathOption(opts, 'sampleReportPath', '--sample-report / sampleReportPath');
+  const provided = [originalPath, airPath, sampleReportPath].filter((v) => v !== null).length;
+  return { originalPath, airPath, sampleReportPath, provided, offline: provided === 3 };
+}
+
 /**
  * Resolve all sample-gate output paths. Defaults live under `outDir`
  * (default `<audit>/out/air-sample-gate/<game>/`, aliases: `options.outDir`,
  * `--out-dir`, positional first argument). `sampleRunnerReportPath` is where
  * the AIR sample runner writes its report in capture mode: the explicit
  * `options.airRunnerReportPath` when given, else the runner's default
- * `<audit>/out/air-sample-runner/<game>/report.json`.
+ * `<audit>/out/air-sample-runner/<game>/report.json`. Every path option must
+ * be undefined/null or a non-blank string (else `UsageConfigError`).
  */
 export function resolveSampleGateOutputPaths(options = {}) {
   const opts = isPlainObjectLike(options) ? options : {};
   const gameId = opts.gameId ? validateGameId(String(opts.gameId)) : 'brick-breaker';
-  const aliasOutDir = Array.isArray(opts.positional) && opts.positional.length > 0 && !opts.outDir
-    ? opts.positional[0]
-    : null;
-  const outDir = path.resolve(opts.outDir || aliasOutDir || defaultSampleGateOutDir({ ...opts, gameId }));
-  const reportPath = path.resolve(opts.reportPath || path.join(outDir, 'report.json'));
-  const originalOutPath = path.resolve(opts.originalOutPath || path.join(outDir, 'original.png'));
-  const airOutPath = path.resolve(opts.airOutPath || path.join(outDir, 'air.png'));
-  const sampleRunnerReportPath = opts.airRunnerReportPath
-    ? path.resolve(opts.airRunnerReportPath)
+  const explicitOutDir = optionalPathOption(opts, 'outDir', '--out-dir / outDir');
+  let aliasOutDir = null;
+  if (!explicitOutDir && Array.isArray(opts.positional) && opts.positional.length > 0) {
+    aliasOutDir = optionalPathOption({ positionalOutDir: opts.positional[0] }, 'positionalOutDir', 'positional out dir');
+  }
+  const outDir = path.resolve(explicitOutDir || aliasOutDir || defaultSampleGateOutDir({ ...opts, gameId }));
+  const reportPath = path.resolve(optionalPathOption(opts, 'reportPath', '--report / reportPath') || path.join(outDir, 'report.json'));
+  const originalOutPath = path.resolve(optionalPathOption(opts, 'originalOutPath', '--original-out / originalOutPath') || path.join(outDir, 'original.png'));
+  const airOutPath = path.resolve(optionalPathOption(opts, 'airOutPath', '--air-out / airOutPath') || path.join(outDir, 'air.png'));
+  const explicitRunnerReportPath = optionalPathOption(opts, 'airRunnerReportPath', '--air-runner-report / airRunnerReportPath');
+  const sampleRunnerReportPath = explicitRunnerReportPath
+    ? path.resolve(explicitRunnerReportPath)
     : path.join(path.resolve(AUDIT_ROOT, 'out', 'air-sample-runner'), gameId, 'report.json');
   return {
     outDir,
     reportPath,
     originalOutPath,
     airOutPath,
-    airRunnerReportPath: opts.airRunnerReportPath ? path.resolve(opts.airRunnerReportPath) : null,
+    airRunnerReportPath: explicitRunnerReportPath ? path.resolve(explicitRunnerReportPath) : null,
     sampleRunnerReportPath,
   };
 }
@@ -1105,25 +1419,24 @@ function sameExistingFile(a, b) {
   return idA === existingFileIdentity(b);
 }
 
-function isOfflineOptions(opts) {
-  return Boolean(opts.originalPath && opts.airPath && opts.sampleReportPath);
-}
-
 /**
- * Guard every sample-gate output path before any capture starts. Throws on
- * `reports/` (any case), non-`out/` paths, or protected inputs — the exit-2
- * refusal class. Also refuses duplicate/colliding output targets
- * (canonical, case-insensitive) and any output target aliasing an input
- * file (`--original`, `--air`, `--sample-report`) by path, symlink/junction,
- * 8.3 short name, case variant, or hardlink. In capture mode the runner's
- * report path and both screenshot outputs are guarded targets too.
+ * Guard every sample-gate output path before any capture starts. Throws
+ * `UsageConfigError` (the exit-2 refusal class) on `reports/` (any case),
+ * non-`out/` paths, malformed path options, or protected inputs. Also refuses
+ * duplicate/colliding output targets (canonical, case-insensitive, or two
+ * existing files sharing one inode via hardlink) and any output target
+ * aliasing an input file (`--original`, `--air`, `--sample-report`) by path,
+ * symlink/junction, 8.3 short name, case variant, or hardlink. In capture
+ * mode the runner's report path and both screenshot outputs are guarded
+ * targets too; an explicit `airRunnerReportPath` is guarded in every mode.
  */
 export function assertSampleGatePathsAllowed(options = {}, outPaths = null) {
   const opts = isPlainObjectLike(options) ? options : {};
+  const offlineInputs = resolveOfflineInputs(opts);
   const paths = outPaths || resolveSampleGateOutputPaths(opts);
   const gameId = opts.gameId ? validateGameId(String(opts.gameId)) : 'brick-breaker';
   const guardOptions = { gameId, gameDir: opts.gameDir, gamesRoot: opts.gamesRoot };
-  const offline = isOfflineOptions(opts);
+  const offline = offlineInputs.offline;
   const targetEntries = [['report', paths.reportPath]];
   if (!offline) {
     targetEntries.push(
@@ -1131,37 +1444,60 @@ export function assertSampleGatePathsAllowed(options = {}, outPaths = null) {
       ['air-out', paths.airOutPath],
       ['air-runner-report', paths.sampleRunnerReportPath],
     );
+    if (typeof paths.airRunnerReportPath === 'string' && paths.airRunnerReportPath.trim() !== ''
+      && canonicalGuardKey(paths.airRunnerReportPath) !== canonicalGuardKey(paths.sampleRunnerReportPath)) {
+      targetEntries.push(['air-runner-report-explicit', paths.airRunnerReportPath]);
+    }
+  } else {
+    const explicitRunner = optionalPathOption(opts, 'airRunnerReportPath', '--air-runner-report / airRunnerReportPath');
+    const runnerPath = explicitRunner || (typeof paths.airRunnerReportPath === 'string' && paths.airRunnerReportPath.trim() !== ''
+      ? paths.airRunnerReportPath : null);
+    if (runnerPath) targetEntries.push(['air-runner-report', runnerPath]);
   }
   for (const [, target] of targetEntries) {
-    assertVisualDiffPathAllowed(target, guardOptions);
+    try {
+      assertVisualDiffPathAllowed(target, guardOptions);
+    } catch (err) {
+      if (err instanceof UsageConfigError) throw err;
+      throw new UsageConfigError(errorMessage(err));
+    }
   }
   const seenTargets = new Map();
+  const targetList = [];
   for (const [name, target] of targetEntries) {
     const key = canonicalGuardKey(target);
     if (seenTargets.has(key)) {
       const prior = seenTargets.get(key);
-      throw new Error(`refusing to write colliding output paths: ${name} (${target}) collides with ${prior.name} (${prior.target})`);
+      throw new UsageConfigError(`refusing to write colliding output paths: ${name} (${target}) collides with ${prior.name} (${prior.target})`);
     }
     seenTargets.set(key, { name, target });
+    targetList.push({ name, target });
+  }
+  for (let i = 0; i < targetList.length; i += 1) {
+    for (let j = i + 1; j < targetList.length; j += 1) {
+      if (sameExistingFile(targetList[i].target, targetList[j].target)) {
+        throw new UsageConfigError(`refusing to write colliding output paths: ${targetList[j].name} (${targetList[j].target}) is the same file as ${targetList[i].name} (${targetList[i].target})`);
+      }
+    }
   }
   const inputs = [];
-  if (typeof opts.originalPath === 'string' && opts.originalPath.trim() !== '') {
-    inputs.push({ name: '--original', path: path.resolve(opts.originalPath) });
+  if (offlineInputs.originalPath !== null) {
+    inputs.push({ name: '--original', path: path.resolve(offlineInputs.originalPath) });
   }
-  if (typeof opts.airPath === 'string' && opts.airPath.trim() !== '') {
-    inputs.push({ name: '--air', path: path.resolve(opts.airPath) });
+  if (offlineInputs.airPath !== null) {
+    inputs.push({ name: '--air', path: path.resolve(offlineInputs.airPath) });
   }
-  if (typeof opts.sampleReportPath === 'string' && opts.sampleReportPath.trim() !== '') {
-    inputs.push({ name: '--sample-report', path: path.resolve(opts.sampleReportPath) });
+  if (offlineInputs.sampleReportPath !== null) {
+    inputs.push({ name: '--sample-report', path: path.resolve(offlineInputs.sampleReportPath) });
   }
   for (const input of inputs) {
     const inputKey = canonicalGuardKey(input.path);
     for (const [, targetPath] of targetEntries) {
       if (canonicalGuardKey(targetPath) === inputKey) {
-        throw new Error(`refusing to overwrite input-protected path: ${targetPath} (matches input ${input.name} ${input.path})`);
+        throw new UsageConfigError(`refusing to overwrite input-protected path: ${targetPath} (matches input ${input.name} ${input.path})`);
       }
       if (sameExistingFile(targetPath, input.path)) {
-        throw new Error(`refusing to overwrite input-protected path: ${targetPath} (same file as input ${input.name} ${input.path})`);
+        throw new UsageConfigError(`refusing to overwrite input-protected path: ${targetPath} (same file as input ${input.name} ${input.path})`);
       }
     }
   }
@@ -1310,9 +1646,19 @@ function writeFileGuarded(filePath, data) {
   fs.writeFileSync(filePath, data);
 }
 
+const UPSTREAM_GUARD_RE = /refusing to write|refusing to overwrite|gameId must match|game id must match|report path is required|outside an out\/|under reports\//;
+
+function rethrowIfUsageGuardError(err) {
+  if (err instanceof UsageConfigError) throw err;
+  if (err && typeof err.message === 'string' && UPSTREAM_GUARD_RE.test(err.message)) {
+    throw new UsageConfigError(err.message);
+  }
+}
+
 /**
  * Full sample-gate orchestration. Returns
- * `{ report, exitCode, outPaths, originalBytes, airBytes }`.
+ * `{ report, exitCode, outPaths, originalBytes, airBytes }` where `exitCode`
+ * comes from `exitCodeForSampleGateReport(report)`.
  *
  * Capture mode (default): captures the original page via headless Chrome
  * and runs the AIR sample runner, then evaluates the combined gate and
@@ -1320,22 +1666,31 @@ function writeFileGuarded(filePath, data) {
  * gate `report.json`. Offline mode (`--original` + `--air` +
  * `--sample-report` together): diffs the existing PNGs against the existing
  * runner report and writes only the gate report; inputs are never modified.
+ * In offline mode an omitted `gameId` is NOT defaulted for evaluation — the
+ * sample report's own `gameId` governs (the default `brick-breaker` is only
+ * used for the default output directory name).
  *
- * Throws only on usage/config refusal (exit-2 class: invalid gameId or
- * numeric options, refused/colliding output paths, input aliasing,
- * incomplete offline trio, unreadable offline inputs) before anything is
- * written. Capture or gate failures fail closed into the report with
- * exitCode 1. `deps.captureOriginalFn` / `deps.captureAirFn` /
- * `deps.runSampleFn` are injectable for hermetic tests (no Chrome launched).
+ * Throws `UsageConfigError` (exit-2 class) only on usage/config refusal
+ * before anything is written: invalid gameId or numeric options, non-string
+ * or blank path options, refused/colliding/hardlinked output paths, input
+ * aliasing, incomplete offline trio, unreadable offline inputs, or upstream
+ * path-guard errors thrown during capture setup. Capture or gate failures
+ * (including capture drivers that throw, evaluate failures, or screenshot/
+ * report write failures) fail closed into the report with `exitCode` 1 and
+ * the report written whenever its path is writable.
+ * `deps.captureOriginalFn` / `deps.captureAirFn` are injectable for hermetic
+ * tests (no Chrome launched); a non-object `deps` is treated as `{}`.
  */
 export async function runSampleGate(options = {}, deps = {}) {
   const opts = isPlainObjectLike(options) ? options : {};
-  let gameId;
+  const d = isPlainObjectLike(deps) ? deps : {};
+  let requestedGameId = null;
   try {
-    gameId = opts.gameId ? validateGameId(String(opts.gameId)) : 'brick-breaker';
+    requestedGameId = opts.gameId ? validateGameId(String(opts.gameId)) : null;
   } catch (err) {
     throw wrapUsage(err);
   }
+  const gameId = requestedGameId || 'brick-breaker';
   const width = requirePositiveInt(opts.width, DEFAULT_VIEWPORT.width, 'width');
   const height = requirePositiveInt(opts.height, DEFAULT_VIEWPORT.height, 'height');
   const dpr = requirePositiveNumber(opts.dpr, DEFAULT_VIEWPORT.dpr, 'dpr');
@@ -1357,10 +1712,9 @@ export async function runSampleGate(options = {}, deps = {}) {
     : requirePositiveInt(opts.minFrames, undefined, 'minFrames');
   const cliThresholds = validateCliThresholdOptions(opts);
 
-  const offlineInputs = [opts.originalPath, opts.airPath, opts.sampleReportPath]
-    .filter((v) => typeof v === 'string' && v.trim() !== '').length;
-  const offline = offlineInputs === 3;
-  if (offlineInputs > 0 && !offline) {
+  const offlineInputs = resolveOfflineInputs(opts);
+  const offline = offlineInputs.offline;
+  if (offlineInputs.provided > 0 && !offline) {
     throw new UsageConfigError('--original, --air and --sample-report must be given together (offline mode) or all omitted (capture mode)');
   }
 
@@ -1383,17 +1737,22 @@ export async function runSampleGate(options = {}, deps = {}) {
   };
 
   if (offline) {
-    const originalBytes = readInputPng(opts.originalPath, 'original');
-    const airBytes = readInputPng(opts.airPath, 'air');
-    const sampleReport = readInputJson(opts.sampleReportPath, 'sample report');
+    const originalBytes = readInputPng(offlineInputs.originalPath, 'original');
+    const airBytes = readInputPng(offlineInputs.airPath, 'air');
+    const sampleReport = readInputJson(offlineInputs.sampleReportPath, 'sample report');
     const report = evaluateSampleGate({
-      gameId,
+      gameId: requestedGameId,
       sampleReport,
       originalBytes,
       airBytes,
     }, evalOptions);
-    writeFileGuarded(outPaths.reportPath, stableStringify(report) + '\n');
-    return { report, exitCode: report.pass ? 0 : 1, outPaths, originalBytes, airBytes };
+    try {
+      writeFileGuarded(outPaths.reportPath, stableStringify(report) + '\n');
+    } catch (err) {
+      rethrowIfUsageGuardError(err);
+      throw err;
+    }
+    return { report, exitCode: exitCodeForSampleGateReport(report), outPaths, originalBytes, airBytes };
   }
 
   // Remove stale screenshot outputs from an earlier run in a reused outDir
@@ -1413,83 +1772,131 @@ export async function runSampleGate(options = {}, deps = {}) {
   let sampleReport = null;
   let sampleExitCode;
 
-  const captureOriginalFn = deps.captureOriginalFn || captureOriginalScreenshot;
-  const capturedOriginal = await captureOriginalFn({
-    gameId,
-    gameDir: opts.gameDir,
-    gamesRoot: opts.gamesRoot,
-    url: opts.url,
-    chromePath: opts.chromePath,
-    width,
-    height,
-    dpr,
-    timeoutMs,
-    settleMs,
-    ignoreBrowserLocks: opts.ignoreBrowserLocks === true,
-    env: opts.env,
-    existsSync: opts.existsSync,
-    statSync: opts.statSync,
-    consoleErrorAllowlist: opts.consoleErrorAllowlist,
-  }, deps);
-  const evaluatedOriginal = evaluateOriginalCapture(capturedOriginal, opts.consoleErrorAllowlist);
-  if (evaluatedOriginal.problems.length > 0) {
-    extraReasons.push(`original capture failed: ${evaluatedOriginal.problems.join('; ')}`);
-  } else {
-    originalBytes = evaluatedOriginal.bytes;
+  const captureOriginalFn = d.captureOriginalFn || captureOriginalScreenshot;
+  let capturedOriginal = null;
+  try {
+    capturedOriginal = await captureOriginalFn({
+      gameId,
+      gameDir: opts.gameDir,
+      gamesRoot: opts.gamesRoot,
+      url: opts.url,
+      chromePath: opts.chromePath,
+      width,
+      height,
+      dpr,
+      timeoutMs,
+      settleMs,
+      ignoreBrowserLocks: opts.ignoreBrowserLocks === true,
+      env: opts.env,
+      existsSync: opts.existsSync,
+      statSync: opts.statSync,
+      consoleErrorAllowlist: opts.consoleErrorAllowlist,
+    }, d);
+  } catch (err) {
+    rethrowIfUsageGuardError(err);
+    extraReasons.push(`original capture error: ${errorMessage(err)}`);
+  }
+  if (capturedOriginal !== null) {
+    try {
+      const evaluatedOriginal = evaluateOriginalCapture(capturedOriginal, opts.consoleErrorAllowlist);
+      if (evaluatedOriginal.problems.length > 0) {
+        extraReasons.push(`original capture failed: ${evaluatedOriginal.problems.join('; ')}`);
+      } else {
+        originalBytes = evaluatedOriginal.bytes;
+      }
+    } catch (err) {
+      extraReasons.push(`original capture evaluation failed: ${errorMessage(err)}`);
+    }
   }
 
-  const captureAirFn = deps.captureAirFn || captureAirSampleScreenshot;
-  const capturedAir = await captureAirFn({
-    gameId,
-    gameDir: opts.gameDir,
-    gamesRoot: opts.gamesRoot,
-    chromePath: opts.chromePath,
-    width,
-    height,
-    dpr,
-    timeoutMs,
-    minFrames,
-    scriptErrors: opts.scriptErrors,
-    systemFonts: opts.systemFonts === true,
-    fontsDir: opts.fontsDir,
-    ignoreBrowserLocks: opts.ignoreBrowserLocks === true,
-    env: opts.env,
-    existsSync: opts.existsSync,
-    statSync: opts.statSync,
-    reportPath: outPaths.airRunnerReportPath || undefined,
-    screenshotPath: outPaths.airOutPath,
-  }, deps);
-  const evaluatedAir = evaluateAirCapture(capturedAir);
-  sampleReport = isPlainObjectLike(capturedAir) && isPlainObjectLike(capturedAir.report) ? capturedAir.report : null;
-  sampleExitCode = isPlainObjectLike(capturedAir) && typeof capturedAir.exitCode === 'number'
-    ? capturedAir.exitCode
-    : undefined;
-  if (evaluatedAir.problems.length > 0) {
-    extraReasons.push(`air sample failed: ${evaluatedAir.problems.join('; ')}`);
-  } else {
-    airBytes = evaluatedAir.bytes;
+  const captureAirFn = d.captureAirFn || captureAirSampleScreenshot;
+  let capturedAir = null;
+  try {
+    capturedAir = await captureAirFn({
+      gameId,
+      gameDir: opts.gameDir,
+      gamesRoot: opts.gamesRoot,
+      chromePath: opts.chromePath,
+      width,
+      height,
+      dpr,
+      timeoutMs,
+      minFrames,
+      scriptErrors: opts.scriptErrors,
+      systemFonts: opts.systemFonts === true,
+      fontsDir: opts.fontsDir,
+      ignoreBrowserLocks: opts.ignoreBrowserLocks === true,
+      env: opts.env,
+      existsSync: opts.existsSync,
+      statSync: opts.statSync,
+      reportPath: outPaths.airRunnerReportPath || undefined,
+      screenshotPath: outPaths.airOutPath,
+    }, d);
+  } catch (err) {
+    rethrowIfUsageGuardError(err);
+    extraReasons.push(`air sample error: ${errorMessage(err)}`);
   }
-
-  const report = evaluateSampleGate({
-    gameId,
-    sampleReport,
-    sampleExitCode,
-    originalBytes,
-    airBytes,
-    extraReasons,
-  }, evalOptions);
+  if (capturedAir !== null) {
+    try {
+      const evaluatedAir = evaluateAirCapture(capturedAir);
+      sampleReport = isPlainObjectLike(capturedAir) && isPlainObjectLike(capturedAir.report) ? capturedAir.report : null;
+      sampleExitCode = isPlainObjectLike(capturedAir) && typeof capturedAir.exitCode === 'number'
+        ? capturedAir.exitCode
+        : undefined;
+      if (evaluatedAir.problems.length > 0) {
+        extraReasons.push(`air sample failed: ${evaluatedAir.problems.join('; ')}`);
+      } else {
+        airBytes = evaluatedAir.bytes;
+      }
+    } catch (err) {
+      extraReasons.push(`air sample evaluation failed: ${errorMessage(err)}`);
+    }
+  }
 
   if (originalBytes && originalBytes.byteLength > 0) {
-    writeFileGuarded(outPaths.originalOutPath, originalBytes);
+    try {
+      writeFileGuarded(outPaths.originalOutPath, originalBytes);
+    } catch (err) {
+      rethrowIfUsageGuardError(err);
+      extraReasons.push(`failed to write original screenshot: ${errorMessage(err)}`);
+    }
   }
   if (airBytes && airBytes.byteLength > 0) {
-    writeFileGuarded(outPaths.airOutPath, airBytes);
+    try {
+      writeFileGuarded(outPaths.airOutPath, airBytes);
+    } catch (err) {
+      rethrowIfUsageGuardError(err);
+      extraReasons.push(`failed to write air screenshot: ${errorMessage(err)}`);
+    }
   }
-  writeFileGuarded(outPaths.reportPath, stableStringify(report) + '\n');
+
+  let report;
+  try {
+    report = evaluateSampleGate({
+      gameId,
+      sampleReport,
+      sampleExitCode,
+      originalBytes,
+      airBytes,
+      extraReasons,
+    }, evalOptions);
+  } catch (err) {
+    report = evaluateSampleGate({
+      gameId,
+      sampleReport: null,
+      extraReasons: [...extraReasons, `sample gate evaluation error: ${errorMessage(err)}`],
+    }, evalOptions);
+  }
+  try {
+    writeFileGuarded(outPaths.reportPath, stableStringify(report) + '\n');
+  } catch (err) {
+    rethrowIfUsageGuardError(err);
+    throw err;
+  }
 
   return {
     report,
-    exitCode: report.pass ? 0 : 1,
+    exitCode: exitCodeForSampleGateReport(report),
     outPaths,
     originalBytes,
     airBytes,
@@ -1539,8 +1946,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
       process.exit(result.exitCode);
     } catch (err) {
       const message = err && err.message ? err.message : String(err);
-      if (err instanceof UsageConfigError
-        || /refusing to write|refusing to overwrite|refusing to write colliding|gameId must|unknown argument|missing value|must be given together|input unreadable|not valid JSON|tolerance must|must be a positive|must be a non-negative|must be a finite/.test(message)) {
+      if (err instanceof UsageConfigError) {
         console.error(message);
         process.exit(2);
         return;
