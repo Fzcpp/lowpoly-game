@@ -39,6 +39,11 @@
  *     `backdropFilter` chains, `fontVariantNumeric`, `animation`, `transition`). Results are cached per node
  *     per frame and handed to `buildRenderPlan` as `boxExtrasOf`, feeding `normalizeStyle` and M544
  *     object-fit / backdrop-blur emission; absent providers leave existing behavior unchanged.
+ *   - `deps.pseudoElements` (optional): pseudo-element paint input forwarded verbatim to `buildRenderPlan`
+ *     as `pseudoElements` (descriptor array / Map / per-origin resolver function, for example the output of
+ *     `preparePseudoElements`; see the render-plan pseudo-element contract). Absent leaves frame plans
+ *     unchanged. `deps.pseudoBoxExtrasOf(node, pseudo)` (optional) is forwarded as `pseudoBoxExtrasOf`, for
+ *     example `(node, pseudo) => styleResolver.getBoxExtras(node, pseudo)`.
  *   - `deps.publishDiagnostics(snapshot)` (optional), `deps.resourceMap`, `deps.sideTables` (object or function
  *     returning side tables; merged with optional `deps.getSideTables()` and the latest `resolveTree` /
  *     `resolveDirty` result side tables, cached per frame), `deps.viewport`,
@@ -1365,6 +1370,8 @@ export function createAirRuntime(deps) {
         resourceMap: deps.resourceMap,
         sideTables: currentSideTables(),
         boxExtrasOf: boxExtrasProvider ? readBoxExtras : undefined,
+        pseudoElements: deps.pseudoElements,
+        pseudoBoxExtrasOf: typeof deps.pseudoBoxExtrasOf === 'function' ? deps.pseudoBoxExtrasOf : undefined,
         viewport,
         gradTableBuilder: gradientTableBuilder,
       });
