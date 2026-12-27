@@ -1088,7 +1088,7 @@ function expandFont(value) {
   const lineHeight = m[2] || null;
   const family = s.slice(m.index + m[0].length).trim();
   if (!family) return null;
-  const out = { 'font-size': size };
+  const out = { 'font-style': 'normal', 'font-size': size };
   if (lineHeight) out['line-height'] = lineHeight;
   if (prefix) {
     const tokens = splitValueTokens(prefix);

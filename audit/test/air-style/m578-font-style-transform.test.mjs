@@ -120,16 +120,17 @@ test('m578 UA defaults italicize em and i only and ignore author overrides', () 
   const overridden = resolve([styled]);
   assert.equal(overridden.resolver.getBoxExtras(styled).fontStyle, 'normal');
 
-  const disabled = resolve([el('em')], [], { uaDefaults: false });
-  const offNode = disabled.res.styles;
-  assert.equal(offNode.size > 0, true);
+  const offEm = el('em');
+  const disabled = resolve([offEm], [], { uaDefaults: false });
+  assert.equal(disabled.resolver.getBoxExtras(offEm), null);
+  assert.equal(disabled.resolver.getBoxExtras(offEm)?.fontStyle, undefined);
 });
 
 test('m578 UA small sub sup scale font-size and sub sup reset line-height', () => {
   const small = el('small');
   const sub = el('sub');
   const sup = el('sup');
-  const parent = el('div', { style: { fontSize: '24px' }, children: [small, sub, sup] });
+  const parent = el('div', { style: { fontSize: '24px', lineHeight: '32px' }, children: [small, sub, sup] });
   const { res } = resolve([parent]);
   const f = (node) => readStyleF32(res.styles.get(node), STYLE_U32.FONT_SIZE);
   assert.ok(Math.abs(f(small) - 20) < 1e-4, `small ${f(small)}`);
@@ -137,6 +138,29 @@ test('m578 UA small sub sup scale font-size and sub sup reset line-height', () =
   assert.ok(Math.abs(f(sup) - 20) < 1e-4, `sup ${f(sup)}`);
   const lh = readStyleF32(res.styles.get(sub), STYLE_U32.LINE_HEIGHT);
   assert.ok(Math.abs(lh - 24) < 1e-4, `sub line-height normal ${lh}`);
+});
+
+test('m578 font shorthand without italic oblique resets inherited and UA italic to normal', () => {
+  assert.equal(expandShorthand('font', 'bold 16px Arial')['font-style'], 'normal');
+  assert.equal(expandShorthand('font', '16px Arial')['font-style'], 'normal');
+  assert.equal(expandShorthand('font', 'normal 16px Arial')['font-style'], 'normal');
+  assert.equal(expandShorthand('font', 'italic bold 16px Arial')['font-style'], 'italic');
+  assert.equal(expandShorthand('font', 'oblique 10deg bold 16px Arial')['font-style'], 'oblique');
+
+  const child = el('span', { style: { font: 'bold 16px Arial' } });
+  const parent = el('div', { style: { fontStyle: 'italic' }, children: [child] });
+  const inherited = resolve([parent]);
+  assert.equal(inherited.resolver.getBoxExtras(parent).fontStyle, 'italic');
+  assert.equal(inherited.resolver.getBoxExtras(child).fontStyle, 'normal');
+
+  const em = el('em', { style: { font: 'bold 16px Arial' } });
+  assert.equal(resolve([em]).resolver.getBoxExtras(em).fontStyle, 'normal');
+
+  const emItalic = el('em', { style: { font: 'italic bold 16px Arial' } });
+  assert.equal(resolve([emItalic]).resolver.getBoxExtras(emItalic).fontStyle, 'italic');
+
+  const emExplicit = el('em', { style: { font: 'bold 16px Arial', fontStyle: 'oblique' } });
+  assert.equal(resolve([emExplicit]).resolver.getBoxExtras(emExplicit).fontStyle, 'oblique');
 });
 
 test('m578 parseTransform accepts exact 2D projections for Z aliases', () => {
