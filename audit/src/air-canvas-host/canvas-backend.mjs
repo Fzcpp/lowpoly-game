@@ -53,6 +53,19 @@
 // - getDirtyVersion never throws for a failed sync-on-read (M601): a throwing
 //   backing setter returns the last known version; syncElement/getContext keep
 //   the structured SIZE_SYNC_FAILED throw.
+// - Shared raw-context wrappers (M645): when two backends wrap the same raw 2D
+//   context, the wrapper fans dirty callbacks out to every live owner (M635)
+//   and resolves drawImage/createPattern/putImageData sources through each
+//   owner's resolver in registration order — the first resolver that recognizes
+//   the source (returns a different value, advancing through VElement/__raw/
+//   canvasRef unwrapping) wins. Owners unregister their dirty callback and
+//   resolver when their record is released or their backend is disposed, so a
+//   disposed/released first wrapper never mints, syncs, or resolves sources
+//   through a dead backend. A resolver that throws propagates (as the
+//   single-backend path already did); a still-live owner downstream of a
+//   throwing resolver is not consulted for that call. Painting via the raw
+//   context itself (__raw / getRawContext2D / wrapContexts:false) does not
+//   advance any dirty version — that remains the documented opt-out above.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 
@@ -95,20 +108,17 @@ function unwrapSource(source) {
   return source;
 }
 
-function wrap2dContext(context, onMutate, resolveDrawSource) {
-  if (!isObjectLike(context)) return context;
+// Owners are { onMutate, resolveDrawSource } objects keyed by identity so a
+// backend can unregister exactly its own registration on release/dispose
+// (M645). Each backend creates one owner object per record and reuses it for
+// every wrap of that record's context.
+function registerWrappedOwner(context, owner) {
   const existing = WRAPPED_CONTEXTS.get(context);
   if (existing) {
-    // A second backend wrapping the same raw context (shared host canvas or a
-    // singleton host context) reuses this wrapper; register its dirty callback
-    // so painting through the shared wrapper also dirties the second record
-    // (M635 G2). Source resolution keeps the first wrapper's resolver.
-    if (typeof onMutate === 'function') existing.owners.add(onMutate);
+    existing.owners.add(owner);
     return existing.wrapped;
   }
-  const owners = new Set();
-  if (typeof onMutate === 'function') owners.add(onMutate);
-
+  const owners = new Set([owner]);
   const bound = new Map();
   const wrapped = new Proxy(context, {
     get(target, prop) {
@@ -122,10 +132,23 @@ function wrap2dContext(context, onMutate, resolveDrawSource) {
         const paint = !NON_PAINTING_CONTEXT_METHODS.has(name);
         bound.set(prop, (...args) => {
           if (paint) {
-            for (const owner of owners) owner();
+            for (const owner of owners) owner.onMutate();
           }
-          if (resolveDrawSource && SOURCE_FIRST_METHODS.has(name) && args.length > 0) {
-            args[0] = resolveDrawSource(args[0]);
+          if (SOURCE_FIRST_METHODS.has(name) && args.length > 0) {
+            // Each owner resolver fully unwraps (VElement/__raw/canvasRef
+            // chains) or returns the source unchanged when it does not know
+            // it. The first resolver that changes the value wins; a resolver
+            // that throws propagates to the caller unchanged.
+            let resolved = args[0];
+            for (const owner of owners) {
+              if (typeof owner.resolveDrawSource !== 'function') continue;
+              const next = owner.resolveDrawSource(resolved);
+              if (next !== resolved) {
+                resolved = next;
+                break;
+              }
+            }
+            args[0] = resolved;
           }
           return Reflect.apply(target[prop], target, args);
         });
@@ -140,6 +163,13 @@ function wrap2dContext(context, onMutate, resolveDrawSource) {
   WRAPPED_CONTEXTS.set(context, { wrapped, owners });
   RAW_CONTEXTS.set(wrapped, context);
   return wrapped;
+}
+
+function unregisterWrappedOwner(context, owner) {
+  if (!isObjectLike(context) || !owner) return;
+  const existing = WRAPPED_CONTEXTS.get(context);
+  if (!existing) return;
+  existing.owners.delete(owner);
 }
 
 function readAttrRaw(element, name) {
@@ -436,6 +466,13 @@ export function createCanvasBackend(options = {}) {
         sizeInitialized: false,
         directHostCanvas: false,
         encodeCanvas: null,
+        wrapperOwner: null,
+      };
+      // One registration object per record for the shared-wrapper owner set
+      // (M645); release()/dispose() unregister exactly this object.
+      rec.wrapperOwner = {
+        onMutate: () => markRecordDirty(rec),
+        resolveDrawSource: (src) => resolveDrawSourceForBackend(src),
       };
       records.set(element, rec);
       allRecords.add(rec);
@@ -592,8 +629,16 @@ export function createCanvasBackend(options = {}) {
       if (rec.webgl2Context && !rec.context2d) {
         return rec.webgl2Context.canvas && isObjectLike(rec.webgl2Context.canvas) ? rec.webgl2Context.canvas : source;
       }
-      const host = ensureHostCanvas(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'drawSource');
-      return host || source;
+      // A live record whose backing was never minted (e.g. this resolver is
+      // consulted through a shared wrapper before the owning backend created
+      // its context): return the existing host canvas without minting, so
+      // the next owner in the chain can resolve instead. Only records this
+      // backend actually holds a context for are resolved here.
+      if (rec.context2d) {
+        const host = ensureHostCanvas(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'drawSource');
+        return host || source;
+      }
+      return source;
     }
 
     if (isHostCanvasLike(source) && !isVirtualElementLike(source)) return source;
@@ -649,7 +694,7 @@ export function createCanvasBackend(options = {}) {
     rec.rawContext2d = ctx;
     rec.context2dAttrs = contextAttrs;
     rec.context2d = wrapContexts
-      ? wrap2dContext(ctx, () => markRecordDirty(rec), (src) => resolveDrawSourceForBackend(src))
+      ? registerWrappedOwner(ctx, rec.wrapperOwner)
       : ctx;
     contextsCreated += 1;
     markRecordDirty(rec);
@@ -969,6 +1014,10 @@ export function createCanvasBackend(options = {}) {
     if (!isObjectLike(canvasEl)) return false;
     const rec = records.get(canvasEl);
     if (!rec) return false;
+    // Unregister from any shared wrapper so the released record stops
+    // receiving dirty bumps and stops resolving sources for other backends
+    // sharing the same raw context (M645).
+    unregisterWrappedOwner(rec.rawContext2d, rec.wrapperOwner);
     allRecords.delete(rec);
     if (records.get(rec.element) === rec) records.delete(rec.element);
     if (rec.hostCanvas && records.get(rec.hostCanvas) === rec) records.delete(rec.hostCanvas);
@@ -1011,6 +1060,12 @@ export function createCanvasBackend(options = {}) {
   }
 
   function dispose() {
+    // Unregister every record's wrapper owner first: a disposed backend must
+    // not keep minting/syncing canvases or dirtying records through a wrapper
+    // another live backend still uses (M645).
+    for (const rec of allRecords) {
+      unregisterWrappedOwner(rec.rawContext2d, rec.wrapperOwner);
+    }
     allRecords.clear();
     disposed = true;
   }
