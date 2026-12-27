@@ -12,6 +12,7 @@
  *     [--original <png>] [--air <png>] [--out-dir <out/...>]
  *     [--timeout-ms N] [--chrome <path>] [--ignore-browser-locks]
  *     [--system-fonts] [--fonts-dir <dir>] [--game-dir <dir>] [--games-root <dir>]
+ *     [--frozen-clock [<ms>]] [--advance-ms <ms>] [--virtual-step-ms <ms>]
  *
  * Modes:
  *   - `--original/--air <png>` (both): offline diff of existing screenshots.
@@ -23,6 +24,14 @@
  *     shared site directory for both arms; in a Tower worktree whose own
  *     `../games/<id>/site` is an empty submodule placeholder, the resolver
  *     locates the main checkout's `games/<id>/site` via git common-dir.
+ *
+ * Frozen clock (M939, opt-in): `--frozen-clock [<seedMs>]` (bare = seed 0)
+ * drives BOTH arms on the same seed — the original capture injects the
+ * virtual-clock init script before navigation and advances it
+ * deterministically (`--advance-ms`, defaulting to `--settle-ms`, pumped
+ * in `--virtual-step-ms` steps), and the AIR runner receives
+ * `frozenClockMs` so `runSample` pins its boot clock at the same seed.
+ * Absent the flag both arms use the legacy live clocks.
  *
  * Fonts: `--system-fonts` (opt-in, forwarded to the sample runner) serves
  * local system fonts (`Segoe UI`, `Microsoft YaHei`, `Consolas`, etc.) so the
@@ -84,6 +93,11 @@ import {
   canonicalizePathForGuardNative,
   resolveGameDirForVisualDiff,
   DEFAULT_VIEWPORT,
+  parseFrozenClockSeed,
+  sanitizeFrozenClockOption,
+  FROZEN_CLOCK_DEFAULT_SEED_MS,
+  FROZEN_CLOCK_MAX_ADVANCE_MS,
+  FROZEN_CLOCK_MAX_STEP_MS,
 } from './capture.mjs';
 import {
   normalizeImageInput,
@@ -150,6 +164,24 @@ function requirePositiveNumber(raw, fallback, label) {
   const n = Number(raw);
   if (typeof raw === 'boolean' || !Number.isFinite(n) || n <= 0) {
     throw new UsageConfigError(`${label} must be a finite number > 0, got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+function parseFrozenAdvanceOption(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  const n = Number(raw);
+  if (typeof raw === 'boolean' || !Number.isFinite(n) || n < 0 || n > FROZEN_CLOCK_MAX_ADVANCE_MS) {
+    throw new UsageConfigError(`advanceMs must be a finite number >= 0 (<= ${FROZEN_CLOCK_MAX_ADVANCE_MS}), got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+function parseVirtualStepOption(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  const n = Number(raw);
+  if (typeof raw === 'boolean' || !Number.isFinite(n) || n <= 0 || n > FROZEN_CLOCK_MAX_STEP_MS) {
+    throw new UsageConfigError(`virtualStepMs must be a finite number > 0 (<= ${FROZEN_CLOCK_MAX_STEP_MS}), got ${JSON.stringify(raw)}`);
   }
   return n;
 }
@@ -367,6 +399,17 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
       if (!Number.isFinite(n) || n < 0) throw new Error(`${label} must be a finite number >= 0, got ${JSON.stringify(raw)}`);
       return n;
     };
+    const peekFrozenSeed = () => {
+      // Bare `--frozen-clock` (no `=value`, next token absent or not
+      // numeric) pins at the default seed 0; an explicit numeric
+      // next-token is the seed (junk via `=` stays a usage error).
+      if (inline !== undefined) return inline;
+      const following = argv[i + 1];
+      if (following === undefined) return null;
+      if (String(following).trim() === '' || !Number.isFinite(Number(following))) return null;
+      i += 1;
+      return following;
+    };
     switch (arg) {
       case '--game': options.gameId = consume(); break;
       case '--game-dir': options.gameDir = consume(); break;
@@ -434,6 +477,14 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
       case '--system-fonts': options.systemFonts = true; break;
       case '--fonts-dir': options.fontsDir = consume(); break;
+      case '--frozen-clock': {
+        const seedToken = peekFrozenSeed();
+        options.frozenClockMs = seedToken === null ? FROZEN_CLOCK_DEFAULT_SEED_MS : parseFrozenClockSeed(seedToken);
+        break;
+      }
+      case '--freeze-clock': options.frozenClockMs = FROZEN_CLOCK_DEFAULT_SEED_MS; break;
+      case '--advance-ms': options.advanceMs = consumeNumber(); break;
+      case '--virtual-step-ms': options.virtualStepMs = consumeNumber(); break;
       case '--help':
       case '-h': options.help = true; break;
       default:
@@ -502,6 +553,10 @@ export function formatCompareHelp() {
     '  --ignore-browser-locks   Skip .team/lock/slot guard (testing only)',
     '  --system-fonts           Serve local system fonts for the AIR sample (font-metric parity; default off, recommended on for CJK/UI text)',
     '  --fonts-dir <dir>        System fonts directory for --system-fonts',
+    '  --frozen-clock [<ms>]    Deterministic virtual clock pinned at <ms> for BOTH arms (default: 0 when bare; capped at 3600000)',
+    '  --freeze-clock           Shorthand for --frozen-clock 0',
+    '  --advance-ms <ms>        Virtual ms to advance the original frozen clock before screenshot (default: --settle-ms value)',
+    '  --virtual-step-ms <ms>   Virtual step size for the original frozen-clock advance pump (default: 16)',
     'Exit codes: 0 = comparison completed, 1 = FAIL (fail-closed), 2 = usage/config refusal (nothing written).',
   ].join('\n');
 }
@@ -685,6 +740,17 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
   const minFrames = opts.minFrames === undefined || opts.minFrames === null
     ? undefined
     : requirePositiveInt(opts.minFrames, undefined, 'minFrames');
+  const advanceMs = parseFrozenAdvanceOption(opts.advanceMs);
+  const virtualStepMs = parseVirtualStepOption(opts.virtualStepMs);
+  let frozenClockMs;
+  try {
+    frozenClockMs = sanitizeFrozenClockOption(
+      opts.frozenClockMs !== undefined ? opts.frozenClockMs : opts.frozenClock,
+      'frozenClockMs',
+    );
+  } catch (err) {
+    throw wrapUsage(err);
+  }
   const maskRegions = parseMaskOption(opts.maskRegions);
 
   let outPaths;
@@ -752,6 +818,9 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
       dpr,
       timeoutMs,
       settleMs,
+      ...(frozenClockMs === null ? {} : { frozenClockMs }),
+      ...(advanceMs === undefined ? {} : { advanceMs }),
+      ...(virtualStepMs === undefined ? {} : { virtualStepMs }),
       waitForExpression: opts.waitForExpression,
       ignoreBrowserLocks: opts.ignoreBrowserLocks === true,
       env: opts.env,
@@ -781,6 +850,7 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
         dpr,
         timeoutMs,
         minFrames,
+        ...(frozenClockMs === null ? {} : { frozenClockMs }),
         scriptErrors: opts.scriptErrors,
         systemFonts: airSystemFonts,
         fontsDir: opts.fontsDir,
@@ -798,6 +868,7 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
         : undefined;
       airMeta = {
         mode: 'air-sample-runner',
+        ...(frozenClockMs === null ? {} : { frozenClockMs }),
         systemFonts: airSystemFonts,
         ...(opts.fontsDir ? { fontsDir: String(opts.fontsDir) } : {}),
         ...evaluatedAir.meta,
