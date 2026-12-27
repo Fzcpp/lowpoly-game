@@ -83,6 +83,17 @@
  *   未注入回调时使用确定性回退估算（width = text.length * fontSize * 0.5，
  *   height = lineHeight 或 fontSize * 1.2，单行；仅在行内超宽时按同一规则回退拆行）。
  *   `LayoutBox` 仍以单个文本节点盒输出，`lines` 携带每行行框。
+ * - `text-align`（M817/R2，CSS Text 3 §5.1）：块流行内运行（`layoutInlineRun`）按物理行结算
+ *   横向偏移——多行文本按行框逐行平移（非整盒统一偏移），尾行同行兄弟按行分组、`justify`
+ *   拉伸非末行（含单节点多行文本的行框加宽；有折叠空格时空格吸收）；`left`/`start` 与未声明（默认 0）保持既存顶齐行为。文本项本身
+ *   已由宿主在 `measureTextRun` 内按对齐盒定位行框（行框 x 非零）时引擎只透传不二次偏移；
+ *   `ctx.textAlign` 未注入时对齐取行内运行首项样式（经 `items[0].S`），注入后覆盖。
+ *   flex/grid 项与出流盒忽略（与 `vertical-align` 同边界）。回退拆行（`wrapFallbackText`）
+ *   的禁则（kinsoku）扩至拉丁词边界：以禁止句首字符（`FALLBACK_PROHIBIT_START`，含
+ *   U+00B7 `·`）或禁止句尾字符（`FALLBACK_PROHIBIT_END`）开头的拉丁词禁则左依附
+ *   （`attachWordBoundaries`，前随空格一起并入前一词）；以禁止句首字符结尾的词不吸附
+ *   下一词（`hello. world` 仍可在空格处合法断行）。`measureTextMinContent`
+ *   与回退折行共用同一分词结果。
  * - `text-overflow: ellipsis` is declared by the host via
  *   `options.getTextOverflow(node)` / `options.textOverflow` / node `style`
  *   fields (`textOverflow` / `text-overflow`, incl. cssText and
@@ -273,6 +284,7 @@ export const LAYOUT_SPEC = Object.freeze({
   pseudoBoxesKeying: 'Map<originNode, Map<"::before"|"::after", LayoutBox>>',
   emptyInlineDeclaredSize: 'M740: empty non-replaced inline with definite width/height keeps declared size in inline runs and intrinsic sizing; non-empty inline keeps M579 ignore rule',
   textOverflowVia: 'options.getTextOverflow|options.textOverflow|node.style textOverflow/text-overflow string fields (clip default; ellipsis truncates single nowrap line to longest prefix + U+2026 when the text-style chain declares it and the box clips overflow)',
+  textAlignVia: 'block | ctx.textAlign | first inline item style TEXT_ALIGN (M817/R2; center/right/end offset per physical line frame, justify stretches non-last lines incl. single-node line frames; host-aligned line boxes pass through)',
   styleRecordVia: 'options.getStyleRecord|options.styleOf (getStyleRecord wins; M794) | default node fields styleRecord>record>style (real StyleRecord shape only)',
   aspectRatioVia: 'options.getAspectRatio|style-record/node.style aspectRatio|aspect-ratio string fields (M813; bare ratio or auto && ratio; applies when width or height is auto, on the content box, then min/max clamps; declared aspect-ratio wins over replaced intrinsic ratio)',
   replacedIntrinsicVia: 'node naturalWidth/naturalHeight|options.getIntrinsicSize (M813; CSS2 10.3.2/10.6.2 single-axis scaling)',
@@ -1489,7 +1501,7 @@ function measureRunRaw(env, text, style, record, maxWidth) {
   return { width, height, lines: [{ x: 0, y: 0, w: width, h: height }] };
 }
 
-const FALLBACK_PROHIBIT_START = new Set(Array.from('，。、；：！？）】』」》”’…％,.;:!?)]}%'));
+const FALLBACK_PROHIBIT_START = new Set(Array.from('，。、；：！？）】』」》”’…％,.;:!?)]}%·'));
 const FALLBACK_PROHIBIT_END = new Set(Array.from('（【「『《‘“([{<'));
 
 function isCjkFallbackChar(cp) {
@@ -1505,18 +1517,56 @@ function isCjkFallbackChar(cp) {
     || (cp >= 0x20000 && cp <= 0x2fa1f);
 }
 
+// M817/R2: kinsoku word-boundary attachment (correct direction only).
+// A prohibit-start char must not START a line, so a word that STARTS with
+// such a char (e.g. the '·' separator token in 'FRUIT NINJA · …' with
+// U+00B7 in FALLBACK_PROHIBIT_START, or '(foo' via FALLBACK_PROHIBIT_END)
+// merges LEFT into the previous word — the following space is not a break
+// opportunity. The reverse (a word ENDING in prohibit-start merging its
+// FOLLOWING word) is never done: 'hello. world' breaks legally at the
+// space ('.' stays at line end); absorbing the next word would remove a
+// legal break and inflate min-content. No-space adjacency (word ending in
+// a prohibit-end char) is already handled by the tokenizer's attachNext
+// merge and the single-char pushUnit attach below.
+function attachWordBoundaries(units) {
+  const merged = [];
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (!u.space && u.text && merged.length) {
+      const first = String.fromCodePoint(u.text.codePointAt(0));
+      if (FALLBACK_PROHIBIT_START.has(first) || FALLBACK_PROHIBIT_END.has(first)) {
+        const prev = merged[merged.length - 1];
+        if (prev.space && merged.length > 1) {
+          const beforeSpace = merged[merged.length - 2];
+          if (!beforeSpace.space) {
+            beforeSpace.text += ' ' + u.text;
+            merged.pop();
+            continue;
+          }
+        }
+        if (!prev.space) {
+          prev.text += u.text;
+          continue;
+        }
+      }
+    }
+    merged.push(u);
+  }
+  return merged;
+}
+
 function fallbackTokenizeLine(line) {
   const units = [];
   let word = '';
   const pushUnit = (text) => {
     if (!text) return;
-    if (units.length && !units[units.length - 1].space && FALLBACK_PROHIBIT_START.has(text.codePointAt(0))) {
+    if (units.length && !units[units.length - 1].space && FALLBACK_PROHIBIT_START.has(String.fromCodePoint(text.codePointAt(0)))) {
       const prev = units[units.length - 1];
       prev.text += text;
       return;
     }
     units.push({ text, space: false, attachNext: false });
-    if (FALLBACK_PROHIBIT_END.has(text.codePointAt(text.length - 1))) {
+    if (FALLBACK_PROHIBIT_END.has(String.fromCodePoint(text.codePointAt(text.length - 1)))) {
       units[units.length - 1].attachNext = true;
     }
   };
@@ -1549,13 +1599,13 @@ function fallbackTokenizeLine(line) {
       const prev = merged[merged.length - 1];
       if (prev.attachNext && !u.space) {
         prev.text += u.text;
-        prev.attachNext = FALLBACK_PROHIBIT_END.has(prev.text.codePointAt(prev.text.length - 1));
+        prev.attachNext = FALLBACK_PROHIBIT_END.has(String.fromCodePoint(prev.text.codePointAt(prev.text.length - 1)));
         continue;
       }
     }
     merged.push(u);
   }
-  return merged;
+  return attachWordBoundaries(merged);
 }
 
 function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
@@ -2456,6 +2506,33 @@ function layoutInlineRun(env, items, ctx) {
   // 跨多行文本盒按行提供 top 参照（折行前项取首行、折行后项取末行）但自身不按单盒平移（M679/R1），
   // 单行文本项 vertical-align 仅在多项同行时生效，元素 top/text-top 按该项所属行的 lineTop/firstTop 解析。
   const containerWidth = Number.isFinite(ctx.width) ? ctx.width : null;
+  // M817: text-align settlement (CSS Text 3 §5.1). ctx.textAlign (injected by
+  // layoutBlock from the container snapshot) wins; otherwise derive from the
+  // first inline item's style. Alignment is applied per physical line when
+  // finishLine closes it (and once at the end of the run for the final line):
+  // center/right/end offset the whole line box; justify distributes extra
+  // space into collapsible-space items on non-last lines. Lines already
+  // host-aligned (a measured line frame with x != 0) are passed through.
+  const resolvedTextAlign = (() => {
+    const raw = ctx.textAlign !== undefined ? ctx.textAlign
+      : (items.length && items[0] && items[0].S ? items[0].S.textAlign : null);
+    if (typeof raw === 'string') {
+      const s = raw.trim().toLowerCase();
+      if (s === 'center') return TEXT_ALIGN.CENTER;
+      if (s === 'right' || s === 'end') return TEXT_ALIGN.RIGHT;
+      if (s === 'justify') return TEXT_ALIGN.JUSTIFY;
+      return TEXT_ALIGN.LEFT;
+    }
+    if (typeof raw === 'number' && Number.isInteger(raw)) {
+      if (raw === TEXT_ALIGN.CENTER) return TEXT_ALIGN.CENTER;
+      if (raw === TEXT_ALIGN.RIGHT || raw === TEXT_ALIGN.END) return TEXT_ALIGN.RIGHT;
+      if (raw === TEXT_ALIGN.JUSTIFY) return TEXT_ALIGN.JUSTIFY;
+    }
+    return TEXT_ALIGN.LEFT;
+  })();
+  const alignMode = resolvedTextAlign === TEXT_ALIGN.CENTER ? 'center'
+    : resolvedTextAlign === TEXT_ALIGN.RIGHT ? 'right'
+    : resolvedTextAlign === TEXT_ALIGN.JUSTIFY ? 'justify' : 'left';
   let cursorX = 0;
   let lineBottom = ctx.top;
   let itemBaseY = ctx.top;
@@ -2463,7 +2540,7 @@ function layoutInlineRun(env, items, ctx) {
   let lineStartIdx = env.records.length;
   let lineHasItem = false;
   let lineItems = [];
-  const finishLine = () => {
+  const finishLine = (isLastLine) => {
     if (!lineItems.length) return;
     const textBottoms = [];
     // M679 R1: top/text-top references are per-item rows, not one run-wide
@@ -2487,6 +2564,237 @@ function layoutInlineRun(env, items, ctx) {
     const textBottom = textBottoms.length ? Math.max.apply(null, textBottoms) : lineItems[0].marginBottom;
     const rowTop = lineItems[0].lineTop;
     const rowBottom = lineBottom;
+    // M817 R2 (P1-1): horizontal line alignment settles per PHYSICAL line,
+    // not per box. Group the settled lineItems into rows by their row top
+    // (lineItems[].lineTop already keys first-row items; a multi-line text
+    // following items sit on its tail row keyed by its last-line top), then
+    // per row compute the used width from that row's line frames / record
+    // extents and offset only that row's contribution:
+    // - a multi-line text contributes one line frame per row, shifted
+    //   individually (box x follows its FIRST row, w follows the widest
+    //   row's right edge — see createTextBox);
+    // - an element item belongs to exactly one row (its lineTop);
+    // - a single-line text belongs to its (only) row.
+    // A row whose text items were already host-aligned by measureTextRun
+    // (lineItems[].rowHostAligned, keyed by row top) is left untouched.
+    // Justify stretches non-last physical lines: collapsed-space items on
+    // the row absorb the free space; a lone multi-line text stretches its
+    // own lines by widening line frames (the box only grows for a widened
+    // first row — later-row right edges stay on their line frames).
+    const hostAlignedLine = lineItems.some((li) => li.hostAligned);
+    if (containerWidth != null && alignMode !== 'left' && lineItems.length && !hostAlignedLine) {
+      const rowKeys = [];
+      const pushRowKey = (y) => {
+        if (Number.isFinite(y) && !rowKeys.some((rk) => Math.abs(rk - y) <= LAYOUT_EPS)) rowKeys.push(y);
+      };
+      for (let i = 0; i < lineItems.length; i++) {
+        const li = lineItems[i];
+        pushRowKey(li.lineTop);
+        if (li.kind === 'text' && li.multiLine) {
+          pushRowKey(li.top);
+          const rec = env.records[li.startIdx];
+          if (rec && rec.lines) for (let j = 0; j < rec.lines.length; j++) pushRowKey(rec.lines[j].y);
+        }
+      }
+      rowKeys.sort((a, b) => a - b);
+      const rowIndexForY = (y) => {
+        for (let k = 0; k < rowKeys.length; k++) {
+          if (Math.abs(y - rowKeys[k]) <= LAYOUT_EPS) return k;
+        }
+        return -1;
+      };
+      // Host-aligned rows (measureTextRun already positioned the line
+      // frames with x != 0) settle without engine offset, per row.
+      const hostRows = new Set();
+      for (let i = 0; i < lineItems.length; i++) {
+        const li = lineItems[i];
+        if (!li.hostAligned) continue;
+        const rk0 = rowIndexForY(li.lineTop);
+        if (rk0 >= 0) hostRows.add(rk0);
+        if (li.kind === 'text' && li.multiLine) {
+          const rec = env.records[li.startIdx];
+          if (rec && rec.lines) {
+            for (let j = 0; j < rec.lines.length; j++) {
+              const jk = rowIndexForY(rec.lines[j].y);
+              if (jk >= 0) hostRows.add(jk);
+            }
+          }
+        }
+      }
+      const rowOf = (li) => rowIndexForY(li.lineTop);
+      const tailRowOf = (li) => {
+        const rec = env.records[li.startIdx];
+        if (rec && rec.lines && rec.lines.length) return rowIndexForY(rec.lines[rec.lines.length - 1].y);
+        return rowIndexForY(li.top);
+      };
+      const lineRowOf = (li, j) => {
+        const rec = env.records[li.startIdx];
+        if (rec && rec.lines && rec.lines[j]) return rowIndexForY(rec.lines[j].y);
+        return j === 0 ? rowOf(li) : tailRowOf(li);
+      };
+      // Per-row extents from line frames where available, else record boxes.
+      const rowMinX = new Array(rowKeys.length).fill(Infinity);
+      const rowMaxX = new Array(rowKeys.length).fill(-Infinity);
+      const growRow = (rk, a, b) => {
+        if (rk < 0 || !Number.isFinite(a) || !Number.isFinite(b)) return;
+        if (a < rowMinX[rk]) rowMinX[rk] = a;
+        if (b > rowMaxX[rk]) rowMaxX[rk] = b;
+      };
+      for (let i = 0; i < lineItems.length; i++) {
+        const li = lineItems[i];
+        const rec = env.records[li.startIdx];
+        if (!rec) continue;
+        const rk = rowOf(li);
+        if (li.kind === 'text' && li.multiLine && rec.lines && rec.lines.length) {
+          for (let j = 0; j < rec.lines.length; j++) {
+            const l = rec.lines[j];
+            growRow(lineRowOf(li, j), l.x, l.x + l.w);
+          }
+        } else {
+          growRow(rk, rec.x, rec.x + rec.w);
+        }
+      }
+      const rowFree = rowKeys.map((_, rk) => {
+        if (hostRows.has(rk)) return 0;
+        if (!(rowMinX[rk] < Infinity) || !(rowMaxX[rk] > -Infinity)) return 0;
+        const free = containerWidth - (rowMaxX[rk] - rowMinX[rk]);
+        return free > LAYOUT_EPS ? free : 0;
+      });
+      const isLastRow = (rk) => rk === rowKeys.length - 1;
+      // A multi-line text box created by createTextBox spans its widest
+      // measured line (x = first-line x). After per-line settlement its
+      // lines may start at different x, so refit the box to cover every
+      // shifted line frame.
+      const refitMultiLineBox = (rec) => {
+        if (!rec.lines || !rec.lines.length) return;
+        let minX = Infinity;
+        let maxRight = -Infinity;
+        for (let j = 0; j < rec.lines.length; j++) {
+          const l = rec.lines[j];
+          if (l.x < minX) minX = l.x;
+          const r = l.x + l.w;
+          if (r > maxRight) maxRight = r;
+        }
+        const dx = minX - rec.x;
+        rec.x = minX;
+        rec.contentX += dx;
+        if (rec.paddingBox) rec.paddingBox[0] += dx;
+        rec.w = Math.max(0, maxRight - minX);
+        rec.contentW = rec.w;
+        if (rec.paddingBox) rec.paddingBox[2] = rec.w;
+        if (typeof rec.scrollRight === 'number') rec.scrollRight = maxRight;
+        if (typeof rec.innerScrollRight === 'number') rec.innerScrollRight = maxRight;
+      };
+      if (alignMode === 'center' || alignMode === 'right') {
+        const rowDx = rowKeys.map((_, rk) => {
+          const free = rowFree[rk];
+          if (!(free > LAYOUT_EPS)) return 0;
+          return alignMode === 'center' ? free / 2 : free;
+        });
+        const boxDx = new Map();
+        for (let i = 0; i < lineItems.length; i++) {
+          const li = lineItems[i];
+          const rec = env.records[li.startIdx];
+          if (!rec) continue;
+          if (li.kind === 'text' && li.multiLine && rec.lines && rec.lines.length) {
+            const firstRk = rowOf(li);
+            const lastRk = tailRowOf(li);
+            for (let j = 0; j < rec.lines.length; j++) {
+              const jk = lineRowOf(li, j);
+              const dx = jk >= 0 ? (rowDx[jk] || 0) : 0;
+              if (dx !== 0) rec.lines[j].x += dx;
+              if (j === 0 && dx !== 0) {
+                rec.x += dx;
+                rec.contentX += dx;
+                if (rec.paddingBox) rec.paddingBox[0] += dx;
+                if (typeof rec.scrollRight === 'number') rec.scrollRight += dx;
+                if (typeof rec.innerScrollRight === 'number') rec.innerScrollRight += dx;
+                boxDx.set(li.startIdx, (boxDx.get(li.startIdx) || 0) + dx);
+              }
+            }
+            refitMultiLineBox(rec);
+            void firstRk;
+            void lastRk;
+          } else {
+            const dx = rowDx[rowOf(li)] || 0;
+            if (dx !== 0) {
+              shiftRecords(env, li.startIdx, dx, 0, li.endIdx);
+              boxDx.set(li.startIdx, (boxDx.get(li.startIdx) || 0) + dx);
+            }
+          }
+        }
+        // Children of shifted element records ride along via shiftRecords;
+        // text boxes have no record children.
+        void boxDx;
+      } else if (alignMode === 'justify') {
+        // Stretch every non-last physical row. The run's final row is the
+        // last row of the last finishLine call (isLastLine); earlier
+        // finishLine calls still have a following row inside this group,
+        // and rows before the last row of this group are non-last.
+        for (let rk = 0; rk < rowKeys.length; rk++) {
+          if (isLastLine && isLastRow(rk)) continue;
+          const free = rowFree[rk];
+          if (!(free > LAYOUT_EPS)) continue;
+          // Collapsed-space items on this row absorb the stretch.
+          const spaces = lineItems.filter((li) => li.kind === 'text' && li.collapsedSpace && rowOf(li) === rk);
+          if (spaces.length) {
+            const per = free / spaces.length;
+            let acc = 0;
+            const sorted = lineItems.slice().sort((a, b) => a.startIdx - b.startIdx);
+            for (let i = 0; i < sorted.length; i++) {
+              const li = sorted[i];
+              if (li.collapsedSpace && rowOf(li) === rk) acc += per;
+              if (acc === 0) continue;
+              const rec = env.records[li.startIdx];
+              if (!rec) continue;
+              if (li.kind === 'text' && li.multiLine) {
+                // Multi-line sibling: shift only its line(s) on this row.
+                if (rec.lines && rec.lines.length) {
+                  for (let j = 0; j < rec.lines.length; j++) {
+                    if (lineRowOf(li, j) === rk) rec.lines[j].x += acc;
+                  }
+                }
+                if (rowOf(li) === rk) {
+                  rec.x += acc;
+                  rec.contentX += acc;
+                  if (rec.paddingBox) rec.paddingBox[0] += acc;
+                  if (typeof rec.scrollRight === 'number') rec.scrollRight += acc;
+                  if (typeof rec.innerScrollRight === 'number') rec.innerScrollRight += acc;
+                }
+              } else if (rowOf(li) === rk) {
+                shiftRecords(env, li.startIdx, acc, 0, li.endIdx);
+              }
+            }
+            for (let i = 0; i < spaces.length; i++) {
+              const rec = env.records[spaces[i].startIdx];
+              if (rec) {
+                rec.w += per;
+                rec.contentW += per;
+                if (rec.paddingBox) rec.paddingBox[2] += per;
+                if (typeof rec.scrollRight === 'number') rec.scrollRight += per;
+                if (typeof rec.innerScrollRight === 'number') rec.innerScrollRight += per;
+                for (const l of rec.lines || []) l.w += per;
+              }
+            }
+            continue;
+          }
+          // No collapsed spaces on this row: a lone multi-line text row
+          // stretches by widening its line frames on this row, then the
+          // box is refit to cover every (possibly widened) line frame.
+          for (let i = 0; i < lineItems.length; i++) {
+            const li = lineItems[i];
+            if (li.kind !== 'text' || !li.multiLine) continue;
+            const rec = env.records[li.startIdx];
+            if (!rec || !rec.lines || !rec.lines.length) continue;
+            for (let j = 0; j < rec.lines.length; j++) {
+              if (lineRowOf(li, j) !== rk) continue;
+              rec.lines[j].w += free;
+            }
+            refitMultiLineBox(rec);
+          }
+        }
+      }
+    }
     for (let i = 0; i < lineItems.length; i++) {
       const li = lineItems[i];
       if (li.kind === 'text' && li.multiLine) continue;
@@ -2591,6 +2899,8 @@ function layoutInlineRun(env, items, ctx) {
         marginBottom: textBottom,
         lineTop: itemBaseY,
         multiLine: measured.lines.length > 1,
+        collapsedSpace: !!item.collapsed,
+        hostAligned: measured.lines.length > 0 && Math.abs(measured.lines[0].x) > LAYOUT_EPS,
         verticalAlign: items.length > 1 ? verticalAlignOf(env, item.node, item.S && env.getStyle(item.node)) : null,
       });
       if (lastLine) {
@@ -2626,6 +2936,8 @@ function layoutInlineRun(env, items, ctx) {
         top: y,
         marginBottom: itemBottom,
         lineTop: itemBaseY,
+        collapsedSpace: false,
+        hostAligned: false,
         verticalAlign: verticalAlignOf(env, item.node, env.getStyle(item.node)),
       });
       // M771: advance by the placed box width (a min/max-clamped empty
@@ -2635,7 +2947,7 @@ function layoutInlineRun(env, items, ctx) {
     }
     inLine = true;
   }
-  finishLine();
+  finishLine(true);
   return inLine ? lineBottom : ctx.top;
 }
 
@@ -2656,6 +2968,7 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
       cbH: definiteContentH,
       clipOwner: frame.clipOwner,
       clipsOverflow: box.clipsSelf === true,
+      textAlign: S.textAlign,
     });
     inlineItems = [];
     pendingRunBottom = null;
@@ -2707,6 +3020,7 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
               cbH: definiteContentH,
               clipOwner: frame.clipOwner,
               clipsOverflow: box.clipsSelf === true,
+              textAlign: S.textAlign,
             }));
             pendingRunCount = inlineItems.length;
           }
