@@ -107,7 +107,8 @@
  *     per frame via `sampleAnimatedStyle` (air-style sampler: delay/iteration/direction/fill +
  *     timing) and the animated `opacity` / `transform` / `color` / `background-color` /
  *     `border-color` replace the static values for that visit (descendants, shadows, gradients
- *     and backdrop-blur inherit through the accumulated opacity/matrix). Missing clock or
+ *     and backdrop-blur inherit through the accumulated opacity/matrix). The timing function
+ *     eases each keyframe segment's local fraction. Missing clock or
  *     keyframes, unknown names, malformed records, and fill-none outside the active phase all
  *     fall through to the static style, so no-animation plans stay byte-identical.
  *
@@ -1407,7 +1408,7 @@ function mixAnimatedColors(c0, c1, f) {
   return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
 }
 
-function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discreteValue) {
+function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discreteValue, easeLocal) {
   const first = stops[0];
   const last = stops[stops.length - 1];
   if (progress <= first.offset) return parseValue(first.value);
@@ -1423,7 +1424,10 @@ function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discre
     if (a === null || a === undefined || b === null || b === undefined) {
       return discreteValue(local < 0.5 ? prev.value : next.value);
     }
-    return mixValues(a, b, local);
+    // CSS Animations applies the timing function to the segment-local fraction
+    // between the two surrounding keyframes, so authored keyframes are hit exactly
+    // at their offsets under any timing function (including the default ease).
+    return mixValues(a, b, easeLocal ? easeLocal(local) : local);
   }
   return parseValue(last.value);
 }
@@ -1438,7 +1442,9 @@ function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discre
  * name-keyed object (lookups are case-insensitive; frames are
  * `[{ offset, declarations }]` with kebab-case string values, as produced by
  * `parseKeyframes`). Delay/iteration/direction/fill are honored via the air-style
- * sampler; the animation-level timing function eases each keyframe segment.
+ * sampler; the animation-level timing function eases the segment-local fraction
+ * between the two surrounding keyframes (CSS Animations per-segment easing, so
+ * intermediate keyframes are hit exactly at their offsets).
  * Animated `opacity`/`color`/`background-color`/`border-color` interpolate
  * numerically (colors premultiplied); `transform` interpolates component-wise
  * between parsed matrices, with mismatched/unparseable endpoints flipping
@@ -1446,7 +1452,7 @@ function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discre
  * keyframe endpoints synthesize from the static style values. Multiple comma
  * animations compose with later records winning per property.
  *
- * @param {{ style: object, keyframesOf?: *, timeMs: number, startMs?: number, viewport?: object, rootFontSize?: number }} input
+ * @param {{ style: object, keyframesOf?: *, timeMs: number, startMs?: number, viewport?: object, rootFontSize?: number, sideTables?: object, staticTransform?: * }} input
  * @returns {{ opacity?: number, transform?: number[], color?: number[], bgColor?: number[], borderColor?: number[] } | null}
  */
 export function sampleAnimatedStyle(input = {}) {
@@ -1478,6 +1484,26 @@ export function sampleAnimatedStyle(input = {}) {
   const currentColor = Array.isArray(style.color)
     ? { r: style.color[0], g: style.color[1], b: style.color[2], a: style.color[3] }
     : null;
+  // Static transform for missing-endpoint synthesis: an explicit `staticTransform`
+  // input wins, then the inline matrix, then a side-table `transformRef` — normalized
+  // styles carry the ref with `transform: null`, so the raw ref must resolve rather
+  // than defaulting to identity.
+  let resolvedStaticTransform = null;
+  try {
+    resolvedStaticTransform = normalizeMatrix(input.staticTransform);
+  } catch (_matrixError) {
+    resolvedStaticTransform = null;
+  }
+  if (!resolvedStaticTransform && style.transform !== undefined && style.transform !== null) {
+    resolvedStaticTransform = normalizeMatrix(style.transform);
+  }
+  if (!resolvedStaticTransform && style.transformRef !== undefined && style.transformRef !== null) {
+    try {
+      resolvedStaticTransform = normalizeMatrix(resolveSideRef(input.sideTables, 'transform', style.transformRef));
+    } catch (_refError) {
+      resolvedStaticTransform = null;
+    }
+  }
   let out = null;
   for (const spec of records) {
     if (!spec || typeof spec !== 'object') continue;
@@ -1492,25 +1518,28 @@ export function sampleAnimatedStyle(input = {}) {
       sampled = null;
     }
     if (!sampled || !Number.isFinite(sampled.progress)) continue;
+    const easeLocal = (local) => {
+      try {
+        const evaluated = evaluateTimingFunction(spec.timingFunction, local);
+        return Number.isFinite(evaluated) ? Math.min(1, Math.max(0, evaluated)) : local;
+      } catch (_timingError) {
+        // Keep the segment fraction when the timing spec cannot be evaluated.
+        return local;
+      }
+    };
     const applySegments = (prop, synthValue, parseValue, mixValues) => {
       const stops = keyframeStopsFor(frames, prop);
       if (!stops) return null;
       const full = stops.slice();
       if (full[0].offset > 0) full.unshift({ offset: 0, value: synthValue });
       if (full[full.length - 1].offset < 1) full.push({ offset: 1, value: synthValue });
-      let eased = sampled.progress;
-      try {
-        const evaluated = evaluateTimingFunction(spec.timingFunction, sampled.progress);
-        if (Number.isFinite(evaluated)) eased = evaluated;
-      } catch (_timingError) {
-        // Keep the directed progress when the timing spec cannot be evaluated.
-      }
       return interpolateAnimatedStops(
         full,
-        Math.min(1, Math.max(0, eased)),
+        Math.min(1, Math.max(0, sampled.progress)),
         parseValue,
         mixValues,
         parseValue,
+        easeLocal,
       );
     };
     const opacityStops = keyframeStopsFor(frames, 'opacity');
@@ -1530,7 +1559,7 @@ export function sampleAnimatedStyle(input = {}) {
     if (transformStops) {
       const value = applySegments(
         'transform',
-        style.transform !== undefined && style.transform !== null ? style.transform : 'none',
+        resolvedStaticTransform || 'none',
         (raw) => parseAnimatedTransform(raw, transformCtx),
         (a, b, f) => [
           a[0] + (b[0] - a[0]) * f,
@@ -3650,6 +3679,7 @@ export function buildRenderPlan(input = {}) {
         startMs: animationStartMs,
         viewport: { width: viewport.width, height: viewport.height },
         rootFontSize,
+        sideTables,
       });
     } catch (_sampleError) {
       animated = null;

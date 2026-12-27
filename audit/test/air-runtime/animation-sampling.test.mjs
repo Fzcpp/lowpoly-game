@@ -134,6 +134,47 @@ test('M639 sampleAnimatedStyle: direction, iteration and fill forwards are honor
   close(infinite.opacity, 0.25);
 });
 
+test('M639 sampleAnimatedStyle: easing is per segment, so intermediate keyframes hit exactly (default ease included)', () => {
+  const frames = new Map([['pulse', [
+    { offset: 0, declarations: { opacity: '0' } },
+    { offset: 0.5, declarations: { opacity: '1' } },
+    { offset: 1, declarations: { opacity: '0' } },
+  ]]]);
+  const base = { opacity: 0.3 };
+  const easeInMid = sampleAnimatedStyle({ style: { ...base, animation: 'pulse 2s ease-in' }, keyframesOf: frames, timeMs: 1000 });
+  assert.ok(easeInMid);
+  close(easeInMid.opacity, 1, 1e-6, 'ease-in at the 0.5 keyframe must reach the authored value');
+  const easeDefaultMid = sampleAnimatedStyle({ style: { ...base, animation: 'pulse 2s' }, keyframesOf: frames, timeMs: 1000 });
+  assert.ok(easeDefaultMid);
+  close(easeDefaultMid.opacity, 1, 1e-6, 'default ease at the 0.5 keyframe must reach the authored value');
+  const quarter = sampleAnimatedStyle({ style: { ...base, animation: 'pulse 2s ease-in' }, keyframesOf: frames, timeMs: 500 });
+  assert.ok(quarter);
+  assert.ok(quarter.opacity > 0 && quarter.opacity < 0.5, 'ease-in first half stays below the linear midpoint');
+});
+
+test('M639 buildRenderPlan: transform endpoint synthesis honors a side-table transformRef', () => {
+  const scene = makeScene({
+    opacity: 1,
+    animation: 'slide 2s linear',
+    transformRef: 7,
+  });
+  const slideFrames = new Map([['slide', [
+    { offset: 0.5, declarations: { transform: 'translateX(20px)' } },
+  ]]]);
+  const sideTables = { transforms: [] };
+  sideTables.transforms[7] = [1, 0, 0, 1, 7, 0];
+  const plan = buildRenderPlan({
+    root: scene.root,
+    styleOf: scene.styleOf,
+    layoutOf: scene.layoutOf,
+    keyframesOf: slideFrames,
+    animationTimeMs: 0,
+    sideTables,
+  });
+  const item = boxItemsFor(plan, 2)[0];
+  closeArray(item.matrix, [1, 0, 0, 1, 7, 0], 1e-6);
+});
+
 test('M639 sampleAnimatedStyle: provider shapes, unknown names and malformed input fall through to null', () => {
   const style = animatedStyle();
   assert.equal(sampleAnimatedStyle({ style, keyframesOf: null, timeMs: 0 }), null);
