@@ -35,11 +35,11 @@ was reproduced with a probe before editing.
   `appliedCount`/`skippedCount` accounting — perf-only, untouched.
 - **M650 F-A/F-B/F-C** (interior stencil ownership, shader CSS blend modes,
   backdrop cache/lifecycle policy): design missions, untouched.
-- **`applyFilterMatrix` explicit `alpha: null` → 0**: `readMetaAlpha` treats an
-  explicit null as "use descriptor alpha" only via `!== undefined`, so null
-  reaches `Number(null) === 0`. Left as-is: no in-repo caller passes null alpha,
-  and changing the explicit-vs-meta precedence is a contract decision. Noted here
-  for the next wave.
+- ~~**`applyFilterMatrix` explicit `alpha: null` → 0**~~ **CLOSED in round 2**
+  (review finding #3): explicit `undefined`/`null` now both mean "no explicit
+  alpha" in `readMetaAlpha`; descriptor `alpha: null` is missing (-> 1) on the
+  `buildFilterMatrix` stepwise path and both `descriptorFromMatrix` meta paths.
+  See the round-2 section below.
 - **`multiplyAffine2D` non-finite/short inputs**: pure math helper whose callers
   (`beginGroup` via `normalizeMatrix2D`) already fail closed; same disposition
   as M718. Untouched.
@@ -68,3 +68,40 @@ was reproduced with a probe before editing.
 - Real WebGL2 pixel behaviour of the ctx-forwarded tint/chain remains
   【未证实待验】 (no browser launched per mission rules; mock-GL uniform/draw
   records only).
+
+## Round 2 — rev-m826-r1 p2-4items (fix-then-merge follow-up)
+
+The r1 review found four small residuals against the round-1 contracts; all
+four were probe-reproduced on the round-1 tip (`605832f8`) before editing and
+are fixed below. `test/air-composite/m826-r2-review.test.mjs` adds **5 tests**
+(one per finding; #1 split filters/blur). Mutation check: with the three
+source files stashed back to the round-1 tip, all 5 new tests fail; restored,
+the directed suite is green again.
+
+| # | Finding | Fix |
+|---|---------|-----|
+| #1 | G3/G5 "present garbage fails closed" was overstated: `Number('')`/`Number([])`/`Number([0.5])`/`Number(true)` are finite, so `buildFilterState(..., {opacity: ''})` → alpha 0 (the silent-blank defect G3 meant to close) and `computeBackdropComposite` accepted `coverage: true` / string channels like `bg: ['1',…]`. | `strictFiniteNumber` gates before every finiteness check in the touched helpers. filters.mjs: genuine numbers and trimmed strictly-numeric strings pass (the pinned `offsets: ['0','0','1']` behaviour in `filters.test.mjs` stays green); `''`/whitespace/booleans/arrays/objects → NaN → `RangeError`. Applied to the `buildFilterState` opacity option, descriptor/step alpha reads, matrix/offset entries (`finiteStepArray`, `descriptorFromMatrix`, stepwise clone, `normalizeFilterOffset`), `finiteNumber` (hence `filterMatrixFor`), and `applyFilterMatrix` rgb/offset/alpha channels. blur.mjs: numbers-only variant (no string acceptance, keeps the module free of a filters dependency) applied to `computeBackdropComposite` channels/coverage/opacity and `runBackdropPass` opacity. |
+| #2 | `bg: null` / `tintColor: null` still crashed opaquely (`Cannot read properties of null (reading '0')`) — destructuring defaults cover only `undefined`, and G5's "missing (undefined/null)… default" wording read as covering it. | Null (and undefined) bg/tintColor arrays resolve to the zero arrays `[0,0,0,0]` via `safeBg`/`safeTintColor` in `computeBackdropComposite`; test-pinned (`bg:null → [0,0,0,0]`, `tintColor:null` leaves bg untouched). |
+| #3 | Descriptor-level `alpha: null` folded to 0 in `descriptorFromMatrix` and the `buildFilterMatrix` stepwise path (`!== undefined ? Number(...) : 1`), contradicting G3's "fails closed like descriptor/step alpha validation elsewhere"; only `applyFilterMatrix` explicit alpha:null was documented as deferred. | Both descriptor reads now use the step-level `!== undefined && !== null` rule (null → missing → 1). The deferred `applyFilterMatrix` explicit-alpha:null remainder is closed as well: `readMetaAlpha` treats explicit `undefined`/`null` identically ("no explicit alpha", descriptor alpha applies, else 1), and its result passes through `strictFiniteNumber` — `applyFilterMatrix(I, [1,1,1], undefined, null)` → `[1,1,1]` instead of `[0,0,0,0]`. |
+| #4 | `clip` alias not mirrored at the ctx layer: `apply()` accepts `clipRect ?? clip`, but `composite(ctx)` and `presentSegment` only copied `ctx.clipRect` (probe: ctx `clip: [0,0,10,10]` left the region unclipped). | Both merge sites now also copy `ctx.clip` / `presentCtx.clip` when neither `clipRect` nor `clip` is present in opts; precedence call opts (either key) > ctx clipRect > ctx clip. Region-probe pinned: ctx `clip: [0,0,20,20]` now yields region `[10,10,10,10]` exactly like `clipRect`. |
+
+### Round-2 verification (pure Node, worktree `wt-826/audit/`)
+
+- New tests: `test/air-composite/m826-r2-review.test.mjs` — **5 tests**,
+  all fail on the round-1 tip (mutation check above) and pass after the fix.
+- Directed suite: `node --test test/air-composite/*.test.mjs` =
+  **255/255 pass, exit 0** (250 round-1 + 5 new).
+- Caller regression: `test/air-runtime` + `test/air-assembly` =
+  **684/684 pass, exit 0** (unchanged count).
+- `test/air-web-boot`: 301/302, exit 1 — the same pre-existing wall-clock
+  flake the r1 review recorded (`m566 timer-dirty frame avg`, host load; the
+  suite does not import the touched blur/filter helpers). Not attributable to
+  this branch; not re-run to chase green.
+- Hygiene: `git diff --check` clean; 0 CR bytes in touched files; zero
+  `node:` imports in `src/air-composite/`; O(1) guards only (no new loops).
+- Real WebGL2 pixel behaviour remains 【未证实待验】 (mock-GL region/uniform
+  records only); no milestone hard-gate claim is made.
+
+Standing follow-ups unchanged: `premultiplied:false` + `opacity<1` fragment
+contract (M693 #1), opacity-0 early skip (M693 #3), M650 F-A/F-B/F-C designs.
+The explicit-`applyFilterMatrix`-alpha:null deferral is closed (finding #3).

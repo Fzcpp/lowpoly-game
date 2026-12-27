@@ -1689,7 +1689,15 @@ export function createBackdropBlurPass(options = {}) {
     if (ctx.sourceTexture !== undefined && mergedOpts.sourceTexture === undefined) {
       mergedOpts.sourceTexture = ctx.sourceTexture;
     }
-    if (ctx.clipRect !== undefined && mergedOpts.clipRect === undefined) mergedOpts.clipRect = ctx.clipRect;
+    if (ctx.clipRect !== undefined && mergedOpts.clipRect === undefined && mergedOpts.clip === undefined) {
+      mergedOpts.clipRect = ctx.clipRect;
+    }
+    // M826-r2 (#4): `apply()` accepts `clipRect ?? clip`; mirror the `clip`
+    // alias at the ctx layer so ctx hosts using the short name are not left
+    // unclipped. Precedence: call opts (either key) > ctx clipRect > ctx clip.
+    if (mergedOpts.clipRect === undefined && mergedOpts.clip === undefined && ctx.clip !== undefined) {
+      mergedOpts.clipRect = ctx.clip;
+    }
     for (const key of ['scrollX', 'scrollY', 'maskOffsetX', 'maskOffsetY']) {
       if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
     }
@@ -1805,6 +1813,10 @@ export function createBackdropBlurPass(options = {}) {
         }
         if (mergedOpts.clipRect === undefined && mergedOpts.clip === undefined && presentCtx && presentCtx.clipRect !== undefined) {
           mergedOpts.clipRect = presentCtx.clipRect;
+        }
+        // M826-r2 (#4): mirror the `clip` alias at the present-ctx layer too.
+        if (mergedOpts.clipRect === undefined && mergedOpts.clip === undefined && presentCtx && presentCtx.clip !== undefined) {
+          mergedOpts.clipRect = presentCtx.clip;
         }
         let result = null;
         let caught = null;

@@ -9,6 +9,8 @@ import {
 import { createBackdropBlurPass } from '../../src/air-composite/backdrop-blur-pass.mjs';
 import { createCompositePipeline } from '../../src/air-composite/composite-pipeline.mjs';
 import {
+  applyFilterMatrix,
+  buildFilterMatrix,
   buildFilterState,
   multiplyColorMatrices,
 } from '../../src/air-composite/filters.mjs';
