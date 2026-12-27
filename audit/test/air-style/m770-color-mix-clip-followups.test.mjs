@@ -30,11 +30,18 @@ test('M770 color-mix percentage rejects non-percentage math and accepts exponent
   assert.equal(parseColor('color-mix(in srgb, red calc(30), blue)'), null);
   // px-bearing math cannot be a percentage component
   assert.equal(parseColor('color-mix(in srgb, red calc(30% * 2px), blue)'), null);
+  // pure length-typed math is a length, not a percentage
+  assert.equal(parseColor('color-mix(in srgb, red calc(30px), blue)'), null);
+  assert.equal(parseColor('color-mix(in srgb, red calc(1em), blue)'), null);
+  assert.equal(parseColor('color-mix(in srgb, red calc(30% + 5px), blue)'), null);
   // negative percentage (literal or calc) stays invalid
   assert.equal(parseColor('color-mix(in srgb, red calc(-30%), blue)'), null);
   // exponent-notation percentage literals are CSS numbers
   closeColor(parseColor('color-mix(in srgb, red 3e1%, blue)'), { r: 0.3, g: 0, b: 0.7, a: 1 });
   closeColor(parseColor('color-mix(in srgb, red 1.5e1%, blue)'), { r: 0.15, g: 0, b: 0.85, a: 1 });
+  // uppercase exponent (CSS numbers are case-insensitive, as in hsl)
+  closeColor(parseColor('color-mix(in srgb, red 3E+1%, blue)'), { r: 0.3, g: 0, b: 0.7, a: 1 });
+  closeColor(parseColor('color-mix(in srgb, red 1E2%, blue)'), { r: 1, g: 0, b: 0, a: 1 });
 });
 
 test('M770 clip-path position accepts 3/4-value edge-offset forms', () => {
@@ -61,6 +68,19 @@ test('M770 clip-path position accepts 3/4-value edge-offset forms', () => {
   assert.equal(parseClipPath('circle(20px at left 10px right 5px top)'), null);
   assert.equal(parseClipPath('circle(20px at left 10px bottom 20px right)'), null);
   assert.equal(parseClipPath('circle(20px at 10px top bottom)'), null);
+  // bare `center` pairs with the opposite-axis edge form (either order)
+  const centerX = resolveClipPath(parseClipPath('circle(20px at center left 10px)'), box);
+  closeNum(centerX.centerX, 10);
+  closeNum(centerX.centerY, 50);
+  const centerY = resolveClipPath(parseClipPath('circle(20px at center top 10px)'), box);
+  closeNum(centerY.centerX, 100);
+  closeNum(centerY.centerY, 10);
+  // two bare centers cover both axes without an offset pair
+  const bothCenter = resolveClipPath(parseClipPath('circle(20px at center center)'), box);
+  closeNum(bothCenter.centerX, 100);
+  closeNum(bothCenter.centerY, 50);
+  assert.equal(parseClipPath('circle(20px at center center top)'), null);
+  assert.equal(parseClipPath('circle(20px at center left 10px right 5px)'), null);
 });
 
 test('M770 resolveClipPath inset round without slash resolves vertical radii on the height axis', () => {

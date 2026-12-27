@@ -39,6 +39,22 @@ function isPercentTokenText(text) {
   return NUMERIC_TOKEN_RE.test(text.slice(0, -1).trim());
 }
 
+// A math percentage for color-mix must be percentage-dimensioned: every
+// numeric term carries `%` or is unitless, and at least one term carries `%`.
+// Pure length terms (`30px`, `1em`) and mixed `%`+length terms are lengths,
+// not <percentage>s; evaluateCalc still validates the full expression shape.
+function hasOnlyPercentageMathTerms(text) {
+  const re = /(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?([a-z%]*)/gi;
+  let sawPercent = false;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const unit = m[1].toLowerCase();
+    if (unit === '%') sawPercent = true;
+    else if (unit !== '') return false;
+  }
+  return sawPercent;
+}
+
 function parseColorMixPercentToken(token) {
   if (typeof token !== 'string') return null;
   const tok = token.trim();
@@ -46,7 +62,7 @@ function parseColorMixPercentToken(token) {
     const n = Number(tok.slice(0, -1));
     return Number.isFinite(n) ? n : null;
   }
-  if (/^(?:calc|clamp|min|max)\(/i.test(tok)) {
+  if (/^(?:calc|clamp|min|max)\(/i.test(tok) && hasOnlyPercentageMathTerms(tok)) {
     const res = evaluateCalc(tok, { percentBase: 100, parentFontSize: 16, rootFontSize: 16, viewport: { width: 0, height: 0 } });
     if (!res || res.unit !== 'px' || !Number.isFinite(res.value)) return null;
     return res.value;
@@ -193,7 +209,7 @@ function parseFunctionalColor(text) {
   return rgba(r, g, b, a);
 }
 
-const NUMERIC_TOKEN_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/;
+const NUMERIC_TOKEN_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
 
 function parseAlphaToken(token) {
   const t = String(token).trim().toLowerCase();
@@ -2722,17 +2738,19 @@ function parseClipPosition(tokens) {
     return { x: a, y: b };
   }
   // 3/4-value <position>: one or two edge-keyword + offset pairs, the remaining
-  // axis bare (keyword or handled pair). `center` never takes an offset.
+  // axis bare (edge keyword or `center`). `center` never takes an offset, and
+  // a bare `center` fills whichever axis the paired edge keyword does not
+  // occupy — so it is deferred until both edge items are assigned
+  // (`center left 10px` puts center on y, `center top 10px` on x).
   let x = null;
   let y = null;
+  let centers = 0;
   let i = 0;
   while (i < tokens.length) {
     const kw = kwOf(tokens[i]);
     if (!kw) return null;
     if (kw.value === 'center') {
-      if (x === null) x = kw;
-      else if (y === null) y = kw;
-      else return null;
+      centers += 1;
       i += 1;
       continue;
     }
@@ -2747,6 +2765,12 @@ function parseClipPosition(tokens) {
       y = item;
     }
     i += off ? 2 : 1;
+  }
+  if (centers > 0) {
+    if (centers !== 1) return null;
+    if (x === null && y !== null) x = center();
+    else if (y === null && x !== null) y = center();
+    else return null;
   }
   if (x === null || y === null) return null;
   return { x, y };
