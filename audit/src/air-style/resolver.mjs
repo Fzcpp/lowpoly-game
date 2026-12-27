@@ -3085,7 +3085,111 @@ function bagSnapMatches(bag, snap) {
   return i === snap.keys.length;
 }
 
-function captureNodeInputs(node) {
+function isArrayLikeKids(v) {
+  return !!v && (typeof v === 'object' || typeof v === 'function')
+    && typeof v.length === 'number' && Number.isFinite(v.length) && v.length >= 0;
+}
+
+function kidListOf(node) {
+  try {
+    if (isArrayLikeKids(node.childNodes)) return node.childNodes;
+    if (isArrayLikeKids(node.children)) return node.children;
+  } catch { /* snapshot fails closed in caller */ }
+  return null;
+}
+
+function captureSiblingFingerprint(node, after) {
+  const out = [];
+  try {
+    const parent = node.parentNode;
+    if (!parent || typeof parent !== 'object') return out;
+    const kids = kidListOf(parent);
+    if (!kids) return out;
+    const len = Math.min(kids.length, 1000000);
+    let idx = -1;
+    for (let i = 0; i < len; i++) {
+      if (kids[i] === node) { idx = i; break; }
+    }
+    if (idx < 0) return out;
+    if (after) {
+      for (let i = idx + 1; i < len; i++) if (isElementNode(kids[i])) out.push(kids[i]);
+    } else {
+      for (let i = 0; i < idx; i++) if (isElementNode(kids[i])) out.push(kids[i]);
+    }
+  } catch {
+    return null;
+  }
+  return out;
+}
+
+function lightNodeFingerprint(node) {
+  try {
+    const cls = typeof node.className === 'string' ? node.className : '';
+    const tag = typeof node.tagName === 'string' ? node.tagName : '';
+    let idPart = '';
+    if (node.id !== null && typeof node.id === 'object') idPart = '?';
+    else if (node.id !== undefined && node.id !== null) idPart = String(node.id);
+    let hid = '';
+    const attrs = node.attributes;
+    if (attrs && typeof attrs === 'object') {
+      const parts = [];
+      if (typeof attrs.forEach === 'function' && typeof attrs.get === 'function') {
+        attrs.forEach((v, k) => {
+          if (v !== null && typeof v === 'object' || typeof v === 'function') return;
+          parts.push(`${k}=${v}`);
+        });
+      } else {
+        for (const k in attrs) {
+          if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
+          const v = attrs[k];
+          if (v !== null && typeof v === 'object' || typeof v === 'function') continue;
+          parts.push(`${k}=${v}`);
+        }
+      }
+      parts.sort();
+      hid = parts.join('|');
+    }
+    return `${tag}#${idPart}.${cls}@${hid}`;
+  } catch {
+    return null;
+  }
+}
+
+function captureDescendantFingerprint(node) {
+  const out = [];
+  let budget = 100000;
+  const seen = new Set([node]);
+  const stack = [];
+  const pushKids = (host) => {
+    const kids = kidListOf(host);
+    if (!kids) return;
+    const len = Math.min(kids.length, 1000000);
+    for (let i = len - 1; i >= 0; i--) stack.push(kids[i]);
+  };
+  try {
+    pushKids(node);
+    while (stack.length > 0 && budget > 0) {
+      budget -= 1;
+      const cur = stack.pop();
+      if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+      seen.add(cur);
+      if (!isElementNode(cur)) {
+        pushKids(cur);
+        continue;
+      }
+      const fp = lightNodeFingerprint(cur);
+      if (fp === null) return null;
+      out.push(fp);
+      pushKids(cur);
+    }
+  } catch {
+    return null;
+  }
+  if (stack.length > 0) return null;
+  return out;
+}
+
+function captureNodeInputs(node, needSiblingSnap = false, needDescSnap = false) {
   if (!node || typeof node !== 'object') return null;
   try {
     const style = node.style;
@@ -3111,6 +3215,14 @@ function captureNodeInputs(node) {
       attrMapVals: null,
       pseudoArr: null,
       kidsLen: Array.isArray(node.childNodes) ? node.childNodes.length : -1,
+      kidsSrc: (() => { try { if (isArrayLikeKids(node.childNodes)) return Array.isArray(node.childNodes) ? 'childNodes' : 'childNodesAL'; if (isArrayLikeKids(node.children)) return 'children'; } catch { return 'none'; } return 'none'; })(),
+      kidsChildrenLen: (() => { try { return isArrayLikeKids(node.children) ? node.children.length : -1; } catch { return -1; } })(),
+      childNodesLenAL: (() => { try { return isArrayLikeKids(node.childNodes) ? node.childNodes.length : -1; } catch { return -1; } })(),
+      prevSibs: null,
+      prevSibPs: null,
+      nextSibs: null,
+      nextSibPs: null,
+      descFp: null,
     };
     if (style && typeof style === 'object') {
       const keys = [];
@@ -3177,9 +3289,80 @@ function captureNodeInputs(node) {
       ps.sort();
       snap.pseudoArr = ps;
     }
+    if (needSiblingSnap) {
+      const sibs = captureSiblingFingerprint(node, false);
+      if (sibs === null) return null;
+      snap.prevSibs = sibs;
+      const fps = [];
+      for (let i = 0; i < sibs.length; i++) {
+        const fp = lightNodeFingerprint(sibs[i]);
+        if (fp === null) return null;
+        fps.push(fp);
+      }
+      snap.prevSibPs = fps;
+      const nsibs = captureSiblingFingerprint(node, true);
+      if (nsibs === null) return null;
+      snap.nextSibs = nsibs;
+      const nfps = [];
+      for (let i = 0; i < nsibs.length; i++) {
+        const fp = lightNodeFingerprint(nsibs[i]);
+        if (fp === null) return null;
+        nfps.push(fp);
+      }
+      snap.nextSibPs = nfps;
+    }
+    if (needDescSnap) {
+      const desc = captureDescendantFingerprint(node);
+      if (desc === null) return null;
+      snap.descFp = desc;
+    }
     return snap;
   } catch {
     return null;
+  }
+}
+
+function nodeMatchesSuffix(node, snap) {
+  try {
+    if (snap.kidsSrc === 'childNodes') {
+      if (!Array.isArray(node.childNodes) || node.childNodes.length !== snap.kidsLen) return false;
+    } else if (snap.kidsSrc === 'childNodesAL') {
+      if (!isArrayLikeKids(node.childNodes) || node.childNodes.length !== snap.childNodesLenAL) return false;
+    } else if (snap.kidsSrc === 'children') {
+      if (isArrayLikeKids(node.childNodes)) return false;
+      if (!isArrayLikeKids(node.children) || node.children.length !== snap.kidsChildrenLen) return false;
+    } else if (snap.kidsSrc !== 'none') {
+      return false;
+    }
+    if (snap.prevSibs !== null && snap.prevSibs !== undefined) {
+      const sibs = captureSiblingFingerprint(node, false);
+      if (sibs === null) return false;
+      if (sibs.length !== snap.prevSibs.length) return false;
+      for (let i = 0; i < sibs.length; i++) {
+        if (sibs[i] !== snap.prevSibs[i]) return false;
+        if (lightNodeFingerprint(sibs[i]) !== snap.prevSibPs[i]) return false;
+      }
+    }
+    if (snap.nextSibs !== null && snap.nextSibs !== undefined) {
+      const sibs = captureSiblingFingerprint(node, true);
+      if (sibs === null) return false;
+      if (sibs.length !== snap.nextSibs.length) return false;
+      for (let i = 0; i < sibs.length; i++) {
+        if (sibs[i] !== snap.nextSibs[i]) return false;
+        if (lightNodeFingerprint(sibs[i]) !== snap.nextSibPs[i]) return false;
+      }
+    }
+    if (snap.descFp !== null && snap.descFp !== undefined) {
+      const desc = captureDescendantFingerprint(node);
+      if (desc === null) return false;
+      if (desc.length !== snap.descFp.length) return false;
+      for (let i = 0; i < desc.length; i++) {
+        if (desc[i] !== snap.descFp[i]) return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -3292,7 +3475,8 @@ function nodeMatchesInputs(node, snap) {
     }
 
     const kids = Array.isArray(node.childNodes) ? node.childNodes.length : -1;
-    return kids === snap.kidsLen;
+    if (kids !== snap.kidsLen) return false;
+    return nodeMatchesSuffix(node, snap);
   } catch {
     return false;
   }
@@ -4005,6 +4189,80 @@ function maxSpecificityList(selectors) {
 /**
  * StyleResolver: rule cascade + computed StyleRecord cache.
  */
+const STRUCTURAL_PSEUDOS = new Set([
+  'first-child', 'last-child', 'only-child',
+  'first-of-type', 'last-of-type', 'only-of-type',
+  'nth-child', 'nth-last-child', 'nth-of-type', 'nth-last-of-type',
+  'empty', 'root',
+]);
+
+function selectorNeedsSibling(simples) {
+  if (!Array.isArray(simples)) return false;
+  for (const s of simples) {
+    if (!s || typeof s !== 'object') continue;
+    if (s.kind === 'pseudo' && STRUCTURAL_PSEUDOS.has(s.name)) return true;
+    if (s.kind === 'pseudo' && s.name === 'has') return true;
+    if (Array.isArray(s.selectors)) {
+      for (const inner of s.selectors) if (selectorNeedsSibling(inner && inner.simples)) return true;
+    }
+    if (Array.isArray(s.of)) {
+      for (const inner of s.of) {
+        if (inner && Array.isArray(inner.parts)) {
+          for (const p of inner.parts) if (selectorNeedsSibling(p && p.simples)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function needsSiblingSnapshot(rules, pseudoRules) {
+  const scan = (list) => {
+    if (!Array.isArray(list)) return false;
+    for (const r of list) {
+      const sels = r && r.ast && Array.isArray(r.ast.selectors) ? r.ast.selectors : null;
+      if (!sels) continue;
+      for (const cx of sels) {
+        if (!cx || !Array.isArray(cx.combinators)) continue;
+        for (const c of cx.combinators) if (c === '+' || c === '~') return true;
+        if (Array.isArray(cx.parts)) {
+          for (const part of cx.parts) if (selectorNeedsSibling(part && part.simples)) return true;
+        }
+      }
+    }
+    return false;
+  };
+  return scan(rules) || scan(pseudoRules);
+}
+
+function needsDescendantSnapshot(rules, pseudoRules) {
+  const simplesHas = (simples) => {
+    if (!Array.isArray(simples)) return false;
+    for (const s of simples) {
+      if (s && s.kind === 'pseudo' && s.name === 'has') return true;
+      if (s && Array.isArray(s.selectors)) {
+        for (const inner of s.selectors) {
+          if (inner && Array.isArray(inner.simples) && simplesHas(inner.simples)) return true;
+        }
+      }
+    }
+    return false;
+  };
+  const scan = (list) => {
+    if (!Array.isArray(list)) return false;
+    for (const r of list) {
+      const sels = r && r.ast && Array.isArray(r.ast.selectors) ? r.ast.selectors : null;
+      if (!sels) continue;
+      for (const cx of sels) {
+        if (!cx || !Array.isArray(cx.parts)) continue;
+        for (const part of cx.parts) if (simplesHas(part && part.simples)) return true;
+      }
+    }
+    return false;
+  };
+  return scan(rules) || scan(pseudoRules);
+}
+
 export class StyleResolver {
   constructor(options = {}) {
     this._defaultFontSize = typeof options.defaultFontSize === 'number' && options.defaultFontSize > 0 ? options.defaultFontSize : 16;
@@ -4025,6 +4283,8 @@ export class StyleResolver {
     this._contextMemo = new Map();
     this._preparedMemo = new WeakMap();
     this._negPseudoMemo = new Map();
+    this._needSiblingSnap = false;
+    this._needDescSnap = false;
     this._passDepth = 0;
     this._queryCtx = null;
     this._queryCtxBusy = false;
@@ -4129,6 +4389,8 @@ export class StyleResolver {
     pseudoParsed.sort((a, b) => (a.order - b.order) || (a.index - b.index));
     this._rules = parsed;
     this._pseudoRules = pseudoParsed;
+    this._needSiblingSnap = needsSiblingSnapshot(parsed, pseudoParsed);
+    this._needDescSnap = needsDescendantSnapshot(parsed, pseudoParsed);
     this._cache.clear();
     this._pseudoCache.clear();
     this._tables = createSideTables();
@@ -4681,8 +4943,8 @@ export class StyleResolver {
     const pseudoTag = pseudoElement || '';
     const parentFp = parentEntry ? parentEntry.inheritedFingerprint : '';
     const stateKey = `${ctx.contextKey}|${pseudoKey}|${parentFp}`;
-    const snap = knownSnap !== undefined ? knownSnap : captureNodeInputs(node);
-    const childrenRef = Array.isArray(node.childNodes) ? node.childNodes : null;
+    const snap = knownSnap !== undefined ? knownSnap : captureNodeInputs(node, this._needSiblingSnap, this._needDescSnap);
+    const childrenRef = Array.isArray(node.childNodes) ? node.childNodes : (isArrayLikeKids(node.children) ? node.children : null);
 
     const byNode = this._entryMemo.get(node);
     if (byNode && snap) {
@@ -4817,7 +5079,7 @@ export class StyleResolver {
       }
     }
     const pseudoKey = nodePseudoKeyFast(ctx.pseudoStates, node, ctx);
-    const snap = captureNodeInputs(node);
+    const snap = captureNodeInputs(node, this._needSiblingSnap, this._needDescSnap);
     const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap);
     this._cache.set(node, entry);
     ctx.styles.set(node, entry.record);
@@ -4994,7 +5256,7 @@ export class StyleResolver {
         return cached;
       }
 
-      const nodeSnap = captureNodeInputs(node);
+      const nodeSnap = captureNodeInputs(node, this._needSiblingSnap, this._needDescSnap);
       const negKey = nodeSnap ? `${ctx.contextKey}|${pseudoKey}` : null;
       if (negKey !== null) {
         const byPseudoNeg = this._negPseudoMemo.get(node);
@@ -5105,7 +5367,7 @@ export class StyleResolver {
       }
       this.invalidate(node);
     }
-    const snap = captureNodeInputs(node);
+    const snap = captureNodeInputs(node, this._needSiblingSnap, this._needDescSnap);
     const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap);
     this._cache.set(node, entry);
     ctx.styles.set(node, entry.record);
