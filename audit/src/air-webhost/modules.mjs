@@ -916,6 +916,29 @@ function tokenizeModuleSource(source) {
           const top = delimStack.length > 0 ? delimStack[delimStack.length - 1] : null;
           if (top && top.type === 'brace' && top.switchBlock === true) pendingCase.push(nest);
         }
+        if ((token.value === 'import' || token.value === 'export')
+          && !(prev && prev.type === 'punct' && (prev.value === '.' || prev.value === '?.'))) {
+          const frame = memberFrameTop();
+          const prevIsModifier = isMemberModifier(prev) || isPunctToken(prev, '*') || isPunctToken(prev, '#');
+          const prevIsSeparator = prev && prev.type === 'punct'
+            && (prev.value === '{' || prev.value === ',' || prev.value === ';');
+          const prevIsReturn = frame && prev && prev.type === 'punct' && prev.value === '}';
+          if (frame && frame.memberState
+            && ((frame.memberState === 'start' || frame.memberState === 'afterMember')
+              || (frame.memberState === 'nameSeen' && prevIsModifier)
+              || (frame.memberState === 'value' && frame.scopeKind === 'class' && token.lineBreakBefore
+                && !prevIsModifier
+                && !(prev && prev.type === 'punct' && CONTINUATION_PRECEDER_PUNCT.has(prev.value))
+                && !(prev && prev.type === 'ident' && CONTINUATION_PRECEDER_KEYWORDS.has(prev.value)))
+              || ((frame.memberState === 'inMethod' || frame.memberState === 'inStaticBlock'
+                || frame.memberState === 'computedKey') && prevIsSeparator))
+            && token.templateId === 0) {
+            token.memberName = true;
+          }
+          if (!token.memberName && prevIsReturn && frame && frame.memberState === 'start') {
+            token.memberName = true;
+          }
+        }
         finishToken(token);
         i = j;
         sawBreak = false;
@@ -1143,7 +1166,8 @@ function scanModuleSyntax(tokens) {
   const importMetaRanges = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (tok.type !== 'ident' || tok.value !== 'import' || isAfterDot(tokens, i)) continue;
+    if (tok.type !== 'ident' || tok.value !== 'import' || tok.memberName === true || isAfterDot(tokens, i)) continue;
+    if (isPunctToken(tokens[i - 1], '#')) continue;
     const next = tokens[i + 1];
     if (!next) continue;
     if (isPunctToken(next, '.')) {
@@ -1164,7 +1188,7 @@ function scanModuleSyntax(tokens) {
   }
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (tok.type !== 'ident' || tok.value !== 'export' || isAfterDot(tokens, i)) continue;
+    if (tok.type !== 'ident' || tok.value !== 'export' || tok.memberName === true || isAfterDot(tokens, i)) continue;
     if (isDeclarationToken(tok)) {
       hasExport = true;
       break;
@@ -1233,7 +1257,8 @@ export function detectModuleImportsExports(source) {
   const tokens = rawTokens.slice().sort((a, b) => a.start - b.start);
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (tok.type !== 'ident' || tok.value !== 'import' || isAfterDot(tokens, i)) continue;
+    if (tok.type !== 'ident' || tok.value !== 'import' || tok.memberName === true || isAfterDot(tokens, i)) continue;
+    if (isPunctToken(tokens[i - 1], '#')) continue;
     const next = tokens[i + 1];
     if (!next) continue;
     if (isPunctToken(next, '.')) {
@@ -1247,7 +1272,7 @@ export function detectModuleImportsExports(source) {
   }
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (tok.type !== 'ident' || tok.value !== 'export' || isAfterDot(tokens, i)) continue;
+    if (tok.type !== 'ident' || tok.value !== 'export' || tok.memberName === true || isAfterDot(tokens, i)) continue;
     const next = tokens[i + 1];
     if (!next) continue;
     if (isPunctToken(next, '{') || isPunctToken(next, '*') || isIdentToken(next)) {
