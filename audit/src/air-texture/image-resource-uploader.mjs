@@ -422,6 +422,7 @@ export function createImageResourceUploader(options = {}) {
       existing.height = normalized.height;
       existing.image = normalized.image;
       existing.fingerprint = fingerprint;
+      existing.lastDecoded = rawEntry;
       existing.generation = generation;
       existing.pinnedExplicit = sourceOrigin === 'explicit';
       existing.fromDoc = sourceOrigin === 'doc';

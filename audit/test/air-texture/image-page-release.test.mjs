@@ -675,6 +675,69 @@ test('an explicit entry whose src is also in the doc cache is not clobbered by a
   assert.equal(uploader.has('a.png'), true);
 });
 
+test('no-override update after a dimension-changing pixel replacement keeps the replacement bytes', () => {
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl });
+  const uploader = createImageResourceUploader({ textureManager: tm });
+
+  const first = uploader.upload('p.png', pixelsEntry('p.png', 2, 2, 10));
+  const second = uploader.updateImageTexture(first.page, pixelsEntry('p.png', 4, 4, 99));
+  assert.equal(second.width, 4);
+  assert.equal(second.height, 4);
+  assert.equal(second.page, first.page);
+  const handleAfterReplace = uploader.getTextureHandle(first.page);
+  assert.equal(handleAfterReplace.backing[0], 99);
+
+  const third = uploader.updateImageTexture(first.page);
+  assert.equal(third.page, first.page);
+  assert.equal(third.width, 4, 'no-override update must not revert to the pre-replacement 2x2 dims');
+  assert.equal(third.height, 4);
+  assert.equal(uploader.getTextureHandle(first.page).backing[0], 99, 'live bytes stay the replacement bytes');
+  assert.equal(uploader.get('p.png').width, 4);
+});
+
+test('no-override update after a source replacement via upload keeps the replacement image', () => {
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl });
+  const uploader = createImageResourceUploader({ textureManager: tm });
+  const imgA = { native: 'A' };
+  const imgB = { native: 'B' };
+
+  const first = uploader.upload('s.png', { image: imgA, width: 2, height: 2, src: 's.png' });
+  const second = uploader.upload('s.png', { image: imgB, width: 3, height: 3, src: 's.png' });
+  assert.equal(second.page, first.page);
+  assert.equal(second.image, imgB);
+  assert.equal(second.width, 3);
+
+  const third = uploader.updateImageTexture(first.page);
+  assert.equal(third.page, first.page);
+  assert.equal(third.image, imgB, 'no-override update must not resurrect the superseded image handle');
+  assert.equal(third.width, 3);
+  assert.equal(third.height, 3);
+  assert.equal(uploader.get('s.png').image, imgB);
+});
+
+test('no-override update after a source-to-pixel kind switch keeps the pixel replacement', () => {
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl });
+  const uploader = createImageResourceUploader({ textureManager: tm });
+  const srcImg = { native: 'src' };
+
+  const first = uploader.upload('x.png', { image: srcImg, width: 2, height: 2, src: 'x.png' });
+  const second = uploader.updateImageTexture(first.page, pixelsEntry('x.png', 3, 3, 55));
+  assert.equal(second.page, first.page);
+  assert.equal(second.width, 3);
+  assert.equal(second.height, 3);
+  assert.equal(uploader.getTextureHandle(first.page).backing[0], 55);
+
+  const third = uploader.updateImageTexture(first.page);
+  assert.equal(third.page, first.page);
+  assert.equal(third.width, 3, 'no-override update must not revert to the pre-switch 2x2 dims');
+  assert.equal(third.height, 3);
+  assert.equal(uploader.getTextureHandle(first.page).backing[0], 55, 'live bytes stay the pixel replacement');
+  assert.notEqual(third.image, srcImg, 'the superseded source handle must not be republished');
+});
+
 test('releasePage after dispose: malformed tokens throw DISPOSED, valid tokens return false', () => {
   const manager = makeFakeManager();
   const doc = makeFakeDoc({ 'a.png': decodedEntry('a.png', 1, 1) });
