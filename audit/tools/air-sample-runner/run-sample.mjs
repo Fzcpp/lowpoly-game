@@ -13,7 +13,10 @@
  *     runtimeErrors / runtimeErrorCount / webhostErrorCount)
  *   - live page DOM probe (`window.__airSampleProbe()`)
  *   - CDP `Runtime.consoleAPICalled` errors + `Runtime.exceptionThrown` page errors
- *   - `Page.captureScreenshot` PNG bytes
+ *   - `Page.captureScreenshot` PNG bytes (M566: captured on a presented frame, retried after
+ *     another rAF when empty/throwing, then falling back to the AIR screen canvas
+ *     `toDataURL('image/png')`; the runner URL requests `preserve-drawing-buffer=1` so the
+ *     boot WebGL2 context keeps its last frame readable for webgl2-3d games)
  * The runner viewport `--width/--height/--dpr` is applied to Chrome itself
  * (`--force-device-scale-factor=<dpr>` + `Emulation.setDeviceMetricsOverride`) as well as to the
  * page config. Evidence fails closed: missing / failed game scripts (`diagnostics.scripts.failed`
@@ -49,6 +52,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startSampleServer, validateGameId, resolveGameSiteDir, AUDIT_ROOT } from './serve-sample.mjs';
+import { captureSampleScreenshot } from './screenshot.mjs';
 import { resolveCdpWebSocketCtor } from './ws-client.mjs';
 import {
   resolveChromePath,
@@ -577,9 +581,31 @@ export function buildSampleReport(captured = {}, options = {}) {
   }
 
   const screenshotBytes = cap.screenshotBytes instanceof Uint8Array ? cap.screenshotBytes : null;
+  const shotMeta = isObjectLike(cap.screenshot) ? cap.screenshot : {};
+  const screenshotVia = typeof cap.screenshotVia === 'string'
+    ? cap.screenshotVia
+    : (typeof shotMeta.via === 'string' ? shotMeta.via : null);
+  const attemptsRaw = Number(cap.screenshotAttempts !== undefined ? cap.screenshotAttempts : shotMeta.attempts);
+  const screenshotAttempts = Number.isFinite(attemptsRaw) && attemptsRaw > 0 ? Math.trunc(attemptsRaw) : 0;
+  const errorsSource = Array.isArray(cap.screenshotErrors)
+    ? cap.screenshotErrors
+    : (Array.isArray(shotMeta.errors) ? shotMeta.errors : []);
+  const screenshotErrors = errorsSource.slice(0, 8).map((entry) => String(entry).slice(0, 240));
   const screenshot = screenshotBytes && screenshotBytes.byteLength > 0
-    ? { present: true, byteLength: screenshotBytes.byteLength }
-    : { present: false, byteLength: 0 };
+    ? {
+      present: true,
+      byteLength: screenshotBytes.byteLength,
+      via: screenshotVia,
+      attempts: screenshotAttempts,
+      errors: screenshotErrors,
+    }
+    : {
+      present: false,
+      byteLength: 0,
+      via: screenshotVia,
+      attempts: screenshotAttempts,
+      errors: screenshotErrors,
+    };
   if (!screenshot.present) {
     reasons.push('screenshot missing or empty (fail-closed)');
     failures.push('screenshot');
@@ -711,6 +737,7 @@ export async function captureSampleInChrome(options, deps = {}) {
     sample: null,
     probe: null,
     screenshotBytes: null,
+    screenshot: null,
     consoleMessages: [],
     pageErrors: [],
     chromeVersion: null,
@@ -873,20 +900,31 @@ export async function captureSampleInChrome(options, deps = {}) {
     }
     partial.probe = probe;
 
-    // Screenshot after a compositor-presented frame.
+    // Screenshot after a compositor-presented frame (retry + canvas toDataURL fallback).
+    // Capture provenance (`via`, `attempts`, `errors`) travels into the report so a fallback
+    // rescue or a fail-closed empty capture is auditable instead of silently swallowed.
     let screenshotBytes = null;
+    let screenshotMeta = { via: null, attempts: 0, errors: [] };
     try {
-      await cdp.send('Runtime.evaluate', {
-        expression: 'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
-        awaitPromise: true,
-        returnByValue: true,
-      }, sessionId);
-      const shotRes = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true }, sessionId);
-      screenshotBytes = shotRes && shotRes.data ? new Uint8Array(Buffer.from(shotRes.data, 'base64')) : null;
-    } catch {
+      const shot = await captureSampleScreenshot(cdp, sessionId);
+      screenshotBytes = shot && shot.bytes instanceof Uint8Array && shot.bytes.byteLength > 0 ? shot.bytes : null;
+      if (shot && typeof shot === 'object') {
+        screenshotMeta = {
+          via: typeof shot.via === 'string' ? shot.via : null,
+          attempts: typeof shot.attempts === 'number' && Number.isFinite(shot.attempts) ? shot.attempts : 0,
+          errors: Array.isArray(shot.errors) ? shot.errors.slice(0, 8) : [],
+        };
+      }
+    } catch (err) {
       screenshotBytes = null;
+      screenshotMeta = {
+        via: null,
+        attempts: 0,
+        errors: [err && err.message ? String(err.message) : String(err)],
+      };
     }
     partial.screenshotBytes = screenshotBytes;
+    partial.screenshot = screenshotMeta;
 
     // Re-poll the live sample after the screenshot wait so post-ready runtime failures
     // (e.g. a game loop that throws on a later frame) are collected before the report.
@@ -915,6 +953,7 @@ export async function captureSampleInChrome(options, deps = {}) {
       sample,
       probe,
       screenshotBytes,
+      screenshot: screenshotMeta,
       consoleMessages,
       pageErrors,
       timedOut,
@@ -929,6 +968,7 @@ export async function captureSampleInChrome(options, deps = {}) {
           sample: partial.sample ?? err.partial.sample ?? null,
           probe: partial.probe ?? err.partial.probe ?? null,
           screenshotBytes: partial.screenshotBytes ?? err.partial.screenshotBytes ?? null,
+          screenshot: partial.screenshot ?? err.partial.screenshot ?? null,
           consoleMessages: partial.consoleMessages.length ? [...partial.consoleMessages] : (err.partial.consoleMessages || []),
           pageErrors: partial.pageErrors.length ? [...partial.pageErrors] : (err.partial.pageErrors || []),
           chromeVersion: partial.chromeVersion ?? err.partial.chromeVersion ?? null,
@@ -949,7 +989,7 @@ export async function captureSampleInChrome(options, deps = {}) {
   }
 }
 
-function buildRunnerUrl(serverUrl, options) {
+export function buildRunnerUrl(serverUrl, options) {
   const params = new URLSearchParams();
   if (options.gameId) params.set('game', options.gameId);
   params.set('width', String(positiveInt(options.width, DEFAULT_RUNNER_VIEWPORT.width)));
@@ -958,6 +998,7 @@ function buildRunnerUrl(serverUrl, options) {
   params.set('min-frames', String(positiveInt(options.minFrames, DEFAULT_MIN_FRAMES)));
   params.set('timeout-ms', String(positiveInt(options.timeoutMs, DEFAULT_RUNNER_TIMEOUT_MS)));
   params.set('script-errors', options.scriptErrors === 'record' ? 'record' : 'throw');
+  params.set('preserve-drawing-buffer', options.preserveDrawingBuffer === false ? '0' : '1');
   return `${serverUrl.replace(/\/+$/, '')}/runner?${params.toString()}`;
 }
 
@@ -1062,6 +1103,7 @@ export async function runSample(options = {}, deps = {}) {
       sample: (captured && captured.sample) || null,
       probe: (captured && captured.probe) || null,
       screenshotBytes: screenshotBytesOut,
+      screenshot: (captured && captured.screenshot) || null,
       consoleMessages: (captured && captured.consoleMessages) || [],
       pageErrors: (captured && captured.pageErrors) || [],
       timedOut: captured && captured.timedOut === true,
@@ -1077,6 +1119,7 @@ export async function runSample(options = {}, deps = {}) {
       sample: partial.sample || null,
       probe: partial.probe || null,
       screenshotBytes: partial.screenshotBytes || null,
+      screenshot: partial.screenshot || null,
       consoleMessages: Array.isArray(partial.consoleMessages) ? partial.consoleMessages : [],
       pageErrors: Array.isArray(partial.pageErrors) ? partial.pageErrors : [],
       timedOut: partial.timedOut === true,
