@@ -682,14 +682,12 @@ export function createAirInputBridge(options = {}) {
   let externalFocusPairDepth = 0;
   // M722：Space keydown 记下待激活元素，keyup 时（未被阻止且焦点未易主）才合成 click。
   let spacePressPending = null;
-  // M909：键盘按下集（按压身份 -> {key, code, seq}）与 keypress 合成名额。
-  // 身份键：规范化 code 非空取 code，否则取 key；keyup 未带 code 时按 key 回退命中。
+  // M909：键盘按下集与 keypress 合成名额。条目另存 kb.code（派生后物理 code）供
+  // 跨身份形态（key-down/code-up 互混）解析命中，见 resolveKeyPress。
   const keyPressStack = [];
   let keypressSlot = null;
-  // M909r2：单调键盘输入序号，仅供残留条目清理（seq 早于当前两代的非修饰条目
-  // 视为宿主漏发 keyup 的陈条）；repeat 由「条目仍在集内」判定，不再要求与
-  // 上一输入相邻（与浏览器 held 集语义对齐，见 isLivePressEntry）。
-  let inputSeq = 0;
+  // M909r3：按下集存活至匹配 keyup 或断开/销毁，不再按代际驱逐（repeat 由
+  // 「条目仍在集内」判定，与浏览器 held 集语义对齐，见 isLivePressEntry）。
   let activeSet = new Set();
   let activeChain = [];
   let captureNoticeDepth = 0;
@@ -3520,34 +3518,46 @@ export function createAirInputBridge(options = {}) {
   }
 
   // ---- 键盘（M909：规范化/派生/状态跟踪） ----
-  // 按下集以 code 优先（缺失时 key）为身份；keyup 未带 code 时按 key 回退命中在集条目。
-  function keyPressIdOf(key, code) {
-    return code ? `code:${code}` : `key:${key}`;
-  }
-
-  function keyPressIndexOf(id, key) {
+  // 按下集条目身份解析（M909r3）：先按身份串精确命中，再按物理 code 命中
+  // （key-only keydown 存 key 身份但条目 code 为派生物理 code，后续同物理键的
+  // codeful 事件仍须命中同一条目）；宿主给了 code 时只认精确/物理 code 命中
+  // ——同 key 不同物理键（Digit1/Numpad1、ShiftLeft/ShiftRight）互不冒充，
+  // repeat 与修饰保持各按各的物理键记账。宿主未给 code 时才按 key 回退命中
+  // （keyup 只带 {key:'Shift'} 时命中此前 code 身份条目；大小写不敏感，
+  // Shift 按下时 key 为大写 'A' 而 keyup 可能以小写 'a' 到达）。exact=false
+  // 的回退命中仅供 key-only keyup 出栈与条目刷新，不构成 repeat。
+  function resolveKeyPress(id, key, code, hasCode) {
     for (let i = keyPressStack.length - 1; i >= 0; i -= 1) {
-      if (keyPressStack[i].id === id) return i;
+      if (keyPressStack[i].id === id) return { index: i, exact: true };
+    }
+    if (hasCode) {
+      if (code) {
+        for (let i = keyPressStack.length - 1; i >= 0; i -= 1) {
+          if (keyPressStack[i].code === code) return { index: i, exact: true };
+        }
+      }
+      return { index: -1, exact: false };
     }
     if (key) {
-      // 回退命中：key-up 未带 code 时按 key 命中此前 code 身份条目；大小写不敏感
-      // 比较（Shift 按下时 key 为大写 'A'，其 keyup 可能以小写 'a' 到达）。
       const lower = key.length === 1 ? key.toLowerCase() : key;
       for (let i = keyPressStack.length - 1; i >= 0; i -= 1) {
         const entryKey = keyPressStack[i].key;
-        if (entryKey === key || (entryKey && entryKey.length === 1 && entryKey.toLowerCase() === lower)) return i;
+        if (entryKey === key || (entryKey && entryKey.length === 1 && entryKey.toLowerCase() === lower)) {
+          return { index: i, exact: false };
+        }
       }
     }
-    return -1;
+    return { index: -1, exact: false };
   }
 
-  // M909r2：活条目判定与浏览器对齐——keydown 已入栈且尚未 keyup 的键再次收到
-  // keydown 即自动 repeat（A,B,A 重叠保持、中间夹指针事件均属真 repeat），
-  // 不再要求与上一输入序号相邻；陈旧清理（漏发 keyup 的非修饰条目）在
-  // handleKey 尾按 seq 代际进行，repeat 判定只看集合成员资格。例外：焦点已
-  // 易主（指针点选改焦后同键再次 keydown，如 M722 K3 的 Enter 链）时旧条目
-  // 视为上一按压的残留而非当前保持——按宿主「新一轮交互」语义非活，须重新
-  // 激活；同焦点内的重叠保持/指针间隔不受影响。
+  // M909r2/r3：活条目判定与浏览器对齐——keydown 已入栈且尚未 keyup 的键再次收到
+  // keydown 即自动 repeat（A,B,A 重叠保持、A,B-tap,A、中间夹指针事件均属真
+  // repeat）。条目存活到匹配 keyup 或断开/销毁（clearTransient）为止，不再按
+  // 输入代际驱逐：宿主漏发 keyup 的残留条目至多留到断开，代价远小于误杀真保持
+  // （r2 的 seq 代际驱逐正是 A,B-tap,A 误杀的来源）。例外：焦点已易主（指针
+  // 点选改焦后同键再次 keydown，如 M722 K3 的 Enter 链）时旧条目视为上一按压
+  // 的残留而非当前保持——按宿主「新一轮交互」语义非活，须重新激活；同焦点内
+  // 的重叠保持/指针间隔不受影响。
   function isLivePressEntry(entry, activeNow) {
     if (!entry) return false;
     return entry.active === undefined || entry.active === activeNow;
@@ -3594,8 +3604,9 @@ export function createAirInputBridge(options = {}) {
     // 但 Shift 的 keydown(code=ShiftLeft)/keyup(key=Shift, 无 code) 须同身份）。
     // 统一规则：宿主显式 code 非空取 code 身份，否则取 key 身份；派生 code 不进身份。
     const id = rawCode ? `code:${code}` : `key:${key}`;
-    const heldIdx = keyPressIndexOf(id, key);
-    // M909r2：keyup 排除的条目按已解析下标（keyPressIndexOf 含 key-only 回退命中）
+    const resolved = resolveKeyPress(id, key, code, !!rawCode);
+    const heldIdx = resolved.index;
+    // M909r2：keyup 排除的条目按已解析下标（resolveKeyPress 含 key-only 回退命中）
     // 而非原始身份串——keydown 存 'code:ShiftLeft'、keyup 只带 key:'Shift' 时
     // 身份串对不齐会留幽灵修饰位；按下标排除与 keyup 出栈命中同一条目一致。
     const held = heldModifiers(phase === 'keyup' ? heldIdx : -1);
@@ -3617,13 +3628,16 @@ export function createAirInputBridge(options = {}) {
     } else if (phase === 'keydown') {
       // M909 自动重复：同键条目仍在按下集内（已按下未松开）再次 keydown 即 true；
       // 中间夹其他键/指针输入不改变成员资格（浏览器 held 集语义，r2）。
-      // 唯一例外：条目在另一焦点元素上按下、当前焦点已易主 → 非活（宿主上轮
+      // 身份须精确命中（resolveKeyPress exact）：key-only 形态的回退命中不构成
+      // repeat——宿主 key-only keydown 无法区分同 key 的不同物理键（Digit1/
+      // Numpad1、双修饰），按回退误判 repeat 同样偏离浏览器。
+      // 另一例外：条目在另一焦点元素上按下、当前焦点已易主 → 非活（宿主上轮
       // 按压残留），新一轮 keydown 须重新走激活。条目 active 由 handleKey 入栈时
       // 写入；normalize 阶段用当前 activeElementNode 比对。
       const entry = heldIdx >= 0 ? keyPressStack[heldIdx] : null;
-      repeat = !!entry && isLivePressEntry(entry, activeElementNode());
+      repeat = !!entry && resolved.exact && isLivePressEntry(entry, activeElementNode());
     } else {
-      repeat = heldIdx >= 0;
+      repeat = heldIdx >= 0 && resolved.exact;
     }
     const derivedKeyCode = deriveKeyCodeFromKey(key, code);
     let keyCode = norm.keyCodeExplicit !== null && norm.keyCodeExplicit !== undefined
@@ -3831,10 +3845,12 @@ export function createAirInputBridge(options = {}) {
     // normalize 时读栈得 repeat=true，不重复入栈。
     let heldIndexAtEntry = kb.heldIndex;
     if (phase === 'keydown' && heldIndexAtEntry < 0) {
-      keyPressStack.push({ id: kb.id, key: kb.key, seq: inputSeq, active: activeElementNode() });
+      keyPressStack.push({ id: kb.id, key: kb.key, code: kb.code, active: activeElementNode() });
       heldIndexAtEntry = keyPressStack.length - 1;
     } else if (phase === 'keydown' && heldIndexAtEntry >= 0) {
-      keyPressStack[heldIndexAtEntry] = { id: kb.id, key: kb.key, seq: inputSeq, active: activeElementNode() };
+      // M909r3：刷新既有条目（活动焦点随当前焦点更新；id/code 随本次入站形态
+      // 收敛——key-only 按压随后以 codeful 形态到达时身份统一为 code 形态）。
+      keyPressStack[heldIndexAtEntry] = { id: kb.id, key: kb.key, code: kb.code, active: activeElementNode() };
     } else if (phase === 'keyup' && heldIndexAtEntry >= 0) {
       keyPressStack.splice(heldIndexAtEntry, 1);
     }
@@ -3922,35 +3938,26 @@ export function createAirInputBridge(options = {}) {
         keypressSlot = null;
       }
     }
-    if (phase === 'keydown' || phase === 'keyup') {
-      inputSeq += 1;
-      // M909r2：仅在 keyup 时清理早于当前两代的非修饰残留条目（宿主漏发 keyup
-      // 的陈条）；keydown 尾不在此清理——Enter 连续 keydown（无中间 keyup，
-      // 如 M722 K3 链）须保持激活语义，清理统一由后续 keyup 路径收尾。
-      // repeat 判定在派发前完成（成员资格），不受本清理影响。
-      if (phase === 'keyup') {
-        for (let i = keyPressStack.length - 1; i >= 0; i -= 1) {
-          if (keyPressStack[i].seq < inputSeq - 2 && !isModifierKeyName(keyPressStack[i].key)) {
-            keyPressStack.splice(i, 1);
-          }
-        }
-      }
-    }
+    // M909r3：按下集条目存活至匹配 keyup 或断开/销毁，不再按代际驱逐（r2 的
+    // seq 清理误杀 A,B-tap,A 的真保持）；代价仅为漏发 keyup 的残留留到断开。
     stats[phase] += 1;
     recordLastEvent(phase, { timeStamp: norm.timeStamp, key: kb.key, code: kb.code });
     return !ev.defaultPrevented;
   }
 
-  // M909r2 名额匹配：优先身份 code。名额（keydown 侧派生 kb.code）与入站
+  // M909r2/r3 名额匹配：优先物理 code。名额（keydown 侧派生 kb.code）与入站
   // keypress 双方都有物理 code 时只认同 code（Digit1 keydown 的槽不吞
-  // Numpad1 keypress，key 同为 '1' 但 code 不同）；入站键缺省 code 时按
-  // key 文本回退（宿主 keypress 只转发 key 时仍须命中名额去重）。kb.id 是
-  // rawCode 身份派生串，kb.code 为归一后物理 code（含反推），判定用后者。
+  // Numpad1 keypress，key 同为 '1' 但 code 不同）；key-only keydown 的名额以
+  // key 身份存、kb.code 为派生物理 code，故须比物理 code 而非 id 串——否则
+  // 同按压的 codeful 显式 keypress 对不齐名额而双发（r3）。入站键缺省 code
+  // 时按身份串/key 文本回退（宿主 keypress 只转发 key 时仍须命中名额去重）。
+  // kb.id 是 rawCode 身份派生串，kb.code 为归一后物理 code（含反推）。
   // norm.rawCode 才区分「宿主是否显式给了 code」。A 按下后 B 按下、迟到
   // 的 'a' keypress 亦不误吞。
   function keypressSlotMatches(slot, kb, rawCode) {
     if (!slot) return false;
-    if (slot.code && rawCode) return slot.id === kb.id;
+    if (rawCode && slot.code && kb.code) return slot.code === kb.code;
+    if (rawCode && slot.id === kb.id) return true;
     return slot.id === kb.id || !!(kb.key && slot.key === kb.key);
   }
 
@@ -3996,7 +4003,6 @@ export function createAirInputBridge(options = {}) {
     // M909：断开/销毁清空键盘按下集与 keypress 名额（修饰键推导随之归零）。
     keyPressStack.length = 0;
     keypressSlot = null;
-    inputSeq = 0;
     state.lastHit = null;
     applyEffectiveHover();
     if (boundaryChain.length) {
@@ -4069,11 +4075,6 @@ export function createAirInputBridge(options = {}) {
       return false;
     }
     reconcileFocusPseudo();
-    // M909r2：非键盘输入推进键盘序号仅供残留清理代际（repeat 已归成员资格判定，
-    // 指针事件夹在两次 keydown 之间不再误杀真自动重复）。
-    if (norm.type !== 'keydown' && norm.type !== 'keyup' && norm.type !== 'keypress') {
-      inputSeq += 1;
-    }
     let result = false;
     switch (norm.type) {
       case 'pointerdown': result = handlePointerDown(norm); break;

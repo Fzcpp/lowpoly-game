@@ -682,3 +682,98 @@ test('M909 K22: keypress slot matches by code; key-only fallback still dedups', 
   up(bridge, { key: 'c', code: 'KeyC' }, 1210);
   bridge.dispose();
 });
+
+// --- K23 (r3 P2-1): held repeat survives an intervening tap's keyup ---
+test('M909 K23: A held across B tap (B-down, B-up) still repeats on A-down', () => {
+  const d = scene('<button id="b1">1</button>');
+  const b1 = d.getElementById('b1');
+  const bridge = createAirInputBridge({ doc: d, getLayoutOf: () => null });
+  b1.focus();
+  const log = [];
+  capture(b1, ['keydown'], log);
+  const repeats = () => log.map((e) => e.repeat);
+  down(bridge, { key: 'a', code: 'KeyA' }, 1000);
+  down(bridge, { key: 'b', code: 'KeyB' }, 1010);
+  up(bridge, { key: 'b', code: 'KeyB' }, 1020);
+  down(bridge, { key: 'a', code: 'KeyA' }, 1030);
+  assert.deepEqual(repeats(), [false, false, true], 'intervening keyup does not kill held-A repeat');
+  up(bridge, { key: 'a', code: 'KeyA' }, 1040);
+  // longer gap: A, B-up, C-up, A also repeats (keyups never evict held entries)
+  down(bridge, { key: 'a', code: 'KeyA' }, 1100);
+  down(bridge, { key: 'b', code: 'KeyB' }, 1110);
+  down(bridge, { key: 'c', code: 'KeyC' }, 1120);
+  up(bridge, { key: 'b', code: 'KeyB' }, 1130);
+  up(bridge, { key: 'c', code: 'KeyC' }, 1140);
+  down(bridge, { key: 'a', code: 'KeyA' }, 1150);
+  assert.deepEqual(repeats(), [false, false, true, false, false, false, true], 'held-A repeat survives two tap releases');
+  up(bridge, { key: 'a', code: 'KeyA' }, 1160);
+  // after release, a fresh press is not a repeat (stale entries never resurrect)
+  down(bridge, { key: 'a', code: 'KeyA' }, 1170);
+  assert.equal(repeats().at(-1), false, 'fresh press after keyup not repeat');
+  up(bridge, { key: 'a', code: 'KeyA' }, 1180);
+  bridge.dispose();
+});
+
+// --- K24 (r3 P2-2): dual Shift/Control codeful — distinct physical keys ---
+test('M909 K24: ShiftLeft+Right are distinct; releasing one keeps the other held', () => {
+  const d = scene('<button id="b1">1</button>');
+  const b1 = d.getElementById('b1');
+  const bridge = createAirInputBridge({ doc: d, getLayoutOf: () => null });
+  b1.focus();
+  const log = [];
+  capture(b1, ['keydown', 'keyup'], log);
+  const downs = () => log.filter((e) => e.type === 'keydown');
+  down(bridge, { key: 'Shift', code: 'ShiftLeft' }, 1000);
+  down(bridge, { key: 'Shift', code: 'ShiftRight' }, 1010);
+  assert.deepEqual(downs().map((e) => e.repeat), [false, false], 'second physical Shift is not a repeat');
+  assert.deepEqual(downs().map((e) => e.getModifierState('Shift')), [true, true]);
+  up(bridge, { key: 'Shift', code: 'ShiftLeft' }, 1020);
+  const leftUp = log.filter((e) => e.type === 'keyup').at(-1);
+  assert.equal(leftUp.shiftKey, true, 'ShiftRight still held on ShiftLeft keyup');
+  assert.equal(leftUp.getModifierState('Shift'), true);
+  down(bridge, { key: 'a', code: 'KeyA' }, 1030);
+  assert.equal(downs().at(-1).shiftKey, true, 'held ShiftRight still applies to next keydown');
+  assert.equal(downs().at(-1).getModifierState('Shift'), true);
+  up(bridge, { key: 'a', code: 'KeyA' }, 1040);
+  up(bridge, { key: 'Shift', code: 'ShiftRight' }, 1050);
+  assert.equal(log.filter((e) => e.type === 'keyup').at(-1).shiftKey, false, 'both Shifts released');
+  // Control dual pair behaves the same
+  log.length = 0;
+  down(bridge, { key: 'Control', code: 'ControlLeft' }, 1100);
+  down(bridge, { key: 'Control', code: 'ControlRight' }, 1110);
+  assert.deepEqual(downs().map((e) => e.repeat), [false, false], 'second physical Control is not a repeat');
+  up(bridge, { key: 'Control', code: 'ControlRight' }, 1120);
+  assert.equal(log.filter((e) => e.type === 'keyup').at(-1).ctrlKey, true, 'ControlLeft still held');
+  down(bridge, { key: 'a', code: 'KeyA' }, 1130);
+  assert.equal(downs().at(-1).ctrlKey, true);
+  up(bridge, { key: 'a', code: 'KeyA' }, 1140);
+  up(bridge, { key: 'Control', code: 'ControlLeft' }, 1150);
+  assert.equal(log.filter((e) => e.type === 'keyup').at(-1).ctrlKey, false);
+  bridge.dispose();
+});
+
+// --- K25 (r3 P2-3): key-only keydown slot matched by physical code ---
+test('M909 K25: key-only keydown + codeful explicit keypress of same press dedups once', () => {
+  const d = scene('<button id="b1">1</button>');
+  const b1 = d.getElementById('b1');
+  const bridge = createAirInputBridge({ doc: d, getLayoutOf: () => null });
+  b1.focus();
+  const log = [];
+  capture(b1, ['keydown', 'keyup', 'keypress'], log);
+  const presses = () => log.filter((e) => e.type === 'keypress');
+  down(bridge, { key: 'a' }, 1000);
+  assert.equal(presses().length, 1, 'synthesized keypress for key-only keydown');
+  assert.equal(presses()[0].code, 'KeyA', 'derived physical code on synthesized keypress');
+  const r = bridge.handleInput({ type: 'keypress', key: 'a', code: 'KeyA', timeStamp: 1002 });
+  assert.equal(r, true);
+  assert.equal(presses().length, 1, 'codeful explicit same-press keypress swallowed');
+  assert.equal(bridge.getState().stats.suppressedDuplicates, 1);
+  up(bridge, { key: 'a', code: 'KeyA' }, 1010);
+  // opposite mix: codeful keydown + key-only explicit keypress still dedups (K22 fallback re-pinned)
+  down(bridge, { key: 'b', code: 'KeyB' }, 1100);
+  assert.equal(presses().length, 2);
+  bridge.handleInput({ type: 'keypress', key: 'b', timeStamp: 1102 });
+  assert.equal(presses().length, 2, 'key-only explicit swallowed after codeful keydown');
+  up(bridge, { key: 'b', code: 'KeyB' }, 1110);
+  bridge.dispose();
+});
