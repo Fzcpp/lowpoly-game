@@ -138,7 +138,10 @@
  * `scrollLeft`/`scrollTop`), and `deps.scrollViewportOf(node)` (per-node
  * scroller viewport rect). The far-side (bottom/right) stick lines position
  * against the scroller viewport size: `deps.scrollViewportOf` when wired,
- * else the CB parent's laid-out (padding) box, else the frame viewport.
+ * else the nearest scrolling/clipping ancestor's laid-out padding box
+ * (overflow auto/scroll/hidden/clip on either axis — the usual small
+ * scroller above a tall flow wrapper in the real M845 side band), else
+ * the frame viewport.
  * Without a feed the sticky math reduces to the frame-viewport scroll
  * (`viewport.scrollX/scrollY`). `runtime.setScrollOffsets({ scrollX?, scrollY?, scrollLeft?,
  * scrollTop?, node?, scrollerId? })` / `runtime.handleScroll(...)` is the host
@@ -164,7 +167,7 @@
  * returns `{ rendered: false, error, phase }` instead of throwing.
  */
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
-import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
+import { OVERFLOW, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
 import { parseAnimationShorthand } from '../air-style/values.mjs';
 import { attachResolvedClipPath } from '../air-assembly/clip-path.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
@@ -233,6 +236,7 @@ export function normalizeStickyMeta(raw) {
   const insetsRaw = raw.insets && typeof raw.insets === 'object' ? raw.insets : raw;
   const marginsRaw = raw.margins && typeof raw.margins === 'object' ? raw.margins : null;
   const cbContentBox = stickyRectOf(raw.cbContentBox || raw.clampCb || raw.cb || null);
+  const paddingBox = stickyRectOf(raw.paddingBox || null);
   const insetNum = (value) => {
     if (value === undefined || value === null || value === false) return null;
     return stickyFinite(Number(value));
@@ -253,6 +257,7 @@ export function normalizeStickyMeta(raw) {
       left: insetNum(insetsRaw.left),
     },
     cbContentBox,
+    paddingBox,
     parentNode: raw.parentNode !== undefined ? raw.parentNode : null,
     node: raw.node !== undefined ? raw.node : null,
   };
@@ -1409,6 +1414,104 @@ export function createAirRuntime(deps) {
     return normalizeLayoutBox(raw);
   }
 
+  // M874 (round 2): far-side (bottom/right) stick lines are sized by the
+  // NEAREST scrolling/clipping ancestor's padding box. The CB parent alone
+  // cannot size them: on the real M845 side band the CB parent is often a
+  // tall flow wrapper inside a small scroller (CB = wrapper content extent),
+  // and sizing from it kept bottom/right stickies at flow position forever.
+  // Overflow resolves from the adopted style record (u32 enum) or the plain
+  // style object; anything unrecognized fails soft to "not a scroller".
+  function stickyOverflowKeyword(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value === OVERFLOW.HIDDEN || value === OVERFLOW.SCROLL || value === OVERFLOW.AUTO || value === OVERFLOW.CLIP
+        ? value
+        : OVERFLOW.VISIBLE;
+    }
+    if (typeof value === 'string') {
+      const kw = value.trim().toLowerCase();
+      if (kw === 'hidden') return OVERFLOW.HIDDEN;
+      if (kw === 'scroll') return OVERFLOW.SCROLL;
+      if (kw === 'auto') return OVERFLOW.AUTO;
+      if (kw === 'clip') return OVERFLOW.CLIP;
+    }
+    return OVERFLOW.VISIBLE;
+  }
+
+  function stickyIsScrollerNode(node) {
+    if (!node || typeof node !== 'object') return false;
+    try {
+      const rawStyle = styleOfValueForClip(node);
+      if (!rawStyle || typeof rawStyle !== 'object') return false;
+      if (isStyleRecordLike(rawStyle)) {
+        const ox = stickyOverflowKeyword(Number(readStyleU32(rawStyle, STYLE_U32.OVERFLOW_X)));
+        const oy = stickyOverflowKeyword(Number(readStyleU32(rawStyle, STYLE_U32.OVERFLOW_Y)));
+        return ox !== OVERFLOW.VISIBLE || oy !== OVERFLOW.VISIBLE;
+      }
+      const ox = stickyOverflowKeyword(rawStyle.overflowX !== undefined ? rawStyle.overflowX : rawStyle.overflow);
+      const oy = stickyOverflowKeyword(rawStyle.overflowY !== undefined ? rawStyle.overflowY : rawStyle.overflow);
+      return ox !== OVERFLOW.VISIBLE || oy !== OVERFLOW.VISIBLE;
+    } catch (_stickyStyleError) {
+      return false;
+    }
+  }
+
+  function stickyPaddingRectOf(node) {
+    if (!node || typeof node !== 'object' || typeof layoutOfFn !== 'function') return null;
+    let raw;
+    try {
+      raw = layoutOfFn(node);
+    } catch (_layoutError) {
+      return null;
+    }
+    if (!raw || typeof raw !== 'object') return null;
+    const explicit = stickyRectOf(raw.paddingBox);
+    if (explicit) return explicit;
+    const box = normalizeLayoutBox(raw);
+    if (!box) return null;
+    let borT = 0;
+    let borR = 0;
+    let borB = 0;
+    let borL = 0;
+    try {
+      const rawStyle = styleOfValueForClip(node);
+      if (isStyleRecordLike(rawStyle)) {
+        borL = Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BL), 0));
+        borR = Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BR), 0));
+        borT = Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BT), 0));
+        borB = Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BB), 0));
+      } else if (rawStyle && typeof rawStyle === 'object') {
+        const bw = normalizeStyle(rawStyle).borderWidths || [0, 0, 0, 0];
+        borT = Math.max(0, finiteOr(Number(bw[0]), 0));
+        borR = Math.max(0, finiteOr(Number(bw[1]), 0));
+        borB = Math.max(0, finiteOr(Number(bw[2]), 0));
+        borL = Math.max(0, finiteOr(Number(bw[3]), 0));
+      }
+    } catch (_stickyBorderError) {
+      borT = 0; borR = 0; borB = 0; borL = 0;
+    }
+    return {
+      x: box.x + borL,
+      y: box.y + borT,
+      w: Math.max(0, box.w - borL - borR),
+      h: Math.max(0, box.h - borT - borB),
+    };
+  }
+
+  function stickyScrollerPaddingRect(node, meta) {
+    let cur = node && typeof node === 'object' && node.parentNode && typeof node.parentNode === 'object'
+      ? node.parentNode
+      : (meta && meta.parentNode && typeof meta.parentNode === 'object' ? meta.parentNode : null);
+    let hops = 0;
+    while (cur && typeof cur === 'object' && hops <= 200000) {
+      hops += 1;
+      if (stickyIsScrollerNode(cur)) {
+        return stickyPaddingRectOf(cur);
+      }
+      cur = cur.parentNode && typeof cur.parentNode === 'object' ? cur.parentNode : null;
+    }
+    return null;
+  }
+
   // M874: adopt sticky side-band metadata from a layout result (or a host
   // `deps.stickyOf`/`getSticky` provider keyed by node). Malformed entries are
   // dropped (normalizeStickyMeta -> null); a Map-shaped side band is the M845
@@ -1542,13 +1645,28 @@ export function createAirRuntime(deps) {
         // Fall through to the scroller padding box / frame-viewport sizes below.
       }
     }
-    // Scroller padding box: the CB parent's laid-out box is the viewport the
-    // far-side (bottom/right) stick lines position against — but only when it
-    // is a definite box no larger than the CB content extent (and smaller on
-    // some axis, or coincident with it). A tall wrapper's content box is the
-    // full scroll-content size, not the viewport, so it must never size the
-    // far-side lines (that kept bottom/right stickies at flow position on the
-    // default host path — M874 review P2).
+    // Scroller padding box: the nearest scrolling/clipping ancestor's
+    // padding box sizes the far-side (bottom/right) stick lines. Walking
+    // ancestors (not just the CB parent) is what makes the real M845 shape
+    // work: a sticky inside a tall plain wrapper inside a small scroller
+    // has CB = wrapper content extent, while its viewport is the scroller's
+    // padding box. A bordered scroller's border box would oversize the
+    // far lines by the border thickness, so the padding box is read
+    // explicitly (meta.paddingBox, else layout paddingBox, else border
+    // box minus border widths). CB-parent fallback (no scroller ancestor):
+    // the CB parent's explicit padding box (meta.paddingBox), else its
+    // laid-out box accepted only when definite, no larger than the CB
+    // extent, and strictly smaller on some axis; the former
+    // origin-coincidence clause is dropped — the wrapper shape passes it
+    // and that was exactly the round-1 failure mode.
+    const scrollerRect = stickyScrollerPaddingRect(node, meta);
+    if (scrollerRect && Number.isFinite(scrollerRect.w) && Number.isFinite(scrollerRect.h)) {
+      return scrollerRect;
+    }
+    if (meta && meta.paddingBox && typeof meta.paddingBox === 'object'
+      && Number.isFinite(meta.paddingBox.w) && Number.isFinite(meta.paddingBox.h)) {
+      return meta.paddingBox;
+    }
     const cb = meta && meta.cbContentBox ? meta.cbContentBox : null;
     const parent = meta && meta.parentNode && typeof meta.parentNode === 'object' ? meta.parentNode : null;
     const parentBox = parent && typeof layoutOfFn === 'function' ? readLayoutBoxOf(parent) : null;
@@ -1556,7 +1674,7 @@ export function createAirRuntime(deps) {
       const parentRect = { x: parentBox.x || 0, y: parentBox.y || 0, w: parentBox.w, h: parentBox.h };
       if (!cb
         || (parentRect.w <= cb.w && parentRect.h <= cb.h
-          && (parentRect.w < cb.w || parentRect.h < cb.h || (parentRect.x === cb.x && parentRect.y === cb.y)))) {
+          && (parentRect.w < cb.w || parentRect.h < cb.h))) {
         return parentRect;
       }
     }
