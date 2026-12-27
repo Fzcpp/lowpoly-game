@@ -92,5 +92,16 @@ green inline before committing.
   These numbers are void after the rebase onto the current
   `tower-base-20261224` and are re-run at the rebased tip before
   completion (see the completing commit message).
+- Round-4 delta (this fix): `node --test
+  test/platform-wx/wx-env-m863-followups.test.mjs` -> 15 pass / 0 fail,
+  exit 0 (+1 rev-m863-1r9l rename-onto-root pin; `'.' -> '.'` pinned in
+  the round-3 case). After a conflict-free manual rebase of all 5 branch
+  commits onto the current `tower-base-20261224` (`70c6edd1`;
+  `tower.rebase` is not exposed in this runtime's tower API), the
+  directed suites were re-run at the rebased tip per AGENTS discipline
+  (pre-rebase numbers void): `node --test test/platform-wx/*.test.mjs`
+  -> 263 pass / 0 fail, exit 0; `node --test
+  test/air-platform/*.test.mjs` -> 170 pass / 0 fail, exit 0 (433 total;
+  air-platform grew 162 -> 170 on the new base).
 - Full `npm test` not run (directed module evidence only, L1-static;
   same bound as M832/M803).
