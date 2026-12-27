@@ -30,9 +30,15 @@
  *   - `deps.textureManager` (optional): `{ sync?(plan, ctx) | upload?(plan, ctx) }` -> `{ textureUploads?, uploadMs? }`;
  *     `deps.textureBindings` / `deps.textures` (array, Map, function, or object page -> texture) provide the
  *     page bindings passed to `drawPlan`;
- *   - `deps.composite` (optional): `{ composite?(ctx) | present?(ctx) }`; receives the full logical plan
- *     (`items` including `RENDER_KIND.BACKDROP_BLUR`, `backdropBlurs`, and the full-plan `packed`) so
- *     composite passes such as M548's backdrop blur can consume backdrop items that the renderer skips;
+ *   - `deps.composite` (optional): `{ composite?(ctx) | present?(ctx), snapshot?(ctx) }`; receives the full
+ *     logical plan (`items` including `RENDER_KIND.BACKDROP_BLUR`, `backdropBlurs`, and the full-plan
+ *     `packed`) so composite passes such as M548's backdrop blur can consume backdrop items that the
+ *     renderer skips. M765 pre-draw snapshot split: when the hook also exposes `snapshot(ctx)`, backdrop
+ *     frames draw in segments (`planBackdropDrawSegments`): each backdrop segment draws, then
+ *     `snapshot(ctx)` + present run with `{ phase: 'pre-draw-snapshot', backdropHover: 'pre-draw',
+ *     backdropItems, backdropBlurs }` before later segments (the backdrop subtree) paint — so the blur
+ *     reads only content painted beneath the backdrop element. Hooks without `snapshot` (including
+ *     `createCompositePipeline` today) keep the legacy single draw + post composite;
  *   - `deps.platform` (optional): `{ getViewport?, now?, requestFrame?, cancelFrame? }`;
  *   - `deps.boxExtrasOf(node)` / `deps.getBoxExtras(node)` or `deps.styleResolver.getBoxExtras(node)`
  *     (optional): box-extras side record (`objectFit`, `objectPosition`, structured `clipPath`, `filter` /
@@ -114,7 +120,9 @@
  *
  * Frame flow: viewport -> style resolve (full/incremental) -> layoutTree -> text layout -> buildRenderPlan ->
  * createDrawRenderPlan/packRenderPlan -> texture upload -> renderer beginFrame/drawPlan/endFrame -> composite
- * -> diagnostics.
+ * -> diagnostics. M765: with a `snapshot`-capable composite hook and backdrop-blur items, the draw runs in
+ * segments (`planBackdropDrawSegments`) and each backdrop segment's snapshot/present runs at its paint
+ * position, before the trailing subtree segment draws.
  * Timing is only recorded when a `now()` function is injected; without it timing fields stay explicit null.
  * Every frame runs inside a fail-closed guard: a throwing dependency is recorded on `diagnostics.error` /
  * `errorCount`, the previous frame plan remains intact, dirty state is preserved for retry, and renderFrame
@@ -130,6 +138,7 @@ import {
   AIR_PLAN_TRANSITION_META,
   buildRenderPlan,
   createDrawRenderPlan,
+  isBackdropBlurRenderItem,
   createGradientTableBuilder,
   createGlyphsUnavailableError,
   formatFontFamilyList,
@@ -161,6 +170,93 @@ function normalizeViewportInput(raw) {
 
 function optionalMs(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+// M765: pre-draw snapshot split for backdrop blur (RC2). Splits the ordered
+// plan items into draw segments at every run of `BACKDROP_BLUR` items: draw
+// items before a backdrop run form a segment that must be painted (and
+// flushed) BEFORE that run's blur composite runs, so the blur snapshot reads
+// exactly the content painted beneath the backdrop elements — never a
+// backdrop element's own descendants/overlay text, which paint after it in
+// plan order. A run of adjacent backdrop items closes one segment together.
+// The trailing segment (content after the last backdrop) carries no backdrop
+// items. Returns null when the plan has no backdrop-blur items (legacy
+// single-draw path). Exported for RC2-level tests.
+export function planBackdropDrawSegments(plan) {
+  if (!plan || typeof plan !== 'object' || !Array.isArray(plan.items)) return null;
+  const items = plan.items;
+  let backdropCount = 0;
+  for (let i = 0; i < items.length; i++) {
+    if (isBackdropBlurRenderItem(items[i])) backdropCount += 1;
+  }
+  if (backdropCount === 0) return null;
+  const segments = [];
+  let current = { drawItems: [], backdropItems: [] };
+  let inBackdropRun = false;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (isBackdropBlurRenderItem(item)) {
+      current.backdropItems.push({ item, itemIndex: i });
+      inBackdropRun = true;
+      continue;
+    }
+    if (inBackdropRun) {
+      segments.push(current);
+      current = { drawItems: [], backdropItems: [] };
+      inBackdropRun = false;
+    }
+    current.drawItems.push({ item, fullIndex: i });
+  }
+  segments.push(current);
+  return segments;
+}
+
+// M765: derive the renderer draw view for one pre-draw segment. Same remap
+// contract as `createDrawRenderPlan` (items/boxes/textRuns/images/
+// backgroundLayers indices remapped onto the segment's draw items), keeping
+// the full plan's `backdropBlurs` mirror. `gradTable` and `texturePages`
+// carry over from the full plan.
+export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
+  if (!plan || typeof plan !== 'object' || !segment || !Array.isArray(segment.drawItems)) return null;
+  const drawItems = segment.drawItems.map((d) => d.item);
+  const remap = (index) => {
+    if (!Number.isInteger(index) || index < 0 || !fullIndexToDrawIndex) return index;
+    const mapped = fullIndexToDrawIndex[index];
+    // Match `createDrawRenderPlan`: entries pointing at backdrop items (no
+    // draw ordinal) keep their full-plan index untouched.
+    return mapped !== undefined && mapped >= 0 ? mapped : index;
+  };
+  const remapList = (list, key) => (Array.isArray(list)
+    ? list.map((entry) => (entry && typeof entry === 'object' && Number.isInteger(entry[key])
+      ? { ...entry, [key]: remap(entry[key]) }
+      : entry))
+    : list);
+  const boxes = remapList(plan.boxes, 'itemIndex');
+  const textRuns = remapList(plan.textRuns, 'instanceIndex');
+  const images = remapList(plan.images, 'itemIndex');
+  const backgroundLayers = Array.isArray(plan.backgroundLayers)
+    ? plan.backgroundLayers.map((entry) => {
+      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) return entry;
+      return {
+        ...entry,
+        layers: entry.layers.map((layer) => (layer && typeof layer === 'object' && Number.isInteger(layer.itemIndex)
+          ? { ...layer, itemIndex: remap(layer.itemIndex) }
+          : layer)),
+      };
+    })
+    : plan.backgroundLayers;
+  return {
+    ...plan,
+    items: drawItems,
+    boxes,
+    textRuns,
+    images,
+    backgroundLayers,
+    itemCount: drawItems.length,
+    backdropBlurs: plan.backdropBlurs,
+    texturePages: Array.isArray(plan.texturePages) ? plan.texturePages.slice() : plan.texturePages,
+    gradTable: plan.gradTable,
+  };
 }
 
 // Dirty-mask merge: `undefined` means "not queued yet"; `null` is the absorbing full-invalidation sentinel,
@@ -1180,6 +1276,14 @@ export function createAirRuntime(deps) {
   const fontEngine = deps.fontEngine && typeof deps.fontEngine === 'object' ? deps.fontEngine : null;
   const textureManager = deps.textureManager && typeof deps.textureManager === 'object' ? deps.textureManager : null;
   const composite = deps.composite && typeof deps.composite === 'object' ? deps.composite : null;
+  const compositePresentFn = composite && typeof composite.composite === 'function'
+    ? (ctx) => composite.composite(ctx)
+    : composite && typeof composite.present === 'function'
+      ? (ctx) => composite.present(ctx)
+      : null;
+  const compositeSnapshotFn = composite && typeof composite.snapshot === 'function'
+    ? (ctx) => composite.snapshot(ctx)
+    : null;
   const platform = deps.platform && typeof deps.platform === 'object' ? deps.platform : null;
 
   const nowFn = typeof deps.now === 'function'
@@ -2001,25 +2105,120 @@ export function createAirRuntime(deps) {
         uploadMs = elapsed(uploadT0);
       }
 
+      // M765: pre-draw backdrop snapshot split. When the plan carries
+      // backdrop-blur items, draw in segments split at each backdrop item so
+      // the composite hook runs at the backdrop's paint position — its blur
+      // reads the framebuffer containing only content painted before the
+      // backdrop element, never the element's own descendants (which paint
+      // after it). Falls back to the legacy single draw + post composite when
+      // there is no composite hook able to blur (or no renderer/cooperative
+      // composite): with no blur the snapshot ordering is unobservable, and
+      // with no hook there is nothing to present between segments.
+      const compositeCtx = { viewport, plan, packed, timestamp };
+      let drawSegments = null;
+      if (compositePresentFn && compositeSnapshotFn) {
+        drawSegments = planBackdropDrawSegments(plan);
+      }
       phase = 'draw';
       const drawT0 = readNow();
       let drawStats = null;
-      if (renderer) {
-        if (typeof renderer.beginFrame === 'function') {
-          renderer.beginFrame({ plan: drawPlan, packed: drawPacked, viewport, timestamp });
+      let frameInstanceCount = drawPacked ? drawPacked.instanceCount : 0;
+      let drawCallsTotal = 0;
+      const drawSegment = (segmentPlan, segmentPacked, segmentInstanceCount, segmentIndex) => {
+        let segStats = null;
+        if (renderer) {
+          if (typeof renderer.beginFrame === 'function') {
+            renderer.beginFrame({ plan: segmentPlan, packed: segmentPacked, viewport, timestamp, segmentIndex });
+          }
+          if (typeof renderer.drawPlan === 'function') {
+            const drawInput = buildDrawInput(segmentPlan, segmentPacked, uploadStats);
+            segStats = renderer.drawPlan(drawInput, segmentPacked, { viewport, timestamp, segmentIndex });
+            assertDrawResult(segStats, segmentPacked);
+          }
+          if (typeof renderer.endFrame === 'function') {
+            renderer.endFrame({ plan: segmentPlan, packed: segmentPacked, viewport, timestamp, stats: segStats || null, segmentIndex });
+          }
         }
-        if (typeof renderer.drawPlan === 'function') {
-          const drawInput = buildDrawInput(drawPlan, drawPacked, uploadStats);
-          drawStats = renderer.drawPlan(drawInput, drawPacked, { viewport, timestamp });
-          assertDrawResult(drawStats, drawPacked);
+        const segCalls = segStats && Number.isInteger(segStats.drawCalls) && segStats.drawCalls >= 0 ? segStats.drawCalls : 0;
+        drawCallsTotal += segCalls;
+        if (segStats && typeof segStats.drawMs === 'number' && Number.isFinite(segStats.drawMs) && segStats.drawMs >= 0) {
+          drawStats = drawStats === null ? segStats : { ...drawStats, drawMs: (drawStats.drawMs || 0) + segStats.drawMs };
+        } else if (drawStats === null && segStats) {
+          drawStats = segStats;
         }
-        if (typeof renderer.endFrame === 'function') {
-          renderer.endFrame({ plan: drawPlan, packed: drawPacked, viewport, timestamp, stats: drawStats || null });
+        if (segStats && Number.isInteger(segStats.instanceCount) && segStats.instanceCount >= 0) {
+          frameInstanceCount = segStats.instanceCount;
+        } else {
+          frameInstanceCount = segmentInstanceCount;
         }
+        return segStats;
+      };
+      if (drawSegments) {
+        // Index remaps are GLOBAL (matching createDrawRenderPlan): the
+        // draw-plane ordinal of a full-plan item is its position among all
+        // non-backdrop items, not a per-segment ordinal, so snapshots and
+        // segment packs line up with the legacy draw view's indices.
+        const fullIndexToDrawIndex = new Int32Array(plan.items.length).fill(-1);
+        let drawOrdinal = 0;
+        for (const seg of drawSegments) {
+          for (const d of seg.drawItems) {
+            fullIndexToDrawIndex[d.fullIndex] = drawOrdinal;
+            drawOrdinal += 1;
+          }
+        }
+        let segIndex = 0;
+        const wholeDraw = drawSegments.length === 1 && drawSegments[0].backdropItems.length === 0;
+        for (const seg of drawSegments) {
+          const segPlan = createSegmentDrawPlan(plan, seg, fullIndexToDrawIndex);
+          let segDrawPlan = segPlan;
+          let segDrawPacked;
+          if (wholeDraw) {
+            segDrawPlan = drawPlan;
+            segDrawPacked = drawPacked;
+          } else {
+            segDrawPacked = packRenderPlan(segPlan, basePackOptions);
+          }
+          drawSegment(segDrawPlan, segDrawPacked, segDrawPacked.instanceCount, segIndex);
+          if (seg.backdropItems.length > 0) {
+            // Pre-draw snapshot: capture the framebuffer now (it holds only
+            // content painted before this backdrop in plan order), then
+            // present the blur for this segment's items before any later
+            // segment (the backdrop subtree's own content) paints over it.
+            const snapshotCtx = {
+              ...compositeCtx,
+              phase: 'pre-draw-snapshot',
+              segmentIndex: segIndex,
+              backdropHover: 'pre-draw',
+              backdropItems: seg.backdropItems.map((b) => ({ itemIndex: b.itemIndex, item: b.item })),
+              backdropBlurs: seg.backdropItems.map((b) => b.item),
+            };
+            compositeSnapshotFn(snapshotCtx);
+            compositePresentFn(snapshotCtx);
+          }
+          segIndex += 1;
+        }
+        if (drawStats && Number.isInteger(drawCallsTotal)) {
+          // Single aggregated return so diagnostics keep their shape.
+          drawStats = { ...drawStats, drawCalls: drawCallsTotal, instanceCount: frameInstanceCount };
+        }
+      } else {
+        if (renderer) {
+          if (typeof renderer.beginFrame === 'function') {
+            renderer.beginFrame({ plan: drawPlan, packed: drawPacked, viewport, timestamp });
+          }
+          if (typeof renderer.drawPlan === 'function') {
+            const drawInput = buildDrawInput(drawPlan, drawPacked, uploadStats);
+            drawStats = renderer.drawPlan(drawInput, drawPacked, { viewport, timestamp });
+            assertDrawResult(drawStats, drawPacked);
+          }
+          if (typeof renderer.endFrame === 'function') {
+            renderer.endFrame({ plan: drawPlan, packed: drawPacked, viewport, timestamp, stats: drawStats || null });
+          }
+        }
+        frameInstanceCount = drawStats && Number.isInteger(drawStats.instanceCount) && drawStats.instanceCount >= 0
+          ? drawStats.instanceCount
+          : drawPacked.instanceCount;
       }
-      const frameInstanceCount = drawStats && Number.isInteger(drawStats.instanceCount) && drawStats.instanceCount >= 0
-        ? drawStats.instanceCount
-        : drawPacked.instanceCount;
       let drawMs = null;
       if (drawStats && typeof drawStats.drawMs === 'number' && Number.isFinite(drawStats.drawMs) && drawStats.drawMs >= 0) {
         drawMs = drawStats.drawMs;
@@ -2029,9 +2228,9 @@ export function createAirRuntime(deps) {
 
       phase = 'composite';
       if (composite) {
-        const compositeCtx = { viewport, plan, packed, timestamp };
-        if (typeof composite.composite === 'function') composite.composite(compositeCtx);
-        else if (typeof composite.present === 'function') composite.present(compositeCtx);
+        if (!drawSegments) {
+          compositePresentFn(compositeCtx);
+        }
       }
 
       phase = 'diagnostics';
@@ -2192,4 +2391,6 @@ export function createAirRuntime(deps) {
 
 export const RUNTIME_EXPORTS = Object.freeze({
   createAirRuntime,
+  planBackdropDrawSegments,
+  createSegmentDrawPlan,
 });

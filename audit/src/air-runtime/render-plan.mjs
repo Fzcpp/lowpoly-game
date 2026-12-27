@@ -7159,7 +7159,7 @@ export function renderPlanItemToInstanceFields(item) {
   };
 }
 
-function isBackdropBlurRenderItem(item) {
+export function isBackdropBlurRenderItem(item) {
   if (!item || typeof item !== 'object') return false;
   const kind = item.kind;
   if (kind === RENDER_KIND.BACKDROP_BLUR || kind === 'BACKDROP_BLUR' || kind === 'backdrop-blur') return true;
