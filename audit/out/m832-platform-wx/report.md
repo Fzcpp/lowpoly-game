@@ -1,0 +1,85 @@
+# M832: Platform wx follow-ups wave20 (post-M803)
+
+Branch `feat/platform-wx-follow-ups-wave20` (worktree `wt-832`). Scope
+touched (only): `audit/src/platform/wx/wx-env.mjs`,
+`audit/test/platform-wx/wx-env-m832-followups.test.mjs` (new, 10 tests),
+and this report. Evidence is pure Node (no Chrome, no cargo, no npm
+install) from the worktree `audit/` dir. Nothing here is a browser, wx
+L3/L4 or milestone claim; the shim's own header keeps the
+`L1-static-host-shim` evidence layer.
+
+## What M803 left, and what this mission closes
+
+M803 (`88573e3e`, merged) closed letterSpacing/wordSpacing metrics, real
+`getStorageInfoSync().currentSize` + async `getStorageInfo`, and the
+`createPattern(null)` guard (implemented/unsupported 44/76). Its report
+listed follow-ups F1-F7. Re-deriving remaining gaps by probe after M803
+(all 【代码实证】) gives the concrete in-scope set below.
+
+| # | Gap (probe before the fix) | Fix (all in `wx-env.mjs`) |
+|---|----------------------------|---------------------------|
+| G1 (M803 F6) | FS manager sync write-side family all `undefined`: `appendFileSync`/`mkdirSync`/`rmdirSync`/`copyFileSync`/`renameSync`/`truncateSync`/`getFileInfoSync`/`saveFileSync` (feature-detecting or dual-written game code crashes at the shim boundary); async `copyFile`/`rename`/`truncate` likewise absent. | Shared cores (`appendBytesCore`/`copyEntryCore`/`renameEntryCore`/`truncateEntryCore`/`removeDirCore`/`saveEntryCore`) behind both async-callback and sync faces, mirroring existing guards: package-readonly (dst/old/new/temp), not-found, dir-exists, dir-not-empty (incl. async `rmdir` `recursive` opt-in; package children always refuse), invalid truncate offset. Sync failures throw `<api>:fail ...` with `errCode` (same shape as `readFileSync`/`writeFileSync`); async failures go through `fail`/`complete` and never throw synchronously. Runtime signatures follow the official wx forms (`copyFile{srcPath,destPath}`, `rename{oldPath,newPath}`, `truncate{filePath,length}`, sync positional args, `saveFileSync` returns savedFilePath, `truncateSync` default length 0 zero-extends). |
+| G2 (M803 F6, stat shapes) | `statSync` returned `{size,isDirectory,isFile}` while async `stat` returned the full `{size,mode,isDirectory,isFile,lastAccessedTime,lastModifiedTime,creationTime}` — dual-path consumers reading `mode` on the sync path got `undefined`. | `statSync` now returns the identical shape/values as async `stat` (file `mode 0o100644`, dir `0o40755`, times 0 — shim zero values, not fabricated timestamps). No existing test pinned the narrower shape (grep-verified). |
+| G3 (probe) | `ShimImage.decode` was `undefined` (browser-shaped image consumers crash); `canvas.transferControlToOffscreen` was `undefined`. | `Image.decode()` implemented against the existing completion state: already-complete resolves, no-src rejects, in-flight chains the current `onload`/`onerror` (both still fire, handlers restored afterwards), failure rejects with the load error. `transferControlToOffscreen()` exists and throws `WxShimUnsupportedError` explicitly (same fail-closed posture as `requestPointerLock`), since the shim has no offscreen/worker surface to transfer to. |
+
+Explicitly not done, with reasons:
+
+- **F1 (residual) `fontVariantNumeric`/`fontFeatureSettings` metrics**:
+  unchanged from M803 — real shaping belongs to font-authority/IR, and
+  fabricating per-feature widths in this static shim would be a false
+  claim.
+- **F2 `getContextAttributes` spec defaults**: unchanged; the echo-only
+  contract is pinned by M726/M777 tests and no consumer reads defaults
+  through this shim.
+- **F3 (residual) `createPattern` non-null image shape validation**:
+  unchanged; M777/M803 rationale preserved (no real consumer; false
+  rejections worse than pass-through).
+- **F5 `getImageData` blank buffer**: unchanged honest behavior; pixel
+  readback belongs to the canvas-backend texture path.
+- **F7 `getFileInfo.digest === ''`**: unchanged (now mirrored by
+  `getFileInfoSync`); computing a digest only matters if a consumer
+  compares it, and a fabricated digest would be worse than the honest
+  empty value.
+- **wx-level API counts unchanged (44/76)**: the new surface is on the
+  FS manager / Image / canvas objects, not new `wx.*` APIs, so
+  `WX_ENV_IMPLEMENTED_APIS`/`WX_ENV_UNSUPPORTED_APIS` and every count
+  pin stay untouched (verified by the M832 surface test).
+
+Note on consumer evidence (honest bound): grep over `src/`/`tools/`/`test/`
+found no in-repo consumer calling the new sync names through the shim
+(only `node:fs` hits in Node-side tools; the shim's FS consumers use
+`readFileSync`/`writeFileSync`/`appendFile`/`stat`). M803's F6 said
+"implement if/when a consumer appears"; this mission implements the
+family anyway because it is the same minimal-surface completeness M777
+(Storage + off*) and M803 (async getStorageInfo) applied, and the M832
+tests pin the behaviors directly. Flagged here as 【代码实证】 scope
+rationale, not consumer demand.
+
+## Verification (real exit codes from worktree `audit/`)
+
+- Baseline before edits: `node --test test/platform-wx/*.test.mjs` ->
+  **232 pass / 0 fail, exit 0**.
+- After edits: `node --test test/platform-wx/*.test.mjs` ->
+  **242 pass / 0 fail, exit 0** (232 baseline + 10 new M832 tests; no
+  count-pin changes needed).
+- Mutation teeth (applied, run, restored byte-identical via `cmp`):
+  disable the `copyEntryCore` destination package guard -> the M832
+  copyFile test goes red (9 pass / 1 fail), exit 1; file restored.
+- Hygiene: `src/platform/wx/` still has zero `node:` imports, no
+  `TextEncoder`/`TextDecoder` added; LF only in touched files;
+  `git diff --check` clean; full `npm test` not run (directed suite
+  above covers the touched module; 【未证实待验】 for the whole-repo
+  suite at this tip).
+
+## Follow-ups worth a new mission (not done here)
+
+- F1 (residual, carried): `fontVariantNumeric`/`fontFeatureSettings`
+  still metric-nil in `measureText`; real shaping is font-authority/IR.
+- F2 (carried): `getContextAttributes` echoes caller attrs only (no spec
+  defaults materialized).
+- F3 (residual, carried): `createPattern` still accepts any non-null
+  image argument without shape validation.
+- F5 (carried): `getImageData` always returns a blank buffer (no pixel
+  readback); tracked with the canvas-backend texture path.
+- F7 (carried): `getFileInfo`/`getFileInfoSync` `digest` is `''`; compute
+  a real digest only if a consumer compares it.
