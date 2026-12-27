@@ -555,3 +555,130 @@ test('M909 K17: held key auto-repeat synthesizes keypress per repeat; first pres
   up(bridge, { key: 'a', code: 'KeyA' }, 1150);
   bridge.dispose();
 });
+
+// --- K18 (r2 P1): throwing legacy-field getters cannot crash handleInput ---
+test('M909 K18: throwing keyCode/which/charCode/location getters are read via safeField', () => {
+  const d = scene('<button id="b1">1</button>');
+  const b1 = d.getElementById('b1');
+  const bridge = createAirInputBridge({ doc: d, getLayoutOf: () => null });
+  b1.focus();
+  const log = [];
+  capture(b1, ['keydown'], log);
+  for (const field of ['keyCode', 'which', 'charCode', 'location']) {
+    assert.doesNotThrow(() => bridge.handleInput({
+      type: 'keydown',
+      key: 'w',
+      code: 'KeyW',
+      timeStamp: 1000,
+      get [field]() { throw new Error(`boom-${field}`); },
+    }), `throwing ${field} getter must not escape handleInput`);
+    assert.equal(log.at(-1).keyCode, 87, `${field} throws -> derived keyCode`);
+    up(bridge, { key: 'w', code: 'KeyW' }, 1005);
+    log.length = 0;
+  }
+  bridge.dispose();
+});
+
+// --- K19 (r2 P2): key-only modifier keyup releases the held flag ---
+test('M909 K19: key-only Shift/Control keyup reports flag released (no phantom held)', () => {
+  const d = scene('<button id="b1">1</button>');
+  const b1 = d.getElementById('b1');
+  const bridge = createAirInputBridge({ doc: d, getLayoutOf: () => null });
+  b1.focus();
+  const log = [];
+  capture(b1, ['keydown', 'keyup'], log);
+  down(bridge, { key: 'Shift', code: 'ShiftLeft' }, 1000);
+  assert.equal(log.at(-1).shiftKey, true);
+  assert.equal(log.at(-1).getModifierState('Shift'), true);
+  up(bridge, { key: 'Shift' }, 1010);
+  assert.equal(log.at(-1).type, 'keyup');
+  assert.equal(log.at(-1).shiftKey, false, 'key-only Shift keyup releases shift');
+  assert.equal(log.at(-1).getModifierState('Shift'), false);
+  down(bridge, { key: 'Control', code: 'ControlLeft' }, 1020);
+  assert.equal(log.at(-1).ctrlKey, true);
+  up(bridge, { key: 'Control' }, 1030);
+  assert.equal(log.at(-1).ctrlKey, false, 'key-only Control keyup releases ctrl');
+  assert.equal(log.at(-1).getModifierState('Control'), false);
+  bridge.dispose();
+});
+
+// --- K20 (r2 P3): repeat from held-set membership, not input adjacency ---
+test('M909 K20: overlapping hold (A,B,A) and pointer-gapped repeat report repeat=true', () => {
+  const d = scene('<button id="b1">1</button>');
+  const b1 = d.getElementById('b1');
+  const bridge = createAirInputBridge({ doc: d, getLayoutOf: () => null });
+  b1.focus();
+  const log = [];
+  capture(b1, ['keydown'], log);
+  const repeats = () => log.filter((e) => e.type === 'keydown').map((e) => e.repeat);
+  down(bridge, { key: 'a', code: 'KeyA' }, 1000);
+  down(bridge, { key: 'b', code: 'KeyB' }, 1010);
+  down(bridge, { key: 'a', code: 'KeyA' }, 1020);
+  assert.deepEqual(repeats(), [false, false, true], 'A held across B press repeats');
+  up(bridge, { key: 'a', code: 'KeyA' }, 1030);
+  up(bridge, { key: 'b', code: 'KeyB' }, 1040);
+  down(bridge, { key: 'a', code: 'KeyA' }, 1100);
+  bridge.handleInput({ type: 'pointermove', x: 10, y: 10, pointerId: 1, timeStamp: 1110 });
+  down(bridge, { key: 'a', code: 'KeyA' }, 1120);
+  assert.deepEqual(repeats(), [false, false, true, false, true], 'pointer gap does not kill repeat');
+  up(bridge, { key: 'a', code: 'KeyA' }, 1130);
+  bridge.dispose();
+});
+
+// --- K21 (r2 P4a): explicit keypress which/keyCode win over charCode derivation ---
+test('M909 K21: explicit keypress which/keyCode beat charCode; defaults still derive', () => {
+  const d = scene('<button id="b1">1</button>');
+  const b1 = d.getElementById('b1');
+  const bridge = createAirInputBridge({ doc: d, getLayoutOf: () => null });
+  b1.focus();
+  const log = [];
+  capture(b1, ['keypress'], log);
+  bridge.handleInput({ type: 'keypress', key: 'a', code: 'KeyA', which: 65, keyCode: 65, timeStamp: 1000 });
+  assert.equal(log.at(-1).which, 65, 'explicit which wins');
+  assert.equal(log.at(-1).keyCode, 65, 'explicit keyCode wins');
+  assert.equal(log.at(-1).charCode, 97, 'charCode derived from key');
+  bridge.handleInput({ type: 'keypress', key: 'b', code: 'KeyB', timeStamp: 1100 });
+  assert.equal(log.at(-1).which, 98, 'no explicit -> charCode derivation');
+  assert.equal(log.at(-1).keyCode, 98);
+  assert.equal(log.at(-1).charCode, 98);
+  bridge.dispose();
+});
+
+// --- K22 (r2 P4b): slot matching prefers code identity over bare key equality ---
+test('M909 K22: keypress slot matches by code; key-only fallback still dedups', () => {
+  const d = scene('<button id="b1">1</button>');
+  const b1 = d.getElementById('b1');
+  const bridge = createAirInputBridge({ doc: d, getLayoutOf: () => null });
+  b1.focus();
+  const log = [];
+  capture(b1, ['keydown', 'keyup', 'keypress'], log);
+  const presses = () => log.filter((e) => e.type === 'keypress');
+  // H probe: Digit1 keydown slot must not swallow Numpad1 keypress (same key '1')
+  down(bridge, { key: '1', code: 'Digit1' }, 1000);
+  assert.equal(presses().length, 1, 'synthesized Digit1 keypress');
+  const rH = bridge.handleInput({ type: 'keypress', key: '1', code: 'Numpad1', timeStamp: 1002 });
+  assert.equal(rH, true);
+  assert.equal(presses().length, 2, 'Numpad1 explicit keypress dispatched, not swallowed');
+  assert.equal(presses().at(-1).code, 'Numpad1');
+  up(bridge, { key: '1', code: 'Digit1' }, 1010);
+  up(bridge, { key: '1', code: 'Numpad1' }, 1015);
+  // K probe: late explicit 'a' keypress after B keydown must not double-dispatch
+  down(bridge, { key: 'a', code: 'KeyA' }, 1100);
+  down(bridge, { key: 'b', code: 'KeyB' }, 1110);
+  assert.equal(presses().length, 4, 'A and B synthesized keypresses');
+  const rK = bridge.handleInput({ type: 'keypress', key: 'a', code: 'KeyA', timeStamp: 1112 });
+  assert.equal(rK, true);
+  assert.equal(presses().length, 5, 'late A explicit dispatched (slot holds B)');
+  assert.equal(bridge.getState().stats.suppressedDuplicates, 0, 'no cross-code swallow');
+  up(bridge, { key: 'a', code: 'KeyA' }, 1120);
+  up(bridge, { key: 'b', code: 'KeyB' }, 1125);
+  // fallback: code-ful keydown + key-only host keypress still dedups once
+  down(bridge, { key: 'c', code: 'KeyC' }, 1200);
+  assert.equal(presses().length, 6);
+  const rF = bridge.handleInput({ type: 'keypress', key: 'c', timeStamp: 1202 });
+  assert.equal(rF, true);
+  assert.equal(presses().length, 6, 'key-only explicit swallowed by key fallback');
+  assert.equal(bridge.getState().stats.suppressedDuplicates, 1);
+  up(bridge, { key: 'c', code: 'KeyC' }, 1210);
+  bridge.dispose();
+});
