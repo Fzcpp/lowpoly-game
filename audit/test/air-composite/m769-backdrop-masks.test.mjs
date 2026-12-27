@@ -398,3 +398,321 @@ test('shader sources: composite fragment declares every mask uniform and the 64-
   assert.ok(source.includes('uniform vec2 u_maskPoints[64]'));
   assert.ok(source.includes('float maskSignedDistance'));
 });
+
+// --- M769 round-2 (review rev-m769-r1): P2-1..P2-5 + nits -------------------
+
+test('P2-3: inset number/array/object round radii scale with `scale` (normalize at CSS scale first)', () => {
+  const rect = { x: 0, y: 0, width: 100, height: 80 };
+  // Number form at scale=2: rect doubles to 200 wide, radii must double to 40
+  // (round-1 bug: radii stayed 20 CSS px against the scaled rect).
+  const byNumber = normalizeBackdropMask({ type: 'inset', rect, round: 20 }, 2);
+  assert.deepEqual(byNumber.rect, [0, 0, 200, 160]);
+  assert.deepEqual(byNumber.round.radii, [40, 40, 40, 40]);
+  assert.equal(byNumber.round.verticalRadii, null);
+  const byArray = normalizeBackdropMask({ type: 'inset', rect, round: [20, 20, 20, 20] }, 2);
+  assert.deepEqual(byArray.round.radii, [40, 40, 40, 40]);
+  const byRadiiObj = normalizeBackdropMask({ type: 'inset', rect, round: { radii: 20 } }, 2);
+  assert.deepEqual(byRadiiObj.round.radii, [40, 40, 40, 40]);
+  const byRadiusObj = normalizeBackdropMask({ type: 'inset', rect, round: { radius: 20 } }, 2);
+  assert.deepEqual(byRadiusObj.round.radii, [40, 40, 40, 40]);
+  // Horizontal quad (the real resolver shape) keeps its correct scaling.
+  const byHorizontal = normalizeBackdropMask(
+    { type: 'inset', rect, round: { horizontal: [20, 20, 20, 20], vertical: null } },
+    2,
+  );
+  assert.deepEqual(byHorizontal.round.radii, [40, 40, 40, 40]);
+  assert.equal(byHorizontal.round.verticalRadii, null, 'uniform corners stay on the circular path');
+  // Scale 1 is unchanged.
+  assert.deepEqual(normalizeBackdropMask({ type: 'inset', rect, round: 20 }).round.radii, [20, 20, 20, 20]);
+});
+
+test('P2-2: elliptical inset corners (horizontal != vertical radii) are honored, vertical-only no longer throws', () => {
+  const elliptical = {
+    type: 'inset',
+    rect: { x: 0, y: 0, width: 100, height: 100 },
+    round: { horizontal: [10, 10, 10, 10], vertical: [40, 40, 40, 40] },
+  };
+  const normalized = normalizeBackdropMask(elliptical);
+  assert.deepEqual(normalized.round.radii, [10, 10, 10, 10]);
+  assert.deepEqual(normalized.round.verticalRadii, [40, 40, 40, 40]);
+  // (2, 2) and (5, 5): outside the rx=10/ry=40 corner ellipse but inside a
+  // circular r=10 corner — round-1 dropped the vertical radii and painted 1.
+  assert.equal(computeBackdropMaskCoverage(elliptical, 2, 2), 0);
+  assert.ok(computeBackdropMaskCoverage(elliptical, 5, 5) < 0.5, 'outside the tall ellipse');
+  // (1, 35): inside the tall ellipse (q ~= 0.91).
+  assert.equal(computeBackdropMaskCoverage(elliptical, 1, 35), 1);
+  // Center and straight edges are unaffected.
+  assert.equal(computeBackdropMaskCoverage(elliptical, 50, 50), 1);
+  assert.equal(computeBackdropMaskCoverage(elliptical, 50, 2), 1);
+  assert.equal(computeBackdropMaskCoverage(elliptical, -5, 50), 0);
+
+  // Vertical-only record (horizontal null): mirrors vertical, never throws.
+  const verticalOnly = {
+    type: 'inset',
+    rect: { x: 0, y: 0, width: 100, height: 100 },
+    round: { horizontal: null, vertical: [16, 16, 16, 16] },
+  };
+  const normalizedVertical = normalizeBackdropMask(verticalOnly, 2);
+  assert.deepEqual(normalizedVertical.round.radii, [32, 32, 32, 32]);
+  assert.equal(normalizedVertical.round.verticalRadii, null, 'mirrored quads are uniform');
+  assert.equal(computeBackdropMaskCoverage(verticalOnly, 50, 50), 1);
+  assert.equal(computeBackdropMaskCoverage(verticalOnly, 1, 1), 0, 'cut corner with r=16');
+
+  // Malformed quads still fail closed.
+  assert.throws(() => normalizeBackdropMask({
+    type: 'inset',
+    rect: { x: 0, y: 0, width: 100, height: 100 },
+    round: { horizontal: [10, 10, 10, 10], vertical: [10, 10] },
+  }), RangeError);
+});
+
+test('P2-2 uniforms: elliptical inset uploads u_maskVerticalRadii; uniform inset mirrors radii', () => {
+  const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+  env.gl.viewport(0, 0, 400, 300);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
+  const res = pass.apply({
+    items: [
+      makeItem({
+        nodeId: 1,
+        mask: {
+          type: 'inset',
+          rect: { x: 0, y: 0, width: 100, height: 100 },
+          round: { horizontal: [10, 10, 10, 10], vertical: [40, 40, 40, 40] },
+        },
+      }),
+      makeItem({
+        nodeId: 2,
+        mask: {
+          type: 'inset',
+          rect: { x: 10, y: 20, width: 100, height: 80 },
+          round: { horizontal: [12, 12, 12, 12] },
+        },
+      }),
+    ],
+  });
+  assert.equal(res.ok, true);
+  const compositeProg = createCompositePrograms(env.gl).composite;
+  const draws = env.drawsWithProgram(compositeProg);
+  assert.equal(draws.length, 2);
+  approxArray(draws[0].uniforms.u_maskRadii, [10, 10, 10, 10]);
+  approxArray(draws[0].uniforms.u_maskVerticalRadii, [40, 40, 40, 40]);
+  approxArray(draws[1].uniforms.u_maskRadii, [12, 12, 12, 12]);
+  approxArray(draws[1].uniforms.u_maskVerticalRadii, [12, 12, 12, 12], 1e-9, 'uniform corners mirror');
+  assert.equal(env.errors.length, 0);
+});
+
+test('nits: garbage fillRule fails closed; zero-radius ellipse/circle paint nothing; offset shifts geometry', () => {
+  assert.throws(() => normalizeBackdropMask({
+    type: 'polygon',
+    fillRule: 'banana',
+    points: TRIANGLE.points,
+  }), TypeError);
+  assert.equal(normalizeBackdropMask({ type: 'polygon', points: TRIANGLE.points }).fillRule, 'nonzero');
+  assert.equal(normalizeBackdropMask({ type: 'polygon', fillRule: null, points: TRIANGLE.points }).fillRule, 'nonzero');
+
+  // Degenerate ellipse: coverage 0 even at the exact center (was 0.5).
+  assert.equal(
+    computeBackdropMaskCoverage({ type: 'ellipse', center: { x: 50, y: 50 }, radiusX: 0, radiusY: 0 }, 50, 50),
+    0,
+  );
+  assert.equal(
+    computeBackdropMaskCoverage({ type: 'ellipse', center: { x: 50, y: 50 }, radiusX: 10, radiusY: 0 }, 50, 50),
+    0,
+  );
+
+  // Offset (scroll shift) in CSS px, applied before scaling.
+  const shifted = normalizeBackdropMask(TRIANGLE, 2, { offsetX: 30, offsetY: 40 });
+  assert.deepEqual(shifted.points, [[-40, -40], [160, -40], [-40, 120]]);
+  assert.equal(computeBackdropMaskCoverage(TRIANGLE, 20, 30, { offsetX: 30, offsetY: 40 }), 0);
+  assert.equal(computeBackdropMaskCoverage(TRIANGLE, -10, -10, { offsetX: 30, offsetY: 40 }), 1);
+  assert.throws(() => normalizeBackdropMask(TRIANGLE, 1, { offsetX: 'x' }), RangeError);
+});
+
+test('P2-1: scrolled stacked panels shift resolved geometry by -scroll (plan viewport and per-call)', () => {
+  const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+  env.gl.viewport(0, 0, 400, 300);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
+
+  // Layout element at (40, 60); scroll (30, 40) puts its screen bounds at
+  // (10, 20). resolvedClipPath is layout coords; bounds are screen coords.
+  const overlay = makeItem({
+    nodeId: 2,
+    bounds: [10, 20, 100, 80],
+    radius: 0,
+    blur: 5,
+    resolvedClipPath: {
+      type: 'polygon',
+      points: [
+        { x: 40, y: 60 },
+        { x: 140, y: 60 },
+        { x: 40, y: 140 },
+      ],
+    },
+  });
+  const res = pass.apply({
+    viewport: { width: 400, height: 300, scrollX: 30, scrollY: 40 },
+    items: [overlay],
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(
+    res.items[0].mask.points,
+    [[10, 20], [110, 20], [10, 100]],
+    'mask shifted into the screen frame of bounds',
+  );
+  const compositeProg = createCompositePrograms(env.gl).composite;
+  const draws = env.drawsWithProgram(compositeProg);
+  assert.equal(draws.length, 1);
+  approxArray(Array.from(draws[0].uniforms.u_maskPoints), [10, 20, 110, 20, 10, 100], 1e-9);
+  assert.equal(env.errors.length, 0);
+  assert.equal(pool.getStats().inUse, 0);
+
+  // computeBackdropBlurRegion: per-call scrollX/scrollY does the same shift.
+  const geo = computeBackdropBlurRegion(overlay, {
+    viewportWidth: 400,
+    viewportHeight: 300,
+    scrollX: 30,
+    scrollY: 40,
+  });
+  assert.deepEqual(geo.mask.points, [[10, 20], [110, 20], [10, 100]]);
+
+  // Absolute polygon clipPath shifts too; explicit item.mask stays screen-frame
+  // unless maskLayoutCoords says otherwise.
+  const viaClipPath = computeBackdropBlurRegion(
+    makeItem({
+      bounds: [10, 20, 100, 80],
+      clipPath: { type: 'polygon', points: [{ x: 40, y: 60 }, { x: 140, y: 60 }, { x: 40, y: 140 }] },
+    }),
+    { viewportWidth: 400, viewportHeight: 300, scrollX: 30, scrollY: 40 },
+  );
+  assert.deepEqual(viaClipPath.mask.points, [[10, 20], [110, 20], [10, 100]]);
+  const viaMask = computeBackdropBlurRegion(
+    makeItem({ bounds: [10, 20, 100, 80], mask: TRIANGLE }),
+    { viewportWidth: 400, viewportHeight: 300, scrollX: 30, scrollY: 40 },
+  );
+  assert.deepEqual(viaMask.mask.points, [[10, 20], [110, 20], [10, 100]], 'explicit mask already screen-frame');
+  const viaMaskLayout = computeBackdropBlurRegion(
+    makeItem({
+      bounds: [10, 20, 100, 80],
+      maskLayoutCoords: true,
+      mask: {
+        type: 'polygon',
+        points: [{ x: 40, y: 60 }, { x: 140, y: 60 }, { x: 40, y: 140 }],
+      },
+    }),
+    { viewportWidth: 400, viewportHeight: 300, scrollX: 30, scrollY: 40 },
+  );
+  assert.deepEqual(viaMaskLayout.mask.points, [[10, 20], [110, 20], [10, 100]]);
+});
+
+test('P2-5: >64-point polygon degrades per-item (skipped), siblings still composite', () => {
+  const manyPoints = Array.from({ length: MAX_MASK_POINTS + 1 }, (_, i) => ({
+    x: 10 + (i % 10) * 10,
+    y: 20 + Math.floor(i / 10) * 10,
+  }));
+  // Direct normalize still fails closed...
+  assert.throws(
+    () => normalizeBackdropMask({ type: 'polygon', points: manyPoints }),
+    RangeError,
+  );
+  // ...and the region helper reports the item skipped instead of throwing.
+  const oversizeGeo = computeBackdropBlurRegion(
+    makeItem({ resolvedClipPath: { type: 'polygon', points: manyPoints } }),
+    { viewportWidth: 400, viewportHeight: 300 },
+  );
+  assert.equal(oversizeGeo.skipped, true);
+  assert.equal(oversizeGeo.reason, 'mask-polygon-too-large');
+  assert.equal(oversizeGeo.mask, null);
+  assert.equal(oversizeGeo.maskOversize, true);
+  assert.equal(oversizeGeo.maskPointCount, MAX_MASK_POINTS + 1);
+
+  const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+  env.gl.viewport(0, 0, 400, 300);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
+  const res = pass.apply({
+    items: [
+      makeItem({ nodeId: 1, resolvedClipPath: { type: 'polygon', points: manyPoints } }),
+      makeItem({ nodeId: 2, resolvedClipPath: TRIANGLE }),
+    ],
+  });
+  assert.equal(res.ok, true, 'oversize polygon no longer aborts the whole pass');
+  assert.equal(res.appliedCount, 1);
+  assert.equal(res.skippedCount, 1);
+  assert.equal(res.items[0].skipped, true);
+  assert.equal(res.items[0].reason, 'mask-polygon-too-large');
+  assert.equal(res.items[0].maskOversize, true);
+  assert.equal(res.items[0].maskPointCount, MAX_MASK_POINTS + 1);
+  assert.equal(res.items[1].maskType, 'polygon');
+  const compositeProg = createCompositePrograms(env.gl).composite;
+  assert.equal(env.drawsWithProgram(compositeProg).length, 1, 'only the valid sibling composited');
+  assert.equal(env.errors.length, 0);
+  assert.equal(pool.getStats().inUse, 0);
+
+  // Every item oversize: all skipped, still ok (no GL work at all).
+  const env2 = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+  env2.gl.viewport(0, 0, 400, 300);
+  const pool2 = createFboPool({ gl: env2.gl, maxWidth: 1024, maxHeight: 1024 });
+  const pass2 = createBackdropBlurPass({ gl: env2.gl, fboPool: pool2 });
+  const res2 = pass2.apply({
+    items: [makeItem({ resolvedClipPath: { type: 'polygon', points: manyPoints } })],
+  });
+  assert.equal(res2.ok, true);
+  assert.equal(res2.appliedCount, 0);
+  assert.equal(res2.skippedCount, 1);
+  assert.equal(env2.state.copyHistory.length, 0);
+});
+
+test('P2-4: backdropBlurs input carries the mask when present; bare mirror stays rounded-rect (documented)', () => {
+  const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+  env.gl.viewport(0, 0, 400, 300);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
+
+  // backdropBlurs entries carrying resolvedClipPath composite masked, exactly
+  // like the same entry under items.
+  const maskedMirror = [{
+    nodeId: 7,
+    itemIndex: 0,
+    bounds: [10, 20, 100, 80],
+    rect: [10, 20, 100, 80],
+    radius: [8, 8, 8, 8],
+    blur: 4,
+    opacity: 1,
+    resolvedClipPath: TRIANGLE,
+  }];
+  const res = pass.apply({ backdropBlurs: maskedMirror });
+  assert.equal(res.ok, true);
+  assert.equal(res.items[0].maskType, 'polygon');
+  const compositeProg = createCompositePrograms(env.gl).composite;
+  const draws = env.drawsWithProgram(compositeProg);
+  assert.equal(draws.length, 1);
+  assert.equal(draws[0].uniforms.u_maskType, 1);
+  assert.equal(draws[0].uniforms.u_maskPointCount, 3);
+
+  // A bare render-plan mirror (no mask fields) composites the legacy
+  // rounded-rect mask — the documented dual-path behavior pinned here so it
+  // is a chosen contract, and render-plan builds the mirror that way.
+  const bareMirror = [{
+    nodeId: 7,
+    itemIndex: 0,
+    bounds: [10, 20, 100, 80],
+    rect: [10, 20, 100, 80],
+    radius: [8, 8, 8, 8],
+    blur: 4,
+    opacity: 1,
+  }];
+  const res2 = pass.apply({ backdropBlurs: bareMirror });
+  assert.equal(res2.ok, true);
+  assert.equal(res2.items[0].mask, null);
+  assert.equal(res2.items[0].maskType, 'rounded-rect');
+  assert.equal(env.errors.length, 0);
+});
+
+test('shader sources (round-2): vertical radii uniform, polygon guard, degenerate ellipse', () => {
+  const source = blurModule.shaderSources.backdropCompositeFragment;
+  assert.ok(source.includes('uniform vec4 u_maskVerticalRadii'));
+  assert.ok(source.includes('u_maskPointCount < 3'), 'pointCount 0 with type 1 must not index u_maskPoints[-1]');
+  assert.ok(source.includes('radii.x <= 0.0 || radii.y <= 0.0'));
+});

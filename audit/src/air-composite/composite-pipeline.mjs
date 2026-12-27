@@ -37,6 +37,13 @@
  * With custom layers registered they always run in their phase (even on an empty plan); the
  * backdrop step is skipped only when there are no backdrop items.
  *
+ * Scroll / mask (M769 P2-1/P2-4/P2-5): the pipeline feeds `{ plan }` to the backdrop pass, so
+ * `plan.viewport.scrollX/scrollY` shifts layout-space resolvedClipPath geometry into the
+ * screen frame (or per-call `scrollX/scrollY`). A `>64`-point polygon mask degrades per-item
+ * (skipped with `mask-polygon-too-large`) instead of failing the composite. `plan.backdropBlurs`
+ * mirrors built by render-plan carry no mask fields — supply `resolvedClipPath`/`mask` on the
+ * mirror entries, or pass the plan's `items`, for masked compositing.
+ *
  * GL-state isolation: the whole composite (all phases) runs inside a snapshot/restore of the
  * draw/read framebuffer bindings, viewport, scissor box, program, VAO, texture unit 0 + active
  * unit bindings, cap enables and blend state, restored in `finally` on success and failure. The internal
