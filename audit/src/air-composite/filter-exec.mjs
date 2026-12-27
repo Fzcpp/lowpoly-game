@@ -574,6 +574,12 @@ function resolveTargetViewport(gl, viewportInput, scale, label) {
 
 export function isElementFilterItem(item) {
   if (!item || typeof item !== 'object' || Array.isArray(item) || ArrayBuffer.isView(item)) return false;
+  // Bare `plan.filters` mirrors carry no role/kind — only the mirror marker
+  // fields M851 emits ({ nodeId, itemIndex, bounds/rect, filterAlpha, ... }).
+  if (item.role === undefined && item.kind === undefined
+    && Number.isInteger(item.itemIndex)
+    && (item.filterAlpha !== undefined || item.needsOffscreenPass !== undefined)
+    && (item.bounds !== undefined || item.rect !== undefined)) return true;
   if (item.role === 'filter' || item.role === 'FILTER_FILTER') {
     if (item.filterState && typeof item.filterState === 'object') return true;
     const state = item.filter;
@@ -643,6 +649,10 @@ export function extractFilterSegmentItems(ctx, callOpts = {}) {
         TypeError,
       );
     }
+    // A full plan also carries `filters` mirrors next to `items`; when the
+    // ctx IS the plan (apply(plan) path), mirrors must not shadow the real
+    // items — segment extraction is only for segment-shaped ctxs (no items).
+    if (ctx && Array.isArray(ctx.items)) return null;
     return ctxFilters.filter(Boolean);
   }
   return null;

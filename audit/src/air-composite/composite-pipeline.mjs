@@ -912,7 +912,11 @@ export function createCompositePipeline(options = {}) {
       return fromCall;
     }
     const fromCtxItems = rawCtx && rawCtx.filterItems !== undefined && rawCtx.filterItems !== null ? rawCtx.filterItems : undefined;
-    const fromCtxFilters = rawCtx && rawCtx.filters !== undefined && rawCtx.filters !== null ? rawCtx.filters : undefined;
+    // `filters` mirrors on a full-plan ctx (plan + mirrors) are not a segment:
+    // when the ctx carries `items` (or a `plan`), segment extraction must not
+    // shadow the real plan items. Explicit `filterItems` always wins above.
+    const ctxIsFullPlan = Boolean(rawCtx && (Array.isArray(rawCtx.items) || rawCtx.plan !== undefined));
+    const fromCtxFilters = !ctxIsFullPlan && rawCtx && rawCtx.filters !== undefined && rawCtx.filters !== null ? rawCtx.filters : undefined;
     const fromCtx = fromCtxItems !== undefined ? fromCtxItems : fromCtxFilters;
     if (fromCtx !== undefined) {
       if (!Array.isArray(fromCtx)) {
