@@ -179,6 +179,9 @@
  *   （假设在流中的位置，行内级在行内、块级在新行）放置，出流盒不影响其后流内内容的位置；
  *   flex/grid 容器内与 fixed
  *   仍按包含块原点回退。行内格式化传入的强制宽（含 flex/grid 项强制宽）只锁宽不锁高：
+ *   sticky（M845 Phase A）：在流静态布局（inset 不平移 LayoutBox、布局不吃滚动偏移），
+ *   并在结果旁带 `sticky` Map 记录静态边框盒 / margin 盒 / 解析后 inset（px 或 null）/
+ *   钳制 CB（父 content box）/ inset 解析 CB / 子树记录区间；滚动期位移由 scroll 层计算。
  *   强制宽与声明高同时存在时声明高照常生效（`forcedBorderH` 仍可覆盖，M740）。
  * - overflow：overflowX 或 overflowY 任一为 HIDDEN / SCROLL / AUTO / CLIP 时，该盒的 padding box
  *   成为其后代的裁剪框；后代的 `clipRect` 是祖先裁剪框逐层交集（null 表示无裁剪）。
@@ -284,7 +287,8 @@ export const LAYOUT_SPEC = Object.freeze({
   displays: Object.freeze(['NONE', 'BLOCK', 'INLINE', 'INLINE_BLOCK', 'FLEX', 'INLINE_FLEX', 'GRID-via-options.getGridStyle', 'INLINE_GRID-via-options.getGridStyle', 'GRID-as-block-flow-fallback', 'INLINE_GRID-as-inline-block-fallback', 'UNKNOWN-as-BLOCK', 'CONTENTS-as-inline-level', 'TABLE..TABLE_CAPTION-as-BLOCK (M709 documented degradation until layoutTable)']),
   tableDisplayDegradation: 'M709: every table-* DISPLAY value maps to BLOCK block flow until the layoutTable mission',
   verticalAlignVia: 'options.getVerticalAlign|style-record/node.style verticalAlign|vertical-align string fields (undeclared=no-offset, declared baseline aligns to line baseline)',
-  positions: Object.freeze(['STATIC', 'RELATIVE', 'ABSOLUTE', 'FIXED', 'STICKY-as-static']),
+  positions: Object.freeze(['STATIC', 'RELATIVE', 'ABSOLUTE', 'FIXED', 'STICKY-in-flow+meta(SCROLL-PHASE-DISPLACEMENT)']),
+  stickyVia: 'M845 Phase A: sticky boxes lay out in flow at their static position (insets never shift LayoutBox.x/y; no scroll input to layoutTree); result.sticky is a side-band Map<node, meta> with the unfaded static border box, margin box, resolved px insets (null = auto/unresolved), clamp CB = parent content box, inset-resolution CB (parent content box, or the grid area for grid items), and the [start,end) record range of the subtree; displacement is computed at scroll/paint time by the scroll layer (M822 §5).',
   flexBasisVia: 'options.getFlexBasis',
   flexStyleVia: 'options.getFlexStyle|options.getAlignSelf|options.getAlignContent|options.getFlexOrder|style-record/node.style alignSelf|align-content|order string fields (M844; align-self auto inherits align-items, align-content distributes multi-line cross free space, order is stable integer main-axis key)',
   gridAutoRepeat: 'M844: repeat(auto-fill|auto-fit) counts from container available width/height + min track size + gap, capped at GRID_MAX_TRACKS per axis',
@@ -5490,6 +5494,34 @@ function layoutElement(env, node, S, input) {
   env.records.push(box);
   if (env.stack.length > 0) env.stack[env.stack.length - 1].children.push(box);
 
+  // M845 Phase A (M822 §5.2): sticky boxes stay in flow at their static
+  // position — insets never shift LayoutBox and layoutTree takes no scroll
+  // input. At the seed point (speculativeDepth === 0 only, so measurement
+  // passes never register) we capture the parent frame + this record's
+  // start index; the entry is finalized lazily in finalizeRecords, once
+  // every post-placement shift (inline finishLine, bottom-anchored shifts
+  // of ancestors) has settled and the parent's final content box is known.
+  // input.cbW/cbH are the inset-resolution bases this placement saw (for
+  // grid items they are the grid area, M822 §6.4). Sticky is always in
+  // flow, so this never fires for abs/fixed modes (they cannot be sticky).
+  let stickySeed = null;
+  if (S.position === POSITION.STICKY && env.speculativeDepth === 0 && env.stickySeeds) {
+    stickySeed = {
+      node,
+      S,
+      startIdx,
+      parentBox: env.stack.length > 0 ? env.stack[env.stack.length - 1].box : null,
+      insetCbW: cbW,
+      insetCbH: cbH,
+      marL: E.marL, marR: E.marR, marT: E.marT, marB: E.marB,
+      declaredMarL: E.marAutoL ? null : E.marL,
+      declaredMarR: E.marAutoR ? null : E.marR,
+      declaredMarT: E.marAutoT ? null : E.marT,
+      declaredMarB: E.marAutoB ? null : E.marB,
+    };
+    env.stickySeeds.push(stickySeed);
+  }
+
   let insetL = null;
   let insetR = null;
   let insetT = null;
@@ -5828,6 +5860,17 @@ function layoutElement(env, node, S, input) {
   }
 
   env.stack.pop();
+  if (stickySeed) {
+    stickySeed.endIdx = env.records.length;
+    // Effective margins exactly as this placement resolved them (declared
+    // px plus the auto distribution applied above for flow-block/root).
+    // Flex/grid containers distribute auto margins outside this call, so
+    // for placed items these stay the declared floor (M845 simplification).
+    stickySeed.effMarL = marL;
+    stickySeed.effMarR = marR;
+    stickySeed.effMarT = marT;
+    stickySeed.effMarB = marB;
+  }
   return box;
 }
 
@@ -5835,9 +5878,74 @@ function layoutElement(env, node, S, input) {
 // 收尾与对外接口
 // ---------------------------------------------------------------------------
 
+// M845 Phase A: build the side-band sticky metadata by reading FINAL
+// record values (every shiftRecords pass is done by now). Insets resolve
+// against the inset-resolution CB captured at seed time (parent content
+// box, or the grid area for grid items); the clamp CB is always the
+// parent frame's final content box (viewport for a sticky root).
+function buildStickyMeta(env, seeds) {
+  const sticky = new Map();
+  if (!seeds || seeds.length === 0) return sticky;
+  const vp = env.viewport;
+  const remBase = env.rootFontSize;
+  for (let i = 0; i < seeds.length; i++) {
+    const seed = seeds[i];
+    const box = env.records[seed.startIdx];
+    if (!box || box.node !== seed.node) continue;
+    const S = seed.S;
+    const inset = (sv, base) => resolveLength(sv, base, S || {}, vp, remBase);
+    const parent = seed.parentBox;
+    const cbContentBox = parent
+      ? { x: parent.contentX, y: parent.contentY, w: parent.contentW, h: parent.contentH }
+      : { x: 0, y: 0, w: vp ? vp.width : 0, h: vp ? vp.height : 0 };
+    const insetCbBox = parent
+      ? { x: parent.contentX, y: parent.contentY, w: seed.insetCbW, h: seed.insetCbH }
+      : { x: 0, y: 0, w: seed.insetCbW, h: seed.insetCbH };
+    // Resolved margins: the effective margins layoutElement settled on
+    // (declared px plus any auto-margin distribution on the flow-block /
+    // root path; flex/grid-distributed auto margins stay declared-floor —
+    // documented simplification). Geometric recovery from CB edges would
+    // conflate ordinary flow consumption (preceding siblings on the lead
+    // axis, trailing free space) with margins, so it is not used.
+    const hasDeclared = seed.declaredMarL != null && seed.declaredMarR != null
+      && seed.declaredMarT != null && seed.declaredMarB != null;
+    const resL = seed.effMarL != null ? seed.effMarL : (seed.declaredMarL || 0);
+    const resR = seed.effMarR != null ? seed.effMarR : (seed.declaredMarR || 0);
+    const resT = seed.effMarT != null ? seed.effMarT : (seed.declaredMarT || 0);
+    const resB = seed.effMarB != null ? seed.effMarB : (seed.declaredMarB || 0);
+    sticky.set(seed.node, {
+      node: seed.node,
+      parentNode: parent ? parent.node : null,
+      box: { x: box.x, y: box.y, w: box.w, h: box.h },
+      marginBox: {
+        x: box.x - resL,
+        y: box.y - resT,
+        w: box.w + resL + resR,
+        h: box.h + resT + resB,
+      },
+      margins: { top: resT, right: resR, bottom: resB, left: resL },
+      marginsDeclared: hasDeclared ? {
+        top: seed.declaredMarT, right: seed.declaredMarR,
+        bottom: seed.declaredMarB, left: seed.declaredMarL,
+      } : null,
+      insets: {
+        top: inset(S ? S.top : null, seed.insetCbH),
+        right: inset(S ? S.right : null, seed.insetCbW),
+        bottom: inset(S ? S.bottom : null, seed.insetCbH),
+        left: inset(S ? S.left : null, seed.insetCbW),
+      },
+      cbContentBox,
+      insetCbBox,
+      recordRange: [seed.startIdx, seed.endIdx == null ? env.records.length : seed.endIdx],
+    });
+  }
+  return sticky;
+}
+
 function finalizeRecords(env) {
   const nodes = new Map();
   const pseudos = new Map();
+  const sticky = buildStickyMeta(env, env.stickySeeds);
   const count = env.records.length;
   const clipRects = new Array(count);
   for (let i = 0; i < count; i++) {
@@ -5909,7 +6017,7 @@ function finalizeRecords(env) {
     }
     byPseudo.set(pseudo, box);
   }
-  return { nodes, pseudos };
+  return { nodes, pseudos, sticky };
 }
 
 function enforceViewport(vp) {
@@ -5976,6 +6084,7 @@ function performLayout(env, rootNode, options) {
   else env.getGridStyle = typeof env.getGridStyle === 'function' ? env.getGridStyle : null;
   env.rootFontSize = resolveRootFontSize(env, rootNode, opts);
   env.records = [];
+  env.stickySeeds = [];
   env.stack = [];
   env.fixedPending = [];
   env.viewportAbs = [];
@@ -6124,13 +6233,14 @@ export function createJsLayout(options = {}) {
     if (typeof mergedOpts.getStyleRecord !== 'function' && typeof mergedOpts.styleOf !== 'function') {
       mergedOpts.getStyleRecord = baseEnv.defaultGetStyleRecord;
     }
-    const { nodes, pseudos } = performLayout(env, rootNode, mergedOpts);
+    const { nodes, pseudos, sticky } = performLayout(env, rootNode, mergedOpts);
     engineState.layoutPasses += 1;
     engineState.nodeCount = nodes.size;
     engineState.measuredTextNodes = env.measuredTextNodes.size;
     return {
       nodes,
       pseudos,
+      sticky,
       source: LAYOUT_ENGINE_SOURCE,
       stats: {
         nodeCount: engineState.nodeCount,
