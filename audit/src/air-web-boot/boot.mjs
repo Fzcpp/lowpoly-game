@@ -1044,9 +1044,17 @@ export function createAirGameBoot(input = {}) {
     clockHoldActive = true;
     // Anchor on the freeze instant (the candidate axis ticks arrive on);
     // rawNowMs() would drift off-axis under explicit live timestamps.
-    clockHoldSinceRawMs = typeof firstGatedTs === 'number' && Number.isFinite(firstGatedTs)
-      ? firstGatedTs
-      : rawNowMs();
+    // holdAt resolved the raw freeze (heldRawBaseMs = raw freeze) — anchor
+    // boot bookkeeping on it so repeat episodes stay raw-vs-raw (M763 r2;
+    // firstGatedTs is already game-visible there, so gap math would fold
+    // the prior offset a second time).
+    const hs = typeof clock.holdStats === 'function' ? clock.holdStats() : null;
+    const rawFreeze = hs && typeof hs.lastCandidateRaw === 'number' ? hs.lastCandidateRaw : null;
+    clockHoldSinceRawMs = rawFreeze !== null
+      ? rawFreeze
+      : (typeof firstGatedTs === 'number' && Number.isFinite(firstGatedTs)
+        ? firstGatedTs
+        : rawNowMs());
     clockHoldTicks = 0;
     clockHoldLastGapMs = 0;
   }

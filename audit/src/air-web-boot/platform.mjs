@@ -141,12 +141,17 @@ export function resolveInitialViewport(viewportOption, host) {
  * instant at the candidate of the episode's first gated tick; while held,
  * `tick(ts)` returns the frozen instant (candidates are absorbed, not
  * clamped-counted) and `now()` returns it in both modes. `releaseHold()`
- * grows `holdOffsetMs` by (raw candidate − frozen) and the clock resumes
- * from the frozen instant, so the hold gap never reaches game callbacks
- * as one giant delta; pass-through/source readings keep advancing on the
- * raw wall internally (see `rawNow()` / `getStats().holdOffsetMs`). In
- * virtual mode `setTime` clears the hold (a deliberate scrub rewinds the
- * frozen instant with it, cancelling the accumulated offset).
+ * grows `holdOffsetMs` by (raw candidate − raw freeze) and the clock
+ * resumes from the frozen instant. After a release (M763 r2) raw-axis
+ * candidates — live source readings and explicit stamps in live mode,
+ * explicit stamps in virtual mode — are rebased by the accumulated
+ * `holdOffsetMs` in `tick()`/`now()` (`game = raw − holdOffsetMs`), so
+ * the first post-release frame reports the normal frame interval rather
+ * than the whole hold gap as one giant delta; virtual pinned reads
+ * already carry the game instant and stay untouched. Gate-budget code
+ * keeps reading the raw wall via `rawNow()`. In virtual mode `setTime`
+ * clears the accumulated offset (a deliberate scrub repositions on the
+ * game axis, and while held also rewinds the frozen instant with it).
  */
 export function createBootClock(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -214,15 +219,15 @@ export function createBootClock(options = {}) {
     // consults the source chain, and the tick floor below only clamps
     // explicit tick timestamps against the previous tick instant - never
     // against mid-init source readings pooled from layout/resize passes.
-    // M763 exception: after holdOffsetMs has folded a released hold, the
-    // game-visible standpoint is `current` (the resume-from-frozen
-    // instant) minus nothing — source readings are raw wall and would
-    // re-leak the whole hold gap into now(); consumers resume via the
-    // next explicit tick stamp (current advances) while now() reports
-    // the frozen standpoint until then. holdOffsetMs > 0 gates this.
-    if (holdEnabled && holdOffsetMs > 0 && current !== null) return current;
+    // M763 r2: after a released hold folds into holdOffsetMs, live source
+    // readings are raw wall, so game-visible now() rebase them by the
+    // accumulated offset (`game = raw − holdOffsetMs`) instead of pinning
+    // to `current` — which only held until the next tick and then let the
+    // whole hold gap leak in as one giant delta. Rebased reads stay
+    // monotonic against the frozen resume point (offset folded at release
+    // time only grows), and tick() starts from the same rebased axis.
     const v = readSource();
-    if (v !== null) return v;
+    if (v !== null) return holdEnabled && holdOffsetMs > 0 ? v - holdOffsetMs : v;
     return current === null ? 0 : current;
   }
 
@@ -230,15 +235,32 @@ export function createBootClock(options = {}) {
     if (disposed) throw new Error(`air-web-boot: boot clock is disposed (${op})`);
   }
 
+  // M763 r2: game-visible candidate for a raw-axis reading — subtract the
+  // accumulated released-hold offset so the hold gap never reappears as a
+  // delta. Applies to live source readings and to explicit stamps (live
+  // and virtual), which callers supply on the raw axis. Virtual pinned
+  // reads (no explicit stamp, not held) already carry the game instant and
+  // are never rebased.
+  function rebaseCandidate(raw, explicit) {
+    if (!holdEnabled || holdOffsetMs <= 0 || raw === null) return raw;
+    if (!explicit && virtual) return raw;
+    return raw - holdOffsetMs;
+  }
+
   function tick(timestamp) {
     assertAlive('tick');
     let candidate = null;
+    let explicit = false;
     // Any finite caller timestamp is honored verbatim, including negatives:
     // pre-M640 `render(ts)` passed `typeof number && Number.isFinite(ts)`
     // straight through, and the clock preserves that contract instead of
     // silently substituting the source for negative inputs (M640 r1).
+    // M763 r2 exception: in held mode with a folded offset, explicit stamps
+    // arrive on the raw wall axis and are rebased (see rebaseCandidate) so
+    // the first post-release tick reports the normal frame interval.
     if (typeof timestamp === 'number' && Number.isFinite(timestamp)) {
       candidate = timestamp;
+      explicit = true;
     } else if (virtual) {
       // Pinned mode: a tick without an explicit instant keeps the current
       // virtual time (seeded from the source only before the first tick).
@@ -249,6 +271,7 @@ export function createBootClock(options = {}) {
     lastCandidateRaw = candidate;
     const previous = current;
     if (candidate === null) candidate = previous === null ? 0 : previous;
+    else if (!held) candidate = rebaseCandidate(candidate, explicit);
     // M763: held ticks absorb the candidate — the game-visible instant
     // stays frozen (no clamp counted: the candidate is intentionally
     // discarded, and releaseHold() will fold the gap into holdOffsetMs).
@@ -295,15 +318,16 @@ export function createBootClock(options = {}) {
     current = timestamp;
     hasTicked = true;
     scrubs += 1;
-    // M763: a deliberate scrub rewinds the frozen instant with the clock
-    // and cancels the accumulated hold offset (scrubbing is the only
-    // backwards-moving API; an armed hold must not survive it).
+    // M763: a deliberate scrub repositions on the game axis and cancels
+    // the accumulated hold offset (scrubbing is the only backwards-moving
+    // API); while held it also rewinds the frozen instant with the clock
+    // so the armed freeze tracks the scrubbed position.
     if (held) {
       heldAtMs = timestamp;
       heldRawBaseMs = timestamp;
       lastCandidateRaw = timestamp;
-      holdOffsetMs = 0;
     }
+    if (holdEnabled) holdOffsetMs = 0;
     return {
       timestamp: current,
       advanced: previous === null || current > previous,
@@ -321,17 +345,25 @@ export function createBootClock(options = {}) {
     if (!holdEnabled) return { held: false, timestamp: current };
     if (held) return { held: true, timestamp: heldAtMs, heldTicks: heldTicksCounted };
     let freeze = null;
+    let rawFreeze = null;
     if (typeof timestamp === 'number' && Number.isFinite(timestamp)) {
       freeze = timestamp;
+      // Explicit stamps arrive on the raw wall axis; the game-visible
+      // freeze is the rebased instant (M763 r2, repeat episodes).
+      rawFreeze = timestamp;
+      freeze = rebaseCandidate(timestamp, true);
     } else if (current !== null) {
       freeze = current;
+      rawFreeze = current + holdOffsetMs;
     } else {
-      freeze = readSource() ?? 0;
+      const v = readSource();
+      rawFreeze = v === null ? holdOffsetMs : v;
+      freeze = v === null ? holdOffsetMs : rebaseCandidate(v, false);
     }
     held = true;
     heldAtMs = freeze;
-    heldRawBaseMs = freeze;
-    lastCandidateRaw = freeze;
+    heldRawBaseMs = rawFreeze;
+    lastCandidateRaw = rawFreeze;
     heldTicksCounted = 0;
     return { held: true, timestamp: heldAtMs };
   }
@@ -341,15 +373,18 @@ export function createBootClock(options = {}) {
     if (!held) return { held: false, holdOffsetMs, timestamp: current };
     let rawCandidate = null;
     if (typeof atTimestamp === 'number' && Number.isFinite(atTimestamp)) rawCandidate = atTimestamp;
-    else if (virtual) rawCandidate = lastCandidateRaw === null ? current : lastCandidateRaw;
+    else if (virtual) rawCandidate = lastCandidateRaw === null
+      ? (current === null ? null : current + holdOffsetMs)
+      : lastCandidateRaw;
     else rawCandidate = readSource();
     const frozen = heldAtMs === null ? 0 : heldAtMs;
     // Raw base: the raw instant the hold froze at. In live mode the raw
     // source keeps advancing past release, so gap is lastCandidateRaw
-    // (or the explicit at-timestamp) minus the raw base; when both are
-    // on the same axis this equals rawCandidate − frozen.
+    // (or the explicit at-timestamp) minus the raw base; both sides are
+    // on the raw axis (heldRawBaseMs carries rawFreeze from holdAt), so
+    // the folded gap is holdOffsetMs-scale regardless of repeat episodes.
     let rawBase = heldRawBaseMs;
-    if (rawBase === null) rawBase = frozen;
+    if (rawBase === null) rawBase = frozen + holdOffsetMs;
     let gap = 0;
     if (rawCandidate !== null && rawCandidate !== undefined && Number.isFinite(rawCandidate) && rawCandidate > rawBase) {
       gap = rawCandidate - rawBase;

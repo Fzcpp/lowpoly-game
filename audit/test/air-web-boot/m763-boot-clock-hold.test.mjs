@@ -14,6 +14,10 @@
 // - createBootClock unit contract (hold:true): holdAt/releaseHold freeze
 //   and resume-from-frozen semantics, holdOffsetMs folding, double-hold /
 //   release-when-not-held no-ops, virtual setTime clearing the offset.
+// - M763 r2 (P2-1): after a release, live source readings and explicit
+//   raw-axis stamps rebase by holdOffsetMs in tick()/now() — the first
+//   post-release tick reports the normal frame interval (delta 16), not
+//   the whole hold gap; repeat episodes keep folding on the raw scale.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -90,7 +94,9 @@ test('m763 clock: holdAt freezes tick/now, releaseHold resumes from frozen and f
   assert.equal(clock.now(), 1000, 'game-visible time resumes from the frozen point');
   assert.equal(clock.getStats().holdOffsetMs, 48);
   source = 1064;
-  assert.deepEqual(clock.tick(1064), { timestamp: 1064, advanced: true, deltaMs: 64 });
+  // M763 r2: the explicit raw stamp rebases by holdOffsetMs (1064-48=1016,
+  // delta 16) — the 48ms hold gap never reaches game callbacks.
+  assert.deepEqual(clock.tick(1064), { timestamp: 1016, advanced: true, deltaMs: 16 });
 });
 
 test('m763 clock: hold is a no-op without hold:true; double-hold keeps first freeze; release-when-not-held is a no-op', () => {
@@ -127,6 +133,64 @@ test('m763 clock: virtual setTime scrub clears the hold offset (M763)', () => {
   const rel = clock.releaseHold(600);
   assert.equal(rel.heldGapMs, 100);
   sourceUnusedGuard(clock);
+  // M763 r2: the scrub cleared the pre-hold offset; the held release at 600
+  // folds a fresh 100ms (600-500), so the next raw stamp rebases to 532.
+  assert.equal(clock.getStats().holdOffsetMs, 100);
+  assert.deepEqual(clock.tick(632), { timestamp: 532, advanced: true, deltaMs: 32 });
+});
+
+// M763 r2 (reviewer P2-1): live no-stamp resume must not leak the hold gap
+// into the next tick delta. hold 1000->1064 folds offset 64; the tick at
+// source 1080 must report delta 16 (timestamp 1016), not 80.
+test('m763 clock: live no-stamp tick after release rebases by holdOffsetMs (delta 16, not the hold gap)', () => {
+  let source = 1000;
+  const clock = createBootClock({ now: () => source, hold: true });
+  clock.tick(1000);
+  clock.holdAt(1000);
+  source = 1016;
+  assert.equal(clock.tick(1016).timestamp, 1000);
+  source = 1048;
+  assert.equal(clock.tick(1048).timestamp, 1000);
+  source = 1064;
+  const rel = clock.releaseHold(1064);
+  assert.equal(rel.heldGapMs, 64);
+  assert.equal(clock.now(), 1000, 'now() resumes from the frozen point');
+  source = 1080;
+  assert.equal(clock.now(), 1016, 'live now() rebases the raw source by holdOffsetMs');
+  assert.equal(clock.rawNow(), 1080, 'raw wall standpoint stays unrebased');
+  const resumed = clock.tick();
+  assert.equal(resumed.timestamp, 1016, 'no-stamp resume lands one frame past the freeze');
+  assert.equal(resumed.deltaMs, 16, 'delta is the normal frame interval, not the 80ms hold gap');
+  source = 1096;
+  assert.deepEqual(clock.tick(1096), { timestamp: 1032, advanced: true, deltaMs: 16 }, 'explicit stamps rebase the same way');
+  assert.equal(clock.now(), 1032);
+});
+
+test('m763 clock: repeat hold episodes fold on the raw scale without double-counting the offset', () => {
+  let source = 1000;
+  const clock = createBootClock({ now: () => source, hold: true });
+  clock.tick(1000);
+  clock.holdAt(1000);
+  source = 1048;
+  clock.tick(1048);
+  source = 1064;
+  clock.releaseHold(1064);
+  assert.equal(clock.getStats().holdOffsetMs, 64);
+  source = 1080;
+  assert.deepEqual(clock.tick(1080), { timestamp: 1016, advanced: true, deltaMs: 16 });
+  source = 1112;
+  assert.deepEqual(clock.tick(1112), { timestamp: 1048, advanced: true, deltaMs: 32 });
+  // Second freeze arrives on the raw axis (1112); game-visible freeze is 1048.
+  clock.holdAt(1112);
+  assert.equal(clock.holdStats().heldAt, 1048, 'repeat freeze is the rebased game instant');
+  source = 1128;
+  assert.equal(clock.tick(1128).timestamp, 1048);
+  source = 1144;
+  const rel2 = clock.releaseHold(1144);
+  assert.equal(rel2.heldGapMs, 32, 'second gap measures raw-vs-raw (1144-1112), offset not double-counted');
+  assert.equal(clock.getStats().holdOffsetMs, 96);
+  source = 1160;
+  assert.deepEqual(clock.tick(1160), { timestamp: 1064, advanced: true, deltaMs: 16 });
 });
 
 function sourceUnusedGuard(clock) {
@@ -231,9 +295,11 @@ test('m763 boot: holdClockWhileMediaGated freezes tick/now during gated ticks; f
 
     const steady = boot.render(1080);
     assert.equal(steady.rendered, true);
-    // The freeze consumed the 1064 presenting stamp (candidate absorbed
-    // while held): the next explicit stamp resumes from the frozen point.
-    assert.equal(steady.timestamp, 1080, 'clock resumes advancing after release');
+    // M763 r2 (P2-1): the presenting stamp (1064) folded into holdOffsetMs
+    // at release, so the next raw stamp (1080) rebases to 1016 — one normal
+    // frame past the frozen instant, not an 80ms giant delta.
+    assert.equal(steady.timestamp, 1016, 'clock resumes from the frozen point with a normal frame step');
+    assert.deepEqual(seen, [1000, 1016], 'post-release callback delta is 16, not the hold gap');
     assert.equal('heldElapsedMs' in steady, false, 'steady presented frames carry no held fields');
     assert.equal('heldMs' in steady, false);
     const after = boot.getDiagnostics().imageResources.gate;
@@ -278,7 +344,11 @@ test('m763 boot: gate fail-open budget still fires at exactly 5000ms wall under 
     await flushAsync();
     const settled = boot.render(5016);
     assert.equal(settled.rendered, true);
-    assert.equal(settled.timestamp, 5016, 'game-visible time resumes advancing after the hold');
+    // M763 r2: the 5000ms fail-open fold (offset 5000) rebases the next raw
+    // stamp to 16 — game time resumes frozen+16, the 5016ms wall never lands
+    // as one delta.
+    assert.equal(settled.timestamp, 16, 'game-visible time resumes from the frozen point after the fold');
+    assert.deepEqual(seen, [0, 16]);
   } finally {
     boot.dispose();
   }
