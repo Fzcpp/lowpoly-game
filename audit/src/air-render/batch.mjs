@@ -2606,44 +2606,48 @@ export function normalizeTextShadowLayers(raw) {
     return [];
   }
   const out = [];
-  for (const layer of list) {
-    try {
-      if (typeof layer === 'string') {
-        out.push(...parseTextShadowString(layer));
+  try {
+    for (const layer of list) {
+      try {
+        if (typeof layer === 'string') {
+          out.push(...parseTextShadowString(layer));
+          continue;
+        }
+        if (!layer || typeof layer !== 'object') continue;
+        let x;
+        let y;
+        let blur;
+        let colorRaw;
+        if (Array.isArray(layer) || ArrayBuffer.isView(layer)) {
+          // M923: string lengths in tuple/object forms ("12px") parse as px
+          // instead of degrading the whole layer to a drop.
+          x = shadowLengthPx(layer[0]);
+          y = shadowLengthPx(layer[1]);
+          blur = shadowLengthPx(layer[2]);
+          if (Number.isNaN(blur)) blur = 0;
+          blur = Math.max(0, blur);
+          colorRaw = layer[4];
+        } else {
+          x = shadowLengthPx(layer.x !== undefined ? layer.x : layer.offsetX);
+          y = shadowLengthPx(layer.y !== undefined ? layer.y : layer.offsetY);
+          const blurRaw = layer.blur !== undefined ? layer.blur
+            : (layer.blurRadius !== undefined ? layer.blurRadius : 0);
+          blur = shadowLengthPx(blurRaw);
+          if (Number.isNaN(blur)) blur = 0;
+          blur = Math.max(0, blur);
+          colorRaw = layer.color;
+        }
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur)) continue;
+        blur = Math.min(blur, MAX_TEXT_SHADOW_BLUR_PX);
+        const color = resolveShadowLayerColor(colorRaw);
+        if (!(color[3] > 0)) continue;
+        out.push({ x, y, blur, color });
+      } catch (_e) {
         continue;
       }
-      if (!layer || typeof layer !== 'object') continue;
-      let x;
-      let y;
-      let blur;
-      let colorRaw;
-      if (Array.isArray(layer) || ArrayBuffer.isView(layer)) {
-        // M923: string lengths in tuple/object forms ("12px") parse as px
-        // instead of degrading the whole layer to a drop.
-        x = shadowLengthPx(layer[0]);
-        y = shadowLengthPx(layer[1]);
-        blur = shadowLengthPx(layer[2]);
-        if (Number.isNaN(blur)) blur = 0;
-        blur = Math.max(0, blur);
-        colorRaw = layer[4];
-      } else {
-        x = shadowLengthPx(layer.x !== undefined ? layer.x : layer.offsetX);
-        y = shadowLengthPx(layer.y !== undefined ? layer.y : layer.offsetY);
-        const blurRaw = layer.blur !== undefined ? layer.blur
-          : (layer.blurRadius !== undefined ? layer.blurRadius : 0);
-        blur = shadowLengthPx(blurRaw);
-        if (Number.isNaN(blur)) blur = 0;
-        blur = Math.max(0, blur);
-        colorRaw = layer.color;
-      }
-      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur)) continue;
-      blur = Math.min(blur, MAX_TEXT_SHADOW_BLUR_PX);
-      const color = resolveShadowLayerColor(colorRaw);
-      if (!(color[3] > 0)) continue;
-      out.push({ x, y, blur, color });
-    } catch (_e) {
-      continue;
     }
+  } catch (_e) {
+    return out;
   }
   return out;
 }
@@ -3361,6 +3365,8 @@ export function expandGlyphTextShadowSpecs(spec) {
   const bw = rect[2];
   const bh = rect[3];
   const strokeBit = INSTANCE_FLAGS.GLYPH_STROKE;
+  const gradFillBit = INSTANCE_FLAGS.GLYPH_GRADIENT_FILL;
+  const gradRepeatBit = INSTANCE_FLAGS.GRADIENT_REPEAT;
   // M923 halo alpha factor: legacy layer*fillAlpha for visible fills
   // (M700 contract); layer*opacityFactor for hollow stroked fills whose
   // fill alpha is 0 (Chrome does not scale the shadow by fill alpha).
@@ -3408,6 +3414,10 @@ export function expandGlyphTextShadowSpecs(spec) {
     delete copy.strokeWidth;
     delete copy.strokeColor;
     delete copy.sdfRadiusPx;
+    delete copy.textGradient;
+    delete copy.textGradientFrame;
+    delete copy.glyphGradientStopBase;
+    delete copy.glyphGradientStopCount;
     if (copy.fields && typeof copy.fields === 'object') {
       let fieldsCopy = null;
       try {
@@ -3422,27 +3432,33 @@ export function expandGlyphTextShadowSpecs(spec) {
       delete fieldsCopy.strokeWidth;
       delete fieldsCopy.strokeColor;
       delete fieldsCopy.sdfRadiusPx;
+      delete fieldsCopy.textGradient;
+      delete fieldsCopy.textGradientFrame;
+      delete fieldsCopy.glyphGradientStopBase;
+      delete fieldsCopy.glyphGradientStopCount;
       if (fieldsCopy.flags !== undefined) {
-        fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) & ~strokeBit;
+        fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
       }
       if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
         const p = Array.from(fieldsCopy.aParams);
-        if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit;
+        if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
         fieldsCopy.aParams = p;
       }
       if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [0, 0, 0, 0];
+      if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
       if (fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
       if (fieldsCopy.borderColor !== undefined) delete fieldsCopy.borderColor;
       // Outer copy.color (set below) must win the pick('aColor') race.
       if (fieldsCopy.aColor !== undefined) delete fieldsCopy.aColor;
       copy.fields = fieldsCopy;
     }
-    if (copy.flags !== undefined) copy.flags = flags & ~strokeBit;
+    if (copy.flags !== undefined) copy.flags = flags & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
     if (Array.isArray(copy.aParams) || ArrayBuffer.isView(copy.aParams)) {
       const p = Array.from(copy.aParams);
-      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit;
+      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit & ~gradFillBit & ~gradRepeatBit;
       copy.aParams = p;
     }
+    if (copy.aRadius !== undefined) copy.aRadius = [0, 0, 0, 0];
     if (copy.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
     if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
     if (copy.borderColor !== undefined) delete copy.borderColor;
@@ -3476,10 +3492,20 @@ function buildHollowStrokeCopy(spec) {
     if (!strokeNorm) return null;
     let sc = { ...spec };
     if (!sc || typeof sc !== 'object') return null;
+    const gradMask = ~(INSTANCE_FLAGS.GLYPH_GRADIENT_FILL | INSTANCE_FLAGS.GRADIENT_REPEAT);
     delete sc.textShadow;
     delete sc.textShadows;
     delete sc.textGradient;
     delete sc.textGradientFrame;
+    delete sc.glyphGradientStopBase;
+    delete sc.glyphGradientStopCount;
+    if (sc.flags !== undefined) sc.flags = sanitizeInstanceFlags(sc.flags) & gradMask;
+    if (Array.isArray(sc.aParams) || ArrayBuffer.isView(sc.aParams)) {
+      const p = Array.from(sc.aParams);
+      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & gradMask;
+      sc.aParams = p;
+    }
+    if (sc.aRadius !== undefined) sc.aRadius = [0, 0, 0, 0];
     if (sc.fields && typeof sc.fields === 'object') {
       let fieldsCopy = null;
       try { fieldsCopy = { ...sc.fields }; } catch (_e) { fieldsCopy = null; }
@@ -3488,6 +3514,15 @@ function buildHollowStrokeCopy(spec) {
         delete fieldsCopy.textShadows;
         delete fieldsCopy.textGradient;
         delete fieldsCopy.textGradientFrame;
+        delete fieldsCopy.glyphGradientStopBase;
+        delete fieldsCopy.glyphGradientStopCount;
+        if (fieldsCopy.flags !== undefined) fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) & gradMask;
+        if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
+          const p = Array.from(fieldsCopy.aParams);
+          if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & gradMask;
+          fieldsCopy.aParams = p;
+        }
+        if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
         sc.fields = fieldsCopy;
       }
     }
