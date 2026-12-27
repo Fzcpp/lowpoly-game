@@ -69,7 +69,8 @@
  * - 右键（button 2）的 `pointerdown` / `mousedown`（mouse/pen 指针，未被阻止）之后向同一目标
  *   派发 `contextmenu`（bubbles/cancelable，button 2 / buttons 2）。触摸不产生 contextmenu。
  *   派发顺序：pointerdown → mousedown → contextmenu。外部直接投递的 `contextmenu` 输入事件
- *   也被接受并直派（与 wheel 同口径，不查按压记录）。
+ *   被接受：无合成在途时直派（与 wheel 同口径）；与紧邻合成同目标/2s 窗口/8px 内的
+ *   显式投递视为同一手势重复而吞掉（M828，两序均只派发一次，计 suppressedDuplicates）。
  * - `contextmenu` 与主按压事件的 `handleInput` 返回值互不影响：contextmenu 的
  *   `preventDefault()` 只体现在 contextmenu 自身的派发结果中，不计入主事件统计通道。
  *
@@ -382,6 +383,13 @@ export function createAirInputBridge(options = {}) {
   // 双击/辅助点击在 click 之后按规范次序补发（detail 2 / 任意键），并带
   // 上次可点击按压的 button 与落点。
   let lastClickButton = null;
+  // M828：右键按压的 contextmenu 合成去重（同一按压至多合成一次）：
+  // pointerdown/mousedown 合成后记下 (channel, target/coord, timeStamp)；随后
+  // 到达的显式 contextmenu 输入若与未消费记录同目标、2s 窗口内、坐标 8px 内
+  // 则视为宿主重复投递而吞掉（计入 suppressedDuplicates）。显式先行（活动
+  // 右键按压存在）时同样记账，紧随的合成跳过——两序均只派发一次。无活动
+  // 按压的 contextmenu 直派不记账（独立显式投递语义不变）。
+  const synthContextMenuPresses = new Map();
   // M722：外部程序化 focus()/blur() 的追踪态（收口 bridge.mjs 旧「已知边界」）。
   // lastExternalFocusOwner：桥外最后观察到的真实焦点归属者（元素或 body/null），
   // 用于在捕获阶段为外部 focus/blur 补 relatedTarget 并在派发后合成冒泡对偶。
@@ -2697,8 +2705,40 @@ export function createAirInputBridge(options = {}) {
     return !ev.defaultPrevented;
   }
 
+  // M828：contextmenu 合成去重窗口/半径（与 click 链同风格的常量口径）。
+  const CONTEXT_MENU_DEDUP_WINDOW_MS = 2000;
+  const CONTEXT_MENU_DEDUP_MAX_PX = 8;
+  function contextMenuDedupKey(channel) {
+    return channel === 'pointer' ? 'p' : 'm';
+  }
+  function rememberSynthContextMenu(channel, target, x, y, timeStamp) {
+    const key = contextMenuDedupKey(channel);
+    if (synthContextMenuPresses.size >= 64 && !synthContextMenuPresses.has(key)) {
+      const oldest = synthContextMenuPresses.keys().next().value;
+      if (oldest !== undefined) synthContextMenuPresses.delete(oldest);
+    }
+    synthContextMenuPresses.set(key, { target, x, y, timeStamp });
+  }
+  function matchSynthContextMenu(channel, target, x, y, timeStamp, allowFuture) {
+    const rec = synthContextMenuPresses.get(contextMenuDedupKey(channel));
+    if (!rec || rec.target !== target) return false;
+    const dt = timeStamp - rec.timeStamp;
+    const lo = allowFuture ? -CONTEXT_MENU_DEDUP_WINDOW_MS : 0;
+    if (dt < lo || dt > CONTEXT_MENU_DEDUP_WINDOW_MS) return false;
+    return distanceBetween(rec.x, rec.y, x, y) <= CONTEXT_MENU_DEDUP_MAX_PX;
+  }
+  function dropSynthContextMenu(channel) {
+    synthContextMenuPresses.delete(contextMenuDedupKey(channel));
+  }
   function dispatchContextMenu(target, info) {
     const { norm } = info;
+    // M828：同一按压已由宿主显式 contextmenu 派发过时跳过合成（反序去重）。
+    const channel = info.channel || (info.pointerId !== undefined ? 'pointer' : 'mouse');
+    if (matchSynthContextMenu(channel, target, info.x, info.y, norm.timeStamp, false)) {
+      dropSynthContextMenu(channel);
+      stats.suppressedDuplicates += 1;
+      return null;
+    }
     const init = {
       bubbles: true,
       cancelable: true,
@@ -2718,6 +2758,8 @@ export function createAirInputBridge(options = {}) {
     const ev = buildEvent('contextmenu', init);
     dispatchEventSafe(target, ev);
     stats.contextmenu += 1;
+    // M828：合成派发后记账，紧随的宿主显式 contextmenu 同目标同窗口内吞掉。
+    rememberSynthContextMenu(channel, target, info.x, info.y, norm.timeStamp);
     return ev;
   }
 
@@ -2727,6 +2769,34 @@ export function createAirInputBridge(options = {}) {
     const x = resolved.x;
     const y = resolved.y;
     const target = hit ? hit.target : rootElement();
+    // M828 G1：显式 contextmenu 与紧邻的合成（右键 down 后同目标/同窗口/近坐标）
+    // 是同一手势的重复投递（宿主转发原生 contextmenu、桥又在 down 合成一次）
+    // ——吞掉显式一条，保合成序不变。无合成在途的独立显式 contextmenu 仍直派
+    // （M618 G5 口径不变）；显式先行且有活动右键按压时记账，紧随的合成跳过
+    // （dispatchContextMenu 反序分支）。
+    const hasPointer2 = [...state.presses.values()].some((p) => p.button === 2 && p.channel === 'pointer');
+    const hasMouse2 = [...state.presses.values()].some((p) => p.button === 2 && p.channel === 'mouse');
+    const hitChannel = hasPointer2 ? 'pointer' : hasMouse2 ? 'mouse' : null;
+    let swallowed = false;
+    if (hitChannel && matchSynthContextMenu(hitChannel, target, x, y, norm.timeStamp, true)) {
+      dropSynthContextMenu(hitChannel);
+      stats.suppressedDuplicates += 1;
+      swallowed = true;
+    } else {
+      const other = hitChannel === 'pointer' ? 'mouse' : 'pointer';
+      if (matchSynthContextMenu(other, target, x, y, norm.timeStamp, true)) {
+        dropSynthContextMenu(other);
+        stats.suppressedDuplicates += 1;
+        swallowed = true;
+      }
+    }
+    if (swallowed) {
+      recordLastEvent('contextmenu', { x, y, timeStamp: norm.timeStamp });
+      return true;
+    }
+    if (hitChannel) {
+      rememberSynthContextMenu(hitChannel, target, x, y, norm.timeStamp);
+    }
     const buttons = norm.buttons !== null ? norm.buttons : 2;
     const init = {
       bubbles: true,
@@ -2951,6 +3021,7 @@ export function createAirInputBridge(options = {}) {
     state.implicitSuppressed.clear();
     state.pointerTypes.clear();
     state.duplicateMouse.clear();
+    synthContextMenuPresses.clear();
     state.lastClick = null;
     // M799 round2：断开/销毁时 Space 待激活一并作废（与指针按压同口径），
     // 随下方 recomputeActiveChain 回收键盘 :active 链。
