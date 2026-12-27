@@ -430,6 +430,16 @@ export function normalizeFaceFamilyKey(value) {
   return text.trim().toLowerCase();
 }
 
+function safeFaceFamilyKey(face) {
+  const family = tryGet(face, 'family');
+  if (family === HOSTILE_GET) return '';
+  try {
+    return normalizeFaceFamilyKey(family);
+  } catch (_err) {
+    return '';
+  }
+}
+
 function faceWeightBoundsForMatch(face) {
   try {
     const minRaw = tryGet(face, 'weightMin');
@@ -935,7 +945,7 @@ export function createMultiFaceResolver(config) {
       if (!key) continue;
       for (const face of faces) {
         if (face && typeof face === 'object'
-          && normalizeFaceFamilyKey(face.family) === key
+          && safeFaceFamilyKey(face) === key
           && !out.includes(face)) {
           out.push(face);
         }
@@ -1024,18 +1034,14 @@ export function createMultiFaceResolver(config) {
     effectiveFallback.forEach((name, index) => noteRank(name, 1000 + index));
     const listed = faces.filter((face) => {
       if (!face || typeof face !== 'object') return false;
-      try {
-        return rankByKey.has(normalizeFaceFamilyKey(face.family));
-      } catch (_err) {
-        return false;
-      }
+      return rankByKey.has(safeFaceFamilyKey(face));
     });
     const filtered = filterFacesForCodePoint(listed, codePoint);
     return filtered
       .slice()
       .sort((a, b) => {
-        const rankA = rankByKey.get(normalizeFaceFamilyKey(a.family));
-        const rankB = rankByKey.get(normalizeFaceFamilyKey(b.family));
+        const rankA = rankByKey.get(safeFaceFamilyKey(a));
+        const rankB = rankByKey.get(safeFaceFamilyKey(b));
         if (rankA !== rankB) return rankA - rankB;
         return faces.indexOf(a) - faces.indexOf(b);
       });
