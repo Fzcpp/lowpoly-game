@@ -849,6 +849,8 @@ function registerWrappedOwner(context, owner) {
       return (...args) => {
         const result = callEnhanced(name, args);
         const snap = state.stack.pop();
+        // round-1 P2: seed guard — a snap pushed before seedEnhancedStateFromHost
+        // ran (upgrade race) may predate the smoothing seed; never restore undefined.
         if (snap) {
           state.matrix = snap.matrix;
           state.dash = snap.dash;
@@ -859,7 +861,7 @@ function registerWrappedOwner(context, owner) {
           state.shadowOffsetX = snap.shadowOffsetX;
           state.shadowOffsetY = snap.shadowOffsetY;
           state.shadowColor = snap.shadowColor;
-          state.smoothing = snap.smoothing;
+          state.smoothing = snap.smoothing === undefined ? state.smoothing : snap.smoothing;
           state.composite = snap.composite;
           // M980 write-back: hosts without a save stack (or shared-wrapper
           // co-owners) would keep the post-save shadow state otherwise;
@@ -1019,9 +1021,15 @@ function registerWrappedOwner(context, owner) {
           // normalization (sign flips + proportional source clipping) so
           // plain and enhanced wrappers agree arg-for-arg; a broken or
           // fully-outside source rect is dropped here without a host call.
+          // round-1 P1-2: the source was resolved ONCE above (length>0
+          // guard) and args[0] already holds that exact value — measure
+          // and forward IT, never re-resolve. A second resolveDrawSourceForBackend
+          // pass could mint a host canvas and measure a different object
+          // than the one forwarded. 0-arg drawImage skips resolution
+          // entirely (a real host throws; the fake host records it).
           let callArgs = args;
-          if (name === 'drawImage') {
-            const normalized = normalizeDrawImageArgs(args, (src) => ownersResolveSource(owners, src));
+          if (name === 'drawImage' && args.length === 9) {
+            const normalized = normalizeDrawImageArgs(args, (src) => src);
             if (normalized === null) return undefined;
             callArgs = normalized;
           }
@@ -1170,6 +1178,11 @@ function seedEnhancedStateFromHost(state, context) {
   // read; a non-string host value keeps the transparent default).
   const hostShadowColor = readStateProp(context, 'shadowColor');
   state.shadowColor = typeof hostShadowColor === 'string' ? hostShadowColor : 'rgba(0, 0, 0, 0)';
+  // round-1 P2: seed the tracked smoothing like shadowColor, so an enhanced
+  // wrap over a host preset to false snapshots false on save(); otherwise
+  // restore() would write the default true back over the host's false.
+  const hostSmoothing = readStateProp(context, 'imageSmoothingEnabled');
+  if (typeof hostSmoothing === 'boolean') state.smoothing = hostSmoothing;
   state.dashOffset = num('lineDashOffset', 0);
   const comp = readStateProp(context, 'globalCompositeOperation');
   state.composite = typeof comp === 'string' && VALID_COMPOSITE_OPS.has(comp) ? comp : 'source-over';
@@ -1445,9 +1458,12 @@ function dashListValid(list) {
 // every size >= 0, and a source rect fully outside the image (or a broken
 // source whose size cannot be read) returns null — the caller must NOT
 // call the host, mirroring "nothing is drawn" for the host never seeing
-// the bad rect. resolveSource maps the caller's source value to the value
-// whose width/height are measured (owner resolution / __raw unwrap); the
-// ORIGINAL args[0] is forwarded so host-side resolution still applies.
+// the bad rect. resolveSource maps the caller's source value to the exact
+// value that will be forwarded (owner resolution, once); clipping is
+// measured on that value's INTRINSIC size — naturalWidth/naturalHeight for
+// images, videoWidth/videoHeight for videos, width/height for canvases /
+// ImageBitmaps / OffscreenCanvases — so an <img width=300> sprite sheet
+// with naturalWidth=100 clips against 100, not 300 (round-1 P1-1).
 // (0 is the internal "drop" code in normalizeDrawImageArgs' contract.)
 function ownersResolveSource(owners, src) {
   let resolved = src;
@@ -1464,9 +1480,27 @@ function ownersResolveSource(owners, src) {
 
 function readSourceSize(source, resolveSource) {
   const measured = typeof resolveSource === 'function' ? resolveSource(source) : source;
-  const imgW = safePropNum(measured, 'width');
-  const imgH = safePropNum(measured, 'height');
-  return { imgW, imgH };
+  // Per the HTML Standard the source bounds are the image's INTRINSIC size:
+  // naturalWidth/naturalHeight for images, videoWidth/videoHeight for videos
+  // (canvas / ImageBitmap / OffscreenCanvas expose width/height as their
+  // intrinsic size). A loaded <img width=300> with naturalWidth=100 must clip
+  // against 100. Precedence per axis (round-1 P1-1): natural*, then video*,
+  // then width/height. A finite intrinsic read >= 0 WINS outright — including
+  // 0, which means unloaded/broken ("no frame yet" for video) and drops via
+  // the imgW/imgH <= 0 guard rather than falling back to the layout width;
+  // only a NaN (unreadable/absent) intrinsic read falls through. Mixed pairs
+  // resolve per axis so a source exposing only naturalWidth still measures.
+  const pick = (naturalKey, videoKey, plainKey) => {
+    const nv = safePropNum(measured, naturalKey);
+    if (Number.isFinite(nv) && nv >= 0) return nv;
+    const vv = safePropNum(measured, videoKey);
+    if (Number.isFinite(vv) && vv >= 0) return vv;
+    return safePropNum(measured, plainKey);
+  };
+  return {
+    imgW: pick('naturalWidth', 'videoWidth', 'width'),
+    imgH: pick('naturalHeight', 'videoHeight', 'height'),
+  };
 }
 
 function clipAxis(s, span, d, dSpan, imgSize) {
