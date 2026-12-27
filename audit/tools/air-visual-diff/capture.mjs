@@ -414,8 +414,10 @@ function normalizePageError(params) {
 
 /**
  * Capture one page screenshot in headless Chrome via CDP. Navigates, waits
- * for `Page.loadEventFired` (or a short settle budget when the event was
- * missed), waits an extra settle window plus two rAFs so composited frames
+ * for the main-frame load signal (`Page.loadEventFired`, which carries no
+ * frameId, or a main-frame `Page.lifecycleEvent` name=load; or a short settle
+ * budget when the load signal was missed), waits an extra settle window plus
+ * two rAFs so composited frames
  * are presented, then `Page.captureScreenshot`. Console errors and page
  * errors are collected live. Failures throw with `err.partial` attached
  * (same contract as the sample runner). `deps` supports injected `spawn`,
@@ -546,21 +548,22 @@ export async function capturePageInChrome(options, deps = {}) {
     let loadFired = false;
     let navigationStarted = false;
     let mainFrameId = null;
-    const pendingLoadFrameIds = [];
+    const pendingLoadIds = [];
     let resolveLoad;
     const loadPromise = new Promise((resolve) => { resolveLoad = resolve; });
     const tryResolveLoad = () => {
       if (loadFired) return;
-      if (mainFrameId === null) {
-        // Untagged load events (fakes without frameId) satisfy the wait; tagged
-        // events wait until the main frame id is known.
-        if (pendingLoadFrameIds.some((id) => !id)) {
-          loadFired = true;
-          resolveLoad();
-        }
+      // `Page.loadEventFired` is main-target scoped and carries no frameId
+      // (its only field is `timestamp`), so an untagged load event on the
+      // attached page session after navigation started is the main-frame load.
+      if (pendingLoadIds.some((id) => !id)) {
+        loadFired = true;
+        resolveLoad();
         return;
       }
-      if (pendingLoadFrameIds.some((id) => id && id === mainFrameId)) {
+      // Frame-tagged signals (`Page.lifecycleEvent` name=load) resolve only for
+      // the main frame once its id is known; sub-frame loads are ignored.
+      if (mainFrameId !== null && pendingLoadIds.some((id) => id === mainFrameId)) {
         loadFired = true;
         resolveLoad();
       }
@@ -592,12 +595,24 @@ export async function capturePageInChrome(options, deps = {}) {
     cdp.on('Page.loadEventFired', (p, eventSessionId) => {
       if (!navigationStarted) return;
       if (!isPageSession(eventSessionId)) return;
+      // CDP's Page.loadEventFired payload is `{ timestamp }` only; any
+      // non-spec `frameId` is treated as a frame tag and must match the main frame.
       const eventFrameId = p && typeof p.frameId === 'string' && p.frameId.length > 0 ? p.frameId : null;
-      pendingLoadFrameIds.push(eventFrameId);
+      pendingLoadIds.push(eventFrameId);
+      tryResolveLoad();
+    });
+    cdp.on('Page.lifecycleEvent', (p, eventSessionId) => {
+      if (!navigationStarted) return;
+      if (!isPageSession(eventSessionId)) return;
+      if (!p || p.name !== 'load') return;
+      const frameId = typeof p.frameId === 'string' && p.frameId.length > 0 ? p.frameId : null;
+      if (!frameId) return;
+      pendingLoadIds.push(frameId);
       tryResolveLoad();
     });
 
     await cdp.send('Page.enable', {}, sessionId);
+    await cdp.send('Page.setLifecycleEventsEnabled', { enabled: true }, sessionId);
     await cdp.send('Runtime.enable', {}, sessionId);
     await cdp.send('Log.enable', {}, sessionId);
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false }, sessionId);

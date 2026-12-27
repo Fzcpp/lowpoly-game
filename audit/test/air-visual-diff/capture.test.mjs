@@ -23,6 +23,7 @@ import {
   makeFakeCaptureResult,
   makeOriginalTiny,
   makePngBytes,
+  makeSpecLoadEvents,
 } from './fixtures.mjs';
 
 function fastDeps(overrides = {}) {
@@ -89,9 +90,8 @@ test('capture: assertVisualDiffPathAllowed refuses protected inputs (game site, 
 test('capture: capturePageInChrome drives fake CDP end-to-end (navigate → screenshot)', async () => {
   const child = createFakeChromeChild();
   const cdpFactory = createFakeCdpFactory({
-    onSend: (client, method) => {
-      if (method === 'Page.navigate') client.emit('Page.loadEventFired', {});
-    },
+    navigateResult: { frameId: 'frame-main', loaderId: 'L1' },
+    navigateEvents: makeSpecLoadEvents('frame-main', 'L1'),
   });
   const result = await capturePageInChrome({
     chromePath: 'C:/fake/chrome.exe',
@@ -110,6 +110,8 @@ test('capture: capturePageInChrome drives fake CDP end-to-end (navigate → scre
   });
 
   assert.ok(result.screenshotBytes && result.screenshotBytes.byteLength > 0);
+  assert.equal(result.timedOut, false);
+  assert.equal(result.mainFrameId, 'frame-main');
   assert.equal(result.chromeVersion, 'Chrome/159.0');
   assert.equal(result.url, 'http://127.0.0.1:0/');
   const client = cdpFactory.created[0];
@@ -124,21 +126,35 @@ test('capture: capturePageInChrome drives fake CDP end-to-end (navigate → scre
 
 test('capture: capturePageInChrome collects console/page errors through CDP events', async () => {
   const cdpFactory = createFakeCdpFactory({
-    onSend: (client, method, params, sessionId) => {
-      if (method === 'Page.navigate') {
-        client.emit('Page.loadEventFired', {}, sessionId);
-        client.emit('Runtime.consoleAPICalled', { type: 'error', args: [{ value: 'synthetic console error' }] }, sessionId);
-        client.emit('Runtime.exceptionThrown', {
-          exceptionDetails: { text: 'Uncaught synthetic', exception: { description: 'TypeError: synthetic boom' } },
-        }, sessionId);
-        // Events from another session must not leak into this page's evidence.
-        client.emit('Runtime.consoleAPICalled', { type: 'error', args: [{ value: 'other session error' }] }, 'other-session');
-        client.emit('Runtime.exceptionThrown', {
-          exceptionDetails: { text: 'other', exception: { description: 'TypeError: other session' } },
-        }, 'other-session');
-        client.emit('Log.entryAdded', { entry: { level: 'error', text: 'other log error' } }, 'other-session');
-      }
-    },
+    navigateResult: { frameId: 'frame-main', loaderId: 'L1' },
+    // Emitted after Page.navigate resolves, like real Chrome.
+    navigateEvents: [
+      {
+        event: 'Runtime.consoleAPICalled',
+        params: { type: 'error', args: [{ value: 'synthetic console error' }] },
+      },
+      {
+        event: 'Runtime.exceptionThrown',
+        params: { exceptionDetails: { text: 'Uncaught synthetic', exception: { description: 'TypeError: synthetic boom' } } },
+      },
+      // Events from another session must not leak into this page's evidence.
+      {
+        event: 'Runtime.consoleAPICalled',
+        params: { type: 'error', args: [{ value: 'other session error' }] },
+        sessionId: 'other-session',
+      },
+      {
+        event: 'Runtime.exceptionThrown',
+        params: { exceptionDetails: { text: 'other', exception: { description: 'TypeError: other session' } } },
+        sessionId: 'other-session',
+      },
+      {
+        event: 'Log.entryAdded',
+        params: { entry: { level: 'error', text: 'other log error' } },
+        sessionId: 'other-session',
+      },
+      ...makeSpecLoadEvents('frame-main', 'L1'),
+    ],
   });
   const result = await capturePageInChrome({
     chromePath: 'C:/fake/chrome.exe',
@@ -152,6 +168,7 @@ test('capture: capturePageInChrome collects console/page errors through CDP even
     sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))),
     WebSocket: class FakeWebSocket {},
   });
+  assert.equal(result.timedOut, false);
   assert.deepEqual(result.consoleMessages.map((m) => m.text), ['synthetic console error']);
   assert.equal(result.pageErrors.length, 1);
   assert.equal(result.pageErrors[0].text, 'TypeError: synthetic boom');
@@ -414,15 +431,16 @@ test('capture: captureOriginalScreenshot fails closed on Page.navigate errorText
 });
 
 test('capture: capturePageInChrome attributes load events to this page session and main frame', async () => {
+  // Sub-frame lifecycle loads, sub-frame frameNavigated and other-session
+  // loadEventFired must not satisfy the main-frame wait (post-navigate,
+  // spec-shaped payloads).
   const cdpFactory = createFakeCdpFactory({
-    navigateResult: { frameId: 'frame-main' },
-    onSend: (client, method, params, sessionId) => {
-      if (method === 'Page.navigate') {
-        // Other-session and sub-frame loads must not satisfy the main-frame wait.
-        client.emit('Page.loadEventFired', {}, 'other-session');
-        client.emit('Page.loadEventFired', { frameId: 'frame-child' }, sessionId);
-      }
-    },
+    navigateResult: { frameId: 'frame-main', loaderId: 'L1' },
+    navigateEvents: [
+      { event: 'Page.frameNavigated', params: { frame: { id: 'frame-child', parentId: 'frame-main', loaderId: 'L2' } } },
+      { event: 'Page.lifecycleEvent', params: { frameId: 'frame-child', loaderId: 'L2', name: 'load', timestamp: 1 } },
+      { event: 'Page.loadEventFired', params: { timestamp: 1 }, sessionId: 'other-session' },
+    ],
   });
   const result = await capturePageInChrome({
     chromePath: 'C:/fake/chrome.exe',
@@ -431,16 +449,13 @@ test('capture: capturePageInChrome attributes load events to this page session a
     settleMs: 0,
   }, fastDeps({ cdpFactory }));
   assert.equal(result.timedOut, true);
+  assert.equal(result.mainFrameId, 'frame-main');
 
+  // Spec-shaped Page.loadEventFired ({ timestamp } only, no frameId — emitted
+  // after Page.navigate resolves and Page.frameNavigated) resolves promptly.
   const cdpFactory2 = createFakeCdpFactory({
-    navigateResult: { frameId: 'frame-main' },
-    onSend: (client, method, params, sessionId) => {
-      if (method === 'Page.navigate') {
-        client.emit('Page.loadEventFired', {}, 'other-session');
-        client.emit('Page.loadEventFired', { frameId: 'frame-child' }, sessionId);
-        client.emit('Page.loadEventFired', { frameId: 'frame-main' }, sessionId);
-      }
-    },
+    navigateResult: { frameId: 'frame-main', loaderId: 'L1' },
+    navigateEvents: makeSpecLoadEvents('frame-main', 'L1'),
   });
   const result2 = await capturePageInChrome({
     chromePath: 'C:/fake/chrome.exe',
@@ -449,14 +464,71 @@ test('capture: capturePageInChrome attributes load events to this page session a
     settleMs: 0,
   }, fastDeps({ cdpFactory: cdpFactory2 }));
   assert.equal(result2.timedOut, false);
+  assert.equal(result2.mainFrameId, 'frame-main');
   assert.ok(result2.screenshotBytes && result2.screenshotBytes.byteLength > 0);
+
+  // Frame-tagged main-frame Page.lifecycleEvent name=load also resolves,
+  // including when it arrives before the navigate result supplies frameId;
+  // a sub-frame lifecycle load emitted first is ignored.
+  const cdpFactory3 = createFakeCdpFactory({
+    navigateResult: { frameId: 'frame-main', loaderId: 'L1' },
+    onSend: (client, method, params, sessionId) => {
+      if (method === 'Page.navigate') {
+        client.emit('Page.lifecycleEvent', { frameId: 'frame-child', name: 'load' }, sessionId);
+        client.emit('Page.lifecycleEvent', { frameId: 'frame-main', name: 'load' }, sessionId);
+      }
+    },
+  });
+  const result3 = await capturePageInChrome({
+    chromePath: 'C:/fake/chrome.exe',
+    url: 'http://127.0.0.1:0/',
+    timeoutMs: 200,
+    settleMs: 0,
+  }, fastDeps({ cdpFactory: cdpFactory3 }));
+  assert.equal(result3.timedOut, false);
+  assert.equal(result3.mainFrameId, 'frame-main');
+});
+
+test('capture: captureOriginalScreenshot resolves on spec-shaped post-navigate loadEventFired without frameId', async () => {
+  const cdpFactory = createFakeCdpFactory({
+    navigateResult: { frameId: 'FRAME1', loaderId: 'L1' },
+    // Real Chrome ordering: navigate result -> frameNavigated -> loadEventFired
+    // with only { timestamp } (CDP loadEventFired has no frameId parameter).
+    navigateEvents: makeSpecLoadEvents('FRAME1', 'L1'),
+  });
+  const result = await captureOriginalScreenshot({
+    gameId: 'brick-breaker',
+    gameDir: '/fake/games/brick-breaker/site',
+    width: 8,
+    height: 8,
+    timeoutMs: 5000,
+    settleMs: 0,
+    existsSync: () => true,
+    statSync: () => ({ isFile: () => true }),
+    env: {},
+  }, {
+    acquireBrowserSlot: async () => createFakeSlot(),
+    startOriginalSiteServer: async () => ({ url: 'http://127.0.0.1:0', close: async () => {} }),
+    captureFn: (opts) => capturePageInChrome(opts, {
+      spawn: () => createFakeChromeChild(),
+      fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({ Browser: 'Chrome/159.0' }) }),
+      cdpFactory,
+      sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))),
+      WebSocket: class FakeWebSocket {},
+    }),
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.timedOut, false);
+  assert.equal(result.error, null);
+  assert.ok(result.screenshotBytes && result.screenshotBytes.byteLength > 0);
+  assert.equal(cdpFactory.created[0].calls.some((c) => c.method === 'Page.captureScreenshot'), true);
 });
 
 test('capture: capturePageInChrome ignores load events fired before navigation starts', async () => {
   const cdpFactory = createFakeCdpFactory({
     onSend: (client, method) => {
       if (method === 'Emulation.setDeviceMetricsOverride') {
-        client.emit('Page.loadEventFired', {}, 'fake-session-1');
+        client.emit('Page.loadEventFired', { timestamp: 1 }, 'fake-session-1');
       }
     },
   });
@@ -615,9 +687,8 @@ test('capture: capturePageInChrome returns the exact screenshot bytes served by 
   const customBytes = makePngBytes(8, 8, (x, y) => [x * 8, y * 8, 77, 255]);
   const cdpFactory = createFakeCdpFactory({
     screenshotBytes: customBytes,
-    onSend: (client, method, params, sessionId) => {
-      if (method === 'Page.navigate') client.emit('Page.loadEventFired', {}, sessionId);
-    },
+    navigateResult: { frameId: 'frame-main', loaderId: 'L1' },
+    navigateEvents: makeSpecLoadEvents('frame-main', 'L1'),
   });
   const result = await capturePageInChrome({
     chromePath: 'C:/fake/chrome.exe',
@@ -626,6 +697,7 @@ test('capture: capturePageInChrome returns the exact screenshot bytes served by 
     settleMs: 0,
   }, fastDeps({ cdpFactory }));
   assert.equal(result.ok, true);
+  assert.equal(result.timedOut, false);
   assert.deepEqual(result.screenshotBytes, customBytes);
   const decoded = decodePng(result.screenshotBytes);
   assert.equal(decoded.width, 8);

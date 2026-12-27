@@ -496,6 +496,51 @@ test('compare: stale AIR screenshot from a previous run is never diffed', async 
   });
 });
 
+test('compare: failed re-run into a reused outDir clears stale original/air/diff screenshots', async () => {
+  await withTempDir('air-visual-diff-compare-', async (tmpDir) => {
+    const outDir = path.join(tmpDir, 'out', 'diff');
+    const paths = resolveCompareOutputPaths({ gameId: 'brick-breaker', outDir });
+    // Run 1 (offline pass) writes original.png + diff.png.
+    const fixturesDir = path.join(tmpDir, 'fixtures');
+    fs.mkdirSync(fixturesDir, { recursive: true });
+    const originalPath = path.join(fixturesDir, 'original.png');
+    const airPath = path.join(fixturesDir, 'air.png');
+    fs.writeFileSync(originalPath, encodePng(makeOriginalTiny()));
+    fs.writeFileSync(airPath, encodePng(makeAirTiny()));
+    const run1 = await runVisualDiffCompare({
+      gameId: 'brick-breaker',
+      originalPath,
+      airPath,
+      outDir,
+    });
+    assert.equal(run1.exitCode, 0);
+    assert.equal(fs.existsSync(paths.originalOutPath), true);
+    assert.equal(fs.existsSync(paths.diffOutPath), true);
+    // Seed a stale air.png as if an earlier capture run left one behind.
+    fs.writeFileSync(paths.airOutPath, encodePng(makeAirTiny()));
+
+    // Run 2 fails in both captures into the same outDir: no stale image
+    // artifacts may remain beside the new fail-closed report.
+    const run2 = await runVisualDiffCompare({
+      gameId: 'brick-breaker',
+      outDir,
+      ignoreBrowserLocks: true,
+    }, {
+      captureOriginalFn: async () => ({ ...makeFakeCaptureResult(), ok: false, screenshotBytes: null, error: 'chrome missing' }),
+      captureAirFn: async () => ({ ...makeFakeAirCaptureResult(), ok: false, screenshotBytes: null, error: 'air failed' }),
+    });
+    assert.equal(run2.exitCode, 1);
+    assert.equal(run2.report.pass, false);
+    assert.equal(fs.existsSync(paths.originalOutPath), false);
+    assert.equal(fs.existsSync(paths.airOutPath), false);
+    assert.equal(fs.existsSync(paths.diffOutPath), false);
+    assert.equal(fs.existsSync(paths.reportPath), true);
+    const written = JSON.parse(fs.readFileSync(paths.reportPath, 'utf8'));
+    assert.equal(written.pass, false);
+    assert.equal(written.summary, null);
+  });
+});
+
 test('compare: colliding and case-variant output targets are refused', () => {
   assert.throws(
     () => assertComparePathsAllowed({

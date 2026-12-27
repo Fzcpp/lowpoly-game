@@ -24,8 +24,10 @@
  * `ok: true`, exit code 0, `report.pass === true` and a fresh screenshot.
  * Otherwise the report records the failure reasons (`pass: false`, exit 1)
  * and failing captures are never diffed or written as `original.png`/`air.png`.
- * Any pre-existing `<outDir>/air.png` is removed before the AIR runner starts
- * so a failed run can never reuse stale bytes from an earlier run.
+ * Any pre-existing `<outDir>/original.png`, `air.png` and `diff.png` from an
+ * earlier run are removed before capture (after guards and offline input
+ * reads), so a failed re-run into a reused output directory can never leave
+ * stale screenshots beside the new fail-closed report.
  *
  * Outputs (always under an `out/` directory; `reports/`, non-out paths and
  * protected inputs are refused fail-closed before any capture starts):
@@ -550,7 +552,20 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     originalBytes = readInputPng(opts.originalPath, 'original');
     airBytes = readInputPng(opts.airPath, 'air');
     captureMeta = { mode: 'offline', originalPath: path.resolve(opts.originalPath), airPath: path.resolve(opts.airPath) };
-  } else if (opts.noAir === true) {
+  }
+
+  // Remove stale image outputs from an earlier run in a reused outDir (after
+  // guards and offline input reads), so a failed re-run never leaves stale
+  // original.png/air.png/diff.png beside the new report.
+  for (const stalePath of [outPaths.originalOutPath, outPaths.airOutPath, outPaths.diffOutPath]) {
+    try {
+      fs.rmSync(stalePath, { force: true });
+    } catch {
+      // Best-effort stale cleanup.
+    }
+  }
+
+  if (!offline && opts.noAir === true) {
     const captureOriginalFn = deps.captureOriginalFn || captureOriginalScreenshot;
     const captured = await captureOriginalFn({
       gameId,
@@ -577,7 +592,7 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
       originalBytes = evaluated.bytes;
       airBytes = evaluated.bytes;
     }
-  } else {
+  } else if (!offline) {
     const captureOriginalFn = deps.captureOriginalFn || captureOriginalScreenshot;
     const captured = await captureOriginalFn({
       gameId,
@@ -602,15 +617,6 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
       reasons.push(`original capture failed: ${evaluated.problems.join('; ')}`);
     } else {
       originalBytes = evaluated.bytes;
-    }
-
-    // Delete any pre-existing AIR screenshot before the runner starts: a run
-    // that fails before writing its screenshot must never reuse stale bytes.
-    try {
-      fs.rmSync(outPaths.airOutPath, { force: true });
-    } catch {
-      // Best-effort stale cleanup; captureAirSampleScreenshot also removes the
-      // requested screenshot path after its own guard check.
     }
 
     const captureAirFn = deps.captureAirFn || captureAirSampleScreenshot;

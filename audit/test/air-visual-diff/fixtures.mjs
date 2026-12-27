@@ -161,12 +161,24 @@ export function createFakeCdpClient(options = {}) {
         case 'Target.attachToTarget':
           return { sessionId: 'fake-session-1' };
         case 'Page.enable':
+        case 'Page.setLifecycleEventsEnabled':
         case 'Runtime.enable':
         case 'Log.enable':
         case 'Emulation.setDeviceMetricsOverride':
           return {};
-        case 'Page.navigate':
-          return options.navigateResult ? { ...options.navigateResult } : {};
+        case 'Page.navigate': {
+          const result = options.navigateResult ? { ...options.navigateResult } : {};
+          if (Array.isArray(options.navigateEvents) && options.navigateEvents.length > 0) {
+            // Real Chrome resolves Page.navigate first, then emits frameNavigated
+            // and loadEventFired on the attached page session.
+            setTimeout(() => {
+              for (const ev of options.navigateEvents) {
+                client.emit(ev.event, ev.params || {}, ev.sessionId === undefined ? sessionId : ev.sessionId);
+              }
+            }, 0);
+          }
+          return result;
+        }
         case 'Runtime.evaluate': {
           const expr = String(params.expression || '');
           if (expr.includes('requestAnimationFrame')) {
@@ -176,7 +188,7 @@ export function createFakeCdpClient(options = {}) {
         }
         case 'Page.captureScreenshot': {
           if (options.emitLoadOnScreenshot === true) {
-            client.emit('Page.loadEventFired', {}, 'fake-session-1');
+            client.emit('Page.loadEventFired', { timestamp: 1 }, 'fake-session-1');
           }
           return { data: screenshotB64 };
         }
@@ -199,6 +211,18 @@ export function createFakeCdpFactory(options = {}) {
   };
   factory.created = created;
   return factory;
+}
+
+/**
+ * Spec-shaped CDP events emitted after Page.navigate resolves:
+ * Page.frameNavigated for the main frame, then Page.loadEventFired whose only
+ * parameter is `timestamp` (CDP carries no frameId on loadEventFired).
+ */
+export function makeSpecLoadEvents(frameId = 'frame-main', loaderId = 'L1') {
+  return [
+    { event: 'Page.frameNavigated', params: { frame: { id: frameId, loaderId, url: 'http://127.0.0.1:0/' } } },
+    { event: 'Page.loadEventFired', params: { timestamp: 12345.678 } },
+  ];
 }
 
 export function createFakeSlot(options = {}) {
