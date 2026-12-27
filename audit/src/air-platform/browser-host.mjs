@@ -20,6 +20,14 @@
  *   `arrayBuffer()`）：不按失败处理。`res.ok === false` 一律 fail-fast 拒绝，
  *   即使响应带 `arrayBuffer()`——真实浏览器 404/500 的 Response 同样带
  *   `arrayBuffer()`，放宽会把错误页 HTML 当合法字节返回。
+ * - wx 平台能力回退（M619，仅当对应浏览器能力缺失时命中，浏览器语义不变）：
+ *   视口读 `wx.getWindowInfo()`（缺省再退 `wx.getSystemInfoSync()`）；
+ *   `requestFrame`/`cancelFrame` 走 `wx.requestAnimationFrame`/`wx.cancelAnimationFrame`；
+ *   `fetchBytes` 在无 `env.fetch` 时经 `wx.getFileSystemManager().readFileSync` 读包内文件；
+ *   `decodeImage` 在无 `createImageBitmap`/`decodeImage` 钩子时经 `wx.createImage()` 解码；
+ *   `onResize` 在无 ResizeObserver / window resize 时走 `wx.onWindowResize`。
+ *   wx 宿主的 `createCanvas()` 首次调用返回屏幕画布，字形栅格化须优先
+ *   `wx.createOffscreenCanvas()`（见 browser-glyph-rasterizer）。
  */
 
 import { AUDIT_GLOBAL_NAME } from '../air-contracts/diagnostics-contract.mjs';
@@ -86,6 +94,33 @@ function resolveHostCreateCanvas(env) {
     return () => wx.createCanvas();
   }
   return null;
+}
+
+function resolveWxApi(env, name) {
+  const wx = env.wx;
+  if (wx && typeof wx === 'object' && typeof wx[name] === 'function') return wx[name];
+  return null;
+}
+
+function resolveWxReadFileSync(env) {
+  const gfs = resolveWxApi(env, 'getFileSystemManager');
+  if (!gfs) return null;
+  let manager = null;
+  try {
+    manager = gfs.call(env.wx);
+  } catch {
+    return null;
+  }
+  if (manager && typeof manager.readFileSync === 'function') {
+    return (path) => manager.readFileSync(path);
+  }
+  return null;
+}
+
+function wxImageSrc(url) {
+  // wx.createImage 要求包内相对路径（分包相对路径另有 RET_NOT_EXISTS 约束，
+  // 见 docs/07 §6.3）；浏览器风格的前导斜杠在此剥离，host 侧再按需补根。
+  return String(url).replace(/^\/+/, '');
 }
 
 function resolveContextAttributes(overrides) {
@@ -258,9 +293,28 @@ export function createBrowserHost(env, options) {
 
   function getViewport() {
     const win = env.window && typeof env.window === 'object' ? env.window : {};
-    const width = finiteOr(win.innerWidth, finiteOr(env.innerWidth, 0));
-    const height = finiteOr(win.innerHeight, finiteOr(env.innerHeight, 0));
-    const rawDpr = finiteOr(win.devicePixelRatio, finiteOr(env.devicePixelRatio, 1));
+    let width = finiteOr(win.innerWidth, finiteOr(env.innerWidth, 0));
+    let height = finiteOr(win.innerHeight, finiteOr(env.innerHeight, 0));
+    let rawDpr = finiteOr(win.devicePixelRatio, finiteOr(env.devicePixelRatio, 1));
+    if (!(width > 0) || !(height > 0)) {
+      // wx 宿主无 window.innerWidth：查 getWindowInfo（缺省再查 getSystemInfoSync）。
+      const infoApi = resolveWxApi(env, 'getWindowInfo') || resolveWxApi(env, 'getSystemInfoSync');
+      if (infoApi) {
+        let info = null;
+        try {
+          info = infoApi.call(env.wx);
+        } catch {
+          info = null;
+        }
+        if (info && typeof info === 'object') {
+          if (!(width > 0)) width = finiteOr(info.windowWidth, width);
+          if (!(height > 0)) height = finiteOr(info.windowHeight, height);
+          if (!('devicePixelRatio' in win) && !('devicePixelRatio' in env)) {
+            rawDpr = finiteOr(info.pixelRatio, rawDpr);
+          }
+        }
+      }
+    }
     const dpr = rawDpr > 0 ? rawDpr : 1;
     return { width, height, dpr };
   }
@@ -282,6 +336,8 @@ export function createBrowserHost(env, options) {
     if (env.window && typeof env.window.requestAnimationFrame === 'function') {
       return env.window.requestAnimationFrame(cb);
     }
+    const wxRaf = resolveWxApi(env, 'requestAnimationFrame');
+    if (wxRaf) return wxRaf.call(env.wx, cb);
     throw new Error('BrowserHost.requestFrame: requestAnimationFrame unavailable');
   }
 
@@ -292,6 +348,11 @@ export function createBrowserHost(env, options) {
     }
     if (env.window && typeof env.window.cancelAnimationFrame === 'function') {
       env.window.cancelAnimationFrame(id);
+      return;
+    }
+    const wxCaf = resolveWxApi(env, 'cancelAnimationFrame');
+    if (wxCaf) {
+      wxCaf.call(env.wx, id);
       return;
     }
     throw new Error('BrowserHost.cancelFrame: cancelAnimationFrame unavailable');
@@ -326,6 +387,41 @@ export function createBrowserHost(env, options) {
     return bytes;
   }
 
+  function decodeWithWxImage(url) {
+    const createImage = resolveWxApi(env, 'createImage');
+    if (!createImage) return null;
+    return new Promise((resolve, reject) => {
+      let image;
+      try {
+        image = createImage.call(env.wx);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      if (!image || typeof image !== 'object') {
+        reject(new Error('BrowserHost.decodeImage: env.wx.createImage() returned invalid element'));
+        return;
+      }
+      let settled = false;
+      image.onload = () => {
+        if (settled) return;
+        settled = true;
+        try {
+          resolve(normalizeDecoded(image));
+        } catch (err) {
+          reject(err);
+        }
+      };
+      image.onerror = (event) => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(`BrowserHost: decodeImage wx.createImage failed for ${url}`));
+      };
+      // wx Image 只有在 src 赋值后才开始解码（见 platform/wx/wx-env ShimImage）。
+      image.src = wxImageSrc(url);
+    });
+  }
+
   async function decodeImage(srcOrBytes) {
     const isUrl = typeof srcOrBytes === 'string';
     const isBinary = ArrayBuffer.isView(srcOrBytes) || isArrayBuffer(srcOrBytes);
@@ -336,6 +432,11 @@ export function createBrowserHost(env, options) {
       return normalizeDecoded(await env.decodeImage(srcOrBytes));
     }
     if (typeof env.createImageBitmap !== 'function') {
+      // wx 宿主兜底：URL 经 wx.createImage 解码（字节输入无 URL 可设，仍 fail-fast）。
+      if (isUrl) {
+        const viaWx = decodeWithWxImage(srcOrBytes);
+        if (viaWx) return viaWx;
+      }
       throw new Error('BrowserHost.decodeImage requires env.createImageBitmap or env.decodeImage hook');
     }
     let input = srcOrBytes;
@@ -367,7 +468,22 @@ export function createBrowserHost(env, options) {
       throw new TypeError('BrowserHost.fetchBytes requires a non-empty url string');
     }
     if (typeof env.fetch !== 'function') {
-      throw new Error('BrowserHost.fetchBytes requires env.fetch');
+      // wx 宿主兜底：包内文件经 getFileSystemManager().readFileSync 同步读取。
+      const readFileSync = resolveWxReadFileSync(env);
+      if (!readFileSync) {
+        throw new Error('BrowserHost.fetchBytes requires env.fetch');
+      }
+      let out;
+      try {
+        out = readFileSync(url);
+      } catch (err) {
+        throw new Error(`BrowserHost: fetch failed for ${url}: ${err && err.message ? err.message : String(err)}`);
+      }
+      if (ArrayBuffer.isView(out)) {
+        return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+      }
+      if (isArrayBuffer(out)) return new Uint8Array(out);
+      throw new Error(`BrowserHost: fetch response has no arrayBuffer() for ${url}`);
     }
     const res = await env.fetch(url);
     if (!res) throw new Error(`BrowserHost: fetch failed for ${url}`);
@@ -477,6 +593,36 @@ export function createBrowserHost(env, options) {
         if (!active) return;
         active = false;
         win.removeEventListener('resize', handler);
+      };
+    }
+    const onWxResize = resolveWxApi(env, 'onWindowResize');
+    if (onWxResize) {
+      // wx 宿主无 DOM resize 事件：订阅 wx.onWindowResize，回调 payload 形态
+      // 则直接换算为视口，否则重查 getViewport()。
+      let active = true;
+      const offWx = resolveWxApi(env, 'offWindowResize');
+      const handler = (payload) => {
+        if (!active) return;
+        if (payload && typeof payload === 'object'
+          && Number.isFinite(payload.windowWidth) && Number.isFinite(payload.windowHeight)) {
+          cb({
+            width: payload.windowWidth,
+            height: payload.windowHeight,
+            dpr: finiteOr(payload.pixelRatio, getViewport().dpr),
+          });
+          return;
+        }
+        cb(getViewport());
+      };
+      onWxResize.call(env.wx, handler);
+      return function offWxResize() {
+        if (!active) return;
+        active = false;
+        if (offWx) {
+          try {
+            offWx.call(env.wx, handler);
+          } catch { /* unsubscribe best-effort; active guard already stops cb */ }
+        }
       };
     }
     throw new Error('BrowserHost.onResize requires env.ResizeObserver or env.window resize events');
