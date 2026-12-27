@@ -96,7 +96,7 @@ test('m597 :nth-of-type/:nth-last-of-type and of S grammar', () => {
   assert.equal(pseudoOf('p:nth-of-type(odd of .x)').arg.raw, 'odd of .x');
   assert.equal(pseudoOf('li:nth-child(2n of div.item)').arg.of.length, 1);
   assert.equal(compileSelector('li:nth-child(2n of .x)').key, 'li:nth-child(even of .x)');
-  assert.deepEqual(computeSpecificity(parseSelectorText('li:nth-child(2n of .x)')), [0, 1, 1]);
+  assert.deepEqual(computeSpecificity(parseSelectorText('li:nth-child(2n of .x)')), [0, 2, 1]);
   assert.throws(() => parseSelectorText('li:nth-child(2n of)'), SelectorCompileError);
   assert.throws(() => parseSelectorText('li:nth-child(of .x)'), SelectorCompileError);
 });

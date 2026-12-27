@@ -17,7 +17,7 @@
  *     runtime stores 0-1 floats, so `normalized` is never passed through
  *     verbatim. Worse, the runtime `parseColor` (src/air-style/values.mjs)
  *     does not understand `hsl()/hsla()/lab()/lch()/oklch()/oklab()/
- *     color()` functions that the compiler normalizes to sRGB bytes; those
+ *     color()/hwb()` functions that the compiler normalizes to sRGB bytes; those
  *     declarations are rewritten to `rgb()/rgba()` text built from the
  *     0-255 channels divided by 255 (gamut was already clamped by the
  *     compiler; the rewrite is exact at 8-bit precision). All other color
@@ -45,8 +45,8 @@
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 
 // Color functions the compiler normalizes but the runtime `parseColor`
-// does not: `hsl()/hsla()/lab()/lch()/oklch()/oklab()/color()/color-mix()`.
-const RUNTIME_UNSUPPORTED_COLOR_FN_RE = /^(?:color-mix|hsl|hsla|lab|lch|oklch|oklab|color)\s*\(/i;
+// does not: `hsl()/hsla()/lab()/lch()/oklch()/oklab()/color()/color-mix()/hwb()`.
+const RUNTIME_UNSUPPORTED_COLOR_FN_RE = /^(?:color-mix|hsl|hsla|lab|lch|oklch|oklab|color|hwb)\s*\(/i;
 
 /**
  * Whether a declaration value uses a color function the runtime
