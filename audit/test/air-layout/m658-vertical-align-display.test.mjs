@@ -1,8 +1,9 @@
 // M658: inline-block baseline / vertical-align alignment, table display
 // stub behavior, and float/clear basics.
 // Localized fix: opt-in vertical-align channel (80-word StyleRecord has no
-// slot) applied per line in block-flow inline runs, baseline default keeps
-// the pre-M658 top-aligned geometry byte-identical; DISPLAY values outside
+// slot) applied per line in block-flow inline runs; undeclared keeps the
+// pre-M658 top-aligned geometry byte-identical while an explicitly declared
+// baseline aligns the item bottom with the line baseline; DISPLAY values outside
 // the known enum (e.g. future table-* extensions) normalize to BLOCK.
 // Table layout and float/clear have no contract slots and stay documented
 // stubs (see audit/out/m658-air-layout/report.md).
@@ -28,9 +29,113 @@ test('M658: undeclared vertical-align keeps top-aligned geometry (baseline defau
   assert.equal(res.nodes.get(root).h, 20);
 });
 
-test('M658: explicit baseline matches the undeclared geometry', () => {
+test('M658: explicit baseline aligns the item bottom with the line baseline', () => {
   const { ib, res } = lineWithIb('baseline');
-  assert.equal(res.nodes.get(ib).y, 0);
+  // line baseline = tallest text bottom = 20; box height 10 -> y = 20 - 10 = 10
+  assert.equal(res.nodes.get(ib).y, 10);
+});
+
+test('M658: explicit baseline with top-only text sibling keeps the text at y 0', () => {
+  const { t, res } = lineWithIb('baseline');
+  assert.equal(res.nodes.get(t).y, 0);
+});
+
+test('M658: explicit baseline accounts for vertical margins (margin-box bottom on baseline)', () => {
+  const m = charMeasurer(10, 20);
+  const t = text('hi');
+  const ib = el({ display: 'inline-block', width: 30, height: 10, marginTop: 4, marginBottom: 6 });
+  const root = el({ width: 800 }, [t, ib]);
+  const res = layout(root, {
+    measureTextRun: m,
+    getVerticalAlign: (n) => (n === ib ? 'baseline' : undefined),
+  });
+  // margin-box bottom = y + height + marginBottom = y + 16 == baseline 20 -> y = 4
+  assert.equal(res.nodes.get(ib).y, 4);
+  assert.equal(res.nodes.get(root).h, 20);
+});
+
+test('M658: explicit baseline before the text still aligns to the text bottom', () => {
+  const m = charMeasurer(10, 20);
+  const ib = el({ display: 'inline-block', width: 30, height: 10 });
+  const t = text('hi');
+  const root = el({ width: 800 }, [ib, t]);
+  const res = layout(root, {
+    measureTextRun: m,
+    getVerticalAlign: (n) => (n === ib ? 'baseline' : undefined),
+  });
+  assert.equal(res.nodes.get(ib).y, 10);
+  assert.equal(res.nodes.get(t).y, 0);
+});
+
+test('M658: explicit baseline without any text falls back to first-item bottom', () => {
+  const tall = el({ display: 'inline-block', width: 30, height: 50 });
+  const short = el({ display: 'inline-block', width: 30, height: 10 });
+  const root = el({ width: 800 }, [tall, short]);
+  const res = layout(root, {
+    getVerticalAlign: (n) => (n === short ? 'baseline' : undefined),
+  });
+  // no text item: baseline = first-item bottom (50) -> short y = 50 - 10 = 40
+  assert.equal(res.nodes.get(short).y, 40);
+  assert.equal(res.nodes.get(tall).y, 0);
+});
+
+test('M658: explicit baseline via node and style string fields aligns like the hook', () => {
+  const m = charMeasurer(10, 20);
+  const t = text('hi');
+  const viaNode = el({ display: 'inline-block', width: 30, height: 10 }, [], { verticalAlign: 'baseline' });
+  const r1 = layout(el({ width: 800 }, [t, viaNode]), { measureTextRun: m });
+  assert.equal(r1.nodes.get(viaNode).y, 10);
+
+  const viaStyle = el({ display: 'inline-block', width: 30, height: 10 }, [], { style: { verticalAlign: 'baseline' } });
+  const r2 = layout(el({ width: 800 }, [text('hi'), viaStyle]), { measureTextRun: charMeasurer(10, 20) });
+  assert.equal(r2.nodes.get(viaStyle).y, 10);
+});
+
+test('M658: explicit baseline settles per wrapped line', () => {
+  const m = charMeasurer(10, 20);
+  const t1 = text('hi');
+  const ib1 = el({ display: 'inline-block', width: 10, height: 10 });
+  const t2 = text('hi');
+  const ib2 = el({ display: 'inline-block', width: 10, height: 10 });
+  const root = el({ width: 40 }, [t1, ib1, t2, ib2]);
+  const res = layout(root, {
+    measureTextRun: m,
+    getVerticalAlign: (n) => (n === ib1 || n === ib2 ? 'baseline' : undefined),
+  });
+  // line 1: text 20 tall + box at baseline -> y = 20 - 10 = 10; line 2 starts
+  // at y = 20 with the same relative offset -> y = 20 + (20 - 10) = 30
+  assert.equal(res.nodes.get(ib1).y, 10);
+  assert.equal(res.nodes.get(ib2).y, 30);
+});
+
+test('M658: explicit baseline on a text item raises it to the tallest text bottom', () => {
+  const m = charMeasurer(10, 20);
+  const tall = el({ display: 'inline-block', width: 30, height: 50 });
+  const t = text('hi');
+  const root = el({ width: 800 }, [tall, t]);
+  const res = layout(root, {
+    measureTextRun: m,
+    getVerticalAlign: (n) => (n === t ? 'baseline' : undefined),
+  });
+  // only text item on the line: baseline = its own bottom -> zero offset
+  assert.equal(res.nodes.get(t).y, 0);
+  assert.equal(res.nodes.get(tall).y, 0);
+  assert.equal(res.nodes.get(root).h, 50);
+});
+
+test('M658: explicit baseline shifts a nested inline-block subtree', () => {
+  const m = charMeasurer(10, 20);
+  const t = text('hi');
+  const child = text('x');
+  const ib = el({ display: 'inline-block', width: 40, height: 10 }, [child]);
+  const root = el({ width: 800 }, [t, ib]);
+  const res = layout(root, {
+    measureTextRun: m,
+    getVerticalAlign: (n) => (n === ib ? 'baseline' : undefined),
+  });
+  assert.equal(res.nodes.get(ib).y, 10);
+  assert.equal(res.nodes.get(child).y, 10);
+  assert.equal(res.nodes.get(child).lines[0].y, 10);
 });
 
 test('M658: vertical-align top aligns to the line top', () => {
@@ -59,8 +164,14 @@ test('M658: vertical-align text-bottom aligns to the tallest text bottom', () =>
   assert.equal(res.nodes.get(ib).y, 10);
 });
 
-test('M658: unknown / length vertical-align values fall back to baseline', () => {
-  for (const va of ['super', 'sub', '50%', '10px', 'garbage', 42, null]) {
+test('M658: unknown / length vertical-align values fall back to declared baseline', () => {
+  // Declared strings outside the known set align like 'baseline' (y = 10);
+  // non-string hook results (42, null) count as undeclared and keep y = 0.
+  for (const va of ['super', 'sub', '50%', '10px', 'garbage']) {
+    const { ib, res } = lineWithIb(va);
+    assert.equal(res.nodes.get(ib).y, 10, String(va));
+  }
+  for (const va of [42, null]) {
     const { ib, res } = lineWithIb(va);
     assert.equal(res.nodes.get(ib).y, 0, String(va));
   }
@@ -149,7 +260,7 @@ test('M658: wrapping puts each line on its own alignment baseline', () => {
     getVerticalAlign: (n) => (n === b ? 'middle' : undefined),
   });
   assert.equal(res.nodes.get(a).y, 0);
-  // second line starts at y=10; single-item line middle == baseline == 0 offset
+  // second line starts at y=10; single-item line middle offset is 0
   assert.equal(res.nodes.get(b).y, 10);
   assert.equal(res.nodes.get(root).h, 40);
 });

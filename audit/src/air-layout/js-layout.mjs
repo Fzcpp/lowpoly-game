@@ -76,11 +76,12 @@
  *   返回字符串（`baseline` / `top` / `middle` / `bottom` / `text-top` / `text-bottom`）或 style
  *   记录/节点 style 上的字符串字段（`verticalAlign` / `vertical-align`、cssText 声明）时，仅影响
  *   块流行内运行（`layoutInlineRun`）中行内级元素（含 inline-block / inline-flex / inline-grid 降级盒）与
- *   文本项的行框对齐；flex/grid 项与出流盒忽略。未声明时按 `baseline` 处理：行内项底边与行基线对齐，
- *   行基线取行内最高文本行框底边（无文本项时取首项底边），行高仍由最高项底边决定（零基线偏移不改变旧顶齐
- *   结果，因为旧实现即等价于行顶对齐且基线项贴行顶）。`top` 贴行顶，`bottom` 贴行底，`middle` 按
- *   margin-box 中心与行中心对齐，`text-top` 贴最高文本项顶边，`text-bottom` 贴最高文本项底边；
- *   px 数值 / 百分比 / `sub` / `super` 及未知值按 baseline 回退（不猜测基线偏移量）。行内文本项的
+ *   文本项的行框对齐；flex/grid 项与出流盒忽略。未声明（旁路无值/非字符串/空值）时偏移恒为 0，
+ *   保持既有行顶对齐几何（M605 守卫）；显式声明 `baseline` 时行内项底边与行基线对齐，
+ *   行基线取行内最高文本行框底边（无文本项时取首项底边），行高仍由最高项底边决定。`top` 贴行顶，
+ *   `bottom` 贴行底，`middle` 按 margin-box 中心与行中心对齐，`text-top` 贴最高文本项顶边，
+ *   `text-bottom` 贴最高文本项底边；px 数值 / 百分比 / `sub` / `super` 及未知字符串值按已声明
+ *   baseline 回退（不猜测基线偏移量）。行内文本项的
  *   `vertical-align` 仅在存在其他行内项（行项数 >1）时生效，单文本项行不偏移。
  * - 表格显示类型（M658）：`air-contracts` 的 `DISPLAY` 枚举无 table / table-row / table-cell 等值，
  *   布局读取快照时将超出已知枚举（0..8，含 CONTENTS）的 `display` 值归一为 `BLOCK`（包含块流级），
@@ -201,7 +202,7 @@ export const LAYOUT_SPEC = Object.freeze({
   marginCollapse: false,
   units: Object.freeze(['PX', 'PCT', 'EM', 'REM', 'VW', 'VH', 'AUTO', 'NONE']),
   displays: Object.freeze(['NONE', 'BLOCK', 'INLINE', 'INLINE_BLOCK', 'FLEX', 'INLINE_FLEX', 'GRID-via-options.getGridStyle', 'INLINE_GRID-via-options.getGridStyle', 'GRID-as-block-flow-fallback', 'INLINE_GRID-as-inline-block-fallback', 'UNKNOWN-as-BLOCK', 'CONTENTS-as-inline-level']),
-  verticalAlignVia: 'options.getVerticalAlign|style-record/node.style verticalAlign|vertical-align string fields (baseline default)',
+  verticalAlignVia: 'options.getVerticalAlign|style-record/node.style verticalAlign|vertical-align string fields (undeclared=no-offset, declared baseline aligns to line baseline)',
   positions: Object.freeze(['STATIC', 'RELATIVE', 'ABSOLUTE', 'FIXED', 'STICKY-as-static']),
   flexBasisVia: 'options.getFlexBasis',
   gridStyleVia: 'options.getGridStyle',
@@ -1687,10 +1688,13 @@ function computeInlineItemBorderW(env, item, cbW) {
 const VERTICAL_ALIGN_VALUES = new Set(['baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom']);
 
 function normalizeVerticalAlignValue(raw) {
-  if (typeof raw !== 'string') return 'baseline';
+  // Undeclared (null) is distinct from a declared 'baseline': undeclared keeps
+  // the pre-M658 zero offset; only a declared string applies alignment, with
+  // unknown strings falling back to declared baseline (see header note).
+  if (typeof raw !== 'string') return null;
   const s = raw.trim().toLowerCase();
-  if (VERTICAL_ALIGN_VALUES.has(s)) return s;
-  return 'baseline';
+  if (!s) return null;
+  return VERTICAL_ALIGN_VALUES.has(s) ? s : 'baseline';
 }
 
 function verticalAlignOf(env, node, record) {
@@ -1746,8 +1750,9 @@ function layoutInlineRun(env, items, ctx) {
   // M658: vertical-align 在段落级、行级结算（CSS2 §9.4.2）。行内项按
   // margin 宽测量后逐行分组：先以行顶为基准排布各行并记录每项的外框
   // [marginTopOffset, borderBottom)，再按声明的 vertical-align 相对行框
-  // （基线取最高文本行框底边、无文本时取首项底边）平移各已建记录；声明
-  // baseline 时偏移恒为 0，旧顶齐结果逐字保持。文本换行（多行行框）按
+  // （基线取最高文本行框底边、无文本时取首项底边）平移各已建记录；显式声明
+  // baseline 时按 dy = 基线 - 外框底边对齐，未声明（null）时偏移恒为 0，
+  // 旧顶齐结果逐字保持。文本换行（多行行框）按
   // 既有下推逻辑参与行分组，vertical-align 仅在多项同行时对文本项生效。
   const containerWidth = Number.isFinite(ctx.width) ? ctx.width : null;
   let cursorX = 0;
@@ -1773,7 +1778,8 @@ function layoutInlineRun(env, items, ctx) {
     for (let i = 0; i < lineItems.length; i++) {
       const li = lineItems[i];
       let dy = 0;
-      if (li.verticalAlign === 'top') dy = rowTop - li.top;
+      if (li.verticalAlign === 'baseline') dy = baseline - li.marginBottom;
+      else if (li.verticalAlign === 'top') dy = rowTop - li.top;
       else if (li.verticalAlign === 'bottom') dy = rowBottom - li.marginBottom;
       else if (li.verticalAlign === 'middle') dy = (rowTop + rowBottom) / 2 - (li.top + li.marginBottom) / 2;
       else if (li.verticalAlign === 'text-top') dy = textTop - li.top;
@@ -1856,7 +1862,7 @@ function layoutInlineRun(env, items, ctx) {
         top: y,
         marginBottom: textBottom,
         lineTop: itemBaseY,
-        verticalAlign: items.length > 1 ? verticalAlignOf(env, item.node, item.S && env.getStyle(item.node)) : 'baseline',
+        verticalAlign: items.length > 1 ? verticalAlignOf(env, item.node, item.S && env.getStyle(item.node)) : null,
       });
       if (lastLine) {
         cursorX = box.lines.length && measured.lines.length > 1
