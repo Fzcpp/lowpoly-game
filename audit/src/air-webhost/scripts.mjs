@@ -11,11 +11,15 @@
  * - Module scripts (type="module") defer until after every non-deferred classic
  *   script, then run in document order among the deferred queue. External classic
  *   scripts with a `defer` attribute join the same deferred queue in document
- *   order (inline `defer` is a no-op in HTML). `async` is parsed and takes
- *   precedence over `defer` when both are present, per HTML: such a script runs
- *   in the non-deferred queue in document order (not completion order — the
- *   serial run loop still fetches in document order; completion-order async is
- *   an open follow-up). Static import/export
+ *   order (inline `defer` is a no-op in HTML). `async` on an external classic
+ *   script takes precedence over `defer` when both are present, per HTML, and
+ *   executes in fetch-completion order: async externals start loading
+ *   immediately and race the serial document-order queue, settling (and, on
+ *   failure, reporting) independently; the run finishes only after the serial
+ *   queue and every started async script have settled. `nomodule` classic
+ *   scripts are skipped in this module-capable host (pass
+ *   `supportsModules: false` to runScripts to emulate a legacy host that
+ *   executes them). Static import/export
  *   syntax is supported by rewriting the
  *   module source into a strict wrapper evaluated by the injected evaluator (see
  *   modules.mjs):
@@ -131,7 +135,13 @@
  *   attribution). Dynamic import in a classic script is otherwise the
  *   evaluator's own concern: an evaluator that cannot perform dynamic imports
  *   surfaces its own error (for example vm's
- *   ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING) through the classic 'evaluate' error
+ *   ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING) through the classic 'evaluate' error.
+ *   Classic meta also carries `createSyntheticModule(namespace)`, which wraps
+ *   a host namespace in a real vm.SyntheticModule when the evaluator supplies
+ *   its constructor, so a node:vm evaluator can return a genuine vm.Module
+ *   from its `importModuleDynamically` callback instead of the host's plain
+ *   namespace object (which vm rejects with ERR_VM_MODULE_NOT_MODULE); see
+ *   `createSyntheticModuleForNamespace` below
  *   report, and later scripts still run unless stopOnError is set. Once the
  *   host is disposed (the runner's `isDisposed` predicate, when supplied,
  *   reports true), the classic bridge and all module dynamic imports,
@@ -259,10 +269,20 @@ function attrOf(el, name) {
   return value === null || value === undefined ? null : String(value);
 }
 
-function classifyScript(el) {
+function classifyScript(el, options) {
+  // The host supports ECMAScript modules, so a classic <script nomodule>
+  // is skipped entirely (matching a module-capable browser), unless the
+  // caller opts into a legacy no-modules host with `supportsModules: false`.
+  // `type="module"` ignores `nomodule` natively.
+  const supportsModules = !(options && options.supportsModules === false);
   const type = normalizeScriptType(attrOf(el, 'type'));
   if (type === 'module') return { kind: 'module', reason: null };
-  if (JS_MIME_TYPES.has(type)) return { kind: 'classic', reason: null };
+  if (JS_MIME_TYPES.has(type)) {
+    if (supportsModules && hasBooleanAttribute(el, 'nomodule')) {
+      return { kind: 'unsupported', reason: 'skipped due to nomodule attribute in module-capable host' };
+    }
+    return { kind: 'classic', reason: null };
+  }
   return { kind: 'unsupported', reason: `unsupported script type "${type}"` };
 }
 
@@ -418,6 +438,44 @@ function failureAttributedToEntry(err, entryUrl) {
 }
 
 /**
+ * Build a vm-compatible SyntheticModule-like adapter for a host module
+ * namespace, for evaluators that need a real vm.Module subclass instance
+ * (node:vm with --experimental-vm-modules). The host namespace objects are
+ * null-prototype getters objects and cannot be returned to vm directly
+ * (ERR_VM_MODULE_NOT_MODULE). The adapter class is supplied by the caller
+ * through `SyntheticModuleClass` (the evaluator's vm.SyntheticModule
+ * constructor) so this module stays free of node: imports; when no class
+ * is available the namespace itself is returned unchanged.
+ *
+ * Export values are captured eagerly at evaluate time. Native module
+ * namespaces are live, so a `let` export mutated later is observed
+ * through the host namespace but not through this synthetic copy; the
+ * adapter is therefore only a transport for the dynamic-import bridge,
+ * not a live-binding emulation.
+ *
+ * @param {object} namespace host module namespace (getter object)
+ * @param {Function} [SyntheticModuleClass] vm.SyntheticModule constructor
+ * @returns {object} synthetic module instance, or the namespace itself
+ *   when no constructor is available
+ */
+export function createSyntheticModuleForNamespace(namespace, SyntheticModuleClass) {
+  if (typeof SyntheticModuleClass !== 'function' || !namespace || typeof namespace !== 'object') {
+    return namespace;
+  }
+  const names = Object.keys(namespace);
+  const values = {};
+  for (const name of names) {
+    try { values[name] = namespace[name]; } catch { values[name] = undefined; }
+  }
+  const mod = new SyntheticModuleClass(names, function () {
+    for (const name of names) {
+      this.setExport(name, values[name]);
+    }
+  });
+  return mod;
+}
+
+/**
  * Create a runScripts(options) function bound to a virtual document/window.
  *
  * @param {object} context
@@ -472,7 +530,7 @@ export function createScriptRunner(context) {
     }
     const elements = collectScriptElements(doc);
     const evaluate = resolveEvaluator(options);
-    const hasExecutableScript = elements.some((el) => classifyScript(el).kind !== 'unsupported');
+    const hasExecutableScript = elements.some((el) => classifyScript(el, options).kind !== 'unsupported');
     if (typeof evaluate !== 'function' && hasExecutableScript) {
       return Promise.reject(new Error('AirWebHost.runScripts requires an injected evaluator function'));
     }
@@ -487,7 +545,7 @@ export function createScriptRunner(context) {
     let stopped = false;
 
     const plans = elements.map((el, index) => {
-      const classified = classifyScript(el);
+      const classified = classifyScript(el, options);
       const rawSrc = attrOf(el, 'src');
       const external = rawSrc !== null && rawSrc.trim() !== '';
       const entry = {
@@ -502,12 +560,21 @@ export function createScriptRunner(context) {
         error: null,
       };
       if (classified.kind === 'unsupported') skipped += 1;
-      const deferred = classified.kind === 'module'
+      // Native async scripts execute in fetch-completion order as soon as
+      // they finish downloading, racing the parser-inserted queue. The
+      // run loop is concurrent for `async` external classics (see
+      // runLoop below): each such script starts loading immediately and
+      // executes when its loader settles, while non-async plans keep the
+      // serial document-order queue. A module script is deferred by
+      // definition (the `async` attribute is ignored for modules).
+      const asyncClassic = classified.kind === 'classic' && external
+        && hasBooleanAttribute(el, 'async');
+      const deferred = !asyncClassic && (classified.kind === 'module'
         || (classified.kind === 'classic' && external
-          && hasBooleanAttribute(el, 'defer') && !hasBooleanAttribute(el, 'async'));
-      return { el, index, kind: classified.kind, external, rawSrc: external ? rawSrc : null, entry, deferred };
+          && hasBooleanAttribute(el, 'defer') && !hasBooleanAttribute(el, 'async')));
+      return { el, index, kind: classified.kind, external, rawSrc: external ? rawSrc : null, entry, deferred, asyncClassic };
     });
-    const queue = plans.filter((plan) => plan.kind !== 'unsupported' && !plan.deferred)
+    const queue = plans.filter((plan) => plan.kind !== 'unsupported' && !plan.deferred && !plan.asyncClassic)
       .concat(plans.filter((plan) => plan.kind !== 'unsupported' && plan.deferred));
 
     if (doc && typeof doc === 'object') doc.readyState = 'loading';
@@ -589,6 +656,7 @@ export function createScriptRunner(context) {
         hasJsonValue: false,
         rawExports: null,
         refreshImports: null,
+        slot: null,
         namespaceTagged: false,
       };
     }
@@ -1484,6 +1552,20 @@ export function createScriptRunner(context) {
       );
     }
 
+    function refreshRecordImports(record) {
+      if (!record || typeof record !== 'object') return;
+      // While the importer is suspended at a top-level await its epilogue
+      // has not run, so record.refreshImports is still null; the slot
+      // captured at evaluation start already carries the prologue-assigned
+      // refresh function, which closes over the import pre-bindings.
+      const fn = typeof record.refreshImports === 'function'
+        ? record.refreshImports
+        : (record.slot && typeof record.slot.refreshImports === 'function' ? record.slot.refreshImports : null);
+      if (fn) {
+        try { fn(); } catch { /* best-effort snapshot refresh */ }
+      }
+    }
+
     function enqueueDynamicImport(specifier, importerUrl, importerRecord, ownerContext, options) {
       const run = () => {
         if (hostDisposed()) throw disposedDynamicImportError(specifier, importerUrl, importerRecord);
@@ -1558,6 +1640,9 @@ export function createScriptRunner(context) {
       }
       if (dep.state === 'failed') throw moduleDependencyFailure(dep, importerRecord, edge);
       if (!dep.namespace) dep.namespace = Object.create(null);
+      if (importerRecord && typeof importerRecord === 'object' && (typeof importerRecord.refreshImports === 'function' || importerRecord.slot)) {
+        refreshRecordImports(importerRecord);
+      }
       return dep.namespace;
     }
 
@@ -1656,7 +1741,9 @@ export function createScriptRunner(context) {
               sourceImport: (specifier, importerUrl) => loadDynamicSourceModule(specifier, importerUrl, record, evalContext),
               sourceImports: sourceImportsMap,
               resolveMeta: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
+              createSyntheticModule: (namespace, SyntheticModuleClass) => createSyntheticModuleForNamespace(namespace, SyntheticModuleClass),
             };
+            record.slot = slot;
             moduleRuntime.active = slot;
             try {
               const result = evaluate.call(win, parsed.code, win, evalMeta);
@@ -1898,6 +1985,7 @@ export function createScriptRunner(context) {
       if (plan.kind !== 'module') {
         const importBase = plan.external ? url : documentBase;
         meta.importModuleDynamically = (specifier, options) => loadDynamicModule(specifier, importBase, { url: importBase }, { index: plan.index }, options);
+        meta.createSyntheticModule = (namespace, SyntheticModuleClass) => createSyntheticModuleForNamespace(namespace, SyntheticModuleClass);
       }
 
       function markExecuted() {
@@ -2059,6 +2147,13 @@ export function createScriptRunner(context) {
       }
 
       function afterCode(code) {
+        if (plan.asyncClassic && stopped) {
+          // stopOnError halted the run while this async script was in
+          // flight: settle without evaluating so no further side effects
+          // occur after the halt. finishRun marks the entry stopped.
+          done(false);
+          return;
+        }
         if (plan.kind === 'module') {
           handleModuleEntry(plan, code, moduleBase, meta, {
             markExecuted,
@@ -2149,6 +2244,54 @@ export function createScriptRunner(context) {
       rejectOuter = reject;
     });
 
+    // Completion-order `async` classics run concurrently with the serial
+    // queue: every async plan starts loading immediately, and its
+    // executePlan completion settles independently. The queue only
+    // finishes when the serial chain is exhausted AND every started
+    // async plan has settled; queue completion while async plans are
+    // in flight defers finishRun until the last async settle.
+    const asyncPlans = plans.filter((plan) => plan.asyncClassic);
+    let asyncPending = 0;
+    const asyncSettled = new Set();
+
+    function maybeFinishAsync() {
+      if (queueDone && asyncPending === 0) finishRun();
+    }
+
+    function startAsyncPlans() {
+      for (const plan of asyncPlans) {
+        asyncPending += 1;
+        let sync = true;
+        let completedSync = false;
+        const settle = (ok) => {
+          if (!ok && stopOnError) stopped = true;
+          if (asyncSettled.has(plan)) return;
+          asyncSettled.add(plan);
+          asyncPending -= 1;
+          if (!sync) {
+            asyncMode = true;
+            maybeFinishAsync();
+          } else {
+            completedSync = true;
+          }
+        };
+        try {
+          executePlan(plan, settle);
+        } catch (err) {
+          rejectOuter(err);
+          return;
+        }
+        sync = false;
+        if (completedSync) {
+          // Synchronous async script: already counted as settled above.
+        } else {
+          asyncMode = true;
+        }
+      }
+    }
+
+    let queueDone = false;
+
     function runLoop() {
       while (!stopped && index < queue.length) {
         const plan = queue[index];
@@ -2174,10 +2317,23 @@ export function createScriptRunner(context) {
         }
         index += 1;
       }
+      queueDone = true;
+      if (stopped) {
+        // stopOnError halts the serial queue; in-flight async plans are
+        // marked stopped by finishRun (their own settle is ignored once
+        // finished). finishRun runs immediately.
+        finishRun();
+        return;
+      }
+      if (asyncPending > 0) {
+        asyncMode = true;
+        return;
+      }
       finishRun();
     }
 
     try {
+      startAsyncPlans();
       runLoop();
     } catch (err) {
       uninstallModuleRuntime();
